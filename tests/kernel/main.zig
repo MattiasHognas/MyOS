@@ -846,6 +846,10 @@ fn syscallRegisters() TestError!void {
 fn kernelEntryInvariants() TestError!void {
     helpers.installProbes(.noncanonical_rip);
     defer helpers.removeProbes();
+    // The timer is to interrupt the programs: each runs alone on a CPU,
+    // which would otherwise take no tick (`timer.no_tick_when_alone`).
+    @atomicStore(bool, &root.kernel.timer.no_tick_when_alone, false, .seq_cst);
+    defer @atomicStore(bool, &root.kernel.timer.no_tick_when_alone, true, .seq_cst);
     // Until the timer has hit both places often enough. How many runs that
     // takes depends on how fast the machine is: under QEMU's emulation a
     // run spans several ticks, on a real CPU (KVM) it is over in a
@@ -1592,6 +1596,9 @@ fn extendedStateSwitching() TestError!void {
     const memory = helpers.footprint();
     helpers.installProbes(.noncanonical_rip);
     defer helpers.removeProbes();
+    // Ticks wanted, as in `kernelEntryInvariants`.
+    @atomicStore(bool, &root.kernel.timer.no_tick_when_alone, false, .seq_cst);
+    defer @atomicStore(bool, &root.kernel.timer.no_tick_when_alone, true, .seq_cst);
     // 10 timer interrupts in ring 3 are two full time slices: at least one
     // of them ended with the timer switching to the other process.
     var runs: usize = 0;

@@ -60,6 +60,10 @@ pub fn now() u64 {
     return clock.nanos() / NS_PER_TICK;
 }
 
+/// Whether a CPU that runs a thread alone takes no tick (`arm`). Tests
+/// that need the timer to interrupt running programs turn it off.
+pub var no_tick_when_alone: bool = true;
+
 /// Longest a CPU waits with nothing to do before its timer comes anyway
 /// (`idleNs`).
 const IDLE_MAX_NS: u64 = 1_000_000_000;
@@ -76,7 +80,7 @@ pub fn arm(mode: enum { running, idle }) void {
     // idle (Linux's `nohz_full`), until a thread comes to wait
     // (`thread.pushOn` interrupts this CPU, and `wakeUp` sets it again).
     // Not where the profiler samples at every tick.
-    const alone = mode == .running and !profile.enabled and thread.runsAlone(c);
+    const alone = mode == .running and !profile.enabled and @atomicLoad(bool, &no_tick_when_alone, .monotonic) and thread.runsAlone(c);
     @atomicStore(bool, &c.tickless, alone, .seq_cst);
     if ((mode == .idle or alone) and c.id != 0) {
         c.timer_deadline = std.math.maxInt(u64);
