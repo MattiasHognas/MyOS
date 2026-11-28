@@ -1,6 +1,6 @@
 //! Kernel threads and the round-robin scheduler.
 //!
-//! Ready threads wait in a FIFO queue. `yield` switches to the next one,
+//! Ready threads wait in queues, one per CPU, first in first out. `yield` switches to the next one,
 //! loading its address space and kernel stack, and the timer calls `tick` to
 //! preempt a thread once its time slice runs out. Exited threads are parked on
 //! a zombie list and freed by the next thread that runs, since a thread cannot
@@ -15,7 +15,7 @@
 //!                ^          |
 //!                +- blocked +
 //!
-//! - **ready**: in the ready queue, and nowhere else.
+//! - **ready**: in one CPU's ready queue, and nowhere else.
 //! - **running**: on a CPU; in no queue.
 //! - **blocked**: called `block` and waits for `wake`; in no scheduler queue
 //!   (it may be on a `WaitQueue`, which is how others find it).
@@ -75,9 +75,16 @@
 //!
 //! ## Several CPUs
 //!
-//! There is one ready queue, and every CPU takes threads from it: a thread
-//! runs on whichever CPU picks it up, and may be on a different one after
-//! every switch. Each CPU starts in a context of its own, which `adoptCpu`
+//! Each CPU has a ready queue (`queues`), all under the one scheduler
+//! lock. A thread that becomes ready waits on the CPU it ran on last if
+//! that one is idle (its cache may still hold the thread's data), else on
+//! an idle one, else on its last one (`place`); a CPU takes from its own
+//! queue first and, when that is empty, from the longest queue of another
+//! (`dequeue`), so no CPU sits idle while threads wait elsewhere. A thread
+//! kept to some CPUs (`sched_setaffinity`, `Thread.affinity`) waits only on
+//! those and is taken over only by them. Splitting the lock per CPU is a
+//! later step (`docs/todo.md`): with a few CPUs one lock does not show in
+//! the benchmarks. Each CPU starts in a context of its own, which `adoptCpu`
 //! makes a thread; once the CPU is up that thread retires, like the boot
 //! thread.
 //!
@@ -110,6 +117,8 @@ const cpu = @import("../arch/x86_64/cpu.zig");
 const fpu = @import("../arch/x86_64/fpu.zig");
 const gdt = @import("../arch/x86_64/gdt.zig");
 const ipi = @import("../arch/x86_64/ipi.zig");
+const apic = @import("../arch/x86_64/apic.zig");
+const timer = @import("timer.zig");
 const percpu = @import("../arch/x86_64/percpu.zig");
 const vmm = @import("../arch/x86_64/vmm.zig");
 const assert = @import("debug/assert.zig");
@@ -132,9 +141,26 @@ var lock: SpinLock = .{ .rank = .scheduler };
 
 var next_id: usize = 1;
 
-// FIFO ready queue
-var ready_head: ?*Thread = null;
-var ready_tail: ?*Thread = null;
+/// A CPU's ready queue, first in first out. `free` counts the threads in
+/// it that may run on any CPU (an idle CPU looks only for those in the
+/// queues of others, without the lock: a thread kept to some CPUs is put
+/// straight in the queue of one of them, `place`).
+const Queue = struct {
+    head: ?*Thread = null,
+    tail: ?*Thread = null,
+    len: usize = 0,
+    free: usize = 0,
+};
+var queues: [percpu.MAX_CPUS]Queue = @splat(.{});
+
+/// May run on every CPU (`Thread.affinity`).
+pub const ALL_CPUS: u64 = std.math.maxInt(u64);
+
+/// May `t` run on CPU number `i`? (A mask names CPUs 0 to 63; beyond them
+/// only a thread that may run anywhere goes.)
+fn allowed(t: *const Thread, i: usize) bool {
+    return t.affinity == ALL_CPUS or (i < 64 and (t.affinity >> @intCast(i)) & 1 != 0);
+}
 
 var zombies: ?*Thread = null;
 /// The thread a CPU is switching away from, from just before the switch
@@ -147,26 +173,102 @@ var reaped: std.atomic.Value(usize) = .init(0);
 var exited: usize = 0;
 var switches: usize = 0;
 
-/// Append `t` to the tail of the ready queue. The scheduler lock must be held.
-fn enqueue(t: *Thread) void {
+/// Append `t` to the tail of CPU `i`'s queue. Scheduler lock held.
+fn pushOn(i: usize, t: *Thread) void {
     assert.check(.thread, t.state == .ready, "enqueueing thread {d} in state {t}", .{ t.id, t.state });
     assert.check(.thread, t.link == .none, "thread {d} is already queued ({t})", .{ t.id, t.link });
     t.link = .ready_queue;
     t.next = null;
     t.ready_since = stats.rdtsc();
-    if (ready_tail) |tail| tail.next = t else ready_head = t;
-    ready_tail = t;
+    const q = &queues[i];
+    if (q.tail) |tail| tail.next = t else q.head = t;
+    q.tail = t;
+    @atomicStore(usize, &q.len, q.len + 1, .seq_cst);
+    if (t.affinity == ALL_CPUS) @atomicStore(usize, &q.free, q.free + 1, .seq_cst);
 }
 
-/// Remove and return the thread at the head of the ready queue, or null if it
-/// is empty. The scheduler lock must be held.
-fn dequeue() ?*Thread {
-    const t = ready_head orelse return null;
-    ready_head = t.next;
-    if (ready_head == null) ready_tail = null;
+/// Take `t`, which is in CPU `i`'s queue after `before` (null: at its
+/// head), out of it. Scheduler lock held.
+fn takeFrom(i: usize, t: *Thread, before: ?*Thread) void {
+    const q = &queues[i];
+    if (before) |b| b.next = t.next else q.head = t.next;
+    if (q.tail == t) q.tail = before;
     t.next = null;
     t.link = .none;
-    return t;
+    @atomicStore(usize, &q.len, q.len - 1, .seq_cst);
+    if (t.affinity == ALL_CPUS) @atomicStore(usize, &q.free, q.free - 1, .seq_cst);
+}
+
+/// The CPU `t` is to wait on: the one it ran on last, if it may run there
+/// and that CPU is idle (its cache may still hold the thread's data); else
+/// an idle one it may run on; else the one it ran on last; else the first
+/// it may run on. CPUs that are parked take none. Scheduler lock held.
+fn place(t: *const Thread) usize {
+    const n = percpu.count();
+    const last: ?usize = if (t.cpu) |c| c.id else null;
+    if (last) |l| {
+        const c = percpu.get(l);
+        if (c.runs_threads and c.idle and allowed(t, l)) return l;
+    }
+    for (0..n) |i| {
+        const c = percpu.get(i);
+        if (c.runs_threads and c.idle and allowed(t, i)) return i;
+    }
+    if (last) |l| if (percpu.get(l).runs_threads and allowed(t, l)) return l;
+    for (0..n) |i| if (percpu.get(i).runs_threads and allowed(t, i)) return i;
+    // Every CPU it may run on is parked: the first that runs threads.
+    for (0..n) |i| if (percpu.get(i).runs_threads) return i;
+    return 0;
+}
+
+/// Put `t` in the queue of the CPU it is to wait on (`place`), and have
+/// that CPU look if it is idle; returns the CPU. Scheduler lock held.
+fn enqueue(t: *Thread) *percpu.PerCpu {
+    const i = place(t);
+    pushOn(i, t);
+    const c = percpu.get(i);
+    if (c.idle and c != percpu.current()) {
+        @atomicStore(bool, &c.idle, false, .seq_cst);
+        wakeCpu(c);
+    }
+    return c;
+}
+
+/// The next thread for CPU `c`: the head of its own queue, or one taken
+/// from the longest queue of another CPU (the first there that may run on
+/// `c`). Null if there is none. Scheduler lock held.
+fn dequeue(c: *percpu.PerCpu) ?*Thread {
+    const own = &queues[c.id];
+    if (own.head) |t| {
+        takeFrom(c.id, t, null);
+        return t;
+    }
+    var from: ?usize = null;
+    for (0..percpu.count()) |i| {
+        if (i == c.id or queues[i].len == 0) continue;
+        if (from == null or queues[i].len > queues[from.?].len) from = i;
+    }
+    const i = from orelse return null;
+    var before: ?*Thread = null;
+    var it = queues[i].head;
+    while (it) |t| : ({
+        before = t;
+        it = t.next;
+    }) {
+        if (!allowed(t, c.id)) continue;
+        takeFrom(i, t, before);
+        return t;
+    }
+    // (The longest queue had none for `c`; the others are looked at the
+    // next time round.)
+    return null;
+}
+
+/// Threads in every queue: for tests and reports.
+pub fn readyCount() usize {
+    var n: usize = 0;
+    for (0..percpu.count()) |i| n += @atomicLoad(usize, &queues[i].len, .seq_cst);
+    return n;
 }
 
 /// Take every thread off the zombie list and return them, linked through
@@ -309,6 +411,10 @@ pub const Thread = struct {
     signal_saved_mask: ?u64 = null,
     /// The CPU that runs the thread, or ran it last. Null until it has run.
     cpu: ?*percpu.PerCpu = null,
+    /// The CPUs it may run on (`sched_setaffinity`), bit n for CPU n;
+    /// `ALL_CPUS` for any. Under the scheduler lock; a new thread has its
+    /// creator's.
+    affinity: u64 = ALL_CPUS,
     /// Heap block holding the saved x87/SSE/AVX state while the thread is
     /// not running (`fpu.zig`). Null for kernel threads, which have none.
     fpu_alloc: ?[]u8 = null,
@@ -377,14 +483,20 @@ pub fn block() void {
 /// out for good.
 fn idleOnce() void {
     const c = percpu.current();
-    assert.check(.thread, ready_head == null or !c.runs_threads, "halting while thread {d} is ready", .{if (ready_head) |t| t.id else 0});
+    assert.check(.thread, queues[c.id].head == null or !c.runs_threads, "halting while thread {d} is ready", .{if (queues[c.id].head) |t| t.id else 0});
     c.idle = true;
     c.preempt_requested = false; // under the scheduler lock, as it is set
     vmm.enterLazy(); // not to be woken for flushes of the address space it has loaded
     lock.drop();
     if (!pollForWork(c)) {
         c.halts += 1;
+        // No tick while there is nothing to do: CPU 0 has its timer come
+        // when the first kernel timer is due, the others none at all
+        // (they are woken by whoever gives them work).
+        const ticking = apic.timerReady();
+        if (ticking) timer.arm(.idle);
         asm volatile ("sti; hlt; cli");
+        if (ticking) timer.arm(.running);
     } else {
         asm volatile ("sti; nop; cli");
     }
@@ -426,7 +538,13 @@ fn workMayBeThere(c: *percpu.PerCpu, me: *Thread) bool {
     if (!@atomicLoad(bool, &c.idle, .seq_cst)) return true; // chosen to run a ready thread
     if (@atomicLoad(State, &me.state, .seq_cst) != .blocked and me != @as(?*Thread, @ptrCast(@alignCast(c.idle_thread)))) return true;
     if (@atomicLoad(bool, &c.preempt_requested, .seq_cst)) return true;
-    return c.runs_threads and @atomicLoad(?*Thread, &ready_head, .seq_cst) != null;
+    if (!c.runs_threads) return false;
+    if (@atomicLoad(usize, &queues[c.id].len, .seq_cst) != 0) return true;
+    // A thread that may run anywhere, waiting in another CPU's queue.
+    for (0..percpu.count()) |i| {
+        if (i != c.id and @atomicLoad(usize, &queues[i].free, .seq_cst) != 0) return true;
+    }
+    return false;
 }
 
 /// Have the halted (or polling) CPU `c` look for work: an interrupt,
@@ -437,15 +555,15 @@ fn wakeCpu(c: *percpu.PerCpu) void {
     ipi.wake(c);
 }
 
-/// A thread has just been put in the ready queue: if a CPU is halted with
-/// nothing to run, end its halt so it picks the thread up. One thread, one
-/// CPU: the CPU is marked as no longer idle, so the next thread wakes
-/// another. The scheduler lock must be held.
-fn kickIdleCpu() bool {
+/// A thread `t` has just been put in a busy CPU's queue: if a CPU it may
+/// run on is halted with nothing to run, end its halt so it takes the
+/// thread over (`dequeue`). One thread, one CPU: the CPU is marked as no
+/// longer idle, so the next thread wakes another. Scheduler lock held.
+fn kickIdleCpu(t: *const Thread) bool {
     const me = percpu.current();
     for (0..percpu.count()) |i| {
         const c = percpu.get(i);
-        if (c == me or !c.idle or !c.runs_threads) continue;
+        if (c == me or !c.idle or !c.runs_threads or !allowed(t, i)) continue;
         @atomicStore(bool, &c.idle, false, .seq_cst);
         wakeCpu(c);
         return true;
@@ -453,31 +571,38 @@ fn kickIdleCpu() bool {
     return false;
 }
 
-/// A woken thread is in the ready queue and no CPU is idle to take it:
-/// have the CPU whose thread has used most of its time slice switch now,
-/// so the woken one does not wait for a slice to end (up to
-/// `SLICE_TICKS`). A thread that has not run for a tick yet is left alone,
-/// so threads waking each other cannot keep a third from running. On this
+/// A woken thread `t` is in the queue of `c`, which is busy, and no CPU
+/// is idle to take it: have a CPU switch now, so the woken one does not
+/// wait for a slice to end (up to `SLICE_TICKS`). `c` if its thread has
+/// run a tick at least; else, of the CPUs `t` may run on, the one whose
+/// thread has used most of its slice (it takes `t` over from `c`'s queue,
+/// `dequeue`). A thread that has not run for a tick yet is left alone, so
+/// threads waking each other cannot keep a third from running. On this
 /// CPU the switch happens at the next tick (at once, if it is a timer that
 /// woke the thread: the tick comes right after); another is interrupted.
 /// The scheduler lock must be held.
-fn preemptForWoken() void {
-    const me = percpu.current();
-    var best: ?*percpu.PerCpu = null;
-    for (0..percpu.count()) |i| {
-        const c = percpu.get(i);
-        if (!c.runs_threads or c.idle or c.preempt_requested) continue;
-        if (c.thread == c.idle_thread) continue; // halting in its own thread
-        if (c.slice_left >= SLICE_TICKS) continue; // has not run a tick yet
-        if (best == null or c.slice_left < best.?.slice_left) best = c;
-    }
-    const c = best orelse return;
-    c.preempt_requested = true;
-    if (c == me) {
-        c.slice_left = 0;
+fn preemptForWoken(t: *const Thread, c: *percpu.PerCpu) void {
+    const best = if (preemptible(c)) c else blk: {
+        var found: ?*percpu.PerCpu = null;
+        for (0..percpu.count()) |i| {
+            const other = percpu.get(i);
+            if (!allowed(t, i) or !preemptible(other)) continue;
+            if (found == null or other.slice_left < found.?.slice_left) found = other;
+        }
+        break :blk found orelse return;
+    };
+    best.preempt_requested = true;
+    if (best == percpu.current()) {
+        best.slice_left = 0;
     } else {
-        ipi.preempt(c);
+        ipi.preempt(best);
     }
+}
+
+fn preemptible(c: *const percpu.PerCpu) bool {
+    if (!c.runs_threads or c.idle or c.preempt_requested) return false;
+    if (c.thread == c.idle_thread) return false; // halting in its own thread
+    return c.slice_left < SLICE_TICKS; // it has run a tick
 }
 
 /// For tests: leave a request to switch threads standing on this CPU, as
@@ -524,8 +649,8 @@ pub fn wake(t: *Thread) void {
         if (c != percpu.current()) wakeCpu(c);
     } else {
         t.state = .ready;
-        enqueue(t);
-        if (!kickIdleCpu()) preemptForWoken();
+        const c = enqueue(t);
+        if (!c.idle and !kickIdleCpu(t)) preemptForWoken(t, c);
     }
 }
 
@@ -602,8 +727,8 @@ pub fn start(t: *Thread) void {
         t.id = next_id;
         next_id += 1;
     }
-    enqueue(t);
-    _ = kickIdleCpu();
+    const c = enqueue(t);
+    if (!c.idle) _ = kickIdleCpu(t);
 }
 
 /// Make thread `t` notice, soon, that something has changed for it (its
@@ -744,16 +869,18 @@ fn switchToNext() bool {
     vmm.leaveLazy();
     const c = percpu.current();
     const prev = current();
-    const next: *Thread = (if (c.runs_threads) dequeue() else null) orelse blk: {
+    const next: *Thread = (if (c.runs_threads) dequeue(c) else null) orelse blk: {
         // Nothing to take from the queue. The CPU halts where it is,
         // unless it has a thread of its own to do that in (`idle_thread`,
         // which sits blocked in `retire` and is in no queue) and a reason
         // to leave this one: the CPU is parked, so it may not
-        // go on running `prev`; or `prev` has exited, and would not be
-        // freed for as long as the CPU idled on its stack.
+        // go on running `prev`; `prev` may no longer run on it (its
+        // affinity), and waits in the queue of one it may run on; or
+        // `prev` has exited, and would not be freed for as long as the
+        // CPU idled on its stack.
         const idle: *Thread = @ptrCast(@alignCast(c.idle_thread orelse return false));
         if (prev == idle) return false;
-        if (c.runs_threads and prev.state != .dead) return false;
+        if (c.runs_threads and prev.state != .dead and allowed(prev, c.id)) return false;
         break :blk idle;
     };
     assert.check(.thread, next != prev and !next.on_cpu, "thread {d} is to be run while on a CPU", .{next.id});
@@ -762,8 +889,14 @@ fn switchToNext() bool {
     // nobody can take `prev` from the queue while this CPU is on its stack.
     if (prev.state == .running) {
         prev.state = .ready;
-        enqueue(prev);
-        _ = kickIdleCpu(); // it need not wait for this CPU to come back to it
+        if (c.runs_threads and allowed(prev, c.id)) {
+            // Back in this CPU's queue; an idle CPU may take it over, so
+            // it need not wait for this one to come back to it.
+            pushOn(c.id, prev);
+            _ = kickIdleCpu(prev);
+        } else {
+            _ = enqueue(prev); // it may not stay here (parked, or its affinity)
+        }
     }
     const now = stats.rdtsc();
     if (prev.run_since != 0) prev.run_cycles += now -% prev.run_since;
@@ -864,6 +997,56 @@ pub fn exit() noreturn {
     }
 }
 
+/// Keep `t` to the CPUs of `mask` (`sched_setaffinity`); `mask` names one
+/// that runs threads (the caller checks). A thread that waits in the queue
+/// of a CPU it may no longer run on moves; one that runs on such a CPU is
+/// switched off it soon (it moves when it is put back in a queue).
+pub fn setAffinity(t: *Thread, mask: u64) void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    if (t.link == .ready_queue) {
+        // Out of whichever queue it is in, then placed anew.
+        for (0..percpu.count()) |i| {
+            var before: ?*Thread = null;
+            var it = queues[i].head;
+            while (it) |one| : ({
+                before = one;
+                it = one.next;
+            }) {
+                if (one != t) continue;
+                takeFrom(i, t, before);
+                t.affinity = mask;
+                _ = enqueue(t);
+                return;
+            }
+        }
+    }
+    t.affinity = mask;
+    if (t.state == .running and t.cpu != null and !allowed(t, t.cpu.?.id)) {
+        const c = t.cpu.?;
+        c.preempt_requested = true;
+        if (c == percpu.current()) c.slice_left = 0 else ipi.preempt(c);
+    }
+}
+
+/// If the calling thread may no longer run on its CPU, switch off it now
+/// (to one it may run on), as Linux moves a thread before
+/// `sched_setaffinity` returns.
+pub fn moveIfNotAllowed() void {
+    const me = current();
+    const flags = cpu.saveAndDisableInterrupts();
+    const here = percpu.current().id;
+    cpu.restoreInterrupts(flags);
+    if (!allowed(me, here)) yield();
+}
+
+/// The CPUs `t` may run on.
+pub fn affinityOf(t: *const Thread) u64 {
+    const held = lock.acquire();
+    defer lock.release(held);
+    return t.affinity;
+}
+
 /// Park or unpark CPU number `n` (not one whose first thread still runs): see "Several CPUs" at
 /// the top of the file. Returns at once; a CPU that is told to park gives
 /// up its thread at its next timer tick, or sooner if the thread blocks,
@@ -874,6 +1057,13 @@ pub fn setParked(n: usize, parked: bool) void {
     const held = lock.acquire();
     defer lock.release(held);
     c.runs_threads = !parked;
+    if (parked) {
+        // What waits in its queue goes to the CPUs that run threads.
+        while (queues[c.id].head) |t| {
+            takeFrom(c.id, t, null);
+            _ = enqueue(t);
+        }
+    }
     if (!parked and c != percpu.current()) {
         c.idle = false;
         ipi.wake(c); // it is halted: have it look at the ready queue

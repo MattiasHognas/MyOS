@@ -3316,18 +3316,26 @@ fn schedTarget(tid: u64) ?u64 {
     return null;
 }
 
-/// `sched_setaffinity`: which CPUs a thread may run on. The scheduler has
-/// one queue for all CPUs and does not keep threads off any, so a mask is
-/// accepted if it leaves the thread a CPU that is up, and changes
-/// nothing. `EINVAL` for a mask with none, `EFAULT`, `ESRCH`.
+/// The CPUs that are up, as an affinity mask.
+fn cpusUp() u64 {
+    const n = percpu.count();
+    return if (n >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n)) - 1;
+}
+
+/// `sched_setaffinity`: which CPUs a thread may run on, kept and obeyed
+/// (`thread.setAffinity`): it waits in the queue of one of them and is
+/// taken over only by them. The mask's first 64 CPUs are looked at; a
+/// mask with all CPUs that are up is "anywhere". `EINVAL` for a mask with
+/// none of them, `EFAULT`, `ESRCH`.
 fn sysSchedSetAffinity(tid: u64, size: u64, ptr: u64) u64 {
     if (schedTarget(tid)) |e| return e;
     var mask: u64 = 0;
     const take = @min(size, @sizeOf(u64));
     uaccess.copyFromUser(std.mem.asBytes(&mask)[0..take], ptr) catch return err(.FAULT);
-    const n = percpu.count();
-    const up: u64 = if (n >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n)) - 1;
-    return if (mask & up == 0) err(.INVAL) else 0;
+    const up = cpusUp();
+    if (mask & up == 0) return err(.INVAL);
+    const keep: u64 = if (mask & up == up) thread.ALL_CPUS else mask & up;
+    return if (proc.threadAffinity(thread.current().process.?, tid, keep) != null) 0 else err(.SRCH);
 }
 
 /// `sched_getscheduler`, `sched_getparam`, `sched_setscheduler`,
@@ -3374,14 +3382,13 @@ fn sysSetpgid(pid: u64, pgid: u64) u64 {
     return 0;
 }
 
-/// `sched_getaffinity`: the CPUs the thread may run on, which is all that
-/// are up. Runtimes count the bits to learn how many CPUs there are.
+/// `sched_getaffinity`: the CPUs the thread may run on, of those that are
+/// up. Runtimes count the bits to learn how many CPUs they may use.
 /// Returns the bytes written (8); `EINVAL` if the buffer is smaller.
-fn sysSchedGetAffinity(size: u64, ptr: u64) u64 {
+fn sysSchedGetAffinity(tid: u64, size: u64, ptr: u64) u64 {
     if (size < 8) return err(.INVAL);
-    const n = percpu.count();
-    const mask: u64 = if (n >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n)) - 1;
-    return if (toUser(ptr, mask)) 8 else err(.FAULT);
+    const kept = proc.threadAffinity(thread.current().process.?, tid, null) orelse return err(.SRCH);
+    return if (toUser(ptr, kept & cpusUp())) 8 else err(.FAULT);
 }
 
 /// `getrandom`: fill the user buffer with random bytes. Never blocks: the
@@ -3822,7 +3829,7 @@ fn dispatchCall(f: *arch.Frame) void {
         Sys.setsid => if (thread.current().process == null) err(.NOSYS) else proc.newSession() catch err(.PERM),
         Sys.time => sysTime(f.rdi),
         Sys.futex => sysFutex(f),
-        Sys.sched_getaffinity => if (schedTarget(f.rdi)) |e| e else sysSchedGetAffinity(f.rsi, f.rdx),
+        Sys.sched_getaffinity => if (schedTarget(f.rdi)) |e| e else sysSchedGetAffinity(f.rdi, f.rsi, f.rdx),
         // GRND_NONBLOCK, GRND_RANDOM, GRND_INSECURE: the generator never
         // blocks, so they change nothing.
         Sys.getrandom => if (f.rdx & ~@as(u64, 7) != 0) err(.INVAL) else sysGetRandom(f.rdi, f.rsi),

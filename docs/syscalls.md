@@ -168,8 +168,8 @@ Linux calls, with Linux's numbers:
 | 200 | `tkill(tid, sig)` | As `tgkill` with the calling process. |
 | 201 | `time(tloc)` | Seconds of the real-time clock. |
 | 202 | `futex(addr, op, val, timeout, addr2, val3)` | `FUTEX_WAIT`, `FUTEX_WAKE`, `FUTEX_WAIT_BITSET`, `FUTEX_WAKE_BITSET`, `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE`, with or without `FUTEX_PRIVATE_FLAG` and `FUTEX_CLOCK_REALTIME`. Only within one process. Timeouts have the timer's resolution and never end early. |
-| 203 | `sched_setaffinity(pid, size, mask)` | Accepted if the mask has a CPU that is up, and changes nothing: threads run on any CPU. |
-| 204 | `sched_getaffinity(pid, size, mask)` | Every CPU that is up; 8 bytes. `EINVAL` for a size below 8, `ESRCH` for a thread not of the caller's process. |
+| 203 | `sched_setaffinity(pid, size, mask)` | Kept and obeyed: the thread waits and runs only on the CPUs of the mask (the first 64 are looked at), and the caller is moved before the call returns, as on Linux. A new thread has its creator's. `EINVAL` for a mask with no CPU that is up, `EFAULT`, `ESRCH`. |
+| 204 | `sched_getaffinity(pid, size, mask)` | The thread's mask, of the CPUs that are up; 8 bytes. `EINVAL` for a size below 8, `ESRCH` for a thread not of the caller's process. |
 | 217 | `getdents64(fd, buf, count)` | The next entries of a directory as `struct linux_dirent64`, "." and ".." first; 0 at the end. `EINVAL` if not one entry fits. |
 | 218 | `set_tid_address(ptr)` | Returns the thread ID. When the thread exits, zero is written to `ptr` and one futex waiter on it is woken. |
 | 221 | `fadvise64(fd, offset, len, advice)` | `posix_fadvise`: advice checked (`EINVAL` beyond `POSIX_FADV_NOREUSE`) and taken; files are in memory, so it changes nothing. `ESPIPE` for a pipe. |

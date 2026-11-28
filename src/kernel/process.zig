@@ -1174,6 +1174,29 @@ pub fn withThread(p: *Process, tid: u64, f: *const fn (*Process, *thread.Thread,
     return false;
 }
 
+/// The CPUs the thread `tid` of `p` may run on (0 for the caller), set to
+/// `set` first if that is given (`sched_setaffinity`). Null if `p` has no
+/// such thread.
+pub fn threadAffinity(p: *Process, tid: u64, set: ?u64) ?u64 {
+    const me = thread.current();
+    if (tid == 0 or tid == me.id) {
+        if (set) |mask| {
+            thread.setAffinity(me, mask);
+            thread.moveIfNotAllowed();
+        }
+        return thread.affinityOf(me);
+    }
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    var t = p.thread_list;
+    while (t) |one| : (t = one.proc_next) {
+        if (one.id != tid) continue;
+        if (set) |mask| thread.setAffinity(one, mask);
+        return thread.affinityOf(one);
+    }
+    return null;
+}
+
 /// Have the process `p` end with status `code`, as if it had called
 /// `exit_group`, the next time one of its threads comes through the
 /// kernel: at once for a thread that is running a program (it is
@@ -1622,6 +1645,7 @@ noinline fn newChildThread(child: *Process, frame: *const arch_syscall.Frame, ar
     t.gs_base = bases.gs;
     t.signal_mask = me.signal_mask;
     t.signal_stack = me.signal_stack;
+    t.affinity = thread.affinityOf(me); // as on Linux, a new thread's is its creator's
     t.comm = me.comm; // the name it was made with, as on Linux
     t.comm_len = me.comm_len;
     // A forked child keeps its registration (its copy of the area); one

@@ -506,6 +506,29 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.sched_setaffinity, 0, 8, @intFromPtr(&cpus)) == 0, 101);
     var one: u64 = 1;
     expect(lib.syscall(Sys.sched_setaffinity, tid, 8, @intFromPtr(&one)) == 0, 102); // a CPU that is up: accepted
+    {
+        // Kept, and obeyed: on each CPU it is kept to, it runs there (after
+        // a switch); a child made meanwhile has the same; then anywhere again.
+        var kept: u64 = 0;
+        expect(lib.syscall(Sys.sched_getaffinity, 0, 8, @intFromPtr(&kept)) == 8 and kept == 1, 216);
+        var on: u32 = 99;
+        for (0..@popCount(cpus)) |k| {
+            var only: u64 = @as(u64, 1) << @intCast(k);
+            expect(lib.syscall(Sys.sched_setaffinity, 0, 8, @intFromPtr(&only)) == 0, 217);
+            _ = lib.syscall(Sys.sched_yield, 0, 0, 0);
+            expect(lib.syscall(Sys.getcpu, @intFromPtr(&on), 0, 0) == 0 and on == k, 218);
+        }
+        const child = lib.syscall(Sys.fork, 0, 0, 0);
+        if (child == 0) {
+            var mine: u64 = 0;
+            _ = lib.syscall(Sys.sched_getaffinity, 0, 8, @intFromPtr(&mine));
+            lib.exit(if (mine == @as(u64, 1) << @intCast(@popCount(cpus) - 1)) 0 else 1);
+        }
+        var child_status: i32 = -1;
+        expect(lib.syscall6(Sys.wait4, child, @intFromPtr(&child_status), 0, 0, 0, 0) == child and child_status == 0, 219);
+        expect(lib.syscall(Sys.sched_setaffinity, 0, 8, @intFromPtr(&cpus)) == 0, 236);
+        expect(lib.syscall(Sys.sched_getaffinity, 0, 8, @intFromPtr(&kept)) == 8 and kept == cpus, 237);
+    }
     one = @as(u64, 1) << 63;
     expect(lib.syscall(Sys.sched_setaffinity, 0, 8, @intFromPtr(&one)) == lib.err(.INVAL) or cpus >> 63 == 1, 103); // none that is up
     expect(lib.syscall(Sys.sched_setaffinity, 0, 8, 8) == lib.err(.FAULT), 104);

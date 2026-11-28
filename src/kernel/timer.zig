@@ -1,8 +1,12 @@
 //! Kernel time in ticks, and timeouts.
 //!
-//! The timer interrupt calls `tick` `HZ` times a second. Each tick advances
-//! `now` and runs the callbacks of the timers that are due
-//! (`sync/timer_queue.zig` keeps them in order). Sleeping, waits with a
+//! Time in ticks is the monotonic clock (`clock.zig`) in units of
+//! `NS_PER_TICK`, so it goes on while no timer interrupt comes. The timer
+//! interrupt of every CPU calls `tick`, which runs the callbacks of the
+//! timers that are due (`sync/timer_queue.zig` keeps them in order). A CPU
+//! with nothing to run takes no timer interrupts (`thread.idleOnce`), but
+//! CPU 0 has one at the first timer's deadline (`idleNs`), and a timer
+//! armed while it waits so wakes it to look again (`add`). Sleeping, waits with a
 //! timeout and (later) driver and network timeouts are built on this.
 //!
 //! Callbacks run in the timer interrupt, with interrupts off and the timer
@@ -15,8 +19,16 @@
 //! stay until the callback is done with it (`docs/locking.md`).
 //!
 //! Resolution is one tick (10 ms). A timeout of `n` ticks fires at the
-//! n-th tick from now, which is between `n - 1` and `n` tick periods away;
-//! `sleepTicks` adds one so that a sleep is never shorter than asked.
+//! n-th tick boundary from now, which is between `n - 1` and `n` tick
+//! periods away; `sleepTicks` adds one so that a sleep is never shorter
+//! than asked.
+//!
+//! Every CPU's timer is one-shot (`arm`): set at each interrupt for the
+//! first timer's deadline and at most a tick away while the CPU runs
+//! threads, so that timers fire at their boundary and slices are counted;
+//! for the first deadline only on CPU 0 when it idles, and for nothing on
+//! the others. Arming a timer that is now the first sets the arming CPU's
+//! timer anew if it would come later, and wakes CPU 0 if it idles.
 
 const std = @import("std");
 const ipi = @import("../arch/x86_64/ipi.zig");
@@ -26,6 +38,9 @@ const timer_queue = @import("sync/timer_queue.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
 const assert = @import("debug/assert.zig");
 const cpu = @import("../arch/x86_64/cpu.zig");
+const clock = @import("clock.zig");
+const percpu = @import("../arch/x86_64/percpu.zig");
+const apic = @import("../arch/x86_64/apic.zig");
 
 pub const Timer = timer_queue.Timer;
 
@@ -36,13 +51,43 @@ pub const NS_PER_TICK = 1_000_000_000 / HZ;
 
 var lock: SpinLock = .{ .rank = .timer };
 var queue: timer_queue.Queue = .{};
+/// The tick `tick` last ran the timers for (for the panic report).
 var ticks: u64 = 0;
 
-/// Ticks since boot.
+/// Ticks since boot: the monotonic clock, in ticks.
 pub fn now() u64 {
-    const held = lock.acquire();
-    defer lock.release(held);
-    return ticks;
+    return clock.nanos() / NS_PER_TICK;
+}
+
+/// Longest a CPU waits with nothing to do before its timer comes anyway
+/// (`idleNs`).
+const IDLE_MAX_NS: u64 = 1_000_000_000;
+
+/// Set this CPU's timer (one-shot) to fire next: when the first kernel
+/// timer is due, and at most a tick from now while it runs threads (the
+/// scheduler counts its slices in ticks) or `IDLE_MAX_NS` while it idles.
+/// A CPU that idles and is not CPU 0 is set for nothing (`stop`): CPU 0
+/// keeps the timers. Interrupts off.
+pub fn arm(mode: enum { running, idle }) void {
+    const c = percpu.current();
+    if (mode == .idle and c.id != 0) {
+        c.timer_deadline = std.math.maxInt(u64);
+        apic.timerStop();
+        return;
+    }
+    const most: u64 = if (mode == .running) NS_PER_TICK else IDLE_MAX_NS;
+    const t = clock.nanos();
+    var ns = most;
+    {
+        const held = lock.acquire();
+        defer lock.release(held);
+        if (queue.head) |first| {
+            const due = first.deadline * NS_PER_TICK;
+            ns = if (due <= t) 1_000 else @min(due - t, most);
+        }
+    }
+    c.timer_deadline = t + ns;
+    apic.timerOneShot(ns);
 }
 
 /// Arm `timer` to fire `delay` ticks from now (at least one). It must not
@@ -51,7 +96,30 @@ pub fn add(timer: *Timer, delay: u64) void {
     const held = lock.acquire();
     defer lock.release(held);
     assert.check(.timer, !timer.armed, "arming a timer that is already armed", .{});
-    queue.add(timer, ticks + @max(delay, 1));
+    addLocked(timer, now() + @max(delay, 1));
+}
+
+/// Put `timer` in the queue, due at tick `deadline`, with the lock held;
+/// every timer is armed through here. If it is the first now: this CPU's
+/// timer comes by its deadline (set anew if it would come later); and if
+/// CPU 0 waits with nothing to do, its timer is set for later (or not at
+/// all), so it is woken to set it anew.
+fn addLocked(timer: *Timer, deadline: u64) void {
+    queue.add(timer, deadline);
+    if (queue.head != timer or !apic.timerReady()) return;
+    const due = deadline * NS_PER_TICK;
+    if (percpu.currentIfReady()) |me| {
+        if (due < me.timer_deadline) {
+            const t = clock.nanos();
+            const ns = if (due <= t) 1_000 else due - t;
+            me.timer_deadline = t + ns;
+            apic.timerOneShot(ns);
+        }
+    }
+    if (percpu.count() > 0) {
+        const zero = percpu.get(0);
+        if (@atomicLoad(bool, &zero.idle, .seq_cst) and percpu.currentIfReady() != zero) ipi.wake(zero);
+    }
 }
 
 /// Disarm `timer`. Returns true if it was still pending: its callback will
@@ -92,7 +160,7 @@ pub fn pending() usize {
 /// a thread a timer wakes can be chosen right away.
 pub fn tick() void {
     var held = lock.acquire();
-    ticks += 1;
+    ticks = now();
     while (queue.popExpired(ticks)) |timer| {
         // Not under the lock: the callback may arm timers itself.
         lock.release(held);
@@ -172,7 +240,7 @@ pub fn sleepTicks(n: u64) void {
     {
         const held = lock.acquire();
         defer lock.release(held);
-        queue.add(&sleeper.timer, ticks + n + 1);
+        addLocked(&sleeper.timer, now() + n + 1);
     }
     // An unrelated wake-up may end `block` early; only the timer ends the sleep.
     while (!sleeper.hasFired()) thread.block();
@@ -189,7 +257,7 @@ pub fn sleepTicksKillable(n: u64) bool {
     {
         const held = lock.acquire();
         defer lock.release(held);
-        queue.add(&sleeper.timer, ticks + n + 1);
+        addLocked(&sleeper.timer, now() + n + 1);
     }
     while (!sleeper.hasFired() and !thread.interrupted()) thread.block();
     sleeper.finish();

@@ -87,6 +87,10 @@ pub const PerCpu = extern struct {
     halts: u64 = 0,
     /// Timer interrupts this CPU has taken.
     ticks: u64 = 0,
+    /// When its timer is set to fire next (`clock.nanos`), or the largest
+    /// value for not at all: `timer.arm` sets it, and arming a kernel timer
+    /// due sooner sets the CPU's anew.
+    timer_deadline: u64 = std.math.maxInt(u64),
 
     // The VMM's (`vmm.zig`).
     /// The PML4 in this CPU's CR3, as `vmm.loadRoot` last set it.

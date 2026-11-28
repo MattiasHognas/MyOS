@@ -13,6 +13,7 @@
 //! every interrupt is a register write too. `x2apic` says which mode; the
 //! register functions below pick the access.
 
+const std = @import("std");
 const hpet = @import("../../drivers/hpet.zig");
 const acpi = @import("../../firmware/acpi.zig");
 const cpu = @import("cpu.zig");
@@ -198,7 +199,29 @@ pub fn timerInit(hz: u32) void {
     const elapsed = 0xFFFF_FFFF - readReg(0x390);
     ticks_per_ms = elapsed / 10;
 
-    timerStart(hz);
+    _ = hz;
+    @import("../../kernel/timer.zig").arm(.running); // one-shot, set again at every interrupt
+}
+
+/// Stop this CPU's timer: a CPU with nothing to run and no timer to keep
+/// (`thread.idleOnce`) is not interrupted for nothing.
+pub fn timerStop() void {
+    writeReg(0x320, @as(u32, TIMER_VECTOR) | (1 << 16)); // masked
+    writeReg(0x380, 0);
+}
+
+/// Have this CPU's timer fire once, `ns` nanoseconds from now (at least
+/// one count of the timer, at most what its 32 bits hold).
+pub fn timerOneShot(ns: u64) void {
+    const count = @max(1, @min(@as(u64, ticks_per_ms) * ns / 1_000_000, std.math.maxInt(u32)));
+    writeReg(0x3E0, 0x3); // divide the bus clock by 16
+    writeReg(0x320, @as(u32, TIMER_VECTOR)); // one-shot, unmasked
+    writeReg(0x380, @intCast(count));
+}
+
+/// True once `timerInit` has measured the timer.
+pub fn timerReady() bool {
+    return ticks_per_ms != 0;
 }
 
 /// Start this CPU's LAPIC timer firing `TIMER_VECTOR` `hz` times per second,

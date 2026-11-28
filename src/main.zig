@@ -182,13 +182,15 @@ fn findModule(name: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Timer interrupt handler, on every CPU: the boot CPU advances time and
-/// runs the timers that are due, and each CPU lets the scheduler preempt
-/// its current thread when the time slice is used up.
+/// Timer interrupt handler, on every CPU: it runs the timers that are due
+/// (on whichever CPU's interrupt comes first after their deadline), and
+/// lets the scheduler preempt its current thread when the time slice is
+/// used up.
 fn onTick(f: *idt.Frame) void {
     kernel.profile.sample(f.rip, f.cs & 3 == 3);
     if (comptime build_options.is_test) watchdog();
-    if (arch.x86_64.percpu.current().id == 0) kernel.timer.tick(); // first: a thread a timer wakes can run right away
+    kernel.timer.tick(); // first: a thread a timer wakes can run right away
+    kernel.timer.arm(.running); // one-shot: the next one (before a switch, which may idle)
     thread.tick();
 }
 

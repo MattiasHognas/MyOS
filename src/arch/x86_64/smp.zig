@@ -231,7 +231,7 @@ fn apMain() callconv(.c) noreturn {
     }
 
     checkTsc();
-    apic.timerStart(timer.HZ);
+    timer.arm(.running); // one-shot, set again at every interrupt
     c.runs_threads = true;
     percpu.register(c); // online: the boot CPU goes on to the next one
     pmm.initCpu(); // its caches of free pages and heap blocks

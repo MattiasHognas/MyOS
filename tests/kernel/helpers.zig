@@ -2022,11 +2022,13 @@ pub fn idleWithPreemptRequest() u32 {
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
     const c = percpu.current();
-    const before = c.ticks;
+    const before = clock.nanos();
     thread.requestPreemptHere();
     timer.sleepTicks(3); // with interrupts off, as a system call would
     if (percpu.current() != c) return 0; // woken elsewhere: nothing to measure
-    if (c.ticks - before < 2) return 1; // it idled with interrupts shut out
+    // Woken in time: the interrupt that ends the sleep got through (with
+    // interrupts shut out the sleep would not end at all, or late).
+    if (clock.nanos() - before > 20 * timer.NS_PER_TICK) return 1;
     if (c.preempt_requested) return 2;
     return 0;
 }
@@ -2789,8 +2791,11 @@ pub fn cpuChecks(want: usize) u32 {
     }
 
     // Every CPU takes its timer interrupt: from ring 0, through the common
-    // entry path, on its own stack, with its own GS base. Time itself
-    // advances once per tick, not once per CPU.
+    // entry path, on its own stack, with its own GS base (it has taken
+    // some since it came up). Time is the clock: it advances by the tick
+    // whoever takes the interrupts. A CPU with nothing to do takes none
+    // (CPU 0 one at the timer's deadline), so idling through this sleep
+    // they take no more than ticking would have.
     var ticks_before: [8]u64 = undefined;
     if (n > ticks_before.len) return 8;
     for (0..n) |i| ticks_before[i] = @atomicLoad(u64, &percpu.get(i).ticks, .monotonic);
@@ -2804,7 +2809,7 @@ pub fn cpuChecks(want: usize) u32 {
     for (0..n) |i| {
         const c = percpu.get(i);
         const took = @atomicLoad(u64, &c.ticks, .monotonic) - ticks_before[i];
-        if (took < 8 or took > 15) return @intCast(20 + i);
+        if (c.ticks == 0 or took > 15) return @intCast(20 + i);
         if (i != 0 and c.halts == 0) return @intCast(40 + i); // it idles through the scheduler
     }
     return 0;
