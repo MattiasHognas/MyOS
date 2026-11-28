@@ -2426,8 +2426,15 @@ fn sysPoll(fds: u64, count: u64, timeout_ms: u64) u64 {
     if (count > proc.MAX_FILES) return err(.INVAL);
     const timeout: i32 = @truncate(@as(i64, @bitCast(timeout_ms)));
     const deadline: ?u64 = if (timeout < 0) null else deadlineAfter(timer.msToTicks(@intCast(timeout)));
+    // Hooked to each object it watches (`readiness.zig`), on the first
+    // look, as Linux's poll: only their changes wake it.
+    var waiter = readiness.Waiter.init();
+    var hooks: Hooks = .{};
+    defer hooks.release();
+    hooks.reserve(count) catch return err(.NOMEM);
+    var first = true;
     while (true) {
-        const seq = readiness.now(); // before looking: a change after it ends the wait
+        waiter.arm(); // before looking: a change after it ends the wait
         var ready: u64 = 0;
         for (0..count) |i| {
             const at = fds + i * @sizeOf(abi.PollFd);
@@ -2435,6 +2442,7 @@ fn sysPoll(fds: u64, count: u64, timeout_ms: u64) u64 {
             entry.revents = 0;
             if (entry.fd >= 0) {
                 if (getFile(@intCast(entry.fd))) |of| {
+                    if (first) hooks.add(of, &waiter); // before its state is looked at
                     entry.revents = pollState(of, entry.events);
                     putFile(of);
                 } else entry.revents = abi.POLL.NVAL;
@@ -2442,15 +2450,72 @@ fn sysPoll(fds: u64, count: u64, timeout_ms: u64) u64 {
             if (entry.revents != 0) ready += 1;
             if (!toUser(at, entry)) return err(.FAULT);
         }
+        first = false;
         if (ready != 0) return ready;
         // Nothing yet: until one of the objects reports a change.
-        switch (waitTill(seq, deadline)) {
+        switch (readiness.wait(&waiter, deadline)) {
             .changed => {},
             .timed_out => return 0,
             .interrupted => return err(.INTR),
         }
     }
 }
+
+/// What a waiter in `poll` or `epoll_wait` hooks to for the object behind
+/// `of`; null for what is always ready or never changes (files, devices,
+/// directories). The hook keeps the object alive, not the open file.
+fn sourceOf(of: *OpenFile) ?*readiness.Source {
+    return switch (of.kind) {
+        .pipe_read, .pipe_write, .pipe_both => kpipe.sourceOf(of.pipe),
+        .console => &tty.source,
+        .eventfd => &of.eventfd.source,
+        .inotify => kinotify.sourceOf(of.inotify),
+        // A signalfd reports its reader's signals: the caller's process.
+        .signalfd => if (thread.current().process) |p| &p.signal_source else null,
+        else => null,
+    };
+}
+
+/// The hooks of one waiter, one for each object it watches: a few in
+/// place, more from the heap.
+const Hooks = struct {
+    small: [8]readiness.Hook = undefined,
+    big: []readiness.Hook = &.{},
+    n: usize = 0,
+
+    fn reserve(self: *Hooks, count: usize) error{OutOfMemory}!void {
+        if (count > self.small.len and count > self.big.len) {
+            heap.allocator.free(self.big);
+            self.big = &.{};
+            self.big = try heap.allocator.alloc(readiness.Hook, count);
+        }
+    }
+
+    fn slots(self: *Hooks) []readiness.Hook {
+        return if (self.big.len != 0) self.big else &self.small;
+    }
+
+    /// Hook `w` to the object of `of`, if it has one (and room is left).
+    fn add(self: *Hooks, of: *OpenFile, w: *readiness.Waiter) void {
+        const s = sourceOf(of) orelse return;
+        const all = self.slots();
+        if (self.n == all.len) return;
+        readiness.watch(&all[self.n], s, w);
+        self.n += 1;
+    }
+
+    /// Take every hook off again (and keep the room).
+    fn clear(self: *Hooks) void {
+        for (self.slots()[0..self.n]) |*h| readiness.unwatch(h);
+        self.n = 0;
+    }
+
+    fn release(self: *Hooks) void {
+        self.clear();
+        heap.allocator.free(self.big);
+        self.big = &.{};
+    }
+};
 
 /// What `poll` reports for an open file, of the events asked for; hang-up
 /// and error are reported whether asked for or not.
@@ -2639,8 +2704,12 @@ fn signalfdRead(of: *OpenFile, ptr: u64, len: u64) u64 {
     const t = thread.current();
     const p = t.process orelse return err(.BADF);
     var done: u64 = 0;
+    var waiter = readiness.Waiter.init();
+    var hook: readiness.Hook = .{};
+    readiness.watch(&hook, &p.signal_source, &waiter);
+    defer readiness.unwatch(&hook);
     while (true) {
-        const seq = readiness.now(); // before looking: a signal after it ends the wait
+        waiter.arm(); // before looking: a signal after it ends the wait
         const mask = @atomicLoad(u64, &of.signal_mask, .acquire);
         while (done + RECORD <= len) {
             const got = signal.take(t, p, mask) orelse break;
@@ -2660,7 +2729,7 @@ fn signalfdRead(of: *OpenFile, ptr: u64, len: u64) u64 {
         }
         if (done != 0) return done;
         if (nonblocking(of)) return err(.AGAIN);
-        switch (readiness.waitForChange(seq, null)) {
+        switch (readiness.wait(&waiter, null)) {
             .changed, .timed_out => {},
             .interrupted => return err(.INTR),
         }
@@ -2889,12 +2958,23 @@ fn sysEpollWait(epfd: u64, events_ptr: u64, max: u64, timeout_ms: i64, sigmask_p
     var small: [16]kepoll.Interest = undefined;
     var big: []kepoll.Interest = &.{};
     defer heap.allocator.free(big);
+    // Hooked to the instance itself (`epoll_ctl` changes it) and to each
+    // object it watches, anew on each look (what it watches may change
+    // meanwhile): only their changes wake it.
+    var waiter = readiness.Waiter.init();
+    var hooks: Hooks = .{};
+    defer hooks.release();
+    var self_hook: readiness.Hook = .{};
+    readiness.watch(&self_hook, kepoll.sourceOf(ep_file.epoll), &waiter);
+    defer readiness.unwatch(&self_hook);
     while (true) {
-        const seq = readiness.now(); // before looking: a change after it ends the wait
+        waiter.arm(); // before looking: a change after it ends the wait
         const watched = kepoll.snapshot(ep_file.epoll, &small) orelse blk: {
             if (big.len == 0) big = heap.allocator.alloc(kepoll.Interest, kepoll.MAX_WATCHED) catch return err(.NOMEM);
             break :blk kepoll.snapshot(ep_file.epoll, big).?;
         };
+        hooks.clear();
+        hooks.reserve(watched.len) catch return err(.NOMEM);
         var n: u64 = 0;
         for (watched) |w| {
             if (w.disabled or n == @as(u64, @intCast(max_events))) continue;
@@ -2907,6 +2987,7 @@ fn sysEpollWait(epfd: u64, events_ptr: u64, max: u64, timeout_ms: i64, sigmask_p
                 kepoll.dropStale(ep_file.epoll, w.fd, w.file); // another open file under the number now
                 continue;
             }
+            hooks.add(of, &waiter); // before its state is looked at
             const asked: i16 = @truncate(@as(i32, @bitCast(w.events & (abi.EPOLL.IN | abi.EPOLL.OUT | abi.EPOLL.PRI))));
             const version = objectVersion(of);
             const ready = pollState(of, asked);
@@ -2921,7 +3002,7 @@ fn sysEpollWait(epfd: u64, events_ptr: u64, max: u64, timeout_ms: i64, sigmask_p
             n += 1;
         }
         if (n != 0) return n;
-        switch (waitTill(seq, deadline)) {
+        switch (readiness.wait(&waiter, deadline)) {
             .changed => {},
             .timed_out => return 0,
             .interrupted => return err(.INTR),
@@ -2934,14 +3015,6 @@ fn sysEpollWait(epfd: u64, events_ptr: u64, max: u64, timeout_ms: i64, sigmask_p
 /// `timer.sleepTicks`). 0 ticks is no wait at all.
 fn deadlineAfter(ticks: u64) u64 {
     return timer.now() + if (ticks == 0) 0 else ticks + 1;
-}
-
-/// Wait for a change any poller might care about, until the tick
-/// `deadline` (null: for ever).
-fn waitTill(seq: u64, deadline: ?u64) readiness.Outcome {
-    const ticks: ?u64 = if (deadline) |d| d -| timer.now() else null;
-    if (ticks != null and ticks.? == 0) return .timed_out;
-    return readiness.waitForChange(seq, ticks);
 }
 
 /// How many times the object behind `of` has changed (pipe, terminal,

@@ -91,6 +91,8 @@ pub const Instance = struct {
     /// Moves on with every event, for edge-triggered `epoll`.
     version: u64 = 0,
     readers: WaitQueue = .{},
+    /// Who waits for it in `poll` and the rest.
+    source: readiness.Source = .{},
     next: ?*Instance = null,
 };
 
@@ -133,7 +135,17 @@ pub fn destroy(inst: *Instance) void {
         heap.allocator.destroy(one);
     }
     freeEvents(inst.head);
+    inst.source.retire(freeInstance);
+}
+
+fn freeInstance(s: *readiness.Source) void {
+    const inst: *Instance = @fieldParentPtr("source", s);
     heap.allocator.destroy(inst);
+}
+
+/// What waits for `inst` in `poll` hooks to.
+pub fn sourceOf(inst: *Instance) *readiness.Source {
+    return &inst.source;
 }
 
 fn freeEvents(first: ?*Event) void {
@@ -224,7 +236,7 @@ fn enqueueLocked(inst: *Instance, e: *Event) void {
     inst.queued += 1;
     inst.version +%= 1;
     _ = inst.readers.wakeAll();
-    readiness.changed();
+    inst.source.changed();
 }
 
 /// A new cookie for the two events of one rename.

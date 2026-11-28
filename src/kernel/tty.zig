@@ -41,12 +41,15 @@ var show: ?*const fn ([]const u8) void = null;
 /// shell reports one killed by that signal.
 pub const INTERRUPTED = 128 + 2;
 
+/// Who waits for the terminal in `poll` and the rest.
+pub var source: readiness.Source = .{};
+
 /// Wake the threads waiting to read, and the pollers: what there is to
 /// read may have changed. With the lock.
 fn wakeReaders() void {
     _ = readers.wakeAll();
     version +%= 1;
-    readiness.changed();
+    source.changed();
 }
 
 /// Moves on whenever what there is to read may have changed: for

@@ -78,6 +78,7 @@ pub const kernel = struct {
     pub const fifo = @import("kernel/fifo.zig");
     pub const reclock = @import("kernel/reclock.zig");
     pub const inotify = @import("kernel/inotify.zig");
+    pub const readiness = @import("kernel/readiness.zig");
     pub const random_core = @import("kernel/random_core.zig");
     pub const syscall = @import("kernel/syscall.zig");
     pub const thread = @import("kernel/thread.zig");

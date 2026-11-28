@@ -263,6 +263,11 @@ fn idleWithPreemptRequest() TestError!void {
     try expectChecks("idle with a switch request", helpers.idleWithPreemptRequest());
 }
 
+/// Waiters woken only by the objects they watch.
+fn readinessPerObject() TestError!void {
+    try expectChecks("readiness per object", helpers.readinessPerObject());
+}
+
 /// One thread alone on a CPU: no tick there; two: slices again.
 fn tickWhenAlone() TestError!void {
     try expectChecks("tick when alone", helpers.tickWhenAlone());
@@ -2270,6 +2275,7 @@ fn runCases() noreturn {
         .{ .name = "kernel timers (order, expiry, cancel, sleep)", .func = timers },
         .{ .name = "an idle CPU takes interrupts with a request to switch threads left standing", .func = idleWithPreemptRequest },
         .{ .name = "a thread alone on a CPU takes no ticks; a second one brings them back", .func = tickWhenAlone },
+        .{ .name = "poll waiters are woken only by the objects they watch; retired objects outlive their waiters", .func = readinessPerObject },
         .{ .name = "mutex exclusion and hand-off under preemption", .func = mutexes },
         .{ .name = "keyboard readers wait on a queue", .func = keyboardReaders },
         .{ .name = "process exit status outlives the process; early exit, shared and no waiters", .func = processWaiting },

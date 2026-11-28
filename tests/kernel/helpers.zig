@@ -2018,6 +2018,73 @@ pub fn quiesce() void {
 /// tick runs the timers, a sleep then never ended. Sleeps three ticks
 /// with the request standing and checks that this CPU took timer
 /// interrupts meanwhile. Returns 0, or the number of the first failing check.
+const readiness = kernel_root.kernel.readiness;
+var rd_a: readiness.Source = .{};
+var rd_b: readiness.Source = .{};
+var rd_wakes: std.atomic.Value(u32) = .init(0);
+var rd_stop: std.atomic.Value(bool) = .init(false);
+var rd_hooked: std.atomic.Value(bool) = .init(false);
+var rd_done: usize = 0;
+var rd_waiter_q: WaitQueue = .{};
+var rd_freed: u32 = 0;
+
+fn rdWaiter() void {
+    var w = readiness.Waiter.init();
+    var hook: readiness.Hook = .{};
+    readiness.watch(&hook, &rd_a, &w);
+    rd_hooked.store(true, .release);
+    while (true) {
+        w.arm();
+        if (rd_stop.load(.acquire)) break;
+        _ = readiness.wait(&w, null);
+        _ = rd_wakes.fetchAdd(1, .acq_rel);
+    }
+    readiness.unwatch(&hook);
+    _ = cpu.saveAndDisableInterrupts(); // restored when the thread exits
+    signalDone(&rd_done, &rd_waiter_q);
+}
+
+fn rdFree(_: *readiness.Source) void {
+    rd_freed += 1;
+}
+
+/// Each object keeps who waits for it (`readiness.zig`): a waiter hooked
+/// to one object is not woken by changes to another, is woken by its own;
+/// and an object retired while hooked is freed when the last hook goes.
+/// Returns 0, or the first failing check.
+pub fn readinessPerObject() u32 {
+    rd_a = .{};
+    rd_b = .{};
+    rd_wakes.store(0, .release);
+    rd_stop.store(false, .release);
+    rd_hooked.store(false, .release);
+    rd_done = 0;
+    _ = thread.spawn(rdWaiter, null) catch return 1;
+    while (!rd_hooked.load(.acquire)) timer.sleepTicks(1);
+    timer.sleepTicks(2); // it waits now
+    for (0..100) |_| rd_b.changed();
+    timer.sleepTicks(3);
+    if (rd_wakes.load(.acquire) != 0) return 2; // woken by another object's changes
+    rd_a.changed();
+    timer.sleepTicks(3);
+    if (rd_wakes.load(.acquire) != 1) return 3; // its own woke it, once
+    // Retired while hooked: not freed yet; freed when the hook goes.
+    rd_freed = 0;
+    rd_a.retire(rdFree);
+    if (rd_freed != 0) return 4;
+    timer.sleepTicks(3);
+    if (rd_wakes.load(.acquire) != 2) return 5; // the retirement woke it
+    rd_stop.store(true, .release);
+    rd_a.changed();
+    waitForDone(&rd_done, 1, &rd_waiter_q);
+    if (rd_freed != 1) return 6;
+    // Nobody hooked: freed at once.
+    rd_freed = 0;
+    rd_b.retire(rdFree);
+    if (rd_freed != 1) return 7;
+    return 0;
+}
+
 var alone_stop: std.atomic.Value(bool) = .init(false);
 var alone_turns: [2]std.atomic.Value(u64) = .{ .init(0), .init(0) };
 var alone_done: usize = 0;

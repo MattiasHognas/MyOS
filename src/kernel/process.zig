@@ -315,6 +315,10 @@ pub const Process = struct {
     /// Moves on with every signal sent to the process or one of its
     /// threads: for edge-triggered `epoll` on a `signalfd`.
     signal_version: std.atomic.Value(u64) = .init(0),
+    /// Who waits for its signals through a signalfd (`readiness.zig`): its
+    /// own threads only (a signalfd reports its reader's signals), so the
+    /// process outlives them.
+    signal_source: @import("readiness.zig").Source = .{},
     /// Its regions of memory, `brk` heap and the lock for them and its
     /// page tables (`user_memory.zig`).
     mem: user_memory.UserMemory = .{},

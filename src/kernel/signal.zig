@@ -344,7 +344,7 @@ pub fn sendLocked(p: *Process, t: ?*Thread, sig: u32, info: ?sf.SigInfo) SendErr
         _ = pending_bits.fetchOr(bit(sig), .acq_rel);
     }
     _ = p.signal_version.fetchAdd(1, .monotonic);
-    readiness.changed(); // a signalfd may be waited on
+    p.signal_source.changed(); // a signalfd may be waited on
     if (t) |one| return thread.interrupt(one);
     // Wake a thread that may take it: one that does not block it, if
     // there is one (it may be waiting in the kernel, or running a program

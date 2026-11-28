@@ -8,8 +8,9 @@
 //!
 //! An epoll instance is a list of descriptors with the events each is
 //! watched for, and `epoll_wait` reports those that are ready. Readiness
-//! is what `poll` sees (`syscall.pollState`), looked at again when an
-//! object reports a change (`readiness.zig`). A watch is on the open file
+//! is what `poll` sees (`syscall.pollState`), looked at again when one of
+//! the watched objects reports a change (`readiness.zig`: `epoll_wait`
+//! hooks to each while it waits). A watch is on the open file
 //! the descriptor had when it was added: if the descriptor is closed, or
 //! now refers to another open file, the watch ends. Edge-triggered
 //! watching (`EPOLLET`) reports a ready file once, and again only after
@@ -37,7 +38,14 @@ pub const EventFd = struct {
     writers: WaitQueue = .{},
     /// Moves on with every read and write: for edge-triggered `epoll`.
     version: u64 = 0,
+    /// Who waits for it in `poll` and the rest.
+    source: readiness.Source = .{},
 };
+
+fn freeEventFd(s: *readiness.Source) void {
+    const e: *EventFd = @fieldParentPtr("source", s);
+    heap.allocator.destroy(e);
+}
 
 /// The most the counter can hold.
 pub const EVENTFD_MAX: u64 = std.math.maxInt(u64) - 1;
@@ -49,7 +57,7 @@ pub fn createEventFd(initial: u32, semaphore: bool) error{OutOfMemory}!*EventFd 
 }
 
 pub fn destroyEventFd(e: *EventFd) void {
-    heap.allocator.destroy(e);
+    e.source.retire(freeEventFd);
 }
 
 pub const Result = union(enum) { value: u64, again, killed };
@@ -67,7 +75,7 @@ pub fn eventRead(e: *EventFd, nonblock: bool) Result {
     e.value -= taken;
     _ = e.writers.wakeAll();
     e.version +%= 1;
-    readiness.changed();
+    e.source.changed();
     return .{ .value = taken };
 }
 
@@ -83,7 +91,7 @@ pub fn eventWrite(e: *EventFd, n: u64, nonblock: bool) Result {
     e.value += n;
     _ = e.readers.wakeAll();
     e.version +%= 1;
-    readiness.changed();
+    e.source.changed();
     return .{ .value = n };
 }
 
@@ -120,7 +128,15 @@ pub const Interest = struct {
 pub const Epoll = struct {
     lock: SpinLock = .{ .rank = .condition },
     list: std.ArrayListUnmanaged(Interest) = .empty,
+    /// Changed by `epoll_ctl`: an `epoll_wait` that waits hooks to what
+    /// the list holds now.
+    source: readiness.Source = .{},
 };
+
+/// What an `epoll_wait` on `ep` hooks to besides what it watches.
+pub fn sourceOf(ep: *Epoll) *readiness.Source {
+    return &ep.source;
+}
 
 pub fn createEpoll() error{OutOfMemory}!*Epoll {
     const ep = try heap.allocator.create(Epoll);
@@ -163,6 +179,7 @@ pub fn control(ep: *Epoll, op: Op, fd: u32, file: u64, events: u32, data: u64) C
     }
     const held = ep.lock.acquire();
     defer ep.lock.release(held);
+    defer ep.source.changed(); // a waiter looks at the list again
     const at: ?usize = for (ep.list.items, 0..) |w, i| {
         if (w.fd == fd) break i;
     } else null;

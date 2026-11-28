@@ -42,6 +42,8 @@ pub const Pipe = struct {
     /// Moves on whenever what `state` says may have changed: for
     /// edge-triggered `epoll`.
     version: u64 = 0,
+    /// Who waits for it in `poll` and the rest (`readiness.zig`).
+    source: readiness.Source = .{},
     /// The FIFO this is the pipe of (`fifo.zig`), 0 for a plain pipe.
     /// Set before anyone else can see the pipe.
     fifo_id: u64 = 0,
@@ -50,7 +52,13 @@ pub const Pipe = struct {
 /// The pipe's state may have changed: tell its pollers. With the lock.
 fn moved(p: *Pipe) void {
     p.version +%= 1;
-    readiness.changed();
+    p.source.changed();
+}
+
+/// Free the pipe once nobody waits on it either (`readiness.retire`).
+fn free(s: *readiness.Source) void {
+    const p: *Pipe = @fieldParentPtr("source", s);
+    heap.allocator.destroy(p);
 }
 
 /// `Pipe.version`, for `epoll`.
@@ -96,7 +104,12 @@ pub fn createEmpty() error{OutOfMemory}!*Pipe {
 /// Free a pipe nobody can reach (no end open): `createEmpty`'s, unused or
 /// with its last end closed by `closeEndKeep`.
 pub fn destroyUnused(p: *Pipe) void {
-    heap.allocator.destroy(p);
+    p.source.retire(free);
+}
+
+/// What waits for `p` in `poll` hooks to.
+pub fn sourceOf(p: *Pipe) *readiness.Source {
+    return &p.source;
 }
 
 pub fn setFifo(p: *Pipe, id: u64) void {
@@ -162,7 +175,7 @@ pub fn closeEnd(p: *Pipe, end: End) void {
         break :blk p.readers == 0 and p.writers == 0;
     };
     // Nobody can reach it any more: both ends' last references are gone.
-    if (gone) heap.allocator.destroy(p);
+    if (gone) p.source.retire(free);
 }
 
 /// Take up to `dst.len` bytes out. Waits while the pipe is empty and has

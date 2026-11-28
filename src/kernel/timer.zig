@@ -255,6 +255,29 @@ pub const WakeTimer = struct {
     }
 };
 
+/// Block the calling thread until `ctx.done()` is true, a signal comes or
+/// the process ends (`interrupted`), or the tick `deadline` has come (null:
+/// no deadline). Whoever makes `done` true wakes the thread
+/// (`thread.wake`); it is looked at again after every wake-up.
+pub fn blockUntil(deadline: ?u64, ctx: anytype) enum { done, timed_out, interrupted } {
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    var sleeper = WakeTimer.init(thread.current());
+    if (deadline) |d| {
+        if (now() >= d) return if (ctx.done()) .done else .timed_out;
+        const held = lock.acquire();
+        defer lock.release(held);
+        addLocked(&sleeper.timer, d);
+    }
+    defer if (deadline != null) sleeper.finish();
+    while (true) {
+        if (ctx.done()) return .done;
+        if (thread.interrupted()) return .interrupted;
+        if (deadline != null and sleeper.hasFired()) return .timed_out;
+        thread.block();
+    }
+}
+
 /// Block the calling thread for at least `n` tick periods. Other threads
 /// run meanwhile; if none is ready the CPU idles. Not for interrupt
 /// handlers.
