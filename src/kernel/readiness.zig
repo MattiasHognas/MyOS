@@ -52,12 +52,16 @@ pub const Waiter = struct {
     }
 };
 
-/// A waiter's place on one object's source.
+/// A waiter's place on one object's source: a thread to wake, or (an
+/// epoll watch, which stays between calls) a function to call. `notify`
+/// runs with the source's lock held, so it takes only locks of a rank
+/// after `readiness`.
 pub const Hook = struct {
     next: ?*Hook = null,
     prev: ?*Hook = null,
     source: ?*Source = null,
     waiter: ?*Waiter = null,
+    notify: ?*const fn (*Hook) void = null,
 };
 
 pub const Source = struct {
@@ -84,6 +88,10 @@ pub const Source = struct {
     fn fireAllLocked(self: *Source) void {
         var h = self.hooks;
         while (h) |one| : (h = one.next) {
+            if (one.notify) |f| {
+                f(one);
+                continue;
+            }
             const w = one.waiter.?;
             w.fired.store(true, .seq_cst);
             thread.wake(w.thread);
@@ -112,6 +120,16 @@ pub fn watch(h: *Hook, s: *Source, w: *Waiter) void {
     const held = s.lock.acquire();
     defer s.lock.release(held);
     h.* = .{ .source = s, .waiter = w, .next = s.hooks };
+    if (s.hooks) |first| first.prev = h;
+    @atomicStore(?*Hook, &s.hooks, h, .seq_cst);
+    s.hooked += 1;
+}
+
+/// Hook `notify` to `s`, to be called at each change (an epoll watch).
+pub fn watchCall(h: *Hook, s: *Source, notify: *const fn (*Hook) void) void {
+    const held = s.lock.acquire();
+    defer s.lock.release(held);
+    h.* = .{ .source = s, .notify = notify, .next = s.hooks };
     if (s.hooks) |first| first.prev = h;
     @atomicStore(?*Hook, &s.hooks, h, .seq_cst);
     s.hooked += 1;

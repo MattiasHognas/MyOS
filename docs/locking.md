@@ -89,17 +89,19 @@ above it.
 1. Process-tree lock
 2. A process's address-space lock, then its descriptor-table lock, then a memory object's lock (`memfd.zig`; a page fault of a shared mapping takes it)
 3. The FIFO table's lock (`fifo.zig`), before a pipe's
-4. A condition's lock (including a mutex's internal lock)
-5. A second futex bucket's lock, taken by `requeue` while it holds the first, the one at the lower address first (`condition_nested`)
-6. The pollers' lock (`readiness.zig`)
-7. Timer lock
-8. Scheduler lock
-9. A CPU's heap-cache lock (never two of them)
-10. Heap lock, kernel-stack lock or device-window lock (never two of them)
-11. A CPU's page-cache lock (never two of them)
-12. Page-allocator lock
-13. Random-generator lock
-14. Console lock
+4. The epoll registry's lock (`epoll.zig`: which watches are on which open file), before an epoll instance's own
+5. A condition's lock (including a mutex's internal lock and an epoll instance's)
+6. A second futex bucket's lock, taken by `requeue` while it holds the first, the one at the lower address first (`condition_nested`)
+7. An object's pollers' lock (`readiness.zig`)
+8. An epoll instance's ready-list lock, taken when a watched object changes, holding the object's pollers' lock (`epoll_ready`)
+9. Timer lock
+10. Scheduler lock
+11. A CPU's heap-cache lock (never two of them)
+12. Heap lock, kernel-stack lock or device-window lock (never two of them)
+13. A CPU's page-cache lock (never two of them)
+14. Page-allocator lock
+15. Random-generator lock
+16. Console lock
 
 Two locks of the same rank are never held together either: not two
 conditions' locks, not two regions' locks.

@@ -23,6 +23,10 @@ pub const Rank = enum(u8) {
     memory_object,
     /// The FIFO table (`fifo.zig`): taken before a pipe's lock.
     fifo_table,
+    /// Which epoll watches are on which open file (`epoll.zig`): taken by
+    /// `epoll_ctl`, the close of an open file and of an epoll instance,
+    /// before the instance's own lock.
+    epoll_registry,
     /// A condition some thread waits for, with the wait queue for it: the
     /// keyboard buffer, a mutex's owner. The default.
     condition,
@@ -32,6 +36,9 @@ pub const Rank = enum(u8) {
     /// The pollers' wait queue (`readiness.zig`), which objects tell of
     /// changes holding their own condition lock.
     readiness,
+    /// An epoll instance's ready list, which a watched object's change
+    /// puts a watch on holding the object's `readiness` lock.
+    epoll_ready,
     /// The timer queue and the tick count.
     timer,
     /// The ready queue and every thread's scheduling state.
@@ -59,7 +66,7 @@ pub const Stack = extern struct {
     len: u32 = 0,
 
     /// More than the deepest nesting the lock order allows for.
-    pub const capacity = 16;
+    pub const capacity = 18;
 
     pub const PushError = error{
         /// The lock's rank is not higher than that of the innermost lock held.

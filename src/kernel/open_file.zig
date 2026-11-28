@@ -80,6 +80,9 @@ pub const OpenFile = struct {
     /// Set once `flock` has been asked for on it: its locks are given up
     /// when it goes (`destroy`).
     locked: bool = false,
+    /// The epoll watches on it (`epoll.zig`, under its registry lock):
+    /// they end with it.
+    epoll_watches: ?*epoll.Watch = null,
     /// For a thread's `comm` in `/proc` opened for writing: whose name a
     /// write sets.
     comm_target: ?struct { pid: u64, tid: u64 } = null,
@@ -145,6 +148,7 @@ fn readMemory(node: *const vfs.Node, offset: u64, buf: []u8) usize {
 /// Free an open file whose last reference is gone, and tell what it was
 /// open on.
 pub fn destroy(of: *OpenFile) void {
+    if (@atomicLoad(?*epoll.Watch, &of.epoll_watches, .acquire) != null) epoll.forgetFile(&of.epoll_watches);
     if (@atomicLoad(bool, &of.locked, .acquire)) {
         flock.releaseAll(id(of));
         @import("reclock.zig").releaseOwner(.{ .open_file = id(of) }, null); // its OFD locks

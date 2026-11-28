@@ -78,6 +78,18 @@ fn signaller(fd: usize) callconv(.c) u32 {
     return 0;
 }
 
+var adder_ep: u64 = 0;
+var adder_fd: u64 = 0;
+
+/// Adds a pipe that is readable already to the instance another thread
+/// waits on for ever: the watch goes on the ready list and wakes it.
+fn adder(_: usize) callconv(.c) u32 {
+    const ts: abi.TimeSpec = .{ .sec = 0, .nsec = 30_000_000 };
+    _ = lib.syscall(Sys.nanosleep, @intFromPtr(&ts), 0, 0);
+    _ = ctl(adder_ep, EPOLL.CTL_ADD, adder_fd, EPOLL.IN, 400);
+    return 0;
+}
+
 pub fn main() noreturn {
     // --- eventfd: a counter.
     const efd = lib.syscall(Sys.eventfd2, 3, abi.EFD.NONBLOCK, 0);
@@ -192,6 +204,40 @@ pub fn main() noreturn {
     expect(read8(@intCast(p4[0])) == 5, 73);
     while (thread_tid.load(.acquire) != 0) _ = lib.syscall6(Sys.futex, @intFromPtr(&thread_tid), abi.FUTEX.WAIT, thread_tid.load(.acquire), 0, 0, 0);
     for (p4) |fd| _ = lib.close(@intCast(fd));
+
+    // A watch added by another thread while this one waits for ever (it
+    // was not there when the wait began); and of many watched, only what
+    // is ready is reported.
+    {
+        const ep2 = lib.syscall(Sys.epoll_create1, 0, 0, 0);
+        var quiet: [16][2]i32 = undefined;
+        for (&quiet, 0..) |*q, i| {
+            expect(lib.syscall(Sys.pipe2, @intFromPtr(q), 0, 0) == 0, 80);
+            expect(ctl(ep2, EPOLL.CTL_ADD, @intCast(q[0]), EPOLL.IN, 1000 + i) == 0, 81);
+        }
+        var p5: [2]i32 = undefined;
+        expect(lib.syscall(Sys.pipe2, @intFromPtr(&p5), 0, 0) == 0, 82);
+        _ = lib.syscall(Sys.write, @intCast(p5[1]), @intFromPtr("a"), 1);
+        adder_ep = ep2;
+        adder_fd = @intCast(p5[0]);
+        (top - 1)[0] = @intFromPtr(&adder);
+        (top - 2)[0] = 0;
+        expect(!lib.isError(clone_raw(flags, @intFromPtr(top - 2), @intFromPtr(&thread_tid), @intFromPtr(&thread_tid), @intFromPtr(&thread_tls))), 83);
+        expect(wait(ep2, -1) == 1 and events[0].data == 400, 84);
+        while (thread_tid.load(.acquire) != 0) _ = lib.syscall6(Sys.futex, @intFromPtr(&thread_tid), abi.FUTEX.WAIT, thread_tid.load(.acquire), 0, 0, 0);
+        // One of the quiet ones written: that one only.
+        _ = lib.syscall(Sys.write, @intCast(quiet[9][1]), @intFromPtr("b"), 1);
+        const got = wait(ep2, 0);
+        expect(got == 2, 85); // it, and the pipe from before (level-triggered, still readable)
+        expect(events[0].data + events[1].data == 1009 + 400, 86);
+        for (quiet) |q| for (q) |fd| {
+            _ = lib.close(@intCast(fd));
+        };
+        // Closed: their watches ended with them.
+        expect(wait(ep2, 0) == 1 and events[0].data == 400, 87);
+        for (p5) |fd| _ = lib.close(@intCast(fd));
+        expect(wait(ep2, 0) == 0 and lib.close(ep2) == 0, 88);
+    }
 
     for ([_]u64{ efd, sem, ep, file }) |fd| expect(lib.close(fd) == 0, 50);
     lib.exit(0);

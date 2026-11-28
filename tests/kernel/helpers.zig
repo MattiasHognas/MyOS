@@ -2909,9 +2909,8 @@ pub fn cpuChecks(want: usize) u32 {
         }
     }
 
-    // Every CPU takes its timer interrupt: from ring 0, through the common
-    // entry path, on its own stack, with its own GS base (it has taken
-    // some since it came up). Time is the clock: it advances by the tick
+    // Timer interrupts: from ring 0, through the common entry path, on
+    // the CPU's own stack, with its own GS base. Time is the clock: it advances by the tick
     // whoever takes the interrupts. A CPU with nothing to do takes none
     // (CPU 0 one at the timer's deadline), so idling through this sleep
     // they take no more than ticking would have.
@@ -2928,7 +2927,9 @@ pub fn cpuChecks(want: usize) u32 {
     for (0..n) |i| {
         const c = percpu.get(i);
         const took = @atomicLoad(u64, &c.ticks, .monotonic) - ticks_before[i];
-        if (c.ticks == 0 or took > 15) return @intCast(20 + i);
+        // (Not that every CPU has taken one: one that has never run a
+        // thread for a whole tick, idle since it came up, has taken none.)
+        if (took > 15) return @intCast(20 + i);
         if (i != 0 and c.halts == 0) return @intCast(40 + i); // it idles through the scheduler
     }
     return 0;

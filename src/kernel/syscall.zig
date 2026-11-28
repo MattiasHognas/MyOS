@@ -2916,9 +2916,20 @@ fn sysEpollCtl(epfd: u64, op_code: u64, fd: u64, event_ptr: u64) u64 {
     if (op != .del) event = fromUser(abi.EpollEvent, event_ptr) orelse return err(.FAULT);
     // The open file the descriptor is on now is what is watched.
     const watched = getFile(fd) orelse return err(.BADF);
-    const watched_id = open_file.id(watched);
-    putFile(watched);
-    kepoll.control(ep_file.epoll, op, @intCast(fd), watched_id, event.events, event.data) catch |e| return switch (e) {
+    defer putFile(watched);
+    const ep = ep_file.epoll;
+    const result = switch (op) {
+        .add => kepoll.add(ep, @intCast(fd), open_file.id(watched), &watched.epoll_watches, sourceOf(watched), event.events, event.data, struct {
+            // Ready already: on the ready list at once (`epoll_wait` looks
+            // at it as at any other there).
+            fn f(_: *kepoll.Watch) bool {
+                return true;
+            }
+        }.f),
+        .mod => kepoll.modify(ep, @intCast(fd), event.events, event.data),
+        .del => kepoll.delete(ep, @intCast(fd)),
+    };
+    result catch |e| return switch (e) {
         error.Exists => err(.EXIST),
         error.NotFound => err(.NOENT),
         error.TooMany => err(.NOSPC),
@@ -2955,55 +2966,57 @@ fn sysEpollWait(epfd: u64, events_ptr: u64, max: u64, timeout_ms: i64, sigmask_p
         }
     };
     const deadline: ?u64 = if (timeout_ms < 0) null else deadlineAfter(timer.msToTicks(@intCast(timeout_ms)));
-    var small: [16]kepoll.Interest = undefined;
-    var big: []kepoll.Interest = &.{};
-    defer heap.allocator.free(big);
-    // Hooked to the instance itself (`epoll_ctl` changes it) and to each
-    // object it watches, anew on each look (what it watches may change
-    // meanwhile): only their changes wake it.
-    var waiter = readiness.Waiter.init();
-    var hooks: Hooks = .{};
-    defer hooks.release();
-    var self_hook: readiness.Hook = .{};
-    readiness.watch(&self_hook, kepoll.sourceOf(ep_file.epoll), &waiter);
-    defer readiness.unwatch(&self_hook);
+    const ep = ep_file.epoll;
+    const want: usize = @intCast(@min(max_events, 64)); // looked at per round
+    var taken_buf: [64]*kepoll.Watch = undefined;
+    var n: u64 = 0;
     while (true) {
-        waiter.arm(); // before looking: a change after it ends the wait
-        const watched = kepoll.snapshot(ep_file.epoll, &small) orelse blk: {
-            if (big.len == 0) big = heap.allocator.alloc(kepoll.Interest, kepoll.MAX_WATCHED) catch return err(.NOMEM);
-            break :blk kepoll.snapshot(ep_file.epoll, big).?;
-        };
-        hooks.clear();
-        hooks.reserve(watched.len) catch return err(.NOMEM);
-        var n: u64 = 0;
-        for (watched) |w| {
-            if (w.disabled or n == @as(u64, @intCast(max_events))) continue;
+        // Only what is on the ready list: watches whose object changed
+        // (or that are ready, level-triggered, from before).
+        const taken = kepoll.takeReady(ep, taken_buf[0..@min(want, @as(usize, @intCast(max_events)) - n)]);
+        for (taken, 0..) |w, k| {
+            if (n == @as(u64, @intCast(max_events))) {
+                for (taken[k..]) |rest| kepoll.putBack(rest);
+                break;
+            }
             const of = getFile(w.fd) orelse {
-                kepoll.dropStale(ep_file.epoll, w.fd, w.file); // closed: the watch ends
+                kepoll.drop(w); // closed: the watch ends
                 continue;
             };
             defer putFile(of);
             if (open_file.id(of) != w.file) {
-                kepoll.dropStale(ep_file.epoll, w.fd, w.file); // another open file under the number now
+                kepoll.drop(w); // another open file under the number now
                 continue;
             }
-            hooks.add(of, &waiter); // before its state is looked at
-            const asked: i16 = @truncate(@as(i32, @bitCast(w.events & (abi.EPOLL.IN | abi.EPOLL.OUT | abi.EPOLL.PRI))));
-            const version = objectVersion(of);
-            const ready = pollState(of, asked);
-            if (ready == 0) continue;
-            if (w.events & abi.EPOLL.ET != 0) {
-                if (version == w.seen) continue; // reported, and nothing new since
-                kepoll.setSeen(ep_file.epoll, w.fd, version);
+            const a = kepoll.asked(w);
+            if (a.disabled) {
+                kepoll.done(w); // one-shot, reported: until EPOLL_CTL_MOD
+                continue;
             }
-            const ev: abi.EpollEvent = .{ .events = @as(u32, @bitCast(@as(i32, ready))) & 0xFFFF, .data = w.data };
-            if (!toUser(events_ptr + n * @sizeOf(abi.EpollEvent), ev)) return err(.FAULT);
-            if (w.events & abi.EPOLL.ONESHOT != 0) kepoll.disable(ep_file.epoll, w.fd);
+            const asked_events: i16 = @truncate(@as(i32, @bitCast(a.events & (abi.EPOLL.IN | abi.EPOLL.OUT | abi.EPOLL.PRI))));
+            const version = objectVersion(of);
+            const ready = pollState(of, asked_events);
+            if (ready == 0 or (a.events & abi.EPOLL.ET != 0 and version == a.seen)) {
+                kepoll.done(w); // not ready (any more), or reported and nothing new
+                continue;
+            }
+            const ev: abi.EpollEvent = .{ .events = @as(u32, @bitCast(@as(i32, ready))) & 0xFFFF, .data = a.data };
+            if (!toUser(events_ptr + n * @sizeOf(abi.EpollEvent), ev)) {
+                kepoll.putBack(w);
+                for (taken[k + 1 ..]) |rest| kepoll.putBack(rest);
+                return if (n != 0) n else err(.FAULT);
+            }
+            kepoll.reported(w, version);
             n += 1;
+            // Level-triggered: back on the list, looked at next time, as on
+            // Linux. Edge-triggered and one-shot: until the next change.
+            if (a.events & (abi.EPOLL.ET | abi.EPOLL.ONESHOT) == 0) kepoll.putBack(w) else kepoll.done(w);
         }
         if (n != 0) return n;
-        switch (readiness.wait(&waiter, deadline)) {
-            .changed => {},
+        if (taken.len != 0) continue; // all looked at were not ready: there may be more
+        const ticks: ?u64 = if (deadline) |d| d -| timer.now() else null;
+        switch (kepoll.waitReady(ep, ticks)) {
+            .ready => {},
             .timed_out => return 0,
             .interrupted => return err(.INTR),
         }
