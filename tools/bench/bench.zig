@@ -243,6 +243,28 @@ fn opPageFault(n: u64) bool {
     return true;
 }
 
+/// A page of a mapping given back with `MADV_DONTNEED` and touched again:
+/// what a collector does with memory it frees and reuses (Go's and .NET's
+/// way of returning memory). Per page: its share of the call, its fault,
+/// and the clearing of a new page.
+fn opDontneed(n: u64) bool {
+    const len = FAULT_PAGES * PAGE;
+    const addr = linux.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    if (linux.errno(addr) != .SUCCESS) return false;
+    defer _ = linux.munmap(@ptrFromInt(addr), len);
+    var i: usize = 0;
+    while (i < FAULT_PAGES) : (i += 1) @as(*volatile u8, @ptrFromInt(addr + i * PAGE)).* = 1;
+    var done: u64 = 0;
+    while (done < n) {
+        if (linux.errno(linux.madvise(@ptrFromInt(addr), len, linux.MADV.DONTNEED)) != .SUCCESS) return false;
+        const pages = @min(FAULT_PAGES, n - done);
+        i = 0;
+        while (i < pages) : (i += 1) @as(*volatile u8, @ptrFromInt(addr + i * PAGE)).* = 1;
+        done += pages;
+    }
+    return true;
+}
+
 /// A page mapped, touched and unmapped: the mapping calls and a fault.
 fn opMmapChurn(n: u64) bool {
     for (0..n) |_| {
@@ -347,6 +369,7 @@ pub fn main(init: std.process.Init.Minimal) void {
     bench("futex_pingpong", opFutexPingPong);
     bench("page_fault", opPageFault);
     bench("mmap_churn", opMmapChurn);
+    bench("madv_dontneed", opDontneed);
     bench("thread_create", opThreadCreate);
     bench("fork_wait", opForkWait);
 
@@ -357,6 +380,7 @@ pub fn main(init: std.process.Init.Minimal) void {
         benchCopies("getppid", opGetppid, copies);
         benchCopies("page_fault", opPageFault, copies);
         benchCopies("mmap_churn", opMmapChurn, copies);
+        benchCopies("madv_dontneed", opDontneed, copies);
     }
     if (selected("dotnet")) runDotnet();
     // MyOS's counters, where there are any (Linux has no such files): where

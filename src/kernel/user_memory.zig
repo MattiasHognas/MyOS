@@ -707,22 +707,11 @@ pub fn madvise(p: *Process, addr: u64, length: u64, advice: u64) u64 {
     if (length == 0) return 0;
     const len = std.mem.alignForward(u64, length, PAGE);
     if (!mappable(addr, len)) return abi.err(.NOMEM);
+    if (advice == abi.MADV.DONTNEED or advice == abi.MADV.FREE) return giveBack(p, addr, len);
     const held = p.mem.lock.acquire();
     defer p.mem.lock.release(held);
     if (!p.mem.regions.isCovered(addr, len)) return abi.err(.NOMEM);
     switch (advice) {
-        abi.MADV.DONTNEED, abi.MADV.FREE => {
-            splitFor(p, addr, addr + len, false) catch return abi.err(.NOMEM);
-            // Only anonymous memory can be given back and come back as
-            // zeroes; the program's own segments keep their contents.
-            var at = addr;
-            while (at < addr + len) {
-                const region = p.mem.regions.find(at).?;
-                const end = @min(region.end, addr + len);
-                if (region.kind != .image) releasePages(p, at, end);
-                at = end;
-            }
-        },
         abi.MADV.DONTFORK, abi.MADV.DOFORK => {
             // The 2 MiB pages it cuts through first: the copy leaves out
             // whole small pages.
@@ -730,6 +719,38 @@ pub fn madvise(p: *Process, addr: u64, length: u64, advice: u64) u64 {
             p.mem.regions.setDontFork(heap.allocator, addr, len, advice == abi.MADV.DONTFORK) catch |e| return mapError(e);
         },
         else => {},
+    }
+    return 0;
+}
+
+/// `MADV_DONTNEED` and `MADV_FREE`: the pages of `[addr, addr + len)` given
+/// back, to read as zeroes when touched again. The entries are cleared
+/// under the address-space lock; the flush of every CPU's translations,
+/// and freeing the pages after it, wait until the lock is let go (the last
+/// piece of the range; earlier ones are flushed as they go), so the
+/// program's other threads may fault meanwhile, as on Linux. Nothing can
+/// reach a page before it is freed: it is freed after the flush.
+fn giveBack(p: *Process, addr: u64, len: u64) u64 {
+    var later: vmm.Unmapped = undefined;
+    var pending = false;
+    defer if (pending) later.finish();
+    const held = p.mem.lock.acquire();
+    defer p.mem.lock.release(held);
+    if (!p.mem.regions.isCovered(addr, len)) return abi.err(.NOMEM);
+    splitFor(p, addr, addr + len, false) catch return abi.err(.NOMEM);
+    // Only anonymous memory can be given back and come back as zeroes;
+    // the program's own segments keep their contents.
+    var at = addr;
+    while (at < addr + len) {
+        const region = p.mem.regions.find(at).?;
+        const end = @min(region.end, addr + len);
+        if (region.kind != .image) {
+            if (pending) later.finish(); // one piece waits at a time
+            vmm.unmapUserRangeLater(&later, p.root, at, end);
+            p.pages -|= later.freed;
+            pending = true;
+        }
+        at = end;
     }
     return 0;
 }

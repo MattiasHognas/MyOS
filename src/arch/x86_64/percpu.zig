@@ -99,10 +99,6 @@ pub const PerCpu = extern struct {
     user_fs_base: u64 = 0,
     user_gs_base: u64 = 0,
 
-    /// Set by a CPU that wants this one to do the request in flight, and
-    /// cleared by this one when it has (`ipi.zig`).
-    ipi_pending: bool = false,
-
     /// What this CPU's control registers held when it came up.
     setup: Setup = .{},
 

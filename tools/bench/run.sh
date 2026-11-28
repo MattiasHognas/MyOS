@@ -46,6 +46,10 @@ out=zig-out/bench
 mkdir -p "$out"
 
 # --- Build: the programs, MyOS's kernel and its test image.
+# The release build replaces zig-out/bin (the test programs and the test
+# kernel too); the ordinary build again when this ends, as the other
+# commands (scripts/test-qemu.sh) expect it.
+trap 'zig build >/dev/null 2>&1; zig build test-kernel >/dev/null 2>&1 || true' EXIT
 zig build -Doptimize=ReleaseSafe
 # The test kernel only for its "bench" scenario: built as a release kernel
 # is (no poisoning, no stack measuring), so MyOS is measured as it ships.

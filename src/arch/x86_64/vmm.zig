@@ -295,6 +295,14 @@ fn detachTables(root: u64, virt: u64, out: *[3]u64) usize {
 /// its cached pointers to the page tables on the way to them. For many
 /// pages everything is flushed instead, global entries included.
 pub fn flushLocal(start: u64, pages: u64) void {
+    if (pages > 32 and start < KERNEL_BASE) {
+        // Many user pages: loading CR3 again drops every translation that
+        // is not global, which is all of the user's, and keeps the
+        // kernel's (toggling PGE would drop those too, on every CPU the
+        // flush goes to).
+        cpu.writeCr3(cpu.readCr3());
+        return;
+    }
     if (pages > 32) {
         const cr4 = cpu.readCr4();
         cpu.writeCr4(cr4 & ~CR4_PGE);
@@ -628,15 +636,47 @@ const Gather = struct {
     root: u64,
     start: u64,
     pages: u64,
-    buf: []u64,
+    /// Where the entries go: pages taken from the allocator as they are
+    /// needed (up to `MAX_PAGES`), or `small` if there are none to be had.
+    small: *[16]u64,
+    buf_pages: [MAX_PAGES]u64 = undefined,
+    buf_count: usize = 0,
+    no_pages: bool = false,
     n: usize = 0,
     /// Entries were cleared that free nothing (`SHARED` pages): the range
     /// is flushed all the same.
     cleared: bool = false,
 
+    /// Pages of entries one gatherer may take: 8 pages, 4096 entries, so
+    /// that a range of 16 MiB is flushed once, at the end (`finish`).
+    const MAX_PAGES = 8;
+    const PER_PAGE = pmm.PAGE_SIZE / 8;
+
+    fn capacity(g: *const Gather) usize {
+        return if (g.buf_count == 0) g.small.len else g.buf_count * PER_PAGE;
+    }
+
+    fn slot(g: *Gather, i: usize) *u64 {
+        if (g.buf_count == 0) return &g.small[i];
+        const page: [*]u64 = @ptrCast(@alignCast(pmm.physToVirt(g.buf_pages[i / PER_PAGE])));
+        return &page[i % PER_PAGE];
+    }
+
     fn add(g: *Gather, phys: u64) void {
-        if (g.n == g.buf.len) g.flush();
-        g.buf[g.n] = phys;
+        if (g.n == g.capacity()) {
+            // Room for more, if a page is to be had and nothing is in
+            // `small` yet; else the batch is flushed now.
+            const can_grow = !g.no_pages and g.buf_count < MAX_PAGES and (g.buf_count > 0 or g.n == 0);
+            const page = if (can_grow) pmm.alloc() else null;
+            if (page) |b| {
+                g.buf_pages[g.buf_count] = b;
+                g.buf_count += 1;
+            } else {
+                if (can_grow) g.no_pages = true;
+                g.flush();
+            }
+        }
+        g.slot(g.n).* = phys;
         g.n += 1;
     }
 
@@ -644,7 +684,8 @@ const Gather = struct {
         if (g.n == 0 and !g.cleared) return;
         g.cleared = false;
         flushEverywhere(g.root, g.start, g.pages);
-        for (g.buf[0..g.n]) |entry| {
+        for (0..g.n) |i| {
+            const entry = g.slot(i).*;
             // Bit 0 (never set in a page's address) marks a 2 MiB page.
             // A small page may be shared copy-on-write: let go of, freed if
             // it was the last owner's.
@@ -652,7 +693,45 @@ const Gather = struct {
         }
         g.n = 0;
     }
+
+    /// Flush, free what was gathered and the pages it was kept in.
+    fn finish(g: *Gather) void {
+        g.flush();
+        for (g.buf_pages[0..g.buf_count]) |b| pmm.free(b);
+        g.buf_count = 0;
+    }
 };
+
+/// An unmap whose flush and freeing are done later (`finish`), after the
+/// caller has let go of the lock it unmapped under: others may fault in
+/// the range meanwhile, and the pages taken out are freed only once every
+/// CPU has flushed, so nothing reaches a freed page (Linux does
+/// `MADV_DONTNEED` so, under its lock for reading). Not for a range whose
+/// addresses may be given to another mapping before `finish`: a stale
+/// translation would still reach the old page there.
+pub const Unmapped = struct {
+    gather: Gather,
+    small: [16]u64 = undefined,
+    /// Pages and page tables taken out.
+    freed: usize = 0,
+
+    pub fn finish(self: *Unmapped) void {
+        self.gather.small = &self.small;
+        self.gather.finish();
+    }
+};
+
+/// Take the user range `[start, end)` of `root` out (as `unmapUserRange`)
+/// into `out`, flushing early only if it gathers more than 4096 pages;
+/// the rest waits for `out.finish()`. `out` must not move until then.
+pub fn unmapUserRangeLater(out: *Unmapped, root: u64, start: u64, end: u64) void {
+    assert.check(.vmm, start <= end and end <= USER_END and start % pmm.PAGE_SIZE == 0 and end % pmm.PAGE_SIZE == 0, "unmapping the user range 0x{x}-0x{x}", .{ start, end });
+    out.* = .{ .gather = .{ .root = root, .start = start, .pages = (end - start) / pmm.PAGE_SIZE, .small = undefined } };
+    out.gather.small = &out.small;
+    if (start == end) return;
+    var unused = false;
+    out.freed = walkUserRange(root, 3, 0, start, end, .{ .unmap = &out.gather }, &unused);
+}
 
 /// Apply `action` to every mapped 4 KiB page of `[start, end)` under the
 /// table at `phys` of `level`, whose first entry maps `base`. Tables that
@@ -738,25 +817,10 @@ fn walkUserRange(phys: u64, level: u6, base: u64, start: u64, end: u64, action: 
 /// reused: the order `unmap` keeps, for a whole range. Unlike `unmap`, the
 /// pages are freed here: they are the address space's own.
 pub fn unmapUserRange(root: u64, start: u64, end: u64) usize {
-    assert.check(.vmm, start <= end and end <= USER_END and start % pmm.PAGE_SIZE == 0 and end % pmm.PAGE_SIZE == 0, "unmapping the user range 0x{x}-0x{x}", .{ start, end });
-    if (start == end) return 0;
-    // Entries are cleared and empty tables taken out of the tree as the
-    // walk goes; what they pointed to is gathered, and freed in batches,
-    // each after a flush. The batch is a page if there is one to be had
-    // (512 at a time), a few on the stack otherwise.
-    var small: [16]u64 = undefined;
-    const batch_page = pmm.alloc();
-    defer if (batch_page) |b| pmm.free(b);
-    var gather: Gather = .{
-        .root = root,
-        .start = start,
-        .pages = (end - start) / pmm.PAGE_SIZE,
-        .buf = if (batch_page) |b| @as([*]u64, @ptrCast(@alignCast(pmm.physToVirt(b))))[0 .. pmm.PAGE_SIZE / 8] else &small,
-    };
-    var unused = false;
-    const freed = walkUserRange(root, 3, 0, start, end, .{ .unmap = &gather }, &unused);
-    gather.flush();
-    return freed;
+    var out: Unmapped = undefined;
+    unmapUserRangeLater(&out, root, start, end);
+    out.finish();
+    return out.freed;
 }
 
 /// Give every mapped page of the user range `[start, end)` the permission

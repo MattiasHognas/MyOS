@@ -128,6 +128,15 @@ pub fn readCr3() u64 {
     );
 }
 
+/// Load control register CR3 (`value`: a page-table root and its flag
+/// bits). Without PCID this drops every TLB entry that is not global.
+pub fn writeCr3(value: u64) void {
+    asm volatile ("mov %[v], %%cr3"
+        :
+        : [v] "r" (value),
+        : .{ .memory = true });
+}
+
 /// Read control register CR4.
 pub fn readCr4() u64 {
     return asm volatile ("mov %%cr4, %[ret]"

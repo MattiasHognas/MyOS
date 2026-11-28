@@ -14,10 +14,12 @@
 //!
 //! ## Requests cannot deadlock
 //!
-//! One request is in flight at a time (a lock of its own, outside the lock
-//! order: it may be taken while holding anything, and nothing is taken
-//! while holding it). The sender waits, with interrupts off, until every
-//! other CPU has done the work.
+//! Each CPU sends one request at a time, from a slot of its own, and
+//! several CPUs may send at once (as Linux's per-CPU call data): a CPU
+//! asked by several does each one's request. The sender waits, with
+//! interrupts off, until every CPU it asked has done the work; while it
+//! waits it does what others ask of it, so two senders that ask each
+//! other both go on.
 //!
 //! A CPU that has interrupts off does not take the interrupt. That is
 //! harmless while it is in a short critical section, and a deadlock if it
@@ -31,7 +33,6 @@
 
 const std = @import("std");
 
-const RawSpinLock = @import("../../kernel/sync/raw_spinlock.zig").RawSpinLock;
 const apic = @import("apic.zig");
 const cpu = @import("cpu.zig");
 const idt = @import("idt.zig");
@@ -61,11 +62,13 @@ pub const Request = union(enum) {
     barrier,
 };
 
-/// Held by the CPU whose request is in flight.
-var call_lock: RawSpinLock = .{};
-/// The request in flight. Written under `call_lock`, before any CPU is
-/// told to look.
-var request: Request = undefined;
+/// Each CPU's request in flight, in its own slot: written before any CPU
+/// is told to look, and left alone until all of them have done it.
+var requests: [percpu.MAX_CPUS]Request = undefined;
+/// For each CPU, the CPUs whose request it has to do: a bit per sender,
+/// set by the sender, cleared by the CPU once it has done that request.
+const WORDS = percpu.MAX_CPUS / 64;
+var asked_of: [percpu.MAX_CPUS][WORDS]std.atomic.Value(u64) = @splat(@splat(.init(0)));
 /// Requests sent since boot. A statistic, read by tests.
 var requests_sent: std.atomic.Value(usize) = .init(0);
 
@@ -105,14 +108,21 @@ fn onWake(_: *idt.Frame) void {}
 pub fn poll() void {
     if (stopper.load(.acquire) >= 0) haltIfStopped();
     const c = percpu.currentIfReady() orelse return;
-    if (!@atomicLoad(bool, &c.ipi_pending, .acquire)) return;
-    switch (request) {
-        .flush_kernel => |r| vmm.flushLocal(r.start, r.pages),
-        .flush_user => |r| if (c.loaded_root == r.root) vmm.flushLocal(r.start, r.pages),
-        .unload_root => |root| if (c.loaded_root == root) vmm.loadRoot(vmm.kernel_root),
-        .barrier => {},
+    for (&asked_of[c.id], 0..) |*word, w| {
+        var bits = word.load(.acquire);
+        while (bits != 0) {
+            const bit: u6 = @intCast(@ctz(bits));
+            bits &= bits - 1;
+            switch (requests[w * 64 + bit]) {
+                .flush_kernel => |r| vmm.flushLocal(r.start, r.pages),
+                .flush_user => |r| if (c.loaded_root == r.root) vmm.flushLocal(r.start, r.pages),
+                .unload_root => |root| if (c.loaded_root == root) vmm.loadRoot(vmm.kernel_root),
+                .barrier => {},
+            }
+            // Last: that sender goes on.
+            _ = word.fetchAnd(~(@as(u64, 1) << bit), .release);
+        }
     }
-    @atomicStore(bool, &c.ipi_pending, false, .release); // last: the sender goes on
 }
 
 /// Have every other CPU do `r`, and return when all of them have. With one
@@ -135,15 +145,11 @@ fn send(r: Request, only_root: ?u64) void {
     if (percpu.count() < 2) return;
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
-    while (!call_lock.tryLock()) {
-        poll(); // the holder may be waiting for this CPU
-        std.atomic.spinLoopHint();
-    }
-    defer call_lock.unlock();
-
-    request = r;
-    _ = requests_sent.fetchAdd(1, .monotonic);
     const me = percpu.current();
+    requests[me.id] = r; // this CPU's slot: its last request is done
+    _ = requests_sent.fetchAdd(1, .monotonic);
+    const my_word = me.id / 64;
+    const my_bit = @as(u64, 1) << @intCast(me.id % 64);
     const n = percpu.count();
     // The change the request is for is made; read where `root` is loaded
     // only after every CPU can see it (a store, then a load: x86 may
@@ -169,14 +175,14 @@ fn send(r: Request, only_root: ?u64) void {
             if (r == .barrier and @atomicLoad(bool, &c.tlb_lazy, .seq_cst)) continue;
         }
         asked[i / 64] |= @as(u64, 1) << @intCast(i % 64);
-        @atomicStore(bool, &c.ipi_pending, true, .release);
+        _ = asked_of[c.id][my_word].fetchOr(my_bit, .release);
         apic.sendIpi(c.apic_id, CALL_VECTOR);
     }
     for (0..n) |i| {
-        const c = percpu.get(i);
         if (asked[i / 64] & (@as(u64, 1) << @intCast(i % 64)) == 0) continue;
-        while (@atomicLoad(bool, &c.ipi_pending, .acquire)) {
+        while (asked_of[i][my_word].load(.acquire) & my_bit != 0) {
             if (stopper.load(.acquire) >= 0) haltIfStopped(); // it may never answer
+            poll(); // it may be waiting for this CPU, as a sender too
             std.atomic.spinLoopHint();
         }
     }

@@ -292,11 +292,14 @@ A CPU with interrupts off does not take it. If that CPU is in turn waiting
 for the sender (spinning on a spinlock the sender holds, or waiting to send
 a request of its own), the two would wait for each other for good. So the
 work is not tied to the interrupt: **every loop that waits with interrupts
-off looks for a pending request and does it on the spot.** There are three
-such loops: waiting for a spinlock, waiting to send a request, and waiting
-for the answers to one. This is why a request can be sent while holding any
-lock, and why the work a request asks for must be safe anywhere in the
-kernel: it touches only the CPU's own TLB and CR3.
+off looks for a pending request and does it on the spot.** There are two
+such loops: waiting for a spinlock, and waiting for the answers to a
+request. Several CPUs may send at once, each from a slot of its own, and a
+CPU asked by several does each one's request (a bit per sender); a sender
+waiting for answers does what others ask of it, so two that ask each other
+both go on. This is why a request can be sent while holding any lock, and
+why the work a request asks for must be safe anywhere in the kernel: it
+touches only the CPU's own TLB and CR3.
 
 Stopping the other CPUs for a crash report is separate and uses a
 non-maskable interrupt: it must get through to a CPU that is stuck with
