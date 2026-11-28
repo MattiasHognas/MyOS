@@ -856,6 +856,18 @@ pub fn yield() void {
     reap(dead);
 }
 
+/// `sched_yield` as `docs/design-beyond-linux.md` defines it: if another
+/// thread waits in this CPU's queue, run it; otherwise return at once,
+/// without the scheduler lock (spinning runtimes call this millions of
+/// times a second, on every CPU). It never sleeps, and never moves the
+/// caller or takes threads over from other CPUs.
+pub fn yieldIfWaiting() void {
+    const flags = cpu.saveAndDisableInterrupts();
+    const waiting = @atomicLoad(usize, &queues[percpu.current().id].len, .seq_cst);
+    cpu.restoreInterrupts(flags);
+    if (waiting != 0) yield();
+}
+
 /// The switch behind `yield`. Returns false, having done nothing, if no
 /// other thread is ready. The scheduler lock is held on entry and on
 /// return, but not by the same thread in between: it is handed to the

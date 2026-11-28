@@ -3698,7 +3698,7 @@ fn dispatchCall(f: *arch.Frame) void {
         Sys.open => sysOpenAt(CWD, f.rdi, f.rsi, f.rdx),
         Sys.close => sysClose(f.rdi),
         Sys.sched_yield => blk: {
-            thread.yield();
+            thread.yieldIfWaiting();
             break :blk 0;
         },
         Sys.fstat => sysFstat(f.rdi, f.rsi),
