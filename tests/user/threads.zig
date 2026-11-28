@@ -280,6 +280,30 @@ fn touches(index: usize) callconv(.c) u32 {
     return 0;
 }
 
+/// The storm: threads that write their marks over and over in a region
+/// that another thread gives back (`MADV_DONTNEED`) and copies into
+/// children (`fork`, copy-on-write) meanwhile. A byte read is zero or the
+/// mark of the thread whose place it is, never anything else.
+const STORM_PAGES = 1024 + 16; // 2 MiB pages and small ones (not aligned to 2 MiB)
+var storm_area: u64 = 0;
+var storm_stop: std.atomic.Value(u32) = .init(0);
+var storm_wrong: std.atomic.Value(u32) = .init(0);
+
+fn storms(index: usize) callconv(.c) u32 {
+    var round: usize = 0;
+    while (storm_stop.load(.acquire) == 0) : (round += 1) {
+        for (0..STORM_PAGES) |n| {
+            const page = (n * 7 + index * 131 + round) % STORM_PAGES;
+            const bytes: [*]volatile u8 = @ptrFromInt(storm_area + page * 4096);
+            const seen = bytes[index * 64];
+            if (seen != 0 and seen != index + 1) storm_wrong.store(1, .release);
+            if (bytes[4000] != 0) storm_wrong.store(2, .release);
+            bytes[index * 64] = @intCast(index + 1);
+        }
+    }
+    return 0;
+}
+
 var marked: std.atomic.Value(u32) = .init(0);
 
 fn marks(value: usize) callconv(.c) u32 {
@@ -402,6 +426,38 @@ pub fn main() noreturn {
         expect(bytes[4095] == 0, 134);
     }
     expect(lib.munmap(fault_area, FAULT_PAGES * 4096) == 0, 135);
+
+    // --- The storm: faults side by side with MADV_DONTNEED and fork.
+    storm_area = lib.mmap(0, STORM_PAGES * 4096 + 4096, abi.PROT.READ | abi.PROT.WRITE, 0);
+    expect(!lib.isError(storm_area), 160);
+    storm_area += 4096; // off a 2 MiB boundary: some 2 MiB pages only partly in a range given back
+    storm_stop.store(0, .release);
+    for (handles[0..3], 0..) |*h, i| expect(!lib.isError(start(h, storms, i)), 161);
+    for (0..60) |round| {
+        const back = if (round % 3 == 0) STORM_PAGES * 4096 else (round % 7 + 1) * 64 * 1024;
+        const at = storm_area + (round % 5) * 128 * 1024;
+        _ = lib.syscall(Sys.madvise, at, @min(back, storm_area + STORM_PAGES * 4096 - at), abi.MADV.DONTNEED);
+        if (round % 10 == 5) {
+            const child = lib.syscall(Sys.fork, 0, 0, 0);
+            if (child == 0) {
+                // Its copy of the region, written as the parent's threads write theirs.
+                const mine: [*]volatile u8 = @ptrFromInt(storm_area);
+                for (0..STORM_PAGES) |page| mine[page * 4096 + 3 * 64] = 9;
+                lib.exit(0);
+            }
+            var status: i32 = -1;
+            expect(lib.syscall6(Sys.wait4, child, @intFromPtr(&status), 0, 0, 0, 0) == child and status == 0, 162);
+        }
+        sleepMs(1);
+    }
+    storm_stop.store(1, .release);
+    for (handles[0..3]) |*h| join(h);
+    expect(storm_wrong.load(.acquire) == 0, 163);
+    for (0..STORM_PAGES) |page| {
+        const bytes: [*]const u8 = @ptrFromInt(storm_area + page * 4096);
+        expect(bytes[3 * 64] == 0, 164); // the children's writes stayed theirs
+    }
+    expect(lib.munmap(storm_area - 4096, STORM_PAGES * 4096 + 4096) == 0, 165);
 
     // --- clone3: the same thread, asked for with a structure.
     const all_flags = THREAD_FLAGS | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
