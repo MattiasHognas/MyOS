@@ -140,6 +140,32 @@ run_qemu() {
 
 failures=()
 
+# What of a failed scenario's serial log goes to the output: the log is
+# thousands of lines (every test case prints), and CI keeps the whole of
+# it as an artifact (`serial-logs-*`). So: all of it if it is short; else
+# the lines before each failing test case, a panic or fault report, and
+# how it ended.
+show_failure() {
+    local log="$1" lines
+    lines=$(wc -l <"$log")
+    echo "--- serial log ($log, $lines lines) ---" >&2
+    if ((lines <= 200)); then
+        cat "$log" >&2
+    else
+        echo "[the lines before each failing test case]" >&2
+        grep -a -B15 '^\[FAIL\]' "$log" | head -n 150 >&2 || true
+        # (A kernel fault's report starts "*** " and the exception's name;
+        # "*** thread" lines are programs the tests end on purpose.)
+        if grep -a -q '^PANIC\|^\*\*\* [A-Z]\|^warning(kstack)' "$log"; then
+            echo "[from the first panic, fault or stack warning]" >&2
+            sed -n '/^PANIC\|^\*\*\* [A-Z]\|^warning(kstack)/,$p' "$log" | head -n 120 >&2
+        fi
+        echo "[the last lines]" >&2
+        tail -n 25 "$log" >&2
+    fi
+    echo "--- end of serial log (all of it: $log; in CI the serial-logs artifact) ---" >&2
+}
+
 # Record a failed check for the current scenario.
 fail() {
     echo "FAIL [$scenario]: $*" >&2
@@ -471,9 +497,7 @@ run_scenario() {
     esac
 
     if ((${#failures[@]} > before)); then
-        echo "--- serial log ($out/$scenario/serial.log) ---" >&2
-        cat "$log" >&2
-        echo "--- end of serial log ---" >&2
+        show_failure "$log"
     else
         echo "PASS [$scenario]"
     fi

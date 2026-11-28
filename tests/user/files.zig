@@ -170,8 +170,18 @@ pub fn main() noreturn {
     var small: [24]u8 align(8) = undefined;
     expect(lib.syscall(Sys.getdents64, etc, @intFromPtr(&small), 24) == 24 and small[19] == '.' and small[20] == 0, 117);
     expect(lib.syscall(Sys.getdents64, etc, @intFromPtr(&small), 24) == 24 and small[20] == '.', 118);
-    expect(lib.syscall(Sys.getdents64, etc, @intFromPtr(&small), 20) == lib.err(.INVAL), 119); // "motd" needs 24
-    expect(lib.syscall(Sys.getdents64, etc, @intFromPtr(&small), 24) == 24 and std.mem.eql(u8, small[19..23], "motd") and small[18] == abi.DT.REG, 120);
+    expect(lib.syscall(Sys.getdents64, etc, @intFromPtr(&small), 20) == lib.err(.INVAL), 119); // every file's record needs 24 at least
+    {
+        // The next is one of the files (in the image's order, whichever it
+        // is): a buffer that holds one record of any of them, not two.
+        var one: [40]u8 align(8) = undefined;
+        const got = lib.syscall(Sys.getdents64, etc, @intFromPtr(&one), one.len);
+        const name = std.mem.sliceTo(one[19..], 0);
+        const known = for ([_][]const u8{ "group", "motd", "nsswitch.conf", "passwd" }) |want| {
+            if (std.mem.eql(u8, name, want)) break true;
+        } else false;
+        expect(!lib.isError(got) and got >= 24 and got == std.mem.readInt(u16, one[16..18], .little) and known and one[18] == abi.DT.REG, 120);
+    }
     // The rest one at a time (`passwd` and the others), then the end.
     var rest_left: usize = 0;
     while (rest_left < 8) : (rest_left += 1) {

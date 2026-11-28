@@ -114,7 +114,10 @@ fi
 if [[ -n "${MYOS_INITRD_EXTRA:-}" ]]; then
     cp -rL "$MYOS_INITRD_EXTRA"/. "$initrd/"
 fi
-tar --format=ustar -cf "$iso_root/boot/initrd.tar" -C "$initrd" .
+# In name order, so that every machine builds the same image (the order
+# of a directory listing otherwise comes from the build machine's own
+# filesystem).
+tar --format=ustar --sort=name -cf "$iso_root/boot/initrd.tar" -C "$initrd" .
 
 # Limine config always refers to /boot/kernel.elf.
 cp "$kernel" "$iso_root/boot/kernel.elf"
