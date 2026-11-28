@@ -14,7 +14,9 @@
 //! (shared to read, exclusive to write) to give `FileShare` its meaning.
 //!
 //! The locks are one list under one lock of rank `condition`: few files
-//! are locked at once.
+//! are locked at once. Waiters wait on the queue of their file's bucket
+//! (`queueOf`), so a change to one file's locks wakes those waiting for
+//! it (and the few whose file shares the bucket), not every waiter.
 
 const std = @import("std");
 
@@ -36,8 +38,15 @@ const Lock = struct {
 
 var lock: SpinLock = .{};
 var locks: ?*Lock = null;
-/// Threads waiting for a lock to be given up.
-var released: WaitQueue = .{};
+/// Threads waiting for a lock to be given up, by a hash of the file.
+var released: [BUCKETS]WaitQueue = @splat(.{});
+const BUCKETS = 64;
+
+/// The queue the waiters for `key` wait on.
+pub fn queueOf(key: Key) *WaitQueue {
+    const h = std.hash.Wyhash.hash(0, std.mem.asBytes(&key));
+    return &released[h % BUCKETS];
+}
 
 pub const Error = error{
     /// `LOCK_NB`, and another open file holds a lock in the way (`EWOULDBLOCK`).
@@ -66,11 +75,11 @@ pub fn acquire(key: Key, owner: u64, exclusive: bool, nonblock: bool) Error!void
     if (findOwn(key, owner)) |own| {
         if (own.exclusive == exclusive) return;
         dropped = unlinkLocked(own);
-        _ = released.wakeAll();
+        _ = queueOf(key).wakeAll();
     }
     while (conflicts(key, owner, exclusive)) {
         if (nonblock) return error.WouldBlock;
-        if (!released.waitKillable(&lock)) return error.Interrupted;
+        if (!queueOf(key).waitKillable(&lock)) return error.Interrupted;
     }
     fresh.next = locks;
     locks = fresh;
@@ -84,7 +93,7 @@ pub fn release(key: Key, owner: u64) void {
         defer lock.release(held);
         const own = findOwn(key, owner) orelse return;
         const l = unlinkLocked(own);
-        _ = released.wakeAll();
+        _ = queueOf(key).wakeAll();
         break :blk l;
     };
     heap.allocator.destroy(gone);
@@ -102,9 +111,9 @@ pub fn releaseAll(owner: u64) void {
                 link.* = l.next;
                 l.next = gone;
                 gone = l;
+                _ = queueOf(l.key).wakeAll(); // the waiters for that file
             } else link = &l.next;
         }
-        if (gone != null) _ = released.wakeAll();
     }
     while (gone) |l| {
         gone = l.next;

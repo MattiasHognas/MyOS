@@ -2085,6 +2085,46 @@ pub fn readinessPerObject() u32 {
     return 0;
 }
 
+const kflock = kernel_root.kernel.flock;
+var fl_key_a: kflock.Key = .{ .a = 0x1000, .b = 1 };
+var fl_got: std.atomic.Value(bool) = .init(false);
+var fl_done: usize = 0;
+var fl_waiter_q: WaitQueue = .{};
+
+fn flWaiter() void {
+    kflock.acquire(fl_key_a, 2, true, false) catch {};
+    fl_got.store(true, .release);
+    kflock.release(fl_key_a, 2);
+    _ = cpu.saveAndDisableInterrupts(); // restored when the thread exits
+    signalDone(&fl_done, &fl_waiter_q);
+}
+
+/// A thread waiting for one file's `flock` is not woken by the locks of
+/// another file coming and going, and is by its own being given up.
+/// Returns 0, or the first failing check.
+pub fn flockWakesOwnWaiters() u32 {
+    fl_got.store(false, .release);
+    fl_done = 0;
+    // Another file in another bucket.
+    var key_b: kflock.Key = .{ .a = 0x2000, .b = 1 };
+    while (kflock.queueOf(key_b) == kflock.queueOf(fl_key_a)) key_b.b += 1;
+    kflock.acquire(fl_key_a, 1, true, false) catch return 1;
+    const t = thread.spawn(flWaiter, null) catch return 2;
+    timer.sleepTicks(3); // it waits now
+    const slices = @atomicLoad(u64, &t.slices, .acquire);
+    for (0..100) |_| {
+        kflock.acquire(key_b, 3, true, false) catch return 3;
+        kflock.release(key_b, 3);
+    }
+    timer.sleepTicks(3);
+    if (@atomicLoad(u64, &t.slices, .acquire) != slices or fl_got.load(.acquire)) return 4; // woken by another file's locks
+    kflock.release(fl_key_a, 1);
+    waitForDone(&fl_done, 1, &fl_waiter_q);
+    if (!fl_got.load(.acquire)) return 5;
+    if (kflock.count() != 0) return 6;
+    return 0;
+}
+
 var alone_stop: std.atomic.Value(bool) = .init(false);
 var alone_turns: [2]std.atomic.Value(u64) = .{ .init(0), .init(0) };
 var alone_done: usize = 0;

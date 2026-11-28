@@ -18,7 +18,7 @@
 //! back to its own is refused with `EDEADLK` instead, as Linux does: up to
 //! `MAX_CHAIN` owners are followed, and OFD locks are not looked at (their
 //! owners are open files, which any thread may use). One list under one
-//! lock, as for `flock`.
+//! lock, as for `flock`, with the waiters on a queue by the file's hash.
 
 const std = @import("std");
 
@@ -53,8 +53,15 @@ const Lock = struct {
 
 var lock: SpinLock = .{};
 var locks: ?*Lock = null;
-/// Threads waiting for a lock in their way to go.
-var released: WaitQueue = .{};
+/// Threads waiting for a lock in their way to go, by a hash of the file
+/// (`flock`'s buckets: a change to one file's locks wakes the waiters for
+/// it, and the few whose file shares the bucket).
+fn queueOf(key: Key) *WaitQueue {
+    const h = std.hash.Wyhash.hash(1, std.mem.asBytes(&key));
+    return &released[h % BUCKETS];
+}
+var released: [BUCKETS]WaitQueue = @splat(.{});
+const BUCKETS = 64;
 
 /// What a waiting owner waits to lock: in the waiter's own frame, listed
 /// while it waits, for the deadlock check.
@@ -170,7 +177,7 @@ pub fn set(key: Key, owner: Owner, start: u64, end: u64, kind: enum { read, writ
                 waiters = &me;
                 listed = true;
             }
-            if (!released.waitKillable(&lock)) return error.Interrupted;
+            if (!queueOf(key).waitKillable(&lock)) return error.Interrupted;
         }
     }
     // The owner's own locks over the range: cut out, the parts outside it kept.
@@ -205,7 +212,7 @@ pub fn set(key: Key, owner: Owner, start: u64, end: u64, kind: enum { read, writ
         new.* = .{ .key = key, .owner = owner, .start = start, .end = end, .write = kind == .write, .next = locks };
         locks = new;
     }
-    _ = released.wakeAll(); // what was in someone's way may be gone
+    _ = queueOf(key).wakeAll(); // what was in someone's way may be gone
     // (Freed with the lock held, which the lock order allows: the heap's
     // ranks after it. What is left in `spare` the defer frees.)
     while (freed) |f| {
@@ -238,9 +245,9 @@ pub fn releaseOwner(owner: Owner, key: ?Key) void {
                 link.* = one.next;
                 one.next = freed;
                 freed = one;
+                _ = queueOf(one.key).wakeAll(); // the waiters for that file
             } else link = &one.next;
         }
-        if (freed != null) _ = released.wakeAll();
     }
     while (freed) |f| {
         freed = f.next;
