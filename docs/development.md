@@ -118,7 +118,7 @@ scripts/run-qemu.sh   # boots into the shell; type "hello", or "exit"
 | `zig build test` | Host tests, the model checks, the stack frame and syscall dispatch checks and QEMU scenarios. |
 | `zig build coverage` | Host tests under kcov; report in `zig-out/coverage/`. |
 | `tools/add-glibc/test.sh` | Build a release image, add the C library to it with `tools/add-glibc/add-glibc.sh` and boot both: a dynamically linked program must run in the second only. |
-| `tools/bench/run.sh [--cpus N] [--save]` | The benchmark (`tools/bench/bench.zig`) in a Linux guest (the host's kernel, with and without mitigations) and a MyOS guest under the same QEMU and KVM; prints the medians side by side. `--save` keeps them in `tools/bench/results/<commit>.csv`. Needs KVM. |
+| `tools/bench/run.sh [--cpus N] [--save]` | The benchmark (`tools/bench/bench.zig`) in a Linux guest (the host's kernel, with and without mitigations) and a MyOS guest under the same QEMU and KVM; prints the medians side by side. `--save` keeps them in `tools/bench/results/<commit>.csv`; every run is compared with the newest kept results for the same CPU count and names what is more than 10% worse, as MyOS / Linux (a commit that changes speed keeps its results, so the next one is compared with it). The results say what MyOS ran with (ReleaseSafe, UMIP, SMEP, SMAP, guard pages, user-copy checks, KASLR). Needs KVM. |
 
 Build options (they apply to the test commands too):
 

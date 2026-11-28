@@ -130,6 +130,9 @@ done
 commit=$(git rev-parse --short HEAD)
 {
     echo "# $(date -u +%Y-%m-%dT%H:%MZ) commit $commit, $cpus CPUs under KVM ($(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ *//'))"
+    # What MyOS ran with: its protections stay on when it is measured
+    # (`docs/design-beyond-linux.md`, measuring fairly), as its boot says.
+    echo "# MyOS: ReleaseSafe; $(grep -m1 -o 'UMIP [a-z]*, SMEP [a-z]*, SMAP [a-z]*' "$out/myos.log" || echo 'protections not reported'); guard pages, user-copy checks, KASLR"
     echo "name,copies,linux_ns,linux_nomit_ns,myos_ns,myos_vs_linux"
     join -t, -j1 \
         <(awk -F, '{print $2":"$3","$4}' "$out/linux.csv" | sort) \
@@ -144,6 +147,29 @@ grep '^counters,/proc/lockstat,' "$out/myos.log" | cut -d, -f3- >"$out/myos-lock
 grep '^counters,/proc/syscalls,' "$out/myos.log" | cut -d, -f3- >"$out/myos-syscalls.txt" || true
 grep '^counters,/proc/profile,' "$out/myos.log" | cut -d, -f3- >"$out/myos-profile.txt" || true
 echo "bench: MyOS's lock contention in $out/myos-lockstat.txt, system calls in $out/myos-syscalls.txt, where its time went in $out/myos-profile.txt" >&2
+# --- Against the last results kept (tools/bench/results, newest first by
+# the date in their first line), as MyOS / Linux, which takes the host's
+# own drift out: a benchmark more than 10% worse than there is a
+# regression to look at. The runs vary by some 10% on a busy host, so it
+# is a hint, not a verdict.
+last=$(for f in tools/bench/results/*.csv; do
+    [[ -f "$f" ]] || continue
+    grep -q "^# .*, $cpus CPUs" "$f" || continue
+    echo "$(head -1 "$f" | awk '{print $2}') $f"
+done | sort -r | head -1 | cut -d' ' -f2)
+if [[ -n "$last" ]]; then
+    echo "bench: against $last (MyOS / Linux there and now):" >&2
+    worse=$(join -t, -j1 \
+        <(grep -v '^#\|^name' "$last" | awk -F, '{print $1":"$2","$6}' | sort) \
+        <(grep -v '^#\|^name' "$out/compare.csv" | awk -F, '{print $1":"$2","$6}' | sort) |
+        awk -F, '$3 > $2 * 1.10 { split($1, k, ":"); printf "  %s with %s: %.2f, was %.2f\n", k[1], k[2], $3, $2 }')
+    if [[ -n "$worse" ]]; then
+        echo "bench: more than 10% worse:" >&2
+        echo "$worse" >&2
+    else
+        echo "bench: nothing more than 10% worse" >&2
+    fi
+fi
 if $save; then
     mkdir -p tools/bench/results
     cp "$out/compare.csv" "tools/bench/results/$commit.csv"
