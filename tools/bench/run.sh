@@ -133,12 +133,15 @@ commit=$(git rev-parse --short HEAD)
     # What MyOS ran with: its protections stay on when it is measured
     # (`docs/design-beyond-linux.md`, measuring fairly), as its boot says.
     echo "# MyOS: ReleaseSafe; $(grep -m1 -o 'UMIP [a-z]*, SMEP [a-z]*, SMAP [a-z]*' "$out/myos.log" || echo 'protections not reported'); guard pages, user-copy checks, KASLR"
-    echo "name,copies,linux_ns,linux_nomit_ns,myos_ns,myos_vs_linux"
+    # The 99th percentile of one call (Linux with its mitigations, MyOS),
+    # where the benchmark has one: after the medians, so the columns
+    # before stay where they were.
+    echo "name,copies,linux_ns,linux_nomit_ns,myos_ns,myos_vs_linux,linux_p99_ns,myos_p99_ns,p99_vs_linux"
     join -t, -j1 \
-        <(awk -F, '{print $2":"$3","$4}' "$out/linux.csv" | sort) \
+        <(awk -F, '{print $2":"$3","$4","($7 == "" ? "-" : $7)}' "$out/linux.csv" | sort) \
         <(awk -F, '{print $2":"$3","$4}' "$out/linux-nomit.csv" | sort) |
-        join -t, -j1 - <(awk -F, '{print $2":"$3","$4}' "$out/myos.csv" | sort) |
-        awk -F, '{ split($1, k, ":"); printf "%s,%s,%s,%s,%s,%.2f\n", k[1], k[2], $2, $3, $4, $4 / $2 }' |
+        join -t, -j1 - <(awk -F, '{print $2":"$3","$4","($7 == "" ? "-" : $7)}' "$out/myos.csv" | sort) |
+        awk -F, '{ split($1, k, ":"); r = ($3 == "-" || $6 == "-") ? "-" : sprintf("%.2f", $6 / $3); printf "%s,%s,%s,%s,%s,%.2f,%s,%s,%s\n", k[1], k[2], $2, $4, $5, $5 / $2, $3, $6, r }' |
         sort -t, -k1,1 -k2,2n
 } >"$out/compare.csv"
 column -t -s, <"$out/compare.csv"

@@ -263,6 +263,11 @@ fn idleWithPreemptRequest() TestError!void {
     try expectChecks("idle with a switch request", helpers.idleWithPreemptRequest());
 }
 
+/// One thread alone on a CPU: no tick there; two: slices again.
+fn tickWhenAlone() TestError!void {
+    try expectChecks("tick when alone", helpers.tickWhenAlone());
+}
+
 fn timers() TestError!void {
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
@@ -2257,6 +2262,7 @@ fn runCases() noreturn {
         .{ .name = "locking model (locks held per CPU, idle wake-up in place, wake timers, unstarted threads)", .func = lockingModel },
         .{ .name = "kernel timers (order, expiry, cancel, sleep)", .func = timers },
         .{ .name = "an idle CPU takes interrupts with a request to switch threads left standing", .func = idleWithPreemptRequest },
+        .{ .name = "a thread alone on a CPU takes no ticks; a second one brings them back", .func = tickWhenAlone },
         .{ .name = "mutex exclusion and hand-off under preemption", .func = mutexes },
         .{ .name = "keyboard readers wait on a queue", .func = keyboardReaders },
         .{ .name = "process exit status outlives the process; early exit, shared and no waiters", .func = processWaiting },

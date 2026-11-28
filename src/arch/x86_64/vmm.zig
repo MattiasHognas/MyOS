@@ -564,6 +564,7 @@ fn copyLevel(t: *[512]u64, to: u64, level: u6, base: u64, taken: *usize, skip: ?
             }
             const page = pmm.alloc() orelse return error.OutOfMemory;
             @memcpy(pmm.physToVirt(page)[0..pmm.PAGE_SIZE], pmm.physToVirt(e & ADDR_MASK)[0..pmm.PAGE_SIZE]);
+            ipi.poll(); // a copy of many pages with interrupts off: others' flushes do not wait for it
             var tables: usize = 0;
             // (A copy-on-write page copied is the child's own: writable.)
             const own = if (e & COW != 0) (e & ~COW) | WRITABLE else e;
@@ -582,6 +583,7 @@ fn copyLevel(t: *[512]u64, to: u64, level: u6, base: u64, taken: *usize, skip: ?
                 if (below) |s| if (s.in(s.ctx, virt + k * pmm.PAGE_SIZE, virt + (k + 1) * pmm.PAGE_SIZE) == .all) continue;
                 const page = pmm.alloc() orelse return error.OutOfMemory;
                 @memcpy(pmm.physToVirt(page)[0..pmm.PAGE_SIZE], pmm.physToVirt((e & ADDR_MASK) + k * pmm.PAGE_SIZE)[0..pmm.PAGE_SIZE]);
+                ipi.poll();
                 var tables: usize = 0;
                 mapCounting(to, virt + k * pmm.PAGE_SIZE, page, flags, &tables) catch |err| {
                     pmm.free(page);

@@ -185,6 +185,29 @@ fn pushOn(i: usize, t: *Thread) void {
     q.tail = t;
     @atomicStore(usize, &q.len, q.len + 1, .seq_cst);
     if (t.affinity == ALL_CPUS) @atomicStore(usize, &q.free, q.free + 1, .seq_cst);
+    // It waits for a CPU that is busy: the CPUs that run a thread alone
+    // without a tick count slices again, so that this one gets its turn
+    // here or is taken over there (`timer.arm`). An idle one takes it.
+    if (!percpu.get(i).idle) {
+        for (0..percpu.count()) |k| {
+            const c = percpu.get(k);
+            if (@atomicLoad(bool, &c.tickless, .seq_cst)) ipi.wake(c);
+        }
+    }
+}
+
+/// True if CPU `c` runs a thread with nothing to share it with: none waits
+/// in its queue, and none that may run anywhere waits in another's (it
+/// would take that over at a slice's end). Read without the lock: a
+/// thread that comes to wait after this looked interrupts `c`
+/// (`pushOn`), which looks again.
+pub fn runsAlone(c: *const percpu.PerCpu) bool {
+    if (c.thread == c.idle_thread or !c.runs_threads) return false;
+    if (@atomicLoad(usize, &queues[c.id].len, .seq_cst) != 0) return false;
+    for (0..percpu.count()) |i| {
+        if (@atomicLoad(usize, &queues[i].free, .seq_cst) != 0) return false;
+    }
+    return true;
 }
 
 /// Take `t`, which is in CPU `i`'s queue after `before` (null: at its

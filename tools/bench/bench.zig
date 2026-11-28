@@ -5,14 +5,18 @@
 //!
 //! Each benchmark repeats an operation for about `RUN_NS`, `RUNS` times,
 //! and reports nanoseconds per operation: the median, the fastest and the
-//! slowest of the runs. Some also run as 1, 2, 4, ... copies at once
+//! slowest of the runs; then times the operation alone, call by call, up
+//! to `TAIL_SAMPLES` times (or for about `RUN_NS`), and reports the 99th
+//! percentile of those: what one call takes when it is slow. Some also run as 1, 2, 4, ... copies at once
 //! (threads of one process, will-it-scale's shape), up to the CPUs there
 //! are, and report the time per operation of one copy: flat is perfect
 //! scaling.
 //!
 //! Output is CSV on standard output, ending with `BENCH_DONE`:
 //!
-//!     bench,<name>,<copies>,<median ns>,<min ns>,<max ns>
+//!     bench,<name>,<copies>,<median ns>,<min ns>,<max ns>[,<p99 ns>]
+//!
+//! (The 99th percentile for one copy only.)
 //!
 //! Then it runs the .NET workload of `tools/bench/dotnet` if the image has
 //! it (`/dotnet-bench` or `/usr/bin/dotnet-bench`), which prints lines of
@@ -87,9 +91,48 @@ fn timeRun(op: Op) f64 {
     }
 }
 
-fn report(name: []const u8, copies: usize, samples: []f64) void {
+fn report(name: []const u8, copies: usize, samples: []f64, p99: ?f64) void {
     std.mem.sort(f64, samples, {}, std.sort.asc(f64));
-    print("bench,{s},{d},{d:.1},{d:.1},{d:.1}\n", .{ name, copies, samples[samples.len / 2], samples[0], samples[samples.len - 1] });
+    if (p99) |tail| {
+        print("bench,{s},{d},{d:.1},{d:.1},{d:.1},{d:.1}\n", .{ name, copies, samples[samples.len / 2], samples[0], samples[samples.len - 1], tail });
+    } else {
+        print("bench,{s},{d},{d:.1},{d:.1},{d:.1}\n", .{ name, copies, samples[samples.len / 2], samples[0], samples[samples.len - 1] });
+    }
+}
+
+/// Calls timed one by one for the 99th percentile.
+const TAIL_SAMPLES = 4096;
+var tail_cycles: [TAIL_SAMPLES]u64 = undefined;
+
+fn rdtsc() u64 {
+    var lo: u32 = undefined;
+    var hi: u32 = undefined;
+    asm volatile ("lfence; rdtsc"
+        : [lo] "={eax}" (lo),
+          [hi] "={edx}" (hi),
+    );
+    return (@as(u64, hi) << 32) | lo;
+}
+
+/// The 99th percentile of one call of `op` (`op(1)`), in nanoseconds: the
+/// calls timed with the TSC, turned into time by the clock over all of
+/// them (both guests read the same TSC).
+fn tailNs(op: Op) f64 {
+    const start_ns = now();
+    const start_tsc = rdtsc();
+    var n: usize = 0;
+    while (n < TAIL_SAMPLES) : (n += 1) {
+        const t0 = rdtsc();
+        if (!op(1)) fail("operation failed");
+        tail_cycles[n] = rdtsc() - t0;
+        if (n >= 100 and n % 64 == 0 and now() - start_ns > RUN_NS) break;
+    }
+    const ns = now() - start_ns;
+    const cycles = rdtsc() - start_tsc;
+    const per_cycle = @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(@max(cycles, 1)));
+    const taken = tail_cycles[0..n];
+    std.mem.sort(u64, taken, {}, std.sort.asc(u64));
+    return @as(f64, @floatFromInt(taken[n * 99 / 100])) * per_cycle;
 }
 
 /// Only the benchmarks whose name contains this, if it is set: the first
@@ -106,7 +149,7 @@ fn bench(name: []const u8, op: Op) void {
     _ = timeRun(op); // warm up
     var samples: [RUNS]f64 = undefined;
     for (&samples) |*s| s.* = timeRun(op);
-    report(name, 1, &samples);
+    report(name, 1, &samples, tailNs(op));
 }
 
 /// `op` on `copies` threads at once, each for about `RUN_NS`; the time
@@ -127,7 +170,7 @@ fn benchCopies(name: []const u8, op: Op, copies: usize) void {
         }
         if (r > 0) samples[r - 1] = sum / @as(f64, @floatFromInt(copies)); // the first is the warm-up
     }
-    report(name, copies, &samples);
+    report(name, copies, &samples, null);
 }
 
 fn copyMain(op: Op, result: *f64) void {

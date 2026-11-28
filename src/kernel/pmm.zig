@@ -319,7 +319,15 @@ pub fn allocHugeZeroed() ?u64 {
     };
     cpu.restoreInterrupts(flags);
     const phys = @as(u64, first orelse return null) * PAGE_SIZE;
-    zero(physToVirt(phys), 512 * PAGE_SIZE); // with interrupts on: 2 MiB takes a while
+    // 2 MiB takes a while, and the caller (a page fault) may have
+    // interrupts off: in pieces, doing between them what other CPUs ask of
+    // this one (a TLB flush waits for it otherwise, `ipi.zig`).
+    const piece = 16 * PAGE_SIZE;
+    var done: usize = 0;
+    while (done < 512 * PAGE_SIZE) : (done += piece) {
+        zero(physToVirt(phys + done), piece);
+        @import("../arch/x86_64/ipi.zig").poll();
+    }
     return phys;
 }
 

@@ -41,6 +41,7 @@ const cpu = @import("../arch/x86_64/cpu.zig");
 const clock = @import("clock.zig");
 const percpu = @import("../arch/x86_64/percpu.zig");
 const apic = @import("../arch/x86_64/apic.zig");
+const profile = @import("profile.zig");
 
 pub const Timer = timer_queue.Timer;
 
@@ -70,12 +71,25 @@ const IDLE_MAX_NS: u64 = 1_000_000_000;
 /// keeps the timers. Interrupts off.
 pub fn arm(mode: enum { running, idle }) void {
     const c = percpu.current();
-    if (mode == .idle and c.id != 0) {
+    // A thread that runs alone here, with nothing waiting for this CPU or
+    // to be taken over by it, needs no slices counted: no tick, as when
+    // idle (Linux's `nohz_full`), until a thread comes to wait
+    // (`thread.pushOn` interrupts this CPU, and `wakeUp` sets it again).
+    // Not where the profiler samples at every tick.
+    const alone = mode == .running and !profile.enabled and thread.runsAlone(c);
+    @atomicStore(bool, &c.tickless, alone, .seq_cst);
+    if ((mode == .idle or alone) and c.id != 0) {
         c.timer_deadline = std.math.maxInt(u64);
         apic.timerStop();
+        // Look again: a thread may have come to wait meanwhile, and its
+        // waker may not have seen this CPU as tickless yet.
+        if (alone and !thread.runsAlone(c)) {
+            @atomicStore(bool, &c.tickless, false, .seq_cst);
+            return arm(.running);
+        }
         return;
     }
-    const most: u64 = if (mode == .running) NS_PER_TICK else IDLE_MAX_NS;
+    const most: u64 = if (mode == .running and !alone) NS_PER_TICK else IDLE_MAX_NS;
     const t = clock.nanos();
     var ns = most;
     {
@@ -118,8 +132,17 @@ fn addLocked(timer: *Timer, deadline: u64) void {
     }
     if (percpu.count() > 0) {
         const zero = percpu.get(0);
-        if (@atomicLoad(bool, &zero.idle, .seq_cst) and percpu.currentIfReady() != zero) ipi.wake(zero);
+        const waits = @atomicLoad(bool, &zero.idle, .seq_cst) or @atomicLoad(bool, &zero.tickless, .seq_cst);
+        if (waits and percpu.currentIfReady() != zero) ipi.wake(zero);
     }
+}
+
+/// The interrupt that wakes a CPU (`ipi.wake`): one that ran a thread
+/// alone without a tick, or CPU 0 told of a new first timer, sets its
+/// timer anew. (One that halted does so when its halt ends.)
+pub fn wakeUp() void {
+    const c = percpu.currentIfReady() orelse return;
+    if (@atomicLoad(bool, &c.tickless, .seq_cst) and apic.timerReady()) arm(.running);
 }
 
 /// Disarm `timer`. Returns true if it was still pending: its callback will

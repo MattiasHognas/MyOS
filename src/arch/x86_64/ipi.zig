@@ -98,8 +98,12 @@ fn onCall(_: *idt.Frame) void {
     poll();
 }
 
-/// The interrupt itself was the point: the CPU is out of its halt.
-fn onWake(_: *idt.Frame) void {}
+/// The interrupt itself was the point: the CPU is out of its halt. A CPU
+/// that ran a thread alone without a tick sets its timer again
+/// (`timer.wakeUp`).
+fn onWake(_: *idt.Frame) void {
+    @import("../../kernel/timer.zig").wakeUp();
+}
 
 /// Do the pending request, if this CPU has been asked and has not done it
 /// yet; halt for good if the CPUs are being stopped. Interrupts must be

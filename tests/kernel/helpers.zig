@@ -2018,6 +2018,58 @@ pub fn quiesce() void {
 /// tick runs the timers, a sleep then never ended. Sleeps three ticks
 /// with the request standing and checks that this CPU took timer
 /// interrupts meanwhile. Returns 0, or the number of the first failing check.
+var alone_stop: std.atomic.Value(bool) = .init(false);
+var alone_turns: [2]std.atomic.Value(u64) = .{ .init(0), .init(0) };
+var alone_done: usize = 0;
+var alone_waiter: WaitQueue = .{};
+
+fn aloneSpin(which: usize) void {
+    while (!alone_stop.load(.acquire)) {
+        _ = alone_turns[which].fetchAdd(1, .monotonic);
+        std.atomic.spinLoopHint();
+    }
+    _ = cpu.saveAndDisableInterrupts(); // restored when the thread exits
+    signalDone(&alone_done, &alone_waiter);
+}
+fn aloneFirst() void {
+    aloneSpin(0);
+}
+fn aloneSecond() void {
+    aloneSpin(1);
+}
+
+/// A thread that runs alone on a CPU takes no ticks there (`nohz_full`);
+/// a second one kept to that CPU starts them again, and both get turns.
+/// Needs a second CPU (0 without one). Returns 0, or the first failing
+/// check.
+pub fn tickWhenAlone() u32 {
+    if (percpu.count() < 2 or kernel_root.kernel.profile.enabled) return 0;
+    const target = percpu.get(1);
+    alone_stop.store(false, .release);
+    alone_done = 0;
+    for (&alone_turns) |*t| t.store(0, .release);
+    const first = thread.create(aloneFirst, null) catch return 1;
+    first.affinity = 1 << 1;
+    thread.start(first);
+    timer.sleepTicks(3); // it gets there and runs
+    const before = @atomicLoad(u64, &target.ticks, .monotonic);
+    timer.sleepTicks(10); // 100 ms alone
+    const alone_ticks = @atomicLoad(u64, &target.ticks, .monotonic) - before;
+    const second = thread.create(aloneSecond, null) catch return 2;
+    second.affinity = 1 << 1;
+    thread.start(second);
+    const shared_before = @atomicLoad(u64, &target.ticks, .monotonic);
+    timer.sleepTicks(20); // 200 ms: slices of 50 ms each
+    const shared_ticks = @atomicLoad(u64, &target.ticks, .monotonic) - shared_before;
+    const second_turns = alone_turns[1].load(.acquire);
+    alone_stop.store(true, .release);
+    waitForDone(&alone_done, 2, &alone_waiter);
+    if (alone_ticks > 3) return 3; // ticked though alone (kernel timers of CPU 0 do not come here)
+    if (shared_ticks < 10) return 4; // no slices counted with two to share the CPU
+    if (second_turns == 0) return 5; // the second never ran
+    return 0;
+}
+
 pub fn idleWithPreemptRequest() u32 {
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
