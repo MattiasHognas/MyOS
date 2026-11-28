@@ -68,6 +68,11 @@ pub const File = enum {
     profile,
     cpuinfo,
     cpus_online,
+    /// `/sys/devices/system/node`: one NUMA node, 0, with every CPU and
+    /// all the memory (the .NET collector looks for nodes there). MyOS
+    /// does not tell nodes apart yet.
+    node_list,
+    node_cpumap,
     cg_controllers,
     cg_memory_max,
     cg_memory_current,
@@ -126,6 +131,15 @@ pub const sys_tree = [_]SysEntry{
     .{ .path = "/sys/devices/system/cpu/online", .file = .cpus_online },
     .{ .path = "/sys/devices/system/cpu/possible", .file = .cpus_online },
     .{ .path = "/sys/devices/system/cpu/present", .file = .cpus_online },
+    .{ .path = "/sys/devices/system/node" },
+    .{ .path = "/sys/devices/system/node/online", .file = .node_list },
+    .{ .path = "/sys/devices/system/node/possible", .file = .node_list },
+    .{ .path = "/sys/devices/system/node/has_cpu", .file = .node_list },
+    .{ .path = "/sys/devices/system/node/has_memory", .file = .node_list },
+    .{ .path = "/sys/devices/system/node/has_normal_memory", .file = .node_list },
+    .{ .path = "/sys/devices/system/node/node0" },
+    .{ .path = "/sys/devices/system/node/node0/cpulist", .file = .cpus_online },
+    .{ .path = "/sys/devices/system/node/node0/cpumap", .file = .node_cpumap },
 } ++ cacheEntries() ++ [_]SysEntry{
     .{ .path = "/sys/fs" },
     .{ .path = "/sys/fs/cgroup" },
@@ -167,6 +181,28 @@ pub fn fsMagic(path: []const u8) i64 {
 /// `heap.allocator`.
 pub fn generate(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
     return generateArg(file, p, 0);
+}
+
+/// The mask of CPUs 0 to `n - 1` as Linux prints a bitmap of `n` bits
+/// (`cpumap`): 32-bit groups in hexadecimal, the highest first, separated
+/// by commas, each as wide as the bits it holds (4 CPUs: `f`; 40:
+/// `ff,ffffffff`).
+fn cpuMask(n: usize) error{OutOfMemory}![]u8 {
+    var buf: [percpu.MAX_CPUS / 4 + percpu.MAX_CPUS / 32 + 2]u8 = undefined;
+    var len: usize = 0;
+    const groups = @max(1, (n + 31) / 32);
+    var g: usize = groups;
+    while (g > 0) {
+        g -= 1;
+        const bits = @min(32, n - g * 32);
+        const value: u32 = if (bits == 32) std.math.maxInt(u32) else (@as(u32, 1) << @intCast(bits)) - 1;
+        const digits = (bits + 3) / 4;
+        const text = std.fmt.bufPrint(buf[len..], "{x:0>[1]}", .{ value, digits }) catch unreachable;
+        len += text.len;
+        buf[len] = if (g == 0) '\n' else ',';
+        len += 1;
+    }
+    return heap.allocator.dupe(u8, buf[0..len]);
 }
 
 /// The name `/proc/<pid>/task/<tid>/comm` gives: the thread's own, or its
@@ -318,6 +354,8 @@ pub fn generateArg(file: File, p: *proc.Process, arg: u8) error{OutOfMemory}![]u
         .mounts => return heap.allocator.dupe(u8, "initrd / tarfs ro,relatime 0 0\ntmpfs /tmp tmpfs rw,relatime 0 0\nproc /proc proc rw,relatime 0 0\nsysfs /sys sysfs ro,relatime 0 0\ncgroup2 /sys/fs/cgroup cgroup2 ro,relatime 0 0\ndevtmpfs /dev devtmpfs rw,relatime 0 0\n"),
         .task_comm, .task_stat => return heap.allocator.dupe(u8, ""), // through `generateThread`
         .cpuinfo => return cpuinfoText(),
+        .node_list => return heap.allocator.dupe(u8, "0\n"),
+        .node_cpumap => return cpuMask(percpu.count()),
         .cpus_online, .cg_cpuset => {
             var buf: [24]u8 = undefined;
             return heap.allocator.dupe(u8, cpuinfo.rangeList(&buf, percpu.count()));

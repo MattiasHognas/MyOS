@@ -19,6 +19,7 @@ mkdir -p a/b && ls a && rm -r a && ls
 false || echo or-branch
 true && echo and-branch
 echo 'single $HOME' "double $HOME"
+echo user $USER $LOGNAME $SHELL $TMPDIR
 ps | head -n 1
 echo helx\x7flo editing
 garbage\x15echo after-kill

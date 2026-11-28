@@ -117,7 +117,7 @@ pub fn main() noreturn {
     var status: i32 = 0;
     // --- A failed execve leaves this program running.
     expect(execve("/does/not/exist", &.{ "x", null }, &.{null}) == lib.err(.NOENT), 1);
-    expect(execve("/etc/motd", &.{ "x", null }, &.{null}) == lib.err(.NOEXEC), 2);
+    expect(execve("/etc/motd", &.{ "x", null }, &.{null}) == lib.err(.ACCES), 2); // 0644, as on Linux
     expect(lib.syscall(Sys.execve, @intFromPtr("/test/exec"), 8, 0) == lib.err(.FAULT), 3);
 
     // --- fork, then execve with arguments, environment, descriptors,

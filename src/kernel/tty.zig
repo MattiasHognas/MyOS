@@ -246,8 +246,24 @@ pub fn reset() void {
     core = .{};
 }
 
-/// The size of the console in characters (`TIOCGWINSZ`). A fixed 80 by
-/// 25 until the console says what it has.
+/// The size of the console in characters (`TIOCGWINSZ`): 80 by 25 until
+/// a program says otherwise (`TIOCSWINSZ`, as a terminal emulator does).
+/// Kept, not used: the console draws 80 by 25 whatever it says.
+var window: abi.WinSize = .{ .rows = 25, .cols = 80 };
+var window_lock: SpinLock = .{};
+
 pub fn windowSize() abi.WinSize {
-    return .{ .rows = 25, .cols = 80 };
+    const held = window_lock.acquire();
+    defer window_lock.release(held);
+    return window;
+}
+
+/// Set the size (`TIOCSWINSZ`). True if it changed: the foreground is
+/// then told (`SIGWINCH`), as on Linux.
+pub fn setWindowSize(size: abi.WinSize) bool {
+    const held = window_lock.acquire();
+    defer window_lock.release(held);
+    const changed = !std.meta.eql(window, size);
+    window = size;
+    return changed;
 }

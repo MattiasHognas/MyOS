@@ -276,7 +276,31 @@ pub fn main() noreturn {
     _ = lib.close(src);
     _ = lib.close(dst);
     expect(stat("hello").?.size == stat("/bin/hello").?.size, 102);
+    // Made 0644: no execute bit, so it may not run (EACCES, as on Linux
+    // even for root), and access(X_OK) says so; chmod +x, and it runs.
+    expect(stat("hello").?.mode & 0o777 == 0o644 and lib.run("hello") == lib.err(.ACCES), 170);
+    expect(lib.syscall(Sys.access, @intFromPtr("hello"), abi.ACCESS.X_OK, 0) == lib.err(.ACCES), 171);
+    expect(lib.syscall(Sys.access, @intFromPtr("/bin/hello"), abi.ACCESS.X_OK, 0) == 0, 172); // the image's modes
+    expect(lib.syscall(Sys.access, @intFromPtr("/etc/motd"), abi.ACCESS.X_OK, 0) == lib.err(.ACCES), 173);
+    expect(stat("/etc/motd").?.mode & 0o777 == 0o644 and stat("/bin/hello").?.mode & 0o111 != 0, 174);
+    expect(lib.syscall(Sys.chmod, @intFromPtr("hello"), 0o755, 0) == 0, 175);
+    expect(lib.syscall(Sys.access, @intFromPtr("hello"), abi.ACCESS.X_OK, 0) == 0, 176);
     expect(lib.run("hello") == 0 and lib.run("./hello") == 0, 103);
+    // chown as in a rootless container: to 0 (or -1, unchanged) yes,
+    // to an ID that does not exist here no; the image cannot change.
+    expect(lib.syscall(Sys.chown, @intFromPtr("hello"), 0, 0) == 0, 177);
+    expect(lib.syscall(Sys.chown, @intFromPtr("hello"), 0xFFFF_FFFF, 0xFFFF_FFFF) == 0, 178);
+    expect(lib.syscall(Sys.chown, @intFromPtr("hello"), 1000, 0) == lib.err(.INVAL), 179);
+    expect(lib.syscall(Sys.lchown, @intFromPtr("hello"), 0, 0) == 0, 180);
+    expect(lib.syscall(Sys.chown, @intFromPtr("/bin/hello"), 0, 0) == lib.err(.ROFS), 181);
+    expect(lib.syscall(Sys.chown, @intFromPtr("missing"), 0, 0) == lib.err(.NOENT), 182);
+    expect(lib.syscall6(Sys.fchownat, CWD, @intFromPtr("hello"), 0, 0, 0, 0) == 0, 183);
+    expect(lib.syscall6(Sys.fchownat, CWD, @intFromPtr("hello"), 0, 0, 0x8000, 0) == lib.err(.INVAL), 184);
+    {
+        const hfd = open("hello", O.RDONLY);
+        expect(lib.syscall(Sys.fchown, hfd, 0, 0) == 0 and lib.syscall(Sys.fchown, hfd, 5, 5) == lib.err(.INVAL), 185);
+        _ = lib.close(hfd);
+    }
     put("hello", "not a program any more");
     expect(lib.run("hello") == lib.err(.NOEXEC), 104);
 

@@ -99,6 +99,9 @@ pub const Ops = struct {
     /// Its times and number of names, for `stat`; null for a file whose
     /// times are not kept (those of the image: the boot time is given).
     meta: ?*const fn (node: *const Node) Meta = null,
+    /// Its permission bits, for a filesystem that keeps them but no other
+    /// metadata (the image's tar headers).
+    mode: ?*const fn (node: *const Node) u16 = null,
     /// Set its access and modification times (null: leave it; nanoseconds
     /// since 1970); the change time becomes now.
     set_times: ?*const fn (node: *const Node, atime: ?i64, mtime: ?i64) Error!void = null,
@@ -125,6 +128,13 @@ pub const Meta = struct { atime: i64, mtime: i64, ctime: i64, nlink: u32, mode: 
 /// The file's times and names, if its filesystem keeps them.
 pub fn metaOf(node: *const Node) ?Meta {
     return if (node.ops.meta) |f| f(node) else null;
+}
+
+/// A file's permission bits, where its filesystem keeps them.
+pub fn modeOfNode(node: *const Node) ?u16 {
+    if (node.ops.meta) |f| return f(node).mode;
+    if (node.ops.mode) |f| return f(node);
+    return null;
 }
 
 /// Set the file's times (`utimensat`). `error.ReadOnly` for a file whose

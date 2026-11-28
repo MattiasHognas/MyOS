@@ -126,7 +126,21 @@ pub fn main() noreturn {
     expect(!lib.isError(etc), 5);
     expect(openFlags("/etc", abi.O.WRONLY) == lib.err(.ISDIR), 6);
     expect(openFlags("/etc/motd", abi.O.DIRECTORY) == lib.err(.NOTDIR), 7);
-    expect(openFlags("/sys/devices/system/node", abi.O.DIRECTORY) == lib.err(.NOENT), 8);
+    expect(openFlags("/sys/devices/system/numa-none", abi.O.DIRECTORY) == lib.err(.NOENT), 8);
+    // One NUMA node, with every CPU. (`slurp` reads into one buffer:
+    // what is compared is copied first.)
+    expect(std.mem.eql(u8, slurp("/sys/devices/system/node/online"), "0\n") and std.mem.eql(u8, slurp("/sys/devices/system/node/possible"), "0\n"), 160);
+    {
+        var cpus_buf: [32]u8 = undefined;
+        const online_text = slurp("/sys/devices/system/cpu/online");
+        const cpus = cpus_buf[0..online_text.len];
+        @memcpy(cpus, online_text);
+        expect(cpus.len > 0 and std.mem.eql(u8, slurp("/sys/devices/system/node/node0/cpulist"), cpus), 161);
+        const map = std.mem.trimEnd(u8, slurp("/sys/devices/system/node/node0/cpumap"), "\n");
+        const low = if (std.mem.lastIndexOfScalar(u8, map, ',')) |c| map[c + 1 ..] else map;
+        const bits = std.fmt.parseInt(u64, low, 16) catch 0;
+        expect(bits & 1 != 0, 162); // CPU 0 is in it
+    }
     // `stat` and `lstat` are `newfstatat` for a path.
     var st: abi.Stat = undefined;
     expect(lib.syscall(Sys.lstat, @intFromPtr("/etc/motd"), @intFromPtr(&st), 0) == 0 and st.size == 17, 9);

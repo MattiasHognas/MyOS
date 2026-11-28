@@ -89,6 +89,22 @@ fn onChld(_: i32) callconv(.c) void {
     _ = chld_count.fetchAdd(1, .monotonic);
 }
 
+var winch_count: std.atomic.Value(u32) = .init(0);
+fn onWinch(_: i32) callconv(.c) void {
+    _ = winch_count.fetchAdd(1, .monotonic);
+}
+
+/// A stopped program that is continued sets the terminal again, as .NET's
+/// console does in its `SIGCONT` handler: the handler runs, and the
+/// terminal takes what it sets.
+var cont_done: std.atomic.Value(u32) = .init(0);
+fn onCont(_: i32) callconv(.c) void {
+    var t: abi.Termios = undefined;
+    if (lib.syscall(Sys.ioctl, 0, abi.TIOC.TCGETS, @intFromPtr(&t)) != 0) return;
+    if (lib.syscall(Sys.ioctl, 0, abi.TIOC.TCSETS, @intFromPtr(&t)) != 0) return;
+    cont_done.store(1, .release);
+}
+
 var tstp_count: std.atomic.Value(u32) = .init(0);
 fn onTstp(_: i32) callconv(.c) void {
     _ = tstp_count.fetchAdd(1, .monotonic);
@@ -297,6 +313,37 @@ pub fn main() noreturn {
         lib.exit(if (lib.syscall(Sys.ioctl, 0, TIOCSPGRP, @intFromPtr(&my_group)) == 0) 0 else 2);
     }
     expect(wait4(j, &status, 0) == j and status == 0, 66);
+
+    // --- SIGWINCH: a new window size is told to the foreground (this
+    // group, as no shell has set one), the same size again is not.
+    {
+        const SIGWINCH = 28;
+        expect(sigaction(SIGWINCH, @intFromPtr(&onWinch), 0) == 0, 70);
+        var big: abi.WinSize = .{ .rows = 40, .cols = 100 };
+        expect(lib.syscall(Sys.ioctl, 1, abi.TIOC.TIOCSWINSZ, @intFromPtr(&big)) == 0 and winch_count.load(.acquire) == 1, 71);
+        var got: abi.WinSize = undefined;
+        expect(lib.syscall(Sys.ioctl, 1, abi.TIOC.TIOCGWINSZ, @intFromPtr(&got)) == 0 and got.rows == 40 and got.cols == 100, 72);
+        expect(lib.syscall(Sys.ioctl, 1, abi.TIOC.TIOCSWINSZ, @intFromPtr(&big)) == 0 and winch_count.load(.acquire) == 1, 73);
+        var normal: abi.WinSize = .{ .rows = 25, .cols = 80 };
+        expect(lib.syscall(Sys.ioctl, 1, abi.TIOC.TIOCSWINSZ, @intFromPtr(&normal)) == 0 and winch_count.load(.acquire) == 2, 74);
+        expect(lib.syscall(Sys.ioctl, 1, abi.TIOC.TIOCSWINSZ, 8) == lib.err(.FAULT), 75);
+        expect(sigaction(SIGWINCH, 0, 0) == 0, 76);
+    }
+
+    // --- A SIGCONT handler after a stop: it runs, and sets the terminal.
+    {
+        const cont_child = lib.syscall(Sys.fork, 0, 0, 0);
+        if (cont_child == 0) {
+            if (sigaction(SIGCONT, @intFromPtr(&onCont), 0) != 0) lib.exit(1);
+            while (cont_done.load(.acquire) == 0) sleepMs(1);
+            lib.exit(0);
+        }
+        sleepMs(10);
+        kill(cont_child, SIGSTOP);
+        expect(wait4(cont_child, &status, abi.WUNTRACED) == cont_child and status == stopped(SIGSTOP), 77);
+        kill(cont_child, SIGCONT);
+        expect(wait4(cont_child, &status, 0) == cont_child and status == 0, 78);
+    }
 
     _ = lib.close(rd);
     _ = lib.close(wr);

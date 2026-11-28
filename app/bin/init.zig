@@ -9,7 +9,9 @@
 const std = @import("std");
 const u = @import("util");
 
-const env = [_:null]?[*:0]const u8{ "PATH=/usr/bin:/bin", "HOME=/root", "TERM=vt100" };
+// The one user there is to programs (`/etc/passwd`): its name, home and
+// shell, and where temporary files go.
+const env = [_:null]?[*:0]const u8{ "PATH=/usr/bin:/bin", "HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin/sh", "TMPDIR=/tmp", "TERM=vt100" };
 
 fn startShell() usize {
     while (true) {

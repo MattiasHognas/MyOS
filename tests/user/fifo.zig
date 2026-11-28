@@ -3,7 +3,8 @@
 //! waits for the other (or, without waiting, succeeds for a reader and
 //! fails with `ENXIO` for a writer nobody reads); what is written is read
 //! at the other end, and end of file comes when the writers are gone; a
-//! signal ends a wait; `unlink` takes the name away. Exits with 0, or
+//! signal ends a wait; opened for reading and writing it is both ends at
+//! once and never waits; `unlink` takes the name away. Exits with 0, or
 //! with the number of the first failing check.
 
 const std = @import("std");
@@ -79,7 +80,24 @@ pub fn main() noreturn {
     var st: abi.Stat = .{};
     expect(lib.syscall6(Sys.newfstatat, AT_FDCWD, @intFromPtr(path), @intFromPtr(&st), 0, 0, 0) == 0, 5);
     expect(st.mode & 0o170000 == S_IFIFO, 6);
-    expect(open(path, O_RDWR) == lib.err(.INVAL), 7);
+    // --- Reading and writing at once: both ends, without waiting; what it
+    // writes it reads back; and it is the other end a waiting opener needs.
+    {
+        const both = open(path, O_RDWR);
+        expect(!lib.isError(both), 7);
+        expect(lib.syscall(Sys.write, both, @intFromPtr("rw"), 2) == 2, 30);
+        var back: [2]u8 = undefined;
+        expect(lib.read(both, &back) == 2 and std.mem.eql(u8, &back, "rw"), 31);
+        expect(lib.syscall(Sys.fcntl, both, 3, 0) & 3 == O_RDWR, 32); // F_GETFL
+        // A writer that would be refused without a reader now finds one.
+        const wr = open(path, O_WRONLY | O_NONBLOCK);
+        expect(!lib.isError(wr), 33);
+        // poll: writable, and not readable while empty.
+        var pfd = [1]extern struct { fd: i32, events: i16, revents: i16 }{.{ .fd = @intCast(both), .events = 1 | 4, .revents = 0 }};
+        expect(lib.syscall(Sys.poll, @intFromPtr(&pfd), 1, 0) == 1 and pfd[0].revents == 4, 34);
+        _ = lib.close(wr);
+        _ = lib.close(both);
+    }
 
     // --- Without waiting: a writer alone is refused, a reader alone is not.
     expect(open(path, O_WRONLY | O_NONBLOCK) == lib.err(.NXIO), 8);

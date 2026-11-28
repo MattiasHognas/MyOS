@@ -113,7 +113,7 @@ pub fn main() noreturn {
 
     // run: bad paths and files that are not programs.
     expect(lib.run("/does/not/exist") == err(.NOENT)); // 60
-    expect(lib.run("/etc/motd") == err(.NOEXEC)); // 61
+    expect(lib.run("/etc/motd") == err(.ACCES)); // 61: no execute bit (ENOEXEC is for one that has it: /test/tmp)
     expect(lib.run("") == err(.NOENT)); // 62
     expect(lib.syscall(Sys.execve, KERNEL_PTR, 0, 0) == err(.FAULT)); // 63
     expect(lib.syscall(Sys.execve, longPath(300), 0, 0) == err(.NAMETOOLONG)); // 64

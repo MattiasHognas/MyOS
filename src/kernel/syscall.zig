@@ -241,6 +241,7 @@ fn sysExecve(f: *arch.Frame, dirfd: u64, ptr: u64, argv: u64, envp: u64) u64 {
         error.ArgumentsTooLong => err(.@"2BIG"),
         error.Interrupted => err(.INTR),
         error.ReadFailed, error.NotExecutable => err(.NOEXEC),
+        error.AccessDenied => err(.ACCES),
     };
     return 0; // the new program's RAX, which `proc.execve` cleared too
 }
@@ -492,6 +493,7 @@ fn sysRename(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: 
     const cookie = kinotify.newCookie();
     kinotify.notify(old.text, kinotify.IN.MOVED_FROM, cookie, is_dir);
     kinotify.notify(new.text, kinotify.IN.MOVED_TO, cookie, is_dir);
+    kinotify.moved(old.text, new.text); // the watches follow
     return 0;
 }
 
@@ -536,6 +538,50 @@ fn sysChmod(dirfd: u64, path_ptr: u64, mode: u64, flags: u64) u64 {
     return 0;
 }
 
+/// The `chown` family, as in a rootless container whose one mapped user
+/// and group are 0: giving a file to 0 (or leaving it, -1) succeeds where
+/// its filesystem can be written (`EROFS` elsewhere), any other ID is
+/// one that does not exist here (`EINVAL`). There are no owners to keep,
+/// so nothing changes but the change time (12.0 brings identities).
+fn ownerOk(uid: u64, gid: u64) bool {
+    const u: u32 = @truncate(uid);
+    const g: u32 = @truncate(gid);
+    return (u == 0 or u == 0xFFFF_FFFF) and (g == 0 or g == 0xFFFF_FFFF);
+}
+
+fn sysChown(dirfd: u64, path_ptr: u64, uid: u64, gid: u64, flags: u64, follow: bool) u64 {
+    if (flags & ~@as(u64, abi.AT_SYMLINK_NOFOLLOW | abi.AT_EMPTY_PATH) != 0) return err(.INVAL);
+    if (flags & abi.AT_EMPTY_PATH != 0) {
+        // The descriptor itself, if the path is empty.
+        var first: [1]u8 = undefined;
+        uaccess.copyFromUser(&first, path_ptr) catch return err(.FAULT);
+        if (first[0] == 0) return sysFchown(dirfd, uid, gid);
+    }
+    const no_follow = !follow or flags & abi.AT_SYMLINK_NOFOLLOW != 0;
+    var given = switch (if (no_follow) Path.fromNoFollow(dirfd, path_ptr) else Path.from(dirfd, path_ptr)) {
+        .path => |p| p,
+        .fail => |e| return e,
+    };
+    defer given.deinit();
+    const what = named(given.text);
+    if (what == .none) return missing(given.text);
+    if (!ownerOk(uid, gid)) return err(.INVAL);
+    if (!vfs.isWritablePath(given.text)) return err(.ROFS);
+    kinotify.notify(given.text, kinotify.IN.ATTRIB, 0, what == .directory);
+    return 0;
+}
+
+fn sysFchown(fd: u64, uid: u64, gid: u64) u64 {
+    const of = getFile(fd) orelse return err(.BADF);
+    defer putFile(of);
+    if (!ownerOk(uid, gid)) return err(.INVAL);
+    return switch (of.kind) {
+        .file => if (of.generated == null and vfs.isWritable(&of.node)) 0 else err(.ROFS),
+        .directory => if (vfs.isWritablePath(of.path)) 0 else err(.ROFS),
+        else => 0, // a pipe's or a socket's: an inode of their own, as on Linux
+    };
+}
+
 /// `umask`: set the calling process's creation mask, return the old one.
 fn sysUmask(mask: u64) u64 {
     const p = thread.current().process orelse return 0o022;
@@ -565,7 +611,7 @@ fn sysWrite(fd: u64, ptr: u64, count: u64) u64 {
         defer putFile(of);
         switch (of.kind) {
             .console => {},
-            .pipe_write => return pipeWrite(of, ptr, @min(count, abi.MAX_RW_COUNT)),
+            .pipe_write, .pipe_both => return pipeWrite(of, ptr, @min(count, abi.MAX_RW_COUNT)),
             .null_device, .random_device => {
                 // Thrown away unread; only an address outside user space is refused.
                 const len = @min(count, abi.MAX_RW_COUNT);
@@ -683,6 +729,16 @@ fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
             return 0;
         },
         abi.TIOC.TIOCGWINSZ => return if (toUser(arg, tty.windowSize())) 0 else err(.FAULT),
+        abi.TIOC.TIOCSWINSZ => {
+            const size = fromUser(abi.WinSize, arg) orelse return err(.FAULT);
+            if (tty.setWindowSize(size)) {
+                // A new size: the foreground group hears of it (SIGWINCH).
+                const fg = proc.foregroundGroup();
+                const g = if (fg != 0) fg else proc.groupOf(0, .group) orelse thread.current().process.?.pid;
+                _ = proc.signalGroup(g, signal.SIG.WINCH);
+            }
+            return 0;
+        },
         abi.TIOC.FIONREAD => return if (toUser(arg, @as(i32, @intCast(tty.available())))) 0 else err(.FAULT),
         abi.TIOC.TCFLSH => {
             // 0 and 2 flush what was typed; 1, output, has nothing waiting.
@@ -898,18 +954,28 @@ noinline fn openNamed(given: *const Path, flags: u64, mode: u64) u64 {
         },
         .fifo => |id| {
             if (directory_wanted) return err(.NOTDIR);
-            // One end of its pipe, after the other end has come
-            // (`fifo.zig`); not both at once.
-            if (access == abi.O.RDWR) return err(.INVAL);
-            const end: kpipe.End = if (access == abi.O.RDONLY) .read else .write;
-            opened.pipe = kfifo.open(id, end, flags & abi.O.NONBLOCK != 0) catch |e| return switch (e) {
-                error.NoReader => err(.NXIO),
-                error.Interrupted => err(.INTR),
-                error.OutOfMemory => err(.NOMEM),
-            };
-            opened.kind = if (end == .read) .pipe_read else .pipe_write;
-            opened.readable = end == .read;
-            opened.writable = end == .write;
+            if (access == abi.O.RDWR) {
+                // Both ends at once, without waiting (as on Linux).
+                opened.pipe = kfifo.openBoth(id) catch |e| return switch (e) {
+                    error.NoReader => unreachable, // it is its own reader
+                    error.Interrupted => err(.INTR),
+                    error.OutOfMemory => err(.NOMEM),
+                };
+                opened.kind = .pipe_both;
+                opened.readable = true;
+                opened.writable = true;
+            } else {
+                // One end of its pipe, after the other end has come (`fifo.zig`).
+                const end: kpipe.End = if (access == abi.O.RDONLY) .read else .write;
+                opened.pipe = kfifo.open(id, end, flags & abi.O.NONBLOCK != 0) catch |e| return switch (e) {
+                    error.NoReader => err(.NXIO),
+                    error.Interrupted => err(.INTR),
+                    error.OutOfMemory => err(.NOMEM),
+                };
+                opened.kind = if (end == .read) .pipe_read else .pipe_write;
+                opened.readable = end == .read;
+                opened.writable = end == .write;
+            }
         },
         .file, .exe_link, .generated => {
             if (directory_wanted) return err(.NOTDIR);
@@ -1090,7 +1156,7 @@ fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
     defer putFile(of);
     switch (of.kind) {
         .file => if (!of.readable) return err(.BADF),
-        .pipe_read => return pipeRead(of, ptr, @min(count, abi.MAX_RW_COUNT)),
+        .pipe_read, .pipe_both => return pipeRead(of, ptr, @min(count, abi.MAX_RW_COUNT)),
         .null_device => return 0,
         .random_device => return sysGetRandom(ptr, count),
         .directory => return err(.ISDIR),
@@ -1301,7 +1367,7 @@ fn deviceStat() abi.Stat {
 fn fileStat(node: vfs.Node) abi.Stat {
     var st: abi.Stat = .{};
     const size = vfs.sizeOf(&node);
-    st.mode = abi.S.IFREG | @as(u32, if (vfs.metaOf(&node)) |m| m.mode else if (vfs.isWritable(&node)) 0o644 else 0o555);
+    st.mode = abi.S.IFREG | @as(u32, vfs.modeOfNode(&node) orelse if (vfs.isWritable(&node)) 0o644 else 0o555);
     st.size = @intCast(size);
     st.blocks = @intCast((size + 511) / 512);
     st.blksize = 4096;
@@ -1339,7 +1405,7 @@ fn sysFallocate(fd: u64, mode: u64, offset: u64, len: u64) u64 {
     const KEEP_SIZE = 0x01;
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
-    if (of.kind == .pipe_read or of.kind == .pipe_write) return err(.SPIPE);
+    if (of.kind == .pipe_read or of.kind == .pipe_write or of.kind == .pipe_both) return err(.SPIPE);
     if (of.kind != .file or !of.writable) return err(.BADF);
     if (len == 0 or offset > std.math.maxInt(i64) or len > std.math.maxInt(i64)) return err(.INVAL);
     if (mode & ~@as(u64, KEEP_SIZE) != 0) return err(.OPNOTSUPP);
@@ -1355,7 +1421,7 @@ fn sysFallocate(fd: u64, mode: u64, offset: u64, len: u64) u64 {
 fn sysFadvise(fd: u64, advice: u64) u64 {
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
-    if (of.kind == .pipe_read or of.kind == .pipe_write) return err(.SPIPE);
+    if (of.kind == .pipe_read or of.kind == .pipe_write or of.kind == .pipe_both) return err(.SPIPE);
     return if (advice <= 5) 0 else err(.INVAL); // NORMAL, RANDOM, SEQUENTIAL, WILLNEED, DONTNEED, NOREUSE
 }
 
@@ -1372,7 +1438,7 @@ fn writeKernel(of: *OpenFile, data: []const u8, at: ?u64) u64 {
             if (n != 0 and of.path.len != 0) kinotify.notify(of.path, kinotify.IN.MODIFY, 0, false);
             return n;
         },
-        .pipe_write => return switch (kpipe.write(of.pipe, data, nonblocking(of))) {
+        .pipe_write, .pipe_both => return switch (kpipe.write(of.pipe, data, nonblocking(of))) {
             .bytes => |n| n,
             .again => err(.AGAIN),
             .broken => blk: {
@@ -1687,8 +1753,11 @@ fn sysMknod(dirfd: u64, path_ptr: u64, mode: u64) u64 {
     };
 }
 
-/// `access`, `faccessat` and `faccessat2`: files can be read and run,
-/// never written (`EROFS`). `ENOENT`, `EINVAL` for an unknown mode.
+/// `access`, `faccessat` and `faccessat2`: files can be read; written
+/// where their filesystem can be (`EROFS` elsewhere); run if their mode
+/// has an execute bit (`EACCES` otherwise, as on Linux even for root).
+/// There are no users, so only that bit is looked at. `ENOENT`, `EINVAL`
+/// for an unknown mode.
 fn sysAccess(dirfd: u64, path_ptr: u64, mode: u64) u64 {
     if (mode & ~@as(u64, abi.ACCESS.R_OK | abi.ACCESS.W_OK | abi.ACCESS.X_OK) != 0) return err(.INVAL);
     var given = switch (Path.from(dirfd, path_ptr)) {
@@ -1697,7 +1766,17 @@ fn sysAccess(dirfd: u64, path_ptr: u64, mode: u64) u64 {
     };
     defer given.deinit();
     const path = given.text;
-    if (named(path) == .none) return missing(path);
+    const what = named(path);
+    if (what == .none) return missing(path);
+    if (mode & abi.ACCESS.X_OK != 0 and what == .file) {
+        if (vfs.lookup(path)) |node| {
+            defer vfs.release(&node);
+            if (vfs.modeOfNode(&node)) |m| if (m & 0o111 == 0) return err(.ACCES);
+        }
+    }
+    if (mode & abi.ACCESS.X_OK != 0 and what == .directory) {
+        if (vfs.modeOf(path)) |m| if (m & 0o111 == 0) return err(.ACCES);
+    }
     return if (mode & abi.ACCESS.W_OK != 0 and !vfs.isWritablePath(path)) err(.ROFS) else 0;
 }
 
@@ -2023,7 +2102,7 @@ fn statFd(fd: u64) StatResult {
             st.rdev = 0x8800; // a pseudo-terminal's device number
             st.blksize = 1024;
         },
-        .pipe_read, .pipe_write => {
+        .pipe_read, .pipe_write, .pipe_both => {
             st.mode = abi.S.IFIFO | 0o600;
             st.blksize = kpipe.SIZE;
         },
@@ -2123,6 +2202,7 @@ fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
                 .pipe_read => abi.O.RDONLY,
                 .directory => abi.O.RDONLY | abi.O.DIRECTORY,
                 .pipe_write => abi.O.WRONLY,
+                .pipe_both => abi.O.RDWR,
             };
             return access | if (nonblocking(of)) @as(u64, abi.O.NONBLOCK) else 0;
         },
@@ -2222,6 +2302,7 @@ fn recordLock(p: *proc.Process, of: *OpenFile, arg: u64, get: bool, wait: bool, 
         error.WouldBlock => err(.AGAIN),
         error.Interrupted => err(.INTR),
         error.NoLocks => err(.NOLCK),
+        error.Deadlock => err(.DEADLK),
     };
     return 0;
 }
@@ -2386,6 +2467,14 @@ fn pollState(of: *OpenFile, events: i16) i16 {
             var r: i16 = 0;
             if (st.readable) r |= events & abi.POLL.IN;
             if (st.hung_up) r |= abi.POLL.HUP;
+            return r;
+        },
+        .pipe_both => {
+            // Its own reader and writer: never hung up, never broken.
+            const st = kpipe.state(of.pipe);
+            var r: i16 = 0;
+            if (st.readable) r |= events & abi.POLL.IN;
+            if (st.writable) r |= events & abi.POLL.OUT;
             return r;
         },
         .pipe_write => {
@@ -2859,7 +2948,7 @@ fn waitTill(seq: u64, deadline: ?u64) readiness.Outcome {
 /// eventfd), for edge-triggered `epoll`; 0 for what never changes.
 fn objectVersion(of: *OpenFile) u64 {
     return switch (of.kind) {
-        .pipe_read, .pipe_write => kpipe.version(of.pipe),
+        .pipe_read, .pipe_write, .pipe_both => kpipe.version(of.pipe),
         .console => tty.changeCount(),
         .eventfd => kepoll.eventVersion(of.eventfd),
         .inotify => kinotify.state(of.inotify).version,
@@ -3626,6 +3715,10 @@ fn dispatchCall(f: *arch.Frame) void {
         Sys.chmod => sysChmod(CWD, f.rdi, f.rsi, 0),
         Sys.fchmodat => sysChmod(f.rdi, f.rsi, f.rdx, 0),
         Sys.umask => sysUmask(f.rdi),
+        Sys.chown => sysChown(CWD, f.rdi, f.rsi, f.rdx, 0, true),
+        Sys.lchown => sysChown(CWD, f.rdi, f.rsi, f.rdx, 0, false),
+        Sys.fchownat => sysChown(f.rdi, f.rsi, f.rdx, f.r10, f.r8, true),
+        Sys.fchown => sysFchown(f.rdi, f.rsi, f.rdx),
         Sys.pwrite64 => sysPwrite(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.readv => sysReadv(f.rdi, f.rsi, f.rdx),
         Sys.preadv => sysPreadv(f.rdi, f.rsi, f.rdx, f.r10, false),

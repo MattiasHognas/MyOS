@@ -9,8 +9,9 @@
 //! writer has opened it (with `O_NONBLOCK`, not at all); for writing,
 //! until a reader has (with `O_NONBLOCK` and no reader, `ENXIO`). An end
 //! that came and went while a waiter slept still counts. A signal ends
-//! the wait (`EINTR`). Opening for reading and writing at once is not
-//! offered (`EINVAL`; Linux allows it).
+//! the wait (`EINTR`). Opened for reading and writing at once (`O_RDWR`,
+//! which POSIX leaves undefined and Linux allows), it is both ends and
+//! never waits: it is its own other end.
 //!
 //! One spinlock (rank `fifo_table`) covers the table and every FIFO's
 //! counts, and is what waiters wait under; it is taken before a pipe's.
@@ -124,6 +125,21 @@ pub fn open(id: u64, end: pipe.End, nonblock: bool) OpenError!*pipe.Pipe {
         }
     }
     f.opening -= 1;
+    return p;
+}
+
+/// Open both ends of the FIFO `id` at once (`O_RDWR`): never waits, and
+/// wakes whoever waits for either end. Closed with `pipe.closeEnd` of
+/// each end.
+pub fn openBoth(id: u64) OpenError!*pipe.Pipe {
+    // The read end first, which may open alone; then the write end has
+    // its reader, so it neither waits nor fails for want of one.
+    const p = try open(id, .read, true);
+    const w = open(id, .write, true) catch |e| {
+        closeEnd(p, id, .read);
+        return e;
+    };
+    std.debug.assert(w == p);
     return p;
 }
 

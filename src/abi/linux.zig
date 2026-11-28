@@ -172,6 +172,11 @@ pub const Sys = struct {
     pub const umask = 95;
     pub const chmod = 90;
     pub const fchmodat = 268;
+    /// `chown(path, uid, gid)` and the others of its family.
+    pub const chown = 92;
+    pub const fchown = 93;
+    pub const lchown = 94;
+    pub const fchownat = 260;
     pub const rmdir = 84;
     pub const unlink = 87;
     pub const mkdirat = 258;
@@ -383,6 +388,8 @@ pub const E = enum(u16) {
     ROFS = 30,
     /// File name too long.
     NAMETOOLONG = 36,
+    /// Resource deadlock would occur (a record lock's wait).
+    DEADLK = 35,
     /// No locks available (`flock`).
     NOLCK = 37,
     /// Function not implemented: unknown syscall number.
@@ -853,6 +860,7 @@ pub const TIOC = struct {
     pub const TIOCGPGRP = 0x540F;
     pub const TIOCSPGRP = 0x5410;
     pub const TIOCGWINSZ = 0x5413;
+    pub const TIOCSWINSZ = 0x5414;
     pub const FIONREAD = 0x541B;
 };
 

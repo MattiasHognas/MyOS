@@ -193,7 +193,7 @@ pub fn main() noreturn {
         row(Sys.execve, .{ @intFromPtr("/nonexistent"), 0, 0 }, .{ .e = .NOENT }),
         // No permission bits: a file that is not a program is ENOEXEC, as
         // Linux says for an executable file of no format it knows.
-        row(Sys.execve, .{ @intFromPtr("/etc/motd"), 0, 0 }, .{ .e = .NOEXEC }),
+        row(Sys.execve, .{ @intFromPtr("/etc/motd"), 0, 0 }, .{ .e = .ACCES }), // 0644: no execute bit
         row(Sys.execveat, .{ BAD_FD, @intFromPtr("x"), 0, 0, 0 }, .{ .e = .BADF }),
         row(Sys.clone3, .{ KERNEL, 64 }, .{ .e = .FAULT }),
         row(Sys.clone3, .{ b, 8 }, .{ .e = .INVAL }), // smaller than the first version

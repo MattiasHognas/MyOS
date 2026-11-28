@@ -1449,11 +1449,13 @@ fn terminal() TestError!void {
 /// renames, a program copied there and run, from two processes at once;
 /// and nothing of it left when they are done.
 fn writableFiles() TestError!void {
-    // Warmed up as it is run, two at once too: `/tmp`'s table of entries
-    // keeps the room it grew to while anything else is in `/tmp` (the .NET
-    // runtime's `.dotnet` stays there, as on Linux).
+    // Warmed up as it is run, two at once too. `/tmp`'s table of entries
+    // keeps the room it grows to, and how far it grows depends on how the
+    // two copies happen to overlap: room for more than they make at once,
+    // first, so that the table does not grow while it is measured.
     _ = helpers.runProgram("/test/tmp");
     _ = helpers.runPair("/test/tmp");
+    root.kernel.fs.tmpfs.reserve(256) catch return error.Failed;
     const memory = helpers.footprint();
     const code = helpers.runProgram("/test/tmp") orelse return error.Failed;
     if (code != 0) report("/test/tmp failed check", code);

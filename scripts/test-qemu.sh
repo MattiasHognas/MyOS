@@ -407,6 +407,7 @@ run_scenario() {
             expect_line '^or-branch$'
             expect_line '^and-branch$'
             expect_line '^single \$HOME double /root$'
+            expect_line '^user root root /bin/sh /tmp$' # what init gives every program
             expect_line '^  PID  PPID S CMD$'
             expect_line '^hello editing$'
             expect_line '^after-kill$'

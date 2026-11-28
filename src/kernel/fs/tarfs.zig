@@ -16,7 +16,14 @@ const log = std.log.scoped(.tarfs);
 var archive: []const u8 = &.{};
 
 /// Node operations shared by every tarfs file. `Node.ctx` holds a pointer to the file data.
-const ops = vfs.Ops{ .read = read };
+const ops = vfs.Ops{ .read = read, .mode = modeOf };
+
+/// `vfs.Ops.mode`: the permission bits of its tar header, which is the
+/// 512 bytes before the file's data.
+fn modeOf(node: *const vfs.Node) u16 {
+    const header: [*]const u8 = @ptrFromInt(node.ctx - 512);
+    return @truncate(tar.octal(header[100..108]) & 0o7777);
+}
 
 /// `vfs.Fs.lookup` implementation: find the regular file at `path` and return
 /// a node for it, or null if there is none. Directories are not returned.

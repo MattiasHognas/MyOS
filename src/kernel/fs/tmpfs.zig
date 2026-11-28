@@ -68,6 +68,14 @@ fn setNodeMode(node: *const vfs.Node, mode: u16) vfs.Error!void {
     f.ctime = now();
 }
 
+/// Room for `n` entries in `/tmp`'s table, which keeps the room it grew
+/// to: for a test that measures memory around programs that make files.
+pub fn reserve(n: usize) error{OutOfMemory}!void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    try fs.entries.ensureTotalCapacity(heap.allocator, n);
+}
+
 fn modeOf(_: *anyopaque, path: []const u8) ?u16 {
     if (path.len == 1) return 0o1777; // the mount point, as Linux's /tmp: anyone, sticky
     const held = lock.acquire();

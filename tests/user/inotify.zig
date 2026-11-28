@@ -25,6 +25,7 @@ const IN_MOVED_TO = 0x80;
 const IN_CREATE = 0x100;
 const IN_DELETE = 0x200;
 const IN_DELETE_SELF = 0x400;
+const IN_MOVE_SELF = 0x800;
 const IN_IGNORED = 0x8000;
 const IN_ISDIR = 0x4000_0000;
 const IN_ONLYDIR = 0x0100_0000;
@@ -127,8 +128,15 @@ pub fn main() noreturn {
     const from = has(got, w, IN_MOVED_FROM, "f") orelse lib.exit(19);
     const to = has(got, w, IN_MOVED_TO, "g") orelse lib.exit(20);
     expect(from.cookie != 0 and from.cookie == to.cookie, 21);
-    // (A watch is on a path: the file's has gone with its name.)
-    expect(has(got, fwd, IN_IGNORED, "") != null, 22);
+    // The file's own watch follows it to its new name, as on Linux.
+    expect(has(got, fwd, IN_IGNORED, "") == null, 22);
+    {
+        const g = lib.syscall(Sys.open, @intFromPtr(moved), abi.O.WRONLY, 0);
+        _ = lib.syscall(Sys.write, g, @intFromPtr("y"), 1);
+        _ = lib.syscall(Sys.close, g, 0, 0);
+        got = drain(in);
+        expect(has(got, fwd, IN_MODIFY, "") != null, 35);
+    }
 
     // --- Removed, and a directory made and removed in it.
     expect(lib.syscall(Sys.mkdir, @intFromPtr(file), 0o755, 0) == 0, 23); // "f" again, as a directory
@@ -137,6 +145,46 @@ pub fn main() noreturn {
     got = drain(in);
     expect(has(got, w, IN_CREATE | IN_ISDIR, "f") != null and has(got, w, IN_DELETE | IN_ISDIR, "f") != null, 26);
     expect(has(got, w, IN_DELETE, "g") != null, 27);
+    // Its watch heard it go, under its new name.
+    expect(has(got, fwd, IN_DELETE_SELF, "") != null and has(got, fwd, IN_IGNORED, "") != null, 36);
+
+    // --- A watched directory renamed: its watch, and the watch on a file
+    // in it, follow; a watched file that a rename replaces is gone.
+    {
+        var a_buf: [48]u8 = undefined;
+        var b_buf: [48]u8 = undefined;
+        var in_a_buf: [56]u8 = undefined;
+        var in_b_buf: [56]u8 = undefined;
+        var victim_buf: [56]u8 = undefined;
+        const a = z(&a_buf, "/tmp/watched-{d}/a", .{pid});
+        const b = z(&b_buf, "/tmp/watched-{d}/b", .{pid});
+        const in_a = z(&in_a_buf, "/tmp/watched-{d}/a/x", .{pid});
+        const in_b = z(&in_b_buf, "/tmp/watched-{d}/b/x", .{pid});
+        const victim = z(&victim_buf, "/tmp/watched-{d}/v", .{pid});
+        expect(lib.syscall(Sys.mkdir, @intFromPtr(a), 0o755, 0) == 0, 37);
+        _ = lib.syscall(Sys.close, lib.syscall(Sys.open, @intFromPtr(in_a), abi.O.WRONLY | abi.O.CREAT, 0o644), 0, 0);
+        const aw: i32 = @intCast(lib.syscall(Sys.inotify_add_watch, in, @intFromPtr(a), 0xFFF));
+        const xw: i32 = @intCast(lib.syscall(Sys.inotify_add_watch, in, @intFromPtr(in_a), IN_MODIFY | IN_DELETE_SELF));
+        _ = drain(in);
+        expect(lib.syscall(Sys.rename, @intFromPtr(a), @intFromPtr(b), 0) == 0, 38);
+        got = drain(in);
+        expect(has(got, aw, IN_MOVE_SELF, "") != null and has(got, aw, IN_IGNORED, "") == null, 39);
+        // Still the same watches, at the new names.
+        expect(lib.syscall(Sys.inotify_add_watch, in, @intFromPtr(b), 0xFFF) == aw, 40);
+        const xf = lib.syscall(Sys.open, @intFromPtr(in_b), abi.O.WRONLY, 0);
+        _ = lib.syscall(Sys.write, xf, @intFromPtr("z"), 1);
+        _ = lib.syscall(Sys.close, xf, 0, 0);
+        got = drain(in);
+        expect(has(got, xw, IN_MODIFY, "") != null and has(got, aw, IN_MODIFY, "x") != null, 41);
+        // A rename over the watched file: it is gone.
+        _ = lib.syscall(Sys.close, lib.syscall(Sys.open, @intFromPtr(victim), abi.O.WRONLY | abi.O.CREAT, 0o644), 0, 0);
+        expect(lib.syscall(Sys.rename, @intFromPtr(victim), @intFromPtr(in_b), 0) == 0, 42);
+        got = drain(in);
+        expect(has(got, xw, IN_DELETE_SELF, "") != null and has(got, xw, IN_IGNORED, "") != null, 43);
+        expect(path1(Sys.unlink, in_b) == 0 and path1(Sys.rmdir, b) == 0, 44);
+        got = drain(in);
+        expect(has(got, aw, IN_DELETE_SELF, "") != null and has(got, aw, IN_IGNORED, "") != null, 45);
+    }
 
     // --- rm_watch: IN_IGNORED; a buffer too small for one record.
     expect(lib.syscall(Sys.inotify_rm_watch, in, @intCast(w), 0) == 0, 28);

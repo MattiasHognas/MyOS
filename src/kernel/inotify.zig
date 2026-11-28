@@ -13,11 +13,14 @@
 //! `IN_MOVED_TO` with one cookie. A queue that is full takes one
 //! `IN_Q_OVERFLOW` and drops the rest, as on Linux.
 //!
-//! Not as on Linux: a watch is on a path, not on the file or directory
-//! behind it. A watched directory that is renamed or removed is told so
-//! (`IN_MOVE_SELF`, `IN_DELETE_SELF`), but the watch then goes, rather
-//! than following it to its new name. And only what goes through the
-//! system calls is seen (the files of the image never change).
+//! A watch is kept by path, and follows what it watches as Linux's (kept
+//! on the inode) does: when the thing is renamed, the watch moves to the
+//! new name (`IN_MOVE_SELF`, and it goes on), and so do the watches on
+//! what is under a renamed directory (`moved`); a watched file that a
+//! rename replaces is gone (`IN_DELETE_SELF`, `IN_IGNORED`). Not as on
+//! Linux: a file with two names (a hard link) is watched by the name the
+//! watch was given, and only what goes through the system calls is seen
+//! (the files of the image never change).
 //!
 //! Nothing is spent while no instance exists (`active`). One lock (rank
 //! `condition`) covers every instance, its watches and its queue: the
@@ -263,8 +266,9 @@ pub fn notify(path: []const u8, mask: u32, cookie: u32, is_dir: bool) void {
                 if (w.mask & IN.ONESHOT != 0) remove = true;
             } else if (std.mem.eql(u8, w.path, path) and self_mask != 0 and (w.mask & self_mask != 0 or self_mask == IN.DELETE_SELF or self_mask == IN.MOVE_SELF)) {
                 if (w.mask & self_mask != 0) queueLocked(one, w.wd, self_mask | (if (self_mask == IN.DELETE_SELF or self_mask == IN.MOVE_SELF) 0 else dir_bit), 0, "");
-                // Gone from here: the watch goes (`IN_IGNORED`).
-                if (self_mask == IN.DELETE_SELF or self_mask == IN.MOVE_SELF or w.mask & IN.ONESHOT != 0) remove = true;
+                // Gone: the watch goes (`IN_IGNORED`). Moved: it follows
+                // (`moved`), unless it was for one event only.
+                if (self_mask == IN.DELETE_SELF or w.mask & IN.ONESHOT != 0) remove = true;
             }
             if (remove) {
                 link.* = w.next;
@@ -275,6 +279,46 @@ pub fn notify(path: []const u8, mask: u32, cookie: u32, is_dir: bool) void {
                 continue;
             }
             link = &w.next;
+        }
+    }
+}
+
+/// `old` was renamed to `new` (after `notify` told of both halves): the
+/// watches on it, and on what is under it, follow it to its new name; a
+/// watch on what `new` named before, which the rename replaced, goes.
+pub fn moved(old: []const u8, new: []const u8) void {
+    if (active.load(.acquire) == 0) return;
+    if (std.mem.eql(u8, old, new)) return;
+    const held = lock.acquire();
+    defer lock.release(held);
+    var inst = instances;
+    while (inst) |one| : (inst = one.next) {
+        var link = &one.watches;
+        while (link.*) |w| {
+            if (std.mem.eql(u8, w.path, new)) {
+                // Replaced: that file is gone, as its last name is.
+                if (w.mask & IN.DELETE_SELF != 0) queueLocked(one, w.wd, IN.DELETE_SELF, 0, "");
+                queueLocked(one, w.wd, IN.IGNORED, 0, "");
+                link.* = w.next;
+                one.watch_count -= 1;
+                heap.allocator.free(w.path);
+                heap.allocator.destroy(w);
+                continue;
+            }
+            link = &w.next;
+        }
+        var it = one.watches;
+        while (it) |w| : (it = w.next) {
+            const under = w.path.len > old.len and std.mem.startsWith(u8, w.path, old) and w.path[old.len] == '/';
+            if (!std.mem.eql(u8, w.path, old) and !under) continue;
+            // The new name; if there is no memory for it the watch stays
+            // on the old one, as before.
+            const rest = w.path[old.len..];
+            const path = heap.allocator.alloc(u8, new.len + rest.len) catch continue;
+            @memcpy(path[0..new.len], new);
+            @memcpy(path[new.len..], rest);
+            heap.allocator.free(w.path);
+            w.path = path;
         }
     }
 }

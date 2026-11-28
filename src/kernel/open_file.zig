@@ -107,6 +107,8 @@ pub const Kind = enum {
     /// The reading and the writing end of a pipe (`pipe.zig`).
     pipe_read,
     pipe_write,
+    /// Both ends of one pipe: a FIFO opened for reading and writing.
+    pipe_both,
     /// A directory: listed with `getdents64`, and what paths relative to
     /// its descriptor start from.
     directory,
@@ -150,6 +152,10 @@ pub fn destroy(of: *OpenFile) void {
     switch (of.kind) {
         .pipe_read => pipe.closeEnd(of.pipe, .read),
         .pipe_write => pipe.closeEnd(of.pipe, .write),
+        .pipe_both => {
+            pipe.closeEnd(of.pipe, .write);
+            pipe.closeEnd(of.pipe, .read);
+        },
         .file => {
             // The last descriptor of a file written through: watchers hear it.
             if (of.writable and of.path.len != 0) @import("inotify.zig").notify(of.path, @import("inotify.zig").IN.CLOSE_WRITE, 0, false);

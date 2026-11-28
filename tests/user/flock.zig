@@ -156,6 +156,27 @@ pub fn main() noreturn {
         expect(op.lk(f, F_SETLK, WR, 0, std.math.minInt(i64)) == lib.err(.INVAL), 46);
         expect(op.lk(f, F_SETLK, WR, 10, -11) == lib.err(.INVAL), 47); // before 0
         expect(op.lk(f, F_SETLK, WR, 20, -10) == 0 and op.lk(f, F_SETLK, UN, 10, 10) == 0, 48); // [10, 20), clear of y's
+        // A deadlock: the child holds byte 101 and waits for 100, which
+        // this process holds; this one waiting for 101 would never end.
+        expect(op.lk(f, F_SETLK, WR, 100, 1) == 0, 60);
+        var sync: [2]i32 = undefined;
+        _ = lib.syscall(Sys.pipe2, @intFromPtr(&sync), 0, 0);
+        const c4 = lib.syscall(Sys.fork, 0, 0, 0);
+        if (c4 == 0) {
+            if (op.lk(f, F_SETLK, WR, 101, 1) != 0) lib.exit(57);
+            _ = lib.syscall(Sys.write, @intCast(sync[1]), @intFromPtr("x"), 1);
+            if (op.lk(f, F_SETLKW, WR, 100, 1) != 0) lib.exit(58); // waits for the parent
+            lib.exit(0);
+        }
+        var got: [1]u8 = undefined;
+        expect(lib.read(@intCast(sync[0]), &got) == 1, 61);
+        sleepMs(30); // the child is waiting by then
+        expect(op.lk(f, F_SETLKW, WR, 101, 1) == lib.err(.DEADLK), 62);
+        expect(op.lk(f, F_SETLK, UN, 100, 1) == 0, 63); // let it go: the child gets it
+        expect(lib.syscall6(Sys.wait4, c4, @intFromPtr(&status), 0, 0, 0, 0) == c4 and status == 0, 64);
+        // With the child gone, waiting for 101 is no deadlock (nothing there).
+        expect(op.lk(f, F_SETLKW, WR, 101, 1) == 0 and op.lk(f, F_SETLK, UN, 100, 2) == 0, 65);
+        for (sync) |fd| _ = lib.close(@intCast(fd));
         const ro = lib.open(name);
         expect(op.lk(ro, F_SETLK, WR, 0, 1) == lib.err(.BADF), 43); // a write lock on a file open for reading
         var p: [2]i32 = undefined;

@@ -134,7 +134,7 @@ pub fn linkTarget(archive: []const u8, path: []const u8) ?[]const u8 {
 
 /// Parse an octal number from a tar header field, stopping at the first
 /// non-octal character (NUL or space).
-fn octal(field: []const u8) u64 {
+pub fn octal(field: []const u8) u64 {
     var v: u64 = 0;
     for (field) |c| {
         if (c < '0' or c > '7') break;

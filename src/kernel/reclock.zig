@@ -14,8 +14,11 @@
 //! when the process closes any descriptor of the file (`closedBy`). OFD
 //! locks go with the last descriptor of their open file (`releaseOwner`).
 //!
-//! Deadlocks between two waiting owners are not looked for (Linux finds
-//! the simple ones, `EDEADLK`). One list under one lock, as for `flock`.
+//! A POSIX lock that would wait for a chain of waiting owners that comes
+//! back to its own is refused with `EDEADLK` instead, as Linux does: up to
+//! `MAX_CHAIN` owners are followed, and OFD locks are not looked at (their
+//! owners are open files, which any thread may use). One list under one
+//! lock, as for `flock`.
 
 const std = @import("std");
 
@@ -53,6 +56,22 @@ var locks: ?*Lock = null;
 /// Threads waiting for a lock in their way to go.
 var released: WaitQueue = .{};
 
+/// What a waiting owner waits to lock: in the waiter's own frame, listed
+/// while it waits, for the deadlock check.
+const Waiter = struct {
+    next: ?*Waiter = null,
+    key: Key,
+    owner: Owner,
+    start: u64,
+    end: u64,
+    write: bool,
+};
+var waiters: ?*Waiter = null;
+
+/// Most owners a deadlock check follows (Linux's
+/// `MAX_DEADLK_ITERATIONS`).
+const MAX_CHAIN = 10;
+
 pub const Error = error{
     /// Without waiting, and a lock of another owner is in the way (`EAGAIN`).
     WouldBlock,
@@ -60,6 +79,9 @@ pub const Error = error{
     Interrupted,
     /// No memory for the locks (`ENOLCK`).
     NoLocks,
+    /// Waiting would never end: the owner in the way waits, through a
+    /// chain of others, for the caller (`EDEADLK`).
+    Deadlock,
 };
 
 /// What is in the way of a lock: the first conflicting lock's range, type
@@ -88,6 +110,39 @@ pub fn test_(key: Key, owner: Owner, start: u64, end: u64, write: bool) ?Conflic
     return .{ .start = c.start, .end = c.end, .write = c.write, .owner = c.owner };
 }
 
+/// True if `owner` waiting for `blocker` would be a deadlock: `blocker`
+/// waits for a lock whose owner waits for ..., and one of them is `owner`.
+fn deadlockLocked(owner: Owner, first_blocker: Owner) bool {
+    if (owner != .process) return false; // OFD locks: not looked at
+    var blocker = first_blocker;
+    for (0..MAX_CHAIN) |_| {
+        if (blocker.eql(owner)) return true;
+        if (blocker != .process) return false;
+        const w = waitingLocked(blocker) orelse return false;
+        const next = conflictLocked(w.key, w.owner, w.start, w.end, w.write) orelse return false;
+        blocker = next.owner;
+    }
+    return false;
+}
+
+fn waitingLocked(owner: Owner) ?*Waiter {
+    var w = waiters;
+    while (w) |one| : (w = one.next) {
+        if (one.owner.eql(owner)) return one;
+    }
+    return null;
+}
+
+fn unlistLocked(me: *Waiter) void {
+    var link = &waiters;
+    while (link.*) |one| : (link = &one.next) {
+        if (one == me) {
+            link.* = one.next;
+            return;
+        }
+    }
+}
+
 /// Most locks one change can need: the new one, and the piece of an old
 /// one it cuts in two.
 const SPARE = 2;
@@ -103,8 +158,18 @@ pub fn set(key: Key, owner: Owner, start: u64, end: u64, kind: enum { read, writ
     const held = lock.acquire();
     defer lock.release(held);
     if (kind != .unlock) {
-        while (conflictLocked(key, owner, start, end, kind == .write) != null) {
+        var me: Waiter = .{ .key = key, .owner = owner, .start = start, .end = end, .write = kind == .write };
+        var listed = false;
+        defer if (listed) unlistLocked(&me); // (the lock is still held: this runs first)
+        while (conflictLocked(key, owner, start, end, kind == .write)) |in_way| {
             if (nonblock) return error.WouldBlock;
+            // Looked at again each time: who is in the way may change.
+            if (deadlockLocked(owner, in_way.owner)) return error.Deadlock;
+            if (!listed) {
+                me.next = waiters;
+                waiters = &me;
+                listed = true;
+            }
             if (!released.waitKillable(&lock)) return error.Interrupted;
         }
     }

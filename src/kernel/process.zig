@@ -1860,6 +1860,7 @@ pub fn lookupFollowing(path: []const u8) !vfs.Node {
 pub fn spawnPath(path: []const u8, options: SpawnOptions) !*Process {
     const node = try lookupFollowing(path);
     defer vfs.release(&node);
+    try checkExecutable(&node);
     const size = vfs.sizeOf(&node);
     const image = try heap.allocator.alloc(u8, size);
     defer heap.allocator.free(image); // elf.load copies it into the process's pages
@@ -1973,7 +1974,14 @@ noinline fn loadInterpreter(root: u64, path: []const u8, limits: elf_image.Limit
 }
 
 /// Why `execve` did not replace the program.
-pub const ExecError = error{ FileNotFound, ReadFailed, OutOfMemory, TooLarge, ArgumentsTooLong, NotExecutable, Interrupted };
+pub const ExecError = error{ FileNotFound, ReadFailed, OutOfMemory, TooLarge, ArgumentsTooLong, NotExecutable, Interrupted, AccessDenied };
+
+/// `error.AccessDenied` for a file whose mode has no execute bit (Linux's
+/// `EACCES`, which root gets too); files whose filesystem keeps no modes
+/// may be run.
+fn checkExecutable(node: *const vfs.Node) error{AccessDenied}!void {
+    if (vfs.modeOfNode(node)) |m| if (m & 0o111 == 0) return error.AccessDenied;
+}
 
 /// `execve`: replace the calling process's program with the one in the
 /// file at `path` (absolute and normalized), with arguments `argv` and
@@ -2239,6 +2247,7 @@ fn readWhole(path: []const u8) ExecError![]u8 {
         else => error.FileNotFound,
     };
     defer vfs.release(&node);
+    try checkExecutable(&node);
     const size = vfs.sizeOf(&node);
     const image = try heap.allocator.alloc(u8, size);
     errdefer heap.allocator.free(image);
