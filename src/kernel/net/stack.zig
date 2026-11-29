@@ -65,6 +65,11 @@ pub var stats: struct { received: u64 = 0, dropped: u64 = 0, sent: u64 = 0 } = .
 pub fn init(dev: *const netdev.Device) void {
     device = dev;
     netdev.receiver = receive;
+}
+
+/// Start the stack itself, card or no card: the loopback address works
+/// without one. Once, at boot, before `init`.
+pub fn start() void {
     tcpInit();
 }
 
@@ -78,6 +83,8 @@ pub fn receive(dev: *const netdev.Device, frame: []const u8) void {
         packet.ETHERTYPE_ARP => arpIn(dev, packet.parseArp(eth.payload) orelse return drop()),
         packet.ETHERTYPE_IPV4 => {
             const p = packet.parseIpv4(eth.payload) orelse return drop();
+            // Nothing from the wire is for the loopback addresses (RFC 1122).
+            if (isLoopback(p.dst) or isLoopback(p.src)) return drop();
             // To us, or to everyone; and while there is no address yet
             // (DHCP is asking for one), whatever the card took in: the
             // server may answer to the address it is about to give.
@@ -94,6 +101,61 @@ pub fn receive(dev: *const netdev.Device, frame: []const u8) void {
             }
         },
         else => drop(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loopback: what this machine sends to itself (127.0.0.0/8, or its own
+// address) never reaches a card. The datagram waits in a small queue and
+// is taken in by TCP's thread, as if it had come from the wire: not at
+// once, in the middle of whatever sent it, with the stack's lock held and
+// its one frame buffer in use.
+
+const LOOP_SLOTS = 64;
+const LOOP_MAX = 1536;
+var loop_packets: [LOOP_SLOTS][LOOP_MAX]u8 = undefined;
+var loop_lens: [LOOP_SLOTS]u16 = @splat(0);
+var loop_head: usize = 0;
+var loop_count: usize = 0;
+
+pub fn isLoopback(a: Ip) bool {
+    return a >> 24 == 127;
+}
+
+/// Whether what is sent to `a` comes back here.
+fn isLocal(a: Ip) bool {
+    return isLoopback(a) or (address != 0 and a == address);
+}
+
+/// Queue the IPv4 datagram `datagram` for ourselves. Dropped if the queue
+/// is full, as a wire drops what it cannot carry (TCP sends it again).
+fn loopSend(datagram: []const u8) void {
+    if (loop_count == LOOP_SLOTS or datagram.len > LOOP_MAX) return drop();
+    const slot = (loop_head + loop_count) % LOOP_SLOTS;
+    @memcpy(loop_packets[slot][0..datagram.len], datagram);
+    loop_lens[slot] = @intCast(datagram.len);
+    loop_count += 1;
+    stats.sent += 1;
+    tcp_due.store(true, .release);
+    if (tcp_thread) |t| thread.wake(t);
+}
+
+/// Take in what waits in the loopback queue. With the lock held.
+fn loopDeliver() void {
+    // (What is taken in may queue answers: they go behind, in slots of
+    // their own, and are taken in the same round.)
+    var budget: usize = 4 * LOOP_SLOTS;
+    while (loop_count != 0 and budget != 0) : (budget -= 1) {
+        const slot = loop_head;
+        stats.received += 1;
+        if (packet.parseIpv4(loop_packets[slot][0..loop_lens[slot]])) |p| {
+            switch (p.proto) {
+                packet.PROTO_TCP => tcpIn(p, null),
+                else => drop(),
+            }
+        } else drop();
+        loop_head = (loop_head + 1) % LOOP_SLOTS;
+        loop_count -= 1;
     }
 }
 
@@ -388,6 +450,10 @@ pub const TcpError = error{
     TimedOut,
     /// The connection is not open (any more) for this.
     NotConnected,
+    /// A signal came for the thread while it waited.
+    Interrupted,
+    /// A call that does not wait had nothing to do yet.
+    WouldBlock,
 };
 
 const BUFFER = 64 * 1024;
@@ -402,8 +468,14 @@ pub const Conn = struct {
     orphan: bool = false,
     /// The listener it came to, until a program accepts it.
     listener: ?*Listener = null,
-    /// Where its segments go on the wire: the peer, or the gateway.
-    mac: packet.Mac = @splat(0),
+    /// Where its segments go on the wire: the peer, or the gateway. Null:
+    /// to ourselves (loopback).
+    mac: ?packet.Mac = null,
+    /// Told when anything about it may have changed (data, room, its
+    /// end): the socket on it wakes who waits for that. Called with the
+    /// stack's lock held.
+    on_change: ?*const fn (ctx: usize) void = null,
+    ctx: usize = 0,
 };
 
 pub const Listener = struct {
@@ -411,6 +483,11 @@ pub const Listener = struct {
     used: bool = false,
     /// Connections that came and no program has accepted yet.
     queue: [BACKLOG]?*Conn = @splat(null),
+    /// The address it listens on (0: any of ours).
+    addr: Ip = 0,
+    /// Told when a connection may be there to accept (as `Conn.on_change`).
+    on_change: ?*const fn (ctx: usize) void = null,
+    ctx: usize = 0,
 };
 
 /// The times and limits new connections get (Linux's; tests shorten them).
@@ -459,6 +536,12 @@ fn findListener(port: u16) ?*Listener {
     return null;
 }
 
+/// The listener on `port` that takes what comes to the address `to`.
+fn findListenerFor(port: u16, to: Ip) ?*Listener {
+    const l = findListener(port) orelse return null;
+    return if (l.addr == 0 or l.addr == to) l else null;
+}
+
 /// A free slot with buffers of its own. With the lock held.
 fn allocConn() TcpError!*Conn {
     const cn = for (&conns) |*one| {
@@ -488,20 +571,33 @@ fn freeConn(cn: *Conn) void {
 /// Everything `cn` has to say goes on the wire; then it is freed if it is
 /// done and nobody holds it. With the lock held.
 fn tcpPump(cn: *Conn) void {
-    const dev = device orelse return;
     const at = packet.ETH_HEADER + packet.IP_HEADER;
     const now = nowMs();
     var sent: usize = 0;
     // (Bounded: a window's worth at a time; the rest when it is acknowledged.)
     while (sent < 64) : (sent += 1) {
         const len = cn.c.transmit(now, out[at..]) orelse break;
-        packet.writeEthernet(&out, cn.mac, dev.mac, packet.ETHERTYPE_IPV4);
-        packet.writeIpv4(out[packet.ETH_HEADER..], cn.c.local.addr, cn.c.remote.addr, packet.PROTO_TCP, nextId(), len);
-        sendFrame(dev, out[0..@max(at + len, packet.ETH_MIN_FRAME)]);
+        ipSend(cn.mac, cn.c.local.addr, cn.c.remote.addr, len);
+    }
+    if (cn.on_change) |f| f(cn.ctx);
+    if (cn.listener) |l| {
+        if (l.on_change) |f| f(l.ctx);
     }
     if (cn.c.state == .closed and (cn.orphan or cn.listener != null)) freeConn(cn);
     tcpRearm(now);
     _ = waiters.wakeAll();
+}
+
+/// The TCP segment of `len` bytes that `out` holds after room for the
+/// Ethernet and IPv4 headers goes from `src` to `dst`: to the card at
+/// `mac`, or back to ourselves.
+fn ipSend(mac: ?packet.Mac, src: Ip, dst: Ip, len: usize) void {
+    const at = packet.ETH_HEADER + packet.IP_HEADER;
+    packet.writeIpv4(out[packet.ETH_HEADER..], src, dst, packet.PROTO_TCP, nextId(), len);
+    const to = mac orelse return loopSend(out[packet.ETH_HEADER .. at + len]);
+    const dev = device orelse return drop();
+    packet.writeEthernet(&out, to, dev.mac, packet.ETHERTYPE_IPV4);
+    sendFrame(dev, out[0..@max(at + len, packet.ETH_MIN_FRAME)]);
 }
 
 /// Set the one timer for the earliest deadline any connection has.
@@ -534,6 +630,7 @@ fn tcpWorker() void {
         {
             const held = lock.acquire();
             defer lock.release(held);
+            loopDeliver();
             const now = nowMs();
             for (&conns) |*cn| {
                 if (!cn.used) continue;
@@ -546,8 +643,9 @@ fn tcpWorker() void {
     }
 }
 
-/// A TCP segment came in an IPv4 datagram for us, from the card at `from`.
-fn tcpIn(p: packet.Ipv4, from: packet.Mac) void {
+/// A TCP segment came in an IPv4 datagram for us, from the card at `from`
+/// (null: from ourselves).
+fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
     const s = tcp.parse(p.payload, p.src, p.dst) orelse return drop();
     if (findConn(s.dst_port, p.src, s.src_port)) |cn| {
         cn.c.receive(nowMs(), s);
@@ -557,7 +655,7 @@ fn tcpIn(p: packet.Ipv4, from: packet.Mac) void {
     // the listener's queue and the table (else nothing is said, and the
     // peer's SYN comes again).
     if (s.flags.syn and !s.flags.ack and !s.flags.rst) {
-        if (findListener(s.dst_port)) |l| {
+        if (findListenerFor(s.dst_port, p.dst)) |l| {
             const place = for (&l.queue) |*q| {
                 if (q.* == null) break q;
             } else return drop();
@@ -572,23 +670,28 @@ fn tcpIn(p: packet.Ipv4, from: packet.Mac) void {
         }
     }
     // For no connection and no listener: a reset says so.
-    const dev = device orelse return;
     const at = packet.ETH_HEADER + packet.IP_HEADER;
     const len = tcp.writeReset(out[at..], s, p.src, p.dst) orelse return;
-    packet.writeEthernet(&out, from, dev.mac, packet.ETHERTYPE_IPV4);
-    packet.writeIpv4(out[packet.ETH_HEADER..], p.dst, p.src, packet.PROTO_TCP, nextId(), len);
-    sendFrame(dev, out[0..@max(at + len, packet.ETH_MIN_FRAME)]);
+    ipSend(from, p.dst, p.src, len);
 }
 
 /// Wait for something to happen to any connection, at most until `until`
 /// (nanoseconds of the clock). False if that time has come. With the
 /// lock held; released while waiting.
-fn tcpWait(until: u64) bool {
+fn tcpWait(until: u64) TcpError!bool {
     const t = clock.nanos();
     if (t >= until) return false;
-    const ticks = @max(timer.msToTicks((until - t) / std.time.ns_per_ms), 1);
-    _ = waiters.waitTimeoutKillable(&lock, ticks);
+    // (In pieces of at most a minute: `until` may be "never".)
+    const ticks = @max(timer.msToTicks(@min((until - t) / std.time.ns_per_ms, 60_000)), 1);
+    if (waiters.waitTimeoutKillable(&lock, ticks) == .interrupted) return error.Interrupted;
     return true;
+}
+
+/// The time `ms` milliseconds from now, for `tcpWait`; never, for a wait
+/// without an end (`FOREVER`).
+pub const FOREVER = std.math.maxInt(u64);
+fn deadline(ms: u64) u64 {
+    return clock.nanos() +| (ms *| std.time.ns_per_ms);
 }
 
 fn tcpFailure(cn: *const Conn) TcpError {
@@ -599,86 +702,184 @@ fn tcpFailure(cn: *const Conn) TcpError {
     };
 }
 
-/// Open a connection to `dst`:`port` and wait up to `ms` for it to be
-/// open. From a thread. The connection is the caller's until `tcpClose`.
-pub fn tcpConnect(dst: Ip, port: u16, ms: u64) TcpError!*Conn {
+/// Start a connection to `dst`:`port`, from `local_port` (0: a port is
+/// chosen), without waiting for the peer's answer (`tcpAwaitOpen`). To
+/// one of our own addresses it goes through the loopback queue;
+/// elsewhere ARP is asked where the next hop is, which may take a
+/// moment. From a thread. The connection is the caller's until `tcpClose`.
+pub fn tcpOpen(dst: Ip, port: u16, local_port: u16) TcpError!*Conn {
     const held = lock.acquire();
     defer lock.release(held);
-    const dev = device orelse return error.NoDevice;
-    const until = clock.nanos() + ms * std.time.ns_per_ms;
-    const mac = resolveLocked(dev, if (sameSubnet(dst)) dst else gateway, @min(ms, 3000)) orelse return error.NoRoute;
+    var mac: ?packet.Mac = null;
+    if (!isLocal(dst)) {
+        const dev = device orelse return error.NoDevice;
+        if (address == 0) return error.NoRoute;
+        mac = resolveLocked(dev, if (sameSubnet(dst)) dst else gateway, 3000) orelse return error.NoRoute;
+    }
     const remote: tcp.Endpoint = .{ .addr = dst, .port = port };
-    // A port of ours no connection to that peer has: from the range for
-    // such ports, starting somewhere nobody can tell.
-    var local: tcp.Endpoint = .{ .addr = address, .port = 0 };
-    var tries: usize = 0;
-    while (tries < 16384) : (tries += 1) {
-        local.port = @intCast(49152 + (random.below(16384) + tries) % 16384);
-        if (findConn(local.port, dst, port) == null) break;
-    } else return error.TooMany;
+    var local: tcp.Endpoint = .{ .addr = if (isLoopback(dst)) packet.ip(127, 0, 0, 1) else address, .port = local_port };
+    if (local_port != 0) {
+        if (findConn(local_port, dst, port) != null) return error.PortTaken;
+    } else {
+        // A port of ours no connection to that peer has: from the range
+        // for such ports, starting somewhere nobody can tell.
+        var tries: usize = 0;
+        while (tries < 16384) : (tries += 1) {
+            local.port = @intCast(49152 + (random.below(16384) + tries) % 16384);
+            if (findConn(local.port, dst, port) == null and findListener(local.port) == null) break;
+        } else return error.TooMany;
+    }
     const cn = try allocConn();
     cn.mac = mac;
     cn.c.connect(nowMs(), local, remote, initialSequence(local, remote));
     tcpPump(cn);
-    while (cn.c.state == .syn_sent or cn.c.state == .syn_received) {
-        if (!tcpWait(until)) {
-            cn.c.abort();
-            cn.orphan = true;
-            tcpPump(cn);
-            return error.TimedOut;
-        }
-    }
-    if (cn.c.state == .closed) {
-        const why = tcpFailure(cn);
-        freeConn(cn);
-        return why;
-    }
     return cn;
 }
 
-/// Take connections that come to `port`.
-pub fn tcpListen(port: u16) TcpError!*Listener {
+/// Wait up to `ms` for a connection `tcpOpen` started to be open; the
+/// reason, if it is not to be (refused, no answer, a signal while waiting).
+pub fn tcpAwaitOpen(cn: *Conn, ms: u64) TcpError!void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    const until = deadline(ms);
+    while (cn.c.state == .syn_sent or cn.c.state == .syn_received) {
+        if (!try tcpWait(until)) return error.TimedOut;
+    }
+    if (cn.c.state == .closed) return tcpFailure(cn);
+}
+
+/// `tcpOpen` and `tcpAwaitOpen`: an open connection, or why not.
+pub fn tcpConnect(dst: Ip, port: u16, ms: u64) TcpError!*Conn {
+    const cn = try tcpOpen(dst, port, 0);
+    tcpAwaitOpen(cn, ms) catch |e| {
+        tcpClose(cn);
+        return e;
+    };
+    return cn;
+}
+
+/// Take connections that come to `port` at the address `addr` (0: at any
+/// of ours).
+pub fn tcpListen(port: u16, addr: Ip) TcpError!*Listener {
     const held = lock.acquire();
     defer lock.release(held);
     if (findListener(port) != null) return error.PortTaken;
     for (&listeners) |*l| {
         if (l.used) continue;
-        l.* = .{ .port = port, .used = true };
+        l.* = .{ .port = port, .addr = addr, .used = true };
         return l;
     }
     return error.TooMany;
 }
 
+/// A connection in `l`'s queue that is open (or was, and the peer has
+/// closed it since). With the lock held.
+fn acceptable(l: *Listener) ?*?*Conn {
+    for (&l.queue) |*q| {
+        const cn = q.* orelse continue;
+        if (cn.c.state == .established or cn.c.state == .close_wait) return q;
+    }
+    return null;
+}
+
 /// The next connection that came to `l` and is open, waiting up to `ms`
-/// for one; null if none came. The caller's until `tcpClose`.
-pub fn tcpAccept(l: *Listener, ms: u64) ?*Conn {
+/// for one (0: not at all, `error.WouldBlock`). The caller's until
+/// `tcpClose`.
+pub fn tcpAccept(l: *Listener, ms: u64) TcpError!*Conn {
     const held = lock.acquire();
     defer lock.release(held);
-    const until = clock.nanos() + ms * std.time.ns_per_ms;
+    const until = deadline(ms);
     while (true) {
-        for (&l.queue) |*q| {
-            const cn = q.* orelse continue;
-            // Open, or already closed by the peer after it opened.
-            if (cn.c.state == .established or cn.c.state == .close_wait) {
-                q.* = null;
-                cn.listener = null;
-                return cn;
-            }
+        if (acceptable(l)) |q| {
+            const cn = q.*.?;
+            q.* = null;
+            cn.listener = null;
+            return cn;
         }
-        if (!tcpWait(until)) return null;
+        if (ms == 0) return error.WouldBlock;
+        if (!try tcpWait(until)) return error.TimedOut;
     }
+}
+
+/// Whether `tcpAccept` would find a connection now.
+pub fn tcpAcceptReady(l: *Listener) bool {
+    const held = lock.acquire();
+    defer lock.release(held);
+    return acceptable(l) != null;
 }
 
 /// Stop listening: connections nobody accepted are reset.
 pub fn tcpUnlisten(l: *Listener) void {
     const held = lock.acquire();
     defer lock.release(held);
+    l.on_change = null;
     for (&l.queue) |*q| {
         const cn = q.* orelse continue;
         cn.c.abort();
         tcpPump(cn); // sends the reset and frees it
     }
     l.* = .{};
+}
+
+/// Have `f(ctx)` called (with the stack's lock held) whenever something
+/// about `cn` may have changed; null: no more.
+pub fn tcpNotify(cn: *Conn, f: ?*const fn (usize) void, ctx: usize) void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    cn.on_change = f;
+    cn.ctx = ctx;
+}
+
+/// The same for a listener: a connection may be there to accept.
+pub fn tcpListenerNotify(l: *Listener, f: ?*const fn (usize) void, ctx: usize) void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    l.on_change = f;
+    l.ctx = ctx;
+}
+
+/// What can be done with `cn` now, for `poll`.
+pub const TcpStatus = struct {
+    /// Still opening.
+    opening: bool,
+    /// There is something to read, or the end to be told of.
+    readable: bool,
+    /// There is room to write.
+    writable: bool,
+    /// The peer has closed its side.
+    peer_closed: bool,
+    /// Neither side can send any more.
+    closed: bool,
+    /// It ended by a reset, a refusal or a timeout.
+    failed: ?TcpError,
+};
+
+pub fn tcpStatus(cn: *Conn) TcpStatus {
+    const held = lock.acquire();
+    defer lock.release(held);
+    const closed = cn.c.state == .closed or cn.c.state == .time_wait;
+    return .{
+        .opening = cn.c.state == .syn_sent or cn.c.state == .syn_received,
+        .readable = cn.c.readable() != 0 or cn.c.peerClosed() or cn.c.state == .closed,
+        .writable = cn.c.canSend() and cn.c.sendRoom() != 0,
+        .peer_closed = cn.c.peerClosed(),
+        .closed = closed,
+        .failed = if (cn.c.err != null) tcpFailure(cn) else null,
+    };
+}
+
+/// The two ends of `cn`: ours and the peer's.
+pub fn tcpEnds(cn: *Conn) struct { local: tcp.Endpoint, remote: tcp.Endpoint } {
+    const held = lock.acquire();
+    defer lock.release(held);
+    return .{ .local = cn.c.local, .remote = cn.c.remote };
+}
+
+pub fn tcpKeepalive(cn: *Conn, on: bool) void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    cn.c.setKeepalive(nowMs(), on);
+    tcpRearm(nowMs());
 }
 
 /// Queue what fits of `data` to be sent, without waiting; how much.
@@ -706,35 +907,82 @@ pub fn tcpRecv(cn: *Conn, buf: []u8, closed: *bool) TcpError!usize {
         closed.* = true;
         return 0;
     }
-    if (cn.c.state == .closed) return tcpFailure(cn);
+    if (cn.c.state == .closed) {
+        // Ended without the peer's FIN: by its reset, or because we gave
+        // up; or we closed it ourselves, and there is simply no more.
+        if (cn.c.err == null) closed.* = true;
+        return if (cn.c.err == null) 0 else tcpFailure(cn);
+    }
     return 0;
 }
 
 /// Send all of `data`, waiting for room up to `ms`. From a thread.
 pub fn tcpWrite(cn: *Conn, data: []const u8, ms: u64) TcpError!void {
-    const until = clock.nanos() + ms * std.time.ns_per_ms;
+    const until = deadline(ms);
     var done: usize = 0;
     while (done < data.len) {
         done += try tcpSend(cn, data[done..]);
         if (done == data.len) break;
         const held = lock.acquire();
         defer lock.release(held);
-        if (cn.c.sendRoom() == 0 and !tcpWait(until)) return error.TimedOut;
+        if (cn.c.canSend() and cn.c.sendRoom() == 0 and !try tcpWait(until)) return error.TimedOut;
     }
 }
 
 /// Read at least one byte into `buf`, waiting up to `ms`; how many. 0
 /// when the peer has closed and everything was read. From a thread.
 pub fn tcpRead(cn: *Conn, buf: []u8, ms: u64) TcpError!usize {
-    const until = clock.nanos() + ms * std.time.ns_per_ms;
+    const until = deadline(ms);
     while (true) {
         var closed = false;
         const n = try tcpRecv(cn, buf, &closed);
         if (n != 0 or closed) return n;
         const held = lock.acquire();
         defer lock.release(held);
-        if (cn.c.readable() == 0 and !cn.c.peerClosed() and cn.c.state != .closed and !tcpWait(until)) return error.TimedOut;
+        if (cn.c.readable() == 0 and !cn.c.peerClosed() and cn.c.state != .closed and !try tcpWait(until)) return error.TimedOut;
     }
+}
+
+/// Whether something listens on `port`.
+pub fn tcpListening(port: u16) bool {
+    const held = lock.acquire();
+    defer lock.release(held);
+    return findListener(port) != null;
+}
+
+/// A port nothing listens on, from the range for ports nobody asked for.
+pub fn tcpFreePort() u16 {
+    const held = lock.acquire();
+    defer lock.release(held);
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        const port: u16 = @intCast(49152 + (random.below(16384) + tries) % 16384);
+        if (findListener(port) == null or tries >= 16384) return port;
+    }
+}
+
+/// Wait until `cn` has room to write (`.room`) or something to read
+/// (`.data`), or can never have: its end, which the next call reports.
+/// A signal ends the wait.
+pub fn tcpAwait(cn: *Conn, what: enum { room, data }) TcpError!void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    while (true) {
+        switch (what) {
+            .room => if (!cn.c.canSend() or cn.c.sendRoom() != 0) return,
+            .data => if (cn.c.readable() != 0 or cn.c.peerClosed() or cn.c.state == .closed) return,
+        }
+        _ = try tcpWait(FOREVER);
+    }
+}
+
+/// Close our side and keep the connection: what is queued is still sent,
+/// then a FIN; the peer may go on sending (`shutdown(SHUT_WR)`).
+pub fn tcpShutdown(cn: *Conn) void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    cn.c.close();
+    tcpPump(cn);
 }
 
 /// Let go of `cn`: what is queued is still sent, then our side is closed
@@ -744,6 +992,7 @@ pub fn tcpRead(cn: *Conn, buf: []u8, ms: u64) TcpError!usize {
 pub fn tcpClose(cn: *Conn) void {
     const held = lock.acquire();
     defer lock.release(held);
+    cn.on_change = null;
     if (cn.c.readable() != 0) cn.c.abort() else cn.c.close();
     cn.orphan = true;
     tcpPump(cn);

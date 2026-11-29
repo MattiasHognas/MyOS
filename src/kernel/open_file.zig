@@ -60,6 +60,8 @@ pub const OpenFile = struct {
     pipe: *pipe.Pipe = undefined,
     /// The instance, for an inotify descriptor.
     inotify: *@import("inotify.zig").Instance = undefined,
+    /// The socket, for a socket's descriptor.
+    socket: *@import("socket.zig").Socket = undefined,
     /// The signals a signalfd is for; changed by `signalfd` on it, so read
     /// and written atomically.
     signal_mask: u64 = 0,
@@ -128,6 +130,8 @@ pub const Kind = enum {
     signalfd,
     /// An `inotify` instance: events of watched files, read as records.
     inotify,
+    /// A socket (`socket.zig`).
+    socket,
 };
 
 /// A node for a file that is `text` in memory.
@@ -167,6 +171,7 @@ pub fn destroy(of: *OpenFile) void {
         },
         .eventfd => epoll.destroyEventFd(of.eventfd),
         .inotify => @import("inotify.zig").destroy(of.inotify),
+        .socket => @import("socket.zig").destroy(of.socket),
         .epoll => epoll.destroyEpoll(of.epoll),
         .console, .null_device, .random_device, .directory, .signalfd => {},
     }

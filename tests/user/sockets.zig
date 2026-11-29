@@ -1,0 +1,333 @@
+//! Sockets from ring 3: TCP over the loopback address, between this
+//! program and a child it forks, so no network is needed.
+//!
+//! - `socket`, `bind`, `listen`, `accept4`, `connect`, the names of both
+//!   ends, data both ways, `shutdown` and the end it shows the peer;
+//! - a megabyte through a connection in pieces, checked;
+//! - what does not wait: `EAGAIN`, `connect` in progress and `poll` and
+//!   `SO_ERROR` for how it ended, `epoll` with `EPOLLRDHUP`;
+//! - refusals: nobody listening, an address in use, calls on what is not
+//!   a socket or not connected, writing after the peer has gone
+//!   (`EPIPE`, with `MSG_NOSIGNAL`);
+//! - with an argument, a port on the host: the same echo through the
+//!   network card (the kernel's test passes the port of the peer there).
+//!
+//! Exits with 0, or the number of the first failing check.
+
+const std = @import("std");
+
+const lib = @import("lib");
+pub const panic = lib.panic;
+comptime {
+    _ = lib; // its `_start` calls `main`
+}
+const abi = lib.abi;
+const Sys = lib.Sys;
+const AF = abi.AF;
+const SOCK = abi.SOCK;
+const POLL = abi.POLL;
+const EPOLL = abi.EPOLL;
+
+const LOOPBACK = [4]u8{ 127, 0, 0, 1 };
+
+fn expect(ok: bool, check: u64) void {
+    if (!ok) _ = lib.syscall(Sys.exit_group, check, 0, 0);
+}
+
+fn sockaddr(addr: [4]u8, port: u16) abi.SockaddrIn {
+    var a: abi.SockaddrIn = .{ .addr = addr };
+    std.mem.writeInt(u16, &a.port, port, .big);
+    return a;
+}
+
+fn socket(flags: u64) u64 {
+    return lib.syscall(Sys.socket, AF.INET, SOCK.STREAM | flags, 0);
+}
+
+fn bind(fd: u64, addr: [4]u8, port: u16) u64 {
+    const a = sockaddr(addr, port);
+    return lib.syscall(Sys.bind, fd, @intFromPtr(&a), @sizeOf(abi.SockaddrIn));
+}
+
+fn connect(fd: u64, addr: [4]u8, port: u16) u64 {
+    const a = sockaddr(addr, port);
+    return lib.syscall(Sys.connect, fd, @intFromPtr(&a), @sizeOf(abi.SockaddrIn));
+}
+
+/// The port of the address `call` (`getsockname` or `getpeername`) gives.
+fn portOf(fd: u64, call: u64) ?u16 {
+    var a: abi.SockaddrIn = .{};
+    var len: u32 = @sizeOf(abi.SockaddrIn);
+    if (lib.syscall(call, fd, @intFromPtr(&a), @intFromPtr(&len)) != 0) return null;
+    if (len != @sizeOf(abi.SockaddrIn) or a.family != AF.INET) return null;
+    return std.mem.readInt(u16, &a.port, .big);
+}
+
+fn send(fd: u64, data: []const u8, flags: u64) u64 {
+    return lib.syscall6(Sys.sendto, fd, @intFromPtr(data.ptr), data.len, flags, 0, 0);
+}
+
+fn recv(fd: u64, buf: []u8, flags: u64) u64 {
+    return lib.syscall6(Sys.recvfrom, fd, @intFromPtr(buf.ptr), buf.len, flags, 0, 0);
+}
+
+/// Read until `buf` is full or the end comes; how much.
+fn readAll(fd: u64, buf: []u8) usize {
+    var have: usize = 0;
+    while (have < buf.len) {
+        const n = lib.read(fd, buf[have..]);
+        if (lib.isError(n) or n == 0) break;
+        have += n;
+    }
+    return have;
+}
+
+fn writeAll(fd: u64, data: []const u8) bool {
+    var done: usize = 0;
+    while (done < data.len) {
+        const n = lib.syscall(Sys.write, fd, @intFromPtr(data.ptr) + done, data.len - done);
+        if (lib.isError(n)) return false;
+        done += n;
+    }
+    return true;
+}
+
+fn poll(fd: u64, events: i16, timeout_ms: u64) i16 {
+    var entry: abi.PollFd = .{ .fd = @intCast(fd), .events = events, .revents = 0 };
+    _ = lib.syscall(Sys.poll, @intFromPtr(&entry), 1, timeout_ms);
+    return entry.revents;
+}
+
+fn option(fd: u64, level: u64, name: u64) ?u32 {
+    var value: u32 = 0xFFFF_FFFF;
+    var len: u32 = 4;
+    if (lib.syscall6(Sys.getsockopt, fd, level, name, @intFromPtr(&value), @intFromPtr(&len), 0) != 0) return null;
+    return value;
+}
+
+fn setOption(fd: u64, level: u64, name: u64, value: u32) u64 {
+    return lib.syscall6(Sys.setsockopt, fd, level, name, @intFromPtr(&value), 4, 0);
+}
+
+fn wait(child: u64) i32 {
+    var status: i32 = -1;
+    _ = lib.syscall6(Sys.wait4, child, @intFromPtr(&status), 0, 0, 0, 0);
+    return status;
+}
+
+fn pattern(i: usize) u8 {
+    return @truncate(i *% 37 +% (i >> 9));
+}
+
+const MEGABYTE = 1 << 20;
+var big: [16 * 1024]u8 = undefined;
+
+/// The child: connects to `port` and does what the parent expects of a
+/// client. Exits with 0, or 200 and up for what went wrong.
+fn client(port: u16) noreturn {
+    const fd = socket(0);
+    if (lib.isError(fd)) lib.exit(200);
+    if (connect(fd, LOOPBACK, port) != 0) lib.exit(201);
+    if (portOf(fd, Sys.getpeername) != port) lib.exit(202);
+    // A greeting, and the answer to it.
+    if (!writeAll(fd, "hello server")) lib.exit(203);
+    var buf: [32]u8 = undefined;
+    if (readAll(fd, buf[0..12]) != 12 or !std.mem.eql(u8, buf[0..12], "hello client")) lib.exit(204);
+    // A megabyte, each byte a function of its place; then our side is
+    // closed, and the server's count comes back.
+    var sent: usize = 0;
+    while (sent < MEGABYTE) {
+        const n = @min(big.len, MEGABYTE - sent);
+        for (big[0..n], 0..) |*b, i| b.* = pattern(sent + i);
+        if (!writeAll(fd, big[0..n])) lib.exit(205);
+        sent += n;
+    }
+    if (lib.syscall(Sys.shutdown, fd, abi.SHUT.WR, 0) != 0) lib.exit(206);
+    if (lib.syscall(Sys.write, fd, @intFromPtr("x"), 1) != lib.err(.PIPE)) lib.exit(207); // SIGPIPE is ignored (main)
+    var count: [8]u8 = undefined;
+    if (readAll(fd, &count) != 8 or std.mem.readInt(u64, &count, .little) != MEGABYTE) lib.exit(208);
+    if (lib.read(fd, &buf) != 0) lib.exit(209); // and the server closed
+    _ = lib.close(fd);
+    lib.exit(0);
+}
+
+pub fn main() noreturn {
+    // SIGPIPE ignored, as servers do: a write to a closed connection is an error.
+    const ignore: abi.SigAction = .{ .handler = 1, .flags = 0, .restorer = 0, .mask = 0 };
+    _ = lib.syscall6(Sys.rt_sigaction, 13, @intFromPtr(&ignore), 0, 8, 0, 0);
+
+    const args = lib.argv();
+    if (args.len > 1) hostEcho(std.fmt.parseInt(u16, std.mem.span(args[1]), 10) catch lib.exit(99));
+
+    // --- What is refused.
+    expect(lib.syscall(Sys.socket, AF.INET6, SOCK.STREAM, 0) == lib.err(.AFNOSUPPORT), 1);
+    expect(lib.syscall(Sys.socket, AF.INET, 5, 0) == lib.err(.PROTONOSUPPORT), 2);
+    expect(lib.syscall(Sys.listen, 1, 5, 0) == lib.err(.NOTSOCK), 3); // the terminal
+    expect(lib.syscall(Sys.listen, 99, 5, 0) == lib.err(.BADF), 4);
+
+    // --- A listener on a port the kernel chooses.
+    const listener = socket(SOCK.CLOEXEC);
+    expect(!lib.isError(listener), 10);
+    expect(setOption(listener, abi.SOL.SOCKET, abi.SO.REUSEADDR, 1) == 0 and option(listener, abi.SOL.SOCKET, abi.SO.REUSEADDR) == 1, 11);
+    expect(bind(listener, .{ 8, 8, 8, 8 }, 0) == lib.err(.ADDRNOTAVAIL), 12); // not ours
+    expect(bind(listener, LOOPBACK, 0) == 0, 13);
+    expect(bind(listener, LOOPBACK, 0) == lib.err(.INVAL), 14); // bound already
+    expect(option(listener, abi.SOL.SOCKET, abi.SO.ACCEPTCONN) == 0, 15);
+    expect(lib.syscall(Sys.listen, listener, 16, 0) == 0, 16);
+    expect(option(listener, abi.SOL.SOCKET, abi.SO.ACCEPTCONN) == 1 and option(listener, abi.SOL.SOCKET, abi.SO.TYPE) == SOCK.STREAM, 17);
+    const port = portOf(listener, Sys.getsockname) orelse 0;
+    expect(port >= 49152, 18);
+    // The port is taken now.
+    const second = socket(0);
+    expect(bind(second, LOOPBACK, port) == lib.err(.ADDRINUSE), 19);
+    expect(lib.close(second) == 0, 20);
+    // Nothing to accept yet, and nothing readable to `poll`.
+    expect(lib.syscall6(Sys.fcntl, listener, 4, abi.O.NONBLOCK, 0, 0, 0) == 0, 21);
+    expect(lib.syscall6(Sys.accept4, listener, 0, 0, 0, 0, 0) == lib.err(.AGAIN), 22);
+    expect(poll(listener, POLL.IN, 0) == 0, 23);
+    expect(lib.syscall6(Sys.fcntl, listener, 4, 0, 0, 0, 0) == 0, 24);
+    var st: abi.Stat = undefined;
+    expect(lib.syscall(Sys.fstat, listener, @intFromPtr(&st), 0) == 0 and st.mode & abi.S.IFMT == abi.S.IFSOCK, 25);
+
+    // --- A client in a child; the connection, accepted.
+    const child = lib.syscall(Sys.fork, 0, 0, 0);
+    expect(!lib.isError(child), 30);
+    if (child == 0) client(port);
+    expect(poll(listener, POLL.IN, 5000) == POLL.IN, 31);
+    var peer: abi.SockaddrIn = .{};
+    var peer_len: u32 = @sizeOf(abi.SockaddrIn);
+    const conn = lib.syscall6(Sys.accept4, listener, @intFromPtr(&peer), @intFromPtr(&peer_len), SOCK.CLOEXEC, 0, 0);
+    expect(!lib.isError(conn), 32);
+    expect(peer.family == AF.INET and std.mem.eql(u8, &peer.addr, &LOOPBACK) and peer_len == @sizeOf(abi.SockaddrIn), 33);
+    expect(portOf(conn, Sys.getsockname) == port and portOf(conn, Sys.getpeername) == std.mem.readInt(u16, &peer.port, .big), 34);
+    var buf: [32]u8 = undefined;
+    expect(readAll(conn, buf[0..12]) == 12 and std.mem.eql(u8, buf[0..12], "hello server"), 35);
+    expect(send(conn, "hello client", 0) == 12, 36);
+
+    // --- The megabyte, read as it comes and checked; then the end.
+    var got: usize = 0;
+    while (true) {
+        const n = recv(conn, &big, 0);
+        expect(!lib.isError(n), 40);
+        if (n == 0) break;
+        for (big[0..n], 0..) |b, i| expect(b == pattern(got + i), 41);
+        got += n;
+    }
+    expect(got == MEGABYTE, 42);
+    // The client has closed its side: readable (the end), and said so.
+    expect(poll(conn, POLL.IN | POLL.RDHUP | POLL.OUT, 0) == POLL.IN | POLL.RDHUP | POLL.OUT, 43);
+    var count: [8]u8 = undefined;
+    std.mem.writeInt(u64, &count, got, .little);
+    expect(writeAll(conn, &count), 44);
+    expect(lib.close(conn) == 0, 45);
+    expect(wait(child) == 0, 46);
+
+    // --- Without waiting: a connection in progress, then made.
+    const c = socket(SOCK.NONBLOCK);
+    expect(recv(c, &buf, 0) == lib.err(.NOTCONN), 50);
+    expect(lib.syscall(Sys.getpeername, c, @intFromPtr(&peer), @intFromPtr(&peer_len)) == lib.err(.NOTCONN), 51);
+    const started = connect(c, LOOPBACK, port);
+    expect(started == 0 or started == lib.err(.INPROGRESS), 52);
+    expect(poll(c, POLL.OUT, 5000) == POLL.OUT, 53);
+    expect(option(c, abi.SOL.SOCKET, abi.SO.ERROR) == 0, 54);
+    expect(connect(c, LOOPBACK, port) == lib.err(.ISCONN), 55);
+    expect(recv(c, &buf, 0) == lib.err(.AGAIN), 56); // nothing has come
+    const s = lib.syscall6(Sys.accept4, listener, 0, 0, SOCK.NONBLOCK, 0, 0);
+    expect(!lib.isError(s), 57);
+
+    // --- epoll on both ends: readable when data comes, edge-triggered;
+    // the peer's close as EPOLLRDHUP.
+    const ep = lib.syscall(Sys.epoll_create1, 0, 0, 0);
+    var ev: abi.EpollEvent = .{ .events = EPOLL.IN | EPOLL.RDHUP | EPOLL.ET, .data = 7 };
+    expect(lib.syscall6(Sys.epoll_ctl, ep, 1, s, @intFromPtr(&ev), 0, 0) == 0, 60);
+    var events: [4]abi.EpollEvent = undefined;
+    expect(lib.syscall6(Sys.epoll_wait, ep, @intFromPtr(&events), 4, 0, 0, 0) == 0, 61);
+    expect(send(c, "ping", abi.MSG.NOSIGNAL) == 4, 62);
+    expect(lib.syscall6(Sys.epoll_wait, ep, @intFromPtr(&events), 4, 5000, 0, 0) == 1, 63);
+    expect(events[0].data == 7 and events[0].events & EPOLL.IN != 0 and events[0].events & EPOLL.RDHUP == 0, 64);
+    expect(lib.syscall6(Sys.epoll_wait, ep, @intFromPtr(&events), 4, 0, 0, 0) == 0, 65); // told once
+    expect(recv(s, &buf, 0) == 4 and std.mem.eql(u8, buf[0..4], "ping"), 66);
+    expect(recv(s, &buf, abi.MSG.DONTWAIT) == lib.err(.AGAIN), 67);
+    expect(lib.syscall(Sys.shutdown, c, abi.SHUT.WR, 0) == 0, 68);
+    expect(lib.syscall6(Sys.epoll_wait, ep, @intFromPtr(&events), 4, 5000, 0, 0) == 1, 69);
+    expect(events[0].events & EPOLL.RDHUP != 0 and events[0].events & EPOLL.IN != 0, 70);
+    expect(recv(s, &buf, 0) == 0, 71); // the end
+    // The other way still works: half closed.
+    expect(send(s, "pong", 0) == 4, 72);
+    expect(poll(c, POLL.IN, 5000) == POLL.IN, 73);
+    expect(recv(c, &buf, 0) == 4 and std.mem.eql(u8, buf[0..4], "pong"), 74);
+    expect(lib.close(s) == 0 and lib.close(ep) == 0, 75);
+    // Both sides closed now: the end, and hung up.
+    expect(poll(c, POLL.IN, 5000) & POLL.IN != 0, 76);
+    expect(recv(c, &buf, 0) == 0, 77);
+    expect(lib.close(c) == 0, 78);
+
+    // --- Nobody listening: refused, at once or by SO_ERROR.
+    expect(lib.close(listener) == 0, 80);
+    const refused = socket(0);
+    expect(connect(refused, LOOPBACK, port) == lib.err(.CONNREFUSED), 81);
+    expect(lib.close(refused) == 0, 82);
+    const late = socket(SOCK.NONBLOCK);
+    const begun = connect(late, LOOPBACK, port);
+    expect(begun == lib.err(.INPROGRESS) or begun == lib.err(.CONNREFUSED), 83);
+    if (begun == lib.err(.INPROGRESS)) {
+        const revents = poll(late, POLL.OUT, 5000);
+        expect(revents & POLL.ERR != 0, 84);
+        expect(option(late, abi.SOL.SOCKET, abi.SO.ERROR) == @intFromEnum(abi.E.CONNREFUSED), 85);
+        expect(option(late, abi.SOL.SOCKET, abi.SO.ERROR) == 0, 86); // told once
+    }
+    expect(lib.close(late) == 0, 87);
+
+    // --- A peer that goes away with data unread: a reset, then EPIPE.
+    const l2 = socket(0);
+    expect(bind(l2, .{ 0, 0, 0, 0 }, 0) == 0 and lib.syscall(Sys.listen, l2, 4, 0) == 0, 90);
+    const port2 = portOf(l2, Sys.getsockname) orelse 0;
+    const a = socket(0);
+    expect(connect(a, LOOPBACK, port2) == 0, 91);
+    const b = lib.syscall6(Sys.accept4, l2, 0, 0, 0, 0, 0);
+    expect(!lib.isError(b), 92);
+    expect(send(a, "never read", 0) == 10, 93);
+    expect(poll(b, POLL.IN, 5000) == POLL.IN, 94);
+    expect(lib.close(b) == 0, 95); // with data unread: the peer is reset
+    expect(poll(a, POLL.IN, 5000) & (POLL.ERR | POLL.HUP) != 0, 96);
+    const after = recv(a, &buf, 0);
+    expect(after == lib.err(.CONNRESET), 97);
+    expect(send(a, "x", abi.MSG.NOSIGNAL) == lib.err(.PIPE) or send(a, "x", abi.MSG.NOSIGNAL) == lib.err(.CONNRESET), 98);
+    expect(lib.close(a) == 0 and lib.close(l2) == 0, 99);
+
+    lib.exit(0);
+}
+
+/// Through the network card: the echo server on the host (10.0.2.2 with
+/// QEMU's user networking) at `port` gets 100 KiB and sends it back.
+fn hostEcho(port: u16) noreturn {
+    const fd = socket(0);
+    expect(!lib.isError(fd), 150);
+    expect(setOption(fd, abi.IPPROTO.TCP, abi.TCP.NODELAY, 1) == 0, 151);
+    expect(connect(fd, .{ 10, 0, 2, 2 }, port) == 0, 152);
+    const total = 100 * 1024;
+    const child = lib.syscall(Sys.fork, 0, 0, 0);
+    expect(!lib.isError(child), 153);
+    if (child == 0) {
+        // The writer: a process of its own, so reading and writing go on
+        // side by side on one connection (the descriptor is shared).
+        var sent: usize = 0;
+        while (sent < total) {
+            const n = @min(big.len, total - sent);
+            for (big[0..n], 0..) |*b, i| b.* = pattern(sent + i);
+            if (!writeAll(fd, big[0..n])) lib.exit(1);
+            sent += n;
+        }
+        lib.exit(0);
+    }
+    var got: usize = 0;
+    while (got < total) {
+        const n = lib.read(fd, big[0..@min(big.len, total - got)]);
+        expect(!lib.isError(n) and n != 0, 154);
+        for (big[0..n], 0..) |b, i| expect(b == pattern(got + i), 155);
+        got += n;
+    }
+    expect(wait(child) == 0, 156);
+    expect(lib.close(fd) == 0, 157);
+    lib.exit(0);
+}

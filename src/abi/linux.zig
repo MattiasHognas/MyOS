@@ -151,9 +151,29 @@ pub const Sys = struct {
     pub const sched_setaffinity = 203;
     /// `time(tloc) -> seconds`.
     pub const time = 201;
-    /// `socket(domain, type, protocol)`: there is no networking yet
-    /// (`EAFNOSUPPORT`).
+    /// `socket(domain, type, protocol) -> fd`: `AF_INET` with
+    /// `SOCK_STREAM` (TCP); other families are `EAFNOSUPPORT`.
     pub const socket = 41;
+    /// `connect(fd, addr, len)`.
+    pub const connect = 42;
+    /// `accept(fd, addr, len) -> fd`; `accept4` with flags for the new one.
+    pub const accept = 43;
+    pub const accept4 = 288;
+    /// `sendto(fd, buf, len, flags, addr, addrlen)` and `recvfrom`: on a
+    /// connected socket the address is not looked at.
+    pub const sendto = 44;
+    pub const recvfrom = 45;
+    /// `shutdown(fd, how)`.
+    pub const shutdown = 48;
+    /// `bind(fd, addr, len)` and `listen(fd, backlog)`.
+    pub const bind = 49;
+    pub const listen = 50;
+    /// `getsockname(fd, addr, len)` and `getpeername`.
+    pub const getsockname = 51;
+    pub const getpeername = 52;
+    /// `setsockopt(fd, level, name, value, len)` and `getsockopt`.
+    pub const setsockopt = 54;
+    pub const getsockopt = 55;
     /// `readv(fd, iov, iovcnt) -> bytes read`: `read` into several buffers.
     pub const readv = 19;
     /// `pwrite64(fd, buf, count, offset)`: `write` at an offset.
@@ -425,6 +445,36 @@ pub const E = enum(u16) {
     OPNOTSUPP = 95,
     /// The time ran out.
     TIMEDOUT = 110,
+    /// Not a socket.
+    NOTSOCK = 88,
+    /// A destination is needed and none was given.
+    DESTADDRREQ = 89,
+    /// The protocol is the wrong one for the socket's type.
+    PROTOTYPE = 91,
+    /// No such option at that level.
+    NOPROTOOPT = 92,
+    /// The protocol is not there.
+    PROTONOSUPPORT = 93,
+    /// The address is in use.
+    ADDRINUSE = 98,
+    /// The address is not one of this machine's.
+    ADDRNOTAVAIL = 99,
+    /// No way to that network.
+    NETUNREACH = 101,
+    /// The peer reset the connection.
+    CONNRESET = 104,
+    /// The socket is connected already.
+    ISCONN = 106,
+    /// The socket is not connected.
+    NOTCONN = 107,
+    /// Nobody listens there.
+    CONNREFUSED = 111,
+    /// No way to that host.
+    HOSTUNREACH = 113,
+    /// A connection is being made already.
+    ALREADY = 114,
+    /// The connection is being made (`connect` without waiting).
+    INPROGRESS = 115,
 };
 
 /// Largest error number a syscall result can encode, as on Linux: results
@@ -636,6 +686,8 @@ pub const POLL = struct {
     pub const OUT = 0x004;
     pub const ERR = 0x008;
     pub const HUP = 0x010;
+    /// The peer has closed its side of a connection (`POLLRDHUP`).
+    pub const RDHUP = 0x2000;
     pub const NVAL = 0x020;
 };
 
@@ -704,6 +756,7 @@ pub const S = struct {
     pub const IFREG = 0o100000;
     pub const IFDIR = 0o040000;
     pub const IFLNK = 0o120000;
+    pub const IFSOCK = 0o140000;
 };
 
 pub const SEEK = struct {
@@ -1068,4 +1121,77 @@ pub const F_SEAL = struct {
     pub const GROW: u64 = 0x4;
     pub const WRITE: u64 = 0x8;
     pub const FUTURE_WRITE: u64 = 0x10;
+};
+
+/// Address families (`socket`'s first argument, and the first two bytes
+/// of every socket address).
+pub const AF = struct {
+    pub const UNSPEC = 0;
+    pub const UNIX = 1;
+    pub const INET = 2;
+    pub const INET6 = 10;
+};
+
+/// Socket types, and the flags `socket` and `accept4` take with them.
+pub const SOCK = struct {
+    pub const STREAM = 1;
+    pub const DGRAM = 2;
+    pub const TYPE_MASK = 0xF;
+    pub const NONBLOCK = 0o4000;
+    pub const CLOEXEC = 0o2000000;
+};
+
+pub const IPPROTO = struct {
+    pub const IP = 0;
+    pub const TCP = 6;
+    pub const UDP = 17;
+};
+
+/// Option levels and options (`setsockopt`, `getsockopt`).
+pub const SOL = struct {
+    pub const SOCKET = 1;
+};
+
+pub const SO = struct {
+    pub const REUSEADDR = 2;
+    pub const TYPE = 3;
+    pub const ERROR = 4;
+    pub const SNDBUF = 7;
+    pub const RCVBUF = 8;
+    pub const KEEPALIVE = 9;
+    pub const LINGER = 13;
+    pub const REUSEPORT = 15;
+    pub const ACCEPTCONN = 30;
+    pub const PROTOCOL = 38;
+    pub const DOMAIN = 39;
+};
+
+pub const TCP = struct {
+    pub const NODELAY = 1;
+    pub const KEEPIDLE = 4;
+    pub const KEEPINTVL = 5;
+    pub const KEEPCNT = 6;
+};
+
+/// Flags of `send` and `recv`.
+pub const MSG = struct {
+    pub const PEEK = 2;
+    pub const DONTWAIT = 0x40;
+    pub const NOSIGNAL = 0x4000;
+};
+
+/// `shutdown`'s second argument.
+pub const SHUT = struct {
+    pub const RD = 0;
+    pub const WR = 1;
+    pub const RDWR = 2;
+};
+
+/// An IPv4 socket address (`struct sockaddr_in`): the port and the
+/// address in network byte order.
+pub const SockaddrIn = extern struct {
+    family: u16 = AF.INET,
+    port: [2]u8 = .{ 0, 0 },
+    addr: [4]u8 = .{ 0, 0, 0, 0 },
+    zero: [8]u8 = @splat(0),
 };

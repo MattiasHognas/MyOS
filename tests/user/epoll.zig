@@ -78,6 +78,19 @@ fn signaller(fd: usize) callconv(.c) u32 {
     return 0;
 }
 
+/// Wait until the thread started last has ended: the kernel clears
+/// `thread_tid` and wakes whoever waits on it. The value waited on is the
+/// one that was just seen not to be zero: read again for the call, it
+/// could be zero by then (the thread ended in between), and waiting for
+/// zero to change would never end.
+fn joinThread() void {
+    while (true) {
+        const tid = thread_tid.load(.acquire);
+        if (tid == 0) return;
+        _ = lib.syscall6(Sys.futex, @intFromPtr(&thread_tid), abi.FUTEX.WAIT, tid, 0, 0, 0);
+    }
+}
+
 var adder_ep: u64 = 0;
 var adder_fd: u64 = 0;
 
@@ -150,7 +163,7 @@ pub fn main() noreturn {
     expect(!lib.isError(clone_raw(flags, @intFromPtr(top - 2), @intFromPtr(&thread_tid), @intFromPtr(&thread_tid), @intFromPtr(&thread_tls))), 31);
     expect(wait(ep, -1) == 1 and events[0].data == 100, 32);
     expect(read8(efd) == 5, 33);
-    while (thread_tid.load(.acquire) != 0) _ = lib.syscall6(Sys.futex, @intFromPtr(&thread_tid), abi.FUTEX.WAIT, thread_tid.load(.acquire), 0, 0, 0);
+    joinThread();
 
     // One-shot: reported once, until changed again.
     expect(ctl(ep, EPOLL.CTL_MOD, rd, EPOLL.IN | EPOLL.ONESHOT, 7) == 0, 40);
@@ -202,7 +215,7 @@ pub fn main() noreturn {
     var pfds = [_]abi.PollFd{.{ .fd = p4[0], .events = abi.POLL.IN, .revents = 0 }};
     expect(lib.syscall(Sys.poll, @intFromPtr(&pfds), 1, @bitCast(@as(i64, -1))) == 1 and pfds[0].revents == abi.POLL.IN, 72);
     expect(read8(@intCast(p4[0])) == 5, 73);
-    while (thread_tid.load(.acquire) != 0) _ = lib.syscall6(Sys.futex, @intFromPtr(&thread_tid), abi.FUTEX.WAIT, thread_tid.load(.acquire), 0, 0, 0);
+    joinThread();
     for (p4) |fd| _ = lib.close(@intCast(fd));
 
     // A watch added by another thread while this one waits for ever (it
@@ -224,7 +237,7 @@ pub fn main() noreturn {
         (top - 2)[0] = 0;
         expect(!lib.isError(clone_raw(flags, @intFromPtr(top - 2), @intFromPtr(&thread_tid), @intFromPtr(&thread_tid), @intFromPtr(&thread_tls))), 83);
         expect(wait(ep2, -1) == 1 and events[0].data == 400, 84);
-        while (thread_tid.load(.acquire) != 0) _ = lib.syscall6(Sys.futex, @intFromPtr(&thread_tid), abi.FUTEX.WAIT, thread_tid.load(.acquire), 0, 0, 0);
+        joinThread();
         // One of the quiet ones written: that one only.
         _ = lib.syscall(Sys.write, @intCast(quiet[9][1]), @intFromPtr("b"), 1);
         const got = wait(ep2, 0);

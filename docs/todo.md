@@ -942,7 +942,13 @@ Decided 2026-11-27 (`design-beyond-linux.md`, decisions 1 and 2): completion ins
 - [ ] Test protocol parsing, checksums and state machines on the host with recorded and malformed packets.
 
 ### 12.3 Sockets and programs
-- [ ] Define socket create/bind/listen/accept/connect/send/receive/close syscalls (Linux's numbers and layouts).
+- [x] Define socket create/bind/listen/accept/connect/send/receive/close syscalls (Linux's numbers and layouts).
+  - For IPv4 TCP (2026-11-29, `socket.zig`, the calls in `syscall.zig`): `socket`, `bind`, `listen`, `accept`/`accept4`, `connect` (waiting, or `EINPROGRESS` with `poll` and `SO_ERROR`), `read`/`write`/`sendto`/`recvfrom` with `MSG_DONTWAIT` and `MSG_NOSIGNAL`, `shutdown`, `getsockname`/`getpeername`, `setsockopt`/`getsockopt` (`SO_REUSEADDR`, `SO_REUSEPORT`, `SO_KEEPALIVE`, `SO_ERROR`, `SO_TYPE`, `SO_ACCEPTCONN`, buffer sizes, `TCP_NODELAY`), `fstat` (a socket), `O_NONBLOCK`; `poll` and `epoll` through the socket's readiness source, `EPOLLRDHUP` included. A signal ends a wait (`EINTR`).
+  - A loopback path in the stack: what goes to 127.0.0.0/8 or the machine's own address is queued and taken in by TCP's thread; it works without a network card.
+  - `/test/sockets` (ring 3): a listener and a forked client over loopback, a megabyte checked byte by byte, half-close, non-blocking connect, epoll edge-triggered, refusals, a reset after unread data; and the same program echoing 100 KiB through the card with the host's peer.
+- [ ] UDP sockets (`SOCK_DGRAM`): `sendto`/`recvfrom` with addresses, `connect` on a datagram socket, a queue of datagrams per socket, loopback for UDP; then `/etc/resolv.conf` from DHCP and a name looked up by glibc.
+- [ ] Sockets, what is left of the calls: `sendmsg`/`recvmsg`, `MSG_PEEK`, `socketpair`, `SO_RCVTIMEO`/`SO_SNDTIMEO`, `SO_LINGER` that does something, the keepalive times (`TCP_KEEPIDLE` and the others are taken and not used), `listen`'s backlog (a fixed 16 now), `FIONREAD`.
+- [ ] A socket used by two threads at the very same moment for `connect` or `listen` is not kept apart (the second may fail oddly); and `accept` holds a table slot from the SYN on, so a flood of SYNs fills the table (SYN cookies, above).
 - [ ] Unix domain sockets (`AF_UNIX`, stream and datagram): the .NET runtime opens one for its diagnostics (9.3) and many programs talk to local services through them. No network needed.
 - [ ] The network as a grant: binding, connecting and listening only with a network right the launcher gave, filtered by port and address; `EACCES` otherwise.
 - [ ] What servers and .NET rely on: `accept4`, non-blocking `connect` then `SO_ERROR`, `SO_REUSEADDR`/`SO_REUSEPORT`, `TCP_NODELAY`, keepalive options, `MSG_NOSIGNAL`, `sendfile`, `sendmsg`/`recvmsg` with `IP_PKTINFO`, `sendmmsg`, `SO_PEERCRED`, `connect(AF_UNSPEC)`, `IPV6_V6ONLY=0` (or `EAFNOSUPPORT` for IPv6 until it exists), `fchmod` on a socket before `bind`.
@@ -950,7 +956,8 @@ Decided 2026-11-27 (`design-beyond-linux.md`, decisions 1 and 2): completion ins
 - [ ] Host an ASP.NET Core (Kestrel) API and a Go `net/http` server, reached with `curl` from the host through `hostfwd`.
 - [ ] Implement `ping` and a small TCP client.
 - [ ] Implement a minimal HTTP client or server.
-- [ ] Add network integration tests with a host-side peer.
+- [x] Add network integration tests with a host-side peer.
+  - `tests/net/peer.py`, started by `scripts/test-qemu.sh` for every suite boot: an echo server and a caller; used by the kernel's own TCP test and by `/test/sockets`.
 
 **Milestone 12 done when:** MyOS can ping a peer and establish a TCP connection, and an unmodified ASP.NET Core API running on it answers `curl` from the host.
 

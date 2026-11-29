@@ -477,6 +477,7 @@ fn kmainOnStack() callconv(.c) noreturn {
             nvme_ready = true;
         } else |e| log.err("nvme init failed: {s}", .{@errorName(e)});
     } else log.warn("no NVMe controller", .{});
+    kernel.net.stack.start(); // card or no card: the loopback address
     if (drivers.virtio_net.init()) {
         drivers.virtio_net.receiver = struct {
             fn f(frame: []const u8) void {

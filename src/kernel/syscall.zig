@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const kinotify = @import("inotify.zig");
+const ksocket = @import("socket.zig");
 const reclock = @import("reclock.zig");
 const kfifo = @import("fifo.zig");
 const memfd = @import("memfd.zig");
@@ -786,6 +787,7 @@ fn sysWrite(fd: u64, ptr: u64, count: u64) u64 {
                 return fileWrite(of, ptr, @min(count, abi.MAX_RW_COUNT), null);
             },
             .eventfd => return eventFdWrite(of, ptr, count),
+            .socket => return socketSend(of, ptr, count, 0),
             .pipe_read, .directory, .epoll => return err(.BADF),
             .inotify => return err(.INVAL),
             .signalfd => return err(.INVAL),
@@ -1339,6 +1341,7 @@ fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
         .eventfd => return eventFdRead(of, ptr, count),
         .signalfd => return signalfdRead(of, ptr, count),
         .inotify => return inotifyRead(of, ptr, count),
+        .socket => return socketRecv(of, ptr, count, 0),
         .epoll => return err(.INVAL),
         .console => return consoleRead(of, ptr, @min(count, abi.MAX_RW_COUNT)),
         .pipe_write => return err(.BADF),
@@ -2314,6 +2317,7 @@ fn statFd(fd: u64) StatResult {
         .directory => st = directoryStat(of.path),
         // No file of any kind: what Linux says of its anonymous files.
         .eventfd, .epoll, .signalfd, .inotify => st.mode = 0o600,
+        .socket => st.mode = abi.S.IFSOCK | 0o777,
         .file => st = fileStat(of.node),
     }
     return .{ .stat = st };
@@ -2400,7 +2404,7 @@ fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
         },
         3 => { // F_GETFL
             const access: u64 = switch (of.kind) {
-                .console, .null_device, .random_device, .eventfd => abi.O.RDWR,
+                .console, .null_device, .random_device, .eventfd, .socket => abi.O.RDWR,
                 .epoll, .signalfd, .inotify => abi.O.RDONLY,
                 .file => (if (!of.readable) @as(u64, abi.O.WRONLY) else if (of.writable) @as(u64, abi.O.RDWR) else abi.O.RDONLY) |
                     (if (of.append) @as(u64, abi.O.APPEND) else 0),
@@ -2679,6 +2683,7 @@ fn sourceOf(of: *OpenFile) ?*readiness.Source {
         .console => &tty.source,
         .eventfd => &of.eventfd.source,
         .inotify => kinotify.sourceOf(of.inotify),
+        .socket => &of.socket.source,
         // A signalfd reports its reader's signals: the caller's process.
         .signalfd => if (thread.current().process) |p| &p.signal_source else null,
         else => null,
@@ -2764,6 +2769,16 @@ fn pollState(of: *OpenFile, events: i16) i16 {
             return r;
         },
         .inotify => return if (kinotify.state(of.inotify).readable) events & abi.POLL.IN else 0,
+        .socket => {
+            const st = ksocket.ready(of.socket);
+            var r: i16 = 0;
+            if (st.in) r |= events & abi.POLL.IN;
+            if (st.out) r |= events & abi.POLL.OUT;
+            if (st.rdhup) r |= events & abi.POLL.RDHUP;
+            if (st.hup) r |= abi.POLL.HUP;
+            if (st.err) r |= abi.POLL.ERR;
+            return r;
+        },
         // Ready when one of what it watches is; that is for `epoll_wait`
         // to find out, and nothing waits on an epoll inside another yet.
         .epoll => return 0,
@@ -3045,6 +3060,298 @@ fn inotifyRead(of: *OpenFile, ptr: u64, count: u64) u64 {
     };
 }
 
+// ---------------------------------------------------------------------------
+// Sockets (`socket.zig`): the calls, with what they copy to and from the
+// program.
+
+/// The open file `fd` is on, if it is a socket (`ENOTSOCK` otherwise,
+/// `EBADF` for no descriptor). The caller gives it back with `putFile`.
+fn socketFile(fd: u64) union(enum) { of: *OpenFile, err: u64 } {
+    const of = getFile(fd) orelse return .{ .err = err(.BADF) };
+    if (of.kind != .socket) {
+        putFile(of);
+        return .{ .err = err(.NOTSOCK) };
+    }
+    return .{ .of = of };
+}
+
+/// A socket's descriptor for the calling process.
+fn installSocket(sock: *ksocket.Socket, nonblock: bool, cloexec: bool) u64 {
+    const p = thread.current().process orelse {
+        ksocket.destroy(sock);
+        return err(.BADF);
+    };
+    const of = heap.allocator.create(OpenFile) catch {
+        ksocket.destroy(sock);
+        return err(.NOMEM);
+    };
+    of.* = .{ .kind = .socket, .socket = sock, .readable = true, .writable = true, .nonblock = nonblock };
+    return installFileFlags(p, of, 0, cloexec) orelse {
+        open_file.destroy(of);
+        return err(.MFILE);
+    };
+}
+
+/// `socket(domain, type, protocol)`: IPv4 TCP. `EAFNOSUPPORT` for other
+/// families (IPv6 and Unix sockets are to come), `EPROTONOSUPPORT` for
+/// other types and protocols, `EINVAL` for unknown flags.
+fn sysSocket(domain: u64, kind: u64, protocol: u64) u64 {
+    if (domain != abi.AF.INET) return err(.AFNOSUPPORT);
+    if (kind & ~@as(u64, abi.SOCK.TYPE_MASK | abi.SOCK.NONBLOCK | abi.SOCK.CLOEXEC) != 0) return err(.INVAL);
+    if (kind & abi.SOCK.TYPE_MASK != abi.SOCK.STREAM) return err(.PROTONOSUPPORT);
+    if (protocol != 0 and protocol != abi.IPPROTO.TCP) return err(.PROTONOSUPPORT);
+    const sock = ksocket.create() catch return err(.NOMEM);
+    return installSocket(sock, kind & abi.SOCK.NONBLOCK != 0, kind & abi.SOCK.CLOEXEC != 0);
+}
+
+/// The IPv4 address at `ptr`, `len` bytes long. `EINVAL` if it is too
+/// short, `EAFNOSUPPORT` if it is of another family, `EFAULT`.
+fn sockaddrFromUser(ptr: u64, len: u64) union(enum) { name: ksocket.Name, err: u64 } {
+    if (len < @sizeOf(abi.SockaddrIn)) return .{ .err = err(.INVAL) };
+    const a = fromUser(abi.SockaddrIn, ptr) orelse return .{ .err = err(.FAULT) };
+    if (a.family != abi.AF.INET) return .{ .err = err(.AFNOSUPPORT) };
+    return .{ .name = .{ .addr = std.mem.readInt(u32, &a.addr, .big), .port = std.mem.readInt(u16, &a.port, .big) } };
+}
+
+/// Store `name` at `ptr` as far as the `*len_ptr` bytes there go, and
+/// its real length in `*len_ptr`, as Linux does. Nothing if `ptr` is 0.
+fn sockaddrToUser(name: ksocket.Name, ptr: u64, len_ptr: u64) bool {
+    if (ptr == 0) return true;
+    const room = fromUser(u32, len_ptr) orelse return false;
+    var a: abi.SockaddrIn = .{};
+    std.mem.writeInt(u32, &a.addr, name.addr, .big);
+    std.mem.writeInt(u16, &a.port, name.port, .big);
+    const bytes = std.mem.asBytes(&a);
+    uaccess.copyToUser(ptr, bytes[0..@min(room, bytes.len)]) catch return false;
+    return toUser(len_ptr, @as(u32, @sizeOf(abi.SockaddrIn)));
+}
+
+fn sysBind(fd: u64, addr: u64, len: u64) u64 {
+    const of = switch (socketFile(fd)) {
+        .of => |o| o,
+        .err => |e| return e,
+    };
+    defer putFile(of);
+    const name = switch (sockaddrFromUser(addr, len)) {
+        .name => |n| n,
+        .err => |e| return e,
+    };
+    return if (ksocket.bind(of.socket, name.addr, name.port)) |e| err(e) else 0;
+}
+
+fn sysListen(fd: u64, backlog: u64) u64 {
+    _ = backlog; // the queue has its own length (`stack.BACKLOG`)
+    const of = switch (socketFile(fd)) {
+        .of => |o| o,
+        .err => |e| return e,
+    };
+    defer putFile(of);
+    return if (ksocket.listen(of.socket)) |e| err(e) else 0;
+}
+
+/// `accept` and `accept4`: the next connection as a new descriptor, the
+/// peer's address stored if asked for. `EAGAIN` on a descriptor that
+/// does not wait and has none; `EINTR`.
+fn sysAccept(fd: u64, addr: u64, len_ptr: u64, flags: u64) u64 {
+    if (flags & ~@as(u64, abi.SOCK.NONBLOCK | abi.SOCK.CLOEXEC) != 0) return err(.INVAL);
+    const of = switch (socketFile(fd)) {
+        .of => |o| o,
+        .err => |e| return e,
+    };
+    defer putFile(of);
+    const sock = switch (ksocket.accept(of.socket, nonblocking(of))) {
+        .socket => |s| s,
+        .err => |e| return err(e),
+    };
+    if (ksocket.peerName(sock)) |name| {
+        if (!sockaddrToUser(name, addr, len_ptr)) {
+            ksocket.destroy(sock);
+            return err(.FAULT);
+        }
+    }
+    return installSocket(sock, flags & abi.SOCK.NONBLOCK != 0, flags & abi.SOCK.CLOEXEC != 0);
+}
+
+fn sysConnect(fd: u64, addr: u64, len: u64) u64 {
+    const of = switch (socketFile(fd)) {
+        .of => |o| o,
+        .err => |e| return e,
+    };
+    defer putFile(of);
+    const name = switch (sockaddrFromUser(addr, len)) {
+        .name => |n| n,
+        .err => |e| return e,
+    };
+    return if (ksocket.connect(of.socket, name.addr, name.port, nonblocking(of))) |e| err(e) else 0;
+}
+
+/// The most of a program's buffer that is copied through the kernel's
+/// heap in one piece, for a socket (a pipe's 256 bytes on the stack would
+/// make a segment of every piece).
+const SOCKET_PIECE = 16 * 1024;
+
+/// `write` and `send` on a socket. `EPIPE` (and `SIGPIPE`, unless
+/// `MSG_NOSIGNAL`) once nothing more can be sent.
+fn socketSend(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
+    const len = @min(count, abi.MAX_RW_COUNT);
+    if (!user_range.valid(ptr, len)) return err(.FAULT);
+    const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
+    if (len == 0) return 0;
+    const piece = heap.allocator.alloc(u8, @intCast(@min(len, SOCKET_PIECE))) catch return err(.NOMEM);
+    defer heap.allocator.free(piece);
+    var done: u64 = 0;
+    while (done < len) {
+        const part = piece[0..@intCast(@min(piece.len, len - done))];
+        uaccess.copyFromUser(part, ptr + done) catch return if (done == 0) err(.FAULT) else done;
+        switch (ksocket.send(of.socket, part, nonblock)) {
+            .n => |n| {
+                done += n;
+                if (n < part.len) break; // no more room, and not waiting
+            },
+            .err => |e| {
+                if (done != 0) break;
+                if (e == .PIPE and flags & abi.MSG.NOSIGNAL == 0) {
+                    const me = thread.current();
+                    _ = proc.withThread(me.process.?, me.id, signal.sendThreadLocked, 13);
+                }
+                return err(e);
+            },
+        }
+    }
+    return done;
+}
+
+/// `read` and `recv` on a socket: what has come, up to `count` bytes.
+fn socketRecv(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
+    const len = @min(count, abi.MAX_RW_COUNT);
+    if (!user_range.valid(ptr, len)) return err(.FAULT);
+    const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
+    const piece = heap.allocator.alloc(u8, @intCast(@min(@max(len, 1), SOCKET_PIECE))) catch return err(.NOMEM);
+    defer heap.allocator.free(piece);
+    switch (ksocket.recv(of.socket, piece[0..@intCast(@min(len, piece.len))], nonblock)) {
+        .n => |n| {
+            // (What was taken and cannot be stored is lost, as with a pipe.)
+            uaccess.copyToUser(ptr, piece[0..n]) catch return err(.FAULT);
+            return n;
+        },
+        .err => |e| return err(e),
+    }
+}
+
+/// `sendto`: on a connected socket, `send` (the address is not looked at).
+fn sysSendTo(fd: u64, ptr: u64, count: u64, flags: u64) u64 {
+    if (lacks(fd, "write")) return err(.BADF);
+    const of = switch (socketFile(fd)) {
+        .of => |o| o,
+        .err => |e| return e,
+    };
+    defer putFile(of);
+    return socketSend(of, ptr, count, flags);
+}
+
+/// `recvfrom`: `recv`, and the peer's address if asked for.
+fn sysRecvFrom(fd: u64, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr: u64) u64 {
+    if (lacks(fd, "read")) return err(.BADF);
+    const of = switch (socketFile(fd)) {
+        .of => |o| o,
+        .err => |e| return e,
+    };
+    defer putFile(of);
+    if (flags & abi.MSG.PEEK != 0) return err(.OPNOTSUPP); // to come
+    const n = socketRecv(of, ptr, count, flags);
+    if (n <= abi.MAX_RW_COUNT and addr != 0) { // not an error
+        if (ksocket.peerName(of.socket)) |name| {
+            if (!sockaddrToUser(name, addr, len_ptr)) return err(.FAULT);
+        }
+    }
+    return n;
+}
+
+fn sysShutdown(fd: u64, how: u64) u64 {
+    const of = switch (socketFile(fd)) {
+        .of => |o| o,
+        .err => |e| return e,
+    };
+    defer putFile(of);
+    return if (ksocket.shutdown(of.socket, how)) |e| err(e) else 0;
+}
+
+/// `getsockname` and `getpeername` (`ENOTCONN` without a peer).
+fn sysSockName(fd: u64, addr: u64, len_ptr: u64, peer: bool) u64 {
+    const of = switch (socketFile(fd)) {
+        .of => |o| o,
+        .err => |e| return e,
+    };
+    defer putFile(of);
+    const name = if (peer) ksocket.peerName(of.socket) orelse return err(.NOTCONN) else ksocket.localName(of.socket);
+    if (addr == 0) return err(.FAULT);
+    return if (sockaddrToUser(name, addr, len_ptr)) 0 else err(.FAULT);
+}
+
+/// `setsockopt`: the options servers set. Those that change nothing here
+/// yet (address reuse, no delay: nothing is delayed) are kept and told
+/// back; unknown ones are `ENOPROTOOPT`.
+fn sysSetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len: u64) u64 {
+    const of = switch (socketFile(fd)) {
+        .of => |o| o,
+        .err => |e| return e,
+    };
+    defer putFile(of);
+    if (len < 4) return err(.INVAL);
+    const value = fromUser(u32, value_ptr) orelse return err(.FAULT);
+    const sock = of.socket;
+    switch (level) {
+        abi.SOL.SOCKET => switch (name) {
+            abi.SO.REUSEADDR => sock.reuse_addr = value != 0,
+            abi.SO.REUSEPORT => sock.reuse_port = value != 0,
+            abi.SO.KEEPALIVE => ksocket.setKeepalive(sock, value != 0),
+            // The buffers have one size; a wish for another is heard.
+            abi.SO.SNDBUF, abi.SO.RCVBUF, abi.SO.LINGER => {},
+            else => return err(.NOPROTOOPT),
+        },
+        abi.IPPROTO.TCP => switch (name) {
+            abi.TCP.NODELAY => sock.nodelay = value != 0,
+            abi.TCP.KEEPIDLE, abi.TCP.KEEPINTVL, abi.TCP.KEEPCNT => {},
+            else => return err(.NOPROTOOPT),
+        },
+        else => return err(.NOPROTOOPT),
+    }
+    return 0;
+}
+
+/// `getsockopt`: an `int` for every option known here.
+fn sysGetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len_ptr: u64) u64 {
+    const of = switch (socketFile(fd)) {
+        .of => |o| o,
+        .err => |e| return e,
+    };
+    defer putFile(of);
+    const room = fromUser(u32, len_ptr) orelse return err(.FAULT);
+    if (room < 4) return err(.INVAL);
+    const sock = of.socket;
+    const value: u32 = switch (level) {
+        abi.SOL.SOCKET => switch (name) {
+            abi.SO.ERROR => ksocket.takeError(sock),
+            abi.SO.TYPE => abi.SOCK.STREAM,
+            abi.SO.DOMAIN => abi.AF.INET,
+            abi.SO.PROTOCOL => abi.IPPROTO.TCP,
+            abi.SO.ACCEPTCONN => @intFromBool(sock.state.load(.acquire) == .listening),
+            abi.SO.REUSEADDR => @intFromBool(sock.reuse_addr),
+            abi.SO.REUSEPORT => @intFromBool(sock.reuse_port),
+            abi.SO.KEEPALIVE => @intFromBool(sock.keepalive),
+            abi.SO.SNDBUF, abi.SO.RCVBUF => 64 * 1024,
+            else => return err(.NOPROTOOPT),
+        },
+        abi.IPPROTO.TCP => switch (name) {
+            abi.TCP.NODELAY => @intFromBool(sock.nodelay),
+            else => return err(.NOPROTOOPT),
+        },
+        else => return err(.NOPROTOOPT),
+    };
+    if (!toUser(value_ptr, value)) return err(.FAULT);
+    return if (toUser(len_ptr, @as(u32, 4))) 0 else err(.FAULT);
+}
+
 fn sysEventFd(initial: u64, flags: u64) u64 {
     if (flags & ~@as(u64, abi.EFD.SEMAPHORE | abi.EFD.NONBLOCK | abi.EFD.CLOEXEC) != 0) return err(.INVAL);
     const p = thread.current().process orelse return err(.BADF);
@@ -3204,7 +3511,7 @@ fn sysEpollWait(epfd: u64, events_ptr: u64, max: u64, timeout_ms: i64, sigmask_p
                 kepoll.done(w); // one-shot, reported: until EPOLL_CTL_MOD
                 continue;
             }
-            const asked_events: i16 = @truncate(@as(i32, @bitCast(a.events & (abi.EPOLL.IN | abi.EPOLL.OUT | abi.EPOLL.PRI))));
+            const asked_events: i16 = @truncate(@as(i32, @bitCast(a.events & (abi.EPOLL.IN | abi.EPOLL.OUT | abi.EPOLL.PRI | abi.EPOLL.RDHUP))));
             const version = objectVersion(of);
             const ready = pollState(of, asked_events);
             if (ready == 0 or (a.events & abi.EPOLL.ET != 0 and version == a.seen)) {
@@ -3249,6 +3556,7 @@ fn objectVersion(of: *OpenFile) u64 {
         .console => tty.changeCount(),
         .eventfd => kepoll.eventVersion(of.eventfd),
         .inotify => kinotify.state(of.inotify).version,
+        .socket => of.socket.version.load(.monotonic),
         .signalfd => if (thread.current().process) |p| p.signal_version.load(.monotonic) else 0,
         else => 0,
     };
@@ -4154,7 +4462,19 @@ fn dispatchCall(f: *arch.Frame) void {
         Sys.fsync, Sys.fdatasync => if (isOpen(f.rdi)) 0 else err(.BADF),
         Sys.ftruncate => sysFtruncate(f.rdi, f.rsi),
         // No networking yet (12): every address family is unsupported.
-        Sys.socket => err(.AFNOSUPPORT),
+        Sys.socket => sysSocket(f.rdi, f.rsi, f.rdx),
+        Sys.bind => sysBind(f.rdi, f.rsi, f.rdx),
+        Sys.listen => sysListen(f.rdi, f.rsi),
+        Sys.accept => sysAccept(f.rdi, f.rsi, f.rdx, 0),
+        Sys.accept4 => sysAccept(f.rdi, f.rsi, f.rdx, f.r10),
+        Sys.connect => sysConnect(f.rdi, f.rsi, f.rdx),
+        Sys.sendto => sysSendTo(f.rdi, f.rsi, f.rdx, f.r10),
+        Sys.recvfrom => sysRecvFrom(f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9),
+        Sys.shutdown => sysShutdown(f.rdi, f.rsi),
+        Sys.getsockname => sysSockName(f.rdi, f.rsi, f.rdx, false),
+        Sys.getpeername => sysSockName(f.rdi, f.rsi, f.rdx, true),
+        Sys.setsockopt => sysSetSockOpt(f.rdi, f.rsi, f.rdx, f.r10, f.r8),
+        Sys.getsockopt => sysGetSockOpt(f.rdi, f.rsi, f.rdx, f.r10, f.r8),
         // Not offered yet; a runtime that wants one for mapping its
         // compiled code twice (writable here, executable there) maps it
         // once instead.

@@ -261,7 +261,7 @@ pub fn main() noreturn {
         row(Sys.getrandom, .{ b, 8, 0x9999 }, .{ .e = .INVAL }),
         row(Sys.getrandom, .{ b, 8, 0 }, .{ .is = 8 }),
         row(Sys.getrandom, .{ b, 8, 1 }, .{ .is = 8 }), // GRND_NONBLOCK
-        row(Sys.socket, .{ 2, 1, 0 }, .{ .e = .AFNOSUPPORT }),
+        row(Sys.socket, .{ 10, 1, 0 }, .{ .e = .AFNOSUPPORT }), // IPv6: not yet
         row(Sys.memfd_create, .{ @intFromPtr("x"), 0x100 }, .{ .e = .INVAL }), // an unknown flag
         row(Sys.memfd_create, .{ KERNEL, 0 }, .{ .e = .FAULT }),
         row(Sys.flock, .{ BAD_FD, abi.LOCK.SH }, .{ .e = .BADF }),

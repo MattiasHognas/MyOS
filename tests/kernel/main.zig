@@ -280,6 +280,32 @@ fn networkTcp() TestError!void {
     try check(helpers.networkTcpSettled()); // nothing left open
 }
 
+/// Sockets from ring 3: TCP over the loopback address, between a program
+/// and its child; then the same program through the card, to the host's
+/// echo server (if the script started one).
+fn socketsProgram() TestError!void {
+    // TIME-WAIT is a minute: a connection closed here would be freed in
+    // the middle of a later case, which counts memory. A moment, here.
+    root.kernel.net.stack.tcp_config.time_wait = 200;
+    defer root.kernel.net.stack.tcp_config = .{};
+    _ = helpers.runProgram("/test/sockets"); // warm up: the heap may grow
+    if (!helpers.networkTcpSettled()) report("connections left after the first run", root.kernel.net.stack.tcpCount());
+    try check(helpers.networkTcpSettled());
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/sockets") orelse return error.Failed;
+    if (code != 0) report("/test/sockets failed check", code);
+    try check(code == 0);
+    var text: [16]u8 = undefined;
+    if (helpers.tcpEchoPort(&text)) |port| {
+        const status = helpers.runProgramArgs("/test/sockets", &.{ "sockets", port }, &.{}) orelse return error.Failed;
+        if (status != 0) report("/test/sockets with the host failed check", status);
+        try check(status == 0);
+    }
+    // Every connection closed and gone, its buffers with it.
+    try check(helpers.networkTcpSettled());
+    try expectFootprint(memory);
+}
+
 /// The address from a DHCP server.
 fn networkDhcp() TestError!void {
     try expectChecks("network DHCP", helpers.networkDhcp());
@@ -2345,6 +2371,7 @@ fn runCases() noreturn {
         .{ .name = "the network stack: the gateway answers a ping (ARP, IPv4, ICMP)", .func = networkPing },
         .{ .name = "DHCP: address, netmask, gateway and name server from QEMU's server (UDP, broadcast)", .func = networkDhcp },
         .{ .name = "TCP with the host: 300 KiB out and back, a refusal, a connection from the host answered", .func = networkTcp },
+        .{ .name = "sockets: listen, accept, connect, data, poll and epoll, refusals, over loopback and to the host (ring 3)", .func = socketsProgram },
         .{ .name = "flock waiters are woken by their own file's locks only", .func = flockWakesOwnWaiters },
         .{ .name = "mutex exclusion and hand-off under preemption", .func = mutexes },
         .{ .name = "keyboard readers wait on a queue", .func = keyboardReaders },

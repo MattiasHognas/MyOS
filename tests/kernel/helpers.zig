@@ -2239,9 +2239,9 @@ pub fn networkTcp() u32 {
 
     // Listening before anything else: the host's caller has been trying
     // since the boot began, and is reset until now.
-    const listener = stack.tcpListen(8080) catch return 3;
+    const listener = stack.tcpListen(8080, 0) catch return 3;
     defer stack.tcpUnlisten(listener);
-    if (stack.tcpListen(8080) != error.PortTaken) return 4;
+    if (stack.tcpListen(8080, 0) != error.PortTaken) return 4;
 
     {
         const cn = stack.tcpConnect(host, port, 5000) catch return 10;
@@ -2282,7 +2282,7 @@ pub fn networkTcp() u32 {
 
     // The host's caller: its line, our answer, both ends closed.
     {
-        const cn = stack.tcpAccept(listener, 20_000) orelse return 30;
+        const cn = stack.tcpAccept(listener, 20_000) catch return 30;
         var line: [64]u8 = undefined;
         var have: usize = 0;
         while (have == 0 or line[have - 1] != '\n') {
@@ -2299,6 +2299,16 @@ pub fn networkTcp() u32 {
         stack.tcpClose(cn);
     }
     return 0;
+}
+
+/// The port of the host's echo server as the script gave it (text, for a
+/// program's argument); null if it started none.
+pub fn tcpEchoPort(buf: *[16]u8) ?[:0]const u8 {
+    const text = std.mem.trim(u8, fw_cfg.readFile("opt/myos/tcp_echo_port", buf[0..15]) orelse return null, " \n");
+    if (text.len == 0 or text.len > 15) return null;
+    std.mem.copyForwards(u8, buf[0..text.len], text);
+    buf[text.len] = 0;
+    return buf[0..text.len :0];
 }
 
 /// Wait until the connections `networkTcp` closed are out of the table:
