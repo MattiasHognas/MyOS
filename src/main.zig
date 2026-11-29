@@ -329,6 +329,9 @@ fn otherCpusReport() void {
 }
 
 fn panicReport() noreturn {
+    // On a line of its own: another CPU may have been stopped in the
+    // middle of one.
+    serial.freshLine();
     print("PANIC: {s}\n", .{panic_msg});
     backtrace.print(.{ .return_address = panic_ret }, panic_rbp);
     otherCpusReport();

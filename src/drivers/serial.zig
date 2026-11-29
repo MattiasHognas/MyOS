@@ -31,6 +31,18 @@ fn putc(c: u8) void {
     if (c == '\n') putc('\r');
     while (inb(COM1 + 5) & 0x20 == 0) {}
     outb(COM1, c);
+    last = c;
+}
+
+/// The last character sent (whoever sent it: read and written without a
+/// lock, by `freshLine` when the other CPUs are stopped).
+var last: u8 = '\n';
+
+/// Start a new line unless the port is at the start of one: for a report
+/// that must not begin in the middle of what another CPU was printing
+/// when it was stopped (a panic's).
+pub fn freshLine() void {
+    if (last != '\n') putc('\n');
 }
 
 /// Configure COM1 for 115200 baud, 8 data bits, no parity, one stop bit, with
