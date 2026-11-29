@@ -404,6 +404,34 @@ pub fn schedulerRoundRobin() bool {
         kstack.inUse() == stacks and pmm.free_pages == pages; // with their stacks
 }
 
+/// A program with threads on every CPU runs while this thread asks for
+/// its totals over and over (what `getrusage` does): no reading may be
+/// absurd (more than the machine has had since boot on all its CPUs
+/// together), and the kernel must not stop for an overflow, whenever a
+/// thread's slice begins. Returns 0, or the number of the first failing
+/// check.
+pub fn runTimeWhileRunning() u32 {
+    const p = process.spawnPath("/test/threads", .{ .randomize = randomize_layout }) catch return 1;
+    process.retain(p);
+    defer process.release(p);
+    // With interrupts on, as a system call's thread has them: with them
+    // off this CPU would not answer the others' requests while it asks.
+    const irq = enableInterrupts();
+    defer restoreInterrupts(irq);
+    const most = kernel_root.kernel.stats.rdtsc() *| (percpu.count() + 1);
+    var asked: usize = 0;
+    // (Read anew each time round: another CPU sets it.)
+    while (@as(*volatile ?u64, &p.exit_code).* == null) : (asked += 1) {
+        const totals = process.schedTotals(p);
+        if (totals.run > most +| kernel_root.kernel.stats.rdtsc() *| (percpu.count() + 1)) return 2;
+        // Not in a tight loop: this thread would hold the lock of the
+        // process tree nearly all the time.
+        if (asked % 16 == 0) thread.yield();
+    }
+    if (waitUntilGone(p) != 0) return 3;
+    return if (asked == 0) 4 else 0;
+}
+
 /// A wake that arrives before `block` must make `block`
 /// Return immediately (otherwise this test hangs and times out).
 pub fn wakeBeforeBlock() bool {
@@ -1277,8 +1305,8 @@ pub fn gsBases() u32 {
         // Whose stack it is instead says which switch went wrong.
         const c = percpu.current();
         kernel_root.print("  CPU {d}: kernel_rsp 0x{x}, thread {d}'s stack ends 0x{x}; TSS rsp0 0x{x}; idle thread's stack ends 0x{x}\n", .{
-            c.id,                                         c.kernel_rsp,
-            t.id,                                         @intFromPtr(stack.ptr) + stack.len,
+            c.id,              c.kernel_rsp,
+            t.id,              @intFromPtr(stack.ptr) + stack.len,
             gdt.kernelStack(),
             if (c.idle_thread) |i| blk: {
                 const it: *thread.Thread = @ptrCast(@alignCast(i));

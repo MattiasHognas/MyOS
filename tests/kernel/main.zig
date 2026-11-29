@@ -1865,6 +1865,25 @@ fn schedulerRoundRobin() TestError!void {
     try check(helpers.schedulerRoundRobin());
 }
 
+/// The time a thread has had its CPU, counted while it runs on another
+/// CPU: a reading of the clock taken before that thread's slice began
+/// gives no time, not a wrapped one (which, added up, overflowed and
+/// stopped the kernel in `getrusage`); and the totals of a process whose
+/// threads are running are sums that make sense.
+fn runTimeAcrossCpus() TestError!void {
+    const stats = root.kernel.stats;
+    try check(stats.cyclesSince(1000, 400) == 600);
+    try check(stats.cyclesSince(400, 1000) == 0); // the slice began after the reading
+    try check(stats.cyclesSince(7, 7) == 0);
+    try check(stats.cyclesSince(0, std.math.maxInt(u64)) == 0);
+    try check(stats.runSoFar(5000, true, 400, 1000) == 5600);
+    try check(stats.runSoFar(5000, true, 1001, 1000) == 5000); // what stopped the kernel
+    try check(stats.runSoFar(5000, false, 400, 1000) == 5000); // not on a CPU
+    try check(stats.runSoFar(5000, true, 0, 1000) == 5000); // no slice yet
+    try check(stats.runSoFar(std.math.maxInt(u64), true, 1, 1000) == std.math.maxInt(u64));
+    try expectChecks("run time across CPUs", helpers.runTimeWhileRunning());
+}
+
 /// A wake that arrives before block is not lost.
 fn wakeBeforeBlock() TestError!void {
     try check(helpers.wakeBeforeBlock());
@@ -2442,6 +2461,7 @@ fn runCases() noreturn {
         // Alone: checks the exact interleaving of two threads.
         .{ .name = "scheduler round robin and reaping", .func = schedulerRoundRobin, .alone = true },
         .{ .name = "wake before block", .func = wakeBeforeBlock },
+        .{ .name = "a process's run time is asked for while its threads run on other CPUs", .func = runTimeAcrossCpus },
         // Alone: counts one CPU's CR3 loads while two threads take turns on it.
         .{ .name = "kernel thread keeps the loaded address space (no CR3 load)", .func = kernelThreadAddressSpace, .alone = true },
         // Alone: counts one CPU's switches and halts.
