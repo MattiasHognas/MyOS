@@ -2265,10 +2265,74 @@ fn arpCapture(_: *const netdev.Device, frame: []const u8) void {
     arp_reply.store(true, .release);
 }
 
+/// Give the stack the address QEMU's user networking has for it
+/// (10.0.2.15/24, the gateway 10.0.2.2), by hand: the kernel starts with
+/// none, and the cases that reach the host set it rather than count on
+/// an earlier case's DHCP.
+pub fn useQemuAddress() void {
+    const ip = kernel_root.kernel.net.packet.ip;
+    const stack = kernel_root.kernel.net.stack;
+    if (stack.address == ip(10, 0, 2, 15) and stack.gateway == ip(10, 0, 2, 2)) return;
+    stack.setAddress(ip(10, 0, 2, 15), ip(255, 255, 255, 0), ip(10, 0, 2, 2));
+}
+
+/// Loopback datagram from a new endpoint to another: whether it came.
+fn loopbackWorks() bool {
+    const stack = kernel_root.kernel.net.stack;
+    const a = stack.udpOpen() catch return false;
+    defer stack.udpClose(a);
+    const b = stack.udpOpen() catch return false;
+    defer stack.udpClose(b);
+    stack.udpBindSocket(b, 0, 0) catch return false;
+    stack.udpSendFrom(a, kernel_root.kernel.net.packet.ip(127, 0, 0, 1), stack.udpNames(b).port, "here") catch return false;
+    var buf: [8]u8 = undefined;
+    const d = (stack.udpRecv(b, &buf, false) catch return false) orelse return false;
+    return d.len == 4 and std.mem.eql(u8, buf[0..4], "here");
+}
+
+/// The stack starts with no address (no DHCP server has answered: the
+/// test kernel asks none at boot), and then nothing but loopback works;
+/// one set by hand works, and so does clearing it; with no gateway only
+/// the subnet is reached. Ends with no address. 0, or the first failing
+/// check.
+pub fn networkNoAddress() u32 {
+    const stack = kernel_root.kernel.net.stack;
+    const ip = kernel_root.kernel.net.packet.ip;
+    const host = ip(10, 0, 2, 2);
+    if (stack.address != 0 or stack.netmask != 0 or stack.gateway != 0 or stack.lease != null) return 1;
+    if (!loopbackWorks()) return 2;
+    const u = stack.udpOpen() catch return 3;
+    defer stack.udpClose(u);
+    if (stack.udpSendFrom(u, host, 9, "x")) |_| return 4 else |e| if (e != error.NoRoute and e != error.NoDevice) return 4;
+    if (stack.tcpOpen(host, 9, 0)) |cn| {
+        stack.tcpClose(cn);
+        return 5;
+    } else |e| if (e != error.NoRoute and e != error.NoDevice) return 5;
+    if (stack.ping(host, 0x4d59, 20, 500)) return 6;
+    // By hand.
+    stack.setAddress(ip(10, 0, 2, 15), ip(255, 255, 255, 0), host);
+    defer stack.clearAddress();
+    if (stack.address != ip(10, 0, 2, 15) or stack.netmask != ip(255, 255, 255, 0) or stack.gateway != host) return 10;
+    if (!loopbackWorks()) return 11;
+    const card = netdev.first() != null;
+    if (card and !stack.ping(host, 0x4d59, 21, 2000)) return 12;
+    // No gateway: the subnet only.
+    stack.setAddress(ip(10, 0, 2, 15), ip(255, 255, 255, 0), 0);
+    if (stack.udpSendFrom(u, ip(192, 0, 2, 1), 9, "x")) |_| return 13 else |e| if (e != error.NoRoute and e != error.NoDevice) return 13;
+    if (card and !stack.ping(host, 0x4d59, 22, 2000)) return 14;
+    // Cleared: none again, loopback still there.
+    stack.clearAddress();
+    if (stack.address != 0 or stack.gateway != 0) return 15;
+    if (stack.ping(host, 0x4d59, 23, 500)) return 16;
+    if (!loopbackWorks()) return 17;
+    return 0;
+}
+
 /// The stack: QEMU's gateway answers a ping (ARP first, then ICMP echo),
 /// and ARP knows it afterwards. 0 if there is no card.
 pub fn networkPing() u32 {
     _ = netdev.first() orelse return 0;
+    useQemuAddress();
     const stack = kernel_root.kernel.net.stack;
     const gw = kernel_root.kernel.net.packet.ip(10, 0, 2, 2);
     if (!stack.ping(gw, 0x4d59, 1, 2000)) return 1;
@@ -2291,6 +2355,7 @@ fn tcpPattern(i: usize) u8 {
 /// or no server on the host (the script did not start one); else 0, or
 /// the first failing check.
 pub fn networkTcp() u32 {
+    useQemuAddress();
     _ = netdev.first() orelse return 0;
     var port_text: [16]u8 = undefined;
     const text = fw_cfg.readFile("opt/myos/tcp_echo_port", &port_text) orelse return 0;
@@ -2530,6 +2595,7 @@ fn injectUdp(dev: *const netdev.Device, mac: [6]u8, eth_dst: [6]u8, src: u32, ds
 /// broadcast frame are not answered, and of twenty to us at once only
 /// the limit's burst is. 0, or the first failing check.
 pub fn networkUdpRefused() u32 {
+    useQemuAddress();
     const stack = kernel_root.kernel.net.stack;
     const ip = kernel_root.kernel.net.packet.ip;
     var buf: [16]u8 = undefined;
@@ -2631,6 +2697,7 @@ fn udpAwaitDatagram(u: *kernel_root.kernel.net.stack.Udp, buf: []u8) ?kernel_roo
 /// make the datagram, overlapping they make nothing. Nothing is left
 /// held. 0, or the first failing check.
 pub fn networkUdpLarge() u32 {
+    useQemuAddress();
     const stack = kernel_root.kernel.net.stack;
     const packet = kernel_root.kernel.net.packet;
     const ip = packet.ip;

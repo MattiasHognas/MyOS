@@ -196,10 +196,9 @@ fn netConfigure() void {
     const log_net = std.log.scoped(.net);
     const got = stack.configure(4000);
     var line: [112]u8 = undefined;
-    log_net.info("{s} ({s})", .{
-        stack.describe(&line),
-        if (got) "from DHCP" else "no DHCP server answered: the address set in the kernel",
-    });
+    if (got) {
+        log_net.info("{s} (from DHCP)", .{stack.describe(&line)});
+    } else log_net.info("no DHCP server answered: no address (the loopback one works)", .{});
     // Then the lease is kept: renewed at its half, from anyone at seven
     // eighths, asked for again when it runs out. The thread sleeps in
     // between (a minute at most, in case the clock was set meanwhile).

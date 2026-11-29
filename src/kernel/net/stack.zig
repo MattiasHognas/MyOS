@@ -1,15 +1,15 @@
 //! The network stack's kernel half: one device (`netdev.zig`), one IPv4
 //! address, and what comes in handled on the device's thread.
 //!
-//! The address is asked for with DHCP (`configure`); until a server has
-//! answered it is what is set here: 10.0.2.15/24 with the gateway
-//! 10.0.2.2, which is what QEMU's user networking gives. ARP requests
-//! for the address are answered and every ARP reply for it is kept
+//! The address is asked for with DHCP (`configure`, and the lease kept
+//! with `maintainLease`), or set by hand (`setAddress`); until then there
+//! is none (0), and only the loopback addresses work. ARP requests for
+//! the address are answered and every ARP reply for it is kept
 //! (`packet.ArpCache`); ICMP echo requests are answered; an IPv4
 //! datagram is sent to its next hop (on the subnet, or the gateway) once
 //! ARP has said where that is. UDP datagrams go to whoever has taken
-//! their port (`udpBind`): the DHCP client for now, sockets next.
-//! `ping` is the kernel's own use, and the tests'.
+//! their port (`udpBind`, the DHCP client's) or to sockets. `ping` is
+//! the kernel's own use, and the tests'.
 //!
 //! One lock (rank `net_stack`, after the card's receive queue's and before
 //! its transmit queue's) covers the cache, the waiters and the one
@@ -31,9 +31,11 @@ const cpu = @import("../../arch/x86_64/cpu.zig");
 
 pub const Ip = packet.Ip;
 
-pub var address: Ip = packet.ip(10, 0, 2, 15);
-pub var netmask: Ip = packet.ip(255, 255, 255, 0);
-pub var gateway: Ip = packet.ip(10, 0, 2, 2);
+/// The machine's address on the card's network, its netmask and the
+/// gateway: none (0) until DHCP or `setAddress` gives them.
+pub var address: Ip = 0;
+pub var netmask: Ip = 0;
+pub var gateway: Ip = 0;
 /// The name server DHCP named (0: none); for `/etc/resolv.conf`.
 pub var dns: Ip = 0;
 /// Seconds the address is ours, as DHCP said (0: not from DHCP).
@@ -226,6 +228,15 @@ fn drop() void {
 
 fn sameSubnet(a: Ip) bool {
     return a & netmask == address & netmask;
+}
+
+/// Where a datagram to `dst` goes first: `dst` itself on the subnet,
+/// else the gateway. Null when there is no way: no address, or no
+/// gateway for what is not on the subnet (Linux's `ENETUNREACH`).
+fn nextHop(dst: Ip) ?Ip {
+    if (address == 0) return null;
+    if (sameSubnet(dst)) return dst;
+    return if (gateway != 0) gateway else null;
 }
 
 /// Everyone on this network: the limited broadcast, or the subnet's.
@@ -558,7 +569,7 @@ fn udpSendLocked(dst: Ip, src_port: u16, dst_port: u16, data: []const u8) UdpErr
     const mac = if (isBroadcast(dst))
         packet.BROADCAST
     else
-        resolveLocked(dev, if (sameSubnet(dst)) dst else gateway, 1000) orelse return error.NoRoute;
+        resolveLocked(dev, nextHop(dst) orelse return error.NoRoute, 1000) orelse return error.NoRoute;
     if (packet.UDP_HEADER + data.len <= packet.FRAGMENT_ROOM) {
         const len = packet.writeUdp(out[udp_at..], address, dst, src_port, dst_port, data);
         return ipSend(mac, address, dst, packet.PROTO_UDP, len);
@@ -645,6 +656,26 @@ fn takeLease(r: dhcp.Reply, now_ms: u64) void {
     lease_seconds = r.lease;
     lease = dhcp.Lease.fromReply(r, now_ms);
     lease_retry_ms = 0;
+}
+
+/// Set the address by hand: `addr` with `mask`, and `gw` as the gateway
+/// (0: none, only the subnet is reached). What DHCP gave is forgotten,
+/// its lease with it (nothing renews it any more). From the kernel; the
+/// calls a program sets it with are 12.3's.
+pub fn setAddress(addr: Ip, mask: Ip, gw: Ip) void {
+    const held = lock.acquire();
+    defer unlock(held);
+    dropAddressLocked();
+    address = addr;
+    netmask = mask;
+    gateway = gw;
+}
+
+/// No address: only the loopback addresses work.
+pub fn clearAddress() void {
+    const held = lock.acquire();
+    defer unlock(held);
+    dropAddressLocked();
 }
 
 /// No address any more (a lease run out or refused, one given back).
@@ -883,7 +914,7 @@ pub fn ping(dst: Ip, id: u16, seq: u16, ms: u64) bool {
     const held = lock.acquire();
     defer unlock(held);
     const dev = device orelse return false;
-    const next = if (sameSubnet(dst)) dst else gateway;
+    const next = nextHop(dst) orelse return false;
     const mac = resolveLocked(dev, next, ms) orelse return false;
     echo_wanted = .{ .from = dst, .id = id, .seq = seq };
     echo_seen = false;
@@ -1245,8 +1276,7 @@ pub fn tcpOpen(dst: Ip, port: u16, local_port: u16) TcpError!*Conn {
     var mac: ?packet.Mac = null;
     if (!isLocal(dst)) {
         const dev = device orelse return error.NoDevice;
-        if (address == 0) return error.NoRoute;
-        mac = resolveLocked(dev, if (sameSubnet(dst)) dst else gateway, 3000) orelse return error.NoRoute;
+        mac = resolveLocked(dev, nextHop(dst) orelse return error.NoRoute, 3000) orelse return error.NoRoute;
     }
     const remote: tcp.Endpoint = .{ .addr = dst, .port = port };
     var local: tcp.Endpoint = .{ .addr = if (isLoopback(dst)) packet.ip(127, 0, 0, 1) else address, .port = local_port };
