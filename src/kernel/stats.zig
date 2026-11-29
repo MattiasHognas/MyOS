@@ -53,6 +53,23 @@ pub const TIME_EVERY = 64;
 
 pub const SyscallTable = [SYSCALLS]SyscallStat;
 
+/// The cycles from `since` to `now`, two readings of the time-stamp
+/// counter: 0 if `since` is the later one. That happens when the two
+/// were read on different CPUs a moment apart, or `since` was written by
+/// another CPU after `now` was read; a plain difference would wrap to
+/// nearly 2^64 then, and overflow whatever it is added to.
+pub fn cyclesSince(now: u64, since: u64) u64 {
+    return now -| since;
+}
+
+/// What a thread has had of its CPU by `now`: `run_cycles`, counted up
+/// to its last switch, and, if it is on a CPU, the slice it is in, which
+/// began at `since` (0: none yet). Read without stopping the thread, so
+/// `since` may be later than `now`: no time then.
+pub fn runSoFar(run_cycles: u64, on_cpu: bool, since: u64, now: u64) u64 {
+    return run_cycles +| (if (on_cpu and since != 0) cyclesSince(now, since) else 0);
+}
+
 pub inline fn rdtsc() u64 {
     var lo: u32 = undefined;
     var hi: u32 = undefined;

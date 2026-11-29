@@ -955,8 +955,10 @@ fn switchToNext() bool {
         }
     }
     const now = stats.rdtsc();
-    if (prev.run_since != 0) prev.run_cycles += now -% prev.run_since;
-    if (next.ready_since != 0) next.wait_cycles += now -% next.ready_since;
+    // (A thread made ready by another CPU has that CPU's reading in
+    // `ready_since`, which may be a moment ahead of this one's.)
+    if (prev.run_since != 0) prev.run_cycles +|= stats.cyclesSince(now, prev.run_since);
+    if (next.ready_since != 0) next.wait_cycles +|= stats.cyclesSince(now, next.ready_since);
     next.ready_since = 0;
     next.run_since = now;
     next.slices += 1;
