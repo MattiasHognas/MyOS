@@ -1180,6 +1180,35 @@ fn syscallProbe(f: *arch_syscall.Frame) void {
     }
 }
 
+const SYS_LATE_FAULT = abi.Sys.PRIVATE_BASE + 0x110;
+var before_late_fault: ?arch_syscall.Handler = null;
+
+/// A call for `/test/vm`: have the kernel handle a write fault at the
+/// address in the first argument that says the page was there, whatever
+/// is there now. 0 if the access is to be tried again, 1 if it is a bad
+/// one. What a thread gets whose page another thread gave back between
+/// its fault and the kernel's look at it, which no program can arrange.
+fn lateFaultHook(f: *arch_syscall.Frame) void {
+    if (f.rax != SYS_LATE_FAULT) return before_late_fault.?(f);
+    const p = thread.current().process.?;
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    const user_memory = kernel_root.kernel.user_memory;
+    f.rax = if (user_memory.handleFault(p, f.rdi, .{ .write = true, .exec = false, .present = true })) |_| 0 else |_| 1;
+}
+
+/// Have `/test/vm`'s late-fault call answered (`lateFaultHook`), or not.
+pub fn setLateFaultCall(on: bool) void {
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    if (on and before_late_fault == null) {
+        before_late_fault = arch_syscall.setHandler(lateFaultHook);
+    } else if (!on) {
+        if (before_late_fault) |h| _ = arch_syscall.setHandler(h);
+        before_late_fault = null;
+    }
+}
+
 /// Timer handler installed by `installProbes`: check where the interrupt
 /// frame is and which address space is loaded, then run the real handler
 /// (which may switch threads).

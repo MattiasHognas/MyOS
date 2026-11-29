@@ -162,6 +162,30 @@ pub fn main() noreturn {
     expect(lib.brk(heap0 - 1) == heap0 + 100_000, 8); // below the start: refused, unchanged
     expect(lib.brk(heap0) == heap0, 9);
 
+    // --- A fault that says the page was there, for a page that has gone
+    // meanwhile (another thread gave it back between the fault and the
+    // kernel's look at it): not an error, the access is tried again. The
+    // test kernel has a call that hands the kernel such a fault
+    // (`helpers.lateFaultHook`); elsewhere there is no such call.
+    const LATE_FAULT = Sys.PRIVATE_BASE + 0x110;
+    const late = lib.mmap(0, 4 * PAGE, RW, 0);
+    expect(!lib.isError(late), 140);
+    bytes(late, 1)[0] = 7;
+    expect(lib.syscall(Sys.madvise, late, PAGE, abi.MADV.DONTNEED) == 0, 141);
+    const answer = lib.syscall(LATE_FAULT, late, 0, 0);
+    if (answer != lib.err(.NOSYS)) {
+        expect(answer == 0, 142); // to be tried again
+        expect(lib.syscall(LATE_FAULT, late + PAGE, 0, 0) == 0, 143); // never touched: the same
+        // Where the region does not allow the write it is still refused.
+        const ro = lib.mmap(0, PAGE, PROT.READ, 0);
+        expect(lib.syscall(LATE_FAULT, ro, 0, 0) == 1, 144);
+        expect(lib.syscall(LATE_FAULT, 0x7000_0000_0000, 0, 0) == 1, 145); // in no region
+        expect(lib.munmap(ro, PAGE) == 0, 146);
+    }
+    expect(bytes(late, 1)[0] == 0, 147); // and the page comes back, empty
+    bytes(late, 1)[0] = 9;
+    expect(lib.munmap(late, 4 * PAGE) == 0, 148);
+
     // --- A reservation far larger than memory costs nothing; committing
     // a piece of it gives memory, and only that piece.
     const big = lib.mmap(0, 4 * GIB, PROT.NONE, MAP.NORESERVE);

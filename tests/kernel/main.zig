@@ -1181,6 +1181,8 @@ fn linuxStartup() TestError!void {
 /// multi-gigabyte reservation committed piece by piece, a stack that
 /// grows; faults that kill only the program; and nothing left behind.
 fn userMemory() TestError!void {
+    helpers.setLateFaultCall(true); // a fault for a page that went meanwhile
+    defer helpers.setLateFaultCall(false);
     _ = helpers.runProgram("/test/vm"); // warm up: the heap may grow
     const memory = helpers.footprint();
     const code = helpers.runProgram("/test/vm") orelse return error.Failed;

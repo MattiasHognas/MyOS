@@ -147,7 +147,13 @@ pub fn handleFault(p: *Process, addr: u64, access: Access) FaultError!void {
         // Permissions are right and the page is there: another CPU gave
         // it between the fault and now, or this CPU's TLB still had the
         // entry from before the permissions were widened. Run it again.
-        const entry = vmm.leafEntry(p.root, page) orelse return error.BadAccess;
+        // No longer there: another thread gave it back (`MADV_DONTNEED`)
+        // between the fault and now. The region allows the access, so
+        // the instruction runs again and faults for a page that is not
+        // there, which it is then given. (Taken for a bad access, this
+        // killed a program whose thread wrote to a page copied on write
+        // while another gave the memory back.)
+        const entry = vmm.leafEntry(p.root, page) orelse return;
         // A write to a page shared copy-on-write since a `fork`: a page of
         // its own now (or the same one, if the others let go of it).
         if (access.write and entry & vmm.COW != 0) {
