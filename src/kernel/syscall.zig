@@ -9,6 +9,7 @@
 const std = @import("std");
 const kinotify = @import("inotify.zig");
 const ksocket = @import("socket.zig");
+const knetgrant = @import("netgrant.zig");
 const knet = @import("net/stack.zig");
 const reclock = @import("reclock.zig");
 const kfifo = @import("fifo.zig");
@@ -173,6 +174,27 @@ fn sysView(paths_ptr: u64, count: u64) u64 {
     }
     proc.setView(p, list[0..count]) catch |e| return switch (e) {
         error.Wider => err(.PERM),
+        error.OutOfMemory => err(.NOMEM),
+    };
+    return 0;
+}
+
+/// `myos_net(rules, count)` (MyOS's own): narrow what of the network the
+/// caller may use (`netgrant.zig`) to the `count` rules at `rules`; with
+/// none, to nothing. Its threads and the children it makes from then on
+/// may do that much; it can never do more again. Sockets it has stay as
+/// they are. `EPERM` for a rule that allows what it may not do now;
+/// `EINVAL` for more than 16 rules or one that is none; `EFAULT`, `ENOMEM`.
+fn sysNet(rules_ptr: u64, count: u64) u64 {
+    const p = thread.current().process orelse return err(.NOSYS);
+    if (count > knetgrant.MAX_RULES) return err(.INVAL);
+    var rules: [knetgrant.MAX_RULES]knetgrant.Rule = undefined;
+    for (rules[0..count], 0..) |*r, i| {
+        r.* = fromUser(knetgrant.Rule, rules_ptr + i * @sizeOf(knetgrant.Rule)) orelse return err(.FAULT);
+    }
+    proc.setNetGrant(p, rules[0..count]) catch |e| return switch (e) {
+        error.Wider => err(.PERM),
+        error.Invalid => err(.INVAL),
         error.OutOfMemory => err(.NOMEM),
     };
     return 0;
@@ -3145,6 +3167,8 @@ fn sysBind(fd: u64, addr: u64, len: u64) u64 {
         .name => |n| n,
         .err => |e| return e,
     };
+    // Only what the process's network grant allows (`EACCES`).
+    if (!proc.netAllows(knetgrant.BIND, name.addr, name.port)) return err(.ACCES);
     return if (ksocket.bind(of.socket, name.addr, name.port)) |e| err(e) else 0;
 }
 
@@ -3155,6 +3179,11 @@ fn sysListen(fd: u64, backlog: u64) u64 {
         .err => |e| return e,
     };
     defer putFile(of);
+    // A socket that was bound is a capability (its `bind` was checked, or
+    // it was handed over bound); one that was not gets its address here.
+    if (!of.socket.bound) {
+        if (!proc.netAllows(knetgrant.BIND, 0, 0)) return err(.ACCES);
+    }
     return if (ksocket.listen(of.socket)) |e| err(e) else 0;
 }
 
@@ -3191,6 +3220,8 @@ fn sysConnect(fd: u64, addr: u64, len: u64) u64 {
         .name => |n| n,
         .err => |e| return e,
     };
+    // (No address is this machine: the loopback one, as `connect` takes it.)
+    if (!proc.netAllows(knetgrant.CONNECT, if (name.addr == 0) 0x7F00_0001 else name.addr, name.port)) return err(.ACCES);
     return if (ksocket.connect(of.socket, name.addr, name.port, nonblocking(of))) |e| err(e) else 0;
 }
 
@@ -3289,6 +3320,9 @@ fn sysSendTo(fd: u64, ptr: u64, count: u64, flags: u64, addr: u64, addr_len: u64
             .name => |n| n,
             .err => |e| return e,
         };
+        if (to) |t| {
+            if (!proc.netAllows(knetgrant.CONNECT, if (t.addr == 0) 0x7F00_0001 else t.addr, t.port)) return err(.ACCES);
+        }
         return datagramSend(of, ptr, count, to);
     }
     return socketSend(of, ptr, count, flags);
@@ -4604,6 +4638,7 @@ fn dispatchCall(f: *arch.Frame) void {
         Sys.execveat => if (f.r8 != 0) err(.INVAL) else sysExecve(f, f.rdi, f.rsi, f.rdx, f.r10),
         Sys.getppid => if (thread.current().process) |me| proc.parentPid(me) else err(.NOSYS),
         Sys.myos_rights => sysRights(f.rdi, f.rsi),
+        Sys.myos_net => sysNet(f.rdi, f.rsi),
         Sys.myos_view => sysView(f.rdi, f.rsi),
         Sys.clone3 => sysClone3(f),
         Sys.sched_setaffinity => sysSchedSetAffinity(f.rdi, f.rsi, f.rdx),

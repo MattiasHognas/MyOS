@@ -320,6 +320,10 @@ pub const Sys = struct {
     /// `myos_rights(fd, mask)`: keep only the rights of `mask` on the
     /// descriptor `fd` (`process.Rights`), and return those it has.
     pub const myos_rights = 1025;
+    /// `myos_net(rules, count)`: narrow what of the network the caller
+    /// may use to the `count` rules (`NetRule`) at `rules`; none: no
+    /// network (`netgrant.zig`).
+    pub const myos_net = 1026;
     /// `faccessat(dirfd, path, mode)` and `faccessat2(..., flags)`.
     pub const faccessat = 269;
     pub const faccessat2 = 439;
@@ -1197,4 +1201,19 @@ pub const SockaddrIn = extern struct {
     port: [2]u8 = .{ 0, 0 },
     addr: [4]u8 = .{ 0, 0, 0, 0 },
     zero: [8]u8 = @splat(0),
+};
+
+/// A rule of `myos_net` (`netgrant.zig`): actions (`CONNECT` and `BIND`
+/// bits), an IPv4 address and how many of its first bits count (0: any
+/// address), and a range of ports.
+pub const NetRule = extern struct {
+    pub const CONNECT = 1;
+    pub const BIND = 2;
+
+    actions: u32,
+    addr: [4]u8,
+    prefix: u8,
+    _pad: [3]u8 = .{ 0, 0, 0 },
+    port_min: u16,
+    port_max: u16,
 };

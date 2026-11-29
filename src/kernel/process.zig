@@ -95,6 +95,7 @@ const thread = @import("thread.zig");
 const open_file = @import("open_file.zig");
 const vfs = @import("vfs.zig");
 const kview = @import("view.zig");
+const netgrant = @import("netgrant.zig");
 const random = @import("random.zig");
 const startup_stack = @import("startup_stack.zig");
 const user_memory = @import("user_memory.zig");
@@ -323,6 +324,9 @@ pub const Process = struct {
     /// What of the filesystem it can name (`view.zig`); null: everything.
     /// A child has its parent's; it only narrows (`setView`).
     view: ?*kview.View = null,
+    /// What of the network it may use (`netgrant.zig`); null: all of it.
+    /// Inherited, kept by `execve`, only narrowed (`setNetGrant`).
+    net: ?*netgrant.Grant = null,
     /// Its users and groups (`Cred`), under `files_lock`.
     cred: Cred = .{},
     /// Its regions of memory, `brk` heap and the lock for them and its
@@ -1638,6 +1642,10 @@ noinline fn initChild(child: *Process, parent: *Process, root: u64, name: []cons
             if (parent.view) |v| kview.retain(v);
             break :blk parent.view;
         },
+        .net = blk: {
+            if (parent.net) |g| _ = g.refs.fetchAdd(1, .monotonic);
+            break :blk parent.net;
+        },
         .pages = pages,
         .parent = parent,
         .parent_pid = .init(parent.pid),
@@ -1810,6 +1818,7 @@ pub fn release(p: *Process) void {
     // Nobody else has a reference, so nobody else can reach it.
     signal.dropProcessQueue(p);
     if (p.view) |v| kview.release(v);
+    if (p.net) |g| releaseNetGrant(g);
     if (p.signal_actions != &none_set) heap.allocator.destroy(p.signal_actions);
     heap.allocator.free(p.cmdline);
     heap.allocator.free(p.name);
@@ -1953,6 +1962,37 @@ pub fn setView(p: *Process, paths: []const []const u8) kview.Error!void {
     // at it now is safe; the process's own reference is the new one's.
     @atomicStore(?*kview.View, &p.view, new, .release);
     if (old) |o| kview.release(o);
+}
+
+/// Narrow `p`'s network grant to `rules`: `error.Wider` if that would
+/// allow anything it may not do now, `error.Invalid` for what is no rule.
+pub fn setNetGrant(p: *Process, rules: []const netgrant.Rule) (netgrant.Error || error{OutOfMemory})!void {
+    const new = try heap.allocator.create(netgrant.Grant);
+    errdefer heap.allocator.destroy(new);
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    const old = p.net;
+    new.* = try netgrant.narrow(old, rules);
+    // The old one stays, kept by the new (as a view's): a thread looking
+    // at it now is safe; the process's own reference is the new one's.
+    new.parent = old;
+    @atomicStore(?*netgrant.Grant, &p.net, new, .release);
+}
+
+fn releaseNetGrant(g: *netgrant.Grant) void {
+    var at: ?*netgrant.Grant = g;
+    while (at) |one| {
+        if (one.refs.fetchSub(1, .acq_rel) != 1) return;
+        at = one.parent;
+        heap.allocator.destroy(one);
+    }
+}
+
+/// Whether the calling process may do `action` (`netgrant.CONNECT` or
+/// `BIND`) to `addr`:`port`. A kernel thread may.
+pub fn netAllows(action: u32, addr: u32, port: u16) bool {
+    const p = thread.current().process orelse return true;
+    return netgrant.allows(@atomicLoad(?*netgrant.Grant, &p.net, .acquire), action, addr, port);
 }
 
 /// Load the executable at `path` from the VFS and start it as a new process.

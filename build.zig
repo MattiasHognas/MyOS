@@ -153,7 +153,7 @@ pub fn build(b: *std.Build) void {
         "clock",      "jobs",        "errors",     "sigqueue",       "flock",
         "hugepages",  "rseq",        "memfd",      "fifo",           "inotify",
         "robust",     "view",        "rights",     "ids",        "sockets",
-        "hello",
+        "hello",      "netgrant",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);
@@ -348,6 +348,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "calendar", "src/kernel/calendar.zig" },
         .{ "cpuinfo", "src/kernel/cpuinfo.zig" },
         .{ "net_packet", "src/kernel/net/packet.zig" },
+        .{ "netgrant", "src/kernel/netgrant.zig" },
     }) |m| {
         tests.root_module.addImport(m[0], b.createModule(.{
             .root_source_file = b.path(m[1]),

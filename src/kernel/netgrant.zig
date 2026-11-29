@@ -1,0 +1,112 @@
+//! The network as a grant: what of the network a process may use.
+//!
+//! A grant is a short list of rules, each allowing an action (connecting
+//! or sending to an address, or binding and listening on one) for a range
+//! of addresses and ports. A process with no grant (`null`) may use all of
+//! the network. A child gets its parent's grant, `execve` keeps it, and a
+//! process can only narrow its own: never reach more than it could
+//! (`docs/design-beyond-linux.md`, decision 1). What is not allowed fails
+//! with `EACCES`; nothing is killed.
+//!
+//! A socket is a capability, like any descriptor: one that is connected,
+//! bound or listening goes on working when the grant is narrowed, and can
+//! be handed to a process whose grant would not let it make one.
+//!
+//! Only the logic is here, with no kernel dependencies (tested on the
+//! host, `tests/host/netgrant_test.zig`); `process.zig` keeps a process's
+//! grant, and the socket calls ask it (`syscall.zig`).
+
+const std = @import("std");
+
+pub const MAX_RULES = 16;
+
+/// Actions a rule allows (bits of `Rule.actions`).
+pub const CONNECT: u32 = 1; // `connect`, and `sendto` with an address
+pub const BIND: u32 = 2; // `bind` and `listen`
+
+/// One rule, as `myos_net` takes it: the actions, the addresses (those
+/// whose first `prefix` bits are `addr`'s; 0: any), and the ports.
+pub const Rule = extern struct {
+    actions: u32,
+    addr: [4]u8,
+    prefix: u8,
+    _pad: [3]u8 = .{ 0, 0, 0 },
+    port_min: u16,
+    port_max: u16,
+
+    fn net(r: Rule) u32 {
+        return std.mem.readInt(u32, &r.addr, .big) & mask(r.prefix);
+    }
+};
+
+fn mask(prefix: u8) u32 {
+    return if (prefix == 0) 0 else ~@as(u32, 0) << @intCast(32 - @as(u32, prefix));
+}
+
+pub const Grant = struct {
+    refs: std.atomic.Value(u32) = .init(1),
+    count: usize = 0,
+    rules: [MAX_RULES]Rule = undefined,
+    /// The grant it narrowed, kept while this one is: a thread still
+    /// looking at the old one in the middle of a call is safe without a
+    /// lock (as `view.zig`).
+    parent: ?*Grant = null,
+};
+
+/// Whether `r` is a rule at all: known actions, a prefix of at most 32
+/// bits, ports in order, nothing in the padding.
+pub fn valid(r: Rule) bool {
+    if (r.actions == 0 or r.actions & ~(CONNECT | BIND) != 0) return false;
+    if (r.prefix > 32 or r.port_min > r.port_max) return false;
+    return r._pad[0] == 0 and r._pad[1] == 0 and r._pad[2] == 0;
+}
+
+/// Whether a process with grant `g` may do `action` (one of the bits) to
+/// `addr`:`port`.
+pub fn allows(g: ?*const Grant, action: u32, addr: u32, port: u16) bool {
+    const grant = g orelse return true;
+    for (grant.rules[0..grant.count]) |r| {
+        if (r.actions & action == 0) continue;
+        if (addr & mask(r.prefix) != r.net()) continue;
+        if (port < r.port_min or port > r.port_max) continue;
+        return true;
+    }
+    return false;
+}
+
+/// Whether everything `wanted` allows is allowed by `g` already: each of
+/// its actions, for all its addresses and ports, by one rule of `g`.
+fn covered(g: ?*const Grant, wanted: Rule) bool {
+    const grant = g orelse return true;
+    var action: u32 = 1;
+    while (action <= BIND) : (action <<= 1) {
+        if (wanted.actions & action == 0) continue;
+        const found = for (grant.rules[0..grant.count]) |r| {
+            if (r.actions & action == 0) continue;
+            // `r`'s addresses hold `wanted`'s: no longer a prefix, the same net.
+            if (r.prefix > wanted.prefix or wanted.net() & mask(r.prefix) != r.net()) continue;
+            if (wanted.port_min < r.port_min or wanted.port_max > r.port_max) continue;
+            break true;
+        } else false;
+        if (!found) return false;
+    }
+    return true;
+}
+
+pub const Error = error{ Invalid, Wider };
+
+/// The grant of `rules`, made from `old` (the process's now; null:
+/// everything): `error.Wider` if any rule allows what `old` does not,
+/// `error.Invalid` for a rule that is none or too many. No rules: no
+/// network at all.
+pub fn narrow(old: ?*const Grant, rules: []const Rule) Error!Grant {
+    if (rules.len > MAX_RULES) return error.Invalid;
+    var g: Grant = .{};
+    for (rules) |r| {
+        if (!valid(r)) return error.Invalid;
+        if (!covered(old, r)) return error.Wider;
+        g.rules[g.count] = r;
+        g.count += 1;
+    }
+    return g;
+}

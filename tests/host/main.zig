@@ -30,4 +30,5 @@ test {
     std.testing.refAllDecls(@import("meltdown_rule_test.zig"));
     std.testing.refAllDecls(@import("net_test.zig"));
     std.testing.refAllDecls(@import("tcp_test.zig"));
+    std.testing.refAllDecls(@import("netgrant_test.zig"));
 }

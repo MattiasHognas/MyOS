@@ -357,6 +357,21 @@ fn aspNetServer() TestError!void {
     try check(helpers.networkTcpSettled());
 }
 
+/// The network as a grant: a process narrows what of the network it may
+/// use, and what is outside is refused, for it and its children.
+fn networkGrant() TestError!void {
+    root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    defer root.kernel.net.stack.tcp_config = .{};
+    _ = helpers.runProgram("/test/netgrant"); // warm up: the heap may grow
+    try check(helpers.networkTcpSettled());
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/netgrant") orelse return error.Failed;
+    if (code != 0) report("/test/netgrant failed check", code);
+    try check(code == 0);
+    try check(helpers.networkTcpSettled());
+    try expectFootprint(memory); // the grants went with their processes
+}
+
 /// The address from a DHCP server.
 fn networkDhcp() TestError!void {
     try expectChecks("network DHCP", helpers.networkDhcp());
@@ -2415,6 +2430,7 @@ fn runCases() noreturn {
         .{ .name = "DHCP: address, netmask, gateway and name server from QEMU's server (UDP, broadcast)", .func = networkDhcp },
         .{ .name = "TCP with the host: 300 KiB out and back, a refusal, a connection from the host answered", .func = networkTcp },
         .{ .name = "sockets: listen, accept, connect, data, poll and epoll, refusals, over loopback and to the host (ring 3)", .func = socketsProgram },
+        .{ .name = "the network as a grant: only what was allowed, for a process and its children; never widened (ring 3)", .func = networkGrant },
         .{ .name = "a web server in Go (net/http) answers the host through a forwarded port", .func = goHttpServer },
         .{ .name = "an ASP.NET Core API on Kestrel answers the host through a forwarded port", .func = aspNetServer },
         .{ .name = "flock waiters are woken by their own file's locks only", .func = flockWakesOwnWaiters },
