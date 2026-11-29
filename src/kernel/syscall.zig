@@ -913,9 +913,15 @@ fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
     if (lacks(fd, "ioctl")) return err(.NOTTY); // as for what is no terminal: programs go on without
     const of = getFile(fd) orelse return err(.BADF);
     const kind = of.kind;
+    // A socket has one: how much there is to read (glibc's resolver asks
+    // before it reads an answer).
+    const pending: usize = if (kind == .socket and request == abi.TIOC.FIONREAD) ksocket.pending(of.socket) else 0;
     putFile(of);
-    // Only the terminal has requests; for everything else this is how a
-    // C library finds out that its output is not a terminal.
+    if (kind == .socket and request == abi.TIOC.FIONREAD) {
+        return if (toUser(arg, @as(i32, @intCast(@min(pending, std.math.maxInt(i32)))))) 0 else err(.FAULT);
+    }
+    // Otherwise only the terminal has requests; for everything else this
+    // is how a C library finds out that its output is not a terminal.
     if (kind != .console) return err(.NOTTY);
     switch (request) {
         abi.TIOC.TCGETS => return if (toUser(arg, tty.getAttributes())) 0 else err(.FAULT),
@@ -3541,6 +3547,11 @@ fn sysSendTo(fd: u64, ptr: u64, count: u64, flags: u64, addr: u64, addr_len: u64
         .err => |e| return e,
     };
     defer putFile(of);
+    return sendOn(of, ptr, count, flags, addr, addr_len);
+}
+
+/// `sendto` on the socket `of`.
+fn sendOn(of: *OpenFile, ptr: u64, count: u64, flags: u64, addr: u64, addr_len: u64) u64 {
     if (of.socket.unix) |u| {
         // (Every datagram here, also one to the peer: an empty one is a
         // datagram too, which the stream's way would not send.)
@@ -3568,6 +3579,11 @@ fn sysRecvFrom(fd: u64, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr: u6
         .err => |e| return e,
     };
     defer putFile(of);
+    return recvOn(of, ptr, count, flags, addr, len_ptr);
+}
+
+/// `recvfrom` on the socket `of`.
+fn recvOn(of: *OpenFile, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr: u64) u64 {
     if (of.socket.unix) |u| {
         if (u.kind == .dgram and addr != 0) return unixRecvFrom(of, u, ptr, count, flags, addr, len_ptr);
         return socketRecv(of, ptr, count, flags);
@@ -3587,6 +3603,222 @@ fn sysRecvFrom(fd: u64, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr: u6
         }
     }
     return n;
+}
+
+/// Whether `of` is a socket of datagrams (of the network or of the Unix
+/// domain): a message is one datagram, whole.
+fn sendsDatagrams(of: *OpenFile) bool {
+    if (of.socket.unix) |u| return u.kind == .dgram;
+    return ksocket.isDatagram(of.socket);
+}
+
+/// The most bytes a message in several pieces is gathered into: the
+/// longest datagram there can be, and enough of a stream for one call.
+const MESSAGE_MAX = 64 * 1024;
+
+/// `sendmsg` on the socket `of`: the message `msg` describes, from its
+/// pieces of memory in order, to the address it names (a datagram
+/// socket) or the peer. Control messages are not taken yet (`EINVAL`):
+/// passing descriptors along is an open task.
+fn sendMsgOn(of: *OpenFile, msg: abi.MsgHdr, flags: u64) u64 {
+    if (msg.control != 0 and msg.control_len != 0) return err(.INVAL);
+    if (msg.iov_len > abi.IOV_MAX) return err(.MSGSIZE);
+    // One piece, as nearly always: `sendto`.
+    if (msg.iov_len <= 1) {
+        const v: abi.IoVec = if (msg.iov_len == 0) .{ .base = 0, .len = 0 } else readIoVec(msg.iov, 0) orelse return err(.FAULT);
+        return sendOn(of, v.base, v.len, flags, msg.name, msg.name_len);
+    }
+    const pieces: usize = @intCast(msg.iov_len);
+    if (!sendsDatagrams(of)) {
+        // A stream: piece after piece, as `writev`.
+        var done: u64 = 0;
+        for (0..pieces) |i| {
+            const v = readIoVec(msg.iov, i) orelse return if (done == 0) err(.FAULT) else done;
+            if (v.len == 0) continue;
+            const n = socketSend(of, v.base, v.len, flags);
+            if (n > abi.MAX_RW_COUNT) return if (done == 0) n else done; // an error
+            done += n;
+            if (n < v.len) break;
+        }
+        return done;
+    }
+    // A datagram: its pieces gathered, and sent as one.
+    var total: u64 = 0;
+    for (0..pieces) |i| {
+        const v = readIoVec(msg.iov, i) orelse return err(.FAULT);
+        total = std.math.add(u64, total, v.len) catch return err(.MSGSIZE);
+        if (total > MESSAGE_MAX) return err(.MSGSIZE);
+    }
+    const data = heap.allocator.alloc(u8, @intCast(@max(total, 1))) catch return err(.NOMEM);
+    defer heap.allocator.free(data);
+    var at: usize = 0;
+    for (0..pieces) |i| {
+        const v = readIoVec(msg.iov, i) orelse return err(.FAULT);
+        // (The pieces may have changed since they were added up.)
+        if (v.len > total - at) return err(.FAULT);
+        uaccess.copyFromUser(data[at..][0..@intCast(v.len)], v.base) catch return err(.FAULT);
+        at += @intCast(v.len);
+    }
+    const whole = data[0..at];
+    if (of.socket.unix) |u| {
+        if (whole.len > kunix.DGRAM_MAX) return err(.MSGSIZE);
+        const target: ?kunix.Target = if (msg.name == 0) null else switch (unixTarget(msg.name, msg.name_len)) {
+            .target => |t| t,
+            .err => |e| return e,
+        };
+        const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
+        return kunix.sendTo(u, target, whole, nonblock) catch |e| return err(ksocket.unixError(e));
+    }
+    if (whole.len > knet.UDP_MAX) return err(.MSGSIZE);
+    const to: ?ksocket.Name = if (msg.name == 0) null else switch (sockaddrFromUser(msg.name, msg.name_len)) {
+        .name => |n| n,
+        .err => |e| return e,
+    };
+    if (to) |t| {
+        if (!proc.netAllows(knetgrant.CONNECT, if (t.addr == 0) 0x7F00_0001 else t.addr, t.port)) return err(.ACCES);
+    }
+    return switch (ksocket.sendTo(of.socket, whole, to)) {
+        .n => |n| n,
+        .err => |e| err(e),
+    };
+}
+
+/// `recvmsg` on the socket `of`: a message into the pieces of memory the
+/// header at `msg_ptr` (read into `msg`) names, in order, and its
+/// sender's address if asked for. The header gets back the address's
+/// length, no control messages (none are made yet) and no flags.
+fn recvMsgOn(of: *OpenFile, msg_ptr: u64, msg: abi.MsgHdr, flags: u64) u64 {
+    if (msg.iov_len > abi.IOV_MAX) return err(.MSGSIZE);
+    const name_len_ptr = msg_ptr + @offsetOf(abi.MsgHdr, "name_len");
+    var n: u64 = 0;
+    if (msg.iov_len <= 1) {
+        // One piece, as nearly always: `recvfrom`.
+        const v: abi.IoVec = if (msg.iov_len == 0) .{ .base = 0, .len = 0 } else readIoVec(msg.iov, 0) orelse return err(.FAULT);
+        n = recvOn(of, v.base, v.len, flags, msg.name, name_len_ptr);
+        if (n > abi.MAX_RW_COUNT) return n; // an error
+    } else {
+        // Several: read once into one piece of the kernel's, and dealt
+        // out. (A stream gives what fits it now, as any read may.)
+        const pieces: usize = @intCast(msg.iov_len);
+        var room: u64 = 0;
+        for (0..pieces) |i| {
+            const v = readIoVec(msg.iov, i) orelse return err(.FAULT);
+            if (!user_range.valid(v.base, v.len)) return err(.FAULT);
+            room = @min(MESSAGE_MAX, room +| v.len);
+        }
+        const data = heap.allocator.alloc(u8, @intCast(@max(room, 1))) catch return err(.NOMEM);
+        defer heap.allocator.free(data);
+        const into = data[0..@intCast(room)];
+        const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
+        const peek = flags & abi.MSG.PEEK != 0;
+        var got: usize = 0;
+        if (of.socket.unix) |u| {
+            if (u.kind == .dgram) {
+                var from: kunix.Name = .{};
+                got = kunix.recvFrom(u, into, &from, nonblock, peek) catch |e| return err(ksocket.unixError(e));
+                if (!unixNameToUser(from, msg.name, name_len_ptr)) return err(.FAULT);
+            } else {
+                got = kunix.recv(u, into, nonblock, peek) catch |e| return err(ksocket.unixError(e));
+                if (msg.name != 0 and !toUser(name_len_ptr, @as(u32, 0))) return err(.FAULT);
+            }
+        } else if (ksocket.isDatagram(of.socket)) {
+            var from: ksocket.Name = .{ .addr = 0, .port = 0 };
+            switch (ksocket.recvFrom(of.socket, into[0..@min(into.len, knet.UDP_MAX)], nonblock, peek, &from)) {
+                .n => |k| got = k,
+                .err => |e| return err(e),
+            }
+            if (!sockaddrToUser(from, msg.name, name_len_ptr)) return err(.FAULT);
+        } else {
+            switch (ksocket.recv(of.socket, into, nonblock, peek)) {
+                .n => |k| got = k,
+                .err => |e| return err(e),
+            }
+            if (msg.name != 0 and !toUser(name_len_ptr, @as(u32, 0))) return err(.FAULT);
+        }
+        var at: usize = 0;
+        for (0..pieces) |i| {
+            if (at == got) break;
+            const v = readIoVec(msg.iov, i) orelse return err(.FAULT);
+            const part: usize = @intCast(@min(v.len, got - at));
+            uaccess.copyToUser(v.base, data[at..][0..part]) catch return err(.FAULT);
+            at += part;
+        }
+        n = got;
+    }
+    if (!toUser(msg_ptr + @offsetOf(abi.MsgHdr, "control_len"), @as(u64, 0))) return err(.FAULT);
+    if (!toUser(msg_ptr + @offsetOf(abi.MsgHdr, "flags"), @as(i32, 0))) return err(.FAULT);
+    return n;
+}
+
+/// `sendmsg(fd, msg, flags)`. See `sendMsgOn`.
+fn sysSendMsg(fd: u64, msg_ptr: u64, flags: u64) u64 {
+    if (lacks(fd, "write")) return err(.BADF);
+    const of = switch (socketFile(fd)) {
+        .of => |o| o,
+        .err => |e| return e,
+    };
+    defer putFile(of);
+    const msg = fromUser(abi.MsgHdr, msg_ptr) orelse return err(.FAULT);
+    return sendMsgOn(of, msg, flags);
+}
+
+/// `recvmsg(fd, msg, flags)`. See `recvMsgOn`.
+fn sysRecvMsg(fd: u64, msg_ptr: u64, flags: u64) u64 {
+    if (lacks(fd, "read")) return err(.BADF);
+    const of = switch (socketFile(fd)) {
+        .of => |o| o,
+        .err => |e| return e,
+    };
+    defer putFile(of);
+    const msg = fromUser(abi.MsgHdr, msg_ptr) orelse return err(.FAULT);
+    return recvMsgOn(of, msg_ptr, msg, flags);
+}
+
+/// `sendmmsg(fd, vec, count, flags)`: several messages in one call (the
+/// two questions of a name lookup, by glibc). Each gets its length;
+/// returns how many went, or the first one's error.
+fn sysSendMMsg(fd: u64, vec: u64, count: u64, flags: u64) u64 {
+    if (lacks(fd, "write")) return err(.BADF);
+    const of = switch (socketFile(fd)) {
+        .of => |o| o,
+        .err => |e| return e,
+    };
+    defer putFile(of);
+    var sent: u64 = 0;
+    while (sent < @min(count, abi.IOV_MAX)) : (sent += 1) {
+        const at = std.math.add(u64, vec, sent * @sizeOf(abi.MMsgHdr)) catch return if (sent == 0) err(.FAULT) else sent;
+        const one = fromUser(abi.MMsgHdr, at) orelse return if (sent == 0) err(.FAULT) else sent;
+        const n = sendMsgOn(of, one.hdr, flags);
+        if (n > abi.MAX_RW_COUNT) return if (sent == 0) n else sent;
+        if (!toUser(at + @offsetOf(abi.MMsgHdr, "len"), @as(u32, @intCast(n)))) return if (sent == 0) err(.FAULT) else sent;
+    }
+    return sent;
+}
+
+/// `recvmmsg(fd, vec, count, flags, timeout)`: several messages in one
+/// call; with `MSG_WAITFORONE` it waits for the first only. Each gets its
+/// length; returns how many came, or the first one's error. The timeout
+/// is not kept yet: only none is taken (`EINVAL` otherwise), so that a
+/// program that relies on one does not wait for ever unawares.
+fn sysRecvMMsg(fd: u64, vec: u64, count: u64, flags: u64, timeout: u64) u64 {
+    if (lacks(fd, "read")) return err(.BADF);
+    if (timeout != 0) return err(.INVAL);
+    const of = switch (socketFile(fd)) {
+        .of => |o| o,
+        .err => |e| return e,
+    };
+    defer putFile(of);
+    const each = flags & ~@as(u64, abi.MSG.WAITFORONE);
+    var got: u64 = 0;
+    while (got < @min(count, abi.IOV_MAX)) : (got += 1) {
+        const at = std.math.add(u64, vec, got * @sizeOf(abi.MMsgHdr)) catch return if (got == 0) err(.FAULT) else got;
+        const one = fromUser(abi.MMsgHdr, at) orelse return if (got == 0) err(.FAULT) else got;
+        const waiting = got == 0 or flags & abi.MSG.WAITFORONE == 0;
+        const n = recvMsgOn(of, at, one.hdr, if (waiting) each else each | abi.MSG.DONTWAIT);
+        if (n > abi.MAX_RW_COUNT) return if (got == 0) n else got;
+        if (!toUser(at + @offsetOf(abi.MMsgHdr, "len"), @as(u32, @intCast(n)))) return if (got == 0) err(.FAULT) else got;
+    }
+    return got;
 }
 
 fn sysShutdown(fd: u64, how: u64) u64 {
@@ -4836,6 +5068,10 @@ fn dispatchCall(f: *arch.Frame) void {
         Sys.connect => sysConnect(f.rdi, f.rsi, f.rdx),
         Sys.sendto => sysSendTo(f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9),
         Sys.recvfrom => sysRecvFrom(f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9),
+        Sys.sendmsg => sysSendMsg(f.rdi, f.rsi, f.rdx),
+        Sys.recvmsg => sysRecvMsg(f.rdi, f.rsi, f.rdx),
+        Sys.sendmmsg => sysSendMMsg(f.rdi, f.rsi, f.rdx, f.r10),
+        Sys.recvmmsg => sysRecvMMsg(f.rdi, f.rsi, f.rdx, f.r10, f.r8),
         Sys.shutdown => sysShutdown(f.rdi, f.rsi),
         Sys.getsockname => sysSockName(f.rdi, f.rsi, f.rdx, false),
         Sys.getpeername => sysSockName(f.rdi, f.rsi, f.rdx, true),

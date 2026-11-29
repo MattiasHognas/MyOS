@@ -361,6 +361,14 @@ pub fn udpRecv(u: *Udp, buf: []u8, peek: bool) ?Datagram {
     return u.pop(buf, peek);
 }
 
+/// The length of the next datagram for `u` (`FIONREAD`); 0 if none.
+pub fn udpPending(u: *Udp) usize {
+    const held = lock.acquire();
+    defer unlock(held);
+    const d = u.pop(&.{}, true) orelse return 0;
+    return d.full_len;
+}
+
 pub fn udpReadable(u: *Udp) bool {
     const held = lock.acquire();
     defer unlock(held);
@@ -1111,6 +1119,13 @@ pub fn tcpStatus(cn: *Conn) TcpStatus {
         .closed = closed,
         .failed = if (cn.c.err != null) tcpFailure(cn) else null,
     };
+}
+
+/// The bytes of `cn` that can be read now (`FIONREAD`).
+pub fn tcpPending(cn: *Conn) usize {
+    const held = lock.acquire();
+    defer unlock(held);
+    return cn.c.readable();
 }
 
 /// The two ends of `cn`: ours and the peer's.

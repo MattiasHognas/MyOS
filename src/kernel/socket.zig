@@ -479,6 +479,16 @@ pub const Ready = struct {
     err: bool = false,
 };
 
+/// The bytes that can be read from `s` now without waiting (`FIONREAD`):
+/// of a stream what has come, of a datagram socket the next datagram's.
+pub fn pending(s: *Socket) usize {
+    if (s.unix) |u| return kunix.readableBytes(u);
+    if (s.udp) |u| return stack.udpPending(u);
+    settle(s);
+    if (s.state.load(.acquire) != .connected) return 0;
+    return stack.tcpPending(s.conn.?);
+}
+
 pub fn ready(s: *Socket) Ready {
     if (s.unix) |u| {
         const r = kunix.ready(u);
