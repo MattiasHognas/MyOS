@@ -9,6 +9,7 @@
 const std = @import("std");
 const kinotify = @import("inotify.zig");
 const ksocket = @import("socket.zig");
+const knet = @import("net/stack.zig");
 const reclock = @import("reclock.zig");
 const kfifo = @import("fifo.zig");
 const memfd = @import("memfd.zig");
@@ -3092,15 +3093,23 @@ fn installSocket(sock: *ksocket.Socket, nonblock: bool, cloexec: bool) u64 {
     };
 }
 
-/// `socket(domain, type, protocol)`: IPv4 TCP. `EAFNOSUPPORT` for other
+/// `socket(domain, type, protocol)`: IPv4, TCP or UDP. `EAFNOSUPPORT` for other
 /// families (IPv6 and Unix sockets are to come), `EPROTONOSUPPORT` for
 /// other types and protocols, `EINVAL` for unknown flags.
 fn sysSocket(domain: u64, kind: u64, protocol: u64) u64 {
     if (domain != abi.AF.INET) return err(.AFNOSUPPORT);
     if (kind & ~@as(u64, abi.SOCK.TYPE_MASK | abi.SOCK.NONBLOCK | abi.SOCK.CLOEXEC) != 0) return err(.INVAL);
-    if (kind & abi.SOCK.TYPE_MASK != abi.SOCK.STREAM) return err(.PROTONOSUPPORT);
-    if (protocol != 0 and protocol != abi.IPPROTO.TCP) return err(.PROTONOSUPPORT);
-    const sock = ksocket.create() catch return err(.NOMEM);
+    const sock = switch (kind & abi.SOCK.TYPE_MASK) {
+        abi.SOCK.STREAM => blk: {
+            if (protocol != 0 and protocol != abi.IPPROTO.TCP) return err(.PROTONOSUPPORT);
+            break :blk ksocket.create() catch return err(.NOMEM);
+        },
+        abi.SOCK.DGRAM => blk: {
+            if (protocol != 0 and protocol != abi.IPPROTO.UDP) return err(.PROTONOSUPPORT);
+            break :blk ksocket.createDatagram() catch return err(.NOMEM);
+        },
+        else => return err(.PROTONOSUPPORT),
+    };
     return installSocket(sock, kind & abi.SOCK.NONBLOCK != 0, kind & abi.SOCK.CLOEXEC != 0);
 }
 
@@ -3193,6 +3202,7 @@ const SOCKET_PIECE = 16 * 1024;
 /// `write` and `send` on a socket. `EPIPE` (and `SIGPIPE`, unless
 /// `MSG_NOSIGNAL`) once nothing more can be sent.
 fn socketSend(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
+    if (ksocket.isDatagram(of.socket)) return datagramSend(of, ptr, count, null);
     const len = @min(count, abi.MAX_RW_COUNT);
     if (!user_range.valid(ptr, len)) return err(.FAULT);
     const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
@@ -3226,6 +3236,7 @@ fn socketRecv(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
     const len = @min(count, abi.MAX_RW_COUNT);
     if (!user_range.valid(ptr, len)) return err(.FAULT);
     const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
+    if (ksocket.isDatagram(of.socket)) return datagramRecv(of, ptr, len, nonblock, null);
     const piece = heap.allocator.alloc(u8, @intCast(@min(@max(len, 1), SOCKET_PIECE))) catch return err(.NOMEM);
     defer heap.allocator.free(piece);
     switch (ksocket.recv(of.socket, piece[0..@intCast(@min(len, piece.len))], nonblock)) {
@@ -3238,14 +3249,47 @@ fn socketRecv(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
     }
 }
 
-/// `sendto`: on a connected socket, `send` (the address is not looked at).
-fn sysSendTo(fd: u64, ptr: u64, count: u64, flags: u64) u64 {
+/// One datagram from the program's `count` bytes at `ptr`, to `to` or
+/// the socket's peer. `EMSGSIZE` if it does not fit one.
+fn datagramSend(of: *OpenFile, ptr: u64, count: u64, to: ?ksocket.Name) u64 {
+    if (count > knet.UDP_MAX) return err(.MSGSIZE);
+    var data: [knet.UDP_MAX]u8 = undefined;
+    const len: usize = @intCast(count);
+    uaccess.copyFromUser(data[0..len], ptr) catch return err(.FAULT);
+    return switch (ksocket.sendTo(of.socket, data[0..len], to)) {
+        .n => |n| n,
+        .err => |e| err(e),
+    };
+}
+
+/// The next datagram into the program's buffer; its sender in `from`.
+fn datagramRecv(of: *OpenFile, ptr: u64, len: u64, nonblock: bool, from: ?*ksocket.Name) u64 {
+    var data: [knet.UDP_MAX]u8 = undefined;
+    switch (ksocket.recvFrom(of.socket, data[0..@intCast(@min(len, data.len))], nonblock, from)) {
+        .n => |n| {
+            uaccess.copyToUser(ptr, data[0..n]) catch return err(.FAULT);
+            return n;
+        },
+        .err => |e| return err(e),
+    }
+}
+
+/// `sendto`: on a stream socket, `send` (the address is not looked at);
+/// on a datagram socket, a datagram to the address given, or to its peer.
+fn sysSendTo(fd: u64, ptr: u64, count: u64, flags: u64, addr: u64, addr_len: u64) u64 {
     if (lacks(fd, "write")) return err(.BADF);
     const of = switch (socketFile(fd)) {
         .of => |o| o,
         .err => |e| return e,
     };
     defer putFile(of);
+    if (ksocket.isDatagram(of.socket)) {
+        const to: ?ksocket.Name = if (addr == 0) null else switch (sockaddrFromUser(addr, addr_len)) {
+            .name => |n| n,
+            .err => |e| return e,
+        };
+        return datagramSend(of, ptr, count, to);
+    }
     return socketSend(of, ptr, count, flags);
 }
 
@@ -3258,6 +3302,14 @@ fn sysRecvFrom(fd: u64, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr: u6
     };
     defer putFile(of);
     if (flags & abi.MSG.PEEK != 0) return err(.OPNOTSUPP); // to come
+    if (ksocket.isDatagram(of.socket)) {
+        const len = @min(count, abi.MAX_RW_COUNT);
+        if (!user_range.valid(ptr, len)) return err(.FAULT);
+        var from: ksocket.Name = .{ .addr = 0, .port = 0 };
+        const got = datagramRecv(of, ptr, len, nonblocking(of) or flags & abi.MSG.DONTWAIT != 0, &from);
+        if (got <= abi.MAX_RW_COUNT and !sockaddrToUser(from, addr, len_ptr)) return err(.FAULT);
+        return got;
+    }
     const n = socketRecv(of, ptr, count, flags);
     if (n <= abi.MAX_RW_COUNT and addr != 0) { // not an error
         if (ksocket.peerName(of.socket)) |name| {
@@ -3306,7 +3358,7 @@ fn sysSetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len: u64) u64 {
             abi.SO.REUSEPORT => sock.reuse_port = value != 0,
             abi.SO.KEEPALIVE => ksocket.setKeepalive(sock, value != 0),
             // The buffers have one size; a wish for another is heard.
-            abi.SO.SNDBUF, abi.SO.RCVBUF, abi.SO.LINGER => {},
+            abi.SO.SNDBUF, abi.SO.RCVBUF, abi.SO.LINGER, abi.SO.BROADCAST => {},
             else => return err(.NOPROTOOPT),
         },
         abi.IPPROTO.TCP => switch (name) {
@@ -3332,9 +3384,9 @@ fn sysGetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len_ptr: u64) u
     const value: u32 = switch (level) {
         abi.SOL.SOCKET => switch (name) {
             abi.SO.ERROR => ksocket.takeError(sock),
-            abi.SO.TYPE => abi.SOCK.STREAM,
+            abi.SO.TYPE => if (ksocket.isDatagram(sock)) abi.SOCK.DGRAM else abi.SOCK.STREAM,
             abi.SO.DOMAIN => abi.AF.INET,
-            abi.SO.PROTOCOL => abi.IPPROTO.TCP,
+            abi.SO.PROTOCOL => if (ksocket.isDatagram(sock)) abi.IPPROTO.UDP else abi.IPPROTO.TCP,
             abi.SO.ACCEPTCONN => @intFromBool(sock.state.load(.acquire) == .listening),
             abi.SO.REUSEADDR => @intFromBool(sock.reuse_addr),
             abi.SO.REUSEPORT => @intFromBool(sock.reuse_port),
@@ -4468,7 +4520,7 @@ fn dispatchCall(f: *arch.Frame) void {
         Sys.accept => sysAccept(f.rdi, f.rsi, f.rdx, 0),
         Sys.accept4 => sysAccept(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.connect => sysConnect(f.rdi, f.rsi, f.rdx),
-        Sys.sendto => sysSendTo(f.rdi, f.rsi, f.rdx, f.r10),
+        Sys.sendto => sysSendTo(f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9),
         Sys.recvfrom => sysRecvFrom(f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9),
         Sys.shutdown => sysShutdown(f.rdi, f.rsi),
         Sys.getsockname => sysSockName(f.rdi, f.rsi, f.rdx, false),

@@ -270,6 +270,7 @@ expect_case_output() {
         local peer_log="$out/$scenario/peer.log"
         grep -qx 'echo: 307200 bytes' "$peer_log" 2>/dev/null || fail "the host's echo server did not see 300 KiB come and go ($peer_log: $(tr '\n' ';' <"$peer_log" 2>/dev/null))"
         grep -qx 'caller: ok' "$peer_log" 2>/dev/null || fail "the host's caller got no answer from the kernel ($peer_log)"
+        grep -qx 'udp echo: datagram 3, 1472 bytes' "$peer_log" 2>/dev/null || fail "the host's UDP echo did not see three datagrams ($peer_log)"
     fi
     # User-fault diagnostics: process, fault, vector, error code, then RIP/RSP, and CR2 for page faults.
     expect_line '^\*\*\* thread [0-9]+ \(/test/kernel_read\): Page fault in user mode \(vector 14, error 0x5\), killed$'

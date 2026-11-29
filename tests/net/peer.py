@@ -6,6 +6,8 @@ Two things, both on the loopback interface:
 - An echo server on a port of its own choosing: the kernel connects to
   it through QEMU's user networking (10.0.2.2 is the host) and gets back
   every byte it sends.
+- The same for UDP, on the same port number: every datagram goes back
+  to where it came from.
 - A caller: it connects to the port QEMU forwards into the guest, sends
   a line and expects the kernel's answer. It starts when the echo server
   has had its first connection, which the kernel makes with its listener
@@ -70,6 +72,16 @@ def main() -> None:
             conn.close()
             echoed.set()
 
+    def udp_echo() -> None:
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.bind(("127.0.0.1", server.getsockname()[1]))
+        count = 0
+        while True:
+            data, sender = udp.recvfrom(65536)
+            udp.sendto(data, sender)
+            count += 1
+            log(f"udp echo: datagram {count}, {len(data)} bytes")
+
     def caller() -> None:
         echoed.wait()
         while True:
@@ -95,6 +107,7 @@ def main() -> None:
             time.sleep(0.2)
 
     threading.Thread(target=caller, daemon=True).start()
+    threading.Thread(target=udp_echo, daemon=True).start()
     while True:
         conn, _ = server.accept()
         threading.Thread(target=echo, args=(conn,), daemon=True).start()

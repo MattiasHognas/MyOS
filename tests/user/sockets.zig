@@ -9,8 +9,12 @@
 //! - refusals: nobody listening, an address in use, calls on what is not
 //!   a socket or not connected, writing after the peer has gone
 //!   (`EPIPE`, with `MSG_NOSIGNAL`);
-//! - with an argument, a port on the host: the same echo through the
-//!   network card (the kernel's test passes the port of the peer there).
+//! - UDP: datagrams between two sockets with their senders' addresses,
+//!   a connected one that hears only its peer, one read into too small a
+//!   buffer, one too long to send, `poll`;
+//! - with an argument, a port on the host: echoes through the network
+//!   card, over TCP and over UDP (the kernel's test passes the port of
+//!   the peer there).
 //!
 //! Exits with 0, or the number of the first failing check.
 
@@ -295,7 +299,86 @@ pub fn main() noreturn {
     expect(send(a, "x", abi.MSG.NOSIGNAL) == lib.err(.PIPE) or send(a, "x", abi.MSG.NOSIGNAL) == lib.err(.CONNRESET), 98);
     expect(lib.close(a) == 0 and lib.close(l2) == 0, 99);
 
+    datagrams();
     lib.exit(0);
+}
+
+fn datagramSocket(flags: u64) u64 {
+    return lib.syscall(Sys.socket, AF.INET, SOCK.DGRAM | flags, 0);
+}
+
+fn sendTo(fd: u64, data: []const u8, addr: [4]u8, port: u16) u64 {
+    const a = sockaddr(addr, port);
+    return lib.syscall6(Sys.sendto, fd, @intFromPtr(data.ptr), data.len, 0, @intFromPtr(&a), @sizeOf(abi.SockaddrIn));
+}
+
+/// `recvfrom` with the sender's port stored in `from`.
+fn recvFrom(fd: u64, buf: []u8, flags: u64, from: *u16) u64 {
+    var a: abi.SockaddrIn = .{};
+    var len: u32 = @sizeOf(abi.SockaddrIn);
+    const n = lib.syscall6(Sys.recvfrom, fd, @intFromPtr(buf.ptr), buf.len, flags, @intFromPtr(&a), @intFromPtr(&len));
+    from.* = std.mem.readInt(u16, &a.port, .big);
+    return n;
+}
+
+/// UDP over the loopback address.
+fn datagrams() void {
+    var buf: [64]u8 = undefined;
+    var from: u16 = 0;
+    const a = datagramSocket(0);
+    const b = datagramSocket(SOCK.NONBLOCK);
+    expect(!lib.isError(a) and !lib.isError(b), 100);
+    expect(option(a, abi.SOL.SOCKET, abi.SO.TYPE) == SOCK.DGRAM, 101);
+    expect(lib.syscall(Sys.listen, a, 1, 0) == lib.err(.OPNOTSUPP), 102);
+    expect(bind(a, LOOPBACK, 0) == 0, 103);
+    const port_a = portOf(a, Sys.getsockname) orelse 0;
+    expect(port_a >= 49152, 104);
+    const taken = datagramSocket(0);
+    expect(bind(taken, LOOPBACK, port_a) == lib.err(.ADDRINUSE), 105);
+    expect(lib.close(taken) == 0, 106);
+    // Nothing there yet; no peer to send to.
+    expect(recvFrom(b, &buf, 0, &from) == lib.err(.AGAIN), 107);
+    expect(send(b, "nowhere", 0) == lib.err(.DESTADDRREQ), 108);
+    expect(poll(a, POLL.IN | POLL.OUT, 0) == POLL.OUT, 109);
+    // Sending gives a socket a port; the receiver sees it.
+    expect(sendTo(b, "one", LOOPBACK, port_a) == 3, 110);
+    expect(sendTo(b, "second datagram", LOOPBACK, port_a) == 15, 111);
+    const port_b = portOf(b, Sys.getsockname) orelse 0;
+    expect(port_b >= 49152 and port_b != port_a, 112);
+    expect(poll(a, POLL.IN, 5000) == POLL.IN, 113);
+    expect(recvFrom(a, &buf, 0, &from) == 3 and std.mem.eql(u8, buf[0..3], "one") and from == port_b, 114);
+    // Datagrams stay apart, and one read into too small a buffer loses its rest.
+    expect(recvFrom(a, buf[0..6], 0, &from) == 6 and std.mem.eql(u8, buf[0..6], "second"), 115);
+    expect(recvFrom(a, &buf, abi.MSG.DONTWAIT, &from) == lib.err(.AGAIN), 116);
+    // The answer, to where it came from; an empty datagram is one too.
+    expect(sendTo(a, "back", LOOPBACK, port_b) == 4 and sendTo(a, "", LOOPBACK, port_b) == 0, 117);
+    expect(poll(b, POLL.IN, 5000) == POLL.IN, 118);
+    expect(recvFrom(b, &buf, 0, &from) == 4 and from == port_a, 119);
+    expect(poll(b, POLL.IN, 5000) == POLL.IN and recvFrom(b, &buf, 0, &from) == 0 and from == port_a, 120);
+    // Connected: `send` and `write` go to the peer, and only the peer is heard.
+    expect(connect(b, LOOPBACK, port_a) == 0 and portOf(b, Sys.getpeername) == port_a, 121);
+    expect(send(b, "via send", 0) == 8 and lib.syscall(Sys.write, b, @intFromPtr("via write"), 9) == 9, 122);
+    expect(recvFrom(a, &buf, 0, &from) == 8 and recvFrom(a, &buf, 0, &from) == 9, 123);
+    const stranger = datagramSocket(0);
+    expect(sendTo(stranger, "not the peer", LOOPBACK, port_b) == 12, 124);
+    expect(sendTo(a, "the peer", LOOPBACK, port_b) == 8, 125);
+    expect(poll(b, POLL.IN, 5000) == POLL.IN, 126);
+    expect(lib.read(b, &buf) == 8 and std.mem.eql(u8, buf[0..8], "the peer"), 127);
+    expect(lib.read(b, &buf) == lib.err(.AGAIN), 128); // the stranger's never came
+    // Too long for one datagram (nothing is fragmented).
+    const far = sockaddr(LOOPBACK, port_b);
+    expect(lib.syscall6(Sys.sendto, a, @intFromPtr(&big), 2000, 0, @intFromPtr(&far), @sizeOf(abi.SockaddrIn)) == lib.err(.MSGSIZE), 130);
+    // A reader that waits is woken by a datagram from a child.
+    const child = lib.syscall(Sys.fork, 0, 0, 0);
+    expect(!lib.isError(child), 131);
+    if (child == 0) {
+        const ts: abi.TimeSpec = .{ .sec = 0, .nsec = 30_000_000 };
+        _ = lib.syscall(Sys.nanosleep, @intFromPtr(&ts), 0, 0);
+        lib.exit(if (sendTo(stranger, "from the child", LOOPBACK, port_a) == 14) 0 else 1);
+    }
+    expect(recvFrom(a, &buf, 0, &from) == 14 and std.mem.eql(u8, buf[0..14], "from the child"), 132);
+    expect(wait(child) == 0, 133);
+    expect(lib.close(a) == 0 and lib.close(b) == 0 and lib.close(stranger) == 0, 134);
 }
 
 /// Through the network card: the echo server on the host (10.0.2.2 with
@@ -329,5 +412,20 @@ fn hostEcho(port: u16) noreturn {
     }
     expect(wait(child) == 0, 156);
     expect(lib.close(fd) == 0, 157);
+
+    // The same over UDP: three datagrams of different sizes, each back
+    // from the host's port.
+    const udp = datagramSocket(0);
+    expect(connect(udp, .{ 10, 0, 2, 2 }, port) == 0, 160);
+    for ([_]usize{ 1, 512, 1472 }) |size| {
+        for (big[0..size], 0..) |*b, i| b.* = pattern(i + size);
+        expect(send(udp, big[0..size], 0) == size, 161);
+        expect(poll(udp, POLL.IN, 5000) == POLL.IN, 162);
+        var back: [1500]u8 = undefined;
+        var from: u16 = 0;
+        expect(recvFrom(udp, &back, 0, &from) == size and from == port, 163);
+        for (back[0..size], 0..) |b, i| expect(b == pattern(i + size), 164);
+    }
+    expect(lib.close(udp) == 0, 165);
     lib.exit(0);
 }

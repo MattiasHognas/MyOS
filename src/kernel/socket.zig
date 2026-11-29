@@ -3,9 +3,11 @@
 //! A socket is behind a file descriptor like a pipe or an eventfd
 //! (`open_file.zig`, kind `socket`); the system calls are in `syscall.zig`,
 //! which copies to and from the program's memory and calls what is here.
-//! For now: IPv4 TCP (`AF_INET`, `SOCK_STREAM`). A socket is fresh, then
-//! listens (and gives out connections with `accept`) or connects; what it
-//! may be asked depends on which.
+//! For now: IPv4, TCP (`SOCK_STREAM`) and UDP (`SOCK_DGRAM`). A TCP
+//! socket is fresh, then listens (and gives out connections with
+//! `accept`) or connects; what it may be asked depends on which. A UDP
+//! socket sends and receives datagrams from the start; `connect` only
+//! gives it a peer.
 //!
 //! Waiting: a call that would wait returns `EAGAIN` on a descriptor with
 //! `O_NONBLOCK`, and otherwise waits in the stack, where a signal ends
@@ -52,6 +54,8 @@ pub const Socket = struct {
     bound: bool = false,
     conn: ?*stack.Conn = null,
     listener: ?*stack.Listener = null,
+    /// For a datagram socket: its endpoint in the stack.
+    udp: ?*stack.Udp = null,
     /// Why the last `connect` failed, for `SO_ERROR` to report once.
     pending_error: std.atomic.Value(u16) = .init(0),
     /// `shutdown(SHUT_RD)`: reads find the end.
@@ -63,10 +67,35 @@ pub const Socket = struct {
     reuse_port: bool = false,
 };
 
+/// A stream socket (TCP).
 pub fn create() error{OutOfMemory}!*Socket {
     const s = try heap.allocator.create(Socket);
     s.* = .{};
     return s;
+}
+
+/// A datagram socket (UDP).
+pub fn createDatagram() error{ OutOfMemory, TooMany }!*Socket {
+    const s = try create();
+    s.udp = stack.udpOpen() catch |e| {
+        heap.allocator.destroy(s);
+        return if (e == error.OutOfMemory) error.OutOfMemory else error.TooMany;
+    };
+    stack.udpNotify(s.udp.?, changed, @intFromPtr(s));
+    return s;
+}
+
+pub fn isDatagram(s: *const Socket) bool {
+    return s.udp != null;
+}
+
+fn udpErrno(e: stack.UdpError) E {
+    return switch (e) {
+        error.PortTaken => .ADDRINUSE,
+        error.NoPorts, error.OutOfMemory => .NOMEM,
+        error.NoDevice, error.NoRoute => .NETUNREACH,
+        error.TooLong => .MSGSIZE,
+    };
 }
 
 /// The last descriptor on it is closed: its connection is closed in
@@ -74,6 +103,8 @@ pub fn create() error{OutOfMemory}!*Socket {
 pub fn destroy(s: *Socket) void {
     if (s.conn) |cn| stack.tcpClose(cn); // also: no more calls to `changed`
     if (s.listener) |l| stack.tcpUnlisten(l);
+    if (s.udp) |u| stack.udpClose(u);
+    s.udp = null;
     s.conn = null;
     s.listener = null;
     s.source.retire(free);
@@ -116,6 +147,12 @@ fn ours(addr: Ip) bool {
 pub fn bind(s: *Socket, addr: Ip, port: u16) ?E {
     if (s.state.load(.acquire) != .fresh or s.bound) return .INVAL;
     if (!ours(addr)) return .ADDRNOTAVAIL;
+    if (s.udp) |u| {
+        if (stack.udpNames(u).port != 0) return .INVAL; // sending gave it one already
+        stack.udpBindSocket(u, addr, port) catch |e| return udpErrno(e);
+        s.bound = true;
+        return null;
+    }
     if (port != 0 and stack.tcpListening(port)) return .ADDRINUSE;
     s.addr = addr;
     s.port = port;
@@ -125,6 +162,7 @@ pub fn bind(s: *Socket, addr: Ip, port: u16) ?E {
 
 /// `listen`: connections that come to its port wait to be accepted.
 pub fn listen(s: *Socket) ?E {
+    if (s.udp != null) return .OPNOTSUPP;
     switch (s.state.load(.acquire)) {
         .listening => return null,
         .fresh => {},
@@ -152,6 +190,7 @@ pub const Accepted = union(enum) { socket: *Socket, err: E };
 
 /// `accept`: the next connection that came, as a socket of its own.
 pub fn accept(s: *Socket, nonblock: bool) Accepted {
+    if (s.udp != null) return .{ .err = .OPNOTSUPP };
     if (s.state.load(.acquire) != .listening) return .{ .err = .INVAL };
     const new = create() catch return .{ .err = .NOMEM };
     const cn = stack.tcpAccept(s.listener.?, if (nonblock) 0 else stack.FOREVER) catch |e| {
@@ -191,6 +230,11 @@ fn settle(s: *Socket) void {
 /// does not wait it is started (`EINPROGRESS`), and `poll` says when it
 /// is done.
 pub fn connect(s: *Socket, addr: Ip, port: u16, nonblock: bool) ?E {
+    // A datagram socket: nothing is sent; it has a peer from now on.
+    if (s.udp) |u| {
+        stack.udpConnect(u, if (addr == 0 and port != 0) packet.ip(127, 0, 0, 1) else addr, port) catch |e| return udpErrno(e);
+        return null;
+    }
     settle(s);
     switch (s.state.load(.acquire)) {
         .fresh => {},
@@ -228,6 +272,7 @@ pub const Bytes = union(enum) { n: usize, err: E };
 /// what fits now (`EAGAIN` if nothing does). `EPIPE` once our side is
 /// closed or the connection gone (the caller raises `SIGPIPE`).
 pub fn send(s: *Socket, data: []const u8, nonblock: bool) Bytes {
+    if (s.udp != null) return sendTo(s, data, null);
     settle(s);
     if (s.state.load(.acquire) != .connected) return .{ .err = if (s.state.load(.acquire) == .connecting) .AGAIN else .NOTCONN };
     const cn = s.conn.?;
@@ -254,6 +299,7 @@ pub fn send(s: *Socket, data: []const u8, nonblock: bool) Bytes {
 /// `recv`: what has come, up to `buf.len`; waits for something unless
 /// `nonblock`. 0: the peer has closed and everything was read.
 pub fn recv(s: *Socket, buf: []u8, nonblock: bool) Bytes {
+    if (s.udp != null) return recvFrom(s, buf, nonblock, null);
     settle(s);
     switch (s.state.load(.acquire)) {
         .connected => {},
@@ -271,10 +317,41 @@ pub fn recv(s: *Socket, buf: []u8, nonblock: bool) Bytes {
     }
 }
 
+/// `sendto` on a datagram socket: `data` as one datagram to `to`, or to
+/// the socket's peer. Never waits: there is nothing to wait for.
+pub fn sendTo(s: *Socket, data: []const u8, to: ?Name) Bytes {
+    const u = s.udp orelse return .{ .err = .OPNOTSUPP };
+    const names = stack.udpNames(u);
+    const dst: Name = to orelse if (names.peer_port != 0) Name{ .addr = names.peer_addr, .port = names.peer_port } else return .{ .err = .DESTADDRREQ };
+    if (dst.port == 0) return .{ .err = .INVAL };
+    stack.udpSendFrom(u, if (dst.addr == 0) packet.ip(127, 0, 0, 1) else dst.addr, dst.port, data) catch |e| return .{ .err = udpErrno(e) };
+    return .{ .n = data.len };
+}
+
+/// `recvfrom` on a datagram socket: the next datagram, as much of it as
+/// `buf` holds, and who sent it (`from`, if asked for).
+pub fn recvFrom(s: *Socket, buf: []u8, nonblock: bool, from: ?*Name) Bytes {
+    const u = s.udp orelse return .{ .err = .OPNOTSUPP };
+    while (true) {
+        if (stack.udpRecv(u, buf)) |d| {
+            if (from) |f| f.* = .{ .addr = d.addr, .port = d.port };
+            return .{ .n = d.len };
+        }
+        if (s.shut_read) return .{ .n = 0 };
+        if (nonblock) return .{ .err = .AGAIN };
+        stack.udpAwait(u) catch |e| return .{ .err = errno(e) };
+    }
+}
+
 /// `shutdown`: no more to send (`SHUT_WR`: a FIN follows what is
 /// queued), no more to read (`SHUT_RD`), or both.
 pub fn shutdown(s: *Socket, how: u64) ?E {
     if (how > abi.SHUT.RDWR) return .INVAL;
+    if (s.udp != null) {
+        if (how != abi.SHUT.WR) s.shut_read = true;
+        changed(@intFromPtr(s));
+        return null;
+    }
     settle(s);
     if (s.state.load(.acquire) != .connected) return .NOTCONN;
     if (how != abi.SHUT.WR) s.shut_read = true;
@@ -287,6 +364,10 @@ pub const Name = struct { addr: Ip, port: u16 };
 
 /// The socket's own address (`getsockname`).
 pub fn localName(s: *Socket) Name {
+    if (s.udp) |u| {
+        const names = stack.udpNames(u);
+        return .{ .addr = names.addr, .port = names.port };
+    }
     if (s.state.load(.acquire) == .connected or s.state.load(.acquire) == .connecting) {
         if (s.conn) |cn| {
             const ends = stack.tcpEnds(cn);
@@ -298,6 +379,10 @@ pub fn localName(s: *Socket) Name {
 
 /// The peer's address (`getpeername`); null if it is not connected.
 pub fn peerName(s: *Socket) ?Name {
+    if (s.udp) |u| {
+        const names = stack.udpNames(u);
+        return if (names.peer_port != 0) .{ .addr = names.peer_addr, .port = names.peer_port } else null;
+    }
     settle(s);
     if (s.state.load(.acquire) != .connected) return null;
     const ends = stack.tcpEnds(s.conn.?);
@@ -326,6 +411,8 @@ pub const Ready = struct {
 };
 
 pub fn ready(s: *Socket) Ready {
+    // A datagram can always be sent; one can be read when one is there.
+    if (s.udp) |u| return .{ .in = stack.udpReadable(u) or s.shut_read, .out = true };
     settle(s);
     switch (s.state.load(.acquire)) {
         .listening => return .{ .in = stack.tcpAcceptReady(s.listener.?) },

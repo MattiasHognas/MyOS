@@ -151,6 +151,7 @@ fn loopDeliver() void {
         if (packet.parseIpv4(loop_packets[slot][0..loop_lens[slot]])) |p| {
             switch (p.proto) {
                 packet.PROTO_TCP => tcpIn(p, null),
+                packet.PROTO_UDP => udpIn(p),
                 else => drop(),
             }
         } else drop();
@@ -178,10 +179,197 @@ fn udpIn(p: packet.Ipv4) void {
         const s = slot orelse continue;
         if (s.port == u.dst_port) return s.handler(p.src, u.src_port, u.data);
     }
-    drop(); // nobody has the port (an ICMP "port unreachable" comes with sockets)
+    // A socket's: into its queue, if it is bound to where this came to
+    // and (once connected) it came from its peer.
+    for (&udp_socks) |*sock| {
+        if (!sock.used or sock.port != u.dst_port) continue;
+        if (sock.addr != 0 and sock.addr != p.dst and !isBroadcast(p.dst)) continue;
+        if (sock.peer_port != 0 and (sock.peer_addr != p.src or sock.peer_port != u.src_port)) continue;
+        sock.push(p.src, u.src_port, u.data);
+        if (sock.on_change) |f| f(sock.ctx);
+        _ = waiters.wakeAll();
+        return;
+    }
+    drop(); // nobody has the port (an ICMP "port unreachable" is an open task)
 }
 
-pub const UdpError = error{ PortTaken, NoPorts, NoDevice, TooLong, NoRoute };
+// ---------------------------------------------------------------------------
+// UDP for sockets: an endpoint with a port and a queue of the datagrams
+// that came for it, each with where it came from. A full queue drops what
+// comes, as UDP may.
+
+const UDP_SOCKETS = 32;
+const UDP_QUEUE = 32 * 1024;
+/// The most data in one datagram: what fits one frame (nothing is
+/// fragmented yet).
+pub const UDP_MAX = 1472;
+
+pub const Udp = struct {
+    used: bool = false,
+    /// What it is bound to (port 0: not yet; address 0: any of ours).
+    addr: Ip = 0,
+    port: u16 = 0,
+    /// Its peer, once connected (port 0: none): where `send` goes, and
+    /// the only one it hears.
+    peer_addr: Ip = 0,
+    peer_port: u16 = 0,
+    /// The queue: records of a length (2 bytes), the sender's address (4)
+    /// and port (2), then the data.
+    queue: []u8 = &.{},
+    head: usize = 0,
+    len: usize = 0,
+    on_change: ?*const fn (ctx: usize) void = null,
+    ctx: usize = 0,
+
+    const RECORD = 8;
+
+    fn put(self: *Udp, at: usize, bytes: []const u8) void {
+        for (bytes, 0..) |b, i| self.queue[(at + i) % self.queue.len] = b;
+    }
+
+    fn get(self: *const Udp, at: usize, bytes: []u8) void {
+        for (bytes, 0..) |*b, i| b.* = self.queue[(at + i) % self.queue.len];
+    }
+
+    fn push(self: *Udp, src: Ip, src_port: u16, data: []const u8) void {
+        if (self.len + RECORD + data.len > self.queue.len) return drop();
+        var record: [RECORD]u8 = undefined;
+        std.mem.writeInt(u16, record[0..2], @intCast(data.len), .little);
+        std.mem.writeInt(u32, record[2..6], src, .little);
+        std.mem.writeInt(u16, record[6..8], src_port, .little);
+        const tail = (self.head + self.len) % self.queue.len;
+        self.put(tail, &record);
+        self.put(tail + RECORD, data);
+        self.len += RECORD + data.len;
+    }
+
+    /// Take the first datagram: as much of it as `buf` holds (the rest is
+    /// lost, as with any datagram read into too small a buffer).
+    fn pop(self: *Udp, buf: []u8) ?Datagram {
+        if (self.len == 0) return null;
+        var record: [RECORD]u8 = undefined;
+        self.get(self.head, &record);
+        const size: usize = std.mem.readInt(u16, record[0..2], .little);
+        const n = @min(size, buf.len);
+        self.get(self.head + RECORD, buf[0..n]);
+        self.head = (self.head + RECORD + size) % self.queue.len;
+        self.len -= RECORD + size;
+        return .{ .len = n, .full_len = size, .addr = std.mem.readInt(u32, record[2..6], .little), .port = std.mem.readInt(u16, record[6..8], .little) };
+    }
+};
+
+pub const Datagram = struct { len: usize, full_len: usize, addr: Ip, port: u16 };
+
+var udp_socks: [UDP_SOCKETS]Udp = @splat(.{});
+
+fn udpPortUsed(port: u16) bool {
+    for (udp_ports) |slot| if (slot) |s| if (s.port == port) return true;
+    for (&udp_socks) |*sock| if (sock.used and sock.port == port) return true;
+    return false;
+}
+
+/// A new endpoint, not bound yet.
+pub fn udpOpen() UdpError!*Udp {
+    const queue = heap.allocator.alloc(u8, UDP_QUEUE) catch return error.OutOfMemory;
+    const held = lock.acquire();
+    defer lock.release(held);
+    for (&udp_socks) |*sock| {
+        if (sock.used) continue;
+        sock.* = .{ .used = true, .queue = queue };
+        return sock;
+    }
+    heap.allocator.free(queue);
+    return error.NoPorts;
+}
+
+pub fn udpClose(u: *Udp) void {
+    const queue = blk: {
+        const held = lock.acquire();
+        defer lock.release(held);
+        const q = u.queue;
+        u.* = .{};
+        _ = waiters.wakeAll();
+        break :blk q;
+    };
+    heap.allocator.free(queue);
+}
+
+/// Bind `u` to `port` (0: one nobody has) at `addr` (0: any). With the
+/// lock held.
+fn udpBindLocked(u: *Udp, addr: Ip, port: u16) UdpError!void {
+    var chosen = port;
+    if (port == 0) {
+        var tries: usize = 0;
+        while (true) : (tries += 1) {
+            chosen = @intCast(49152 + (random.below(16384) + tries) % 16384);
+            if (!udpPortUsed(chosen)) break;
+            if (tries >= 16384) return error.NoPorts;
+        }
+    } else if (udpPortUsed(port)) return error.PortTaken;
+    u.addr = addr;
+    u.port = chosen;
+}
+
+pub fn udpBindSocket(u: *Udp, addr: Ip, port: u16) UdpError!void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    return udpBindLocked(u, addr, port);
+}
+
+/// Give `u` a peer (`connect` on a datagram socket); port 0: none again.
+pub fn udpConnect(u: *Udp, addr: Ip, port: u16) UdpError!void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    if (u.port == 0) try udpBindLocked(u, 0, 0);
+    u.peer_addr = addr;
+    u.peer_port = port;
+}
+
+/// Send `data` from `u` to `dst`:`port`; a port is chosen for `u` if it
+/// has none. From a thread (ARP may be asked).
+pub fn udpSendFrom(u: *Udp, dst: Ip, port: u16, data: []const u8) UdpError!void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    if (data.len > UDP_MAX) return error.TooLong;
+    if (u.port == 0) try udpBindLocked(u, 0, 0);
+    return udpSendLocked(dst, u.port, port, data);
+}
+
+/// The next datagram that came for `u`, without waiting; null if none.
+pub fn udpRecv(u: *Udp, buf: []u8) ?Datagram {
+    const held = lock.acquire();
+    defer lock.release(held);
+    return u.pop(buf);
+}
+
+pub fn udpReadable(u: *Udp) bool {
+    const held = lock.acquire();
+    defer lock.release(held);
+    return u.len != 0;
+}
+
+/// Wait until a datagram is there for `u`. A signal ends the wait.
+pub fn udpAwait(u: *Udp) TcpError!void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    while (u.used and u.len == 0) _ = try tcpWait(FOREVER);
+}
+
+pub fn udpNotify(u: *Udp, f: ?*const fn (usize) void, ctx: usize) void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    u.on_change = f;
+    u.ctx = ctx;
+}
+
+/// What `u` is bound to, and its peer.
+pub fn udpNames(u: *Udp) struct { addr: Ip, port: u16, peer_addr: Ip, peer_port: u16 } {
+    const held = lock.acquire();
+    defer lock.release(held);
+    return .{ .addr = u.addr, .port = u.port, .peer_addr = u.peer_addr, .peer_port = u.peer_port };
+}
+
+pub const UdpError = error{ PortTaken, NoPorts, NoDevice, TooLong, NoRoute, OutOfMemory };
 
 /// Have `handler` take the datagrams that come for `port`.
 pub fn udpBind(port: u16, handler: UdpHandler) UdpError!void {
@@ -217,17 +405,21 @@ pub fn udpSend(dst: Ip, src_port: u16, dst_port: u16, data: []const u8) UdpError
 }
 
 fn udpSendLocked(dst: Ip, src_port: u16, dst_port: u16, data: []const u8) UdpError!void {
-    const dev = device orelse return error.NoDevice;
     const udp_at = packet.ETH_HEADER + packet.IP_HEADER;
     if (data.len > out.len - udp_at - packet.UDP_HEADER) return error.TooLong;
+    // To ourselves: through the loopback queue, card or no card.
+    if (isLocal(dst)) {
+        const src = if (isLoopback(dst)) packet.ip(127, 0, 0, 1) else address;
+        const len = packet.writeUdp(out[udp_at..], src, dst, src_port, dst_port, data);
+        return ipSend(null, src, dst, packet.PROTO_UDP, len);
+    }
+    const dev = device orelse return error.NoDevice;
     const mac = if (isBroadcast(dst))
         packet.BROADCAST
     else
         resolveLocked(dev, if (sameSubnet(dst)) dst else gateway, 1000) orelse return error.NoRoute;
-    packet.writeEthernet(&out, mac, dev.mac, packet.ETHERTYPE_IPV4);
     const len = packet.writeUdp(out[udp_at..], address, dst, src_port, dst_port, data);
-    packet.writeIpv4(out[packet.ETH_HEADER..], address, dst, packet.PROTO_UDP, nextId(), len);
-    sendFrame(dev, out[0..@max(udp_at + len, packet.ETH_MIN_FRAME)]);
+    ipSend(mac, address, dst, packet.PROTO_UDP, len);
 }
 
 // ---------------------------------------------------------------------------
@@ -577,7 +769,7 @@ fn tcpPump(cn: *Conn) void {
     // (Bounded: a window's worth at a time; the rest when it is acknowledged.)
     while (sent < 64) : (sent += 1) {
         const len = cn.c.transmit(now, out[at..]) orelse break;
-        ipSend(cn.mac, cn.c.local.addr, cn.c.remote.addr, len);
+        ipSend(cn.mac, cn.c.local.addr, cn.c.remote.addr, packet.PROTO_TCP, len);
     }
     if (cn.on_change) |f| f(cn.ctx);
     if (cn.listener) |l| {
@@ -588,12 +780,12 @@ fn tcpPump(cn: *Conn) void {
     _ = waiters.wakeAll();
 }
 
-/// The TCP segment of `len` bytes that `out` holds after room for the
-/// Ethernet and IPv4 headers goes from `src` to `dst`: to the card at
-/// `mac`, or back to ourselves.
-fn ipSend(mac: ?packet.Mac, src: Ip, dst: Ip, len: usize) void {
+/// What `out` holds after room for the Ethernet and IPv4 headers (`len`
+/// bytes of the protocol `proto`: a TCP segment, a UDP datagram) goes
+/// from `src` to `dst`: to the card at `mac`, or back to ourselves.
+fn ipSend(mac: ?packet.Mac, src: Ip, dst: Ip, proto: u8, len: usize) void {
     const at = packet.ETH_HEADER + packet.IP_HEADER;
-    packet.writeIpv4(out[packet.ETH_HEADER..], src, dst, packet.PROTO_TCP, nextId(), len);
+    packet.writeIpv4(out[packet.ETH_HEADER..], src, dst, proto, nextId(), len);
     const to = mac orelse return loopSend(out[packet.ETH_HEADER .. at + len]);
     const dev = device orelse return drop();
     packet.writeEthernet(&out, to, dev.mac, packet.ETHERTYPE_IPV4);
@@ -672,7 +864,7 @@ fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
     // For no connection and no listener: a reset says so.
     const at = packet.ETH_HEADER + packet.IP_HEADER;
     const len = tcp.writeReset(out[at..], s, p.src, p.dst) orelse return;
-    ipSend(from, p.dst, p.src, len);
+    ipSend(from, p.dst, p.src, packet.PROTO_TCP, len);
 }
 
 /// Wait for something to happen to any connection, at most until `until`

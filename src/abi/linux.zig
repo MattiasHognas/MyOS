@@ -449,6 +449,8 @@ pub const E = enum(u16) {
     NOTSOCK = 88,
     /// A destination is needed and none was given.
     DESTADDRREQ = 89,
+    /// The message is longer than can be sent in one piece.
+    MSGSIZE = 90,
     /// The protocol is the wrong one for the socket's type.
     PROTOTYPE = 91,
     /// No such option at that level.
@@ -1158,6 +1160,7 @@ pub const SO = struct {
     pub const ERROR = 4;
     pub const SNDBUF = 7;
     pub const RCVBUF = 8;
+    pub const BROADCAST = 6;
     pub const KEEPALIVE = 9;
     pub const LINGER = 13;
     pub const REUSEPORT = 15;
