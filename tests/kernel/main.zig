@@ -1022,6 +1022,15 @@ fn syscallReturnStates() TestError!void {
     try expectFootprint(memory);
 }
 
+/// The stack a CPU enters the kernel on from ring 3 is its running
+/// thread's, also for the boot thread on the boot CPU before the first
+/// switch there. (It was set by a switch only: a boot thread that had not
+/// yet waited for anything ran with none, which the "GS base" case found
+/// now and then, depending on what the host gave each CPU.)
+fn kernelStackFromBoot() TestError!void {
+    try expectChecks("kernel stack", helpers.kernelStackIsCurrent());
+}
+
 /// The kernel's GS base never reaches ring 3, and is back after every entry.
 fn gsBaseSwitching() TestError!void {
     var failed = helpers.gsBases();
@@ -2294,6 +2303,8 @@ fn runCases() noreturn {
     var failed: usize = 0;
 
     const cases = .{
+        // First, before anything makes this thread wait: see the case.
+        .{ .name = "the CPU's kernel stack is its running thread's, from boot on", .func = kernelStackFromBoot },
         .{
             .name = "PMM page accounting and read/write",
             .func = pageAccounting,
