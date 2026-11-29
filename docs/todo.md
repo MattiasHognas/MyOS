@@ -794,11 +794,16 @@ Decided 2026-11-27 (`design-beyond-linux.md`, decision 3): the disk is a copy-on
 Off the critical path (programs can ship in the initrd). It does not depend on milestone 10 and can be taken any time after milestone 6.
 
 ### 11.1 Block-device layer
-- [ ] Define a generic block-device interface for read/write/capacity/block size.
-- [ ] Add device registration and consistent I/O error reporting.
-- [ ] Validate LBA ranges, buffer sizes, and alignment.
-- [ ] No block cache of its own: the page cache of 11.4 is the cache for block devices too (decision 3), so it is built before anything writes through a cache (FAT32 in 11.8 relies on it for flush ordering). The block layer has write and flush, and is uncached until then.
-- [ ] Test the block layer on the host against a fake in-memory device: bounds, sizes, alignment, error propagation, and cache hits, eviction and flush.
+- [x] Define a generic block-device interface for read/write/capacity/block size.
+  - Done 2026-11-29: `src/kernel/block/device.zig`: a `Device` (name, block size, capacity in blocks) over a driver's `Ops` (read, write or none for a read-only device, flush or none), with `readBytes`/`writeBytes` for byte ranges through one block of scratch; a device in memory (`memory.zig`).
+- [x] Add device registration and consistent I/O error reporting.
+  - Done 2026-11-29: `registry.zig`, a table of 32 devices by name (`table.zig`) behind the `block_registry` spinlock, added and never removed, held only to add or find one. One error set for every device (`OutOfRange`, `BadBuffer`, `Io`, `ReadOnly`, `NoDevice`): a driver's failure comes back as it is. The NVMe disk is registered as `nvme0n1` at boot (`drivers/nvme_block.zig`, read-only until 11.2), and `disks.addDisk` registers its GPT partitions and lists them in the log.
+- [x] Validate LBA ranges, buffer sizes, and alignment.
+  - Done 2026-11-29: `Device.check`, before the driver sees a request: at least one block, all on the device (no overflow), a buffer exactly the blocks' size; a block size that is a power of two of at least 512, checked at registration. The NVMe driver now also refuses a namespace whose sector size is not 512 to 4096 bytes.
+- [x] No block cache of its own: the page cache of 11.4 is the cache for block devices too (decision 3), so it is built before anything writes through a cache (FAT32 in 11.8 relies on it for flush ordering). The block layer has write and flush, and is uncached until then.
+  - Done 2026-11-29: every call goes to the driver; `flush` is in the interface (a partition's flushes its disk).
+- [x] Test the block layer on the host against a fake in-memory device: bounds, sizes, alignment, error propagation, and flush (there is no cache to test: decision 3).
+  - Done 2026-11-29: `tests/host/block_test.zig` (a fake that records what the driver was asked and fails on demand; the byte-range helpers; partitions, also ones claiming more than they have; the table's names and limits), and a kernel test of a partitioned disk in memory, registered, written through its partitions, with the kernel's memory compared before and after.
 - [ ] Stress-test I/O from every CPU at once (several programs reading and writing files on the disk, and later sockets), as 3.4 stress-tests memory and processes.
 
 ### 11.2 NVMe
@@ -812,10 +817,14 @@ Off the critical path (programs can ship in the initrd). It does not depend on m
 - [ ] Test repeated and boundary-crossing reads/writes using disposable images, including write-then-read-back and persistence across a reboot (storage write tests, moved from 1.2).
 
 ### 11.3 Partition discovery
-- [ ] Parse GPT headers and partition entries.
-- [ ] Verify GPT checksums and bounds.
-- [ ] Expose partitions as block devices.
-- [ ] Test corrupted and empty partition tables.
+- [x] Parse GPT headers and partition entries.
+  - Done 2026-11-29: `src/kernel/block/gpt.zig`: the protective MBR (required, as Linux does by default), the primary header, then the backup in the last block if the primary or its array fails; when the primary is used the backup it names is checked too, and a damaged or different backup is logged. Names from UTF-16 to UTF-8; at most 128 partitions, an entry array of at most 1 MiB, read a block at a time through one block of scratch.
+- [x] Verify GPT checksums and bounds.
+  - Done 2026-11-29: signature, revision, header size, header CRC32, entry-array CRC32, entry size (a power of two, 128 to 4096), every block a header names on the disk and outside the usable range, partitions inside the usable range and the disk, none overlapping; checked arithmetic throughout.
+- [x] Expose partitions as block devices.
+  - Done 2026-11-29: `partition.zig`: a window of its disk that checks a request against its own length, adds its offset and passes it to the disk, which checks it again. Registered as Linux names them (`nvme0n1p1`); the QEMU tests find the test disk's two partitions through NVMe.
+- [x] Test corrupted and empty partition tables.
+  - Done 2026-11-29: `tests/host/gpt_test.zig`: each field damaged in one copy and in both, a damaged backup, blank and foreign disks, a disk too small or truncated, an empty table, 512- and 4096-byte blocks, entry sizes, more than 128 partitions, and 20 000 rounds of random damage with a fixed seed that never yield a partition off the disk.
 
 ### 11.4 Page cache and the promises
 - [ ] One page cache, keyed by file and page, shared by `read`, `write` and `mmap` (`MAP_SHARED` dirty pages found through the page tables); the block cache of 11.1 is this cache for block devices. Write-back by a thread, on a timer and above a dirty threshold no larger than Linux's.
@@ -853,7 +862,9 @@ Off the critical path (programs can ship in the initrd). It does not depend on m
 - [ ] Test filesystem integrity from both MyOS and Linux after writes.
 
 ### 11.9 Reproducible disk fixtures
-- [ ] Generate disposable GPT/FAT32 disk images with scripts.
+- [x] Generate disposable GPT disk images.
+  - Done 2026-11-29: `tools/mkgpt` writes a GPT (protective MBR, both headers and arrays) with the kernel's own code, onto an image it makes sparse with `--size` or an existing one, for 512- or 4096-byte blocks, with marked partitions on request; the same command line makes the same bytes. `zig build` makes the QEMU tests' NVMe disk with it (`zig-out/disk/nvme-test.img`); a host test reads its output back with the kernel's parser, and `sfdisk --verify` accepts it.
+- [ ] Generate disposable FAT32 disk images.
 - [ ] Populate fixtures using Linux `mkfs.fat`/`mcopy` tools.
 - [ ] Check MyOS writes by remounting/inspecting the image from Linux.
 - [ ] Run read/write regressions in CI, never against real user disks.

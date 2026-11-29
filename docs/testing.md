@@ -47,6 +47,12 @@ told through fw_cfg, and a caller that connects to a host port QEMU
 forwards to the guest's port 8080. The script checks what the peer saw
 (`zig-out/test/<scenario>/peer.log`) as well as what the kernel reports.
 
+Every boot has an NVMe disk: a copy of `zig-out/disk/nvme-test.img`,
+which `zig build` makes with `tools/mkgpt` (a GPT with two partitions
+whose first and last blocks are marked). The suites read it through the
+driver, as the block device `nvme0n1` and as its partitions
+`nvme0n1p1` and `nvme0n1p2`, which the kernel found at boot.
+
 The scenarios that boot, do one thing and end (the panics and faults) are
 booted at once, as many at a time as the host has CPUs: they measure no
 time. The suites and the shell session are booted one at a time: their

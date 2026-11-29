@@ -2030,18 +2030,166 @@ fn tarfsMalformed() TestError!void {
 }
 
 /// The NVMe driver reads the marker `scripts/test-qemu.sh` writes at the
-/// start of the test disk; the rest of the sector and the next one are zero.
+/// start of the test disk, in the boot code area of the protective MBR
+/// that `tools/mkgpt` made the disk with; the next sector is the GPT header.
 fn nvmeRead() TestError!void {
     const marker = "Hello from the NVMe test disk!";
     const buf = &page_buf;
     @memset(buf, 0xAA);
     const first = helpers.nvmeRead(0, buf) orelse return error.Failed;
     try check(first.len >= 512 and std.mem.startsWith(u8, first, marker));
-    try check(std.mem.allEqual(u8, first[marker.len..], 0));
+    try check(std.mem.allEqual(u8, first[marker.len..446], 0));
+    try check(first[446 + 4] == 0xEE and first[510] == 0x55 and first[511] == 0xAA);
     const second = helpers.nvmeRead(1, buf) orelse return error.Failed;
-    try check(std.mem.allEqual(u8, second, 0));
-    // Reading past the end of the 64 MiB disk fails instead of returning data.
+    try check(std.mem.startsWith(u8, second, "EFI PART"));
+    // Reading past the end of the disk fails instead of returning data.
     try check(helpers.nvmeRead(1 << 40, buf) == null);
+}
+
+/// Room for 16 sectors: more than the NVMe driver moves in one command,
+/// so a read of all of it is cut in three by the block device's adapter.
+var block_buf: [16 * 512]u8 = undefined;
+
+/// The test disk's layout (build.zig makes it with `tools/mkgpt`): 8 MiB,
+/// partition 1 from block 2048 to 6143, partition 2 from 6144 to 14335,
+/// the first and last block of each marked.
+const test_disk_blocks = 16384;
+const part1_first = 2048;
+const part1_last = 6143;
+const part2_first = 6144;
+const part2_last = 14335;
+
+/// The line `tools/mkgpt --mark` writes at the start of a partition's
+/// first or last block.
+fn mark(buf: []u8, number: usize, last: bool) []const u8 {
+    return std.fmt.bufPrint(buf, "mkgpt: the {s} block of partition {d}\n", .{ if (last) "last" else "first", number }) catch unreachable;
+}
+
+/// The NVMe disk as the block device `nvme0n1`: its geometry, reads of
+/// one block and of many that agree, and requests the layer refuses
+/// before the driver sees them.
+fn blockDeviceNvme() TestError!void {
+    const d = helpers.blockDevice("nvme0n1") orelse return error.Failed;
+    try check(d.block_size == 512 and d.blocks == test_disk_blocks);
+    try check(helpers.blockDevice("nvme9n9") == null);
+    var text: [64]u8 = undefined;
+
+    // Sixteen blocks across the end of the first partition, read at
+    // once and one at a time.
+    const base = part1_last - 7;
+    @memset(&block_buf, 0xAA);
+    d.read(base, 16, &block_buf) catch return error.Failed;
+    for (0..16) |i| {
+        d.read(base + i, 1, page_buf[0..512]) catch return error.Failed;
+        try check(std.mem.eql(u8, page_buf[0..512], block_buf[i * 512 ..][0..512]));
+    }
+    try check(std.mem.startsWith(u8, block_buf[7 * 512 ..], mark(&text, 1, true)));
+    try check(std.mem.startsWith(u8, block_buf[8 * 512 ..], mark(&text, 2, false)));
+    d.read(0, 1, block_buf[0..512]) catch return error.Failed;
+    try check(std.mem.startsWith(u8, &block_buf, "Hello from the NVMe test disk!"));
+    d.read(d.blocks - 1, 1, block_buf[0..512]) catch return error.Failed; // the backup GPT header
+    try check(std.mem.startsWith(u8, &block_buf, "EFI PART"));
+
+    // Refused: past the end, overflowing, empty, a wrong buffer, a write.
+    try check(d.read(d.blocks - 1, 2, block_buf[0..1024]) == error.OutOfRange);
+    try check(d.read(d.blocks, 1, block_buf[0..512]) == error.OutOfRange);
+    try check(d.read(std.math.maxInt(u64), 1, block_buf[0..512]) == error.OutOfRange);
+    try check(d.read(0, 0, block_buf[0..0]) == error.OutOfRange);
+    try check(d.read(0, 2, block_buf[0..512]) == error.BadBuffer);
+    try check(d.read(0, 1, block_buf[0..513]) == error.BadBuffer);
+    try check(d.write(0, 1, block_buf[0..512]) == error.ReadOnly);
+    d.flush() catch return error.Failed; // nothing to flush
+}
+
+/// The test disk's GPT, found at boot: its two partitions are devices of
+/// their own, each a window of the disk that nothing reaches out of.
+fn blockDeviceGpt() TestError!void {
+    var names: [256]u8 = undefined;
+    try check(std.mem.startsWith(u8, helpers.blockDeviceNames(&names), "nvme0n1 nvme0n1p1 nvme0n1p2"));
+    const disk = helpers.blockDevice("nvme0n1") orelse return error.Failed;
+    const one = helpers.blockDevice("nvme0n1p1") orelse return error.Failed;
+    const two = helpers.blockDevice("nvme0n1p2") orelse return error.Failed;
+    try check(helpers.blockDevice("nvme0n1p3") == null);
+    try check(one.blocks == part1_last - part1_first + 1 and two.blocks == part2_last - part2_first + 1);
+    try check(one.block_size == 512 and two.block_size == 512);
+
+    var text: [64]u8 = undefined;
+    const b = block_buf[0..512];
+    one.read(0, 1, b) catch return error.Failed;
+    try check(std.mem.startsWith(u8, b, mark(&text, 1, false)));
+    one.read(one.blocks - 1, 1, b) catch return error.Failed;
+    try check(std.mem.startsWith(u8, b, mark(&text, 1, true)));
+    two.read(0, 1, b) catch return error.Failed;
+    try check(std.mem.startsWith(u8, b, mark(&text, 2, false)));
+    two.read(two.blocks - 1, 1, b) catch return error.Failed;
+    try check(std.mem.startsWith(u8, b, mark(&text, 2, true)));
+    // The same block through the disk.
+    disk.read(part1_first, 1, page_buf[0..512]) catch return error.Failed;
+    one.read(0, 1, b) catch return error.Failed;
+    try check(std.mem.eql(u8, b, page_buf[0..512]));
+    // A read across the end of the first partition is refused, not
+    // continued into the second.
+    try check(one.read(one.blocks - 1, 2, block_buf[0..1024]) == error.OutOfRange);
+    try check(one.read(one.blocks, 1, b) == error.OutOfRange);
+    try check(two.read(two.blocks, 1, b) == error.OutOfRange);
+    try check(one.write(0, 1, b) == error.ReadOnly);
+    // Multi-block reads through a partition agree with the disk's.
+    one.read(one.blocks - 16, 16, &block_buf) catch return error.Failed;
+    for (0..16) |i| {
+        disk.read(part1_first + one.blocks - 16 + i, 1, page_buf[0..512]) catch return error.Failed;
+        try check(std.mem.eql(u8, page_buf[0..512], block_buf[i * 512 ..][0..512]));
+    }
+}
+
+/// A disk in memory, partitioned and added as a driver adds one: its
+/// partitions are registered, are written through into the right blocks
+/// and no further, and the registry refuses what it must. Nothing is
+/// left allocated.
+fn blockDeviceMemory() TestError!void {
+    // The disk is made (and its table read) after the footprint is taken:
+    // the registry's entries and the disk's bytes are static, so the
+    // kernel holds what it held before once the disk is there.
+    const memory = helpers.footprint();
+    {
+        const disk = helpers.memoryDisk() orelse return error.Failed;
+        const a = helpers.blockDevice("ram0p1") orelse return error.Failed;
+        const b = helpers.blockDevice("ram0p2") orelse return error.Failed;
+        try check(helpers.blockDevice("ram0p3") == null);
+        try check(disk.blocks == 256 and a.blocks == 60 and b.blocks == 123);
+        var names: [256]u8 = undefined;
+        try check(std.mem.indexOf(u8, helpers.blockDeviceNames(&names), "ram0 ram0p1 ram0p2") != null);
+
+        // A write to the last block of "a" lands in disk block 99; one
+        // across its end is refused and changes nothing.
+        const bytes = helpers.memoryDiskBytes();
+        const before100 = bytes[100 * 512];
+        const data = block_buf[0..1024];
+        @memset(data, 0x5A);
+        a.write(a.blocks - 1, 1, data[0..512]) catch return error.Failed;
+        try check(std.mem.allEqual(u8, bytes[99 * 512 ..][0..512], 0x5A));
+        try check(a.write(a.blocks - 1, 2, data) == error.OutOfRange);
+        try check(bytes[100 * 512] == before100);
+        // Through "b" and back through the disk.
+        @memset(data[0..512], 0xC3);
+        b.write(0, 1, data[0..512]) catch return error.Failed;
+        disk.read(100, 1, page_buf[0..512]) catch return error.Failed;
+        try check(std.mem.allEqual(u8, page_buf[0..512], 0xC3));
+        b.flush() catch return error.Failed;
+        try check(b.read(b.blocks, 1, page_buf[0..512]) == error.OutOfRange);
+        try check(b.read(0, 1, page_buf[0..511]) == error.BadBuffer);
+
+        // A name taken, a name that is no name, a block size the layer
+        // does not take: refused, and nothing registered.
+        var dup = disk.*;
+        try check(helpers.registerBlockDevice(dup) == error.Exists);
+        dup.name = "ram/1";
+        try check(helpers.registerBlockDevice(dup) == error.BadName);
+        dup.name = "ram9";
+        dup.block_size = 1000;
+        try check(helpers.registerBlockDevice(dup) == error.BadGeometry);
+        try check(helpers.blockDevice("ram9") == null);
+    }
+    try expectFootprint(memory);
 }
 
 /// Known initrd files are found and missing ones are not.
@@ -2359,6 +2507,9 @@ fn runCases() noreturn {
             .name = "NVMe sector reads",
             .func = nvmeRead,
         },
+        .{ .name = "block device: the NVMe disk", .func = blockDeviceNvme },
+        .{ .name = "block device: GPT partitions of the NVMe disk", .func = blockDeviceGpt },
+        .{ .name = "block device: a partitioned disk in memory", .func = blockDeviceMemory },
         .{
             .name = "VFS lookup",
             .func = vfsLookup,

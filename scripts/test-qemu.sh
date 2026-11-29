@@ -52,6 +52,12 @@ cd "$(dirname "$0")/.."  # run from the repository root
 
 # Package the test ISO without recursively invoking zig build.
 bash scripts/build.sh --package-test
+# The NVMe test disk, which `zig build` makes with `tools/mkgpt`.
+test_disk="zig-out/disk/nvme-test.img"
+if [[ ! -f "$test_disk" ]]; then
+    echo "$test_disk is missing: run zig build first" >&2
+    exit 1
+fi
 
 out="zig-out/test"
 iso="$out/os.iso"
@@ -82,10 +88,13 @@ boot() {
     local raw="$dir/serial.log"
     log="$dir/serial-clean.log"
 
-    # Use a disposable NVMe test image.
+    # Use a disposable copy of the NVMe test disk `zig build` makes with
+    # `tools/mkgpt` (build.zig: a GPT with two marked partitions), with a
+    # greeting at its very start, in the boot code area of the protective
+    # MBR. The kernel tests read all of it back.
     local disk="$dir/disk.img"
     rm -f "$disk"
-    truncate -s 64M "$disk"
+    cp --sparse=always "$test_disk" "$disk"
     printf 'Hello from the NVMe test disk!' |
         dd of="$disk" conv=notrunc status=none
 
