@@ -1496,6 +1496,12 @@ pub const Footprint = struct {
     pages: usize,
     heap_bytes: usize,
     stacks: usize,
+    /// Not compared, but told when two footprints differ: the threads
+    /// made and freed since boot and the processes there are, which say
+    /// what was still on its way out.
+    threads_made: usize = 0,
+    threads_freed: usize = 0,
+    processes: usize = 0,
 
     pub fn eql(a: Footprint, b: Footprint) bool {
         return a.pages == b.pages and a.heap_bytes == b.heap_bytes and a.stacks == b.stacks;
@@ -1503,7 +1509,25 @@ pub const Footprint = struct {
 };
 
 pub fn footprint() Footprint {
-    settle();
+    // The numbers are read one after the other, and another CPU may free
+    // a thread in between (its stack counted as in use, its heap as
+    // gone): taken again if a thread was made, freed or on its way out
+    // while they were read.
+    var f: Footprint = undefined;
+    for (0..16) |_| {
+        settle();
+        const made = thread.spawnedCount();
+        const freed = thread.reapedCount();
+        f = footprintNow();
+        f.threads_made = made;
+        f.threads_freed = freed;
+        f.processes = process.liveCount();
+        if (thread.spawnedCount() == made and thread.reapedCount() == freed and settled()) break;
+    }
+    return f;
+}
+
+fn footprintNow() Footprint {
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
     const h = heap.stats();

@@ -389,6 +389,11 @@ fn expectFootprint(before: helpers.Footprint) TestError!void {
         before.heap_bytes, now.heap_bytes,
         before.stacks,     now.stacks,
     });
+    root.print("  threads made {d} -> {d}, freed {d} -> {d}; processes {d} -> {d}\n", .{
+        before.threads_made,  now.threads_made,
+        before.threads_freed, now.threads_freed,
+        before.processes,     now.processes,
+    });
     return error.Failed;
 }
 
