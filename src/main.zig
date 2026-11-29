@@ -193,12 +193,30 @@ fn findModule(name: []const u8) ?[]const u8 {
 /// (it waits for the server), and say what came of it.
 fn netConfigure() void {
     const stack = kernel.net.stack;
+    const log_net = std.log.scoped(.net);
     const got = stack.configure(4000);
     var line: [112]u8 = undefined;
-    std.log.scoped(.net).info("{s} ({s})", .{
+    log_net.info("{s} ({s})", .{
         stack.describe(&line),
         if (got) "from DHCP" else "no DHCP server answered: the address set in the kernel",
     });
+    // Then the lease is kept: renewed at its half, from anyone at seven
+    // eighths, asked for again when it runs out. The thread sleeps in
+    // between (a minute at most, in case the clock was set meanwhile).
+    while (stack.leaseNextMs()) |next| {
+        const now = kernel.clock.nanos() / std.time.ns_per_ms;
+        if (next > now) {
+            kernel.timer.sleepMs(@min(next - now, 60_000));
+            continue;
+        }
+        switch (stack.maintainLease(4000)) {
+            .nothing, .no_answer, .renewed => {},
+            .refused, .expired => |why| log_net.info("the lease was {s}: {s}", .{
+                @tagName(why),
+                if (stack.address != 0) stack.describe(&line) else "no address",
+            }),
+        }
+    }
     kernel.thread.exit();
 }
 

@@ -377,3 +377,120 @@ test "the token bucket: a burst at once, then the rate, never more than the burs
     try expect(taken <= 5 + 300);
     try expect(taken >= 299);
 }
+
+/// Whether the options of the DHCP message in `m` have `code`.
+fn hasOption(m: []const u8, code: u8) bool {
+    var at: usize = 240;
+    while (at < m.len and m[at] != 255) {
+        if (m[at] == 0) {
+            at += 1;
+            continue;
+        }
+        if (m[at] == code) return true;
+        at += 2 + m[at + 1];
+    }
+    return false;
+}
+
+test "DHCP: a REQUEST that renews and a RELEASE, as RFC 2131 has them" {
+    var buf: [400]u8 = undefined;
+    const mac: net.Mac = .{ 0x52, 0x54, 0, 0x12, 0x34, 0x56 };
+    const us = net.ip(10, 0, 2, 15);
+    const server = net.ip(10, 0, 2, 2);
+    // Renewing (to the server) and rebinding (to everyone) send the same:
+    // the address in `ciaddr`, answers to it (no broadcast flag), and
+    // neither the requested address nor the server's identifier.
+    var len = dhcp.writeRenew(&buf, 9, mac, us);
+    try expectEqual(@as(usize, dhcp.MIN_LEN), len);
+    try expectEqual(@as(u8, 1), buf[0]);
+    try expectEqual(@as(u32, 9), std.mem.readInt(u32, buf[4..8], .big));
+    try expectEqual(@as(u8, 0), buf[10]);
+    try expectEqual(us, std.mem.readInt(u32, buf[12..16], .big));
+    try expectEqual(@as(u32, 0), std.mem.readInt(u32, buf[16..20], .big)); // yiaddr: the server's to say
+    try expect(std.mem.eql(u8, buf[28..34], &mac));
+    try expect(std.mem.eql(u8, buf[240..243], &[_]u8{ 53, 1, 3 })); // a REQUEST
+    try expect(!hasOption(buf[0..len], 50) and !hasOption(buf[0..len], 54));
+    try expect(hasOption(buf[0..len], 55));
+    // The first REQUEST, for comparison, has both.
+    len = dhcp.writeRequest(&buf, 9, mac, us, server);
+    try expect(hasOption(buf[0..len], 50) and hasOption(buf[0..len], 54));
+    try expectEqual(@as(u32, 0), std.mem.readInt(u32, buf[12..16], .big));
+    // A RELEASE: the address, and which server it goes back to.
+    len = dhcp.writeRelease(&buf, 10, mac, us, server);
+    try expectEqual(@as(u8, 0), buf[10]);
+    try expectEqual(us, std.mem.readInt(u32, buf[12..16], .big));
+    try expect(std.mem.eql(u8, buf[240..249], &[_]u8{ 53, 1, 7, 54, 4, 10, 0, 2, 2 }));
+    try expect(!hasOption(buf[0..len], 50));
+}
+
+test "DHCP: a lease's times (T1 at half, T2 at seven eighths, or as the server says) and when to ask again" {
+    // A day from QEMU's server, at 5 s of the clock.
+    const r: dhcp.Reply = .{ .kind = .ack, .address = net.ip(10, 0, 2, 15), .server = net.ip(10, 0, 2, 2), .lease = 86400 };
+    const l = dhcp.Lease.fromReply(r, 5000);
+    try expectEqual(@as(u64, 5000 + 43_200_000), l.t1_ms);
+    try expectEqual(@as(u64, 5000 + 75_600_000), l.t2_ms);
+    try expectEqual(@as(u64, 5000 + 86_400_000), l.end_ms);
+    try expectEqual(r.server, l.server);
+    try expectEqual(dhcp.Lease.Phase.bound, l.phase(5000));
+    try expectEqual(dhcp.Lease.Phase.bound, l.phase(l.t1_ms - 1));
+    try expectEqual(dhcp.Lease.Phase.renewing, l.phase(l.t1_ms));
+    try expectEqual(dhcp.Lease.Phase.rebinding, l.phase(l.t2_ms));
+    try expectEqual(dhcp.Lease.Phase.expired, l.phase(l.end_ms));
+    // Bound: the next thing is T1. Renewing: half of what is left to T2,
+    // not sooner than the least (60 s), not past T2.
+    try expectEqual(l.t1_ms, l.nextAt(5000, 60_000));
+    try expectEqual(l.t1_ms + (l.t2_ms - l.t1_ms) / 2, l.nextAt(l.t1_ms, 60_000));
+    try expectEqual(l.t2_ms, l.nextAt(l.t2_ms - 60_000, 60_000)); // half of 60 s is less than the least
+    try expectEqual(l.t2_ms, l.nextAt(l.t2_ms - 1, 60_000));
+    // Rebinding: half of what is left to the end, likewise.
+    try expectEqual(l.t2_ms + (l.end_ms - l.t2_ms) / 2, l.nextAt(l.t2_ms, 60_000));
+    try expectEqual(l.end_ms, l.nextAt(l.end_ms - 10, 60_000));
+    try expectEqual(l.end_ms + 3, l.nextAt(l.end_ms + 3, 60_000)); // run out: now
+    // Asked again and again with no answer: each ask comes later, the
+    // times stay inside the phase, and T2 and the end are reached.
+    var now = l.t1_ms;
+    var asks: usize = 0;
+    while (l.phase(now) != .expired) : (asks += 1) {
+        const next = l.nextAt(now, 60_000);
+        try expect(next > now);
+        now = next;
+        try expect(asks < 100);
+    }
+    try expect(asks > 4);
+    // T1 and T2 as the server said, when they make sense.
+    var given = r;
+    given.renewal = 600;
+    given.rebinding = 1200;
+    const s = dhcp.Lease.fromReply(given, 0);
+    try expectEqual(@as(u64, 600_000), s.t1_ms);
+    try expectEqual(@as(u64, 1_200_000), s.t2_ms);
+    for ([_][2]u32{ .{ 1200, 600 }, .{ 600, 86400 }, .{ 0, 1200 }, .{ 600, 0 }, .{ 90000, 95000 } }) |times| {
+        given.renewal = times[0];
+        given.rebinding = times[1];
+        const d = dhcp.Lease.fromReply(given, 0);
+        try expectEqual(@as(u64, 43_200_000), d.t1_ms);
+        try expectEqual(@as(u64, 75_600_000), d.t2_ms);
+    }
+    // An odd number of seconds: T2 is still seven eighths, to the ms.
+    var odd = r;
+    odd.lease = 7;
+    const o = dhcp.Lease.fromReply(odd, 0);
+    try expectEqual(@as(u64, 3500), o.t1_ms);
+    try expectEqual(@as(u64, 6125), o.t2_ms);
+    // An infinite lease is never renewed.
+    var forever = r;
+    forever.lease = dhcp.INFINITE;
+    const f = dhcp.Lease.fromReply(forever, 1);
+    try expectEqual(dhcp.Lease.Phase.bound, f.phase(std.math.maxInt(u64) - 1));
+    // The server's T1 and T2 are read from its answer.
+    var buf: [400]u8 = undefined;
+    const mac: net.Mac = .{ 0x52, 0x54, 0, 0x12, 0x34, 0x56 };
+    var len = serverReply(&buf, .ack, 42, mac);
+    len -= 1; // the end option, moved after these
+    @memcpy(buf[len..][0..13], &[_]u8{ 58, 4, 0, 0, 0x02, 0x58, 59, 4, 0, 0, 0x04, 0xB0, 255 });
+    const parsed = dhcp.parseReply(buf[0 .. len + 13], 42, mac).?;
+    try expectEqual(@as(u32, 600), parsed.renewal);
+    try expectEqual(@as(u32, 1200), parsed.rebinding);
+    buf[len + 1] = 3; // a length that is not 4
+    try expect(dhcp.parseReply(buf[0 .. len + 13], 42, mac) == null);
+}

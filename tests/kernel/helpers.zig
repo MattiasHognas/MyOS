@@ -2412,6 +2412,95 @@ pub fn networkDhcp() u32 {
     return 0;
 }
 
+/// Call `maintainLease` until it does something, up to `ms`.
+fn leaseEvent(ms: u64) kernel_root.kernel.net.stack.LeaseEvent {
+    const stack = kernel_root.kernel.net.stack;
+    const until = clock.nanos() + ms * std.time.ns_per_ms;
+    while (clock.nanos() < until) {
+        const e = stack.maintainLease(300);
+        if (e != .nothing) return e;
+        timer.sleepTicks(1);
+    }
+    return .nothing;
+}
+
+/// The DHCP lease kept, with times made short here (QEMU's server gives
+/// a day): renewed at T1 from the server; at T2 from anyone when the
+/// server named in the lease does not answer, the address kept while it
+/// asks; given up when it runs out with no server answering (made deaf
+/// here: QEMU's server cannot be stopped), and asked for again; given
+/// back (DHCPRELEASE). Ends with QEMU's address again. 0 if there is no
+/// card; else 0, or the first failing check.
+pub fn networkDhcpLease() u32 {
+    _ = netdev.first() orelse return 0;
+    const stack = kernel_root.kernel.net.stack;
+    const ip = kernel_root.kernel.net.packet.ip;
+    const qemu = ip(10, 0, 2, 15);
+    stack.lease_min_retry_ms = 100;
+    defer stack.lease_min_retry_ms = 60_000;
+    defer stack.dhcp_deaf = false;
+    if (!stack.configure(3000)) return 1;
+    const l = stack.lease orelse return 2;
+    if (l.address != qemu or l.server != ip(10, 0, 2, 2)) return 3;
+    if (l.end_ms - l.start_ms != @as(u64, stack.lease_seconds) * 1000) return 4;
+    if (stack.maintainLease(300) != .nothing) return 5; // bound: nothing due
+
+    // T1: the server gives it again, for its whole time.
+    stack.leaseShorten(100, 400, 2000);
+    if (stack.maintainLease(300) != .nothing) return 10; // not yet
+    if (leaseEvent(3000) != .renewed) return 11;
+    if (stack.address != qemu) return 12;
+    const renewed = stack.lease orelse return 13;
+    if (renewed.end_ms - renewed.start_ms < 1000 * 1000) return 14; // QEMU's day, not 2 s
+
+    // The server in the lease is gone (an address nobody has): renewing
+    // gets no answer and the address stays; at T2 everyone is asked,
+    // and QEMU's server answers.
+    stack.leaseShorten(100, 1500, 30_000);
+    stack.lease.?.server = ip(10, 0, 2, 99);
+    if (leaseEvent(3000) != .no_answer) return 20;
+    if (stack.address != qemu or stack.lease == null) return 21;
+    if (!stack.ping(ip(10, 0, 2, 2), 0x4d59, 11, 2000)) return 22; // and it works meanwhile
+    // (Asked again before T2, perhaps, with no answer: ARP takes a second
+    // to give up on the server.)
+    const rebound = while (true) {
+        const e = leaseEvent(5000);
+        if (e != .no_answer) break e;
+        if (stack.address != qemu) return 21;
+    };
+    if (rebound != .renewed) return 23;
+    if (stack.lease.?.server != ip(10, 0, 2, 2)) return 24;
+
+    // No server answers: asked at T1 and T2 and again, the address
+    // kept, until the lease runs out; then it is given up and asked for
+    // from scratch, which gets nothing either.
+    stack.dhcp_deaf = true;
+    stack.leaseShorten(100, 600, 1500);
+    var unanswered: usize = 0;
+    const event = while (true) {
+        const e = leaseEvent(5000);
+        if (e != .no_answer) break e;
+        unanswered += 1;
+        if (stack.address != qemu) return 30; // kept while it asks
+    };
+    if (event != .expired) return 31;
+    if (unanswered < 2) return 32; // renewing and rebinding
+    if (stack.address != 0 or stack.lease != null) return 33;
+    if (stack.maintainLease(300) != .nothing) return 34; // no lease: nothing to keep
+    if (stack.leaseNextMs() != null) return 35;
+
+    // A server again.
+    stack.dhcp_deaf = false;
+    if (!stack.configure(3000) or stack.address != qemu or stack.lease == null) return 40;
+
+    // Given back: no address, no lease; nothing to give back the second time.
+    if (!stack.release()) return 50;
+    if (stack.address != 0 or stack.lease != null) return 51;
+    if (stack.release()) return 52;
+    if (!stack.configure(3000) or stack.address != qemu) return 53;
+    return 0;
+}
+
 /// A port no UDP endpoint has now (one was just given it and let go).
 fn closedUdpPort() ?u16 {
     const stack = kernel_root.kernel.net.stack;

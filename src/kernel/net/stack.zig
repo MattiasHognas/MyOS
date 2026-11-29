@@ -588,16 +588,17 @@ var dhcp_xid: u32 = 0;
 var dhcp_reply: ?dhcp.Reply = null;
 
 fn dhcpIn(_: Ip, src_port: u16, data: []const u8) void {
-    if (src_port != dhcp.SERVER_PORT) return;
+    if (src_port != dhcp.SERVER_PORT or dhcp_deaf) return;
     const dev = device orelse return;
     dhcp_reply = dhcp.parseReply(data, dhcp_xid, dev.mac) orelse return;
     _ = waiters.wakeAll();
 }
 
-/// Send `message` (written by `write` into a buffer) to every DHCP server
-/// and wait for an answer of kind `want`, sending again each second, for
-/// `ms` in all. With the lock held; released while waiting.
-fn dhcpExchange(message: []const u8, want: dhcp.Kind, ms: u64) ?dhcp.Reply {
+/// Send `message` to the DHCP server at `to` (the broadcast address:
+/// every server) and wait for an answer of kind `want`, sending again
+/// each second, for `ms` in all. With the lock held; released while
+/// waiting.
+fn dhcpExchange(to: Ip, message: []const u8, want: dhcp.Kind, ms: u64) ?dhcp.Reply {
     const until = clock.nanos() + ms * std.time.ns_per_ms;
     var again: u64 = 0;
     dhcp_reply = null;
@@ -607,12 +608,55 @@ fn dhcpExchange(message: []const u8, want: dhcp.Kind, ms: u64) ?dhcp.Reply {
             dhcp_reply = null; // an answer to an earlier message
         }
         if (clock.nanos() >= again) {
-            udpSendLocked(packet.IP_BROADCAST, dhcp.CLIENT_PORT, dhcp.SERVER_PORT, message) catch return null;
+            udpSendLocked(to, dhcp.CLIENT_PORT, dhcp.SERVER_PORT, message) catch return null;
             again = clock.nanos() + std.time.ns_per_s;
         }
         _ = waiters.waitTimeoutKillable(&lock, timer.msToTicks(20));
     }
     return null;
+}
+
+/// A number for an exchange nobody else on the wire is likely to use.
+fn newXid(dev: *const netdev.Device) u32 {
+    return @truncate(clock.nanos() ^ std.mem.readInt(u32, dev.mac[2..6], .big));
+}
+
+/// The lease the address came with (null: none, or the address was not
+/// from DHCP), and when to ask again for it if the last ask got no answer.
+pub var lease: ?dhcp.Lease = null;
+var lease_retry_ms: u64 = 0;
+/// The least time between two asks while renewing (RFC 2131 4.4.5: 60
+/// seconds); tests shorten it.
+pub var lease_min_retry_ms: u64 = 60_000;
+/// For tests: what DHCP servers say is not heard, as if none answered
+/// (QEMU's server cannot be stopped).
+pub var dhcp_deaf: bool = false;
+
+/// Take what an ACK said: the address and what goes with it, and the
+/// lease's times from `now_ms`. With the lock held.
+fn takeLease(r: dhcp.Reply, now_ms: u64) void {
+    if (address != r.address) arp = .{}; // another network, maybe: nothing known of it yet
+    address = r.address;
+    // A server that names no netmask: the address's old class would be
+    // the rule; a /24 is what such servers mean in practice.
+    netmask = if (r.netmask != 0) r.netmask else packet.ip(255, 255, 255, 0);
+    gateway = r.router;
+    dns = r.dns;
+    lease_seconds = r.lease;
+    lease = dhcp.Lease.fromReply(r, now_ms);
+    lease_retry_ms = 0;
+}
+
+/// No address any more (a lease run out or refused, one given back).
+/// With the lock held.
+fn dropAddressLocked() void {
+    address = 0;
+    netmask = 0;
+    gateway = 0;
+    dns = 0;
+    lease_seconds = 0;
+    lease = null;
+    arp = .{};
 }
 
 /// Ask for an address with DHCP and take what a server gives: the
@@ -630,16 +674,15 @@ pub fn configure(ms: u64) bool {
     const dev = device orelse return false;
     const before = .{ address, netmask, gateway };
     address = 0;
-    // A number for the exchange nobody else on the wire is likely to use.
-    dhcp_xid = @truncate(clock.nanos() ^ std.mem.readInt(u32, dev.mac[2..6], .big));
+    dhcp_xid = newXid(dev);
     defer dhcp_xid = 0;
     var message: [dhcp.MIN_LEN]u8 = undefined;
     const got: ?dhcp.Reply = blk: {
         var len = dhcp.writeDiscover(&message, dhcp_xid, dev.mac);
-        const offer = dhcpExchange(message[0..len], .offer, ms) orelse break :blk null;
+        const offer = dhcpExchange(packet.IP_BROADCAST, message[0..len], .offer, ms) orelse break :blk null;
         if (offer.kind != .offer or offer.address == 0) break :blk null;
         len = dhcp.writeRequest(&message, dhcp_xid, dev.mac, offer.address, offer.server);
-        const ack = dhcpExchange(message[0..len], .ack, ms) orelse break :blk null;
+        const ack = dhcpExchange(packet.IP_BROADCAST, message[0..len], .ack, ms) orelse break :blk null;
         if (ack.kind != .ack or ack.address != offer.address) break :blk null;
         break :blk ack;
     };
@@ -647,14 +690,120 @@ pub fn configure(ms: u64) bool {
         address, netmask, gateway = before;
         return false;
     };
-    address = r.address;
-    // A server that names no netmask: the address's old class would be
-    // the rule; a /24 is what such servers mean in practice.
-    netmask = if (r.netmask != 0) r.netmask else packet.ip(255, 255, 255, 0);
-    gateway = r.router;
-    dns = r.dns;
-    lease_seconds = r.lease;
     arp = .{}; // another network, maybe: nothing known of it yet
+    takeLease(r, nowMs());
+    return true;
+}
+
+/// What `maintainLease` did.
+pub const LeaseEvent = enum {
+    /// Nothing was due (or there is no lease).
+    nothing,
+    /// The server (renewing) or a server (rebinding) gave the lease again.
+    renewed,
+    /// Asked, and no answer: asked again later (`leaseNextMs`); the
+    /// address stays meanwhile.
+    no_answer,
+    /// A server said no (NAK), or gave another address: the address was
+    /// given up and asked for again from scratch.
+    refused,
+    /// The lease ran out with no answer: the address was given up and
+    /// asked for again from scratch.
+    expired,
+};
+
+/// Keep the lease (RFC 2131 4.4.5): from T1 a REQUEST to the server that
+/// gave it, from T2 to everyone, each waiting up to `ms` for the answer
+/// and sent again later if none came (`dhcp.Lease.nextAt`); at the end
+/// of the lease the address is given up and asked for again
+/// (`configure`). While it asks, the address stays: everything else goes
+/// on. One step, for whatever is due now; from a thread (it waits).
+pub fn maintainLease(ms: u64) LeaseEvent {
+    const event = leaseStep(ms);
+    if (event == .refused or event == .expired) _ = configure(ms);
+    return event;
+}
+
+fn leaseStep(ms: u64) LeaseEvent {
+    udpBind(dhcp.CLIENT_PORT, dhcpIn) catch return .nothing;
+    defer udpUnbind(dhcp.CLIENT_PORT);
+    const held = lock.acquire();
+    defer unlock(held);
+    const dev = device orelse return .nothing;
+    const l = lease orelse return .nothing;
+    const now = nowMs();
+    const to = switch (l.phase(now)) {
+        .bound => return .nothing,
+        .expired => {
+            dropAddressLocked();
+            return .expired;
+        },
+        .renewing => l.server,
+        .rebinding => packet.IP_BROADCAST,
+    };
+    if (now < lease_retry_ms) return .nothing;
+    dhcp_xid = newXid(dev);
+    defer dhcp_xid = 0;
+    var message: [dhcp.MIN_LEN]u8 = undefined;
+    const len = dhcp.writeRenew(&message, dhcp_xid, dev.mac, l.address);
+    const r = dhcpExchange(to, message[0..len], .ack, ms) orelse {
+        // Counted from when it asked, in the phase it asked in: at T2 the
+        // next ask goes to everyone at once.
+        lease_retry_ms = l.nextAt(now, lease_min_retry_ms);
+        return .no_answer;
+    };
+    if (r.kind != .ack or r.address != l.address) {
+        dropAddressLocked();
+        return .refused;
+    }
+    // (A server that does not name itself again is still the one.)
+    var given = r;
+    if (given.server == 0) given.server = l.server;
+    takeLease(given, nowMs());
+    return .renewed;
+}
+
+/// When `maintainLease` has something to do next (milliseconds of
+/// `clock.nanos`); null if there is no lease to keep.
+pub fn leaseNextMs() ?u64 {
+    const held = lock.acquire();
+    defer unlock(held);
+    const l = lease orelse return null;
+    return switch (l.phase(nowMs())) {
+        .bound => l.t1_ms,
+        .renewing, .rebinding => @max(lease_retry_ms, l.t1_ms),
+        .expired => nowMs(),
+    };
+}
+
+/// For tests: the lease runs from now with these times (ms from now), as
+/// if the server had given a short one.
+pub fn leaseShorten(t1_ms: u64, t2_ms: u64, end_ms: u64) void {
+    const held = lock.acquire();
+    defer unlock(held);
+    const now = nowMs();
+    if (lease) |*l| {
+        l.start_ms = now;
+        l.t1_ms = now + t1_ms;
+        l.t2_ms = now + t2_ms;
+        l.end_ms = now + end_ms;
+    }
+    lease_retry_ms = 0;
+}
+
+/// Give the address back to the server that gave it (DHCPRELEASE, RFC
+/// 2131 4.4.6) and have none. False if there was no lease to give back.
+/// From a thread (the server's hardware address may have to be asked).
+pub fn release() bool {
+    const held = lock.acquire();
+    defer unlock(held);
+    const dev = device orelse return false;
+    const l = lease orelse return false;
+    var message: [dhcp.MIN_LEN]u8 = undefined;
+    const len = dhcp.writeRelease(&message, newXid(dev), dev.mac, l.address, l.server);
+    // (Nothing is answered; if it cannot be sent, the lease runs out.)
+    udpSendLocked(l.server, dhcp.CLIENT_PORT, dhcp.SERVER_PORT, message[0..len]) catch {};
+    dropAddressLocked();
     return true;
 }
 

@@ -393,6 +393,11 @@ fn networkDhcp() TestError!void {
     try expectChecks("network DHCP", helpers.networkDhcp());
 }
 
+/// The DHCP lease renewed, rebound, run out and given back.
+fn networkDhcpLease() TestError!void {
+    try expectChecks("network DHCP lease", helpers.networkDhcpLease());
+}
+
 /// The network card sends and receives a frame.
 fn networkCard() TestError!void {
     try expectChecks("network card", helpers.networkArp());
@@ -2474,6 +2479,7 @@ fn runCases() noreturn {
         .{ .name = "the network card: an ARP request for the gateway, its reply by interrupt (virtio-net)", .func = networkCard },
         .{ .name = "the network stack: the gateway answers a ping (ARP, IPv4, ICMP)", .func = networkPing },
         .{ .name = "DHCP: address, netmask, gateway and name server from QEMU's server (UDP, broadcast)", .func = networkDhcp },
+        .{ .name = "DHCP: the lease renewed at T1, from anyone at T2, given up when it runs out, given back (short times)", .func = networkDhcpLease },
         .{ .name = "TCP with the host: 300 KiB out and back, a refusal, a connection from the host answered", .func = networkTcp },
         .{ .name = "UDP to a closed port: ICMP port unreachable (never to a broadcast, limited in rate), ECONNREFUSED on a connected socket", .func = networkUdpRefused },
         .{ .name = "sockets: listen, accept, connect, data, poll and epoll, refusals, over loopback and to the host (ring 3)", .func = socketsProgram },
