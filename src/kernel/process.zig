@@ -725,6 +725,11 @@ pub const SpawnOptions = struct {
     envp: []const []const u8 = &.{},
     /// The working directory it starts in: absolute and normalized.
     cwd: []const u8 = "/",
+    /// The program's interpreter (its dynamic loader), read already: so
+    /// that `buildImage`'s large frame is not on the stack while the
+    /// interpreter is looked up (`execve` reads it first). Null: read
+    /// there.
+    interp_image: ?[]const u8 = null,
 };
 
 /// Count a new process against every ancestor from `parent` up. Fails,
@@ -2055,12 +2060,27 @@ noinline fn loadProgram(root: u64, image: []const u8, limits: elf_image.Limits, 
 /// A function of its own, never inlined, to keep the image and its
 /// headers off the stack frame of `spawn`.
 noinline fn loadInterpreter(root: u64, path: []const u8, limits: elf_image.Limits, regions: *vm_regions.Regions, mmap_top: u64) !elf.Loaded {
-    const node = try lookupFollowing(path);
-    defer vfs.release(&node);
-    const size = vfs.sizeOf(&node);
-    const image = try heap.allocator.alloc(u8, size);
+    // Read in a small frame (the lookup goes deep, through links in the
+    // image), parsed and loaded in another.
+    const image = readWhole(path) catch |e| return switch (e) {
+        error.FileNotFound => error.FileNotFound,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.ReadFailed,
+    };
     defer heap.allocator.free(image);
-    if (vfs.read(&node, 0, image) != size) return error.ReadFailed;
+    return loadInterpreterImage(root, image, limits, regions, mmap_top);
+}
+
+/// The interpreter the program `image` names (`PT_INTERP`), read; null if
+/// it names none. Not inlined: the parsed headers stay out of the frames
+/// around it.
+noinline fn readInterpreterOf(image: []const u8, limits: Limits) !?[]u8 {
+    const img = try elf_image.parse(image, imageLimits(limits));
+    const path = img.interp orelse return null;
+    return try readWhole(path);
+}
+
+noinline fn loadInterpreterImage(root: u64, image: []const u8, limits: elf_image.Limits, regions: *vm_regions.Regions, mmap_top: u64) !elf.Loaded {
     const img = try elf_image.parse(image, limits);
     if (img.interp != null) return error.Unsupported;
     const bias = if (img.dynamic) blk: {
@@ -2177,8 +2197,15 @@ noinline fn loadAndRun(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thre
     const run_argv = if (file.argv) |a| a else argv;
     const run_path = file.run_path orelse path;
 
+    // The interpreter read now, in this frame, not under `buildImage`'s.
+    const interp_image = readInterpreterOf(file.image, p.limits) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.FileNotFound => error.FileNotFound,
+        else => error.NotExecutable,
+    };
+    defer if (interp_image) |i| heap.allocator.free(i);
     // (The working directory does not matter: `path` is absolute.)
-    const img = buildImage(run_path, file.image, .{ .argv = run_argv, .envp = envp }, p.limits) catch |e| return switch (e) {
+    const img = buildImage(run_path, file.image, .{ .argv = run_argv, .envp = envp, .interp_image = interp_image }, p.limits) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.TooLarge => error.TooLarge,
         error.ArgumentsTooLong => error.ArgumentsTooLong,
@@ -2479,7 +2506,7 @@ noinline fn buildImage(name: []const u8, image: []const u8, options: SpawnOption
     var interp_base: u64 = 0;
     var interp_pages: u64 = 0;
     if (program.interp) |path| {
-        const interp = try loadInterpreter(root, path, interp_limits, &regions, mmap_top);
+        const interp = try if (options.interp_image) |read| loadInterpreterImage(root, read, interp_limits, &regions, mmap_top) else loadInterpreter(root, path, interp_limits, &regions, mmap_top);
         first_entry = interp.entry;
         interp_base = interp.bias;
         interp_pages = interp.pages;
