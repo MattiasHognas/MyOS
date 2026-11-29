@@ -284,9 +284,10 @@ for gets a private number.
 
 ### Releases
 
-Every push to `main` that passes all three build-and-test jobs is released
-automatically by the `release` job in `.github/workflows/ci.yml`. Nothing is
-tagged by hand.
+Every push to `main` is released automatically by the `release` job in
+`.github/workflows/ci.yml`. Changes reach `main` through pull requests, whose
+checks are the three build-and-test jobs: a release is a merged pull request.
+Nothing is tagged by hand.
 
 - **Version**: `<major>.<minor>.<patch>`. `<major>.<minor>` is the contents of
   the `VERSION` file; `<patch>` is one more than the highest existing tag

@@ -347,6 +347,9 @@ pub const State = enum {
 /// Which scheduler queue a thread is in.
 pub const Link = enum { none, ready_queue, zombie_list };
 
+/// `Thread.syscall_now` when the thread is in no system call.
+pub const NO_SYSCALL: u64 = ~@as(u64, 0);
+
 /// A kernel thread: a stack, saved registers and scheduling state. A thread
 /// either belongs to a user process or is a pure kernel thread (`process == null`).
 pub const Thread = struct {
@@ -377,6 +380,19 @@ pub const Thread = struct {
     /// A `wake` arrived while the thread was not blocked, so its next
     /// `block` returns at once.
     wake_pending: bool = false,
+    /// The system call it is in (`NO_SYSCALL`: none) and how many it has
+    /// made: what a hung program's threads were doing, for the report.
+    /// Written by the thread itself; read without a lock by the report.
+    syscall_now: u64 = NO_SYSCALL,
+    syscalls: u64 = 0,
+    /// Signals given to a handler of this thread, where its program was
+    /// (the address it will come back to) the last time, and how many
+    /// times in a row that was the same address: a thread that is
+    /// signalled again and again without getting anywhere shows here
+    /// (`process.dumpForPanic`).
+    signals_handled: u64 = 0,
+    signal_at: u64 = 0,
+    signals_at_same: u64 = 0,
     /// Counted in `leaving` (`noteLeaving`), until `exit` counts it as exited.
     leaving: bool = false,
     /// A CPU is executing on this thread's stack: from when it is switched
@@ -939,8 +955,10 @@ fn switchToNext() bool {
         }
     }
     const now = stats.rdtsc();
-    if (prev.run_since != 0) prev.run_cycles += now -% prev.run_since;
-    if (next.ready_since != 0) next.wait_cycles += now -% next.ready_since;
+    // (A thread made ready by another CPU has that CPU's reading in
+    // `ready_since`, which may be a moment ahead of this one's.)
+    if (prev.run_since != 0) prev.run_cycles +|= stats.cyclesSince(now, prev.run_since);
+    if (next.ready_since != 0) next.wait_cycles +|= stats.cyclesSince(now, next.ready_since);
     next.ready_since = 0;
     next.run_since = now;
     next.slices += 1;

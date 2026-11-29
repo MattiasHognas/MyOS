@@ -567,12 +567,11 @@ pub fn schedTotals(p: *Process) struct { run: u64, wait: u64, slices: u64 } {
     const now = @import("stats.zig").rdtsc();
     var t = p.thread_list;
     while (t) |one| : (t = one.proc_next) {
-        r.run += @atomicLoad(u64, &one.run_cycles, .monotonic);
         // A thread on a CPU now: its slice so far counts too, as on Linux.
-        const since = @atomicLoad(u64, &one.run_since, .monotonic);
-        if (@atomicLoad(bool, &one.on_cpu, .monotonic) and since != 0) r.run += now -% since;
-        r.wait += @atomicLoad(u64, &one.wait_cycles, .monotonic);
-        r.slices += @atomicLoad(u64, &one.slices, .monotonic);
+        // (One that got its CPU after `now` was read has none so far.)
+        r.run +|= @import("stats.zig").runSoFar(@atomicLoad(u64, &one.run_cycles, .monotonic), @atomicLoad(bool, &one.on_cpu, .monotonic), @atomicLoad(u64, &one.run_since, .monotonic), now);
+        r.wait +|= @atomicLoad(u64, &one.wait_cycles, .monotonic);
+        r.slices +|= @atomicLoad(u64, &one.slices, .monotonic);
     }
     return r;
 }
@@ -679,6 +678,10 @@ pub fn dumpForPanic(comptime print: fn (comptime []const u8, anytype) void) void
                 where,                                                  th.signal_pending.load(.monotonic), th.signal_mask,
                 if (th.wait_queue != null) ", on a wait queue" else "",
             });
+            if (th.syscall_now != thread.NO_SYSCALL) {
+                print("      in system call {d} (its {d}th)\n", .{ th.syscall_now, th.syscalls });
+            } else print("      in no system call ({d} made)\n", .{th.syscalls});
+            if (th.signals_handled != 0) print("      {d} signals handled, the last at 0x{x}, {d} in a row there\n", .{ th.signals_handled, th.signal_at, th.signals_at_same });
         }
     }
 }
@@ -892,10 +895,8 @@ fn unlinkThread(p: *Process, t: *thread.Thread) void {
         thread.noteLeaving(t); // under the tree lock, with the count: in one or the other
         // Its time stays the process's (`getrusage`), the slice it is in
         // included.
-        const since = @atomicLoad(u64, &t.run_since, .monotonic);
-        const slice_now = if (@atomicLoad(bool, &t.on_cpu, .monotonic) and since != 0) @import("stats.zig").rdtsc() -% since else 0;
-        p.dead_run_cycles += @atomicLoad(u64, &t.run_cycles, .monotonic) + slice_now;
-        p.dead_slices += @atomicLoad(u64, &t.slices, .monotonic);
+        p.dead_run_cycles +|= @import("stats.zig").runSoFar(@atomicLoad(u64, &t.run_cycles, .monotonic), @atomicLoad(bool, &t.on_cpu, .monotonic), @atomicLoad(u64, &t.run_since, .monotonic), @import("stats.zig").rdtsc());
+        p.dead_slices +|= @atomicLoad(u64, &t.slices, .monotonic);
         p.max_pages = @max(p.max_pages, p.pages);
         signal.dropThreadQueue(p, t); // signals for it alone go with it
         return;

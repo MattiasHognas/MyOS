@@ -4456,9 +4456,15 @@ pub fn dispatch(f: *arch.Frame) void {
     }
     const number = f.rax;
     if (trace_errors) return dispatchTraced(f, number);
+    // Which call the thread is in, and how many it has made, for a report
+    // of where everything was when something hangs (`Thread.syscall_now`).
+    const me = thread.current();
+    me.syscall_now = number;
+    me.syscalls +%= 1;
     const start = kstats.syscallStart(number);
     dispatchCall(f);
     if (start) |t| kstats.syscallEnd(number, t); // a call that waits counts its wait
+    me.syscall_now = thread.NO_SYSCALL;
 }
 
 /// `dispatch` with `trace_errors`. Not inlined: its buffer would be in
