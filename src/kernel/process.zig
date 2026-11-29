@@ -1821,6 +1821,19 @@ pub fn hasThread(p: *Process, tid: u64) bool {
     return false;
 }
 
+/// Threads of processes that have exited and are still on their way out:
+/// what will be freed soon (for tests that measure memory).
+pub fn dyingThreads() usize {
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    var n: usize = 0;
+    var p = all_processes;
+    while (p) |one| : (p = one.all_next) {
+        if (one.exit_code != null) n += one.thread_count;
+    }
+    return n;
+}
+
 /// Number of `Process` structures that exist: processes that run, and
 /// exited ones somebody still holds a reference to.
 pub fn liveCount() usize {
@@ -2154,6 +2167,13 @@ pub fn execve(frame: *arch_syscall.Frame, path: []const u8, argv: []const []cons
     defer heap.allocator.free(file.image);
     defer if (file.argv_storage) |a| heap.allocator.free(a);
     defer if (file.argv) |a| heap.allocator.free(a);
+    return loadAndRun(frame, p, me, &file, path, argv, envp);
+}
+
+/// `execve` once the program is read: built into an image and run. Not
+/// inlined: the image is large, and `execve`'s frame is on the stack while
+/// the program is looked up (deep, through links and the image's tar).
+noinline fn loadAndRun(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread, file: *const ProgramFile, path: []const u8, argv: []const []const u8, envp: []const []const u8) ExecError!void {
     const run_argv = if (file.argv) |a| a else argv;
     const run_path = file.run_path orelse path;
 

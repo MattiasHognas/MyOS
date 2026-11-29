@@ -1484,7 +1484,11 @@ pub fn footprint() Footprint {
 fn settle() void {
     const deadline = timer.now() + 10 * timer.HZ;
     var tries: usize = 0;
-    while (thread.exitedCount() != thread.reapedCount()) : (tries += 1) {
+    // Every exited thread reaped, and none left of a process that has
+    // exited: it reports its exit status while the last of its threads
+    // may still be on their way out, and those would be freed later, while
+    // the next part of the case is measured.
+    while (thread.exitedCount() != thread.reapedCount() or process.dyingThreads() != 0) : (tries += 1) {
         if (tries >= 100_000 and (timer.now() >= deadline or tries >= 20_000_000)) return;
         thread.yield();
     }
