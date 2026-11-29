@@ -189,6 +189,19 @@ fn findModule(name: []const u8) ?[]const u8 {
     return null;
 }
 
+/// Ask for the network address with DHCP, on a thread of its own at boot
+/// (it waits for the server), and say what came of it.
+fn netConfigure() void {
+    const stack = kernel.net.stack;
+    const got = stack.configure(4000);
+    var line: [112]u8 = undefined;
+    std.log.scoped(.net).info("{s} ({s})", .{
+        stack.describe(&line),
+        if (got) "from DHCP" else "no DHCP server answered: the address set in the kernel",
+    });
+    kernel.thread.exit();
+}
+
 /// Timer interrupt handler, on every CPU: it runs the timers that are due
 /// (on whichever CPU's interrupt comes first after their deadline), and
 /// lets the scheduler preempt its current thread when the time slice is
@@ -478,6 +491,11 @@ fn kmainOnStack() callconv(.c) noreturn {
             .poll = drivers.virtio_net.poll,
         });
         kernel.net.stack.init(kernel.net.netdev.first().?);
+        // The address is asked for once threads run. Not in the test
+        // kernel: its cases count threads and memory, and ask themselves.
+        if (comptime !build_options.is_test) {
+            _ = kernel.thread.spawn(netConfigure, null) catch log.warn("no thread to ask for a network address", .{});
+        }
     }
 
     idt.register(apic.TIMER_VECTOR, onTick);

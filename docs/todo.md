@@ -913,12 +913,16 @@ Decided 2026-11-27 (`design-beyond-linux.md`, decisions 1 and 2): completion ins
   - Version, header length, total length against the frame, the header checksum (RFC 1071; tested against its example and a real header); options skipped; sent with don't-fragment.
 - [x] Add static IP/netmask/gateway configuration (QEMU user networking: 10.0.2.15/24, gateway 10.0.2.2).
   - Set in `net/stack.zig` (`address`, `netmask`, `gateway`); the next hop is the destination on the subnet, else the gateway.
-- [ ] Add a DHCP client.
+- [x] Add a DHCP client.
+  - `net/dhcp.zig` (messages, host-tested with a server's answer, malformed ones and 50 000 mutated ones) and `stack.configure`: DISCOVER and OFFER, REQUEST and ACK by broadcast from 0.0.0.0, each sent again every second; the address, netmask, gateway and name server taken, the ARP cache emptied. The kernel asks at boot on a thread of its own and logs the result; a kernel test gets 10.0.2.15/24, 10.0.2.2 and 10.0.2.3 from QEMU's server and pings the gateway from it.
+- [ ] Renew the DHCP lease (at half its time from the server that gave it, at seven eighths from anyone), give the address up when it runs out, and release it at shutdown.
+- [ ] No address when no DHCP server answers (now: the one set in the kernel, QEMU's 10.0.2.15/24, stays), and a way to set one by hand (with the sockets' configuration calls, 12.3).
 - [x] Implement ICMP echo (ping).
   - Requests answered; `stack.ping` for the kernel and its tests (QEMU's gateway answers it).
 - [ ] Reassemble IPv4 fragments (dropped for now: nothing sends them to a host doing path MTU discovery), with limits on memory held and time kept.
-- [ ] Implement UDP.
-  - Datagrams are read and written with the pseudo-header checksum (`packet.parseUdp`/`writeUdp`, host-tested); the stack does not deliver or send them yet (with ports, for DHCP and then sockets).
+- [x] Implement UDP.
+  - Datagrams read and written with the pseudo-header checksum (`packet.parseUdp`/`writeUdp`, host-tested); in the stack, a port is taken by a handler in the kernel (`udpBind`; DHCP's is the first) and `udpSend` sends, to one address or to everyone. Sockets on top of it are 12.3.
+- [ ] Answer a datagram for a port nobody has with ICMP "port unreachable" (how a program learns its peer is gone), limited in rate.
 - [ ] Implement TCP handshake, data exchange, close, retransmission, and timeouts: in Zig, smoltcp's state machine as the reference; NewReno, window scaling, timestamps, a real `TIME_WAIT`, keepalive; SACK later. Tested with packetdrill scripts from Linux's tests and a fuzzer on received packets.
 - [ ] Per-core connection tables and accept queues, steered by a hash of the address and port pairs; `SO_REUSEPORT` as the native model.
 - [ ] Replace the sorted list behind kernel timers (2.8) with a heap or a timer wheel before TCP arms several timers per connection.

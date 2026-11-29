@@ -2168,6 +2168,28 @@ pub fn networkPing() u32 {
     return 0;
 }
 
+/// DHCP: QEMU's server gives the address, the netmask, the gateway and
+/// the name server (10.0.2.15/24, 10.0.2.2, 10.0.2.3), and the gateway
+/// answers a ping from the address given. 0 if there is no card.
+pub fn networkDhcp() u32 {
+    _ = netdev.first() orelse return 0;
+    const stack = kernel_root.kernel.net.stack;
+    const ip = kernel_root.kernel.net.packet.ip;
+    // Wrong on purpose, so that what is there afterwards is the server's.
+    stack.netmask = ip(255, 0, 0, 0);
+    stack.gateway = ip(10, 9, 9, 9);
+    if (!stack.configure(3000)) return 1;
+    if (stack.address != ip(10, 0, 2, 15)) return 2;
+    if (stack.netmask != ip(255, 255, 255, 0)) return 3;
+    if (stack.gateway != ip(10, 0, 2, 2)) return 4;
+    if (stack.dns != ip(10, 0, 2, 3)) return 5;
+    if (stack.lease_seconds == 0) return 6;
+    if (!stack.ping(stack.gateway, 0x4d59, 3, 2000)) return 7;
+    // Asked again (as when a lease runs out): the same answer.
+    if (!stack.configure(3000) or stack.address != ip(10, 0, 2, 15)) return 8;
+    return 0;
+}
+
 /// The network card sends and receives: an ARP request for QEMU's gateway
 /// (10.0.2.2, user networking) brings back its reply. 0 if there is no
 /// card (a test kernel without one); else 0, or the first failing check.

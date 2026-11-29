@@ -10,6 +10,9 @@
 
 const std = @import("std");
 
+/// DHCP's messages, carried in UDP.
+pub const dhcp = @import("dhcp.zig");
+
 pub const ETH_HEADER = 14;
 pub const ETH_MIN_FRAME = 60; // without the checksum, which the card adds
 pub const IP_HEADER = 20;
@@ -24,6 +27,8 @@ pub const PROTO_UDP: u8 = 17;
 
 pub const Mac = [6]u8;
 pub const BROADCAST: Mac = @splat(0xFF);
+/// The address that means everyone on this network (the limited broadcast).
+pub const IP_BROADCAST: Ip = 0xFFFF_FFFF;
 
 /// An IPv4 address as the number it is on the wire (big-endian order of
 /// its bytes: 10.0.2.15 is 0x0A00020F).

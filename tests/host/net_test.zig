@@ -130,3 +130,132 @@ test "UDP: written and read back with the pseudo-header; no checksum allowed; co
     try expect(net.parseUdp(buf[0..len], net.ip(10, 0, 2, 16), dst) != null);
     try expect(net.parseUdp(buf[0..7], src, dst) == null);
 }
+
+const dhcp = net.dhcp;
+
+/// A server's answer of `kind` to the exchange `xid` of the card `mac`,
+/// as QEMU's user networking sends it: 10.0.2.15/24, router 10.0.2.2,
+/// name server 10.0.2.3, a day's lease. Its length.
+fn serverReply(buf: []u8, kind: dhcp.Kind, xid: u32, mac: net.Mac) usize {
+    @memset(buf, 0);
+    buf[0] = 2;
+    buf[1] = 1;
+    buf[2] = 6;
+    std.mem.writeInt(u32, buf[4..8], xid, .big);
+    std.mem.writeInt(u32, buf[16..20], net.ip(10, 0, 2, 15), .big);
+    @memcpy(buf[28..34], &mac);
+    @memcpy(buf[236..240], &[_]u8{ 0x63, 0x82, 0x53, 0x63 });
+    const options = [_]u8{
+        53,  1,   @backingInt(kind),
+        54,  4,   10,
+        0,   2,   2,
+        1,   4,   255,
+        255, 255, 0,
+        0, // a pad between options
+        3,
+        4,
+        10,
+        0,
+        2,
+        2,
+        6,
+        8,
+        10,
+        0,
+        2,
+        3,
+        8,
+        8,
+        8,
+        8, // two name servers: the first counts
+        51,
+        4,
+        0,
+        1,
+        0x51,
+        0x80,
+        255,
+    };
+    @memcpy(buf[240..][0..options.len], &options);
+    return 240 + options.len;
+}
+
+test "DHCP: a DISCOVER and a REQUEST as a server expects them" {
+    var buf: [400]u8 = undefined;
+    const mac: net.Mac = .{ 0x52, 0x54, 0, 0x12, 0x34, 0x56 };
+    var len = dhcp.writeDiscover(&buf, 0xDEADBEEF, mac);
+    try expectEqual(@as(usize, dhcp.MIN_LEN), len); // padded to BOOTP's least
+    try expectEqual(@as(u8, 1), buf[0]); // a request
+    try expectEqual(@as(u32, 0xDEADBEEF), std.mem.readInt(u32, buf[4..8], .big));
+    try expectEqual(@as(u8, 0x80), buf[10]); // answers by broadcast
+    try expect(std.mem.eql(u8, buf[28..34], &mac));
+    try expect(std.mem.eql(u8, buf[236..243], &[_]u8{ 0x63, 0x82, 0x53, 0x63, 53, 1, 1 }));
+    try expect(std.mem.indexOfScalar(u8, buf[240..len], 255) != null); // ended
+    // Its own message is not a server's answer.
+    try expect(dhcp.parseReply(buf[0..len], 0xDEADBEEF, mac) == null);
+
+    len = dhcp.writeRequest(&buf, 7, mac, net.ip(10, 0, 2, 15), net.ip(10, 0, 2, 2));
+    try expect(std.mem.eql(u8, buf[240..255], &[_]u8{ 53, 1, 3, 50, 4, 10, 0, 2, 15, 54, 4, 10, 0, 2, 2 }));
+}
+
+test "DHCP: a server's answer read; another exchange's, another card's and malformed ones refused" {
+    var buf: [400]u8 = undefined;
+    const mac: net.Mac = .{ 0x52, 0x54, 0, 0x12, 0x34, 0x56 };
+    const len = serverReply(&buf, .ack, 42, mac);
+    const r = dhcp.parseReply(buf[0..len], 42, mac).?;
+    try expectEqual(dhcp.Kind.ack, r.kind);
+    try expectEqual(net.ip(10, 0, 2, 15), r.address);
+    try expectEqual(net.ip(10, 0, 2, 2), r.server);
+    try expectEqual(net.ip(255, 255, 255, 0), r.netmask);
+    try expectEqual(net.ip(10, 0, 2, 2), r.router);
+    try expectEqual(net.ip(10, 0, 2, 3), r.dns);
+    try expectEqual(@as(u32, 86400), r.lease);
+
+    try expect(dhcp.parseReply(buf[0..len], 43, mac) == null); // another exchange
+    try expect(dhcp.parseReply(buf[0..len], 42, .{ 1, 2, 3, 4, 5, 6 }) == null); // another card
+    try expect(dhcp.parseReply(buf[0..239], 42, mac) == null); // too short
+    var bad = buf;
+    bad[0] = 1; // a request, not a reply
+    try expect(dhcp.parseReply(bad[0..len], 42, mac) == null);
+    bad = buf;
+    bad[237] = 0; // not the cookie
+    try expect(dhcp.parseReply(bad[0..len], 42, mac) == null);
+    bad = buf;
+    bad[241] = 200; // the first option says it is longer than the message
+    try expect(dhcp.parseReply(bad[0..len], 42, mac) == null);
+    bad = buf;
+    bad[240] = 60; // no message type: plain BOOTP
+    try expect(dhcp.parseReply(bad[0..len], 42, mac) == null);
+    // Cut anywhere inside the options: refused or read, never past the end
+    // (the test build checks every index).
+    for (240..len) |cut| _ = dhcp.parseReply(buf[0..cut], 42, mac);
+}
+
+test "DHCP and the packets under it: random and mutated bytes are refused or read, never trusted" {
+    var prng = std.Random.DefaultPrng.init(0x4d794f53);
+    const random = prng.random();
+    const mac: net.Mac = .{ 0x52, 0x54, 0, 0x12, 0x34, 0x56 };
+    var buf: [400]u8 = undefined;
+    for (0..50_000) |_| {
+        var len = serverReply(&buf, .offer, 42, mac);
+        // A few bytes changed, most often among the options; sometimes cut.
+        for (0..random.intRangeAtMost(usize, 1, 4)) |_| {
+            const at = if (random.boolean()) random.intRangeLessThan(usize, 240, len) else random.intRangeLessThan(usize, 0, len);
+            buf[at] = random.int(u8);
+        }
+        if (random.uintLessThan(u8, 4) == 0) len = random.intRangeAtMost(usize, 0, len);
+        _ = dhcp.parseReply(buf[0..len], 42, mac); // the test build checks every index
+        // The same bytes as a frame: every parser on the way up.
+        if (net.parseEthernet(buf[0..len])) |e| {
+            _ = net.parseArp(e.payload);
+            if (net.parseIpv4(e.payload)) |p| {
+                try expect(p.payload.len <= e.payload.len);
+                _ = net.parseIcmp(p.payload);
+                if (net.parseUdp(p.payload, p.src, p.dst)) |u| try expect(u.data.len <= p.payload.len);
+            }
+        }
+        random.bytes(buf[0..64]);
+        if (net.parseIpv4(buf[0..random.intRangeAtMost(usize, 0, 64)])) |p| try expect(p.payload.len <= 64);
+        _ = net.parseUdp(buf[0..random.intRangeAtMost(usize, 0, 64)], 1, 2);
+    }
+}
