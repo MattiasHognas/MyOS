@@ -52,6 +52,12 @@ cd "$(dirname "$0")/.."  # run from the repository root
 
 # Package the test ISO without recursively invoking zig build.
 bash scripts/build.sh --package-test
+# The NVMe test disk, which `zig build` makes with `tools/mkgpt`.
+test_disk="zig-out/disk/nvme-test.img"
+if [[ ! -f "$test_disk" ]]; then
+    echo "$test_disk is missing: run zig build first" >&2
+    exit 1
+fi
 
 out="zig-out/test"
 iso="$out/os.iso"
@@ -82,10 +88,13 @@ boot() {
     local raw="$dir/serial.log"
     log="$dir/serial-clean.log"
 
-    # Use a disposable NVMe test image.
+    # Use a disposable copy of the NVMe test disk `zig build` makes with
+    # `tools/mkgpt` (build.zig: a GPT with two marked partitions), with a
+    # greeting at its very start, in the boot code area of the protective
+    # MBR. The kernel tests read all of it back.
     local disk="$dir/disk.img"
     rm -f "$disk"
-    truncate -s 64M "$disk"
+    cp --sparse=always "$test_disk" "$disk"
     printf 'Hello from the NVMe test disk!' |
         dd of="$disk" conv=notrunc status=none
 
@@ -172,11 +181,15 @@ type_session() {
 }
 
 # The QEMU of `boot`, with its variables.
+# (384 MiB: the test image with its fixtures leaves about 87 MiB free of
+# 256, and the largest program of the tests, the ASP.NET Core API,
+# brought that down to 9 or 10: one job in CI ran out. The kernel test
+# of that program prints how low it got.)
 # (The network is IPv4 only: MyOS has no IPv6 yet, and QEMU's would send
 # router advertisements nobody asked for into tests that time things.)
 run_qemu() {
     timeout --foreground "${timeout_s}s" qemu-system-x86_64 \
-        -machine q35 "${accel[@]}" -cpu "$cpu" -smp "$cpus" -m 256M \
+        -machine q35 "${accel[@]}" -cpu "$cpu" -smp "$cpus" -m 384M \
         -cdrom "$iso" -boot d \
         -display none -monitor none -serial stdio \
         -no-reboot \

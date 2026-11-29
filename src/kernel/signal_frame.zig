@@ -137,7 +137,6 @@ pub const RED_ZONE = 128;
 /// the FXSAVE part) and that it ends where that says.
 pub const FP_XSTATE_MAGIC1: u32 = 0x46505853;
 pub const FP_XSTATE_MAGIC2: u32 = 0x46505845;
-const SW_BYTES_OFFSET = 464;
 /// Size of the FXSAVE part, at whose end the XSAVE header begins.
 pub const LEGACY_SIZE = 512;
 const HEADER_SIZE = 64;
@@ -191,13 +190,39 @@ pub fn place(sp: u64, use_alt: bool, alt: Stack, fp_size: u64) PlaceError!Placem
 /// in the FXSAVE part's software-reserved bytes, the second magic word at
 /// the end.
 pub fn markXsave(area: []u8, xstate_size: u32, xfeatures: u64) void {
-    const sw = area[SW_BYTES_OFFSET..][0..48];
-    @memset(sw, 0);
+    area[SW_BYTES_OFFSET..][0..SW_BYTES].* = xsaveDescription(xstate_size, xfeatures);
+    area[xstate_size..][0..4].* = XSAVE_END;
+}
+
+/// Where in an FP image the description of `xsaveDescription` is, and how
+/// long it is: the bytes of the FXSAVE part that the CPU leaves to software.
+pub const SW_BYTES_OFFSET = 464;
+pub const SW_BYTES = 48;
+
+/// The second magic word, which follows an XSAVE image.
+pub const XSAVE_END: [4]u8 = @bitCast(std.mem.nativeToLittle(u32, FP_XSTATE_MAGIC2));
+
+/// Linux's description of an XSAVE image of `xstate_size` bytes with the
+/// features `xfeatures`: what `markXsave` puts in the image, for a caller
+/// that writes the image and its marks apart (the image straight from the
+/// thread's save area, with no copy of it made to mark).
+pub fn xsaveDescription(xstate_size: u32, xfeatures: u64) [SW_BYTES]u8 {
+    var sw: [SW_BYTES]u8 = @splat(0);
     std.mem.writeInt(u32, sw[0..4], FP_XSTATE_MAGIC1, .little);
     std.mem.writeInt(u32, sw[4..8], xstate_size + 4, .little); // extended_size
     std.mem.writeInt(u64, sw[8..16], xfeatures, .little);
     std.mem.writeInt(u32, sw[16..20], xstate_size, .little);
-    std.mem.writeInt(u32, area[xstate_size..][0..4], FP_XSTATE_MAGIC2, .little);
+    return sw;
+}
+
+/// `hasXsaveMarks` for an image whose `xstate_size` bytes are in `image`
+/// (at least the FXSAVE part) and whose four bytes behind them are `end`.
+pub fn hasXsaveMarksApart(image: []const u8, end: [4]u8, xstate_size: u32) bool {
+    if (image.len < LEGACY_SIZE) return false;
+    const sw = image[SW_BYTES_OFFSET..][0..SW_BYTES];
+    return std.mem.readInt(u32, sw[0..4], .little) == FP_XSTATE_MAGIC1 and
+        std.mem.readInt(u32, sw[16..20], .little) == xstate_size and
+        std.mem.eql(u8, &end, &XSAVE_END);
 }
 
 /// Make an FP image from user memory safe to load: `XRSTOR` and `FXRSTOR`
@@ -221,8 +246,5 @@ pub fn sanitizeFp(area: []u8, xsave: bool, xcr0: u64, mxcsr_mask: u32) void {
 /// load the AVX state from it. Without it only the FXSAVE part is taken.
 pub fn hasXsaveMarks(area: []const u8, xstate_size: u32) bool {
     if (area.len < xstate_size + 4) return false;
-    const sw = area[SW_BYTES_OFFSET..][0..48];
-    return std.mem.readInt(u32, sw[0..4], .little) == FP_XSTATE_MAGIC1 and
-        std.mem.readInt(u32, sw[16..20], .little) == xstate_size and
-        std.mem.readInt(u32, area[xstate_size..][0..4], .little) == FP_XSTATE_MAGIC2;
+    return hasXsaveMarksApart(area[0..xstate_size], area[xstate_size..][0..4].*, xstate_size);
 }

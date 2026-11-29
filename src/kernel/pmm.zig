@@ -99,11 +99,19 @@ pub const PAGE_SIZE = 4096;
 /// atomically; read it as it is.
 pub var free_pages: usize = 0;
 
+/// The fewest pages that were ever free at once since boot, or since it
+/// was last set (to `free_pages`, by whoever wants to know how low a
+/// stretch of work brings the machine): how near the machine came to
+/// having none.
+pub var least_free: usize = std.math.maxInt(usize);
+
 fn addFree(n: isize) void {
     if (n >= 0) {
         _ = @atomicRmw(usize, &free_pages, .Add, @intCast(n), .monotonic);
     } else {
-        _ = @atomicRmw(usize, &free_pages, .Sub, @intCast(-n), .monotonic);
+        const taken: usize = @intCast(-n);
+        const left = @atomicRmw(usize, &free_pages, .Sub, taken, .monotonic) -% taken;
+        _ = @atomicRmw(usize, &least_free, .Min, left, .monotonic);
     }
 }
 

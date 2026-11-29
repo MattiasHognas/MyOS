@@ -20,9 +20,13 @@
 //! retransmit and fast recovery (RFC 5681, 6582), window scaling and
 //! timestamps with PAWS (RFC 7323), probes of a closed window, keepalive,
 //! the closing handshakes with a real TIME-WAIT, and resets checked as
-//! RFC 5961 says. What it does not do yet is in `docs/todo.md` (12.2):
-//! segments out of order are dropped and asked for again (no reassembly
-//! queue, no SACK), every segment is acknowledged at once (no delayed
+//! RFC 5961 says. Segments that arrive out of order are kept in the
+//! receive buffer at their place (a fixed list of the ranges held) and
+//! told to the sender with SACK (RFC 2018); what the peer says it holds
+//! is not sent again. What it does not do yet is in `docs/todo.md`
+//! (12.2): loss recovery by the SACK scoreboard (RFC 6675's pipe; here
+//! NewReno decides what is lost and when, SACK only what is skipped), no
+//! D-SACK, every segment is acknowledged at once (no delayed
 //! acknowledgments), and small writes are not gathered (no Nagle).
 
 const std = @import("std");
@@ -31,8 +35,13 @@ const packet = @import("packet.zig");
 const Ip = packet.Ip;
 
 pub const HEADER = 20;
-/// The most options this writes: MSS, window scale and timestamps in a SYN.
-pub const MAX_OPTIONS = 20;
+/// The most options this writes, and all a header has room for:
+/// timestamps and three SACK blocks (12 + 28), or four blocks without
+/// timestamps (36); a SYN's MSS, window scale, SACK-permitted and
+/// timestamps take 24.
+pub const MAX_OPTIONS = 40;
+/// The most SACK blocks an option holds (RFC 2018: 2 + 8 each in 40 bytes).
+pub const MAX_SACK_BLOCKS = 4;
 /// What fits in an Ethernet frame after the IPv4 and TCP headers.
 pub const DEFAULT_MSS: u16 = 1460;
 /// What a peer that names no MSS is taken to accept (RFC 9293, 3.7.1).
@@ -51,6 +60,11 @@ pub const Flags = packed struct(u8) {
 
 pub const Timestamps = struct { val: u32, ecr: u32 };
 
+/// Sequence numbers `left` up to (not including) `right` that a receiver
+/// holds beyond what it has acknowledged (RFC 2018). As read from the
+/// wire it is only what a peer said: checked before it is used.
+pub const SackBlock = struct { left: u32, right: u32 };
+
 /// A segment as read from the wire, or as it is to be written.
 pub const Segment = struct {
     src_port: u16,
@@ -63,6 +77,9 @@ pub const Segment = struct {
     wscale: ?u8 = null,
     ts: ?Timestamps = null,
     sack_permitted: bool = false,
+    /// The SACK blocks, the first `sack_count` of them.
+    sack: [MAX_SACK_BLOCKS]SackBlock = @splat(.{ .left = 0, .right = 0 }),
+    sack_count: u8 = 0,
     payload: []const u8 = &.{},
 
     /// The sequence numbers it takes: its data, and one each for SYN and FIN.
@@ -122,6 +139,14 @@ pub fn parse(p: []const u8, src: Ip, dst: Ip) ?Segment {
             4 => if (len == 2) {
                 s.sack_permitted = true;
             } else return null,
+            // SACK: two bytes and eight for each block, one at the least
+            // (four at the most fit in a header). The blocks are not
+            // checked here: only the connection knows what makes sense.
+            5 => if (len >= 10 and (len - 2) % 8 == 0) {
+                const count = @min((len - 2) / 8, MAX_SACK_BLOCKS);
+                for (0..count) |i| s.sack[i] = .{ .left = get32(p, at + 2 + 8 * i), .right = get32(p, at + 6 + 8 * i) };
+                s.sack_count = @intCast(count);
+            } else return null,
             8 => if (len == 10) {
                 s.ts = .{ .val = get32(p, at + 2), .ecr = get32(p, at + 6) };
             } else return null,
@@ -150,6 +175,13 @@ pub fn write(buf: []u8, s: Segment, src: Ip, dst: Ip) usize {
         buf[at + 3] = w;
         at += 4;
     }
+    if (s.sack_permitted) {
+        buf[at] = 1;
+        buf[at + 1] = 1;
+        buf[at + 2] = 4;
+        buf[at + 3] = 2;
+        at += 4;
+    }
     if (s.ts) |t| {
         buf[at] = 1;
         buf[at + 1] = 1;
@@ -158,6 +190,19 @@ pub fn write(buf: []u8, s: Segment, src: Ip, dst: Ip) usize {
         put32(buf, at + 4, t.val);
         put32(buf, at + 8, t.ecr);
         at += 12;
+    }
+    // As many blocks as there is room for in the header after the rest.
+    const blocks: usize = @min(@min(s.sack_count, MAX_SACK_BLOCKS), (HEADER + MAX_OPTIONS - at -| 4) / 8);
+    if (blocks != 0) {
+        buf[at] = 1;
+        buf[at + 1] = 1;
+        buf[at + 2] = 5;
+        buf[at + 3] = @intCast(2 + 8 * blocks);
+        for (s.sack[0..blocks], 0..) |b, i| {
+            put32(buf, at + 4 + 8 * i, b.left);
+            put32(buf, at + 8 + 8 * i, b.right);
+        }
+        at += 4 + 8 * blocks;
     }
     put16(buf, 0, s.src_port);
     put16(buf, 2, s.dst_port);
@@ -275,6 +320,99 @@ const Ring = struct {
         self.start = (self.start + n) % @max(self.buf.len, 1);
         self.len -= n;
     }
+
+    /// Write `data` in the free part, `offset` bytes from the front, not
+    /// counted as there yet (`grow` does): what came out of order, put
+    /// where it belongs. `offset + data.len` is at most the buffer's size.
+    fn put(self: *Ring, offset: usize, data: []const u8) void {
+        if (data.len == 0) return;
+        const at = (self.start + offset) % self.buf.len;
+        const first = @min(data.len, self.buf.len - at);
+        @memcpy(self.buf[at..][0..first], data[0..first]);
+        @memcpy(self.buf[0 .. data.len - first], data[first..]);
+    }
+
+    /// Count `n` more bytes as there, put in their place before.
+    fn grow(self: *Ring, n: usize) void {
+        self.len += n;
+    }
+};
+
+/// Ranges of sequence numbers above a base that moves on, in order and
+/// apart (none touches the next), at most `N` of them: on the receiving
+/// side what came out of order and is held, on the sending side what the
+/// peer said it holds (SACK). Each remembers when it last changed, for
+/// the order in which SACK blocks are told. Its user keeps every range
+/// above the base it passes (removing those the base has reached).
+const Ranges = struct {
+    pub const N = 8;
+    pub const Range = struct { left: u32, right: u32, changed: u64 };
+
+    items: [N]Range = undefined,
+    count: u8 = 0,
+    /// Counts changes: the range changed last has the highest `changed`.
+    clock: u64 = 0,
+
+    pub fn slice(self: *const Ranges) []const Range {
+        return self.items[0..self.count];
+    }
+
+    /// Add `left` up to `right` (both above `base`, `left` before `right`),
+    /// merged with every range it overlaps or touches. False if it touches
+    /// none and the list is full: then nothing changes.
+    fn add(self: *Ranges, base: u32, left: u32, right: u32) bool {
+        // Compared as distances from `base`, which do not wrap.
+        var lo = left -% base;
+        var hi = right -% base;
+        var i: usize = 0;
+        while (i < self.count and self.items[i].right -% base < lo) i += 1;
+        var j = i;
+        while (j < self.count and self.items[j].left -% base <= hi) : (j += 1) {
+            lo = @min(lo, self.items[j].left -% base);
+            hi = @max(hi, self.items[j].right -% base);
+        }
+        if (i == j) {
+            if (self.count == N) return false;
+            std.mem.copyBackwards(Range, self.items[i + 1 .. self.count + 1], self.items[i..self.count]);
+            self.count += 1;
+        } else if (j - i > 1) {
+            // Several became one: those after them move down.
+            std.mem.copyForwards(Range, self.items[i + 1 ..][0 .. self.count - j], self.items[j..self.count]);
+            self.count -= @intCast(j - i - 1);
+        }
+        self.clock += 1;
+        self.items[i] = .{ .left = base +% lo, .right = base +% hi, .changed = self.clock };
+        return true;
+    }
+
+    fn removeFirst(self: *Ranges) void {
+        std.mem.copyForwards(Range, self.items[0 .. self.count - 1], self.items[1..self.count]);
+        self.count -= 1;
+    }
+
+    fn clear(self: *Ranges) void {
+        self.count = 0;
+    }
+
+    /// Up to `out.len` of the ranges into `out`, the one changed last
+    /// first; how many.
+    fn newest(self: *const Ranges, out: []SackBlock) usize {
+        var taken: u32 = 0; // a bit for each range already in `out`
+        var n: usize = 0;
+        while (n < out.len and n < self.count) : (n += 1) {
+            var best: usize = 0;
+            var best_changed: u64 = 0;
+            for (self.slice(), 0..) |r, i| {
+                if (taken & (@as(u32, 1) << @intCast(i)) == 0 and r.changed >= best_changed) {
+                    best = i;
+                    best_changed = r.changed;
+                }
+            }
+            taken |= @as(u32, 1) << @intCast(best);
+            out[n] = .{ .left = self.items[best].left, .right = self.items[best].right };
+        }
+        return n;
+    }
 };
 
 pub const Connection = struct {
@@ -315,11 +453,21 @@ pub const Connection = struct {
     /// The right edge of the window last told to the peer (never moved back).
     rcv_adv: u32 = 0,
     fin_received: bool = false,
+    /// What came beyond a gap, held in `rx`'s free part at its place: a
+    /// byte numbered `q` is `rx.len + (q - rcv_nxt)` bytes in. Every range
+    /// starts after `rcv_nxt` and ends within `rx`'s free part, so holding
+    /// it moves no window edge, and closing the gap only counts it in.
+    held: Ranges = .{},
 
-    // Window scaling and timestamps, agreed in the handshake.
+    // Window scaling, timestamps and SACK, agreed in the handshake.
     snd_wscale: u4 = 0,
     rcv_wscale: u4 = 0,
     ts_ok: bool = false,
+    sack_ok: bool = false,
+    /// What the peer said it holds beyond `snd_una` (its SACK blocks,
+    /// checked): not sent again. Every range starts after `snd_una` and
+    /// ends at the most at the end of `tx`'s data (never on the FIN).
+    sacked: Ranges = .{},
     ts_recent: u32 = 0,
     /// We opened (sent the first SYN): the options are offered, not echoed.
     active: bool = false,
@@ -419,6 +567,9 @@ pub const Connection = struct {
             self.ts_recent = t.val;
             self.mss -= 12; // each segment carries the option
         }
+        // Offered when we open, and so agreed if the answer has it too;
+        // when we answer, echoed if offered.
+        self.sack_ok = syn.sack_permitted;
         // A SYN's window is never scaled.
         self.snd_wnd = syn.window;
         self.snd_wl1 = syn.seq;
@@ -516,6 +667,8 @@ pub const Connection = struct {
         self.fast_retransmit = false;
         self.ack_pending = false;
         self.tx.len = 0;
+        self.held.clear();
+        self.sacked.clear();
     }
 
     // -----------------------------------------------------------------
@@ -622,27 +775,37 @@ pub const Connection = struct {
             }
         }
 
-        // Its data, if it starts where we are (what overlaps what we have
-        // is skipped); out of order, it is dropped and asked for again.
+        // Its data: if it starts where we are, taken (what overlaps what
+        // we have is skipped); if beyond, held until the gap before it is
+        // filled.
         var took_all = true;
         if (s.payload.len != 0) {
             switch (self.state) {
                 .established, .fin_wait_1, .fin_wait_2 => {
-                    const skip = self.rcv_nxt -% s.seq;
-                    if (seqLe(s.seq, self.rcv_nxt) and skip < s.payload.len) {
-                        const data = s.payload[skip..];
-                        const n = self.rx.push(data);
-                        self.rcv_nxt +%= @intCast(n);
-                        took_all = n == data.len;
-                    } else took_all = seqLe(s.seq, self.rcv_nxt); // all of it old, or a gap before it
+                    if (seqLe(s.seq, self.rcv_nxt)) {
+                        const skip = self.rcv_nxt -% s.seq;
+                        if (skip < s.payload.len) {
+                            const data = s.payload[skip..];
+                            const n = self.rx.push(data);
+                            self.rcv_nxt +%= @intCast(n);
+                            took_all = n == data.len;
+                        } // else all of it old
+                    } else {
+                        self.hold(s.seq, s.payload, wnd);
+                        took_all = false; // a gap before it
+                    }
                     self.ack_pending = true;
                 },
                 else => {}, // the peer has closed: it has nothing to send
             }
         }
 
-        // Its FIN, once everything before it is here.
-        if (s.flags.fin and took_all and s.seq +% @as(u32, @intCast(s.payload.len)) == self.rcv_nxt) {
+        // Its FIN, once everything before it is here. Anything held is
+        // beyond the peer's last byte, which a peer cannot send: dropped.
+        // Otherwise what is held after the data just taken is counted in.
+        const fin_now = s.flags.fin and took_all and s.seq +% @as(u32, @intCast(s.payload.len)) == self.rcv_nxt;
+        if (fin_now) self.held.clear() else self.deliverHeld();
+        if (fin_now) {
             switch (self.state) {
                 .established => self.state = .close_wait,
                 .fin_wait_1 => self.state = .closing,
@@ -654,6 +817,41 @@ pub const Connection = struct {
                 self.rcv_nxt +%= 1;
             }
             self.ack_pending = true;
+        }
+    }
+
+    /// Data that starts beyond `rcv_nxt`: put at its place in `rx`, past
+    /// what came in order, as far as the window `wnd` and the room there
+    /// reach (what is beyond is dropped, as it would be in order). Dropped
+    /// whole if the list of ranges held is full and it touches none.
+    fn hold(self: *Connection, seq: u32, data: []const u8, wnd: u32) void {
+        const off = seq -% self.rcv_nxt;
+        const limit: u32 = @intCast(@min(wnd, self.rx.free()));
+        if (off == 0 or off >= limit) return;
+        const n: u32 = @min(@as(u32, @intCast(data.len)), limit - off);
+        if (!self.held.add(self.rcv_nxt, seq, seq +% n)) return;
+        // (Bytes already held are written again, with what should be the
+        // same: a sequence number has one place, whatever brought it.)
+        self.rx.put(self.rx.len + off, data[0..n]);
+    }
+
+    /// What is held from `rcv_nxt` on, now that the gap before it is
+    /// filled: counted into `rx`, where it already is, in order.
+    fn deliverHeld(self: *Connection) void {
+        while (self.held.count != 0 and seqLe(self.held.items[0].left, self.rcv_nxt)) {
+            const right = self.held.items[0].right;
+            self.held.removeFirst();
+            if (seqLt(self.rcv_nxt, right)) {
+                const n = right -% self.rcv_nxt;
+                // Never so (a range ends within the free part), but not
+                // believed blindly: what does not fit is not counted.
+                if (n > self.rx.free()) {
+                    self.held.clear();
+                    return;
+                }
+                self.rx.grow(n);
+                self.rcv_nxt = right;
+            }
         }
     }
 
@@ -795,6 +993,10 @@ pub const Connection = struct {
             }
         }
 
+        // What the peer says it holds beyond what it acknowledged.
+        while (self.sacked.count != 0 and seqLe(self.sacked.items[0].left, self.snd_una)) self.sacked.removeFirst();
+        if (self.sack_ok and self.syn_acked) self.takeSack(s);
+
         // The peer's window, from the newest segment (RFC 9293, 3.10.7.4).
         if (seqLt(self.snd_wl1, s.seq) or (self.snd_wl1 == s.seq and seqLe(self.snd_wl2, s.ack))) {
             const was = self.snd_wnd;
@@ -813,11 +1015,54 @@ pub const Connection = struct {
         return true;
     }
 
+    /// The SACK blocks of `s`, as far as they make sense: each must be of
+    /// data sent and not acknowledged, and the first unacknowledged byte
+    /// is missing whatever a block says (the acknowledgment says so).
+    /// Older blocks (D-SACK, RFC 2883), reversed or empty ones, ones
+    /// beyond what was sent, and ones that find the list full are passed
+    /// over: forgetting what the peer holds only costs sending it again.
+    fn takeSack(self: *Connection, s: Segment) void {
+        const data_end = self.snd_una +% @as(u32, @intCast(self.tx.len));
+        for (s.sack[0..@min(s.sack_count, MAX_SACK_BLOCKS)]) |b| {
+            if (!(seqLt(self.snd_una, b.left) and seqLt(b.left, b.right) and seqLe(b.right, self.snd_max))) continue;
+            // Not the FIN: it is sent again until it is acknowledged.
+            const right = if (seqLt(data_end, b.right)) data_end else b.right;
+            if (!seqLt(b.left, right)) continue;
+            _ = self.sacked.add(self.snd_una, b.left, right);
+        }
+    }
+
+    /// The SACK blocks an acknowledgment carries now: the ranges held,
+    /// the one changed last first (RFC 2018, 4), three with timestamps
+    /// and four without (what fits in the header).
+    fn sackBlocks(self: *const Connection, out: *[MAX_SACK_BLOCKS]SackBlock) u8 {
+        if (!self.sack_ok) return 0;
+        const most: usize = if (self.ts_ok) 3 else 4;
+        return @intCast(self.held.newest(out[0..most]));
+    }
+
+    /// `data` into `s`, and as many of its SACK blocks as still fit: the
+    /// options beyond the timestamps and the data together are at most
+    /// the MSS, or the packet would not fit the path. Data comes first: a
+    /// full segment carries no blocks, and the acknowledgments without
+    /// data (which a receiver of out-of-order data mostly sends) all of
+    /// them. (Taking the blocks' room off the data instead, as Linux
+    /// does, cuts every segment sent again into a big one and a small
+    /// one: a third more segments on the tests' lossy wire.)
+    fn withData(self: *const Connection, s: *Segment, data: []const u8) void {
+        s.payload = data;
+        const room = @as(usize, self.mss) -| data.len;
+        s.sack_count = @intCast(@min(s.sack_count, (room -| 4) / 8));
+    }
+
     fn enterTimeWait(self: *Connection, now: u64) void {
         self.state = .time_wait;
         self.time_wait_deadline = now + self.config.time_wait;
         self.rto_deadline = null;
         self.keep_deadline = null;
+        // Nothing more is taken in (and the owner may free `rx` now).
+        self.held.clear();
+        self.sacked.clear();
     }
 
     // -----------------------------------------------------------------
@@ -852,6 +1097,11 @@ pub const Connection = struct {
                     const flight = self.snd_max -% self.snd_una;
                     self.ssthresh = @max(flight / 2, 2 * @as(u32, self.mss));
                     self.cwnd = self.mss;
+                    // What the peer said it holds is skipped when going
+                    // back, the first time. A peer may drop what it held
+                    // (RFC 2018, 8): after a second timeout in a row
+                    // everything is sent again.
+                    if (self.retries > 1) self.sacked.clear();
                 }
                 self.in_recovery = false;
                 self.fast_retransmit = false;
@@ -879,10 +1129,12 @@ pub const Connection = struct {
             // Offered when we open; echoed only if the peer offered.
             if (self.active or self.ts_ok) s.ts = .{ .val = @truncate(now), .ecr = if (flags.ack) self.ts_recent else 0 };
             if (self.active or self.rcv_wscale != 0 or self.snd_wscale != 0) s.wscale = self.rcv_wscale;
+            s.sack_permitted = if (flags.ack) self.sack_ok else self.active;
         } else {
             const wnd = self.window();
             s.window = @intCast(@min(wnd >> self.rcv_wscale, 0xFFFF));
             if (self.ts_ok) s.ts = .{ .val = @truncate(now), .ecr = self.ts_recent };
+            if (flags.ack) s.sack_count = self.sackBlocks(&s.sack);
         }
         if (flags.ack) {
             s.ack = self.rcv_nxt;
@@ -894,7 +1146,7 @@ pub const Connection = struct {
     }
 
     /// The next segment to put on the wire, written into `buf` (at least
-    /// `HEADER + MAX_OPTIONS` and a segment of data: 1500 bytes is
+    /// `HEADER + MAX_OPTIONS` and a segment of data: 1600 bytes is
     /// enough); its length, or null if there is nothing to send now.
     /// Called until it says null, after every `receive`, after what the
     /// program did, and when `nextDeadline` has come.
@@ -924,15 +1176,17 @@ pub const Connection = struct {
             else => {},
         }
 
-        // The first unacknowledged segment again, whatever the windows say.
+        // The first unacknowledged segment again, whatever the windows
+        // say; as far as the first range the peer says it holds.
         if (self.fast_retransmit) {
             self.fast_retransmit = false;
-            const n: usize = @min(self.tx.len, self.mss);
+            var n: usize = @min(self.tx.len, self.mss);
+            if (self.sacked.count != 0) n = @min(n, self.sacked.items[0].left -% self.snd_una);
             if (n != 0 or (self.finSent() and !self.fin_acked)) {
                 var s = self.header(now, self.snd_una, .{ .ack = true });
                 const data = buf[HEADER + MAX_OPTIONS ..][0..n];
                 self.tx.peek(0, data);
-                s.payload = data;
+                self.withData(&s, data);
                 if (n == self.tx.len and self.finSent() and !self.fin_acked) s.flags.fin = true;
                 self.timing = false;
                 if (self.rto_deadline == null) self.rto_deadline = now + self.rto;
@@ -942,20 +1196,34 @@ pub const Connection = struct {
 
         // New data, as far as the peer's window and the congestion window
         // allow. A closed window with nothing on the wire is probed with
-        // one byte, sent again by the retransmission timer.
+        // one byte, sent again by the retransmission timer. Going back
+        // over what was sent after a timeout, what the peer holds is
+        // skipped. (It still counts as on the wire for the congestion
+        // window, as it did when it was sent again: RFC 6675's pipe, which
+        // would not count it, sent more into a lossy wire and lost more.)
+        for (self.sacked.slice()) |r| {
+            if (seqLe(r.left, self.snd_nxt) and seqLt(self.snd_nxt, r.right)) self.snd_nxt = r.right;
+        }
         const sent_data = self.sentData();
         const unsent: u32 = @as(u32, @intCast(self.tx.len)) - sent_data;
         const flight = self.snd_nxt -% self.snd_una;
         var allowed = @min(self.snd_wnd, self.cwnd) -| flight;
         if (self.snd_wnd == 0 and flight == 0) allowed = 1;
-        const n: usize = @min(@min(unsent, allowed), self.mss);
+        var n: usize = @min(@min(unsent, allowed), self.mss);
+        // Up to the next range the peer holds.
+        for (self.sacked.slice()) |r| {
+            if (seqLt(self.snd_nxt, r.left)) {
+                n = @min(n, r.left -% self.snd_nxt);
+                break;
+            }
+        }
         const fin_now = self.fin_queued and !self.finSent() and n == unsent;
         if (n != 0 or fin_now) {
             const seq = self.snd_nxt;
             var s = self.header(now, seq, .{ .ack = true, .fin = fin_now });
             const data = buf[HEADER + MAX_OPTIONS ..][0..n];
             self.tx.peek(sent_data, data);
-            s.payload = data;
+            self.withData(&s, data);
             if (n != 0 and n == unsent) s.flags.psh = true; // the last of what the program wrote
             self.snd_nxt +%= @as(u32, @intCast(n)) + @intFromBool(fin_now);
             self.sent(now, seq);

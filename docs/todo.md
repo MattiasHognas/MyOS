@@ -794,11 +794,16 @@ Decided 2026-11-27 (`design-beyond-linux.md`, decision 3): the disk is a copy-on
 Off the critical path (programs can ship in the initrd). It does not depend on milestone 10 and can be taken any time after milestone 6.
 
 ### 11.1 Block-device layer
-- [ ] Define a generic block-device interface for read/write/capacity/block size.
-- [ ] Add device registration and consistent I/O error reporting.
-- [ ] Validate LBA ranges, buffer sizes, and alignment.
-- [ ] No block cache of its own: the page cache of 11.4 is the cache for block devices too (decision 3), so it is built before anything writes through a cache (FAT32 in 11.8 relies on it for flush ordering). The block layer has write and flush, and is uncached until then.
-- [ ] Test the block layer on the host against a fake in-memory device: bounds, sizes, alignment, error propagation, and cache hits, eviction and flush.
+- [x] Define a generic block-device interface for read/write/capacity/block size.
+  - Done 2026-11-29: `src/kernel/block/device.zig`: a `Device` (name, block size, capacity in blocks) over a driver's `Ops` (read, write or none for a read-only device, flush or none), with `readBytes`/`writeBytes` for byte ranges through one block of scratch; a device in memory (`memory.zig`).
+- [x] Add device registration and consistent I/O error reporting.
+  - Done 2026-11-29: `registry.zig`, a table of 32 devices by name (`table.zig`) behind the `block_registry` spinlock, added and never removed, held only to add or find one. One error set for every device (`OutOfRange`, `BadBuffer`, `Io`, `ReadOnly`, `NoDevice`): a driver's failure comes back as it is. The NVMe disk is registered as `nvme0n1` at boot (`drivers/nvme_block.zig`, read-only until 11.2), and `disks.addDisk` registers its GPT partitions and lists them in the log.
+- [x] Validate LBA ranges, buffer sizes, and alignment.
+  - Done 2026-11-29: `Device.check`, before the driver sees a request: at least one block, all on the device (no overflow), a buffer exactly the blocks' size; a block size that is a power of two of at least 512, checked at registration. The NVMe driver now also refuses a namespace whose sector size is not 512 to 4096 bytes.
+- [x] No block cache of its own: the page cache of 11.4 is the cache for block devices too (decision 3), so it is built before anything writes through a cache (FAT32 in 11.8 relies on it for flush ordering). The block layer has write and flush, and is uncached until then.
+  - Done 2026-11-29: every call goes to the driver; `flush` is in the interface (a partition's flushes its disk).
+- [x] Test the block layer on the host against a fake in-memory device: bounds, sizes, alignment, error propagation, and flush (there is no cache to test: decision 3).
+  - Done 2026-11-29: `tests/host/block_test.zig` (a fake that records what the driver was asked and fails on demand; the byte-range helpers; partitions, also ones claiming more than they have; the table's names and limits), and a kernel test of a partitioned disk in memory, registered, written through its partitions, with the kernel's memory compared before and after.
 - [ ] Stress-test I/O from every CPU at once (several programs reading and writing files on the disk, and later sockets), as 3.4 stress-tests memory and processes.
 
 ### 11.2 NVMe
@@ -812,10 +817,14 @@ Off the critical path (programs can ship in the initrd). It does not depend on m
 - [ ] Test repeated and boundary-crossing reads/writes using disposable images, including write-then-read-back and persistence across a reboot (storage write tests, moved from 1.2).
 
 ### 11.3 Partition discovery
-- [ ] Parse GPT headers and partition entries.
-- [ ] Verify GPT checksums and bounds.
-- [ ] Expose partitions as block devices.
-- [ ] Test corrupted and empty partition tables.
+- [x] Parse GPT headers and partition entries.
+  - Done 2026-11-29: `src/kernel/block/gpt.zig`: the protective MBR (required, as Linux does by default), the primary header, then the backup in the last block if the primary or its array fails; when the primary is used the backup it names is checked too, and a damaged or different backup is logged. Names from UTF-16 to UTF-8; at most 128 partitions, an entry array of at most 1 MiB, read a block at a time through one block of scratch.
+- [x] Verify GPT checksums and bounds.
+  - Done 2026-11-29: signature, revision, header size, header CRC32, entry-array CRC32, entry size (a power of two, 128 to 4096), every block a header names on the disk and outside the usable range, partitions inside the usable range and the disk, none overlapping; checked arithmetic throughout.
+- [x] Expose partitions as block devices.
+  - Done 2026-11-29: `partition.zig`: a window of its disk that checks a request against its own length, adds its offset and passes it to the disk, which checks it again. Registered as Linux names them (`nvme0n1p1`); the QEMU tests find the test disk's two partitions through NVMe.
+- [x] Test corrupted and empty partition tables.
+  - Done 2026-11-29: `tests/host/gpt_test.zig`: each field damaged in one copy and in both, a damaged backup, blank and foreign disks, a disk too small or truncated, an empty table, 512- and 4096-byte blocks, entry sizes, more than 128 partitions, and 20 000 rounds of random damage with a fixed seed that never yield a partition off the disk.
 
 ### 11.4 Page cache and the promises
 - [ ] One page cache, keyed by file and page, shared by `read`, `write` and `mmap` (`MAP_SHARED` dirty pages found through the page tables); the block cache of 11.1 is this cache for block devices. Write-back by a thread, on a timer and above a dirty threshold no larger than Linux's.
@@ -853,7 +862,9 @@ Off the critical path (programs can ship in the initrd). It does not depend on m
 - [ ] Test filesystem integrity from both MyOS and Linux after writes.
 
 ### 11.9 Reproducible disk fixtures
-- [ ] Generate disposable GPT/FAT32 disk images with scripts.
+- [x] Generate disposable GPT disk images.
+  - Done 2026-11-29: `tools/mkgpt` writes a GPT (protective MBR, both headers and arrays) with the kernel's own code, onto an image it makes sparse with `--size` or an existing one, for 512- or 4096-byte blocks, with marked partitions on request; the same command line makes the same bytes. `zig build` makes the QEMU tests' NVMe disk with it (`zig-out/disk/nvme-test.img`); a host test reads its output back with the kernel's parser, and `sfdisk --verify` accepts it.
+- [ ] Generate disposable FAT32 disk images.
 - [ ] Populate fixtures using Linux `mkfs.fat`/`mcopy` tools.
 - [ ] Check MyOS writes by remounting/inspecting the image from Linux.
 - [ ] Run read/write regressions in CI, never against real user disks.
@@ -934,10 +945,14 @@ Decided 2026-11-27 (`design-beyond-linux.md`, decisions 1 and 2): completion ins
 - [ ] `/fixtures/dotnet-hello-static` sometimes never finishes in CI's four-CPU boot under emulation (the test watchdog, 90 s): seen three times on 2026-11-29, once in a Debug job and then in the Debug and the ReleaseSafe job of one run; never in ReleaseFast, never on the development machine (300 runs in a loop there, also with QEMU held to two host CPUs). Each time the runtime was stopping its threads for a collection: one thread parked in the suspension handler, one taking the suspension signal (35) again and again, the suspender in a short sleep. Not explained.
   - Ruled out as stated: "the signal's way back is slower than the suspender waits". With 400 microseconds added to every `sigreturn` the program still ran every time.
   - What the next one will say (since 2026-11-29, in the report of a hang or panic, `process.dumpForPanic`): for each thread, the system call it is in and how many it has made, how many signals it has handled, where its program was at the last one, and how many times in a row that was the same place. A thread signalled again and again at one address is getting nowhere; one whose address moves is being asked too often.
-- [ ] Take the heap allocation out of `sigreturn` and of signal delivery (a buffer for the saved extended state, allocated and freed for every signal), and measure a signal's round trip against Linux (`tools/bench`).
+- [x] Take the heap allocation out of `sigreturn` and of signal delivery (a buffer for the saved extended state, allocated and freed for every signal), and measure a signal's round trip against Linux (`tools/bench`).
+  - Done 2026-11-30: the FP image goes straight between the thread's save area and the frame on the program's stack, with Linux's marks of an XSAVE image written apart; no copy on the heap either way. While a thread fills its save area itself and has not loaded it (`Thread.fpu_filling`), a switch neither saves the registers over it nor loads it. `tools/bench` has `signal_roundtrip` (a signal to the calling thread, its handler, `rt_sigreturn`): 779 ns before, 508 ns after, Linux 489 ns (4 CPUs under KVM). Tests: `/test/signals` changes, unmarks, drops and breaks the FP image in the frame, and makes 3000 round trips beside a process that uses the same registers; the kernel test runs it once more with a switch forced each time a thread has filled its area and not loaded it, which fails without the rule.
 - [x] Seen once (2026-11-29, four CPUs under emulation, host busy), not reproduced in ten more boots: the "GS base" case found the CPU's kernel stack top (`percpu.kernel_rsp`) not to be the running thread's. The check now prints both, the TSS's and the idle thread's when it fails; find which switch leaves it behind.
   - Done 2026-11-29: no switch leaves it behind. Seen a second time, the report said the stack top was 0 on the boot CPU, in the task state segment too: it was set by a switch only, and the boot thread had not yet had to wait for anything on that CPU (the other CPUs had run what it started before it looked). Nothing runs in ring 3 before a switch, so no entry ever used it. `thread.adoptBootStack` now tells the boot CPU of the boot thread's stack, as `adoptCpu` does on the others. The first case of the kernel tests checks it before anything makes the thread wait; it fails without the change.
-- [ ] TCP: keep segments that arrive out of order (a reassembly queue with a limit) and tell the sender with SACK; now they are dropped and sent again.
+- [x] TCP: keep segments that arrive out of order (a reassembly queue with a limit) and tell the sender with SACK; now they are dropped and sent again.
+  - Done 2026-11-29 (`net/tcp.zig`): data beyond `rcv_nxt` and inside the window is put at its place in the receive ring, past what came in order, with a list of up to eight ranges held (merged when they touch; a segment that touches none when the list is full is dropped), and counted in without a copy when the gap before it fills; the window's edges do not move. SACK (RFC 2018): offered in our SYN, echoed only if offered; every acknowledgment carries the ranges held, the one changed last first, three blocks with timestamps and four without, as many as fit beside its data within the MSS. The sender keeps up to eight ranges the peer said it holds (checked: blocks reversed, empty, old, beyond what was sent or at the first unacknowledged byte are passed over; never over the FIN): fast retransmit sends the hole only up to the first, and going back after a timeout skips them (forgotten after a second timeout in a row, as a peer may drop what it held). `MAX_OPTIONS` is 40. Host tests step by step for the queue (a gap, several gaps, overlaps, repeats, a full list, the window's edge, TIME-WAIT with the buffers taken away), the option read and written and malformed, the blocks an acknowledgment carries, and the sender's skipping; the fuzzer adds random SACK blocks and data out of order and checks both lists. The lossy-wire test took 1260, 1310 and 1042 segments (2, 10 and 25 % lost) and takes about 660-700 now, with SACK or without; it is held to at most 850, 850 and 800. Each behaviour was broken on purpose once to see a test fail.
+- [ ] TCP: loss recovery by the SACK scoreboard (RFC 6675: the pipe, holes sent again in one round trip, loss found by what is SACKed rather than by three repeated acknowledgments). Now NewReno decides what is lost and when; SACK only says what to skip. Tried once: not counting SACKed bytes as on the wire outside fast recovery sent more into the tests' lossy wire and lost more (about 890 segments instead of 650 at 10 %), so it needs the whole algorithm, not that part.
+- [ ] TCP: D-SACK (RFC 2883: tell the sender of a segment that came twice) and keeping a FIN that arrives out of order (now the data of its segment is held and the FIN dropped, to come again).
 - [ ] TCP: delayed acknowledgments (every second segment, or 40 ms) and Nagle's algorithm with `TCP_NODELAY`; now every segment is acknowledged at once and small writes go out as they come.
 - [ ] TCP: a limit on half-open connections with SYN cookies when a listener's queue is full.
 - [ ] TCP: run packetdrill's scripts from Linux's tests against the core (a runner on the host that plays a script's packets and calls).
@@ -974,7 +989,8 @@ Decided 2026-11-27 (`design-beyond-linux.md`, decisions 1 and 2): completion ins
   - After two changes (`http-after-loopback-inline.csv`): a loopback segment is taken in when the call that sent it lets go of the stack's lock (a few rounds; the rest goes to TCP's thread), and a change wakes only who waits for that connection, listener or datagram socket. One connection: Go 16 800 against 14 300 (1.17 times), ASP.NET Core 12 100 against 12 000 (the same). With two and four connections MyOS's numbers are lower than Linux's (0.54 to 0.88), which says more about the busy host than about MyOS: to be measured again on an idle one.
 - [ ] The stack's one lock is still waited for 4.5 million times in that run (3.4 s in all): the per-CPU tables below, and a lock per connection.
 - [ ] Measure connections made and closed per second too (`accept`, the handshake, TIME-WAIT): not done, the benchmark keeps its connections open.
-- [ ] The test image is 173 MB with the .NET fixtures, in a machine of 256 MB: 90 MiB free at boot. Keep the big fixtures out of the image that the memory tests run in, or give the test machine more memory, before another large fixture comes.
+- [x] The test image is 173 MB with the .NET fixtures, in a machine of 256 MB: 90 MiB free at boot. Keep the big fixtures out of the image that the memory tests run in, or give the test machine more memory, before another large fixture comes.
+  - Done 2026-11-30: the test machine has 384 MiB (`scripts/test-qemu.sh`). With 256 the ASP.NET Core case brought free memory down to 9 or 10 MiB, and a Debug job in CI ran out; with 384 about 140 MiB stay free. The case prints the memory free before it and at the least (`pmm.least_free`), and a process ended for want of memory is reported with its pages, its limit and the machine's free pages.
 - [ ] The ASP.NET Core case is run once and its memory is not compared (the other server cases run twice and compare): do so once the .NET runtime's start is faster under emulation or the watchdog is per case.
 - [ ] Implement `ping` and a small TCP client.
 - [ ] Implement a minimal HTTP client or server.
