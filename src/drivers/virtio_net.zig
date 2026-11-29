@@ -147,7 +147,9 @@ fn mapCap(d: pci.Device, kind: u8, extra: ?*u32) ?usize {
     return null;
 }
 
-fn setupQueue(index: u16, writable: bool) !Queue {
+/// Set up queue `index` in `q` (in place: a queue with its buffer list is
+/// too large to be copied about on a kernel stack).
+noinline fn setupQueue(q: *Queue, index: u16, writable: bool) !void {
     wr16(common, C_QUEUE_SELECT, index);
     const offered = rd16(common, C_QUEUE_SIZE);
     if (offered == 0) return error.NoQueue;
@@ -158,7 +160,7 @@ fn setupQueue(index: u16, writable: bool) !Queue {
     const desc_page = pmm.allocZeroed() orelse return error.OutOfMemory;
     const rings_page = pmm.allocZeroed() orelse return error.OutOfMemory;
     const rings: [*]u8 = pmm.physToVirt(rings_page);
-    var q: Queue = .{
+    q.* = .{
         .index = index,
         .size = size,
         .desc = @ptrCast(@alignCast(pmm.physToVirt(desc_page))),
@@ -180,7 +182,6 @@ fn setupQueue(index: u16, writable: bool) !Queue {
     wr64(common, C_QUEUE_DESC, desc_page);
     wr64(common, C_QUEUE_DRIVER, rings_page);
     wr64(common, C_QUEUE_DEVICE, rings_page + 2048);
-    return q;
 }
 
 /// Find a virtio-net device and bring it up: false if there is none or it
@@ -224,11 +225,11 @@ pub fn init() bool {
     msix.enable(table);
     wr16(common, C_CONFIG_MSIX, 0xFFFF);
 
-    rx = setupQueue(0, true) catch return fail("receive queue");
+    setupQueue(&rx, 0, true) catch return fail("receive queue");
     wr16(common, C_QUEUE_MSIX, 0);
     if (rd16(common, C_QUEUE_MSIX) != 0) return fail("receive queue's interrupt refused");
     wr16(common, C_QUEUE_ENABLE, 1);
-    tx = setupQueue(1, false) catch return fail("transmit queue");
+    setupQueue(&tx, 1, false) catch return fail("transmit queue");
     wr16(common, C_QUEUE_MSIX, 0xFFFF); // given back buffers are looked at when sending
     wr16(common, C_QUEUE_ENABLE, 1);
 

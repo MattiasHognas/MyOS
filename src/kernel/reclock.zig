@@ -57,7 +57,7 @@ var locks: ?*Lock = null;
 /// (`flock`'s buckets: a change to one file's locks wakes the waiters for
 /// it, and the few whose file shares the bucket).
 fn queueOf(key: Key) *WaitQueue {
-    const h = std.hash.Wyhash.hash(1, std.mem.asBytes(&key));
+    const h = ((@as(u64, key.a) ^ (@as(u64, key.b) *% 0x9E37_79B9_7F4A_7C15)) *% 0x9E37_79B9_7F4A_7C15 >> 32);
     return &released[h % BUCKETS];
 }
 var released: [BUCKETS]WaitQueue = @splat(.{});
