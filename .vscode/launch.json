@@ -33,8 +33,7 @@
       "postDebugTask": "MyOS: Stop QEMU (debug)",
       "targetCreateCommands": [
         "target create ${workspaceFolder}/zig-out/bin/kernel.elf",
-        "target modules add ${workspaceFolder}/zig-out/bin/sh.elf",
-        "target modules add ${workspaceFolder}/zig-out/bin/hello.elf"
+        "target modules add ${workspaceFolder}/zig-out/bin/test-hello.elf"
       ],
       "processCreateCommands": [
         "gdb-remote localhost:1234"

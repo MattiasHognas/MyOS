@@ -282,7 +282,7 @@ pub fn argumentsTooLong() bool {
     defer heap.allocator.free(many);
     @memset(many, "y");
     for ([_][]const []const u8{ &.{ "p", long }, many }) |argv| {
-        if (process.spawnPath("/bin/hello", .{ .argv = argv })) |p| {
+        if (process.spawnPath("/test/hello", .{ .argv = argv })) |p| {
             _ = waitUntilGone(p);
             return false;
         } else |e| {
@@ -1800,7 +1800,7 @@ pub fn memoryExhaustion() u32 {
         if (thread.spawn(neverRuns, null)) |_| {
             failed = 20;
         } else |_| {}
-        if (process.spawnPath("/bin/hello", .{})) |p| {
+        if (process.spawnPath("/test/hello", .{})) |p| {
             process.release(p);
             failed = 21;
         } else |e| {
@@ -1821,7 +1821,7 @@ pub fn memoryExhaustion() u32 {
     return if (footprint().eql(before)) 0 else 28;
 }
 
-/// Start `/bin/hello` again and again, each time letting one more page
+/// Start `/test/hello` again and again, each time letting one more page
 /// allocation succeed before the allocator starts failing, until a start
 /// succeeds. Every failed start must report out-of-memory and leave nothing
 /// behind, whichever allocation it was that failed: a page table, a page of
@@ -1840,7 +1840,7 @@ pub fn spawnAllocationFailures(failures: *usize) u32 {
         const flags = cpu.saveAndDisableInterrupts();
         const before = footprint();
         pmm.fail_after = n;
-        const result = process.spawnPath("/bin/hello", .{ .parent = parent });
+        const result = process.spawnPath("/test/hello", .{ .parent = parent });
         pmm.fail_after = null;
         if (result) |p| {
             const counted = parent.descendants;
@@ -3327,7 +3327,7 @@ var par_first_failure: Atomic(usize) = .init(0);
 fn programRunner() void {
     const programs = [_]struct { path: []const u8, want: u64 }{
         .{ .path = "/test/fpu", .want = 0 }, // every x87/SSE/AVX register, across switches
-        .{ .path = "/bin/hello", .want = 0 },
+        .{ .path = "/test/hello", .want = 0 },
         .{ .path = "/test/preempt", .want = 0 }, // long syscalls, registers checked after each
         .{ .path = "/test/open_count", .want = 201 },
         .{ .path = "/test/div_zero", .want = process.EXIT_KILLED }, // a fault kills it, wherever it runs
@@ -3781,7 +3781,7 @@ pub fn processWaiting() u32 {
 
     // Nobody waits: the reference is given up while it runs, and it is
     // freed when it ends.
-    const detached = process.spawnPath("/bin/hello", .{}) catch return 17;
+    const detached = process.spawnPath("/test/hello", .{}) catch return 17;
     process.release(detached);
     if (process.liveCount() != live + 1) return 18;
     if (!untilLive(live)) return 19;
@@ -3870,7 +3870,7 @@ pub fn lifecycleStress(rounds: usize) u32 {
         // Starts that fail: no such file, not a program, over a limit.
         if (runProgram("/does/not/exist") != null) return 8;
         if (runProgram("/etc/motd") != null) return 9;
-        if (spawnError("/bin/hello", .{ .max_pages = 6 }) == null) return 10;
+        if (spawnError("/test/hello", .{ .max_pages = 6 }) == null) return 10;
         // Killed by the kernel (one in ten rounds: each prints a fault report).
         if (round % 10 == 0 and runProgram("/test/div_zero") != process.EXIT_KILLED) return 11;
         // A chain that is cut off by a limit, each parent waiting on its child.

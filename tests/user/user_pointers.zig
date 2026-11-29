@@ -116,7 +116,7 @@ export fn userPointersMain(entry_rsp: u64) callconv(.c) noreturn {
     // A large read starting one byte before a page boundary crosses at least
     // two boundaries (the file is larger than a page; its size depends on the
     // build mode) and leaves the byte before the buffer alone.
-    const elf = lib.open("/bin/hello");
+    const elf = lib.open("/test/hello");
     expect(elf == 3); // 27
     @memset(&big, 0);
     const n = lib.read(elf, big[PAGE - 1 ..]);
@@ -127,7 +127,7 @@ export fn userPointersMain(entry_rsp: u64) callconv(.c) noreturn {
     // A read whose buffer runs into unmapped memory stores what fits (in the
     // kernel's 256-byte steps), returns the short count and moves the offset
     // by exactly that: the next read continues where it stopped.
-    const again = lib.open("/bin/hello");
+    const again = lib.open("/test/hello");
     expect(again == 3); // 30
     expect(lib.syscall(Sys.read, again, STACK_TOP - 512, 4096) == 512); // 31
     expect(std.mem.eql(u8, tail[0..512], big[PAGE - 1 ..][0..512])); // 32

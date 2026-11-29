@@ -87,9 +87,6 @@ pub fn build(b: *std.Build) void {
         .target = user_target,
         .optimize = optimize,
     });
-    const exe_hello = userProgram(b, "hello", "app/hello.zig", 0x80_0000, user_target, optimize);
-    exe_hello.root_module.addImport("abi", abi);
-    b.installArtifact(exe_hello);
 
     // MyOS's own programs: ordinary Linux programs, built with the Zig
     // standard library for x86_64-linux, packaged as /usr/bin/<name>.
@@ -111,6 +108,7 @@ pub fn build(b: *std.Build) void {
     inline for (.{
         "sh", "init",  "echo", "cat",   "ls",    "pwd", "mkdir", "rmdir",
         "rm", "clear", "true", "false", "sleep", "env", "kill",  "ps",
+        "wc", "head",
     }) |name| {
         const exe = b.addExecutable(.{
             .name = "bin-" ++ name,
@@ -137,24 +135,6 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(bench_exe);
-    // A few utilities in plain C, built as any Linux toolchain builds them
-    // (Zig's clang and musl, statically linked), packaged next to them.
-    const musl_target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl });
-    inline for (.{ "wc", "head" }) |name| {
-        const exe = b.addExecutable(.{
-            .name = "bin-" ++ name,
-            .root_module = b.createModule(.{
-                .target = musl_target,
-                .optimize = .ReleaseSmall,
-                .link_libc = true,
-                .strip = true,
-            }),
-            .linkage = .static,
-        });
-        exe.root_module.addCSourceFile(.{ .file = b.path("app/c/" ++ name ++ ".c"), .flags = &.{ "-std=c11", "-Wall", "-Werror" } });
-        b.installArtifact(exe);
-    }
-
     // User-mode test programs, packaged into the test initrd as /test/<name>.
     const user_lib = b.createModule(.{
         .root_source_file = b.path("app/lib.zig"),
@@ -173,6 +153,7 @@ pub fn build(b: *std.Build) void {
         "clock",      "jobs",        "errors",     "sigqueue",       "flock",
         "hugepages",  "rseq",        "memfd",      "fifo",           "inotify",
         "robust",     "view",        "rights",     "ids",        "sockets",
+        "hello",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);
@@ -258,6 +239,18 @@ pub fn build(b: *std.Build) void {
     });
     const coverage_step = b.step("coverage", "Run host tests under kcov and write zig-out/coverage");
     coverage_step.dependOn(&install_coverage.step);
+
+    // The host's end of the network tests (`tools/net-peer`): a program
+    // for this machine, started by scripts/test-qemu.sh for each suite boot.
+    const net_peer = b.addExecutable(.{
+        .name = "net-peer",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/net-peer/main.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    b.installArtifact(net_peer);
 
     // scripts/test-qemu.sh packages already installed binaries; it never calls zig build.
     const run_qemu = b.addSystemCommand(&.{ "bash", "scripts/test-qemu.sh" });
@@ -465,9 +458,8 @@ fn kernelArtifact(
 }
 
 /// Build the user program `name`.elf from `root`, linked at address `base`.
-/// `sh` and `hello` get different bases so a debugger can load the symbols of
-/// both at once (docs/debugging.md); the kernel accepts any address from
-/// 64 KiB up to the region reserved for the user stack.
+/// The kernel accepts any address from 64 KiB up to the region reserved for
+/// the user stack; the test programs all use one (docs/debugging.md).
 fn userProgram(
     b: *std.Build,
     name: []const u8,

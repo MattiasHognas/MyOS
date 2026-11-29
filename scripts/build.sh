@@ -54,7 +54,6 @@ ln -s usr/bin "$initrd/sbin"
 ln -s usr/lib "$initrd/lib"
 ln -s usr/lib64 "$initrd/lib64"
 
-cp zig-out/bin/hello.elf "$initrd/usr/bin/hello"
 # MyOS's own programs, Linux programs built with Zig's standard library.
 for f in zig-out/bin/bin-*; do
     name=$(basename "$f")

@@ -212,7 +212,7 @@ Notes:
 - With KVM, use hardware breakpoints only. With `--no-kvm` (TCG) both kinds work.
 - To debug a test program, add its symbols: `add-symbol-file zig-out/bin/test-files.elf`
   (they are linked at fixed addresses and keep their debug info in Debug
-  builds), or `add-symbol-file zig-out/bin/hello.elf`. MyOS's own programs
+  builds). MyOS's own programs
   (`bin-*`) are built stripped, to keep the image small; build one without
   `.strip = true` in `build.zig` to debug it.
 
@@ -242,12 +242,11 @@ task's terminal.
 - The task uses `--no-kvm` so that editor breakpoints work before the kernel is
   loaded (see the notes above), so the OS runs slower than a normal run.
 - "MyOS: Debug kernel + user programs (QEMU)" also loads the symbols of
-  `sh.elf` and `hello.elf`, so breakpoints in `app/` work in the same session
-  as kernel breakpoints. Each user program is linked at its own address
-  (`sh` at `0x400000`, `hello` at `0x800000`, see `build.zig`), which is what
-  lets the debugger tell them apart. For a new user program, give it a free
-  address in `build.zig` and add a `target modules add` line to
-  `.vscode/launch.json`.
+  `test-hello.elf`, so breakpoints in a test program work in the same session
+  as kernel breakpoints. The test programs are all linked at `0x400000`
+  (`build.zig`), so the debugger can have the symbols of one of them at a
+  time: change the `target modules add` line in `.vscode/launch.json` to
+  the one you are after.
 - User programs keep their symbols and debug info in Debug builds only
   (`strip` in `build.zig`), so this needs the default `scripts/build.sh` build.
 - Stepping over a syscall does not follow it

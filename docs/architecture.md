@@ -74,9 +74,9 @@ The initrd is a tar archive built by `scripts/build.sh`: MyOS's programs in
 and `/fixtures/*` in the test image. The programs are ordinary Linux
 programs: `init`, the shell and the commands are built with Zig's standard
 library for `x86_64-linux` (`app/bin/`, sharing `app/util.zig` and
-`app/sh_words.zig`), `wc` and `head` are C built against musl (`app/c/`).
-Only `/usr/bin/hello` and the test programs use MyOS's own small runtime
-(`app/lib.zig`).
+`app/sh_words.zig`). Everything in the system is Zig. Only the test
+programs (`tests/user/`, `/test/*` in the test image) use MyOS's own small
+runtime (`app/lib.zig`), which calls the kernel without a standard library.
 
 ## Address-space layout
 

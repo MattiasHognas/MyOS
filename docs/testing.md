@@ -41,8 +41,8 @@ scenario. The scenario name reaches the kernel through QEMU's fw_cfg device
 | `text_alias` | Writes to kernel code through the direct map of physical memory | Exit code 1, `Page fault` with error 0x3 and CR2 in the direct map, frame `#0` in `writeTextThroughDirectMap` (kernel code is read-only under every address) |
 
 The suites have a network card on QEMU's user networking, and a peer on
-the host (`tests/net/peer.py`, started by the script for each suite boot;
-needs `python3`): an echo server the kernel connects to, whose port it is
+the host (`tools/net-peer`, started by the script for each suite boot;
+built by `zig build`): an echo server the kernel connects to, whose port it is
 told through fw_cfg, and a caller that connects to a host port QEMU
 forwards to the guest's port 8080. The script checks what the peer saw
 (`zig-out/test/<scenario>/peer.log`) as well as what the kernel reports.

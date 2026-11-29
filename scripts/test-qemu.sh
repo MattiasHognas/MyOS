@@ -89,13 +89,14 @@ boot() {
     printf 'Hello from the NVMe test disk!' |
         dd of="$disk" conv=notrunc status=none
 
-    # The suites talk TCP with the host (`tests/net/peer.py`): an echo
-    # server there, whose port the kernel is told, and a caller that
-    # connects to a port QEMU forwards to the guest's 8080.
+    # The suites talk with the host (`tools/net-peer`, built by `zig
+    # build`): echo servers there, whose port the kernel is told, and a
+    # caller and a web client that connect to a port QEMU forwards to the
+    # guest's 8080.
     local forward="" peer_args=() peer_pid=""
-    if [[ "$told" == tests* ]] && command -v python3 >/dev/null; then
+    if [[ "$told" == tests* && -x zig-out/bin/net-peer ]]; then
         rm -f "$dir/peer.ports" "$dir/peer.log"
-        python3 tests/net/peer.py "$dir/peer.ports" "$dir/peer.log" &
+        zig-out/bin/net-peer "$dir/peer.ports" "$dir/peer.log" &
         peer_pid=$!
         local waited=0
         while [[ ! -s "$dir/peer.ports" ]] && ((waited++ < 100)); do sleep 0.05; done
@@ -265,8 +266,8 @@ expect_case_output() {
     # The deepest use of an emergency stack (a debug trap that ends a process) is reported and under its warning level.
     expect_line '^MYOS_IST_PEAK bytes=[1-9][0-9]* of=4096$'
     expect_line '^\[PASS\] emergency stack usage below the warning level$'
-    # TCP with the host: what the host's end saw (`tests/net/peer.py`).
-    if command -v python3 >/dev/null; then
+    # The network with the host: what the host's end saw (`tools/net-peer`).
+    if [[ -x zig-out/bin/net-peer ]]; then
         local peer_log="$out/$scenario/peer.log"
         grep -qx 'echo: 307200 bytes' "$peer_log" 2>/dev/null || fail "the host's echo server did not see 300 KiB come and go ($peer_log: $(tr '\n' ';' <"$peer_log" 2>/dev/null))"
         grep -qx 'caller: ok' "$peer_log" 2>/dev/null || fail "the host's caller got no answer from the kernel ($peer_log)"
@@ -541,7 +542,7 @@ run_scenario() {
             expect_line '^MYOS_SHELL_DONE status=0$'
             expect_line '^hello world$'
             expect_line '^ +[1-9][0-9]*$' # ls /bin | wc -l
-            expect_line '^ +17$' # the motd's bytes, counted by a C program in a pipeline
+            expect_line '^ +17$' # the motd's bytes, counted in a pipeline
             expect_line '^ +3$' # words
             expect_line '^1$'
             expect_line '^/root$'

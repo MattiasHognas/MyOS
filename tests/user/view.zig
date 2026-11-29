@@ -123,7 +123,7 @@ pub fn main() noreturn {
         expect(view(&.{ dir, "/test" }) == 0 and stat("/dev/null") == lib.err(.NOENT), 24);
         expect(view(&.{"relative"}) == lib.err(.INVAL), 25);
         // A program outside it cannot be run; one inside can.
-        expect(lib.run("/bin/hello") == lib.err(.NOENT), 26);
+        expect(lib.run("/bin/true") == lib.err(.NOENT), 26);
         // A child of the child sees the same.
         const grandchild = lib.syscall(Sys.fork, 0, 0, 0);
         if (grandchild == 0) lib.exit(if (stat("/etc/motd") == lib.err(.NOENT) and stat(inside) == 0) 0 else 1);

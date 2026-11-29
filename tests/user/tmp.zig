@@ -265,7 +265,7 @@ pub fn main() noreturn {
     expect(lib.syscall6(Sys.mknodat, CWD, @intFromPtr("fifo"), S.IFIFO | 0o600, 0, 0, 0) == 0 and call1(Sys.unlink, "fifo") == 0, 95);
 
     // --- A program copied here runs from here.
-    const src = open("/bin/hello", O.RDONLY);
+    const src = open("/test/hello", O.RDONLY);
     const dst = open("hello", O.WRONLY | O.CREAT);
     while (true) {
         const n = lib.read(src, &buf);
@@ -275,14 +275,14 @@ pub fn main() noreturn {
     }
     _ = lib.close(src);
     _ = lib.close(dst);
-    expect(stat("hello").?.size == stat("/bin/hello").?.size, 102);
+    expect(stat("hello").?.size == stat("/test/hello").?.size, 102);
     // Made 0644: no execute bit, so it may not run (EACCES, as on Linux
     // even for root), and access(X_OK) says so; chmod +x, and it runs.
     expect(stat("hello").?.mode & 0o777 == 0o644 and lib.run("hello") == lib.err(.ACCES), 170);
     expect(lib.syscall(Sys.access, @intFromPtr("hello"), abi.ACCESS.X_OK, 0) == lib.err(.ACCES), 171);
-    expect(lib.syscall(Sys.access, @intFromPtr("/bin/hello"), abi.ACCESS.X_OK, 0) == 0, 172); // the image's modes
+    expect(lib.syscall(Sys.access, @intFromPtr("/test/hello"), abi.ACCESS.X_OK, 0) == 0, 172); // the image's modes
     expect(lib.syscall(Sys.access, @intFromPtr("/etc/motd"), abi.ACCESS.X_OK, 0) == lib.err(.ACCES), 173);
-    expect(stat("/etc/motd").?.mode & 0o777 == 0o644 and stat("/bin/hello").?.mode & 0o111 != 0, 174);
+    expect(stat("/etc/motd").?.mode & 0o777 == 0o644 and stat("/test/hello").?.mode & 0o111 != 0, 174);
     expect(lib.syscall(Sys.chmod, @intFromPtr("hello"), 0o755, 0) == 0, 175);
     expect(lib.syscall(Sys.access, @intFromPtr("hello"), abi.ACCESS.X_OK, 0) == 0, 176);
     expect(lib.run("hello") == 0 and lib.run("./hello") == 0, 103);
@@ -293,7 +293,7 @@ pub fn main() noreturn {
     // Root gives it to anyone; `stat` says so (`/test/ids` has the rest).
     expect(lib.syscall(Sys.chown, @intFromPtr("hello"), 1000, 7) == 0 and stat("hello").?.uid == 1000 and stat("hello").?.gid == 7, 179);
     expect(lib.syscall(Sys.lchown, @intFromPtr("hello"), 0, 0) == 0, 180);
-    expect(lib.syscall(Sys.chown, @intFromPtr("/bin/hello"), 0, 0) == lib.err(.ROFS), 181);
+    expect(lib.syscall(Sys.chown, @intFromPtr("/test/hello"), 0, 0) == lib.err(.ROFS), 181);
     expect(lib.syscall(Sys.chown, @intFromPtr("missing"), 0, 0) == lib.err(.NOENT), 182);
     expect(lib.syscall6(Sys.fchownat, CWD, @intFromPtr("hello"), 0, 0, 0, 0) == 0, 183);
     expect(lib.syscall6(Sys.fchownat, CWD, @intFromPtr("hello"), 0, 0, 0x8000, 0) == lib.err(.INVAL), 184);

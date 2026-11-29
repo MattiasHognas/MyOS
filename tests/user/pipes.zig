@@ -177,9 +177,9 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.dup3, twin, twin, 0) == lib.err(.INVAL), 22);
     expect(lib.syscall(Sys.dup2, twin, 16, 0) == lib.err(.BADF), 23); // past the table
     expect(lib.syscall(Sys.dup2, 77, 5, 0) == lib.err(.BADF), 24);
-    const other = lib.open("/bin/hello");
+    const other = lib.open("/test/hello");
     expect(other == 3, 25);
-    expect(lib.syscall(Sys.dup3, twin, other, 0) == other, 26); // replaces /bin/hello
+    expect(lib.syscall(Sys.dup3, twin, other, 0) == other, 26); // replaces /test/hello
     expect(lib.read(other, buf[0..1]) == 1 and buf[0] == '!', 27); // "Welcome to MyOS!": the shared offset
     expect(lib.syscall(Sys.fcntl, twin, F_DUPFD, 12) == 12, 28);
     expect(lib.syscall(Sys.fcntl, twin, F_DUPFD, 12) == 13, 29);

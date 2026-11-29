@@ -25,10 +25,10 @@ fn fail(code: u64) noreturn {
     lib.exit(code);
 }
 
-/// Read `/bin/hello` to the end in large reads and return a checksum of it
+/// Read `/test/hello` to the end in large reads and return a checksum of it
 /// and its size.
 fn readAll(total: *u64) u64 {
-    const fd = checked.call3(Sys.open, @intFromPtr("/bin/hello"), 0, 0, .{ .flags = 0x4C5 }) orelse fail(1);
+    const fd = checked.call3(Sys.open, @intFromPtr("/test/hello"), 0, 0, .{ .flags = 0x4C5 }) orelse fail(1);
     if (lib.isError(fd)) fail(2);
     var sum: u64 = 0xcbf29ce484222325;
     while (true) {

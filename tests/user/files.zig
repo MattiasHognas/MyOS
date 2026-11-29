@@ -228,7 +228,7 @@ pub fn main() noreturn {
     expect(!lib.isError(rel) and lib.read(rel, buf[0..7]) == 7 and std.mem.eql(u8, buf[0..7], "Welcome"), 130);
     _ = lib.close(rel);
     expect(lib.syscall6(Sys.newfstatat, etc, @intFromPtr("./motd"), @intFromPtr(&st), 0, 0, 0) == 0 and st.size == 17, 131);
-    expect(lib.syscall6(Sys.newfstatat, etc, @intFromPtr("../bin/hello"), @intFromPtr(&st), 0, 0, 0) == 0, 132);
+    expect(lib.syscall6(Sys.newfstatat, etc, @intFromPtr("../test/hello"), @intFromPtr(&st), 0, 0, 0) == 0, 132);
     expect(lib.syscall6(Sys.newfstatat, etc, @intFromPtr("../../../etc/motd"), @intFromPtr(&st), 0, 0, 0) == 0, 133); // ".." stops at the root
     expect(lib.syscall(Sys.openat, etc, @intFromPtr("nothing"), 0) == lib.err(.NOENT), 134);
     expect(lib.syscall(Sys.openat, motd_for_dents, @intFromPtr("x"), 0) == lib.err(.NOTDIR), 135); // a file is no place to start
@@ -290,15 +290,15 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.lstat, @intFromPtr("/bin"), @intFromPtr(&st), 0) == 0 and st.mode & S.IFMT == S.IFLNK and st.size == 7, 181);
     expect(kind("/bin") == S.IFDIR and kind("/sbin") == S.IFDIR and kind("/lib") == S.IFDIR and kind("/lib64") == S.IFDIR, 182); // followed
     expect(kind("/bin/sh") == S.IFREG and kind("/usr/bin/sh") == S.IFREG and kind("/bin/") == S.IFDIR, 183);
-    expect(statOf("/bin/hello").?.ino == statOf("/usr/bin/hello").?.ino, 184); // one file, two ways
-    const by_link = lib.open("/bin/hello");
+    expect(statOf("/bin/true").?.ino == statOf("/usr/bin/true").?.ino, 184); // one file, two ways
+    const by_link = lib.open("/bin/true");
     expect(!lib.isError(by_link) and lib.read(by_link, buf[0..4]) == 4 and std.mem.eql(u8, buf[0..4], "\x7fELF"), 185);
     _ = lib.close(by_link);
-    expect(lib.run("/bin/entry_regs") == lib.err(.NOENT) and lib.run("/bin/hello") == 0, 186); // started through a link
+    expect(lib.run("/bin/entry_regs") == lib.err(.NOENT) and lib.run("/bin/true") == 0, 186); // started through a link
     // Not followed where Linux does not: the last part of O_NOFOLLOW,
     // unlink and rename, and a path ending in a slash is followed after all.
     expect(lib.syscall(Sys.open, @intFromPtr("/bin"), abi.O.NOFOLLOW, 0) == lib.err(.LOOP), 187);
-    expect(!lib.isError(lib.syscall(Sys.open, @intFromPtr("/bin/hello"), abi.O.NOFOLLOW, 0)), 188); // only the last part counts
+    expect(!lib.isError(lib.syscall(Sys.open, @intFromPtr("/bin/true"), abi.O.NOFOLLOW, 0)), 188); // only the last part counts
     expect(lib.syscall(Sys.unlink, @intFromPtr("/bin"), 0, 0) == lib.err(.ROFS) and lib.syscall(Sys.rmdir, @intFromPtr("/bin"), 0, 0) == lib.err(.NOTDIR), 189);
     expect(lib.syscall(Sys.lstat, @intFromPtr("/bin/"), @intFromPtr(&st), 0) == 0 and st.mode & S.IFMT == S.IFDIR, 190);
     // In a listing, a link is a link.

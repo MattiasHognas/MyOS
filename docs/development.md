@@ -143,7 +143,7 @@ whatever is in `zig-out/bin`.
 
 | Path | Contents |
 | --- | --- |
-| `zig-out/bin/` | `kernel.elf`, `kernel-test.elf`, user programs (`hello.elf`, `sh.elf`, `test-*.elf`) |
+| `zig-out/bin/` | `kernel.elf`, `kernel-test.elf`, the system's programs (`bin-*`, put at `/usr/bin/<name>`), test programs (`test-*.elf`, at `/test/<name>` in the test image), `net-peer` (the host's end of the network tests) |
 | `os.iso`, `iso_root/`, `initrd/` | Bootable image and the files packed into it (from `scripts/build.sh`) |
 | `disk.img` | Empty 64 MiB NVMe disk for `scripts/run-qemu.sh`; kept between builds, delete it to recreate |
 | `zig-out/test/` | Test ISO and per-scenario serial logs (`<scenario>/serial.log`) |
@@ -179,7 +179,7 @@ window. Keys come from the QEMU window (PS/2 keyboard) and from the serial
 line (your terminal). `init` starts the shell (`/bin/sh`): pipelines,
 redirection, `;`, `&&`, `||`, quotes and `$VARIABLES`; `cd`, `pwd`,
 `export` and `exit` built in, and `ls`, `cat`, `echo`, `mkdir`, `rm`,
-`ps`, `wc`, `head` and the rest in `/usr/bin` (`app/bin/`, `app/c/`). When
+`ps`, `wc`, `head` and the rest in `/usr/bin` (`app/bin/`). When
 the shell ends, `init` starts a new one. Quit QEMU by closing the window,
 or with Ctrl+A X on the serial line.
 
@@ -217,13 +217,21 @@ space are in [architecture](architecture.md).
 
 ### Adding a user program
 
-1. Create `app/<name>.zig`: import `lib.zig`, set `pub const panic = lib.panic;`
-   and export `_start` (see `app/hello.zig`).
-2. Add it in `build.zig` next to `hello`: `userProgram(b, "<name>",
-   "app/<name>.zig", <link address>, user_target, optimize)`, with the `abi`
-   import that `lib.zig` needs. User programs are built for baseline x86-64
-   with SSE2; the kernel is built without SSE.
-3. Copy it into the initrd in `scripts/build.sh` (`cp zig-out/bin/<name>.elf "$initrd/bin/<name>"`).
+The system's programs are written in Zig, as ordinary Linux programs with
+Zig's standard library (no C, and no other language: what cannot be Zig
+for some reason is a shell script).
+
+1. Create `app/bin/<name>.zig` with `pub fn main(init: std.process.Init.Minimal) u8`
+   (see `app/bin/cat.zig`); `app/util.zig` has the system calls and the
+   small helpers the commands share.
+2. Add its name to the list in `build.zig` (next to `"cat"`). It is built
+   for `x86_64-linux`, stripped, and installed as `zig-out/bin/bin-<name>`;
+   `scripts/build.sh` puts every `bin-*` at `/usr/bin/<name>`.
+
+A test program (`/test/<name>`, in the test image only) is
+`tests/user/<name>.zig` with MyOS's own small runtime (`app/lib.zig`): see
+`tests/user/hello.zig`, and add its name to the test programs' list in
+`build.zig`.
 
 ### Waiting, locking and time in kernel code
 

@@ -46,7 +46,7 @@ const implemented = [_]u64{
 };
 /// Paths a call may be given. Never this program or the shell: one would
 /// recurse, the other waits for the keyboard.
-const paths = [_][*:0]const u8{ "/etc/motd", "/bin/hello", "/test/entry_regs", "/does/not/exist", "" };
+const paths = [_][*:0]const u8{ "/etc/motd", "/test/hello", "/test/entry_regs", "/does/not/exist", "" };
 /// What console writes of valid memory print.
 const line = "fuzz fuzz fuzz fuzz fuzz fuzz fuzz fuzz fuzz fuzz fuzz fuzz\n";
 const text: *const [16 * line.len]u8 = blk: {

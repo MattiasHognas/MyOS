@@ -121,7 +121,7 @@ fn memoryExhaustion() TestError!void {
     const failed = helpers.memoryExhaustion();
     if (failed != 0) report("memory exhaustion check", failed);
     try check(failed == 0);
-    try expectProgram("/bin/hello"); // the kernel is fine afterwards
+    try expectProgram("/test/hello"); // the kernel is fine afterwards
 }
 
 /// True if `e` is `error.TooLarge`.
@@ -132,7 +132,7 @@ fn tooLarge(e: ?anyerror) bool {
 /// Starting a process fails cleanly at every single allocation it makes,
 /// and so do allocating a kernel stack and growing the heap.
 fn spawnAllocationFailures() TestError!void {
-    try expectProgram("/bin/hello"); // warm up: the heap may grow
+    try expectProgram("/test/hello"); // warm up: the heap may grow
     var failures: usize = 0;
     const failed = helpers.spawnAllocationFailures(&failures);
     if (failed != 0) {
@@ -154,15 +154,15 @@ fn spawnAllocationFailures() TestError!void {
 /// at the descendant limit; in each case with an error, not a crash, and
 /// with nothing left behind.
 fn processLimits() TestError!void {
-    try expectProgram("/bin/hello"); // warm up: the heap may grow
+    try expectProgram("/test/hello"); // warm up: the heap may grow
     const before = helpers.footprint();
 
     // Memory: 4 pages are the stack alone, so no program fits; with room
     // for one page of program, a real one still does not.
-    try check(tooLarge(helpers.spawnError("/bin/hello", .{ .max_pages = 4 })));
-    try check(tooLarge(helpers.spawnError("/bin/hello", .{ .max_pages = 0 })));
-    try check(tooLarge(helpers.spawnError("/bin/hello", .{ .max_pages = 5 })));
-    try check(helpers.runProgramLimited("/bin/hello", .{ .max_pages = 4096 }) == 0);
+    try check(tooLarge(helpers.spawnError("/test/hello", .{ .max_pages = 4 })));
+    try check(tooLarge(helpers.spawnError("/test/hello", .{ .max_pages = 0 })));
+    try check(tooLarge(helpers.spawnError("/test/hello", .{ .max_pages = 5 })));
+    try check(helpers.runProgramLimited("/test/hello", .{ .max_pages = 4096 }) == 0);
     // The charge is everything the process takes: program, stack, page
     // tables and kernel stack. It is what the allocator really handed out,
     // and the limit is exact: that many pages are enough, one less is not.
@@ -170,12 +170,12 @@ fn processLimits() TestError!void {
     // crosses into another page table, which is one page more.)
     helpers.randomize_layout = false;
     defer helpers.randomize_layout = true;
-    const charged = helpers.chargedPages("/bin/hello") orelse return error.Failed;
+    const charged = helpers.chargedPages("/test/hello") orelse return error.Failed;
     try check(charged > 4 + 4 + 7); // more than the two stacks and the smallest set of page tables
-    try check(helpers.runProgramLimited("/bin/hello", .{ .max_pages = charged }) == 0);
-    try check(tooLarge(helpers.spawnError("/bin/hello", .{ .max_pages = charged - 1 })));
+    try check(helpers.runProgramLimited("/test/hello", .{ .max_pages = charged }) == 0);
+    try check(tooLarge(helpers.spawnError("/test/hello", .{ .max_pages = charged - 1 })));
     // Too little even for the stacks: refused before anything is allocated.
-    try check(tooLarge(helpers.spawnError("/bin/hello", .{ .max_pages = 8 })));
+    try check(tooLarge(helpers.spawnError("/test/hello", .{ .max_pages = 8 })));
 
     // Open files: as many as the limit says less the three that are open
     // already, none at 3; by default more than a hundred, with a table
@@ -212,7 +212,7 @@ fn processLimits() TestError!void {
 /// `ENOMEM` from `run`; every process in the chain exits normally, the
 /// kernel keeps working and no memory is lost.
 fn recursionUntilOutOfMemory() TestError!void {
-    try expectProgram("/bin/hello"); // warm up: the heap may grow
+    try expectProgram("/test/hello"); // warm up: the heap may grow
     const before = helpers.footprint();
     // Leave 4 MiB, so the chain is dozens of processes rather than thousands.
     if (helpers.drainMemory(1024) != 1024) return error.Failed;
@@ -229,7 +229,7 @@ fn recursionUntilOutOfMemory() TestError!void {
     if (!after.eql(before)) report("pages lost:", before.pages -% after.pages);
     try check(after.eql(before));
     try check(pmm.consistent());
-    try expectProgram("/bin/hello");
+    try expectProgram("/test/hello");
 }
 
 /// Run `checks` and report the number of the first one that failed.
@@ -768,12 +768,12 @@ fn elfLoadPermissions() TestError!void {
     try check(r.pte & PTE_USER != 0 and r.pte & PTE_WRITABLE == 0 and r.pte & PTE_NX != 0);
 }
 
-/// The real /bin/hello: every PT_LOAD segment from its program headers is
+/// The real /test/hello: every PT_LOAD segment from its program headers is
 /// mapped for user mode with exactly the permissions its flags ask for
 /// (writable only if W, non-executable unless X), and page 0 stays unmapped.
 fn elfLoadHelloPermissions() TestError!void {
     const hdr = &page_buf;
-    const n = helpers.readFileAt("/bin/hello", 0, hdr) orelse return error.Failed;
+    const n = helpers.readFileAt("/test/hello", 0, hdr) orelse return error.Failed;
     try check(n >= 64);
     const phoff = std.mem.readInt(u64, hdr[32..40], .little);
     const phnum = std.mem.readInt(u16, hdr[56..58], .little);
@@ -787,7 +787,7 @@ fn elfLoadHelloPermissions() TestError!void {
         if (std.mem.readInt(u32, ph[0..4], .little) != 1) continue; // PT_LOAD only
         const flags = std.mem.readInt(u32, ph[4..8], .little);
         const vaddr = std.mem.readInt(u64, ph[16..24], .little);
-        const p = helpers.elfProbePath("/bin/hello", vaddr, &out) orelse return error.Failed;
+        const p = helpers.elfProbePath("/test/hello", vaddr, &out) orelse return error.Failed;
         try check(p.pte & PTE_PRESENT != 0 and p.pte & PTE_USER != 0);
         try check((p.pte & PTE_WRITABLE != 0) == (flags & 2 != 0));
         try check((p.pte & PTE_NX == 0) == (flags & 1 != 0));
@@ -796,7 +796,7 @@ fn elfLoadHelloPermissions() TestError!void {
     }
     try check(loads >= 2 and executable >= 1);
 
-    const zero = helpers.elfProbePath("/bin/hello", 0, &out) orelse return error.Failed;
+    const zero = helpers.elfProbePath("/test/hello", 0, &out) orelse return error.Failed;
     try check(zero.pte == 0);
 }
 
@@ -1003,7 +1003,7 @@ fn syscallReturnStates() TestError!void {
     // Exactly the returns with RF set went through iretq; all others (the
     // one with privileged flags included) used sysretq.
     try check(via_iret == 16 and helpers.iretReturns() - iret_before == via_iret);
-    try expectProgram("/bin/hello"); // the kernel is fine
+    try expectProgram("/test/hello"); // the kernel is fine
     try expectFootprint(memory);
 }
 
@@ -1290,7 +1290,7 @@ fn userMemory() TestError!void {
     const oom = helpers.runProgramLimitedArgs("/test/vm", &.{ "vm", "oom" }, .{ .max_pages = 4096 }) orelse return error.Failed;
     if (oom != 255) report("/test/vm oom exit status", oom);
     try check(oom == 255);
-    try check(helpers.runProgram("/bin/hello") == 0); // the kernel is fine
+    try check(helpers.runProgram("/test/hello") == 0); // the kernel is fine
     try expectFootprint(memory);
     try check(pmm.consistent());
 }
@@ -1775,7 +1775,7 @@ fn syscallFuzz() TestError!void {
     const memory = helpers.footprint();
     try expectProgram("/test/fuzz");
     try expectFootprint(memory);
-    try expectProgram("/bin/hello");
+    try expectProgram("/test/hello");
 }
 
 /// A new process starts with all general-purpose registers zeroed.
@@ -1810,7 +1810,7 @@ fn userFaults() TestError!void {
     const iret_before = helpers.iretReturns();
     try check(helpers.runProgram("/test/single_step") == 255);
     try check(helpers.iretReturns() == iret_before + 1);
-    try check(helpers.runProgram("/bin/hello") == 0);
+    try check(helpers.runProgram("/test/hello") == 0);
     try expectFootprint(memory);
 }
 
@@ -1847,12 +1847,12 @@ fn stackUsage() TestError!void {
 /// Spawn, run, wait and exit: exit codes reach the parent, and a finished or
 /// crashed process leaves no pages or heap memory behind.
 fn processLifecycle() TestError!void {
-    try check(helpers.runProgram("/bin/hello") == 0);
+    try check(helpers.runProgram("/test/hello") == 0);
     try check(helpers.runProgram("/does/not/exist") == null);
 
     // The first runs above may have grown the heap; measure from here.
     const memory = helpers.footprint();
-    try check(helpers.runProgram("/bin/hello") == 0);
+    try check(helpers.runProgram("/test/hello") == 0);
     try check(helpers.runProgram("/test/kernel_read") == 255);
     try expectFootprint(memory);
 }
@@ -2326,7 +2326,7 @@ fn runCases() noreturn {
         .{ .name = "ELF load valid image", .func = elfLoadValid },
         .{ .name = "ELF segment not on a page boundary", .func = elfLoadUnaligned },
         .{ .name = "ELF segment permissions", .func = elfLoadPermissions },
-        .{ .name = "ELF /bin/hello permissions", .func = elfLoadHelloPermissions },
+        .{ .name = "ELF /test/hello permissions", .func = elfLoadHelloPermissions },
         .{ .name = "ELF reject malformed images", .func = elfRejectMalformed },
         .{ .name = "ELF spawn rollback", .func = elfSpawnRollback },
         .{ .name = "syscall buffer and fd validation (ring 3)", .func = userSyscalls },

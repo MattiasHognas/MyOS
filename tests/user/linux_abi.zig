@@ -310,7 +310,7 @@ pub fn main() noreturn {
     expect(lib.syscall6(Sys.newfstatat, cwd, @intFromPtr("/etc/motd"), @intFromPtr(&st), 0, 0, 0) == 0, 130);
     expect(st.mode & abi.S.IFMT == abi.S.IFREG and st.size == 17 and st.ino != 0, 131);
     const motd_ino = st.ino;
-    expect(lib.syscall6(Sys.newfstatat, cwd, @intFromPtr("/bin/hello"), @intFromPtr(&st), 0, 0, 0) == 0 and st.ino != motd_ino, 132);
+    expect(lib.syscall6(Sys.newfstatat, cwd, @intFromPtr("/test/hello"), @intFromPtr(&st), 0, 0, 0) == 0 and st.ino != motd_ino, 132);
     expect(lib.syscall6(Sys.newfstatat, cwd, @intFromPtr("/etc/nothing"), @intFromPtr(&st), 0, 0, 0) == lib.err(.NOENT), 133);
     expect(lib.syscall6(Sys.newfstatat, cwd, @intFromPtr("/etc/motd"), 8, 0, 0, 0) == lib.err(.FAULT), 134);
     expect(lib.syscall6(Sys.newfstatat, cwd, 8, @intFromPtr(&st), 0, 0, 0) == lib.err(.FAULT), 135);
@@ -327,7 +327,7 @@ pub fn main() noreturn {
     _ = lib.close(motd_fd);
 
     expect(lib.syscall(Sys.access, @intFromPtr("/etc/motd"), abi.ACCESS.R_OK, 0) == 0, 143);
-    expect(lib.syscall(Sys.access, @intFromPtr("/bin/hello"), abi.ACCESS.R_OK | abi.ACCESS.X_OK, 0) == 0, 144);
+    expect(lib.syscall(Sys.access, @intFromPtr("/test/hello"), abi.ACCESS.R_OK | abi.ACCESS.X_OK, 0) == 0, 144);
     expect(lib.syscall(Sys.access, @intFromPtr("/etc/motd"), abi.ACCESS.W_OK, 0) == lib.err(.ROFS), 145);
     expect(lib.syscall(Sys.access, @intFromPtr("/etc/ld.so.preload"), abi.ACCESS.R_OK, 0) == lib.err(.NOENT), 146);
     expect(lib.syscall(Sys.access, @intFromPtr("/etc/motd"), 8, 0) == lib.err(.INVAL), 147);
