@@ -190,9 +190,13 @@ pub const ArpCache = struct {
 };
 
 // ---------------------------------------------------------------------------
-// IPv4 (RFC 791). Options are skipped; fragments are refused (dropped):
-// nothing sends them to a host that does path MTU discovery, and
-// reassembly is a later step.
+// IPv4 (RFC 791). Options are skipped. A fragment is read like a whole
+// datagram, with where its payload goes (`frag_offset`) and whether more
+// follow: the stack puts fragments back together (`reassembly.zig`)
+// before anything above IP sees them.
+
+/// Fragments put back together, a table of them with its limits.
+pub const reassembly = @import("reassembly.zig");
 
 pub const Ipv4 = struct {
     src: Ip,
@@ -203,6 +207,15 @@ pub const Ipv4 = struct {
     /// Its header as it came (for an ICMP error, which quotes it).
     header: []const u8 = &.{},
     payload: []const u8,
+    /// A fragment: where its payload goes in the datagram (bytes), and
+    /// whether more fragments follow it.
+    frag_offset: usize = 0,
+    more_fragments: bool = false,
+
+    /// Whether it is only a part of a datagram.
+    pub fn isFragment(self: Ipv4) bool {
+        return self.more_fragments or self.frag_offset != 0;
+    }
 };
 
 pub fn parseIpv4(p: []const u8) ?Ipv4 {
@@ -214,7 +227,7 @@ pub fn parseIpv4(p: []const u8) ?Ipv4 {
     if (total < ihl or total > p.len) return null;
     if (checksum(p[0..ihl], 0) != 0) return null; // a correct header sums to all ones
     const frag = get16(p, 6);
-    if (frag & 0x2000 != 0 or frag & 0x1FFF != 0) return null; // more fragments, or not the first
+    if (frag & 0x8000 != 0) return null; // the reserved bit
     return .{
         .src = get32(p, 12),
         .dst = get32(p, 16),
@@ -223,7 +236,73 @@ pub fn parseIpv4(p: []const u8) ?Ipv4 {
         .id = get16(p, 4),
         .header = p[0..ihl],
         .payload = p[ihl..total],
+        .frag_offset = @as(usize, frag & 0x1FFF) * 8,
+        .more_fragments = frag & 0x2000 != 0,
     };
+}
+
+/// The fragment of a datagram that `table` makes of `p` at `now_ms`: the
+/// datagram whole once its last piece has come (with the first piece's
+/// header), else null. `p` itself if it is no fragment.
+pub fn reassemble(table: *reassembly.Table, now_ms: u64, p: Ipv4) ?Ipv4 {
+    if (!p.isFragment()) return p;
+    const d = table.add(now_ms, .{
+        .key = .{ .src = p.src, .dst = p.dst, .proto = p.proto, .id = p.id },
+        .offset = p.frag_offset,
+        .more = p.more_fragments,
+        .header = p.header,
+        .data = p.payload,
+    }) orelse return null;
+    var whole = p;
+    whole.header = d.header;
+    whole.payload = d.data;
+    whole.frag_offset = 0;
+    whole.more_fragments = false;
+    return whole;
+}
+
+/// The most payload one fragment carries in a frame of Ethernet's 1500
+/// bytes (a multiple of 8, as every fragment but the last must be).
+pub const FRAGMENT_ROOM = 1480;
+
+/// The pieces a payload of `len` bytes is sent in, each at most `room`
+/// bytes (a multiple of 8): where each one begins, how long it is, and
+/// whether more follow.
+pub const Fragments = struct {
+    len: usize,
+    room: usize = FRAGMENT_ROOM,
+    at: usize = 0,
+
+    pub const Piece = struct { offset: usize, len: usize, more: bool };
+
+    pub fn next(self: *Fragments) ?Piece {
+        if (self.at >= self.len) return null;
+        const n = @min(self.room, self.len - self.at);
+        const piece: Piece = .{ .offset = self.at, .len = n, .more = self.at + n < self.len };
+        self.at += n;
+        return piece;
+    }
+};
+
+/// Write one fragment of a datagram into `buf`: an IPv4 header for the
+/// piece `piece` and the piece itself, taken from the datagram's payload,
+/// which is `head` followed by `tail` (a UDP header and its data, without
+/// copying them together first). Its length.
+pub fn writeFragment(buf: []u8, src: Ip, dst: Ip, proto: u8, id: u16, piece: Fragments.Piece, head: []const u8, tail: []const u8) usize {
+    writeIpv4(buf, src, dst, proto, id, piece.len);
+    put16(buf, 6, @intCast(piece.offset / 8 | if (piece.more) @as(usize, 0x2000) else 0));
+    put16(buf, 10, 0);
+    put16(buf, 10, checksum(buf[0..IP_HEADER], 0));
+    const to = buf[IP_HEADER..][0..piece.len];
+    const end = piece.offset + piece.len;
+    // What of `head` lies in the piece, then what of `tail`.
+    const h_from = @min(piece.offset, head.len);
+    const h_to = @min(end, head.len);
+    @memcpy(to[0 .. h_to - h_from], head[h_from..h_to]);
+    const t_from = piece.offset -| head.len;
+    const t_to = end -| head.len;
+    @memcpy(to[h_to - h_from ..], tail[t_from..t_to]);
+    return IP_HEADER + piece.len;
 }
 
 /// Write an IPv4 header (no options, "don't fragment") at the start of
@@ -307,6 +386,21 @@ pub fn writeUdp(buf: []u8, src: Ip, dst: Ip, src_port: u16, dst_port: u16, data:
     if (c == 0) c = 0xFFFF; // 0 means none: all ones stands for it
     put16(buf, 6, c);
     return len;
+}
+
+/// Write only the header of a UDP datagram with `data` into `hdr`, its
+/// checksum over `data` where it is: for a datagram sent in fragments,
+/// whose data is not copied into one buffer (`writeFragment`).
+pub fn writeUdpHeader(hdr: *[UDP_HEADER]u8, src: Ip, dst: Ip, src_port: u16, dst_port: u16, data: []const u8) void {
+    const len: u16 = @intCast(UDP_HEADER + data.len);
+    put16(hdr, 0, src_port);
+    put16(hdr, 2, dst_port);
+    put16(hdr, 4, len);
+    put16(hdr, 6, 0);
+    // (The header is 8 bytes, an even number: the data's words line up.)
+    var c = ~@as(u16, @truncate(sum(data, sum(hdr, pseudoSum(src, dst, PROTO_UDP, len)))));
+    if (c == 0) c = 0xFFFF;
+    put16(hdr, 6, c);
 }
 
 // ---------------------------------------------------------------------------

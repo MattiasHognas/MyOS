@@ -378,6 +378,16 @@ fn networkUdpRefused() TestError!void {
     try expectChecks("UDP refused", helpers.networkUdpRefused());
 }
 
+/// UDP datagrams longer than a frame: whole over loopback, in fragments
+/// to the host and back, put back together whatever their order. After
+/// `/test/sockets`, whose datagrams the host's echo counts first.
+fn networkUdpLarge() TestError!void {
+    _ = helpers.networkUdpLarge(); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    try expectChecks("UDP large", helpers.networkUdpLarge());
+    try expectFootprint(memory); // every buffer given back
+}
+
 /// The address from a DHCP server.
 fn networkDhcp() TestError!void {
     try expectChecks("network DHCP", helpers.networkDhcp());
@@ -2467,6 +2477,7 @@ fn runCases() noreturn {
         .{ .name = "TCP with the host: 300 KiB out and back, a refusal, a connection from the host answered", .func = networkTcp },
         .{ .name = "UDP to a closed port: ICMP port unreachable (never to a broadcast, limited in rate), ECONNREFUSED on a connected socket", .func = networkUdpRefused },
         .{ .name = "sockets: listen, accept, connect, data, poll and epoll, refusals, over loopback and to the host (ring 3)", .func = socketsProgram },
+        .{ .name = "UDP longer than a frame: whole over loopback, in fragments to the host and back, put together in any order, dropped on overlap", .func = networkUdpLarge },
         .{ .name = "the network as a grant: only what was allowed, for a process and its children; never widened (ring 3)", .func = networkGrant },
         .{ .name = "a web server in Go (net/http) answers the host through a forwarded port", .func = goHttpServer },
         .{ .name = "an ASP.NET Core API on Kestrel answers the host through a forwarded port", .func = aspNetServer },

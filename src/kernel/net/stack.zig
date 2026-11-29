@@ -59,7 +59,16 @@ pub const UdpHandler = *const fn (src: Ip, src_port: u16, data: []const u8) void
 var udp_ports: [8]?struct { port: u16, handler: UdpHandler } = @splat(null);
 
 /// Frames and datagrams counted, for tests and `/proc` later.
-pub var stats: struct { received: u64 = 0, dropped: u64 = 0, sent: u64 = 0, unreachable_sent: u64 = 0 } = .{};
+pub var stats: struct { received: u64 = 0, dropped: u64 = 0, sent: u64 = 0, unreachable_sent: u64 = 0, reassembled: u64 = 0 } = .{};
+
+/// Datagrams that come in fragments are put back together here (from the
+/// wire: over loopback nothing is fragmented). Four at a time, each in a
+/// static buffer of its own for the largest there is: 270 KiB in all,
+/// never more (Linux lets fragments take up to 4 MiB). The bytes held are
+/// limited by the buffers, so the table's own limit is set to them.
+const REASSEMBLY_SLOTS = 4;
+var reassembly_slots: [REASSEMBLY_SLOTS]packet.reassembly.Slot = @splat(.{});
+var fragments: packet.reassembly.Table = .{ .slots = &reassembly_slots, .max_bytes = REASSEMBLY_SLOTS * packet.reassembly.MAX_DATA };
 
 /// Take `dev` as the stack's device: what it receives comes here.
 pub fn init(dev: *const netdev.Device) void {
@@ -82,17 +91,21 @@ pub fn receive(dev: *const netdev.Device, frame: []const u8) void {
     switch (eth.ethertype) {
         packet.ETHERTYPE_ARP => arpIn(dev, packet.parseArp(eth.payload) orelse return drop()),
         packet.ETHERTYPE_IPV4 => {
-            const p = packet.parseIpv4(eth.payload) orelse return drop();
+            const piece = packet.parseIpv4(eth.payload) orelse return drop();
             // Nothing from the wire is for the loopback addresses (RFC 1122).
-            if (isLoopback(p.dst) or isLoopback(p.src)) return drop();
+            if (isLoopback(piece.dst) or isLoopback(piece.src)) return drop();
             // To us, or to everyone; and while there is no address yet
             // (DHCP is asking for one), whatever the card took in: the
             // server may answer to the address it is about to give.
-            const ours = p.dst == address and address != 0;
-            if (!ours and address != 0 and !isBroadcast(p.dst)) return drop();
+            const ours = piece.dst == address and address != 0;
+            if (!ours and address != 0 and !isBroadcast(piece.dst)) return drop();
             // Whoever sends to us is where it says it is: no ARP needed
             // to answer.
-            if (ours and sameSubnet(p.src)) arp.insert(p.src, eth.src);
+            if (ours and sameSubnet(piece.src)) arp.insert(piece.src, eth.src);
+            // A fragment waits for the rest; the last one to come brings
+            // the datagram, handled as if it had come whole.
+            const p = packet.reassemble(&fragments, nowMs(), piece) orelse return;
+            if (piece.isFragment()) stats.reassembled += 1;
             switch (p.proto) {
                 packet.PROTO_ICMP => if (ours) icmpIn(p, eth.src) else drop(),
                 packet.PROTO_UDP => udpIn(p, eth.src, eth.dst[0] & 1 != 0),
@@ -117,6 +130,14 @@ var loop_packets: [LOOP_SLOTS][LOOP_MAX]u8 = undefined;
 var loop_lens: [LOOP_SLOTS]u16 = @splat(0);
 var loop_head: usize = 0;
 var loop_count: usize = 0;
+/// A UDP datagram longer than a slot goes over loopback whole, as on
+/// Linux (whose loopback takes 64 KiB at once: nothing is fragmented
+/// there), in a buffer from the heap that its slot points to, freed when
+/// it is taken in. At most `LOOP_BIG_BYTES` of them wait at once; more
+/// are dropped, as a full queue drops.
+const LOOP_BIG_BYTES = 256 * 1024;
+var loop_big: [LOOP_SLOTS]?[]u8 = @splat(null);
+var loop_big_bytes: usize = 0;
 
 pub fn isLoopback(a: Ip) bool {
     return a >> 24 == 127;
@@ -134,6 +155,22 @@ fn loopSend(datagram: []const u8) void {
     const slot = (loop_head + loop_count) % LOOP_SLOTS;
     @memcpy(loop_packets[slot][0..datagram.len], datagram);
     loop_lens[slot] = @intCast(datagram.len);
+    loop_count += 1;
+    stats.sent += 1;
+}
+
+/// Queue a UDP datagram for ourselves that is longer than a slot: written
+/// whole into a buffer of its own (`loop_big`). With the lock held.
+fn loopSendUdp(src: Ip, dst: Ip, src_port: u16, dst_port: u16, data: []const u8) void {
+    const len = packet.IP_HEADER + packet.UDP_HEADER + data.len;
+    if (loop_count == LOOP_SLOTS or loop_big_bytes + len > LOOP_BIG_BYTES) return drop();
+    const buf = heap.allocator.alloc(u8, len) catch return drop();
+    const udp_len = packet.writeUdp(buf[packet.IP_HEADER..], src, dst, src_port, dst_port, data);
+    packet.writeIpv4(buf, src, dst, packet.PROTO_UDP, nextId(), udp_len);
+    const slot = (loop_head + loop_count) % LOOP_SLOTS;
+    loop_big[slot] = buf;
+    loop_lens[slot] = @intCast(len);
+    loop_big_bytes += len;
     loop_count += 1;
     stats.sent += 1;
 }
@@ -163,7 +200,14 @@ fn loopDeliver(most: usize) void {
     while (loop_count != 0 and budget != 0) : (budget -= 1) {
         const slot = loop_head;
         stats.received += 1;
-        if (packet.parseIpv4(loop_packets[slot][0..loop_lens[slot]])) |p| {
+        const bytes = loop_big[slot] orelse loop_packets[slot][0..loop_lens[slot]];
+        defer if (loop_big[slot]) |b| {
+            loop_big_bytes -= b.len;
+            loop_big[slot] = null;
+            heap.allocator.free(b);
+        };
+        const piece = packet.parseIpv4(bytes);
+        if (if (piece) |one| packet.reassemble(&fragments, nowMs(), one) else null) |p| {
             switch (p.proto) {
                 packet.PROTO_TCP => tcpIn(p, null),
                 packet.PROTO_UDP => udpIn(p, null, false),
@@ -258,10 +302,12 @@ fn udpRefused(u: packet.Unreachable) void {
 // comes, as UDP may.
 
 const UDP_SOCKETS = 32;
-const UDP_QUEUE = 32 * 1024;
-/// The most data in one datagram: what fits one frame (nothing is
-/// fragmented yet).
-pub const UDP_MAX = 1472;
+/// A socket's queue: room for the longest datagram and then some (Linux's
+/// is about 208 KiB, counted with what it spends on each datagram).
+const UDP_QUEUE = 128 * 1024;
+/// The most data in one datagram: what fits in the longest IPv4 datagram
+/// with its headers. Longer than a frame, it goes in fragments.
+pub const UDP_MAX = 65507;
 
 pub const Udp = struct {
     used: bool = false,
@@ -500,10 +546,11 @@ pub fn udpSend(dst: Ip, src_port: u16, dst_port: u16, data: []const u8) UdpError
 
 fn udpSendLocked(dst: Ip, src_port: u16, dst_port: u16, data: []const u8) UdpError!void {
     const udp_at = packet.ETH_HEADER + packet.IP_HEADER;
-    if (data.len > out.len - udp_at - packet.UDP_HEADER) return error.TooLong;
+    if (data.len > UDP_MAX) return error.TooLong;
     // To ourselves: through the loopback queue, card or no card.
     if (isLocal(dst)) {
         const src = if (isLoopback(dst)) packet.ip(127, 0, 0, 1) else address;
+        if (data.len > LOOP_MAX - packet.IP_HEADER - packet.UDP_HEADER) return loopSendUdp(src, dst, src_port, dst_port, data);
         const len = packet.writeUdp(out[udp_at..], src, dst, src_port, dst_port, data);
         return ipSend(null, src, dst, packet.PROTO_UDP, len);
     }
@@ -512,8 +559,22 @@ fn udpSendLocked(dst: Ip, src_port: u16, dst_port: u16, data: []const u8) UdpErr
         packet.BROADCAST
     else
         resolveLocked(dev, if (sameSubnet(dst)) dst else gateway, 1000) orelse return error.NoRoute;
-    const len = packet.writeUdp(out[udp_at..], address, dst, src_port, dst_port, data);
-    ipSend(mac, address, dst, packet.PROTO_UDP, len);
+    if (packet.UDP_HEADER + data.len <= packet.FRAGMENT_ROOM) {
+        const len = packet.writeUdp(out[udp_at..], address, dst, src_port, dst_port, data);
+        return ipSend(mac, address, dst, packet.PROTO_UDP, len);
+    }
+    // Longer than a frame: in fragments of 1480 bytes, one frame each,
+    // all with one identification. (If the card's queue is full on the
+    // way, the rest is lost, and with it the datagram: UDP may lose it.)
+    var header: [packet.UDP_HEADER]u8 = undefined;
+    packet.writeUdpHeader(&header, address, dst, src_port, dst_port, data);
+    const id = nextId();
+    var pieces: packet.Fragments = .{ .len = packet.UDP_HEADER + data.len };
+    while (pieces.next()) |piece| {
+        const len = packet.writeFragment(out[packet.ETH_HEADER..], address, dst, packet.PROTO_UDP, id, piece, &header, data);
+        packet.writeEthernet(&out, mac, dev.mac, packet.ETHERTYPE_IPV4);
+        sendFrame(dev, out[0..@max(packet.ETH_HEADER + len, packet.ETH_MIN_FRAME)]);
+    }
 }
 
 // ---------------------------------------------------------------------------

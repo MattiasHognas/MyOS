@@ -272,6 +272,9 @@ expect_case_output() {
         grep -qx 'echo: 307200 bytes' "$peer_log" 2>/dev/null || fail "the host's echo server did not see 300 KiB come and go ($peer_log: $(tr '\n' ';' <"$peer_log" 2>/dev/null))"
         grep -qx 'caller: ok' "$peer_log" 2>/dev/null || fail "the host's caller got no answer from the kernel ($peer_log)"
         grep -qx 'udp echo: datagram 3, 1472 bytes' "$peer_log" 2>/dev/null || fail "the host's UDP echo did not see three datagrams ($peer_log)"
+        # The fourth, from ring 3, and one from the kernel's own case: in fragments.
+        grep -qx 'udp echo: datagram 4, 20000 bytes' "$peer_log" 2>/dev/null || fail "the host's UDP echo did not get a datagram of 20000 bytes in fragments ($peer_log)"
+        grep -qx 'udp echo: datagram 5, 20000 bytes' "$peer_log" 2>/dev/null || fail "the host's UDP echo did not get the kernel's datagram of 20000 bytes ($peer_log)"
         # A web server in Go, fetched from twice (a warm-up and the run).
         if [[ -e zig-out/test/initrd/fixtures/go-httpd-static ]]; then
             (($(grep -c '^http: ok go: hello from Go on MyOS: GET /some/page from the host$' "$peer_log" 2>/dev/null) == 2)) ||

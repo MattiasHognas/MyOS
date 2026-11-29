@@ -125,6 +125,8 @@ fn pattern(i: usize) u8 {
 
 const MEGABYTE = 1 << 20;
 var big: [16 * 1024]u8 = undefined;
+/// For the longest datagrams.
+var huge: [65536]u8 = undefined;
 
 /// The child: connects to `port` and does what the parent expects of a
 /// client. Exits with 0, or 200 and up for what went wrong.
@@ -368,9 +370,17 @@ fn datagrams() void {
     expect(poll(b, POLL.IN, 5000) == POLL.IN, 126);
     expect(lib.read(b, &buf) == 8 and std.mem.eql(u8, buf[0..8], "the peer"), 127);
     expect(lib.read(b, &buf) == lib.err(.AGAIN), 128); // the stranger's never came
-    // Too long for one datagram (nothing is fragmented).
+    // Longer than a frame, up to the longest there is (65507 bytes: an
+    // IPv4 datagram of 65535 with its headers); one more is too long.
     const far = sockaddr(LOOPBACK, port_b);
-    expect(lib.syscall6(Sys.sendto, a, @intFromPtr(&big), 2000, 0, @intFromPtr(&far), @sizeOf(abi.SockaddrIn)) == lib.err(.MSGSIZE), 130);
+    for ([_]usize{ 2000, 65507 }) |size| {
+        for (huge[0..size], 0..) |*x, i| x.* = pattern(i + size);
+        expect(lib.syscall6(Sys.sendto, a, @intFromPtr(&huge), size, 0, @intFromPtr(&far), @sizeOf(abi.SockaddrIn)) == size, 129);
+        @memset(&huge, 0);
+        expect(poll(b, POLL.IN, 5000) == POLL.IN and recvFrom(b, &huge, 0, &from) == size and from == port_a, 129);
+        for (huge[0..size], 0..) |x, i| expect(x == pattern(i + size), 129);
+    }
+    expect(lib.syscall6(Sys.sendto, a, @intFromPtr(&huge), 65508, 0, @intFromPtr(&far), @sizeOf(abi.SockaddrIn)) == lib.err(.MSGSIZE), 130);
     // A reader that waits is woken by a datagram from a child.
     const child = lib.syscall(Sys.fork, 0, 0, 0);
     expect(!lib.isError(child), 131);
@@ -454,18 +464,18 @@ fn hostEcho(port: u16) noreturn {
     expect(wait(child) == 0, 156);
     expect(lib.close(fd) == 0, 157);
 
-    // The same over UDP: three datagrams of different sizes, each back
-    // from the host's port.
+    // The same over UDP: datagrams of different sizes, each back from the
+    // host's port; the last longer than a frame, in fragments both ways.
     const udp = datagramSocket(0);
     expect(connect(udp, .{ 10, 0, 2, 2 }, port) == 0, 160);
-    for ([_]usize{ 1, 512, 1472 }) |size| {
-        for (big[0..size], 0..) |*b, i| b.* = pattern(i + size);
-        expect(send(udp, big[0..size], 0) == size, 161);
+    for ([_]usize{ 1, 512, 1472, 20000 }) |size| {
+        for (huge[0..size], 0..) |*b, i| b.* = pattern(i + size);
+        expect(send(udp, huge[0..size], 0) == size, 161);
         expect(poll(udp, POLL.IN, 5000) == POLL.IN, 162);
-        var back: [1500]u8 = undefined;
+        @memset(&huge, 0);
         var from: u16 = 0;
-        expect(recvFrom(udp, &back, 0, &from) == size and from == port, 163);
-        for (back[0..size], 0..) |b, i| expect(b == pattern(i + size), 164);
+        expect(recvFrom(udp, &huge, 0, &from) == size and from == port, 163);
+        for (huge[0..size], 0..) |b, i| expect(b == pattern(i + size), 164);
     }
     expect(lib.close(udp) == 0, 165);
     lib.exit(0);

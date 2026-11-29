@@ -2517,6 +2517,117 @@ pub fn networkUdpRefused() u32 {
     return 0;
 }
 
+var injected_id: u16 = 0x6000;
+
+fn udpPattern(i: usize, seed: usize) u8 {
+    return @truncate(i *% 13 +% seed +% (i >> 10));
+}
+
+/// Wait up to five seconds for a datagram for `u` and read it into `buf`.
+fn udpAwaitDatagram(u: *kernel_root.kernel.net.stack.Udp, buf: []u8) ?kernel_root.kernel.net.stack.Datagram {
+    const stack = kernel_root.kernel.net.stack;
+    const until = clock.nanos() + 5 * std.time.ns_per_s;
+    while (clock.nanos() < until) {
+        if (stack.udpRecv(u, buf, false) catch return null) |d| return d;
+        timer.sleepTicks(1);
+    }
+    return null;
+}
+
+/// UDP datagrams longer than a frame: over loopback whole (20000 bytes
+/// and the longest, 65507; one more is too long); to the host's UDP echo
+/// and back, in fragments both ways (QEMU's user networking puts the
+/// guest's together and cuts the answer up again); and fragments made
+/// here and handed to the stack as if they had come: out of order they
+/// make the datagram, overlapping they make nothing. Nothing is left
+/// held. 0, or the first failing check.
+pub fn networkUdpLarge() u32 {
+    const stack = kernel_root.kernel.net.stack;
+    const packet = kernel_root.kernel.net.packet;
+    const ip = packet.ip;
+    const buf = heap.allocator.alloc(u8, stack.UDP_MAX + 1) catch return 1;
+    defer heap.allocator.free(buf);
+    const rx = stack.udpOpen() catch return 2;
+    defer stack.udpClose(rx);
+    stack.udpBindSocket(rx, 0, 0) catch return 3;
+    const port = stack.udpNames(rx).port;
+    const tx = stack.udpOpen() catch return 4;
+    defer stack.udpClose(tx);
+    if (stack.udpSendFrom(tx, ip(127, 0, 0, 1), port, buf[0 .. stack.UDP_MAX + 1])) |_| return 5 else |e| if (e != error.TooLong) return 5;
+    for ([_]u32{ ip(127, 0, 0, 1), stack.address }) |to| {
+        if (to == 0) continue;
+        for ([_]usize{ 20000, stack.UDP_MAX }) |size| {
+            for (buf[0..size], 0..) |*b, i| b.* = udpPattern(i, size);
+            stack.udpSendFrom(tx, to, port, buf[0..size]) catch return 6;
+            @memset(buf, 0);
+            const d = udpAwaitDatagram(rx, buf) orelse return 7;
+            if (d.full_len != size or d.len != size or d.port != stack.udpNames(tx).port) return 8;
+            for (buf[0..size], 0..) |b, i| if (b != udpPattern(i, size)) return 9;
+        }
+    }
+
+    const dev = netdev.first() orelse return 0;
+    if (stack.address == 0) return 0;
+    const host = ip(10, 0, 2, 2);
+    var text: [16]u8 = undefined;
+    if (tcpEchoPort(&text)) |echo_text| {
+        const echo = std.fmt.parseInt(u16, echo_text, 10) catch return 20;
+        const u = stack.udpOpen() catch return 21;
+        defer stack.udpClose(u);
+        stack.udpConnect(u, host, echo) catch return 22;
+        const before = stack.stats.reassembled;
+        for (buf[0..20000], 0..) |*b, i| b.* = udpPattern(i, 7);
+        stack.udpSendFrom(u, host, echo, buf[0..20000]) catch return 23;
+        @memset(buf, 0);
+        const d = udpAwaitDatagram(u, buf) orelse return 24;
+        if (d.len != 20000) return 25;
+        for (buf[0..20000], 0..) |b, i| if (b != udpPattern(i, 7)) return 26;
+        if (stack.stats.reassembled == before) return 27; // it came in fragments
+    }
+
+    // Fragments made here: a datagram of 3000 bytes from the host to `port`.
+    const mac = stack.macOf(host) orelse blk: {
+        if (!stack.ping(host, 0x4d59, 10, 2000)) return 30;
+        break :blk stack.macOf(host) orelse return 30;
+    };
+    const data = buf[0..3000];
+    for (data, 0..) |*b, i| b.* = udpPattern(i, 3);
+    var header: [packet.UDP_HEADER]u8 = undefined;
+    packet.writeUdpHeader(&header, host, stack.address, 40000, port, data);
+    var frame: [packet.ETH_HEADER + 1500]u8 = undefined;
+    const Piece = packet.Fragments.Piece;
+    const pieces = [_]Piece{
+        .{ .offset = 0, .len = 1480, .more = true },
+        .{ .offset = 1480, .len = 1480, .more = true },
+        .{ .offset = 2960, .len = 48, .more = false },
+    };
+    // Backwards: the datagram comes when the first piece does.
+    for (0..2) |round| {
+        // (A number of its own each time: what an earlier run left waits.)
+        injected_id +%= 1;
+        const id = injected_id;
+        const order = [_]usize{ 2, 1, 0 };
+        for (order, 0..) |o, k| {
+            if (round == 1 and k == 1) {
+                // An overlap before the rest: the datagram is dropped.
+                const across: Piece = .{ .offset = 2952, .len = 16, .more = true };
+                const len = packet.writeFragment(frame[packet.ETH_HEADER..], host, stack.address, packet.PROTO_UDP, id, across, &header, data);
+                packet.writeEthernet(&frame, dev.mac, mac, packet.ETHERTYPE_IPV4);
+                stack.receive(dev, frame[0 .. packet.ETH_HEADER + len]);
+            }
+            const len = packet.writeFragment(frame[packet.ETH_HEADER..], host, stack.address, packet.PROTO_UDP, id, pieces[o], &header, data);
+            packet.writeEthernet(&frame, dev.mac, mac, packet.ETHERTYPE_IPV4);
+            stack.receive(dev, frame[0 .. packet.ETH_HEADER + len]);
+        }
+        const got = stack.udpRecv(rx, buf[3000..6000], false) catch return 31;
+        if (round == 0) {
+            const d = got orelse return 32;
+            if (d.len != 3000 or !std.mem.eql(u8, buf[3000..6000], data)) return 33;
+        } else if (got != null) return 34; // the overlap made it be dropped
+    }
+    return 0;
+}
+
 /// The network card sends and receives: an ARP request for QEMU's gateway
 /// (10.0.2.2, user networking) brings back its reply. 0 if there is no
 /// card (a test kernel without one); else 0, or the first failing check.

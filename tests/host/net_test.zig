@@ -1,6 +1,6 @@
 //! Host tests for the network protocols' packets (`src/kernel/net/packet.zig`):
 //! the checksum against RFC 1071's example and a real IPv4 header, and each
-//! packet written and read back; what is short, corrupted or fragmented is
+//! packet written and read back; what is short or corrupted is
 //! refused.
 
 const std = @import("std");
@@ -91,13 +91,21 @@ test "IPv4: written and read back; bad versions, lengths, checksums and fragment
     bad[2] = 0;
     bad[3] = 200; // longer than what came
     try expect(net.parseIpv4(bad[0..24]) == null);
-    // Fragments: more to come, or not the first.
-    for ([_]u16{ 0x2000, 0x0010 }) |frag| {
+    // Fragments are read, with where they go and whether more follow;
+    // the reserved bit set is refused. Whole: not a fragment.
+    try expect(!p.isFragment());
+    for ([_]u16{ 0x2000, 0x0010, 0x2003, 0x1FFF, 0x8000 }) |frag| {
         bad = buf;
         std.mem.writeInt(u16, bad[6..8], frag, .big);
         std.mem.writeInt(u16, bad[10..12], 0, .big);
         std.mem.writeInt(u16, bad[10..12], net.checksum(bad[0..20], 0), .big);
-        try expect(net.parseIpv4(bad[0..24]) == null);
+        const f = net.parseIpv4(bad[0..24]) orelse {
+            try expectEqual(@as(u16, 0x8000), frag);
+            continue;
+        };
+        try expect(f.isFragment());
+        try expectEqual(@as(usize, frag & 0x1FFF) * 8, f.frag_offset);
+        try expectEqual(frag & 0x2000 != 0, f.more_fragments);
     }
 }
 
