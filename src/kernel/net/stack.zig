@@ -639,9 +639,10 @@ pub fn describe(buf: []u8) []const u8 {
 // has its last data and FIN to get through, and TIME-WAIT to sit out).
 //
 // What comes in is handled on the device's thread; what a timer brings
-// (a retransmission, the end of TIME-WAIT) on a thread of TCP's own,
-// woken by one kernel timer set for the earliest deadline of all
-// connections. Both, and the programs' calls, hold the stack's lock.
+// (a retransmission, the end of TIME-WAIT, an acknowledgment that has
+// waited long enough) on a thread of TCP's own, woken by one kernel
+// timer set for the earliest deadline of all connections. Both, and the
+// programs' calls, hold the stack's lock.
 // One table and one lock for now: tables per CPU are an open task.
 
 const tcp = packet.tcp;
@@ -1125,6 +1126,29 @@ pub fn tcpKeepalive(cn: *Conn, on: bool) void {
     defer unlock(held);
     cn.c.setKeepalive(nowMs(), on);
     tcpRearm(nowMs());
+}
+
+/// `TCP_NODELAY`: turned on, what Nagle's rule holds goes now.
+pub fn tcpNodelay(cn: *Conn, on: bool) void {
+    const held = lock.acquire();
+    defer unlock(held);
+    cn.c.setNodelay(on);
+    tcpPump(cn);
+}
+
+/// `TCP_QUICKACK`: turned on, an acknowledgment that waits goes now.
+pub fn tcpQuickack(cn: *Conn, on: bool) void {
+    const held = lock.acquire();
+    defer unlock(held);
+    cn.c.setQuickack(on);
+    tcpPump(cn);
+}
+
+/// What `TCP_QUICKACK` reads back.
+pub fn tcpQuickackOn(cn: *Conn) bool {
+    const held = lock.acquire();
+    defer unlock(held);
+    return cn.c.quickack();
 }
 
 /// Queue what fits of `data` to be sent, without waiting; how much.

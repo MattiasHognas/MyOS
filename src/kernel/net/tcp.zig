@@ -12,7 +12,8 @@
 //! put on the wire (`transmit`, one segment per call until it says none).
 //! Time is a number of milliseconds the owner passes in; `nextDeadline`
 //! says when `transmit` must be asked again though nothing happened (a
-//! retransmission, the end of TIME-WAIT, a keepalive).
+//! retransmission, the end of TIME-WAIT, a keepalive, an acknowledgment
+//! that waited long enough).
 //!
 //! What it does: the three-way handshake from either side, data both
 //! ways with the receiver's window, retransmission with the timeout of
@@ -23,11 +24,26 @@
 //! RFC 5961 says. Segments that arrive out of order are kept in the
 //! receive buffer at their place (a fixed list of the ranges held) and
 //! told to the sender with SACK (RFC 2018); what the peer says it holds
-//! is not sent again. What it does not do yet is in `docs/todo.md`
-//! (12.2): loss recovery by the SACK scoreboard (RFC 6675's pipe; here
-//! NewReno decides what is lost and when, SACK only what is skipped), no
-//! D-SACK, every segment is acknowledged at once (no delayed
-//! acknowledgments), and small writes are not gathered (no Nagle).
+//! is not sent again.
+//!
+//! Acknowledgments of data are delayed (RFC 1122 4.2.3.2, RFC 5681 4.2):
+//! one waits up to 40 ms for data of ours to ride on, and goes at once
+//! when more than a full segment is unacknowledged (every second one),
+//! for data out of order, data that fills a gap, data that was here
+//! already, a FIN, a window that opens by enough to matter, and for the
+//! first segments of a connection (quick acknowledgments, as Linux:
+//! sixteen at the most, ended as soon as the connection is seen to answer
+//! what comes, which then carries them). Small writes are gathered by
+//! Nagle's rule with Minshall's change, as Linux has it: a segment
+//! smaller than the MSS waits while another such is unacknowledged,
+//! unless `nodelay` (`TCP_NODELAY`) is set or it carries the FIN. Both
+//! at once cost a program that writes twice and then waits for an
+//! answer the delay of one acknowledgment (the host tests show it), as
+//! on every system that has them: such programs set `TCP_NODELAY`.
+//!
+//! What it does not do yet is in `docs/todo.md` (12.2): loss recovery by
+//! the SACK scoreboard (RFC 6675's pipe; here NewReno decides what is
+//! lost and when, SACK only what is skipped), no D-SACK.
 
 const std = @import("std");
 const packet = @import("packet.zig");
@@ -283,7 +299,23 @@ pub const Config = struct {
     keep_idle: u64 = 7_200_000,
     keep_interval: u64 = 75_000,
     keep_count: u8 = 9,
+    /// The longest an acknowledgment of data may wait for something to
+    /// ride on (RFC 1122, 4.2.3.2: less than half a second; Linux's
+    /// least, which it starts with). 0: every segment acknowledged at once.
+    delack: u64 = 40,
 };
+
+/// The most acknowledgments sent at once at the start of a connection,
+/// before they are delayed (Linux's `TCP_MAX_QUICKACKS`).
+pub const QUICK_ACKS = 16;
+
+/// The shift that lets a receive buffer of `len` bytes be told in the
+/// 16 bits of a window (RFC 7323, at most 14).
+pub fn windowShift(len: usize) u4 {
+    var shift: u4 = 0;
+    while (shift < 14 and (len >> shift) > 0xFFFF) shift += 1;
+    return shift;
+}
 
 /// A ring of bytes in a buffer the owner gave.
 const Ring = struct {
@@ -499,8 +531,32 @@ pub const Connection = struct {
     keep_deadline: ?u64 = null,
     keep_sent: u8 = 0,
 
-    /// An acknowledgment is owed (data came, or something to be told off).
+    /// An acknowledgment is owed now (data came that cannot wait, or
+    /// something to be told off).
     ack_pending: bool = false,
+    /// An acknowledgment of data is owed, and waits until then for data
+    /// of ours to ride on, or a second segment (`receive`).
+    delack_deadline: ?u64 = null,
+    /// `rcv_nxt` as the last acknowledgment told it: what came after is
+    /// not acknowledged yet.
+    rcv_acked: u32 = 0,
+    /// The longest segment of data the peer has sent (at most the MSS we
+    /// told it): what a full segment from it is.
+    rcv_mss: u16 = PEER_DEFAULT_MSS,
+    /// Segments of data still acknowledged at once, at the start (while
+    /// the peer is in slow start) or after `TCP_QUICKACK`.
+    quick_acks: u8 = 0,
+    /// The connection is seen to be interactive: we send data soon after
+    /// data came, so acknowledgments ride on the answers, and none is
+    /// sent at once for being among the first (Linux's "pingpong").
+    pingpong: bool = false,
+    /// When data last came in order.
+    last_data_at: ?u64 = null,
+    /// `TCP_NODELAY`: small segments go out as they come (no Nagle).
+    nodelay: bool = false,
+    /// The end of the last segment of new data smaller than the MSS that
+    /// was sent (Minshall's addition to Nagle's rule, as Linux has it).
+    snd_sml: u32 = 0,
     /// A reset to send (`abort`, or an answer to a segment that cannot be).
     reset_pending: ?struct { seq: u32, ack: ?u32 } = null,
 
@@ -533,19 +589,20 @@ pub const Connection = struct {
         const rx = self.rx.buf;
         const tx = self.tx.buf;
         const config = self.config;
+        const nodelay = self.nodelay;
         self.* = init(rx, tx);
         self.config = config;
+        self.nodelay = nodelay;
         self.local = local;
         self.remote = remote;
         self.iss = iss;
         self.snd_una = iss;
         self.snd_nxt = iss;
         self.snd_max = iss;
+        self.snd_sml = iss;
         self.rto = config.rto_initial;
         // The shift that lets the whole receive buffer be told in 16 bits.
-        var shift: u4 = 0;
-        while (shift < 14 and (rx.len >> shift) > 0xFFFF) shift += 1;
-        self.rcv_wscale = shift;
+        self.rcv_wscale = windowShift(rx.len);
         _ = now;
     }
 
@@ -554,6 +611,11 @@ pub const Connection = struct {
         self.irs = syn.seq;
         self.rcv_nxt = syn.seq +% 1;
         self.rcv_adv = self.rcv_nxt;
+        self.rcv_acked = self.rcv_nxt;
+        // As Linux: the first segments are acknowledged at once, so a
+        // peer in slow start is not held back, as many as half the
+        // buffer in small segments.
+        self.quick_acks = @intCast(@min(QUICK_ACKS, self.rx.buf.len / (2 * @as(usize, PEER_DEFAULT_MSS))));
         const peer_mss = syn.mss orelse PEER_DEFAULT_MSS;
         self.mss = @max(@min(peer_mss, DEFAULT_MSS), 64);
         if (syn.wscale) |w| {
@@ -604,11 +666,19 @@ pub const Connection = struct {
         if (n == 0) return 0;
         self.rx.peek(0, out[0..n]);
         self.rx.drop(n);
-        // Tell the peer when the window it knows has grown by a segment
-        // or half the buffer (not for every byte read: RFC 9293, 3.8.6.2.2).
-        const edge = self.rcv_nxt +% self.window();
-        const grown = edge -% self.rcv_adv;
-        if (grown >= @min(@as(u32, self.mss), @as(u32, @intCast(self.rx.buf.len / 2)))) self.ack_pending = true;
+        // Tell the peer at once when it matters: the window it knows has
+        // shrunk to half the buffer or less, and what it is now is twice
+        // that and more by a segment or half the buffer (not for every
+        // byte read: RFC 9293, 3.8.6.2.2; Linux's rule). Otherwise the
+        // next acknowledgment tells it, delayed or not.
+        const wnd = self.window();
+        const grown = (self.rcv_nxt +% wnd) -% self.rcv_adv;
+        const told = self.rcv_adv -% self.rcv_nxt;
+        const known: u32 = if (@as(i32, @bitCast(told)) > 0) told else 0;
+        const half: u32 = @intCast(self.rx.buf.len / 2);
+        if (@as(i32, @bitCast(grown)) > 0 and grown >= @min(@as(u32, self.mss), half) and known <= half and wnd >= 2 * known) {
+            self.ack_pending = true;
+        }
         return n;
     }
 
@@ -666,6 +736,7 @@ pub const Connection = struct {
         self.keep_deadline = null;
         self.fast_retransmit = false;
         self.ack_pending = false;
+        self.delack_deadline = null;
         self.tx.len = 0;
         self.held.clear();
         self.sacked.clear();
@@ -778,10 +849,18 @@ pub const Connection = struct {
         // Its data: if it starts where we are, taken (what overlaps what
         // we have is skipped); if beyond, held until the gap before it is
         // filled.
+        // What came is acknowledged at once when the sender needs to know
+        // now (RFC 5681, 4.2): data out of order (a repeated
+        // acknowledgment with SACK blocks, for fast retransmit), data that
+        // fills all or part of a gap, data that was all here already (our
+        // acknowledgment was lost), data the buffer had no room for (the
+        // window is closed). Otherwise it may wait (`acknowledgeLater`).
         var took_all = true;
         if (s.payload.len != 0) {
             switch (self.state) {
                 .established, .fin_wait_1, .fin_wait_2 => {
+                    const gap = self.held.count != 0;
+                    var now_ack = gap;
                     if (seqLe(s.seq, self.rcv_nxt)) {
                         const skip = self.rcv_nxt -% s.seq;
                         if (skip < s.payload.len) {
@@ -789,12 +868,15 @@ pub const Connection = struct {
                             const n = self.rx.push(data);
                             self.rcv_nxt +%= @intCast(n);
                             took_all = n == data.len;
-                        } // else all of it old
+                            if (!took_all) now_ack = true;
+                            self.last_data_at = now;
+                        } else now_ack = true; // all of it old
                     } else {
                         self.hold(s.seq, s.payload, wnd);
                         took_all = false; // a gap before it
+                        now_ack = true;
                     }
-                    self.ack_pending = true;
+                    if (now_ack) self.ack_pending = true else self.acknowledgeLater(now, s.payload.len);
                 },
                 else => {}, // the peer has closed: it has nothing to send
             }
@@ -818,6 +900,50 @@ pub const Connection = struct {
             }
             self.ack_pending = true;
         }
+    }
+
+    /// `len` bytes of data came in order, with nothing that makes their
+    /// acknowledgment urgent (RFC 1122, 4.2.3.2; RFC 5681, 4.2): it goes
+    /// at once if more than a full segment is unacknowledged now (so
+    /// every second full segment is acknowledged), or while the first
+    /// segments of the connection are (`quick_acks`, not once it is seen
+    /// to be interactive); else it waits up to `config.delack` for data
+    /// of ours to ride on. A push (PSH) changes nothing.
+    fn acknowledgeLater(self: *Connection, now: u64, len: usize) void {
+        self.rcv_mss = @intCast(@max(self.rcv_mss, @min(len, DEFAULT_MSS)));
+        if (self.config.delack == 0) {
+            self.ack_pending = true;
+            return;
+        }
+        if (self.quick_acks != 0 and !self.pingpong) {
+            self.quick_acks -= 1;
+            self.ack_pending = true;
+            return;
+        }
+        if (self.rcv_nxt -% self.rcv_acked > self.rcv_mss) {
+            self.ack_pending = true;
+            return;
+        }
+        if (self.delack_deadline == null) self.delack_deadline = now + self.config.delack;
+    }
+
+    /// `TCP_QUICKACK`: on, the next segments are acknowledged at once
+    /// (and one that waits goes now); off, they may wait. Not for good,
+    /// as on Linux: what the connection does next decides again.
+    pub fn setQuickack(self: *Connection, on: bool) void {
+        if (on) {
+            self.pingpong = false;
+            self.quick_acks = @intCast(@min(QUICK_ACKS, self.rx.buf.len / (2 * @as(usize, @max(self.rcv_mss, 1)))));
+            if (self.delack_deadline != null) {
+                self.delack_deadline = null;
+                self.ack_pending = true;
+            }
+        } else self.pingpong = true;
+    }
+
+    /// What `TCP_QUICKACK` reads back: whether acknowledgments go at once.
+    pub fn quickack(self: *const Connection) bool {
+        return !self.pingpong;
     }
 
     /// Data that starts beyond `rcv_nxt`: put at its place in `rx`, past
@@ -928,6 +1054,9 @@ pub const Connection = struct {
             self.snd_una = s.ack;
             if (seqLt(self.snd_nxt, self.snd_una)) self.snd_nxt = self.snd_una;
             self.retries = 0;
+            // (Kept from falling behind, where it would look ahead once
+            // the numbers wrap.)
+            if (seqLe(self.snd_sml, self.snd_una)) self.snd_sml = self.snd_una;
 
             // How long the round trip took: by the timestamp echoed, or
             // by the one segment being timed (never one sent twice).
@@ -1060,6 +1189,7 @@ pub const Connection = struct {
         self.time_wait_deadline = now + self.config.time_wait;
         self.rto_deadline = null;
         self.keep_deadline = null;
+        self.delack_deadline = null; // (the FIN that brought us here is acknowledged at once)
         // Nothing more is taken in (and the owner may free `rx` now).
         self.held.clear();
         self.sacked.clear();
@@ -1072,7 +1202,7 @@ pub const Connection = struct {
     /// program did nothing; null if never.
     pub fn nextDeadline(self: *const Connection) ?u64 {
         var d: ?u64 = self.rto_deadline;
-        for ([_]?u64{ self.time_wait_deadline, self.keep_deadline }) |other| {
+        for ([_]?u64{ self.time_wait_deadline, self.keep_deadline, self.delack_deadline }) |other| {
             if (other) |o| d = if (d) |have| @min(have, o) else o;
         }
         return d;
@@ -1082,6 +1212,16 @@ pub const Connection = struct {
     fn expire(self: *Connection, now: u64) void {
         if (self.time_wait_deadline) |d| {
             if (now >= d) return self.finish(null);
+        }
+        if (self.delack_deadline) |d| {
+            if (now >= d) {
+                // Nothing came to ride on: it goes alone. A connection
+                // that does not answer in that time is not interactive
+                // after all (as Linux leaves "pingpong" here).
+                self.delack_deadline = null;
+                self.ack_pending = true;
+                self.pingpong = false;
+            }
         }
         if (self.rto_deadline) |d| {
             if (now >= d) {
@@ -1140,7 +1280,10 @@ pub const Connection = struct {
             s.ack = self.rcv_nxt;
             const edge = self.rcv_nxt +% (@as(u32, s.window) << if (flags.syn) 0 else self.rcv_wscale);
             if (seqLt(self.rcv_adv, edge)) self.rcv_adv = edge;
+            // Whatever carries it, the acknowledgment owed has gone.
             self.ack_pending = false;
+            self.delack_deadline = null;
+            self.rcv_acked = self.rcv_nxt;
         }
         return s;
     }
@@ -1218,8 +1361,18 @@ pub const Connection = struct {
             }
         }
         const fin_now = self.fin_queued and !self.finSent() and n == unsent;
+        if (n != 0 and !fin_now and self.nagleHolds(n, unsent)) n = 0;
         if (n != 0 or fin_now) {
             const seq = self.snd_nxt;
+            const new = seq == self.snd_max;
+            if (new and n != 0) {
+                // An answer to what just came: the connection is
+                // interactive, and its acknowledgments ride on its data.
+                if (self.last_data_at) |t| {
+                    if (now -| t < self.config.delack) self.pingpong = true;
+                }
+                if (n < self.mss) self.snd_sml = seq +% @as(u32, @intCast(n));
+            }
             var s = self.header(now, seq, .{ .ack = true, .fin = fin_now });
             const data = buf[HEADER + MAX_OPTIONS ..][0..n];
             self.tx.peek(sent_data, data);
@@ -1251,6 +1404,27 @@ pub const Connection = struct {
             return write(buf, s, self.local.addr, self.remote.addr);
         }
         return null;
+    }
+
+    /// Nagle's rule (RFC 896, RFC 1122 4.2.3.4) with Minshall's change, as
+    /// Linux has it: the last `n` bytes the program wrote (`unsent` in
+    /// all), less than a segment and never sent before, wait while a
+    /// segment smaller than the MSS is unacknowledged, for more to be
+    /// written or that acknowledgment. Plain Nagle would hold them while
+    /// anything is unacknowledged; then the short tail of an answer
+    /// longer than a segment would wait for the acknowledgment of the
+    /// segment before it, which a receiver may delay. Never with
+    /// `TCP_NODELAY`, and never a FIN (the caller does not ask then).
+    fn nagleHolds(self: *const Connection, n: usize, unsent: u32) bool {
+        if (self.nodelay or n >= self.mss or n != unsent) return false;
+        if (self.snd_nxt != self.snd_max) return false; // sent before: going again
+        if (self.snd_una == self.snd_max) return false; // nothing on the wire
+        return seqLt(self.snd_una, self.snd_sml) and seqLe(self.snd_sml, self.snd_max);
+    }
+
+    /// `TCP_NODELAY`.
+    pub fn setNodelay(self: *Connection, on: bool) void {
+        self.nodelay = on;
     }
 
     /// Something that takes sequence numbers went out, starting at `seq`:
