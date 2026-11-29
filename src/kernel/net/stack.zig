@@ -59,7 +59,7 @@ pub const UdpHandler = *const fn (src: Ip, src_port: u16, data: []const u8) void
 var udp_ports: [8]?struct { port: u16, handler: UdpHandler } = @splat(null);
 
 /// Frames and datagrams counted, for tests and `/proc` later.
-pub var stats: struct { received: u64 = 0, dropped: u64 = 0, sent: u64 = 0 } = .{};
+pub var stats: struct { received: u64 = 0, dropped: u64 = 0, sent: u64 = 0, unreachable_sent: u64 = 0 } = .{};
 
 /// Take `dev` as the stack's device: what it receives comes here.
 pub fn init(dev: *const netdev.Device) void {
@@ -95,7 +95,7 @@ pub fn receive(dev: *const netdev.Device, frame: []const u8) void {
             if (ours and sameSubnet(p.src)) arp.insert(p.src, eth.src);
             switch (p.proto) {
                 packet.PROTO_ICMP => if (ours) icmpIn(p, eth.src) else drop(),
-                packet.PROTO_UDP => udpIn(p),
+                packet.PROTO_UDP => udpIn(p, eth.src, eth.dst[0] & 1 != 0),
                 packet.PROTO_TCP => if (ours) tcpIn(p, eth.src) else drop(),
                 else => drop(),
             }
@@ -166,7 +166,8 @@ fn loopDeliver(most: usize) void {
         if (packet.parseIpv4(loop_packets[slot][0..loop_lens[slot]])) |p| {
             switch (p.proto) {
                 packet.PROTO_TCP => tcpIn(p, null),
-                packet.PROTO_UDP => udpIn(p),
+                packet.PROTO_UDP => udpIn(p, null, false),
+                packet.PROTO_ICMP => icmpIn(p, null),
                 else => drop(),
             }
         } else drop();
@@ -188,7 +189,9 @@ fn isBroadcast(a: Ip) bool {
     return a == packet.IP_BROADCAST or (address != 0 and a == (address | ~netmask));
 }
 
-fn udpIn(p: packet.Ipv4) void {
+/// A UDP datagram came, from the card at `from` (null: from ourselves);
+/// in a frame to everyone on the wire if `link_broadcast`.
+fn udpIn(p: packet.Ipv4, from: ?packet.Mac, link_broadcast: bool) void {
     const u = packet.parseUdp(p.payload, p.src, p.dst) orelse return drop();
     for (udp_ports) |slot| {
         const s = slot orelse continue;
@@ -205,7 +208,48 @@ fn udpIn(p: packet.Ipv4) void {
         _ = sock.waiting.wakeAll();
         return;
     }
-    drop(); // nobody has the port (an ICMP "port unreachable" is an open task)
+    drop(); // nobody has the port: its sender is told so
+    portUnreachable(p, from, link_broadcast);
+}
+
+/// ICMP errors sent to the wire: at most `ICMP_ERRORS_BURST` at once and
+/// one a second after that (Linux's limit for one destination; this one
+/// is for all of them together).
+const ICMP_ERRORS_BURST = 6;
+const ICMP_ERRORS_PER_SECOND = 1;
+var icmp_errors: packet.TokenBucket = .{ .per_second = ICMP_ERRORS_PER_SECOND, .burst = ICMP_ERRORS_BURST };
+
+/// Tell the sender of `p` that nobody has the port it went to (ICMP
+/// "port unreachable", RFC 1122 4.1.3.1): how a program learns that its
+/// peer is gone. Never for what RFC 1122 says must not be answered
+/// (`packet.icmpErrorAllowed`); from the wire only for what came to our
+/// own address, and within the limit. Over loopback there is no limit,
+/// as on Linux. With the lock held.
+fn portUnreachable(p: packet.Ipv4, from: ?packet.Mac, link_broadcast: bool) void {
+    if (!packet.icmpErrorAllowed(p, link_broadcast, if (address != 0) address | ~netmask else 0)) return;
+    if (from != null) {
+        if (address == 0 or p.dst != address) return;
+        if (!icmp_errors.take(nowMs())) return;
+    }
+    const at = packet.ETH_HEADER + packet.IP_HEADER;
+    const len = packet.writeIcmpUnreachable(out[at..], packet.ICMP_PORT_UNREACHABLE, p);
+    ipSend(from, p.dst, p.src, packet.PROTO_ICMP, len);
+    stats.unreachable_sent += 1;
+}
+
+/// An ICMP "port unreachable" came for a datagram of ours: a connected
+/// socket that sent it (from its port, to its peer) hears of it, as
+/// `ECONNREFUSED` from its next call. Linux tells only connected ones:
+/// an unconnected socket could not tell which of its peers is meant.
+fn udpRefused(u: packet.Unreachable) void {
+    for (&udp_socks) |*sock| {
+        if (!sock.used or sock.port != u.src_port or sock.peer_port == 0) continue;
+        if (sock.peer_addr != u.dst or sock.peer_port != u.dst_port) continue;
+        if (sock.addr != 0 and sock.addr != u.src) continue;
+        sock.refused = true;
+        if (sock.on_change) |f| f(sock.ctx);
+        _ = sock.waiting.wakeAll();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -237,6 +281,9 @@ pub const Udp = struct {
     ctx: usize = 0,
     /// Threads waiting for a datagram of it.
     waiting: WaitQueue = .{},
+    /// Its peer's machine said nobody has the port (ICMP): the next `send`
+    /// or `recv` fails with that, once.
+    refused: bool = false,
 
     const RECORD = 8;
 
@@ -350,14 +397,23 @@ pub fn udpSendFrom(u: *Udp, dst: Ip, port: u16, data: []const u8) UdpError!void 
     const held = lock.acquire();
     defer unlock(held);
     if (data.len > UDP_MAX) return error.TooLong;
+    if (u.refused) {
+        u.refused = false;
+        return error.Refused;
+    }
     if (u.port == 0) try udpBindLocked(u, 0, 0);
     return udpSendLocked(dst, u.port, port, data);
 }
 
 /// The next datagram that came for `u`, without waiting; null if none.
-pub fn udpRecv(u: *Udp, buf: []u8, peek: bool) ?Datagram {
+/// An error the peer's machine sent comes first (as on Linux), once.
+pub fn udpRecv(u: *Udp, buf: []u8, peek: bool) UdpError!?Datagram {
     const held = lock.acquire();
     defer unlock(held);
+    if (u.refused) {
+        u.refused = false;
+        return error.Refused;
+    }
     return u.pop(buf, peek);
 }
 
@@ -367,11 +423,21 @@ pub fn udpReadable(u: *Udp) bool {
     return u.len != 0;
 }
 
+/// Whether an error waits to be told (`poll`'s `POLLERR`); with `take`,
+/// it is told now (`SO_ERROR`) and not again.
+pub fn udpPendingError(u: *Udp, take: bool) bool {
+    const held = lock.acquire();
+    defer unlock(held);
+    const was = u.refused;
+    if (take) u.refused = false;
+    return was;
+}
+
 /// Wait until a datagram is there for `u`. A signal ends the wait.
 pub fn udpAwait(u: *Udp) TcpError!void {
     const held = lock.acquire();
     defer unlock(held);
-    while (u.used and u.len == 0) _ = try tcpWait(&u.waiting, FOREVER);
+    while (u.used and u.len == 0 and !u.refused) _ = try tcpWait(&u.waiting, FOREVER);
 }
 
 pub fn udpNotify(u: *Udp, f: ?*const fn (usize) void, ctx: usize) void {
@@ -388,7 +454,16 @@ pub fn udpNames(u: *Udp) struct { addr: Ip, port: u16, peer_addr: Ip, peer_port:
     return .{ .addr = u.addr, .port = u.port, .peer_addr = u.peer_addr, .peer_port = u.peer_port };
 }
 
-pub const UdpError = error{ PortTaken, NoPorts, NoDevice, TooLong, NoRoute, OutOfMemory };
+pub const UdpError = error{
+    PortTaken,
+    NoPorts,
+    NoDevice,
+    TooLong,
+    NoRoute,
+    OutOfMemory,
+    /// The peer's machine said nobody has the port (ICMP).
+    Refused,
+};
 
 /// Have `handler` take the datagrams that come for `port`.
 pub fn udpBind(port: u16, handler: UdpHandler) UdpError!void {
@@ -533,18 +608,21 @@ fn arpIn(dev: *const netdev.Device, a: packet.Arp) void {
     sendFrame(dev, out[0..packet.ETH_MIN_FRAME]);
 }
 
-fn icmpIn(p: packet.Ipv4, from_mac: packet.Mac) void {
+/// An ICMP message came for us, from the card at `from_mac` (null: from
+/// ourselves, through the loopback queue).
+fn icmpIn(p: packet.Ipv4, from_mac: ?packet.Mac) void {
     const e = packet.parseIcmp(p.payload) orelse return drop();
     switch (e.type) {
         packet.ICMP_ECHO_REQUEST => {
             // The reply, with what the request carried.
-            const dev = device orelse return;
             if (e.data.len > out.len - packet.ETH_HEADER - packet.IP_HEADER - packet.ICMP_HEADER) return drop();
-            packet.writeEthernet(&out, from_mac, dev.mac, packet.ETHERTYPE_IPV4);
             const icmp_at = packet.ETH_HEADER + packet.IP_HEADER;
             const len = packet.writeIcmpEcho(out[icmp_at..], packet.ICMP_ECHO_REPLY, e.id, e.seq, e.data);
-            packet.writeIpv4(out[packet.ETH_HEADER..], address, p.src, packet.PROTO_ICMP, nextId(), len);
-            sendFrame(dev, out[0..@max(icmp_at + len, packet.ETH_MIN_FRAME)]);
+            ipSend(from_mac, p.dst, p.src, packet.PROTO_ICMP, len);
+        },
+        packet.ICMP_DEST_UNREACHABLE => {
+            const u = packet.parseIcmpUnreachable(e) orelse return drop();
+            if (u.proto == packet.PROTO_UDP and u.code == packet.ICMP_PORT_UNREACHABLE) udpRefused(u);
         },
         packet.ICMP_ECHO_REPLY => {
             const w = echo_wanted orelse return;
@@ -1262,4 +1340,11 @@ pub fn knows(a: Ip) bool {
     const held = lock.acquire();
     defer unlock(held);
     return arp.lookup(a) != null;
+}
+
+/// Where ARP has said `a` is, if it has (for tests that make frames).
+pub fn macOf(a: Ip) ?packet.Mac {
+    const held = lock.acquire();
+    defer unlock(held);
+    return arp.lookup(a);
 }

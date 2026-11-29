@@ -2412,6 +2412,111 @@ pub fn networkDhcp() u32 {
     return 0;
 }
 
+/// A port no UDP endpoint has now (one was just given it and let go).
+fn closedUdpPort() ?u16 {
+    const stack = kernel_root.kernel.net.stack;
+    const u = stack.udpOpen() catch return null;
+    defer stack.udpClose(u);
+    stack.udpBindSocket(u, 0, 0) catch return null;
+    return stack.udpNames(u).port;
+}
+
+/// Hand the stack a frame as if the card had received it: a UDP datagram
+/// of 8 bytes from the host (10.0.2.2, at `mac`) to `dst`:`port`, in a
+/// frame to `eth_dst`.
+fn injectUdp(dev: *const netdev.Device, mac: [6]u8, eth_dst: [6]u8, src: u32, dst: u32, port: u16) void {
+    const packet = kernel_root.kernel.net.packet;
+    var frame: [packet.ETH_HEADER + packet.IP_HEADER + packet.UDP_HEADER + 8]u8 = undefined;
+    packet.writeEthernet(&frame, eth_dst, mac, packet.ETHERTYPE_IPV4);
+    const len = packet.writeUdp(frame[packet.ETH_HEADER + packet.IP_HEADER ..], src, dst, 40000, port, "knock 42");
+    packet.writeIpv4(frame[packet.ETH_HEADER..], src, dst, packet.PROTO_UDP, 0x4242, len);
+    kernel_root.kernel.net.stack.receive(dev, &frame);
+}
+
+/// UDP to a port nobody has: answered with ICMP "port unreachable", and
+/// a connected socket hears of it as `error.Refused`, once. Over
+/// loopback (to 127.0.0.1 and to our own address); from the wire, with
+/// the host's answer made here (QEMU gives none); then datagrams to us
+/// from the wire, made here too: those to everyone, from 0.0.0.0 or in a
+/// broadcast frame are not answered, and of twenty to us at once only
+/// the limit's burst is. 0, or the first failing check.
+pub fn networkUdpRefused() u32 {
+    const stack = kernel_root.kernel.net.stack;
+    const ip = kernel_root.kernel.net.packet.ip;
+    var buf: [16]u8 = undefined;
+    for ([_]u32{ ip(127, 0, 0, 1), stack.address }) |to| {
+        if (to == 0) continue;
+        const closed = closedUdpPort() orelse return 1;
+        const u = stack.udpOpen() catch return 2;
+        defer stack.udpClose(u);
+        stack.udpConnect(u, to, closed) catch return 3;
+        stack.udpSendFrom(u, to, closed, "anyone?") catch return 4;
+        // Loopback is taken in before the call returns: the answer is there.
+        if (!stack.udpPendingError(u, false)) return 5;
+        if (stack.udpRecv(u, &buf, false)) |_| return 6 else |e| if (e != error.Refused) return 6;
+        if ((stack.udpRecv(u, &buf, false) catch return 7) != null) return 7; // told once
+        stack.udpSendFrom(u, to, closed, "anyone?") catch return 8;
+        if (stack.udpSendFrom(u, to, closed, "anyone?")) |_| return 9 else |e| if (e != error.Refused) return 9;
+        stack.udpSendFrom(u, to, closed, "anyone?") catch return 10;
+        // Not connected: not told.
+        const v = stack.udpOpen() catch return 11;
+        defer stack.udpClose(v);
+        stack.udpSendFrom(v, to, closed, "anyone?") catch return 12;
+        if (stack.udpPendingError(v, false)) return 13;
+    }
+    const dev = netdev.first() orelse return 0;
+    const host = ip(10, 0, 2, 2);
+    if (stack.address == 0) return 0;
+    if (!stack.ping(host, 0x4d59, 9, 2000)) return 30;
+    const mac = stack.macOf(host) orelse return 31;
+    {
+        // From the wire. QEMU's user networking does not say when nothing
+        // has the host's port (its socket there is not connected, so the
+        // host does not tell it): the host's answer is made here, as it
+        // would come, quoting what was sent.
+        const packet = kernel_root.kernel.net.packet;
+        const u = stack.udpOpen() catch return 20;
+        defer stack.udpClose(u);
+        stack.udpConnect(u, host, 1) catch return 21;
+        stack.udpSendFrom(u, host, 1, "anyone?") catch return 22;
+        var sent: [packet.IP_HEADER + packet.UDP_HEADER + 7]u8 = undefined;
+        const ulen = packet.writeUdp(sent[packet.IP_HEADER..], stack.address, host, stack.udpNames(u).port, 1, "anyone?");
+        packet.writeIpv4(&sent, stack.address, host, packet.PROTO_UDP, 1, ulen);
+        const original = packet.parseIpv4(&sent) orelse return 23;
+        var frame: [packet.ETH_HEADER + packet.IP_HEADER + packet.ICMP_HEADER + sent.len]u8 = undefined;
+        packet.writeEthernet(&frame, dev.mac, mac, packet.ETHERTYPE_IPV4);
+        const at = packet.ETH_HEADER + packet.IP_HEADER;
+        const len = packet.writeIcmpUnreachable(frame[at..], packet.ICMP_PORT_UNREACHABLE, original);
+        packet.writeIpv4(frame[packet.ETH_HEADER..], host, stack.address, packet.PROTO_ICMP, 2, len);
+        // For another port of ours first: nobody is told.
+        std.mem.writeInt(u16, frame[at + packet.ICMP_HEADER + packet.IP_HEADER ..][0..2], stack.udpNames(u).port +% 1, .big);
+        std.mem.writeInt(u16, frame[at + 2 ..][0..2], 0, .big);
+        std.mem.writeInt(u16, frame[at + 2 ..][0..2], packet.checksum(frame[at .. at + len], 0), .big);
+        stack.receive(dev, frame[0 .. at + len]);
+        if (stack.udpPendingError(u, false)) return 24;
+        std.mem.writeInt(u16, frame[at + packet.ICMP_HEADER + packet.IP_HEADER ..][0..2], stack.udpNames(u).port, .big);
+        std.mem.writeInt(u16, frame[at + 2 ..][0..2], 0, .big);
+        std.mem.writeInt(u16, frame[at + 2 ..][0..2], packet.checksum(frame[at .. at + len], 0), .big);
+        stack.receive(dev, frame[0 .. at + len]);
+        if (stack.udpSendFrom(u, host, 1, "anyone?")) |_| return 25 else |e| if (e != error.Refused) return 25;
+    }
+    const closed = closedUdpPort() orelse return 32;
+    const before = stack.stats.unreachable_sent;
+    const everyone: [6]u8 = @splat(0xFF);
+    injectUdp(dev, mac, everyone, host, ip(255, 255, 255, 255), closed);
+    injectUdp(dev, mac, dev.mac, host, stack.address | ~stack.netmask, closed);
+    injectUdp(dev, mac, everyone, host, stack.address, closed); // to us, in a frame to everyone
+    injectUdp(dev, mac, dev.mac, 0, stack.address, closed);
+    injectUdp(dev, mac, dev.mac, host, ip(224, 0, 0, 251), closed);
+    if (stack.stats.unreachable_sent != before) return 33;
+    for (0..20) |_| injectUdp(dev, mac, dev.mac, host, stack.address, closed);
+    const answered = stack.stats.unreachable_sent - before;
+    // At most the burst, and one more if a second went by meanwhile (a
+    // datagram to a closed port earlier in the boot may have used some).
+    if (answered == 0 or answered > 7) return 34;
+    return 0;
+}
+
 /// The network card sends and receives: an ARP request for QEMU's gateway
 /// (10.0.2.2, user networking) brings back its reply. 0 if there is no
 /// card (a test kernel without one); else 0, or the first failing check.

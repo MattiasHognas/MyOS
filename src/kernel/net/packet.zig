@@ -200,6 +200,8 @@ pub const Ipv4 = struct {
     proto: u8,
     ttl: u8,
     id: u16,
+    /// Its header as it came (for an ICMP error, which quotes it).
+    header: []const u8 = &.{},
     payload: []const u8,
 };
 
@@ -219,6 +221,7 @@ pub fn parseIpv4(p: []const u8) ?Ipv4 {
         .proto = p[9],
         .ttl = p[8],
         .id = get16(p, 4),
+        .header = p[0..ihl],
         .payload = p[ihl..total],
     };
 }
@@ -305,3 +308,121 @@ pub fn writeUdp(buf: []u8, src: Ip, dst: Ip, src_port: u16, dst_port: u16, data:
     put16(buf, 6, c);
     return len;
 }
+
+// ---------------------------------------------------------------------------
+// ICMP errors (RFC 792, RFC 1122 3.2.2): "destination unreachable", and
+// when one may be sent at all.
+
+pub const ICMP_DEST_UNREACHABLE: u8 = 3;
+/// The code of "destination unreachable" that says nobody has the port.
+pub const ICMP_PORT_UNREACHABLE: u8 = 3;
+
+/// Whether ICMP `kind` is an error (an answer to a datagram that went
+/// wrong), which no error may be sent for: destination unreachable,
+/// source quench, redirect, time exceeded, parameter problem.
+pub fn isIcmpError(kind: u8) bool {
+    return switch (kind) {
+        3, 4, 5, 11, 12 => true,
+        else => false,
+    };
+}
+
+/// A multicast address (224.0.0.0/4).
+pub fn isMulticast(a: Ip) bool {
+    return a >> 28 == 0xE;
+}
+
+/// Whether the datagram `p` may be answered with an ICMP error (RFC 1122
+/// 3.2.2): not when it came to a broadcast or multicast address, or in a
+/// frame to everyone on the wire (`link_broadcast`); not when its source
+/// is no single host (0.0.0.0, a broadcast, multicast or reserved
+/// address); not when it is an ICMP error itself, or one that cannot be
+/// read. `subnet_broadcast` is this network's broadcast address (0: none
+/// known). Errors answering errors could go back and forth for ever, and
+/// errors to a broadcast would come from every host at once.
+pub fn icmpErrorAllowed(p: Ipv4, link_broadcast: bool, subnet_broadcast: Ip) bool {
+    if (link_broadcast) return false;
+    if (p.dst == IP_BROADCAST or isMulticast(p.dst) or (subnet_broadcast != 0 and p.dst == subnet_broadcast)) return false;
+    if (p.src == 0 or p.src == IP_BROADCAST or p.src >> 28 >= 0xE or (subnet_broadcast != 0 and p.src == subnet_broadcast)) return false;
+    if (p.proto == PROTO_ICMP) {
+        if (p.payload.len < 1 or isIcmpError(p.payload[0])) return false;
+    }
+    return true;
+}
+
+/// Write "destination unreachable" with `code` into `buf`, quoting the
+/// datagram that could not be delivered: its IP header and the first 8
+/// bytes of what it carried (RFC 792: enough for the sender to tell which
+/// of its ports it came from). Its length; `buf` must hold
+/// `ICMP_HEADER + 60 + 8` bytes.
+pub fn writeIcmpUnreachable(buf: []u8, code: u8, original: Ipv4) usize {
+    const quoted = @min(original.payload.len, 8);
+    buf[0] = ICMP_DEST_UNREACHABLE;
+    buf[1] = code;
+    put16(buf, 2, 0);
+    put32(buf, 4, 0); // unused
+    @memcpy(buf[ICMP_HEADER..][0..original.header.len], original.header);
+    @memcpy(buf[ICMP_HEADER + original.header.len ..][0..quoted], original.payload[0..quoted]);
+    const len = ICMP_HEADER + original.header.len + quoted;
+    put16(buf, 2, checksum(buf[0..len], 0));
+    return len;
+}
+
+/// What an ICMP error says about the datagram it answers: which one it
+/// was (its two ends, its protocol and, for UDP and TCP, its ports) and
+/// why it could not be delivered.
+pub const Unreachable = struct {
+    code: u8,
+    src: Ip,
+    dst: Ip,
+    proto: u8,
+    src_port: u16,
+    dst_port: u16,
+};
+
+/// Read a "destination unreachable" message (already checked by
+/// `parseIcmp`); null if it is something else, or what it quotes is not
+/// an IPv4 header with at least 8 bytes after it.
+pub fn parseIcmpUnreachable(e: Icmp) ?Unreachable {
+    if (e.type != ICMP_DEST_UNREACHABLE) return null;
+    const q = e.data;
+    if (q.len < IP_HEADER or q[0] >> 4 != 4) return null;
+    const ihl = @as(usize, q[0] & 0xF) * 4;
+    if (ihl < IP_HEADER or ihl + 8 > q.len) return null;
+    return .{
+        .code = e.code,
+        .src = get32(q, 12),
+        .dst = get32(q, 16),
+        .proto = q[9],
+        .src_port = get16(q, ihl),
+        .dst_port = get16(q, ihl + 2),
+    };
+}
+
+/// A token bucket: at most `burst` at once, and `per_second` more each
+/// second after that. For what must be limited in rate, such as the ICMP
+/// errors sent (RFC 1812 4.3.2.8): a flood of datagrams to closed ports
+/// must not become a flood of answers. Times are milliseconds of any
+/// clock that only goes forward.
+pub const TokenBucket = struct {
+    per_second: u32,
+    burst: u32,
+    /// What is there, in thousandths of a token.
+    milli: u64 = std.math.maxInt(u64),
+    last_ms: u64 = 0,
+
+    /// Take one token at `now_ms`; false if there is none.
+    pub fn take(self: *TokenBucket, now_ms: u64) bool {
+        const full = @as(u64, self.burst) * 1000;
+        if (self.milli == std.math.maxInt(u64)) {
+            self.milli = full; // full at first
+            self.last_ms = now_ms;
+        }
+        const elapsed = now_ms -| self.last_ms;
+        self.last_ms = @max(self.last_ms, now_ms);
+        self.milli = @min(full, self.milli +| elapsed *| self.per_second);
+        if (self.milli < 1000) return false;
+        self.milli -= 1000;
+        return true;
+    }
+};

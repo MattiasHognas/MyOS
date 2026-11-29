@@ -259,3 +259,113 @@ test "DHCP and the packets under it: random and mutated bytes are refused or rea
         _ = net.parseUdp(buf[0..random.intRangeAtMost(usize, 0, 64)], 1, 2);
     }
 }
+
+/// A UDP datagram in an IPv4 header, from `src`:40000 to `dst`:9, as it
+/// would come in; `buf` holds it.
+fn udpDatagram(buf: []u8, src: net.Ip, dst: net.Ip, data: []const u8) net.Ipv4 {
+    const len = net.writeUdp(buf[net.IP_HEADER..], src, dst, 40000, 9, data);
+    net.writeIpv4(buf, src, dst, net.PROTO_UDP, 0x77, len);
+    return net.parseIpv4(buf[0 .. net.IP_HEADER + len]).?;
+}
+
+test "ICMP port unreachable: the datagram's header and first 8 bytes quoted; read back as which datagram it was" {
+    var original: [64]u8 = undefined;
+    const us = net.ip(10, 0, 2, 15);
+    const peer = net.ip(10, 0, 2, 2);
+    const p = udpDatagram(&original, peer, us, "a long enough payload");
+    try expectEqual(@as(usize, net.IP_HEADER), p.header.len);
+    var buf: [128]u8 = undefined;
+    const len = net.writeIcmpUnreachable(&buf, net.ICMP_PORT_UNREACHABLE, p);
+    // RFC 792: type, code, checksum, 4 unused bytes, the header, 8 bytes.
+    try expectEqual(@as(usize, net.ICMP_HEADER + net.IP_HEADER + 8), len);
+    try expectEqual(@as(u8, 3), buf[0]);
+    try expectEqual(@as(u8, 3), buf[1]);
+    try expect(std.mem.eql(u8, buf[4..8], &[_]u8{ 0, 0, 0, 0 }));
+    try expect(std.mem.eql(u8, buf[8..28], original[0..20]));
+    try expect(std.mem.eql(u8, buf[28..36], original[20..28]));
+    const e = net.parseIcmp(buf[0..len]).?; // the checksum is right
+    const u = net.parseIcmpUnreachable(e).?;
+    try expectEqual(net.ICMP_PORT_UNREACHABLE, u.code);
+    try expectEqual(peer, u.src);
+    try expectEqual(us, u.dst);
+    try expectEqual(net.PROTO_UDP, u.proto);
+    try expectEqual(@as(u16, 40000), u.src_port);
+    try expectEqual(@as(u16, 9), u.dst_port);
+    // A datagram with less than 8 bytes after its header is quoted whole.
+    const short = net.Ipv4{ .src = peer, .dst = us, .proto = net.PROTO_UDP, .ttl = 64, .id = 1, .header = original[0..20], .payload = "abc" };
+    try expectEqual(@as(usize, net.ICMP_HEADER + net.IP_HEADER + 3), net.writeIcmpUnreachable(&buf, 3, short));
+    // What cannot be read as one is null: another type, a quote too short
+    // for the ports, not IPv4, a header length past the quote.
+    var quote: [28]u8 = original[0..28].*;
+    try expect(net.parseIcmpUnreachable(.{ .type = 3, .code = 3, .id = 0, .seq = 0, .data = &quote }) != null);
+    try expect(net.parseIcmpUnreachable(.{ .type = net.ICMP_ECHO_REPLY, .code = 0, .id = 0, .seq = 0, .data = &quote }) == null);
+    try expect(net.parseIcmpUnreachable(.{ .type = 3, .code = 3, .id = 0, .seq = 0, .data = quote[0..27] }) == null);
+    quote[0] = 0x65;
+    try expect(net.parseIcmpUnreachable(.{ .type = 3, .code = 3, .id = 0, .seq = 0, .data = &quote }) == null);
+    quote[0] = 0x46; // 24 bytes of header, then only 4
+    try expect(net.parseIcmpUnreachable(.{ .type = 3, .code = 3, .id = 0, .seq = 0, .data = &quote }) == null);
+    quote[0] = 0x44; // shorter than a header
+    try expect(net.parseIcmpUnreachable(.{ .type = 3, .code = 3, .id = 0, .seq = 0, .data = &quote }) == null);
+}
+
+test "ICMP errors: never for a broadcast or multicast, a source that is no single host, or an ICMP error" {
+    var buf: [64]u8 = undefined;
+    const us = net.ip(10, 0, 2, 15);
+    const peer = net.ip(10, 0, 2, 2);
+    const subnet_bcast = net.ip(10, 0, 2, 255);
+    try expect(net.icmpErrorAllowed(udpDatagram(&buf, peer, us, "x"), false, subnet_bcast));
+    try expect(net.icmpErrorAllowed(udpDatagram(&buf, net.ip(127, 0, 0, 1), net.ip(127, 0, 0, 1), "x"), false, 0));
+    // In a frame to everyone on the wire.
+    try expect(!net.icmpErrorAllowed(udpDatagram(&buf, peer, us, "x"), true, subnet_bcast));
+    // To everyone, to a group.
+    try expect(!net.icmpErrorAllowed(udpDatagram(&buf, peer, net.IP_BROADCAST, "x"), false, subnet_bcast));
+    try expect(!net.icmpErrorAllowed(udpDatagram(&buf, peer, subnet_bcast, "x"), false, subnet_bcast));
+    try expect(!net.icmpErrorAllowed(udpDatagram(&buf, peer, net.ip(224, 0, 0, 251), "x"), false, subnet_bcast));
+    try expect(!net.icmpErrorAllowed(udpDatagram(&buf, peer, net.ip(239, 255, 255, 250), "x"), false, subnet_bcast));
+    // From nobody in particular.
+    try expect(!net.icmpErrorAllowed(udpDatagram(&buf, 0, us, "x"), false, subnet_bcast));
+    try expect(!net.icmpErrorAllowed(udpDatagram(&buf, net.IP_BROADCAST, us, "x"), false, subnet_bcast));
+    try expect(!net.icmpErrorAllowed(udpDatagram(&buf, subnet_bcast, us, "x"), false, subnet_bcast));
+    try expect(!net.icmpErrorAllowed(udpDatagram(&buf, net.ip(224, 0, 0, 1), us, "x"), false, subnet_bcast));
+    try expect(!net.icmpErrorAllowed(udpDatagram(&buf, net.ip(240, 0, 0, 1), us, "x"), false, subnet_bcast));
+    // ICMP: an error is never answered; an echo request may be.
+    var icmp: net.Ipv4 = .{ .src = peer, .dst = us, .proto = net.PROTO_ICMP, .ttl = 64, .id = 1, .payload = &[_]u8{ 3, 3, 0, 0 } };
+    try expect(!net.icmpErrorAllowed(icmp, false, subnet_bcast));
+    for ([_]u8{ 4, 5, 11, 12 }) |kind| {
+        icmp.payload = &[_]u8{ kind, 0, 0, 0 };
+        try expect(!net.icmpErrorAllowed(icmp, false, subnet_bcast));
+    }
+    icmp.payload = &[_]u8{ net.ICMP_ECHO_REQUEST, 0, 0, 0 };
+    try expect(net.icmpErrorAllowed(icmp, false, subnet_bcast));
+    icmp.payload = &.{};
+    try expect(!net.icmpErrorAllowed(icmp, false, subnet_bcast));
+}
+
+test "the token bucket: a burst at once, then the rate, never more than the burst kept" {
+    var b: net.TokenBucket = .{ .per_second = 1, .burst = 6 };
+    var taken: usize = 0;
+    for (0..20) |_| taken += @intFromBool(b.take(1000));
+    try expectEqual(@as(usize, 6), taken);
+    try expect(!b.take(1999)); // not quite a second
+    try expect(b.take(2000));
+    try expect(!b.take(2000));
+    // A long quiet time fills it again, to the burst and no further.
+    taken = 0;
+    for (0..20) |_| taken += @intFromBool(b.take(1_000_000));
+    try expectEqual(@as(usize, 6), taken);
+    // A clock read late on another CPU (a time before the last) gives
+    // nothing.
+    try expect(!b.take(500));
+    // Faster rates: 4 a second is one each 250 ms.
+    var f: net.TokenBucket = .{ .per_second = 4, .burst = 1 };
+    try expect(f.take(0));
+    try expect(!f.take(249));
+    try expect(f.take(250));
+    // Over a long run, never more than the burst and the rate's share.
+    var r: net.TokenBucket = .{ .per_second = 3, .burst = 5 };
+    taken = 0;
+    var t: u64 = 0;
+    while (t < 100_000) : (t += 7) taken += @intFromBool(r.take(t));
+    try expect(taken <= 5 + 300);
+    try expect(taken >= 299);
+}

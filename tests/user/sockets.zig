@@ -382,6 +382,44 @@ fn datagrams() void {
     expect(recvFrom(a, &buf, 0, &from) == 14 and std.mem.eql(u8, buf[0..14], "from the child"), 132);
     expect(wait(child) == 0, 133);
     expect(lib.close(a) == 0 and lib.close(b) == 0 and lib.close(stranger) == 0, 134);
+    refusedDatagrams();
+}
+
+/// UDP to a port nobody has, over loopback: the machine answers with
+/// ICMP "port unreachable", and a connected socket's next call fails
+/// with `ECONNREFUSED`, once (as on Linux); an unconnected one is not
+/// told.
+fn refusedDatagrams() void {
+    var buf: [16]u8 = undefined;
+    var from: u16 = 0;
+    // A port that was free a moment ago, and is again.
+    const gone = datagramSocket(0);
+    expect(bind(gone, LOOPBACK, 0) == 0, 135);
+    const closed = portOf(gone, Sys.getsockname) orelse 0;
+    expect(closed != 0 and lib.close(gone) == 0, 135);
+    const c = datagramSocket(SOCK.NONBLOCK);
+    expect(connect(c, LOOPBACK, closed) == 0, 136);
+    expect(send(c, "anyone?", 0) == 7, 137); // sent: the answer comes after
+    // The answer is there when the call returns (loopback is taken in
+    // before it does): poll says so, `recv` tells it, then nothing more.
+    expect(poll(c, POLL.IN, 0) == POLL.ERR, 138);
+    expect(recvFrom(c, &buf, 0, &from) == lib.err(.CONNREFUSED), 139);
+    expect(recvFrom(c, &buf, 0, &from) == lib.err(.AGAIN), 140);
+    expect(poll(c, POLL.IN | POLL.OUT, 0) == POLL.OUT, 141);
+    // Again: now `send` is the call that tells it (and sends nothing),
+    // and `SO_ERROR` has nothing left; once more, and `SO_ERROR` takes it.
+    expect(send(c, "anyone?", 0) == 7, 142);
+    expect(send(c, "anyone?", 0) == lib.err(.CONNREFUSED), 143);
+    expect(option(c, abi.SOL.SOCKET, abi.SO.ERROR) == 0, 144);
+    expect(send(c, "anyone?", 0) == 7, 145);
+    expect(option(c, abi.SOL.SOCKET, abi.SO.ERROR) == @intFromEnum(abi.E.CONNREFUSED), 146);
+    expect(option(c, abi.SOL.SOCKET, abi.SO.ERROR) == 0, 146);
+    // Not connected: nobody is told (it could not say which peer it was).
+    const u = datagramSocket(SOCK.NONBLOCK);
+    expect(sendTo(u, "anyone?", LOOPBACK, closed) == 7, 147);
+    expect(sendTo(u, "anyone?", LOOPBACK, closed) == 7, 148);
+    expect(recvFrom(u, &buf, 0, &from) == lib.err(.AGAIN), 149);
+    expect(lib.close(c) == 0 and lib.close(u) == 0, 149);
 }
 
 /// Through the network card: the echo server on the host (10.0.2.2 with
