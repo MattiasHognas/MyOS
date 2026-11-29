@@ -115,6 +115,10 @@ const Path = struct {
                 break :with_cwd vfs.normalize(out, p.cwd, raw);
             } else with_dir: {
                 const of = getFile(dirfd) orelse break :blk err(.BADF);
+                if (lacks(dirfd, "lookup")) {
+                    putFile(of);
+                    break :blk err(.PERM);
+                }
                 defer putFile(of);
                 if (of.kind != .directory) break :blk err(.NOTDIR);
                 break :with_dir vfs.normalize(out, of.path, raw);
@@ -170,6 +174,42 @@ fn sysView(paths_ptr: u64, count: u64) u64 {
         error.OutOfMemory => err(.NOMEM),
     };
     return 0;
+}
+
+/// The rights of descriptor `fd` of the calling process (`proc.Rights`);
+/// all of them for one that is not open (the call says `EBADF` itself).
+fn rightsOf(fd: u64) proc.Rights {
+    const p = thread.current().process orelse return .all;
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    if (fd >= p.files.len) return .all;
+    const at = nospec.index(fd, p.files.len);
+    if (p.files[at] == null) return .all;
+    return p.fd_info[at].rights;
+}
+
+/// True if descriptor `fd` lacks the right `right` (a field of
+/// `proc.Rights`).
+fn lacks(fd: u64, comptime right: []const u8) bool {
+    return !@field(rightsOf(fd), right);
+}
+
+/// `myos_rights(fd, mask)` (MyOS's own): keep only the rights of `mask`
+/// on descriptor `fd` (`proc.Rights`: bit 0 read, 1 write, 2 seek, 3
+/// map, 4 stat, 5 lookup, 6 ioctl, 7 attributes, 8 lock, 9 poll); returns
+/// the rights it has now, so a mask of all ones only asks. Rights are
+/// never widened, and a `dup` or a child after `fork` has the same.
+/// `EBADF`.
+fn sysRights(fd: u64, mask: u64) u64 {
+    const p = thread.current().process orelse return err(.NOSYS);
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    if (fd >= p.files.len) return err(.BADF);
+    const at = nospec.index(fd, p.files.len);
+    if (p.files[at] == null) return err(.BADF);
+    const kept = p.fd_info[at].rights.within(@truncate(mask));
+    p.fd_info[at].rights = kept;
+    return kept.bits();
 }
 
 /// What a path may name: what the process's view shows, and with
@@ -462,6 +502,7 @@ fn fileWrite(of: *OpenFile, ptr: u64, len: u64, at: ?u64) u64 {
 /// own offset alone. `ESPIPE` for what has no offsets, `EBADF` if it is
 /// not open for writing.
 fn sysPwrite(fd: u64, ptr: u64, count: u64, offset: u64) u64 {
+    if (lacks(fd, "write")) return err(.BADF);
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
     if (of.kind != .file) return err(.SPIPE);
@@ -475,6 +516,7 @@ fn sysPwrite(fd: u64, ptr: u64, count: u64, offset: u64) u64 {
 /// is not a file open for writing, or a negative length; `EFBIG`;
 /// for a path also `EISDIR`, `ENOENT`, `EROFS`.
 fn sysFtruncate(fd: u64, length: u64) u64 {
+    if (lacks(fd, "attrs")) return err(.PERM);
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
     if (of.kind != .file or !of.writable or length > std.math.maxInt(i64)) return err(.INVAL);
@@ -583,6 +625,7 @@ fn sysRename(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: 
 /// (`/tmp`); `EROFS` elsewhere. Kept and reported by `stat`; not enforced:
 /// there are no users to keep out.
 fn sysFchmod(fd: u64, mode: u64) u64 {
+    if (lacks(fd, "attrs")) return err(.PERM);
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
     const bits: u16 = @truncate(mode & 0o7777);
@@ -652,6 +695,7 @@ fn sysChown(dirfd: u64, path_ptr: u64, uid: u64, gid: u64, flags: u64, follow: b
 }
 
 fn sysFchown(fd: u64, uid: u64, gid: u64) u64 {
+    if (lacks(fd, "attrs")) return err(.PERM);
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
     if (!ownerOk(uid, gid)) return err(.INVAL);
@@ -686,6 +730,7 @@ fn writeComm(pid: u64, tid: u64, ptr: u64, count: u64) u64 {
 }
 
 fn sysWrite(fd: u64, ptr: u64, count: u64) u64 {
+    if (lacks(fd, "write")) return err(.BADF);
     {
         const of = getFile(fd) orelse return err(.BADF);
         defer putFile(of);
@@ -728,6 +773,7 @@ fn sysWrite(fd: u64, ptr: u64, count: u64) u64 {
 /// for a vector that cannot be read, and the errors of `read` if nothing
 /// was read before they happened.
 fn sysReadv(fd: u64, iov: u64, count: u64) u64 {
+    if (lacks(fd, "read")) return err(.BADF);
     if (count > abi.IOV_MAX) return err(.INVAL);
     if (!isOpen(fd)) return err(.BADF);
     var total: u64 = 0;
@@ -755,6 +801,7 @@ fn sysReadv(fd: u64, iov: u64, count: u64) u64 {
 /// `EFAULT` if the array, or the first buffer with anything in it, cannot
 /// be read; `EBADF` as for `write`.
 fn sysWritev(fd: u64, iov: u64, count: u64) u64 {
+    if (lacks(fd, "write")) return err(.BADF);
     {
         const of = getFile(fd) orelse return err(.BADF);
         defer putFile(of);
@@ -794,6 +841,7 @@ fn readIoVec(iov: u64, index: usize) ?abi.IoVec {
 /// library asks whether to buffer its output by line); anything else is
 /// `EBADF`.
 fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
+    if (lacks(fd, "ioctl")) return err(.NOTTY); // as for what is no terminal: programs go on without
     const of = getFile(fd) orelse return err(.BADF);
     const kind = of.kind;
     putFile(of);
@@ -1133,6 +1181,12 @@ fn installFile(p: *proc.Process, of: *OpenFile, from: usize) ?usize {
 
 /// `installFile`, with the descriptor closed by `execve` if `cloexec`.
 fn installFileFlags(p: *proc.Process, of: *OpenFile, from: usize, cloexec: bool) ?usize {
+    return installFileWith(p, of, from, .{ .cloexec = cloexec });
+}
+
+/// `installFile`, with what the descriptor carries (`proc.Fd`): a `dup`
+/// keeps the rights of the descriptor it copies.
+fn installFileWith(p: *proc.Process, of: *OpenFile, from: usize, info: proc.Fd) ?usize {
     const limit = @min(proc.MAX_FILES, p.limits.max_files);
     while (true) {
         const len = blk: {
@@ -1142,7 +1196,7 @@ fn installFileFlags(p: *proc.Process, of: *OpenFile, from: usize, cloexec: bool)
             while (fd < @min(p.files.len, limit)) : (fd += 1) {
                 if (p.files[fd] != null) continue;
                 p.files[fd] = of;
-                p.fd_cloexec[fd] = cloexec;
+                p.fd_info[fd] = info;
                 return fd;
             }
             break :blk p.files.len;
@@ -1161,8 +1215,9 @@ fn sysDup(fd: u64, from: u64, cloexec: bool) u64 {
     const p = thread.current().process orelse return err(.BADF);
     if (from >= @min(proc.MAX_FILES, p.limits.max_files)) return err(.INVAL);
     const of = getFile(fd) orelse return err(.BADF);
-    // The reference from `getFile` becomes the new descriptor's.
-    return installFileFlags(p, of, @intCast(from), cloexec) orelse {
+    // The reference from `getFile` becomes the new descriptor's; the
+    // rights go with it.
+    return installFileWith(p, of, @intCast(from), .{ .cloexec = cloexec, .rights = rightsOf(fd) }) orelse {
         putFile(of);
         return err(.MFILE);
     };
@@ -1174,6 +1229,7 @@ fn sysDup(fd: u64, from: u64, cloexec: bool) u64 {
 fn sysDup2(old: u64, new: u64, same_is_error: bool, cloexec: bool) u64 {
     const p = thread.current().process orelse return err(.BADF);
     const of = getFile(old) orelse return err(.BADF);
+    const rights = rightsOf(old);
     if (new >= @min(proc.MAX_FILES, p.limits.max_files)) {
         putFile(of);
         return err(.BADF);
@@ -1193,7 +1249,7 @@ fn sysDup2(old: u64, new: u64, same_is_error: bool, cloexec: bool) u64 {
         const at = nospec.index(new, p.files.len);
         const before = p.files[at];
         p.files[at] = of; // with the reference from `getFile`
-        p.fd_cloexec[at] = cloexec;
+        p.fd_info[at] = .{ .cloexec = cloexec, .rights = rights };
         break :blk before;
     };
     if (replaced) |r| {
@@ -1232,6 +1288,7 @@ fn readAt(of: *OpenFile, offset: u64, ptr: u64, len: u64) u64 {
 /// (descriptor 0 has no input yet: milestone 6); `EFAULT` if nothing could
 /// be stored. On `EFAULT` the offset is unchanged.
 fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
+    if (lacks(fd, "read")) return err(.BADF);
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
     switch (of.kind) {
@@ -1259,6 +1316,7 @@ fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
 
 /// `pread64`: `read` from `offset`, leaving the file's own offset alone.
 fn sysPread(fd: u64, ptr: u64, count: u64, offset: u64) u64 {
+    if (lacks(fd, "read")) return err(.BADF);
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
     if (of.kind != .file) return err(.SPIPE);
@@ -1271,6 +1329,7 @@ fn sysPread(fd: u64, ptr: u64, count: u64, offset: u64) u64 {
 /// for the standard streams, `EINVAL` for a position before the start or
 /// an unknown `whence`.
 fn sysLseek(fd: u64, offset: u64, whence: u64) u64 {
+    if (lacks(fd, "seek")) return err(.PERM);
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
     if (of.kind == .directory) {
@@ -1482,6 +1541,7 @@ fn timeSpecOf(ns: i64) abi.TimeSpec {
 /// (`FALLOC_FL_KEEP_SIZE`). `EOPNOTSUPP` for punching holes and the other
 /// modes, `EBADF`, `ESPIPE` for a pipe, `EINVAL`, `EFBIG`.
 fn sysFallocate(fd: u64, mode: u64, offset: u64, len: u64) u64 {
+    if (lacks(fd, "attrs")) return err(.PERM);
     const KEEP_SIZE = 0x01;
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
@@ -1542,6 +1602,7 @@ fn writeKernel(of: *OpenFile, data: []const u8, at: ?u64) u64 {
 /// `out_fd` (a file, a pipe, the console), in the kernel. Returns the
 /// bytes copied. `EINVAL` if `in_fd` is not a file, `EBADF`, `EFAULT`.
 fn sysSendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64) u64 {
+    if (lacks(in_fd, "read") or lacks(out_fd, "write")) return err(.BADF);
     const in = getFile(in_fd) orelse return err(.BADF);
     defer putFile(in);
     const out = getFile(out_fd) orelse return err(.BADF);
@@ -1574,6 +1635,7 @@ fn sysSendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64) u64 {
 /// given (which moves instead). `flags` must be 0. `EINVAL` for a pipe
 /// or the same file with ranges that overlap, `EBADF`, `EFAULT`.
 fn sysCopyFileRange(in_fd: u64, off_in_ptr: u64, out_fd: u64, off_out_ptr: u64, len: u64, flags: u64) u64 {
+    if (lacks(in_fd, "read") or lacks(out_fd, "write")) return err(.BADF);
     if (flags != 0) return err(.INVAL);
     const in = getFile(in_fd) orelse return err(.BADF);
     defer putFile(in);
@@ -1962,6 +2024,7 @@ fn setCwd(path: []const u8) u64 {
 /// Two threads reading one directory descriptor at once each get entries;
 /// which gets which is not defined, as with a file.
 fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
+    if (lacks(fd, "lookup")) return err(.PERM);
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
     if (of.kind != .directory) return err(.NOTDIR);
@@ -2174,6 +2237,7 @@ fn sysGetRobustList(tid: u64, head_ptr: u64, len_ptr: u64) u64 {
 }
 
 fn sysFstat(fd: u64, ptr: u64) u64 {
+    if (lacks(fd, "stat")) return err(.PERM);
     return switch (statFd(fd)) {
         .stat => |st| if (toUser(ptr, st)) 0 else err(.FAULT),
         .fail => |e| e,
@@ -2245,6 +2309,7 @@ fn sysStatx(dirfd: u64, path_ptr: u64, flags: u64, mask: u64, buf: u64) u64 {
 /// and `pwrite64` over the buffers of an `iovec` array, one after the
 /// other from `offset`. `ESPIPE` for what is not a file, as `pread64`.
 fn sysPreadv(fd: u64, iov: u64, count: u64, offset: u64, write: bool) u64 {
+    if (if (write) lacks(fd, "write") else lacks(fd, "read")) return err(.BADF);
     if (count > abi.IOV_MAX) return err(.INVAL);
     if (offset > std.math.maxInt(i64)) return err(.INVAL);
     var total: u64 = 0;
@@ -2278,8 +2343,8 @@ fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
             defer p.files_lock.release(held);
             if (fd >= p.files.len or p.files[nospec.index(fd, p.files.len)] != of) return err(.BADF); // closed meanwhile
             const at = nospec.index(fd, p.files.len);
-            if (command == 1) return @intFromBool(p.fd_cloexec[at]);
-            p.fd_cloexec[at] = arg & 1 != 0;
+            if (command == 1) return @intFromBool(p.fd_info[at].cloexec);
+            p.fd_info[at].cloexec = arg & 1 != 0;
             return 0;
         },
         3 => { // F_GETFL
@@ -2299,8 +2364,8 @@ fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
             open_file.setNonblocking(of, arg & abi.O.NONBLOCK != 0);
             return 0;
         },
-        5, 6, 7 => return recordLock(p, of, arg, command == 5, command == 7, false), // F_GETLK, F_SETLK, F_SETLKW
-        36, 37, 38 => return recordLock(p, of, arg, command == 36, command == 38, true), // the F_OFD_ forms
+        5, 6, 7 => return if (lacks(fd, "lock")) err(.PERM) else recordLock(p, of, arg, command == 5, command == 7, false), // F_GETLK, F_SETLK, F_SETLKW
+        36, 37, 38 => return if (lacks(fd, "lock")) err(.PERM) else recordLock(p, of, arg, command == 36, command == 38, true), // the F_OFD_ forms
         abi.F_ADD_SEALS, abi.F_GET_SEALS => {
             // Only a memory object has seals (Linux: EINVAL for others).
             const o = (if (of.kind == .file) memfd.fromNode(&of.node) else null) orelse return err(.INVAL);
@@ -2531,8 +2596,12 @@ fn sysPoll(fds: u64, count: u64, timeout_ms: u64) u64 {
             entry.revents = 0;
             if (entry.fd >= 0) {
                 if (getFile(@intCast(entry.fd))) |of| {
-                    if (first) hooks.add(of, &waiter); // before its state is looked at
-                    entry.revents = pollState(of, entry.events);
+                    if (lacks(@intCast(entry.fd), "poll")) {
+                        entry.revents = abi.POLL.NVAL; // as if not open: nothing to wait for through it
+                    } else {
+                        if (first) hooks.add(of, &waiter); // before its state is looked at
+                        entry.revents = pollState(of, entry.events);
+                    }
                     putFile(of);
                 } else entry.revents = abi.POLL.NVAL;
             }
@@ -2663,6 +2732,7 @@ fn pollState(of: *OpenFile, events: i16) i16 {
 /// by its open file alone. `EINVAL` for another operation, `EBADF`,
 /// `EINTR`, `ENOLCK`.
 fn sysFlock(fd: u64, op: u64) u64 {
+    if (lacks(fd, "lock")) return err(.PERM);
     const what = op & ~@as(u64, abi.LOCK.NB);
     if (what != abi.LOCK.SH and what != abi.LOCK.EX and what != abi.LOCK.UN) return err(.INVAL);
     const of = getFile(fd) orelse return err(.BADF);
@@ -2984,6 +3054,7 @@ fn sysEpollCreate(flags: u64) u64 {
 /// waited on (files and directories, which are always ready, as on Linux),
 /// `EEXIST`, `ENOENT`, `ENOSPC`, `ENOMEM`.
 fn sysEpollCtl(epfd: u64, op_code: u64, fd: u64, event_ptr: u64) u64 {
+    if (op_code != abi.EPOLL.CTL_DEL and lacks(fd, "poll")) return err(.PERM);
     const ep_file = getFile(epfd) orelse return err(.BADF);
     defer putFile(ep_file);
     if (ep_file.kind != .epoll or epfd == fd) return err(.INVAL);
@@ -3789,6 +3860,7 @@ fn memory(comptime call: enum { mmap, mprotect, munmap, mremap, brk, madvise }, 
             if (f.r10 & abi.MAP.ANONYMOUS != 0) break :blk user_memory.mmap(p, f.rdi, f.rsi, f.rdx, f.r10, null);
             const of = getFile(f.r8) orelse break :blk err(.BADF);
             defer putFile(of); // the mapping keeps the file, not the descriptor
+            if (lacks(f.r8, "map")) break :blk err(.ACCES); // as for a mode that does not allow it
             // A file that can change or go away cannot be mapped: a page
             // fault is handled where its filesystem's lock cannot be taken.
             // A memory object can (`memfd.zig`): it has a lock of its own.
@@ -3990,6 +4062,7 @@ fn dispatchCall(f: *arch.Frame) void {
         Sys.execve => sysExecve(f, CWD, f.rdi, f.rsi, f.rdx),
         Sys.execveat => if (f.r8 != 0) err(.INVAL) else sysExecve(f, f.rdi, f.rsi, f.rdx, f.r10),
         Sys.getppid => if (thread.current().process) |me| proc.parentPid(me) else err(.NOSYS),
+        Sys.myos_rights => sysRights(f.rdi, f.rsi),
         Sys.myos_view => sysView(f.rdi, f.rsi),
         Sys.clone3 => sysClone3(f),
         Sys.sched_setaffinity => sysSchedSetAffinity(f.rdi, f.rsi, f.rdx),

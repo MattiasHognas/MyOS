@@ -287,6 +287,9 @@ pub const Sys = struct {
     /// it): `myos_view(paths, count)` narrows the caller's view of the
     /// filesystem to `count` absolute paths (`view.zig`).
     pub const myos_view = 1024;
+    /// `myos_rights(fd, mask)`: keep only the rights of `mask` on the
+    /// descriptor `fd` (`process.Rights`), and return those it has.
+    pub const myos_rights = 1025;
     /// `faccessat(dirfd, path, mode)` and `faccessat2(..., flags)`.
     pub const faccessat = 269;
     pub const faccessat2 = 439;

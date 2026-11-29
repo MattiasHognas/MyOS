@@ -263,7 +263,7 @@ pub const Process = struct {
     files: []?*open_file.OpenFile = &.{},
     /// `FD_CLOEXEC` of each descriptor: closed by `execve`. As long as
     /// `files`, and replaced with it.
-    fd_cloexec: []bool = &.{},
+    fd_info: []Fd = &.{},
     /// What this process may use.
     limits: Limits = .{},
     /// Pages of physical memory the process takes (see `Limits.max_pages`).
@@ -1545,7 +1545,7 @@ pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signa
 
     initChild(child, parent, root, name, pages, exit_signal, args.flags & CLONE.VFORK != 0, &mem);
     child.files = files;
-    child.fd_cloexec = cloexec;
+    child.fd_info = cloexec;
     child.cwd = cwd;
     child.signal_actions = try newActions(null);
     errdefer heap.allocator.destroy(child.signal_actions);
@@ -1707,9 +1707,9 @@ noinline fn copyMemory(parent: *Process, root: u64, mem: *user_memory.UserMemory
 /// `forkProcess`'s copy of the descriptor table and working directory of
 /// `parent`: the same open files, each with a reference more. Not inlined,
 /// as `copyMemory`.
-noinline fn copyDescriptors(parent: *Process) error{OutOfMemory}!struct { files: []?*open_file.OpenFile, cloexec: []bool, cwd: []u8 } {
+noinline fn copyDescriptors(parent: *Process) error{OutOfMemory}!struct { files: []?*open_file.OpenFile, cloexec: []Fd, cwd: []u8 } {
     var files: []?*open_file.OpenFile = &.{};
-    var cloexec: []bool = &.{};
+    var cloexec: []Fd = &.{};
     var cwd: []u8 = &.{};
     while (true) {
         const want = blk: {
@@ -1717,7 +1717,7 @@ noinline fn copyDescriptors(parent: *Process) error{OutOfMemory}!struct { files:
             defer parent.files_lock.release(held);
             if (files.len == parent.files.len and cwd.len == parent.cwd.len) {
                 @memcpy(files, parent.files);
-                @memcpy(cloexec, parent.fd_cloexec);
+                @memcpy(cloexec, parent.fd_info);
                 @memcpy(cwd, parent.cwd);
                 for (files) |slot| if (slot) |of| open_file.retain(of);
                 return .{ .files = files, .cloexec = cloexec, .cwd = cwd };
@@ -1731,7 +1731,7 @@ noinline fn copyDescriptors(parent: *Process) error{OutOfMemory}!struct { files:
         cloexec = &.{};
         cwd = &.{};
         files = try heap.allocator.alloc(?*open_file.OpenFile, want[0]);
-        cloexec = heap.allocator.alloc(bool, want[0]) catch |e| {
+        cloexec = heap.allocator.alloc(Fd, want[0]) catch |e| {
             heap.allocator.free(files);
             return e;
         };
@@ -1839,8 +1839,8 @@ fn closeFiles(p: *Process) void {
     }
     heap.allocator.free(p.files);
     p.files = &.{};
-    heap.allocator.free(p.fd_cloexec);
-    p.fd_cloexec = &.{};
+    heap.allocator.free(p.fd_info);
+    p.fd_info = &.{};
     heap.allocator.free(p.cwd);
     p.cwd = &.{};
 }
@@ -1855,7 +1855,7 @@ pub fn growFiles(p: *Process, slots: usize) bool {
     var want: usize = FILES_INITIAL;
     while (want < slots) want *= 2;
     const new = heap.allocator.alloc(?*open_file.OpenFile, want) catch return false;
-    const new_flags = heap.allocator.alloc(bool, want) catch {
+    const new_flags = heap.allocator.alloc(Fd, want) catch {
         heap.allocator.free(new);
         return false;
     };
@@ -1865,11 +1865,11 @@ pub fn growFiles(p: *Process, slots: usize) bool {
         if (p.files.len >= want) break :blk .{ new, new_flags }; // not needed after all
         @memcpy(new[0..p.files.len], p.files);
         @memset(new[p.files.len..], null);
-        @memcpy(new_flags[0..p.files.len], p.fd_cloexec);
-        @memset(new_flags[p.files.len..], false);
-        const before = .{ p.files, p.fd_cloexec };
+        @memcpy(new_flags[0..p.files.len], p.fd_info);
+        @memset(new_flags[p.files.len..], .{});
+        const before = .{ p.files, p.fd_info };
         p.files = new;
-        p.fd_cloexec = new_flags;
+        p.fd_info = new_flags;
         break :blk before;
     };
     heap.allocator.free(old);
@@ -2038,6 +2038,53 @@ noinline fn loadInterpreter(root: u64, path: []const u8, limits: elf_image.Limit
 }
 
 /// Why `execve` did not replace the program.
+/// What a descriptor carries of its own, beside its open file: whether
+/// `execve` closes it, and what may be done through it (`Rights`).
+pub const Fd = struct {
+    cloexec: bool = false,
+    rights: Rights = .all,
+};
+
+/// What may be done through a descriptor (`docs/design-beyond-linux.md`,
+/// decision 1; Capsicum, Zircon's handle rights). Every descriptor starts
+/// with all of them; `dup` and passing it on keep them, and
+/// `myos_rights` narrows them, never widens. The open file's own mode
+/// (read-only, write-only) still holds as well.
+pub const Rights = packed struct(u16) {
+    /// `read` and the rest; `sendfile`'s and `copy_file_range`'s source.
+    read: bool = true,
+    /// `write` and the rest.
+    write: bool = true,
+    /// `lseek`.
+    seek: bool = true,
+    /// `mmap` of it.
+    map: bool = true,
+    /// `fstat`, `statx` and `newfstatat` of it.
+    stat: bool = true,
+    /// For a directory: `getdents64`, and paths relative to it (`openat`).
+    lookup: bool = true,
+    /// `ioctl`.
+    ioctl: bool = true,
+    /// `fchmod`, `fchown`, `ftruncate`, `fallocate`, `futimens`.
+    attrs: bool = true,
+    /// `flock` and `fcntl`'s record locks.
+    lock: bool = true,
+    /// `poll`, `select`, and `epoll_ctl` adding it.
+    poll: bool = true,
+    _pad: u6 = 0,
+
+    pub const all: Rights = .{};
+
+    pub fn bits(r: Rights) u16 {
+        return @bitCast(r);
+    }
+
+    /// Those of `r` that are also in `mask`.
+    pub fn within(r: Rights, mask: u16) Rights {
+        return @bitCast(r.bits() & mask & all.bits());
+    }
+};
+
 pub const ExecError = error{ FileNotFound, ReadFailed, OutOfMemory, TooLarge, ArgumentsTooLong, NotExecutable, Interrupted, AccessDenied };
 
 /// `error.AccessDenied` for a file whose mode has no execute bit (Linux's
@@ -2207,9 +2254,9 @@ fn closeOnExec(p: *Process) void {
         const of = blk: {
             const held = p.files_lock.acquire();
             defer p.files_lock.release(held);
-            for (p.files, p.fd_cloexec) |*slot, *ce| {
-                if (!ce.*) continue;
-                ce.* = false;
+            for (p.files, p.fd_info) |*slot, *ce| {
+                if (!ce.cloexec) continue;
+                ce.* = .{};
                 const one = slot.* orelse continue;
                 slot.* = null;
                 break :blk one;
@@ -2470,15 +2517,15 @@ noinline fn spawnWith(name: []const u8, img: *const Image, options: SpawnOptions
     const fds = try newDescriptors(options.cwd);
     const console = fds.files[0].?;
     const files = fds.files;
-    const fd_cloexec = fds.cloexec;
+    const fd_info = fds.cloexec;
     const cwd = fds.cwd;
     errdefer heap.allocator.destroy(console);
     errdefer heap.allocator.free(files);
-    errdefer heap.allocator.free(fd_cloexec);
+    errdefer heap.allocator.free(fd_info);
     errdefer heap.allocator.free(cwd);
     initNew(p, img, name_copy, limits, pages, options.parent, regions, loaded_end, mmap_top);
     p.files = files;
-    p.fd_cloexec = fd_cloexec;
+    p.fd_info = fd_info;
     p.cwd = cwd;
     p.signal_actions = try newActions(null);
     errdefer heap.allocator.destroy(p.signal_actions);
@@ -2542,16 +2589,16 @@ noinline fn initNew(p: *Process, img: *const Image, name: []u8, limits: Limits, 
 /// A new process's descriptor table, with the standard streams: three
 /// descriptors for one open console; and its working directory. Not
 /// inlined: it keeps `spawn`'s frame small.
-noinline fn newDescriptors(cwd_path: []const u8) error{OutOfMemory}!struct { files: []?*open_file.OpenFile, cloexec: []bool, cwd: []u8 } {
+noinline fn newDescriptors(cwd_path: []const u8) error{OutOfMemory}!struct { files: []?*open_file.OpenFile, cloexec: []Fd, cwd: []u8 } {
     const console = try heap.allocator.create(open_file.OpenFile);
     errdefer heap.allocator.destroy(console);
     console.* = .{ .kind = .console, .refs = 3 };
     const files = try heap.allocator.alloc(?*open_file.OpenFile, FILES_INITIAL);
     errdefer heap.allocator.free(files);
-    const cloexec = try heap.allocator.alloc(bool, FILES_INITIAL);
+    const cloexec = try heap.allocator.alloc(Fd, FILES_INITIAL);
     errdefer heap.allocator.free(cloexec);
     const cwd = try heap.allocator.dupe(u8, cwd_path);
-    @memset(cloexec, false);
+    @memset(cloexec, .{});
     @memset(files, null);
     @memset(files[0..3], console);
     return .{ .files = files, .cloexec = cloexec, .cwd = cwd };

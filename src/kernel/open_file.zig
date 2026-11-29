@@ -15,7 +15,7 @@
 //!   on Linux. Its reference count and these fields are changed
 //!   atomically, since the processes that share it have locks of their
 //!   own (`retain`, `unref`, `offset`).
-//! - **The descriptor** holds only `FD_CLOEXEC` (`Process.fd_cloexec`),
+//! - **The descriptor** holds only `FD_CLOEXEC` (`Process.fd_info`),
 //!   set by `O_CLOEXEC` and the like, cleared by `dup` and `dup2`.
 //! - **Inheritance**: a child made by `fork` gets a copy of the table,
 //!   each descriptor on the same open file with its flag; `execve` closes
