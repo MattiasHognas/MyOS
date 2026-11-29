@@ -98,6 +98,43 @@ pub fn bar(d: Device, idx: u8) u64 {
     return addr;
 }
 
+/// The first scanned device with vendor `vendor` and one of `ids`, or null.
+pub fn findId(vendor: u16, ids: []const u16) ?Device {
+    for (devices[0..count]) |d| {
+        if (d.vendor != vendor) continue;
+        for (ids) |id| if (d.device == id) return d;
+    }
+    return null;
+}
+
+pub fn read8(d: Device, off: u8) u8 {
+    return @truncate(read32(d, off) >> @intCast((off & 3) * 8));
+}
+
+pub fn read16(d: Device, off: u8) u16 {
+    return @truncate(read32(d, off) >> @intCast((off & 2) * 8));
+}
+
+pub fn write16(d: Device, off: u8, val: u16) void {
+    const shift: u5 = @intCast((off & 2) * 8);
+    const old = read32(d, off);
+    write32(d, off, (old & ~(@as(u32, 0xFFFF) << shift)) | (@as(u32, val) << shift));
+}
+
+/// The offset of the next capability of `d` with ID `id` after the one at
+/// `after` (0: from the first), or null. Capabilities are a list in
+/// configuration space from offset 0x34, there when status bit 4 is set.
+pub fn findCap(d: Device, id: u8, after: u8) ?u8 {
+    if (read16(d, 0x06) & (1 << 4) == 0) return null;
+    var at: u8 = if (after == 0) read8(d, 0x34) & 0xFC else read8(d, after + 1) & 0xFC;
+    var hops: usize = 0;
+    while (at != 0 and hops < 48) : (hops += 1) {
+        if (read8(d, at) == id) return at;
+        at = read8(d, at + 1) & 0xFC;
+    }
+    return null;
+}
+
 /// Enable memory space decoding and bus mastering for `d`, so it responds to
 /// MMIO accesses and can perform DMA.
 pub fn enableBusMaster(d: Device) void {

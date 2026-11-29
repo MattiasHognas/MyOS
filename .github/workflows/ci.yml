@@ -80,7 +80,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends binutils \
-            ninja-build pkg-config python3-venv libglib2.0-dev libpixman-1-dev
+            ninja-build pkg-config python3-venv libglib2.0-dev libpixman-1-dev libslirp-dev
           scripts/install-qemu.sh "$RUNNER_TEMP/qemu"
           scripts/install-xorriso.sh "$RUNNER_TEMP/xorriso"
           echo "$RUNNER_TEMP/qemu/bin" >> "$GITHUB_PATH"

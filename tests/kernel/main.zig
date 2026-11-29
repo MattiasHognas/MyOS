@@ -268,6 +268,11 @@ fn flockWakesOwnWaiters() TestError!void {
     try expectChecks("flock waiters", helpers.flockWakesOwnWaiters());
 }
 
+/// The network card sends and receives a frame.
+fn networkCard() TestError!void {
+    try expectChecks("network card", helpers.networkArp());
+}
+
 /// Waiters woken only by the objects they watch.
 fn readinessPerObject() TestError!void {
     try expectChecks("readiness per object", helpers.readinessPerObject());
@@ -2317,6 +2322,7 @@ fn runCases() noreturn {
         .{ .name = "an idle CPU takes interrupts with a request to switch threads left standing", .func = idleWithPreemptRequest },
         .{ .name = "a thread alone on a CPU takes no ticks; a second one brings them back", .func = tickWhenAlone },
         .{ .name = "poll waiters are woken only by the objects they watch; retired objects outlive their waiters", .func = readinessPerObject },
+        .{ .name = "the network card: an ARP request for the gateway, its reply by interrupt (virtio-net)", .func = networkCard },
         .{ .name = "flock waiters are woken by their own file's locks only", .func = flockWakesOwnWaiters },
         .{ .name = "mutex exclusion and hand-off under preemption", .func = mutexes },
         .{ .name = "keyboard readers wait on a queue", .func = keyboardReaders },

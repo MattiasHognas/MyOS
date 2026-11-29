@@ -134,6 +134,7 @@ run_qemu() {
         -no-reboot \
         -drive file="$disk",if=none,id=nvm,format=raw \
         -device nvme,serial=myos-test,drive=nvm \
+        -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -fw_cfg name=opt/myos/scenario,string="$told" \
         "${extra[@]}" \

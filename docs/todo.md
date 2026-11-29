@@ -889,12 +889,18 @@ Decided 2026-11-27 (`design-beyond-linux.md`, decisions 1 and 2): completion ins
 - [ ] Test views (what a process can and cannot name), rights (narrowed, never widened) and the wait lists (only the watchers of an object woken) from ring 3.
 
 ### 12.1 Network hardware
-- [ ] Define a generic network-device interface.
+- [x] Define a generic network-device interface.
+  - `net/netdev.zig`: a device's address, link state, sending, polling; frames received go to one receiver (the stack of 12.2, or a test).
 - [x] Choose the first network device: virtio-net is simpler than e1000e and its virtio groundwork is reusable for virtio-blk and virtio-gpu; e1000e matches real hardware. Decided: modern virtio-net over PCI (2026-11-27), with QEMU's user networking and `hostfwd` for tests from the host.
-- [ ] PCI MSI/MSI-X support (moved here from 11.2, as networking now comes first; legacy PCI interrupt routing would need an ACPI AML interpreter): a vector per queue, steered to a CPU. NVMe (11.2) reuses it.
-- [ ] Implement the driver with TX/RX rings, using MSI/MSI-X interrupts.
-- [ ] Handle RX interrupts and link state.
-- [ ] Send/receive Ethernet frames in QEMU networking tests.
+- [x] PCI MSI/MSI-X support (moved here from 11.2, as networking now comes first; legacy PCI interrupt routing would need an ACPI AML interpreter): a vector per queue, steered to a CPU. NVMe (11.2) reuses it.
+  - `drivers/msix.zig`: the capability found (`pci.findCap`), its table mapped, entries pointed at a CPU and vector; the device's legacy line off. Used by virtio-net; NVMe (11.2) next.
+- [x] Implement the driver with TX/RX rings, using MSI/MSI-X interrupts.
+  - `drivers/virtio_net.zig`, done 2026-11-29: the modern PCI interface (vendor capabilities, version 1, the address and link status features, no offloads), a receive and a transmit split virtqueue of 128 buffers each, the receive queue's interrupt through MSI-X entry 0 to the boot CPU (vector 56). One queue pair, no multiqueue yet.
+- [x] Handle RX interrupts and link state.
+  - Frames come in by the receive queue's interrupt; the link state is read when asked (`linkUp`).
+- [ ] Be told when the link changes (virtio's configuration-change interrupt, MSI-X entry 1), for the stack to know a cable is out.
+- [x] Send/receive Ethernet frames in QEMU networking tests.
+  - Every test boot has a virtio-net card on QEMU's user networking (`scripts/test-qemu.sh`; QEMU built with slirp, `scripts/install-qemu.sh`). The kernel test sends an ARP request for the gateway, 10.0.2.2, and gets its reply by interrupt; then 300 frames, so the transmit buffers come back and are reused.
 
 ### 12.2 Network protocols
 - [ ] Implement Ethernet frame parsing and ARP.

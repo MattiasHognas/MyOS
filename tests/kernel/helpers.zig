@@ -2129,6 +2129,54 @@ pub fn flockWakesOwnWaiters() u32 {
     return 0;
 }
 
+const netdev = kernel_root.kernel.net.netdev;
+var arp_reply: std.atomic.Value(bool) = .init(false);
+var arp_gateway_mac: [6]u8 = @splat(0);
+
+fn arpCapture(_: *const netdev.Device, frame: []const u8) void {
+    // An ARP reply (operation 2) from 10.0.2.2 to 10.0.2.15.
+    if (frame.len < 42 or frame[12] != 0x08 or frame[13] != 0x06) return;
+    if (frame[20] != 0 or frame[21] != 2) return;
+    if (!std.mem.eql(u8, frame[28..32], &.{ 10, 0, 2, 2 }) or !std.mem.eql(u8, frame[38..42], &.{ 10, 0, 2, 15 })) return;
+    @memcpy(&arp_gateway_mac, frame[22..28]);
+    arp_reply.store(true, .release);
+}
+
+/// The network card sends and receives: an ARP request for QEMU's gateway
+/// (10.0.2.2, user networking) brings back its reply. 0 if there is no
+/// card (a test kernel without one); else 0, or the first failing check.
+pub fn networkArp() u32 {
+    const dev = netdev.first() orelse return 0;
+    if (!dev.link_up()) return 1;
+    arp_reply.store(false, .release);
+    netdev.receiver = arpCapture;
+    defer netdev.receiver = null;
+    var frame: [60]u8 = @splat(0);
+    @memset(frame[0..6], 0xFF); // to everyone
+    @memcpy(frame[6..12], &dev.mac);
+    frame[12] = 0x08;
+    frame[13] = 0x06; // ARP
+    frame[14] = 0;
+    frame[15] = 1; // Ethernet
+    frame[16] = 0x08;
+    frame[17] = 0x00; // IPv4
+    frame[18] = 6;
+    frame[19] = 4;
+    frame[20] = 0;
+    frame[21] = 1; // a request
+    @memcpy(frame[22..28], &dev.mac);
+    @memcpy(frame[28..32], &[_]u8{ 10, 0, 2, 15 });
+    @memcpy(frame[38..42], &[_]u8{ 10, 0, 2, 2 });
+    dev.send(&frame) catch return 2;
+    const until = clock.nanos() + 2 * std.time.ns_per_s;
+    while (!arp_reply.load(.acquire) and clock.nanos() < until) timer.sleepTicks(1);
+    if (!arp_reply.load(.acquire)) return 3; // no reply, by interrupt
+    if (std.mem.eql(u8, &arp_gateway_mac, &[_]u8{ 0, 0, 0, 0, 0, 0 })) return 4;
+    // Again, many times: the transmit buffers are given back and reused.
+    for (0..300) |_| dev.send(&frame) catch return 5;
+    return 0;
+}
+
 var alone_stop: std.atomic.Value(bool) = .init(false);
 var alone_turns: [2]std.atomic.Value(u64) = .{ .init(0), .init(0) };
 var alone_done: usize = 0;

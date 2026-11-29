@@ -46,6 +46,7 @@ pub const drivers = struct {
     pub const hpet = @import("drivers/hpet.zig");
     pub const rtc = @import("drivers/rtc.zig");
     pub const nvme = @import("drivers/nvme.zig");
+    pub const virtio_net = @import("drivers/virtio_net.zig");
     pub const pci = @import("drivers/pci.zig");
     pub const ps2_keyboard = @import("drivers/ps2_keyboard.zig");
     pub const serial = @import("drivers/serial.zig");
@@ -79,6 +80,9 @@ pub const kernel = struct {
     pub const reclock = @import("kernel/reclock.zig");
     pub const inotify = @import("kernel/inotify.zig");
     pub const readiness = @import("kernel/readiness.zig");
+    pub const net = struct {
+        pub const netdev = @import("kernel/net/netdev.zig");
+    };
     pub const random_core = @import("kernel/random_core.zig");
     pub const syscall = @import("kernel/syscall.zig");
     pub const thread = @import("kernel/thread.zig");
@@ -458,6 +462,20 @@ fn kmainOnStack() callconv(.c) noreturn {
             nvme_ready = true;
         } else |e| log.err("nvme init failed: {s}", .{@errorName(e)});
     } else log.warn("no NVMe controller", .{});
+    if (drivers.virtio_net.init()) {
+        drivers.virtio_net.receiver = struct {
+            fn f(frame: []const u8) void {
+                if (kernel.net.netdev.first()) |d| kernel.net.netdev.deliver(d, frame);
+            }
+        }.f;
+        kernel.net.netdev.register(.{
+            .name = "virtio0",
+            .mac = drivers.virtio_net.mac,
+            .send = drivers.virtio_net.send,
+            .link_up = drivers.virtio_net.linkUp,
+            .poll = drivers.virtio_net.poll,
+        });
+    }
 
     idt.register(apic.TIMER_VECTOR, onTick);
     apic.timerInit(kernel.timer.HZ);

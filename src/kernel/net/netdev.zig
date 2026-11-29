@@ -1,0 +1,43 @@
+//! Network devices, whatever the hardware: what the protocols above
+//! (12.2) send through and are given frames by. A device has an Ethernet
+//! address, a link state and a way to send a frame; frames it receives go
+//! to the one receiver set (the protocol stack, or a test).
+
+const std = @import("std");
+
+pub const SendError = error{ NotReady, TooLong, Busy };
+
+pub const Device = struct {
+    name: []const u8,
+    mac: [6]u8,
+    send: *const fn (frame: []const u8) SendError!void,
+    link_up: *const fn () bool,
+    /// Take what has been received without waiting for the interrupt.
+    poll: *const fn () void,
+};
+
+var devices: [4]?Device = @splat(null);
+
+/// What frames received go to: called in the device's interrupt, the frame
+/// valid only during the call.
+pub var receiver: ?*const fn (dev: *const Device, frame: []const u8) void = null;
+
+pub fn register(d: Device) void {
+    for (&devices) |*slot| {
+        if (slot.* == null) {
+            slot.* = d;
+            return;
+        }
+    }
+}
+
+/// The first device there is.
+pub fn first() ?*const Device {
+    for (&devices) |*slot| if (slot.*) |*d| return d;
+    return null;
+}
+
+/// From a driver: `frame` came in on `dev`.
+pub fn deliver(dev: *const Device, frame: []const u8) void {
+    if (receiver) |r| r(dev, frame);
+}

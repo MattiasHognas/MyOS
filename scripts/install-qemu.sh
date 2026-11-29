@@ -31,10 +31,11 @@ curl -fsSL --retry 3 --connect-timeout 20 --max-time 900 -o "$work/qemu.tar.xz" 
 echo "$sha256  $work/qemu.tar.xz" | sha256sum -c --quiet
 tar -xJf "$work/qemu.tar.xz" -C "$work"
 cd "$work/qemu-$version"
-# Everything optional is off, then the two accelerators are named: TCG is
-# what the tests run on, KVM costs nothing to keep for local use.
+# Everything optional is off, then what is used is named: TCG is what the
+# tests run on, KVM costs nothing to keep for local use, and slirp is the
+# user networking the tests' network card is on (libslirp's package).
 ./configure --prefix="$prefix" --target-list=x86_64-softmmu \
-    --without-default-features --enable-tcg --enable-kvm --enable-pixman \
+    --without-default-features --enable-tcg --enable-kvm --enable-pixman --enable-slirp \
     --disable-docs --disable-werror >/dev/null
 make -j"$(nproc)" >/dev/null
 make install >/dev/null

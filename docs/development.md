@@ -32,7 +32,7 @@ install them with the scripts, as CI does):
 
 ```bash
 sudo apt install xorriso ovmf binutils gdb \
-    ninja-build pkg-config python3-venv libglib2.0-dev libpixman-1-dev
+    ninja-build pkg-config python3-venv libglib2.0-dev libpixman-1-dev libslirp-dev
 scripts/install-zig.sh ~/.local/zig              # checksum-verified 0.17.1
 export PATH=~/.local/zig:$PATH
 scripts/install-limine.sh ~/.local/limine        # checksum-verified 12.11.1
