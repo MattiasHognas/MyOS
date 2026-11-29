@@ -2,17 +2,15 @@
 
 A dependency-ordered roadmap for building a small x86-64 operating system in Zig. Establish automated tests and CI first, then improve kernel safety and build out features.
 
-## Primary goal
+## Direction
 
-**Run an unmodified .NET executable safely and fast, on several cores, on top of a minimal kernel core.** That is milestone 9, and it is the first point at which the project counts as having reached its goal.
+The first goal, stock `dotnet publish -r linux-x64 --self-contained` builds running unmodified, safely and fast on several cores (milestone 9), is reached. There is no fixed goal after it: the direction is set as the work goes, and a long research session comes before graphics or any front end (order of work, step 9), which may change it.
 
-- **What counts:** a .NET Native AOT program built on Linux for linux-musl, statically linked. The JIT-based runtime (`dotnet app.dll`) is a later step (9.3).
-- **One ABI:** MyOS's native syscall ABI is Linux's x86-64 ABI (decided 2026-11-23, see 2.5). There is no translation layer and no libc to port: MyOS's own programs and foreign binaries make the same calls. 64-bit only.
-- **On the critical path:** 2 (safety, plus per-CPU state and FPU/SSE state), 3 (SMP), 4 (first foreign program), 5 (user memory), 6 (files, descriptors, time; as far as the runtime needs them), 7 (threads and futexes), 8 (signals) and 9 (.NET, measured).
-- **Not required for the goal:** 11 (persistent storage; programs can ship in the initrd) and 12 (networking; only needed for network programs).
-- **After the goal:** 10 (graphical environment) is planned and will be done; it just does not gate the primary goal.
-- **Minimal core:** when a feature is only needed off the critical path, prefer leaving it out or keeping it in user space over growing the kernel.
-- **Order:** SMP comes before the feature work, so everything after it is written and tested on several cores; a foreign hello-world comes right after, so Linux compatibility is tested from then on rather than discovered at the end.
+What holds whatever the goal:
+
+- **One ABI:** MyOS's native syscall ABI is Linux's x86-64 ABI (decided 2026-11-23, see 2.5). There is no translation layer and no libc to port: MyOS's own programs and foreign binaries make the same calls. 64-bit only. What programs can see follows Linux exactly; what is behind it follows `docs/design-beyond-linux.md` where it has something better.
+- **Security by design** (decided 2026-11-27): views and rights, not users, decide what a process can reach.
+- **Minimal core:** when a feature can stay out of the kernel, or in user space, it does.
 
 ## Order of work from here
 

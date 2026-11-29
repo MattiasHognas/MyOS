@@ -13,8 +13,8 @@ For what is planned, see the [roadmap](todo.md).
 MyOS is a monolithic kernel for x86-64, written in Zig and booted by Limine.
 It runs user programs in ring 3, each in its own address space, and they ask
 for services with Linux's system-call interface, so a program built for
-Linux needs no changes (the goal is an unmodified .NET program; see the
-roadmap).
+Linux needs no changes (the first goal, an unmodified .NET program, is
+reached; see the roadmap).
 
 The main objects:
 
