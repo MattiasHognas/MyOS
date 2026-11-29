@@ -61,7 +61,7 @@ fn print(comptime fmt: []const u8, args: anytype) void {
 /// not depend on whether there is a vDSO.
 fn now() u64 {
     var ts: linux.timespec = undefined;
-    _ = linux.syscall2(.clock_gettime, @intFromEnum(linux.CLOCK.MONOTONIC), @intFromPtr(&ts));
+    _ = linux.syscall2(.clock_gettime, @backingInt(linux.CLOCK.MONOTONIC), @intFromPtr(&ts));
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
@@ -206,7 +206,7 @@ fn opClockVdso(n: u64) bool {
 /// `clock_gettime` as a system call.
 fn opClockSyscall(n: u64) bool {
     var ts: linux.timespec = undefined;
-    for (0..n) |_| _ = linux.syscall2(.clock_gettime, @intFromEnum(linux.CLOCK.MONOTONIC), @intFromPtr(&ts));
+    for (0..n) |_| _ = linux.syscall2(.clock_gettime, @backingInt(linux.CLOCK.MONOTONIC), @intFromPtr(&ts));
     return true;
 }
 
@@ -330,6 +330,25 @@ fn opMmapChurn(n: u64) bool {
 
 fn nothing() void {}
 
+var signals_seen: u64 = 0;
+
+fn onSignal(_: linux.SIG) callconv(.c) void {
+    signals_seen += 1;
+}
+
+/// A signal sent to the calling thread, its handler run, and the return
+/// from it (`rt_sigreturn`): what a runtime pays to interrupt a thread
+/// (.NET and Go do it to suspend threads for the garbage collector).
+fn opSignal(n: u64) bool {
+    const sa: linux.Sigaction = .{ .handler = .{ .handler = onSignal }, .mask = linux.sigemptyset(), .flags = 0 };
+    if (linux.sigaction(.USR1, &sa, null) != 0) return false;
+    const pid = linux.getpid();
+    const tid = linux.gettid();
+    const before = signals_seen;
+    for (0..n) |_| _ = linux.tgkill(pid, tid, .USR1);
+    return signals_seen - before == n;
+}
+
 /// A thread started and joined.
 fn opThreadCreate(n: u64) bool {
     for (0..n) |_| {
@@ -401,7 +420,7 @@ fn loadHaltpoll() void {
     if (linux.errno(rc) == .SUCCESS) {
         print("bench,note,cpuidle-haltpoll loaded: Linux polls before halting, as MyOS does\n", .{});
     } else {
-        print("bench,note,cpuidle-haltpoll not loaded (errno {d})\n", .{@intFromEnum(linux.errno(rc))});
+        print("bench,note,cpuidle-haltpoll not loaded (errno {d})\n", .{@backingInt(linux.errno(rc))});
     }
 }
 
@@ -422,6 +441,7 @@ pub fn main(init: std.process.Init.Minimal) void {
     bench("page_fault", opPageFault);
     bench("mmap_churn", opMmapChurn);
     bench("madv_dontneed", opDontneed);
+    bench("signal_roundtrip", opSignal);
     bench("thread_create", opThreadCreate);
     bench("fork_wait", opForkWait);
 

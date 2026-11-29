@@ -63,6 +63,20 @@ test "signal frame: XSAVE marks for the handler and for rt_sigreturn" {
     area[832] ^= 1;
     try expect(!sf.hasXsaveMarks(&area, 832));
     try expect(!sf.hasXsaveMarks(area[0..600], 832));
+    // The marks written apart from the image, as the kernel does: the
+    // same bytes, and found the same way.
+    var apart: [836]u8 = @splat(0);
+    apart[sf.SW_BYTES_OFFSET..][0..sf.SW_BYTES].* = sf.xsaveDescription(832, 0x7);
+    apart[832..][0..4].* = sf.XSAVE_END;
+    var whole: [836]u8 = @splat(0);
+    sf.markXsave(&whole, 832, 0x7);
+    try expect(std.mem.eql(u8, &apart, &whole));
+    try expect(sf.hasXsaveMarksApart(apart[0..832], sf.XSAVE_END, 832));
+    try expect(!sf.hasXsaveMarksApart(apart[0..832], .{ 0, 0, 0, 0 }, 832)); // no second magic word
+    try expect(!sf.hasXsaveMarksApart(apart[0..832], sf.XSAVE_END, 2688)); // another size than it says
+    try expect(!sf.hasXsaveMarksApart(apart[0..400], sf.XSAVE_END, 832)); // too short to have a description
+    apart[sf.SW_BYTES_OFFSET] ^= 1;
+    try expect(!sf.hasXsaveMarksApart(apart[0..832], sf.XSAVE_END, 832)); // no first magic word
 }
 
 test "signal frame: an FP image from a program cannot fault in the kernel" {
