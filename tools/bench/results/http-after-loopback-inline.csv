@@ -1,0 +1,9 @@
+# 2026-11-29T20:21Z commit f1b6dce, 4 CPUs under KVM (AMD Ryzen 9 9950X3D 16-Core Processor)
+# MyOS: ReleaseSafe; UMIP on, SMEP on, SMAP on; guard pages, user-copy checks, KASLR
+name,copies,linux_ns,linux_nomit_ns,myos_ns,myos_vs_linux,linux_p99_ns,myos_p99_ns,p99_vs_linux
+http_aspnet,1,11996.6,18095.2,12064.9,1.01,35566.6,35988.1,1.01
+http_aspnet,2,27089.4,27725.1,14507.7,0.54,-,-,-
+http_aspnet,4,32325.1,31216.7,20517.5,0.63,-,-,-
+http_go,1,14346.5,14379.3,16763.5,1.17,35586.7,45466.1,1.28
+http_go,2,14539.6,15564.1,17584.1,1.21,-,-,-
+http_go,4,25591.5,26584.3,22536.6,0.88,-,-,-
