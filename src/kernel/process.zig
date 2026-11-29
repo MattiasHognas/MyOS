@@ -885,6 +885,7 @@ fn unlinkThread(p: *Process, t: *thread.Thread) void {
         link.* = t.proc_next;
         t.proc_next = null;
         p.thread_count -= 1;
+        thread.noteLeaving(t); // under the tree lock, with the count: in one or the other
         // Its time stays the process's (`getrusage`), the slice it is in
         // included.
         const since = @atomicLoad(u64, &t.run_since, .monotonic);

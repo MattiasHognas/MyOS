@@ -1488,10 +1488,24 @@ fn settle() void {
     // exited: it reports its exit status while the last of its threads
     // may still be on their way out, and those would be freed later, while
     // the next part of the case is measured.
-    while (thread.exitedCount() != thread.reapedCount() or process.dyingThreads() != 0) : (tries += 1) {
+    while (!settled()) : (tries += 1) {
         if (tries >= 100_000 and (timer.now() >= deadline or tries >= 20_000_000)) return;
         thread.yield();
     }
+}
+
+/// Whether no thread is on its way out. The counts are read in the order
+/// a thread passes through them (its process's, then the leaving ones,
+/// then the exited ones), and each is left only once the thread is in the
+/// next: so a thread that was past one count when it was read is found in
+/// a later one. The reaped ones are read before the exited ones for the
+/// same reason: equal then means nothing was waiting to be freed when the
+/// exited ones were read.
+fn settled() bool {
+    if (process.dyingThreads() != 0) return false;
+    if (thread.leavingCount() != 0) return false;
+    const reaped = thread.reapedCount();
+    return thread.exitedCount() == reaped;
 }
 
 const VM_A: u64 = 0x40_0000;

@@ -171,6 +171,9 @@ var switched_from: ?*Thread = null;
 /// lock has been released, so not under it.
 var reaped: std.atomic.Value(usize) = .init(0);
 var exited: usize = 0;
+/// Threads that have left their process's list and not yet come to `exit`
+/// (`noteLeaving`): counted nowhere else in between.
+var leaving: std.atomic.Value(usize) = .init(0);
 var switches: usize = 0;
 
 /// Append `t` to the tail of CPU `i`'s queue. Scheduler lock held.
@@ -374,6 +377,8 @@ pub const Thread = struct {
     /// A `wake` arrived while the thread was not blocked, so its next
     /// `block` returns at once.
     wake_pending: bool = false,
+    /// Counted in `leaving` (`noteLeaving`), until `exit` counts it as exited.
+    leaving: bool = false,
     /// A CPU is executing on this thread's stack: from when it is switched
     /// to until the CPU that switches away from it has left the stack. A
     /// blocked thread with this set is idling in `block`.
@@ -1025,6 +1030,8 @@ pub fn exit() noreturn {
     assert.check(.thread, me.wait_queue == null, "thread {d} exits while on a wait queue", .{me.id});
     me.state = .dead;
     exited += 1;
+    // After it is counted as exited, so that it is always in one count.
+    if (me.leaving) _ = leaving.fetchSub(1, .release);
     // Never comes back from the switch. If nothing is ready (every other
     // thread sleeps), idle on this stack until an interrupt wakes one.
     while (true) {
@@ -1151,6 +1158,22 @@ pub fn setUserBase(which: enum { fs, gs }, value: u64) void {
 /// every thread that exited was reaped, once.
 pub fn reapedCount() usize {
     return reaped.load(.acquire);
+}
+
+/// The calling thread `t` has left its process's list of threads and is
+/// on its way to `exit`: counted as leaving until it gets there. Without
+/// this, it is for a moment in no count at all (not its process's, not
+/// the exited ones'), and a test that waits for memory to settle would
+/// measure while it is still to be freed.
+pub fn noteLeaving(t: *Thread) void {
+    if (t.leaving) return;
+    t.leaving = true;
+    _ = leaving.fetchAdd(1, .release);
+}
+
+/// Threads between their process's list and `exit` (`noteLeaving`).
+pub fn leavingCount() usize {
+    return leaving.load(.acquire);
 }
 
 /// Threads that have exited since boot. The difference to `reapedCount` is
