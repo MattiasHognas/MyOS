@@ -433,7 +433,11 @@ pub fn main() noreturn {
     storm_area += 4096; // off a 2 MiB boundary: some 2 MiB pages only partly in a range given back
     storm_stop.store(0, .release);
     for (handles[0..3], 0..) |*h, i| expect(!lib.isError(start(h, storms, i)), 161);
+    // Bounded by time, not rounds: on one emulated CPU three storming
+    // threads leave this one a turn per time slice only.
+    const storm_until = nowNs() + 500 * std.time.ns_per_ms;
     for (0..60) |round| {
+        if (round >= 6 and nowNs() > storm_until) break;
         const back = if (round % 3 == 0) STORM_PAGES * 4096 else (round % 7 + 1) * 64 * 1024;
         const at = storm_area + (round % 5) * 128 * 1024;
         _ = lib.syscall(Sys.madvise, at, @min(back, storm_area + STORM_PAGES * 4096 - at), abi.MADV.DONTNEED);

@@ -2355,13 +2355,21 @@ fn runCases() noreturn {
     for (&table) |*case| {
         // A case that hangs panics instead (`watchdog` in `main.zig`): the
         // report says where every CPU was. No case takes a minute.
-        root.test_deadline.store(root.kernel.clock.nanos() + WATCHDOG_NS, .monotonic);
+        const began = root.kernel.clock.nanos();
+        root.test_deadline.store(began + WATCHDOG_NS, .monotonic);
         const ok = runCase(case.func, case.alone);
         root.test_deadline.store(0, .monotonic);
         if (ok) passed += 1 else failed += 1;
         serial.puts(if (ok) "[PASS] " else "[FAIL] ");
         serial.puts(case.name);
         serial.puts("\n");
+        // The slow ones say so: what makes a run long (a line of its own,
+        // after the result, which the host's patterns match whole).
+        const took_ms = (root.kernel.clock.nanos() - began) / std.time.ns_per_ms;
+        if (took_ms >= 2000) {
+            var line_buf: [48]u8 = undefined;
+            serial.puts(std.fmt.bufPrint(&line_buf, "  took {d} ms\n", .{took_ms}) catch "");
+        }
     }
 
     failed += reportStackPeaks();

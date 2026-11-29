@@ -54,9 +54,11 @@ bash scripts/build.sh --package-test
 
 out="zig-out/test"
 iso="$out/os.iso"
-# Only there to end a boot that hangs: a full run takes 15 to 30 s on a
-# developer's machine and two to three times that on a CI runner.
-timeout_s="${MYOS_QEMU_TIMEOUT:-180}"
+# Only there to end a boot that hangs (a test case that hangs is reported
+# by the kernel's own watchdog first): the test scenarios take 60 to 80 s
+# on a developer's machine and about twice that on a CI runner. Cases that
+# take more than 2 s say so in the log ("took N ms").
+timeout_s="${MYOS_QEMU_TIMEOUT:-300}"
 # More QEMU options, for debugging: MYOS_QEMU_EXTRA="-s" lets gdb attach
 # to a boot that hangs (`target remote :1234`).
 read -ra extra <<<"${MYOS_QEMU_EXTRA:-}"
