@@ -4,13 +4,10 @@ A dependency-ordered roadmap for building a small x86-64 operating system in Zig
 
 ## Direction
 
-The first goal, stock `dotnet publish -r linux-x64 --self-contained` builds running unmodified, safely and fast on several cores (milestone 9), is reached. There is no fixed goal after it: the direction is set as the work goes, and a long research session comes before graphics or any front end (order of work, step 9), which may change it.
-
-What holds whatever the goal:
-
-- **One ABI:** MyOS's native syscall ABI is Linux's x86-64 ABI (decided 2026-11-23, see 2.5). There is no translation layer and no libc to port: MyOS's own programs and foreign binaries make the same calls. 64-bit only. What programs can see follows Linux exactly; what is behind it follows `docs/design-beyond-linux.md` where it has something better.
-- **Security by design** (decided 2026-11-27): views and rights, not users, decide what a process can reach.
-- **Minimal core:** when a feature can stay out of the kernel, or in user space, it does.
+- Security by design
+- Easy to extend
+- Minimal core
+- Fast
 
 ## Order of work from here
 
@@ -25,7 +22,7 @@ Decided 2026-11-27, after milestone 8 and most of 6; updated 2026-11-28 (4a, 8, 
 6. Networking (12).
 7. Persistent storage (11). Then the version becomes 0.1.0 (milestone 9, networking and storage done).
 8. Before graphics: profiles applied by the launcher, Landlock and seccomp onto views and rights (10.0, decision 1).
-9. A second long research session before any work on graphics (10): whose programs run there (unmodified Linux programs through Wayland, MyOS's own, or both), what a terminal is (pseudo-terminals; foot, then Ghostty, as goals to weigh), and what drives the screen.
+9. A second long research session before any work on graphics (10): whose programs run there (unmodified Linux programs through Wayland, MyOS's own, or both), what a terminal is (pseudo-terminals;  like Ghostty, as goals to weigh), and what drives the screen.
 
 ## Current foundation
 
