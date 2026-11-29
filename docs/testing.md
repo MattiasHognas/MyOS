@@ -23,7 +23,7 @@ scenario. The scenario name reaches the kernel through QEMU's fw_cfg device
 | Scenario | What the kernel does | What the script checks (kernel exit code; QEMU reports `code*2+1`) |
 | --- | --- | --- |
 | `tests` | Runs the in-kernel test suite | Exit code 0, `MYOS_TEST_PASS`, `failed=0`, no `[FAIL]` lines, the peak kernel stack usage (`MYOS_STACK_PEAK`) and the peak use of an emergency stack (`MYOS_IST_PEAK`) under their warning levels, the diagnostics of the user faults the suite provokes (program name, vector, error code, RIP/RSP, CR2), the reports of syscall returns to invalid states, and the fuzzer finishing |
-| `tests_fxsave` | Runs the same suite on a CPU without XSAVE and AVX (`-cpu max,xsave=off`), so extended state is saved with FXSAVE | As `tests`, and the boot log names FXSAVE (`tests` requires XSAVE with AVX) |
+| `tests_fxsave` | Runs a part of the suite on a CPU without XSAVE and AVX (`-cpu max,xsave=off`), so extended state is saved with FXSAVE: the cases marked `.fxsave = true` in `tests/kernel/main.zig`, where it matters how a thread's x87 and SSE registers are saved (switches, fork, clone, execve, signal frames, threads), and one program of each runtime (they choose other code without AVX). The rest would repeat `tests` | Exit code 0, every case run passed, and the boot log names FXSAVE (`tests` requires XSAVE with AVX); the lines single cases print are not checked here |
 | `tests_smp` | Runs the same suite on a machine with four CPUs (`-smp 4`), all taking threads, except during the seven tests that must be alone (see [below](#tests-and-several-cpus)) | As `tests`, and the boot log says `4 of 4 CPUs online` (`tests` and `tests_fxsave` require `1 of 1`) |
 | `tests_kvm` | The same as `tests_smp`, on the host's own CPU with KVM (`-enable-kvm -cpu host`): real hardware and real parallelism instead of the emulator | As `tests_smp`, with whatever extended state the host has. Skipped, with a notice, if `/dev/kvm` cannot be used or the kernel refuses the host's CPU (Meltdown) |
 | `panic_smp` | Panics on a machine with four CPUs while a thread on each prints without end | Exit code 1, the panic message and a backtrace through `scenarioPanicSmp`, and no other output after the panic began (the panicking CPU halts the others first) |
@@ -37,15 +37,20 @@ scenario. The scenario name reaches the kernel through QEMU's fw_cfg device
 | `relro` | Writes to the heap's table of function pointers, which the bootloader relocated | Exit code 1, `Page fault` with error 0x3 and CR2 in the kernel image, frame `#0` in `writeRelocatedTable` (relocated tables are read-only once the kernel runs) |
 | `lock_order` | Takes two spinlocks against the lock order | Exit code 1, a panic naming both locks' ranks, a backtrace through `takeLocksOutOfOrder` (the order is enforced on one CPU too, see [locking](locking.md#checks-in-the-code)) |
 | `sleep_with_lock` | Sleeps while holding a spinlock | Exit code 1, a panic saying a spinlock was held when the thread blocked, a backtrace through `sleepHoldingSpinlock` |
-| `shell` | The system as a user boots it, with two CPUs: `init` starts the shell, and the script types `tests/shell/session.txt` over the serial line, with pauses: commands, pipelines mixing the Zig and C programs, redirection, `;`, `&&`, `||`, quotes and variables, errors, backspace, Ctrl+U, Ctrl+C on a running program, a shell that ends and is started again, Ctrl+D | Exit code 1 (`init --restarts 1` ends after the second shell, with its status 0), and the output of every command in the log |
+| `shell` | The system as a user boots it, with two CPUs: `init` starts the shell, and the script types `tests/shell/session.txt` over the serial line, each line when the shell's prompt is there (it reads the serial log; a `#wait N` line in the session pauses, for a program to be running before it is sent a key): commands, pipelines mixing the Zig and C programs, redirection, `;`, `&&`, `||`, quotes and variables, errors, backspace, Ctrl+U, Ctrl+C on a running program, a shell that ends and is started again, Ctrl+D | Exit code 1 (`init --restarts 1` ends after the second shell, with its status 0), and the output of every command in the log |
 | `text_alias` | Writes to kernel code through the direct map of physical memory | Exit code 1, `Page fault` with error 0x3 and CR2 in the direct map, frame `#0` in `writeTextThroughDirectMap` (kernel code is read-only under every address) |
+
+The scenarios that boot, do one thing and end (the panics and faults) are
+booted at once, as many at a time as the host has CPUs: they measure no
+time. The suites and the shell session are booted one at a time: their
+cases time things, and a busy host would show in them.
 
 After the scenarios the script compares where the kernel was loaded in each
 boot (the test kernel prints `MYOS_KERNEL_SLIDE`): with KASLR the addresses
 must not all be the same.
 
 Run a subset with `scripts/test-qemu.sh tests panic` (after `zig build test-kernel`
-and `zig build`). A boot that takes longer than 180 s (or `MYOS_QEMU_TIMEOUT` seconds) is
+and `zig build`). A boot that takes longer than 300 s (or `MYOS_QEMU_TIMEOUT` seconds) is
 ended as hung; the suite takes 15 to 30 s on a developer's machine.
 
 Each scenario keeps its logs in `zig-out/test/<scenario>/serial.log` (raw) and

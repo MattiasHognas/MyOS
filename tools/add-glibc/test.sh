@@ -34,16 +34,43 @@ with="$out/with-glibc.iso"
 tar -xzf zig-out/release/myos-0.0.0-test-add-glibc.tar.gz -C "$out"
 MYOS_GLIBC_SYSROOT="$PWD/sysroot" bash "$out/add-glibc/add-glibc.sh" "$plain" "$with" 2>/dev/null >/dev/null
 
-# Boot `iso`, type the program's name, log the serial line to `log`.
+# Wait (up to $3 seconds) until the serial log $1 ends with the shell's
+# prompt ("$ ") and has grown past $2 bytes: the shell asks for a line,
+# and it is not the prompt the last line was typed at.
+wait_for_prompt() {
+    local raw="$1" typed_at="$2" tries=$(($3 * 20))
+    while ((tries-- > 0)); do
+        if (($(stat -c %s "$raw" 2>/dev/null || echo 0) > typed_at)) &&
+            [[ "$(tail -c 2 "$raw")" == '$ ' ]]; then
+            return 0
+        fi
+        sleep 0.05
+    done
+    return 0
+}
+
+# Boot `iso`, type the program's name when the shell asks for a line, log
+# the serial line to `log`. QEMU is ended when the shell asks for the
+# next line (the program has said what it had to say), or after two
+# minutes whatever happened: the checks below read the log.
 run() {
-    local iso="$1" log="$2"
-    {
-        sleep "${MYOS_BOOT_WAIT:-10}"
-        printf '/opt/hello from-release\r'
-        sleep 4
-    } | timeout --foreground 60s qemu-system-x86_64 \
+    local iso="$1" log="$2" keys="$out/keys.fifo" pid typed_at
+    rm -f "$keys"
+    mkfifo "$keys"
+    : >"$log.raw"
+    timeout 120s qemu-system-x86_64 \
         -machine q35 -cpu max -smp 2 -m 256M -cdrom "$iso" -boot d \
-        -display none -monitor none -serial stdio -no-reboot >"$log.raw" 2>&1 || true
+        -display none -monitor none -serial stdio -no-reboot <"$keys" >"$log.raw" 2>&1 &
+    pid=$!
+    exec 3>"$keys"
+    wait_for_prompt "$log.raw" 0 "${MYOS_BOOT_WAIT:-60}"
+    typed_at=$(stat -c %s "$log.raw")
+    printf '/opt/hello from-release\r' >&3
+    wait_for_prompt "$log.raw" "$typed_at" 30
+    exec 3>&-
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    rm -f "$keys"
     tr -d '\r' <"$log.raw" >"$log"
 }
 

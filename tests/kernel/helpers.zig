@@ -420,8 +420,8 @@ pub fn wakeBeforeBlock() bool {
 /// `offset` into `buf`, then remount the initrd. Returns the bytes read, or
 /// Null if the file is not found.
 pub fn tarfsRead(image: []const u8, path: []const u8, offset: u64, buf: []u8) ?usize {
-    const fs = tarfs.init(image);
-    defer _ = tarfs.init(kernel_root.initrd_image);
+    const fs = tarfs.use(image);
+    defer _ = tarfs.use(kernel_root.initrd_image);
     const node = fs.lookup(fs.ctx, path) orelse return null;
     return vfs.read(&node, offset, buf);
 }

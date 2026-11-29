@@ -7,7 +7,8 @@
 #
 # Scenarios:
 #   tests  run the in-kernel test suite; must report MYOS_TEST_PASS
-#   tests_fxsave  the same suite on a CPU without XSAVE and AVX, so the
+#   tests_fxsave  the part of the suite where it matters (the cases marked
+#                 `.fxsave` in tests/kernel/main.zig), on a CPU without XSAVE and AVX, so the
 #          kernel saves x87/SSE state with FXSAVE
 #   tests_smp  the same suite on a machine with four CPUs: all must come
 #          up, each with its own state, set up like the boot CPU
@@ -90,7 +91,7 @@ boot() {
 
     set +e
     if [[ -n "$session" ]]; then
-        type_session "$session" | run_qemu
+        type_session "$session" "$raw" | run_qemu
         local codes=("${PIPESTATUS[@]}")
         status=${codes[1]}
     else
@@ -103,23 +104,45 @@ boot() {
     tr -d '\r' <"$raw" >"$log"
 }
 
-# Type the session file $1: each line, then Enter (CR, as a terminal
-# sends it), with a pause after it; "#wait N" pauses N seconds, "# "
-# lines are comments; \xNN in a line is a control character.
+# Wait until the shell asks for a line: the serial log $1 ends with its
+# prompt ("$ ", nothing after it), and has grown since the last thing
+# typed (at size $2), so it is not the prompt that line was typed at.
+# Given up after MYOS_PROMPT_TIMEOUT seconds (60): the line is typed
+# anyway, and the scenario's checks say what went wrong.
+wait_for_prompt() {
+    local raw="$1" typed_at="$2" tries=$((${MYOS_PROMPT_TIMEOUT:-60} * 20))
+    while ((tries-- > 0)); do
+        if (($(stat -c %s "$raw" 2>/dev/null || echo 0) > typed_at)) &&
+            [[ "$(tail -c 2 "$raw")" == '$ ' ]]; then
+            return 0
+        fi
+        sleep 0.05
+    done
+    return 0
+}
+
+# Type the session file $1 as a person would, reading the serial log $2:
+# each line when the shell's prompt is there, then Enter (CR, as a
+# terminal sends it). A line that is only a control character (\xNN) is
+# sent at once and alone: it is for a program that runs, and no prompt
+# comes before it. "#wait N" pauses N seconds (for a program to be
+# running, or to end), "# " lines are comments; \xNN in a line is a
+# control character.
 type_session() {
-    local line
+    local line raw="$2" typed_at=0
     while IFS= read -r line; do
         case "$line" in
             "#wait "*) sleep "${line#\#wait }" ;;
             "# "* | "#") ;;
             *)
-                # A line that is only a control character is sent alone.
                 if [[ "$line" =~ ^\\x[0-9a-fA-F]{2}$ ]]; then
+                    typed_at=$(stat -c %s "$raw" 2>/dev/null || echo 0)
                     printf '%b' "$line"
                 else
+                    wait_for_prompt "$raw" "$typed_at"
+                    typed_at=$(stat -c %s "$raw" 2>/dev/null || echo 0)
                     printf '%b\r' "$line"
                 fi
-                sleep "${MYOS_TYPE_PAUSE:-1.5}"
                 ;;
         esac
     done <"$1"
@@ -203,6 +226,160 @@ skip() {
     rm -rf "${out:?}/$scenario"
 }
 
+# What the cases of a whole run of the suite print, checked line by line
+# (the kernel checks each case's result itself; this is what only the
+# host can see). Not for `tests_fxsave`, which runs a part of the suite.
+expect_case_output() {
+    # The wall clock comes from the RTC, which QEMU sets from the
+    # host's clock: within a day of it (time zones, a slow run).
+    rt="$(grep -aoE '^MYOS_REALTIME [0-9]+' "$log" | head -1 | cut -d' ' -f2)"
+    if [[ -z "$rt" ]]; then
+        fail "no MYOS_REALTIME line"
+    elif ((rt < $(date +%s) - 86400 || rt > $(date +%s) + 86400)); then
+        fail "the wall clock says $rt, the host $(date +%s)"
+    fi
+    # The deepest use of an emergency stack (a debug trap that ends a process) is reported and under its warning level.
+    expect_line '^MYOS_IST_PEAK bytes=[1-9][0-9]* of=4096$'
+    expect_line '^\[PASS\] emergency stack usage below the warning level$'
+    # User-fault diagnostics: process, fault, vector, error code, then RIP/RSP, and CR2 for page faults.
+    expect_line '^\*\*\* thread [0-9]+ \(/test/kernel_read\): Page fault in user mode \(vector 14, error 0x5\), killed$'
+    expect_line '^CR2=0xffff800000100000 \(faulting address\)$'
+    expect_line '^\*\*\* thread [0-9]+ \(/test/privileged\): General protection in user mode \(vector 13, error 0x0\), killed$'
+    expect_line '^\*\*\* thread [0-9]+ \(/test/div_zero\): Divide error in user mode \(vector 0, error 0x0\), killed$'
+    expect_line '^\*\*\* thread [0-9]+ \(/test/single_step\): Debug in user mode \(vector 1, error 0x0\), killed$'
+    expect_line '^\*\*\* thread [0-9]+ \(/test/invalid_opcode\): Invalid opcode in user mode \(vector 6, error 0x0\), killed$'
+    expect_line '^RIP=0x4[0-9a-f]{5} RSP=0x7ff[b-f][0-9a-f]{8} RFLAGS=0x[0-9a-f]+$'
+    # The user's GS base is its own: reading through it faults on a user address.
+    expect_line '^\*\*\* thread [0-9]+ \(/test/gs_base\): Page fault in user mode \(vector 14, error 0x4\), killed$'
+    expect_line '^CR2=0x5a5000 \(faulting address\)$'
+    # Syscall returns to states the CPU cannot return to kill the process.
+    expect_line '^\*\*\* thread [0-9]+ \(/test/bad_return\): invalid return state after syscall, killed$'
+    expect_line '^RIP=0x800000000000 RSP=0x7ff[b-f][0-9a-f]{8} RFLAGS=0x[0-9a-f]+ CS=0x23 SS=0x1b$'
+    expect_line '^RIP=0xffffffff[89a-f][0-9a-f]{7} RSP=0x7ff[b-f][0-9a-f]{8} RFLAGS=0x[0-9a-f]+ CS=0x23 SS=0x1b$'
+    expect_line '^RIP=0x4[0-9a-f]{5} RSP=0x7ff[b-f][0-9a-f]{8} RFLAGS=0x[0-9a-f]+ CS=0x8 SS=0x1b$'
+    expect_line '^RIP=0x4[0-9a-f]{5} RSP=0x7ff[b-f][0-9a-f]{8} RFLAGS=0x[0-9a-f]+ CS=0x23 SS=0x10$'
+    expect_line '^fuzz done$'
+    # Programs built for Linux (tests/fixtures), each checked if the
+    # image has it: they are built with whatever toolchains there are.
+    fixture() { [[ -e "zig-out/test/initrd/fixtures/$1" ]]; }
+    libc() { [[ -f zig-out/test/initrd/lib64/ld-linux-x86-64.so.2 ]]; }
+    expect_line '^linux_abi: writev works$'
+    if grep -q '^syscall trace: ' "$log"; then fail "a fixture made a call the kernel does not know: $(grep -m3 '^syscall trace: ' "$log" | tr '\n' ' ')"; fi
+    # A C program against musl prints what it was started with.
+    if fixture musl-hello-static; then
+        expect_line '^hello from musl: 3 args$'
+        expect_line '^argv\[0\]=musl-hello$'
+        expect_line '^argv\[2\]=two words$'
+        expect_line '^env GREETING=hi$'
+        expect_line '^env EMPTY=$'
+    fi
+    # A pthreads program checks its own numbers.
+    if fixture musl-threads-static; then
+        expect_line '^threads: 8 threads, counter 160000 of 160000, baton passed 24 times, timed wait timed out, main.s own count 0$'
+        expect_line '^threads: all correct$'
+        if grep -q '^threads: WRONG' "$log"; then fail "the pthreads program found a wrong result"; fi
+    fi
+    # Go: goroutines on every CPU, a channel, a GC.
+    if fixture go-hello-static; then
+        expect_line '^hello from go: 3 args$'
+        expect_line '^goroutines: 8 sum: 479976 cpus: [0-9]+$'
+        expect_line '^GREETING=hi go$'
+        # Signals: a nil pointer recovered as a panic, a spinning
+        # goroutine preempted.
+        expect_line '^nil pointer: recovered: runtime error: invalid memory address or nil pointer dereference$'
+        expect_line '^preempted a spinning goroutine$'
+    fi
+    # .NET: faults become exceptions, through signals.
+    if fixture dotnet-hello-static || fixture dotnet-hello-aot || fixture dotnet-hello-app/hello; then
+        expect_line '^caught: NullReferenceException$'
+        expect_line '^caught: DivideByZeroException$'
+        # The collector stops a thread that spins without a safe point.
+        expect_line '^collected around a spinning thread: True$'
+        # Its collector takes the memory limit from the control group.
+        expect_line '^memory limit honored: True$'
+        if grep -q 'Unhandled exception' "$log"; then fail "a .NET program had an unhandled exception: $(grep -m1 -A3 'Unhandled exception' "$log" | tr '\n' ' ')"; fi
+    fi
+    # .NET compiled ahead of time: managed threads, a GC.
+    if fixture dotnet-hello-static; then
+        expect_line '^hello from dotnet: 2 args$'
+        expect_line '^threads: 8 sum: 12188000 cpus: [0-9]+ collected: True$'
+        expect_line '^GREETING=hi dotnet$'
+    fi
+    # Rust with its standard library.
+    if fixture rust-hello-static; then
+        expect_line '^hello from rust: 3 args$'
+        expect_line '^argv\[2\]=MyOS$'
+        expect_line '^sum of squares below 100000: 333328333350000$'
+        expect_line '^GREETING=hi rust$'
+    fi
+    # Dynamically linked against glibc.
+    if libc && fixture glibc-hello-dynamic; then
+        expect_line '^env GREETING=hi dynamic$'
+        expect_line '^argv\[2\]=at run time$'
+    fi
+    if libc && fixture dotnet-hello-aot; then
+        expect_line '^GREETING=hi dotnet aot$'
+    fi
+    if libc && fixture dotnet-hello-app/hello; then
+        expect_line '^GREETING=hi dotnet jit$'
+    fi
+    if libc && fixture dotnet-realapp/realapp; then
+        expect_line '^realapp: all correct$'
+    fi
+    # The same C and Rust programs as position-independent executables.
+    if fixture musl-hello-static-pie; then expect_line '^env GREETING=hi pie$'; fi
+    if fixture rust-hello-static-pie; then expect_line '^GREETING=hi rust pie$'; fi
+    # A program past its memory limit is told so, and killed like any fault.
+    expect_line '^\*\*\* thread [0-9]+ \(/test/vm\): no memory for the page it touched'
+    expect_line '^\*\*\* thread [0-9]+ \(/test/vm\): Page fault in user mode \(vector 14, error 0x[0-9a-f]+\), killed$'
+}
+
+# Boot scenario $1 on the machine it is for (`boot`).
+boot_scenario() {
+    case "$1" in
+        # With the host's invariant TSC passed through: the clock's TSC path.
+        tests_kvm) boot "$1" host,+invtsc 4 tests_smp ;;
+        # Without XSAVE there is no AVX either (and nothing that builds on it).
+        tests_fxsave) boot "$1" max,xsave=off ;;
+        tests_smp | panic_smp) boot "$1" max 4 ;;
+        shell) boot "$1" max 2 shell tests/shell/session.txt ;;
+        *) boot "$1" ;;
+    esac
+}
+
+# The scenarios that boot, do one thing and end (a panic, a fault): they
+# measure no time, so they may share the host's CPUs with each other.
+# The suites and the shell session are booted one at a time: their cases
+# time things, and a busy host would show in them.
+is_short() {
+    case "$1" in
+        tests | tests_fxsave | tests_smp | tests_kvm | shell) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# Boot the short scenarios among "$@" at once, as many at a time as the
+# host has CPUs, each leaving its QEMU exit status in a file next to its
+# log; `run_scenario` then checks what it finds there instead of booting.
+boot_short_scenarios() {
+    local s running=0 max
+    max=$(nproc 2>/dev/null || echo 2)
+    for s in "$@"; do
+        is_short "$s" || continue
+        mkdir -p "$out/$s"
+        rm -f "$out/$s/status"
+        (
+            boot_scenario "$s"
+            echo "$status" >"$out/$s/status"
+        ) &
+        if ((++running >= max)); then
+            wait -n || true
+            running=$((running - 1))
+        fi
+    done
+    wait || true
+}
+
 run_scenario() {
     scenario="$1"
     echo "=== QEMU scenario: $scenario"
@@ -210,15 +387,14 @@ run_scenario() {
         skip "/dev/kvm cannot be used here"
         return
     fi
-    case "$scenario" in
-        # With the host's invariant TSC passed through: the clock's TSC path.
-        tests_kvm) boot "$scenario" host,+invtsc 4 tests_smp ;;
-        # Without XSAVE there is no AVX either (and nothing that builds on it).
-        tests_fxsave) boot "$scenario" max,xsave=off ;;
-        tests_smp | panic_smp) boot "$scenario" max 4 ;;
-        shell) boot "$scenario" max 2 shell tests/shell/session.txt ;;
-        *) boot "$scenario" ;;
-    esac
+    if [[ -f "$out/$scenario/status" ]]; then
+        # Booted already (`boot_short_scenarios`).
+        status=$(<"$out/$scenario/status")
+        log="$out/$scenario/serial-clean.log"
+        rm -f "$out/$scenario/status"
+    else
+        boot_scenario "$scenario"
+    fi
     local before=${#failures[@]}
 
     # The kernel does not run on a CPU that is affected by Meltdown. That
@@ -238,14 +414,6 @@ run_scenario() {
             else
                 expect_line 'extended state: XSAVE, 832 bytes, AVX on, AVX-512 not supported$' # QEMU's emulated CPU has no AVX-512
             fi
-            # The wall clock comes from the RTC, which QEMU sets from the
-            # host's clock: within a day of it (time zones, a slow run).
-            rt="$(grep -aoE '^MYOS_REALTIME [0-9]+' "$log" | head -1 | cut -d' ' -f2)"
-            if [[ -z "$rt" ]]; then
-                fail "no MYOS_REALTIME line"
-            elif ((rt < $(date +%s) - 86400 || rt > $(date +%s) + 86400)); then
-                fail "the wall clock says $rt, the host $(date +%s)"
-            fi
             if [[ "$scenario" == tests_smp || "$scenario" == tests_kvm ]]; then
                 expect_line 'info\(smp\): 4 of 4 CPUs online$'
             else
@@ -258,101 +426,8 @@ run_scenario() {
             # The deepest kernel stack use of the run is reported and under the warning level.
             expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=12288$'
             expect_line '^\[PASS\] kernel stack usage below the warning level$'
-            # So is the deepest use of an emergency stack (a debug trap that ends a process).
-            expect_line '^MYOS_IST_PEAK bytes=[1-9][0-9]* of=4096$'
-            expect_line '^\[PASS\] emergency stack usage below the warning level$'
             if grep -q 'of its kernel stack' "$log"; then fail "a thread came close to filling its kernel stack: $(grep 'of its kernel stack' "$log" | tr '\n' ' ')"; fi
-            # User-fault diagnostics: process, fault, vector, error code, then RIP/RSP, and CR2 for page faults.
-            expect_line '^\*\*\* thread [0-9]+ \(/test/kernel_read\): Page fault in user mode \(vector 14, error 0x5\), killed$'
-            expect_line '^CR2=0xffff800000100000 \(faulting address\)$'
-            expect_line '^\*\*\* thread [0-9]+ \(/test/privileged\): General protection in user mode \(vector 13, error 0x0\), killed$'
-            expect_line '^\*\*\* thread [0-9]+ \(/test/div_zero\): Divide error in user mode \(vector 0, error 0x0\), killed$'
-            expect_line '^\*\*\* thread [0-9]+ \(/test/single_step\): Debug in user mode \(vector 1, error 0x0\), killed$'
-            expect_line '^\*\*\* thread [0-9]+ \(/test/invalid_opcode\): Invalid opcode in user mode \(vector 6, error 0x0\), killed$'
-            expect_line '^RIP=0x4[0-9a-f]{5} RSP=0x7ff[b-f][0-9a-f]{8} RFLAGS=0x[0-9a-f]+$'
-            # The user's GS base is its own: reading through it faults on a user address.
-            expect_line '^\*\*\* thread [0-9]+ \(/test/gs_base\): Page fault in user mode \(vector 14, error 0x4\), killed$'
-            expect_line '^CR2=0x5a5000 \(faulting address\)$'
-            # Syscall returns to states the CPU cannot return to kill the process.
-            expect_line '^\*\*\* thread [0-9]+ \(/test/bad_return\): invalid return state after syscall, killed$'
-            expect_line '^RIP=0x800000000000 RSP=0x7ff[b-f][0-9a-f]{8} RFLAGS=0x[0-9a-f]+ CS=0x23 SS=0x1b$'
-            expect_line '^RIP=0xffffffff[89a-f][0-9a-f]{7} RSP=0x7ff[b-f][0-9a-f]{8} RFLAGS=0x[0-9a-f]+ CS=0x23 SS=0x1b$'
-            expect_line '^RIP=0x4[0-9a-f]{5} RSP=0x7ff[b-f][0-9a-f]{8} RFLAGS=0x[0-9a-f]+ CS=0x8 SS=0x1b$'
-            expect_line '^RIP=0x4[0-9a-f]{5} RSP=0x7ff[b-f][0-9a-f]{8} RFLAGS=0x[0-9a-f]+ CS=0x23 SS=0x10$'
-            expect_line '^fuzz done$'
-            # Programs built for Linux (tests/fixtures), each checked if the
-            # image has it: they are built with whatever toolchains there are.
-            fixture() { [[ -e "zig-out/test/initrd/fixtures/$1" ]]; }
-            libc() { [[ -f zig-out/test/initrd/lib64/ld-linux-x86-64.so.2 ]]; }
-            expect_line '^linux_abi: writev works$'
-            if grep -q '^syscall trace: ' "$log"; then fail "a fixture made a call the kernel does not know: $(grep -m3 '^syscall trace: ' "$log" | tr '\n' ' ')"; fi
-            # A C program against musl prints what it was started with.
-            if fixture musl-hello-static; then
-                expect_line '^hello from musl: 3 args$'
-                expect_line '^argv\[0\]=musl-hello$'
-                expect_line '^argv\[2\]=two words$'
-                expect_line '^env GREETING=hi$'
-                expect_line '^env EMPTY=$'
-            fi
-            # A pthreads program checks its own numbers.
-            if fixture musl-threads-static; then
-                expect_line '^threads: 8 threads, counter 160000 of 160000, baton passed 24 times, timed wait timed out, main.s own count 0$'
-                expect_line '^threads: all correct$'
-                if grep -q '^threads: WRONG' "$log"; then fail "the pthreads program found a wrong result"; fi
-            fi
-            # Go: goroutines on every CPU, a channel, a GC.
-            if fixture go-hello-static; then
-                expect_line '^hello from go: 3 args$'
-                expect_line '^goroutines: 8 sum: 479976 cpus: [0-9]+$'
-                expect_line '^GREETING=hi go$'
-                # Signals: a nil pointer recovered as a panic, a spinning
-                # goroutine preempted.
-                expect_line '^nil pointer: recovered: runtime error: invalid memory address or nil pointer dereference$'
-                expect_line '^preempted a spinning goroutine$'
-            fi
-            # .NET: faults become exceptions, through signals.
-            if fixture dotnet-hello-static || fixture dotnet-hello-aot || fixture dotnet-hello-app/hello; then
-                expect_line '^caught: NullReferenceException$'
-                expect_line '^caught: DivideByZeroException$'
-                # The collector stops a thread that spins without a safe point.
-                expect_line '^collected around a spinning thread: True$'
-                # Its collector takes the memory limit from the control group.
-                expect_line '^memory limit honored: True$'
-                if grep -q 'Unhandled exception' "$log"; then fail "a .NET program had an unhandled exception: $(grep -m1 -A3 'Unhandled exception' "$log" | tr '\n' ' ')"; fi
-            fi
-            # .NET compiled ahead of time: managed threads, a GC.
-            if fixture dotnet-hello-static; then
-                expect_line '^hello from dotnet: 2 args$'
-                expect_line '^threads: 8 sum: 12188000 cpus: [0-9]+ collected: True$'
-                expect_line '^GREETING=hi dotnet$'
-            fi
-            # Rust with its standard library.
-            if fixture rust-hello-static; then
-                expect_line '^hello from rust: 3 args$'
-                expect_line '^argv\[2\]=MyOS$'
-                expect_line '^sum of squares below 100000: 333328333350000$'
-                expect_line '^GREETING=hi rust$'
-            fi
-            # Dynamically linked against glibc.
-            if libc && fixture glibc-hello-dynamic; then
-                expect_line '^env GREETING=hi dynamic$'
-                expect_line '^argv\[2\]=at run time$'
-            fi
-            if libc && fixture dotnet-hello-aot; then
-                expect_line '^GREETING=hi dotnet aot$'
-            fi
-            if libc && fixture dotnet-hello-app/hello; then
-                expect_line '^GREETING=hi dotnet jit$'
-            fi
-            if libc && fixture dotnet-realapp/realapp; then
-                expect_line '^realapp: all correct$'
-            fi
-            # The same C and Rust programs as position-independent executables.
-            if fixture musl-hello-static-pie; then expect_line '^env GREETING=hi pie$'; fi
-            if fixture rust-hello-static-pie; then expect_line '^GREETING=hi rust pie$'; fi
-            # A program past its memory limit is told so, and killed like any fault.
-            expect_line '^\*\*\* thread [0-9]+ \(/test/vm\): no memory for the page it touched'
-            expect_line '^\*\*\* thread [0-9]+ \(/test/vm\): Page fault in user mode \(vector 14, error 0x[0-9a-f]+\), killed$'
+            [[ "$scenario" == tests_fxsave ]] || expect_case_output
             ;;
         panic)
             expect_status 3
@@ -508,6 +583,7 @@ run_scenario() {
 
 scenarios=("$@")
 ((${#scenarios[@]})) || scenarios=(tests tests_fxsave tests_smp tests_kvm panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock shell)
+boot_short_scenarios "${scenarios[@]}"
 for s in "${scenarios[@]}"; do run_scenario "$s"; done
 
 # KASLR: the kernel reports where it was loaded in every boot. Seeing the

@@ -84,10 +84,18 @@ fn read(node: *const vfs.Node, offset: u64, buf: []u8) usize {
 /// `image` is not copied and must stay valid for as long as the filesystem is
 /// used. Returns a `vfs.Fs` to pass to `vfs.mountRoot`.
 pub fn init(image: []const u8) vfs.Fs {
-    archive = image;
+    const fs = use(image);
     var off: usize = 0;
     while (tar.next(archive, &off)) |e| {
         if (tar.isFile(e)) log.debug("/{s}{s}{s} ({d} bytes)", .{ e.prefix, if (e.prefix.len != 0) "/" else "", e.name, e.data.len });
     }
+    return fs;
+}
+
+/// `init` without the list of files in the log: for tests, which put
+/// small archives of their own in the initrd's place and the initrd back,
+/// many times (the list is a line on the serial port for every file).
+pub fn use(image: []const u8) vfs.Fs {
+    archive = image;
     return .{ .ctx = undefined, .lookup = lookup, .is_dir = isDirectory, .next = nextEntry, .readlink = readLink };
 }

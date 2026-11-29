@@ -2240,12 +2240,12 @@ fn runCases() noreturn {
         .{ .name = "RFLAGS.AC cleared on interrupt and syscall entry", .func = acClearedOnKernelEntry },
         .{ .name = "registers cleared on entry to user mode", .func = userEntryRegisters },
         .{ .name = "syscalls preserve registers, flags and the stack pointer (ring 3)", .func = syscallRegisters },
-        .{ .name = "kernel state at syscalls and timer interrupts, preemption mid-syscall", .func = kernelEntryInvariants },
+        .{ .name = "kernel state at syscalls and timer interrupts, preemption mid-syscall", .func = kernelEntryInvariants, .fxsave = true },
         .{ .name = "syscall return states (iretq fallback, bad states killed)", .func = syscallReturnStates },
         .{ .name = "GS base switched on every entry and exit", .func = gsBaseSwitching },
         .{ .name = "debug exception with the user GS base in ring 0", .func = debugTrapEntry },
         .{ .name = "FS and GS base set by the program itself (FSGSBASE)", .func = fsgsbase },
-        .{ .name = "fork, vfork, clone of a process, wait4 (ring 3)", .func = forkWait },
+        .{ .name = "fork, vfork, clone of a process, wait4 (ring 3)", .func = forkWait, .fxsave = true },
         .{ .name = "job control: stop, continue, the terminal's background (ring 3)", .func = jobControl },
         .{ .name = "every system call's documented errors (ring 3)", .func = documentedErrors },
         .{ .name = "real-time signals, rt_sigtimedwait, signalfd (ring 3)", .func = queuedSignals },
@@ -2259,11 +2259,11 @@ fn runCases() noreturn {
         .{ .name = "inotify: a directory's and a file's watches, renames with a cookie, a read that waits (ring 3)", .func = fileWatches },
         .{ .name = "futexes shared between processes, robust mutexes whose owner dies (ring 3)", .func = sharedFutexes },
         .{ .name = "2 MiB pages: given, split, copied, moved (ring 3)", .func = hugePages },
-        .{ .name = "execve: arguments, descriptors, signal actions, scripts, threads (ring 3)", .func = execProgram },
+        .{ .name = "execve: arguments, descriptors, signal actions, scripts, threads (ring 3)", .func = execProgram, .fxsave = true },
         .{ .name = "clocks: TSC or HPET, in step on every CPU; sleeps; the wall clock from the RTC", .func = clocks },
-        .{ .name = "extended state setup (SSE, XSAVE or FXSAVE)", .func = extendedStateSetup },
-        .{ .name = "x87/SSE/AVX registers survive process switches", .func = extendedStateSwitching },
-        .{ .name = "new process starts with clean x87/SSE/AVX state", .func = extendedStateClean },
+        .{ .name = "extended state setup (SSE, XSAVE or FXSAVE)", .func = extendedStateSetup, .fxsave = true },
+        .{ .name = "x87/SSE/AVX registers survive process switches", .func = extendedStateSwitching, .fxsave = true },
+        .{ .name = "new process starts with clean x87/SSE/AVX state", .func = extendedStateClean, .fxsave = true },
         .{ .name = "syscall fuzzing from ring 3", .func = syscallFuzz },
         .{ .name = "PMM concurrent alloc/free under preemption", .func = pmmConcurrentStress },
         // Alone: each CPU's page cache has a critical section of its own,
@@ -2295,33 +2295,33 @@ fn runCases() noreturn {
         // Alone: looks at the other CPUs while they are parked.
         .{ .name = "CPUs (all online, own per-CPU state, tables and stacks, same setup, timer interrupts)", .func = cpus, .alone = true },
         .{ .name = "speculation barrier after the conditional swapgs at kernel entry", .func = swapgsFences },
-        .{ .name = "Linux startup: initial stack, FS and GS base, writev, ioctl, set_tid_address, exit_group", .func = linuxStartup },
+        .{ .name = "Linux startup: initial stack, FS and GS base, writev, ioctl, set_tid_address, exit_group", .func = linuxStartup, .fxsave = true },
         .{ .name = "memory on demand: mmap, munmap, mprotect, madvise, brk, stack growth, faults, the limit", .func = userMemory },
-        .{ .name = "a static musl program built for Linux runs (arguments, environment, printf)", .func = muslHello },
-        .{ .name = "threads and futexes (clone, own FS base, join, wake counts, timeouts, requeue, how a threaded process ends)", .func = threadsAndFutexes },
+        .{ .name = "a static musl program built for Linux runs (arguments, environment, printf)", .func = muslHello, .fxsave = true },
+        .{ .name = "threads and futexes (clone, own FS base, join, wake counts, timeouts, requeue, how a threaded process ends)", .func = threadsAndFutexes, .fxsave = true },
         .{ .name = "a multi-threaded musl program built for Linux runs (pthreads: mutex, condvar, barrier, TLS, join)", .func = muslThreads },
-        .{ .name = "a static Rust program built for Linux runs (std: arguments, environment, allocation, println)", .func = rustHello },
-        .{ .name = "a Go program built for Linux runs (runtime threads, goroutines, channel, GC)", .func = goHello },
+        .{ .name = "a static Rust program built for Linux runs (std: arguments, environment, allocation, println)", .func = rustHello, .fxsave = true },
+        .{ .name = "a Go program built for Linux runs (runtime threads, goroutines, channel, GC)", .func = goHello, .fxsave = true },
         .{ .name = "position-independent programs built for Linux run, at a random address", .func = positionIndependent },
         .{ .name = "a program's ELF interpreter is loaded and started in its place", .func = elfInterpreter },
-        .{ .name = "a dynamically linked C program runs with its loader and C library from files", .func = dynamicHello },
+        .{ .name = "a dynamically linked C program runs with its loader and C library from files", .func = dynamicHello, .fxsave = true },
         .{ .name = "C, Rust and Go built with plain gcc, cargo build, go build run", .func = plainBuilds },
-        .{ .name = "a .NET program published ahead of time for linux-x64 (glibc, dynamic) runs", .func = dotnetAot },
-        .{ .name = "a self-contained .NET program with the JIT runtime runs", .func = dotnetSelfContained },
+        .{ .name = "a .NET program published ahead of time for linux-x64 (glibc, dynamic) runs", .func = dotnetAot, .fxsave = true },
+        .{ .name = "a self-contained .NET program with the JIT runtime runs", .func = dotnetSelfContained, .fxsave = true },
         .{ .name = "a .NET app: the generic host, configuration reload, FileSystemWatcher, Process.Start, a named Mutex", .func = dotnetRealApp },
         .{ .name = "descriptors: standard streams, dup, pipes that wait, closed ends (ring 3)", .func = descriptorsAndPipes },
         .{ .name = "directories, /proc/self, /dev/null, a growing descriptor table, scheduling calls (ring 3)", .func = filesAndProc },
         .{ .name = "a woken thread preempts a busy CPU", .func = wakeLatency },
         .{ .name = "a spurious kernel page fault (stale TLB entry) is retried", .func = spuriousKernelFault },
         .{ .name = "eventfd and epoll: counters, waiting on several descriptors (ring 3)", .func = eventLoop },
-        .{ .name = "signals: handlers, masks, faults, alternate stack, EINTR and SA_RESTART (ring 3)", .func = signals },
+        .{ .name = "signals: handlers, masks, faults, alternate stack, EINTR and SA_RESTART (ring 3)", .func = signals, .fxsave = true },
         .{ .name = "the terminal: line editing, Ctrl+D, raw keys, settings, Ctrl+C ends the foreground (ring 3)", .func = terminal },
         .{ .name = "a writable filesystem at /tmp: files, directories, rename, a program run from it (ring 3)", .func = writableFiles },
         .{ .name = "the program heap: standard containers on the user library's allocator (ring 3)", .func = programHeap },
-        .{ .name = "a .NET Native AOT program built for Linux runs (runtime, managed threads, GC)", .func = dotnetHello },
+        .{ .name = "a .NET Native AOT program built for Linux runs (runtime, managed threads, GC)", .func = dotnetHello, .fxsave = true },
         .{ .name = "on every CPU at once: removed kernel mappings leave every TLB", .func = tlbShootdown },
         .{ .name = "on every CPU at once: allocators, locks, wait queues with timeouts, kernel stacks", .func = kernelStress },
-        .{ .name = "on every CPU at once: programs run, are preempted, crash and are torn down", .func = parallelPrograms },
+        .{ .name = "on every CPU at once: programs run, are preempted, crash and are torn down", .func = parallelPrograms, .fxsave = true },
         .{ .name = "locking model (locks held per CPU, idle wake-up in place, wake timers, unstarted threads)", .func = lockingModel },
         .{ .name = "kernel timers (order, expiry, cancel, sleep)", .func = timers },
         .{ .name = "an idle CPU takes interrupts with a request to switch threads left standing", .func = idleWithPreemptRequest },
@@ -2357,6 +2357,7 @@ fn runCases() noreturn {
         .{
             .name = "fw_cfg scenario selection",
             .func = fwCfgScenario,
+            .fxsave = true,
         },
     };
 
@@ -2370,13 +2371,22 @@ fn runCases() noreturn {
 
     // A loop over a table, not an unrolled one: each unrolled case would
     // add to this function's stack frame.
-    const Case = struct { name: []const u8, func: *const fn () TestError!void, alone: bool };
+    //
+    // `.fxsave = true` marks what the `tests_fxsave` scenario runs: the
+    // cases where it matters how a thread's x87 and SSE registers are
+    // saved (switches, fork, clone, execve, signal frames, threads) and
+    // one program of each runtime, which all choose other code on a CPU
+    // without AVX. The rest would only repeat the `tests` scenario.
+    const Case = struct { name: []const u8, func: *const fn () TestError!void, alone: bool, fxsave: bool };
     const table = comptime blk: {
         var t: [cases.len]Case = undefined;
-        for (cases, 0..) |case, i| t[i] = .{ .name = case.name, .func = case.func, .alone = @hasField(@TypeOf(case), "alone") and case.alone };
+        for (cases, 0..) |case, i| t[i] = .{ .name = case.name, .func = case.func, .alone = @hasField(@TypeOf(case), "alone") and case.alone, .fxsave = @hasField(@TypeOf(case), "fxsave") and case.fxsave };
         break :blk t;
     };
+    var ran: usize = 0;
     for (&table) |*case| {
+        if (expect_fxsave and !case.fxsave) continue;
+        ran += 1;
         // A case that hangs panics instead (`watchdog` in `main.zig`): the
         // report says where every CPU was. No case takes a minute.
         const began = root.kernel.clock.nanos();
@@ -2408,7 +2418,7 @@ fn runCases() noreturn {
 
     serial.puts(line);
 
-    if (failed == 0 and passed == cases.len) {
+    if (failed == 0 and passed == ran) {
         serial.puts("MYOS_TEST_PASS\n");
         qemu_exit.exit(0);
     }

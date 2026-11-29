@@ -1,8 +1,9 @@
 # Typed over the serial line in the "shell" scenario (scripts/test-qemu.sh):
-# a line is a line typed and Enter, after a pause; "#wait N" waits N
-# seconds; \xNN is a control character (printf %b). Lines starting with
+# a line is typed, with Enter, when the shell's prompt is there; a line
+# that is only a control character (\xNN, printf %b) is sent at once, to
+# the program that runs. "#wait N" waits N seconds: for a program to be
+# running before it is sent a key, or to have ended. Lines starting with
 # "# " are comments.
-#wait 6
 echo hello world
 ls /bin | wc -l
 cat /etc/motd | wc -c
@@ -49,8 +50,6 @@ sleep 1 & echo started-in-background
 echo after-background
 /fixtures/musl-hello-static from-shell
 exit 5
-#wait 4
 echo second shell
 #wait 1
 \x04
-#wait 4
