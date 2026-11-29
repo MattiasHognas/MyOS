@@ -351,7 +351,12 @@ fn aspNetServer() TestError!void {
     helpers.traceUnknownSyscalls(true);
     defer helpers.traceUnknownSyscalls(false);
     const path = "/fixtures/dotnet-webapi/webapi";
+    const free_before = @atomicLoad(usize, &pmm.free_pages, .monotonic);
+    @atomicStore(usize, &pmm.least_free, free_before, .monotonic);
     const code = helpers.runProgramArgs(path, &.{ path, port }, &.{ "TMPDIR=/tmp", "HOME=/tmp", "Logging__LogLevel__Default=Warning" }) orelse return error.Failed;
+    // How near the machine came to having no memory: the largest program
+    // of the tests, on the tests' small machine.
+    root.print("  memory: {d} MiB free before, {d} MiB at the least\n", .{ free_before / 256, @atomicLoad(usize, &pmm.least_free, .monotonic) / 256 });
     if (code != 0) report("ASP.NET Core API exit status", code);
     try check(code == 0);
     try check(helpers.networkTcpSettled());

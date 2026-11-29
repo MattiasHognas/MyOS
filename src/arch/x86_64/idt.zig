@@ -461,7 +461,7 @@ pub var spurious_faults: usize = 0;
 /// handler's own stack frame stays small: it runs on the emergency stacks.
 noinline fn killForFault(f: *const Frame, name: []const u8, out_of_memory: bool) noreturn {
     const p = thread.current().process.?;
-    if (out_of_memory) root.print("\n*** thread {d} ({s}): no memory for the page it touched (its limit, or the machine's)\n", .{ thread.id(), p.name });
+    if (out_of_memory) root.print("\n*** thread {d} ({s}): no memory for the page it touched: it has {d} pages of the {d} it may have, the machine has {d} free\n", .{ thread.id(), p.name, p.pages, p.limits.max_pages, @import("../../kernel/pmm.zig").free_pages });
     root.print("\n*** thread {d} ({s}): {s} in user mode (vector {d}, error 0x{x}), killed\n", .{ thread.id(), p.name, name, f.vector, f.error_code });
     root.print("RIP=0x{x} RSP=0x{x} RFLAGS=0x{x}\n", .{ f.rip, f.rsp, f.rflags });
     if (f.vector == VECTOR_PAGE_FAULT) root.print("CR2=0x{x} (faulting address)\n", .{readCr2()});
