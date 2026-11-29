@@ -1704,3 +1704,150 @@ test "a megabyte one way: about half as many acknowledgments as segments of data
     try expect(now >= segments - 10); // one each, at once
     try expect(delayed * 10 >= now * 4 and delayed * 10 <= now * 6);
 }
+
+// ---------------------------------------------------------------------
+// SYN cookies
+
+const cookie = tcp.cookie;
+const key: cookie.Key = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+
+test "a SYN cookie is accepted with the MSS it carries, taken down to the table's" {
+    const now: u64 = 5 * cookie.PERIOD + 1234;
+    const cases = [_][2]u16{
+        .{ 1460, 1460 }, .{ 9000, 1460 }, .{ 1459, 1440 }, .{ 1440, 1440 },
+        .{ 1400, 1300 }, .{ 1300, 1300 }, .{ 1299, 536 },  .{ 536, 536 },
+        .{ 100, 536 }, // less than the least: the least (as Linux)
+    };
+    for (cases) |c| {
+        for ([_]u32{ 0, 1, 0x7FFF_FFFF, 0xFFFF_FFFF, 0x1234_5678 }) |isn| {
+            const v = cookie.make(&key, B, A, isn, c[0], now);
+            try expectEqual(@as(?u16, c[1]), cookie.check(&key, B, A, isn, v, now));
+        }
+    }
+}
+
+test "a SYN cookie with any field changed is refused, and so is one too old or from the future" {
+    const now: u64 = 7 * cookie.PERIOD + 10;
+    const isn: u32 = 0xDEAD_BEEF;
+    const v = cookie.make(&key, B, A, isn, 1460, now);
+    try expect(cookie.check(&key, B, A, isn, v, now) != null);
+    // Another end, another number of the peer's, another key.
+    const other_addr: tcp.Endpoint = .{ .addr = A.addr +% 1, .port = A.port };
+    const other_port: tcp.Endpoint = .{ .addr = A.addr, .port = A.port +% 1 };
+    try expect(cookie.check(&key, B, other_addr, isn, v, now) == null);
+    try expect(cookie.check(&key, B, other_port, isn, v, now) == null);
+    try expect(cookie.check(&key, other_addr, A, isn, v, now) == null);
+    try expect(cookie.check(&key, .{ .addr = B.addr, .port = B.port + 1 }, A, isn, v, now) == null);
+    try expect(cookie.check(&key, .{ .addr = B.addr +% 1, .port = B.port }, A, isn, v, now) == null);
+    try expect(cookie.check(&key, A, B, isn, v, now) == null); // the ends swapped
+    try expect(cookie.check(&key, B, A, isn +% 1, v, now) == null);
+    var other_key = key;
+    other_key[3] ^= 0x40;
+    try expect(cookie.check(&other_key, B, A, isn, v, now) == null);
+    // Any one bit of the cookie; but for the lowest two, which only move
+    // the MSS's index (as in Linux's: the peer's own SYN says its MSS
+    // anyway), never to the MSS it was made with.
+    for (0..32) |bit| {
+        const got = cookie.check(&key, B, A, isn, v ^ (@as(u32, 1) << @intCast(bit)), now);
+        if (bit >= 2) try expect(got == null) else try expect(got != @as(?u16, 1460));
+    }
+    // Its age: this step and the next, not the one after, nor before it was made.
+    try expect(cookie.check(&key, B, A, isn, v, now + cookie.PERIOD) != null);
+    try expect(cookie.check(&key, B, A, isn, v, now + 2 * cookie.PERIOD) == null);
+    try expect(cookie.check(&key, B, A, isn, v, now + 300 * cookie.PERIOD) == null);
+    try expect(cookie.check(&key, B, A, isn, v, now - cookie.PERIOD) == null);
+    // Random values pass a check by chance about four times in 2^24.
+    var prng = std.Random.DefaultPrng.init(0x636f6f6b);
+    var passed: usize = 0;
+    for (0..200_000) |_| passed += @intFromBool(cookie.check(&key, B, A, isn, prng.random().int(u32), now) != null);
+    try expect(passed <= 2);
+}
+
+test "the options a cookie's timestamp carries, and the timestamp is never later than now" {
+    for ([_]u64{ 0, 63, 64, 1000, 0xFFFF_FFFF, 0x1_0000_0005 }) |now| {
+        for ([_]?u8{ null, 0, 1, 7, 14 }) |w| {
+            for ([_]bool{ false, true }) |sack| {
+                const ts = cookie.timestamp(now, w, sack);
+                const t: u32 = @truncate(now);
+                try expect(t -% ts < 64);
+                const o = cookie.options(ts);
+                try expectEqual(w, o.wscale);
+                try expectEqual(sack, o.sack);
+            }
+        }
+    }
+    try expectEqual(@as(?u8, null), cookie.options(0x3F).wscale); // 15: none
+}
+
+/// `a` opens to `b`, which is a listener that keeps nothing: it answers
+/// with a cookie, and `b` is made from the ACK. `syn_change` alters the
+/// SYN on its way (to take options off).
+fn cookieHandshake(n: *Net, syn_change: *const fn (*tcp.Segment) void) !void {
+    var buf: [128]u8 = undefined;
+    var out: [128]u8 = undefined;
+    n.a.connect(n.now, A, B, 0xFFFF_FF00);
+    var len = n.a.transmit(n.now, &buf).?;
+    var syn = tcp.parse(buf[0..len], A.addr, B.addr).?;
+    syn_change(&syn);
+    const iss = cookie.make(&key, B, A, syn.seq, syn.mss orelse 536, n.now);
+    len = cookie.writeSynAck(&out, syn, B, A, iss, n.b.rx.buf.len, n.now);
+    n.now += 1;
+    n.a.receive(n.now, tcp.parse(out[0..len], B.addr, A.addr).?);
+    try expectEqual(tcp.State.established, n.a.state);
+    len = n.a.transmit(n.now, &buf).?;
+    const ack = tcp.parse(buf[0..len], A.addr, B.addr).?;
+    try expect(ack.flags.ack and !ack.flags.syn);
+    n.now += 1;
+    const mss = cookie.check(&key, B, A, ack.seq -% 1, ack.ack -% 1, n.now).?;
+    n.b.acceptCookie(n.now, B, A, ack, ack.ack -% 1, mss);
+    try expectEqual(tcp.State.established, n.b.state);
+}
+
+fn keepAll(_: *tcp.Segment) void {}
+fn noTimestamps(s: *tcp.Segment) void {
+    s.ts = null;
+}
+fn smallMss(s: *tcp.Segment) void {
+    s.mss = 1400;
+}
+
+test "a connection made from a cookie: the options carried by the timestamp, data both ways" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    try pair(256 * 1024, &a, &b, &bufs);
+    defer free(&bufs);
+    var n: Net = .{ .a = &a, .b = &b, .now = 3 * cookie.PERIOD };
+    try cookieHandshake(&n, keepAll);
+    // As the handshake a listener keeps would have agreed.
+    try expect(b.ts_ok and a.ts_ok and b.sack_ok and a.sack_ok);
+    try expectEqual(@as(u4, 3), b.snd_wscale); // a's: 256 KiB
+    try expectEqual(@as(u4, 3), b.rcv_wscale);
+    try expectEqual(@as(u4, 3), a.snd_wscale);
+    try expectEqual(@as(u16, 1460 - 12), b.mss);
+    try expectEqual(@as(u32, 256 * 1024), b.snd_wnd);
+    try exchange(&n, 300_000);
+    a.close();
+    b.close();
+    try n.until(.closed, .closed);
+}
+
+test "a connection made from a cookie without timestamps: no window scale, no SACK; the MSS of the table" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    try pair(256 * 1024, &a, &b, &bufs);
+    defer free(&bufs);
+    var n: Net = .{ .a = &a, .b = &b };
+    try cookieHandshake(&n, noTimestamps);
+    try expect(!b.ts_ok and !a.ts_ok and !b.sack_ok and !a.sack_ok);
+    try expect(b.snd_wscale == 0 and b.rcv_wscale == 0 and a.snd_wscale == 0 and a.rcv_wscale == 0);
+    try expectEqual(@as(u16, 1460), b.mss);
+    try exchange(&n, 100_000);
+
+    try pairAgain(&a, &b, &bufs);
+    n = .{ .a = &a, .b = &b };
+    try cookieHandshake(&n, smallMss);
+    try expectEqual(@as(u16, 1300 - 12), b.mss); // 1400 said, 1300 kept
+    try exchange(&n, 100_000);
+}

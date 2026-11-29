@@ -4745,3 +4745,87 @@ pub fn clockChecks() u32 {
     if (clock.wallNanos() / 1_000_000_000 < 1_767_225_600) return 4;
     return 0;
 }
+
+// The SYN cookie test's buffers (not on the kernel stack: it is 16 KiB).
+var cookie_chunk: [2048]u8 = undefined;
+var cookie_buf: [4096]u8 = undefined;
+
+/// SYN cookies: a listener whose half-open connections are at their limit
+/// (a flood of SYNs from an address that never answers, put in as if from
+/// the wire) answers more SYNs with cookies and keeps nothing for them; a
+/// connection over loopback then opens through a cookie, with its window
+/// scale and SACK (carried by the timestamp), and carries data. When it
+/// is all over, the table and the heap are as before. 0, or the first
+/// failing check.
+pub fn tcpSynCookies() u32 {
+    const stack = kernel_root.kernel.net.stack;
+    const ip = kernel_root.kernel.net.packet.ip;
+    stack.tcp_config.time_wait = 200; // (as in `networkTcp`)
+    defer stack.tcp_config = .{};
+    if (!networkTcpSettled()) return 1;
+    const memory = heap.stats().bytes_in_use;
+    const count = stack.tcpCount();
+    const nobody = ip(192, 0, 2, 1); // (TEST-NET-1)
+    const loopback = ip(127, 0, 0, 1);
+    stack.tcp_lose_to = nobody;
+    defer stack.tcp_lose_to = 0;
+    const port = stack.tcpFreePort();
+    const listener = stack.tcpListen(port, 0) catch return 2;
+    const limit = stack.tcp_half_open_limit;
+    const sent = stack.tcp_stats.cookies_sent;
+    const taken = stack.tcp_stats.cookies_taken;
+
+    const flood = 40;
+    for (0..flood) |i| stack.tcpInject(nobody, loopback, .{
+        .src_port = @intCast(1000 + i),
+        .dst_port = port,
+        .seq = @intCast(i * 77_777),
+        .flags = .{ .syn = true },
+        .window = 65535,
+        .mss = 1460,
+        .wscale = 7,
+        .ts = .{ .val = 1, .ecr = 0 },
+        .sack_permitted = true,
+    });
+    if (stack.tcpCount() != count + limit) return 3;
+    if (stack.tcp_stats.cookies_sent - sent != flood - limit) return 4;
+    // As many again: nothing more is kept.
+    const flooded = heap.stats().bytes_in_use;
+    for (flood..2 * flood) |i| stack.tcpInject(nobody, loopback, .{ .src_port = @intCast(1000 + i), .dst_port = port, .seq = 5, .flags = .{ .syn = true }, .window = 65535, .mss = 1460 });
+    if (stack.tcpCount() != count + limit or heap.stats().bytes_in_use != flooded) return 5;
+    if (stack.tcp_stats.cookies_sent - sent != 2 * flood - limit) return 6;
+    // An ACK with a cookie that is no cookie: answered with a reset, nothing kept.
+    stack.tcpInject(nobody, loopback, .{ .src_port = 999, .dst_port = port, .seq = 1, .ack = 0x1234_5678, .flags = .{ .ack = true }, .window = 65535 });
+    if (stack.tcpCount() != count + limit or stack.tcp_stats.cookies_taken != taken) return 7;
+
+    // A connection of our own: through a cookie.
+    {
+        const client = stack.tcpConnect(loopback, port, 5000) catch return 10;
+        defer stack.tcpClose(client);
+        if (stack.tcp_stats.cookies_taken - taken != 1) return 11;
+        const server = stack.tcpAccept(listener, 5000) catch return 12;
+        defer stack.tcpClose(server);
+        // Its options, as a handshake that was kept would have agreed.
+        if (!server.c.ts_ok or !server.c.sack_ok or server.c.snd_wscale != client.c.rcv_wscale or server.c.rcv_wscale != client.c.snd_wscale) return 13;
+        if (server.c.mss != client.c.mss) return 14;
+        const chunk = &cookie_chunk;
+        for (chunk, 0..) |*b, i| b.* = tcpPattern(i);
+        for (0..16) |_| stack.tcpWrite(client, chunk, 5000) catch return 15;
+        var got: usize = 0;
+        const buf = &cookie_buf;
+        while (got < 16 * chunk.len) {
+            const n = stack.tcpRead(server, buf, 5000) catch return 16;
+            if (n == 0) return 17;
+            for (buf[0..n], 0..) |b, i| if (b != tcpPattern((got + i) % chunk.len)) return 18;
+            got += n;
+        }
+        stack.tcpWrite(server, "made from a cookie", 5000) catch return 19;
+        const n = stack.tcpRead(client, buf, 5000) catch return 20;
+        if (!std.mem.eql(u8, buf[0..n], "made from a cookie")) return 21;
+    }
+    // The half-open ones go with the listener.
+    stack.tcpUnlisten(listener);
+    if (!networkTcpSettled()) return 30;
+    if (stack.tcpCount() != count or heap.stats().bytes_in_use != memory) return 31;
+    return 0;
+}

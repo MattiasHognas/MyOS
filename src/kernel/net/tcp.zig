@@ -41,6 +41,11 @@
 //! answer the delay of one acknowledgment (the host tests show it), as
 //! on every system that has them: such programs set `TCP_NODELAY`.
 //!
+//! A listener that cannot keep another half-open connection answers
+//! with a SYN cookie (`cookie`) and keeps nothing; the ACK that brings it
+//! back makes the connection (`acceptCookie`), with its window scale and
+//! SACK if the peer has timestamps to carry them.
+//!
 //! What it does not do yet is in `docs/todo.md` (12.2): loss recovery by
 //! the SACK scoreboard (RFC 6675's pipe; here NewReno decides what is
 //! lost and when, SACK only what is skipped), no D-SACK.
@@ -447,6 +452,125 @@ const Ranges = struct {
     }
 };
 
+/// SYN cookies: a listener that cannot keep another connection that is
+/// not open yet answers a SYN all the same and keeps nothing. Its
+/// SYN+ACK's sequence number is the cookie, which says what the
+/// connection needs, and the ACK that answers it brings it back (one
+/// more): checked, the connection is made then (`Connection.acceptCookie`).
+/// The shape of Linux's: a keyed hash (SipHash) of the two ends and the
+/// peer's first number, plus a counter of minutes in the top 8 bits and
+/// a second keyed hash (of the ends and the counter) plus the index of
+/// the peer's MSS in a table of four in the low 24. (Linux adds the
+/// peer's number instead of hashing it, so a number one off passes with
+/// another MSS.) Nobody without the key can make one that passes but by
+/// chance (four values in 2^24); one is good for two minutes at most.
+/// The key is the owner's, random from boot.
+///
+/// What a cookie cannot carry is the peer's window scale and whether it
+/// can SACK: they are put in the low 6 bits of our timestamp, as Linux
+/// does, which the peer echoes in its ACK. A peer without timestamps
+/// gets a SYN+ACK without those options, and a connection without them.
+pub const cookie = struct {
+    /// The MSS a cookie can say (Linux's table): the peer's is taken
+    /// down to the nearest.
+    pub const MSS_TABLE = [_]u16{ 536, 1300, 1440, 1460 };
+    /// Milliseconds a step of the counter.
+    pub const PERIOD: u64 = 60_000;
+    /// Steps a cookie is good for: made in this one or the one before.
+    pub const MAX_AGE = 2;
+    /// How long after a cookie was sent an ACK may still bring it.
+    pub const LIFETIME: u64 = MAX_AGE * PERIOD;
+    const BITS = 24;
+    const MASK: u32 = (1 << BITS) - 1;
+    /// The bits of the timestamp that carry options.
+    const TS_BITS: u32 = 0x3F;
+    const TS_NO_WSCALE: u32 = 0xF;
+    const TS_SACK: u32 = 0x10;
+
+    pub const Key = [16]u8;
+
+    fn hash(key: *const Key, local: Endpoint, remote: Endpoint, count: u32, which: u8) u32 {
+        var m: [17]u8 = undefined;
+        std.mem.writeInt(u32, m[0..4], local.addr, .big);
+        std.mem.writeInt(u32, m[4..8], remote.addr, .big);
+        std.mem.writeInt(u16, m[8..10], local.port, .big);
+        std.mem.writeInt(u16, m[10..12], remote.port, .big);
+        std.mem.writeInt(u32, m[12..16], count, .big);
+        m[16] = which;
+        return @truncate(std.hash.SipHash64(2, 4).toInt(&m, key));
+    }
+
+    fn counter(now: u64) u32 {
+        return @truncate(now / PERIOD);
+    }
+
+    /// The cookie for a SYN from `remote` to `local` whose sequence
+    /// number is `peer_isn` and MSS `peer_mss` (536 if it names none),
+    /// at `now` (milliseconds).
+    pub fn make(key: *const Key, local: Endpoint, remote: Endpoint, peer_isn: u32, peer_mss: u16, now: u64) u32 {
+        const count = counter(now);
+        var index: u32 = 0;
+        for (MSS_TABLE, 0..) |m, i| {
+            if (peer_mss >= m) index = @intCast(i);
+        }
+        return hash(key, local, remote, peer_isn, 1) +% (count << BITS) +%
+            ((hash(key, local, remote, count, 2) +% index) & MASK);
+    }
+
+    /// The MSS `value` says, if it is a cookie made for these ends and
+    /// that first number of the peer's, and not too old; null if not.
+    pub fn check(key: *const Key, local: Endpoint, remote: Endpoint, peer_isn: u32, value: u32, now: u64) ?u16 {
+        const count = counter(now);
+        const v = value -% hash(key, local, remote, peer_isn, 1);
+        const age = (count -% (v >> BITS)) & 0xFF;
+        if (age >= MAX_AGE) return null;
+        const index = ((v & MASK) -% hash(key, local, remote, count -% age, 2)) & MASK;
+        if (index >= MSS_TABLE.len) return null;
+        return MSS_TABLE[index];
+    }
+
+    /// Our timestamp in a SYN+ACK with a cookie, `now` with the peer's
+    /// window scale and SACK in its low bits: never later than `now`
+    /// (taken back a step if it would be).
+    pub fn timestamp(now: u64, wscale: ?u8, sack: bool) u32 {
+        var bits: u32 = if (wscale) |w| @min(w, 14) else TS_NO_WSCALE;
+        if (sack) bits |= TS_SACK;
+        const t: u32 = @truncate(now);
+        var ts = (t & ~TS_BITS) | bits;
+        if (seqLt(t, ts)) ts -%= TS_BITS + 1;
+        return ts;
+    }
+
+    pub const Options = struct { wscale: ?u8 = null, sack: bool = false };
+
+    /// What `timestamp` put in `ecr`, as the peer echoes it.
+    pub fn options(ecr: u32) Options {
+        const w = ecr & 0xF;
+        return .{ .wscale = if (w <= 14) @intCast(w) else null, .sack = ecr & TS_SACK != 0 };
+    }
+
+    /// The SYN+ACK that answers `syn` (from `remote` to `local`) with
+    /// the cookie `iss`, for a connection whose receive buffer will be
+    /// `rx_size`, written into `buf` as `Connection` would write it.
+    pub fn writeSynAck(buf: []u8, syn: Segment, local: Endpoint, remote: Endpoint, iss: u32, rx_size: usize, now: u64) usize {
+        var s: Segment = .{
+            .src_port = local.port,
+            .dst_port = remote.port,
+            .seq = iss,
+            .ack = syn.seq +% 1,
+            .flags = .{ .syn = true, .ack = true },
+            .window = @intCast(@min(rx_size, 0xFFFF)),
+            .mss = DEFAULT_MSS,
+        };
+        if (syn.ts) |t| {
+            s.ts = .{ .val = timestamp(now, syn.wscale, syn.sack_permitted), .ecr = t.val };
+            if (syn.wscale != null) s.wscale = windowShift(rx_size);
+            s.sack_permitted = syn.sack_permitted;
+        }
+        return write(buf, s, local.addr, remote.addr);
+    }
+};
+
 pub const Connection = struct {
     state: State = .closed,
     config: Config = .{},
@@ -583,6 +707,34 @@ pub const Connection = struct {
         self.open(now, local, remote, iss);
         self.takeSyn(syn);
         self.state = .syn_received;
+    }
+
+    /// Open in answer to `ack`, which came to a listener at `local` from
+    /// `remote` and brought back the cookie `iss` (`cookie.check` said it
+    /// is one, for a peer of MSS `peer_mss`): the connection is as if the
+    /// SYN had been kept and our SYN+ACK (`cookie.writeSynAck`) sent, and
+    /// then `ack` taken in. The peer's SYN is what the cookie and the
+    /// timestamp it echoes say it was; its window, the ACK's.
+    pub fn acceptCookie(self: *Connection, now: u64, local: Endpoint, remote: Endpoint, ack: Segment, iss: u32, peer_mss: u16) void {
+        var syn: Segment = .{
+            .src_port = ack.src_port,
+            .dst_port = ack.dst_port,
+            .seq = ack.seq -% 1,
+            .flags = .{ .syn = true },
+            .window = ack.window,
+            .mss = peer_mss,
+        };
+        if (ack.ts) |t| {
+            const o = cookie.options(t.ecr);
+            syn.ts = .{ .val = t.val, .ecr = 0 };
+            syn.wscale = o.wscale;
+            syn.sack_permitted = o.sack;
+        }
+        self.accept(now, local, remote, syn, iss);
+        self.snd_nxt = iss +% 1;
+        self.snd_max = iss +% 1;
+        self.rcv_adv = self.rcv_nxt +% @as(u32, @intCast(@min(self.rx.buf.len, 0xFFFF)));
+        self.receive(now, ack);
     }
 
     fn open(self: *Connection, now: u64, local: Endpoint, remote: Endpoint, iss: u32) void {
