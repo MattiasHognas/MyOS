@@ -89,6 +89,24 @@ boot() {
     printf 'Hello from the NVMe test disk!' |
         dd of="$disk" conv=notrunc status=none
 
+    # The suites talk TCP with the host (`tests/net/peer.py`): an echo
+    # server there, whose port the kernel is told, and a caller that
+    # connects to a port QEMU forwards to the guest's 8080.
+    local forward="" peer_args=() peer_pid=""
+    if [[ "$told" == tests* ]] && command -v python3 >/dev/null; then
+        rm -f "$dir/peer.ports" "$dir/peer.log"
+        python3 tests/net/peer.py "$dir/peer.ports" "$dir/peer.log" &
+        peer_pid=$!
+        local waited=0
+        while [[ ! -s "$dir/peer.ports" ]] && ((waited++ < 100)); do sleep 0.05; done
+        if [[ -s "$dir/peer.ports" ]]; then
+            local echo_port forwarded_port
+            read -r echo_port forwarded_port <"$dir/peer.ports"
+            forward=",hostfwd=tcp:127.0.0.1:$forwarded_port-:8080"
+            peer_args=(-fw_cfg "name=opt/myos/tcp_echo_port,string=$echo_port")
+        fi
+    fi
+
     set +e
     if [[ -n "$session" ]]; then
         type_session "$session" "$raw" | run_qemu
@@ -99,6 +117,10 @@ boot() {
         status=$?
     fi
     set -e
+    if [[ -n "$peer_pid" ]]; then
+        kill "$peer_pid" 2>/dev/null || true
+        wait "$peer_pid" 2>/dev/null || true
+    fi
 
     # Normalize serial CRLF line endings for log validation.
     tr -d '\r' <"$raw" >"$log"
@@ -157,10 +179,10 @@ run_qemu() {
         -no-reboot \
         -drive file="$disk",if=none,id=nvm,format=raw \
         -device nvme,serial=myos-test,drive=nvm \
-        -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+        -netdev "user,id=net0$forward" -device virtio-net-pci,netdev=net0 \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -fw_cfg name=opt/myos/scenario,string="$told" \
-        "${extra[@]}" \
+        "${peer_args[@]}" "${extra[@]}" \
         >"$raw" 2>&1
 }
 
@@ -241,6 +263,12 @@ expect_case_output() {
     # The deepest use of an emergency stack (a debug trap that ends a process) is reported and under its warning level.
     expect_line '^MYOS_IST_PEAK bytes=[1-9][0-9]* of=4096$'
     expect_line '^\[PASS\] emergency stack usage below the warning level$'
+    # TCP with the host: what the host's end saw (`tests/net/peer.py`).
+    if command -v python3 >/dev/null; then
+        local peer_log="$out/$scenario/peer.log"
+        grep -qx 'echo: 307200 bytes' "$peer_log" 2>/dev/null || fail "the host's echo server did not see 300 KiB come and go ($peer_log: $(tr '\n' ';' <"$peer_log" 2>/dev/null))"
+        grep -qx 'caller: ok' "$peer_log" 2>/dev/null || fail "the host's caller got no answer from the kernel ($peer_log)"
+    fi
     # User-fault diagnostics: process, fault, vector, error code, then RIP/RSP, and CR2 for page faults.
     expect_line '^\*\*\* thread [0-9]+ \(/test/kernel_read\): Page fault in user mode \(vector 14, error 0x5\), killed$'
     expect_line '^CR2=0xffff800000100000 \(faulting address\)$'

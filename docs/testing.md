@@ -40,6 +40,13 @@ scenario. The scenario name reaches the kernel through QEMU's fw_cfg device
 | `shell` | The system as a user boots it, with two CPUs: `init` starts the shell, and the script types `tests/shell/session.txt` over the serial line, each line when the shell's prompt is there (it reads the serial log; a `#wait N` line in the session pauses, for a program to be running before it is sent a key): commands, pipelines mixing the Zig and C programs, redirection, `;`, `&&`, `||`, quotes and variables, errors, backspace, Ctrl+U, Ctrl+C on a running program, a shell that ends and is started again, Ctrl+D | Exit code 1 (`init --restarts 1` ends after the second shell, with its status 0), and the output of every command in the log |
 | `text_alias` | Writes to kernel code through the direct map of physical memory | Exit code 1, `Page fault` with error 0x3 and CR2 in the direct map, frame `#0` in `writeTextThroughDirectMap` (kernel code is read-only under every address) |
 
+The suites have a network card on QEMU's user networking, and a peer on
+the host (`tests/net/peer.py`, started by the script for each suite boot;
+needs `python3`): an echo server the kernel connects to, whose port it is
+told through fw_cfg, and a caller that connects to a host port QEMU
+forwards to the guest's port 8080. The script checks what the peer saw
+(`zig-out/test/<scenario>/peer.log`) as well as what the kernel reports.
+
 The scenarios that boot, do one thing and end (the panics and faults) are
 booted at once, as many at a time as the host has CPUs: they measure no
 time. The suites and the shell session are booted one at a time: their

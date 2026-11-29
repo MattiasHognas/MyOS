@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""The other end of the kernel's TCP test, on the host (scripts/test-qemu.sh).
+
+Two things, both on the loopback interface:
+
+- An echo server on a port of its own choosing: the kernel connects to
+  it through QEMU's user networking (10.0.2.2 is the host) and gets back
+  every byte it sends.
+- A caller: it connects to the port QEMU forwards into the guest, again
+  and again until the kernel listens there, sends a line and expects
+  the kernel's answer.
+
+Usage: peer.py <ports-file> <log-file>
+
+Writes "<echo port> <forwarded port>" to the ports file once the echo
+server listens, and what happened to the log file, which the test script
+reads: "echo: N bytes" for each connection echoed, "caller: ok" when the
+kernel answered. Runs until it is killed.
+"""
+
+import os
+import socket
+import sys
+import threading
+import time
+
+PING = b"ping from the host\n"
+PONG = b"pong from MyOS\n"
+
+
+def main() -> None:
+    ports_path, log_path = sys.argv[1], sys.argv[2]
+    log_lock = threading.Lock()
+
+    def log(line: str) -> None:
+        with log_lock, open(log_path, "a", encoding="ascii") as f:
+            f.write(line + "\n")
+
+    server = socket.socket()
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))
+    server.listen(8)
+    # A port that is free now, for QEMU to forward from (it binds it when
+    # it starts, a moment later).
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    forwarded = probe.getsockname()[1]
+    probe.close()
+    with open(ports_path + ".tmp", "w", encoding="ascii") as f:
+        f.write(f"{server.getsockname()[1]} {forwarded}\n")
+    os.replace(ports_path + ".tmp", ports_path)
+
+    def echo(conn: socket.socket) -> None:
+        total = 0
+        try:
+            while True:
+                data = conn.recv(65536)
+                if not data:
+                    break
+                conn.sendall(data)
+                total += len(data)
+            log(f"echo: {total} bytes")
+        except OSError as e:
+            log(f"echo: failed after {total} bytes: {e}")
+        finally:
+            conn.close()
+
+    def caller() -> None:
+        failures = 0
+        while True:
+            try:
+                with socket.create_connection(("127.0.0.1", forwarded), timeout=5) as c:
+                    c.settimeout(5)
+                    c.sendall(PING)
+                    got = b""
+                    while len(got) < len(PONG):
+                        more = c.recv(4096)
+                        if not more:
+                            break
+                        got += more
+                if got == PONG:
+                    log("caller: ok")
+                    return
+                if got:
+                    log(f"caller: wrong answer {got!r}")
+                    return
+            except OSError:
+                pass
+            # Nobody listens in the guest yet (or it has not booted).
+            failures += 1
+            time.sleep(0.2)
+
+    threading.Thread(target=caller, daemon=True).start()
+    while True:
+        conn, _ = server.accept()
+        threading.Thread(target=echo, args=(conn,), daemon=True).start()
+
+
+if __name__ == "__main__":
+    main()

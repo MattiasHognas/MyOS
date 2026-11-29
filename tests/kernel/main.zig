@@ -273,6 +273,13 @@ fn networkPing() TestError!void {
     try expectChecks("network ping", helpers.networkPing());
 }
 
+/// TCP with the host: out and back through an echo server, a refusal, a
+/// connection from the host accepted and answered.
+fn networkTcp() TestError!void {
+    try expectChecks("network TCP", helpers.networkTcp());
+    try check(helpers.networkTcpSettled()); // nothing left open
+}
+
 /// The address from a DHCP server.
 fn networkDhcp() TestError!void {
     try expectChecks("network DHCP", helpers.networkDhcp());
@@ -2337,6 +2344,7 @@ fn runCases() noreturn {
         .{ .name = "the network card: an ARP request for the gateway, its reply by interrupt (virtio-net)", .func = networkCard },
         .{ .name = "the network stack: the gateway answers a ping (ARP, IPv4, ICMP)", .func = networkPing },
         .{ .name = "DHCP: address, netmask, gateway and name server from QEMU's server (UDP, broadcast)", .func = networkDhcp },
+        .{ .name = "TCP with the host: 300 KiB out and back, a refusal, a connection from the host answered", .func = networkTcp },
         .{ .name = "flock waiters are woken by their own file's locks only", .func = flockWakesOwnWaiters },
         .{ .name = "mutex exclusion and hand-off under preemption", .func = mutexes },
         .{ .name = "keyboard readers wait on a queue", .func = keyboardReaders },

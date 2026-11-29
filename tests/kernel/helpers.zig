@@ -1273,7 +1273,20 @@ pub fn gsBases() u32 {
     if (cpu.rdmsr(percpu.MSR_KERNEL_GS_BASE) != 0) return 4;
     const t = thread.current();
     const stack = t.stack orelse return 5;
-    if (percpu.current().kernel_rsp != @intFromPtr(stack.ptr) + stack.len) return 6;
+    if (percpu.current().kernel_rsp != @intFromPtr(stack.ptr) + stack.len) {
+        // Whose stack it is instead says which switch went wrong.
+        const c = percpu.current();
+        kernel_root.print("  CPU {d}: kernel_rsp 0x{x}, thread {d}'s stack ends 0x{x}; TSS rsp0 0x{x}; idle thread's stack ends 0x{x}\n", .{
+            c.id,                                         c.kernel_rsp,
+            t.id,                                         @intFromPtr(stack.ptr) + stack.len,
+            gdt.kernelStack(),
+            if (c.idle_thread) |i| blk: {
+                const it: *thread.Thread = @ptrCast(@alignCast(i));
+                break :blk if (it.stack) |s| @intFromPtr(s.ptr) + s.len else 0;
+            } else 0,
+        });
+        return 6;
+    }
     return 0;
 }
 
@@ -2173,6 +2186,7 @@ pub fn flockWakesOwnWaiters() u32 {
 }
 
 const netdev = kernel_root.kernel.net.netdev;
+const fw_cfg = @import("fw_cfg.zig");
 var arp_reply: std.atomic.Value(bool) = .init(false);
 var arp_gateway_mac: [6]u8 = @splat(0);
 
@@ -2195,6 +2209,109 @@ pub fn networkPing() u32 {
     if (!stack.knows(gw)) return 2;
     if (!stack.ping(gw, 0x4d59, 2, 2000)) return 3; // again, from the cache
     return 0;
+}
+
+/// The byte at position `i` of the test's stream: the reader can tell
+/// whether what comes back is what went.
+fn tcpPattern(i: usize) u8 {
+    return @truncate(i *% 31 +% (i >> 8));
+}
+
+/// TCP, with the host: a connection to an echo server there (through
+/// QEMU's user networking; its port comes in fw_cfg) carries 300 KiB out
+/// and back, every byte checked, and is closed in order; nobody listening
+/// is a refusal; then a connection from the host (forwarded to port 8080
+/// here) is accepted, its line read and answered. 0 if there is no card
+/// or no server on the host (the script did not start one); else 0, or
+/// the first failing check.
+pub fn networkTcp() u32 {
+    _ = netdev.first() orelse return 0;
+    var port_text: [16]u8 = undefined;
+    const text = fw_cfg.readFile("opt/myos/tcp_echo_port", &port_text) orelse return 0;
+    const port = std.fmt.parseInt(u16, std.mem.trim(u8, text, " \n"), 10) catch return 1;
+    const stack = kernel_root.kernel.net.stack;
+    const host = kernel_root.kernel.net.packet.ip(10, 0, 2, 2);
+    if (stack.tcpCount() != 0) return 2;
+    // TIME-WAIT is a minute: the connection closed here would be freed
+    // in the middle of a later case, which counts memory. A moment, here.
+    stack.tcp_config.time_wait = 200;
+    defer stack.tcp_config = .{};
+
+    // Listening before anything else: the host's caller has been trying
+    // since the boot began, and is reset until now.
+    const listener = stack.tcpListen(8080) catch return 3;
+    defer stack.tcpUnlisten(listener);
+    if (stack.tcpListen(8080) != error.PortTaken) return 4;
+
+    {
+        const cn = stack.tcpConnect(host, port, 5000) catch return 10;
+        const total = 300 * 1024;
+        var sent: usize = 0;
+        var got: usize = 0;
+        var chunk: [2048]u8 = undefined;
+        const until = clock.nanos() + 30 * std.time.ns_per_s;
+        // Written and read in turns, neither waiting for the other: the
+        // server sends back what it gets, and stops taking more when
+        // nobody reads what it sent.
+        while (got < total) {
+            if (clock.nanos() > until) return 11;
+            var progress = false;
+            if (sent < total) {
+                const want = @min(chunk.len, total - sent);
+                for (chunk[0..want], 0..) |*b, i| b.* = tcpPattern(sent + i);
+                const n = stack.tcpSend(cn, chunk[0..want]) catch return 12;
+                sent += n;
+                progress = n != 0;
+            }
+            var closed = false;
+            const n = stack.tcpRecv(cn, &chunk, &closed) catch return 13;
+            if (closed) return 14; // before everything came back
+            for (chunk[0..n], 0..) |b, i| if (b != tcpPattern(got + i)) return 15;
+            got += n;
+            if (n == 0 and !progress) timer.sleepTicks(1);
+        }
+        // Closed in order: the server sees the end and closes too.
+        stack.tcpClose(cn);
+    }
+
+    // Nobody listens on the host's port 1 (it would need root there).
+    if (stack.tcpConnect(host, 1, 5000)) |cn| {
+        stack.tcpClose(cn);
+        return 20;
+    } else |e| if (e != error.Refused) return 21;
+
+    // The host's caller: its line, our answer, both ends closed.
+    {
+        const cn = stack.tcpAccept(listener, 20_000) orelse return 30;
+        var line: [64]u8 = undefined;
+        var have: usize = 0;
+        while (have == 0 or line[have - 1] != '\n') {
+            if (have == line.len) return 31;
+            const n = stack.tcpRead(cn, line[have..], 5000) catch return 32;
+            if (n == 0) return 33;
+            have += n;
+        }
+        if (!std.mem.eql(u8, line[0..have], "ping from the host\n")) return 34;
+        stack.tcpWrite(cn, "pong from MyOS\n", 5000) catch return 35;
+        // It closes when it has the answer.
+        const n = stack.tcpRead(cn, &line, 5000) catch return 36;
+        if (n != 0) return 37;
+        stack.tcpClose(cn);
+    }
+    return 0;
+}
+
+/// Wait until the connections `networkTcp` closed are out of the table:
+/// their last segments acknowledged, TIME-WAIT (shortened there) over,
+/// their buffers freed. False if one is still there after five seconds.
+pub fn networkTcpSettled() bool {
+    const stack = kernel_root.kernel.net.stack;
+    const until = clock.nanos() + 5 * std.time.ns_per_s;
+    while (clock.nanos() < until) {
+        if (stack.tcpCount() == 0) return true;
+        timer.sleepTicks(1);
+    }
+    return false;
 }
 
 /// DHCP: QEMU's server gives the address, the netmask, the gateway and
@@ -2922,14 +3039,24 @@ pub fn lockingModelChecks() u32 {
         defer cpu.restoreInterrupts(irq);
         const me = thread.current();
         if (!me.on_cpu or me.state != .running) return 16;
-        const halts = thread.haltCount();
-        const switches = thread.switchCount();
-        var alarm = timer.WakeTimer.init(me);
-        timer.add(&alarm.timer, 2);
-        while (!alarm.hasFired()) thread.block();
-        alarm.finish();
-        if (thread.haltCount() == halts) return 17; // it idled
-        if (thread.switchCount() != switches) return 18; // and was not switched away from
+        // Another thread may get work in those two ticks (the network
+        // card's, when a frame nobody asked for comes in): then the CPU
+        // did switch, rightly. Tried again; it does not happen every time.
+        var in_place = false;
+        for (0..10) |_| {
+            const halts = thread.haltCount();
+            const switches = thread.switchCount();
+            var alarm = timer.WakeTimer.init(me);
+            timer.add(&alarm.timer, 2);
+            while (!alarm.hasFired()) thread.block();
+            alarm.finish();
+            if (thread.haltCount() == halts) return 17; // it idled
+            if (thread.switchCount() == switches) { // and was not switched away from
+                in_place = true;
+                break;
+            }
+        }
+        if (!in_place) return 18;
         if (me.state != .running or me.link != .none or !me.on_cpu or me.wake_pending) return 19;
     }
 
