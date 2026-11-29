@@ -679,6 +679,10 @@ pub fn dumpForPanic(comptime print: fn (comptime []const u8, anytype) void) void
                 where,                                                  th.signal_pending.load(.monotonic), th.signal_mask,
                 if (th.wait_queue != null) ", on a wait queue" else "",
             });
+            if (th.syscall_now != thread.NO_SYSCALL) {
+                print("      in system call {d} (its {d}th)\n", .{ th.syscall_now, th.syscalls });
+            } else print("      in no system call ({d} made)\n", .{th.syscalls});
+            if (th.signals_handled != 0) print("      {d} signals handled, the last at 0x{x}, {d} in a row there\n", .{ th.signals_handled, th.signal_at, th.signals_at_same });
         }
     }
 }

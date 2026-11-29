@@ -670,6 +670,13 @@ fn deliverNext(t: *Thread, p: *Process, regs: Regs, interrupted: ?u64) Outcome {
                 .interrupt => {},
             }
         }
+        // Where the program was, for the record (see `Thread.signal_at`).
+        const at: u64 = switch (regs) {
+            inline else => |f| f.rip,
+        };
+        t.signals_handled += 1;
+        t.signals_at_same = if (at == t.signal_at) t.signals_at_same + 1 else 0;
+        t.signal_at = at;
         const info = if (from_fault) t.signal_fault.? else taken.info orelse sf.SigInfo.fromProcess(sig, SI.KERNEL, 0, 0);
         const fault_regs = if (from_fault) t.signal_fault_regs else @TypeOf(t.signal_fault_regs){};
         t.signal_fault = null;
