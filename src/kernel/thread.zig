@@ -820,9 +820,20 @@ pub fn spawn(entry: *const fn () void, process: ?*Process) !*Thread {
 /// Record `stack` as the boot thread's kernel stack. Called once by `kmain`
 /// right before it moves off the bootloader's stack, so that the boot thread
 /// has a guard page like every other thread and fault reports know its stack.
+///
+/// The boot CPU is told of it too, as a switch tells a CPU of the stack of
+/// the thread it switches to: until the first switch on the boot CPU, which
+/// may come late (a boot thread that never has to wait), it would otherwise
+/// have no kernel stack for an entry from ring 3. Nothing runs in ring 3
+/// before a switch, so nothing went wrong; but "a CPU's kernel stack is its
+/// running thread's" then holds from the start, as it does on the others
+/// (`adoptCpu`).
 pub fn adoptBootStack(stack: []u8) void {
     assert.check(.thread, current() == &boot_thread and boot_thread.stack == null, "adoptBootStack called twice or too late", .{});
     boot_thread.stack = stack;
+    const top = @intFromPtr(stack.ptr) + stack.len;
+    gdt.setKernelStack(top);
+    percpu.setKernelStack(top);
 }
 
 /// Make the boot thread the boot CPU's running thread. Called once, right

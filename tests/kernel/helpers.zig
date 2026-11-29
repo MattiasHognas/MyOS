@@ -1288,6 +1288,20 @@ pub fn removeProbes() void {
     real_tick_handler = null;
 }
 
+/// This CPU's kernel stack, for an entry from ring 3 by a system call
+/// (`percpu.kernel_rsp`) and by an interrupt (the TSS), is the running
+/// thread's: so from the boot thread's first moment, not only after the
+/// first switch. Returns 0, or the number of the first failing check.
+pub fn kernelStackIsCurrent() u32 {
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    const stack = thread.current().stack orelse return 1;
+    const top = @intFromPtr(stack.ptr) + stack.len;
+    if (percpu.current().kernel_rsp != top) return 2;
+    if (gdt.kernelStack() != top) return 3;
+    return 0;
+}
+
 /// Check the GS bases as seen from a kernel thread: the active one is this
 /// CPU's per-CPU area (whose first field points at itself), the parked one
 /// is the user's (0). Returns 0, or the number of the first failing check.
