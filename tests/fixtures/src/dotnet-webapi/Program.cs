@@ -9,6 +9,10 @@
 //     sends back.
 //   - The peer fetches both through the port QEMU forwards; after /quit
 //     the host stops in order and the program exits with 0.
+//
+// With "0" as the port there is no peer to tell: whoever started it finds
+// the port open, asks what it likes for as long as it likes, and ends it
+// with /quit (tools/bench measures it so).
 
 using System.Net.Sockets;
 using System.Text;
@@ -37,6 +41,12 @@ app.MapGet("/quit", (IHostApplicationLifetime lifetime) =>
     return $"bye after {served}\n";
 });
 await app.StartAsync();
+
+if (args[0] == "0")
+{
+    await app.WaitForShutdownAsync();
+    return 0;
+}
 
 // Ready: say so to the peer, and hear it back.
 try

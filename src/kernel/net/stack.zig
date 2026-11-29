@@ -651,7 +651,10 @@ pub const TcpError = error{
 };
 
 const BUFFER = 64 * 1024;
-const MAX_CONNECTIONS = 64;
+/// (A closed connection keeps its slot through TIME-WAIT, a minute: a
+/// server that opens and closes many needs many. One table with one
+/// lock, searched from the start: tables per CPU are an open task.)
+const MAX_CONNECTIONS = 1024;
 const MAX_LISTENERS = 8;
 const BACKLOG = 16;
 
@@ -687,6 +690,8 @@ pub const Listener = struct {
 /// The times and limits new connections get (Linux's; tests shorten them).
 pub var tcp_config: tcp.Config = .{};
 var conns: [MAX_CONNECTIONS]Conn = @splat(.{});
+/// One past the highest slot in use: what is looked through.
+var conns_top: usize = 0;
 var listeners: [MAX_LISTENERS]Listener = @splat(.{});
 /// What initial sequence numbers are derived with (RFC 6528): nobody who
 /// does not know it can tell where a connection's numbers start.
@@ -719,7 +724,7 @@ fn initialSequence(local: tcp.Endpoint, remote: tcp.Endpoint) u32 {
 }
 
 fn findConn(local_port: u16, remote: Ip, remote_port: u16) ?*Conn {
-    for (&conns) |*cn| {
+    for (conns[0..conns_top]) |*cn| {
         if (cn.used and cn.c.local.port == local_port and cn.c.remote.port == remote_port and cn.c.remote.addr == remote) return cn;
     }
     return null;
@@ -738,8 +743,11 @@ fn findListenerFor(port: u16, to: Ip) ?*Listener {
 
 /// A free slot with buffers of its own. With the lock held.
 fn allocConn() TcpError!*Conn {
-    const cn = for (&conns) |*one| {
-        if (!one.used) break one;
+    const cn = for (&conns, 0..) |*one, i| {
+        if (!one.used) {
+            conns_top = @max(conns_top, i + 1);
+            break one;
+        }
     } else return error.TooMany;
     const rx = heap.allocator.alloc(u8, BUFFER) catch return error.OutOfMemory;
     const tx = heap.allocator.alloc(u8, BUFFER) catch {
@@ -760,6 +768,7 @@ fn freeConn(cn: *Conn) void {
     heap.allocator.free(cn.c.rx.buf);
     heap.allocator.free(cn.c.tx.buf);
     cn.* = .{};
+    while (conns_top != 0 and !conns[conns_top - 1].used) conns_top -= 1;
 }
 
 /// Everything `cn` has to say goes on the wire; then it is freed if it is
@@ -777,7 +786,17 @@ fn tcpPump(cn: *Conn) void {
     if (cn.listener) |l| {
         if (l.on_change) |f| f(l.ctx);
     }
-    if (cn.c.state == .closed and (cn.orphan or cn.listener != null)) freeConn(cn);
+    if (cn.c.state == .closed and (cn.orphan or cn.listener != null)) {
+        freeConn(cn);
+    } else if (cn.c.state == .time_wait and cn.orphan and cn.c.rx.buf.len != 0) {
+        // Nobody holds it and nothing more is sent or taken in: all that
+        // is left is to answer a FIN that comes again. Its buffers go
+        // now, not when TIME-WAIT is over.
+        heap.allocator.free(cn.c.rx.buf);
+        heap.allocator.free(cn.c.tx.buf);
+        cn.c.rx = .{ .buf = &.{} };
+        cn.c.tx = .{ .buf = &.{} };
+    }
     tcpRearm(now);
     _ = waiters.wakeAll();
 }
@@ -797,7 +816,7 @@ fn ipSend(mac: ?packet.Mac, src: Ip, dst: Ip, proto: u8, len: usize) void {
 /// Set the one timer for the earliest deadline any connection has.
 fn tcpRearm(now: u64) void {
     var earliest: ?u64 = null;
-    for (&conns) |*cn| {
+    for (conns[0..conns_top]) |*cn| {
         if (!cn.used) continue;
         const d = cn.c.nextDeadline() orelse continue;
         earliest = if (earliest) |e| @min(e, d) else d;
@@ -826,7 +845,7 @@ fn tcpWorker() void {
             defer lock.release(held);
             loopDeliver();
             const now = nowMs();
-            for (&conns) |*cn| {
+            for (conns[0..conns_top]) |*cn| {
                 if (!cn.used) continue;
                 const d = cn.c.nextDeadline() orelse continue;
                 if (d <= now) tcpPump(cn);
@@ -1202,7 +1221,7 @@ pub fn tcpCount() usize {
     const held = lock.acquire();
     defer lock.release(held);
     var n: usize = 0;
-    for (&conns) |*cn| n += @intFromBool(cn.used);
+    for (conns[0..conns_top]) |*cn| n += @intFromBool(cn.used);
     return n;
 }
 

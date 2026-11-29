@@ -9,6 +9,10 @@
 //   - The peer fetches "/" and "/quit" through the port QEMU forwards.
 //   - After "/quit" the server shuts down in order and the program exits
 //     with 0. Any other end is a failure, with a number saying which.
+//
+// With "0" as the port there is no peer to tell: whoever started it finds
+// the port open, asks what it likes for as long as it likes, and ends it
+// with "/quit" (tools/bench measures it so).
 package main
 
 import (
@@ -45,25 +49,29 @@ func main() {
 	server := &http.Server{Handler: mux}
 	go server.Serve(listener)
 
-	// Ready: say so to the peer, and hear it back.
-	conn, err := net.DialTimeout("tcp", "10.0.2.2:"+os.Args[1], 10*time.Second)
-	if err != nil {
-		fmt.Println("httpd: dial:", err)
-		os.Exit(4)
-	}
-	fmt.Fprintf(conn, "http-ready go\n")
-	line, err := bufio.NewReader(conn).ReadString('\n')
-	if err != nil || line != "http-ready go\n" {
-		fmt.Println("httpd: the peer answered", line, err)
-		os.Exit(5)
-	}
-	conn.Close()
+	if os.Args[1] == "0" {
+		<-quit
+	} else {
+		// Ready: say so to the peer, and hear it back.
+		conn, err := net.DialTimeout("tcp", "10.0.2.2:"+os.Args[1], 10*time.Second)
+		if err != nil {
+			fmt.Println("httpd: dial:", err)
+			os.Exit(4)
+		}
+		fmt.Fprintf(conn, "http-ready go\n")
+		line, err := bufio.NewReader(conn).ReadString('\n')
+		if err != nil || line != "http-ready go\n" {
+			fmt.Println("httpd: the peer answered", line, err)
+			os.Exit(5)
+		}
+		conn.Close()
 
-	select {
-	case <-quit:
-	case <-time.After(60 * time.Second):
-		fmt.Println("httpd: nobody asked for /quit")
-		os.Exit(6)
+		select {
+		case <-quit:
+		case <-time.After(60 * time.Second):
+			fmt.Println("httpd: nobody asked for /quit")
+			os.Exit(6)
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

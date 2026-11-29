@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run the benchmark (tools/bench/bench.zig, and the .NET workload of
-# tools/bench/dotnet when there is a .NET SDK) in a Linux guest and a MyOS
+# tools/bench/dotnet when there is a .NET SDK, and the web servers of the
+# test fixtures where they were built) in a Linux guest and a MyOS
 # guest under the same QEMU and KVM, with the same CPUs and memory, and
 # print the two side by side. The same static program runs on both.
 #
@@ -81,6 +82,22 @@ rm -rf "$cpio_dir"
 mkdir -p "$cpio_dir"
 cp zig-out/bin/bin-bench "$cpio_dir/init"
 [[ -f "$extra/usr/bin/dotnet-bench" ]] && cp "$extra/usr/bin/dotnet-bench" "$cpio_dir/dotnet-bench"
+# The web servers of the test fixtures, where they were built, at the
+# paths MyOS's image has them at, with the C library the .NET one is
+# linked against (the same files as in MyOS's image).
+image=zig-out/test/initrd
+if [[ -e "$image/fixtures/go-httpd-static" || -e "$image/fixtures/dotnet-webapi/webapi" ]]; then
+    mkdir -p "$cpio_dir/fixtures" "$cpio_dir/usr"
+    [[ -e "$image/fixtures/go-httpd-static" ]] && cp "$image/fixtures/go-httpd-static" "$cpio_dir/fixtures/"
+    if [[ -e "$image/fixtures/dotnet-webapi/webapi" && -e "$image/usr/lib64" ]]; then
+        cp -r "$image/fixtures/dotnet-webapi" "$cpio_dir/fixtures/"
+        cp -r "$image/usr/lib" "$image/usr/lib64" "$cpio_dir/usr/"
+        ln -s usr/lib "$cpio_dir/lib"
+        ln -s usr/lib64 "$cpio_dir/lib64"
+        mkdir -p "$cpio_dir/etc"
+        cp "$image/etc/passwd" "$image/etc/group" "$image/etc/nsswitch.conf" "$cpio_dir/etc/" 2>/dev/null || true
+    fi
+fi
 # Halt polling, which a distribution's Linux guest has and MyOS does too:
 # a module of the host's kernel, loaded by the benchmark as /init.
 haltpoll="$(dirname "$kernel")/kernel/drivers/cpuidle/cpuidle-haltpoll.ko.zst"

@@ -18,6 +18,14 @@
 //!
 //! (The 99th percentile for one copy only.)
 //!
+//! Then the web servers of the test fixtures, if the image has them
+//! (`/fixtures/go-httpd-static`, Go's `net/http`; `/fixtures/dotnet-webapi`,
+//! an ASP.NET Core API on Kestrel): each is started, asked for one small
+//! page over and over on a connection that stays open, over the loopback
+//! address, by one thread and by several at once (a connection each), and
+//! ended. `http_go` and `http_aspnet` are the nanoseconds a request takes,
+//! there and back.
+//!
 //! Then it runs the .NET workload of `tools/bench/dotnet` if the image has
 //! it (`/dotnet-bench` or `/usr/bin/dotnet-bench`), which prints lines of
 //! the same form.
@@ -175,6 +183,7 @@ fn benchCopies(name: []const u8, op: Op, copies: usize) void {
 
 fn copyMain(op: Op, result: *f64) void {
     result.* = timeRun(op);
+    httpClose(); // a thread that asked a server has a connection of its own
 }
 
 // ---------------------------------------------------------------------------
@@ -425,6 +434,7 @@ pub fn main(init: std.process.Init.Minimal) void {
         benchCopies("mmap_churn", opMmapChurn, copies);
         benchCopies("madv_dontneed", opDontneed, copies);
     }
+    runHttp(cpus);
     if (selected("dotnet")) runDotnet();
     // MyOS's counters, where there are any (Linux has no such files): where
     // the time of this run went.
@@ -433,6 +443,165 @@ pub fn main(init: std.process.Init.Minimal) void {
     dumpFile("/proc/profile");
     print("BENCH_DONE\n", .{});
     exit(0);
+}
+
+// ---------------------------------------------------------------------------
+// The web servers.
+
+const HTTP_PORT = 8080;
+/// The calling thread's connection to the server (-1: none yet).
+threadlocal var http_fd: i32 = -1;
+threadlocal var http_buf: [8192]u8 = undefined;
+/// The page that is asked for.
+var http_path: []const u8 = "/";
+
+/// As process 1 of a Linux guest: the loopback interface is there but
+/// down. Up with it (MyOS's is always up).
+fn loopbackUp() void {
+    const fd: i32 = @intCast(linux.socket(linux.AF.INET, linux.SOCK.DGRAM, 0));
+    if (fd < 0) return;
+    defer _ = linux.close(fd);
+    // `struct ifreq`: the name, then (for these two calls) the flags.
+    var request: [40]u8 = @splat(0);
+    @memcpy(request[0..2], "lo");
+    const SIOCGIFFLAGS = 0x8913;
+    const SIOCSIFFLAGS = 0x8914;
+    if (linux.errno(linux.ioctl(fd, SIOCGIFFLAGS, @intFromPtr(&request))) != .SUCCESS) return;
+    request[16] |= 1; // IFF_UP
+    _ = linux.ioctl(fd, SIOCSIFFLAGS, @intFromPtr(&request));
+}
+
+/// A connection to the server on the loopback address, or -1.
+fn httpConnect() i32 {
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+    if (linux.errno(rc) != .SUCCESS) return -1;
+    const fd: i32 = @intCast(rc);
+    const one: u32 = 1;
+    _ = linux.setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.NODELAY, std.mem.asBytes(&one), 4);
+    const address: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, HTTP_PORT), .addr = std.mem.nativeToBig(u32, 0x7F00_0001) };
+    if (linux.errno(linux.connect(fd, @ptrCast(&address), @sizeOf(linux.sockaddr.in))) != .SUCCESS) {
+        _ = linux.close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+fn httpClose() void {
+    if (http_fd >= 0) _ = linux.close(http_fd);
+    http_fd = -1;
+}
+
+/// Ask for `path` on the connection `fd` and read the whole answer (its
+/// length is told by `Content-Length`, or it comes in chunks that end
+/// with an empty one). False if the server does not say 200.
+fn httpRequest(fd: i32, path: []const u8) bool {
+    var request: [256]u8 = undefined;
+    const text = std.fmt.bufPrint(&request, "GET {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Asked-By: bench\r\n\r\n", .{path}) catch return false;
+    var sent: usize = 0;
+    while (sent < text.len) {
+        const n = linux.write(fd, text[sent..].ptr, text.len - sent);
+        if (linux.errno(n) != .SUCCESS or n == 0) return false;
+        sent += n;
+    }
+    const buf = &http_buf;
+    var have: usize = 0;
+    var body_at: ?usize = null;
+    var length: ?usize = null;
+    var chunked = false;
+    while (true) {
+        if (body_at) |at| {
+            if (length) |len| {
+                if (have >= at + len) return true;
+            } else if (chunked) {
+                if (have >= at + 5 and std.mem.endsWith(u8, buf[0..have], "0\r\n\r\n")) return true;
+            } else return true; // no body said
+        }
+        if (have == buf.len) return false;
+        const n = linux.read(fd, buf[have..].ptr, buf.len - have);
+        if (linux.errno(n) != .SUCCESS or n == 0) return false;
+        have += n;
+        if (body_at == null) {
+            const end = std.mem.indexOf(u8, buf[0..have], "\r\n\r\n") orelse continue;
+            const head = buf[0..end];
+            if (!std.mem.startsWith(u8, head, "HTTP/1.1 200")) return false;
+            body_at = end + 4;
+            var lines = std.mem.splitSequence(u8, head, "\r\n");
+            while (lines.next()) |line| {
+                if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
+                    length = std.fmt.parseInt(usize, std.mem.trim(u8, line["content-length:".len..], " "), 10) catch return false;
+                } else if (std.ascii.startsWithIgnoreCase(line, "transfer-encoding:")) {
+                    chunked = std.mem.indexOf(u8, line, "chunked") != null;
+                }
+            }
+        }
+    }
+}
+
+/// One request and its answer, on this thread's connection.
+fn opHttp(n: u64) bool {
+    if (http_fd < 0) http_fd = httpConnect();
+    if (http_fd < 0) return false;
+    for (0..n) |_| {
+        if (!httpRequest(http_fd, http_path)) return false;
+    }
+    return true;
+}
+
+/// Start each web server the image has, measure it and end it.
+fn runHttp(cpus: usize) void {
+    const Server = struct { name: []const u8, exe: [*:0]const u8, path: []const u8 };
+    const servers = [_]Server{
+        .{ .name = "http_go", .exe = "/fixtures/go-httpd-static", .path = "/bench" },
+        .{ .name = "http_aspnet", .exe = "/fixtures/dotnet-webapi/webapi", .path = "/api/hello/bench" },
+    };
+    var up = false;
+    for (servers) |server| {
+        if (!selected(server.name)) continue;
+        if (linux.errno(linux.access(server.exe, 1)) != .SUCCESS) {
+            print("bench,note,{s} left out: the image has no {s}\n", .{ server.name, std.mem.span(server.exe) });
+            continue;
+        }
+        if (!up and linux.getpid() == 1) loopbackUp();
+        up = true;
+        const pid = linux.fork();
+        if (linux.errno(pid) != .SUCCESS) continue;
+        if (pid == 0) {
+            // "0": no test peer to tell; it serves until asked to quit.
+            const argv = [_:null]?[*:0]const u8{ server.exe, "0" };
+            const envp = [_:null]?[*:0]const u8{ "HOME=/tmp", "TMPDIR=/tmp", "Logging__LogLevel__Default=Warning" };
+            _ = linux.execve(server.exe, &argv, &envp);
+            linux.exit_group(127);
+        }
+        // Until it listens (a runtime takes a while to start).
+        const deadline = now() + 120 * std.time.ns_per_s;
+        while (http_fd < 0 and now() < deadline) {
+            http_fd = httpConnect();
+            if (http_fd < 0) {
+                const pause: linux.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+                _ = linux.nanosleep(&pause, null);
+            }
+        }
+        if (http_fd < 0) {
+            print("bench,error,{s} never listened\n", .{server.name});
+            _ = linux.kill(@intCast(pid), linux.SIG.KILL);
+        } else {
+            http_path = server.path;
+            // Warm: a runtime that compiles as it goes is measured when
+            // it has compiled what is asked for (two seconds of asking).
+            const warm = now() + 2 * std.time.ns_per_s;
+            while (now() < warm) {
+                if (!opHttp(200)) fail("a web server stopped answering");
+            }
+            bench(server.name, opHttp);
+            var copies: usize = 2;
+            while (copies <= @min(cpus, MAX_COPIES)) : (copies *= 2) benchCopies(server.name, opHttp, copies);
+            _ = httpRequest(http_fd, "/quit");
+            httpClose();
+        }
+        var status: i32 = 0;
+        _ = linux.wait4(@intCast(pid), &status, 0, null);
+        if (status != 0) print("bench,error,{s} ended with status {d}\n", .{ server.name, status });
+    }
 }
 
 /// Each line of `path`, prefixed with `counters,<path>,`.
