@@ -1,0 +1,636 @@
+//! Unix-domain sockets (`AF_UNIX`): sockets between the processes of one
+//! machine, with no network in between. Stream sockets (a connection:
+//! bytes in order, each end with a buffer the other writes into) and
+//! datagram sockets (messages, each kept whole, with who sent it).
+//!
+//! A socket may be bound to a name: a path in a filesystem (`bind` makes
+//! an entry there, and `connect` finds the socket through it: the path is
+//! looked up like any other, so a process's view decides what it can
+//! reach), or an abstract name (bytes that start with a NUL, in a table of
+//! their own, gone with the socket). `syscall.zig` reads the addresses
+//! and looks the paths up; what is here knows a path-bound socket by the
+//! number its filesystem entry holds.
+//!
+//! A stream socket that listens gets a new socket for every `connect`:
+//! the connection is made at once (the client's `connect` returns when
+//! there is room in the listener's queue, as on Linux), and `accept`
+//! takes it from the queue.
+//!
+//! One spinlock (rank `condition`) covers every socket: who is bound,
+//! each buffer, each queue, and what waiters wait under. Unix sockets are
+//! not where a machine's cores meet today; a lock per connection is the
+//! step after that shows in a profile.
+//!
+//! Lifetime: a socket is counted. Its descriptor holds one reference, and
+//! each connected end holds one on its peer, so a write never finds its
+//! peer's memory gone; when an end is closed it lets go of its peer and
+//! tells it (end of data for its reads, a broken connection for its
+//! writes).
+
+const std = @import("std");
+
+const heap = @import("heap.zig");
+const readiness = @import("readiness.zig");
+const SpinLock = @import("sync/spinlock.zig").SpinLock;
+const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
+
+/// Bytes a stream socket's end holds before its peer's writes wait.
+pub const STREAM_BUFFER = 64 * 1024;
+/// Bytes of datagrams (and their records) a datagram socket holds.
+pub const DGRAM_BUFFER = 64 * 1024;
+/// The longest datagram: what fits the queue with room for others.
+pub const DGRAM_MAX = 16 * 1024;
+/// Connections a listener holds until they are accepted.
+const BACKLOG = 16;
+/// `sizeof(sun_path)`.
+pub const NAME_MAX = 108;
+
+pub const Kind = enum { stream, dgram };
+
+/// A socket's address as `sun_path` has it: a path, or an abstract name
+/// (its first byte is 0, and every byte of `len` counts). `len` 0: none.
+pub const Name = struct {
+    len: u8 = 0,
+    bytes: [NAME_MAX]u8 = undefined,
+
+    pub fn of(text: []const u8) Name {
+        var n: Name = .{ .len = @intCast(@min(text.len, NAME_MAX)) };
+        @memcpy(n.bytes[0..n.len], text[0..n.len]);
+        return n;
+    }
+
+    pub fn slice(n: *const Name) []const u8 {
+        return n.bytes[0..n.len];
+    }
+
+    pub fn abstract(n: *const Name) bool {
+        return n.len != 0 and n.bytes[0] == 0;
+    }
+};
+
+/// Who made a socket (`SO_PEERCRED` tells its peer).
+pub const Cred = struct { pid: u32 = 0, uid: u32 = 0, gid: u32 = 0 };
+
+const State = enum { fresh, listening, connected, closed };
+
+pub const Unix = struct {
+    kind: Kind,
+    /// Under the lock: its descriptor's, and its peer's while connected.
+    refs: u32 = 1,
+    state: State = .fresh,
+    /// What `poll` and `epoll` wait on, and how often it has changed.
+    source: readiness.Source = .{},
+    version: std.atomic.Value(u64) = .init(0),
+    /// What it is bound to, and for a path the number of its filesystem
+    /// entry (0: not a path).
+    name: Name = .{},
+    fs_id: u64 = 0,
+    /// The other end of a connection (stream), or where `send` goes
+    /// (datagram). A reference.
+    peer: ?*Unix = null,
+    /// No more will come: the peer closed, or shut down its writing.
+    eof: bool = false,
+    /// Writes fail: the peer closed, or shut down its reading.
+    broken: bool = false,
+    /// Our own `shutdown`.
+    shut_read: bool = false,
+    shut_write: bool = false,
+    /// What has come and was not read: bytes (stream), or records of a
+    /// length (2 bytes), the sender's name (a length byte and the name),
+    /// then the data (datagram). A ring; none until it is needed.
+    buf: []u8 = &.{},
+    head: usize = 0,
+    len: usize = 0,
+    /// Threads waiting to read from it (or to accept), and threads
+    /// waiting for room to write into it.
+    readers: WaitQueue = .{},
+    writers: WaitQueue = .{},
+    /// For a listener: connections made and not yet accepted.
+    backlog: [BACKLOG]?*Unix = @splat(null),
+    cred: Cred = .{},
+    /// Who is at the other end, as it was when the connection was made.
+    peer_cred: Cred = .{},
+    /// The next socket in the table of bound ones.
+    next: ?*Unix = null,
+    bound: bool = false,
+
+    fn put(u: *Unix, at: usize, bytes: []const u8) void {
+        const start = at % u.buf.len;
+        const first = @min(bytes.len, u.buf.len - start);
+        @memcpy(u.buf[start..][0..first], bytes[0..first]);
+        @memcpy(u.buf[0 .. bytes.len - first], bytes[first..]);
+    }
+
+    fn get(u: *const Unix, at: usize, bytes: []u8) void {
+        const start = at % u.buf.len;
+        const first = @min(bytes.len, u.buf.len - start);
+        @memcpy(bytes[0..first], u.buf[start..][0..first]);
+        @memcpy(bytes[first..], u.buf[0 .. bytes.len - first]);
+    }
+};
+
+var lock: SpinLock = .{ .rank = .condition };
+/// The sockets that are bound.
+var bound_list: ?*Unix = null;
+var next_fs_id: std.atomic.Value(u64) = .init(1);
+
+/// A number for a socket's filesystem entry (`bindPath`).
+pub fn newId() u64 {
+    return next_fs_id.fetchAdd(1, .monotonic);
+}
+
+/// `u` may be ready for something it was not: tell who polls it. With the lock.
+fn moved(u: *Unix) void {
+    _ = u.version.fetchAdd(1, .monotonic);
+    u.source.changed();
+}
+
+fn free(source: *readiness.Source) void {
+    const u: *Unix = @fieldParentPtr("source", source);
+    heap.allocator.free(u.buf);
+    heap.allocator.destroy(u);
+}
+
+/// Let go of one reference to `u`; true if it was the last, and the
+/// caller frees it once the lock is released (`finish`). With the lock.
+fn release(u: *Unix) bool {
+    u.refs -= 1;
+    return u.refs == 0;
+}
+
+/// Sockets to free once the lock is released: a few at most (an end, its
+/// peer, what waited in a listener's queue).
+const Gone = struct {
+    list: [2 * BACKLOG + 2]*Unix = undefined,
+    n: usize = 0,
+
+    fn add(g: *Gone, u: *Unix) void {
+        g.list[g.n] = u;
+        g.n += 1;
+    }
+
+    fn finish(g: *Gone) void {
+        // (The memory goes when nobody waits on its readiness any more.)
+        for (g.list[0..g.n]) |u| u.source.retire(free);
+    }
+};
+
+pub fn create(kind: Kind, cred: Cred) error{OutOfMemory}!*Unix {
+    const u = try heap.allocator.create(Unix);
+    u.* = .{ .kind = kind, .cred = cred };
+    // A datagram socket can be sent to from the start.
+    if (kind == .dgram) {
+        u.buf = heap.allocator.alloc(u8, DGRAM_BUFFER) catch {
+            heap.allocator.destroy(u);
+            return error.OutOfMemory;
+        };
+    }
+    return u;
+}
+
+/// Two sockets connected to each other (`socketpair`).
+pub fn pair(kind: Kind, cred: Cred) error{OutOfMemory}![2]*Unix {
+    const a = try create(kind, cred);
+    errdefer destroy(a);
+    const b = try create(kind, cred);
+    errdefer destroy(b);
+    if (kind == .stream) {
+        a.buf = try heap.allocator.alloc(u8, STREAM_BUFFER);
+        b.buf = try heap.allocator.alloc(u8, STREAM_BUFFER);
+    }
+    const held = lock.acquire();
+    defer lock.release(held);
+    a.peer = b;
+    b.peer = a;
+    a.refs += 1;
+    b.refs += 1;
+    a.peer_cred = cred;
+    b.peer_cred = cred;
+    if (kind == .stream) {
+        a.state = .connected;
+        b.state = .connected;
+    }
+    return .{ a, b };
+}
+
+fn unbindLocked(u: *Unix) void {
+    var link = &bound_list;
+    while (link.*) |one| : (link = &one.next) {
+        if (one != u) continue;
+        link.* = u.next;
+        u.next = null;
+        return;
+    }
+}
+
+/// `u` is closing, or its connection is cut: its peer is told and let go.
+fn dropPeerLocked(u: *Unix, gone: *Gone) void {
+    const p = u.peer orelse return;
+    u.peer = null;
+    if (u.kind == .stream) {
+        p.eof = true;
+        p.broken = true;
+        _ = p.readers.wakeAll();
+        _ = p.writers.wakeAll();
+        moved(p);
+    }
+    if (release(p)) gone.add(p);
+}
+
+/// The last descriptor on it is closed.
+pub fn destroy(u: *Unix) void {
+    var gone: Gone = .{};
+    {
+        const held = lock.acquire();
+        defer lock.release(held);
+        u.state = .closed;
+        if (u.bound) unbindLocked(u);
+        u.bound = false;
+        // Whoever writes to it, or waits for it, finds it gone.
+        u.eof = true;
+        u.broken = true;
+        _ = u.readers.wakeAll();
+        _ = u.writers.wakeAll();
+        // Connections nobody accepted: their clients find the end.
+        for (&u.backlog) |*slot| {
+            const pending = slot.* orelse continue;
+            slot.* = null;
+            pending.state = .closed;
+            dropPeerLocked(pending, &gone);
+            if (release(pending)) gone.add(pending);
+        }
+        dropPeerLocked(u, &gone);
+        if (release(u)) gone.add(u);
+    }
+    gone.finish();
+}
+
+pub const BindError = error{ AlreadyBound, InUse };
+
+/// Bind `u` to `name`: an abstract name (checked against the others
+/// here), or a path whose filesystem entry the caller has made with the
+/// number `fs_id`.
+pub fn bind(u: *Unix, name: Name, fs_id: u64) BindError!void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    if (u.bound) return error.AlreadyBound;
+    if (name.abstract()) {
+        var other = bound_list;
+        while (other) |one| : (other = one.next) {
+            if (one.name.abstract() and std.mem.eql(u8, one.name.slice(), name.slice())) return error.InUse;
+        }
+    }
+    u.name = name;
+    u.fs_id = fs_id;
+    u.bound = true;
+    u.next = bound_list;
+    bound_list = u;
+}
+
+pub fn isBound(u: *Unix) bool {
+    const held = lock.acquire();
+    defer lock.release(held);
+    return u.bound;
+}
+
+/// Where a `connect` or `sendto` is to go: the socket whose filesystem
+/// entry has this number, or the one bound to this abstract name.
+pub const Target = union(enum) { fs_id: u64, abstract: Name };
+
+fn findLocked(target: Target, kind: Kind) ?*Unix {
+    var other = bound_list;
+    while (other) |one| : (other = one.next) {
+        if (one.kind != kind) continue;
+        switch (target) {
+            .fs_id => |id| if (one.fs_id == id and id != 0) return one,
+            .abstract => |name| if (one.name.abstract() and std.mem.eql(u8, one.name.slice(), name.slice())) return one,
+        }
+    }
+    return null;
+}
+
+pub const Error = error{
+    /// Not possible for this socket as it is.
+    Invalid,
+    /// Nobody listens there, or the datagram socket there is gone.
+    Refused,
+    /// It would have to wait, and was asked not to.
+    Again,
+    /// A signal came while it waited.
+    Interrupted,
+    /// Not connected, and no address given.
+    NotConnected,
+    /// Connected already.
+    IsConnected,
+    /// Nothing more can be written: the peer is gone or has shut down.
+    Broken,
+    /// Longer than a datagram may be.
+    TooLong,
+    OutOfMemory,
+};
+
+/// `listen`: a bound stream socket takes connections.
+pub fn listen(u: *Unix) Error!void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    if (u.kind != .stream) return error.Invalid;
+    if (u.state == .listening) return;
+    if (u.state != .fresh or !u.bound) return error.Invalid;
+    u.state = .listening;
+}
+
+/// `connect`. A stream socket: to the listener at `target`, made at once
+/// and queued for its `accept` (waiting for room in the queue unless
+/// `nonblock`). A datagram socket: `target` becomes where `send` goes.
+pub fn connect(u: *Unix, target: Target, nonblock: bool) Error!void {
+    if (u.kind == .dgram) {
+        var gone: Gone = .{};
+        defer gone.finish();
+        const held = lock.acquire();
+        defer lock.release(held);
+        const to = findLocked(target, .dgram) orelse return error.Refused;
+        dropPeerLocked(u, &gone);
+        u.peer = to;
+        to.refs += 1;
+        u.peer_cred = to.cred;
+        return;
+    }
+    // The server's end, made before the lock is taken: it may not be
+    // needed (nobody listening), and is then freed.
+    const end = try create(.stream, .{});
+    var used = false;
+    defer if (!used) destroy(end);
+    end.buf = try heap.allocator.alloc(u8, STREAM_BUFFER);
+    const mine = try heap.allocator.alloc(u8, STREAM_BUFFER);
+    var mine_used = false;
+    defer if (!mine_used) heap.allocator.free(mine);
+
+    const held = lock.acquire();
+    defer lock.release(held);
+    while (true) {
+        switch (u.state) {
+            .fresh => {},
+            .connected => return error.IsConnected,
+            else => return error.Invalid,
+        }
+        const listener = findLocked(target, .stream) orelse return error.Refused;
+        if (listener.state != .listening) return error.Refused;
+        const slot = for (&listener.backlog) |*s| {
+            if (s.* == null) break s;
+        } else {
+            if (nonblock) return error.Again;
+            // Until an `accept` makes room. The listener may be gone by
+            // then: looked up again.
+            listener.refs += 1;
+            const woken = listener.writers.waitKillable(&lock);
+            if (release(listener)) {
+                // (Closed meanwhile, and we were its last holder.)
+                listener.source.retire(free);
+            }
+            if (!woken) return error.Interrupted;
+            continue;
+        };
+        end.state = .connected;
+        end.name = listener.name;
+        end.fs_id = 0;
+        end.cred = listener.cred;
+        end.peer_cred = u.cred;
+        end.peer = u;
+        u.refs += 1;
+        u.buf = mine;
+        mine_used = true;
+        u.peer = end;
+        end.refs += 1;
+        u.peer_cred = listener.cred;
+        u.state = .connected;
+        slot.* = end; // the queue holds `end`'s first reference until `accept`
+        used = true;
+        _ = listener.readers.wakeAll();
+        moved(listener);
+        moved(u);
+        return;
+    }
+}
+
+/// `accept`: the next connection of the listener `l`, as a socket.
+pub fn accept(l: *Unix, nonblock: bool) Error!*Unix {
+    const held = lock.acquire();
+    defer lock.release(held);
+    while (true) {
+        if (l.state != .listening) return error.Invalid;
+        for (&l.backlog) |*slot| {
+            const end = slot.* orelse continue;
+            slot.* = null;
+            _ = l.writers.wakeAll(); // room in the queue
+            return end;
+        }
+        if (nonblock) return error.Again;
+        if (!l.readers.waitKillable(&lock)) return error.Interrupted;
+    }
+}
+
+/// Write `data` to a stream socket's peer: all of it, waiting for room,
+/// or with `nonblock` what fits now. How much.
+pub fn send(u: *Unix, data: []const u8, nonblock: bool) Error!usize {
+    const held = lock.acquire();
+    defer lock.release(held);
+    if (u.kind != .stream) return error.Invalid;
+    var done: usize = 0;
+    while (done < data.len) {
+        if (u.state != .connected) return if (done != 0) done else error.NotConnected;
+        const p = u.peer orelse return if (done != 0) done else error.Broken;
+        if (u.shut_write or u.broken) return if (done != 0) done else error.Broken;
+        const room = p.buf.len - p.len;
+        if (room == 0) {
+            if (nonblock) return if (done != 0) done else error.Again;
+            // `p` stays (we hold it) while we wait for its reader.
+            if (!p.writers.waitKillable(&lock)) return if (done != 0) done else error.Interrupted;
+            continue;
+        }
+        const n = @min(room, data.len - done);
+        p.put(p.head + p.len, data[done..][0..n]);
+        p.len += n;
+        done += n;
+        _ = p.readers.wakeAll();
+        moved(p);
+    }
+    return done;
+}
+
+/// Read from a stream socket: what has come, up to `buf.len`; 0 at the
+/// end (the peer closed or shut down its writing, or we shut down our
+/// reading). Waits for something unless `nonblock`. With `peek` it is
+/// left there.
+pub fn recv(u: *Unix, buf: []u8, nonblock: bool, peek: bool) Error!usize {
+    const held = lock.acquire();
+    defer lock.release(held);
+    if (u.kind != .stream) return error.Invalid;
+    while (true) {
+        if (u.state != .connected and u.state != .closed) return error.NotConnected;
+        if (u.len != 0 and buf.len != 0) {
+            const n = @min(buf.len, u.len);
+            u.get(u.head, buf[0..n]);
+            if (!peek) {
+                u.head = (u.head + n) % u.buf.len;
+                u.len -= n;
+                _ = u.writers.wakeAll(); // room for the peer's writes
+                if (u.peer) |p| moved(p);
+            }
+            return n;
+        }
+        if (u.eof or u.shut_read or buf.len == 0) return 0;
+        if (nonblock) return error.Again;
+        if (!u.readers.waitKillable(&lock)) return error.Interrupted;
+    }
+}
+
+const RECORD = 3;
+
+/// Send `data` as one datagram from `u`: to `target`, or to its peer.
+/// Waits for room in the receiver's queue unless `nonblock`.
+pub fn sendTo(u: *Unix, target: ?Target, data: []const u8, nonblock: bool) Error!usize {
+    if (data.len > DGRAM_MAX) return error.TooLong;
+    const held = lock.acquire();
+    defer lock.release(held);
+    if (u.kind != .dgram) return error.Invalid;
+    while (true) {
+        if (u.shut_write) return error.Broken;
+        const to = if (target) |t| findLocked(t, .dgram) orelse return error.Refused else u.peer orelse return error.NotConnected;
+        if (to.state == .closed) return error.Refused;
+        // A connected socket hears only its peer.
+        if (to.peer) |only| {
+            if (only != u) return error.Refused;
+        }
+        const need = RECORD + u.name.len + data.len;
+        if (to.buf.len - to.len < need) {
+            if (nonblock) return error.Again;
+            to.refs += 1;
+            const woken = to.writers.waitKillable(&lock);
+            if (release(to)) to.source.retire(free);
+            if (!woken) return error.Interrupted;
+            continue;
+        }
+        var record: [RECORD]u8 = undefined;
+        std.mem.writeInt(u16, record[0..2], @intCast(data.len), .little);
+        record[2] = u.name.len;
+        var at = to.head + to.len;
+        to.put(at, &record);
+        at += RECORD;
+        to.put(at, u.name.slice());
+        at += u.name.len;
+        to.put(at, data);
+        to.len += need;
+        _ = to.readers.wakeAll();
+        moved(to);
+        return data.len;
+    }
+}
+
+/// The next datagram that came for `u`: as much of it as `buf` holds
+/// (the rest is lost), and who sent it. With `peek` it stays.
+pub fn recvFrom(u: *Unix, buf: []u8, from: ?*Name, nonblock: bool, peek: bool) Error!usize {
+    const held = lock.acquire();
+    defer lock.release(held);
+    if (u.kind != .dgram) return error.Invalid;
+    while (true) {
+        if (u.len != 0) {
+            var record: [RECORD]u8 = undefined;
+            u.get(u.head, &record);
+            const size: usize = std.mem.readInt(u16, record[0..2], .little);
+            const name_len: usize = record[2];
+            if (from) |f| {
+                f.len = @intCast(name_len);
+                u.get(u.head + RECORD, f.bytes[0..name_len]);
+            }
+            const n = @min(size, buf.len);
+            u.get(u.head + RECORD + name_len, buf[0..n]);
+            if (!peek) {
+                const whole = RECORD + name_len + size;
+                u.head = (u.head + whole) % u.buf.len;
+                u.len -= whole;
+                _ = u.writers.wakeAll();
+            }
+            return n;
+        }
+        if (u.shut_read) return 0;
+        if (nonblock) return error.Again;
+        if (!u.readers.waitKillable(&lock)) return error.Interrupted;
+    }
+}
+
+/// `shutdown`: no more reading (`read`), no more writing (`write`), or both.
+pub fn shutdown(u: *Unix, read: bool, write: bool) Error!void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    if (u.kind == .stream and u.state != .connected) return error.NotConnected;
+    if (read) u.shut_read = true;
+    if (write) u.shut_write = true;
+    if (u.kind == .stream) {
+        if (u.peer) |p| {
+            if (write) p.eof = true;
+            if (read) p.broken = true;
+            _ = p.readers.wakeAll();
+            _ = p.writers.wakeAll();
+            moved(p);
+        }
+    }
+    _ = u.readers.wakeAll();
+    _ = u.writers.wakeAll();
+    moved(u);
+}
+
+/// What `poll` is to say of `u`.
+pub const Ready = struct { in: bool = false, out: bool = false, rdhup: bool = false, hup: bool = false };
+
+pub fn ready(u: *Unix) Ready {
+    const held = lock.acquire();
+    defer lock.release(held);
+    if (u.kind == .dgram) return .{ .in = u.len != 0 or u.shut_read, .out = true };
+    switch (u.state) {
+        .listening => {
+            for (u.backlog) |slot| if (slot != null) return .{ .in = true };
+            return .{};
+        },
+        .fresh => return .{ .out = true, .hup = true },
+        .connected, .closed => {
+            const room = if (u.peer) |p| p.buf.len - p.len != 0 else false;
+            return .{
+                .in = u.len != 0 or u.eof or u.shut_read,
+                .out = (room and !u.shut_write) or u.broken,
+                .rdhup = u.eof or u.shut_read,
+                .hup = u.eof and u.broken,
+            };
+        },
+    }
+}
+
+/// The name `u` is bound to (none: `len` 0).
+pub fn localName(u: *Unix) Name {
+    const held = lock.acquire();
+    defer lock.release(held);
+    return u.name;
+}
+
+/// The name of `u`'s peer; null if it has none.
+pub fn peerName(u: *Unix) ?Name {
+    const held = lock.acquire();
+    defer lock.release(held);
+    if (u.kind == .stream and u.state != .connected) return null;
+    const p = u.peer orelse return if (u.kind == .stream and u.state == .connected) Name{} else null;
+    return p.name;
+}
+
+/// Who is at the other end (`SO_PEERCRED`); null if not connected.
+pub fn peerCred(u: *Unix) ?Cred {
+    const held = lock.acquire();
+    defer lock.release(held);
+    if (u.kind == .stream and u.state != .connected) return null;
+    if (u.kind == .dgram and u.peer == null) return null;
+    return u.peer_cred;
+}
+
+pub fn isListening(u: *Unix) bool {
+    const held = lock.acquire();
+    defer lock.release(held);
+    return u.state == .listening;
+}
