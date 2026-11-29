@@ -6,9 +6,11 @@ Two things, both on the loopback interface:
 - An echo server on a port of its own choosing: the kernel connects to
   it through QEMU's user networking (10.0.2.2 is the host) and gets back
   every byte it sends.
-- A caller: it connects to the port QEMU forwards into the guest, again
-  and again until the kernel listens there, sends a line and expects
-  the kernel's answer.
+- A caller: it connects to the port QEMU forwards into the guest, sends
+  a line and expects the kernel's answer. It starts when the echo server
+  has had its first connection, which the kernel makes with its listener
+  already there: before that, each try would be a frame for a kernel
+  that is running other tests (ones that time things).
 
 Usage: peer.py <ports-file> <log-file>
 
@@ -50,6 +52,8 @@ def main() -> None:
         f.write(f"{server.getsockname()[1]} {forwarded}\n")
     os.replace(ports_path + ".tmp", ports_path)
 
+    echoed = threading.Event()
+
     def echo(conn: socket.socket) -> None:
         total = 0
         try:
@@ -64,9 +68,10 @@ def main() -> None:
             log(f"echo: failed after {total} bytes: {e}")
         finally:
             conn.close()
+            echoed.set()
 
     def caller() -> None:
-        failures = 0
+        echoed.wait()
         while True:
             try:
                 with socket.create_connection(("127.0.0.1", forwarded), timeout=5) as c:
@@ -86,8 +91,7 @@ def main() -> None:
                     return
             except OSError:
                 pass
-            # Nobody listens in the guest yet (or it has not booted).
-            failures += 1
+            # Nobody listens in the guest (any more: the test is over).
             time.sleep(0.2)
 
     threading.Thread(target=caller, daemon=True).start()

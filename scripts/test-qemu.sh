@@ -171,6 +171,8 @@ type_session() {
 }
 
 # The QEMU of `boot`, with its variables.
+# (The network is IPv4 only: MyOS has no IPv6 yet, and QEMU's would send
+# router advertisements nobody asked for into tests that time things.)
 run_qemu() {
     timeout --foreground "${timeout_s}s" qemu-system-x86_64 \
         -machine q35 "${accel[@]}" -cpu "$cpu" -smp "$cpus" -m 256M \
@@ -179,7 +181,7 @@ run_qemu() {
         -no-reboot \
         -drive file="$disk",if=none,id=nvm,format=raw \
         -device nvme,serial=myos-test,drive=nvm \
-        -netdev "user,id=net0$forward" -device virtio-net-pci,netdev=net0 \
+        -netdev "user,id=net0,ipv6=off$forward" -device virtio-net-pci,netdev=net0 \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -fw_cfg name=opt/myos/scenario,string="$told" \
         "${peer_args[@]}" "${extra[@]}" \
