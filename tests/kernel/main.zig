@@ -372,6 +372,18 @@ fn networkGrant() TestError!void {
     try expectFootprint(memory); // the grants went with their processes
 }
 
+/// Unix-domain sockets: pairs, a listener at a path and at an abstract
+/// name, datagrams, `epoll`; nothing left behind (their buffers, the
+/// names in `/tmp`).
+fn unixSockets() TestError!void {
+    _ = helpers.runProgram("/test/unix"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/unix") orelse return error.Failed;
+    if (code != 0) report("/test/unix failed check", code);
+    try check(code == 0);
+    try expectFootprint(memory);
+}
+
 /// The address from a DHCP server.
 fn networkDhcp() TestError!void {
     try expectChecks("network DHCP", helpers.networkDhcp());
@@ -2461,6 +2473,7 @@ fn runCases() noreturn {
         .{ .name = "TCP with the host: 300 KiB out and back, a refusal, a connection from the host answered", .func = networkTcp },
         .{ .name = "sockets: listen, accept, connect, data, poll and epoll, refusals, over loopback and to the host (ring 3)", .func = socketsProgram },
         .{ .name = "the network as a grant: only what was allowed, for a process and its children; never widened (ring 3)", .func = networkGrant },
+        .{ .name = "Unix-domain sockets: pairs, paths and abstract names, datagrams, credentials, epoll (ring 3)", .func = unixSockets },
         .{ .name = "a web server in Go (net/http) answers the host through a forwarded port", .func = goHttpServer },
         .{ .name = "an ASP.NET Core API on Kestrel answers the host through a forwarded port", .func = aspNetServer },
         .{ .name = "flock waiters are woken by their own file's locks only", .func = flockWakesOwnWaiters },
