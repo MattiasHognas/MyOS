@@ -198,10 +198,10 @@ or with Ctrl+A X on the serial line.
 | `src/kernel/fs/` | Filesystems (`tarfs` for the initrd) |
 | `src/kernel/debug/` | Assertions, small-buffer panic formatting, backtraces, ELF symbol lookup, log formatting |
 | `src/assets/` | Console font (fetched, not committed) |
-| `app/` | User programs (`sh`, `hello`) and their runtime `lib.zig`; linked by `app/linker.ld`, each at its own address set in `build.zig` |
+| `app/` | The system's programs, in Zig with the standard library: `bin/<name>.zig` (the shell, `init`, the commands), `util.zig` (system calls and helpers they share), `sh_words.zig` (the shell's parsing, tested on the host) |
 | `tests/host/` | Host unit tests |
 | `tests/kernel/` | In-kernel test suite, its kernel-side helpers, the crash scenarios and the QEMU fw_cfg reader |
-| `tests/user/` | Ring 3 test programs, packaged as `/test/<name>` in the test initrd |
+| `tests/user/` | Ring 3 test programs, packaged as `/test/<name>` in the test initrd; their small runtime `lib.zig` (system calls, no standard library) and `linker.ld` |
 | `tests/support/` | QEMU exit device helper for the test kernel |
 | `tests/models/` | Models of the blocking protocols, checked in every order of their steps (see [testing](testing.md#model-checks)) |
 | `tools/` | Tools that are not part of the OS. `tools/modelcheck/` is the model checker; `tools/syscall-survey/` measures which system calls a Linux program needs (`docs/linux-programs.md`); `tools/add-glibc/` adds the C library to a release image; `tools/bench/` compares speed with Linux |
@@ -229,7 +229,7 @@ for some reason is a shell script).
    `scripts/build.sh` puts every `bin-*` at `/usr/bin/<name>`.
 
 A test program (`/test/<name>`, in the test image only) is
-`tests/user/<name>.zig` with MyOS's own small runtime (`app/lib.zig`): see
+`tests/user/<name>.zig` with MyOS's own small runtime (`tests/user/lib.zig`): see
 `tests/user/hello.zig`, and add its name to the test programs' list in
 `build.zig`.
 
@@ -276,7 +276,7 @@ for gets a private number.
    return `err(.FAULT)` when they fail with `error.Fault` (with SMAP on, a
    direct access is a kernel page fault). Return a specific error for every
    failure.
-2. Add a wrapper to `app/lib.zig`.
+2. Add a wrapper to `tests/user/lib.zig`.
 3. Describe it in `docs/syscalls.md`, including what differs from Linux.
 4. Test it from ring 3: each error in `tests/user/syscalls.zig`, its pointer
    arguments in `tests/user/user_pointers.zig`, and add its number to

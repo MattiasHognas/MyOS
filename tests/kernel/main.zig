@@ -1623,18 +1623,6 @@ fn writableFiles() TestError!void {
     try expectFootprint(memory);
 }
 
-/// The heap of MyOS's own programs: the standard library's containers on
-/// the user library's allocator, which sits on `mmap`.
-fn programHeap() TestError!void {
-    _ = helpers.runProgram("/test/alloc"); // warm up: the heap may grow
-    const memory = helpers.footprint();
-    const code = helpers.runProgram("/test/alloc") orelse return error.Failed;
-    if (code != 0) report("/test/alloc failed check", code);
-    try check(code == 0);
-    try check(helpers.runPair("/test/alloc"));
-    try expectFootprint(memory);
-}
-
 /// A multi-threaded C program built for Linux against musl runs: eight
 /// pthreads with a mutex, a condition variable, a barrier, thread-local
 /// storage, a timed wait and joins. It checks its own numbers and says
@@ -2413,7 +2401,6 @@ fn runCases() noreturn {
         .{ .name = "signals: handlers, masks, faults, alternate stack, EINTR and SA_RESTART (ring 3)", .func = signals, .fxsave = true },
         .{ .name = "the terminal: line editing, Ctrl+D, raw keys, settings, Ctrl+C ends the foreground (ring 3)", .func = terminal },
         .{ .name = "a writable filesystem at /tmp: files, directories, rename, a program run from it (ring 3)", .func = writableFiles },
-        .{ .name = "the program heap: standard containers on the user library's allocator (ring 3)", .func = programHeap },
         .{ .name = "a .NET Native AOT program built for Linux runs (runtime, managed threads, GC)", .func = dotnetHello, .fxsave = true },
         .{ .name = "on every CPU at once: removed kernel mappings leave every TLB", .func = tlbShootdown },
         .{ .name = "on every CPU at once: allocators, locks, wait queues with timeouts, kernel stacks", .func = kernelStress },

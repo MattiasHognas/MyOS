@@ -19,7 +19,6 @@ test {
     std.testing.refAllDecls(@import("sh_words_test.zig"));
     std.testing.refAllDecls(@import("vm_regions_test.zig"));
     std.testing.refAllDecls(@import("tar_test.zig"));
-    std.testing.refAllDecls(@import("alloc_test.zig"));
     std.testing.refAllDecls(@import("ramfs_test.zig"));
     std.testing.refAllDecls(@import("tty_test.zig"));
     std.testing.refAllDecls(@import("signal_frame_test.zig"));

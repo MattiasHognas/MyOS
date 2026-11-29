@@ -137,7 +137,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(bench_exe);
     // User-mode test programs, packaged into the test initrd as /test/<name>.
     const user_lib = b.createModule(.{
-        .root_source_file = b.path("app/lib.zig"),
+        .root_source_file = b.path("tests/user/lib.zig"),
         .target = user_target,
         .optimize = optimize,
     });
@@ -148,7 +148,7 @@ pub fn build(b: *std.Build) void {
         "preempt",    "gs_base",     "fpu",        "fpu_clean",      "fuzz",
         "bad_return", "single_step", "recurse",    "open_count",     "run_many",
         "getchar",    "zero_pages",  "linux_abi",  "vm",             "threads",
-        "pipes",      "files",       "alloc",      "tmp",            "terminal",
+        "pipes",      "files",       "tmp",        "terminal",
         "signals",    "epoll",       "fsgsbase",   "fork",           "exec",
         "clock",      "jobs",        "errors",     "sigqueue",       "flock",
         "hugepages",  "rseq",        "memfd",      "fifo",           "inotify",
@@ -341,7 +341,6 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "sh_words", "app/sh_words.zig" },
         .{ "vm_regions", "src/kernel/vm_regions.zig" },
         .{ "tar", "src/kernel/fs/tar.zig" },
-        .{ "alloc", "app/alloc.zig" },
         .{ "ramfs", "src/kernel/fs/ramfs.zig" },
         .{ "tty_core", "src/kernel/tty_core.zig" },
         .{ "signal_frame", "src/kernel/signal_frame.zig" },
@@ -484,10 +483,10 @@ fn userProgram(
         .use_lld = true,
     });
     exe.entry = .{ .symbol_name = "_start" };
-    // app/linker.ld places the program at USER_BASE, defined here.
+    // tests/user/linker.ld places the program at USER_BASE, defined here.
     const script = b.addWriteFiles().add(
         b.fmt("{s}.ld", .{name}),
-        b.fmt("USER_BASE = 0x{x};\n{s}", .{ base, @embedFile("app/linker.ld") }),
+        b.fmt("USER_BASE = 0x{x};\n{s}", .{ base, @embedFile("tests/user/linker.ld") }),
     );
     exe.setLinkerScript(script);
     return exe;

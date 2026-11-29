@@ -11,7 +11,7 @@ where it differs from Linux; for everything else the Linux manual pages
 
 The numbers, error values and flags live in one file,
 [`src/abi/linux.zig`](../src/abi/linux.zig), which both the kernel and the
-user runtime (`app/lib.zig`, as the module `abi`) import.
+user runtime (`tests/user/lib.zig`, as the module `abi`) import.
 
 ## Calling convention
 

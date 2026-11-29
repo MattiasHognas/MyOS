@@ -2,7 +2,7 @@
 //!
 //! MyOS's native syscall ABI is Linux's x86-64 ABI, so everything here has
 //! Linux's values, except the private syscalls at `PRIVATE_BASE`. The kernel
-//! and the user-space runtime (`app/lib.zig`, as the module `abi`) both
+//! and the user-space runtime (`tests/user/lib.zig`, as the module `abi`) both
 //! import this file, so the two cannot drift apart. It has no dependencies
 //! and is tested on the host. `docs/syscalls.md` describes the calls.
 

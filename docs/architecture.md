@@ -76,7 +76,7 @@ programs: `init`, the shell and the commands are built with Zig's standard
 library for `x86_64-linux` (`app/bin/`, sharing `app/util.zig` and
 `app/sh_words.zig`). Everything in the system is Zig. Only the test
 programs (`tests/user/`, `/test/*` in the test image) use MyOS's own small
-runtime (`app/lib.zig`), which calls the kernel without a standard library.
+runtime (`tests/user/lib.zig`), which calls the kernel without a standard library.
 
 ## Address-space layout
 

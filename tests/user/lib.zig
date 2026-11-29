@@ -1,5 +1,7 @@
-//! Minimal user-space runtime for MyOS programs: syscall wrappers, `print`
-//! and a panic handler.
+//! The test programs' runtime (`tests/user/*.zig`, `/test/*` in the test
+//! image): system call wrappers, `print` and a panic handler, with no
+//! standard library between a test and the kernel. The system's own
+//! programs (`app/`) do not use it: they are ordinary Linux programs.
 //!
 //! The syscall ABI is Linux's for x86-64 (`docs/syscalls.md`); the numbers
 //! and error values come from the same file the kernel uses (`abi`, which is
@@ -91,26 +93,6 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) u64 {
 pub fn brk(addr: u64) u64 {
     return syscall(Sys.brk, addr, 0, 0);
 }
-
-/// Pages from the kernel, for the allocator.
-const MappedPages = struct {
-    pub fn map(len: usize) ?[*]u8 {
-        const addr = mmap(0, len, abi.PROT.READ | abi.PROT.WRITE, 0);
-        return if (isError(addr)) null else @ptrFromInt(addr);
-    }
-
-    pub fn unmap(ptr: [*]u8, len: usize) void {
-        _ = munmap(@intFromPtr(ptr), len);
-    }
-};
-
-var heap_state: @import("alloc.zig").Allocator(MappedPages) = .{};
-
-/// The program's heap: a `std.mem.Allocator` on top of `mmap`
-/// (`alloc.zig`), for the standard library's containers and for
-/// `allocator.alloc`/`create`/`free`. For one thread; a program with
-/// threads puts a lock around its use.
-pub const allocator: std.mem.Allocator = heap_state.allocator();
 
 /// Give the CPU to another ready thread.
 pub fn yield() void {
