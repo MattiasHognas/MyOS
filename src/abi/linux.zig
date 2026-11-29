@@ -283,6 +283,10 @@ pub const Sys = struct {
     /// `clone3(args, size) -> thread ID`: `clone` with its arguments in a
     /// structure.
     pub const clone3 = 435;
+    /// MyOS's own, above every Linux number (Linux will not come near
+    /// it): `myos_view(paths, count)` narrows the caller's view of the
+    /// filesystem to `count` absolute paths (`view.zig`).
+    pub const myos_view = 1024;
     /// `faccessat(dirfd, path, mode)` and `faccessat2(..., flags)`.
     pub const faccessat = 269;
     pub const faccessat2 = 439;

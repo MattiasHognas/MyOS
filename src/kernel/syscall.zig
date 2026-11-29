@@ -45,6 +45,7 @@ const uaccess = @import("uaccess.zig");
 const user_memory = @import("user_memory.zig");
 const user_range = @import("user_range.zig");
 const vfs = @import("vfs.zig");
+const kview = @import("view.zig");
 
 /// Size of the kernel bounce buffer used to move data to and from user space.
 const CHUNK = 256;
@@ -119,19 +120,98 @@ const Path = struct {
                 break :with_dir vfs.normalize(out, of.path, raw);
             };
             const plain = result catch |e| break :blk vfsError(e);
+            // Within the process's view, everywhere on the way (`view.zig`);
+            // relative to an open directory, anywhere beneath it as well.
+            var reach: Reach = .{
+                .view = @atomicLoad(?*kview.View, &p.view, .acquire),
+                .beneath = if (raw[0] != '/' and dirfd != CWD) dirPathOf(dirfd) else null,
+            };
+            defer reach.deinit();
+            if (!reach.allows(plain)) break :blk err(.NOENT);
             // What the program gave is no longer needed: its buffer is
             // space to work in.
             const followed_buf = storage[2 * abi.PATH_MAX ..][0 .. abi.PATH_MAX - 1];
-            const text = vfs.followLinks(followed_buf, raw_buf, plain, follow_last or directory_wanted) catch |e| break :blk switch (e) {
+            const text = vfs.followLinksChecked(followed_buf, raw_buf, plain, follow_last or directory_wanted, reach.check()) catch |e| break :blk switch (e) {
                 error.Loop => err(.LOOP),
                 else => |other| vfsError(other),
             };
+            if (!reach.allows(text)) break :blk err(.NOENT);
             return .{ .path = .{ .storage = storage, .text = text, .directory_wanted = directory_wanted } };
         };
         heap.allocator.free(storage);
         return .{ .fail = fail };
     }
 };
+
+/// `myos_view(paths, count)` (MyOS's own): narrow the caller's view of the
+/// filesystem (`view.zig`) to the `count` absolute paths in the array at
+/// `paths`, and what is under them. Its threads and the children it makes
+/// from then on see that much; it can never see more again. `EPERM` for a
+/// path it does not see all of now; `EINVAL` for none, more than 64, or
+/// one that is not absolute; `EFAULT`, `ENOMEM`, `ENAMETOOLONG`.
+fn sysView(paths_ptr: u64, count: u64) u64 {
+    const p = thread.current().process orelse return err(.NOSYS);
+    if (count == 0 or count > 64) return err(.INVAL);
+    const storage = heap.allocator.alloc(u8, count * abi.PATH_MAX + abi.PATH_MAX) catch return err(.NOMEM);
+    defer heap.allocator.free(storage);
+    var list: [64][]const u8 = undefined;
+    const raw = storage[count * abi.PATH_MAX ..];
+    for (0..count) |i| {
+        const ptr = fromUser(u64, paths_ptr + i * 8) orelse return err(.FAULT);
+        const len = uaccess.copyStringFromUser(raw, ptr) catch |e| return switch (e) {
+            error.Fault => err(.FAULT),
+            error.TooLong => err(.NAMETOOLONG),
+        };
+        if (len == 0 or raw[0] != '/') return err(.INVAL);
+        list[i] = vfs.normalize(storage[i * abi.PATH_MAX ..][0 .. abi.PATH_MAX - 1], "/", raw[0..len]) catch |e| return vfsError(e);
+    }
+    proc.setView(p, list[0..count]) catch |e| return switch (e) {
+        error.Wider => err(.PERM),
+        error.OutOfMemory => err(.NOMEM),
+    };
+    return 0;
+}
+
+/// What a path may name: what the process's view shows, and with
+/// `beneath` (a directory it has open, which is a capability, as in
+/// Capsicum) what is under that directory too. With no view, everything.
+const Reach = struct {
+    view: ?*kview.View,
+    beneath: ?*OpenFile,
+
+    fn deinit(self: *Reach) void {
+        if (self.beneath) |of| putFile(of);
+    }
+
+    fn allows(self: *const Reach, path: []const u8) bool {
+        if (kview.sees(self.view, path)) return true;
+        const of = self.beneath orelse return false;
+        return kview.within(path, of.path);
+    }
+
+    /// For the walk: also the directories on the way to `beneath`.
+    fn check(self: *const Reach) ?vfs.Allowed {
+        if (self.view == null) return null;
+        return .{ .ctx = self, .allows = struct {
+            fn f(ctx: *const anyopaque, path: []const u8) bool {
+                const r: *const Reach = @ptrCast(@alignCast(ctx));
+                if (r.allows(path)) return true;
+                const of = r.beneath orelse return false;
+                return kview.within(of.path, path);
+            }
+        }.f };
+    }
+};
+
+/// The open directory `dirfd`, held, for `Reach`; null if it is not one.
+fn dirPathOf(dirfd: u64) ?*OpenFile {
+    const of = getFile(dirfd) orelse return null;
+    if (of.kind != .directory) {
+        putFile(of);
+        return null;
+    }
+    return of;
+}
 
 /// The Linux error number for what the filesystem layer said.
 fn vfsError(e: vfs.Error) u64 {
@@ -1892,9 +1972,18 @@ fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
     var done: u64 = 0;
     var name_buf: [vfs.NAME_MAX]u8 = undefined;
     var record: [abi.DIRENT_HEADER + vfs.NAME_MAX + 8]u8 align(8) = undefined;
+    // In a view: what it hides is not listed (`view.zig`).
+    const v: ?*kview.View = if (thread.current().process) |p| @atomicLoad(?*kview.View, &p.view, .acquire) else null;
+    const child_buf: []u8 = if (v != null) (heap.allocator.alloc(u8, abi.PATH_MAX + vfs.NAME_MAX + 1) catch return err(.NOMEM)) else &.{};
+    defer heap.allocator.free(child_buf);
     while (true) {
         const before = position;
         const entry = nextEntry(of.path, &position, &name_buf) orelse break;
+        if (v != null and !std.mem.eql(u8, entry.name, ".") and !std.mem.eql(u8, entry.name, "..")) {
+            const dir = if (of.path.len == 1) "" else of.path;
+            const child = std.fmt.bufPrint(child_buf, "{s}/{s}", .{ dir, entry.name }) catch continue;
+            if (!kview.sees(v, child)) continue;
+        }
         const size = std.mem.alignForward(usize, abi.DIRENT_HEADER + entry.name.len + 1, 8);
         if (size > len - done) {
             position = before; // it comes with the next call
@@ -3901,6 +3990,7 @@ fn dispatchCall(f: *arch.Frame) void {
         Sys.execve => sysExecve(f, CWD, f.rdi, f.rsi, f.rdx),
         Sys.execveat => if (f.r8 != 0) err(.INVAL) else sysExecve(f, f.rdi, f.rsi, f.rdx, f.r10),
         Sys.getppid => if (thread.current().process) |me| proc.parentPid(me) else err(.NOSYS),
+        Sys.myos_view => sysView(f.rdi, f.rsi),
         Sys.clone3 => sysClone3(f),
         Sys.sched_setaffinity => sysSchedSetAffinity(f.rdi, f.rsi, f.rdx),
         Sys.sched_getscheduler => sysSchedPolicy(.get_policy, f),

@@ -2590,7 +2590,12 @@ pub fn mutexChecks() u32 {
     mx.unlock();
     // Before anyone else has run, the first waiter already owns it.
     if (mx.owner == null or mx.owner.?.id != queued[0]) return 11;
-    if (mx.tryLock()) return 12; // it is not free in between
+    // It is not free in between: free only once every waiter has had it
+    // (on another CPU the three can be through by now).
+    if (mx.tryLock()) {
+        if (@atomicLoad(usize, &mx_order_len, .acquire) != queued.len) return 12;
+        mx.unlock();
+    }
     waitForDone(&mx_done, 3, &mx_finished);
     if (!std.mem.eql(usize, &mx_order, &queued)) return 13; // longest wait first
     if (mx.owner != null) return 14;

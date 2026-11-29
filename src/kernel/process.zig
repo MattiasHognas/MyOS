@@ -94,6 +94,7 @@ const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
 const thread = @import("thread.zig");
 const open_file = @import("open_file.zig");
 const vfs = @import("vfs.zig");
+const kview = @import("view.zig");
 const random = @import("random.zig");
 const startup_stack = @import("startup_stack.zig");
 const user_memory = @import("user_memory.zig");
@@ -319,6 +320,9 @@ pub const Process = struct {
     /// own threads only (a signalfd reports its reader's signals), so the
     /// process outlives them.
     signal_source: @import("readiness.zig").Source = .{},
+    /// What of the filesystem it can name (`view.zig`); null: everything.
+    /// A child has its parent's; it only narrows (`setView`).
+    view: ?*kview.View = null,
     /// Its regions of memory, `brk` heap and the lock for them and its
     /// page tables (`user_memory.zig`).
     mem: user_memory.UserMemory = .{},
@@ -1621,6 +1625,10 @@ noinline fn initChild(child: *Process, parent: *Process, root: u64, name: []cons
         .limits = parent.limits,
         .other_limits = parent.other_limits,
         .umask = .init(parent.umask.load(.monotonic)),
+        .view = blk: {
+            if (parent.view) |v| kview.retain(v);
+            break :blk parent.view;
+        },
         .pages = pages,
         .parent = parent,
         .parent_pid = .init(parent.pid),
@@ -1792,6 +1800,7 @@ pub fn release(p: *Process) void {
     }
     // Nobody else has a reference, so nobody else can reach it.
     signal.dropProcessQueue(p);
+    if (p.view) |v| kview.release(v);
     if (p.signal_actions != &none_set) heap.allocator.destroy(p.signal_actions);
     heap.allocator.free(p.cmdline);
     heap.allocator.free(p.name);
@@ -1876,8 +1885,35 @@ pub fn lookupFollowing(path: []const u8) !vfs.Node {
     const storage = try heap.allocator.alloc(u8, 3 * abi.PATH_MAX);
     defer heap.allocator.free(storage);
     const plain = vfs.normalize(storage[0..abi.PATH_MAX], "/", path) catch return error.FileNotFound;
-    const followed = vfs.followLinks(storage[abi.PATH_MAX..][0..abi.PATH_MAX], storage[2 * abi.PATH_MAX ..], plain, true) catch return error.FileNotFound;
+    // Within the calling process's view: a program, its script's
+    // interpreter, its dynamic loader.
+    const v: ?*kview.View = if (thread.current().process) |p| @atomicLoad(?*kview.View, &p.view, .acquire) else null;
+    const followed = vfs.followLinksChecked(storage[abi.PATH_MAX..][0..abi.PATH_MAX], storage[2 * abi.PATH_MAX ..], plain, true, viewCheck(v)) catch return error.FileNotFound;
+    if (!kview.sees(v, followed)) return error.FileNotFound;
     return vfs.lookup(followed) orelse error.FileNotFound;
+}
+
+/// What `vfs.followLinksChecked` asks of the view `v` (null: nothing).
+pub fn viewCheck(v: ?*const kview.View) ?vfs.Allowed {
+    const view = v orelse return null;
+    return .{ .ctx = view, .allows = struct {
+        fn f(ctx: *const anyopaque, path: []const u8) bool {
+            return kview.sees(@ptrCast(@alignCast(ctx)), path);
+        }
+    }.f };
+}
+
+/// Narrow `p`'s view to `paths` (normalized, absolute): `error.Wider` if
+/// that would show anything it does not see now.
+pub fn setView(p: *Process, paths: []const []const u8) kview.Error!void {
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    const old = p.view;
+    const new = try kview.narrow(old, paths);
+    // The old one stays, kept by the new (`view.zig`): a thread looking
+    // at it now is safe; the process's own reference is the new one's.
+    @atomicStore(?*kview.View, &p.view, new, .release);
+    if (old) |o| kview.release(o);
 }
 
 /// Load the executable at `path` from the VFS and start it as a new process.

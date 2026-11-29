@@ -1008,6 +1008,17 @@ fn restartableSequences() TestError!void {
     try expectFootprint(memory);
 }
 
+/// Views from ring 3, two copies at once; nothing left behind.
+fn views() TestError!void {
+    _ = helpers.runProgram("/test/view"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/view") orelse return error.Failed;
+    if (code != 0) report("/test/view failed check", code);
+    try check(code == 0);
+    try check(helpers.runPair("/test/view"));
+    try expectFootprint(memory);
+}
+
 /// Advisory file locks from ring 3, two copies at once; none left behind.
 fn fileLocks() TestError!void {
     _ = helpers.runProgram("/test/flock"); // warm up: the heap may grow
@@ -2207,6 +2218,7 @@ fn runCases() noreturn {
         .{ .name = "every system call's documented errors (ring 3)", .func = documentedErrors },
         .{ .name = "real-time signals, rt_sigtimedwait, signalfd (ring 3)", .func = queuedSignals },
         .{ .name = "flock: shared, exclusive, waiting, given up on close (ring 3)", .func = fileLocks },
+        .{ .name = "views: what is outside not there, no way out by .. or links, only narrowed, inherited (ring 3)", .func = views },
         .{ .name = "rseq and getcpu: the CPU in the area, a critical section aborted, kept by fork (ring 3)", .func = restartableSequences },
         .{ .name = "memfd_create and shared mappings: two views of one file, the JIT's W^X, fork, seals (ring 3)", .func = memoryFiles },
         .{ .name = "FIFOs: mknod in /tmp, each end waiting for the other, ENXIO, EINTR (ring 3)", .func = namedPipes },

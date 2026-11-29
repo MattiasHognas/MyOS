@@ -226,6 +226,7 @@ Linux calls, with Linux's numbers:
 | 435 | `clone3(args, size)` | `clone` with its arguments in a structure, under the same rules (threads, and processes with `exit_signal`). Fields past the first version of the structure must be zero. |
 | 439 | `faccessat2(dirfd, path, mode, flags)` | As `access`; `AT_EACCESS`, `AT_SYMLINK_NOFOLLOW`, `AT_EMPTY_PATH` accepted, `EINVAL` for other flags. |
 | 441 | `epoll_pwait2(epfd, events, max, timeout_ts, sigmask, size)` | `epoll_pwait` with the timeout as a `timespec`. |
+| 1024 | `myos_view(paths, count)` | MyOS's own, above every Linux number. Narrows the caller's view of the filesystem (`view.zig`) to the `count` absolute paths at `paths` (at most 64) and what is under them; the directories on the way stay, to walk through and list (showing only what leads into the view). Every path the process gives is checked after `..`, at each symbolic link and at its end, so neither leads out; a directory it has open is a capability (paths beneath it open relative to it). A child inherits the view, `execve` keeps it; it can only narrow (`EPERM` for anything it does not see now). `EINVAL` for none, more than 64, or a relative path; `EFAULT`, `ENOMEM`. |
 
 There are no calls of MyOS's own any more: the two there were
 (`myos_getchar` and `myos_run`, at `0x4D5900` and `0x4D5901`) gave way to

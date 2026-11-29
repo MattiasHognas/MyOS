@@ -495,6 +495,20 @@ pub const MAX_LINKS = 40;
 /// `error.Loop` after `MAX_LINKS` links, `error.NameTooLong` if the result
 /// does not fit.
 pub fn followLinks(out: []u8, scratch: []u8, path: []const u8, follow_last: bool) (Error || error{Loop})![]const u8 {
+    return followLinksChecked(out, scratch, path, follow_last, null);
+}
+
+/// What a path walk may go through: `allows(ctx, path)` for each part's
+/// path as it is reached, and the path it comes to (a process's view,
+/// `view.zig`); `error.NotFound` for one it may not.
+pub const Allowed = struct {
+    ctx: *const anyopaque,
+    allows: *const fn (ctx: *const anyopaque, path: []const u8) bool,
+};
+
+/// `followLinks`, asking `allowed` (if given) about every part of the path
+/// before it looks at it, the parts a link leads to included.
+pub fn followLinksChecked(out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allowed: ?Allowed) (Error || error{Loop})![]const u8 {
     if (out.len < path.len) return error.NameTooLong;
     @memcpy(out[0..path.len], path);
     var len = path.len;
@@ -507,6 +521,7 @@ pub fn followLinks(out: []u8, scratch: []u8, path: []const u8, follow_last: bool
             // The next part ends at the next slash or at the end.
             end = (std.mem.indexOfScalarPos(u8, out[0..len], end, '/') orelse len);
             const last = end == len;
+            if (allowed) |a| if (!a.allows(a.ctx, out[0..end])) return error.NotFound;
             if (last and !follow_last) break;
             // The target, read into the start of `scratch`.
             const target_len = readLink(out[0..end], scratch) orelse {
