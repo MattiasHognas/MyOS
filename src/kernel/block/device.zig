@@ -1,0 +1,180 @@
+//! The block-device interface: a disk, a partition of one, or anything
+//! else that is read and written in whole blocks.
+//!
+//! A driver fills in an `Ops` table and describes its device (block size,
+//! capacity); everything above it (partitions, the page cache of 11.4,
+//! filesystems) goes through `Device.read`, `write` and `flush`, which
+//! check the request before the driver sees it. So a driver can trust that
+//! the blocks asked for exist and that the buffer is exactly their size,
+//! and its own failures come back as `error.Io`.
+//!
+//! There is no cache here (`docs/design-beyond-linux.md`, decision 3): the
+//! page cache is the cache for block devices too, and until it exists
+//! every call goes to the driver.
+//!
+//! No kernel dependencies, so it is tested on the host
+//! (`tests/host/block_test.zig`); the registry of devices is
+//! `registry.zig`.
+
+const std = @import("std");
+
+pub const Error = error{
+    /// Blocks outside the device, a block count of zero, or a request
+    /// whose size does not fit in the address space.
+    OutOfRange,
+    /// The buffer is not exactly the size of the blocks asked for.
+    BadBuffer,
+    /// The device failed the request.
+    Io,
+    /// A write to a device that cannot be written.
+    ReadOnly,
+    /// The device is gone, or was never there.
+    NoDevice,
+};
+
+/// What a driver does. `ctx` is the driver's own state for the device
+/// (`Device.ctx`). The calls are made only with requests that `Device`
+/// has checked.
+pub const Ops = struct {
+    /// `count` blocks starting at block `lba` into `buf` (`count * block_size` bytes).
+    read: *const fn (ctx: *anyopaque, lba: u64, count: u32, buf: []u8) Error!void,
+    /// Null for a device that cannot be written.
+    write: ?*const fn (ctx: *anyopaque, lba: u64, count: u32, data: []const u8) Error!void = null,
+    /// Everything written is on the medium when this returns. Null: nothing to flush.
+    flush: ?*const fn (ctx: *anyopaque) Error!void = null,
+};
+
+/// The smallest block size a device may have (a disk sector).
+pub const MIN_BLOCK_SIZE: u32 = 512;
+
+pub const Device = struct {
+    name: []const u8,
+    /// Bytes in a block: a power of two, `MIN_BLOCK_SIZE` at least.
+    block_size: u32,
+    /// Capacity, in blocks.
+    blocks: u64,
+    ctx: *anyopaque,
+    ops: *const Ops,
+
+    /// True if the geometry is one this layer accepts: a block size that is
+    /// a power of two of at least 512 bytes. A device is checked once, when
+    /// it is registered.
+    pub fn valid(d: *const Device) bool {
+        return d.block_size >= MIN_BLOCK_SIZE and std.math.isPowerOfTwo(d.block_size);
+    }
+
+    /// Capacity in bytes, or null if it does not fit in 64 bits.
+    pub fn bytes(d: *const Device) ?u64 {
+        return std.math.mul(u64, d.blocks, d.block_size) catch null;
+    }
+
+    /// Check a request for `count` blocks at `lba` with a buffer of `len`
+    /// bytes: the blocks are on the device (computed without overflow),
+    /// there is at least one, and the buffer is exactly their size.
+    pub fn check(d: *const Device, lba: u64, count: u32, len: usize) Error!void {
+        if (count == 0) return error.OutOfRange;
+        const end = std.math.add(u64, lba, count) catch return error.OutOfRange;
+        if (end > d.blocks) return error.OutOfRange;
+        const size = std.math.mul(u64, count, d.block_size) catch return error.OutOfRange;
+        if (size > std.math.maxInt(usize)) return error.OutOfRange;
+        if (len != size) return error.BadBuffer;
+    }
+
+    /// Read `count` blocks starting at block `lba` into `buf`, which must be
+    /// exactly `count * block_size` bytes.
+    pub fn read(d: *const Device, lba: u64, count: u32, buf: []u8) Error!void {
+        try d.check(lba, count, buf.len);
+        return d.ops.read(d.ctx, lba, count, buf);
+    }
+
+    /// Write `data` (exactly `count * block_size` bytes) to `count` blocks
+    /// starting at block `lba`. It may sit in the device's own cache until
+    /// `flush`. `error.ReadOnly` if the device cannot be written.
+    pub fn write(d: *const Device, lba: u64, count: u32, data: []const u8) Error!void {
+        const op = d.ops.write orelse return error.ReadOnly;
+        try d.check(lba, count, data.len);
+        return op(d.ctx, lba, count, data);
+    }
+
+    /// Return when everything written so far is on the medium. A device
+    /// without a cache of its own has nothing to do.
+    pub fn flush(d: *const Device) Error!void {
+        const op = d.ops.flush orelse return;
+        return op(d.ctx);
+    }
+};
+
+/// The most blocks asked of the driver at once by the byte-range helpers.
+const MAX_RUN: u64 = std.math.maxInt(u32);
+
+/// Check a byte range and return the block it starts in and the block it
+/// ends in (inclusive). `len` must not be zero.
+fn byteRange(d: *const Device, offset: u64, len: usize, scratch_len: usize) Error!struct { first: u64, last: u64 } {
+    if (scratch_len != d.block_size) return error.BadBuffer;
+    const end = std.math.add(u64, offset, len) catch return error.OutOfRange;
+    const last = (end - 1) / d.block_size;
+    if (last >= d.blocks) return error.OutOfRange;
+    return .{ .first = offset / d.block_size, .last = last };
+}
+
+/// Read the bytes `offset .. offset + buf.len` of the device into `buf`.
+/// The whole blocks in the middle go straight into `buf`; a block that is
+/// only partly wanted (at either end) is read into `scratch`, which must be
+/// exactly one block. Reading nothing does nothing.
+pub fn readBytes(d: *const Device, offset: u64, buf: []u8, scratch: []u8) Error!void {
+    if (buf.len == 0) return;
+    const r = try byteRange(d, offset, buf.len, scratch.len);
+    const bs: u64 = d.block_size;
+    var lba = r.first;
+    var done: usize = 0;
+    while (lba <= r.last) {
+        const at: usize = @intCast(if (lba == r.first) offset % bs else 0); // where in the block the range starts
+        const left = buf.len - done;
+        if (at == 0 and left >= bs) {
+            // Whole blocks, as many as the rest of the range covers.
+            const run = @min(left / bs, MAX_RUN, r.last - lba + 1);
+            const n: usize = @intCast(run * bs);
+            try d.read(lba, @intCast(run), buf[done..][0..n]);
+            done += n;
+            lba += run;
+        } else {
+            try d.read(lba, 1, scratch);
+            const n = @min(left, d.block_size - at);
+            @memcpy(buf[done..][0..n], scratch[at..][0..n]);
+            done += n;
+            lba += 1;
+        }
+    }
+}
+
+/// Write `data` to the bytes `offset .. offset + data.len` of the device.
+/// A block that is only partly written (at either end) is read into
+/// `scratch` (exactly one block), changed and written back; the whole
+/// blocks in the middle are written straight from `data`. Writing nothing
+/// does nothing.
+pub fn writeBytes(d: *const Device, offset: u64, data: []const u8, scratch: []u8) Error!void {
+    if (data.len == 0) return;
+    if (d.ops.write == null) return error.ReadOnly;
+    const r = try byteRange(d, offset, data.len, scratch.len);
+    const bs: u64 = d.block_size;
+    var lba = r.first;
+    var done: usize = 0;
+    while (lba <= r.last) {
+        const at: usize = @intCast(if (lba == r.first) offset % bs else 0);
+        const left = data.len - done;
+        if (at == 0 and left >= bs) {
+            const run = @min(left / bs, MAX_RUN, r.last - lba + 1);
+            const n: usize = @intCast(run * bs);
+            try d.write(lba, @intCast(run), data[done..][0..n]);
+            done += n;
+            lba += run;
+        } else {
+            try d.read(lba, 1, scratch);
+            const n = @min(left, d.block_size - at);
+            @memcpy(scratch[at..][0..n], data[done..][0..n]);
+            try d.write(lba, 1, scratch);
+            done += n;
+            lba += 1;
+        }
+    }
+}

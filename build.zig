@@ -252,6 +252,33 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(net_peer);
 
+    // Writes a GPT onto a disk image (`tools/mkgpt`), with the kernel's
+    // own GPT code. It makes the QEMU tests' NVMe disk, below.
+    const mkgpt = b.addExecutable(.{
+        .name = "mkgpt",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/mkgpt/main.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    mkgpt.root_module.addImport("block", b.createModule(.{
+        .root_source_file = b.path("src/kernel/block/core.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    }));
+    b.installArtifact(mkgpt);
+
+    // The QEMU tests' NVMe disk (scripts/test-qemu.sh copies it for each
+    // boot): 8 MiB, sparse, with two partitions whose first and last
+    // blocks are marked, which tests/kernel/main.zig reads back through
+    // the block layer.
+    const make_disk = b.addRunArtifact(mkgpt);
+    make_disk.addArgs(&.{ "--size", "8M", "--mark" });
+    const test_disk = make_disk.addOutputFileArg("nvme-test.img");
+    make_disk.addArgs(&.{ "one:2048:6143", "two:6144:14335" });
+    b.getInstallStep().dependOn(&b.addInstallFile(test_disk, "disk/nvme-test.img").step);
+
     // scripts/test-qemu.sh packages already installed binaries; it never calls zig build.
     const run_qemu = b.addSystemCommand(&.{ "bash", "scripts/test-qemu.sh" });
     const check_qemu_tools = b.addSystemCommand(&.{ "bash", "scripts/check-tools.sh", "zig", "limine", "qemu", "xorriso" });
@@ -349,6 +376,8 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "cpuinfo", "src/kernel/cpuinfo.zig" },
         .{ "net_packet", "src/kernel/net/packet.zig" },
         .{ "netgrant", "src/kernel/netgrant.zig" },
+        .{ "block", "src/kernel/block/core.zig" },
+        .{ "mkgpt", "tools/mkgpt/image.zig" },
     }) |m| {
         tests.root_module.addImport(m[0], b.createModule(.{
             .root_source_file = b.path(m[1]),
@@ -359,6 +388,8 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     // Modules that use the ABI definitions import the same module the tests do.
     const imports = tests.root_module.import_table;
     imports.get("startup_stack").?.addImport("abi", imports.get("abi").?);
+    // And `tools/mkgpt` the same block layer, so its devices are the tests'.
+    imports.get("mkgpt").?.addImport("block", imports.get("block").?);
     return tests;
 }
 

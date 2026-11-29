@@ -46,6 +46,9 @@ pub const Rank = enum(u8) {
     /// An epoll instance's ready list, which a watched object's change
     /// puts a watch on holding the object's `readiness` lock.
     epoll_ready,
+    /// The table of block devices (`block/registry.zig`): held only to
+    /// add a device or look one up, taking nothing inside.
+    block_registry,
     /// The timer queue and the tick count.
     timer,
     /// The ready queue and every thread's scheduling state.
@@ -73,7 +76,7 @@ pub const Stack = extern struct {
     len: u32 = 0,
 
     /// More than the deepest nesting the lock order allows for.
-    pub const capacity = 20;
+    pub const capacity = 24;
 
     pub const PushError = error{
         /// The lock's rank is not higher than that of the innermost lock held.

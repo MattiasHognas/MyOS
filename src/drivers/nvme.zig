@@ -3,7 +3,9 @@
 //! Sets up one admin queue pair and one I/O queue pair, identifies namespace 1
 //! and reads sectors from it. Commands are submitted one at a time and
 //! completed by polling (no interrupts). All transfers go through a single
-//! page-sized DMA bounce buffer.
+//! page-sized DMA bounce buffer, so the I/O queue and the buffer are used
+//! by one reader at a time (`io_lock`). The block layer sees the disk
+//! through `nvme_block.zig`.
 
 const std = @import("std");
 
@@ -11,6 +13,7 @@ const vmm = @import("../arch/x86_64/vmm.zig");
 const pmm = @import("../kernel/pmm.zig");
 const hpet = @import("hpet.zig");
 const pci = @import("pci.zig");
+const Mutex = @import("../kernel/sync/mutex.zig").Mutex;
 
 const log = std.log.scoped(.nvme);
 
@@ -71,6 +74,10 @@ var stride: usize = 4;
 var admin: Queue = undefined;
 var io: Queue = undefined;
 var bounce: u64 = 0; // one DMA page for all transfers
+/// Held while a read uses the I/O queue and the bounce buffer: a mutex,
+/// since a command is polled for, which can take far longer than a
+/// spinlock may be held.
+var io_lock: Mutex = .{};
 
 /// Logical block size of namespace 1, in bytes. Valid after `init`.
 pub var sector_size: u32 = 512;
@@ -181,24 +188,31 @@ pub fn init(dev: pci.Device) !void {
     sector_count = std.mem.readInt(u64, id[0..8], .little);
     const fmt = id[26] & 0xF; // FLBAS: which LBA format is in use
     const lbaf = std.mem.readInt(u32, id[128 + @as(usize, fmt) * 4 ..][0..4], .little);
-    sector_size = @as(u32, 1) << @intCast((lbaf >> 16) & 0xFF);
+    // LBADS, the sector size as a power of two, is the controller's word:
+    // checked, since a sector must fit in the bounce page.
+    const lbads = (lbaf >> 16) & 0xFF;
+    if (lbads < 9 or lbads > 12 or sector_count == 0) return error.UnsupportedNamespace;
+    sector_size = @as(u32, 1) << @intCast(lbads);
 
     // I/O queue pair 1: completion queue first, then the submission queue that uses it.
     io = makeQueue(1);
     try submit(&admin, .{ .cdw0 = 0x05, .nsid = 0, .prp1 = io.cq_phys, .cdw10 = ((QSIZE - 1) << 16) | 1, .cdw11 = 1 });
     try submit(&admin, .{ .cdw0 = 0x01, .nsid = 0, .prp1 = io.sq_phys, .cdw10 = ((QSIZE - 1) << 16) | 1, .cdw11 = (1 << 16) | 1 });
 
-    log.info("{d} sectors of {d} bytes ({d} MiB)", .{ sector_count, sector_size, sector_count * sector_size / (1024 * 1024) });
+    log.info("{d} sectors of {d} bytes ({d} MiB)", .{ sector_count, sector_size, (std.math.mul(u64, sector_count, sector_size) catch std.math.maxInt(u64)) >> 20 });
 }
 
 /// Read `count` sectors starting at `lba` from namespace 1 into `buf`.
 ///
 /// At most one page (4 KiB) can be read per call. Returns `error.BadRequest`
 /// if `count` is 0, the transfer is larger than a page or `buf` is too small,
-/// or any error from the command itself.
+/// or any error from the command itself. Sleeps while another thread reads.
 pub fn read(lba: u64, count: u32, buf: []u8) !void {
+    if (count == 0 or count > pmm.PAGE_SIZE / sector_size) return error.BadRequest;
     const bytes = count * sector_size;
-    if (count == 0 or bytes > pmm.PAGE_SIZE or buf.len < bytes) return error.BadRequest;
+    if (buf.len < bytes) return error.BadRequest;
+    io_lock.lock();
+    defer io_lock.unlock();
     try submit(&io, .{
         .cdw0 = 0x02, // read
         .nsid = 1,
