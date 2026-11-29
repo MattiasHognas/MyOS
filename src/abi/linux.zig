@@ -165,6 +165,9 @@ pub const Sys = struct {
     pub const recvfrom = 45;
     /// `shutdown(fd, how)`.
     pub const shutdown = 48;
+    /// `socketpair(domain, type, protocol, fds)`: two connected sockets
+    /// of the Unix domain.
+    pub const socketpair = 53;
     /// `bind(fd, addr, len)` and `listen(fd, backlog)`.
     pub const bind = 49;
     pub const listen = 50;
@@ -1167,6 +1170,8 @@ pub const SO = struct {
     pub const BROADCAST = 6;
     pub const KEEPALIVE = 9;
     pub const LINGER = 13;
+    pub const PASSCRED = 16;
+    pub const PEERCRED = 17;
     pub const REUSEPORT = 15;
     pub const ACCEPTCONN = 30;
     pub const PROTOCOL = 38;
@@ -1216,4 +1221,15 @@ pub const NetRule = extern struct {
     _pad: [3]u8 = .{ 0, 0, 0 },
     port_min: u16,
     port_max: u16,
+};
+
+/// Who is at the other end of a Unix-domain socket (`SO_PEERCRED`,
+/// `struct ucred`).
+pub const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
+
+/// A Unix-domain socket address (`struct sockaddr_un`): a path ending in
+/// a NUL, or an abstract name (the first byte of `path` is 0).
+pub const SockaddrUn = extern struct {
+    family: u16 = AF.UNIX,
+    path: [108]u8 = @splat(0),
 };

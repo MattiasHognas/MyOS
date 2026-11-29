@@ -523,6 +523,7 @@ Every syscall added here takes Linux's number, signature and struct layout (`sta
 - [x] Build a few small C utilities with a stock Linux musl toolchain and run them (this replaces the libc port of the former milestone 7). `wc` and `head` (`app/c/`), statically linked against musl by the build, in `/usr/bin` and in pipelines with the Zig programs.
   - Since 2026-11-29 `wc` and `head` are Zig like the rest (`app/bin/`): the system's own programs are Zig only. C programs built for Linux are still run as test fixtures (`tests/fixtures/src/hello.c`, `threads.c`, and from the shell `/fixtures/musl-hello-static`).
 - [x] Test commands, paths, redirection and pipelines with scripted shell sessions in QEMU (input via serial, output checked in the log). Scenario `shell` (`scripts/test-qemu.sh`, `tests/shell/session.txt`): `init` and the shell as a user boots them, a session typed over the serial line and its output checked.
+- [ ] The shell puts `$?` (and variables) into a whole line before it runs any of it: `false; echo $?` says the status from before the line. Expand each command's words when it is about to run, as `sh` does. (Found 2026-11-30.)
 
 ### 6.4 Process control and time
 - [x] Decide how programs are started, and replace the private `run` syscall: either `clone(CLONE_VM|CLONE_VFORK)` plus `execve` (what musl's `posix_spawn` uses; no `fork` or copy-on-write needed), or one private spawn syscall kept outside Linux's numbers. Decided: both, as on Linux. `fork` copies the address space (eagerly for now; copy-on-write is in 13), `vfork` and `CLONE_VM` get a copy too, and `execve` replaces the program. `myos_run` is gone; `app/lib.zig`'s `run` is `fork`, `execve` and `wait4`, with a close-on-exec pipe for the error, as `posix_spawn` does it.
@@ -794,11 +795,16 @@ Decided 2026-11-27 (`design-beyond-linux.md`, decision 3): the disk is a copy-on
 Off the critical path (programs can ship in the initrd). It does not depend on milestone 10 and can be taken any time after milestone 6.
 
 ### 11.1 Block-device layer
-- [ ] Define a generic block-device interface for read/write/capacity/block size.
-- [ ] Add device registration and consistent I/O error reporting.
-- [ ] Validate LBA ranges, buffer sizes, and alignment.
-- [ ] No block cache of its own: the page cache of 11.4 is the cache for block devices too (decision 3), so it is built before anything writes through a cache (FAT32 in 11.8 relies on it for flush ordering). The block layer has write and flush, and is uncached until then.
-- [ ] Test the block layer on the host against a fake in-memory device: bounds, sizes, alignment, error propagation, and cache hits, eviction and flush.
+- [x] Define a generic block-device interface for read/write/capacity/block size.
+  - Done 2026-11-29: `src/kernel/block/device.zig`: a `Device` (name, block size, capacity in blocks) over a driver's `Ops` (read, write or none for a read-only device, flush or none), with `readBytes`/`writeBytes` for byte ranges through one block of scratch; a device in memory (`memory.zig`).
+- [x] Add device registration and consistent I/O error reporting.
+  - Done 2026-11-29: `registry.zig`, a table of 32 devices by name (`table.zig`) behind the `block_registry` spinlock, added and never removed, held only to add or find one. One error set for every device (`OutOfRange`, `BadBuffer`, `Io`, `ReadOnly`, `NoDevice`): a driver's failure comes back as it is. The NVMe disk is registered as `nvme0n1` at boot (`drivers/nvme_block.zig`, read-only until 11.2), and `disks.addDisk` registers its GPT partitions and lists them in the log.
+- [x] Validate LBA ranges, buffer sizes, and alignment.
+  - Done 2026-11-29: `Device.check`, before the driver sees a request: at least one block, all on the device (no overflow), a buffer exactly the blocks' size; a block size that is a power of two of at least 512, checked at registration. The NVMe driver now also refuses a namespace whose sector size is not 512 to 4096 bytes.
+- [x] No block cache of its own: the page cache of 11.4 is the cache for block devices too (decision 3), so it is built before anything writes through a cache (FAT32 in 11.8 relies on it for flush ordering). The block layer has write and flush, and is uncached until then.
+  - Done 2026-11-29: every call goes to the driver; `flush` is in the interface (a partition's flushes its disk).
+- [x] Test the block layer on the host against a fake in-memory device: bounds, sizes, alignment, error propagation, and flush (there is no cache to test: decision 3).
+  - Done 2026-11-29: `tests/host/block_test.zig` (a fake that records what the driver was asked and fails on demand; the byte-range helpers; partitions, also ones claiming more than they have; the table's names and limits), and a kernel test of a partitioned disk in memory, registered, written through its partitions, with the kernel's memory compared before and after.
 - [ ] Stress-test I/O from every CPU at once (several programs reading and writing files on the disk, and later sockets), as 3.4 stress-tests memory and processes.
 
 ### 11.2 NVMe
@@ -812,10 +818,14 @@ Off the critical path (programs can ship in the initrd). It does not depend on m
 - [ ] Test repeated and boundary-crossing reads/writes using disposable images, including write-then-read-back and persistence across a reboot (storage write tests, moved from 1.2).
 
 ### 11.3 Partition discovery
-- [ ] Parse GPT headers and partition entries.
-- [ ] Verify GPT checksums and bounds.
-- [ ] Expose partitions as block devices.
-- [ ] Test corrupted and empty partition tables.
+- [x] Parse GPT headers and partition entries.
+  - Done 2026-11-29: `src/kernel/block/gpt.zig`: the protective MBR (required, as Linux does by default), the primary header, then the backup in the last block if the primary or its array fails; when the primary is used the backup it names is checked too, and a damaged or different backup is logged. Names from UTF-16 to UTF-8; at most 128 partitions, an entry array of at most 1 MiB, read a block at a time through one block of scratch.
+- [x] Verify GPT checksums and bounds.
+  - Done 2026-11-29: signature, revision, header size, header CRC32, entry-array CRC32, entry size (a power of two, 128 to 4096), every block a header names on the disk and outside the usable range, partitions inside the usable range and the disk, none overlapping; checked arithmetic throughout.
+- [x] Expose partitions as block devices.
+  - Done 2026-11-29: `partition.zig`: a window of its disk that checks a request against its own length, adds its offset and passes it to the disk, which checks it again. Registered as Linux names them (`nvme0n1p1`); the QEMU tests find the test disk's two partitions through NVMe.
+- [x] Test corrupted and empty partition tables.
+  - Done 2026-11-29: `tests/host/gpt_test.zig`: each field damaged in one copy and in both, a damaged backup, blank and foreign disks, a disk too small or truncated, an empty table, 512- and 4096-byte blocks, entry sizes, more than 128 partitions, and 20 000 rounds of random damage with a fixed seed that never yield a partition off the disk.
 
 ### 11.4 Page cache and the promises
 - [ ] One page cache, keyed by file and page, shared by `read`, `write` and `mmap` (`MAP_SHARED` dirty pages found through the page tables); the block cache of 11.1 is this cache for block devices. Write-back by a thread, on a timer and above a dirty threshold no larger than Linux's.
@@ -853,7 +863,9 @@ Off the critical path (programs can ship in the initrd). It does not depend on m
 - [ ] Test filesystem integrity from both MyOS and Linux after writes.
 
 ### 11.9 Reproducible disk fixtures
-- [ ] Generate disposable GPT/FAT32 disk images with scripts.
+- [x] Generate disposable GPT disk images.
+  - Done 2026-11-29: `tools/mkgpt` writes a GPT (protective MBR, both headers and arrays) with the kernel's own code, onto an image it makes sparse with `--size` or an existing one, for 512- or 4096-byte blocks, with marked partitions on request; the same command line makes the same bytes. `zig build` makes the QEMU tests' NVMe disk with it (`zig-out/disk/nvme-test.img`); a host test reads its output back with the kernel's parser, and `sfdisk --verify` accepts it.
+- [ ] Generate disposable FAT32 disk images.
 - [ ] Populate fixtures using Linux `mkfs.fat`/`mcopy` tools.
 - [ ] Check MyOS writes by remounting/inspecting the image from Linux.
 - [ ] Run read/write regressions in CI, never against real user disks.
@@ -941,7 +953,8 @@ Decided 2026-11-27 (`design-beyond-linux.md`, decisions 1 and 2): completion ins
 - [ ] `/fixtures/dotnet-hello-static` sometimes never finishes in CI's four-CPU boot under emulation (the test watchdog, 90 s): seen three times on 2026-11-29, once in a Debug job and then in the Debug and the ReleaseSafe job of one run; never in ReleaseFast, never on the development machine (300 runs in a loop there, also with QEMU held to two host CPUs). Each time the runtime was stopping its threads for a collection: one thread parked in the suspension handler, one taking the suspension signal (35) again and again, the suspender in a short sleep. Not explained.
   - Ruled out as stated: "the signal's way back is slower than the suspender waits". With 400 microseconds added to every `sigreturn` the program still ran every time.
   - What the next one will say (since 2026-11-29, in the report of a hang or panic, `process.dumpForPanic`): for each thread, the system call it is in and how many it has made, how many signals it has handled, where its program was at the last one, and how many times in a row that was the same place. A thread signalled again and again at one address is getting nowhere; one whose address moves is being asked too often.
-- [ ] Take the heap allocation out of `sigreturn` and of signal delivery (a buffer for the saved extended state, allocated and freed for every signal), and measure a signal's round trip against Linux (`tools/bench`).
+- [x] Take the heap allocation out of `sigreturn` and of signal delivery (a buffer for the saved extended state, allocated and freed for every signal), and measure a signal's round trip against Linux (`tools/bench`).
+  - Done 2026-11-30: the FP image goes straight between the thread's save area and the frame on the program's stack, with Linux's marks of an XSAVE image written apart; no copy on the heap either way. While a thread fills its save area itself and has not loaded it (`Thread.fpu_filling`), a switch neither saves the registers over it nor loads it. `tools/bench` has `signal_roundtrip` (a signal to the calling thread, its handler, `rt_sigreturn`): 779 ns before, 508 ns after, Linux 489 ns (4 CPUs under KVM). Tests: `/test/signals` changes, unmarks, drops and breaks the FP image in the frame, and makes 3000 round trips beside a process that uses the same registers; the kernel test runs it once more with a switch forced each time a thread has filled its area and not loaded it, which fails without the rule.
 - [x] Seen once (2026-11-29, four CPUs under emulation, host busy), not reproduced in ten more boots: the "GS base" case found the CPU's kernel stack top (`percpu.kernel_rsp`) not to be the running thread's. The check now prints both, the TSS's and the idle thread's when it fails; find which switch leaves it behind.
   - Done 2026-11-29: no switch leaves it behind. Seen a second time, the report said the stack top was 0 on the boot CPU, in the task state segment too: it was set by a switch only, and the boot thread had not yet had to wait for anything on that CPU (the other CPUs had run what it started before it looked). Nothing runs in ring 3 before a switch, so no entry ever used it. `thread.adoptBootStack` now tells the boot CPU of the boot thread's stack, as `adoptCpu` does on the others. The first case of the kernel tests checks it before anything makes the thread wait; it fails without the change.
 - [x] TCP: keep segments that arrive out of order (a reassembly queue with a limit) and tell the sender with SACK; now they are dropped and sent again.
@@ -969,9 +982,12 @@ Decided 2026-11-27 (`design-beyond-linux.md`, decisions 1 and 2): completion ins
   - Done 2026-11-29: a datagram is up to 65507 bytes (`EMSGSIZE` above it, as on Linux); longer than a frame it goes to the card in fragments of 1480 bytes (`packet.Fragments`, `writeFragment`; the UDP checksum is made over the data where it is), and fragments that come are put back together (12.2). Over loopback a datagram goes whole, as on Linux (its loopback takes 64 KiB): a longer one in a buffer from the heap, at most 256 KiB of them waiting at once. A socket's queue is 128 KiB (Linux's about 208 KiB), the system call's buffer is on the heap. Tested in the kernel (20000 and 65507 bytes over loopback; 20000 to the host's UDP echo and back, which QEMU's user networking puts together and cuts up again) and from ring 3 in `/test/sockets` (2000 and 65507 over loopback, 65508 refused; 20000 with the host). TCP still sends with don't-fragment.
 - [ ] UDP: `IP_PKTINFO`, multicast and `SO_BROADCAST` that is checked; `connect(AF_UNSPEC)` to give a datagram socket's peer up.
 - [ ] The calls a program sets the machine's address with (netlink's `RTM_NEWADDR` and `RTM_NEWROUTE`, or `ioctl(SIOCSIFADDR)`), on top of `stack.setAddress`/`clearAddress`, allowed only with a right for it.
-- [ ] Sockets, what is left of the calls: `sendmsg`/`recvmsg`, `socketpair`, `SO_RCVTIMEO`/`SO_SNDTIMEO`, `SO_LINGER` that does something, the keepalive times (`TCP_KEEPIDLE` and the others are taken and not used), `listen`'s backlog (a fixed 16 now), `FIONREAD`.
+- [ ] Sockets, what is left of the calls: `sendmsg`/`recvmsg`, `SO_RCVTIMEO`/`SO_SNDTIMEO`, `SO_LINGER` that does something, the keepalive times (`TCP_KEEPIDLE` and the others are taken and not used), `listen`'s backlog (a fixed 16 now), `FIONREAD`.
 - [ ] A socket used by two threads at the very same moment for `connect` or `listen` is not kept apart (the second may fail oddly); and `accept` holds a table slot from the SYN on, so a flood of SYNs fills the table (SYN cookies, above).
-- [ ] Unix domain sockets (`AF_UNIX`, stream and datagram): the .NET runtime opens one for its diagnostics (9.3) and many programs talk to local services through them. No network needed.
+- [x] Unix domain sockets (`AF_UNIX`, stream and datagram): the .NET runtime opens one for its diagnostics (9.3) and many programs talk to local services through them. No network needed.
+  - Done 2026-11-29 (`src/kernel/unix.zig`, the calls in `syscall.zig`, `socket.zig`): `socket(AF_UNIX, SOCK_STREAM | SOCK_DGRAM)` and `socketpair`; `bind` to a path (an entry of its own kind in the filesystem: `stat` says socket, `open` says `ENXIO`, `unlink` removes the name) or to an abstract name (first byte NUL, gone with its socket); `listen` (a queue of 16), `accept`/`accept4`, `connect` (waiting for room in the queue, or `EAGAIN`), `send`/`recv`/`read`/`write` with `MSG_PEEK`, `MSG_DONTWAIT`, `MSG_NOSIGNAL`, `shutdown`, `getsockname`/`getpeername`, `SO_PEERCRED`, `SO_TYPE`/`SO_DOMAIN`/`SO_ACCEPTCONN`; datagrams kept apart with their senders' names (16 KiB each at the most, 64 KiB waiting), to a name or to a peer; `poll`/`epoll` with `EPOLLRDHUP`. A stream's buffer is 64 KiB each way. No network grant is asked for: a path is reached through the process's view of the filesystem, which is the grant. `fchmod` on a socket is taken and not kept. Test: `/test/unix` (`tests/user/unix.zig`), with the kernel's memory compared before and after.
+- [ ] Unix domain sockets, what is left: descriptors and credentials passed along (`SCM_RIGHTS`, `SCM_CREDENTIALS` and `SO_PASSCRED`; they need `sendmsg`/`recvmsg`), `SOCK_SEQPACKET`, the queue `listen` asks for (16 now), abstract names kept apart for processes that must not see each other (now one space of names for all), what a directory listing says a socket's name is (`d_type`: checked for `stat` only).
+- [ ] Check that the .NET runtime's diagnostics socket (`$TMPDIR/dotnet-diagnostic-<pid>-...-socket`) is bound and answers now that there are Unix domain sockets (`dotnet-counters` or a hand-written client), or what it still lacks.
 - [x] The network as a grant: binding, connecting and listening only with a network right the launcher gave, filtered by port and address; `EACCES` otherwise.
   - Done 2026-11-29 (`netgrant.zig`, `myos_net`, number 1026): a process has a grant of up to 16 rules (connect or bind; an address and a prefix length; a range of ports), none meaning the whole network; inherited, kept by `execve`, only narrowed (`EPERM`); checked in `bind`, `listen`, `connect` and `sendto` with an address. A socket made before is a capability and stays. The rules are host-tested (a narrowed grant never allows what the wider did not, 200 000 random probes); `/test/netgrant` checks a child, its child and the parent from ring 3.
 - [ ] The grant is set by the process itself for now: applied by the launcher at `execve`, from a profile, with 10.0. A socket handed to another process (`SCM_RIGHTS`) is to carry what may be done with it, as descriptors' rights do.
@@ -984,10 +1000,15 @@ Decided 2026-11-27 (`design-beyond-linux.md`, decisions 1 and 2): completion ins
   - After two changes (`http-after-loopback-inline.csv`): a loopback segment is taken in when the call that sent it lets go of the stack's lock (a few rounds; the rest goes to TCP's thread), and a change wakes only who waits for that connection, listener or datagram socket. One connection: Go 16 800 against 14 300 (1.17 times), ASP.NET Core 12 100 against 12 000 (the same). With two and four connections MyOS's numbers are lower than Linux's (0.54 to 0.88), which says more about the busy host than about MyOS: to be measured again on an idle one.
 - [ ] The stack's one lock is still waited for 4.5 million times in that run (3.4 s in all): the per-CPU tables below, and a lock per connection.
 - [ ] Measure connections made and closed per second too (`accept`, the handshake, TIME-WAIT): not done, the benchmark keeps its connections open.
-- [ ] The test image is 173 MB with the .NET fixtures, in a machine of 256 MB: 90 MiB free at boot. Keep the big fixtures out of the image that the memory tests run in, or give the test machine more memory, before another large fixture comes.
+- [x] The test image is 173 MB with the .NET fixtures, in a machine of 256 MB: 90 MiB free at boot. Keep the big fixtures out of the image that the memory tests run in, or give the test machine more memory, before another large fixture comes.
+  - Done 2026-11-30: the test machine has 384 MiB (`scripts/test-qemu.sh`). With 256 the ASP.NET Core case brought free memory down to 9 or 10 MiB, and a Debug job in CI ran out; with 384 about 140 MiB stay free. The case prints the memory free before it and at the least (`pmm.least_free`), and a process ended for want of memory is reported with its pages, its limit and the machine's free pages.
 - [ ] The ASP.NET Core case is run once and its memory is not compared (the other server cases run twice and compare): do so once the .NET runtime's start is faster under emulation or the watchdog is per case.
-- [ ] Implement `ping` and a small TCP client.
-- [ ] Implement a minimal HTTP client or server.
+- [x] A small TCP client.
+  - Done 2026-11-30: `nc address port` and `nc -l port` (`app/bin/nc.zig`): bytes both ways between standard input and output and a TCP connection, made or waited for; the sending side shut when standard input ends.
+- [x] Implement a minimal HTTP client or server.
+  - Done 2026-11-30: `curl [-i] [-f] http://address[:port][/path]` (`app/bin/curl.zig`): a page fetched with HTTP/1.0 and written to standard output, with the real one's exit statuses for what it does. What the two read as text (`app/net_text.zig`) is tested on the host; the shell scenario runs `nc` against `nc` and `curl` against an answer served by `nc`, over the loopback address.
+- [ ] Implement `ping` (ICMP echo from a program: Linux's unprivileged `socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)`).
+- [ ] `nc` and `curl` take IPv4 addresses only: names once they can be looked up (the resolver task above); `curl` with HTTP/1.1 (chunks, a connection kept), redirects followed, other methods and a body to send; `nc -u` for UDP.
 - [x] Add network integration tests with a host-side peer.
   - `tools/net-peer`, started by `scripts/test-qemu.sh` for every suite boot: an echo server and a caller; used by the kernel's own TCP test and by `/test/sockets`.
 

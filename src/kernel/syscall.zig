@@ -9,6 +9,7 @@
 const std = @import("std");
 const kinotify = @import("inotify.zig");
 const ksocket = @import("socket.zig");
+const kunix = @import("unix.zig");
 const knetgrant = @import("netgrant.zig");
 const knet = @import("net/stack.zig");
 const reclock = @import("reclock.zig");
@@ -603,7 +604,7 @@ fn sysUnlink(dirfd: u64, path_ptr: u64, flags: u64) u64 {
         .directory => if (!directory) return err(.ISDIR),
         .symlink => if (directory) return err(.NOTDIR), // the link goes, not what it points to
         // A FIFO's name goes; its pipe stays with whoever has it open.
-        .fifo => if (directory or given.directory_wanted) return err(.NOTDIR),
+        .fifo, .socket => if (directory or given.directory_wanted) return err(.NOTDIR),
         // What this kernel itself puts into /proc and /dev stays.
         else => return err(.PERM),
     }
@@ -632,7 +633,7 @@ fn sysRename(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: 
     const is_dir = switch (named(old.text)) {
         .none => return missing(old.text),
         .directory => true,
-        .file, .symlink, .fifo => false,
+        .file, .symlink, .fifo, .socket => false,
         else => return err(.PERM),
     };
     vfs.rename(old.text, new.text) catch |e| return vfsError(e);
@@ -666,6 +667,11 @@ fn sysFchmod(fd: u64, mode: u64) u64 {
             kinotify.notify(of.path, kinotify.IN.ATTRIB, 0, true);
             return 0;
         },
+        // A socket: taken and not kept. (The .NET runtime sets the bits of
+        // its diagnostics socket before binding it. On Linux they become
+        // the bits of the name `bind` makes; here every name is the
+        // owner's alone already, as there is one user.)
+        .socket => return 0,
         else => return err(.ROFS),
     }
 }
@@ -1144,6 +1150,8 @@ noinline fn openNamed(given: *const Path, flags: u64, mode: u64) u64 {
             if (directory_wanted) return err(.NOTDIR);
             opened.kind = kind; // may be opened for writing: what is written is thrown away
         },
+        // A socket's name is not opened: it is connected to (Linux's error).
+        .socket => return err(.NXIO),
         .fifo => |id| {
             if (directory_wanted) return err(.NOTDIR);
             if (access == abi.O.RDWR) {
@@ -1444,7 +1452,14 @@ const Named = union(enum) {
     device: open_file.Kind,
     /// A FIFO (named pipe), by its number (`fifo.zig`).
     fifo: u64,
+    /// A Unix-domain socket's name (`unix.zig`), by its number. The
+    /// filesystem keeps it as it keeps a FIFO's, a name and a number;
+    /// the number's highest bit says which of the two it is.
+    socket: u64,
 };
+
+/// The bit that marks a socket's number among the FIFOs' (`Named.socket`).
+const SOCKET_ENTRY: u64 = 1 << 63;
 
 /// What `path` (absolute) names, without following a link at its end. The
 /// filesystem's files and directories, and the few entries of `/proc` a
@@ -1461,7 +1476,7 @@ fn named(path: []const u8) Named {
     if (std.mem.eql(u8, path, "/dev/null")) return .{ .device = .null_device };
     if (std.mem.eql(u8, path, "/dev/urandom") or std.mem.eql(u8, path, "/dev/random")) return .{ .device = .random_device };
     if (std.mem.eql(u8, std.mem.trimEnd(u8, path, "/"), "/dev")) return .directory;
-    if (vfs.fifoAt(path)) |id| return .{ .fifo = id };
+    if (vfs.fifoAt(path)) |id| return if (id & SOCKET_ENTRY != 0) .{ .socket = id } else .{ .fifo = id };
     if (vfs.lookup(path)) |node| {
         vfs.release(&node); // only asked whether it is there
         return .file;
@@ -1531,7 +1546,7 @@ fn fileAt(path: []const u8) ?vfs.Node {
     return switch (named(path)) {
         .file => vfs.lookup(path), // null if it was removed just now
         .exe_link => vfs.lookup(thread.current().process.?.name),
-        .none, .directory, .generated, .device, .symlink, .fifo => null,
+        .none, .directory, .generated, .device, .symlink, .fifo, .socket => null,
     };
 }
 
@@ -1786,7 +1801,7 @@ fn sysLink(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u6
     switch (named(old.text)) {
         .none => return missing(old.text),
         .file => {},
-        .directory, .fifo, .symlink => return err(.PERM),
+        .directory, .fifo, .socket, .symlink => return err(.PERM),
         else => return err(.XDEV), // what the kernel itself provides
     }
     if (named(new.text) != .none) return err(.EXIST);
@@ -1898,9 +1913,10 @@ noinline fn statNamed(given: *const Path, flags: u64) StatResult {
         },
         .generated => generatedStat(),
         .device => deviceStat(),
-        .fifo => |id| blk: {
+        .fifo, .socket => |id| blk: {
             var fifo_st: abi.Stat = .{};
-            fifo_st.mode = abi.S.IFIFO | @as(u32, vfs.modeOf(path) orelse 0o644);
+            const kind: u32 = if (id & SOCKET_ENTRY != 0) abi.S.IFSOCK else abi.S.IFIFO;
+            fifo_st.mode = kind | @as(u32, vfs.modeOf(path) orelse 0o644);
             if (vfs.ownerOf(path)) |o| {
                 fifo_st.uid = o[0];
                 fifo_st.gid = o[1];
@@ -2016,7 +2032,7 @@ fn sysReadlink(dirfd: u64, path_ptr: u64, buf: u64, size: u64) u64 {
     defer if (heap_buf) |h| heap.allocator.free(h);
     const target = switch (named(path)) {
         .none => return missing(path),
-        .file, .directory, .generated, .device, .fifo => return err(.INVAL),
+        .file, .directory, .generated, .device, .fifo, .socket => return err(.INVAL),
         .symlink => blk: {
             const len = vfs.readLink(path, &target_buf) orelse return err(.NOENT);
             if (len <= target_buf.len) break :blk target_buf[0..len];
@@ -2706,7 +2722,7 @@ fn sourceOf(of: *OpenFile) ?*readiness.Source {
         .console => &tty.source,
         .eventfd => &of.eventfd.source,
         .inotify => kinotify.sourceOf(of.inotify),
-        .socket => &of.socket.source,
+        .socket => ksocket.sourceOf(of.socket),
         // A signalfd reports its reader's signals: the caller's process.
         .signalfd => if (thread.current().process) |p| &p.signal_source else null,
         else => null,
@@ -3119,8 +3135,14 @@ fn installSocket(sock: *ksocket.Socket, nonblock: bool, cloexec: bool) u64 {
 /// families (IPv6 and Unix sockets are to come), `EPROTONOSUPPORT` for
 /// other types and protocols, `EINVAL` for unknown flags.
 fn sysSocket(domain: u64, kind: u64, protocol: u64) u64 {
-    if (domain != abi.AF.INET) return err(.AFNOSUPPORT);
+    if (domain != abi.AF.INET and domain != abi.AF.UNIX) return err(.AFNOSUPPORT);
     if (kind & ~@as(u64, abi.SOCK.TYPE_MASK | abi.SOCK.NONBLOCK | abi.SOCK.CLOEXEC) != 0) return err(.INVAL);
+    if (domain == abi.AF.UNIX) {
+        if (protocol != 0) return err(.PROTONOSUPPORT);
+        const u = kunix.create(unixKind(kind) orelse return err(.PROTONOSUPPORT), unixCred()) catch return err(.NOMEM);
+        const sock = ksocket.wrapUnix(u) catch return err(.NOMEM);
+        return installSocket(sock, kind & abi.SOCK.NONBLOCK != 0, kind & abi.SOCK.CLOEXEC != 0);
+    }
     const sock = switch (kind & abi.SOCK.TYPE_MASK) {
         abi.SOCK.STREAM => blk: {
             if (protocol != 0 and protocol != abi.IPPROTO.TCP) return err(.PROTONOSUPPORT);
@@ -3157,12 +3179,198 @@ fn sockaddrToUser(name: ksocket.Name, ptr: u64, len_ptr: u64) bool {
     return toUser(len_ptr, @as(u32, @sizeOf(abi.SockaddrIn)));
 }
 
+// --- The Unix domain: its addresses are paths and names, not numbers.
+
+fn unixKind(kind: u64) ?kunix.Kind {
+    return switch (kind & abi.SOCK.TYPE_MASK) {
+        abi.SOCK.STREAM => .stream,
+        abi.SOCK.DGRAM => .dgram,
+        else => null,
+    };
+}
+
+/// Who the calling process is, for the peer of a socket it makes.
+fn unixCred() kunix.Cred {
+    const p = thread.current().process orelse return .{};
+    const cred = proc.credOf(p);
+    return .{ .pid = @intCast(p.pid), .uid = cred.uid[proc.Cred.EFFECTIVE], .gid = cred.gid[proc.Cred.EFFECTIVE] };
+}
+
+/// `struct sockaddr_un` at `addr`, `len` bytes of it: no name at all, an
+/// abstract name (its first byte is 0; every byte of it counts), or a
+/// path (up to its NUL). `EINVAL` for a length that is none, or a path
+/// that does not end within it; `EAFNOSUPPORT`; `EFAULT`.
+const UnixAddress = union(enum) { unnamed, abstract: kunix.Name, path: kunix.Name, err: u64 };
+
+fn unixAddress(addr: u64, len: u64) UnixAddress {
+    if (len < 2 or len > 2 + kunix.NAME_MAX) return .{ .err = err(.INVAL) };
+    var raw: [2 + kunix.NAME_MAX]u8 = undefined;
+    uaccess.copyFromUser(raw[0..@intCast(len)], addr) catch return .{ .err = err(.FAULT) };
+    if (std.mem.readInt(u16, raw[0..2], .little) != abi.AF.UNIX) return .{ .err = err(.AFNOSUPPORT) };
+    const name = raw[2..@intCast(len)];
+    if (name.len == 0) return .unnamed;
+    if (name[0] == 0) return .{ .abstract = kunix.Name.of(name) };
+    const end = std.mem.indexOfScalar(u8, name, 0) orelse return .{ .err = err(.INVAL) };
+    return .{ .path = kunix.Name.of(name[0..end]) };
+}
+
+/// `name` stored at `ptr` as a `sockaddr_un`, as far as the `*len_ptr`
+/// bytes there go, and its real length in `*len_ptr` (a path's with its
+/// NUL, as Linux counts it). Nothing if `ptr` is 0.
+fn unixNameToUser(name: kunix.Name, ptr: u64, len_ptr: u64) bool {
+    if (ptr == 0) return true;
+    const room = fromUser(u32, len_ptr) orelse return false;
+    var raw: [2 + kunix.NAME_MAX + 1]u8 = @splat(0);
+    std.mem.writeInt(u16, raw[0..2], abi.AF.UNIX, .little);
+    @memcpy(raw[2..][0..name.len], name.slice());
+    const real: usize = 2 + @as(usize, name.len) + @intFromBool(name.len != 0 and !name.abstract());
+    uaccess.copyToUser(ptr, raw[0..@min(room, real)]) catch return false;
+    return toUser(len_ptr, @as(u32, @intCast(real)));
+}
+
+/// `bind` of a Unix-domain socket. An abstract name is taken if nobody
+/// has it. A path gets an entry in its filesystem (where the process may
+/// make one: its view, a filesystem that can be written), owned and with
+/// the mode of anything the process makes; `EADDRINUSE` if there is
+/// anything of that name already.
+fn unixBind(u: *kunix.Unix, addr: u64, len: u64) u64 {
+    if (kunix.isBound(u)) return err(.INVAL);
+    switch (unixAddress(addr, len)) {
+        .err => |e| return e,
+        .unnamed => return err(.INVAL), // (Linux gives it a name of its own choosing: not yet)
+        .abstract => |name| {
+            kunix.bind(u, name, 0) catch |e| return switch (e) {
+                error.InUse => err(.ADDRINUSE),
+                error.AlreadyBound => err(.INVAL),
+            };
+            return 0;
+        },
+        .path => |name| {
+            var given = switch (Path.fromNoFollow(CWD, addr + 2)) {
+                .path => |p| p,
+                .fail => |e| return e,
+            };
+            defer given.deinit();
+            if (named(given.text) != .none) return err(.ADDRINUSE);
+            // The directory it is to be in has to be there, whatever kind
+            // of filesystem that would be.
+            const slash = std.mem.lastIndexOfScalar(u8, given.text, '/') orelse 0;
+            const parent = if (slash == 0) "/" else given.text[0..slash];
+            if (named(parent) != .directory) return err(.NOENT);
+            if (!vfs.isWritablePath(given.text)) return err(.ROFS);
+            const id = kunix.newId() | SOCKET_ENTRY;
+            vfs.makeFifo(given.text, id) catch |e| return vfsError(e);
+            if (thread.current().process) |p| vfs.setMode(given.text, createMode(p, 0o777)) catch {};
+            ownCreated(given.text);
+            kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
+            kunix.bind(u, name, id) catch {
+                vfs.unlink(given.text) catch {};
+                return err(.INVAL);
+            };
+            return 0;
+        },
+    }
+}
+
+/// Where a `connect` or a `sendto` of the Unix domain is to go: the
+/// socket bound to the abstract name, or to the path (looked up as any
+/// path is: `ENOENT` for none, `ECONNREFUSED` for what is no socket).
+fn unixTarget(addr: u64, len: u64) union(enum) { target: kunix.Target, err: u64 } {
+    switch (unixAddress(addr, len)) {
+        .err => |e| return .{ .err = e },
+        .unnamed => return .{ .err = err(.INVAL) },
+        .abstract => |name| return .{ .target = .{ .abstract = name } },
+        .path => {
+            var given = switch (Path.from(CWD, addr + 2)) {
+                .path => |p| p,
+                .fail => |e| return .{ .err = e },
+            };
+            defer given.deinit();
+            return switch (named(given.text)) {
+                .socket => |id| .{ .target = .{ .fs_id = id } },
+                .none => .{ .err = err(.NOENT) },
+                else => .{ .err = err(.CONNREFUSED) },
+            };
+        },
+    }
+}
+
+/// `sendto` with an address on a datagram socket of the Unix domain.
+fn unixSendTo(of: *OpenFile, u: *kunix.Unix, ptr: u64, count: u64, flags: u64, addr: u64, addr_len: u64) u64 {
+    if (count > kunix.DGRAM_MAX) return err(.MSGSIZE);
+    // No address: to its peer.
+    const target: ?kunix.Target = if (addr == 0) null else switch (unixTarget(addr, addr_len)) {
+        .target => |t| t,
+        .err => |e| return e,
+    };
+    const data = heap.allocator.alloc(u8, @intCast(@max(count, 1))) catch return err(.NOMEM);
+    defer heap.allocator.free(data);
+    uaccess.copyFromUser(data[0..@intCast(count)], ptr) catch return err(.FAULT);
+    const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
+    const n = kunix.sendTo(u, target, data[0..@intCast(count)], nonblock) catch |e| return err(ksocket.unixError(e));
+    return n;
+}
+
+/// `recvfrom` on a datagram socket of the Unix domain: the datagram, and
+/// the name of the socket that sent it.
+fn unixRecvFrom(of: *OpenFile, u: *kunix.Unix, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr: u64) u64 {
+    const len = @min(count, kunix.DGRAM_MAX);
+    if (!user_range.valid(ptr, len)) return err(.FAULT);
+    const data = heap.allocator.alloc(u8, @intCast(@max(len, 1))) catch return err(.NOMEM);
+    defer heap.allocator.free(data);
+    var from: kunix.Name = .{};
+    const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
+    const n = kunix.recvFrom(u, data[0..@intCast(len)], &from, nonblock, flags & abi.MSG.PEEK != 0) catch |e| return err(ksocket.unixError(e));
+    uaccess.copyToUser(ptr, data[0..n]) catch return err(.FAULT);
+    if (!unixNameToUser(from, addr, len_ptr)) return err(.FAULT);
+    return n;
+}
+
+/// `socketpair(domain, type, protocol, fds)`: two sockets of the Unix
+/// domain connected to each other, their descriptors stored at `fds`.
+/// `EOPNOTSUPP` for another domain, `EMFILE`, `EFAULT` (then neither
+/// stays open).
+fn sysSocketPair(domain: u64, kind: u64, protocol: u64, fds_ptr: u64) u64 {
+    if (domain != abi.AF.UNIX) return err(.OPNOTSUPP);
+    if (kind & ~@as(u64, abi.SOCK.TYPE_MASK | abi.SOCK.NONBLOCK | abi.SOCK.CLOEXEC) != 0) return err(.INVAL);
+    if (protocol != 0) return err(.PROTONOSUPPORT);
+    const ends = kunix.pair(unixKind(kind) orelse return err(.PROTONOSUPPORT), unixCred()) catch return err(.NOMEM);
+    const a = ksocket.wrapUnix(ends[0]) catch {
+        kunix.destroy(ends[1]);
+        return err(.NOMEM);
+    };
+    const b = ksocket.wrapUnix(ends[1]) catch {
+        ksocket.destroy(a);
+        return err(.NOMEM);
+    };
+    const nonblock = kind & abi.SOCK.NONBLOCK != 0;
+    const cloexec = kind & abi.SOCK.CLOEXEC != 0;
+    const first = installSocket(a, nonblock, cloexec);
+    if (first > abi.MAX_RW_COUNT) { // an error: `a` is gone already
+        ksocket.destroy(b);
+        return first;
+    }
+    const second = installSocket(b, nonblock, cloexec);
+    if (second > abi.MAX_RW_COUNT) {
+        _ = sysClose(first);
+        return second;
+    }
+    const fds = [2]i32{ @intCast(first), @intCast(second) };
+    if (!toUser(fds_ptr, fds)) {
+        _ = sysClose(first);
+        _ = sysClose(second);
+        return err(.FAULT);
+    }
+    return 0;
+}
+
 fn sysBind(fd: u64, addr: u64, len: u64) u64 {
     const of = switch (socketFile(fd)) {
         .of => |o| o,
         .err => |e| return e,
     };
     defer putFile(of);
+    if (of.socket.unix) |u| return unixBind(u, addr, len);
     const name = switch (sockaddrFromUser(addr, len)) {
         .name => |n| n,
         .err => |e| return e,
@@ -3179,6 +3387,7 @@ fn sysListen(fd: u64, backlog: u64) u64 {
         .err => |e| return e,
     };
     defer putFile(of);
+    if (of.socket.unix != null) return if (ksocket.listen(of.socket)) |e| err(e) else 0;
     // A socket that was bound is a capability (its `bind` was checked, or
     // it was handed over bound); one that was not gets its address here.
     if (!of.socket.bound) {
@@ -3201,7 +3410,12 @@ fn sysAccept(fd: u64, addr: u64, len_ptr: u64, flags: u64) u64 {
         .socket => |s| s,
         .err => |e| return err(e),
     };
-    if (ksocket.peerName(sock)) |name| {
+    if (sock.unix) |u| {
+        if (!unixNameToUser(kunix.peerName(u) orelse kunix.Name{}, addr, len_ptr)) {
+            ksocket.destroy(sock);
+            return err(.FAULT);
+        }
+    } else if (ksocket.peerName(sock)) |name| {
         if (!sockaddrToUser(name, addr, len_ptr)) {
             ksocket.destroy(sock);
             return err(.FAULT);
@@ -3216,6 +3430,14 @@ fn sysConnect(fd: u64, addr: u64, len: u64) u64 {
         .err => |e| return e,
     };
     defer putFile(of);
+    if (of.socket.unix) |u| {
+        const target = switch (unixTarget(addr, len)) {
+            .target => |t| t,
+            .err => |e| return e,
+        };
+        kunix.connect(u, target, nonblocking(of)) catch |e| return err(ksocket.unixError(e));
+        return 0;
+    }
     const name = switch (sockaddrFromUser(addr, len)) {
         .name => |n| n,
         .err => |e| return e,
@@ -3234,6 +3456,10 @@ const SOCKET_PIECE = 16 * 1024;
 /// `MSG_NOSIGNAL`) once nothing more can be sent.
 fn socketSend(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
     if (ksocket.isDatagram(of.socket)) return datagramSend(of, ptr, count, null);
+    // A datagram of the Unix domain goes whole, or not at all.
+    if (of.socket.unix) |u| {
+        if (u.kind == .dgram and count > kunix.DGRAM_MAX) return err(.MSGSIZE);
+    }
     const len = @min(count, abi.MAX_RW_COUNT);
     if (!user_range.valid(ptr, len)) return err(.FAULT);
     const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
@@ -3318,6 +3544,12 @@ fn sysSendTo(fd: u64, ptr: u64, count: u64, flags: u64, addr: u64, addr_len: u64
         .err => |e| return e,
     };
     defer putFile(of);
+    if (of.socket.unix) |u| {
+        // (Every datagram here, also one to the peer: an empty one is a
+        // datagram too, which the stream's way would not send.)
+        if (u.kind == .dgram) return unixSendTo(of, u, ptr, count, flags, addr, addr_len);
+        return socketSend(of, ptr, count, flags);
+    }
     if (ksocket.isDatagram(of.socket)) {
         const to: ?ksocket.Name = if (addr == 0) null else switch (sockaddrFromUser(addr, addr_len)) {
             .name => |n| n,
@@ -3339,6 +3571,10 @@ fn sysRecvFrom(fd: u64, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr: u6
         .err => |e| return e,
     };
     defer putFile(of);
+    if (of.socket.unix) |u| {
+        if (u.kind == .dgram and addr != 0) return unixRecvFrom(of, u, ptr, count, flags, addr, len_ptr);
+        return socketRecv(of, ptr, count, flags);
+    }
     if (ksocket.isDatagram(of.socket)) {
         const len = @min(count, abi.MAX_RW_COUNT);
         if (!user_range.valid(ptr, len)) return err(.FAULT);
@@ -3372,6 +3608,11 @@ fn sysSockName(fd: u64, addr: u64, len_ptr: u64, peer: bool) u64 {
         .err => |e| return e,
     };
     defer putFile(of);
+    if (of.socket.unix) |u| {
+        const name = if (peer) kunix.peerName(u) orelse return err(.NOTCONN) else kunix.localName(u);
+        if (addr == 0) return err(.FAULT);
+        return if (unixNameToUser(name, addr, len_ptr)) 0 else err(.FAULT);
+    }
     const name = if (peer) ksocket.peerName(of.socket) orelse return err(.NOTCONN) else ksocket.localName(of.socket);
     if (addr == 0) return err(.FAULT);
     return if (sockaddrToUser(name, addr, len_ptr)) 0 else err(.FAULT);
@@ -3388,6 +3629,17 @@ fn sysSetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len: u64) u64 {
     defer putFile(of);
     if (len < 4) return err(.INVAL);
     const value = fromUser(u32, value_ptr) orelse return err(.FAULT);
+    if (of.socket.unix != null) {
+        // What programs set on local sockets changes nothing here: buffer
+        // sizes, credentials with each message, address reuse.
+        return switch (level) {
+            abi.SOL.SOCKET => switch (name) {
+                abi.SO.SNDBUF, abi.SO.RCVBUF, abi.SO.REUSEADDR, abi.SO.PASSCRED, abi.SO.LINGER, abi.SO.KEEPALIVE => 0,
+                else => err(.NOPROTOOPT),
+            },
+            else => err(.NOPROTOOPT),
+        };
+    }
     const sock = of.socket;
     switch (level) {
         abi.SOL.SOCKET => switch (name) {
@@ -3417,6 +3669,28 @@ fn sysGetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len_ptr: u64) u
     defer putFile(of);
     const room = fromUser(u32, len_ptr) orelse return err(.FAULT);
     if (room < 4) return err(.INVAL);
+    if (of.socket.unix) |u| {
+        if (level != abi.SOL.SOCKET) return err(.NOPROTOOPT);
+        // Who is at the other end: a structure of its own (`struct ucred`).
+        if (name == abi.SO.PEERCRED) {
+            if (room < @sizeOf(abi.Ucred)) return err(.INVAL);
+            const c = kunix.peerCred(u) orelse return err(.NOTCONN);
+            const cred: abi.Ucred = .{ .pid = @intCast(c.pid), .uid = c.uid, .gid = c.gid };
+            if (!toUser(value_ptr, cred)) return err(.FAULT);
+            return if (toUser(len_ptr, @as(u32, @sizeOf(abi.Ucred)))) 0 else err(.FAULT);
+        }
+        const answer: u32 = switch (name) {
+            abi.SO.ERROR => 0,
+            abi.SO.TYPE => if (u.kind == .stream) abi.SOCK.STREAM else abi.SOCK.DGRAM,
+            abi.SO.DOMAIN => abi.AF.UNIX,
+            abi.SO.PROTOCOL => 0,
+            abi.SO.ACCEPTCONN => @intFromBool(kunix.isListening(u)),
+            abi.SO.SNDBUF, abi.SO.RCVBUF => kunix.STREAM_BUFFER,
+            else => return err(.NOPROTOOPT),
+        };
+        if (!toUser(value_ptr, answer)) return err(.FAULT);
+        return if (toUser(len_ptr, @as(u32, 4))) 0 else err(.FAULT);
+    }
     const sock = of.socket;
     const value: u32 = switch (level) {
         abi.SOL.SOCKET => switch (name) {
@@ -3645,7 +3919,7 @@ fn objectVersion(of: *OpenFile) u64 {
         .console => tty.changeCount(),
         .eventfd => kepoll.eventVersion(of.eventfd),
         .inotify => kinotify.state(of.inotify).version,
-        .socket => of.socket.version.load(.monotonic),
+        .socket => ksocket.versionOf(of.socket),
         .signalfd => if (thread.current().process) |p| p.signal_version.load(.monotonic) else 0,
         else => 0,
     };
@@ -4376,7 +4650,6 @@ fn sysSetgroups(size: u64, list: u64) u64 {
     return 0;
 }
 
-
 fn sysStatfs(path_ptr: u64, ptr: u64) u64 {
     var given = switch (Path.from(CWD, path_ptr)) {
         .path => |p| p,
@@ -4559,6 +4832,7 @@ fn dispatchCall(f: *arch.Frame) void {
         // No networking yet (12): every address family is unsupported.
         Sys.socket => sysSocket(f.rdi, f.rsi, f.rdx),
         Sys.bind => sysBind(f.rdi, f.rsi, f.rdx),
+        Sys.socketpair => sysSocketPair(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.listen => sysListen(f.rdi, f.rsi),
         Sys.accept => sysAccept(f.rdi, f.rsi, f.rdx, 0),
         Sys.accept4 => sysAccept(f.rdi, f.rsi, f.rdx, f.r10),

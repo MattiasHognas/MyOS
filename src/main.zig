@@ -46,6 +46,7 @@ pub const drivers = struct {
     pub const hpet = @import("drivers/hpet.zig");
     pub const rtc = @import("drivers/rtc.zig");
     pub const nvme = @import("drivers/nvme.zig");
+    pub const nvme_block = @import("drivers/nvme_block.zig");
     pub const virtio_net = @import("drivers/virtio_net.zig");
     pub const pci = @import("drivers/pci.zig");
     pub const ps2_keyboard = @import("drivers/ps2_keyboard.zig");
@@ -59,6 +60,16 @@ pub const firmware = struct {
 
 /// Architecture-independent kernel core: memory, threads, processes, syscalls and files.
 pub const kernel = struct {
+    /// Block devices: the interface, the registry, partitions and GPT.
+    pub const block = struct {
+        pub const device = @import("kernel/block/device.zig");
+        pub const disks = @import("kernel/block/disks.zig");
+        pub const gpt = @import("kernel/block/gpt.zig");
+        pub const partition = @import("kernel/block/partition.zig");
+        pub const registry = @import("kernel/block/registry.zig");
+        pub const memory = @import("kernel/block/memory.zig");
+        pub const table = @import("kernel/block/table.zig");
+    };
     pub const tty = @import("kernel/tty.zig");
     pub const clock = @import("kernel/clock.zig");
     pub const calendar = @import("kernel/calendar.zig");
@@ -69,6 +80,7 @@ pub const kernel = struct {
     pub const kstack = @import("kernel/kstack.zig");
     pub const pmm = @import("kernel/pmm.zig");
     pub const process = @import("kernel/process.zig");
+    pub const signal = @import("kernel/signal.zig");
     pub const random = @import("kernel/random.zig");
     pub const flock = @import("kernel/flock.zig");
     pub const stats = @import("kernel/stats.zig");
@@ -495,6 +507,9 @@ fn kmainOnStack() callconv(.c) noreturn {
     if (pci.find(0x01, 0x08, 0x02)) |dev| {
         if (nvme.init(dev)) {
             nvme_ready = true;
+            // The disk as a block device, and its partitions.
+            _ = kernel.block.disks.addDisk(drivers.nvme_block.device()) catch |e|
+                log.err("nvme0n1 not registered: {s}", .{@errorName(e)});
         } else |e| log.err("nvme init failed: {s}", .{@errorName(e)});
     } else log.warn("no NVMe controller", .{});
     kernel.net.stack.start(); // card or no card: the loopback address

@@ -3,7 +3,12 @@
 //! A socket is behind a file descriptor like a pipe or an eventfd
 //! (`open_file.zig`, kind `socket`); the system calls are in `syscall.zig`,
 //! which copies to and from the program's memory and calls what is here.
-//! For now: IPv4, TCP (`SOCK_STREAM`) and UDP (`SOCK_DGRAM`). A TCP
+//! A socket of the Unix domain (`AF_UNIX`) is `unix.zig`'s, wrapped here
+//! so that a descriptor is on one kind of thing; the calls below hand it
+//! over, and its addresses (paths and abstract names) are `syscall.zig`'s
+//! to read.
+//!
+//! For the network: IPv4, TCP (`SOCK_STREAM`) and UDP (`SOCK_DGRAM`). A TCP
 //! socket is fresh, then listens (and gives out connections with
 //! `accept`) or connects; what it may be asked depends on which. A UDP
 //! socket sends and receives datagrams from the start; `connect` only
@@ -26,6 +31,7 @@ const abi = @import("abi");
 const heap = @import("heap.zig");
 const readiness = @import("readiness.zig");
 const stack = @import("net/stack.zig");
+const kunix = @import("unix.zig");
 const packet = @import("net/packet.zig");
 
 const E = abi.E;
@@ -56,6 +62,8 @@ pub const Socket = struct {
     listener: ?*stack.Listener = null,
     /// For a datagram socket: its endpoint in the stack.
     udp: ?*stack.Udp = null,
+    /// For a socket of the Unix domain: the socket itself (`unix.zig`).
+    unix: ?*kunix.Unix = null,
     /// Why the last `connect` failed, for `SO_ERROR` to report once.
     pending_error: std.atomic.Value(u16) = .init(0),
     /// `shutdown(SHUT_RD)`: reads find the end.
@@ -89,6 +97,43 @@ pub fn isDatagram(s: *const Socket) bool {
     return s.udp != null;
 }
 
+/// A socket of the Unix domain around `u` (which it owns from here on).
+pub fn wrapUnix(u: *kunix.Unix) error{OutOfMemory}!*Socket {
+    const s = create() catch {
+        kunix.destroy(u);
+        return error.OutOfMemory;
+    };
+    s.unix = u;
+    return s;
+}
+
+/// What `poll` and `epoll` wait on for `s`, and how often it has changed.
+pub fn sourceOf(s: *Socket) *readiness.Source {
+    return if (s.unix) |u| &u.source else &s.source;
+}
+
+pub fn versionOf(s: *Socket) u64 {
+    return if (s.unix) |u| u.version.load(.monotonic) else s.version.load(.monotonic);
+}
+
+fn unixErrno(e: kunix.Error) E {
+    return switch (e) {
+        error.Invalid => .INVAL,
+        error.Refused => .CONNREFUSED,
+        error.Again => .AGAIN,
+        error.Interrupted => .INTR,
+        error.NotConnected => .NOTCONN,
+        error.IsConnected => .ISCONN,
+        error.Broken => .PIPE,
+        error.TooLong => .MSGSIZE,
+        error.OutOfMemory => .NOMEM,
+    };
+}
+
+pub fn unixError(e: kunix.Error) E {
+    return unixErrno(e);
+}
+
 fn udpErrno(e: stack.UdpError) E {
     return switch (e) {
         error.PortTaken => .ADDRINUSE,
@@ -106,6 +151,8 @@ pub fn destroy(s: *Socket) void {
     if (s.listener) |l| stack.tcpUnlisten(l);
     if (s.udp) |u| stack.udpClose(u);
     s.udp = null;
+    if (s.unix) |u| kunix.destroy(u);
+    s.unix = null;
     s.conn = null;
     s.listener = null;
     s.source.retire(free);
@@ -163,6 +210,11 @@ pub fn bind(s: *Socket, addr: Ip, port: u16) ?E {
 
 /// `listen`: connections that come to its port wait to be accepted.
 pub fn listen(s: *Socket) ?E {
+    if (s.unix) |u| {
+        if (u.kind != .stream) return .OPNOTSUPP;
+        kunix.listen(u) catch |e| return unixErrno(e);
+        return null;
+    }
     if (s.udp != null) return .OPNOTSUPP;
     switch (s.state.load(.acquire)) {
         .listening => return null,
@@ -191,6 +243,11 @@ pub const Accepted = union(enum) { socket: *Socket, err: E };
 
 /// `accept`: the next connection that came, as a socket of its own.
 pub fn accept(s: *Socket, nonblock: bool) Accepted {
+    if (s.unix) |u| {
+        if (u.kind != .stream) return .{ .err = .OPNOTSUPP };
+        const end = kunix.accept(u, nonblock) catch |e| return .{ .err = unixErrno(e) };
+        return .{ .socket = wrapUnix(end) catch return .{ .err = .NOMEM } };
+    }
     if (s.udp != null) return .{ .err = .OPNOTSUPP };
     if (s.state.load(.acquire) != .listening) return .{ .err = .INVAL };
     const new = create() catch return .{ .err = .NOMEM };
@@ -219,7 +276,7 @@ fn settle(s: *Socket) void {
         // Failed: the socket is as it was before `connect`, with the
         // reason kept for `SO_ERROR`.
         if (s.state.cmpxchgStrong(.connecting, .fresh, .acq_rel, .acquire) != null) return;
-        s.pending_error.store(@intFromEnum(errno(why)), .release);
+        s.pending_error.store(@backingInt(errno(why)), .release);
         s.conn = null;
         stack.tcpClose(cn);
     } else {
@@ -273,6 +330,10 @@ pub const Bytes = union(enum) { n: usize, err: E };
 /// what fits now (`EAGAIN` if nothing does). `EPIPE` once our side is
 /// closed or the connection gone (the caller raises `SIGPIPE`).
 pub fn send(s: *Socket, data: []const u8, nonblock: bool) Bytes {
+    if (s.unix) |u| {
+        const n = (if (u.kind == .stream) kunix.send(u, data, nonblock) else kunix.sendTo(u, null, data, nonblock)) catch |e| return .{ .err = unixErrno(e) };
+        return .{ .n = n };
+    }
     if (s.udp != null) return sendTo(s, data, null);
     settle(s);
     if (s.state.load(.acquire) != .connected) return .{ .err = if (s.state.load(.acquire) == .connecting) .AGAIN else .NOTCONN };
@@ -300,6 +361,10 @@ pub fn send(s: *Socket, data: []const u8, nonblock: bool) Bytes {
 /// `recv`: what has come, up to `buf.len`; waits for something unless
 /// `nonblock`. With `peek` it is left there for the next read. 0: the peer has closed and everything was read.
 pub fn recv(s: *Socket, buf: []u8, nonblock: bool, peek: bool) Bytes {
+    if (s.unix) |u| {
+        const n = (if (u.kind == .stream) kunix.recv(u, buf, nonblock, peek) else kunix.recvFrom(u, buf, null, nonblock, peek)) catch |e| return .{ .err = unixErrno(e) };
+        return .{ .n = n };
+    }
     if (s.udp != null) return recvFrom(s, buf, nonblock, peek, null);
     settle(s);
     switch (s.state.load(.acquire)) {
@@ -348,6 +413,10 @@ pub fn recvFrom(s: *Socket, buf: []u8, nonblock: bool, peek: bool, from: ?*Name)
 /// queued), no more to read (`SHUT_RD`), or both.
 pub fn shutdown(s: *Socket, how: u64) ?E {
     if (how > abi.SHUT.RDWR) return .INVAL;
+    if (s.unix) |u| {
+        kunix.shutdown(u, how != abi.SHUT.WR, how != abi.SHUT.RD) catch |e| return unixErrno(e);
+        return null;
+    }
     if (s.udp != null) {
         if (how != abi.SHUT.WR) s.shut_read = true;
         changed(@intFromPtr(s));
@@ -413,6 +482,10 @@ pub const Ready = struct {
 };
 
 pub fn ready(s: *Socket) Ready {
+    if (s.unix) |u| {
+        const r = kunix.ready(u);
+        return .{ .in = r.in, .out = r.out, .rdhup = r.rdhup, .hup = r.hup };
+    }
     // A datagram can always be sent; one can be read when one is there.
     if (s.udp) |u| return .{ .in = stack.udpReadable(u) or s.shut_read, .out = true, .err = stack.udpPendingError(u, false) };
     settle(s);

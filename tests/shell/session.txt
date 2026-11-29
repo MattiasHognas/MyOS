@@ -48,6 +48,23 @@ echo no-jobs-left
 sleep 1 & echo started-in-background
 #wait 3
 echo after-background
+# The network programs, over the loopback address: nc both ways, and
+# curl against an answer written by hand and served by nc.
+echo served-over-tcp > /tmp/served
+nc -l 7070 < /tmp/served > /tmp/got &
+#wait 1
+echo sent-by-the-client | nc 127.0.0.1 7070
+cat /tmp/got
+echo 'HTTP/1.0 200 OK' > /tmp/answer; echo 'Content-Type: text/plain' >> /tmp/answer; echo >> /tmp/answer; echo page-over-http >> /tmp/answer
+nc -l 7071 < /tmp/answer > /tmp/asked &
+#wait 1
+curl -i http://127.0.0.1:7071/some/page
+head -n 1 /tmp/asked
+curl http://127.0.0.1:7072/
+echo curl-status $?
+curl https://127.0.0.1/
+echo curl-status $?
+nc 10.0.0.300 80
 /fixtures/musl-hello-static from-shell
 exit 5
 echo second shell

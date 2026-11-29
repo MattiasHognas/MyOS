@@ -463,6 +463,62 @@ pub fn nvmeRead(lba: u64, buf: []u8) ?[]u8 {
     return buf[0..nvme.sector_size];
 }
 
+/// A block device (`src/kernel/block/device.zig`).
+pub const BlockDevice = kernel_root.kernel.block.device.Device;
+
+/// The block device registered as `name`, or null.
+pub fn blockDevice(name: []const u8) ?*const BlockDevice {
+    return kernel_root.kernel.block.registry.find(name);
+}
+
+/// The names of the block devices registered, in order, separated by
+/// spaces, in `buf`.
+pub fn blockDeviceNames(buf: []u8) []const u8 {
+    var it = kernel_root.kernel.block.registry.iterator();
+    var len: usize = 0;
+    while (it.next()) |d| {
+        const sep: []const u8 = if (len == 0) "" else " ";
+        const s = std.fmt.bufPrint(buf[len..], "{s}{s}", .{ sep, d.name }) catch break;
+        len += s.len;
+    }
+    return buf[0..len];
+}
+
+/// The memory behind the disk `memoryDisk` makes: 128 KiB, static,
+/// since a registered device is never removed and so must never point
+/// at memory that is given back.
+var memory_disk_bytes: [256 * 512]u8 = undefined;
+var memory_disk: kernel_root.kernel.block.memory.Memory = .{ .bytes = &memory_disk_bytes, .block_size = 512 };
+
+/// The disk "ram0" in memory, with a GPT of two partitions ("a" from
+/// block 40 to 99, "b" from 100 to 222, the last usable block), added
+/// as a driver adds one (`disks.addDisk`). Made on the first call; later
+/// calls return it as it is. Null if it could not be made.
+pub fn memoryDisk() ?*const BlockDevice {
+    const block = kernel_root.kernel.block;
+    if (block.registry.find("ram0")) |d| return d;
+    @memset(&memory_disk_bytes, 0);
+    const dev = memory_disk.device("ram0");
+    const scratch = heap.allocator.alloc(u8, 512) catch return null;
+    defer heap.allocator.free(scratch);
+    const guid = block.gpt.guid("6D794F53-0000-4000-8000-72616D300000");
+    block.gpt.write(&dev, scratch, guid, &.{
+        .{ .unique_guid = guid, .first_lba = 40, .last_lba = 99, .name = "a" },
+        .{ .unique_guid = guid, .first_lba = 100, .last_lba = 222, .name = "b" },
+    }) catch return null;
+    return block.disks.addDisk(dev) catch null;
+}
+
+/// Register `d` with the kernel's registry (what the test checks is refused).
+pub fn registerBlockDevice(d: BlockDevice) kernel_root.kernel.block.registry.AddError!*const BlockDevice {
+    return kernel_root.kernel.block.registry.register(d);
+}
+
+/// The bytes of the memory disk, for checking where a write landed.
+pub fn memoryDiskBytes() []const u8 {
+    return &memory_disk_bytes;
+}
+
 /// Return the name of the function containing code address
 /// `addr`, or null if it can't be symbolized.
 pub fn symbolize(addr: u64) ?[]const u8 {

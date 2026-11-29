@@ -105,10 +105,15 @@ pub fn build(b: *std.Build) void {
         .target = linux_target,
         .optimize = app_optimize,
     });
+    const net_text = b.createModule(.{
+        .root_source_file = b.path("app/net_text.zig"),
+        .target = linux_target,
+        .optimize = app_optimize,
+    });
     inline for (.{
         "sh", "init",  "echo", "cat",   "ls",    "pwd", "mkdir", "rmdir",
         "rm", "clear", "true", "false", "sleep", "env", "kill",  "ps",
-        "wc", "head",
+        "wc", "head",  "nc",   "curl",
     }) |name| {
         const exe = b.addExecutable(.{
             .name = "bin-" ++ name,
@@ -121,6 +126,7 @@ pub fn build(b: *std.Build) void {
         });
         exe.root_module.addImport("util", util);
         exe.root_module.addImport("sh_words", sh_words);
+        exe.root_module.addImport("net_text", net_text);
         b.installArtifact(exe); // scripts/build.sh puts zig-out/bin/bin-<name> at /usr/bin/<name>
     }
     // The benchmark of tools/bench, as /usr/bin/bench: always optimized,
@@ -153,7 +159,7 @@ pub fn build(b: *std.Build) void {
         "clock",      "jobs",        "errors",     "sigqueue",       "flock",
         "hugepages",  "rseq",        "memfd",      "fifo",           "inotify",
         "robust",     "view",        "rights",     "ids",        "sockets",
-        "hello",      "netgrant",
+        "hello",      "netgrant",    "unix",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);
@@ -252,6 +258,33 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(net_peer);
 
+    // Writes a GPT onto a disk image (`tools/mkgpt`), with the kernel's
+    // own GPT code. It makes the QEMU tests' NVMe disk, below.
+    const mkgpt = b.addExecutable(.{
+        .name = "mkgpt",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/mkgpt/main.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    mkgpt.root_module.addImport("block", b.createModule(.{
+        .root_source_file = b.path("src/kernel/block/core.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    }));
+    b.installArtifact(mkgpt);
+
+    // The QEMU tests' NVMe disk (scripts/test-qemu.sh copies it for each
+    // boot): 8 MiB, sparse, with two partitions whose first and last
+    // blocks are marked, which tests/kernel/main.zig reads back through
+    // the block layer.
+    const make_disk = b.addRunArtifact(mkgpt);
+    make_disk.addArgs(&.{ "--size", "8M", "--mark" });
+    const test_disk = make_disk.addOutputFileArg("nvme-test.img");
+    make_disk.addArgs(&.{ "one:2048:6143", "two:6144:14335" });
+    b.getInstallStep().dependOn(&b.addInstallFile(test_disk, "disk/nvme-test.img").step);
+
     // scripts/test-qemu.sh packages already installed binaries; it never calls zig build.
     const run_qemu = b.addSystemCommand(&.{ "bash", "scripts/test-qemu.sh" });
     const check_qemu_tools = b.addSystemCommand(&.{ "bash", "scripts/check-tools.sh", "zig", "limine", "qemu", "xorriso" });
@@ -339,6 +372,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "timer_queue", "src/kernel/sync/timer_queue.zig" },
         .{ "startup_stack", "src/kernel/startup_stack.zig" },
         .{ "sh_words", "app/sh_words.zig" },
+        .{ "net_text", "app/net_text.zig" },
         .{ "vm_regions", "src/kernel/vm_regions.zig" },
         .{ "tar", "src/kernel/fs/tar.zig" },
         .{ "ramfs", "src/kernel/fs/ramfs.zig" },
@@ -349,6 +383,8 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "cpuinfo", "src/kernel/cpuinfo.zig" },
         .{ "net_packet", "src/kernel/net/packet.zig" },
         .{ "netgrant", "src/kernel/netgrant.zig" },
+        .{ "block", "src/kernel/block/core.zig" },
+        .{ "mkgpt", "tools/mkgpt/image.zig" },
     }) |m| {
         tests.root_module.addImport(m[0], b.createModule(.{
             .root_source_file = b.path(m[1]),
@@ -359,6 +395,8 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     // Modules that use the ABI definitions import the same module the tests do.
     const imports = tests.root_module.import_table;
     imports.get("startup_stack").?.addImport("abi", imports.get("abi").?);
+    // And `tools/mkgpt` the same block layer, so its devices are the tests'.
+    imports.get("mkgpt").?.addImport("block", imports.get("block").?);
     return tests;
 }
 

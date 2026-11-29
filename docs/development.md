@@ -143,7 +143,8 @@ whatever is in `zig-out/bin`.
 
 | Path | Contents |
 | --- | --- |
-| `zig-out/bin/` | `kernel.elf`, `kernel-test.elf`, the system's programs (`bin-*`, put at `/usr/bin/<name>`), test programs (`test-*.elf`, at `/test/<name>` in the test image), `net-peer` (the host's end of the network tests) |
+| `zig-out/bin/` | `kernel.elf`, `kernel-test.elf`, the system's programs (`bin-*`, put at `/usr/bin/<name>`), test programs (`test-*.elf`, at `/test/<name>` in the test image), `net-peer` (the host's end of the network tests), `mkgpt` (writes a GPT onto a disk image) |
+| `zig-out/disk/nvme-test.img` | The QEMU tests' NVMe disk, 8 MiB with a GPT of two partitions, made by `mkgpt` (`scripts/test-qemu.sh` boots each scenario with a copy of it) |
 | `os.iso`, `iso_root/`, `initrd/` | Bootable image and the files packed into it (from `scripts/build.sh`) |
 | `disk.img` | Empty 64 MiB NVMe disk for `scripts/run-qemu.sh`; kept between builds, delete it to recreate |
 | `zig-out/test/` | Test ISO and per-scenario serial logs (`<scenario>/serial.log`) |
@@ -179,7 +180,7 @@ window. Keys come from the QEMU window (PS/2 keyboard) and from the serial
 line (your terminal). `init` starts the shell (`/bin/sh`): pipelines,
 redirection, `;`, `&&`, `||`, quotes and `$VARIABLES`; `cd`, `pwd`,
 `export` and `exit` built in, and `ls`, `cat`, `echo`, `mkdir`, `rm`,
-`ps`, `wc`, `head` and the rest in `/usr/bin` (`app/bin/`). When
+`ps`, `wc`, `head`, `nc`, `curl` and the rest in `/usr/bin` (`app/bin/`). When
 the shell ends, `init` starts a new one. Quit QEMU by closing the window,
 or with Ctrl+A X on the serial line.
 

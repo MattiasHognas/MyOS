@@ -45,6 +45,7 @@ const root = @import("root");
 
 const abi = @import("abi");
 const arch_syscall = @import("../arch/x86_64/syscall.zig");
+const cpu = @import("../arch/x86_64/cpu.zig");
 const fpu = @import("../arch/x86_64/fpu.zig");
 const idt = @import("../arch/x86_64/idt.zig");
 const sysret = @import("../arch/x86_64/sysret.zig");
@@ -698,10 +699,6 @@ fn deliverNext(t: *Thread, p: *Process, regs: Regs, interrupted: ?u64) Outcome {
     return outcome;
 }
 
-/// Most bytes of FP state a frame carries: the largest save area and the
-/// second magic word behind it.
-const FP_MAX = fpu.MAX_AREA_SIZE + 4;
-
 fn setUpHandler(t: *Thread, p: *Process, regs: Regs, sig: u32, action: abi.SigAction, info: sf.SigInfo, fault_regs: anytype) !void {
     if (action.flags & SA.RESTORER == 0 or action.restorer == 0) return error.NoRestorer;
     // A critical section the thread was in is aborted: the handler
@@ -721,24 +718,25 @@ fn setUpHandler(t: *Thread, p: *Process, regs: Regs, sig: u32, action: abi.SigAc
     const fp_size: u64 = if (xsave) area_size + 4 else area_size;
     const area_ptr = t.fpuArea() orelse return error.NoFpArea;
     fpu.saveCurrent(area_ptr);
-    // The FP image and the frame are made on the heap: together 3 KiB,
-    // too much for a kernel stack frame.
-    // (A copy only: the save instructions work on the thread's own area,
-    // which is aligned as they need; the heap gives 16 bytes, which is
-    // what the frame's fields need.)
-    const fp_slot = std.mem.alignForward(usize, FP_MAX, 16);
-    const block = try heap.allocator.alloc(u8, fp_slot + @sizeOf(sf.Frame));
-    defer heap.allocator.free(block);
-    const fp_copy = block[0..FP_MAX];
-    const frame: *sf.Frame = @ptrCast(@alignCast(block[fp_slot..].ptr));
-    @memcpy(fp_copy[0..area_size], area_ptr[0..area_size]);
-    if (xsave) sf.markXsave(fp_copy[0..fp_size], @intCast(area_size), fpu.enabledFeatures());
 
     const alt: sf.Stack = .{ .sp = t.signal_stack.sp, .flags = t.signal_stack.flags, .size = t.signal_stack.size };
     const at = try sf.place(ctx.rsp, action.flags & SA.ONSTACK != 0, alt, fp_size);
     ctx.fpstate = at.fpstate;
 
-    frame.* = .{
+    // The FP image goes to the program's stack straight from the thread's
+    // save area, and Linux's marks of an XSAVE image over and behind it:
+    // no copy of the image is made to mark (it is up to 2.7 KiB, too much
+    // for a kernel stack frame, and was a heap block for every signal).
+    // (If the thread is switched away from while it copies, the same
+    // state is saved to the area again: the registers have not changed.)
+    try uaccess.copyToUser(at.fpstate, area_ptr[0..area_size]);
+    if (xsave) {
+        const description = sf.xsaveDescription(@intCast(area_size), fpu.enabledFeatures());
+        try uaccess.copyToUser(at.fpstate + sf.SW_BYTES_OFFSET, &description);
+        try uaccess.copyToUser(at.fpstate + area_size, &sf.XSAVE_END);
+    }
+
+    const frame: sf.Frame = .{
         .pretcode = action.restorer,
         .uc = .{
             .flags = (if (xsave) @as(u64, sf.UC_FP_XSTATE) else 0) | sf.UC_SIGCONTEXT_SS | sf.UC_STRICT_RESTORE_SS,
@@ -752,8 +750,7 @@ fn setUpHandler(t: *Thread, p: *Process, regs: Regs, sig: u32, action: abi.SigAc
         },
         .info = info,
     };
-    try uaccess.copyToUser(at.fpstate, fp_copy[0..fp_size]);
-    try uaccess.copyToUser(at.frame, std.mem.asBytes(frame));
+    try uaccess.copyToUser(at.frame, std.mem.asBytes(&frame));
 
     // The handler: its arguments, a clean FP state, and the signal mask
     // with what it asked to block, and the signal itself unless it said
@@ -778,8 +775,9 @@ fn setUpHandler(t: *Thread, p: *Process, regs: Regs, sig: u32, action: abi.SigAc
     ctx.rcx = ctx.rip;
     ctx.r11 = ctx.rflags;
     regs.load(ctx);
+    t.fpu_filling = true; // the registers still hold what the handler is not to see
     fpu.initArea(area_ptr[0..area_size]);
-    fpu.switchState(null, area_ptr);
+    loadFilled(t, area_ptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -815,26 +813,53 @@ pub fn sigreturn(f: *arch_syscall.Frame) void {
     const area_ptr = t.fpuArea().?;
     const area_size = fpu.areaSize();
     const xsave = fpu.currentMode() == .xsave;
+    // From here until the area is loaded the registers are not the
+    // thread's state: a switch must not save them over what is put in the
+    // area (`Thread.fpu_filling`).
+    t.fpu_filling = true;
     if (ctx.fpstate == 0) {
         fpu.initArea(area_ptr[0..area_size]);
     } else {
-        const image = heap.allocator.alloc(u8, FP_MAX) catch return badFrame(p);
-        defer heap.allocator.free(image);
-        const want: usize = if (xsave) area_size + 4 else area_size;
-        uaccess.copyFromUser(image[0..want], ctx.fpstate) catch return badFrame(p);
-        fpu.initArea(area_ptr[0..area_size]);
-        const whole = xsave and sf.hasXsaveMarks(image[0..want], @intCast(area_size));
-        const take_len: usize = if (whole) area_size else sf.LEGACY_SIZE;
-        @memcpy(area_ptr[0..take_len], image[0..take_len]);
+        // The image is read straight into the thread's save area (it was
+        // a heap block for every signal before).
+        var end: [4]u8 = @splat(0);
+        const read = uaccess.copyFromUser(area_ptr[0..area_size], ctx.fpstate);
+        const read_end = if (xsave) uaccess.copyFromUser(&end, ctx.fpstate + area_size) else {};
+        if (std.meta.isError(read) or std.meta.isError(read_end)) {
+            // Its state is lost with the frame; it ends with a clean one.
+            fpu.initArea(area_ptr[0..area_size]);
+            loadFilled(t, area_ptr);
+            return badFrame(p);
+        }
+        const whole = xsave and sf.hasXsaveMarksApart(area_ptr[0..area_size], end, @intCast(area_size));
         if (xsave and !whole) {
-            // Only the x87 and SSE state: the header says so.
+            // Only the x87 and SSE state: the header says so, and nothing
+            // of what the program had behind it stays.
+            @memset(area_ptr[sf.LEGACY_SIZE..area_size], 0);
             std.mem.writeInt(u64, area_ptr[sf.LEGACY_SIZE..][0..8], 0x3, .little);
         }
         sf.sanitizeFp(area_ptr[0..area_size], xsave, fpu.enabledFeatures(), fpu.mxcsrMask());
     }
-    fpu.switchState(null, area_ptr);
+    loadFilled(t, area_ptr);
     const regs: Regs = .{ .syscall = f };
     regs.load(ctx);
+}
+
+/// For the kernel's tests: called when a thread has filled its save area
+/// and has not loaded it yet, the moment a switch must leave the area
+/// alone (the tests make one happen there). Null otherwise.
+pub var before_load: ?*const fn () void = null;
+
+/// Load the FP state in the thread's save area, which the thread has
+/// filled in itself, and let a switch save and load it again. In one
+/// step: a switch between the two would save the registers, which are not
+/// the thread's yet, over the area.
+fn loadFilled(t: *Thread, area: [*]align(fpu.AREA_ALIGN) u8) void {
+    if (before_load) |call| call();
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    fpu.switchState(null, area);
+    t.fpu_filling = false;
 }
 
 fn badFrame(p: *Process) void {

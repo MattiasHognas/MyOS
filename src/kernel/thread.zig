@@ -463,11 +463,26 @@ pub const Thread = struct {
     /// not running (`fpu.zig`). Null for kernel threads, which have none.
     fpu_alloc: ?[]u8 = null,
 
+    /// Set while the thread, in the kernel, fills its save area with a
+    /// state from elsewhere (`rt_sigreturn`, from the signal frame), until
+    /// it loads it. The CPU's registers are not the thread's state then: a
+    /// switch away must not save them over what is being filled in, and a
+    /// switch back has nothing to load. (They may hold another thread's
+    /// state meanwhile; the thread loads its own before it leaves the
+    /// kernel, or ends.) Only the thread itself sets and clears it.
+    fpu_filling: bool = false,
+
     /// The save area inside `fpu_alloc`, at the alignment the CPU requires
     /// (the heap aligns to 16 bytes only, so the block is 64 bytes larger).
     pub fn fpuArea(t: *const Thread) ?[*]align(fpu.AREA_ALIGN) u8 {
         const raw = t.fpu_alloc orelse return null;
         return @ptrFromInt(std.mem.alignForward(usize, @intFromPtr(raw.ptr), fpu.AREA_ALIGN));
+    }
+
+    /// The save area for a switch: `fpuArea`, or none while the thread
+    /// fills the area itself (`fpu_filling`).
+    fn fpuAreaAtSwitch(t: *const Thread) ?[*]align(fpu.AREA_ALIGN) u8 {
+        return if (t.fpu_filling) null else t.fpuArea();
     }
 };
 
@@ -999,7 +1014,7 @@ fn switchToNext() bool {
 
     // A program can change its bases itself: what they are now is prev's.
     if (prev.process != null) saveUserBases(prev);
-    fpu.switchState(prev.fpuArea(), next.fpuArea());
+    fpu.switchState(prev.fpuAreaAtSwitch(), next.fpuAreaAtSwitch());
     if (next.process != null) percpu.setUserBases(next.fs_base, next.gs_base);
 
     switched_from = prev;
