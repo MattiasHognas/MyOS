@@ -925,7 +925,8 @@ Decided 2026-11-27 (`design-beyond-linux.md`, decisions 1 and 2): completion ins
 - [ ] Answer a datagram for a port nobody has with ICMP "port unreachable" (how a program learns its peer is gone), limited in rate.
 - [ ] Implement TCP handshake, data exchange, close, retransmission, and timeouts: in Zig, smoltcp's state machine as the reference; NewReno, window scaling, timestamps, a real `TIME_WAIT`, keepalive; SACK later. Tested with packetdrill scripts from Linux's tests and a fuzzer on received packets.
 - [ ] Per-core connection tables and accept queues, steered by a hash of the address and port pairs; `SO_REUSEPORT` as the native model.
-- [ ] Replace the sorted list behind kernel timers (2.8) with a heap or a timer wheel before TCP arms several timers per connection.
+- [x] Replace the sorted list behind kernel timers (2.8) with a heap or a timer wheel before TCP arms several timers per connection.
+  - A pairing heap through the timers themselves (`sync/timer_queue.zig`, 2026-11-29): nothing allocated, the earliest deadline at the root (the tickless timer interrupt is set by it, which a wheel gives only by scanning), arming constant, cancelling and taking the earliest logarithmic on average. Timers with the same deadline still fire in the order they were armed. The host tests of the list pass on it unchanged; one more arms 20 000 timers and re-arms them 200 000 times, as connections do.
 - [ ] Implement packet buffers and basic flow control.
 - [ ] DNS works for unmodified programs: glibc's `getaddrinfo` (and Go's own resolver) ask QEMU's DNS server (10.0.2.3, from DHCP into `/etc/resolv.conf`) over UDP; no resolver in the kernel. Tested with a fixture that looks a name up.
 - [ ] Test protocol parsing, checksums and state machines on the host with recorded and malformed packets.

@@ -3,7 +3,7 @@
 //! Time in ticks is the monotonic clock (`clock.zig`) in units of
 //! `NS_PER_TICK`, so it goes on while no timer interrupt comes. The timer
 //! interrupt of every CPU calls `tick`, which runs the callbacks of the
-//! timers that are due (`sync/timer_queue.zig` keeps them in order). A CPU
+//! timers that are due (`sync/timer_queue.zig` keeps them, the earliest first). A CPU
 //! with nothing to run takes no timer interrupts (`thread.idleOnce`), but
 //! CPU 0 has one at the first timer's deadline (`idleNs`), and a timer
 //! armed while it waits so wakes it to look again (`add`). Sleeping, waits with a
@@ -99,7 +99,7 @@ pub fn arm(mode: enum { running, idle }) void {
     {
         const held = lock.acquire();
         defer lock.release(held);
-        if (queue.head) |first| {
+        if (queue.first()) |first| {
             const due = first.deadline * NS_PER_TICK;
             ns = if (due <= t) 1_000 else @min(due - t, most);
         }
@@ -124,7 +124,7 @@ pub fn add(timer: *Timer, delay: u64) void {
 /// all), so it is woken to set it anew.
 fn addLocked(timer: *Timer, deadline: u64) void {
     queue.add(timer, deadline);
-    if (queue.head != timer or !apic.timerReady()) return;
+    if (queue.first() != timer or !apic.timerReady()) return;
     const due = deadline * NS_PER_TICK;
     if (percpu.currentIfReady()) |me| {
         if (due < me.timer_deadline) {
@@ -166,11 +166,15 @@ pub fn cancel(timer: *Timer) bool {
 /// stopped advancing shows here, with timers due long ago still waiting.
 pub fn dumpForPanic(comptime print: fn (comptime []const u8, anytype) void) void {
     print("timers: tick {d}, {d} pending, lock {s}\n", .{ ticks, queue.count(), if (lock.isHeld()) "held" else "free" });
-    var t = queue.head;
+    // The earliest, and the ones right under it in the heap (each later
+    // than it, in no order among themselves).
+    const first = queue.first() orelse return;
+    print("  earliest due at tick {d} (in {d})\n", .{ first.deadline, @as(i64, @intCast(first.deadline)) - @as(i64, @intCast(ticks)) });
+    var t = first.child;
     var n: usize = 0;
     while (t) |one| : (t = one.next) {
         n += 1;
-        if (n > 8) return print("  ...\n", .{});
+        if (n > 7) return print("  ...\n", .{});
         print("  due at tick {d} (in {d})\n", .{ one.deadline, @as(i64, @intCast(one.deadline)) - @as(i64, @intCast(ticks)) });
     }
 }

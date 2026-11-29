@@ -160,3 +160,54 @@ test "random arming, cancelling and expiry agree with a model" {
         try expectEqual(count, q.count());
     }
 }
+
+test "many timers, most armed again before they fire (a connection's retransmission timer), come out in order" {
+    const N = 20_000;
+    const all = try std.testing.allocator.alloc(Timer, N);
+    defer std.testing.allocator.free(all);
+    for (all, 0..) |*t, i| t.* = .{ .callback = nothing, .context = i };
+    var q: Queue = .{};
+    var prng = std.Random.DefaultPrng.init(0x7463_7021);
+    const random = prng.random();
+    for (all) |*t| q.add(t, 1000 + random.uintLessThan(u64, 500));
+    // Each segment acknowledged pushes its connection's timer out.
+    for (0..200_000) |_| {
+        const t = &all[random.uintLessThan(usize, N)];
+        try expect(q.cancel(t));
+        q.add(t, 1000 + random.uintLessThan(u64, 5000));
+    }
+    try expectEqual(@as(usize, N), q.count());
+    // A third of them cancelled for good (connections closed).
+    var left: usize = N;
+    for (all, 0..) |*t, i| {
+        if (i % 3 == 0) {
+            try expect(q.cancel(t));
+            try expect(t.child == null and t.next == null and t.prev == null and t.queue == null);
+            left -= 1;
+        }
+    }
+    try expectEqual(left, q.count());
+    // The rest fire in order of deadline, and of arming among equals.
+    var last_deadline: u64 = 0;
+    var last_seq: u64 = 0;
+    var fired: usize = 0;
+    while (q.popExpired(std.math.maxInt(u64))) |t| : (fired += 1) {
+        try expect(t.deadline > last_deadline or (t.deadline == last_deadline and t.seq > last_seq));
+        try expect(t.context % 3 != 0);
+        last_deadline = t.deadline;
+        last_seq = t.seq;
+    }
+    try expectEqual(left, fired);
+    try expectEqual(@as(?u64, null), q.nextDeadline());
+}
+
+test "a timer of another queue is not cancelled by this one" {
+    var a: Queue = .{};
+    var b: Queue = .{};
+    var t = timers(2);
+    a.add(&t[0], 5);
+    b.add(&t[1], 5);
+    try expect(!a.cancel(&t[1]));
+    try expect(t[1].armed and b.count() == 1);
+    try expect(b.cancel(&t[1]));
+}
