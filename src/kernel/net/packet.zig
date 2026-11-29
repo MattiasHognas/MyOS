@@ -12,6 +12,8 @@ const std = @import("std");
 
 /// DHCP's messages, carried in UDP.
 pub const dhcp = @import("dhcp.zig");
+/// TCP: segments and a connection's state machine.
+pub const tcp = @import("tcp.zig");
 
 pub const ETH_HEADER = 14;
 pub const ETH_MIN_FRAME = 60; // without the checksum, which the card adds
