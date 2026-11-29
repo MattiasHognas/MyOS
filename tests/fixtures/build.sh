@@ -34,6 +34,8 @@
 #   go-hello-static     Go: goroutines, a channel, the garbage collector,
 #                       built without cgo and stripped
 #   go-hello-plain      the same with plain `go build` (needs go)
+#   go-httpd-static     Go's net/http server and a client connection: what
+#                       the test's peer on the host fetches pages from
 #   dotnet-hello-static .NET compiled ahead of time (Native AOT) for
 #                       linux-musl, statically linked at a fixed address,
 #                       with Zig as the linker (zig-link). Not how a .NET
@@ -111,8 +113,10 @@ if have go; then
     printf 'module hello\n\ngo 1.22\n' >"$work/go/go.mod"
     cp src/hello.go "$work/go/"
     (cd "$work/go" && go build -o "$OLDPWD/bin/go-hello-plain" .)
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' \
+        -o bin/go-httpd-static src/httpd.go
 else
-    note "no go: go-hello-static and go-hello-plain left out"
+    note "no go: go-hello-static, go-hello-plain and go-httpd-static left out"
 fi
 
 # --- .NET.

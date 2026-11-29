@@ -956,7 +956,8 @@ Decided 2026-11-27 (`design-beyond-linux.md`, decisions 1 and 2): completion ins
 - [ ] The network as a grant: binding, connecting and listening only with a network right the launcher gave, filtered by port and address; `EACCES` otherwise.
 - [ ] What servers and .NET rely on: `accept4`, non-blocking `connect` then `SO_ERROR`, `SO_REUSEADDR`/`SO_REUSEPORT`, `TCP_NODELAY`, keepalive options, `MSG_NOSIGNAL`, `sendfile`, `sendmsg`/`recvmsg` with `IP_PKTINFO`, `sendmmsg`, `SO_PEERCRED`, `connect(AF_UNSPEC)`, `IPV6_V6ONLY=0` (or `EAFNOSUPPORT` for IPv6 until it exists), `fchmod` on a socket before `bind`.
 - [ ] Names and interfaces: `/etc/nsswitch.conf`, `/etc/hosts`, `/etc/resolv.conf` (written from DHCP), `/etc/gai.conf` in the image; netlink's `RTM_GETLINK` and `RTM_GETADDR` for `getifaddrs`; a loopback interface.
-- [ ] Host an ASP.NET Core (Kestrel) API and a Go `net/http` server, reached with `curl` from the host through `hostfwd`.
+- [x] Host a Go `net/http` server, reached from the host through `hostfwd` (2026-11-29): `tests/fixtures/src/httpd.go`, built unmodified with `go build`, listens on 8080, dials the test's peer to say so, and the peer fetches `/some/page` and `/quit` through the forwarded port; the server shuts down in order. It asked for no system call the kernel lacks. In every suite boot, twice, with nothing left behind.
+- [ ] Host an ASP.NET Core (Kestrel) API, reached with `curl` from the host through `hostfwd` (the milestone's exit test). What it is known to want beyond what Go did: Unix-domain sockets (the runtime's diagnostics), `sendmsg`/`recvmsg`, IPv6 sockets or a clean refusal of them, `SO_REUSEPORT` semantics, `getifaddrs` over netlink.
 - [ ] Implement `ping` and a small TCP client.
 - [ ] Implement a minimal HTTP client or server.
 - [x] Add network integration tests with a host-side peer.

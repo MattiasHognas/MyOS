@@ -271,6 +271,12 @@ expect_case_output() {
         grep -qx 'echo: 307200 bytes' "$peer_log" 2>/dev/null || fail "the host's echo server did not see 300 KiB come and go ($peer_log: $(tr '\n' ';' <"$peer_log" 2>/dev/null))"
         grep -qx 'caller: ok' "$peer_log" 2>/dev/null || fail "the host's caller got no answer from the kernel ($peer_log)"
         grep -qx 'udp echo: datagram 3, 1472 bytes' "$peer_log" 2>/dev/null || fail "the host's UDP echo did not see three datagrams ($peer_log)"
+        # A web server in Go, fetched from twice (a warm-up and the run).
+        if [[ -e zig-out/test/initrd/fixtures/go-httpd-static ]]; then
+            (($(grep -c '^http: ok: hello from Go on MyOS: GET /some/page from the host$' "$peer_log" 2>/dev/null) == 2)) ||
+                fail "the host did not get its pages from the Go web server twice ($peer_log: $(grep '^http' "$peer_log" 2>/dev/null | tr '\n' ';'))"
+            expect_line '^httpd: served 1, done$'
+        fi
     fi
     # User-fault diagnostics: process, fault, vector, error code, then RIP/RSP, and CR2 for page faults.
     expect_line '^\*\*\* thread [0-9]+ \(/test/kernel_read\): Page fault in user mode \(vector 14, error 0x5\), killed$'

@@ -1,0 +1,75 @@
+// A web server as Go programs write them (net/http), and a client
+// connection (net.Dial): what a server on MyOS needs of its sockets.
+//
+//   - It listens on port 8080 and serves "/" and "/quit".
+//   - It then tells the test's peer on the host that it is ready: a line
+//     over a connection to the port given as its argument (the peer's
+//     echo server, 10.0.2.2 with QEMU's user networking), which the peer
+//     sends back.
+//   - The peer fetches "/" and "/quit" through the port QEMU forwards.
+//   - After "/quit" the server shuts down in order and the program exits
+//     with 0. Any other end is a failure, with a number saying which.
+package main
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"time"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Println("httpd: needs the peer's port")
+		os.Exit(2)
+	}
+	listener, err := net.Listen("tcp", ":8080")
+	if err != nil {
+		fmt.Println("httpd: listen:", err)
+		os.Exit(3)
+	}
+	quit := make(chan struct{})
+	served := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		served++
+		fmt.Fprintf(w, "hello from Go on MyOS: %s %s from %s\n", r.Method, r.URL.Path, r.Header.Get("X-Asked-By"))
+	})
+	mux.HandleFunc("/quit", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "bye after %d\n", served)
+		close(quit)
+	})
+	server := &http.Server{Handler: mux}
+	go server.Serve(listener)
+
+	// Ready: say so to the peer, and hear it back.
+	conn, err := net.DialTimeout("tcp", "10.0.2.2:"+os.Args[1], 10*time.Second)
+	if err != nil {
+		fmt.Println("httpd: dial:", err)
+		os.Exit(4)
+	}
+	fmt.Fprintf(conn, "http-ready\n")
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil || line != "http-ready\n" {
+		fmt.Println("httpd: the peer answered", line, err)
+		os.Exit(5)
+	}
+	conn.Close()
+
+	select {
+	case <-quit:
+	case <-time.After(60 * time.Second):
+		fmt.Println("httpd: nobody asked for /quit")
+		os.Exit(6)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := server.Shutdown(ctx); err != nil {
+		fmt.Println("httpd: shutdown:", err)
+		os.Exit(7)
+	}
+	fmt.Printf("httpd: served %d, done\n", served)
+}

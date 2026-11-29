@@ -306,6 +306,32 @@ fn socketsProgram() TestError!void {
     try expectFootprint(memory);
 }
 
+/// A web server written in Go (`net/http`), unmodified, reached from the
+/// host: the fixture listens on port 8080, tells the test's peer so over
+/// a connection it makes itself, and the peer fetches two pages through
+/// the port QEMU forwards (the script checks what it got).
+fn goHttpServer() TestError!void {
+    if (!helpers.haveFixtures(&.{"go-httpd-static"})) return;
+    var text: [16]u8 = undefined;
+    const port = helpers.tcpEchoPort(&text) orelse {
+        root.print("  skipped: no peer on the host\n", .{});
+        return;
+    };
+    root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    defer root.kernel.net.stack.tcp_config = .{};
+    helpers.traceUnknownSyscalls(true); // anything it asks for that is missing shows in the log
+    defer helpers.traceUnknownSyscalls(false);
+    // Twice: the second time the heap has grown, and nothing may be left.
+    _ = helpers.runProgramArgs("/fixtures/go-httpd-static", &.{ "httpd", port }, &.{});
+    try check(helpers.networkTcpSettled());
+    const memory = helpers.footprint();
+    const code = helpers.runProgramArgs("/fixtures/go-httpd-static", &.{ "httpd", port }, &.{}) orelse return error.Failed;
+    if (code != 0) report("go httpd exit status", code);
+    try check(code == 0);
+    try check(helpers.networkTcpSettled());
+    try expectFootprint(memory);
+}
+
 /// The address from a DHCP server.
 fn networkDhcp() TestError!void {
     try expectChecks("network DHCP", helpers.networkDhcp());
@@ -2377,6 +2403,7 @@ fn runCases() noreturn {
         .{ .name = "DHCP: address, netmask, gateway and name server from QEMU's server (UDP, broadcast)", .func = networkDhcp },
         .{ .name = "TCP with the host: 300 KiB out and back, a refusal, a connection from the host answered", .func = networkTcp },
         .{ .name = "sockets: listen, accept, connect, data, poll and epoll, refusals, over loopback and to the host (ring 3)", .func = socketsProgram },
+        .{ .name = "a web server in Go (net/http) answers the host through a forwarded port", .func = goHttpServer },
         .{ .name = "flock waiters are woken by their own file's locks only", .func = flockWakesOwnWaiters },
         .{ .name = "mutex exclusion and hand-off under preemption", .func = mutexes },
         .{ .name = "keyboard readers wait on a queue", .func = keyboardReaders },

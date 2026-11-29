@@ -8,6 +8,10 @@ Two things, both on the loopback interface:
   every byte it sends.
 - The same for UDP, on the same port number: every datagram goes back
   to where it came from.
+- A web client: when a connection to the echo server begins with the
+  line "http-ready", a server in the guest says it listens on the
+  forwarded port: its "/" is fetched, then "/quit", and what came is
+  written to the log ("http: ok" if it is what the server should say).
 - A caller: it connects to the port QEMU forwards into the guest, sends
   a line and expects the kernel's answer. It starts when the echo server
   has had its first connection, which the kernel makes with its listener
@@ -27,6 +31,7 @@ import socket
 import sys
 import threading
 import time
+import urllib.request
 
 PING = b"ping from the host\n"
 PONG = b"pong from MyOS\n"
@@ -55,6 +60,7 @@ def main() -> None:
     os.replace(ports_path + ".tmp", ports_path)
 
     echoed = threading.Event()
+    http_ready = threading.Semaphore(0)
 
     def echo(conn: socket.socket) -> None:
         total = 0
@@ -63,6 +69,8 @@ def main() -> None:
                 data = conn.recv(65536)
                 if not data:
                     break
+                if total == 0 and data.startswith(b"http-ready"):
+                    http_ready.release()
                 conn.sendall(data)
                 total += len(data)
             log(f"echo: {total} bytes")
@@ -106,6 +114,25 @@ def main() -> None:
             # Nobody listens in the guest (any more: the test is over).
             time.sleep(0.2)
 
+    def http_client() -> None:
+        while True:
+            http_ready.acquire()
+            try:
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{forwarded}/some/page", headers={"X-Asked-By": "the host"}
+                )
+                with urllib.request.urlopen(request, timeout=20) as r:
+                    page = r.read().decode()
+                with urllib.request.urlopen(f"http://127.0.0.1:{forwarded}/quit", timeout=20) as r:
+                    bye = r.read().decode()
+                if "MyOS: GET /some/page from the host\n" in page and bye.startswith("bye after 1"):
+                    log("http: ok: " + page.strip())
+                else:
+                    log(f"http: wrong answers {page!r} {bye!r}")
+            except OSError as e:
+                log(f"http: failed: {e}")
+
+    threading.Thread(target=http_client, daemon=True).start()
     threading.Thread(target=caller, daemon=True).start()
     threading.Thread(target=udp_echo, daemon=True).start()
     while True:
