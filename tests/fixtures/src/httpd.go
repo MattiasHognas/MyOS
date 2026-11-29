@@ -51,9 +51,9 @@ func main() {
 		fmt.Println("httpd: dial:", err)
 		os.Exit(4)
 	}
-	fmt.Fprintf(conn, "http-ready\n")
+	fmt.Fprintf(conn, "http-ready go\n")
 	line, err := bufio.NewReader(conn).ReadString('\n')
-	if err != nil || line != "http-ready\n" {
+	if err != nil || line != "http-ready go\n" {
 		fmt.Println("httpd: the peer answered", line, err)
 		os.Exit(5)
 	}

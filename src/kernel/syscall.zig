@@ -3236,10 +3236,11 @@ fn socketRecv(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
     const len = @min(count, abi.MAX_RW_COUNT);
     if (!user_range.valid(ptr, len)) return err(.FAULT);
     const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
-    if (ksocket.isDatagram(of.socket)) return datagramRecv(of, ptr, len, nonblock, null);
+    const peek = flags & abi.MSG.PEEK != 0;
+    if (ksocket.isDatagram(of.socket)) return datagramRecv(of, ptr, len, nonblock, peek, null);
     const piece = heap.allocator.alloc(u8, @intCast(@min(@max(len, 1), SOCKET_PIECE))) catch return err(.NOMEM);
     defer heap.allocator.free(piece);
-    switch (ksocket.recv(of.socket, piece[0..@intCast(@min(len, piece.len))], nonblock)) {
+    switch (ksocket.recv(of.socket, piece[0..@intCast(@min(len, piece.len))], nonblock, peek)) {
         .n => |n| {
             // (What was taken and cannot be stored is lost, as with a pipe.)
             uaccess.copyToUser(ptr, piece[0..n]) catch return err(.FAULT);
@@ -3263,9 +3264,9 @@ fn datagramSend(of: *OpenFile, ptr: u64, count: u64, to: ?ksocket.Name) u64 {
 }
 
 /// The next datagram into the program's buffer; its sender in `from`.
-fn datagramRecv(of: *OpenFile, ptr: u64, len: u64, nonblock: bool, from: ?*ksocket.Name) u64 {
+fn datagramRecv(of: *OpenFile, ptr: u64, len: u64, nonblock: bool, peek: bool, from: ?*ksocket.Name) u64 {
     var data: [knet.UDP_MAX]u8 = undefined;
-    switch (ksocket.recvFrom(of.socket, data[0..@intCast(@min(len, data.len))], nonblock, from)) {
+    switch (ksocket.recvFrom(of.socket, data[0..@intCast(@min(len, data.len))], nonblock, peek, from)) {
         .n => |n| {
             uaccess.copyToUser(ptr, data[0..n]) catch return err(.FAULT);
             return n;
@@ -3301,12 +3302,11 @@ fn sysRecvFrom(fd: u64, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr: u6
         .err => |e| return e,
     };
     defer putFile(of);
-    if (flags & abi.MSG.PEEK != 0) return err(.OPNOTSUPP); // to come
     if (ksocket.isDatagram(of.socket)) {
         const len = @min(count, abi.MAX_RW_COUNT);
         if (!user_range.valid(ptr, len)) return err(.FAULT);
         var from: ksocket.Name = .{ .addr = 0, .port = 0 };
-        const got = datagramRecv(of, ptr, len, nonblocking(of) or flags & abi.MSG.DONTWAIT != 0, &from);
+        const got = datagramRecv(of, ptr, len, nonblocking(of) or flags & abi.MSG.DONTWAIT != 0, flags & abi.MSG.PEEK != 0, &from);
         if (got <= abi.MAX_RW_COUNT and !sockaddrToUser(from, addr, len_ptr)) return err(.FAULT);
         return got;
     }

@@ -155,6 +155,9 @@ if have dotnet; then
     # that reloads, file watching, a child process, a named mutex (25 MB).
     rm -rf bin/dotnet-realapp
     publishFrom src/dotnet-realapp realapp.csproj bin/dotnet-realapp -r linux-x64 --self-contained -p:PublishTrimmed=true
+    # An ASP.NET Core API on Kestrel, as its template makes it (30 MB).
+    rm -rf bin/dotnet-webapi
+    publishFrom src/dotnet-webapi webapi.csproj bin/dotnet-webapi -r linux-x64 --self-contained -p:PublishTrimmed=true
 else
     note "no dotnet: dotnet-hello-static, dotnet-hello-aot and dotnet-hello-app left out"
 fi

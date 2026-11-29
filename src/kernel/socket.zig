@@ -297,9 +297,9 @@ pub fn send(s: *Socket, data: []const u8, nonblock: bool) Bytes {
 }
 
 /// `recv`: what has come, up to `buf.len`; waits for something unless
-/// `nonblock`. 0: the peer has closed and everything was read.
-pub fn recv(s: *Socket, buf: []u8, nonblock: bool) Bytes {
-    if (s.udp != null) return recvFrom(s, buf, nonblock, null);
+/// `nonblock`. With `peek` it is left there for the next read. 0: the peer has closed and everything was read.
+pub fn recv(s: *Socket, buf: []u8, nonblock: bool, peek: bool) Bytes {
+    if (s.udp != null) return recvFrom(s, buf, nonblock, peek, null);
     settle(s);
     switch (s.state.load(.acquire)) {
         .connected => {},
@@ -310,7 +310,7 @@ pub fn recv(s: *Socket, buf: []u8, nonblock: bool) Bytes {
     while (true) {
         if (s.shut_read) return .{ .n = 0 };
         var closed = false;
-        const n = stack.tcpRecv(cn, buf, &closed) catch |e| return .{ .err = errno(e) };
+        const n = stack.tcpRecvOrPeek(cn, buf, &closed, peek) catch |e| return .{ .err = errno(e) };
         if (n != 0 or closed or buf.len == 0) return .{ .n = n };
         if (nonblock) return .{ .err = .AGAIN };
         stack.tcpAwait(cn, .data) catch |e| return .{ .err = errno(e) };
@@ -330,10 +330,10 @@ pub fn sendTo(s: *Socket, data: []const u8, to: ?Name) Bytes {
 
 /// `recvfrom` on a datagram socket: the next datagram, as much of it as
 /// `buf` holds, and who sent it (`from`, if asked for).
-pub fn recvFrom(s: *Socket, buf: []u8, nonblock: bool, from: ?*Name) Bytes {
+pub fn recvFrom(s: *Socket, buf: []u8, nonblock: bool, peek: bool, from: ?*Name) Bytes {
     const u = s.udp orelse return .{ .err = .OPNOTSUPP };
     while (true) {
-        if (stack.udpRecv(u, buf)) |d| {
+        if (stack.udpRecv(u, buf, peek)) |d| {
             if (from) |f| f.* = .{ .addr = d.addr, .port = d.port };
             return .{ .n = d.len };
         }

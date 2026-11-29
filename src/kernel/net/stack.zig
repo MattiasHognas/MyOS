@@ -245,15 +245,17 @@ pub const Udp = struct {
 
     /// Take the first datagram: as much of it as `buf` holds (the rest is
     /// lost, as with any datagram read into too small a buffer).
-    fn pop(self: *Udp, buf: []u8) ?Datagram {
+    fn pop(self: *Udp, buf: []u8, keep: bool) ?Datagram {
         if (self.len == 0) return null;
         var record: [RECORD]u8 = undefined;
         self.get(self.head, &record);
         const size: usize = std.mem.readInt(u16, record[0..2], .little);
         const n = @min(size, buf.len);
         self.get(self.head + RECORD, buf[0..n]);
-        self.head = (self.head + RECORD + size) % self.queue.len;
-        self.len -= RECORD + size;
+        if (!keep) {
+            self.head = (self.head + RECORD + size) % self.queue.len;
+            self.len -= RECORD + size;
+        }
         return .{ .len = n, .full_len = size, .addr = std.mem.readInt(u32, record[2..6], .little), .port = std.mem.readInt(u16, record[6..8], .little) };
     }
 };
@@ -336,10 +338,10 @@ pub fn udpSendFrom(u: *Udp, dst: Ip, port: u16, data: []const u8) UdpError!void 
 }
 
 /// The next datagram that came for `u`, without waiting; null if none.
-pub fn udpRecv(u: *Udp, buf: []u8) ?Datagram {
+pub fn udpRecv(u: *Udp, buf: []u8, peek: bool) ?Datagram {
     const held = lock.acquire();
     defer lock.release(held);
-    return u.pop(buf);
+    return u.pop(buf, peek);
 }
 
 pub fn udpReadable(u: *Udp) bool {
@@ -1087,12 +1089,17 @@ pub fn tcpSend(cn: *Conn, data: []const u8) TcpError!usize {
 /// Take what has come, without waiting; how much. 0 with `closed.*` set
 /// if the peer has closed and everything was read.
 pub fn tcpRecv(cn: *Conn, buf: []u8, closed: *bool) TcpError!usize {
+    return tcpRecvOrPeek(cn, buf, closed, false);
+}
+
+/// `tcpRecv`, or with `peek` the same bytes left where they are.
+pub fn tcpRecvOrPeek(cn: *Conn, buf: []u8, closed: *bool, peek: bool) TcpError!usize {
     const held = lock.acquire();
     defer lock.release(held);
     closed.* = false;
-    const n = cn.c.recv(buf);
+    const n = if (peek) cn.c.peek(buf) else cn.c.recv(buf);
     if (n != 0) {
-        tcpPump(cn); // the window has opened: the peer may be told
+        if (!peek) tcpPump(cn); // the window has opened: the peer may be told
         return n;
     }
     if (cn.c.peerClosed()) {

@@ -61,6 +61,7 @@ def main() -> None:
 
     echoed = threading.Event()
     http_ready = threading.Semaphore(0)
+    http_kinds: list[str] = []
 
     def echo(conn: socket.socket) -> None:
         total = 0
@@ -69,7 +70,8 @@ def main() -> None:
                 data = conn.recv(65536)
                 if not data:
                     break
-                if total == 0 and data.startswith(b"http-ready"):
+                if total == 0 and data.startswith(b"http-ready "):
+                    http_kinds.append(data.split()[1].decode())
                     http_ready.release()
                 conn.sendall(data)
                 total += len(data)
@@ -117,20 +119,26 @@ def main() -> None:
     def http_client() -> None:
         while True:
             http_ready.acquire()
+            kind = http_kinds.pop(0)
+            # What each server is asked, and what its answer must hold.
+            path, expected = {
+                "go": ("/some/page", "MyOS: GET /some/page from the host\n"),
+                "aspnet": ("/api/hello/host", '"message":"hello host from ASP.NET Core on MyOS","askedBy":"the host"'),
+            }.get(kind, ("/", "no such server"))
             try:
                 request = urllib.request.Request(
-                    f"http://127.0.0.1:{forwarded}/some/page", headers={"X-Asked-By": "the host"}
+                    f"http://127.0.0.1:{forwarded}{path}", headers={"X-Asked-By": "the host"}
                 )
-                with urllib.request.urlopen(request, timeout=20) as r:
+                with urllib.request.urlopen(request, timeout=30) as r:
                     page = r.read().decode()
-                with urllib.request.urlopen(f"http://127.0.0.1:{forwarded}/quit", timeout=20) as r:
+                with urllib.request.urlopen(f"http://127.0.0.1:{forwarded}/quit", timeout=30) as r:
                     bye = r.read().decode()
-                if "MyOS: GET /some/page from the host\n" in page and bye.startswith("bye after 1"):
-                    log("http: ok: " + page.strip())
+                if expected in page and bye.startswith("bye after 1"):
+                    log(f"http: ok {kind}: " + page.strip())
                 else:
-                    log(f"http: wrong answers {page!r} {bye!r}")
+                    log(f"http: wrong answers from {kind}: {page!r} {bye!r}")
             except OSError as e:
-                log(f"http: failed: {e}")
+                log(f"http: failed with {kind}: {e}")
 
     threading.Thread(target=http_client, daemon=True).start()
     threading.Thread(target=caller, daemon=True).start()

@@ -461,6 +461,14 @@ pub const Connection = struct {
         return n;
     }
 
+    /// Copy up to `out.len` bytes of what came without taking them
+    /// (`MSG_PEEK`); how many.
+    pub fn peek(self: *const Connection, out: []u8) usize {
+        const n = @min(out.len, self.rx.len);
+        if (n != 0) self.rx.peek(0, out[0..n]);
+        return n;
+    }
+
     /// Bytes that came and wait to be read.
     pub fn readable(self: *const Connection) usize {
         return self.rx.len;

@@ -332,6 +332,31 @@ fn goHttpServer() TestError!void {
     try expectFootprint(memory);
 }
 
+/// An ASP.NET Core API on Kestrel, unmodified, reached from the host:
+/// milestone 12's exit test. As `goHttpServer`, with the .NET runtime:
+/// the peer fetches `/api/hello/host` (JSON) and `/quit`.
+fn aspNetServer() TestError!void {
+    if (!helpers.haveFixtures(&.{"dotnet-webapi/webapi"})) return;
+    if (!helpers.fileExists("/lib64/ld-linux-x86-64.so.2")) {
+        root.print("  skipped: the image has no C library (scripts/fetch-sysroot.sh)\n", .{});
+        return;
+    }
+    var text: [16]u8 = undefined;
+    const port = helpers.tcpEchoPort(&text) orelse {
+        root.print("  skipped: no peer on the host\n", .{});
+        return;
+    };
+    root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    defer root.kernel.net.stack.tcp_config = .{};
+    helpers.traceUnknownSyscalls(true);
+    defer helpers.traceUnknownSyscalls(false);
+    const path = "/fixtures/dotnet-webapi/webapi";
+    const code = helpers.runProgramArgs(path, &.{ path, port }, &.{ "TMPDIR=/tmp", "HOME=/tmp", "Logging__LogLevel__Default=Warning" }) orelse return error.Failed;
+    if (code != 0) report("ASP.NET Core API exit status", code);
+    try check(code == 0);
+    try check(helpers.networkTcpSettled());
+}
+
 /// The address from a DHCP server.
 fn networkDhcp() TestError!void {
     try expectChecks("network DHCP", helpers.networkDhcp());
@@ -2404,6 +2429,7 @@ fn runCases() noreturn {
         .{ .name = "TCP with the host: 300 KiB out and back, a refusal, a connection from the host answered", .func = networkTcp },
         .{ .name = "sockets: listen, accept, connect, data, poll and epoll, refusals, over loopback and to the host (ring 3)", .func = socketsProgram },
         .{ .name = "a web server in Go (net/http) answers the host through a forwarded port", .func = goHttpServer },
+        .{ .name = "an ASP.NET Core API on Kestrel answers the host through a forwarded port", .func = aspNetServer },
         .{ .name = "flock waiters are woken by their own file's locks only", .func = flockWakesOwnWaiters },
         .{ .name = "mutex exclusion and hand-off under preemption", .func = mutexes },
         .{ .name = "keyboard readers wait on a queue", .func = keyboardReaders },

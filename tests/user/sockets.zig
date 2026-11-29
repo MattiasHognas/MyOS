@@ -250,7 +250,9 @@ pub fn main() noreturn {
     expect(lib.syscall6(Sys.epoll_wait, ep, @intFromPtr(&events), 4, 5000, 0, 0) == 1, 63);
     expect(events[0].data == 7 and events[0].events & EPOLL.IN != 0 and events[0].events & EPOLL.RDHUP == 0, 64);
     expect(lib.syscall6(Sys.epoll_wait, ep, @intFromPtr(&events), 4, 0, 0, 0) == 0, 65); // told once
-    expect(recv(s, &buf, 0) == 4 and std.mem.eql(u8, buf[0..4], "ping"), 66);
+    // Looked at and left there, then read.
+    expect(recv(s, buf[0..2], abi.MSG.PEEK) == 2 and std.mem.eql(u8, buf[0..2], "pi"), 66);
+    expect(recv(s, &buf, abi.MSG.PEEK) == 4 and recv(s, &buf, 0) == 4 and std.mem.eql(u8, buf[0..4], "ping"), 66);
     expect(recv(s, &buf, abi.MSG.DONTWAIT) == lib.err(.AGAIN), 67);
     expect(lib.syscall(Sys.shutdown, c, abi.SHUT.WR, 0) == 0, 68);
     expect(lib.syscall6(Sys.epoll_wait, ep, @intFromPtr(&events), 4, 5000, 0, 0) == 1, 69);
@@ -346,6 +348,7 @@ fn datagrams() void {
     const port_b = portOf(b, Sys.getsockname) orelse 0;
     expect(port_b >= 49152 and port_b != port_a, 112);
     expect(poll(a, POLL.IN, 5000) == POLL.IN, 113);
+    expect(recvFrom(a, &buf, abi.MSG.PEEK, &from) == 3 and from == port_b, 114); // looked at: still there
     expect(recvFrom(a, &buf, 0, &from) == 3 and std.mem.eql(u8, buf[0..3], "one") and from == port_b, 114);
     // Datagrams stay apart, and one read into too small a buffer loses its rest.
     expect(recvFrom(a, buf[0..6], 0, &from) == 6 and std.mem.eql(u8, buf[0..6], "second"), 115);
