@@ -2142,6 +2142,18 @@ fn arpCapture(_: *const netdev.Device, frame: []const u8) void {
     arp_reply.store(true, .release);
 }
 
+/// The stack: QEMU's gateway answers a ping (ARP first, then ICMP echo),
+/// and ARP knows it afterwards. 0 if there is no card.
+pub fn networkPing() u32 {
+    _ = netdev.first() orelse return 0;
+    const stack = kernel_root.kernel.net.stack;
+    const gw = kernel_root.kernel.net.packet.ip(10, 0, 2, 2);
+    if (!stack.ping(gw, 0x4d59, 1, 2000)) return 1;
+    if (!stack.knows(gw)) return 2;
+    if (!stack.ping(gw, 0x4d59, 2, 2000)) return 3; // again, from the cache
+    return 0;
+}
+
 /// The network card sends and receives: an ARP request for QEMU's gateway
 /// (10.0.2.2, user networking) brings back its reply. 0 if there is no
 /// card (a test kernel without one); else 0, or the first failing check.
@@ -2149,8 +2161,9 @@ pub fn networkArp() u32 {
     const dev = netdev.first() orelse return 0;
     if (!dev.link_up()) return 1;
     arp_reply.store(false, .release);
+    const before = netdev.receiver; // the stack's
     netdev.receiver = arpCapture;
-    defer netdev.receiver = null;
+    defer netdev.receiver = before;
     var frame: [60]u8 = @splat(0);
     @memset(frame[0..6], 0xFF); // to everyone
     @memcpy(frame[6..12], &dev.mac);
@@ -2173,7 +2186,19 @@ pub fn networkArp() u32 {
     if (!arp_reply.load(.acquire)) return 3; // no reply, by interrupt
     if (std.mem.eql(u8, &arp_gateway_mac, &[_]u8{ 0, 0, 0, 0, 0, 0 })) return 4;
     // Again, many times: the transmit buffers are given back and reused.
-    for (0..300) |_| dev.send(&frame) catch return 5;
+    for (0..300) |_| {
+        // A full transmit queue says `Busy`: the card has not given the
+        // buffers back yet. Then a moment, and again.
+        var tries: usize = 0;
+        while (true) : (tries += 1) {
+            dev.send(&frame) catch |e| {
+                if (e != error.Busy or tries > 100) return 5;
+                timer.sleepTicks(1);
+                continue;
+            };
+            break;
+        }
+    }
     return 0;
 }
 

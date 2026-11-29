@@ -27,6 +27,13 @@ pub const Rank = enum(u8) {
     /// `epoll_ctl`, the close of an open file and of an epoll instance,
     /// before the instance's own lock.
     epoll_registry,
+    /// A network card's receive queue (`virtio_net.zig`): held while it
+    /// gives a frame to the stack.
+    net_rx,
+    /// The network stack's state (`net/stack.zig`): taken with a frame
+    /// in hand, held while it sends (the card's transmit queue is a
+    /// condition lock, after it).
+    net_stack,
     /// A condition some thread waits for, with the wait queue for it: the
     /// keyboard buffer, a mutex's owner. The default.
     condition,
@@ -66,7 +73,7 @@ pub const Stack = extern struct {
     len: u32 = 0,
 
     /// More than the deepest nesting the lock order allows for.
-    pub const capacity = 18;
+    pub const capacity = 20;
 
     pub const PushError = error{
         /// The lock's rank is not higher than that of the innermost lock held.

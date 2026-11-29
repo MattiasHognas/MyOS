@@ -82,6 +82,8 @@ pub const kernel = struct {
     pub const readiness = @import("kernel/readiness.zig");
     pub const net = struct {
         pub const netdev = @import("kernel/net/netdev.zig");
+        pub const stack = @import("kernel/net/stack.zig");
+        pub const packet = @import("kernel/net/packet.zig");
     };
     pub const random_core = @import("kernel/random_core.zig");
     pub const syscall = @import("kernel/syscall.zig");
@@ -475,6 +477,7 @@ fn kmainOnStack() callconv(.c) noreturn {
             .link_up = drivers.virtio_net.linkUp,
             .poll = drivers.virtio_net.poll,
         });
+        kernel.net.stack.init(kernel.net.netdev.first().?);
     }
 
     idt.register(apic.TIMER_VECTOR, onTick);

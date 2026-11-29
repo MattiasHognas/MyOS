@@ -899,16 +899,24 @@ Decided 2026-11-27 (`design-beyond-linux.md`, decisions 1 and 2): completion ins
 - [x] Handle RX interrupts and link state.
   - Frames come in by the receive queue's interrupt; the link state is read when asked (`linkUp`).
 - [ ] Be told when the link changes (virtio's configuration-change interrupt, MSI-X entry 1), for the stack to know a cable is out.
+- [x] Received frames handled on the card's own thread, woken by the interrupt (as Linux's NAPI): the protocols run on its stack, not on whatever the interrupt landed on.
+- [ ] Under load, poll the receive queue with its interrupt off until it is empty (NAPI's budget), so a flood of frames costs one interrupt, not one each.
 - [x] Send/receive Ethernet frames in QEMU networking tests.
   - Every test boot has a virtio-net card on QEMU's user networking (`scripts/test-qemu.sh`; QEMU built with slirp, `scripts/install-qemu.sh`). The kernel test sends an ARP request for the gateway, 10.0.2.2, and gets its reply by interrupt; then 300 frames, so the transmit buffers come back and are reused.
 
 ### 12.2 Network protocols
-- [ ] Implement Ethernet frame parsing and ARP.
-- [ ] Implement IPv4 packets, validation, and checksums.
-- [ ] Add static IP/netmask/gateway configuration (QEMU user networking: 10.0.2.15/24, gateway 10.0.2.2).
+- [x] Implement Ethernet frame parsing and ARP.
+  - `net/packet.zig` (no kernel dependencies, host-tested in `tests/host/net_test.zig`): Ethernet, ARP packets and a 32-entry cache, oldest out first. `net/stack.zig` answers ARP requests for its address, keeps replies, asks again every 200 ms until answered.
+- [x] Implement IPv4 packets, validation, and checksums.
+  - Version, header length, total length against the frame, the header checksum (RFC 1071; tested against its example and a real header); options skipped; sent with don't-fragment.
+- [x] Add static IP/netmask/gateway configuration (QEMU user networking: 10.0.2.15/24, gateway 10.0.2.2).
+  - Set in `net/stack.zig` (`address`, `netmask`, `gateway`); the next hop is the destination on the subnet, else the gateway.
 - [ ] Add a DHCP client.
-- [ ] Implement ICMP echo (ping).
+- [x] Implement ICMP echo (ping).
+  - Requests answered; `stack.ping` for the kernel and its tests (QEMU's gateway answers it).
+- [ ] Reassemble IPv4 fragments (dropped for now: nothing sends them to a host doing path MTU discovery), with limits on memory held and time kept.
 - [ ] Implement UDP.
+  - Datagrams are read and written with the pseudo-header checksum (`packet.parseUdp`/`writeUdp`, host-tested); the stack does not deliver or send them yet (with ports, for DHCP and then sockets).
 - [ ] Implement TCP handshake, data exchange, close, retransmission, and timeouts: in Zig, smoltcp's state machine as the reference; NewReno, window scaling, timestamps, a real `TIME_WAIT`, keepalive; SACK later. Tested with packetdrill scripts from Linux's tests and a fuzzer on received packets.
 - [ ] Per-core connection tables and accept queues, steered by a hash of the address and port pairs; `SO_REUSEPORT` as the native model.
 - [ ] Replace the sorted list behind kernel timers (2.8) with a heap or a timer wheel before TCP arms several timers per connection.

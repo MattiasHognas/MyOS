@@ -1099,9 +1099,12 @@ pub fn setParked(n: usize, parked: bool) void {
             _ = enqueue(t);
         }
     }
-    if (!parked and c != percpu.current()) {
+    if (c != percpu.current()) {
+        // It may be halted: unparked, to look at the ready queue; parked,
+        // to leave the stack of a blocked thread it idles on (it goes to
+        // its idle thread, `switchToNext`).
         c.idle = false;
-        ipi.wake(c); // it is halted: have it look at the ready queue
+        ipi.wake(c);
     }
 }
 

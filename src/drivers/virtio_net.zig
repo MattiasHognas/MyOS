@@ -8,8 +8,11 @@
 //! memory: queue 0 receives (buffers posted for the device to fill),
 //! queue 1 transmits. Each buffer starts with a `virtio_net_hdr` of 12
 //! bytes (no offloads asked for). The device interrupts through MSI-X
-//! (`msix.zig`) when it has used receive buffers; the handler takes the
-//! frames and gives them to whoever listens (`net/netdev.zig`).
+//! (`msix.zig`) when it has used receive buffers; the interrupt only wakes
+//! the card's thread, which takes the frames and gives them to whoever
+//! listens (`net/netdev.zig`), as Linux's NAPI does: the protocols run on
+//! that thread's own stack, not on top of whatever the interrupt landed
+//! on.
 
 const std = @import("std");
 
@@ -20,6 +23,8 @@ const msix = @import("msix.zig");
 const pci = @import("pci.zig");
 const pmm = @import("../kernel/pmm.zig");
 const SpinLock = @import("../kernel/sync/spinlock.zig").SpinLock;
+const thread = @import("../kernel/thread.zig");
+const cpu = @import("../arch/x86_64/cpu.zig");
 
 const log = std.log.scoped(.virtio_net);
 
@@ -83,7 +88,7 @@ var tx: Queue = undefined;
 /// Transmit buffers in use (handed to the device and not given back).
 var tx_busy: [QUEUE_LEN]bool = @splat(false);
 var tx_lock: SpinLock = .{};
-var rx_lock: SpinLock = .{};
+var rx_lock: SpinLock = .{ .rank = .net_rx };
 
 pub var mac: [6]u8 = @splat(0);
 pub var ready: bool = false;
@@ -245,6 +250,7 @@ pub fn init() bool {
     asm volatile ("mfence" ::: .{ .memory = true });
     rx.notify.* = rx.index;
 
+    rx_thread = thread.spawn(rxWorker, null) catch return fail("no thread for it");
     ready = true;
     log.info("{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}, link {s}", .{ mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], if (linkUp()) "up" else "down" });
     return true;
@@ -296,10 +302,24 @@ fn reclaimTx() void {
     }
 }
 
-/// The receive queue's interrupt: each frame to the receiver, its buffer
-/// offered again.
+var rx_thread: ?*thread.Thread = null;
+var rx_pending: std.atomic.Value(bool) = .init(false);
+
+/// The receive queue's interrupt: the card's thread looks.
 fn onInterrupt(_: *idt.Frame) void {
-    poll();
+    rx_pending.store(true, .release);
+    if (rx_thread) |t| thread.wake(t);
+}
+
+/// The card's thread: what has come in, each time the interrupt says so.
+fn rxWorker() void {
+    _ = cpu.saveAndDisableInterrupts(); // `block` wants them off
+    while (true) {
+        while (!rx_pending.swap(false, .acq_rel)) thread.block();
+        cpu.restoreInterrupts(1 << 9);
+        poll();
+        _ = cpu.saveAndDisableInterrupts();
+    }
 }
 
 /// Take what the device has received (also called without an interrupt,
