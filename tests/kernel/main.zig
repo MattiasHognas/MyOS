@@ -1603,6 +1603,14 @@ fn wakeLatency() TestError!void {
 /// that comes back, masks, faults that become signals, the alternate
 /// stack, EINTR and SA_RESTART, rt_sigsuspend; and the ways a signal ends
 /// a program.
+var switches_at_load: usize = 0;
+
+fn switchAtLoad() void {
+    if (switches_at_load == 0) return;
+    switches_at_load -= 1;
+    root.kernel.thread.yield();
+}
+
 fn signals() TestError!void {
     _ = helpers.runProgram("/test/signals"); // warm up: the heap may grow
     const memory = helpers.footprint();
@@ -1610,6 +1618,17 @@ fn signals() TestError!void {
     if (code != 0) report("/test/signals failed check", code);
     try check(code == 0);
     try check(helpers.runPair("/test/signals"));
+    // And with the thread switched away from each time it has put an FP
+    // state in its save area and not loaded it yet (after the handler, and
+    // before it): what it put there is what it gets, not the registers'.
+    // (The first hundred times: each gives the program's other
+    // process, which spins, a time slice.)
+    switches_at_load = 100;
+    root.kernel.signal.before_load = &switchAtLoad;
+    const switched = helpers.runProgram("/test/signals");
+    root.kernel.signal.before_load = null;
+    if (switched != 0) report("/test/signals, switched at each load, failed check", switched orelse 999);
+    try check(switched == 0);
     inline for (.{ .{ "term", 128 + 15 }, .{ "kill", 128 + 9 }, .{ "resethand", 128 + 10 }, .{ "norestorer", 255 }, .{ "fault", 255 } }) |mode| {
         const status = helpers.runProgramArgs("/test/signals", &.{ "signals", mode[0] }, &.{}) orelse return error.Failed;
         if (status != mode[1]) report("/test/signals " ++ mode[0] ++ " exit status", status);

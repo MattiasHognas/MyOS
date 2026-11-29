@@ -69,6 +69,7 @@ pub const kernel = struct {
     pub const kstack = @import("kernel/kstack.zig");
     pub const pmm = @import("kernel/pmm.zig");
     pub const process = @import("kernel/process.zig");
+    pub const signal = @import("kernel/signal.zig");
     pub const random = @import("kernel/random.zig");
     pub const flock = @import("kernel/flock.zig");
     pub const stats = @import("kernel/stats.zig");

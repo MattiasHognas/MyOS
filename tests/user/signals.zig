@@ -200,6 +200,12 @@ var got_uc_flags: i32 = 0;
 var got_mxcsr: u32 = 0;
 var got_xmm0: u64 = 0;
 var set_rax: ?u64 = null;
+/// What the handler does to the FP image of the frame it returns through.
+var fp_change: enum { none, set_xmm0, drop, unmark, bad_pointer } = .none;
+/// Where the first SSE register is in an FP image (FXSAVE's layout), and
+/// where Linux's description of an XSAVE image begins.
+const XMM0_AT = 160;
+const SW_BYTES_AT = 464;
 var usr2_inside_usr1 = false;
 
 fn record(sig: i32, info: *SigInfo, uc: *UContext) callconv(.c) void {
@@ -229,6 +235,43 @@ fn record(sig: i32, info: *SigInfo, uc: *UContext) callconv(.c) void {
         : [v] "r" (@as(u64, 0x5555_5555_5555_5555)),
     );
     if (set_rax) |v| uc.mcontext.rax = v;
+    const fp = uc.mcontext.fpstate;
+    switch (fp_change) {
+        .none => {},
+        .set_xmm0 => @as(*align(1) u64, @ptrFromInt(fp + XMM0_AT)).* = 0x0BAD_CAFE_F00D_D00D,
+        .drop => uc.mcontext.fpstate = 0,
+        .unmark => @as(*align(1) u32, @ptrFromInt(fp + SW_BYTES_AT)).* = 0,
+        .bad_pointer => uc.mcontext.fpstate = 0x1000, // nothing is mapped there
+    }
+}
+
+fn setXmm0(v: u64) void {
+    asm volatile ("movq %[v], %%xmm0"
+        :
+        : [v] "r" (v),
+    );
+}
+
+fn xmm0() u64 {
+    return asm volatile ("movq %%xmm0, %[r]"
+        : [r] "=r" (-> u64),
+    );
+}
+
+fn setMxcsr(v: u32) void {
+    const value = v;
+    asm volatile ("ldmxcsr (%[p])"
+        :
+        : [p] "r" (&value),
+    );
+}
+
+fn readMxcsr() u32 {
+    var m: u32 = 0;
+    asm volatile ("stmxcsr %[m]"
+        : [m] "=m" (m),
+    );
+    return m;
 }
 
 fn onUsr1SendUsr2(sig: i32, info: *SigInfo, uc: *UContext) callconv(.c) void {
@@ -380,6 +423,57 @@ pub fn main() noreturn {
     );
     expect(xmm0_after == 0x1234_5678_9abc_def0, 9);
     expect(got_xmm0 == 0, 10); // and the handler did not see them
+
+    // The FP image in the frame is what comes back, as the handler left it.
+    // Changed: the interrupted code sees the change.
+    setXmm0(0x1111_2222_3333_4444);
+    fp_change = .set_xmm0;
+    _ = kill(SIGUSR1);
+    expect(xmm0() == 0x0BAD_CAFE_F00D_D00D, 200);
+    // Without Linux's description of an XSAVE image: the x87 and SSE part
+    // is still taken (and nothing behind it).
+    setXmm0(0x1111_2222_3333_4444);
+    setMxcsr(0x9F80); // flush to zero, so it is not the default
+    fp_change = .unmark;
+    _ = kill(SIGUSR1);
+    expect(xmm0() == 0x1111_2222_3333_4444, 201);
+    expect(readMxcsr() == 0x9F80, 209);
+    // No image at all: the state a new thread starts with.
+    fp_change = .drop;
+    _ = kill(SIGUSR1);
+    expect(xmm0() == 0 and readMxcsr() == 0x1F80, 202);
+    fp_change = .none;
+    // Many times over, while another process uses the same registers: each
+    // time the interrupted code has its own values back (the image goes
+    // between the thread's saved state and the frame with no copy between,
+    // also when the thread is switched away from in the middle).
+    const other = lib.syscall(Sys.fork, 0, 0, 0);
+    expect(!lib.isError(other), 203);
+    if (other == 0) {
+        var v: u64 = 0xAAAA_0000_0000_0000;
+        while (true) : (v +%= 1) setXmm0(v);
+    }
+    for (0..3000) |i| {
+        const mine = 0x7700_0000_0000_0000 | @as(u64, i);
+        setXmm0(mine);
+        _ = kill(SIGUSR1);
+        expect(xmm0() == mine and got_xmm0 == 0, 204);
+    }
+    expect(lib.syscall(Sys.kill, other, SIGKILL, 0) == 0, 205);
+    var other_status: i32 = 0;
+    _ = lib.syscall6(Sys.wait4, other, @intFromPtr(&other_status), 0, 0, 0, 0);
+    expect(other_status & 0x7f == SIGKILL, 206);
+    // An image that cannot be read: the end, as for a frame that cannot.
+    const doomed = lib.syscall(Sys.fork, 0, 0, 0);
+    expect(!lib.isError(doomed), 207);
+    if (doomed == 0) {
+        fp_change = .bad_pointer;
+        _ = kill(SIGUSR1);
+        lib.exit(0); // it survived
+    }
+    var doomed_status: i32 = 0;
+    _ = lib.syscall6(Sys.wait4, doomed, @intFromPtr(&doomed_status), 0, 0, 0, 0);
+    expect(doomed_status & 0x7f == SIGSEGV, 208);
 
     // --- Blocked: it waits, is pending, and comes when unblocked.
     got_count = 0;
