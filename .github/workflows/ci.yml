@@ -1,7 +1,14 @@
 name: CI
 
+# The tests run on pull requests: everything reaches main through one, so
+# what is on main has been built and tested as the pull request's merge
+# with main. A push to main (a merged pull request) only makes the
+# release; it does not build and test the same thing again. (A pull
+# request is tested against main as it was when its checks ran: bring its
+# branch up to date before merging if main has moved since.)
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -26,6 +33,7 @@ env:
 jobs:
   build-and-test:
     name: Build and test (${{ matrix.optimize }})
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -203,13 +211,13 @@ jobs:
           path: zig-out/test/*/serial*.log
           if-no-files-found: ignore
 
-  # Every push to main that passes all three build-and-test jobs becomes a
-  # GitHub release: tag v<major>.<minor>.<patch>, with the bootable ISO, the
-  # kernel ELF (symbols) and checksums attached. <major>.<minor> comes from
-  # the VERSION file, <patch> counts up automatically (scripts/next-version.sh).
+  # Every push to main (a merged pull request, whose checks were the
+  # build-and-test jobs above) becomes a GitHub release: tag
+  # v<major>.<minor>.<patch>, with the bootable ISO, the kernel ELF
+  # (symbols) and checksums attached. <major>.<minor> comes from the
+  # VERSION file, <patch> counts up automatically (scripts/next-version.sh).
   release:
     name: Release
-    needs: build-and-test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -331,6 +339,7 @@ jobs:
 
   coverage:
     name: Host test coverage
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # Coverage is informational; a kcov problem must not block merges.

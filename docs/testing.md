@@ -316,16 +316,22 @@ cannot read the debug info of Zig's self-hosted x86 backend (used by
 
 ## CI
 
-`.github/workflows/ci.yml` runs on every push and pull request:
+Changes reach `main` through pull requests. `.github/workflows/ci.yml`
+runs the tests on a pull request, and only the release on a push to `main`
+(a merged pull request): what was tested is not built and tested again.
 
-- **Build and test** (Debug, ReleaseSafe, ReleaseFast): builds the kernel and
+- **Build and test** (Debug, ReleaseSafe, ReleaseFast; pull requests): builds the kernel and
   apps, runs the host tests, the stack frame check and all QEMU scenarios, builds the docs (Debug only),
   and uploads the serial logs if anything fails.
-- **Release** (pushes to `main` only, after all three build-and-test jobs
-  pass): tags the commit and publishes a GitHub release. See
-  [releases](development.md#releases).
-- **Host test coverage**: runs `zig build coverage` and uploads the report.
+- **Host test coverage** (pull requests): runs `zig build coverage` and uploads the report.
   Informational; it does not fail the workflow.
+- **Release** (pushes to `main` only): tags the commit and publishes a
+  GitHub release. See [releases](development.md#releases).
+
+A pull request's checks test its merge with `main` as `main` was when they
+ran. If `main` has moved since, bring the branch up to date (which runs
+the checks again) before merging: two changes that each pass can still
+break each other.
 
 To check that a failing run publishes its serial logs, start the workflow by
 hand with **simulate failure** enabled (Actions → CI → Run workflow, or
