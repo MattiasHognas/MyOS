@@ -523,6 +523,7 @@ Every syscall added here takes Linux's number, signature and struct layout (`sta
 - [x] Build a few small C utilities with a stock Linux musl toolchain and run them (this replaces the libc port of the former milestone 7). `wc` and `head` (`app/c/`), statically linked against musl by the build, in `/usr/bin` and in pipelines with the Zig programs.
   - Since 2026-11-29 `wc` and `head` are Zig like the rest (`app/bin/`): the system's own programs are Zig only. C programs built for Linux are still run as test fixtures (`tests/fixtures/src/hello.c`, `threads.c`, and from the shell `/fixtures/musl-hello-static`).
 - [x] Test commands, paths, redirection and pipelines with scripted shell sessions in QEMU (input via serial, output checked in the log). Scenario `shell` (`scripts/test-qemu.sh`, `tests/shell/session.txt`): `init` and the shell as a user boots them, a session typed over the serial line and its output checked.
+- [ ] The shell puts `$?` (and variables) into a whole line before it runs any of it: `false; echo $?` says the status from before the line. Expand each command's words when it is about to run, as `sh` does. (Found 2026-11-30.)
 
 ### 6.4 Process control and time
 - [x] Decide how programs are started, and replace the private `run` syscall: either `clone(CLONE_VM|CLONE_VFORK)` plus `execve` (what musl's `posix_spawn` uses; no `fork` or copy-on-write needed), or one private spawn syscall kept outside Linux's numbers. Decided: both, as on Linux. `fork` copies the address space (eagerly for now; copy-on-write is in 13), `vfork` and `CLONE_VM` get a copy too, and `execve` replaces the program. `myos_run` is gone; `app/lib.zig`'s `run` is `fork`, `execve` and `wait4`, with a close-on-exec pipe for the error, as `posix_spawn` does it.
@@ -992,8 +993,12 @@ Decided 2026-11-27 (`design-beyond-linux.md`, decisions 1 and 2): completion ins
 - [x] The test image is 173 MB with the .NET fixtures, in a machine of 256 MB: 90 MiB free at boot. Keep the big fixtures out of the image that the memory tests run in, or give the test machine more memory, before another large fixture comes.
   - Done 2026-11-30: the test machine has 384 MiB (`scripts/test-qemu.sh`). With 256 the ASP.NET Core case brought free memory down to 9 or 10 MiB, and a Debug job in CI ran out; with 384 about 140 MiB stay free. The case prints the memory free before it and at the least (`pmm.least_free`), and a process ended for want of memory is reported with its pages, its limit and the machine's free pages.
 - [ ] The ASP.NET Core case is run once and its memory is not compared (the other server cases run twice and compare): do so once the .NET runtime's start is faster under emulation or the watchdog is per case.
-- [ ] Implement `ping` and a small TCP client.
-- [ ] Implement a minimal HTTP client or server.
+- [x] A small TCP client.
+  - Done 2026-11-30: `nc address port` and `nc -l port` (`app/bin/nc.zig`): bytes both ways between standard input and output and a TCP connection, made or waited for; the sending side shut when standard input ends.
+- [x] Implement a minimal HTTP client or server.
+  - Done 2026-11-30: `curl [-i] [-f] http://address[:port][/path]` (`app/bin/curl.zig`): a page fetched with HTTP/1.0 and written to standard output, with the real one's exit statuses for what it does. What the two read as text (`app/net_text.zig`) is tested on the host; the shell scenario runs `nc` against `nc` and `curl` against an answer served by `nc`, over the loopback address.
+- [ ] Implement `ping` (ICMP echo from a program: Linux's unprivileged `socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)`).
+- [ ] `nc` and `curl` take IPv4 addresses only: names once they can be looked up (the resolver task above); `curl` with HTTP/1.1 (chunks, a connection kept), redirects followed, other methods and a body to send; `nc -u` for UDP.
 - [x] Add network integration tests with a host-side peer.
   - `tools/net-peer`, started by `scripts/test-qemu.sh` for every suite boot: an echo server and a caller; used by the kernel's own TCP test and by `/test/sockets`.
 

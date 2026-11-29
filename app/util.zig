@@ -64,6 +64,17 @@ pub fn message(e: u16) []const u8 {
         38 => "Function not implemented",
         39 => "Directory not empty",
         40 => "Too many levels of symbolic links",
+        88 => "Socket operation on non-socket",
+        97 => "Address family not supported by protocol",
+        98 => "Address already in use",
+        99 => "Cannot assign requested address",
+        101 => "Network is unreachable",
+        104 => "Connection reset by peer",
+        106 => "Transport endpoint is already connected",
+        107 => "Transport endpoint is not connected",
+        110 => "Connection timed out",
+        111 => "Connection refused",
+        113 => "No route to host",
         else => "Unknown error",
     };
 }
@@ -108,6 +119,88 @@ pub fn writeAll(fd: usize, bytes: []const u8) bool {
         done += n;
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// The network: TCP over IPv4.
+
+/// `struct sockaddr_in`.
+const SockaddrIn = extern struct {
+    family: u16 = 2, // AF_INET
+    port: [2]u8 = .{ 0, 0 }, // in network order
+    addr: [4]u8 = .{ 0, 0, 0, 0 },
+    zero: [8]u8 = @splat(0),
+};
+
+fn sockaddr(addr: [4]u8, port: u16) SockaddrIn {
+    var a: SockaddrIn = .{ .addr = addr };
+    std.mem.writeInt(u16, &a.port, port, .big);
+    return a;
+}
+
+/// A TCP socket (`socket(AF_INET, SOCK_STREAM, 0)`).
+pub fn tcpSocket() usize {
+    return sys3(.socket, 2, 1, 0);
+}
+
+/// Connect `fd` to `addr`:`port`, waiting until it is, or has failed.
+pub fn connectTcp(fd: usize, addr: [4]u8, port: u16) usize {
+    const a = sockaddr(addr, port);
+    while (true) {
+        const rc = sys3(.connect, fd, @intFromPtr(&a), @sizeOf(SockaddrIn));
+        if (isErr(rc) and errnoOf(rc) == 4) continue; // EINTR
+        return rc;
+    }
+}
+
+/// Bind `fd` to `addr`:`port`, with `SO_REUSEADDR` as servers have it (a
+/// port can be taken again right after its last user).
+pub fn bindTcp(fd: usize, addr: [4]u8, port: u16) usize {
+    const one: u32 = 1;
+    _ = linux.syscall5(.setsockopt, fd, 1, 2, @intFromPtr(&one), 4); // SOL_SOCKET, SO_REUSEADDR
+    const a = sockaddr(addr, port);
+    return sys3(.bind, fd, @intFromPtr(&a), @sizeOf(SockaddrIn));
+}
+
+pub fn listen(fd: usize, backlog: usize) usize {
+    return sys2(.listen, fd, backlog);
+}
+
+/// The next connection made to the listening socket `fd`.
+pub fn accept(fd: usize) usize {
+    return sys3(.accept, fd, 0, 0);
+}
+
+pub const SHUT_WR = 1;
+
+pub fn shutdown(fd: usize, how: usize) usize {
+    return sys2(.shutdown, fd, how);
+}
+
+/// Send all of `bytes` on the socket `fd`; false if it could not. (As
+/// `writeAll`, but a closed connection is an error here, not a signal
+/// that ends the program without a word.)
+pub fn sendAll(fd: usize, bytes: []const u8) bool {
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const n = linux.syscall6(.sendto, fd, @intFromPtr(bytes.ptr + done), bytes.len - done, 0x4000, 0, 0); // MSG_NOSIGNAL
+        if (isErr(n)) {
+            if (errnoOf(n) == 4) continue; // EINTR
+            return false;
+        }
+        done += n;
+    }
+    return true;
+}
+
+/// `struct pollfd`.
+pub const PollFd = extern struct { fd: i32, events: i16, revents: i16 };
+pub const POLLIN = 1;
+
+/// Wait until one of `fds` has what was asked of it, or `timeout_ms`
+/// have passed (-1: for ever). How many have, or an error.
+pub fn poll(fds: []PollFd, timeout_ms: i32) usize {
+    return sys3(.poll, @intFromPtr(fds.ptr), fds.len, @bitCast(@as(isize, timeout_ms)));
 }
 
 /// Formatted output to `fd`, in pieces of at most 1 KiB each.

@@ -105,10 +105,15 @@ pub fn build(b: *std.Build) void {
         .target = linux_target,
         .optimize = app_optimize,
     });
+    const net_text = b.createModule(.{
+        .root_source_file = b.path("app/net_text.zig"),
+        .target = linux_target,
+        .optimize = app_optimize,
+    });
     inline for (.{
         "sh", "init",  "echo", "cat",   "ls",    "pwd", "mkdir", "rmdir",
         "rm", "clear", "true", "false", "sleep", "env", "kill",  "ps",
-        "wc", "head",
+        "wc", "head",  "nc",   "curl",
     }) |name| {
         const exe = b.addExecutable(.{
             .name = "bin-" ++ name,
@@ -121,6 +126,7 @@ pub fn build(b: *std.Build) void {
         });
         exe.root_module.addImport("util", util);
         exe.root_module.addImport("sh_words", sh_words);
+        exe.root_module.addImport("net_text", net_text);
         b.installArtifact(exe); // scripts/build.sh puts zig-out/bin/bin-<name> at /usr/bin/<name>
     }
     // The benchmark of tools/bench, as /usr/bin/bench: always optimized,
@@ -366,6 +372,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "timer_queue", "src/kernel/sync/timer_queue.zig" },
         .{ "startup_stack", "src/kernel/startup_stack.zig" },
         .{ "sh_words", "app/sh_words.zig" },
+        .{ "net_text", "app/net_text.zig" },
         .{ "vm_regions", "src/kernel/vm_regions.zig" },
         .{ "tar", "src/kernel/fs/tar.zig" },
         .{ "ramfs", "src/kernel/fs/ramfs.zig" },

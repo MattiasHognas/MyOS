@@ -568,6 +568,18 @@ run_scenario() {
             expect_line '^or-branch$'
             expect_line '^and-branch$'
             expect_line '^single \$HOME double /root$'
+            # nc and curl over the loopback address.
+            expect_line '^served-over-tcp$'
+            expect_line '^sent-by-the-client$'
+            expect_line '^HTTP/1.0 200 OK$'
+            expect_line '^Content-Type: text/plain$'
+            expect_line '^page-over-http$'
+            expect_line '^GET /some/page HTTP/1.0'
+            expect_line '^curl: failed to connect to 127.0.0.1 port 7072: Connection refused$'
+            expect_line '^curl-status 7$'
+            expect_line '^curl: only http:// is spoken here'
+            expect_line '^curl-status 3$'
+            expect_line "^nc: '10.0.0.300' is not an IPv4 address"
             expect_line '^user root root /bin/sh /tmp$' # what init gives every program
             expect_line '^  PID  PPID S CMD$'
             expect_line '^hello editing$'
