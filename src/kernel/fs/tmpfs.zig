@@ -58,7 +58,31 @@ const ops = vfs.Ops{
     .map_page = mapPage,
     .hold_map = holdMap,
     .set_mode = setNodeMode,
+    .set_owner = setNodeOwner,
 };
+
+fn setNodeOwner(node: *const vfs.Node, uid: ?u32, gid: ?u32) vfs.Error!void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    const f = fileOf(node);
+    if (uid) |u| f.uid = u;
+    if (gid) |g| f.gid = g;
+    f.ctime = now();
+}
+
+fn ownerOf(_: *anyopaque, path: []const u8) ?[2]u32 {
+    if (path.len == 1) return .{ 0, 0 }; // the mount point: root's
+    const held = lock.acquire();
+    defer lock.release(held);
+    return fs.ownerOf(path);
+}
+
+fn setOwner(_: *anyopaque, path: []const u8, uid: ?u32, gid: ?u32) vfs.Error!void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    fs.setOwner(path, uid, gid) catch |e| return toVfs(e);
+    if (fs.fileAt(path)) |f| f.ctime = now();
+}
 
 fn setNodeMode(node: *const vfs.Node, mode: u16) vfs.Error!void {
     const held = lock.acquire();
@@ -129,6 +153,8 @@ pub fn init() vfs.Fs {
         .link = link,
         .mode_of = modeOf,
         .set_mode = setMode,
+        .owner_of = ownerOf,
+        .set_owner = setOwner,
     };
 }
 
@@ -222,7 +248,7 @@ fn meta(node: *const vfs.Node) vfs.Meta {
     const held = lock.acquire();
     defer lock.release(held);
     const f = fileOf(node);
-    return .{ .atime = f.atime, .mtime = f.mtime, .ctime = f.ctime, .nlink = f.nlink, .mode = f.mode };
+    return .{ .atime = f.atime, .mtime = f.mtime, .ctime = f.ctime, .nlink = f.nlink, .mode = f.mode, .uid = f.uid, .gid = f.gid };
 }
 
 fn setTimes(node: *const vfs.Node, atime: ?i64, mtime: ?i64) vfs.Error!void {

@@ -556,6 +556,7 @@ fn sysMkdir(dirfd: u64, path_ptr: u64, mode: u64) u64 {
     if (named(given.text) != .none) return err(.EXIST);
     vfs.mkdir(given.text) catch |e| return vfsError(e);
     if (thread.current().process) |p| vfs.setMode(given.text, createMode(p, mode)) catch {};
+    ownCreated(given.text);
     kinotify.notify(given.text, kinotify.IN.CREATE, 0, true);
     return 0;
 }
@@ -661,17 +662,11 @@ fn sysChmod(dirfd: u64, path_ptr: u64, mode: u64, flags: u64) u64 {
     return 0;
 }
 
-/// The `chown` family, as in a rootless container whose one mapped user
-/// and group are 0: giving a file to 0 (or leaving it, -1) succeeds where
-/// its filesystem can be written (`EROFS` elsewhere), any other ID is
-/// one that does not exist here (`EINVAL`). There are no owners to keep,
-/// so nothing changes but the change time (12.0 brings identities).
-fn ownerOk(uid: u64, gid: u64) bool {
-    const u: u32 = @truncate(uid);
-    const g: u32 = @truncate(gid);
-    return (u == 0 or u == 0xFFFF_FFFF) and (g == 0 or g == 0xFFFF_FFFF);
-}
-
+/// The `chown` family: a file's owner and group (`-1` leaves one as it
+/// is), kept where its filesystem keeps them (`/tmp`; `EROFS` elsewhere).
+/// As on Linux: an effective user 0 may give any; another may give its
+/// own file to a group it is in, and nothing else (`EPERM`). Links are
+/// followed but by `lchown` and `AT_SYMLINK_NOFOLLOW`.
 fn sysChown(dirfd: u64, path_ptr: u64, uid: u64, gid: u64, flags: u64, follow: bool) u64 {
     if (flags & ~@as(u64, abi.AT_SYMLINK_NOFOLLOW | abi.AT_EMPTY_PATH) != 0) return err(.INVAL);
     if (flags & abi.AT_EMPTY_PATH != 0) {
@@ -688,8 +683,10 @@ fn sysChown(dirfd: u64, path_ptr: u64, uid: u64, gid: u64, flags: u64, follow: b
     defer given.deinit();
     const what = named(given.text);
     if (what == .none) return missing(given.text);
-    if (!ownerOk(uid, gid)) return err(.INVAL);
     if (!vfs.isWritablePath(given.text)) return err(.ROFS);
+    const now = vfs.ownerOf(given.text) orelse return err(.ROFS);
+    const change = ownerChange(now, uid, gid) orelse return err(.PERM);
+    vfs.setOwner(given.text, change[0], change[1]) catch |e| return vfsError(e);
     kinotify.notify(given.text, kinotify.IN.ATTRIB, 0, what == .directory);
     return 0;
 }
@@ -698,12 +695,53 @@ fn sysFchown(fd: u64, uid: u64, gid: u64) u64 {
     if (lacks(fd, "attrs")) return err(.PERM);
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
-    if (!ownerOk(uid, gid)) return err(.INVAL);
-    return switch (of.kind) {
-        .file => if (of.generated == null and vfs.isWritable(&of.node)) 0 else err(.ROFS),
-        .directory => if (vfs.isWritablePath(of.path)) 0 else err(.ROFS),
-        else => 0, // a pipe's or a socket's: an inode of their own, as on Linux
-    };
+    switch (of.kind) {
+        .file => {
+            if (of.generated != null or !vfs.isWritable(&of.node)) return err(.ROFS);
+            const m = vfs.metaOf(&of.node) orelse return err(.ROFS);
+            const change = ownerChange(.{ m.uid, m.gid }, uid, gid) orelse return err(.PERM);
+            vfs.setNodeOwner(&of.node, change[0], change[1]) catch |e| return vfsError(e);
+            return 0;
+        },
+        .directory => {
+            if (!vfs.isWritablePath(of.path)) return err(.ROFS);
+            const now = vfs.ownerOf(of.path) orelse return err(.ROFS);
+            const change = ownerChange(now, uid, gid) orelse return err(.PERM);
+            vfs.setOwner(of.path, change[0], change[1]) catch |e| return vfsError(e);
+            return 0;
+        },
+        else => return 0, // a pipe's or a socket's: an inode of their own, as on Linux
+    }
+}
+
+/// What a `chown` of something owned by `now` (user, group) to `uid` and
+/// `gid` (`-1`: as it is) sets, or null if the caller may not.
+fn ownerChange(now: [2]u32, uid: u64, gid: u64) ?[2]?u32 {
+    const u: ?u32 = if (@as(u32, @truncate(uid)) == 0xFFFF_FFFF) null else @truncate(uid);
+    const g: ?u32 = if (@as(u32, @truncate(gid)) == 0xFFFF_FFFF) null else @truncate(gid);
+    const cred = credNow();
+    const me = cred.uid[proc.Cred.EFFECTIVE];
+    if (me == 0) return .{ u, g };
+    // Not privileged: the owner stays, and only the owner may move its
+    // file to one of its own groups.
+    if (u) |id| if (id != now[0]) return null;
+    if (g) |id| {
+        if (me != now[0]) return null;
+        const mine = id == cred.gid[proc.Cred.EFFECTIVE] or for (cred.groups[0..cred.ngroups]) |one| {
+            if (one == id) break true;
+        } else false;
+        if (!mine) return null;
+    }
+    return .{ u, g };
+}
+
+/// Give what `path` (just made) the caller's effective user and group,
+/// as its owner.
+fn ownCreated(path: []const u8) void {
+    const cred = credNow();
+    const u = cred.uid[proc.Cred.EFFECTIVE];
+    const g = cred.gid[proc.Cred.EFFECTIVE];
+    if (u != 0 or g != 0) vfs.setOwner(path, u, g) catch {};
 }
 
 /// `umask`: set the calling process's creation mask, return the old one.
@@ -1069,6 +1107,7 @@ noinline fn openNamed(given: *const Path, flags: u64, mode: u64) u64 {
             opened.writable = access != abi.O.RDONLY;
             opened.append = flags & abi.O.APPEND != 0;
             vfs.setNodeMode(&opened.node, createMode(p, mode)) catch {};
+            ownCreated(path);
             kinotify.notify(path, kinotify.IN.CREATE, 0, false);
         },
         .directory => {
@@ -1476,6 +1515,10 @@ fn directoryStat(path: []const u8) abi.Stat {
     // Its own bits where they are kept (`/tmp`), else those of what
     // cannot be changed.
     st.mode = abi.S.IFDIR | @as(u32, vfs.modeOf(path) orelse 0o555);
+    if (vfs.ownerOf(path)) |o| {
+        st.uid = o[0];
+        st.gid = o[1];
+    }
     st.nlink = 2;
     st.dev = 1;
     st.ino = 2;
@@ -1518,6 +1561,8 @@ fn fileStat(node: vfs.Node) abi.Stat {
     // Its times where its filesystem keeps them (`/tmp`); those of the
     // image are when the system started.
     if (vfs.metaOf(&node)) |m| {
+        st.uid = m.uid;
+        st.gid = m.gid;
         st.atime = timeSpecOf(m.atime);
         st.mtime = timeSpecOf(m.mtime);
         st.ctime = timeSpecOf(m.ctime);
@@ -1830,6 +1875,10 @@ noinline fn statNamed(given: *const Path, flags: u64) StatResult {
         .fifo => |id| blk: {
             var fifo_st: abi.Stat = .{};
             fifo_st.mode = abi.S.IFIFO | @as(u32, vfs.modeOf(path) orelse 0o644);
+            if (vfs.ownerOf(path)) |o| {
+                fifo_st.uid = o[0];
+                fifo_st.gid = o[1];
+            }
             fifo_st.dev = 3;
             fifo_st.ino = id;
             fifo_st.blksize = 4096;
@@ -1877,6 +1926,7 @@ fn sysMknod(dirfd: u64, path_ptr: u64, mode: u64) u64 {
         0o010000 => blk: {
             vfs.makeFifo(given.text, kfifo.newId()) catch |e| break :blk vfsError(e);
             if (thread.current().process) |p| vfs.setMode(given.text, createMode(p, mode)) catch {};
+            ownCreated(given.text);
             kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
             break :blk 0;
         },
@@ -1884,6 +1934,7 @@ fn sysMknod(dirfd: u64, path_ptr: u64, mode: u64) u64 {
         0, 0o100000 => blk: {
             const node = vfs.create(given.text) catch |e| break :blk vfsError(e);
             if (thread.current().process) |p| vfs.setNodeMode(&node, createMode(p, mode)) catch {};
+            ownCreated(given.text);
             vfs.release(&node);
             kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
             break :blk 0;
@@ -3804,12 +3855,130 @@ fn sysFstatfs(fd: u64, ptr: u64) u64 {
 }
 
 /// `getresuid` and `getresgid`: real, effective and saved IDs, all 0.
-fn sysGetres(a: u64, b: u64, c: u64) u64 {
-    for ([_]u64{ a, b, c }) |ptr| {
-        if (!toUser(ptr, @as(u32, 0))) return err(.FAULT);
+/// The calling process's users and groups (all 0 for a kernel thread).
+fn credNow() proc.Cred {
+    const p = thread.current().process orelse return .{};
+    return proc.credOf(p);
+}
+
+/// One of the calling process's IDs. Not inlined: a `Cred` copied into
+/// `dispatchCall` for each of the calls that ask would be in every system
+/// call's frame.
+noinline fn idNow(which: enum { uid, gid }, index: usize) u64 {
+    const cred = credNow();
+    return if (which == .uid) cred.uid[index] else cred.gid[index];
+}
+
+/// `getresuid`, `getresgid`: real, effective and saved.
+fn sysGetres(a: u64, b: u64, c: u64, which: enum { uid, gid }) u64 {
+    const cred = credNow();
+    const ids = if (which == .uid) cred.uid else cred.gid;
+    for ([_]u64{ a, b, c }, ids) |ptr, id| {
+        if (!toUser(ptr, id)) return err(.FAULT);
     }
     return 0;
 }
+
+/// `getgroups(size, list)`: the supplementary groups; with `size` 0 only
+/// how many. `EINVAL` if `size` is less than that.
+fn sysGetgroups(size: u64, list: u64) u64 {
+    const cred = credNow();
+    const n: u64 = cred.ngroups;
+    if (size == 0) return n;
+    if (size < n) return err(.INVAL);
+    for (cred.groups[0..cred.ngroups], 0..) |g, i| {
+        if (!toUser(list + i * 4, g)) return err(.FAULT);
+    }
+    return n;
+}
+
+/// -1 as an ID: unchanged.
+const NONE: u64 = 0xFFFF_FFFF;
+
+/// `setuid`, `setreuid`, `setresuid` and their group forms, as POSIX and
+/// Linux have them, with an effective user 0 for the privilege Linux
+/// calls `CAP_SETUID` (and `CAP_SETGID`): it may set any IDs (`setuid`
+/// sets all three); others only ones they hold (the real, effective or
+/// saved one), else `EPERM`. `setreuid` sets the saved one to the new
+/// effective one when the real one is given or the effective one changes
+/// to other than the old real one.
+fn sysSetid(which: enum { uid, gid }, form: enum { set, re, res }, a: u64, b: u64, c: u64) u64 {
+    const p = thread.current().process orelse return err(.NOSYS);
+    const Change = struct {
+        which: @TypeOf(which),
+        form: @TypeOf(form),
+        args: [3]?u32,
+        pub fn change(self: @This(), cred: *proc.Cred) error{NotPermitted}!void {
+            const privileged = cred.uid[proc.Cred.EFFECTIVE] == 0;
+            const ids = if (self.which == .uid) &cred.uid else &cred.gid;
+            const old = ids.*;
+            const held = struct {
+                fn f(o: [3]u32, id: u32) bool {
+                    return id == o[0] or id == o[1] or id == o[2];
+                }
+            }.f;
+            switch (self.form) {
+                .set => {
+                    const id = self.args[0].?;
+                    if (privileged) {
+                        ids.* = .{ id, id, id };
+                    } else if (id == old[0] or id == old[2]) {
+                        ids[proc.Cred.EFFECTIVE] = id;
+                    } else return error.NotPermitted;
+                },
+                .re => {
+                    const r = self.args[0];
+                    const e = self.args[1];
+                    if (!privileged) {
+                        if (r) |id| if (id != old[0] and id != old[1]) return error.NotPermitted;
+                        if (e) |id| if (!held(old, id)) return error.NotPermitted;
+                    }
+                    if (r) |id| ids[proc.Cred.REAL] = id;
+                    if (e) |id| ids[proc.Cred.EFFECTIVE] = id;
+                    if (r != null or (e != null and e.? != old[0])) ids[proc.Cred.SAVED] = ids[proc.Cred.EFFECTIVE];
+                },
+                .res => {
+                    if (!privileged) {
+                        for (self.args) |arg| if (arg) |id| if (!held(old, id)) return error.NotPermitted;
+                    }
+                    for (self.args, 0..) |arg, k| if (arg) |id| {
+                        ids[k] = id;
+                    };
+                },
+            }
+        }
+    };
+    const arg = struct {
+        fn f(v: u64) ?u32 {
+            const id: u32 = @truncate(v);
+            return if (id == 0xFFFF_FFFF) null else id;
+        }
+    }.f;
+    if (form == .set and arg(a) == null) return err(.INVAL);
+    proc.changeCred(p, Change{ .which = which, .form = form, .args = .{ arg(a), arg(b), arg(c) } }) catch return err(.PERM);
+    return 0;
+}
+
+/// `setgroups(size, list)`: the supplementary groups, for an effective
+/// user 0 only (`EPERM`); at most `Cred.MAX_GROUPS` (`EINVAL`).
+fn sysSetgroups(size: u64, list: u64) u64 {
+    const p = thread.current().process orelse return err(.NOSYS);
+    if (size > proc.Cred.MAX_GROUPS) return err(.INVAL);
+    var groups: [proc.Cred.MAX_GROUPS]u32 = undefined;
+    for (0..size) |i| groups[i] = fromUser(u32, list + i * 4) orelse return err(.FAULT);
+    const Change = struct {
+        groups: [proc.Cred.MAX_GROUPS]u32,
+        n: u8,
+        pub fn change(self: @This(), cred: *proc.Cred) error{NotPermitted}!void {
+            if (cred.uid[proc.Cred.EFFECTIVE] != 0) return error.NotPermitted;
+            cred.groups = self.groups;
+            cred.ngroups = self.n;
+        }
+    };
+    proc.changeCred(p, Change{ .groups = groups, .n = @intCast(size) }) catch return err(.PERM);
+    return 0;
+}
+
 
 fn sysStatfs(path_ptr: u64, ptr: u64) u64 {
     var given = switch (Path.from(CWD, path_ptr)) {
@@ -4097,9 +4266,24 @@ fn dispatchCall(f: *arch.Frame) void {
         // given, not from who it is): every process is user 0 and group
         // 0, which is also who `stat` says owns every file, with no
         // supplementary groups.
-        Sys.getuid, Sys.geteuid, Sys.getgid, Sys.getegid => 0,
-        Sys.getgroups => 0,
-        Sys.getresuid, Sys.getresgid => sysGetres(f.rdi, f.rsi, f.rdx),
+        Sys.getuid => idNow(.uid, proc.Cred.REAL),
+        Sys.geteuid => idNow(.uid, proc.Cred.EFFECTIVE),
+        Sys.getgid => idNow(.gid, proc.Cred.REAL),
+        Sys.getegid => idNow(.gid, proc.Cred.EFFECTIVE),
+        Sys.getgroups => sysGetgroups(f.rdi, f.rsi),
+        Sys.getresuid => sysGetres(f.rdi, f.rsi, f.rdx, .uid),
+        Sys.getresgid => sysGetres(f.rdi, f.rsi, f.rdx, .gid),
+        Sys.setuid => sysSetid(.uid, .set, f.rdi, NONE, NONE),
+        Sys.setgid => sysSetid(.gid, .set, f.rdi, NONE, NONE),
+        Sys.setreuid => sysSetid(.uid, .re, f.rdi, f.rsi, NONE),
+        Sys.setregid => sysSetid(.gid, .re, f.rdi, f.rsi, NONE),
+        Sys.setresuid => sysSetid(.uid, .res, f.rdi, f.rsi, f.rdx),
+        Sys.setresgid => sysSetid(.gid, .res, f.rdi, f.rsi, f.rdx),
+        Sys.setgroups => sysSetgroups(f.rdi, f.rsi),
+        // The filesystem's identity is the effective one here: the old one
+        // is returned, as Linux does, and nothing else changes.
+        Sys.setfsuid => idNow(.uid, proc.Cred.EFFECTIVE),
+        Sys.setfsgid => idNow(.gid, proc.Cred.EFFECTIVE),
         Sys.mlock, Sys.munlock => sysMlock(f.rdi, f.rsi),
         Sys.kill => sysKill(f.rdi, f.rsi),
         Sys.tgkill => sysTgkill(f.rdi, f.rsi, f.rdx),

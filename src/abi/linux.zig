@@ -234,6 +234,16 @@ pub const Sys = struct {
     pub const getgroups = 115;
     pub const getresuid = 118;
     pub const getresgid = 120;
+    /// The `set*id` calls and `setgroups`.
+    pub const setuid = 105;
+    pub const setgid = 106;
+    pub const setreuid = 113;
+    pub const setregid = 114;
+    pub const setgroups = 116;
+    pub const setresuid = 117;
+    pub const setresgid = 119;
+    pub const setfsuid = 122;
+    pub const setfsgid = 123;
     /// `mlock(addr, length) -> 0` and `munlock`: memory is never paged out.
     pub const mlock = 149;
     pub const munlock = 150;

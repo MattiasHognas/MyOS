@@ -286,11 +286,12 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.chmod, @intFromPtr("hello"), 0o755, 0) == 0, 175);
     expect(lib.syscall(Sys.access, @intFromPtr("hello"), abi.ACCESS.X_OK, 0) == 0, 176);
     expect(lib.run("hello") == 0 and lib.run("./hello") == 0, 103);
-    // chown as in a rootless container: to 0 (or -1, unchanged) yes,
-    // to an ID that does not exist here no; the image cannot change.
+    // chown: to 0, or -1 (unchanged); to another user; the image cannot
+    // change.
     expect(lib.syscall(Sys.chown, @intFromPtr("hello"), 0, 0) == 0, 177);
     expect(lib.syscall(Sys.chown, @intFromPtr("hello"), 0xFFFF_FFFF, 0xFFFF_FFFF) == 0, 178);
-    expect(lib.syscall(Sys.chown, @intFromPtr("hello"), 1000, 0) == lib.err(.INVAL), 179);
+    // Root gives it to anyone; `stat` says so (`/test/ids` has the rest).
+    expect(lib.syscall(Sys.chown, @intFromPtr("hello"), 1000, 7) == 0 and stat("hello").?.uid == 1000 and stat("hello").?.gid == 7, 179);
     expect(lib.syscall(Sys.lchown, @intFromPtr("hello"), 0, 0) == 0, 180);
     expect(lib.syscall(Sys.chown, @intFromPtr("/bin/hello"), 0, 0) == lib.err(.ROFS), 181);
     expect(lib.syscall(Sys.chown, @intFromPtr("missing"), 0, 0) == lib.err(.NOENT), 182);
@@ -298,7 +299,7 @@ pub fn main() noreturn {
     expect(lib.syscall6(Sys.fchownat, CWD, @intFromPtr("hello"), 0, 0, 0x8000, 0) == lib.err(.INVAL), 184);
     {
         const hfd = open("hello", O.RDONLY);
-        expect(lib.syscall(Sys.fchown, hfd, 0, 0) == 0 and lib.syscall(Sys.fchown, hfd, 5, 5) == lib.err(.INVAL), 185);
+        expect(lib.syscall(Sys.fchown, hfd, 5, 5) == 0 and stat("hello").?.uid == 5 and lib.syscall(Sys.fchown, hfd, 0, 0) == 0 and stat("hello").?.uid == 0, 185);
         _ = lib.close(hfd);
     }
     put("hello", "not a program any more");

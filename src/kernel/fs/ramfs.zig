@@ -68,6 +68,9 @@ pub fn RamFs(comptime Blocks: type) type {
             ctime: i64 = 0,
             /// Its permission bits (`chmod`), shared by its names.
             mode: u16 = 0o644,
+            /// Its owner and group (`chown`), shared by its names.
+            uid: u32 = 0,
+            gid: u32 = 0,
         };
 
         const Entry = struct {
@@ -81,8 +84,11 @@ pub fn RamFs(comptime Blocks: type) type {
             /// For a symbolic link: what it points to. Owned.
             link: ?[]u8 = null,
             /// The permission bits of a directory or FIFO (a file keeps
-            /// its own, `File.mode`; a link's are 0777).
+            /// its own, `File.mode`; a link's are 0777), and its owner and
+            /// group (a file's: `File.uid`, `File.gid`).
             mode: u16 = 0o755,
+            uid: u32 = 0,
+            gid: u32 = 0,
 
             fn isDir(e: Entry) bool {
                 return e.file == null and e.fifo == 0 and e.link == null;
@@ -235,6 +241,29 @@ pub fn RamFs(comptime Blocks: type) type {
             } else if (e.link != null) {
                 return error.Invalid;
             } else e.mode = mode & 0o7777;
+        }
+
+        /// The owner and group of what `path` names, or null if nothing
+        /// (the root's are what the owner says).
+        pub fn ownerOf(self: *const Self, path: []const u8) ?[2]u32 {
+            if (path.len == 1) return null;
+            const e = self.entries.items[self.find(path) orelse return null];
+            if (e.file) |f| return .{ f.uid, f.gid };
+            return .{ e.uid, e.gid };
+        }
+
+        /// Give what `path` names the owner `uid` and group `gid` (null:
+        /// unchanged), `chown`. A symbolic link's own (`lchown`) too.
+        pub fn setOwner(self: *Self, path: []const u8, uid: ?u32, gid: ?u32) Error!void {
+            if (path.len == 1) return error.Invalid;
+            const e = &self.entries.items[self.find(path) orelse return error.NotFound];
+            if (e.file) |f| {
+                if (uid) |u| f.uid = u;
+                if (gid) |g| f.gid = g;
+            } else {
+                if (uid) |u| e.uid = u;
+                if (gid) |g| e.gid = g;
+            }
         }
 
         /// The number of the FIFO at `path`, or null if it is not one.

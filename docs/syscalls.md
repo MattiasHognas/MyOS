@@ -131,18 +131,20 @@ Linux calls, with Linux's numbers:
 | 89 | `readlink(path, buf, size)` | What a symbolic link points to, cut to `size`: the links of the image (`/bin` and the rest) and `/proc/self/exe`. `EINVAL` for anything else that exists, `ENOENT` otherwise. |
 | 90 | `chmod(path, mode)` | Permission bits of a file or directory of `/tmp`, kept and reported by `stat` (`/tmp` itself 1777); not enforced, as there are no users to keep out. `EROFS` elsewhere. |
 | 91 | `fchmod(fd, mode)` | The same through a descriptor (a file, or a directory). |
-| 92 | `chown(path, owner, group)` | As in a rootless container whose one user and group are 0: to 0, or -1 (unchanged), succeeds where the filesystem can be written (`EROFS` elsewhere); another ID does not exist here (`EINVAL`). Nothing is kept: every file is owned by 0 (identities: 12.0). Also `fchown` (93), `lchown` (94, the link itself), `fchownat` (260; `AT_SYMLINK_NOFOLLOW`, `AT_EMPTY_PATH`). |
+| 92 | `chown(path, owner, group)` | Owner and group of a file or directory of `/tmp` (`-1` leaves one as it is), which `stat` reports; `EROFS` elsewhere (the image's are user 0's). As on Linux: an effective user 0 may give any; another may give its own file to one of its groups, nothing else (`EPERM`). Also `fchown` (93), `lchown` (94, the link itself), `fchownat` (260; `AT_SYMLINK_NOFOLLOW`, `AT_EMPTY_PATH`). Not what keeps processes apart: views and rights do. |
 | 95 | `umask(mask)` | The process's creation mask (022 at first; a child has its parent's): what `open` with `O_CREAT`, `mkdir` and `mknod` take from the mode asked for. Returns the old one. |
 | 96 | `gettimeofday(tv, tz)` | |
 | 98 | `getrusage(who, usage)` | The calling process's CPU time (`RUSAGE_SELF`; `RUSAGE_THREAD` says the same), its ended threads' included, or that of its children that were waited for (`RUSAGE_CHILDREN`): all of it as user time (the kernel does not tell user and system time apart), the most memory had (`ru_maxrss`, KiB) and the time slices (`ru_nvcsw`); the other fields 0. `EINVAL` for another `who`. |
 | 99 | `sysinfo(info)` | Memory in bytes (total and free), uptime, number of processes. No swap, no load averages. |
-| 102 | `getuid()` | 0: there are no users (identities on views: 12.0); every process is user 0 and group 0, which is who `stat` says owns every file. Also `geteuid` (107), `getgid` (104), `getegid` (108). |
+| 102 | `getuid()` | The real user (`process.Cred`); every process starts as user 0, group 0, and a child has its parent's. Also `geteuid` (107), `getgid` (104), `getegid` (108). What a process makes in `/tmp` is its effective user's and group's. |
+| 105 | `setuid(uid)` | As POSIX has it, with an effective user 0 for Linux's `CAP_SETUID`: that sets all three (real, effective, saved); another may set the effective one to its real or saved one; `EPERM` else. Also `setgid` (106), `setreuid` (113), `setregid` (114), `setresuid` (117), `setresgid` (119), with Linux's rules; `setfsuid` (122) and `setfsgid` (123) return the effective one (the filesystem's is that). |
 | 109 | `setpgid(pid, pgid)` | Puts the caller or one of its children (`pid` 0: the caller) in the group `pgid` (0: its own ID), which must be its own ID or a group of the same session. A session leader stays in its group. `EPERM`, `ESRCH`, `EINVAL`. |
 | 110 | `getppid()` | The parent's process ID; an orphan's new parent's; 0 for none. |
 | 111 | `getpgrp()` | The caller's process group. |
 | 112 | `setsid()` | A new session and group, led by the caller; `EPERM` for a group leader. There is one terminal, which stays where it is. |
-| 115 | `getgroups(size, list)` | No supplementary groups: 0. |
-| 118 | `getresuid(ruid, euid, suid)` | All 0. Also `getresgid` (120). |
+| 115 | `getgroups(size, list)` | The supplementary groups; with `size` 0 how many; `EINVAL` if `size` is less. |
+| 116 | `setgroups(size, list)` | The supplementary groups, at most 32 (`EINVAL`); an effective user 0 only (`EPERM`). |
+| 118 | `getresuid(ruid, euid, suid)` | The real, effective and saved users. Also `getresgid` (120). |
 | 121 | `getpgid(pid)` | A process's group (0: the caller's); `ESRCH`. |
 | 124 | `getsid(pid)` | A process's session (0: the caller's); `ESRCH`. A process starts in its parent's group and session, or in its own if the kernel started it. |
 | 127 | `rt_sigpending(set, size)` | The signals waiting that the thread blocks. |

@@ -323,6 +323,8 @@ pub const Process = struct {
     /// What of the filesystem it can name (`view.zig`); null: everything.
     /// A child has its parent's; it only narrows (`setView`).
     view: ?*kview.View = null,
+    /// Its users and groups (`Cred`), under `files_lock`.
+    cred: Cred = .{},
     /// Its regions of memory, `brk` heap and the lock for them and its
     /// page tables (`user_memory.zig`).
     mem: user_memory.UserMemory = .{},
@@ -1625,6 +1627,7 @@ noinline fn initChild(child: *Process, parent: *Process, root: u64, name: []cons
         .limits = parent.limits,
         .other_limits = parent.other_limits,
         .umask = .init(parent.umask.load(.monotonic)),
+        .cred = credOf(parent),
         .view = blk: {
             if (parent.view) |v| kview.retain(v);
             break :blk parent.view;
@@ -1903,6 +1906,23 @@ pub fn viewCheck(v: ?*const kview.View) ?vfs.Allowed {
     }.f };
 }
 
+/// `p`'s users and groups now.
+pub fn credOf(p: *Process) Cred {
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    return p.cred;
+}
+
+/// Change `p`'s users and groups with `f` (under its lock), which may
+/// refuse (`error.NotPermitted`).
+pub fn changeCred(p: *Process, f: anytype) error{NotPermitted}!void {
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    var c = p.cred;
+    try f.change(&c);
+    p.cred = c;
+}
+
 /// Narrow `p`'s view to `paths` (normalized, absolute): `error.Wider` if
 /// that would show anything it does not see now.
 pub fn setView(p: *Process, paths: []const []const u8) kview.Error!void {
@@ -2038,6 +2058,25 @@ noinline fn loadInterpreter(root: u64, path: []const u8, limits: elf_image.Limit
 }
 
 /// Why `execve` did not replace the program.
+/// Who a process is to programs (`getuid` and the rest): a real, an
+/// effective and a saved user and group, and supplementary groups, which
+/// a child inherits. They are reported, kept on what it makes (`/tmp`'s
+/// owners) and changed by the `set*id` calls as POSIX has it (an
+/// effective user 0 may take any; others only those they hold); they are
+/// not what keeps processes apart, which views and rights do (12.0,
+/// `docs/design-beyond-linux.md` decision 1).
+pub const Cred = struct {
+    uid: [3]u32 = .{ 0, 0, 0 },
+    gid: [3]u32 = .{ 0, 0, 0 },
+    groups: [MAX_GROUPS]u32 = @splat(0),
+    ngroups: u8 = 0,
+
+    pub const MAX_GROUPS = 32;
+    pub const REAL = 0;
+    pub const EFFECTIVE = 1;
+    pub const SAVED = 2;
+};
+
 /// What a descriptor carries of its own, beside its open file: whether
 /// `execve` closes it, and what may be done through it (`Rights`).
 pub const Fd = struct {

@@ -107,6 +107,8 @@ pub const Ops = struct {
     set_times: ?*const fn (node: *const Node, atime: ?i64, mtime: ?i64) Error!void = null,
     /// Set its permission bits (`fchmod`).
     set_mode: ?*const fn (node: *const Node, mode: u16) Error!void = null,
+    /// Give it an owner and group (`fchown`; null: unchanged).
+    set_owner: ?*const fn (node: *const Node, uid: ?u32, gid: ?u32) Error!void = null,
     /// A file that can go away while someone uses it is counted: every
     /// node `Fs.lookup` or `Fs.create` hands out holds the file until it
     /// is given to `release`; `retain` makes a second holder of one. Null
@@ -123,7 +125,7 @@ pub fn canMapShared(node: *const Node) bool {
 }
 
 /// What `stat` tells about a file besides its size.
-pub const Meta = struct { atime: i64, mtime: i64, ctime: i64, nlink: u32, mode: u16 };
+pub const Meta = struct { atime: i64, mtime: i64, ctime: i64, nlink: u32, mode: u16, uid: u32 = 0, gid: u32 = 0 };
 
 /// The file's times and names, if its filesystem keeps them.
 pub fn metaOf(node: *const Node) ?Meta {
@@ -185,6 +187,10 @@ pub const Fs = struct {
     /// giving it others (`chmod`). Null where they are not kept.
     mode_of: ?*const fn (ctx: *anyopaque, path: []const u8) ?u16 = null,
     set_mode: ?*const fn (ctx: *anyopaque, path: []const u8, mode: u16) Error!void = null,
+    /// The owner and group of what `path` names, and giving it others
+    /// (`chown`, `lchown`: links not followed here; null: unchanged).
+    owner_of: ?*const fn (ctx: *anyopaque, path: []const u8) ?[2]u32 = null,
+    set_owner: ?*const fn (ctx: *anyopaque, path: []const u8, uid: ?u32, gid: ?u32) Error!void = null,
     link: ?*const fn (ctx: *anyopaque, old: []const u8, new: []const u8) Error!void = null,
 };
 
@@ -202,6 +208,28 @@ pub fn setMode(path: []const u8, mode: u16) Error!void {
     const at = resolve(path) orelse return error.NotFound;
     const f = at.fs.set_mode orelse return error.ReadOnly;
     return f(at.fs.ctx, at.rest, mode);
+}
+
+/// The owner and group of what `path` names, where its filesystem keeps
+/// them (null elsewhere: the image's files are root's).
+pub fn ownerOf(path: []const u8) ?[2]u32 {
+    const at = resolve(path) orelse return null;
+    const f = at.fs.owner_of orelse return null;
+    return f(at.fs.ctx, at.rest);
+}
+
+/// Give what `path` names an owner and group. `error.ReadOnly` where they
+/// are not kept.
+pub fn setOwner(path: []const u8, uid: ?u32, gid: ?u32) Error!void {
+    const at = resolve(path) orelse return error.NotFound;
+    const f = at.fs.set_owner orelse return error.ReadOnly;
+    return f(at.fs.ctx, at.rest, uid, gid);
+}
+
+/// The same through a file's node (`fchown`).
+pub fn setNodeOwner(node: *const Node, uid: ?u32, gid: ?u32) Error!void {
+    const f = node.ops.set_owner orelse return error.ReadOnly;
+    return f(node, uid, gid);
 }
 
 /// Set a file's permission bits through its node (`fchmod`).

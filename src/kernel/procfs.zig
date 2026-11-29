@@ -272,9 +272,18 @@ noinline fn statusText(p: *proc.Process) error{OutOfMemory}![]u8 {
         };
         var cpus_buf: [24]u8 = undefined;
         const cpu_list = std.mem.trimEnd(u8, cpuinfo.rangeList(&cpus_buf, percpu.count()), "\n");
+        const cred = proc.credOf(p);
+        // Each supplementary group followed by a space, as Linux prints them.
+        var groups_buf: [proc.Cred.MAX_GROUPS * 11]u8 = undefined;
+        var groups_len: usize = 0;
+        for (cred.groups[0..cred.ngroups]) |g| {
+            const one = std.fmt.bufPrint(groups_buf[groups_len..], "{d} ", .{g}) catch break;
+            groups_len += one.len;
+        }
+        const groups_text = groups_buf[0..groups_len];
         const n_cpus = percpu.count();
         const mask: u64 = if (n_cpus >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n_cpus)) - 1;
-        return std.fmt.allocPrint(heap.allocator, "Name:\t{s}\nUmask:\t0022\nState:\t{c} ({s})\nTgid:\t{d}\nNgid:\t0\nPid:\t{d}\nPPid:\t{d}\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t{d}\nGroups:\nVmPeak:\t{d} kB\nVmSize:\t{d} kB\nVmLck:\t0 kB\nVmHWM:\t{d} kB\nVmRSS:\t{d} kB\nRssAnon:\t{d} kB\nRssFile:\t0 kB\nRssShmem:\t0 kB\nVmData:\t{d} kB\nVmStk:\t0 kB\nVmExe:\t0 kB\nVmLib:\t0 kB\nVmPTE:\t0 kB\nVmSwap:\t0 kB\nThreads:\t{d}\nSigQ:\t{d}/{d}\nSigPnd:\t0000000000000000\nShdPnd:\t{x:0>16}\nSigBlk:\t0000000000000000\nSigIgn:\t{x:0>16}\nSigCgt:\t{x:0>16}\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\nCpus_allowed:\t{x}\nCpus_allowed_list:\t{s}\nvoluntary_ctxt_switches:\t{d}\nnonvoluntary_ctxt_switches:\t0\n"
+        return std.fmt.allocPrint(heap.allocator, "Name:\t{s}\nUmask:\t0022\nState:\t{c} ({s})\nTgid:\t{d}\nNgid:\t0\nPid:\t{d}\nPPid:\t{d}\nTracerPid:\t0\nUid:\t{d}\t{d}\t{d}\t{d}\nGid:\t{d}\t{d}\t{d}\t{d}\nFDSize:\t{d}\nGroups:\t{s}\nVmPeak:\t{d} kB\nVmSize:\t{d} kB\nVmLck:\t0 kB\nVmHWM:\t{d} kB\nVmRSS:\t{d} kB\nRssAnon:\t{d} kB\nRssFile:\t0 kB\nRssShmem:\t0 kB\nVmData:\t{d} kB\nVmStk:\t0 kB\nVmExe:\t0 kB\nVmLib:\t0 kB\nVmPTE:\t0 kB\nVmSwap:\t0 kB\nThreads:\t{d}\nSigQ:\t{d}/{d}\nSigPnd:\t0000000000000000\nShdPnd:\t{x:0>16}\nSigBlk:\t0000000000000000\nSigIgn:\t{x:0>16}\nSigCgt:\t{x:0>16}\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\nCpus_allowed:\t{x}\nCpus_allowed_list:\t{s}\nvoluntary_ctxt_switches:\t{d}\nnonvoluntary_ctxt_switches:\t0\n"
         , .{
             comm(p),                      info.state,
             switch (info.state) {
@@ -284,7 +293,10 @@ noinline fn statusText(p: *proc.Process) error{OutOfMemory}![]u8 {
                 else => "sleeping",
             },
             p.pid,                        p.pid,
-            info.ppid,                    p.files.len,
+            info.ppid,
+            cred.uid[0], cred.uid[1], cred.uid[2], cred.uid[1], // the filesystem's: the effective one
+            cred.gid[0], cred.gid[1], cred.gid[2], cred.gid[1],
+            p.files.len,                  groups_text,
             size_pages * 4,               size_pages * 4,
             u.max_pages * 4,              p.pages * 4,
             p.pages * 4,                  p.pages * 4,
