@@ -181,11 +181,15 @@ type_session() {
 }
 
 # The QEMU of `boot`, with its variables.
+# (384 MiB: the test image with its fixtures leaves about 87 MiB free of
+# 256, and the largest program of the tests, the ASP.NET Core API,
+# brought that down to 9 or 10: one job in CI ran out. The kernel test
+# of that program prints how low it got.)
 # (The network is IPv4 only: MyOS has no IPv6 yet, and QEMU's would send
 # router advertisements nobody asked for into tests that time things.)
 run_qemu() {
     timeout --foreground "${timeout_s}s" qemu-system-x86_64 \
-        -machine q35 "${accel[@]}" -cpu "$cpu" -smp "$cpus" -m 256M \
+        -machine q35 "${accel[@]}" -cpu "$cpu" -smp "$cpus" -m 384M \
         -cdrom "$iso" -boot d \
         -display none -monitor none -serial stdio \
         -no-reboot \
