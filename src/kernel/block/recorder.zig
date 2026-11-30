@@ -8,16 +8,37 @@
 //! them. A write is recorded once the device has taken it and a flush once
 //! it has returned, so a flush in the record means that every write before
 //! it is on the medium; the writes between two flushes could have reached
-//! the medium in any order, or not at all. No kernel dependencies: the
-//! sink (the serial line in the test kernel) is the caller's.
+//! the medium in any order, or not at all, and so could the blocks of one
+//! write (a request of several blocks is not atomic: NVMe promises nothing
+//! across blocks). Each write is one event, so the replay knows which
+//! blocks were one request. Writes may be recorded from several threads
+//! at once (the page cache has several requests in flight): the sink
+//! keeps their events apart. No kernel dependencies: the sink (the serial
+//! line in the test kernel) is the caller's.
 
 const blk = @import("device.zig");
 
 pub const Event = union(enum) {
-    /// `data` (`count` blocks) went to block `lba`.
-    write: struct { lba: u64, count: u32, data: []const u8 },
+    /// `count` blocks went to block `lba`, as one request.
+    write: Write,
     /// Everything before this is on the medium.
     flush,
+};
+
+/// A write: its data in one piece (`data`), or a page at a time (`pages`,
+/// a write of the page cache's pages).
+pub const Write = struct {
+    lba: u64,
+    count: u32,
+    data: []const u8 = &.{},
+    pages: []const *const blk.Page = &.{},
+
+    /// The bytes of block `i` of it (of `block_size` bytes).
+    pub fn block(w: Write, i: usize, block_size: u32) []const u8 {
+        const at = i * block_size;
+        if (w.pages.len == 0) return w.data[at..][0..block_size];
+        return w.pages[at / blk.PAGE][at % blk.PAGE ..][0..block_size];
+    }
 };
 
 pub const Recorder = struct {
@@ -41,25 +62,39 @@ pub const Recorder = struct {
         };
     }
 
-    const ops: blk.Ops = .{ .read = read, .write = write, .flush = flush };
-    const read_only_ops: blk.Ops = .{ .read = read, .flush = flush };
+    const ops: blk.Ops = .{ .read = read, .write = write, .flush = flush, .read_pages = readPages, .write_pages = writePages };
+    const read_only_ops: blk.Ops = .{ .read = read, .flush = flush, .read_pages = readPages };
 
     fn read(ctx: *anyopaque, lba: u64, count: u32, buf: []u8) blk.Error!void {
         const r: *Recorder = @ptrCast(@alignCast(ctx));
         return r.inner.read(lba, count, buf);
     }
 
+    fn readPages(ctx: *anyopaque, lba: u64, count: u32, pages: []const *blk.Page) blk.Error!void {
+        const r: *Recorder = @ptrCast(@alignCast(ctx));
+        return r.inner.readPages(lba, count, pages);
+    }
+
     fn write(ctx: *anyopaque, lba: u64, count: u32, data: []const u8) blk.Error!void {
         const r: *Recorder = @ptrCast(@alignCast(ctx));
         try r.inner.write(lba, count, data);
-        r.events += 1;
-        r.sink(r.sink_ctx, .{ .write = .{ .lba = lba, .count = count, .data = data } });
+        r.record(.{ .write = .{ .lba = lba, .count = count, .data = data } });
+    }
+
+    fn writePages(ctx: *anyopaque, lba: u64, count: u32, pages: []const *const blk.Page) blk.Error!void {
+        const r: *Recorder = @ptrCast(@alignCast(ctx));
+        try r.inner.writePages(lba, count, pages);
+        r.record(.{ .write = .{ .lba = lba, .count = count, .pages = pages } });
     }
 
     fn flush(ctx: *anyopaque) blk.Error!void {
         const r: *Recorder = @ptrCast(@alignCast(ctx));
         try r.inner.flush();
-        r.events += 1;
-        r.sink(r.sink_ctx, .flush);
+        r.record(.flush);
+    }
+
+    fn record(r: *Recorder, event: Event) void {
+        _ = @atomicRmw(u64, &r.events, .Add, 1, .monotonic);
+        r.sink(r.sink_ctx, event);
     }
 };

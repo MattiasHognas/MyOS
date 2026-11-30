@@ -16,9 +16,12 @@
 //! order that keeps a crash to the file being changed is `fat32.zig`'s
 //! (the rules at its top); it holds whatever write-back does between two
 //! barriers, since the order only ever asks that something be on the
-//! medium before something else is written at all. Blocks the cache does
-//! not have, and the syncs, are done by `blockfs`'s reader thread: they
-//! wait for the disk below a path walk, deeper than a kernel stack holds.
+//! medium before something else is written at all: the cache's requests
+//! of many pages, several in flight, are all ended before the flush that
+//! is the barrier. Blocks
+//! the cache does not have, read ahead or not, the write-backs of a sync
+//! and its flush are done by the cache's I/O threads: they wait for the
+//! disk below a path walk, deeper than a kernel stack holds.
 //!
 //! **Files.** A file looked up or made is a small block of the heap
 //! (`File`) with what its entry says (`fat32.File`), one per file however
@@ -144,7 +147,6 @@ pub fn makeVolume(dev: *const blk.Device, zeroed: bool) error{ Io, OutOfMemory, 
 
 fn open(dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*blockfs.Mounted {
     if (!read_only and dev.ops.write == null) return error.ReadOnly;
-    blockfs.startReader();
     if (!read_only) startCommitter();
     const obj = pagecache.openDevice(dev) orelse {
         say(name, "its blocks cannot be cached");
@@ -155,7 +157,7 @@ fn open(dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*b
     errdefer heap.allocator.destroy(v);
     // Field by field: the volume is larger than a frame may be.
     v.common = .{ .dev = dev, .destroy = destroy };
-    v.cached = .{ .inner = dev, .obj = obj, .sync_elsewhere = true };
+    v.cached = .{ .inner = dev, .obj = obj };
     v.dev = v.cached.device(read_only);
     v.read_only = read_only;
     v.files = null;

@@ -1052,6 +1052,54 @@ fn direct(op: Op, lba: u64, count: u32, addr: usize, len: usize) Error!void {
     _ = try execute(.io, rw(op, lba, count, prps.prp1, prps.prp2));
 }
 
+/// Read `count` sectors from `lba` into `pages`, kernel pages not next to
+/// each other in memory, in order (each a whole page; the last only as
+/// far as the sectors go), as one command: a run of the page cache's
+/// pages. At most `max_blocks` sectors. Sleeps until it is done.
+pub fn readPages(lba: u64, count: u32, pages: []const *[cmd.PAGE]u8) Error!void {
+    return transferPages(.read, lba, count, @ptrCast(pages));
+}
+
+/// Write `count` sectors to `lba` from `pages`, as `readPages`.
+pub fn writePages(lba: u64, count: u32, pages: []const *const [cmd.PAGE]u8) Error!void {
+    return transferPages(.write, lba, count, pages);
+}
+
+/// The pages of a `readPages` or `writePages`, as `nvme_cmd.buildPrps`
+/// looks them up: byte `virt` of the transfer is byte `virt % PAGE` of
+/// page `virt / PAGE`, which must be mapped (and writable, for a read).
+const PagesOf = struct {
+    pages: []const *const [cmd.PAGE]u8,
+    writable: bool,
+
+    pub fn phys(p: PagesOf, virt: u64) ?u64 {
+        const i: usize = @intCast(virt / cmd.PAGE);
+        if (i >= p.pages.len) return null;
+        const at = @intFromPtr(p.pages[i]) + virt % cmd.PAGE;
+        return (KernelPages{ .writable = p.writable }).phys(at);
+    }
+};
+
+fn transferPages(op: Op, lba: u64, count: u32, pages: []const *const [cmd.PAGE]u8) Error!void {
+    if (!io_ready) return error.Failed;
+    if (count == 0 or count > max_blocks) return error.BadRequest;
+    const len = @as(u64, count) * sector_size;
+    if (pages.len != std.math.divCeil(u64, len, cmd.PAGE) catch unreachable) return error.BadRequest;
+    for (pages) |p| {
+        if (@intFromPtr(p) % cmd.PAGE != 0 or @intFromPtr(p) < vmm.KERNEL_BASE) return error.BadRequest;
+    }
+    var list_phys: u64 = 0;
+    var list: []u64 = &.{};
+    if (cmd.needsList(0, len)) {
+        list_phys = pmm.alloc() orelse return error.OutOfMemory;
+        list = @as([*]u64, @ptrCast(@alignCast(pmm.physToVirt(list_phys))))[0 .. cmd.PAGE / 8];
+    }
+    // After the command: `execute` returns once the controller is done with it.
+    defer if (list_phys != 0) pmm.free(list_phys);
+    const prps = cmd.buildPrps(0, len, PagesOf{ .pages = pages, .writable = op == .read }, list, list_phys) catch return error.BadRequest;
+    _ = try execute(.io, rw(op, lba, count, prps.prp1, prps.prp2));
+}
+
 /// Through a bounce page, a page at a time: for a buffer that does not
 /// start on a multiple of four bytes. The buffer's pages are looked up
 /// first, as the direct path does: mapped, and writable for a read.

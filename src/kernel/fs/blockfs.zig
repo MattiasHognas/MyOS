@@ -4,8 +4,8 @@
 //! counting of the files of a volume that nodes hold, which is what makes
 //! a volume busy; and, for those that read and write through the page
 //! cache (myfs, FAT32), a partition's cached pages as a block device
-//! (`Cached`) with the thread that waits for the disk on their behalf
-//! (`startReader`); and the thread that gives up mappings' holds on files
+//! (`Cached`, whose disk waits are the cache's I/O threads'); and the
+//! thread that gives up mappings' holds on files
 //! where the region that held one could not (`releaseLater`).
 //!
 //! Mounts and unmounts are made one at a time (`table_lock`: opening a
@@ -179,18 +179,17 @@ pub fn diskFlush(ctx: *const anyopaque) error{Io}!void {
 /// FAT32): its blocks are the cache's pages of the partition
 /// (`pagecache.openDevice`), and its flush the cache's `sync` of it,
 /// which writes back every page dirtied before it and then flushes the
-/// device. A block the cache does not have is read by the reader thread
-/// (`startReader`), which waits for the device on a stack of its own: a
-/// filesystem reaches here below a path walk, the VFS and its own
-/// structures, and the driver's wait below that is more than a kernel
-/// stack has room for. A write that covers part of a page not cached has
-/// the page read in that way first, for the same reason; and with
-/// `sync_elsewhere` (FAT32, which flushes below a path walk too) so is
-/// the flush.
+/// device. A block the cache does not have is read with the missing
+/// blocks after it as one request, and sequential reads are read ahead
+/// (`pagecache_core`'s runs and `Readahead`); the requests, the write-
+/// backs of a `sync` and its flush are done by the cache's I/O threads
+/// (`pagecache.ioThread`), on stacks of their own: a filesystem reaches
+/// here below a path walk, the VFS and its own structures, and the
+/// driver's wait below that is more than a kernel stack has room for.
+/// The caller only waits for a page's state, as shallow as a mutex.
 pub const Cached = struct {
     inner: *const blk.Device,
     obj: *pagecache.Object,
-    sync_elsewhere: bool = false,
 
     const dev_ops: blk.Ops = .{ .read = devRead, .write = devWrite, .flush = devFlush };
     const read_only_ops: blk.Ops = .{ .read = devRead, .flush = devFlush };
@@ -203,29 +202,19 @@ pub const Cached = struct {
         return @ptrCast(@alignCast(ctx));
     }
 
-    /// From memory, a page at a time, as far as the cache has them; the
-    /// rest by the reader.
+    /// Through the cache: from memory as far as it has the pages, the
+    /// rest read (and read ahead) by the I/O threads.
     fn devRead(ctx: *anyopaque, lba: u64, _: u32, buf: []u8) blk.Error!void {
         const c = of(ctx);
-        const offset = lba * c.inner.block_size;
-        var done: usize = 0;
-        while (done < buf.len) {
-            const at = offset + done;
-            const n: usize = @intCast(@min(buf.len - done, pagecache.PAGE_SIZE - at % pagecache.PAGE_SIZE));
-            if (!pagecache.readCached(c.obj, at, buf[done..][0..n])) return readElsewhere(c.obj, at, buf[done..]);
-            done += n;
-        }
+        const n = pagecache.read(c.obj, lba * c.inner.block_size, buf) catch return error.Io;
+        if (n != buf.len) return error.Io;
     }
 
+    /// Into the cache's pages; a page written in part is read first (by
+    /// the I/O threads).
     fn devWrite(ctx: *anyopaque, lba: u64, _: u32, data: []const u8) blk.Error!void {
         const c = of(ctx);
-        const offset = lba * c.inner.block_size;
-        const page = pagecache.PAGE_SIZE;
-        // The pages at either end, if the write covers them only in part.
-        const end = offset + data.len;
-        if (offset % page != 0) try cachePage(c.obj, offset - offset % page);
-        if (end % page != 0) try cachePage(c.obj, end - end % page);
-        const n = pagecache.write(c.obj, offset, data) catch return error.Io;
+        const n = pagecache.write(c.obj, lba * c.inner.block_size, data) catch return error.Io;
         if (n != data.len) return error.Io;
     }
 
@@ -234,112 +223,9 @@ pub const Cached = struct {
     /// page whose write-back failed, a flush that failed).
     fn devFlush(ctx: *anyopaque) blk.Error!void {
         const c = of(ctx);
-        if (c.sync_elsewhere) return syncElsewhere(c.obj);
         pagecache.sync(c.obj) catch return error.Io;
     }
 };
-
-/// The page at `offset` (a page's start) of `o` in the cache, read by the
-/// reader if it is not there, so that a write to part of it does not read
-/// it on the writer's stack. Past the object's end there is nothing to
-/// read.
-fn cachePage(o: *pagecache.Object, offset: u64) blk.Error!void {
-    var one: [1]u8 = undefined;
-    if (offset >= o.size() or pagecache.readCached(o, offset, &one)) return;
-    return readElsewhere(o, offset, &one);
-}
-
-/// What a thread waits for the reader to do.
-const Request = struct {
-    kind: enum { read, sync },
-    obj: *pagecache.Object,
-    offset: u64 = 0,
-    buf: []u8 = &.{},
-    failed: bool = false,
-    done: bool = false,
-    next: ?*Request = null,
-};
-
-/// The reader's queue (first in, first out), and what both sides wait
-/// on; a spinlock of the default rank, only for the queues.
-var read_lock: SpinLock = .{};
-var read_work: WaitQueue = .{};
-var read_done: WaitQueue = .{};
-var read_head: ?*Request = null;
-var read_tail: ?*Request = null;
-var reader_running = false;
-var reader_lock: Mutex = .{};
-var reader_started = false;
-
-/// The reader, made with the first volume mounted (before it is read) and
-/// kept.
-pub fn startReader() void {
-    reader_lock.lock();
-    defer reader_lock.unlock();
-    if (reader_started) return;
-    reader_started = true;
-    if (thread.spawn(reader, null)) |_| {
-        @atomicStore(bool, &reader_running, true, .release);
-    } else |_| log.warn("no reader thread: blocks are read on the stack of whoever asks", .{});
-}
-
-/// Have the reader read `buf` from `o` at `offset`, and wait for it. If
-/// there is no reader (the thread could not be made), read here.
-fn readElsewhere(o: *pagecache.Object, offset: u64, buf: []u8) blk.Error!void {
-    var req: Request = .{ .kind = .read, .obj = o, .offset = offset, .buf = buf };
-    return elsewhere(&req);
-}
-
-/// Have the reader sync `o` (`pagecache.sync`), and wait for it.
-fn syncElsewhere(o: *pagecache.Object) blk.Error!void {
-    var req: Request = .{ .kind = .sync, .obj = o };
-    return elsewhere(&req);
-}
-
-fn elsewhere(req: *Request) blk.Error!void {
-    if (!@atomicLoad(bool, &reader_running, .acquire)) {
-        if (!serve(req)) return error.Io;
-        return;
-    }
-    const held = read_lock.acquire();
-    defer read_lock.release(held);
-    if (read_tail) |t| t.next = req else read_head = req;
-    read_tail = req;
-    _ = read_work.wakeAll();
-    while (!req.done) read_done.wait(&read_lock);
-    if (req.failed) return error.Io;
-}
-
-/// Do what `req` asks; false if it failed.
-fn serve(req: *Request) bool {
-    return switch (req.kind) {
-        .read => if (pagecache.read(req.obj, req.offset, req.buf)) |n| n == req.buf.len else |_| false,
-        .sync => if (pagecache.sync(req.obj)) |_| true else |_| false,
-    };
-}
-
-/// The reader: blocks the cache does not have, read through it, and
-/// syncs, on a stack nothing else is on, for threads that wait deep on
-/// theirs.
-fn reader() void {
-    while (true) {
-        const req = blk: {
-            const held = read_lock.acquire();
-            defer read_lock.release(held);
-            while (read_head == null) read_work.wait(&read_lock);
-            const r = read_head.?;
-            read_head = r.next;
-            if (read_head == null) read_tail = null;
-            break :blk r;
-        };
-        const ok = serve(req);
-        const held = read_lock.acquire();
-        defer read_lock.release(held);
-        req.failed = !ok;
-        req.done = true;
-        _ = read_done.wakeAll();
-    }
-}
 
 // ---------------------------------------------------------------------
 // Holds given up where nothing may sleep
@@ -370,6 +256,7 @@ var later_head: ?*Later = null;
 var later_work: WaitQueue = .{};
 var later_mutex: Mutex = .{};
 var releaser_started = false;
+var releaser_lock: Mutex = .{};
 
 /// Give up one hold on `node` (whose file's `Later` is `l`) soon, from the
 /// releaser: for a mapping's hold, from wherever it goes.
@@ -424,8 +311,8 @@ fn releaser() void {
 /// The releaser, made with the first volume mounted and kept. Without it
 /// (no thread could be made) holds wait until an unmount gives them up.
 fn startReleaser() void {
-    reader_lock.lock();
-    defer reader_lock.unlock();
+    releaser_lock.lock();
+    defer releaser_lock.unlock();
     if (releaser_started) return;
     releaser_started = true;
     _ = thread.spawn(releaser, null) catch log.warn("no releaser thread: mappings' holds on files are given up at unmount", .{});

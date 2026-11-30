@@ -22,10 +22,14 @@
 //! the cache after the first `sync` has returned, so neither write-back
 //! nor a writer held at the cache's hard limit can put it on the medium
 //! before what it points to. The volume's lock keeps every other writer
-//! of the volume out while a commit runs. A block the cache does not have
-//! is read by the reader thread (`blockfs.startReader`), on a stack of its own: below
-//! a path walk, the VFS and the tree, the driver's wait does not fit on
-//! the caller's.
+//! of the volume out while a commit runs. Batching in the cache (pages
+//! written back as requests of neighbours, several in flight) changes
+//! none of this: `sync` waits for every request it started, and for those
+//! others started, before it flushes, and only then returns. A block the
+//! cache does not have is read, with the missing blocks after it and
+//! those read ahead, by the cache's I/O threads, on stacks of their own:
+//! below a path walk, the VFS and the tree, the driver's wait does not
+//! fit on the caller's.
 //!
 //! **When data is on the medium.** A commit is whole: everything done
 //! before it, in order. `fsync` and `fdatasync` of a file or directory,
@@ -230,10 +234,9 @@ noinline fn opened(v: *Volume, name: []const u8) void {
     volumes = v;
 }
 
-/// The committer, and the reader (`blockfs.startReader`), made with the
+/// The committer, made with the
 /// first volume mounted (before it is read) and kept.
 noinline fn startThreads() void {
-    blockfs.startReader();
     list_lock.lock();
     defer list_lock.unlock();
     if (started) return;

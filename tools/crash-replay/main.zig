@@ -89,7 +89,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 3;
     };
     const final = record.newest(image);
-    say("{d} block writes in {d} epochs, {d} crash states, {d} inconsistent; newest record after the run: {?d}", .{ writes, r.epochs, r.states, r.failures, final });
+    say("{d} block writes in {d} epochs, {d} crash states ({d} of them subsets of requests, {d} torn requests), {d} inconsistent; newest record after the run: {?d}", .{ writes, r.epochs, r.states, r.request_subsets, r.torn_requests, r.failures, final });
     if (r.first_epoch) |epoch| say("first inconsistent state: epoch {d}, writes 0x{x}", .{ epoch, r.first_mask });
     return if (r.failures == 0 and writes != 0) 0 else 1;
 }
@@ -193,7 +193,7 @@ fn mainMyfs(args: []const [*:0]const u8) u8 {
         say("{s}", .{@errorName(e)});
         return 3;
     };
-    say("myfs: {d} block writes in {d} epochs, {d} marks, {d} crash states, {d} inconsistent", .{ writes, r.epochs, marks, r.states, r.failures });
+    say("myfs: {d} block writes in {d} epochs, {d} marks, {d} crash states ({d} of them subsets of requests, {d} torn requests), {d} inconsistent", .{ writes, r.epochs, marks, r.states, r.request_subsets, r.torn_requests, r.failures });
     if (r.first_epoch) |epoch| say("first inconsistent state: epoch {d}, writes 0x{x}", .{ epoch, r.first_mask });
     return if (r.failures == 0 and writes != 0) 0 else 1;
 }

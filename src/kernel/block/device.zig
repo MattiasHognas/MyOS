@@ -42,10 +42,22 @@ pub const Ops = struct {
     write: ?*const fn (ctx: *anyopaque, lba: u64, count: u32, data: []const u8) Error!void = null,
     /// Everything written is on the medium when this returns. Null: nothing to flush.
     flush: ?*const fn (ctx: *anyopaque) Error!void = null,
+    /// `count` blocks from `lba` into `pages`, in order, as one request
+    /// where the driver can (the page cache's runs of pages, which are
+    /// not next to each other in memory): each page takes `PAGE /
+    /// block_size` blocks, the last what is left. Null: `Device.readPages`
+    /// reads a page at a time.
+    read_pages: ?*const fn (ctx: *anyopaque, lba: u64, count: u32, pages: []const *Page) Error!void = null,
+    /// The same for a write. Null: a page at a time (through `write`).
+    write_pages: ?*const fn (ctx: *anyopaque, lba: u64, count: u32, pages: []const *const Page) Error!void = null,
 };
 
 /// The smallest block size a device may have (a disk sector).
 pub const MIN_BLOCK_SIZE: u32 = 512;
+
+/// A page of memory, as `Ops.read_pages` and `write_pages` move them.
+pub const PAGE = 4096;
+pub const Page = [PAGE]u8;
 
 pub const Device = struct {
     name: []const u8,
@@ -101,6 +113,44 @@ pub const Device = struct {
     pub fn flush(d: *const Device) Error!void {
         const op = d.ops.flush orelse return;
         return op(d.ctx);
+    }
+
+    /// Check a request for `count` blocks at `lba` into or from `pages`
+    /// pages: blocks no larger than a page, the blocks on the device, and
+    /// as many pages as they fill (the last perhaps in part).
+    pub fn checkPages(d: *const Device, lba: u64, count: u32, pages: usize) Error!void {
+        if (d.block_size > PAGE) return error.BadBuffer;
+        const size = std.math.mul(u64, count, d.block_size) catch return error.OutOfRange;
+        try d.check(lba, count, std.math.cast(usize, size) orelse return error.OutOfRange);
+        if (pages != std.math.divCeil(u64, size, PAGE) catch unreachable) return error.BadBuffer;
+    }
+
+    /// Read `count` blocks from `lba` into `pages`, as one request if the
+    /// driver can (`Ops.read_pages`), else a page at a time.
+    pub fn readPages(d: *const Device, lba: u64, count: u32, pages: []const *Page) Error!void {
+        try d.checkPages(lba, count, pages.len);
+        if (d.ops.read_pages) |op| return op(d.ctx, lba, count, pages);
+        const per = PAGE / d.block_size;
+        var done: u32 = 0;
+        for (pages) |p| {
+            const k = @min(per, count - done);
+            try d.ops.read(d.ctx, lba + done, k, p[0 .. @as(usize, k) * d.block_size]);
+            done += k;
+        }
+    }
+
+    /// Write `count` blocks from `pages` to `lba`, as `readPages`.
+    pub fn writePages(d: *const Device, lba: u64, count: u32, pages: []const *const Page) Error!void {
+        const op = d.ops.write orelse return error.ReadOnly;
+        try d.checkPages(lba, count, pages.len);
+        if (d.ops.write_pages) |many| return many(d.ctx, lba, count, pages);
+        const per = PAGE / d.block_size;
+        var done: u32 = 0;
+        for (pages) |p| {
+            const k = @min(per, count - done);
+            try op(d.ctx, lba + done, k, p[0 .. @as(usize, k) * d.block_size]);
+            done += k;
+        }
     }
 };
 

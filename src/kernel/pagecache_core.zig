@@ -43,6 +43,36 @@
 //! their way, and then flushes the object, so that when it returns
 //! without an error everything written before it is on the medium.
 //!
+//! **Requests of many pages** (a `Run`), for an object whose backing reads
+//! and writes several pages at once (`Backing.Ops.read_pages`: a block
+//! device). A read that misses takes the missing pages from there on, as
+//! far as it reads and the next page the cache has (at most
+//! `MAX_READ_RUN`), `filling`, and reads them as one request; a write-back
+//! takes the dirty page with its dirty neighbours (at most `MAX_RUN`),
+//! `writeback`, and writes them as one. The request itself is done by the
+//! environment's I/O threads (`Env.submit`; `perform` is what they call),
+//! so a thread deep in a filesystem waits for a page's state, never for
+//! the device on its own stack; `sync` and a write-back pass have up to
+//! `BATCH_IN_FLIGHT` requests in flight and wait for them all. The
+//! requests come from a pool of `RUNS`, the cache's own: a thread takes
+//! one only when it is about to start it, and a thread with requests
+//! done looks at them (and gives them back) before it waits for another,
+//! so the pool never runs dry for good. A request that fails is tried
+//! again a page at a time, so that a failure sticks to the pages that
+//! failed and to no others (a read: the page the reader waits for).
+//!
+//! **Read-ahead** (`Readahead`, an object's when it has one: block
+//! devices'), Linux's on-demand read-ahead as the guide: each read is told
+//! to a table of streams; a read that carries on where one ended (the
+//! second in a row) opens a window of pages beyond it, read as requests
+//! that nobody waits for, and a read that reaches the window opens the
+//! next, each larger (four times, then twice) up to `MAX_READ_RUN` pages
+//! (128 KiB, Linux's default). A read elsewhere starts a stream and reads
+//! nothing ahead; a window never goes past the object's end, and takes only
+//! pages the cache does not have, `filling` until read, so nobody sees one
+//! before it is whole; and a window that fails is dropped: its pages are
+//! read again by whoever wants them, who sees that read's error, if any.
+//!
 //! **Memory** comes from `Env.allocPage` and goes back with `freePage`.
 //! The cache never holds more than `Limits.max_pages`, and when the
 //! machine has fewer than `Limits.low_free` pages free it drops clean
@@ -86,7 +116,159 @@ pub const Backing = struct {
         flush: ?*const fn (ctx: *anyopaque) IoError!void = null,
         /// The object's size in bytes.
         size: *const fn (ctx: *anyopaque) u64,
+        /// Fill `pages` with the object's pages from `first` on, as one
+        /// request (what is past the end reads as zeroes). Null: the
+        /// object is read a page at a time, on the reader's own stack.
+        /// An object that has it is read and written in runs (`Run`).
+        read_pages: ?*const fn (ctx: *anyopaque, first: u64, pages: []const *Page) IoError!void = null,
+        /// Write `pages` as the object's pages from `first` on, as one
+        /// request. Null for an object read in runs only if it cannot be
+        /// written.
+        write_pages: ?*const fn (ctx: *anyopaque, first: u64, pages: []const *const Page) IoError!void = null,
     };
+};
+
+// ---- Requests of many pages, and read-ahead ----
+
+/// The most pages one request writes: 512 KiB, an NVMe controller's usual
+/// largest transfer (Linux's `max_sectors_kb` is held to the same).
+pub const MAX_RUN = 128;
+/// The most pages one read asks for, and the largest read-ahead window:
+/// 128 KiB, Linux's default `read_ahead_kb`.
+pub const MAX_READ_RUN = 32;
+/// Requests the cache has at once (waiting, in flight, or done and not
+/// yet looked at by who waits for them): its pool. Linux's block layer
+/// allows more per device (`nr_requests`, 64 and up); fewer is enough to
+/// keep a disk busy.
+pub const RUNS = 32;
+/// Requests one `sync` or write-back pass has in flight at most.
+pub const BATCH_IN_FLIGHT = 16;
+
+comptime {
+    // `Cache.runs_free` and `Cache.Mask` have a bit for each.
+    std.debug.assert(RUNS == 32 and MAX_RUN == 128);
+}
+
+/// One request: `n` pages of `object` from `first`, read (`filling`
+/// until it is done) or written back (`writeback`), or a flush.
+pub const Run = struct {
+    object: *Object = undefined,
+    first: u64 = 0,
+    n: u32 = 0,
+    kind: Kind = .read,
+    /// Nobody waits for it (read-ahead): the cache takes it back once done.
+    detached: bool = false,
+    /// Done: its pages are in their new states.
+    done: bool = false,
+    /// A read: whether its first page was read (then it is clean, and
+    /// pinned for the reader who waits). A write: whether all of it was
+    /// written. A flush: whether it failed.
+    result: IoError!void = {},
+    /// In the list of the `sync` or pass that started it.
+    batch_next: ?*Run = null,
+    /// The environment's, for its queue.
+    next: ?*Run = null,
+
+    pub const Kind = enum(u8) { read, write, flush };
+};
+
+/// Where an object is being read in sequence, and what has been read
+/// ahead for it (Linux's on-demand read-ahead, `mm/readahead.c`, as the
+/// guide). A table of streams, so that several files read at once on one
+/// device (its blocks are the object's pages) are each seen as the
+/// sequence they are. No locking of its own: the cache's lock.
+pub const Readahead = struct {
+    streams: [STREAMS]Stream = @splat(.{}),
+    clock: u64 = 0,
+
+    pub const STREAMS = 8;
+
+    pub const Stream = struct {
+        /// The page after the last one read.
+        next: u64 = 0,
+        /// The pages read ahead end here (not included).
+        ahead_end: u64 = 0,
+        /// A read that reaches this page opens the next window: the first
+        /// page of the last one.
+        trigger: u64 = std.math.maxInt(u64),
+        /// The last window's size in pages; 0 before the first.
+        size: u64 = 0,
+        /// When it was last read (`clock`); 0: not in use.
+        used: u64 = 0,
+
+        /// A window of `size` pages from `from`, as far as `end`.
+        fn open(s: *Stream, from: u64, end: u64) ?Window {
+            if (from >= end) {
+                s.trigger = std.math.maxInt(u64);
+                return null;
+            }
+            const n = @min(s.size, end - from);
+            s.trigger = from;
+            s.ahead_end = from + n;
+            return .{ .first = from, .n = n };
+        }
+    };
+
+    pub const Window = struct { first: u64, n: u64 };
+
+    /// A read of pages `first .. first + n` of an object `end` pages long:
+    /// the pages to read ahead now, if any, at most `max`.
+    pub fn access(ra: *Readahead, first: u64, n: u64, end: u64, max: u64) ?Window {
+        if (n == 0 or first >= end or max == 0) return null;
+        const last = first + n;
+        ra.clock += 1;
+        const s = ra.find(first, last) orelse {
+            ra.oldest().* = .{ .next = last, .used = ra.clock };
+            return null;
+        };
+        s.used = ra.clock;
+        // A read of what was read already (another piece of the same page)
+        // says nothing new.
+        if (last <= s.next) return null;
+        s.next = last;
+        if (s.size == 0) {
+            // The second read in a row: the first window, after it.
+            s.size = initSize(n, max);
+            return s.open(s.next, end);
+        }
+        if (last <= s.trigger) return null;
+        s.size = nextSize(s.size, max);
+        return s.open(@max(s.ahead_end, s.next), end);
+    }
+
+    /// The stream a read of `first .. last` carries on, if any: one it
+    /// starts where the last read ended, overlaps the end of, or starts
+    /// inside the window read ahead of.
+    fn find(ra: *Readahead, first: u64, last: u64) ?*Stream {
+        for (&ra.streams) |*s| {
+            if (s.used == 0) continue;
+            if (first <= s.next and last >= s.next) return s;
+            if (first > s.next and first < s.ahead_end) return s;
+        }
+        return null;
+    }
+
+    fn oldest(ra: *Readahead) *Stream {
+        var o = &ra.streams[0];
+        for (&ra.streams) |*s| {
+            if (s.used < o.used) o = s;
+        }
+        return o;
+    }
+
+    /// The first window: four times the read (to a power of two) while
+    /// that is small, twice while it is middling, else the most.
+    fn initSize(n: u64, max: u64) u64 {
+        var s = std.math.ceilPowerOfTwo(u64, n) catch max;
+        if (s <= max / 32) s *= 4 else if (s <= max / 4) s *= 2 else s = max;
+        return @min(s, max);
+    }
+
+    /// The next window: four times the last while it is small, then twice.
+    fn nextSize(cur: u64, max: u64) u64 {
+        const s = if (cur < max / 16) 4 * cur else if (cur <= max / 2) 2 * cur else max;
+        return @min(s, max);
+    }
 };
 
 /// What is counted for the objects of one mount (or one device).
@@ -201,6 +383,9 @@ pub const Object = struct {
     flush_failed: bool = false,
     /// A page of it was written back since its last flush.
     needs_flush: bool = false,
+    /// Its reads are watched for sequences, and pages read ahead (an
+    /// object read in runs only: `Backing.Ops.read_pages`).
+    readahead: ?*Readahead = null,
 
     pub fn size(o: *const Object) u64 {
         return o.backing.ops.size(o.backing.ctx);
@@ -265,6 +450,11 @@ pub const Counts = struct {
     throttled: u64 = 0,
     /// Flushes of objects.
     flushes: u64 = 0,
+    /// Requests of many pages (`Run`) started: reads (read-ahead's among
+    /// them) and writes; and the pages read ahead.
+    read_requests: u64 = 0,
+    write_requests: u64 = 0,
+    readahead_pages: u64 = 0,
 };
 
 /// The cache, for an environment `Env` that has:
@@ -283,11 +473,15 @@ pub const Counts = struct {
 ///   owner gives it up without the cache (an unmapped page is released,
 ///   so `freePage` lets go of the cache's own claim only);
 /// - `isMapped(*Env, u64) bool`: whether a page has owners besides the
-///   cache, that is, is mapped: such a page is never dropped.
+///   cache, that is, is mapped: such a page is never dropped;
+/// - optionally `submit(*Env, *Run) bool`, with the lock held: have the
+///   request done by another thread, which calls `perform` with it (and
+///   nothing else that could wait); false if there is none, and then the
+///   caller does it itself, the lock let go meanwhile.
 ///
 /// The functions that wait for something (`wait`) are only called by an
-/// operation that cannot go on without it; a single-threaded user never
-/// meets a busy page and so never waits.
+/// operation that cannot go on without it; a single-threaded user without
+/// `submit` never meets a busy page and so never waits.
 pub fn Cache(comptime Env: type) type {
     return struct {
         env: Env,
@@ -304,13 +498,25 @@ pub fn Cache(comptime Env: type) type {
         /// not write back (`Object.by_writers`): what a writer making room
         /// must not wait for, since finishing them may need a lock it holds.
         not_by_writers_busy: usize = 0,
+        /// The requests (`Run`), and which of them are free (a bit each).
+        runs: [RUNS]Run = @splat(.{}),
+        runs_free: u32 = std.math.maxInt(u32),
 
         const Self = @This();
         const Held = Env.Held;
+        /// Which pages of a request were read or written: a bit each.
+        const Mask = u128;
 
         pub fn init(env: Env, buckets: []?*Entry, limits: Limits) Self {
             @memset(buckets, null);
             return .{ .env = env, .buckets = buckets, .limits = limits };
+        }
+
+        /// `init` into `c` where it is (the cache is kilobytes: not to be
+        /// built in a frame and copied).
+        pub fn initAt(c: *Self, env: Env, buckets: []?*Entry, limits: Limits) void {
+            @memset(buckets, null);
+            c.* = .{ .env = env, .buckets = buckets, .limits = limits };
         }
 
         // ---- The index ----
@@ -545,7 +751,7 @@ pub fn Cache(comptime Env: type) type {
                 if (c.counts.pages < c.limits.max_pages) return;
                 if (tries > 4 * c.limits.max_pages + 64) return error.OutOfMemory;
                 if (c.oldestByWriters()) |e| {
-                    c.writeOne(held, e) catch {}; // failed: one page fewer to try
+                    _ = c.writeOne(held, e); // failed: one page fewer to try
                     continue;
                 }
                 // Waited for only if what keeps it busy cannot need a
@@ -573,8 +779,10 @@ pub fn Cache(comptime Env: type) type {
         /// The page `index` of `o`, pinned, with the lock held. A page not
         /// in the cache is read from the object (the lock released
         /// meanwhile) unless `whole`: then it is handed out `fresh`, still
-        /// `filling`, for the caller to fill and `finishFill`.
-        fn getPage(c: *Self, held: Held, o: *Object, index: u64, whole: bool) Error!struct { e: *Entry, fresh: bool } {
+        /// `filling`, for the caller to fill and `finishFill`. An object
+        /// read in runs has the missing pages from `index` read with it,
+        /// as far as `want` pages (what the caller goes on to read).
+        fn getPage(c: *Self, held: Held, o: *Object, index: u64, whole: bool, want: u64) Error!struct { e: *Entry, fresh: bool } {
             while (true) {
                 if (c.find(o, index)) |e| {
                     if (e.state == .filling) {
@@ -583,6 +791,10 @@ pub fn Cache(comptime Env: type) type {
                     }
                     c.touch(e);
                     e.pins += 1;
+                    return .{ .e = e, .fresh = false };
+                }
+                if (!whole and o.backing.ops.read_pages != null) {
+                    const e = try c.readRun(held, o, index, want) orelse continue;
                     return .{ .e = e, .fresh = false };
                 }
                 try c.makeRoom(held);
@@ -620,7 +832,29 @@ pub fn Cache(comptime Env: type) type {
 
         /// Write `e` (dirty) back, the lock released meanwhile; it is clean
         /// after, or dirty again if it was written meanwhile, or failed.
-        fn writeOne(c: *Self, held: Held, e: *Entry) IoError!void {
+        /// An object written in runs has `e`'s dirty neighbours written
+        /// with it, as one request; if no request is free, this waits for
+        /// one and writes nothing (`e` may be gone by then: the caller
+        /// looks again). Returns the pages written back.
+        fn writeOne(c: *Self, held: Held, e: *Entry) usize {
+            if (e.object.backing.ops.write_pages == null) {
+                c.writeSingle(held, e);
+                return 1;
+            }
+            const run = c.takeRun() orelse {
+                c.env.wait();
+                return 0;
+            };
+            c.claimWrite(run, e);
+            const n = run.n;
+            c.startRun(held, run);
+            while (!run.done) c.env.wait();
+            c.releaseRun(run);
+            return n;
+        }
+
+        /// `writeOne` of an object written a page at a time.
+        fn writeSingle(c: *Self, held: Held, e: *Entry) void {
             std.debug.assert(e.state == .dirty);
             const o = e.object;
             const write_page = o.backing.ops.write_page orelse unreachable; // never dirty
@@ -630,7 +864,15 @@ pub fn Cache(comptime Env: type) type {
             const r = write_page(o.backing.ctx, e.index, c.env.bytes(e.page));
             _ = c.env.lock();
             c.counts.writebacks += 1;
-            if (r) |_| {
+            c.wroteBack(e, if (r) |_| true else |_| false);
+            c.env.wake();
+        }
+
+        /// The write-back of `e` is over: it went well (`ok`) or not.
+        fn wroteBack(c: *Self, e: *Entry, ok: bool) void {
+            std.debug.assert(e.state == .writeback);
+            const o = e.object;
+            if (ok) {
                 o.needs_flush = true;
                 if (e.redirtied) {
                     c.leave(e, .writeback);
@@ -639,38 +881,351 @@ pub fn Cache(comptime Env: type) type {
                     e.dirtied_at = e.redirty_at;
                     c.enter(e, .dirty);
                 } else c.setState(e, .clean);
-            } else |_| {
+            } else {
                 // Its data stays, and so does the error: never made clean.
                 c.setState(e, .failed);
                 o.errors += 1;
                 o.volume.writeback_errors += 1;
             }
             e.redirtied = false;
+        }
+
+        // ---- Requests of many pages (`Run`) ----
+
+        /// A free request, or null.
+        fn takeRun(c: *Self) ?*Run {
+            if (c.runs_free == 0) return null;
+            const i = @ctz(c.runs_free);
+            c.runs_free &= ~(@as(@TypeOf(c.runs_free), 1) << @intCast(i));
+            c.runs[i] = .{};
+            return &c.runs[i];
+        }
+
+        /// A free request, waiting for one if there is none. Only by a
+        /// thread with no request of its own that is done and not given
+        /// back.
+        fn takeRunWait(c: *Self) *Run {
+            while (true) {
+                if (c.takeRun()) |r| return r;
+                c.env.wait();
+            }
+        }
+
+        fn releaseRun(c: *Self, run: *Run) void {
+            const i = (@intFromPtr(run) - @intFromPtr(&c.runs[0])) / @sizeOf(Run);
+            const bit = @as(@TypeOf(c.runs_free), 1) << @intCast(i);
+            std.debug.assert(c.runs_free & bit == 0);
+            c.runs_free |= bit;
+            c.env.wake(); // someone may wait for a request
+        }
+
+        /// Requests not free now: for tests.
+        pub fn runsInUse(c: *const Self) usize {
+            return RUNS - @popCount(c.runs_free);
+        }
+
+        /// Have `run` done: by the environment's threads, or here (the lock
+        /// let go meanwhile) if it has none.
+        fn startRun(c: *Self, held: Held, run: *Run) void {
+            switch (run.kind) {
+                .read => c.counts.read_requests += 1,
+                .write => c.counts.write_requests += 1,
+                .flush => {},
+            }
+            if (comptime @hasDecl(Env, "submit")) {
+                if (c.env.submit(run)) return;
+            }
+            c.env.unlock(held);
+            c.perform(run);
+            _ = c.env.lock();
+        }
+
+        /// Do the I/O of `run` and put its pages in their new states: what
+        /// the environment's I/O thread does with a request it was given,
+        /// without the lock (taken here). Never waits for anything but the
+        /// object and the lock, so every request started ends.
+        pub fn perform(c: *Self, run: *Run) void {
+            const o = run.object;
+            // The pages are busy (`filling`, `writeback`) until this is
+            // done, so they stay where they are.
+            var pages: [MAX_RUN]*Page = undefined;
+            if (run.kind != .flush) {
+                const held = c.env.lock();
+                for (pages[0..run.n], 0..) |*p, i| p.* = c.env.bytes(c.find(o, run.first + i).?.page);
+                c.env.unlock(held);
+            }
+            var ok: Mask = 0;
+            switch (run.kind) {
+                .read => ok = readPages(run, pages[0..run.n]),
+                .write => ok = writePages(run, pages[0..run.n]),
+                .flush => if (o.backing.ops.flush) |f| {
+                    run.result = f(o.backing.ctx);
+                },
+            }
+            const held = c.env.lock();
+            defer c.env.unlock(held);
+            c.complete(run, ok);
+        }
+
+        fn all(n: u32) Mask {
+            return if (n == MAX_RUN) std.math.maxInt(Mask) else (@as(Mask, 1) << @intCast(n)) - 1;
+        }
+
+        /// Read `run`'s pages: which were read. If the request fails, a
+        /// reader who waits has its own page (the first) read alone.
+        fn readPages(run: *Run, pages: []const *Page) Mask {
+            const b = run.object.backing;
+            if (b.ops.read_pages.?(b.ctx, run.first, pages)) |_| return all(run.n) else |err| run.result = err;
+            if (run.detached or run.n == 1) return 0;
+            if (b.ops.read_page(b.ctx, run.first, pages[0])) |_| {
+                run.result = {};
+                return 1;
+            } else |err| run.result = err;
+            return 0;
+        }
+
+        /// Write `run`'s pages: which were written. If the request fails,
+        /// each page is written alone, so that only those that fail again
+        /// are failed.
+        fn writePages(run: *Run, pages: []const *Page) Mask {
+            const b = run.object.backing;
+            if (b.ops.write_pages.?(b.ctx, run.first, pages)) |_| return all(run.n) else |err| run.result = err;
+            if (run.n == 1) return 0;
+            var ok: Mask = 0;
+            for (pages, 0..) |p, i| {
+                if (b.ops.write_page.?(b.ctx, run.first + i, p)) |_| ok |= @as(Mask, 1) << @intCast(i) else |_| {}
+            }
+            return ok;
+        }
+
+        /// `run` is done (`ok`: its pages that were read or written): its
+        /// pages leave their busy states. With the lock held.
+        fn complete(c: *Self, run: *Run, ok: Mask) void {
+            const o = run.object;
+            switch (run.kind) {
+                .read => for (0..run.n) |i| {
+                    const e = c.find(o, run.first + i).?;
+                    std.debug.assert(e.state == .filling and e.pins == 0);
+                    if (ok & (@as(Mask, 1) << @intCast(i)) != 0) {
+                        c.counts.reads += 1;
+                        // The reader's page, kept for it.
+                        if (i == 0 and !run.detached) e.pins = 1;
+                        c.setState(e, .clean);
+                    } else {
+                        c.unlink(e);
+                        c.free(e);
+                    }
+                },
+                .write => for (0..run.n) |i| {
+                    const e = c.find(o, run.first + i).?;
+                    c.counts.writebacks += 1;
+                    c.wroteBack(e, ok & (@as(Mask, 1) << @intCast(i)) != 0);
+                },
+                .flush => c.flushed(run),
+            }
+            run.done = true;
+            if (run.detached) c.releaseRun(run);
             c.env.wake();
-            return r;
+        }
+
+        /// A flush of `run.object` is over, with `run.result`.
+        fn flushed(c: *Self, run: *const Run) void {
+            const o = run.object;
+            c.counts.flushes += 1;
+            if (run.result) |_| {} else |_| {
+                o.flush_failed = true;
+                o.needs_flush = true; // tried again by the next one
+                o.volume.flush_errors += 1;
+            }
+        }
+
+        /// Room for one more page without writing anything back or waiting:
+        /// clean pages dropped while the cache is short. False if there is
+        /// none.
+        fn roomNow(c: *Self) bool {
+            while (c.short()) {
+                if (c.evictOne()) continue;
+                return c.counts.pages < c.limits.max_pages;
+            }
+            return true;
+        }
+
+        /// Take the pages of `o` from `first` that are not in the cache, as
+        /// far as `most` (and the object's end), `filling` and unpinned, for
+        /// one request to read: how many (0 if the first is there, or came
+        /// meanwhile). With `wait`, room for the first page is made as
+        /// `getPage` makes it (written back, waited for), before any page is
+        /// taken: a page taken is busy until its request is done, and that
+        /// request is not started yet. The rest are taken only while there
+        /// is room without waiting.
+        fn claimRead(c: *Self, held: Held, o: *Object, first: u64, most: u64, wait: bool) Error!u32 {
+            const end = pagesIn(o.size());
+            var n: u32 = 0;
+            // (A reader may ask for the page past the end, which reads as
+            // zeroes; read-ahead never.)
+            while (n < most and ((n == 0 and wait) or first + n < end)) : (n += 1) {
+                const index = first + n;
+                if (c.find(o, index) != null) break;
+                if (n == 0 and wait) {
+                    try c.makeRoom(held);
+                    if (c.find(o, index) != null) break;
+                } else if (!c.roomNow()) break;
+                const page = c.env.allocPage() orelse blk: {
+                    if (c.evictOne()) if (c.env.allocPage()) |p| break :blk p;
+                    if (n == 0 and wait) return error.OutOfMemory;
+                    break;
+                };
+                const e = c.env.allocEntry() orelse {
+                    c.env.freePage(page);
+                    if (n == 0 and wait) return error.OutOfMemory;
+                    break;
+                };
+                e.* = .{ .object = o, .index = index, .page = page, .state = .filling };
+                c.link(e);
+            }
+            return n;
+        }
+
+        /// Read page `index` of `o` (not in the cache) with the missing
+        /// pages after it, as far as `want`, as one request, and wait for
+        /// it: the page, pinned; null if it came meanwhile.
+        fn readRun(c: *Self, held: Held, o: *Object, index: u64, want: u64) Error!?*Entry {
+            const n = try c.claimRead(held, o, index, std.math.clamp(want, 1, MAX_READ_RUN), true);
+            if (n == 0) return null;
+            // The pages wait for the request; any request that is taken
+            // ends, so one comes free.
+            const run = c.takeRunWait();
+            run.* = .{ .object = o, .first = index, .n = n, .kind = .read };
+            c.startRun(held, run);
+            while (!run.done) c.env.wait();
+            const r = run.result;
+            c.releaseRun(run);
+            try r;
+            return c.find(o, index).?;
+        }
+
+        /// Read ahead the pages of window `w` of `o` that the cache does not
+        /// have, as requests nobody waits for; as many as there are free
+        /// requests and room for without waiting.
+        fn readAhead(c: *Self, held: Held, o: *Object, w: Readahead.Window) void {
+            var i = w.first;
+            const end = w.first + w.n;
+            while (i < end) {
+                if (c.find(o, i) != null) {
+                    i += 1;
+                    continue;
+                }
+                const run = c.takeRun() orelse return;
+                const n = c.claimRead(held, o, i, @min(end - i, MAX_READ_RUN), false) catch 0;
+                if (n == 0) return c.releaseRun(run);
+                run.* = .{ .object = o, .first = i, .n = n, .kind = .read, .detached = true };
+                c.counts.readahead_pages += n;
+                c.startRun(held, run);
+                i += n;
+            }
+        }
+
+        /// `e` (dirty) and its dirty neighbours, as far as `MAX_RUN` pages
+        /// in all, made `writeback`, as `run`.
+        fn claimWrite(c: *Self, run: *Run, e: *Entry) void {
+            std.debug.assert(e.state == .dirty);
+            const o = e.object;
+            var first = e.index;
+            var last = e.index + 1;
+            while (last - first < MAX_RUN and first > 0) {
+                const p = c.find(o, first - 1) orelse break;
+                if (p.state != .dirty) break;
+                first -= 1;
+            }
+            while (last - first < MAX_RUN) {
+                const p = c.find(o, last) orelse break;
+                if (p.state != .dirty) break;
+                last += 1;
+            }
+            for (first..last) |i| {
+                const p = c.find(o, i).?;
+                c.setState(p, .writeback);
+                p.redirtied = false;
+            }
+            run.* = .{ .object = o, .first = first, .n = @intCast(last - first), .kind = .write };
+        }
+
+        /// The requests one `sync` or pass has started and not yet seen
+        /// done.
+        const Batch = struct { list: ?*Run = null, out: u32 = 0 };
+
+        /// Start writing `e` (dirty) back with its dirty neighbours, not
+        /// waited for: the pages started (0 if it waited instead, for one
+        /// of its requests to end or one to come free: the caller looks
+        /// again). An object written a page at a time is written here.
+        fn batchWrite(c: *Self, held: Held, b: *Batch, e: *Entry) usize {
+            if (e.object.backing.ops.write_pages == null) {
+                c.writeSingle(held, e);
+                return 1;
+            }
+            c.reap(b);
+            if (b.out >= BATCH_IN_FLIGHT) {
+                c.env.wait();
+                return 0;
+            }
+            const run = c.takeRun() orelse {
+                c.env.wait();
+                return 0;
+            };
+            c.claimWrite(run, e);
+            run.batch_next = b.list;
+            b.list = run;
+            b.out += 1;
+            const n = run.n;
+            c.startRun(held, run);
+            return n;
+        }
+
+        /// Give back the batch's requests that are done.
+        fn reap(c: *Self, b: *Batch) void {
+            var at = &b.list;
+            while (at.*) |r| {
+                if (r.done) {
+                    at.* = r.batch_next;
+                    c.releaseRun(r);
+                    b.out -= 1;
+                } else at = &r.batch_next;
+            }
+        }
+
+        /// Wait for the batch's requests to end, and give them back.
+        fn batchEnd(c: *Self, b: *Batch) void {
+            while (true) {
+                c.reap(b);
+                if (b.out == 0) return;
+                c.env.wait();
+            }
         }
 
         /// Write back what is due: pages dirty for longer than
         /// `expire_ticks`, then the oldest ones while there are more than
         /// the background threshold. What the write-back thread does each
-        /// period; returns the pages written.
+        /// period, with requests in flight together; returns the pages
+        /// written.
         pub fn writebackPass(c: *Self) usize {
             const held = c.env.lock();
             defer c.env.unlock(held);
+            var b: Batch = .{};
             var n: usize = 0;
             const now = c.env.now();
             // Bounded: pages written again meanwhile come back to the list.
             const most = 2 * (c.counts.dirty + c.counts.writeback) + 16;
-            while (c.dirty_list.head) |e| {
-                if (n >= most or e.dirtied_at +| c.limits.expire_ticks > now) break;
-                c.writeOne(held, e) catch {};
-                n += 1;
+            var tries: usize = 0;
+            while (c.dirty_list.head) |e| : (tries += 1) {
+                if (n >= most or tries >= 4 * most or e.dirtied_at +| c.limits.expire_ticks > now) break;
+                n += c.batchWrite(held, &b, e);
             }
-            while (n < 2 * most and c.dirtyNow() > c.backgroundLimit()) {
+            // Those on their way are not counted: they will soon be clean.
+            while (n < 2 * most and tries < 8 * most and c.counts.dirty > c.backgroundLimit()) : (tries += 1) {
                 const e = c.dirty_list.head orelse break;
-                c.writeOne(held, e) catch {};
-                n += 1;
+                n += c.batchWrite(held, &b, e);
             }
+            c.batchEnd(&b);
             return n;
         }
 
@@ -683,8 +1238,7 @@ pub fn Cache(comptime Env: type) type {
                 // Not a file's page (`Object.by_writers`): those are the
                 // write-back thread's, and so is waiting for them.
                 if (c.oldestByWriters()) |e| {
-                    c.writeOne(held, e) catch {};
-                    c.counts.throttled += 1;
+                    c.counts.throttled += c.writeOne(held, e);
                 } else if (c.busyByWriters()) {
                     c.env.wait();
                 } else break;
@@ -701,13 +1255,21 @@ pub fn Cache(comptime Env: type) type {
             const size = o.size();
             if (offset >= size) return 0;
             const n: usize = @intCast(@min(buf.len, size - offset));
+            if (n == 0) return 0;
+            const end_page = pagesIn(offset + n);
+            if (o.readahead) |ra| {
+                const held = c.env.lock();
+                defer c.env.unlock(held);
+                const first = offset / PAGE_SIZE;
+                if (ra.access(first, end_page - first, pagesIn(size), MAX_READ_RUN)) |w| c.readAhead(held, o, w);
+            }
             var done: usize = 0;
             while (done < n) {
                 const pos = offset + done;
                 const at: usize = @intCast(pos % PAGE_SIZE);
                 const len = @min(PAGE_SIZE - at, n - done);
                 const held = c.env.lock();
-                const got = c.getPage(held, o, pos / PAGE_SIZE, false) catch |e| {
+                const got = c.getPage(held, o, pos / PAGE_SIZE, false, end_page - pos / PAGE_SIZE) catch |e| {
                     c.env.unlock(held);
                     return if (done != 0) done else e;
                 };
@@ -724,9 +1286,8 @@ pub fn Cache(comptime Env: type) type {
         /// `read` of bytes within one page of `o`, only if that page is in
         /// the cache and not being read in: true if `buf` was filled, false
         /// (nothing done) if the device would have to be read, or `buf`
-        /// crosses a page. Never waits: for a caller deep on a kernel stack
-        /// that has the device read elsewhere when this says no
-        /// (`fs/myfsfs.zig`).
+        /// crosses a page. Never waits: for a caller that must not (tests,
+        /// and whoever cannot sleep where it is).
         pub fn readCached(c: *Self, o: *Object, offset: u64, buf: []u8) bool {
             const at: usize = @intCast(offset % PAGE_SIZE);
             if (at + buf.len > PAGE_SIZE or offset + buf.len > o.size()) return false;
@@ -768,7 +1329,7 @@ pub fn Cache(comptime Env: type) type {
                 const whole = at == 0 and (len == PAGE_SIZE or pos + len == size);
                 const held = c.env.lock();
                 c.balance(held);
-                const got = c.getPage(held, o, index, whole) catch |e| {
+                const got = c.getPage(held, o, index, whole, 1) catch |e| {
                     c.env.unlock(held);
                     return if (done != 0) done else e;
                 };
@@ -834,7 +1395,7 @@ pub fn Cache(comptime Env: type) type {
         pub fn fill(c: *Self, o: *Object, index: u64) Error!void {
             const held = c.env.lock();
             defer c.env.unlock(held);
-            const got = try c.getPage(held, o, index, false);
+            const got = try c.getPage(held, o, index, false, 1);
             c.unpin(got.e);
         }
 
@@ -859,7 +1420,7 @@ pub fn Cache(comptime Env: type) type {
                 const at: usize = @intCast(pos % PAGE_SIZE);
                 const len = @min(PAGE_SIZE - at, data.len - done);
                 const held = c.env.lock();
-                const got = c.getPage(held, o, pos / PAGE_SIZE, at == 0 and len == PAGE_SIZE) catch |e| {
+                const got = c.getPage(held, o, pos / PAGE_SIZE, at == 0 and len == PAGE_SIZE, 1) catch |e| {
                     c.env.unlock(held);
                     return e;
                 };
@@ -908,43 +1469,51 @@ pub fn Cache(comptime Env: type) type {
         /// this began, wait for those on their way, flush the object, and
         /// only then return; `error.Io` if any of that failed or the object
         /// has a sticky error (a page that failed before, a flush that
-        /// failed), however often it is asked.
+        /// failed), however often it is asked. An object written in runs
+        /// has its pages written as requests of neighbours, up to
+        /// `BATCH_IN_FLIGHT` in flight at once, all of them ended before
+        /// the flush (which is a request too, done by the I/O threads).
         pub fn sync(c: *Self, o: *Object) Error!void {
-            var held = c.env.lock();
+            const held = c.env.lock();
+            defer c.env.unlock(held);
             const start = c.seq;
+            var b: Batch = .{};
             while (true) {
                 var it = o.dirty_list.head;
                 const due = while (it) |e| : (it = List("in_object_dirty").next(e)) {
                     if (e.seq <= start) break e;
                 } else null;
                 if (due) |e| {
-                    c.writeOne(held, e) catch {};
+                    _ = c.batchWrite(held, &b, e);
                     continue;
                 }
+                c.reap(&b);
                 if (o.writeback != 0) {
                     c.env.wait();
                     continue;
                 }
                 break;
             }
-            const flush = o.needs_flush;
-            o.needs_flush = false;
-            c.env.unlock(held);
-            if (flush) {
+            // Every request of the batch is done: its pages were in `o.writeback`.
+            c.batchEnd(&b);
+            if (o.needs_flush) {
+                o.needs_flush = false;
                 if (o.backing.ops.flush) |f| {
-                    const r = f(o.backing.ctx);
-                    held = c.env.lock();
-                    c.counts.flushes += 1;
-                    if (r) |_| {} else |_| {
-                        o.flush_failed = true;
-                        o.needs_flush = true; // tried again by the next one
-                        o.volume.flush_errors += 1;
+                    if (o.backing.ops.read_pages != null) {
+                        const run = c.takeRunWait();
+                        run.* = .{ .object = o, .kind = .flush };
+                        c.startRun(held, run);
+                        while (!run.done) c.env.wait();
+                        c.releaseRun(run);
+                    } else {
+                        c.env.unlock(held);
+                        const r = f(o.backing.ctx);
+                        _ = c.env.lock();
+                        const run: Run = .{ .object = o, .kind = .flush, .result = r };
+                        c.flushed(&run);
                     }
-                    c.env.unlock(held);
                 }
             }
-            held = c.env.lock();
-            defer c.env.unlock(held);
             if (o.hasError()) return error.Io;
         }
 
@@ -1124,8 +1693,40 @@ pub fn DeviceBacking(comptime Device: type) type {
             return .{ .ctx = d, .ops = if (d.dev.ops.write != null) &ops else &read_only_ops };
         }
 
-        const ops: Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .flush = flush, .size = size };
-        const read_only_ops: Backing.Ops = .{ .read_page = readPage, .flush = flush, .size = size };
+        const ops: Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .flush = flush, .size = size, .read_pages = readPages, .write_pages = writePages };
+        const read_only_ops: Backing.Ops = .{ .read_page = readPage, .flush = flush, .size = size, .read_pages = readPages };
+
+        /// The blocks of pages `index ..` that `n` pages hold and are on the
+        /// device: the first, and how many (0 past the end).
+        fn spanPages(d: *const DeviceBackingT, index: u64, n: usize) struct { lba: u64, count: u32 } {
+            const per: u64 = PAGE_SIZE / d.dev.block_size;
+            const lba = std.math.mul(u64, index, per) catch return .{ .lba = 0, .count = 0 };
+            if (lba >= d.dev.blocks) return .{ .lba = lba, .count = 0 };
+            return .{ .lba = lba, .count = @intCast(@min(n * per, d.dev.blocks - lba)) };
+        }
+
+        /// The pages a span of blocks fills, the last perhaps in part.
+        fn pagesOf(d: *const DeviceBackingT, count: u32) usize {
+            return @intCast(std.math.divCeil(u64, @as(u64, count) * d.dev.block_size, PAGE_SIZE) catch unreachable);
+        }
+
+        fn readPages(ctx: *anyopaque, index: u64, pages: []const *Page) IoError!void {
+            const d: *DeviceBackingT = @ptrCast(@alignCast(ctx));
+            const s = d.spanPages(index, pages.len);
+            const k = d.pagesOf(s.count);
+            if (s.count != 0) try d.dev.readPages(s.lba, s.count, pages[0..k]);
+            // Past the device's end: zeroes.
+            const used: usize = @intCast(@as(u64, s.count) * d.dev.block_size % PAGE_SIZE);
+            if (used != 0) @memset(pages[k - 1][used..], 0);
+            for (pages[k..]) |p| @memset(p, 0);
+        }
+
+        fn writePages(ctx: *anyopaque, index: u64, pages: []const *const Page) IoError!void {
+            const d: *DeviceBackingT = @ptrCast(@alignCast(ctx));
+            const s = d.spanPages(index, pages.len);
+            if (s.count == 0 or d.pagesOf(s.count) != pages.len) return error.OutOfRange;
+            return d.dev.writePages(s.lba, s.count, pages);
+        }
 
         /// The blocks of page `index` that are on the device: the first, and
         /// how many (0 past the end).

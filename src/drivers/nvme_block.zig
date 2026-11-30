@@ -3,16 +3,18 @@
 //!
 //! The driver moves at most `nvme.max_blocks` blocks per command (the
 //! controller's MDTS), so the adapter cuts a larger request into commands
-//! of that size, one after the other. The block layer has checked the
-//! request (on the disk, the buffer exactly its size) before the adapter
-//! sees it. What the driver reports becomes the block layer's error: the
+//! of that size, one after the other; a request of pages (a run of the
+//! page cache's, `nvme.readPages`) is one command of them, cut at whole
+//! pages. The block layer has checked the request (on the disk, the
+//! buffer exactly its size) before the adapter sees it. What the driver reports becomes the block layer's error: the
 //! controller's own "out of range" and "read only" as they are, a
 //! controller given up on as `NoDevice`, anything else as `Io`.
 
+const std = @import("std");
 const nvme = @import("nvme.zig");
 const blk = @import("../kernel/block/device.zig");
 
-const ops: blk.Ops = .{ .read = read, .write = write, .flush = flush };
+const ops: blk.Ops = .{ .read = read, .write = write, .flush = flush, .read_pages = readPages, .write_pages = writePages };
 
 /// There is one disk, and its state is the driver's: the device's context
 /// points here only because it must point somewhere.
@@ -54,6 +56,37 @@ fn write(_: *anyopaque, lba: u64, count: u32, data: []const u8) blk.Error!void {
         const n = @min(count - done, nvme.max_blocks);
         const at = @as(usize, done) * nvme.sector_size;
         nvme.write(lba + done, n, data[at..][0 .. @as(usize, n) * nvme.sector_size]) catch |e| return toBlockError(e);
+        done += n;
+    }
+}
+
+/// The largest piece of a request of pages: `max_blocks`, rounded down
+/// to whole pages (the controller's largest transfer is whole pages).
+fn pagePiece() u32 {
+    const per: u32 = @intCast(blk.PAGE / nvme.sector_size);
+    return @max(nvme.max_blocks / per, 1) * per;
+}
+
+fn readPages(_: *anyopaque, lba: u64, count: u32, pages: []const *blk.Page) blk.Error!void {
+    const piece = pagePiece();
+    var done: u32 = 0;
+    while (done < count) {
+        const n = @min(count - done, piece);
+        const first: usize = @intCast(@as(u64, done) * nvme.sector_size / blk.PAGE);
+        const k: usize = @intCast(std.math.divCeil(u64, @as(u64, n) * nvme.sector_size, blk.PAGE) catch unreachable);
+        nvme.readPages(lba + done, n, pages[first..][0..k]) catch |e| return toBlockError(e);
+        done += n;
+    }
+}
+
+fn writePages(_: *anyopaque, lba: u64, count: u32, pages: []const *const blk.Page) blk.Error!void {
+    const piece = pagePiece();
+    var done: u32 = 0;
+    while (done < count) {
+        const n = @min(count - done, piece);
+        const first: usize = @intCast(@as(u64, done) * nvme.sector_size / blk.PAGE);
+        const k: usize = @intCast(std.math.divCeil(u64, @as(u64, n) * nvme.sector_size, blk.PAGE) catch unreachable);
+        nvme.writePages(lba + done, n, pages[first..][0..k]) catch |e| return toBlockError(e);
         done += n;
     }
 }

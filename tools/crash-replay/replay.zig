@@ -2,17 +2,24 @@
 //! OSDI 2014), and a check of each.
 //!
 //! A run's record (`kernel/block/recorder.zig`, printed by the test kernel
-//! as `MYOS_REC` lines) is its block writes and flushes in order. A flush
+//! as `MYOS_REC` lines) is its block writes and flushes in order, each
+//! write request's blocks together (`R <blocks>` before them). A flush
 //! that returned means every write before it is on the medium; the writes
 //! since the last flush may have reached it in any order, a block at a
-//! time, or not at all. So the crash states are, for each stretch of
-//! writes between two flushes (an epoch): the image with every earlier
-//! epoch applied (what was durable), plus some of this epoch's block
-//! writes. For an epoch of at most `MAX_SUBSET` block writes every subset
-//! is tried (in the order they were written, a later write of a block
-//! over an earlier one); for a longer one, every prefix, and every prefix
-//! with one write missing. Each state is given to a check with the
-//! durable image beside it.
+//! time, or not at all: requests in flight together end in any order, and
+//! a request of many blocks is not atomic (NVMe promises nothing across
+//! blocks). So the crash states are, for each stretch of writes between
+//! two flushes (an epoch): the image with every earlier epoch applied
+//! (what was durable), plus some of this epoch's block writes. For an
+//! epoch of at most `MAX_SUBSET` block writes every subset is tried (in
+//! the order they were written, a later write of a block over an earlier
+//! one); for a longer one, every prefix, and every prefix with one write
+//! missing; and, by requests: every subset of whole requests (when there
+//! are at most `MAX_SUBSET`: a later request done before an earlier one),
+//! and each request of several blocks torn from the other end (every
+//! suffix of it, with the rest of the epoch there or not: the end of a
+//! request landed, its start not). Each state is given to a check with
+//! the durable image beside it.
 //!
 //! No dependencies beyond the standard library; tested on the host
 //! (`tests/host/crash_replay_test.zig`).
@@ -21,8 +28,9 @@ const std = @import("std");
 
 pub const BLOCK = 512;
 
-/// One block written.
-pub const Unit = struct { lba: u64, data: *const [BLOCK]u8 };
+/// One block written, by request `req` (blocks of one request have the
+/// same number, and are next to each other in the record).
+pub const Unit = struct { lba: u64, data: *const [BLOCK]u8, req: u32 = 0 };
 
 /// A run's events: a block written, a flush returned, and a mark the
 /// program printed (`S <name>`: that an `fsync` of its had returned, so
@@ -35,8 +43,10 @@ pub const MAX_SUBSET = 12;
 pub const ParseError = error{ BadLine, OutOfMemory, NoRecord };
 
 /// The events of the `MYOS_REC` lines in `log` between `MYOS_REC BEGIN`
-/// and `MYOS_REC END`: `MYOS_REC W <lba> <block in hex>` and `MYOS_REC F`.
-/// The data is kept in `arena`.
+/// and `MYOS_REC END`: `MYOS_REC W <lba> <block in hex>`, `MYOS_REC F`,
+/// and `MYOS_REC R <blocks>`, which makes the next `<blocks>` `W` lines
+/// one request (a `W` line outside one is a request of its own). The data
+/// is kept in `arena`.
 pub fn parse(arena: std.mem.Allocator, log: []const u8) ParseError![]Event {
     return parseTagged(arena, log, "MYOS_REC");
 }
@@ -48,6 +58,10 @@ pub fn parseTagged(arena: std.mem.Allocator, log: []const u8, tag: []const u8) P
     var lines = std.mem.splitScalar(u8, log, '\n');
     var inside = false;
     var seen = false;
+    // The request the next `W` line is in, and how many of its lines are
+    // still to come (0: the next is a request of its own).
+    var req: u32 = 0;
+    var left: u64 = 0;
     while (lines.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
         if (!std.mem.startsWith(u8, line, tag) or line.len <= tag.len or line[tag.len] != ' ') continue;
@@ -60,7 +74,15 @@ pub fn parseTagged(arena: std.mem.Allocator, log: []const u8, tag: []const u8) P
         if (!inside) continue;
         if (std.mem.eql(u8, rest, "END")) break;
         if (std.mem.eql(u8, rest, "F")) {
+            if (left != 0) return error.BadLine; // a request cut short
             try events.append(arena, .flush);
+            continue;
+        }
+        if (std.mem.startsWith(u8, rest, "R ")) {
+            if (left != 0) return error.BadLine;
+            left = std.fmt.parseInt(u64, rest[2..], 10) catch return error.BadLine;
+            if (left == 0) return error.BadLine;
+            req += 1;
             continue;
         }
         if (std.mem.startsWith(u8, rest, "S ")) {
@@ -74,8 +96,10 @@ pub fn parseTagged(arena: std.mem.Allocator, log: []const u8, tag: []const u8) P
         if (hex.len != 2 * BLOCK or words.next() != null) return error.BadLine;
         const data = try arena.create([BLOCK]u8);
         _ = std.fmt.hexToBytes(data, hex) catch return error.BadLine;
-        try events.append(arena, .{ .write = .{ .lba = lba, .data = data } });
+        if (left == 0) req += 1 else left -= 1;
+        try events.append(arena, .{ .write = .{ .lba = lba, .data = data, .req = req } });
     }
+    if (left != 0) return error.BadLine;
     if (!seen) return error.NoRecord;
     return events.toOwnedSlice(arena);
 }
@@ -83,6 +107,10 @@ pub fn parseTagged(arena: std.mem.Allocator, log: []const u8, tag: []const u8) P
 pub const Result = struct {
     /// Crash states checked.
     states: usize = 0,
+    /// Of them, those made by requests (long epochs only): subsets of
+    /// whole requests, and requests torn from the other end.
+    request_subsets: usize = 0,
+    torn_requests: usize = 0,
     /// Of them, the ones the check refused.
     failures: usize = 0,
     epochs: usize = 0,
@@ -126,7 +154,7 @@ pub fn exploreMarked(gpa: std.mem.Allocator, base: []u8, events: []const Event, 
             .flush => unreachable,
         };
         for (units.items) |u| if ((u.lba + 1) * BLOCK > base.len) return error.OutOfRange;
-        try tryEpoch(&r, state, durable, units.items, ctx, check);
+        try tryEpoch(gpa, &r, state, durable, units.items, ctx, check);
         // The epoch is durable now.
         for (units.items) |u| @memcpy(durable[@intCast(u.lba * BLOCK)..][0..BLOCK], u.data);
         @memcpy(state, durable); // (only its blocks differ; small images in tests)
@@ -136,7 +164,7 @@ pub fn exploreMarked(gpa: std.mem.Allocator, base: []u8, events: []const Event, 
     return r;
 }
 
-fn tryEpoch(r: *Result, state: []u8, durable: []const u8, units: []const Unit, ctx: *anyopaque, check: Check) error{OutOfMemory}!void {
+fn tryEpoch(gpa: std.mem.Allocator, r: *Result, state: []u8, durable: []const u8, units: []const Unit, ctx: *anyopaque, check: Check) error{OutOfMemory}!void {
     const n = units.len;
     if (n <= MAX_SUBSET) {
         const all = @as(u64, 1) << @intCast(n);
@@ -149,6 +177,66 @@ fn tryEpoch(r: *Result, state: []u8, durable: []const u8, units: []const Unit, c
     for (0..n + 1) |k| {
         tryPrefix(r, state, durable, units, k, null, ctx, check);
         for (0..k) |skip| tryPrefix(r, state, durable, units, k, skip, ctx, check);
+    }
+    try tryRequests(gpa, r, state, durable, units, ctx, check);
+}
+
+/// A request's blocks: `units[start..end]`.
+const Request = struct { start: usize, end: usize };
+
+/// The states of a long epoch made by its requests: every subset of whole
+/// requests (if there are at most `MAX_SUBSET`; those that are prefixes
+/// are tried already), and each request of several blocks with only a
+/// suffix of it there (from its second block on, ...), with the rest of
+/// the epoch there and without it.
+fn tryRequests(gpa: std.mem.Allocator, r: *Result, state: []u8, durable: []const u8, units: []const Unit, ctx: *anyopaque, check: Check) error{OutOfMemory}!void {
+    var reqs: std.ArrayList(Request) = .empty;
+    defer reqs.deinit(gpa);
+    var i: usize = 0;
+    while (i < units.len) {
+        var j = i + 1;
+        while (j < units.len and units[j].req == units[i].req) j += 1;
+        try reqs.append(gpa, .{ .start = i, .end = j });
+        i = j;
+    }
+    const take = try gpa.alloc(bool, units.len);
+    defer gpa.free(take);
+    if (reqs.items.len > 1 and reqs.items.len <= MAX_SUBSET) {
+        const all = @as(u64, 1) << @intCast(reqs.items.len);
+        var mask: u64 = 1;
+        while (mask < all) : (mask += 1) {
+            if (mask & (mask + 1) == 0) continue; // the first k requests: a prefix
+            for (reqs.items, 0..) |q, k| @memset(take[q.start..q.end], mask & (@as(u64, 1) << @intCast(k)) != 0);
+            tryTaken(r, state, durable, units, take, ctx, check);
+            r.request_subsets += 1;
+        }
+    }
+    for (reqs.items) |q| {
+        if (q.end - q.start < 2) continue;
+        for (q.start + 1..q.end) |from| {
+            for ([_]bool{ false, true }) |rest| {
+                @memset(take, rest);
+                @memset(take[q.start..from], false);
+                @memset(take[from..q.end], true);
+                tryTaken(r, state, durable, units, take, ctx, check);
+                r.torn_requests += 1;
+            }
+        }
+    }
+}
+
+/// The state with the units `take` says applied, in the order written.
+fn tryTaken(r: *Result, state: []u8, durable: []const u8, units: []const Unit, take: []const bool, ctx: *anyopaque, check: Check) void {
+    var mask: u64 = 0;
+    for (units, take, 0..) |u, t, j| {
+        if (!t) continue;
+        @memcpy(state[@intCast(u.lba * BLOCK)..][0..BLOCK], u.data);
+        if (j < 64) mask |= @as(u64, 1) << @intCast(j);
+    }
+    judge(r, state, durable, mask, ctx, check);
+    for (units) |u| {
+        const at: usize = @intCast(u.lba * BLOCK);
+        @memcpy(state[at..][0..BLOCK], durable[at..][0..BLOCK]);
     }
 }
 
