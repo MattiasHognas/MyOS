@@ -249,7 +249,7 @@ pub fn main() noreturn {
     const q = pipe(O.NONBLOCK | O.CLOEXEC);
     expect(lib.syscall(Sys.fcntl, fd(q[1]), F_GETFL, 0) == O.WRONLY | O.NONBLOCK, 92);
     expect(lib.close(fd(q[0])) == 0, 93);
-    expect(poll(q[1], POLL.OUT, 0) == POLL.ERR, 94);
+    expect(poll(q[1], POLL.OUT, 0) == POLL.OUT | POLL.ERR, 94); // writable all the same, as on Linux: the write fails at once
     expect(writeAll(fd(q[1]), "nobody") == lib.err(.PIPE), 95);
     expect(lib.close(fd(q[1])) == 0, 96);
 

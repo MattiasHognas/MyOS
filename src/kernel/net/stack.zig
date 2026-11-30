@@ -1097,6 +1097,8 @@ pub const Conn = struct {
     orphan: bool = false,
     /// The listener it came to, until a program accepts it.
     listener: ?*Listener = null,
+    /// It has been counted in its listener's `arrived`.
+    arrived: bool = false,
     /// Its segments go to ourselves (through the loopback queue).
     loopback: bool = false,
     /// Else where they go first: the peer, or the gateway (0: nowhere,
@@ -1130,6 +1132,9 @@ pub const Listener = struct {
     limit: usize = DEFAULT_BACKLOG,
     /// The address it listens on (0: any of ours).
     addr: Ip = 0,
+    /// How many connections have come to be there to accept, ever: what
+    /// its socket counts edges by for `epoll` (`tcpArrivedLocked`).
+    arrived: u64 = 0,
     /// Told when a connection may be there to accept (as `Conn.on_change`).
     on_change: ?*const fn (ctx: usize) void = null,
     ctx: usize = 0,
@@ -1306,6 +1311,10 @@ fn tcpPump(cn: *Conn) void {
     if (cn.on_change) |f| f(cn.ctx);
     _ = cn.waiting.wakeAll();
     if (cn.listener) |l| {
+        if (!cn.arrived and (cn.c.state == .established or cn.c.state == .close_wait)) {
+            cn.arrived = true; // one more to accept: an edge for its listener's socket
+            l.arrived +%= 1;
+        }
         if (l.on_change) |f| f(l.ctx);
         _ = l.waiting.wakeAll();
     }
@@ -1700,6 +1709,34 @@ pub fn tcpStatus(cn: *Conn) TcpStatus {
         .closed = closed,
         .failed = if (cn.c.err != null) tcpFailure(cn) else null,
     };
+}
+
+/// What a socket counts its edges by, for edge-triggered `epoll`
+/// (`socket.zig`): how far what came has got (the FIN too), the room to
+/// send, and the connection's state.
+pub const TcpEdges = struct {
+    received: u32 = 0,
+    room: usize = 0,
+    writable: bool = false,
+    /// `tcp.State`, with bits for the FIN that came and an error.
+    state: u16 = 0,
+};
+
+/// `TcpEdges` of `cn`, from a `tcpNotify` callback: with the lock held.
+pub fn tcpEdgesLocked(cn: *Conn) TcpEdges {
+    const room = cn.c.sendRoom();
+    return .{
+        .received = cn.c.rcv_nxt,
+        .room = room,
+        .writable = cn.c.canSend() and room != 0,
+        .state = @as(u16, @intFromEnum(cn.c.state)) | @as(u16, @intFromBool(cn.c.peerClosed())) << 8 | @as(u16, @intFromBool(cn.c.err != null)) << 9,
+    };
+}
+
+/// `Listener.arrived` of `l`, from a `tcpListenerNotify` callback: with
+/// the lock held.
+pub fn tcpArrivedLocked(l: *Listener) u64 {
+    return l.arrived;
 }
 
 /// The bytes of `cn` that can be read now (`FIONREAD`).
