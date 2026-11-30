@@ -559,6 +559,7 @@ pub const SentRuns = struct {
     pub const N = 16;
     pub const Run = struct {
         end: u32 = 0,
+        /// When it was sent, in microseconds (`Connection.micros`).
         at: u64 = 0,
         /// The numbers of its first and last sending.
         first: u64 = 0,
@@ -933,8 +934,26 @@ pub const Connection = struct {
     /// null: nothing yet), and where it ends.
     rack_order: ?u64 = null,
     rack_end: u32 = 0,
-    /// RACK.rtt: how long that took.
+    /// RACK.rtt: how long that took, in microseconds.
     rack_rtt: u64 = 0,
+    /// The microsecond of the call being made, given by a caller that has
+    /// such a clock just before the call (the kernel's stack); taken for
+    /// `now`'s only while it lies within that millisecond (`micros`). A
+    /// caller that never gives one (the tests' clocks count
+    /// milliseconds) has RACK's times in whole milliseconds, as before.
+    clock_us: u64 = 0,
+    /// A microsecond was ever given: RACK's times are true microseconds,
+    /// and its round trips are measured by them (`fineRtt`).
+    fine: bool = false,
+    /// The least and the smoothed round trip in microseconds, measured
+    /// from when segments were sent (never one sent twice), for RACK's
+    /// reordering window where the clock is `fine`: over loopback or a
+    /// LAN a round trip is some hundred microseconds, which in
+    /// milliseconds reads 0 or 1, so the window stayed at its floor of a
+    /// millisecond however D-SACKs grew it (Linux counts microseconds).
+    min_rtt_us: ?u64 = null,
+    min_rtt_us_at: u64 = 0,
+    srtt_us: ?u64 = null,
     /// RACK.fack: the highest sequence number acknowledged or SACKed.
     rack_fack: u32 = 0,
     /// RACK.reordering_seen: something that was never sent again was
@@ -2138,10 +2157,12 @@ pub const Connection = struct {
     /// (The sending of a part of a run is taken to be its run's first: so
     /// a run's own parts compare by their numbers, and nothing is taken
     /// to be later than it was.)
-    fn rackUpdate(self: *Connection, now: u64, s: Segment, old_una: u32, old_sacked: *const Ranges) void {
+    fn rackUpdate(self: *Connection, now_ms: u64, s: Segment, old_una: u32, old_sacked: *const Ranges) void {
+        const now = self.micros(now_ms);
         var best_order: ?u64 = null;
         var best_at: u64 = 0;
         var best_end: u32 = 0;
+        var best_ever = false;
         var top: ?u32 = null;
         for (self.xmit.slice(), 0..) |r, i| {
             const rs = self.xmit.runStart(i);
@@ -2161,8 +2182,8 @@ pub const Connection = struct {
             if (top == null or seqLt(top.?, e)) top = e;
             if (!r.ever and seqLt(e, self.rack_fack)) self.reordering_seen = true;
             if (r.ever) {
-                if (self.ts_ok and s.ts != null and seqLt(s.ts.?.ecr, @as(u32, @truncate(r.at)))) continue;
-                if (self.min_rtt) |m| {
+                if (self.ts_ok and s.ts != null and seqLt(s.ts.?.ecr, @as(u32, @truncate(r.at / 1000)))) continue;
+                if (self.leastRttUs()) |m| {
                     if (now -| r.at < m) continue;
                 }
             }
@@ -2170,6 +2191,7 @@ pub const Connection = struct {
                 best_order = r.first;
                 best_at = r.at;
                 best_end = e;
+                best_ever = r.ever;
             }
         }
         if (top) |t| {
@@ -2177,6 +2199,8 @@ pub const Connection = struct {
         }
         const order = best_order orelse return;
         self.rack_rtt = now -| best_at;
+        // A round trip by the microsecond, of a segment sent once.
+        if (self.fine and !best_ever) self.fineRtt(now, self.rack_rtt);
         if (self.rack_order == null or sentAfter(order, best_end, self.rack_order.?, self.rack_end)) {
             self.rack_order = order;
             self.rack_end = best_end;
@@ -2205,6 +2229,56 @@ pub const Connection = struct {
         if (self.reo_wnd_persist == 0) self.reo_wnd_mult = 1;
     }
 
+    /// The microsecond of `now` (milliseconds): the one the caller gave
+    /// for this call (`clock_us`), if it lies in that millisecond; else
+    /// the millisecond's first.
+    fn micros(self: *Connection, now: u64) u64 {
+        if (self.clock_us / 1000 == now) {
+            self.fine = true;
+            return self.clock_us;
+        }
+        return now * 1000;
+    }
+
+    /// `micros`, for the tests.
+    pub fn microsForTest(self: *Connection, now: u64) u64 {
+        return self.micros(now);
+    }
+
+    /// One round trip took `r` microseconds, measured at `now`
+    /// (microseconds) from when a segment sent once went out: the least
+    /// (kept for `MIN_RTT_WINDOW`) and the smoothed one, for `reoWndUs`.
+    fn fineRtt(self: *Connection, now: u64, r: u64) void {
+        if (self.min_rtt_us == null or r <= self.min_rtt_us.? or now -| self.min_rtt_us_at > MIN_RTT_WINDOW * 1000) {
+            self.min_rtt_us = r;
+            self.min_rtt_us_at = now;
+        }
+        self.srtt_us = if (self.srtt_us) |sm| (7 * sm + r) / 8 else r;
+    }
+
+    /// The least round trip in microseconds: measured so where the clock
+    /// is fine, else the milliseconds'.
+    fn leastRttUs(self: *const Connection) ?u64 {
+        if (self.fine) {
+            if (self.min_rtt_us) |m| return m;
+        }
+        return if (self.min_rtt) |m| m * 1000 else null;
+    }
+
+    /// RACK.reo_wnd in microseconds, for `rackDetectLoss`: `reoWnd`'s,
+    /// where the clock counts milliseconds; with a fine clock, the same
+    /// rule on the round trips measured in microseconds (`fineRtt`), with
+    /// no floor of a millisecond: a quarter of the least round trip for
+    /// each step of the multiplier, at most the smoothed one.
+    fn reoWndUs(self: *const Connection) u64 {
+        if (!self.fine or self.min_rtt_us == null or self.srtt_us == null) return self.reoWnd() * 1000;
+        if (!self.reordering_seen) {
+            if (self.in_recovery or self.rto_recovery) return 0;
+            if (self.dupThreshSacked()) return 0;
+        }
+        return @max(@min(@as(u64, self.reo_wnd_mult) * self.min_rtt_us.? / 4, self.srtt_us.?), 1);
+    }
+
     /// RACK.reo_wnd (RFC 8985, 6.2 step 4), in milliseconds: with no
     /// reordering seen, nothing in recovery or with DupThresh segments
     /// SACKed; else a quarter of the least round trip for each step of
@@ -2227,10 +2301,13 @@ pub const Connection = struct {
     /// reordering timer is set (to the latest of them, as the RFC says).
     /// A copy sent again that is lost so is to go again. Whether anything
     /// was newly taken to be lost.
-    fn rackDetectLoss(self: *Connection, now: u64) bool {
+    fn rackDetectLoss(self: *Connection, now_ms: u64) bool {
         self.rack_deadline = null;
         const order = self.rack_order orelse return false;
-        const reo = self.reoWnd();
+        // (In microseconds from here: the sendings' times, RACK's round
+        // trip and the window.)
+        const now = self.micros(now_ms);
+        const reo = self.reoWndUs();
         var wait: u64 = 0;
         var newly = false;
         var i: usize = 0;
@@ -2257,7 +2334,8 @@ pub const Connection = struct {
                 newly = true;
             } else wait = @max(wait, due - now);
         }
-        if (wait != 0) self.rack_deadline = now + wait;
+        // (The timer counts milliseconds: the first at or after it.)
+        if (wait != 0) self.rack_deadline = now_ms + (wait + 999) / 1000;
         return newly;
     }
 
@@ -2389,7 +2467,7 @@ pub const Connection = struct {
     fn noteSent(self: *Connection, now: u64, r: Range, mark: SentRuns.Run) void {
         if (!self.sack_ok) return;
         var m = mark;
-        m.at = now;
+        m.at = self.micros(now);
         self.xmit.paint(r.seq, r.seq +% r.len +% @intFromBool(r.fin), m);
         if (self.in_recovery) self.prr_out +%= r.len;
     }

@@ -1649,6 +1649,43 @@ test "RACK: lost once something sent after it came back, and a round trip and th
     try expect(a.retries == 0);
 }
 
+test "RACK by the microsecond: a round trip of 300 us has a reordering window of 75, not a millisecond" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    var n: Net = undefined;
+    const una = try outstanding(&a, &b, &bufs, &n, 10, true);
+    defer free(&bufs);
+    var blocks: [4]tcp.SackBlock = undefined;
+    // All ten went at `t0`, and the first acknowledgment (the peer holds
+    // 2) comes 300 microseconds later, by a clock that has them: the
+    // round trip is 300 us (in milliseconds: none at all), and 0 and 1
+    // wait out a quarter of it.
+    const t0 = n.now;
+    a.clock_us = t0 * 1000 + 300;
+    sackTo(&a, t0, segBlocks(&a, una, &.{.{ 2, 3 }}, &blocks));
+    try expect(a.fine);
+    try expectEqual(@as(u64, 300), a.rack_rtt);
+    try expectEqual(@as(?u64, 300), a.min_rtt_us);
+    try expect(!a.isLost(una) and !a.in_recovery);
+    // (The timer counts milliseconds: the next one.)
+    try expectEqual(@as(?u64, t0 + 1), a.rack_deadline);
+    // Another acknowledgment 374 us after they went: not yet; at 380,
+    // the round trip and the window have gone by: lost, in the same
+    // millisecond. (By a millisecond clock they would wait a whole one.)
+    a.clock_us = t0 * 1000 + 374;
+    sackTo(&a, t0, segBlocks(&a, una, &.{.{ 2, 4 }}, &blocks));
+    try expect(!a.isLost(una) and !a.in_recovery);
+    a.clock_us = t0 * 1000 + 380;
+    sackTo(&a, t0, segBlocks(&a, una, &.{.{ 2, 5 }}, &blocks));
+    try expect(a.isLost(una) and a.in_recovery);
+    // A microsecond of another millisecond is not this call's: the
+    // millisecond's first is taken.
+    var c: Connection = a;
+    c.clock_us = (t0 + 7) * 1000 + 5;
+    try expectEqual(t0 * 1000, c.microsForTest(t0));
+}
+
 test "RACK: a segment that only came late is not sent again, and the window then waits for such" {
     var a: Connection = undefined;
     var b: Connection = undefined;

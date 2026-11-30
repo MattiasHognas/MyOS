@@ -1813,6 +1813,15 @@ fn nowMs() u64 {
     return clock.nanos() / std.time.ns_per_ms;
 }
 
+/// The time for a call into `cn`'s connection: the milliseconds it takes,
+/// with the microsecond of the same reading given to it for RACK
+/// (`tcp.Connection.clock_us`). With `cn`'s lock held.
+fn connNow(cn: *Conn) u64 {
+    const ns = clock.nanos();
+    cn.c.clock_us = ns / std.time.ns_per_us;
+    return ns / std.time.ns_per_ms;
+}
+
 /// Where a connection's numbers start: a keyed hash of its two ends, so
 /// each pair has a sequence of its own that nobody else can predict,
 /// plus a clock, so a new connection of the same pair starts above the
@@ -2152,7 +2161,7 @@ fn route(cn: *Conn, now: u64) union(enum) { loopback, card: packet.Mac, nowhere 
 /// `cn`'s lock held.
 fn tcpPump(cn: *Conn) void {
     const at = packet.ETH_HEADER + packet.IP_HEADER;
-    const now = nowMs();
+    const now = connNow(cn);
     // (Before any segment is written: an ARP request takes `out`.)
     const to = route(cn, now);
     // Nothing to write segments in (no memory for this CPU's buffer):
@@ -2469,7 +2478,7 @@ fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
             // Data for a connection nobody holds any more: a reset.
             cn.c.abort();
         } else {
-            cn.c.receive(nowMs(), s);
+            cn.c.receive(connNow(cn), s);
         }
         tcpPump(cn);
         connUnlock(cn, held);
