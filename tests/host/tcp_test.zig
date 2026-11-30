@@ -365,7 +365,7 @@ test "a wire that loses, reorders and repeats segments still delivers every byte
         .{ .loss = 10, .sack = true, .most = 560, .ms = 1400 },
         .{ .loss = 25, .sack = true, .most = 580, .ms = 14_000 },
         .{ .loss = 2, .sack = false, .most = 650, .ms = 1100 },
-        .{ .loss = 10, .sack = false, .most = 650, .ms = 1900 },
+        .{ .loss = 10, .sack = false, .most = 650, .ms = 2100 }, // (1908 since a window told again smaller is not taken: 1728 before)
         .{ .loss = 25, .sack = false, .most = 650, .ms = 25_000 },
     };
     const seeds = 16;
@@ -3106,4 +3106,49 @@ test "listeners that share a port: the same ends pick the same one, and many end
     try expectEqual(@as(u32, 64), differ);
     try expect(tcp.endsHash(&fixed_key, local, remote) != tcp.endsHash(&fixed_key, .{ .addr = local.addr, .port = 8081 }, remote));
     try expect(tcp.endsHash(&fixed_key, local, remote) != tcp.endsHash(&fixed_key, local, .{ .addr = 0x0A00_0002, .port = 40000 }));
+}
+
+test "two window updates that say nothing else, come the wrong way round: the larger window stays" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    try pair(4096, &a, &b, &bufs);
+    defer free(&bufs);
+    var n: Net = .{ .a = &a, .b = &b };
+    try handshake(&n, 1, 2);
+    // Nobody reads: the window closes.
+    var data: [12_000]u8 = undefined;
+    for (&data, 0..) |*d, i| d.* = @truncate(i *% 17);
+    var sent: usize = a.send(&data);
+    for (0..2000) |_| {
+        sent += a.send(data[sent..]);
+        if (b.readable() == 4096 and a.snd_wnd == 0) break;
+        _ = try n.step();
+    }
+    try expectEqual(@as(u32, 0), a.snd_wnd);
+    // The reader read: "open again", with the numbers "closed" had. Then
+    // "closed" once more, which was sent before it and comes after it (two
+    // CPUs taking in the segments of one connection over loopback do
+    // that): it is the older one, and is not taken.
+    const update: tcp.Segment = .{
+        .src_port = B.port,
+        .dst_port = A.port,
+        .seq = a.rcv_nxt,
+        .ack = a.snd_una,
+        .flags = .{ .ack = true },
+        .window = @intCast(@as(u32, 4096) >> a.snd_wscale),
+    };
+    a.receive(n.now, update);
+    try expectEqual(@as(u32, 4096), a.snd_wnd);
+    var closed = update;
+    closed.window = 0;
+    a.receive(n.now, closed);
+    try expectEqual(@as(u32, 4096), a.snd_wnd);
+    // One that acknowledges more is newer whatever its window says.
+    if (a.snd_nxt != a.snd_una) {
+        var newer = closed;
+        newer.ack = a.snd_una +% 1;
+        a.receive(n.now, newer);
+        try expectEqual(@as(u32, 0), a.snd_wnd);
+    }
 }

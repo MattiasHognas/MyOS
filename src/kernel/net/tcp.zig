@@ -1820,10 +1820,24 @@ pub const Connection = struct {
             if (seqLt(old_una, self.snd_una)) self.tlpArm(now) else if (self.sacked.count != 0 or self.in_recovery) self.tlp_deadline = null;
         }
 
-        // The peer's window, from the newest segment (RFC 9293, 3.10.7.4).
-        if (seqLt(self.snd_wl1, s.seq) or (self.snd_wl1 == s.seq and seqLe(self.snd_wl2, s.ack))) {
+        // The peer's window, from the newest segment (RFC 9293, 3.10.7.4):
+        // one with a later sequence number, or the same and a later
+        // acknowledgment. One with both the same as the last is newer
+        // only if its window is the larger (Linux's
+        // `tcp_may_update_window`): a receiver does not take its window
+        // back without acknowledging more, so of two such segments the
+        // smaller window is the older one, come late. Taken as RFC 9293
+        // has it (whichever came last), a "window closed" that came after
+        // the "open again" that followed it left the sender waiting for
+        // its probe timer, a second and more: seen over loopback, where
+        // two CPUs take in segments of one connection (2026-11-30, a
+        // megabyte that took up to 15 s).
+        const new_wnd = @as(u32, s.window) << self.snd_wscale;
+        const later = seqLt(self.snd_wl1, s.seq) or (self.snd_wl1 == s.seq and seqLt(self.snd_wl2, s.ack));
+        const same = self.snd_wl1 == s.seq and self.snd_wl2 == s.ack;
+        if (later or (same and new_wnd > self.snd_wnd)) {
             const was = self.snd_wnd;
-            self.snd_wnd = @as(u32, s.window) << self.snd_wscale;
+            self.snd_wnd = new_wnd;
             self.max_sndwnd = @max(self.max_sndwnd, self.snd_wnd);
             self.snd_wl1 = s.seq;
             self.snd_wl2 = s.ack;
