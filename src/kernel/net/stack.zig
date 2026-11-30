@@ -935,6 +935,47 @@ pub fn setAddress(addr: Ip, mask: Ip, gw: Ip) void {
     routeChanged();
 }
 
+/// What a program is told of the network (route netlink, `netlink.zig`):
+/// the card, the address and what goes with it, as they are now.
+pub const Config = struct {
+    card: ?struct { mac: [6]u8, link_up: bool } = null,
+    address: Ip = 0,
+    netmask: Ip = 0,
+    gateway: Ip = 0,
+    /// Seconds left of the DHCP lease (null: none, set by hand).
+    lease_left_s: ?u32 = null,
+};
+
+pub fn config() Config {
+    // (The card's link is asked before the lock: a driver's question.)
+    const card: @FieldType(Config, "card") = if (device) |d| .{ .mac = d.mac, .link_up = d.link_up() } else null;
+    const held = lock.acquire();
+    defer unlock(held);
+    var c: Config = .{ .card = card, .address = address, .netmask = netmask, .gateway = gateway };
+    if (lease) |l| {
+        const never = std.math.maxInt(u64);
+        c.lease_left_s = if (l.end_ms == never) null else @intCast(@min((l.end_ms -| nowMs()) / 1000, std.math.maxInt(u32) - 1));
+    }
+    return c;
+}
+
+/// Set the address, netmask and gateway a program asked for, if they are
+/// still `old`'s (false: they changed meanwhile; look again). A new
+/// address (or netmask) is one set by hand: what DHCP gave is forgotten
+/// with its lease, as `setAddress` does; a new gateway alone keeps the
+/// lease.
+pub fn changeConfig(old: Config, addr: Ip, mask: Ip, gw: Ip) bool {
+    const held = lock.acquire();
+    defer unlock(held);
+    if (address != old.address or netmask != old.netmask or gateway != old.gateway) return false;
+    if (addr != address or mask != netmask) dropAddressLocked();
+    address = addr;
+    netmask = mask;
+    gateway = gw;
+    routeChanged();
+    return true;
+}
+
 /// No address: only the loopback addresses work.
 pub fn clearAddress() void {
     const held = lock.acquire();

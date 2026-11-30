@@ -346,6 +346,10 @@ expect_case_output() {
             (($(grep -c '^http: ok go: hello from Go on MyOS: GET /some/page from the host$' "$peer_log" 2>/dev/null) == 2)) ||
                 fail "the host did not get its pages from the Go web server twice ($peer_log: $(grep '^http' "$peer_log" 2>/dev/null | tr '\n' ';'))"
             expect_line '^httpd: served 1, done$'
+            # The interfaces, through route netlink (net.Interfaces).
+            expect_line '^interface: lo 1 up\|loopback\|running 127\.0\.0\.1/8$'
+            expect_line '^interface: eth0 2 up\|broadcast\|multicast\|running 10\.0\.2\.15/24$'
+            expect_line '^interfaces: all found$'
         fi
         # An ASP.NET Core API on Kestrel: milestone 12's exit test.
         if [[ -e zig-out/test/initrd/fixtures/dotnet-webapi/webapi && -f zig-out/test/initrd/lib64/ld-linux-x86-64.so.2 ]]; then
