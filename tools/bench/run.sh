@@ -18,6 +18,24 @@
 # ReleaseSafe with -Dbench: optimized, with its safety checks and
 # assertions on, without the test kernel's poisoning: as it ships.
 #
+# Storage: both guests get the same NVMe disk, a raw file made here
+# afresh for every boot (zig-out/bench/disk.img, a copy of
+# storage.img), with four partitions: 1 myfs (`tools/mkfs-myfs`), 2 ext4
+# (the host's `mkfs.ext4`), 3 FAT32 (`tools/mkfat`), 4 EROFS
+# (`tools/mkerofs`, holding the files the read benchmarks read). MyOS
+# measures myfs, FAT32 and EROFS; Linux ext4, FAT32 and EROFS (its NVMe
+# driver, FAT and EROFS are modules of the host's kernel, which go into
+# its image). The disk is `cache=none,aio=native`: QEMU opens the file
+# with O_DIRECT, so the host's page cache is not a second cache under
+# either guest (a "cold" read comes from the host's disk), and the
+# emulated disk says it has a volatile write cache, so a guest's Flush
+# command becomes an fdatasync of the file on the host: `fsync` means
+# "on the host's disk" in both guests alike (as long as each kernel sends
+# Flush for it, which both do). `cache=writeback` would serve cold reads
+# from the host's memory; `cache=unsafe` would make Flush free;
+# `writethrough` and `directsync` would make every write synchronous and
+# tell the guests there is no cache to flush.
+#
 # Results go to zig-out/bench/; with --save also to
 # tools/bench/results/<commit>.csv, the record kept per commit.
 #
@@ -74,6 +92,53 @@ else
 fi
 MYOS_INITRD_EXTRA="$extra" bash scripts/build.sh --package-test >/dev/null
 
+# --- The storage disk (see the top): made once here, copied for each boot.
+# Partitions in blocks of 512 bytes: three of 768 MiB from 1 MiB, then
+# 448 MiB for EROFS.
+part_blocks=1572864
+p1=2048 p2=$((2048 + part_blocks)) p3=$((2048 + 2 * part_blocks)) p4=$((2048 + 3 * part_blocks))
+p4_blocks=917504
+template="$out/storage.img"
+rm -f "$template"
+zig-out/bin/mkgpt --size 2756M "$template" \
+    myfs:$p1:$((p2 - 1)) ext4:$p2:$((p3 - 1)) vfat:$p3:$((p4 - 1)) erofs:$p4:$((p4 + p4_blocks - 1)) >/dev/null
+zig-out/bin/mkfs-myfs --offset $((p1 * 512)) --length $((part_blocks * 512)) "$template" >/dev/null
+# ext4 as Linux's own tools make it, its tables written now (no lazy
+# initialization running in the background while Linux is measured).
+if command -v mkfs.ext4 >/dev/null; then
+    mkfs.ext4 -q -F -L bench -E offset=$((p2 * 512)),lazy_itable_init=0,lazy_journal_init=0,nodiscard "$template" $((part_blocks / 2))K
+else
+    echo "bench: no mkfs.ext4: Linux's native_* storage benchmarks are left out" >&2
+fi
+zig-out/bin/mkfat --offset $((p3 * 512)) --length $((part_blocks * 512)) --label BENCH "$template" >/dev/null
+# What the EROFS volume holds: the files the read benchmarks read
+# (`bench.zig`, storage), by the same names as on the volumes they write.
+tree="$out/erofs-tree"
+rm -rf "$tree"
+mkdir -p "$tree/bench/big"
+for ((j = 0; j < 10000; j++)); do
+    printf -v name 'B%07d' $j
+    : >"$tree/bench/big/$name"
+done
+for ((a = 0; a < 16; a++)); do
+    for ((b = 0; b < 16; b++)); do
+        printf -v dir '%s/bench/tree/D%02d/E%02d' "$tree" $a $b
+        mkdir -p "$dir"
+        for ((c = 0; c < 16; c++)); do
+            printf -v name '%s/F%02d' "$dir" $c
+            : >"$name"
+        done
+    done
+done
+patterns=()
+for i in 0 1 2 3; do patterns+=(--pattern "bench/seq$i:64M" --pattern "bench/rnd$i:32M"); done
+zig-out/bin/mkerofs --offset $((p4 * 512)) --length $((p4_blocks * 512)) --label bench "${patterns[@]}" "$template" "$tree" >/dev/null
+disk="$out/disk.img"
+fresh_disk() { # a fresh copy of the storage disk for one boot
+    rm -f "$disk"
+    cp --reflink=auto --sparse=always "$template" "$disk"
+}
+
 # --- Linux: the host's kernel, the benchmark as /init.
 kernel="${BENCH_LINUX_KERNEL:-/usr/lib/modules/$(uname -r)/vmlinuz}"
 [[ -r "$kernel" ]] || { echo "bench: cannot read a Linux kernel at $kernel (set BENCH_LINUX_KERNEL)" >&2; exit 1; }
@@ -102,20 +167,33 @@ fi
 # a module of the host's kernel, loaded by the benchmark as /init.
 haltpoll="$(dirname "$kernel")/kernel/drivers/cpuidle/cpuidle-haltpoll.ko.zst"
 [[ -r "$haltpoll" ]] && cp "$haltpoll" "$cpio_dir/" || echo "bench: no cpuidle-haltpoll module at $haltpoll: Linux will halt without polling" >&2
+# The storage benchmarks' modules of the host's kernel (ext4 is built
+# into it): the NVMe driver with what it needs, FAT and EROFS.
+mkdir -p "$cpio_dir/modules"
+for m in drivers/nvme/common/nvme-keyring drivers/nvme/common/nvme-auth drivers/nvme/host/nvme-core \
+    drivers/nvme/host/nvme fs/fat/fat fs/fat/vfat fs/erofs/erofs; do
+    f="$(dirname "$kernel")/kernel/$m.ko.zst"
+    [[ -r "$f" ]] && cp "$f" "$cpio_dir/modules/" || echo "bench: no module at $f: Linux may not see the disk or that filesystem" >&2
+done
 (cd "$cpio_dir" && find . | cpio -o -H newc --quiet) >"$out/linux-initramfs.cpio"
 
 qemu_common=(-machine q35 -enable-kvm -cpu host,+invtsc -smp "$cpus" -m "$memory"
-    -display none -monitor none -serial stdio -no-reboot)
+    -display none -monitor none -serial stdio -no-reboot
+    -drive file="$disk",if=none,id=disk,format=raw,cache=none,aio=native
+    -device nvme,serial=bench,drive=disk)
 
+# (A whole run, with the storage benchmarks, takes some minutes a guest.)
 run_linux() { # $1: extra kernel arguments; $2: the output file
-    timeout 600 qemu-system-x86_64 "${qemu_common[@]}" \
+    fresh_disk
+    timeout 1800 qemu-system-x86_64 "${qemu_common[@]}" \
         -kernel "$kernel" -initrd "$out/linux-initramfs.cpio" \
         -append "console=ttyS0 rdinit=/init quiet loglevel=0 $1 -- $only" \
         </dev/null | tr -d '\r' >"$2" || true
 }
 
 run_myos() { # $1: the output file
-    timeout 600 qemu-system-x86_64 "${qemu_common[@]}" \
+    fresh_disk
+    timeout 1800 qemu-system-x86_64 "${qemu_common[@]}" \
         -cdrom zig-out/test/os.iso -boot d \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -fw_cfg name=opt/myos/scenario,string="bench${only:+:$only}" \
