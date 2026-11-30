@@ -153,7 +153,7 @@ user thread to another. Read: `src/arch/x86_64/fpu.zig`.
 
 **Files.** A small virtual filesystem layer with filesystems mounted at
 paths: the read-only initrd at the root, the filesystem in memory at
-`/tmp`, and FAT32 volumes that `mount(2)` puts at a directory. The mount
+`/tmp`, and FAT32 and EROFS volumes that `mount(2)` puts at a directory. The mount
 table has eight slots and no lock: each slot has a word that says whether
 it holds a mount and counts the calls using it; a call pins the slot it
 resolves a path to while it is in the filesystem, and `vfs.unmount`
@@ -164,7 +164,7 @@ gives inode numbers that stay the same (`Node.ino`) and reads that can
 fail (`Ops.read_checked`, `EIO`). Read: `src/kernel/vfs.zig`,
 `src/kernel/fs/tarfs.zig`; for FAT32, the reader in
 `src/kernel/fs/fat32.zig` (no kernel dependencies, tested on the host
-with `tools/mkfat`'s images) and the mount in `src/kernel/fs/fatfs.zig`; for what a descriptor can refer to besides a file (the console, a pipe, a device): `src/kernel/open_file.zig`, `src/kernel/pipe.zig`; for the text files of `/proc`: `src/kernel/procfs.zig`; for the archive format of the initrd: `src/kernel/fs/tar.zig`; for the filesystem in memory at `/tmp`: `src/kernel/fs/ramfs.zig`, `src/kernel/fs/tmpfs.zig`; for the disk's own format (not mounted yet): [myfs](filesystem.md), `src/kernel/fs/myfs/`; for the terminal: `src/kernel/tty_core.zig` (line editing), `src/kernel/tty.zig`; for signals: `src/kernel/signal.zig`, `src/kernel/signal_frame.zig`; for `eventfd` and `epoll`: `src/kernel/epoll.zig`.
+with `tools/mkfat`'s images) and the mount in `src/kernel/fs/fatfs.zig`; for EROFS (the system image to be), the reader in `src/kernel/fs/erofs.zig` (no kernel dependencies, tested on the host with `tools/mkerofs`'s images and `mkcomposefs`'s) and the mount in `src/kernel/fs/erofsfs.zig`; for the table of mounted volumes both share, `src/kernel/fs/blockfs.zig`; for what a descriptor can refer to besides a file (the console, a pipe, a device): `src/kernel/open_file.zig`, `src/kernel/pipe.zig`; for the text files of `/proc`: `src/kernel/procfs.zig`; for the archive format of the initrd: `src/kernel/fs/tar.zig`; for the filesystem in memory at `/tmp`: `src/kernel/fs/ramfs.zig`, `src/kernel/fs/tmpfs.zig`; for the disk's own format (not mounted yet): [myfs](filesystem.md), `src/kernel/fs/myfs/`; for the terminal: `src/kernel/tty_core.zig` (line editing), `src/kernel/tty.zig`; for signals: `src/kernel/signal.zig`, `src/kernel/signal_frame.zig`; for `eventfd` and `epoll`: `src/kernel/epoll.zig`.
 
 **Storage.** Block devices (disks, their GPT partitions) behind one
 interface, and one page cache in front of them, written back by a thread

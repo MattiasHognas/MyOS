@@ -179,7 +179,8 @@ pub fn canMapShared(node: *const Node) bool {
 }
 
 /// What `stat` tells about a file besides its size.
-pub const Meta = struct { atime: i64, mtime: i64, ctime: i64, nlink: u32, mode: u16, uid: u32 = 0, gid: u32 = 0 };
+/// `ino`: an inode number that stays the same (as `Node.ino`), or 0.
+pub const Meta = struct { atime: i64, mtime: i64, ctime: i64, nlink: u32, mode: u16, uid: u32 = 0, gid: u32 = 0, ino: u64 = 0 };
 
 /// The file's times and names, if its filesystem keeps them.
 pub fn metaOf(node: *const Node) ?Meta {
@@ -244,6 +245,10 @@ pub const Fs = struct {
     /// The owner and group of what `path` names, and giving it others
     /// (`chown`, `lchown`: links not followed here; null: unchanged).
     owner_of: ?*const fn (ctx: *anyopaque, path: []const u8) ?[2]u32 = null,
+    /// What `stat` says of what `path` names besides its type and size,
+    /// into `out`, for a filesystem that keeps it for directories too (an
+    /// image on a disk); false if there is nothing there. Null: not kept.
+    meta_of: ?*const fn (ctx: *anyopaque, path: []const u8, out: *Meta) bool = null,
     set_owner: ?*const fn (ctx: *anyopaque, path: []const u8, uid: ?u32, gid: ?u32) Error!void = null,
     link: ?*const fn (ctx: *anyopaque, old: []const u8, new: []const u8) Error!void = null,
     /// Whether something of the filesystem is in use (a file of it open),
@@ -267,6 +272,15 @@ pub fn setMode(path: []const u8, mode: u16) Error!void {
     defer at.done();
     const f = at.fs().set_mode orelse return error.ReadOnly;
     return f(at.fs().ctx, at.rest, mode);
+}
+
+/// What `stat` says of what `path` names, where its filesystem keeps it
+/// (`Fs.meta_of`), into `out`; false elsewhere.
+pub fn metaAt(path: []const u8, out: *Meta) bool {
+    const at = resolve(path) orelse return false;
+    defer at.done();
+    const f = at.fs().meta_of orelse return false;
+    return f(at.fs().ctx, at.rest, out);
 }
 
 /// The owner and group of what `path` names, where its filesystem keeps

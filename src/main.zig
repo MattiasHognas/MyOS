@@ -136,6 +136,9 @@ pub const kernel = struct {
         /// FAT32 volumes, read (`fat32.zig`) and mounted (`fatfs.zig`).
         pub const fat32 = @import("kernel/fs/fat32.zig");
         pub const fatfs = @import("kernel/fs/fatfs.zig");
+        /// EROFS volumes, read (`erofs.zig`) and mounted (`erofsfs.zig`).
+        pub const erofs = @import("kernel/fs/erofs.zig");
+        pub const erofsfs = @import("kernel/fs/erofsfs.zig");
     };
 };
 
