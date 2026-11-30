@@ -1,0 +1,28 @@
+// Both sides open at once (RFC 9293, 3.5, figure 7): our SYN crosses
+// the peer's. The peer's SYN is answered with our SYN again and its
+// acknowledgment (SYN-RECEIVED); the peer's SYN+ACK then opens the
+// connection, with nothing more sent: each SYN+ACK acknowledged the
+// other SYN. (Before 2026-11-30 the core took the peer's SYN+ACK, which
+// starts a number before what it expects, for unacceptable, and the open
+// never completed.)
+0     socket(..., SOCK_STREAM, IPPROTO_TCP) = 3
++0    fcntl(3, F_SETFL, O_RDWR|O_NONBLOCK) = 0
++0    connect(3, ..., ...) = -1 EINPROGRESS (Operation now in progress)
++0    > S 0:0(0) win 65535 <mss 1460,sackOK,TS val 0 ecr 0,nop,wscale 1>
+
++.05  < S 0:0(0) win 65535 <mss 1460,sackOK,TS val 500 ecr 0,nop,wscale 7>
++0    > S. 0:0(0) ack 1 win 65535 <mss 1460,sackOK,TS val 50 ecr 500,nop,wscale 1>
++0    %{ assert tcpi_state == 3 }%
+
++.05  < S. 0:0(0) ack 1 win 65535 <mss 1460,sackOK,TS val 550 ecr 0,nop,wscale 7>
+// (Its window is a SYN's, not scaled: 65535 rounded down to 511 << 7.)
+
++0    %{ assert tcpi_state == 1; assert myos_snd_wnd == 65408 }%
++0    getsockopt(3, SOL_SOCKET, SO_ERROR, [0], [4]) = 0
+
+// Data both ways after it.
++0    write(3, ..., 100) = 100
++0    > P. 1:101(100) ack 1 <nop,nop,TS val 100 ecr 550>
++.01  < P. 1:51(50) ack 101 win 257 <nop,nop,TS val 560 ecr 100>
++0    > . 101:101(0) ack 51 <nop,nop,TS val 110 ecr 560>
++0    read(3, ..., 100) = 50

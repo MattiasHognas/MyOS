@@ -645,6 +645,10 @@ pub const Connection = struct {
     sws_deadline: ?u64 = null,
     snd_wl1: u32 = 0,
     snd_wl2: u32 = 0,
+    /// The peer's window has been closed for a retransmission timeout
+    /// with nothing on the wire: a byte goes to probe it (RFC 1122,
+    /// 4.2.2.17), not before.
+    probe_due: bool = false,
     /// Our SYN has been acknowledged (it takes a sequence number until then).
     syn_acked: bool = false,
     /// The program has closed: a FIN follows the last byte of `tx`.
@@ -1070,11 +1074,26 @@ pub const Connection = struct {
 
     /// A segment for this connection came (its addresses and ports
     /// matched, its checksum was right).
-    pub fn receive(self: *Connection, now: u64, s: Segment) void {
+    pub fn receive(self: *Connection, now: u64, seg: Segment) void {
         switch (self.state) {
             .closed => return,
-            .syn_sent => return self.receiveSynSent(now, s),
+            .syn_sent => return self.receiveSynSent(now, seg),
             else => {},
+        }
+        var s = seg;
+        // Both sides opened at once (RFC 9293, figure 7): the peer's
+        // SYN+ACK repeats its SYN, which we have. Its SYN is old and
+        // trimmed off (3.10.7.4: only the new part of a segment is
+        // processed), and what is left, at `rcv_nxt`, acknowledges ours
+        // and opens the connection (as BSD trims it; Linux lets this one
+        // through its RFC 5961 check). Taken whole it was unacceptable,
+        // and both sides dropped the other's SYN+ACK until they gave up.
+        if (self.state == .syn_received and s.flags.syn and s.flags.ack and s.seq +% 1 == self.rcv_nxt) {
+            s.flags.syn = false;
+            s.seq +%= 1;
+            // A SYN's window is never scaled (RFC 7323, 2.2): put in the
+            // terms of the others, rounded down.
+            s.window >>= self.snd_wscale;
         }
         if (self.keepalive) {
             self.keep_deadline = now + self.config.keep_idle;
@@ -1504,6 +1523,7 @@ pub const Connection = struct {
             self.max_sndwnd = @max(self.max_sndwnd, self.snd_wnd);
             self.snd_wl1 = s.seq;
             self.snd_wl2 = s.ack;
+            if (self.snd_wnd != 0) self.probe_due = false;
             // A closed window opens: the byte that probed it was not
             // taken, so sending starts at it again, and the timer, which
             // the probes had slowed down, at its ordinary time.
@@ -1855,6 +1875,7 @@ pub const Connection = struct {
                 // it: asked again for as long as the peer answers at all
                 // (it does: with the window, still closed).
                 const probing = self.snd_wnd == 0 and self.syn_acked;
+                if (probing) self.probe_due = true;
                 if (!probing) {
                     self.retries += 1;
                     const limit = if (self.syn_acked) self.config.retries else self.config.syn_retries;
@@ -2014,7 +2035,17 @@ pub const Connection = struct {
             @min(self.snd_wnd -| flight, @max(self.cwnd -| flight, pipe_room))
         else
             @min(self.snd_wnd, self.cwnd) -| flight;
-        if (self.snd_wnd == 0 and flight == 0) allowed = 1;
+        // A closed window with nothing on the wire: probed with a byte once
+        // it has been closed for a retransmission timeout (RFC 1122,
+        // 4.2.2.17; the timer is the persist timer then, and `expire`
+        // says when it ran out), and again as it backs off.
+        if (self.snd_wnd == 0 and flight == 0) {
+            if (self.probe_due) {
+                allowed = 1;
+            } else if (unsent != 0 and self.syn_acked and self.rto_deadline == null) {
+                self.rto_deadline = now + self.rto;
+            }
+        }
         var n: usize = @min(@min(unsent, allowed), self.mss);
         // Up to the next range the peer holds.
         for (self.sacked.slice()) |r| {
@@ -2069,6 +2100,7 @@ pub const Connection = struct {
             self.withData(&s, data);
             if (n != 0 and n == unsent) s.flags.psh = true; // the last of what the program wrote
             self.snd_nxt +%= @as(u32, @intCast(n)) + @intFromBool(fin_now);
+            self.probe_due = false;
             self.sent(now, seq);
             return self.emit(buf, s);
         }

@@ -2619,10 +2619,14 @@ test "the sender's silly window: a small window waits for the window to open, or
         windowTo(&a, t, una +% 2 * mss + 300, mss);
         try expectEqual(@as(usize, 1), try dataLengths(&a, t, &out, &lens));
         try expectEqual(@as(usize, mss - 300), lens[0]);
-        // A closed window is still probed, a byte.
+        // A closed window is still probed, a byte, once it has been closed
+        // for a retransmission timeout (RFC 1122, 4.2.2.17).
         windowTo(&a, t, una +% 3 * mss, 0);
         try expectEqual(@as(usize, 2 * mss), a.send(pattern[0 .. 2 * mss]));
-        try expectEqual(@as(usize, 1), try dataLengths(&a, t, &out, &lens));
+        try expectEqual(@as(usize, 0), try dataLengths(&a, t, &out, &lens));
+        const probe_at = a.nextDeadline().?;
+        try expectEqual(t + a.rto, probe_at);
+        try expectEqual(@as(usize, 1), try dataLengths(&a, probe_at, &out, &lens));
         try expectEqual(@as(usize, 1), lens[0]);
     }
 }
