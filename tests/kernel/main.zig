@@ -388,6 +388,21 @@ fn networkGrant() TestError!void {
     try expectFootprint(memory); // the grants went with their processes
 }
 
+/// `SO_RCVTIMEO` and `SO_SNDTIMEO`: calls that wait give up after their
+/// time, on UDP, TCP and Unix-domain sockets; nothing left behind.
+fn socketTimeouts() TestError!void {
+    root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    defer root.kernel.net.stack.tcp_config = .{};
+    _ = helpers.runProgram("/test/timeouts"); // warm up: the heap may grow
+    try check(helpers.networkTcpSettled());
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/timeouts") orelse return error.Failed;
+    if (code != 0) report("/test/timeouts failed check", code);
+    try check(code == 0);
+    try check(helpers.networkTcpSettled());
+    try expectFootprint(memory);
+}
+
 /// Messages in pieces (`sendmsg`, `recvmsg`), several in one call
 /// (`sendmmsg`, `recvmmsg`) and what there is to read (`FIONREAD`), on
 /// UDP, TCP and Unix-domain sockets; nothing left behind.
@@ -2987,6 +3002,7 @@ fn runCases() noreturn {
         .{ .name = "the network as a grant: only what was allowed, for a process and its children; never widened (ring 3)", .func = networkGrant },
         .{ .name = "Unix-domain sockets: pairs, paths and abstract names, datagrams, credentials, epoll (ring 3)", .func = unixSockets },
         .{ .name = "messages in pieces and several at once: sendmsg, recvmsg, sendmmsg, recvmmsg, FIONREAD (ring 3)", .func = socketMessages },
+        .{ .name = "socket timeouts: receives, accept and sends give up after SO_RCVTIMEO and SO_SNDTIMEO (ring 3)", .func = socketTimeouts },
         .{ .name = "names looked up by musl's and glibc's getaddrinfo, through /etc/resolv.conf and a name server on the loopback address", .func = nameLookup },
         .{ .name = "a web server in Go (net/http) answers the host through a forwarded port", .func = goHttpServer },
         .{ .name = "an ASP.NET Core API on Kestrel answers the host through a forwarded port", .func = aspNetServer },

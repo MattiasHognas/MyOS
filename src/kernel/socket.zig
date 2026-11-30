@@ -73,6 +73,12 @@ pub const Socket = struct {
     /// Options that are kept and told back.
     keepalive: bool = false,
     nodelay: bool = false,
+    /// `SO_RCVTIMEO` and `SO_SNDTIMEO`: how long a call that waits to
+    /// receive (or to accept), or to send, waits at the most, in
+    /// milliseconds; 0: for ever. Kept here and applied by the system
+    /// calls, for every kind of socket.
+    recv_timeout_ms: u32 = 0,
+    send_timeout_ms: u32 = 0,
     reuse_addr: bool = false,
     reuse_port: bool = false,
 };
@@ -276,6 +282,8 @@ pub fn accept(s: *Socket, nonblock: bool) Accepted {
     new.conn = cn;
     // As on Linux, it has its listener's `TCP_NODELAY`.
     new.nodelay = s.nodelay;
+    new.recv_timeout_ms = s.recv_timeout_ms; // as Linux: a connection has its listener's
+    new.send_timeout_ms = s.send_timeout_ms;
     if (new.nodelay) stack.tcpNodelay(cn, true);
     const ends = stack.tcpEnds(cn);
     new.addr = ends.local.addr;

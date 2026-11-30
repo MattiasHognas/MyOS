@@ -3417,9 +3417,16 @@ fn sysAccept(fd: u64, addr: u64, len_ptr: u64, flags: u64) u64 {
         .err => |e| return e,
     };
     defer putFile(of);
-    const sock = switch (ksocket.accept(of.socket, nonblocking(of))) {
-        .socket => |s| s,
-        .err => |e| return err(e),
+    // (`SO_RCVTIMEO` is how long it waits for a connection, too.)
+    const deadline = socketDeadline(of, 0, of.socket.recv_timeout_ms);
+    const sock = while (true) {
+        switch (ksocket.accept(of.socket, nonblocking(of) or deadline != null)) {
+            .socket => |s| break s,
+            .err => |e| {
+                if (e != .AGAIN or deadline == null) return err(e);
+                if (socketWaitUntil(of, abi.POLL.IN, deadline.?)) |failed| return failed;
+            },
+        }
     };
     if (sock.unix) |u| {
         if (!unixNameToUser(kunix.peerName(u) orelse kunix.Name{}, addr, len_ptr)) {
@@ -3463,9 +3470,120 @@ fn sysConnect(fd: u64, addr: u64, len: u64) u64 {
 /// make a segment of every piece).
 const SOCKET_PIECE = 16 * 1024;
 
+// --- `SO_RCVTIMEO` and `SO_SNDTIMEO`.
+//
+// A call on a socket that waits (a blocking descriptor, without
+// `MSG_DONTWAIT`) and has a timeout is made of what there is already: the
+// call without waiting, and, when that says `EAGAIN`, a wait for the
+// socket to be ready, as `poll` waits, until the time is up. Then the
+// call fails with `EAGAIN`, as on Linux. The calls below are those
+// wrappers; the calls themselves are the ones named `...Now`.
+
+/// When a call on `of` that may wait `ms` milliseconds (0: for ever)
+/// gives up; null if no timeout applies to it.
+fn socketDeadline(of: *OpenFile, flags: u64, ms: u32) ?u64 {
+    if (ms == 0 or nonblocking(of) or flags & abi.MSG.DONTWAIT != 0) return null;
+    return deadlineAfter(timer.msToTicks(ms));
+}
+
+/// Wait until the socket `of` is ready for `events` (or has an error or
+/// its end to tell), at the latest until `deadline`. Null when it is,
+/// and the call is to be tried again; otherwise what the call returns:
+/// `EAGAIN` when the time is up, `EINTR`, `ENOMEM`.
+fn socketWaitUntil(of: *OpenFile, events: i16, deadline: u64) ?u64 {
+    var waiter = readiness.Waiter.init();
+    var hooks: Hooks = .{};
+    defer hooks.release();
+    hooks.reserve(1) catch return err(.NOMEM);
+    hooks.add(of, &waiter);
+    var looked = false;
+    while (true) : (looked = true) {
+        // (Asked again and again without ever waiting, it still ends:
+        // a socket that says it is ready and then is not, for this call.)
+        if (timer.now() >= deadline) return err(.AGAIN);
+        waiter.arm(); // before looking: a change after it ends the wait
+        if (pollState(of, events) != 0) {
+            if (!looked) thread.yield(); // said ready at once: let who may change that run
+            return null;
+        }
+        switch (readiness.wait(&waiter, deadline)) {
+            .changed => {},
+            .timed_out => return err(.AGAIN),
+            .interrupted => return err(.INTR),
+        }
+    }
+}
+
+fn socketRecv(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
+    const deadline = socketDeadline(of, flags, of.socket.recv_timeout_ms) orelse return socketRecvNow(of, ptr, count, flags);
+    while (true) {
+        const r = socketRecvNow(of, ptr, count, flags | abi.MSG.DONTWAIT);
+        if (r != err(.AGAIN)) return r;
+        if (socketWaitUntil(of, abi.POLL.IN, deadline)) |e| return e;
+    }
+}
+
+fn recvOn(of: *OpenFile, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr: u64) u64 {
+    const deadline = socketDeadline(of, flags, of.socket.recv_timeout_ms) orelse return recvOnNow(of, ptr, count, flags, addr, len_ptr);
+    while (true) {
+        const r = recvOnNow(of, ptr, count, flags | abi.MSG.DONTWAIT, addr, len_ptr);
+        if (r != err(.AGAIN)) return r;
+        if (socketWaitUntil(of, abi.POLL.IN, deadline)) |e| return e;
+    }
+}
+
+fn recvMsgOn(of: *OpenFile, msg_ptr: u64, msg: abi.MsgHdr, flags: u64) u64 {
+    const deadline = socketDeadline(of, flags, of.socket.recv_timeout_ms) orelse return recvMsgOnNow(of, msg_ptr, msg, flags);
+    while (true) {
+        const r = recvMsgOnNow(of, msg_ptr, msg, flags | abi.MSG.DONTWAIT);
+        if (r != err(.AGAIN)) return r;
+        if (socketWaitUntil(of, abi.POLL.IN, deadline)) |e| return e;
+    }
+}
+
+/// A send with a timeout goes on until all of it is sent (a stream), as
+/// one that waits for ever does; when the time is up, what was sent so
+/// far is the answer, or `EAGAIN` if nothing was.
+fn socketSend(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
+    const deadline = socketDeadline(of, flags, of.socket.send_timeout_ms) orelse return socketSendNow(of, ptr, count, flags);
+    var done: u64 = 0;
+    while (true) {
+        const r = socketSendNow(of, ptr + done, count - done, flags | abi.MSG.DONTWAIT);
+        if (r <= abi.MAX_RW_COUNT) {
+            done += r;
+            if (done >= count or sendsDatagrams(of)) return done;
+        } else if (r != err(.AGAIN)) return if (done != 0) done else r;
+        if (socketWaitUntil(of, abi.POLL.OUT, deadline)) |e| return if (done != 0) done else e;
+    }
+}
+
+fn sendOn(of: *OpenFile, ptr: u64, count: u64, flags: u64, addr: u64, addr_len: u64) u64 {
+    const deadline = socketDeadline(of, flags, of.socket.send_timeout_ms) orelse return sendOnNow(of, ptr, count, flags, addr, addr_len);
+    var done: u64 = 0;
+    while (true) {
+        const r = sendOnNow(of, ptr + done, count - done, flags | abi.MSG.DONTWAIT, addr, addr_len);
+        if (r <= abi.MAX_RW_COUNT) {
+            done += r;
+            if (done >= count or sendsDatagrams(of)) return done;
+        } else if (r != err(.AGAIN)) return if (done != 0) done else r;
+        if (socketWaitUntil(of, abi.POLL.OUT, deadline)) |e| return if (done != 0) done else e;
+    }
+}
+
+/// (A message in pieces is not gone on with after a part of it: what
+/// went is the answer, as a send that does not wait gives it.)
+fn sendMsgOn(of: *OpenFile, msg: abi.MsgHdr, flags: u64) u64 {
+    const deadline = socketDeadline(of, flags, of.socket.send_timeout_ms) orelse return sendMsgOnNow(of, msg, flags);
+    while (true) {
+        const r = sendMsgOnNow(of, msg, flags | abi.MSG.DONTWAIT);
+        if (r != err(.AGAIN)) return r;
+        if (socketWaitUntil(of, abi.POLL.OUT, deadline)) |e| return e;
+    }
+}
+
 /// `write` and `send` on a socket. `EPIPE` (and `SIGPIPE`, unless
 /// `MSG_NOSIGNAL`) once nothing more can be sent.
-fn socketSend(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
+fn socketSendNow(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
     if (ksocket.isDatagram(of.socket)) return datagramSend(of, ptr, count, null);
     // A datagram of the Unix domain goes whole, or not at all.
     if (of.socket.unix) |u| {
@@ -3500,7 +3618,7 @@ fn socketSend(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
 }
 
 /// `read` and `recv` on a socket: what has come, up to `count` bytes.
-fn socketRecv(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
+fn socketRecvNow(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
     const len = @min(count, abi.MAX_RW_COUNT);
     if (!user_range.valid(ptr, len)) return err(.FAULT);
     const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
@@ -3559,7 +3677,7 @@ fn sysSendTo(fd: u64, ptr: u64, count: u64, flags: u64, addr: u64, addr_len: u64
 }
 
 /// `sendto` on the socket `of`.
-fn sendOn(of: *OpenFile, ptr: u64, count: u64, flags: u64, addr: u64, addr_len: u64) u64 {
+fn sendOnNow(of: *OpenFile, ptr: u64, count: u64, flags: u64, addr: u64, addr_len: u64) u64 {
     if (of.socket.unix) |u| {
         // (Every datagram here, also one to the peer: an empty one is a
         // datagram too, which the stream's way would not send.)
@@ -3591,7 +3709,7 @@ fn sysRecvFrom(fd: u64, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr: u6
 }
 
 /// `recvfrom` on the socket `of`.
-fn recvOn(of: *OpenFile, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr: u64) u64 {
+fn recvOnNow(of: *OpenFile, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr: u64) u64 {
     if (of.socket.unix) |u| {
         if (u.kind == .dgram and addr != 0) return unixRecvFrom(of, u, ptr, count, flags, addr, len_ptr);
         return socketRecv(of, ptr, count, flags);
@@ -3628,7 +3746,7 @@ const MESSAGE_MAX = 64 * 1024;
 /// pieces of memory in order, to the address it names (a datagram
 /// socket) or the peer. Control messages are not taken yet (`EINVAL`):
 /// passing descriptors along is an open task.
-fn sendMsgOn(of: *OpenFile, msg: abi.MsgHdr, flags: u64) u64 {
+fn sendMsgOnNow(of: *OpenFile, msg: abi.MsgHdr, flags: u64) u64 {
     if (msg.iov_len > abi.IOV_MAX) return err(.MSGSIZE);
     if (msg.control != 0 and msg.control_len != 0) {
         // Descriptors passed along, over a socket of the Unix domain. No
@@ -3704,7 +3822,7 @@ fn sendMsgOn(of: *OpenFile, msg: abi.MsgHdr, flags: u64) u64 {
 /// header at `msg_ptr` (read into `msg`) names, in order, and its
 /// sender's address if asked for. The header gets back the address's
 /// length, no control messages (none are made yet) and no flags.
-fn recvMsgOn(of: *OpenFile, msg_ptr: u64, msg: abi.MsgHdr, flags: u64) u64 {
+fn recvMsgOnNow(of: *OpenFile, msg_ptr: u64, msg: abi.MsgHdr, flags: u64) u64 {
     if (msg.iov_len > abi.IOV_MAX) return err(.MSGSIZE);
     const name_len_ptr = msg_ptr + @offsetOf(abi.MsgHdr, "name_len");
     var n: u64 = 0;
@@ -4004,6 +4122,20 @@ fn sysSetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len: u64) u64 {
         .err => |e| return e,
     };
     defer putFile(of);
+    if (level == abi.SOL.SOCKET) switch (name) {
+        // For every kind of socket, and a `struct timeval`, not a number.
+        abi.SO.RCVTIMEO, abi.SO.RCVTIMEO_NEW, abi.SO.SNDTIMEO, abi.SO.SNDTIMEO_NEW => {
+            if (len < @sizeOf(abi.TimeVal)) return err(.INVAL);
+            const tv = fromUser(abi.TimeVal, value_ptr) orelse return err(.FAULT);
+            if (tv.sec < 0 or tv.usec < 0 or tv.usec >= std.time.us_per_s) return err(.DOM); // as Linux
+            // Rounded up to a millisecond: a short timeout is not none.
+            const ms: u64 = @as(u64, @intCast(tv.sec)) *| 1000 +| (@as(u64, @intCast(tv.usec)) + 999) / 1000;
+            const kept: u32 = @intCast(@min(ms, std.math.maxInt(u32)));
+            if (name == abi.SO.RCVTIMEO or name == abi.SO.RCVTIMEO_NEW) of.socket.recv_timeout_ms = kept else of.socket.send_timeout_ms = kept;
+            return 0;
+        },
+        else => {},
+    };
     if (len < 4) return err(.INVAL);
     const value = fromUser(u32, value_ptr) orelse return err(.FAULT);
     if (of.socket.unix != null) {
@@ -4055,6 +4187,16 @@ fn sysGetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len_ptr: u64) u
     };
     defer putFile(of);
     const room = fromUser(u32, len_ptr) orelse return err(.FAULT);
+    if (level == abi.SOL.SOCKET) switch (name) {
+        abi.SO.RCVTIMEO, abi.SO.RCVTIMEO_NEW, abi.SO.SNDTIMEO, abi.SO.SNDTIMEO_NEW => {
+            if (room < @sizeOf(abi.TimeVal)) return err(.INVAL);
+            const ms: u64 = if (name == abi.SO.RCVTIMEO or name == abi.SO.RCVTIMEO_NEW) of.socket.recv_timeout_ms else of.socket.send_timeout_ms;
+            const tv: abi.TimeVal = .{ .sec = @intCast(ms / 1000), .usec = @intCast(ms % 1000 * 1000) };
+            if (!toUser(value_ptr, tv)) return err(.FAULT);
+            return if (toUser(len_ptr, @as(u32, @sizeOf(abi.TimeVal)))) 0 else err(.FAULT);
+        },
+        else => {},
+    };
     if (room < 4) return err(.INVAL);
     if (of.socket.unix) |u| {
         if (level != abi.SOL.SOCKET) return err(.NOPROTOOPT);
