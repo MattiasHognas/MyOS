@@ -521,7 +521,10 @@ fn kmainOnStack() callconv(.c) noreturn {
     kernel.pagecache.init(); // before the disks: they may be read through it from now on
     pci.scan();
     if (pci.find(0x01, 0x08, 0x02)) |dev| {
-        if (nvme.init(dev)) {
+        // A queue pair for each CPU the bootloader found (they are started later).
+        const mp: *volatile @TypeOf(mp_request) = &mp_request;
+        const cpus: usize = if (mp.response) |r| @intCast(r.cpu_count) else 1;
+        if (nvme.init(dev, cpus)) {
             nvme_ready = true;
             // The disk as a block device, and its partitions.
             _ = kernel.block.disks.addDisk(drivers.nvme_block.device()) catch |e|
@@ -567,6 +570,8 @@ fn kmainOnStack() callconv(.c) noreturn {
     arch.x86_64.ipi.init();
     const mp: *volatile @TypeOf(mp_request) = &mp_request;
     arch.x86_64.smp.init(mp.response);
+    // Each of the disk's queues interrupts its own CPU, now that they are up.
+    if (nvme_ready) nvme.spreadInterrupts();
 
     initrd_image = findModule("initrd.tar") orelse @panic("no initrd.tar module");
     vfs.mountRoot(tarfs.init(initrd_image));

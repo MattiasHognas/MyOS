@@ -5961,6 +5961,135 @@ pub fn nvmeParallel(first: u64) u32 {
     return if (untilFootprint(before)) 0 else 6;
 }
 
+// ------------------------------------------------- NVMe: recovery, queues
+
+/// Workers of `nvmeResetUnderLoad` and `nvmePerCpu`: how many there are,
+/// how many have finished, and the errors they met.
+var nvme_stop: Atomic(bool) = .init(false);
+/// The CPU each worker of `nvmePerCpu` keeps to (null: any).
+var nvme_pinned: bool = false;
+/// Rounds each worker has done.
+var nvme_rounds: [NVME_WORKERS]Atomic(u32) = @splat(.init(0));
+
+/// One of the workers of `nvmeResetUnderLoad` and `nvmePerCpu`: writes and
+/// reads back its own blocks, round after round, until told to stop and
+/// at least `NVME_ROUNDS` rounds are done; with `nvme_pinned`, worker n
+/// first moves to CPU n and checks it stays there.
+fn nvmeLoadWorker() void {
+    defer signalDone(&nvme_done, &done_queue);
+    const me = nvme_next_worker.fetchAdd(1, .monotonic);
+    if (nvme_pinned) {
+        thread.setAffinity(thread.current(), @as(u64, 1) << @intCast(me));
+        thread.moveIfNotAllowed();
+    }
+    const d = blockDevice("nvme0n1") orelse return noteNvmeError();
+    const len = 64 * 512;
+    const w = heap.allocator.alloc(u8, len) catch return noteNvmeError();
+    defer heap.allocator.free(w);
+    const r = heap.allocator.alloc(u8, len) catch return noteNvmeError();
+    defer heap.allocator.free(r);
+    const base = nvme_first + me * NVME_SPAN;
+    var round: u32 = 0;
+    while (round < NVME_ROUNDS or !nvme_stop.load(.acquire)) : (round += 1) {
+        const n: u32 = @intCast(1 + (me * 13 + round * 7) % 64);
+        const lba = base + (round * 61) % (NVME_SPAN - 64);
+        const seed = (@as(u64, me) << 32) | round | (1 << 31);
+        diskPattern(w[0 .. n * 512], lba, seed);
+        d.write(lba, n, w[0 .. n * 512]) catch return noteNvmeError();
+        @memset(r[0 .. n * 512], 0xEE);
+        d.read(lba, n, r[0 .. n * 512]) catch return noteNvmeError();
+        if (!isDiskPattern(r[0 .. n * 512], lba, seed)) return noteNvmeError();
+        if (nvme_pinned and !onCpu(me)) return noteNvmeError();
+        nvme_rounds[me].store(round + 1, .release);
+    }
+}
+
+/// True if the calling thread runs on CPU number `n` now.
+fn onCpu(n: usize) bool {
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    return percpu.current().id == n;
+}
+
+/// Start `n` workers of `nvmeLoadWorker` on the blocks from `first`;
+/// false if not all could be started (those that were are waited for).
+fn startNvmeWorkers(first: u64, n: usize, pinned: bool) bool {
+    nvme_first = first;
+    nvme_pinned = pinned;
+    nvme_stop.store(false, .release);
+    nvme_next_worker.store(0, .monotonic);
+    nvme_errors.store(0, .monotonic);
+    nvme_done = 0;
+    for (&nvme_rounds) |*x| x.store(0, .monotonic);
+    var started: usize = 0;
+    while (started < n) : (started += 1) {
+        _ = thread.spawn(nvmeLoadWorker, null) catch break;
+    }
+    if (started == n) return true;
+    nvme_stop.store(true, .release);
+    waitForDone(&nvme_done, started, &done_queue);
+    return false;
+}
+
+/// The controller reset three times while eight threads write and read
+/// the disk (`nvmeLoadWorker`), each time with commands of theirs held
+/// unstarted in the queues (`nvme.hold_doorbell`), so that the reset ends
+/// commands in flight and they are sent again: every worker's every
+/// round reads back what it wrote, no request fails, and nothing is left
+/// allocated. Returns 0 or the first failing check.
+pub fn nvmeResetUnderLoad(first: u64) u32 {
+    const before = footprint();
+    const resets = nvme.resets.load(.monotonic);
+    const retries = nvme.retries.load(.monotonic);
+    const failures = nvme.failures.load(.monotonic);
+    if (!startNvmeWorkers(first, NVME_WORKERS, false)) return 1;
+    for (0..3) |_| {
+        timer.sleepMs(30);
+        nvme.hold_doorbell = true;
+        timer.sleepMs(30);
+        nvme.resetNow(true); // the hold ends inside the reset: nothing held after it
+    }
+    nvme_stop.store(true, .release);
+    waitForDone(&nvme_done, NVME_WORKERS, &done_queue);
+    if (nvme_errors.load(.monotonic) != 0) return 2;
+    if (nvme.failed() or !nvme.busMastering()) return 3;
+    if (nvme.resets.load(.monotonic) != resets + 3) return 4;
+    // Commands were in flight (held) at each reset, and were sent again.
+    if (nvme.retries.load(.monotonic) < retries + 3) return 5;
+    if (nvme.failures.load(.monotonic) != failures) return 6;
+    for (&nvme_rounds) |*x| if (x.load(.monotonic) < NVME_ROUNDS) return 7;
+    return if (untilFootprint(before)) 0 else 8;
+}
+
+/// A worker on every CPU that runs threads, each kept to its CPU, all
+/// writing and reading the disk at once: each CPU's commands go to its
+/// own queue (`nvme.queueOfCpu`), one per CPU, and that queue's
+/// completions come by interrupt to that CPU. Returns 0 or the first
+/// failing check.
+pub fn nvmePerCpu(first: u64) u32 {
+    const before = footprint();
+    const cpus = percpu.count();
+    for (1..cpus) |i| if (thread.isParked(i)) return 1;
+    if (nvme.ioQueues() != @min(cpus, nvme.max_io_queues)) return 2;
+    var queues_before: [NVME_WORKERS]nvme.QueueStats = undefined;
+    const workers = @min(cpus, NVME_WORKERS);
+    for (0..workers) |i| queues_before[i] = nvme.queueStats(nvme.queueOfCpu(@intCast(i)));
+    if (!startNvmeWorkers(first, workers, true)) return 3;
+    nvme_stop.store(true, .release);
+    waitForDone(&nvme_done, workers, &done_queue);
+    if (nvme_errors.load(.monotonic) != 0) return 4;
+    for (0..workers) |i| {
+        const q = nvme.queueOfCpu(@intCast(i));
+        if (q != i) return 5; // CPU i, queue i
+        const now = nvme.queueStats(q);
+        // Its worker's writes and reads at least (two commands a round).
+        if (now.commands - queues_before[i].commands < 2 * NVME_ROUNDS) return 6;
+        if (now.irq_cpu != i) return 7;
+        if (now.by_interrupt == queues_before[i].by_interrupt) return 8;
+    }
+    return if (untilFootprint(before)) 0 else 9;
+}
+
 /// `len` bytes from the kernel heap, or null.
 pub fn allocBytes(len: usize) ?[]u8 {
     return heap.allocator.alloc(u8, len) catch null;

@@ -170,7 +170,7 @@ pub fn build(b: *std.Build) void {
         "netgrant",   "unix",        "fat",          "messages",       "dns",
         "timeouts",   "dotnetdiag",  "readiness",    "wakeups",        "sockopts",
         "erofs",      "myfs",        "myfs_persist", "fatwrite",       "reuseport",
-        "linger",
+        "linger",     "vmrace",      "abstract",     "viewids",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);
@@ -539,6 +539,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "cpuinfo", "src/kernel/cpuinfo.zig" },
         .{ "net_packet", "src/kernel/net/packet.zig" },
         .{ "netgrant", "src/kernel/netgrant.zig" },
+        .{ "viewids", "src/kernel/viewids.zig" },
         .{ "block", "src/kernel/block/core.zig" },
         .{ "pagecache", "src/kernel/pagecache_core.zig" },
         .{ "nvme_cmd", "src/drivers/nvme_cmd.zig" },

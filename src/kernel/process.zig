@@ -95,6 +95,7 @@ const thread = @import("thread.zig");
 const open_file = @import("open_file.zig");
 const vfs = @import("vfs.zig");
 const kview = @import("view.zig");
+const viewids = @import("viewids.zig");
 const netgrant = @import("netgrant.zig");
 const random = @import("random.zig");
 const startup_stack = @import("startup_stack.zig");
@@ -1943,13 +1944,32 @@ pub fn credOf(p: *Process) Cred {
 }
 
 /// Change `p`'s users and groups with `f` (under its lock), which may
-/// refuse (`error.NotPermitted`).
+/// refuse (`error.NotPermitted`); refused as well if the result holds an
+/// ID `p`'s view does not allow (`viewids.zig`), whatever the privilege.
 pub fn changeCred(p: *Process, f: anytype) error{NotPermitted}!void {
     const held = p.files_lock.acquire();
     defer p.files_lock.release(held);
     var c = p.cred;
     try f.change(&c);
+    if (!kview.allowsIds(p.view, heldIds(&c))) return error.NotPermitted;
     p.cred = c;
+}
+
+fn heldIds(c: *const Cred) viewids.Held {
+    return .{ .uid = c.uid, .gid = c.gid, .groups = c.groups[0..c.ngroups] };
+}
+
+/// Narrow the users and groups `p`'s view allows to `users` and `groups`
+/// (`view.narrowIds`): `error.Wider` if that would allow an ID it does
+/// not now, `error.Held` if `p` holds one they leave out.
+pub fn setViewIds(p: *Process, users: []const u32, groups: []const u32) kview.IdsError!void {
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    const old = p.view;
+    const new = try kview.narrowIds(old, users, groups, heldIds(&p.cred));
+    // As `setView`: the old one stays, kept by the new.
+    @atomicStore(?*kview.View, &p.view, new, .release);
+    if (old) |o| kview.release(o);
 }
 
 /// Narrow `p`'s view to `paths` (normalized, absolute): `error.Wider` if
@@ -2311,6 +2331,7 @@ noinline fn replaceProgram(p: *Process, img: *const Image, name: []const u8, cmd
         vmm.loadRoot(img.root);
         const held = p.mem.lock.acquire();
         defer p.mem.lock.release(held);
+        user_memory.assertNoneRetiring(p);
         old_regions = p.mem.regions;
         p.mem.regions = img.regions;
         p.mem.brk_start = img.brk;

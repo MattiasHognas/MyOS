@@ -141,6 +141,20 @@ pub const Error = error{
     TooManyRegions,
 };
 
+/// A range of addresses, `[start, end)`.
+pub const Span = struct {
+    start: u64,
+    end: u64,
+};
+
+/// The first of `spans` that overlaps `[start, end)`, or null.
+pub fn overlapping(spans: []const Span, start: u64, end: u64) ?Span {
+    for (spans) |s| {
+        if (s.start < end and start < s.end) return s;
+    }
+    return null;
+}
+
 /// Most regions one address space may have (Linux's default is 65530).
 pub const MAX_REGIONS = 65530;
 
@@ -226,6 +240,24 @@ pub const Regions = struct {
             i -= 1;
             top = self.list.items[i].start;
             if (top <= low) return null;
+        }
+    }
+
+    /// `findFree`, leaving out the addresses of `busy` as well (ranges in
+    /// no region that are not to be given yet: `user_memory.zig`'s
+    /// unmaps whose flush is still going on). Still the highest place: a
+    /// place that `findFree` finds and that overlaps a busy range has no
+    /// room above that range within its gap (it is the highest place
+    /// there), so the next one is below the range's start. Each busy
+    /// range is met at most once, so this looks `busy.len + 1` times at
+    /// most.
+    pub fn findFreeAvoiding(self: *const Regions, len: u64, low: u64, high: u64, busy: []const Span) ?u64 {
+        var top = high;
+        while (true) {
+            const at = self.findFree(len, low, top) orelse return null;
+            const hit = overlapping(busy, at, at + len) orelse return at;
+            if (hit.start <= low) return null;
+            top = hit.start; // page aligned, below `top`: `hit` overlaps `[at, at + len)`
         }
     }
 
