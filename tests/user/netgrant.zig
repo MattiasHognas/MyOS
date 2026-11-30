@@ -152,5 +152,50 @@ pub fn main() noreturn {
     expect(lib.read(before_peer, &buf) == 5 and std.mem.eql(u8, buf[0..5], "still"), 41);
     const s = socket(abi.SOCK.STREAM);
     expect(connect(s, LOOPBACK, closed_port) == 0, 42);
+
+    // Sockets that carry what may be done with them (`myos_socket_net`):
+    // made here, where everything is allowed, narrowed to the one port,
+    // and held by a child that may do nothing with the network at all (a
+    // socket passed with SCM_RIGHTS is the same socket, as one inherited).
+    const carried = socket(abi.SOCK.STREAM);
+    expect(socketNet(carried, &.{rule(Rule.CONNECT, LOOPBACK, 32, open_port, open_port)}) == 0, 50);
+    // It holds for this process too, which may itself do more.
+    expect(connect(carried, LOOPBACK, closed_port) == lib.err(.ACCES), 51);
+    expect(socketNet(carried, &.{rule(Rule.CONNECT, LOOPBACK, 32, closed_port, closed_port)}) == lib.err(.PERM), 52); // never wider
+    const carried_dg = socket(abi.SOCK.DGRAM);
+    expect(socketNet(carried_dg, &.{rule(Rule.CONNECT, LOOPBACK, 32, open_port, open_port)}) == 0, 53);
+    const plain = socket(abi.SOCK.STREAM);
+    expect(socketNet(1, &.{}) == lib.err(.NOTSOCK) and socketNet(999, &.{}) == lib.err(.BADF), 54);
+    expect(socketNet(plain, &.{rule(0, LOOPBACK, 32, 1, 1)}) == lib.err(.INVAL), 55);
+    const holder = lib.syscall(Sys.fork, 0, 0, 0);
+    expect(!lib.isError(holder), 56);
+    if (holder == 0) {
+        if (grant(&.{}) != 0) lib.exit(1);
+        // A socket that carries nothing: the process's own grant decides.
+        if (connect(plain, LOOPBACK, open_port) != lib.err(.ACCES)) lib.exit(2);
+        // One that carries a grant: that decides, both ways.
+        if (connect(carried, LOOPBACK, closed_port) != lib.err(.ACCES)) lib.exit(3);
+        if (connect(carried, LOOPBACK, open_port) != 0) lib.exit(4);
+        if (sendTo(carried_dg, "x", LOOPBACK, closed_port) != lib.err(.ACCES)) lib.exit(5);
+        if (sendTo(carried_dg, "x", LOOPBACK, open_port) != 1) lib.exit(6);
+        // Narrower still, by whoever holds it; never wider again.
+        if (socketNet(carried_dg, &.{}) != 0) lib.exit(7);
+        if (sendTo(carried_dg, "x", LOOPBACK, open_port) != lib.err(.ACCES)) lib.exit(8);
+        if (socketNet(carried_dg, &.{rule(Rule.CONNECT, LOOPBACK, 32, open_port, open_port)}) != lib.err(.PERM)) lib.exit(9);
+        // A socket of its own it cannot give more than it has: nothing.
+        const own = socket(abi.SOCK.STREAM);
+        if (socketNet(own, &.{rule(Rule.CONNECT, LOOPBACK, 32, open_port, open_port)}) != lib.err(.PERM)) lib.exit(10);
+        lib.exit(0);
+    }
+    const holder_status = wait(holder);
+    expect(holder_status == 0, 60 + @as(u64, @intCast((holder_status >> 8) & 0xFF)));
+    // The connection the child made with the carried socket is there.
+    const carried_peer = lib.syscall6(Sys.accept4, open_l, 0, 0, abi.SOCK.NONBLOCK, 0, 0);
+    expect(!lib.isError(carried_peer), 57);
     lib.exit(0);
+}
+
+/// `myos_socket_net` on `fd` with these rules.
+fn socketNet(fd: u64, rules: []const Rule) u64 {
+    return lib.syscall(Sys.myos_socket_net, fd, @intFromPtr(rules.ptr), rules.len);
 }

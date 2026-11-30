@@ -34,6 +34,8 @@ const readiness = @import("readiness.zig");
 const stack = @import("net/stack.zig");
 const kunix = @import("unix.zig");
 const knetlink = @import("netlink.zig");
+const netgrant = @import("netgrant.zig");
+const SpinLock = @import("sync/spinlock.zig").SpinLock;
 const packet = @import("net/packet.zig");
 
 const E = abi.E;
@@ -81,6 +83,11 @@ pub const Socket = struct {
     unix: ?*kunix.Unix = null,
     /// For a netlink socket: the socket itself (`netlink.zig`).
     netlink: ?*knetlink.Netlink = null,
+    /// What may still be done with it (where it may connect, send and
+    /// bind), if it carries that itself (`narrowGrant`); null: what the
+    /// process doing it may (`netgrant.zig`). Replaced only by a narrower
+    /// one that keeps it, so read without a lock.
+    grant: ?*netgrant.Grant = null,
     /// Why the last `connect` failed, for `SO_ERROR` to report once.
     pending_error: std.atomic.Value(u16) = .init(0),
     /// The last `connect` failed: shut down both ways, as Linux leaves it.
@@ -260,7 +267,42 @@ pub fn lingerBeforeClose(s: *Socket) void {
 
 fn free(source: *readiness.Source) void {
     const s: *Socket = @fieldParentPtr("source", source);
+    if (s.grant) |g| netgrant.release(g, heap.allocator);
     heap.allocator.destroy(s);
+}
+
+var grant_lock: SpinLock = .{};
+
+/// Narrow what may be done with `s` to `rules` (`myos_socket_net`): from
+/// what may be done with it now, which is its own grant if it carries
+/// one, else `process_grant` (the caller's, held once for this call by
+/// the caller; null: all of the network). From then on the socket's
+/// grant decides, whoever holds the socket. `error.Wider` if the rules
+/// allow anything that may not be done now, `error.Invalid` for what is
+/// no rule.
+pub fn narrowGrant(s: *Socket, rules: []const netgrant.Rule, process_grant: ?*netgrant.Grant) (netgrant.Error || error{OutOfMemory})!void {
+    const new = try heap.allocator.create(netgrant.Grant);
+    errdefer heap.allocator.destroy(new);
+    const held = grant_lock.acquire();
+    defer grant_lock.release(held);
+    const old = s.grant orelse process_grant;
+    new.* = try netgrant.narrow(old, rules);
+    // The old one stays, kept by the new: a call looking at it now is
+    // safe. The socket's hold on its old grant becomes the new one's;
+    // the process's grant gets a hold of its own.
+    new.parent = old;
+    if (s.grant == null) {
+        if (process_grant) |g| _ = g.refs.fetchAdd(1, .monotonic);
+    }
+    @atomicStore(?*netgrant.Grant, &s.grant, new, .release);
+}
+
+/// Whether `action` (`netgrant.CONNECT` or `BIND`) to `addr`:`port` may
+/// be done with `s` by what it carries itself; null if it carries
+/// nothing, and the process doing it is asked.
+pub fn grantAllows(s: *Socket, action: u32, addr: u32, port: u16) ?bool {
+    const g = @atomicLoad(?*netgrant.Grant, &s.grant, .acquire) orelse return null;
+    return netgrant.allows(g, action, addr, port);
 }
 
 /// Something about the socket changed that is an edge both ways (our own

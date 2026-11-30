@@ -2035,12 +2035,20 @@ pub fn setNetGrant(p: *Process, rules: []const netgrant.Rule) (netgrant.Error ||
 }
 
 fn releaseNetGrant(g: *netgrant.Grant) void {
-    var at: ?*netgrant.Grant = g;
-    while (at) |one| {
-        if (one.refs.fetchSub(1, .acq_rel) != 1) return;
-        at = one.parent;
-        heap.allocator.destroy(one);
-    }
+    netgrant.release(g, heap.allocator);
+}
+
+/// The calling process's network grant (null: all of the network, or a
+/// kernel thread), held once more for the caller, who gives it up with
+/// `netgrant.release`: what a socket's own grant is made from
+/// (`socket.narrowGrant`).
+pub fn netGrantHeld() ?*netgrant.Grant {
+    const p = thread.current().process orelse return null;
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    const g = p.net orelse return null;
+    _ = g.refs.fetchAdd(1, .monotonic);
+    return g;
 }
 
 /// Whether the calling process may do `action` (`netgrant.CONNECT` or

@@ -12,6 +12,16 @@
 //! bound or listening goes on working when the grant is narrowed, and can
 //! be handed to a process whose grant would not let it make one.
 //!
+//! What may still be done with a socket (where it may connect, send and
+//! bind) is the grant of whoever does it, unless the socket carries a
+//! grant of its own (`myos_socket_net`, `socket.narrowGrant`): then that
+//! decides, whoever holds the socket. So a process can hand another one
+//! (`SCM_RIGHTS`, `fork`, `execve`) a socket that may connect to one
+//! address and nothing else, also when the receiver's own grant allows
+//! nothing at all; and the receiver can narrow it further, never widen
+//! it. A socket's grant is made from what its narrower could do with it
+//! at that moment (the socket's grant, or else its own process's).
+//!
 //! Only the logic is here, with no kernel dependencies (tested on the
 //! host, `tests/host/netgrant_test.zig`); `process.zig` keeps a process's
 //! grant, and the socket calls ask it (`syscall.zig`).
@@ -56,6 +66,17 @@ pub const Grant = struct {
     /// lock (as `view.zig`).
     parent: ?*Grant = null,
 };
+
+/// Give up a hold on `g`: freed, and the grants it narrowed with it, once
+/// nobody holds them (`allocator` is where they were made).
+pub fn release(g: *Grant, allocator: std.mem.Allocator) void {
+    var at: ?*Grant = g;
+    while (at) |one| {
+        if (one.refs.fetchSub(1, .acq_rel) != 1) return;
+        at = one.parent;
+        allocator.destroy(one);
+    }
+}
 
 /// Whether `r` is a rule at all: known actions, a prefix of at most 32
 /// bits, ports in order, nothing in the padding.

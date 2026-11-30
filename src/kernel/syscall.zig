@@ -313,6 +313,43 @@ fn sysNet(rules_ptr: u64, count: u64) u64 {
     return 0;
 }
 
+/// `myos_socket_net(fd, rules, count)` (MyOS's own): narrow what may
+/// still be done with the socket `fd` (where it may connect, send and
+/// bind) to the `count` rules at `rules` (`NetRule`, as `myos_net`'s);
+/// with none, to nothing: it can then only go on as what it is. The
+/// socket carries that from then on, whoever holds it: a process it is
+/// handed to (`SCM_RIGHTS`, `fork`, `execve`) may do with it what the
+/// rules allow, also when its own grant allows less, and no more than
+/// that when its own allows more. `EPERM` for a rule that allows what may
+/// not be done with the socket now (by its own grant, or else the
+/// caller's); `EINVAL` for more than 16 rules or one that is none;
+/// `ENOTSOCK`, `EBADF`, `EFAULT`, `ENOMEM`.
+fn sysSocketNet(fd: u64, rules_ptr: u64, count: u64) u64 {
+    const of = getFile(fd) orelse return err(.BADF);
+    defer putFile(of);
+    if (of.kind != .socket) return err(.NOTSOCK);
+    if (count > knetgrant.MAX_RULES) return err(.INVAL);
+    var rules: [knetgrant.MAX_RULES]knetgrant.Rule = undefined;
+    for (rules[0..count], 0..) |*r, i| {
+        r.* = fromUser(knetgrant.Rule, rules_ptr + i * @sizeOf(knetgrant.Rule)) orelse return err(.FAULT);
+    }
+    const mine = proc.netGrantHeld();
+    defer if (mine) |g| knetgrant.release(g, heap.allocator);
+    ksocket.narrowGrant(of.socket, rules[0..count], mine) catch |e| return switch (e) {
+        error.Wider => err(.PERM),
+        error.Invalid => err(.INVAL),
+        error.OutOfMemory => err(.NOMEM),
+    };
+    return 0;
+}
+
+/// Whether `action` (`knetgrant.CONNECT` or `BIND`) to `addr`:`port` may
+/// be done with the socket `of`: by the grant the socket carries, if it
+/// carries one (`myos_socket_net`), else by the calling process's.
+fn socketNetAllows(of: *OpenFile, action: u32, addr: u32, port: u16) bool {
+    return ksocket.grantAllows(of.socket, action, addr, port) orelse proc.netAllows(action, addr, port);
+}
+
 /// The rights of descriptor `fd` of the calling process (`proc.Rights`);
 /// all of them for one that is not open (the call says `EBADF` itself).
 fn rightsOf(fd: u64) proc.Rights {
@@ -3963,7 +4000,7 @@ fn sysBind(fd: u64, addr: u64, len: u64) u64 {
         .err => |e| return e,
     };
     // Only what the process's network grant allows (`EACCES`).
-    if (!proc.netAllows(knetgrant.BIND, name.addr, name.port)) return err(.ACCES);
+    if (!socketNetAllows(of, knetgrant.BIND, name.addr, name.port)) return err(.ACCES);
     return if (ksocket.bind(of.socket, name.addr, name.port)) |e| err(e) else 0;
 }
 
@@ -3978,7 +4015,7 @@ fn sysListen(fd: u64, backlog: u64) u64 {
     // A socket that was bound is a capability (its `bind` was checked, or
     // it was handed over bound); one that was not gets its address here.
     if (!of.socket.bound) {
-        if (!proc.netAllows(knetgrant.BIND, 0, 0)) return err(.ACCES);
+        if (!socketNetAllows(of, knetgrant.BIND, 0, 0)) return err(.ACCES);
     }
     return if (ksocket.listen(of.socket, backlog)) |e| err(e) else 0;
 }
@@ -4041,7 +4078,7 @@ fn sysConnect(fd: u64, addr: u64, len: u64) u64 {
         .err => |e| return e,
     };
     // (No address is this machine: the loopback one, as `connect` takes it.)
-    if (!proc.netAllows(knetgrant.CONNECT, if (name.addr == 0) 0x7F00_0001 else name.addr, name.port)) return err(.ACCES);
+    if (!socketNetAllows(of, knetgrant.CONNECT, if (name.addr == 0) 0x7F00_0001 else name.addr, name.port)) return err(.ACCES);
     return if (ksocket.connect(of.socket, name.addr, name.port, nonblocking(of), of.socket.send_timeout_ms)) |e| err(e) else 0;
 }
 
@@ -4319,7 +4356,7 @@ fn sendOnNow(of: *OpenFile, ptr: u64, count: u64, flags: u64, addr: u64, addr_le
             .err => |e| return e,
         };
         if (to) |t| {
-            if (!proc.netAllows(knetgrant.CONNECT, if (t.addr == 0) 0x7F00_0001 else t.addr, t.port)) return err(.ACCES);
+            if (!socketNetAllows(of, knetgrant.CONNECT, if (t.addr == 0) 0x7F00_0001 else t.addr, t.port)) return err(.ACCES);
         }
         return datagramSend(of, ptr, count, to);
     }
@@ -4479,7 +4516,7 @@ noinline fn sendMsgDatagram(of: *OpenFile, msg: *const abi.MsgHdr, flags: u64, s
         .err => |e| return e,
     };
     if (to) |t| {
-        if (!proc.netAllows(knetgrant.CONNECT, if (t.addr == 0) 0x7F00_0001 else t.addr, t.port)) return err(.ACCES);
+        if (!socketNetAllows(of, knetgrant.CONNECT, if (t.addr == 0) 0x7F00_0001 else t.addr, t.port)) return err(.ACCES);
     }
     return switch (ksocket.sendTo(of.socket, whole, to, src)) {
         .n => |n| n,
@@ -6448,6 +6485,7 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.myos_net => sysNet(f.rdi, f.rsi),
         Sys.myos_ids => sysViewIds(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.myos_names => sysViewNames(f.rdi, f.rsi),
+        Sys.myos_socket_net => sysSocketNet(f.rdi, f.rsi, f.rdx),
         Sys.myos_view => sysView(f.rdi, f.rsi),
         Sys.clone3 => sysClone3(f),
         Sys.sched_setaffinity => sysSchedSetAffinity(f.rdi, f.rsi, f.rdx),

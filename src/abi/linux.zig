@@ -352,6 +352,11 @@ pub const Sys = struct {
     /// prefixes at `names` (`struct iovec` each); none: no abstract name
     /// (`view.zig`).
     pub const myos_names = 1028;
+    /// `myos_socket_net(fd, rules, count)`: narrow what may still be
+    /// done with the socket `fd` to the `count` rules (`NetRule`) at
+    /// `rules`; the socket carries that to whoever holds it
+    /// (`netgrant.zig`).
+    pub const myos_socket_net = 1029;
     /// `faccessat(dirfd, path, mode)` and `faccessat2(..., flags)`.
     pub const faccessat = 269;
     pub const faccessat2 = 439;
