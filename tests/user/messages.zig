@@ -8,8 +8,11 @@
 //! - TCP over the loopback address: a stream written from pieces and read
 //!   into pieces, looked at without taking, what there is to read;
 //! - the Unix domain: datagrams with their senders' names, and a stream;
-//! - what is refused: control messages (not yet), too many pieces, bad
-//!   pointers, a descriptor that is no socket.
+//! - descriptors passed along with messages over the Unix domain
+//!   (`SCM_RIGHTS`): to this process and to a child, one message's kept
+//!   from the next one's, those nobody takes let go of;
+//! - what is refused: control messages on the network's sockets (not
+//!   yet), too many pieces, bad pointers, a descriptor that is no socket.
 //!
 //! Exits with 0, or the number of the first failing check.
 
@@ -156,7 +159,7 @@ fn udp() void {
     // What is refused.
     var control: [16]u8 = @splat(0);
     out = .{ .name = @intFromPtr(&to_b), .name_len = @sizeOf(abi.SockaddrIn), .iov = @intFromPtr(&one), .iov_len = 1, .control = @intFromPtr(&control), .control_len = control.len };
-    expect(sendmsg(a, &out, 0) == lib.err(.INVAL), 30); // control messages: not yet
+    expect(sendmsg(a, &out, 0) == lib.err(.INVAL), 30); // no control messages for the network's sockets yet
     out = .{ .name = @intFromPtr(&to_b), .name_len = @sizeOf(abi.SockaddrIn), .iov = @intFromPtr(&one), .iov_len = 1025 };
     expect(sendmsg(a, &out, 0) == lib.err(.MSGSIZE), 31); // too many pieces
     out.iov_len = 2;
@@ -241,7 +244,7 @@ fn unix() void {
     out.iov = @intFromPtr(&big);
     out.iov_len = 2;
     expect(sendmsg(s, &out, 0) == lib.err(.MSGSIZE), 67);
-    // Descriptors passed along: not yet, and it says so.
+    // A control message that is none (all zeros) is refused.
     var control: [24]u8 = @splat(0);
     out = .{ .name = @intFromPtr(&addr), .name_len = addr_len, .iov = @intFromPtr(&pieces), .iov_len = 1, .control = @intFromPtr(&control), .control_len = control.len };
     expect(sendmsg(s, &out, 0) == lib.err(.INVAL), 68);
@@ -260,10 +263,214 @@ fn unix() void {
     expect(lib.close(@intCast(fds[1])) == 0, 76);
 }
 
+/// A control buffer for `count` descriptors: the head, then the numbers.
+fn Rights(comptime count: usize) type {
+    return extern struct {
+        head: abi.CmsgHdr = .{ .len = @sizeOf(abi.CmsgHdr) + 4 * count, .level = abi.SOL.SOCKET, .type = abi.SCM.RIGHTS },
+        fds: [count]i32 = @splat(-1),
+        // (Room for the padding a receiver may write after an odd count.)
+        pad: [4]u8 = @splat(0),
+    };
+}
+
+/// Send `data` on `fd` with the descriptors `fds` passed along.
+fn sendFds(fd: u64, data: []const u8, comptime count: usize, fds: [count]i32) u64 {
+    var control: Rights(count) = .{ .fds = fds };
+    const one = [_]IoVec{piece(data)};
+    const out: MsgHdr = .{ .iov = @intFromPtr(&one), .iov_len = 1, .control = @intFromPtr(&control), .control_len = @sizeOf(abi.CmsgHdr) + 4 * count };
+    return sendmsg(fd, &out, 0);
+}
+
+fn pipe() [2]u64 {
+    var fds: [2]i32 = undefined;
+    expect(lib.syscall(Sys.pipe2, @intFromPtr(&fds), 0, 0) == 0, 903);
+    return .{ @intCast(fds[0]), @intCast(fds[1]) };
+}
+
+fn pair(kind: u64) [2]u64 {
+    var fds: [2]i32 = undefined;
+    expect(lib.syscall6(Sys.socketpair, AF.UNIX, kind, 0, @intFromPtr(&fds), 0, 0) == 0, 904);
+    return .{ @intCast(fds[0]), @intCast(fds[1]) };
+}
+
+/// True if the pipe whose reading end is `r` has no writer left: every
+/// descriptor on its writing end, and every one on its way somewhere,
+/// is closed.
+fn atEnd(r: u64) bool {
+    var polled: abi.PollFd = .{ .fd = @intCast(r), .events = abi.POLL.IN, .revents = 0 };
+    _ = lib.syscall(Sys.poll, @intFromPtr(&polled), 1, 0);
+    return polled.revents & abi.POLL.HUP != 0;
+}
+
+/// Descriptors passed along with messages over Unix-domain sockets
+/// (`SCM_RIGHTS`).
+fn passing() void {
+    var buf: [32]u8 = undefined;
+    var into = [_]IoVec{piece(&buf)};
+
+    // --- A stream: two descriptors with one message; they are the
+    // receiver's own, and work when the sender's are closed.
+    const s = pair(SOCK.STREAM);
+    const p = pipe();
+    expect(sendFds(s[0], "take these", 2, .{ @intCast(p[1]), @intCast(p[0]) }) == 10, 100);
+    expect(lib.close(p[1]) == 0, 101);
+    expect(!atEnd(p[0]), 102); // the one on its way keeps the pipe open
+    var got: Rights(4) = .{};
+    var in: MsgHdr = .{ .iov = @intFromPtr(&into), .iov_len = 1, .control = @intFromPtr(&got), .control_len = @sizeOf(Rights(4)) };
+    expect(recvmsg(s[1], &in, 0) == 10 and std.mem.eql(u8, buf[0..10], "take these"), 103);
+    expect(in.flags == 0 and got.head.len == @sizeOf(abi.CmsgHdr) + 8 and in.control_len == 24, 104);
+    expect(got.head.level == abi.SOL.SOCKET and got.head.type == abi.SCM.RIGHTS, 105);
+    const w: u64 = @intCast(got.fds[0]);
+    const r: u64 = @intCast(got.fds[1]);
+    expect(got.fds[0] > 2 and got.fds[1] > 2 and w != r and w != p[0] and r != p[0], 106);
+    expect(lib.syscall(Sys.write, w, @intFromPtr("through"), 7) == 7 and lib.read(r, &buf) == 7 and std.mem.eql(u8, buf[0..7], "through"), 107);
+    expect(lib.syscall(Sys.fcntl, w, 1, 0) == 0, 108); // F_GETFD: not closed on execve unless asked
+    expect(lib.close(w) == 0 and atEnd(p[0]), 109); // that was the last writer
+    expect(lib.close(r) == 0, 110);
+
+    // --- Two messages, each with its own: a read ends where the next
+    // message with descriptors begins.
+    const q = pipe();
+    expect(sendFds(s[0], "ab", 1, .{@intCast(q[0])}) == 2 and sendFds(s[0], "cd", 1, .{@intCast(q[1])}) == 2, 111);
+    expect(lib.syscall(Sys.write, s[0], @intFromPtr("ef"), 2) == 2, 112);
+    got = .{};
+    in = .{ .iov = @intFromPtr(&into), .iov_len = 1, .control = @intFromPtr(&got), .control_len = @sizeOf(Rights(4)) };
+    expect(recvmsg(s[1], &in, abi.MSG.CMSG_CLOEXEC) == 2 and std.mem.eql(u8, buf[0..2], "ab") and got.head.len == @sizeOf(abi.CmsgHdr) + 4, 113);
+    const first: u64 = @intCast(got.fds[0]);
+    expect(lib.syscall(Sys.fcntl, first, 1, 0) == 1, 114); // FD_CLOEXEC, as asked
+    got = .{};
+    in = .{ .iov = @intFromPtr(&into), .iov_len = 1, .control = @intFromPtr(&got), .control_len = @sizeOf(Rights(4)) };
+    // (What follows without descriptors comes with it: nothing ends there.)
+    expect(recvmsg(s[1], &in, 0) == 4 and std.mem.eql(u8, buf[0..4], "cdef") and got.head.len == @sizeOf(abi.CmsgHdr) + 4, 115);
+    const second: u64 = @intCast(got.fds[0]);
+    // They are the pipe's two ends, in the order they were sent.
+    expect(lib.syscall(Sys.write, second, @intFromPtr("!"), 1) == 1 and lib.read(first, &buf) == 1 and buf[0] == '!', 116);
+    expect(lib.close(first) == 0 and lib.close(second) == 0 and lib.close(q[0]) == 0 and lib.close(q[1]) == 0, 117);
+
+    // --- Descriptors nobody takes are let go of: read without a control
+    // buffer, with one too small, and left behind when the socket closes.
+    for (0..3) |how| {
+        const t = pipe();
+        expect(sendFds(s[0], "lost", 1, .{@intCast(t[1])}) == 4 and lib.close(t[1]) == 0 and !atEnd(t[0]), 120);
+        switch (how) {
+            0 => expect(lib.read(s[1], &buf) == 4, 121),
+            1 => {
+                var small: [12]u8 = undefined; // not even a head
+                in = .{ .iov = @intFromPtr(&into), .iov_len = 1, .control = @intFromPtr(&small), .control_len = small.len };
+                expect(recvmsg(s[1], &in, 0) == 4 and in.flags == abi.MSG.CTRUNC and in.control_len == 0, 122);
+            },
+            else => {
+                const again = pair(SOCK.STREAM);
+                expect(sendFds(again[0], "never read", 1, .{@intCast(t[0])}) == 10, 123);
+                expect(lib.read(s[1], &buf) == 4, 124); // (the one in `s`, as in the first case)
+                expect(lib.close(again[1]) == 0 and lib.close(again[0]) == 0, 125);
+            },
+        }
+        expect(atEnd(t[0]), 126);
+        expect(lib.close(t[0]) == 0, 127);
+    }
+    // Room for one of two: one given, one let go of, and the message says so.
+    {
+        const t = pipe();
+        const o = pipe();
+        expect(sendFds(s[0], "two", 2, .{ @intCast(t[1]), @intCast(o[1]) }) == 3, 130);
+        expect(lib.close(t[1]) == 0 and lib.close(o[1]) == 0, 131);
+        var one_only: Rights(1) = .{};
+        in = .{ .iov = @intFromPtr(&into), .iov_len = 1, .control = @intFromPtr(&one_only), .control_len = @sizeOf(abi.CmsgHdr) + 4 };
+        expect(recvmsg(s[1], &in, 0) == 3 and in.flags == abi.MSG.CTRUNC and one_only.head.len == @sizeOf(abi.CmsgHdr) + 4, 132);
+        expect(!atEnd(t[0]) and atEnd(o[0]), 133); // the first is held, the second gone
+        expect(lib.close(@intCast(one_only.fds[0])) == 0 and atEnd(t[0]), 134);
+        expect(lib.close(t[0]) == 0 and lib.close(o[0]) == 0, 135);
+    }
+    // Looking without taking leaves them for the read that takes.
+    {
+        const t = pipe();
+        expect(sendFds(s[0], "peek", 1, .{@intCast(t[1])}) == 4 and lib.close(t[1]) == 0, 136);
+        got = .{};
+        in = .{ .iov = @intFromPtr(&into), .iov_len = 1, .control = @intFromPtr(&got), .control_len = @sizeOf(Rights(4)) };
+        expect(recvmsg(s[1], &in, abi.MSG.PEEK) == 4 and in.control_len == 0 and !atEnd(t[0]), 137);
+        in = .{ .iov = @intFromPtr(&into), .iov_len = 1, .control = @intFromPtr(&got), .control_len = @sizeOf(Rights(4)) };
+        expect(recvmsg(s[1], &in, 0) == 4 and got.head.len == @sizeOf(abi.CmsgHdr) + 4, 138);
+        expect(lib.close(@intCast(got.fds[0])) == 0 and atEnd(t[0]) and lib.close(t[0]) == 0, 139);
+    }
+
+    // --- What is refused; the descriptors stay the sender's.
+    {
+        const t = pipe();
+        expect(sendFds(s[0], "", 1, .{@intCast(t[1])}) == lib.err(.INVAL), 140); // a stream needs a byte to carry them
+        expect(sendFds(s[0], "x", 2, .{ @intCast(t[1]), 99 }) == lib.err(.BADF), 141);
+        expect(sendFds(s[0], "x", 1, .{-1}) == lib.err(.BADF), 142);
+        var odd: Rights(1) = .{ .fds = .{@intCast(t[1])} };
+        odd.head.type = 2; // SCM_CREDENTIALS: not yet
+        const one = [_]IoVec{piece("x")};
+        var out: MsgHdr = .{ .iov = @intFromPtr(&one), .iov_len = 1, .control = @intFromPtr(&odd), .control_len = @sizeOf(abi.CmsgHdr) + 4 };
+        expect(sendmsg(s[0], &out, 0) == lib.err(.INVAL), 143);
+        odd.head.type = abi.SCM.RIGHTS;
+        odd.head.len = @sizeOf(abi.CmsgHdr) + 4 * 33; // more than it has room for, and than may be passed
+        expect(sendmsg(s[0], &out, 0) == lib.err(.INVAL), 144);
+        odd.head.len = 8; // shorter than a head
+        expect(sendmsg(s[0], &out, 0) == lib.err(.INVAL), 145);
+        out.control = 8;
+        expect(sendmsg(s[0], &out, 0) == lib.err(.FAULT), 146);
+        // Nothing of that was sent, and the pipe has its one writer.
+        expect(lib.syscall6(Sys.recvfrom, s[1], @intFromPtr(&buf), buf.len, abi.MSG.DONTWAIT, 0, 0) == lib.err(.AGAIN), 147);
+        expect(!atEnd(t[0]) and lib.close(t[1]) == 0 and atEnd(t[0]) and lib.close(t[0]) == 0, 148);
+    }
+    expect(lib.close(s[0]) == 0 and lib.close(s[1]) == 0, 149);
+
+    // --- Datagrams: each carries its own; an empty one can too.
+    {
+        const d = pair(SOCK.DGRAM);
+        const t = pipe();
+        expect(sendFds(d[0], "", 1, .{@intCast(t[1])}) == 0 and sendFds(d[0], "plain", 0, .{}) == 5 and sendFds(d[0], "last", 1, .{@intCast(t[0])}) == 4, 150);
+        got = .{};
+        in = .{ .iov = @intFromPtr(&into), .iov_len = 1, .control = @intFromPtr(&got), .control_len = @sizeOf(Rights(4)) };
+        expect(recvmsg(d[1], &in, 0) == 0 and got.head.len == @sizeOf(abi.CmsgHdr) + 4, 151);
+        const dw: u64 = @intCast(got.fds[0]);
+        in = .{ .iov = @intFromPtr(&into), .iov_len = 1, .control = @intFromPtr(&got), .control_len = @sizeOf(Rights(4)) };
+        expect(recvmsg(d[1], &in, 0) == 5 and in.control_len == 0, 152); // none with this one
+        got = .{};
+        in = .{ .iov = @intFromPtr(&into), .iov_len = 1, .control = @intFromPtr(&got), .control_len = @sizeOf(Rights(4)) };
+        expect(recvmsg(d[1], &in, 0) == 4 and got.head.len == @sizeOf(abi.CmsgHdr) + 4, 153);
+        const dr: u64 = @intCast(got.fds[0]);
+        expect(lib.syscall(Sys.write, dw, @intFromPtr("d"), 1) == 1 and lib.read(dr, &buf) == 1 and buf[0] == 'd', 154);
+        expect(lib.close(dw) == 0 and lib.close(dr) == 0 and lib.close(t[0]) == 0 and lib.close(t[1]) == 0, 155);
+        expect(lib.close(d[0]) == 0 and lib.close(d[1]) == 0, 156);
+    }
+
+    // --- A socket passed over a socket, to another process: the child
+    // answers on what it was handed.
+    {
+        const link = pair(SOCK.STREAM);
+        const talk = pair(SOCK.STREAM);
+        const child = lib.syscall(Sys.fork, 0, 0, 0);
+        expect(!lib.isError(child), 160);
+        if (child == 0) {
+            _ = lib.close(link[0]);
+            _ = lib.close(talk[0]);
+            _ = lib.close(talk[1]);
+            var theirs: Rights(1) = .{};
+            var child_buf: [8]u8 = undefined;
+            var child_into = [_]IoVec{piece(&child_buf)};
+            var child_in: MsgHdr = .{ .iov = @intFromPtr(&child_into), .iov_len = 1, .control = @intFromPtr(&theirs), .control_len = @sizeOf(Rights(1)) };
+            if (recvmsg(link[1], &child_in, 0) != 4 or theirs.fds[0] < 0) lib.exit(1);
+            if (lib.syscall(Sys.write, @intCast(theirs.fds[0]), @intFromPtr("hello from the child"), 20) != 20) lib.exit(2);
+            lib.exit(0);
+        }
+        expect(sendFds(link[0], "here", 1, .{@intCast(talk[1])}) == 4 and lib.close(talk[1]) == 0, 161);
+        expect(lib.read(talk[0], &buf) == 20 and std.mem.eql(u8, buf[0..20], "hello from the child"), 162);
+        var status: i32 = -1;
+        _ = lib.syscall6(Sys.wait4, child, @intFromPtr(&status), 0, 0, 0, 0);
+        expect(status == 0 and lib.read(talk[0], &buf) == 0, 163); // and with the child the other end is gone
+        expect(lib.close(talk[0]) == 0 and lib.close(link[0]) == 0 and lib.close(link[1]) == 0, 164);
+    }
+}
+
 pub fn main() noreturn {
     udp();
     tcp();
     unix();
+    passing();
     // What is no socket has no such count (and a terminal has its own).
     var fds: [2]i32 = undefined;
     expect(lib.syscall(Sys.pipe2, @intFromPtr(&fds), 0, 0) == 0, 80);

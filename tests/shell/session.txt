@@ -67,6 +67,9 @@ echo curl-status $?
 curl https://127.0.0.1/
 echo curl-status $?
 nc 10.0.0.300 80
+ping -c 2 127.0.0.1
+echo ping-status $?
+ping example.org
 /fixtures/musl-hello-static from-shell
 exit 5
 echo second shell

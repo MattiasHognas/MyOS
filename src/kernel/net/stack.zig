@@ -255,7 +255,7 @@ fn udpIn(p: packet.Ipv4, from: ?packet.Mac, link_broadcast: bool) void {
     // A socket's: into its queue, if it is bound to where this came to
     // and (once connected) it came from its peer.
     for (&udp_socks) |*sock| {
-        if (!sock.used or sock.port != u.dst_port) continue;
+        if (!sock.used or sock.echo or sock.port != u.dst_port) continue;
         if (sock.addr != 0 and sock.addr != p.dst and !isBroadcast(p.dst)) continue;
         if (sock.peer_port != 0 and (sock.peer_addr != p.src or sock.peer_port != u.src_port)) continue;
         sock.push(p.src, u.src_port, u.data);
@@ -298,7 +298,7 @@ fn portUnreachable(p: packet.Ipv4, from: ?packet.Mac, link_broadcast: bool) void
 /// an unconnected socket could not tell which of its peers is meant.
 fn udpRefused(u: packet.Unreachable) void {
     for (&udp_socks) |*sock| {
-        if (!sock.used or sock.port != u.src_port or sock.peer_port == 0) continue;
+        if (!sock.used or sock.echo or sock.port != u.src_port or sock.peer_port == 0) continue;
         if (sock.peer_addr != u.dst or sock.peer_port != u.dst_port) continue;
         if (sock.addr != 0 and sock.addr != u.src) continue;
         sock.refused = true;
@@ -341,6 +341,9 @@ pub const Udp = struct {
     /// Its peer's machine said nobody has the port (ICMP): the next `send`
     /// or `recv` fails with that, once.
     refused: bool = false,
+    /// A socket for ICMP echo (`ping`), not for UDP: its "port" is the
+    /// identifier its requests carry, by which their replies find it.
+    echo: bool = false,
 
     const RECORD = 8;
 
@@ -403,6 +406,46 @@ pub fn udpOpen() UdpError!*Udp {
     }
     heap.allocator.free(queue);
     return error.NoPorts;
+}
+
+/// A new endpoint for ICMP echo (Linux's "ping socket": a program sends
+/// echo requests and gets their replies without being let at every
+/// packet). It gets an identifier of its own at once.
+pub fn echoOpen() UdpError!*Udp {
+    const u = try udpOpen();
+    const held = lock.acquire();
+    defer unlock(held);
+    u.echo = true;
+    udpBindLocked(u, 0, 0) catch |e| {
+        const queue = u.queue;
+        u.* = .{};
+        // (Freed with the lock held: as `allocConn` allocates.)
+        heap.allocator.free(queue);
+        return e;
+    };
+    return u;
+}
+
+/// The most data an echo request from a program carries: one frame's.
+pub const ECHO_MAX = packet.FRAGMENT_ROOM - packet.ICMP_HEADER;
+
+/// Send an echo request from `u` to `dst` with the sequence number `seq`
+/// and `data`; its identifier is `u`'s. From a thread (ARP may be asked).
+pub fn echoSend(u: *Udp, dst: Ip, seq: u16, data: []const u8) UdpError!void {
+    const held = lock.acquire();
+    defer unlock(held);
+    if (data.len > ECHO_MAX) return error.TooLong;
+    const icmp_at = packet.ETH_HEADER + packet.IP_HEADER;
+    if (isLocal(dst)) {
+        const src = if (isLoopback(dst)) packet.ip(127, 0, 0, 1) else address;
+        const len = packet.writeIcmpEcho(out[icmp_at..], packet.ICMP_ECHO_REQUEST, u.port, seq, data);
+        return ipSend(null, src, dst, packet.PROTO_ICMP, len);
+    }
+    const dev = device orelse return error.NoDevice;
+    const mac = resolveLocked(dev, nextHop(dst) orelse return error.NoRoute, 1000) orelse return error.NoRoute;
+    // (After the wait for ARP: `out` is anybody's while the lock is let go.)
+    const len = packet.writeIcmpEcho(out[icmp_at..], packet.ICMP_ECHO_REQUEST, u.port, seq, data);
+    return ipSend(mac, address, dst, packet.PROTO_ICMP, len);
 }
 
 pub fn udpClose(u: *Udp) void {
@@ -874,6 +917,14 @@ fn icmpIn(p: packet.Ipv4, from_mac: ?packet.Mac) void {
             if (u.proto == packet.PROTO_UDP and u.code == packet.ICMP_PORT_UNREACHABLE) udpRefused(u);
         },
         packet.ICMP_ECHO_REPLY => {
+            // To the program's socket whose identifier it carries: the
+            // ICMP message whole, header first, as Linux gives it.
+            for (&udp_socks) |*sock| {
+                if (!sock.used or !sock.echo or sock.port != e.id) continue;
+                sock.push(p.src, 0, p.payload);
+                if (sock.on_change) |f| f(sock.ctx);
+                _ = sock.waiting.wakeAll();
+            }
             const w = echo_wanted orelse return;
             if (p.src == w.from and e.id == w.id and e.seq == w.seq) {
                 echo_seen = true;

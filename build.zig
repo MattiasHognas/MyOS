@@ -113,7 +113,7 @@ pub fn build(b: *std.Build) void {
     inline for (.{
         "sh", "init",  "echo", "cat",   "ls",    "pwd", "mkdir", "rmdir",
         "rm", "clear", "true", "false", "sleep", "env", "kill",  "ps",
-        "wc", "head",  "nc",   "curl",
+        "wc", "head",  "nc",   "curl",  "ping",
     }) |name| {
         const exe = b.addExecutable(.{
             .name = "bin-" ++ name,
@@ -160,7 +160,7 @@ pub fn build(b: *std.Build) void {
         "hugepages",  "rseq",        "memfd",      "fifo",           "inotify",
         "robust",     "view",        "rights",     "ids",        "sockets",
         "hello",      "netgrant",    "unix",
-        "messages",   "timeouts",
+        "messages",   "dns",        "timeouts",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);

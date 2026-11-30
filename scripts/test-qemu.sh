@@ -389,6 +389,13 @@ expect_case_output() {
         expect_line '^env GREETING=hi dynamic$'
         expect_line '^argv\[2\]=at run time$'
     fi
+    # Names looked up with the C library's resolver (musl's, and glibc's).
+    if fixture musl-resolve-static || { libc && fixture glibc-resolve-dynamic; }; then
+        expect_line '^resolve: myos\.test is 10\.1\.2\.3$'
+        expect_line '^resolve: MyOS\.Test is 10\.1\.2\.3$'
+        expect_line '^resolve: nowhere\.test: '
+        expect_line '^resolve: localhost is 127\.0\.0\.1$'
+    fi
     if libc && fixture dotnet-hello-aot; then
         expect_line '^GREETING=hi dotnet aot$'
     fi
@@ -603,6 +610,12 @@ run_scenario() {
             expect_line '^curl: only http:// is spoken here'
             expect_line '^curl-status 3$'
             expect_line "^nc: '10.0.0.300' is not an IPv4 address"
+            # ping: two requests to ourselves, both answered.
+            expect_line '^64 bytes from 127\.0\.0\.1: icmp_seq=1 time=[0-9]+\.[0-9]{3} ms$'
+            expect_line '^64 bytes from 127\.0\.0\.1: icmp_seq=2 time=[0-9]+\.[0-9]{3} ms$'
+            expect_line '^2 packets transmitted, 2 received, 0% packet loss, time [0-9]+ms$'
+            expect_line '^ping-status 0$'
+            expect_line "^ping: 'example.org' is not an IPv4 address"
             expect_line '^user root root /bin/sh /tmp$' # what init gives every program
             expect_line '^  PID  PPID S CMD$'
             expect_line '^hello editing$'

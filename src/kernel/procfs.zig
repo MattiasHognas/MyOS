@@ -73,6 +73,11 @@ pub const File = enum {
     /// does not tell nodes apart yet.
     node_list,
     node_cpumap,
+    /// `/etc/resolv.conf`, when the filesystem has none of its own: the
+    /// name server the network was told of (DHCP), as the C libraries'
+    /// resolvers read it. Not under `/proc`, but made the same way: the
+    /// kernel knows the answer, and no program has to write it down.
+    resolv_conf,
     cg_controllers,
     cg_memory_max,
     cg_memory_current,
@@ -95,6 +100,16 @@ pub fn find(name: []const u8, per_process: bool) ?File {
         if (std.mem.eql(u8, name, entry[0])) return entry[1];
     }
     return null;
+}
+
+/// The text of `/etc/resolv.conf` for the name server `dns` (an IPv4
+/// address, 0 for none: then no server is named, and a resolver asks
+/// nobody, or the one on the loopback address as glibc does).
+pub fn resolvConf(dns: u32) error{OutOfMemory}![]u8 {
+    if (dns == 0) return heap.allocator.dupe(u8, "# No name server is known: the network has not been told of one.\n");
+    return std.fmt.allocPrint(heap.allocator, "# From the network's configuration (DHCP).\nnameserver {d}.{d}.{d}.{d}\n", .{
+        @as(u8, @truncate(dns >> 24)), @as(u8, @truncate(dns >> 16)), @as(u8, @truncate(dns >> 8)), @as(u8, @truncate(dns)),
+    });
 }
 
 /// Everything there is below `/sys`: directories, and the generated
@@ -233,80 +248,73 @@ pub fn generateThread(file: File, p: *proc.Process, tid: u64) error{OutOfMemory}
 /// `/proc/cpuinfo`. Not inlined: the CPUID leaves it gathers would sit in
 /// every generated file's frame.
 noinline fn cpuinfoText() error{OutOfMemory}![]u8 {
-        var leaves: cpuinfo.Leaves = .{};
-        const l0 = cpu.cpuid(0, 0);
-        leaves.l0 = .{ .eax = l0.eax, .ebx = l0.ebx, .ecx = l0.ecx, .edx = l0.edx };
-        const l1 = cpu.cpuid(1, 0);
-        leaves.l1 = .{ .eax = l1.eax, .ebx = l1.ebx, .ecx = l1.ecx, .edx = l1.edx };
-        if (l0.eax >= 7) {
-            const l7 = cpu.cpuid(7, 0);
-            leaves.l7 = .{ .eax = l7.eax, .ebx = l7.ebx, .ecx = l7.ecx, .edx = l7.edx };
-        }
-        const top = cpu.cpuid(0x8000_0000, 0).eax;
-        if (top >= 0x8000_0001) {
-            const e1 = cpu.cpuid(0x8000_0001, 0);
-            leaves.e1 = .{ .eax = e1.eax, .ebx = e1.ebx, .ecx = e1.ecx, .edx = e1.edx };
-        }
-        if (top >= 0x8000_0004) for (&leaves.brand, 0..) |*b, i| {
-            const r = cpu.cpuid(0x8000_0002 + @as(u32, @intCast(i)), 0);
-            b.* = .{ .eax = r.eax, .ebx = r.ebx, .ecx = r.ecx, .edx = r.edx };
-        };
-        const n = percpu.count();
-        const cpus = try heap.allocator.alloc(cpuinfo.Cpu, n); // up to 256: not on the stack
-        defer heap.allocator.free(cpus);
-        for (cpus, 0..) |*c, i| c.* = .{ .number = @intCast(i), .apic_id = percpu.get(i).apic_id };
-        return cpuinfo.format(heap.allocator, leaves, cpus, clock.tscHz());
-    
+    var leaves: cpuinfo.Leaves = .{};
+    const l0 = cpu.cpuid(0, 0);
+    leaves.l0 = .{ .eax = l0.eax, .ebx = l0.ebx, .ecx = l0.ecx, .edx = l0.edx };
+    const l1 = cpu.cpuid(1, 0);
+    leaves.l1 = .{ .eax = l1.eax, .ebx = l1.ebx, .ecx = l1.ecx, .edx = l1.edx };
+    if (l0.eax >= 7) {
+        const l7 = cpu.cpuid(7, 0);
+        leaves.l7 = .{ .eax = l7.eax, .ebx = l7.ebx, .ecx = l7.ecx, .edx = l7.edx };
+    }
+    const top = cpu.cpuid(0x8000_0000, 0).eax;
+    if (top >= 0x8000_0001) {
+        const e1 = cpu.cpuid(0x8000_0001, 0);
+        leaves.e1 = .{ .eax = e1.eax, .ebx = e1.ebx, .ecx = e1.ecx, .edx = e1.edx };
+    }
+    if (top >= 0x8000_0004) for (&leaves.brand, 0..) |*b, i| {
+        const r = cpu.cpuid(0x8000_0002 + @as(u32, @intCast(i)), 0);
+        b.* = .{ .eax = r.eax, .ebx = r.ebx, .ecx = r.ecx, .edx = r.edx };
+    };
+    const n = percpu.count();
+    const cpus = try heap.allocator.alloc(cpuinfo.Cpu, n); // up to 256: not on the stack
+    defer heap.allocator.free(cpus);
+    for (cpus, 0..) |*c, i| c.* = .{ .number = @intCast(i), .apic_id = percpu.get(i).apic_id };
+    return cpuinfo.format(heap.allocator, leaves, cpus, clock.tscHz());
 }
 
 /// `/proc/<pid>/status`. Not inlined: its formatting of some thirty
 /// values makes a frame that every other generated file would carry.
 noinline fn statusText(p: *proc.Process) error{OutOfMemory}![]u8 {
-        const info = proc.describe(p);
-        const u = proc.usage(p, false);
-        const sets = signalSets(p);
-        const size_pages = blk: {
-            const held = p.mem.lock.acquire();
-            defer p.mem.lock.release(held);
-            break :blk p.mem.regions.accessiblePages();
-        };
-        var cpus_buf: [24]u8 = undefined;
-        const cpu_list = std.mem.trimEnd(u8, cpuinfo.rangeList(&cpus_buf, percpu.count()), "\n");
-        const cred = proc.credOf(p);
-        // Each supplementary group followed by a space, as Linux prints them.
-        var groups_buf: [proc.Cred.MAX_GROUPS * 11]u8 = undefined;
-        var groups_len: usize = 0;
-        for (cred.groups[0..cred.ngroups]) |g| {
-            const one = std.fmt.bufPrint(groups_buf[groups_len..], "{d} ", .{g}) catch break;
-            groups_len += one.len;
-        }
-        const groups_text = groups_buf[0..groups_len];
-        const n_cpus = percpu.count();
-        const mask: u64 = if (n_cpus >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n_cpus)) - 1;
-        return std.fmt.allocPrint(heap.allocator, "Name:\t{s}\nUmask:\t0022\nState:\t{c} ({s})\nTgid:\t{d}\nNgid:\t0\nPid:\t{d}\nPPid:\t{d}\nTracerPid:\t0\nUid:\t{d}\t{d}\t{d}\t{d}\nGid:\t{d}\t{d}\t{d}\t{d}\nFDSize:\t{d}\nGroups:\t{s}\nVmPeak:\t{d} kB\nVmSize:\t{d} kB\nVmLck:\t0 kB\nVmHWM:\t{d} kB\nVmRSS:\t{d} kB\nRssAnon:\t{d} kB\nRssFile:\t0 kB\nRssShmem:\t0 kB\nVmData:\t{d} kB\nVmStk:\t0 kB\nVmExe:\t0 kB\nVmLib:\t0 kB\nVmPTE:\t0 kB\nVmSwap:\t0 kB\nThreads:\t{d}\nSigQ:\t{d}/{d}\nSigPnd:\t0000000000000000\nShdPnd:\t{x:0>16}\nSigBlk:\t0000000000000000\nSigIgn:\t{x:0>16}\nSigCgt:\t{x:0>16}\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\nCpus_allowed:\t{x}\nCpus_allowed_list:\t{s}\nvoluntary_ctxt_switches:\t{d}\nnonvoluntary_ctxt_switches:\t0\n"
-        , .{
-            comm(p),                      info.state,
-            switch (info.state) {
-                'R' => "running",
-                'T' => "stopped",
-                'Z' => "zombie",
-                else => "sleeping",
-            },
-            p.pid,                        p.pid,
-            info.ppid,
-            cred.uid[0], cred.uid[1], cred.uid[2], cred.uid[1], // the filesystem's: the effective one
-            cred.gid[0], cred.gid[1], cred.gid[2], cred.gid[1],
-            p.files.len,                  groups_text,
-            size_pages * 4,               size_pages * 4,
-            u.max_pages * 4,              p.pages * 4,
-            p.pages * 4,                  p.pages * 4,
-            info.threads,                 p.signals_queued,
-            p.other_limits[@import("abi").RLIMIT.SIGPENDING].cur, p.signal_pending.load(.monotonic),
-            sets.ignored,                 sets.caught,
-            mask,                         cpu_list,
-            u.slices,
-        });
-    
+    const info = proc.describe(p);
+    const u = proc.usage(p, false);
+    const sets = signalSets(p);
+    const size_pages = blk: {
+        const held = p.mem.lock.acquire();
+        defer p.mem.lock.release(held);
+        break :blk p.mem.regions.accessiblePages();
+    };
+    var cpus_buf: [24]u8 = undefined;
+    const cpu_list = std.mem.trimEnd(u8, cpuinfo.rangeList(&cpus_buf, percpu.count()), "\n");
+    const cred = proc.credOf(p);
+    // Each supplementary group followed by a space, as Linux prints them.
+    var groups_buf: [proc.Cred.MAX_GROUPS * 11]u8 = undefined;
+    var groups_len: usize = 0;
+    for (cred.groups[0..cred.ngroups]) |g| {
+        const one = std.fmt.bufPrint(groups_buf[groups_len..], "{d} ", .{g}) catch break;
+        groups_len += one.len;
+    }
+    const groups_text = groups_buf[0..groups_len];
+    const n_cpus = percpu.count();
+    const mask: u64 = if (n_cpus >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n_cpus)) - 1;
+    return std.fmt.allocPrint(heap.allocator, "Name:\t{s}\nUmask:\t0022\nState:\t{c} ({s})\nTgid:\t{d}\nNgid:\t0\nPid:\t{d}\nPPid:\t{d}\nTracerPid:\t0\nUid:\t{d}\t{d}\t{d}\t{d}\nGid:\t{d}\t{d}\t{d}\t{d}\nFDSize:\t{d}\nGroups:\t{s}\nVmPeak:\t{d} kB\nVmSize:\t{d} kB\nVmLck:\t0 kB\nVmHWM:\t{d} kB\nVmRSS:\t{d} kB\nRssAnon:\t{d} kB\nRssFile:\t0 kB\nRssShmem:\t0 kB\nVmData:\t{d} kB\nVmStk:\t0 kB\nVmExe:\t0 kB\nVmLib:\t0 kB\nVmPTE:\t0 kB\nVmSwap:\t0 kB\nThreads:\t{d}\nSigQ:\t{d}/{d}\nSigPnd:\t0000000000000000\nShdPnd:\t{x:0>16}\nSigBlk:\t0000000000000000\nSigIgn:\t{x:0>16}\nSigCgt:\t{x:0>16}\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\nCpus_allowed:\t{x}\nCpus_allowed_list:\t{s}\nvoluntary_ctxt_switches:\t{d}\nnonvoluntary_ctxt_switches:\t0\n", .{
+        comm(p),   info.state,
+        switch (info.state) {
+            'R' => "running",
+            'T' => "stopped",
+            'Z' => "zombie",
+            else => "sleeping",
+        },
+        p.pid,     p.pid,
+        info.ppid,
+        cred.uid[0],     cred.uid[1],      cred.uid[2],                                          cred.uid[1], // the filesystem's: the effective one
+        cred.gid[0],     cred.gid[1],      cred.gid[2],                                          cred.gid[1],
+        p.files.len,     groups_text,      size_pages * 4,                                       size_pages * 4,
+        u.max_pages * 4, p.pages * 4,      p.pages * 4,                                          p.pages * 4,
+        info.threads,    p.signals_queued, p.other_limits[@import("abi").RLIMIT.SIGPENDING].cur, p.signal_pending.load(.monotonic),
+        sets.ignored,    sets.caught,      mask,                                                 cpu_list,
+        u.slices,
+    });
 }
 
 /// The signals `p` ignores and catches, as `/proc/<pid>/status` shows
@@ -367,6 +375,7 @@ pub fn generateArg(file: File, p: *proc.Process, arg: u8) error{OutOfMemory}![]u
         .task_comm, .task_stat => return heap.allocator.dupe(u8, ""), // through `generateThread`
         .cpuinfo => return cpuinfoText(),
         .node_list => return heap.allocator.dupe(u8, "0\n"),
+        .resolv_conf => return resolvConf(@import("net/stack.zig").dns),
         .node_cpumap => return cpuMask(percpu.count()),
         .cpus_online, .cg_cpuset => {
             var buf: [24]u8 = undefined;

@@ -1158,8 +1158,16 @@ pub const SOCK = struct {
 
 pub const IPPROTO = struct {
     pub const IP = 0;
+    pub const ICMP = 1;
     pub const TCP = 6;
     pub const UDP = 17;
+};
+
+/// Options of the IP level (`IPPROTO.IP`).
+pub const IP = struct {
+    /// Errors that come back for what a socket sent (ICMP) are to be
+    /// reported to it.
+    pub const RECVERR = 11;
 };
 
 /// Option levels and options (`setsockopt`, `getsockopt`).
@@ -1206,6 +1214,24 @@ pub const MSG = struct {
     pub const NOSIGNAL = 0x4000;
     /// `recvmmsg`: wait for the first message only.
     pub const WAITFORONE = 0x10000;
+    /// In a received message's flags: control messages did not fit.
+    pub const CTRUNC = 8;
+    /// `recvmsg`: descriptors received are closed on `execve`.
+    pub const CMSG_CLOEXEC = 0x4000_0000;
+};
+
+/// `struct cmsghdr`: the head of a control message; its data follows.
+pub const CmsgHdr = extern struct {
+    /// Its length with this head, without padding after the data.
+    len: u64 = 0,
+    level: i32 = 0,
+    type: i32 = 0,
+};
+
+/// Control messages of the socket level (`SOL.SOCKET`).
+pub const SCM = struct {
+    /// Descriptors passed along (Unix-domain sockets): an array of `int`.
+    pub const RIGHTS = 1;
 };
 
 /// `struct msghdr`: what `sendmsg` and `recvmsg` take: an address, the
