@@ -1374,6 +1374,18 @@ fn identities() TestError!void {
     try expectFootprint(memory);
 }
 
+/// Identities bound to views from ring 3, two copies at once; nothing
+/// left behind.
+fn viewIdentities() TestError!void {
+    _ = helpers.runProgram("/test/viewids"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/viewids") orelse return error.Failed;
+    if (code != 0) report("/test/viewids failed check", code);
+    try check(code == 0);
+    try check(helpers.runPair("/test/viewids"));
+    try expectFootprint(memory);
+}
+
 /// Rights on descriptors from ring 3, two copies at once.
 fn rights() TestError!void {
     _ = helpers.runProgram("/test/rights"); // warm up: the heap may grow
@@ -1393,6 +1405,18 @@ fn views() TestError!void {
     if (code != 0) report("/test/view failed check", code);
     try check(code == 0);
     try check(helpers.runPair("/test/view"));
+    try expectFootprint(memory);
+}
+
+/// Views and abstract Unix-domain names from ring 3, two copies at once;
+/// nothing left behind (a socket lets go of the view it was bound in).
+fn viewAbstractNames() TestError!void {
+    _ = helpers.runProgram("/test/abstract"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/abstract") orelse return error.Failed;
+    if (code != 0) report("/test/abstract failed check", code);
+    try check(code == 0);
+    try check(helpers.runPair("/test/abstract"));
     try expectFootprint(memory);
 }
 
@@ -3631,8 +3655,10 @@ fn runCases() noreturn {
         .{ .name = "real-time signals, rt_sigtimedwait, signalfd (ring 3)", .func = queuedSignals },
         .{ .name = "flock: shared, exclusive, waiting, given up on close (ring 3)", .func = fileLocks },
         .{ .name = "views: what is outside not there in any call that names a path, no way out by .. or links, only narrowed, inherited (ring 3)", .func = views },
+        .{ .name = "views and abstract Unix-domain names: reached only if bound in the same view or a narrower one, across threads, fork and execve (ring 3)", .func = viewAbstractNames },
         .{ .name = "rights on descriptors: each one stops what it is for, only narrowed, kept by dup, fork, execve and SCM_RIGHTS (ring 3)", .func = rights },
         .{ .name = "users and groups: dropped as a server does, reported, owners of what they make, chown's rules (ring 3)", .func = identities },
+        .{ .name = "identities bound to views: no other user or group taken, not even by user 0, across threads, fork and execve; only narrowed (ring 3)", .func = viewIdentities },
         .{ .name = "rseq and getcpu: the CPU in the area, a critical section aborted, kept by fork (ring 3)", .func = restartableSequences },
         .{ .name = "memfd_create and shared mappings: two views of one file, the JIT's W^X, fork, seals (ring 3)", .func = memoryFiles },
         .{ .name = "FIFOs: mknod in /tmp, each end waiting for the other, ENXIO, EINTR (ring 3)", .func = namedPipes },

@@ -343,6 +343,10 @@ pub const Sys = struct {
     /// may use to the `count` rules (`NetRule`) at `rules`; none: no
     /// network (`netgrant.zig`).
     pub const myos_net = 1026;
+    /// `myos_ids(users, nusers, groups, ngroups)`: narrow the users and
+    /// groups the caller's view lets it take to the `u32` lists at
+    /// `users` and `groups` (`viewids.zig`).
+    pub const myos_ids = 1027;
     /// `faccessat(dirfd, path, mode)` and `faccessat2(..., flags)`.
     pub const faccessat = 269;
     pub const faccessat2 = 439;
