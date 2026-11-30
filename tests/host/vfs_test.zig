@@ -374,6 +374,66 @@ test "VFS: a path goes to the filesystem mounted nearest above it" {
     try std.testing.expect(failed);
 }
 
+/// A filesystem that can say it is in use, and that tries to unmount
+/// itself from inside a lookup (a call that is using it).
+const BusyFs = struct {
+    list: ListFs,
+    busy: bool = false,
+    /// What `unmount` said from inside the lookup.
+    inside: ?vfs.UnmountError!vfs.Fs = null,
+    at: []const u8 = "",
+
+    fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
+        const self: *BusyFs = @ptrCast(@alignCast(ctx));
+        self.inside = vfs.unmount(self.at);
+        return ListFs.lookup(&self.list, path);
+    }
+
+    fn isBusy(ctx: *anyopaque) bool {
+        const self: *BusyFs = @ptrCast(@alignCast(ctx));
+        return self.busy;
+    }
+
+    fn fs(self: *BusyFs) vfs.Fs {
+        return .{ .ctx = self, .lookup = lookup, .busy = isBusy };
+    }
+};
+
+test "VFS: unmounting, when nothing uses the filesystem and nothing is mounted below it" {
+    vfs.unmountAll();
+    defer vfs.unmountAll();
+    var root: ListFs = .{ .files = &.{ "/mnt/under", "/etc/motd" } };
+    var usb: BusyFs = .{ .list = .{ .files = &.{"/README"} }, .at = "/mnt" };
+    var inner: ListFs = .{ .files = &.{"/deeper"} };
+    vfs.mountRoot(root.fs());
+    try vfs.mount("/mnt", usb.fs());
+    try std.testing.expect(exists("/mnt/README"));
+    try std.testing.expect(!exists("/mnt/under"));
+    // Not while a call is inside it: the lookup above tried.
+    try std.testing.expectError(error.Busy, usb.inside.?);
+    // Not while it says it is in use; then the mount is still there.
+    usb.busy = true;
+    try std.testing.expectError(error.Busy, vfs.unmount("/mnt"));
+    usb.busy = false;
+    try std.testing.expect(vfs.isDirectory("/mnt"));
+    // Not with another filesystem mounted below it.
+    try vfs.mount("/mnt/sub", inner.fs());
+    try std.testing.expectError(error.Busy, vfs.unmount("/mnt"));
+    const got = try vfs.unmount("/mnt/sub");
+    try std.testing.expectEqual(@as(*anyopaque, &inner), got.ctx);
+    // Then it goes, and what it covered is seen again; its slot is free.
+    const fs = try vfs.unmount("/mnt");
+    try std.testing.expectEqual(@as(*anyopaque, &usb), fs.ctx);
+    try std.testing.expect(!exists("/mnt/README"));
+    try std.testing.expect(exists("/mnt/under"));
+    try std.testing.expectError(error.NotMounted, vfs.unmount("/mnt"));
+    try std.testing.expectError(error.NotMounted, vfs.unmount("/mn"));
+    for (0..vfs.MAX_MOUNTS - 1) |_| try vfs.mount("/again", inner.fs());
+    try std.testing.expectError(error.TooManyMounts, vfs.mount("/again", inner.fs()));
+    // The root has everything below it.
+    try std.testing.expectError(error.Busy, vfs.unmount("/"));
+}
+
 /// `ListFs` with symbolic links: `links` pairs a path with its target.
 const LinkFs = struct {
     list: ListFs,
@@ -480,4 +540,10 @@ test "VFS: a link may lead into another filesystem" {
     try std.testing.expectEqualStrings("/tmp/inner/file", try follow("/scratch/file", true));
     try std.testing.expectEqualStrings("/etc/motd", try follow("/tmp/up/motd", true)); // and out of it again
     try std.testing.expect(vfs.lookup("/tmp/inner/file") != null);
+}
+
+fn exists(path: []const u8) bool {
+    const node = vfs.lookup(path) orelse return false;
+    vfs.release(&node);
+    return true;
 }

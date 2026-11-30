@@ -50,6 +50,7 @@ const user_memory = @import("user_memory.zig");
 const user_range = @import("user_range.zig");
 const vfs = @import("vfs.zig");
 const kview = @import("view.zig");
+const fatfs = @import("fs/fatfs.zig");
 
 /// Size of the kernel bounce buffer used to move data to and from user space.
 const CHUNK = 256;
@@ -294,6 +295,7 @@ fn vfsError(e: vfs.Error) u64 {
         error.Busy => err(.BUSY),
         error.CrossDevice => err(.XDEV),
         error.NotPermitted => err(.PERM),
+        error.Io => err(.IO),
     };
 }
 
@@ -1339,7 +1341,9 @@ fn sysDup2(old: u64, new: u64, same_is_error: bool, cloexec: bool) u64 {
 
 /// Read up to `len` bytes of the open file `of` from `offset` into the
 /// user buffer at `ptr`. Returns the number of bytes read, short if a
-/// later part of the buffer cannot be written, or `EFAULT` if none could.
+/// later part of the buffer cannot be written, or `EFAULT` if none could;
+/// `EIO` if the file's device fails (or its filesystem finds it damaged)
+/// before anything was read, else what was read before that.
 fn readAt(of: *OpenFile, offset: u64, ptr: u64, len: u64) u64 {
     if (!user_range.valid(ptr, len)) return err(.FAULT);
     var chunk: [CHUNK]u8 = undefined;
@@ -1347,7 +1351,10 @@ fn readAt(of: *OpenFile, offset: u64, ptr: u64, len: u64) u64 {
     var faulted = false;
     while (done < len) {
         const want: usize = @intCast(@min(CHUNK, len - done));
-        const n = vfs.read(&of.node, offset + done, chunk[0..want]);
+        const n = vfs.readChecked(&of.node, offset + done, chunk[0..want]) catch |e| {
+            if (done == 0) return vfsError(e);
+            break;
+        };
         if (n == 0) break; // end of file
         uaccess.copyToUser(ptr + done, chunk[0..n]) catch {
             faulted = true;
@@ -1607,7 +1614,7 @@ fn fileStat(node: vfs.Node) abi.Stat {
     // Two files are the same file if these two are equal: a dynamic
     // loader tells by them whether it has a library already.
     st.dev = 1;
-    st.ino = node.ctx;
+    st.ino = vfs.inoOf(&node);
     // Its times where its filesystem keeps them (`/tmp`); those of the
     // image are when the system started.
     if (vfs.metaOf(&node)) |m| {
@@ -4896,6 +4903,90 @@ fn sysSetgroups(size: u64, list: u64) u64 {
     return 0;
 }
 
+/// `mount(source, target, type, flags, data)`: mount the FAT32 volume on
+/// the block device `source` at the directory `target`, read-only
+/// (`fs/fatfs.zig`). The source is "/dev/" and the name the block layer
+/// gave the device (`/dev/nvme0n1p2`), as `mount(8)` passes it; there are
+/// no device files yet, so the name is not looked up as a path. Type
+/// "vfat" only (`ENODEV`); `MS_RDONLY` is needed (`EROFS` without it: the
+/// volume cannot be written), and a flag beyond those that ask for no
+/// more than that is `EINVAL` (no remount, bind or move); `data` (vfat's
+/// options) is not looked at. Only for user 0 seeing the whole filesystem
+/// (`EPERM`; Linux needs `CAP_SYS_ADMIN`): mounts are seen by every
+/// process, so one in a view (`view.zig`) could change what others see.
+/// `ENOTBLK` for a source not in /dev, `ENOENT` for no such device,
+/// `EBUSY` for a device or directory that has a filesystem mounted,
+/// `EINVAL` for a device that holds no FAT32 volume (the log says why),
+/// `EIO`, `ENOMEM`, `ENOSPC` when the mount table is full; `ENOTDIR` and
+/// the path errors for `target`.
+fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u64) u64 {
+    _ = data;
+    if (mayNotMount()) |e| return e;
+    var text: [64]u8 = undefined;
+    const type_len = uaccess.copyStringFromUser(&text, type_ptr) catch |e| return switch (e) {
+        error.Fault => err(.FAULT),
+        error.TooLong => err(.NODEV),
+    };
+    if (!std.mem.eql(u8, text[0..type_len], "vfat")) return err(.NODEV);
+    // The magic number old programs put in the high half is ignored.
+    const bits = if (flags & abi.MS.MGC_MASK == abi.MS.MGC_VAL) flags & ~@as(u64, abi.MS.MGC_MASK) else flags;
+    if (bits & ~@as(u64, abi.MS.ACCEPTED) != 0) return err(.INVAL);
+    if (bits & abi.MS.RDONLY == 0) return err(.ROFS);
+    const source_len = uaccess.copyStringFromUser(&text, source_ptr) catch |e| return switch (e) {
+        error.Fault => err(.FAULT),
+        error.TooLong => err(.NOENT),
+    };
+    const source = text[0..source_len];
+    if (!std.mem.startsWith(u8, source, "/dev/")) return err(.NOTBLK);
+    var target = switch (Path.from(CWD, target_ptr)) {
+        .path => |p| p,
+        .fail => |e| return e,
+    };
+    defer target.deinit();
+    switch (named(target.text)) {
+        .directory => {},
+        .none => return missing(target.text),
+        else => return err(.NOTDIR),
+    }
+    fatfs.mount(source["/dev/".len..], target.text) catch |e| return switch (e) {
+        error.NoDevice => err(.NOENT),
+        error.Busy => err(.BUSY),
+        error.NotFat32 => err(.INVAL),
+        error.Io => err(.IO),
+        error.OutOfMemory => err(.NOMEM),
+        error.TooManyMounts => err(.NOSPC),
+    };
+    return 0;
+}
+
+/// `umount2(target, flags)`: unmount what `mount` put at `target`.
+/// `EBUSY` while a file of it is open; `EINVAL` for a directory nothing
+/// was mounted at by `mount` (the kernel's own mounts, the root and
+/// `/tmp`, stay) and for flags other than `UMOUNT_NOFOLLOW` (no forcing,
+/// detaching or expiring); `EPERM` as for `mount`.
+fn sysUmount2(target_ptr: u64, flags: u64) u64 {
+    if (mayNotMount()) |e| return e;
+    if (flags & ~@as(u64, abi.UMOUNT.NOFOLLOW) != 0) return err(.INVAL);
+    var target = switch (if (flags & abi.UMOUNT.NOFOLLOW != 0) Path.fromNoFollow(CWD, target_ptr) else Path.from(CWD, target_ptr)) {
+        .path => |p| p,
+        .fail => |e| return e,
+    };
+    defer target.deinit();
+    fatfs.unmount(target.text) catch |e| return switch (e) {
+        error.Busy => err(.BUSY),
+        error.NotMounted => if (named(target.text) == .none) missing(target.text) else err(.INVAL),
+    };
+    return 0;
+}
+
+/// `EPERM` unless the calling process may mount: user 0, with no view.
+noinline fn mayNotMount() ?u64 {
+    const p = thread.current().process orelse return err(.NOSYS);
+    if (@atomicLoad(?*kview.View, &p.view, .acquire) != null) return err(.PERM);
+    if (proc.credOf(p).uid[proc.Cred.EFFECTIVE] != 0) return err(.PERM);
+    return null;
+}
+
 fn sysStatfs(path_ptr: u64, ptr: u64) u64 {
     var given = switch (Path.from(CWD, path_ptr)) {
         .path => |p| p,
@@ -5202,6 +5293,8 @@ fn dispatchCall(f: *arch.Frame) void {
         Sys.mremap => memory(.mremap, f),
         Sys.statfs => sysStatfs(f.rdi, f.rsi),
         Sys.fstatfs => sysFstatfs(f.rdi, f.rsi),
+        Sys.mount => sysMount(f.rdi, f.rsi, f.rdx, f.r10, f.r8),
+        Sys.umount2 => sysUmount2(f.rdi, f.rsi),
         // There are no users (security comes from what a process is
         // given, not from who it is): every process is user 0 and group
         // 0, which is also who `stat` says owns every file, with no

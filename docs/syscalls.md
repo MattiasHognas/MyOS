@@ -166,6 +166,8 @@ Linux calls, with Linux's numbers:
 | 150 | `munlock(addr, length)` | The same. |
 | 157 | `prctl(option, ...)` | `PR_SET_NAME` and `PR_GET_NAME`: the calling thread's name (15 bytes; a new thread has its creator's, `execve` gives the program's). Other options: `EINVAL`. |
 | 158 | `arch_prctl(code, addr)` | `ARCH_SET_FS`, `ARCH_SET_GS`, `ARCH_GET_FS`, `ARCH_GET_GS`: the thread's FS and GS base, kept across switches, also when the program sets them itself with `wrfsbase`/`wrgsbase` (FSGSBASE, on where the CPU has it). A base outside user space is `EPERM`. |
+| 165 | `mount(source, target, type, flags, data)` | A FAT32 volume (`"vfat"`, else `ENODEV`) on the block device `/dev/<name>`, `<name>` as the block layer registered it (`/dev/nvme0n1p2`; there are no device files yet, `ENOTBLK` outside `/dev`, `ENOENT` for no such device), mounted read-only at the directory `target`: `MS_RDONLY` is needed (`EROFS` without it); `MS_NOSUID`, `MS_NODEV`, `MS_NOEXEC`, `MS_NOATIME`, `MS_NODIRATIME`, `MS_RELATIME` and `MS_SILENT` are taken, any other flag is `EINVAL` (no remount, bind or move); `data` is not looked at. `EINVAL` for a device without a FAT32 volume (FAT12, FAT16 and exFAT are not read; the log says why), `EBUSY` for a device or directory something is mounted on already, `ENOTDIR`, `EIO`, `ENOMEM`, `ENOSPC` when 8 filesystems are mounted. Only user 0 in a process without a view (`EPERM`): mounts are seen by every process. Every change to the volume is `EROFS`, `mmap` of its files `ENODEV`. |
+| 166 | `umount2(target, flags)` | Takes away what `mount` put at `target`. `EBUSY` while a file of it is open; `EINVAL` for a directory nothing was mounted on by `mount` (the root and `/tmp` stay) and for flags but `UMOUNT_NOFOLLOW`; `EPERM` as for `mount`. |
 | 186 | `gettid()` | |
 | 200 | `tkill(tid, sig)` | As `tgkill` with the calling process. |
 | 201 | `time(tloc)` | Seconds of the real-time clock. |
@@ -277,7 +279,9 @@ Every other number returns `ENOSYS`.
   at paths (`vfs.mount`): the image at the root, which cannot be changed,
   and a filesystem in memory at `/tmp`, which can, holds at most half the
   machine's memory, and is empty again after a restart. A file there is
-  at most 1 GiB. There are no owners and no permissions.
+  at most 1 GiB. There are no owners and no permissions. A FAT32 volume
+  on a disk can be mounted read-only with `mount` (for exchanging files:
+  a USB stick, the EFI system partition) and taken away with `umount2`.
 - **`/proc`, `/sys` and `/dev`.** A process finds a few things about
   itself and the machine as files, in Linux's format: `/proc/self/exe` (a
   link to its program), `/proc/self/maps` (its mappings; a C library finds

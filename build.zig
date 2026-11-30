@@ -159,7 +159,7 @@ pub fn build(b: *std.Build) void {
         "clock",      "jobs",        "errors",     "sigqueue",       "flock",
         "hugepages",  "rseq",        "memfd",      "fifo",           "inotify",
         "robust",     "view",        "rights",     "ids",        "sockets",
-        "hello",      "netgrant",    "unix",
+        "hello",      "netgrant",    "unix",       "fat",
         "messages",   "dns",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
@@ -276,14 +276,42 @@ pub fn build(b: *std.Build) void {
     }));
     b.installArtifact(mkgpt);
 
+    // Makes a FAT32 filesystem in a disk image or a partition of one, with
+    // a tree of the host's files in it (`tools/mkfat`).
+    const fat32_host = b.createModule(.{
+        .root_source_file = b.path("src/kernel/fs/fat32.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const mkfat = b.addExecutable(.{
+        .name = "mkfat",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/mkfat/main.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    mkfat.root_module.addImport("block", mkgpt.root_module.import_table.get("block").?);
+    mkfat.root_module.addImport("fat32", fat32_host);
+    b.installArtifact(mkfat);
+
     // The QEMU tests' NVMe disk (scripts/test-qemu.sh copies it for each
-    // boot): 8 MiB, sparse, with two partitions whose first and last
+    // boot): 64 MiB, sparse, with two partitions whose first and last
     // blocks are marked, which tests/kernel/main.zig reads back through
-    // the block layer.
-    const make_disk = b.addRunArtifact(mkgpt);
-    make_disk.addArgs(&.{ "--size", "8M", "--mark" });
+    // the block layer. The second (52 MiB) is then made a FAT32 volume
+    // holding tests/fixtures/fat and a generated file of 300 KiB, which
+    // the kernel tests mount (its first block becomes the boot sector;
+    // its last is in a cluster no file uses, and keeps its mark).
+    const make_gpt = b.addRunArtifact(mkgpt);
+    make_gpt.addArgs(&.{ "--size", "64M", "--mark" });
+    const gpt_disk = make_gpt.addOutputFileArg("nvme-gpt.img");
+    make_gpt.addArgs(&.{ "one:2048:6143", "two:6144:112639" });
+    const make_disk = b.addRunArtifact(mkfat);
+    make_disk.addArg("--base");
+    make_disk.addFileArg(gpt_disk);
+    make_disk.addArgs(&.{ "--offset", "3145728", "--length", "54525952", "--label", "MYOS TEST", "--pattern", "data/pattern.bin:307200" });
     const test_disk = make_disk.addOutputFileArg("nvme-test.img");
-    make_disk.addArgs(&.{ "one:2048:6143", "two:6144:14335" });
+    make_disk.addDirectoryArg(b.path("tests/fixtures/fat"));
     b.getInstallStep().dependOn(&b.addInstallFile(test_disk, "disk/nvme-test.img").step);
 
     // scripts/test-qemu.sh packages already installed binaries; it never calls zig build.
@@ -387,6 +415,8 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "block", "src/kernel/block/core.zig" },
         .{ "nvme_cmd", "src/drivers/nvme_cmd.zig" },
         .{ "mkgpt", "tools/mkgpt/image.zig" },
+        .{ "fat32", "src/kernel/fs/fat32.zig" },
+        .{ "mkfat", "tools/mkfat/image.zig" },
     }) |m| {
         tests.root_module.addImport(m[0], b.createModule(.{
             .root_source_file = b.path(m[1]),
@@ -399,6 +429,9 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     imports.get("startup_stack").?.addImport("abi", imports.get("abi").?);
     // And `tools/mkgpt` the same block layer, so its devices are the tests'.
     imports.get("mkgpt").?.addImport("block", imports.get("block").?);
+    // `tools/mkfat` too, and the FAT32 reader the tests read its images with.
+    imports.get("mkfat").?.addImport("block", imports.get("block").?);
+    imports.get("mkfat").?.addImport("fat32", imports.get("fat32").?);
     return tests;
 }
 
