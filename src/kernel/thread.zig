@@ -133,7 +133,7 @@ const spinlock = @import("sync/spinlock.zig");
 const SpinLock = spinlock.SpinLock;
 const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
 
-const SLICE_TICKS = 5; // 50 ms at 100 Hz
+pub const SLICE_TICKS = 5; // 50 ms at 100 Hz
 
 /// The thread the boot CPU starts in.
 var boot_thread: Thread = .{ .id = 0, .stack = null, .state = .running, .on_cpu = true };
@@ -377,6 +377,10 @@ pub const Thread = struct {
     slices: u64 = 0,
     ready_since: u64 = 0,
     run_since: u64 = 0,
+    /// What was left of its slice (ticks) when it was switched away from
+    /// while it could run on; 0: its next slice is a whole one
+    /// (`switchToNext`). Under the scheduler lock.
+    slice_rest: u32 = 0,
     id: usize,
     /// Saved stack pointer while the thread is not running.
     rsp: usize = 0,
@@ -695,11 +699,13 @@ fn kickIdleCpu(t: *const Thread) bool {
 /// wait for a slice to end (up to `SLICE_TICKS`). `c` if its thread has
 /// run a tick at least; else, of the CPUs `t` may run on, the one whose
 /// thread has used most of its slice (it takes `t` over from `c`'s queue,
-/// `dequeue`). A thread that has not run for a tick yet is left alone, so
-/// threads waking each other cannot keep a third from running. On this
-/// CPU the switch happens at the next tick (at once, if it is a timer that
-/// woke the thread: the tick comes right after); another is interrupted.
-/// The scheduler lock must be held.
+/// `dequeue`). A thread that has had no tick since it got its CPU
+/// (`PerCpu.fresh`) is left alone, so threads waking each other cannot
+/// keep a third from running; if every CPU's is such a one, `c` switches
+/// at the first tick after its thread's first. On this CPU the switch
+/// happens at the next tick (at once, if it is a timer that woke the
+/// thread: the tick comes right after); another is interrupted. The
+/// scheduler lock must be held.
 fn preemptForWoken(t: *const Thread, c: *percpu.PerCpu) void {
     const best = if (preemptible(c)) c else blk: {
         var found: ?*percpu.PerCpu = null;
@@ -708,20 +714,27 @@ fn preemptForWoken(t: *const Thread, c: *percpu.PerCpu) void {
             if (!allowed(t, i) or !preemptible(other)) continue;
             if (found == null or other.slice_left < found.?.slice_left) found = other;
         }
-        break :blk found orelse return;
+        break :blk found orelse {
+            // Every thread it could take a CPU from has only just got
+            // its own. `c`, in whose queue `t` waits, switches at its next
+            // tick: its thread has run until then, and `t` does not wait
+            // for a slice to end (five ticks, when the thread there had
+            // just come back from a third one that took the CPU for a
+            // moment: the network card's thread, for a frame).
+            if (c.runs_threads and !c.idle and c.thread != c.idle_thread) c.preempt_requested = true;
+            return;
+        };
     };
     best.preempt_requested = true;
-    if (best == percpu.current()) {
-        best.slice_left = 0;
-    } else {
-        ipi.preempt(best);
-    }
+    // (This CPU: at its next tick, `tick`. Its slice is left as it is,
+    // for the thread to come back to, `switchToNext`.)
+    if (best != percpu.current()) ipi.preempt(best);
 }
 
 fn preemptible(c: *const percpu.PerCpu) bool {
     if (!c.runs_threads or c.idle or c.preempt_requested) return false;
     if (c.thread == c.idle_thread) return false; // halting in its own thread
-    return c.slice_left < SLICE_TICKS; // it has run a tick
+    return !c.fresh; // it has had a tick since it got the CPU
 }
 
 /// For tests: leave a request to switch threads standing on this CPU, as
@@ -1085,6 +1098,14 @@ fn switchToNext() bool {
     // nobody can take `prev` from the queue while this CPU is on its stack.
     if (prev.state == .running) {
         prev.state = .ready;
+        // Switched away from while it could run on: it comes back to what
+        // is left of its slice, not to a new one. With a new one each
+        // time, a thread that a third one took the CPU from for a moment
+        // (the network card's, for a frame) had "not run a tick yet" when
+        // it came back, was not to be preempted (`preemptible`), and a
+        // thread woken just then waited its whole slice out. A slice used
+        // up, or not begun, is a new one.
+        prev.slice_rest = if (c.slice_left < SLICE_TICKS) c.slice_left else 0;
         if (c.runs_threads and allowed(prev, c.id)) {
             // Back in this CPU's queue; an idle CPU may take it over, so
             // it need not wait for this one to come back to it.
@@ -1107,7 +1128,9 @@ fn switchToNext() bool {
     if (next.rseq.area != 0) next.rseq_resume = true;
     next.cpu = c;
     c.thread = next;
-    c.slice_left = SLICE_TICKS;
+    c.slice_left = if (next.slice_rest != 0) next.slice_rest else SLICE_TICKS;
+    next.slice_rest = 0;
+    c.fresh = true;
     c.preempt_requested = false;
     switches += 1;
 
@@ -1174,8 +1197,13 @@ pub fn tick() void {
         if (c.thread != c.idle_thread) c.switch_for_tick = true;
         return;
     }
+    const fresh = c.fresh;
+    c.fresh = false;
     if (c.slice_left > 0) c.slice_left -= 1;
-    if (c.slice_left == 0) c.switch_for_tick = true;
+    // The slice is used up, or a thread woken on this CPU is to have it
+    // (`preemptForWoken`; the switch clears the request): unless the
+    // thread here has had no tick of its own yet, and then at the next.
+    if (c.slice_left == 0 or (c.preempt_requested and !fresh)) c.switch_for_tick = true;
 }
 
 /// The switch of threads an interrupt's handler asked for (the timer's

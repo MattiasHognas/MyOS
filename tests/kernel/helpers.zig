@@ -6076,6 +6076,119 @@ fn latencySleeper() void {
     signalDone(&lat_done, &done_queue);
 }
 
+var third_stop: Atomic(bool) = .init(false);
+var third_done: usize = 0;
+var third_go: [2]bool = .{ false, false };
+var third_queue: WaitQueue = .{};
+var third_ran_at: [2]u64 = .{ 0, 0 };
+var third_ran_ticks: u64 = 0;
+var third_next: Atomic(usize) = .init(0);
+
+fn thirdSpinner() void {
+    while (!third_stop.load(.acquire)) std.atomic.spinLoopHint();
+    signalDone(&third_done, &done_queue);
+}
+
+/// Waits to be told, says when it then ran, and ends.
+fn thirdWoken() void {
+    const me = third_next.fetchAdd(1, .monotonic);
+    {
+        const held = test_lock.acquire();
+        defer test_lock.release(held);
+        while (!third_go[me]) third_queue.wait(&test_lock);
+    }
+    if (me == 1) third_ran_ticks = percpu.current().ticks;
+    third_ran_at[me] = clock.nanos();
+    signalDone(&third_done, &done_queue);
+}
+
+fn thirdTell(i: usize) void {
+    const held = test_lock.acquire();
+    defer test_lock.release(held);
+    third_go[i] = true;
+    _ = third_queue.wakeAll();
+}
+
+/// A thread woken right after a third one took the CPU from a busy
+/// thread for a moment does not wait the busy thread's slice out. On CPU
+/// 1 (every thread here is kept to it; this one to CPU 0): a spinner, a
+/// first sleeper woken once the spinner has run one tick of its slice (it
+/// takes the CPU, and ends), then a second woken as soon as the spinner
+/// is back. The spinner must be back with what was left of its slice,
+/// not a new one, and the second must run when CPU 1 has taken two ticks
+/// at most (the spinner's first, which it is left, and the next): it
+/// used to wait the four or five of a new slice, the spinner having "not
+/// run a tick yet" when it was woken, with nobody to ask again after.
+/// Needs two CPUs (0 without them). Returns 0, or the first failing check.
+pub fn wokenAfterThird() u32 {
+    if (percpu.count() < 2 or thread.isParked(1) or thread.isParked(0)) return 0;
+    const mine = thread.affinityOf(thread.current());
+    thread.setAffinity(thread.current(), 1 << 0);
+    thread.moveIfNotAllowed();
+    defer thread.setAffinity(thread.current(), mine);
+    // (Slices are counted by ticks, and a thread alone on a CPU takes none.)
+    const no_tick = timer.no_tick_when_alone;
+    @atomicStore(bool, &timer.no_tick_when_alone, false, .monotonic);
+    defer @atomicStore(bool, &timer.no_tick_when_alone, no_tick, .monotonic);
+    third_stop.store(false, .release);
+    third_done = 0;
+    third_go = .{ false, false };
+    third_ran_at = .{ 0, 0 };
+    third_next.store(0, .monotonic);
+    const one = percpu.get(1);
+    var failed: u32 = 0;
+    const spinner = thread.create(thirdSpinner, null) catch return 1;
+    spinner.affinity = 1 << 1;
+    thread.start(spinner);
+    var started: usize = 1;
+    for (0..2) |_| {
+        const t = thread.create(thirdWoken, null) catch break;
+        t.affinity = 1 << 1;
+        thread.start(t);
+        started += 1;
+    }
+    if (started != 3) failed = 2;
+    // The two sleepers wait, and the spinner has run two ticks of a slice.
+    const until = clock.nanos() + 3 * std.time.ns_per_s;
+    while (failed == 0) {
+        const ready = third_next.load(.monotonic) == 2 and @atomicLoad(?*anyopaque, &one.thread, .monotonic) == @as(?*anyopaque, @ptrCast(spinner));
+        const left = @atomicLoad(u32, &one.slice_left, .monotonic);
+        if (ready and left == thread.SLICE_TICKS - 1) break;
+        if (clock.nanos() > until) failed = 3;
+        std.atomic.spinLoopHint();
+    }
+    if (failed == 0) {
+        thirdTell(0); // the third: takes the CPU from the spinner, and ends
+        while (third_ran_at[0] == 0 or @atomicLoad(?*anyopaque, &one.thread, .monotonic) != @as(?*anyopaque, @ptrCast(spinner))) {
+            if (clock.nanos() > until) {
+                failed = 4;
+                break;
+            }
+            std.atomic.spinLoopHint();
+        }
+    }
+    if (failed == 0) {
+        // Back to what was left (a tick may have passed: less, never a new slice).
+        if (@atomicLoad(u32, &one.slice_left, .monotonic) >= thread.SLICE_TICKS) failed = 5;
+        const told = @atomicLoad(u64, &one.ticks, .monotonic);
+        thirdTell(1);
+        while (third_ran_at[1] == 0) {
+            if (clock.nanos() > until) {
+                failed = 6;
+                break;
+            }
+            std.atomic.spinLoopHint();
+        }
+        // (Counted in the ticks CPU 1 took meanwhile: the spinner had two at most.)
+        if (failed == 0 and third_ran_ticks -| told > 2) failed = 7;
+    }
+    third_stop.store(true, .release);
+    thirdTell(0);
+    thirdTell(1);
+    waitForDone(&third_done, started, &done_queue);
+    return failed;
+}
+
 /// With a spinning thread on every CPU, a thread that sleeps 2 ticks over
 /// and over: returns the most ticks it took to be running again after its
 /// timer fired. Without preemption on wake-up that is up to a time slice.

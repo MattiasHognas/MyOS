@@ -2047,6 +2047,14 @@ fn spuriousKernelFault() TestError!void {
 
 /// A woken thread runs soon even when every CPU is busy: within a few
 /// ticks, not after a time slice (`thread.preemptForWoken`).
+/// A thread woken right after a third took the CPU from a busy one for
+/// a moment does not wait a slice (`helpers.wokenAfterThird`).
+fn wokenAfterThird() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("woken after a third thread", helpers.wokenAfterThird());
+}
+
 fn wakeLatency() TestError!void {
     const worst = helpers.wakeLatency() orelse return error.Failed;
     if (worst > 1) report("ticks from a wake-up to running", worst);
@@ -4134,6 +4142,7 @@ fn runCases() noreturn {
         .{ .name = "descriptors: standard streams, dup, pipes that wait, closed ends (ring 3)", .func = descriptorsAndPipes },
         .{ .name = "directories, /proc/self, /dev/null, a growing descriptor table, scheduling calls (ring 3)", .func = filesAndProc },
         .{ .name = "a woken thread preempts a busy CPU", .func = wakeLatency },
+        .{ .name = "a thread woken after a third took the CPU for a moment does not wait a slice", .func = wokenAfterThird },
         .{ .name = "a spurious kernel page fault (stale TLB entry) is retried", .func = spuriousKernelFault },
         .{ .name = "eventfd and epoll: counters, waiting on several descriptors (ring 3)", .func = eventLoop },
         .{ .name = "poll and epoll report hang-ups, edges, one-shot and nested instances as Linux (ring 3)", .func = readinessReports },
