@@ -76,6 +76,12 @@ pub const PerCpu = extern struct {
     /// The CPU has halted because no thread was ready, and no other CPU
     /// has sent it a wake-up since. Guarded by the scheduler lock.
     idle: bool = false,
+    /// The CPU is in `thread.idleOnce`, from giving up the scheduler lock
+    /// to poll and halt until it holds it again: an interrupt taken there
+    /// switches no threads (`thread.afterInterrupt`). Unlike `idle`, which
+    /// a waker clears, only this CPU sets and clears it, with interrupts
+    /// off.
+    in_idle: bool = false,
     /// A thread (a `*thread.Thread`) that only this CPU runs, to halt in
     /// when it is parked or the thread it ran last has exited. Null on the
     /// boot CPU until the other CPUs are started.
