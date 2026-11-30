@@ -194,6 +194,10 @@ pub fn main() noreturn {
     expect(lib.syscall6(Sys.fcntl, listener, 4, 0, 0, 0, 0) == 0, 24);
     var st: abi.Stat = undefined;
     expect(lib.syscall(Sys.fstat, listener, @intFromPtr(&st), 0) == 0 and st.mode & abi.S.IFMT == abi.S.IFSOCK, 25);
+    // `TCP_NODELAY`: off at first, set and read back; a connection accepted
+    // has its listener's (as on Linux).
+    expect(option(listener, abi.IPPROTO.TCP, abi.TCP.NODELAY) == 0, 26);
+    expect(setOption(listener, abi.IPPROTO.TCP, abi.TCP.NODELAY, 1) == 0 and option(listener, abi.IPPROTO.TCP, abi.TCP.NODELAY) == 1, 27);
 
     // --- A client in a child; the connection, accepted.
     const child = lib.syscall(Sys.fork, 0, 0, 0);
@@ -209,6 +213,11 @@ pub fn main() noreturn {
     var buf: [32]u8 = undefined;
     expect(readAll(conn, buf[0..12]) == 12 and std.mem.eql(u8, buf[0..12], "hello server"), 35);
     expect(send(conn, "hello client", 0) == 12, 36);
+    expect(option(conn, abi.IPPROTO.TCP, abi.TCP.NODELAY) == 1, 37);
+    expect(setOption(conn, abi.IPPROTO.TCP, abi.TCP.NODELAY, 0) == 0 and option(conn, abi.IPPROTO.TCP, abi.TCP.NODELAY) == 0, 38);
+    // `TCP_QUICKACK`: set on, read back on; off, then on again.
+    expect(setOption(conn, abi.IPPROTO.TCP, abi.TCP.QUICKACK, 0) == 0 and option(conn, abi.IPPROTO.TCP, abi.TCP.QUICKACK) == 0, 39);
+    expect(setOption(conn, abi.IPPROTO.TCP, abi.TCP.QUICKACK, 1) == 0 and option(conn, abi.IPPROTO.TCP, abi.TCP.QUICKACK) == 1, 47);
 
     // --- The megabyte, read as it comes and checked; then the end.
     var got: usize = 0;

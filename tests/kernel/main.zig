@@ -280,6 +280,13 @@ fn networkTcp() TestError!void {
     try check(helpers.networkTcpSettled()); // nothing left open
 }
 
+/// SYN cookies: a flood of SYNs is answered with cookies past the limit
+/// of half-open connections, nothing is kept for them, and a connection
+/// still opens through a cookie.
+fn tcpSynCookies() TestError!void {
+    try expectChecks("SYN cookies", helpers.tcpSynCookies());
+}
+
 /// Sockets from ring 3: TCP over the loopback address, between a program
 /// and its child; then the same program through the card, to the host's
 /// echo server (if the script started one).
@@ -379,6 +386,22 @@ fn networkGrant() TestError!void {
     try check(code == 0);
     try check(helpers.networkTcpSettled());
     try expectFootprint(memory); // the grants went with their processes
+}
+
+/// Messages in pieces (`sendmsg`, `recvmsg`), several in one call
+/// (`sendmmsg`, `recvmmsg`) and what there is to read (`FIONREAD`), on
+/// UDP, TCP and Unix-domain sockets; nothing left behind.
+fn socketMessages() TestError!void {
+    root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    defer root.kernel.net.stack.tcp_config = .{};
+    _ = helpers.runProgram("/test/messages"); // warm up: the heap may grow
+    try check(helpers.networkTcpSettled());
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/messages") orelse return error.Failed;
+    if (code != 0) report("/test/messages failed check", code);
+    try check(code == 0);
+    try check(helpers.networkTcpSettled());
+    try expectFootprint(memory);
 }
 
 /// UDP to a closed port: ICMP "port unreachable", limited in rate, and
@@ -2731,6 +2754,16 @@ noinline fn reportStackPeaks() usize {
         serial.puts("[FAIL] kernel stack usage below the warning level\n");
     } else serial.puts("[PASS] kernel stack usage below the warning level\n");
 
+    // The same for the stacks the interrupts' handlers run on.
+    if (root.kernel.thread.interruptStackPeak()) |irq_peak| {
+        var irq_line: [96]u8 = undefined;
+        serial.puts(std.fmt.bufPrint(&irq_line, "MYOS_IRQ_STACK_PEAK bytes={d} of={d} limit={d}\n", .{ irq_peak, helpers.STACK_SIZE, helpers.STACK_WARN_BYTES }) catch unreachable);
+        if (irq_peak > helpers.STACK_WARN_BYTES) {
+            too_deep += 1;
+            serial.puts("[FAIL] interrupt stack usage below the warning level\n");
+        } else serial.puts("[PASS] interrupt stack usage below the warning level\n");
+    }
+
     if (helpers.istPeak()) |ist_peak| {
         var ist_line: [96]u8 = undefined;
         serial.puts(std.fmt.bufPrint(&ist_line, "MYOS_IST_PEAK bytes={d} of={d}\n", .{ ist_peak, helpers.IST_STACK_SIZE }) catch unreachable);
@@ -2915,11 +2948,13 @@ fn runCases() noreturn {
         .{ .name = "DHCP: address, netmask, gateway and name server from QEMU's server (UDP, broadcast)", .func = networkDhcp },
         .{ .name = "DHCP: the lease renewed at T1, from anyone at T2, given up when it runs out, given back (short times)", .func = networkDhcpLease },
         .{ .name = "TCP with the host: 300 KiB out and back, a refusal, a connection from the host answered", .func = networkTcp },
+        .{ .name = "TCP SYN cookies: a flood past the half-open limit keeps nothing; a connection opens through a cookie", .func = tcpSynCookies },
         .{ .name = "UDP to a closed port: ICMP port unreachable (never to a broadcast, limited in rate), ECONNREFUSED on a connected socket", .func = networkUdpRefused },
         .{ .name = "sockets: listen, accept, connect, data, poll and epoll, refusals, over loopback and to the host (ring 3)", .func = socketsProgram },
         .{ .name = "UDP longer than a frame: whole over loopback, in fragments to the host and back, put together in any order, dropped on overlap", .func = networkUdpLarge },
         .{ .name = "the network as a grant: only what was allowed, for a process and its children; never widened (ring 3)", .func = networkGrant },
         .{ .name = "Unix-domain sockets: pairs, paths and abstract names, datagrams, credentials, epoll (ring 3)", .func = unixSockets },
+        .{ .name = "messages in pieces and several at once: sendmsg, recvmsg, sendmmsg, recvmmsg, FIONREAD (ring 3)", .func = socketMessages },
         .{ .name = "a web server in Go (net/http) answers the host through a forwarded port", .func = goHttpServer },
         .{ .name = "an ASP.NET Core API on Kestrel answers the host through a forwarded port", .func = aspNetServer },
         .{ .name = "flock waiters are woken by their own file's locks only", .func = flockWakesOwnWaiters },

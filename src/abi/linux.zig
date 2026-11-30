@@ -163,6 +163,10 @@ pub const Sys = struct {
     /// connected socket the address is not looked at.
     pub const sendto = 44;
     pub const recvfrom = 45;
+    pub const sendmsg = 46;
+    pub const recvmsg = 47;
+    pub const recvmmsg = 299;
+    pub const sendmmsg = 307;
     /// `shutdown(fd, how)`.
     pub const shutdown = 48;
     /// `socketpair(domain, type, protocol, fds)`: two connected sockets
@@ -1183,6 +1187,7 @@ pub const TCP = struct {
     pub const KEEPIDLE = 4;
     pub const KEEPINTVL = 5;
     pub const KEEPCNT = 6;
+    pub const QUICKACK = 12;
 };
 
 /// Flags of `send` and `recv`.
@@ -1190,6 +1195,30 @@ pub const MSG = struct {
     pub const PEEK = 2;
     pub const DONTWAIT = 0x40;
     pub const NOSIGNAL = 0x4000;
+    /// `recvmmsg`: wait for the first message only.
+    pub const WAITFORONE = 0x10000;
+};
+
+/// `struct msghdr`: what `sendmsg` and `recvmsg` take: an address, the
+/// pieces of memory the message is in or goes to, and control messages.
+pub const MsgHdr = extern struct {
+    name: u64 = 0,
+    name_len: u32 = 0,
+    _pad0: u32 = 0,
+    iov: u64 = 0,
+    iov_len: u64 = 0,
+    control: u64 = 0,
+    control_len: u64 = 0,
+    flags: i32 = 0,
+    _pad1: u32 = 0,
+};
+
+/// `struct mmsghdr`: one message of `sendmmsg` and `recvmmsg`, and how
+/// many bytes of it went or came.
+pub const MMsgHdr = extern struct {
+    hdr: MsgHdr = .{},
+    len: u32 = 0,
+    _pad: u32 = 0,
 };
 
 /// `shutdown`'s second argument.

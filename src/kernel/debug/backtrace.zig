@@ -51,6 +51,10 @@ pub fn symbolize(addr: u64) ?symbols.Symbol {
     return t.lookup(addr -% slide());
 }
 
+/// Frames nearer than this are on the same stack: more than any kernel
+/// stack is long, guard page and all.
+const SAME_STACK = 64 * 1024;
+
 /// Return true if the 16-byte frame record at `rbp` is mapped in the kernel half.
 fn frameReadable(rbp: u64) bool {
     if (vmm.kernel_root == 0) return false; // our page tables are not set up yet
@@ -62,7 +66,10 @@ fn frameReadable(rbp: u64) bool {
 /// Walk the frame chain starting at frame pointer `rbp` and store up to
 /// `out.len` return addresses in `out`, innermost first. Returns how many were
 /// stored. Stops at a null or invalid frame pointer, a null return address, or
-/// a chain that does not move up the stack.
+/// a chain that does not move up the stack it is on. It may go over to
+/// another stack once or more, wherever that is: an interrupt's handler
+/// runs on the CPU's interrupt stack, and its callers are on the stack
+/// of the thread it interrupted (`context.callOnStack`).
 pub fn capture(rbp_start: u64, out: []u64) usize {
     var rbp = rbp_start;
     var n: usize = 0;
@@ -72,7 +79,10 @@ pub fn capture(rbp_start: u64, out: []u64) usize {
         if (ret == 0) break;
         out[n] = ret;
         n += 1;
-        if (frame[0] <= rbp) break; // the stack grows down, so callers are above
+        // The stack grows down, so callers are above: a caller's frame a
+        // little below is a chain gone wrong (or round in a ring). One far
+        // below is on another stack.
+        if (frame[0] <= rbp and rbp - frame[0] < SAME_STACK) break;
         rbp = frame[0];
     }
     return n;

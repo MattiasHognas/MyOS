@@ -486,6 +486,19 @@ pub fn recv(u: *Unix, buf: []u8, nonblock: bool, peek: bool) Error!usize {
 
 const RECORD = 3;
 
+/// The bytes that can be read from `u` now without waiting (`FIONREAD`):
+/// all that is there of a stream, the next datagram's of a datagram
+/// socket.
+pub fn readableBytes(u: *Unix) usize {
+    const held = lock.acquire();
+    defer lock.release(held);
+    if (u.len == 0) return 0;
+    if (u.kind == .stream) return u.len;
+    var record: [RECORD]u8 = undefined;
+    u.get(u.head, &record);
+    return std.mem.readInt(u16, record[0..2], .little);
+}
+
 /// Send `data` as one datagram from `u`: to `target`, or to its peer.
 /// Waits for room in the receiver's queue unless `nonblock`.
 pub fn sendTo(u: *Unix, target: ?Target, data: []const u8, nonblock: bool) Error!usize {

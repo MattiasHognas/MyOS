@@ -72,3 +72,68 @@ test "limits" {
     }
     try std.testing.expectError(error.TooMany, split(&many));
 }
+
+fn expectParts(line: []const u8, want: []const struct { []const u8, ?w.Op }) !void {
+    var pos: usize = 0;
+    for (want) |p| {
+        const got = w.nextPart(line, &pos) orelse return error.TooFewParts;
+        try std.testing.expectEqualStrings(p[0], got.text);
+        try std.testing.expectEqual(p[1], got.sep);
+    }
+    try std.testing.expect(w.nextPart(line, &pos) == null);
+}
+
+test "a line's pipelines, one at a time, as they were typed" {
+    try expectParts("false; echo $?", &.{ .{ "false", .semicolon }, .{ " echo $?", null } });
+    try expectParts("a && b || c & d", &.{ .{ "a ", .and_and }, .{ " b ", .or_or }, .{ " c ", .background }, .{ " d", null } });
+    try expectParts("ls | wc -l", &.{.{ "ls | wc -l", null }}); // a pipe is inside a pipeline
+    try expectParts("a;b", &.{ .{ "a", .semicolon }, .{ "b", null } });
+    try expectParts("a;", &.{.{ "a", .semicolon }}); // nothing after the last separator
+    try expectParts("", &.{});
+    try expectParts("   ", &.{.{ "   ", null }});
+    try expectParts(";;", &.{ .{ "", .semicolon }, .{ "", .semicolon } });
+    // What hides a separator: quotes, a backslash, braces, a comment; and
+    // `2>&1` is not one.
+    try expectParts("echo 'a;b' \"c && d\" e\\;f; g", &.{ .{ "echo 'a;b' \"c && d\" e\\;f", .semicolon }, .{ " g", null } });
+    try expectParts("echo \"a\\\";b\"; c", &.{ .{ "echo \"a\\\";b\"", .semicolon }, .{ " c", null } });
+    try expectParts("echo ${A;B}; c", &.{ .{ "echo ${A;B}", .semicolon }, .{ " c", null } });
+    try expectParts("make 2>&1 | head; x", &.{ .{ "make 2>&1 | head", .semicolon }, .{ " x", null } });
+    try expectParts("a > f 2>&1 & b", &.{ .{ "a > f 2>&1 ", .background }, .{ " b", null } });
+    try expectParts("echo a # not; this", &.{.{ "echo a # not; this", null }});
+    try expectParts("echo a#b; c", &.{ .{ "echo a#b", .semicolon }, .{ " c", null } }); // no comment inside a word
+    // What is not closed runs to the end, for `split` to refuse.
+    try expectParts("echo 'open; b", &.{.{ "echo 'open; b", null }});
+    try expectParts("echo \"open; b", &.{.{ "echo \"open; b", null }});
+    try expectParts("echo ${open; b", &.{.{ "echo ${open; b", null }});
+    try expectParts("echo end\\", &.{.{ "echo end\\", null }});
+}
+
+test "each pipeline split on its own gives the tokens of the whole line" {
+    // The words of a line are the same whether it is split whole or
+    // pipeline by pipeline (with nothing that changes between them).
+    const lines = [_][]const u8{
+        "a b; c 'd;e' && f \"g || h\" | i > j 2>&1 & k",
+        "x\\;y; ${HOME};$?;'';  # tail; more",
+        "one||two&&three;four&five",
+    };
+    var whole_sp: w.Splitter = .{};
+    for (lines) |line| {
+        const whole = try whole_sp.split(line, .{ .status = 7, .lookup = lookup });
+        var at: usize = 0;
+        var pos: usize = 0;
+        while (w.nextPart(line, &pos)) |part| {
+            for (try split(part.text)) |t| {
+                switch (t) {
+                    .word => |word| try std.testing.expectEqualStrings(whole[at].word, word),
+                    .op => |op| try std.testing.expectEqual(whole[at].op, op),
+                }
+                at += 1;
+            }
+            if (part.sep) |sep| {
+                try std.testing.expectEqual(sep, whole[at].op);
+                at += 1;
+            }
+        }
+        try std.testing.expectEqual(whole.len, at);
+    }
+}
