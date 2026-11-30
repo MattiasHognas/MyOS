@@ -53,7 +53,9 @@ pub const Space = struct {
     /// Where the next search for a free block starts.
     cursor: u64,
 
-    fn alloc(gpa: std.mem.Allocator, layout: format.Layout, generation: u64) Error!Space {
+    /// `s` made, its memory allocated (in place: a `Space` copied in and out
+    /// of frames is large for a kernel stack).
+    fn alloc(s: *Space, gpa: std.mem.Allocator, layout: format.Layout, generation: u64) Error!void {
         const bytes: usize = @intCast(@as(u64, layout.bitmap_blocks) * BLOCK);
         const working = try gpa.alloc(u8, bytes);
         errdefer gpa.free(working);
@@ -69,7 +71,7 @@ pub const Space = struct {
         @memset(changed, 0);
         @memset(ix0, 0);
         @memset(ix1, 0);
-        return .{
+        s.* = .{
             .gpa = gpa,
             .layout = layout,
             .working = working,
@@ -95,24 +97,23 @@ pub const Space = struct {
 
     /// The map of a new volume: the fixed blocks used, nothing else. Both
     /// copies are written whole by the first commit (generation 1).
-    pub fn initEmpty(gpa: std.mem.Allocator, layout: format.Layout) Error!Space {
-        var s = try alloc(gpa, layout, 1);
+    pub fn initEmpty(s: *Space, gpa: std.mem.Allocator, layout: format.Layout) Error!void {
+        try s.alloc(gpa, layout, 1);
         @memset(s.working, 0);
         var b: u64 = 0;
         while (b < layout.dataStart()) : (b += 1) setBit(s.working, b);
         s.used = layout.dataStart();
         @memcpy(s.durable, s.working);
         s.free_now = layout.blocks - s.used;
-        return s;
     }
 
     /// The map of superblock `sb`, read from its copy and checked: each
     /// index block against the superblock, each bitmap block against its
     /// index block; the fixed blocks marked used, nothing past the end
     /// marked, and as many blocks marked as the superblock says.
-    pub fn load(gpa: std.mem.Allocator, sb: *const format.Superblock, io: Io, buf: *[BLOCK]u8) Error!Space {
+    pub fn load(s: *Space, gpa: std.mem.Allocator, sb: *const format.Superblock, io: Io, buf: *[BLOCK]u8) Error!void {
         const l = sb.layout;
-        var s = try alloc(gpa, l, sb.generation + 1);
+        try s.alloc(gpa, l, sb.generation + 1);
         errdefer s.deinit();
         const r = sb.slot;
         var i: u32 = 0;
@@ -145,7 +146,6 @@ pub const Space = struct {
         s.free_now = l.blocks - used;
         @memcpy(s.durable, s.working);
         s.region_gen[r] = sb.generation;
-        return s;
     }
 
     pub fn isUsed(s: *const Space, b: u64) bool {

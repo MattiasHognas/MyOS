@@ -205,11 +205,18 @@ pub const Tree = struct {
     }
 
     fn decodeNode(t: *Tree, n: *Node, block: u64, lo: Key, hi: ?Key, is_root: bool) Error!void {
-        const b = t.scratch;
-        const h = try format.NodeHeader.decode(b, block, n.level, t.generation);
+        const h = try format.NodeHeader.decode(t.scratch, block, n.level, t.generation);
         const count: usize = h.count;
+        // Each kind in a function of its own: a node is read deep below a
+        // system call, and the two together made one large frame.
+        if (n.level == 0) return t.decodeLeaf(n, count, lo, hi, is_root);
+        return t.decodeInternal(n, count, lo, hi, is_root);
+    }
+
+    noinline fn decodeLeaf(t: *Tree, n: *Node, count: usize, lo: Key, hi: ?Key, is_root: bool) Error!void {
+        const b = t.scratch;
         var prev: ?Key = null;
-        if (n.level == 0) {
+        {
             if (count == 0 and !is_root) return error.Corrupt;
             const headers_end = format.NODE_HEADER + count * format.ITEM_SIZE;
             var end: usize = BLOCK;
@@ -229,7 +236,13 @@ pub const Tree = struct {
                 n.items.appendAssumeCapacity(.{ .key = key, .value = v });
                 n.bytes += format.ITEM_SIZE + vsize;
             }
-        } else {
+        }
+    }
+
+    noinline fn decodeInternal(t: *Tree, n: *Node, count: usize, lo: Key, hi: ?Key, is_root: bool) Error!void {
+        const b = t.scratch;
+        var prev: ?Key = null;
+        {
             if (count == 0 or (is_root and count < 2)) return error.Corrupt;
             try n.children.ensureTotalCapacity(t.gpa, count);
             for (0..count) |i| {
@@ -288,17 +301,9 @@ pub const Tree = struct {
         // Each round walks down once; a round that finds nothing in its
         // leaf starts again at the leaf's upper bound, which is further
         // on, so there are at most as many rounds as leaves.
+        var hi: ?Key = null;
         while (true) {
-            var n = try t.rootNode();
-            var hi: ?Key = null;
-            while (n.level > 0) {
-                const i = childIndex(n, key);
-                const ch = n.children.items;
-                const clo = ch[i].key;
-                const chi = if (i + 1 < ch.len) ch[i + 1].key else hi;
-                n = try t.load(&ch[i], n.level - 1, clo, chi, false);
-                hi = chi;
-            }
+            const n = try t.leafFor(&key, &hi);
             const i = itemIndex(n, key);
             if (i < n.items.items.len) {
                 const it = n.items.items[i];
@@ -306,6 +311,22 @@ pub const Tree = struct {
             }
             key = hi orelse return null;
         }
+    }
+
+    /// The leaf whose range holds `key.*`, read as needed; its upper bound
+    /// into `hi` (null: none). By pointer and on its own: `findGE` is in
+    /// every lookup, deep below a system call.
+    noinline fn leafFor(t: *Tree, key: *const Key, hi: *?Key) Error!*Node {
+        var n = try t.rootNode();
+        hi.* = null;
+        while (n.level > 0) {
+            const i = childIndex(n, key.*);
+            const ch = n.children.items;
+            const chi = if (i + 1 < ch.len) ch[i + 1].key else hi.*;
+            n = try t.load(&ch[i], n.level - 1, ch[i].key, chi, false);
+            hi.* = chi;
+        }
+        return n;
     }
 
     /// The value of the item with key `key`, or null.
