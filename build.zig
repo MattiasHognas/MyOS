@@ -276,6 +276,40 @@ pub fn build(b: *std.Build) void {
     }));
     b.installArtifact(mkgpt);
 
+    // Make and check myfs volumes (`tools/mkfs-myfs`, `tools/fsck-myfs`),
+    // with the kernel's own myfs code (`src/kernel/fs/myfs/`).
+    const tool_block = b.createModule(.{
+        .root_source_file = b.path("src/kernel/block/core.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const tool_myfs = b.createModule(.{
+        .root_source_file = b.path("src/kernel/fs/myfs/core.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    tool_myfs.addImport("block", tool_block);
+    const image_file = b.createModule(.{
+        .root_source_file = b.path("tools/mkfs-myfs/file.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    image_file.addImport("block", tool_block);
+    inline for (.{ .{ "mkfs-myfs", "tools/mkfs-myfs/main.zig" }, .{ "fsck-myfs", "tools/fsck-myfs/main.zig" } }) |t| {
+        const exe = b.addExecutable(.{
+            .name = t[0],
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(t[1]),
+                .target = b.graph.host,
+                .optimize = .ReleaseSafe,
+            }),
+        });
+        exe.root_module.addImport("block", tool_block);
+        exe.root_module.addImport("myfs", tool_myfs);
+        exe.root_module.addImport("image_file", image_file);
+        b.installArtifact(exe);
+    }
+
     // The QEMU tests' NVMe disk (scripts/test-qemu.sh copies it for each
     // boot): 8 MiB, sparse, with two partitions whose first and last
     // blocks are marked, which tests/kernel/main.zig reads back through
@@ -387,6 +421,8 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "block", "src/kernel/block/core.zig" },
         .{ "nvme_cmd", "src/drivers/nvme_cmd.zig" },
         .{ "mkgpt", "tools/mkgpt/image.zig" },
+        .{ "myfs", "src/kernel/fs/myfs/core.zig" },
+        .{ "mkfs_myfs", "tools/mkfs-myfs/image.zig" },
     }) |m| {
         tests.root_module.addImport(m[0], b.createModule(.{
             .root_source_file = b.path(m[1]),
@@ -399,6 +435,11 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     imports.get("startup_stack").?.addImport("abi", imports.get("abi").?);
     // And `tools/mkgpt` the same block layer, so its devices are the tests'.
     imports.get("mkgpt").?.addImport("block", imports.get("block").?);
+    // myfs reads and writes through the same block layer, and `mkfs-myfs`
+    // makes its volumes with the same myfs.
+    imports.get("myfs").?.addImport("block", imports.get("block").?);
+    imports.get("mkfs_myfs").?.addImport("block", imports.get("block").?);
+    imports.get("mkfs_myfs").?.addImport("myfs", imports.get("myfs").?);
     return tests;
 }
 

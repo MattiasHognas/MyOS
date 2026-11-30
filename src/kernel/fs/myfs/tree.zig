@@ -1,0 +1,599 @@
+//! The tree of myfs: one B+tree of items sorted by key, copied on write.
+//!
+//! Nodes are read when a search reaches them, checked whole (checksum
+//! against the parent's pointer, header, level, every key ordered and
+//! within the range the parent gives it, values laid out as an encoder
+//! lays them), and kept decoded in memory. A node that is changed becomes
+//! dirty: its old block goes back to the store (which does not hand it out
+//! again before the next commit is on the medium) and the node gets a new
+//! block when it is written, at the commit. So the tree on the device is
+//! never changed in place; a commit writes the dirty nodes, children
+//! before parents, each parent holding its children's new blocks and
+//! checksums, and the root's pointer goes into the superblock.
+//!
+//! An internal node's entry `i` holds a key `k_i` and a child whose keys
+//! lie in `[k_i, k_{i+1})` (the last up to the node's own upper bound).
+//! A key inserted below `k_0` lowers `k_0` on the way down; removing an
+//! entry changes no other key.
+//!
+//! Depth is bounded (`format.MAX_LEVEL`), so every walk down is bounded,
+//! and the few recursive functions recurse at most that deep.
+
+const std = @import("std");
+const format = @import("format.zig");
+const Key = format.Key;
+const Ptr = format.Ptr;
+const BLOCK = format.BLOCK;
+
+pub const Error = error{
+    Corrupt,
+    Io,
+    NoSpace,
+    OutOfMemory,
+};
+
+/// Where nodes come from and go to: the volume.
+pub const Store = struct {
+    ctx: *anyopaque,
+    /// Read block `block` of the volume into `buf`.
+    read: *const fn (ctx: *anyopaque, block: u64, buf: *[BLOCK]u8) Error!void,
+    /// Write `buf` to block `block`.
+    write: *const fn (ctx: *anyopaque, block: u64, buf: *const [BLOCK]u8) Error!void,
+    /// A free block for a node.
+    alloc: *const fn (ctx: *anyopaque) Error!u64,
+    /// A node's old block is no longer in the tree being built.
+    free: *const fn (ctx: *anyopaque, block: u64) Error!void,
+    /// The range of blocks nodes may be in.
+    first: u64,
+    end: u64,
+};
+
+pub const Item = struct {
+    key: Key,
+    value: []u8,
+};
+
+pub const Child = struct {
+    key: Key,
+    /// Where the child is on the device; meaningless while `node` is dirty.
+    ptr: Ptr,
+    node: ?*Node = null,
+};
+
+pub const Node = struct {
+    level: u8,
+    /// Changed since it was read: its old block is freed, and it gets a
+    /// new one at the commit.
+    dirty: bool,
+    items: std.ArrayList(Item) = .empty,
+    children: std.ArrayList(Child) = .empty,
+    /// For a leaf: the bytes its items take in a block (headers and values).
+    bytes: usize = 0,
+    /// The block it was read from, while it is clean.
+    block: u64 = 0,
+
+    fn fits(n: *const Node) bool {
+        return if (n.level == 0) n.bytes <= format.NODE_ROOM else n.children.items.len <= format.MAX_CHILDREN;
+    }
+
+    fn underfull(n: *const Node) bool {
+        return if (n.level == 0) n.bytes < format.NODE_ROOM / 4 else n.children.items.len < format.MAX_CHILDREN / 4;
+    }
+
+    fn empty(n: *const Node) bool {
+        return if (n.level == 0) n.items.items.len == 0 else n.children.items.len == 0;
+    }
+};
+
+/// An item found: its key, and its value, which stays valid until the tree
+/// is next changed or trimmed.
+pub const Found = struct {
+    key: Key,
+    value: []const u8,
+};
+
+/// Nodes kept in memory before `trim` lets go of the clean ones.
+pub const KEEP_NODES = 256;
+
+pub const Tree = struct {
+    gpa: std.mem.Allocator,
+    store: Store,
+    root: Child,
+    root_level: u8,
+    /// The generation of the commit the tree on the device is from: no node
+    /// read can be newer.
+    generation: u64,
+    /// Nodes in memory, and how many of them are dirty (each needs a block
+    /// at the commit).
+    loaded: usize = 0,
+    dirty: usize = 0,
+    scratch: *[BLOCK]u8,
+
+    pub fn init(gpa: std.mem.Allocator, store: Store, root: Ptr, level: u8, generation: u64) Error!Tree {
+        const scratch = try gpa.create([BLOCK]u8);
+        return .{
+            .gpa = gpa,
+            .store = store,
+            .root = .{ .key = Key.min, .ptr = root },
+            .root_level = level,
+            .generation = generation,
+            .scratch = scratch,
+        };
+    }
+
+    /// An empty tree (a leaf with nothing in it), for a new volume.
+    pub fn initEmpty(gpa: std.mem.Allocator, store: Store) Error!Tree {
+        var t = try init(gpa, store, .{ .block = 0, .csum = 0 }, 0, 0);
+        errdefer t.deinit();
+        const n = try t.newNode(0);
+        t.root.node = n;
+        return t;
+    }
+
+    pub fn deinit(t: *Tree) void {
+        if (t.root.node) |n| t.freeSubtree(n);
+        t.root.node = null;
+        t.gpa.destroy(t.scratch);
+    }
+
+    fn newNode(t: *Tree, level: u8) Error!*Node {
+        const n = try t.gpa.create(Node);
+        n.* = .{ .level = level, .dirty = true };
+        t.loaded += 1;
+        t.dirty += 1;
+        return n;
+    }
+
+    /// Free a node and what it holds in memory (not on the device).
+    fn freeNode(t: *Tree, n: *Node) void {
+        for (n.items.items) |it| t.gpa.free(it.value);
+        n.items.deinit(t.gpa);
+        n.children.deinit(t.gpa);
+        if (n.dirty) t.dirty -= 1;
+        t.loaded -= 1;
+        t.gpa.destroy(n);
+    }
+
+    fn freeSubtree(t: *Tree, n: *Node) void {
+        for (n.children.items) |c| if (c.node) |cn| t.freeSubtree(cn);
+        t.freeNode(n);
+    }
+
+    /// Let go of every clean node in memory, if more than `KEEP_NODES`
+    /// are. A clean node has only clean nodes below it (a change dirties
+    /// the whole path to the root), so whole subtrees go.
+    pub fn trim(t: *Tree) void {
+        if (t.loaded <= KEEP_NODES) return;
+        const root = t.root.node orelse return;
+        if (!root.dirty) {
+            t.freeSubtree(root);
+            t.root.node = null;
+            return;
+        }
+        t.trimBelow(root);
+    }
+
+    fn trimBelow(t: *Tree, n: *Node) void {
+        for (n.children.items) |*c| {
+            const cn = c.node orelse continue;
+            if (cn.dirty) t.trimBelow(cn) else {
+                t.freeSubtree(cn);
+                c.node = null;
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Reading nodes
+
+    /// The node `c` points to, read and checked if it is not in memory:
+    /// it must have level `level` and keys in `[lo, hi)` (`hi` null: no
+    /// bound above).
+    fn load(t: *Tree, c: *Child, level: u8, lo: Key, hi: ?Key, is_root: bool) Error!*Node {
+        if (c.node) |n| return n;
+        const ptr = c.ptr;
+        if (ptr.block < t.store.first or ptr.block >= t.store.end) return error.Corrupt;
+        try t.store.read(t.store.ctx, ptr.block, t.scratch);
+        if (format.crc(t.scratch) != ptr.csum) return error.Corrupt;
+        const n = try t.gpa.create(Node);
+        n.* = .{ .level = level, .dirty = false, .block = ptr.block };
+        t.loaded += 1;
+        errdefer t.freeNode(n);
+        try t.decodeNode(n, ptr.block, lo, hi, is_root);
+        c.node = n;
+        return n;
+    }
+
+    fn decodeNode(t: *Tree, n: *Node, block: u64, lo: Key, hi: ?Key, is_root: bool) Error!void {
+        const b = t.scratch;
+        const h = try format.NodeHeader.decode(b, block, n.level, t.generation);
+        const count: usize = h.count;
+        var prev: ?Key = null;
+        if (n.level == 0) {
+            if (count == 0 and !is_root) return error.Corrupt;
+            const headers_end = format.NODE_HEADER + count * format.ITEM_SIZE;
+            var end: usize = BLOCK;
+            try n.items.ensureTotalCapacity(t.gpa, count);
+            for (0..count) |i| {
+                const at = format.NODE_HEADER + i * format.ITEM_SIZE;
+                const key = Key.decode(b[at..][0..Key.SIZE]);
+                const voff: usize = format.get(u16, b, at + Key.SIZE);
+                const vsize: usize = format.get(u16, b, at + Key.SIZE + 2);
+                // Values are packed from the end of the block down, in the
+                // order of the items, with nothing between them.
+                if (voff + vsize != end or voff < headers_end) return error.Corrupt;
+                end = voff;
+                try checkKey(key, prev, lo, hi);
+                prev = key;
+                const v = try t.gpa.dupe(u8, b[voff..][0..vsize]);
+                n.items.appendAssumeCapacity(.{ .key = key, .value = v });
+                n.bytes += format.ITEM_SIZE + vsize;
+            }
+        } else {
+            if (count == 0 or (is_root and count < 2)) return error.Corrupt;
+            try n.children.ensureTotalCapacity(t.gpa, count);
+            for (0..count) |i| {
+                const at = format.NODE_HEADER + i * format.CHILD_SIZE;
+                const key = Key.decode(b[at..][0..Key.SIZE]);
+                try checkKey(key, prev, lo, hi);
+                prev = key;
+                const blk = format.get(u64, b, at + Key.SIZE);
+                if (blk < t.store.first or blk >= t.store.end) return error.Corrupt;
+                n.children.appendAssumeCapacity(.{
+                    .key = key,
+                    .ptr = .{ .block = blk, .csum = format.get(u32, b, at + Key.SIZE + 8) },
+                });
+            }
+        }
+    }
+
+    fn checkKey(key: Key, prev: ?Key, lo: Key, hi: ?Key) Error!void {
+        if (key.lt(lo)) return error.Corrupt;
+        if (hi) |h| if (!key.lt(h)) return error.Corrupt;
+        if (prev) |p| if (!p.lt(key)) return error.Corrupt;
+    }
+
+    fn rootNode(t: *Tree) Error!*Node {
+        return t.load(&t.root, t.root_level, Key.min, null, true);
+    }
+
+    /// The index of the child of `n` whose range holds `key`.
+    fn childIndex(n: *const Node, key: Key) usize {
+        const ch = n.children.items;
+        var lo: usize = 0;
+        var hi: usize = ch.len;
+        // The last entry whose key is at most `key` (or the first).
+        while (hi - lo > 1) {
+            const mid = lo + (hi - lo) / 2;
+            if (key.lt(ch[mid].key)) hi = mid else lo = mid;
+        }
+        return lo;
+    }
+
+    /// The index of the first item of leaf `n` not below `key`.
+    fn itemIndex(n: *const Node, key: Key) usize {
+        const it = n.items.items;
+        var lo: usize = 0;
+        var hi: usize = it.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (it[mid].key.lt(key)) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+
+    /// The first item whose key is `key` or after it, or null.
+    pub fn findGE(t: *Tree, key_in: Key) Error!?Found {
+        var key = key_in;
+        // Each round walks down once; a round that finds nothing in its
+        // leaf starts again at the leaf's upper bound, which is further
+        // on, so there are at most as many rounds as leaves.
+        while (true) {
+            var n = try t.rootNode();
+            var hi: ?Key = null;
+            while (n.level > 0) {
+                const i = childIndex(n, key);
+                const ch = n.children.items;
+                const clo = ch[i].key;
+                const chi = if (i + 1 < ch.len) ch[i + 1].key else hi;
+                n = try t.load(&ch[i], n.level - 1, clo, chi, false);
+                hi = chi;
+            }
+            const i = itemIndex(n, key);
+            if (i < n.items.items.len) {
+                const it = n.items.items[i];
+                return .{ .key = it.key, .value = it.value };
+            }
+            key = hi orelse return null;
+        }
+    }
+
+    /// The value of the item with key `key`, or null.
+    pub fn get(t: *Tree, key: Key) Error!?[]const u8 {
+        const f = (try t.findGE(key)) orelse return null;
+        return if (f.key.eql(key)) f.value else null;
+    }
+
+    // -----------------------------------------------------------------
+    // Changing the tree
+
+    fn makeDirty(t: *Tree, n: *Node) Error!void {
+        if (n.dirty) return;
+        try t.store.free(t.store.ctx, n.block);
+        n.dirty = true;
+        t.dirty += 1;
+    }
+
+    const Step = struct { node: *Node, index: usize, hi: ?Key };
+
+    /// Walk down to the leaf for `key`, making every node on the way
+    /// dirty. `path[l]` is the node at level `l`, the index of the child
+    /// taken (for the leaf: unused) and the node's upper bound. Returns
+    /// the root's level.
+    fn walkDirty(t: *Tree, key: Key, path: *[format.MAX_LEVEL + 1]Step) Error!u8 {
+        var n = try t.rootNode();
+        try t.makeDirty(n);
+        const top = n.level;
+        var hi: ?Key = null;
+        while (n.level > 0) {
+            const i = childIndex(n, key);
+            path[n.level] = .{ .node = n, .index = i, .hi = hi };
+            const ch = n.children.items;
+            const chi = if (i + 1 < ch.len) ch[i + 1].key else hi;
+            const c = try t.load(&ch[i], n.level - 1, ch[i].key, chi, false);
+            try t.makeDirty(c);
+            // A key below every key of the node: the first entry's key
+            // comes down to it, so that no child holds a key below its
+            // entry's.
+            if (key.lt(ch[i].key)) ch[i].key = key;
+            n = c;
+            hi = chi;
+        }
+        path[0] = .{ .node = n, .index = 0, .hi = hi };
+        return top;
+    }
+
+    /// Insert `value` at `key`, or replace the value there.
+    pub fn put(t: *Tree, key: Key, value: []const u8) Error!void {
+        std.debug.assert(format.ITEM_SIZE + value.len <= format.NODE_ROOM / 4);
+        const v = try t.gpa.dupe(u8, value);
+        errdefer t.gpa.free(v);
+        var path: [format.MAX_LEVEL + 1]Step = undefined;
+        const top = try t.walkDirty(key, &path);
+        const leaf = path[0].node;
+        const i = itemIndex(leaf, key);
+        if (i < leaf.items.items.len and leaf.items.items[i].key.eql(key)) {
+            const old = leaf.items.items[i].value;
+            leaf.bytes = leaf.bytes - old.len + v.len;
+            leaf.items.items[i].value = v;
+            t.gpa.free(old);
+        } else {
+            try leaf.items.insert(t.gpa, i, .{ .key = key, .value = v });
+            leaf.bytes += format.ITEM_SIZE + v.len;
+        }
+        try t.splitUp(&path, top);
+    }
+
+    /// Split every node on the path that no longer fits, from the leaf up;
+    /// a root that splits gets a new root above it.
+    fn splitUp(t: *Tree, path: *[format.MAX_LEVEL + 1]Step, top: u8) Error!void {
+        var l: u8 = 0;
+        while (true) : (l += 1) {
+            const n = path[l].node;
+            if (n.fits()) return;
+            const right = try t.splitNode(n);
+            const right_key = if (right.level == 0) right.items.items[0].key else right.children.items[0].key;
+            if (l == top) {
+                if (top == format.MAX_LEVEL) return error.NoSpace;
+                const root = try t.newNode(top + 1);
+                try root.children.append(t.gpa, .{ .key = Key.min, .ptr = undefined, .node = n });
+                try root.children.append(t.gpa, .{ .key = right_key, .ptr = undefined, .node = right });
+                t.root = .{ .key = Key.min, .ptr = undefined, .node = root };
+                t.root_level = top + 1;
+                return;
+            }
+            const p = path[l + 1];
+            try p.node.children.insert(t.gpa, p.index + 1, .{ .key = right_key, .ptr = undefined, .node = right });
+        }
+    }
+
+    /// Move the upper half of `n` into a new node, returned.
+    fn splitNode(t: *Tree, n: *Node) Error!*Node {
+        const right = try t.newNode(n.level);
+        errdefer t.freeNode(right);
+        if (n.level == 0) {
+            // Split by bytes: each half then fits, since no item is more
+            // than a quarter of a node.
+            // A node that does not fit holds at least two items.
+            const items = n.items.items;
+            var acc: usize = format.ITEM_SIZE + items[0].value.len;
+            var at: usize = 1;
+            while (at + 1 < items.len) : (at += 1) {
+                const s = format.ITEM_SIZE + items[at].value.len;
+                if (acc + s > n.bytes / 2) break;
+                acc += s;
+            }
+            try right.items.appendSlice(t.gpa, items[at..]);
+            n.items.shrinkRetainingCapacity(at);
+            right.bytes = n.bytes - acc;
+            n.bytes = acc;
+        } else {
+            const at = n.children.items.len / 2;
+            try right.children.appendSlice(t.gpa, n.children.items[at..]);
+            n.children.shrinkRetainingCapacity(at);
+        }
+        return right;
+    }
+
+    /// Remove the item at `key`. False if there is none (nothing changes).
+    pub fn delete(t: *Tree, key: Key) Error!bool {
+        if ((try t.get(key)) == null) return false;
+        var path: [format.MAX_LEVEL + 1]Step = undefined;
+        const top = try t.walkDirty(key, &path);
+        const leaf = path[0].node;
+        const i = itemIndex(leaf, key);
+        std.debug.assert(i < leaf.items.items.len and leaf.items.items[i].key.eql(key));
+        const it = leaf.items.orderedRemove(i);
+        leaf.bytes -= format.ITEM_SIZE + it.value.len;
+        t.gpa.free(it.value);
+        try t.mergeUp(&path, top);
+        return true;
+    }
+
+    /// From the leaf up: a node left empty goes from its parent; one left
+    /// small is merged with a neighbour when both fit in one node. Then a
+    /// root with a single child gives way to it.
+    fn mergeUp(t: *Tree, path: *[format.MAX_LEVEL + 1]Step, top: u8) Error!void {
+        var l: u8 = 0;
+        while (l < top) : (l += 1) {
+            const n = path[l].node;
+            const p = path[l + 1];
+            const siblings = &p.node.children;
+            if (n.empty()) {
+                _ = siblings.orderedRemove(p.index);
+                t.freeNode(n);
+                continue;
+            }
+            if (!n.underfull()) break;
+            // Merge with the right neighbour, else the left one.
+            const left_i, const right_i = if (p.index + 1 < siblings.items.len)
+                .{ p.index, p.index + 1 }
+            else if (p.index > 0)
+                .{ p.index - 1, p.index }
+            else
+                break;
+            const left = try t.loadSibling(p.node, left_i, p.hi);
+            const right = try t.loadSibling(p.node, right_i, p.hi);
+            const fits = if (n.level == 0)
+                left.bytes + right.bytes <= format.NODE_ROOM
+            else
+                left.children.items.len + right.children.items.len <= format.MAX_CHILDREN;
+            if (!fits) break;
+            try t.makeDirty(left);
+            try t.makeDirty(right);
+            if (n.level == 0) {
+                try left.items.appendSlice(t.gpa, right.items.items);
+                left.bytes += right.bytes;
+                right.items.clearRetainingCapacity();
+            } else {
+                try left.children.appendSlice(t.gpa, right.children.items);
+                right.children.clearRetainingCapacity();
+            }
+            _ = siblings.orderedRemove(right_i);
+            t.freeNode(right);
+        }
+        // A root with one child: the child is the root.
+        while (t.root_level > 0) {
+            const root = t.root.node.?;
+            if (root.children.items.len != 1) break;
+            const c = root.children.items[0];
+            const child = c.node orelse try t.loadSibling(root, 0, null);
+            root.children.items[0].node = null;
+            t.freeNode(root);
+            t.root = .{ .key = Key.min, .ptr = c.ptr, .node = child };
+            t.root_level -= 1;
+        }
+    }
+
+    /// Child `i` of `p`, read if it is not in memory, with the range `p`
+    /// gives it; `p_hi` is `p`'s own upper bound.
+    fn loadSibling(t: *Tree, p: *Node, i: usize, p_hi: ?Key) Error!*Node {
+        const ch = p.children.items;
+        if (ch[i].node) |n| return n;
+        const hi: ?Key = if (i + 1 < ch.len) ch[i + 1].key else p_hi;
+        return t.load(&ch[i], p.level - 1, ch[i].key, hi, false);
+    }
+
+    // -----------------------------------------------------------------
+    // Writing
+
+    /// Write every dirty node, children first, to blocks from the store,
+    /// stamped with `generation`; the root's new pointer is `t.root.ptr`.
+    pub fn writeDirty(t: *Tree, generation: u64) Error!void {
+        const root = t.root.node orelse return;
+        if (!root.dirty) return;
+        t.root.ptr = try t.writeNode(root, generation);
+    }
+
+    fn writeNode(t: *Tree, n: *Node, generation: u64) Error!Ptr {
+        for (n.children.items) |*c| {
+            const cn = c.node orelse continue;
+            if (cn.dirty) c.ptr = try t.writeNode(cn, generation);
+        }
+        const block = try t.store.alloc(t.store.ctx);
+        const b = t.scratch;
+        @memset(b, 0);
+        if (n.level == 0) {
+            var end: usize = BLOCK;
+            for (n.items.items, 0..) |it, i| {
+                const at = format.NODE_HEADER + i * format.ITEM_SIZE;
+                var kb: [Key.SIZE]u8 = undefined;
+                it.key.encode(&kb);
+                @memcpy(b[at..][0..Key.SIZE], &kb);
+                end -= it.value.len;
+                format.put(u16, b, at + Key.SIZE, @intCast(end));
+                format.put(u16, b, at + Key.SIZE + 2, @intCast(it.value.len));
+                @memcpy(b[end..][0..it.value.len], it.value);
+            }
+            format.NodeHeader.encode(.{ .level = 0, .count = @intCast(n.items.items.len), .generation = generation, .block = block }, b);
+        } else {
+            for (n.children.items, 0..) |c, i| {
+                const at = format.NODE_HEADER + i * format.CHILD_SIZE;
+                var kb: [Key.SIZE]u8 = undefined;
+                c.key.encode(&kb);
+                @memcpy(b[at..][0..Key.SIZE], &kb);
+                format.put(u64, b, at + Key.SIZE, c.ptr.block);
+                format.put(u32, b, at + Key.SIZE + 8, c.ptr.csum);
+            }
+            format.NodeHeader.encode(.{ .level = n.level, .count = @intCast(n.children.items.len), .generation = generation, .block = block }, b);
+        }
+        const csum = format.crc(b);
+        try t.store.write(t.store.ctx, block, b);
+        n.dirty = false;
+        n.block = block;
+        t.dirty -= 1;
+        return .{ .block = block, .csum = csum };
+    }
+
+    /// After a commit: the tree on the device is the one just written.
+    /// Everything in memory goes; it is read again as it is needed.
+    pub fn committed(t: *Tree, generation: u64) void {
+        std.debug.assert(t.dirty == 0);
+        if (t.root.node) |n| t.freeSubtree(n);
+        t.root.node = null;
+        t.generation = generation;
+    }
+
+    /// Blocks that removing or shrinking items with keys in `[lo, hi]` can
+    /// need at the commit, at most: every clean node whose range meets
+    /// those keys may be copied, and at each level a neighbour on either
+    /// side may be merged into. Removing splits nothing. Reads the nodes
+    /// it counts.
+    pub fn removalCost(t: *Tree, lo: Key, hi: Key) Error!usize {
+        const root = try t.rootNode();
+        const height: usize = @as(usize, t.root_level) + 1;
+        return try t.countRange(root, null, lo, hi) + 2 * height;
+    }
+
+    fn countRange(t: *Tree, n: *Node, n_hi: ?Key, lo: Key, hi: Key) Error!usize {
+        var count: usize = @intFromBool(!n.dirty);
+        if (n.level == 0) return count;
+        for (n.children.items, 0..) |*c, i| {
+            const c_hi: ?Key = if (i + 1 < n.children.items.len) n.children.items[i + 1].key else n_hi;
+            // The child holds keys in [c.key, c_hi): does that meet [lo, hi]?
+            if (hi.lt(c.key)) break;
+            if (c_hi) |h| if (!lo.lt(h)) continue;
+            const child = try t.load(c, n.level - 1, c.key, c_hi, false);
+            count += try t.countRange(child, c_hi, lo, hi);
+        }
+        return count;
+    }
+
+    /// Dirty nodes, at most, that changing `items` items more can add
+    /// before the next commit: each change dirties a path from the root,
+    /// may split a node at each level, and may add a root.
+    pub fn worstCase(t: *const Tree, items: usize) usize {
+        const height: usize = @as(usize, t.root_level) + 1;
+        return items * (2 * height + 2);
+    }
+};

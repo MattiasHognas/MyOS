@@ -1,0 +1,454 @@
+# myfs: MyOS's own filesystem
+
+The format of the disk MyOS keeps its files on, and what its code
+promises. Decided in [design-beyond-linux.md](design-beyond-linux.md#4-storage)
+(decision 3): a copy-on-write format of MyOS's own, with its tools, that
+MyOS is not stuck with. Its name is **myfs**.
+
+**Status: the format, its code and its tools, tested on the host.** The
+code is `src/kernel/fs/myfs/`, with no dependencies but `std` and the block
+layer's `Device`; the tools are `tools/mkfs-myfs` and `tools/fsck-myfs`.
+Nothing in the kernel uses it yet: mounting it through the VFS, the page
+cache and the promises of 11.4 are later work ([roadmap 11](todo.md#11-persistent-storage)).
+The code is the format: `format.zig` holds every layout, and where this
+page and that file differ, the file is right and this page is to be fixed.
+
+## In one page
+
+- Blocks of **4096 bytes**. Everything is **little-endian**. Every block is
+  checked with **CRC-32C**, and the checksum of every block but a
+  superblock is kept **in what points to it**, not in the block itself.
+- **Two superblocks**, in blocks 0 and 1. The commit of generation `g`
+  writes superblock `g % 2`, so they take turns; the valid one with the
+  higher generation is the volume.
+- **One B+tree** holds everything else: inodes, directory entries and
+  extents, sorted by key. It is **copied on write**: no block the newest
+  commit uses is ever written, so a commit is a new tree whose root the new
+  superblock names.
+- **File data is copied on write too**: a block written goes to a new
+  place, and its checksum into the extent that points to it.
+- **Free space** is a bitmap, kept in two copies that take turns with the
+  superblocks. A block freed by a commit is not handed out again until that
+  commit is on the medium.
+- **A commit** writes the new tree and the free-space map, flushes,
+  writes the superblock, and flushes. **Recovery** is reading the two
+  superblocks and taking the newer valid one: there is no log to replay and
+  no repair.
+- **`fsync` is a commit** of everything changed. Every operation is part
+  of a commit, and commits are made in order, so a `rename` is always on
+  the medium after the writes made before it.
+- **A version and three kinds of feature flags** from the first image, and
+  every file has a **mode, an owner and a group**, with **nanosecond
+  times**.
+
+## What was learned from whom
+
+Read for this design (the sources are at the end):
+
+- **ZFS** keeps the checksum of a block in the block pointer of its parent
+  (`blkptr_t`), with the transaction group the block was born in, so the
+  tree is a Merkle tree: a block cannot be torn, stale or misdirected
+  without its parent noticing. myfs does the same for tree nodes, the
+  free-space map and data. ZFS also does not hand out a freed block until
+  two transaction groups later (its deferred frees); myfs waits until the
+  commit that freed it is on the medium. Its uberblocks sit in a ring in
+  each label and the newest valid one wins, which is myfs's recovery with a
+  ring of two.
+- **btrfs** keeps the checksum in the node's own header and the child's
+  generation in the parent's pointer; its default is CRC-32C. myfs keeps
+  the checksum in the parent (as ZFS) and puts the generation, and the
+  node's own block number, in the node's header, where the parent's
+  checksum covers them. btrfs writes the tree blocks, flushes, then writes
+  the superblocks, and unpins freed extents only after that: myfs's commit
+  in the same order. btrfs's single key space (an object, a type, an
+  offset) for inodes, directory entries and extents in one tree is what
+  myfs's tree is; btrfs's inline extents and its log tree for `fsync` are
+  what myfs leaves for later (below). btrfs stores names with the same
+  hash in one item; myfs gives each its own position instead (as
+  bcachefs).
+- **bcachefs** keys directory entries by a hash of the name, with linear
+  probing for collisions, and uses the hash as the `readdir` cookie; its
+  default string hash is SipHash. myfs does the same, with SipHash-2-4 keyed
+  per volume. bcachefs also explains why a data checksum is kept with the
+  pointer and not with the data: a checksum stored with the data cannot
+  tell stale data.
+- **littlefs** commits by writing a new copy and switching between two
+  blocks by a revision count, which is how myfs's superblocks and free-space
+  maps take turns. littlefs's directories are linked lists of metadata
+  pairs (a lookup walks the list), which is why myfs takes its commit and not its
+  directories.
+- **APFS** checksums every object (Fletcher-64 in the object header) and
+  finds the newest checkpoint at mount by the largest transaction id with
+  a valid checksum; like ext4 and btrfs it has three kinds of feature flags.
+- **ext4**'s three kinds of features: an unknown *compatible* one can be
+  ignored, an unknown *read-only compatible* one allows reading only, an
+  unknown *incompatible* one forbids mounting. myfs's are the same. ext4's
+  `EXT4_LINK_MAX` (65000) is myfs's limit on hard links.
+
+## The volume
+
+| Blocks | What |
+| --- | --- |
+| 0 | Superblock 0 |
+| 1 | Superblock 1 |
+| 2 .. | Free-space map 0: its index blocks, then its bitmap blocks |
+| after it | Free-space map 1, the same size |
+| the rest | Tree nodes and file data, handed out by the map |
+
+A device's blocks must divide 4096 (512 to 4096 bytes): the volume is
+read and written in whole 4096-byte blocks. A volume is at least 16 blocks
+and at most about 8 TiB in version 1 (below).
+
+### The superblock
+
+4096 bytes, its CRC-32C over the first 4092 in the last 4.
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 8 | Magic: `MyOS-fs` and a NUL |
+| 8 | 4 | Version: 1 |
+| 12 | 4 | Block size: 4096 |
+| 16 | 8 | Compatible features |
+| 24 | 8 | Read-only compatible features |
+| 32 | 8 | Incompatible features |
+| 40 | 8 | Blocks in the volume |
+| 48 | 8 | Generation of the commit that wrote it (never 0) |
+| 56 | 4 | Its slot: 0 or 1, the block it is in, and `generation % 2` |
+| 60 | 1 | The root node's level (at most 7), then 3 bytes of zero |
+| 64 | 8 | The root node's block |
+| 72 | 4 | The root node's CRC-32C |
+| 76 | 4 | Bitmap blocks in each free-space map |
+| 80 | 4 | Index blocks in each map, then 4 bytes of zero |
+| 88 | 8 | The next inode number to give out |
+| 96 | 8 | Inodes in the tree |
+| 104 | 8 | Blocks marked used in the map |
+| 112 | 16 | The volume's UUID |
+| 128 | 16 | The key of the hash of names |
+| 144 | 112 | Zero |
+| 256 | 4 each | The CRC-32C of each of this slot's index blocks (at most 64 in version 1; room for 959), then zero |
+| 4092 | 4 | CRC-32C of bytes 0 to 4091 |
+
+A superblock is valid only if every field is: the magic and checksum, the
+version and block size known, no unknown incompatible feature, the volume
+on the device, the layout fields what the size gives, the slot and the
+generation's parity the block it was read from (a superblock written to
+the wrong place is refused), the root inside the handed-out blocks, the
+counts possible, and every byte not used zero, so that a later version can
+use them.
+
+### The free-space map
+
+A bitmap block is 4096 bytes of bits: bit `i % 8` of byte `i / 8` of
+bitmap block `n` is block `n * 32768 + i`, set when the block is used. The
+superblocks and both maps are marked used; nothing past the last block is
+marked. An index block has a header (`INDX`, its map, its number, a zero
+word, the generation that wrote it) and the CRC-32C of up to 1018 bitmap
+blocks; the superblock holds the CRC-32C of each index block. So the map is
+checked from the superblock down like the tree, and 64 index blocks cover
+64 × 1018 × 32768 blocks (about 8 TiB).
+
+Map `r` belongs to superblock `r`. The commit of generation `g` brings map
+`g % 2` up to date before it writes superblock `g % 2`: only the bitmap
+blocks changed since that map was last written (two commits before, as a
+rule), and the index blocks over them. A map whose state is not known (the
+other one, after a volume is opened or made) is written whole once. While
+superblock `g - 1` is the newest, map `(g - 1) % 2` is never written, so the
+newest commit's map is always whole.
+
+### The tree
+
+One B+tree of items, each with a key and a value. A key is the inode
+number (8 bytes), the kind (1 byte) and an offset (8 bytes), compared in
+that order, so all of one inode's items are together: its inode, then its
+directory entries, then its extents.
+
+| Kind | Number | Offset | Value |
+| --- | --- | --- | --- |
+| Inode | 1 | 0 | The inode (104 bytes) |
+| Directory entry | 2 | The name's position (below) | The inode named, its type, the name |
+| Extent | 3 | The file block it starts at | Where it is, its length, a checksum per block |
+
+A node is one block:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 4 | Magic: `MYND` |
+| 4 | 1 | Level: 0 for a leaf |
+| 5 | 1 | Zero |
+| 6 | 2 | Number of items or children |
+| 8 | 8 | Generation of the commit that wrote it |
+| 16 | 8 | Its own block number |
+| 24 | 8 | Zero |
+| 32 | | A leaf: item headers (key, the value's offset in the block and its size: 21 bytes each), values packed from the end of the block down, in the items' order, nothing between them. An internal node: entries (key, child block, child's CRC-32C: 29 bytes each, at most 140) |
+
+An internal node's entry `i` holds a key `k_i` and its child, all of
+whose keys lie in `[k_i, k_{i+1})` (the last up to the node's own upper
+bound); keys are strictly increasing in every node. A node read must have
+the checksum its parent holds for it, the level its parent says, its own
+block number, a generation no later than the superblock's, keys in order
+and inside the range its parent gives it, and its values laid out exactly
+as above. Every node but the root holds at least one item or child, and an
+internal root at least two. A tree is at most eight levels deep (a root of
+level 7), which bounds every walk down it; the code's few recursive
+functions recurse only that deep.
+
+The tree is changed in memory: a node changed becomes dirty, its old block
+is freed (for the next commit), and it gets a new block when the commit
+writes it. A leaf over 4064 bytes of items, or an internal node over 140
+children, splits in two; a node left under a quarter full is merged with a
+neighbour when both fit in one; a root with one child gives way to it.
+No item is more than a quarter of a node, so a split always gives two
+halves that fit.
+
+### Inodes
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 4 | Mode: the type (`S_IFMT`, Linux's values) and the permission, set-id and sticky bits |
+| 4 | 4 | Owner |
+| 8 | 4 | Group |
+| 12 | 4 | Links |
+| 16 | 8 | Size in bytes |
+| 24 | 8 | Data blocks it holds (its extents' lengths added up) |
+| 32 | 8 × 4 | Seconds of the access, modification, change and birth times (signed, since 1970) |
+| 64 | 4 × 4 | Their nanoseconds (below 10^9) |
+| 80 | 8 | Device number, for a character or block device |
+| 88 | 8 | A directory's parent (the root's is itself); 0 for anything else |
+| 96 | 4 | Flags: none in version 1, must be 0 |
+| 100 | 4 | Zero |
+
+Types: file, directory, symbolic link, FIFO, character and block device,
+socket. Inode numbers start at 1 (the root) and are given out in order
+from the superblock's counter; one is never given out twice, so 64 bits
+never run out. A directory's link count is 2 and its subdirectories (what
+`find` relies on), its size is its number of entries (so `rmdir` knows it
+is empty without looking). A file has at most 65000 links.
+
+### Directories
+
+An entry's value is the inode it names (8 bytes), the type as `d_type`
+has it (1 byte), the name's length (1 byte) and the name: 1 to 255 bytes,
+anything but a slash or a NUL, never `.` or `..` (those are the kernel's to
+make). Its position, the key's offset, is the top 47 bits of
+SipHash-2-4 of the name under the volume's key, shifted up 15 bits, plus
+the first of the 32768 slots below that is free when the entry is made.
+So:
+
+- a lookup hashes the name and reads the entries in its 32768 positions
+  (in practice one), comparing names;
+- a listing is the entries in the order of their positions, and a
+  position (plus one) is the `readdir` cookie: below 2^62, stable while
+  others come and go, as `telldir` wants;
+- whoever picks names cannot pick ones that collide, because the key is the
+  volume's (bcachefs's default name hash is SipHash too), and the 47
+  bits make collisions rare without picking.
+
+### File data
+
+A file's data is in extents: runs of blocks contiguous both in the file
+and on the device, at most 64 blocks (256 KiB) long. The value is the first
+device block (8 bytes), the length (4), flags (4: none in version 1) and
+the CRC-32C of each block (4 each). A block the file does not have (a hole,
+or anything after its last extent) reads as zeroes, so a sparse file costs
+only the blocks it has; no extent holds a block past the file's size, and
+in the last block the bytes past the size are zero (so growing the file
+again shows zeroes).
+
+Every write goes to a new block. A whole block is just written; a partial
+one is read (checked), changed and written. The block replaces the old one
+in its extent (which is cut in up to two around it, its old block freed),
+and joins the extent before it if it follows that one on the device too:
+a file written in order gets extents of 64 blocks, from a next-fit
+allocator.
+
+A symbolic link's target (1 to 4095 bytes, no NUL) is its data, in one
+block, the same way. Small files and link targets are not kept inside the
+tree in version 1 (below).
+
+## Committing and recovering
+
+The commit of generation `g`:
+
+1. write every dirty tree node to a block the newest commit does not use,
+   children before parents, each parent holding its children's new blocks
+   and checksums;
+2. bring free-space map `g % 2` up to date (bitmap blocks, then index
+   blocks);
+3. **flush**;
+4. write superblock `g % 2`: the new root and its checksum, the map's
+   index checksums, the counts, its own checksum;
+5. **flush**.
+
+File data is written as it comes, before the commit, always to blocks
+that no commit on the medium uses. Until step 4 is on the medium, the
+newest valid superblock is `g - 1`'s, and nothing it reaches has been
+written over: a block that tree `g - 1` uses is not handed out while it is
+the newest. A superblock torn by a crash fails its checksum and is not
+valid. After step 4, `g` is the volume. So a crash anywhere leaves the
+last commit, or the one being made if its superblock got there whole, and
+never anything in between.
+
+Opening reads both superblocks and takes the valid one with the higher
+generation, then its free-space map (every checksum checked) and the root
+directory. If the newest valid superblock's tree or map is damaged, the
+volume is refused as damaged: the older commit is not tried in its place,
+since its blocks may already be in use again.
+
+An operation first checks everything that can make it fail: the names,
+what exists, and room for the most blocks it can need. Changing one item
+can dirty a path from the root and split a node at each level, so it needs
+at most `2 × height + 2` blocks at the commit; removing a range of items
+needs at most the clean nodes whose ranges meet it, and one neighbour per
+level on each side. Operations that do not remove anything also leave a
+slack of 1/64 of the volume (16 blocks at least, 8192 at most) free, so
+that on a full volume removing files still works. So a full volume gives
+`NoSpace` before anything is changed, and stays whole. If something still
+fails while the transaction is being changed (the device, damage found on
+the way, memory), the transaction is no longer known to be whole: the
+volume refuses everything after that, and opening it again gives the last
+commit. A failed commit does the same: the error sticks.
+
+### `fsync`
+
+`fsync` of one file is a whole commit: the dirty tree nodes, the bitmap
+blocks changed and their index blocks, a superblock, and two flushes. For
+one small file written that is a handful of blocks; with much else dirty,
+it is all of it. A log (btrfs's log tree, ZFS's intent log) would make it
+cheaper, but would have to keep the promise that a `rename` is never on the
+medium before the writes before it, which whole commits keep for free, and
+it is a second recovery path to get right. Version 1 has none; an
+incompatible feature can add one (below).
+
+## Limits
+
+| What | Limit |
+| --- | --- |
+| Block | 4096 bytes; a device's blocks 512 to 4096 bytes |
+| Volume | 16 blocks to 64 × 1018 × 32768 blocks (about 8 TiB) |
+| File | 2^63 − 1 bytes (Linux's `MAX_LFS_FILESIZE`), sparse |
+| Name | 255 bytes |
+| Symbolic link target | 4095 bytes |
+| Hard links | 65000 |
+| Entries in a directory | As many as the volume holds (32768 with the same 47-bit hash) |
+| Inodes | 2^63 − 1 numbers, none given out twice |
+| Tree | 8 levels: 140^7 leaves, more than any volume has |
+| Times | Seconds as a signed 64-bit number, and nanoseconds |
+
+## Versions and features
+
+The version is 1, and a different one is refused. Changes come as feature
+flags, three 64-bit words, as ext4 has them: an unknown bit in
+**incompatible** makes the volume one this code must not open; in
+**read-only compatible**, one it may open only to read; in **compatible**,
+one it may ignore. Version 1 defines no flags. What the format leaves room
+for:
+
+- **Inline data** (small files and link targets as tree items): a new item
+  kind, under an incompatible flag.
+- **A log for `fsync`**: a log root in the superblock's zero bytes, under
+  an incompatible flag.
+- **Snapshots**: a tree of roots, each a tree like today's, with the
+  superblock naming the tree of roots; under an incompatible flag, and
+  offered through an interface of MyOS's own (decision 3), not used for
+  system updates.
+- **Clones** (`FICLONE`) and shared extents: reference counts on extents, a
+  new item kind and an incompatible flag.
+- **Compression**: an extent flag, which version 1 refuses (its flags must
+  be 0), under an incompatible flag.
+- **Volumes over 8 TiB**: more index checksums in the superblock, which
+  has room for 959.
+
+## Checking: `fsck-myfs`
+
+`src/kernel/fs/myfs/check.zig` checks a volume whole, read-only, and
+goes on after damage to find more. It checks both superblocks (the newest
+used; the other, if valid, of the same volume and older; one not valid is
+said, since a crash while it was written leaves it so); the free-space map
+(every index and bitmap checksum, nothing past the end, the fixed blocks
+marked, the count); every tree node (checksum, header, level, keys in
+order and in range, layout, not empty); every item; every block reached
+exactly once and the map marking exactly the blocks reached; inodes
+(numbers below the next one, the count, link counts against the entries
+naming them, directories named once, their parents, reachable from the
+root, their link counts and sizes); entries (hash, target there and of the
+type said, no name twice); extents (valid, in order, not overlapping,
+within the size, the block count, every data block's checksum, zeroes past
+the end). Each kind of damage has a message of its own.
+
+```
+zig build                                    # zig-out/bin/mkfs-myfs, fsck-myfs
+zig-out/bin/mkfs-myfs --size 64M --from rootfs/ disk.img
+zig-out/bin/fsck-myfs disk.img               # 0: clean, 1: damage, 2: usage, 3: cannot read
+zig-out/bin/mkfs-myfs --offset 1M --length 16M disk.img    # in a partition
+```
+
+`mkfs-myfs` makes the same bytes for the same command line (the UUID and
+the hash key come from the size and `--seed`, every file's time is
+`--time`, files are added in the order of their names), copies files,
+directories and symbolic links with their permission bits (owned by root),
+and skips anything else. A volume the kernel makes will have a random UUID
+and key.
+
+## How it is tested
+
+On the host (`tests/host/myfs_test.zig`, `myfs_damage_test.zig`, in
+`zig build test-host`):
+
+- **Against a model.** A seeded random sequence of operations (files,
+  directories, both kinds of links, writes at random places with holes,
+  truncation, removal, renames over what is there, modes, owners, times) is
+  applied to a volume on a disk in memory and to a model of a POSIX
+  filesystem; their results must agree, error for error, and after every
+  commit and every reopen the volume is compared with the model (names,
+  types, metadata, contents, hard links as one inode) and checked whole.
+  Seeds 1 to 6 with 400 operations each, and seed 99 on a volume often
+  full.
+- **The crash property.** Every write and flush is recorded. At each flush
+  of each commit, the disk is rebuilt as a crash there can leave it: the
+  state of the last flush with each prefix of the writes since (each also
+  with its last write torn, a random part of its 512-byte sectors through),
+  and with subsets of them (all of them up to 8 writes, 12 random ones
+  above), since a device may persist any of its unflushed writes. Each
+  state is checked whole, opened, and must be the last commit, or the one
+  being made exactly when its superblock got there whole. Seeds 11 to 13,
+  120 operations each: about 2300 crash states over about 60 commits.
+- **Damage**, field by field, with the checksums made right again where
+  the point is that the field's own check finds it: each superblock field,
+  the free-space map, each node header field, layout, key order and range,
+  a pointer's checksum, entries, inodes, extents and data. Opening refuses,
+  an operation gives `Corrupt`, and the check names the damage.
+- **A mutation loop**, seed 7, 300 rounds of random bytes changed in used
+  blocks (half with checksums made right again), opened, walked, changed,
+  committed and checked: nothing crashes, hangs or asks the device for a
+  block outside it.
+- **Limits**: a full volume, names of 255 bytes, 3000 entries in one
+  directory, 300 directories deep, a file of 1000 extents, sparse files to
+  the largest size, failing and read-only devices, unknown features, and
+  `mkfs-myfs`'s same bytes for the same command line.
+
+## Not yet
+
+- Mounting it through the VFS, with the page cache, `fsync` and the sticky
+  errors of 11.4, `mmap`, `fallocate`; tests in QEMU across reboots and
+  the crash replay of a QEMU run.
+- Files open after their last name is removed: the code removes a file
+  with its last name at once; the kernel needs an orphan list (files with
+  no name, still open, reclaimed at the next mount after a crash).
+- The free-space maps are held whole in memory (two bitmaps of a bit per
+  block: 2 × 3.2 MiB for 100 GiB); reading them as they are needed, through
+  the page cache, is later.
+- An extent joins only the one before it; one written before its
+  neighbour on the right is not merged with it.
+- Inline data, a log for `fsync`, snapshots, clones, compression (above).
+- A repairing `fsck`.
+
+## Sources
+
+littlefs `DESIGN.md` and `SPEC.md` (github.com/littlefs-project/littlefs);
+the btrfs on-disk format and checksumming documentation
+(btrfs.readthedocs.io) and Linux's `fs/btrfs/transaction.c`, `disk-io.c`,
+`dir-item.h`; the bcachefs Principles of Operation and
+`fs/bcachefs/bcachefs_format.h`, `dirent_format.h`; the ZFS On-Disk
+Specification, and OpenZFS `include/sys/spa.h`, `txg.h`,
+`module/zfs/metaslab.c`, `vdev_label.c`; the Apple File System Reference
+(2020); the ext4 superblock documentation (docs.kernel.org/filesystems/ext4/super.html).
