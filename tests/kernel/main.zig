@@ -396,7 +396,9 @@ fn goHttpServer() TestError!void {
     _ = helpers.runProgramArgs("/fixtures/go-httpd-static", &.{ "httpd", port }, &.{});
     try check(helpers.networkTcpSettled());
     const memory = helpers.footprint();
-    const code = helpers.runProgramArgs("/fixtures/go-httpd-static", &.{ "httpd", port }, &.{}) orelse return error.Failed;
+    // (It first looks at the machine's interfaces: `net.Interfaces`, over
+    // route netlink.)
+    const code = helpers.runProgramArgs("/fixtures/go-httpd-static", &.{ "httpd", port }, &.{"INTERFACES=lo=127.0.0.1/8 eth0=10.0.2.15/24"}) orelse return error.Failed;
     if (code != 0) report("go httpd exit status", code);
     try check(code == 0);
     try check(helpers.networkTcpSettled());
@@ -448,6 +450,27 @@ fn networkGrant() TestError!void {
     try check(code == 0);
     try check(helpers.networkTcpSettled());
     try expectFootprint(memory); // the grants went with their processes
+}
+
+/// Route netlink from ring 3 (`/test/netlink`): what `getifaddrs` and `ip`
+/// ask, the errors, changes to the address and the default route that
+/// sockets follow, and who may not make them. The machine is as it was
+/// after, and the sockets' memory is given back.
+fn netlinkProgram() TestError!void {
+    helpers.useQemuAddress();
+    const stack = root.kernel.net.stack;
+    _ = helpers.runProgram("/test/netlink"); // warm up: the heap may grow
+    helpers.useQemuAddress();
+    try check(helpers.networkTcpSettled());
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/netlink") orelse return error.Failed;
+    if (code != 0) report("/test/netlink failed check", code);
+    const kept = stack.address == root.kernel.net.packet.ip(10, 0, 2, 15) and stack.gateway == root.kernel.net.packet.ip(10, 0, 2, 2);
+    helpers.useQemuAddress();
+    try check(code == 0);
+    try check(kept);
+    try check(helpers.networkTcpSettled());
+    try expectFootprint(memory);
 }
 
 /// The keepalive times and `listen`'s backlog from ring 3, and keepalive
@@ -531,6 +554,39 @@ fn networkUdpLarge() TestError!void {
     const memory = helpers.footprint();
     try expectChecks("UDP large", helpers.networkUdpLarge());
     try expectFootprint(memory); // every buffer given back
+}
+
+/// The machine's interfaces as unmodified C programs see them: musl's and
+/// glibc's `getifaddrs` (route netlink's dumps of links and addresses,
+/// each library asking and reading in its own way) and `if_nameindex`.
+/// The fixture checks what it is given: the loopback interface and the
+/// card, up, with their addresses, numbers and link-level entries; and
+/// with no address on the card, the loopback one alone.
+fn interfacesSeen() TestError!void {
+    helpers.useQemuAddress();
+    defer helpers.useQemuAddress();
+    const want = [_][]const u8{ "ifaddrs", "lo=127.0.0.1/8", "lo=up", "lo=packet", "lo#1", "eth0=10.0.2.15/24", "eth0=up", "eth0=packet", "eth0#2" };
+    if (helpers.haveFixtures(&.{"musl-ifaddrs-static"})) {
+        const code = helpers.runProgramArgs("/fixtures/musl-ifaddrs-static", &want, &.{}) orelse return error.Failed;
+        if (code != 0) report("getifaddrs (musl) exit status", code);
+        try check(code == 0);
+        root.kernel.net.stack.clearAddress();
+        const bare = helpers.runProgramArgs("/fixtures/musl-ifaddrs-static", &.{ "ifaddrs", "lo=127.0.0.1/8", "eth0=packet" }, &.{}) orelse return error.Failed;
+        try check(bare == 0);
+        try check(helpers.runProgramArgs("/fixtures/musl-ifaddrs-static", &.{ "ifaddrs", "eth0=10.0.2.15/24" }, &.{}) == 2);
+        helpers.useQemuAddress();
+    }
+    if (helpers.haveFixtures(&.{"glibc-ifaddrs-dynamic"})) {
+        if (!helpers.fileExists("/lib64/ld-linux-x86-64.so.2")) {
+            root.print("  skipped for glibc: the image has no C library (scripts/fetch-sysroot.sh)\n", .{});
+            return;
+        }
+        helpers.traceUnknownSyscalls(true);
+        defer helpers.traceUnknownSyscalls(false);
+        const code = helpers.runProgramArgs("/fixtures/glibc-ifaddrs-dynamic", &want, &.{}) orelse return error.Failed;
+        if (code != 0) report("getifaddrs (glibc) exit status", code);
+        try check(code == 0);
+    }
 }
 
 /// Names looked up by unmodified programs: the C library's resolver reads
@@ -4004,6 +4060,8 @@ fn runCases() noreturn {
         .{ .name = "the card under a flood from the host: frames taken a budget of 64 at a time, its interrupt off and on again, other threads of its CPU in between; a TCP stream whole", .func = networkRxFlood },
         .{ .name = "the card's link down and up: told by interrupt, ARP forgotten, a datagram reported sent and lost, a TCP connection sending again at once and living on, the lease renewed", .func = networkLinkChange },
         .{ .name = "the network as a grant: only what was allowed, for a process and its children; never widened (ring 3)", .func = networkGrant },
+        .{ .name = "route netlink: links, addresses and routes dumped; errors; the address and default route taken away and set, sockets following; who may not (ring 3)", .func = netlinkProgram },
+        .{ .name = "the machine's interfaces seen by musl's and glibc's getifaddrs and if_nameindex", .func = interfacesSeen },
         .{ .name = "Unix-domain sockets: pairs, paths and abstract names, datagrams, credentials, epoll (ring 3)", .func = unixSockets },
         .{ .name = "messages in pieces and several at once: sendmsg, recvmsg, sendmmsg, recvmmsg, FIONREAD, recvmmsg's timeout, MSG_TRUNC, IP_PKTINFO (ring 3)", .func = socketMessages },
         .{ .name = "socket timeouts: receives, accept, sends and connect give up after SO_RCVTIMEO and SO_SNDTIMEO (ring 3)", .func = socketTimeouts },

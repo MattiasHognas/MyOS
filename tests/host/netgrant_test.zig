@@ -42,7 +42,7 @@ test "a rule allows its action, its addresses and its ports, and nothing else" {
 
 test "what is not a rule is refused" {
     try expect(g.narrow(null, &.{rule(0, .{ 0, 0, 0, 0 }, 0, 0, 0)}) == error.Invalid); // no action
-    try expect(g.narrow(null, &.{rule(4, .{ 0, 0, 0, 0 }, 0, 0, 0)}) == error.Invalid); // no such action
+    try expect(g.narrow(null, &.{rule(8, .{ 0, 0, 0, 0 }, 0, 0, 0)}) == error.Invalid); // no such action
     try expect(g.narrow(null, &.{rule(g.BIND, .{ 0, 0, 0, 0 }, 33, 0, 0)}) == error.Invalid);
     try expect(g.narrow(null, &.{rule(g.BIND, .{ 0, 0, 0, 0 }, 0, 10, 9)}) == error.Invalid); // ports out of order
     var padded = rule(g.BIND, .{ 0, 0, 0, 0 }, 0, 0, 0);
@@ -81,4 +81,30 @@ test "a grant is only narrowed: fewer addresses, fewer ports, fewer actions" {
         const port = random.int(u16);
         if (g.allows(&narrowed, action, addr, port)) try expect(g.allows(&wide, action, addr, port));
     }
+}
+
+test "setting the network's addresses and routes is a right of its own" {
+    // No grant: as far as the grant goes, anything.
+    try expect(g.allowsConfigure(null, 0, 0));
+    // A grant for the network that says nothing of it: nothing.
+    const plain = try g.narrow(null, &.{rule(g.CONNECT | g.BIND, .{ 0, 0, 0, 0 }, 0, 0, 65535)});
+    try expect(!g.allowsConfigure(&plain, ip(10, 0, 2, 15), 32));
+    try expect(g.narrow(&plain, &.{rule(g.CONFIGURE, .{ 10, 0, 0, 0 }, 8, 0, 0)}) == error.Wider);
+    // Within 10.0.0.0/8: an address in it, a route to a network in it;
+    // not the default route (all addresses), nor what is outside. Its
+    // ports are not looked at.
+    const lan = try g.narrow(null, &.{rule(g.CONFIGURE, .{ 10, 0, 0, 0 }, 8, 7, 7)});
+    try expect(g.allowsConfigure(&lan, ip(10, 0, 2, 15), 32));
+    try expect(g.allowsConfigure(&lan, ip(10, 1, 0, 0), 16));
+    try expect(!g.allowsConfigure(&lan, 0, 0));
+    try expect(!g.allowsConfigure(&lan, ip(192, 168, 1, 1), 32));
+    try expect(!g.allows(&lan, g.CONNECT, ip(10, 0, 2, 2), 7)); // and nothing else
+    // Narrowed: within it, whatever its ports; never wider.
+    const one = try g.narrow(&lan, &.{rule(g.CONFIGURE, .{ 10, 0, 2, 0 }, 24, 0, 65535)});
+    try expect(g.allowsConfigure(&one, ip(10, 0, 2, 99), 32));
+    try expect(!g.allowsConfigure(&one, ip(10, 0, 3, 1), 32));
+    try expect(g.narrow(&lan, &.{rule(g.CONFIGURE, .{ 0, 0, 0, 0 }, 0, 0, 0)}) == error.Wider);
+    try expect(g.narrow(&one, &.{rule(g.CONFIGURE, .{ 10, 0, 0, 0 }, 16, 0, 0)}) == error.Wider);
+    const all = try g.narrow(null, &.{rule(g.CONFIGURE, .{ 0, 0, 0, 0 }, 0, 0, 0)});
+    try expect(g.allowsConfigure(&all, 0, 0));
 }

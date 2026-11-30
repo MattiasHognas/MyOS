@@ -34,6 +34,7 @@ test {
     std.testing.refAllDecls(@import("reassembly_test.zig"));
     std.testing.refAllDecls(@import("tcp_test.zig"));
     std.testing.refAllDecls(@import("netgrant_test.zig"));
+    std.testing.refAllDecls(@import("rtnetlink_test.zig"));
     std.testing.refAllDecls(@import("viewids_test.zig"));
     std.testing.refAllDecls(@import("block_test.zig"));
     std.testing.refAllDecls(@import("gpt_test.zig"));
