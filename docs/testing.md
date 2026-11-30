@@ -44,7 +44,11 @@ The suites have a network card on QEMU's user networking, and a peer on
 the host (`tools/net-peer`, started by the script for each suite boot;
 built by `zig build`): an echo server the kernel connects to, whose port it is
 told through fw_cfg, and a caller that connects to a host port QEMU
-forwards to the guest's port 8080. The script checks what the peer saw
+forwards to the guest's port 8080. On the kernel's word it also floods
+the guest with datagrams ("flood N SIZE" to its UDP echo port), sends a
+stream ("source"), and takes the card's link down and up again
+("link-cycle MS") through QEMU's monitor, which listens for it (QMP) on
+a port the peer chose. The script checks what the peer saw
 (`zig-out/test/<scenario>/peer.log`) as well as what the kernel reports.
 
 Every boot has an NVMe disk: a copy of `zig-out/disk/nvme-test.img`,

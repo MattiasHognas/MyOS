@@ -34,6 +34,12 @@
 //! `close` and the FINs. Nanoseconds per connection, by one thread and by
 //! several at once (with as many server threads accepting).
 //!
+//! Then, where the machine has a network card and the host a peer
+//! (`tools/net-peer`, whose port is the second argument: MyOS's run only,
+//! the Linux guest has no card), receiving from the host (`tcp_rx_host`):
+//! nanoseconds per 64 KiB the peer sends on one connection, every frame
+//! through the card's receive queue.
+//!
 //! Then it runs the .NET workload of `tools/bench/dotnet` if the image has
 //! it (`/dotnet-bench` or `/usr/bin/dotnet-bench`), which prints lines of
 //! the same form.
@@ -436,6 +442,7 @@ pub fn main(init: std.process.Init.Minimal) void {
     if (linux.getpid() == 1) becomeConsole();
     const args = init.args.vector;
     if (args.len > 1 and std.mem.span(args[1]).len > 0) only = std.mem.span(args[1]);
+    if (args.len > 2) host_port = std.fmt.parseInt(u16, std.mem.span(args[2]), 10) catch 0;
     var uts: linux.utsname = undefined;
     _ = linux.uname(&uts);
     const cpus = cpuCount();
@@ -464,6 +471,7 @@ pub fn main(init: std.process.Init.Minimal) void {
     }
     runHttp(cpus);
     runConnections(cpus);
+    runHostReceive();
     if (selected("dotnet")) runDotnet();
     // MyOS's counters, where there are any (Linux has no such files): where
     // the time of this run went.
@@ -708,6 +716,48 @@ fn runConnections(cpus: usize) void {
     bench("tcp_connect", opConnect);
     var copies: usize = 2;
     while (copies <= @min(cpus, MAX_COPIES)) : (copies *= 2) benchCopies("tcp_connect", opConnect, copies);
+}
+
+// ---------------------------------------------------------------------------
+// Receiving from the host, through the network card.
+
+/// The port of the host's end of the network (`tools/net-peer`), reached
+/// as 10.0.2.2 through QEMU's user networking: the second argument, which
+/// MyOS's bench scenario gives when the machine has a card and the host a
+/// peer (0: none, and the benchmark is left out).
+var host_port: u16 = 0;
+var source_fd: i32 = -1;
+var source_buf: [65536]u8 = undefined;
+const SOURCE_CHUNK = 65536;
+
+/// 64 KiB from the host for each operation: a byte asks for it, and it is
+/// read whole. Every frame of it comes in through the card's receive
+/// queue: its interrupt, the card's thread, the stack, the socket.
+fn opHostReceive(n: u64) bool {
+    for (0..n) |_| {
+        if (linux.write(source_fd, "x", 1) != 1) return false;
+        var have: usize = 0;
+        while (have < SOURCE_CHUNK) {
+            const got = linux.read(source_fd, &source_buf, SOURCE_CHUNK - have);
+            if (linux.errno(got) != .SUCCESS or got == 0) return false;
+            have += got;
+        }
+    }
+    return true;
+}
+
+/// `tcp_rx_host`: nanoseconds per 64 KiB received from the host on one
+/// connection (the peer's source).
+fn runHostReceive() void {
+    if (!selected("tcp_rx_host") or host_port == 0) return;
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+    if (linux.errno(rc) != .SUCCESS) return print("bench,error,tcp_rx_host: no socket\n", .{});
+    source_fd = @intCast(rc);
+    defer _ = linux.close(source_fd);
+    const address: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, host_port), .addr = std.mem.nativeToBig(u32, 0x0A00_0202) };
+    if (linux.errno(linux.connect(source_fd, @ptrCast(&address), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return print("bench,error,tcp_rx_host: connect\n", .{});
+    if (linux.write(source_fd, "source\n", 7) != 7) return print("bench,error,tcp_rx_host: write\n", .{});
+    bench("tcp_rx_host", opHostReceive);
 }
 
 /// Each line of `path`, prefixed with `counters,<path>,`.

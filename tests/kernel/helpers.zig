@@ -2699,6 +2699,290 @@ pub fn tcpEchoPort(buf: *[16]u8) ?[:0]const u8 {
     return buf[0..text.len :0];
 }
 
+const virtio_net = kernel_root.drivers.virtio_net;
+/// The buffers of the cases below (static: the test thread's kernel stack
+/// has no room for them).
+var flood_chunk: [2048]u8 = undefined;
+var link_data: [4096]u8 = undefined;
+var link_back: [4096]u8 = undefined;
+
+/// The host's flood of datagrams (`tools/net-peer`: "flood N SIZE"), to a
+/// port a handler of the kernel's takes (no socket's queue to overflow).
+const FLOOD_PORT = 5999;
+const FLOOD_COUNT = 300;
+const FLOOD_SIZE = 256;
+var flood_got: std.atomic.Value(u32) = .init(0);
+
+fn floodIn(_: kernel_root.kernel.net.packet.Ip, _: u16, data: []const u8) void {
+    if (data.len == FLOOD_SIZE) _ = flood_got.fetchAdd(1, .monotonic);
+}
+
+/// A thread kept to the card's thread's CPU that only counts its turns,
+/// and notes when it ran while frames waited for the card's thread, which
+/// had the queue: that thread let it run in the middle of a flood.
+var flood_stop: std.atomic.Value(bool) = .init(false);
+var flood_turns: std.atomic.Value(u64) = .init(0);
+var flood_seen_mid: std.atomic.Value(bool) = .init(false);
+/// The card's thread's rounds when it was let go (the most there is until then).
+var flood_rounds_from: std.atomic.Value(u64) = .init(std.math.maxInt(u64));
+var flood_done: usize = 0;
+var flood_waiter: WaitQueue = .{};
+
+fn floodSpinner() void {
+    while (!flood_stop.load(.acquire)) {
+        _ = flood_turns.fetchAdd(1, .monotonic);
+        if (virtio_net.waiting() != 0 and !virtio_net.interruptOn() and
+            @atomicLoad(u64, &virtio_net.stats.rounds, .monotonic) > flood_rounds_from.load(.acquire)) flood_seen_mid.store(true, .release);
+        std.atomic.spinLoopHint();
+    }
+    _ = cpu.saveAndDisableInterrupts(); // restored when the thread exits
+    signalDone(&flood_done, &flood_waiter);
+}
+
+/// The spinner started on CPU 0, with the card's thread kept there too;
+/// the card's thread's CPUs before, for `floodSpinnerStop`.
+fn floodSpinnerStart() ?u64 {
+    const rx = virtio_net.rx_thread orelse return null;
+    flood_stop.store(false, .release);
+    flood_seen_mid.store(false, .release);
+    flood_rounds_from.store(std.math.maxInt(u64), .release);
+    flood_turns.store(0, .release);
+    flood_done = 0;
+    const spinner = thread.create(floodSpinner, null) catch return null;
+    spinner.affinity = 1;
+    const before = thread.affinityOf(rx);
+    thread.setAffinity(rx, 1);
+    thread.start(spinner);
+    return before;
+}
+
+fn floodSpinnerStop(rx_affinity: u64) void {
+    flood_stop.store(true, .release);
+    waitForDone(&flood_done, 1, &flood_waiter);
+    if (virtio_net.rx_thread) |rx| thread.setAffinity(rx, rx_affinity);
+}
+
+/// NAPI on the card's receive queue (`virtio_net.napiPoll`), with a flood
+/// of datagrams from the host. While the card's thread is held (as on a
+/// CPU busy with other work) frames wait in the ring, and only the first
+/// interrupts; let go, it takes them `BUDGET` a round, more than one
+/// round, and a thread of its CPU runs between rounds while frames still
+/// wait; each interrupt-off has its interrupt-on, and the interrupt is on
+/// at the end (a ping's reply comes by it). Few interrupts for many
+/// frames, and the datagrams arrive (UDP may lose some on the host: nine
+/// tenths at least). 0 if there is no card or no peer on the host.
+pub fn networkRxFlood() u32 {
+    var text: [16]u8 = undefined;
+    const port_text = tcpEchoPort(&text) orelse return 0;
+    const port = std.fmt.parseInt(u16, port_text, 10) catch return 1;
+    if (virtio_net.rx_thread == null) return 0;
+    useQemuAddress();
+    const stack = kernel_root.kernel.net.stack;
+    const host = kernel_root.kernel.net.packet.ip(10, 0, 2, 2);
+    if (!stack.ping(host, 0x4d59, 30, 2000)) return 2; // (and ARP knows the host)
+    flood_got.store(0, .release);
+    stack.udpBind(FLOOD_PORT, floodIn) catch return 3;
+    defer stack.udpUnbind(FLOOD_PORT);
+
+    const before = virtio_net.stats;
+    virtio_net.hold.store(true, .release);
+    var request: [32]u8 = undefined;
+    stack.udpSend(host, FLOOD_PORT, port, std.fmt.bufPrint(&request, "flood {d} {d}", .{ FLOOD_COUNT, FLOOD_SIZE }) catch unreachable) catch {
+        virtio_net.hold.store(false, .release);
+        return 4;
+    };
+    // Frames come in and wait (the ring holds 128; QEMU keeps the rest).
+    const filled_by = clock.nanos() + 3 * std.time.ns_per_s;
+    while (virtio_net.waiting() < 100 and clock.nanos() < filled_by) timer.sleepTicks(1);
+    const queued = virtio_net.waiting();
+    const held_interrupts = virtio_net.stats.interrupts - before.interrupts;
+    const rx_affinity = floodSpinnerStart() orelse {
+        virtio_net.hold.store(false, .release);
+        return 5;
+    };
+    // (Seen in the middle only once the card's thread has taken a round:
+    // before that it is still asleep in its hold.)
+    flood_rounds_from.store(@atomicLoad(u64, &virtio_net.stats.rounds, .monotonic), .release);
+    virtio_net.hold.store(false, .release);
+    // Taken in: all of it, or nothing more for half a second; the card's
+    // thread idle again.
+    const until = clock.nanos() + 10 * std.time.ns_per_s;
+    var last = flood_got.load(.acquire);
+    var last_at = clock.nanos();
+    while (clock.nanos() < until) {
+        timer.sleepTicks(1);
+        const got = flood_got.load(.acquire);
+        if (got != last) {
+            last = got;
+            last_at = clock.nanos();
+        }
+        if (!virtio_net.interruptOn()) continue;
+        if (got >= FLOOD_COUNT or clock.nanos() - last_at > 500 * std.time.ns_per_ms) break;
+    }
+    floodSpinnerStop(rx_affinity);
+    const after = virtio_net.stats;
+    const frames = after.frames - before.frames;
+    const interrupts = after.interrupts - before.interrupts;
+    kernel_root.print("  flood: {d} of {d} datagrams, {d} frames, {d} interrupts ({d} while {d} frames waited), {d} rounds, {d} at the budget, {d} found after the interrupt was on\n", .{
+        flood_got.load(.acquire),     FLOOD_COUNT,                              frames,                                   interrupts, held_interrupts, queued,
+        after.rounds - before.rounds, after.budget_spent - before.budget_spent, after.rearmed_busy - before.rearmed_busy,
+    });
+    if (queued <= virtio_net.BUDGET) return 10; // too few waited for a round to use its budget
+    if (held_interrupts * 8 > queued) return 11; // an interrupt for each frame, though the thread had the queue
+    if (after.budget_spent == before.budget_spent) return 12; // no round stopped at the budget
+    if (after.most_in_round > virtio_net.BUDGET) return 13;
+    if (after.rounds - before.rounds < frames / virtio_net.BUDGET) return 14;
+    if (after.irq_off - before.irq_off != after.irq_on - before.irq_on) return 15; // an off with no on
+    if (after.irq_off == before.irq_off) return 16;
+    if (!virtio_net.interruptOn()) return 17;
+    if (interrupts * 4 > frames) return 18; // not fewer interrupts than frames
+    if (!flood_seen_mid.load(.acquire)) return 19; // nothing else ran on its CPU while frames waited
+    if (flood_got.load(.acquire) < FLOOD_COUNT * 9 / 10) return 20;
+    // The interrupt is on: a reply comes by it.
+    if (!stack.ping(host, 0x4d59, 31, 2000)) return 21;
+    return 0;
+}
+
+/// A stream from the host (the peer's source: 256 KiB on one connection)
+/// while a thread kept to the card's thread's CPU spins: every byte comes,
+/// in order, and the spinner gets turns all the while. 0 if there is no
+/// card or no peer on the host.
+pub fn networkRxStream() u32 {
+    var text: [16]u8 = undefined;
+    const port_text = tcpEchoPort(&text) orelse return 0;
+    const port = std.fmt.parseInt(u16, port_text, 10) catch return 1;
+    if (virtio_net.rx_thread == null) return 0;
+    useQemuAddress();
+    const stack = kernel_root.kernel.net.stack;
+    const host = kernel_root.kernel.net.packet.ip(10, 0, 2, 2);
+    stack.tcp_config.time_wait = 200; // (as in `networkTcp`)
+    defer stack.tcp_config = .{};
+    const cn = stack.tcpConnect(host, port, 5000) catch return 2;
+    defer stack.tcpClose(cn);
+    const rx_affinity = floodSpinnerStart() orelse return 3;
+    const frames = virtio_net.stats.frames;
+    const total = 4 * 65536;
+    var failed: u32 = 0;
+    // "source", and a byte for each 64 KiB.
+    stack.tcpWrite(cn, "source\nxxxx", 5000) catch {
+        failed = 4;
+    };
+    const turns_before = flood_turns.load(.acquire);
+    var got: usize = 0;
+    const chunk = &flood_chunk;
+    const until = clock.nanos() + 30 * std.time.ns_per_s;
+    while (failed == 0 and got < total) {
+        if (clock.nanos() > until) {
+            failed = 5;
+            break;
+        }
+        const n = stack.tcpRead(cn, chunk, 5000) catch {
+            failed = 6;
+            break;
+        };
+        if (n == 0) failed = 7; // closed before the end
+        for (chunk[0..n], 0..) |b, i| {
+            if (b != tcpPattern(got + i)) failed = 8;
+        }
+        got += n;
+    }
+    const turns = flood_turns.load(.acquire) - turns_before;
+    floodSpinnerStop(rx_affinity);
+    if (failed != 0) return failed;
+    if (turns == 0) return 9; // the spinner had no turn while the stream came
+    if (virtio_net.stats.frames - frames < total / 1460) return 10;
+    return 0;
+}
+
+/// The cable out and in again (`tools/net-peer` asks QEMU's monitor): the
+/// device's configuration interrupt says so each time and the stack
+/// knows; while it is out ARP has forgotten the host, a datagram is
+/// reported sent at once (as on Linux) and is lost, and what is written
+/// on a TCP connection is lost on the way. When it is back the connection
+/// sends again at once (not when its backed-off timer says): everything
+/// comes back from the echo server and the connection lives on; and the
+/// lease DHCP gave is renewed. 0 if there is no card or no peer.
+pub fn networkLinkChange() u32 {
+    var text: [16]u8 = undefined;
+    const port_text = tcpEchoPort(&text) orelse return 0;
+    const port = std.fmt.parseInt(u16, port_text, 10) catch return 1;
+    if (virtio_net.rx_thread == null) return 0;
+    const stack = kernel_root.kernel.net.stack;
+    const ip = kernel_root.kernel.net.packet.ip;
+    const host = ip(10, 0, 2, 2);
+    if (!stack.linkIsUp()) return 2;
+    // A lease from QEMU's server, to see it renewed; by hand again at the
+    // end (the address is the same, with no lease to keep).
+    if (!stack.configure(3000)) return 3;
+    defer stack.setAddress(ip(10, 0, 2, 15), ip(255, 255, 255, 0), host);
+    if (!stack.ping(host, 0x4d59, 40, 2000)) return 4;
+    stack.tcp_config.time_wait = 200; // (as in `networkTcp`)
+    defer stack.tcp_config = .{};
+    const cn = stack.tcpConnect(host, port, 5000) catch return 5;
+    defer stack.tcpClose(cn);
+    const changes = virtio_net.stats.link_changes;
+    stack.tcpWrite(cn, "link-cycle 1000\n", 5000) catch return 6;
+
+    // Down: the device says so by its interrupt.
+    var until = clock.nanos() + 5 * std.time.ns_per_s;
+    while (stack.linkIsUp() and clock.nanos() < until) timer.sleepTicks(1);
+    if (stack.linkIsUp()) return 7;
+    if (virtio_net.linkUp()) return 8;
+    if (virtio_net.stats.link_changes != changes + 1) return 9;
+    if (stack.knows(host)) return 10; // ARP forgot what it knew
+    // A datagram: sent, as Linux says, and lost; at once, with no wait for
+    // ARP.
+    {
+        const u = stack.udpOpen() catch return 11;
+        defer stack.udpClose(u);
+        const dropped = stack.stats.dropped;
+        const start = clock.nanos();
+        stack.udpSendFrom(u, host, port, "while the cable is out") catch return 12;
+        if (clock.nanos() - start > 200 * std.time.ns_per_ms) return 13;
+        if (stack.stats.dropped == dropped) return 14;
+    }
+    // Written on the connection: lost on the way for now.
+    const data = &link_data;
+    for (data, 0..) |*b, i| b.* = tcpPattern(i);
+    stack.tcpWrite(cn, data, 1000) catch return 15;
+
+    // Up again. Meanwhile, when the connection's backed-off timer would
+    // have it send again (ms), as it was last seen while the link was down.
+    until = clock.nanos() + 5 * std.time.ns_per_s;
+    var due_down: u64 = 0;
+    while (clock.nanos() < until) {
+        const due = cn.due.load(.seq_cst);
+        if (stack.linkIsUp()) break;
+        due_down = due;
+        timer.sleepTicks(1);
+    }
+    if (!stack.linkIsUp()) return 16;
+    const up_ms = clock.nanos() / std.time.ns_per_ms;
+    if (virtio_net.stats.link_changes != changes + 2) return 17;
+    if (!stack.lease_verify) return 18; // the lease to be renewed now
+    // Everything back from the echo server: sent again when the link came
+    // back, before the timer's next try.
+    var got: usize = 0;
+    const back = &link_back;
+    while (got < back.len) {
+        const n = stack.tcpRead(cn, back[got..], 5000) catch return 19;
+        if (n == 0) return 20;
+        got += n;
+    }
+    const back_ms = clock.nanos() / std.time.ns_per_ms;
+    if (!std.mem.eql(u8, back, data)) return 21;
+    kernel_root.print("  link: back {d} ms after it came up; the connection's timer would have sent it again {d} ms after\n", .{ back_ms - up_ms, due_down -| up_ms });
+    // (Only when the timer was far enough off for the difference to show.)
+    if (due_down > up_ms + 150 and back_ms >= due_down) return 22;
+    if (stack.tcpStatus(cn).failed != null) return 23;
+    // The lease renewed with QEMU's server, before its time.
+    const next = stack.leaseNextMs() orelse return 24;
+    if (next > clock.nanos() / std.time.ns_per_ms) return 25;
+    if (stack.maintainLease(2000) != .renewed) return 26;
+    if (stack.lease_verify) return 27;
+    return 0;
+}
+
 /// Keepalive with the times a program set (`TCP_KEEPIDLE` and the
 /// others): a quiet connection to the host's echo server is probed and,
 /// answered, stays; when the answers stop coming (what is sent to the

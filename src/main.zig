@@ -226,12 +226,13 @@ fn netConfigure() void {
         log_net.info("{s} (from DHCP)", .{stack.describe(&line)});
     } else log_net.info("no DHCP server answered: no address (the loopback one works)", .{});
     // Then the lease is kept: renewed at its half, from anyone at seven
-    // eighths, asked for again when it runs out. The thread sleeps in
-    // between (a minute at most, in case the clock was set meanwhile).
+    // eighths, asked for again when it runs out, renewed at once when the
+    // link comes back. The thread sleeps in between (a minute at most, in
+    // case the clock was set meanwhile; woken when the link comes back).
     while (stack.leaseNextMs()) |next| {
         const now = kernel.clock.nanos() / std.time.ns_per_ms;
         if (next > now) {
-            kernel.timer.sleepMs(@min(next - now, 60_000));
+            stack.leaseWait(@min(next - now, 60_000));
             continue;
         }
         switch (stack.maintainLease(4000)) {
@@ -532,6 +533,11 @@ fn kmainOnStack() callconv(.c) noreturn {
         drivers.virtio_net.receiver = struct {
             fn f(frame: []const u8) void {
                 if (kernel.net.netdev.first()) |d| kernel.net.netdev.deliver(d, frame);
+            }
+        }.f;
+        drivers.virtio_net.link_changed = struct {
+            fn f(up: bool) void {
+                if (kernel.net.netdev.first()) |d| kernel.net.netdev.linkChanged(d, up);
             }
         }.f;
         kernel.net.netdev.register(.{
