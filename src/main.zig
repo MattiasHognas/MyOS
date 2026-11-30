@@ -129,6 +129,9 @@ pub const kernel = struct {
     pub const fs = struct {
         pub const tarfs = @import("kernel/fs/tarfs.zig");
         pub const tmpfs = @import("kernel/fs/tmpfs.zig");
+        /// FAT32 volumes, read (`fat32.zig`) and mounted (`fatfs.zig`).
+        pub const fat32 = @import("kernel/fs/fat32.zig");
+        pub const fatfs = @import("kernel/fs/fatfs.zig");
     };
 };
 

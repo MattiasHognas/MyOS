@@ -543,6 +543,46 @@ pub fn memoryDiskBytes() []const u8 {
     return &memory_disk_bytes;
 }
 
+/// FAT32 volumes in the VFS (`src/kernel/fs/fatfs.zig`).
+pub const fatfs = kernel_root.kernel.fs.fatfs;
+/// The VFS, for what a test reads through it.
+pub const Vfs = vfs;
+
+/// The whole of the file at `path` (no links followed), read through the
+/// VFS in pieces of `piece` bytes into `buf`; null if there is none, it
+/// does not fit, or a read fails.
+pub fn vfsContents(path: []const u8, buf: []u8, piece: usize) ?[]const u8 {
+    const node = vfs.lookup(path) orelse return null;
+    defer vfs.release(&node);
+    if (node.size > buf.len) return null;
+    var at: usize = 0;
+    while (at < node.size) {
+        const n = vfs.readChecked(&node, at, buf[at..@min(node.size, at + piece)]) catch return null;
+        if (n == 0) return null;
+        at += n;
+    }
+    return buf[0..at];
+}
+
+/// Room for one name of a listing: not on the stack, since a listing goes
+/// deep (through a filesystem on a disk, down to the driver).
+var listing_name: [vfs.NAME_MAX]u8 = undefined;
+
+/// The names `vfs.next` gives for the directory `dir`, joined with '|',
+/// in `out`.
+pub fn vfsListing(dir: []const u8, out: []u8) []const u8 {
+    var cookie: u64 = 0;
+    var len: usize = 0;
+    while (vfs.next(dir, &cookie, &listing_name)) |e| {
+        const sep: []const u8 = if (len == 0) "" else "|";
+        if (len + sep.len + e.name.len > out.len) break;
+        @memcpy(out[len..][0..sep.len], sep);
+        @memcpy(out[len + sep.len ..][0..e.name.len], e.name);
+        len += sep.len + e.name.len;
+    }
+    return out[0..len];
+}
+
 /// Return the name of the function containing code address
 /// `addr`, or null if it can't be symbolized.
 pub fn symbolize(addr: u64) ?[]const u8 {

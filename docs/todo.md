@@ -863,14 +863,28 @@ Off the critical path (programs can ship in the initrd). It does not depend on m
 - [ ] Read EROFS, and boot from an EROFS image on one of two partitions (A and B), the writable state (`/var`, `/home`, `/etc`'s changes) on the native filesystem; an update writes the other partition and switches. Replaces the initrd as the system image.
 
 ### 11.7 FAT32 read support (for exchanging files)
-- [ ] Validate FAT32 BPB/boot-sector fields.
-- [ ] Read FAT entries and traverse cluster chains.
-- [ ] Enumerate directories and open nested paths.
-- [ ] Read multi-cluster files.
-- [ ] Support 8.3 names, then long filename entries.
-- [ ] Detect invalid clusters, loops, and malformed metadata.
-- [ ] Mount FAT32 through the VFS.
-- [ ] Test reads against generated fixture images (11.9), including corrupted boot sectors, cluster loops and bad directory entries.
+- [x] Validate FAT32 BPB/boot-sector fields.
+  - Done 2026-11-30: `src/kernel/fs/fat32.zig` (no kernel dependencies): the signature and the jump; bytes per sector a power of two from 512 to 4096 and at least the device's block; sectors per cluster a power of two; reserved sectors, FAT count, media byte, FAT size and total sectors not 0; the type from the cluster count as fatgen103 says (FAT12 and FAT16 refused as such, exFAT by its name), then no root entries or 16-bit FAT size, at most 0x0FFFFFF5 clusters, a FAT that holds them all, version 0, the active FAT among those there are, the root cluster on the volume, and the volume on the device. FSInfo (its three signatures, a free count that can be true) and the backup boot sector (compared as fsck.fat does) are told, not required; so is the FAT's dirty bit.
+- [x] Read FAT entries and traverse cluster chains.
+  - Done 2026-11-30: 28-bit entries, the high 4 bits ignored; free, reserved, bad and out-of-range marks in a chain are damage (`EIO` through the VFS). The FAT is read through a window of 4 KiB kept with the volume (decision 3: no cache, but a 1 MiB file read 256 bytes at a time reads each FAT and data sector once); the walk remembers where it got to, so a sequential read or listing walks a chain once.
+- [x] Enumerate directories and open nested paths.
+  - Done 2026-11-30: a directory's chain, at most 65536 entries; free entries, the volume label, "." and ".." skipped (".." followed when a path asks for it); names found by their long or short name without regard to case (ASCII letters, as Linux's `utf8` option); the end marker ends a listing.
+- [x] Read multi-cluster files.
+  - Done 2026-11-30: at any offset and length, whole sectors straight into the caller's buffer; a chain shorter than the size is damage when a read gets there, one longer (or looping) when a read reaches the file's end.
+- [x] Support 8.3 names, then long filename entries.
+  - Done 2026-11-30: 8.3 names with Windows NT's case bits, 0x05 for 0xE5, code page 437 above 127; long names in order, numbered, with the short entry's checksum, UTF-16 with surrogate pairs to UTF-8; a set out of order, of another checksum, cut off, orphaned, with a cluster or a type, or decoding to no name (a slash, a control character, an unpaired surrogate) is passed over for the short name, as is one longer than the caller's buffer (the VFS's 255 bytes).
+- [x] Detect invalid clusters, loops, and malformed metadata.
+  - Done 2026-11-30: every cluster checked against the volume and every sector against the volume's size before it is read; loops found by Brent's method as a chain is walked, across calls; every walk bounded. Times to Unix time (UTC), invalid ones as 1980-01-01.
+- [x] Mount FAT32 through the VFS.
+  - Done 2026-11-30: `src/kernel/fs/fatfs.zig`, and `mount(2)` (`mount("/dev/nvme0n1p2", "/mnt", "vfat", MS_RDONLY, ...)`, the source the block device's registered name) and `umount2(2)`, for user 0 without a view (`EPERM`), read-only (`EROFS` for a mount without `MS_RDONLY` and for every change). The VFS gained unmounting: each mount-table slot counts the calls using it and is emptied only when none does, so paths are walked without a lock while mounts come and go; `Fs.busy` (a file of it open: `EBUSY`), inode numbers that stay the same (`Node.ino`, the entry's place on the volume) and reads that can fail (`Ops.read_checked`, `EIO`). One mutex per volume around the reader. Files are `rwxr-xr-x` as Linux shows them, without the write bits for the read-only attribute; `mmap` is `ENODEV`.
+- [x] Test reads against generated fixture images (11.9), including corrupted boot sectors, cluster loops and bad directory entries.
+  - Done 2026-11-30: `tests/host/fat32_test.zig`: volumes of `tools/mkfat` on a sparse device that records any request off it; every boot-sector field damaged; FAT12, FAT16, exFAT and NTFS refused; loops, free, bad and out-of-range clusters, chains short and long; long names out of order, of another checksum, cut off, without a short entry; names of 255 units, 8.3 with spaces and dots, non-ASCII; 3000 entries in a directory; the last cluster; device errors; 512-, 1024- and 4096-byte sectors; 3000 rounds of random damage with a fixed seed. A kernel test mounts the test disk's FAT32 partition through NVMe and reads it through the VFS, and `/test/fat` walks it with the system calls, with the kernel's memory compared before and after both.
+- [ ] Make `/dev` nodes for block devices (`/dev/nvme0n1p2`): `mount` matches its source by the registered name, and `stat` of it is `ENOENT`.
+- [ ] List mounted FAT32 volumes in `/proc/mounts` and `/proc/self/mountinfo`, and report them in `statfs` (`MSDOS_SUPER_MAGIC`).
+- [ ] Mounts into per-process views (decision 1): mounts are global today, so `mount` is only for processes without a view.
+- [ ] `umount2`: `EBUSY` for a working directory or an open directory on the volume (only open files make it busy today), and `MNT_DETACH`.
+- [ ] `EIO` for a FAT32 file's read errors through `sendfile`, `copy_file_range` and `execve`, and for a damaged directory (a lookup says `ENOENT`, a listing ends).
+- [ ] `mmap` of a FAT32 file, with the page cache of 11.4; directory times in `stat`.
 
 ### 11.8 FAT32 write support
 - [ ] Allocate/free clusters safely.
@@ -883,8 +897,10 @@ Off the critical path (programs can ship in the initrd). It does not depend on m
 ### 11.9 Reproducible disk fixtures
 - [x] Generate disposable GPT disk images.
   - Done 2026-11-29: `tools/mkgpt` writes a GPT (protective MBR, both headers and arrays) with the kernel's own code, onto an image it makes sparse with `--size` or an existing one, for 512- or 4096-byte blocks, with marked partitions on request; the same command line makes the same bytes. `zig build` makes the QEMU tests' NVMe disk with it (`zig-out/disk/nvme-test.img`); a host test reads its output back with the kernel's parser, and `sfdisk --verify` accepts it.
-- [ ] Generate disposable FAT32 disk images.
-- [ ] Populate fixtures using Linux `mkfs.fat`/`mcopy` tools.
+- [x] Generate disposable FAT32 disk images.
+  - Done 2026-11-30: `tools/mkfat` makes a FAT32 filesystem in an image or a partition of one (`--offset`, `--length`, `--base` to start from a copy, `--size` for a new sparse one) holding a directory tree of the host's, with long names, 512- to 4096-byte sectors, a label and generated files (`--pattern`); fixed times and a volume ID worked out from them, so the same command line makes the same bytes. `zig build` makes the QEMU test disk's second partition a FAT32 volume with it (the disk is now 64 MiB, the partition 52 MiB: FAT32 needs 65525 clusters). `fsck.fat -n` accepts what it makes.
+- [x] Populate fixtures using Linux `mkfs.fat`/`mcopy` tools.
+  - Done 2026-11-30: a host test makes volumes with `mkfs.fat` (512- and 4096-byte sectors; FAT16 and FAT12 too) and fills them with `mcopy`, reads them with the kernel's reader, and runs `fsck.fat -n` and `mdir` on what `tools/mkfat` makes; skipped, saying so, where the tools are not installed.
 - [ ] Check MyOS writes by remounting/inspecting the image from Linux.
 - [ ] Run read/write regressions in CI, never against real user disks.
 

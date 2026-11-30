@@ -252,6 +252,11 @@ pub const Sys = struct {
     pub const statfs = 137;
     /// `fstatfs(fd, buf)`: `statfs` of what a descriptor is on.
     pub const fstatfs = 138;
+    /// `mount(source, target, type, flags, data) -> 0`: a FAT32 volume
+    /// (`"vfat"`) on a block device, read-only (`MS`); `umount2(target,
+    /// flags) -> 0` takes it away again.
+    pub const mount = 165;
+    pub const umount2 = 166;
     /// The identity calls: there are no users (every process is user 0,
     /// group 0, as `stat` says every file is), so they report that.
     pub const getuid = 102;
@@ -408,6 +413,8 @@ pub const E = enum(u16) {
     FAULT = 14,
     /// Already exists.
     EXIST = 17,
+    /// `mount`'s source is not a block device.
+    NOTBLK = 15,
     /// No such device: the object cannot be mapped.
     /// Device or resource busy: a mount point cannot be removed.
     BUSY = 16,
@@ -627,6 +634,32 @@ pub const PROT = struct {
 pub const MREMAP = struct {
     pub const MAYMOVE = 1;
     pub const FIXED = 2;
+};
+
+/// `mount` flags: those it takes (the rest are `EINVAL`).
+pub const MS = struct {
+    pub const RDONLY = 1;
+    pub const NOSUID = 2;
+    pub const NODEV = 4;
+    pub const NOEXEC = 8;
+    pub const SILENT = 0x8000;
+    pub const NOATIME = 0x400;
+    pub const NODIRATIME = 0x800;
+    pub const RELATIME = 0x200000;
+    /// The bits that ask for nothing a read-only volume does not do already.
+    pub const ACCEPTED = RDONLY | NOSUID | NODEV | NOEXEC | SILENT | NOATIME | NODIRATIME | RELATIME;
+    /// The magic number old programs put in the high half (ignored, as on Linux).
+    pub const MGC_MASK = 0xFFFF_0000;
+    pub const MGC_VAL = 0xC0ED_0000;
+};
+
+/// `umount2` flags: `UMOUNT_NOFOLLOW` is taken; forcing, detaching and
+/// expiring are not (`EINVAL`).
+pub const UMOUNT = struct {
+    pub const FORCE = 1;
+    pub const DETACH = 2;
+    pub const EXPIRE = 4;
+    pub const NOFOLLOW = 8;
 };
 
 /// `mmap` flags.

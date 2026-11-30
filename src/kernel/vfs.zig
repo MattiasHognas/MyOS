@@ -42,6 +42,9 @@ pub const Error = error{
     CrossDevice,
     /// Forbidden for this file (a sealed memory object: `memfd.zig`).
     NotPermitted,
+    /// The device failed, or what is on it is damaged (a filesystem on a
+    /// disk: `fs/fatfs.zig`).
+    Io,
 };
 
 /// Longest name of one file or directory, as on Linux.
@@ -56,7 +59,39 @@ const Mount = struct {
 /// More mounts than a small system has; the table is searched in full
 /// for every path.
 pub const MAX_MOUNTS = 8;
-var mounts: [MAX_MOUNTS]?Mount = @splat(null);
+
+/// A place in the mount table. Mounts come and go while other CPUs walk
+/// paths through the table, without a lock: each slot has a word that
+/// says whether it holds a mount, and counts the calls using it. A call
+/// pins a slot (the count up, only while it holds a mount) before it reads
+/// it, and unpins it when it is done with the mount and its filesystem;
+/// `unmount` empties a slot only when the count is 0, in the same atomic
+/// step, so a pinned mount, its path and its filesystem stay as they are.
+/// `mount` fills an empty slot before it says it holds a mount.
+const Slot = struct {
+    state: std.atomic.Value(u32) = .init(0),
+    mount: Mount = undefined,
+};
+
+/// The slot holds a mount (and the low bits count its users).
+const LIVE: u32 = 1 << 31;
+/// The slot is being filled.
+const FILLING: u32 = 1 << 30;
+
+var slots: [MAX_MOUNTS]Slot = @splat(.{});
+
+/// The mount in `s`, with one more user, or null if it holds none.
+fn pin(s: *Slot) ?*const Mount {
+    var st = s.state.load(.acquire);
+    while (st & LIVE != 0) {
+        st = s.state.cmpxchgWeak(st, st + 1, .acquire, .acquire) orelse return &s.mount;
+    }
+    return null;
+}
+
+fn unpin(s: *Slot) void {
+    _ = s.state.fetchSub(1, .release);
+}
 
 /// What is in a directory, one entry at a time.
 pub const DirEntry = struct {
@@ -73,13 +108,25 @@ pub const Node = struct {
     ctx: usize,
     /// Operations implemented by the node's filesystem.
     ops: *const Ops,
+    /// Its inode number, for a filesystem that has numbers that stay the
+    /// same each time a file is looked up (one on a disk); 0: `ctx` is it.
+    ino: u64 = 0,
 };
+
+/// The file's inode number: what tells it from every other file.
+pub fn inoOf(node: *const Node) u64 {
+    return if (node.ino != 0) node.ino else node.ctx;
+}
 
 /// Operations a filesystem implements for its nodes.
 pub const Ops = struct {
     /// Copy up to `buf.len` bytes starting at `offset` into `buf`. Returns the
     /// number of bytes copied, or 0 at or past the end of the file.
     read: *const fn (node: *const Node, offset: u64, buf: []u8) usize,
+    /// `read` for a file whose reads can fail (one on a disk): the error
+    /// instead of a short count. `read` is then what it gives, with 0 for
+    /// an error, for callers that cannot tell one.
+    read_checked: ?*const fn (node: *const Node, offset: u64, buf: []u8) Error!usize = null,
     /// Write `data` at `offset`, growing the file as needed, and return
     /// the bytes written. Null for a file that cannot be written.
     write: ?*const fn (node: *const Node, offset: u64, data: []const u8) Error!usize = null,
@@ -192,38 +239,45 @@ pub const Fs = struct {
     owner_of: ?*const fn (ctx: *anyopaque, path: []const u8) ?[2]u32 = null,
     set_owner: ?*const fn (ctx: *anyopaque, path: []const u8, uid: ?u32, gid: ?u32) Error!void = null,
     link: ?*const fn (ctx: *anyopaque, old: []const u8, new: []const u8) Error!void = null,
+    /// Whether something of the filesystem is in use (a file of it open),
+    /// so that it cannot be unmounted. Null: it never is.
+    busy: ?*const fn (ctx: *anyopaque) bool = null,
 };
 
 /// The permission bits of what `path` names, where its filesystem keeps
 /// them (null elsewhere).
 pub fn modeOf(path: []const u8) ?u16 {
     const at = resolve(path) orelse return null;
-    const f = at.fs.mode_of orelse return null;
-    return f(at.fs.ctx, at.rest);
+    defer at.done();
+    const f = at.fs().mode_of orelse return null;
+    return f(at.fs().ctx, at.rest);
 }
 
 /// Give what `path` names the permission bits `mode`. `error.ReadOnly`
 /// where they are not kept.
 pub fn setMode(path: []const u8, mode: u16) Error!void {
     const at = resolve(path) orelse return error.NotFound;
-    const f = at.fs.set_mode orelse return error.ReadOnly;
-    return f(at.fs.ctx, at.rest, mode);
+    defer at.done();
+    const f = at.fs().set_mode orelse return error.ReadOnly;
+    return f(at.fs().ctx, at.rest, mode);
 }
 
 /// The owner and group of what `path` names, where its filesystem keeps
 /// them (null elsewhere: the image's files are root's).
 pub fn ownerOf(path: []const u8) ?[2]u32 {
     const at = resolve(path) orelse return null;
-    const f = at.fs.owner_of orelse return null;
-    return f(at.fs.ctx, at.rest);
+    defer at.done();
+    const f = at.fs().owner_of orelse return null;
+    return f(at.fs().ctx, at.rest);
 }
 
 /// Give what `path` names an owner and group. `error.ReadOnly` where they
 /// are not kept.
 pub fn setOwner(path: []const u8, uid: ?u32, gid: ?u32) Error!void {
     const at = resolve(path) orelse return error.NotFound;
-    const f = at.fs.set_owner orelse return error.ReadOnly;
-    return f(at.fs.ctx, at.rest, uid, gid);
+    defer at.done();
+    const f = at.fs().set_owner orelse return error.ReadOnly;
+    return f(at.fs().ctx, at.rest, uid, gid);
 }
 
 /// The same through a file's node (`fchown`).
@@ -241,61 +295,112 @@ pub fn setNodeMode(node: *const Node, mode: u16) Error!void {
 /// Make a symbolic link at `path` to `target` (stored as given).
 pub fn symlink(path: []const u8, target: []const u8) Error!void {
     const at = resolve(path) orelse return error.NotFound;
-    const f = at.fs.symlink orelse return error.ReadOnly;
-    return f(at.fs.ctx, at.rest, target);
+    defer at.done();
+    const f = at.fs().symlink orelse return error.ReadOnly;
+    return f(at.fs().ctx, at.rest, target);
 }
 
 /// Give the file at `old` the second name `new`, in the same filesystem.
 pub fn link(old: []const u8, new: []const u8) Error!void {
     const from = resolve(old) orelse return error.NotFound;
+    defer from.done();
     const to = resolve(new) orelse return error.NotFound;
-    if (from.fs.ctx != to.fs.ctx or from.skipped != to.skipped) return error.CrossDevice;
-    const f = from.fs.link orelse return error.ReadOnly;
-    return f(from.fs.ctx, from.rest, to.rest);
+    defer to.done();
+    if (from.fs().ctx != to.fs().ctx or from.skipped() != to.skipped()) return error.CrossDevice;
+    const f = from.fs().link orelse return error.ReadOnly;
+    return f(from.fs().ctx, from.rest, to.rest);
 }
 
 /// The number of the FIFO at `path` (normalized, absolute), or null if
 /// there is none.
 pub fn fifoAt(path: []const u8) ?u64 {
     const at = resolve(path) orelse return null;
-    const f = at.fs.fifo_at orelse return null;
-    return f(at.fs.ctx, at.rest);
+    defer at.done();
+    const f = at.fs().fifo_at orelse return null;
+    return f(at.fs().ctx, at.rest);
 }
 
 /// Make a FIFO at `path`, known as `id`. `error.ReadOnly` on a filesystem
 /// that cannot have one.
 pub fn makeFifo(path: []const u8, id: u64) Error!void {
     const at = resolve(path) orelse return error.NotFound;
-    const f = at.fs.mkfifo orelse return error.ReadOnly;
-    return f(at.fs.ctx, at.rest, id);
+    defer at.done();
+    const f = at.fs().mkfifo orelse return error.ReadOnly;
+    return f(at.fs().ctx, at.rest, id);
 }
 
 /// Mount `fs` as the root filesystem, replacing any previous one. The
-/// kernel calls this once during boot.
+/// kernel calls this during boot, and tests do, with nothing else using
+/// the root meanwhile (it waits until nothing does).
 pub fn mountRoot(fs: Fs) void {
-    for (&mounts) |*slot| {
-        if (slot.*) |m| {
-            if (m.path.len == 1) slot.* = null;
-        }
+    for (&slots) |*s| {
+        const m = pin(s) orelse continue;
+        const is_root = m.path.len == 1;
+        unpin(s);
+        if (!is_root) continue;
+        while (s.state.cmpxchgWeak(LIVE, FILLING, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+        s.mount = .{ .path = "/", .fs = fs };
+        s.state.store(LIVE, .release);
+        return;
     }
-    mount("/", fs) catch unreachable; // a slot was just freed, or none was taken
+    mount("/", fs) catch unreachable; // the first mount
 }
 
-/// Mount `fs` at `path`, which must be normalized and stay valid. Paths
-/// at and below it go to `fs` from now on, whatever was there before.
+/// Mount `fs` at `path`, which must be normalized and stay valid until it
+/// is unmounted. Paths at and below it go to `fs` from now on, whatever
+/// was there before.
 pub fn mount(path: []const u8, fs: Fs) error{TooManyMounts}!void {
-    for (&mounts) |*slot| {
-        if (slot.* == null) {
-            slot.* = .{ .path = path, .fs = fs };
-            return;
-        }
+    for (&slots) |*s| {
+        if (s.state.cmpxchgStrong(0, FILLING, .acquire, .monotonic) != null) continue;
+        s.mount = .{ .path = path, .fs = fs };
+        s.state.store(LIVE, .release);
+        return;
     }
     return error.TooManyMounts;
 }
 
+pub const UnmountError = error{
+    /// Nothing is mounted at the path.
+    NotMounted,
+    /// A call is using the filesystem right now, the filesystem says it
+    /// is in use (`Fs.busy`: a file of it is open), or another filesystem
+    /// is mounted below it.
+    Busy,
+};
+
+/// Remove the mount at `path` (normalized), and return its filesystem for
+/// the caller to take apart: nothing reaches it through the table any
+/// more. Calls to `mount` and `unmount` must not be made at once (the
+/// kernel's mount call holds a lock); calls walking paths may be. While
+/// an unmount that turns out to be `Busy` asks the filesystem, paths below
+/// the mount point go to the filesystem it is on, for that moment.
+pub fn unmount(path: []const u8) UnmountError!Fs {
+    var found: ?*Slot = null;
+    for (&slots) |*s| {
+        const m = pin(s) orelse continue;
+        defer unpin(s);
+        if (std.mem.eql(u8, m.path, path)) {
+            found = s;
+        } else if (m.path.len > path.len and within(m.path, path)) return error.Busy;
+    }
+    const s = found orelse return error.NotMounted;
+    // No users, in the same step: no call is inside the filesystem, and
+    // none can start.
+    if (s.state.cmpxchgStrong(LIVE, FILLING, .acquire, .monotonic) != null) return error.Busy;
+    const fs = s.mount.fs;
+    if (fs.busy) |busy| {
+        if (busy(fs.ctx)) {
+            s.state.store(LIVE, .release);
+            return error.Busy;
+        }
+    }
+    s.state.store(0, .release);
+    return fs;
+}
+
 /// Remove every mount: for tests.
 pub fn unmountAll() void {
-    mounts = @splat(null);
+    slots = @splat(.{});
 }
 
 /// Whether `path` is `dir` or below it. Both normalized.
@@ -304,22 +409,48 @@ fn within(path: []const u8, dir: []const u8) bool {
     return std.mem.startsWith(u8, path, dir) and (path.len == dir.len or path[dir.len] == '/');
 }
 
-/// The filesystem `path` belongs to and the path inside it (which starts
-/// with a slash; the mount point itself is "/").
-fn resolve(path: []const u8) ?struct { fs: *const Fs, rest: []const u8, skipped: usize } {
+/// Where a path is: the mount (pinned until `done`) and the path inside
+/// its filesystem (which starts with a slash; the mount point itself is
+/// "/"). Small, since every call that takes a path keeps one in its frame.
+const At = struct {
+    slot: *Slot,
+    rest: []const u8,
+
+    fn fs(at: *const At) *const Fs {
+        return &at.slot.mount.fs;
+    }
+
+    /// How much of a path the mount point takes: nothing for the root.
+    fn skipped(at: *const At) usize {
+        const p = at.slot.mount.path;
+        return if (p.len == 1) 0 else p.len;
+    }
+
+    fn done(at: *const At) void {
+        unpin(at.slot);
+    }
+};
+
+/// The filesystem `path` belongs to: the one mounted at its longest
+/// matching prefix.
+fn resolve(path: []const u8) ?At {
     if (path.len == 0 or path[0] != '/') return null;
+    var best: ?*Slot = null;
+    var best_len: usize = 0;
+    for (&slots) |*s| {
+        const m = pin(s) orelse continue;
+        if (within(path, m.path) and (best == null or m.path.len > best_len)) {
+            if (best) |b| unpin(b);
+            best = s;
+            best_len = m.path.len;
+        } else unpin(s);
+    }
+    const s = best orelse return null;
     // By pointer: a mount is large (all of a filesystem's functions), and
     // copies of the table would fill a kernel stack frame.
-    var best: ?*const Mount = null;
-    for (&mounts) |*slot| {
-        const m = &(slot.* orelse continue);
-        if (within(path, m.path) and (best == null or m.path.len > best.?.path.len)) best = m;
-    }
-    const m = best orelse return null;
-    // How much of a path the mount point takes: nothing for the root.
-    const skipped = if (m.path.len == 1) 0 else m.path.len;
-    const rest = path[skipped..];
-    return .{ .fs = &m.fs, .rest = if (rest.len == 0) "/" else rest, .skipped = skipped };
+    const m = &s.mount;
+    const rest = path[if (m.path.len == 1) 0 else m.path.len..];
+    return .{ .slot = s, .rest = if (rest.len == 0) "/" else rest };
 }
 
 /// Look up the file at `path`. Returns null if there is none (or it is a
@@ -327,7 +458,8 @@ fn resolve(path: []const u8) ?struct { fs: *const Fs, rest: []const u8, skipped:
 /// given to `release`.
 pub fn lookup(path: []const u8) ?Node {
     const at = resolve(path) orelse return null;
-    return at.fs.lookup(at.fs.ctx, at.rest);
+    defer at.done();
+    return at.fs().lookup(at.fs().ctx, at.rest);
 }
 
 /// Let go of a node from `lookup` or `create`.
@@ -369,9 +501,20 @@ pub fn truncate(node: *const Node, size: u64) Error!void {
 /// Whether `path` is a mount point or has one below it: such a directory
 /// stays where and what it is.
 fn holdsMount(path: []const u8) bool {
-    for (mounts) |slot| {
-        const m = slot orelse continue;
+    for (&slots) |*s| {
+        const m = pin(s) orelse continue;
+        defer unpin(s);
         if (m.path.len > 1 and within(m.path, path)) return true;
+    }
+    return false;
+}
+
+/// Whether a filesystem is mounted at `path` itself.
+pub fn isMountPoint(path: []const u8) bool {
+    for (&slots) |*s| {
+        const m = pin(s) orelse continue;
+        defer unpin(s);
+        if (std.mem.eql(u8, m.path, path)) return true;
     }
     return false;
 }
@@ -379,49 +522,56 @@ fn holdsMount(path: []const u8) bool {
 /// Whether the filesystem `path` belongs to can be changed.
 pub fn isWritablePath(path: []const u8) bool {
     const at = resolve(path) orelse return false;
-    return at.fs.create != null;
+    defer at.done();
+    return at.fs().create != null;
 }
 
 /// Make an empty file at `path`; `error.Exists` if anything is there.
 /// The node is to be released like one from `lookup`.
 pub fn create(path: []const u8) Error!Node {
     const at = resolve(path) orelse return error.NotFound;
-    const f = at.fs.create orelse return error.ReadOnly;
+    defer at.done();
+    const f = at.fs().create orelse return error.ReadOnly;
     if (at.rest.len == 1) return error.Exists; // a mount point is a directory
-    return f(at.fs.ctx, at.rest);
+    return f(at.fs().ctx, at.rest);
 }
 
 pub fn mkdir(path: []const u8) Error!void {
     const at = resolve(path) orelse return error.NotFound;
+    defer at.done();
     if (at.rest.len == 1 or isDirectory(path)) return error.Exists;
-    const f = at.fs.mkdir orelse return error.ReadOnly;
-    return f(at.fs.ctx, at.rest);
+    const f = at.fs().mkdir orelse return error.ReadOnly;
+    return f(at.fs().ctx, at.rest);
 }
 
 /// Remove the file at `path`.
 pub fn unlink(path: []const u8) Error!void {
     const at = resolve(path) orelse return error.NotFound;
+    defer at.done();
     if (holdsMount(path)) return error.IsDirectory;
-    const f = at.fs.unlink orelse return if (lookupExists(path) or isLink(path)) error.ReadOnly else if (isDirectory(path)) error.IsDirectory else error.NotFound;
-    return f(at.fs.ctx, at.rest);
+    const f = at.fs().unlink orelse return if (lookupExists(path) or isLink(path)) error.ReadOnly else if (isDirectory(path)) error.IsDirectory else error.NotFound;
+    return f(at.fs().ctx, at.rest);
 }
 
 /// Remove the empty directory at `path`.
 pub fn rmdir(path: []const u8) Error!void {
     const at = resolve(path) orelse return error.NotFound;
+    defer at.done();
     if (holdsMount(path)) return error.Busy;
-    const f = at.fs.rmdir orelse return if (isDirectory(path)) error.ReadOnly else if (lookupExists(path)) error.NotDirectory else error.NotFound;
-    return f(at.fs.ctx, at.rest);
+    const f = at.fs().rmdir orelse return if (isDirectory(path)) error.ReadOnly else if (lookupExists(path)) error.NotDirectory else error.NotFound;
+    return f(at.fs().ctx, at.rest);
 }
 
 /// Give what is at `old` the name `new`, within one filesystem.
 pub fn rename(old: []const u8, new: []const u8) Error!void {
     const from = resolve(old) orelse return error.NotFound;
+    defer from.done();
     const to = resolve(new) orelse return error.NotFound;
+    defer to.done();
     if (holdsMount(old) or holdsMount(new)) return error.Busy;
-    if (from.fs.ctx != to.fs.ctx or from.skipped != to.skipped) return error.CrossDevice;
-    const f = from.fs.rename orelse return if (lookupExists(old) or isDirectory(old) or isLink(old)) error.ReadOnly else error.NotFound;
-    return f(from.fs.ctx, from.rest, to.rest);
+    if (from.fs().ctx != to.fs().ctx or from.skipped() != to.skipped()) return error.CrossDevice;
+    const f = from.fs().rename orelse return if (lookupExists(old) or isDirectory(old) or isLink(old)) error.ReadOnly else error.NotFound;
+    return f(from.fs().ctx, from.rest, to.rest);
 }
 
 fn lookupExists(path: []const u8) bool {
@@ -434,20 +584,21 @@ fn lookupExists(path: []const u8) bool {
 /// is below, or what its filesystem says is one.
 pub fn isDirectory(path: []const u8) bool {
     const at = resolve(path) orelse return false;
+    defer at.done();
     if (at.rest.len == 1) return true; // the root of a filesystem
-    for (mounts) |slot| {
-        const m = slot orelse continue;
+    for (&slots) |*s| {
+        const m = pin(s) orelse continue;
+        defer unpin(s);
         if (m.path.len > path.len and within(m.path, path)) return true;
     }
-    const is_dir = at.fs.is_dir orelse return false;
-    return is_dir(at.fs.ctx, at.rest);
+    const is_dir = at.fs().is_dir orelse return false;
+    return is_dir(at.fs().ctx, at.rest);
 }
 
-/// The name mount `index` puts into the directory `dir`: the part of its
-/// path right after `dir`, whether the mount point is that or lies
-/// further down. Null if there is no such mount or it is not below `dir`.
-fn mountNameIn(index: usize, dir: []const u8) ?[]const u8 {
-    const m = mounts[index] orelse return null;
+/// The name mount `m` (pinned) puts into the directory `dir`: the part of
+/// its path right after `dir`, whether the mount point is that or lies
+/// further down. Null if it is not below `dir`.
+fn mountNameIn(m: *const Mount, dir: []const u8) ?[]const u8 {
     if (m.path.len <= dir.len or !within(m.path, dir)) return null;
     const rest = m.path[(if (dir.len == 1) 1 else dir.len + 1)..];
     return rest[0 .. std.mem.indexOfScalar(u8, rest, '/') orelse rest.len];
@@ -463,33 +614,45 @@ const MOUNTS_PHASE: u64 = 1 << 63;
 /// not have itself. Start with `cookie` 0.
 pub fn next(dir: []const u8, cookie: *u64, name_buf: []u8) ?DirEntry {
     const at = resolve(dir) orelse return null;
+    defer at.done();
     if (cookie.* & MOUNTS_PHASE == 0) {
-        if (at.fs.next) |next_fn| {
-            if (next_fn(at.fs.ctx, at.rest, cookie, name_buf)) |entry| return entry;
+        if (at.fs().next) |next_fn| {
+            if (next_fn(at.fs().ctx, at.rest, cookie, name_buf)) |entry| return entry;
         }
         cookie.* = MOUNTS_PHASE;
     }
+    return nextMount(&at, dir, cookie, name_buf);
+}
+
+/// `next` once the filesystem's own entries are done: the mount points.
+/// A function of its own, so that its frame is not under the
+/// filesystem's (which can be deep: one on a disk reads it).
+noinline fn nextMount(at: *const At, dir: []const u8, cookie: *u64, name_buf: []u8) ?DirEntry {
     var index: usize = @intCast(cookie.* & ~MOUNTS_PHASE);
-    while (index < mounts.len) {
-        defer index += 1;
-        const name = mountNameIn(index, dir) orelse continue;
+    while (index < slots.len) : (index += 1) {
+        const s = &slots[index];
+        const m = pin(s) orelse continue;
+        defer unpin(s);
+        const name = mountNameIn(m, dir) orelse continue;
         if (name.len > name_buf.len) continue;
         // Once only: not if a mount earlier in the table gives the same
         // name, nor if the filesystem has listed a directory of that name.
         var seen = false;
-        for (0..index) |earlier| {
-            if (mountNameIn(earlier, dir)) |other| seen = seen or std.mem.eql(u8, other, name);
+        for (slots[0..index]) |*e| {
+            const other = pin(e) orelse continue;
+            defer unpin(e);
+            if (mountNameIn(other, dir)) |n| seen = seen or std.mem.eql(u8, n, name);
         }
         if (seen) continue;
-        if (at.fs.is_dir) |is_dir| {
-            const end = @intFromPtr(name.ptr) + name.len - @intFromPtr(mounts[index].?.path.ptr);
-            if (is_dir(at.fs.ctx, mounts[index].?.path[at.skipped..end])) continue;
+        if (at.fs().is_dir) |is_dir| {
+            const end = @intFromPtr(name.ptr) + name.len - @intFromPtr(m.path.ptr);
+            if (is_dir(at.fs().ctx, m.path[at.skipped()..end])) continue;
         }
         @memcpy(name_buf[0..name.len], name);
         cookie.* = MOUNTS_PHASE | (index + 1);
         return .{ .name = name_buf[0..name.len], .kind = .directory };
     }
-    cookie.* = MOUNTS_PHASE | mounts.len;
+    cookie.* = MOUNTS_PHASE | slots.len;
     return null;
 }
 
@@ -497,9 +660,10 @@ pub fn next(dir: []const u8, cookie: *u64, name_buf: []u8) ?DirEntry {
 /// part already followed) points to, or null if it is not one.
 pub fn readLink(path: []const u8, buf: []u8) ?usize {
     const at = resolve(path) orelse return null;
+    defer at.done();
     if (at.rest.len == 1) return null; // a mount point is a directory
-    const f = at.fs.readlink orelse return null;
-    return f(at.fs.ctx, at.rest, buf);
+    const f = at.fs().readlink orelse return null;
+    return f(at.fs().ctx, at.rest, buf);
 }
 
 /// Whether `path` is a symbolic link.
@@ -620,4 +784,10 @@ pub fn normalize(out: []u8, base: []const u8, path: []const u8) Error![]const u8
 /// number of bytes read, or 0 if `offset` is at or beyond the end of the file.
 pub fn read(node: *const Node, offset: u64, buf: []u8) usize {
     return node.ops.read(node, offset, buf);
+}
+
+/// `read`, with the error of a file whose reads can fail (`error.Io`).
+pub fn readChecked(node: *const Node, offset: u64, buf: []u8) Error!usize {
+    const f = node.ops.read_checked orelse return node.ops.read(node, offset, buf);
+    return f(node, offset, buf);
 }

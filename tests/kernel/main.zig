@@ -2167,19 +2167,26 @@ fn nvmeRead() TestError!void {
 /// so a read of all of it is cut in three by the block device's adapter.
 var block_buf: [16 * 512]u8 = undefined;
 
-/// The test disk's layout (build.zig makes it with `tools/mkgpt`): 8 MiB,
-/// partition 1 from block 2048 to 6143, partition 2 from 6144 to 14335,
-/// the first and last block of each marked.
-const test_disk_blocks = 16384;
+/// The test disk's layout (build.zig makes it with `tools/mkgpt`): 64 MiB,
+/// partition 1 from block 2048 to 6143, partition 2 from 6144 to 112639,
+/// the first and last block of each marked; then `tools/mkfat` makes the
+/// second a FAT32 volume, whose boot sector takes its first block (its
+/// last is in a cluster no file uses, and keeps the mark).
+const test_disk_blocks = 131072;
 const part1_first = 2048;
 const part1_last = 6143;
 const part2_first = 6144;
-const part2_last = 14335;
+const part2_last = 112639;
 
 /// The line `tools/mkgpt --mark` writes at the start of a partition's
 /// first or last block.
 fn mark(buf: []u8, number: usize, last: bool) []const u8 {
     return std.fmt.bufPrint(buf, "mkgpt: the {s} block of partition {d}\n", .{ if (last) "last" else "first", number }) catch unreachable;
+}
+
+/// Whether `b` is the boot sector `tools/mkfat` writes.
+fn isFatBootSector(b: []const u8) bool {
+    return std.mem.eql(u8, b[3..11], "MSWIN4.1") and std.mem.eql(u8, b[82..90], "FAT32   ") and b[510] == 0x55 and b[511] == 0xAA;
 }
 
 /// The NVMe disk as the block device `nvme0n1`: its geometry, reads of
@@ -2201,7 +2208,7 @@ fn blockDeviceNvme() TestError!void {
         try check(std.mem.eql(u8, page_buf[0..512], block_buf[i * 512 ..][0..512]));
     }
     try check(std.mem.startsWith(u8, block_buf[7 * 512 ..], mark(&text, 1, true)));
-    try check(std.mem.startsWith(u8, block_buf[8 * 512 ..], mark(&text, 2, false)));
+    try check(isFatBootSector(block_buf[8 * 512 ..][0..512]));
     d.read(0, 1, block_buf[0..512]) catch return error.Failed;
     try check(std.mem.startsWith(u8, &block_buf, "Hello from the NVMe test disk!"));
     d.read(d.blocks - 1, 1, block_buf[0..512]) catch return error.Failed; // the backup GPT header
@@ -2236,7 +2243,7 @@ fn blockDeviceGpt() TestError!void {
     one.read(one.blocks - 1, 1, b) catch return error.Failed;
     try check(std.mem.startsWith(u8, b, mark(&text, 1, true)));
     two.read(0, 1, b) catch return error.Failed;
-    try check(std.mem.startsWith(u8, b, mark(&text, 2, false)));
+    try check(isFatBootSector(b)); // the FAT32 volume on it
     two.read(two.blocks - 1, 1, b) catch return error.Failed;
     try check(std.mem.startsWith(u8, b, mark(&text, 2, true)));
     // The same block through the disk.
@@ -2256,17 +2263,19 @@ fn blockDeviceGpt() TestError!void {
     }
 }
 
-/// Blocks of the test disk no other case reads: inside the second
-/// partition, after its first block (a mark). `nvmeWrites` uses the first
-/// 2101 of them, `nvmeParallel` the 2048 from `parallel_first`.
-const scratch_first = part2_first + 1;
+/// Blocks of the test disk no other case reads: near the end of the second
+/// partition, in clusters of its FAT32 volume that no file uses (its files
+/// are at the start). `nvmeWrites` uses the first 2101 of them,
+/// `nvmeParallel` the 2048 from `parallel_first`.
+const scratch_first = part2_last - 6000;
 const parallel_first = scratch_first + 2200;
 
 /// Read-only kernel memory, which the controller must never be asked to
 /// write into.
 const read_only_block: [512]u8 = @splat(0x5A);
 
-/// The four marks `tools/mkgpt --mark` left are still where they were.
+/// The marks `tools/mkgpt --mark` left, and the FAT32 boot sector that
+/// took the place of the second partition's first, are still where they were.
 fn marksIntact() TestError!void {
     const one = helpers.blockDevice("nvme0n1p1") orelse return error.Failed;
     const two = helpers.blockDevice("nvme0n1p2") orelse return error.Failed;
@@ -2274,7 +2283,8 @@ fn marksIntact() TestError!void {
     const b = page_buf[0..512];
     for ([_]*const helpers.BlockDevice{ one, two }, 1..) |p, number| {
         p.read(0, 1, b) catch return error.Failed;
-        try check(std.mem.startsWith(u8, b, mark(&text, number, false)));
+        // The second partition's first block is its FAT32 volume's boot sector.
+        try check(if (number == 2) isFatBootSector(b) else std.mem.startsWith(u8, b, mark(&text, number, false)));
         p.read(p.blocks - 1, 1, b) catch return error.Failed;
         try check(std.mem.startsWith(u8, b, mark(&text, number, true)));
     }
@@ -2459,6 +2469,86 @@ fn nvmeTimeout() TestError!void {
 /// partitions are registered, are written through into the right blocks
 /// and no further, and the registry refuses what it must. Nothing is
 /// left allocated.
+/// The byte at `offset` of `data/pattern.bin` on the test disk's FAT32
+/// volume (`tools/mkfat --pattern`, `patternByte`).
+fn patternByte(offset: u64) u8 {
+    const x = offset *% 0x9E37_79B1;
+    return @truncate((x >> 24) ^ (offset >> 9));
+}
+
+var fat_buf: [307200]u8 = undefined;
+var fat_names: [512]u8 = undefined;
+
+/// The FAT32 volume on the test disk's second partition (`tools/mkfat`,
+/// from `tests/fixtures/fat`), mounted at /mnt through NVMe and read
+/// through the VFS: files of every kind of name, a file of 600 clusters
+/// in pieces of every size, listings, busy while a file is held; then
+/// unmounted, with the kernel's memory as it was.
+fn fatVolume() TestError!void {
+    const fatfs = helpers.fatfs;
+    const vfs = helpers.Vfs;
+    // Once first: the heap's caches grow to what a mount takes.
+    fatfs.mount("nvme0n1p2", "/mnt") catch return error.Failed;
+    fatfs.unmount("/mnt") catch return error.Failed;
+    const memory = helpers.footprint();
+
+    fatfs.mount("nvme0n1p2", "/mnt") catch return error.Failed;
+    try check(fatfs.mountedCount() == 1);
+    // Refused: the device again, the directory again, no FAT32, no device.
+    try check(fatfs.mount("nvme0n1p2", "/media") == error.Busy);
+    try check(fatfs.mount("nvme0n1p1", "/mnt") == error.Busy);
+    try check(fatfs.mount("nvme0n1p1", "/media") == error.NotFat32);
+    try check(fatfs.mount("nvme9n9", "/media") == error.NoDevice);
+    try check(fatfs.unmount("/media") == error.NotMounted);
+
+    const small = page_buf[0..512];
+    try check(std.mem.eql(u8, helpers.vfsContents("/mnt/README.TXT", small, 256) orelse "", "Hello from a FAT32 volume.\n"));
+    try check(std.mem.eql(u8, helpers.vfsContents("/mnt/notes.txt", small, 256) orelse "", "lower case, kept short\n"));
+    try check(std.mem.eql(u8, helpers.vfsContents("/mnt/a file with a LONG name.txt", small, 256) orelse "", "long names work\n"));
+    try check(std.mem.eql(u8, helpers.vfsContents("/mnt/Ünïcödé ñame.txt", small, 256) orelse "", "non-ASCII names work\n"));
+    try check(std.mem.eql(u8, helpers.vfsContents("/mnt/docs/guide/deep/nested file.md", small, 256) orelse "", "three levels down\n"));
+    try check(std.mem.eql(u8, helpers.vfsContents("/mnt/empty.dat", small, 256) orelse "x", ""));
+    try check(vfs.lookup("/mnt/docs") == null and vfs.isDirectory("/mnt/docs/guide") and !vfs.isDirectory("/mnt/README.TXT"));
+    for ([_]usize{ 256, 4096, 5000, fat_buf.len }) |piece| {
+        @memset(&fat_buf, 0);
+        const data = helpers.vfsContents("/mnt/data/pattern.bin", &fat_buf, piece) orelse return error.Failed;
+        try check(data.len == fat_buf.len);
+        for (data, 0..) |b, i| if (b != patternByte(i)) return error.Failed;
+    }
+    try check(std.mem.eql(u8, helpers.vfsListing("/mnt", &fat_names), "A file with a long name.txt|MixedCase.Txt|README.TXT|docs|empty.dat|notes.txt|Ünïcödé ñame.txt|data"));
+    try check(std.mem.eql(u8, helpers.vfsListing("/mnt/docs/guide", &fat_names), "deep"));
+    // The node holds the volume: not unmounted while it is held.
+    const node = vfs.lookup("/mnt/data/pattern.bin") orelse return error.Failed;
+    try check(vfs.inoOf(&node) != 0 and vfs.inoOf(&node) != node.ctx);
+    try check(fatfs.unmount("/mnt") == error.Busy);
+    try check(helpers.vfsContents("/mnt/README.TXT", small, 256) != null); // still there
+    var piece: [16]u8 = undefined;
+    try check((vfs.readChecked(&node, 300_000, &piece) catch 0) == 16 and piece[0] == patternByte(300_000));
+    try check(vfs.write(&node, 0, "x") == error.ReadOnly);
+    if (vfs.create("/mnt/new")) |made| {
+        vfs.release(&made);
+        return error.Failed;
+    } else |e| try check(e == error.ReadOnly);
+    vfs.release(&node);
+    fatfs.unmount("/mnt") catch return error.Failed;
+    try check(fatfs.mountedCount() == 0);
+    try check(vfs.lookup("/mnt/README.TXT") == null and vfs.isDirectory("/mnt"));
+    try check(std.mem.eql(u8, helpers.vfsListing("/mnt", &fat_names), ""));
+    try expectFootprint(memory);
+}
+
+/// `/test/fat` mounts the volume with `mount(2)`, walks it with the
+/// ordinary calls and unmounts it; the kernel's memory is as it was.
+fn fatProgram() TestError!void {
+    _ = helpers.runProgram("/test/fat"); // warmed up
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/fat") orelse return error.Failed;
+    if (code != 0) report("/test/fat failed check", code);
+    try check(code == 0);
+    try check(helpers.fatfs.mountedCount() == 0);
+    try expectFootprint(memory);
+}
+
 fn blockDeviceMemory() TestError!void {
     // The disk is made (and its table read) after the footprint is taken:
     // the registry's entries and the disk's bytes are static, so the
@@ -2871,6 +2961,8 @@ fn runCases() noreturn {
         },
         .{ .name = "block device: the NVMe disk", .func = blockDeviceNvme },
         .{ .name = "block device: GPT partitions of the NVMe disk", .func = blockDeviceGpt },
+        .{ .name = "FAT32: the test disk's volume mounted at /mnt and read through the VFS", .func = fatVolume },
+        .{ .name = "FAT32: mount(2), the ordinary calls on the volume, EROFS, umount2 (ring 3)", .func = fatProgram },
         .{ .name = "block device: a partitioned disk in memory", .func = blockDeviceMemory },
         .{ .name = "NVMe writes read back: sizes past the largest transfer, page offsets, PRP lists, the ends of the disk and partitions, flush, errors", .func = nvmeWrites },
         .{ .name = "NVMe from several threads at once: own blocks, own patterns, several commands in flight", .func = nvmeParallel },
