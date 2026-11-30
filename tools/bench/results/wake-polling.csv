@@ -1,0 +1,15 @@
+# 2026-11-30T09:15Z commit c47cdb2 (before) and with a polling CPU saying so until it holds the scheduler lock (after), 4 CPUs under KVM (AMD Ryzen 9 9950X3D 16-Core Processor), MyOS only (run.sh --myos-only), a busy host (load 2 to 8)
+# MyOS: ReleaseSafe; UMIP on, SMEP on, SMAP on; guard pages, user-copy checks, KASLR
+# The median of the runs' medians, ns per operation. Runs: http_aspnet before 13826 14260 15490 (1), 12203 11937 12076 (2), 13637 13798 14642 (4); after 6867 7078 6973 (1), 11451 12326 11879 (2), 14077 14236 14491 (4).
+# http_go before 15551 13061 12133 14287 19498 12396 (1), 16977 16972 16926 17093 19615 16612 (2), 12556 12722 12841 13116 12699 12693 (4); after 22665 12873 13277 15454 20745 12779 14311 10365 (1), 9057 8044 10755 8331 19763 7932 7881 8197 (2), 12856 11497 16771 11657 17302 13101 11708 11766 (4).
+# tcp_connect before 16089 16625 (1), 26656 26740 (2), 36484 32354 (4); after 11272 11156 (1), 19330 18933 (2), 30938 37148 (4).
+name,copies,myos_before_ns,myos_after_ns,after_vs_before
+http_aspnet,1,14260,6973,0.49
+http_aspnet,2,12076,11879,0.98
+http_aspnet,4,13798,14236,1.03
+http_go,1,13674,13794,1.01
+http_go,2,16975,8264,0.49
+http_go,4,12711,12311,0.97
+tcp_connect,1,16357,11214,0.69
+tcp_connect,2,26698,19132,0.72
+tcp_connect,4,34419,34043,0.99

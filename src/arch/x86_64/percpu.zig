@@ -146,9 +146,14 @@ pub const PerCpu = extern struct {
     tlb_lazy: bool = false,
     tlb_stale: bool = false,
     /// Spinning for a moment before it halts with nothing to run
-    /// (`thread.idleOnce`): whoever gives it something to do need not send
-    /// it an interrupt (`thread.wakeCpu`). Atomic.
+    /// (`thread.idleOnce`), or on its way from there to the work it found
+    /// (until it holds the scheduler lock): whoever gives it something to
+    /// do need not send it an interrupt (`thread.wakeCpu`). Atomic.
     polling: bool = false,
+    /// The interrupts sent to end its halt (`thread.wakeCpu`): about as
+    /// many as it halted (`halts`), as only a halt needs one. Written with
+    /// the scheduler lock held.
+    wake_interrupts: u64 = 0,
     /// Where the timer found this CPU, in kernels that sample
     /// (`profile.zig`; a `*profile.Ring`).
     profile_ring: ?*anyopaque = null,

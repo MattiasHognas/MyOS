@@ -3317,6 +3317,83 @@ pub fn tickWhenAlone() u32 {
     return 0;
 }
 
+/// Two threads, each kept to a CPU of its own, that wake each other in
+/// turn (`pingPongTurn`), and the CPUs they are on.
+const PING_PONG_ROUNDS = 10_000;
+var ping_pong_turn = std.atomic.Value(u32).init(0);
+var ping_pong_threads: [2]?*thread.Thread = .{ null, null };
+var ping_pong_done: usize = 0;
+var ping_pong_waiter: WaitQueue = .{};
+
+fn pingPongTurn(me: u32) void {
+    _ = cpu.saveAndDisableInterrupts(); // `block` wants them off; restored when the thread exits
+    for (0..PING_PONG_ROUNDS) |round| {
+        // Nothing else to run there: the CPU polls on this thread's stack
+        // until the other's wake-up comes.
+        while (ping_pong_turn.load(.acquire) != me) thread.block();
+        ping_pong_turn.store(1 - me, .release);
+        // (The first has made its last round when the second makes its own.)
+        if (me == 0 or round + 1 < PING_PONG_ROUNDS) thread.wake(ping_pong_threads[1 - me].?);
+    }
+    signalDone(&ping_pong_done, &ping_pong_waiter);
+}
+fn pingPongFirst() void {
+    pingPongTurn(0);
+}
+fn pingPongSecond() void {
+    pingPongTurn(1);
+}
+
+/// A CPU that polls for work and finds it is not sent an interrupt for
+/// it: two threads on CPUs 1 and 2 wake each other 10 000 times each,
+/// and those CPUs are sent about as many interrupts to end a halt as they
+/// halted (a virtual CPU held up by the host polls for too long, and
+/// halts). One that stopped saying it polled the moment it saw the work,
+/// before its waker looked, was sent one for some of the wake-ups without
+/// a halt (67 of 4000 under KVM, against none since; in ASP.NET Core's
+/// request path, where the waker has more to do between the two, nearly
+/// half). Under the emulator (`tests_smp`) every wake-up comes after a
+/// halt, so the check catches it only in `tests_kvm`. Needs three CPUs
+/// (0 without them). Returns 0, or the first
+/// failing check; `interrupts` and `halts` say how many there were.
+pub fn wakesWhilePolling(interrupts: *u64, halts: *u64) u32 {
+    interrupts.* = 0;
+    halts.* = 0;
+    if (percpu.count() < 3 or thread.isParked(1) or thread.isParked(2)) return 0;
+    const cpus = [2]*percpu.PerCpu{ percpu.get(1), percpu.get(2) };
+    ping_pong_turn.store(0, .release);
+    ping_pong_done = 0;
+    const first = thread.create(pingPongFirst, null) catch return 1;
+    first.affinity = 1 << 1;
+    const second = thread.create(pingPongSecond, null) catch {
+        thread.destroy(first);
+        return 2;
+    };
+    second.affinity = 1 << 2;
+    ping_pong_threads = .{ first, second };
+    var interrupts_before: u64 = 0;
+    var halts_before: u64 = 0;
+    for (cpus) |c| {
+        interrupts_before += @atomicLoad(u64, &c.wake_interrupts, .monotonic);
+        halts_before += @atomicLoad(u64, &c.halts, .monotonic);
+    }
+    thread.start(second);
+    thread.start(first);
+    waitForDone(&ping_pong_done, 2, &ping_pong_waiter);
+    for (cpus) |c| {
+        interrupts.* += @atomicLoad(u64, &c.wake_interrupts, .monotonic);
+        halts.* += @atomicLoad(u64, &c.halts, .monotonic);
+    }
+    interrupts.* -= interrupts_before;
+    halts.* -= halts_before;
+    ping_pong_threads = .{ null, null };
+    // (A little over: a CPU that stopped polling finds work in its last
+    // look and does not halt, its waker having sent one meanwhile; and
+    // other threads come to these CPUs now and then.)
+    if (interrupts.* > halts.* + PING_PONG_ROUNDS / 200) return 3;
+    return 0;
+}
+
 pub fn idleWithPreemptRequest() u32 {
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
