@@ -148,6 +148,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     user_lib.addImport("abi", abi);
+    var hello_program: ?*std.Build.Step.Compile = null;
     inline for (.{
         "syscalls",   "kernel_read", "privileged", "write_text",     "user_pointers",
         "entry_regs", "umip",        "div_zero",   "invalid_opcode", "syscall_abi",
@@ -160,12 +161,15 @@ pub fn build(b: *std.Build) void {
         "hugepages",  "rseq",        "memfd",      "fifo",           "inotify",
         "robust",     "view",        "rights",     "ids",        "sockets",
         "hello",      "netgrant",    "unix",       "fat",
-        "messages",   "dns",        "timeouts",   "dotnetdiag",
+        "messages",   "dns",        "timeouts",   "dotnetdiag", "erofs",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);
         exe.root_module.addImport("abi", abi);
         b.installArtifact(exe); // scripts/build.sh --package-test picks them up from zig-out/bin
+        // A program for the test disk's EROFS volume to hold, which
+        // `/test/erofs` runs from it.
+        if (comptime std.mem.eql(u8, name, "hello")) hello_program = exe;
     }
 
     // Generate API documentation. Autodoc uses `<artifact name>.zig` (or the
@@ -345,23 +349,56 @@ pub fn build(b: *std.Build) void {
     }));
     b.installArtifact(crash_replay);
 
+    // Makes an uncompressed EROFS image of a tree of the host's, or one in
+    // a partition of a disk image (`tools/mkerofs`), with the constants of
+    // the kernel's own reader.
+    const mkerofs = b.addExecutable(.{
+        .name = "mkerofs",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/mkerofs/main.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    mkerofs.root_module.addImport("erofs", b.createModule(.{
+        .root_source_file = b.path("src/kernel/fs/erofs.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    }));
+    b.installArtifact(mkerofs);
+
     // The QEMU tests' NVMe disk (scripts/test-qemu.sh copies it for each
-    // boot): 64 MiB, sparse, with two partitions whose first and last
+    // boot): 64 MiB, sparse, with three partitions whose first and last
     // blocks are marked, which tests/kernel/main.zig reads back through
     // the block layer. The second (52 MiB) is then made a FAT32 volume
     // holding tests/fixtures/fat and a generated file of 300 KiB, which
     // the kernel tests mount (its first block becomes the boot sector;
-    // its last is in a cluster no file uses, and keeps its mark).
+    // its last is in a cluster no file uses, and keeps its mark). The
+    // third (9 MiB, to the end of the usable blocks) is made an EROFS
+    // volume holding tests/fixtures/erofs, the same generated file and a
+    // program; EROFS leaves its first 1024 bytes alone, and the image
+    // stops short of its last block, so both keep their marks.
     const make_gpt = b.addRunArtifact(mkgpt);
     make_gpt.addArgs(&.{ "--size", "64M", "--mark" });
     const gpt_disk = make_gpt.addOutputFileArg("nvme-gpt.img");
-    make_gpt.addArgs(&.{ "one:2048:6143", "two:6144:112639" });
-    const make_disk = b.addRunArtifact(mkfat);
+    make_gpt.addArgs(&.{ "one:2048:6143", "two:6144:112639", "three:112640:131038" });
+    const make_fat = b.addRunArtifact(mkfat);
+    make_fat.addArg("--base");
+    make_fat.addFileArg(gpt_disk);
+    make_fat.addArgs(&.{ "--offset", "3145728", "--length", "54525952", "--label", "MYOS TEST", "--pattern", "data/pattern.bin:307200" });
+    const fat_disk = make_fat.addOutputFileArg("nvme-fat.img");
+    make_fat.addDirectoryArg(b.path("tests/fixtures/fat"));
+    const make_disk = b.addRunArtifact(mkerofs);
     make_disk.addArg("--base");
-    make_disk.addFileArg(gpt_disk);
-    make_disk.addArgs(&.{ "--offset", "3145728", "--length", "54525952", "--label", "MYOS TEST", "--pattern", "data/pattern.bin:307200" });
+    make_disk.addFileArg(fat_disk);
+    make_disk.addArgs(&.{
+        "--offset", "57671680",                  "--length",  "9420288",                 "--label", "MYOS TEST",
+        "--mode",   "etc/secret:0600:1000:1000", "--pattern", "data/pattern.bin:307200",
+    });
+    make_disk.addArg("--add");
+    make_disk.addPrefixedFileArg("bin/hello:", hello_program.?.getEmittedBin());
     const test_disk = make_disk.addOutputFileArg("nvme-test.img");
-    make_disk.addDirectoryArg(b.path("tests/fixtures/fat"));
+    make_disk.addDirectoryArg(b.path("tests/fixtures/erofs"));
     b.getInstallStep().dependOn(&b.addInstallFile(test_disk, "disk/nvme-test.img").step);
 
     // scripts/test-qemu.sh packages already installed binaries; it never calls zig build.
@@ -472,6 +509,8 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "mkfs_myfs", "tools/mkfs-myfs/image.zig" },
         .{ "crash_replay", "tools/crash-replay/replay.zig" },
         .{ "crash_record", "tests/kernel/crash_record.zig" },
+        .{ "erofs", "src/kernel/fs/erofs.zig" },
+        .{ "mkerofs", "tools/mkerofs/image.zig" },
     }) |m| {
         tests.root_module.addImport(m[0], b.createModule(.{
             .root_source_file = b.path(m[1]),
@@ -492,6 +531,9 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     imports.get("myfs").?.addImport("block", imports.get("block").?);
     imports.get("mkfs_myfs").?.addImport("block", imports.get("block").?);
     imports.get("mkfs_myfs").?.addImport("myfs", imports.get("myfs").?);
+    // `tools/mkerofs` writes with the constants of the EROFS reader the
+    // tests read its images with.
+    imports.get("mkerofs").?.addImport("erofs", imports.get("erofs").?);
     return tests;
 }
 

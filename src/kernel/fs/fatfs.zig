@@ -3,18 +3,17 @@
 //!
 //! `mount` opens the volume on a registered device (`nvme0n1p2`) and puts
 //! it at a directory; `unmount` takes it away again when no file of it is
-//! open. Both are what `mount(2)` and `umount2(2)` do (`syscall.zig`).
-//! Mounts and unmounts are made one at a time (`table_lock`); paths are
-//! walked meanwhile (the VFS pins a mount while a call uses it).
+//! open. Both are what `mount(2)` and `umount2(2)` do (`syscall.zig`);
+//! the table of mounted volumes, and the counting of the files of one
+//! that are held (which is what makes it busy), are `blockfs.zig`'s,
+//! shared with the other filesystems on block devices.
 //!
 //! Each volume has a mutex around its reader: the reader's buffers are the
 //! volume's, and reading the disk sleeps, so it is a mutex, not a
 //! spinlock. A file looked up is a small block of the heap (`File`) that
-//! the node points at, counted: every descriptor and `dup` of it holds it,
-//! and the volume counts the files of it that are held (`open`), which is
-//! what makes it busy. The inode number of a file is where its directory
-//! entry is on the volume, so it is the same each time the file is looked
-//! up.
+//! the node points at, counted: every descriptor and `dup` of it holds it.
+//! The inode number of a file is where its directory entry is on the
+//! volume, so it is the same each time the file is looked up.
 //!
 //! What a volume cannot do, it says: every change is `EROFS` (the `Fs`
 //! has no functions that change it), and a file of it cannot be mapped
@@ -26,28 +25,21 @@ const std = @import("std");
 const fat32 = @import("fat32.zig");
 const vfs = @import("../vfs.zig");
 const blk = @import("../block/device.zig");
-const registry = @import("../block/registry.zig");
+const blockfs = @import("blockfs.zig");
 const heap = @import("../heap.zig");
-const Mutex = @import("../sync/mutex.zig").Mutex;
 
 const log = std.log.scoped(.fat);
 
 /// A volume, mounted.
 const Volume = struct {
+    common: blockfs.Mounted,
     vol: fat32.Volume,
-    /// Around `vol`: one call in the reader at a time.
-    lock: Mutex = .{},
-    /// Files of it held by nodes.
-    open: std.atomic.Value(u32) = .init(0),
-    dev: *const blk.Device,
-    /// Where it is mounted (the VFS keeps a pointer to it).
-    path: []u8,
 };
 
 /// A file of a volume, as a node holds it.
 const File = struct {
-    volume: *Volume,
-    refs: std.atomic.Value(u32) = .init(1),
+    mounted: *blockfs.Mounted,
+    refs: std.atomic.Value(u32),
     first_cluster: u32,
     size: u32,
     attributes: u8,
@@ -56,110 +48,61 @@ const File = struct {
     atime: i64,
 };
 
-/// The volumes mounted, and the lock that makes one mount or unmount at
-/// a time (opening a volume reads the disk: a mutex).
-var table_lock: Mutex = .{};
-var volumes: [vfs.MAX_MOUNTS]?*Volume = @splat(null);
+const Files = blockfs.Files(File);
 
-pub const MountError = error{
-    /// No block device of that name.
-    NoDevice,
-    /// The device, or the directory, has a filesystem mounted already.
-    Busy,
-    /// Not a FAT32 volume, or a damaged one (`fat32.OpenError`, logged).
-    NotFat32,
-    /// The device failed a read.
-    Io,
-    OutOfMemory,
-    /// The mount table is full.
-    TooManyMounts,
-};
+pub const MountError = blockfs.MountError;
+pub const UnmountError = blockfs.UnmountError;
 
 /// Mount the FAT32 volume on the block device `device` at `path` (an
 /// absolute, normalized path of a directory: the caller has checked).
+/// `error.Unrecognized` for a device without one (the log says why).
 pub fn mount(device: []const u8, path: []const u8) MountError!void {
-    const dev = registry.find(device) orelse return error.NoDevice;
-    table_lock.lock();
-    defer table_lock.unlock();
-    var free: ?*?*Volume = null;
-    for (&volumes) |*slot| {
-        if (slot.*) |v| {
-            if (v.dev == dev) return error.Busy;
-        } else if (free == null) free = slot;
-    }
-    if (vfs.isMountPoint(path)) return error.Busy;
-    const slot = free orelse return error.TooManyMounts;
+    return blockfs.mount(device, path, open, fsOf);
+}
 
+/// Unmount what `mount` (of any filesystem on a block device) put at
+/// `path`.
+pub const unmount = blockfs.unmount;
+
+/// How many volumes are mounted, of any filesystem on a block device: for
+/// tests.
+pub const mountedCount = blockfs.mountedCount;
+
+fn open(dev: *const blk.Device, name: []const u8) MountError!*blockfs.Mounted {
     const v = try heap.allocator.create(Volume);
     errdefer heap.allocator.destroy(v);
-    v.path = try heap.allocator.dupe(u8, path);
-    errdefer heap.allocator.free(v.path);
-    v.dev = dev;
-    v.lock = .{};
-    v.open = .init(0);
-    v.vol.open(.{ .ctx = dev, .block_size = dev.block_size, .blocks = dev.blocks, .read = diskRead }) catch |e| {
-        log.warn("{s}: not mounted: {s}", .{ device, @errorName(e) });
-        return if (e == error.Io) error.Io else error.NotFat32;
+    v.common = .{ .dev = dev, .destroy = destroy };
+    v.vol.open(.{ .ctx = dev, .block_size = dev.block_size, .blocks = dev.blocks, .read = blockfs.diskRead }) catch |e| {
+        log.warn("{s}: not mounted: {s}", .{ name, @errorName(e) });
+        return if (e == error.Io) error.Io else error.Unrecognized;
     };
-    try vfs.mount(v.path, fsOf(v));
-    slot.* = v;
     const fv = &v.vol;
-    log.info("{s}: FAT32 mounted read-only at {s}: {d} clusters of {d} bytes{s}{s}", .{
-        device,                                                           v.path, fv.cluster_count, fv.cluster_bytes,
+    log.info("{s}: FAT32, {d} clusters of {d} bytes{s}{s}", .{
+        name,                                                                       fv.cluster_count,                                          fv.cluster_bytes,
         if (fv.backup_matches == false) ", the backup boot sector differs" else "", if (fv.dirty) ", not cleanly unmounted last time" else "",
     });
+    return &v.common;
 }
 
-pub const UnmountError = error{ NotMounted, Busy };
-
-/// Unmount the volume `mount` put at `path`: `error.Busy` while a file of
-/// it is open or a call is in it. Filesystems the kernel mounted itself
-/// (the root, `/tmp`) are not this module's: `error.NotMounted`.
-pub fn unmount(path: []const u8) UnmountError!void {
-    table_lock.lock();
-    defer table_lock.unlock();
-    for (&volumes) |*slot| {
-        const v = slot.* orelse continue;
-        if (!std.mem.eql(u8, v.path, path)) continue;
-        _ = vfs.unmount(path) catch |e| return switch (e) {
-            error.Busy => error.Busy,
-            error.NotMounted => error.NotMounted,
-        };
-        slot.* = null;
-        log.info("{s}: unmounted from {s}", .{ v.dev.name, v.path });
-        heap.allocator.free(v.path);
-        heap.allocator.destroy(v);
-        return;
-    }
-    return error.NotMounted;
+fn destroy(m: *blockfs.Mounted) void {
+    const v: *Volume = @fieldParentPtr("common", m);
+    heap.allocator.destroy(v);
 }
 
-/// How many volumes are mounted: for tests.
-pub fn mountedCount() usize {
-    var n: usize = 0;
-    for (volumes) |v| n += @intFromBool(v != null);
-    return n;
-}
-
-fn diskRead(ctx: *const anyopaque, lba: u64, count: u32, buf: []u8) error{Io}!void {
-    const dev: *const blk.Device = @ptrCast(@alignCast(ctx));
-    dev.read(lba, count, buf) catch return error.Io;
-}
-
-fn fsOf(v: *Volume) vfs.Fs {
-    return .{ .ctx = v, .lookup = lookup, .is_dir = isDir, .next = next, .mode_of = modeOf, .busy = busy };
+fn fsOf(m: *blockfs.Mounted) vfs.Fs {
+    return .{ .ctx = m, .lookup = lookup, .is_dir = isDir, .next = next, .mode_of = modeOf, .busy = blockfs.busy };
 }
 
 fn volumeOf(ctx: *anyopaque) *Volume {
-    return @ptrCast(@alignCast(ctx));
+    return @fieldParentPtr("common", blockfs.mountedOf(ctx));
 }
 
 const ops: vfs.Ops = .{
     .read = read,
     .read_checked = readChecked,
     .meta = meta,
-    .retain = retain,
-    .release = release,
+    .retain = Files.retain,
+    .release = Files.release,
 };
 
 /// `vfs.Fs.lookup`: a node for the file at `path`, or null if there is
@@ -167,21 +110,25 @@ const ops: vfs.Ops = .{
 /// what is on it is damaged: then `ENOENT`).
 fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
     const v = volumeOf(ctx);
-    v.lock.lock();
-    defer v.lock.unlock();
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
     var e: fat32.Entry = undefined;
     v.vol.lookupInto(path, &e) catch return null;
     if (e.kind != .file) return null;
-    const f = heap.allocator.create(File) catch return null;
-    f.* = .{ .volume = v, .first_cluster = e.first_cluster, .size = e.size, .attributes = e.attributes, .mtime = e.mtime, .ctime = e.ctime, .atime = e.atime };
-    _ = v.open.fetchAdd(1, .monotonic);
+    const f = Files.make(&v.common) orelse return null;
+    f.first_cluster = e.first_cluster;
+    f.size = e.size;
+    f.attributes = e.attributes;
+    f.mtime = e.mtime;
+    f.ctime = e.ctime;
+    f.atime = e.atime;
     return .{ .size = e.size, .ctx = @intFromPtr(f), .ops = &ops, .ino = e.location };
 }
 
 fn isDir(ctx: *anyopaque, path: []const u8) bool {
     const v = volumeOf(ctx);
-    v.lock.lock();
-    defer v.lock.unlock();
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
     var e: fat32.Entry = undefined;
     v.vol.lookupInto(path, &e) catch return false;
     return e.kind == .directory;
@@ -191,8 +138,8 @@ fn isDir(ctx: *anyopaque, path: []const u8) bool {
 /// look at).
 fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.DirEntry {
     const v = volumeOf(ctx);
-    v.lock.lock();
-    defer v.lock.unlock();
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
     var e: fat32.Entry = undefined;
     v.vol.lookupInto(dir, &e) catch return null;
     if (e.kind != .directory) return null;
@@ -208,27 +155,19 @@ fn modeFor(attributes: u8) u16 {
 
 fn modeOf(ctx: *anyopaque, path: []const u8) ?u16 {
     const v = volumeOf(ctx);
-    v.lock.lock();
-    defer v.lock.unlock();
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
     var e: fat32.Entry = undefined;
     v.vol.lookupInto(path, &e) catch return null;
     return modeFor(e.attributes);
 }
 
-fn busy(ctx: *anyopaque) bool {
-    return volumeOf(ctx).open.load(.acquire) != 0;
-}
-
-fn fileOf(node: *const vfs.Node) *File {
-    return @ptrFromInt(node.ctx);
-}
-
 /// `vfs.Ops.read_checked`: a damaged file is an I/O error, as Linux says.
 fn readChecked(node: *const vfs.Node, offset: u64, buf: []u8) vfs.Error!usize {
-    const f = fileOf(node);
-    const v = f.volume;
-    v.lock.lock();
-    defer v.lock.unlock();
+    const f = Files.of(node);
+    const v: *Volume = @fieldParentPtr("common", f.mounted);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
     return v.vol.read(f.first_cluster, f.size, offset, buf) catch error.Io;
 }
 
@@ -237,18 +176,6 @@ fn read(node: *const vfs.Node, offset: u64, buf: []u8) usize {
 }
 
 fn meta(node: *const vfs.Node) vfs.Meta {
-    const f = fileOf(node);
+    const f = Files.of(node);
     return .{ .atime = f.atime, .mtime = f.mtime, .ctime = f.ctime, .nlink = 1, .mode = modeFor(f.attributes) };
-}
-
-fn retain(node: *const vfs.Node) void {
-    _ = fileOf(node).refs.fetchAdd(1, .monotonic);
-}
-
-fn release(node: *const vfs.Node) void {
-    const f = fileOf(node);
-    if (f.refs.fetchSub(1, .acq_rel) != 1) return;
-    const v = f.volume;
-    heap.allocator.destroy(f);
-    _ = v.open.fetchSub(1, .release);
 }

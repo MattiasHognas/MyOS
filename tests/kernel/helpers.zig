@@ -545,6 +545,9 @@ pub fn memoryDiskBytes() []const u8 {
 
 /// FAT32 volumes in the VFS (`src/kernel/fs/fatfs.zig`).
 pub const fatfs = kernel_root.kernel.fs.fatfs;
+/// EROFS volumes in the VFS (`src/kernel/fs/erofsfs.zig`).
+pub const erofsfs = kernel_root.kernel.fs.erofsfs;
+pub const erofs = kernel_root.kernel.fs.erofs;
 /// The VFS, for what a test reads through it.
 pub const Vfs = vfs;
 

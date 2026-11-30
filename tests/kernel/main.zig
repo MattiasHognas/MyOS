@@ -1079,6 +1079,14 @@ fn report(comptime what: []const u8, number: u64) void {
     serial.puts(std.fmt.bufPrint(&buf, "  " ++ what ++ " {d}\n", .{number}) catch "");
 }
 
+/// `check`, saying on which line of this file it failed.
+fn checkAt(src: std.builtin.SourceLocation, ok: bool) TestError!void {
+    if (!ok) {
+        report("failed at tests/kernel/main.zig line", src.line);
+        return error.Failed;
+    }
+}
+
 /// Run `/test/<name>` and require exit status 0, reporting the status otherwise.
 fn expectProgram(comptime path: []const u8) TestError!void {
     const code = helpers.runProgram(path) orelse return error.Failed;
@@ -2197,14 +2205,19 @@ var block_buf: [16 * 512]u8 = undefined;
 
 /// The test disk's layout (build.zig makes it with `tools/mkgpt`): 64 MiB,
 /// partition 1 from block 2048 to 6143, partition 2 from 6144 to 112639,
-/// the first and last block of each marked; then `tools/mkfat` makes the
-/// second a FAT32 volume, whose boot sector takes its first block (its
-/// last is in a cluster no file uses, and keeps the mark).
+/// partition 3 from 112640 to 131038 (the last usable block), the first
+/// and last block of each marked; then `tools/mkfat` makes the second a
+/// FAT32 volume, whose boot sector takes its first block (its last is in
+/// a cluster no file uses, and keeps the mark), and `tools/mkerofs` the
+/// third an EROFS volume, which leaves its first 1024 bytes alone and
+/// ends well before its last block: both marks stay.
 const test_disk_blocks = 131072;
 const part1_first = 2048;
 const part1_last = 6143;
 const part2_first = 6144;
 const part2_last = 112639;
+const part3_first = 112640;
+const part3_last = 131038;
 
 /// The line `tools/mkgpt --mark` writes at the start of a partition's
 /// first or last block.
@@ -2252,17 +2265,19 @@ fn blockDeviceNvme() TestError!void {
     d.flush() catch return error.Failed;
 }
 
-/// The test disk's GPT, found at boot: its two partitions are devices of
-/// their own, each a window of the disk that nothing reaches out of.
+/// The test disk's GPT, found at boot: its three partitions are devices
+/// of their own, each a window of the disk that nothing reaches out of.
 fn blockDeviceGpt() TestError!void {
     var names: [256]u8 = undefined;
-    try check(std.mem.startsWith(u8, helpers.blockDeviceNames(&names), "nvme0n1 nvme0n1p1 nvme0n1p2"));
+    try check(std.mem.startsWith(u8, helpers.blockDeviceNames(&names), "nvme0n1 nvme0n1p1 nvme0n1p2 nvme0n1p3"));
     const disk = helpers.blockDevice("nvme0n1") orelse return error.Failed;
     const one = helpers.blockDevice("nvme0n1p1") orelse return error.Failed;
     const two = helpers.blockDevice("nvme0n1p2") orelse return error.Failed;
-    try check(helpers.blockDevice("nvme0n1p3") == null);
+    const three = helpers.blockDevice("nvme0n1p3") orelse return error.Failed;
+    try check(helpers.blockDevice("nvme0n1p4") == null);
     try check(one.blocks == part1_last - part1_first + 1 and two.blocks == part2_last - part2_first + 1);
-    try check(one.block_size == 512 and two.block_size == 512);
+    try check(three.blocks == part3_last - part3_first + 1);
+    try check(one.block_size == 512 and two.block_size == 512 and three.block_size == 512);
 
     var text: [64]u8 = undefined;
     const b = block_buf[0..512];
@@ -2274,6 +2289,16 @@ fn blockDeviceGpt() TestError!void {
     try check(isFatBootSector(b)); // the FAT32 volume on it
     two.read(two.blocks - 1, 1, b) catch return error.Failed;
     try check(std.mem.startsWith(u8, b, mark(&text, 2, true)));
+    // The third: its marks, and the EROFS superblock at byte 1024.
+    three.read(0, 1, b) catch return error.Failed;
+    try check(std.mem.startsWith(u8, b, mark(&text, 3, false)));
+    three.read(three.blocks - 1, 1, b) catch return error.Failed;
+    try check(std.mem.startsWith(u8, b, mark(&text, 3, true)));
+    three.read(2, 1, b) catch return error.Failed;
+    try check(std.mem.readInt(u32, b[0..4], .little) == helpers.erofs.MAGIC);
+    disk.read(part3_first + 2, 1, page_buf[0..512]) catch return error.Failed;
+    try check(std.mem.eql(u8, b, page_buf[0..512]));
+    try check(three.read(three.blocks, 1, b) == error.OutOfRange);
     // The same block through the disk.
     disk.read(part1_first, 1, page_buf[0..512]) catch return error.Failed;
     one.read(0, 1, b) catch return error.Failed;
@@ -2310,9 +2335,10 @@ const read_only_block: [512]u8 align(8) = @splat(0x5A);
 fn marksIntact() TestError!void {
     const one = helpers.blockDevice("nvme0n1p1") orelse return error.Failed;
     const two = helpers.blockDevice("nvme0n1p2") orelse return error.Failed;
+    const three = helpers.blockDevice("nvme0n1p3") orelse return error.Failed;
     var text: [64]u8 = undefined;
     const b = page_buf[0..512];
-    for ([_]*const helpers.BlockDevice{ one, two }, 1..) |p, number| {
+    for ([_]*const helpers.BlockDevice{ one, two, three }, 1..) |p, number| {
         p.read(0, 1, b) catch return error.Failed;
         // The second partition's first block is its FAT32 volume's boot sector.
         try check(if (number == 2) isFatBootSector(b) else std.mem.startsWith(u8, b, mark(&text, number, false)));
@@ -2569,7 +2595,8 @@ fn fatVolume() TestError!void {
     // Refused: the device again, the directory again, no FAT32, no device.
     try check(fatfs.mount("nvme0n1p2", "/media") == error.Busy);
     try check(fatfs.mount("nvme0n1p1", "/mnt") == error.Busy);
-    try check(fatfs.mount("nvme0n1p1", "/media") == error.NotFat32);
+    try check(fatfs.mount("nvme0n1p1", "/media") == error.Unrecognized);
+    try check(fatfs.mount("nvme0n1p3", "/media") == error.Unrecognized); // EROFS
     try check(fatfs.mount("nvme9n9", "/media") == error.NoDevice);
     try check(fatfs.unmount("/media") == error.NotMounted);
 
@@ -2618,6 +2645,120 @@ fn fatProgram() TestError!void {
     if (code != 0) report("/test/fat failed check", code);
     try check(code == 0);
     try check(helpers.fatfs.mountedCount() == 0);
+    try expectFootprint(memory);
+}
+
+/// 2026-01-01 00:00 UTC, in nanoseconds: the time `tools/mkerofs` gives
+/// everything on the test disk's EROFS volume.
+const MKEROFS_TIME_NS: i64 = 1_767_225_600 * std.time.ns_per_s;
+
+/// The EROFS volume on the test disk's third partition (`tools/mkerofs`,
+/// from `tests/fixtures/erofs`), mounted at /mnt through NVMe and read
+/// through the VFS: files of every kind of name, a file of 75 blocks in
+/// pieces of every size, a program, listings with links, modes, owners
+/// and times of files and directories, symbolic links; busy while a file
+/// is held; then unmounted, with the kernel's memory as it was.
+fn erofsVolume() TestError!void {
+    const erofsfs = helpers.erofsfs;
+    const fatfs = helpers.fatfs;
+    const vfs = helpers.Vfs;
+    // Once first: the heap's caches grow to what a mount takes.
+    erofsfs.mount("nvme0n1p3", "/mnt") catch return error.Failed;
+    fatfs.unmount("/mnt") catch return error.Failed;
+    const memory = helpers.footprint();
+
+    erofsfs.mount("nvme0n1p3", "/mnt") catch return error.Failed;
+    // Unmounted on a failure too (unless a node is still held), so that
+    // the cases after this one find /mnt as it was.
+    errdefer fatfs.unmount("/mnt") catch {};
+    try checkAt(@src(), fatfs.mountedCount() == 1);
+    // Refused: the device again (as either format), the directory again,
+    // no EROFS there, no device.
+    try checkAt(@src(), erofsfs.mount("nvme0n1p3", "/media") == error.Busy);
+    try checkAt(@src(), fatfs.mount("nvme0n1p3", "/media") == error.Busy);
+    try checkAt(@src(), erofsfs.mount("nvme0n1p2", "/mnt") == error.Busy);
+    try checkAt(@src(), erofsfs.mount("nvme0n1p2", "/media") == error.Unrecognized); // FAT32
+    try checkAt(@src(), erofsfs.mount("nvme0n1p1", "/media") == error.Unrecognized);
+    try checkAt(@src(), erofsfs.mount("nvme9n9", "/media") == error.NoDevice);
+
+    const small = page_buf[0..512];
+    try checkAt(@src(), std.mem.eql(u8, helpers.vfsContents("/mnt/README.txt", small, 256) orelse "", "Hello from an EROFS volume.\n"));
+    try checkAt(@src(), std.mem.eql(u8, helpers.vfsContents("/mnt/a file with a rather long name that goes on and on.txt", small, 256) orelse "", "long names work\n"));
+    try checkAt(@src(), std.mem.eql(u8, helpers.vfsContents("/mnt/Ünïcödé ñame.txt", small, 256) orelse "", "non-ASCII names work\n"));
+    try checkAt(@src(), std.mem.eql(u8, helpers.vfsContents("/mnt/docs/guide/deep/nested file.md", small, 256) orelse "", "three levels down\n"));
+    try checkAt(@src(), std.mem.eql(u8, helpers.vfsContents("/mnt/empty.dat", small, 256) orelse "x", ""));
+    try checkAt(@src(), helpers.vfsContents("/mnt/readme.txt", small, 256) == null); // names as they are
+    try checkAt(@src(), vfs.lookup("/mnt/docs") == null and vfs.isDirectory("/mnt/docs/guide") and !vfs.isDirectory("/mnt/README.txt"));
+    for ([_]usize{ 256, 4096, 5000, fat_buf.len }) |piece| {
+        @memset(&fat_buf, 0);
+        const data = helpers.vfsContents("/mnt/data/pattern.bin", &fat_buf, piece) orelse return error.Failed;
+        try checkAt(@src(), data.len == fat_buf.len);
+        for (data, 0..) |b, i| if (b != patternByte(i)) return error.Failed;
+    }
+    // The program (a megabyte, in a debug build): its start and its end.
+    const hello = vfs.lookup("/mnt/bin/hello") orelse return error.Failed;
+    const head = vfs.readChecked(&hello, 0, small) catch 0;
+    const elf = std.mem.startsWith(u8, small, "\x7fELF");
+    const tail = vfs.readChecked(&hello, hello.size - 100, small) catch 0;
+    vfs.release(&hello);
+    try checkAt(@src(), hello.size > 1000 and head == 512 and elf and tail == 100);
+    try checkAt(@src(), std.mem.eql(u8, helpers.vfsListing("/mnt", &fat_names), "README.txt|a file with a rather long name that goes on and on.txt|bin|data|docs|empty.dat|etc|link-to-readme|motd|Ünïcödé ñame.txt"));
+    try checkAt(@src(), std.mem.eql(u8, helpers.vfsListing("/mnt/docs", &fat_names), "guide|up"));
+    // Symbolic links, as they are stored.
+    var target: [64]u8 = undefined;
+    try checkAt(@src(), vfs.readLink("/mnt/link-to-readme", &target) == 10 and std.mem.eql(u8, target[0..10], "README.txt"));
+    try checkAt(@src(), vfs.readLink("/mnt/motd", &target) == 9 and std.mem.eql(u8, target[0..9], "/etc/motd"));
+    try checkAt(@src(), vfs.readLink("/mnt/README.txt", &target) == null and vfs.isLink("/mnt/docs/up"));
+    // Modes, owners, times, of directories too.
+    var m: vfs.Meta = undefined;
+    try checkAt(@src(), vfs.metaAt("/mnt/docs", &m) and m.mode == 0o755 and m.nlink == 3 and m.mtime == MKEROFS_TIME_NS and m.ino != 0);
+    try checkAt(@src(), vfs.modeOf("/mnt/etc") == 0o755);
+    try checkAt(@src(), vfs.metaAt("/mnt", &m) and m.nlink == 6);
+    const secret = vfs.lookup("/mnt/etc/secret") orelse return error.Failed;
+    // Let go of on a failure too, so that the volume can be unmounted.
+    var holding_secret = true;
+    errdefer if (holding_secret) vfs.release(&secret);
+    const sm = vfs.metaOf(&secret) orelse return error.Failed;
+    try checkAt(@src(), sm.mode == 0o600 and sm.uid == 1000 and sm.gid == 1000 and sm.mtime == MKEROFS_TIME_NS and sm.nlink == 1);
+    try checkAt(@src(), std.mem.eql(u32, &(vfs.ownerOf("/mnt/etc/secret") orelse return error.Failed), &[2]u32{ 1000, 1000 }));
+    // The node holds the volume: not unmounted while it is held.
+    const node = vfs.lookup("/mnt/data/pattern.bin") orelse return error.Failed;
+    var holding_node = true;
+    errdefer if (holding_node) vfs.release(&node);
+    const again = vfs.lookup("/mnt/data/pattern.bin") orelse return error.Failed;
+    try checkAt(@src(), vfs.inoOf(&node) != 0 and vfs.inoOf(&node) == vfs.inoOf(&again) and vfs.inoOf(&node) != vfs.inoOf(&secret));
+    vfs.release(&again);
+    try checkAt(@src(), fatfs.unmount("/mnt") == error.Busy);
+    try checkAt(@src(), helpers.vfsContents("/mnt/README.txt", small, 256) != null); // still there
+    var piece: [16]u8 = undefined;
+    try checkAt(@src(), (vfs.readChecked(&node, 300_000, &piece) catch 0) == 16 and piece[0] == patternByte(300_000));
+    try checkAt(@src(), vfs.write(&node, 0, "x") == error.ReadOnly);
+    if (vfs.create("/mnt/new")) |made| {
+        vfs.release(&made);
+        return error.Failed;
+    } else |e| try checkAt(@src(), e == error.ReadOnly);
+    try checkAt(@src(), vfs.mkdir("/mnt/dir") == error.ReadOnly);
+    vfs.release(&node);
+    holding_node = false;
+    vfs.release(&secret);
+    holding_secret = false;
+    fatfs.unmount("/mnt") catch return error.Failed;
+    try checkAt(@src(), fatfs.mountedCount() == 0);
+    try checkAt(@src(), vfs.lookup("/mnt/README.txt") == null and vfs.isDirectory("/mnt"));
+    try checkAt(@src(), std.mem.eql(u8, helpers.vfsListing("/mnt", &fat_names), ""));
+    try expectFootprint(memory);
+}
+
+/// `/test/erofs` mounts the volume with `mount(2)`, walks it with the
+/// ordinary calls, runs a program from it and unmounts it; the kernel's
+/// memory is as it was.
+fn erofsProgram() TestError!void {
+    _ = helpers.runProgram("/test/erofs"); // warmed up
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/erofs") orelse return error.Failed;
+    if (code != 0) report("/test/erofs failed check", code);
+    try check(code == 0);
+    try check(helpers.erofsfs.mountedCount() == 0);
     try expectFootprint(memory);
 }
 
@@ -3134,6 +3275,8 @@ fn runCases() noreturn {
         .{ .name = "block device: GPT partitions of the NVMe disk", .func = blockDeviceGpt },
         .{ .name = "FAT32: the test disk's volume mounted at /mnt and read through the VFS", .func = fatVolume },
         .{ .name = "FAT32: mount(2), the ordinary calls on the volume, EROFS, umount2 (ring 3)", .func = fatProgram },
+        .{ .name = "EROFS: the test disk's volume mounted at /mnt and read through the VFS", .func = erofsVolume },
+        .{ .name = "EROFS: mount(2), the ordinary calls on the volume, a program run from it, umount2 (ring 3)", .func = erofsProgram },
         .{ .name = "block device: a partitioned disk in memory", .func = blockDeviceMemory },
         .{ .name = "NVMe writes read back: sizes past the largest transfer, page offsets, PRP lists, the ends of the disk and partitions, flush, errors", .func = nvmeWrites },
         .{ .name = "NVMe from several threads at once: own blocks, own patterns, several commands in flight", .func = nvmeParallel },

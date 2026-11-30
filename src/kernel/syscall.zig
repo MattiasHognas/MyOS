@@ -52,6 +52,7 @@ const vfs = @import("vfs.zig");
 const pagecache = @import("pagecache.zig");
 const kview = @import("view.zig");
 const fatfs = @import("fs/fatfs.zig");
+const erofsfs = @import("fs/erofsfs.zig");
 
 /// Size of the kernel bounce buffer used to move data to and from user space.
 const CHUNK = 256;
@@ -1617,7 +1618,23 @@ fn directoryStat(path: []const u8) abi.Stat {
     st.nlink = 2;
     st.dev = 1;
     st.ino = 2;
+    // All of it where the filesystem keeps it for directories (an image
+    // on a disk: `fs/erofsfs.zig`).
+    var m: vfs.Meta = undefined;
+    if (vfs.metaAt(path, &m)) metaStat(&st, &m);
     return st;
+}
+
+/// Fill in `st` what `m` says: owner, times, links, an inode number.
+fn metaStat(st: *abi.Stat, m: *const vfs.Meta) void {
+    st.mode = (st.mode & abi.S.IFMT) | m.mode;
+    st.uid = m.uid;
+    st.gid = m.gid;
+    st.atime = timeSpecOf(m.atime);
+    st.mtime = timeSpecOf(m.mtime);
+    st.ctime = timeSpecOf(m.ctime);
+    st.nlink = m.nlink;
+    if (m.ino != 0) st.ino = m.ino;
 }
 
 /// What `stat` says about a text file of `/proc`: a file of no length,
@@ -1987,6 +2004,9 @@ noinline fn statNamed(given: *const Path, flags: u64) StatResult {
             link.size = @intCast(vfs.readLink(path, &.{}) orelse 0);
             link.dev = 1;
             link.ino = std.hash.Wyhash.hash(0, path) | 1; // the same link, the same number
+            // Its owner and time where they are kept (an image on a disk).
+            var m: vfs.Meta = undefined;
+            if (vfs.metaAt(path, &m)) metaStat(&link, &m);
             break :blk link;
         },
         .exe_link => blk: {
@@ -5225,22 +5245,23 @@ fn sysSetgroups(size: u64, list: u64) u64 {
     return 0;
 }
 
-/// `mount(source, target, type, flags, data)`: mount the FAT32 volume on
-/// the block device `source` at the directory `target`, read-only
-/// (`fs/fatfs.zig`). The source is "/dev/" and the name the block layer
-/// gave the device (`/dev/nvme0n1p2`), as `mount(8)` passes it; there are
-/// no device files yet, so the name is not looked up as a path. Type
-/// "vfat" only (`ENODEV`); `MS_RDONLY` is needed (`EROFS` without it: the
-/// volume cannot be written), and a flag beyond those that ask for no
-/// more than that is `EINVAL` (no remount, bind or move); `data` (vfat's
-/// options) is not looked at. Only for user 0 seeing the whole filesystem
-/// (`EPERM`; Linux needs `CAP_SYS_ADMIN`): mounts are seen by every
-/// process, so one in a view (`view.zig`) could change what others see.
-/// `ENOTBLK` for a source not in /dev, `ENOENT` for no such device,
-/// `EBUSY` for a device or directory that has a filesystem mounted,
-/// `EINVAL` for a device that holds no FAT32 volume (the log says why),
-/// `EIO`, `ENOMEM`, `ENOSPC` when the mount table is full; `ENOTDIR` and
-/// the path errors for `target`.
+/// `mount(source, target, type, flags, data)`: mount the FAT32 ("vfat",
+/// `fs/fatfs.zig`) or EROFS ("erofs", `fs/erofsfs.zig`) volume on the
+/// block device `source` at the directory `target`, read-only. The source
+/// is "/dev/" and the name the block layer gave the device
+/// (`/dev/nvme0n1p2`), as `mount(8)` passes it; there are no device files
+/// yet, so the name is not looked up as a path. Another type is `ENODEV`;
+/// `MS_RDONLY` is needed (`EROFS` without it: the volume cannot be
+/// written), and a flag beyond those that ask for no more than that is
+/// `EINVAL` (no remount, bind or move); `data` (the options) is not
+/// looked at. Only for user 0 seeing the whole filesystem (`EPERM`; Linux
+/// needs `CAP_SYS_ADMIN`): mounts are seen by every process, so one in a
+/// view (`view.zig`) could change what others see. `ENOTBLK` for a source
+/// not in /dev, `ENOENT` for no such device, `EBUSY` for a device or
+/// directory that has a filesystem mounted, `EINVAL` for a device that
+/// holds no volume of that type (the log says why), `EIO`, `ENOMEM`,
+/// `ENOSPC` when the mount table is full; `ENOTDIR` and the path errors
+/// for `target`.
 fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u64) u64 {
     _ = data;
     if (mayNotMount()) |e| return e;
@@ -5249,7 +5270,12 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
         error.Fault => err(.FAULT),
         error.TooLong => err(.NODEV),
     };
-    if (!std.mem.eql(u8, text[0..type_len], "vfat")) return err(.NODEV);
+    const mountFn = if (std.mem.eql(u8, text[0..type_len], "vfat"))
+        &fatfs.mount
+    else if (std.mem.eql(u8, text[0..type_len], "erofs"))
+        &erofsfs.mount
+    else
+        return err(.NODEV);
     // The magic number old programs put in the high half is ignored.
     const bits = if (flags & abi.MS.MGC_MASK == abi.MS.MGC_VAL) flags & ~@as(u64, abi.MS.MGC_MASK) else flags;
     if (bits & ~@as(u64, abi.MS.ACCEPTED) != 0) return err(.INVAL);
@@ -5270,10 +5296,10 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
         .none => return missing(target.text),
         else => return err(.NOTDIR),
     }
-    fatfs.mount(source["/dev/".len..], target.text) catch |e| return switch (e) {
+    mountFn(source["/dev/".len..], target.text) catch |e| return switch (e) {
         error.NoDevice => err(.NOENT),
         error.Busy => err(.BUSY),
-        error.NotFat32 => err(.INVAL),
+        error.Unrecognized => err(.INVAL),
         error.Io => err(.IO),
         error.OutOfMemory => err(.NOMEM),
         error.TooManyMounts => err(.NOSPC),
