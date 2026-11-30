@@ -34,6 +34,14 @@
 //! `close` and the FINs. Nanoseconds per connection, by one thread and by
 //! several at once (with as many server threads accepting).
 //!
+//! Then storage (`native_*`, `vfat_*`, `erofs_*`), on the NVMe disk
+//! `run.sh` gives the guest: files written and read sequentially and at
+//! random, cached and cold, small appends each made durable with `fsync`,
+//! small files made, looked at and removed, names looked up in a large
+//! directory, and a tree walked; on the system's own filesystem (myfs on
+//! MyOS, ext4 on Linux), FAT32 and EROFS. Nanoseconds per call (see the
+//! section for what a call is in each).
+//!
 //! Then, where the machine has a network card and the host a peer
 //! (`tools/net-peer`, whose port is the second argument: MyOS's run only,
 //! the Linux guest has no card), receiving from the host (`tcp_rx_host`):
@@ -419,23 +427,25 @@ fn becomeConsole() void {
 /// put it in the image, so that the two are compared alike. Said in the
 /// output either way.
 fn loadHaltpoll() void {
-    const path = "/cpuidle-haltpoll.ko.zst";
-    const fd = linux.open(path, .{ .ACCMODE = .RDONLY }, 0);
-    if (linux.errno(fd) != .SUCCESS) {
-        print("bench,note,no cpuidle-haltpoll module: Linux halts its idle CPUs without polling\n", .{});
-        return;
-    }
-    defer _ = linux.close(@intCast(fd));
-    const MODULE_INIT_COMPRESSED_FILE = 4;
     // force=1: without it the driver loads only where the host says the
     // CPUs are dedicated to the guest (KVM_HINTS_REALTIME), which QEMU
     // does not say by default.
-    const rc = linux.syscall3(.finit_module, fd, @intFromPtr("force=1"), MODULE_INIT_COMPRESSED_FILE);
-    if (linux.errno(rc) == .SUCCESS) {
-        print("bench,note,cpuidle-haltpoll loaded: Linux polls before halting, as MyOS does\n", .{});
-    } else {
-        print("bench,note,cpuidle-haltpoll not loaded (errno {d})\n", .{@backingInt(linux.errno(rc))});
+    const rc = loadModule("/cpuidle-haltpoll.ko.zst", "force=1");
+    switch (linux.errno(rc)) {
+        .SUCCESS => print("bench,note,cpuidle-haltpoll loaded: Linux polls before halting, as MyOS does\n", .{}),
+        .NOENT => print("bench,note,no cpuidle-haltpoll module: Linux halts its idle CPUs without polling\n", .{}),
+        else => |e| print("bench,note,cpuidle-haltpoll not loaded (errno {d})\n", .{@backingInt(e)}),
     }
+}
+
+/// Load the compressed module at `path` (`finit_module`) with `params`:
+/// the system call's result, `ENOENT` if there is no such file.
+fn loadModule(path: [*:0]const u8, params: [*:0]const u8) usize {
+    const fd = linux.open(path, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(fd) != .SUCCESS) return fd;
+    defer _ = linux.close(@intCast(fd));
+    const MODULE_INIT_COMPRESSED_FILE = 4;
+    return linux.syscall3(.finit_module, fd, @intFromPtr(params), MODULE_INIT_COMPRESSED_FILE);
 }
 
 pub fn main(init: std.process.Init.Minimal) void {
@@ -471,6 +481,7 @@ pub fn main(init: std.process.Init.Minimal) void {
     }
     runHttp(cpus);
     runConnections(cpus);
+    runStorage(cpus);
     runHostReceive();
     if (selected("dotnet")) runDotnet();
     // MyOS's counters, where there are any (Linux has no such files): where
@@ -796,4 +807,695 @@ fn runDotnet() void {
         if (status != 0) print("bench,error,dotnet-bench status {d}\n", .{status});
         return;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Storage.
+//
+// The NVMe disk `run.sh` gives both guests (`/dev/nvme0n1`, a raw file of
+// the host's), with four partitions made on the host: 1 a myfs volume, 2
+// an ext4 one, 3 a FAT32 one, 4 an EROFS one holding the files below.
+// Each kernel mounts what it has at `/mnt` (MyOS: myfs, FAT32, EROFS;
+// Linux: ext4, FAT32, EROFS) and works in `/mnt/bench`. myfs and ext4 are
+// both measured as `native_...`: the system's own journalled or
+// copy-on-write filesystem, which a program's data is kept on. A kernel
+// that does not have a filesystem (`ENODEV`) leaves its volume out.
+//
+// Unlike the benchmarks above, these do a fixed amount of work per run
+// (a file written whole, so many random reads): a run that grew until it
+// took 150 ms would fill the volume or measure only the cache. Each is
+// one run to warm up and `RUNS` runs, each after an untimed preparation
+// (files made, a `sync`, or the volume unmounted and mounted again: the
+// "cold" ones, whose reads come from the disk on both kernels, as
+// unmounting drops a filesystem's cached pages on both; Linux's
+// `drop_caches` MyOS has not). With 2 and 4 copies, each thread has its
+// own files (or directory), and the time is per operation of one copy, as
+// above: flat is perfect scaling. The 99th percentile is of one call (of
+// `write` and `fsync` together for `fsync_append`) over all five runs.
+// A copy's reads stop after 2 s of a run (`FS_LIMIT_NS`), so that one
+// very slow case does not take the whole run's time.
+
+const FS_MAX_COPIES = 4;
+/// Written whole by `seq_write` (a copy's share of it with several), and
+/// the size of each of the files `seq_read` reads.
+const SEQ_BYTES = 64 << 20;
+const SEQ_CALL = 64 << 10;
+/// Each copy's file of `rand_read` and `rand_write`.
+const RAND_FILE = 32 << 20;
+const RAND_IO = 4096;
+const RAND_OPS = 4096;
+const RAND_COLD_OPS = 1024;
+/// Appends of this many bytes, each followed by `fsync`.
+const APPEND_BYTES = 512;
+const APPEND_OPS = 128;
+/// Files of 1 KiB made, looked at and removed in one directory per copy.
+const CREATE_N = 2000;
+const CREATE_BYTES = 1024;
+/// The large directory `lookup` looks names up in.
+const BIG_N = 10000;
+const LOOKUP_OPS = 4096;
+const LOOKUP_COLD_OPS = 512;
+/// The tree `tree_walk` walks: 16 directories of 16 directories of 16
+/// empty files.
+const TREE_FAN = 16;
+
+const Volume = struct { label: []const u8, device: [*:0]const u8, fstype: [*:0]const u8, writable: bool };
+const fs_volumes = [_]Volume{
+    .{ .label = "native", .device = "/dev/nvme0n1p1", .fstype = "myfs", .writable = true },
+    .{ .label = "native", .device = "/dev/nvme0n1p2", .fstype = "ext4", .writable = true },
+    .{ .label = "vfat", .device = "/dev/nvme0n1p3", .fstype = "vfat", .writable = true },
+    .{ .label = "erofs", .device = "/dev/nvme0n1p4", .fstype = "erofs", .writable = false },
+};
+const FS_MNT = "/mnt";
+const FS_DIR = "/mnt/bench";
+
+/// The volume being measured.
+var fs_volume: *const Volume = &fs_volumes[0];
+/// Varies the random offsets and names from run to run.
+var fs_seed: u64 = 0;
+/// Each copy's buffer: what is written, and what is read into.
+var fs_bufs: [FS_MAX_COPIES][SEQ_CALL]u8 align(PAGE) = undefined;
+
+/// Calls timed one by one (one copy only), over all the runs.
+const FS_TAIL = 32768;
+var fs_tail: [FS_TAIL]u64 = undefined;
+var fs_tail_n: usize = 0;
+var fs_tail_on = false;
+
+fn tailFrom(t0: u64) void {
+    if (!fs_tail_on or fs_tail_n == FS_TAIL) return;
+    fs_tail[fs_tail_n] = rdtsc() - t0;
+    fs_tail_n += 1;
+}
+
+/// A path below the working directory, in `buf`.
+fn fsPath(buf: *[128]u8, comptime fmt: []const u8, args: anytype) [*:0]const u8 {
+    return (std.mem.printSentinel(buf, FS_DIR ++ "/" ++ fmt, args, 0) catch unreachable).ptr;
+}
+
+const Prep = *const fn (copies: usize) bool;
+/// What one copy does in a run: the operations done, or null on failure.
+const FsOp = *const fn (copy: usize, copies: usize) ?u64;
+
+fn fsBench(comptime what: []const u8, copies: usize, prep: Prep, op: FsOp) void {
+    var name_buf: [64]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, "{s}_" ++ what, .{fs_volume.label}) catch return;
+    if (!selected(name)) return;
+    var samples: [RUNS]f64 = undefined;
+    fs_tail_n = 0;
+    var start_ns: u64 = 0;
+    var start_tsc: u64 = 0;
+    for (0..RUNS + 1) |r| {
+        if (!prep(copies)) return print("bench,error,{s} with {d}: preparing failed\n", .{ name, copies });
+        fs_seed +%= 0x9E37_79B9_7F4A_7C15;
+        if (r == 1) {
+            start_ns = now();
+            start_tsc = rdtsc();
+        }
+        fs_tail_on = copies == 1 and r > 0;
+        const per_op = fsTimed(op, copies);
+        fs_tail_on = false;
+        if (per_op < 0) return print("bench,error,{s} with {d}: an operation failed\n", .{ name, copies });
+        if (r > 0) samples[r - 1] = per_op;
+    }
+    var p99: ?f64 = null;
+    if (copies == 1 and fs_tail_n > 0) {
+        const per_cycle = @as(f64, @floatFromInt(now() - start_ns)) / @as(f64, @floatFromInt(@max(rdtsc() - start_tsc, 1)));
+        const taken = fs_tail[0..fs_tail_n];
+        std.mem.sort(u64, taken, {}, std.sort.asc(u64));
+        p99 = @as(f64, @floatFromInt(taken[fs_tail_n * 99 / 100])) * per_cycle;
+    }
+    report(name, copies, &samples, p99);
+}
+
+/// One run of `op` by `copies` threads (the calling one if one): ns per
+/// operation of one copy, or -1 if one failed.
+fn fsTimed(op: FsOp, copies: usize) f64 {
+    var results: [FS_MAX_COPIES]f64 = undefined;
+    if (copies == 1) {
+        fsCopyMain(op, 0, 1, &results[0]);
+    } else {
+        var threads: [FS_MAX_COPIES]std.Thread = undefined;
+        for (0..copies) |i| {
+            threads[i] = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, fsCopyMain, .{ op, i, copies, &results[i] }) catch return -1;
+        }
+        for (0..copies) |i| threads[i].join();
+    }
+    var sum: f64 = 0;
+    for (results[0..copies]) |r| {
+        if (r < 0) return -1;
+        sum += r;
+    }
+    return sum / @as(f64, @floatFromInt(copies));
+}
+
+/// The longest a copy reads in one run: the reads (`seq_read`,
+/// `rand_read`, `lookup`, `tree_walk`) stop there, and the time is per
+/// operation done. So a kernel that is very slow at one costs seconds,
+/// not the whole run's time limit.
+const FS_LIMIT_NS = 2 * std.time.ns_per_s;
+/// TSC cycles per `FS_LIMIT_NS` (`runStorage` measures it).
+var fs_limit_cycles: u64 = std.math.maxInt(u64);
+/// When this copy's run is cut short, in TSC cycles.
+threadlocal var fs_deadline: u64 = std.math.maxInt(u64);
+
+fn pastDeadline() bool {
+    return rdtsc() > fs_deadline;
+}
+
+fn fsCopyMain(op: FsOp, copy: usize, copies: usize, result: *f64) void {
+    const start = now();
+    fs_deadline = rdtsc() +| fs_limit_cycles;
+    defer fs_deadline = std.math.maxInt(u64);
+    const ops = op(copy, copies) orelse {
+        result.* = -1;
+        return;
+    };
+    result.* = @as(f64, @floatFromInt(now() - start)) / @as(f64, @floatFromInt(@max(ops, 1)));
+}
+
+fn ok(rc: usize) bool {
+    return linux.errno(rc) == .SUCCESS;
+}
+
+/// `newfstatat` (links not followed): the size of what `path` (from the
+/// directory `dir`) names, and its mode into `mode`; null if it fails.
+fn fsStat(dir: i32, path: [*:0]const u8, mode: ?*u32) ?u64 {
+    var st: [144]u8 align(8) = undefined; // x86_64's `struct stat`
+    if (!ok(linux.syscall4(.newfstatat, @bitCast(@as(isize, dir)), @intFromPtr(path), @intFromPtr(&st), linux.AT.SYMLINK_NOFOLLOW))) return null;
+    if (mode) |m| m.* = std.mem.readInt(u32, st[24..28], .little);
+    return std.mem.readInt(u64, st[48..56], .little);
+}
+
+fn fsOpen(path: [*:0]const u8, flags: linux.O) ?i32 {
+    const rc = linux.open(path, flags, 0o644);
+    if (!ok(rc)) return null;
+    return @intCast(rc);
+}
+
+fn writeAll(fd: i32, data: []const u8) bool {
+    var done: usize = 0;
+    while (done < data.len) {
+        const n = linux.write(fd, data[done..].ptr, data.len - done);
+        if (!ok(n) or n == 0) return false;
+        done += n;
+    }
+    return true;
+}
+
+fn readFull(fd: i32, buf: []u8) bool {
+    var done: usize = 0;
+    while (done < buf.len) {
+        const n = linux.read(fd, buf[done..].ptr, buf.len - done);
+        if (!ok(n) or n == 0) return false;
+        done += n;
+    }
+    return true;
+}
+
+/// The volume unmounted and mounted again: nothing of it cached.
+fn remount() bool {
+    if (!ok(linux.umount2(FS_MNT, 0))) return false;
+    return ok(linux.mount(fs_volume.device, FS_MNT, fs_volume.fstype, if (fs_volume.writable) 0 else linux.MS.RDONLY, 0));
+}
+
+/// `path` a file of `size` bytes: made if it is not (on a volume that can
+/// be written), and on the disk.
+fn ensureFile(path: [*:0]const u8, size: u64) bool {
+    if (fsStat(linux.AT.FDCWD, path, null) == size) return true;
+    if (!fs_volume.writable) return false;
+    const fd = fsOpen(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }) orelse return false;
+    defer _ = linux.close(fd);
+    var left = size;
+    while (left > 0) {
+        const n = @min(left, SEQ_CALL);
+        if (!writeAll(fd, fs_bufs[0][0..n])) return false;
+        left -= n;
+    }
+    return ok(linux.fsync(fd));
+}
+
+/// The first `len` bytes of `path` read, so that they are cached.
+fn readPrefix(path: [*:0]const u8, len: u64) bool {
+    const fd = fsOpen(path, .{ .ACCMODE = .RDONLY }) orelse return false;
+    defer _ = linux.close(fd);
+    var left = len;
+    while (left > 0) {
+        const n = @min(left, SEQ_CALL);
+        if (!readFull(fd, fs_bufs[0][0..n])) return false;
+        left -= n;
+    }
+    return true;
+}
+
+fn next64(state: *u64) u64 {
+    state.* ^= state.* << 13;
+    state.* ^= state.* >> 7;
+    state.* ^= state.* << 17;
+    return state.*;
+}
+
+fn seedFor(copy: usize) u64 {
+    return (fs_seed ^ ((copy + 1) *% 0xBF58_476D_1CE4_E5B9)) | 1;
+}
+
+// --- Sequential.
+
+fn prepSeqWrite(_: usize) bool {
+    var buf: [128]u8 = undefined;
+    for (0..FS_MAX_COPIES) |i| _ = linux.unlink(fsPath(&buf, "w{d}", .{i}));
+    linux.sync();
+    return true;
+}
+
+/// A file written whole (its share of `SEQ_BYTES`) in 64 KiB calls, and
+/// `fsync`: per call, the `fsync` shared out (the 99th percentile is of
+/// the writes alone).
+fn opSeqWrite(copy: usize, copies: usize) ?u64 {
+    var buf: [128]u8 = undefined;
+    const fd = fsOpen(fsPath(&buf, "w{d}", .{copy}), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }) orelse return null;
+    defer _ = linux.close(fd);
+    const calls = SEQ_BYTES / copies / SEQ_CALL;
+    for (0..calls) |_| {
+        const t0 = rdtsc();
+        if (linux.write(fd, &fs_bufs[copy], SEQ_CALL) != SEQ_CALL) return null;
+        tailFrom(t0);
+    }
+    if (!ok(linux.fsync(fd))) return null;
+    return calls;
+}
+
+fn prepSeqFiles(copies: usize) bool {
+    var buf: [128]u8 = undefined;
+    for (0..copies) |i| if (!ensureFile(fsPath(&buf, "seq{d}", .{i}), SEQ_BYTES)) return false;
+    return true;
+}
+
+fn prepSeqCached(copies: usize) bool {
+    if (!prepSeqFiles(copies)) return false;
+    var buf: [128]u8 = undefined;
+    for (0..copies) |i| if (!readPrefix(fsPath(&buf, "seq{d}", .{i}), SEQ_BYTES / copies)) return false;
+    return true;
+}
+
+fn prepSeqCold(copies: usize) bool {
+    return prepSeqFiles(copies) and remount();
+}
+
+/// A copy's share of `SEQ_BYTES` read from the start of its file in
+/// 64 KiB calls.
+fn opSeqRead(copy: usize, copies: usize) ?u64 {
+    var buf: [128]u8 = undefined;
+    const fd = fsOpen(fsPath(&buf, "seq{d}", .{copy}), .{ .ACCMODE = .RDONLY }) orelse return null;
+    defer _ = linux.close(fd);
+    const calls = SEQ_BYTES / copies / SEQ_CALL;
+    for (0..calls) |k| {
+        if (pastDeadline()) return k;
+        const t0 = rdtsc();
+        if (linux.read(fd, &fs_bufs[copy], SEQ_CALL) != SEQ_CALL) return null;
+        tailFrom(t0);
+    }
+    return calls;
+}
+
+// --- Random, 4 KiB at a time.
+
+fn prepRandFiles(copies: usize) bool {
+    var buf: [128]u8 = undefined;
+    for (0..copies) |i| if (!ensureFile(fsPath(&buf, "rnd{d}", .{i}), RAND_FILE)) return false;
+    return true;
+}
+
+fn prepRandCached(copies: usize) bool {
+    if (!prepRandFiles(copies)) return false;
+    var buf: [128]u8 = undefined;
+    for (0..copies) |i| if (!readPrefix(fsPath(&buf, "rnd{d}", .{i}), RAND_FILE)) return false;
+    linux.sync();
+    return true;
+}
+
+fn prepRandCold(copies: usize) bool {
+    return prepRandFiles(copies) and remount();
+}
+
+fn randRead(copy: usize, comptime ops: u64) ?u64 {
+    var buf: [128]u8 = undefined;
+    const fd = fsOpen(fsPath(&buf, "rnd{d}", .{copy}), .{ .ACCMODE = .RDONLY }) orelse return null;
+    defer _ = linux.close(fd);
+    var state = seedFor(copy);
+    for (0..ops) |k| {
+        if (pastDeadline()) return k;
+        const at: i64 = @intCast(next64(&state) % (RAND_FILE / RAND_IO) * RAND_IO);
+        const t0 = rdtsc();
+        if (linux.pread(fd, &fs_bufs[copy], RAND_IO, at) != RAND_IO) return null;
+        tailFrom(t0);
+    }
+    return ops;
+}
+
+/// 4 KiB `pread`s at random places of the copy's file.
+fn opRandRead(copy: usize, _: usize) ?u64 {
+    return randRead(copy, RAND_OPS);
+}
+
+fn opRandReadCold(copy: usize, _: usize) ?u64 {
+    return randRead(copy, RAND_COLD_OPS);
+}
+
+/// 4 KiB `pwrite`s over random blocks of the copy's file, then `fsync`:
+/// per write, the `fsync` shared out (the 99th percentile is of the
+/// writes alone).
+fn randWrite(copy: usize, comptime ops: u64) ?u64 {
+    var buf: [128]u8 = undefined;
+    const fd = fsOpen(fsPath(&buf, "rnd{d}", .{copy}), .{ .ACCMODE = .WRONLY }) orelse return null;
+    defer _ = linux.close(fd);
+    var state = seedFor(copy);
+    for (0..ops) |_| {
+        const at: i64 = @intCast(next64(&state) % (RAND_FILE / RAND_IO) * RAND_IO);
+        const t0 = rdtsc();
+        if (linux.pwrite(fd, &fs_bufs[copy], RAND_IO, at) != RAND_IO) return null;
+        tailFrom(t0);
+    }
+    if (!ok(linux.fsync(fd))) return null;
+    return ops;
+}
+
+fn opRandWrite(copy: usize, _: usize) ?u64 {
+    return randWrite(copy, RAND_OPS);
+}
+
+fn opRandWriteCold(copy: usize, _: usize) ?u64 {
+    return randWrite(copy, RAND_COLD_OPS);
+}
+
+// --- The database's shape: small appends, each made durable.
+
+fn prepAppend(copies: usize) bool {
+    var buf: [128]u8 = undefined;
+    for (0..FS_MAX_COPIES) |i| _ = linux.unlink(fsPath(&buf, "a{d}", .{i}));
+    for (0..copies) |i| {
+        const fd = fsOpen(fsPath(&buf, "a{d}", .{i}), .{ .ACCMODE = .WRONLY, .CREAT = true }) orelse return false;
+        _ = linux.close(fd);
+    }
+    linux.sync();
+    return true;
+}
+
+/// `APPEND_BYTES` appended and `fsync`ed, `APPEND_OPS` times.
+fn opAppend(copy: usize, _: usize) ?u64 {
+    var buf: [128]u8 = undefined;
+    const fd = fsOpen(fsPath(&buf, "a{d}", .{copy}), .{ .ACCMODE = .WRONLY, .APPEND = true }) orelse return null;
+    defer _ = linux.close(fd);
+    for (0..APPEND_OPS) |_| {
+        const t0 = rdtsc();
+        if (linux.write(fd, &fs_bufs[copy], APPEND_BYTES) != APPEND_BYTES) return null;
+        if (!ok(linux.fsync(fd))) return null;
+        tailFrom(t0);
+    }
+    return APPEND_OPS;
+}
+
+// --- Many small files in one directory (one per copy).
+
+/// The copy's directory emptied of what `opCreate` makes, and there.
+fn emptyCreateDir(copy: usize) bool {
+    var buf: [128]u8 = undefined;
+    for (0..CREATE_N) |j| _ = linux.unlink(fsPath(&buf, "c{d}/C{d:0>7}", .{ copy, j }));
+    const rc = linux.mkdir(fsPath(&buf, "c{d}", .{copy}), 0o755);
+    return ok(rc) or linux.errno(rc) == .EXIST;
+}
+
+fn prepCreate(copies: usize) bool {
+    for (0..copies) |i| if (!emptyCreateDir(i)) return false;
+    linux.sync();
+    return true;
+}
+
+/// The files of `opCreate` there (made if they are not, untimed).
+fn prepCreated(copies: usize) bool {
+    var buf: [128]u8 = undefined;
+    for (0..copies) |i| {
+        if (fsStat(linux.AT.FDCWD, fsPath(&buf, "c{d}/C{d:0>7}", .{ i, CREATE_N - 1 }), null) != null) continue;
+        if (!emptyCreateDir(i)) return false;
+        if (opCreate(i, copies) == null) return false;
+    }
+    linux.sync();
+    return true;
+}
+
+/// `CREATE_N` files made (`open` with `O_CREAT | O_EXCL`, 1 KiB written,
+/// `close`), each timed alone for the percentile.
+fn opCreate(copy: usize, _: usize) ?u64 {
+    var buf: [128]u8 = undefined;
+    for (0..CREATE_N) |j| {
+        const path = fsPath(&buf, "c{d}/C{d:0>7}", .{ copy, j });
+        const t0 = rdtsc();
+        const fd = fsOpen(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }) orelse return null;
+        const wrote = linux.write(fd, &fs_bufs[copy], CREATE_BYTES);
+        _ = linux.close(fd);
+        if (wrote != CREATE_BYTES) return null;
+        tailFrom(t0);
+    }
+    return CREATE_N;
+}
+
+/// `stat` of each of them, in order.
+fn opStat(copy: usize, _: usize) ?u64 {
+    var buf: [128]u8 = undefined;
+    for (0..CREATE_N) |j| {
+        const path = fsPath(&buf, "c{d}/C{d:0>7}", .{ copy, j });
+        const t0 = rdtsc();
+        if (fsStat(linux.AT.FDCWD, path, null) != CREATE_BYTES) return null;
+        tailFrom(t0);
+    }
+    return CREATE_N;
+}
+
+/// Each of them removed.
+fn opUnlink(copy: usize, _: usize) ?u64 {
+    var buf: [128]u8 = undefined;
+    for (0..CREATE_N) |j| {
+        const path = fsPath(&buf, "c{d}/C{d:0>7}", .{ copy, j });
+        const t0 = rdtsc();
+        if (!ok(linux.unlink(path))) return null;
+        tailFrom(t0);
+    }
+    return CREATE_N;
+}
+
+// --- A large directory.
+
+fn prepBig(_: usize) bool {
+    var buf: [128]u8 = undefined;
+    if (fsStat(linux.AT.FDCWD, fsPath(&buf, "big/B{d:0>7}", .{BIG_N - 1}), null) != null) return true;
+    if (!fs_volume.writable) return false;
+    const rc = linux.mkdir(fsPath(&buf, "big", .{}), 0o755);
+    if (!ok(rc) and linux.errno(rc) != .EXIST) return false;
+    for (0..BIG_N) |j| {
+        const fd = fsOpen(fsPath(&buf, "big/B{d:0>7}", .{j}), .{ .ACCMODE = .WRONLY, .CREAT = true }) orelse return false;
+        _ = linux.close(fd);
+    }
+    linux.sync();
+    return true;
+}
+
+fn prepBigCold(copies: usize) bool {
+    return prepBig(copies) and remount();
+}
+
+fn lookup(copy: usize, comptime ops: u64) ?u64 {
+    var buf: [128]u8 = undefined;
+    var state = seedFor(copy);
+    for (0..ops) |k| {
+        if (pastDeadline()) return k;
+        const path = fsPath(&buf, "big/B{d:0>7}", .{next64(&state) % BIG_N});
+        const t0 = rdtsc();
+        if (fsStat(linux.AT.FDCWD, path, null) == null) return null;
+        tailFrom(t0);
+    }
+    return ops;
+}
+
+/// `stat` of names taken at random from the `BIG_N` of one directory.
+fn opLookup(copy: usize, _: usize) ?u64 {
+    return lookup(copy, LOOKUP_OPS);
+}
+
+fn opLookupCold(copy: usize, _: usize) ?u64 {
+    return lookup(copy, LOOKUP_COLD_OPS);
+}
+
+// --- A tree walked.
+
+fn prepTree(_: usize) bool {
+    var buf: [128]u8 = undefined;
+    if (fsStat(linux.AT.FDCWD, fsPath(&buf, "tree/D{d:0>2}/E{d:0>2}/F{d:0>2}", .{ TREE_FAN - 1, TREE_FAN - 1, TREE_FAN - 1 }), null) != null) return true;
+    if (!fs_volume.writable) return false;
+    _ = linux.mkdir(fsPath(&buf, "tree", .{}), 0o755);
+    for (0..TREE_FAN) |a| {
+        _ = linux.mkdir(fsPath(&buf, "tree/D{d:0>2}", .{a}), 0o755);
+        for (0..TREE_FAN) |b| {
+            _ = linux.mkdir(fsPath(&buf, "tree/D{d:0>2}/E{d:0>2}", .{ a, b }), 0o755);
+            for (0..TREE_FAN) |c| {
+                const fd = fsOpen(fsPath(&buf, "tree/D{d:0>2}/E{d:0>2}/F{d:0>2}", .{ a, b, c }), .{ .ACCMODE = .WRONLY, .CREAT = true }) orelse return false;
+                _ = linux.close(fd);
+            }
+        }
+    }
+    linux.sync();
+    return true;
+}
+
+fn prepTreeCold(copies: usize) bool {
+    return prepTree(copies) and remount();
+}
+
+/// The entries below the directory `fd`, each `stat`ed (`getdents64`,
+/// then `newfstatat` of each name), into directories too; null on failure.
+/// Cut short at the deadline.
+fn walk(fd: i32, depth: usize) ?u64 {
+    var dents: [4096]u8 align(8) = undefined;
+    var count: u64 = 0;
+    while (true) {
+        const got = linux.getdents64(fd, &dents, dents.len);
+        if (!ok(got)) return null;
+        if (got == 0) return count;
+        var at: usize = 0;
+        while (at < got) {
+            const reclen = std.mem.readInt(u16, dents[at + 16 ..][0..2], .little);
+            const name: [*:0]const u8 = @ptrCast(&dents[at + 19]);
+            at += reclen;
+            const n = std.mem.span(name);
+            if (std.mem.eql(u8, n, ".") or std.mem.eql(u8, n, "..")) continue;
+            var mode: u32 = 0;
+            _ = fsStat(fd, name, &mode) orelse return null;
+            count += 1;
+            if (pastDeadline()) return count;
+            if (mode & 0o170000 == 0o040000 and depth < 8) {
+                const rc = linux.openat(fd, name, .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
+                if (!ok(rc)) return null;
+                const sub: i32 = @intCast(rc);
+                defer _ = linux.close(sub);
+                count += walk(sub, depth + 1) orelse return null;
+            }
+        }
+    }
+}
+
+/// The whole tree walked: per entry.
+fn opWalk(_: usize, _: usize) ?u64 {
+    const fd = fsOpen(FS_DIR ++ "/tree", .{ .ACCMODE = .RDONLY, .DIRECTORY = true }) orelse return null;
+    defer _ = linux.close(fd);
+    const n = walk(fd, 0) orelse return null;
+    const all = TREE_FAN + TREE_FAN * TREE_FAN + TREE_FAN * TREE_FAN * TREE_FAN;
+    if (n > all or (n < all and !pastDeadline())) return null;
+    return n;
+}
+
+/// The names of the storage benchmarks, without the volume's label.
+const fs_names = [_][]const u8{
+    "seq_write", "seq_read", "seq_read_cold", "rand_read", "rand_read_cold", "rand_write",     "rand_write_cold", "fsync_append",
+    "create",    "stat",     "unlink",        "lookup",    "lookup_cold",    "tree_walk_cold", "tree_walk",
+};
+
+/// Whether any benchmark of `label` is selected.
+fn fsSelected(label: []const u8) bool {
+    for (fs_names) |what| {
+        var buf: [64]u8 = undefined;
+        if (selected(std.fmt.bufPrint(&buf, "{s}_{s}", .{ label, what }) catch continue)) return true;
+    }
+    return false;
+}
+
+/// The copy counts measured: 1, 2, 4, as far as the CPUs go.
+fn fsCopies(cpus: usize, i: usize) ?usize {
+    const c = @as(usize, 1) << @intCast(i);
+    return if (c <= @min(cpus, FS_MAX_COPIES)) c else null;
+}
+
+/// Mount each volume this kernel has a filesystem for, measure it, and
+/// unmount it.
+fn runStorage(cpus: usize) void {
+    var any = false;
+    for (fs_volumes) |v| any = any or fsSelected(v.label);
+    if (!any) return;
+    if (linux.getpid() == 1) linuxStorage();
+    for (&fs_bufs) |*b| {
+        for (b, 0..) |*x, i| x.* = @truncate(i *% 131 +% 7);
+    }
+    _ = linux.mkdir(FS_MNT, 0o755);
+    // The TSC's rate, for the deadline.
+    const n0 = now();
+    const c0 = rdtsc();
+    const pause: linux.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+    _ = linux.nanosleep(&pause, null);
+    fs_limit_cycles = @intFromFloat(@as(f64, FS_LIMIT_NS) * @as(f64, @floatFromInt(rdtsc() - c0)) / @as(f64, @floatFromInt(now() - n0)));
+    for (&fs_volumes) |*v| {
+        if (!fsSelected(v.label)) continue;
+        const rc = linux.mount(v.device, FS_MNT, v.fstype, if (v.writable) 0 else linux.MS.RDONLY, 0);
+        if (!ok(rc)) {
+            // ENODEV: the other kernel's filesystem.
+            if (linux.errno(rc) != .NODEV) print("bench,note,{s} on {s} not mounted (errno {d})\n", .{ std.mem.span(v.fstype), std.mem.span(v.device), @backingInt(linux.errno(rc)) });
+            continue;
+        }
+        print("bench,note,storage: {s} is {s} on {s}\n", .{ v.label, std.mem.span(v.fstype), std.mem.span(v.device) });
+        fs_volume = v;
+        if (v.writable) _ = linux.mkdir(FS_DIR, 0o755);
+        storageSet(cpus);
+        if (!ok(linux.umount2(FS_MNT, 0))) print("bench,error,{s}: not unmounted\n", .{std.mem.span(v.fstype)});
+    }
+}
+
+fn storageSet(cpus: usize) void {
+    const w = fs_volume.writable;
+    var i: usize = 0;
+    while (fsCopies(cpus, i)) |c| : (i += 1) {
+        if (w) fsBench("seq_write", c, prepSeqWrite, opSeqWrite);
+        fsBench("seq_read", c, prepSeqCached, opSeqRead);
+        fsBench("seq_read_cold", c, prepSeqCold, opSeqRead);
+    }
+    i = 0;
+    while (fsCopies(cpus, i)) |c| : (i += 1) {
+        fsBench("rand_read", c, prepRandCached, opRandRead);
+        fsBench("rand_read_cold", c, prepRandCold, opRandReadCold);
+        if (w) fsBench("rand_write", c, prepRandCached, opRandWrite);
+    }
+    if (w) fsBench("rand_write_cold", 1, prepRandCold, opRandWriteCold);
+    if (w) {
+        i = 0;
+        while (fsCopies(cpus, i)) |c| : (i += 1) fsBench("fsync_append", c, prepAppend, opAppend);
+        i = 0;
+        while (fsCopies(cpus, i)) |c| : (i += 1) {
+            fsBench("create", c, prepCreate, opCreate);
+            fsBench("stat", c, prepCreated, opStat);
+            fsBench("unlink", c, prepCreated, opUnlink);
+        }
+    }
+    i = 0;
+    while (fsCopies(cpus, i)) |c| : (i += 1) fsBench("lookup", c, prepBig, opLookup);
+    fsBench("lookup_cold", 1, prepBigCold, opLookupCold);
+    fsBench("tree_walk_cold", 1, prepTreeCold, opWalk);
+    fsBench("tree_walk", 1, prepTree, opWalk);
+}
+
+/// As process 1 of a Linux guest: the NVMe driver and the filesystems
+/// that are modules of the host's kernel (`run.sh` puts them in the
+/// image's `/modules`; ext4 is built in), loaded in the order they
+/// depend on each other, and the disk's partitions waited for.
+fn linuxStorage() void {
+    const modules = [_][*:0]const u8{
+        "/modules/nvme-keyring.ko.zst", "/modules/nvme-auth.ko.zst", "/modules/nvme-core.ko.zst", "/modules/nvme.ko.zst",
+        "/modules/fat.ko.zst",          "/modules/vfat.ko.zst",      "/modules/erofs.ko.zst",
+    };
+    for (modules) |m| {
+        const e = linux.errno(loadModule(m, ""));
+        if (e != .SUCCESS and e != .EXIST) print("bench,note,{s} not loaded (errno {d})\n", .{ std.mem.span(m), @backingInt(e) });
+    }
+    const deadline = now() + 20 * std.time.ns_per_s;
+    while (now() < deadline) {
+        if (ok(linux.access("/dev/nvme0n1p4", 0))) return;
+        const pause: linux.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&pause, null);
+    }
+    print("bench,note,no /dev/nvme0n1p4 after 20 s: no disk to measure\n", .{});
 }
