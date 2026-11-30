@@ -33,9 +33,43 @@
 //!
 //! A process's regions, `brk` and page tables are protected by its
 //! address-space lock (`docs/locking.md`). The page-fault handler takes it
-//! too, after zeroing the page it will most likely need without it. Pages
-//! are allocated under it; the list of regions may allocate from the heap
-//! under it. Both rank after it.
+//! too, once, after zeroing the page it will most likely need without it.
+//! Pages are allocated under it; the list of regions may allocate from
+//! the heap under it. Both rank after it.
+//!
+//! ## Unmapping after the lock
+//!
+//! Measured at 8 CPUs (2026-11-30), `munmap` held the lock some 15 times
+//! as long as a fault or an `mmap` did: it waited, holding it, for every
+//! CPU that runs the process to flush the range from its TLB. So `munmap`
+//! takes the range out of the regions and the page tables under the lock,
+//! lets the lock go, and then flushes and frees (`vmm.Unmapped`), with
+//! interrupts off throughout so that it is not preempted in between. Until
+//! the flush is done another CPU may still reach the old pages through
+//! its TLB. That is safe, and the same as on Linux (whose `munmap` flushes
+//! under its lock taken for reading), because of three rules:
+//!
+//! 1. Nothing is freed before the flush: the pages and the page tables
+//!    taken out wait in the `Unmapped` until every CPU has flushed (the
+//!    order `vmm.unmap` keeps).
+//! 2. Nothing is mapped in the range before the flush. The range is
+//!    recorded in a slot of `UserMemory.retiring` under the lock, before
+//!    the lock is let go, and the slot is let go only after the flush. No
+//!    region is placed over a busy slot (`placeFree`, `isFreeNow`, and
+//!    `waitRetired` for an address asked for), so no fault maps a page
+//!    there either (a fault maps only within a region; checked in
+//!    `handleFault`). Otherwise a CPU with an old translation would reach
+//!    the old page at an address that is now a new mapping's.
+//! 3. An `munmap` of a range with a busy slot in it waits for that slot
+//!    first: once it returns, nothing reaches the old pages, as when the
+//!    two calls take turns.
+//!
+//! A fault in the range meanwhile finds no region and is a fault of the
+//! program, as it would be a moment later. `fork` copies the regions and
+//! the page tables, which no longer have the range; `execve` and the end
+//! of a process come after the other threads are gone, so no slot is
+//! busy then. With every slot busy, an `munmap` flushes under the lock,
+//! as before.
 
 const std = @import("std");
 
@@ -50,6 +84,9 @@ const vm_regions = @import("vm_regions.zig");
 const vfs = @import("vfs.zig");
 const vdso = @import("vdso.zig");
 const memfd = @import("memfd.zig");
+const cpu = @import("../arch/x86_64/cpu.zig");
+const ipi = @import("../arch/x86_64/ipi.zig");
+const assert = @import("debug/assert.zig");
 const Prot = vm_regions.Prot;
 
 const PAGE = pmm.PAGE_SIZE;
@@ -65,7 +102,95 @@ pub const UserMemory = struct {
     /// Mappings without a fixed address go below this: the bottom of the
     /// stack's reservation, less a gap.
     mmap_top: u64 = 0,
+    /// The ranges an `munmap` has taken out of the regions and the page
+    /// tables but not yet flushed from every CPU ("Unmapping after the
+    /// lock" above). A slot is taken under the lock and let go without
+    /// it, once the flush is done; nothing is mapped where one is busy.
+    retiring: [RETIRING_SLOTS]Retiring = @splat(.{}),
 };
+
+/// Unmaps whose flush may wait until the lock is let go, at once; one
+/// more waits under it, as before. More than the CPUs that can be in one
+/// at a time, with interrupts off from the unmap to the end of the flush,
+/// need not be.
+pub const RETIRING_SLOTS = 8;
+
+/// A range being unmapped after the lock (`UserMemory.retiring`).
+pub const Retiring = struct {
+    start: u64 = 0,
+    end: u64 = 0,
+    /// Set under the lock with the range; cleared after the flush, without
+    /// the lock (release order: whoever sees it clear sees the flush done).
+    busy: bool = false,
+};
+
+/// The busy slot whose range overlaps `[start, end)`, or null. Under the
+/// lock: a slot found busy may be let go a moment later (which only makes
+/// the caller careful for nothing), but none becomes busy meanwhile.
+fn retiringIn(m: *UserMemory, start: u64, end: u64) ?*Retiring {
+    for (&m.retiring) |*s| {
+        if (@atomicLoad(bool, &s.busy, .acquire) and s.start < end and start < s.end) return s;
+    }
+    return null;
+}
+
+/// The ranges of the busy slots, for placing a mapping around them. Under
+/// the lock.
+fn retiringSpans(m: *UserMemory, out: *[RETIRING_SLOTS]vm_regions.Span) []const vm_regions.Span {
+    var n: usize = 0;
+    for (&m.retiring) |*s| {
+        if (!@atomicLoad(bool, &s.busy, .acquire)) continue;
+        out[n] = .{ .start = s.start, .end = s.end };
+        n += 1;
+    }
+    return out[0..n];
+}
+
+/// Whether `[start, start + len)` is in no region and no busy slot: free
+/// to be mapped now (rule 2 of "Unmapping after the lock"). Under the lock.
+fn isFreeNow(p: *Process, start: u64, len: u64) bool {
+    return p.mem.regions.isFree(start, len) and retiringIn(&p.mem, start, start + len) == null;
+}
+
+/// Wait, with the lock held on entry and on return, until no busy slot
+/// overlaps `[start, end)`: for a mapping at an address asked for, and
+/// an unmap (rules 2 and 3). The lock is let go while waiting, so what
+/// the caller looked at before must be looked at again; a slot is let go
+/// without it, by a CPU that has interrupts off until then, so the wait
+/// is a flush long.
+fn waitRetired(p: *Process, start: u64, end: u64, held: *SpinLock.Held) void {
+    while (retiringIn(&p.mem, start, end)) |s| {
+        p.mem.lock.release(held.*);
+        while (@atomicLoad(bool, &s.busy, .acquire)) {
+            // The CPU flushing may be asking this one to flush too: a
+            // caller with interrupts off would not take the request.
+            const flags = cpu.saveAndDisableInterrupts();
+            ipi.poll();
+            cpu.restoreInterrupts(flags);
+            std.atomic.spinLoopHint();
+        }
+        held.* = p.mem.lock.acquire();
+    }
+}
+
+/// For `execve`, as it replaces the regions: the other threads are gone,
+/// so no unmap of theirs is still flushing in the old address space.
+pub fn assertNoneRetiring(p: *Process) void {
+    for (&p.mem.retiring) |*s| assert.check(.vm, !@atomicLoad(bool, &s.busy, .acquire), "an unmap of 0x{x}-0x{x} still flushing as the program is replaced", .{ s.start, s.end });
+}
+
+/// Take a free slot for `[start, end)`, or null if every one is busy.
+/// Under the lock.
+fn claimRetiring(m: *UserMemory, start: u64, end: u64) ?*Retiring {
+    for (&m.retiring) |*s| {
+        if (@atomicLoad(bool, &s.busy, .acquire)) continue;
+        s.start = start;
+        s.end = end;
+        @atomicStore(bool, &s.busy, true, .release);
+        return s;
+    }
+    return null;
+}
 
 /// Lowest and highest address a mapping may have.
 const MAP_MIN = proc.IMAGE_MIN;
@@ -129,17 +254,28 @@ pub const Access = struct {
 /// and for faults on user addresses inside a user copy.
 pub fn handleFault(p: *Process, addr: u64, access: Access) FaultError!void {
     if (addr >= vmm.USER_END) return error.BadAccess;
-    if (!access.present and tryHugePage(p, addr, access)) return;
     // A page that is not there yet is most likely wanted, zeroed: get it
     // before taking the lock, so that zeroing 4 KiB is not done while the
     // process's other threads wait for the lock (their faults, `mmap`).
-    // Given back if it is not used.
+    // Given back if it is not used (and when a 2 MiB page is given
+    // instead, one fault in 512 there).
     var fresh: ?u64 = if (access.present) null else pmm.allocZeroed();
     defer if (fresh) |f| pmm.free(f);
-    const held = p.mem.lock.acquire();
+    var held = p.mem.lock.acquire();
+    // Whether this is a fault for a 2 MiB page is looked at under the same
+    // hold as the rest: one taking of the lock per small fault, not two
+    // (measured 2026-11-30: a quarter of the waits for it at 8 CPUs).
+    if (!access.present and huge_pages and hugeFits(p, addr, access) != null) {
+        p.mem.lock.release(held);
+        if (tryHugePage(p, addr, access)) return;
+        held = p.mem.lock.acquire(); // changed meanwhile, or no 2 MiB to be had
+    }
     defer p.mem.lock.release(held);
 
     const region = p.mem.regions.find(addr) orelse return error.BadAccess;
+    // Rule 2 of "Unmapping after the lock": no region over a range whose
+    // old translations may still be in a TLB, so no page is mapped there.
+    assert.check(.vm, retiringIn(&p.mem, addr, addr + 1) == null, "a fault at 0x{x} in a region over a range being unmapped", .{addr});
     const allowed = if (access.exec) region.prot.exec else if (access.write) region.prot.write else region.prot.read;
     if (!allowed) return error.BadAccess;
     const page = addr & ~@as(u64, PAGE - 1);
@@ -242,15 +378,20 @@ pub fn handleFault(p: *Process, addr: u64, access: Access) FaultError!void {
 /// highest free place below `mmap_top`; for anonymous memory of 2 MiB or
 /// more, one that starts on a 2 MiB boundary, so that its 2 MiB blocks can
 /// be 2 MiB pages (as Linux does since 6.7), unless there is no such place.
+/// Not over a range being unmapped (rule 2 of "Unmapping after the lock"):
+/// an `munmap` by another thread a moment ago leaves its addresses out
+/// until its flush is done, and the next highest place is taken instead.
 fn placeFree(p: *Process, len: u64, anonymous: bool) ?u64 {
+    var buf: [RETIRING_SLOTS]vm_regions.Span = undefined;
+    const busy = retiringSpans(&p.mem, &buf);
     if (anonymous and huge_pages and len >= HUGE) {
-        if (p.mem.regions.findFree(len + HUGE - PAGE, MAP_MIN, p.mem.mmap_top)) |at| {
+        if (p.mem.regions.findFreeAvoiding(len + HUGE - PAGE, MAP_MIN, p.mem.mmap_top, busy)) |at| {
             // The aligned start within it, as high as the room allows.
             const top = at + len + HUGE - PAGE;
             return std.mem.alignBackward(u64, top - len, HUGE);
         }
     }
-    return p.mem.regions.findFree(len, MAP_MIN, p.mem.mmap_top);
+    return p.mem.regions.findFreeAvoiding(len, MAP_MIN, p.mem.mmap_top, busy);
 }
 
 /// Whether to give 2 MiB pages to anonymous memory at all.
@@ -277,15 +418,11 @@ fn hugeFits(p: *Process, addr: u64, access: Access) ?vm_regions.Region {
 /// Linux's transparent large pages do: one fault where there would be
 /// 512, and one TLB entry where there would be 512. The page is found and
 /// zeroed (2 MiB, which takes a while) without the lock, then mapped under
-/// it if nothing changed meanwhile. False if this fault is for a small
-/// page (or 2 MiB were not to be had in one piece).
+/// it if nothing changed meanwhile. The caller has seen, under the lock,
+/// that it fits (`hugeFits`) and has let the lock go. False if it no
+/// longer fits (or 2 MiB were not to be had in one piece): the small path
+/// decides.
 fn tryHugePage(p: *Process, addr: u64, access: Access) bool {
-    if (!huge_pages) return false;
-    {
-        const held = p.mem.lock.acquire();
-        defer p.mem.lock.release(held);
-        _ = hugeFits(p, addr, access) orelse return false;
-    }
     const big = pmm.allocHugeZeroed() orelse return false;
     const held = p.mem.lock.acquire();
     defer p.mem.lock.release(held);
@@ -293,6 +430,7 @@ fn tryHugePage(p: *Process, addr: u64, access: Access) bool {
         pmm.freeHuge(big);
         return false; // changed meanwhile: the small path decides
     };
+    assert.check(.vm, retiringIn(&p.mem, addr & ~@as(u64, HUGE - 1), (addr & ~@as(u64, HUGE - 1)) + HUGE) == null, "a 2 MiB page at 0x{x} over a range being unmapped", .{addr});
     var tables: usize = 0;
     vmm.mapHugeCounting(p.root, addr & ~@as(u64, HUGE - 1), big, pteFlags(region.prot), &tables) catch {
         pmm.freeHuge(big);
@@ -408,13 +546,16 @@ pub fn mmap(p: *Process, hint: u64, length: u64, prot_bits: u64, flags: u64, fil
         };
     }
 
-    const held = p.mem.lock.acquire();
+    if (fixed and !mappable(hint, len)) return abi.err(if (hint % PAGE != 0) .INVAL else .NOMEM);
+    var held = p.mem.lock.acquire();
     defer p.mem.lock.release(held);
 
     var addr: u64 = undefined;
     if (fixed) {
-        if (!mappable(hint, len)) return abi.err(if (hint % PAGE != 0) .INVAL else .NOMEM);
         addr = hint;
+        // An unmap of these addresses that is still flushing finishes
+        // first (rule 2 of "Unmapping after the lock").
+        waitRetired(p, addr, addr + len, &held);
         if (flags & abi.MAP.FIXED_NOREPLACE != 0) {
             if (!p.mem.regions.isFree(addr, len)) return abi.err(.EXIST);
         } else unmapLocked(p, addr, len) catch |e| return mapError(e);
@@ -422,7 +563,7 @@ pub fn mmap(p: *Process, hint: u64, length: u64, prot_bits: u64, flags: u64, fil
         // The hint, if it is free; otherwise the highest free place.
         // (A hint beyond user space is no hint; rounding it up could wrap.)
         const wanted = if (hint <= MAP_MAX) std.mem.alignForward(u64, hint, PAGE) else 0;
-        addr = if (wanted != 0 and mappable(wanted, len) and p.mem.regions.isFree(wanted, len))
+        addr = if (wanted != 0 and mappable(wanted, len) and isFreeNow(p, wanted, len))
             wanted
         else
             placeFree(p, len, anonymous) orelse return abi.err(.NOMEM);
@@ -553,8 +694,11 @@ pub fn mremap(p: *Process, addr: u64, old_length: u64, new_length: u64, flags: u
         if (new_addr < addr + old_len and addr < new_addr + new_len) return abi.err(.INVAL); // overlap
     }
 
-    const held = p.mem.lock.acquire();
+    var held = p.mem.lock.acquire();
     defer p.mem.lock.release(held);
+    // A destination asked for that an unmap is still flushing: that
+    // finishes first (rule 2 of "Unmapping after the lock").
+    if (fixed) waitRetired(p, new_addr, new_addr + new_len, &held);
     const region = p.mem.regions.find(addr) orelse return abi.err(.FAULT);
     if (region.end - addr < old_len) return abi.err(.FAULT);
     if (!fixed) {
@@ -567,7 +711,7 @@ pub fn mremap(p: *Process, addr: u64, old_length: u64, new_length: u64, flags: u
         const tail = addr + old_len;
         const more = new_len - old_len;
         if (tail == region.end and (region.kind == .anon or region.hasOffset()) and mappable(tail, more) and
-            tail + more <= p.mem.mmap_top and p.mem.regions.isFree(tail, more))
+            tail + more <= p.mem.mmap_top and isFreeNow(p, tail, more))
         {
             if (region.hasOffset()) {
                 var b = region.backing;
@@ -592,7 +736,8 @@ fn moveLocked(p: *Process, region: vm_regions.Region, addr: u64, old_len: u64, n
     // one more), so that nothing can fail halfway for want of memory.
     p.mem.regions.reserve(heap.allocator, 6) catch |e| return mapError(e);
     if (dest) |d| unmapLocked(p, d, new_len) catch |e| return mapError(e);
-    const to = dest orelse (p.mem.regions.findFree(new_len, MAP_MIN, p.mem.mmap_top) orelse return abi.err(.NOMEM));
+    var buf: [RETIRING_SLOTS]vm_regions.Span = undefined;
+    const to = dest orelse (p.mem.regions.findFreeAvoiding(new_len, MAP_MIN, p.mem.mmap_top, retiringSpans(&p.mem, &buf)) orelse return abi.err(.NOMEM));
     // The new mapping is what the old one was, from `addr` on: a file's
     // goes on at the same place in the file; anything else is anonymous
     // memory from now on (the stack and the heap keep their own regions).
@@ -717,9 +862,34 @@ pub fn munmap(p: *Process, addr: u64, length: u64) u64 {
     if (length == 0 or addr % PAGE != 0 or length > MAP_MAX) return abi.err(.INVAL);
     const len = std.mem.alignForward(u64, length, PAGE);
     if (!mappable(addr, len)) return abi.err(.INVAL);
-    const held = p.mem.lock.acquire();
-    defer p.mem.lock.release(held);
-    unmapLocked(p, addr, len) catch |e| return mapError(e);
+    var later: vmm.Unmapped = undefined;
+    var held = p.mem.lock.acquire();
+    // Another unmap of these addresses that is still flushing finishes
+    // first (rule 3 of "Unmapping after the lock").
+    waitRetired(p, addr, addr + len, &held);
+    splitFor(p, addr, addr + len, false) catch |e| {
+        p.mem.lock.release(held);
+        return mapError(e);
+    };
+    p.mem.regions.remove(heap.allocator, addr, len) catch |e| {
+        p.mem.lock.release(held);
+        return mapError(e);
+    };
+    const slot = claimRetiring(&p.mem, addr, addr + len) orelse {
+        // Every slot busy: flushed under the lock, as it always was.
+        releasePages(p, addr, addr + len);
+        p.mem.lock.release(held);
+        return 0;
+    };
+    vmm.unmapUserRangeLater(&later, p.root, addr, addr + len);
+    p.pages -|= later.freed;
+    // The lock goes; interrupts stay off until the flush is done and the
+    // slot let go, so that nothing preempts this between the two and
+    // keeps others waiting for the slot (`waitRetired`).
+    p.mem.lock.drop();
+    later.finish(); // every CPU flushed, then the pages and tables freed (rule 1)
+    @atomicStore(bool, &slot.busy, false, .release);
+    cpu.restoreInterrupts(held.flags);
     return 0;
 }
 
@@ -821,12 +991,19 @@ fn giveBack(p: *Process, addr: u64, len: u64) u64 {
 /// no memory for the bookkeeping) changes nothing and returns the current
 /// end, which is how the call reports failure.
 pub fn brk(p: *Process, addr: u64) u64 {
-    const held = p.mem.lock.acquire();
+    var held = p.mem.lock.acquire();
     defer p.mem.lock.release(held);
     const m = &p.mem;
     if (addr < m.brk_start or addr > MAP_MAX) return m.brk_end;
-    const old_top = std.mem.alignForward(u64, m.brk_end, PAGE);
     const new_top = std.mem.alignForward(u64, addr, PAGE);
+    var old_top = std.mem.alignForward(u64, m.brk_end, PAGE);
+    // Growing over addresses an unmap is still flushing: that finishes
+    // first (rule 2 of "Unmapping after the lock"), and the end of the
+    // heap is looked at again.
+    while (new_top > old_top and retiringIn(m, old_top, new_top) != null) {
+        waitRetired(p, old_top, new_top, &held);
+        old_top = std.mem.alignForward(u64, m.brk_end, PAGE);
+    }
     if (new_top > old_top) {
         m.regions.add(heap.allocator, old_top, new_top - old_top, Prot.rw, .heap) catch return m.brk_end;
         // One region for the whole heap, however it grew.
