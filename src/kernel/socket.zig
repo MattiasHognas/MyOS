@@ -256,6 +256,9 @@ pub fn accept(s: *Socket, nonblock: bool) Accepted {
         return .{ .err = errno(e) };
     };
     new.conn = cn;
+    // As on Linux, it has its listener's `TCP_NODELAY`.
+    new.nodelay = s.nodelay;
+    if (new.nodelay) stack.tcpNodelay(cn, true);
     const ends = stack.tcpEnds(cn);
     new.addr = ends.local.addr;
     new.port = ends.local.port;
@@ -305,6 +308,7 @@ pub fn connect(s: *Socket, addr: Ip, port: u16, nonblock: bool) ?E {
     const dst = if (addr == 0) packet.ip(127, 0, 0, 1) else addr;
     const cn = stack.tcpOpen(dst, port, s.port) catch |e| return errno(e);
     s.conn = cn;
+    if (s.nodelay) stack.tcpNodelay(cn, true);
     s.pending_error.store(0, .release);
     s.state.store(.connecting, .release);
     stack.tcpNotify(cn, changed, @intFromPtr(s));
@@ -469,6 +473,22 @@ pub fn takeError(s: *Socket) u16 {
 pub fn setKeepalive(s: *Socket, on: bool) void {
     s.keepalive = on;
     if (s.conn) |cn| stack.tcpKeepalive(cn, on);
+}
+
+/// `TCP_NODELAY`: kept, and given to its connection (now, or when it has one).
+pub fn setNodelay(s: *Socket, on: bool) void {
+    s.nodelay = on;
+    if (s.conn) |cn| stack.tcpNodelay(cn, on);
+}
+
+/// `TCP_QUICKACK`, for its connection; without one there is nothing to do.
+pub fn setQuickack(s: *Socket, on: bool) void {
+    if (s.conn) |cn| stack.tcpQuickack(cn, on);
+}
+
+/// What `TCP_QUICKACK` reads back (on, without a connection, as on Linux).
+pub fn quickack(s: *Socket) bool {
+    return if (s.conn) |cn| stack.tcpQuickackOn(cn) else true;
 }
 
 /// What `poll` is to say of it.

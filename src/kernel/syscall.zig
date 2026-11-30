@@ -3619,8 +3619,8 @@ fn sysSockName(fd: u64, addr: u64, len_ptr: u64, peer: bool) u64 {
 }
 
 /// `setsockopt`: the options servers set. Those that change nothing here
-/// yet (address reuse, no delay: nothing is delayed) are kept and told
-/// back; unknown ones are `ENOPROTOOPT`.
+/// yet (address reuse) are kept and told back; unknown ones are
+/// `ENOPROTOOPT`.
 fn sysSetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len: u64) u64 {
     const of = switch (socketFile(fd)) {
         .of => |o| o,
@@ -3651,7 +3651,8 @@ fn sysSetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len: u64) u64 {
             else => return err(.NOPROTOOPT),
         },
         abi.IPPROTO.TCP => switch (name) {
-            abi.TCP.NODELAY => sock.nodelay = value != 0,
+            abi.TCP.NODELAY => ksocket.setNodelay(sock, value != 0),
+            abi.TCP.QUICKACK => ksocket.setQuickack(sock, value != 0),
             abi.TCP.KEEPIDLE, abi.TCP.KEEPINTVL, abi.TCP.KEEPCNT => {},
             else => return err(.NOPROTOOPT),
         },
@@ -3707,6 +3708,7 @@ fn sysGetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len_ptr: u64) u
         },
         abi.IPPROTO.TCP => switch (name) {
             abi.TCP.NODELAY => @intFromBool(sock.nodelay),
+            abi.TCP.QUICKACK => @intFromBool(ksocket.quickack(sock)),
             else => return err(.NOPROTOOPT),
         },
         else => return err(.NOPROTOOPT),

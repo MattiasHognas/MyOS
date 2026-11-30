@@ -280,6 +280,13 @@ fn networkTcp() TestError!void {
     try check(helpers.networkTcpSettled()); // nothing left open
 }
 
+/// SYN cookies: a flood of SYNs is answered with cookies past the limit
+/// of half-open connections, nothing is kept for them, and a connection
+/// still opens through a cookie.
+fn tcpSynCookies() TestError!void {
+    try expectChecks("SYN cookies", helpers.tcpSynCookies());
+}
+
 /// Sockets from ring 3: TCP over the loopback address, between a program
 /// and its child; then the same program through the card, to the host's
 /// echo server (if the script started one).
@@ -2678,6 +2685,7 @@ fn runCases() noreturn {
         .{ .name = "DHCP: address, netmask, gateway and name server from QEMU's server (UDP, broadcast)", .func = networkDhcp },
         .{ .name = "DHCP: the lease renewed at T1, from anyone at T2, given up when it runs out, given back (short times)", .func = networkDhcpLease },
         .{ .name = "TCP with the host: 300 KiB out and back, a refusal, a connection from the host answered", .func = networkTcp },
+        .{ .name = "TCP SYN cookies: a flood past the half-open limit keeps nothing; a connection opens through a cookie", .func = tcpSynCookies },
         .{ .name = "UDP to a closed port: ICMP port unreachable (never to a broadcast, limited in rate), ECONNREFUSED on a connected socket", .func = networkUdpRefused },
         .{ .name = "sockets: listen, accept, connect, data, poll and epoll, refusals, over loopback and to the host (ring 3)", .func = socketsProgram },
         .{ .name = "UDP longer than a frame: whole over loopback, in fragments to the host and back, put together in any order, dropped on overlap", .func = networkUdpLarge },
