@@ -2321,10 +2321,74 @@ fn arpCapture(_: *const netdev.Device, frame: []const u8) void {
     arp_reply.store(true, .release);
 }
 
+/// Give the stack the address QEMU's user networking has for it
+/// (10.0.2.15/24, the gateway 10.0.2.2), by hand: the kernel starts with
+/// none, and the cases that reach the host set it rather than count on
+/// an earlier case's DHCP.
+pub fn useQemuAddress() void {
+    const ip = kernel_root.kernel.net.packet.ip;
+    const stack = kernel_root.kernel.net.stack;
+    if (stack.address == ip(10, 0, 2, 15) and stack.gateway == ip(10, 0, 2, 2)) return;
+    stack.setAddress(ip(10, 0, 2, 15), ip(255, 255, 255, 0), ip(10, 0, 2, 2));
+}
+
+/// Loopback datagram from a new endpoint to another: whether it came.
+fn loopbackWorks() bool {
+    const stack = kernel_root.kernel.net.stack;
+    const a = stack.udpOpen() catch return false;
+    defer stack.udpClose(a);
+    const b = stack.udpOpen() catch return false;
+    defer stack.udpClose(b);
+    stack.udpBindSocket(b, 0, 0) catch return false;
+    stack.udpSendFrom(a, kernel_root.kernel.net.packet.ip(127, 0, 0, 1), stack.udpNames(b).port, "here") catch return false;
+    var buf: [8]u8 = undefined;
+    const d = (stack.udpRecv(b, &buf, false) catch return false) orelse return false;
+    return d.len == 4 and std.mem.eql(u8, buf[0..4], "here");
+}
+
+/// The stack starts with no address (no DHCP server has answered: the
+/// test kernel asks none at boot), and then nothing but loopback works;
+/// one set by hand works, and so does clearing it; with no gateway only
+/// the subnet is reached. Ends with no address. 0, or the first failing
+/// check.
+pub fn networkNoAddress() u32 {
+    const stack = kernel_root.kernel.net.stack;
+    const ip = kernel_root.kernel.net.packet.ip;
+    const host = ip(10, 0, 2, 2);
+    if (stack.address != 0 or stack.netmask != 0 or stack.gateway != 0 or stack.lease != null) return 1;
+    if (!loopbackWorks()) return 2;
+    const u = stack.udpOpen() catch return 3;
+    defer stack.udpClose(u);
+    if (stack.udpSendFrom(u, host, 9, "x")) |_| return 4 else |e| if (e != error.NoRoute and e != error.NoDevice) return 4;
+    if (stack.tcpOpen(host, 9, 0)) |cn| {
+        stack.tcpClose(cn);
+        return 5;
+    } else |e| if (e != error.NoRoute and e != error.NoDevice) return 5;
+    if (stack.ping(host, 0x4d59, 20, 500)) return 6;
+    // By hand.
+    stack.setAddress(ip(10, 0, 2, 15), ip(255, 255, 255, 0), host);
+    defer stack.clearAddress();
+    if (stack.address != ip(10, 0, 2, 15) or stack.netmask != ip(255, 255, 255, 0) or stack.gateway != host) return 10;
+    if (!loopbackWorks()) return 11;
+    const card = netdev.first() != null;
+    if (card and !stack.ping(host, 0x4d59, 21, 2000)) return 12;
+    // No gateway: the subnet only.
+    stack.setAddress(ip(10, 0, 2, 15), ip(255, 255, 255, 0), 0);
+    if (stack.udpSendFrom(u, ip(192, 0, 2, 1), 9, "x")) |_| return 13 else |e| if (e != error.NoRoute and e != error.NoDevice) return 13;
+    if (card and !stack.ping(host, 0x4d59, 22, 2000)) return 14;
+    // Cleared: none again, loopback still there.
+    stack.clearAddress();
+    if (stack.address != 0 or stack.gateway != 0) return 15;
+    if (stack.ping(host, 0x4d59, 23, 500)) return 16;
+    if (!loopbackWorks()) return 17;
+    return 0;
+}
+
 /// The stack: QEMU's gateway answers a ping (ARP first, then ICMP echo),
 /// and ARP knows it afterwards. 0 if there is no card.
 pub fn networkPing() u32 {
     _ = netdev.first() orelse return 0;
+    useQemuAddress();
     const stack = kernel_root.kernel.net.stack;
     const gw = kernel_root.kernel.net.packet.ip(10, 0, 2, 2);
     if (!stack.ping(gw, 0x4d59, 1, 2000)) return 1;
@@ -2347,6 +2411,7 @@ fn tcpPattern(i: usize) u8 {
 /// or no server on the host (the script did not start one); else 0, or
 /// the first failing check.
 pub fn networkTcp() u32 {
+    useQemuAddress();
     _ = netdev.first() orelse return 0;
     var port_text: [16]u8 = undefined;
     const text = fw_cfg.readFile("opt/myos/tcp_echo_port", &port_text) orelse return 0;
@@ -2465,6 +2530,313 @@ pub fn networkDhcp() u32 {
     if (!stack.ping(stack.gateway, 0x4d59, 3, 2000)) return 7;
     // Asked again (as when a lease runs out): the same answer.
     if (!stack.configure(3000) or stack.address != ip(10, 0, 2, 15)) return 8;
+    return 0;
+}
+
+/// Call `maintainLease` until it does something, up to `ms`.
+fn leaseEvent(ms: u64) kernel_root.kernel.net.stack.LeaseEvent {
+    const stack = kernel_root.kernel.net.stack;
+    const until = clock.nanos() + ms * std.time.ns_per_ms;
+    while (clock.nanos() < until) {
+        const e = stack.maintainLease(300);
+        if (e != .nothing) return e;
+        timer.sleepTicks(1);
+    }
+    return .nothing;
+}
+
+/// The DHCP lease kept, with times made short here (QEMU's server gives
+/// a day): renewed at T1 from the server; at T2 from anyone when the
+/// server named in the lease does not answer, the address kept while it
+/// asks; given up when it runs out with no server answering (made deaf
+/// here: QEMU's server cannot be stopped), and asked for again; given
+/// back (DHCPRELEASE). Ends with QEMU's address again. 0 if there is no
+/// card; else 0, or the first failing check.
+pub fn networkDhcpLease() u32 {
+    _ = netdev.first() orelse return 0;
+    const stack = kernel_root.kernel.net.stack;
+    const ip = kernel_root.kernel.net.packet.ip;
+    const qemu = ip(10, 0, 2, 15);
+    stack.lease_min_retry_ms = 100;
+    defer stack.lease_min_retry_ms = 60_000;
+    defer stack.dhcp_deaf = false;
+    if (!stack.configure(3000)) return 1;
+    const l = stack.lease orelse return 2;
+    if (l.address != qemu or l.server != ip(10, 0, 2, 2)) return 3;
+    if (l.end_ms - l.start_ms != @as(u64, stack.lease_seconds) * 1000) return 4;
+    if (stack.maintainLease(300) != .nothing) return 5; // bound: nothing due
+
+    // T1: the server gives it again, for its whole time.
+    stack.leaseShorten(100, 400, 2000);
+    if (stack.maintainLease(300) != .nothing) return 10; // not yet
+    if (leaseEvent(3000) != .renewed) return 11;
+    if (stack.address != qemu) return 12;
+    const renewed = stack.lease orelse return 13;
+    if (renewed.end_ms - renewed.start_ms < 1000 * 1000) return 14; // QEMU's day, not 2 s
+
+    // The server in the lease is gone (an address nobody has): renewing
+    // gets no answer and the address stays; at T2 everyone is asked,
+    // and QEMU's server answers.
+    stack.leaseShorten(100, 1500, 30_000);
+    stack.lease.?.server = ip(10, 0, 2, 99);
+    if (leaseEvent(3000) != .no_answer) return 20;
+    if (stack.address != qemu or stack.lease == null) return 21;
+    if (!stack.ping(ip(10, 0, 2, 2), 0x4d59, 11, 2000)) return 22; // and it works meanwhile
+    // (Asked again before T2, perhaps, with no answer: ARP takes a second
+    // to give up on the server.)
+    const rebound = while (true) {
+        const e = leaseEvent(5000);
+        if (e != .no_answer) break e;
+        if (stack.address != qemu) return 21;
+    };
+    if (rebound != .renewed) return 23;
+    if (stack.lease.?.server != ip(10, 0, 2, 2)) return 24;
+
+    // No server answers: asked at T1 and T2 and again, the address
+    // kept, until the lease runs out; then it is given up and asked for
+    // from scratch, which gets nothing either.
+    stack.dhcp_deaf = true;
+    stack.leaseShorten(100, 600, 1500);
+    var unanswered: usize = 0;
+    const event = while (true) {
+        const e = leaseEvent(5000);
+        if (e != .no_answer) break e;
+        unanswered += 1;
+        if (stack.address != qemu) return 30; // kept while it asks
+    };
+    if (event != .expired) return 31;
+    if (unanswered < 2) return 32; // renewing and rebinding
+    if (stack.address != 0 or stack.lease != null) return 33;
+    if (stack.maintainLease(300) != .nothing) return 34; // no lease: nothing to keep
+    if (stack.leaseNextMs() != null) return 35;
+
+    // A server again.
+    stack.dhcp_deaf = false;
+    if (!stack.configure(3000) or stack.address != qemu or stack.lease == null) return 40;
+
+    // Given back: no address, no lease; nothing to give back the second time.
+    if (!stack.release()) return 50;
+    if (stack.address != 0 or stack.lease != null) return 51;
+    if (stack.release()) return 52;
+    if (!stack.configure(3000) or stack.address != qemu) return 53;
+    return 0;
+}
+
+/// A port no UDP endpoint has now (one was just given it and let go).
+fn closedUdpPort() ?u16 {
+    const stack = kernel_root.kernel.net.stack;
+    const u = stack.udpOpen() catch return null;
+    defer stack.udpClose(u);
+    stack.udpBindSocket(u, 0, 0) catch return null;
+    return stack.udpNames(u).port;
+}
+
+/// Hand the stack a frame as if the card had received it: a UDP datagram
+/// of 8 bytes from the host (10.0.2.2, at `mac`) to `dst`:`port`, in a
+/// frame to `eth_dst`.
+fn injectUdp(dev: *const netdev.Device, mac: [6]u8, eth_dst: [6]u8, src: u32, dst: u32, port: u16) void {
+    const packet = kernel_root.kernel.net.packet;
+    var frame: [packet.ETH_HEADER + packet.IP_HEADER + packet.UDP_HEADER + 8]u8 = undefined;
+    packet.writeEthernet(&frame, eth_dst, mac, packet.ETHERTYPE_IPV4);
+    const len = packet.writeUdp(frame[packet.ETH_HEADER + packet.IP_HEADER ..], src, dst, 40000, port, "knock 42");
+    packet.writeIpv4(frame[packet.ETH_HEADER..], src, dst, packet.PROTO_UDP, 0x4242, len);
+    kernel_root.kernel.net.stack.receive(dev, &frame);
+}
+
+/// UDP to a port nobody has: answered with ICMP "port unreachable", and
+/// a connected socket hears of it as `error.Refused`, once. Over
+/// loopback (to 127.0.0.1 and to our own address); from the wire, with
+/// the host's answer made here (QEMU gives none); then datagrams to us
+/// from the wire, made here too: those to everyone, from 0.0.0.0 or in a
+/// broadcast frame are not answered, and of twenty to us at once only
+/// the limit's burst is. 0, or the first failing check.
+pub fn networkUdpRefused() u32 {
+    useQemuAddress();
+    const stack = kernel_root.kernel.net.stack;
+    const ip = kernel_root.kernel.net.packet.ip;
+    var buf: [16]u8 = undefined;
+    for ([_]u32{ ip(127, 0, 0, 1), stack.address }) |to| {
+        if (to == 0) continue;
+        const closed = closedUdpPort() orelse return 1;
+        const u = stack.udpOpen() catch return 2;
+        defer stack.udpClose(u);
+        stack.udpConnect(u, to, closed) catch return 3;
+        stack.udpSendFrom(u, to, closed, "anyone?") catch return 4;
+        // Loopback is taken in before the call returns: the answer is there.
+        if (!stack.udpPendingError(u, false)) return 5;
+        if (stack.udpRecv(u, &buf, false)) |_| return 6 else |e| if (e != error.Refused) return 6;
+        if ((stack.udpRecv(u, &buf, false) catch return 7) != null) return 7; // told once
+        stack.udpSendFrom(u, to, closed, "anyone?") catch return 8;
+        if (stack.udpSendFrom(u, to, closed, "anyone?")) |_| return 9 else |e| if (e != error.Refused) return 9;
+        stack.udpSendFrom(u, to, closed, "anyone?") catch return 10;
+        // Not connected: not told.
+        const v = stack.udpOpen() catch return 11;
+        defer stack.udpClose(v);
+        stack.udpSendFrom(v, to, closed, "anyone?") catch return 12;
+        if (stack.udpPendingError(v, false)) return 13;
+    }
+    const dev = netdev.first() orelse return 0;
+    const host = ip(10, 0, 2, 2);
+    if (stack.address == 0) return 0;
+    if (!stack.ping(host, 0x4d59, 9, 2000)) return 30;
+    const mac = stack.macOf(host) orelse return 31;
+    {
+        // From the wire. QEMU's user networking does not say when nothing
+        // has the host's port (its socket there is not connected, so the
+        // host does not tell it): the host's answer is made here, as it
+        // would come, quoting what was sent.
+        const packet = kernel_root.kernel.net.packet;
+        const u = stack.udpOpen() catch return 20;
+        defer stack.udpClose(u);
+        stack.udpConnect(u, host, 1) catch return 21;
+        stack.udpSendFrom(u, host, 1, "anyone?") catch return 22;
+        var sent: [packet.IP_HEADER + packet.UDP_HEADER + 7]u8 = undefined;
+        const ulen = packet.writeUdp(sent[packet.IP_HEADER..], stack.address, host, stack.udpNames(u).port, 1, "anyone?");
+        packet.writeIpv4(&sent, stack.address, host, packet.PROTO_UDP, 1, ulen);
+        const original = packet.parseIpv4(&sent) orelse return 23;
+        var frame: [packet.ETH_HEADER + packet.IP_HEADER + packet.ICMP_HEADER + sent.len]u8 = undefined;
+        packet.writeEthernet(&frame, dev.mac, mac, packet.ETHERTYPE_IPV4);
+        const at = packet.ETH_HEADER + packet.IP_HEADER;
+        const len = packet.writeIcmpUnreachable(frame[at..], packet.ICMP_PORT_UNREACHABLE, original);
+        packet.writeIpv4(frame[packet.ETH_HEADER..], host, stack.address, packet.PROTO_ICMP, 2, len);
+        // For another port of ours first: nobody is told.
+        std.mem.writeInt(u16, frame[at + packet.ICMP_HEADER + packet.IP_HEADER ..][0..2], stack.udpNames(u).port +% 1, .big);
+        std.mem.writeInt(u16, frame[at + 2 ..][0..2], 0, .big);
+        std.mem.writeInt(u16, frame[at + 2 ..][0..2], packet.checksum(frame[at .. at + len], 0), .big);
+        stack.receive(dev, frame[0 .. at + len]);
+        if (stack.udpPendingError(u, false)) return 24;
+        std.mem.writeInt(u16, frame[at + packet.ICMP_HEADER + packet.IP_HEADER ..][0..2], stack.udpNames(u).port, .big);
+        std.mem.writeInt(u16, frame[at + 2 ..][0..2], 0, .big);
+        std.mem.writeInt(u16, frame[at + 2 ..][0..2], packet.checksum(frame[at .. at + len], 0), .big);
+        stack.receive(dev, frame[0 .. at + len]);
+        if (stack.udpSendFrom(u, host, 1, "anyone?")) |_| return 25 else |e| if (e != error.Refused) return 25;
+    }
+    const closed = closedUdpPort() orelse return 32;
+    const before = stack.stats.unreachable_sent;
+    const everyone: [6]u8 = @splat(0xFF);
+    injectUdp(dev, mac, everyone, host, ip(255, 255, 255, 255), closed);
+    injectUdp(dev, mac, dev.mac, host, stack.address | ~stack.netmask, closed);
+    injectUdp(dev, mac, everyone, host, stack.address, closed); // to us, in a frame to everyone
+    injectUdp(dev, mac, dev.mac, 0, stack.address, closed);
+    injectUdp(dev, mac, dev.mac, host, ip(224, 0, 0, 251), closed);
+    if (stack.stats.unreachable_sent != before) return 33;
+    for (0..20) |_| injectUdp(dev, mac, dev.mac, host, stack.address, closed);
+    const answered = stack.stats.unreachable_sent - before;
+    // At most the burst, and one more if a second went by meanwhile (a
+    // datagram to a closed port earlier in the boot may have used some).
+    if (answered == 0 or answered > 7) return 34;
+    return 0;
+}
+
+var injected_id: u16 = 0x6000;
+
+fn udpPattern(i: usize, seed: usize) u8 {
+    return @truncate(i *% 13 +% seed +% (i >> 10));
+}
+
+/// Wait up to five seconds for a datagram for `u` and read it into `buf`.
+fn udpAwaitDatagram(u: *kernel_root.kernel.net.stack.Udp, buf: []u8) ?kernel_root.kernel.net.stack.Datagram {
+    const stack = kernel_root.kernel.net.stack;
+    const until = clock.nanos() + 5 * std.time.ns_per_s;
+    while (clock.nanos() < until) {
+        if (stack.udpRecv(u, buf, false) catch return null) |d| return d;
+        timer.sleepTicks(1);
+    }
+    return null;
+}
+
+/// UDP datagrams longer than a frame: over loopback whole (20000 bytes
+/// and the longest, 65507; one more is too long); to the host's UDP echo
+/// and back, in fragments both ways (QEMU's user networking puts the
+/// guest's together and cuts the answer up again); and fragments made
+/// here and handed to the stack as if they had come: out of order they
+/// make the datagram, overlapping they make nothing. Nothing is left
+/// held. 0, or the first failing check.
+pub fn networkUdpLarge() u32 {
+    useQemuAddress();
+    const stack = kernel_root.kernel.net.stack;
+    const packet = kernel_root.kernel.net.packet;
+    const ip = packet.ip;
+    const buf = heap.allocator.alloc(u8, stack.UDP_MAX + 1) catch return 1;
+    defer heap.allocator.free(buf);
+    const rx = stack.udpOpen() catch return 2;
+    defer stack.udpClose(rx);
+    stack.udpBindSocket(rx, 0, 0) catch return 3;
+    const port = stack.udpNames(rx).port;
+    const tx = stack.udpOpen() catch return 4;
+    defer stack.udpClose(tx);
+    if (stack.udpSendFrom(tx, ip(127, 0, 0, 1), port, buf[0 .. stack.UDP_MAX + 1])) |_| return 5 else |e| if (e != error.TooLong) return 5;
+    for ([_]u32{ ip(127, 0, 0, 1), stack.address }) |to| {
+        if (to == 0) continue;
+        for ([_]usize{ 20000, stack.UDP_MAX }) |size| {
+            for (buf[0..size], 0..) |*b, i| b.* = udpPattern(i, size);
+            stack.udpSendFrom(tx, to, port, buf[0..size]) catch return 6;
+            @memset(buf, 0);
+            const d = udpAwaitDatagram(rx, buf) orelse return 7;
+            if (d.full_len != size or d.len != size or d.port != stack.udpNames(tx).port) return 8;
+            for (buf[0..size], 0..) |b, i| if (b != udpPattern(i, size)) return 9;
+        }
+    }
+
+    const dev = netdev.first() orelse return 0;
+    if (stack.address == 0) return 0;
+    const host = ip(10, 0, 2, 2);
+    var text: [16]u8 = undefined;
+    if (tcpEchoPort(&text)) |echo_text| {
+        const echo = std.fmt.parseInt(u16, echo_text, 10) catch return 20;
+        const u = stack.udpOpen() catch return 21;
+        defer stack.udpClose(u);
+        stack.udpConnect(u, host, echo) catch return 22;
+        const before = stack.stats.reassembled;
+        for (buf[0..20000], 0..) |*b, i| b.* = udpPattern(i, 7);
+        stack.udpSendFrom(u, host, echo, buf[0..20000]) catch return 23;
+        @memset(buf, 0);
+        const d = udpAwaitDatagram(u, buf) orelse return 24;
+        if (d.len != 20000) return 25;
+        for (buf[0..20000], 0..) |b, i| if (b != udpPattern(i, 7)) return 26;
+        if (stack.stats.reassembled == before) return 27; // it came in fragments
+    }
+
+    // Fragments made here: a datagram of 3000 bytes from the host to `port`.
+    const mac = stack.macOf(host) orelse blk: {
+        if (!stack.ping(host, 0x4d59, 10, 2000)) return 30;
+        break :blk stack.macOf(host) orelse return 30;
+    };
+    const data = buf[0..3000];
+    for (data, 0..) |*b, i| b.* = udpPattern(i, 3);
+    var header: [packet.UDP_HEADER]u8 = undefined;
+    packet.writeUdpHeader(&header, host, stack.address, 40000, port, data);
+    var frame: [packet.ETH_HEADER + 1500]u8 = undefined;
+    const Piece = packet.Fragments.Piece;
+    const pieces = [_]Piece{
+        .{ .offset = 0, .len = 1480, .more = true },
+        .{ .offset = 1480, .len = 1480, .more = true },
+        .{ .offset = 2960, .len = 48, .more = false },
+    };
+    // Backwards: the datagram comes when the first piece does.
+    for (0..2) |round| {
+        // (A number of its own each time: what an earlier run left waits.)
+        injected_id +%= 1;
+        const id = injected_id;
+        const order = [_]usize{ 2, 1, 0 };
+        for (order, 0..) |o, k| {
+            if (round == 1 and k == 1) {
+                // An overlap before the rest: the datagram is dropped.
+                const across: Piece = .{ .offset = 2952, .len = 16, .more = true };
+                const len = packet.writeFragment(frame[packet.ETH_HEADER..], host, stack.address, packet.PROTO_UDP, id, across, &header, data);
+                packet.writeEthernet(&frame, dev.mac, mac, packet.ETHERTYPE_IPV4);
+                stack.receive(dev, frame[0 .. packet.ETH_HEADER + len]);
+            }
+            const len = packet.writeFragment(frame[packet.ETH_HEADER..], host, stack.address, packet.PROTO_UDP, id, pieces[o], &header, data);
+            packet.writeEthernet(&frame, dev.mac, mac, packet.ETHERTYPE_IPV4);
+            stack.receive(dev, frame[0 .. packet.ETH_HEADER + len]);
+        }
+        const got = stack.udpRecv(rx, buf[3000..6000], false) catch return 31;
+        if (round == 0) {
+            const d = got orelse return 32;
+            if (d.len != 3000 or !std.mem.eql(u8, buf[3000..6000], data)) return 33;
+        } else if (got != null) return 34; // the overlap made it be dropped
+    }
     return 0;
 }
 
