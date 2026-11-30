@@ -289,6 +289,12 @@ fn tcpSynCookies() TestError!void {
     try expectChecks("SYN cookies", helpers.tcpSynCookies());
 }
 
+/// Connections made and closed: TIME-WAIT ended by a new SYN of the same
+/// two ends, and given up oldest first when the table is full.
+fn tcpTimeWait() TestError!void {
+    try expectChecks("TIME-WAIT", helpers.tcpTimeWait());
+}
+
 /// A TCP connection follows its next hop: ARP's new answers, a gratuitous
 /// ARP, an entry pushed out of the cache, a new gateway.
 fn tcpNextHop() TestError!void {
@@ -3590,6 +3596,7 @@ fn runCases() noreturn {
         .{ .name = "DHCP: the lease renewed at T1, from anyone at T2, given up when it runs out, given back (short times)", .func = networkDhcpLease },
         .{ .name = "TCP with the host: 300 KiB out and back, a refusal, a connection from the host answered", .func = networkTcp },
         .{ .name = "TCP SYN cookies: a flood past the half-open limit keeps nothing; a connection opens through a cookie", .func = tcpSynCookies },
+        .{ .name = "TCP TIME-WAIT: ended by a new SYN of the same two ends, not an old one; a full table gives up the oldest", .func = tcpTimeWait },
         .{ .name = "TCP follows its next hop: a gratuitous ARP, an entry pushed out of the cache, a new gateway; ARP asked again when nothing gets through", .func = tcpNextHop },
         .{ .name = "UDP to a closed port: ICMP port unreachable (never to a broadcast, limited in rate), ECONNREFUSED on a connected socket", .func = networkUdpRefused },
         .{ .name = "sockets: listen, accept, connect, data, poll and epoll, refusals, over loopback and to the host (ring 3)", .func = socketsProgram },

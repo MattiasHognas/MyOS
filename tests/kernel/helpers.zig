@@ -5694,6 +5694,92 @@ pub fn tcpSynCookies() u32 {
     return 0;
 }
 
+/// One connection over loopback from `local_port` (0: any) to the
+/// listener `l` on `port`: a few bytes each way, and the server closes
+/// first, so that its side sits out TIME-WAIT with nobody holding it.
+/// What that side had received by then (its `rcv_nxt`), or null if
+/// anything failed.
+fn connectAndClose(l: *kernel_root.kernel.net.stack.Listener, port: u16, local_port: u16) ?u32 {
+    const stack = kernel_root.kernel.net.stack;
+    const loopback = kernel_root.kernel.net.packet.ip(127, 0, 0, 1);
+    const client = stack.tcpOpen(loopback, port, local_port) catch return null;
+    stack.tcpAwaitOpen(client, 5000) catch {
+        stack.tcpClose(client);
+        return null;
+    };
+    const server = stack.tcpAccept(l, 5000) catch {
+        stack.tcpClose(client);
+        return null;
+    };
+    var buf: [16]u8 = undefined;
+    var ok = true;
+    stack.tcpWrite(client, "ask", 5000) catch {
+        ok = false;
+    };
+    ok = ok and (stack.tcpRead(server, &buf, 5000) catch 0) == 3;
+    stack.tcpWrite(server, "answer", 5000) catch {
+        ok = false;
+    };
+    stack.tcpClose(server); // first: TIME-WAIT is the server's
+    ok = ok and (stack.tcpRead(client, &buf, 5000) catch 0) == 6;
+    ok = ok and (stack.tcpRead(client, &buf, 5000) catch 1) == 0;
+    stack.tcpClose(client);
+    return if (ok) server.c.rcv_nxt else null;
+}
+
+/// Connections made and closed: a new SYN of the same two ends ends a
+/// TIME-WAIT nobody holds (and opens at once, without the second a SYN
+/// sent again would cost), an old SYN does not; and a table full of
+/// TIME-WAIT takes new connections in the slots of the oldest.
+pub fn tcpTimeWait() u32 {
+    const stack = kernel_root.kernel.net.stack;
+    if (!networkTcpSettled()) return 1;
+    const memory = heap.stats().bytes_in_use;
+    const port = stack.tcpFreePort();
+    const listener = stack.tcpListen(port, 0) catch return 2;
+    const result = timeWaitCases(listener, port);
+    stack.tcpUnlisten(listener);
+    stack.tcpEndTimeWaits();
+    if (result != 0) return result;
+    if (stack.tcpCount() != 0) return 3;
+    if (heap.stats().bytes_in_use != memory) return 4;
+    return 0;
+}
+
+fn timeWaitCases(listener: *kernel_root.kernel.net.stack.Listener, port: u16) u32 {
+    const stack = kernel_root.kernel.net.stack;
+    const loopback = kernel_root.kernel.net.packet.ip(127, 0, 0, 1);
+    const reopened = stack.tcp_stats.time_wait_reopened;
+    const recycled = stack.tcp_stats.time_wait_recycled;
+
+    // The same two ends twice: the second SYN ends the first's TIME-WAIT.
+    const local_port: u16 = 40_123;
+    _ = connectAndClose(listener, port, local_port) orelse return 10;
+    if (stack.tcpCount() != 1) return 11; // the server's side, in TIME-WAIT
+    const start = clock.nanos();
+    const received = connectAndClose(listener, port, local_port) orelse return 12;
+    if (clock.nanos() - start > 800 * std.time.ns_per_ms) return 13; // no SYN sent again
+    if (stack.tcp_stats.time_wait_reopened - reopened != 1) return 14;
+    if (stack.tcpCount() != 1) return 15;
+    // A SYN from before (below what the old connection received): not a
+    // new connection. (It is answered from TIME-WAIT; the reset that
+    // answer gets from the port nobody has now ends the wait, as on Linux.)
+    stack.tcpInject(loopback, loopback, .{ .src_port = local_port, .dst_port = port, .seq = received -% 100, .flags = .{ .syn = true }, .window = 65535 });
+    if (stack.tcp_stats.time_wait_reopened - reopened != 1 or stack.tcpCount() > 1) return 16;
+
+    // More connections than the table has slots: those in TIME-WAIT give
+    // theirs up, oldest first, and every connection is made.
+    const many = 1100;
+    for (0..many) |i| {
+        if (connectAndClose(listener, port, 0) == null) {
+            kernel_root.print("  connection {d} of {d} failed\n", .{ i, many });
+            return 20;
+        }
+    }
+    if (stack.tcp_stats.time_wait_recycled == recycled) return 21;
+    return 0;
+}
+
 // ---- The page cache (`src/kernel/pagecache.zig`) ----
 
 const pagecache = kernel_root.kernel.pagecache;

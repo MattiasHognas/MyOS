@@ -1045,6 +1045,23 @@ pub const Connection = struct {
         return self.fin_queued and self.syn_acked and self.snd_nxt -% self.snd_una == self.tx.len + 1;
     }
 
+    /// Whether the SYN `s`, which came for this connection while it sits
+    /// out TIME-WAIT, starts a new connection of the same two ends, which
+    /// may end the wait early (RFC 1122 4.2.2.13, RFC 6191): it must start
+    /// above everything the old one received, or carry a timestamp newer
+    /// than its last (as Linux's `tcp_timewait_state_process` decides). A
+    /// SYN from before, sent again, does neither.
+    pub fn takesNewSyn(self: *const Connection, s: Segment) bool {
+        if (self.state != .time_wait or !s.flags.syn or s.flags.ack or s.flags.rst) return false;
+        if (self.ts_ok) {
+            if (s.ts) |t| {
+                if (seqLt(t.val, self.ts_recent)) return false; // older: from before (PAWS)
+                if (seqLt(self.ts_recent, t.val)) return true;
+            }
+        }
+        return seqLt(self.rcv_nxt, s.seq);
+    }
+
     /// A segment for this connection came (its addresses and ports
     /// matched, its checksum was right).
     pub fn receive(self: *Connection, now: u64, s: Segment) void {

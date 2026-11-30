@@ -1121,6 +1121,11 @@ pub const Conn = struct {
     /// Threads waiting for something of this connection (room, data, its
     /// opening, its end): woken when it changes, and only they.
     waiting: WaitQueue = .{},
+    /// In the list of those that sit out TIME-WAIT with nobody holding
+    /// them (`tw_oldest`), and its neighbours there.
+    in_tw: bool = false,
+    tw_prev: ?*Conn = null,
+    tw_next: ?*Conn = null,
 };
 
 pub const Listener = struct {
@@ -1157,8 +1162,19 @@ var listeners: [MAX_LISTENERS]Listener = @splat(.{});
 var tcp_secret: [16]u8 = @splat(0);
 /// The key of the SYN cookies (`tcp.cookie`).
 var cookie_secret: tcp.cookie.Key = @splat(0);
-/// Counted, for tests and `/proc` later.
-pub var tcp_stats: struct { cookies_sent: u64 = 0, cookies_taken: u64 = 0 } = .{};
+/// Counted, for tests and `/proc` later: SYN cookies sent and taken;
+/// TIME-WAITs cut short for a new connection's slot (`allocConn`) and by
+/// a new SYN of the same two ends (`tcpIn`).
+pub var tcp_stats: struct { cookies_sent: u64 = 0, cookies_taken: u64 = 0, time_wait_recycled: u64 = 0, time_wait_reopened: u64 = 0 } = .{};
+/// The connections nobody holds that sit out TIME-WAIT, oldest first
+/// (`Conn.in_tw`): when every slot of the table is taken, a new
+/// connection takes the oldest one's. TIME-WAIT keeps a stray segment of
+/// an old connection out of a new one of the same two ends; a full table
+/// cannot keep them all, and Linux does the same past its own limit of
+/// them (`tcp_max_tw_buckets`, which a table this size is far below):
+/// it lets the wait go.
+var tw_oldest: ?*Conn = null;
+var tw_newest: ?*Conn = null;
 /// For tests: what goes to this address is lost on the way (0: nothing),
 /// as for a peer that is not there.
 pub var tcp_lose_to: Ip = 0;
@@ -1208,14 +1224,23 @@ fn findListenerFor(port: u16, to: Ip) ?*Listener {
     return if (l.addr == 0 or l.addr == to) l else null;
 }
 
-/// A free slot with buffers of its own. With the lock held.
+/// A free slot with buffers of its own; with none free, the slot of the
+/// oldest connection nobody holds in TIME-WAIT (`tw_oldest`). With the
+/// lock held.
 fn allocConn() TcpError!*Conn {
     const cn = for (&conns, 0..) |*one, i| {
         if (!one.used) {
             conns_top = @max(conns_top, i + 1);
             break one;
         }
-    } else return error.TooMany;
+    } else blk: {
+        const old = tw_oldest orelse return error.TooMany;
+        freeConn(old);
+        tcp_stats.time_wait_recycled += 1;
+        const i = (@intFromPtr(old) - @intFromPtr(&conns[0])) / @sizeOf(Conn);
+        conns_top = @max(conns_top, i + 1);
+        break :blk old;
+    };
     const rx = heap.allocator.alloc(u8, BUFFER) catch return error.OutOfMemory;
     const tx = heap.allocator.alloc(u8, BUFFER) catch {
         heap.allocator.free(rx);
@@ -1226,7 +1251,23 @@ fn allocConn() TcpError!*Conn {
     return cn;
 }
 
+/// `cn` sits out TIME-WAIT and nobody holds it: the newest of them.
+fn twAdd(cn: *Conn) void {
+    cn.in_tw = true;
+    cn.tw_prev = tw_newest;
+    cn.tw_next = null;
+    if (tw_newest) |n| n.tw_next = cn else tw_oldest = cn;
+    tw_newest = cn;
+}
+
+fn twRemove(cn: *Conn) void {
+    if (cn.tw_prev) |p| p.tw_next = cn.tw_next else tw_oldest = cn.tw_next;
+    if (cn.tw_next) |n| n.tw_prev = cn.tw_prev else tw_newest = cn.tw_prev;
+    cn.in_tw = false;
+}
+
 fn freeConn(cn: *Conn) void {
+    if (cn.in_tw) twRemove(cn);
     if (cn.listener) |l| {
         for (&l.queue) |*q| if (q.* == cn) {
             q.* = null;
@@ -1328,6 +1369,7 @@ fn tcpPump(cn: *Conn) void {
         heap.allocator.free(cn.c.tx.buf);
         cn.c.rx = .{ .buf = &.{} };
         cn.c.tx = .{ .buf = &.{} };
+        twAdd(cn);
     }
     tcpRearm(now);
 }
@@ -1466,8 +1508,17 @@ fn cookieAck(l: *Listener, local: tcp.Endpoint, remote: tcp.Endpoint, s: tcp.Seg
 fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
     const s = tcp.parse(p.payload, p.src, p.dst) orelse return drop();
     if (findConn(s.dst_port, p.src, s.src_port)) |cn| {
-        cn.c.receive(nowMs(), s);
-        return tcpPump(cn);
+        // A new connection of the same two ends, to a listener, ends the
+        // old one's TIME-WAIT if nobody holds it (as Linux): else the SYN
+        // would be answered from TIME-WAIT, reset by the peer, and sent
+        // again a second later.
+        if (cn.orphan and cn.c.takesNewSyn(s) and findListenerFor(s.dst_port, p.dst) != null) {
+            freeConn(cn);
+            tcp_stats.time_wait_reopened += 1;
+        } else {
+            cn.c.receive(nowMs(), s);
+            return tcpPump(cn);
+        }
     }
     const local: tcp.Endpoint = .{ .addr = p.dst, .port = s.dst_port };
     const remote: tcp.Endpoint = .{ .addr = p.src, .port = s.src_port };
@@ -1948,6 +1999,14 @@ pub fn tcpInject(src: Ip, dst: Ip, s: tcp.Segment) void {
         .sack_permitted = s.sack_permitted,
     }, src, dst);
     tcpIn(.{ .src = src, .dst = dst, .proto = packet.PROTO_TCP, .ttl = 64, .id = 0, .payload = buf[0..len] }, null);
+}
+
+/// For tests: every connection nobody holds that sits out TIME-WAIT
+/// ends it now, as if the wait had run out.
+pub fn tcpEndTimeWaits() void {
+    const held = lock.acquire();
+    defer unlock(held);
+    while (tw_oldest) |cn| freeConn(cn);
 }
 
 /// Connections in the table (for tests: none are left behind).
