@@ -706,6 +706,12 @@ fn preemptWhileHalted() TestError!void {
     try expectChecks("switch asked of a halted CPU", helpers.preemptWhileHalted());
 }
 
+/// CPU 0 is interrupted for a new first timer only if its own timer is
+/// set for later (`helpers.firstTimerWakesCpuZero`).
+fn firstTimerWakesCpuZero() TestError!void {
+    try expectChecks("a new first timer and CPU 0", helpers.firstTimerWakesCpuZero());
+}
+
 /// A mutex held across an I/O reaches the next holder in microseconds.
 fn mutexHandOver() TestError!void {
     var median: u64 = 0;
@@ -4123,6 +4129,7 @@ fn runCases() noreturn {
         .{ .name = "a thread alone on a CPU takes no ticks; a second one brings them back", .func = tickWhenAlone },
         .{ .name = "a CPU that polls and finds work is sent no interrupt for it", .func = wakesWhilePolling },
         .{ .name = "a halted CPU asked to switch threads runs the next with its timer set for running", .func = preemptWhileHalted },
+        .{ .name = "a new first timer interrupts CPU 0 only if its timer is set for later", .func = firstTimerWakesCpuZero },
         .{ .name = "a mutex held across an I/O is handed to the next thread in microseconds", .func = mutexHandOver },
         .{ .name = "poll waiters are woken only by the objects they watch; retired objects outlive their waiters", .func = readinessPerObject },
         .{ .name = "exclusive hooks: one told in turn, each told if none wakes a thread, a wake passed on as one goes", .func = readinessExclusive },
