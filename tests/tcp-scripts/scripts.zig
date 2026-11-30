@@ -23,4 +23,7 @@ pub const all = [_]Script{
     s("nagle-delack.pkt"),
     s("dsack-receiver.pkt"),
     s("sack-recovery.pkt"),
+    s("rack-reordering.pkt"),
+    s("tlp-tail-loss.pkt"),
+    s("tlp-new-data.pkt"),
 };

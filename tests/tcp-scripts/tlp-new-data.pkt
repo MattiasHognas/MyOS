@@ -1,0 +1,38 @@
+// A probe of new data (RFC 8985, 7.3): ten segments out (the first
+// window), more written, every acknowledgment lost. Two round trips on
+// the probe timer goes off and, there being new data and room in the
+// peer's window, a new segment goes, whatever the congestion window
+// says. Its SACK makes the ten before it lost (RACK): recovery, without
+// waiting for the retransmission timer.
+0     socket(..., SOCK_STREAM, IPPROTO_TCP) = 3
++0    setsockopt(3, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
++0    bind(3, ..., ...) = 0
++0    listen(3, 1) = 0
++0    < S 0:0(0) win 32792 <mss 1000,sackOK,nop,nop,nop,wscale 7>
++0    > S. 0:0(0) ack 1 <mss 1460,sackOK,nop,wscale 1>
++.1   < . 1:1(0) ack 1 win 257
++0    accept(3, ..., ...) = 4
+
++0    write(4, ..., 11000) = 11000
++0    > . 1:1001(1000) ack 1
++0    > . 1001:2001(1000) ack 1
++0    > . 2001:3001(1000) ack 1
++0    > . 3001:4001(1000) ack 1
++0    > . 4001:5001(1000) ack 1
++0    > . 5001:6001(1000) ack 1
++0    > . 6001:7001(1000) ack 1
++0    > . 7001:8001(1000) ack 1
++0    > . 8001:9001(1000) ack 1
++0    > . 9001:10001(1000) ack 1
++.2   > P. 10001:11001(1000) ack 1
++0    %{ assert myos_tlp_out == 1; assert tcpi_snd_cwnd == 10 }%
+
++.1   < . 1:1(0) ack 1 win 257 <sack 10001:11001,nop,nop>
++0    > . 1:1001(1000) ack 1
+// The window is half of what was out (5500): with nothing on the wire,
+// four more go after the first.
++0    > . 1001:2001(1000) ack 1
++0    > . 2001:3001(1000) ack 1
++0    > . 3001:4001(1000) ack 1
++0    > . 4001:5001(1000) ack 1
++0    %{ assert tcpi_ca_state == 3; assert tcpi_retransmits == 0 }%

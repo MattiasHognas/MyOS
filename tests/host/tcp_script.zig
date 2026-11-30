@@ -1029,9 +1029,15 @@ pub fn fieldValue(c: *const tcp.Connection, name: []const u8, now: u64) ?i64 {
     // was sent then is acknowledged).
     if (eql(u8, name, "tcpi_ca_state")) {
         if (c.in_recovery) return 3;
-        if (c.sack_ok and c.recover != c.snd_una and @as(i32, @bitCast(c.recover -% c.snd_una)) > 0 and !c.in_recovery and c.retries != 0) return 4;
+        if (c.rto_recovery) return 4;
         return 0;
     }
+    if (eql(u8, name, "tcpi_total_retrans")) return null; // (not counted by the core)
+    if (eql(u8, name, "myos_reordering_seen")) return @intFromBool(c.reordering_seen);
+    if (eql(u8, name, "myos_reo_wnd")) return @intCast(c.reoWnd());
+    if (eql(u8, name, "myos_reo_wnd_mult")) return c.reo_wnd_mult;
+    if (eql(u8, name, "myos_min_rtt")) return if (c.min_rtt) |m| @intCast(m) else -1;
+    if (eql(u8, name, "myos_tlp_out")) return @intFromBool(c.tlp_end != null);
     if (eql(u8, name, "myos_cwnd")) return c.cwnd;
     if (eql(u8, name, "myos_ssthresh")) return c.ssthresh;
     if (eql(u8, name, "myos_pipe")) return c.pipe();
