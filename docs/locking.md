@@ -28,6 +28,12 @@ protocols have also been model-checked (see
   for every call into its filesystem, since reading the disk sleeps; they
   are taken after the table of mounted volumes' mutex and, for myfs, the
   list of its volumes' (`fs/myfsfs.zig`), never the other way round.
+  So a page fault in a mapping of a file on a disk lets the address-space
+  lock go to read the page, and looks again under it after
+  (`user_memory.handleFault`, "A page of a file on a disk"); and a
+  mapping's hold on such a file is given up by a thread of its own
+  (`blockfs.releaseLater`), since a region goes under the address-space
+  lock or with interrupts off.
 - **Interrupt handlers do not block.** They may take spinlocks and wake
   threads.
 - **Each piece of shared state has one lock**, named below. State that
@@ -98,7 +104,7 @@ Outermost first. Holding a lock, code may take any lock below it and none
 above it.
 
 1. Process-tree lock
-2. A process's address-space lock, then its descriptor-table lock, then a memory object's lock (`memfd.zig`; a page fault of a shared mapping takes it), then the page cache's lock (`pagecache.zig`; never held across I/O, it may allocate pages and heap blocks)
+2. A process's address-space lock, then its descriptor-table lock, then a memory object's lock (`memfd.zig`; a page fault of a shared mapping takes it), then the page cache's lock (`pagecache.zig`; never held across I/O, it may allocate pages and heap blocks; a page fault of a shared mapping of a file on a disk takes it to find the page, `filemap.zig`)
 3. The FIFO table's lock (`fifo.zig`), before a pipe's
 4. The epoll registry's lock (`epoll.zig`: which watches are on which open file), before an epoll instance's own
 5. A network card's receive-queue lock (held while it gives the stack a frame), then a TCP connection's lock (never two of them), then the network stack's lock, then a CPU's loopback queue's lock (`net_loop`); a connection's or the stack's is held while it sends through the card's transmit queue, a condition lock
@@ -249,6 +255,15 @@ program may stay in for as long as it likes (`WaitQueue.waitKillable`, a
 futex wait, a sleep). Waits inside the kernel that are over in a moment (a
 mutex) are not ended early: their callers could not cope, and need not.
 
+**A page fault may sleep only where the code it interrupted could.** A
+page of a mapping of a file on a disk is read with interrupts on and no
+lock held, also for a fault inside a user copy; the handler knows it may
+by the interrupt flag the faulting code had (a spinlock turns it off).
+A copy made with a spinlock held that would need such a page fails as a
+bad address (`EFAULT`). No system call copies to or from its program
+while it holds a filesystem's mutex: data goes through a buffer of the
+kernel's first (`syscall.zig`, `Bounce`).
+
 **A futex is read under its lock with page faults off.** The comparison
 "is the word still what the caller saw" and going to sleep must be one
 step against a waker, so the word is read with the futex lock held; a
@@ -332,6 +347,23 @@ it may be anywhere.
   finds no region, as it would a moment later. This is what Linux's
   `munmap` does under its lock taken for reading. With every slot taken,
   an `munmap` flushes under the lock, as before.
+- **A file's page is writable only while it is dirty.** A shared mapping
+  of a file on a disk maps the page cache's pages (`filemap.zig`): read
+  only at first (`vmm.FILE_MAP`); a write faults, which marks the page
+  dirty in the cache (under the cache's lock, inside the address-space
+  lock) and then makes the entry writable. Before the cache writes a page
+  back to its file, every process that has mapped the file (its mappers,
+  kept under one mutex, `filemap`'s `mappers_lock`, which is taken with no
+  spinlock held and before any address-space lock) has the page's
+  entries made read-only and flushed from every CPU, under its
+  address-space lock, after waiting for its unmaps still flushing (one may
+  have taken a writable entry of the page out and not yet flushed it).
+  Only then is the page copied. A write after that faults and makes the
+  page dirty again, during the write-back too. `mprotect` never makes such
+  an entry writable, and `fork` does not copy one (the child, a mapper
+  before it runs, faults it in). A file cut short has its mappers' entries
+  past the new end taken out, after its size is set, so no fault maps one
+  again (the size is looked at under the cache's lock).
 - **Tearing down an address space.** It must be loaded on no CPU:
   `vmm.unloadRoot` has every CPU that still has it switch to the kernel's
   own page tables, before anything is freed. Nothing can load it again,

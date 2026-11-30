@@ -263,14 +263,18 @@ pub fn main() noreturn {
         expect(std.mem.eql(u8, contents("after"), "fine") and call1(Sys.unlink, "after") == 0, 86);
     }
 
-    // --- A private mapping of more than the process may have is refused
-    // before anything of it is read (a file of a terabyte with nothing in
-    // it costs nothing to make).
+    // --- A private mapping of a terabyte (a file of a terabyte with
+    // nothing in it costs nothing to make) costs nothing either: its pages
+    // are read as they are touched (`/test/filemap` checks more).
     {
         const fd = open("huge", O.RDWR | O.CREAT);
         expect(!lib.isError(fd) and lib.syscall(Sys.ftruncate, fd, 1 << 40, 0) == 0, 87);
-        expect(lib.syscall6(Sys.mmap, 0, 1 << 40, 1, 2, fd, 0) == lib.err(.NOMEM), 88); // PROT_READ, MAP_PRIVATE
-        expect(lib.close(fd) == 0 and call1(Sys.unlink, "huge") == 0, 89);
+        const m = lib.syscall6(Sys.mmap, 0, 1 << 40, 1, 2, fd, 0); // PROT_READ, MAP_PRIVATE
+        expect(!lib.isError(m), 88);
+        const bytes: [*]const volatile u8 = @ptrFromInt(m);
+        expect(bytes[0] == 0 and bytes[1 << 39] == 0 and bytes[(1 << 40) - 1] == 0, 89);
+        expect(lib.munmap(m, 1 << 40) == 0, 101);
+        expect(lib.close(fd) == 0 and call1(Sys.unlink, "huge") == 0, 102);
     }
 
     // --- Away with it, unmounted, mounted read-only.

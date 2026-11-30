@@ -662,10 +662,12 @@ fn sysSync() u64 {
 }
 
 /// `msync`: the range must be mapped (`ENOMEM`), start on a page and
-/// have sensible flags (`EINVAL`). The files that can be mapped shared
-/// today are in memory, their mappings their pages themselves: nothing
-/// to write. A cached file's mapping will write back the pages its page
-/// tables say are dirty (`docs/todo.md`, 11.4).
+/// have sensible flags (`EINVAL`). With `MS_SYNC`, the shared mappings of
+/// files on a disk in it are written back to their files and put on the
+/// medium (`filemap.zig`; `EIO` if that failed) before it returns.
+/// `MS_ASYNC` asks nothing more, as on Linux since 2.6.19: the cache
+/// writes dirty pages back anyway. Files kept in memory (memory files,
+/// `/tmp`) are their mappings' pages themselves: nothing to write.
 fn sysMsync(addr: u64, length: u64, flags: u64) u64 {
     const p = thread.current().process orelse return err(.NOSYS);
     if (addr % 4096 != 0 or flags & ~@as(u64, abi.MSYNC.ASYNC | abi.MSYNC.SYNC | abi.MSYNC.INVALIDATE) != 0) return err(.INVAL);
@@ -673,6 +675,7 @@ fn sysMsync(addr: u64, length: u64, flags: u64) u64 {
     if (length == 0) return 0;
     if (addr +% length < addr) return err(.NOMEM);
     if (!user_memory.isCovered(p, addr, length)) return err(.NOMEM);
+    if (flags & abi.MSYNC.SYNC != 0) return user_memory.syncFileMappings(p, addr, length);
     return 0;
 }
 
@@ -6051,8 +6054,9 @@ fn memory(comptime call: enum { mmap, mprotect, munmap, mremap, brk, madvise }, 
             // A memory object can (`memfd.zig`): it has a lock of its own.
             if (of.kind != .file or of.generated != null) break :blk err(.NODEV);
             // (Counted files can be mapped where their filesystem holds
-            // them for a mapping: memory files and `/tmp`'s; and a file on a
-            // disk that is copied in when it is mapped, `vfs.Ops.on_disk`.)
+            // them for a mapping: memory files, `/tmp`'s, and files on a
+            // disk, whose faults read without the address-space lock,
+            // `vfs.Ops.on_disk`.)
             if (vfs.isCounted(&of.node) and of.node.ops.hold_map == null and !of.node.ops.on_disk) break :blk err(.NODEV);
             if (!of.readable) break :blk err(.ACCES);
             break :blk user_memory.mmap(p, f.rdi, f.rsi, f.rdx, f.r10, .{ .node = of.node, .offset = f.r9, .writable = of.writable });

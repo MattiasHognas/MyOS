@@ -9,16 +9,19 @@
 //! directories (`deep`); a file replaced three times by writing a
 //! temporary file and renaming it over (`state`), `fsync`ed after the
 //! first two renames only; a file written and never synced (`unsynced`);
-//! and a file written and synced, then removed without a sync (`gone`).
-//! After each `fsync` returns it prints `MYOS_MYFS_REC S <mark>`, so the
-//! replay knows from where on the promise holds.
+//! and a file written and synced, then removed without a sync (`gone`);
+//! and a file made its size with `ftruncate`, written through a shared
+//! mapping and synced with `msync(MS_SYNC)` (`mapped`, `filemap.zig`).
+//! After each `fsync` (or `msync`) returns it prints `MYOS_MYFS_REC S
+//! <mark>`, so the replay knows from where on the promise holds.
 //!
 //! The promises: once its mark is printed, a synced file is there and
-//! whole; `state` is always one whole version (never torn, never a mix,
-//! never missing once the first rename is synced, and at least the last
-//! one synced); `unsynced` is missing or a prefix of what was written
-//! (the writes are in order, and a commit is whole); `gone` is missing or
-//! whole. No dependencies beyond the standard library.
+//! whole (`mapped` too); `state` is always one whole version (never
+//! torn, never a mix, never missing once the first rename is synced, and
+//! at least the last one synced); `unsynced` is missing or a prefix of
+//! what was written (the writes are in order, and a commit is whole);
+//! `gone` is missing or whole. No dependencies beyond the standard
+//! library.
 
 const std = @import("std");
 
@@ -31,6 +34,7 @@ pub const synced: File = .{ .path = "/p/synced", .seed = 1, .len = 40000 };
 pub const deep: File = .{ .path = "/p/a/b/c/deep", .seed = 2, .len = 5000 };
 pub const unsynced: File = .{ .path = "/p/unsynced", .seed = 7, .len = 20000 };
 pub const gone: File = .{ .path = "/p/gone", .seed = 9, .len = 3000 };
+pub const mapped: File = .{ .path = "/p/mapped", .seed = 11, .len = 10000 };
 pub const STATE = "/p/state";
 pub const STATE_TMP = "/p/state.tmp";
 /// Versions of `state`; the first `STATE_SYNCED` are synced after their rename.
@@ -66,9 +70,10 @@ pub const Marks = struct {
     /// The last version of `state` synced (0: none).
     state: u64 = 0,
     gone: bool = false,
+    mapped: bool = false,
 
     /// All of them: what the second boot knows.
-    pub const all: Marks = .{ .synced = true, .deep = true, .state = STATE_SYNCED, .gone = true };
+    pub const all: Marks = .{ .synced = true, .deep = true, .state = STATE_SYNCED, .gone = true, .mapped = true };
 
     /// Take the mark named `name` (`MYOS_MYFS_REC S <name>`); false for
     /// one that is not.
@@ -79,6 +84,8 @@ pub const Marks = struct {
             m.deep = true;
         } else if (std.mem.eql(u8, name, "gone")) {
             m.gone = true;
+        } else if (std.mem.eql(u8, name, "mapped")) {
+            m.mapped = true;
         } else if (std.mem.startsWith(u8, name, "state")) {
             m.state = std.fmt.parseInt(u64, name["state".len..], 10) catch return false;
         } else return false;
@@ -100,6 +107,8 @@ pub fn check(reader: anytype, marks: Marks, buf: []u8) u32 {
     // Synced files: there and whole.
     if (marks.synced and !whole(reader, synced, buf)) return 1;
     if (marks.deep and !whole(reader, deep, buf)) return 2;
+    // Written through a shared mapping, `msync`ed: there and whole.
+    if (marks.mapped and !whole(reader, mapped, buf)) return 8;
     // `state`: one whole version, at least the last synced.
     if (reader.contents(STATE, buf)) |data| {
         var version: u64 = 1;

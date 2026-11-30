@@ -427,35 +427,57 @@ export fn interruptHandler(f: *Frame) callconv(.c) void {
     // That goes for a fault from ring 3, and for one inside a user copy
     // in a system call (reading into a buffer nothing was written to yet).
     var out_of_memory = false;
+    // A page of a file's mapping past its end, or one that could not be
+    // read: `SIGBUS`, as on Linux.
+    var past_end = false;
+    // The faulting address, read once: a fault that sleeps (a page of a
+    // file read from a disk) may find CR2 another fault's when it is done.
+    const cr2 = if (f.vector == VECTOR_PAGE_FAULT) readCr2() else 0;
     if (f.vector == VECTOR_PAGE_FAULT and (from_user or usercopy.inCopy(f.rip)) and !thread.current().no_fault) {
         if (thread.current().process) |p| {
             const access: user_memory.Access = .{
                 .write = f.error_code & 2 != 0,
                 .exec = f.error_code & 16 != 0,
                 .present = f.error_code & 1 != 0,
+                // Interrupts on where it faulted: no spinlock held there,
+                // so the fault may sleep (read a page of a file on a disk).
+                .may_sleep = f.rflags & (1 << 9) != 0,
             };
-            if (user_memory.handleFault(p, readCr2(), access)) |_| return else |e| out_of_memory = e == error.OutOfMemory;
+            if (user_memory.handleFault(p, cr2, access)) |_| {
+                // The fault may have slept, with interrupts on: a kill or
+                // a signal that came meanwhile interrupted the kernel, not
+                // the program, and is taken now, on the way back to it, as
+                // after any interrupt (else a thread that then only reads
+                // what it has would never come through the kernel again).
+                if (from_user) {
+                    process.dieIfKilled();
+                    signal.atInterruptReturn(f);
+                }
+                return;
+            } else |e| {
+                out_of_memory = e == error.OutOfMemory;
+                past_end = e == error.PastEnd;
+            }
         }
     }
     if (from_user and !kernel_fatal and !out_of_memory) {
         // A program that handles the signal for this fault is told, and
         // goes on in its handler.
-        const cr2 = if (f.vector == VECTOR_PAGE_FAULT) readCr2() else 0;
-        if (signal.fault(f.vector, f.error_code, cr2, f.rip, false)) {
+        if (signal.fault(f.vector, f.error_code, cr2, f.rip, past_end)) {
             signal.atInterruptReturn(f);
             return;
         }
     }
-    if (from_user and !kernel_fatal) killForFault(f, name, out_of_memory); // kill the process, keep the kernel
+    if (from_user and !kernel_fatal) killForFault(f, name, cr2, out_of_memory, past_end); // kill the process, keep the kernel
     if (f.vector == VECTOR_DEBUG) {
         if (handlers[VECTOR_DEBUG]) |h| return h(f); // a test is watching ring 0 debug traps
     }
     if (f.vector == VECTOR_PAGE_FAULT) {
-        if (usercopy.fixup(f.rip, readCr2())) |resume_at| { // bad user pointer in a syscall
+        if (usercopy.fixup(f.rip, cr2)) |resume_at| { // bad user pointer in a syscall
             f.rip = resume_at;
             return;
         }
-        if (!from_user and spuriousKernelFault(readCr2(), f.error_code)) return;
+        if (!from_user and spuriousKernelFault(cr2, f.error_code)) return;
     }
     reportKernelFault(f, name, from_user);
     if (f.vector == VECTOR_BREAKPOINT) return; // breakpoint: resume after int3
@@ -486,13 +508,14 @@ pub var spurious_faults: usize = 0;
 /// The end of a process whose program faulted and does not handle it.
 /// Kept out of `interruptHandler`, as is the report below, so that the
 /// handler's own stack frame stays small: it runs on the emergency stacks.
-noinline fn killForFault(f: *const Frame, name: []const u8, out_of_memory: bool) noreturn {
+noinline fn killForFault(f: *const Frame, name: []const u8, cr2: u64, out_of_memory: bool, past_end: bool) noreturn {
     const p = thread.current().process.?;
     if (out_of_memory) root.print("\n*** thread {d} ({s}): no memory for the page it touched: it has {d} pages of the {d} it may have, the machine has {d} free\n", .{ thread.id(), p.name, p.pages, p.limits.max_pages, @import("../../kernel/pmm.zig").free_pages });
+    if (past_end) root.print("\n*** thread {d} ({s}): a page of a file's mapping past its end (or not readable)\n", .{ thread.id(), p.name });
     root.print("\n*** thread {d} ({s}): {s} in user mode (vector {d}, error 0x{x}), killed\n", .{ thread.id(), p.name, name, f.vector, f.error_code });
     root.print("RIP=0x{x} RSP=0x{x} RFLAGS=0x{x}\n", .{ f.rip, f.rsp, f.rflags });
-    if (f.vector == VECTOR_PAGE_FAULT) root.print("CR2=0x{x} (faulting address)\n", .{readCr2()});
-    process.exitForFault(signal.forVector(f.vector)); // exit status 255; wait4 says which signal
+    if (f.vector == VECTOR_PAGE_FAULT) root.print("CR2=0x{x} (faulting address)\n", .{cr2});
+    process.exitForFault(if (past_end) signal.SIG.BUS else signal.forVector(f.vector)); // exit status 255; wait4 says which signal
 }
 
 var crash_frame: Frame = undefined;

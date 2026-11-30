@@ -76,6 +76,14 @@ pub const COW: u64 = 1 << 10;
 /// it into the child as it is, writable or not, never copy-on-write.
 /// Another bit for software.
 pub const SHARED_MAP: u64 = 1 << 11;
+/// A page of a file in the page cache, mapped shared (`filemap.zig`; with
+/// `SHARED_MAP` too): writable only while the cache has it dirty. It is
+/// mapped read-only first; a write faults, which marks it dirty and makes
+/// the entry writable; writing it back takes the write permission away
+/// again first. So `protect` never makes such an entry writable, and
+/// `fork` does not copy it (the child faults it in, and the file's object
+/// knows it as one of its mappers). A bit the CPU leaves to software.
+pub const FILE_MAP: u64 = 1 << 52;
 /// Page table entry flag: instruction fetches are not allowed (requires EFER.NXE).
 pub const NX: u64 = 1 << 63;
 /// Page table entry flag: write-through caching.
@@ -531,7 +539,12 @@ fn copyLevel(t: *[512]u64, to: u64, level: u6, base: u64, taken: *usize, skip: ?
             .none => below = null,
             .part => {},
         };
-        if (level == 0 and e & SHARED != 0) {
+        if (level == 0 and e & FILE_MAP != 0) {
+            // A file's page in the page cache: not copied. The child's
+            // mapping faults it in itself, as one of the object's mappers
+            // (`FILE_MAP`).
+            continue;
+        } else if (level == 0 and e & SHARED != 0) {
             // A page all address spaces share: the same page, not a copy.
             var tables: usize = 0;
             try mapCounting(to, virt, e & ADDR_MASK, e & ~ADDR_MASK & ~PRESENT, &tables);
@@ -789,6 +802,8 @@ fn walkUserRange(phys: u64, level: u6, base: u64, start: u64, end: u64, action: 
                     const keep = e & ~(USER | WRITABLE | NX | COW);
                     t[i] = if (e & SHARED != 0)
                         keep | (bits & ~WRITABLE)
+                    else if (e & FILE_MAP != 0)
+                        keep | (bits & ~WRITABLE) | (bits & e & WRITABLE) // writable only as it was (dirty)
                     else if (e & SHARED_MAP != 0)
                         keep | bits // a shared mapping's page: as asked
                     else if (bits & WRITABLE != 0 and (e & COW != 0 or pmm.isShared(e & ADDR_MASK)))
@@ -887,6 +902,38 @@ pub fn breakCow(root: u64, virt: u64) error{OutOfMemory}!bool {
     @atomicStore(u64, slot, page | (e & ~ADDR_MASK & ~COW) | WRITABLE, .release);
     pmm.release(old);
     return true;
+}
+
+/// The page a leaf entry maps.
+pub fn entryAddress(e: u64) u64 {
+    return e & ADDR_MASK;
+}
+
+/// Let the program write the file's page (`FILE_MAP`) mapped at `virt`
+/// under `root`, which the cache has marked dirty. False if there is no
+/// such entry. The caller holds the address space's lock; a CPU that
+/// still has the read-only translation faults once more and finds it
+/// right.
+pub fn allowFileWrite(root: u64, virt: u64) bool {
+    const slot = leafEntryPtr(root, virt) orelse return false;
+    const e = slot.*;
+    if (e & PRESENT == 0 or e & FILE_MAP == 0) return false;
+    @atomicStore(u64, slot, e | WRITABLE, .release);
+    flushLocal(virt & ~@as(u64, pmm.PAGE_SIZE - 1), 1);
+    return true;
+}
+
+/// Take the write permission from the file's page (`FILE_MAP`) mapped at
+/// `virt` under `root`, if it is mapped writable there, and return its
+/// page; null otherwise. The caller holds the address space's lock and
+/// flushes the address from every CPU before it relies on no write
+/// getting through (`flushUserRange`).
+pub fn denyFileWrite(root: u64, virt: u64) ?u64 {
+    const slot = leafEntryPtr(root, virt) orelse return null;
+    const e = slot.*;
+    if (e & PRESENT == 0 or e & FILE_MAP == 0 or e & WRITABLE == 0) return null;
+    @atomicStore(u64, slot, e & ~WRITABLE, .release);
+    return e & ADDR_MASK;
 }
 
 /// The 4 KiB leaf entry of `virt` under `root`, to change in place, or null
