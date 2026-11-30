@@ -1704,6 +1704,47 @@ pub fn tcpCount() usize {
     return n;
 }
 
+/// One connection of the table, as a report shows it.
+pub const ConnReport = struct {
+    state: tcp.State,
+    local: tcp.Endpoint,
+    remote: tcp.Endpoint,
+    /// Nobody holds it any more: it is only waiting for the protocol.
+    orphan: bool,
+    /// Not accepted yet.
+    queued: bool,
+    /// Bytes written and not acknowledged, bytes that came and were not
+    /// read, and how often the oldest segment has been sent again.
+    unacknowledged: usize,
+    unread: usize,
+    retries: u8,
+};
+
+/// The connections there are, up to `into.len` of them; how many were
+/// written. For a report of what is still there when nothing should be
+/// (a test's, a crash's): which one, in which state, waiting for what.
+pub fn tcpReport(into: []ConnReport) usize {
+    const held = lock.acquire();
+    defer unlock(held);
+    var n: usize = 0;
+    for (conns[0..conns_top]) |*cn| {
+        if (!cn.used) continue;
+        if (n == into.len) break;
+        into[n] = .{
+            .state = cn.c.state,
+            .local = cn.c.local,
+            .remote = cn.c.remote,
+            .orphan = cn.orphan,
+            .queued = cn.listener != null,
+            .unacknowledged = cn.c.tx.len,
+            .unread = cn.c.rx.len,
+            .retries = cn.c.retries,
+        };
+        n += 1;
+    }
+    return n;
+}
+
 /// Whether ARP has said where `a` is (for tests).
 pub fn knows(a: Ip) bool {
     const held = lock.acquire();
