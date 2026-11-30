@@ -1552,7 +1552,13 @@ pub const Connection = struct {
         }
 
         if (self.ack_pending) {
-            const s = self.header(now, self.snd_nxt, .{ .ack = true });
+            // From the highest number sent, not `snd_nxt`, as BSD: after a
+            // timeout `snd_nxt` goes back, maybe behind what the peer
+            // already has, and a segment numbered before what it expects
+            // is refused before its acknowledgment is read. If its own
+            // acknowledgments were lost too and it went back as well, the
+            // two would answer each other's refusals until both gave up.
+            const s = self.header(now, self.snd_max, .{ .ack = true });
             return write(buf, s, self.local.addr, self.remote.addr);
         }
         return null;

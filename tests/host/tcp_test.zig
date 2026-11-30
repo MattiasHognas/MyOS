@@ -1260,6 +1260,45 @@ test "a second timeout in a row forgets what the peer said it holds" {
     try expectEqual(4 * @as(usize, a.mss), try readStream(&b, 0));
 }
 
+test "both sides time out behind what the other has: their acknowledgments still get through" {
+    for ([_]bool{ true, false }) |sack| {
+        var a: Connection = undefined;
+        var b: Connection = undefined;
+        var bufs: [4][]u8 = undefined;
+        fillPattern();
+        try pair(65536, &a, &b, &bufs);
+        defer free(&bufs);
+        var n: Net = .{ .a = &a, .b = &b };
+        try handshakeSack(&n, 1, 2, sack);
+        // Two segments each way arrive, and every acknowledgment of them
+        // is lost: each side has what the other sent, and neither knows.
+        const mss: usize = a.mss;
+        try expectEqual(2 * mss, a.send(pattern[0 .. 2 * mss]));
+        try expectEqual(2 * mss, b.send(pattern[0 .. 2 * mss]));
+        n.flush();
+        try expectEqual(@as(usize, 4), n.count);
+        while (n.count != 0) try n.deliver();
+        n.flush();
+        n.count = 0;
+        try expect(a.snd_una != a.snd_max and b.snd_una != b.snd_max);
+        try expect(b.rcv_nxt == a.snd_max and a.rcv_nxt == b.snd_max);
+        // Both time out and go back to data the other has. An answer to a
+        // segment of old data says where the other is, from the highest
+        // number sent (as BSD): seen, not refused as old itself.
+        n.now = @max(a.nextDeadline().?, b.nextDeadline().?);
+        const t0 = n.now;
+        for (0..1000) |_| {
+            if (a.snd_una == a.snd_max and b.snd_una == b.snd_max) break;
+            if (!try n.step()) break;
+        }
+        try expect(a.snd_una == a.snd_max and b.snd_una == b.snd_max);
+        try expect(n.now - t0 < 100); // before another timeout
+        try expectEqual(2 * mss, try readStream(&a, 0));
+        try expectEqual(2 * mss, try readStream(&b, 0));
+        try expect(a.err == null and b.err == null and a.state == .established);
+    }
+}
+
 /// An acknowledgment from `b`'s side to `a` of nothing new, with `blocks`.
 fn sackTo(a: *Connection, now: u64, blocks: []const tcp.SackBlock) void {
     var s: tcp.Segment = .{
