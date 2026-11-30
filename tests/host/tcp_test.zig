@@ -242,12 +242,13 @@ test "the handshake: numbers, options and windows agreed" {
     len = a.transmit(3, &buf).?;
     const ack = tcp.parse(buf[0..len], A.addr, B.addr).?;
     try expect(!ack.flags.syn and ack.flags.ack and ack.seq == 1001 and ack.ack == 5001);
-    try expectEqual(@as(u16, (256 * 1024) >> 3), ack.window); // scaled from here on
+    // Scaled from here on, and in whole segments (181 of 1448 bytes).
+    try expectEqual(@as(u16, (181 * 1448) >> 3), ack.window);
     b.receive(5, ack);
     try expectEqual(tcp.State.established, b.state);
     try expectEqual(@as(u16, 1448), a.mss); // 1460 less the timestamps
     try expectEqual(@as(u32, 65535), a.snd_wnd); // a SYN's window is not scaled: all it can say
-    try expectEqual(@as(u32, 256 * 1024), b.snd_wnd);
+    try expectEqual(@as(u32, 181 * 1448), b.snd_wnd); // (256 KiB in whole segments)
     try expect(a.have_rtt and a.rto == quick.rto_min); // three milliseconds: the least timeout
     _ = &n;
 }
@@ -342,14 +343,20 @@ test "a wire that loses, reorders and repeats segments still delivers every byte
     // 724, 1342, 12778 ms against 579, 558, 571 in 702, 1397, 12075
     // without the undo: a window put back is no gain on a wire that
     // delivers a segment a millisecond whatever is sent, and the time at
-    // 25 % swings with a few long runs of timeouts).
+    // 25 % swings with a few long runs of timeouts). Avoiding the silly
+    // window: with SACK 508, 507, 535 in 590, 1066, 7574 ms (no fraction of
+    // a segment sent for what the congestion window grew by); NewReno 593,
+    // 583, 599 in 831, 1701, 20530 ms, which is its tail of timeouts
+    // again: over 64 seeds 599, 580, 607 in 828, 1780, 28516 ms after and
+    // 613, 578, 609 in 924, 1732, 28397 before (with SACK 501, 506, 532 in
+    // 580, 1226, 10619 after, 593, 565, 573 in 724, 1342, 12778 before).
     const runs = [_]struct { loss: u8, sack: bool, most: usize, ms: u64 }{
-        .{ .loss = 2, .sack = true, .most = 600, .ms = 800 },
-        .{ .loss = 10, .sack = true, .most = 600, .ms = 1550 },
-        .{ .loss = 25, .sack = true, .most = 600, .ms = 21_000 },
+        .{ .loss = 2, .sack = true, .most = 560, .ms = 700 },
+        .{ .loss = 10, .sack = true, .most = 560, .ms = 1400 },
+        .{ .loss = 25, .sack = true, .most = 580, .ms = 14_000 },
         .{ .loss = 2, .sack = false, .most = 650, .ms = 1100 },
-        .{ .loss = 10, .sack = false, .most = 650, .ms = 1800 },
-        .{ .loss = 25, .sack = false, .most = 650, .ms = 16_000 },
+        .{ .loss = 10, .sack = false, .most = 650, .ms = 1900 },
+        .{ .loss = 25, .sack = false, .most = 650, .ms = 25_000 },
     };
     const seeds = 16;
     for (runs) |run| {
@@ -746,6 +753,8 @@ test "random and mutated segments at an open connection: refused or handled, its
             recoveries += @intFromBool(b.in_recovery and b.sack_ok);
             // An acknowledgment that waits does so for at most 40 ms.
             if (b.delack_deadline) |d| try expect(d > n.now and d <= n.now + b.config.delack);
+            // So does a small segment held back, with nothing on the wire: 1 s.
+            if (b.sws_deadline) |d| try expect(d > n.now and d <= n.now + 1000);
             if (b.state == .closed) break;
         }
     }
@@ -765,7 +774,7 @@ test "the congestion window: ten segments at first, more as they are acknowledge
     // The peer's window is told scaled from its first segment after the SYN.
     _ = b.send("x");
     try n.until(.established, .established);
-    try expectEqual(@as(u32, 256 * 1024), a.snd_wnd);
+    try expectEqual(@as(u32, 181 * 1448), a.snd_wnd); // (256 KiB in whole segments)
     const data = try testing.allocator.alloc(u8, 200_000);
     defer testing.allocator.free(data);
     @memset(data, 0x5A);
@@ -1467,7 +1476,7 @@ fn outstanding(a: *Connection, b: *Connection, bufs: *[4][]u8, n: *Net, count: u
     // SYN, so that the tests' acknowledgments repeat it exactly.)
     _ = b.send("x");
     try n.until(.established, .established);
-    try expectEqual(@as(u32, 65536), a.snd_wnd);
+    try expect(a.snd_wnd > 60000 and (a.snd_wnd >> a.snd_wscale) << a.snd_wscale == a.snd_wnd);
     try expectEqual(count * a.mss, a.send(pattern[0 .. count * a.mss]));
     n.flush();
     try expectEqual(count, n.count);
@@ -2335,19 +2344,39 @@ test "a window update is sent at once only when it matters" {
     give(&b, now, start, 0, 8192);
     try expectEqual(@as(u16, 0), answer(&b, now, &out).?.window); // full
     var sink: [8192]u8 = undefined;
-    // A little read: the window stays silly small, nothing said.
+    const step: u16 = b.mss; // (less than half the buffer)
+    // A little read: nothing said, and asked, the window is still none:
+    // it is told in whole segments (no silly window, RFC 1122 4.2.3.3).
     try expectEqual(@as(usize, 100), b.recv(sink[0..100]));
     try expect(answer(&b, now, &out) == null);
-    // Half the buffer: the peer, which knows of none, is told.
-    try expectEqual(@as(usize, 4000), b.recv(sink[0..4000]));
-    try expectEqual(@as(u16, 4100), answer(&b, now, &out).?.window);
-    // The rest: the peer knows of more than half the buffer, which keeps
-    // it sending; this goes with the next acknowledgment.
-    try expectEqual(@as(usize, 4092), b.recv(&sink));
+    try expectEqual(@as(usize, 1000), b.recv(sink[0..1000]));
     try expect(answer(&b, now, &out) == null);
+    b.ack_pending = true;
+    try expectEqual(@as(u16, 0), answer(&b, now, &out).?.window);
+    // A segment's room: the peer, which knows of none, is told at once.
+    try expectEqual(@as(usize, 400), b.recv(sink[0..400]));
+    try expectEqual(step, answer(&b, now, &out).?.window);
+    // Half the buffer: twice what it knows, in whole segments.
+    try expectEqual(@as(usize, 2600), b.recv(sink[0..2600]));
+    try expectEqual(2 * step, answer(&b, now, &out).?.window);
+    // The rest: still twice what it knows (it knows less than half).
+    try expectEqual(@as(usize, 4092), b.recv(&sink));
+    try expectEqual(5 * step, answer(&b, now, &out).?.window);
+    // Data comes, a delayed acknowledgment: the window told stays five
+    // segments (8092 bytes of room), its right edge moved on by what came.
     give(&b, now, start, 8192, 8192 + 100);
     try expect(answer(&b, now, &out) == null); // (delayed)
-    try expectEqual(@as(u16, 8192 - 100), answer(&b, b.delack_deadline.?, &out).?.window);
+    const later = answer(&b, b.delack_deadline.?, &out).?;
+    try expectEqual(5 * step, later.window);
+    try expectEqual(start +% 8292, later.ack);
+    // Unread, the room shrinks below a step: what is left of the window
+    // told is told (its edge never moves back), not a new small one.
+    give(&b, now, start, 8292, 8292 + 5 * step - 100);
+    const full = answer(&b, now, &out).?;
+    try expect(full.window == 100 and full.ack == start +% 8292 + 5 * @as(u32, step) - 100);
+    try expectEqual(@as(usize, 8292 + 5 * @as(usize, step) - 100 - 8192), b.recv(sink[0..300]) + b.recv(&sink));
+    b.ack_pending = true;
+    try expectEqual(5 * step, answer(&b, now, &out).?.window);
 }
 
 test "an acknowledgment rides on the data of the answer, and the connection is seen to be interactive" {
@@ -2486,6 +2515,131 @@ test "Minshall: the short tail of a long write goes at once; the next small one 
     try expect(a.transmit(n.now, &out) == null);
     ackTo(&a, n.now, una +% mss + 100);
     try expectEqual(@as(usize, 1), try countData(&a, n.now, &out));
+}
+
+/// An acknowledgment from `b`'s side to `a` up to `ack`, telling `wnd`.
+fn windowTo(a: *Connection, now: u64, ack: u32, wnd: u32) void {
+    a.receive(now, .{
+        .src_port = B.port,
+        .dst_port = A.port,
+        .seq = a.rcv_nxt,
+        .ack = ack,
+        .flags = .{ .ack = true },
+        .window = @intCast(wnd >> a.snd_wscale),
+    });
+}
+
+/// The lengths of the segments of data `c` puts on the wire now.
+fn dataLengths(c: *Connection, now: u64, out: *[1600]u8, lens: []usize) !usize {
+    var k: usize = 0;
+    for (0..64) |_| {
+        const len = c.transmit(now, out) orelse break;
+        const s = tcp.parse(out[0..len], c.local.addr, c.remote.addr).?;
+        if (s.payload.len == 0) continue;
+        lens[k] = s.payload.len;
+        k += 1;
+    }
+    return k;
+}
+
+test "the sender's silly window: a small window waits for the window to open, or the override timer" {
+    for ([_]bool{ true, false }) |sack| {
+        var a: Connection = undefined;
+        var b: Connection = undefined;
+        var bufs: [4][]u8 = undefined;
+        var n: Net = undefined;
+        const una = try outstanding(&a, &b, &bufs, &n, 0, sack);
+        defer free(&bufs);
+        const mss: u32 = a.mss;
+        var out: [1600]u8 = undefined;
+        var lens: [16]usize = undefined;
+        try expect(a.max_sndwnd > 60000);
+        // The peer's window is a segment and a little: a segment goes, the
+        // little does not (more is waiting), and nothing else is out, so
+        // the override timer is set.
+        windowTo(&a, n.now, una, mss + 300);
+        try expectEqual(@as(usize, 3 * mss), a.send(pattern[0 .. 3 * mss]));
+        try expectEqual(@as(usize, 1), try dataLengths(&a, n.now, &out, &lens));
+        try expectEqual(@as(usize, mss), lens[0]);
+        try expect(a.sws_deadline == null); // (something is out: its acknowledgment comes)
+        windowTo(&a, n.now, una +% mss, 300);
+        try expectEqual(@as(usize, 0), try dataLengths(&a, n.now, &out, &lens));
+        const due = a.sws_deadline.?;
+        try expect(due > n.now and due <= n.now + 1000);
+        try expectEqual(@as(?u64, due), a.nextDeadline());
+        // The window opens to a segment: it goes at once, no timer.
+        windowTo(&a, n.now, una +% mss, mss);
+        try expectEqual(@as(usize, 1), try dataLengths(&a, n.now, &out, &lens));
+        try expect(lens[0] == mss and a.sws_deadline == null);
+        // Small again, nothing out after its acknowledgment: at the
+        // override timeout the little goes anyway.
+        windowTo(&a, n.now, una +% 2 * mss, 300);
+        try expectEqual(@as(usize, 0), try dataLengths(&a, n.now, &out, &lens));
+        const t = a.sws_deadline.?;
+        try expectEqual(@as(usize, 0), try dataLengths(&a, t - 1, &out, &lens));
+        try expectEqual(@as(usize, 1), try dataLengths(&a, t, &out, &lens));
+        try expect(lens[0] == 300 and a.sws_deadline == null);
+        // The last of what was written (all there is) is Nagle's to decide.
+        windowTo(&a, t, una +% 2 * mss + 300, mss);
+        try expectEqual(@as(usize, 1), try dataLengths(&a, t, &out, &lens));
+        try expectEqual(@as(usize, mss - 300), lens[0]);
+        // A closed window is still probed, a byte.
+        windowTo(&a, t, una +% 3 * mss, 0);
+        try expectEqual(@as(usize, 2 * mss), a.send(pattern[0 .. 2 * mss]));
+        try expectEqual(@as(usize, 1), try dataLengths(&a, t, &out, &lens));
+        try expectEqual(@as(usize, 1), lens[0]);
+    }
+}
+
+test "the sender's silly window: half the largest window the peer told goes, small as it is" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    fillPattern();
+    try pair(65536, &a, &b, &bufs);
+    defer free(&bufs);
+    var out: [1600]u8 = undefined;
+    var lens: [16]usize = undefined;
+    // A peer with a buffer of 1000 bytes, no options: its window is
+    // never a segment, and half of it is worth sending.
+    b.accept(0, B, A, .{ .src_port = A.port, .dst_port = B.port, .seq = 100, .flags = .{ .syn = true }, .window = 1000, .mss = 1460 }, 7000);
+    _ = answer(&b, 0, &out);
+    b.receive(1, .{ .src_port = A.port, .dst_port = B.port, .seq = 101, .ack = 7001, .flags = .{ .ack = true }, .window = 1000 });
+    try expect(b.state == .established and b.max_sndwnd == 1000);
+    try expectEqual(@as(usize, 3000), b.send(pattern[0..3000]));
+    try expectEqual(@as(usize, 1), try dataLengths(&b, 1, &out, &lens));
+    try expectEqual(@as(usize, 1000), lens[0]);
+    // 600 of it acknowledged, the window as before: 600 more (over half).
+    b.receive(2, .{ .src_port = A.port, .dst_port = B.port, .seq = 101, .ack = 7001 + 600, .flags = .{ .ack = true }, .window = 1000 });
+    try expectEqual(@as(usize, 1), try dataLengths(&b, 2, &out, &lens));
+    try expectEqual(@as(usize, 600), lens[0]);
+    // 300 more: under half, and more waits: not yet.
+    b.receive(3, .{ .src_port = A.port, .dst_port = B.port, .seq = 101, .ack = 7001 + 900, .flags = .{ .ack = true }, .window = 1000 });
+    try expectEqual(@as(usize, 0), try dataLengths(&b, 3, &out, &lens));
+}
+
+test "the sender's silly window: with SACK the fraction of a segment the congestion window grew by waits" {
+    for ([_]bool{ true, false }) |sack| {
+        var a: Connection = undefined;
+        var b: Connection = undefined;
+        var bufs: [4][]u8 = undefined;
+        var n: Net = undefined;
+        _ = try outstanding(&a, &b, &bufs, &n, 4, sack);
+        defer free(&bufs);
+        const mss: u32 = a.mss;
+        var out: [1600]u8 = undefined;
+        var lens: [16]usize = undefined;
+        a.cwnd = 4 * mss + 100;
+        try expectEqual(@as(usize, 2 * mss), a.send(pattern[0 .. 2 * mss]));
+        const k = try dataLengths(&a, n.now, &out, &lens);
+        if (sack) {
+            try expectEqual(@as(usize, 0), k); // a segment's room, or nothing
+        } else {
+            // NewReno sends the fraction: it brings a repeated
+            // acknowledgment, which a window cut small needs.
+            try expect(k == 1 and lens[0] == 100);
+        }
+    }
 }
 
 /// A program at `a` writes a request in two pieces and waits for the
@@ -2690,7 +2844,7 @@ test "a connection made from a cookie: the options carried by the timestamp, dat
     try expectEqual(@as(u4, 3), b.rcv_wscale);
     try expectEqual(@as(u4, 3), a.snd_wscale);
     try expectEqual(@as(u16, 1460 - 12), b.mss);
-    try expectEqual(@as(u32, 256 * 1024), b.snd_wnd);
+    try expectEqual(@as(u32, 181 * 1448), b.snd_wnd); // (256 KiB in whole segments)
     try exchange(&n, 300_000);
     a.close();
     b.close();

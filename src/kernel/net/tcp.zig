@@ -72,6 +72,17 @@
 //! answer the delay of one acknowledgment (the host tests show it), as
 //! on every system that has them: such programs set `TCP_NODELAY`.
 //!
+//! The silly window syndrome is avoided on both sides (RFC 1122,
+//! 4.2.3.3 and 4.2.3.4). The window told is the room in whole segments
+//! (or halves of the buffer, if those are less), its right edge never
+//! moved back: no small window is offered. New data less than a segment,
+//! with more waiting, goes only if it is half the largest window the peer
+//! has told, or, with nothing on the wire to bring an acknowledgment,
+//! after an override timer (at most a second); with SACK that holds for
+//! the congestion window too, which counts bytes. What is all there is,
+//! Nagle's rule decides; a closed window is still probed a byte at a
+//! time.
+//!
 //! A listener that cannot keep another half-open connection answers
 //! with a SYN cookie (`cookie`) and keeps nothing; the ACK that brings it
 //! back makes the connection (`acceptCookie`), with its window scale and
@@ -624,6 +635,14 @@ pub const Connection = struct {
     snd_max: u32 = 0,
     /// The peer's window, and the segment that last set it.
     snd_wnd: u32 = 0,
+    /// The largest window the peer has told (RFC 1122's Max(SND.WND)):
+    /// half of it is worth sending though it is less than a segment.
+    max_sndwnd: u32 = 0,
+    /// Less than a segment of new data waits for the window to open
+    /// (avoiding the silly window syndrome), with nothing on the wire to
+    /// bring an acknowledgment: when it goes anyway (RFC 1122, 4.2.3.4,
+    /// the override timeout).
+    sws_deadline: ?u64 = null,
     snd_wl1: u32 = 0,
     snd_wl2: u32 = 0,
     /// Our SYN has been acknowledged (it takes a sequence number until then).
@@ -864,6 +883,7 @@ pub const Connection = struct {
         self.sack_ok = syn.sack_permitted;
         // A SYN's window is never scaled.
         self.snd_wnd = syn.window;
+        self.max_sndwnd = self.snd_wnd;
         self.snd_wl1 = syn.seq;
         // The first window (RFC 6928): ten segments.
         self.cwnd = 10 * @as(u32, self.mss);
@@ -901,12 +921,12 @@ pub const Connection = struct {
         // that and more by a segment or half the buffer (not for every
         // byte read: RFC 9293, 3.8.6.2.2; Linux's rule). Otherwise the
         // next acknowledgment tells it, delayed or not.
-        const wnd = self.window();
+        const wnd = self.advertised();
         const grown = (self.rcv_nxt +% wnd) -% self.rcv_adv;
         const told = self.rcv_adv -% self.rcv_nxt;
         const known: u32 = if (@as(i32, @bitCast(told)) > 0) told else 0;
         const half: u32 = @intCast(self.rx.buf.len / 2);
-        if (@as(i32, @bitCast(grown)) > 0 and grown >= @min(@as(u32, self.mss), half) and known <= half and wnd >= 2 * known) {
+        if (@as(i32, @bitCast(grown)) > 0 and grown >= self.windowStep() and known <= half and wnd >= 2 * known) {
             self.ack_pending = true;
         }
         return n;
@@ -972,17 +992,44 @@ pub const Connection = struct {
         self.sacked.clear();
         self.fin_seq = null;
         self.dsack = null;
+        self.sws_deadline = null;
     }
 
     // -----------------------------------------------------------------
     // What comes from the wire
 
-    /// The window to tell the peer: the room in `rx`, never less than
-    /// what was told before (the right edge does not move back).
+    /// The window segments are taken in: the room in `rx`, never less
+    /// than what was told before (the right edge does not move back).
     fn window(self: *const Connection) u32 {
         const room: u32 = @intCast(@min(self.rx.free(), @as(usize, 0xFFFF) << self.rcv_wscale));
         const told = self.rcv_adv -% self.rcv_nxt;
         return if (@as(i32, @bitCast(told)) > 0) @max(room, told) else room;
+    }
+
+    /// The least a told window's right edge moves by (RFC 1122, 4.2.3.3):
+    /// a segment, or half the buffer if that is less.
+    fn windowStep(self: *const Connection) u32 {
+        return @max(@min(@as(u32, self.mss), @as(u32, @intCast(self.rx.buf.len / 2))), 1);
+    }
+
+    /// The window to tell the peer, avoiding the silly window syndrome on
+    /// the receiver's side (RFC 1122, 4.2.3.3): the room in `rx` in whole
+    /// `windowStep`s, never less than what was told (its right edge does
+    /// not move back). So no small window is offered: less room than a
+    /// step tells what is left of the last, down to nothing, and a reader
+    /// that frees a few bytes at a time does not draw the sender into
+    /// sending as few. Steps of the room, as Linux, rather than RFC 1122's
+    /// right edge held until it can move a step: with that the window told
+    /// shrinks with each segment that comes and grows back, and a repeated
+    /// acknowledgment whose window changed is not one (RFC 5681), so
+    /// NewReno missed its fast retransmits (three times as slow at 25 %
+    /// loss on the tests' wire). (Segments are taken as far as `window`:
+    /// there is room for them.)
+    fn advertised(self: *const Connection) u32 {
+        const room: u32 = @intCast(@min(self.rx.free(), @as(usize, 0xFFFF) << self.rcv_wscale));
+        const told_raw = self.rcv_adv -% self.rcv_nxt;
+        const told: u32 = if (@as(i32, @bitCast(told_raw)) > 0) told_raw else 0;
+        return @max(room - room % self.windowStep(), told);
     }
 
     /// The bytes of `tx` that are on the wire: sent and not acknowledged.
@@ -1070,6 +1117,7 @@ pub const Connection = struct {
             }
             self.state = if (self.fin_queued) .fin_wait_1 else .established;
             self.snd_wnd = @as(u32, s.window) << self.snd_wscale;
+            self.max_sndwnd = @max(self.max_sndwnd, self.snd_wnd);
             self.snd_wl1 = s.seq;
             self.snd_wl2 = s.ack;
         }
@@ -1430,6 +1478,7 @@ pub const Connection = struct {
         if (seqLt(self.snd_wl1, s.seq) or (self.snd_wl1 == s.seq and seqLe(self.snd_wl2, s.ack))) {
             const was = self.snd_wnd;
             self.snd_wnd = @as(u32, s.window) << self.snd_wscale;
+            self.max_sndwnd = @max(self.max_sndwnd, self.snd_wnd);
             self.snd_wl1 = s.seq;
             self.snd_wl2 = s.ack;
             // A closed window opens: the byte that probed it was not
@@ -1756,7 +1805,7 @@ pub const Connection = struct {
     /// program did nothing; null if never.
     pub fn nextDeadline(self: *const Connection) ?u64 {
         var d: ?u64 = self.rto_deadline;
-        for ([_]?u64{ self.time_wait_deadline, self.keep_deadline, self.delack_deadline }) |other| {
+        for ([_]?u64{ self.time_wait_deadline, self.keep_deadline, self.delack_deadline, self.sws_deadline }) |other| {
             if (other) |o| d = if (d) |have| @min(have, o) else o;
         }
         return d;
@@ -1836,7 +1885,7 @@ pub const Connection = struct {
             if (self.active or self.rcv_wscale != 0 or self.snd_wscale != 0) s.wscale = self.rcv_wscale;
             s.sack_permitted = if (flags.ack) self.sack_ok else self.active;
         } else {
-            const wnd = self.window();
+            const wnd = self.advertised();
             s.window = @intCast(@min(wnd >> self.rcv_wscale, 0xFFFF));
             if (self.ts_ok) s.ts = .{ .val = @truncate(now), .ecr = self.ts_recent };
             if (flags.ack) s.sack_count = self.sackBlocks(&s.sack);
@@ -1953,6 +2002,33 @@ pub const Connection = struct {
         }
         const fin_now = self.fin_queued and !self.finSent() and n == unsent;
         if (n != 0 and !fin_now and self.nagleHolds(n, unsent)) n = 0;
+        // The sender's side of the silly window syndrome (RFC 1122,
+        // 4.2.3.4): new data less than a segment, with more waiting (what
+        // is all there is, Nagle's rule decides), goes only if it is at
+        // least half the largest window the peer has told; else it waits
+        // for acknowledgments to open the window, or, with nothing on the
+        // wire to bring them, until the override timer runs out (from 0.1
+        // to 1 s: the retransmission timeout, held to that). Never the
+        // probe of a closed window. That is for the peer's window (RFC
+        // 1122's usable window); with SACK for the congestion window too,
+        // which counts bytes and so would send the fraction of a segment
+        // it grew by (Linux's counts segments, and never does): 15 % fewer
+        // segments on the tests' lossy wire, and faster. Not without SACK:
+        // NewReno, which has no Limited Transmit here, needs those small
+        // segments for the repeated acknowledgments that find a loss in a
+        // window cut small (holding them made it 40 % slower at 10 % loss).
+        var sws_wait = false;
+        const probe = self.snd_wnd == 0 and flight == 0;
+        const held_back = self.sack_ok or self.snd_wnd -| flight < @min(unsent, self.mss);
+        if (n != 0 and n < self.mss and n < unsent and held_back and self.snd_nxt == self.snd_max and !probe and n < self.max_sndwnd / 2) {
+            const due = if (self.sws_deadline) |d| now >= d else false;
+            if (!due) {
+                sws_wait = true;
+                n = 0;
+                if (flight == 0 and self.sws_deadline == null) self.sws_deadline = now + std.math.clamp(self.rto, 100, 1000);
+            }
+        }
+        if (!sws_wait) self.sws_deadline = null;
         if (n != 0 or fin_now) {
             const seq = self.snd_nxt;
             const new = seq == self.snd_max;
