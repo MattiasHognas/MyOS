@@ -1,0 +1,21 @@
+// The handshake from our side (RFC 9293, 3.5): the SYN offers every
+// option, the SYN+ACK agrees to them, our ACK completes it and the
+// round trip it took sets the retransmission timeout (RFC 6298: the
+// first measurement, SRTT + 4 RTTVAR = 100 + 200 ms).
+0     socket(..., SOCK_STREAM, IPPROTO_TCP) = 3
++0    fcntl(3, F_SETFL, O_RDWR|O_NONBLOCK) = 0
++0    connect(3, ..., ...) = -1 EINPROGRESS (Operation now in progress)
++0    > S 0:0(0) win 65535 <mss 1460,sackOK,TS val 0 ecr 0,nop,wscale 1>
++0    write(3, ..., 10) = -1 EAGAIN (Resource temporarily unavailable)
+
++.1   < S. 0:0(0) ack 1 win 65535 <mss 1460,sackOK,TS val 700 ecr 0,nop,wscale 7>
++0    > . 1:1(0) ack 1 win 32580 <nop,nop,TS val 100 ecr 700>
++0    getsockopt(3, SOL_SOCKET, SO_ERROR, [0], [4]) = 0
++0    %{ assert tcpi_rto == 300000; assert tcpi_snd_mss == 1448; assert tcpi_snd_cwnd == 10 }%
+
+// The window is scaled from here on: 257 << 7 is room for 22 segments.
++0    write(3, ..., 2000) = 2000
++0    > . 1:1449(1448) ack 1 <nop,nop,TS val 100 ecr 700>
++0    > P. 1449:2001(552) ack 1 <nop,nop,TS val 100 ecr 700>
++.1   < . 1:1(0) ack 2001 win 257 <nop,nop,TS val 800 ecr 100>
++0    %{ assert myos_unacked == 0 }%

@@ -539,6 +539,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "calendar", "src/kernel/calendar.zig" },
         .{ "cpuinfo", "src/kernel/cpuinfo.zig" },
         .{ "net_packet", "src/kernel/net/packet.zig" },
+        .{ "tcp_scripts", "tests/tcp-scripts/scripts.zig" },
         .{ "netgrant", "src/kernel/netgrant.zig" },
         .{ "rtnetlink", "src/kernel/net/rtnetlink.zig" },
         .{ "viewids", "src/kernel/viewids.zig" },

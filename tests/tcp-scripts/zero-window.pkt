@@ -1,0 +1,34 @@
+// A peer that closes its window (RFC 9293, 3.8.6.1): with nothing on the
+// wire, a byte of new data probes it when the retransmission timer runs
+// out, again and again with the timer backed off, for as long as the
+// peer answers (it is not a loss: no retransmissions counted, the
+// connection is not given up). When the window opens, the byte not taken
+// and the rest go at once. (Linux probes with an empty segment one
+// number back, which carries no data; RFC 9293 asks for an octet.)
+0     socket(..., SOCK_STREAM, IPPROTO_TCP) = 3
++0    setsockopt(3, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
++0    bind(3, ..., ...) = 0
++0    listen(3, 1) = 0
++0    < S 0:0(0) win 32792 <mss 1000,sackOK,nop,nop,nop,wscale 7>
++0    > S. 0:0(0) ack 1 <mss 1460,sackOK,nop,wscale 1>
++.1   < . 1:1(0) ack 1 win 257
++0    accept(3, ..., ...) = 4
+
++0    write(4, ..., 2000) = 2000
++0    > . 1:1001(1000) ack 1
++0    > P. 1001:2001(1000) ack 1
++.1   < . 1:1(0) ack 2001 win 0
++0    write(4, ..., 500) = 500
+
+// The timeout is 248 ms now (two measurements of 100 ms).
++.248 > . 2001:2002(1) ack 1
++0    < . 1:1(0) ack 2001 win 0
++.496 > . 2001:2002(1) ack 1
++0    < . 1:1(0) ack 2001 win 0
++.992 > . 2001:2002(1) ack 1
++0    %{ assert tcpi_retransmits == 0 }%
+
++.1   < . 1:1(0) ack 2001 win 257
++0    > P. 2001:2501(500) ack 1
++.1   < . 1:1(0) ack 2501 win 257
++0    %{ assert myos_unacked == 0 }%
