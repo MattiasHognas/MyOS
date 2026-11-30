@@ -234,7 +234,8 @@ pub fn committer() u32 {
         myfsfs.commit_ticks = ticks;
         myfsfs.much_blocks = much;
     }
-    myfsfs.commit_ticks = 20; // 200 ms
+    myfsfs.setCommitTicks(20); // 20 ticks, from now
+    timer.sleepTicks(1);
     myfsfs.mountDevice(&dev, "/mnt", false) catch return 2;
     const r = committerMounted();
     myfsfs.unmount("/mnt") catch {};

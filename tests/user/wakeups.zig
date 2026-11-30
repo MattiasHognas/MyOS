@@ -99,6 +99,12 @@ fn nowMs() u64 {
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
 }
 
+/// How long nothing more must happen for "nobody else was woken": many
+/// times what a wake-up takes (microseconds), and a few ticks of the
+/// emulated scenarios. (300 ms, five times a run and four runs a case,
+/// were six seconds of every scenario.)
+const QUIET_MS = 60;
+
 fn sleepMs(ms: u64) void {
     const ts: abi.TimeSpec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
     _ = lib.syscall(Sys.nanosleep, @intFromPtr(&ts), 0, 0);
@@ -264,7 +270,7 @@ fn exclusive(on_linux: bool) void {
     var before = counts();
     clients[0] = connectTo(port);
     expect(until(&shared.returns, 1, 10_000) >= 1, 10);
-    sleepMs(300);
+    sleepMs(QUIET_MS);
     expect(atomic(&shared.returns).load(.acquire) == 1, 11);
     const first = lastWoken(before) orelse return expect(false, 12);
 
@@ -274,7 +280,7 @@ fn exclusive(on_linux: bool) void {
     before = counts();
     clients[1] = connectTo(port);
     expect(until(&shared.accepted, 2, 10_000) == 2, 13);
-    sleepMs(300);
+    sleepMs(QUIET_MS);
     expect(atomic(&shared.returns).load(.acquire) == 2 and atomic(&shared.accepted).load(.acquire) == 2, 14);
     const second = lastWoken(before) orelse return expect(false, 15);
     expect(second != first, 16);
@@ -285,7 +291,7 @@ fn exclusive(on_linux: bool) void {
     before = counts();
     clients[2] = connectTo(port);
     expect(until(&shared.returns, 3, 10_000) == 3, 17);
-    sleepMs(300);
+    sleepMs(QUIET_MS);
     expect(atomic(&shared.returns).load(.acquire) == 3, 18);
     const third = lastWoken(before) orelse return expect(false, 19);
     expect(third != first, 20); // (`first` holds still)
@@ -303,7 +309,7 @@ fn exclusive(on_linux: bool) void {
     // The one that held all this time waits again: nothing for it.
     atomic(&shared.hold[first]).store(1, .release);
     futexWake(&shared.hold[first]);
-    sleepMs(300);
+    sleepMs(QUIET_MS);
     expect(atomic(&shared.accepted).load(.acquire) == 4, 24);
     for (pids, 0..) |pid, i| {
         if (i == third) continue;
@@ -353,7 +359,7 @@ fn waitLists() void {
         for (pids[k..], k..) |pid, i| seen[i] = slices(pid) orelse return expect(false, 42);
         expect(lib.syscall(Sys.write, @intCast(pipes[k][1]), @intFromPtr("x"), 1) == 1, 43);
         expect(reap(pids[k]) == 0, 44);
-        sleepMs(300);
+        sleepMs(QUIET_MS);
         for (pids[k + 1 ..], k + 1..) |pid, i| {
             expect(state(pid) == 'S', 45);
             expect((slices(pid) orelse 0) == seen[i], 46);
