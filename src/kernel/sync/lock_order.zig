@@ -105,9 +105,9 @@ pub const Stack = extern struct {
     /// Record that a lock of `rank` is about to be taken. On error nothing
     /// is recorded.
     pub fn push(self: *Stack, rank: Rank) PushError!void {
-        if (self.innermost()) |inner| {
-            if (@backingInt(rank) <= @backingInt(inner)) return error.OutOfOrder;
-        }
+        // (The innermost rank read here, not through `innermost`: every lock
+        // taken comes through this, on top of the deepest stacks too.)
+        if (self.len > 0 and @backingInt(rank) <= self.ranks[self.len - 1]) return error.OutOfOrder;
         if (self.len == capacity) return error.TooDeep;
         self.ranks[self.len] = @backingInt(rank);
         self.len += 1;

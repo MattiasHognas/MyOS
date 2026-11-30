@@ -2084,7 +2084,7 @@ pub fn teardown(p: *Process) void {
 /// `loadInterpreter`.
 noinline fn writeStartupData(
     name: []const u8,
-    options: SpawnOptions,
+    options: *const SpawnOptions,
     loaded: *const elf.Loaded,
     interp_base: u64,
     vdso_base: u64,
@@ -2123,14 +2123,16 @@ noinline fn writeStartupData(
 /// address space, at a random page from there if `randomize`. Also
 /// returns the path of the interpreter it names, if any (inside `image`).
 /// Not inlined, for the reason given at `loadInterpreter`.
-noinline fn loadProgram(root: u64, image: []const u8, limits: elf_image.Limits, randomize: bool, regions: *vm_regions.Regions) !struct { loaded: elf.Loaded, interp: ?[]const u8 } {
+/// What it loaded is in `loaded`.
+noinline fn loadProgram(root: u64, image: []const u8, limits: elf_image.Limits, randomize: bool, regions: *vm_regions.Regions, loaded: *elf.Loaded) !?[]const u8 {
     const img = try elf_image.parse(image, limits);
     const bias = if (img.dynamic) blk: {
         const base = PIE_BASE + (if (randomize) random.below(PIE_RANDOM_PAGES) * pmm.PAGE_SIZE else 0);
         if (base < img.lowest or !img.fitsAt(base - img.lowest, limits)) return error.BadSegment;
         break :blk base - img.lowest;
     } else 0;
-    return .{ .loaded = try elf.loadAt(root, &img, bias, regions), .interp = img.interp };
+    loaded.* = try elf.loadAt(root, &img, bias, regions);
+    return img.interp;
 }
 
 /// Load the program at `path` into the address space `root` as the
@@ -2142,7 +2144,7 @@ noinline fn loadProgram(root: u64, image: []const u8, limits: elf_image.Limits, 
 ///
 /// A function of its own, never inlined, to keep the image and its
 /// headers off the stack frame of `spawn`.
-noinline fn loadInterpreter(root: u64, path: []const u8, limits: elf_image.Limits, regions: *vm_regions.Regions, mmap_top: u64) !elf.Loaded {
+noinline fn loadInterpreter(root: u64, path: []const u8, limits: elf_image.Limits, regions: *vm_regions.Regions, mmap_top: u64, loaded: *elf.Loaded) !void {
     // Read in a small frame (the lookup goes deep, through links in the
     // image), parsed and loaded in another.
     const image = readWhole(path) catch |e| return switch (e) {
@@ -2151,7 +2153,7 @@ noinline fn loadInterpreter(root: u64, path: []const u8, limits: elf_image.Limit
         else => error.ReadFailed,
     };
     defer heap.allocator.free(image);
-    return loadInterpreterImage(root, image, limits, regions, mmap_top);
+    return loadInterpreterImage(root, image, limits, regions, mmap_top, loaded);
 }
 
 /// The interpreter the program `image` names (`PT_INTERP`), read; null if
@@ -2163,14 +2165,14 @@ noinline fn readInterpreterOf(image: []const u8, limits: Limits) !?[]u8 {
     return try readWhole(path);
 }
 
-noinline fn loadInterpreterImage(root: u64, image: []const u8, limits: elf_image.Limits, regions: *vm_regions.Regions, mmap_top: u64) !elf.Loaded {
+noinline fn loadInterpreterImage(root: u64, image: []const u8, limits: elf_image.Limits, regions: *vm_regions.Regions, mmap_top: u64, loaded: *elf.Loaded) !void {
     const img = try elf_image.parse(image, limits);
     if (img.interp != null) return error.Unsupported;
     const bias = if (img.dynamic) blk: {
         const at = regions.findFree(img.highest - img.lowest, IMAGE_MIN, mmap_top) orelse return error.OutOfMemory;
         break :blk at - img.lowest;
     } else 0;
-    return elf.loadAt(root, &img, bias, regions);
+    loaded.* = try elf.loadAt(root, &img, bias, regions);
 }
 
 /// Why `execve` did not replace the program.
@@ -2288,7 +2290,8 @@ noinline fn loadAndRun(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thre
     };
     defer if (interp_image) |i| heap.allocator.free(i);
     // (The working directory does not matter: `path` is absolute.)
-    const img = buildImage(run_path, file.image, .{ .argv = run_argv, .envp = envp, .interp_image = interp_image }, p.limits) catch |e| return switch (e) {
+    var img: Image = undefined;
+    buildImage(run_path, file.image, &.{ .argv = run_argv, .envp = envp, .interp_image = interp_image }, &p.limits, &img) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.TooLarge => error.TooLarge,
         error.ArgumentsTooLong => error.ArgumentsTooLong,
@@ -2569,13 +2572,19 @@ const Image = struct {
 /// still works: the list grows where it must.
 const IMAGE_REGIONS = 16;
 
-noinline fn buildImage(name: []const u8, image: []const u8, options: SpawnOptions, limits: Limits) !Image {
+///
+/// (What it makes goes into `out`, and what it is given comes through
+/// pointers: in a Debug build a struct returned or passed by value is a
+/// copy in the frame, and this frame is under the deepest part of loading
+/// a program.)
+noinline fn buildImage(name: []const u8, image: []const u8, options: *const SpawnOptions, limits: *const Limits, out: *Image) !void {
     const root = try vmm.createAddressSpace();
     errdefer vmm.destroyAddressSpace(root);
 
     // The regions of the new address space: the program's segments, then
     // the stack. They become the process's once it exists.
-    var regions: vm_regions.Regions = .{};
+    out.regions = .{};
+    const regions = &out.regions;
     errdefer regions.deinit(heap.allocator);
     // Room for the regions of a program and its interpreter now, while
     // the stack is shallow: the list would otherwise grow where a segment
@@ -2583,12 +2592,14 @@ noinline fn buildImage(name: []const u8, image: []const u8, options: SpawnOption
     // allocator's own depth on top (measured 2026-11-30: the deepest
     // kernel stack of the test runs ended there).
     regions.reserve(heap.allocator, IMAGE_REGIONS) catch return error.OutOfMemory;
-    const image_limits_now = imageLimits(limits);
-    const program = try loadProgram(root, image, image_limits_now, options.randomize, &regions);
-    const loaded = &program.loaded;
+    const image_limits_now = imageLimits(limits.*);
+    var program: elf.Loaded = undefined;
+    const program_interp = try loadProgram(root, image, image_limits_now, options.randomize, regions, &program);
+    const loaded = &program;
 
     var stack_pages: [STACK_PAGES]u64 = undefined; // physical; [0] is the highest page
-    const layout = try setUpStack(root, &regions, options.randomize, &stack_pages);
+    var layout: StackLayout = undefined;
+    try setUpStack(root, regions, options.randomize, &stack_pages, &layout);
     const stack_top = layout.stack_top;
     const data_top = layout.data_top;
     const mmap_top = layout.mmap_top;
@@ -2601,8 +2612,9 @@ noinline fn buildImage(name: []const u8, image: []const u8, options: SpawnOption
     var first_entry = loaded.entry;
     var interp_base: u64 = 0;
     var interp_pages: u64 = 0;
-    if (program.interp) |path| {
-        const interp = try if (options.interp_image) |read| loadInterpreterImage(root, read, interp_limits, &regions, mmap_top) else loadInterpreter(root, path, interp_limits, &regions, mmap_top);
+    if (program_interp) |path| {
+        var interp: elf.Loaded = undefined;
+        try if (options.interp_image) |read| loadInterpreterImage(root, read, interp_limits, regions, mmap_top, &interp) else loadInterpreter(root, path, interp_limits, regions, mmap_top, &interp);
         first_entry = interp.entry;
         interp_base = interp.bias;
         interp_pages = interp.pages;
@@ -2614,17 +2626,17 @@ noinline fn buildImage(name: []const u8, image: []const u8, options: SpawnOption
     // thread's kernel stack comes on top).
     const pages = loaded.pages + interp_pages + STACK_PAGES + vmm.userTablePages(root);
     if (pages + kstack.STACK_PAGES > limits.max_pages) return error.TooLarge;
-    return .{
-        .root = root,
-        .regions = regions,
-        .entry = first_entry,
-        .entry_rsp = entry_rsp,
-        .stack_top = stack_top,
-        .mmap_top = mmap_top,
-        .brk = loaded.end,
-        .pages = pages,
-    };
+    out.root = root;
+    out.entry = first_entry;
+    out.entry_rsp = entry_rsp;
+    out.stack_top = stack_top;
+    out.mmap_top = mmap_top;
+    out.brk = loaded.end;
+    out.pages = pages;
 }
+
+/// Where `setUpStack` put the stack and what is around it.
+const StackLayout = struct { stack_top: u64, data_top: u64, mmap_top: u64, vdso_base: u64 };
 
 /// `buildImage`'s stack and vDSO: where the stack goes, and how far below
 /// its top the program's startup data ends (a multiple of 16 bytes), so
@@ -2633,7 +2645,7 @@ noinline fn buildImage(name: []const u8, image: []const u8, options: SpawnOption
 /// in `stack_pages`); where mappings go, with the vDSO at the top of that.
 /// Not inlined: its temporaries stay out of `buildImage`'s frame, which is
 /// on the stack while programs are loaded.
-noinline fn setUpStack(root: u64, regions: *vm_regions.Regions, randomize: bool, stack_pages: *[STACK_PAGES]u64) !struct { stack_top: u64, data_top: u64, mmap_top: u64, vdso_base: u64 } {
+noinline fn setUpStack(root: u64, regions: *vm_regions.Regions, randomize: bool, stack_pages: *[STACK_PAGES]u64, layout: *StackLayout) !void {
     const stack_top = if (randomize) STACK_TOP_MAX - random.below(STACK_RANDOM_PAGES) * pmm.PAGE_SIZE else STACK_TOP_MAX;
     const data_top = stack_top - (if (randomize) random.below(STACK_RANDOM_OFFSET / 16) * 16 else 0);
 
@@ -2660,7 +2672,7 @@ noinline fn setUpStack(root: u64, regions: *vm_regions.Regions, randomize: bool,
         vdso_base = vvar_at + pmm.PAGE_SIZE;
         mmap_top = vvar_at - pmm.PAGE_SIZE; // a page apart from the first mapping
     }
-    return .{ .stack_top = stack_top, .data_top = data_top, .mmap_top = mmap_top, .vdso_base = vdso_base };
+    layout.* = .{ .stack_top = stack_top, .data_top = data_top, .mmap_top = mmap_top, .vdso_base = vdso_base };
 }
 
 /// Create a process named `name` that runs the ELF executable `image`.
@@ -2677,7 +2689,8 @@ noinline fn setUpStack(root: u64, regions: *vm_regions.Regions, randomize: bool,
 /// nothing is leaked and nothing is counted.
 pub fn spawn(name: []const u8, image: []const u8, options: SpawnOptions) !*Process {
     const limits = options.limits orelse if (options.parent) |parent| parent.limits else Limits.default();
-    const img = try buildImage(name, image, options, limits);
+    var img: Image = undefined;
+    try buildImage(name, image, &options, &limits, &img);
     errdefer img.destroy();
     return spawnWith(name, &img, options, limits);
 }

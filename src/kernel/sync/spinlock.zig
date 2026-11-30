@@ -102,15 +102,27 @@ pub const SpinLock = struct {
     }
 
     /// Take the lock with interrupts already off; they stay off.
-    pub fn take(self: *SpinLock) void {
+    pub inline fn take(self: *SpinLock) void {
         self.takeAs(self.rank);
     }
 
-    /// `take`, recorded in the lock order as `rank`.
+    /// `take`, recorded in the lock order as `rank`. (Every allocation
+    /// takes a lock, so this is on top of the deepest paths: what is not
+    /// the usual case, a lock to wait for and the reports, is in functions
+    /// of its own, whose frames are not.)
     fn takeAs(self: *SpinLock, rank: Rank) void {
-        assert.check(.spinlock, cpu.readFlags() & (1 << 9) == 0, "taking a {t} lock with interrupts on", .{rank});
+        if (assert.enabled and cpu.readFlags() & (1 << 9) != 0) interruptsOn(rank);
         noteTakenAs(rank);
         if (self.raw.tryLock()) return;
+        self.waitFor(rank);
+    }
+
+    noinline fn interruptsOn(rank: Rank) noreturn {
+        panicFmt("spinlock: assertion failed: taking a {t} lock with interrupts on", .{rank});
+    }
+
+    /// `takeAs` for a lock that is held: spin until it is had.
+    noinline fn waitFor(self: *SpinLock, rank: Rank) void {
         // It has to wait: counted, with how long (`stats.zig`).
         const waited_from = stats.rdtsc();
         defer stats.contended(rank, stats.rdtsc() - waited_from);
@@ -163,10 +175,14 @@ pub const SpinLock = struct {
     fn noteTakenAs(rank: Rank) void {
         if (!assert.enabled or !checking) return;
         const c = percpu.currentIfReady() orelse return;
-        c.locks.push(rank) catch |e| switch (e) {
-            error.OutOfOrder => panicFmt("spinlock: taking a {t} lock while holding a {t} lock (docs/locking.md, lock order)", .{ rank, c.locks.innermost().? }),
+        c.locks.push(rank) catch |e| outOfOrder(rank, &c.locks, e);
+    }
+
+    noinline fn outOfOrder(rank: Rank, locks: *const lock_order.Stack, e: lock_order.Stack.PushError) noreturn {
+        switch (e) {
+            error.OutOfOrder => panicFmt("spinlock: taking a {t} lock while holding a {t} lock (docs/locking.md, lock order)", .{ rank, locks.innermost().? }),
             error.TooDeep => panicFmt("spinlock: more than {d} locks held", .{lock_order.Stack.capacity}),
-        };
+        }
     }
 
     fn noteDroppedAs(rank: Rank) void {

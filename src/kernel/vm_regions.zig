@@ -111,15 +111,15 @@ pub const Region = struct {
 
     /// The file offset of the page at `addr`, which is in this region.
     /// Whether the region has a file offset: a file's or an object's.
-    pub fn hasOffset(r: Region) bool {
+    pub fn hasOffset(r: *const Region) bool {
         return r.kind == .file or r.kind == .shared;
     }
 
-    pub fn fileOffset(r: Region, addr: u64) u64 {
+    pub fn fileOffset(r: *const Region, addr: u64) u64 {
         return r.backing.offset + (addr - r.start);
     }
 
-    pub fn pages(r: Region) u64 {
+    pub fn pages(r: *const Region) u64 {
         return (r.end - r.start) / PAGE_SIZE;
     }
 
@@ -199,6 +199,14 @@ pub const Regions = struct {
         const i = self.lowerBound(addr);
         if (i == self.list.items.len) return null;
         const r = self.list.items[i];
+        return if (r.start <= addr) r else null;
+    }
+
+    /// `find`, as a pointer into the list: good until the list changes.
+    pub fn findPtr(self: *const Regions, addr: u64) ?*const Region {
+        const i = self.lowerBound(addr);
+        if (i == self.list.items.len) return null;
+        const r = &self.list.items[i];
         return if (r.start <= addr) r else null;
     }
 

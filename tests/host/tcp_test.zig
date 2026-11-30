@@ -31,7 +31,7 @@ test "a segment with every option is read back as written; damage is refused" {
         .ts = .{ .val = 123456, .ecr = 654321 },
         .payload = "hello",
     };
-    const len = tcp.write(&buf, s, A.addr, B.addr);
+    const len = tcp.write(&buf, &s, A.addr, B.addr);
     try expectEqual(@as(usize, 20 + 20 + 5), len);
     const r = tcp.parse(buf[0..len], A.addr, B.addr).?;
     try expectEqual(s.seq, r.seq);
@@ -746,7 +746,7 @@ test "random and mutated segments at an open connection: refused or handled, its
                     };
                     if (random.uintLessThan(u8, 3) == 0) randomSack(random, &s, b.snd_una);
                     // Through the wire's form, as it would come.
-                    const len = tcp.write(&out, s, A.addr, B.addr);
+                    const len = tcp.write(&out, &s, A.addr, B.addr);
                     b.receive(n.now, tcp.parse(out[0..len], A.addr, B.addr).?);
                 },
                 // Bytes that are no segment at all, with a right checksum.
@@ -772,7 +772,7 @@ test "random and mutated segments at an open connection: refused or handled, its
                         .payload = raw[0..random.intRangeAtMost(usize, 1, 1400)],
                     };
                     if (random.boolean()) randomSack(random, &s, b.snd_una);
-                    const len = tcp.write(&out, s, A.addr, B.addr);
+                    const len = tcp.write(&out, &s, A.addr, B.addr);
                     b.receive(n.now, tcp.parse(out[0..len], A.addr, B.addr).?);
                 },
                 else => n.now += random.uintLessThan(u64, 3000),
@@ -1050,14 +1050,14 @@ test "the SACK option and SACK-permitted are read back as written; malformed SAC
     var s: tcp.Segment = .{ .src_port = 1, .dst_port = 2, .seq = 10, .ack = 20, .flags = .{ .ack = true }, .window = 100, .sack_count = 4 };
     for (&s.sack, 0..) |*b, i| b.* = .{ .left = 0xFFFF_FF00 +% @as(u32, @intCast(i)) * 1000, .right = 0xFFFF_FF00 +% @as(u32, @intCast(i)) * 1000 +% 500 };
     // Without timestamps all four fit.
-    var len = tcp.write(&buf, s, A.addr, B.addr);
+    var len = tcp.write(&buf, &s, A.addr, B.addr);
     try expectEqual(@as(usize, 20 + 36), len);
     var r = tcp.parse(buf[0..len], A.addr, B.addr).?;
     try expectEqual(@as(u8, 4), r.sack_count);
     for (s.sack, r.sack) |x, y| try expect(x.left == y.left and x.right == y.right);
     // With them, three: the header has room for no more.
     s.ts = .{ .val = 1, .ecr = 2 };
-    len = tcp.write(&buf, s, A.addr, B.addr);
+    len = tcp.write(&buf, &s, A.addr, B.addr);
     try expectEqual(@as(usize, 20 + 12 + 28), len);
     r = tcp.parse(buf[0..len], A.addr, B.addr).?;
     try expectEqual(@as(u8, 3), r.sack_count);
@@ -1065,7 +1065,7 @@ test "the SACK option and SACK-permitted are read back as written; malformed SAC
     try expectEqual(@as(u32, 1), r.ts.?.val);
     // A SYN with everything: the longest SYN header.
     const syn: tcp.Segment = .{ .src_port = 1, .dst_port = 2, .seq = 10, .flags = .{ .syn = true }, .window = 100, .mss = 1460, .wscale = 7, .ts = .{ .val = 1, .ecr = 0 }, .sack_permitted = true };
-    len = tcp.write(&buf, syn, A.addr, B.addr);
+    len = tcp.write(&buf, &syn, A.addr, B.addr);
     try expectEqual(@as(usize, 20 + 24), len);
     r = tcp.parse(buf[0..len], A.addr, B.addr).?;
     try expect(r.sack_permitted and r.mss.? == 1460 and r.wscale.? == 7 and r.ts.?.val == 1 and r.sack_count == 0);
@@ -1074,7 +1074,7 @@ test "the SACK option and SACK-permitted are read back as written; malformed SAC
     // (length) after two of padding.
     s = .{ .src_port = 1, .dst_port = 2, .seq = 10, .ack = 20, .flags = .{ .ack = true }, .window = 100, .sack_count = 1 };
     s.sack[0] = .{ .left = 500, .right = 100 }; // reversed: read as it is, judged by the connection
-    len = tcp.write(&buf, s, A.addr, B.addr);
+    len = tcp.write(&buf, &s, A.addr, B.addr);
     try expectEqual(@as(usize, 32), len);
     try expectEqual(@as(u8, 5), buf[22]);
     r = tcp.parse(buf[0..len], A.addr, B.addr).?;
@@ -1085,7 +1085,7 @@ test "the SACK option and SACK-permitted are read back as written; malformed SAC
     s.sack_count = 2;
     s.sack[0] = .{ .left = 0x0101_0101, .right = 0x0101_0101 };
     s.sack[1] = s.sack[0];
-    len = tcp.write(&buf, s, A.addr, B.addr);
+    len = tcp.write(&buf, &s, A.addr, B.addr);
     try expectEqual(@as(usize, 40), len);
     try expectEqual(@as(u8, 2), tcp.parse(buf[0..len], A.addr, B.addr).?.sack_count);
     for ([_]u8{ 2, 3, 9, 11, 17, 19, 26 }) |bad_len| {

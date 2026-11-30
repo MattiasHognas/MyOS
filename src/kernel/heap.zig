@@ -190,17 +190,13 @@ fn checkPoison(addr: usize, size: usize) void {
 /// poison byte: the range is filled here, and so are the headers that
 /// disappear when chunks merge.
 fn insertFree(addr: usize, size: usize) void {
-    assert.check(.heap, addr % MIN == 0 and size % MIN == 0 and size >= MIN, "bad free range 0x{x}+{d}", .{ addr, size });
-    assert.check(.heap, addr >= HEAP_START and addr + size <= heap_end, "free range 0x{x}+{d} outside the heap", .{ addr, size });
     var prev: ?*Chunk = null;
     var cur = free_list;
     while (cur) |c| : (cur = c.next) {
         if (@intFromPtr(c) > addr) break;
         prev = c;
     }
-
-    if (cur) |c| assert.check(.heap, addr + size <= @intFromPtr(c), "free range 0x{x}+{d} overlaps a free chunk (double free?)", .{ addr, size });
-    if (prev) |p| assert.check(.heap, @intFromPtr(p) + p.size <= addr, "free range 0x{x}+{d} overlaps a free chunk (double free?)", .{ addr, size });
+    if (assert.enabled) checkFreeRange(addr, size, prev, cur);
 
     if (poison) poisonRange(addr, size);
     const new: *Chunk = @ptrFromInt(addr);
@@ -220,6 +216,17 @@ fn insertFree(addr: usize, size: usize) void {
             if (poison) poisonRange(addr, @sizeOf(Chunk));
         } else p.next = new;
     } else free_list = new;
+}
+
+/// `insertFree`'s checks of the range `[addr, addr + size)` that goes
+/// between the free chunks `prev` and `cur`. (A function of its own: every
+/// allocation of a large block comes through `insertFree`, on top of deep
+/// paths, and the messages' arguments would be in its frame.)
+noinline fn checkFreeRange(addr: usize, size: usize, prev: ?*Chunk, cur: ?*Chunk) void {
+    assert.check(.heap, addr % MIN == 0 and size % MIN == 0 and size >= MIN, "bad free range 0x{x}+{d}", .{ addr, size });
+    assert.check(.heap, addr >= HEAP_START and addr + size <= heap_end, "free range 0x{x}+{d} outside the heap", .{ addr, size });
+    if (cur) |c| assert.check(.heap, addr + size <= @intFromPtr(c), "free range 0x{x}+{d} overlaps a free chunk (double free?)", .{ addr, size });
+    if (prev) |p| assert.check(.heap, @intFromPtr(p) + p.size <= addr, "free range 0x{x}+{d} overlaps a free chunk (double free?)", .{ addr, size });
 }
 
 /// Map at least `min_bytes` more (minimum 64 KiB) at the end of the heap and
@@ -306,15 +313,7 @@ fn allocLarge(n: usize) ?usize {
 fn allocSmall(class: usize) ?usize {
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
-    const c = ownCache() orelse {
-        // This early in boot: no CPU numbers yet, so no cache.
-        lock.take();
-        defer lock.drop();
-        var one: [1]usize = undefined;
-        if (refill(class, &one, 1) == 0) return null;
-        checkPoison(one[0], CLASS_SIZES[class]);
-        return one[0];
-    };
+    const c = ownCache() orelse return allocSmallEarly(class);
     for (0..2) |attempt| {
         c.lock.take();
         if (c.len[class] == 0) {
@@ -333,6 +332,16 @@ fn allocSmall(class: usize) ?usize {
         if (attempt == 0) reclaim(); // out of memory: what the CPUs keep, back first
     }
     return null;
+}
+
+/// `allocSmall` this early in boot: no CPU numbers yet, so no cache.
+noinline fn allocSmallEarly(class: usize) ?usize {
+    lock.take();
+    defer lock.drop();
+    var one: [1]usize = undefined;
+    if (refill(class, &one, 1) == 0) return null;
+    checkPoison(one[0], CLASS_SIZES[class]);
+    return one[0];
 }
 
 /// Put up to `want` free blocks of `class` in `out`, from slabs with free
@@ -458,20 +467,27 @@ fn freeSmall(a: usize, class: usize) void {
     };
     c.lock.take();
     defer c.lock.drop();
-    const mag = c.blocks[class][0..c.len[class]];
-    if (assert.enabled) {
-        for (mag) |other| assert.check(.heap, other != a, "heap: double free of 0x{x} (a {d}-byte block)", .{ a, CLASS_SIZES[class] });
-    }
-    if (c.len[class] == MAG_SIZE) {
-        // Full: the oldest half goes back to the slabs.
-        lock.take();
-        release(c.blocks[class][0..MAG_BATCH]);
-        lock.drop();
-        std.mem.copyForwards(usize, c.blocks[class][0 .. MAG_SIZE - MAG_BATCH], c.blocks[class][MAG_BATCH..]);
-        c.len[class] -= MAG_BATCH;
-    }
+    if (assert.enabled) checkNotFree(c.blocks[class][0..c.len[class]], a, class);
+    if (c.len[class] == MAG_SIZE) halveMagazine(c, class);
     c.blocks[class][c.len[class]] = a;
     c.len[class] += 1;
+}
+
+/// `freeSmall`'s check that `a` is not in the magazine `mag` already.
+/// (Its own function, as `halveMagazine`: `freeSmall` is on top of deep
+/// paths, and these would be in its frame.)
+noinline fn checkNotFree(mag: []const usize, a: usize, class: usize) void {
+    for (mag) |other| assert.check(.heap, other != a, "heap: double free of 0x{x} (a {d}-byte block)", .{ a, CLASS_SIZES[class] });
+}
+
+/// A full magazine of `c` for `class`: the oldest half goes back to the
+/// slabs.
+noinline fn halveMagazine(c: anytype, class: usize) void {
+    lock.take();
+    release(c.blocks[class][0..MAG_BATCH]);
+    lock.drop();
+    std.mem.copyForwards(usize, c.blocks[class][0 .. MAG_SIZE - MAG_BATCH], c.blocks[class][MAG_BATCH..]);
+    c.len[class] -= MAG_BATCH;
 }
 
 /// `Allocator.resize` implementation: in place when the block stays in its

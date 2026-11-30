@@ -215,23 +215,9 @@ pub fn map(root: u64, virt: u64, phys: u64, flags: u64, huge: bool) MapError!voi
     var created: [3]*u64 = undefined;
     var created_len: usize = 0;
     const kernel_half = virt >= KERNEL_BASE and kernel_root != 0 and root == kernel_root;
-    errdefer {
-        // Out of the tree first, innermost first; then a flush, since a
-        // CPU may have walked into them meanwhile; then freed (see `unmap`).
-        var gone: [3]u64 = undefined;
-        const n = created_len;
-        while (created_len > 0) {
-            created_len -= 1;
-            const entry = created[created_len];
-            gone[created_len] = entry.* & ADDR_MASK;
-            entry.* = 0;
-            if (kernel_half and counting_tables) _ = kernel_table_pages.fetchSub(1, .monotonic);
-        }
-        if (n > 0) {
-            flushEverywhere(root, virt, 1);
-            for (gone[0..n]) |t| pmm.free(t);
-        }
-    }
+    // (A function of its own: an `errdefer` is made again at every return
+    // with an error, each copy with its temporaries in this frame.)
+    errdefer undoTables(root, virt, created[0..created_len], kernel_half);
 
     var t = table(root);
     var level: u6 = 3; // 3 = PML4, 2 = PDPT, 1 = PD, 0 = PT
@@ -250,6 +236,25 @@ pub fn map(root: u64, virt: u64, phys: u64, flags: u64, huge: bool) MapError!voi
     if (leaf.* & PRESENT != 0) return error.AlreadyMapped;
     const global: u64 = if (virt >= KERNEL_BASE) GLOBAL else 0;
     leaf.* = (phys & ADDR_MASK) | (flags & ~GLOBAL) | global | PRESENT | (if (huge) HUGE else 0);
+}
+
+/// `map` failed: take the tables it added for `virt` (the entries in
+/// `created`, outermost first) out of the tree again, innermost first;
+/// then a flush, since a CPU may have walked into them meanwhile; then
+/// free them (see `unmap`).
+noinline fn undoTables(root: u64, virt: u64, created: []const *u64, kernel_half: bool) void {
+    if (created.len == 0) return;
+    var gone: [3]u64 = undefined;
+    var n = created.len;
+    while (n > 0) {
+        n -= 1;
+        const entry = created[n];
+        gone[n] = entry.* & ADDR_MASK;
+        entry.* = 0;
+        if (kernel_half and counting_tables) _ = kernel_table_pages.fetchSub(1, .monotonic);
+    }
+    flushEverywhere(root, virt, 1);
+    for (gone[0..created.len]) |t| pmm.free(t);
 }
 
 /// Clear the 4 KiB mapping of `virt` in the address space `root` and
@@ -526,6 +531,9 @@ pub fn flushAllUser(root: u64) void {
     flushEverywhere(root, 0, USER_END / pmm.PAGE_SIZE);
 }
 
+/// (The copy of a page and of a 2 MiB page are functions of their own:
+/// this one is on the stack once for each level, and would hold their
+/// temporaries each time.)
 fn copyLevel(t: *[512]u64, to: u64, level: u6, base: u64, taken: *usize, skip: ?Skip) MapError!void {
     const n: usize = if (level == 3) 256 else 512; // the user half only
     for (t[0..n], 0..) |e, i| {
@@ -539,72 +547,82 @@ fn copyLevel(t: *[512]u64, to: u64, level: u6, base: u64, taken: *usize, skip: ?
             .none => below = null,
             .part => {},
         };
-        if (level == 0 and e & FILE_MAP != 0) {
-            // A file's page in the page cache: not copied. The child's
-            // mapping faults it in itself, as one of the object's mappers
-            // (`FILE_MAP`).
-            continue;
-        } else if (level == 0 and e & SHARED != 0) {
-            // A page all address spaces share: the same page, not a copy.
-            var tables: usize = 0;
-            try mapCounting(to, virt, e & ADDR_MASK, e & ~ADDR_MASK & ~PRESENT, &tables);
-            taken.* += tables;
-        } else if (level == 0 and e & SHARED_MAP != 0) {
-            // A page of a shared mapping: the child's mapping is the same
-            // page, one more owner of it (copied only if it has as many
-            // as can be counted, which no program reaches).
-            if (!pmm.share(e & ADDR_MASK)) return error.OutOfMemory;
-            var tables: usize = 0;
-            mapCounting(to, virt, e & ADDR_MASK, e & ~ADDR_MASK & ~PRESENT, &tables) catch |err| {
-                pmm.release(e & ADDR_MASK);
-                return err;
-            };
-            taken.* += 1 + tables;
-        } else if (level == 0) {
-            // Shared, read-only in both and marked copy-on-write: copied
-            // only when one of them writes to it. A page with as many
-            // owners as can be counted is copied now.
-            if (pmm.share(e & ADDR_MASK)) {
-                const ro = if (e & (WRITABLE | COW) != 0) (e & ~WRITABLE) | COW else e;
-                var tables: usize = 0;
-                mapCounting(to, virt, e & ADDR_MASK, ro & ~ADDR_MASK & ~PRESENT, &tables) catch |err| {
-                    pmm.release(e & ADDR_MASK);
-                    return err;
-                };
-                t[i] = ro; // the caller flushes the old, writable entries
-                taken.* += 1 + tables;
-                continue;
-            }
-            const page = pmm.alloc() orelse return error.OutOfMemory;
-            @memcpy(pmm.physToVirt(page)[0..pmm.PAGE_SIZE], pmm.physToVirt(e & ADDR_MASK)[0..pmm.PAGE_SIZE]);
-            ipi.poll(); // a copy of many pages with interrupts off: others' flushes do not wait for it
-            var tables: usize = 0;
-            // (A copy-on-write page copied is the child's own: writable.)
-            const own = if (e & COW != 0) (e & ~COW) | WRITABLE else e;
-            mapCounting(to, virt, page, own & ~ADDR_MASK & ~PRESENT, &tables) catch |err| {
-                pmm.free(page);
-                return err;
-            };
-            taken.* += 1 + tables;
+        if (level == 0) {
+            try copyPage(&t[i], to, virt, taken);
         } else if (e & HUGE == 0) {
             try copyLevel(table(e & ADDR_MASK), to, level - 1, virt, taken, below);
         } else if (level == 1) {
-            // A 2 MiB page, copied as 512 small ones: the copy need not find
-            // 2 MiB in one piece, and is the same memory to the program.
-            const flags = e & ~ADDR_MASK & ~PRESENT & ~HUGE;
-            for (0..512) |k| {
-                if (below) |s| if (s.in(s.ctx, virt + k * pmm.PAGE_SIZE, virt + (k + 1) * pmm.PAGE_SIZE) == .all) continue;
-                const page = pmm.alloc() orelse return error.OutOfMemory;
-                @memcpy(pmm.physToVirt(page)[0..pmm.PAGE_SIZE], pmm.physToVirt((e & ADDR_MASK) + k * pmm.PAGE_SIZE)[0..pmm.PAGE_SIZE]);
-                ipi.poll();
-                var tables: usize = 0;
-                mapCounting(to, virt + k * pmm.PAGE_SIZE, page, flags, &tables) catch |err| {
-                    pmm.free(page);
-                    return err;
-                };
-                taken.* += 1 + tables;
-            }
+            try copyHugePage(e, to, virt, taken, below);
         }
+    }
+}
+
+/// `copyLevel` for the entry of a page, at `entry`, which maps `virt`.
+fn copyPage(entry: *u64, to: u64, virt: u64, taken: *usize) MapError!void {
+    const e = entry.*;
+    // A file's page in the page cache: not copied. The child's mapping
+    // faults it in itself, as one of the object's mappers (`FILE_MAP`).
+    if (e & FILE_MAP != 0) return;
+    var tables: usize = 0;
+    if (e & SHARED != 0) {
+        // A page all address spaces share: the same page, not a copy.
+        try mapCounting(to, virt, e & ADDR_MASK, e & ~ADDR_MASK & ~PRESENT, &tables);
+        taken.* += tables;
+        return;
+    }
+    if (e & SHARED_MAP != 0) {
+        // A page of a shared mapping: the child's mapping is the same
+        // page, one more owner of it (copied only if it has as many as
+        // can be counted, which no program reaches).
+        if (!pmm.share(e & ADDR_MASK)) return error.OutOfMemory;
+        mapCounting(to, virt, e & ADDR_MASK, e & ~ADDR_MASK & ~PRESENT, &tables) catch |err| {
+            pmm.release(e & ADDR_MASK);
+            return err;
+        };
+        taken.* += 1 + tables;
+        return;
+    }
+    // Shared, read-only in both and marked copy-on-write: copied only
+    // when one of them writes to it. A page with as many owners as can be
+    // counted is copied now.
+    if (pmm.share(e & ADDR_MASK)) {
+        const ro = if (e & (WRITABLE | COW) != 0) (e & ~WRITABLE) | COW else e;
+        mapCounting(to, virt, e & ADDR_MASK, ro & ~ADDR_MASK & ~PRESENT, &tables) catch |err| {
+            pmm.release(e & ADDR_MASK);
+            return err;
+        };
+        entry.* = ro; // the caller flushes the old, writable entries
+        taken.* += 1 + tables;
+        return;
+    }
+    const page = pmm.alloc() orelse return error.OutOfMemory;
+    @memcpy(pmm.physToVirt(page)[0..pmm.PAGE_SIZE], pmm.physToVirt(e & ADDR_MASK)[0..pmm.PAGE_SIZE]);
+    ipi.poll(); // a copy of many pages with interrupts off: others' flushes do not wait for it
+    // (A copy-on-write page copied is the child's own: writable.)
+    const own = if (e & COW != 0) (e & ~COW) | WRITABLE else e;
+    mapCounting(to, virt, page, own & ~ADDR_MASK & ~PRESENT, &tables) catch |err| {
+        pmm.free(page);
+        return err;
+    };
+    taken.* += 1 + tables;
+}
+
+/// `copyLevel` for the entry `e` of a 2 MiB page, which maps `virt`: copied
+/// as 512 small ones, so that the copy need not find 2 MiB in one piece;
+/// it is the same memory to the program.
+noinline fn copyHugePage(e: u64, to: u64, virt: u64, taken: *usize, below: ?Skip) MapError!void {
+    const flags = e & ~ADDR_MASK & ~PRESENT & ~HUGE;
+    for (0..512) |k| {
+        if (below) |s| if (s.in(s.ctx, virt + k * pmm.PAGE_SIZE, virt + (k + 1) * pmm.PAGE_SIZE) == .all) continue;
+        const page = pmm.alloc() orelse return error.OutOfMemory;
+        @memcpy(pmm.physToVirt(page)[0..pmm.PAGE_SIZE], pmm.physToVirt((e & ADDR_MASK) + k * pmm.PAGE_SIZE)[0..pmm.PAGE_SIZE]);
+        ipi.poll();
+        var tables: usize = 0;
+        mapCounting(to, virt + k * pmm.PAGE_SIZE, page, flags, &tables) catch |err| {
+            pmm.free(page);
+            return err;
+        };
+        taken.* += 1 + tables;
     }
 }
 

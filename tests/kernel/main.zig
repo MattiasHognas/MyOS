@@ -3808,6 +3808,15 @@ fn scenarioPersistRead() noreturn {
 /// scenario the host passed through fw_cfg (`opt/myos/scenario`, default
 /// "tests"). Never returns; every scenario ends by exiting QEMU.
 pub fn run() noreturn {
+    // (What the host asked for is looked at in a frame of its own, which
+    // is not under the cases.)
+    pickScenario();
+    runCases();
+}
+
+/// Run the scenario the host asked for, if it is not the test suite
+/// (none of those returns); for the suite, what kind of run it is.
+noinline fn pickScenario() void {
     var buf: [32]u8 = undefined;
     const scenario = fw_cfg.readFile("opt/myos/scenario", &buf) orelse "tests";
     log.info("test scenario: {s}", .{scenario});
@@ -3837,7 +3846,6 @@ pub fn run() noreturn {
     const smp_run = std.mem.eql(u8, scenario, "tests_smp");
     expect_cpus = if (smp_run) 4 else 1; // as `scripts/test-qemu.sh` starts QEMU
     if (!std.mem.eql(u8, scenario, "tests") and !expect_fxsave and !smp_run) panicFmt("unknown test scenario '{s}'", .{scenario});
-    runCases();
 }
 
 /// Run one test case and return whether it passed. Unless the case must
@@ -3862,6 +3870,7 @@ noinline fn runCase(func: *const fn () TestError!void, alone: bool) bool {
 /// frame is large enough.
 noinline fn reportStackPeaks() usize {
     var too_deep: usize = 0;
+    root.kernel.stack_probe.report(24); // `-Dstack-probe` only
     // The deepest any kernel stack got in this run (every thread that exited,
     // and this one). Past the warning level the run fails: the stack is too
     // tight, even though nothing overflowed.
@@ -3931,6 +3940,7 @@ fn caseFilter(buf: []u8) CaseFilter {
 /// Run every test case, log the results and exit QEMU with 0 if all passed, 1 otherwise.
 fn runCases() noreturn {
     serial.puts("MYOS_TEST_BEGIN\n");
+    root.kernel.stack_probe.arm(); // `-Dstack-probe` only
 
     var passed: usize = 0;
     var failed: usize = 0;
@@ -4234,32 +4244,45 @@ fn runCases() noreturn {
         // report says where every CPU was. No case takes a minute.
         const began = root.kernel.clock.nanos();
         root.test_deadline.store(began + WATCHDOG_NS, .monotonic);
+        root.kernel.stack_probe.newPath(case.name); // `-Dstack-probe` only
         const ok = runCase(case.func, case.alone);
         root.test_deadline.store(0, .monotonic);
         if (ok) passed += 1 else failed += 1;
-        serial.puts(if (ok) "[PASS] " else "[FAIL] ");
-        serial.puts(case.name);
-        serial.puts("\n");
-        // The slow ones say so: what makes a run long (a line of its own,
-        // after the result, which the host's patterns match whole).
-        const took_ms = (root.kernel.clock.nanos() - began) / std.time.ns_per_ms;
-        if (took_ms >= 2000) {
-            var line_buf: [48]u8 = undefined;
-            serial.puts(std.fmt.bufPrint(&line_buf, "  took {d} ms\n", .{took_ms}) catch "");
-        }
-        // The cases that took a kernel stack deeper than any before them,
-        // once it is deep at all: which one the run's peak is.
-        const stack_now = helpers.stackPeak();
-        if (stack_now > deepest_stack) {
-            deepest_stack = stack_now;
-            if (stack_now >= helpers.STACK_WARN_BYTES / 4 * 3) {
-                var line_buf: [64]u8 = undefined;
-                serial.puts(std.fmt.bufPrint(&line_buf, "  kernel stack: {d} bytes deep now\n", .{stack_now}) catch "");
-            }
-        }
+        afterCase(case.name, ok, began, &deepest_stack);
     };
+    finish(passed, failed, ran);
+}
 
-    failed += reportStackPeaks();
+/// What the run says after a case: its result, and how long it took and
+/// how deep a stack got if that is worth saying. (Not in `runCases`,
+/// whose frame is under every case.)
+noinline fn afterCase(name: []const u8, ok: bool, began: u64, deepest_stack: *usize) void {
+    serial.puts(if (ok) "[PASS] " else "[FAIL] ");
+    serial.puts(name);
+    serial.puts("\n");
+    // The slow ones say so: what makes a run long (a line of its own,
+    // after the result, which the host's patterns match whole).
+    const took_ms = (root.kernel.clock.nanos() - began) / std.time.ns_per_ms;
+    if (took_ms >= 2000) {
+        var line_buf: [48]u8 = undefined;
+        serial.puts(std.fmt.bufPrint(&line_buf, "  took {d} ms\n", .{took_ms}) catch "");
+    }
+    // The cases that took a kernel stack deeper than any before them,
+    // once it is deep at all: which one the run's peak is.
+    const stack_now = helpers.stackPeak();
+    if (stack_now > deepest_stack.*) {
+        deepest_stack.* = stack_now;
+        if (stack_now >= helpers.STACK_WARN_BYTES / 4 * 3) {
+            var line_buf: [64]u8 = undefined;
+            serial.puts(std.fmt.bufPrint(&line_buf, "  kernel stack: {d} bytes deep now\n", .{stack_now}) catch "");
+        }
+    }
+}
+
+/// The end of a run: the stacks' report, the summary, QEMU ended with
+/// the result.
+noinline fn finish(passed: usize, failed_cases: usize, ran: usize) noreturn {
+    const failed = failed_cases + reportStackPeaks();
 
     var summary: [128]u8 = undefined;
 

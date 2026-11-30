@@ -40,6 +40,7 @@ const kepoll = @import("epoll.zig");
 const open_file = @import("open_file.zig");
 const procfs = @import("procfs.zig");
 const kstats = @import("stats.zig");
+const stack_probe = @import("stack_probe.zig");
 const kflock = @import("flock.zig");
 const OpenFile = open_file.OpenFile;
 const pmm = @import("pmm.zig");
@@ -113,11 +114,11 @@ const Path = struct {
     /// Symbolic links are followed in every part of the path, the last
     /// too: `fromNoFollow` leaves the last one alone (unless the path ends
     /// in a slash, which asks for what it points to).
-    fn from(dirfd: u64, ptr: u64) Result {
+    inline fn from(dirfd: u64, ptr: u64) Result {
         return fromFollowing(dirfd, ptr, true);
     }
 
-    fn fromNoFollow(dirfd: u64, ptr: u64) Result {
+    inline fn fromNoFollow(dirfd: u64, ptr: u64) Result {
         return fromFollowing(dirfd, ptr, false);
     }
 
@@ -951,6 +952,12 @@ fn sysWrite(fd: u64, ptr: u64, count: u64) u64 {
             .signalfd => return err(.INVAL),
         }
     }
+    return consoleWrite(ptr, count);
+}
+
+/// `write` to the console. (Its buffer is not in `sysWrite`'s frame,
+/// which is under every other kind of write, a file's on a disk too.)
+fn consoleWrite(ptr: u64, count: u64) u64 {
     const len = @min(count, abi.MAX_RW_COUNT);
     if (!user_range.valid(ptr, len)) return err(.FAULT);
     var chunk: [CHUNK]u8 = undefined;
@@ -1258,8 +1265,11 @@ fn sysOpenAt(dirfd: u64, ptr: u64, flags: u64, mode: u64) u64 {
 }
 
 /// The rest of `open` once the path is resolved. Not inlined: its
-/// temporaries (an `OpenFile` being made, the kinds of file) stay out of
-/// the frame that is on the stack while the path is looked up.
+/// temporaries stay out of the frame that is on the stack while the path
+/// is looked up. Each kind of thing is opened by a function of its own,
+/// into `opened`: what each needs is in its own frame, not in this one,
+/// which is on the stack under all of them (they go deep: a file on a
+/// disk, a text of `/proc` formatted).
 noinline fn openNamed(given: *const Path, flags: u64, mode: u64) u64 {
     const path = given.text;
     const p = thread.current().process orelse return err(.BADF);
@@ -1269,103 +1279,130 @@ noinline fn openNamed(given: *const Path, flags: u64, mode: u64) u64 {
     const access = flags & abi.O.ACCMODE;
     if (access == abi.O.ACCMODE) return err(.INVAL);
     if (what != .none and flags & (abi.O.CREAT | abi.O.EXCL) == abi.O.CREAT | abi.O.EXCL) return err(.EXIST);
-    switch (what) {
-        .symlink => return err(.LOOP),
-        .none => {
-            if (flags & abi.O.CREAT == 0) return missing(path);
-            if (directory_wanted) return err(.ISDIR); // Linux's answer to creating "name/"
-            opened.node = vfs.create(path) catch |e| switch (e) {
-                // Another thread made it between the look and now.
-                error.Exists => if (flags & abi.O.EXCL != 0) return err(.EXIST) else vfs.lookup(path) orelse return err(.NOENT),
-                else => return vfsError(e),
-            };
-            opened.readable = access != abi.O.WRONLY;
-            opened.writable = access != abi.O.RDONLY;
-            opened.append = flags & abi.O.APPEND != 0;
-            vfs.setNodeMode(&opened.node, createMode(p, mode)) catch {};
-            ownCreated(path);
-            kinotify.notify(path, kinotify.IN.CREATE, 0, false);
-        },
-        .directory => {
-            if (access != abi.O.RDONLY) return err(.ISDIR);
-            opened.kind = .directory;
-            opened.path = heap.allocator.dupe(u8, path) catch return err(.NOMEM);
-        },
-        .device => |kind| {
-            if (directory_wanted) return err(.NOTDIR);
+    const failed: ?u64 = switch (what) {
+        .symlink => err(.LOOP),
+        .none => openCreated(p, path, flags, mode, directory_wanted, &opened),
+        .directory => openDirectory(path, access, &opened),
+        .device => |kind| if (directory_wanted) err(.NOTDIR) else blk: {
             opened.kind = kind; // may be opened for writing: what is written is thrown away
+            break :blk null;
         },
         // A socket's name is not opened: it is connected to (Linux's error).
-        .socket => return err(.NXIO),
-        .fifo => |id| {
-            if (directory_wanted) return err(.NOTDIR);
-            if (access == abi.O.RDWR) {
-                // Both ends at once, without waiting (as on Linux).
-                opened.pipe = kfifo.openBoth(id) catch |e| return switch (e) {
-                    error.NoReader => unreachable, // it is its own reader
-                    error.Interrupted => err(.INTR),
-                    error.OutOfMemory => err(.NOMEM),
-                };
-                opened.kind = .pipe_both;
-                opened.readable = true;
-                opened.writable = true;
-            } else {
-                // One end of its pipe, after the other end has come (`fifo.zig`).
-                const end: kpipe.End = if (access == abi.O.RDONLY) .read else .write;
-                opened.pipe = kfifo.open(id, end, flags & abi.O.NONBLOCK != 0) catch |e| return switch (e) {
-                    error.NoReader => err(.NXIO),
-                    error.Interrupted => err(.INTR),
-                    error.OutOfMemory => err(.NOMEM),
-                };
-                opened.kind = if (end == .read) .pipe_read else .pipe_write;
-                opened.readable = end == .read;
-                opened.writable = end == .write;
-            }
-        },
-        .file, .exe_link, .generated => {
-            if (directory_wanted) return err(.NOTDIR);
-            if (what == .generated) {
-                const g = what.generated;
-                // A thread's name can be written (`pthread_setname_np` does
-                // it so): the caller's own threads only.
-                const comm_file = g.file == .comm or g.file == .task_comm;
-                if (access != abi.O.RDONLY) {
-                    if (!comm_file) return err(.ROFS);
-                    if (g.pid != 0 and g.pid != p.pid) return err(.ACCES);
-                    opened.comm_target = .{ .pid = p.pid, .tid = if (g.file == .task_comm) g.tid else p.pid };
-                    opened.writable = true;
-                    opened.readable = access == abi.O.RDWR;
-                }
-                const text = if (g.file == .task_comm or g.file == .task_stat) blk: {
-                    const target = if (g.pid == 0 or g.pid == p.pid) p else proc.findRetained(g.pid) orelse return err(.NOENT);
-                    defer if (target != p) proc.release(target);
-                    break :blk (procfs.generateThread(g.file, target, g.tid) catch return err(.NOMEM)) orelse return err(.NOENT);
-                } else if (g.pid == 0 or g.pid == p.pid) procfs.generateArg(g.file, p, g.arg) catch return err(.NOMEM) else blk: {
-                    const other = proc.findRetained(g.pid) orelse return err(.NOENT);
-                    defer proc.release(other);
-                    break :blk procfs.generate(g.file, other) catch return err(.NOMEM);
-                };
-                opened.generated = text;
-                opened.node = open_file.memoryNode(text);
-            } else {
-                opened.node = fileAt(path) orelse return err(.NOENT);
-                if (access != abi.O.RDONLY and !vfs.isWritable(&opened.node)) {
-                    vfs.release(&opened.node);
-                    return err(.ROFS);
-                }
-                opened.readable = access != abi.O.WRONLY;
-                opened.writable = access != abi.O.RDONLY;
-                opened.append = flags & abi.O.APPEND != 0;
-                if (flags & abi.O.TRUNC != 0 and opened.writable) {
-                    vfs.truncate(&opened.node, 0) catch |e| {
-                        vfs.release(&opened.node);
-                        return vfsError(e);
-                    };
-                    kinotify.notify(path, kinotify.IN.MODIFY, 0, false);
-                }
-            }
-        },
+        .socket => err(.NXIO),
+        .fifo => |id| if (directory_wanted) err(.NOTDIR) else openFifo(id, flags, &opened),
+        .generated => if (directory_wanted) err(.NOTDIR) else openGenerated(p, &what, access, &opened),
+        .file, .exe_link => if (directory_wanted) err(.NOTDIR) else openFile(path, flags, &opened),
+    };
+    if (failed) |e| return e;
+    return installOpened(p, path, flags, &opened);
+}
+
+/// `openNamed` of a path that names nothing: made with `O_CREAT`.
+noinline fn openCreated(p: *proc.Process, path: []const u8, flags: u64, mode: u64, directory_wanted: bool, opened: *OpenFile) ?u64 {
+    if (flags & abi.O.CREAT == 0) return missing(path);
+    if (directory_wanted) return err(.ISDIR); // Linux's answer to creating "name/"
+    const access = flags & abi.O.ACCMODE;
+    opened.node = vfs.create(path) catch |e| switch (e) {
+        // Another thread made it between the look and now.
+        error.Exists => if (flags & abi.O.EXCL != 0) return err(.EXIST) else vfs.lookup(path) orelse return err(.NOENT),
+        else => return vfsError(e),
+    };
+    opened.readable = access != abi.O.WRONLY;
+    opened.writable = access != abi.O.RDONLY;
+    opened.append = flags & abi.O.APPEND != 0;
+    vfs.setNodeMode(&opened.node, createMode(p, mode)) catch {};
+    ownCreated(path);
+    kinotify.notify(path, kinotify.IN.CREATE, 0, false);
+    return null;
+}
+
+/// `openNamed` of a directory: for reading only.
+noinline fn openDirectory(path: []const u8, access: u64, opened: *OpenFile) ?u64 {
+    if (access != abi.O.RDONLY) return err(.ISDIR);
+    opened.kind = .directory;
+    opened.path = heap.allocator.dupe(u8, path) catch return err(.NOMEM);
+    return null;
+}
+
+/// `openNamed` of the FIFO `id`.
+noinline fn openFifo(id: u64, flags: u64, opened: *OpenFile) ?u64 {
+    const access = flags & abi.O.ACCMODE;
+    if (access == abi.O.RDWR) {
+        // Both ends at once, without waiting (as on Linux).
+        opened.pipe = kfifo.openBoth(id) catch |e| return switch (e) {
+            error.NoReader => unreachable, // it is its own reader
+            error.Interrupted => err(.INTR),
+            error.OutOfMemory => err(.NOMEM),
+        };
+        opened.kind = .pipe_both;
+        opened.readable = true;
+        opened.writable = true;
+    } else {
+        // One end of its pipe, after the other end has come (`fifo.zig`).
+        const end: kpipe.End = if (access == abi.O.RDONLY) .read else .write;
+        opened.pipe = kfifo.open(id, end, flags & abi.O.NONBLOCK != 0) catch |e| return switch (e) {
+            error.NoReader => err(.NXIO),
+            error.Interrupted => err(.INTR),
+            error.OutOfMemory => err(.NOMEM),
+        };
+        opened.kind = if (end == .read) .pipe_read else .pipe_write;
+        opened.readable = end == .read;
+        opened.writable = end == .write;
     }
+    return null;
+}
+
+/// `openNamed` of a text made when it is opened (`procfs.zig`).
+noinline fn openGenerated(p: *proc.Process, what: *const Named, access: u64, opened: *OpenFile) ?u64 {
+    const g = what.generated;
+    // A thread's name can be written (`pthread_setname_np` does it so):
+    // the caller's own threads only.
+    const comm_file = g.file == .comm or g.file == .task_comm;
+    if (access != abi.O.RDONLY) {
+        if (!comm_file) return err(.ROFS);
+        if (g.pid != 0 and g.pid != p.pid) return err(.ACCES);
+        opened.comm_target = .{ .pid = p.pid, .tid = if (g.file == .task_comm) g.tid else p.pid };
+        opened.writable = true;
+        opened.readable = access == abi.O.RDWR;
+    }
+    const text = if (g.file == .task_comm or g.file == .task_stat) blk: {
+        const target = if (g.pid == 0 or g.pid == p.pid) p else proc.findRetained(g.pid) orelse return err(.NOENT);
+        defer if (target != p) proc.release(target);
+        break :blk (procfs.generateThread(g.file, target, g.tid) catch return err(.NOMEM)) orelse return err(.NOENT);
+    } else if (g.pid == 0 or g.pid == p.pid) procfs.generateArg(g.file, p, g.arg) catch return err(.NOMEM) else blk: {
+        const other = proc.findRetained(g.pid) orelse return err(.NOENT);
+        defer proc.release(other);
+        break :blk procfs.generate(g.file, other) catch return err(.NOMEM);
+    };
+    opened.generated = text;
+    opened.node = open_file.memoryNode(text);
+    return null;
+}
+
+/// `openNamed` of a file of the filesystem (or the program's own, for
+/// `/proc/self/exe`).
+noinline fn openFile(path: []const u8, flags: u64, opened: *OpenFile) ?u64 {
+    const access = flags & abi.O.ACCMODE;
+    opened.node = fileAt(path) orelse return err(.NOENT);
+    if (access != abi.O.RDONLY and !vfs.isWritable(&opened.node)) {
+        vfs.release(&opened.node);
+        return err(.ROFS);
+    }
+    opened.readable = access != abi.O.WRONLY;
+    opened.writable = access != abi.O.RDONLY;
+    opened.append = flags & abi.O.APPEND != 0;
+    if (flags & abi.O.TRUNC != 0 and opened.writable) {
+        vfs.truncate(&opened.node, 0) catch |e| {
+            vfs.release(&opened.node);
+            return vfsError(e);
+        };
+        kinotify.notify(path, kinotify.IN.MODIFY, 0, false);
+    }
+    return null;
+}
+
+/// The end of `openNamed`: `opened` in a descriptor of its own.
+fn installOpened(p: *proc.Process, path: []const u8, flags: u64, opened: *OpenFile) u64 {
     opened.nonblock = flags & abi.O.NONBLOCK != 0;
     // A file open for writing keeps its path: what it is changed through
     // is told to watchers by it (`inotify`), and its closing too.
@@ -1379,10 +1416,10 @@ noinline fn openNamed(given: *const Path, flags: u64, mode: u64) u64 {
     // Allocated before the table is locked, and freed again if it is full.
     const of = heap.allocator.create(OpenFile) catch {
         if (opened.kind == .file and opened.generated == null) vfs.release(&opened.node);
-        open_file.freeContents(&opened);
+        open_file.freeContents(opened);
         return err(.NOMEM);
     };
-    of.* = opened;
+    of.* = opened.*;
     return installFileFlags(p, of, 0, flags & abi.O.CLOEXEC != 0) orelse {
         open_file.destroy(of);
         return err(.MFILE);
@@ -1757,11 +1794,11 @@ fn deviceStat() abi.Stat {
     return st;
 }
 
-/// What `stat` says about a file of the filesystem.
-fn fileStat(node: vfs.Node) abi.Stat {
-    var st: abi.Stat = .{};
-    const size = vfs.sizeOf(&node);
-    st.mode = abi.S.IFREG | @as(u32, vfs.modeOfNode(&node) orelse if (vfs.isWritable(&node)) 0o644 else 0o555);
+/// What `stat` says about a file of the filesystem, in `st`.
+fn fileStat(node: *const vfs.Node, st: *abi.Stat) void {
+    st.* = .{};
+    const size = vfs.sizeOf(node);
+    st.mode = abi.S.IFREG | @as(u32, vfs.modeOfNode(node) orelse if (vfs.isWritable(node)) 0o644 else 0o555);
     st.size = @intCast(size);
     st.blocks = @intCast((size + 511) / 512);
     st.blksize = 4096;
@@ -1769,10 +1806,10 @@ fn fileStat(node: vfs.Node) abi.Stat {
     // Two files are the same file if these two are equal: a dynamic
     // loader tells by them whether it has a library already.
     st.dev = 1;
-    st.ino = vfs.inoOf(&node);
+    st.ino = vfs.inoOf(node);
     // Its times where its filesystem keeps them (`/tmp`); those of the
     // image are when the system started.
-    if (vfs.metaOf(&node)) |m| {
+    if (vfs.metaOf(node)) |m| {
         st.uid = m.uid;
         st.gid = m.gid;
         st.atime = timeSpecOf(m.atime);
@@ -1785,7 +1822,6 @@ fn fileStat(node: vfs.Node) abi.Stat {
         st.mtime = st.atime;
         st.ctime = st.atime;
     }
-    return st;
 }
 
 fn timeSpecOf(ns: i64) abi.TimeSpec {
@@ -2039,32 +2075,36 @@ fn sysUtimensat(dirfd: u64, path_ptr: u64, times_ptr: u64, flags: u64) u64 {
 /// itself with an empty path and `AT_EMPTY_PATH`. `ENOENT`, `EINVAL`
 /// for unknown flags, `EFAULT`.
 fn sysNewfstatat(dirfd: u64, path_ptr: u64, stat_ptr: u64, flags: u64) u64 {
-    return switch (statAt(dirfd, path_ptr, flags)) {
-        .stat => |st| if (toUser(stat_ptr, st)) 0 else err(.FAULT),
-        .fail => |e| e,
-    };
+    var st: abi.Stat = undefined;
+    if (statAt(dirfd, path_ptr, flags, &st)) |e| return e;
+    return if (toUserFrom(stat_ptr, &st)) 0 else err(.FAULT);
 }
 
-const StatResult = union(enum) { stat: abi.Stat, fail: u64 };
+// (The `stat` calls fill in one `Stat` through a pointer, from the system
+// call down to the kind of thing it is about: a `Stat` returned from each
+// function on the way was a copy in each frame, under the deepest path
+// the kernel has, a `stat` that follows a link through a filesystem on a
+// disk.)
 
 /// What `newfstatat` says about `path_ptr` from `dirfd` with `flags`
-/// (`AT_EMPTY_PATH`, `AT_SYMLINK_NOFOLLOW`, `AT_NO_AUTOMOUNT`).
-fn statAt(dirfd: u64, path_ptr: u64, flags: u64) StatResult {
-    if (flags & ~@as(u64, abi.AT_EMPTY_PATH | abi.AT_SYMLINK_NOFOLLOW | 0x800) != 0) return .{ .fail = err(.INVAL) }; // 0x800: AT_NO_AUTOMOUNT
+/// (`AT_EMPTY_PATH`, `AT_SYMLINK_NOFOLLOW`, `AT_NO_AUTOMOUNT`), in `out`;
+/// an error number, or null.
+fn statAt(dirfd: u64, path_ptr: u64, flags: u64, out: *abi.Stat) ?u64 {
+    if (flags & ~@as(u64, abi.AT_EMPTY_PATH | abi.AT_SYMLINK_NOFOLLOW | 0x800) != 0) return err(.INVAL); // 0x800: AT_NO_AUTOMOUNT
     if (flags & abi.AT_EMPTY_PATH != 0) {
-        const first = fromUser(u8, path_ptr) orelse return .{ .fail = err(.FAULT) };
-        if (first == 0) return statFd(dirfd);
+        const first = fromUser(u8, path_ptr) orelse return err(.FAULT);
+        if (first == 0) return statFd(dirfd, out);
     }
-    return statPath(dirfd, path_ptr, flags);
+    return statPath(dirfd, path_ptr, flags, out);
 }
 
-fn statPath(dirfd: u64, path_ptr: u64, flags: u64) StatResult {
+fn statPath(dirfd: u64, path_ptr: u64, flags: u64, out: *abi.Stat) ?u64 {
     var given = switch ((if (flags & abi.AT_SYMLINK_NOFOLLOW != 0) Path.fromNoFollow(dirfd, path_ptr) else Path.from(dirfd, path_ptr))) {
         .path => |p| p,
-        .fail => |e| return .{ .fail = e },
+        .fail => |e| return e,
     };
     defer given.deinit();
-    return statNamed(&given, flags);
+    return statNamed(&given, flags, out);
 }
 
 /// The rest of `statPath` once the path is resolved. What kind of thing
@@ -2074,36 +2114,45 @@ fn statPath(dirfd: u64, path_ptr: u64, flags: u64) StatResult {
 /// so that no frame here holds a `Stat` for every kind at once (measured
 /// 2026-11-30: 2160 bytes in a Debug build, under the deepest path the
 /// kernel has, a `stat` through a filesystem on a disk).
-noinline fn statNamed(given: *const Path, flags: u64) StatResult {
+noinline fn statNamed(given: *const Path, flags: u64, out: *abi.Stat) ?u64 {
     const path = given.text;
     const what = named(path);
-    if (given.directory_wanted and what != .directory and what != .none) return .{ .fail = err(.NOTDIR) };
-    var result: StatResult = .{ .stat = undefined };
-    if (statInto(what, path, flags, &result.stat)) |e| return .{ .fail = e };
-    return result;
+    if (given.directory_wanted and what != .directory and what != .none) return err(.NOTDIR);
+    return statInto(&what, path, flags, out);
 }
 
 /// `out` filled in for the thing `what` at `path`; an error number, or
 /// null.
-noinline fn statInto(what: Named, path: []const u8, flags: u64, out: *abi.Stat) ?u64 {
-    switch (what) {
+noinline fn statInto(what: *const Named, path: []const u8, flags: u64, out: *abi.Stat) ?u64 {
+    switch (what.*) {
         .none => return missing(path),
         .directory => statDirectoryInto(path, out),
         .file => return statFileInto(path, out),
-        .generated => out.* = generatedStat(),
-        .device => out.* = deviceStat(),
+        .generated, .device => statOtherInto(what, out),
         .fifo, .socket => |id| statFifoInto(path, id, out),
         // Only seen with AT_SYMLINK_NOFOLLOW: the link itself.
         .symlink => statLinkInto(path, out),
         .exe_link => {
             if (flags & abi.AT_SYMLINK_NOFOLLOW == 0) return statFileInto(path, out);
+            statOtherInto(what, out);
+        },
+    }
+    return null;
+}
+
+/// `statInto` for what is not a file of a filesystem: a generated text,
+/// a device, `/proc/self/exe` itself.
+noinline fn statOtherInto(what: *const Named, out: *abi.Stat) void {
+    switch (what.*) {
+        .generated => out.* = generatedStat(),
+        .device => out.* = deviceStat(),
+        else => {
             out.* = .{};
             out.mode = abi.S.IFLNK | 0o777;
             out.dev = 1;
             out.ino = 3;
         },
     }
-    return null;
 }
 
 noinline fn statDirectoryInto(path: []const u8, out: *abi.Stat) void {
@@ -2113,7 +2162,7 @@ noinline fn statDirectoryInto(path: []const u8, out: *abi.Stat) void {
 noinline fn statFileInto(path: []const u8, out: *abi.Stat) ?u64 {
     const node = fileAt(path) orelse return err(.NOENT);
     defer vfs.release(&node);
-    out.* = fileStat(node);
+    fileStat(&node, out);
     return null;
 }
 
@@ -2523,17 +2572,17 @@ fn sysGetRobustList(tid: u64, head_ptr: u64, len_ptr: u64) u64 {
 
 fn sysFstat(fd: u64, ptr: u64) u64 {
     if (lacks(fd, "stat")) return err(.PERM);
-    return switch (statFd(fd)) {
-        .stat => |st| if (toUser(ptr, st)) 0 else err(.FAULT),
-        .fail => |e| e,
-    };
+    var st: abi.Stat = undefined;
+    if (statFd(fd, &st)) |e| return e;
+    return if (toUserFrom(ptr, &st)) 0 else err(.FAULT);
 }
 
-/// What `fstat` says about descriptor `fd`.
-fn statFd(fd: u64) StatResult {
-    var st: abi.Stat = .{};
-    const of = getFile(fd) orelse return .{ .fail = err(.BADF) };
+/// What `fstat` says about descriptor `fd`, in `st`; an error number, or
+/// null.
+fn statFd(fd: u64, st: *abi.Stat) ?u64 {
+    const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
+    st.* = .{};
     switch (of.kind) {
         .console => {
             st.mode = abi.S.IFCHR | 0o620;
@@ -2544,14 +2593,14 @@ fn statFd(fd: u64) StatResult {
             st.mode = abi.S.IFIFO | 0o600;
             st.blksize = kpipe.SIZE;
         },
-        .null_device, .random_device => st = deviceStat(),
-        .directory => st = directoryStat(of.path),
+        .null_device, .random_device => st.* = deviceStat(),
+        .directory => st.* = directoryStat(of.path),
         // No file of any kind: what Linux says of its anonymous files.
         .eventfd, .epoll, .signalfd, .inotify => st.mode = 0o600,
         .socket => st.mode = abi.S.IFSOCK | 0o777,
-        .file => st = fileStat(of.node),
+        .file => fileStat(&of.node, st),
     }
-    return .{ .stat = st };
+    return null;
 }
 
 /// `statx`: `newfstatat` in Linux's newer structure, which the Zig
@@ -2561,10 +2610,14 @@ fn statFd(fd: u64) StatResult {
 fn sysStatx(dirfd: u64, path_ptr: u64, flags: u64, mask: u64, buf: u64) u64 {
     _ = mask;
     const sync_bits: u64 = 0x6000; // AT_STATX_FORCE_SYNC, AT_STATX_DONT_SYNC
-    const st = switch (statAt(dirfd, path_ptr, flags & ~sync_bits)) {
-        .stat => |st| st,
-        .fail => |e| return e,
-    };
+    var st: abi.Stat = undefined;
+    if (statAt(dirfd, path_ptr, flags & ~sync_bits, &st)) |e| return e;
+    return statxToUser(buf, &st);
+}
+
+/// `statx`'s structure made from `st`, at `buf`. (Not in `sysStatx`'s
+/// frame, which is on the stack while the path is looked up.)
+noinline fn statxToUser(buf: u64, st: *const abi.Stat) u64 {
     const ts = struct {
         fn of(t: abi.TimeSpec) abi.StatxTimestamp {
             return .{ .sec = t.sec, .nsec = @intCast(t.nsec) };
@@ -2780,6 +2833,13 @@ fn fromUser(comptime T: type, ptr: u64) ?T {
 /// Copy `value` to the user address `ptr`. False if it cannot be written.
 fn toUser(ptr: u64, value: anytype) bool {
     uaccess.copyToUser(ptr, std.mem.asBytes(&value)) catch return false;
+    return true;
+}
+
+/// `toUser` of what `value` points to: no copy of it in the caller's
+/// frame (one that is on the stack under deep calls before it).
+fn toUserFrom(ptr: u64, value: anytype) bool {
+    uaccess.copyToUser(ptr, std.mem.asBytes(value)) catch return false;
     return true;
 }
 
@@ -4247,40 +4307,71 @@ fn sendMsgOnNow(of: *OpenFile, msg: abi.MsgHdr, flags: u64) u64 {
     if (msg.iov_len > abi.IOV_MAX) return err(.MSGSIZE);
     // (Control messages are not looked at: none means anything here.)
     if (of.socket.netlink) |n| return netlinkSend(n, 0, 0, msg, msg.name, msg.name_len);
+    // (Each way of sending in a function of its own: what one needs is
+    // not in the frame under the others, which go deep into the network
+    // stack.)
     var src: knet.Ip = 0;
     if (msg.control != 0 and msg.control_len != 0) {
-        if (of.socket.unix) |u| {
-            // Descriptors passed along, over a socket of the Unix domain.
-            const parcel = switch (parcelFromUser(msg.control, msg.control_len)) {
-                .parcel => |p| p,
-                .err => |e| return e,
-            };
-            if (parcel) |pc| return sendWithParcel(of, u, msg, flags, pc);
-        } else switch (netControl(of, msg.control, msg.control_len)) {
-            .src => |s| src = s,
-            .err => |e| return e,
-        }
+        var sent: u64 = 0;
+        if (sendMsgControl(of, &msg, flags, &src, &sent)) return sent;
     }
     // One piece, as nearly always: `sendto`. (Not with a source chosen.)
-    if (msg.iov_len <= 1 and src == 0) {
-        const v: abi.IoVec = if (msg.iov_len == 0) .{ .base = 0, .len = 0 } else readIoVec(msg.iov, 0) orelse return err(.FAULT);
-        return sendOn(of, v.base, v.len, flags, msg.name, msg.name_len);
-    }
-    const pieces: usize = @intCast(msg.iov_len);
-    if (!sendsDatagrams(of)) {
-        // A stream: piece after piece, as `writev`.
-        var done: u64 = 0;
-        for (0..pieces) |i| {
-            const v = readIoVec(msg.iov, i) orelse return if (done == 0) err(.FAULT) else done;
-            if (v.len == 0) continue;
-            const n = socketSend(of, v.base, v.len, flags);
-            if (n > abi.MAX_RW_COUNT) return if (done == 0) n else done; // an error
-            done += n;
-            if (n < v.len) break;
+    if (msg.iov_len <= 1 and src == 0) return sendMsgOne(of, &msg, flags);
+    if (!sendsDatagrams(of)) return sendMsgStream(of, &msg, flags);
+    return sendMsgDatagram(of, &msg, flags, src);
+}
+
+/// `sendMsgOnNow`'s control messages: true if they ended the call (with
+/// `sent`, an error or what a parcel of descriptors sent); otherwise the
+/// source address they chose, if any, is in `src`.
+fn sendMsgControl(of: *OpenFile, msg: *const abi.MsgHdr, flags: u64, src: *knet.Ip, sent: *u64) bool {
+    if (of.socket.unix) |u| {
+        // Descriptors passed along, over a socket of the Unix domain.
+        const parcel = switch (parcelFromUser(msg.control, msg.control_len)) {
+            .parcel => |p| p,
+            .err => |e| {
+                sent.* = e;
+                return true;
+            },
+        };
+        if (parcel) |pc| {
+            sent.* = sendWithParcel(of, u, msg.*, flags, pc);
+            return true;
         }
-        return done;
+    } else switch (netControl(of, msg.control, msg.control_len)) {
+        .src => |s| src.* = s,
+        .err => |e| {
+            sent.* = e;
+            return true;
+        },
     }
-    // A datagram: its pieces gathered, and sent as one.
+    return false;
+}
+
+/// `sendMsgOnNow` of one piece, or none.
+fn sendMsgOne(of: *OpenFile, msg: *const abi.MsgHdr, flags: u64) u64 {
+    const v: abi.IoVec = if (msg.iov_len == 0) .{ .base = 0, .len = 0 } else readIoVec(msg.iov, 0) orelse return err(.FAULT);
+    return sendOn(of, v.base, v.len, flags, msg.name, msg.name_len);
+}
+
+/// `sendMsgOnNow` on a stream: piece after piece, as `writev`.
+fn sendMsgStream(of: *OpenFile, msg: *const abi.MsgHdr, flags: u64) u64 {
+    const pieces: usize = @intCast(msg.iov_len);
+    var done: u64 = 0;
+    for (0..pieces) |i| {
+        const v = readIoVec(msg.iov, i) orelse return if (done == 0) err(.FAULT) else done;
+        if (v.len == 0) continue;
+        const n = socketSend(of, v.base, v.len, flags);
+        if (n > abi.MAX_RW_COUNT) return if (done == 0) n else done; // an error
+        done += n;
+        if (n < v.len) break;
+    }
+    return done;
+}
+
+/// `sendMsgOnNow` of a datagram: its pieces gathered, and sent as one.
+noinline fn sendMsgDatagram(of: *OpenFile, msg: *const abi.MsgHdr, flags: u64, src: knet.Ip) u64 {
+    const pieces: usize = @intCast(msg.iov_len);
     var total: u64 = 0;
     for (0..pieces) |i| {
         const v = readIoVec(msg.iov, i) orelse return err(.FAULT);
@@ -6073,18 +6164,12 @@ fn memory(comptime call: enum { mmap, mprotect, munmap, mremap, brk, madvise }, 
 /// selected by `f.rax` with the arguments from the frame and store its
 /// result in `f.rax`. Unknown numbers return `ENOSYS`.
 pub fn dispatch(f: *arch.Frame) void {
-    if (trace_all) {
-        const number = f.rax;
-        const args = [3]u64{ f.rdi, f.rsi, f.rdx };
-        root.print("syscall: thread {d} call {d}(0x{x}, 0x{x}, 0x{x}) ...\n", .{ thread.id(), number, args[0], args[1], args[2] });
-        dispatchCall(f);
-        root.print("syscall: thread {d} call {d} = 0x{x}\n", .{ thread.id(), number, f.rax });
-        return;
-    }
+    if (trace_all) return dispatchTracedAll(f);
     const number = f.rax;
     if (trace_errors) return dispatchTraced(f, number);
     // Which call the thread is in, and how many it has made, for a report
     // of where everything was when something hangs (`Thread.syscall_now`).
+    stack_probe.newPath(null);
     const me = thread.current();
     me.syscall_now = number;
     me.syscalls +%= 1;
@@ -6092,6 +6177,16 @@ pub fn dispatch(f: *arch.Frame) void {
     dispatchCall(f);
     if (start) |t| kstats.syscallEnd(number, t); // a call that waits counts its wait
     me.syscall_now = thread.NO_SYSCALL;
+}
+
+/// `dispatch` with `trace_all`. Not inlined: its temporaries would be in
+/// the frame of every system call.
+noinline fn dispatchTracedAll(f: *arch.Frame) void {
+    const number = f.rax;
+    const args = [3]u64{ f.rdi, f.rsi, f.rdx };
+    root.print("syscall: thread {d} call {d}(0x{x}, 0x{x}, 0x{x}) ...\n", .{ thread.id(), number, args[0], args[1], args[2] });
+    dispatchCall(f);
+    root.print("syscall: thread {d} call {d} = 0x{x}\n", .{ thread.id(), number, f.rax });
 }
 
 /// `dispatch` with `trace_errors`. Not inlined: its buffer would be in
@@ -6148,10 +6243,7 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.write => sysWrite(f.rdi, f.rsi, f.rdx),
         Sys.open => sysOpenAt(CWD, f.rdi, f.rsi, f.rdx),
         Sys.close => sysClose(f.rdi),
-        Sys.sched_yield => blk: {
-            thread.yieldIfWaiting();
-            break :blk 0;
-        },
+        Sys.sched_yield => sysSchedYield(),
         Sys.fstat => sysFstat(f.rdi, f.rsi),
         Sys.lseek => sysLseek(f.rdi, f.rsi, f.rdx),
         Sys.pread64 => sysPread(f.rdi, f.rsi, f.rdx, f.r10),
@@ -6181,14 +6273,14 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.readv => sysReadv(f.rdi, f.rsi, f.rdx),
         Sys.preadv => sysPreadv(f.rdi, f.rsi, f.rdx, f.r10, false),
         Sys.pwritev => sysPreadv(f.rdi, f.rsi, f.rdx, f.r10, true),
-        Sys.preadv2 => if (f.r9 != 0) err(.OPNOTSUPP) else if (f.r10 == std.math.maxInt(u64)) sysReadv(f.rdi, f.rsi, f.rdx) else sysPreadv(f.rdi, f.rsi, f.rdx, f.r10, false),
-        Sys.pwritev2 => if (f.r9 != 0) err(.OPNOTSUPP) else if (f.r10 == std.math.maxInt(u64)) sysWritev(f.rdi, f.rsi, f.rdx) else sysPreadv(f.rdi, f.rsi, f.rdx, f.r10, true),
+        Sys.preadv2 => sysPreadv2(f, false),
+        Sys.pwritev2 => sysPreadv2(f, true),
         Sys.statx => sysStatx(f.rdi, f.rsi, f.rdx, f.r10, f.r8),
         Sys.truncate => sysTruncate(f.rdi, f.rsi),
         Sys.fsync => sysFsync(f.rdi, false),
         Sys.fdatasync => sysFsync(f.rdi, true),
         Sys.sync => sysSync(),
-        Sys.syncfs => if (isOpen(f.rdi)) sysSync() else err(.BADF),
+        Sys.syncfs => sysSyncfs(f.rdi),
         Sys.msync => sysMsync(f.rdi, f.rsi, f.rdx),
         Sys.ftruncate => sysFtruncate(f.rdi, f.rsi),
         // No networking yet (12): every address family is unsupported.
@@ -6218,7 +6310,7 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.faccessat => sysAccess(f.rdi, f.rsi, f.rdx),
         // Its flags: AT_EACCESS (no users: the same), AT_SYMLINK_NOFOLLOW,
         // AT_EMPTY_PATH.
-        Sys.faccessat2 => if (f.r10 & ~@as(u64, 0x200 | abi.AT_SYMLINK_NOFOLLOW | abi.AT_EMPTY_PATH) != 0) err(.INVAL) else sysAccess(f.rdi, f.rsi, f.rdx),
+        Sys.faccessat2 => sysFaccessat2(f),
         Sys.readlink => sysReadlink(CWD, f.rdi, f.rsi, f.rdx),
         Sys.readlinkat => sysReadlink(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.getcwd => sysGetcwd(f.rdi, f.rsi),
@@ -6237,34 +6329,25 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.signalfd => sysSignalfd(f.rdi, f.rsi, f.rdx, 0),
         Sys.signalfd4 => sysSignalfd(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.eventfd2 => sysEventFd(f.rdi, f.rsi),
-        Sys.epoll_create => if (@as(i32, @truncate(@as(i64, @bitCast(f.rdi)))) <= 0) err(.INVAL) else sysEpollCreate(0),
+        Sys.epoll_create => sysEpollCreateSized(f.rdi),
         Sys.epoll_create1 => sysEpollCreate(f.rdi),
         Sys.epoll_ctl => sysEpollCtl(f.rdi, f.rsi, f.rdx, f.r10),
-        Sys.epoll_wait => sysEpollWait(f.rdi, f.rsi, f.rdx, @as(i32, @truncate(@as(i64, @bitCast(f.r10)))), 0, 0),
-        Sys.epoll_pwait => sysEpollWait(f.rdi, f.rsi, f.rdx, @as(i32, @truncate(@as(i64, @bitCast(f.r10)))), f.r8, f.r9),
-        Sys.epoll_pwait2 => blk: {
-            // The timeout as a timespec, or null for ever.
-            var ms: i64 = -1;
-            if (f.r10 != 0) {
-                const ts = fromUser(abi.TimeSpec, f.r10) orelse break :blk err(.FAULT);
-                if (ts.sec < 0 or ts.nsec < 0 or ts.nsec >= 1_000_000_000) break :blk err(.INVAL);
-                ms = @min(ts.sec, 1 << 40) * 1000 + @divTrunc(ts.nsec + 999_999, 1_000_000);
-            }
-            break :blk sysEpollWait(f.rdi, f.rsi, f.rdx, ms, f.r8, f.r9);
-        },
+        Sys.epoll_wait => sysEpollPwait(f, false),
+        Sys.epoll_pwait => sysEpollPwait(f, true),
+        Sys.epoll_pwait2 => sysEpollPwait2(f),
         Sys.pipe => sysPipe(f.rdi, 0),
         Sys.pipe2 => sysPipe(f.rdi, f.rsi),
         Sys.dup => sysDup(f.rdi, 0, false),
         Sys.dup2 => sysDup2(f.rdi, f.rsi, false, false),
-        Sys.dup3 => if (f.rdx & ~@as(u64, abi.O.CLOEXEC) != 0) err(.INVAL) else sysDup2(f.rdi, f.rsi, true, f.rdx & abi.O.CLOEXEC != 0),
+        Sys.dup3 => sysDup3(f.rdi, f.rsi, f.rdx),
         Sys.nanosleep => sysSleep(abi.CLOCK.MONOTONIC, false, f.rdi, f.rsi),
-        Sys.clock_nanosleep => sysSleep(f.rdi, f.rsi & 1 != 0, f.rdx, f.r10),
+        Sys.clock_nanosleep => sysClockNanosleep(f),
         Sys.clock_gettime => sysClockGetTime(f.rdi, f.rsi),
         Sys.gettimeofday => sysGetTimeOfDay(f.rdi),
-        Sys.getpid => if (thread.current().process) |p| p.pid else err(.NOSYS),
+        Sys.getpid => sysGetpid(),
         Sys.clone => sysClone(f),
-        Sys.fork => newProcess(f, .{ .flags = 0, .stack = 0, .parent_tid = 0, .child_tid = 0, .tls = 0 }, abi.SIGCHLD),
-        Sys.vfork => newProcess(f, .{ .flags = proc.CLONE.VM | proc.CLONE.VFORK, .stack = 0, .parent_tid = 0, .child_tid = 0, .tls = 0 }, abi.SIGCHLD),
+        Sys.fork => sysFork(f, false),
+        Sys.vfork => sysFork(f, true),
         Sys.wait4 => sysWait4(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.waitid => sysWaitid(f.rdi, f.rsi, f.rdx, f.r10, f.r8),
         Sys.inotify_init => sysInotifyInit(0),
@@ -6284,8 +6367,8 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.getpriority => sysGetpriority(f.rdi, f.rsi),
         Sys.setpriority => sysSetpriority(f.rdi, f.rsi, f.rdx),
         Sys.execve => sysExecve(f, CWD, f.rdi, f.rsi, f.rdx),
-        Sys.execveat => if (f.r8 != 0) err(.INVAL) else sysExecve(f, f.rdi, f.rsi, f.rdx, f.r10),
-        Sys.getppid => if (thread.current().process) |me| proc.parentPid(me) else err(.NOSYS),
+        Sys.execveat => sysExecveat(f),
+        Sys.getppid => sysGetppid(),
         Sys.myos_rights => sysRights(f.rdi, f.rsi),
         Sys.myos_net => sysNet(f.rdi, f.rsi),
         Sys.myos_ids => sysViewIds(f.rdi, f.rsi, f.rdx, f.r10),
@@ -6298,16 +6381,11 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.sched_setparam => sysSchedPolicy(.set_param, f),
         Sys.sched_get_priority_max, Sys.sched_get_priority_min => sysSchedPriorityRange(f.rdi),
         Sys.getsid => sysGetsid(f.rdi),
-        Sys.setpgid => if (thread.current().process == null) err(.NOSYS) else sysSetpgid(f.rdi, f.rsi),
-        Sys.getpgid => if (thread.current().process == null) err(.NOSYS) else proc.groupOf(f.rdi, .group) orelse err(.SRCH),
-        Sys.getpgrp => if (thread.current().process == null) err(.NOSYS) else proc.groupOf(0, .group).?,
-        Sys.setsid => if (thread.current().process == null) err(.NOSYS) else proc.newSession() catch err(.PERM),
+        Sys.setpgid, Sys.getpgid, Sys.getpgrp, Sys.setsid => sysGroups(f.rax, f.rdi, f.rsi),
         Sys.time => sysTime(f.rdi),
         Sys.futex => sysFutex(f),
-        Sys.sched_getaffinity => if (schedTarget(f.rdi)) |e| e else sysSchedGetAffinity(f.rdi, f.rsi, f.rdx),
-        // GRND_NONBLOCK, GRND_RANDOM, GRND_INSECURE: the generator never
-        // blocks, so they change nothing.
-        Sys.getrandom => if (f.rdx & ~@as(u64, 7) != 0) err(.INVAL) else sysGetRandom(f.rdi, f.rsi),
+        Sys.sched_getaffinity => sysSchedGetAffinityChecked(f.rdi, f.rsi, f.rdx),
+        Sys.getrandom => sysGetRandomFlags(f.rdi, f.rsi, f.rdx),
         Sys.uname => sysUname(f.rdi),
         Sys.prlimit64 => sysPrlimit(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.getrlimit => sysPrlimit(0, f.rdi, 0, f.rsi),
@@ -6346,7 +6424,7 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.mlock, Sys.munlock => sysMlock(f.rdi, f.rsi),
         Sys.kill => sysKill(f.rdi, f.rsi),
         Sys.tgkill => sysTgkill(f.rdi, f.rsi, f.rdx),
-        Sys.tkill => if (thread.current().process) |p| sysTgkill(p.pid, f.rdi, f.rsi) else err(.NOSYS),
+        Sys.tkill => sysTkill(f.rdi, f.rsi),
         Sys.rt_sigpending => sysSigPending(f.rdi, f.rsi),
         Sys.rt_sigsuspend => sysSigSuspend(f.rdi, f.rsi),
         Sys.pause => sysSigSuspend(0, abi.SIGSET_SIZE),
@@ -6368,6 +6446,114 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.gettid => thread.id(),
         else => unknown(f.rax),
     };
+}
+
+// The calls of `dispatchCall` that are more than a call with the frame's
+// registers: each a function of its own, so that its temporaries are in
+// its own frame, not in `dispatchCall`'s, which is on the stack of every
+// system call (in a Debug build each arm of the switch keeps its own).
+
+fn sysSchedYield() u64 {
+    thread.yieldIfWaiting();
+    return 0;
+}
+
+/// `preadv2` and `pwritev2`: no flags (`EOPNOTSUPP`); an offset of -1 is
+/// the file's position.
+fn sysPreadv2(f: *const arch.Frame, write: bool) u64 {
+    if (f.r9 != 0) return err(.OPNOTSUPP);
+    if (f.r10 == std.math.maxInt(u64)) return if (write) sysWritev(f.rdi, f.rsi, f.rdx) else sysReadv(f.rdi, f.rsi, f.rdx);
+    return sysPreadv(f.rdi, f.rsi, f.rdx, f.r10, write);
+}
+
+fn sysSyncfs(fd: u64) u64 {
+    return if (isOpen(fd)) sysSync() else err(.BADF);
+}
+
+fn sysFaccessat2(f: *const arch.Frame) u64 {
+    if (f.r10 & ~@as(u64, 0x200 | abi.AT_SYMLINK_NOFOLLOW | abi.AT_EMPTY_PATH) != 0) return err(.INVAL);
+    return sysAccess(f.rdi, f.rsi, f.rdx);
+}
+
+/// `epoll_create`: its size must be positive, and means nothing else.
+fn sysEpollCreateSized(size: u64) u64 {
+    if (@as(i32, @truncate(@as(i64, @bitCast(size)))) <= 0) return err(.INVAL);
+    return sysEpollCreate(0);
+}
+
+/// `epoll_wait`, and `epoll_pwait` with its mask.
+fn sysEpollPwait(f: *const arch.Frame, with_mask: bool) u64 {
+    const ms: i32 = @truncate(@as(i64, @bitCast(f.r10)));
+    return sysEpollWait(f.rdi, f.rsi, f.rdx, ms, if (with_mask) f.r8 else 0, if (with_mask) f.r9 else 0);
+}
+
+/// `epoll_pwait2`: the timeout as a timespec, or null for ever.
+fn sysEpollPwait2(f: *const arch.Frame) u64 {
+    var ms: i64 = -1;
+    if (f.r10 != 0) {
+        const ts = fromUser(abi.TimeSpec, f.r10) orelse return err(.FAULT);
+        if (ts.sec < 0 or ts.nsec < 0 or ts.nsec >= 1_000_000_000) return err(.INVAL);
+        ms = @min(ts.sec, 1 << 40) * 1000 + @divTrunc(ts.nsec + 999_999, 1_000_000);
+    }
+    return sysEpollWait(f.rdi, f.rsi, f.rdx, ms, f.r8, f.r9);
+}
+
+fn sysDup3(old: u64, new: u64, flags: u64) u64 {
+    if (flags & ~@as(u64, abi.O.CLOEXEC) != 0) return err(.INVAL);
+    return sysDup2(old, new, true, flags & abi.O.CLOEXEC != 0);
+}
+
+fn sysClockNanosleep(f: *const arch.Frame) u64 {
+    return sysSleep(f.rdi, f.rsi & 1 != 0, f.rdx, f.r10);
+}
+
+fn sysGetpid() u64 {
+    return if (thread.current().process) |p| p.pid else err(.NOSYS);
+}
+
+fn sysGetppid() u64 {
+    return if (thread.current().process) |me| proc.parentPid(me) else err(.NOSYS);
+}
+
+/// `fork`, and `vfork`: a copy of the process (sharing its memory, the
+/// caller waiting until the child execs or exits, for `vfork`).
+fn sysFork(f: *arch.Frame, shared: bool) u64 {
+    const flags: u64 = if (shared) proc.CLONE.VM | proc.CLONE.VFORK else 0;
+    return newProcess(f, .{ .flags = flags, .stack = 0, .parent_tid = 0, .child_tid = 0, .tls = 0 }, abi.SIGCHLD);
+}
+
+fn sysExecveat(f: *arch.Frame) u64 {
+    if (f.r8 != 0) return err(.INVAL);
+    return sysExecve(f, f.rdi, f.rsi, f.rdx, f.r10);
+}
+
+/// `setpgid`, `getpgid`, `getpgrp` and `setsid`.
+fn sysGroups(number: u64, a: u64, b: u64) u64 {
+    if (thread.current().process == null) return err(.NOSYS);
+    return switch (number) {
+        Sys.setpgid => sysSetpgid(a, b),
+        Sys.getpgid => proc.groupOf(a, .group) orelse err(.SRCH),
+        Sys.getpgrp => proc.groupOf(0, .group).?,
+        Sys.setsid => proc.newSession() catch err(.PERM),
+        else => unreachable,
+    };
+}
+
+fn sysSchedGetAffinityChecked(pid: u64, len: u64, mask: u64) u64 {
+    if (schedTarget(pid)) |e| return e;
+    return sysSchedGetAffinity(pid, len, mask);
+}
+
+/// `getrandom`: GRND_NONBLOCK, GRND_RANDOM, GRND_INSECURE: the generator
+/// never blocks, so they change nothing.
+fn sysGetRandomFlags(buf: u64, len: u64, flags: u64) u64 {
+    if (flags & ~@as(u64, 7) != 0) return err(.INVAL);
+    return sysGetRandom(buf, len);
+}
+
+fn sysTkill(tid: u64, sig: u64) u64 {
+    const p = thread.current().process orelse return err(.NOSYS);
+    return sysTgkill(p.pid, tid, sig);
 }
 
 /// Set to have every call the kernel does not know logged, with the

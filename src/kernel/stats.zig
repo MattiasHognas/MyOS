@@ -103,7 +103,7 @@ pub fn initCpu() void {
 /// Interrupts stay on: turning them off and on again costs more than the
 /// counting. A thread moved to another CPU between finding the table and
 /// adding to it may lose a count to the other CPU's own: statistics.
-pub inline fn syscallStart(number: u64) ?u64 {
+pub fn syscallStart(number: u64) ?u64 {
     if (number >= SYSCALLS) return null;
     const c = percpu.currentIfReady() orelse return null;
     const table: *SyscallTable = @ptrCast(@alignCast(c.syscall_stats orelse return null));
@@ -141,7 +141,7 @@ pub fn toNs(cycles: u64) u64 {
 }
 
 /// The name Linux gives system call `n`, where MyOS knows it.
-fn syscallName(n: usize) ?[]const u8 {
+pub fn syscallName(n: usize) ?[]const u8 {
     const names = comptime blk: {
         @setEvalBranchQuota(100_000);
         var table: [SYSCALLS]?[]const u8 = @splat(null);

@@ -83,6 +83,7 @@ pub const kernel = struct {
     pub const heap = @import("kernel/heap.zig");
     pub const procfs = @import("kernel/procfs.zig");
     pub const kstack = @import("kernel/kstack.zig");
+    pub const stack_probe = @import("kernel/stack_probe.zig");
     pub const pmm = @import("kernel/pmm.zig");
     pub const process = @import("kernel/process.zig");
     pub const signal = @import("kernel/signal.zig");
@@ -496,10 +497,23 @@ export fn kmain() callconv(.c) noreturn {
 
 /// Second half of boot, on the boot thread's own kernel stack.
 ///
-/// Initializes the remaining subsystems in dependency order, mounts the
-/// initrd as the root filesystem, then either runs the kernel test suite
-/// (test builds) or starts `/bin/sh` and blocks for good. Never returns.
+/// Initializes the remaining subsystems (`initRest`), then either runs
+/// the kernel test suite (test builds) or starts `/bin/sh` and blocks for
+/// good. Never returns.
 fn kmainOnStack() callconv(.c) noreturn {
+    initRest();
+    // The test kernel runs an integration-test scenario (tests/kernel/)
+    // instead of the shell: on this stack, with nothing of boot under it
+    // (`initRest` has returned), so that its cases have the room a
+    // thread's stack has.
+    if (comptime build_options.is_test) @import("kernel_tests").run();
+    startUserSpace();
+}
+
+/// The subsystems in dependency order, the initrd mounted as the root
+/// filesystem. A function of its own, not inlined: its locals are not on
+/// the stack while the system (or the test suite) runs.
+noinline fn initRest() void {
     const hhdm = response(&hhdm_request).offset;
 
     const exec_file: *volatile @TypeOf(exec_file_request) = &exec_file_request;
@@ -584,10 +598,11 @@ fn kmainOnStack() callconv(.c) noreturn {
     serial.initInput(kernel.tty.input);
     idt.register(apic.IRQ_BASE + 4, serialIrq);
     apic.route(4, apic.IRQ_BASE + 4);
+}
 
-    // The test kernel runs an integration-test scenario (tests/kernel/) instead of the shell.
-    if (comptime build_options.is_test) @import("kernel_tests").run();
-
+/// The end of boot in a kernel that is not the test kernel: the first
+/// program, then nothing more for the boot thread.
+fn startUserSpace() noreturn {
     keyboard.init();
     // The first program, which starts the shell and adopts orphans. It
     // keeps its reference for as long as the kernel runs.

@@ -333,26 +333,43 @@ var workers_done: Atomic(usize) = .init(0);
 var worker_data: [WORKERS][600]u8 = undefined;
 var worker_got: [WORKERS][600]u8 = undefined;
 
+/// (What a worker does is in functions of their own, `workOne` and
+/// `moveAway`, with their paths formatted in their frames: this one is
+/// under all of them, which go deep into myfs.)
 fn worker() void {
     defer _ = workers_done.fetchAdd(1, .release);
     const me = next_worker.fetchAdd(1, .monotonic);
     if (me >= WORKERS) return fail(1);
-    var path: [64]u8 = undefined;
-    const own = std.fmt.bufPrint(&path, "/mnt/w{d}", .{me}) catch return fail(1);
-    vfs.mkdir(own) catch return fail(2);
+    if (ownDirectory(me)) |code| return fail(code);
     for (0..FILES) |i| {
         for (&worker_data[me], 0..) |*x, j| x.* = @truncate(me * 31 + i * 7 + j);
         if (workOne(me, i, false)) |code| return fail(code);
         if (workOne(me, i, true)) |code| return fail(code);
         if (i % 2 == 1) {
-            var other: [64]u8 = undefined;
-            const from = std.fmt.bufPrint(&other, "/mnt/shared/w{d}-f{d}", .{ me, i }) catch return fail(9);
-            const to = std.fmt.bufPrint(&path, "/mnt/w{d}/moved{d}", .{ me, i }) catch return fail(10);
-            vfs.rename(from, to) catch return fail(11);
-            const gone = std.fmt.bufPrint(&other, "/mnt/w{d}/f{d}", .{ me, i }) catch return fail(12);
-            vfs.unlink(gone) catch return fail(13);
+            if (moveAway(me, i)) |code| return fail(code);
         }
     }
+}
+
+/// Worker `me`'s directory, made. Null, or a failing check.
+noinline fn ownDirectory(me: usize) ?u32 {
+    var path: [64]u8 = undefined;
+    const own = std.fmt.bufPrint(&path, "/mnt/w{d}", .{me}) catch return 1;
+    vfs.mkdir(own) catch return 2;
+    return null;
+}
+
+/// File `i` of worker `me` in the shared directory moved into its own,
+/// and its own file `i` removed. Null, or a failing check.
+noinline fn moveAway(me: usize, i: usize) ?u32 {
+    var path: [64]u8 = undefined;
+    var other: [64]u8 = undefined;
+    const from = std.fmt.bufPrint(&other, "/mnt/shared/w{d}-f{d}", .{ me, i }) catch return 9;
+    const to = std.fmt.bufPrint(&path, "/mnt/w{d}/moved{d}", .{ me, i }) catch return 10;
+    vfs.rename(from, to) catch return 11;
+    const gone = std.fmt.bufPrint(&other, "/mnt/w{d}/f{d}", .{ me, i }) catch return 12;
+    vfs.unlink(gone) catch return 13;
+    return null;
 }
 
 /// File `i` of worker `me`, in its own directory or the shared one:

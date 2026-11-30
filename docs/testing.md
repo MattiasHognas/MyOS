@@ -154,6 +154,12 @@ the guard without touching it, so `zig build check-frames` (run by
   with `objdump` and reads each function's frame size from its prologue.
 - A frame over 4088 bytes fails the build. A frame over 2048 bytes prints a
   warning: fix it before it grows.
+- A frame over 2048 bytes in the kernel's own code (functions named
+  `kernel.*`, `arch.*`, `drivers.*`, `firmware.*`, `boot.*`, and myfs's
+  `volume.*`, `tree.*`, `space.*`, `format.*`, `check.*`) fails too: frames
+  add up along a call chain, and the deepest paths are a dozen frames of the
+  kernel's own (below). The standard library's (`hash.wyhash`, `mem.findPos`
+  for `indexOf`) and the tests' own only warn.
 - A function over the limit that nothing in the disassembly refers to is
   only noted. These are library routines the linker kept in Debug builds
   (compiler-rt's big-integer division); calling one makes the check fail.
@@ -166,12 +172,33 @@ internal buffers (`std.debug.panic`; use `kernel.debug.panic.panicFmt`).
 
 The frame check bounds one function; total stack depth is measured at run
 time. The test kernel records the high-water mark of every kernel stack
-(`-Dstack-usage`, see [debugging](debugging.md)) and the `tests` scenario
-fails if any thread used more than 12 of its 16 KiB.
+(`-Dstack-usage`, see [debugging](debugging.md)) and the test scenarios
+fail if any thread used more than 10 of its 16 KiB (`MYOS_STACK_PEAK ...
+limit=10240`; the interrupt stacks the same). The Debug runs reach about
+8.5 KiB (2026-11-30); an interrupt that preempts a thread at its deepest
+adds about a kilobyte on the thread's stack. Where the depth of a path comes
+from: build the test kernel with `-Dstack-probe` ([debugging](debugging.md)),
+which lists the deepest path of each system call with every frame's size.
+
+What makes a Debug frame large, and what was done about it (2026-11-30):
+every value of every statement gets a slot of its own, and every arm of a
+`switch` and every place a function returns (with a copy of each `defer` and
+`errdefer`) keeps its temporaries in the one frame; a struct returned or
+passed by value is a copy in each frame it passes through. So: results go
+through out-pointers (`statAt`, `faultLocked`, `buildImage`); large structs
+are passed by pointer (`tcp.write`'s `Segment`, signal frames built in
+place); a function whose arms each need their own temporaries hands each arm
+to a function of its own (`dispatchCall`, `openNamed`, `interruptHandler`,
+`mmap`); a function with many returns and a `defer` has its body in a callee
+(`faultLocked`); what is done before or after a deep call, and is not needed
+during it, goes into a callee that has returned by then (`Head.fill` in
+`cpuinfo.format`, `tcp.writeHeader`). Error return traces are off in the
+kernel (`error_tracing = false`): nothing prints them, and every entry point
+kept a buffer of 32 addresses for one.
 
 `scripts/test-check-frames.sh` tests the script itself against hand-written
-disassembly. The limits can be changed with `MYOS_FRAME_HARD_LIMIT` and
-`MYOS_FRAME_SOFT_LIMIT`.
+disassembly. The limits can be changed with `MYOS_FRAME_HARD_LIMIT`,
+`MYOS_FRAME_KERNEL_LIMIT` and `MYOS_FRAME_SOFT_LIMIT`.
 
 ## Model checks
 

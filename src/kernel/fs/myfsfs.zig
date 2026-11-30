@@ -578,6 +578,14 @@ fn readLink(ctx: *anyopaque, path: []const u8, buf: []u8) ?usize {
     v.common.lock.lock();
     defer v.common.lock.unlock();
     const ino = v.vol.resolve(path) catch return null;
+    return linkTargetOf(v, ino, buf);
+}
+
+/// `readLink` once the path is resolved: the target of `ino`, if it is a
+/// link. (Its inode is not in `readLink`'s frame, which is under the
+/// walk of the path: every part of every path looked at on the volume
+/// comes through here, `vfs.followLinks`.)
+noinline fn linkTargetOf(v: *Volume, ino: u64, buf: []u8) ?usize {
     var i: myfs.Inode = undefined;
     v.vol.statInto(ino, &i) catch return null;
     if (i.fileType() != .symlink) return null;

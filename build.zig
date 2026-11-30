@@ -66,6 +66,11 @@ pub fn build(b: *std.Build) void {
             "bench",
             "Build the test kernel as a release kernel is built, without the poisoning and stack measuring it otherwise always has: for tools/bench, so that MyOS is measured as it ships (default: false)",
         ) orelse false,
+        .stack_probe = b.option(
+            bool,
+            "stack-probe",
+            "Build the test kernel with every function measuring how deep its kernel stack is, and report the deepest paths per system call at the end of a run (src/kernel/stack_probe.zig; slow: for finding deep paths, default: false)",
+        ) orelse false,
         .version = b.option(
             []const u8,
             "version",
@@ -220,12 +225,15 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/kernel/main.zig"),
         .target = target,
         .optimize = optimize,
+        .error_tracing = false, // as the kernel (`kernelArtifact`)
     });
     kernel_tests.addImport("qemu_exit", qemu_exit);
     test_kernel.root_module.addImport("kernel_tests", kernel_tests);
     test_kernel.root_module.addImport("qemu_exit", qemu_exit);
 
-    const install_test_kernel = b.addInstallArtifact(test_kernel, .{});
+    // With `-Dstack-probe`, what is installed is the same kernel instrumented
+    // (`probeKernel`).
+    const install_test_kernel = b.addInstallArtifact(if (kopts.stack_probe) probeKernel(b, test_kernel, target, optimize) else test_kernel, .{});
     const test_kernel_step = b.step("test-kernel", "Compile the QEMU test kernel");
     test_kernel_step.dependOn(&install_test_kernel.step);
 
@@ -589,6 +597,7 @@ const KernelOptions = struct {
     stack_usage: bool,
     poison: bool,
     bench: bool,
+    stack_probe: bool,
     allow_meltdown: bool,
     version: []const u8,
 };
@@ -615,6 +624,11 @@ fn kernelArtifact(
             .sanitize_c = .off,
             // Keep RBP frame chains so panics and faults can print backtraces.
             .omit_frame_pointer = false,
+            // No error return traces: nothing prints them, and in a Debug
+            // build every entry point (a system call, an interrupt, a
+            // thread) would keep a buffer of 32 addresses for one on its
+            // kernel stack.
+            .error_tracing = false,
         }),
         .use_llvm = true,
         .use_lld = true,
@@ -658,6 +672,9 @@ fn kernelArtifact(
     options.addOption(bool, "poison", kopts.poison or test_extras);
     // Benchmarked kernels sample where the time goes (`profile.zig`).
     options.addOption(bool, "profile", kopts.bench);
+    // Every function of the test kernel measures its stack (`-Dstack-probe`).
+    const probe = is_test and kopts.stack_probe;
+    options.addOption(bool, "stack_probe", probe);
     options.addOption(bool, "allow_meltdown", kopts.allow_meltdown);
     options.addOption([]const u8, "version", kopts.version);
     kernel.root_module.addOptions("build_options", options);
@@ -672,6 +689,7 @@ fn kernelArtifact(
         .pic = true,
         .sanitize_c = .off,
         .omit_frame_pointer = false,
+        .error_tracing = false,
     }));
     // myfs (`src/kernel/fs/myfs/`), as a module of its own as on the host,
     // so that it stays apart from the rest of the kernel: only
@@ -685,6 +703,7 @@ fn kernelArtifact(
         .pic = true,
         .sanitize_c = .off,
         .omit_frame_pointer = false,
+        .error_tracing = false,
     });
     const kernel_myfs = b.createModule(.{
         .root_source_file = b.path("src/kernel/fs/myfs/core.zig"),
@@ -694,6 +713,7 @@ fn kernelArtifact(
         .pic = true,
         .sanitize_c = .off,
         .omit_frame_pointer = false,
+        .error_tracing = false,
     });
     kernel_myfs.addImport("block", kernel_block);
     kernel.root_module.addImport("myfs", kernel_myfs);
@@ -734,4 +754,41 @@ fn userProgram(
     );
     exe.setLinkerScript(script);
     return exe;
+}
+
+/// The test kernel `kernel` again, with a call at the start of every
+/// function to `__sanitizer_cov_trace_pc_guard` (`src/kernel/stack_probe.zig`
+/// measures the stack there), for `-Dstack-probe`. Zig's own switch for
+/// this coverage (`sanitize_coverage_trace_pc_guard`) also makes every
+/// function track the lowest stack pointer in a thread-local variable,
+/// through FS, which in the kernel is the program's: so the kernel's
+/// LLVM bitcode is compiled by Zig's clang with only the call, and linked
+/// as the kernel is.
+fn probeKernel(
+    b: *std.Build,
+    kernel: *std.Build.Step.Compile,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Step.Compile {
+    const cc = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-target", "x86_64-freestanding-none", "-fPIE", "-Wno-override-module", "-fsanitize-coverage=func,trace-pc-guard", "-c", "-o" });
+    const object = cc.addOutputFileArg("kernel-test-probe.o");
+    cc.addFileArg(kernel.getEmittedLlvmBc());
+    const probe = b.addExecutable(.{
+        .name = "kernel-test.elf",
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .red_zone = false,
+            .pic = true,
+            .sanitize_c = .off,
+            .omit_frame_pointer = false,
+        }),
+        .use_llvm = true,
+        .use_lld = true,
+    });
+    probe.root_module.addObjectFile(object);
+    probe.pie = true;
+    probe.entry = .{ .symbol_name = "kmain" };
+    probe.setLinkerScript(b.path("linker.ld"));
+    return probe;
 }

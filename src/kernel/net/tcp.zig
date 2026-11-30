@@ -235,7 +235,21 @@ pub fn parse(p: []const u8, src: Ip, dst: Ip) ?Segment {
 /// Write `s` with its options and payload into `buf` as a segment from
 /// `src` to `dst`; its length. `buf` holds at least `HEADER + MAX_OPTIONS`
 /// and the payload.
-pub fn write(buf: []u8, s: Segment, src: Ip, dst: Ip) usize {
+pub fn write(buf: []u8, s: *const Segment, src: Ip, dst: Ip) usize {
+    // (The header in a function of its own, which has returned when the
+    // checksum is summed: in a Debug build its frame is large, a slot for
+    // each value of each statement.)
+    const at = writeHeader(buf, s);
+    // (The payload may lie in `buf` itself, after where it goes: a
+    // connection reads its data to the place after the longest header.)
+    std.mem.copyForwards(u8, buf[at..][0..s.payload.len], s.payload);
+    const len = at + s.payload.len;
+    put16(buf, 16, packet.checksum(buf[0..len], packet.pseudoSum(src, dst, packet.PROTO_TCP, @intCast(len))));
+    return len;
+}
+
+/// `write`'s header and options, with the checksum 0; their length.
+fn writeHeader(buf: []u8, s: *const Segment) usize {
     var at: usize = HEADER;
     if (s.mss) |m| {
         buf[at] = 2;
@@ -288,12 +302,7 @@ pub fn write(buf: []u8, s: Segment, src: Ip, dst: Ip) usize {
     put16(buf, 14, s.window);
     put16(buf, 16, 0);
     put16(buf, 18, 0);
-    // (The payload may lie in `buf` itself, after where it goes: a
-    // connection reads its data to the place after the longest header.)
-    std.mem.copyForwards(u8, buf[at..][0..s.payload.len], s.payload);
-    const len = at + s.payload.len;
-    put16(buf, 16, packet.checksum(buf[0..len], packet.pseudoSum(src, dst, packet.PROTO_TCP, @intCast(len))));
-    return len;
+    return at;
 }
 
 /// The reset that answers `s`, which came from `src` to `dst` for no
@@ -305,7 +314,7 @@ pub fn writeReset(buf: []u8, s: Segment, src: Ip, dst: Ip) ?usize {
         .{ .src_port = s.dst_port, .dst_port = s.src_port, .seq = s.ack, .flags = .{ .rst = true }, .window = 0 }
     else
         .{ .src_port = s.dst_port, .dst_port = s.src_port, .seq = 0, .ack = s.seq +% s.seqLen(), .flags = .{ .rst = true, .ack = true }, .window = 0 };
-    return write(buf, answer, dst, src);
+    return write(buf, &answer, dst, src);
 }
 
 // Sequence numbers wrap: compared by their difference.
@@ -818,7 +827,7 @@ pub const cookie = struct {
             if (syn.wscale != null) s.wscale = windowShift(rx_size);
             s.sack_permitted = syn.sack_permitted;
         }
-        return write(buf, s, local.addr, remote.addr);
+        return write(buf, &s, local.addr, remote.addr);
     }
 };
 
@@ -2421,7 +2430,7 @@ pub const Connection = struct {
     /// `s` goes on the wire, written into `buf`. A D-SACK block it
     /// carries is not told again (one that did not fit waits for the
     /// next acknowledgment).
-    fn emit(self: *Connection, buf: []u8, s: Segment) usize {
+    fn emit(self: *Connection, buf: []u8, s: *const Segment) usize {
         if (self.dsack != null and s.flags.ack and !s.flags.syn and s.sack_count != 0) self.dsack = null;
         return write(buf, s, self.local.addr, self.remote.addr);
     }
@@ -2606,28 +2615,17 @@ pub const Connection = struct {
     /// enough); its length, or null if there is nothing to send now.
     /// Called until it says null, after every `receive`, after what the
     /// program did, and when `nextDeadline` has come.
+    ///
+    /// (Each segment is made in a function of its own: a `Segment` in this
+    /// frame for each kind would be on the stack under all of them.)
     pub fn transmit(self: *Connection, now: u64, buf: []u8) ?usize {
-        if (self.reset_pending) |r| {
-            self.reset_pending = null;
-            const s: Segment = .{
-                .src_port = self.local.port,
-                .dst_port = self.remote.port,
-                .seq = r.seq,
-                .ack = r.ack orelse 0,
-                .flags = .{ .rst = true, .ack = r.ack != null },
-                .window = 0,
-            };
-            return self.emit(buf, s);
-        }
+        if (self.reset_pending != null) return self.sendReset(buf);
         self.expire(now);
         switch (self.state) {
             .closed => return null,
             .syn_sent, .syn_received => {
                 if (self.snd_nxt != self.iss) return null; // sent, and not timed out
-                const s = self.header(now, self.iss, .{ .syn = true, .ack = self.state == .syn_received });
-                self.snd_nxt = self.iss +% 1;
-                self.sent(now, self.iss);
-                return self.emit(buf, s);
+                return self.sendSyn(now, buf);
             },
             else => {},
         }
@@ -2762,8 +2760,7 @@ pub const Connection = struct {
                 self.keep_deadline = now + self.config.keep_interval;
                 // One number back: old to the peer, so it answers with
                 // what it expects.
-                const s = self.header(now, self.snd_una -% 1, .{ .ack = true });
-                return self.emit(buf, s);
+                return self.sendAck(now, buf, self.snd_una -% 1);
             }
         }
 
@@ -2774,10 +2771,38 @@ pub const Connection = struct {
             // is refused before its acknowledgment is read. If its own
             // acknowledgments were lost too and it went back as well, the
             // two would answer each other's refusals until both gave up.
-            const s = self.header(now, self.snd_max, .{ .ack = true });
-            return self.emit(buf, s);
+            return self.sendAck(now, buf, self.snd_max);
         }
         return null;
+    }
+
+    /// `transmit`'s reset, which is pending.
+    fn sendReset(self: *Connection, buf: []u8) usize {
+        const r = self.reset_pending.?;
+        self.reset_pending = null;
+        const s: Segment = .{
+            .src_port = self.local.port,
+            .dst_port = self.remote.port,
+            .seq = r.seq,
+            .ack = r.ack orelse 0,
+            .flags = .{ .rst = true, .ack = r.ack != null },
+            .window = 0,
+        };
+        return self.emit(buf, &s);
+    }
+
+    /// `transmit`'s SYN (with its ACK, for a passive open).
+    fn sendSyn(self: *Connection, now: u64, buf: []u8) usize {
+        const s = self.header(now, self.iss, .{ .syn = true, .ack = self.state == .syn_received });
+        self.snd_nxt = self.iss +% 1;
+        self.sent(now, self.iss);
+        return self.emit(buf, &s);
+    }
+
+    /// `transmit`'s acknowledgment without data, numbered `seq`.
+    fn sendAck(self: *Connection, now: u64, buf: []u8, seq: u32) usize {
+        const s = self.header(now, seq, .{ .ack = true });
+        return self.emit(buf, &s);
     }
 
     /// Send `r` again: data already sent, from `tx`, and the FIN if `r`
@@ -2790,7 +2815,7 @@ pub const Connection = struct {
         self.withData(&s, data);
         self.timing = false;
         if (self.rto_deadline == null) self.rto_deadline = now + self.rto;
-        return self.emit(buf, s);
+        return self.emit(buf, &s);
     }
 
     /// Send what `nextSeg` chose, which is lost, again: the copy is on
@@ -2824,7 +2849,7 @@ pub const Connection = struct {
         // Going back over what was sent: what is lost, sent again.
         self.noteSent(now, .{ .seq = seq, .len = n, .fin = fin }, if (new) .{} else .{ .lost = true, .retrans = true, .ever = true });
         self.sent(now, seq);
-        return self.emit(buf, s);
+        return self.emit(buf, &s);
     }
 
     /// Nagle's rule (RFC 896, RFC 1122 4.2.3.4) with Minshall's change, as

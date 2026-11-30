@@ -2939,7 +2939,7 @@ pub fn tcpRelease(cn: *Conn, how: Release) void {
 /// source is: to the loopback queue, or nowhere for `tcp_lose_to`.
 pub fn tcpInject(src: Ip, dst: Ip, s: tcp.Segment) void {
     var buf: [tcp.HEADER + tcp.MAX_OPTIONS]u8 = undefined;
-    const len = tcp.write(&buf, .{
+    const len = tcp.write(&buf, &.{
         .src_port = s.src_port,
         .dst_port = s.dst_port,
         .seq = s.seq,
