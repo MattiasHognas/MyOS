@@ -1660,6 +1660,15 @@ pub const Connection = struct {
             self.ack_pending = true;
             return false;
         }
+        // Older than anything the peer can have had on its way (RFC 5961,
+        // 5.2: below SND.UNA - MAX.SND.WND): not believed either, and the
+        // segment, data and all, is dropped with an acknowledgment, so that
+        // data put in blind needs the acknowledgment right as well as the
+        // sequence number (as Linux drops it).
+        if (self.syn_acked and seqLt(s.ack, self.snd_una -% self.max_sndwnd)) {
+            self.ack_pending = true;
+            return false;
+        }
         const flight = self.snd_max -% self.snd_una;
         // What was acknowledged or SACKed before this one (for what it
         // newly tells, RACK's).
@@ -1825,8 +1834,14 @@ pub const Connection = struct {
             self.dsackSeen(blocks[0]);
             blocks = blocks[1..]; // nothing new held
         }
+        // (Measured from `snd_una`: comparing the edges with each other
+        // two by two lets through a block wider than half the numbers,
+        // which wraps around past what was sent.)
+        const out = self.snd_max -% self.snd_una;
         for (blocks) |b| {
-            if (!(seqLt(self.snd_una, b.left) and seqLt(b.left, b.right) and seqLe(b.right, self.snd_max))) continue;
+            const lo = b.left -% self.snd_una;
+            const hi = b.right -% self.snd_una;
+            if (!(lo != 0 and lo < hi and hi <= out)) continue;
             // Not the FIN: it is sent again until it is acknowledged.
             const right = if (seqLt(data_end, b.right)) data_end else b.right;
             if (!seqLt(b.left, right)) continue;

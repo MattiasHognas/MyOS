@@ -3,7 +3,9 @@
 // about with an acknowledgment (a challenge, 3.2) and not obeyed; one out
 // of the window is dropped without a word; a SYN is answered with the
 // same challenge (4.2); a reset at exactly the next number ends the
-// connection, and the program is told ECONNRESET.
+// connection, and the program is told ECONNRESET. (Challenge
+// acknowledgments are not limited in rate here, as RFC 5961 section 7 and
+// Linux limit them.)
 0     socket(..., SOCK_STREAM, IPPROTO_TCP) = 3
 +0    setsockopt(3, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
 +0    bind(3, ..., ...) = 0
@@ -23,8 +25,15 @@
 +0    %{ assert tcpi_state == 1 }%
 
 // An acknowledgment of what was never sent: answered, and the
-// segment's data not taken.
+// segment's data not taken. The same for one older than anything the
+// peer can have had on its way (RFC 5961, 5.2: below SND.UNA less the
+// largest window it told), as data put in blind would carry; and data
+// out of the window.
 +0    < P. 1:11(10) ack 1000 win 257
++0    > . 1:1(0) ack 1
++0    < P. 1:11(10) ack 2415919104 win 257
++0    > . 1:1(0) ack 1
++0    < P. 100001:100011(10) ack 1 win 257
 +0    > . 1:1(0) ack 1
 +0    %{ assert myos_readable == 0 }%
 
