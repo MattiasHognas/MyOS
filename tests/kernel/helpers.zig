@@ -277,6 +277,35 @@ pub fn resolveNames(path: []const u8) u32 {
     return failed;
 }
 
+/// The system's own programs look names up (`app/util.zig`'s resolver):
+/// while `/test/dns` answers on the loopback address, `ping` finds a name
+/// the server knows and reaches the machine it names (this one), is told
+/// there is no such name, and knows `localhost` from `/etc/hosts` with
+/// nobody asked. With no name server known a name is not found, and an
+/// address still works. Returns 0, or the number of the first failing
+/// check.
+pub fn resolveByOwnPrograms() u32 {
+    const stack = kernel_root.kernel.net.stack;
+    const before = stack.dns;
+    defer stack.dns = before;
+    const ping = "/usr/bin/ping";
+    var failed: u32 = 0;
+    stack.dns = 0;
+    if (runProgramArgs(ping, &.{ "ping", "-c", "1", "loop.test" }, &.{}) != 2) failed = 1; // nobody to ask
+    if (failed == 0 and runProgramArgs(ping, &.{ "ping", "-c", "1", "localhost" }, &.{}) != 0) failed = 2; // /etc/hosts
+    if (failed == 0 and runProgramArgs(ping, &.{ "ping", "-c", "1", "127.0.0.1" }, &.{}) != 0) failed = 3;
+    if (failed != 0) return failed;
+    stack.dns = 0x7F00_0001;
+    const server = process.spawnPath("/test/dns", .{ .randomize = randomize_layout }) catch return 4;
+    if (runProgramArgs(ping, &.{ "ping", "-c", "1", "loop.test" }, &.{}) != 0) failed = 5;
+    if (failed == 0 and runProgramArgs(ping, &.{ "ping", "-c", "1", "LOOP.Test." }, &.{}) != 0) failed = 6;
+    if (failed == 0 and runProgramArgs(ping, &.{ "ping", "-c", "1", "nowhere.test" }, &.{}) != 2) failed = 7;
+    if (failed == 0 and runProgramArgs("/usr/bin/curl", &.{ "curl", "http://nowhere.test/" }, &.{}) != 6) failed = 8;
+    if (failed == 0 and runProgramArgs("/usr/bin/curl", &.{ "curl", "http://loop.test:1/" }, &.{}) != 7) failed = 9; // found, and nobody listens there
+    if (waitUntilGone(server) != 0 and failed == 0) failed = 10;
+    return failed;
+}
+
 /// Start the program at `path`, note where its first instruction is, and
 /// wait for it. Null if it could not be started.
 pub fn entryOf(path: []const u8, randomize: bool) ?u64 {

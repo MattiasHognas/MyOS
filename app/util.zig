@@ -215,6 +215,97 @@ pub fn recvFromIp4(fd: usize, buf: []u8, from: *[4]u8) usize {
     return n;
 }
 
+// ---------------------------------------------------------------------------
+// Names: what the C libraries' resolvers do, in small. An address as it
+// is; else `/etc/hosts`; else the name server of `/etc/resolv.conf`,
+// asked over UDP.
+
+const dns = @import("dns_text");
+
+pub const Resolved = union(enum) {
+    address: [4]u8,
+    /// There is no such name (or it has no IPv4 address).
+    no_such_name,
+    /// Nobody could be asked, or nobody answered in time.
+    no_answer,
+};
+
+/// As much of the file at `path` as `buf` holds; null if it cannot be read.
+fn readFile(path: [*:0]const u8, buf: []u8) ?[]const u8 {
+    const fd = open(path, O.RDONLY, 0);
+    if (isErr(fd)) return null;
+    defer close(fd);
+    var have: usize = 0;
+    while (have < buf.len) {
+        const n = read(fd, buf[have..]);
+        if (isErr(n)) {
+            if (errnoOf(n) == 4) continue; // EINTR
+            return null;
+        }
+        if (n == 0) break;
+        have += n;
+    }
+    return buf[0..have];
+}
+
+fn parseIp4(text: []const u8) ?[4]u8 {
+    var out: [4]u8 = undefined;
+    var parts = std.mem.splitScalar(u8, text, '.');
+    for (&out) |*byte| {
+        const part = parts.next() orelse return null;
+        if (part.len == 0 or part.len > 3) return null;
+        for (part) |c| if (c < '0' or c > '9') return null;
+        byte.* = std.fmt.parseInt(u8, part, 10) catch return null;
+    }
+    if (parts.next() != null) return null;
+    return out;
+}
+
+/// The IPv4 address of `name`: an address written out, a name of
+/// `/etc/hosts`, or one the name server knows. The name server is asked
+/// twice at the most, two seconds each.
+pub fn resolve(name: []const u8) Resolved {
+    if (parseIp4(name)) |addr| return .{ .address = addr };
+    var file: [4096]u8 = undefined;
+    if (readFile("/etc/hosts", &file)) |hosts| {
+        if (dns.hostsLookup(hosts, name)) |addr| return .{ .address = addr };
+    }
+    // A number nobody else can guess the answer to (the clock's low bits
+    // and the process's ID: no secret, but not a constant either).
+    const id: u16 = @truncate(nowNs() ^ (nowNs() >> 16) ^ sys0(.getpid));
+    var question: [300]u8 = undefined;
+    const len = dns.buildQuery(&question, id, name) orelse return .no_such_name; // no name a server could know
+    const server = dns.nameserver(readFile("/etc/resolv.conf", &file) orelse return .no_answer) orelse return .no_answer;
+    const sock = sys3(.socket, 2, 2, 0); // AF_INET, SOCK_DGRAM
+    if (isErr(sock)) return .no_answer;
+    defer close(sock);
+    const to = sockaddr(server, 53);
+    for (0..2) |_| {
+        const sent = linux.syscall6(.sendto, sock, @intFromPtr(&question), len, 0, @intFromPtr(&to), @sizeOf(SockaddrIn));
+        if (isErr(sent)) return .no_answer;
+        const deadline = nowNs() + 2 * std.time.ns_per_s;
+        while (true) {
+            const now = nowNs();
+            if (now >= deadline) break;
+            var fds = [_]PollFd{.{ .fd = @intCast(sock), .events = POLLIN, .revents = 0 }};
+            const ready = poll(&fds, @intCast((deadline - now) / std.time.ns_per_ms + 1));
+            if (isErr(ready) or ready == 0) continue;
+            var answer: [512]u8 = undefined;
+            var from: [4]u8 = undefined;
+            const n = recvFromIp4(sock, &answer, &from);
+            if (isErr(n)) break; // (the server's machine says nobody is there: ask again)
+            if (!std.mem.eql(u8, &from, &server)) continue; // not from whom we asked
+            switch (dns.parseAnswer(answer[0..n], id)) {
+                .address => |addr| return .{ .address = addr },
+                .no_such_name => return .no_such_name,
+                .try_again => break,
+                .not_ours => {},
+            }
+        }
+    }
+    return .no_answer;
+}
+
 const TimeSpec = extern struct { sec: i64, nsec: i64 };
 
 /// Nanoseconds on the clock that only goes forward (`CLOCK_MONOTONIC`).

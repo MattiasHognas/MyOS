@@ -4,7 +4,7 @@
 //!
 //! When standard input ends, the connection is told so (its sending side
 //! is shut) and what still comes is passed on; it ends when the peer
-//! closes. The address is an IPv4 address: names are not looked up yet.
+//! closes. The address is an IPv4 address or a name (`util.resolve`).
 //!
 //! Exits with 0, or 1 after saying what went wrong.
 
@@ -91,9 +91,16 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             if (u.errnoOf(sock) != 4) return fail("accept", sock);
         }
     } else {
-        const addr = text.parseIp4(first) orelse {
-            u.print(2, "nc: '{s}' is not an IPv4 address (names are not looked up yet)\n", .{first});
-            return 1;
+        const addr = switch (u.resolve(first)) {
+            .address => |a| a,
+            .no_such_name => {
+                u.print(2, "nc: {s}: Name or service not known\n", .{first});
+                return 1;
+            },
+            .no_answer => {
+                u.print(2, "nc: {s}: Temporary failure in name resolution\n", .{first});
+                return 1;
+            },
         };
         sock = u.tcpSocket();
         if (u.isErr(sock)) return fail("socket", sock);

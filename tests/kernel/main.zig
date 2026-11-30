@@ -490,6 +490,9 @@ fn nameLookup() TestError!void {
         try expectChecks("name lookup (glibc)", helpers.resolveNames("/fixtures/glibc-resolve-dynamic"));
     }
     try check(helpers.networkTcpSettled());
+    // And the system's own programs, with their own small resolver.
+    try expectChecks("name lookup (ping, curl)", helpers.resolveByOwnPrograms());
+    try check(helpers.networkTcpSettled());
 }
 
 /// Unix-domain sockets: pairs, a listener at a path and at an abstract

@@ -3,9 +3,9 @@
 //! machine. The kernel's test names 127.0.0.1 as the name server and runs
 //! programs that call `getaddrinfo` beside it.
 //!
-//! It knows one name: `myos.test` is 10.1.2.3 (an A record); asked for
-//! that name's IPv6 address it says there is none (no error, no answer);
-//! every other name does not exist (NXDOMAIN). A question it cannot read
+//! It knows two names: `myos.test` is 10.1.2.3 and `loop.test` is
+//! 127.0.0.1 (A records); asked for their IPv6 addresses it says there is
+//! none (no error, no answer); every other name does not exist (NXDOMAIN). A question it cannot read
 //! gets no answer.
 //!
 //! It ends, with 0, when no question has come for a while after the
@@ -22,8 +22,14 @@ comptime {
 const abi = lib.abi;
 const Sys = lib.Sys;
 
-const NAME = "\x04myos\x04test\x00"; // as a question spells it
-const ADDRESS = [4]u8{ 10, 1, 2, 3 };
+/// The names it knows, as a question spells them, and their addresses:
+/// one that is nowhere, and one that is this machine (so that a program
+/// given the name can go on and reach something).
+const Known = struct { name: []const u8, address: [4]u8 };
+const KNOWN = [_]Known{
+    .{ .name = "\x04myos\x04test\x00", .address = .{ 10, 1, 2, 3 } },
+    .{ .name = "\x04loop\x04test\x00", .address = .{ 127, 0, 0, 1 } },
+};
 const TYPE_A = 1;
 const TYPE_AAAA = 28;
 
@@ -45,7 +51,14 @@ fn answer(q: []const u8, out: []u8) ?usize {
     if (question_end + 16 > out.len) return null;
 
     var lowered: [64]u8 = undefined;
-    const known = name.len == NAME.len and std.mem.eql(u8, std.ascii.lowerString(&lowered, name), NAME);
+    var address: ?[4]u8 = null;
+    if (name.len <= lowered.len) {
+        const lower = std.ascii.lowerString(&lowered, name);
+        for (KNOWN) |k| {
+            if (std.mem.eql(u8, lower, k.name)) address = k.address;
+        }
+    }
+    const known = address != null;
     @memcpy(out[0..question_end], q[0..question_end]);
     out[2] = 0x84 | (q[2] & 0x01); // an answer, with authority; "recursion desired" as it was asked
     out[3] = if (known) 0x80 else 0x83; // recursion available; NXDOMAIN for what is not known
@@ -53,7 +66,7 @@ fn answer(q: []const u8, out: []u8) ?usize {
     var len = question_end;
     if (known and qtype == TYPE_A) {
         out[7] = 1;
-        const record = [_]u8{ 0xC0, 12, 0, TYPE_A, 0, 1, 0, 0, 0, 60, 0, 4 } ++ ADDRESS; // the name again (a pointer), IN, 60 s
+        const record = [_]u8{ 0xC0, 12, 0, TYPE_A, 0, 1, 0, 0, 0, 60, 0, 4 } ++ address.?; // the name again (a pointer), IN, 60 s
         @memcpy(out[len..][0..record.len], &record);
         len += record.len;
     }
