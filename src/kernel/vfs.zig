@@ -149,11 +149,16 @@ pub const Ops = struct {
     /// A region of a mapping of it comes (`take`) or goes: it holds the
     /// file meanwhile. `may_write`: a shared mapping that may write.
     hold_map: ?*const fn (node: *const Node, take: bool, may_write: bool) void = null,
-    /// A file on a disk, whose reads may wait for it: a private mapping of
-    /// it reads its pages when it is made (a page fault cannot wait), and
-    /// is then anonymous memory holding them; and `read` and `write` move
-    /// its data in pieces of up to 64 KiB, not 256 bytes, since each call
-    /// into its filesystem costs more than a copy.
+    /// For a file on a disk that a shared mapping maps through the page
+    /// cache (`filemap.zig`): the node of the file's object, which the
+    /// mapping maps, made on the first use and held once for the caller.
+    /// Sleeps.
+    map_object: ?*const fn (node: *const Node) Error!Node = null,
+    /// A file on a disk, whose reads may wait for it: a page fault of a
+    /// private mapping of it reads the page with the address-space lock let
+    /// go (`user_memory.handleFault`); and `read` and `write` move its data
+    /// in pieces of up to 64 KiB, not 256 bytes, since each call into its
+    /// filesystem costs more than a copy.
     on_disk: bool = false,
     /// Its times and number of names, for `stat`; null for a file whose
     /// times are not kept (those of the image: the boot time is given).
