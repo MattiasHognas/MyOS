@@ -422,7 +422,7 @@ fn udpIn(p: packet.Ipv4, from: ?packet.Mac, link_broadcast: bool) void {
         if (!sock.used or sock.echo or sock.port != u.dst_port) continue;
         if (sock.addr != 0 and sock.addr != p.dst and !isBroadcast(p.dst)) continue;
         if (sock.peer_port != 0 and (sock.peer_addr != p.src or sock.peer_port != u.src_port)) continue;
-        sock.push(p.src, u.src_port, u.data);
+        sock.push(p.src, u.src_port, p.dst, u.data);
         if (sock.on_change) |f| f(sock.ctx);
         _ = sock.waiting.wakeAll();
         return;
@@ -494,7 +494,8 @@ pub const Udp = struct {
     peer_addr: Ip = 0,
     peer_port: u16 = 0,
     /// The queue: records of a length (2 bytes), the sender's address (4)
-    /// and port (2), then the data.
+    /// and port (2), the address it was sent to (4; for `IP_PKTINFO`),
+    /// then the data.
     queue: []u8 = &.{},
     head: usize = 0,
     len: usize = 0,
@@ -509,7 +510,7 @@ pub const Udp = struct {
     /// identifier its requests carry, by which their replies find it.
     echo: bool = false,
 
-    const RECORD = 8;
+    const RECORD = 12;
 
     fn put(self: *Udp, at: usize, bytes: []const u8) void {
         for (bytes, 0..) |b, i| self.queue[(at + i) % self.queue.len] = b;
@@ -519,12 +520,13 @@ pub const Udp = struct {
         for (bytes, 0..) |*b, i| b.* = self.queue[(at + i) % self.queue.len];
     }
 
-    fn push(self: *Udp, src: Ip, src_port: u16, data: []const u8) void {
+    fn push(self: *Udp, src: Ip, src_port: u16, dst: Ip, data: []const u8) void {
         if (self.len + RECORD + data.len > self.queue.len) return drop();
         var record: [RECORD]u8 = undefined;
         std.mem.writeInt(u16, record[0..2], @intCast(data.len), .little);
         std.mem.writeInt(u32, record[2..6], src, .little);
         std.mem.writeInt(u16, record[6..8], src_port, .little);
+        std.mem.writeInt(u32, record[8..12], dst, .little);
         const tail = (self.head + self.len) % self.queue.len;
         self.put(tail, &record);
         self.put(tail + RECORD, data);
@@ -544,11 +546,13 @@ pub const Udp = struct {
             self.head = (self.head + RECORD + size) % self.queue.len;
             self.len -= RECORD + size;
         }
-        return .{ .len = n, .full_len = size, .addr = std.mem.readInt(u32, record[2..6], .little), .port = std.mem.readInt(u16, record[6..8], .little) };
+        return .{ .len = n, .full_len = size, .addr = std.mem.readInt(u32, record[2..6], .little), .port = std.mem.readInt(u16, record[6..8], .little), .dst = std.mem.readInt(u32, record[8..12], .little) };
     }
 };
 
-pub const Datagram = struct { len: usize, full_len: usize, addr: Ip, port: u16 };
+/// A datagram taken: the bytes given (`len`) of its `full_len`, who sent
+/// it, and the address it was sent to (`dst`).
+pub const Datagram = struct { len: usize, full_len: usize, addr: Ip, port: u16, dst: Ip = 0 };
 
 var udp_socks: [UDP_SOCKETS]Udp = @splat(.{});
 
@@ -658,6 +662,13 @@ pub fn udpConnect(u: *Udp, addr: Ip, port: u16) UdpError!void {
 /// Send `data` from `u` to `dst`:`port`; a port is chosen for `u` if it
 /// has none. From a thread (ARP may be asked).
 pub fn udpSendFrom(u: *Udp, dst: Ip, port: u16, data: []const u8) UdpError!void {
+    return udpSendVia(u, 0, dst, port, data);
+}
+
+/// `udpSendFrom`, from the address `src` (0: the one the route gives):
+/// one of ours, as `IP_PKTINFO` asks for it (`BadSource` for a loopback
+/// address to the card).
+pub fn udpSendVia(u: *Udp, src: Ip, dst: Ip, port: u16, data: []const u8) UdpError!void {
     const held = lock.acquire();
     defer unlock(held);
     if (data.len > UDP_MAX) return error.TooLong;
@@ -666,7 +677,30 @@ pub fn udpSendFrom(u: *Udp, dst: Ip, port: u16, data: []const u8) UdpError!void 
         return error.Refused;
     }
     if (u.port == 0) try udpBindLocked(u, 0, 0);
-    return udpSendLocked(dst, u.port, port, data);
+    return udpSendFromLocked(src, dst, u.port, port, data);
+}
+
+/// Interface numbers, as a program sees them (`IP_PKTINFO`'s
+/// `ipi_ifindex`): the loopback interface, and the card, as Linux numbers
+/// them on a machine with one card.
+pub const LOOPBACK_IFINDEX = 1;
+pub const CARD_IFINDEX = 2;
+
+/// What `IP_PKTINFO` says of a datagram that came to `dst`: the interface
+/// (the loopback one for 127.0.0.0/8; the card for the machine's own
+/// address, as Linux says also when it came over loopback), and the
+/// address an answer goes from (`ipi_spec_dst`: `dst`, or for a broadcast
+/// the machine's address).
+pub fn arrivalInfo(dst: Ip) struct { ifindex: u32, spec_dst: Ip } {
+    return .{
+        .ifindex = if (isLoopback(dst)) LOOPBACK_IFINDEX else CARD_IFINDEX,
+        .spec_dst = if (isBroadcast(dst)) address else dst,
+    };
+}
+
+/// Whether there is an interface numbered `ifindex` (`IP_PKTINFO`).
+pub fn hasInterface(ifindex: u32) bool {
+    return ifindex == LOOPBACK_IFINDEX or (ifindex == CARD_IFINDEX and device != null);
 }
 
 /// The next datagram that came for `u`, without waiting; null if none.
@@ -735,6 +769,9 @@ pub const UdpError = error{
     OutOfMemory,
     /// The peer's machine said nobody has the port (ICMP).
     Refused,
+    /// A source address that cannot be used for that destination
+    /// (`IP_PKTINFO`).
+    BadSource,
 };
 
 /// Have `handler` take the datagrams that come for `port`.
@@ -771,33 +808,43 @@ pub fn udpSend(dst: Ip, src_port: u16, dst_port: u16, data: []const u8) UdpError
 }
 
 fn udpSendLocked(dst: Ip, src_port: u16, dst_port: u16, data: []const u8) UdpError!void {
+    return udpSendFromLocked(0, dst, src_port, dst_port, data);
+}
+
+/// `udpSendLocked` from the address `chosen` (0: the route's; else one of
+/// ours, which `IP_PKTINFO` checked).
+fn udpSendFromLocked(chosen: Ip, dst: Ip, src_port: u16, dst_port: u16, data: []const u8) UdpError!void {
     const udp_at = packet.ETH_HEADER + packet.IP_HEADER;
     if (data.len > UDP_MAX) return error.TooLong;
     // To ourselves: through the loopback queue, card or no card.
     if (isLocal(dst)) {
-        const src = if (isLoopback(dst)) packet.ip(127, 0, 0, 1) else address;
+        const src = if (chosen != 0) chosen else if (isLoopback(dst)) packet.ip(127, 0, 0, 1) else address;
         if (data.len > LOOP_MAX - packet.IP_HEADER - packet.UDP_HEADER) return loopSendUdp(src, dst, src_port, dst_port, data);
         const len = packet.writeUdp(out[udp_at..], src, dst, src_port, dst_port, data);
         return ipSend(null, src, dst, packet.PROTO_UDP, len);
     }
+    // (A loopback address never goes on the wire: Linux says `EINVAL`.)
+    if (chosen != 0 and isLoopback(chosen)) return error.BadSource;
     const dev = device orelse return error.NoDevice;
     const mac = if (isBroadcast(dst))
         packet.BROADCAST
     else
         resolveLocked(dev, nextHop(dst) orelse return error.NoRoute, 1000) orelse return error.NoRoute;
+    // (The address now: ARP's wait let the lock go.)
+    const src = address;
     if (packet.UDP_HEADER + data.len <= packet.FRAGMENT_ROOM) {
-        const len = packet.writeUdp(out[udp_at..], address, dst, src_port, dst_port, data);
-        return ipSend(mac, address, dst, packet.PROTO_UDP, len);
+        const len = packet.writeUdp(out[udp_at..], src, dst, src_port, dst_port, data);
+        return ipSend(mac, src, dst, packet.PROTO_UDP, len);
     }
     // Longer than a frame: in fragments of 1480 bytes, one frame each,
     // all with one identification. (If the card's queue is full on the
     // way, the rest is lost, and with it the datagram: UDP may lose it.)
     var header: [packet.UDP_HEADER]u8 = undefined;
-    packet.writeUdpHeader(&header, address, dst, src_port, dst_port, data);
+    packet.writeUdpHeader(&header, src, dst, src_port, dst_port, data);
     const id = nextId();
     var pieces: packet.Fragments = .{ .len = packet.UDP_HEADER + data.len };
     while (pieces.next()) |piece| {
-        const len = packet.writeFragment(out[packet.ETH_HEADER..], address, dst, packet.PROTO_UDP, id, piece, &header, data);
+        const len = packet.writeFragment(out[packet.ETH_HEADER..], src, dst, packet.PROTO_UDP, id, piece, &header, data);
         packet.writeEthernet(&out, mac, dev.mac, packet.ETHERTYPE_IPV4);
         sendFrame(dev, out[0..@max(packet.ETH_HEADER + len, packet.ETH_MIN_FRAME)]);
     }
@@ -1100,7 +1147,7 @@ fn icmpIn(p: packet.Ipv4, from_mac: ?packet.Mac) void {
             // ICMP message whole, header first, as Linux gives it.
             for (&udp_socks) |*sock| {
                 if (!sock.used or !sock.echo or sock.port != e.id) continue;
-                sock.push(p.src, 0, p.payload);
+                sock.push(p.src, 0, p.dst, p.payload);
                 if (sock.on_change) |f| f(sock.ctx);
                 _ = sock.waiting.wakeAll();
             }
@@ -2596,16 +2643,60 @@ pub fn tcpShutdown(cn: *Conn) void {
     tcpPump(cn);
 }
 
+/// A close with `SO_LINGER` and a time (`ms`): our side is closed now,
+/// and the caller waits until the peer has acknowledged everything to
+/// our FIN, at most `ms`, or until a signal (Linux's
+/// `sk_stream_wait_close`: while in FIN-WAIT-1, CLOSING or LAST-ACK).
+/// When the time is up the connection goes on being closed in order,
+/// as on Linux, not reset. False, and nothing done, if there is data
+/// nobody read: that close is a reset (`tcpRelease`).
+pub fn tcpLinger(cn: *Conn, ms: u64) bool {
+    const held = connLock(cn);
+    defer connUnlock(cn, held);
+    if (cn.c.readable() != 0) return false;
+    cn.c.close();
+    tcpPump(cn);
+    const until = deadline(ms);
+    while (cn.c.state == .fin_wait_1 or cn.c.state == .closing or cn.c.state == .last_ack) {
+        const more = tcpWait(&cn.waiting, &cn.lock, until) catch break; // a signal
+        if (!more) break; // the time is up
+    }
+    return true;
+}
+
 /// Let go of `cn`: what is queued is still sent, then our side is closed
 /// in order, and the slot is freed when the protocol is done. If there
 /// is data the caller never read, the peer is reset instead (it is told
 /// that what it sent was not taken, as Linux does).
 pub fn tcpClose(cn: *Conn) void {
+    tcpRelease(cn, .orderly);
+}
+
+/// How a connection is let go of (`tcpRelease`).
+pub const Release = enum {
+    /// `tcpClose`: in order, or a reset if there is data nobody read.
+    orderly,
+    /// A reset now, and what was queued to send dropped: `SO_LINGER` with
+    /// no time (Linux's `tcp_disconnect`). Not for a connection still
+    /// opening: that one simply ends, as on Linux.
+    reset,
+    /// After `tcpLinger`: our side was closed then, and what came since
+    /// is no reason for a reset (Linux looked for unread data before
+    /// its FIN, not after).
+    lingered,
+};
+
+/// Let go of `cn` (the caller's hold on it) the way `how` says.
+pub fn tcpRelease(cn: *Conn, how: Release) void {
     {
         const held = connLock(cn);
         defer connUnlock(cn, held);
         cn.on_change = null;
-        if (cn.c.readable() != 0) cn.c.abort() else cn.c.close();
+        switch (how) {
+            .orderly => if (cn.c.readable() != 0) cn.c.abort() else cn.c.close(),
+            .reset => cn.c.abort(),
+            .lingered => cn.c.close(),
+        }
         {
             const st = lock.acquire();
             defer lock.release(st);

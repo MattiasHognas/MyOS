@@ -452,11 +452,30 @@ fn socketOptions() TestError!void {
     try expectFootprint(memory);
 }
 
+/// `SO_LINGER` from ring 3: a reset with no time, a close that waits for
+/// what was sent to be taken, one whose time runs out first, and an end
+/// of the process that does not wait; nothing left behind.
+fn socketLinger() TestError!void {
+    root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    defer root.kernel.net.stack.tcp_config = .{};
+    _ = helpers.runProgram("/test/linger"); // warm up: the heap may grow
+    try check(helpers.networkTcpSettled());
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/linger") orelse return error.Failed;
+    if (code != 0) report("/test/linger failed check", code);
+    try check(code == 0);
+    try check(helpers.networkTcpSettled());
+    try expectFootprint(memory);
+}
+
 /// `SO_RCVTIMEO` and `SO_SNDTIMEO`: calls that wait give up after their
 /// time, on UDP, TCP and Unix-domain sockets; nothing left behind.
 fn socketTimeouts() TestError!void {
     root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
     defer root.kernel.net.stack.tcp_config = .{};
+    // A peer that is not there, for `connect`'s timeout.
+    root.kernel.net.stack.tcp_lose_to = root.kernel.net.packet.ip(127, 0, 0, 9);
+    defer root.kernel.net.stack.tcp_lose_to = 0;
     _ = helpers.runProgram("/test/timeouts"); // warm up: the heap may grow
     try check(helpers.networkTcpSettled());
     const memory = helpers.footprint();
@@ -3709,8 +3728,9 @@ fn runCases() noreturn {
         .{ .name = "UDP longer than a frame: whole over loopback, in fragments to the host and back, put together in any order, dropped on overlap", .func = networkUdpLarge },
         .{ .name = "the network as a grant: only what was allowed, for a process and its children; never widened (ring 3)", .func = networkGrant },
         .{ .name = "Unix-domain sockets: pairs, paths and abstract names, datagrams, credentials, epoll (ring 3)", .func = unixSockets },
-        .{ .name = "messages in pieces and several at once: sendmsg, recvmsg, sendmmsg, recvmmsg, FIONREAD (ring 3)", .func = socketMessages },
-        .{ .name = "socket timeouts: receives, accept and sends give up after SO_RCVTIMEO and SO_SNDTIMEO (ring 3)", .func = socketTimeouts },
+        .{ .name = "messages in pieces and several at once: sendmsg, recvmsg, sendmmsg, recvmmsg, FIONREAD, recvmmsg's timeout, MSG_TRUNC, IP_PKTINFO (ring 3)", .func = socketMessages },
+        .{ .name = "socket timeouts: receives, accept, sends and connect give up after SO_RCVTIMEO and SO_SNDTIMEO (ring 3)", .func = socketTimeouts },
+        .{ .name = "SO_LINGER: a reset, a close that waits, one whose time runs out, an end that does not wait (ring 3)", .func = socketLinger },
         .{ .name = "socket options: the keepalive times, a silent peer given up, listen's backlog (ring 3 and the host)", .func = socketOptions },
         .{ .name = "names looked up by musl's and glibc's getaddrinfo, through /etc/resolv.conf and a name server on the loopback address", .func = nameLookup },
         .{ .name = "a web server in Go (net/http) answers the host through a forwarded port", .func = goHttpServer },

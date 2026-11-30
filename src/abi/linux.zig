@@ -494,6 +494,8 @@ pub const E = enum(u16) {
     NETUNREACH = 101,
     /// The peer reset the connection.
     CONNRESET = 104,
+    /// No buffer room for it (a control message longer than one may be).
+    NOBUFS = 105,
     /// The socket is connected already.
     ISCONN = 106,
     /// The socket is not connected.
@@ -1221,6 +1223,9 @@ pub const IP = struct {
     /// Errors that come back for what a socket sent (ICMP) are to be
     /// reported to it.
     pub const RECVERR = 11;
+    /// Each datagram received says where it came to: a control message
+    /// of this type (`struct in_pktinfo`); one sent picks its source.
+    pub const PKTINFO = 8;
 };
 
 /// Option levels and options (`setsockopt`, `getsockopt`).
@@ -1268,6 +1273,10 @@ pub const MSG = struct {
     /// `recvmmsg`: wait for the first message only.
     pub const WAITFORONE = 0x10000;
     /// In a received message's flags: control messages did not fit.
+    /// `recv`: a datagram's whole length is the answer, also when it did
+    /// not fit; a stream's bytes are taken and not stored. In a received
+    /// message's flags: the datagram did not fit.
+    pub const TRUNC = 0x20;
     pub const CTRUNC = 8;
     /// `recvmsg`: descriptors received are closed on `execve`.
     pub const CMSG_CLOEXEC = 0x4000_0000;
@@ -1343,6 +1352,14 @@ pub const NetRule = extern struct {
 /// Who is at the other end of a Unix-domain socket (`SO_PEERCRED`,
 /// `struct ucred`).
 pub const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
+
+/// `struct in_pktinfo` (`IP_PKTINFO`): the interface, the local address an
+/// answer goes from, and the address the datagram was sent to (both in
+/// network order).
+pub const InPktinfo = extern struct { ifindex: i32 = 0, spec_dst: [4]u8 = @splat(0), addr: [4]u8 = @splat(0) };
+
+/// `SO_LINGER`'s value (`struct linger`): on or off, and seconds.
+pub const Linger = extern struct { onoff: i32 = 0, linger: i32 = 0 };
 
 /// A Unix-domain socket address (`struct sockaddr_un`): a path ending in
 /// a NUL, or an abstract name (the first byte of `path` is 0).

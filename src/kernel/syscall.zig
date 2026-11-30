@@ -2721,6 +2721,10 @@ fn sysClose(fd: u64) u64 {
         break :blk of;
     };
     proc.descriptorClosed(p, of);
+    // The last of a socket with `SO_LINGER`: the close may wait first.
+    // (Nobody else can take this file any more; one in a call on it now
+    // lets it go without waiting.)
+    if (of.kind == .socket and @atomicLoad(u32, &of.refs, .acquire) == 1 and !thread.dying()) ksocket.lingerBeforeClose(of.socket);
     putFile(of); // the descriptor's reference; a call in flight keeps its own
     return 0;
 }
@@ -3476,18 +3480,20 @@ fn unixSendTo(of: *OpenFile, u: *kunix.Unix, ptr: u64, count: u64, flags: u64, a
 }
 
 /// `recvfrom` on a datagram socket of the Unix domain: the datagram, and
-/// the name of the socket that sent it.
+/// the name of the socket that sent it (`addr` 0: not asked for). With
+/// `MSG_TRUNC` the datagram's whole length is the answer, as on Linux.
 fn unixRecvFrom(of: *OpenFile, u: *kunix.Unix, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr: u64) u64 {
     const len = @min(count, kunix.DGRAM_MAX);
     if (!user_range.valid(ptr, len)) return err(.FAULT);
     const data = heap.allocator.alloc(u8, @intCast(@max(len, 1))) catch return err(.NOMEM);
     defer heap.allocator.free(data);
     var from: kunix.Name = .{};
+    var full: usize = 0;
     const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
-    const n = kunix.recvFrom(u, data[0..@intCast(len)], &from, nonblock, flags & abi.MSG.PEEK != 0) catch |e| return err(ksocket.unixError(e));
+    const n = kunix.recvFrom(u, data[0..@intCast(len)], &from, nonblock, flags & abi.MSG.PEEK != 0, &full) catch |e| return err(ksocket.unixError(e));
     uaccess.copyToUser(ptr, data[0..n]) catch return err(.FAULT);
     if (!unixNameToUser(from, addr, len_ptr)) return err(.FAULT);
-    return n;
+    return if (flags & abi.MSG.TRUNC != 0) full else n;
 }
 
 /// `socketpair(domain, type, protocol, fds)`: two sockets of the Unix
@@ -3605,7 +3611,9 @@ fn sysConnect(fd: u64, addr: u64, len: u64) u64 {
             .target => |t| t,
             .err => |e| return e,
         };
-        kunix.connect(u, target, nonblocking(of)) catch |e| return err(ksocket.unixError(e));
+        // (Waiting for room in the listener's queue: `SO_SNDTIMEO`, then
+        // `EAGAIN`, as on Linux.)
+        kunix.connect(u, target, nonblocking(of), socketDeadline(of, 0, of.socket.send_timeout_ms)) catch |e| return err(ksocket.unixError(e));
         return 0;
     }
     const name = switch (sockaddrFromUser(addr, len)) {
@@ -3614,7 +3622,7 @@ fn sysConnect(fd: u64, addr: u64, len: u64) u64 {
     };
     // (No address is this machine: the loopback one, as `connect` takes it.)
     if (!proc.netAllows(knetgrant.CONNECT, if (name.addr == 0) 0x7F00_0001 else name.addr, name.port)) return err(.ACCES);
-    return if (ksocket.connect(of.socket, name.addr, name.port, nonblocking(of))) |e| err(e) else 0;
+    return if (ksocket.connect(of.socket, name.addr, name.port, nonblocking(of), of.socket.send_timeout_ms)) |e| err(e) else 0;
 }
 
 /// The most of a program's buffer that is copied through the kernel's
@@ -3685,7 +3693,15 @@ fn recvOn(of: *OpenFile, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr: u
 }
 
 fn recvMsgOn(of: *OpenFile, msg_ptr: u64, msg: abi.MsgHdr, flags: u64) u64 {
-    const deadline = socketDeadline(of, flags, of.socket.recv_timeout_ms) orelse return recvMsgOnNow(of, msg_ptr, msg, flags);
+    return recvMsgOnUntil(of, msg_ptr, msg, flags, null);
+}
+
+/// `recvMsgOn`, waiting until `limit` at the latest (ticks; `recvmmsg`'s
+/// timeout) as well as for the socket's own timeout.
+fn recvMsgOnUntil(of: *OpenFile, msg_ptr: u64, msg: abi.MsgHdr, flags: u64, limit: ?u64) u64 {
+    const own = socketDeadline(of, flags, of.socket.recv_timeout_ms);
+    const waits = !nonblocking(of) and flags & abi.MSG.DONTWAIT == 0;
+    const deadline = (if (own) |o| (if (limit) |l| @min(o, l) else o) else if (waits) limit else null) orelse return recvMsgOnNow(of, msg_ptr, msg, flags);
     while (true) {
         const r = recvMsgOnNow(of, msg_ptr, msg, flags | abi.MSG.DONTWAIT);
         if (r != err(.AGAIN)) return r;
@@ -3770,12 +3786,19 @@ fn socketSendNow(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
 }
 
 /// `read` and `recv` on a socket: what has come, up to `count` bytes.
+/// `MSG_TRUNC`: of a datagram, its whole length is the answer; of a TCP
+/// stream, the bytes are taken and not stored (the buffer is not looked
+/// at), as on Linux. A stream of the Unix domain reads them, as Linux's.
 fn socketRecvNow(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
     const len = @min(count, abi.MAX_RW_COUNT);
-    if (!user_range.valid(ptr, len)) return err(.FAULT);
+    if (of.socket.unix) |u| {
+        if (u.kind == .dgram) return unixRecvFrom(of, u, ptr, count, flags, 0, 0);
+    }
     const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
     const peek = flags & abi.MSG.PEEK != 0;
-    if (ksocket.isDatagram(of.socket)) return datagramRecv(of, ptr, len, nonblock, peek, null);
+    if (flags & abi.MSG.TRUNC != 0 and of.socket.unix == null and !ksocket.isDatagram(of.socket)) return streamDiscard(of, len, nonblock, peek);
+    if (!user_range.valid(ptr, len)) return err(.FAULT);
+    if (ksocket.isDatagram(of.socket)) return datagramRecv(of, ptr, len, flags, null, null);
     const piece = heap.allocator.alloc(u8, @intCast(@min(@max(len, 1), SOCKET_PIECE))) catch return err(.NOMEM);
     defer heap.allocator.free(piece);
     switch (ksocket.recv(of.socket, piece[0..@intCast(@min(len, piece.len))], nonblock, peek)) {
@@ -3788,6 +3811,25 @@ fn socketRecvNow(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
     }
 }
 
+/// `recv` with `MSG_TRUNC` on a TCP socket: up to `len` bytes of what has
+/// come taken (with `peek` only counted) and not stored; how many.
+fn streamDiscard(of: *OpenFile, len: u64, nonblock: bool, peek: bool) u64 {
+    const piece = heap.allocator.alloc(u8, @intCast(@min(@max(len, 1), SOCKET_PIECE))) catch return err(.NOMEM);
+    defer heap.allocator.free(piece);
+    var done: u64 = 0;
+    while (true) {
+        // The first piece may wait; after it, what is there now. (A look
+        // sees one piece's worth at the most.)
+        switch (ksocket.recv(of.socket, piece[0..@intCast(@min(len - done, piece.len))], nonblock or done != 0, peek)) {
+            .n => |n| {
+                done += n;
+                if (n == 0 or peek or done == len) return done;
+            },
+            .err => |e| return if (done != 0) done else err(e),
+        }
+    }
+}
+
 /// One datagram from the program's `count` bytes at `ptr`, to `to` or
 /// the socket's peer. `EMSGSIZE` if it does not fit one.
 fn datagramSend(of: *OpenFile, ptr: u64, count: u64, to: ?ksocket.Name) u64 {
@@ -3797,23 +3839,35 @@ fn datagramSend(of: *OpenFile, ptr: u64, count: u64, to: ?ksocket.Name) u64 {
     const data = heap.allocator.alloc(u8, @max(len, 1)) catch return err(.NOMEM);
     defer heap.allocator.free(data);
     uaccess.copyFromUser(data[0..len], ptr) catch return err(.FAULT);
-    return switch (ksocket.sendTo(of.socket, data[0..len], to)) {
+    return switch (ksocket.sendTo(of.socket, data[0..len], to, 0)) {
         .n => |n| n,
         .err => |e| err(e),
     };
 }
 
-/// The next datagram into the program's buffer; its sender in `from`.
-fn datagramRecv(of: *OpenFile, ptr: u64, len: u64, nonblock: bool, peek: bool, from: ?*ksocket.Name) u64 {
+/// The next datagram of a network socket into the program's buffer, with
+/// `flags` (`MSG_DONTWAIT`, `MSG_PEEK`, `MSG_TRUNC`); its sender in
+/// `from`, the rest of what is known of it in `arrival`.
+fn datagramRecv(of: *OpenFile, ptr: u64, len: u64, flags: u64, from: ?*ksocket.Name, arrival: ?*ksocket.Arrival) u64 {
+    const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
     const data = heap.allocator.alloc(u8, @intCast(@max(@min(len, knet.UDP_MAX), 1))) catch return err(.NOMEM);
     defer heap.allocator.free(data);
-    switch (ksocket.recvFrom(of.socket, data[0..@intCast(@min(len, data.len))], nonblock, peek, from)) {
+    var got: ksocket.Arrival = .{};
+    switch (ksocket.recvFrom(of.socket, data[0..@intCast(@min(len, data.len))], nonblock, flags & abi.MSG.PEEK != 0, from, &got)) {
         .n => |n| {
             uaccess.copyToUser(ptr, data[0..n]) catch return err(.FAULT);
-            return n;
+            if (arrival) |a| a.* = got;
+            return truncAnswer(of, n, got.full_len, flags);
         },
         .err => |e| return err(e),
     }
+}
+
+/// What a receive of a network datagram answers: what was stored (`n`),
+/// or with `MSG_TRUNC` the datagram's whole length (`full`), as Linux's
+/// UDP does (its ICMP echo sockets do not).
+fn truncAnswer(of: *OpenFile, n: usize, full: usize, flags: u64) u64 {
+    return if (flags & abi.MSG.TRUNC != 0 and !of.socket.echo) full else n;
 }
 
 /// `sendto`: on a stream socket, `send` (the address is not looked at);
@@ -3863,14 +3917,14 @@ fn sysRecvFrom(fd: u64, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr: u6
 /// `recvfrom` on the socket `of`.
 fn recvOnNow(of: *OpenFile, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr: u64) u64 {
     if (of.socket.unix) |u| {
-        if (u.kind == .dgram and addr != 0) return unixRecvFrom(of, u, ptr, count, flags, addr, len_ptr);
+        if (u.kind == .dgram) return unixRecvFrom(of, u, ptr, count, flags, addr, len_ptr);
         return socketRecv(of, ptr, count, flags);
     }
     if (ksocket.isDatagram(of.socket)) {
         const len = @min(count, abi.MAX_RW_COUNT);
         if (!user_range.valid(ptr, len)) return err(.FAULT);
         var from: ksocket.Name = .{ .addr = 0, .port = 0 };
-        const got = datagramRecv(of, ptr, len, nonblocking(of) or flags & abi.MSG.DONTWAIT != 0, flags & abi.MSG.PEEK != 0, &from);
+        const got = datagramRecv(of, ptr, len, flags, &from, null);
         if (got <= abi.MAX_RW_COUNT and !sockaddrToUser(from, addr, len_ptr)) return err(.FAULT);
         return got;
     }
@@ -3896,22 +3950,27 @@ const MESSAGE_MAX = 64 * 1024;
 
 /// `sendmsg` on the socket `of`: the message `msg` describes, from its
 /// pieces of memory in order, to the address it names (a datagram
-/// socket) or the peer. Control messages are not taken yet (`EINVAL`):
-/// passing descriptors along is an open task.
+/// socket) or the peer. Control messages: descriptors passed along over
+/// the Unix domain (`SCM_RIGHTS`), the source of a datagram of the
+/// network (`IP_PKTINFO`; `netControl`).
 fn sendMsgOnNow(of: *OpenFile, msg: abi.MsgHdr, flags: u64) u64 {
     if (msg.iov_len > abi.IOV_MAX) return err(.MSGSIZE);
+    var src: knet.Ip = 0;
     if (msg.control != 0 and msg.control_len != 0) {
-        // Descriptors passed along, over a socket of the Unix domain. No
-        // control messages for the network's sockets yet.
-        const u = of.socket.unix orelse return err(.INVAL);
-        const parcel = switch (parcelFromUser(msg.control, msg.control_len)) {
-            .parcel => |p| p,
+        if (of.socket.unix) |u| {
+            // Descriptors passed along, over a socket of the Unix domain.
+            const parcel = switch (parcelFromUser(msg.control, msg.control_len)) {
+                .parcel => |p| p,
+                .err => |e| return e,
+            };
+            if (parcel) |pc| return sendWithParcel(of, u, msg, flags, pc);
+        } else switch (netControl(of, msg.control, msg.control_len)) {
+            .src => |s| src = s,
             .err => |e| return e,
-        };
-        if (parcel) |pc| return sendWithParcel(of, u, msg, flags, pc);
+        }
     }
-    // One piece, as nearly always: `sendto`.
-    if (msg.iov_len <= 1) {
+    // One piece, as nearly always: `sendto`. (Not with a source chosen.)
+    if (msg.iov_len <= 1 and src == 0) {
         const v: abi.IoVec = if (msg.iov_len == 0) .{ .base = 0, .len = 0 } else readIoVec(msg.iov, 0) orelse return err(.FAULT);
         return sendOn(of, v.base, v.len, flags, msg.name, msg.name_len);
     }
@@ -3964,25 +4023,86 @@ fn sendMsgOnNow(of: *OpenFile, msg: abi.MsgHdr, flags: u64) u64 {
     if (to) |t| {
         if (!proc.netAllows(knetgrant.CONNECT, if (t.addr == 0) 0x7F00_0001 else t.addr, t.port)) return err(.ACCES);
     }
-    return switch (ksocket.sendTo(of.socket, whole, to)) {
+    return switch (ksocket.sendTo(of.socket, whole, to, src)) {
         .n => |n| n,
         .err => |e| err(e),
     };
 }
 
+/// Write one control message (`level`, `type`, `data`) into the `room`
+/// bytes at `control` of a `recvmsg`, as Linux's `put_cmsg` does: none
+/// if there is no room for its header, cut to the room there is if
+/// there is not enough for all of it (its length then says what was
+/// written), and either way marked cut. The control bytes used (with
+/// the padding after it, if there is room for that); null if the
+/// program's memory could not be written.
+fn putCmsg(control: u64, room: u64, level: i32, kind: i32, data: []const u8) ?struct { len: u64, truncated: bool } {
+    const head = @sizeOf(abi.CmsgHdr);
+    if (control == 0 or room < head) return .{ .len = 0, .truncated = true };
+    const full = head + data.len;
+    const len = @min(full, room);
+    if (!toUser(control, abi.CmsgHdr{ .len = len, .level = level, .type = kind })) return null;
+    uaccess.copyToUser(control + head, data[0..@intCast(len - head)]) catch return null;
+    return .{ .len = @min(std.mem.alignForward(u64, full, 8), room), .truncated = len < full };
+}
+
+/// The most control bytes `sendmsg` reads on a socket of the network
+/// (Linux's `optmem_max`): `ENOBUFS` above it.
+const CONTROL_MAX = 20480;
+
+/// The control messages of a `sendmsg` on a socket of the network, at
+/// `control` (`len` bytes), walked as Linux walks them (`CMSG_NXTHDR`;
+/// fewer bytes than a header are none at all; `EINVAL` for a header
+/// whose length is wrong). A datagram socket takes `IP_PKTINFO` (exactly
+/// one `struct in_pktinfo`): its `ipi_spec_dst`, if not 0, is the address
+/// the datagram goes from, one of ours (`EINVAL` otherwise), and its
+/// `ipi_ifindex` an interface there is (`ENODEV`); the route is still
+/// the destination's. Other messages of the IP level and of the socket
+/// level are not known here (`EINVAL`: Linux takes some, such as
+/// `IP_TTL`); those of other levels are passed over, as on Linux. A TCP
+/// socket looks at the socket level's only, as Linux's does. The
+/// source, or 0.
+fn netControl(of: *OpenFile, control: u64, len: u64) union(enum) { src: knet.Ip, err: u64 } {
+    if (len > CONTROL_MAX) return .{ .err = err(.NOBUFS) };
+    const head = @sizeOf(abi.CmsgHdr);
+    const datagrams = ksocket.isDatagram(of.socket);
+    var src: knet.Ip = 0;
+    var at: u64 = 0;
+    while (len - at >= head) {
+        const h = fromUser(abi.CmsgHdr, control + at) orelse return .{ .err = err(.FAULT) };
+        if (h.len < head or h.len > len - at) return .{ .err = err(.INVAL) };
+        if (h.level == abi.SOL.SOCKET) return .{ .err = err(.INVAL) };
+        if (datagrams and h.level == abi.IPPROTO.IP) {
+            if (h.type != abi.IP.PKTINFO or h.len != head + @sizeOf(abi.InPktinfo)) return .{ .err = err(.INVAL) };
+            const info = fromUser(abi.InPktinfo, control + at + head) orelse return .{ .err = err(.FAULT) };
+            if (info.ifindex < 0 or (info.ifindex != 0 and !knet.hasInterface(@intCast(info.ifindex)))) return .{ .err = err(.NODEV) };
+            const want = std.mem.readInt(u32, &info.spec_dst, .big);
+            if (want != 0 and !knet.isLoopback(want) and want != knet.address) return .{ .err = err(.INVAL) };
+            src = want;
+        }
+        const next = std.mem.alignForward(u64, h.len, 8);
+        if (next > len - at) break;
+        at += next;
+    }
+    return .{ .src = src };
+}
+
 /// `recvmsg` on the socket `of`: a message into the pieces of memory the
 /// header at `msg_ptr` (read into `msg`) names, in order, and its
 /// sender's address if asked for. The header gets back the address's
-/// length, no control messages (none are made yet) and no flags.
+/// length, the control messages (descriptors passed along, `IP_PKTINFO`)
+/// and the flags: `MSG_TRUNC` for a datagram that did not fit,
+/// `MSG_CTRUNC` for control messages that did not.
 fn recvMsgOnNow(of: *OpenFile, msg_ptr: u64, msg: abi.MsgHdr, flags: u64) u64 {
     if (msg.iov_len > abi.IOV_MAX) return err(.MSGSIZE);
     const name_len_ptr = msg_ptr + @offsetOf(abi.MsgHdr, "name_len");
     var n: u64 = 0;
     var control_len: u64 = 0;
     var msg_flags: i32 = 0;
-    if (msg.iov_len <= 1 and of.socket.unix == null) {
-        // One piece, as nearly always: `recvfrom`. (Not for a socket of
-        // the Unix domain: descriptors may come with its messages.)
+    if (msg.iov_len <= 1 and of.socket.unix == null and !ksocket.isDatagram(of.socket)) {
+        // One piece of a TCP stream, as nearly always: `recvfrom`. (Not
+        // for datagrams, which may not fit, nor for the Unix domain:
+        // descriptors may come with its messages.)
         const v: abi.IoVec = if (msg.iov_len == 0) .{ .base = 0, .len = 0 } else readIoVec(msg.iov, 0) orelse return err(.FAULT);
         n = recvOn(of, v.base, v.len, flags, msg.name, name_len_ptr);
         if (n > abi.MAX_RW_COUNT) return n; // an error
@@ -4002,11 +4122,15 @@ fn recvMsgOnNow(of: *OpenFile, msg_ptr: u64, msg: abi.MsgHdr, flags: u64) u64 {
         const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
         const peek = flags & abi.MSG.PEEK != 0;
         var got: usize = 0;
+        // A datagram's whole length; a stream's bytes are not stored with
+        // `MSG_TRUNC` (TCP).
+        var full: usize = 0;
+        var store = true;
         if (of.socket.unix) |u| {
             var parcel: ?*kunix.Parcel = null;
             var from: kunix.Name = .{};
             got = (if (u.kind == .dgram)
-                kunix.recvFromWith(u, into, &from, nonblock, peek, &parcel)
+                kunix.recvFromWith(u, into, &from, nonblock, peek, &parcel, &full)
             else
                 kunix.recvWith(u, into, nonblock, peek, &parcel)) catch |e| return err(ksocket.unixError(e));
             // The descriptors that came with it, first: they are this
@@ -4018,30 +4142,48 @@ fn recvMsgOnNow(of: *OpenFile, msg_ptr: u64, msg: abi.MsgHdr, flags: u64) u64 {
             }
             if (u.kind == .dgram) {
                 if (!unixNameToUser(from, msg.name, name_len_ptr)) return err(.FAULT);
-            } else if (msg.name != 0 and !toUser(name_len_ptr, @as(u32, 0))) return err(.FAULT);
+                if (full > got) msg_flags |= abi.MSG.TRUNC;
+                n = if (flags & abi.MSG.TRUNC != 0) full else got;
+            } else {
+                if (msg.name != 0 and !toUser(name_len_ptr, @as(u32, 0))) return err(.FAULT);
+                n = got;
+            }
         } else if (ksocket.isDatagram(of.socket)) {
             var from: ksocket.Name = .{ .addr = 0, .port = 0 };
-            switch (ksocket.recvFrom(of.socket, into[0..@min(into.len, knet.UDP_MAX)], nonblock, peek, &from)) {
+            var arrival: ksocket.Arrival = .{};
+            switch (ksocket.recvFrom(of.socket, into[0..@min(into.len, knet.UDP_MAX)], nonblock, peek, &from, &arrival)) {
                 .n => |k| got = k,
                 .err => |e| return err(e),
             }
             if (!sockaddrToUser(from, msg.name, name_len_ptr)) return err(.FAULT);
+            if (arrival.full_len > got) msg_flags |= abi.MSG.TRUNC;
+            if (of.socket.pktinfo) {
+                const where = knet.arrivalInfo(arrival.dst);
+                var info: abi.InPktinfo = .{ .ifindex = @intCast(where.ifindex) };
+                std.mem.writeInt(u32, &info.spec_dst, where.spec_dst, .big);
+                std.mem.writeInt(u32, &info.addr, arrival.dst, .big);
+                const put = putCmsg(msg.control, msg.control_len, abi.IPPROTO.IP, abi.IP.PKTINFO, std.mem.asBytes(&info)) orelse return err(.FAULT);
+                control_len = put.len;
+                if (put.truncated) msg_flags |= abi.MSG.CTRUNC;
+            }
+            n = truncAnswer(of, got, arrival.full_len, flags);
         } else {
             switch (ksocket.recv(of.socket, into, nonblock, peek)) {
                 .n => |k| got = k,
                 .err => |e| return err(e),
             }
             if (msg.name != 0 and !toUser(name_len_ptr, @as(u32, 0))) return err(.FAULT);
+            store = flags & abi.MSG.TRUNC == 0;
+            n = got;
         }
         var at: usize = 0;
         for (0..pieces) |i| {
-            if (at == got) break;
+            if (at == got or !store) break;
             const v = readIoVec(msg.iov, i) orelse return err(.FAULT);
             const part: usize = @intCast(@min(v.len, got - at));
             uaccess.copyToUser(v.base, data[at..][0..part]) catch return err(.FAULT);
             at += part;
         }
-        n = got;
     }
     if (!toUser(msg_ptr + @offsetOf(abi.MsgHdr, "control_len"), control_len)) return err(.FAULT);
     if (!toUser(msg_ptr + @offsetOf(abi.MsgHdr, "flags"), msg_flags)) return err(.FAULT);
@@ -4215,12 +4357,30 @@ fn sysSendMMsg(fd: u64, vec: u64, count: u64, flags: u64) u64 {
 
 /// `recvmmsg(fd, vec, count, flags, timeout)`: several messages in one
 /// call; with `MSG_WAITFORONE` it waits for the first only. Each gets its
-/// length; returns how many came, or the first one's error. The timeout
-/// is not kept yet: only none is taken (`EINVAL` otherwise), so that a
-/// program that relies on one does not wait for ever unawares.
+/// length; returns how many came, or the first one's error.
+///
+/// The timeout (a `timespec`; `EINVAL` for what is no time) is looked at
+/// after each message, as on Linux: once it has run out, no more are
+/// taken, and what was left of it is written back when any came (zero:
+/// it ran out). Unlike Linux (where, as its manual says under BUGS, it
+/// is only looked at then, so that a call waiting for a message that
+/// never comes waits for ever), a wait ends at it too: when it is up the
+/// messages that came are the answer, or `EAGAIN` if none did, as a
+/// receive's own timeout (`SO_RCVTIMEO`) ends.
 fn sysRecvMMsg(fd: u64, vec: u64, count: u64, flags: u64, timeout: u64) u64 {
     if (lacks(fd, "read")) return err(.BADF);
-    if (timeout != 0) return err(.INVAL);
+    // When the time is up: in nanoseconds of the clock, and in ticks for
+    // the waits (rounded up: never earlier).
+    var end_ns: ?u64 = null;
+    var until: ?u64 = null;
+    if (timeout != 0) {
+        const ns = switch (userNanos(timeout)) {
+            .ns => |v| v,
+            .fail => |e| return e,
+        };
+        end_ns = futex.monotonicNanos() +| ns;
+        until = deadlineAfter(std.math.divCeil(u64, ns, timer.NS_PER_TICK) catch unreachable);
+    }
     const of = switch (socketFile(fd)) {
         .of => |o| o,
         .err => |e| return e,
@@ -4228,13 +4388,21 @@ fn sysRecvMMsg(fd: u64, vec: u64, count: u64, flags: u64, timeout: u64) u64 {
     defer putFile(of);
     const each = flags & ~@as(u64, abi.MSG.WAITFORONE);
     var got: u64 = 0;
-    while (got < @min(count, abi.IOV_MAX)) : (got += 1) {
-        const at = std.math.add(u64, vec, got * @sizeOf(abi.MMsgHdr)) catch return if (got == 0) err(.FAULT) else got;
-        const one = fromUser(abi.MMsgHdr, at) orelse return if (got == 0) err(.FAULT) else got;
+    const failed: ?u64 = while (got < @min(count, abi.IOV_MAX)) {
+        const at = std.math.add(u64, vec, got * @sizeOf(abi.MMsgHdr)) catch break err(.FAULT);
+        const one = fromUser(abi.MMsgHdr, at) orelse break err(.FAULT);
         const waiting = got == 0 or flags & abi.MSG.WAITFORONE == 0;
-        const n = recvMsgOn(of, at, one.hdr, if (waiting) each else each | abi.MSG.DONTWAIT);
-        if (n > abi.MAX_RW_COUNT) return if (got == 0) n else got;
-        if (!toUser(at + @offsetOf(abi.MMsgHdr, "len"), @as(u32, @intCast(n)))) return if (got == 0) err(.FAULT) else got;
+        const n = recvMsgOnUntil(of, at, one.hdr, if (waiting) each else each | abi.MSG.DONTWAIT, until);
+        if (n > abi.MAX_RW_COUNT) break n;
+        if (!toUser(at + @offsetOf(abi.MMsgHdr, "len"), @as(u32, @intCast(n)))) break err(.FAULT);
+        got += 1;
+        if (end_ns) |e| {
+            if (futex.monotonicNanos() >= e) break null;
+        }
+    } else null;
+    if (got == 0) return failed orelse 0;
+    if (end_ns) |e| {
+        if (!toUser(timeout, timeSpec(e -| futex.monotonicNanos()))) return err(.FAULT);
     }
     return got;
 }
@@ -4286,6 +4454,15 @@ fn sysSetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len: u64) u64 {
             if (name == abi.SO.RCVTIMEO or name == abi.SO.RCVTIMEO_NEW) of.socket.recv_timeout_ms = kept else of.socket.send_timeout_ms = kept;
             return 0;
         },
+        // A `struct linger`: kept for every kind of socket, as on Linux;
+        // what it does is `close`'s (TCP).
+        abi.SO.LINGER => {
+            if (len < @sizeOf(abi.Linger)) return err(.INVAL);
+            const l = fromUser(abi.Linger, value_ptr) orelse return err(.FAULT);
+            of.socket.linger_on = l.onoff != 0;
+            if (l.onoff != 0) of.socket.linger_s = l.linger;
+            return 0;
+        },
         else => {},
     };
     if (len < 4) return err(.INVAL);
@@ -4295,7 +4472,7 @@ fn sysSetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len: u64) u64 {
         // sizes, credentials with each message, address reuse.
         return switch (level) {
             abi.SOL.SOCKET => switch (name) {
-                abi.SO.SNDBUF, abi.SO.RCVBUF, abi.SO.REUSEADDR, abi.SO.PASSCRED, abi.SO.LINGER, abi.SO.KEEPALIVE => 0,
+                abi.SO.SNDBUF, abi.SO.RCVBUF, abi.SO.REUSEADDR, abi.SO.PASSCRED, abi.SO.KEEPALIVE => 0,
                 else => err(.NOPROTOOPT),
             },
             else => err(.NOPROTOOPT),
@@ -4308,7 +4485,7 @@ fn sysSetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len: u64) u64 {
             abi.SO.REUSEPORT => sock.reuse_port = value != 0,
             abi.SO.KEEPALIVE => ksocket.setKeepalive(sock, value != 0),
             // The buffers have one size; a wish for another is heard.
-            abi.SO.SNDBUF, abi.SO.RCVBUF, abi.SO.LINGER, abi.SO.BROADCAST => {},
+            abi.SO.SNDBUF, abi.SO.RCVBUF, abi.SO.BROADCAST => {},
             else => return err(.NOPROTOOPT),
         },
         abi.IPPROTO.IP => switch (name) {
@@ -4318,6 +4495,9 @@ fn sysSetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len: u64) u64 {
             // gives up without. The queue of errors the option also means
             // on Linux (`MSG_ERRQUEUE`) is not there.
             abi.IP.RECVERR => {},
+            // Each datagram received says where it came to (`recvmsg`);
+            // taken on any socket of the network, as on Linux.
+            abi.IP.PKTINFO => sock.pktinfo = value != 0,
             else => return err(.NOPROTOOPT),
         },
         abi.IPPROTO.TCP => switch (name) {
@@ -4348,6 +4528,15 @@ fn sysGetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len_ptr: u64) u
             const tv: abi.TimeVal = .{ .sec = @intCast(ms / 1000), .usec = @intCast(ms % 1000 * 1000) };
             if (!toUser(value_ptr, tv)) return err(.FAULT);
             return if (toUser(len_ptr, @as(u32, @sizeOf(abi.TimeVal)))) 0 else err(.FAULT);
+        },
+        // What was set; as much of it as there is room for, as Linux
+        // gives it (a length of 4 is `l_onoff` alone).
+        abi.SO.LINGER => {
+            if (@as(i32, @bitCast(room)) < 0) return err(.INVAL);
+            const l: abi.Linger = .{ .onoff = @intFromBool(of.socket.linger_on), .linger = of.socket.linger_s };
+            const n: u32 = @min(room, @sizeOf(abi.Linger));
+            uaccess.copyToUser(value_ptr, std.mem.asBytes(&l)[0..n]) catch return err(.FAULT);
+            return if (toUser(len_ptr, n)) 0 else err(.FAULT);
         },
         else => {},
     };
@@ -4386,6 +4575,10 @@ fn sysGetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len_ptr: u64) u
             abi.SO.REUSEPORT => @intFromBool(sock.reuse_port),
             abi.SO.KEEPALIVE => @intFromBool(sock.keepalive),
             abi.SO.SNDBUF, abi.SO.RCVBUF => 64 * 1024,
+            else => return err(.NOPROTOOPT),
+        },
+        abi.IPPROTO.IP => switch (name) {
+            abi.IP.PKTINFO => @intFromBool(sock.pktinfo),
             else => return err(.NOPROTOOPT),
         },
         abi.IPPROTO.TCP => switch (name) {

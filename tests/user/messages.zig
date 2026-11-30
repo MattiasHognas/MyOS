@@ -11,8 +11,10 @@
 //! - descriptors passed along with messages over the Unix domain
 //!   (`SCM_RIGHTS`): to this process and to a child, one message's kept
 //!   from the next one's, those nobody takes let go of;
-//! - what is refused: control messages on the network's sockets (not
-//!   yet), too many pieces, bad pointers, a descriptor that is no socket.
+//! - what is refused: a control message that is none, too many pieces,
+//!   bad pointers, a descriptor that is no socket;
+//! - `recvmmsg`'s timeout; `MSG_TRUNC` (UDP, the Unix domain, TCP);
+//!   `IP_PKTINFO` both ways, with `MSG_CTRUNC`.
 //!
 //! Exits with 0, or the number of the first failing check.
 
@@ -37,6 +39,12 @@ var scratch: [16 * 1024]u8 = @splat('x');
 
 fn expect(ok: bool, check: u64) void {
     if (!ok) _ = lib.syscall(Sys.exit_group, check, 0, 0);
+}
+
+fn nowMs() u64 {
+    var ts: abi.TimeSpec = .{ .sec = 0, .nsec = 0 };
+    _ = lib.syscall(Sys.clock_gettime, 1, @intFromPtr(&ts), 0); // CLOCK_MONOTONIC
+    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
 }
 
 fn sockaddr(port: u16) abi.SockaddrIn {
@@ -148,9 +156,39 @@ fn udp() void {
     expect(std.mem.readInt(u16, &froms[1].port, .big) == portOf(a), 25);
     // None there: the first one's error.
     expect(lib.syscall6(Sys.recvmmsg, b, @intFromPtr(&taken), 3, abi.MSG.DONTWAIT, 0, 0) == lib.err(.AGAIN), 26);
-    // A timeout is not kept yet, and says so.
-    var ts: abi.TimeSpec = .{ .sec = 1, .nsec = 0 };
+    // A timeout: what is no time is refused.
+    var ts: abi.TimeSpec = .{ .sec = 0, .nsec = 1_000_000_000 };
     expect(lib.syscall6(Sys.recvmmsg, b, @intFromPtr(&taken), 3, 0, @intFromPtr(&ts), 0) == lib.err(.INVAL), 27);
+    ts = .{ .sec = -1, .nsec = 0 };
+    expect(lib.syscall6(Sys.recvmmsg, b, @intFromPtr(&taken), 3, 0, @intFromPtr(&ts), 0) == lib.err(.INVAL), 27);
+    // Nothing comes: it gives up when the time is up (Linux would wait
+    // for ever here: its timeout is looked at only after a message).
+    ts = .{ .sec = 0, .nsec = 100_000_000 };
+    var started = nowMs();
+    expect(lib.syscall6(Sys.recvmmsg, b, @intFromPtr(&taken), 3, 0, @intFromPtr(&ts), 0) == lib.err(.AGAIN), 210);
+    var took = nowMs() - started;
+    expect(took + 5 >= 100 and took < 3100, 211);
+    expect(ts.sec == 0 and ts.nsec == 100_000_000, 212); // not written back without a message
+    // Two there, three asked for: the two, when the time is up, and
+    // what is left of it written back (nothing).
+    expect(lib.syscall6(Sys.sendmmsg, a, @intFromPtr(&batch), 2, 0, 0, 0) == 2, 213);
+    ts = .{ .sec = 0, .nsec = 150_000_000 };
+    started = nowMs();
+    expect(lib.syscall6(Sys.recvmmsg, b, @intFromPtr(&taken), 3, 0, @intFromPtr(&ts), 0) == 2, 214);
+    took = nowMs() - started;
+    expect(took + 5 >= 150 and took < 3150, 215);
+    expect(taken[0].len == 12 and taken[1].len == 19 and ts.sec == 0 and ts.nsec == 0, 216);
+    // Three there with a long time: no waiting, and most of it is left.
+    expect(lib.syscall6(Sys.sendmmsg, a, @intFromPtr(&batch), 2, 0, 0, 0) == 2 and lib.syscall6(Sys.sendmmsg, a, @intFromPtr(&batch), 1, 0, 0, 0) == 1, 217);
+    ts = .{ .sec = 10, .nsec = 0 };
+    started = nowMs();
+    expect(lib.syscall6(Sys.recvmmsg, b, @intFromPtr(&taken), 3, 0, @intFromPtr(&ts), 0) == 3 and nowMs() - started < 2000, 218);
+    expect(ts.sec >= 7 and ts.sec <= 9, 219);
+    // A time of zero: one message, then it is up (as on Linux).
+    expect(lib.syscall6(Sys.sendmmsg, a, @intFromPtr(&batch), 2, 0, 0, 0) == 2, 220);
+    ts = .{ .sec = 0, .nsec = 0 };
+    expect(lib.syscall6(Sys.recvmmsg, b, @intFromPtr(&taken), 3, 0, @intFromPtr(&ts), 0) == 1 and taken[0].len == 12, 221);
+    expect(lib.syscall6(Sys.recvmmsg, b, @intFromPtr(&taken), 3, abi.MSG.DONTWAIT, 0, 0) == 1 and taken[0].len == 19, 222);
     // A bad second message: the first still went, and the count says so.
     batch[1].hdr.iov = 8;
     expect(lib.syscall6(Sys.sendmmsg, a, @intFromPtr(&batch), 2, 0, 0, 0) == 1, 28);
@@ -159,7 +197,7 @@ fn udp() void {
     // What is refused.
     var control: [16]u8 = @splat(0);
     out = .{ .name = @intFromPtr(&to_b), .name_len = @sizeOf(abi.SockaddrIn), .iov = @intFromPtr(&one), .iov_len = 1, .control = @intFromPtr(&control), .control_len = control.len };
-    expect(sendmsg(a, &out, 0) == lib.err(.INVAL), 30); // no control messages for the network's sockets yet
+    expect(sendmsg(a, &out, 0) == lib.err(.INVAL), 30); // a control message that is none (all zeros)
     out = .{ .name = @intFromPtr(&to_b), .name_len = @sizeOf(abi.SockaddrIn), .iov = @intFromPtr(&one), .iov_len = 1025 };
     expect(sendmsg(a, &out, 0) == lib.err(.MSGSIZE), 31); // too many pieces
     out.iov_len = 2;
@@ -466,11 +504,198 @@ fn passing() void {
     }
 }
 
+/// `MSG_TRUNC`: a datagram that did not fit says so (`msg_flags`), and
+/// with the flag its whole length is the answer (UDP, the Unix domain);
+/// a TCP stream's bytes are taken and not stored.
+fn truncation() void {
+    var small: [4]u8 = undefined;
+    // --- UDP.
+    {
+        const a = udpSocket();
+        const b = udpSocket();
+        const to_b = sockaddr(portOf(b));
+        const to = @intFromPtr(&to_b);
+        for (0..5) |_| expect(lib.syscall6(Sys.sendto, a, @intFromPtr("a long datagram"), 15, 0, to, @sizeOf(abi.SockaddrIn)) == 15, 170);
+        var into = [_]IoVec{piece(&small)};
+        var in: MsgHdr = .{ .iov = @intFromPtr(&into), .iov_len = 1 };
+        // Cut: four bytes stored and said, and the flag.
+        expect(recvmsg(b, &in, 0) == 4 and in.flags == abi.MSG.TRUNC and std.mem.eql(u8, &small, "a lo"), 171);
+        // With MSG_TRUNC: the whole length, looked at, then taken.
+        in = .{ .iov = @intFromPtr(&into), .iov_len = 1 };
+        expect(recvmsg(b, &in, abi.MSG.TRUNC | abi.MSG.PEEK) == 15 and in.flags == abi.MSG.TRUNC, 172);
+        expect(lib.syscall6(Sys.recvfrom, b, @intFromPtr(&small), small.len, abi.MSG.TRUNC, 0, 0) == 15, 173);
+        // Into nothing at all (as a program asks how long the next is).
+        expect(lib.syscall6(Sys.recvfrom, b, 0, 0, abi.MSG.TRUNC, 0, 0) == 15, 174);
+        // Without the flag, `recv` says what it stored; one that fits has
+        // no flag.
+        expect(lib.syscall6(Sys.recvfrom, b, @intFromPtr(&small), small.len, 0, 0, 0) == 4, 175);
+        var whole: [32]u8 = undefined;
+        var into_whole = [_]IoVec{piece(&whole)};
+        in = .{ .iov = @intFromPtr(&into_whole), .iov_len = 1, .flags = -1 };
+        expect(recvmsg(b, &in, abi.MSG.TRUNC) == 15 and in.flags == 0, 176);
+        expect(lib.close(a) == 0 and lib.close(b) == 0, 177);
+    }
+    // --- The Unix domain, datagrams.
+    {
+        var fds: [2]i32 = undefined;
+        expect(lib.syscall6(Sys.socketpair, AF.UNIX, SOCK.DGRAM, 0, @intFromPtr(&fds), 0, 0) == 0, 180);
+        const a: u64 = @intCast(fds[0]);
+        const b: u64 = @intCast(fds[1]);
+        for (0..3) |_| expect(lib.syscall(Sys.write, a, @intFromPtr("twelve bytes"), 12) == 12, 181);
+        var into = [_]IoVec{piece(&small)};
+        var in: MsgHdr = .{ .iov = @intFromPtr(&into), .iov_len = 1 };
+        expect(recvmsg(b, &in, 0) == 4 and in.flags == abi.MSG.TRUNC, 182);
+        expect(lib.syscall6(Sys.recvfrom, b, @intFromPtr(&small), small.len, abi.MSG.TRUNC, 0, 0) == 12, 183);
+        expect(lib.syscall6(Sys.recvfrom, b, @intFromPtr(&small), small.len, 0, 0, 0) == 4, 184);
+        expect(lib.close(a) == 0 and lib.close(b) == 0, 185);
+    }
+    // --- TCP: taken, not stored (the buffer is not even looked at).
+    {
+        const listener = lib.syscall(Sys.socket, AF.INET, SOCK.STREAM, 0);
+        const any = sockaddr(0);
+        expect(lib.syscall(Sys.bind, listener, @intFromPtr(&any), @sizeOf(abi.SockaddrIn)) == 0 and lib.syscall(Sys.listen, listener, 4, 0) == 0, 190);
+        const to = sockaddr(portOf(listener));
+        const c = lib.syscall(Sys.socket, AF.INET, SOCK.STREAM, 0);
+        expect(lib.syscall(Sys.connect, c, @intFromPtr(&to), @sizeOf(abi.SockaddrIn)) == 0, 191);
+        const s = lib.syscall6(Sys.accept4, listener, 0, 0, 0, 0, 0);
+        expect(!lib.isError(s), 192);
+        expect(lib.syscall(Sys.write, c, @intFromPtr("skip these, keep this"), 21) == 21, 193);
+        var polled: abi.PollFd = .{ .fd = @intCast(s), .events = abi.POLL.IN, .revents = 0 };
+        expect(lib.syscall(Sys.poll, @intFromPtr(&polled), 1, 5000) == 1 and readable(s) == 21, 194);
+        expect(lib.syscall6(Sys.recvfrom, s, 0, 5, abi.MSG.TRUNC | abi.MSG.PEEK, 0, 0) == 5 and readable(s) == 21, 195);
+        expect(lib.syscall6(Sys.recvfrom, s, 0, 12, abi.MSG.TRUNC, 0, 0) == 12 and readable(s) == 9, 196);
+        var rest: [16]u8 = undefined;
+        expect(lib.syscall6(Sys.recvfrom, s, @intFromPtr(&rest), rest.len, 0, 0, 0) == 9 and std.mem.eql(u8, rest[0..9], "keep this"), 197);
+        expect(lib.close(c) == 0 and lib.close(s) == 0 and lib.close(listener) == 0, 198);
+    }
+}
+
+/// A control buffer with room for one `IP_PKTINFO` message.
+const Pktinfo = extern struct {
+    head: abi.CmsgHdr = .{ .len = @sizeOf(abi.CmsgHdr) + @sizeOf(abi.InPktinfo), .level = abi.IPPROTO.IP, .type = abi.IP.PKTINFO },
+    info: abi.InPktinfo = .{},
+    pad: [4]u8 = @splat(0),
+};
+
+fn setInt(fd: u64, level: u64, name: u64, value: u32) u64 {
+    return lib.syscall6(Sys.setsockopt, fd, level, name, @intFromPtr(&value), 4, 0);
+}
+
+fn getInt(fd: u64, level: u64, name: u64) ?u32 {
+    var value: u32 = 0xFFFF_FFFF;
+    var len: u32 = 4;
+    if (lib.syscall6(Sys.getsockopt, fd, level, name, @intFromPtr(&value), @intFromPtr(&len), 0) != 0 or len != 4) return null;
+    return value;
+}
+
+/// `IP_PKTINFO`: where each datagram came to, as a control message of
+/// `recvmsg` (cut to the room there is, `MSG_CTRUNC`); and a datagram's
+/// source chosen with one to `sendmsg`, and what is refused.
+fn pktinfo() void {
+    const a = udpSocket();
+    // (Bound to any address of ours: datagrams to 127.0.0.2 are its too.)
+    const b = lib.syscall(Sys.socket, AF.INET, SOCK.DGRAM, 0);
+    var any_addr = sockaddr(0);
+    any_addr.addr = .{ 0, 0, 0, 0 };
+    expect(lib.syscall(Sys.bind, b, @intFromPtr(&any_addr), @sizeOf(abi.SockaddrIn)) == 0, 229);
+    const to_b = sockaddr(portOf(b));
+    expect(getInt(b, abi.IPPROTO.IP, abi.IP.PKTINFO) == 0, 230);
+    expect(setInt(b, abi.IPPROTO.IP, abi.IP.PKTINFO, 1) == 0 and getInt(b, abi.IPPROTO.IP, abi.IP.PKTINFO) == 1, 231);
+    var buf: [16]u8 = undefined;
+    var into = [_]IoVec{piece(&buf)};
+    var from: abi.SockaddrIn = .{};
+
+    // To 127.0.0.1, and to 127.0.0.2 (also this machine's).
+    expect(lib.syscall6(Sys.sendto, a, @intFromPtr("first"), 5, 0, @intFromPtr(&to_b), @sizeOf(abi.SockaddrIn)) == 5, 232);
+    var other = to_b;
+    other.addr = .{ 127, 0, 0, 2 };
+    expect(lib.syscall6(Sys.sendto, a, @intFromPtr("second"), 6, 0, @intFromPtr(&other), @sizeOf(abi.SockaddrIn)) == 6, 233);
+    var got: Pktinfo = .{ .head = .{}, .pad = @splat(0xAA) };
+    var in: MsgHdr = .{ .name = @intFromPtr(&from), .name_len = @sizeOf(abi.SockaddrIn), .iov = @intFromPtr(&into), .iov_len = 1, .control = @intFromPtr(&got), .control_len = @sizeOf(Pktinfo), .flags = -1 };
+    expect(recvmsg(b, &in, 0) == 5 and in.flags == 0 and in.control_len == 32, 234);
+    expect(got.head.len == 28 and got.head.level == abi.IPPROTO.IP and got.head.type == abi.IP.PKTINFO, 235);
+    expect(got.info.ifindex == 1 and std.mem.eql(u8, &got.info.addr, &LOOPBACK) and std.mem.eql(u8, &got.info.spec_dst, &LOOPBACK), 236);
+    got = .{ .head = .{} };
+    in = .{ .iov = @intFromPtr(&into), .iov_len = 1, .control = @intFromPtr(&got), .control_len = @sizeOf(Pktinfo) };
+    expect(recvmsg(b, &in, 0) == 6 and in.flags == 0 and in.control_len == 32, 237);
+    expect(got.info.ifindex == 1 and std.mem.eql(u8, &got.info.addr, &.{ 127, 0, 0, 2 }) and std.mem.eql(u8, &got.info.spec_dst, &.{ 127, 0, 0, 2 }), 238);
+
+    // Too little room: cut (the header and what fits), or none at all;
+    // no buffer is no room.
+    for (0..3) |_| expect(lib.syscall6(Sys.sendto, a, @intFromPtr("x"), 1, 0, @intFromPtr(&to_b), @sizeOf(abi.SockaddrIn)) == 1, 239);
+    got = .{ .head = .{} };
+    in = .{ .iov = @intFromPtr(&into), .iov_len = 1, .control = @intFromPtr(&got), .control_len = 20 };
+    expect(recvmsg(b, &in, 0) == 1 and in.flags == abi.MSG.CTRUNC and in.control_len == 20 and got.head.len == 20 and got.info.ifindex == 1, 240);
+    in = .{ .iov = @intFromPtr(&into), .iov_len = 1, .control = @intFromPtr(&got), .control_len = 8 };
+    expect(recvmsg(b, &in, 0) == 1 and in.flags == abi.MSG.CTRUNC and in.control_len == 0, 241);
+    in = .{ .iov = @intFromPtr(&into), .iov_len = 1 };
+    expect(recvmsg(b, &in, 0) == 1 and in.flags == abi.MSG.CTRUNC and in.control_len == 0, 242);
+    // Off again: nothing.
+    expect(setInt(b, abi.IPPROTO.IP, abi.IP.PKTINFO, 0) == 0, 243);
+    expect(lib.syscall6(Sys.sendto, a, @intFromPtr("x"), 1, 0, @intFromPtr(&to_b), @sizeOf(abi.SockaddrIn)) == 1, 244);
+    in = .{ .iov = @intFromPtr(&into), .iov_len = 1, .control = @intFromPtr(&got), .control_len = @sizeOf(Pktinfo), .flags = -1 };
+    expect(recvmsg(b, &in, 0) == 1 and in.flags == 0 and in.control_len == 0, 245);
+
+    // Sent from an address chosen: one of ours.
+    const one = [_]IoVec{piece("chosen")};
+    var choose: Pktinfo = .{};
+    choose.info.spec_dst = .{ 127, 0, 0, 3 };
+    var out: MsgHdr = .{ .name = @intFromPtr(&to_b), .name_len = @sizeOf(abi.SockaddrIn), .iov = @intFromPtr(&one), .iov_len = 1, .control = @intFromPtr(&choose), .control_len = @sizeOf(Pktinfo) };
+    expect(sendmsg(a, &out, 0) == 6, 246);
+    in = .{ .name = @intFromPtr(&from), .name_len = @sizeOf(abi.SockaddrIn), .iov = @intFromPtr(&into), .iov_len = 1 };
+    expect(recvmsg(b, &in, 0) == 6 and std.mem.eql(u8, &from.addr, &.{ 127, 0, 0, 3 }) and std.mem.readInt(u16, &from.port, .big) == portOf(a), 247);
+    // None chosen (0) and the interface named: as without it.
+    choose.info = .{ .ifindex = 1 };
+    expect(sendmsg(a, &out, 0) == 6, 248);
+    expect(recvmsg(b, &in, 0) == 6 and std.mem.eql(u8, &from.addr, &LOOPBACK), 249);
+    // A level nobody here knows is passed over, as on Linux.
+    choose = .{};
+    choose.head.level = 255;
+    expect(sendmsg(a, &out, 0) == 6 and recvmsg(b, &in, 0) == 6, 250);
+    // Refused: an address not ours, an interface there is not, a wrong
+    // length, the socket level, and too much.
+    choose = .{};
+    choose.info.spec_dst = .{ 192, 0, 2, 1 };
+    expect(sendmsg(a, &out, 0) == lib.err(.INVAL), 251);
+    choose = .{};
+    choose.info.ifindex = 7;
+    expect(sendmsg(a, &out, 0) == lib.err(.NODEV), 252);
+    choose = .{};
+    choose.head.len = 24;
+    expect(sendmsg(a, &out, 0) == lib.err(.INVAL), 253);
+    choose = .{};
+    choose.head.level = abi.SOL.SOCKET;
+    expect(sendmsg(a, &out, 0) == lib.err(.INVAL), 254);
+    out.control_len = 30000;
+    expect(sendmsg(a, &out, 0) == lib.err(.NOBUFS), 255);
+    expect(readable(b) == 0, 256); // none of those went
+    expect(lib.close(a) == 0 and lib.close(b) == 0, 257);
+
+    // TCP: taken (and set and read back), and a control message of the
+    // IP level with a stream is passed over, as on Linux.
+    const listener = lib.syscall(Sys.socket, AF.INET, SOCK.STREAM, 0);
+    const any = sockaddr(0);
+    expect(lib.syscall(Sys.bind, listener, @intFromPtr(&any), @sizeOf(abi.SockaddrIn)) == 0 and lib.syscall(Sys.listen, listener, 4, 0) == 0, 260);
+    const to = sockaddr(portOf(listener));
+    const c = lib.syscall(Sys.socket, AF.INET, SOCK.STREAM, 0);
+    expect(setInt(c, abi.IPPROTO.IP, abi.IP.PKTINFO, 1) == 0 and getInt(c, abi.IPPROTO.IP, abi.IP.PKTINFO) == 1, 261);
+    expect(lib.syscall(Sys.connect, c, @intFromPtr(&to), @sizeOf(abi.SockaddrIn)) == 0, 262);
+    const s = lib.syscall6(Sys.accept4, listener, 0, 0, 0, 0, 0);
+    expect(!lib.isError(s), 263);
+    choose = .{};
+    out = .{ .iov = @intFromPtr(&one), .iov_len = 1, .control = @intFromPtr(&choose), .control_len = @sizeOf(Pktinfo) };
+    expect(sendmsg(c, &out, 0) == 6, 264);
+    expect(lib.read(s, &buf) == 6, 265);
+    expect(lib.close(c) == 0 and lib.close(s) == 0 and lib.close(listener) == 0, 266);
+}
+
 pub fn main() noreturn {
     udp();
     tcp();
     unix();
     passing();
+    truncation();
+    pktinfo();
     // What is no socket has no such count (and a terminal has its own).
     var fds: [2]i32 = undefined;
     expect(lib.syscall(Sys.pipe2, @intFromPtr(&fds), 0, 0) == 0, 80);
