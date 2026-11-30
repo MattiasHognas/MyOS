@@ -3437,19 +3437,18 @@ fn sysBind(fd: u64, addr: u64, len: u64) u64 {
 }
 
 fn sysListen(fd: u64, backlog: u64) u64 {
-    _ = backlog; // the queue has its own length (`stack.BACKLOG`)
     const of = switch (socketFile(fd)) {
         .of => |o| o,
         .err => |e| return e,
     };
     defer putFile(of);
-    if (of.socket.unix != null) return if (ksocket.listen(of.socket)) |e| err(e) else 0;
+    if (of.socket.unix != null) return if (ksocket.listen(of.socket, backlog)) |e| err(e) else 0;
     // A socket that was bound is a capability (its `bind` was checked, or
     // it was handed over bound); one that was not gets its address here.
     if (!of.socket.bound) {
         if (!proc.netAllows(knetgrant.BIND, 0, 0)) return err(.ACCES);
     }
-    return if (ksocket.listen(of.socket)) |e| err(e) else 0;
+    return if (ksocket.listen(of.socket, backlog)) |e| err(e) else 0;
 }
 
 /// `accept` and `accept4`: the next connection as a new descriptor, the
@@ -4216,7 +4215,9 @@ fn sysSetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len: u64) u64 {
         abi.IPPROTO.TCP => switch (name) {
             abi.TCP.NODELAY => ksocket.setNodelay(sock, value != 0),
             abi.TCP.QUICKACK => ksocket.setQuickack(sock, value != 0),
-            abi.TCP.KEEPIDLE, abi.TCP.KEEPINTVL, abi.TCP.KEEPCNT => {},
+            abi.TCP.KEEPIDLE => if (!ksocket.setKeepTime(sock, .idle, value)) return err(.INVAL),
+            abi.TCP.KEEPINTVL => if (!ksocket.setKeepTime(sock, .interval, value)) return err(.INVAL),
+            abi.TCP.KEEPCNT => if (!ksocket.setKeepTime(sock, .count, value)) return err(.INVAL),
             else => return err(.NOPROTOOPT),
         },
         else => return err(.NOPROTOOPT),
@@ -4282,6 +4283,9 @@ fn sysGetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len_ptr: u64) u
         abi.IPPROTO.TCP => switch (name) {
             abi.TCP.NODELAY => @intFromBool(sock.nodelay),
             abi.TCP.QUICKACK => @intFromBool(ksocket.quickack(sock)),
+            abi.TCP.KEEPIDLE => ksocket.keepTime(sock, .idle),
+            abi.TCP.KEEPINTVL => ksocket.keepTime(sock, .interval),
+            abi.TCP.KEEPCNT => ksocket.keepTime(sock, .count),
             else => return err(.NOPROTOOPT),
         },
         else => return err(.NOPROTOOPT),

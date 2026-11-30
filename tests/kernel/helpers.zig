@@ -2579,6 +2579,48 @@ pub fn tcpEchoPort(buf: *[16]u8) ?[:0]const u8 {
     return buf[0..text.len :0];
 }
 
+/// Keepalive with the times a program set (`TCP_KEEPIDLE` and the
+/// others): a quiet connection to the host's echo server is probed and,
+/// answered, stays; when the answers stop coming (what is sent to the
+/// host is lost), it is given up after the probes it was told to send,
+/// and says it timed out. 0 if there is no peer on the host.
+pub fn networkKeepalive() u32 {
+    const stack = kernel_root.kernel.net.stack;
+    const ip = kernel_root.kernel.net.packet.ip;
+    var text: [16]u8 = undefined;
+    const port_text = tcpEchoPort(&text) orelse return 0;
+    const port = std.fmt.parseInt(u16, port_text, 10) catch return 1;
+    useQemuAddress();
+    stack.tcp_config.time_wait = 200; // (as in `networkTcp`)
+    defer stack.tcp_config = .{};
+    const host = ip(10, 0, 2, 2);
+    const cn = stack.tcpOpen(host, port, 0) catch return 2;
+    stack.tcpAwaitOpen(cn, 5000) catch {
+        stack.tcpClose(cn);
+        return 3;
+    };
+    // Quiet for 300 ms, then a probe every 200 ms; two unanswered end it.
+    stack.tcpKeepaliveTimes(cn, 300, 200, 2);
+    stack.tcpKeepalive(cn, true);
+    const sent = stack.stats.sent;
+    timer.sleepTicks(timer.msToTicks(1500));
+    var failed: u32 = 0;
+    const alive = stack.tcpStatus(cn);
+    if (alive.failed != null or alive.closed) failed = 4; // its probes were answered
+    if (failed == 0 and stack.stats.sent - sent < 3) failed = 5; // and there were probes
+    if (failed == 0) {
+        stack.tcp_lose_to = host;
+        defer stack.tcp_lose_to = 0;
+        const until = clock.nanos() + 5 * std.time.ns_per_s;
+        while (stack.tcpStatus(cn).failed == null and clock.nanos() < until) timer.sleepTicks(1);
+        const dead = stack.tcpStatus(cn);
+        if (dead.failed == null) failed = 6 else if (dead.failed.? != error.TimedOut) failed = 7;
+    }
+    stack.tcpClose(cn);
+    if (!networkTcpSettled() and failed == 0) failed = 8;
+    return failed;
+}
+
 /// Wait until the connections `networkTcp` closed are out of the table:
 /// their last segments acknowledged, TIME-WAIT (shortened there) over,
 /// their buffers freed. False if one is still there after five seconds.
@@ -5473,7 +5515,7 @@ pub fn tcpSynCookies() u32 {
     defer stack.tcp_lose_to = 0;
     const port = stack.tcpFreePort();
     const listener = stack.tcpListen(port, 0) catch return 2;
-    const limit = stack.tcp_half_open_limit;
+    const limit = stack.halfOpenLimit(listener);
     const sent = stack.tcp_stats.cookies_sent;
     const taken = stack.tcp_stats.cookies_taken;
 
