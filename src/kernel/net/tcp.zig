@@ -44,6 +44,19 @@
 //! Pure acknowledgments carry the highest sequence number sent (as BSD),
 //! so that one never looks old to a peer after a timeout here.
 //!
+//! D-SACK (RFC 2883): data that comes a second time (all old, the old
+//! start of a segment, or what is held already) is told once, in the
+//! first SACK block, before the range that holds it. A sender's D-SACK is
+//! recognised (below the acknowledgment, or inside the second block) and
+//! taken for nothing held; when it says every segment sent again in a
+//! recovery came twice, the recovery was not needed (the first copies
+//! were late) and its window cut is undone, as Linux does (RFC 3708's
+//! rule; up to eight segments sent again are remembered, a D-SACK counts
+//! once for each and never for a copy the network made of a segment not
+//! sent again; a timeout is not undone). A FIN that comes beyond a gap is
+//! kept where it is and taken when the gap is filled; nothing beyond it
+//! is taken.
+//!
 //! Acknowledgments of data are delayed (RFC 1122 4.2.3.2, RFC 5681 4.2):
 //! one waits up to 40 ms for data of ours to ride on, and goes at once
 //! when more than a full segment is unacknowledged (every second one),
@@ -64,7 +77,8 @@
 //! back makes the connection (`acceptCookie`), with its window scale and
 //! SACK if the peer has timestamps to carry them.
 //!
-//! What it does not do yet is in `docs/todo.md` (12.2): no D-SACK.
+//! What it does not do yet is in `docs/todo.md` (12.2): reordering told
+//! from loss (the threshold is three), Proportional Rate Reduction.
 
 const std = @import("std");
 const packet = @import("packet.zig");
@@ -329,6 +343,10 @@ pub const Config = struct {
 /// The most acknowledgments sent at once at the start of a connection,
 /// before they are delayed (Linux's `TCP_MAX_QUICKACKS`).
 pub const QUICK_ACKS = 16;
+
+/// The most segments sent again in one recovery that are remembered for
+/// undoing it (`Connection.undo_marker`): beyond them it is not undone.
+pub const UNDO_RANGES = 8;
 
 /// The shift that lets a receive buffer of `len` bytes be told in the
 /// 16 bits of a window (RFC 7323, at most 14).
@@ -630,6 +648,14 @@ pub const Connection = struct {
     /// starts after `rcv_nxt` and ends within `rx`'s free part, so holding
     /// it moves no window edge, and closing the gap only counts it in.
     held: Ranges = .{},
+    /// The sequence number of the peer's FIN, when it came beyond a gap:
+    /// taken when what is before it has come (`rcv_nxt` reaches it), and
+    /// nothing beyond it is (a peer sends nothing after its FIN). Every
+    /// range held ends at it at the most.
+    fin_seq: ?u32 = null,
+    /// Data that came a second time, to be told in the first SACK block
+    /// of the next acknowledgment (D-SACK, RFC 2883), once.
+    dsack: ?SackBlock = null,
 
     // Window scaling, timestamps and SACK, agreed in the handshake.
     snd_wscale: u4 = 0,
@@ -666,6 +692,27 @@ pub const Connection = struct {
     /// (RFC 6675's RescueRxt + 1): one is allowed once `snd_una` is past
     /// it, so at most one a recovery. Null: none yet.
     rescue_end: ?u32 = null,
+
+    // Undoing a recovery that was not needed (with SACK, by D-SACK, RFC
+    // 2883 and 3708, as Linux undoes it): if the peer says every segment
+    // sent again in it came twice, nothing was lost (it came late), and
+    // the window is put back as it was.
+    /// Where the recovery that may be undone began (`snd_una` then);
+    /// null: none may be (a timeout came, or too much was sent again).
+    undo_marker: ?u32 = null,
+    /// Segments sent again since then that the peer has not said came twice.
+    undo_retrans: u8 = 0,
+    /// What was sent again (at most `UNDO_RANGES`): a D-SACK counts for
+    /// one of them only, not for a copy the network made of a segment.
+    undo_ranges: [UNDO_RANGES]SackBlock = undefined,
+    undo_count: u8 = 0,
+    /// Which of them the peer has said came twice (a bit each).
+    undo_told: u8 = 0,
+    /// The window and threshold before the recovery.
+    prior_cwnd: u32 = 0,
+    prior_ssthresh: u32 = 0,
+    /// The recovery going on was undone: when it ends the window stays.
+    undone: bool = false,
 
     // The retransmission timer (RFC 6298).
     srtt: u64 = 0,
@@ -923,6 +970,8 @@ pub const Connection = struct {
         self.tx.len = 0;
         self.held.clear();
         self.sacked.clear();
+        self.fin_seq = null;
+        self.dsack = null;
     }
 
     // -----------------------------------------------------------------
@@ -987,6 +1036,13 @@ pub const Connection = struct {
             // A FIN sent again finds us in TIME-WAIT: answered, and the
             // wait starts over. Anything else out of the window: told so.
             if (!s.flags.rst) self.ack_pending = true;
+            // Data that was all here already (our acknowledgment of it was
+            // lost, it was sent again too soon, or the network made a
+            // copy): told in a D-SACK block.
+            const plen: u32 = @intCast(s.payload.len);
+            if (self.sack_ok and !s.flags.rst and !s.flags.syn and plen != 0 and seqLe(s.seq +% plen, self.rcv_nxt)) {
+                self.dsack = .{ .left = s.seq, .right = s.seq +% plen };
+            }
             if (self.state == .time_wait and s.flags.fin) self.time_wait_deadline = now + self.config.time_wait;
             return;
         }
@@ -1039,38 +1095,53 @@ pub const Connection = struct {
         // acknowledgment was lost), data the buffer had no room for (the
         // window is closed). Otherwise it may wait (`acknowledgeLater`).
         var took_all = true;
-        if (s.payload.len != 0) {
-            switch (self.state) {
-                .established, .fin_wait_1, .fin_wait_2 => {
-                    const gap = self.held.count != 0;
-                    var now_ack = gap;
-                    if (seqLe(s.seq, self.rcv_nxt)) {
-                        const skip = self.rcv_nxt -% s.seq;
-                        if (skip < s.payload.len) {
-                            const data = s.payload[skip..];
-                            const n = self.rx.push(data);
-                            self.rcv_nxt +%= @intCast(n);
-                            took_all = n == data.len;
-                            if (!took_all) now_ack = true;
-                            self.last_data_at = now;
-                        } else now_ack = true; // all of it old
-                    } else {
-                        self.hold(s.seq, s.payload, wnd);
-                        took_all = false; // a gap before it
-                        now_ack = true;
-                    }
-                    if (now_ack) self.ack_pending = true else self.acknowledgeLater(now, s.payload.len);
-                },
-                else => {}, // the peer has closed: it has nothing to send
+        var held_all = true;
+        const receiving = switch (self.state) {
+            .established, .fin_wait_1, .fin_wait_2 => true,
+            else => false, // the peer has closed: it has nothing to send
+        };
+        const end = s.seq +% @as(u32, @intCast(s.payload.len));
+        if (s.payload.len != 0 and receiving) {
+            const gap = self.held.count != 0;
+            var now_ack = gap;
+            if (seqLe(s.seq, self.rcv_nxt)) {
+                const skip = self.rcv_nxt -% s.seq;
+                // Its start was here already: told (D-SACK).
+                if (skip != 0 and self.sack_ok) self.dsack = .{ .left = s.seq, .right = if (skip < s.payload.len) self.rcv_nxt else end };
+                if (skip < s.payload.len) {
+                    var data = s.payload[skip..];
+                    // Nothing after the FIN where it is known to be.
+                    if (self.fin_seq) |f| data = data[0..@min(data.len, f -% self.rcv_nxt)];
+                    const dup = self.heldOverlap(self.rcv_nxt, self.rcv_nxt +% @as(u32, @intCast(data.len)));
+                    if (dup != null and self.sack_ok and skip == 0) self.dsack = dup;
+                    const n = self.rx.push(data);
+                    self.rcv_nxt +%= @intCast(n);
+                    took_all = n == s.payload.len - skip;
+                    if (!took_all) now_ack = true;
+                    self.last_data_at = now;
+                } else now_ack = true; // all of it old
+            } else {
+                held_all = self.hold(s.seq, s.payload, wnd);
+                took_all = false; // a gap before it
+                now_ack = true;
             }
+            if (now_ack) self.ack_pending = true else self.acknowledgeLater(now, s.payload.len);
         }
 
         // Its FIN, once everything before it is here. Anything held is
         // beyond the peer's last byte, which a peer cannot send: dropped.
         // Otherwise what is held after the data just taken is counted in.
-        const fin_now = s.flags.fin and took_all and s.seq +% @as(u32, @intCast(s.payload.len)) == self.rcv_nxt;
+        // A FIN beyond a gap (with all its data held) is remembered where
+        // it is, and taken when the gap is filled.
+        const fin_now = s.flags.fin and took_all and end == self.rcv_nxt;
+        if (s.flags.fin and !fin_now and held_all and receiving and !self.fin_received and seqLt(self.rcv_nxt, end)) {
+            self.holdFin(end, wnd);
+            self.ack_pending = true;
+        }
         if (fin_now) self.held.clear() else self.deliverHeld();
-        if (fin_now) {
+        const fin_reached = if (self.fin_seq) |f| f == self.rcv_nxt and receiving else false;
+        if (fin_now or fin_reached) {
+            self.fin_seq = null;
             switch (self.state) {
                 .established => self.state = .close_wait,
                 .fin_wait_1 => self.state = .closing,
@@ -1131,17 +1202,49 @@ pub const Connection = struct {
 
     /// Data that starts beyond `rcv_nxt`: put at its place in `rx`, past
     /// what came in order, as far as the window `wnd` and the room there
-    /// reach (what is beyond is dropped, as it would be in order). Dropped
-    /// whole if the list of ranges held is full and it touches none.
-    fn hold(self: *Connection, seq: u32, data: []const u8, wnd: u32) void {
+    /// reach (what is beyond is dropped, as it would be in order), and
+    /// never past the FIN where it is known to be. Dropped whole if the
+    /// list of ranges held is full and it touches none. Whether all of it
+    /// was taken.
+    fn hold(self: *Connection, seq: u32, data: []const u8, wnd: u32) bool {
         const off = seq -% self.rcv_nxt;
-        const limit: u32 = @intCast(@min(wnd, self.rx.free()));
-        if (off == 0 or off >= limit) return;
+        var limit: u32 = @intCast(@min(wnd, self.rx.free()));
+        if (self.fin_seq) |f| limit = @min(limit, f -% self.rcv_nxt);
+        if (off == 0 or off >= limit) return false;
         const n: u32 = @min(@as(u32, @intCast(data.len)), limit - off);
-        if (!self.held.add(self.rcv_nxt, seq, seq +% n)) return;
+        // Some of it is held already: the first such part is told (D-SACK).
+        if (self.sack_ok) {
+            if (self.heldOverlap(seq, seq +% n)) |dup| self.dsack = dup;
+        }
+        if (!self.held.add(self.rcv_nxt, seq, seq +% n)) return false;
         // (Bytes already held are written again, with what should be the
         // same: a sequence number has one place, whatever brought it.)
         self.rx.put(self.rx.len + off, data[0..n]);
+        return n == data.len;
+    }
+
+    /// The first part of `from` up to `to` that is held already.
+    fn heldOverlap(self: *const Connection, from: u32, to: u32) ?SackBlock {
+        for (self.held.slice()) |r| {
+            const lo = if (seqLt(r.left, from)) from else r.left;
+            const hi = if (seqLt(to, r.right)) to else r.right;
+            if (seqLt(lo, hi)) return .{ .left = lo, .right = hi };
+        }
+        return null;
+    }
+
+    /// The peer's FIN came beyond a gap, at `at`: remembered, if it is
+    /// inside the window (`wnd`) and the buffer, nothing held lies beyond
+    /// it, and no other place was told before (a peer's stream has one
+    /// end: the first is kept).
+    fn holdFin(self: *Connection, at: u32, wnd: u32) void {
+        if (self.fin_seq != null) return;
+        const off = at -% self.rcv_nxt;
+        if (off == 0 or off > @min(wnd, self.rx.free())) return;
+        for (self.held.slice()) |r| {
+            if (seqLt(at, r.right)) return;
+        }
+        self.fin_seq = at;
     }
 
     /// What is held from `rcv_nxt` on, now that the gap before it is
@@ -1258,7 +1361,8 @@ pub const Connection = struct {
             if (self.in_recovery) {
                 if (seqLe(self.recover, s.ack)) {
                     // Everything sent before the loss is through.
-                    self.cwnd = @max(self.ssthresh, mss);
+                    self.cwnd = if (self.undone) self.cwnd else @max(self.ssthresh, mss);
+                    self.undone = false;
                     self.in_recovery = false;
                 } else if (!self.sack_ok) {
                     // Only part: the next hole is sent at once (NewReno).
@@ -1351,13 +1455,82 @@ pub const Connection = struct {
     /// over: forgetting what the peer holds only costs sending it again.
     fn takeSack(self: *Connection, s: Segment) void {
         const data_end = self.snd_una +% @as(u32, @intCast(self.tx.len));
-        for (s.sack[0..@min(s.sack_count, MAX_SACK_BLOCKS)]) |b| {
+        var blocks = s.sack[0..@min(s.sack_count, MAX_SACK_BLOCKS)];
+        if (isDsack(s)) {
+            self.dsackSeen(blocks[0]);
+            blocks = blocks[1..]; // nothing new held
+        }
+        for (blocks) |b| {
             if (!(seqLt(self.snd_una, b.left) and seqLt(b.left, b.right) and seqLe(b.right, self.snd_max))) continue;
             // Not the FIN: it is sent again until it is acknowledged.
             const right = if (seqLt(data_end, b.right)) data_end else b.right;
             if (!seqLt(b.left, right)) continue;
             _ = self.sacked.add(self.snd_una, b.left, right);
         }
+    }
+
+    /// Whether the first SACK block of `s` is a D-SACK (RFC 2883, 4): one
+    /// that tells of data that came twice, below the acknowledgment or
+    /// inside the second block, rather than of data held.
+    pub fn isDsack(s: Segment) bool {
+        if (s.sack_count == 0) return false;
+        const b = s.sack[0];
+        if (!seqLt(b.left, b.right)) return false;
+        if (seqLe(b.right, s.ack)) return true;
+        if (s.sack_count < 2) return false;
+        const c = s.sack[1];
+        return seqLe(c.left, b.left) and seqLe(b.right, c.right);
+    }
+
+    /// The peer says `b` came twice. If it is one of the segments sent
+    /// again in the recovery that may be undone, one fewer is left that
+    /// may have been needed; when none is left, nothing was lost (what
+    /// was sent again went for nothing: the first copies came late), and
+    /// the window is put back as it was before (`undo`). A D-SACK of a
+    /// segment the network itself copied counts for nothing. (A
+    /// retransmission the network copied while the first was lost would
+    /// count, wrongly; for that to fool it every one sent again must be
+    /// so, as Linux, RFC 3708, takes.)
+    fn dsackSeen(self: *Connection, b: SackBlock) void {
+        const marker = self.undo_marker orelse return;
+        if (!(seqLe(marker, b.left) and seqLe(b.right, self.snd_max))) return;
+        for (self.undo_ranges[0..self.undo_count], 0..) |r, i| {
+            if (seqLe(r.left, b.left) and seqLe(b.right, r.right)) {
+                // Once for each: a copy the network made and the one sent
+                // again may both be told of, and an acknowledgment that
+                // tells of one may come twice.
+                const bit = @as(u8, 1) << @intCast(i);
+                if (self.undo_told & bit != 0) return;
+                self.undo_told |= bit;
+                self.undo_retrans -|= 1;
+                if (self.undo_retrans == 0) self.undo();
+                return;
+            }
+        }
+    }
+
+    /// Put the window back as it was before the recovery that was not
+    /// needed (as Linux's `tcp_undo_cwnd_reduction`). In it still, it
+    /// goes on (gaps may be lost yet), and the window stays when it ends.
+    fn undo(self: *Connection) void {
+        self.cwnd = @max(self.cwnd, self.prior_cwnd);
+        self.ssthresh = @max(self.ssthresh, self.prior_ssthresh);
+        self.undo_marker = null;
+        self.undone = self.in_recovery;
+    }
+
+    /// Something of `r` is sent again in a recovery that may be undone:
+    /// remembered, or, if there is no more room, no undo.
+    fn undoNote(self: *Connection, r: Range) void {
+        if (self.undo_marker == null or !self.sack_ok) return;
+        if (r.len == 0 or self.undo_count == UNDO_RANGES) {
+            // (A FIN sent again is never told of by a D-SACK.)
+            self.undo_marker = null;
+            return;
+        }
+        self.undo_ranges[self.undo_count] = .{ .left = r.seq, .right = r.seq +% r.len };
+        self.undo_count += 1;
+        self.undo_retrans += 1;
     }
 
     // -----------------------------------------------------------------
@@ -1496,6 +1669,11 @@ pub const Connection = struct {
     /// NewReno: `pipe` counts what has left the wire.
     fn sackLoss(self: *Connection) void {
         if (seqLt(self.rxt_end, self.snd_una)) self.rxt_end = self.snd_una;
+        // An old recovery is no longer undone once the numbers have gone
+        // far past what was sent again in it (a D-SACK of them then would
+        // be of the same numbers in a later turn).
+        if (self.undo_marker != null and self.undo_count != 0 and
+            seqLt(self.undo_ranges[self.undo_count - 1].right +% 0x4000_0000, self.snd_una)) self.undo_marker = null;
         if (self.in_recovery) return;
         // (Kept from falling behind, where it would look ahead once the
         // numbers wrap.)
@@ -1503,6 +1681,14 @@ pub const Connection = struct {
         if (self.recover != self.snd_una) return; // a timeout's point not reached
         if (self.snd_nxt != self.snd_max or self.snd_una == self.snd_max) return;
         if (self.dup_acks < DUP_THRESH and !self.isLost(self.snd_una)) return;
+        // (What it is undone to, if it was not needed: `dsackSeen`.)
+        self.prior_cwnd = self.cwnd;
+        self.prior_ssthresh = self.ssthresh;
+        self.undo_marker = self.snd_una;
+        self.undo_retrans = 0;
+        self.undo_count = 0;
+        self.undo_told = 0;
+        self.undone = false;
         const mss: u32 = self.mss;
         self.ssthresh = @max((self.snd_max -% self.snd_una) / 2, 2 * mss);
         self.cwnd = self.ssthresh;
@@ -1515,11 +1701,26 @@ pub const Connection = struct {
 
     /// The SACK blocks an acknowledgment carries now: the ranges held,
     /// the one changed last first (RFC 2018, 4), three with timestamps
-    /// and four without (what fits in the header).
+    /// and four without (what fits in the header). A duplicate that came
+    /// is told first (D-SACK, RFC 2883, 4): if it was of data held, the
+    /// range that holds it, changed by it last, comes next.
     fn sackBlocks(self: *const Connection, out: *[MAX_SACK_BLOCKS]SackBlock) u8 {
         if (!self.sack_ok) return 0;
         const most: usize = if (self.ts_ok) 3 else 4;
-        return @intCast(self.held.newest(out[0..most]));
+        var n: usize = 0;
+        if (self.dsack) |d| {
+            out[0] = d;
+            n = 1;
+        }
+        return @intCast(n + self.held.newest(out[n..most]));
+    }
+
+    /// `s` goes on the wire, written into `buf`. A D-SACK block it
+    /// carries is not told again (one that did not fit waits for the
+    /// next acknowledgment).
+    fn emit(self: *Connection, buf: []u8, s: Segment) usize {
+        if (self.dsack != null and s.flags.ack and !s.flags.syn and s.sack_count != 0) self.dsack = null;
+        return write(buf, s, self.local.addr, self.remote.addr);
     }
 
     /// `data` into `s`, and as many of its SACK blocks as still fit: the
@@ -1545,6 +1746,7 @@ pub const Connection = struct {
         // Nothing more is taken in (and the owner may free `rx` now).
         self.held.clear();
         self.sacked.clear();
+        self.fin_seq = null;
     }
 
     // -----------------------------------------------------------------
@@ -1602,6 +1804,8 @@ pub const Connection = struct {
                         self.recover = self.snd_max;
                         self.rxt_end = self.snd_una;
                         self.rescue_end = null;
+                        self.undo_marker = null; // (a timeout is not undone)
+                        self.undone = false;
                     }
                 }
                 self.in_recovery = false;
@@ -1665,7 +1869,7 @@ pub const Connection = struct {
                 .flags = .{ .rst = true, .ack = r.ack != null },
                 .window = 0,
             };
-            return write(buf, s, self.local.addr, self.remote.addr);
+            return self.emit(buf, s);
         }
         self.expire(now);
         switch (self.state) {
@@ -1675,7 +1879,7 @@ pub const Connection = struct {
                 const s = self.header(now, self.iss, .{ .syn = true, .ack = self.state == .syn_received });
                 self.snd_nxt = self.iss +% 1;
                 self.sent(now, self.iss);
-                return write(buf, s, self.local.addr, self.remote.addr);
+                return self.emit(buf, s);
             },
             else => {},
         }
@@ -1767,7 +1971,7 @@ pub const Connection = struct {
             if (n != 0 and n == unsent) s.flags.psh = true; // the last of what the program wrote
             self.snd_nxt +%= @as(u32, @intCast(n)) + @intFromBool(fin_now);
             self.sent(now, seq);
-            return write(buf, s, self.local.addr, self.remote.addr);
+            return self.emit(buf, s);
         }
         if (sack_recovery and pipe_room != 0) {
             if (self.nextSeg(false)) |r| return self.resendGap(now, buf, r);
@@ -1785,7 +1989,7 @@ pub const Connection = struct {
                 // One number back: old to the peer, so it answers with
                 // what it expects.
                 const s = self.header(now, self.snd_una -% 1, .{ .ack = true });
-                return write(buf, s, self.local.addr, self.remote.addr);
+                return self.emit(buf, s);
             }
         }
 
@@ -1797,7 +2001,7 @@ pub const Connection = struct {
             // acknowledgments were lost too and it went back as well, the
             // two would answer each other's refusals until both gave up.
             const s = self.header(now, self.snd_max, .{ .ack = true });
-            return write(buf, s, self.local.addr, self.remote.addr);
+            return self.emit(buf, s);
         }
         return null;
     }
@@ -1805,13 +2009,14 @@ pub const Connection = struct {
     /// Send `r` again: data already sent, from `tx`, and the FIN if `r`
     /// says so. Not timed (Karn); the timer runs.
     fn resend(self: *Connection, now: u64, buf: []u8, r: Range) usize {
+        if (self.in_recovery) self.undoNote(r);
         var s = self.header(now, r.seq, .{ .ack = true, .fin = r.fin });
         const data = buf[HEADER + MAX_OPTIONS ..][0..r.len];
         self.tx.peek(r.seq -% self.snd_una, data);
         self.withData(&s, data);
         self.timing = false;
         if (self.rto_deadline == null) self.rto_deadline = now + self.rto;
-        return write(buf, s, self.local.addr, self.remote.addr);
+        return self.emit(buf, s);
     }
 
     /// Send what `nextSeg` chose: a gap (whose bytes are then sent again,
