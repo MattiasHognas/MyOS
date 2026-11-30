@@ -1,0 +1,56 @@
+// Loss recovery with SACK (RFC 6675): the first of ten segments is lost.
+// While the peer holds too little above it, each repeated acknowledgment
+// lets a new segment go (Limited Transmit, 5 (2): what the peer holds
+// has left the wire). When it holds more than two segments above it, it
+// is lost: recovery starts, it is sent again at once, and the threshold
+// is half of what was out.
+0     socket(..., SOCK_STREAM, IPPROTO_TCP) = 3
++0    setsockopt(3, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
++0    bind(3, ..., ...) = 0
++0    listen(3, 1) = 0
++0    < S 0:0(0) win 32792 <mss 1000,sackOK,nop,nop,nop,wscale 7>
++0    > S. 0:0(0) ack 1 <mss 1460,sackOK,nop,wscale 1>
++.1   < . 1:1(0) ack 1 win 257
++0    accept(3, ..., ...) = 4
+
++0    write(4, ..., 20000) = 20000
++0    > . 1:1001(1000) ack 1
++0    > . 1001:2001(1000) ack 1
++0    > . 2001:3001(1000) ack 1
++0    > . 3001:4001(1000) ack 1
++0    > . 4001:5001(1000) ack 1
++0    > . 5001:6001(1000) ack 1
++0    > . 6001:7001(1000) ack 1
++0    > . 7001:8001(1000) ack 1
++0    > . 8001:9001(1000) ack 1
++0    > . 9001:10001(1000) ack 1
+
++.1   < . 1:1(0) ack 1 win 257 <sack 1001:2001,nop,nop>
++0    > . 10001:11001(1000) ack 1
++0    < . 1:1(0) ack 1 win 257 <sack 1001:3001,nop,nop>
++0    > . 11001:12001(1000) ack 1
++0    < . 1:1(0) ack 1 win 257 <sack 1001:4001,nop,nop>
++0    > . 1:1001(1000) ack 1
++0    %{ assert tcpi_ca_state == 3; assert tcpi_snd_ssthresh == 6 }%
+
+// In recovery what goes is what the pipe leaves of the window (6000):
+// nothing until it has fallen below.
++0    < . 1:1(0) ack 1 win 257 <sack 1001:5001,nop,nop>
++0    < . 1:1(0) ack 1 win 257 <sack 1001:6001,nop,nop>
++0    < . 1:1(0) ack 1 win 257 <sack 1001:7001,nop,nop>
++0    < . 1:1(0) ack 1 win 257 <sack 1001:8001,nop,nop>
++0    > . 12001:13001(1000) ack 1
++0    < . 1:1(0) ack 1 win 257 <sack 1001:9001,nop,nop>
++0    > . 13001:14001(1000) ack 1
++0    < . 1:1(0) ack 1 win 257 <sack 1001:10001,nop,nop>
++0    > . 14001:15001(1000) ack 1
+
+// The segment sent again arrives, and what came after it: recovery
+// ends, the window is the threshold, and the rest goes.
++.1   < . 1:1(0) ack 15001 win 257
++0    > . 15001:16001(1000) ack 1
++0    > . 16001:17001(1000) ack 1
++0    > . 17001:18001(1000) ack 1
++0    > . 18001:19001(1000) ack 1
++0    > P. 19001:20001(1000) ack 1
++0    %{ assert tcpi_ca_state == 0; assert tcpi_snd_cwnd == 6 }%

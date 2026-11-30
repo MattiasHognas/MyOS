@@ -1,0 +1,43 @@
+// Reordering told from loss by time (RACK, RFC 8985, 6.2). The round
+// trip is 100 ms, so the reordering window is a quarter of it, 25 ms.
+// First a segment comes 5 ms after the one after it: RACK waits out the
+// window, the segment comes, nothing is sent again, and RACK has seen
+// reordering. Then a segment comes after four that followed it: RFC
+// 6675's count (three segments held above it) would take it for lost and
+// send it again; RACK, having seen reordering, still waits the window,
+// and it comes. No recovery, nothing sent twice.
+0     socket(..., SOCK_STREAM, IPPROTO_TCP) = 3
++0    setsockopt(3, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
++0    bind(3, ..., ...) = 0
++0    listen(3, 1) = 0
++0    < S 0:0(0) win 32792 <mss 1000,sackOK,nop,nop,nop,wscale 7>
++0    > S. 0:0(0) ack 1 <mss 1460,sackOK,nop,wscale 1>
++.1   < . 1:1(0) ack 1 win 257
++0    accept(3, ..., ...) = 4
+
++0    write(4, ..., 10000) = 10000
++0    > . 1:1001(1000) ack 1
++0    > . 1001:2001(1000) ack 1
++0    > . 2001:3001(1000) ack 1
++0    > . 3001:4001(1000) ack 1
++0    > . 4001:5001(1000) ack 1
++0    > . 5001:6001(1000) ack 1
++0    > . 6001:7001(1000) ack 1
++0    > . 7001:8001(1000) ack 1
++0    > . 8001:9001(1000) ack 1
++0    > P. 9001:10001(1000) ack 1
+
++.1   < . 1:1(0) ack 1 win 257 <sack 1001:2001,nop,nop>
++0    %{ assert myos_reo_wnd == 25; assert myos_reordering_seen == 0 }%
++.005 < . 1:1(0) ack 2001 win 257
++0    %{ assert myos_reordering_seen == 1; assert tcpi_ca_state == 0 }%
+
++.001 < . 1:1(0) ack 2001 win 257 <sack 3001:4001,nop,nop>
++.001 < . 1:1(0) ack 2001 win 257 <sack 3001:5001,nop,nop>
++.001 < . 1:1(0) ack 2001 win 257 <sack 3001:6001,nop,nop>
++.001 < . 1:1(0) ack 2001 win 257 <sack 3001:7001,nop,nop>
++0    %{ assert tcpi_ca_state == 0; assert myos_reo_wnd == 25 }%
++.01  < . 1:1(0) ack 7001 win 257
++0    %{ assert tcpi_ca_state == 0 }%
++.1   < . 1:1(0) ack 10001 win 257
++0    %{ assert tcpi_ca_state == 0; assert tcpi_snd_cwnd >= 10 }%

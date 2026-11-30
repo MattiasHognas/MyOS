@@ -26,15 +26,28 @@
 //! told to the sender with SACK (RFC 2018); what the peer says it holds
 //! is not sent again.
 //!
-//! With SACK agreed, loss is found and repaired by the scoreboard of
-//! RFC 6675 (the ranges the peer holds): a byte is lost when more than
-//! two segments' worth, or three ranges, are held above it (`isLost`);
-//! recovery starts when the first unacknowledged byte is, or after three
-//! repeated acknowledgments; while it lasts what goes is what `pipe`
-//! (what is taken to be on the wire) leaves of the halved congestion
-//! window, chosen by `nextSeg` (the lost gaps first, then new data, then
-//! the other gaps, then once a rescue of the last segment), so every gap
-//! is sent again in one round trip. Before it, while repeated
+//! With SACK agreed, loss is found by RACK (RFC 8985) and repaired by
+//! the scoreboard of RFC 6675 (the ranges the peer holds). When each part
+//! of what is on the wire was sent is kept (`SentRuns`); a segment is lost
+//! when something sent after it has been acknowledged or SACKed and a
+//! round trip and the reordering window have gone by since it was sent
+//! (a timer waits out the rest). The window is a quarter of the least
+//! round trip (more after D-SACKs), and nothing while no reordering has
+//! been seen and three segments are SACKed, which is all that is left of
+//! RFC 6675's count of three. So a segment that is only late is not sent
+//! again, and a copy sent again that is lost is found too. Recovery starts
+//! when anything is lost; while it lasts what goes is what `pipe` (what is
+//! taken to be on the wire) leaves of the congestion window, chosen by
+//! `nextSeg` (what is lost, then new data), and the window falls to half
+//! of what was out by Proportional Rate Reduction (RFC 6937): a segment
+//! for every two delivered while the pipe is above that, and after further
+//! losses back up to it no faster than what is delivered and a segment
+//! (its Slow Start Reduction Bound); no pause at the start, no burst at
+//! the end. At the tail, where nothing
+//! sent after a loss comes back to tell of it, a probe (TLP, RFC 8985
+//! section 7) goes two round trips after the last acknowledgment, before
+//! the retransmission timeout: new data, or the last segment again, and
+//! its SACK finds the loss. Before recovery, while repeated
 //! acknowledgments come, new data goes as `pipe` allows (Limited
 //! Transmit), so that a small window finds its loss without a timeout. A
 //! timeout takes everything the peer does not hold to be lost: it is sent
@@ -88,8 +101,8 @@
 //! back makes the connection (`acceptCookie`), with its window scale and
 //! SACK if the peer has timestamps to carry them.
 //!
-//! What it does not do yet is in `docs/todo.md` (12.2): reordering told
-//! from loss (the threshold is three), Proportional Rate Reduction.
+//! Scripts in packetdrill's language play exchanges against it on the
+//! host (`tests/tcp-scripts/`, `tests/host/tcp_script.zig`).
 
 const std = @import("std");
 const packet = @import("packet.zig");
@@ -497,6 +510,177 @@ const Ranges = struct {
     }
 };
 
+/// When each part of what is on the wire was last sent, and what RACK
+/// (RFC 8985) knows of it: runs of sequence numbers in order from `start`
+/// (`snd_una`) to the end of the last (`snd_max`), each sent at one time
+/// (milliseconds) with the same marks. Every sending has a number of its
+/// own, in the order they went (`first` to `last` in a run): the clock's
+/// millisecond is too coarse to tell which of two went first, and a copy
+/// sent again goes after originals of higher numbers (RACK's tie-break by
+/// sequence number holds only inside a run, which went in order). Segments
+/// that follow each other in one millisecond with the same marks are one
+/// run, so a burst is one; a segment sent again is cut out of its run.
+/// At most `N`: beyond that the two runs closest in time (alike in their
+/// marks, if any are) become one with the later time and the marks that
+/// send less, so a loss is found later, never sooner. (Linux keeps the
+/// same per segment, in each packet buffer, with microseconds.)
+pub const SentRuns = struct {
+    pub const N = 16;
+    pub const Run = struct {
+        end: u32 = 0,
+        at: u64 = 0,
+        /// The numbers of its first and last sending.
+        first: u64 = 0,
+        last: u64 = 0,
+        /// Taken to be lost (by RACK or a timeout), until acknowledged; it
+        /// stays so when sent again (Linux's TCPCB_LOST).
+        lost: bool = false,
+        /// Sent again, and that copy is not known to be lost (Linux's
+        /// TCPCB_SACKED_RETRANS): it is on the wire.
+        retrans: bool = false,
+        /// Ever sent again: what acknowledges it may be the first copy's
+        /// answer (RACK's Segment.retransmitted).
+        ever: bool = false,
+
+        /// `b`, after `a` in sequence, may be one with it: sent after it,
+        /// in the same millisecond, with the same marks.
+        fn follows(a: Run, b: Run) bool {
+            return a.last < b.first and a.at == b.at and a.lost == b.lost and a.retrans == b.retrans and a.ever == b.ever;
+        }
+    };
+
+    items: [N]Run = undefined,
+    count: u8 = 0,
+    start: u32 = 0,
+    /// The number the next sending takes.
+    next: u64 = 1,
+
+    pub fn slice(self: *const SentRuns) []const Run {
+        return self.items[0..self.count];
+    }
+
+    /// Where run `i` starts.
+    pub fn runStart(self: *const SentRuns, i: usize) u32 {
+        return if (i == 0) self.start else self.items[i - 1].end;
+    }
+
+    fn end(self: *const SentRuns) u32 {
+        return if (self.count == 0) self.start else self.items[self.count - 1].end;
+    }
+
+    fn reset(self: *SentRuns, at: u32) void {
+        self.count = 0;
+        self.start = at;
+    }
+
+    /// What is below `una` is acknowledged: forgotten.
+    fn ackTo(self: *SentRuns, una: u32) void {
+        var drop: usize = 0;
+        while (drop < self.count and seqLe(self.items[drop].end, una)) drop += 1;
+        if (drop != 0) {
+            std.mem.copyForwards(Run, self.items[0 .. self.count - drop], self.items[drop..self.count]);
+            self.count -= @intCast(drop);
+        }
+        if (self.count == 0 or seqLt(self.start, una)) self.start = una;
+    }
+
+    /// `from` up to `to` was sent at `mark.at`, with `mark`'s marks, as the
+    /// next sending: what was there for those numbers is replaced. `from`
+    /// is at or after `start`, and at or before the end (new data starts
+    /// there).
+    pub fn paint(self: *SentRuns, from_in: u32, to: u32, mark_in: Run) void {
+        var mark = mark_in;
+        mark.first = self.next;
+        mark.last = self.next;
+        self.next += 1;
+        if (self.count == 0) self.start = from_in;
+        const from = if (seqLt(from_in, self.start)) self.start else from_in;
+        if (!seqLt(from, to)) return;
+        var tmp: [N + 2]Run = undefined;
+        var n: usize = 0;
+        // What lies before `from`, cut there.
+        for (self.slice(), 0..) |r, i| {
+            const rs = self.runStart(i);
+            if (seqLe(r.end, from)) {
+                tmp[n] = r;
+                n += 1;
+                continue;
+            }
+            if (seqLt(rs, from)) {
+                tmp[n] = r;
+                tmp[n].end = from;
+                n += 1;
+            }
+            break;
+        }
+        tmp[n] = mark;
+        tmp[n].end = to;
+        n += 1;
+        // What lies after `to` (its start is now `to` where it was before).
+        for (self.slice()) |r| {
+            if (seqLe(r.end, to)) continue;
+            tmp[n] = r;
+            n += 1;
+        }
+        // A run that went right after its neighbour, alike, is one with it.
+        var m: usize = 0;
+        for (tmp[0..n]) |r| {
+            if (m != 0 and tmp[m - 1].follows(r)) {
+                tmp[m - 1].end = r.end;
+                tmp[m - 1].last = r.last;
+            } else {
+                tmp[m] = r;
+                m += 1;
+            }
+        }
+        while (m > N) m = mergeClosest(tmp[0..m]);
+        @memcpy(self.items[0..m], tmp[0..m]);
+        self.count = @intCast(m);
+    }
+
+    /// Two neighbours of `runs` made one: the pair closest in time, alike
+    /// in their marks if any pair is. The later time, the marks that send
+    /// less (not lost unless both are; sent again if either was). How
+    /// many runs are left.
+    fn mergeClosest(runs: []Run) usize {
+        var best: usize = 0;
+        var best_cost: u128 = std.math.maxInt(u128);
+        for (0..runs.len - 1) |i| {
+            const a = runs[i];
+            const b = runs[i + 1];
+            const gap: u128 = if (a.at > b.at) a.at - b.at else b.at - a.at;
+            const unlike: u128 = if (a.lost == b.lost and a.retrans == b.retrans and a.ever == b.ever) 0 else 1;
+            const cost = (unlike << 64) | gap;
+            if (cost < best_cost) {
+                best = i;
+                best_cost = cost;
+            }
+        }
+        const a = runs[best];
+        const b = runs[best + 1];
+        runs[best] = .{
+            .end = b.end,
+            .at = @max(a.at, b.at),
+            .first = @min(a.first, b.first),
+            .last = @max(a.last, b.last),
+            .lost = a.lost and b.lost,
+            .retrans = a.retrans or b.retrans,
+            .ever = a.ever or b.ever,
+        };
+        std.mem.copyForwards(Run, runs[best + 1 .. runs.len - 1], runs[best + 2 ..]);
+        return runs.len - 1;
+    }
+
+    /// Run `i` cut in two at `at` (inside it); false if there is no room.
+    fn split(self: *SentRuns, i: usize, at: u32) bool {
+        if (self.count == N) return false;
+        std.mem.copyBackwards(Run, self.items[i + 1 .. self.count + 1], self.items[i..self.count]);
+        self.items[i].end = at;
+        self.count += 1;
+        return true;
+    }
+};
+
 /// SYN cookies: a listener that cannot keep another connection that is
 /// not open yet answers a SYN all the same and keeps nothing. Its
 /// SYN+ACK's sequence number is the cookie, which says what the
@@ -645,6 +829,10 @@ pub const Connection = struct {
     sws_deadline: ?u64 = null,
     snd_wl1: u32 = 0,
     snd_wl2: u32 = 0,
+    /// The peer's window has been closed for a retransmission timeout
+    /// with nothing on the wire: a byte goes to probe it (RFC 1122,
+    /// 4.2.2.17), not before.
+    probe_due: bool = false,
     /// Our SYN has been acknowledged (it takes a sequence number until then).
     syn_acked: bool = false,
     /// The program has closed: a FIN follows the last byte of `tx`.
@@ -690,7 +878,7 @@ pub const Connection = struct {
     active: bool = false,
 
     // Congestion control, in bytes: NewReno, or with SACK the scoreboard
-    // of RFC 6675 (`sacked`, `rxt_end`, `rescue_end`; `pipe`).
+    // of RFC 6675 (`sacked`, `pipe`) with what is lost found by RACK.
     cwnd: u32 = 0,
     ssthresh: u32 = 0xFFFF_FFFF,
     dup_acks: u8 = 0,
@@ -701,16 +889,53 @@ pub const Connection = struct {
     /// again before it is acknowledged (after a timeout it is what had
     /// been sent then, RFC 6675 5.1).
     recover: u32 = 0,
-    /// Send the first unacknowledged segment again, now.
+    /// Send the first unacknowledged segment again, now (with SACK: the
+    /// first that is lost), whatever the window says.
     fast_retransmit: bool = false,
-    /// With SACK, in recovery: one past the highest byte sent again in it
-    /// (RFC 6675's HighRxt + 1). What lies below it is not sent again
-    /// before the next recovery or a timeout, and counts as on the wire.
-    rxt_end: u32 = 0,
-    /// One past where the rescue retransmission may last have reached
-    /// (RFC 6675's RescueRxt + 1): one is allowed once `snd_una` is past
-    /// it, so at most one a recovery. Null: none yet.
-    rescue_end: ?u32 = null,
+
+    // RACK-TLP (RFC 8985), with SACK: loss told from reordering by time,
+    // and a loss at the tail found by a probe rather than the timer.
+    /// When what is on the wire was sent, and what is lost.
+    xmit: SentRuns = .{},
+    /// RACK.xmit_ts and RACK.end_seq: the most recently sent of what has
+    /// been acknowledged or SACKed, by its sending's number (`SentRuns`;
+    /// null: nothing yet), and where it ends.
+    rack_order: ?u64 = null,
+    rack_end: u32 = 0,
+    /// RACK.rtt: how long that took.
+    rack_rtt: u64 = 0,
+    /// RACK.fack: the highest sequence number acknowledged or SACKed.
+    rack_fack: u32 = 0,
+    /// RACK.reordering_seen: something that was never sent again was
+    /// acknowledged below what had been already (it came late).
+    reordering_seen: bool = false,
+    /// RACK.reo_wnd_mult and RACK.reo_wnd_persist: the reordering window
+    /// in quarters of the least round trip, grown by a round with a
+    /// D-SACK, back to one after sixteen recoveries without one.
+    reo_wnd_mult: u8 = 1,
+    reo_wnd_persist: u8 = 0,
+    /// RACK.dsack_round: a D-SACK grows the window once a round trip.
+    dsack_round: ?u32 = null,
+    /// The least round trip seen (RACK.min_RTT), and when; forgotten
+    /// after `MIN_RTT_WINDOW`.
+    min_rtt: ?u64 = null,
+    min_rtt_at: u64 = 0,
+    /// RACK's reordering timer: when what is waiting out the reordering
+    /// window is lost.
+    rack_deadline: ?u64 = null,
+    /// After a timeout, until what was sent before it is acknowledged
+    /// (Linux's Loss state): no probes, no reordering window.
+    rto_recovery: bool = false,
+    /// TLP's probe timeout (PTO), before the retransmission timeout.
+    tlp_deadline: ?u64 = null,
+    /// It ran out: a probe goes at the next `transmit`.
+    tlp_due: bool = false,
+    /// TLP.end_seq: a probe is out, up to here (null: none), and
+    /// TLP.is_retrans: it sent something again (not new data).
+    tlp_end: ?u32 = null,
+    tlp_retrans: bool = false,
+    /// Where what the probe sent again starts (for a D-SACK of it).
+    tlp_start: u32 = 0,
 
     // Undoing a recovery that was not needed (with SACK, by D-SACK, RFC
     // 2883 and 3708, as Linux undoes it): if the peer says every segment
@@ -732,6 +957,13 @@ pub const Connection = struct {
     prior_ssthresh: u32 = 0,
     /// The recovery going on was undone: when it ends the window stays.
     undone: bool = false,
+
+    // Proportional Rate Reduction (RFC 6937), in SACK's recovery: what
+    // was out when it began (RecoverFS), what the peer has had of it
+    // since (prr_delivered), and what was sent since (prr_out).
+    recover_fs: u32 = 0,
+    prr_delivered: u32 = 0,
+    prr_out: u32 = 0,
 
     // The retransmission timer (RFC 6298).
     srtt: u64 = 0,
@@ -848,7 +1080,8 @@ pub const Connection = struct {
         self.snd_max = iss;
         self.snd_sml = iss;
         self.recover = iss;
-        self.rxt_end = iss;
+        self.xmit.reset(iss);
+        self.rack_fack = iss;
         self.rto = config.rto_initial;
         // The shift that lets the whole receive buffer be told in 16 bits.
         self.rcv_wscale = windowShift(rx.len);
@@ -993,6 +1226,16 @@ pub const Connection = struct {
         self.fin_seq = null;
         self.dsack = null;
         self.sws_deadline = null;
+        self.stopRecoveryTimers();
+    }
+
+    /// RACK's and TLP's timers, with nothing left on the wire for them.
+    fn stopRecoveryTimers(self: *Connection) void {
+        self.rack_deadline = null;
+        self.tlp_deadline = null;
+        self.tlp_due = false;
+        self.tlp_end = null;
+        self.xmit.reset(self.snd_una);
     }
 
     // -----------------------------------------------------------------
@@ -1070,11 +1313,26 @@ pub const Connection = struct {
 
     /// A segment for this connection came (its addresses and ports
     /// matched, its checksum was right).
-    pub fn receive(self: *Connection, now: u64, s: Segment) void {
+    pub fn receive(self: *Connection, now: u64, seg: Segment) void {
         switch (self.state) {
             .closed => return,
-            .syn_sent => return self.receiveSynSent(now, s),
+            .syn_sent => return self.receiveSynSent(now, seg),
             else => {},
+        }
+        var s = seg;
+        // Both sides opened at once (RFC 9293, figure 7): the peer's
+        // SYN+ACK repeats its SYN, which we have. Its SYN is old and
+        // trimmed off (3.10.7.4: only the new part of a segment is
+        // processed), and what is left, at `rcv_nxt`, acknowledges ours
+        // and opens the connection (as BSD trims it; Linux lets this one
+        // through its RFC 5961 check). Taken whole it was unacceptable,
+        // and both sides dropped the other's SYN+ACK until they gave up.
+        if (self.state == .syn_received and s.flags.syn and s.flags.ack and s.seq +% 1 == self.rcv_nxt) {
+            s.flags.syn = false;
+            s.seq +%= 1;
+            // A SYN's window is never scaled (RFC 7323, 2.2): put in the
+            // terms of the others, rounded down.
+            s.window >>= self.snd_wscale;
         }
         if (self.keepalive) {
             self.keep_deadline = now + self.config.keep_idle;
@@ -1363,8 +1621,8 @@ pub const Connection = struct {
             self.rto_deadline = null;
             if (s.ts) |t| {
                 const took = @as(u32, @truncate(now)) -% t.ecr;
-                if (took < 0x7FFF_FFFF) self.rttMeasured(took);
-            } else if (self.timing) self.rttMeasured(now - self.timed_at);
+                if (took < 0x7FFF_FFFF) self.rttMeasured(now, took);
+            } else if (self.timing) self.rttMeasured(now, now - self.timed_at);
             self.timing = false;
             if (self.keepalive) self.keep_deadline = now + self.config.keep_idle;
         } else {
@@ -1375,8 +1633,14 @@ pub const Connection = struct {
         self.ack_pending = true;
     }
 
-    /// One round trip took `r` milliseconds (RFC 6298).
-    fn rttMeasured(self: *Connection, r: u64) void {
+    /// One round trip took `r` milliseconds (RFC 6298), measured at `now`.
+    /// The least of them is RACK's (RFC 8985, 6.2 step 1), kept for
+    /// `MIN_RTT_WINDOW` (Linux's tcp_min_rtt_wlen).
+    fn rttMeasured(self: *Connection, now: u64, r: u64) void {
+        if (self.min_rtt == null or r <= self.min_rtt.? or now -| self.min_rtt_at > MIN_RTT_WINDOW) {
+            self.min_rtt = r;
+            self.min_rtt_at = now;
+        }
         if (!self.have_rtt) {
             self.srtt = r;
             self.rttvar = r / 2;
@@ -1396,7 +1660,22 @@ pub const Connection = struct {
             self.ack_pending = true;
             return false;
         }
+        // Older than anything the peer can have had on its way (RFC 5961,
+        // 5.2: below SND.UNA - MAX.SND.WND): not believed either, and the
+        // segment, data and all, is dropped with an acknowledgment, so that
+        // data put in blind needs the acknowledgment right as well as the
+        // sequence number (as Linux drops it).
+        if (self.syn_acked and seqLt(s.ack, self.snd_una -% self.max_sndwnd)) {
+            self.ack_pending = true;
+            return false;
+        }
         const flight = self.snd_max -% self.snd_una;
+        // What was acknowledged or SACKed before this one (for what it
+        // newly tells, RACK's).
+        const old_una = self.snd_una;
+        const old_sacked = self.sacked;
+        var old_sacked_bytes: i64 = 0;
+        for (old_sacked.slice()) |r| old_sacked_bytes += r.right -% r.left;
         var dup = false;
         if (seqLt(self.snd_una, s.ack)) {
             var acked = s.ack -% self.snd_una;
@@ -1421,9 +1700,9 @@ pub const Connection = struct {
             if (self.ts_ok and s.ts != null) {
                 const echoed = s.ts.?.ecr;
                 const took = @as(u32, @truncate(now)) -% echoed;
-                if (took < 0x7FFF_FFFF) self.rttMeasured(took);
+                if (took < 0x7FFF_FFFF) self.rttMeasured(now, took);
             } else if (self.timing and seqLt(self.timed_seq, s.ack)) {
-                self.rttMeasured(now - self.timed_at);
+                self.rttMeasured(now, now - self.timed_at);
             }
             if (self.timing and seqLt(self.timed_seq, s.ack)) self.timing = false;
 
@@ -1435,6 +1714,7 @@ pub const Connection = struct {
                     self.cwnd = if (self.undone) self.cwnd else @max(self.ssthresh, mss);
                     self.undone = false;
                     self.in_recovery = false;
+                    self.recoveryEnded();
                 } else if (!self.sack_ok) {
                     // Only part: the next hole is sent at once (NewReno).
                     self.fast_retransmit = true;
@@ -1452,6 +1732,11 @@ pub const Connection = struct {
                 self.cwnd +|= @max(mss * mss / @max(self.cwnd, 1), 1); // one segment a round trip
             }
             self.dup_acks = 0;
+            // What a timeout had sent is through.
+            if (self.rto_recovery and seqLe(self.recover, s.ack)) {
+                self.rto_recovery = false;
+                self.recoveryEnded();
+            }
 
             self.rto_deadline = if (self.snd_una == self.snd_max) null else now + self.rto;
 
@@ -1494,7 +1779,23 @@ pub const Connection = struct {
             const before = self.sackedBytes();
             self.takeSack(s);
             if (dup and self.sackedBytes() != before) self.dup_acks +|= 1;
+            // RACK (RFC 8985, 6.2): what this tells, then what is lost by
+            // it; a probe's end (7.4); recovery if anything is lost.
+            self.rackUpdate(now, s, old_una, &old_sacked);
+            self.xmit.ackTo(self.snd_una);
+            self.rackReoWndUpdate(s);
+            _ = self.rackDetectLoss(now);
+            self.tlpAck(s, old_una);
             self.sackLoss();
+            // PRR (RFC 6937): the window for what this one delivered.
+            if (self.in_recovery and !self.undone) {
+                const now_sacked: i64 = self.sackedBytes();
+                const delivered = @as(i64, self.snd_una -% old_una) + now_sacked - old_sacked_bytes;
+                self.prrAck(@intCast(@max(delivered, 0)));
+            }
+            // The probe timer: started again by what acknowledges new data
+            // (7.2), and not while anything is SACKed or recovery goes on.
+            if (seqLt(old_una, self.snd_una)) self.tlpArm(now) else if (self.sacked.count != 0 or self.in_recovery) self.tlp_deadline = null;
         }
 
         // The peer's window, from the newest segment (RFC 9293, 3.10.7.4).
@@ -1504,6 +1805,7 @@ pub const Connection = struct {
             self.max_sndwnd = @max(self.max_sndwnd, self.snd_wnd);
             self.snd_wl1 = s.seq;
             self.snd_wl2 = s.ack;
+            if (self.snd_wnd != 0) self.probe_due = false;
             // A closed window opens: the byte that probed it was not
             // taken, so sending starts at it again, and the timer, which
             // the probes had slowed down, at its ordinary time.
@@ -1532,8 +1834,14 @@ pub const Connection = struct {
             self.dsackSeen(blocks[0]);
             blocks = blocks[1..]; // nothing new held
         }
+        // (Measured from `snd_una`: comparing the edges with each other
+        // two by two lets through a block wider than half the numbers,
+        // which wraps around past what was sent.)
+        const out = self.snd_max -% self.snd_una;
         for (blocks) |b| {
-            if (!(seqLt(self.snd_una, b.left) and seqLt(b.left, b.right) and seqLe(b.right, self.snd_max))) continue;
+            const lo = b.left -% self.snd_una;
+            const hi = b.right -% self.snd_una;
+            if (!(lo != 0 and lo < hi and hi <= out)) continue;
             // Not the FIN: it is sent again until it is acknowledged.
             const right = if (seqLt(data_end, b.right)) data_end else b.right;
             if (!seqLt(b.left, right)) continue;
@@ -1606,17 +1914,35 @@ pub const Connection = struct {
     }
 
     // -----------------------------------------------------------------
-    // Loss recovery by the SACK scoreboard (RFC 6675). The scoreboard is
-    // `sacked`: what the peer holds above `snd_una`. A byte not in it is
-    // lost once enough is held above it (`isLost`); `pipe` is what is
-    // taken to be on the wire; `nextSeg` what goes next. Recovery starts
-    // when the first unacknowledged byte is lost by that rule, or after
-    // three repeated acknowledgments (`sackLoss`), and lasts until what
-    // had been sent then is acknowledged.
+    // Loss recovery with SACK: RFC 6675's scoreboard (`sacked`, what the
+    // peer holds above `snd_una`; `pipe`, what is taken to be on the
+    // wire; `nextSeg`, what goes again next), with what is lost found by
+    // RACK (RFC 8985) instead of by RFC 6675's count of what is held
+    // above it. A segment is lost when something sent after it has been
+    // acknowledged or SACKed and, since it was sent, a round trip and the
+    // reordering window have gone by (`rackDetectLoss`); the window is a
+    // quarter of the least round trip (more after D-SACKs), and nothing
+    // when no reordering has been seen and DupThresh segments are SACKed,
+    // which is all that is left of the count of three (as RFC 8985 keeps
+    // it). Recovery starts when anything is lost (`sackLoss`) and lasts
+    // until what had been sent then is acknowledged. At the tail, where
+    // nothing sent after a loss comes back to tell of it, a probe (TLP,
+    // RFC 8985 section 7) goes before the retransmission timeout, and the
+    // SACK that answers it finds the loss.
 
-    /// Segments' worth, or ranges, held above a byte for it to be lost
-    /// (RFC 6675's DupThresh).
+    /// RFC 6675's DupThresh: this many segments SACKed with no reordering
+    /// seen and RACK's reordering window is nothing.
     pub const DUP_THRESH = 3;
+    /// How long the least round trip is kept (Linux's tcp_min_rtt_wlen;
+    /// RFC 8985 leaves it to the implementation).
+    pub const MIN_RTT_WINDOW: u64 = 300_000;
+    /// RFC 8985's WCDelAckT: the longest a peer is taken to delay an
+    /// acknowledgment, added to the probe timeout when one segment is out.
+    pub const WC_DEL_ACK: u64 = 200;
+    /// The least probe timeout. RFC 8985 says two smoothed round trips,
+    /// which on a path faster than this clock's millisecond is nothing;
+    /// Linux holds it to 10 ms too.
+    pub const PTO_MIN: u64 = 10;
 
     /// Bytes the peer holds above `snd_una`, by its SACK blocks.
     fn sackedBytes(self: *const Connection) u32 {
@@ -1625,32 +1951,11 @@ pub const Connection = struct {
         return n;
     }
 
-    /// Where what is lost ends: every byte from `snd_una` up to it that
-    /// the peer does not hold is lost, none after it (RFC 6675's IsLost:
-    /// more than DupThresh - 1 segments' worth, or DupThresh ranges apart,
-    /// held above). One rule for all of a gap, for what is held above
-    /// every byte of a gap is the same, and the more so the lower the gap:
-    /// so it is one edge, found from the top.
-    fn lostEnd(self: *const Connection) u32 {
-        const r = self.sacked.slice();
-        var bytes: u32 = 0;
-        var i = r.len;
-        while (i > 0) {
-            i -= 1;
-            bytes +%= r[i].right -% r[i].left;
-            if (r.len - i >= DUP_THRESH or bytes > (DUP_THRESH - 1) * @as(u32, self.mss)) return r[i].left;
-        }
-        return self.snd_una;
-    }
-
-    /// Whether the byte `seq`, sent and not acknowledged, is lost (RFC
-    /// 6675's IsLost): the peer does not hold it, and holds enough above.
-    pub fn isLost(self: *const Connection, seq: u32) bool {
-        if (!(seqLe(self.snd_una, seq) and seqLt(seq, self.snd_max))) return false;
-        for (self.sacked.slice()) |r| {
-            if (seqLe(r.left, seq) and seqLt(seq, r.right)) return false;
-        }
-        return seqLt(seq, self.lostEnd());
+    /// RACK.segs_sacked >= DupThresh (RFC 8985, 6.2 step 4), counted as
+    /// RFC 6675 counts what is held: more than DupThresh - 1 segments'
+    /// worth, or DupThresh ranges (segments here are not kept apart).
+    fn dupThreshSacked(self: *const Connection) bool {
+        return self.sacked.count >= DUP_THRESH or self.sackedBytes() > (DUP_THRESH - 1) * @as(u32, self.mss);
     }
 
     /// Bytes from `from` up to `to` that the peer does not hold.
@@ -1665,82 +1970,247 @@ pub const Connection = struct {
         return n;
     }
 
-    /// What is taken to be on the wire (RFC 6675's SetPipe), in bytes:
-    /// each byte sent and neither acknowledged nor held by the peer
-    /// counts once if it is not lost, and once more if it has been sent
-    /// again in this recovery (both copies may be out there). So a byte
-    /// counts at most twice, and what is held never.
-    pub fn pipe(self: *const Connection) u32 {
-        const rxt = if (seqLt(self.rxt_end, self.snd_una)) self.snd_una else if (seqLt(self.snd_max, self.rxt_end)) self.snd_max else self.rxt_end;
-        return self.unsacked(self.lostEnd(), self.snd_max) + self.unsacked(self.snd_una, rxt);
+    /// Whether the byte `seq`, sent and not acknowledged, is lost: the
+    /// peer does not hold it, and RACK or a timeout took it to be lost
+    /// (sent again since or not).
+    pub fn isLost(self: *const Connection, seq: u32) bool {
+        if (!(seqLe(self.snd_una, seq) and seqLt(seq, self.snd_max))) return false;
+        for (self.sacked.slice()) |r| {
+            if (seqLe(r.left, seq) and seqLt(seq, r.right)) return false;
+        }
+        for (self.xmit.slice(), 0..) |r, i| {
+            if (seqLe(self.xmit.runStart(i), seq) and seqLt(seq, r.end)) return r.lost;
+        }
+        return false;
     }
 
-    /// The first gap at or after `from` and before `limit`: from its first
-    /// byte, a segment's worth at most, and never into what the peer holds.
-    fn holeFrom(self: *const Connection, from: u32, limit: u32) ?Range {
-        var at = if (seqLt(from, self.snd_una)) self.snd_una else from;
-        for (self.sacked.slice()) |r| {
-            if (seqLe(r.right, at)) continue;
-            if (seqLe(r.left, at)) {
-                at = r.right; // inside what the peer holds: past it
-                continue;
-            }
-            if (!seqLt(at, limit)) return null;
-            return .{ .seq = at, .len = @min(r.left -% at, self.mss) };
+    /// Whether anything is lost and not sent again since.
+    fn anyLost(self: *const Connection) bool {
+        for (self.xmit.slice(), 0..) |r, i| {
+            if (r.lost and !r.retrans and self.unsacked(self.xmit.runStart(i), r.end) != 0) return true;
         }
-        return null; // above what the peer holds: not a gap
+        return false;
+    }
+
+    /// What is taken to be on the wire (RFC 6675's SetPipe with RACK's
+    /// marks, as Linux counts its packets in flight), in bytes: each byte
+    /// sent and neither acknowledged nor held counts once unless it is
+    /// lost, and once more while a copy sent again is out. So a lost byte
+    /// sent again counts once, one sent again that was not lost (a probe,
+    /// or going back after a timeout) twice, and what is held never.
+    pub fn pipe(self: *const Connection) u32 {
+        var n: u32 = 0;
+        for (self.xmit.slice(), 0..) |r, i| {
+            const k: u32 = @as(u32, @intFromBool(!r.lost)) + @intFromBool(r.retrans);
+            if (k != 0) n +%= k * self.unsacked(self.xmit.runStart(i), r.end);
+        }
+        return n;
     }
 
     /// Bytes to send again (`len` from `seq`), and the FIN after them if
-    /// `fin`; `rescue`: RFC 6675's rescue retransmission.
-    pub const Range = struct { seq: u32, len: u32, fin: bool = false, rescue: bool = false };
+    /// `fin`.
+    pub const Range = struct { seq: u32, len: u32, fin: bool = false };
 
-    /// What goes next in recovery when it is not new data (RFC 6675's
-    /// NextSeg), given whether new data could go (`new_data`, rule 2):
-    /// (1) the first lost gap not sent again yet; else new data, which is
-    /// the caller's; else (3) the first gap not sent again yet, lost or
-    /// not, below what the peer holds; else (4) once a recovery, a rescue:
-    /// the last segment's worth of what the peer does not hold, so that a
-    /// loss at the end of what was sent is found without a timeout. Null:
-    /// nothing, or new data first.
-    pub fn nextSeg(self: *const Connection, new_data: bool) ?Range {
-        const from = if (seqLt(self.rxt_end, self.snd_una)) self.snd_una else self.rxt_end;
-        if (self.holeFrom(from, self.lostEnd())) |h| return h;
-        if (new_data) return null;
-        const ranges = self.sacked.slice();
-        if (ranges.len != 0) {
-            if (self.holeFrom(from, ranges[ranges.len - 1].right)) |h| return h;
-        }
-        if (self.rescue_end) |e| {
-            if (!seqLt(e, self.snd_una)) return null;
-        }
-        // The highest byte sent and not held: the FIN, the data after the
-        // last range, or the gap below it.
+    /// What goes again next in recovery (RFC 6675's NextSeg, its rule 1):
+    /// the first part of what is lost and not sent again since, a segment
+    /// at most, never into what the peer holds, with the FIN if it reaches
+    /// it. New data comes after it (rule 2, the caller's). Not RFC 6675's
+    /// rules 3 and 4 (gaps not known to be lost, and the rescue): what
+    /// RACK has not taken for lost may only be late, and a loss at the
+    /// tail is the probe's to find (Linux sends neither either).
+    pub fn nextSeg(self: *const Connection) ?Range {
         const fin_out = self.finSent() and !self.fin_acked;
         const data_end = self.snd_max -% @intFromBool(fin_out);
-        var top = data_end;
-        var floor = self.snd_una;
-        if (ranges.len != 0) {
-            const last = ranges[ranges.len - 1];
-            if (last.right == data_end) {
-                if (fin_out) return .{ .seq = data_end, .len = 0, .fin = true, .rescue = true };
-                top = last.left;
-                floor = if (ranges.len > 1) ranges[ranges.len - 2].right else self.snd_una;
-            } else floor = last.right;
+        for (self.xmit.slice(), 0..) |r, i| {
+            if (!r.lost or r.retrans) continue;
+            var at = self.xmit.runStart(i);
+            if (seqLt(at, self.snd_una)) at = self.snd_una;
+            var limit = r.end;
+            for (self.sacked.slice()) |h| {
+                if (seqLe(h.right, at)) continue;
+                if (seqLe(h.left, at)) {
+                    at = h.right; // inside what the peer holds: past it
+                    continue;
+                }
+                if (seqLt(h.left, limit)) limit = h.left;
+                break;
+            }
+            if (!seqLt(at, limit)) continue;
+            const top = if (seqLt(data_end, limit)) data_end else limit;
+            var len: u32 = 0;
+            if (seqLt(at, top)) len = @min(top -% at, self.mss);
+            const fin = fin_out and at +% len == data_end and seqLt(data_end, limit);
+            if (len == 0 and !fin) continue;
+            return .{ .seq = at, .len = len, .fin = fin };
         }
-        if (!seqLt(floor, top)) return if (fin_out) .{ .seq = data_end, .len = 0, .fin = true, .rescue = true } else null;
-        const len = @min(top -% floor, self.mss);
-        return .{ .seq = top -% len, .len = len, .fin = fin_out and top == data_end, .rescue = true };
+        return null;
     }
 
-    /// After the SACK blocks of an acknowledgment are taken: recovery
-    /// starts if the first unacknowledged byte is lost by what the peer
-    /// holds (`isLost`), or after DupThresh repeated acknowledgments,
-    /// unless one is going on or what a timeout had sent is not all
-    /// acknowledged yet. The window is halved, without the inflation of
-    /// NewReno: `pipe` counts what has left the wire.
+    /// RACK_sent_after (RFC 8985, 6.2), by sendings' numbers: whether the
+    /// sending `o1` ending at `e1` went after `o2` ending at `e2` (in one
+    /// run, which went in order: the higher numbers went after).
+    fn sentAfter(o1: u64, e1: u32, o2: u64, e2: u32) bool {
+        return o1 > o2 or (o1 == o2 and seqLt(e2, e1));
+    }
+
+    /// The highest end of a part of `lo` up to `hi` that was not
+    /// acknowledged (below `una`) or SACKed (`held`) before; null if all of
+    /// it was.
+    fn newlyUpTo(lo: u32, hi: u32, una: u32, held: *const Ranges) ?u32 {
+        var x = hi;
+        outer: while (seqLt(lo, x) and seqLt(una, x)) {
+            for (held.slice()) |r| {
+                if (seqLt(r.left, x) and seqLe(x, r.right)) {
+                    x = r.left;
+                    continue :outer;
+                }
+            }
+            return x;
+        }
+        return null;
+    }
+
+    /// RACK's steps 2 and 3 (RFC 8985, 6.2), for what `s` newly
+    /// acknowledges or SACKs (beyond `old_una` and `old_sacked`): the most
+    /// recently sent of it sets RACK.xmit_ts, RACK.end_seq and RACK.rtt,
+    /// unless it was sent again and the answer may be the first copy's
+    /// (the timestamp echoed is older than the copy, or it came back
+    /// quicker than any round trip); and anything of it never sent again
+    /// that lies below what had been acknowledged or SACKed before came
+    /// late, not lost: reordering.
+    /// (The sending of a part of a run is taken to be its run's first: so
+    /// a run's own parts compare by their numbers, and nothing is taken
+    /// to be later than it was.)
+    fn rackUpdate(self: *Connection, now: u64, s: Segment, old_una: u32, old_sacked: *const Ranges) void {
+        var best_order: ?u64 = null;
+        var best_at: u64 = 0;
+        var best_end: u32 = 0;
+        var top: ?u32 = null;
+        for (self.xmit.slice(), 0..) |r, i| {
+            const rs = self.xmit.runStart(i);
+            var end: ?u32 = null;
+            if (seqLt(rs, self.snd_una)) {
+                end = newlyUpTo(rs, if (seqLt(self.snd_una, r.end)) self.snd_una else r.end, old_una, old_sacked);
+            }
+            for (self.sacked.slice()) |h| {
+                const lo = if (seqLt(h.left, rs)) rs else h.left;
+                const hi = if (seqLt(r.end, h.right)) r.end else h.right;
+                if (!seqLt(lo, hi)) continue;
+                if (newlyUpTo(lo, hi, old_una, old_sacked)) |e| {
+                    if (end == null or seqLt(end.?, e)) end = e;
+                }
+            }
+            const e = end orelse continue;
+            if (top == null or seqLt(top.?, e)) top = e;
+            if (!r.ever and seqLt(e, self.rack_fack)) self.reordering_seen = true;
+            if (r.ever) {
+                if (self.ts_ok and s.ts != null and seqLt(s.ts.?.ecr, @as(u32, @truncate(r.at)))) continue;
+                if (self.min_rtt) |m| {
+                    if (now -| r.at < m) continue;
+                }
+            }
+            if (best_order == null or sentAfter(r.first, e, best_order.?, best_end)) {
+                best_order = r.first;
+                best_at = r.at;
+                best_end = e;
+            }
+        }
+        if (top) |t| {
+            if (seqLt(self.rack_fack, t)) self.rack_fack = t;
+        }
+        const order = best_order orelse return;
+        self.rack_rtt = now -| best_at;
+        if (self.rack_order == null or sentAfter(order, best_end, self.rack_order.?, self.rack_end)) {
+            self.rack_order = order;
+            self.rack_end = best_end;
+        }
+    }
+
+    /// RACK's step 4 (RFC 8985, 6.2), for each acknowledgment: a D-SACK
+    /// says a segment taken for lost was only late, so the reordering
+    /// window grows by a quarter of the least round trip, once a round
+    /// trip, and stays grown for sixteen recoveries (`recoveryEnded`).
+    fn rackReoWndUpdate(self: *Connection, s: Segment) void {
+        if (self.dsack_round) |r| {
+            if (seqLe(r, self.snd_una)) self.dsack_round = null;
+        }
+        if (self.dsack_round == null and isDsack(s)) {
+            self.dsack_round = self.snd_max;
+            self.reo_wnd_mult +|= 1;
+            self.reo_wnd_persist = 16;
+        }
+    }
+
+    /// A recovery, fast or after a timeout, is over (RFC 8985, 6.2 step
+    /// 4): the reordering window goes back after sixteen with no D-SACK.
+    fn recoveryEnded(self: *Connection) void {
+        self.reo_wnd_persist -|= 1;
+        if (self.reo_wnd_persist == 0) self.reo_wnd_mult = 1;
+    }
+
+    /// RACK.reo_wnd (RFC 8985, 6.2 step 4), in milliseconds: with no
+    /// reordering seen, nothing in recovery or with DupThresh segments
+    /// SACKed; else a quarter of the least round trip for each step of
+    /// the multiplier, at most the smoothed round trip. At least one
+    /// millisecond, the clock's step (Linux counts microseconds; a path
+    /// whose round trip is under four would have none at all).
+    pub fn reoWnd(self: *const Connection) u64 {
+        if (!self.reordering_seen) {
+            if (self.in_recovery or self.rto_recovery) return 0;
+            if (self.dupThreshSacked()) return 0;
+        }
+        const w = @min(@as(u64, self.reo_wnd_mult) * (self.min_rtt orelse 0) / 4, self.srtt);
+        return @max(w, 1);
+    }
+
+    /// RACK's step 5 (RFC 8985, 6.2): what was sent before the most
+    /// recently sent of what has come back, and is not SACKed, is lost
+    /// once a round trip (RACK.rtt) and the reordering window have gone
+    /// by since it was sent; for what has not waited that long, the
+    /// reordering timer is set (to the latest of them, as the RFC says).
+    /// A copy sent again that is lost so is to go again. Whether anything
+    /// was newly taken to be lost.
+    fn rackDetectLoss(self: *Connection, now: u64) bool {
+        self.rack_deadline = null;
+        const order = self.rack_order orelse return false;
+        const reo = self.reoWnd();
+        var wait: u64 = 0;
+        var newly = false;
+        var i: usize = 0;
+        while (i < self.xmit.count) : (i += 1) {
+            const rs = self.xmit.runStart(i);
+            if (self.xmit.items[i].lost and !self.xmit.items[i].retrans) continue;
+            if (self.unsacked(rs, self.xmit.items[i].end) == 0) continue;
+            const r = self.xmit.items[i];
+            // Sent before RACK's segment: a run all of whose sendings came
+            // before it; or one that went on around it (in order), as far as
+            // below its end, cut there.
+            if (r.first > order) continue;
+            if (r.last >= order) {
+                if (!seqLt(rs, self.rack_end)) continue;
+                if (seqLt(self.rack_end, r.end)) {
+                    if (!self.xmit.split(i, self.rack_end)) continue;
+                    if (self.unsacked(rs, self.rack_end) == 0) continue;
+                }
+            }
+            const due = r.at + self.rack_rtt + reo;
+            if (due <= now) {
+                self.xmit.items[i].lost = true;
+                self.xmit.items[i].retrans = false;
+                newly = true;
+            } else wait = @max(wait, due - now);
+        }
+        if (wait != 0) self.rack_deadline = now + wait;
+        return newly;
+    }
+
+    /// After an acknowledgment or RACK's timer: recovery starts if
+    /// anything is lost, unless one is going on, what a timeout sent is
+    /// not all acknowledged yet, or what was sent is being gone over
+    /// again. The threshold is half of what was out; the window falls to
+    /// it by Proportional Rate Reduction (`prrAck`), without NewReno's
+    /// inflation: `pipe` counts what has left the wire.
     fn sackLoss(self: *Connection) void {
-        if (seqLt(self.rxt_end, self.snd_una)) self.rxt_end = self.snd_una;
         // An old recovery is no longer undone once the numbers have gone
         // far past what was sent again in it (a D-SACK of them then would
         // be of the same numbers in a later turn).
@@ -1752,7 +2222,7 @@ pub const Connection = struct {
         if (seqLt(self.recover, self.snd_una)) self.recover = self.snd_una;
         if (self.recover != self.snd_una) return; // a timeout's point not reached
         if (self.snd_nxt != self.snd_max or self.snd_una == self.snd_max) return;
-        if (self.dup_acks < DUP_THRESH and !self.isLost(self.snd_una)) return;
+        if (!self.anyLost()) return;
         // (What it is undone to, if it was not needed: `dsackSeen`.)
         self.prior_cwnd = self.cwnd;
         self.prior_ssthresh = self.ssthresh;
@@ -1763,12 +2233,137 @@ pub const Connection = struct {
         self.undone = false;
         const mss: u32 = self.mss;
         self.ssthresh = @max((self.snd_max -% self.snd_una) / 2, 2 * mss);
-        self.cwnd = self.ssthresh;
+        // Proportional Rate Reduction (RFC 6937) takes the window down
+        // to the threshold as what was out is delivered (`prrAck`).
+        self.recover_fs = self.snd_max -% self.snd_una;
+        self.prr_delivered = 0;
+        self.prr_out = 0;
         self.recover = self.snd_max;
         self.in_recovery = true;
-        self.fast_retransmit = true; // the first gap, whatever the window says
-        self.rxt_end = self.snd_una;
-        self.rescue_end = null;
+        self.fast_retransmit = true; // the first lost, whatever the window says
+        // A probe out is part of this recovery now (its loss is this one).
+        self.tlp_end = null;
+        self.tlp_deadline = null;
+        self.tlp_due = false;
+    }
+
+    /// Set the probe timer (RFC 8985, 7.2) if a probe may go: SACK, data
+    /// out, nothing SACKed, no recovery (fast, or after a timeout), no
+    /// probe out, an open window. Two smoothed round trips (and the
+    /// longest delayed acknowledgment when no more than a segment is out;
+    /// a second before any round trip is measured), at least `PTO_MIN`,
+    /// and no later than the retransmission timer, which it then stands
+    /// in for (as on Linux).
+    fn tlpArm(self: *Connection, now: u64) void {
+        self.tlp_deadline = null;
+        if (!self.sack_ok or !self.syn_acked or self.tlp_end != null or self.tlp_due) return;
+        if (self.snd_una == self.snd_max or self.sacked.count != 0) return;
+        if (self.in_recovery or self.rto_recovery or self.snd_wnd == 0) return;
+        switch (self.state) {
+            .established, .close_wait, .fin_wait_1, .closing, .last_ack => {},
+            else => return,
+        }
+        var pto: u64 = if (self.have_rtt) 2 * self.srtt else 1000;
+        if (self.have_rtt and self.snd_max -% self.snd_una <= self.mss) pto += WC_DEL_ACK;
+        pto = @max(pto, PTO_MIN);
+        var d = now + pto;
+        if (self.rto_deadline) |r| d = @min(d, r);
+        self.tlp_deadline = d;
+    }
+
+    /// The probe (RFC 8985, 7.3): a segment of new data if there is some
+    /// and the peer's window has room (the congestion window is not
+    /// asked), else the last segment sent, again. Null if nothing can go.
+    fn tlpProbe(self: *Connection, now: u64, buf: []u8) ?usize {
+        if (!self.sack_ok or self.snd_una == self.snd_max) return null;
+        if (self.in_recovery or self.rto_recovery or self.snd_nxt != self.snd_max) return null;
+        const sent_data = self.sentData();
+        const unsent: u32 = @as(u32, @intCast(self.tx.len)) - sent_data;
+        const flight = self.snd_nxt -% self.snd_una;
+        if (unsent != 0 and self.snd_wnd > flight) {
+            const n: u32 = @min(@min(unsent, self.snd_wnd - flight), self.mss);
+            const fin = self.fin_queued and !self.finSent() and n == unsent;
+            self.tlp_retrans = false;
+            const len = self.sendNew(now, buf, n, fin, unsent, sent_data);
+            self.tlp_end = self.snd_max;
+            return len;
+        }
+        const fin_out = self.finSent() and !self.fin_acked;
+        const len = @min(sent_data, self.mss);
+        if (len == 0 and !fin_out) return null;
+        const end = self.snd_una +% sent_data;
+        const r: Range = .{ .seq = end -% len, .len = len, .fin = fin_out };
+        self.tlp_retrans = true;
+        self.tlp_start = r.seq;
+        self.tlp_end = self.snd_max;
+        self.noteSent(now, r, .{ .retrans = true, .ever = true });
+        return self.resend(now, buf, r);
+    }
+
+    /// TLP_process_ack (RFC 8985, 7.4): a probe that sent something again
+    /// is answered. If the answer reaches past it with no D-SACK of it,
+    /// the probe repaired a loss, and the window is cut as for one (as
+    /// Linux does: half the window, as its CWR state ends); a D-SACK of it
+    /// says nothing was lost; a repeated acknowledgment with no SACK at
+    /// all ends it, unknown.
+    fn tlpAck(self: *Connection, s: Segment, old_una: u32) void {
+        const e = self.tlp_end orelse return;
+        if (!seqLe(e, s.ack)) return;
+        if (!self.tlp_retrans) {
+            self.tlp_end = null;
+            return;
+        }
+        if (isDsack(s) and seqLt(s.sack[0].left, e) and seqLt(self.tlp_start, s.sack[0].right)) {
+            self.tlp_end = null;
+            return;
+        }
+        if (seqLt(e, s.ack)) {
+            self.tlp_end = null;
+            const mss: u32 = self.mss;
+            self.ssthresh = @max(self.cwnd / 2, 2 * mss);
+            self.cwnd = self.ssthresh;
+            return;
+        }
+        if (s.ack == old_una and s.sack_count == 0 and s.payload.len == 0) self.tlp_end = null;
+    }
+
+    /// `r` went out at `now` with `mark`'s marks (with SACK only: the
+    /// runs are RACK's), and counts as sent in a recovery (PRR's prr_out).
+    fn noteSent(self: *Connection, now: u64, r: Range, mark: SentRuns.Run) void {
+        if (!self.sack_ok) return;
+        var m = mark;
+        m.at = now;
+        self.xmit.paint(r.seq, r.seq +% r.len +% @intFromBool(r.fin), m);
+        if (self.in_recovery) self.prr_out +%= r.len;
+    }
+
+    /// Proportional Rate Reduction (RFC 6937, section 3), for an
+    /// acknowledgment in recovery that delivered `delivered` bytes (what
+    /// it acknowledged and newly SACKed): the window is what is on the
+    /// wire and what may go now. While more is out than the threshold,
+    /// what goes keeps pace with what is delivered, the threshold's share
+    /// of it (half: one segment for every two), so the window falls to the
+    /// threshold by the end of the round trip, smoothly, rather than at
+    /// once with a pause until the pipe has drained (RFC 6675 as it was).
+    /// Below the threshold (further losses took more off the pipe) it
+    /// grows back towards it, by what is delivered and a segment more at
+    /// the most (the Slow Start Reduction Bound, the RFC's choice and
+    /// Linux's). A window that would be below the pipe is the pipe:
+    /// nothing goes.
+    fn prrAck(self: *Connection, delivered: u32) void {
+        self.prr_delivered +%= delivered;
+        const pipe_now = self.pipe();
+        const out: i64 = self.prr_out;
+        var sndcnt: i64 = undefined;
+        if (pipe_now > self.ssthresh) {
+            const fs: u64 = @max(self.recover_fs, 1);
+            const share: u64 = (@as(u64, self.prr_delivered) * self.ssthresh + fs - 1) / fs;
+            sndcnt = @as(i64, @intCast(share)) - out;
+        } else {
+            const limit = @max(@as(i64, self.prr_delivered) - out, @as(i64, delivered)) + self.mss;
+            sndcnt = @min(@as(i64, self.ssthresh) - pipe_now, limit);
+        }
+        self.cwnd = pipe_now + @as(u32, @intCast(@max(sndcnt, 0)));
     }
 
     /// The SACK blocks an acknowledgment carries now: the ranges held,
@@ -1819,6 +2414,7 @@ pub const Connection = struct {
         self.held.clear();
         self.sacked.clear();
         self.fin_seq = null;
+        self.stopRecoveryTimers();
     }
 
     // -----------------------------------------------------------------
@@ -1828,7 +2424,7 @@ pub const Connection = struct {
     /// program did nothing; null if never.
     pub fn nextDeadline(self: *const Connection) ?u64 {
         var d: ?u64 = self.rto_deadline;
-        for ([_]?u64{ self.time_wait_deadline, self.keep_deadline, self.delack_deadline, self.sws_deadline }) |other| {
+        for ([_]?u64{ self.time_wait_deadline, self.keep_deadline, self.delack_deadline, self.sws_deadline, self.rack_deadline, self.tlp_deadline }) |other| {
             if (other) |o| d = if (d) |have| @min(have, o) else o;
         }
         return d;
@@ -1860,12 +2456,36 @@ pub const Connection = struct {
                 self.pingpong = false;
             }
         }
+        // RACK's reordering timer (RFC 8985, 6.3): what waited out the
+        // window is lost now, and recovery may start.
+        if (self.rack_deadline) |d| {
+            if (now >= d) {
+                if (self.rackDetectLoss(now)) {
+                    self.sackLoss();
+                    // (PRR with a segment taken as delivered, as Linux's
+                    // tcp_rack_reo_timeout has it: nothing came, but what
+                    // the timer found lost has left the wire, and it is not
+                    // to wait for an acknowledgment that may not come.)
+                    if (self.in_recovery and !self.undone) self.prrAck(self.mss);
+                }
+            }
+        }
+        // The probe timer (RFC 8985, 7.3): a probe goes at once, and the
+        // retransmission timer runs from it.
+        if (self.tlp_deadline) |d| {
+            if (now >= d) {
+                self.tlp_deadline = null;
+                self.tlp_due = true;
+                self.rto_deadline = now + self.rto;
+            }
+        }
         if (self.rto_deadline) |d| {
             if (now >= d) {
                 // The peer's window is closed and this was the probe of
                 // it: asked again for as long as the peer answers at all
                 // (it does: with the window, still closed).
                 const probing = self.snd_wnd == 0 and self.syn_acked;
+                if (probing) self.probe_due = true;
                 if (!probing) {
                     self.retries += 1;
                     const limit = if (self.syn_acked) self.config.retries else self.config.syn_retries;
@@ -1885,10 +2505,19 @@ pub const Connection = struct {
                     // was sent until now is acknowledged.
                     if (self.sack_ok) {
                         self.recover = self.snd_max;
-                        self.rxt_end = self.snd_una;
-                        self.rescue_end = null;
                         self.undo_marker = null; // (a timeout is not undone)
                         self.undone = false;
+                        // RFC 8985, 6.3: all of it is lost, also what was
+                        // sent again; no probes until it is through.
+                        for (self.xmit.items[0..self.xmit.count]) |*r| {
+                            r.lost = true;
+                            r.retrans = false;
+                        }
+                        self.rto_recovery = true;
+                        self.rack_deadline = null;
+                        self.tlp_deadline = null;
+                        self.tlp_due = false;
+                        self.tlp_end = null;
                     }
                 }
                 self.in_recovery = false;
@@ -1967,32 +2596,37 @@ pub const Connection = struct {
             else => {},
         }
 
-        // The first unacknowledged segment again, whatever the windows
-        // say; as far as the first range the peer says it holds.
+        // The first unacknowledged segment again (with SACK the first that
+        // is lost), whatever the windows say; as far as the first range
+        // the peer says it holds.
         if (self.fast_retransmit) {
             self.fast_retransmit = false;
-            var n: usize = @min(self.tx.len, self.mss);
-            if (self.sacked.count != 0) n = @min(n, self.sacked.items[0].left -% self.snd_una);
-            if (n != 0 or (self.finSent() and !self.fin_acked)) {
-                const fin = n == self.tx.len and self.finSent() and !self.fin_acked;
-                if (self.sack_ok and self.in_recovery) {
-                    // RFC 6675, 5 (4.3): neither this nor a rescue again.
-                    const end = self.snd_una +% @as(u32, @intCast(n));
-                    if (seqLt(self.rxt_end, end)) self.rxt_end = end;
-                    self.rescue_end = end;
+            if (self.sack_ok and self.in_recovery) {
+                if (self.nextSeg()) |r| return self.resendLost(now, buf, r);
+            } else {
+                var n: usize = @min(self.tx.len, self.mss);
+                if (self.sacked.count != 0) n = @min(n, self.sacked.items[0].left -% self.snd_una);
+                if (n != 0 or (self.finSent() and !self.fin_acked)) {
+                    const fin = n == self.tx.len and self.finSent() and !self.fin_acked;
+                    return self.resend(now, buf, .{ .seq = self.snd_una, .len = @intCast(n), .fin = fin });
                 }
-                return self.resend(now, buf, .{ .seq = self.snd_una, .len = @intCast(n), .fin = fin });
             }
         }
 
+        // The tail loss probe, when its timer ran out.
+        if (self.tlp_due) {
+            self.tlp_due = false;
+            if (self.tlpProbe(now, buf)) |len| return len;
+        }
+
         // In recovery with SACK, everything goes as `pipe` allows: while
-        // the congestion window is a segment above it, a lost gap, new
-        // data, or another gap or the rescue (`nextSeg`), in that order.
-        // Before that, while repeated acknowledgments come and too little
-        // is held for a loss (RFC 6675, 5 (2): Limited Transmit by the
-        // pipe), new data as far as `pipe` allows: what the peer holds
-        // has left the wire, and what is sent now brings the
-        // acknowledgments that find a loss in a window too small for it.
+        // the congestion window is a segment above it, what is lost
+        // (`nextSeg`), then new data. Before that, while repeated
+        // acknowledgments come and nothing is lost yet (RFC 6675, 5 (2):
+        // Limited Transmit by the pipe), new data as far as `pipe` allows:
+        // what the peer holds has left the wire, and what is sent now
+        // brings the acknowledgments that find a loss in a window too
+        // small for it.
         const sack_recovery = self.sack_ok and self.in_recovery and self.syn_acked;
         const limited = self.sack_ok and !self.in_recovery and self.syn_acked and self.dup_acks != 0 and self.snd_nxt == self.snd_max;
         var pipe_room: u32 = 0;
@@ -2001,7 +2635,7 @@ pub const Connection = struct {
             if (pipe_room < self.mss) pipe_room = 0;
         }
         if (sack_recovery and pipe_room != 0) {
-            if (self.nextSeg(true)) |r| return self.resendGap(now, buf, r);
+            if (self.nextSeg()) |r| return self.resendLost(now, buf, r);
         }
 
         // New data, as far as the peer's window and the congestion window
@@ -2025,7 +2659,17 @@ pub const Connection = struct {
             @min(self.snd_wnd -| flight, @max(self.cwnd -| flight, pipe_room))
         else
             @min(self.snd_wnd, self.cwnd) -| flight;
-        if (self.snd_wnd == 0 and flight == 0) allowed = 1;
+        // A closed window with nothing on the wire: probed with a byte once
+        // it has been closed for a retransmission timeout (RFC 1122,
+        // 4.2.2.17; the timer is the persist timer then, and `expire`
+        // says when it ran out), and again as it backs off.
+        if (self.snd_wnd == 0 and flight == 0) {
+            if (self.probe_due) {
+                allowed = 1;
+            } else if (unsent != 0 and self.syn_acked and self.rto_deadline == null) {
+                self.rto_deadline = now + self.rto;
+            }
+        }
         var n: usize = @min(@min(unsent, allowed), self.mss);
         // Up to the next range the peer holds.
         for (self.sacked.slice()) |r| {
@@ -2064,27 +2708,11 @@ pub const Connection = struct {
         }
         if (!sws_wait) self.sws_deadline = null;
         if (n != 0 or fin_now) {
-            const seq = self.snd_nxt;
-            const new = seq == self.snd_max;
-            if (new and n != 0) {
-                // An answer to what just came: the connection is
-                // interactive, and its acknowledgments ride on its data.
-                if (self.last_data_at) |t| {
-                    if (now -| t < self.config.delack) self.pingpong = true;
-                }
-                if (n < self.mss) self.snd_sml = seq +% @as(u32, @intCast(n));
-            }
-            var s = self.header(now, seq, .{ .ack = true, .fin = fin_now });
-            const data = buf[HEADER + MAX_OPTIONS ..][0..n];
-            self.tx.peek(sent_data, data);
-            self.withData(&s, data);
-            if (n != 0 and n == unsent) s.flags.psh = true; // the last of what the program wrote
-            self.snd_nxt +%= @as(u32, @intCast(n)) + @intFromBool(fin_now);
-            self.sent(now, seq);
-            return self.emit(buf, s);
-        }
-        if (sack_recovery and pipe_room != 0) {
-            if (self.nextSeg(false)) |r| return self.resendGap(now, buf, r);
+            const new = self.snd_nxt == self.snd_max;
+            const len = self.sendNew(now, buf, @intCast(n), fin_now, unsent, sent_data);
+            // The probe timer starts again after new data (RFC 8985, 7.2).
+            if (new) self.tlpArm(now);
+            return len;
         }
 
         // Is the peer still there?
@@ -2129,11 +2757,38 @@ pub const Connection = struct {
         return self.emit(buf, s);
     }
 
-    /// Send what `nextSeg` chose: a gap (whose bytes are then sent again,
-    /// RFC 6675's HighRxt), or the rescue (which is not, but is the one).
-    fn resendGap(self: *Connection, now: u64, buf: []u8, r: Range) usize {
-        if (r.rescue) self.rescue_end = self.recover else self.rxt_end = r.seq +% r.len;
+    /// Send what `nextSeg` chose, which is lost, again: the copy is on
+    /// the wire now, at its own time.
+    fn resendLost(self: *Connection, now: u64, buf: []u8, r: Range) usize {
+        self.noteSent(now, r, .{ .lost = true, .retrans = true, .ever = true });
         return self.resend(now, buf, r);
+    }
+
+    /// Send `n` bytes from `snd_nxt` on (new, or again when going back
+    /// after a timeout or a window that opened), and the FIN after them
+    /// if `fin`; `unsent` and `sent_data` as `transmit` found them.
+    fn sendNew(self: *Connection, now: u64, buf: []u8, n: u32, fin: bool, unsent: u32, sent_data: u32) usize {
+        const seq = self.snd_nxt;
+        const new = seq == self.snd_max;
+        if (new and n != 0) {
+            // An answer to what just came: the connection is
+            // interactive, and its acknowledgments ride on its data.
+            if (self.last_data_at) |t| {
+                if (now -| t < self.config.delack) self.pingpong = true;
+            }
+            if (n < self.mss) self.snd_sml = seq +% n;
+        }
+        var s = self.header(now, seq, .{ .ack = true, .fin = fin });
+        const data = buf[HEADER + MAX_OPTIONS ..][0..n];
+        self.tx.peek(sent_data, data);
+        self.withData(&s, data);
+        if (n != 0 and n == unsent) s.flags.psh = true; // the last of what the program wrote
+        self.snd_nxt +%= n + @intFromBool(fin);
+        self.probe_due = false;
+        // Going back over what was sent: what is lost, sent again.
+        self.noteSent(now, .{ .seq = seq, .len = n, .fin = fin }, if (new) .{} else .{ .lost = true, .retrans = true, .ever = true });
+        self.sent(now, seq);
+        return self.emit(buf, s);
     }
 
     /// Nagle's rule (RFC 896, RFC 1122 4.2.3.4) with Minshall's change, as

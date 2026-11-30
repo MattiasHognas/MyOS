@@ -1,0 +1,22 @@
+// A SYN nobody listens for is answered with a reset that acknowledges
+// it (RFC 9293, 3.10.7.1): the connection is refused, and the program
+// is told so (ECONNREFUSED by SO_ERROR, once). A reset that does not
+// acknowledge our SYN is not believed (3.10.7.3).
+0     socket(..., SOCK_STREAM, IPPROTO_TCP) = 3
++0    fcntl(3, F_SETFL, O_RDWR|O_NONBLOCK) = 0
++0    connect(3, ..., ...) = -1 EINPROGRESS (Operation now in progress)
++0    > S 0:0(0) <...>
+
+// Acknowledging something else: a reset is dropped; any other segment
+// is answered with a reset of its own (the segment's acknowledgment as its
+// sequence number) and passed over.
++.01  < R. 0:0(0) ack 5 win 0
++.01  < . 0:0(0) ack 5 win 0
++0    > R 5:5(0) win 0
++0    %{ assert tcpi_state == 2 }%
+
++.01  < R. 0:0(0) ack 1 win 0
++0    %{ assert tcpi_state == 7 }%
++0    getsockopt(3, SOL_SOCKET, SO_ERROR, [ECONNREFUSED], [4]) = 0
++0    getsockopt(3, SOL_SOCKET, SO_ERROR, [0], [4]) = 0
++0    close(3) = 0
