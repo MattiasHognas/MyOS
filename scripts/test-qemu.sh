@@ -34,6 +34,9 @@
 #   lock_order  take two spinlocks against the lock order; must panic,
 #          naming both
 #   sleep_with_lock  sleep while holding a spinlock; must panic
+#   persist  boot twice with the same copy of the NVMe disk: the first
+#          boot writes blocks made from a random token and flushes, the
+#          second must read the same token back
 #   shell  the system as a user boots it: init starts the shell, and a
 #          session is typed over the serial line (tests/shell/session.txt):
 #          commands, pipelines with Zig and C programs, redirection, line
@@ -73,7 +76,8 @@ read -ra extra <<<"${MYOS_QEMU_EXTRA:-}"
 # Boot one scenario on the CPU model $2 (default: max, every feature QEMU
 # emulates; "host" runs on the host's CPU with KVM) with $3 CPUs (default:
 # 1). $4 is the scenario name the kernel is told (default: $1); $5, if
-# given, a file to type over the serial line (`type_session`). Leaves the
+# given, a file to type over the serial line (`type_session`); $6, if
+# given, a disk image to boot with as it is, instead of a fresh copy. Leaves the
 # QEMU exit status in $status and the CR-stripped log path in $log.
 boot() {
     local scenario="$1"
@@ -81,6 +85,7 @@ boot() {
     local cpus="${3:-1}"
     local told="${4:-$scenario}"
     local session="${5:-}"
+    local reuse="${6:-}"
     local accel=()
     [[ "$cpu" == host* ]] && accel=(-enable-kvm)
     local dir="$out/$scenario"
@@ -93,10 +98,14 @@ boot() {
     # greeting at its very start, in the boot code area of the protective
     # MBR. The kernel tests read all of it back.
     local disk="$dir/disk.img"
-    rm -f "$disk"
-    cp --sparse=always "$test_disk" "$disk"
-    printf 'Hello from the NVMe test disk!' |
-        dd of="$disk" conv=notrunc status=none
+    if [[ -n "$reuse" ]]; then
+        disk="$reuse"
+    else
+        rm -f "$disk"
+        cp --sparse=always "$test_disk" "$disk"
+        printf 'Hello from the NVMe test disk!' |
+            dd of="$disk" conv=notrunc status=none
+    fi
 
     # The suites talk with the host (`tools/net-peer`, built by `zig
     # build`): echo servers there, whose port the kernel is told, and a
@@ -406,6 +415,12 @@ boot_scenario() {
         tests_fxsave) boot "$1" max,xsave=off ;;
         tests_smp | panic_smp) boot "$1" max 4 ;;
         shell) boot "$1" max 2 shell tests/shell/session.txt ;;
+        # Twice, the second time with the disk the first left.
+        persist)
+            boot persist max 1 persist_write
+            echo "$status" >"$out/persist/first-status"
+            boot persist_reboot max 1 persist_read "" "$out/persist/disk.img"
+            ;;
         *) boot "$1" ;;
     esac
 }
@@ -638,6 +653,21 @@ run_scenario() {
             expect_line ' [^ ]*takeLocksOutOfOrder\+0x'
             if grep -q 'was not caught' "$log"; then fail "the kernel took two locks in the wrong order"; fi
             ;;
+        persist)
+            expect_status 1
+            # (The second boot's log is the one shown if this fails.)
+            local first_log="$out/persist/serial-clean.log" first_status wrote got
+            log="$out/persist_reboot/serial-clean.log"
+            first_status=$(cat "$out/persist/first-status" 2>/dev/null || echo none)
+            [[ "$first_status" == 1 ]] || fail "the first boot (writing) ended with QEMU exit status $first_status, expected 1"
+            wrote=$(grep -aoE '^MYOS_PERSIST_WROTE [0-9a-f]{16}$' "$first_log" | cut -d' ' -f2 || true)
+            got=$(grep -aoE '^MYOS_PERSIST_READ ([0-9a-f]{16}|none)$' "$log" | cut -d' ' -f2 || true)
+            if [[ -z "$wrote" ]]; then
+                fail "the first boot wrote nothing ($first_log)"
+            elif [[ "$got" != "$wrote" ]]; then
+                fail "the second boot read '$got' back, the first wrote $wrote"
+            fi
+            ;;
         sleep_with_lock)
             expect_status 3
             expect_line '^PANIC: spinlock: assertion failed: blocking with 1 spinlocks held, not 0$'
@@ -659,7 +689,7 @@ run_scenario() {
 }
 
 scenarios=("$@")
-((${#scenarios[@]})) || scenarios=(tests tests_fxsave tests_smp tests_kvm panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock shell)
+((${#scenarios[@]})) || scenarios=(tests tests_fxsave tests_smp tests_kvm panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist shell)
 boot_short_scenarios "${scenarios[@]}"
 for s in "${scenarios[@]}"; do run_scenario "$s"; done
 

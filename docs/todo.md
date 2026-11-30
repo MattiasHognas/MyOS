@@ -811,14 +811,22 @@ Off the critical path (programs can ship in the initrd). It does not depend on m
 - [ ] Stress-test I/O from every CPU at once (several programs reading and writing files on the disk, and later sockets), as 3.4 stress-tests memory and processes.
 
 ### 11.2 NVMe
-- [ ] Implement NVMe write operations.
+- [x] Implement NVMe write operations.
+  - Done 2026-11-30: `nvme.write` and `nvme.flush` (a Flush command when Identify Controller says there is a volatile write cache), through `nvme_block.zig`: `nvme0n1` and its partitions can be written and flushed.
 - [ ] A submission and completion queue per CPU (NVMe has them for that), its completions ending requests of the completion core of 12.0, as the network's do: today it polls with no lock and is used by its own test only (3.4).
-- [ ] Support multi-page transfers with PRP lists or another valid DMA mechanism.
-- [ ] Switch NVMe from polling to interrupt-driven completion with the MSI-X support of 12.1, one vector per queue.
-- [ ] Validate namespace geometry and bounds.
-- [ ] Handle command errors, timeouts, and controller failures.
-- [ ] Audit DMA allocation, synchronization, and queue handling.
-- [ ] Test repeated and boundary-crossing reads/writes using disposable images, including write-then-read-back and persistence across a reboot (storage write tests, moved from 1.2).
+- [x] Support multi-page transfers with PRP lists or another valid DMA mechanism.
+  - Done 2026-11-30: one command for up to MDTS (at most 2 MiB, one page of PRP list; 512 KiB on QEMU), cut into such commands by the adapter. The controller moves data straight to and from the caller's pages, each looked up in the kernel's page tables (writable for a read; user addresses refused), with PRP1/PRP2 or a list page of the command's own; only a buffer that does not start on a multiple of four bytes goes through a bounce page. The pure half (`drivers/nvme_cmd.zig`) is tested on the host.
+- [x] Switch NVMe from polling to interrupt-driven completion with the MSI-X support of 12.1, one vector per queue.
+  - Done 2026-11-30: MSI-X entry 0 for the admin queue's completions, 1 for the I/O queue's (vectors 57 and 58, to the boot CPU); the handler takes the completions and wakes the threads whose commands they end. Up to 63 commands in flight on the queue pair, each thread sleeping on its own command ID (lock `nvme_queue`). Polling only before the timer runs (the controller's setup and the partition table at boot) and on a controller without MSI-X.
+- [x] Validate namespace geometry and bounds.
+  - Done 2026-11-30: Identify Namespace: an active namespace, the LBA format in use among those listed (FLBAS with its upper bits), no metadata, blocks of 512 to 4096 bytes, a size that fits in 64 bits; Identify Controller: 64- and 16-byte entries, at least one namespace; CAP: the NVM command set, 4 KiB pages, enough queue entries, its doorbell stride mapped.
+- [x] Handle command errors, timeouts, and controller failures.
+  - Done 2026-11-30: a status becomes a block-layer error (LBA out of range, write protected, anything else `Io`). A command not done in 30 s (Linux's), CSTS.CFS, a controller no longer ready or answering, or a completion for a command not in flight: bus mastering off, CC.EN cleared, every command in flight and every later one fails (`NoDevice`). The device is marked failed; no reset.
+- [ ] Reset an NVMe controller that failed and retry what was in flight, and retry a command whose status does not say Do Not Retry, as Linux does; today a failed controller stays failed until the next boot.
+- [x] Audit DMA allocation, synchronization, and queue handling.
+  - Done 2026-11-30: found and fixed: a command that timed out left its completion to be taken as the next command's (command IDs were never checked); the bounce page was handed back to use while the controller could still write to it; doorbells were computed past the 16 KiB mapped for a stride over 4 bytes; a format with metadata would have made the controller write past the bounce page; CAP.TO, CAP.MPSMIN and the command set were not looked at; a failed setup left the controller enabled; one command at a time for the whole machine.
+- [x] Test repeated and boundary-crossing reads/writes using disposable images, including write-then-read-back and persistence across a reboot (storage write tests, moved from 1.2).
+  - Done 2026-11-30: kernel cases on each scenario's copy of the test disk: runs of 1 to 2100 blocks (past the 1024 of one command) from five offsets in a page, the first and last blocks of the disk and of each partition (put back), past the end refused, flush, the controller's errors, eight threads at once on four CPUs, and a timeout; the `persist` scenario boots twice with one disk copy and reads back what the first boot wrote.
 
 ### 11.3 Partition discovery
 - [x] Parse GPT headers and partition entries.

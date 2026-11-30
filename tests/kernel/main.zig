@@ -2160,15 +2160,14 @@ fn blockDeviceNvme() TestError!void {
     d.read(d.blocks - 1, 1, block_buf[0..512]) catch return error.Failed; // the backup GPT header
     try check(std.mem.startsWith(u8, &block_buf, "EFI PART"));
 
-    // Refused: past the end, overflowing, empty, a wrong buffer, a write.
+    // Refused: past the end, overflowing, empty, a wrong buffer.
     try check(d.read(d.blocks - 1, 2, block_buf[0..1024]) == error.OutOfRange);
     try check(d.read(d.blocks, 1, block_buf[0..512]) == error.OutOfRange);
     try check(d.read(std.math.maxInt(u64), 1, block_buf[0..512]) == error.OutOfRange);
     try check(d.read(0, 0, block_buf[0..0]) == error.OutOfRange);
     try check(d.read(0, 2, block_buf[0..512]) == error.BadBuffer);
     try check(d.read(0, 1, block_buf[0..513]) == error.BadBuffer);
-    try check(d.write(0, 1, block_buf[0..512]) == error.ReadOnly);
-    d.flush() catch return error.Failed; // nothing to flush
+    d.flush() catch return error.Failed;
 }
 
 /// The test disk's GPT, found at boot: its two partitions are devices of
@@ -2202,13 +2201,211 @@ fn blockDeviceGpt() TestError!void {
     try check(one.read(one.blocks - 1, 2, block_buf[0..1024]) == error.OutOfRange);
     try check(one.read(one.blocks, 1, b) == error.OutOfRange);
     try check(two.read(two.blocks, 1, b) == error.OutOfRange);
-    try check(one.write(0, 1, b) == error.ReadOnly);
     // Multi-block reads through a partition agree with the disk's.
     one.read(one.blocks - 16, 16, &block_buf) catch return error.Failed;
     for (0..16) |i| {
         disk.read(part1_first + one.blocks - 16 + i, 1, page_buf[0..512]) catch return error.Failed;
         try check(std.mem.eql(u8, page_buf[0..512], block_buf[i * 512 ..][0..512]));
     }
+}
+
+/// Blocks of the test disk no other case reads: inside the second
+/// partition, after its first block (a mark). `nvmeWrites` uses the first
+/// 2101 of them, `nvmeParallel` the 2048 from `parallel_first`.
+const scratch_first = part2_first + 1;
+const parallel_first = scratch_first + 2200;
+
+/// Read-only kernel memory, which the controller must never be asked to
+/// write into.
+const read_only_block: [512]u8 = @splat(0x5A);
+
+/// The four marks `tools/mkgpt --mark` left are still where they were.
+fn marksIntact() TestError!void {
+    const one = helpers.blockDevice("nvme0n1p1") orelse return error.Failed;
+    const two = helpers.blockDevice("nvme0n1p2") orelse return error.Failed;
+    var text: [64]u8 = undefined;
+    const b = page_buf[0..512];
+    for ([_]*const helpers.BlockDevice{ one, two }, 1..) |p, number| {
+        p.read(0, 1, b) catch return error.Failed;
+        try check(std.mem.startsWith(u8, b, mark(&text, number, false)));
+        p.read(p.blocks - 1, 1, b) catch return error.Failed;
+        try check(std.mem.startsWith(u8, b, mark(&text, number, true)));
+    }
+}
+
+/// Write a pattern to `count` blocks at `lba` of `dev` and read it back,
+/// then put back what was there and check that too. `saved` and `data`
+/// have room for the blocks.
+fn writeAndRestore(dev: *const helpers.BlockDevice, lba: u64, count: u32, seed: u64, saved: []u8, data: []u8) TestError!void {
+    const n = @as(usize, count) * 512;
+    dev.read(lba, count, saved[0..n]) catch return error.Failed;
+    helpers.diskPattern(data[0..n], lba, seed);
+    dev.write(lba, count, data[0..n]) catch return error.Failed;
+    @memset(data[0..n], 0xEE);
+    dev.read(lba, count, data[0..n]) catch return error.Failed;
+    try check(helpers.isDiskPattern(data[0..n], lba, seed));
+    dev.write(lba, count, saved[0..n]) catch return error.Failed;
+    dev.read(lba, count, data[0..n]) catch return error.Failed;
+    try check(std.mem.eql(u8, data[0..n], saved[0..n]));
+}
+
+/// NVMe writes through the block layer, read back: runs of one block to
+/// past the controller's largest transfer (QEMU's MDTS of 512 KiB, 1024
+/// blocks, so cut in commands), from buffers at the start of a page, in
+/// its middle, in its last block (PRP1 with an offset, PRP2, a PRP list)
+/// and at an odd address (the bounce page); the first and last blocks of
+/// the disk and of each partition, put back afterwards; a partition's
+/// writes in its own blocks; past the end refused; flush; the
+/// controller's own errors, which leave the driver working; completions
+/// by interrupt. Nothing is left allocated, and the GPT's marks are
+/// still there.
+fn nvmeWrites() TestError!void {
+    const nvme = helpers.nvme_driver;
+    const d = helpers.blockDevice("nvme0n1") orelse return error.Failed;
+    const one = helpers.blockDevice("nvme0n1p1") orelse return error.Failed;
+    const two = helpers.blockDevice("nvme0n1p2") orelse return error.Failed;
+    try check(nvme.max_blocks == 1024);
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    const memory = helpers.footprint();
+    {
+        const most = 2100;
+        const len = most * 512 + 2 * 4096;
+        const wbuf = helpers.allocBytes(len) orelse return error.Failed;
+        defer helpers.freeBytes(wbuf);
+        const rbuf = helpers.allocBytes(len) orelse return error.Failed;
+        defer helpers.freeBytes(rbuf);
+        const w_page = std.mem.alignForward(usize, @intFromPtr(wbuf.ptr), 4096) - @intFromPtr(wbuf.ptr);
+        const r_page = std.mem.alignForward(usize, @intFromPtr(rbuf.ptr), 4096) - @intFromPtr(rbuf.ptr);
+        const stats_before = nvme.ioStats();
+
+        // The block after the longest run, which no run may reach.
+        helpers.diskPattern(page_buf[0..512], scratch_first + most, 99);
+        d.write(scratch_first + most, 1, page_buf[0..512]) catch return error.Failed;
+
+        const sizes = [_]u32{ 1, 7, 8, 9, 16, 17, 24, 255, 1023, 1024, 1025, most };
+        const offsets = [_]usize{ 0, 512, 4096 - 512, 4, 1 };
+        var seed: u64 = 1000;
+        for (sizes) |n| for (offsets) |off| {
+            seed += 1;
+            const w = wbuf[w_page + off ..][0 .. n * 512];
+            helpers.diskPattern(w, scratch_first, seed);
+            d.write(scratch_first, n, w) catch return error.Failed;
+            const r = rbuf[r_page + (off * 3) % 4096 ..][0 .. n * 512];
+            @memset(r, 0xEE);
+            d.read(scratch_first, n, r) catch return error.Failed;
+            if (!helpers.isDiskPattern(r, scratch_first, seed)) {
+                report("blocks written and read back differ; blocks:", n);
+                report("  buffer offset:", off);
+                return error.Failed;
+            }
+        };
+        d.read(scratch_first + most, 1, page_buf[0..512]) catch return error.Failed;
+        try check(helpers.isDiskPattern(page_buf[0..512], scratch_first + most, 99));
+
+        // The ends of the disk and of the partitions; 17 blocks up to the
+        // disk's last (the backup GPT), across pages, through a list.
+        const saved = rbuf[r_page..][0 .. 17 * 512];
+        const data = wbuf[w_page..][0 .. 17 * 512];
+        try writeAndRestore(d, 0, 1, 1, saved, data);
+        try writeAndRestore(d, d.blocks - 1, 1, 2, saved, data);
+        try writeAndRestore(d, d.blocks - 17, 17, 3, saved, data);
+        try writeAndRestore(one, 0, 1, 4, saved, data);
+        try writeAndRestore(one, one.blocks - 1, 1, 5, saved, data);
+        try writeAndRestore(two, 0, 1, 6, saved, data);
+        try writeAndRestore(two, two.blocks - 17, 17, 7, saved, data);
+        // A partition's block 5 is its disk's block first + 5.
+        helpers.diskPattern(data[0..512], 5, 8);
+        one.write(5, 1, data[0..512]) catch return error.Failed;
+        d.read(part1_first + 5, 1, saved[0..512]) catch return error.Failed;
+        try check(helpers.isDiskPattern(saved[0..512], 5, 8));
+
+        // Past the end: refused before the driver, nothing written.
+        try check(d.write(d.blocks, 1, data[0..512]) == error.OutOfRange);
+        try check(d.write(d.blocks - 1, 2, data[0..1024]) == error.OutOfRange);
+        try check(one.write(one.blocks - 1, 2, data[0..1024]) == error.OutOfRange);
+        try check(two.write(two.blocks, 1, data[0..512]) == error.OutOfRange);
+        try check(d.write(0, 1, data[0..511]) == error.BadBuffer);
+        try marksIntact();
+
+        // Flush, of the disk and through a partition.
+        const flushes = nvme.flushes.load(.monotonic);
+        d.flush() catch return error.Failed;
+        two.flush() catch return error.Failed;
+        try check(nvme.flushes.load(.monotonic) == flushes + 2);
+
+        // The controller's own errors, asked of the driver directly (the
+        // block layer refuses these first): blocks past the namespace.
+        const one_block = rbuf[r_page..][0..512];
+        try check(nvme.read(nvme.sector_count, 1, one_block) == error.OutOfRange);
+        try check(nvme.read(nvme.sector_count - 1, 2, rbuf[r_page..][0..1024]) == error.OutOfRange);
+        try check(nvme.write(1 << 40, 1, one_block) == error.OutOfRange);
+        // And the driver's: nothing, too much, a buffer of another size,
+        // user memory, read-only kernel memory to read into.
+        try check(nvme.read(0, 0, one_block[0..0]) == error.BadRequest);
+        try check(nvme.read(0, nvme.max_blocks + 1, rbuf[0 .. (nvme.max_blocks + 1) * 512]) == error.BadRequest);
+        try check(nvme.read(0, 1, rbuf[0..1024]) == error.BadRequest);
+        try check(nvme.read(0, 1, @as([*]u8, @ptrFromInt(0x40_0000))[0..512]) == error.BadRequest);
+        try check(nvme.read(0, 1, @constCast(&read_only_block)) == error.BadRequest);
+        try check(std.mem.allEqual(u8, &read_only_block, 0x5A));
+        // Still working.
+        d.read(1, 1, one_block) catch return error.Failed;
+        try check(std.mem.startsWith(u8, one_block, "EFI PART"));
+
+        // The completions came by interrupt (a waiting thread takes one
+        // itself only when a second has gone by without it).
+        const stats = nvme.ioStats();
+        const by_interrupt = stats.by_interrupt - stats_before.by_interrupt;
+        const by_waiter = stats.by_waiter - stats_before.by_waiter;
+        if (by_interrupt == 0 or by_waiter * 10 > by_interrupt) {
+            report("completions by interrupt:", by_interrupt);
+            report("completions by the waiting thread:", by_waiter);
+            return error.Failed;
+        }
+    }
+    try expectFootprint(memory);
+}
+
+/// Eight threads write and read the NVMe disk at once, each its own
+/// blocks with its own patterns: from several CPUs where there are
+/// several, with several commands in flight at once.
+fn nvmeParallel() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("NVMe from several threads", helpers.nvmeParallel(parallel_first));
+    try marksIntact();
+}
+
+/// A command the controller never sees (its doorbell held back) times
+/// out: the controller is given up on, bus mastering off, and the disk
+/// fails every request from then on. The last case that uses the disk.
+fn nvmeTimeout() TestError!void {
+    const nvme = helpers.nvme_driver;
+    const d = helpers.blockDevice("nvme0n1") orelse return error.Failed;
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    const memory = helpers.footprint();
+    {
+        const old = nvme.timeout_ms;
+        nvme.timeout_ms = 300;
+        defer nvme.timeout_ms = old;
+        nvme.hold_doorbell = true;
+        defer nvme.hold_doorbell = false;
+        try check(!nvme.failed() and nvme.busMastering());
+        const began = root.kernel.clock.nanos();
+        try check(d.read(scratch_first, 3, block_buf[0 .. 3 * 512]) == error.NoDevice);
+        const took = root.kernel.clock.nanos() - began;
+        if (took < 300 * std.time.ns_per_ms or took > 5 * std.time.ns_per_s) {
+            report("the timeout took (ms):", took / std.time.ns_per_ms);
+            return error.Failed;
+        }
+        try check(nvme.failed() and !nvme.busMastering());
+        nvme.hold_doorbell = false;
+        try check(d.read(0, 1, block_buf[0..512]) == error.NoDevice);
+        try check(d.write(scratch_first, 1, block_buf[0..512]) == error.NoDevice);
+        try check(d.flush() == error.NoDevice);
+    }
+    try expectFootprint(memory);
 }
 
 /// A disk in memory, partitioned and added as a driver adds one: its
@@ -2445,6 +2642,42 @@ noinline fn scenarioSleepWithLock() void {
     @panic("sleep_with_lock scenario: the sleep was not caught");
 }
 
+/// Where the persistence scenarios keep their blocks: between the GPT's
+/// entries (blocks 2 to 33) and the first partition (2048). 24 of them:
+/// more than two pages, so the write goes through a PRP list.
+const persist_lba = 100;
+const persist_blocks = 24;
+
+/// Integration-test scenario "persist", first boot ("persist_write"):
+/// write a pattern made from a random token to the NVMe disk, flush, say
+/// the token and end. The host boots "persist_read" on the same disk.
+fn scenarioPersistWrite() noreturn {
+    const d = helpers.blockDevice("nvme0n1") orelse panicFmt("persist: no NVMe disk", .{});
+    const token = root.kernel.random.int(u64) | 1;
+    const data = helpers.allocBytes(persist_blocks * 512) orelse panicFmt("persist: no memory", .{});
+    helpers.diskPattern(data, persist_lba, token);
+    d.write(persist_lba, persist_blocks, data) catch |e| panicFmt("persist: write failed: {s}", .{@errorName(e)});
+    d.flush() catch |e| panicFmt("persist: flush failed: {s}", .{@errorName(e)});
+    var line: [64]u8 = undefined;
+    serial.puts(std.fmt.bufPrint(&line, "MYOS_PERSIST_WROTE {x:0>16}\n", .{token}) catch unreachable);
+    qemu_exit.exit(0);
+}
+
+/// Integration-test scenario "persist", second boot ("persist_read"):
+/// read the blocks back and say the token they were written with, if
+/// they are all as `scenarioPersistWrite` wrote them.
+fn scenarioPersistRead() noreturn {
+    const d = helpers.blockDevice("nvme0n1") orelse panicFmt("persist: no NVMe disk", .{});
+    const data = helpers.allocBytes(persist_blocks * 512) orelse panicFmt("persist: no memory", .{});
+    d.read(persist_lba, persist_blocks, data) catch |e| panicFmt("persist: read failed: {s}", .{@errorName(e)});
+    const token = std.mem.readInt(u64, data[8..16], .little);
+    var line: [64]u8 = undefined;
+    if (helpers.isDiskPattern(data, persist_lba, token)) {
+        serial.puts(std.fmt.bufPrint(&line, "MYOS_PERSIST_READ {x:0>16}\n", .{token}) catch unreachable);
+    } else serial.puts("MYOS_PERSIST_READ none\n");
+    qemu_exit.exit(0);
+}
+
 /// Entry point of the test kernel, called by `kmain` after boot: run the
 /// scenario the host passed through fw_cfg (`opt/myos/scenario`, default
 /// "tests"). Never returns; every scenario ends by exiting QEMU.
@@ -2469,6 +2702,8 @@ pub fn run() noreturn {
     if (std.mem.eql(u8, scenario, "lock_order")) scenarioLockOrder();
     if (std.mem.eql(u8, scenario, "sleep_with_lock")) scenarioSleepWithLock();
     if (std.mem.eql(u8, scenario, "shell")) scenarioShell();
+    if (std.mem.eql(u8, scenario, "persist_write")) scenarioPersistWrite();
+    if (std.mem.eql(u8, scenario, "persist_read")) scenarioPersistRead();
     // "bench", or "bench:<name>" for only the benchmarks named so.
     if (std.mem.eql(u8, scenario, "bench")) scenarioBench("");
     if (std.mem.startsWith(u8, scenario, "bench:")) scenarioBench(scenario["bench:".len..]);
@@ -2590,6 +2825,8 @@ fn runCases() noreturn {
         .{ .name = "block device: the NVMe disk", .func = blockDeviceNvme },
         .{ .name = "block device: GPT partitions of the NVMe disk", .func = blockDeviceGpt },
         .{ .name = "block device: a partitioned disk in memory", .func = blockDeviceMemory },
+        .{ .name = "NVMe writes read back: sizes past the largest transfer, page offsets, PRP lists, the ends of the disk and partitions, flush, errors", .func = nvmeWrites },
+        .{ .name = "NVMe from several threads at once: own blocks, own patterns, several commands in flight", .func = nvmeParallel },
         .{
             .name = "VFS lookup",
             .func = vfsLookup,
@@ -2746,6 +2983,8 @@ fn runCases() noreturn {
             .name = "backtrace through frame chain",
             .func = backtraceThroughFrames,
         },
+        // The last case that uses the NVMe disk: it is failed for good after it.
+        .{ .name = "NVMe: a command that never completes times out; the controller is given up on", .func = nvmeTimeout },
         .{
             .name = "fw_cfg scenario selection",
             .func = fwCfgScenario,
