@@ -2331,6 +2331,7 @@ noinline fn replaceProgram(p: *Process, img: *const Image, name: []const u8, cmd
         vmm.loadRoot(img.root);
         const held = p.mem.lock.acquire();
         defer p.mem.lock.release(held);
+        user_memory.assertNoneRetiring(p);
         old_regions = p.mem.regions;
         p.mem.regions = img.regions;
         p.mem.brk_start = img.brk;

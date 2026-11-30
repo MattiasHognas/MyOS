@@ -399,3 +399,92 @@ test "reap: never more than one pass around the queue" {
     // The next pass expects phase 0: the stale entries are not new.
     try expectEqual(nc.Reaped{}, nc.reap(f.queue(), &cur, &s, 1));
 }
+
+test "retry policy: success, Do Not Retry, the driver's own statuses, five tries at most" {
+    try expectEqual(nc.Disposition.done, nc.decide(0, 0));
+    try expectEqual(nc.Disposition.done, nc.decide(0x4000, 0)); // DNR alone: success
+    try expectEqual(nc.Disposition.done, nc.decide(0, nc.MAX_RETRIES));
+    // Statuses without DNR are sent again, up to MAX_RETRIES times.
+    for ([_]u16{ 0x281, 0x280, 0x002, 0x080, 0x182, nc.ABORT_REQUESTED, nc.DRIVER_RESET, 0x0004 }) |s| {
+        for (0..nc.MAX_RETRIES) |tries| try expectEqual(nc.Disposition.retry, nc.decide(s, @intCast(tries)));
+        try expectEqual(nc.Disposition.fail, nc.decide(s, nc.MAX_RETRIES));
+        // With DNR: at once.
+        try expectEqual(nc.Disposition.fail, nc.decide(s | 0x4000, 0));
+    }
+    // CRD and More do not stop a retry.
+    try expectEqual(nc.Disposition.retry, nc.decide(0x281 | 0x1000 | 0x2000, 0));
+    // The driver's "given up" is never sent again.
+    try expectEqual(nc.Disposition.fail, nc.decide(nc.DRIVER_ABORTED, 0));
+    try expectEqual(5, nc.MAX_RETRIES); // Linux's nvme_core.max_retries
+    // A command ended by a reset that has used its tries fails as an I/O error.
+    try expectEqual(nc.Outcome.io_error, nc.outcome(nc.DRIVER_RESET));
+    try expect(!nc.doNotRetry(nc.DRIVER_RESET) and !nc.doNotRetry(nc.DRIVER_ABORTED));
+}
+
+test "queues for the CPUs: one each, as many as granted, shared round again" {
+    try expectEqual(1, nc.ioQueueCount(1, 63, 63));
+    try expectEqual(4, nc.ioQueueCount(4, 63, 63));
+    try expectEqual(2, nc.ioQueueCount(4, 1, 7)); // two submission queues granted
+    try expectEqual(3, nc.ioQueueCount(4, 7, 2)); // three completion queues
+    try expectEqual(1, nc.ioQueueCount(4, 0, 0));
+    try expectEqual(1, nc.ioQueueCount(0, 63, 63));
+    try expectEqual(nc.MAX_IO_QUEUES, nc.ioQueueCount(256, 0xFFFE, 0xFFFE));
+    try expectEqual(@as(u32, 0x0003_0003), nc.queuesWanted(4));
+    try expectEqual(@as(u32, 0), nc.queuesWanted(1));
+    // CPU i to queue i, then round again.
+    for (0..4) |c| try expectEqual(@as(u16, @intCast(c)), nc.queueForCpu(@intCast(c), 4));
+    try expectEqual(0, nc.queueForCpu(4, 4));
+    try expectEqual(1, nc.queueForCpu(5, 2));
+    try expectEqual(0, nc.queueForCpu(3, 1));
+    // Every queue used by some CPU, none by two, when there are as many.
+    var used: [8]u8 = @splat(0);
+    for (0..8) |c| used[nc.queueForCpu(@intCast(c), 8)] += 1;
+    for (used) |u| try expectEqual(1, u);
+}
+
+test "MSI-X entries for the queues: their own, shared, or the admin queue's; each to its queue's CPU" {
+    // Enough entries: queue i on entry i + 1.
+    for (0..4) |i| try expectEqual(@as(u16, @intCast(i + 1)), nc.vectorEntry(@intCast(i), 65));
+    try expectEqual(4, nc.vectorEntry(3, 5));
+    // Two I/O entries for four queues: shared round-robin.
+    try expectEqual(1, nc.vectorEntry(0, 3));
+    try expectEqual(2, nc.vectorEntry(1, 3));
+    try expectEqual(1, nc.vectorEntry(2, 3));
+    try expectEqual(2, nc.vectorEntry(3, 3));
+    // One entry: the admin queue's for all.
+    for (0..4) |i| try expectEqual(0, nc.vectorEntry(@intCast(i), 1));
+    try expectEqual(0, nc.vectorEntry(0, 0));
+    // Entry 0 to the boot CPU; entry e to CPU e - 1, the first queue's
+    // that uses it; to the boot CPU where that CPU is not up.
+    try expectEqual(0, nc.entryCpu(0, 4));
+    for (1..5) |e| try expectEqual(@as(u32, @intCast(e - 1)), nc.entryCpu(@intCast(e), 4));
+    try expectEqual(0, nc.entryCpu(5, 4));
+    try expectEqual(0, nc.entryCpu(2, 1));
+    // With entries shared, the CPU an entry goes to submits to a queue on it.
+    for (0..8) |q| {
+        const e = nc.vectorEntry(@intCast(q), 3);
+        const c = nc.entryCpu(e, 8);
+        try expectEqual(e, nc.vectorEntry(nc.queueForCpu(c, 8), 3));
+    }
+}
+
+test "command IDs: a completion kept with its result, a lost one reopened" {
+    var s: nc.Slots(4) = .{};
+    const a = s.take().?;
+    try expect(s.finishWith(a, 0, 0xABCD));
+    try expectEqual(0xABCD, s.result[a]);
+    s.reopen(a); // as if it never came
+    try expect(!s.isDone(a));
+    try expect(s.finish(a, 0x281));
+    try expectEqual(0x281, s.status[a]);
+    s.release(a);
+    // The completion's DW0 reaches the slot through `reap`.
+    var f: Fake(4) = .{};
+    var cur: nc.CqCursor = .{ .size = 4 };
+    const b = s.take().?;
+    f.post(1, b, 0);
+    f.entries[0].dw0 = 0x0003_0001;
+    const r = nc.reap(f.queue(), &cur, &s, 1);
+    try expectEqual(1, r.consumed);
+    try expectEqual(0x0003_0001, s.result[b]);
+}

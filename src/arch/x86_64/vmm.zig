@@ -874,8 +874,17 @@ pub fn breakCow(root: u64, virt: u64) error{OutOfMemory}!bool {
     }
     const page = pmm.alloc() orelse return error.OutOfMemory;
     @memcpy(pmm.physToVirt(page)[0..pmm.PAGE_SIZE], pmm.physToVirt(old)[0..pmm.PAGE_SIZE]);
-    @atomicStore(u64, slot, page | (e & ~ADDR_MASK & ~COW) | WRITABLE, .release);
+    // Break before make: the entry is taken away and flushed everywhere
+    // before the copy is put in. Put in over the old one, another CPU could
+    // hold both translations for a moment (one in its TLB, one walked
+    // afresh), and a thread that wrote to the copy could then read the
+    // old page (seen from ring 3, `/test/vmrace`, 2026-11-30). Meanwhile a
+    // CPU that touches the page faults, and waits for the lock the caller
+    // holds; the old page is read-only everywhere, so the copy misses no
+    // write.
+    @atomicStore(u64, slot, 0, .release);
     flushEverywhere(root, virt & ~@as(u64, pmm.PAGE_SIZE - 1), 1);
+    @atomicStore(u64, slot, page | (e & ~ADDR_MASK & ~COW) | WRITABLE, .release);
     pmm.release(old);
     return true;
 }

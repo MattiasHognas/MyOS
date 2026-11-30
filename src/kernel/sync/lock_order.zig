@@ -62,8 +62,9 @@ pub const Rank = enum(u8) {
     /// add a device or look one up, taking nothing inside.
     block_registry,
     /// One NVMe queue pair's commands in flight (`drivers/nvme.zig`):
-    /// taken by a thread submitting and by the queue's interrupt, which
-    /// wakes the threads whose commands completed.
+    /// taken by a thread submitting, by the queue's interrupt, which
+    /// wakes the threads whose commands completed, and by a controller
+    /// reset. Never two at once.
     nvme_queue,
     /// The timer queue and the tick count.
     timer,

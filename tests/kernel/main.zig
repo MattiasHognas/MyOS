@@ -1808,6 +1808,22 @@ fn threadsAndFutexes() TestError!void {
     try expectFootprint(memory); // every thread, stack and futex waiter is gone
 }
 
+/// One address space changed by several threads at once (`/test/vmrace`):
+/// faults racing `munmap` and `mmap` of the same range and of the ranges
+/// beside it, `mprotect` with writers, mappings given addresses another
+/// thread has just unmapped, `fork` meanwhile. The kernel's own checks
+/// (the lock order, and that nothing is mapped over a range still being
+/// flushed) run throughout; two copies at once; nothing left behind.
+fn addressSpaceRaces() TestError!void {
+    _ = helpers.runProgram("/test/vmrace"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/vmrace") orelse return error.Failed;
+    if (code != 0) report("/test/vmrace failed check", code);
+    try check(code == 0);
+    try check(helpers.runPair("/test/vmrace"));
+    try expectFootprint(memory);
+}
+
 /// Descriptors that are more than files: the standard streams, `dup`,
 /// pipes with their waiting and their ends; and a process that ends with
 /// a thread asleep in a pipe takes the thread and the pipe with it.
@@ -2494,11 +2510,9 @@ const scratch_first = part2_last - 6000;
 const parallel_first = scratch_first + 2200;
 
 /// Read-only kernel memory, which the controller must never be asked to
-/// write into. On a multiple of four bytes, so that the driver looks it
-/// up in the page tables: at an odd address it goes through the bounce
-/// page, which is copied into without that check (a gap of the driver's,
-/// `docs/todo.md` 11.2), and where it lands depends on the kernel's layout.
-const read_only_block: [512]u8 align(8) = @splat(0x5A);
+/// write into: at its start (straight to its pages) and one byte in
+/// (through the bounce page), both looked up in the page tables.
+const read_only_block: [1024]u8 align(8) = @splat(0x5A);
 
 /// The marks `tools/mkgpt --mark` left, and the FAT32 boot sector that
 /// took the place of the second partition's first, are still where they were.
@@ -2634,7 +2648,9 @@ fn nvmeWrites() TestError!void {
         try check(nvme.read(0, nvme.max_blocks + 1, rbuf[0 .. (nvme.max_blocks + 1) * 512]) == error.BadRequest);
         try check(nvme.read(0, 1, rbuf[0..1024]) == error.BadRequest);
         try check(nvme.read(0, 1, @as([*]u8, @ptrFromInt(0x40_0000))[0..512]) == error.BadRequest);
-        try check(nvme.read(0, 1, @constCast(&read_only_block)) == error.BadRequest);
+        try check(nvme.read(0, 1, @constCast(read_only_block[0..512])) == error.BadRequest);
+        try check(nvme.read(0, 1, @constCast(read_only_block[1..513])) == error.BadRequest);
+        try check(nvme.read(0, 1, @as([*]u8, @ptrFromInt(0x40_0001))[0..512]) == error.BadRequest);
         try check(std.mem.allEqual(u8, &read_only_block, 0x5A));
         // Still working.
         d.read(1, 1, one_block) catch return error.Failed;
@@ -2662,6 +2678,185 @@ fn nvmeParallel() TestError!void {
     defer helpers.restoreInterrupts(irq);
     try expectChecks("NVMe from several threads", helpers.nvmeParallel(parallel_first));
     try marksIntact();
+}
+
+/// A status the controller may be asked again after (no Do Not Retry) is
+/// sent again and the request succeeds, with no error for its caller;
+/// one with Do Not Retry fails the request at once, with one error; so
+/// does one that keeps coming after the retries allowed. A request of two
+/// commands whose second fails gets one error. Through the block layer,
+/// with the completions' statuses changed by the test kernel's faults.
+fn nvmeStatusRetry() TestError!void {
+    const nvme = helpers.nvme_driver;
+    const d = helpers.blockDevice("nvme0n1") orelse return error.Failed;
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    const memory = helpers.footprint();
+    {
+        const media_error = 0x281; // unrecovered read error, may be retried
+        const dnr = 0x4000;
+        const lba = scratch_first + 40;
+        const b = block_buf[0 .. 8 * 512];
+        helpers.diskPattern(b, lba, 77);
+        d.write(lba, 8, b) catch return error.Failed;
+        var retries = nvme.retries.load(.monotonic);
+        const failures = nvme.failures.load(.monotonic);
+
+        // Twice a status that allows another try: the third succeeds.
+        nvme.injectFault(.fail, lba, 2, media_error);
+        @memset(b, 0xEE);
+        d.read(lba, 8, b) catch return error.Failed;
+        try checkAt(@src(), helpers.isDiskPattern(b, lba, 77));
+        try checkAt(@src(), nvme.faultsLeft() == 0);
+        try checkAt(@src(), nvme.retries.load(.monotonic) == retries + 2);
+        try checkAt(@src(), nvme.failures.load(.monotonic) == failures);
+        // A write the same.
+        nvme.injectFault(.fail, lba, 1, 0x280); // write fault
+        helpers.diskPattern(b, lba, 78);
+        d.write(lba, 8, b) catch return error.Failed;
+        try checkAt(@src(), nvme.faultsLeft() == 0);
+        try checkAt(@src(), nvme.retries.load(.monotonic) == retries + 3);
+        @memset(b, 0xEE);
+        d.read(lba, 8, b) catch return error.Failed;
+        try checkAt(@src(), helpers.isDiskPattern(b, lba, 78));
+
+        // Do Not Retry: one error at once, nothing sent again.
+        retries = nvme.retries.load(.monotonic);
+        nvme.injectFault(.fail, lba, 1, media_error | dnr);
+        try checkAt(@src(), d.read(lba, 8, b) == error.Io);
+        try checkAt(@src(), nvme.faultsLeft() == 0);
+        try checkAt(@src(), nvme.retries.load(.monotonic) == retries);
+        try checkAt(@src(), nvme.failures.load(.monotonic) == failures + 1);
+        // The next request is not affected.
+        d.read(lba, 8, b) catch return error.Failed;
+        try checkAt(@src(), helpers.isDiskPattern(b, lba, 78));
+
+        // A status that keeps coming: sent again five times, then one error.
+        nvme.injectFault(.fail, lba, 6, media_error);
+        try checkAt(@src(), d.read(lba, 8, b) == error.Io);
+        try checkAt(@src(), nvme.faultsLeft() == 0);
+        try checkAt(@src(), nvme.retries.load(.monotonic) == retries + 5);
+        try checkAt(@src(), nvme.failures.load(.monotonic) == failures + 2);
+
+        // A request the adapter cuts in two commands, the second failing:
+        // one error for the request.
+        const big = helpers.allocBytes(1100 * 512) orelse return error.Failed;
+        defer helpers.freeBytes(big);
+        nvme.injectFault(.fail, scratch_first + nvme.max_blocks, 1, media_error | dnr);
+        try checkAt(@src(), d.read(scratch_first, 1100, big) == error.Io);
+        try checkAt(@src(), nvme.faultsLeft() == 0);
+        try checkAt(@src(), nvme.failures.load(.monotonic) == failures + 3);
+        d.read(scratch_first, 1100, big) catch return error.Failed;
+        try checkAt(@src(), !nvme.failed());
+    }
+    try expectFootprint(memory);
+}
+
+/// A completion lost (taken off the queue and forgotten, by the test
+/// kernel): the command times out, is aborted (QEMU cannot abort one it
+/// has done), times out again, and the controller is reset; the command
+/// is sent again and the request succeeds, for a write and for a read,
+/// with what was written read back.
+fn nvmeLostCompletion() TestError!void {
+    const nvme = helpers.nvme_driver;
+    const d = helpers.blockDevice("nvme0n1") orelse return error.Failed;
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    const memory = helpers.footprint();
+    {
+        const old = nvme.timeout_ms;
+        nvme.timeout_ms = 100;
+        defer nvme.timeout_ms = old;
+        const lba = scratch_first + 60;
+        const b = block_buf[0 .. 8 * 512];
+        const resets = nvme.resets.load(.monotonic);
+        const aborts = nvme.aborts.load(.monotonic);
+        const failures = nvme.failures.load(.monotonic);
+        for ([_]u64{ 81, 82 }, 1..) |seed, round| {
+            helpers.diskPattern(b, lba, seed);
+            nvme.injectFault(.lose, lba, 1, 0);
+            var began = root.kernel.clock.nanos();
+            d.write(lba, 8, b) catch return error.Failed;
+            var took = root.kernel.clock.nanos() - began;
+            if (took < 200 * std.time.ns_per_ms or took > 5 * std.time.ns_per_s) {
+                report("the lost write took (ms):", took / std.time.ns_per_ms);
+                return error.Failed;
+            }
+            try checkAt(@src(), nvme.faultsLeft() == 0);
+            @memset(b, 0xEE);
+            nvme.injectFault(.lose, lba, 1, 0);
+            began = root.kernel.clock.nanos();
+            d.read(lba, 8, b) catch return error.Failed;
+            took = root.kernel.clock.nanos() - began;
+            if (took < 200 * std.time.ns_per_ms or took > 5 * std.time.ns_per_s) {
+                report("the lost read took (ms):", took / std.time.ns_per_ms);
+                return error.Failed;
+            }
+            try checkAt(@src(), helpers.isDiskPattern(b, lba, seed));
+            try checkAt(@src(), nvme.resets.load(.monotonic) == resets + 2 * round);
+            try checkAt(@src(), nvme.aborts.load(.monotonic) == aborts + 2 * round);
+        }
+        try checkAt(@src(), nvme.failures.load(.monotonic) == failures);
+        try checkAt(@src(), !nvme.failed() and nvme.busMastering());
+        try marksIntact();
+    }
+    try expectFootprint(memory);
+}
+
+/// The controller reset while eight threads have commands in flight:
+/// theirs are sent again, and every one reads back what it wrote
+/// (`helpers.nvmeResetUnderLoad`).
+fn nvmeResetUnderLoad() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("NVMe reset under load", helpers.nvmeResetUnderLoad(parallel_first));
+    try marksIntact();
+}
+
+/// A queue pair per CPU: a thread on each CPU, all at once, each CPU's
+/// commands on its own queue, completed by interrupts on that CPU
+/// (`helpers.nvmePerCpu`).
+fn nvmePerCpu() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("NVMe queue per CPU", helpers.nvmePerCpu(parallel_first));
+}
+
+/// A command the controller never sees (its doorbell held back) times
+/// out, is aborted, times out again, and the controller is reset: each
+/// time it is sent again it never starts either, so after the retries
+/// allowed the request fails, with one error; the controller is live and
+/// the next request succeeds.
+fn nvmeNeverCompletes() TestError!void {
+    const nvme = helpers.nvme_driver;
+    const d = helpers.blockDevice("nvme0n1") orelse return error.Failed;
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    const memory = helpers.footprint();
+    {
+        const old = nvme.timeout_ms;
+        nvme.timeout_ms = 50;
+        defer nvme.timeout_ms = old;
+        const resets = nvme.resets.load(.monotonic);
+        const failures = nvme.failures.load(.monotonic);
+        nvme.hold_doorbell = true;
+        defer nvme.hold_doorbell = false;
+        const began = root.kernel.clock.nanos();
+        try checkAt(@src(), d.read(scratch_first, 3, block_buf[0 .. 3 * 512]) == error.Io);
+        const took = root.kernel.clock.nanos() - began;
+        // Six tries, each two timeouts long.
+        if (took < 600 * std.time.ns_per_ms or took > 10 * std.time.ns_per_s) {
+            report("the request took (ms):", took / std.time.ns_per_ms);
+            return error.Failed;
+        }
+        try checkAt(@src(), nvme.resets.load(.monotonic) == resets + 6);
+        try checkAt(@src(), nvme.failures.load(.monotonic) == failures + 1);
+        nvme.hold_doorbell = false;
+        try checkAt(@src(), !nvme.failed() and nvme.busMastering());
+        d.read(1, 1, block_buf[0..512]) catch return error.Failed;
+        try checkAt(@src(), std.mem.startsWith(u8, block_buf[0..512], "EFI PART"));
+    }
+    try expectFootprint(memory);
 }
 
 /// The page cache on a disk in memory: reads and writes through it,
@@ -2706,8 +2901,10 @@ fn pageCacheNvme() TestError!void {
 }
 
 /// A command the controller never sees (its doorbell held back) times
-/// out: the controller is given up on, bus mastering off, and the disk
-/// fails every request from then on. The last case that uses the disk.
+/// out, is aborted and times out again, and the reset that follows fails
+/// (the test kernel's `fail_reinit`): the controller is given up on, bus
+/// mastering off, and the disk fails every request from then on. The
+/// last case that uses the disk.
 fn nvmeTimeout() TestError!void {
     const nvme = helpers.nvme_driver;
     const d = helpers.blockDevice("nvme0n1") orelse return error.Failed;
@@ -2716,15 +2913,17 @@ fn nvmeTimeout() TestError!void {
     const memory = helpers.footprint();
     {
         const old = nvme.timeout_ms;
-        nvme.timeout_ms = 300;
+        nvme.timeout_ms = 150;
         defer nvme.timeout_ms = old;
         nvme.hold_doorbell = true;
         defer nvme.hold_doorbell = false;
+        nvme.fail_reinit = true;
+        defer nvme.fail_reinit = false;
         try check(!nvme.failed() and nvme.busMastering());
         const began = root.kernel.clock.nanos();
         try check(d.read(scratch_first, 3, block_buf[0 .. 3 * 512]) == error.NoDevice);
         const took = root.kernel.clock.nanos() - began;
-        if (took < 300 * std.time.ns_per_ms or took > 5 * std.time.ns_per_s) {
+        if (took < 300 * std.time.ns_per_ms or took > 5 * std.time.ns_per_s) { // two timeouts
             report("the timeout took (ms):", took / std.time.ns_per_ms);
             return error.Failed;
         }
@@ -3610,6 +3809,11 @@ fn runCases() noreturn {
         .{ .name = "block device: a partitioned disk in memory", .func = blockDeviceMemory },
         .{ .name = "NVMe writes read back: sizes past the largest transfer, page offsets, PRP lists, the ends of the disk and partitions, flush, errors", .func = nvmeWrites },
         .{ .name = "NVMe from several threads at once: own blocks, own patterns, several commands in flight", .func = nvmeParallel },
+        .{ .name = "NVMe: a status that allows it is sent again; Do Not Retry, or too many tries, is one error", .func = nvmeStatusRetry },
+        .{ .name = "NVMe: a lost completion times out, is aborted, the controller reset and the command sent again", .func = nvmeLostCompletion },
+        .{ .name = "NVMe: the controller reset while eight threads have commands in flight; all sent again, nothing lost", .func = nvmeResetUnderLoad },
+        .{ .name = "NVMe: a queue pair per CPU, every CPU at once, completions on the CPU", .func = nvmePerCpu },
+        .{ .name = "NVMe: a command that never starts fails after the retries, with one error; the controller stays", .func = nvmeNeverCompletes },
         .{ .name = "page cache: reads and writes through it, sync on the medium, errors that stick", .func = pageCacheBasics },
         .{ .name = "page cache: write-back by the timer, the background threshold and the writer at the hard one", .func = pageCacheWriteback },
         .{ .name = "page cache: bounded, short of memory, nothing written is lost", .func = pageCachePressure },
@@ -3705,6 +3909,7 @@ fn runCases() noreturn {
         .{ .name = "memory on demand: mmap, munmap, mprotect, madvise, brk, stack growth, faults, the limit", .func = userMemory },
         .{ .name = "a static musl program built for Linux runs (arguments, environment, printf)", .func = muslHello, .fxsave = true },
         .{ .name = "threads and futexes (clone, own FS base, join, wake counts, timeouts, requeue, how a threaded process ends)", .func = threadsAndFutexes, .fxsave = true },
+        .{ .name = "one address space changed from several threads at once (faults racing munmap, mmap, mprotect, fork; ring 3)", .func = addressSpaceRaces },
         .{ .name = "a multi-threaded musl program built for Linux runs (pthreads: mutex, condvar, barrier, TLS, join)", .func = muslThreads },
         .{ .name = "a static Rust program built for Linux runs (std: arguments, environment, allocation, println)", .func = rustHello, .fxsave = true },
         .{ .name = "a Go program built for Linux runs (runtime threads, goroutines, channel, GC)", .func = goHello, .fxsave = true },
@@ -3788,7 +3993,7 @@ fn runCases() noreturn {
             .func = backtraceThroughFrames,
         },
         // The last case that uses the NVMe disk: it is failed for good after it.
-        .{ .name = "NVMe: a command that never completes times out; the controller is given up on", .func = nvmeTimeout },
+        .{ .name = "NVMe: a command times out and the reset fails; the controller is given up on", .func = nvmeTimeout },
         .{
             .name = "fw_cfg scenario selection",
             .func = fwCfgScenario,

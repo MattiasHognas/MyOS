@@ -1,8 +1,9 @@
 //! The parts of the NVMe driver that do not touch the hardware: the
 //! layout of commands and completions, what the Identify data says,
 //! building a command's PRP entries for a buffer, the queues' index
-//! arithmetic, the bookkeeping of command IDs, and what a completion's
-//! status means. `nvme.zig` puts them to work on a controller; here they
+//! arithmetic, the bookkeeping of command IDs, what a completion's
+//! status means and whether the command is sent again, and which queue
+//! and interrupt each CPU gets. `nvme.zig` puts them to work on a controller; here they
 //! are tested on the host (`tests/host/nvme_test.zig`) with a fake
 //! completion queue and fake page tables.
 //!
@@ -68,6 +69,15 @@ pub const admin = struct {
     pub const create_sq: u8 = 0x01;
     pub const create_cq: u8 = 0x05;
     pub const identify: u8 = 0x06;
+    pub const abort: u8 = 0x08;
+    pub const set_features: u8 = 0x09;
+};
+
+/// Feature identifiers of Set Features.
+pub const feature = struct {
+    /// Number of Queues: the I/O submission and completion queues the
+    /// host asks for (CDW11, zero-based) and the controller grants (DW0).
+    pub const number_of_queues: u8 = 0x07;
 };
 
 /// NVM command set opcodes.
@@ -98,6 +108,90 @@ pub const Outcome = enum {
 /// The status the driver puts on a command it gave up on itself. Not a
 /// value a controller sends: SCT 7 is vendor specific, SC 0xFF.
 pub const DRIVER_ABORTED: u16 = 0x7FF;
+
+/// The status the driver puts on a command in flight when it resets the
+/// controller: the controller dropped it, so it is to be sent again (no
+/// DNR). SCT 7, SC 0xFE, which no controller sends either.
+pub const DRIVER_RESET: u16 = 0x7FE;
+
+/// Command Abort Requested (generic): the controller ended the command
+/// because the driver sent an Abort for it.
+pub const ABORT_REQUESTED: u16 = 0x007;
+
+/// How many times a command is sent again after a status that allows it
+/// before it fails: Linux's default (`nvme_core.max_retries`).
+pub const MAX_RETRIES: u8 = 5;
+
+/// What becomes of a command once a status for it is in.
+pub const Disposition = enum {
+    /// Success: the request is done.
+    done,
+    /// Send the same command again.
+    retry,
+    /// The request fails with `outcome(status)`.
+    fail,
+};
+
+/// What to do with a command that ended with `status` after it had been
+/// sent again `retries` times: success is done; the driver's own "given
+/// up" fails at once; a status with Do Not Retry fails at once (the
+/// controller says it would fail the same way); anything else is sent
+/// again, up to `MAX_RETRIES` times. As Linux decides it
+/// (`nvme_decide_disposition`), without its multipath and its delay
+/// (CRD), which a host that has not enabled ACRE never sees.
+pub fn decide(status: u16, retries: u8) Disposition {
+    if (outcome(status) == .ok) return .done;
+    if (status == DRIVER_ABORTED or doNotRetry(status)) return .fail;
+    if (retries >= MAX_RETRIES) return .fail;
+    return .retry;
+}
+
+// ---------------------------------------------------------- I/O queues
+
+/// The most I/O queue pairs the driver makes: one per CPU up to this many;
+/// a machine with more CPUs shares them (`queueForCpu`). Linux makes one
+/// per possible CPU; this is never more.
+pub const MAX_IO_QUEUES: u16 = 32;
+
+/// The I/O queue pairs to make for `cpus` CPUs when the controller has
+/// granted `granted_sq` submission and `granted_cq` completion queues
+/// (zero-based, as Set Features Number of Queues returns them): one per
+/// CPU, never more than granted or than `MAX_IO_QUEUES`, at least one.
+pub fn ioQueueCount(cpus: usize, granted_sq: u16, granted_cq: u16) u16 {
+    const granted = @min(@as(usize, granted_sq) + 1, @as(usize, granted_cq) + 1);
+    return @intCast(@max(1, @min(cpus, granted, MAX_IO_QUEUES)));
+}
+
+/// The CDW11 of Set Features Number of Queues asking for `n` of each.
+pub fn queuesWanted(n: u16) u32 {
+    const z: u32 = n - 1;
+    return z | (z << 16);
+}
+
+/// The I/O queue (0-based index; its queue ID is one more) that CPU
+/// number `cpu` submits to, of `count`: CPU i to queue i, and round again
+/// where there are more CPUs than queues.
+pub fn queueForCpu(cpu: u32, count: u16) u16 {
+    return @intCast(cpu % count);
+}
+
+/// The MSI-X table entry I/O queue `index` interrupts through, in a table
+/// of `table_size` entries of which entry 0 is the admin queue's: an
+/// entry of its own where there are enough, else shared round-robin by
+/// the I/O queues, and with only one entry, the admin queue's.
+pub fn vectorEntry(index: u16, table_size: u16) u16 {
+    if (table_size < 2) return 0;
+    return 1 + index % (table_size - 1);
+}
+
+/// The CPU (number) table entry `entry` sends its interrupt to, with
+/// `online` CPUs up: entry 0 (the admin queue) to the boot CPU; entry
+/// e to CPU e - 1, the home of the first queue that uses it, or the boot
+/// CPU if there is no such CPU (one that did not come up).
+pub fn entryCpu(entry: u16, online: usize) u32 {
+    if (entry == 0 or entry - 1 >= online) return 0;
+    return entry - 1;
+}
 
 /// Status Code Type and Status Code of a status.
 pub fn statusType(status: u16) u3 {
@@ -360,6 +454,8 @@ pub fn Slots(comptime n: u16) type {
 
         state: [n]State = @splat(.free),
         status: [n]u16 = @splat(0),
+        /// What each completion said in its DW0 (Set Features grants, Abort).
+        result: [n]u32 = @splat(0),
         in_use: u16 = 0,
 
         /// A free command ID, now busy; null if all are taken.
@@ -378,10 +474,23 @@ pub fn Slots(comptime n: u16) type {
         /// nothing, if no command with that ID is in flight: a controller
         /// that completes what it was not given, or twice.
         pub fn finish(s: *Self, cid: u16, status: u16) bool {
+            return s.finishWith(cid, status, 0);
+        }
+
+        /// `finish`, keeping the completion's DW0 `result` too.
+        pub fn finishWith(s: *Self, cid: u16, status: u16, result: u32) bool {
             if (cid >= n or s.state[cid] != .busy) return false;
             s.state[cid] = .done;
             s.status[cid] = status;
+            s.result[cid] = result;
             return true;
+        }
+
+        /// Make a finished command busy again, as if its completion had
+        /// never come: the test kernel's lost completion (`nvme.zig`).
+        pub fn reopen(s: *Self, cid: u16) void {
+            std.debug.assert(s.state[cid] == .done);
+            s.state[cid] = .busy;
         }
 
         pub fn isDone(s: *const Self, cid: u16) bool {
@@ -435,7 +544,7 @@ pub fn reap(cq: []volatile Cqe, cursor: *CqCursor, slots: anytype, sq_id: u16) R
         const status = e.status;
         if (status & 1 != cursor.phase) break;
         const cid = e.cid;
-        if (e.sq_id != sq_id or !slots.finish(cid, status >> 1)) {
+        if (e.sq_id != sq_id or !slots.finishWith(cid, status >> 1, e.dw0)) {
             r.bad = true;
             break;
         }
