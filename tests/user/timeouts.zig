@@ -10,6 +10,10 @@
 //!   accepted has its listener's times;
 //! - a send into a full buffer gives up after its time with what went;
 //! - a descriptor that does not wait is not made to.
+//! - `connect` gives up after the send timeout: TCP with `EINPROGRESS`
+//!   (the connection goes on being made; the kernel's test loses what
+//!   goes to 127.0.0.9), the Unix domain with `EAGAIN` while the
+//!   listener's queue is full.
 //!
 //! Exits with 0, or the number of the first failing check.
 
@@ -196,6 +200,70 @@ pub fn main() noreturn {
     _ = lib.syscall6(Sys.wait4, reader, @intFromPtr(&status), 0, 0, 0, 0);
     expect(status == 0, 58);
     expect(lib.close(a) == 0 and lib.close(b) == 0, 59);
+
+    // --- `connect` waits `SO_SNDTIMEO` at the most. TCP: to an address
+    // whose segments are lost on the way (the kernel's test sets
+    // 127.0.0.9 so), it gives up with `EINPROGRESS` and goes on, as on
+    // Linux; the receive timeout has nothing to do with it.
+    const lost = blk: {
+        var x = sockaddr(9);
+        x.addr = .{ 127, 0, 0, 9 };
+        break :blk x;
+    };
+    const slow = lib.syscall(Sys.socket, AF.INET, SOCK.STREAM, 0);
+    expect(setTime(slow, SO.SNDTIMEO, 150) == 0 and setTime(slow, SO.RCVTIMEO, 20) == 0, 60);
+    started = nowMs();
+    const tried = lib.syscall(Sys.connect, slow, @intFromPtr(&lost), @sizeOf(abi.SockaddrIn));
+    var waited = nowMs() - started;
+    expect(tried == lib.err(.INPROGRESS) and waited + 5 >= 150 and waited < 3150, 61);
+    expect(lib.syscall(Sys.connect, slow, @intFromPtr(&lost), @sizeOf(abi.SockaddrIn)) == lib.err(.ALREADY), 62);
+    var polled: abi.PollFd = .{ .fd = @intCast(slow), .events = abi.POLL.OUT, .revents = 0 };
+    expect(lib.syscall(Sys.poll, @intFromPtr(&polled), 1, 0) == 0, 63); // still being made
+    expect(lib.close(slow) == 0, 64);
+    // Where there is somebody, it does not wait for its time.
+    const quick_listener = lib.syscall(Sys.socket, AF.INET, SOCK.STREAM, 0);
+    expect(lib.syscall(Sys.bind, quick_listener, @intFromPtr(&any), @sizeOf(abi.SockaddrIn)) == 0 and lib.syscall(Sys.listen, quick_listener, 4, 0) == 0, 65);
+    const quick_to = sockaddr(portOf(quick_listener));
+    const quick = lib.syscall(Sys.socket, AF.INET, SOCK.STREAM, 0);
+    expect(setTime(quick, SO.SNDTIMEO, 5000) == 0, 66);
+    started = nowMs();
+    expect(lib.syscall(Sys.connect, quick, @intFromPtr(&quick_to), @sizeOf(abi.SockaddrIn)) == 0 and nowMs() - started < 2000, 67);
+    expect(lib.close(quick) == 0 and lib.close(quick_listener) == 0, 68);
+
+    // The Unix domain: with the listener's queue full it gives up with
+    // `EAGAIN`; once there is room it connects.
+    const name = "\x00timeouts-connect";
+    var where: abi.SockaddrUn = .{};
+    @memcpy(where.path[0..name.len], name);
+    const where_len = 2 + name.len;
+    const ul = lib.syscall(Sys.socket, AF.UNIX, SOCK.STREAM, 0);
+    expect(lib.syscall(Sys.bind, ul, @intFromPtr(&where), where_len) == 0 and lib.syscall(Sys.listen, ul, 1, 0) == 0, 70);
+    var queued: [64]u64 = undefined;
+    var n_queued: usize = 0;
+    while (n_queued < queued.len) : (n_queued += 1) {
+        const q = lib.syscall(Sys.socket, AF.UNIX, SOCK.STREAM | SOCK.NONBLOCK, 0);
+        const r = lib.syscall(Sys.connect, q, @intFromPtr(&where), where_len);
+        if (r == lib.err(.AGAIN)) {
+            _ = lib.close(q);
+            break;
+        }
+        expect(r == 0, 71);
+        queued[n_queued] = q;
+    }
+    expect(n_queued > 0 and n_queued < queued.len, 72); // it filled
+    const late = lib.syscall(Sys.socket, AF.UNIX, SOCK.STREAM, 0);
+    expect(setTime(late, SO.SNDTIMEO, 120) == 0, 73);
+    started = nowMs();
+    expect(gaveUp(lib.syscall(Sys.connect, late, @intFromPtr(&where), where_len), started, 120), 74);
+    const taken = lib.syscall6(Sys.accept4, ul, 0, 0, 0, 0, 0);
+    expect(!lib.isError(taken), 75);
+    expect(setTime(late, SO.SNDTIMEO, 5000) == 0, 76);
+    started = nowMs();
+    expect(lib.syscall(Sys.connect, late, @intFromPtr(&where), where_len) == 0, 77);
+    waited = nowMs() - started;
+    expect(waited < 2000, 78);
+    for (queued[0..n_queued]) |q| _ = lib.close(q);
+    expect(lib.close(late) == 0 and lib.close(taken) == 0 and lib.close(ul) == 0, 79);
 
     lib.exit(0);
 }
