@@ -2430,6 +2430,17 @@ pub const Connection = struct {
         return d;
     }
 
+    /// The link came back after it was down (`stack.linkChanged`): what
+    /// waits to be sent again goes at the next `transmit`, not when the
+    /// backed-off timer says (which may be two minutes on). The count of
+    /// tries and the backoff stay: a peer that is gone is still given up
+    /// after as many as before.
+    pub fn linkUp(self: *Connection, now: u64) void {
+        if (self.rto_deadline) |d| {
+            if (d > now) self.rto_deadline = now;
+        }
+    }
+
     /// What has run out by `now`.
     fn expire(self: *Connection, now: u64) void {
         if (self.time_wait_deadline) |d| {

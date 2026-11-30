@@ -171,6 +171,7 @@ pub fn build(b: *std.Build) void {
         "timeouts",   "dotnetdiag",  "readiness",    "wakeups",        "sockopts",
         "erofs",      "myfs",        "myfs_persist", "fatwrite",       "reuseport",
         "linger",     "vmrace",      "abstract",     "viewids",        "filemap",
+        "netlink",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);
@@ -540,6 +541,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "net_packet", "src/kernel/net/packet.zig" },
         .{ "tcp_scripts", "tests/tcp-scripts/scripts.zig" },
         .{ "netgrant", "src/kernel/netgrant.zig" },
+        .{ "rtnetlink", "src/kernel/net/rtnetlink.zig" },
         .{ "viewids", "src/kernel/viewids.zig" },
         .{ "block", "src/kernel/block/core.zig" },
         .{ "pagecache", "src/kernel/pagecache_core.zig" },

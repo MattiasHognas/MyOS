@@ -1376,6 +1376,50 @@ test "after a timeout what the peer said it holds is not sent again" {
     }
 }
 
+test "the link back: what waits to be sent again goes now, with the backoff and the tries kept" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    fillPattern();
+    try pair(65536, &a, &b, &bufs);
+    defer free(&bufs);
+    var n: Net = .{ .a = &a, .b = &b };
+    try handshake(&n, 1, 2);
+    const una = a.snd_una;
+    // Two segments, both lost; then two timeouts, their segments lost too.
+    try sendLosing(&n, 2, &.{ 0, 1 });
+    var sent: [16][2]u32 = undefined;
+    for (0..2) |_| {
+        n.now = a.nextDeadline().?;
+        try expectEqual(@as(usize, 1), try dataSent(&n, &sent));
+        n.count = 0; // lost
+    }
+    const retries = a.retries;
+    const rto = a.rto;
+    const due = a.nextDeadline().?;
+    try expect(due > n.now + 1);
+    // The link back: the timer is due now, not at `due`. What goes is the
+    // first unacknowledged segment, counted as one more try, the backoff
+    // doubled as by any timeout.
+    a.linkUp(n.now);
+    try expectEqual(n.now, a.nextDeadline().?);
+    try expectEqual(@as(usize, 1), try dataSent(&n, &sent));
+    try expect(sent[0][0] == una);
+    try expectEqual(retries + 1, a.retries);
+    try expectEqual(@min(rto * 2, a.config.rto_max), a.rto);
+    // Nothing waiting: nothing to cut short.
+    var idle: Connection = undefined;
+    var idle_b: Connection = undefined;
+    var idle_bufs: [4][]u8 = undefined;
+    try pair(65536, &idle, &idle_b, &idle_bufs);
+    defer free(&idle_bufs);
+    var m: Net = .{ .a = &idle, .b = &idle_b };
+    try handshake(&m, 1, 2);
+    const before = idle.nextDeadline();
+    idle.linkUp(m.now);
+    try expectEqual(before, idle.nextDeadline());
+}
+
 test "a second timeout in a row forgets what the peer said it holds" {
     var a: Connection = undefined;
     var b: Connection = undefined;

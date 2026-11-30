@@ -23,6 +23,10 @@ pub const MAX_RULES = 16;
 /// Actions a rule allows (bits of `Rule.actions`).
 pub const CONNECT: u32 = 1; // `connect`, and `sendto` with an address
 pub const BIND: u32 = 2; // `bind` and `listen`
+/// Setting the machine's addresses and routes (route netlink,
+/// `netlink.zig`) within the rule's addresses; its ports are not looked
+/// at. Only with Linux's own right for it as well (the effective user 0).
+pub const CONFIGURE: u32 = 4;
 
 /// One rule, as `myos_net` takes it: the actions, the addresses (those
 /// whose first `prefix` bits are `addr`'s; 0: any), and the ports.
@@ -56,7 +60,7 @@ pub const Grant = struct {
 /// Whether `r` is a rule at all: known actions, a prefix of at most 32
 /// bits, ports in order, nothing in the padding.
 pub fn valid(r: Rule) bool {
-    if (r.actions == 0 or r.actions & ~(CONNECT | BIND) != 0) return false;
+    if (r.actions == 0 or r.actions & ~(CONNECT | BIND | CONFIGURE) != 0) return false;
     if (r.prefix > 32 or r.port_min > r.port_max) return false;
     return r._pad[0] == 0 and r._pad[1] == 0 and r._pad[2] == 0;
 }
@@ -79,12 +83,13 @@ pub fn allows(g: ?*const Grant, action: u32, addr: u32, port: u16) bool {
 fn covered(g: ?*const Grant, wanted: Rule) bool {
     const grant = g orelse return true;
     var action: u32 = 1;
-    while (action <= BIND) : (action <<= 1) {
+    while (action <= CONFIGURE) : (action <<= 1) {
         if (wanted.actions & action == 0) continue;
         const found = for (grant.rules[0..grant.count]) |r| {
             if (r.actions & action == 0) continue;
             // `r`'s addresses hold `wanted`'s: no longer a prefix, the same net.
             if (r.prefix > wanted.prefix or wanted.net() & mask(r.prefix) != r.net()) continue;
+            if (action == CONFIGURE) break true; // (no ports)
             if (wanted.port_min < r.port_min or wanted.port_max > r.port_max) continue;
             break true;
         } else false;
@@ -109,4 +114,17 @@ pub fn narrow(old: ?*const Grant, rules: []const Rule) Error!Grant {
         g.count += 1;
     }
     return g;
+}
+
+/// Whether a process with grant `g` may set or take away an address or a
+/// route of the network `net`/`prefix` (an address: a prefix of 32): a
+/// rule for it whose network holds all of that one.
+pub fn allowsConfigure(g: ?*const Grant, net: u32, prefix: u8) bool {
+    const grant = g orelse return true;
+    for (grant.rules[0..grant.count]) |r| {
+        if (r.actions & CONFIGURE == 0) continue;
+        if (r.prefix > prefix or net & mask(r.prefix) != r.net()) continue;
+        return true;
+    }
+    return false;
 }
