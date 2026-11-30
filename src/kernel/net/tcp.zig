@@ -318,6 +318,28 @@ fn seqLe(a: u32, b: u32) bool {
 
 pub const Endpoint = struct { addr: Ip = 0, port: u16 = 0 };
 
+/// A hash of a connection's two ends under `key`: nobody who does not
+/// know the key can pick ends that hash alike. The stack finds its
+/// connections by it, and spreads those to listeners that share a port
+/// (`pickAmong`). Here, with the key given, so that it can be tested with
+/// a key that is always the same: what it does to ends that are always
+/// the same is then the same in every run.
+pub fn endsHash(key: *const [16]u8, local: Endpoint, remote: Endpoint) u64 {
+    var ends: [12]u8 = undefined;
+    std.mem.writeInt(u32, ends[0..4], local.addr, .little);
+    std.mem.writeInt(u32, ends[4..8], remote.addr, .little);
+    std.mem.writeInt(u16, ends[8..10], local.port, .little);
+    std.mem.writeInt(u16, ends[10..12], remote.port, .little);
+    return std.hash.SipHash64(1, 3).toInt(&ends, key);
+}
+
+/// Which of `n` listeners that share a port a connection with the hash
+/// `hash` goes to (Linux's `reuseport_select_sock`): always the same for
+/// the same ends, and all of them alike for many.
+pub fn pickAmong(hash: u64, n: u64) u64 {
+    return hash % n;
+}
+
 pub const State = enum {
     closed,
     syn_sent,

@@ -6495,6 +6495,77 @@ pub fn tcpHashChains() u32 {
     return 0;
 }
 
+/// Listeners that share a port (`SO_REUSEPORT`): which one a connection
+/// goes to. With the stack's key set to one that is always the same and
+/// 4096 ends that are always the same, so that nothing here is chance:
+/// the same ends are given the same listener each time; the four get as
+/// many each as the hash of `tcp.zig` says (so the stack picks by it,
+/// over the listeners there are), each within 15% of a quarter; with
+/// three, then one, left, every connection goes to one that is there.
+pub fn tcpSharedPortPick() u32 {
+    const stack = kernel_root.kernel.net.stack;
+    const tcp = kernel_root.kernel.net.packet.tcp;
+    const loopback = kernel_root.kernel.net.packet.ip(127, 0, 0, 1);
+    if (!networkTcpSettled()) return 1;
+    stack.tcpEndTimeWaits();
+    const key: [16]u8 = "MyOS reuseport!!".*;
+    const was = stack.tcpSetHashKey(key) orelse return 2; // (a connection is there)
+    defer _ = stack.tcpSetHashKey(was);
+    const port = stack.tcpFreePort();
+    const N = 4;
+    const ENDS = 4096;
+    var group: [N]?*stack.Listener = @splat(null);
+    defer for (group) |l| if (l) |one| stack.tcpUnlisten(one);
+    for (&group) |*l| l.* = stack.tcpListenShared(port, 0, true) catch return 3;
+
+    var got: [N]u32 = @splat(0);
+    var said: [N]u32 = @splat(0);
+    for (0..ENDS) |i| {
+        const remote: tcp.Endpoint = .{ .addr = 0x0A00_0000 + @as(u32, @intCast(i % 7)), .port = @intCast(32768 + i) };
+        const l = stack.tcpListenerFor(port, loopback, remote) orelse return 4;
+        if (stack.tcpListenerFor(port, loopback, remote) != l) return 5; // the same ends, the same one
+        const index = for (group, 0..) |g, k| {
+            if (g == l) break k;
+        } else return 6; // one of the group
+        got[index] += 1;
+        said[@intCast(tcp.pickAmong(tcp.endsHash(&key, .{ .addr = loopback, .port = port }, remote), N))] += 1;
+    }
+    // As many each as the hash says, in whatever order the stack keeps
+    // its listeners; and each its share.
+    std.sort.insertion(u32, &got, {}, std.sort.asc(u32)); // (four numbers: `std.mem.sort` keeps a buffer of kilobytes on the stack)
+    std.sort.insertion(u32, &said, {}, std.sort.asc(u32));
+    if (!std.mem.eql(u32, &got, &said)) return 7;
+    for (got) |count| {
+        if (count * 100 < (ENDS / N) * 85 or count * 100 > (ENDS / N) * 115) return 8;
+    }
+    // One gone: every connection to one of the three; then to the last.
+    stack.tcpUnlisten(group[0].?);
+    const gone = group[0];
+    group[0] = null;
+    var three: [N]u32 = @splat(0);
+    for (0..ENDS) |i| {
+        const remote: tcp.Endpoint = .{ .addr = 0x0A00_0000 + @as(u32, @intCast(i % 7)), .port = @intCast(32768 + i) };
+        const l = stack.tcpListenerFor(port, loopback, remote) orelse return 9;
+        if (l == gone) return 10;
+        for (group, 0..) |g, k| {
+            if (g == l) three[k] += 1;
+        }
+    }
+    if (three[0] != 0 or three[1] + three[2] + three[3] != ENDS) return 11;
+    for (three[1..]) |count| {
+        if (count * 100 < (ENDS / 3) * 85 or count * 100 > (ENDS / 3) * 115) return 12;
+    }
+    stack.tcpUnlisten(group[1].?);
+    group[1] = null;
+    stack.tcpUnlisten(group[2].?);
+    group[2] = null;
+    for (0..64) |i| {
+        const remote: tcp.Endpoint = .{ .addr = 0x0A00_0001, .port = @intCast(40000 + i) };
+        if (stack.tcpListenerFor(port, loopback, remote) != group[3]) return 13;
+    }
+    return 0;
+}
+
 /// TCP from every CPU at once (`tcpConcurrency`): what the threads share.
 const NetStress = struct {
     port: u16 = 0,

@@ -1689,12 +1689,28 @@ fn initialSequence(local: tcp.Endpoint, remote: tcp.Endpoint) u32 {
 /// A keyed hash of a connection's two ends: nobody who does not know the
 /// key can pick ends that hash alike.
 fn endsHash(local: tcp.Endpoint, remote: tcp.Endpoint) u64 {
-    var ends: [12]u8 = undefined;
-    std.mem.writeInt(u32, ends[0..4], local.addr, .little);
-    std.mem.writeInt(u32, ends[4..8], remote.addr, .little);
-    std.mem.writeInt(u16, ends[8..10], local.port, .little);
-    std.mem.writeInt(u16, ends[10..12], remote.port, .little);
-    return std.hash.SipHash64(1, 3).toInt(&ends, &hash_secret);
+    return tcp.endsHash(&hash_secret, local, remote);
+}
+
+/// For tests: the key of `endsHash` set to `key`, and the one it was
+/// returned (to be put back). The connections' table is found by that
+/// hash, so it is changed only while there is no connection: null, and
+/// nothing changed, if there is one.
+pub fn tcpSetHashKey(key: [16]u8) ?[16]u8 {
+    const held = lock.acquire();
+    defer lock.release(held);
+    for (conns[0..conns_top]) |*cn| if (cn.used) return null;
+    const was = hash_secret;
+    hash_secret = key;
+    return was;
+}
+
+/// For tests: the listener on `port` a connection from `remote` to the
+/// address `to` would be given to now (`findListenerFor`).
+pub fn tcpListenerFor(port: u16, to: Ip, remote: tcp.Endpoint) ?*Listener {
+    const held = lock.acquire();
+    defer lock.release(held);
+    return findListenerFor(port, to, remote);
 }
 
 /// The bucket of `conn_buckets` for a connection of these two ends.
@@ -1770,7 +1786,7 @@ fn findListenerFor(port: u16, to: Ip, remote: tcp.Endpoint) ?*Listener {
         if (l.port == port and (l.addr == 0 or l.addr == to)) n += 1;
     }
     if (n == 0) return null;
-    var pick = endsHash(.{ .addr = to, .port = port }, remote) % n;
+    var pick = tcp.pickAmong(endsHash(.{ .addr = to, .port = port }, remote), n);
     at = listenBucket(port).*;
     while (at) |l| : (at = l.hash_next) {
         if (l.port != port or (l.addr != 0 and l.addr != to)) continue;
