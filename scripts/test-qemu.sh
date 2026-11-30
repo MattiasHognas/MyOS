@@ -631,13 +631,14 @@ run_scenario() {
             expect_line '^curl-status 7$'
             expect_line '^curl: only http:// is spoken here'
             expect_line '^curl-status 3$'
-            expect_line "^nc: '10.0.0.300' is not an IPv4 address"
-            # ping: two requests to ourselves, both answered.
+            expect_line '^nc: a\.\.b: Name or service not known$'
+            # ping: two requests to ourselves (by the name /etc/hosts has for us), both answered.
             expect_line '^64 bytes from 127\.0\.0\.1: icmp_seq=1 time=[0-9]+\.[0-9]{3} ms$'
             expect_line '^64 bytes from 127\.0\.0\.1: icmp_seq=2 time=[0-9]+\.[0-9]{3} ms$'
             expect_line '^2 packets transmitted, 2 received, 0% packet loss, time [0-9]+ms$'
             expect_line '^ping-status 0$'
-            expect_line "^ping: 'example.org' is not an IPv4 address"
+            expect_line '^PING localhost \(127\.0\.0\.1\) 56 bytes of data\.$'
+            expect_line '^ping: a\.\.b: Name or service not known$'
             expect_line '^user root root /bin/sh /tmp$' # what init gives every program
             expect_line '^  PID  PPID S CMD$'
             expect_line '^hello editing$'

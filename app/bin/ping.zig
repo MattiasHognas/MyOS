@@ -5,7 +5,7 @@
 //! It needs no privilege: the kernel has a socket for just this
 //! (`socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)`, as Linux), which sends
 //! echo requests and gets their replies and nothing else. The address is
-//! an IPv4 address: names are not looked up yet.
+//! an IPv4 address or a name (`util.resolve`).
 //!
 //! Exits with 0 if any answer came, 1 if none did, 2 after saying what
 //! went wrong (the real one's statuses).
@@ -36,9 +36,16 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 2;
     }
     const name = u.span(args[first]);
-    const addr = text.parseIp4(name) orelse {
-        u.print(2, "ping: '{s}' is not an IPv4 address (names are not looked up yet)\n", .{name});
-        return 2;
+    const addr = switch (u.resolve(name)) {
+        .address => |a| a,
+        .no_such_name => {
+            u.print(2, "ping: {s}: Name or service not known\n", .{name});
+            return 2;
+        },
+        .no_answer => {
+            u.print(2, "ping: {s}: Temporary failure in name resolution\n", .{name});
+            return 2;
+        },
     };
     const sock = u.icmpSocket();
     if (u.isErr(sock)) {
@@ -47,7 +54,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
     defer u.close(sock);
 
-    u.print(1, "PING {s} ({s}) {d} bytes of data.\n", .{ name, name, DATA });
+    u.print(1, "PING {s} ({d}.{d}.{d}.{d}) {d} bytes of data.\n", .{ name, addr[0], addr[1], addr[2], addr[3], DATA });
     var received: u32 = 0;
     const started = u.nowNs();
     var seq: u16 = 1;

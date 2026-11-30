@@ -7,8 +7,7 @@
 //!
 //! It asks with HTTP/1.0, so the answer ends when the server closes: no
 //! chunks to take apart. No TLS (`https://` is refused), no redirects
-//! followed, and the address is an IPv4 address: names are not looked up
-//! yet.
+//! followed. The host is an IPv4 address or a name (`util.resolve`).
 //!
 //! Exits with 0; 1 for a wrong command line, 3 for an address it cannot
 //! read, 6 for a name, 7 if it cannot connect, 22 with `-f` for an error
@@ -55,9 +54,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         }
         return 3;
     };
-    const addr = text.parseIp4(url.host) orelse {
-        u.print(2, "curl: could not resolve host: {s} (names are not looked up yet)\n", .{url.host});
-        return 6;
+    const addr = switch (u.resolve(url.host)) {
+        .address => |a| a,
+        .no_such_name, .no_answer => {
+            u.print(2, "curl: could not resolve host: {s}\n", .{url.host});
+            return 6;
+        },
     };
 
     const sock = u.tcpSocket();
