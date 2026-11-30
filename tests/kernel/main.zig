@@ -3048,6 +3048,7 @@ fn runCases() noreturn {
         break :blk t;
     };
     var ran: usize = 0;
+    var deepest_stack: usize = 0;
     for (&table) |*case| {
         if (expect_fxsave and !case.fxsave) continue;
         ran += 1;
@@ -3067,6 +3068,16 @@ fn runCases() noreturn {
         if (took_ms >= 2000) {
             var line_buf: [48]u8 = undefined;
             serial.puts(std.fmt.bufPrint(&line_buf, "  took {d} ms\n", .{took_ms}) catch "");
+        }
+        // The cases that took a kernel stack deeper than any before them,
+        // once it is deep at all: which one the run's peak is.
+        const stack_now = helpers.stackPeak();
+        if (stack_now > deepest_stack) {
+            deepest_stack = stack_now;
+            if (stack_now >= helpers.STACK_WARN_BYTES / 4 * 3) {
+                var line_buf: [64]u8 = undefined;
+                serial.puts(std.fmt.bufPrint(&line_buf, "  kernel stack: {d} bytes deep now\n", .{stack_now}) catch "");
+            }
         }
     }
 
