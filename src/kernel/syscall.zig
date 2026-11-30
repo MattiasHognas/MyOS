@@ -3624,8 +3624,17 @@ const MESSAGE_MAX = 64 * 1024;
 /// socket) or the peer. Control messages are not taken yet (`EINVAL`):
 /// passing descriptors along is an open task.
 fn sendMsgOn(of: *OpenFile, msg: abi.MsgHdr, flags: u64) u64 {
-    if (msg.control != 0 and msg.control_len != 0) return err(.INVAL);
     if (msg.iov_len > abi.IOV_MAX) return err(.MSGSIZE);
+    if (msg.control != 0 and msg.control_len != 0) {
+        // Descriptors passed along, over a socket of the Unix domain. No
+        // control messages for the network's sockets yet.
+        const u = of.socket.unix orelse return err(.INVAL);
+        const parcel = switch (parcelFromUser(msg.control, msg.control_len)) {
+            .parcel => |p| p,
+            .err => |e| return e,
+        };
+        if (parcel) |pc| return sendWithParcel(of, u, msg, flags, pc);
+    }
     // One piece, as nearly always: `sendto`.
     if (msg.iov_len <= 1) {
         const v: abi.IoVec = if (msg.iov_len == 0) .{ .base = 0, .len = 0 } else readIoVec(msg.iov, 0) orelse return err(.FAULT);
@@ -3694,8 +3703,11 @@ fn recvMsgOn(of: *OpenFile, msg_ptr: u64, msg: abi.MsgHdr, flags: u64) u64 {
     if (msg.iov_len > abi.IOV_MAX) return err(.MSGSIZE);
     const name_len_ptr = msg_ptr + @offsetOf(abi.MsgHdr, "name_len");
     var n: u64 = 0;
-    if (msg.iov_len <= 1) {
-        // One piece, as nearly always: `recvfrom`.
+    var control_len: u64 = 0;
+    var msg_flags: i32 = 0;
+    if (msg.iov_len <= 1 and of.socket.unix == null) {
+        // One piece, as nearly always: `recvfrom`. (Not for a socket of
+        // the Unix domain: descriptors may come with its messages.)
         const v: abi.IoVec = if (msg.iov_len == 0) .{ .base = 0, .len = 0 } else readIoVec(msg.iov, 0) orelse return err(.FAULT);
         n = recvOn(of, v.base, v.len, flags, msg.name, name_len_ptr);
         if (n > abi.MAX_RW_COUNT) return n; // an error
@@ -3716,14 +3728,22 @@ fn recvMsgOn(of: *OpenFile, msg_ptr: u64, msg: abi.MsgHdr, flags: u64) u64 {
         const peek = flags & abi.MSG.PEEK != 0;
         var got: usize = 0;
         if (of.socket.unix) |u| {
-            if (u.kind == .dgram) {
-                var from: kunix.Name = .{};
-                got = kunix.recvFrom(u, into, &from, nonblock, peek) catch |e| return err(ksocket.unixError(e));
-                if (!unixNameToUser(from, msg.name, name_len_ptr)) return err(.FAULT);
-            } else {
-                got = kunix.recv(u, into, nonblock, peek) catch |e| return err(ksocket.unixError(e));
-                if (msg.name != 0 and !toUser(name_len_ptr, @as(u32, 0))) return err(.FAULT);
+            var parcel: ?*kunix.Parcel = null;
+            var from: kunix.Name = .{};
+            got = (if (u.kind == .dgram)
+                kunix.recvFromWith(u, into, &from, nonblock, peek, &parcel)
+            else
+                kunix.recvWith(u, into, nonblock, peek, &parcel)) catch |e| return err(ksocket.unixError(e));
+            // The descriptors that came with it, first: they are this
+            // process's now, whatever else of the call fails.
+            if (parcel) |pc| {
+                const given = deliverParcel(pc, msg.control, msg.control_len, flags & abi.MSG.CMSG_CLOEXEC != 0);
+                control_len = given.len;
+                if (given.truncated) msg_flags |= abi.MSG.CTRUNC;
             }
+            if (u.kind == .dgram) {
+                if (!unixNameToUser(from, msg.name, name_len_ptr)) return err(.FAULT);
+            } else if (msg.name != 0 and !toUser(name_len_ptr, @as(u32, 0))) return err(.FAULT);
         } else if (ksocket.isDatagram(of.socket)) {
             var from: ksocket.Name = .{ .addr = 0, .port = 0 };
             switch (ksocket.recvFrom(of.socket, into[0..@min(into.len, knet.UDP_MAX)], nonblock, peek, &from)) {
@@ -3748,9 +3768,129 @@ fn recvMsgOn(of: *OpenFile, msg_ptr: u64, msg: abi.MsgHdr, flags: u64) u64 {
         }
         n = got;
     }
-    if (!toUser(msg_ptr + @offsetOf(abi.MsgHdr, "control_len"), @as(u64, 0))) return err(.FAULT);
-    if (!toUser(msg_ptr + @offsetOf(abi.MsgHdr, "flags"), @as(i32, 0))) return err(.FAULT);
+    if (!toUser(msg_ptr + @offsetOf(abi.MsgHdr, "control_len"), control_len)) return err(.FAULT);
+    if (!toUser(msg_ptr + @offsetOf(abi.MsgHdr, "flags"), msg_flags)) return err(.FAULT);
     return n;
+}
+
+/// The descriptors a `sendmsg` passes along (`SCM_RIGHTS` in the control
+/// messages at `control`), as a parcel holding a reference to each open
+/// file and the sender's rights on it: the caller's to send or to let
+/// go of (`dropParcel`). Null if the message names none. `EINVAL` for
+/// any other control message, for more than one, or for too many
+/// descriptors; `EBADF` for one that is not open.
+fn parcelFromUser(control: u64, control_len: u64) union(enum) { parcel: ?*kunix.Parcel, err: u64 } {
+    const head = @sizeOf(abi.CmsgHdr);
+    if (control_len < head) return .{ .err = err(.INVAL) };
+    const h = fromUser(abi.CmsgHdr, control) orelse return .{ .err = err(.FAULT) };
+    if (h.len < head or h.len > control_len or h.len > head + 4 * kunix.MAX_PASSED) return .{ .err = err(.INVAL) };
+    if (h.level != abi.SOL.SOCKET or h.type != abi.SCM.RIGHTS) return .{ .err = err(.INVAL) };
+    // One control message: a second one is not passed over in silence.
+    const next = std.mem.alignForward(u64, h.len, 8);
+    if (next <= control_len and control_len - next >= head) return .{ .err = err(.INVAL) };
+    const bytes = h.len - head;
+    if (bytes % 4 != 0 or bytes / 4 > kunix.MAX_PASSED) return .{ .err = err(.INVAL) };
+    const count: usize = @intCast(bytes / 4);
+    if (count == 0) return .{ .parcel = null };
+    var items: [kunix.MAX_PASSED]kunix.Passed = undefined;
+    var have: usize = 0;
+    var failed: ?u64 = null;
+    while (have < count) : (have += 1) {
+        const fd = fromUser(i32, control + head + 4 * have) orelse {
+            failed = err(.FAULT);
+            break;
+        };
+        const file = (if (fd < 0) null else getFile(@intCast(fd))) orelse {
+            failed = err(.BADF);
+            break;
+        };
+        items[have] = .{ .file = file, .rights = @bitCast(rightsOf(@intCast(fd))) };
+    }
+    if (failed == null) {
+        if (kunix.newParcel(items[0..count])) |p| return .{ .parcel = p } else |_| failed = err(.NOMEM);
+    }
+    for (items[0..have]) |one| putFile(one.file);
+    return .{ .err = failed.? };
+}
+
+/// Let go of a parcel that was not sent: its files, and itself.
+fn dropParcel(pc: *kunix.Parcel) void {
+    for (pc.items[0..pc.count]) |one| putFile(one.file);
+    kunix.freeParcel(pc);
+}
+
+/// `sendmsg` on the Unix-domain socket `u` with descriptors passed along
+/// (`pc`, which is the receiver's socket's when this succeeds and let go
+/// of when it fails). The message's pieces are gathered first: at most
+/// `MESSAGE_MAX` bytes go with descriptors (`EMSGSIZE`), and a stream
+/// needs at least one byte to carry them (`EINVAL`), as on Linux.
+fn sendWithParcel(of: *OpenFile, u: *kunix.Unix, msg: abi.MsgHdr, flags: u64, pc: *kunix.Parcel) u64 {
+    var owned = true;
+    defer if (owned) dropParcel(pc);
+    const pieces: usize = @intCast(msg.iov_len);
+    var total: u64 = 0;
+    for (0..pieces) |i| {
+        const v = readIoVec(msg.iov, i) orelse return err(.FAULT);
+        total = std.math.add(u64, total, v.len) catch return err(.MSGSIZE);
+        if (total > MESSAGE_MAX) return err(.MSGSIZE);
+    }
+    const data = heap.allocator.alloc(u8, @intCast(@max(total, 1))) catch return err(.NOMEM);
+    defer heap.allocator.free(data);
+    var at: usize = 0;
+    for (0..pieces) |i| {
+        const v = readIoVec(msg.iov, i) orelse return err(.FAULT);
+        if (v.len > total - at) return err(.FAULT); // (changed since they were added up)
+        uaccess.copyFromUser(data[at..][0..@intCast(v.len)], v.base) catch return err(.FAULT);
+        at += @intCast(v.len);
+    }
+    const whole = data[0..at];
+    const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
+    if (u.kind == .dgram) {
+        if (whole.len > kunix.DGRAM_MAX) return err(.MSGSIZE);
+        const target: ?kunix.Target = if (msg.name == 0) null else switch (unixTarget(msg.name, msg.name_len)) {
+            .target => |t| t,
+            .err => |e| return e,
+        };
+        const n = kunix.sendToWith(u, target, whole, nonblock, pc) catch |e| return err(ksocket.unixError(e));
+        owned = false;
+        return n;
+    }
+    const n = kunix.sendWith(u, whole, nonblock, pc) catch |e| {
+        if (e == error.Broken and flags & abi.MSG.NOSIGNAL == 0) {
+            const me = thread.current();
+            _ = proc.withThread(me.process.?, me.id, signal.sendThreadLocked, 13);
+        }
+        return err(ksocket.unixError(e));
+    };
+    owned = false;
+    return n;
+}
+
+/// Give the calling process the files of `pc`, which came with the
+/// message it is receiving: a descriptor for each (closed on `execve`
+/// with `cloexec`), with the rights the sender had on its own, written
+/// as one `SCM_RIGHTS` control message into the `room` bytes at
+/// `control`. Those there is no room for (in the buffer, or in the
+/// descriptor table) are let go of, and the message is marked cut
+/// (`MSG_CTRUNC`). Returns the control bytes written. Frees `pc`.
+fn deliverParcel(pc: *kunix.Parcel, control: u64, room: u64, cloexec: bool) struct { len: u64, truncated: bool } {
+    defer kunix.freeParcel(pc);
+    const head = @sizeOf(abi.CmsgHdr);
+    const p = thread.current().process.?;
+    const fit: usize = if (control == 0 or room < head + 4) 0 else @intCast(@min(pc.count, (room - head) / 4));
+    var installed: usize = 0;
+    while (installed < fit) : (installed += 1) {
+        const one = pc.items[installed];
+        const fd = installFileWith(p, one.file, 0, .{ .cloexec = cloexec, .rights = @bitCast(one.rights) }) orelse break;
+        // (Stored one by one: what cannot be stored is still the
+        // process's, as on Linux.)
+        _ = toUser(control + head + 4 * installed, @as(i32, @intCast(fd)));
+    }
+    for (pc.items[installed..pc.count]) |one| putFile(one.file);
+    if (installed == 0) return .{ .len = 0, .truncated = true };
+    const len = head + 4 * installed;
+    _ = toUser(control, abi.CmsgHdr{ .len = len, .level = abi.SOL.SOCKET, .type = abi.SCM.RIGHTS });
+    return .{ .len = @min(room, std.mem.alignForward(u64, len, 8)), .truncated = installed < pc.count };
 }
 
 /// `sendmsg(fd, msg, flags)`. See `sendMsgOn`.

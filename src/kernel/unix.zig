@@ -30,6 +30,7 @@
 const std = @import("std");
 
 const heap = @import("heap.zig");
+const open_file = @import("open_file.zig");
 const readiness = @import("readiness.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
 const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
@@ -73,6 +74,52 @@ pub const Cred = struct { pid: u32 = 0, uid: u32 = 0, gid: u32 = 0 };
 
 const State = enum { fresh, listening, connected, closed };
 
+/// The most descriptors one message carries (Linux: 253).
+pub const MAX_PASSED = 32;
+
+/// What is passed along with a message (`SCM_RIGHTS`): open files, each
+/// with what may be done through it (the sender's rights on its
+/// descriptor: passing one on never widens them). A reference to each
+/// file is the parcel's until a receiver takes it or it is let go of.
+pub const Passed = struct { file: *open_file.OpenFile, rights: u16 };
+
+/// The files of one message, waiting in the receiver's socket. Made by
+/// the sender's call (`newParcel`); the receiver's call takes it out and
+/// frees it (`freeParcel`).
+pub const Parcel = struct {
+    items: [MAX_PASSED]Passed = undefined,
+    count: usize = 0,
+    /// Where its message begins: for a stream, the count of bytes ever
+    /// put in the receiver's buffer before it. (A datagram's is found by
+    /// a mark on the datagram, in the order they came.)
+    at: u64 = 0,
+    next: ?*Parcel = null,
+};
+
+pub fn newParcel(items: []const Passed) error{OutOfMemory}!*Parcel {
+    const p = try heap.allocator.create(Parcel);
+    p.* = .{ .count = items.len };
+    @memcpy(p.items[0..items.len], items);
+    return p;
+}
+
+/// Free a parcel whose files have been taken out (or are still the
+/// sender's: a send that failed).
+pub fn freeParcel(p: *Parcel) void {
+    heap.allocator.destroy(p);
+}
+
+/// Let go of the files of `first` and those after it, and free them.
+/// Not with the lock held: letting go of a file may close a socket.
+fn dropParcels(first: ?*Parcel) void {
+    var it = first;
+    while (it) |p| {
+        it = p.next;
+        for (p.items[0..p.count]) |one| open_file.unref(one.file);
+        freeParcel(p);
+    }
+}
+
 pub const Unix = struct {
     kind: Kind,
     /// Under the lock: its descriptor's, and its peer's while connected.
@@ -113,6 +160,13 @@ pub const Unix = struct {
     /// The next socket in the table of bound ones.
     next: ?*Unix = null,
     bound: bool = false,
+    /// Files that came with messages not read yet, in the order of their
+    /// messages; and (stream) how many bytes were ever put in `buf` and
+    /// how many taken out, by which a parcel's message is found.
+    parcels: ?*Parcel = null,
+    parcels_last: ?*Parcel = null,
+    written: u64 = 0,
+    taken: u64 = 0,
 
     fn put(u: *Unix, at: usize, bytes: []const u8) void {
         const start = at % u.buf.len;
@@ -171,7 +225,15 @@ const Gone = struct {
 
     fn finish(g: *Gone) void {
         // (The memory goes when nobody waits on its readiness any more.)
-        for (g.list[0..g.n]) |u| u.source.retire(free);
+        for (g.list[0..g.n]) |u| {
+            // Nobody can read from it any more: what was passed to it and
+            // not received is let go of.
+            const left = u.parcels;
+            u.parcels = null;
+            u.parcels_last = null;
+            dropParcels(left);
+            u.source.retire(free);
+        }
     }
 };
 
@@ -240,10 +302,17 @@ fn dropPeerLocked(u: *Unix, gone: *Gone) void {
 /// The last descriptor on it is closed.
 pub fn destroy(u: *Unix) void {
     var gone: Gone = .{};
+    var unreceived: ?*Parcel = null;
+    defer dropParcels(unreceived); // after `gone.finish`, with no lock held
     {
         const held = lock.acquire();
         defer lock.release(held);
         u.state = .closed;
+        // Nobody will read from it: what was passed to it is let go of
+        // now, though its memory may stay while its peer holds it.
+        unreceived = u.parcels;
+        u.parcels = null;
+        u.parcels_last = null;
         if (u.bound) unbindLocked(u);
         u.bound = false;
         // Whoever writes to it, or waits for it, finds it gone.
@@ -432,9 +501,18 @@ pub fn accept(l: *Unix, nonblock: bool) Error!*Unix {
 /// Write `data` to a stream socket's peer: all of it, waiting for room,
 /// or with `nonblock` what fits now. How much.
 pub fn send(u: *Unix, data: []const u8, nonblock: bool) Error!usize {
+    return sendWith(u, data, nonblock, null);
+}
+
+/// `send`, with files passed along (`parcel`): they travel with the first
+/// byte, and are the receiver's socket's once that byte is in (then the
+/// call does not fail any more; before, they stay the caller's). At
+/// least one byte must be sent with them (`Invalid`), as on Linux.
+pub fn sendWith(u: *Unix, data: []const u8, nonblock: bool, parcel: ?*Parcel) Error!usize {
     const held = lock.acquire();
     defer lock.release(held);
     if (u.kind != .stream) return error.Invalid;
+    if (parcel != null and data.len == 0) return error.Invalid;
     var done: usize = 0;
     while (done < data.len) {
         if (u.state != .connected) return if (done != 0) done else error.NotConnected;
@@ -448,8 +526,17 @@ pub fn send(u: *Unix, data: []const u8, nonblock: bool) Error!usize {
             continue;
         }
         const n = @min(room, data.len - done);
+        if (done == 0) {
+            if (parcel) |pc| {
+                pc.at = p.written;
+                pc.next = null;
+                if (p.parcels_last) |last| last.next = pc else p.parcels = pc;
+                p.parcels_last = pc;
+            }
+        }
         p.put(p.head + p.len, data[done..][0..n]);
         p.len += n;
+        p.written += n;
         done += n;
         _ = p.readers.wakeAll();
         moved(p);
@@ -462,15 +549,46 @@ pub fn send(u: *Unix, data: []const u8, nonblock: bool) Error!usize {
 /// reading). Waits for something unless `nonblock`. With `peek` it is
 /// left there.
 pub fn recv(u: *Unix, buf: []u8, nonblock: bool, peek: bool) Error!usize {
+    // Files that came with what is read here are not received: let go of.
+    var parcel: ?*Parcel = null;
+    defer dropParcels(parcel);
+    return recvWith(u, buf, nonblock, peek, &parcel);
+}
+
+/// `recv`, and the files that were passed along with what it reads
+/// (`parcel`: the caller's from here on, to take the files out of and
+/// free). A read ends where the next message with files begins, so the
+/// files of two messages are never mixed up; one that only looks
+/// (`peek`) gets none.
+pub fn recvWith(u: *Unix, buf: []u8, nonblock: bool, peek: bool, parcel: *?*Parcel) Error!usize {
     const held = lock.acquire();
     defer lock.release(held);
+    parcel.* = null;
     if (u.kind != .stream) return error.Invalid;
     while (true) {
         if (u.state != .connected and u.state != .closed) return error.NotConnected;
         if (u.len != 0 and buf.len != 0) {
-            const n = @min(buf.len, u.len);
+            var n = @min(buf.len, u.len);
+            // Up to where the next message with files begins; or, if one
+            // begins right here, up to the one after it.
+            var mine: ?*Parcel = null;
+            var boundary = u.parcels;
+            if (boundary) |first| {
+                if (first.at == u.taken) {
+                    mine = first;
+                    boundary = first.next;
+                }
+            }
+            if (boundary) |b| n = @intCast(@min(n, b.at - u.taken));
             u.get(u.head, buf[0..n]);
             if (!peek) {
+                if (mine) |m| {
+                    u.parcels = m.next;
+                    if (u.parcels == null) u.parcels_last = null;
+                    m.next = null;
+                    parcel.* = m;
+                }
+                u.taken += n;
                 u.head = (u.head + n) % u.buf.len;
                 u.len -= n;
                 _ = u.writers.wakeAll(); // room for the peer's writes
@@ -496,12 +614,22 @@ pub fn readableBytes(u: *Unix) usize {
     if (u.kind == .stream) return u.len;
     var record: [RECORD]u8 = undefined;
     u.get(u.head, &record);
-    return std.mem.readInt(u16, record[0..2], .little);
+    return std.mem.readInt(u16, record[0..2], .little) & ~WITH_PARCEL;
 }
 
 /// Send `data` as one datagram from `u`: to `target`, or to its peer.
 /// Waits for room in the receiver's queue unless `nonblock`.
 pub fn sendTo(u: *Unix, target: ?Target, data: []const u8, nonblock: bool) Error!usize {
+    return sendToWith(u, target, data, nonblock, null);
+}
+
+/// A datagram's length in its record, and the mark that files came with
+/// it (a datagram is 16 KiB at the most: the top bit is free).
+const WITH_PARCEL: u16 = 0x8000;
+
+/// `sendTo`, with files passed along (`parcel`): the receiver's socket's
+/// once the datagram is queued; the caller's if the call fails.
+pub fn sendToWith(u: *Unix, target: ?Target, data: []const u8, nonblock: bool, parcel: ?*Parcel) Error!usize {
     if (data.len > DGRAM_MAX) return error.TooLong;
     const held = lock.acquire();
     defer lock.release(held);
@@ -524,8 +652,13 @@ pub fn sendTo(u: *Unix, target: ?Target, data: []const u8, nonblock: bool) Error
             continue;
         }
         var record: [RECORD]u8 = undefined;
-        std.mem.writeInt(u16, record[0..2], @intCast(data.len), .little);
+        std.mem.writeInt(u16, record[0..2], @as(u16, @intCast(data.len)) | (if (parcel != null) WITH_PARCEL else 0), .little);
         record[2] = u.name.len;
+        if (parcel) |pc| {
+            pc.next = null;
+            if (to.parcels_last) |last| last.next = pc else to.parcels = pc;
+            to.parcels_last = pc;
+        }
         var at = to.head + to.len;
         to.put(at, &record);
         at += RECORD;
@@ -542,14 +675,32 @@ pub fn sendTo(u: *Unix, target: ?Target, data: []const u8, nonblock: bool) Error
 /// The next datagram that came for `u`: as much of it as `buf` holds
 /// (the rest is lost), and who sent it. With `peek` it stays.
 pub fn recvFrom(u: *Unix, buf: []u8, from: ?*Name, nonblock: bool, peek: bool) Error!usize {
+    var parcel: ?*Parcel = null;
+    defer dropParcels(parcel); // not received: let go of
+    return recvFromWith(u, buf, from, nonblock, peek, &parcel);
+}
+
+/// `recvFrom`, and the files that were passed along with the datagram
+/// (`parcel`: the caller's from here on). None when only looking.
+pub fn recvFromWith(u: *Unix, buf: []u8, from: ?*Name, nonblock: bool, peek: bool, parcel: *?*Parcel) Error!usize {
     const held = lock.acquire();
     defer lock.release(held);
+    parcel.* = null;
     if (u.kind != .dgram) return error.Invalid;
     while (true) {
         if (u.len != 0) {
             var record: [RECORD]u8 = undefined;
             u.get(u.head, &record);
-            const size: usize = std.mem.readInt(u16, record[0..2], .little);
+            const marked = std.mem.readInt(u16, record[0..2], .little);
+            const size: usize = marked & ~WITH_PARCEL;
+            if (!peek and marked & WITH_PARCEL != 0) {
+                if (u.parcels) |m| {
+                    u.parcels = m.next;
+                    if (u.parcels == null) u.parcels_last = null;
+                    m.next = null;
+                    parcel.* = m;
+                }
+            }
             const name_len: usize = record[2];
             if (from) |f| {
                 f.len = @intCast(name_len);
