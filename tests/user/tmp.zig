@@ -151,7 +151,16 @@ pub fn main() noreturn {
     // It can be mapped (`/test/robust` maps one shared between processes).
     const mapped = lib.syscall6(Sys.mmap, 0, 4096, abi.PROT.READ, abi.MAP.PRIVATE, ro, 0);
     expect(!lib.isError(mapped) and @as(*const u8, @ptrFromInt(mapped)).* == contents("note")[0], 31);
+    // `msync` checks its range and flags; a file in memory has nothing to write.
+    const MS = abi.MSYNC;
+    expect(lib.syscall(Sys.msync, mapped, 4096, MS.SYNC) == 0 and lib.syscall(Sys.msync, mapped, 100, MS.ASYNC | MS.INVALIDATE) == 0, 186);
+    expect(lib.syscall(Sys.msync, mapped + 1, 4096, MS.SYNC) == lib.err(.INVAL) and lib.syscall(Sys.msync, mapped, 4096, MS.SYNC | MS.ASYNC) == lib.err(.INVAL) and
+        lib.syscall(Sys.msync, mapped, 4096, 8) == lib.err(.INVAL), 187);
     _ = lib.syscall(Sys.munmap, mapped, 4096, 0);
+    expect(lib.syscall(Sys.msync, mapped, 4096, MS.SYNC) == lib.err(.NOMEM), 188);
+    // `fsync` of a file kept in memory, `sync`, `syncfs`: 0; a bad descriptor `EBADF`.
+    expect(lib.syscall(Sys.fsync, ro, 0, 0) == 0 and lib.syscall(Sys.fdatasync, ro, 0, 0) == 0 and lib.syscall(Sys.fsync, 999, 0, 0) == lib.err(.BADF), 189);
+    expect(lib.syscall(Sys.sync, 0, 0, 0) == 0 and lib.syscall(Sys.syncfs, ro, 0, 0) == 0 and lib.syscall(Sys.syncfs, 999, 0, 0) == lib.err(.BADF), 190);
     expect(lib.syscall6(Sys.mmap, 0, 4096, abi.PROT.READ | abi.PROT.WRITE, abi.MAP.SHARED, ro, 0) == lib.err(.ACCES), 117); // writable shared: needs writing
     _ = lib.close(ro);
 

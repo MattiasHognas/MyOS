@@ -1,0 +1,300 @@
+//! The kernel's page cache: the core (`pagecache_core.zig`) with the
+//! kernel's lock, memory and clock, the write-back thread, and the block
+//! devices as its first objects.
+//!
+//! **The lock** is one spinlock (rank `cached_pages`) for the whole cache,
+//! never held across I/O: a page being read or written back is busy, and
+//! a thread that needs it sleeps on `busy` until it is not. Pages come
+//! from `pmm` and entries from the heap, both taken under the lock (their
+//! own locks rank after it).
+//!
+//! **The write-back thread** sleeps while nothing is dirty (no timer, so
+//! an idle system takes no wake-ups for it); once a page is dirty it wakes
+//! every `period_ticks` (Linux's 5 s) and writes back what has been dirty
+//! longer than `expire_ticks` (30 s) and whatever is above the background
+//! threshold; a writer that passes the background threshold wakes it at
+//! once. After a pass, if the machine is short of memory, it drops clean
+//! pages (`trim`).
+//!
+//! **Memory** is bounded: at most a quarter of the machine's pages, and
+//! below Linux's low watermark of free memory (`min_free_kbytes` and a
+//! quarter more) clean pages are dropped before new ones are taken. The
+//! page allocator has no way to ask for memory back (it runs with
+//! interrupts off, under its own locks), so the cache gives it back
+//! itself, at those two moments; what it holds is in `/proc/meminfo`
+//! (`Buffers` for block devices, `Dirty`, `Writeback`) and counted as
+//! available. Tests that count the kernel's memory empty it with
+//! `dropAll`.
+//!
+//! **Objects.** A block device's object is made on its first use
+//! (`openDevice`) in a table of their own and kept for as long as the
+//! device is (registered devices are never removed); a device that does
+//! go (a test's) is `closeDevice`d, which throws its pages away.
+
+const std = @import("std");
+const core = @import("pagecache_core.zig");
+const blk = @import("block/device.zig");
+const registry = @import("block/registry.zig");
+const pmm = @import("pmm.zig");
+const heap = @import("heap.zig");
+const thread = @import("thread.zig");
+const timer = @import("timer.zig");
+const SpinLock = @import("sync/spinlock.zig").SpinLock;
+const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
+
+pub const Object = core.Object;
+pub const Limits = core.Limits;
+pub const Counts = core.Counts;
+pub const State = core.State;
+pub const Error = core.Error;
+pub const PAGE_SIZE = core.PAGE_SIZE;
+const DeviceBacking = core.DeviceBacking(blk.Device);
+
+const log = std.log.scoped(.pagecache);
+
+/// The core's environment in the kernel.
+const Env = struct {
+    spin: SpinLock = .{ .rank = .cached_pages },
+    /// Threads waiting for a page to be no longer busy.
+    busy: WaitQueue = .{},
+    /// The write-back thread, between passes.
+    worker: WaitQueue = .{},
+    /// A writer passed the background threshold: a pass now.
+    kicked: bool = false,
+
+    pub const Held = SpinLock.Held;
+
+    pub fn lock(e: *Env) Held {
+        return e.spin.acquire();
+    }
+    pub fn unlock(e: *Env, held: Held) void {
+        e.spin.release(held);
+    }
+    pub fn wait(e: *Env) void {
+        e.busy.wait(&e.spin);
+    }
+    pub fn wake(e: *Env) void {
+        _ = e.busy.wakeAll();
+    }
+    pub fn kick(e: *Env) void {
+        e.kicked = true;
+        _ = e.worker.wakeAll();
+    }
+    pub fn noteDirty(e: *Env) void {
+        _ = e.worker.wakeAll();
+    }
+    pub fn allocPage(_: *Env) ?u64 {
+        return pmm.alloc();
+    }
+    pub fn freePage(_: *Env, page: u64) void {
+        pmm.free(page);
+    }
+    pub fn bytes(_: *Env, page: u64) *core.Page {
+        return @ptrCast(pmm.physToVirt(page));
+    }
+    pub fn allocEntry(_: *Env) ?*core.Entry {
+        return heap.allocator.create(core.Entry) catch null;
+    }
+    pub fn freeEntry(_: *Env, e: *core.Entry) void {
+        heap.allocator.destroy(e);
+    }
+    pub fn freeMemory(_: *Env) usize {
+        return @atomicLoad(usize, &pmm.free_pages, .monotonic);
+    }
+    pub fn now(_: *Env) u64 {
+        return timer.now();
+    }
+};
+
+const Cache = core.Cache(Env);
+
+/// The index: 4096 chains, 32 KiB, for a cache of up to a quarter of
+/// memory (Linux sizes its page index per file; one table is enough here).
+var buckets: [4096]?*core.Entry = undefined;
+var cache: Cache = undefined;
+var ready = false;
+
+/// Passes the write-back thread has made, for tests.
+pub var passes: std.atomic.Value(u64) = .init(0);
+
+/// A block device's object.
+const Slot = struct {
+    used: bool = false,
+    dev: DeviceBacking = undefined,
+    volume: core.Volume = .{},
+    obj: Object = undefined,
+};
+
+/// The registry's devices, and a few more for tests' own.
+var slots: [registry.CAPACITY + 8]Slot = @splat(.{});
+
+/// Linux's low watermark for `pages` pages of memory: `min_free_kbytes`
+/// (the square root of 16 times the memory in KiB, at least 128 KiB) and
+/// a quarter more, in pages.
+fn lowWatermark(pages: usize) usize {
+    const kib = pages * (pmm.PAGE_SIZE / 1024);
+    const min_kib = @max(128, std.math.sqrt(kib * 16));
+    return (min_kib + min_kib / 4) / (pmm.PAGE_SIZE / 1024);
+}
+
+/// The limits as they are at boot.
+pub fn defaultLimits() Limits {
+    const total = pmm.totalPages();
+    return .{ .max_pages = total / 4, .low_free = lowWatermark(total) };
+}
+
+/// Set up the cache and start its write-back thread. Once, at boot,
+/// once threads can be made.
+pub fn init() void {
+    cache = Cache.init(.{}, &buckets, defaultLimits());
+    ready = true;
+    _ = thread.spawn(worker, null) catch log.warn("no write-back thread: pages are written back only by sync and by writers", .{});
+}
+
+/// The longest the thread sleeps between passes while anything is dirty,
+/// whatever `period_ticks` says (30 s): the timer cannot be armed
+/// arbitrarily far ahead, and a pass that finds nothing due is cheap.
+const MAX_PERIOD = 30 * timer.HZ;
+
+fn worker() void {
+    while (true) {
+        {
+            const held = cache.env.lock();
+            defer cache.env.unlock(held);
+            while (!cache.env.kicked and cache.dirtyNow() == 0) cache.env.worker.wait(&cache.env.spin);
+            if (!cache.env.kicked) _ = cache.env.worker.waitTimeout(&cache.env.spin, std.math.clamp(cache.limits.period_ticks, 1, MAX_PERIOD));
+            cache.env.kicked = false;
+        }
+        _ = cache.writebackPass();
+        _ = cache.trim();
+        _ = passes.fetchAdd(1, .monotonic);
+    }
+}
+
+/// The object of the block device `dev`, made on its first use. Null if
+/// its blocks are larger than a page or every slot is taken.
+pub fn openDevice(dev: *const blk.Device) ?*Object {
+    if (!ready or !DeviceBacking.fits(dev)) return null;
+    const held = cache.env.lock();
+    defer cache.env.unlock(held);
+    var free: ?*Slot = null;
+    for (&slots) |*s| {
+        if (s.used and s.dev.dev == dev) return &s.obj;
+        if (!s.used and free == null) free = s;
+    }
+    const s = free orelse return null;
+    s.* = .{ .used = true, .dev = .{ .dev = dev } };
+    s.obj = .{ .backing = s.dev.backing(), .volume = &s.volume };
+    return &s.obj;
+}
+
+/// Throw away the pages of a device's object, dirty ones too, and forget
+/// it: for a device that is going away.
+pub fn closeDevice(o: *Object) void {
+    cache.discard(o);
+    const held = cache.env.lock();
+    defer cache.env.unlock(held);
+    const s: *Slot = @fieldParentPtr("obj", o);
+    s.used = false;
+}
+
+/// The counts of writes and flushes that failed on `o`'s device.
+pub fn volumeOf(o: *const Object) core.Volume {
+    const held = cache.env.lock();
+    defer cache.env.unlock(held);
+    return o.volume.*;
+}
+
+/// Read `buf.len` bytes of `o` from `offset` through the cache.
+pub fn read(o: *Object, offset: u64, buf: []u8) Error!usize {
+    return cache.read(o, offset, buf);
+}
+
+/// Write `data` to `o` at `offset` through the cache: dirty pages, written
+/// back later (or now, by a writer held at the hard threshold).
+pub fn write(o: *Object, offset: u64, data: []const u8) Error!usize {
+    return cache.write(o, offset, data);
+}
+
+/// `fsync` for `o`: on the medium when it returns without an error.
+pub fn sync(o: *Object) Error!void {
+    return cache.sync(o);
+}
+
+/// Make `o` `size` bytes in the cache (`pagecache_core.Cache.truncate`).
+pub fn truncate(o: *Object, size: u64) void {
+    cache.truncate(o, size);
+}
+
+/// `sync(2)`: every object written back and flushed. False if any of
+/// them has an error.
+pub fn syncAll() bool {
+    if (!ready) return true;
+    var ok = true;
+    for (&slots) |*s| {
+        const o = blk: {
+            const held = cache.env.lock();
+            defer cache.env.unlock(held);
+            if (!s.used) continue;
+            break :blk &s.obj;
+        };
+        cache.sync(o) catch {
+            ok = false;
+        };
+    }
+    return ok;
+}
+
+/// Write back everything that can be, and drop every clean page: what a
+/// test does when it is done with the cache, so the kernel's memory is as
+/// it was. Pages that cannot be dropped (failed, or a device's that is
+/// still in use) stay; returns how many pages the cache still holds.
+pub fn dropAll() usize {
+    _ = syncAll();
+    _ = cache.dropClean();
+    return stats().pages;
+}
+
+/// Drop the clean pages nobody is using; returns how many.
+pub fn dropClean() usize {
+    return cache.dropClean();
+}
+
+pub fn stats() Counts {
+    if (!ready) return .{};
+    return cache.stats();
+}
+
+/// The state of `o`'s page `index` in the cache, or null if it is not there.
+pub fn stateOf(o: *const Object, index: u64) ?State {
+    return cache.stateOf(o, index);
+}
+
+/// The limits now; tests change them with `setLimits` and put them back.
+pub fn limits() Limits {
+    const held = cache.env.lock();
+    defer cache.env.unlock(held);
+    return cache.limits;
+}
+
+/// New limits; the write-back thread is woken to go by them.
+pub fn setLimits(l: Limits) void {
+    const held = cache.env.lock();
+    defer cache.env.unlock(held);
+    cache.limits = l;
+    _ = cache.env.worker.wakeAll();
+}
+
+/// The thresholds now, in pages.
+pub fn thresholds() struct { background: usize, hard: usize } {
+    const held = cache.env.lock();
+    defer cache.env.unlock(held);
+    return .{ .background = cache.backgroundLimit(), .hard = cache.hardLimit() };
+}
+
+/// What `/proc/meminfo` says of the cache, in pages: all of it is block
+/// devices' for now (Linux's `Buffers`); files' pages will be `Cached`.
+pub fn meminfo() struct { buffers: usize, cached: usize, dirty: usize, writeback: usize, reclaimable: usize } {
+    const c = stats();
+    return .{ .buffers = c.pages, .cached = 0, .dirty = c.dirty + c.failed, .writeback = c.writeback, .reclaimable = c.clean };
+}

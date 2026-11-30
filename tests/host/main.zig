@@ -39,4 +39,6 @@ test {
     std.testing.refAllDecls(@import("fat32_test.zig"));
     std.testing.refAllDecls(@import("myfs_test.zig"));
     std.testing.refAllDecls(@import("myfs_damage_test.zig"));
+    std.testing.refAllDecls(@import("pagecache_test.zig"));
+    std.testing.refAllDecls(@import("crash_replay_test.zig"));
 }

@@ -185,9 +185,16 @@ pub const Sys = struct {
     pub const readv = 19;
     /// `pwrite64(fd, buf, count, offset)`: `write` at an offset.
     pub const pwrite64 = 18;
-    /// `fsync(fd)` and `fdatasync(fd)`: nothing is ever unwritten.
+    /// `fsync(fd)` and `fdatasync(fd)`: what was written to the file is
+    /// on the medium when they return 0 (`docs/persistence.md`).
     pub const fsync = 74;
     pub const fdatasync = 75;
+    /// `sync()`: everything cached written back and flushed; `syncfs(fd)`:
+    /// the same for the filesystem `fd` is on.
+    pub const sync = 162;
+    pub const syncfs = 306;
+    /// `msync(addr, length, flags)`: a shared file mapping's changes to the file.
+    pub const msync = 26;
     /// `truncate(path, length)` and `ftruncate(fd, length)`.
     pub const truncate = 76;
     pub const ftruncate = 77;
@@ -660,6 +667,13 @@ pub const UMOUNT = struct {
     pub const DETACH = 2;
     pub const EXPIRE = 4;
     pub const NOFOLLOW = 8;
+};
+
+/// `msync` flags.
+pub const MSYNC = struct {
+    pub const ASYNC = 1;
+    pub const INVALIDATE = 2;
+    pub const SYNC = 4;
 };
 
 /// `mmap` flags.

@@ -21,6 +21,10 @@ pub const Rank = enum(u8) {
     /// A memory object's (`memfd.zig`): taken in a page fault, under the
     /// address-space lock.
     memory_object,
+    /// The page cache (`pagecache.zig`): its index, its pages' states and
+    /// the threads waiting for a busy page; never held across I/O. Pages
+    /// and entries are allocated under it.
+    cached_pages,
     /// The FIFO table (`fifo.zig`): taken before a pipe's lock.
     fifo_table,
     /// Which epoll watches are on which open file (`epoll.zig`): taken by

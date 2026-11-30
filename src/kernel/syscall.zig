@@ -49,6 +49,7 @@ const uaccess = @import("uaccess.zig");
 const user_memory = @import("user_memory.zig");
 const user_range = @import("user_range.zig");
 const vfs = @import("vfs.zig");
+const pagecache = @import("pagecache.zig");
 const kview = @import("view.zig");
 const fatfs = @import("fs/fatfs.zig");
 
@@ -549,6 +550,43 @@ fn sysFtruncate(fd: u64, length: u64) u64 {
     if (of.kind != .file or !of.writable or length > std.math.maxInt(i64)) return err(.INVAL);
     vfs.truncate(&of.node, length) catch |e| return vfsError(e);
     if (of.path.len != 0) kinotify.notify(of.path, kinotify.IN.MODIFY, 0, false);
+    return 0;
+}
+
+/// `fsync` and `fdatasync`: what was written to the file is on the medium
+/// once they return 0; `EIO` if a write-back or flush of it failed, then
+/// and every time after until it is rewritten or truncated
+/// (`docs/persistence.md`). A file kept in memory only (the image, `/tmp`)
+/// has nothing to put anywhere, nor has a directory of theirs.
+fn sysFsync(fd: u64, data_only: bool) u64 {
+    const of = getFile(fd) orelse return err(.BADF);
+    defer putFile(of);
+    if (of.kind != .file) return 0;
+    vfs.sync(&of.node, data_only) catch |e| return vfsError(e);
+    return 0;
+}
+
+/// `sync` and `syncfs`: every cached object written back and flushed.
+/// Errors are not told (Linux's `sync` returns nothing; `syncfs` of the
+/// filesystems there are, all in memory, has none to tell): they stay with
+/// their objects, for the next `fsync` of each.
+fn sysSync() u64 {
+    _ = pagecache.syncAll();
+    return 0;
+}
+
+/// `msync`: the range must be mapped (`ENOMEM`), start on a page and
+/// have sensible flags (`EINVAL`). The files that can be mapped shared
+/// today are in memory, their mappings their pages themselves: nothing
+/// to write. A cached file's mapping will write back the pages its page
+/// tables say are dirty (`docs/todo.md`, 11.4).
+fn sysMsync(addr: u64, length: u64, flags: u64) u64 {
+    const p = thread.current().process orelse return err(.NOSYS);
+    if (addr % 4096 != 0 or flags & ~@as(u64, abi.MSYNC.ASYNC | abi.MSYNC.SYNC | abi.MSYNC.INVALIDATE) != 0) return err(.INVAL);
+    if (flags & abi.MSYNC.ASYNC != 0 and flags & abi.MSYNC.SYNC != 0) return err(.INVAL);
+    if (length == 0) return 0;
+    if (addr +% length < addr) return err(.NOMEM);
+    if (!user_memory.isCovered(p, addr, length)) return err(.NOMEM);
     return 0;
 }
 
@@ -5447,8 +5485,11 @@ fn dispatchCall(f: *arch.Frame) void {
         Sys.pwritev2 => if (f.r9 != 0) err(.OPNOTSUPP) else if (f.r10 == std.math.maxInt(u64)) sysWritev(f.rdi, f.rsi, f.rdx) else sysPreadv(f.rdi, f.rsi, f.rdx, f.r10, true),
         Sys.statx => sysStatx(f.rdi, f.rsi, f.rdx, f.r10, f.r8),
         Sys.truncate => sysTruncate(f.rdi, f.rsi),
-        // Nothing is ever waiting to be written.
-        Sys.fsync, Sys.fdatasync => if (isOpen(f.rdi)) 0 else err(.BADF),
+        Sys.fsync => sysFsync(f.rdi, false),
+        Sys.fdatasync => sysFsync(f.rdi, true),
+        Sys.sync => sysSync(),
+        Sys.syncfs => if (isOpen(f.rdi)) sysSync() else err(.BADF),
+        Sys.msync => sysMsync(f.rdi, f.rsi, f.rdx),
         Sys.ftruncate => sysFtruncate(f.rdi, f.rsi),
         // No networking yet (12): every address family is unsupported.
         Sys.socket => sysSocket(f.rdi, f.rsi, f.rdx),
