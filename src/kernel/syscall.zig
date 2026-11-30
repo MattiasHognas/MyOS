@@ -3517,8 +3517,10 @@ fn socketRecv(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
 /// the socket's peer. `EMSGSIZE` if it does not fit one.
 fn datagramSend(of: *OpenFile, ptr: u64, count: u64, to: ?ksocket.Name) u64 {
     if (count > knet.UDP_MAX) return err(.MSGSIZE);
-    var data: [knet.UDP_MAX]u8 = undefined;
     const len: usize = @intCast(count);
+    // (Up to 64 KiB: on the heap, not the kernel stack.)
+    const data = heap.allocator.alloc(u8, @max(len, 1)) catch return err(.NOMEM);
+    defer heap.allocator.free(data);
     uaccess.copyFromUser(data[0..len], ptr) catch return err(.FAULT);
     return switch (ksocket.sendTo(of.socket, data[0..len], to)) {
         .n => |n| n,
@@ -3528,7 +3530,8 @@ fn datagramSend(of: *OpenFile, ptr: u64, count: u64, to: ?ksocket.Name) u64 {
 
 /// The next datagram into the program's buffer; its sender in `from`.
 fn datagramRecv(of: *OpenFile, ptr: u64, len: u64, nonblock: bool, peek: bool, from: ?*ksocket.Name) u64 {
-    var data: [knet.UDP_MAX]u8 = undefined;
+    const data = heap.allocator.alloc(u8, @intCast(@max(@min(len, knet.UDP_MAX), 1))) catch return err(.NOMEM);
+    defer heap.allocator.free(data);
     switch (ksocket.recvFrom(of.socket, data[0..@intCast(@min(len, data.len))], nonblock, peek, from)) {
         .n => |n| {
             uaccess.copyToUser(ptr, data[0..n]) catch return err(.FAULT);
