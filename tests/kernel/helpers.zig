@@ -254,6 +254,29 @@ pub fn runProgramArgs(path: []const u8, argv: []const []const u8, envp: []const 
     return waitUntilGone(p);
 }
 
+/// Look names up with the fixture `path` (`tests/fixtures/src/resolve.c`)
+/// while `/test/dns` answers on the loopback address, which is named as
+/// the name server for as long: the name it knows, in both of the
+/// fixture's ways of asking, and one it does not. Returns 0, or the
+/// number of the first failing check.
+pub fn resolveNames(path: []const u8) u32 {
+    const stack = kernel_root.kernel.net.stack;
+    const before = stack.dns;
+    stack.dns = 0x7F00_0001;
+    defer stack.dns = before;
+    const server = process.spawnPath("/test/dns", .{ .randomize = randomize_layout }) catch return 1;
+    var failed: u32 = 0;
+    // (The server binds its port at once; a question sent before it has
+    // is asked again by the resolver.)
+    if (runProgramArgs(path, &.{ "resolve", "myos.test" }, &.{}) != 0) failed = 2; // both kinds of address asked for
+    if (failed == 0 and runProgramArgs(path, &.{ "resolve", "MyOS.Test", "4" }, &.{}) != 0) failed = 3; // IPv4 only; names have no case
+    if (failed == 0 and runProgramArgs(path, &.{ "resolve", "nowhere.test" }, &.{}) != 2) failed = 4; // no such name
+    if (failed == 0 and runProgramArgs(path, &.{ "resolve", "localhost", "4" }, &.{}) != 0) failed = 5; // from /etc/hosts, or the library itself
+    // It ends by itself when nobody has asked for a while.
+    if (waitUntilGone(server) != 0 and failed == 0) failed = 6;
+    return failed;
+}
+
 /// Start the program at `path`, note where its first instruction is, and
 /// wait for it. Null if it could not be started.
 pub fn entryOf(path: []const u8, randomize: bool) ?u64 {

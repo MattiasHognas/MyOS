@@ -24,6 +24,9 @@
 #   glibc-hello-dynamic the C program linked dynamically against glibc
 #                       (Zig's stand-in for glibc 2.36 at link time; the
 #                       real one comes from scripts/fetch-sysroot.sh)
+#   musl-resolve-static, glibc-resolve-dynamic
+#                       a name looked up with getaddrinfo, by musl's
+#                       resolver and by glibc's
 #   c-hello-gcc         the C program built with plain `gcc` (needs gcc)
 #   rust-hello-static, rust-hello-static-pie
 #                       Rust with its standard library, statically linked
@@ -78,6 +81,9 @@ zig cc -target x86_64-linux-musl -static -no-pie -O2 -s -o bin/musl-hello-static
 zig cc -target x86_64-linux-musl -static -no-pie -O2 -s -pthread -o bin/musl-threads-static src/threads.c
 zig cc -target x86_64-linux-musl -static -fPIE -pie -O2 -s -o bin/musl-hello-static-pie src/hello.c
 zig cc -target x86_64-linux-gnu.2.36 -O2 -s -o bin/glibc-hello-dynamic src/hello.c
+# A name looked up with each C library's own resolver.
+zig cc -target x86_64-linux-musl -static -no-pie -O2 -s -o bin/musl-resolve-static src/resolve.c
+zig cc -target x86_64-linux-gnu.2.36 -O2 -s -o bin/glibc-resolve-dynamic src/resolve.c
 
 if have gcc; then
     gcc -O2 -o bin/c-hello-gcc src/hello.c

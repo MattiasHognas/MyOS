@@ -389,6 +389,13 @@ expect_case_output() {
         expect_line '^env GREETING=hi dynamic$'
         expect_line '^argv\[2\]=at run time$'
     fi
+    # Names looked up with the C library's resolver (musl's, and glibc's).
+    if fixture musl-resolve-static || { libc && fixture glibc-resolve-dynamic; }; then
+        expect_line '^resolve: myos\.test is 10\.1\.2\.3$'
+        expect_line '^resolve: MyOS\.Test is 10\.1\.2\.3$'
+        expect_line '^resolve: nowhere\.test: '
+        expect_line '^resolve: localhost is 127\.0\.0\.1$'
+    fi
     if libc && fixture dotnet-hello-aot; then
         expect_line '^GREETING=hi dotnet aot$'
     fi

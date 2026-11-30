@@ -1487,6 +1487,9 @@ fn named(path: []const u8) Named {
         vfs.release(&node); // only asked whether it is there
         return .file;
     }
+    // The resolver's configuration, unless the filesystem has a file of
+    // its own there: made from what the network was told (`procfs.zig`).
+    if (std.mem.eql(u8, path, "/etc/resolv.conf")) return .{ .generated = .{ .file = .resolv_conf, .pid = 0 } };
     return if (vfs.isDirectory(path)) .directory else .none;
 }
 
@@ -3880,6 +3883,15 @@ fn sysSetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len: u64) u64 {
             abi.SO.KEEPALIVE => ksocket.setKeepalive(sock, value != 0),
             // The buffers have one size; a wish for another is heard.
             abi.SO.SNDBUF, abi.SO.RCVBUF, abi.SO.LINGER, abi.SO.BROADCAST => {},
+            else => return err(.NOPROTOOPT),
+        },
+        abi.IPPROTO.IP => switch (name) {
+            // Taken: a connected datagram socket is told of an ICMP error
+            // for what it sent in any case (`ECONNREFUSED` from its next
+            // call), which is what glibc's resolver sets this for, and
+            // gives up without. The queue of errors the option also means
+            // on Linux (`MSG_ERRQUEUE`) is not there.
+            abi.IP.RECVERR => {},
             else => return err(.NOPROTOOPT),
         },
         abi.IPPROTO.TCP => switch (name) {
