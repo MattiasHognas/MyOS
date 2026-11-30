@@ -58,7 +58,7 @@ pub const Netlink = struct {
     in_version: std.atomic.Value(u64) = .init(0),
     out_version: std.atomic.Value(u64) = .init(0),
     /// Its port (0: none yet) and the multicast groups it listens to
-    /// (`nl_groups`, kept; nothing is told to them yet).
+    /// (`nl_groups`: what `configChanged` tells it of).
     port: u32 = 0,
     groups: u32 = 0,
     /// Where `send` goes without an address (`connect`; 0: the kernel).
@@ -82,7 +82,9 @@ pub const Netlink = struct {
     /// `NETLINK_EXT_ACK`, `NETLINK_NO_ENOBUFS`: kept and told back.
     ext_ack: bool = false,
     no_enobufs: bool = false,
-    /// The next socket with a port.
+    /// The next socket in the list, and whether this one is in it: every
+    /// socket with a port or a group it listens to.
+    listed: bool = false,
     next: ?*Netlink = null,
 };
 
@@ -96,7 +98,76 @@ var rover: u32 = 0xFFFF_F000;
 pub fn create(admin: bool) error{OutOfMemory}!*Netlink {
     const nl = try heap.allocator.create(Netlink);
     nl.* = .{ .admin = admin };
+    // From the first socket on, the stack says when its configuration
+    // changes (`configChanged`).
+    if (!hooked.swap(true, .acq_rel)) stack.setConfigHook(configChanged);
     return nl;
+}
+
+var hooked: std.atomic.Value(bool) = .init(false);
+
+/// The stack's configuration went from `before` to `after` (the card's
+/// link, the address, the netmask, the gateway: set by a program, by
+/// DHCP, by a lease running out): every socket that listens to a group
+/// the change belongs to (`RTMGRP_LINK`, `RTMGRP_IPV4_IFADDR`,
+/// `RTMGRP_IPV4_ROUTE`; `bind`'s `nl_groups`, `NETLINK_ADD_MEMBERSHIP`)
+/// gets its messages (`rt.changes`), as .NET's `NetworkChange` and
+/// programs like `systemd-networkd` wait for. A socket with no room is
+/// told it missed some (`ENOBUFS` at its next receive). From a thread,
+/// with no lock held.
+pub fn configChanged(before: stack.Config, after: stack.Config) void {
+    var buf: [rt.TOLD_BYTES]u8 = undefined;
+    var list: [rt.TOLD_MAX]rt.Told = undefined;
+    const told = rt.changes(toPicture(before), toPicture(after), &buf, &list);
+    for (told) |t| tell(t.group, t.bytes);
+}
+
+/// `bytes` to every socket that listens to `group`: a copy each, made
+/// before the lock is taken (as many as listened a moment ago; a socket
+/// that came to listen since misses this one, as it would have a moment
+/// earlier).
+fn tell(group: u32, bytes: []const u8) void {
+    var wanted: usize = 0;
+    {
+        const held = lock.acquire();
+        defer lock.release(held);
+        var it = bound_list;
+        while (it) |n| : (it = n.next) wanted += @intFromBool(n.groups & group != 0);
+    }
+    var copies: ?*Datagram = null;
+    for (0..wanted) |_| {
+        const d = heap.allocator.create(Datagram) catch break;
+        d.* = .{ .bytes = heap.allocator.dupe(u8, bytes) catch {
+            heap.allocator.destroy(d);
+            break;
+        }, .next = copies };
+        copies = d;
+    }
+    {
+        const held = lock.acquire();
+        defer lock.release(held);
+        var it = bound_list;
+        while (it) |n| : (it = n.next) {
+            if (n.groups & group == 0) continue;
+            const d = copies orelse {
+                n.overrun = true; // (no memory for its copy: it missed one)
+                continue;
+            };
+            if (n.queued + d.bytes.len > QUEUE_MAX) {
+                n.overrun = true;
+            } else {
+                copies = d.next;
+                d.next = null;
+                if (n.tail) |t| t.next = d else n.head = d;
+                n.tail = d;
+                n.queued += d.bytes.len;
+            }
+            _ = n.readers.wakeAll();
+            _ = n.in_version.fetchAdd(1, .monotonic);
+            n.source.changed();
+        }
+    }
+    freeList(copies);
 }
 
 fn free(source: *readiness.Source) void {
@@ -147,6 +218,15 @@ fn taken(port: u32) bool {
     return false;
 }
 
+/// Put `nl` in the list of sockets that have a port or listen to a group
+/// (once). With the lock.
+fn listLocked(nl: *Netlink) void {
+    if (nl.listed) return;
+    nl.listed = true;
+    nl.next = bound_list;
+    bound_list = nl;
+}
+
 /// Give `nl` a port if it has none: `pid` if nobody has it, else one of
 /// Linux's chosen ones. With the lock.
 fn autobindLocked(nl: *Netlink, pid: u32) void {
@@ -158,8 +238,7 @@ fn autobindLocked(nl: *Netlink, pid: u32) void {
         if (rover < 0x8000_0000) rover = 0xFFFF_F000; // (negative: never a process's)
     }
     nl.port = port;
-    nl.next = bound_list;
-    bound_list = nl;
+    listLocked(nl);
 }
 
 /// `bind`: the port `port` (0: one chosen, as at the first `send`), and
@@ -173,8 +252,7 @@ pub fn bind(nl: *Netlink, port: u32, groups: u32, pid: u32) Error!void {
     } else if (port != 0) {
         if (taken(port)) return error.InUse;
         nl.port = port;
-        nl.next = bound_list;
-        bound_list = nl;
+        listLocked(nl);
     } else autobindLocked(nl, pid);
     nl.groups = groups;
 }
@@ -205,6 +283,9 @@ pub fn membership(nl: *Netlink, group: u32, join: bool) bool {
     defer lock.release(held);
     const bit = @as(u32, 1) << @intCast(group - 1);
     if (join) nl.groups |= bit else nl.groups &= ~bit;
+    // (Told of the group's changes from now, also with no port yet, as
+    // Linux's sockets are.)
+    if (join) listLocked(nl);
     return true;
 }
 

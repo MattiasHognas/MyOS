@@ -2947,6 +2947,13 @@ pub fn networkLinkChange() u32 {
     const cn = stack.tcpConnect(host, port, 5000) catch return 5;
     defer stack.tcpClose(cn);
     const changes = virtio_net.stats.link_changes;
+    // A netlink socket that listens for links (`RTMGRP_LINK`, what .NET's
+    // NetworkChange opens): told when the link goes down, and when it is
+    // up again.
+    const knetlink = kernel_root.kernel.netlink;
+    const listener = knetlink.create(false) catch return 28;
+    defer knetlink.destroy(listener);
+    knetlink.bind(listener, 0, 0x1, 1) catch return 29;
     stack.tcpWrite(cn, "link-cycle 1000\n", 5000) catch return 6;
 
     // Down: the device says so by its interrupt.
@@ -2985,6 +2992,17 @@ pub fn networkLinkChange() u32 {
     if (!stack.linkIsUp()) return 16;
     const up_ms = clock.nanos() / std.time.ns_per_ms;
     if (virtio_net.stats.link_changes != changes + 2) return 17;
+    // The listener was told of both: two RTM_NEWLINK for eth0, the first
+    // without IFF_RUNNING, the second with it, each saying that it and
+    // IFF_LOWER_UP changed.
+    for ([_]bool{ false, true }) |running| {
+        var message: [128]u8 = undefined;
+        const got_told = knetlink.recv(listener, &message, true, false) catch return 30;
+        if (got_told.n < 32 or std.mem.readInt(u16, message[4..6], .little) != 16) return 31;
+        if (std.mem.readInt(i32, message[20..24], .little) != 2) return 32;
+        const flags = std.mem.readInt(u32, message[24..28], .little);
+        if ((flags & 0x40 != 0) != running or std.mem.readInt(u32, message[28..32], .little) != 0x10040) return 33;
+    }
     if (!stack.lease_verify) return 18; // the lease to be renewed now
     // Everything back from the echo server: sent again when the link came
     // back, before the timer's next try.

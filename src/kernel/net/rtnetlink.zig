@@ -737,13 +737,20 @@ pub fn links(cfg: Config, out: *[2]Link) []Link {
 /// read: the name, the queue length, the state, the MTU, the hardware
 /// and broadcast addresses.
 pub fn writeLink(w: *Writer, l: Link, flags: u16, seq: u32, port: u32) bool {
+    return writeLinkChanged(w, l, 0, flags, seq, port);
+}
+
+/// `writeLink`, saying which of the flags changed (`ifi_change`: 0 in an
+/// answer to a question; in a message to `RTMGRP_LINK`, the flags that
+/// are not as they were).
+pub fn writeLinkChanged(w: *Writer, l: Link, change: u32, flags: u16, seq: u32, port: u32) bool {
     w.begin(RTM_NEWLINK, flags, seq, port);
     var body: [16]u8 = @splat(0);
     body[0] = AF_UNSPEC;
     std.mem.writeInt(u16, body[2..4], l.type, .little);
     std.mem.writeInt(i32, body[4..8], @intCast(l.index), .little);
     std.mem.writeInt(u32, body[8..12], l.flags, .little);
-    // (`ifi_change`: 0 in an answer to a question.)
+    std.mem.writeInt(u32, body[12..16], change, .little);
     w.put(&body);
     var name: [16]u8 = @splat(0);
     @memcpy(name[0..l.name.len], l.name);
@@ -786,7 +793,13 @@ pub fn addrs(cfg: Config, out: *[2]Addr) []Addr {
 /// An `RTM_NEWADDR` message for `a`, laid out as Linux's
 /// `inet_fill_ifaddr` does.
 pub fn writeAddr(w: *Writer, a: Addr, flags: u16, seq: u32, port: u32) bool {
-    w.begin(RTM_NEWADDR, flags, seq, port);
+    return writeAddrAs(w, RTM_NEWADDR, a, flags, seq, port);
+}
+
+/// `writeAddr` as a message of type `kind`: `RTM_NEWADDR`, or
+/// `RTM_DELADDR` for an address that is gone (the same layout).
+pub fn writeAddrAs(w: *Writer, kind: u16, a: Addr, flags: u16, seq: u32, port: u32) bool {
+    w.begin(kind, flags, seq, port);
     const ifa_flags: u32 = if (a.valid == FOREVER) IFA_F_PERMANENT else 0;
     var body: [8]u8 = .{ AF_INET, a.prefix, @truncate(ifa_flags), a.scope, 0, 0, 0, 0 };
     std.mem.writeInt(u32, body[4..8], a.index, .little);
@@ -853,7 +866,13 @@ pub fn lookup(cfg: Config, dst: u32) ?Route {
 /// An `RTM_NEWROUTE` message for `r`, laid out as Linux's
 /// `fib_dump_info` does.
 pub fn writeRoute(w: *Writer, r: Route, flags: u16, seq: u32, port: u32) bool {
-    w.begin(RTM_NEWROUTE, flags, seq, port);
+    return writeRouteAs(w, RTM_NEWROUTE, r, flags, seq, port);
+}
+
+/// `writeRoute` as a message of type `kind`: `RTM_NEWROUTE`, or
+/// `RTM_DELROUTE` for a route that is gone (the same layout).
+pub fn writeRouteAs(w: *Writer, kind: u16, r: Route, flags: u16, seq: u32, port: u32) bool {
+    w.begin(kind, flags, seq, port);
     var body: [12]u8 = .{ AF_INET, r.dst_len, 0, 0, r.table, r.protocol, r.scope, r.type, 0, 0, 0, 0 };
     std.mem.writeInt(u32, body[8..12], r.flags, .little);
     w.put(&body);
@@ -863,6 +882,80 @@ pub fn writeRoute(w: *Writer, r: Route, flags: u16, seq: u32, port: u32) bool {
     if (r.gateway) |g| w.attrAddr(RTA_GATEWAY, g);
     w.attrU32(RTA_OIF, r.oif);
     return w.end();
+}
+
+/// One message of a change, for the sockets that listen to `group`
+/// (`RTMGRP_LINK`, `RTMGRP_IPV4_IFADDR`, `RTMGRP_IPV4_ROUTE`).
+pub const Told = struct { group: u32, bytes: []const u8 };
+
+/// The most messages one change makes (`changes`): the link, an address
+/// gone and one come, four routes gone and four come.
+pub const TOLD_MAX = 11;
+/// Room for all of them.
+pub const TOLD_BYTES = 1536;
+
+fn sameRoute(a: Route, b: Route) bool {
+    return a.table == b.table and a.dst == b.dst and a.dst_len == b.dst_len and a.protocol == b.protocol and a.scope == b.scope and a.type == b.type and a.gateway == b.gateway and a.oif == b.oif and a.prefsrc == b.prefsrc;
+}
+
+/// What the sockets that listen are told when the configuration goes
+/// from `before` to `after`, as Linux tells it: the card's link up or
+/// down is an `RTM_NEWLINK` with the flags as they are now and which of
+/// them changed; an address gone an `RTM_DELADDR`, one come an
+/// `RTM_NEWADDR`; each route of the tables that is no longer there an
+/// `RTM_DELROUTE`, each new one an `RTM_NEWROUTE` (what goes before what
+/// comes). Sequence number and port 0: from the kernel, asked by nobody.
+/// Written into `buf`; the messages are slices of it, in `out`.
+pub fn changes(before: Config, after: Config, buf: *[TOLD_BYTES]u8, out: *[TOLD_MAX]Told) []Told {
+    var n: usize = 0;
+    var w: Writer = .{ .buf = buf };
+    const add = struct {
+        fn f(wr: *Writer, list: *[TOLD_MAX]Told, count: *usize, group: u32, ok: bool) void {
+            if (!ok or count.* == TOLD_MAX) return;
+            list[count.*] = .{ .group = group, .bytes = wr.buf[wr.start..wr.len] };
+            count.* += 1;
+        }
+    }.f;
+
+    // The link.
+    var old_links: [2]Link = undefined;
+    var new_links: [2]Link = undefined;
+    const lb = links(before, &old_links);
+    const la = links(after, &new_links);
+    if (la.len == 2) {
+        const was: u32 = if (lb.len == 2) lb[1].flags else 0;
+        if (lb.len != 2 or was != la[1].flags) add(&w, out, &n, RTMGRP_LINK, writeLinkChanged(&w, la[1], was ^ la[1].flags, 0, 0, 0));
+    }
+
+    // The card's address.
+    var old_addrs: [2]Addr = undefined;
+    var new_addrs: [2]Addr = undefined;
+    const ab = addrs(before, &old_addrs);
+    const aa = addrs(after, &new_addrs);
+    const same_addr = ab.len == aa.len and (ab.len < 2 or (ab[1].address == aa[1].address and ab[1].prefix == aa[1].prefix));
+    if (!same_addr) {
+        if (ab.len == 2) add(&w, out, &n, RTMGRP_IPV4_IFADDR, writeAddrAs(&w, RTM_DELADDR, ab[1], 0, 0, 0));
+        if (aa.len == 2) add(&w, out, &n, RTMGRP_IPV4_IFADDR, writeAddrAs(&w, RTM_NEWADDR, aa[1], 0, 0, 0));
+    }
+
+    // The routes.
+    var old_routes: [5]Route = undefined;
+    var new_routes: [5]Route = undefined;
+    const rb = routes(before, &old_routes);
+    const ra = routes(after, &new_routes);
+    for (rb) |r| {
+        const stays = for (ra) |x| {
+            if (sameRoute(r, x)) break true;
+        } else false;
+        if (!stays) add(&w, out, &n, RTMGRP_IPV4_ROUTE, writeRouteAs(&w, RTM_DELROUTE, r, 0, 0, 0));
+    }
+    for (ra) |r| {
+        const was = for (rb) |x| {
+            if (sameRoute(r, x)) break true;
+        } else false;
+        if (!was) add(&w, out, &n, RTMGRP_IPV4_ROUTE, writeRouteAs(&w, RTM_NEWROUTE, r, 0, 0, 0));
+    }
+    return out[0..n];
 }
 
 /// Writes the `i`th message of the dump `d` into `w` (`NLM_F_MULTI`).

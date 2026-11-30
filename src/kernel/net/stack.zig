@@ -156,6 +156,7 @@ pub fn linkIsUp() bool {
 /// `systemd-networkd`; RFC 4436): the cable may be in another network
 /// now, whose server says no.
 pub fn linkChanged(_: *const netdev.Device, up: bool) void {
+    defer tellChange();
     {
         const held = lock.acquire();
         defer unlock(held);
@@ -1073,6 +1074,7 @@ fn takeLease(r: dhcp.Reply, now_ms: u64) void {
 /// its lease with it (nothing renews it any more). From the kernel; the
 /// calls a program sets it with are 12.3's.
 pub fn setAddress(addr: Ip, mask: Ip, gw: Ip) void {
+    defer tellChange();
     const held = lock.acquire();
     defer unlock(held);
     dropAddressLocked();
@@ -1093,6 +1095,42 @@ pub const Config = struct {
     lease_left_s: ?u32 = null,
 };
 
+/// Who is told when the card's link, the address, the netmask or the
+/// gateway change (route netlink, which tells the sockets that listen:
+/// `netlink.zig`), with what was told last and what is there now. Called
+/// with no lock held, from the thread that made the change.
+var config_hook: ?*const fn (before: Config, after: Config) void = null;
+/// What the hook was last told (`told_lock`).
+var told: Config = .{};
+var told_lock: SpinLock = .{};
+
+/// `f` hears of every change from now on (`config_hook`).
+pub fn setConfigHook(f: *const fn (before: Config, after: Config) void) void {
+    const now = config();
+    const held = told_lock.acquire();
+    defer told_lock.release(held);
+    if (config_hook == null) told = now;
+    config_hook = f;
+}
+
+/// Tell the hook, if what it was told last is not what is there now.
+/// After whatever may have changed it has let the stack's lock go
+/// (a `defer` before the one that takes the lock); from a thread.
+fn tellChange() void {
+    const hook = @atomicLoad(?*const fn (before: Config, after: Config) void, &config_hook, .acquire) orelse return;
+    const now = config();
+    var before: Config = undefined;
+    {
+        const held = told_lock.acquire();
+        defer told_lock.release(held);
+        const same_card = if (told.card) |a| (if (now.card) |b| a.link_up == b.link_up and std.mem.eql(u8, &a.mac, &b.mac) else false) else now.card == null;
+        if (same_card and told.address == now.address and told.netmask == now.netmask and told.gateway == now.gateway) return;
+        before = told;
+        told = now;
+    }
+    hook(before, now);
+}
+
 pub fn config() Config {
     // (The card's link is asked before the lock: a driver's question.)
     const card: @FieldType(Config, "card") = if (device) |d| .{ .mac = d.mac, .link_up = d.link_up() } else null;
@@ -1112,6 +1150,7 @@ pub fn config() Config {
 /// with its lease, as `setAddress` does; a new gateway alone keeps the
 /// lease.
 pub fn changeConfig(old: Config, addr: Ip, mask: Ip, gw: Ip) bool {
+    defer tellChange();
     const held = lock.acquire();
     defer unlock(held);
     if (address != old.address or netmask != old.netmask or gateway != old.gateway) return false;
@@ -1125,6 +1164,7 @@ pub fn changeConfig(old: Config, addr: Ip, mask: Ip, gw: Ip) bool {
 
 /// No address: only the loopback addresses work.
 pub fn clearAddress() void {
+    defer tellChange();
     const held = lock.acquire();
     defer unlock(held);
     dropAddressLocked();
@@ -1152,6 +1192,7 @@ fn dropAddressLocked() void {
 /// While it asks there is no address (the datagrams are from 0.0.0.0, as
 /// the protocol wants), so nothing else can be sent or answered.
 pub fn configure(ms: u64) bool {
+    defer tellChange();
     udpBind(dhcp.CLIENT_PORT, dhcpIn) catch return false;
     defer udpUnbind(dhcp.CLIENT_PORT);
     const held = lock.acquire();
@@ -1205,6 +1246,7 @@ pub const LeaseEvent = enum {
 /// (`configure`). While it asks, the address stays: everything else goes
 /// on. One step, for whatever is due now; from a thread (it waits).
 pub fn maintainLease(ms: u64) LeaseEvent {
+    defer tellChange();
     const event = leaseStep(ms);
     if (event == .refused or event == .expired) _ = configure(ms);
     return event;
@@ -1396,6 +1438,7 @@ pub fn leaseShorten(t1_ms: u64, t2_ms: u64, end_ms: u64) void {
 /// 2131 4.4.6) and have none. False if there was no lease to give back.
 /// From a thread (the server's hardware address may have to be asked).
 pub fn release() bool {
+    defer tellChange();
     const held = lock.acquire();
     defer unlock(held);
     const dev = device orelse return false;

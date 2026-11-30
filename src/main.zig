@@ -103,6 +103,7 @@ pub const kernel = struct {
         pub const stack = @import("kernel/net/stack.zig");
         pub const packet = @import("kernel/net/packet.zig");
     };
+    pub const netlink = @import("kernel/netlink.zig");
     pub const random_core = @import("kernel/random_core.zig");
     pub const syscall = @import("kernel/syscall.zig");
     pub const thread = @import("kernel/thread.zig");
