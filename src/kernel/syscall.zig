@@ -1886,13 +1886,48 @@ fn writeKernel(of: *OpenFile, data: []const u8, at: ?u64) u64 {
             return data.len;
         },
         .null_device => return data.len,
+        .socket => return socketSendKernel(of, data),
         else => return err(.BADF),
+    }
+}
+
+/// `data`, which is the kernel's, sent on the socket `of` as `write`
+/// sends a program's: all of it on a stream that waits (until the
+/// socket's send timeout, if it has one), what there is room for on one
+/// that does not; one datagram on a datagram socket. A connection whose
+/// peer is gone is `EPIPE` and `SIGPIPE`. Netlink takes requests, not
+/// files: `EINVAL`.
+noinline fn socketSendKernel(of: *OpenFile, data: []const u8) u64 {
+    if (of.socket.netlink != null) return err(.INVAL);
+    if (of.socket.unix) |u| {
+        if (u.kind == .dgram and data.len > kunix.DGRAM_MAX) return err(.MSGSIZE);
+    }
+    const deadline = socketDeadline(of, 0, of.socket.send_timeout_ms);
+    const nonblock = nonblocking(of) or deadline != null;
+    var done: usize = 0;
+    while (true) {
+        switch (ksocket.send(of.socket, data[done..], nonblock)) {
+            .n => |n| done += n,
+            .err => |e| if (e != .AGAIN or deadline == null) {
+                if (done != 0) return done;
+                if (e == .PIPE) {
+                    const me = thread.current();
+                    _ = proc.withThread(me.process.?, me.id, signal.sendThreadLocked, 13); // SIGPIPE
+                }
+                return err(e);
+            },
+        }
+        if (done >= data.len or sendsDatagrams(of)) return done;
+        // No more room: a socket that does not wait says what went; one
+        // with a timeout waits for room until then.
+        const until = deadline orelse return done;
+        if (socketWaitUntil(of, abi.POLL.OUT, until)) |x| return if (done != 0) done else x;
     }
 }
 
 /// `sendfile`: copy up to `count` bytes from the file `in_fd` (from its
 /// offset, which moves; or from `*offset_ptr`, which moves instead) to
-/// `out_fd` (a file, a pipe, the console), in the kernel. Returns the
+/// `out_fd` (a file, a pipe, a socket, the console), in the kernel. Returns the
 /// bytes copied. `EINVAL` if `in_fd` is not a file, `EBADF`, `EFAULT`.
 fn sysSendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64) u64 {
     if (lacks(in_fd, "read") or lacks(out_fd, "write")) return err(.BADF);
@@ -1903,10 +1938,16 @@ fn sysSendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64) u64 {
     if (in.kind != .file or !in.readable) return err(.INVAL);
     var offset: u64 = if (offset_ptr != 0) fromUser(u64, offset_ptr) orelse return err(.FAULT) else open_file.getOffset(in);
     const total = @min(count, abi.MAX_RW_COUNT);
-    var chunk: [CHUNK]u8 = undefined;
+    // In pieces of 16 KiB from the heap (a web server's file to a socket
+    // went 256 bytes at a time otherwise, each a segment's worth of work);
+    // from the stack's small one if there is no memory for that.
+    var small: [CHUNK]u8 = undefined;
+    const piece: ?[]u8 = if (total > CHUNK) heap.allocator.alloc(u8, @intCast(@min(total, SOCKET_PIECE))) catch null else null;
+    defer if (piece) |p| heap.allocator.free(p);
+    const chunk: []u8 = piece orelse &small;
     var done: u64 = 0;
     while (done < total) {
-        const n = vfs.read(&in.node, offset, chunk[0..@intCast(@min(CHUNK, total - done))]);
+        const n = vfs.read(&in.node, offset, chunk[0..@intCast(@min(chunk.len, total - done))]);
         if (n == 0) break;
         const w = writeKernel(out, chunk[0..n], null);
         if (abi.isError(w)) {

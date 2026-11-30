@@ -237,6 +237,56 @@ pub fn main() noreturn {
     expect(lib.close(conn) == 0, 45);
     expect(wait(child) == 0, 46);
 
+    // --- `sendfile` to a connection: a file's bytes sent by the kernel,
+    // as web servers send what they serve. This program's own file, 40 000
+    // bytes of it from an offset given (which moves; the file's stays),
+    // then some from the file's own offset; read at the other end and
+    // compared with what `pread` says the file holds.
+    {
+        const out = socket(0);
+        expect(lib.syscall6(Sys.sendfile, out, 0, 0, 16, 0, 0) == lib.err(.INVAL), 170); // from the console: not a file
+        const file = lib.open("/test/sockets");
+        expect(!lib.isError(file), 171);
+        expect(lib.syscall6(Sys.sendfile, out, file, 0, 16, 0, 0) == lib.err(.NOTCONN), 172); // no connection yet
+        expect(connect(out, LOOPBACK, port) == 0, 173);
+        const in = lib.syscall6(Sys.accept4, listener, 0, 0, 0, 0, 0);
+        expect(!lib.isError(in), 174);
+        const SENT = 40_000;
+        var off: u64 = 100;
+        var sent: usize = 0;
+        while (sent < SENT) {
+            const n = lib.syscall6(Sys.sendfile, out, file, @intFromPtr(&off), SENT - sent, 0, 0);
+            expect(!lib.isError(n) and n != 0, 175);
+            sent += n;
+        }
+        expect(off == 100 + SENT, 176);
+        expect(lib.syscall(Sys.lseek, file, 0, 1) == 0, 177); // SEEK_CUR: not moved
+        expect(readAll(in, huge[0..SENT]) == SENT, 178);
+        var at: usize = 0;
+        while (at < SENT) {
+            const n = lib.syscall6(Sys.pread64, file, @intFromPtr(&big), @min(big.len, SENT - at), 100 + at, 0, 0);
+            expect(!lib.isError(n) and n != 0, 179);
+            expect(std.mem.eql(u8, big[0..n], huge[at..][0..n]), 180);
+            at += n;
+        }
+        // From the file's own offset, which moves.
+        expect(lib.syscall6(Sys.sendfile, out, file, 0, 300, 0, 0) == 300, 181);
+        expect(lib.syscall(Sys.lseek, file, 0, 1) == 300, 182);
+        expect(readAll(in, huge[0..300]) == 300, 183);
+        expect(lib.syscall6(Sys.pread64, file, @intFromPtr(&big), 300, 0, 0, 0) == 300 and std.mem.eql(u8, big[0..300], huge[0..300]), 184);
+        // The peer gone: `EPIPE` (SIGPIPE is ignored, `main`).
+        expect(lib.close(in) == 0, 185);
+        var tries: usize = 0;
+        while (tries < 200) : (tries += 1) {
+            // (The first may go into the buffer before the reset comes back.)
+            if (lib.isError(lib.syscall6(Sys.sendfile, out, file, 0, 300, 0, 0))) break;
+            _ = lib.syscall(Sys.sched_yield, 0, 0, 0);
+        }
+        const gone = lib.syscall6(Sys.sendfile, out, file, 0, 300, 0, 0);
+        expect(gone == lib.err(.PIPE) or gone == lib.err(.CONNRESET), 186);
+        expect(lib.close(file) == 0 and lib.close(out) == 0, 187);
+    }
+
     // --- Without waiting: a connection in progress, then made.
     const c = socket(SOCK.NONBLOCK);
     expect(recv(c, &buf, 0) == lib.err(.NOTCONN), 50);

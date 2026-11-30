@@ -2422,6 +2422,9 @@ fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
         if (reopen) {
             cn.c.endTimeWait();
             count(&tcp_stats.time_wait_reopened);
+        } else if (cn.orphan and cn.c.newDataAfterClose(s)) {
+            // Data for a connection nobody holds any more: a reset.
+            cn.c.abort();
         } else {
             cn.c.receive(nowMs(), s);
         }

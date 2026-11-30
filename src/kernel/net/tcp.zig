@@ -1233,6 +1233,18 @@ pub const Connection = struct {
         }
     }
 
+    /// Whether the segment `s` brings data this connection has not had,
+    /// after its own side was closed (FIN-WAIT-1, FIN-WAIT-2). For a
+    /// connection its program has let go of there is nobody to read it:
+    /// the caller answers with a reset (`abort`), as Linux does
+    /// (`tcp_rcv_state_process`), so that the peer's next `write` fails
+    /// instead of filling a buffer nobody empties.
+    pub fn newDataAfterClose(self: *const Connection, s: Segment) bool {
+        if (self.state != .fin_wait_1 and self.state != .fin_wait_2) return false;
+        if (s.flags.rst or s.payload.len == 0) return false;
+        return seqLt(self.rcv_nxt, s.seq +% @as(u32, @intCast(s.payload.len)));
+    }
+
     /// End it now: a reset to the peer, everything queued dropped.
     pub fn abort(self: *Connection) void {
         switch (self.state) {
