@@ -200,6 +200,73 @@ test "findFree places top down, in the highest gap that fits" {
     try expect(r.findFree(P + 1, low, high) == null);
 }
 
+test "findFreeAvoiding leaves busy ranges out and still places as high as it can" {
+    var r: Regions = .{};
+    defer r.deinit(gpa);
+    const low = 16 * P;
+    const high = 100 * P;
+    try r.add(gpa, 80 * P, 10 * P, Prot.rw, .stack);
+    const none: []const vm.Span = &.{};
+    try expectEqual(96 * P, r.findFreeAvoiding(4 * P, low, high, none).?);
+    // The top is busy: below it, in the same gap.
+    try expectEqual(92 * P, r.findFreeAvoiding(4 * P, low, high, &.{.{ .start = 96 * P, .end = 100 * P }}).?);
+    // Busy in the middle of the top gap, leaving too little above it.
+    try expectEqual(76 * P, r.findFreeAvoiding(4 * P, low, high, &.{.{ .start = 91 * P, .end = 97 * P }}).?);
+    // Enough above it: there.
+    try expectEqual(96 * P, r.findFreeAvoiding(4 * P, low, high, &.{.{ .start = 91 * P, .end = 92 * P }}).?);
+    // Several, met in turn, one of them across a region.
+    try expectEqual(60 * P, r.findFreeAvoiding(4 * P, low, high, &.{
+        .{ .start = 70 * P, .end = 85 * P },
+        .{ .start = 90 * P, .end = 100 * P },
+        .{ .start = 64 * P, .end = 67 * P },
+    }).?);
+    // Down to the floor: nothing.
+    try expect(r.findFreeAvoiding(4 * P, low, high, &.{.{ .start = 10 * P, .end = 100 * P }}) == null);
+    try expect(r.findFreeAvoiding(4 * P, low, high, &.{ .{ .start = 18 * P, .end = 80 * P }, .{ .start = 90 * P, .end = 100 * P } }) == null);
+}
+
+test "findFreeAvoiding agrees with a page-by-page search" {
+    var prng = std.Random.DefaultPrng.init(0x5EED_0A51);
+    const rand = prng.random();
+    const PAGES = 128;
+    for (0..2000) |_| {
+        var r: Regions = .{};
+        defer r.deinit(gpa);
+        var taken: [PAGES]bool = @splat(false);
+        for (0..rand.uintLessThan(usize, 6)) |_| {
+            const at = rand.uintLessThan(u64, PAGES - 1);
+            const len = 1 + rand.uintLessThan(u64, @min(16, PAGES - at));
+            r.add(gpa, at * P, len * P, Prot.rw, .stack) catch continue;
+            for (at..at + len) |i| taken[i] = true;
+        }
+        var busy_buf: [4]vm.Span = undefined;
+        const n = rand.uintLessThan(usize, busy_buf.len + 1);
+        var busy: [PAGES]bool = @splat(false);
+        for (busy_buf[0..n]) |*b| {
+            const at = rand.uintLessThan(u64, PAGES - 1);
+            const len = 1 + rand.uintLessThan(u64, @min(16, PAGES - at));
+            b.* = .{ .start = at * P, .end = (at + len) * P };
+            for (at..at + len) |i| busy[i] = true;
+        }
+        const len = 1 + rand.uintLessThan(u64, 24);
+        const low = rand.uintLessThan(u64, 32);
+        const high = PAGES - rand.uintLessThan(u64, 32);
+        // The model: the highest start whose pages are all neither taken nor busy.
+        var want: ?u64 = null;
+        var start = high -| len;
+        while (high >= len and start >= low) : (start -= 1) {
+            var ok = true;
+            for (start..start + len) |i| ok = ok and !taken[i] and !busy[i];
+            if (ok) {
+                want = start * P;
+                break;
+            }
+            if (start == 0) break;
+        }
+        try expectEqual(want, r.findFreeAvoiding(len * P, low * P, high * P, busy_buf[0..n]));
+    }
+}
+
 test "isFree and isCovered" {
     var r: Regions = .{};
     defer r.deinit(gpa);

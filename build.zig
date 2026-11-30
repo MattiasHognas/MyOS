@@ -170,7 +170,7 @@ pub fn build(b: *std.Build) void {
         "netgrant",   "unix",        "fat",          "messages",       "dns",
         "timeouts",   "dotnetdiag",  "readiness",    "wakeups",        "sockopts",
         "erofs",      "myfs",        "myfs_persist", "fatwrite",       "reuseport",
-        "linger",
+        "linger",     "vmrace",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);

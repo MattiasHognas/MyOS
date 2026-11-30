@@ -1784,6 +1784,22 @@ fn threadsAndFutexes() TestError!void {
     try expectFootprint(memory); // every thread, stack and futex waiter is gone
 }
 
+/// One address space changed by several threads at once (`/test/vmrace`):
+/// faults racing `munmap` and `mmap` of the same range and of the ranges
+/// beside it, `mprotect` with writers, mappings given addresses another
+/// thread has just unmapped, `fork` meanwhile. The kernel's own checks
+/// (the lock order, and that nothing is mapped over a range still being
+/// flushed) run throughout; two copies at once; nothing left behind.
+fn addressSpaceRaces() TestError!void {
+    _ = helpers.runProgram("/test/vmrace"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/vmrace") orelse return error.Failed;
+    if (code != 0) report("/test/vmrace failed check", code);
+    try check(code == 0);
+    try check(helpers.runPair("/test/vmrace"));
+    try expectFootprint(memory);
+}
+
 /// Descriptors that are more than files: the standard streams, `dup`,
 /// pipes with their waiting and their ends; and a process that ends with
 /// a thread asleep in a pipe takes the thread and the pipe with it.
@@ -3679,6 +3695,7 @@ fn runCases() noreturn {
         .{ .name = "memory on demand: mmap, munmap, mprotect, madvise, brk, stack growth, faults, the limit", .func = userMemory },
         .{ .name = "a static musl program built for Linux runs (arguments, environment, printf)", .func = muslHello, .fxsave = true },
         .{ .name = "threads and futexes (clone, own FS base, join, wake counts, timeouts, requeue, how a threaded process ends)", .func = threadsAndFutexes, .fxsave = true },
+        .{ .name = "one address space changed from several threads at once (faults racing munmap, mmap, mprotect, fork; ring 3)", .func = addressSpaceRaces },
         .{ .name = "a multi-threaded musl program built for Linux runs (pthreads: mutex, condvar, barrier, TLS, join)", .func = muslThreads },
         .{ .name = "a static Rust program built for Linux runs (std: arguments, environment, allocation, println)", .func = rustHello, .fxsave = true },
         .{ .name = "a Go program built for Linux runs (runtime threads, goroutines, channel, GC)", .func = goHello, .fxsave = true },

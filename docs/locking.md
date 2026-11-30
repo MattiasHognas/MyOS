@@ -54,7 +54,7 @@ belongs to this CPU.
 | Lock | Rank | Protects | Where |
 | --- | --- | --- | --- |
 | Process-tree lock (one, global) | `process_tree` | Parent and child links, descendant counts, reference counts, exit statuses and the threads waiting for them | `process.zig` |
-| A process's address-space lock | `address_space` | Its regions, its `brk` heap and its user page tables | `user_memory.zig` |
+| A process's address-space lock | `address_space` | Its regions, its `brk` heap, its user page tables, and the taking of its slots for ranges being unmapped (`retiring`; a slot is let go without it, after the flush, see [below](#address-spaces-and-the-tlb)). Taken once per page fault | `user_memory.zig` |
 | A process's descriptor-table lock | `descriptor_table` | Its open files and their reference counts | `syscall.zig` |
 | Page-cache index lock (one, global) | `cached_pages` | The cached pages of every object: the index, each page's state and pins, the clean and dirty lists, the counts, the objects' sticky errors, and the threads waiting for a busy page or for write-back work; released while a page is read or written back and while a thread sleeps | `pagecache.zig`, `pagecache_core.zig` |
 | A network card's receive-queue lock | `net_rx` | The card's receive ring; held while it gives the stack a frame | `drivers/virtio_net.zig` |
@@ -306,6 +306,32 @@ it may be anywhere.
   concerned flush the address, and only then frees page tables that became
   empty and hands the page to its caller. Until the flush another CPU can
   still reach the page through its TLB, or walk the tables.
+- **A page replaced by another: break before make.** Where an entry is to
+  point at a different page (a copy-on-write fault copies the page,
+  `vmm.breakCow`), the entry is cleared and flushed everywhere first, and
+  the new page put in after. Put in over the old entry, another CPU could
+  hold both translations for a moment, one in its TLB and one walked
+  afresh, and a thread that had written to the new page could read the
+  old one (found by `/test/vmrace` on 2026-11-30, on AMD under KVM).
+  Meanwhile a CPU that touches the page faults and waits for the
+  address-space lock, which the copying CPU holds.
+- **`munmap` flushes after the lock.** Holding the address-space lock
+  through a flush made every other thread's fault and `mmap` wait for the
+  answers of every CPU (measured at 8 CPUs, 2026-11-30: `munmap` held the
+  lock about 1 µs a call, a fault or `mmap` 60 ns). So `munmap` takes the
+  range out of the regions and the page tables under the lock and flushes
+  after letting it go, with interrupts off from one to the other. Three
+  rules keep that sound (`user_memory.zig`, "Unmapping after the lock"):
+  nothing is freed before the flush (the order above); nothing is mapped
+  in the range before it, because the range is recorded as being unmapped
+  (`UserMemory.retiring`) under the lock and let go only after the flush,
+  and no mapping is placed over such a range (one at an address asked for
+  waits; checked in the fault handler, which maps only within a region);
+  and an `munmap` of an overlapping range waits for it, so that when it
+  returns nothing reaches the old pages. A fault in the range meanwhile
+  finds no region, as it would a moment later. This is what Linux's
+  `munmap` does under its lock taken for reading. With every slot taken,
+  an `munmap` flushes under the lock, as before.
 - **Tearing down an address space.** It must be loaded on no CPU:
   `vmm.unloadRoot` has every CPU that still has it switch to the kernel's
   own page tables, before anything is freed. Nothing can load it again,
@@ -385,6 +411,7 @@ with a definite answer: must they contend? The calls that exist today:
 | `exit` of unrelated processes | Yes | Process-tree lock, scheduler lock, page-allocator and heap locks when the thread is freed | Allocators: 3.4. The tree lock stays one until `fork` or `wait4` make it hot |
 | `exit` of a child and of its parent | No: who inherits the grandchildren | Process-tree lock | Cannot be avoided |
 | `fork` or `execve` in different processes | Yes | All of the above, the kernel-stack lock, and for `fork` the parent's address-space lock while its pages are copied | As `exit`; copy-on-write (13) would shorten the copy |
+| Page faults, `mmap` and `munmap` of different ranges in one process | Yes | The address-space lock, for the length of a lookup and a page-table change: `munmap` lets it go before it flushes, a fault takes it once | A lock per region or per page table, as Linux and CortenMM have, once a benchmark shows these waits again ([9.2](todo.md#92-fast-and-multicore)) |
 
 Not system calls, but on every CPU all the time: the timer tick takes the
 timer lock, and a thread switch the scheduler lock. Both are global to begin
