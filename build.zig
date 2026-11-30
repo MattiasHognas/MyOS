@@ -113,7 +113,7 @@ pub fn build(b: *std.Build) void {
     inline for (.{
         "sh", "init",  "echo", "cat",   "ls",    "pwd", "mkdir", "rmdir",
         "rm", "clear", "true", "false", "sleep", "env", "kill",  "ps",
-        "wc", "head",  "nc",   "curl",
+        "wc", "head",  "nc",   "curl",  "ping",
     }) |name| {
         const exe = b.addExecutable(.{
             .name = "bin-" ++ name,

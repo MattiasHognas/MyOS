@@ -1152,6 +1152,7 @@ pub const SOCK = struct {
 
 pub const IPPROTO = struct {
     pub const IP = 0;
+    pub const ICMP = 1;
     pub const TCP = 6;
     pub const UDP = 17;
 };

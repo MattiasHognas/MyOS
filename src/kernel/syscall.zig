@@ -3149,6 +3149,8 @@ fn sysSocket(domain: u64, kind: u64, protocol: u64) u64 {
             break :blk ksocket.create() catch return err(.NOMEM);
         },
         abi.SOCK.DGRAM => blk: {
+            // ICMP echo for any program, as Linux has it for `ping`.
+            if (protocol == abi.IPPROTO.ICMP) break :blk ksocket.createEcho() catch return err(.NOMEM);
             if (protocol != 0 and protocol != abi.IPPROTO.UDP) return err(.PROTONOSUPPORT);
             break :blk ksocket.createDatagram() catch return err(.NOMEM);
         },

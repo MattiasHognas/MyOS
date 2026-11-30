@@ -62,6 +62,8 @@ pub const Socket = struct {
     listener: ?*stack.Listener = null,
     /// For a datagram socket: its endpoint in the stack.
     udp: ?*stack.Udp = null,
+    /// That endpoint is for ICMP echo, not UDP (`createEcho`).
+    echo: bool = false,
     /// For a socket of the Unix domain: the socket itself (`unix.zig`).
     unix: ?*kunix.Unix = null,
     /// Why the last `connect` failed, for `SO_ERROR` to report once.
@@ -89,6 +91,22 @@ pub fn createDatagram() error{ OutOfMemory, TooMany }!*Socket {
         heap.allocator.destroy(s);
         return if (e == error.OutOfMemory) error.OutOfMemory else error.TooMany;
     };
+    stack.udpNotify(s.udp.?, changed, @intFromPtr(s));
+    return s;
+}
+
+/// A socket for ICMP echo (`socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)`):
+/// what `ping` uses on Linux without any privilege. A datagram sent is
+/// an echo request (the program writes the ICMP header; the kernel puts
+/// in the identifier, which is the socket's, and the checksum), and what
+/// is received are the replies to this socket's requests.
+pub fn createEcho() error{ OutOfMemory, TooMany }!*Socket {
+    const s = try create();
+    s.udp = stack.echoOpen() catch |e| {
+        heap.allocator.destroy(s);
+        return if (e == error.OutOfMemory) error.OutOfMemory else error.TooMany;
+    };
+    s.echo = true;
     stack.udpNotify(s.udp.?, changed, @intFromPtr(s));
     return s;
 }
@@ -392,6 +410,16 @@ pub fn recv(s: *Socket, buf: []u8, nonblock: bool, peek: bool) Bytes {
 pub fn sendTo(s: *Socket, data: []const u8, to: ?Name) Bytes {
     const u = s.udp orelse return .{ .err = .OPNOTSUPP };
     const names = stack.udpNames(u);
+    if (s.echo) {
+        // An echo request: the header the program wrote says which kind
+        // of message and which sequence number; the rest is its data.
+        const where = to orelse return .{ .err = .DESTADDRREQ };
+        if (data.len < 8) return .{ .err = .INVAL };
+        if (data[0] != 8 or data[1] != 0) return .{ .err = .INVAL }; // an echo request and nothing else
+        const seq = std.mem.readInt(u16, data[6..8], .big);
+        stack.echoSend(u, if (where.addr == 0) packet.ip(127, 0, 0, 1) else where.addr, seq, data[8..]) catch |e| return .{ .err = udpErrno(e) };
+        return .{ .n = data.len };
+    }
     const dst: Name = to orelse if (names.peer_port != 0) Name{ .addr = names.peer_addr, .port = names.peer_port } else return .{ .err = .DESTADDRREQ };
     if (dst.port == 0) return .{ .err = .INVAL };
     stack.udpSendFrom(u, if (dst.addr == 0) packet.ip(127, 0, 0, 1) else dst.addr, dst.port, data) catch |e| return .{ .err = udpErrno(e) };

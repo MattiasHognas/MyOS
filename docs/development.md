@@ -180,7 +180,7 @@ window. Keys come from the QEMU window (PS/2 keyboard) and from the serial
 line (your terminal). `init` starts the shell (`/bin/sh`): pipelines,
 redirection, `;`, `&&`, `||`, quotes and `$VARIABLES`; `cd`, `pwd`,
 `export` and `exit` built in, and `ls`, `cat`, `echo`, `mkdir`, `rm`,
-`ps`, `wc`, `head`, `nc`, `curl` and the rest in `/usr/bin` (`app/bin/`). When
+`ps`, `wc`, `head`, `nc`, `curl`, `ping` and the rest in `/usr/bin` (`app/bin/`). When
 the shell ends, `init` starts a new one. Quit QEMU by closing the window,
 or with Ctrl+A X on the serial line.
 
