@@ -41,3 +41,12 @@ pub fn first() ?*const Device {
 pub fn deliver(dev: *const Device, frame: []const u8) void {
     if (receiver) |r| r(dev, frame);
 }
+
+/// Who is told when a device's link goes down or comes up (the stack): on
+/// the device's thread, with no lock held.
+pub var link_listener: ?*const fn (dev: *const Device, up: bool) void = null;
+
+/// From a driver: `dev`'s link went down (`up` false) or came up.
+pub fn linkChanged(dev: *const Device, up: bool) void {
+    if (link_listener) |f| f(dev, up);
+}

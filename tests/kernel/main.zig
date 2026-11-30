@@ -276,6 +276,21 @@ fn networkPing() TestError!void {
     try expectChecks("network ping", helpers.networkPing());
 }
 
+/// The card under a flood from the host: NAPI's budget, its interrupt off
+/// and on again, other threads of its CPU running; a TCP stream whole.
+fn networkRxFlood() TestError!void {
+    try expectChecks("receive flood", helpers.networkRxFlood());
+    try expectChecks("receive stream", helpers.networkRxStream());
+    try check(helpers.networkTcpSettled());
+}
+
+/// The card's link down and up: the stack told, a datagram and a TCP
+/// connection through it, the lease renewed.
+fn networkLinkChange() TestError!void {
+    try expectChecks("link change", helpers.networkLinkChange());
+    try check(helpers.networkTcpSettled());
+}
+
 /// TCP with the host: out and back through an echo server, a refusal, a
 /// connection from the host accepted and answered.
 fn networkTcp() TestError!void {
@@ -3428,10 +3443,18 @@ fn scenarioShell() noreturn {
 /// limits it to the benchmarks whose name has it in.
 fn scenarioBench(only: []const u8) noreturn {
     _ = helpers.setOthersParked(false);
-    const p = process.spawnPath("/usr/bin/bench", .{ .argv = &.{ "bench", only } }) catch |e|
+    // With a card and a peer on the host (`run.sh` starts one), the
+    // address QEMU's network has for us, and the peer's port for the
+    // benchmark of receiving.
+    var port_buf: [16]u8 = undefined;
+    const port: [:0]const u8 = if (root.kernel.net.netdev.first() != null) helpers.tcpEchoPort(&port_buf) orelse "" else "";
+    if (port.len != 0) helpers.useQemuAddress();
+    const p = process.spawnPath("/usr/bin/bench", .{ .argv = &.{ "bench", only, port } }) catch |e|
         panicFmt("bench scenario: cannot start /usr/bin/bench: {s}", .{@errorName(e)});
     const code = process.wait(p);
-    var line: [64]u8 = undefined;
+    const card = root.drivers.virtio_net.stats;
+    var line: [200]u8 = undefined;
+    if (port.len != 0) serial.puts(std.fmt.bufPrint(&line, "bench,note,virtio-net: {d} frames received, {d} interrupts, {d} rounds, {d} with the budget used, interrupt off {d} times\n", .{ card.frames, card.interrupts, card.rounds, card.budget_spent, card.irq_off }) catch unreachable);
     serial.puts(std.fmt.bufPrint(&line, "MYOS_BENCH_DONE status={d}\n", .{code}) catch unreachable);
     qemu_exit.exit(if (code == 0) 0 else 1);
 }
@@ -3978,6 +4001,8 @@ fn runCases() noreturn {
         .{ .name = "sockets: listen, accept, connect, data, poll and epoll, refusals, over loopback and to the host (ring 3)", .func = socketsProgram },
         .{ .name = "SO_REUSEPORT: listeners sharing a port, connections spread over them, none lost when one closes; a connection shared by three processes (ring 3)", .func = reusePortProgram },
         .{ .name = "UDP longer than a frame: whole over loopback, in fragments to the host and back, put together in any order, dropped on overlap", .func = networkUdpLarge },
+        .{ .name = "the card under a flood from the host: frames taken a budget of 64 at a time, its interrupt off and on again, other threads of its CPU in between; a TCP stream whole", .func = networkRxFlood },
+        .{ .name = "the card's link down and up: told by interrupt, ARP forgotten, a datagram reported sent and lost, a TCP connection sending again at once and living on, the lease renewed", .func = networkLinkChange },
         .{ .name = "the network as a grant: only what was allowed, for a process and its children; never widened (ring 3)", .func = networkGrant },
         .{ .name = "Unix-domain sockets: pairs, paths and abstract names, datagrams, credentials, epoll (ring 3)", .func = unixSockets },
         .{ .name = "messages in pieces and several at once: sendmsg, recvmsg, sendmmsg, recvmmsg, FIONREAD, recvmmsg's timeout, MSG_TRUNC, IP_PKTINFO (ring 3)", .func = socketMessages },

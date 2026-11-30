@@ -151,7 +151,9 @@ boot() {
     # The suites talk with the host (`tools/net-peer`, built by `zig
     # build`): echo servers there, whose port the kernel is told, and a
     # caller and a web client that connect to a port QEMU forwards to the
-    # guest's 8080.
+    # guest's 8080. QEMU's monitor (QMP) listens on a port the peer chose,
+    # for the peer to take the card's link down and up when the kernel
+    # asks it to.
     local forward="" peer_args=() peer_pid=""
     if [[ "$told" == tests* && -x zig-out/bin/net-peer ]]; then
         rm -f "$dir/peer.ports" "$dir/peer.log"
@@ -160,10 +162,11 @@ boot() {
         local waited=0
         while [[ ! -s "$dir/peer.ports" ]] && ((waited++ < 100)); do sleep 0.05; done
         if [[ -s "$dir/peer.ports" ]]; then
-            local echo_port forwarded_port
-            read -r echo_port forwarded_port <"$dir/peer.ports"
+            local echo_port forwarded_port monitor_port
+            read -r echo_port forwarded_port monitor_port <"$dir/peer.ports"
             forward=",hostfwd=tcp:127.0.0.1:$forwarded_port-:8080"
-            peer_args=(-fw_cfg "name=opt/myos/tcp_echo_port,string=$echo_port")
+            peer_args=(-fw_cfg "name=opt/myos/tcp_echo_port,string=$echo_port"
+                -qmp "tcp:127.0.0.1:$monitor_port,server=on,wait=off")
         fi
     fi
 
@@ -338,6 +341,9 @@ expect_case_output() {
         grep -qx 'echo: 307200 bytes' "$peer_log" 2>/dev/null || fail "the host's echo server did not see 300 KiB come and go ($peer_log: $(tr '\n' ';' <"$peer_log" 2>/dev/null))"
         grep -qx 'caller: ok' "$peer_log" 2>/dev/null || fail "the host's caller got no answer from the kernel ($peer_log)"
         grep -qx 'udp echo: datagram 3, 1472 bytes' "$peer_log" 2>/dev/null || fail "the host's UDP echo did not see three datagrams ($peer_log)"
+        grep -qx 'udp flood: 300 datagrams of 256 bytes' "$peer_log" 2>/dev/null || fail "the host did not flood the card with datagrams ($peer_log)"
+        grep -qx 'source: 262144 bytes' "$peer_log" 2>/dev/null || fail "the host's source did not send 256 KiB ($peer_log)"
+        grep -qx 'link: down for 1000 ms, up again' "$peer_log" 2>/dev/null || fail "the host did not take the card's link down and up through QEMU's monitor ($peer_log: $(grep '^link' "$peer_log" 2>/dev/null | tr '\n' ';'))"
         # The fourth, from ring 3, and one from the kernel's own case: in fragments.
         grep -qx 'udp echo: datagram 4, 20000 bytes' "$peer_log" 2>/dev/null || fail "the host's UDP echo did not get a datagram of 20000 bytes in fragments ($peer_log)"
         grep -qx 'udp echo: datagram 5, 20000 bytes' "$peer_log" 2>/dev/null || fail "the host's UDP echo did not get the kernel's datagram of 20000 bytes ($peer_log)"
