@@ -21,8 +21,9 @@ it. A page is *clean* (as on the disk), *dirty* (written, not yet on the
 disk), *being written back*, or *failed* (its write-back failed).
 
 The other filesystems keep their files in memory only and lose them at
-power-off: the system image, `/tmp`. FAT32 and EROFS volumes are
-read-only.
+power-off: the system image, `/tmp`. EROFS volumes are read-only. FAT32
+volumes (for exchanging files) can be written, with weaker promises: see
+"FAT32" at the end.
 
 ## What `write` returning means
 
@@ -168,3 +169,53 @@ What it holds is in `/proc/meminfo`: `Buffers` (block devices' pages,
 myfs volumes' included), `Cached` (files' own pages: none yet), `Dirty`
 (failed pages included) and `Writeback`; its clean pages count as
 `MemAvailable`.
+
+## FAT32
+
+A FAT32 volume (`mount(2)` type `"vfat"`, read-write unless `MS_RDONLY`)
+is for exchanging files with other systems, not for a program's own data
+(decision 3). FAT has no journal and no copy-on-write, so it promises
+less than myfs, and says so here. The code is `src/kernel/fs/fat32.zig`
+(the order of writes, its rules at the top of the file) and
+`src/kernel/fs/fatfs.zig` (the mount, through the same page cache).
+
+- **`write` returning** means the data is in the cache, as on myfs. The
+  file's new size and first cluster are in memory until the file is
+  committed: by `fsync`, `fdatasync`, `sync`, `syncfs`, `fsync` of a
+  directory, unmounting, or the committer thread 5 seconds after the
+  first change since it last ran.
+- **`fsync` returning 0** means the file's data, its clusters, its size
+  and its name are on the medium (the volume's writes so far, flushed).
+- **What a crash can do.** Every change is ordered so that a crash cuts
+  short only that change: a directory entry never points at a free
+  cluster or at data not yet on the disk; a cluster is never freed while
+  an entry on the disk still points at it, so no crash makes two files
+  share a cluster; a directory grows only into a cluster already zeroed
+  on the disk. What a crash can leave: a file written since its last
+  commit at its old size, or with more clusters than its size (the old
+  contents to `fsck.fat`, which gives the old size back); a file being
+  made, missing or empty; clusters in use by no file (lost: `fsck.fat`
+  frees them; nothing else is touched). The FAT's clean-unmount bit is
+  cleared on the disk before the first change of a mount, and set again
+  after the last flush of a clean unmount, so Windows and Linux know to
+  check a volume that was not.
+- **`rename` is not atomic.** The new name is written (or the replaced
+  file's entry takes the renamed one's place), flushed, and only then is
+  the old name removed: a crash between leaves the file under both names,
+  which `fsck.fat` reports as two files sharing clusters, but never under
+  neither. "Write a temporary file, rename it over the old one" is
+  **not** safe on FAT, as it is not on Linux's `vfat`.
+- **A file removed while open** keeps its clusters until it is closed; a
+  crash meanwhile leaves them lost (FAT has no list of such files).
+- **A disk that fails**: the write or flush that fails makes the volume
+  refuse every change and every `fsync` and `syncfs` after it (`EIO`)
+  until it is mounted again; reads go on.
+
+This is tested on the host (`tests/host/fat32_write_test.zig`): every
+crash state of a file grown and cut short, files and directories made,
+a file removed, one renamed over another, a directory moved and one
+grown, replayed as `tools/crash-replay` replays the QEMU runs, and each
+checked for the promises above (about 1900 states); with any one of the
+flushes the rules need taken away, the replay refuses states. Linux's
+`fsck.fat` checks what MyOS wrote, on the host and on the disk every
+QEMU scenario leaves behind.

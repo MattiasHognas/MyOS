@@ -5335,17 +5335,16 @@ fn sysSetgroups(size: u64, list: u64) u64 {
     return 0;
 }
 
-/// `mount(source, target, type, flags, data)`: mount the FAT32 ("vfat",
-/// `fs/fatfs.zig`) or EROFS ("erofs", `fs/erofsfs.zig`) volume on the
-/// block device `source` at the directory `target`, read-only, or the
-/// myfs one ("myfs", `fs/myfsfs.zig`), read-write unless `MS_RDONLY`
-/// asks for read-only (`EROFS` for read-write on a device that cannot be
-/// written). The source
-/// is "/dev/" and the name the block layer gave the device
+/// `mount(source, target, type, flags, data)`: mount the EROFS ("erofs",
+/// `fs/erofsfs.zig`) volume on the block device `source` at the directory
+/// `target`, read-only, or the myfs ("myfs", `fs/myfsfs.zig`) or FAT32
+/// ("vfat", `fs/fatfs.zig`) one, read-write unless `MS_RDONLY` asks for
+/// read-only (`EROFS` for read-write on a device that cannot be written).
+/// The source is "/dev/" and the name the block layer gave the device
 /// (`/dev/nvme0n1p2`), as `mount(8)` passes it; there are no device files
 /// yet, so the name is not looked up as a path. Another type is `ENODEV`;
-/// `MS_RDONLY` is needed for the first two (`EROFS` without
-/// it: they cannot be written), and a flag beyond those that ask for no more than that is
+/// `MS_RDONLY` is needed for EROFS (`EROFS` without it: it cannot be
+/// written), and a flag beyond those that ask for no more than that is
 /// `EINVAL` (no remount, bind or move); `data` (the options) is not
 /// looked at. Only for user 0 seeing the whole filesystem (`EPERM`; Linux
 /// needs `CAP_SYS_ADMIN`): mounts are seen by every process, so one in a
@@ -5368,7 +5367,7 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
     const bits = if (flags & abi.MS.MGC_MASK == abi.MS.MGC_VAL) flags & ~@as(u64, abi.MS.MGC_MASK) else flags;
     if (bits & ~@as(u64, abi.MS.ACCEPTED) != 0) return err(.INVAL);
     const read_only = bits & abi.MS.RDONLY != 0;
-    if (!read_only and kind != .myfs) return err(.ROFS);
+    if (!read_only and kind == .erofs) return err(.ROFS);
     const source_len = uaccess.copyStringFromUser(&text, source_ptr) catch |e| return switch (e) {
         error.Fault => err(.FAULT),
         error.TooLong => err(.NOENT),
@@ -5395,7 +5394,7 @@ const MountType = enum { vfat, erofs, myfs };
 /// the path and the names.
 noinline fn mountAs(kind: MountType, device: []const u8, target: []const u8, read_only: bool) u64 {
     const mounted = switch (kind) {
-        .vfat => fatfs.mount(device, target),
+        .vfat => fatfs.mount(device, target, read_only),
         .erofs => erofsfs.mount(device, target),
         .myfs => myfsfs.mount(device, target, read_only),
     };

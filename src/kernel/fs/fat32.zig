@@ -1,4 +1,5 @@
-//! FAT32, read: what is on a volume, checked as it is read.
+//! FAT32: what is on a volume, checked as it is read, and changed in an
+//! order that keeps a crash to the file being changed.
 //!
 //! For exchanging files with other systems (the EFI system partition, USB
 //! sticks), not as the system's own filesystem (`docs/design-beyond-linux.md`,
@@ -16,20 +17,57 @@
 //! the volume is ever asked of the disk: every sector number is compared
 //! with the volume's size, which was compared with the disk's.
 //!
-//! What is kept between calls (decision 3: no cache of the disk, the page
-//! cache of 11.4 will be it): one window of the FAT (up to 4 KiB, 1024
+//! What is kept between calls: one window of the FAT (up to 4 KiB, 1024
 //! entries), one sector of data or directory, and where the last walk along
 //! a chain got to. Enough that reading a file from start to end reads each
 //! FAT sector once and each data sector once, however small the pieces it is
-//! read in (the kernel's `read` moves 256 bytes at a time); nothing else.
-//! The volume is mounted read-only, so what these hold cannot go stale
-//! through it.
+//! read in; nothing else. Every change goes through them, so they never go
+//! stale (the kernel reads the disk through its page cache below this).
+//!
+//! **Writing** (`startWriting`; the "Writing" part below). FAT has no
+//! journal, so a crash can always cut a change short; what this keeps is
+//! that it cuts short only the change it was in, by never letting a block
+//! reach the medium before what it relies on. `Disk.flush` is the
+//! barrier: everything written before it is on the medium when it
+//! returns. The rules:
+//!
+//! 1. A directory entry that points at clusters is written only once the
+//!    clusters' contents and their FAT entries are on the medium (a flush
+//!    first, if anything was written since the last). So an entry never
+//!    points at a free cluster or at data not yet there.
+//! 2. Clusters are freed only once the entries that stopped pointing at
+//!    them are on the medium. So a crash never leaves a freed cluster in
+//!    a file, where a later allocation would give it to two.
+//! 3. A cluster a directory grows by is zeroed, and that is on the medium,
+//!    before the FAT links it into the directory.
+//! 4. A file's new size and first cluster are kept in memory (`File`) and
+//!    written to its entry at `commitFile` (`fsync`, the kernel's
+//!    committer, unmounting), by rule 1 after its data. A file's chain is
+//!    therefore never shorter than its size on the medium; after a crash
+//!    while it grew it may be longer (`fsck.fat` gives the old size back).
+//! 5. A rename writes the new name (or the replaced file's entry) first,
+//!    then a flush, then takes the old name away: a crash between leaves
+//!    both names on the one file (`fsck.fat` reports them as sharing
+//!    clusters), never neither. It is not atomic, and this is written down
+//!    (`docs/persistence.md`).
+//! 6. Both FATs are written alike (the second is a copy, unless the boot
+//!    sector says only one is kept). The FAT's clean-unmount bit is
+//!    cleared, and on the medium, before the first change, and set again
+//!    after the last flush of a clean unmount, if it was set when the
+//!    volume was opened. The FSInfo sector's free count is a hint, written
+//!    when the volume is synced; a volume that was not cleanly unmounted
+//!    has its free clusters counted instead.
+//!
+//! A failed write or flush makes the volume refuse every change after it,
+//! and every `commitFile` and `sync` say `error.Io` (`failed`), until it
+//! is opened again.
 //!
 //! The caller keeps one call at a time on a volume (the kernel's
 //! `fatfs.zig` has a mutex around it): the buffers are the volume's.
 //! No kernel dependencies, so it is tested on the host
 //! (`tests/host/fat32_test.zig`), against images `tools/mkfat` makes and
-//! ones Linux's `mkfs.fat` and `mcopy` make.
+//! ones Linux's `mkfs.fat` and `mcopy` make, with `fsck.fat` reading what
+//! this writes, and with every crash state of its writes replayed.
 
 const std = @import("std");
 
@@ -49,6 +87,14 @@ pub const ENTRY_MASK = 0x0FFF_FFFF;
 /// 0x0FFFFFF8 ..= 0x0FFFFFFF ends a chain).
 pub const BAD = 0x0FFF_FFF7;
 pub const EOC = 0x0FFF_FFF8;
+/// The end-of-chain mark written (what `mkfs.fat` and Linux write).
+pub const END = 0x0FFF_FFFF;
+/// FAT[1]'s bit that says the volume was cleanly unmounted (fatgen103,
+/// "ClnShutBitMask"); the bit below it, "no I/O errors", is left alone.
+pub const CLEAN_BIT = 0x0800_0000;
+/// Numeric tails of made short names are looked for below this (`~1` to
+/// `~16383`, more than Linux's `~999999` will ever be needed for).
+pub const MAX_TAIL = 16384;
 /// The most entries a directory may have (2 MiB of them): a directory's
 /// chain is not followed further.
 pub const MAX_DIR_ENTRIES = 65536;
@@ -124,6 +170,12 @@ pub const Disk = struct {
     block_size: u32,
     blocks: u64,
     read: *const fn (ctx: *const anyopaque, lba: u64, count: u32, buf: []u8) error{Io}!void,
+    /// Write `count` blocks at `lba` from `data`; null for a disk that
+    /// cannot be written (`startWriting` refuses it).
+    write: ?*const fn (ctx: *const anyopaque, lba: u64, count: u32, data: []const u8) error{Io}!void = null,
+    /// When it returns, everything written before is on the medium (the
+    /// barrier of the write order). Null: there is nothing to wait for.
+    flush: ?*const fn (ctx: *const anyopaque) error{Io}!void = null,
 };
 
 /// Why a volume is not opened.
@@ -160,7 +212,26 @@ pub const Error = error{
     NotDirectory,
     /// A part of the path is longer than a name can be.
     NameTooLong,
+    // What only a change can meet.
+    /// Something has that name already.
+    Exists,
+    /// A directory that still holds something.
+    NotEmpty,
+    /// A directory where a file is needed.
+    IsDirectory,
+    /// The volume is full (or a directory has as many entries as FAT
+    /// allows, or no short name is left for a long one).
+    NoSpace,
+    /// Larger than a FAT file can be (4 GiB less a byte).
+    TooLarge,
+    /// A name FAT cannot hold, or a directory moved into itself.
+    Invalid,
+    /// The volume is not being written (`startWriting`).
+    ReadOnly,
 };
+
+/// The largest file FAT can hold.
+pub const MAX_FILE: u64 = 0xFFFF_FFFF;
 
 pub const Kind = enum { file, directory };
 
@@ -186,6 +257,12 @@ pub const Entry = struct {
     /// volume's start: different for every file, and the same each time
     /// (an inode number). 0 for the root directory, which has no entry.
     location: u64,
+    /// The first cluster of the directory it is in (0 for the root
+    /// directory itself), its short entry's place there (in entries), and
+    /// how many long-name entries come right before it.
+    dir: u32 = 0,
+    slot: u32 = 0,
+    long_slots: u8 = 0,
 
     pub fn shortName(e: *const Entry) []const u8 {
         return e.short[0..e.short_len];
@@ -250,6 +327,39 @@ pub const Volume = struct {
     /// Room for a name while a path is looked up.
     name_buf: [MAX_NAME_UTF8]u8 = undefined,
 
+    // Writing (`startWriting`).
+    /// Changes may be made.
+    writable: bool = false,
+    /// A write or flush failed: no more changes, every sync says `Io`.
+    failed: bool = false,
+    /// Every FAT is written (false: the boot sector says only the active
+    /// one is kept).
+    mirrored: bool = true,
+    /// The FSInfo sector (0: none, or not a good one) and its hint of
+    /// where to look for a free cluster.
+    fsinfo_at: u32 = 0,
+    next_free: u32 = 2,
+    /// Free clusters, when known (from FSInfo on a clean volume, or
+    /// counted); kept as clusters are taken and freed.
+    free_count: ?u32 = null,
+    /// The time of the changes being made, in nanoseconds since 1970
+    /// (UTC): the caller sets it before each call.
+    now: i64 = FAT_EPOCH,
+    /// Written since the last flush: contents and FAT entries (`data`),
+    /// directory entries (`entries`). Rule 1 waits for the first, rule 2
+    /// for both.
+    unflushed_data: bool = false,
+    unflushed_entries: bool = false,
+    /// The sectors of `fat_buf` changed and not yet written (bit i: the
+    /// i-th sector of the window).
+    fat_dirty: u8 = 0,
+    /// Device writes and flushes made: for tests.
+    writes: u64 = 0,
+    flushes: u64 = 0,
+    /// A name being made, in UTF-16 units; numeric tails taken (`~N`).
+    units: [MAX_LONG_NAME]u16 = undefined,
+    tails: [MAX_TAIL / 64]u64 = undefined,
+
     /// Open the volume on `disk`: read and check its boot sector, its
     /// FSInfo sector and its backup boot sector. `v` is filled in place.
     pub fn open(v: *Volume, disk: Disk) OpenError!void {
@@ -277,6 +387,18 @@ pub const Volume = struct {
         v.hint = .{};
         v.fat_len = 0;
         v.sector_at = null;
+        v.writable = false;
+        v.failed = false;
+        v.mirrored = true;
+        v.fsinfo_at = 0;
+        v.next_free = 2;
+        v.free_count = null;
+        v.now = FAT_EPOCH;
+        v.unflushed_data = false;
+        v.unflushed_entries = false;
+        v.fat_dirty = 0;
+        v.writes = 0;
+        v.flushes = 0;
         if (disk.block_size < MIN_SECTOR or disk.block_size > MAX_SECTOR or !std.math.isPowerOfTwo(disk.block_size)) return error.Unsupported;
         if (disk.blocks == 0) return error.NotFat;
         const b = v.sector_buf[0..disk.block_size];
@@ -360,6 +482,7 @@ pub const Volume = struct {
         v.fat_count = fats;
         v.fat_sectors = fat_size;
         v.active_fat = active;
+        v.mirrored = flags & 0x80 == 0;
         v.root_cluster = root_c;
         v.total_sectors = total;
         v.data_start = @intCast(meta); // below `total`
@@ -379,6 +502,9 @@ pub const Volume = struct {
         if (at == 0 or at >= v.reserved) return null;
         const s = v.sector(at) catch return null;
         if (get(u32, s, fsinfo.lead) != fsinfo.LEAD_SIG or get(u32, s, fsinfo.struc) != fsinfo.STRUC_SIG or get(u32, s, fsinfo.trail) != fsinfo.TRAIL_SIG) return null;
+        v.fsinfo_at = at;
+        const next = get(u32, s, fsinfo.next);
+        if (v.validCluster(next)) v.next_free = next;
         const free = get(u32, s, fsinfo.free);
         return if (free <= v.cluster_count) free else null;
     }
@@ -436,6 +562,7 @@ pub const Volume = struct {
         const rel = byte / v.bytes_per_sector; // below `fat_sectors`: checked when opened
         const s = fat_start + rel;
         if (v.fat_len == 0 or s < v.fat_first or s >= v.fat_first + v.fat_len) {
+            try v.writeFatWindow();
             const per_window: u32 = MAX_SECTOR / v.bytes_per_sector;
             const first_rel = rel - rel % per_window;
             const len: u32 = @intCast(@min(per_window, v.fat_sectors - first_rel));
@@ -558,6 +685,9 @@ pub const Volume = struct {
         out.ctime = FAT_EPOCH;
         out.atime = FAT_EPOCH;
         out.location = 0;
+        out.dir = 0;
+        out.slot = 0;
+        out.long_slots = 0;
     }
 
     /// The next entry of the directory whose chain starts at `dir`, from
@@ -615,6 +745,9 @@ pub const Volume = struct {
             if (want == .dotdot) {
                 if (dot != 2) continue;
                 v.fill(out, e, s, byte, "..");
+                out.dir = dir;
+                out.slot = slot;
+                out.long_slots = 0;
                 out.short_len = 0;
                 return true;
             }
@@ -624,6 +757,9 @@ pub const Volume = struct {
             const long_name = if (pieces.complete(e)) v.longName(pieces, name_buf) else null;
             const name = long_name orelse copyName(name_buf, short) orelse continue;
             v.fill(out, e, s, byte, name);
+            out.dir = dir;
+            out.slot = slot;
+            out.long_slots = if (pieces.complete(e)) pieces.count else 0;
             out.short_len = @intCast(short_len);
             return true;
         }
@@ -714,6 +850,768 @@ pub const Volume = struct {
             try v.findInto(out.first_cluster, part, out);
         }
         if (out.kind == .directory and !v.validCluster(out.first_cluster)) return error.Damaged;
+    }
+
+    // -----------------------------------------------------------------
+    // Writing (the rules are at the top of the file)
+
+    /// Begin changing the volume: the clean-unmount bit cleared, and that
+    /// on the medium, before anything else is written (rule 6).
+    /// `error.ReadOnly` for a disk that cannot be written.
+    pub fn startWriting(v: *Volume) Error!void {
+        if (v.disk.write == null) return error.ReadOnly;
+        if (v.writable) return;
+        v.writable = true;
+        // Kept from here on as clusters come and go; counted when first
+        // asked for if the hint cannot be believed.
+        v.free_count = if (v.dirty) null else v.free_hint;
+        if (!v.dirty) {
+            const second = try v.fatEntry(1);
+            try v.setFat(1, second & ~@as(u32, CLEAN_BIT));
+            try v.barrier();
+        }
+    }
+
+    /// Stop changing the volume (a clean unmount): everything on the
+    /// medium, the FSInfo hint written, and the clean-unmount bit set again
+    /// if it was set when the volume was opened (rule 6). The caller has
+    /// committed its files (`commitFile`) first.
+    pub fn finish(v: *Volume) Error!void {
+        if (!v.writable) return;
+        try v.sync();
+        if (!v.dirty) {
+            const second = try v.fatEntry(1);
+            try v.setFat(1, second | CLEAN_BIT);
+            try v.barrier();
+        }
+        v.writable = false;
+    }
+
+    /// Everything written so far on the medium, with the FSInfo sector's
+    /// hint brought up to date; `error.Io` if this, or any write since the
+    /// volume was opened, failed. Files' entries are `commitFile`'s.
+    pub fn sync(v: *Volume) Error!void {
+        if (v.failed) return error.Io;
+        if (!v.writable) return;
+        try v.writeFsInfo();
+        try v.barrier();
+    }
+
+    fn mayWrite(v: *const Volume) Error!void {
+        if (!v.writable) return error.ReadOnly;
+        if (v.failed) return error.Io;
+    }
+
+    /// Something written (or in the FAT window) that a directory entry
+    /// pointing at clusters must wait for (rule 1).
+    fn dataPending(v: *const Volume) bool {
+        return v.unflushed_data or v.fat_dirty != 0;
+    }
+
+    const Class = enum { data, entries };
+
+    /// Write `count` volume sectors from sector `n`. Never past the volume.
+    fn writeSectors(v: *Volume, n: u64, count: u32, data: []const u8, class: Class) Error!void {
+        if (v.failed) return error.Io;
+        const end = std.math.add(u64, n, count) catch return error.Damaged;
+        if (count == 0 or end > v.total_sectors) return error.Damaged;
+        std.debug.assert(data.len == @as(usize, count) * v.bytes_per_sector);
+        const w = v.disk.write orelse return error.ReadOnly;
+        switch (class) {
+            .data => v.unflushed_data = true,
+            .entries => v.unflushed_entries = true,
+        }
+        v.writes += 1;
+        if (v.sector_at) |at| {
+            if (at >= n and at < end and @intFromPtr(data.ptr) != @intFromPtr(&v.sector_buf)) v.sector_at = null;
+        }
+        w(v.disk.ctx, n * v.blocks_per_sector, count * v.blocks_per_sector, data) catch {
+            v.failed = true;
+            v.sector_at = null;
+            return error.Io;
+        };
+    }
+
+    /// The barrier: the FAT window's changes written, then the disk
+    /// flushed if anything was written since the last flush.
+    pub fn barrier(v: *Volume) Error!void {
+        try v.writeFatWindow();
+        if (!v.unflushed_data and !v.unflushed_entries) return;
+        if (v.failed) return error.Io;
+        if (v.disk.flush) |f| {
+            v.flushes += 1;
+            f(v.disk.ctx) catch {
+                v.failed = true;
+                return error.Io;
+            };
+        }
+        v.unflushed_data = false;
+        v.unflushed_entries = false;
+    }
+
+    /// The changed sectors of the FAT window, written to every FAT kept.
+    fn writeFatWindow(v: *Volume) Error!void {
+        if (v.fat_dirty == 0) return;
+        const active_start: u64 = v.reserved + @as(u64, v.active_fat) * v.fat_sectors;
+        const rel = v.fat_first - active_start;
+        const bps = v.bytes_per_sector;
+        var i: u32 = 0;
+        while (i < v.fat_len) : (i += 1) {
+            if (v.fat_dirty & (@as(u8, 1) << @intCast(i)) == 0) continue;
+            const data = v.fat_buf[i * bps ..][0..bps];
+            var f: u32 = 0;
+            while (f < v.fat_count) : (f += 1) {
+                if (!v.mirrored and f != v.active_fat) continue;
+                try v.writeSectors(v.reserved + @as(u64, f) * v.fat_sectors + rel + i, 1, data, .data);
+            }
+        }
+        v.fat_dirty = 0;
+    }
+
+    /// Set the FAT's entry for cluster `c` to `value`, keeping its high 4
+    /// bits (fatgen103: they are reserved). Written by the next barrier or
+    /// when the window moves.
+    fn setFat(v: *Volume, c: u32, value: u32) Error!void {
+        _ = try v.fatEntry(c); // the window holds it now
+        const byte: u64 = @as(u64, c) * 4;
+        const fat_start: u64 = v.reserved + @as(u64, v.active_fat) * v.fat_sectors;
+        const s = fat_start + byte / v.bytes_per_sector;
+        const i: u32 = @intCast(s - v.fat_first);
+        const at: usize = @intCast(@as(u64, i) * v.bytes_per_sector + byte % v.bytes_per_sector);
+        const old = get(u32, &v.fat_buf, at);
+        put(u32, &v.fat_buf, at, (old & ~@as(u32, ENTRY_MASK)) | (value & ENTRY_MASK));
+        v.fat_dirty |= @as(u8, 1) << @intCast(i);
+    }
+
+    /// The FSInfo sector's free count (0xFFFFFFFF: not known) and where to
+    /// look for a free cluster: a hint (rule 6).
+    fn writeFsInfo(v: *Volume) Error!void {
+        if (v.fsinfo_at == 0) return;
+        _ = try v.sector(v.fsinfo_at);
+        const buf = v.sector_buf[0..v.bytes_per_sector];
+        put(u32, buf, fsinfo.free, v.free_count orelse 0xFFFF_FFFF);
+        put(u32, buf, fsinfo.next, v.next_free);
+        try v.writeSectors(v.fsinfo_at, 1, buf, .entries);
+    }
+
+    /// The volume's free clusters: the FSInfo hint of a cleanly unmounted
+    /// volume, or else counted (once; then kept up to date).
+    pub fn freeClusters(v: *Volume) Error!u32 {
+        if (v.free_count) |n| return n;
+        if (!v.dirty) if (v.free_hint) |n| {
+            v.free_count = n;
+            return n;
+        };
+        var n: u32 = 0;
+        var c: u32 = 2;
+        while (c <= v.cluster_count + 1) : (c += 1) {
+            if (try v.fatEntry(c) == 0) n += 1;
+        }
+        v.free_count = n;
+        return n;
+    }
+
+    /// A free cluster, taken and marked as the end of a chain: looked for
+    /// from the hint on, once round the volume.
+    fn takeCluster(v: *Volume) Error!u32 {
+        const top = v.cluster_count + 1;
+        var c: u32 = if (v.validCluster(v.next_free)) v.next_free else 2;
+        var left = v.cluster_count;
+        while (left > 0) : (left -= 1) {
+            if (try v.fatEntry(c) == 0) {
+                try v.setFat(c, END);
+                v.next_free = if (c == top) 2 else c + 1;
+                if (v.free_count) |*n| n.* -|= 1;
+                return c;
+            }
+            c = if (c == top) 2 else c + 1;
+        }
+        if (v.free_count) |*n| n.* = 0;
+        return error.NoSpace;
+    }
+
+    const Chain = struct { first: u32 = 0, last: u32 = 0, count: u32 = 0 };
+
+    /// A new chain of up to `want` clusters (fewer when the volume is full),
+    /// that nothing points at yet.
+    fn takeChain(v: *Volume, want: u32) Error!Chain {
+        var ch: Chain = .{};
+        while (ch.count < want) {
+            const c = v.takeCluster() catch |e| {
+                if (e == error.NoSpace) break;
+                return e;
+            };
+            if (ch.last != 0) try v.setFat(ch.last, c) else ch.first = c;
+            ch.last = c;
+            ch.count += 1;
+        }
+        return ch;
+    }
+
+    /// Free the chain from `start` now: for clusters that nothing on the
+    /// medium points at. A damaged chain is freed as far as it is sound.
+    fn freeChainNow(v: *Volume, start: u32) Error!void {
+        var c = start;
+        var left: u64 = v.cluster_count;
+        while (left > 0 and v.validCluster(c)) : (left -= 1) {
+            const n = try v.fatEntry(c);
+            if (n == 0) break; // free already: a damaged chain ends here
+            try v.setFat(c, 0);
+            if (v.free_count) |*f| f.* +|= 1;
+            if (c < v.next_free) v.next_free = c;
+            if (n >= EOC) break;
+            c = n;
+        }
+        v.hint = .{};
+    }
+
+    /// Free the chain from `start` (0: none), once whatever stopped
+    /// pointing at it is on the medium (rule 2): a file removed while it
+    /// was open, once it is closed; a file a rename replaced.
+    pub fn freeChain(v: *Volume, start: u32) Error!void {
+        try v.mayWrite();
+        if (start == 0) return;
+        try v.barrier();
+        try v.freeChainNow(start);
+    }
+
+    /// How many clusters `f`'s size takes (at least one if it has a first
+    /// cluster); `error.Damaged` if that cannot be.
+    fn clustersOf(v: *const Volume, f: *const File) Error!u32 {
+        if (f.first_cluster == 0) return if (f.size == 0) 0 else error.Damaged;
+        if (!v.validCluster(f.first_cluster)) return error.Damaged;
+        const n: u32 = @intCast(@max(1, (@as(u64, f.size) + v.cluster_bytes - 1) / v.cluster_bytes));
+        return if (n > v.cluster_count) error.Damaged else n;
+    }
+
+    /// Write `data` at `offset` of the file `f`, the gap between its end
+    /// and `offset` (if any) zeros, clusters added as needed; returns the
+    /// bytes written, fewer than asked when the volume fills up
+    /// (`error.NoSpace` if none). `f` is changed in memory and is `stale`
+    /// until `commitFile` (rule 4).
+    pub fn writeFile(v: *Volume, f: *File, offset: u64, data: []const u8) Error!usize {
+        try v.mayWrite();
+        if (data.len == 0) return 0;
+        if (offset >= MAX_FILE) return error.TooLarge;
+        const len: u32 = @intCast(@min(data.len, MAX_FILE - offset));
+        if (offset > f.size) {
+            const gap: u32 = @intCast(offset - f.size);
+            if (try v.fillFile(f, f.size, gap, null) != gap) return error.NoSpace;
+        }
+        const n = try v.fillFile(f, @intCast(offset), len, data[0..len]);
+        return if (n == 0) error.NoSpace else n;
+    }
+
+    /// Write `len` bytes of `data` (zeros if null) at `offset`, at most the
+    /// file's size, adding clusters as needed; how many were written.
+    fn fillFile(v: *Volume, f: *File, offset: u32, len: u32, data: ?[]const u8) Error!u32 {
+        const cb = v.cluster_bytes;
+        const have = try v.clustersOf(f);
+        const end: u64 = @as(u64, offset) + len;
+        const need: u32 = @intCast((end + cb - 1) / cb);
+        var room: u64 = end;
+        if (need > have) {
+            const last: u32 = if (have == 0) 0 else (try v.clusterAt(f.first_cluster, have - 1)) orelse return error.Damaged;
+            // A chain longer than its size is not grown.
+            if (last != 0 and try v.nextCluster(last) != null) return error.Damaged;
+            const got = try v.takeChain(need - have);
+            if (got.count != 0) {
+                if (last != 0) try v.setFat(last, got.first) else f.first_cluster = got.first;
+            }
+            if (got.count < need - have) room = @as(u64, have + got.count) * cb;
+        }
+        if (room <= offset) return 0;
+        const n: u32 = @intCast(@min(end, room) - offset);
+        try v.putBytes(f, offset, n, data);
+        f.size = @max(f.size, offset + n);
+        f.mtime = v.now;
+        f.attributes |= ATTR.ARCHIVE;
+        f.stale = true;
+        return n;
+    }
+
+    /// The bytes of `f` from `offset` (its clusters are there): whole
+    /// sectors straight from `data`, others through the sector buffer. A
+    /// sector wholly past the file's end has nothing in it to keep, and is
+    /// not read first: what is not written of it is zeros.
+    fn putBytes(v: *Volume, f: *const File, offset: u32, n: u32, data: ?[]const u8) Error!void {
+        const cb = v.cluster_bytes;
+        const bps = v.bytes_per_sector;
+        var pos: u32 = offset;
+        var done: u32 = 0;
+        while (done < n) {
+            const c = (try v.clusterAt(f.first_cluster, pos / cb)) orelse return error.Damaged;
+            const in: u32 = pos % cb;
+            const base: u64 = pos - in; // the cluster's place in the file
+            const k: u32 = @min(n - done, cb - in);
+            const first = v.clusterSector(c);
+            var at = in;
+            const stop = in + k;
+            while (at < stop) {
+                const s = first + at / bps;
+                const in_sector = at % bps;
+                if (in_sector == 0 and stop - at >= bps) {
+                    var whole: u32 = (stop - at) / bps;
+                    const src = if (data) |d| d[done..][0 .. whole * bps] else blk: {
+                        whole = @min(whole, MAX_SECTOR / bps);
+                        break :blk zero_sector[0 .. whole * bps];
+                    };
+                    try v.writeSectors(s, whole, src, .data);
+                    done += whole * bps;
+                    at += whole * bps;
+                } else {
+                    const piece = @min(stop - at, bps - in_sector);
+                    const buf = v.sector_buf[0..bps];
+                    if (base + at - in_sector >= f.size) {
+                        v.sector_at = null;
+                        @memset(buf, 0);
+                        v.sector_at = s;
+                    } else _ = try v.sector(s);
+                    if (data) |d| @memcpy(buf[in_sector..][0..piece], d[done..][0..piece]) else @memset(buf[in_sector..][0..piece], 0);
+                    try v.writeSectors(s, 1, buf, .data);
+                    done += piece;
+                    at += piece;
+                }
+            }
+            pos += k;
+        }
+    }
+
+    /// Make `f` `size` bytes: longer with zeros, or shorter, its clusters
+    /// past the new size freed once the new size is on the medium (rule 2).
+    pub fn truncateFile(v: *Volume, f: *File, size: u64) Error!void {
+        try v.mayWrite();
+        if (size > MAX_FILE) return error.TooLarge;
+        if (size > f.size) {
+            const gap: u32 = @intCast(size - f.size);
+            if (try v.fillFile(f, f.size, gap, null) != gap) return error.NoSpace;
+            return;
+        }
+        const cb = v.cluster_bytes;
+        const have = try v.clustersOf(f);
+        const keep: u32 = @intCast((size + cb - 1) / cb);
+        f.mtime = v.now;
+        f.attributes |= ATTR.ARCHIVE;
+        f.stale = true;
+        if (keep >= have) {
+            f.size = @intCast(size);
+            return;
+        }
+        var last: u32 = 0;
+        var tail: u32 = f.first_cluster;
+        if (keep != 0) {
+            last = (try v.clusterAt(f.first_cluster, keep - 1)) orelse return error.Damaged;
+            tail = (try v.nextCluster(last)) orelse return error.Damaged;
+        }
+        f.size = @intCast(size);
+        if (keep == 0) f.first_cluster = 0;
+        // The entry with the new size and chain, on the medium, before the
+        // clusters go.
+        try v.commitFile(f);
+        try v.barrier();
+        if (last != 0) try v.setFat(last, END);
+        try v.freeChainNow(tail);
+    }
+
+    /// Write `f`'s entry, if it is behind (rule 4), after its data (rule
+    /// 1). The entry is on the medium at the next barrier (`sync`).
+    pub fn commitFile(v: *Volume, f: *File) Error!void {
+        if (!f.stale) return;
+        try v.mayWrite();
+        if (f.location != 0) {
+            if (v.dataPending()) try v.barrier();
+            const s = (f.location * ENTRY_SIZE) / v.bytes_per_sector;
+            const off: usize = @intCast((f.location * ENTRY_SIZE) % v.bytes_per_sector);
+            if (s < v.data_start) return error.Damaged;
+            _ = try v.sector(s);
+            const e = v.sector_buf[off..][0..ENTRY_SIZE];
+            const dir = e[11] & ATTR.DIRECTORY;
+            e[11] = dir | (f.attributes & (ATTR.READ_ONLY | ATTR.HIDDEN | ATTR.SYSTEM | ATTR.ARCHIVE));
+            putCluster(e, f.first_cluster);
+            put(u32, e, 28, if (dir != 0) 0 else f.size);
+            const m = stamp(f.mtime);
+            put(u16, e, 22, m.time);
+            put(u16, e, 24, m.date);
+            put(u16, e, 18, stamp(f.atime).date);
+            try v.writeSectors(s, 1, v.sector_buf[0..v.bytes_per_sector], .entries);
+        }
+        f.stale = false;
+    }
+
+    // Names and directories.
+
+    /// The next slot of directory `dir` from `cookie` (moved past it), as
+    /// its bytes in the sector buffer; null past the directory's clusters.
+    fn nextSlot(v: *Volume, dir: u32, cookie: *u64) Error!?*[ENTRY_SIZE]u8 {
+        if (cookie.* >= MAX_DIR_ENTRIES) return null;
+        const per_cluster = v.cluster_bytes / ENTRY_SIZE;
+        const slot: u32 = @intCast(cookie.*);
+        const c = (try v.clusterAt(dir, slot / per_cluster)) orelse return null;
+        const byte = (slot % per_cluster) * ENTRY_SIZE;
+        _ = try v.sector(v.clusterSector(c) + byte / v.bytes_per_sector);
+        cookie.* += 1;
+        return v.sector_buf[byte % v.bytes_per_sector ..][0..ENTRY_SIZE];
+    }
+
+    /// Put the 32 bytes `e` in slot `slot` of directory `dir`; returns the
+    /// slot's place on the volume (`Entry.location`).
+    fn putSlot(v: *Volume, dir: u32, slot: u32, e: *const [ENTRY_SIZE]u8) Error!u64 {
+        const per_cluster = v.cluster_bytes / ENTRY_SIZE;
+        const c = (try v.clusterAt(dir, slot / per_cluster)) orelse return error.Damaged;
+        const byte = (slot % per_cluster) * ENTRY_SIZE;
+        const s = v.clusterSector(c) + byte / v.bytes_per_sector;
+        const off = byte % v.bytes_per_sector;
+        _ = try v.sector(s);
+        @memcpy(v.sector_buf[off..][0..ENTRY_SIZE], e);
+        try v.writeSectors(s, 1, v.sector_buf[0..v.bytes_per_sector], .entries);
+        return (s * v.bytes_per_sector + off) / ENTRY_SIZE;
+    }
+
+    /// The 32 bytes of the entry at `location` (`Entry.location`).
+    fn entryAt(v: *Volume, location: u64, out: *[ENTRY_SIZE]u8) Error!void {
+        const s = (location * ENTRY_SIZE) / v.bytes_per_sector;
+        if (location == 0 or s < v.data_start) return error.Damaged;
+        const data = try v.sector(s);
+        @memcpy(out, data[@intCast((location * ENTRY_SIZE) % v.bytes_per_sector)..][0..ENTRY_SIZE]);
+    }
+
+    fn putEntryAt(v: *Volume, location: u64, e: *const [ENTRY_SIZE]u8) Error!void {
+        const s = (location * ENTRY_SIZE) / v.bytes_per_sector;
+        if (location == 0 or s < v.data_start) return error.Damaged;
+        _ = try v.sector(s);
+        @memcpy(v.sector_buf[@intCast((location * ENTRY_SIZE) % v.bytes_per_sector)..][0..ENTRY_SIZE], e);
+        try v.writeSectors(s, 1, v.sector_buf[0..v.bytes_per_sector], .entries);
+    }
+
+    /// How many clusters directory `dir` has.
+    fn dirClusters(v: *Volume, dir: u32) Error!u32 {
+        const most = MAX_DIR_ENTRIES / (v.cluster_bytes / ENTRY_SIZE) + 1;
+        var n: u32 = 1;
+        while (n <= most) : (n += 1) {
+            if (try v.clusterAt(dir, n) == null) return n;
+        }
+        return error.Damaged;
+    }
+
+    /// The zeroed cluster `c`'s sectors, written.
+    fn zeroCluster(v: *Volume, c: u32) Error!void {
+        const per: u32 = MAX_SECTOR / v.bytes_per_sector;
+        var s: u32 = 0;
+        while (s < v.sectors_per_cluster) {
+            const k = @min(per, v.sectors_per_cluster - s);
+            try v.writeSectors(v.clusterSector(c) + s, k, zero_sector[0 .. k * v.bytes_per_sector], .data);
+            s += k;
+        }
+    }
+
+    const Room = struct { first: u32, end_at: ?u32 };
+
+    /// The first run of `n` free slots in directory `dir`, the directory
+    /// grown by zeroed clusters if it has none (rule 3); and where its end
+    /// marker was, if the run reaches it.
+    fn roomFor(v: *Volume, dir: u32, n: u32) Error!Room {
+        const per_cluster = v.cluster_bytes / ENTRY_SIZE;
+        var cookie: u64 = 0;
+        var start: u32 = 0;
+        var run: u32 = 0;
+        var end_at: ?u32 = null;
+        while (true) {
+            const at: u32 = @intCast(cookie);
+            const e = (try v.nextSlot(dir, &cookie)) orelse break;
+            if (e[0] == 0) {
+                // The end: every slot after it is free.
+                if (run == 0) start = at;
+                end_at = at;
+                const total = (try v.dirClusters(dir)) * per_cluster;
+                run += total - at;
+                break;
+            }
+            if (e[0] == 0xE5) {
+                if (run == 0) start = at;
+                run += 1;
+                if (run >= n) return .{ .first = start, .end_at = null };
+            } else run = 0;
+        }
+        if (run >= n) return .{ .first = start, .end_at = end_at };
+        const clusters = try v.dirClusters(dir);
+        const total = clusters * per_cluster;
+        if (run == 0) start = total;
+        const more = (n - run + per_cluster - 1) / per_cluster;
+        if (@as(u64, total) + @as(u64, more) * per_cluster > MAX_DIR_ENTRIES) return error.NoSpace;
+        const last = (try v.clusterAt(dir, clusters - 1)) orelse return error.Damaged;
+        const got = try v.takeChain(more);
+        if (got.count < more) {
+            if (got.first != 0) try v.freeChainNow(got.first);
+            return error.NoSpace;
+        }
+        var c = got.first;
+        var i: u32 = 0;
+        while (i < got.count) : (i += 1) {
+            try v.zeroCluster(c);
+            c = (try v.nextCluster(c)) orelse break;
+        }
+        // Zeros on the medium before the directory reaches them (rule 3).
+        try v.barrier();
+        try v.setFat(last, got.first);
+        return .{ .first = start, .end_at = end_at orelse total };
+    }
+
+    /// The short name and case bits for `name` in directory `dir` (a plain
+    /// 8.3 name is its own; another gets a basis and the first numeric
+    /// tail not taken, as fatgen103 says), and how many long-name entries
+    /// it needs; its UTF-16 form is in `units`.
+    const Naming = struct { short: [11]u8, case: u8, longs: u8, units: u8 };
+
+    fn nameFor(v: *Volume, dir: u32, name: []const u8) Error!Naming {
+        const units = try checkNewName(name, &v.units);
+        if (plainShort(name)) |s| return .{ .short = s.name, .case = s.case, .longs = 0, .units = units };
+        const basis = basisName(name);
+        const basis_len = std.mem.trimEnd(u8, basis[0..8], " ").len;
+        @memset(&v.tails, 0);
+        var cookie: u64 = 0;
+        while (try v.nextSlot(dir, &cookie)) |e| {
+            if (e[0] == 0) break;
+            if (e[0] == 0xE5 or e[11] & ATTR.VOLUME_ID != 0) continue;
+            if (!std.mem.eql(u8, e[8..11], basis[8..11])) continue;
+            const base = std.mem.trimEnd(u8, e[0..8], " ");
+            const tilde = std.mem.lastIndexOfScalar(u8, base, '~') orelse continue;
+            const digits = base[tilde + 1 ..];
+            if (digits.len == 0 or digits[0] == '0') continue;
+            const num = std.fmt.parseInt(u32, digits, 10) catch continue;
+            if (tilde != @min(basis_len, 7 - digits.len) or !std.mem.eql(u8, base[0..tilde], basis[0..tilde])) continue;
+            if (num < MAX_TAIL) v.tails[num / 64] |= @as(u64, 1) << @intCast(num % 64);
+        }
+        var num: u32 = 1;
+        while (num < MAX_TAIL) : (num += 1) {
+            if (v.tails[num / 64] & (@as(u64, 1) << @intCast(num % 64)) != 0) continue;
+            var tail_buf: [8]u8 = undefined;
+            const tail = std.fmt.bufPrint(&tail_buf, "~{d}", .{num}) catch unreachable;
+            var short = basis;
+            const keep = @min(basis_len, 8 - tail.len);
+            @memset(short[keep..8], ' ');
+            @memcpy(short[keep..][0..tail.len], tail);
+            return .{ .short = short, .case = 0, .longs = @intCast((@as(u32, units) + 12) / 13), .units = units };
+        }
+        return error.NoSpace;
+    }
+
+    /// Write the entries of `name` in directory `dir`: its long-name
+    /// entries, if it needs them, then its short entry `short` (whose name
+    /// and case bits are set here); where they went into `out`.
+    fn addEntries(v: *Volume, dir: u32, name: []const u8, short: *[ENTRY_SIZE]u8, out: *Entry) Error!void {
+        const nm = try v.nameFor(dir, name);
+        @memcpy(short[0..11], &nm.short);
+        short[12] = nm.case;
+        const n: u32 = @as(u32, nm.longs) + 1;
+        const room = try v.roomFor(dir, n);
+        // An entry that points at clusters waits for them (rule 1).
+        if (entryCluster(short) != 0 and v.dataPending()) try v.barrier();
+        const sum = checksum(short[0..11]);
+        var long: [ENTRY_SIZE]u8 = undefined;
+        var k: u32 = 0;
+        while (k < nm.longs) : (k += 1) {
+            longEntry(&long, nm.longs - k, k == 0, sum, v.units[0..nm.units]);
+            _ = try v.putSlot(dir, room.first + k, &long);
+        }
+        const location = try v.putSlot(dir, room.first + nm.longs, short);
+        // The end marker moved past the new entries: the slot after them
+        // is the end now.
+        if (room.end_at) |end| if (room.first + n > end) {
+            var cookie: u64 = room.first + n;
+            if (try v.nextSlot(dir, &cookie)) |next| if (next[0] != 0) {
+                const zero: [ENTRY_SIZE]u8 = @splat(0);
+                _ = try v.putSlot(dir, room.first + n, &zero);
+            };
+        };
+        const is_dir = short[11] & ATTR.DIRECTORY != 0;
+        out.kind = if (is_dir) .directory else .file;
+        out.name = name;
+        out.short_len = @intCast(shortName(short, &out.short) orelse 0);
+        out.first_cluster = entryCluster(short);
+        out.size = if (is_dir) 0 else get(u32, short, 28);
+        out.attributes = short[11];
+        out.mtime = fatTime(get(u16, short, 24), get(u16, short, 22), 0) orelse FAT_EPOCH;
+        out.ctime = fatTime(get(u16, short, 16), get(u16, short, 14), short[13]) orelse out.mtime;
+        out.atime = fatTime(get(u16, short, 18), 0, 0) orelse out.mtime;
+        out.location = location;
+        out.dir = dir;
+        out.slot = room.first + nm.longs;
+        out.long_slots = nm.longs;
+    }
+
+    /// A short entry for something new, made now: its times, its
+    /// attributes; no name, no cluster.
+    fn newEntry(v: *const Volume, e: *[ENTRY_SIZE]u8, attributes: u8) void {
+        @memset(e, 0);
+        e[11] = attributes;
+        const st = stamp(v.now);
+        e[13] = st.hundredths;
+        put(u16, e, 14, st.time);
+        put(u16, e, 16, st.date);
+        put(u16, e, 18, st.date);
+        put(u16, e, 22, st.time);
+        put(u16, e, 24, st.date);
+    }
+
+    /// Make an empty file or directory called `name` in the directory
+    /// `parent`, its entry into `out`. `error.Exists` if anything in it is
+    /// found by that name (long or short, as a lookup finds it).
+    pub fn create(v: *Volume, parent: *const Entry, name: []const u8, kind: Kind, out: *Entry) Error!void {
+        try v.mayWrite();
+        if (parent.kind != .directory) return error.NotDirectory;
+        const dir = parent.first_cluster;
+        if (!v.validCluster(dir)) return error.Damaged;
+        _ = try checkNewName(name, &v.units);
+        if (v.findInto(dir, name, out)) |_| return error.Exists else |e| if (e != error.NotFound) return e;
+        var short: [ENTRY_SIZE]u8 = undefined;
+        v.newEntry(&short, if (kind == .directory) ATTR.DIRECTORY else ATTR.ARCHIVE);
+        if (kind == .directory) {
+            const c = try v.takeCluster();
+            errdefer v.freeChainNow(c) catch {};
+            // "." and "..", then zeros; ".." of a directory in the root is 0.
+            try v.zeroCluster(c);
+            _ = try v.sector(v.clusterSector(c));
+            const buf = v.sector_buf[0..v.bytes_per_sector];
+            const dot = buf[0..ENTRY_SIZE];
+            @memcpy(dot, &short);
+            @memcpy(dot[0..11], ".          ");
+            putCluster(dot, c);
+            const dotdot = buf[ENTRY_SIZE..][0..ENTRY_SIZE];
+            @memcpy(dotdot, &short);
+            @memcpy(dotdot[0..11], "..         ");
+            putCluster(dotdot, if (dir == v.root_cluster) 0 else dir);
+            try v.writeSectors(v.clusterSector(c), 1, buf, .data);
+            putCluster(&short, c);
+        }
+        try v.addEntries(dir, name, &short, out);
+    }
+
+    /// Mark the entries of `e` (its long-name entries and its short one)
+    /// free.
+    fn removeEntries(v: *Volume, e: *const Entry) Error!void {
+        if (e.location == 0 or !v.validCluster(e.dir) or e.slot < e.long_slots) return error.Invalid;
+        var slot = e.slot - e.long_slots;
+        while (slot <= e.slot) : (slot += 1) {
+            var cookie: u64 = slot;
+            const raw = (try v.nextSlot(e.dir, &cookie)) orelse return error.Damaged;
+            var copy = raw.*;
+            copy[0] = 0xE5;
+            _ = try v.putSlot(e.dir, slot, &copy);
+        }
+    }
+
+    /// Remove the file `e` (as `lookup` found it): its entries, and then
+    /// its clusters (rule 2), unless `free` is false (it is open: the
+    /// caller frees its clusters with `freeChain` when it is closed).
+    pub fn removeFile(v: *Volume, e: *const Entry, free: bool) Error!void {
+        try v.mayWrite();
+        if (e.kind == .directory) return error.IsDirectory;
+        try v.removeEntries(e);
+        if (free) try v.freeChain(e.first_cluster);
+    }
+
+    /// Whether directory `dir` holds nothing but "." and "..".
+    pub fn isEmpty(v: *Volume, dir: u32) Error!bool {
+        var cookie: u64 = 0;
+        var e: Entry = undefined;
+        return !try v.scan(dir, &cookie, &v.name_buf, .listing, &e);
+    }
+
+    /// Remove the empty directory `e`.
+    pub fn removeDir(v: *Volume, e: *const Entry) Error!void {
+        try v.mayWrite();
+        if (e.kind != .directory) return error.NotDirectory;
+        if (e.location == 0) return error.Invalid; // the root
+        if (!try v.isEmpty(e.first_cluster)) return error.NotEmpty;
+        try v.removeEntries(e);
+        try v.freeChain(e.first_cluster);
+    }
+
+    /// `error.Invalid` if directory `dir` is the directory `moved` or
+    /// inside it (a rename would make a loop).
+    fn notInside(v: *Volume, moved: u32, dir: u32) Error!void {
+        var c = dir;
+        var depth: u32 = 0;
+        var e: Entry = undefined;
+        while (depth < MAX_DIR_ENTRIES) : (depth += 1) {
+            if (c == moved) return error.Invalid;
+            if (c == v.root_cluster) return;
+            try v.findInto(c, "..", &e);
+            c = e.first_cluster;
+        }
+        return error.Damaged;
+    }
+
+    /// What a rename did: where the renamed entry is now, and the file it
+    /// replaced (its first cluster, for `freeChain` once it is closed, and
+    /// where its entry was; 0: none).
+    pub const Renamed = struct { location: u64 = 0, replaced_first: u32 = 0, replaced_location: u64 = 0 };
+
+    /// Give `src` (as `lookup` found it; a file the caller holds committed
+    /// first) the name `name` in directory `to`, replacing what has that
+    /// name there, as POSIX's rename does: a file by a file, an empty
+    /// directory by a directory. Rule 5: the new entry first, a barrier,
+    /// then the old one taken away. The replaced file's clusters are the
+    /// caller's to free (`Renamed`).
+    pub fn rename(v: *Volume, src: *const Entry, to: *const Entry, name: []const u8, out: *Renamed) Error!void {
+        try v.mayWrite();
+        if (src.location == 0) return error.Invalid;
+        if (to.kind != .directory) return error.NotDirectory;
+        const dir = to.first_cluster;
+        if (!v.validCluster(dir)) return error.Damaged;
+        _ = try checkNewName(name, &v.units);
+        if (src.kind == .directory) try v.notInside(src.first_cluster, dir);
+        var short: [ENTRY_SIZE]u8 = undefined;
+        try v.entryAt(src.location, &short);
+        var t: Entry = undefined;
+        const found = if (v.findInto(dir, name, &t)) true else |e| if (e == error.NotFound) false else return e;
+        out.* = .{};
+        if (found and t.location != src.location) {
+            if (src.kind == .directory and t.kind != .directory) return error.NotDirectory;
+            if (src.kind != .directory and t.kind == .directory) return error.IsDirectory;
+            if (t.kind == .directory and !try v.isEmpty(t.first_cluster)) return error.NotEmpty;
+            // The replaced file's entry, its name kept, takes on the
+            // renamed one's cluster, size, attributes and times.
+            var te: [ENTRY_SIZE]u8 = undefined;
+            try v.entryAt(t.location, &te);
+            te[11] = short[11];
+            @memcpy(te[13..], short[13..]);
+            if (entryCluster(&te) != 0 and v.dataPending()) try v.barrier();
+            try v.putEntryAt(t.location, &te);
+            out.* = .{ .location = t.location, .replaced_first = t.first_cluster, .replaced_location = t.location };
+        } else {
+            if (found and std.mem.eql(u8, t.name, name)) {
+                out.location = src.location; // the same name: nothing to do
+                return;
+            }
+            var made: Entry = undefined;
+            try v.addEntries(dir, name, &short, &made);
+            out.location = made.location;
+        }
+        try v.barrier();
+        try v.removeEntries(src);
+        if (src.kind == .directory and src.dir != dir) {
+            // Its ".." names its new parent (0 for the root).
+            const at = v.clusterSector(src.first_cluster);
+            _ = try v.sector(at);
+            const dotdot = v.sector_buf[ENTRY_SIZE..][0..ENTRY_SIZE];
+            if (isDot(dotdot) == 2) {
+                putCluster(dotdot, if (dir == v.root_cluster) 0 else dir);
+                try v.writeSectors(at, 1, v.sector_buf[0..v.bytes_per_sector], .entries);
+            }
+        }
+    }
+
+    /// The directory a path's last part is in (into `out`), and that part:
+    /// for making, removing and renaming. `error.Invalid` for the root.
+    pub fn parentOf(v: *Volume, path: []const u8, out: *Entry) Error![]const u8 {
+        const trimmed = std.mem.trimEnd(u8, path, "/");
+        const cut = std.mem.lastIndexOfScalar(u8, trimmed, '/');
+        const name = if (cut) |c| trimmed[c + 1 ..] else trimmed;
+        if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.Invalid;
+        try v.lookupInto(if (cut) |c| trimmed[0..c] else "", out);
+        if (out.kind != .directory) return error.NotDirectory;
+        return name;
     }
 };
 
@@ -888,4 +1786,290 @@ pub const cp437 = [128]u21{
 
 fn get(comptime T: type, b: []const u8, at: usize) T {
     return std.mem.readInt(T, b[at..][0..@sizeOf(T)], .little);
+}
+
+fn put(comptime T: type, b: []u8, at: usize, v: T) void {
+    std.mem.writeInt(T, b[at..][0..@sizeOf(T)], v, .little);
+}
+
+const zero_sector: [MAX_SECTOR]u8 = @splat(0);
+
+// ---------------------------------------------------------------------
+// What writing needs besides the volume
+
+/// A file being written: what its entry says, kept in memory while it
+/// changes (rule 4), and where its entry is. The caller keeps one per file
+/// (two would each think they had the file's clusters).
+pub const File = struct {
+    first_cluster: u32,
+    size: u32,
+    attributes: u8,
+    /// Nanoseconds since 1970, as in `Entry`.
+    mtime: i64,
+    ctime: i64,
+    atime: i64,
+    /// Its short entry (`Entry.location`); 0 once its name is gone (it was
+    /// removed while open: its clusters are freed when it is let go).
+    location: u64,
+    /// Its entry on the volume says less than this does.
+    stale: bool = false,
+
+    pub fn of(e: *const Entry) File {
+        return .{ .first_cluster = e.first_cluster, .size = e.size, .attributes = e.attributes, .mtime = e.mtime, .ctime = e.ctime, .atime = e.atime, .location = e.location };
+    }
+};
+
+/// A time in nanoseconds since 1970 as FAT keeps it: a date, a time to
+/// two seconds, and hundredths of a second for the odd second and below.
+pub fn stamp(ns: i64) struct { date: u16, time: u16, hundredths: u8 } {
+    const secs = @divFloor(ns, std.time.ns_per_s);
+    const ft = toFatTime(secs);
+    const below: u64 = @intCast(@mod(ns, std.time.ns_per_s));
+    const odd: u8 = if (secs >= 315_532_800 and @mod(secs, 2) == 1) 100 else 0;
+    return .{ .date = ft.date, .time = ft.time, .hundredths = odd + @as(u8, @intCast(below / (10 * std.time.ns_per_ms))) };
+}
+
+fn putCluster(e: []u8, c: u32) void {
+    put(u16, e, 20, @intCast(c >> 16));
+    put(u16, e, 26, @truncate(c));
+}
+
+fn entryCluster(e: *const [ENTRY_SIZE]u8) u32 {
+    return (@as(u32, get(u16, e, 20)) << 16) | get(u16, e, 26);
+}
+
+/// Long-name entry number `seq` (1-based; `last`: the highest, which comes
+/// first on the disk) of the name `units`, for the short name of checksum
+/// `sum`: 13 units each, a 0 after the name if there is room, then 0xFFFF.
+fn longEntry(e: *[ENTRY_SIZE]u8, seq: u32, last: bool, sum: u8, units: []const u16) void {
+    @memset(e, 0);
+    e[0] = @intCast(seq | @as(u32, if (last) LAST_LONG_ENTRY else 0));
+    e[11] = ATTR.LONG_NAME;
+    e[13] = sum;
+    const offsets = [13]usize{ 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
+    for (offsets, 0..) |off, j| {
+        const u = (seq - 1) * 13 + j;
+        const value: u16 = if (u < units.len) units[u] else if (u == units.len) 0 else 0xFFFF;
+        put(u16, e, off, value);
+    }
+}
+
+/// Check a name for something new, and put it in UTF-16 into `out`;
+/// returns how many units it is. Refused as Windows and Linux's `vfat`
+/// refuse them (`error.Invalid`): empty, "." or "..", a control character
+/// or one of `"*/:<>?\|`, a dot or a space at its end, not UTF-8; longer
+/// than 255 units is `error.NameTooLong`.
+pub fn checkNewName(name: []const u8, out: *[MAX_LONG_NAME]u16) Error!u8 {
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.Invalid;
+    if (name.len > MAX_NAME_UTF8) return error.NameTooLong;
+    const tail = name[name.len - 1];
+    if (tail == '.' or tail == ' ') return error.Invalid;
+    for (name) |c| {
+        if (c < 0x20 or c == 0x7F or std.mem.indexOfScalar(u8, "\"*/:<>?\\|", c) != null) return error.Invalid;
+    }
+    var n: usize = 0;
+    var it = (std.unicode.Utf8View.init(name) catch return error.Invalid).iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp >= 0x10000) {
+            if (n + 2 > out.len) return error.NameTooLong;
+            const x = cp - 0x10000;
+            out[n] = @intCast(0xD800 + (x >> 10));
+            out[n + 1] = @intCast(0xDC00 + (x & 0x3FF));
+            n += 2;
+        } else {
+            if (n + 1 > out.len) return error.NameTooLong;
+            out[n] = @intCast(cp);
+            n += 1;
+        }
+    }
+    return @intCast(n);
+}
+
+/// Characters a short name may have besides letters and digits.
+const short_extra = "$%'-_@~`!(){}^#&";
+
+fn shortChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, short_extra, c) != null;
+}
+
+/// `name` as an 8.3 name if it is one: a base of 1 to 8 characters and an
+/// extension of up to 3, of the characters short names have, each part all
+/// in upper case or all in lower case (Windows NT's case bits). The same
+/// rule as `tools/mkfat`.
+pub fn plainShort(name: []const u8) ?struct { name: [11]u8, case: u8 } {
+    const dot = std.mem.indexOfScalar(u8, name, '.');
+    const base = name[0 .. dot orelse name.len];
+    const ext = if (dot) |d| name[d + 1 ..] else "";
+    if (base.len == 0 or base.len > 8 or ext.len > 3 or (dot != null and ext.len == 0)) return null;
+    if (std.mem.indexOfScalar(u8, ext, '.') != null) return null;
+    var out: [11]u8 = @splat(' ');
+    var case: u8 = 0;
+    for ([_][]const u8{ base, ext }, [_]u8{ 0x08, 0x10 }, [_]usize{ 0, 8 }) |part, bit, at| {
+        var upper = false;
+        var lower = false;
+        for (part, 0..) |c, k| {
+            if (!shortChar(c)) return null;
+            upper = upper or std.ascii.isUpper(c);
+            lower = lower or std.ascii.isLower(c);
+            out[at + k] = std.ascii.toUpper(c);
+        }
+        if (upper and lower) return null;
+        if (lower) case |= bit;
+    }
+    return .{ .name = out, .case = case };
+}
+
+/// The basis of a made short name (fatgen103, "Basis-Name Generation"):
+/// upper case, characters a short name cannot have as '_', spaces and
+/// leading dots dropped, the base from before the last dot and the
+/// extension from after it. The same rule as `tools/mkfat`.
+pub fn basisName(name: []const u8) [11]u8 {
+    var out: [11]u8 = @splat(' ');
+    var start: usize = 0;
+    while (start < name.len and name[start] == '.') start += 1;
+    const trimmed = name[start..];
+    const last_dot = std.mem.lastIndexOfScalar(u8, trimmed, '.');
+    const base = trimmed[0 .. last_dot orelse trimmed.len];
+    const ext = if (last_dot) |d| trimmed[d + 1 ..] else "";
+    var n: usize = 0;
+    var view = std.unicode.Utf8View.initUnchecked(base).iterator();
+    while (view.nextCodepointSlice()) |cs| {
+        if (n == 8) break;
+        if (cs.len == 1 and (cs[0] == ' ' or cs[0] == '.')) continue;
+        out[n] = if (cs.len == 1 and shortChar(cs[0])) std.ascii.toUpper(cs[0]) else '_';
+        n += 1;
+    }
+    if (n == 0) out[0] = '_';
+    n = 0;
+    view = std.unicode.Utf8View.initUnchecked(ext).iterator();
+    while (view.nextCodepointSlice()) |cs| {
+        if (n == 3) break;
+        if (cs.len == 1 and cs[0] == ' ') continue;
+        out[8 + n] = if (cs.len == 1 and shortChar(cs[0])) std.ascii.toUpper(cs[0]) else '_';
+        n += 1;
+    }
+    return out;
+}
+
+/// What `format` makes.
+pub const FormatOptions = struct {
+    /// Bytes in a logical sector (512 to 4096, at least the disk's block).
+    sector_size: u32 = 512,
+    /// Bytes in a cluster; 0: as `mkfs.fat` chooses for the size.
+    cluster_size: u32 = 0,
+    /// The volume label, padded with spaces.
+    label: [11]u8 = "NO NAME    ".*,
+    volume_id: u32 = 0,
+    /// The disk is zeros already: zero sectors are not written.
+    zeroed: bool = false,
+};
+
+pub const FormatError = error{ Io, ReadOnly, BadGeometry, TooSmall, TooLarge };
+
+/// Make an empty FAT32 volume on all of `disk`, as `mkfs.fat` lays one
+/// out: 32 reserved sectors (the boot sector, FSInfo, their backups at 6
+/// and 7), two FATs, the root directory in cluster 2; cleanly unmounted.
+/// `scratch` is a sector's room.
+pub fn format(disk: Disk, o: FormatOptions, scratch: *[MAX_SECTOR]u8) FormatError!void {
+    const w = disk.write orelse return error.ReadOnly;
+    const ss = o.sector_size;
+    if (ss < MIN_SECTOR or ss > MAX_SECTOR or !std.math.isPowerOfTwo(ss) or ss < disk.block_size) return error.BadGeometry;
+    const bytes = disk.blocks * disk.block_size;
+    const total64 = bytes / ss;
+    if (total64 > std.math.maxInt(u32)) return error.TooLarge;
+    const total: u32 = @intCast(total64);
+    var cb = o.cluster_size;
+    if (cb == 0) {
+        const mib = bytes >> 20;
+        cb = if (mib < 260) 512 else if (mib < 8192) 4096 else if (mib < 16384) 8192 else if (mib < 32768) 16384 else 32768;
+        cb = @max(cb, ss);
+    }
+    if (cb < ss or !std.math.isPowerOfTwo(cb) or cb / ss > 128) return error.BadGeometry;
+    const spc = cb / ss;
+    const reserved: u32 = 32;
+    var fat_sectors: u64 = 1;
+    var clusters: u64 = 0;
+    for (0..64) |_| {
+        const meta = reserved + 2 * fat_sectors;
+        if (meta >= total) return error.TooSmall;
+        clusters = (total - meta) / spc;
+        const need = ((clusters + 2) * 4 + ss - 1) / ss;
+        if (need <= fat_sectors) break;
+        fat_sectors = need;
+    }
+    if (clusters < MIN_CLUSTERS) return error.TooSmall;
+    if (clusters > MAX_CLUSTERS) return error.TooLarge;
+    const per: u32 = ss / disk.block_size;
+    const Writer = struct {
+        disk: Disk,
+        w: *const fn (ctx: *const anyopaque, lba: u64, count: u32, data: []const u8) error{Io}!void,
+        per: u32,
+        fn sector(x: @This(), n: u64, data: []const u8) error{Io}!void {
+            return x.w(x.disk.ctx, n * x.per, x.per, data);
+        }
+    };
+    const out: Writer = .{ .disk = disk, .w = w, .per = per };
+    const b = scratch[0..ss];
+    // The boot sector, and its backup.
+    @memset(b, 0);
+    b[0] = 0xEB;
+    b[1] = 0x58;
+    b[2] = 0x90;
+    @memcpy(b[3..11], "MSWIN4.1");
+    put(u16, b, bpb.bytes_per_sector, @intCast(ss));
+    b[bpb.sectors_per_cluster] = @intCast(spc);
+    put(u16, b, bpb.reserved, @intCast(reserved));
+    b[bpb.fats] = 2;
+    b[bpb.media] = 0xF8;
+    put(u16, b, 24, 32);
+    put(u16, b, 26, 64);
+    put(u32, b, bpb.total32, total);
+    put(u32, b, bpb.fat_size32, @intCast(fat_sectors));
+    put(u32, b, bpb.root_cluster, 2);
+    put(u16, b, bpb.fsinfo, 1);
+    put(u16, b, bpb.backup, 6);
+    b[64] = 0x80;
+    b[bpb.boot_sig] = 0x29;
+    put(u32, b, bpb.volume_id, o.volume_id);
+    @memcpy(b[bpb.label..][0..11], &o.label);
+    @memcpy(b[bpb.fs_type..][0..8], "FAT32   ");
+    b[90] = 0xCD; // `int 0x18`: this volume cannot start a machine
+    b[91] = 0x18;
+    put(u16, b, bpb.signature, 0xAA55);
+    try out.sector(0, b);
+    try out.sector(6, b);
+    // FSInfo: all but the root directory's cluster free, from cluster 3.
+    @memset(b, 0);
+    put(u32, b, fsinfo.lead, fsinfo.LEAD_SIG);
+    put(u32, b, fsinfo.struc, fsinfo.STRUC_SIG);
+    put(u32, b, fsinfo.free, @intCast(clusters - 1));
+    put(u32, b, fsinfo.next, 3);
+    put(u32, b, fsinfo.trail, fsinfo.TRAIL_SIG);
+    try out.sector(1, b);
+    try out.sector(7, b);
+    // The rest of the reserved sectors, the FATs and the root directory:
+    // zeros but for the FATs' first entries.
+    @memset(b, 0);
+    const root_first = reserved + 2 * fat_sectors;
+    if (!o.zeroed) {
+        for (2..reserved) |n| if (n != 6 and n != 7) try out.sector(n, b);
+        for (1..fat_sectors) |n| {
+            try out.sector(reserved + n, b);
+            try out.sector(reserved + fat_sectors + n, b);
+        }
+    }
+    for (1..spc) |n| try out.sector(root_first + n, b);
+    // A label is in the root directory too (fsck.fat looks for it there).
+    if (!std.mem.eql(u8, &o.label, "NO NAME    ")) {
+        @memcpy(b[0..11], &o.label);
+        b[11] = ATTR.VOLUME_ID;
+    }
+    try out.sector(root_first, b);
+    @memset(b[0..ENTRY_SIZE], 0);
+    put(u32, b, 0, 0x0FFF_FFF8);
+    put(u32, b, 4, 0x0FFF_FFFF); // cleanly unmounted, no errors
+    put(u32, b, 8, END); // the root directory
+    try out.sector(reserved, b);
+    try out.sector(reserved + fat_sectors, b);
+    if (disk.flush) |f| try f(disk.ctx);
 }

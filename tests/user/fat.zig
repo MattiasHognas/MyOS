@@ -3,7 +3,8 @@
 //! which `zig build` makes with `tools/mkfat` (from `tests/fixtures/fat`
 //! and a generated file, `data/pattern.bin`): names long, short, in lower
 //! case and not ASCII, sizes, contents at offsets, `getdents64`, `openat`
-//! below one of its directories, `EROFS` for every change, and `EBUSY`
+//! below one of its directories, a private mapping, `EROFS` for every change of a
+//! read-only mount (`/test/fatwrite` writes one), and `EBUSY`
 //! while a file of it is open; then `umount2`, after which the directory
 //! is empty again; and `EPERM` for a process that is not user 0.
 //!
@@ -123,7 +124,7 @@ pub fn main() noreturn {
     const RO = abi.MS.RDONLY;
     // Refused before anything is mounted.
     expect(mount("/dev/nvme0n1p2", "/mnt", "ext4", RO) == lib.err(.NODEV), 1);
-    expect(mount("/dev/nvme0n1p2", "/mnt", "vfat", 0) == lib.err(.ROFS), 2);
+    expect(mount("/dev/nvme0n1p3", "/mnt", "erofs", 0) == lib.err(.ROFS), 2); // (a FAT32 volume can be written: /test/fatwrite)
     expect(mount("/dev/nvme0n1p2", "/mnt", "vfat", RO | 32) == lib.err(.INVAL), 3); // MS_REMOUNT
     expect(mount("/dev/nvme9n9", "/mnt", "vfat", RO) == lib.err(.NOENT), 4);
     expect(mount("nvme0n1p2", "/mnt", "vfat", RO) == lib.err(.NOTBLK), 5);
@@ -191,8 +192,10 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.truncate, @intFromPtr("/mnt/README.TXT"), 0, 0) == lib.err(.ROFS), 56);
     expect(lib.syscall(Sys.chmod, @intFromPtr("/mnt/README.TXT"), 0o600, 0) == lib.err(.ROFS), 57);
     expect(lib.syscall(Sys.symlink, @intFromPtr("x"), @intFromPtr("/mnt/link"), 0) == lib.err(.ROFS), 58);
-    // Not mappable: a page fault cannot read a disk.
-    expect(lib.syscall6(Sys.mmap, 0, 4096, abi.PROT.READ, abi.MAP.PRIVATE, fd, 0) == lib.err(.NODEV), 59);
+    // A private mapping reads the pages it maps when it is made.
+    const mapped = lib.syscall6(Sys.mmap, 0, 8192, abi.PROT.READ, abi.MAP.PRIVATE, fd, 4096);
+    expect(!lib.isError(mapped) and isPattern(@as([*]const u8, @ptrFromInt(mapped))[0..8192], 4096), 59);
+    _ = lib.syscall(Sys.munmap, mapped, 8192, 0);
 
     // Directories: getdents64 and openat below one.
     const root = open("/mnt", O.RDONLY | O.DIRECTORY);
