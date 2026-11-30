@@ -47,7 +47,9 @@
 //! last change to two seconds, the last access to the day, the creation
 //! time as `ctime`. Names are found without regard to the case of ASCII
 //! letters. A `rename` is not atomic (`fat32.zig`, rule 5). A private
-//! `mmap` reads the pages it maps when it is made (`vfs.Ops.on_disk`).
+//! `mmap` is filled page by page as it is touched (`vfs.Ops.on_disk`,
+//! `user_memory.handleFault`); a shared one that may write is refused
+//! (`EACCES`: not yet through the page cache, as myfs's are).
 //!
 //! **Locking.** One mutex per volume (`blockfs.Mounted.lock`) around every
 //! call into `fat32.zig`. The committer takes `list_lock`, then each
@@ -96,6 +98,8 @@ const File = struct {
     /// Nodes holding it. 0 while it is kept only to be committed.
     refs: std.atomic.Value(u32),
     f: fat32.File,
+    /// Mappings' holds given up, waiting for the releaser (`holdMap`).
+    later: blockfs.Later = .{},
     prev: ?*File = null,
     next: ?*File = null,
 };
@@ -652,6 +656,7 @@ const ops: vfs.Ops = .{
     .set_owner = setNodeOwner,
     .retain = retain,
     .release = release,
+    .hold_map = holdMap,
     .sync = syncNode,
     .on_disk = true,
 };
@@ -665,6 +670,7 @@ const ro_ops: vfs.Ops = .{
     .meta = meta,
     .retain = retain,
     .release = release,
+    .hold_map = holdMap,
     .on_disk = true,
 };
 
@@ -779,6 +785,13 @@ fn release(node: *const vfs.Node) void {
     if (f.refs.fetchSub(1, .acq_rel) != 1) return; // held again meanwhile, by a copy of the node
     _ = v.common.open.fetchSub(1, .release);
     forget(v, f);
+}
+
+/// `vfs.Ops.hold_map`: a private mapping holds the file as a node does;
+/// its hold is given up by `blockfs`'s releaser, since a region goes
+/// where the volume's lock cannot be taken.
+fn holdMap(node: *const vfs.Node, take: bool, _: bool) void {
+    if (take) retain(node) else blockfs.releaseLater(&fileOf(node).later, node.*);
 }
 
 /// `release` with `v` locked, for a node made inside a call.

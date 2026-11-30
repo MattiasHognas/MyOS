@@ -6,8 +6,9 @@ what happens when the disk fails. It is accurate to the code as of
 2026-11-30; what is not yet true is marked **Not yet**. The code is
 `src/kernel/pagecache_core.zig` (the cache's rules), `src/kernel/pagecache.zig`
 (the kernel's half and the write-back thread), `src/kernel/fs/myfsfs.zig`
-(the native filesystem, myfs, mounted: [filesystem.md](filesystem.md)) and
-the file-sync calls in `src/kernel/syscall.zig`. The design is decision 3
+(the native filesystem, myfs, mounted: [filesystem.md](filesystem.md)),
+`src/kernel/filemap.zig` (files mapped shared) and the file-sync calls in
+`src/kernel/syscall.zig`. The design is decision 3
 of [design-beyond-linux.md](design-beyond-linux.md).
 
 ## Where the data is
@@ -156,27 +157,74 @@ for the next `fsync` of each.
 
 ## Mappings
 
-A private mapping (`MAP_PRIVATE`) of a myfs file reads the pages it maps
-when it is made, and is then the program's own memory: what the file
-says later is not seen through it (POSIX leaves that open), and programs
-run from a myfs volume, their libraries mapped so too.
+A private mapping (`MAP_PRIVATE`) of a file on a disk (myfs, FAT32,
+EROFS) is filled page by page as the program touches it, as on Linux: a
+page not touched costs nothing, and a page is read when it first is
+(the fault lets the address-space lock go while the disk is read, and
+looks again after: `user_memory.zig`, "A page of a file on a disk"). A
+page read is the program's own from then on; what the file says later is
+seen only in pages not touched yet (POSIX leaves that open). A page
+wholly past the file's end gives `SIGBUS`. **Not as on Linux:** a page
+read before the file was cut short stays readable after it (Linux takes
+clean private pages away too, as they are the cache's).
 
-**Not yet:** a shared mapping (`MAP_SHARED`) of a myfs file (`ENODEV`
-for one that may write; one that may only read is a private one): it
-will map the cache's pages, and `msync` and write-back will find the
-pages it dirtied through the page tables' dirty bits. And `fallocate`
-makes a myfs file longer (sparse) but reserves no blocks for it.
+A shared mapping (`MAP_SHARED`) of a **myfs** file maps the page cache's
+pages of that file (`src/kernel/filemap.zig`): one copy, which `read`,
+`write` and every mapping of the file, in every process, see at once.
+What a program writes through it is on the medium:
+
+- **after `msync(MS_SYNC)`** of the range returns 0: the file's dirty
+  pages written into the volume, then a commit (as `fsync`);
+- **after `fsync` or `fdatasync`** of the file, `syncfs` or `sync`, which
+  write a mapped file's dirty pages into the volume before they commit;
+- **after the mapping is gone and the volume unmounted**: the last hold
+  on a file's pages writes them into the volume, and a volume cannot be
+  unmounted while a mapping holds one of its files;
+- **otherwise within about 35 seconds**: the write-back thread writes
+  dirty pages into the volume (30 s after they were dirtied, sooner above
+  the background threshold), and the committer commits within 5 seconds
+  of that. The end of a process loses nothing either: its pages are
+  dirty in the cache already.
+
+`MS_ASYNC` asks for nothing more (as on Linux since 2.6.19). A write
+through a mapping is ordered with nothing else: unlike `write`, it is in
+the commit that follows the write-back of its page, not the next one
+after it was made; "write, then `rename`" through a mapping needs an
+`msync` between, as on Linux. A write-back that fails (`ENOSPC` too)
+makes the page failed and `msync` and `fsync` say `EIO`; pages that could
+not be written when the last mapping went make the volume refuse
+everything after, as any failed write does.
+
+How no write is missed: a page is mapped read-only until the program
+writes to it; that write faults, marks the page dirty in the cache, and
+only then makes the entry writable. Before a page is written back, every
+entry that maps it, in every process that mapped the file, is made
+read-only again (with a TLB shootdown, and after unmaps still flushing),
+so a write after that faults and marks it dirty again. A file cut short
+under a mapping takes the mapped pages past the new end away from every
+mapping: touching one gives `SIGBUS`, as on Linux. A child made by `fork`
+shares the pages.
+
+A shared mapping of a FAT32 file that may write is refused (`EACCES`;
+**not yet**); one that may only read is a private one. EROFS is
+read-only: the same. And `fallocate` makes a myfs file longer (sparse)
+but reserves no blocks for it.
 
 ## Memory
 
 The cache holds at most a quarter of memory. Clean pages are dropped,
 the least recently used first, when it is full or when the machine has
 less free memory than Linux's low watermark; dirty and failed pages are
-never dropped (a full cache of dirty pages writes the oldest back first).
-What it holds is in `/proc/meminfo`: `Buffers` (block devices' pages,
-myfs volumes' included), `Cached` (files' own pages: none yet), `Dirty`
-(failed pages included) and `Writeback`; its clean pages count as
-`MemAvailable`.
+never dropped (a full cache of dirty pages writes the oldest back first),
+nor are pages a mapping maps. What it holds is in `/proc/meminfo`:
+`Buffers` (block devices' pages, myfs volumes' included), `Cached`
+(files' own pages: those of files mapped shared), `Dirty` (failed pages
+included) and `Writeback`; its clean pages count as `MemAvailable`.
+**Not yet:** taking pages away from mappings to make room (Linux's
+reclaim through its reverse map): a file's pages a mapping maps stay
+until it is unmapped, within the quarter of memory, and a shared
+mapping's page that finds the cache full of such pages fails as out of
+memory.
 
 ## FAT32
 

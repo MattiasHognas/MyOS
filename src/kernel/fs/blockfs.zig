@@ -5,7 +5,8 @@
 //! a volume busy; and, for those that read and write through the page
 //! cache (myfs, FAT32), a partition's cached pages as a block device
 //! (`Cached`) with the thread that waits for the disk on their behalf
-//! (`startReader`).
+//! (`startReader`); and the thread that gives up mappings' holds on files
+//! where the region that held one could not (`releaseLater`).
 //!
 //! Mounts and unmounts are made one at a time (`table_lock`: opening a
 //! volume reads the disk, so a mutex); paths are walked meanwhile (the VFS
@@ -82,6 +83,7 @@ pub fn mount(device: []const u8, path: []const u8, read_only: bool, open: Open, 
 /// `mount` of a device that need not be in the registry (a test's, or
 /// one recorded): it must stay where it is while it is mounted.
 pub fn mountDevice(dev: *const blk.Device, device: []const u8, path: []const u8, read_only: bool, open: Open, fsOf: *const fn (m: *Mounted) vfs.Fs) MountError!void {
+    startReleaser();
     table_lock.lock();
     defer table_lock.unlock();
     var free: ?*?*Mounted = null;
@@ -115,6 +117,8 @@ pub const UnmountError = error{ NotMounted, Busy };
 /// it is open or a call is in it. Filesystems the kernel mounted itself
 /// (the root, `/tmp`) are not this module's: `error.NotMounted`.
 pub fn unmount(path: []const u8) UnmountError!void {
+    // Mappings gone a moment ago hold their files no longer.
+    drainLater();
     table_lock.lock();
     defer table_lock.unlock();
     for (&volumes) |*slot| {
@@ -337,8 +341,99 @@ fn reader() void {
     }
 }
 
+// ---------------------------------------------------------------------
+// Holds given up where nothing may sleep
+
+/// A mapping's hold on a file of a volume (`vfs.Ops.hold_map`), given up
+/// later. A region of a mapping gives its hold up under the address-space
+/// lock (a spinlock: `munmap`, `mremap`, a region cut in two) or with
+/// interrupts off (the end of a process), and the last hold on a file
+/// cannot be let go of there: it takes the volume's mutex, and may free an
+/// orphan's blocks, which writes. So the hold is counted here (`count`,
+/// the holds not yet given up) and the releaser thread gives it up soon
+/// after; `drainLater` gives up every one waiting before a volume is
+/// unmounted, so that a mapping gone a moment ago leaves no volume busy.
+/// A file has one `Later`, in its own block, which it outlives: each hold
+/// counted is one the file still has.
+pub const Later = struct {
+    node: vfs.Node = undefined,
+    count: u32 = 0,
+    next: ?*Later = null,
+};
+
+/// The holds waiting (`Later.next`), behind a spinlock taken under an
+/// address-space lock (the default rank is after it); `later_mutex` makes
+/// one batch at a time, so that `drainLater` returns only once a batch the
+/// releaser took is done too.
+var later_lock: SpinLock = .{};
+var later_head: ?*Later = null;
+var later_work: WaitQueue = .{};
+var later_mutex: Mutex = .{};
+var releaser_started = false;
+
+/// Give up one hold on `node` (whose file's `Later` is `l`) soon, from the
+/// releaser: for a mapping's hold, from wherever it goes.
+pub fn releaseLater(l: *Later, node: vfs.Node) void {
+    const held = later_lock.acquire();
+    defer later_lock.release(held);
+    if (l.count == 0) {
+        l.node = node;
+        l.next = later_head;
+        later_head = l;
+    }
+    l.count += 1;
+    _ = later_work.wakeAll();
+}
+
+/// Give up every hold waiting now, and wait for those the releaser has
+/// taken: before a volume is unmounted (and by tests that count memory).
+pub fn drainLater() void {
+    later_mutex.lock();
+    defer later_mutex.unlock();
+    releaseWaiting();
+}
+
+/// With `later_mutex` held: every hold waiting, given up.
+fn releaseWaiting() void {
+    while (true) {
+        const one: struct { node: vfs.Node, count: u32 } = blk: {
+            const held = later_lock.acquire();
+            defer later_lock.release(held);
+            const l = later_head orelse return;
+            later_head = l.next;
+            l.next = null;
+            const n = l.count;
+            l.count = 0; // counted anew from here (the file stays: we hold `n`)
+            break :blk .{ .node = l.node, .count = n };
+        };
+        for (0..one.count) |_| vfs.release(&one.node);
+    }
+}
+
+fn releaser() void {
+    while (true) {
+        {
+            const held = later_lock.acquire();
+            defer later_lock.release(held);
+            while (later_head == null) later_work.wait(&later_lock);
+        }
+        drainLater();
+    }
+}
+
+/// The releaser, made with the first volume mounted and kept. Without it
+/// (no thread could be made) holds wait until an unmount gives them up.
+fn startReleaser() void {
+    reader_lock.lock();
+    defer reader_lock.unlock();
+    if (releaser_started) return;
+    releaser_started = true;
+    _ = thread.spawn(releaser, null) catch log.warn("no releaser thread: mappings' holds on files are given up at unmount", .{});
+}
+
 /// The files of type `F` that nodes hold, counted: `F` has a `mounted`
-/// field (its volume's) and `refs` (an atomic count, 1 when made).
+/// field (its volume's), `refs` (an atomic count, 1 when made) and
+/// `later` (a `Later`, for `holdMap`).
 pub fn Files(comptime F: type) type {
     return struct {
         /// A new file of the volume `m`, held once (by the node it is
@@ -347,6 +442,7 @@ pub fn Files(comptime F: type) type {
             const f = heap.allocator.create(F) catch return null;
             f.mounted = m;
             f.refs = .init(1);
+            f.later = .{};
             _ = m.open.fetchAdd(1, .monotonic);
             return f;
         }
@@ -368,6 +464,12 @@ pub fn Files(comptime F: type) type {
             const m = f.mounted;
             heap.allocator.destroy(f);
             _ = m.open.fetchSub(1, .release);
+        }
+
+        /// `vfs.Ops.hold_map`: a mapping holds the file as a node does;
+        /// its hold is given up by the releaser (`releaseLater`).
+        pub fn holdMap(node: *const vfs.Node, take: bool, _: bool) void {
+            if (take) retain(node) else releaseLater(&of(node).later, node.*);
         }
     };
 }

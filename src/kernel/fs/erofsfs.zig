@@ -20,9 +20,11 @@
 //!
 //! Every change is `EROFS` (the `Fs` has no functions that change it). A
 //! file can be read and run (`execve` reads the whole program into
-//! memory), but not mapped (`ENODEV`, as FAT32's: a page fault cannot
-//! read a disk), so a program that needs its libraries mapped cannot be
-//! run from a volume yet.
+//! memory), and mapped privately: a page fault reads the page it needs
+//! with the address-space lock let go (`vfs.Ops.on_disk`,
+//! `user_memory.handleFault`), the region holding the file
+//! (`Files.holdMap`). A shared mapping that may only read is a private
+//! one (the volume never changes); one that may write is refused.
 
 const std = @import("std");
 const erofs = @import("erofs.zig");
@@ -43,6 +45,7 @@ const Volume = struct {
 const File = struct {
     mounted: *blockfs.Mounted,
     refs: std.atomic.Value(u32),
+    later: blockfs.Later,
     inode: erofs.Inode,
 };
 
@@ -108,6 +111,8 @@ const ops: vfs.Ops = .{
     .meta = meta,
     .retain = Files.retain,
     .release = Files.release,
+    .hold_map = Files.holdMap,
+    .on_disk = true,
 };
 
 /// The inode at `path` (links not followed) into `out`, with the volume
