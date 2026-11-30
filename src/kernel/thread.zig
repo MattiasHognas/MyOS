@@ -252,6 +252,19 @@ fn place(t: *const Thread) usize {
 
 /// Put `t` in the queue of the CPU it is to wait on (`place`), and have
 /// that CPU look if it is idle; returns the CPU. Scheduler lock held.
+///
+/// The CPU it tells is taken off the idle list here, so to `wake` and
+/// `start`, which look at its `idle` flag after this, it is a busy CPU,
+/// and they tell a second idle CPU too (`kickIdleCpu`), or ask a busy one
+/// to switch (`preemptForWoken`). That is kept on purpose: the second
+/// CPU, finding nothing, polls (`pollForWork`) and takes the next thread
+/// of a chain of hand-offs (one thread waking the next, as a web server's
+/// do for a request) without the halt and the interrupt that would end
+/// it. Measured 2026-11-30 (`http_aspnet`, ns a request with 1/2/4
+/// connections): telling one CPU only made it 7960/12960/19868,
+/// 7828/11754/14246 and 9207/11889/15459, against 6933/11334/13973 and
+/// 6975/11947/13809 as it is. Not a bug to fix; making the spare polling
+/// CPU deliberate is a task (`docs/todo.md`).
 fn enqueue(t: *Thread) *percpu.PerCpu {
     const i = place(t);
     pushOn(i, t);
@@ -396,6 +409,12 @@ pub const Thread = struct {
     signals_handled: u64 = 0,
     signal_at: u64 = 0,
     signals_at_same: u64 = 0,
+    /// Signals given to a handler, one after the other, each as the
+    /// handler before returned (`rt_sigreturn`): the program has not run
+    /// its own code since the first of them. One that grows and grows is a
+    /// thread kept in its handlers by signals that come faster than it
+    /// takes them.
+    signals_back_to_back: u64 = 0,
     /// Counted in `leaving` (`noteLeaving`), until `exit` counts it as exited.
     leaving: bool = false,
     /// A CPU is executing on this thread's stack: from when it is switched
@@ -425,6 +444,11 @@ pub const Thread = struct {
     /// fault then fails the read instead of being resolved, which would
     /// need the address-space lock (`futex.zig`).
     no_fault: bool = false,
+    /// Something it sent to ourselves was being taken in by another CPU
+    /// (TCP's thread) when it came to take it in: its system call waits
+    /// for that before it returns (`net/stack.zig`, `settleLoopback`).
+    /// Only the thread itself, and code running on its CPU, touch it.
+    loopback_handed: bool = false,
     /// Signals the thread has blocked (bit n-1 for signal n), and the
     /// stack it wants its handlers run on; `SIGKILL` and `SIGSTOP` cannot
     /// be blocked. Changed by the thread itself only (`signal.zig`).
@@ -767,6 +791,9 @@ pub fn wake(t: *Thread) void {
         if (c != percpu.current()) wakeCpu(c);
     } else {
         t.state = .ready;
+        // A CPU that was idle reads as busy here (`enqueue` took it off
+        // the idle list), so a second idle one is told too: on purpose,
+        // see `enqueue`.
         const c = enqueue(t);
         if (!c.idle and !kickIdleCpu(t)) preemptForWoken(t, c);
     }
@@ -845,6 +872,7 @@ pub fn start(t: *Thread) void {
         t.id = next_id;
         next_id += 1;
     }
+    // As in `wake`: a second idle CPU is told too, on purpose (`enqueue`).
     const c = enqueue(t);
     if (!c.idle) _ = kickIdleCpu(t);
 }

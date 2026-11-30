@@ -235,6 +235,18 @@ pub const Queue = struct {
         q.tail = e;
     }
 
+    /// How many wait in it (counted up to `most`): for the report of a
+    /// hang, taken without the lock while the other CPUs are stopped.
+    pub fn length(q: *const Queue, most: usize) usize {
+        var n: usize = 0;
+        var e = q.head;
+        while (e) |one| : (e = one.next) {
+            n += 1;
+            if (n == most) break;
+        }
+        return n;
+    }
+
     fn has(q: *const Queue, sig: u32) bool {
         var e = q.head;
         while (e) |one| : (e = one.next) if (one.info.signo == @as(i32, @intCast(sig))) return true;
@@ -573,7 +585,8 @@ pub fn atSyscallReturn(f: *arch_syscall.Frame, number: u64) bool {
     // with it: a signal that waited for the handler to end is delivered
     // now, on top of that context, as on Linux (nothing to make again).
     if (number == abi.Sys.rt_sigreturn) {
-        _ = deliverNext(t, p, .{ .syscall = f }, null);
+        const outcome = deliverNext(t, p, .{ .syscall = f }, null);
+        t.signals_back_to_back = if (outcome == .handled) t.signals_back_to_back + 1 else 0;
         return true;
     }
     const interrupted = f.rax == abi.err(.INTR) and !neverRestarted(number);

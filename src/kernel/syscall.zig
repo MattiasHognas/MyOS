@@ -6126,6 +6126,14 @@ pub var trace_errors: bool = false;
 pub var trace_all: bool = false;
 
 fn dispatchCall(f: *arch.Frame) void {
+    dispatchOne(f);
+    // What it sent to ourselves was taken in by another CPU (TCP's
+    // thread): it is in by the time the call returns, as when this one
+    // takes it in (`stack.settleLoopback`).
+    if (thread.current().loopback_handed) knet.settleLoopback();
+}
+
+fn dispatchOne(f: *arch.Frame) void {
     // It replaces every register, RAX included, with what the frame of
     // the signal handler that is returning says.
     if (f.rax == Sys.rt_sigreturn) {

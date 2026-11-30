@@ -5554,12 +5554,17 @@ pub fn stackRandomization() u32 {
         if (process.wait(p) != 0) return 2; // the program runs with that stack
         if (!ok) return 3;
     }
-    // 24 draws from four million positions: any repeat is a broken generator.
+    // 24 draws from four million positions: two of them the same comes by
+    // chance once in some 15 000 runs (276 pairs, each 1 in 2^22), so
+    // one such pair is allowed; a second (some 2 in a billion) is a
+    // broken generator, which repeats far more than that.
+    var repeats: usize = 0;
     for (tops, 0..) |a, i| {
         for (tops[0..i]) |b| {
-            if (a == b) return 4;
+            if (a == b) repeats += 1;
         }
     }
+    if (repeats > 1) return 4;
     if (!offsets_differ) return 5;
     // They are spread over the range, not bunched at one end.
     var low: u64 = std.math.maxInt(u64);
@@ -6037,16 +6042,48 @@ fn clockWorker() void {
     signalDone(&clock_done, &done_queue);
 }
 
+/// What `clockChecks` measured last (nanoseconds): the clock's and the
+/// HPET's time over the sleep, and how far apart the readings of the two
+/// could be (`clockBesideHpet`), for the report of a failure.
+pub var clock_check_seen: struct { dc: u64 = 0, dh: u64 = 0, gaps: u64 = 0 } = .{};
+
+const ClockPair = struct { clock: u64, hpet: u64, gap: u64 };
+
+/// The clock and the HPET read at one moment, as nearly as can be: the
+/// clock between two readings of the HPET, whose midpoint is taken, and
+/// how far apart those two were (`gap`). Read again, up to 64 times,
+/// while they are more than 20 µs apart: the readings are not one
+/// instruction, and a virtual CPU can be stopped by its host between them
+/// for a millisecond or more. Read one after the other, as they were
+/// first, such a stop alone is 1% of the 100 ms measured. The closest
+/// pair is kept.
+fn clockBesideHpet() ClockPair {
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    var best: ClockPair = .{ .clock = 0, .hpet = 0, .gap = std.math.maxInt(u64) };
+    for (0..64) |_| {
+        const h0 = hpet.nanos();
+        const c = clock.nanos();
+        const h1 = hpet.nanos();
+        if (h1 - h0 < best.gap) best = .{ .clock = c, .hpet = h0 + (h1 - h0) / 2, .gap = h1 - h0 };
+        if (best.gap <= 20_000) break;
+    }
+    return best;
+}
+
 /// The monotonic clock: it keeps time with the HPET (within 0.5% over
 /// 100 ms), and threads on every CPU never see it go back. Returns 0, or
 /// the number of the first failing check.
 pub fn clockChecks() u32 {
-    const c0 = clock.nanos();
-    const h0 = hpet.nanos();
+    const a = clockBesideHpet();
     timer.sleepMs(100);
-    const dc = clock.nanos() - c0;
-    const dh = hpet.nanos() - h0;
-    if (dc * 200 < dh * 199 or dc * 200 > dh * 201) return 1;
+    const b = clockBesideHpet();
+    const dc = b.clock - a.clock;
+    const dh = b.hpet - a.hpet;
+    // Within 0.5%, and what the two readings could be apart besides.
+    const slack = dh / 200 + (a.gap + b.gap) / 2;
+    clock_check_seen = .{ .dc = dc, .dh = dh, .gaps = a.gap + b.gap };
+    if (dc + slack < dh or dc > dh + slack) return 1;
     clock_latest.store(0, .monotonic);
     clock_backwards.store(0, .monotonic);
     clock_done = 0;
@@ -7329,4 +7366,40 @@ pub fn pageCacheNvme() u32 {
     if (pagecache.dropAll() != 0) return 17;
     if (pagecache.volumeOf(o).writeback_errors != 0) return 18;
     return if (untilFootprint(before)) 0 else 19;
+}
+
+var tcp_poker_stop = std.atomic.Value(bool).init(false);
+var tcp_poker_done: usize = 0;
+var tcp_poker_waiter: WaitQueue = .{};
+
+/// Wakes TCP's thread again and again, every few microseconds, until told
+/// to stop: so that it is often taking in some CPU's loopback queue.
+fn tcpPokerBody() void {
+    while (!tcp_poker_stop.load(.acquire)) {
+        kernel_root.kernel.net.stack.pokeTcp();
+        const until = clock.nanos() + 5_000;
+        while (clock.nanos() < until) std.atomic.spinLoopHint();
+    }
+    signalDone(&tcp_poker_done, &tcp_poker_waiter);
+}
+
+/// Run `/test/sockets` `rounds` times while TCP's thread is woken every
+/// few microseconds (`tcpPokerBody`): what a program sends to itself over
+/// loopback is then often taken in by TCP's thread rather than by the
+/// call that sent it. Returns the first failing check of a run (its exit
+/// status), or 0. Needs two CPUs (0 without them).
+pub fn socketsWhileTcpPoked(rounds: usize) u64 {
+    if (percpu.count() < 2) return 0;
+    tcp_poker_stop.store(false, .release);
+    tcp_poker_done = 0;
+    _ = thread.spawn(tcpPokerBody, null) catch return 1000;
+    defer {
+        tcp_poker_stop.store(true, .release);
+        waitForDone(&tcp_poker_done, 1, &tcp_poker_waiter);
+    }
+    for (0..rounds) |_| {
+        const code = runProgram("/test/sockets") orelse return 1001;
+        if (code != 0) return code;
+    }
+    return 0;
 }

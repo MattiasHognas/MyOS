@@ -113,6 +113,14 @@ timeout_s="${MYOS_QEMU_TIMEOUT:-600}"
 # More QEMU options, for debugging: MYOS_QEMU_EXTRA="-s" lets gdb attach
 # to a boot that hangs (`target remote :1234`).
 read -ra extra <<<"${MYOS_QEMU_EXTRA:-}"
+# Only the test cases whose name has PART in it, each N times in a row:
+# MYOS_TEST_CASES="PART" or "PART*N" (`caseFilter` in tests/kernel/main.zig),
+# to run a case that fails now and then in a loop. The checks of a whole
+# run's output are left out then.
+cases_filter="${MYOS_TEST_CASES:-}"
+if [[ -n "$cases_filter" ]]; then
+    extra+=(-fw_cfg "name=opt/myos/cases,string=${cases_filter//,/,,}")
+fi
 
 # Boot one scenario on the CPU model $2 (default: max, every feature QEMU
 # emulates; "host" runs on the host's CPU with KVM) with $3 CPUs (default:
@@ -570,7 +578,7 @@ run_scenario() {
             expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=12288$'
             expect_line '^\[PASS\] kernel stack usage below the warning level$'
             if grep -q 'of its kernel stack' "$log"; then fail "a thread came close to filling its kernel stack: $(grep 'of its kernel stack' "$log" | tr '\n' ' ')"; fi
-            [[ "$scenario" == tests_fxsave ]] || expect_case_output
+            [[ "$scenario" == tests_fxsave || -n "$cases_filter" ]] || expect_case_output
             ;;
         panic)
             expect_status 3
