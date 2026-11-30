@@ -470,6 +470,8 @@ pub const E = enum(u16) {
     OVERFLOW = 75,
     /// Operation not supported (`EOPNOTSUPP`).
     OPNOTSUPP = 95,
+    /// Too many links (`EMLINK`): a file with the most names a filesystem allows.
+    MLINK = 31,
     /// The time ran out.
     TIMEDOUT = 110,
     /// Not a socket.

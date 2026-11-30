@@ -42,7 +42,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     };
 
     var flags: linux.O = .{ .ACCMODE = .RDWR, .CLOEXEC = true };
-    if (plan.size != null) {
+    if (plan.size != null or plan.base != null) {
         flags.CREAT = true;
         flags.TRUNC = true;
     }
@@ -53,6 +53,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 3;
     });
     defer _ = linux.close(fd);
+    if (plan.base) |base| {
+        file.copyFile(base, fd) catch {
+            say("cannot copy {s} to {s}", .{ base, plan.image });
+            return 3;
+        };
+    }
     if (plan.size) |size| {
         _ = file.ok(linux.ftruncate(fd, @intCast(size))) orelse {
             say("{s}: cannot make it {d} bytes", .{ plan.image, size });

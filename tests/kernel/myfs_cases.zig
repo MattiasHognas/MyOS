@@ -1,0 +1,546 @@
+//! The kernel cases of myfs mounted (`src/kernel/fs/myfsfs.zig`), on a
+//! disk in memory that fails on command and on the test disk's NVMe
+//! partition: through the VFS, with the committer, a failing disk and
+//! its errors that stick, and threads on several CPUs. Each returns 0 or
+//! the number of its first failing check, and leaves the kernel's memory
+//! as it found it (the page cache emptied with `dropAll`).
+
+const std = @import("std");
+const helpers = @import("helpers.zig");
+const kernel_root = @import("root");
+const heap = kernel_root.kernel.heap;
+const thread = kernel_root.kernel.thread;
+const timer = kernel_root.kernel.timer;
+const pagecache = kernel_root.kernel.pagecache;
+const vfs = kernel_root.kernel.vfs;
+const block_device = kernel_root.kernel.block.device;
+const BlockDevice = block_device.Device;
+const Atomic = std.atomic.Value;
+
+/// myfs volumes in the VFS.
+pub const myfsfs = kernel_root.kernel.fs.myfsfs;
+
+/// A disk in memory for myfs's cases, which fails its writes and flushes
+/// on command (what a disk that dies does).
+const MyfsDisk = struct {
+    bytes: []u8 = &.{},
+    fail: Atomic(bool) = .init(false),
+    writes: Atomic(u64) = .init(0),
+    flushes: Atomic(u64) = .init(0),
+
+    const ops: block_device.Ops = .{ .read = read, .write = write, .flush = flush };
+
+    fn read(ctx: *anyopaque, lba: u64, count: u32, buf: []u8) block_device.Error!void {
+        const d: *MyfsDisk = @ptrCast(@alignCast(ctx));
+        @memcpy(buf, d.bytes[@intCast(lba * 512)..][0 .. @as(usize, count) * 512]);
+    }
+
+    fn write(ctx: *anyopaque, lba: u64, count: u32, data: []const u8) block_device.Error!void {
+        const d: *MyfsDisk = @ptrCast(@alignCast(ctx));
+        if (d.fail.load(.monotonic)) return error.Io;
+        _ = d.writes.fetchAdd(1, .monotonic);
+        @memcpy(d.bytes[@intCast(lba * 512)..][0 .. @as(usize, count) * 512], data);
+    }
+
+    fn flush(ctx: *anyopaque) block_device.Error!void {
+        const d: *MyfsDisk = @ptrCast(@alignCast(ctx));
+        if (d.fail.load(.monotonic)) return error.Io;
+        _ = d.flushes.fetchAdd(1, .monotonic);
+    }
+};
+
+var disk: MyfsDisk = .{};
+var dev: BlockDevice = undefined;
+
+/// A disk in memory of `mib` MiB with a new myfs volume on it; false if
+/// there is no memory.
+fn openDisk(mib: usize) bool {
+    const bytes = heap.allocator.alloc(u8, mib << 20) catch return false;
+    @memset(bytes, 0);
+    disk = .{ .bytes = bytes };
+    dev = .{ .name = "myfstest", .block_size = 512, .blocks = bytes.len / 512, .ctx = &disk, .ops = &MyfsDisk.ops };
+    myfsfs.makeVolume(&dev) catch {
+        heap.allocator.free(bytes);
+        return false;
+    };
+    return true;
+}
+
+fn closeDisk() void {
+    heap.allocator.free(disk.bytes);
+    disk.bytes = &.{};
+}
+
+/// The disk in memory freed, the page cache emptied, and the kernel's
+/// memory as `before`.
+fn memoryBack(before: helpers.Footprint) bool {
+    closeDisk(); // (again in the caller's `defer`: nothing then)
+    const left = pagecache.dropAll();
+    if (left == 0 and helpers.untilFootprint(before)) return true;
+    const now = helpers.footprint();
+    kernel_root.print("  myfs: {d} cached pages left; pages {d} -> {d}, heap bytes {d} -> {d}, stacks {d} -> {d}\n", .{ left, before.pages, now.pages, before.heap_bytes, now.heap_bytes, before.stacks, now.stacks });
+    return false;
+}
+
+/// Make (or empty) the file at `path` and write `data` to it through the
+/// VFS.
+fn put(path: []const u8, data: []const u8) bool {
+    const node = vfs.create(path) catch |e| blk: {
+        if (e != error.Exists) return false;
+        const n = vfs.lookup(path) orelse return false;
+        vfs.truncate(&n, 0) catch {
+            vfs.release(&n);
+            return false;
+        };
+        break :blk n;
+    };
+    defer vfs.release(&node);
+    return (vfs.write(&node, 0, data) catch return false) == data.len;
+}
+
+var read_buf: [64 * 1024]u8 = undefined;
+var names: [512]u8 = undefined;
+
+fn has(path: []const u8, want: []const u8) bool {
+    const got = helpers.vfsContents(path, &read_buf, 4096) orelse return false;
+    return std.mem.eql(u8, got, want);
+}
+
+/// myfs on a disk in memory, mounted at /mnt and used through the VFS:
+/// files written and read, directories, a rename over a file, both kinds
+/// of links, metadata with nanoseconds, listings with inode numbers; a
+/// file whose last name goes while it is held, which reads on and gives
+/// its room back when let go; busy while a node is held; unmounted (a
+/// commit), mounted again read-only with everything there and nothing
+/// to be changed; then the kernel's memory as before.
+pub fn memory() u32 {
+    const before = helpers.footprint();
+    if (!openDisk(8)) return 1;
+    defer closeDisk();
+    const r = memoryMounted();
+    myfsfs.unmount("/mnt") catch {};
+    if (r != 0) return r;
+    return if (memoryBack(before)) 0 else 99;
+}
+
+fn memoryMounted() u32 {
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return 2;
+    if (myfsfs.mountDevice(&dev, "/media", false) != error.Busy) return 3;
+    if (!std.mem.eql(u8, helpers.vfsListing("/mnt", &names), "")) return 4;
+    vfs.mkdir("/mnt/d") catch return 5;
+    if (vfs.mkdir("/mnt/d") != error.Exists or !vfs.isDirectory("/mnt/d")) return 6;
+    if (!put("/mnt/d/f", "hello, myfs")) return 7;
+    if (!has("/mnt/d/f", "hello, myfs")) return 8;
+    if (!put("/mnt/d/g", "old")) return 9;
+    // A rename over a file: the new name, whole, and no old one.
+    vfs.rename("/mnt/d/g", "/mnt/d/h") catch return 10;
+    vfs.link("/mnt/d/f", "/mnt/d/g") catch return 11;
+    vfs.rename("/mnt/d/h", "/mnt/d/g") catch return 12;
+    if (!has("/mnt/d/g", "old") or vfs.lookup("/mnt/d/h") != null) return 13;
+    if (!has("/mnt/d/f", "hello, myfs")) return 14;
+    vfs.link("/mnt/d/f", "/mnt/d/f2") catch return 15;
+    vfs.symlink("/mnt/l", "d/f") catch return 16;
+    var target: [16]u8 = undefined;
+    if (vfs.readLink("/mnt/l", &target) != 3 or !std.mem.eql(u8, target[0..3], "d/f")) return 17;
+    if (std.mem.count(u8, helpers.vfsListing("/mnt/d", &names), "|") != 2) return 18;
+    // Metadata: the two names are one inode; times with nanoseconds.
+    {
+        const a = vfs.lookup("/mnt/d/f") orelse return 19;
+        defer vfs.release(&a);
+        const b = vfs.lookup("/mnt/d/f2") orelse return 20;
+        defer vfs.release(&b);
+        if (vfs.inoOf(&a) != vfs.inoOf(&b)) return 21;
+        const m = vfs.metaOf(&a) orelse return 22;
+        if (m.nlink != 2 or m.mode != 0o644 or m.ino != vfs.inoOf(&a)) return 23;
+        vfs.setTimes(&a, 1_000_000_007, 2_000_000_009) catch return 24;
+        const t = vfs.metaOf(&b) orelse return 25;
+        if (t.atime != 1_000_000_007 or t.mtime != 2_000_000_009) return 26;
+        vfs.setNodeMode(&a, 0o4750) catch return 27;
+        vfs.setNodeOwner(&a, 1000, 50) catch return 28;
+        const u = vfs.metaOf(&b) orelse return 29;
+        if (u.mode != 0o4750 or u.uid != 1000 or u.gid != 50) return 30;
+    }
+    var dm: vfs.Meta = undefined;
+    if (!vfs.metaAt("/mnt/d", &dm) or dm.nlink != 2 or dm.mode != 0o755 or dm.ino == 0) return 31;
+    if (!vfs.metaAt("/mnt", &dm) or dm.nlink != 3) return 32;
+    // Listed with their inode numbers.
+    {
+        var cookie: u64 = 0;
+        var found: usize = 0;
+        while (vfs.next("/mnt/d", &cookie, &names)) |e| {
+            if (e.ino == 0) return 33;
+            found += 1;
+        }
+        if (found != 3) return 34;
+    }
+    if (orphan() != 0) return orphan();
+    vfs.unlink("/mnt/l") catch return 46;
+    // Unmounted: committed. Mounted again read-only: all there, nothing
+    // can be changed.
+    myfsfs.unmount("/mnt") catch return 47;
+    if (vfs.lookup("/mnt/d/f") != null) return 48;
+    myfsfs.mountDevice(&dev, "/mnt", true) catch return 49;
+    if (!has("/mnt/d/g", "old") or !has("/mnt/d/f2", "hello, myfs")) return 50;
+    if (vfs.lookup("/mnt/l") != null or vfs.lookup("/mnt/big") != null) return 51;
+    if (vfs.create("/mnt/new")) |n| {
+        vfs.release(&n);
+        return 52;
+    } else |e| if (e != error.ReadOnly) return 52;
+    if (vfs.mkdir("/mnt/x") != error.ReadOnly) return 53;
+    const f = vfs.lookup("/mnt/d/g") orelse return 54;
+    defer vfs.release(&f);
+    if (vfs.write(&f, 0, "x") != error.ReadOnly) return 55;
+    return 0;
+}
+
+var big: [100 * 4096]u8 = undefined;
+
+/// The last name of a held file goes: an orphan, read on, committed so,
+/// and freed when let go.
+fn orphan() u32 {
+    var sp: vfs.Space = undefined;
+    if (!vfs.spaceAt("/mnt", &sp) or sp.magic != myfsfs.MAGIC or sp.read_only) return 35;
+    const free0 = sp.free;
+    for (&big, 0..) |*x, i| x.* = @truncate(i *% 7);
+    if (!put("/mnt/big", &big)) return 37;
+    const held = vfs.lookup("/mnt/big") orelse return 38;
+    var holding = true;
+    defer if (holding) vfs.release(&held);
+    vfs.unlink("/mnt/big") catch return 39;
+    if (vfs.lookup("/mnt/big") != null) return 40;
+    var piece: [8]u8 = undefined;
+    if ((vfs.readChecked(&held, 300_000, &piece) catch 0) != 8 or piece[0] != @as(u8, @truncate(300_000 *% 7))) return 41;
+    _ = vfs.spaceAt("/mnt", &sp);
+    if (sp.free + 90 > free0) return 42; // still held
+    if (myfsfs.unmount("/mnt") != error.Busy) return 43;
+    vfs.sync(&held, false) catch return 44; // committed as an orphan
+    holding = false;
+    vfs.release(&held);
+    _ = vfs.spaceAt("/mnt", &sp);
+    if (sp.free + 4 < free0) return 45; // its room is back
+    return 0;
+}
+
+/// The committer: a change is committed by itself, after `commit_ticks`
+/// (shortened for the test), and at once when much is waiting
+/// (`much_blocks`, lowered).
+pub fn committer() u32 {
+    const before = helpers.footprint();
+    if (!openDisk(8)) return 1;
+    defer closeDisk();
+    const ticks = myfsfs.commit_ticks;
+    const much = myfsfs.much_blocks;
+    defer {
+        myfsfs.commit_ticks = ticks;
+        myfsfs.much_blocks = much;
+    }
+    myfsfs.commit_ticks = 20; // 200 ms
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return 2;
+    const r = committerMounted();
+    myfsfs.unmount("/mnt") catch {};
+    if (r != 0) return r;
+    return if (memoryBack(before)) 0 else 99;
+}
+
+fn committerMounted() u32 {
+    const c0 = myfsfs.commitsOf("/mnt") orelse return 3;
+    const flushes = disk.flushes.load(.monotonic);
+    if (!put("/mnt/a", "by the timer")) return 4;
+    var waited: usize = 0;
+    while ((myfsfs.commitsOf("/mnt") orelse return 5).commits == c0.commits) : (waited += 1) {
+        if (waited > 300) return 6;
+        timer.sleepTicks(1);
+    }
+    if (waited < 10) return 7; // not before its time
+    if (disk.flushes.load(.monotonic) < flushes + 2) return 8; // tree, flush, superblock, flush
+    // Much waiting: at once, long before the timer.
+    myfsfs.commit_ticks = 100 * timer.HZ;
+    myfsfs.much_blocks = 32;
+    const c1 = myfsfs.commitsOf("/mnt") orelse return 9;
+    @memset(big[0 .. 64 * 4096], 0x5A);
+    if (!put("/mnt/b", big[0 .. 64 * 4096])) return 11;
+    waited = 0;
+    while ((myfsfs.commitsOf("/mnt") orelse return 12).commits == c1.commits) : (waited += 1) {
+        if (waited > 300) return 13;
+        timer.sleepTicks(1);
+    }
+    return 0;
+}
+
+/// A disk that fails: the commit fails, and so does every `fsync` after
+/// it, of every file and of the volume, however often asked, and every
+/// operation; the failures are counted; unmounting still works, and
+/// mounting again (the disk working again) gives the last commit.
+pub fn failing() u32 {
+    const before = helpers.footprint();
+    if (!openDisk(8)) return 1;
+    defer closeDisk();
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return 2;
+    const r = failingMounted();
+    disk.fail.store(false, .monotonic);
+    myfsfs.unmount("/mnt") catch {};
+    if (r != 0) return r;
+    // Mounted again, the disk working: the last commit.
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return 30;
+    const again = if (!has("/mnt/kept", "committed")) @as(u32, 31) else if (vfs.lookup("/mnt/lost") != null) @as(u32, 32) else if (myfsfs.errorsOf("/mnt") != 0) @as(u32, 33) else 0;
+    myfsfs.unmount("/mnt") catch return 34;
+    if (again != 0) return again;
+    return if (memoryBack(before)) 0 else 99;
+}
+
+fn failingMounted() u32 {
+    if (!put("/mnt/kept", "committed")) return 3;
+    vfs.syncAt("/mnt") catch return 4;
+    if (myfsfs.errorsOf("/mnt") != 0) return 5;
+    if (!put("/mnt/lost", "not committed")) return 6;
+    const a = vfs.lookup("/mnt/kept") orelse return 7;
+    defer vfs.release(&a);
+    const b = vfs.lookup("/mnt/lost") orelse return 8;
+    defer vfs.release(&b);
+    disk.fail.store(true, .monotonic);
+    if (vfs.sync(&b, false) != error.Io) return 9;
+    disk.fail.store(false, .monotonic);
+    // It sticks: the disk works again, but the volume says so still, to
+    // every descriptor, every time.
+    for (0..3) |_| {
+        if (vfs.sync(&b, true) != error.Io) return 10;
+        if (vfs.sync(&a, false) != error.Io) return 11;
+        if (vfs.syncAt("/mnt") != error.Io) return 12;
+    }
+    if (vfs.write(&a, 0, "x") != error.Io) return 13;
+    var piece: [4]u8 = undefined;
+    if (vfs.readChecked(&a, 0, &piece) != error.Io) return 14;
+    if ((myfsfs.errorsOf("/mnt") orelse 0) < 4) return 15;
+    if (vfs.syncAll()) return 16;
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// Threads
+
+const WORKERS = 4;
+const FILES = 24;
+var next_worker: Atomic(usize) = .init(0);
+var worker_errors: Atomic(u32) = .init(0);
+var workers_done: Atomic(usize) = .init(0);
+
+/// Worker `me`: in a directory of its own and in one they share, files
+/// made, written, read back, renamed, half removed; a `fsync` now and
+/// then.
+/// Each worker's buffers: not on its stack, which a filesystem on a disk
+/// below a system call already makes deep.
+var worker_data: [WORKERS][600]u8 = undefined;
+var worker_got: [WORKERS][600]u8 = undefined;
+
+fn worker() void {
+    defer _ = workers_done.fetchAdd(1, .release);
+    const me = next_worker.fetchAdd(1, .monotonic);
+    if (me >= WORKERS) return fail(1);
+    var path: [64]u8 = undefined;
+    const own = std.fmt.bufPrint(&path, "/mnt/w{d}", .{me}) catch return fail(1);
+    vfs.mkdir(own) catch return fail(2);
+    for (0..FILES) |i| {
+        for (&worker_data[me], 0..) |*x, j| x.* = @truncate(me * 31 + i * 7 + j);
+        if (workOne(me, i, false)) |code| return fail(code);
+        if (workOne(me, i, true)) |code| return fail(code);
+        if (i % 2 == 1) {
+            var other: [64]u8 = undefined;
+            const from = std.fmt.bufPrint(&other, "/mnt/shared/w{d}-f{d}", .{ me, i }) catch return fail(9);
+            const to = std.fmt.bufPrint(&path, "/mnt/w{d}/moved{d}", .{ me, i }) catch return fail(10);
+            vfs.rename(from, to) catch return fail(11);
+            const gone = std.fmt.bufPrint(&other, "/mnt/w{d}/f{d}", .{ me, i }) catch return fail(12);
+            vfs.unlink(gone) catch return fail(13);
+        }
+    }
+}
+
+/// File `i` of worker `me`, in its own directory or the shared one:
+/// written, read back, now and then synced. Null, or a failing check.
+noinline fn workOne(me: usize, i: usize, shared: bool) ?u32 {
+    var path: [64]u8 = undefined;
+    const p = (if (shared) std.fmt.bufPrint(&path, "/mnt/shared/w{d}-f{d}", .{ me, i }) else std.fmt.bufPrint(&path, "/mnt/w{d}/f{d}", .{ me, i })) catch return 3;
+    const data = &worker_data[me];
+    if (!put(p, data)) return 4;
+    const n = vfs.lookup(p) orelse return 5;
+    defer vfs.release(&n);
+    const got = &worker_got[me];
+    if ((vfs.readChecked(&n, 0, got) catch return 6) != data.len or !std.mem.eql(u8, got, data)) return 7;
+    if (i % 8 == 7) vfs.sync(&n, false) catch return 8;
+    return null;
+}
+
+fn fail(code: u32) void {
+    _ = worker_errors.cmpxchgStrong(0, code, .monotonic, .monotonic);
+}
+
+/// Four threads on several CPUs at once, each in a directory of its own
+/// and all in one they share; then everything is there as each left it,
+/// across an unmount and a mount, and the volume is checked by being
+/// used again.
+pub fn parallel() u32 {
+    const before = helpers.footprint();
+    if (!openDisk(16)) return 1;
+    defer closeDisk();
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return 2;
+    const r = parallelMounted();
+    myfsfs.unmount("/mnt") catch {};
+    if (r != 0) return r;
+    return if (memoryBack(before)) 0 else 99;
+}
+
+fn parallelMounted() u32 {
+    vfs.mkdir("/mnt/shared") catch return 3;
+    next_worker.store(0, .monotonic);
+    worker_errors.store(0, .monotonic);
+    workers_done.store(0, .monotonic);
+    var started: usize = 0;
+    while (started < WORKERS) : (started += 1) {
+        _ = thread.spawn(worker, null) catch break;
+    }
+    var waited: usize = 0;
+    while (workers_done.load(.acquire) < started) : (waited += 1) {
+        if (waited > 6000) return 4;
+        timer.sleepTicks(1);
+    }
+    helpers.quiesce();
+    if (started != WORKERS) return 5;
+    if (worker_errors.load(.monotonic) != 0) return 100 + worker_errors.load(.monotonic);
+    // Each one's: half its files, the moved ones; in the shared one, the
+    // other half.
+    myfsfs.unmount("/mnt") catch return 6;
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return 7;
+    var path: [64]u8 = undefined;
+    for (0..WORKERS) |me| {
+        const own = std.fmt.bufPrint(&path, "/mnt/w{d}", .{me}) catch return 8;
+        if (std.mem.count(u8, helpers.vfsListing(own, &names), "|") + 1 != FILES) return 9;
+    }
+    if (std.mem.count(u8, helpers.vfsListing("/mnt/shared", &names), "|") + 1 != WORKERS * FILES / 2) return 10;
+    return 0;
+}
+
+/// The test disk's myfs partition through NVMe: mounted, its file read, a
+/// file of 300 KiB written, synced, there again after an unmount and a
+/// mount, and removed; the volume left as it was found.
+pub fn nvme() u32 {
+    const before = helpers.footprint();
+    myfsfs.mount("nvme0n1p4", "/mnt", false) catch return 1;
+    const r = nvmeMounted();
+    myfsfs.unmount("/mnt") catch {};
+    if (r != 0) return r;
+    return if (memoryBack(before)) 0 else 99;
+}
+
+fn nvmeMounted() u32 {
+    if (!has("/mnt/README.txt", "Hello from a myfs volume.\n")) return 2;
+    const data = big[0 .. 75 * 4096];
+    for (data, 0..) |*x, i| x.* = @truncate(i *% 11 + 3);
+    if (!put("/mnt/written", data)) return 3;
+    vfs.syncAt("/mnt") catch return 4;
+    myfsfs.unmount("/mnt") catch return 5;
+    if (pagecache.dropAll() != 0) return 6; // read again from the disk
+    myfsfs.mount("nvme0n1p4", "/mnt", false) catch return 7;
+    const n = vfs.lookup("/mnt/written") orelse return 8;
+    defer vfs.release(&n);
+    const piece = read_buf[0..4096]; // not on the stack: a disk's read goes deep
+    var at: usize = 0;
+    while (at < data.len) : (at += piece.len) {
+        if ((vfs.readChecked(&n, at, piece) catch return 9) != piece.len) return 10;
+        if (!std.mem.eql(u8, piece, data[at..][0..piece.len])) return 11;
+    }
+    vfs.unlink("/mnt/written") catch return 12;
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// On a thread of their own
+
+var thread_fn: *const fn () u32 = undefined;
+var thread_result: Atomic(u32) = .init(0);
+var thread_done: Atomic(bool) = .init(false);
+
+fn runner() void {
+    thread_result.store(thread_fn(), .monotonic);
+    thread_done.store(true, .release);
+}
+
+/// Run case `f` on a kernel thread of its own, as a system call runs on
+/// its thread's stack: not below the test runner's frames, which are
+/// deep already. 0, or `f`'s failing check (98: no thread, 97: it never
+/// ended).
+pub fn onThread(f: *const fn () u32) u32 {
+    thread_fn = f;
+    thread_done.store(false, .monotonic);
+    _ = thread.spawn(runner, null) catch return 98;
+    var waited: usize = 0;
+    while (!thread_done.load(.acquire)) : (waited += 1) {
+        if (waited > 60 * timer.HZ) return 97;
+        timer.sleepTicks(1);
+    }
+    helpers.quiesce();
+    return thread_result.load(.monotonic);
+}
+
+/// The test disk's volume mounted at /mnt (read-write), for a program
+/// to use; and unmounted again (a commit). For `onThread`.
+pub fn mountNvme() u32 {
+    myfsfs.mount("nvme0n1p4", "/mnt", false) catch return 1;
+    return 0;
+}
+
+pub fn unmountMnt() u32 {
+    myfsfs.unmount("/mnt") catch return 1;
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// The "persist" scenario's myfs part
+
+const serial = kernel_root.drivers.serial;
+const recorder = kernel_root.kernel.block.recorder;
+
+/// Each block written to the myfs partition and each flush, for
+/// `tools/crash-replay --myfs` (as `main.zig`'s `recordEvent` for the
+/// disk's own record). The line is not on the stack: a commit writes
+/// from deep in a system call.
+fn recordEvent(_: *anyopaque, event: recorder.Event) void {
+    switch (event) {
+        .flush => serial.puts("MYOS_MYFS_REC F\n"),
+        .write => |w| for (0..w.count) |i| {
+            const block = w.data[i * 512 ..][0..512];
+            serial.puts(std.fmt.bufPrint(&record_line, "MYOS_MYFS_REC W {d} {x}\n", .{ w.lba + i, block }) catch unreachable);
+        },
+    }
+}
+
+var record_line: [64 + 2 * 512]u8 = undefined;
+var persist_recorder: recorder.Recorder = undefined;
+var persist_dev: BlockDevice = undefined;
+var persist_dummy: u8 = 0;
+
+/// The first boot: the test disk's myfs volume mounted through a record
+/// of its writes and flushes, and `/test/myfs_persist write` run on it
+/// (which prints its marks); then the boot ends without an unmount, as a
+/// power cut would end it: what was not synced may be lost, but nothing
+/// may be damaged. Prints `MYOS_MYFS_PERSIST_WROTE <exit status>`.
+pub fn persistWrite() void {
+    const p4 = helpers.blockDevice("nvme0n1p4") orelse return serial.puts("MYOS_MYFS_PERSIST_WROTE nodisk\n");
+    persist_recorder = .{ .inner = p4, .sink = recordEvent, .sink_ctx = &persist_dummy };
+    persist_dev = persist_recorder.device("nvme0n1p4rec");
+    serial.puts("MYOS_MYFS_REC BEGIN\n");
+    myfsfs.mountDevice(&persist_dev, "/mnt", false) catch return serial.puts("MYOS_MYFS_REC END\nMYOS_MYFS_PERSIST_WROTE nomount\n");
+    const code = helpers.runProgramArgs("/test/myfs_persist", &.{ "/test/myfs_persist", "write" }, &.{}) orelse 255;
+    serial.puts("MYOS_MYFS_REC END\n");
+    var line: [64]u8 = undefined;
+    serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_WROTE {d}\n", .{code}) catch unreachable);
+}
+
+/// The second boot: the volume mounted (orphans of the first freed, if
+/// any), `/test/myfs_persist read` run on it, and unmounted. Prints
+/// `MYOS_MYFS_PERSIST_READ <exit status>`.
+pub fn persistRead() void {
+    myfsfs.mount("nvme0n1p4", "/mnt", false) catch return serial.puts("MYOS_MYFS_PERSIST_READ nomount\n");
+    const code = helpers.runProgramArgs("/test/myfs_persist", &.{ "/test/myfs_persist", "read" }, &.{}) orelse 255;
+    myfsfs.unmount("/mnt") catch return serial.puts("MYOS_MYFS_PERSIST_READ nounmount\n");
+    var line: [64]u8 = undefined;
+    serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_READ {d}\n", .{code}) catch unreachable);
+}

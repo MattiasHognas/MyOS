@@ -17,6 +17,9 @@ const std = @import("std");
 const linux = std.os.linux;
 const replay = @import("replay.zig");
 const record = @import("crash_record");
+const block = @import("block");
+const myfs = @import("myfs");
+const plan = @import("myfs_persist");
 
 fn ok(rc: usize) ?usize {
     return if (@as(isize, @bitCast(rc)) < 0 and @as(isize, @bitCast(rc)) > -4096) null else rc;
@@ -58,8 +61,10 @@ fn checkRecord(_: *anyopaque, state: []const u8, durable: []const u8) bool {
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     const argv = init.args.vector;
+    if (argv.len == 6 and std.mem.eql(u8, std.mem.span(argv[1]), "--myfs")) return mainMyfs(argv[2..6]);
     if (argv.len != 3) {
         say("usage: crash-replay <starting image> <serial log>", .{});
+        say("       crash-replay --myfs <offset> <length> <starting image> <serial log>", .{});
         return 2;
     }
     const gpa = std.heap.page_allocator;
@@ -85,6 +90,110 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     };
     const final = record.newest(image);
     say("{d} block writes in {d} epochs, {d} crash states, {d} inconsistent; newest record after the run: {?d}", .{ writes, r.epochs, r.states, r.failures, final });
+    if (r.first_epoch) |epoch| say("first inconsistent state: epoch {d}, writes 0x{x}", .{ epoch, r.first_mask });
+    return if (r.failures == 0 and writes != 0) 0 else 1;
+}
+
+// ---------------------------------------------------------------------
+// A myfs volume's record (`--myfs`)
+
+/// What the check of a myfs crash state keeps: the marks seen so far, and
+/// an arena for the check's memory, emptied after each state.
+const MyfsCheck = struct {
+    marks: plan.Marks = .{},
+    arena: std.heap.ArenaAllocator,
+    buf: [plan.BUF_LEN]u8 = undefined,
+    /// The first refusal is said, once.
+    said: bool = false,
+};
+
+/// The volume as myfs reads it, for the plan's promises.
+const VolumeReader = struct {
+    v: *myfs.Volume,
+
+    pub fn contents(r: VolumeReader, path: []const u8, buf: []u8) ?[]const u8 {
+        const ino = r.v.resolve(path) catch return null;
+        const n = r.v.read(ino, 0, buf) catch return null;
+        return buf[0..n];
+    }
+};
+
+fn takeMark(ctx: *anyopaque, name: []const u8) void {
+    const c: *MyfsCheck = @ptrCast(@alignCast(ctx));
+    if (!c.marks.take(name)) say("an unknown mark: {s}", .{name});
+}
+
+/// A crash state of the volume: `fsck` finds nothing, it opens, and the
+/// program's promises hold for every mark printed before it.
+fn checkMyfs(ctx: *anyopaque, state: []const u8, _: []const u8) bool {
+    const c: *MyfsCheck = @ptrCast(@alignCast(ctx));
+    defer _ = c.arena.reset(.retain_capacity);
+    const gpa = c.arena.allocator();
+    var mem: block.memory.Memory = .{ .bytes = @constCast(state), .block_size = 512, .read_only = true };
+    const dev = mem.device("state");
+    var r: myfs.check.Report = undefined;
+    myfs.check.check(gpa, &dev, &r) catch return false;
+    if (!r.ok()) {
+        if (!c.said) {
+            for (r.counts, 0..) |n, i| if (n != 0) {
+                const p: myfs.check.Problem = @fromBackingInt(@intCast(i));
+                say("first refused: {s} ({s})", .{ p.message(), r.first(p) });
+                break;
+            };
+            c.said = true;
+        }
+        return false;
+    }
+    const v = myfs.Volume.open(gpa, &dev, .{ .read_only = true }) catch return false;
+    defer v.close();
+    const broken = plan.check(VolumeReader{ .v = v }, c.marks, &c.buf);
+    if (broken != 0 and !c.said) {
+        say("first refused: promise {d} of tests/kernel/myfs_persist.zig broken", .{broken});
+        c.said = true;
+    }
+    return broken == 0;
+}
+
+/// `crash-replay --myfs <offset> <length> <image> <log>`: the
+/// `MYOS_MYFS_REC` lines of the log, the writes and flushes of the myfs
+/// volume `length` bytes long at `offset` of the image (and the marks of
+/// the program that wrote it), replayed onto it at every crash point.
+fn mainMyfs(args: []const [*:0]const u8) u8 {
+    const offset = std.fmt.parseInt(u64, std.mem.span(args[0]), 10) catch return 2;
+    const length = std.fmt.parseInt(u64, std.mem.span(args[1]), 10) catch return 2;
+    const gpa = std.heap.page_allocator;
+    const image = slurp(gpa, std.mem.span(args[2])) orelse {
+        say("cannot read {s}", .{std.mem.span(args[2])});
+        return 3;
+    };
+    if (offset % 512 != 0 or length % 512 != 0 or offset > image.len or length > image.len - offset) {
+        say("the volume is not all in {s}", .{std.mem.span(args[2])});
+        return 3;
+    }
+    const log = slurp(gpa, std.mem.span(args[3])) orelse {
+        say("cannot read {s}", .{std.mem.span(args[3])});
+        return 3;
+    };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    const events = replay.parseTagged(arena.allocator(), log, "MYOS_MYFS_REC") catch |e| {
+        say("{s}: {s}", .{ std.mem.span(args[3]), @errorName(e) });
+        return 3;
+    };
+    var writes: usize = 0;
+    var marks: usize = 0;
+    for (events) |e| switch (e) {
+        .write => writes += 1,
+        .mark => marks += 1,
+        .flush => {},
+    };
+    const c = gpa.create(MyfsCheck) catch return 3;
+    c.* = .{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    const volume = image[@intCast(offset)..][0..@intCast(length)];
+    const r = replay.exploreMarked(gpa, volume, events, c, checkMyfs, takeMark) catch |e| {
+        say("{s}", .{@errorName(e)});
+        return 3;
+    };
+    say("myfs: {d} block writes in {d} epochs, {d} marks, {d} crash states, {d} inconsistent", .{ writes, r.epochs, marks, r.states, r.failures });
     if (r.first_epoch) |epoch| say("first inconsistent state: epoch {d}, writes 0x{x}", .{ epoch, r.first_mask });
     return if (r.failures == 0 and writes != 0) 0 else 1;
 }

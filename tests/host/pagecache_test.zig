@@ -638,3 +638,28 @@ test "random sequences keep every rule" {
         seed = seed *% 6364136223846793005 +% 1442695040888963407;
     }
 }
+
+test "readCached reads only what is in memory, and never the object" {
+    var c = newCache(.{ .max_pages = 8 });
+    var f: Fake = .{ .size = 3 * PAGE };
+    pattern(&f.medium, 2);
+    var vol: pc.Volume = .{};
+    var o: pc.Object = .{ .backing = f.backing(), .volume = &vol };
+    var buf: [100]u8 = undefined;
+    // Not there: nothing read, nothing done.
+    try expect(!c.readCached(&o, PAGE + 10, &buf));
+    try expectEqual(0, f.reads);
+    try expectEqual(@as(?pc.State, null), c.stateOf(&o, 1));
+    // Read in once, then from memory only.
+    _ = try c.read(&o, PAGE, buf[0..1]);
+    try expectEqual(1, f.reads);
+    try expect(c.readCached(&o, PAGE + 10, &buf));
+    try expectEqualSlices(u8, f.medium[PAGE + 10 ..][0..buf.len], &buf);
+    try expectEqual(1, f.reads);
+    // Across a page, or past the end: no.
+    try expect(!c.readCached(&o, 2 * PAGE - 50, &buf));
+    try expect(!c.readCached(&o, 3 * PAGE - 50, &buf));
+    try expect(c.consistent());
+    c.discard(&o);
+    try expectEqual(0, c.env.pages);
+}

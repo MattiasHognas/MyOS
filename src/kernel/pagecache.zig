@@ -210,6 +210,12 @@ pub fn read(o: *Object, offset: u64, buf: []u8) Error!usize {
     return cache.read(o, offset, buf);
 }
 
+/// `read` within one page, only from memory: false if the page is not in
+/// the cache (`pagecache_core.Cache.readCached`).
+pub fn readCached(o: *Object, offset: u64, buf: []u8) bool {
+    return cache.readCached(o, offset, buf);
+}
+
 /// Write `data` to `o` at `offset` through the cache: dirty pages, written
 /// back later (or now, by a writer held at the hard threshold).
 pub fn write(o: *Object, offset: u64, data: []const u8) Error!usize {

@@ -24,6 +24,10 @@ protocols have also been model-checked (see
   file's size is asked for before a descriptor table's lock is taken, and
   why such a file cannot be mapped (a page fault is handled under the
   address space's spinlock).
+  A volume on a disk has one too (`fs/blockfs.zig`'s `Mounted.lock`), held
+  for every call into its filesystem, since reading the disk sleeps; they
+  are taken after the table of mounted volumes' mutex and, for myfs, the
+  list of its volumes' (`fs/myfsfs.zig`), never the other way round.
 - **Interrupt handlers do not block.** They may take spinlocks and wake
   threads.
 - **Each piece of shared state has one lock**, named below. State that
@@ -53,7 +57,7 @@ belongs to this CPU.
 | A process's address-space lock | `address_space` | Its regions, its `brk` heap and its user page tables | `user_memory.zig` |
 | A process's descriptor-table lock | `descriptor_table` | Its open files and their reference counts | `syscall.zig` |
 | Page-cache index lock (one, global) | `cached_pages` | The cached pages of every object: the index, each page's state and pins, the clean and dirty lists, the counts, the objects' sticky errors, and the threads waiting for a busy page or for write-back work; released while a page is read or written back and while a thread sleeps | `pagecache.zig`, `pagecache_core.zig` |
-| A condition's lock | `condition` | A condition some thread waits for, together with the wait queue for it: the keyboard's modifier state, a mutex's owner and its waiters, every futex and its waiters (one lock for all of them), a pipe's buffer with its readers and writers (one lock per pipe), the terminal's input with its readers | `ps2_keyboard.zig`, `sync/mutex.zig`, `futex.zig`, `pipe.zig`, `tty.zig` |
+| A condition's lock | `condition` | A condition some thread waits for, together with the wait queue for it: the keyboard's modifier state, a mutex's owner and its waiters, every futex and its waiters (one lock for all of them), a pipe's buffer with its readers and writers (one lock per pipe), the terminal's input with its readers, the myfs committer's wake-up and the myfs reader's queue of blocks to read | `ps2_keyboard.zig`, `sync/mutex.zig`, `futex.zig`, `pipe.zig`, `tty.zig`, `fs/myfsfs.zig` |
 | An object's pollers' lock | `readiness` | The hooks of the threads asleep in `poll` and `epoll_wait` on one object (a pipe, the terminal, an eventfd, an inotify instance, a process's signals, an epoll instance), woken when it reports a change; taken by the object holding its own condition lock. An epoll instance watched by `poll` or another instance is told of a change below it after the lock of the object that changed is let go (`readiness.Later`), so two of these locks are never held together | `readiness.zig` |
 | Block-device table lock | `block_registry` | Which block devices there are, by name; held to add or find one, never across I/O | `block/registry.zig` |
 | An NVMe queue pair's lock | `nvme_queue` | Its submission and completion queues, the command IDs in flight and the threads waiting for each; taken by a thread submitting a command and by the queue's interrupt handler, which wakes the threads whose commands completed; released while a thread sleeps | `drivers/nvme.zig` |

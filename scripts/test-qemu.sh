@@ -67,6 +67,18 @@ fi
 
 out="zig-out/test"
 iso="$out/os.iso"
+
+# The myfs volume of the test disk's fourth partition (build.zig: blocks
+# 131072 to 196574 of 512 bytes), which `tools/fsck-myfs` checks on every
+# disk a scenario leaves behind.
+myfs_offset=$((131072 * 512))
+myfs_length=$((65503 * 512))
+
+# Check the myfs volume on the disk image $1 (`tools/fsck-myfs`), with its
+# report in $2. True if it is clean.
+fsck_myfs() {
+    zig-out/bin/fsck-myfs --offset "$myfs_offset" --length "$myfs_length" "$1" >"$2" 2>&1
+}
 # Only there to end a boot that hangs (a test case that hangs is reported
 # by the kernel's own watchdog first): the test scenarios take 60 to 80 s
 # on a developer's machine and about twice that on a CI runner. Cases that
@@ -429,6 +441,13 @@ boot_scenario() {
         persist)
             boot persist max 1 persist_write
             echo "$status" >"$out/persist/first-status"
+            # The myfs volume as the first boot left it, before the second
+            # mounts it (and frees what a crash left on its orphan list).
+            if fsck_myfs "$out/persist/disk.img" "$out/persist/fsck-first.txt"; then
+                echo ok >"$out/persist/fsck-first"
+            else
+                echo bad >"$out/persist/fsck-first"
+            fi
             boot persist_reboot max 1 persist_read "" "$out/persist/disk.img"
             ;;
         *) boot "$1" ;;
@@ -696,6 +715,20 @@ run_scenario() {
             else
                 fail "a crash state of the first boot's writes is inconsistent: $replayed"
             fi
+            # The myfs volume: a ring-3 program wrote, renamed and synced
+            # some of it in the first boot (`tests/kernel/myfs_persist.zig`);
+            # the second found what was synced whole and nothing torn;
+            # fsck-myfs found it whole after each boot; and every crash
+            # state of the first boot's writes to it is whole too, with the
+            # program's promises kept (`crash-replay --myfs`).
+            grep -aqE '^MYOS_MYFS_PERSIST_WROTE 0$' "$first_log" || fail "the first boot's myfs program did not end well: $(grep -a 'MYOS_MYFS_PERSIST_WROTE' "$first_log" || echo nothing)"
+            grep -aqE '^MYOS_MYFS_PERSIST_READ 0$' "$log" || fail "the second boot's myfs program found a promise broken: $(grep -a 'MYOS_MYFS_PERSIST_READ' "$log" || echo nothing)"
+            [[ "$(cat "$out/persist/fsck-first" 2>/dev/null)" == ok ]] || fail "fsck-myfs after the first boot: $(tr '\n' ' ' <"$out/persist/fsck-first.txt" 2>/dev/null)"
+            if replayed=$(zig-out/bin/crash-replay --myfs "$myfs_offset" "$myfs_length" "$test_disk" "$first_log" 2>&1); then
+                echo "  $replayed" | tail -1
+            else
+                fail "a crash state of the first boot's writes to the myfs volume is not whole: $(echo "$replayed" | tr '\n' ' ')"
+            fi
             ;;
         sleep_with_lock)
             expect_status 3
@@ -709,6 +742,12 @@ run_scenario() {
             exit 2
             ;;
     esac
+
+    # Whatever the scenario did to the disk, its myfs volume is whole
+    # (`fsck-myfs on every image the QEMU tests leave behind`).
+    if [[ -f "$out/$scenario/disk.img" ]] && ! fsck_myfs "$out/$scenario/disk.img" "$out/$scenario/fsck-myfs.txt"; then
+        fail "fsck-myfs finds the myfs volume on the disk damaged: $(tr '\n' ' ' <"$out/$scenario/fsck-myfs.txt")"
+    fi
 
     if ((${#failures[@]} > before)); then
         show_failure "$log"

@@ -4113,7 +4113,7 @@ fn schedulingCpus() usize {
 
 /// Sleep until memory is back to `before` (threads that have exited are
 /// freed by whichever CPU switches threads next). False if it never is.
-fn untilFootprint(before: Footprint) bool {
+pub fn untilFootprint(before: Footprint) bool {
     for (0..200) |_| {
         if (footprint().eql(before)) return true;
         timer.sleepTicks(1);

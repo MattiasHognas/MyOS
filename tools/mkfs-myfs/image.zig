@@ -14,7 +14,8 @@ const myfs = @import("myfs");
 
 pub const usage =
     \\usage: mkfs-myfs [--size <bytes>[K|M|G]] [--offset <bytes>[K|M|G]] [--length <bytes>[K|M|G]]
-    \\                 [--block-size 512|4096] [--seed <n>] [--time <seconds>] [--from <dir>] <image>
+    \\                 [--block-size 512|4096] [--seed <n>] [--time <seconds>] [--from <dir>]
+    \\                 [--base <image>] <image>
     \\  Makes a myfs volume on <image> (or on the part of it from --offset, of
     \\  --length bytes: a partition), with an empty root directory owned by root,
     \\  mode 755.
@@ -24,6 +25,8 @@ pub const usage =
     \\  --time        the time of every file (seconds since 1970, default 0)
     \\  --from        copy the files below <dir> in: files, directories and
     \\                symbolic links, with their modes; owned by root
+    \\  --base        make <image> as a copy of another first (its blocks of
+    \\                zeroes left as holes), then the volume in it
 ;
 
 pub const MAX_SIZE: u64 = 1 << 40;
@@ -37,6 +40,7 @@ pub const Plan = struct {
     seed: u64 = 0,
     time: i64 = 0,
     from: ?[]const u8 = null,
+    base: ?[]const u8 = null,
 };
 
 pub const ArgError = error{ Usage, BadSize, BadBlockSize, BadNumber };
@@ -65,6 +69,8 @@ pub fn parseArgs(args: []const []const u8, plan: *Plan) ArgError!void {
             plan.time = std.fmt.parseInt(i64, val, 10) catch return error.BadNumber;
         } else if (std.mem.eql(u8, a, "--from")) {
             plan.from = val;
+        } else if (std.mem.eql(u8, a, "--base")) {
+            plan.base = val;
         } else return error.Usage;
     }
     if (i + 1 != args.len) return error.Usage;
