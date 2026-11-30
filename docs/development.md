@@ -143,7 +143,7 @@ whatever is in `zig-out/bin`.
 
 | Path | Contents |
 | --- | --- |
-| `zig-out/bin/` | `kernel.elf`, `kernel-test.elf`, the system's programs (`bin-*`, put at `/usr/bin/<name>`), test programs (`test-*.elf`, at `/test/<name>` in the test image), `net-peer` (the host's end of the network tests), `mkgpt` (writes a GPT onto a disk image) |
+| `zig-out/bin/` | `kernel.elf`, `kernel-test.elf`, the system's programs (`bin-*`, put at `/usr/bin/<name>`), test programs (`test-*.elf`, at `/test/<name>` in the test image), `net-peer` (the host's end of the network tests), `mkgpt` (writes a GPT onto a disk image), `mkfs-myfs` and `fsck-myfs` (make and check a [myfs](filesystem.md) volume) |
 | `zig-out/disk/nvme-test.img` | The QEMU tests' NVMe disk, 8 MiB with a GPT of two partitions, made by `mkgpt` (`scripts/test-qemu.sh` boots each scenario with a copy of it) |
 | `os.iso`, `iso_root/`, `initrd/` | Bootable image and the files packed into it (from `scripts/build.sh`) |
 | `disk.img` | Empty 64 MiB NVMe disk for `scripts/run-qemu.sh`; kept between builds, delete it to recreate |
@@ -180,7 +180,7 @@ window. Keys come from the QEMU window (PS/2 keyboard) and from the serial
 line (your terminal). `init` starts the shell (`/bin/sh`): pipelines,
 redirection, `;`, `&&`, `||`, quotes and `$VARIABLES`; `cd`, `pwd`,
 `export` and `exit` built in, and `ls`, `cat`, `echo`, `mkdir`, `rm`,
-`ps`, `wc`, `head`, `nc`, `curl` and the rest in `/usr/bin` (`app/bin/`). When
+`ps`, `wc`, `head`, `nc`, `curl`, `ping` and the rest in `/usr/bin` (`app/bin/`). When
 the shell ends, `init` starts a new one. Quit QEMU by closing the window,
 or with Ctrl+A X on the serial line.
 
@@ -205,7 +205,7 @@ or with Ctrl+A X on the serial line.
 | `tests/user/` | Ring 3 test programs, packaged as `/test/<name>` in the test initrd; their small runtime `lib.zig` (system calls, no standard library) and `linker.ld` |
 | `tests/support/` | QEMU exit device helper for the test kernel |
 | `tests/models/` | Models of the blocking protocols, checked in every order of their steps (see [testing](testing.md#model-checks)) |
-| `tools/` | Tools that are not part of the OS. `tools/modelcheck/` is the model checker; `tools/syscall-survey/` measures which system calls a Linux program needs (`docs/linux-programs.md`); `tools/add-glibc/` adds the C library to a release image; `tools/bench/` compares speed with Linux |
+| `tools/` | Tools that are not part of the OS. `tools/modelcheck/` is the model checker; `tools/syscall-survey/` measures which system calls a Linux program needs (`docs/linux-programs.md`); `tools/add-glibc/` adds the C library to a release image; `tools/bench/` compares speed with Linux; `tools/mkgpt/` writes a GPT; `tools/mkfs-myfs/` and `tools/fsck-myfs/` make and check [myfs](filesystem.md) volumes |
 | `scripts/` | Build, run, test, release, CI install scripts and the GDB setup |
 | `VERSION` | `<major>.<minor>` of the next release (see [releases](#releases)) |
 | `linker.ld`, `limine.conf` | Kernel link layout (a position-independent executable linked at 0xffffffff80000000) and boot menu, which turns on KASLR |

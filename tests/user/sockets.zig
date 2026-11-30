@@ -313,7 +313,50 @@ pub fn main() noreturn {
     expect(lib.close(a) == 0 and lib.close(l2) == 0, 99);
 
     datagrams();
+    echoes();
     lib.exit(0);
+}
+
+/// ICMP echo from a program (`ping`'s socket), over the loopback address.
+fn echoes() void {
+    const e = lib.syscall(Sys.socket, AF.INET, SOCK.DGRAM, abi.IPPROTO.ICMP);
+    expect(!lib.isError(e), 300);
+    // Its identifier is there from the start, where a port would be.
+    const id = portOf(e, Sys.getsockname) orelse 0;
+    expect(id != 0, 301);
+    // An echo request: type 8, code 0; whatever the program writes for
+    // the checksum and the identifier, the kernel puts in its own.
+    var request = [_]u8{ 8, 0, 0xAA, 0xAA, 0xBB, 0xBB, 0x12, 0x34 } ++ "are you there".*;
+    expect(sendTo(e, &request, LOOPBACK, 0) == request.len, 302);
+    expect(poll(e, POLL.IN, 2000) == POLL.IN, 303);
+    var reply: [64]u8 = undefined;
+    var from: u16 = 0xFFFF;
+    const n = recvFrom(e, &reply, 0, &from);
+    // The reply whole, header first: type 0, our identifier, the
+    // sequence number and the data as they were sent.
+    expect(n == request.len and reply[0] == 0 and reply[1] == 0 and from == 0, 304);
+    expect(std.mem.readInt(u16, reply[4..6], .big) == id and std.mem.readInt(u16, reply[6..8], .big) == 0x1234, 305);
+    expect(std.mem.eql(u8, reply[8..n], "are you there"), 306);
+    expect(recv(e, &reply, abi.MSG.DONTWAIT) == lib.err(.AGAIN), 307); // one request, one reply
+    // Another socket's replies are its own: each has its identifier.
+    const other = lib.syscall(Sys.socket, AF.INET, SOCK.DGRAM | SOCK.NONBLOCK, abi.IPPROTO.ICMP);
+    expect(!lib.isError(other) and (portOf(other, Sys.getsockname) orelse id) != id, 308);
+    request[7] = 0x35;
+    expect(sendTo(other, &request, LOOPBACK, 0) == request.len, 309);
+    expect(poll(other, POLL.IN, 2000) == POLL.IN and poll(e, POLL.IN, 0) == 0, 310);
+    expect(recvFrom(other, &reply, 0, &from) == request.len and reply[7] == 0x35, 311);
+    // A UDP datagram to the number that is its identifier is not for it.
+    const u = datagramSocket(0);
+    expect(sendTo(u, "not an echo", LOOPBACK, id) == 11, 312);
+    expect(poll(e, POLL.IN, 50) == 0, 313);
+    // Only echo requests are sent for a program; and they need an address.
+    request[0] = 0; // an echo reply
+    expect(sendTo(e, &request, LOOPBACK, 0) == lib.err(.INVAL), 314);
+    request[0] = 8;
+    expect(sendTo(e, request[0..7], LOOPBACK, 0) == lib.err(.INVAL), 315); // no whole header
+    expect(send(e, &request, 0) == lib.err(.DESTADDRREQ), 316);
+    expect(lib.syscall(Sys.socket, AF.INET, SOCK.STREAM, abi.IPPROTO.ICMP) == lib.err(.PROTONOSUPPORT), 317);
+    expect(lib.close(u) == 0 and lib.close(other) == 0 and lib.close(e) == 0, 318);
 }
 
 fn datagramSocket(flags: u64) u64 {

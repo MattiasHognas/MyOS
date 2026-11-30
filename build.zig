@@ -113,7 +113,7 @@ pub fn build(b: *std.Build) void {
     inline for (.{
         "sh", "init",  "echo", "cat",   "ls",    "pwd", "mkdir", "rmdir",
         "rm", "clear", "true", "false", "sleep", "env", "kill",  "ps",
-        "wc", "head",  "nc",   "curl",
+        "wc", "head",  "nc",   "curl",  "ping",
     }) |name| {
         const exe = b.addExecutable(.{
             .name = "bin-" ++ name,
@@ -160,7 +160,7 @@ pub fn build(b: *std.Build) void {
         "hugepages",  "rseq",        "memfd",      "fifo",           "inotify",
         "robust",     "view",        "rights",     "ids",        "sockets",
         "hello",      "netgrant",    "unix",       "fat",
-        "messages",   "dns",
+        "messages",   "dns",        "timeouts",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);
@@ -294,6 +294,39 @@ pub fn build(b: *std.Build) void {
     mkfat.root_module.addImport("block", mkgpt.root_module.import_table.get("block").?);
     mkfat.root_module.addImport("fat32", fat32_host);
     b.installArtifact(mkfat);
+    // Make and check myfs volumes (`tools/mkfs-myfs`, `tools/fsck-myfs`),
+    // with the kernel's own myfs code (`src/kernel/fs/myfs/`).
+    const tool_block = b.createModule(.{
+        .root_source_file = b.path("src/kernel/block/core.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const tool_myfs = b.createModule(.{
+        .root_source_file = b.path("src/kernel/fs/myfs/core.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    tool_myfs.addImport("block", tool_block);
+    const image_file = b.createModule(.{
+        .root_source_file = b.path("tools/mkfs-myfs/file.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    image_file.addImport("block", tool_block);
+    inline for (.{ .{ "mkfs-myfs", "tools/mkfs-myfs/main.zig" }, .{ "fsck-myfs", "tools/fsck-myfs/main.zig" } }) |t| {
+        const exe = b.addExecutable(.{
+            .name = t[0],
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(t[1]),
+                .target = b.graph.host,
+                .optimize = .ReleaseSafe,
+            }),
+        });
+        exe.root_module.addImport("block", tool_block);
+        exe.root_module.addImport("myfs", tool_myfs);
+        exe.root_module.addImport("image_file", image_file);
+        b.installArtifact(exe);
+    }
 
     // The QEMU tests' NVMe disk (scripts/test-qemu.sh copies it for each
     // boot): 64 MiB, sparse, with two partitions whose first and last
@@ -417,6 +450,8 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "mkgpt", "tools/mkgpt/image.zig" },
         .{ "fat32", "src/kernel/fs/fat32.zig" },
         .{ "mkfat", "tools/mkfat/image.zig" },
+        .{ "myfs", "src/kernel/fs/myfs/core.zig" },
+        .{ "mkfs_myfs", "tools/mkfs-myfs/image.zig" },
     }) |m| {
         tests.root_module.addImport(m[0], b.createModule(.{
             .root_source_file = b.path(m[1]),
@@ -432,6 +467,11 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     // `tools/mkfat` too, and the FAT32 reader the tests read its images with.
     imports.get("mkfat").?.addImport("block", imports.get("block").?);
     imports.get("mkfat").?.addImport("fat32", imports.get("fat32").?);
+    // myfs reads and writes through the same block layer, and `mkfs-myfs`
+    // makes its volumes with the same myfs.
+    imports.get("myfs").?.addImport("block", imports.get("block").?);
+    imports.get("mkfs_myfs").?.addImport("block", imports.get("block").?);
+    imports.get("mkfs_myfs").?.addImport("myfs", imports.get("myfs").?);
     return tests;
 }
 

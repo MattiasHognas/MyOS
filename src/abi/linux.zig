@@ -457,6 +457,8 @@ pub const E = enum(u16) {
     SPIPE = 29,
     /// Broken pipe: nobody is left to read what is written.
     PIPE = 32,
+    /// A number out of the range a call takes.
+    DOM = 33,
     /// A value too large for its type (a lock range past the largest offset).
     OVERFLOW = 75,
     /// Operation not supported (`EOPNOTSUPP`).
@@ -1189,6 +1191,7 @@ pub const SOCK = struct {
 
 pub const IPPROTO = struct {
     pub const IP = 0;
+    pub const ICMP = 1;
     pub const TCP = 6;
     pub const UDP = 17;
 };
@@ -1214,6 +1217,13 @@ pub const SO = struct {
     pub const BROADCAST = 6;
     pub const KEEPALIVE = 9;
     pub const LINGER = 13;
+    /// How long a receive, or a send, waits at the most (`struct timeval`;
+    /// zero: for ever). The second pair are the numbers newer C libraries
+    /// use for the same on 64-bit machines.
+    pub const RCVTIMEO = 20;
+    pub const SNDTIMEO = 21;
+    pub const RCVTIMEO_NEW = 66;
+    pub const SNDTIMEO_NEW = 67;
     pub const PASSCRED = 16;
     pub const PEERCRED = 17;
     pub const REUSEPORT = 15;
@@ -1237,6 +1247,24 @@ pub const MSG = struct {
     pub const NOSIGNAL = 0x4000;
     /// `recvmmsg`: wait for the first message only.
     pub const WAITFORONE = 0x10000;
+    /// In a received message's flags: control messages did not fit.
+    pub const CTRUNC = 8;
+    /// `recvmsg`: descriptors received are closed on `execve`.
+    pub const CMSG_CLOEXEC = 0x4000_0000;
+};
+
+/// `struct cmsghdr`: the head of a control message; its data follows.
+pub const CmsgHdr = extern struct {
+    /// Its length with this head, without padding after the data.
+    len: u64 = 0,
+    level: i32 = 0,
+    type: i32 = 0,
+};
+
+/// Control messages of the socket level (`SOL.SOCKET`).
+pub const SCM = struct {
+    /// Descriptors passed along (Unix-domain sockets): an array of `int`.
+    pub const RIGHTS = 1;
 };
 
 /// `struct msghdr`: what `sendmsg` and `recvmsg` take: an address, the

@@ -193,6 +193,43 @@ pub fn sendAll(fd: usize, bytes: []const u8) bool {
     return true;
 }
 
+/// A socket for ICMP echo (`socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)`):
+/// echo requests out and their replies in, with no privilege.
+pub fn icmpSocket() usize {
+    return sys3(.socket, 2, 2, 1);
+}
+
+/// Send `bytes` as one datagram on `fd` to the IPv4 address `addr`.
+pub fn sendToIp4(fd: usize, bytes: []const u8, addr: [4]u8) usize {
+    const a = sockaddr(addr, 0);
+    return linux.syscall6(.sendto, fd, @intFromPtr(bytes.ptr), bytes.len, 0, @intFromPtr(&a), @sizeOf(SockaddrIn));
+}
+
+/// The next datagram on `fd` into `buf`, and the IPv4 address it came
+/// from into `from`; its length, or an error.
+pub fn recvFromIp4(fd: usize, buf: []u8, from: *[4]u8) usize {
+    var a: SockaddrIn = .{};
+    var len: u32 = @sizeOf(SockaddrIn);
+    const n = linux.syscall6(.recvfrom, fd, @intFromPtr(buf.ptr), buf.len, 0, @intFromPtr(&a), @intFromPtr(&len));
+    from.* = a.addr;
+    return n;
+}
+
+const TimeSpec = extern struct { sec: i64, nsec: i64 };
+
+/// Nanoseconds on the clock that only goes forward (`CLOCK_MONOTONIC`).
+pub fn nowNs() u64 {
+    var ts: TimeSpec = .{ .sec = 0, .nsec = 0 };
+    _ = sys2(.clock_gettime, 1, @intFromPtr(&ts));
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+/// Sleep for `ns` nanoseconds (less if a signal comes).
+pub fn sleepNs(ns: u64) void {
+    const ts: TimeSpec = .{ .sec = @intCast(ns / std.time.ns_per_s), .nsec = @intCast(ns % std.time.ns_per_s) };
+    _ = sys2(.nanosleep, @intFromPtr(&ts), 0);
+}
+
 /// `struct pollfd`.
 pub const PollFd = extern struct { fd: i32, events: i16, revents: i16 };
 pub const POLLIN = 1;

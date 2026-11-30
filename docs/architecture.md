@@ -164,7 +164,7 @@ gives inode numbers that stay the same (`Node.ino`) and reads that can
 fail (`Ops.read_checked`, `EIO`). Read: `src/kernel/vfs.zig`,
 `src/kernel/fs/tarfs.zig`; for FAT32, the reader in
 `src/kernel/fs/fat32.zig` (no kernel dependencies, tested on the host
-with `tools/mkfat`'s images) and the mount in `src/kernel/fs/fatfs.zig`; for what a descriptor can refer to besides a file (the console, a pipe, a device): `src/kernel/open_file.zig`, `src/kernel/pipe.zig`; for the text files of `/proc`: `src/kernel/procfs.zig`; for the archive format of the initrd: `src/kernel/fs/tar.zig`; for the filesystem in memory at `/tmp`: `src/kernel/fs/ramfs.zig`, `src/kernel/fs/tmpfs.zig`; for the terminal: `src/kernel/tty_core.zig` (line editing), `src/kernel/tty.zig`; for signals: `src/kernel/signal.zig`, `src/kernel/signal_frame.zig`; for `eventfd` and `epoll`: `src/kernel/epoll.zig`.
+with `tools/mkfat`'s images) and the mount in `src/kernel/fs/fatfs.zig`; for what a descriptor can refer to besides a file (the console, a pipe, a device): `src/kernel/open_file.zig`, `src/kernel/pipe.zig`; for the text files of `/proc`: `src/kernel/procfs.zig`; for the archive format of the initrd: `src/kernel/fs/tar.zig`; for the filesystem in memory at `/tmp`: `src/kernel/fs/ramfs.zig`, `src/kernel/fs/tmpfs.zig`; for the disk's own format (not mounted yet): [myfs](filesystem.md), `src/kernel/fs/myfs/`; for the terminal: `src/kernel/tty_core.zig` (line editing), `src/kernel/tty.zig`; for signals: `src/kernel/signal.zig`, `src/kernel/signal_frame.zig`; for `eventfd` and `epoll`: `src/kernel/epoll.zig`.
 
 **Devices.** Serial port, framebuffer console, PS/2 keyboard, HPET, local
 and I/O APIC, PCI, and NVMe (reads, polled). Read: `src/drivers/`,
@@ -223,5 +223,6 @@ to crash), and model checks of the blocking protocols. Read:
 - [Concurrency and locking](locking.md): locks, their order, sleeping and
   waking, per-CPU state, TLB rules.
 - [Syscall ABI](syscalls.md): what a program sees.
+- [myfs](filesystem.md): the format of MyOS's own filesystem, how it commits and recovers, `mkfs-myfs` and `fsck-myfs`.
 - [Research notes](research.md): what we have read and what we do with it.
 - [x86-64 cheat sheet](specs-x86_64.md): the hardware facts the code relies on.

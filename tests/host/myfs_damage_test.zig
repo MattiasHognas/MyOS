@@ -1,0 +1,1013 @@
+//! Host tests for myfs (`src/kernel/fs/myfs/`) on damaged volumes and at
+//! its limits, and for `tools/mkfs-myfs`'s pure part:
+//!
+//! - damage field by field: each field of both superblocks, a tree node's
+//!   header and layout, a pointer's checksum, keys out of order and out of
+//!   range, a directory entry, an inode, an extent, a data block, the
+//!   free-space map; each with its checksums made right again where the
+//!   point is that the field's own check finds it. Opening refuses, an
+//!   operation gives `Corrupt`, and the check names the damage;
+//! - a seeded mutation loop (seed 7, 300 rounds): random bytes of used
+//!   blocks changed, the checksums sometimes made right again, then the
+//!   volume opened, walked, changed and committed, and checked: nothing
+//!   may crash, hang, or ask the device for a block outside it;
+//! - limits: a full volume, names of 255 bytes, 3000 entries in one
+//!   directory, 300 directories deep, a file of 1000 extents, sparse
+//!   files up to the largest size;
+//! - devices: block sizes, read-only, failing writes, unknown features;
+//! - `mkfs-myfs`: its command line, and the same bytes for the same one.
+
+const std = @import("std");
+const block = @import("block");
+const myfs = @import("myfs");
+const mkfs = @import("mkfs_myfs");
+const t = @import("myfs_test.zig");
+const fmt = myfs.format;
+const Volume = myfs.Volume;
+const Disk = t.Disk;
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+const expectError = std.testing.expectError;
+const expectEqualStrings = std.testing.expectEqualStrings;
+const expectEqualSlices = std.testing.expectEqualSlices;
+
+const gpa = std.testing.allocator;
+const ROOT = myfs.ROOT_INO;
+const BS = fmt.BLOCK;
+const Problem = myfs.check.Problem;
+
+// ---------------------------------------------------------------------------
+// Looking inside an image
+
+fn blockOf(d: *Disk, b: u64) *[BS]u8 {
+    return d.bytes[@intCast(b * BS)..][0..BS];
+}
+
+fn newest(d: *Disk) !fmt.Superblock {
+    const dev = d.device();
+    var buf: [BS]u8 = undefined;
+    return Volume.newestSuperblock(&dev, &buf);
+}
+
+/// Give superblock `slot` a correct checksum again.
+fn resealSuper(d: *Disk, slot: u1) void {
+    const b = blockOf(d, fmt.SB_BLOCK[slot]);
+    fmt.put(u32, b, fmt.SB_CSUM_AT, fmt.crc(b[0..fmt.SB_CSUM_AT]));
+}
+
+/// Give every node of the newest tree, and its superblock, correct
+/// checksums for what they hold now, so that only the structural checks
+/// can find what was changed. False if there is no valid superblock.
+fn resealTree(d: *Disk) bool {
+    const sb = newest(d) catch return false;
+    const sbb = blockOf(d, fmt.SB_BLOCK[sb.slot]);
+    fmt.put(u32, sbb, fmt.Superblock.fields.root_csum, resealNode(d, sb.root.block, sb.root_level, 0));
+    resealSuper(d, sb.slot);
+    return true;
+}
+
+fn resealNode(d: *Disk, b: u64, level: u8, depth: usize) u32 {
+    if (b >= d.bytes.len / BS or depth > fmt.MAX_LEVEL) return 0;
+    const n = blockOf(d, b);
+    if (level > 0 and n[4] == level) {
+        const count = @min(fmt.get(u16, n, 6), fmt.MAX_CHILDREN);
+        for (0..count) |i| {
+            const at = fmt.NODE_HEADER + i * fmt.CHILD_SIZE;
+            const child = fmt.get(u64, n, at + fmt.Key.SIZE);
+            fmt.put(u32, n, at + fmt.Key.SIZE + 8, resealNode(d, child, level - 1, depth + 1));
+        }
+    }
+    return fmt.crc(n);
+}
+
+const Spot = struct { leaf: u64, index: usize, key: fmt.Key, value: []u8 };
+
+/// The first item of the newest tree of kind `kind` (and of inode `ino`
+/// unless it is 0), in key order.
+fn findItem(d: *Disk, kind: fmt.Kind, ino: u64) !Spot {
+    const sb = try newest(d);
+    return findIn(d, sb.root.block, sb.root_level, kind, ino) orelse error.NotFound;
+}
+
+fn findIn(d: *Disk, b: u64, level: u8, kind: fmt.Kind, ino: u64) ?Spot {
+    const n = blockOf(d, b);
+    const count = fmt.get(u16, n, 6);
+    if (level > 0) {
+        for (0..count) |i| {
+            const at = fmt.NODE_HEADER + i * fmt.CHILD_SIZE;
+            if (findIn(d, fmt.get(u64, n, at + fmt.Key.SIZE), level - 1, kind, ino)) |s| return s;
+        }
+        return null;
+    }
+    for (0..count) |i| {
+        const at = fmt.NODE_HEADER + i * fmt.ITEM_SIZE;
+        const key = fmt.Key.decode(n[at..][0..fmt.Key.SIZE]);
+        if (key.kind == @backingInt(kind) and (ino == 0 or key.ino == ino)) {
+            const voff = fmt.get(u16, n, at + fmt.Key.SIZE);
+            const vsize = fmt.get(u16, n, at + fmt.Key.SIZE + 2);
+            return .{ .leaf = b, .index = i, .key = key, .value = n[voff..][0..vsize] };
+        }
+    }
+    return null;
+}
+
+/// Inode numbers of what `populated` makes.
+const ETC = 2;
+const MOTD = 3;
+const BIG = 4;
+
+/// A volume with something of everything: directories, files of a few
+/// sizes (one with a hole), links of both kinds, a FIFO, and a directory
+/// of 300 entries, so that the tree has two levels. Committed twice, so
+/// that both superblocks are valid and hold different states.
+fn populated(size: usize) !*Disk {
+    const d = try Disk.init(size, 512);
+    errdefer d.deinit();
+    const v = try t.makeOn(d);
+    defer v.close();
+    const etc = try v.mkdir(ROOT, "etc", 0o755, 0, 0);
+    const motd = try v.create(etc, "motd", .{});
+    _ = try v.write(motd, 0, "Welcome to MyOS\n");
+    const big = try v.create(ROOT, "big", .{ .mode = 0o600, .uid = 1000, .gid = 100 });
+    try expectEqual(ETC, etc);
+    try expectEqual(MOTD, motd);
+    try expectEqual(BIG, big);
+    var data: [3 * BS]u8 = undefined;
+    for (&data, 0..) |*x, i| x.* = @truncate(i * 31 + 7);
+    _ = try v.write(big, 0, &data);
+    _ = try v.write(big, 20 * BS + 5, "after the hole");
+    _ = try v.symlink(ROOT, "motd", "etc/motd", 0, 0);
+    try v.link(motd, ROOT, "motd.hard");
+    _ = try v.create(ROOT, "fifo", .{ .type = .fifo });
+    const many = try v.mkdir(ROOT, "many", 0o755, 0, 0);
+    var name: [16]u8 = undefined;
+    for (0..300) |i| _ = try v.create(many, try std.fmt.bufPrint(&name, "entry{d}", .{i}), .{});
+    try v.commit();
+    _ = try v.write(big, 0, "changed");
+    try v.commit();
+    try expect(v.tree.root_level >= 1);
+    return d;
+}
+
+fn openError(d: *Disk) ?anyerror {
+    const v = t.openOn(d) catch |e| return e;
+    v.close();
+    return null;
+}
+
+/// Check the image and expect `p` among what is found.
+fn expectProblem(d: *Disk, p: Problem) !void {
+    const r = try t.report(d);
+    if (r.count(p) == 0) {
+        std.debug.print("expected \"{s}\"; found:\n", .{p.message()});
+        t.printReport(&r);
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// Walk all of a volume: what a damaged one gives instead.
+fn walkError(v: *Volume) ?anyerror {
+    _ = t.digest(v) catch |e| return e;
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+// Superblocks
+
+test "myfs: a valid image checks clean and opens at its newest commit" {
+    const d = try populated(2 << 20);
+    defer d.deinit();
+    try t.expectClean(d);
+    const r = try t.report(d);
+    try expect(r.other_valid);
+    try expectEqual(3, r.generation);
+    const v = try t.openOn(d);
+    defer v.close();
+    try expectEqual(3, v.generation());
+    var buf: [32]u8 = undefined;
+    try expectEqualStrings("changed", buf[0..try v.read(try v.resolve("/big"), 0, buf[0..7])]);
+}
+
+test "myfs: each field of the newest superblock damaged: the older one is used" {
+    const F = fmt.Superblock.fields;
+    const Damage = struct { at: usize, size: u8, value: u64 };
+    const cases = [_]Damage{
+        .{ .at = F.magic, .size = 1, .value = 'X' },
+        .{ .at = F.version, .size = 4, .value = 2 },
+        .{ .at = F.block_size, .size = 4, .value = 8192 },
+        .{ .at = F.incompat, .size = 8, .value = 1 << 40 },
+        .{ .at = F.blocks, .size = 8, .value = 1 << 40 },
+        .{ .at = F.blocks, .size = 8, .value = 4 },
+        .{ .at = F.generation, .size = 8, .value = 4 }, // the other slot's parity
+        .{ .at = F.generation, .size = 8, .value = 0 },
+        .{ .at = F.slot, .size = 4, .value = 0 },
+        .{ .at = F.root_level, .size = 1, .value = fmt.MAX_LEVEL + 1 },
+        .{ .at = F.root_level + 1, .size = 1, .value = 1 },
+        .{ .at = F.root_block, .size = 8, .value = 1 },
+        .{ .at = F.root_block, .size = 8, .value = 1 << 50 },
+        .{ .at = F.bitmap_blocks, .size = 4, .value = 7 },
+        .{ .at = F.index_blocks, .size = 4, .value = 7 },
+        .{ .at = F.index_blocks + 4, .size = 1, .value = 1 },
+        .{ .at = F.next_ino, .size = 8, .value = 1 },
+        .{ .at = F.inodes, .size = 8, .value = 0 },
+        .{ .at = F.used_blocks, .size = 8, .value = 0 },
+        .{ .at = F.hash_key + 16, .size = 1, .value = 1 },
+        .{ .at = fmt.SB_INDEX_AT + 4, .size = 1, .value = 1 }, // past the index checksums it has
+    };
+    const base = try populated(2 << 20);
+    defer base.deinit();
+    const sb = try newest(base);
+    try expectEqual(1, sb.slot);
+    for (cases) |c| {
+        const d = try base.copy();
+        defer d.deinit();
+        const b = blockOf(d, fmt.SB_BLOCK[1]);
+        switch (c.size) {
+            1 => b[c.at] = @truncate(c.value),
+            4 => fmt.put(u32, b, c.at, @truncate(c.value)),
+            else => fmt.put(u64, b, c.at, c.value),
+        }
+        resealSuper(d, 1);
+        const v = t.openOn(d) catch |e| {
+            std.debug.print("superblock field at {d}: {s}\n", .{ c.at, @errorName(e) });
+            return e;
+        };
+        defer v.close();
+        try expectEqual(2, v.generation());
+        const r = try t.report(d);
+        try expect(r.ok());
+        try expectEqual(0, r.slot.?);
+        try expect(!r.other_valid);
+    }
+    // And its checksum alone.
+    const d = try base.copy();
+    defer d.deinit();
+    blockOf(d, fmt.SB_BLOCK[1])[fmt.SB_CSUM_AT] ^= 1;
+    const v = try t.openOn(d);
+    defer v.close();
+    try expectEqual(2, v.generation());
+}
+
+test "myfs: both superblocks damaged: nothing opens, and the check says so" {
+    const d = try populated(2 << 20);
+    defer d.deinit();
+    blockOf(d, 0)[100] ^= 1;
+    blockOf(d, 1)[100] ^= 1;
+    try expectEqual(@as(?anyerror, error.Corrupt), openError(d));
+    try expectProblem(d, .no_superblock);
+    @memset(blockOf(d, 0), 0);
+    @memset(blockOf(d, 1), 0);
+    try expectEqual(@as(?anyerror, error.NotMyfs), openError(d));
+    // A version or a feature this code does not know.
+    const e = try populated(2 << 20);
+    defer e.deinit();
+    for ([_]u1{ 0, 1 }) |s| {
+        fmt.put(u64, blockOf(e, fmt.SB_BLOCK[s]), fmt.Superblock.fields.incompat, 1 << 3);
+        resealSuper(e, s);
+    }
+    try expectEqual(@as(?anyerror, error.Unsupported), openError(e));
+}
+
+test "myfs: an unknown read-only-compatible feature: read-only only" {
+    const d = try populated(2 << 20);
+    defer d.deinit();
+    for ([_]u1{ 0, 1 }) |s| {
+        fmt.put(u64, blockOf(d, fmt.SB_BLOCK[s]), fmt.Superblock.fields.ro_compat, 1 << 5);
+        fmt.put(u64, blockOf(d, fmt.SB_BLOCK[s]), fmt.Superblock.fields.compat, 1 << 9);
+        resealSuper(d, s);
+    }
+    try expectEqual(@as(?anyerror, error.Unsupported), openError(d));
+    const dev = d.device();
+    const v = try Volume.open(gpa, &dev, .{ .read_only = true });
+    defer v.close();
+    _ = try v.resolve("/etc/motd");
+    try expectError(error.ReadOnly, v.mkdir(ROOT, "x", 0o755, 0, 0));
+    try expectError(error.ReadOnly, v.commit());
+}
+
+test "myfs: the newest superblock's other pointers damaged: refused, not guessed around" {
+    const base = try populated(2 << 20);
+    defer base.deinit();
+    // The root's checksum.
+    {
+        const d = try base.copy();
+        defer d.deinit();
+        blockOf(d, 1)[fmt.Superblock.fields.root_csum] ^= 1;
+        resealSuper(d, 1);
+        try expectEqual(@as(?anyerror, error.Corrupt), openError(d));
+        try expectProblem(d, .node_checksum);
+    }
+    // An index checksum of the free-space map.
+    {
+        const d = try base.copy();
+        defer d.deinit();
+        blockOf(d, 1)[fmt.SB_INDEX_AT] ^= 1;
+        resealSuper(d, 1);
+        try expectEqual(@as(?anyerror, error.Corrupt), openError(d));
+        try expectProblem(d, .index_checksum);
+    }
+    // The count of used blocks, and of inodes.
+    {
+        const d = try base.copy();
+        defer d.deinit();
+        const b = blockOf(d, 1);
+        fmt.put(u64, b, fmt.Superblock.fields.used_blocks, fmt.get(u64, b, fmt.Superblock.fields.used_blocks) + 1);
+        resealSuper(d, 1);
+        try expectEqual(@as(?anyerror, error.Corrupt), openError(d));
+        try expectProblem(d, .used_count);
+    }
+    {
+        const d = try base.copy();
+        defer d.deinit();
+        const b = blockOf(d, 1);
+        fmt.put(u64, b, fmt.Superblock.fields.inodes, fmt.get(u64, b, fmt.Superblock.fields.inodes) - 1);
+        resealSuper(d, 1);
+        try expectProblem(d, .inode_count);
+    }
+    // The next inode number below one in use.
+    {
+        const d = try base.copy();
+        defer d.deinit();
+        fmt.put(u64, blockOf(d, 1), fmt.Superblock.fields.next_ino, 200);
+        fmt.put(u64, blockOf(d, 1), fmt.Superblock.fields.inodes, 199);
+        resealSuper(d, 1);
+        try expectProblem(d, .inode_number);
+    }
+    // The older one describing another volume.
+    {
+        const d = try base.copy();
+        defer d.deinit();
+        blockOf(d, 0)[fmt.Superblock.fields.uuid] ^= 1;
+        resealSuper(d, 0);
+        try expectProblem(d, .superblocks_disagree);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The free-space map
+
+test "myfs: a damaged free-space map is refused and named" {
+    const base = try populated(2 << 20);
+    defer base.deinit();
+    const sb = try newest(base);
+    const l = sb.layout;
+    {
+        const d = try base.copy();
+        defer d.deinit();
+        blockOf(d, l.bitmapBlock(sb.slot, 0))[100] ^= 0x10;
+        try expectEqual(@as(?anyerror, error.Corrupt), openError(d));
+        try expectProblem(d, .bitmap_checksum);
+    }
+    {
+        const d = try base.copy();
+        defer d.deinit();
+        blockOf(d, l.indexBlock(sb.slot, 0))[30] ^= 1;
+        try expectEqual(@as(?anyerror, error.Corrupt), openError(d));
+        try expectProblem(d, .index_checksum);
+    }
+    // A block marked that nothing uses, and one used that is not marked:
+    // the map and its checksums made right again.
+    for ([_]bool{ true, false }) |mark| {
+        const d = try base.copy();
+        defer d.deinit();
+        const bm = blockOf(d, l.bitmapBlock(sb.slot, 0));
+        const b: u64 = if (mark) l.blocks - 1 else sb.root.block;
+        const bit = @as(u8, 1) << @intCast(b % 8);
+        if (mark) bm[@intCast(b / 8)] |= bit else bm[@intCast(b / 8)] &= ~bit;
+        const ix = blockOf(d, l.indexBlock(sb.slot, 0));
+        fmt.put(u32, ix, fmt.INDEX_HEADER, fmt.crc(bm));
+        const sbb = blockOf(d, fmt.SB_BLOCK[sb.slot]);
+        fmt.put(u32, sbb, fmt.SB_INDEX_AT, fmt.crc(ix));
+        const used = fmt.get(u64, sbb, fmt.Superblock.fields.used_blocks);
+        fmt.put(u64, sbb, fmt.Superblock.fields.used_blocks, if (mark) used + 1 else used - 1);
+        resealSuper(d, sb.slot);
+        try expectProblem(d, if (mark) .marked_unused else .unmarked_used);
+    }
+    // A superblock or a map block not marked.
+    {
+        const d = try base.copy();
+        defer d.deinit();
+        const bm = blockOf(d, l.bitmapBlock(sb.slot, 0));
+        bm[0] &= ~@as(u8, 1);
+        const ix = blockOf(d, l.indexBlock(sb.slot, 0));
+        fmt.put(u32, ix, fmt.INDEX_HEADER, fmt.crc(bm));
+        const sbb = blockOf(d, fmt.SB_BLOCK[sb.slot]);
+        fmt.put(u32, sbb, fmt.SB_INDEX_AT, fmt.crc(ix));
+        fmt.put(u64, sbb, fmt.Superblock.fields.used_blocks, fmt.get(u64, sbb, fmt.Superblock.fields.used_blocks) - 1);
+        resealSuper(d, sb.slot);
+        try expectEqual(@as(?anyerror, error.Corrupt), openError(d));
+        try expectProblem(d, .fixed_block_free);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tree nodes
+
+test "myfs: a tree node damaged: its parent's checksum finds it, and so do operations" {
+    const base = try populated(2 << 20);
+    defer base.deinit();
+    const spot = try findItem(base, .dirent, 0); // in some leaf below the root
+    const d = try base.copy();
+    defer d.deinit();
+    blockOf(d, spot.leaf)[2000] ^= 0x40;
+    try expectProblem(d, .node_checksum);
+    const v = t.openOn(d) catch |e| {
+        try expectEqual(error.Corrupt, e);
+        return;
+    };
+    defer v.close();
+    try expectEqual(@as(?anyerror, error.Corrupt), walkError(v));
+}
+
+test "myfs: each field of a node's header and layout damaged, checksums made right: each found" {
+    const base = try populated(2 << 20);
+    defer base.deinit();
+    const sb = try newest(base);
+    const spot = try findItem(base, .extent, BIG);
+    const Case = struct { block: u64, at: usize, value: u8, problem: Problem };
+    const leaf = spot.leaf;
+    const root = sb.root.block;
+    const item = fmt.NODE_HEADER + spot.index * fmt.ITEM_SIZE;
+    const cases = [_]Case{
+        .{ .block = leaf, .at = 0, .value = 'X', .problem = .node_header }, // magic
+        .{ .block = leaf, .at = 4, .value = 1, .problem = .node_header }, // level
+        .{ .block = leaf, .at = 5, .value = 1, .problem = .node_header }, // padding
+        .{ .block = leaf, .at = 7, .value = 0xFF, .problem = .node_header }, // count
+        .{ .block = leaf, .at = 15, .value = 0x7F, .problem = .node_header }, // generation from the future
+        .{ .block = leaf, .at = 16, .value = 0x55, .problem = .node_header }, // its own block number
+        .{ .block = leaf, .at = 24, .value = 1, .problem = .node_header }, // reserved
+        .{ .block = leaf, .at = item + fmt.Key.SIZE, .value = 0x11, .problem = .node_layout }, // where its value is
+        .{ .block = leaf, .at = item + fmt.Key.SIZE + 2, .value = 0x33, .problem = .node_layout }, // its size
+        .{ .block = leaf, .at = item + 7, .value = 0x80, .problem = .key_range }, // the inode, far outside the leaf
+        .{ .block = root, .at = fmt.NODE_HEADER + fmt.CHILD_SIZE + 7, .value = 0x80, .problem = .key_order }, // a child's key
+        .{ .block = root, .at = fmt.NODE_HEADER + fmt.Key.SIZE + 6, .value = 0x40, .problem = .node_out_of_range }, // a child's block
+    };
+    for (cases) |c| {
+        const d = try base.copy();
+        defer d.deinit();
+        blockOf(d, c.block)[c.at] ^= c.value;
+        try expect(resealTree(d));
+        try expectProblem(d, c.problem);
+        const v = t.openOn(d) catch |e| {
+            try expectEqual(error.Corrupt, e);
+            continue;
+        };
+        defer v.close();
+        try expectEqual(@as(?anyerror, error.Corrupt), walkError(v));
+    }
+}
+
+test "myfs: a key in order within its node but outside what its parent gives it" {
+    const base = try populated(2 << 20);
+    defer base.deinit();
+    const d = try base.copy();
+    defer d.deinit();
+    // The first leaf (which holds the root's inode) is not the last; its
+    // last key is moved far past the next leaf's first.
+    const s = try findItem(d, .inode, ROOT);
+    const n = blockOf(d, s.leaf);
+    const count = fmt.get(u16, n, 6);
+    n[fmt.NODE_HEADER + (count - 1) * fmt.ITEM_SIZE + 7] = 0x7F;
+    try expect(resealTree(d));
+    try expectProblem(d, .key_range);
+    const v = t.openOn(d) catch |e| {
+        try expectEqual(error.Corrupt, e);
+        return;
+    };
+    defer v.close();
+    try expectEqual(@as(?anyerror, error.Corrupt), walkError(v));
+}
+
+test "myfs: a pointer's checksum damaged: the child is refused" {
+    const base = try populated(2 << 20);
+    defer base.deinit();
+    const sb = try newest(base);
+    const d = try base.copy();
+    defer d.deinit();
+    // The last child of the root, with its checksum changed and the root resealed.
+    const r = blockOf(d, sb.root.block);
+    const count = fmt.get(u16, r, 6);
+    r[fmt.NODE_HEADER + (count - 1) * fmt.CHILD_SIZE + fmt.Key.SIZE + 8] ^= 1;
+    const sbb = blockOf(d, fmt.SB_BLOCK[sb.slot]);
+    fmt.put(u32, sbb, fmt.Superblock.fields.root_csum, fmt.crc(r));
+    resealSuper(d, sb.slot);
+    try expectProblem(d, .node_checksum);
+    const v = t.openOn(d) catch |e| {
+        try expectEqual(error.Corrupt, e);
+        return;
+    };
+    defer v.close();
+    try expectEqual(@as(?anyerror, error.Corrupt), walkError(v));
+}
+
+// ---------------------------------------------------------------------------
+// Items
+
+/// Damage an item's value at `at` by `x`, make the checksums right, and
+/// expect `p` from the check and `Corrupt` from walking the volume.
+fn damageItem(base: *Disk, kind: fmt.Kind, ino: u64, at: usize, x: u8, p: Problem, walk_fails: bool) !void {
+    const d = try base.copy();
+    defer d.deinit();
+    const s = try findItem(d, kind, ino);
+    s.value[at] ^= x;
+    try expect(resealTree(d));
+    try expectProblem(d, p);
+    if (!walk_fails) return;
+    const v = t.openOn(d) catch |e| {
+        try expectEqual(error.Corrupt, e);
+        return;
+    };
+    defer v.close();
+    try expectEqual(@as(?anyerror, error.Corrupt), walkError(v));
+}
+
+test "myfs: a directory entry damaged, field by field" {
+    const base = try populated(2 << 20);
+    defer base.deinit();
+    try damageItem(base, .dirent, ROOT, fmt.Dirent.HEADER, 1, .dirent_bad, true); // a name's byte: its hash is wrong
+    try damageItem(base, .dirent, ROOT, 9, 1, .dirent_bad, true); // its length
+    try damageItem(base, .dirent, ROOT, 8, 0xFF, .dirent_bad, true); // its type, none at all
+    try damageItem(base, .dirent, ROOT, 8, 4 ^ 8, .dirent_type, false); // another type
+    try damageItem(base, .dirent, ROOT, 7, 0x40, .dirent_target_missing, false); // what it names
+}
+
+test "myfs: an inode damaged, field by field" {
+    const base = try populated(2 << 20);
+    defer base.deinit();
+    try damageItem(base, .inode, BIG, 1, 0x80, .inode_bad, true); // mode: no such type
+    try damageItem(base, .inode, BIG, 12, 3, .link_count, false); // its links
+    try damageItem(base, .inode, BIG, 16 + 2, 0x01, .extent_past_size, false); // its size, smaller
+    try damageItem(base, .inode, BIG, 24, 1, .inode_blocks, false); // its block count
+    try damageItem(base, .inode, BIG, 67, 0xFF, .inode_bad, true); // a time's nanoseconds
+    try damageItem(base, .inode, BIG, 96, 1, .inode_bad, true); // flags
+    try damageItem(base, .inode, ETC, 88, 2, .directory_parent, false); // a directory's parent
+    try damageItem(base, .inode, ETC, 12, 1, .directory_nlink, false); // its links
+    try damageItem(base, .inode, ETC, 16, 1, .directory_size, false); // its size
+}
+
+test "myfs: an extent damaged, field by field, and its data" {
+    const base = try populated(2 << 20);
+    defer base.deinit();
+    try damageItem(base, .extent, BIG, 6, 0x40, .extent_bad, true); // where it starts: off the volume
+    try damageItem(base, .extent, BIG, 8, 0x40, .extent_bad, true); // its length
+    try damageItem(base, .extent, BIG, 12, 1, .extent_bad, true); // flags
+    try damageItem(base, .extent, BIG, fmt.Extent.HEADER, 1, .data_checksum, true); // a block's checksum
+    // Two extents of one file over the same blocks: the second key moved
+    // into the first.
+    {
+        const d = try base.copy();
+        defer d.deinit();
+        // BIG's extents: block 0 (rewritten), blocks 1 and 2, block 20.
+        // The third is moved to start inside the second.
+        const s = try findItem(d, .extent, BIG);
+        try expectEqual(0, s.key.off);
+        const n = blockOf(d, s.leaf);
+        const at = fmt.NODE_HEADER + (s.index + 2) * fmt.ITEM_SIZE;
+        const k = fmt.Key.decode(n[at..][0..fmt.Key.SIZE]);
+        try expectEqual(BIG, k.ino);
+        try expectEqual(20, k.off);
+        var kb: [fmt.Key.SIZE]u8 = undefined;
+        (fmt.Key{ .ino = k.ino, .kind = k.kind, .off = 2 }).encode(&kb);
+        @memcpy(n[at..][0..fmt.Key.SIZE], &kb);
+        try expect(resealTree(d));
+        try expectProblem(d, .extent_overlap);
+    }
+    // The data block itself.
+    {
+        const d = try base.copy();
+        defer d.deinit();
+        const s = try findItem(d, .extent, BIG);
+        const start = fmt.get(u64, s.value, 0);
+        blockOf(d, start)[10] ^= 1;
+        try expectProblem(d, .data_checksum);
+        const v = try t.openOn(d);
+        defer v.close();
+        var buf: [16]u8 = undefined;
+        try expectError(error.Corrupt, v.read(BIG, 0, &buf));
+        // The rest of the file is still there.
+        try expectEqual(14, try v.read(BIG, 20 * BS + 5, &buf));
+    }
+    // A block of one file given to another too.
+    {
+        const d = try base.copy();
+        defer d.deinit();
+        const big = try findItem(d, .extent, BIG);
+        const motd = try findItem(d, .extent, MOTD);
+        @memcpy(motd.value[0..8], big.value[0..8]);
+        @memcpy(motd.value[fmt.Extent.HEADER..][0..4], big.value[fmt.Extent.HEADER..][0..4]);
+        try expect(resealTree(d));
+        try expectProblem(d, .block_twice);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The mutation loop
+
+// Seed 7, 300 rounds: in each, up to 8 random bytes of blocks the volume
+// uses are changed (half the time with the checksums made right again);
+// the volume is opened, walked, changed, committed and checked. Whatever
+// it finds, it must not crash or hang, and must never ask the device for
+// anything outside it (the disk never fails, so `Io` would be that).
+test "myfs: random damage never crashes, hangs or reaches outside the device (seed 7, 300 rounds)" {
+    const base = try populated(1 << 20);
+    defer base.deinit();
+    var used: std.ArrayList(u64) = .empty;
+    defer used.deinit(gpa);
+    {
+        const v = try t.openOn(base);
+        defer v.close();
+        var b: u64 = 0;
+        while (b < v.sb.layout.blocks) : (b += 1) if (v.space.isUsed(b)) try used.append(gpa, b);
+    }
+    var rng: std.Random.DefaultPrng = .init(7);
+    const rand = rng.random();
+    var opened: usize = 0;
+    var clean: usize = 0;
+    for (0..300) |_| {
+        const d = try base.copy();
+        defer d.deinit();
+        const n = 1 + rand.uintLessThan(usize, 8);
+        for (0..n) |_| {
+            const b = used.items[rand.uintLessThan(usize, used.items.len)];
+            const at = rand.uintLessThan(usize, BS);
+            blockOf(d, b)[at] ^= @as(u8, 1) << rand.int(u3);
+        }
+        if (rand.boolean()) _ = resealTree(d);
+        const r = try t.report(d);
+        if (r.ok()) clean += 1;
+        const v = t.openOn(d) catch |e| {
+            try expect(e != error.Io);
+            continue;
+        };
+        defer v.close();
+        opened += 1;
+        if (walkError(v)) |e| try expect(e != error.Io);
+        // Change it: whatever the damage, nothing reaches outside.
+        v.now = .{ .sec = 5 };
+        const results = [_]?anyerror{
+            if (v.create(ROOT, "new", .{})) |ino| (if (v.write(ino, 0, "data")) |_| null else |e| e) else |e| e,
+            if (v.unlink(ROOT, "motd.hard")) |_| null else |e| e,
+            if (v.rename(ROOT, "big", ROOT, "big2")) |_| null else |e| e,
+            if (v.resolve("/many")) |m| (if (v.unlink(m, "entry7")) |_| null else |e| e) else |e| e,
+            if (v.commit()) |_| null else |e| e,
+        };
+        for (results) |e| if (e) |x| try expect(x != error.Io);
+        const r2 = try t.report(d);
+        _ = r2;
+    }
+    // The loop reached the volume's insides, not only its checks at the door.
+    try expect(opened > 30);
+    try expect(clean < 300);
+}
+
+// ---------------------------------------------------------------------------
+// Limits
+
+test "myfs: a full volume gives NoSpace, stays whole, and can be emptied" {
+    const d = try Disk.init(160 * BS, 512);
+    defer d.deinit();
+    var v = try t.makeOn(d);
+    defer v.close();
+    const f = try v.create(ROOT, "fill", .{});
+    var chunk: [BS]u8 = undefined;
+    @memset(&chunk, 0xA5);
+    var written: u64 = 0;
+    while (true) {
+        const n = v.write(f, written, &chunk) catch |e| {
+            try expectEqual(error.NoSpace, e);
+            break;
+        };
+        written += n;
+    }
+    try expect(written > 50 * BS);
+    try expect(!v.failed);
+    try v.commit();
+    try t.expectClean(d);
+    v.close();
+    v = try t.openOn(d);
+    try expectEqual(written, (try v.stat(f)).size);
+    // Removing works on a full volume (the slack is for it), and the room
+    // comes back once that is committed.
+    try v.unlink(ROOT, "fill");
+    try v.commit();
+    try t.expectClean(d);
+    const free = v.stats().free;
+    try expect(free > 140);
+    // Filling with directories ends the same way.
+    var name: [16]u8 = undefined;
+    var dirs: usize = 0;
+    while (true) : (dirs += 1) {
+        _ = v.mkdir(ROOT, try std.fmt.bufPrint(&name, "d{d}", .{dirs}), 0o755, 0, 0) catch |e| {
+            try expectEqual(error.NoSpace, e);
+            break;
+        };
+        if (dirs % 50 == 49) try v.commit();
+    }
+    try expect(dirs > 100);
+    try v.commit();
+    try t.expectClean(d);
+}
+
+test "myfs: names: 255 bytes, any bytes but a slash and NUL, never . or .." {
+    const d = try Disk.init(1 << 20, 4096);
+    defer d.deinit();
+    const v = try t.makeOn(d);
+    defer v.close();
+    var long: [256]u8 = undefined;
+    @memset(&long, 'x');
+    const f = try v.create(ROOT, long[0..255], .{});
+    try expectEqual(f, (try v.lookup(ROOT, long[0..255])).?.ino);
+    try expectError(error.NameTooLong, v.create(ROOT, &long, .{}));
+    try expectError(error.NameTooLong, v.lookup(ROOT, &long));
+    for ([_][]const u8{ "", ".", "..", "a/b", "a\x00b" }) |bad| try expectError(error.InvalidName, v.create(ROOT, bad, .{}));
+    _ = try v.create(ROOT, "\xff\x01 \t\n...", .{});
+    try expectError(error.Exists, v.create(ROOT, long[0..255], .{}));
+    try expectError(error.NameTooLong, v.symlink(ROOT, "l", &@as([4096]u8, @splat('a')), 0, 0));
+    const l = try v.symlink(ROOT, "l", &@as([4095]u8, @splat('a')), 0, 0);
+    var buf: [5000]u8 = undefined;
+    try expectEqual(4095, try v.readlink(l, &buf));
+    try v.commit();
+    var cookie: u64 = 0;
+    var nb: [255]u8 = undefined;
+    var n: usize = 0;
+    while (try v.readDir(ROOT, &cookie, &nb)) |e| {
+        n += 1;
+        try expect(e.name.len > 0);
+    }
+    try expectEqual(3, n);
+    try t.expectClean(d);
+}
+
+test "myfs: 3000 entries in one directory, listed, looked up, half removed" {
+    const d = try Disk.init(8 << 20, 512);
+    defer d.deinit();
+    var v = try t.makeOn(d);
+    defer v.close();
+    const dir = try v.mkdir(ROOT, "big", 0o755, 0, 0);
+    var name: [32]u8 = undefined;
+    for (0..3000) |i| _ = try v.create(dir, try std.fmt.bufPrint(&name, "file-number-{d}", .{i}), .{});
+    try v.commit();
+    try expect(v.tree.root_level >= 1);
+    try t.expectClean(d);
+    var cookie: u64 = 0;
+    var nb: [255]u8 = undefined;
+    var n: usize = 0;
+    var last: u64 = 0;
+    while (try v.readDir(dir, &cookie, &nb)) |_| {
+        n += 1;
+        try expect(cookie > last); // cookies only go forward
+        last = cookie;
+    }
+    try expectEqual(3000, n);
+    for (0..3000) |i| {
+        const nm = try std.fmt.bufPrint(&name, "file-number-{d}", .{i});
+        try expect(try v.lookup(dir, nm) != null);
+        if (i % 2 == 0) try v.unlink(dir, nm);
+    }
+    try expectEqual(1500, (try v.stat(dir)).size);
+    try v.commit();
+    try t.expectClean(d);
+    v.close();
+    v = try t.openOn(d);
+    cookie = 0;
+    n = 0;
+    while (try v.readDir(dir, &cookie, &nb)) |_| n += 1;
+    try expectEqual(1500, n);
+    try expectError(error.NotEmpty, v.rmdir(ROOT, "big"));
+}
+
+test "myfs: 300 directories deep" {
+    const d = try Disk.init(4 << 20, 512);
+    defer d.deinit();
+    const v = try t.makeOn(d);
+    defer v.close();
+    var path: std.ArrayList(u8) = .empty;
+    defer path.deinit(gpa);
+    var dir: u64 = ROOT;
+    const top = try v.mkdir(ROOT, "d", 0o755, 0, 0);
+    dir = top;
+    try path.appendSlice(gpa, "/d");
+    for (0..299) |_| {
+        dir = try v.mkdir(dir, "d", 0o755, 0, 0);
+        try path.appendSlice(gpa, "/d");
+    }
+    _ = try v.create(dir, "bottom", .{});
+    try path.appendSlice(gpa, "/bottom");
+    try v.commit();
+    try t.expectClean(d);
+    _ = try v.resolve(path.items);
+    // Moving the top below itself is refused, however deep.
+    try expectError(error.Invalid, v.rename(ROOT, "d", dir, "loop"));
+    try v.unlink(dir, "bottom");
+    try v.commit();
+    try t.expectClean(d);
+}
+
+test "myfs: a file of 1000 extents, and extents merged when written in order" {
+    const d = try Disk.init(16 << 20, 512);
+    defer d.deinit();
+    var v = try t.makeOn(d);
+    defer v.close();
+    const f = try v.create(ROOT, "holes", .{});
+    var blk: [BS]u8 = undefined;
+    for (0..1000) |i| {
+        @memset(&blk, @truncate(i));
+        _ = try v.write(f, 2 * i * BS, &blk);
+    }
+    try v.commit();
+    try t.expectClean(d);
+    try expectEqual(1000, (try v.stat(f)).blocks);
+    for (0..1000) |i| {
+        try expectEqual(BS, try v.read(f, 2 * i * BS, &blk));
+        try expect(std.mem.allEqual(u8, &blk, @truncate(i)));
+        if (i == 999) break; // the file ends there
+        try expectEqual(BS, try v.read(f, (2 * i + 1) * BS, &blk));
+        try expect(std.mem.allEqual(u8, &blk, 0));
+    }
+    try v.truncate(f, 1000 * BS + 7);
+    try expectEqual(501, (try v.stat(f)).blocks);
+    try v.commit();
+    try t.expectClean(d);
+    // 600 blocks written in order: a few extents of 64, so few tree nodes.
+    const s = try v.create(ROOT, "seq", .{});
+    for (0..600) |i| _ = try v.write(s, i * BS, &blk);
+    try v.unlink(ROOT, "holes");
+    try v.commit();
+    const r = try t.report(d);
+    try expect(r.ok());
+    try expectEqual(1, r.nodes);
+}
+
+test "myfs: sparse files, up to the largest size" {
+    const d = try Disk.init(1 << 20, 512);
+    defer d.deinit();
+    var v = try t.makeOn(d);
+    defer v.close();
+    const f = try v.create(ROOT, "sparse", .{});
+    _ = try v.write(f, 1 << 30, "x");
+    var buf: [64]u8 = undefined;
+    try expectEqual(64, try v.read(f, 12345, &buf));
+    try expect(std.mem.allEqual(u8, &buf, 0));
+    try expectEqual(1, try v.read(f, 1 << 30, &buf));
+    try expectEqual(0, try v.read(f, (1 << 30) + 1, &buf));
+    try expectEqual(1, (try v.stat(f)).blocks);
+    const max = fmt.MAX_FILE_SIZE;
+    try expectEqual(1, try v.write(f, max - 1, "y"));
+    try expectEqual(max, (try v.stat(f)).size);
+    try expectError(error.TooLarge, v.write(f, max, "z"));
+    try expectError(error.TooLarge, v.write(f, std.math.maxInt(u64), "z"));
+    try expectError(error.TooLarge, v.truncate(f, max + 1));
+    try v.commit();
+    try t.expectClean(d);
+    v.close();
+    v = try t.openOn(d);
+    try expectEqual(1, try v.read(f, max - 1, &buf));
+    try expectEqual('y', buf[0]);
+    // Truncating to the middle of a block: what was past it reads as
+    // zeroes when the file grows again.
+    const g = try v.create(ROOT, "tail", .{});
+    _ = try v.write(g, 0, "0123456789");
+    try v.truncate(g, 4);
+    try v.truncate(g, 10);
+    try expectEqual(10, try v.read(g, 0, &buf));
+    try expectEqualSlices(u8, "0123\x00\x00\x00\x00\x00\x00", buf[0..10]);
+    try v.commit();
+    try t.expectClean(d);
+}
+
+// ---------------------------------------------------------------------------
+// Devices
+
+const FailingDisk = struct {
+    inner: *Disk,
+    fail_writes: bool = false,
+
+    const ops: block.Ops = .{ .read = read, .write = write, .flush = flush };
+
+    fn device(f: *FailingDisk) block.Device {
+        return .{ .name = "failing", .block_size = f.inner.sector, .blocks = f.inner.bytes.len / f.inner.sector, .ctx = f, .ops = &ops };
+    }
+
+    fn read(ctx: *anyopaque, lba: u64, count: u32, buf: []u8) block.Error!void {
+        const f: *FailingDisk = @ptrCast(@alignCast(ctx));
+        const dev = f.inner.device();
+        return dev.read(lba, count, buf);
+    }
+
+    fn write(ctx: *anyopaque, lba: u64, count: u32, data: []const u8) block.Error!void {
+        const f: *FailingDisk = @ptrCast(@alignCast(ctx));
+        if (f.fail_writes) return error.Io;
+        const dev = f.inner.device();
+        return dev.write(lba, count, data);
+    }
+
+    fn flush(ctx: *anyopaque) block.Error!void {
+        const f: *FailingDisk = @ptrCast(@alignCast(ctx));
+        if (f.fail_writes) return error.Io;
+    }
+};
+
+test "myfs: a device that fails: the error sticks, and the last commit is what opens" {
+    const d = try Disk.init(1 << 20, 512);
+    defer d.deinit();
+    var f: FailingDisk = .{ .inner = d };
+    const dev = f.device();
+    const v = try Volume.make(gpa, &dev, .{ .uuid = @splat(3), .hash_key = @splat(4) });
+    _ = try v.mkdir(ROOT, "kept", 0o755, 0, 0);
+    try v.commit();
+    _ = try v.mkdir(ROOT, "lost", 0o755, 0, 0);
+    f.fail_writes = true;
+    try expectError(error.Io, v.commit());
+    try expectError(error.Failed, v.mkdir(ROOT, "more", 0o755, 0, 0));
+    try expectError(error.Failed, v.stat(ROOT));
+    try expectError(error.Failed, v.commit());
+    v.close();
+    f.fail_writes = false;
+    const w = try Volume.open(gpa, &dev, .{});
+    defer w.close();
+    _ = try w.resolve("/kept");
+    try expectError(error.NotFound, w.resolve("/lost"));
+    try t.expectClean(d);
+}
+
+test "myfs: device block sizes, read-only devices, and devices too small" {
+    for ([_]u32{ 512, 1024, 2048, 4096 }) |bs| {
+        const d = try Disk.init(1 << 20, bs);
+        defer d.deinit();
+        const v = try t.makeOn(d);
+        _ = try v.mkdir(ROOT, "x", 0o755, 0, 0);
+        try v.commit();
+        v.close();
+        try t.expectClean(d);
+        const w = try t.openOn(d);
+        w.close();
+    }
+    var big: [8192 * 4]u8 = undefined;
+    var mem: block.memory.Memory = .{ .bytes = &big, .block_size = 8192 };
+    const dev = mem.device("big-blocks");
+    try expectError(error.BadDevice, Volume.make(gpa, &dev, .{ .uuid = @splat(0), .hash_key = @splat(0) }));
+    var small: [4096 * 8]u8 = undefined;
+    var sm: block.memory.Memory = .{ .bytes = &small, .block_size = 512 };
+    const sdev = sm.device("small");
+    try expectError(error.BadSize, Volume.make(gpa, &sdev, .{ .uuid = @splat(0), .hash_key = @splat(0) }));
+    // A read-only device opens read-only.
+    const d = try Disk.init(1 << 20, 512);
+    defer d.deinit();
+    (try t.makeOn(d)).close();
+    var ro: block.memory.Memory = .{ .bytes = d.bytes, .block_size = 512, .read_only = true };
+    const rodev = ro.device("ro");
+    const v = try Volume.open(gpa, &rodev, .{});
+    defer v.close();
+    try expectError(error.ReadOnly, v.create(ROOT, "x", .{}));
+}
+
+// ---------------------------------------------------------------------------
+// mkfs-myfs
+
+test "mkfs-myfs: the command line" {
+    var p: mkfs.Plan = .{};
+    try mkfs.parseArgs(&.{ "--size", "8M", "--seed", "5", "--time", "1700000000", "img" }, &p);
+    try expectEqual(8 << 20, p.size.?);
+    try expectEqual(5, p.seed);
+    try expectEqual(1700000000, p.time);
+    try expectEqualStrings("img", p.image);
+    try mkfs.parseArgs(&.{ "--offset", "1M", "--length", "4M", "--block-size", "4096", "--from", "dir", "img" }, &p);
+    try expectEqual(1 << 20, p.offset);
+    try expectEqual(4 << 20, p.length.?);
+    try expectEqualStrings("dir", p.from.?);
+    try expectError(error.Usage, mkfs.parseArgs(&.{}, &p));
+    try expectError(error.Usage, mkfs.parseArgs(&.{ "a", "b" }, &p));
+    try expectError(error.Usage, mkfs.parseArgs(&.{ "--what", "x", "img" }, &p));
+    try expectError(error.BadBlockSize, mkfs.parseArgs(&.{ "--block-size", "1000", "img" }, &p));
+    try expectError(error.BadSize, mkfs.parseArgs(&.{ "--size", "1000", "img" }, &p));
+    try expectError(error.BadSize, mkfs.parseArgs(&.{ "--size", "2T", "img" }, &p));
+}
+
+test "mkfs-myfs: the same command line and files make the same bytes; fsck reads them" {
+    var images: [2]*Disk = undefined;
+    for (&images) |*img| {
+        img.* = try Disk.init(2 << 20, 512);
+        @memset(img.*.bytes, 0xEE); // what was on the disk before does not matter
+        const dev = img.*.device();
+        var p: mkfs.Plan = .{};
+        try mkfs.parseArgs(&.{ "--seed", "9", "--time", "1234", "img" }, &p);
+        const v = try mkfs.make(gpa, &dev, &p);
+        defer v.close();
+        try mkfs.add(v, .{ .path = "/etc", .kind = .directory, .mode = 0o755 });
+        try mkfs.add(v, .{ .path = "/etc/hostname", .kind = .file, .mode = 0o644, .data = "myos\n" });
+        try mkfs.add(v, .{ .path = "/bin", .kind = .symlink, .mode = 0o777, .data = "usr/bin" });
+        try mkfs.add(v, .{ .path = "/big", .kind = .file, .mode = 0o600, .data = &@as([3 * BS + 1]u8, @splat(7)) });
+        try v.commit();
+    }
+    defer for (images) |img| img.deinit();
+    // The blocks the volume uses are the same; the rest is what was there.
+    try expectEqualSlices(u8, images[0].bytes, images[1].bytes);
+    try t.expectClean(images[0]);
+    const v = try t.openOn(images[0]);
+    defer v.close();
+    var buf: [16]u8 = undefined;
+    try expectEqualStrings("myos\n", buf[0..try v.read(try v.resolve("/etc/hostname"), 0, &buf)]);
+    const i = try v.stat(try v.resolve("/etc/hostname"));
+    try expectEqual(1234, i.mtime.sec);
+    try expectEqual(0o100644, i.mode);
+}
