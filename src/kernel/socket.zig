@@ -72,6 +72,11 @@ pub const Socket = struct {
     shut_read: bool = false,
     /// Options that are kept and told back.
     keepalive: bool = false,
+    /// `TCP_KEEPIDLE`, `TCP_KEEPINTVL` (seconds) and `TCP_KEEPCNT`:
+    /// Linux's defaults. Given to its connection with `keepalive`.
+    keep_idle_s: u16 = 7200,
+    keep_interval_s: u16 = 75,
+    keep_count: u8 = 9,
     nodelay: bool = false,
     /// `SO_RCVTIMEO` and `SO_SNDTIMEO`: how long a call that waits to
     /// receive (or to accept), or to send, waits at the most, in
@@ -233,15 +238,20 @@ pub fn bind(s: *Socket, addr: Ip, port: u16) ?E {
 }
 
 /// `listen`: connections that come to its port wait to be accepted.
-pub fn listen(s: *Socket) ?E {
+pub fn listen(s: *Socket, backlog: u64) ?E {
     if (s.unix) |u| {
         if (u.kind != .stream) return .OPNOTSUPP;
         kunix.listen(u) catch |e| return unixErrno(e);
         return null;
     }
     if (s.udp != null) return .OPNOTSUPP;
+    const wanted: usize = @intCast(@min(backlog, std.math.maxInt(u32)));
     switch (s.state.load(.acquire)) {
-        .listening => return null,
+        // Listening already: the queue's length may be asked for anew.
+        .listening => {
+            stack.tcpBacklog(s.listener.?, wanted);
+            return null;
+        },
         .fresh => {},
         else => return .INVAL,
     }
@@ -257,6 +267,7 @@ pub fn listen(s: *Socket) ?E {
             return errno(e);
         }
     };
+    stack.tcpBacklog(l, wanted);
     s.listener = l;
     s.state.store(.listening, .release);
     stack.tcpListenerNotify(l, changed, @intFromPtr(s));
@@ -282,6 +293,12 @@ pub fn accept(s: *Socket, nonblock: bool) Accepted {
     new.conn = cn;
     // As on Linux, it has its listener's `TCP_NODELAY`.
     new.nodelay = s.nodelay;
+    // (A connection has its listener's keepalive settings, as on Linux.)
+    new.keepalive = s.keepalive;
+    new.keep_idle_s = s.keep_idle_s;
+    new.keep_interval_s = s.keep_interval_s;
+    new.keep_count = s.keep_count;
+    giveKeepalive(new, cn);
     new.recv_timeout_ms = s.recv_timeout_ms; // as Linux: a connection has its listener's
     new.send_timeout_ms = s.send_timeout_ms;
     if (new.nodelay) stack.tcpNodelay(cn, true);
@@ -335,6 +352,7 @@ pub fn connect(s: *Socket, addr: Ip, port: u16, nonblock: bool) ?E {
     const cn = stack.tcpOpen(dst, port, s.port) catch |e| return errno(e);
     s.conn = cn;
     if (s.nodelay) stack.tcpNodelay(cn, true);
+    giveKeepalive(s, cn);
     s.pending_error.store(0, .release);
     s.state.store(.connecting, .release);
     stack.tcpNotify(cn, changed, @intFromPtr(s));
@@ -509,6 +527,40 @@ pub fn takeError(s: *Socket) u16 {
 pub fn setKeepalive(s: *Socket, on: bool) void {
     s.keepalive = on;
     if (s.conn) |cn| stack.tcpKeepalive(cn, on);
+}
+
+/// The socket's keepalive settings to its connection `cn`: when it gets
+/// one (`connect`, `accept`), and when a time is changed.
+fn giveKeepalive(s: *const Socket, cn: *stack.Conn) void {
+    stack.tcpKeepaliveTimes(cn, @as(u64, s.keep_idle_s) * 1000, @as(u64, s.keep_interval_s) * 1000, s.keep_count);
+    if (s.keepalive) stack.tcpKeepalive(cn, true);
+}
+
+pub const KeepTime = enum { idle, interval, count };
+
+/// `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`: false for a value
+/// Linux does not take either (seconds from 1 to 32767, 1 to 127 probes).
+pub fn setKeepTime(s: *Socket, which: KeepTime, value: u32) bool {
+    switch (which) {
+        .idle, .interval => {
+            if (value < 1 or value > 32767) return false;
+            if (which == .idle) s.keep_idle_s = @intCast(value) else s.keep_interval_s = @intCast(value);
+        },
+        .count => {
+            if (value < 1 or value > 127) return false;
+            s.keep_count = @intCast(value);
+        },
+    }
+    if (s.conn) |cn| giveKeepalive(s, cn);
+    return true;
+}
+
+pub fn keepTime(s: *const Socket, which: KeepTime) u32 {
+    return switch (which) {
+        .idle => s.keep_idle_s,
+        .interval => s.keep_interval_s,
+        .count => s.keep_count,
+    };
 }
 
 /// `TCP_NODELAY`: kept, and given to its connection (now, or when it has one).
