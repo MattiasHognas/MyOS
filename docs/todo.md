@@ -1211,7 +1211,7 @@ Decided 2026-11-27 (`design-beyond-linux.md`, decisions 1 and 2): completion ins
 - [ ] `ping`: goes on until interrupted when no count is given, as the real one (now four); errors that come back for a request (ICMP unreachable, time exceeded) shown; `connect` and `bind` on the echo socket.
 - [x] `nc`, `curl` and `ping` take names as well as IPv4 addresses.
   - Done 2026-11-30: `util.resolve` (an address as it is; `/etc/hosts`; the name server of `/etc/resolv.conf` asked over UDP, twice at the most, two seconds each), with what it reads and writes as bytes in `app/dns_text.zig`, tested on the host (the files' lines, the question, answers with aliases, damaged answers: 20 000 seeded ones). The kernel test runs `ping` and `curl` beside `/test/dns`: a name the server knows, one it does not, `localhost` with nobody asked, and no name server at all; the shell scenario pings `localhost`.
-- [ ] `curl` with HTTP/1.1 (chunks, a connection kept), redirects followed, other methods and a body to send; `nc -u` for UDP.
+- [ ] `nc -u` for UDP.
 - [x] Add network integration tests with a host-side peer.
   - `tools/net-peer`, started by `scripts/test-qemu.sh` for every suite boot: an echo server and a caller; used by the kernel's own TCP test and by `/test/sockets`.
 
@@ -1253,6 +1253,9 @@ Decided 2026-11-27 (`design-beyond-linux.md`, decisions 1 and 2): completion ins
 The native ABI is Linux's and there is one of it (see the primary goal). These are things to look into, not plans.
 - [ ] A second syscall ABI in the kernel: each process carries an ABI tag and the dispatcher (`src/kernel/syscall.zig`) picks the table from it, with the numbers in a sibling of `src/abi/linux.zig`. The entry path (`src/arch/x86_64/syscall.zig`) is already independent of the ABI. FreeBSD's Linux emulation and WSL1 work this way.
 - [ ] Windows programs: Windows's stable interface is its DLLs (`ntdll`, `kernel32`), not its syscall numbers, which change between builds. So this is a PE loader plus user-space implementations of those DLLs on top of the native ABI (what Wine does), not a syscall table. Not needed for .NET, which runs as a linux-musl build.
+
+### Programs from a distribution
+- [ ] The real `curl` in place of the system's own (`app/bin/curl.zig`, which does HTTP/1.0 GETs and no TLS): installed as the C library is (`tools/add-glibc/fetch.sh`: Debian's packages, pinned by checksum, not part of the repository), with the libraries it names (libcurl, OpenSSL, zlib, nghttp2 and the rest) and the CA certificates. Decided 2026-11-30: a program the system needs that a distribution has is taken from the distribution, not written again; MyOS's own `curl` is not extended meanwhile (its HTTP/1.1, redirects and other methods were a task of 12.3, taken away). Tested against the host's server, over TLS too; what the kernel lacks for it is fixed; then `app/bin/curl.zig` goes. To decide then: `ping` and `nc` the same way (`iputils-ping`, `netcat-openbsd`), or kept as tools an image without a C library still has.
 
 ### Performance and observability
 - [ ] CPU and memory usage statistics.
