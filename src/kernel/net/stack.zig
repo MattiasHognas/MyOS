@@ -1044,8 +1044,8 @@ pub fn describe(buf: []u8) []const u8 {
 // (a retransmission, the end of TIME-WAIT, an acknowledgment that has
 // waited long enough) on a thread of TCP's own, woken by one kernel
 // timer set for the earliest deadline of all connections. Both, and the
-// programs' calls, hold the stack's lock.
-// One table and one lock for now: tables per CPU are an open task.
+// programs' calls, hold the stack's lock. A segment finds its connection
+// by a hash of its two ends (`findConn`); one table and one lock for now.
 
 const tcp = packet.tcp;
 
@@ -1072,8 +1072,8 @@ pub const TcpError = error{
 
 const BUFFER = 64 * 1024;
 /// (A closed connection keeps its slot through TIME-WAIT, a minute: a
-/// server that opens and closes many needs many. One table with one
-/// lock, searched from the start: tables per CPU are an open task.)
+/// server that opens and closes many needs many; when they are all
+/// taken, the oldest TIME-WAIT nobody holds gives its slot up.)
 const MAX_CONNECTIONS = 1024;
 const MAX_LISTENERS = 8;
 /// The most connections a listener's queue holds, whatever `listen` asks
@@ -1126,11 +1126,18 @@ pub const Conn = struct {
     in_tw: bool = false,
     tw_prev: ?*Conn = null,
     tw_next: ?*Conn = null,
+    /// In the chain of its bucket of `conn_buckets` (from when its two
+    /// ends are known), and its neighbours there.
+    hashed: bool = false,
+    hash_prev: ?*Conn = null,
+    hash_next: ?*Conn = null,
 };
 
 pub const Listener = struct {
     port: u16 = 0,
     used: bool = false,
+    /// The next listener in the chain of its bucket of `listen_buckets`.
+    hash_next: ?*Listener = null,
     /// Connections that came and no program has accepted yet: at most
     /// `limit` of them, which is what `listen` asked for.
     queue: [BACKLOG]?*Conn = @splat(null),
@@ -1154,9 +1161,29 @@ pub const Listener = struct {
 /// The times and limits new connections get (Linux's; tests shorten them).
 pub var tcp_config: tcp.Config = .{};
 var conns: [MAX_CONNECTIONS]Conn = @splat(.{});
-/// One past the highest slot in use: what is looked through.
+/// One past the highest slot in use: what TCP's thread looks through for
+/// deadlines, and the reports.
 var conns_top: usize = 0;
 var listeners: [MAX_LISTENERS]Listener = @splat(.{});
+/// The connections found by their two ends, as Linux's `inet_hashtables`:
+/// a chain in each bucket, the bucket chosen by a keyed hash of the
+/// addresses and ports (`connBucket`), so that a segment finds its
+/// connection without looking at the others, and nobody on the wire can
+/// pick ends that all fall in one bucket. As many buckets as the table
+/// has slots: 8 KiB (Linux's table on a machine of 1 GiB has 8192
+/// buckets). The listeners beside them by port, in 32 buckets (Linux's
+/// `INET_LHTABLE_SIZE`).
+const CONN_BUCKETS = MAX_CONNECTIONS;
+const LISTEN_BUCKETS = 32;
+var conn_buckets: [CONN_BUCKETS]?*Conn = @splat(null);
+/// The free slots of `conns`: those given back, on a stack, and those
+/// never used yet (from `fresh_slots` on), so that a new connection
+/// takes one without looking.
+var free_slots: [MAX_CONNECTIONS]u16 = undefined;
+var free_count: usize = 0;
+var fresh_slots: usize = 0;
+var listen_buckets: [LISTEN_BUCKETS]?*Listener = @splat(null);
+var hash_secret: [16]u8 = @splat(0);
 /// What initial sequence numbers are derived with (RFC 6528): nobody who
 /// does not know it can tell where a connection's numbers start.
 var tcp_secret: [16]u8 = @splat(0);
@@ -1185,6 +1212,7 @@ var tcp_due: std.atomic.Value(bool) = .init(false);
 fn tcpInit() void {
     random.bytes(&tcp_secret);
     random.bytes(&cookie_secret);
+    random.bytes(&hash_secret);
     tcp_thread = thread.spawn(tcpWorker, null) catch null;
 }
 
@@ -1194,8 +1222,14 @@ fn nowMs() u64 {
 
 /// Where a connection's numbers start: a keyed hash of its two ends, so
 /// each pair has a sequence of its own that nobody else can predict,
-/// plus a clock (4 microseconds a step), so a new connection of the same
-/// pair starts above the old one's numbers.
+/// plus a clock, so a new connection of the same pair starts above the
+/// old one's numbers. The clock steps every 64 ns, as Linux's does (RFC
+/// 6528 names 4 microseconds): a connection made and closed over
+/// loopback takes some 20 microseconds, and the next one from the same
+/// port must start above all the old one received for its SYN to end
+/// the old one's TIME-WAIT (`tcp.Connection.takesNewSyn`); at 4
+/// microseconds a step it would not, and that SYN waited a second to be
+/// sent again.
 fn initialSequence(local: tcp.Endpoint, remote: tcp.Endpoint) u32 {
     var ends: [12]u8 = undefined;
     std.mem.writeInt(u32, ends[0..4], local.addr, .big);
@@ -1203,18 +1237,58 @@ fn initialSequence(local: tcp.Endpoint, remote: tcp.Endpoint) u32 {
     std.mem.writeInt(u16, ends[8..10], local.port, .big);
     std.mem.writeInt(u16, ends[10..12], remote.port, .big);
     const hash = std.hash.SipHash64(2, 4).toInt(&ends, &tcp_secret);
-    return @as(u32, @truncate(hash)) +% @as(u32, @truncate(clock.nanos() / 4000));
+    return @as(u32, @truncate(hash)) +% @as(u32, @truncate(clock.nanos() / 64));
 }
 
-fn findConn(local_port: u16, remote: Ip, remote_port: u16) ?*Conn {
-    for (conns[0..conns_top]) |*cn| {
-        if (cn.used and cn.c.local.port == local_port and cn.c.remote.port == remote_port and cn.c.remote.addr == remote) return cn;
+/// The bucket of `conn_buckets` for a connection of these two ends.
+fn connBucket(local: tcp.Endpoint, remote: tcp.Endpoint) usize {
+    var ends: [12]u8 = undefined;
+    std.mem.writeInt(u32, ends[0..4], local.addr, .little);
+    std.mem.writeInt(u32, ends[4..8], remote.addr, .little);
+    std.mem.writeInt(u16, ends[8..10], local.port, .little);
+    std.mem.writeInt(u16, ends[10..12], remote.port, .little);
+    return @intCast(std.hash.SipHash64(1, 3).toInt(&ends, &hash_secret) % CONN_BUCKETS);
+}
+
+/// For tests: the bucket a connection of these ends is in, to make
+/// connections that share one.
+pub fn tcpBucket(local: tcp.Endpoint, remote: tcp.Endpoint) usize {
+    return connBucket(local, remote);
+}
+
+/// `cn`'s two ends are set: it can be found by them. With the lock held.
+fn hashConn(cn: *Conn) void {
+    const head = &conn_buckets[connBucket(cn.c.local, cn.c.remote)];
+    cn.hash_prev = null;
+    cn.hash_next = head.*;
+    if (head.*) |next| next.hash_prev = cn;
+    head.* = cn;
+    cn.hashed = true;
+}
+
+fn unhashConn(cn: *Conn) void {
+    if (!cn.hashed) return;
+    if (cn.hash_prev) |p| p.hash_next = cn.hash_next else conn_buckets[connBucket(cn.c.local, cn.c.remote)] = cn.hash_next;
+    if (cn.hash_next) |n| n.hash_prev = cn.hash_prev;
+    cn.hashed = false;
+}
+
+/// The connection of these two ends. With the lock held.
+fn findConn(local: tcp.Endpoint, remote: tcp.Endpoint) ?*Conn {
+    var at = conn_buckets[connBucket(local, remote)];
+    while (at) |cn| : (at = cn.hash_next) {
+        if (cn.c.local.port == local.port and cn.c.remote.port == remote.port and cn.c.remote.addr == remote.addr and cn.c.local.addr == local.addr) return cn;
     }
     return null;
 }
 
+fn listenBucket(port: u16) *?*Listener {
+    return &listen_buckets[port % LISTEN_BUCKETS];
+}
+
 fn findListener(port: u16) ?*Listener {
-    for (&listeners) |*l| if (l.used and l.port == port) return l;
+    var at = listenBucket(port).*;
+    while (at) |l| : (at = l.hash_next) if (l.port == port) return l;
     return null;
 }
 
@@ -1228,22 +1302,27 @@ fn findListenerFor(port: u16, to: Ip) ?*Listener {
 /// oldest connection nobody holds in TIME-WAIT (`tw_oldest`). With the
 /// lock held.
 fn allocConn() TcpError!*Conn {
-    const cn = for (&conns, 0..) |*one, i| {
-        if (!one.used) {
-            conns_top = @max(conns_top, i + 1);
-            break one;
-        }
-    } else blk: {
+    if (free_count == 0 and fresh_slots == MAX_CONNECTIONS) {
         const old = tw_oldest orelse return error.TooMany;
         freeConn(old);
         tcp_stats.time_wait_recycled += 1;
-        const i = (@intFromPtr(old) - @intFromPtr(&conns[0])) / @sizeOf(Conn);
-        conns_top = @max(conns_top, i + 1);
-        break :blk old;
+    }
+    const i: usize = if (free_count != 0) blk: {
+        free_count -= 1;
+        break :blk free_slots[free_count];
+    } else blk: {
+        fresh_slots += 1;
+        break :blk fresh_slots - 1;
     };
-    const rx = heap.allocator.alloc(u8, BUFFER) catch return error.OutOfMemory;
+    const cn = &conns[i];
+    conns_top = @max(conns_top, i + 1);
+    const rx = heap.allocator.alloc(u8, BUFFER) catch {
+        giveSlotBack(i);
+        return error.OutOfMemory;
+    };
     const tx = heap.allocator.alloc(u8, BUFFER) catch {
         heap.allocator.free(rx);
+        giveSlotBack(i);
         return error.OutOfMemory;
     };
     cn.* = .{ .c = tcp.Connection.init(rx, tx), .used = true };
@@ -1266,8 +1345,17 @@ fn twRemove(cn: *Conn) void {
     cn.in_tw = false;
 }
 
+/// The slot `i`, which `allocConn` took, is free again: nothing could be
+/// allocated for it.
+fn giveSlotBack(i: usize) void {
+    free_slots[free_count] = @intCast(i);
+    free_count += 1;
+    while (conns_top != 0 and !conns[conns_top - 1].used) conns_top -= 1;
+}
+
 fn freeConn(cn: *Conn) void {
     if (cn.in_tw) twRemove(cn);
+    unhashConn(cn);
     if (cn.listener) |l| {
         for (&l.queue) |*q| if (q.* == cn) {
             q.* = null;
@@ -1277,7 +1365,7 @@ fn freeConn(cn: *Conn) void {
     heap.allocator.free(cn.c.tx.buf);
     _ = cn.waiting.wakeAll(); // (nobody should be: whoever waits holds it)
     cn.* = .{};
-    while (conns_top != 0 and !conns[conns_top - 1].used) conns_top -= 1;
+    giveSlotBack((@intFromPtr(cn) - @intFromPtr(&conns[0])) / @sizeOf(Conn));
 }
 
 /// Bumped whenever the address, netmask or gateway change: a connection
@@ -1371,7 +1459,7 @@ fn tcpPump(cn: *Conn) void {
         cn.c.tx = .{ .buf = &.{} };
         twAdd(cn);
     }
-    tcpRearm(now);
+    tcpRearmFor(cn, now);
 }
 
 /// What `out` holds after room for the Ethernet and IPv4 headers (`len`
@@ -1386,17 +1474,41 @@ fn ipSend(mac: ?packet.Mac, src: Ip, dst: Ip, proto: u8, len: usize) void {
     sendFrame(dev, out[0..@max(at + len, packet.ETH_MIN_FRAME)]);
 }
 
+/// When the one timer is set to go off (milliseconds, as `nowMs`; null:
+/// it is not set). A connection whose deadline comes before that sets it
+/// earlier (`tcpRearmFor`), without looking at the others; TCP's thread
+/// sets it for the earliest deadline of all after each round
+/// (`tcpRearmAll`). So a deadline that moved later costs at most a round
+/// that finds nothing to do, and a segment never looks through the table.
+var tcp_armed_at: ?u64 = null;
+
+fn armTimer(at: u64, now: u64) void {
+    _ = timer.cancel(&tcp_timer);
+    tcp_armed_at = at;
+    timer.add(&tcp_timer, timer.msToTicks(at -| now));
+}
+
+/// `cn`'s deadline may have changed: the timer goes off by then.
+fn tcpRearmFor(cn: *const Conn, now: u64) void {
+    const d = cn.c.nextDeadline() orelse return;
+    if (tcp_armed_at) |a| if (a <= d) return;
+    armTimer(d, now);
+}
+
 /// Set the one timer for the earliest deadline any connection has.
-fn tcpRearm(now: u64) void {
+fn tcpRearmAll(now: u64) void {
     var earliest: ?u64 = null;
     for (conns[0..conns_top]) |*cn| {
         if (!cn.used) continue;
         const d = cn.c.nextDeadline() orelse continue;
         earliest = if (earliest) |e| @min(e, d) else d;
     }
-    _ = timer.cancel(&tcp_timer);
-    const at = earliest orelse return;
-    timer.add(&tcp_timer, timer.msToTicks(at -| now));
+    const at = earliest orelse {
+        _ = timer.cancel(&tcp_timer);
+        tcp_armed_at = null;
+        return;
+    };
+    armTimer(at, now);
 }
 
 /// The timer's interrupt: the work is the thread's.
@@ -1423,7 +1535,7 @@ fn tcpWorker() void {
                 const d = cn.c.nextDeadline() orelse continue;
                 if (d <= now) tcpPump(cn);
             }
-            tcpRearm(now);
+            tcpRearmAll(now);
         }
         _ = cpu.saveAndDisableInterrupts();
     }
@@ -1496,6 +1608,7 @@ fn cookieAck(l: *Listener, local: tcp.Endpoint, remote: tcp.Endpoint, s: tcp.Seg
     place.* = cn;
     tcp_stats.cookies_taken += 1;
     cn.c.acceptCookie(now, local, remote, s, iss, mss);
+    hashConn(cn);
     // (It is open now; if the ACK was not taken after all, the connection
     // is not left half open with no timer to end it.)
     if (cn.c.state == .syn_received) cn.c.abort();
@@ -1507,7 +1620,9 @@ fn cookieAck(l: *Listener, local: tcp.Endpoint, remote: tcp.Endpoint, s: tcp.Seg
 /// (null: from ourselves).
 fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
     const s = tcp.parse(p.payload, p.src, p.dst) orelse return drop();
-    if (findConn(s.dst_port, p.src, s.src_port)) |cn| {
+    const local: tcp.Endpoint = .{ .addr = p.dst, .port = s.dst_port };
+    const remote: tcp.Endpoint = .{ .addr = p.src, .port = s.src_port };
+    if (findConn(local, remote)) |cn| {
         // A new connection of the same two ends, to a listener, ends the
         // old one's TIME-WAIT if nobody holds it (as Linux): else the SYN
         // would be answered from TIME-WAIT, reset by the peer, and sent
@@ -1520,8 +1635,6 @@ fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
             return tcpPump(cn);
         }
     }
-    const local: tcp.Endpoint = .{ .addr = p.dst, .port = s.dst_port };
-    const remote: tcp.Endpoint = .{ .addr = p.src, .port = s.src_port };
     // A SYN for a listener: a connection of its own, if there is room in
     // the listener's queue, for another half-open one, and in the table.
     // Without room for half-open ones (or a slot in the table) it is
@@ -1534,6 +1647,7 @@ fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
             if (halfOpen(l) >= halfOpenLimit(l)) return synCookie(l, local, remote, s, from);
             const cn = allocConn() catch return synCookie(l, local, remote, s, from);
             cn.c.accept(nowMs(), local, remote, s, initialSequence(local, remote));
+            hashConn(cn);
             cameFrom(cn, from, remote.addr);
             cn.listener = l;
             place.* = cn;
@@ -1609,14 +1723,14 @@ pub fn tcpOpen(dst: Ip, port: u16, local_port: u16) TcpError!*Conn {
     const remote: tcp.Endpoint = .{ .addr = dst, .port = port };
     var local: tcp.Endpoint = .{ .addr = if (isLoopback(dst)) packet.ip(127, 0, 0, 1) else address, .port = local_port };
     if (local_port != 0) {
-        if (findConn(local_port, dst, port) != null) return error.PortTaken;
+        if (findConn(local, remote) != null) return error.PortTaken;
     } else {
         // A port of ours no connection to that peer has: from the range
         // for such ports, starting somewhere nobody can tell.
         var tries: usize = 0;
         while (tries < 16384) : (tries += 1) {
             local.port = @intCast(49152 + (random.below(16384) + tries) % 16384);
-            if (findConn(local.port, dst, port) == null and findListener(local.port) == null) break;
+            if (findConn(local, remote) == null and findListener(local.port) == null) break;
         } else return error.TooMany;
     }
     const cn = try allocConn();
@@ -1625,6 +1739,7 @@ pub fn tcpOpen(dst: Ip, port: u16, local_port: u16) TcpError!*Conn {
     cn.route_gen = gen;
     cn.mac = mac;
     cn.c.connect(nowMs(), local, remote, initialSequence(local, remote));
+    hashConn(cn);
     tcpPump(cn);
     return cn;
 }
@@ -1659,7 +1774,9 @@ pub fn tcpListen(port: u16, addr: Ip) TcpError!*Listener {
     if (findListener(port) != null) return error.PortTaken;
     for (&listeners) |*l| {
         if (l.used) continue;
-        l.* = .{ .port = port, .addr = addr, .used = true };
+        const head = listenBucket(port);
+        l.* = .{ .port = port, .addr = addr, .used = true, .hash_next = head.* };
+        head.* = l;
         return l;
     }
     return error.TooMany;
@@ -1711,6 +1828,13 @@ pub fn tcpUnlisten(l: *Listener) void {
         const cn = q.* orelse continue;
         cn.c.abort();
         tcpPump(cn); // sends the reset and frees it
+    }
+    var at = listenBucket(l.port);
+    while (at.*) |one| : (at = &one.hash_next) {
+        if (one == l) {
+            at.* = l.hash_next;
+            break;
+        }
     }
     l.* = .{};
 }
@@ -1825,14 +1949,14 @@ pub fn tcpKeepaliveTimes(cn: *Conn, idle_ms: u64, interval_ms: u64, count: u8) v
     cn.c.config.keep_interval = interval_ms;
     cn.c.config.keep_count = count;
     if (cn.c.keepalive) cn.c.setKeepalive(nowMs(), true);
-    tcpRearm(nowMs());
+    tcpRearmFor(cn, nowMs());
 }
 
 pub fn tcpKeepalive(cn: *Conn, on: bool) void {
     const held = lock.acquire();
     defer unlock(held);
     cn.c.setKeepalive(nowMs(), on);
-    tcpRearm(nowMs());
+    tcpRearmFor(cn, nowMs());
 }
 
 /// `TCP_NODELAY`: turned on, what Nagle's rule holds goes now.

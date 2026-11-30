@@ -5746,6 +5746,107 @@ pub fn tcpTimeWait() u32 {
     return 0;
 }
 
+/// The connection table's hash: connections whose ends fall in one
+/// bucket each find their own segments, also when one of them in the
+/// middle of the bucket's chain is gone.
+pub fn tcpHashChains() u32 {
+    const stack = kernel_root.kernel.net.stack;
+    const loopback = kernel_root.kernel.net.packet.ip(127, 0, 0, 1);
+    if (!networkTcpSettled()) return 1;
+    const memory = heap.stats().bytes_in_use;
+    const port = stack.tcpFreePort();
+    const listener = stack.tcpListen(port, 0) catch return 2;
+    const result = hashChainCases(listener, port, loopback);
+    stack.tcpUnlisten(listener);
+    stack.tcpEndTimeWaits();
+    if (result != 0) return result;
+    if (!networkTcpSettled()) return 3;
+    if (heap.stats().bytes_in_use != memory) return 4;
+    return 0;
+}
+
+const CHAIN = 5;
+
+/// Over the connection `from`, 8 bytes that name `tag`, read whole at
+/// `to` and sent back: true if both came as sent.
+fn echoTag(from: *kernel_root.kernel.net.stack.Conn, to: *kernel_root.kernel.net.stack.Conn, tag: u64) bool {
+    const stack = kernel_root.kernel.net.stack;
+    var msg: [8]u8 = undefined;
+    std.mem.writeInt(u64, &msg, tag, .little);
+    stack.tcpWrite(from, &msg, 5000) catch return false;
+    var got: [8]u8 = undefined;
+    var have: usize = 0;
+    while (have < 8) {
+        const n = stack.tcpRead(to, got[have..], 5000) catch return false;
+        if (n == 0) return false;
+        have += n;
+    }
+    if (!std.mem.eql(u8, &got, &msg)) return false;
+    stack.tcpWrite(to, &got, 5000) catch return false;
+    have = 0;
+    while (have < 8) {
+        const n = stack.tcpRead(from, got[have..], 5000) catch return false;
+        if (n == 0) return false;
+        have += n;
+    }
+    return std.mem.eql(u8, &got, &msg);
+}
+
+fn hashChainCases(listener: *kernel_root.kernel.net.stack.Listener, port: u16, loopback: u32) u32 {
+    const stack = kernel_root.kernel.net.stack;
+    // Local ports whose clients' ends all fall in one bucket.
+    var ports: [CHAIN]u16 = undefined;
+    const server: kernel_root.kernel.net.packet.tcp.Endpoint = .{ .addr = loopback, .port = port };
+    ports[0] = 40_000;
+    const want = stack.tcpBucket(.{ .addr = loopback, .port = ports[0] }, server);
+    var found: usize = 1;
+    var p: u16 = 40_001;
+    while (found < CHAIN and p < 65_000) : (p += 1) {
+        if (stack.tcpBucket(.{ .addr = loopback, .port = p }, server) == want) {
+            ports[found] = p;
+            found += 1;
+        }
+    }
+    if (found < CHAIN) return 10;
+    var clients: [CHAIN]*kernel_root.kernel.net.stack.Conn = undefined;
+    var servers: [CHAIN]*kernel_root.kernel.net.stack.Conn = undefined;
+    var alive: [CHAIN]bool = @splat(false);
+    defer for (0..CHAIN) |i| if (alive[i]) {
+        stack.tcpClose(clients[i]);
+        stack.tcpClose(servers[i]);
+    };
+    for (0..CHAIN) |i| {
+        clients[i] = stack.tcpOpen(loopback, port, ports[i]) catch return 11;
+        stack.tcpAwaitOpen(clients[i], 5000) catch {
+            stack.tcpClose(clients[i]);
+            return 12;
+        };
+        servers[i] = stack.tcpAccept(listener, 5000) catch {
+            stack.tcpClose(clients[i]);
+            return 13;
+        };
+        alive[i] = true;
+        if (stack.tcpEnds(servers[i]).remote.port != ports[i]) return 14;
+    }
+    // The same ends again: taken.
+    if (stack.tcpOpen(loopback, port, ports[1])) |cn| {
+        stack.tcpClose(cn);
+        return 15;
+    } else |e| if (e != error.PortTaken) return 16;
+    // Each gets what its own peer sent; then the one in the middle of
+    // the chain goes, both its ends, and the others still find theirs.
+    for (0..CHAIN) |i| if (!echoTag(clients[i], servers[i], @as(u64, ports[i]) << 8)) return 20;
+    // (The server first: TIME-WAIT is its, and the client's end leaves
+    // the chain at once.)
+    const in_table = stack.tcpCount();
+    stack.tcpClose(servers[2]);
+    stack.tcpClose(clients[2]);
+    alive[2] = false;
+    if (stack.tcpCount() != in_table - 1) return 22;
+    for (0..CHAIN) |i| if (alive[i] and !echoTag(clients[i], servers[i], @as(u64, ports[i]) << 8 | 1)) return 21;
+    return 0;
+}
+
 fn timeWaitCases(listener: *kernel_root.kernel.net.stack.Listener, port: u16) u32 {
     const stack = kernel_root.kernel.net.stack;
     const loopback = kernel_root.kernel.net.packet.ip(127, 0, 0, 1);
