@@ -563,25 +563,29 @@ fn runLine(line: []const u8) void {
         last_status = 2;
         return;
     };
-    var start: usize = 0;
+    // (That was for what is wrong with the line as a whole, before any
+    // of it runs. Each pipeline's words are made when it is about to run:
+    // `$?` and the variables are then what the ones before it left.)
+    _ = toks;
     var skip = false;
-    var i: usize = 0;
-    while (i <= toks.len) : (i += 1) {
-        const sep: ?Op = if (i == toks.len) null else switch (toks[i]) {
-            .op => |op| if (op == .semicolon or op == .and_and or op == .or_or or op == .background) op else null,
-            .word => null,
-        };
-        if (i < toks.len and sep == null) continue;
-        const part = toks[start..i];
-        start = i + 1;
-        if (!skip and part.len > 0) {
-            var cmds: [MAX_CMDS]Command = undefined;
-            if (parsePipeline(part, &cmds)) |n| {
-                if (n > 0) last_status = runPipeline(cmds[0..n], sep == .background);
-            } else last_status = 2;
+    var pos: usize = 0;
+    while (words_mod.nextPart(line, &pos)) |part| {
+        if (!skip) {
+            const part_toks = tokenize(part.text) catch {
+                // (What a variable holds now made it too long.)
+                say("line too long", .{});
+                last_status = 2;
+                return;
+            };
+            if (part_toks.len > 0) {
+                var cmds: [MAX_CMDS]Command = undefined;
+                if (parsePipeline(part_toks, &cmds)) |n| {
+                    if (n > 0) last_status = runPipeline(cmds[0..n], part.sep == .background);
+                } else last_status = 2;
+            }
         }
         // `&&` goes on after success, `||` after failure; `;` always.
-        skip = if (sep) |s| switch (s) {
+        skip = if (part.sep) |s| switch (s) {
             .and_and => last_status != 0,
             .or_or => last_status == 0,
             else => false,

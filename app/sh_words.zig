@@ -140,6 +140,57 @@ pub const Splitter = struct {
 };
 
 /// The operator `rest` starts with, longest first.
+/// One pipeline of a line, as it was typed, and what follows it: `;`,
+/// `&&`, `||`, `&`, or nothing at the line's end.
+pub const Part = struct { text: []const u8, sep: ?Op };
+
+/// The line's next pipeline from `pos` on, which is moved past it and
+/// what separates it from the next; null when the line is used up.
+///
+/// The shell runs a line pipeline by pipeline and splits each into words
+/// only when it is about to run, so that `$?` and the variables are what
+/// the pipelines before it left (`false; echo $?` says 1). This finds
+/// where a pipeline ends by the same rules as `Splitter.split`, without
+/// expanding anything: quotes, backslashes and `${...}` hide a separator,
+/// `2>&1` is not one, and a comment ends the line. What is not closed
+/// runs to the end of the line, for `split` to refuse.
+pub fn nextPart(line: []const u8, pos: *usize) ?Part {
+    if (pos.* >= line.len) return null;
+    const start = pos.*;
+    var i = start;
+    while (true) {
+        while (i < line.len and (line[i] == ' ' or line[i] == '\t')) i += 1;
+        if (i == line.len or line[i] == '#') break;
+        if (operator(line[i..])) |o| {
+            if (o.op == .semicolon or o.op == .and_and or o.op == .or_or or o.op == .background) {
+                pos.* = i + o.len;
+                return .{ .text = line[start..i], .sep = o.op };
+            }
+            i += o.len;
+            continue;
+        }
+        // A word.
+        while (i < line.len) {
+            const c = line[i];
+            if (c == ' ' or c == '\t' or c == '|' or c == ';' or c == '<' or c == '>' or c == '&') break;
+            if (c == '\'') {
+                i = (std.mem.indexOfScalarPos(u8, line, i + 1, '\'') orelse line.len - 1) + 1;
+            } else if (c == '"') {
+                i += 1;
+                while (i < line.len and line[i] != '"') i += if (line[i] == '\\' and i + 1 < line.len) 2 else 1;
+                i = @min(i + 1, line.len);
+            } else if (c == '\\') {
+                i = @min(i + 2, line.len);
+            } else if (c == '$' and i + 1 < line.len and line[i + 1] == '{') {
+                i = (std.mem.indexOfScalarPos(u8, line, i + 2, '}') orelse line.len - 1) + 1;
+            } else i += 1;
+        }
+    }
+    // The last one (a comment after it is its own to pass over).
+    pos.* = line.len;
+    return .{ .text = line[start..], .sep = null };
+}
+
 fn operator(rest: []const u8) ?struct { op: Op, len: usize } {
     const ops = [_]struct { []const u8, Op }{
         .{ "2>&1", .err_to_out }, .{ "2>>", .err_append }, .{ "2>", .err_out }, .{ ">>", .append },

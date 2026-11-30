@@ -15,6 +15,8 @@ echo hi > f; echo there >> f; cat f
 cat < f | head -n 1
 ls /nonexistent
 echo status $?
+false; echo status-in-line $?
+export LATE=set-in-line; echo late $LATE
 nosuch
 mkdir -p a/b && ls a && rm -r a && ls
 false || echo or-branch
