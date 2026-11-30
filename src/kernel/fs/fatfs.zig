@@ -764,12 +764,20 @@ fn retain(node: *const vfs.Node) void {
 /// stays listed for the committer; any other is let go of.
 fn release(node: *const vfs.Node) void {
     const f = fileOf(node);
-    if (f.refs.fetchSub(1, .acq_rel) != 1) return;
-    const v = f.vol;
+    // Any hold but the last is let go of without the lock. The last one
+    // goes under it: whoever finds a file with no holders while it has
+    // the volume locked (the committer, a rename over it) frees it, and
+    // a count that reached nothing before the lock was taken would leave
+    // this call with a file that is gone.
+    var have = f.refs.load(.acquire);
+    while (have > 1) {
+        have = f.refs.cmpxchgWeak(have, have - 1, .acq_rel, .acquire) orelse return;
+    }
+    const v = f.vol; // (ours still: the hold is not let go of yet)
     v.common.lock.lock();
     defer v.common.lock.unlock();
+    if (f.refs.fetchSub(1, .acq_rel) != 1) return; // held again meanwhile, by a copy of the node
     _ = v.common.open.fetchSub(1, .release);
-    if (f.refs.load(.acquire) != 0) return; // looked up again meanwhile
     forget(v, f);
 }
 
