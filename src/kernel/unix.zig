@@ -34,6 +34,7 @@ const open_file = @import("open_file.zig");
 const readiness = @import("readiness.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
 const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
+const timer = @import("timer.zig");
 
 /// Bytes a stream socket's end holds before its peer's writes wait.
 pub const STREAM_BUFFER = 64 * 1024;
@@ -423,8 +424,10 @@ pub fn listen(u: *Unix) Error!void {
 
 /// `connect`. A stream socket: to the listener at `target`, made at once
 /// and queued for its `accept` (waiting for room in the queue unless
-/// `nonblock`). A datagram socket: `target` becomes where `send` goes.
-pub fn connect(u: *Unix, target: Target, nonblock: bool) Error!void {
+/// `nonblock`, and until `deadline` at the latest: ticks of the timer,
+/// `SO_SNDTIMEO`; then `error.Again`, as on Linux). A datagram socket:
+/// `target` becomes where `send` goes.
+pub fn connect(u: *Unix, target: Target, nonblock: bool, deadline: ?u64) Error!void {
     if (u.kind == .dgram) {
         var gone: Gone = .{};
         defer gone.finish();
@@ -461,10 +464,15 @@ pub fn connect(u: *Unix, target: Target, nonblock: bool) Error!void {
             if (s.* == null) break s;
         } else {
             if (nonblock) return error.Again;
+            const now = timer.now();
+            if (deadline) |d| if (now >= d) return error.Again;
             // Until an `accept` makes room. The listener may be gone by
             // then: looked up again.
             listener.refs += 1;
-            const woken = listener.writers.waitKillable(&lock);
+            const woken = if (deadline) |d|
+                listener.writers.waitTimeoutKillable(&lock, d - now) != .interrupted
+            else
+                listener.writers.waitKillable(&lock);
             if (release(listener)) {
                 // (Closed meanwhile, and we were its last holder.)
                 listener.source.retire(free);
@@ -700,15 +708,16 @@ pub fn sendToWith(u: *Unix, target: ?Target, data: []const u8, nonblock: bool, p
 
 /// The next datagram that came for `u`: as much of it as `buf` holds
 /// (the rest is lost), and who sent it. With `peek` it stays.
-pub fn recvFrom(u: *Unix, buf: []u8, from: ?*Name, nonblock: bool, peek: bool) Error!usize {
+pub fn recvFrom(u: *Unix, buf: []u8, from: ?*Name, nonblock: bool, peek: bool, full: ?*usize) Error!usize {
     var parcel: ?*Parcel = null;
     defer dropParcels(parcel); // not received: let go of
-    return recvFromWith(u, buf, from, nonblock, peek, &parcel);
+    return recvFromWith(u, buf, from, nonblock, peek, &parcel, full);
 }
 
 /// `recvFrom`, and the files that were passed along with the datagram
-/// (`parcel`: the caller's from here on). None when only looking.
-pub fn recvFromWith(u: *Unix, buf: []u8, from: ?*Name, nonblock: bool, peek: bool, parcel: *?*Parcel) Error!usize {
+/// (`parcel`: the caller's from here on; none when only looking), and how
+/// long the datagram was (`full`, for `MSG_TRUNC`).
+pub fn recvFromWith(u: *Unix, buf: []u8, from: ?*Name, nonblock: bool, peek: bool, parcel: *?*Parcel, full: ?*usize) Error!usize {
     const held = lock.acquire();
     defer lock.release(held);
     parcel.* = null;
@@ -733,6 +742,7 @@ pub fn recvFromWith(u: *Unix, buf: []u8, from: ?*Name, nonblock: bool, peek: boo
                 u.get(u.head + RECORD, f.bytes[0..name_len]);
             }
             const n = @min(size, buf.len);
+            if (full) |f| f.* = size;
             u.get(u.head + RECORD + name_len, buf[0..n]);
             if (!peek) {
                 const whole = RECORD + name_len + size;

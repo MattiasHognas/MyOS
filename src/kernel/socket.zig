@@ -106,6 +106,20 @@ pub const Socket = struct {
     send_timeout_ms: u32 = 0,
     reuse_addr: bool = false,
     reuse_port: bool = false,
+    /// `SO_LINGER`: on, and the time in seconds as it was set (read back
+    /// as it was; a negative one is taken as Linux takes it, unsigned:
+    /// as good as for ever). For every kind of socket; it does something
+    /// for TCP only: with no time, the last close resets the connection;
+    /// with a time, it waits for what was sent to be acknowledged
+    /// (`lingerBeforeClose`).
+    linger_on: bool = false,
+    linger_s: i32 = 0,
+    /// `IP_PKTINFO`: each datagram received says where it came to (a
+    /// control message of `recvmsg`).
+    pktinfo: bool = false,
+    /// The last close waited (`lingerBeforeClose`): the connection is let
+    /// go of as one already closed.
+    lingered: bool = false,
 };
 
 /// A stream socket (TCP).
@@ -192,13 +206,15 @@ fn udpErrno(e: stack.UdpError) E {
         error.NoDevice, error.NoRoute => .NETUNREACH,
         error.TooLong => .MSGSIZE,
         error.Refused => .CONNREFUSED,
+        error.BadSource => .INVAL,
     };
 }
 
 /// The last descriptor on it is closed: its connection is closed in
 /// order (the stack sees it through), its listener ends.
 pub fn destroy(s: *Socket) void {
-    if (s.conn) |cn| stack.tcpClose(cn); // also: no more calls to `changed`
+    // (Also: no more calls to `changed`.)
+    if (s.conn) |cn| stack.tcpRelease(cn, if (s.lingered) .lingered else if (s.linger_on and s.linger_s == 0) .reset else .orderly);
     if (s.listener) |l| stack.tcpUnlisten(l);
     if (s.udp) |u| stack.udpClose(u);
     s.udp = null;
@@ -207,6 +223,22 @@ pub fn destroy(s: *Socket) void {
     s.conn = null;
     s.listener = null;
     s.source.retire(free);
+}
+
+/// `close` of the last descriptor of `s`, from the program (not its end:
+/// as on Linux, a process that ends never lingers), before it is let go
+/// of: with `SO_LINGER` on and a time, a TCP connection's side is closed
+/// now and the call waits for the peer to acknowledge it, for that time
+/// at the most (`stack.tcpLinger`). Also on a descriptor that does not
+/// wait: Linux's `inet_release` does not look at `O_NONBLOCK`.
+pub fn lingerBeforeClose(s: *Socket) void {
+    if (!s.linger_on or s.linger_s == 0) return;
+    if (s.unix != null or s.udp != null) return;
+    settle(s);
+    if (s.state.load(.acquire) != .connected) return;
+    const cn = s.conn orelse return;
+    const seconds: u64 = @as(u32, @bitCast(s.linger_s));
+    s.lingered = stack.tcpLinger(cn, seconds * 1000);
 }
 
 fn free(source: *readiness.Source) void {
@@ -376,6 +408,8 @@ pub fn accept(s: *Socket, nonblock: bool) Accepted {
     giveKeepalive(new, cn);
     new.recv_timeout_ms = s.recv_timeout_ms; // as Linux: a connection has its listener's
     new.send_timeout_ms = s.send_timeout_ms;
+    new.linger_on = s.linger_on; // (Linux's clone of the listener has it too)
+    new.linger_s = s.linger_s;
     if (new.nodelay) stack.tcpNodelay(cn, true);
     const ends = stack.tcpEnds(cn);
     new.addr = ends.local.addr;
@@ -408,8 +442,10 @@ fn settle(s: *Socket) void {
 
 /// `connect`: open a connection to `addr`:`port`. On a descriptor that
 /// does not wait it is started (`EINPROGRESS`), and `poll` says when it
-/// is done.
-pub fn connect(s: *Socket, addr: Ip, port: u16, nonblock: bool) ?E {
+/// is done. One that waits waits `timeout_ms` at the most (0: for ever;
+/// `SO_SNDTIMEO`); then, as on Linux, the connection goes on being made
+/// and the answer is `EINPROGRESS`, as if it had not waited.
+pub fn connect(s: *Socket, addr: Ip, port: u16, nonblock: bool, timeout_ms: u32) ?E {
     // A datagram socket: nothing is sent; it has a peer from now on.
     if (s.udp) |u| {
         stack.udpConnect(u, if (addr == 0 and port != 0) packet.ip(127, 0, 0, 1) else addr, port) catch |e| return udpErrno(e);
@@ -444,10 +480,13 @@ pub fn connect(s: *Socket, addr: Ip, port: u16, nonblock: bool) ?E {
         settle(s); // to ourselves it may be done already
         return if (s.state.load(.acquire) == .connected) null else .INPROGRESS;
     }
-    stack.tcpAwaitOpen(cn, stack.FOREVER) catch |e| {
+    stack.tcpAwaitOpen(cn, if (timeout_ms == 0) stack.FOREVER else timeout_ms) catch |e| {
         // A signal: the connection goes on being made (`EINTR`, then
-        // `EALREADY`, as on Linux). Anything else: it is not to be.
+        // `EALREADY`, as on Linux); so does one whose time is up (not
+        // the connection's own timeout: it is still opening). Anything
+        // else: it is not to be.
         if (e == error.Interrupted) return .INTR;
+        if (e == error.TimedOut and timeout_ms != 0 and stack.tcpStatus(cn).opening) return .INPROGRESS;
         settle(s);
         _ = s.pending_error.swap(0, .acq_rel); // told here, not by `SO_ERROR` too
         return errno(e);
@@ -466,7 +505,7 @@ pub fn send(s: *Socket, data: []const u8, nonblock: bool) Bytes {
         const n = (if (u.kind == .stream) kunix.send(u, data, nonblock) else kunix.sendTo(u, null, data, nonblock)) catch |e| return .{ .err = unixErrno(e) };
         return .{ .n = n };
     }
-    if (s.udp != null) return sendTo(s, data, null);
+    if (s.udp != null) return sendTo(s, data, null, 0);
     settle(s);
     if (s.state.load(.acquire) != .connected) return .{ .err = if (s.state.load(.acquire) == .connecting) .AGAIN else .NOTCONN };
     const cn = s.conn.?;
@@ -495,10 +534,10 @@ pub fn send(s: *Socket, data: []const u8, nonblock: bool) Bytes {
 /// `nonblock`. With `peek` it is left there for the next read. 0: the peer has closed and everything was read.
 pub fn recv(s: *Socket, buf: []u8, nonblock: bool, peek: bool) Bytes {
     if (s.unix) |u| {
-        const n = (if (u.kind == .stream) kunix.recv(u, buf, nonblock, peek) else kunix.recvFrom(u, buf, null, nonblock, peek)) catch |e| return .{ .err = unixErrno(e) };
+        const n = (if (u.kind == .stream) kunix.recv(u, buf, nonblock, peek) else kunix.recvFrom(u, buf, null, nonblock, peek, null)) catch |e| return .{ .err = unixErrno(e) };
         return .{ .n = n };
     }
-    if (s.udp != null) return recvFrom(s, buf, nonblock, peek, null);
+    if (s.udp != null) return recvFrom(s, buf, nonblock, peek, null, null);
     settle(s);
     switch (s.state.load(.acquire)) {
         .connected => {},
@@ -532,8 +571,10 @@ fn tellFailure(s: *Socket, e: stack.TcpError) ?E {
 }
 
 /// `sendto` on a datagram socket: `data` as one datagram to `to`, or to
-/// the socket's peer. Never waits: there is nothing to wait for.
-pub fn sendTo(s: *Socket, data: []const u8, to: ?Name) Bytes {
+/// the socket's peer, from the address `src` (0: the one the route gives;
+/// else one of ours, `IP_PKTINFO`). Never waits: there is nothing to wait
+/// for.
+pub fn sendTo(s: *Socket, data: []const u8, to: ?Name, src: Ip) Bytes {
     const u = s.udp orelse return .{ .err = .OPNOTSUPP };
     if (s.shut_write) return .{ .err = .PIPE }; // as on Linux
     const names = stack.udpNames(u);
@@ -549,17 +590,23 @@ pub fn sendTo(s: *Socket, data: []const u8, to: ?Name) Bytes {
     }
     const dst: Name = to orelse if (names.peer_port != 0) Name{ .addr = names.peer_addr, .port = names.peer_port } else return .{ .err = .DESTADDRREQ };
     if (dst.port == 0) return .{ .err = .INVAL };
-    stack.udpSendFrom(u, if (dst.addr == 0) packet.ip(127, 0, 0, 1) else dst.addr, dst.port, data) catch |e| return .{ .err = udpErrno(e) };
+    stack.udpSendVia(u, src, if (dst.addr == 0) packet.ip(127, 0, 0, 1) else dst.addr, dst.port, data) catch |e| return .{ .err = udpErrno(e) };
     return .{ .n = data.len };
 }
 
+/// What else a datagram taken says (`recvFrom`): how long it was
+/// (`MSG_TRUNC`), and the address it was sent to (`IP_PKTINFO`).
+pub const Arrival = struct { full_len: usize = 0, dst: Ip = 0 };
+
 /// `recvfrom` on a datagram socket: the next datagram, as much of it as
-/// `buf` holds, and who sent it (`from`, if asked for).
-pub fn recvFrom(s: *Socket, buf: []u8, nonblock: bool, peek: bool, from: ?*Name) Bytes {
+/// `buf` holds, who sent it (`from`) and the rest of what is known of it
+/// (`arrival`), if asked for.
+pub fn recvFrom(s: *Socket, buf: []u8, nonblock: bool, peek: bool, from: ?*Name, arrival: ?*Arrival) Bytes {
     const u = s.udp orelse return .{ .err = .OPNOTSUPP };
     while (true) {
         if (stack.udpRecv(u, buf, peek) catch |e| return .{ .err = udpErrno(e) }) |d| {
             if (from) |f| f.* = .{ .addr = d.addr, .port = d.port };
+            if (arrival) |a| a.* = .{ .full_len = d.full_len, .dst = d.dst };
             return .{ .n = d.len };
         }
         if (s.shut_read) return .{ .n = 0 };
