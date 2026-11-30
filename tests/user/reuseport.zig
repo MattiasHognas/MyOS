@@ -8,6 +8,8 @@
 //!   once;
 //! - a listener that closes with connections waiting hands them to the
 //!   others: none is lost, and new ones go to those left;
+//! - two processes that `connect` one socket at the same moment make one
+//!   connection, not two;
 //! - a connection one process closes while another is blocked in `recv`
 //!   on it and a third in `poll` (all three share it, by `fork`) goes on
 //!   for the two: closing a descriptor is not the end of the socket.
@@ -191,7 +193,52 @@ pub fn main() noreturn {
     closeAll(group[1..]);
 
     sharedSocket();
+    simultaneousConnects();
     lib.exit(0);
+}
+
+/// Two processes `connect` one socket (theirs by `fork`) at the same
+/// moment, many times: one makes the connection, the other is told it is
+/// being made or made (`EALREADY`, `EISCONN`), and there is one
+/// connection, never two.
+fn simultaneousConnects() void {
+    const l = listener(0, false);
+    expect(!lib.isError(l), 50);
+    const port = portOf(l, Sys.getsockname) orelse 0;
+    for (0..20) |_| {
+        const s = socket(0);
+        expect(!lib.isError(s), 51);
+        var go: [2]i32 = undefined;
+        expect(lib.syscall(Sys.pipe2, @intFromPtr(&go), 0, 0) == 0, 52);
+        var children: [2]u64 = undefined;
+        for (&children) |*child| {
+            child.* = lib.syscall(Sys.fork, 0, 0, 0);
+            if (child.* == 0) {
+                var b: [1]u8 = undefined;
+                _ = lib.read(@intCast(go[0]), &b);
+                const rc = connect(s, LOOPBACK, port);
+                lib.exit(if (rc == 0) 0 else if (rc == lib.err(.ALREADY)) 1 else if (rc == lib.err(.ISCONN)) 2 else 3);
+            }
+        }
+        expect(lib.syscall(Sys.write, @intCast(go[1]), @intFromPtr("ab"), 2) == 2, 53);
+        var made: usize = 0;
+        for (children) |child| {
+            const status = wait(child);
+            expect(status == 0 or status == 1 << 8 or status == 2 << 8, 54);
+            made += @intFromBool(status == 0);
+        }
+        expect(made == 1, 55);
+        // One connection came, and no second.
+        expect(poll(l, POLL.IN, 5000) & POLL.IN != 0, 56);
+        const c = lib.syscall6(Sys.accept4, l, 0, 0, abi.SOCK.NONBLOCK, 0, 0);
+        expect(!lib.isError(c), 57);
+        expect(poll(l, POLL.IN, 50) & POLL.IN == 0, 58);
+        _ = lib.close(c);
+        _ = lib.close(s);
+        _ = lib.close(@intCast(go[0]));
+        _ = lib.close(@intCast(go[1]));
+    }
+    _ = lib.close(l);
 }
 
 /// A connection shared by three processes: one blocks in `recv`, one in

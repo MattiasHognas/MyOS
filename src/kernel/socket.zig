@@ -21,10 +21,11 @@
 //! about the connection or the listener may have changed.
 //!
 //! Several threads may use one socket. What it is (its state, its
-//! connection) changes only forward and is set before the state says so;
-//! two threads that connect or listen on the same fresh socket at the
-//! same moment are not kept apart yet (the second may find it changed
-//! under it and fail).
+//! connection) changes only forward and is set before the state says so.
+//! A thread that makes a fresh socket connect or listen claims it first
+//! (`claimed`, by an atomic exchange): another one that tries the same at
+//! that moment is told `EALREADY` (`connect`) or `EINVAL` (`listen`), and
+//! never makes a second connection or listener for it.
 
 const std = @import("std");
 const abi = @import("abi");
@@ -40,6 +41,10 @@ const Ip = packet.Ip;
 pub const State = enum(u8) {
     /// Made, perhaps bound; neither listening nor connected.
     fresh,
+    /// A thread is making it connect or listen, and nobody else may: for
+    /// the moment it takes, then `connecting` or `listening`, or `fresh`
+    /// again if that failed.
+    claimed,
     listening,
     /// A connection is being made (`connect` without waiting, or one a
     /// signal interrupted).
@@ -56,7 +61,7 @@ pub const Socket = struct {
     /// the end, an error); counted from what the stack says (`edges`).
     in_version: std.atomic.Value(u64) = .init(0),
     out_version: std.atomic.Value(u64) = .init(0),
-    /// What the stack said last, under its lock (`tcpChanged`).
+    /// What the stack said last, under the connection's lock (`tcpChanged`).
     edges: stack.TcpEdges = .{},
     /// For a listener: `stack.Listener.arrived` when it was told last.
     accepts: u64 = 0,
@@ -218,13 +223,13 @@ fn changed(s: *Socket) void {
 }
 
 /// The stack says something about the socket's connection may have
-/// changed (with its lock held; it says so for every segment and every
-/// call). Who polls it is told; which edges it was, if any, is found
-/// from what the stack says now against what it said last (Linux wakes
-/// for data that came, for room after a send ran out of it, and for the
-/// connection's state): new data or the state for reading, more room or
-/// the state for writing. An acknowledgment that changes nothing is no
-/// edge, nor is our own read.
+/// changed (with the connection's lock held; it says so for every
+/// segment and every call). Who polls it is told; which edges it was,
+/// if any, is found from what the stack says now against what it said
+/// last (Linux wakes for data that came, for room after a send ran out
+/// of it, and for the connection's state): new data or the state for
+/// reading, more room or the state for writing. An acknowledgment that
+/// changes nothing is no edge, nor is our own read.
 fn tcpChanged(ctx: usize) void {
     const s: *Socket = @ptrFromInt(ctx);
     if (@atomicLoad(?*stack.Conn, &s.conn, .acquire)) |cn| {
@@ -313,7 +318,7 @@ pub fn listen(s: *Socket, backlog: u64) ?E {
             stack.tcpBacklog(s.listener.?, wanted);
             return null;
         },
-        .fresh => {},
+        .fresh => if (s.state.cmpxchgStrong(.fresh, .claimed, .acq_rel, .acquire) != null) return .INVAL,
         else => return .INVAL,
     }
     // Not bound, or to port 0: a port is chosen, as Linux does.
@@ -325,6 +330,7 @@ pub fn listen(s: *Socket, backlog: u64) ?E {
             break l;
         } else |e| {
             if (e == error.PortTaken and s.port == 0 and tries < 8) continue;
+            s.state.store(.fresh, .release);
             return errno(e);
         }
     };
@@ -405,13 +411,20 @@ pub fn connect(s: *Socket, addr: Ip, port: u16, nonblock: bool) ?E {
     switch (s.state.load(.acquire)) {
         .fresh => {},
         .listening => return .INVAL,
-        .connecting => return .ALREADY,
+        .claimed, .connecting => return .ALREADY,
         .connected => return .ISCONN,
     }
     if (port == 0) return .ADDRNOTAVAIL;
+    // Ours to make connect, or another thread's that is doing it now.
+    if (s.state.cmpxchgStrong(.fresh, .claimed, .acq_rel, .acquire)) |now| {
+        return if (now == .listening) .INVAL else if (now == .connected) .ISCONN else .ALREADY;
+    }
     // "Any address" as a destination is this machine, as on Linux.
     const dst = if (addr == 0) packet.ip(127, 0, 0, 1) else addr;
-    const cn = stack.tcpOpen(dst, port, s.port) catch |e| return errno(e);
+    const cn = stack.tcpOpen(dst, port, s.port) catch |e| {
+        s.state.store(.fresh, .release);
+        return errno(e);
+    };
     s.conn = cn;
     if (s.nodelay) stack.tcpNodelay(cn, true);
     giveKeepalive(s, cn);
@@ -722,7 +735,7 @@ pub fn ready(s: *Socket) Ready {
             const failed = s.connect_failed.load(.acquire);
             return .{ .in = failed, .out = true, .rdhup = failed, .hup = true, .err = s.pending_error.load(.acquire) != 0 };
         },
-        .connecting => return .{},
+        .claimed, .connecting => return .{},
         .connected => {
             const st = stack.tcpStatus(s.conn.?);
             const ended = st.closed or st.failed != null;
