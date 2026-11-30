@@ -2789,6 +2789,15 @@ noinline fn reportStackPeaks() usize {
     const peak = helpers.stackPeak();
     var peak_line: [96]u8 = undefined;
     serial.puts(std.fmt.bufPrint(&peak_line, "MYOS_STACK_PEAK bytes={d} of={d} limit={d}\n", .{ peak, helpers.STACK_SIZE, helpers.STACK_WARN_BYTES }) catch unreachable);
+    // Why: the chain of calls where a stack was found deepest at an
+    // allocation or a wait (a little above the peak itself, which is
+    // somewhere below such a place).
+    {
+        const d = root.kernel.kstack.deepest;
+        var line: [96]u8 = undefined;
+        serial.puts(std.fmt.bufPrint(&line, "deepest at an allocation or a wait: {d} bytes, at:\n", .{d.depth}) catch unreachable);
+        for (d.frames[0..d.n], 0..) |ret, i| root.kernel.debug.backtrace.printFrame(i, ret, true);
+    }
     if (peak > helpers.STACK_WARN_BYTES) {
         too_deep += 1;
         // Most often an interrupt on top of the deepest path: where one

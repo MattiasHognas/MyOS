@@ -208,6 +208,7 @@ pub fn init(mm: *const limine.MemmapResponse, hhdm_offset: u64) void {
 /// memory is exhausted. The page is not zeroed. Safe to call from
 /// preemptible code and from interrupt handlers.
 pub fn alloc() ?u64 {
+    @import("kstack.zig").noteDepth();
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
     if (comptime build_options.is_test) {

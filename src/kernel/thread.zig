@@ -500,6 +500,7 @@ pub const Thread = struct {
 /// While no thread is ready the CPU sleeps here, with interrupts on, until
 /// an interrupt wakes this thread or makes another one ready.
 pub fn block() void {
+    kstack.noteDepth();
     assert.check(.thread, cpu.readFlags() & (1 << 9) == 0, "thread {d} blocks with interrupts on", .{current().id});
     spinlock.assertHeld(0, "blocking");
     lock.take();

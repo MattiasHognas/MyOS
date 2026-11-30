@@ -118,6 +118,32 @@ pub fn alloc() ?[]u8 {
     return allocSized(STACK_PAGES);
 }
 
+/// The deepest a kernel stack was found at one of the places every deep
+/// path comes through (an allocation of a page or of heap memory, a
+/// thread about to wait), and the call chain there: what `used` cannot
+/// say, which is why a stack got as deep as it did. Only in kernels that
+/// measure stack use; two CPUs at once may mix their records (a
+/// debugging aid).
+pub const Deepest = struct { depth: usize = 0, frames: [40]u64 = @splat(0), n: usize = 0 };
+pub var deepest: Deepest = .{};
+
+/// Note how deep the stack is here (`deepest`). Called from the places
+/// named there; nothing in a kernel that does not measure.
+pub inline fn noteDepth() void {
+    if (comptime track_usage) noteDepthHere();
+}
+
+noinline fn noteDepthHere() void {
+    const at = @frameAddress();
+    if (at < REGION_START) return; // not on a kernel stack of this region (early boot)
+    const slot = (STACK_PAGES + 1) * pmm.PAGE_SIZE;
+    const top = REGION_START + ((at - REGION_START) / slot + 1) * slot;
+    const depth = top - at;
+    if (depth > STACK_SIZE or depth <= @atomicLoad(usize, &deepest.depth, .monotonic)) return;
+    @atomicStore(usize, &deepest.depth, depth, .monotonic);
+    deepest.n = @import("debug/backtrace.zig").capture(at, &deepest.frames);
+}
+
 /// Allocate a smaller stack of `pages` pages (at most `STACK_PAGES`), for a
 /// stack whose use is known and small: an emergency stack. It takes a slot
 /// like any other and has the top `pages` pages of it; everything below
