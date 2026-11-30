@@ -5,7 +5,7 @@ change or add a subsystem.
 
 | Layer | Command | Where | What it is for |
 | --- | --- | --- | --- |
-| Host unit tests | `zig build test-host` | `tests/host/` | Hardware-independent kernel code (VFS, ELF image validation with a fixed-seed mutation fuzzer, ELF symbol lookup, log formatting, user address-range checks, the ABI's numbers and struct layouts against Linux's, the `sysretq`/`iretq` decision, extended-state feature selection, the physical allocator's page bookkeeping against a model and at every position in a 64-bit word, the timer queue against a model, the regions of an address space against a page-by-page model, the initial stack of a program read back as a C library reads it, how the shell splits a line, the console's escape sequences, the spinlock under real multi-threaded contention, the lock order and the record of locks held, the random generator's core, the Meltdown rule, the myfs filesystem against a model and in every crash state of its commits ([how](filesystem.md#how-it-is-tested)); two coverage-guided fuzz tests, see [fuzzing](#fuzzing)), compiled natively with fakes. Fast; covered by `zig build coverage`. |
+| Host unit tests | `zig build test-host` | `tests/host/` | Hardware-independent kernel code (VFS, ELF image validation with a fixed-seed mutation fuzzer, ELF symbol lookup, log formatting, user address-range checks, the ABI's numbers and struct layouts against Linux's, the `sysretq`/`iretq` decision, extended-state feature selection, the physical allocator's page bookkeeping against a model and at every position in a 64-bit word, the timer queue against a model, the regions of an address space against a page-by-page model, the initial stack of a program read back as a C library reads it, how the shell splits a line, the console's escape sequences, the spinlock under real multi-threaded contention, the lock order and the record of locks held, the random generator's core, the Meltdown rule, the network's packets and TCP (exchanges step by step, a lossy wire, damaged and recorded segments, and [scripts in packetdrill's language](#tcp-scripts)), the myfs filesystem against a model and in every crash state of its commits ([how](filesystem.md#how-it-is-tested)); two coverage-guided fuzz tests, see [fuzzing](#fuzzing)), compiled natively with fakes. Fast; covered by `zig build coverage`. |
 | In-kernel tests | `zig build test-qemu` (scenarios `tests`, `tests_fxsave`) | `tests/kernel/main.zig`, `tests/user/` | Code that needs the real kernel: PMM, VMM (mapping conflicts, unmapping, TLB flushes for user and global kernel mappings, which kernel mappings are global, what in the kernel is writable), memory exhaustion and failed allocations, heap, kernel stacks, process limits, spinlocks, wait queues, mutexes, timers and sleeping, several CPUs at once (programs; allocators, locks and wait queues; TLB shootdown), the CPUs (all of them up; per-CPU state, GDT, TSS, emergency and kernel stacks of their own; control registers and `syscall` MSRs the same on each; timer interrupts on each), the speculation barrier after the conditional `swapgs`, the locking model (the locks a CPU holds through waits, switches and interrupts; a thread woken while its CPU idles on its stack; timers that wake a thread), the random-number generator, poisoning and zeroing of memory, speculation guards (also that the user-copy routines cannot be made to touch kernel memory), address randomization, the process lifecycle (late waits, orphans, a stress run), ELF loading, scheduler and processes (round robin, no idling while a thread is ready, the address space a kernel thread runs on), syscalls from ring 3 (errors, register preservation, return states, a fuzzer), memory on demand (`mmap`, `munmap`, `mprotect`, `madvise`, `brk`, a 4 GiB reservation, stack growth, the kills for bad accesses and at the memory limit), what a Linux program relies on at startup (initial stack, FS and GS base, `writev`, `ioctl`), threads and futexes (`clone`, each thread's FS base, join, wake counts, timeouts, requeue, the ways a threaded process ends), a C program, a pthreads program and a Rust program built for Linux against musl, the C and the Rust program again as position-independent executables, a Go program and a .NET Native AOT program (`tests/fixtures/`, checked by their output), a program started through its ELF interpreter, a C program and an ahead-of-time compiled .NET program linked dynamically against glibc, and a self-contained .NET program with the JIT runtime (with the native libraries of `scripts/fetch-dotnet-runtime.sh`) (with the loader and library of `scripts/fetch-sysroot.sh`; skipped, and said so, in an image without them), files mapped into memory, the writable filesystem at `/tmp` (`/test/tmp`; the filesystem itself on the host), the terminal (`/test/terminal`, typed to from the kernel test; the line discipline itself on the host), signals (`/test/signals`; the frame layout on the host), `eventfd` and `epoll` (`/test/epoll`), stopping and continuing processes and the terminal's background rules (`/test/jobs`), every system call's documented errors (`/test/errors`), real-time signals, `rt_sigtimedwait` and `signalfd` (`/test/sigqueue`), `flock` (`/test/flock`), 2 MiB pages (`/test/hugepages`), one address space changed from several threads at once (`/test/vmrace`: faults racing `munmap`, `mmap`, `mprotect` and `fork` of the same and of neighbouring ranges, unmaps flushed after the lock), directories with their listings, relative paths and the working directory, `/proc/self` and devices (`/test/files`), descriptors and pipes (`/test/pipes`: the standard streams, `dup`, readers and writers that wait, closed ends, a process that ends with a thread asleep in a pipe), kernel entry and exit (GS base, stacks, address spaces, preemption), x87/SSE/AVX state, user-memory copies, tarfs, NVMe reads, symbolization, fw_cfg. |
 | QEMU scenarios | `zig build test-qemu` | `scripts/test-qemu.sh` | Whole-system behaviour checked from the serial log, including runs that are meant to crash. |
 
@@ -288,14 +288,107 @@ time something large is allocated.
    `vfs`, `symbols` and `log_format`).
 3. Add `tests/host/<name>_test.zig` and reference it from `tests/host/main.zig`.
 
+## TCP scripts
+
+`tests/tcp-scripts/*.pkt` are exchanges written in
+[packetdrill](https://github.com/google/packetdrill)'s language, played
+against the TCP core (`src/kernel/net/tcp.zig`) by
+`tests/host/tcp_script.zig` in `zig build test-host`: segments that come
+(`<`), segments the core must send (`>`, on time within
+`--tolerance_usecs`, 4 ms by default), the socket calls of a program,
+and assertions on the connection's state. A script fails at the first
+line the core does not do as written, and says which line, what was
+sent instead, and when:
+
+```
+sack-recovery.pkt:29: the sequence number differs:
+  sent:   > . 1:1001(1000) ack 1 win 32767
+  line:   +0    > . 10001:11001(1000) ack 1
+  time:   0.200000 s
+```
+
+The runner is the stack around the core, as small as it can be: one
+peer (192.0.2.1) and one machine (192.168.0.1), descriptors for sockets,
+a listener's queue, a reset for a segment nobody takes, the connections'
+timers run on a simulated clock (so a script of minutes takes
+milliseconds). Each script says at its top what it shows; they are
+MyOS's own (packetdrill's and Linux's are GPLv2 and not copied here),
+covering what Linux's corpus covers for what the core has: the
+handshake from either side and at once from both, a refused connection,
+the SYN and data timers and their backoff, a closed window probed,
+keepalive, TIME-WAIT, resets and SYNs as RFC 5961 says, delayed
+acknowledgments and Nagle, SACK and D-SACK as a receiver tells them,
+SACK's recovery, RACK's reordering window, tail loss probes and
+Proportional Rate Reduction.
+
+What the runner takes of packetdrill's language:
+
+- Times: `0.1` (from the start), `+0.1` (after the line before), `*`
+  (any time, for a segment sent), `0.1~0.3` (a segment sent in that
+  span), `0.1...0.3` (a call that returns at the second time).
+- Segments: flags (`S F R P . U E W`), `start:end(length)`, `ack`, `win`,
+  and the options `mss`, `wscale`, `sackOK`, `TS val ecr`, `sack l:r`,
+  `nop`, `eol`, `...`. Numbers are relative to each side's first; a
+  timestamp echoed in what comes is mapped to the core's clock by the
+  first timestamp it sent.
+- Calls: `socket`, `setsockopt` and `getsockopt` (`SO_REUSEADDR`,
+  `SO_REUSEPORT`, `SO_KEEPALIVE`, `SO_LINGER`, `SO_RCVBUF`, `SO_SNDBUF`,
+  `SO_ERROR`, `TCP_NODELAY`, `TCP_QUICKACK`, `TCP_KEEPIDLE`,
+  `TCP_KEEPINTVL`, `TCP_KEEPCNT`), `fcntl` (`O_NONBLOCK`), `bind`,
+  `listen`, `accept`, `connect`, `write`, `send`, `read`, `recv`,
+  `shutdown` (`SHUT_WR`), `close`, with results such as `= -1 EAGAIN
+  (...)`.
+- `%{ assert tcpi_snd_cwnd == 10 }%`: assertions only, `name op number`,
+  of Linux's `tcp_info` names where the core has the same (in their
+  units: `tcpi_snd_cwnd`, `tcpi_snd_ssthresh`, `tcpi_snd_mss`,
+  `tcpi_rto`, `tcpi_retransmits`, `tcpi_state`, `tcpi_ca_state`) and the
+  core's own (`myos_pipe`, `myos_cwnd`, `myos_reo_wnd`,
+  `myos_reordering_seen`, `myos_tlp_out` and others: `fieldValue`).
+- Options: `--tolerance_usecs`, and MyOS's `--myos_local_isn`,
+  `--myos_remote_isn` (to make the numbers wrap), `--myos_rcvbuf`,
+  `--myos_sndbuf`.
+
+What differs from packetdrill, and why:
+
+- There is no kernel, tun device, Python or shell. A line in backquotes
+  is refused (one that runs `defaults.sh` is passed over: Linux's
+  defaults are taken to be MyOS's), and so is Python other than an
+  assertion.
+- A blocking call does not block. One that would must say when it
+  returns (`start...end`) and is made then; a blocking `connect` that
+  returns 0 is checked when the connection opens or fails.
+- Options are compared by what they say, not their bytes (MyOS writes
+  them in its own order and padding), and what comes is written by the
+  core's own writer, so a script cannot send malformed options
+  (`tests/host/tcp_wire_test.zig` does that). A segment sent with no
+  option list in the script is not checked for options (packetdrill
+  checks that it has none).
+- Linux's numbers are not MyOS's: windows (a 64 KiB buffer told in
+  whole segments), the window scale (the buffer's), the timestamps'
+  clock (milliseconds from 0). Timers are the RFCs' as MyOS has them,
+  mostly Linux's defaults, so Linux's scripts mostly keep their times.
+  Where the core does otherwise the scripts say so: a closed window is
+  probed with a byte of data (Linux sends an empty segment one number
+  back), keepalive gives up without a reset, a segment sent again does
+  not keep the PSH of the first copy.
+
+To add a script, write `tests/tcp-scripts/<name>.pkt` with a comment at
+its top saying what it shows, and add it to `tests/tcp-scripts/
+scripts.zig`. To see one alone: `zig build test-host -Dtest-filter="every
+TCP script"` runs them all and prints each that fails. When the core is
+changed on purpose a script shows what changed; check the new segments
+against the RFC before taking them into the script.
+
 ## Fuzzing
 
 Two kinds of fuzz tests run on the host:
 
 - **Fixed-seed** tests are ordinary tests that feed thousands of generated
   inputs to the code (the ELF validator, the page bitmap and the timer
-  queue against models). The same inputs every run, so they run in
-  `zig build test-host` and CI.
+  queue against models; random segments at an open TCP connection, and
+  recorded segments damaged at random at connections in every state and
+  through the frame parsers; DHCP and IP fragments mutated). The same
+  inputs every run, so they run in `zig build test-host` and CI.
 - **Coverage-guided** tests call `std.testing.fuzz`. In an ordinary run
   each executes once. Under the fuzzer they run for as long as they are
   left to, and the fuzzer keeps the inputs that reach new code:
