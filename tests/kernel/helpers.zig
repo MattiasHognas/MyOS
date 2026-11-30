@@ -2617,6 +2617,115 @@ pub fn networkTcpSettled() bool {
     return false;
 }
 
+/// Hand the stack an ARP message as if the card had received it: `op`
+/// from `sender_ip` at `sender_mac`, about `target_ip`, in a frame to
+/// `eth_dst`.
+fn injectArp(dev: *const netdev.Device, op: u16, sender_ip: u32, sender_mac: [6]u8, target_ip: u32, eth_dst: [6]u8) void {
+    const packet = kernel_root.kernel.net.packet;
+    var frame: [packet.ETH_MIN_FRAME]u8 = @splat(0);
+    packet.writeEthernet(&frame, eth_dst, sender_mac, packet.ETHERTYPE_ARP);
+    packet.writeArp(frame[packet.ETH_HEADER..], .{ .op = op, .sender_mac = sender_mac, .sender_ip = sender_ip, .target_mac = @splat(0), .target_ip = target_ip });
+    kernel_root.kernel.net.stack.receive(dev, &frame);
+}
+
+/// The hardware address a connection sends to now, as `want` says.
+fn sendsTo(cn: *const kernel_root.kernel.net.stack.Conn, want: [6]u8) bool {
+    const m = cn.mac orelse return false;
+    return std.mem.eql(u8, &m, &want);
+}
+
+/// A TCP connection follows its next hop while it lives: a gratuitous ARP
+/// that names a new card for the peer, the peer's entry pushed out of the
+/// ARP cache (asked for again, without waiting, and the card known before
+/// used meanwhile) and its answer, and a smaller subnet that puts the peer
+/// beyond the gateway; and when nothing gets through, ARP is asked again.
+/// The peer (10.0.2.77, which nobody has) is made here: its ARP messages
+/// and segments are injected as if from the card. 0 if there is no card;
+/// else 0, or the first failing check.
+pub fn networkNextHop() u32 {
+    useQemuAddress();
+    const dev = netdev.first() orelse return 0;
+    const stack = kernel_root.kernel.net.stack;
+    const packet = kernel_root.kernel.net.packet;
+    const ip = packet.ip;
+    const us = stack.address;
+    const gw = ip(10, 0, 2, 2);
+    const peer = ip(10, 0, 2, 77);
+    const everyone: [6]u8 = @splat(0xFF);
+    const card = [_][6]u8{ .{ 0x02, 0x4d, 0x59, 0, 0, 1 }, .{ 0x02, 0x4d, 0x59, 0, 0, 2 }, .{ 0x02, 0x4d, 0x59, 0, 0, 3 } };
+    if (stack.tcpCount() != 0) return 1;
+    // Short timeouts, so that two come soon.
+    stack.tcp_config.rto_initial = 100;
+    stack.tcp_config.rto_min = 50;
+    defer stack.tcp_config = .{};
+    // The peer's segments are not put on the wire, where QEMU would
+    // answer them (where they would go is still worked out: that is what
+    // is looked at).
+    stack.tcp_lose_to = peer;
+    defer stack.tcp_lose_to = 0;
+    // Put back as it was (the address helper looks at the gateway only).
+    defer stack.setAddress(us, ip(255, 255, 255, 0), gw);
+
+    // The peer's card, from a reply (to us: kept), and a connection to it.
+    injectArp(dev, packet.ARP_REPLY, peer, card[0], us, dev.mac);
+    if (!std.mem.eql(u8, &(stack.macOf(peer) orelse return 2), &card[0])) return 3;
+    const cn = stack.tcpOpen(peer, 7, 0) catch return 4;
+    defer stack.tcpClose(cn);
+    if (!sendsTo(cn, card[0]) or cn.hop != peer) return 5;
+
+    // A gratuitous ARP (not for us, to everyone): the peer has another
+    // card. The cache follows, and the next segment goes there: the ACK
+    // that answers the handshake.
+    injectArp(dev, packet.ARP_REQUEST, peer, card[1], peer, everyone);
+    if (!std.mem.eql(u8, &(stack.macOf(peer) orelse return 6), &card[1])) return 7;
+    stack.tcpInject(peer, us, .{ .src_port = 7, .dst_port = cn.c.local.port, .seq = 1000, .ack = cn.c.iss +% 1, .flags = .{ .syn = true, .ack = true }, .window = 65535, .mss = 1460 });
+    if (cn.c.state != .established) return 8;
+    if (!sendsTo(cn, card[1])) return 9;
+
+    // The peer pushed out of the cache by 32 others: asked for again at
+    // the next segment, once (not again within a second), and the card
+    // known before used meanwhile.
+    for (0..32) |i| injectArp(dev, packet.ARP_REPLY, ip(10, 0, 2, 100 + @as(u8, @intCast(i))), .{ 0x02, 0x4d, 0x59, 1, 0, @intCast(i) }, us, dev.mac);
+    if (stack.knows(peer)) return 10;
+    const asked = stack.stats.arp_asked;
+    if ((stack.tcpSend(cn, "one") catch return 11) != 3) return 11;
+    if (stack.stats.arp_asked != asked + 1) return 12;
+    if (!sendsTo(cn, card[1])) return 13;
+    stack.tcpInject(peer, us, .{ .src_port = 7, .dst_port = cn.c.local.port, .seq = 1001, .ack = cn.c.snd_max, .flags = .{ .ack = true }, .window = 65535 });
+    if (stack.stats.arp_asked != asked + 1) return 14;
+    // The answer, with a third card: the next segment goes there.
+    injectArp(dev, packet.ARP_REPLY, peer, card[2], us, dev.mac);
+    if ((stack.tcpSend(cn, "two") catch return 15) != 3) return 15;
+    if (!sendsTo(cn, card[2])) return 16;
+    stack.tcpInject(peer, us, .{ .src_port = 7, .dst_port = cn.c.local.port, .seq = 1001, .ack = cn.c.snd_max, .flags = .{ .ack = true }, .window = 65535 });
+
+    // The subnet made smaller (as a renewal with other options could): the
+    // peer is beyond the gateway now. Its card is forgotten (the hop
+    // changed), the gateway is asked for, and once ARP has answered the
+    // segments go to the gateway's card.
+    stack.setAddress(us, ip(255, 255, 255, 192), gw);
+    if ((stack.tcpSend(cn, "three") catch return 17) != 5) return 17;
+    if (cn.hop != gw or cn.mac != null) return 18;
+    const until = clock.nanos() + 2 * std.time.ns_per_s;
+    while (!stack.knows(gw) and clock.nanos() < until) timer.sleepTicks(1);
+    const gw_card = stack.macOf(gw) orelse return 19;
+    stack.tcpInject(peer, us, .{ .src_port = 7, .dst_port = cn.c.local.port, .seq = 1001, .ack = cn.c.snd_una, .flags = .{ .ack = true }, .window = 65535 });
+    if (!sendsTo(cn, gw_card)) return 20;
+
+    // Nothing gets through (nobody answers for 10.0.2.77): after two
+    // timeouts in a row ARP is asked about the hop again.
+    const asked_again = stack.stats.arp_asked;
+    const later = clock.nanos() + 5 * std.time.ns_per_s;
+    while (stack.stats.arp_asked == asked_again and clock.nanos() < later) timer.sleepTicks(1);
+    if (stack.stats.arp_asked == asked_again) return 21;
+    if (cn.c.retries < 2) return 22;
+
+    // A reset from the peer ends it (and `tcpClose` frees it).
+    stack.tcpInject(peer, us, .{ .src_port = 7, .dst_port = cn.c.local.port, .seq = cn.c.rcv_nxt, .flags = .{ .rst = true }, .window = 0 });
+    if (cn.c.state != .closed) return 23;
+    return 0;
+}
+
 /// DHCP: QEMU's server gives the address, the netmask, the gateway and
 /// the name server (10.0.2.15/24, 10.0.2.2, 10.0.2.3), and the gateway
 /// answers a ping from the address given. 0 if there is no card.

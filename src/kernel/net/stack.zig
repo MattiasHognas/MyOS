@@ -7,7 +7,9 @@
 //! the address are answered and every ARP reply for it is kept
 //! (`packet.ArpCache`); ICMP echo requests are answered; an IPv4
 //! datagram is sent to its next hop (on the subnet, or the gateway) once
-//! ARP has said where that is. UDP datagrams go to whoever has taken
+//! ARP has said where that is; a TCP connection looks at its next hop
+//! again before its segments go (`route`), without waiting, so it follows
+//! new ARP answers and a changed gateway. UDP datagrams go to whoever has taken
 //! their port (`udpBind`, the DHCP client's) or to sockets. `ping` is
 //! the kernel's own use, and the tests'.
 //!
@@ -61,7 +63,7 @@ pub const UdpHandler = *const fn (src: Ip, src_port: u16, data: []const u8) void
 var udp_ports: [8]?struct { port: u16, handler: UdpHandler } = @splat(null);
 
 /// Frames and datagrams counted, for tests and `/proc` later.
-pub var stats: struct { received: u64 = 0, dropped: u64 = 0, sent: u64 = 0, unreachable_sent: u64 = 0, reassembled: u64 = 0 } = .{};
+pub var stats: struct { received: u64 = 0, dropped: u64 = 0, sent: u64 = 0, unreachable_sent: u64 = 0, reassembled: u64 = 0, arp_asked: u64 = 0 } = .{};
 
 /// Datagrams that come in fragments are put back together here (from the
 /// wire: over loopback nothing is fragmented). Four at a time, each in a
@@ -707,6 +709,7 @@ fn takeLease(r: dhcp.Reply, now_ms: u64) void {
     lease_seconds = r.lease;
     lease = dhcp.Lease.fromReply(r, now_ms);
     lease_retry_ms = 0;
+    routeChanged(); // (a renewal may name another gateway)
 }
 
 /// Set the address by hand: `addr` with `mask`, and `gw` as the gateway
@@ -720,6 +723,7 @@ pub fn setAddress(addr: Ip, mask: Ip, gw: Ip) void {
     address = addr;
     netmask = mask;
     gateway = gw;
+    routeChanged();
 }
 
 /// No address: only the loopback addresses work.
@@ -739,6 +743,7 @@ fn dropAddressLocked() void {
     lease_seconds = 0;
     lease = null;
     arp = .{};
+    routeChanged();
 }
 
 /// Ask for an address with DHCP and take what a server gives: the
@@ -770,6 +775,7 @@ pub fn configure(ms: u64) bool {
     };
     const r = got orelse {
         address, netmask, gateway = before;
+        routeChanged();
         return false;
     };
     arp = .{}; // another network, maybe: nothing known of it yet
@@ -890,7 +896,18 @@ pub fn release() bool {
 }
 
 fn arpIn(dev: *const netdev.Device, a: packet.Arp) void {
-    if (a.target_ip != address) return;
+    // Merged as RFC 826 says: an address already known takes the
+    // hardware address of any ARP message that carries it, also one not
+    // for us (a gratuitous one, announcing a new card for an address);
+    // one not known is kept only from what is for us. (As Linux by
+    // default. Anyone on the wire can say anything here, as with ARP
+    // anywhere.)
+    if (a.target_ip != address) {
+        if (address != 0 and a.sender_ip != 0 and a.sender_ip != address and arp.lookup(a.sender_ip) != null) {
+            arp.insert(a.sender_ip, a.sender_mac);
+        }
+        return;
+    }
     arp.insert(a.sender_ip, a.sender_mac);
     _ = waiters.wakeAll();
     if (a.op != packet.ARP_REQUEST) return;
@@ -945,6 +962,16 @@ fn sendFrame(dev: *const netdev.Device, frame: []const u8) void {
     stats.sent += 1;
 }
 
+/// Ask everyone on the wire who has `next` (ARP), in `out`; the answer
+/// comes to `arpIn`. With the lock held.
+fn arpRequest(dev: *const netdev.Device, next: Ip) void {
+    stats.arp_asked += 1;
+    @memset(out[0..packet.ETH_MIN_FRAME], 0);
+    packet.writeEthernet(&out, packet.BROADCAST, dev.mac, packet.ETHERTYPE_ARP);
+    packet.writeArp(out[packet.ETH_HEADER..], .{ .op = packet.ARP_REQUEST, .sender_mac = dev.mac, .sender_ip = address, .target_mac = @splat(0), .target_ip = next });
+    sendFrame(dev, out[0..packet.ETH_MIN_FRAME]);
+}
+
 /// The hardware address of `next` (on the subnet), asking with ARP and
 /// waiting up to `ms` for the answer. With the lock held; it is released
 /// while waiting.
@@ -956,10 +983,7 @@ fn resolveLocked(dev: *const netdev.Device, next: Ip, ms: u64) ?packet.Mac {
         if (arp.lookup(next)) |m| return m;
         // Asked again every 200 ms, in case one was lost.
         if (clock.nanos() >= asked) {
-            @memset(out[0..packet.ETH_MIN_FRAME], 0);
-            packet.writeEthernet(&out, packet.BROADCAST, dev.mac, packet.ETHERTYPE_ARP);
-            packet.writeArp(out[packet.ETH_HEADER..], .{ .op = packet.ARP_REQUEST, .sender_mac = dev.mac, .sender_ip = address, .target_mac = @splat(0), .target_ip = next });
-            sendFrame(dev, out[0..packet.ETH_MIN_FRAME]);
+            arpRequest(dev, next);
             asked = clock.nanos() + 200 * std.time.ns_per_ms;
         }
         _ = waiters.waitTimeoutKillable(&lock, timer.msToTicks(20));
@@ -1068,9 +1092,20 @@ pub const Conn = struct {
     orphan: bool = false,
     /// The listener it came to, until a program accepts it.
     listener: ?*Listener = null,
-    /// Where its segments go on the wire: the peer, or the gateway. Null:
-    /// to ourselves (loopback).
+    /// Its segments go to ourselves (through the loopback queue).
+    loopback: bool = false,
+    /// Else where they go first: the peer, or the gateway (0: nowhere,
+    /// for now), as the address and gateway were in `route_gen`, and the
+    /// hardware address it has as the ARP cache said when a segment last
+    /// went (kept while the cache is asked again; null: not known yet).
+    /// Looked at again before each segment goes (`route`), without
+    /// waiting, so a connection follows a new ARP reply, a gratuitous
+    /// one, and a new gateway.
+    hop: Ip = 0,
+    route_gen: u32 = 0,
     mac: ?packet.Mac = null,
+    /// When ARP was last asked about `hop` for it (milliseconds; 0: never).
+    arp_asked: u64 = 0,
     /// Told when anything about it may have changed (data, room, its
     /// end): the socket on it wakes who waits for that. Called with the
     /// stack's lock held.
@@ -1192,16 +1227,74 @@ fn freeConn(cn: *Conn) void {
     while (conns_top != 0 and !conns[conns_top - 1].used) conns_top -= 1;
 }
 
+/// Bumped whenever the address, netmask or gateway change: a connection
+/// whose `route_gen` is older looks for its next hop again.
+var route_gen: u32 = 1;
+
+fn routeChanged() void {
+    route_gen +%= 1;
+    if (route_gen == 0) route_gen = 1; // (0 is a connection's "never")
+}
+
+/// Where `cn`'s segments go now, with the lock held and never waiting
+/// (`resolveLocked` waits, and must not be asked for every segment sent
+/// under the lock, nor on the card's or TCP's thread). The next hop is
+/// found again if the address or gateway changed (DHCP, `setAddress`);
+/// its hardware address is what the ARP cache says now, so a new reply or
+/// a gratuitous ARP is followed at the next segment. Gone from the cache
+/// (pushed out by others, or the network changed), it is asked for again
+/// without waiting, at most once a second, and the address known before
+/// used meanwhile (unless the hop itself changed: then nothing goes until
+/// the answer comes; TCP sends again). And when TCP's segments are not
+/// getting through (two timeouts in a row, RFC 1122 3.3.1.4's negative
+/// advice), ARP is asked again too, so a card replaced behind the same
+/// address is found: the answer goes into the cache. (Linux confirms a
+/// neighbour from TCP's forward progress and asks again when it goes
+/// stale; this cache has no ages, so only the trouble is acted on.)
+fn route(cn: *Conn, now: u64) union(enum) { loopback, card: packet.Mac, nowhere } {
+    if (cn.loopback) return .loopback;
+    if (cn.route_gen != route_gen) {
+        const hop = nextHop(cn.c.remote.addr) orelse 0;
+        if (hop != cn.hop) {
+            cn.hop = hop;
+            cn.mac = null;
+            cn.arp_asked = 0;
+        }
+        cn.route_gen = route_gen;
+    }
+    const dev = device orelse return .nowhere;
+    if (cn.hop != 0) {
+        const known = arp.lookup(cn.hop);
+        if (known) |m| cn.mac = m;
+        if (known == null or cn.c.retries >= 2) {
+            if (cn.arp_asked == 0 or now -| cn.arp_asked >= 1000) {
+                cn.arp_asked = @max(now, 1);
+                arpRequest(dev, cn.hop);
+            }
+        }
+    }
+    return if (cn.mac) |m| .{ .card = m } else .nowhere;
+}
+
 /// Everything `cn` has to say goes on the wire; then it is freed if it is
 /// done and nobody holds it. With the lock held.
 fn tcpPump(cn: *Conn) void {
     const at = packet.ETH_HEADER + packet.IP_HEADER;
     const now = nowMs();
+    // (Before any segment is written: an ARP request takes `out` too.)
+    const to = route(cn, now);
     var sent: usize = 0;
     // (Bounded: a window's worth at a time; the rest when it is acknowledged.)
     while (sent < 64) : (sent += 1) {
         const len = cn.c.transmit(now, out[at..]) orelse break;
-        if (cn.c.remote.addr != tcp_lose_to) ipSend(cn.mac, cn.c.local.addr, cn.c.remote.addr, packet.PROTO_TCP, len);
+        if (cn.c.remote.addr == tcp_lose_to) continue;
+        switch (to) {
+            .loopback => ipSend(null, cn.c.local.addr, cn.c.remote.addr, packet.PROTO_TCP, len),
+            .card => |m| ipSend(m, cn.c.local.addr, cn.c.remote.addr, packet.PROTO_TCP, len),
+            // Nowhere to send it yet: lost on the way, as it may be on any
+            // wire, and sent again.
+            .nowhere => drop(),
+        }
     }
     if (cn.on_change) |f| f(cn.ctx);
     _ = cn.waiting.wakeAll();
@@ -1296,6 +1389,16 @@ fn halfOpen(l: *const Listener) usize {
     return n;
 }
 
+/// Where a connection from `peer` that came from the card at `from`
+/// (null: from ourselves) sends: back there at first, and then where its
+/// next hop is (`route`).
+fn cameFrom(cn: *Conn, from: ?packet.Mac, peer: Ip) void {
+    cn.loopback = from == null;
+    cn.mac = from;
+    cn.hop = if (from != null) nextHop(peer) orelse 0 else 0;
+    cn.route_gen = route_gen;
+}
+
 /// Answer the SYN `s` that came to `l` with a cookie, keeping nothing.
 fn synCookie(l: *Listener, local: tcp.Endpoint, remote: tcp.Endpoint, s: tcp.Segment, from: ?packet.Mac) void {
     const now = nowMs();
@@ -1321,7 +1424,7 @@ fn cookieAck(l: *Listener, local: tcp.Endpoint, remote: tcp.Endpoint, s: tcp.Seg
     const mss = tcp.cookie.check(&cookie_secret, local, remote, s.seq -% 1, iss, now) orelse return false;
     const place = freePlace(l) orelse return true;
     const cn = allocConn() catch return true;
-    cn.mac = from;
+    cameFrom(cn, from, remote.addr);
     cn.listener = l;
     place.* = cn;
     tcp_stats.cookies_taken += 1;
@@ -1355,7 +1458,7 @@ fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
             if (halfOpen(l) >= tcp_half_open_limit) return synCookie(l, local, remote, s, from);
             const cn = allocConn() catch return synCookie(l, local, remote, s, from);
             cn.c.accept(nowMs(), local, remote, s, initialSequence(local, remote));
-            cn.mac = from;
+            cameFrom(cn, from, remote.addr);
             cn.listener = l;
             place.* = cn;
             return tcpPump(cn);
@@ -1417,9 +1520,15 @@ pub fn tcpOpen(dst: Ip, port: u16, local_port: u16) TcpError!*Conn {
     const held = lock.acquire();
     defer unlock(held);
     var mac: ?packet.Mac = null;
-    if (!isLocal(dst)) {
+    var hop: Ip = 0;
+    // (As the routing was before ARP was waited for: if it changed in
+    // the meantime, the first segment looks again.)
+    const gen = route_gen;
+    const loopback = isLocal(dst);
+    if (!loopback) {
         const dev = device orelse return error.NoDevice;
-        mac = resolveLocked(dev, nextHop(dst) orelse return error.NoRoute, 3000) orelse return error.NoRoute;
+        hop = nextHop(dst) orelse return error.NoRoute;
+        mac = resolveLocked(dev, hop, 3000) orelse return error.NoRoute;
     }
     const remote: tcp.Endpoint = .{ .addr = dst, .port = port };
     var local: tcp.Endpoint = .{ .addr = if (isLoopback(dst)) packet.ip(127, 0, 0, 1) else address, .port = local_port };
@@ -1435,6 +1544,9 @@ pub fn tcpOpen(dst: Ip, port: u16, local_port: u16) TcpError!*Conn {
         } else return error.TooMany;
     }
     const cn = try allocConn();
+    cn.loopback = loopback;
+    cn.hop = hop;
+    cn.route_gen = gen;
     cn.mac = mac;
     cn.c.connect(nowMs(), local, remote, initialSequence(local, remote));
     tcpPump(cn);

@@ -107,7 +107,13 @@ const Net = struct {
 
     /// Everything each side has to say goes on the wire.
     fn flush(self: *Net) void {
-        for ([_]bool{ true, false }) |from_a| {
+        self.flushFrom(true);
+        self.flushFrom(false);
+    }
+
+    /// What one side has to say goes on the wire.
+    fn flushFrom(self: *Net, from_a: bool) void {
+        {
             const from = if (from_a) self.a else self.b;
             while (self.count < self.frames.len) {
                 const f = &self.frames[self.count];
@@ -236,12 +242,13 @@ test "the handshake: numbers, options and windows agreed" {
     len = a.transmit(3, &buf).?;
     const ack = tcp.parse(buf[0..len], A.addr, B.addr).?;
     try expect(!ack.flags.syn and ack.flags.ack and ack.seq == 1001 and ack.ack == 5001);
-    try expectEqual(@as(u16, (256 * 1024) >> 3), ack.window); // scaled from here on
+    // Scaled from here on, and in whole segments (181 of 1448 bytes).
+    try expectEqual(@as(u16, (181 * 1448) >> 3), ack.window);
     b.receive(5, ack);
     try expectEqual(tcp.State.established, b.state);
     try expectEqual(@as(u16, 1448), a.mss); // 1460 less the timestamps
     try expectEqual(@as(u32, 65535), a.snd_wnd); // a SYN's window is not scaled: all it can say
-    try expectEqual(@as(u32, 256 * 1024), b.snd_wnd);
+    try expectEqual(@as(u32, 181 * 1448), b.snd_wnd); // (256 KiB in whole segments)
     try expect(a.have_rtt and a.rto == quick.rto_min); // three milliseconds: the least timeout
     _ = &n;
 }
@@ -286,7 +293,9 @@ fn exchange(n: *Net, total: usize) !void {
             for (chunk[0..got], 0..) |c, i| try expectEqual(@as(u8, @truncate((side[1].* + i) *% side[2])), c);
             side[1].* += got;
         }
-        if (!try n.step()) break;
+        // (Idle, with nothing on the wire: done, unless something waits to
+        // be read.)
+        if (!try n.step() and n.a.readable() == 0 and n.b.readable() == 0) break;
     }
     try expectEqual(total, got_a);
     try expectEqual(total, got_b);
@@ -317,43 +326,69 @@ test "sequence numbers wrap in the middle of the data" {
 }
 
 test "a wire that loses, reorders and repeats segments still delivers every byte once" {
-    // How many segments the exchange may take. Before segments out of
-    // order were kept (and with no SACK) it took 1260, 1310 and 1042
-    // (loss 2, 10, 25); then 661, 653, 653 with SACK and 669, 706, 680
-    // without; with acknowledgments delayed 598, 550, 553 and 598, 534,
-    // 588.
-    const runs = [_]struct { loss: u8, sack: bool, most: usize }{
-        .{ .loss = 2, .sack = true, .most = 650 },
-        .{ .loss = 10, .sack = true, .most = 650 },
-        .{ .loss = 25, .sack = true, .most = 650 },
-        .{ .loss = 2, .sack = false, .most = 650 },
-        .{ .loss = 10, .sack = false, .most = 650 },
-        .{ .loss = 25, .sack = false, .most = 650 },
+    // How many segments the exchange may take, and how long (simulated
+    // milliseconds), on average over sixteen runs with seeds of their own
+    // (one seed alone says more about that seed than about the protocol).
+    // With one seed each: before segments out of order were kept (and
+    // with no SACK) it took 1260, 1310 and 1042 segments (loss 2, 10,
+    // 25); then 661, 653, 653 with SACK and 669, 706, 680 without; with
+    // acknowledgments delayed 598, 550, 553 and 598, 534, 588. Over the
+    // sixteen seeds, with SACK, before RFC 6675's recovery: 596, 557, 575
+    // segments in 895, 1709, 29744 ms (more than twice NewReno's time at
+    // 25 %: a window cut small finds no loss without a timeout); with it
+    // 576, 568, 573 in 672, 1350, 13822 ms. Without SACK (NewReno, the
+    // same before and after): 598, 579, 598 in 923, 1516, 12782 ms. With
+    // D-SACK and the undo of recoveries it shows were not needed: 594,
+    // 573, 577 in 759, 1339, 18831 ms (over 64 seeds 593, 565, 573 in
+    // 724, 1342, 12778 ms against 579, 558, 571 in 702, 1397, 12075
+    // without the undo: a window put back is no gain on a wire that
+    // delivers a segment a millisecond whatever is sent, and the time at
+    // 25 % swings with a few long runs of timeouts). Avoiding the silly
+    // window: with SACK 508, 507, 535 in 590, 1066, 7574 ms (no fraction of
+    // a segment sent for what the congestion window grew by); NewReno 593,
+    // 583, 599 in 831, 1701, 20530 ms, which is its tail of timeouts
+    // again: over 64 seeds 599, 580, 607 in 828, 1780, 28516 ms after and
+    // 613, 578, 609 in 924, 1732, 28397 before (with SACK 501, 506, 532 in
+    // 580, 1226, 10619 after, 593, 565, 573 in 724, 1342, 12778 before).
+    const runs = [_]struct { loss: u8, sack: bool, most: usize, ms: u64 }{
+        .{ .loss = 2, .sack = true, .most = 560, .ms = 700 },
+        .{ .loss = 10, .sack = true, .most = 560, .ms = 1400 },
+        .{ .loss = 25, .sack = true, .most = 580, .ms = 14_000 },
+        .{ .loss = 2, .sack = false, .most = 650, .ms = 1100 },
+        .{ .loss = 10, .sack = false, .most = 650, .ms = 1900 },
+        .{ .loss = 25, .sack = false, .most = 650, .ms = 25_000 },
     };
+    const seeds = 16;
     for (runs) |run| {
-        const loss = run.loss;
-        var a: Connection = undefined;
-        var b: Connection = undefined;
-        var bufs: [4][]u8 = undefined;
-        try pair(32768, &a, &b, &bufs);
-        defer free(&bufs);
-        var n: Net = .{ .a = &a, .b = &b };
-        try handshakeSack(&n, 77, 99, run.sack);
-        n.loss = loss;
-        n.shuffle = true;
-        n.prng = std.Random.DefaultPrng.init(loss);
-        // Enough tries that a run of losses does not end the connection.
-        a.config.retries = 40;
-        b.config.retries = 40;
-        const before = n.sent;
-        try exchange(&n, 150_000);
-        try expect(n.sent - before <= run.most);
-        try expect(n.lost != 0);
-        try expect(a.err == null and b.err == null);
-        // And closed in order over the same wire.
-        a.close();
-        b.close();
-        try n.until(.closed, .closed);
+        var total: usize = 0;
+        var took: u64 = 0;
+        for (0..seeds) |seed| {
+            var a: Connection = undefined;
+            var b: Connection = undefined;
+            var bufs: [4][]u8 = undefined;
+            try pair(32768, &a, &b, &bufs);
+            defer free(&bufs);
+            var n: Net = .{ .a = &a, .b = &b };
+            try handshakeSack(&n, 77, 99, run.sack);
+            n.loss = run.loss;
+            n.shuffle = true;
+            n.prng = std.Random.DefaultPrng.init(run.loss + 1000 * seed);
+            // Enough tries that a run of losses does not end the connection.
+            a.config.retries = 40;
+            b.config.retries = 40;
+            const before = n.sent;
+            const t0 = n.now;
+            try exchange(&n, 150_000);
+            total += n.sent - before;
+            took += n.now - t0;
+            try expect(n.lost != 0);
+            try expect(a.err == null and b.err == null);
+            // And closed in order over the same wire.
+            a.close();
+            b.close();
+            try n.until(.closed, .closed);
+        }
+        try expect(total / seeds <= run.most and took / seeds <= run.ms);
     }
 }
 
@@ -636,6 +671,9 @@ test "random and mutated segments at an open connection: refused or handled, its
     var raw: [1600]u8 = undefined;
     var now: u64 = 0;
     var delacks_due: usize = 0;
+    var recoveries: usize = 0;
+    var dsacks: usize = 0;
+    var fins_held: usize = 0;
     for (0..300) |round| {
         try pairAgain(&a, &b, &bufs);
         var n: Net = .{ .a = &a, .b = &b, .now = now };
@@ -698,6 +736,8 @@ test "random and mutated segments at an open connection: refused or handled, its
             if (random.uintLessThan(u8, 40) == 0) b.setNodelay(random.boolean());
             if (random.uintLessThan(u8, 40) == 0) b.setQuickack(random.boolean());
             if (b.delack_deadline) |d| delacks_due += @intFromBool(d <= n.now);
+            dsacks += @intFromBool(b.dsack != null);
+            fins_held += @intFromBool(b.fin_seq != null);
             // Whatever it says in answer can be read, and its numbers hold.
             for (0..64) |_| {
                 const len = b.transmit(n.now, &out) orelse break;
@@ -709,12 +749,18 @@ test "random and mutated segments at an open connection: refused or handled, its
             try expect(@as(i32, @bitCast(b.snd_max -% b.snd_nxt)) >= 0);
             try expect(b.snd_max -% b.snd_una <= b.tx.buf.len + 2);
             try checkRanges(&b);
+            try checkScoreboard(&b);
+            recoveries += @intFromBool(b.in_recovery and b.sack_ok);
             // An acknowledgment that waits does so for at most 40 ms.
             if (b.delack_deadline) |d| try expect(d > n.now and d <= n.now + b.config.delack);
+            // So does a small segment held back, with nothing on the wire: 1 s.
+            if (b.sws_deadline) |d| try expect(d > n.now and d <= n.now + 1000);
             if (b.state == .closed) break;
         }
     }
     try expect(delacks_due > 50); // (the timer ran out, many times)
+    try expect(recoveries > 50); // (and SACK's recovery was in it, many times)
+    try expect(dsacks > 50 and fins_held > 10); // (D-SACK told, and FINs beyond a gap held)
 }
 
 test "the congestion window: ten segments at first, more as they are acknowledged, one after a timeout" {
@@ -728,7 +774,7 @@ test "the congestion window: ten segments at first, more as they are acknowledge
     // The peer's window is told scaled from its first segment after the SYN.
     _ = b.send("x");
     try n.until(.established, .established);
-    try expectEqual(@as(u32, 256 * 1024), a.snd_wnd);
+    try expectEqual(@as(u32, 181 * 1448), a.snd_wnd); // (256 KiB in whole segments)
     const data = try testing.allocator.alloc(u8, 200_000);
     defer testing.allocator.free(data);
     @memset(data, 0x5A);
@@ -834,6 +880,11 @@ fn checkRanges(c: *const Connection) !void {
         if (prev) |p| try expect(seqBefore(p, r.left));
         prev = r.right;
     }
+    // A FIN that came beyond a gap: nothing passes it.
+    if (c.fin_seq) |f| {
+        try expect(!c.fin_received and seqBefore(c.rcv_nxt, f));
+        for (held) |r| try expect(!seqBefore(f, r.right));
+    }
     const sacked = c.sacked.slice();
     try expect(sacked.len <= c.sacked.items.len);
     const data_end = c.snd_una +% @as(u32, @intCast(c.tx.len));
@@ -843,6 +894,27 @@ fn checkRanges(c: *const Connection) !void {
         if (prev) |p| try expect(seqBefore(p, r.left));
         prev = r.right;
     }
+}
+
+/// What must hold of the SACK scoreboard (RFC 6675), whatever came: what
+/// is taken to be on the wire is no more than what is out there and what
+/// was sent again in this recovery (a byte counts twice at the most, and
+/// only if it was sent again); what was sent again lies within what was
+/// sent; recovery waits for a point that was sent.
+fn checkScoreboard(c: *const Connection) !void {
+    if (c.state == .closed or !c.syn_acked) return;
+    const out = c.snd_max -% c.snd_una;
+    const pipe = c.pipe();
+    var again: u32 = 0;
+    if (c.in_recovery and c.sack_ok) {
+        try expect(seqBefore(c.snd_una, c.rxt_end) or c.rxt_end == c.snd_una);
+        try expect(!seqBefore(c.snd_max, c.rxt_end));
+        try expect(!seqBefore(c.snd_max, c.recover) and seqBefore(c.snd_una, c.recover));
+        again = c.rxt_end -% c.snd_una;
+    }
+    try expect(pipe <= out + again);
+    // (An unsigned count that went below zero would be far above.)
+    try expect(pipe <= 2 * (c.tx.buf.len + 2));
 }
 
 /// The bytes of the stream the tests' peer sends: byte `i` is `pattern[i]`.
@@ -1260,6 +1332,45 @@ test "a second timeout in a row forgets what the peer said it holds" {
     try expectEqual(4 * @as(usize, a.mss), try readStream(&b, 0));
 }
 
+test "both sides time out behind what the other has: their acknowledgments still get through" {
+    for ([_]bool{ true, false }) |sack| {
+        var a: Connection = undefined;
+        var b: Connection = undefined;
+        var bufs: [4][]u8 = undefined;
+        fillPattern();
+        try pair(65536, &a, &b, &bufs);
+        defer free(&bufs);
+        var n: Net = .{ .a = &a, .b = &b };
+        try handshakeSack(&n, 1, 2, sack);
+        // Two segments each way arrive, and every acknowledgment of them
+        // is lost: each side has what the other sent, and neither knows.
+        const mss: usize = a.mss;
+        try expectEqual(2 * mss, a.send(pattern[0 .. 2 * mss]));
+        try expectEqual(2 * mss, b.send(pattern[0 .. 2 * mss]));
+        n.flush();
+        try expectEqual(@as(usize, 4), n.count);
+        while (n.count != 0) try n.deliver();
+        n.flush();
+        n.count = 0;
+        try expect(a.snd_una != a.snd_max and b.snd_una != b.snd_max);
+        try expect(b.rcv_nxt == a.snd_max and a.rcv_nxt == b.snd_max);
+        // Both time out and go back to data the other has. An answer to a
+        // segment of old data says where the other is, from the highest
+        // number sent (as BSD): seen, not refused as old itself.
+        n.now = @max(a.nextDeadline().?, b.nextDeadline().?);
+        const t0 = n.now;
+        for (0..1000) |_| {
+            if (a.snd_una == a.snd_max and b.snd_una == b.snd_max) break;
+            if (!try n.step()) break;
+        }
+        try expect(a.snd_una == a.snd_max and b.snd_una == b.snd_max);
+        try expect(n.now - t0 < 100); // before another timeout
+        try expectEqual(2 * mss, try readStream(&a, 0));
+        try expectEqual(2 * mss, try readStream(&b, 0));
+        try expect(a.err == null and b.err == null and a.state == .established);
+    }
+}
+
 /// An acknowledgment from `b`'s side to `a` of nothing new, with `blocks`.
 fn sackTo(a: *Connection, now: u64, blocks: []const tcp.SackBlock) void {
     var s: tcp.Segment = .{
@@ -1349,6 +1460,769 @@ test "a SACK block over the FIN: the data is skipped, the FIN still sent again" 
     len = a.transmit(n.now, &out).?;
     s = tcp.parse(out[0..len], A.addr, B.addr).?;
     try expect(s.seq == una +% 1000 and s.payload.len == 0 and s.flags.fin);
+}
+
+// ---------------------------------------------------------------------
+// Loss recovery by the SACK scoreboard (RFC 6675)
+
+/// `a`, open to `b` over `n` with SACK (or not), with `count` segments of
+/// data sent and all of them still on their way (taken off the wire).
+fn outstanding(a: *Connection, b: *Connection, bufs: *[4][]u8, n: *Net, count: usize, sack: bool) !u32 {
+    fillPattern();
+    try pair(65536, a, b, bufs);
+    n.* = .{ .a = a, .b = b };
+    try handshakeSack(n, 0xFFFF_F000, 2, sack); // the numbers wrap on the way
+    // (The peer's window, told scaled from its first segment after the
+    // SYN, so that the tests' acknowledgments repeat it exactly.)
+    _ = b.send("x");
+    try n.until(.established, .established);
+    try expect(a.snd_wnd > 60000 and (a.snd_wnd >> a.snd_wscale) << a.snd_wscale == a.snd_wnd);
+    try expectEqual(count * a.mss, a.send(pattern[0 .. count * a.mss]));
+    n.flush();
+    try expectEqual(count, n.count);
+    n.count = 0;
+    return a.snd_una;
+}
+
+/// SACK blocks of whole segments: `{ from, to }` in segments from `una`.
+fn segBlocks(a: *const Connection, una: u32, segs: []const [2]u32, out: []tcp.SackBlock) []tcp.SackBlock {
+    const mss: u32 = a.mss;
+    for (segs, 0..) |r, i| out[i] = .{ .left = una +% r[0] * mss, .right = una +% r[1] * mss };
+    return out[0..segs.len];
+}
+
+test "IsLost: a byte is lost with more than two segments' worth, or three ranges, held above it" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    var n: Net = undefined;
+    const una = try outstanding(&a, &b, &bufs, &n, 10, true);
+    defer free(&bufs);
+    const mss: u32 = a.mss;
+    var blocks: [4]tcp.SackBlock = undefined;
+    // Two segments' worth above: not yet.
+    sackTo(&a, n.now, segBlocks(&a, una, &.{.{ 2, 4 }}, &blocks));
+    try expect(!a.isLost(una) and !a.isLost(una +% 2 * mss - 1));
+    try expect(!a.in_recovery);
+    // A byte more: everything below it that the peer does not hold.
+    sackTo(&a, n.now, &.{.{ .left = una +% 4 * mss, .right = una +% 4 * mss + 1 }});
+    try expect(a.isLost(una) and a.isLost(una +% 2 * mss - 1));
+    try expect(!a.isLost(una +% 2 * mss)); // held
+    try expect(!a.isLost(una +% 5 * mss)); // above everything held
+    try expect(!a.isLost(una +% 10 * mss)); // never sent
+    try expect(!a.isLost(una -% 1)); // acknowledged
+    try checkRanges(&a);
+
+    // Three ranges apart, however small, above a byte: lost; two: not.
+    var c: Connection = undefined;
+    var d: Connection = undefined;
+    var bufs2: [4][]u8 = undefined;
+    var m: Net = undefined;
+    const una2 = try outstanding(&c, &d, &bufs2, &m, 10, true);
+    defer free(&bufs2);
+    sackTo(&c, m.now, &.{ .{ .left = una2 +% 1000, .right = una2 +% 1100 }, .{ .left = una2 +% 3000, .right = una2 +% 3100 } });
+    try expect(!c.isLost(una2) and !c.isLost(una2 +% 2000));
+    try expect(c.dup_acks == 1 and !c.in_recovery);
+    sackTo(&c, m.now, &.{.{ .left = una2 +% 5000, .right = una2 +% 5100 }});
+    try expect(c.isLost(una2) and c.isLost(una2 +% 999)); // three ranges above
+    try expect(!c.isLost(una2 +% 2000)); // two above
+    try expect(!c.isLost(una2 +% 4000)); // one above
+    try expect(c.dup_acks == 2 and c.in_recovery); // (before three)
+}
+
+test "SetPipe by hand: what is not held and not lost, and what was sent again" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    var n: Net = undefined;
+    const una = try outstanding(&a, &b, &bufs, &n, 10, true);
+    defer free(&bufs);
+    const mss: u32 = a.mss;
+    var blocks: [4]tcp.SackBlock = undefined;
+    // Ten segments out, nothing held: all ten on the wire.
+    try expectEqual(10 * mss, a.pipe());
+    // Held: 3, 5 and 7. Three ranges above 0 to 2: lost; 4 and 6 are not
+    // (two ranges and one above them), nor 8 and 9.
+    sackTo(&a, n.now, segBlocks(&a, una, &.{ .{ 3, 4 }, .{ 5, 6 }, .{ 7, 8 } }, &blocks));
+    try expect(a.isLost(una) and a.isLost(una +% 2 * mss) and !a.isLost(una +% 4 * mss));
+    try expectEqual(@as(u32, 4) * mss, a.pipe()); // 4, 6, 8, 9
+    // Recovery began (the first byte is lost): the first gap goes again,
+    // whatever the window, and counts as on the wire.
+    try expect(a.in_recovery and a.fast_retransmit);
+    try expectEqual(@as(u32, 5) * mss, a.cwnd); // half of ten
+    var out: [1600]u8 = undefined;
+    var len = a.transmit(n.now, &out).?;
+    var s = tcp.parse(out[0..len], A.addr, B.addr).?;
+    try expect(s.seq == una and s.payload.len == mss);
+    try expectEqual(@as(u32, 5) * mss, a.pipe());
+    // The window is full: nothing more until something leaves the wire.
+    try expect(a.transmit(n.now, &out) == null);
+    // 8 is held too: now 4 is lost as well (three segments' worth above
+    // it), and on the wire are 6, 9 and 0 sent again. Room for two: the
+    // lost gaps 1 and 2, in order.
+    sackTo(&a, n.now, segBlocks(&a, una, &.{.{ 7, 9 }}, &blocks));
+    try expect(a.isLost(una +% 4 * mss) and !a.isLost(una +% 6 * mss));
+    try expectEqual(@as(u32, 3) * mss, a.pipe());
+    for ([_]u32{ 1, 2 }) |k| {
+        len = a.transmit(n.now, &out).?;
+        s = tcp.parse(out[0..len], A.addr, B.addr).?;
+        try expect(s.seq == una +% k * mss and s.payload.len == mss);
+    }
+    try expectEqual(@as(u32, 5) * mss, a.pipe());
+    try expect(a.transmit(n.now, &out) == null);
+    // 4 is held: one range 3 to 6. 6 is not lost (one range of two
+    // segments above it), so nothing changes on the wire.
+    sackTo(&a, n.now, segBlocks(&a, una, &.{.{ 4, 5 }}, &blocks));
+    try expectEqual(@as(u8, 2), a.sacked.count);
+    try expect(!a.isLost(una +% 6 * mss));
+    try expectEqual(@as(u32, 5) * mss, a.pipe());
+    // 0 is acknowledged (sent again, it came): one less on the wire. No
+    // lost gap is left and no new data: the first other gap, 6 (rule 3).
+    ackTo(&a, n.now, una +% mss);
+    try expect(a.in_recovery);
+    try expectEqual(@as(u32, 5) * mss, a.cwnd); // unchanged in recovery
+    try expectEqual(@as(u32, 4) * mss, a.pipe());
+    len = a.transmit(n.now, &out).?;
+    s = tcp.parse(out[0..len], A.addr, B.addr).?;
+    try expect(s.seq == una +% 6 * mss and s.payload.len == mss);
+    try expectEqual(@as(u32, 5) * mss, a.pipe()); // (6 counts twice now: not lost, and sent again)
+    try checkRanges(&a);
+}
+
+test "NextSeg: a lost gap, then new data, then any gap, then once the rescue" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    var n: Net = undefined;
+    const una = try outstanding(&a, &b, &bufs, &n, 10, true);
+    defer free(&bufs);
+    const mss: u32 = a.mss;
+    var blocks: [4]tcp.SackBlock = undefined;
+    // Held: 2, 4 and 6. Lost: 0 and 1. Not lost: 3 and 5. Above all held
+    // (not a gap): 7 to 9.
+    sackTo(&a, n.now, segBlocks(&a, una, &.{ .{ 2, 3 }, .{ 4, 5 }, .{ 6, 7 } }, &blocks));
+    try expect(a.in_recovery);
+    a.fast_retransmit = false; // (as if the first had gone)
+    a.rescue_end = una;
+    // (1) The first lost gap above what was sent again, a segment of it.
+    var r = a.nextSeg(true).?;
+    try expect(r.seq == una and r.len == mss and !r.rescue);
+    a.rxt_end = una +% mss;
+    r = a.nextSeg(true).?;
+    try expect(r.seq == una +% mss and r.len == mss);
+    a.rxt_end = una +% 2 * mss;
+    // (2) No lost gap left: new data goes first, if there is any.
+    try expect(a.nextSeg(true) == null);
+    // (3) There is none: the first gap above, lost or not.
+    r = a.nextSeg(false).?;
+    try expect(r.seq == una +% 3 * mss and r.len == mss and !r.rescue);
+    a.rxt_end = una +% 4 * mss;
+    r = a.nextSeg(false).?;
+    try expect(r.seq == una +% 5 * mss and r.len == mss);
+    a.rxt_end = una +% 6 * mss;
+    // (4) Every gap sent again: not yet the rescue, until part of what
+    // was sent again first is acknowledged...
+    try expect(a.nextSeg(false) == null);
+    ackTo(&a, n.now, una +% mss);
+    // ...then once: the last segment's worth of what is not held.
+    r = a.nextSeg(false).?;
+    try expect(r.seq == una +% 9 * mss and r.len == mss and r.rescue and !r.fin);
+    var out: [1600]u8 = undefined;
+    const pipe = a.pipe();
+    a.cwnd = pipe + 2 * mss; // room for it
+    const len = a.transmit(n.now, &out).?;
+    const s = tcp.parse(out[0..len], A.addr, B.addr).?;
+    try expect(s.seq == una +% 9 * mss and s.payload.len == mss);
+    try expectEqual(pipe, a.pipe()); // (a rescue is not counted twice)
+    try expect(a.nextSeg(false) == null);
+    try expect(a.transmit(n.now, &out) == null);
+}
+
+test "NextSeg's rescue: the FIN, and the gap below what is held at the end" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    var n: Net = undefined;
+    const una = try outstanding(&a, &b, &bufs, &n, 6, true);
+    defer free(&bufs);
+    const mss: u32 = a.mss;
+    var blocks: [4]tcp.SackBlock = undefined;
+    a.close();
+    n.flush();
+    n.count = 0; // the FIN too
+    try expectEqual(una +% 6 * mss + 1, a.snd_max);
+    // Held: 1 and 3, and 5 to the end of the data (not the FIN).
+    sackTo(&a, n.now, segBlocks(&a, una, &.{ .{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 } }, &blocks));
+    try expect(a.in_recovery);
+    a.rxt_end = una +% 5 * mss; // every gap sent again
+    a.rescue_end = una -% 1;
+    const r = a.nextSeg(false).?;
+    try expect(r.rescue and r.fin and r.len == 0 and r.seq == una +% 6 * mss);
+    // Without a FIN the rescue is the end of the gap below the last range.
+    var c: Connection = undefined;
+    var d: Connection = undefined;
+    var bufs2: [4][]u8 = undefined;
+    var m: Net = undefined;
+    const una2 = try outstanding(&c, &d, &bufs2, &m, 6, true);
+    defer free(&bufs2);
+    sackTo(&c, m.now, &.{ .{ .left = una2 +% 1000, .right = una2 +% 2000 }, .{ .left = una2 +% 3000, .right = una2 +% 3500 }, .{ .left = una2 +% 3800, .right = una2 +% 6 * @as(u32, c.mss) } });
+    try expect(c.in_recovery);
+    c.rxt_end = una2 +% 3800;
+    c.rescue_end = una2 -% 1;
+    const r2 = c.nextSeg(false).?;
+    try expect(r2.rescue and !r2.fin and r2.seq == una2 +% 3500 and r2.len == 300);
+}
+
+test "recovery begins on what is held, before three repeated acknowledgments" {
+    for ([_]bool{ true, false }) |one_block| {
+        var a: Connection = undefined;
+        var b: Connection = undefined;
+        var bufs: [4][]u8 = undefined;
+        var n: Net = undefined;
+        const una = try outstanding(&a, &b, &bufs, &n, 10, true);
+        defer free(&bufs);
+        const mss: u32 = a.mss;
+        var blocks: [4]tcp.SackBlock = undefined;
+        // One acknowledgment (its predecessors lost) tells of three
+        // segments held, in one range or in three.
+        if (one_block)
+            sackTo(&a, n.now, segBlocks(&a, una, &.{.{ 1, 4 }}, &blocks))
+        else
+            sackTo(&a, n.now, segBlocks(&a, una, &.{ .{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 } }, &blocks));
+        try expect(a.dup_acks == 1 and a.in_recovery);
+        try expectEqual(a.snd_max, a.recover);
+        var out: [1600]u8 = undefined;
+        const len = a.transmit(n.now, &out).?;
+        const s = tcp.parse(out[0..len], A.addr, B.addr).?;
+        try expect(s.seq == una and s.payload.len == mss);
+    }
+    // Without SACK it takes three, as before.
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    var n: Net = undefined;
+    _ = try outstanding(&a, &b, &bufs, &n, 10, false);
+    defer free(&bufs);
+    for (0..2) |_| sackTo(&a, n.now, &.{});
+    try expect(!a.in_recovery);
+    sackTo(&a, n.now, &.{});
+    try expect(a.in_recovery);
+}
+
+test "before recovery, what the peer holds has left the wire: a window of three finds its loss without the timer" {
+    for ([_]bool{ true, false }) |sack| {
+        var a: Connection = undefined;
+        var b: Connection = undefined;
+        var bufs: [4][]u8 = undefined;
+        var n: Net = undefined;
+        const una = try outstanding(&a, &b, &bufs, &n, 3, sack);
+        defer free(&bufs);
+        const mss: u32 = a.mss;
+        var blocks: [4]tcp.SackBlock = undefined;
+        a.cwnd = 3 * mss; // (as after losses)
+        try expectEqual(3 * @as(usize, mss), a.send(pattern[3 * mss .. 6 * mss]));
+        var out: [1600]u8 = undefined;
+        try expect(a.transmit(n.now, &out) == null); // the window is full
+        // 0 is lost; 1, 2 and the new 3 and 4 arrive, each acknowledged.
+        var sent: usize = 0;
+        for (1..5) |k| {
+            if (!sack and k == 4) break; // (without SACK nothing new went: no fourth)
+            sackTo(&a, n.now, if (sack) segBlocks(&a, una, &.{.{ 1, @intCast(k + 1) }}, &blocks) else &.{});
+            while (a.transmit(n.now, &out)) |len| {
+                const s = tcp.parse(out[0..len], A.addr, B.addr).?;
+                if (sack and k < 3) {
+                    // One held, one segment off the wire: a new one goes.
+                    try expectEqual(una +% @as(u32, @intCast(k + 2)) * mss, s.seq);
+                    try expect(!a.in_recovery);
+                }
+                sent += 1;
+                if (sent > 8) return error.TooMany;
+            }
+            if (!sack and k < 3) try expect(sent == 0 and !a.in_recovery);
+        }
+        if (sack) {
+            // Three held above 0: lost, sent again, without a timeout.
+            try expect(a.in_recovery and a.retries == 0);
+            try expect(sent >= 3);
+        } else {
+            // NewReno: nothing new went before recovery; the three there
+            // were bring it here (in a window of two it would wait for
+            // the timer).
+            try expect(a.in_recovery and sent >= 1);
+        }
+    }
+}
+
+test "with SACK every gap goes again in the first round trip; NewReno one a round trip" {
+    for ([_]bool{ true, false }) |sack| {
+        var a: Connection = undefined;
+        var b: Connection = undefined;
+        var bufs: [4][]u8 = undefined;
+        fillPattern();
+        try pair(65536, &a, &b, &bufs);
+        defer free(&bufs);
+        var n: Net = .{ .a = &a, .b = &b };
+        try handshakeSack(&n, 1, 2, sack);
+        const una = a.snd_una;
+        const mss: u32 = a.mss;
+        // Ten segments, three lost: 0, 4 and 7.
+        try expectEqual(10 * @as(usize, mss), a.send(pattern[0 .. 10 * mss]));
+        n.flush();
+        try expectEqual(@as(usize, 10), n.count);
+        var k: usize = 10;
+        while (k > 0) {
+            k -= 1;
+            if (k == 0 or k == 4 or k == 7) {
+                std.mem.copyForwards(Net.Frame, n.frames[k .. n.count - 1], n.frames[k + 1 .. n.count]);
+                n.count -= 1;
+            }
+        }
+        // The seven arrive, each acknowledged; the acknowledgments go
+        // back; what `a` sends in answer is held on the wire, so this is
+        // all it sends in one round trip.
+        while (n.count != 0 and n.frames[0].to_b) {
+            try n.deliver();
+            n.flushFrom(false);
+        }
+        var resent: [16]u32 = undefined;
+        var count: usize = 0;
+        while (true) {
+            var i: usize = 0;
+            while (i < n.count and n.frames[i].to_b) i += 1;
+            if (i == n.count) break; // only `a`'s answers left
+            const f = n.frames[i];
+            std.mem.copyForwards(Net.Frame, n.frames[i .. n.count - 1], n.frames[i + 1 .. n.count]);
+            n.count -= 1;
+            a.receive(n.now, tcp.parse(f.bytes[0..f.len], B.addr, A.addr).?);
+            const had = n.count;
+            n.flushFrom(true);
+            for (n.frames[had..n.count]) |g| {
+                const s = tcp.parse(g.bytes[0..g.len], A.addr, B.addr).?;
+                if (s.payload.len != 0) {
+                    resent[count] = (s.seq -% una) / mss;
+                    count += 1;
+                }
+            }
+        }
+        if (sack) {
+            try expectEqual(@as(usize, 3), count);
+            try expect(resent[0] == 0 and resent[1] == 4 and resent[2] == 7);
+        } else {
+            try expectEqual(@as(usize, 1), count);
+            try expect(resent[0] == 0);
+        }
+        // And everything arrives.
+        for (0..1000) |_| {
+            if (b.readable() == 10 * mss) break;
+            if (!try n.step()) break;
+        }
+        try expectEqual(10 * @as(usize, mss), try readStream(&b, 0));
+    }
+}
+
+test "a timeout in recovery: everything not held is lost, held data is not sent again, and recovery waits" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    var n: Net = undefined;
+    const una = try outstanding(&a, &b, &bufs, &n, 10, true);
+    defer free(&bufs);
+    const mss: u32 = a.mss;
+    var blocks: [4]tcp.SackBlock = undefined;
+    sackTo(&a, n.now, segBlocks(&a, una, &.{ .{ 2, 3 }, .{ 4, 5 }, .{ 6, 7 } }, &blocks));
+    try expect(a.in_recovery);
+    var out: [1600]u8 = undefined;
+    while (a.transmit(n.now, &out) != null) {}
+    // Nothing comes back: the timer.
+    const max = a.snd_max;
+    n.now = a.nextDeadline().?;
+    var len = a.transmit(n.now, &out).?;
+    var s = tcp.parse(out[0..len], A.addr, B.addr).?;
+    try expect(!a.in_recovery and a.cwnd == mss and s.seq == una and s.payload.len == mss);
+    try expectEqual(@as(u8, 3), a.sacked.count); // kept, the first time
+    try expectEqual(max, a.recover);
+    try expect(a.transmit(n.now, &out) == null); // one segment
+    // More held, three repeated acknowledgments: no recovery before what
+    // was sent before the timeout is acknowledged.
+    for (0..3) |i| sackTo(&a, n.now, segBlocks(&a, una, &.{.{ 7, 8 + @as(u32, @intCast(i)) }}, &blocks));
+    try expect(!a.in_recovery and a.dup_acks == 3);
+    // 0 is acknowledged: the window grows to two, and going back sends 1
+    // and skips what the peer holds (2), which still counts as on the
+    // wire (as before RFC 6675: not counting it sent more into the lossy
+    // wire): nothing more.
+    ackTo(&a, n.now, una +% mss);
+    len = a.transmit(n.now, &out).?;
+    s = tcp.parse(out[0..len], A.addr, B.addr).?;
+    try expect(s.seq == una +% mss);
+    try expect(a.transmit(n.now, &out) == null);
+    // 1 came (2 was held): 3 goes, and 5 after the skipped 4.
+    ackTo(&a, n.now, una +% 3 * mss);
+    for ([_]u32{ 3, 5 }) |k| {
+        len = a.transmit(n.now, &out).?;
+        s = tcp.parse(out[0..len], A.addr, B.addr).?;
+        try expect(s.seq == una +% k * mss);
+    }
+    try expect(a.transmit(n.now, &out) == null);
+    try expect(!a.in_recovery);
+    try checkRanges(&a);
+
+    // A timeout with no recovery before it sets the point too.
+    var c: Connection = undefined;
+    var d: Connection = undefined;
+    var bufs2: [4][]u8 = undefined;
+    var m: Net = undefined;
+    const una2 = try outstanding(&c, &d, &bufs2, &m, 4, true);
+    defer free(&bufs2);
+    try expect(!c.in_recovery and c.recover == una2);
+    m.now = c.nextDeadline().?;
+    _ = c.transmit(m.now, &out).?;
+    try expectEqual(c.snd_max, c.recover);
+}
+
+// ---------------------------------------------------------------------
+// D-SACK (RFC 2883), and a FIN that comes out of order
+
+test "D-SACK: a segment that came twice is told first, once (RFC 2883, 4.1.1 to 4.1.3, and a part twice)" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    var n: Net = undefined;
+    const start = try opened(16384, &a, &b, &bufs, &n);
+    defer free(&bufs);
+    var out: [1600]u8 = undefined;
+    // 4.1.1: in order, then the same again (its acknowledgment was lost):
+    // the block is the segment, below the acknowledgment.
+    give(&b, n.now, start, 0, 1000);
+    _ = answer(&b, n.now, &out);
+    give(&b, n.now, start, 0, 1000);
+    var s = answer(&b, n.now, &out).?;
+    try expectEqual(start +% 1000, s.ack);
+    try expectBlocks(s, start, &.{.{ 0, 1000 }});
+    try expect(tcp.Connection.isDsack(s));
+    // Told once: the next acknowledgment has none.
+    give(&b, n.now, start, 1000, 1100);
+    b.setQuickack(true);
+    s = answer(&b, n.now, &out).?;
+    try expect(s.sack_count == 0 and s.ack == start +% 1100);
+    // 4.1.2: held beyond a gap, then part of it again: the part, then
+    // the range that holds it.
+    give(&b, n.now, start, 2000, 3000);
+    _ = answer(&b, n.now, &out);
+    give(&b, n.now, start, 2000, 2500);
+    s = answer(&b, n.now, &out).?;
+    try expectEqual(start +% 1100, s.ack);
+    try expectBlocks(s, start, &.{ .{ 2000, 2500 }, .{ 2000, 3000 } });
+    try expect(tcp.Connection.isDsack(s));
+    // 4.1.3: two held, the older one again: it, the range that holds
+    // it (changed by it, so the newest), then the other.
+    give(&b, n.now, start, 4000, 5000);
+    _ = answer(&b, n.now, &out);
+    give(&b, n.now, start, 2000, 3000);
+    s = answer(&b, n.now, &out).?;
+    try expectBlocks(s, start, &.{ .{ 2000, 3000 }, .{ 2000, 3000 }, .{ 4000, 5000 } });
+    try expect(tcp.Connection.isDsack(s));
+    // A segment that starts before what came in order and goes on: the
+    // part that was here already.
+    give(&b, n.now, start, 1000, 1500);
+    s = answer(&b, n.now, &out).?;
+    try expectEqual(start +% 1500, s.ack);
+    try expectBlocks(s, start, &.{ .{ 1000, 1100 }, .{ 2000, 3000 }, .{ 4000, 5000 } });
+    // Without one, the first block is an ordinary one.
+    give(&b, n.now, start, 6000, 6100);
+    s = answer(&b, n.now, &out).?;
+    try expect(!tcp.Connection.isDsack(s) and s.sack_count == 3);
+    try expectEqual(start +% 6000, s.sack[0].left);
+    try expectEqual(@as(usize, 1500), try readStream(&b, 0));
+}
+
+test "D-SACK: a block that did not fit goes with the next acknowledgment" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    var n: Net = undefined;
+    const start = try opened(16384, &a, &b, &bufs, &n);
+    defer free(&bufs);
+    var out: [1600]u8 = undefined;
+    give(&b, n.now, start, 0, 1000);
+    _ = answer(&b, n.now, &out);
+    give(&b, n.now, start, 0, 1000);
+    // A full segment of data goes first: no room for a block in it.
+    try expectEqual(@as(usize, 2 * b.mss), b.send(pattern[0 .. 2 * b.mss]));
+    var len = b.transmit(n.now, &out).?;
+    var s = tcp.parse(out[0..len], B.addr, A.addr).?;
+    try expect(s.payload.len == b.mss and s.sack_count == 0);
+    try expect(b.dsack != null);
+    len = b.transmit(n.now, &out).?;
+    s = tcp.parse(out[0..len], B.addr, A.addr).?;
+    try expect(s.payload.len == b.mss and s.sack_count == 0);
+    // The next one that has room carries it.
+    b.ack_pending = true;
+    len = b.transmit(n.now, &out).?;
+    s = tcp.parse(out[0..len], B.addr, A.addr).?;
+    try expectBlocks(s, start, &.{.{ 0, 1000 }});
+    try expect(b.dsack == null);
+}
+
+test "D-SACK is recognised by the sender and taken for nothing held" {
+    const ok = tcp.Connection.isDsack;
+    const seg = struct {
+        fn of(ack: u32, blocks: []const tcp.SackBlock) tcp.Segment {
+            var s: tcp.Segment = .{ .src_port = 1, .dst_port = 2, .seq = 0, .ack = ack, .flags = .{ .ack = true }, .window = 100, .sack_count = @intCast(blocks.len) };
+            @memcpy(s.sack[0..blocks.len], blocks);
+            return s;
+        }
+    }.of;
+    try expect(ok(seg(1000, &.{.{ .left = 500, .right = 1000 }}))); // below the acknowledgment
+    try expect(ok(seg(1000, &.{ .{ .left = 2500, .right = 2600 }, .{ .left = 2000, .right = 3000 } }))); // inside the second
+    try expect(!ok(seg(1000, &.{ .{ .left = 3000, .right = 4000 }, .{ .left = 1500, .right = 2000 } })));
+    try expect(!ok(seg(1000, &.{ .{ .left = 2500, .right = 3500 }, .{ .left = 2000, .right = 3000 } }))); // not inside
+    try expect(!ok(seg(1000, &.{.{ .left = 1000, .right = 900 }}))); // reversed
+    try expect(!ok(seg(0xFFFF_FFF0, &.{.{ .left = 0xFFFF_FFF0, .right = 10 }}))); // above, across the wrap
+    try expect(ok(seg(10, &.{.{ .left = 0xFFFF_FFF0, .right = 5 }}))); // below, across it
+
+    // At a connection: no repeated acknowledgment counted, nothing held.
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    var n: Net = undefined;
+    const una = try outstanding(&a, &b, &bufs, &n, 6, true);
+    defer free(&bufs);
+    const mss: u32 = a.mss;
+    var blocks: [4]tcp.SackBlock = undefined;
+    sackTo(&a, n.now, segBlocks(&a, una, &.{.{ 2, 3 }}, &blocks));
+    try expect(a.dup_acks == 1 and a.sacked.count == 1);
+    // Part of what is held, again: told first, inside the second.
+    sackTo(&a, n.now, &.{ .{ .left = una +% 2 * mss, .right = una +% 2 * mss + 100 }, .{ .left = una +% 2 * mss, .right = una +% 3 * mss } });
+    try expect(a.dup_acks == 1 and a.sacked.count == 1);
+    // Data below the acknowledgment, again, and a new range after it.
+    ackTo(&a, n.now, una +% mss);
+    sackTo(&a, n.now, &.{ .{ .left = una, .right = una +% mss }, .{ .left = una +% 4 * mss, .right = una +% 5 * mss } });
+    try expectEqual(@as(u8, 2), a.sacked.count);
+    try checkRanges(&a);
+}
+
+/// One frame off the wire, the `i`th.
+fn takeFrame(n: *Net, i: usize) Net.Frame {
+    const f = n.frames[i];
+    std.mem.copyForwards(Net.Frame, n.frames[i .. n.count - 1], n.frames[i + 1 .. n.count]);
+    n.count -= 1;
+    return f;
+}
+
+/// `f` delivered to whom it is for.
+fn deliverFrame(n: *Net, f: Net.Frame) void {
+    const to = if (f.to_b) n.b else n.a;
+    const from = if (f.to_b) n.a else n.b;
+    to.receive(n.now, tcp.parse(f.bytes[0..f.len], from.local.addr, to.local.addr).?);
+}
+
+/// What `b` answers goes to `a` at once, and what `a` answers to that
+/// waits on the wire.
+fn answersToA(n: *Net) void {
+    n.flushFrom(false);
+    var i: usize = 0;
+    while (i < n.count) {
+        if (n.frames[i].to_b) {
+            i += 1;
+            continue;
+        }
+        deliverFrame(n, takeFrame(n, i));
+        n.flushFrom(true);
+    }
+}
+
+/// Ten segments from `a`; the first one comes last (`late`) or never;
+/// the rest, and every answer, in order. What `a`'s window is then.
+fn firstSegmentLate(late: bool) !struct { cwnd: u32, prior: u32, ssthresh: u32, undone: bool } {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    fillPattern();
+    try pair(65536, &a, &b, &bufs);
+    defer free(&bufs);
+    var n: Net = .{ .a = &a, .b = &b };
+    try handshakeSack(&n, 1, 2, true);
+    const mss: u32 = a.mss;
+    try expectEqual(10 * @as(usize, mss), a.send(pattern[0 .. 10 * mss]));
+    n.flush();
+    try expectEqual(@as(usize, 10), n.count);
+    const first = takeFrame(&n, 0);
+    // The other nine: three held above the first, and `a` recovers.
+    for (0..9) |_| {
+        deliverFrame(&n, takeFrame(&n, 0));
+        answersToA(&n);
+    }
+    try expect(a.in_recovery and a.undo_marker != null);
+    const prior = a.prior_cwnd;
+    try expect(a.cwnd < prior);
+    // `a` sent the first again: it is on the wire.
+    try expectEqual(@as(usize, 1), n.count);
+    const again = takeFrame(&n, 0);
+    try expectEqual(a.snd_una, tcp.parse(again.bytes[0..again.len], A.addr, B.addr).?.seq);
+    if (late) {
+        // The first copy comes after all: everything acknowledged, then
+        // the second copy, which the peer tells of (D-SACK).
+        deliverFrame(&n, first);
+        answersToA(&n);
+        try expect(!a.in_recovery);
+    }
+    deliverFrame(&n, again);
+    answersToA(&n);
+    try expect(!a.in_recovery and a.snd_una == a.snd_max);
+    try expectEqual(10 * @as(usize, mss), try readStream(&b, 0));
+    return .{ .cwnd = a.cwnd, .prior = prior, .ssthresh = a.ssthresh, .undone = a.undo_marker == null };
+}
+
+test "D-SACK undoes a recovery that was not needed; one that was stays" {
+    // The first segment was only late: the copy sent again came twice,
+    // so the window is put back (as Linux does).
+    const late = try firstSegmentLate(true);
+    try expect(late.undone and late.cwnd >= late.prior and late.ssthresh == 0xFFFF_FFFF);
+    // It was lost: nothing comes twice, the window stays halved.
+    const lost = try firstSegmentLate(false);
+    try expect(!lost.undone and lost.cwnd < lost.prior and lost.ssthresh != 0xFFFF_FFFF);
+}
+
+test "D-SACK of a segment the network copied, not one sent again, undoes nothing" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    var n: Net = undefined;
+    const una = try outstanding(&a, &b, &bufs, &n, 10, true);
+    defer free(&bufs);
+    const mss: u32 = a.mss;
+    var blocks: [4]tcp.SackBlock = undefined;
+    // Held: 1 to 3 and 5 to 8; lost: 0 and 4, both sent again.
+    sackTo(&a, n.now, segBlocks(&a, una, &.{ .{ 1, 4 }, .{ 5, 9 } }, &blocks));
+    try expect(a.in_recovery);
+    var out: [1600]u8 = undefined;
+    for ([_]u32{ 0, 4 }) |k| {
+        const len = a.transmit(n.now, &out).?;
+        try expectEqual(una +% k * mss, tcp.parse(out[0..len], A.addr, B.addr).?.seq);
+    }
+    try expect(a.transmit(n.now, &out) == null);
+    try expectEqual(@as(u8, 2), a.undo_retrans);
+    // 2 came twice (the network made a copy): not one sent again.
+    sackTo(&a, n.now, &.{ .{ .left = una +% 2 * mss, .right = una +% 3 * mss }, .{ .left = una +% mss, .right = una +% 4 * mss } });
+    try expect(a.undo_retrans == 2 and a.undo_marker != null and a.in_recovery);
+    // 0 came twice, and is told of twice (the network made a copy of
+    // one of them too, or of the acknowledgment), with 2 between: once.
+    ackTo(&a, n.now, una +% 4 * mss);
+    for ([_]u32{ 0, 2, 0 }) |k| sackTo(&a, n.now, &.{.{ .left = una +% k * mss, .right = una +% (k + 1) * mss }});
+    try expect(a.undo_retrans == 1 and a.undo_marker != null);
+    // Everything acknowledged: the recovery ends, the window halved.
+    ackTo(&a, n.now, una +% 10 * mss);
+    try expect(!a.in_recovery);
+    const halved = a.cwnd;
+    try expect(halved < a.prior_cwnd);
+    // Then 4 came twice too: none of it was needed, and it is undone.
+    sackTo(&a, n.now, &.{.{ .left = una +% 4 * mss, .right = una +% 5 * mss }});
+    try expect(a.undo_marker == null and a.cwnd == a.prior_cwnd and a.ssthresh == a.prior_ssthresh);
+}
+
+test "undone in recovery the window stays when it ends; after a timeout nothing is undone" {
+    for ([_]bool{ false, true }) |timeout| {
+        var a: Connection = undefined;
+        var b: Connection = undefined;
+        var bufs: [4][]u8 = undefined;
+        var n: Net = undefined;
+        const una = try outstanding(&a, &b, &bufs, &n, 10, true);
+        defer free(&bufs);
+        const mss: u32 = a.mss;
+        var blocks: [4]tcp.SackBlock = undefined;
+        sackTo(&a, n.now, segBlocks(&a, una, &.{.{ 1, 4 }}, &blocks));
+        var out: [1600]u8 = undefined;
+        _ = a.transmit(n.now, &out).?; // 0 again
+        const prior = a.prior_cwnd;
+        if (timeout) {
+            n.now = a.nextDeadline().?;
+            _ = a.transmit(n.now, &out).?;
+            try expect(a.cwnd == mss and a.undo_marker == null);
+        }
+        // 0 came, then its copy: told while recovery goes on.
+        ackTo(&a, n.now, una +% 4 * mss);
+        sackTo(&a, n.now, &.{.{ .left = una, .right = una +% mss }});
+        if (timeout) {
+            try expect(a.cwnd < prior and a.ssthresh != 0xFFFF_FFFF);
+            continue;
+        }
+        try expect(a.in_recovery and a.cwnd == prior and a.ssthresh == 0xFFFF_FFFF);
+        // Its end leaves the window as it was put back (not the threshold,
+        // which is "none" again).
+        ackTo(&a, n.now, una +% 10 * mss);
+        try expect(!a.in_recovery and a.cwnd == prior);
+    }
+}
+
+/// The bytes `from..to` of the stream and the FIN after them.
+fn giveFin(c: *Connection, now: u64, start: u32, from: usize, to: usize) void {
+    c.receive(now, .{
+        .src_port = c.remote.port,
+        .dst_port = c.local.port,
+        .seq = start +% @as(u32, @intCast(from)),
+        .ack = c.snd_nxt,
+        .flags = .{ .ack = true, .fin = true },
+        .window = 0xFFFF,
+        .payload = pattern[from..to],
+    });
+}
+
+test "a FIN beyond a gap is kept, taken when the gap is filled; nothing after it is taken" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    var n: Net = undefined;
+    const start = try opened(8192, &a, &b, &bufs, &n);
+    defer free(&bufs);
+    var out: [1600]u8 = undefined;
+    giveFin(&b, n.now, start, 1000, 2000);
+    try expect(b.state == .established and !b.peerClosed());
+    try expectEqual(@as(?u32, start +% 2000), b.fin_seq);
+    try expectHeld(&b, start, &.{.{ 1000, 2000 }});
+    var s = answer(&b, n.now, &out).?;
+    try expect(s.ack == start and s.sack_count == 1);
+    // Data after the FIN: none of it taken.
+    give(&b, n.now, start, 1500, 2500);
+    give(&b, n.now, start, 3000, 3500);
+    try expectHeld(&b, start, &.{.{ 1000, 2000 }});
+    try checkRanges(&b);
+    // The gap filled: everything, then the end.
+    give(&b, n.now, start, 0, 1000);
+    try expect(b.state == .close_wait and b.peerClosed() and b.fin_seq == null);
+    try expectEqual(start +% 2001, b.rcv_nxt);
+    s = answer(&b, n.now, &out).?;
+    try expectEqual(start +% 2001, s.ack);
+    try expectEqual(@as(usize, 2000), try readStream(&b, 0));
+
+    // A FIN alone beyond a gap, and data that fills it exactly up to it.
+    try pairAgain(&a, &b, &bufs);
+    n = .{ .a = &a, .b = &b };
+    try handshake(&n, 0xFFFF_F000, 5000);
+    b.receive(n.now, .{ .src_port = A.port, .dst_port = B.port, .seq = start +% 700, .ack = b.snd_nxt, .flags = .{ .ack = true, .fin = true }, .window = 0xFFFF });
+    try expectEqual(@as(?u32, start +% 700), b.fin_seq);
+    give(&b, n.now, start, 0, 900); // more than there is: up to the FIN
+    try expect(b.state == .close_wait and b.rcv_nxt == start +% 701);
+    try expectEqual(@as(usize, 700), try readStream(&b, 0));
+
+    // A FIN before what is held is not believed (a peer has one end).
+    try pairAgain(&a, &b, &bufs);
+    n = .{ .a = &a, .b = &b };
+    try handshake(&n, 0xFFFF_F000, 5000);
+    give(&b, n.now, start, 3000, 4000);
+    giveFin(&b, n.now, start, 1000, 2000);
+    try expect(b.fin_seq == null);
+    // Nor one beyond the window.
+    b.receive(n.now, .{ .src_port = A.port, .dst_port = B.port, .seq = start +% 8192 + 100, .ack = b.snd_nxt, .flags = .{ .ack = true, .fin = true }, .window = 0xFFFF });
+    try expect(b.fin_seq == null);
+    // One where data holds up to it, after another said elsewhere:
+    // the first stays.
+    giveFin(&b, n.now, start, 4000, 4500);
+    try expectEqual(@as(?u32, start +% 4500), b.fin_seq);
+    giveFin(&b, n.now, start, 4500, 5000);
+    try expectEqual(@as(?u32, start +% 4500), b.fin_seq);
+    b.receive(n.now, .{ .src_port = A.port, .dst_port = B.port, .seq = start +% 6000, .ack = b.snd_nxt, .flags = .{ .ack = true, .fin = true }, .window = 0xFFFF });
+    try expectEqual(@as(?u32, start +% 4500), b.fin_seq);
+    try checkRanges(&b);
 }
 
 // ---------------------------------------------------------------------
@@ -1470,19 +2344,39 @@ test "a window update is sent at once only when it matters" {
     give(&b, now, start, 0, 8192);
     try expectEqual(@as(u16, 0), answer(&b, now, &out).?.window); // full
     var sink: [8192]u8 = undefined;
-    // A little read: the window stays silly small, nothing said.
+    const step: u16 = b.mss; // (less than half the buffer)
+    // A little read: nothing said, and asked, the window is still none:
+    // it is told in whole segments (no silly window, RFC 1122 4.2.3.3).
     try expectEqual(@as(usize, 100), b.recv(sink[0..100]));
     try expect(answer(&b, now, &out) == null);
-    // Half the buffer: the peer, which knows of none, is told.
-    try expectEqual(@as(usize, 4000), b.recv(sink[0..4000]));
-    try expectEqual(@as(u16, 4100), answer(&b, now, &out).?.window);
-    // The rest: the peer knows of more than half the buffer, which keeps
-    // it sending; this goes with the next acknowledgment.
-    try expectEqual(@as(usize, 4092), b.recv(&sink));
+    try expectEqual(@as(usize, 1000), b.recv(sink[0..1000]));
     try expect(answer(&b, now, &out) == null);
+    b.ack_pending = true;
+    try expectEqual(@as(u16, 0), answer(&b, now, &out).?.window);
+    // A segment's room: the peer, which knows of none, is told at once.
+    try expectEqual(@as(usize, 400), b.recv(sink[0..400]));
+    try expectEqual(step, answer(&b, now, &out).?.window);
+    // Half the buffer: twice what it knows, in whole segments.
+    try expectEqual(@as(usize, 2600), b.recv(sink[0..2600]));
+    try expectEqual(2 * step, answer(&b, now, &out).?.window);
+    // The rest: still twice what it knows (it knows less than half).
+    try expectEqual(@as(usize, 4092), b.recv(&sink));
+    try expectEqual(5 * step, answer(&b, now, &out).?.window);
+    // Data comes, a delayed acknowledgment: the window told stays five
+    // segments (8092 bytes of room), its right edge moved on by what came.
     give(&b, now, start, 8192, 8192 + 100);
     try expect(answer(&b, now, &out) == null); // (delayed)
-    try expectEqual(@as(u16, 8192 - 100), answer(&b, b.delack_deadline.?, &out).?.window);
+    const later = answer(&b, b.delack_deadline.?, &out).?;
+    try expectEqual(5 * step, later.window);
+    try expectEqual(start +% 8292, later.ack);
+    // Unread, the room shrinks below a step: what is left of the window
+    // told is told (its edge never moves back), not a new small one.
+    give(&b, now, start, 8292, 8292 + 5 * step - 100);
+    const full = answer(&b, now, &out).?;
+    try expect(full.window == 100 and full.ack == start +% 8292 + 5 * @as(u32, step) - 100);
+    try expectEqual(@as(usize, 8292 + 5 * @as(usize, step) - 100 - 8192), b.recv(sink[0..300]) + b.recv(&sink));
+    b.ack_pending = true;
+    try expectEqual(5 * step, answer(&b, now, &out).?.window);
 }
 
 test "an acknowledgment rides on the data of the answer, and the connection is seen to be interactive" {
@@ -1621,6 +2515,131 @@ test "Minshall: the short tail of a long write goes at once; the next small one 
     try expect(a.transmit(n.now, &out) == null);
     ackTo(&a, n.now, una +% mss + 100);
     try expectEqual(@as(usize, 1), try countData(&a, n.now, &out));
+}
+
+/// An acknowledgment from `b`'s side to `a` up to `ack`, telling `wnd`.
+fn windowTo(a: *Connection, now: u64, ack: u32, wnd: u32) void {
+    a.receive(now, .{
+        .src_port = B.port,
+        .dst_port = A.port,
+        .seq = a.rcv_nxt,
+        .ack = ack,
+        .flags = .{ .ack = true },
+        .window = @intCast(wnd >> a.snd_wscale),
+    });
+}
+
+/// The lengths of the segments of data `c` puts on the wire now.
+fn dataLengths(c: *Connection, now: u64, out: *[1600]u8, lens: []usize) !usize {
+    var k: usize = 0;
+    for (0..64) |_| {
+        const len = c.transmit(now, out) orelse break;
+        const s = tcp.parse(out[0..len], c.local.addr, c.remote.addr).?;
+        if (s.payload.len == 0) continue;
+        lens[k] = s.payload.len;
+        k += 1;
+    }
+    return k;
+}
+
+test "the sender's silly window: a small window waits for the window to open, or the override timer" {
+    for ([_]bool{ true, false }) |sack| {
+        var a: Connection = undefined;
+        var b: Connection = undefined;
+        var bufs: [4][]u8 = undefined;
+        var n: Net = undefined;
+        const una = try outstanding(&a, &b, &bufs, &n, 0, sack);
+        defer free(&bufs);
+        const mss: u32 = a.mss;
+        var out: [1600]u8 = undefined;
+        var lens: [16]usize = undefined;
+        try expect(a.max_sndwnd > 60000);
+        // The peer's window is a segment and a little: a segment goes, the
+        // little does not (more is waiting), and nothing else is out, so
+        // the override timer is set.
+        windowTo(&a, n.now, una, mss + 300);
+        try expectEqual(@as(usize, 3 * mss), a.send(pattern[0 .. 3 * mss]));
+        try expectEqual(@as(usize, 1), try dataLengths(&a, n.now, &out, &lens));
+        try expectEqual(@as(usize, mss), lens[0]);
+        try expect(a.sws_deadline == null); // (something is out: its acknowledgment comes)
+        windowTo(&a, n.now, una +% mss, 300);
+        try expectEqual(@as(usize, 0), try dataLengths(&a, n.now, &out, &lens));
+        const due = a.sws_deadline.?;
+        try expect(due > n.now and due <= n.now + 1000);
+        try expectEqual(@as(?u64, due), a.nextDeadline());
+        // The window opens to a segment: it goes at once, no timer.
+        windowTo(&a, n.now, una +% mss, mss);
+        try expectEqual(@as(usize, 1), try dataLengths(&a, n.now, &out, &lens));
+        try expect(lens[0] == mss and a.sws_deadline == null);
+        // Small again, nothing out after its acknowledgment: at the
+        // override timeout the little goes anyway.
+        windowTo(&a, n.now, una +% 2 * mss, 300);
+        try expectEqual(@as(usize, 0), try dataLengths(&a, n.now, &out, &lens));
+        const t = a.sws_deadline.?;
+        try expectEqual(@as(usize, 0), try dataLengths(&a, t - 1, &out, &lens));
+        try expectEqual(@as(usize, 1), try dataLengths(&a, t, &out, &lens));
+        try expect(lens[0] == 300 and a.sws_deadline == null);
+        // The last of what was written (all there is) is Nagle's to decide.
+        windowTo(&a, t, una +% 2 * mss + 300, mss);
+        try expectEqual(@as(usize, 1), try dataLengths(&a, t, &out, &lens));
+        try expectEqual(@as(usize, mss - 300), lens[0]);
+        // A closed window is still probed, a byte.
+        windowTo(&a, t, una +% 3 * mss, 0);
+        try expectEqual(@as(usize, 2 * mss), a.send(pattern[0 .. 2 * mss]));
+        try expectEqual(@as(usize, 1), try dataLengths(&a, t, &out, &lens));
+        try expectEqual(@as(usize, 1), lens[0]);
+    }
+}
+
+test "the sender's silly window: half the largest window the peer told goes, small as it is" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    fillPattern();
+    try pair(65536, &a, &b, &bufs);
+    defer free(&bufs);
+    var out: [1600]u8 = undefined;
+    var lens: [16]usize = undefined;
+    // A peer with a buffer of 1000 bytes, no options: its window is
+    // never a segment, and half of it is worth sending.
+    b.accept(0, B, A, .{ .src_port = A.port, .dst_port = B.port, .seq = 100, .flags = .{ .syn = true }, .window = 1000, .mss = 1460 }, 7000);
+    _ = answer(&b, 0, &out);
+    b.receive(1, .{ .src_port = A.port, .dst_port = B.port, .seq = 101, .ack = 7001, .flags = .{ .ack = true }, .window = 1000 });
+    try expect(b.state == .established and b.max_sndwnd == 1000);
+    try expectEqual(@as(usize, 3000), b.send(pattern[0..3000]));
+    try expectEqual(@as(usize, 1), try dataLengths(&b, 1, &out, &lens));
+    try expectEqual(@as(usize, 1000), lens[0]);
+    // 600 of it acknowledged, the window as before: 600 more (over half).
+    b.receive(2, .{ .src_port = A.port, .dst_port = B.port, .seq = 101, .ack = 7001 + 600, .flags = .{ .ack = true }, .window = 1000 });
+    try expectEqual(@as(usize, 1), try dataLengths(&b, 2, &out, &lens));
+    try expectEqual(@as(usize, 600), lens[0]);
+    // 300 more: under half, and more waits: not yet.
+    b.receive(3, .{ .src_port = A.port, .dst_port = B.port, .seq = 101, .ack = 7001 + 900, .flags = .{ .ack = true }, .window = 1000 });
+    try expectEqual(@as(usize, 0), try dataLengths(&b, 3, &out, &lens));
+}
+
+test "the sender's silly window: with SACK the fraction of a segment the congestion window grew by waits" {
+    for ([_]bool{ true, false }) |sack| {
+        var a: Connection = undefined;
+        var b: Connection = undefined;
+        var bufs: [4][]u8 = undefined;
+        var n: Net = undefined;
+        _ = try outstanding(&a, &b, &bufs, &n, 4, sack);
+        defer free(&bufs);
+        const mss: u32 = a.mss;
+        var out: [1600]u8 = undefined;
+        var lens: [16]usize = undefined;
+        a.cwnd = 4 * mss + 100;
+        try expectEqual(@as(usize, 2 * mss), a.send(pattern[0 .. 2 * mss]));
+        const k = try dataLengths(&a, n.now, &out, &lens);
+        if (sack) {
+            try expectEqual(@as(usize, 0), k); // a segment's room, or nothing
+        } else {
+            // NewReno sends the fraction: it brings a repeated
+            // acknowledgment, which a window cut small needs.
+            try expect(k == 1 and lens[0] == 100);
+        }
+    }
 }
 
 /// A program at `a` writes a request in two pieces and waits for the
@@ -1825,7 +2844,7 @@ test "a connection made from a cookie: the options carried by the timestamp, dat
     try expectEqual(@as(u4, 3), b.rcv_wscale);
     try expectEqual(@as(u4, 3), a.snd_wscale);
     try expectEqual(@as(u16, 1460 - 12), b.mss);
-    try expectEqual(@as(u32, 256 * 1024), b.snd_wnd);
+    try expectEqual(@as(u32, 181 * 1448), b.snd_wnd); // (256 KiB in whole segments)
     try exchange(&n, 300_000);
     a.close();
     b.close();
