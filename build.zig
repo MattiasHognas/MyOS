@@ -160,7 +160,8 @@ pub fn build(b: *std.Build) void {
         "hugepages",  "rseq",        "memfd",      "fifo",           "inotify",
         "robust",     "view",        "rights",     "ids",        "sockets",
         "hello",      "netgrant",    "unix",       "fat",
-        "messages",   "dns",        "timeouts",   "dotnetdiag",
+        "messages",   "dns",        "timeouts",   "dotnetdiag",     "readiness",
+        "wakeups",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);

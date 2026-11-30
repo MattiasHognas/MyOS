@@ -39,9 +39,12 @@ pub const Pipe = struct {
     readable: WaitQueue = .{},
     /// Writers waiting for room or for the last reader to go.
     writable: WaitQueue = .{},
-    /// Moves on whenever what `state` says may have changed: for
-    /// edge-triggered `epoll`.
-    version: u64 = 0,
+    /// For edge-triggered `epoll`: move on with each edge for the reading
+    /// end (bytes written, the last writer gone or a new one) and for the
+    /// writing end (bytes read, the last reader gone or a new one). A
+    /// read is no new edge for a reader, as on Linux.
+    in_version: u64 = 0,
+    out_version: u64 = 0,
     /// Who waits for it in `poll` and the rest (`readiness.zig`).
     source: readiness.Source = .{},
     /// The FIFO this is the pipe of (`fifo.zig`), 0 for a plain pipe.
@@ -49,9 +52,11 @@ pub const Pipe = struct {
     fifo_id: u64 = 0,
 };
 
-/// The pipe's state may have changed: tell its pollers. With the lock.
-fn moved(p: *Pipe) void {
-    p.version +%= 1;
+/// The pipe's state may have changed, for its reading end, its writing
+/// end or both: tell its pollers. With the lock.
+fn moved(p: *Pipe, for_end: ?End) void {
+    if (for_end != .write) p.in_version +%= 1;
+    if (for_end != .read) p.out_version +%= 1;
     p.source.changed();
 }
 
@@ -61,11 +66,11 @@ fn free(s: *readiness.Source) void {
     heap.allocator.destroy(p);
 }
 
-/// `Pipe.version`, for `epoll`.
-pub fn version(p: *Pipe) u64 {
+/// The edges so far of each end, for `epoll`.
+pub fn versions(p: *Pipe) struct { in: u64, out: u64 } {
     const held = p.lock.acquire();
     defer p.lock.release(held);
-    return p.version;
+    return .{ .in = p.in_version, .out = p.out_version };
 }
 
 pub const ReadResult = union(enum) {
@@ -124,7 +129,7 @@ pub fn openEnd(p: *Pipe, end: End) void {
         .read => p.readers += 1,
         .write => p.writers += 1,
     }
-    moved(p);
+    moved(p, if (end == .read) .write else .read); // for the other end: a reader or writer more
 }
 
 /// How many open files each end has.
@@ -150,7 +155,7 @@ pub fn closeEndKeep(p: *Pipe, end: End) bool {
             if (p.writers == 0) _ = p.readable.wakeAll();
         },
     }
-    moved(p);
+    moved(p, if (end == .read) .write else .read);
     return p.readers == 0 and p.writers == 0;
 }
 
@@ -171,7 +176,7 @@ pub fn closeEnd(p: *Pipe, end: End) void {
                 if (p.writers == 0) _ = p.readable.wakeAll();
             },
         }
-        moved(p);
+        moved(p, if (end == .read) .write else .read);
         break :blk p.readers == 0 and p.writers == 0;
     };
     // Nobody can reach it any more: both ends' last references are gone.
@@ -196,7 +201,7 @@ pub fn read(p: *Pipe, dst: []u8, nonblock: bool) ReadResult {
     p.head = (p.head + n) % SIZE;
     p.len -= n;
     _ = p.writable.wakeAll();
-    moved(p);
+    moved(p, .write); // room: for the writing end only
     return .{ .bytes = n };
 }
 
@@ -220,7 +225,7 @@ pub fn write(p: *Pipe, src: []const u8, nonblock: bool) WriteResult {
     @memcpy(p.buf[0 .. need - first], src[first..need]);
     p.len += need;
     _ = p.readable.wakeAll();
-    moved(p);
+    moved(p, .read);
     return .{ .bytes = need };
 }
 

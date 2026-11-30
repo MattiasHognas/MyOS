@@ -751,6 +751,10 @@ pub const POLL = struct {
     /// The peer has closed its side of a connection (`POLLRDHUP`).
     pub const RDHUP = 0x2000;
     pub const NVAL = 0x020;
+    /// Reported with `IN` and `OUT` when asked for (as Linux's pipes and
+    /// sockets do).
+    pub const RDNORM = 0x040;
+    pub const WRNORM = 0x100;
 };
 
 /// `struct timespec`.
