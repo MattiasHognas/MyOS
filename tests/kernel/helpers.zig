@@ -7524,8 +7524,13 @@ var tcp_poker_waiter: WaitQueue = .{};
 fn tcpPokerBody() void {
     while (!tcp_poker_stop.load(.acquire)) {
         kernel_root.kernel.net.stack.pokeTcp();
-        const until = clock.nanos() + 5_000;
-        while (clock.nanos() < until) std.atomic.spinLoopHint();
+        // Ten microseconds to the next, given to whoever waits for this
+        // CPU. (Every five, spun out here, it kept a CPU for itself and
+        // TCP's thread at its rounds without a pause: a megabyte over
+        // loopback then took up to 15 s, and once in CI more than the
+        // watchdog's 90. Without any pause between pokes it is worse.)
+        const until = clock.nanos() + 10_000;
+        while (clock.nanos() < until and !tcp_poker_stop.load(.acquire)) thread.yield();
     }
     signalDone(&tcp_poker_done, &tcp_poker_waiter);
 }
