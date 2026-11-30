@@ -2820,7 +2820,18 @@ pub fn networkRxFlood() u32 {
         if (got >= FLOOD_COUNT or clock.nanos() - last_at > 500 * std.time.ns_per_ms) break;
     }
     floodSpinnerStop(rx_affinity);
-    const after = virtio_net.stats;
+    // The counts are read with the card's thread at rest: a frame that is
+    // not the flood's (the host's ARP, a late datagram) may have it in the
+    // middle of a round just now, its interrupt off and not yet on again,
+    // which is no "off with no on" (seen once in seven runs under KVM on
+    // a busy machine, 2026-11-30). One that stays off fails below.
+    var after = virtio_net.stats;
+    const settled_by = clock.nanos() + 2 * std.time.ns_per_s;
+    while (clock.nanos() < settled_by) {
+        if (virtio_net.interruptOn() and after.irq_off - before.irq_off == after.irq_on - before.irq_on) break;
+        timer.sleepTicks(1);
+        after = virtio_net.stats;
+    }
     const frames = after.frames - before.frames;
     const interrupts = after.interrupts - before.interrupts;
     kernel_root.print("  flood: {d} of {d} datagrams, {d} frames, {d} interrupts ({d} while {d} frames waited), {d} rounds, {d} at the budget, {d} found after the interrupt was on\n", .{
