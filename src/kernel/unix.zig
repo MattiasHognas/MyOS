@@ -11,6 +11,14 @@
 //! and looks the paths up; what is here knows a path-bound socket by the
 //! number its filesystem entry holds.
 //!
+//! An abstract name is no path, so a view's paths cannot hide it. A
+//! socket bound to one keeps the view of the process that bound it, and
+//! a process with a view reaches (`connect`, `sendto`) only the names
+//! bound in that same view or in one narrowed from it (`view.reaches`, as
+//! Landlock's scope for abstract sockets); any other is not there for it:
+//! `ECONNREFUSED`, as for a name nobody has. A process with no view
+//! reaches all of them. The check is at the socket found, not at the name.
+//!
 //! A stream socket that listens gets a new socket for every `connect`:
 //! the connection is made at once (the client's `connect` returns when
 //! there is room in the listener's queue, as on Linux), and `accept`
@@ -30,6 +38,7 @@
 const std = @import("std");
 
 const heap = @import("heap.zig");
+const kview = @import("view.zig");
 const open_file = @import("open_file.zig");
 const readiness = @import("readiness.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
@@ -168,6 +177,9 @@ pub const Unix = struct {
     /// The next socket in the table of bound ones.
     next: ?*Unix = null,
     bound: bool = false,
+    /// For an abstract name: the view of the process that bound it (a
+    /// reference; null: none), which decides who reaches it.
+    view: ?*kview.View = null,
     /// Files that came with messages not read yet, in the order of their
     /// messages; and (stream) how many bytes were ever put in `buf` and
     /// how many taken out, by which a parcel's message is found.
@@ -316,6 +328,8 @@ pub fn destroy(u: *Unix) void {
     var gone: Gone = .{};
     var unreceived: ?*Parcel = null;
     defer dropParcels(unreceived); // after `gone.finish`, with no lock held
+    var view: ?*kview.View = null;
+    defer if (view) |v| kview.release(v);
     {
         const held = lock.acquire();
         defer lock.release(held);
@@ -327,6 +341,8 @@ pub fn destroy(u: *Unix) void {
         u.parcels_last = null;
         if (u.bound) unbindLocked(u);
         u.bound = false;
+        view = u.view;
+        u.view = null;
         // Whoever writes to it, or waits for it, finds it gone.
         u.eof = true;
         u.broken = true;
@@ -349,9 +365,10 @@ pub fn destroy(u: *Unix) void {
 pub const BindError = error{ AlreadyBound, InUse };
 
 /// Bind `u` to `name`: an abstract name (checked against the others
-/// here), or a path whose filesystem entry the caller has made with the
-/// number `fs_id`.
-pub fn bind(u: *Unix, name: Name, fs_id: u64) BindError!void {
+/// here), bound in the view `view` of the process binding it (kept by the
+/// socket: see the top), or a path whose filesystem entry the caller has
+/// made with the number `fs_id`.
+pub fn bind(u: *Unix, name: Name, fs_id: u64, view: ?*kview.View) BindError!void {
     const held = lock.acquire();
     defer lock.release(held);
     if (u.bound) return error.AlreadyBound;
@@ -360,6 +377,8 @@ pub fn bind(u: *Unix, name: Name, fs_id: u64) BindError!void {
         while (other) |one| : (other = one.next) {
             if (one.name.abstract() and std.mem.eql(u8, one.name.slice(), name.slice())) return error.InUse;
         }
+        if (view) |v| kview.retain(v);
+        u.view = view;
     }
     u.name = name;
     u.fs_id = fs_id;
@@ -375,8 +394,13 @@ pub fn isBound(u: *Unix) bool {
 }
 
 /// Where a `connect` or `sendto` is to go: the socket whose filesystem
-/// entry has this number, or the one bound to this abstract name.
-pub const Target = union(enum) { fs_id: u64, abstract: Name };
+/// entry has this number (the path was looked up in the caller's view),
+/// or the one bound to this abstract name if the caller's view (`from`)
+/// reaches it (see the top).
+pub const Target = union(enum) {
+    fs_id: u64,
+    abstract: struct { name: Name, from: ?*const kview.View },
+};
 
 fn findLocked(target: Target, kind: Kind) ?*Unix {
     var other = bound_list;
@@ -384,7 +408,10 @@ fn findLocked(target: Target, kind: Kind) ?*Unix {
         if (one.kind != kind) continue;
         switch (target) {
             .fs_id => |id| if (one.fs_id == id and id != 0) return one,
-            .abstract => |name| if (one.name.abstract() and std.mem.eql(u8, one.name.slice(), name.slice())) return one,
+            .abstract => |want| if (one.name.abstract() and std.mem.eql(u8, one.name.slice(), want.name.slice())) {
+                // Out of the caller's reach, the name is nobody's for it.
+                return if (kview.reaches(want.from, one.view)) one else null;
+            },
         }
     }
     return null;
