@@ -51,6 +51,7 @@ const user_range = @import("user_range.zig");
 const vfs = @import("vfs.zig");
 const pagecache = @import("pagecache.zig");
 const kview = @import("view.zig");
+const kviewids = @import("viewids.zig");
 const fatfs = @import("fs/fatfs.zig");
 const erofsfs = @import("fs/erofsfs.zig");
 const myfsfs = @import("fs/myfsfs.zig");
@@ -226,6 +227,31 @@ fn sysView(paths_ptr: u64, count: u64) u64 {
     }
     proc.setView(p, list[0..count]) catch |e| return switch (e) {
         error.Wider => err(.PERM),
+        error.OutOfMemory => err(.NOMEM),
+    };
+    return 0;
+}
+
+/// `myos_ids(users, nusers, groups, ngroups)` (MyOS's own): narrow the
+/// users and groups the caller's view lets it take (`viewids.zig`) to the
+/// `nusers` user IDs at `users` and the `ngroups` group IDs at `groups`
+/// (`u32` each). From then on its threads and the children it makes can
+/// take no other, with any privilege: `setuid` and the rest say `EPERM`.
+/// A view of its own, narrowed from the one it had (with its paths; for
+/// abstract Unix-domain names, `view.reaches`). `EPERM` for an ID it may
+/// not take now; `EINVAL` for an empty list, one of more than 16, or
+/// lists that leave out an ID it holds (real, effective, saved, or a
+/// supplementary group); `EFAULT`, `ENOMEM`.
+fn sysViewIds(users_ptr: u64, nusers: u64, groups_ptr: u64, ngroups: u64) u64 {
+    const p = thread.current().process orelse return err(.NOSYS);
+    if (nusers == 0 or nusers > kviewids.MAX or ngroups == 0 or ngroups > kviewids.MAX) return err(.INVAL);
+    var users: [kviewids.MAX]u32 = undefined;
+    var groups: [kviewids.MAX]u32 = undefined;
+    for (0..nusers) |i| users[i] = fromUser(u32, users_ptr + i * 4) orelse return err(.FAULT);
+    for (0..ngroups) |i| groups[i] = fromUser(u32, groups_ptr + i * 4) orelse return err(.FAULT);
+    proc.setViewIds(p, users[0..nusers], groups[0..ngroups]) catch |e| return switch (e) {
+        error.Wider => err(.PERM),
+        error.Invalid, error.Held => err(.INVAL),
         error.OutOfMemory => err(.NOMEM),
     };
     return 0;
@@ -3399,18 +3425,29 @@ fn unixNameToUser(name: kunix.Name, ptr: u64, len_ptr: u64) bool {
     return toUser(len_ptr, @as(u32, @intCast(real)));
 }
 
+/// The calling process's view (`view.zig`); null for none, or for a
+/// kernel thread. Safe to look at for the rest of the call: a narrower
+/// view keeps it.
+fn viewNow() ?*kview.View {
+    const p = thread.current().process orelse return null;
+    return @atomicLoad(?*kview.View, &p.view, .acquire);
+}
+
 /// `bind` of a Unix-domain socket. An abstract name is taken if nobody
-/// has it. A path gets an entry in its filesystem (where the process may
-/// make one: its view, a filesystem that can be written), owned and with
-/// the mode of anything the process makes; `EADDRINUSE` if there is
-/// anything of that name already.
+/// has it, in the process's view: the processes of that view, and of
+/// those narrowed from it, reach it (`unix.zig`). (The names are still
+/// one space: one bound out of the caller's reach is `EADDRINUSE` too.)
+/// A path gets an entry in its filesystem (where the process may make
+/// one: its view, a filesystem that can be written), owned and with the
+/// mode of anything the process makes; `EADDRINUSE` if there is anything
+/// of that name already.
 fn unixBind(u: *kunix.Unix, addr: u64, len: u64) u64 {
     if (kunix.isBound(u)) return err(.INVAL);
     switch (unixAddress(addr, len)) {
         .err => |e| return e,
         .unnamed => return err(.INVAL), // (Linux gives it a name of its own choosing: not yet)
         .abstract => |name| {
-            kunix.bind(u, name, 0) catch |e| return switch (e) {
+            kunix.bind(u, name, 0, viewNow()) catch |e| return switch (e) {
                 error.InUse => err(.ADDRINUSE),
                 error.AlreadyBound => err(.INVAL),
             };
@@ -3434,7 +3471,7 @@ fn unixBind(u: *kunix.Unix, addr: u64, len: u64) u64 {
             if (thread.current().process) |p| vfs.setMode(given.text, createMode(p, 0o777)) catch {};
             ownCreated(given.text);
             kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
-            kunix.bind(u, name, id) catch {
+            kunix.bind(u, name, id, null) catch {
                 vfs.unlink(given.text) catch {};
                 return err(.INVAL);
             };
@@ -3444,13 +3481,15 @@ fn unixBind(u: *kunix.Unix, addr: u64, len: u64) u64 {
 }
 
 /// Where a `connect` or a `sendto` of the Unix domain is to go: the
-/// socket bound to the abstract name, or to the path (looked up as any
-/// path is: `ENOENT` for none, `ECONNREFUSED` for what is no socket).
+/// socket bound to the abstract name if the process's view reaches it
+/// (`ECONNREFUSED` otherwise, as for a name nobody has: `unix.zig`), or
+/// to the path (looked up as any path is: `ENOENT` for none,
+/// `ECONNREFUSED` for what is no socket).
 fn unixTarget(addr: u64, len: u64) union(enum) { target: kunix.Target, err: u64 } {
     switch (unixAddress(addr, len)) {
         .err => |e| return .{ .err = e },
         .unnamed => return .{ .err = err(.INVAL) },
-        .abstract => |name| return .{ .target = .{ .abstract = name } },
+        .abstract => |name| return .{ .target = .{ .abstract = .{ .name = name, .from = viewNow() } } },
         .path => {
             var given = switch (Path.from(CWD, addr + 2)) {
                 .path => |p| p,
@@ -5976,6 +6015,7 @@ fn dispatchCall(f: *arch.Frame) void {
         Sys.getppid => if (thread.current().process) |me| proc.parentPid(me) else err(.NOSYS),
         Sys.myos_rights => sysRights(f.rdi, f.rsi),
         Sys.myos_net => sysNet(f.rdi, f.rsi),
+        Sys.myos_ids => sysViewIds(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.myos_view => sysView(f.rdi, f.rsi),
         Sys.clone3 => sysClone3(f),
         Sys.sched_setaffinity => sysSchedSetAffinity(f.rdi, f.rsi, f.rdx),
