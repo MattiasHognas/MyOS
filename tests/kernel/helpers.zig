@@ -2317,9 +2317,22 @@ pub fn quiesce() void {
         if (threadsAlive() <= alive_at_start) return;
         thread.yield();
     }
+    // More threads than at the start still: the test's own on their way
+    // out, or threads the kernel started in this case and keeps (a
+    // filesystem's committer at its first mount, the cache's I/O threads).
+    // The second kind never go, and waiting the whole second for them, in
+    // every case that mounts something first, was seconds of every run.
+    // So: until the number has stood still for five ticks with no thread
+    // on its way out, or a second at the most.
+    var alive = threadsAlive();
+    var still: usize = 0;
     for (0..50) |_| {
-        if (threadsAlive() <= alive_at_start) return;
+        if (alive <= alive_at_start) return;
         timer.sleepTicks(1);
+        const now = threadsAlive();
+        still = if (now == alive and settled()) still + 1 else 0;
+        alive = now;
+        if (still >= 5) return;
     }
 }
 
@@ -4723,9 +4736,19 @@ fn schedulingCpus() usize {
 /// Sleep until memory is back to `before` (threads that have exited are
 /// freed by whichever CPU switches threads next). False if it never is.
 pub fn untilFootprint(before: Footprint) bool {
+    // False as soon as it has stood still, away from `before`, for ten
+    // ticks: it is not on its way back then. (A case's first run, which
+    // is there to have the kernel take what it keeps, waited out all 200
+    // ticks before: four seconds of every such case.)
+    var last = footprint();
+    var still: usize = 0;
     for (0..200) |_| {
-        if (footprint().eql(before)) return true;
+        if (last.eql(before)) return true;
         timer.sleepTicks(1);
+        const now = footprint();
+        still = if (now.eql(last)) still + 1 else 0;
+        last = now;
+        if (still >= 10) return last.eql(before);
     }
     return false;
 }
