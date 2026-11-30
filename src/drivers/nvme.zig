@@ -1,22 +1,30 @@
-//! NVMe driver: one admin queue pair, one I/O queue pair, namespace 1.
+//! NVMe driver: one admin queue pair, an I/O queue pair per CPU,
+//! namespace 1.
+//!
+//! **Queues.** A CPU submits to its own I/O queue pair (CPU i to queue
+//! i, `nvme_cmd.queueForCpu`): one per CPU up to the number the
+//! controller grants (Set Features, Number of Queues) and at most
+//! `nvme_cmd.MAX_IO_QUEUES`, shared round again on a machine with more
+//! CPUs. Each queue's completions interrupt through an MSI-X entry of its
+//! own, sent to the queue's CPU, where the table has enough entries; with
+//! fewer, queues share entries (`nvme_cmd.vectorEntry`), and with one,
+//! the admin queue's. Until the other CPUs are up (`spreadInterrupts`)
+//! every entry goes to the boot CPU.
 //!
 //! **Commands in flight.** A queue pair has 64 entries and up to 63
 //! commands in flight, each under a command ID of its own
 //! (`nvme_cmd.Slots`): a thread takes an ID, puts its command in the
 //! submission queue, rings the doorbell and sleeps until the completion
-//! with that ID has come, so threads on several CPUs do not wait for each
-//! other's I/O. With one fewer command than entries neither queue can
-//! fill: each command in flight takes at most one submission entry (until
-//! the controller fetches it) and one completion entry. A queue's state
-//! is behind its spinlock (`nvme_queue` in `docs/locking.md`), never held
-//! across a sleep.
+//! with that ID has come, so threads do not wait for each other's I/O.
+//! With one fewer command than entries neither queue can fill. A queue's
+//! state is behind its spinlock (`nvme_queue` in `docs/locking.md`),
+//! never held across a sleep, and never two queues' at once.
 //!
-//! **Completions by interrupt.** Each queue's completions raise an MSI-X
-//! vector of its own (entry 0 for the admin queue, 1 for the I/O queue,
-//! both to the boot CPU). The handler takes the queue's new completions
-//! and wakes the threads whose commands they end; that is all it does.
-//! Until `useInterrupts` (once the timer runs, the waits need it), and on
-//! a controller without MSI-X, the issuing thread polls instead: at boot
+//! **Completions by interrupt.** The handler of a CPU takes the new
+//! completions of the queues whose interrupts go to it and wakes the
+//! threads whose commands they end; that is all it does. Until
+//! `useInterrupts` (once the timer runs, the waits need it), and on a
+//! controller without MSI-X, the issuing thread polls instead: at boot
 //! that is the controller's setup and the partition table.
 //!
 //! **DMA.** A transfer of up to `max_blocks` blocks (MDTS, at most 2 MiB)
@@ -27,29 +35,71 @@
 //! entries, when a transfer spans more than two pages, is a page of its
 //! own for the command. Only a buffer that does not start on a multiple
 //! of four bytes, which PRP entries cannot point at, goes through a
-//! bounce page, a page at a time. Buffers must be kernel memory: a user
-//! page could be unmapped while the controller writes to it.
+//! bounce page, a page at a time, its pages looked up the same way.
+//! Buffers must be kernel memory: a user page could be unmapped while the
+//! controller writes to it.
 //!
-//! **Failure.** A command that does not complete within `timeout_ms`
-//! (30 s, Linux's), a controller that reports a fatal status (CSTS.CFS)
-//! or stops being ready, and a completion for a command that is not in
-//! flight all end the same way: the controller is stopped from touching
-//! memory (bus mastering off in its PCI command register, then CC.EN
-//! cleared), every command in flight fails, and so does every later one
-//! (`error.Failed`). No reset and retry: the device is marked failed, and
-//! the memory it was given can be reused because it can no longer write
-//! to it. Only after that does a waiting thread return, so a buffer is
-//! never given back while the controller may still write to it.
+//! **Errors and recovery** (as Linux does it; only the ABI binds, and
+//! there is none here: what a caller sees is the block layer's errors).
+//! A status is decided by `nvme_cmd.decide`: success; a status with Do
+//! Not Retry fails the request; any other is sent again, up to
+//! `nvme_cmd.MAX_RETRIES` times, and only then fails it. So a request
+//! fails once, with one error, or not at all: an error the driver gets
+//! past never reaches the page cache and the filesystems, which keep an
+//! error once they have seen it.
+//!
+//! A command that does not complete in `timeout_ms` (30 s, Linux's I/O
+//! timeout) is aborted (an Abort command for it) and given as long again;
+//! if it still has not completed, or an admin command takes longer than
+//! `admin_timeout_ms` (60 s, Linux's), or the controller reports a fatal
+//! status (CSTS.CFS), stops being ready, or posts a completion for a
+//! command not in flight, the controller is reset (`recover`):
+//!
+//!  1. Bus mastering off, read back: from here the controller can no
+//!     longer write to memory, and whatever it wrote before has landed.
+//!     CC.EN cleared.
+//!  2. Each queue, under its lock: the completions that did land are
+//!     taken as usual; every command still in flight is ended with
+//!     `DRIVER_RESET` and its thread woken; the completion queue is
+//!     zeroed and both cursors start again.
+//!  3. CSTS.RDY clear; bus mastering on; the admin queue programmed and
+//!     the controller enabled; namespace 1 identified again and checked
+//!     unchanged; Set Features and the same I/O queues created again.
+//!
+//! A thread whose command ended with `DRIVER_RESET` sends it again, once
+//! the controller is live, as a retry; no command is started while it is
+//! being reset. A command thus ends exactly once in every incarnation it
+//! is sent in: by its completion (taken once: its ID is in flight until
+//! its thread has read the status) or by the reset, never both, as the
+//! reset ends only what is still in flight after the controller can no
+//! longer complete anything. What the controller did of a command it
+//! never completed (a write, perhaps done) is done again in full: reads
+//! and writes are the same when repeated, and the callers never have two
+//! writes to the same blocks in flight at once (the page cache writes a
+//! page back once at a time). A Flush sent again after the reset covers
+//! the writes completed before it, which a controller reset does not
+//! take from the controller's cache. Only a reset that fails (the
+//! controller does not come back ready, a command of the reset itself
+//! fails or times out) gives the controller up: bus mastering off, CC.EN
+//! cleared, every command in flight and every later one fails
+//! (`error.Failed`), and the memory it was given can be reused because it
+//! can no longer write to it. So does a controller that no longer answers
+//! at all (CSTS all ones). Only after that does a waiting thread return,
+//! so a buffer is never given back while the controller may still write
+//! to it.
 //!
 //! The hardware-independent half (command layout, PRP lists, Identify
-//! data, queue arithmetic, command IDs, status codes) is `nvme_cmd.zig`.
-//! The block layer sees the disk through `nvme_block.zig`.
+//! data, queue arithmetic, command IDs, status codes, the retry policy,
+//! the queues and vectors for the CPUs) is `nvme_cmd.zig`. The block layer
+//! sees the disk through `nvme_block.zig`.
 
 const std = @import("std");
 const build_options = @import("build_options");
 
 const apic = @import("../arch/x86_64/apic.zig");
+const cpu = @import("../arch/x86_64/cpu.zig");
 const idt = @import("../arch/x86_64/idt.zig");
+const percpu = @import("../arch/x86_64/percpu.zig");
 const vmm = @import("../arch/x86_64/vmm.zig");
 const pmm = @import("../kernel/pmm.zig");
 const clock = @import("../kernel/clock.zig");
@@ -62,7 +112,10 @@ const cmd = @import("nvme_cmd.zig");
 
 const log = std.log.scoped(.nvme);
 
-/// The interrupt vectors of the admin and the I/O queue's completions.
+/// The interrupt vectors: MSI-X entry 0 (the admin queue, and every queue
+/// where there is no other entry), and the entries of the I/O queues.
+/// The same vector on every CPU: the handler looks at the queues whose
+/// interrupts go to the CPU it runs on.
 pub const ADMIN_VECTOR: u8 = 57;
 pub const IO_VECTOR: u8 = 58;
 
@@ -88,13 +141,17 @@ pub const Error = error{
     OutOfRange,
     /// The controller says the namespace cannot be written.
     ReadOnly,
-    /// The controller failed the command.
+    /// The controller failed the command, and sending it again did not
+    /// help or was not allowed.
     Io,
     /// The controller has been given up on (`failed`).
     Failed,
     /// No page for a PRP list or a bounce page.
     OutOfMemory,
 };
+
+/// No first block: a command that is not a read or a write.
+const NO_TAG = std.math.maxInt(u64);
 
 /// A submission/completion queue pair and the commands in flight on it.
 const Queue = struct {
@@ -115,12 +172,20 @@ const Queue = struct {
     /// Threads waiting for a command ID to be free.
     free_slot: WaitQueue = .{},
     lock: SpinLock = .{ .rank = .nvme_queue },
+    /// The MSI-X entry its completions interrupt through, and the CPU
+    /// (number) that entry goes to, whose interrupt handler takes them.
+    /// `irq_cpu` is read by the handler without the lock.
+    msix_entry: u16 = 0,
+    irq_cpu: u32 = 0,
+    /// The first block of each command in flight that reads or writes
+    /// (`NO_TAG` for others): what the test kernel's faults are aimed by.
+    tag: [SLOTS]u64 = @splat(NO_TAG),
+    /// Commands submitted on it.
+    commands: u64 = 0,
     /// Completions taken by the interrupt handler, and by a waiting
     /// thread (polling, or after a wait that ran out first).
     by_interrupt: u64 = 0,
     by_waiter: u64 = 0,
-    /// The most commands that were in flight at once.
-    peak_in_flight: u16 = 0,
 };
 
 var regs: usize = 0;
@@ -128,14 +193,56 @@ var device: pci.Device = undefined;
 var dstrd: u4 = 0;
 var ready_timeout_ms: u64 = 500;
 var admin: Queue = undefined;
-var io: Queue = undefined;
-/// The I/O queue exists (its interrupt handler may look at it).
+var io_queues: [cmd.MAX_IO_QUEUES]Queue = undefined;
+/// The I/O queues made (`io_queues[0..io_count]`); set once, at `init`.
+var io_count: u16 = 0;
+/// The I/O queues exist (the interrupt handler may look at them).
 var io_ready: bool = false;
-var have_msix: bool = false;
+var msix_table: ?msix.Table = null;
 /// Waits sleep until an interrupt instead of polling (`useInterrupts`).
 var interrupts_on: bool = false;
-var failed_flag: std.atomic.Value(bool) = .init(false);
 var volatile_cache: bool = false;
+/// Namespace 1 as `init` found it; a reset checks it is still so.
+var namespace: cmd.Namespace = .{ .blocks = 0, .block_size = 0 };
+
+/// Where the controller stands. Commands are started only while it is
+/// `live`; while it is `resetting` only the reset's own.
+const State = enum(u8) { live, resetting, failed };
+var state: std.atomic.Value(State) = .init(.live);
+/// Counts the resets begun. A thread that saw generation g when it
+/// submitted knows a reset since then has ended its command.
+var generation: std.atomic.Value(u32) = .init(0);
+
+/// Why the controller is to be reset or given up on.
+const Why = enum(u8) {
+    none,
+    timeout,
+    admin_timeout,
+    fatal,
+    not_ready,
+    bad_completion,
+    gone,
+    asked,
+
+    fn text(w: Why) []const u8 {
+        return switch (w) {
+            .none => "",
+            .timeout => "a command timed out, and its abort did not end it",
+            .admin_timeout => "an admin command timed out",
+            .fatal => "it reports a fatal status (CSTS.CFS)",
+            .not_ready => "it stopped being ready",
+            .bad_completion => "a completion for a command that is not in flight",
+            .gone => "it no longer answers",
+            .asked => "a reset was asked for",
+        };
+    }
+};
+/// A problem seen where nothing can be done about it (the interrupt
+/// handler, a waiting thread holding a queue's lock): the next thread
+/// that can resets the controller (`recover`), or gives it up.
+var wanted: std.atomic.Value(Why) = .init(.none);
+/// Threads waiting for a reset to end; under `admin.lock`.
+var reset_done: WaitQueue = .{};
 
 /// Logical block size of namespace 1, in bytes. Valid after `init`.
 pub var sector_size: u32 = 512;
@@ -143,14 +250,37 @@ pub var sector_size: u32 = 512;
 pub var sector_count: u64 = 0;
 /// The most blocks one command moves (MDTS, at most 2 MiB). Valid after `init`.
 pub var max_blocks: u32 = 1;
-/// How long a command may take before the controller is given up on:
-/// Linux's default for I/O (`nvme_core.io_timeout`). Tests lower it.
+/// How long an I/O command may take before it is aborted, and as long
+/// again before the controller is reset: Linux's default
+/// (`nvme_core.io_timeout`). Tests lower it.
 pub var timeout_ms: u64 = 30_000;
-/// Test kernel only: put commands in the submission queue without
-/// ringing its doorbell, so they never start (the timeout's test).
+/// The same for admin commands, which go straight to a reset: Linux's
+/// (`nvme_core.admin_timeout`). Tests lower it.
+pub var admin_timeout_ms: u64 = 60_000;
+/// Test kernel only: put I/O commands in the submission queue without
+/// ringing its doorbell, so they never start (until another command's
+/// doorbell, or the reset, which drops them).
 pub var hold_doorbell: bool = false;
+/// Test kernel only: a reset fails after the controller has stopped, as
+/// if it did not come back.
+pub var fail_reinit: bool = false;
+/// Test kernel only: the next reset turns `hold_doorbell` off (`resetNow`).
+var hold_ends_at_reset: bool = false;
+/// The most I/O queue pairs there are (`nvme_cmd.MAX_IO_QUEUES`).
+pub const max_io_queues = cmd.MAX_IO_QUEUES;
 /// Flush commands sent.
 pub var flushes: std.atomic.Value(u64) = .init(0);
+/// Commands sent again (`nvme_cmd.decide`), Abort commands sent,
+/// controller resets, and requests failed (each counted once, with the
+/// error its caller got).
+pub var retries: std.atomic.Value(u64) = .init(0);
+pub var aborts: std.atomic.Value(u64) = .init(0);
+pub var resets: std.atomic.Value(u64) = .init(0);
+pub var failures: std.atomic.Value(u64) = .init(0);
+
+/// Commands in flight on all queues, and the most there were at once.
+var in_flight: std.atomic.Value(u32) = .init(0);
+var peak_in_flight: std.atomic.Value(u32) = .init(0);
 
 /// Return a pointer to the 32-bit controller register at byte offset `off`.
 pub fn reg32(off: usize) *volatile u32 {
@@ -164,7 +294,7 @@ fn reg64(off: usize) *volatile u64 {
 
 /// True once the controller has been given up on.
 pub fn failed() bool {
-    return failed_flag.load(.acquire);
+    return state.load(.acquire) == .failed;
 }
 
 /// Set up queue pair `qid` (0 = admin) in `q`, in place: its memory and
@@ -186,17 +316,36 @@ fn makeQueue(q: *Queue, qid: u16) error{OutOfMemory}!void {
     };
 }
 
+/// The admin queue and the I/O queues made.
+fn queueCount() usize {
+    return 1 + @as(usize, if (io_ready) io_count else 0);
+}
+
+fn queueAt(i: usize) *Queue {
+    return if (i == 0) &admin else &io_queues[i - 1];
+}
+
+/// Note a problem to be dealt with (`wanted`); the first reason stays.
+fn want(why: Why) void {
+    _ = wanted.cmpxchgStrong(.none, why, .acq_rel, .acquire);
+}
+
 /// Take the new completions of `q` and wake the threads whose commands
 /// they end. `q.lock` is held. A completion for a command that is not in
-/// flight fails the controller.
+/// flight asks for a reset, and wakes every thread waiting on `q` to do it.
 fn reapLocked(q: *Queue, by_interrupt: bool) void {
     if (failed()) return; // its queues are not looked at any more
     const r = cmd.reap(q.cq[0..QSIZE], &q.cq_cursor, &q.slots, q.id);
     if (r.consumed != 0) q.cq_db.* = q.cq_cursor.head;
-    const n = @popCount(r.completed);
+    var done = r.completed;
+    if (build_options.is_test) done = injectFaults(q, done);
+    const n = @popCount(done);
     if (by_interrupt) q.by_interrupt += n else q.by_waiter += n;
-    wakeSet(q, r.completed);
-    if (r.bad) failLocked(q, "a completion for a command that is not in flight");
+    wakeSet(q, done);
+    if (r.bad) {
+        want(.bad_completion);
+        wakeSet(q, busySet(q));
+    }
 }
 
 /// Wake the threads waiting for the command IDs in `set`.
@@ -205,33 +354,39 @@ fn wakeSet(q: *Queue, set_in: u64) void {
     while (set != 0) : (set &= set - 1) _ = q.waiters[@ctz(set)].wakeAll();
 }
 
-/// Give up on the controller (see the file's comment), with `q.lock`
-/// held: stop it from touching memory, then fail every command in flight
-/// on `q`. Commands on the other queue fail when their threads next look
-/// (`waitFor`).
-fn failLocked(q: *Queue, why: []const u8) void {
-    if (!failed_flag.swap(true, .acq_rel)) {
-        // Bus mastering off, read back: the write has reached the device,
-        // and whatever it wrote to memory before has landed (a read's
-        // completion does not pass the device's earlier writes).
-        // Configuration space is not touched by anyone else after boot.
-        pci.write16(device, 0x04, pci.read16(device, 0x04) & ~@as(u16, 1 << 2));
-        _ = pci.read16(device, 0x04);
-        reg32(CC).* = reg32(CC).* & ~@as(u32, 1);
-        log.err("controller given up on: {s}; nvme0n1 fails every request from now on", .{why});
+/// The command IDs in flight on `q`.
+fn busySet(q: *const Queue) u64 {
+    var set: u64 = 0;
+    for (q.slots.state, 0..) |st, i| {
+        if (st == .busy) set |= @as(u64, 1) << @intCast(i);
     }
-    wakeSet(q, q.slots.finishAll(cmd.DRIVER_ABORTED));
+    return set;
+}
+
+/// End every command in flight on `q` with `status`, `q.lock` held, and
+/// wake their threads and those waiting for a command ID.
+fn endAllLocked(q: *Queue, status: u16) void {
+    wakeSet(q, q.slots.finishAll(status));
     _ = q.free_slot.wakeAll();
 }
 
-/// Check the controller's status; fail it if it is not ready and well.
-fn checkHealth(q: *Queue) void {
-    switch (cmd.health(reg32(CSTS).*)) {
-        .ready => {},
-        .not_ready => failLocked(q, "it stopped being ready"),
-        .fatal => failLocked(q, "it reports a fatal status (CSTS.CFS)"),
-        .gone => failLocked(q, "it no longer answers"),
-    }
+/// Bus mastering off in the PCI command register, read back: the write
+/// has reached the device, and whatever it wrote to memory before has
+/// landed (a read's completion does not pass the device's earlier
+/// writes). Configuration space is not touched by anyone else after boot.
+fn stopDma() void {
+    pci.write16(device, 0x04, pci.read16(device, 0x04) & ~@as(u16, 1 << 2));
+    _ = pci.read16(device, 0x04);
+}
+
+/// What CSTS says is wrong with the controller, or `.none`.
+fn healthProblem() Why {
+    return switch (cmd.health(reg32(CSTS).*)) {
+        .ready => .none,
+        .not_ready => .not_ready,
+        .fatal => .fatal,
+        .gone => .gone,
+    };
 }
 
 /// How long a thread sleeps at most before it looks at the queue itself
@@ -240,17 +395,31 @@ const WAIT_SLICE_TICKS = timer.HZ;
 /// How often a polling thread reads the controller's status.
 const HEALTH_POLL_NS = 10 * std.time.ns_per_ms;
 
-/// Sleep (or poll) with `q.lock` held until command `cid` is done: it
-/// completed, or the controller was given up on (also for its timeout).
-/// Returns its status.
-fn waitFor(q: *Queue, cid: u16) u16 {
-    const deadline = clock.nanos() + timeout_ms * std.time.ns_per_ms;
+const Wait = enum {
+    /// The command ended (completed, or ended by a reset or the controller
+    /// given up).
+    done,
+    /// Its time ran out.
+    timed_out,
+    /// The controller is to be reset (`wanted`).
+    broken,
+};
+
+/// Sleep (or poll) with `q.lock` held until command `cid` is done, its
+/// `deadline` (`clock.nanos`) passes, or the controller is found broken.
+/// `in_reset`: a command of the reset itself, which is waited for while
+/// the controller is being reset; others do not time out then (the reset
+/// ends them).
+fn waitFor(q: *Queue, cid: u16, deadline: u64, in_reset: bool) Wait {
     var next_health = clock.nanos() + HEALTH_POLL_NS;
     while (!q.slots.isDone(cid)) {
-        if (failed()) {
-            failLocked(q, "");
+        const st = state.load(.acquire);
+        if (st == .failed) {
+            endAllLocked(q, cmd.DRIVER_ABORTED); // (`giveUp` has, or is about to)
             break;
         }
+        const looking = in_reset or st == .live;
+        if (looking and !in_reset and wanted.load(.acquire) != .none) return .broken;
         if (interrupts_on) {
             const left_ms = (deadline -| clock.nanos()) / std.time.ns_per_ms;
             _ = q.waiters[cid].waitTimeout(&q.lock, @min(WAIT_SLICE_TICKS, timer.msToTicks(left_ms) + 1));
@@ -263,28 +432,31 @@ fn waitFor(q: *Queue, cid: u16) u16 {
         reapLocked(q, false);
         if (q.slots.isDone(cid)) break;
         const now = clock.nanos();
-        if (interrupts_on or now >= next_health) {
+        if (looking and (interrupts_on or now >= next_health)) {
             next_health = now + HEALTH_POLL_NS;
-            checkHealth(q);
-            if (q.slots.isDone(cid)) break;
+            const problem = healthProblem();
+            if (problem != .none) {
+                want(problem);
+                return .broken;
+            }
         }
-        if (now >= deadline) failLocked(q, "a command timed out");
+        if (looking and now >= deadline) return .timed_out;
     }
-    return q.slots.status[cid];
+    return .done;
 }
 
-/// A free command ID on `q`, waiting for one if all are in flight.
-/// `q.lock` is held.
-fn takeSlot(q: *Queue) Error!u16 {
+/// A free command ID on `q`, waiting for one if all are in flight; null
+/// if no command may be started now (the controller is being reset or
+/// was given up, or is to be reset). `q.lock` is held.
+fn takeSlot(q: *Queue, in_reset: bool) ?u16 {
     while (true) {
-        if (failed()) return error.Failed;
-        if (q.slots.take()) |cid| {
-            q.peak_in_flight = @max(q.peak_in_flight, q.slots.in_use);
-            return cid;
-        }
+        const st = state.load(.acquire);
+        if (st == .failed) return null;
+        if (!in_reset and (st != .live or wanted.load(.acquire) != .none)) return null;
+        if (q.slots.take()) |cid| return cid;
         if (interrupts_on) {
-            // Each command in flight ends by its completion or the
-            // controller's failure, which both wake this queue.
+            // Each command in flight ends by its completion, a reset or
+            // the controller given up, which all wake this queue.
             _ = q.free_slot.waitTimeout(&q.lock, WAIT_SLICE_TICKS);
         } else {
             q.lock.drop();
@@ -295,78 +467,364 @@ fn takeSlot(q: *Queue) Error!u16 {
     }
 }
 
-/// Submit `c` on `q` (its command ID is filled in) and wait for it to end.
-/// Every return is after the controller is done with the command's
-/// memory: it completed, or the controller can no longer touch memory.
-fn execute(q: *Queue, c_in: cmd.Sqe) Error!void {
+/// The status and DW0 a command ended with.
+const Ended = struct { status: u16, result: u32 };
+
+/// Send `c_in` once on `q` (its command ID filled in) and wait until it
+/// has ended, dealing with its timeout (abort, then reset) and with a
+/// broken controller (reset) on the way. Returns null if it could not be
+/// started (the controller is not live); else every return is after the
+/// controller is done with the command's memory: it completed, or a reset
+/// or the controller given up ended it, when it can no longer touch memory.
+fn attempt(q: *Queue, c: *const cmd.Sqe, in_reset: bool) ?Ended {
     const held = q.lock.acquire();
     defer q.lock.release(held);
-    const cid = try takeSlot(q);
-    var c = c_in;
+    const cid = takeSlot(q, in_reset) orelse return null;
+    const gen = generation.load(.acquire);
+    submit(q, c, cid);
+    const limit_ms = if (q.id == 0) admin_timeout_ms else timeout_ms;
+    var abort_sent = false;
+    while (true) {
+        const w = waitFor(q, cid, clock.nanos() + limit_ms * std.time.ns_per_ms, in_reset);
+        if (w == .done) break;
+        stalled(q, cid, w, in_reset, gen, &abort_sent);
+    }
+    return finish(q, cid);
+}
+
+/// Put `c_in` in `q` under command ID `cid` and ring the doorbell;
+/// `q.lock` is held. (Apart from `attempt`, so that its frame is not on
+/// the stack while the thread waits.)
+noinline fn submit(q: *Queue, c_in: *const cmd.Sqe, cid: u16) void {
+    var c = c_in.*;
     c.cdw0 = (c.cdw0 & 0xFFFF) | (@as(u32, cid) << 16);
+    q.tag[cid] = tagOf(c);
     q.sq[q.sq_cursor.push()] = c;
+    q.commands += 1;
+    const now_in_flight = in_flight.fetchAdd(1, .monotonic) + 1;
+    _ = peak_in_flight.fetchMax(now_in_flight, .monotonic);
     // The entry is written before the doorbell (x86 keeps stores in order,
     // also to uncached memory).
-    if (!(build_options.is_test and hold_doorbell)) q.sq_db.* = q.sq_cursor.tail;
-    const status = waitFor(q, cid);
+    if (!(build_options.is_test and hold_doorbell and q.id != 0)) q.sq_db.* = q.sq_cursor.tail;
+}
+
+/// Command `cid` on `q`, sent in generation `gen`, has not ended: its
+/// time ran out, or the controller is broken (`w`). With `q.lock` held,
+/// which is let go for what is done here; the command keeps its ID, ended
+/// by its completion or by what is done here. The first timeout of an
+/// I/O command sends an Abort; after that, or for an admin command or a
+/// broken controller, the controller is reset; a command of the reset
+/// itself gives it up.
+noinline fn stalled(q: *Queue, cid: u16, w: Wait, in_reset: bool, gen: u32, abort_sent: *bool) void {
+    q.lock.drop();
+    defer q.lock.take();
+    if (in_reset) {
+        giveUp(if (w == .timed_out) .admin_timeout else wanted.load(.acquire));
+    } else if (w == .timed_out and q.id != 0 and !abort_sent.*) {
+        abort_sent.* = true;
+        abort(q.id, cid);
+    } else {
+        recover(gen, if (w == .broken) .none else if (q.id == 0) .admin_timeout else .timeout);
+    }
+}
+
+/// Read how command `cid` on `q` ended and give its ID back; `q.lock` is held.
+fn finish(q: *Queue, cid: u16) Ended {
+    const ended: Ended = .{ .status = q.slots.status[cid], .result = q.slots.result[cid] };
     q.slots.release(cid);
+    _ = in_flight.fetchSub(1, .monotonic);
     _ = q.free_slot.wakeOne();
+    return ended;
+}
+
+/// The first block of a read or a write, else `NO_TAG`.
+fn tagOf(c: cmd.Sqe) u64 {
+    const op: u8 = @truncate(c.cdw0);
+    if (op != cmd.io.read and op != cmd.io.write) return NO_TAG;
+    return @as(u64, c.cdw11) << 32 | c.cdw10;
+}
+
+/// Ask the controller to abort command `cid` of queue `qid`, which has
+/// timed out. Whether it did is seen in the command's own completion
+/// (Command Abort Requested), or in its time running out again.
+fn abort(qid: u16, cid: u16) void {
+    _ = aborts.fetchAdd(1, .monotonic);
+    log.warn("command {d} on queue {d} timed out after {d} ms: aborting it", .{ cid, qid, timeout_ms });
+    _ = execute(.admin, .{ .cdw0 = cmd.admin.abort, .nsid = 0, .cdw10 = qid | (@as(u32, cid) << 16) }) catch {};
+}
+
+/// Where a command goes: the admin queue, the calling CPU's I/O queue, or
+/// the admin queue as part of a reset (started while the controller is
+/// not live, never sent again).
+const Target = enum { admin, io, reset };
+
+/// The calling CPU's I/O queue.
+fn ioQueue() *Queue {
+    const flags = cpu.saveAndDisableInterrupts();
+    const id: u32 = if (percpu.currentIfReady()) |c| c.id else 0;
+    cpu.restoreInterrupts(flags);
+    return &io_queues[cmd.queueForCpu(id, io_count)];
+}
+
+/// Send `c` to `target` and wait for it to end, sending it again while
+/// its status allows (`nvme_cmd.decide`). Returns the completion's DW0.
+fn execute(target: Target, c: cmd.Sqe) Error!u32 {
+    var sent_again: u8 = if (target == .reset) cmd.MAX_RETRIES else 0;
+    while (true) {
+        if (target != .reset) try awaitLive();
+        const q = if (target == .io) ioQueue() else &admin;
+        const ended = attempt(q, &c, target == .reset) orelse {
+            if (target == .reset) return error.Failed;
+            continue; // not started: wait for the controller
+        };
+        if (try judge(&c, q.id, ended.status, &sent_again)) {
+            return ended.result;
+        }
+    }
+}
+
+/// What becomes of a command that ended with `status` after it was sent
+/// again `sent_again.*` times: true if it is done, false (counting the
+/// try) if it is to be sent again, or the request's error. (Apart from
+/// `execute`, whose frame is on the stack while the thread waits.)
+noinline fn judge(c: *const cmd.Sqe, qid: u16, status: u16, sent_again: *u8) Error!bool {
+    switch (cmd.decide(status, sent_again.*)) {
+        .done => return true,
+        .retry => {
+            sent_again.* += 1;
+            _ = retries.fetchAdd(1, .monotonic);
+            return false;
+        },
+        .fail => return failure(c, qid, status),
+    }
+}
+
+/// The error a request gets for a command that failed with `status`
+/// (counted in `failures`: once per failed request).
+noinline fn failure(c: *const cmd.Sqe, qid: u16, status: u16) Error {
+    _ = failures.fetchAdd(1, .monotonic);
     return switch (cmd.outcome(status)) {
-        .ok => {},
+        .ok => unreachable,
         .out_of_range => error.OutOfRange,
         .read_only => error.ReadOnly,
         .aborted => error.Failed,
         .io_error => blk: {
-            log.warn("command 0x{x:0>2} on queue {d} failed: status type {d}, code 0x{x:0>2}{s}", .{ c.cdw0 & 0xFF, q.id, cmd.statusType(status), cmd.statusCode(status), if (cmd.doNotRetry(status)) " (do not retry)" else "" });
+            log.warn("command 0x{x:0>2} on queue {d} failed: status type {d}, code 0x{x:0>2}{s}", .{ c.cdw0 & 0xFF, qid, cmd.statusType(status), cmd.statusCode(status), if (cmd.doNotRetry(status)) " (do not retry)" else "" });
             break :blk error.Io;
         },
     };
 }
 
-fn onAdminInterrupt(_: *idt.Frame) void {
+/// Return once commands may be started: the controller is live, after
+/// waiting for a reset that is under way and doing one that is wanted.
+/// `error.Failed` if it has been given up.
+fn awaitLive() Error!void {
+    while (true) {
+        switch (state.load(.acquire)) {
+            .failed => return error.Failed,
+            .live => {
+                if (wanted.load(.acquire) == .none) return;
+                recover(generation.load(.acquire), .none);
+            },
+            .resetting => awaitReset(),
+        }
+    }
+}
+
+/// Sleep until the reset under way has ended (or given the controller up).
+fn awaitReset() void {
     const held = admin.lock.acquire();
     defer admin.lock.release(held);
-    reapLocked(&admin, true);
+    while (state.load(.acquire) == .resetting) {
+        if (interrupts_on) {
+            _ = reset_done.waitTimeout(&admin.lock, WAIT_SLICE_TICKS);
+        } else {
+            admin.lock.drop();
+            std.atomic.spinLoopHint();
+            admin.lock.take();
+        }
+    }
 }
 
-fn onIoInterrupt(_: *idt.Frame) void {
-    if (!io_ready) return;
-    const held = io.lock.acquire();
-    defer io.lock.release(held);
-    reapLocked(&io, true);
+/// Reset the controller (see the file's comment) for a command sent in
+/// generation `gen_seen` that ran out of time (`why`), or for what is
+/// `wanted`. No lock held. Only one thread resets; the others wait for it.
+/// A reset begun since `gen_seen` has ended the command already, so none
+/// is done for it unless something else is wanted too. Returns when the
+/// controller is live again or given up.
+fn recover(gen_seen: u32, why: Why) void {
+    if (state.cmpxchgStrong(.live, .resetting, .acq_rel, .acquire) != null) {
+        awaitReset();
+        return;
+    }
+    const problem = wanted.load(.acquire);
+    if (problem == .none and generation.load(.acquire) != gen_seen) {
+        endReset();
+        return;
+    }
+    _ = generation.fetchAdd(1, .acq_rel);
+    const reason = if (problem != .none) problem else why;
+    if (reason == .gone) return giveUp(reason);
+    _ = resets.fetchAdd(1, .monotonic);
+    log.warn("resetting the controller: {s}", .{reason.text()});
+    reset() catch |e| {
+        log.err("the controller's reset failed: {s}", .{@errorName(e)});
+        return giveUp(reason);
+    };
+    log.info("the controller is back; commands in flight are sent again", .{});
+    endReset();
 }
 
-/// Wait up to CAP.TO for CSTS.RDY to equal `want`. Returns
+/// The controller is live again: wake those waiting for it.
+fn endReset() void {
+    state.store(.live, .release);
+    const held = admin.lock.acquire();
+    defer admin.lock.release(held);
+    _ = reset_done.wakeAll();
+}
+
+/// The reset itself, `state` being `resetting` (steps 1 to 3 of the
+/// file's comment).
+fn reset() !void {
+    stopDma();
+    reg32(CC).* = reg32(CC).* & ~@as(u32, 1);
+    for (0..queueCount()) |i| {
+        const q = queueAt(i);
+        const held = q.lock.acquire();
+        defer q.lock.release(held);
+        reapLocked(q, false); // what did complete, before the controller stopped
+        endAllLocked(q, cmd.DRIVER_RESET);
+        @memset(@as([*]u8, @ptrCast(@volatileCast(q.cq)))[0..cmd.PAGE], 0);
+        q.sq_cursor = .{ .size = QSIZE };
+        q.cq_cursor = .{ .size = QSIZE };
+    }
+    wanted.store(.none, .release);
+    if (build_options.is_test and hold_ends_at_reset) {
+        hold_doorbell = false;
+        hold_ends_at_reset = false;
+    }
+    try waitReady(false);
+    if (build_options.is_test and fail_reinit) return error.TestFailure;
+    pci.enableBusMaster(device);
+    try enable();
+    const page = pmm.allocZeroed() orelse return error.OutOfMemory;
+    defer pmm.free(page); // `execute` returns only when the controller is done with it
+    _ = try execute(.reset, identifyNamespace(page));
+    const ns = try cmd.parseNamespace(pmm.physToVirt(page)[0..4096]);
+    if (ns.blocks != namespace.blocks or ns.block_size != namespace.block_size) return error.NamespaceChanged;
+    if (try makeIoQueues(.reset, io_count) != io_count) return error.FewerQueues;
+}
+
+/// Give the controller up (see the file's comment), holding no lock: stop
+/// it from touching memory, then end every command in flight and wake
+/// every thread waiting.
+fn giveUp(why: Why) void {
+    if (state.swap(.failed, .acq_rel) != .failed) {
+        stopDma();
+        reg32(CC).* = reg32(CC).* & ~@as(u32, 1);
+        log.err("controller given up on: {s}; nvme0n1 fails every request from now on", .{why.text()});
+    }
+    for (0..queueCount()) |i| {
+        const q = queueAt(i);
+        const held = q.lock.acquire();
+        defer q.lock.release(held);
+        endAllLocked(q, cmd.DRIVER_ABORTED);
+    }
+    const held = admin.lock.acquire();
+    defer admin.lock.release(held);
+    _ = reset_done.wakeAll();
+}
+
+/// The interrupt of one or more queues, on the CPU their MSI-X entry
+/// points at: take the completions of each queue whose interrupt comes
+/// here.
+fn onInterrupt(_: *idt.Frame) void {
+    const me = percpu.current().id;
+    for (0..queueCount()) |i| {
+        const q = queueAt(i);
+        if (@atomicLoad(u32, &q.irq_cpu, .acquire) != me) continue;
+        const held = q.lock.acquire();
+        defer q.lock.release(held);
+        reapLocked(q, true);
+    }
+}
+
+/// Wait up to CAP.TO for CSTS.RDY to equal `want_ready`. Returns
 /// `error.ControllerFatal` if the controller reports a fatal status while
 /// it is to become ready, or `error.Timeout`.
-fn waitReady(want: bool) !void {
+fn waitReady(want_ready: bool) !void {
     const deadline = clock.nanos() + ready_timeout_ms * std.time.ns_per_ms;
     while (true) {
         const csts = reg32(CSTS).*;
         if (csts == 0xFFFF_FFFF) return error.NoController;
-        if (((csts & 1) != 0) == want) return;
-        if (want and csts & 2 != 0) return error.ControllerFatal; // CSTS.CFS
+        if (((csts & 1) != 0) == want_ready) return;
+        if (want_ready and csts & 2 != 0) return error.ControllerFatal; // CSTS.CFS
         if (clock.nanos() > deadline) return error.Timeout;
         std.atomic.spinLoopHint();
     }
+}
+
+/// Program the admin queue into the disabled controller and enable it:
+/// 64-byte submission and 16-byte completion entries, 4 KiB pages
+/// (MPS 0), the NVM command set, round robin.
+fn enable() !void {
+    reg32(AQA).* = ((QSIZE - 1) << 16) | (QSIZE - 1); // queue sizes, zero-based
+    reg64(ASQ).* = admin.sq_phys;
+    reg64(ACQ).* = admin.cq_phys;
+    reg32(CC).* = 1 | (6 << 16) | (4 << 20);
+    try waitReady(true);
+}
+
+fn identifyNamespace(page: u64) cmd.Sqe {
+    return .{ .cdw0 = cmd.admin.identify, .nsid = 1, .prp1 = page, .cdw10 = 0 }; // CNS 0: namespace 1
+}
+
+/// The vector of MSI-X entry `entry`.
+fn vectorOf(entry: u16) u8 {
+    return if (entry == 0) ADMIN_VECTOR else IO_VECTOR;
+}
+
+/// Ask for `wanted_count` I/O queue pairs and create those granted, each
+/// completion queue with its MSI-X entry, through `target` (the admin
+/// queue, or the reset's). Returns how many there are.
+fn makeIoQueues(target: Target, wanted_count: u16) !u16 {
+    const granted = execute(target, .{ .cdw0 = cmd.admin.set_features, .nsid = 0, .cdw10 = cmd.feature.number_of_queues, .cdw11 = cmd.queuesWanted(wanted_count) }) catch |e| blk: {
+        // A controller that refuses it still has one pair, which is all
+        // that is asked of it then.
+        if (target == .reset) return e;
+        break :blk 0;
+    };
+    const n = cmd.ioQueueCount(wanted_count, @truncate(granted), @truncate(granted >> 16));
+    for (io_queues[0..n], 1..) |*q, qid| {
+        const id: u32 = @intCast(qid);
+        // Completion queue first (physically contiguous, its interrupt on
+        // its MSI-X entry if there is MSI-X), then the submission queue.
+        const irq: u32 = if (msix_table != null) (@as(u32, q.msix_entry) << 16) | (1 << 1) else 0; // IV, IEN
+        _ = try execute(target, .{ .cdw0 = cmd.admin.create_cq, .nsid = 0, .prp1 = q.cq_phys, .cdw10 = ((QSIZE - 1) << 16) | id, .cdw11 = irq | 1 });
+        _ = try execute(target, .{ .cdw0 = cmd.admin.create_sq, .nsid = 0, .prp1 = q.sq_phys, .cdw10 = ((QSIZE - 1) << 16) | id, .cdw11 = (id << 16) | 1 });
+    }
+    return n;
 }
 
 /// After a failed `init`: the controller off and away from memory.
 fn abandon() void {
     pci.write16(device, 0x04, pci.read16(device, 0x04) & ~@as(u16, 1 << 2));
     if (regs != 0) reg32(CC).* = reg32(CC).* & ~@as(u32, 1);
-    failed_flag.store(true, .release);
+    state.store(.failed, .release);
 }
 
-/// Initialize the NVMe controller `dev` (found by the caller with `pci.find`).
+/// Initialize the NVMe controller `dev` (found by the caller with
+/// `pci.find`) for `cpus` CPUs (what the bootloader reports: the others
+/// are not up yet).
 ///
 /// Enables bus mastering, maps the registers and doorbells, resets the
 /// controller, sets up the admin queues and MSI-X, reads Identify
 /// Controller (MDTS, the write cache) and Identify Namespace for
 /// namespace 1 (`sector_count`, `sector_size`, checked: `nvme_cmd.parseNamespace`)
-/// and creates I/O queue pair 1. Commands are polled for until
-/// `useInterrupts`. On failure the controller is left disabled.
-pub fn init(dev: pci.Device) !void {
+/// and creates an I/O queue pair per CPU (as many as granted). Commands
+/// are polled for until `useInterrupts`. On failure the controller is
+/// left disabled.
+pub fn init(dev: pci.Device, cpus: usize) !void {
     device = dev;
     pci.enableBusMaster(dev);
     errdefer abandon();
@@ -377,8 +835,8 @@ pub fn init(dev: pci.Device) !void {
     if ((cap >> 37) & 1 == 0) return error.NoNvmCommandSet; // CAP.CSS bit 0
     if ((cap >> 48) & 0xF != 0) return error.PageSizeUnsupported; // CAP.MPSMIN above 4 KiB
     ready_timeout_ms = cmd.readyTimeoutMs(cap);
-    // The registers and the doorbells of the two queue pairs.
-    regs = vmm.mapMmio(bar, cmd.doorbellOffset(1, true, dstrd) + 4);
+    // The registers and the doorbells of every queue pair there may be.
+    regs = vmm.mapMmio(bar, cmd.doorbellOffset(cmd.MAX_IO_QUEUES, true, dstrd) + 4);
 
     // Reset, then set up the admin queues while the controller is disabled.
     // One that is still becoming ready is let finish first (the
@@ -387,52 +845,61 @@ pub fn init(dev: pci.Device) !void {
     reg32(CC).* = reg32(CC).* & ~@as(u32, 1);
     try waitReady(false);
     try makeQueue(&admin, 0);
-    reg32(AQA).* = ((QSIZE - 1) << 16) | (QSIZE - 1); // queue sizes, zero-based
-    reg64(ASQ).* = admin.sq_phys;
-    reg64(ACQ).* = admin.cq_phys;
-    // Enabled: 64-byte submission and 16-byte completion entries, 4 KiB
-    // pages (MPS 0), the NVM command set, round robin.
-    reg32(CC).* = 1 | (6 << 16) | (4 << 20);
-    try waitReady(true);
+    try enable();
 
-    // MSI-X: the admin queue's completions on entry 0, the I/O queue's on
-    // entry 1, both to this CPU.
-    if (msix.find(dev)) |t| {
-        if (t.size >= 2) {
-            idt.register(ADMIN_VECTOR, onAdminInterrupt);
-            idt.register(IO_VECTOR, onIoInterrupt);
-            msix.route(t, 0, ADMIN_VECTOR, apic.id());
-            msix.route(t, 1, IO_VECTOR, apic.id());
-            msix.enable(t);
-            have_msix = true;
+    // The I/O queues' memory, one pair per CPU there may be (fewer may be
+    // granted), and their MSI-X entries.
+    const wanted_count: u16 = @intCast(@max(1, @min(cpus, cmd.MAX_IO_QUEUES)));
+    var made: u16 = 0;
+    errdefer {
+        abandon(); // before the queues' memory goes back
+        for (io_queues[0..made]) |*q| {
+            pmm.free(q.sq_phys);
+            pmm.free(q.cq_phys);
         }
     }
-    if (!have_msix) log.warn("no MSI-X with two vectors: completions are polled for", .{});
+    while (made < wanted_count) : (made += 1) try makeQueue(&io_queues[made], made + 1);
+
+    // MSI-X: the admin queue's completions on entry 0, the I/O queues' on
+    // entries of their own as far as there are enough, all to this CPU
+    // until the others are up (`spreadInterrupts`).
+    if (msix.find(dev)) |t| {
+        idt.register(ADMIN_VECTOR, onInterrupt);
+        idt.register(IO_VECTOR, onInterrupt);
+        msix.route(t, 0, ADMIN_VECTOR, apic.id());
+        for (io_queues[0..made], 0..) |*q, i| {
+            q.msix_entry = cmd.vectorEntry(@intCast(i), t.size);
+            msix.route(t, q.msix_entry, vectorOf(q.msix_entry), apic.id());
+        }
+        msix.enable(t);
+        msix_table = t;
+    } else log.warn("no MSI-X: completions are polled for", .{});
 
     const page = pmm.allocZeroed() orelse return error.OutOfMemory;
     defer pmm.free(page); // `execute` returns only when the controller is done with it
     const id: *const [4096]u8 = pmm.physToVirt(page)[0..4096];
-    try execute(&admin, .{ .cdw0 = cmd.admin.identify, .nsid = 0, .prp1 = page, .cdw10 = 1 }); // CNS 1: the controller
+    _ = try execute(.admin, .{ .cdw0 = cmd.admin.identify, .nsid = 0, .prp1 = page, .cdw10 = 1 }); // CNS 1: the controller
     const ctrl = try cmd.parseController(id);
-    try execute(&admin, .{ .cdw0 = cmd.admin.identify, .nsid = 1, .prp1 = page, .cdw10 = 0 }); // CNS 0: namespace 1
+    _ = try execute(.admin, identifyNamespace(page));
     const ns = try cmd.parseNamespace(id);
+    namespace = ns;
     sector_count = ns.blocks;
     sector_size = ns.block_size;
     max_blocks = cmd.maxBlocks(ctrl.max_transfer, ns.block_size);
     volatile_cache = ctrl.volatile_cache;
 
-    // I/O queue pair 1: completion queue first (physically contiguous,
-    // with its interrupt on vector 1 if there is MSI-X), then the
-    // submission queue that uses it.
-    try makeQueue(&io, 1);
-    const irq: u32 = if (have_msix) (1 << 16) | (1 << 1) else 0; // IV 1, IEN
-    try execute(&admin, .{ .cdw0 = cmd.admin.create_cq, .nsid = 0, .prp1 = io.cq_phys, .cdw10 = ((QSIZE - 1) << 16) | 1, .cdw11 = irq | 1 });
-    try execute(&admin, .{ .cdw0 = cmd.admin.create_sq, .nsid = 0, .prp1 = io.sq_phys, .cdw10 = ((QSIZE - 1) << 16) | 1, .cdw11 = (1 << 16) | 1 });
+    io_count = try makeIoQueues(.admin, made);
+    // The pages of queues not granted go back.
+    for (io_queues[io_count..made]) |*q| {
+        pmm.free(q.sq_phys);
+        pmm.free(q.cq_phys);
+    }
+    made = io_count;
     io_ready = true;
 
-    log.info("{d} sectors of {d} bytes ({d} MiB); up to {d} KiB a command; {s}write cache", .{
-        sector_count,                           sector_size, (std.math.mul(u64, sector_count, sector_size) catch std.math.maxInt(u64)) >> 20,
-        @as(u64, max_blocks) * sector_size / 1024, if (volatile_cache) "" else "no ",
+    log.info("{d} sectors of {d} bytes ({d} MiB); up to {d} KiB a command; {s}write cache; {d} I/O queue pairs", .{
+        sector_count,                              sector_size,                         (std.math.mul(u64, sector_count, sector_size) catch std.math.maxInt(u64)) >> 20,
+        @as(u64, max_blocks) * sector_size / 1024, if (volatile_cache) "" else "no ", io_count,
     });
 }
 
@@ -440,28 +907,71 @@ pub fn init(dev: pci.Device) !void {
 /// polling (if the controller has MSI-X). Called once the timer runs:
 /// the waits have a timeout.
 pub fn useInterrupts() void {
-    if (!have_msix or regs == 0) return;
+    if (msix_table == null or regs == 0) return;
     interrupts_on = true;
     log.info("completions by interrupt (vectors {d} and {d})", .{ ADMIN_VECTOR, IO_VECTOR });
 }
 
-pub const IoStats = struct { by_interrupt: u64 = 0, by_waiter: u64 = 0, peak_in_flight: u16 = 0 };
+/// Send each I/O queue's interrupts to its CPU, now that the other CPUs
+/// are up (`nvme_cmd.entryCpu`). The admin queue's stay on the boot CPU.
+pub fn spreadInterrupts() void {
+    const t = msix_table orelse return;
+    if (!io_ready) return;
+    const online = percpu.count();
+    var entries: u16 = 0;
+    for (io_queues[0..io_count], 0..) |*q, i| {
+        const to = cmd.entryCpu(q.msix_entry, online);
+        // The CPU first: an interrupt that comes as the entry changes
+        // finds the queue on its new CPU (or the waiting thread takes the
+        // completion itself, a second later).
+        @atomicStore(u32, &q.irq_cpu, to, .release);
+        msix.route(t, q.msix_entry, vectorOf(q.msix_entry), percpu.get(to).apic_id);
+        if (q.msix_entry == i + 1) entries += 1;
+    }
+    log.info("{d} I/O queue pairs for {d} CPUs, {d} with an MSI-X vector of their own", .{ io_count, online, entries });
+}
 
-/// The I/O queue so far: completions taken by its interrupt and by the
-/// threads waiting for them, and the most commands in flight at once.
+pub const IoStats = struct { by_interrupt: u64 = 0, by_waiter: u64 = 0, peak_in_flight: u32 = 0 };
+
+/// The I/O queues so far: completions taken by their interrupts and by
+/// the threads waiting for them, and the most commands in flight at once
+/// (on all queues).
 pub fn ioStats() IoStats {
     if (!io_ready) return .{};
-    const held = io.lock.acquire();
-    defer io.lock.release(held);
-    return .{ .by_interrupt = io.by_interrupt, .by_waiter = io.by_waiter, .peak_in_flight = io.peak_in_flight };
+    var s: IoStats = .{ .peak_in_flight = peak_in_flight.load(.monotonic) };
+    for (0..io_count) |i| {
+        const q = queueStats(i);
+        s.by_interrupt += q.by_interrupt;
+        s.by_waiter += q.by_waiter;
+    }
+    return s;
+}
+
+pub const QueueStats = struct { commands: u64 = 0, by_interrupt: u64 = 0, by_waiter: u64 = 0, irq_cpu: u32 = 0 };
+
+/// I/O queue `i`'s commands and completions so far, and where its
+/// interrupts go.
+pub fn queueStats(i: usize) QueueStats {
+    if (!io_ready or i >= io_count) return .{};
+    const q = &io_queues[i];
+    const held = q.lock.acquire();
+    defer q.lock.release(held);
+    return .{ .commands = q.commands, .by_interrupt = q.by_interrupt, .by_waiter = q.by_waiter, .irq_cpu = q.irq_cpu };
+}
+
+/// The number of I/O queue pairs (0 before `init`).
+pub fn ioQueues() u16 {
+    return if (io_ready) io_count else 0;
+}
+
+/// The I/O queue CPU number `n` submits to.
+pub fn queueOfCpu(n: u32) u16 {
+    return cmd.queueForCpu(n, @max(io_count, 1));
 }
 
 /// Start counting `IoStats.peak_in_flight` again (tests).
 pub fn resetPeakInFlight() void {
-    if (!io_ready) return;
-    const held = io.lock.acquire();
-    defer io.lock.release(held);
-    io.peak_in_flight = @intCast(io.slots.in_use);
+    peak_in_flight.store(in_flight.load(.monotonic), .monotonic);
 }
 
 /// True while the controller may read and write memory (its PCI command
@@ -503,7 +1013,7 @@ pub fn flush() Error!void {
     if (!io_ready) return error.Failed;
     if (!volatile_cache) return;
     _ = flushes.fetchAdd(1, .monotonic);
-    return execute(&io, .{ .cdw0 = cmd.io.flush, .nsid = 1 });
+    _ = try execute(.io, .{ .cdw0 = cmd.io.flush, .nsid = 1 });
 }
 
 fn transfer(op: Op, lba: u64, count: u32, addr: usize, len: usize) Error!void {
@@ -511,7 +1021,7 @@ fn transfer(op: Op, lba: u64, count: u32, addr: usize, len: usize) Error!void {
     if (count == 0 or count > max_blocks) return error.BadRequest;
     if (len != @as(u64, count) * sector_size) return error.BadRequest;
     if (addr < vmm.KERNEL_BASE) return error.BadRequest;
-    if (addr % 4 != 0) return bounced(op, lba, count, addr);
+    if (addr % 4 != 0) return bounced(op, lba, count, addr, len);
     return direct(op, lba, count, addr, len);
 }
 
@@ -539,12 +1049,18 @@ fn direct(op: Op, lba: u64, count: u32, addr: usize, len: usize) Error!void {
     // After the command: `execute` returns once the controller is done with it.
     defer if (list_phys != 0) pmm.free(list_phys);
     const prps = cmd.buildPrps(addr, len, KernelPages{ .writable = op == .read }, list, list_phys) catch return error.BadRequest;
-    return execute(&io, rw(op, lba, count, prps.prp1, prps.prp2));
+    _ = try execute(.io, rw(op, lba, count, prps.prp1, prps.prp2));
 }
 
 /// Through a bounce page, a page at a time: for a buffer that does not
-/// start on a multiple of four bytes.
-fn bounced(op: Op, lba: u64, count: u32, addr: usize) Error!void {
+/// start on a multiple of four bytes. The buffer's pages are looked up
+/// first, as the direct path does: mapped, and writable for a read.
+fn bounced(op: Op, lba: u64, count: u32, addr: usize, len: usize) Error!void {
+    const pages = KernelPages{ .writable = op == .read };
+    var p = std.mem.alignBackward(usize, addr, cmd.PAGE);
+    while (p < addr + len) : (p += cmd.PAGE) {
+        if (pages.phys(p) == null) return error.BadRequest;
+    }
     const page = pmm.alloc() orelse return error.OutOfMemory;
     defer pmm.free(page);
     const bounce = pmm.physToVirt(page);
@@ -555,8 +1071,79 @@ fn bounced(op: Op, lba: u64, count: u32, addr: usize) Error!void {
         const bytes = @as(usize, n) * sector_size;
         const at: [*]u8 = @ptrFromInt(addr + @as(usize, done) * sector_size);
         if (op == .write) @memcpy(bounce[0..bytes], at[0..bytes]);
-        try execute(&io, rw(op, lba + done, n, page, 0));
+        _ = try execute(.io, rw(op, lba + done, n, page, 0));
         if (op == .read) @memcpy(at[0..bytes], bounce[0..bytes]);
         done += n;
     }
+}
+
+// ------------------------------------------------- test kernel: faults
+
+/// What the test kernel does to a completion it aims at.
+pub const Fault = enum {
+    /// Its status becomes the one given, as if the controller had sent it.
+    fail,
+    /// It is taken off the queue and forgotten: a completion lost.
+    lose,
+};
+
+var fault_kind: Fault = .fail;
+var fault_lba: u64 = NO_TAG;
+var fault_status: u16 = 0;
+var faults_left: std.atomic.Value(u32) = .init(0);
+
+/// Test kernel only: do `kind` to the next `count` completions of reads
+/// and writes that start at block `lba` (on any queue), with `status`
+/// for `fail` (15 bits: SC, SCT, CRD, More, DNR).
+pub fn injectFault(kind: Fault, lba: u64, count: u32, status: u16) void {
+    if (!build_options.is_test) return;
+    faults_left.store(0, .release);
+    fault_kind = kind;
+    fault_lba = lba;
+    fault_status = status;
+    faults_left.store(count, .release);
+}
+
+/// The faults `injectFault` asked for that have not been done yet.
+pub fn faultsLeft() u32 {
+    return faults_left.load(.acquire);
+}
+
+/// Test kernel only: reset the controller now, as if it had failed; with
+/// `release_hold`, `hold_doorbell` is turned off during the reset, while
+/// no command can be started, so that none is held after it.
+pub fn resetNow(release_hold: bool) void {
+    if (!build_options.is_test) return;
+    hold_ends_at_reset = release_hold;
+    want(.asked);
+    recover(generation.load(.acquire), .asked);
+}
+
+/// Take one of the faults left, if any.
+fn takeFault() bool {
+    var n = faults_left.load(.acquire);
+    while (n != 0) {
+        n = faults_left.cmpxchgWeak(n, n - 1, .acq_rel, .acquire) orelse return true;
+    }
+    return false;
+}
+
+/// Do the faults asked for to the commands of `set_in`, just completed on
+/// `q`; returns those still completed.
+fn injectFaults(q: *Queue, set_in: u64) u64 {
+    if (faults_left.load(.acquire) == 0) return set_in;
+    var set = set_in;
+    var it = set_in;
+    while (it != 0) : (it &= it - 1) {
+        const cid: u16 = @ctz(it);
+        if (q.tag[cid] != fault_lba or !takeFault()) continue;
+        switch (fault_kind) {
+            .fail => q.slots.status[cid] = fault_status,
+            .lose => {
+                q.slots.reopen(cid);
+                set &= ~(@as(u64, 1) << @intCast(cid));
+            },
+        }
+    }
+    return set;
 }

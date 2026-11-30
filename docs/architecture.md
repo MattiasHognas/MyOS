@@ -172,7 +172,9 @@ and by `fsync`, with errors that stick. Read: [persistence](persistence.md),
 `src/kernel/block/`, `src/kernel/pagecache_core.zig`, `pagecache.zig`.
 
 **Devices.** Serial port, framebuffer console, PS/2 keyboard, HPET, local
-and I/O APIC, PCI, and NVMe (reads, polled). Read: `src/drivers/`,
+and I/O APIC, PCI with MSI-X, virtio-net, and NVMe (a queue pair per CPU,
+completions by interrupt, commands retried and the controller reset as
+Linux does). Read: `src/drivers/`,
 `src/arch/x86_64/apic.zig`, `src/firmware/acpi.zig`.
 
 **Hardening.** What limits a bug or an attacker: the kernel is never
