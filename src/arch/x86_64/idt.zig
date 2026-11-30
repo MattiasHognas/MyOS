@@ -42,6 +42,8 @@ const root = @import("root");
 const apic = @import("../../arch/x86_64/apic.zig");
 const backtrace = @import("../../kernel/debug/backtrace.zig");
 const kstack = @import("../../kernel/kstack.zig");
+const percpu = @import("percpu.zig");
+const context = @import("context.zig");
 const process = @import("../../kernel/process.zig");
 const random = @import("../../kernel/random.zig");
 const signal = @import("../../kernel/signal.zig");
@@ -370,6 +372,29 @@ fn noteDepth(f: *const Frame) void {
     }
 }
 
+/// Run the handler of the device or timer interrupt `f`: on this CPU's
+/// interrupt stack if the interrupt came in ring 0 (on top of whatever a
+/// thread's kernel stack already held; from ring 3 that stack is empty,
+/// and nothing is gained). One that comes while a handler is on the
+/// interrupt stack already stays there.
+fn runHandler(f: *Frame) void {
+    if (handlers[f.vector] == null) {
+        root.print("unhandled vector {d}\n", .{f.vector});
+        return;
+    }
+    const c = percpu.current();
+    if (f.cs & 3 == 0 and c.irq_stack_top != 0 and !c.on_irq_stack) {
+        c.on_irq_stack = true;
+        context.callOnStack(c.irq_stack_top, &handlerOnStack, @intFromPtr(f));
+        c.on_irq_stack = false;
+    } else handlers[f.vector].?(f);
+}
+
+fn handlerOnStack(frame: usize) callconv(.c) void {
+    const f: *Frame = @ptrFromInt(frame);
+    handlers[f.vector].?(f);
+}
+
 export fn interruptHandler(f: *Frame) callconv(.c) void {
     if (f.vector == apic.SPURIOUS) return; // spurious: no EOI
     if (comptime kstack.track_usage) {
@@ -378,9 +403,11 @@ export fn interruptHandler(f: *Frame) callconv(.c) void {
     if (f.vector == VECTOR_NMI) // another CPU is reporting a crash: say where this one was
         ipi.haltIfStoppedAt(.{ .rip = f.rip, .rbp = f.rbp, .user = f.cs & 3 == 3, .rflags = f.rflags });
     if (f.vector >= 32) {
-        apic.eoi(); // BEFORE the handler: it may switch threads
+        apic.eoi(); // BEFORE the switch of threads the handler may ask for
         random.interruptTiming(f.vector, f.rip);
-        if (handlers[f.vector]) |h| h(f) else root.print("unhandled vector {d}\n", .{f.vector});
+        runHandler(f);
+        // Back on the thread's stack: the switch a handler asked for.
+        thread.afterInterrupt();
         // On the way back to a program whose process is ending: not there.
         // A signal for it is delivered now.
         if (f.cs & 3 == 3) {

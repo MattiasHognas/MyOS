@@ -276,6 +276,9 @@ expect_case_output() {
     elif ((rt < $(date +%s) - 86400 || rt > $(date +%s) + 86400)); then
         fail "the wall clock says $rt, the host $(date +%s)"
     fi
+    # Interrupts' handlers run on stacks of their own, which are used and not too deep.
+    expect_line '^MYOS_IRQ_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=12288$'
+    expect_line '^\[PASS\] interrupt stack usage below the warning level$'
     # The deepest use of an emergency stack (a debug trap that ends a process) is reported and under its warning level.
     expect_line '^MYOS_IST_PEAK bytes=[1-9][0-9]* of=4096$'
     expect_line '^\[PASS\] emergency stack usage below the warning level$'

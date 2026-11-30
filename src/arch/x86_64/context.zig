@@ -70,6 +70,34 @@ pub fn initStack(top: usize, start: usize, arg: usize) usize {
     return t - 7 * 8;
 }
 
+/// Call `func(arg)` on the stack whose highest address is `top` (16-byte
+/// aligned), and come back to this one when it returns. The frame-pointer
+/// chain goes on from the new stack into this one, so a backtrace taken
+/// in `func` shows its caller's callers too. `func` must return on the
+/// stack it was called on (no switch of threads inside it).
+pub fn callOnStack(top: usize, func: *const fn (usize) callconv(.c) void, arg: usize) void {
+    call_on_stack(top, func, arg);
+}
+
+extern fn call_on_stack(top: usize, func: *const fn (usize) callconv(.c) void, arg: usize) callconv(.c) void;
+
+comptime {
+    asm (
+        \\.global call_on_stack
+        \\.type call_on_stack, @function
+        \\call_on_stack:
+        \\  push %rbp
+        \\  mov %rsp, %rbp
+        \\  mov %rdi, %rsp
+        \\  mov %rdx, %rdi
+        \\  call *%rsi
+        \\  mov %rbp, %rsp
+        \\  pop %rbp
+        \\  ret
+        \\.size call_on_stack, . - call_on_stack
+    );
+}
+
 /// Abandon the current stack and call `entry` on the stack whose highest
 /// address is `top` (16-byte aligned). The frame-pointer chain starts afresh,
 /// so backtraces end at `entry`. Never returns.
