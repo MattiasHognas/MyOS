@@ -8,7 +8,7 @@
 //! with FAT32 and EROFS.
 //!
 //! **Through the page cache.** myfs reads and writes a block device of
-//! its own making (`Cached`), whose blocks are the cache's pages of the
+//! its own making (`blockfs.Cached`), whose blocks are the cache's pages of the
 //! partition (`pagecache.openDevice`) and whose flush is the cache's
 //! `sync` of it. So file data, tree nodes and free-space maps are cached
 //! pages, written back by the cache when it likes, and myfs's commit
@@ -23,7 +23,7 @@
 //! nor a writer held at the cache's hard limit can put it on the medium
 //! before what it points to. The volume's lock keeps every other writer
 //! of the volume out while a commit runs. A block the cache does not have
-//! is read by the reader thread (`reader`), on a stack of its own: below
+//! is read by the reader thread (`blockfs.startReader`), on a stack of its own: below
 //! a path walk, the VFS and the tree, the driver's wait does not fit on
 //! the caller's.
 //!
@@ -88,50 +88,10 @@ pub const MAGIC: i64 = 0x6d79_6673;
 /// `SOCKET_ENTRY`): such a name is kept as a socket inode.
 const SOCKET_ENTRY: u64 = 1 << 63;
 
-/// The partition's cached pages as a block device for myfs (see the top
-/// of the file).
-const Cached = struct {
-    inner: *const blk.Device,
-    obj: *pagecache.Object,
-
-    const dev_ops: blk.Ops = .{ .read = devRead, .write = devWrite, .flush = devFlush };
-    const read_only_ops: blk.Ops = .{ .read = devRead, .flush = devFlush };
-
-    fn device(c: *Cached, read_only: bool) blk.Device {
-        return .{ .name = c.inner.name, .block_size = c.inner.block_size, .blocks = c.inner.blocks, .ctx = c, .ops = if (read_only) &read_only_ops else &dev_ops };
-    }
-
-    /// A block from memory if the cache has it; otherwise read by the
-    /// reader thread (`reader`), which waits for the device on a stack
-    /// of its own: a lookup reaches here below the path walk, the VFS and
-    /// the tree, and the driver's wait below that is more than a kernel
-    /// stack has room for.
-    fn devRead(ctx: *anyopaque, lba: u64, _: u32, buf: []u8) blk.Error!void {
-        const c: *Cached = @ptrCast(@alignCast(ctx));
-        const offset = lba * c.inner.block_size;
-        if (pagecache.readCached(c.obj, offset, buf)) return;
-        return readElsewhere(c.obj, offset, buf);
-    }
-
-    fn devWrite(ctx: *anyopaque, lba: u64, _: u32, data: []const u8) blk.Error!void {
-        const c: *Cached = @ptrCast(@alignCast(ctx));
-        const n = pagecache.write(c.obj, lba * c.inner.block_size, data) catch return error.Io;
-        if (n != data.len) return error.Io;
-    }
-
-    /// Everything written before is on the medium: the cache's `sync`,
-    /// which also says `error.Io` while the object has a sticky error (a
-    /// page whose write-back failed, a flush that failed).
-    fn devFlush(ctx: *anyopaque) blk.Error!void {
-        const c: *Cached = @ptrCast(@alignCast(ctx));
-        pagecache.sync(c.obj) catch return error.Io;
-    }
-};
-
 /// A volume, mounted.
 const Volume = struct {
     common: blockfs.Mounted,
-    cached: Cached,
+    cached: blockfs.Cached,
     /// What myfs reads and writes: `cached`'s device.
     dev: blk.Device,
     vol: *myfs.Volume,
@@ -260,17 +220,15 @@ noinline fn opened(v: *Volume, name: []const u8) void {
     volumes = v;
 }
 
-/// The committer and the reader, made with the first volume mounted
-/// (before it is read) and kept.
+/// The committer, and the reader (`blockfs.startReader`), made with the
+/// first volume mounted (before it is read) and kept.
 noinline fn startThreads() void {
+    blockfs.startReader();
     list_lock.lock();
     defer list_lock.unlock();
     if (started) return;
     started = true;
     _ = thread.spawn(committer, null) catch log.warn("no committer thread: volumes are committed only by fsync, sync and unmounting", .{});
-    if (thread.spawn(reader, null)) |_| {
-        @atomicStore(bool, &reader_running, true, .release);
-    } else |_| log.warn("no reader thread: blocks are read on the stack of whoever asks", .{});
 }
 
 /// Unmounting: committed, then let go of, with its cached pages.
@@ -354,68 +312,6 @@ pub fn commitsOf(path: []const u8) ?struct { generation: u64, commits: u64 } {
         return .{ .generation = v.vol.generation(), .commits = v.commits };
     }
     return null;
-}
-
-// ---------------------------------------------------------------------
-// Reading what the cache does not have
-
-/// A block a thread waits for the reader to read.
-const ReadRequest = struct {
-    obj: *pagecache.Object,
-    offset: u64,
-    buf: []u8,
-    failed: bool = false,
-    done: bool = false,
-    next: ?*ReadRequest = null,
-};
-
-/// The reader's queue (first in, first out), and what both sides wait
-/// on; a spinlock of the default rank, only for the queues.
-var read_lock: SpinLock = .{};
-var read_work: WaitQueue = .{};
-var read_done: WaitQueue = .{};
-var read_head: ?*ReadRequest = null;
-var read_tail: ?*ReadRequest = null;
-var reader_running = false;
-
-/// Have the reader read `buf` from `o` at `offset`, and wait for it. If
-/// there is no reader (the thread could not be made), read here.
-fn readElsewhere(o: *pagecache.Object, offset: u64, buf: []u8) blk.Error!void {
-    if (!@atomicLoad(bool, &reader_running, .acquire)) {
-        const n = pagecache.read(o, offset, buf) catch return error.Io;
-        if (n != buf.len) return error.Io;
-        return;
-    }
-    var req: ReadRequest = .{ .obj = o, .offset = offset, .buf = buf };
-    const held = read_lock.acquire();
-    defer read_lock.release(held);
-    if (read_tail) |t| t.next = &req else read_head = &req;
-    read_tail = &req;
-    _ = read_work.wakeAll();
-    while (!req.done) read_done.wait(&read_lock);
-    if (req.failed) return error.Io;
-}
-
-/// The reader: blocks the cache does not have, read through it on a
-/// stack nothing else is on, for threads that wait deep on theirs.
-fn reader() void {
-    while (true) {
-        const req = blk: {
-            const held = read_lock.acquire();
-            defer read_lock.release(held);
-            while (read_head == null) read_work.wait(&read_lock);
-            const r = read_head.?;
-            read_head = r.next;
-            if (read_head == null) read_tail = null;
-            break :blk r;
-        };
-        const ok = if (pagecache.read(req.obj, req.offset, req.buf)) |n| n == req.buf.len else |_| false;
-        const held = read_lock.acquire();
-        defer read_lock.release(held);
-        req.failed = !ok;
-        req.done = true;
-        _ = read_done.wakeAll();
-    }
 }
 
 // ---------------------------------------------------------------------
