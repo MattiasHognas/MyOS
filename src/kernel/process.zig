@@ -2521,6 +2521,12 @@ const Image = struct {
 /// its arguments, environment and auxiliary vector, and its interpreter if
 /// it names one. `name` is the path it is started under. On error nothing
 /// is left. Not inlined: its frame stays out of its callers'.
+/// How many regions `buildImage` makes room for before it loads anything:
+/// the segments of a program and of its interpreter (four or five each,
+/// as linkers lay them out), the stack and the vDSO's two. More than that
+/// still works: the list grows where it must.
+const IMAGE_REGIONS = 16;
+
 noinline fn buildImage(name: []const u8, image: []const u8, options: SpawnOptions, limits: Limits) !Image {
     const root = try vmm.createAddressSpace();
     errdefer vmm.destroyAddressSpace(root);
@@ -2529,6 +2535,12 @@ noinline fn buildImage(name: []const u8, image: []const u8, options: SpawnOption
     // the stack. They become the process's once it exists.
     var regions: vm_regions.Regions = .{};
     errdefer regions.deinit(heap.allocator);
+    // Room for the regions of a program and its interpreter now, while
+    // the stack is shallow: the list would otherwise grow where a segment
+    // is added, at the deepest point of loading (`elf.loadAt`), with the
+    // allocator's own depth on top (measured 2026-11-30: the deepest
+    // kernel stack of the test runs ended there).
+    regions.reserve(heap.allocator, IMAGE_REGIONS) catch return error.OutOfMemory;
     const image_limits_now = imageLimits(limits);
     const program = try loadProgram(root, image, image_limits_now, options.randomize, &regions);
     const loaded = &program.loaded;

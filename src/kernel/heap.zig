@@ -275,6 +275,7 @@ fn takeChunk(n: usize, alignment: usize) ?usize {
 /// `Allocator.alloc` implementation. Returns null when out of memory.
 /// Panics if `alignment` is larger than 16 bytes.
 fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+    @import("kstack.zig").noteDepth();
     if (alignment.toByteUnits() > MIN) @panic("heap: alignment > 16 unsupported; use pmm for pages");
     const n = round(len);
     const addr = if (n <= SMALL_MAX) allocSmall(classOf(n)) else allocLarge(n);
