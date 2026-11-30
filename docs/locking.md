@@ -57,6 +57,10 @@ belongs to this CPU.
 | A process's address-space lock | `address_space` | Its regions, its `brk` heap and its user page tables | `user_memory.zig` |
 | A process's descriptor-table lock | `descriptor_table` | Its open files and their reference counts | `syscall.zig` |
 | Page-cache index lock (one, global) | `cached_pages` | The cached pages of every object: the index, each page's state and pins, the clean and dirty lists, the counts, the objects' sticky errors, and the threads waiting for a busy page or for write-back work; released while a page is read or written back and while a thread sleeps | `pagecache.zig`, `pagecache_core.zig` |
+| A network card's receive-queue lock | `net_rx` | The card's receive ring; held while it gives the stack a frame | `drivers/virtio_net.zig` |
+| A TCP connection's lock (one per connection) | `net_conn` | Its protocol state and buffers, where its segments go, its socket's callback and the threads waiting for it; taken by the calls on it, by a segment for it and by TCP's thread, with a reference to the connection held; never two at once | `net/stack.zig` |
+| Network stack lock (one, global) | `net_stack` | The address, ARP, ICMP, DHCP, reassembly, UDP's ports and sockets with their waiters, the frame buffer `out`; the connection table (slots, the hash of the ends, the TIME-WAIT list, references), the listeners with their accept queues and waiters, the one TCP timer; held to find, add or remove a connection, and inside a connection's lock for its next hop, its listener and its end | `net/stack.zig` |
+| A CPU's loopback queue lock | `net_loop` | The datagrams that CPU sent to the machine itself, and who is taking them in; held only to put one in or take one out | `net/stack.zig` |
 | A condition's lock | `condition` | A condition some thread waits for, together with the wait queue for it: the keyboard's modifier state, a mutex's owner and its waiters, every futex and its waiters (one lock for all of them), a pipe's buffer with its readers and writers (one lock per pipe), the terminal's input with its readers, the myfs committer's wake-up and the myfs reader's queue of blocks to read | `ps2_keyboard.zig`, `sync/mutex.zig`, `futex.zig`, `pipe.zig`, `tty.zig`, `fs/myfsfs.zig` |
 | An object's pollers' lock | `readiness` | The hooks of the threads asleep in `poll` and `epoll_wait` on one object (a pipe, the terminal, an eventfd, an inotify instance, a process's signals, an epoll instance), woken when it reports a change; taken by the object holding its own condition lock. An epoll instance watched by `poll` or another instance is told of a change below it after the lock of the object that changed is let go (`readiness.Later`), so two of these locks are never held together | `readiness.zig` |
 | Block-device table lock | `block_registry` | Which block devices there are, by name; held to add or find one, never across I/O | `block/registry.zig` |
@@ -97,7 +101,7 @@ above it.
 2. A process's address-space lock, then its descriptor-table lock, then a memory object's lock (`memfd.zig`; a page fault of a shared mapping takes it), then the page cache's lock (`pagecache.zig`; never held across I/O, it may allocate pages and heap blocks)
 3. The FIFO table's lock (`fifo.zig`), before a pipe's
 4. The epoll registry's lock (`epoll.zig`: which watches are on which open file), before an epoll instance's own
-5. A network card's receive-queue lock (held while it gives the stack a frame), then the network stack's lock (held while it sends through the card's transmit queue, a condition lock)
+5. A network card's receive-queue lock (held while it gives the stack a frame), then a TCP connection's lock (never two of them), then the network stack's lock, then a CPU's loopback queue's lock (`net_loop`); a connection's or the stack's is held while it sends through the card's transmit queue, a condition lock
 6. A condition's lock (including a mutex's internal lock and an epoll instance's)
 7. A second futex bucket's lock, taken by `requeue` while it holds the first, the one at the lower address first (`condition_nested`)
 8. An object's pollers' lock (`readiness.zig`)
@@ -131,6 +135,19 @@ What follows from the order:
   time: a new process's memory and its thread are allocated before it is
   taken (`thread.create`), and a process structure is freed after it is
   released.
+- **Two TCP connections are never locked together**, and a connection's
+  lock is never taken with the stack's held (`net/stack.zig`). A
+  connection is found under the stack's lock, a reference to it taken,
+  the stack's lock let go, and then the connection's taken; whoever holds
+  a connection's lock holds a reference, and a connection leaves the
+  tables when it is done but its slot is freed only with the last
+  reference. What one connection of ours sends to another goes into the
+  sending CPU's loopback queue and is taken in when the sender's lock is
+  let go, on that CPU before interrupts come back, so the call returns
+  with it taken in. A wait on a connection is under its lock; on a
+  listener or a datagram socket under the stack's. The lock order
+  enforces the first two rules: a second lock of the same rank, or a
+  connection's after the stack's, panics in test builds.
 - **The console lock is innermost**, so anything may print. A CPU that
   reports a panic or a kernel fault does not wait for it
   (`root.seizeConsole`): it may be the one holding it. It halts the other

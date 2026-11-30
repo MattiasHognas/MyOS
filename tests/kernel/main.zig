@@ -295,6 +295,15 @@ fn tcpTimeWait() TestError!void {
     try expectChecks("TIME-WAIT", helpers.tcpTimeWait());
 }
 
+/// TCP and UDP from several threads on every CPU at once, the lock
+/// order checked all the while (a connection's lock, the stack's, a
+/// loopback queue's): no two connections are ever locked together.
+fn tcpConcurrency() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("TCP from every CPU", helpers.tcpConcurrency());
+}
+
 /// The connection table's hash: connections that share a bucket.
 fn tcpHashChains() TestError!void {
     try expectChecks("TCP hash chains", helpers.tcpHashChains());
@@ -3603,6 +3612,7 @@ fn runCases() noreturn {
         .{ .name = "TCP SYN cookies: a flood past the half-open limit keeps nothing; a connection opens through a cookie", .func = tcpSynCookies },
         .{ .name = "TCP TIME-WAIT: ended by a new SYN of the same two ends, not an old one; a full table gives up the oldest", .func = tcpTimeWait },
         .{ .name = "TCP connections found by a hash of their ends: five in one bucket each get their own, also with one gone from the middle", .func = tcpHashChains },
+        .{ .name = "TCP and UDP from every CPU at once: connections made, used, reset and closed while others carry data; cookies, a timeout, a listener closed with a queue, keepalive, TIME-WAIT; datagrams to sockets coming and going", .func = tcpConcurrency },
         .{ .name = "TCP follows its next hop: a gratuitous ARP, an entry pushed out of the cache, a new gateway; ARP asked again when nothing gets through", .func = tcpNextHop },
         .{ .name = "UDP to a closed port: ICMP port unreachable (never to a broadcast, limited in rate), ECONNREFUSED on a connected socket", .func = networkUdpRefused },
         .{ .name = "sockets: listen, accept, connect, data, poll and epoll, refusals, over loopback and to the host (ring 3)", .func = socketsProgram },

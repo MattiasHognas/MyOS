@@ -1062,6 +1062,12 @@ pub const Connection = struct {
         return seqLt(self.rcv_nxt, s.seq);
     }
 
+    /// TIME-WAIT ends now (a new connection of the same two ends takes
+    /// its place: `takesNewSyn`): closed, with no error.
+    pub fn endTimeWait(self: *Connection) void {
+        if (self.state == .time_wait) self.finish(null);
+    }
+
     /// A segment for this connection came (its addresses and ports
     /// matched, its checksum was right).
     pub fn receive(self: *Connection, now: u64, s: Segment) void {

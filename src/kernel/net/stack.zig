@@ -13,10 +13,44 @@
 //! their port (`udpBind`, the DHCP client's) or to sockets. `ping` is
 //! the kernel's own use, and the tests'.
 //!
-//! One lock (rank `net_stack`, after the card's receive queue's and before
-//! its transmit queue's) covers the cache, the waiters and the one
-//! buffer frames are written in (a frame on the stack of whatever was
-//! interrupted would take 1.5 KiB of it).
+//! Locks (`docs/locking.md`), outermost first; the lock order checks
+//! every one of these rules where it can:
+//!
+//! - A TCP connection's own (`Conn.lock`, rank `net_conn`): its protocol
+//!   state and buffers, where its segments go, its wait queue and its
+//!   socket's callback. Taken by the calls on it, by a segment that came
+//!   for it and by TCP's thread. Never two at once: a lock of a rank is
+//!   never taken while one of the same rank is held.
+//! - The stack's (`lock`, rank `net_stack`): the address, ARP, ICMP,
+//!   UDP's ports and sockets, reassembly, DHCP, the frame buffer `out`;
+//!   the table of connections (its slots, the hash of their ends, the
+//!   TIME-WAIT list, their references), the listeners with their accept
+//!   queues, and the one timer. Held to find, add or remove a connection,
+//!   never across a connection's work; a connection's lock may take it
+//!   (its next hop, its listener, its end, the timer), never the other
+//!   way round.
+//! - A CPU's loopback queue's (`NetCpu.lock`, rank `net_loop`): the
+//!   datagrams that CPU sent to the machine itself. Innermost of the
+//!   three; the card's transmit queue (a condition lock) comes after.
+//!
+//! What one connection of ours sends to another goes into the sending
+//! CPU's loopback queue, its lock held, and is taken in once that lock
+//! is let go, on that CPU before interrupts come back (`connUnlock`,
+//! `unlock`): a call that sends to ourselves finds what it sent taken in,
+//! and the answers, when it returns, and two connections are never locked
+//! together. One taker at a time for each queue (`NetCpu.draining`), so
+//! a connection's segments are taken in the order they were sent.
+//!
+//! A connection is found under the stack's lock, and a reference to it
+//! taken (`Conn.refs`) before that lock is let go and the connection's
+//! taken: whoever holds a connection's lock holds a reference to it, a
+//! program's hold being one. Done (closed, and nobody holds it), it leaves
+//! the tables (`markDead`); its slot is freed with the last reference
+//! (`unref`), so never while anyone could take its lock.
+//!
+//! A connection's segments are written in a buffer of the CPU's own
+//! (`NetCpu.frame`), the stack's in `out` (a frame on the stack of
+//! whatever was interrupted would take 1.5 KiB of it).
 
 const std = @import("std");
 
@@ -30,6 +64,8 @@ const heap = @import("../heap.zig");
 const random = @import("../random.zig");
 const thread = @import("../thread.zig");
 const cpu = @import("../../arch/x86_64/cpu.zig");
+const percpu = @import("../../arch/x86_64/percpu.zig");
+const acpi = @import("../../firmware/acpi.zig");
 
 pub const Ip = packet.Ip;
 
@@ -62,8 +98,14 @@ var echo_seen: bool = false;
 pub const UdpHandler = *const fn (src: Ip, src_port: u16, data: []const u8) void;
 var udp_ports: [8]?struct { port: u16, handler: UdpHandler } = @splat(null);
 
-/// Frames and datagrams counted, for tests and `/proc` later.
+/// Frames and datagrams counted, for tests and `/proc` later. Added to
+/// atomically (`count`): a connection's segments are counted with only
+/// its own lock held.
 pub var stats: struct { received: u64 = 0, dropped: u64 = 0, sent: u64 = 0, unreachable_sent: u64 = 0, reassembled: u64 = 0, arp_asked: u64 = 0 } = .{};
+
+fn count(field: *u64) void {
+    _ = @atomicRmw(u64, field, .Add, 1, .monotonic);
+}
 
 /// Datagrams that come in fragments are put back together here (from the
 /// wire: over loopback nothing is fragmented). Four at a time, each in a
@@ -81,67 +123,142 @@ pub fn init(dev: *const netdev.Device) void {
 }
 
 /// Start the stack itself, card or no card: the loopback address works
-/// without one. Once, at boot, before `init`.
+/// without one. Once, at boot, before `init`, and before the other CPUs
+/// come up: what each will have of the stack's own is made now, for as
+/// many as the firmware names (`NetCpu`).
 pub fn start() void {
+    for (0..@min(@max(acpi.cpu_count, 1), percpu.MAX_CPUS)) |i| _ = makeNetCpu(i);
     tcpInit();
 }
 
-/// A frame came in on `dev` (in its interrupt).
+/// A frame came in on `dev` (in its interrupt). Everything but TCP is
+/// handled with the stack's lock held; a TCP segment is taken in after
+/// it is let go (`tcpIn`), with its connection's.
 pub fn receive(dev: *const netdev.Device, frame: []const u8) void {
-    const held = lock.acquire();
-    defer unlock(held);
-    stats.received += 1;
-    const eth = packet.parseEthernet(frame) orelse return drop();
+    var whole: ?[]u8 = null;
+    const segment = blk: {
+        const held = lock.acquire();
+        defer unlock(held);
+        break :blk receiveLocked(dev, frame, &whole);
+    };
+    if (segment) |s| tcpIn(s.p, s.from);
+    if (whole) |w| heap.allocator.free(w);
+}
+
+/// A TCP segment that came from the card, to be taken in.
+const Arrived = struct { p: packet.Ipv4, from: packet.Mac };
+
+/// `receive` with the stack's lock held: a TCP segment that is ours is
+/// given back, to be taken in without it. Its bytes are the frame's; one
+/// that came in fragments is copied into `whole.*` first (from the heap,
+/// the caller frees it), as the table it was put together in is the
+/// lock's.
+fn receiveLocked(dev: *const netdev.Device, frame: []const u8, whole: *?[]u8) ?Arrived {
+    count(&stats.received);
+    const eth = packet.parseEthernet(frame) orelse return dropped();
     switch (eth.ethertype) {
-        packet.ETHERTYPE_ARP => arpIn(dev, packet.parseArp(eth.payload) orelse return drop()),
+        packet.ETHERTYPE_ARP => arpIn(dev, packet.parseArp(eth.payload) orelse return dropped()),
         packet.ETHERTYPE_IPV4 => {
-            const piece = packet.parseIpv4(eth.payload) orelse return drop();
+            const piece = packet.parseIpv4(eth.payload) orelse return dropped();
             // Nothing from the wire is for the loopback addresses (RFC 1122).
-            if (isLoopback(piece.dst) or isLoopback(piece.src)) return drop();
+            if (isLoopback(piece.dst) or isLoopback(piece.src)) return dropped();
             // To us, or to everyone; and while there is no address yet
             // (DHCP is asking for one), whatever the card took in: the
             // server may answer to the address it is about to give.
             const ours = piece.dst == address and address != 0;
-            if (!ours and address != 0 and !isBroadcast(piece.dst)) return drop();
+            if (!ours and address != 0 and !isBroadcast(piece.dst)) return dropped();
             // Whoever sends to us is where it says it is: no ARP needed
             // to answer.
             if (ours and sameSubnet(piece.src)) arp.insert(piece.src, eth.src);
             // A fragment waits for the rest; the last one to come brings
             // the datagram, handled as if it had come whole.
-            const p = packet.reassemble(&fragments, nowMs(), piece) orelse return;
-            if (piece.isFragment()) stats.reassembled += 1;
+            var p = packet.reassemble(&fragments, nowMs(), piece) orelse return null;
+            if (piece.isFragment()) count(&stats.reassembled);
             switch (p.proto) {
                 packet.PROTO_ICMP => if (ours) icmpIn(p, eth.src) else drop(),
                 packet.PROTO_UDP => udpIn(p, eth.src, eth.dst[0] & 1 != 0),
-                packet.PROTO_TCP => if (ours) tcpIn(p, eth.src) else drop(),
+                packet.PROTO_TCP => {
+                    if (!ours) return dropped();
+                    if (piece.isFragment()) {
+                        const copy = heap.allocator.dupe(u8, p.payload) catch return dropped();
+                        whole.* = copy;
+                        p.payload = copy;
+                    }
+                    return .{ .p = p, .from = eth.src };
+                },
                 else => drop(),
             }
         },
         else => drop(),
     }
+    return null;
+}
+
+fn dropped() ?Arrived {
+    drop();
+    return null;
 }
 
 // ---------------------------------------------------------------------------
 // Loopback: what this machine sends to itself (127.0.0.0/8, or its own
-// address) never reaches a card. The datagram waits in a small queue and
-// is taken in by TCP's thread, as if it had come from the wire: not at
-// once, in the middle of whatever sent it, with the stack's lock held and
-// its one frame buffer in use.
+// address) never reaches a card. The datagram waits in a small queue of
+// the CPU that sent it and is taken in as if it had come from the wire:
+// not at once, in the middle of whatever sent it, with its locks held and
+// its frame buffer in use, but as soon as they are let go.
 
 const LOOP_SLOTS = 64;
 const LOOP_MAX = 1536;
-var loop_packets: [LOOP_SLOTS][LOOP_MAX]u8 = undefined;
-var loop_lens: [LOOP_SLOTS]u16 = @splat(0);
-var loop_head: usize = 0;
-var loop_count: usize = 0;
 /// A UDP datagram longer than a slot goes over loopback whole, as on
 /// Linux (whose loopback takes 64 KiB at once: nothing is fragmented
 /// there), in a buffer from the heap that its slot points to, freed when
-/// it is taken in. At most `LOOP_BIG_BYTES` of them wait at once; more
-/// are dropped, as a full queue drops.
+/// it is taken in. At most `LOOP_BIG_BYTES` of them wait in one queue;
+/// more are dropped, as a full queue drops.
 const LOOP_BIG_BYTES = 256 * 1024;
-var loop_big: [LOOP_SLOTS]?[]u8 = @splat(null);
-var loop_big_bytes: usize = 0;
+/// The longest frame written (longer than a frame: TCP writes a
+/// segment's data after room for its longest header, then moves it up).
+const FRAME = 1600;
+
+/// What one CPU has of the stack's own (made by `start`, about 100 KiB;
+/// Linux's per-CPU backlog of loopback takes up to 1000 packets).
+const NetCpu = struct {
+    /// The queue's lock (rank `net_loop`): taken to put a datagram in
+    /// and to take one out, never while one is taken in.
+    lock: SpinLock = .{ .rank = .net_loop },
+    /// Someone is taking in what the queue holds (its own CPU, or TCP's
+    /// thread): nobody else does meanwhile, so the datagrams are taken in
+    /// the order they were sent, and the one being taken in stays in its
+    /// slot (at `head`: a datagram put in goes behind it).
+    draining: bool = false,
+    head: usize = 0,
+    count: usize = 0,
+    big_bytes: usize = 0,
+    lens: [LOOP_SLOTS]u16 = @splat(0),
+    big: [LOOP_SLOTS]?[]u8 = @splat(null),
+    packets: [LOOP_SLOTS][LOOP_MAX]u8 = undefined,
+    /// Where the connections this CPU runs for write their segments:
+    /// used with a connection's lock held, so with interrupts off, and
+    /// connections' locks are never held two at once.
+    frame: [FRAME]u8 = undefined,
+};
+
+var net_cpus: [percpu.MAX_CPUS]?*NetCpu = @splat(null);
+
+fn makeNetCpu(i: usize) ?*NetCpu {
+    if (@atomicLoad(?*NetCpu, &net_cpus[i], .acquire)) |c| return c;
+    const c = heap.allocator.create(NetCpu) catch return null;
+    c.* = .{};
+    @atomicStore(?*NetCpu, &net_cpus[i], c, .release);
+    return c;
+}
+
+/// The running CPU's; made now if `start` did not know of the CPU (null
+/// if there is no memory for it: then nothing goes to ourselves from it).
+/// With interrupts off, so that it stays the running CPU's.
+fn myNetCpu() ?*NetCpu {
+    const i = percpu.current().id;
+    if (i >= percpu.MAX_CPUS) return null;
+    return @atomicLoad(?*NetCpu, &net_cpus[i], .acquire) orelse makeNetCpu(i);
+}
 
 pub fn isLoopback(a: Ip) bool {
     return a >> 24 == 127;
@@ -152,80 +269,125 @@ fn isLocal(a: Ip) bool {
     return isLoopback(a) or (address != 0 and a == address);
 }
 
-/// Queue the IPv4 datagram `datagram` for ourselves. Dropped if the queue
-/// is full, as a wire drops what it cannot carry (TCP sends it again).
+/// Queue the IPv4 datagram `datagram` for ourselves, in the running CPU's
+/// queue. Dropped if it is full, as a wire drops what it cannot carry
+/// (TCP sends it again). With interrupts off (a lock held).
 fn loopSend(datagram: []const u8) void {
-    if (loop_count == LOOP_SLOTS or datagram.len > LOOP_MAX) return drop();
-    const slot = (loop_head + loop_count) % LOOP_SLOTS;
-    @memcpy(loop_packets[slot][0..datagram.len], datagram);
-    loop_lens[slot] = @intCast(datagram.len);
-    loop_count += 1;
-    stats.sent += 1;
+    const q = myNetCpu() orelse return drop();
+    if (datagram.len > LOOP_MAX) return drop();
+    q.lock.take();
+    defer q.lock.drop();
+    if (q.count == LOOP_SLOTS) return drop();
+    const slot = (q.head + q.count) % LOOP_SLOTS;
+    @memcpy(q.packets[slot][0..datagram.len], datagram);
+    q.lens[slot] = @intCast(datagram.len);
+    q.count += 1;
+    count(&stats.sent);
 }
 
 /// Queue a UDP datagram for ourselves that is longer than a slot: written
-/// whole into a buffer of its own (`loop_big`). With the lock held.
+/// whole into a buffer of its own (`NetCpu.big`). With the stack's lock
+/// held.
 fn loopSendUdp(src: Ip, dst: Ip, src_port: u16, dst_port: u16, data: []const u8) void {
+    const q = myNetCpu() orelse return drop();
     const len = packet.IP_HEADER + packet.UDP_HEADER + data.len;
-    if (loop_count == LOOP_SLOTS or loop_big_bytes + len > LOOP_BIG_BYTES) return drop();
     const buf = heap.allocator.alloc(u8, len) catch return drop();
     const udp_len = packet.writeUdp(buf[packet.IP_HEADER..], src, dst, src_port, dst_port, data);
     packet.writeIpv4(buf, src, dst, packet.PROTO_UDP, nextId(), udp_len);
-    const slot = (loop_head + loop_count) % LOOP_SLOTS;
-    loop_big[slot] = buf;
-    loop_lens[slot] = @intCast(len);
-    loop_big_bytes += len;
-    loop_count += 1;
-    stats.sent += 1;
+    q.lock.take();
+    defer q.lock.drop();
+    if (q.count == LOOP_SLOTS or q.big_bytes + len > LOOP_BIG_BYTES) {
+        heap.allocator.free(buf);
+        return drop();
+    }
+    const slot = (q.head + q.count) % LOOP_SLOTS;
+    q.big[slot] = buf;
+    q.lens[slot] = @intCast(len);
+    q.big_bytes += len;
+    q.count += 1;
+    count(&stats.sent);
 }
 
-/// Let go of the stack's lock, after taking in what the caller's work
-/// put in the loopback queue: a segment to ourselves is there when the
-/// call that sent it returns, with no thread in between. A few rounds of
-/// it; what an exchange between two of our own connections still has to
-/// say after that goes to TCP's thread, so that no call holds the lock
-/// for a whole conversation.
+/// Let go of the stack's lock, then take in what the caller's work put in
+/// this CPU's loopback queue (`deliverQueued`), before interrupts come
+/// back.
 fn unlock(held: SpinLock.Held) void {
-    if (loop_count != 0) {
-        loopDeliver(32);
-        if (loop_count != 0) {
-            tcp_due.store(true, .release);
-            if (tcp_thread) |t| thread.wake(t);
-        }
-    }
-    lock.release(held);
+    lock.drop();
+    deliverQueued();
+    cpu.restoreInterrupts(held.flags);
 }
 
-/// Take in what waits in the loopback queue. With the lock held.
-fn loopDeliver(most: usize) void {
-    // (What is taken in may queue answers: they go behind, in slots of
-    // their own, and are taken in the same round.)
-    var budget: usize = most;
-    while (loop_count != 0 and budget != 0) : (budget -= 1) {
-        const slot = loop_head;
-        stats.received += 1;
-        const bytes = loop_big[slot] orelse loop_packets[slot][0..loop_lens[slot]];
-        defer if (loop_big[slot]) |b| {
-            loop_big_bytes -= b.len;
-            loop_big[slot] = null;
-            heap.allocator.free(b);
-        };
-        const piece = packet.parseIpv4(bytes);
-        if (if (piece) |one| packet.reassemble(&fragments, nowMs(), one) else null) |p| {
-            switch (p.proto) {
-                packet.PROTO_TCP => tcpIn(p, null),
-                packet.PROTO_UDP => udpIn(p, null, false),
-                packet.PROTO_ICMP => icmpIn(p, null),
-                else => drop(),
-            }
-        } else drop();
-        loop_head = (loop_head + 1) % LOOP_SLOTS;
-        loop_count -= 1;
+/// Take in what waits in the running CPU's loopback queue, with no lock
+/// held and interrupts off (so it is the CPU that queued it, and stays
+/// so): a segment to ourselves is there when the call that sent it
+/// returns, with no thread in between. A few rounds of it; what an
+/// exchange between two of our own connections still has to say after
+/// that goes to TCP's thread, so that no call carries a whole
+/// conversation. Nothing if the queue is being taken in already (further
+/// up this CPU's own stack, or by TCP's thread): that one goes on.
+fn deliverQueued() void {
+    const q = myNetCpu() orelse return;
+    if (@atomicLoad(usize, &q.count, .monotonic) == 0) return;
+    if (drainQueue(q, 32)) wakeTcp();
+}
+
+/// Take in up to `most` datagrams of `q`, oldest first (what they bring
+/// may be queued behind, and taken in the same round). With no lock held.
+/// True if some are left.
+fn drainQueue(q: *NetCpu, most: usize) bool {
+    var held = q.lock.acquire();
+    if (q.draining or q.count == 0) {
+        q.lock.release(held);
+        return false;
     }
+    q.draining = true;
+    var budget = most;
+    while (q.count != 0 and budget != 0) : (budget -= 1) {
+        // (The slot at `head` is the taker's until `head` moves on.)
+        const slot = q.head;
+        q.lock.release(held);
+        count(&stats.received);
+        takeIn(q.big[slot] orelse q.packets[slot][0..q.lens[slot]]);
+        held = q.lock.acquire();
+        if (q.big[slot]) |b| {
+            q.big_bytes -= b.len;
+            q.big[slot] = null;
+            heap.allocator.free(b);
+        }
+        q.head = (q.head + 1) % LOOP_SLOTS;
+        q.count -= 1;
+    }
+    q.draining = false;
+    const left = q.count != 0;
+    q.lock.release(held);
+    return left;
+}
+
+/// A datagram from the loopback queue, as one from the wire: TCP's taken
+/// in with its connection's lock, the rest with the stack's. Nothing over
+/// loopback is in fragments (nothing is fragmented there). With no lock
+/// held.
+fn takeIn(bytes: []const u8) void {
+    const p = packet.parseIpv4(bytes) orelse return drop();
+    if (p.isFragment()) return drop();
+    if (p.proto == packet.PROTO_TCP) return tcpIn(p, null);
+    const held = lock.acquire();
+    defer unlock(held);
+    switch (p.proto) {
+        packet.PROTO_UDP => udpIn(p, null, false),
+        packet.PROTO_ICMP => icmpIn(p, null),
+        else => drop(),
+    }
+}
+
+/// TCP's thread is to look: at the loopback queues, and at the deadlines.
+fn wakeTcp() void {
+    tcp_due.store(true, .release);
+    if (tcp_thread) |t| thread.wake(t);
 }
 
 fn drop() void {
-    stats.dropped += 1;
+    count(&stats.dropped);
 }
 
 fn sameSubnet(a: Ip) bool {
@@ -291,7 +453,7 @@ fn portUnreachable(p: packet.Ipv4, from: ?packet.Mac, link_broadcast: bool) void
     const at = packet.ETH_HEADER + packet.IP_HEADER;
     const len = packet.writeIcmpUnreachable(out[at..], packet.ICMP_PORT_UNREACHABLE, p);
     ipSend(from, p.dst, p.src, packet.PROTO_ICMP, len);
-    stats.unreachable_sent += 1;
+    count(&stats.unreachable_sent);
 }
 
 /// An ICMP "port unreachable" came for a datagram of ours: a connected
@@ -547,7 +709,7 @@ pub fn udpPendingError(u: *Udp, take: bool) bool {
 pub fn udpAwait(u: *Udp) TcpError!void {
     const held = lock.acquire();
     defer unlock(held);
-    while (u.used and u.len == 0 and !u.refused) _ = try tcpWait(&u.waiting, FOREVER);
+    while (u.used and u.len == 0 and !u.refused) _ = try tcpWait(&u.waiting, &lock, FOREVER);
 }
 
 pub fn udpNotify(u: *Udp, f: ?*const fn (usize) void, ctx: usize) void {
@@ -953,19 +1115,18 @@ fn icmpIn(p: packet.Ipv4, from_mac: ?packet.Mac) void {
 }
 
 fn nextId() u16 {
-    ip_id +%= 1;
-    return ip_id;
+    return @atomicRmw(u16, &ip_id, .Add, 1, .monotonic) +% 1;
 }
 
 fn sendFrame(dev: *const netdev.Device, frame: []const u8) void {
     dev.send(frame) catch return drop();
-    stats.sent += 1;
+    count(&stats.sent);
 }
 
 /// Ask everyone on the wire who has `next` (ARP), in `out`; the answer
 /// comes to `arpIn`. With the lock held.
 fn arpRequest(dev: *const netdev.Device, next: Ip) void {
-    stats.arp_asked += 1;
+    count(&stats.arp_asked);
     @memset(out[0..packet.ETH_MIN_FRAME], 0);
     packet.writeEthernet(&out, packet.BROADCAST, dev.mac, packet.ETHERTYPE_ARP);
     packet.writeArp(out[packet.ETH_HEADER..], .{ .op = packet.ARP_REQUEST, .sender_mac = dev.mac, .sender_ip = address, .target_mac = @splat(0), .target_ip = next });
@@ -1040,12 +1201,14 @@ pub fn describe(buf: []u8) []const u8 {
 // is freed when the protocol is done as well (a closed connection still
 // has its last data and FIN to get through, and TIME-WAIT to sit out).
 //
-// What comes in is handled on the device's thread; what a timer brings
-// (a retransmission, the end of TIME-WAIT, an acknowledgment that has
-// waited long enough) on a thread of TCP's own, woken by one kernel
-// timer set for the earliest deadline of all connections. Both, and the
-// programs' calls, hold the stack's lock. A segment finds its connection
-// by a hash of its two ends (`findConn`); one table and one lock for now.
+// What comes in is handled on the device's thread (over loopback: on the
+// CPU that sent it); what a timer brings (a retransmission, the end of
+// TIME-WAIT, an acknowledgment that has waited long enough) on a thread
+// of TCP's own, woken by one kernel timer set for the earliest deadline
+// of all connections. A segment finds its connection by a hash of its two
+// ends (`findConn`) under the stack's lock, and is taken in under the
+// connection's own, as are the programs' calls on it (the locks: at the
+// top of this file).
 
 const tcp = packet.tcp;
 
@@ -1091,14 +1254,11 @@ const DEFAULT_BACKLOG = 16;
 pub var tcp_half_open_limit: usize = BACKLOG / 2;
 
 pub const Conn = struct {
+    /// Its own lock (rank `net_conn`): `c`, where its segments go, its
+    /// callback and its wait queue. Whoever holds it holds a reference.
+    lock: SpinLock = .{ .rank = .net_conn },
     c: tcp.Connection = tcp.Connection.init(&.{}, &.{}),
-    used: bool = false,
-    /// Nobody holds it any more: freed when the protocol is done.
-    orphan: bool = false,
-    /// The listener it came to, until a program accepts it.
-    listener: ?*Listener = null,
-    /// It has been counted in its listener's `arrived`.
-    arrived: bool = false,
+    // What follows up to `waiting` is the connection's lock's.
     /// Its segments go to ourselves (through the loopback queue).
     loopback: bool = false,
     /// Else where they go first: the peer, or the gateway (0: nowhere,
@@ -1115,12 +1275,40 @@ pub const Conn = struct {
     arp_asked: u64 = 0,
     /// Told when anything about it may have changed (data, room, its
     /// end): the socket on it wakes who waits for that. Called with the
-    /// stack's lock held.
+    /// connection's lock held.
     on_change: ?*const fn (ctx: usize) void = null,
     ctx: usize = 0,
     /// Threads waiting for something of this connection (room, data, its
-    /// opening, its end): woken when it changes, and only they.
+    /// opening, its end), under its lock: woken when it changes, and only
+    /// they.
     waiting: WaitQueue = .{},
+    /// When `c` next has something to do though nothing comes (ms, as
+    /// `nowMs`; `NO_DEADLINE`: never), as of its last `tcpPump`: what TCP's
+    /// thread looks at, without the lock.
+    due: std.atomic.Value(u64) = .init(NO_DEADLINE),
+
+    // The stack's lock's, from here on.
+    used: bool = false,
+    /// References: the program's (from `tcpOpen` or `tcpAccept` to
+    /// `tcpClose`), and one for each lookup in progress (a segment, TCP's
+    /// thread). The slot is freed when there are none and it is `dead`.
+    refs: std.atomic.Value(u32) = .init(0),
+    /// Out of the tables (the hash, the TIME-WAIT list, its listener's
+    /// queue): nothing finds it any more, and the last reference frees it.
+    dead: bool = false,
+    /// Nobody holds it any more: it leaves the tables when the protocol
+    /// is done. Written with both locks held, so read with either.
+    orphan: bool = false,
+    /// The listener it came to, until a program accepts it. It is only
+    /// ever cleared once set (and set before anything can find it), so a
+    /// connection may look at it without the stack's lock to know
+    /// whether it has to take it.
+    listener: ?*Listener = null,
+    /// While queued: open (or closed by the peer since), to be accepted;
+    /// as its last `tcpPump` found it.
+    acceptable: bool = false,
+    /// It has been counted in its listener's `arrived`.
+    arrived: bool = false,
     /// In the list of those that sit out TIME-WAIT with nobody holding
     /// them (`tw_oldest`), and its neighbours there.
     in_tw: bool = false,
@@ -1133,6 +1321,9 @@ pub const Conn = struct {
     hash_next: ?*Conn = null,
 };
 
+const NO_DEADLINE = std.math.maxInt(u64);
+
+/// A listener and its queue, under the stack's lock.
 pub const Listener = struct {
     port: u16 = 0,
     used: bool = false,
@@ -1147,10 +1338,11 @@ pub const Listener = struct {
     /// How many connections have come to be there to accept, ever: what
     /// its socket counts edges by for `epoll` (`tcpArrivedLocked`).
     arrived: u64 = 0,
-    /// Told when a connection may be there to accept (as `Conn.on_change`).
+    /// Told when a connection may be there to accept (as `Conn.on_change`),
+    /// with the stack's lock held.
     on_change: ?*const fn (ctx: usize) void = null,
     ctx: usize = 0,
-    /// Threads waiting in `accept`.
+    /// Threads waiting in `accept`, under the stack's lock.
     waiting: WaitQueue = .{},
     /// When it last answered a SYN with a cookie (milliseconds): only
     /// for a while after that is an ACK taken to bring one back, so that
@@ -1191,7 +1383,7 @@ var tcp_secret: [16]u8 = @splat(0);
 var cookie_secret: tcp.cookie.Key = @splat(0);
 /// Counted, for tests and `/proc` later: SYN cookies sent and taken;
 /// TIME-WAITs cut short for a new connection's slot (`allocConn`) and by
-/// a new SYN of the same two ends (`tcpIn`).
+/// a new SYN of the same two ends (`tcpIn`). Added to atomically.
 pub var tcp_stats: struct { cookies_sent: u64 = 0, cookies_taken: u64 = 0, time_wait_recycled: u64 = 0, time_wait_reopened: u64 = 0 } = .{};
 /// The connections nobody holds that sit out TIME-WAIT, oldest first
 /// (`Conn.in_tw`): when every slot of the table is taken, a new
@@ -1256,7 +1448,8 @@ pub fn tcpBucket(local: tcp.Endpoint, remote: tcp.Endpoint) usize {
     return connBucket(local, remote);
 }
 
-/// `cn`'s two ends are set: it can be found by them. With the lock held.
+/// `cn`'s two ends are set: it can be found by them. With the stack's
+/// lock held.
 fn hashConn(cn: *Conn) void {
     const head = &conn_buckets[connBucket(cn.c.local, cn.c.remote)];
     cn.hash_prev = null;
@@ -1273,13 +1466,25 @@ fn unhashConn(cn: *Conn) void {
     cn.hashed = false;
 }
 
-/// The connection of these two ends. With the lock held.
+/// The connection of these two ends, with a reference taken (`unref`
+/// lets it go). With the stack's lock held.
 fn findConn(local: tcp.Endpoint, remote: tcp.Endpoint) ?*Conn {
     var at = conn_buckets[connBucket(local, remote)];
     while (at) |cn| : (at = cn.hash_next) {
-        if (cn.c.local.port == local.port and cn.c.remote.port == remote.port and cn.c.remote.addr == remote.addr and cn.c.local.addr == local.addr) return cn;
+        if (cn.c.local.port == local.port and cn.c.remote.port == remote.port and cn.c.remote.addr == remote.addr and cn.c.local.addr == local.addr) {
+            ref(cn);
+            return cn;
+        }
     }
     return null;
+}
+
+/// Whether a connection of these two ends is there. With the stack's
+/// lock held.
+fn connExists(local: tcp.Endpoint, remote: tcp.Endpoint) bool {
+    const cn = findConn(local, remote) orelse return false;
+    _ = cn.refs.fetchSub(1, .acq_rel); // (found in the table, so not dead: nothing to free)
+    return true;
 }
 
 fn listenBucket(port: u16) *?*Listener {
@@ -1299,13 +1504,15 @@ fn findListenerFor(port: u16, to: Ip) ?*Listener {
 }
 
 /// A free slot with buffers of its own; with none free, the slot of the
-/// oldest connection nobody holds in TIME-WAIT (`tw_oldest`). With the
-/// lock held.
+/// oldest connection nobody holds or looks at in TIME-WAIT
+/// (`tw_oldest`). With the stack's lock held. No references yet.
 fn allocConn() TcpError!*Conn {
     if (free_count == 0 and fresh_slots == MAX_CONNECTIONS) {
-        const old = tw_oldest orelse return error.TooMany;
-        freeConn(old);
-        tcp_stats.time_wait_recycled += 1;
+        var old = tw_oldest;
+        while (old) |o| : (old = o.tw_next) if (o.refs.load(.acquire) == 0) break;
+        const take = old orelse return error.TooMany;
+        markDead(take); // (and freed: nobody has a reference)
+        count(&tcp_stats.time_wait_recycled);
     }
     const i: usize = if (free_count != 0) blk: {
         free_count -= 1;
@@ -1345,27 +1552,74 @@ fn twRemove(cn: *Conn) void {
     cn.in_tw = false;
 }
 
-/// The slot `i`, which `allocConn` took, is free again: nothing could be
-/// allocated for it.
+/// The slot `i`, which `allocConn` took, is free again.
 fn giveSlotBack(i: usize) void {
     free_slots[free_count] = @intCast(i);
     free_count += 1;
     while (conns_top != 0 and !conns[conns_top - 1].used) conns_top -= 1;
 }
 
-fn freeConn(cn: *Conn) void {
+/// `cn` leaves the tables: nothing finds it from now on. Freed now if
+/// nobody has a reference to it (then nobody has its lock either), else
+/// by the last `unref`. With the stack's lock held.
+fn markDead(cn: *Conn) void {
+    if (cn.dead) return;
+    cn.dead = true;
     if (cn.in_tw) twRemove(cn);
     unhashConn(cn);
     if (cn.listener) |l| {
         for (&l.queue) |*q| if (q.* == cn) {
             q.* = null;
         };
+        @atomicStore(?*Listener, &cn.listener, null, .release);
     }
+    if (cn.refs.load(.acquire) == 0) freeConn(cn);
+}
+
+/// The slot of `cn`, dead and with no references, is free. With the
+/// stack's lock held.
+fn freeConn(cn: *Conn) void {
     heap.allocator.free(cn.c.rx.buf);
     heap.allocator.free(cn.c.tx.buf);
-    _ = cn.waiting.wakeAll(); // (nobody should be: whoever waits holds it)
     cn.* = .{};
     giveSlotBack((@intFromPtr(cn) - @intFromPtr(&conns[0])) / @sizeOf(Conn));
+}
+
+/// One more reference to `cn`, which the caller found in the tables.
+/// With the stack's lock held: references are only ever taken under it,
+/// to connections that are not dead.
+fn ref(cn: *Conn) void {
+    _ = cn.refs.fetchAdd(1, .acq_rel);
+}
+
+/// Let go of a reference to `cn` (not holding its lock); the last one of
+/// a connection that has left the tables frees it. Only the last one
+/// takes the stack's lock: then whoever made "dead, and no references"
+/// true frees it, under that lock, once (`markDead` frees one that has
+/// none; one found here dead with none left is this one's to free, as
+/// nothing takes a reference to a dead connection, and a slot freed and
+/// used again meanwhile is not dead with none, for its own last
+/// reference or `markDead` would have freed it).
+fn unref(cn: *Conn) void {
+    if (cn.refs.fetchSub(1, .acq_rel) != 1) return;
+    const held = lock.acquire();
+    defer lock.release(held);
+    if (cn.used and cn.dead and cn.refs.load(.acquire) == 0) freeConn(cn);
+}
+
+/// Take `cn`'s lock (with a reference to it).
+fn connLock(cn: *Conn) SpinLock.Held {
+    return cn.lock.acquire();
+}
+
+/// Let go of `cn`'s lock, then take in what was queued for ourselves
+/// meanwhile (its segments to another connection of ours, and the
+/// answers), before interrupts come back: so the call returns with what
+/// it sent taken in, and two connections are never locked together.
+fn connUnlock(cn: *Conn, held: SpinLock.Held) void {
+    cn.lock.drop();
+    deliverQueued();
+    cpu.restoreInterrupts(held.flags);
 }
 
 /// Bumped whenever the address, netmask or gateway change: a connection
@@ -1377,23 +1631,26 @@ fn routeChanged() void {
     if (route_gen == 0) route_gen = 1; // (0 is a connection's "never")
 }
 
-/// Where `cn`'s segments go now, with the lock held and never waiting
-/// (`resolveLocked` waits, and must not be asked for every segment sent
-/// under the lock, nor on the card's or TCP's thread). The next hop is
-/// found again if the address or gateway changed (DHCP, `setAddress`);
-/// its hardware address is what the ARP cache says now, so a new reply or
-/// a gratuitous ARP is followed at the next segment. Gone from the cache
-/// (pushed out by others, or the network changed), it is asked for again
-/// without waiting, at most once a second, and the address known before
-/// used meanwhile (unless the hop itself changed: then nothing goes until
-/// the answer comes; TCP sends again). And when TCP's segments are not
-/// getting through (two timeouts in a row, RFC 1122 3.3.1.4's negative
-/// advice), ARP is asked again too, so a card replaced behind the same
-/// address is found: the answer goes into the cache. (Linux confirms a
-/// neighbour from TCP's forward progress and asks again when it goes
-/// stale; this cache has no ages, so only the trouble is acted on.)
+/// Where `cn`'s segments go now, never waiting (`resolveLocked` waits,
+/// and must not be asked for every segment sent, nor on the card's or
+/// TCP's thread). With `cn`'s lock held; takes the stack's for the
+/// routing and the ARP cache. The next hop is found again if the address
+/// or gateway changed (DHCP, `setAddress`); its hardware address is what
+/// the ARP cache says now, so a new reply or a gratuitous ARP is followed
+/// at the next segment. Gone from the cache (pushed out by others, or the
+/// network changed), it is asked for again without waiting, at most once
+/// a second, and the address known before used meanwhile (unless the hop
+/// itself changed: then nothing goes until the answer comes; TCP sends
+/// again). And when TCP's segments are not getting through (two timeouts
+/// in a row, RFC 1122 3.3.1.4's negative advice), ARP is asked again too,
+/// so a card replaced behind the same address is found: the answer goes
+/// into the cache. (Linux confirms a neighbour from TCP's forward
+/// progress and asks again when it goes stale; this cache has no ages,
+/// so only the trouble is acted on.)
 fn route(cn: *Conn, now: u64) union(enum) { loopback, card: packet.Mac, nowhere } {
     if (cn.loopback) return .loopback;
+    const held = lock.acquire();
+    defer lock.release(held);
     if (cn.route_gen != route_gen) {
         const hop = nextHop(cn.c.remote.addr) orelse 0;
         if (hop != cn.hop) {
@@ -1417,127 +1674,180 @@ fn route(cn: *Conn, now: u64) union(enum) { loopback, card: packet.Mac, nowhere 
     return if (cn.mac) |m| .{ .card = m } else .nowhere;
 }
 
-/// Everything `cn` has to say goes on the wire; then it is freed if it is
-/// done and nobody holds it. With the lock held.
+/// Everything `cn` has to say goes on the wire; whoever waits on it is
+/// told; and what follows for the tables (its listener, its end, the
+/// timer) is done, with the stack's lock only when there is any. With
+/// `cn`'s lock held.
 fn tcpPump(cn: *Conn) void {
     const at = packet.ETH_HEADER + packet.IP_HEADER;
     const now = nowMs();
-    // (Before any segment is written: an ARP request takes `out` too.)
+    // (Before any segment is written: an ARP request takes `out`.)
     const to = route(cn, now);
-    var sent: usize = 0;
-    // (Bounded: a window's worth at a time; the rest when it is acknowledged.)
-    while (sent < 64) : (sent += 1) {
-        const len = cn.c.transmit(now, out[at..]) orelse break;
-        if (cn.c.remote.addr == tcp_lose_to) continue;
-        switch (to) {
-            .loopback => ipSend(null, cn.c.local.addr, cn.c.remote.addr, packet.PROTO_TCP, len),
-            .card => |m| ipSend(m, cn.c.local.addr, cn.c.remote.addr, packet.PROTO_TCP, len),
-            // Nowhere to send it yet: lost on the way, as it may be on any
-            // wire, and sent again.
-            .nowhere => drop(),
+    // Nothing to write segments in (no memory for this CPU's buffer):
+    // they wait, and go when the connection is next looked at.
+    if (myNetCpu()) |me| {
+        const frame = &me.frame;
+        var sent: usize = 0;
+        // (Bounded: a window's worth at a time; the rest when it is acknowledged.)
+        while (sent < 64) : (sent += 1) {
+            const len = cn.c.transmit(now, frame[at..]) orelse break;
+            if (cn.c.remote.addr == tcp_lose_to) continue;
+            switch (to) {
+                .loopback => ipSendIn(frame, null, cn.c.local.addr, cn.c.remote.addr, packet.PROTO_TCP, len),
+                .card => |m| ipSendIn(frame, m, cn.c.local.addr, cn.c.remote.addr, packet.PROTO_TCP, len),
+                // Nowhere to send it yet: lost on the way, as it may be on any
+                // wire, and sent again.
+                .nowhere => drop(),
+            }
         }
     }
     if (cn.on_change) |f| f(cn.ctx);
     _ = cn.waiting.wakeAll();
-    if (cn.listener) |l| {
-        if (!cn.arrived and (cn.c.state == .established or cn.c.state == .close_wait)) {
-            cn.arrived = true; // one more to accept: an edge for its listener's socket
-            l.arrived +%= 1;
-        }
-        if (l.on_change) |f| f(l.ctx);
-        _ = l.waiting.wakeAll();
-    }
-    if (cn.c.state == .closed and (cn.orphan or cn.listener != null)) {
-        freeConn(cn);
-    } else if (cn.c.state == .time_wait and cn.orphan and cn.c.rx.buf.len != 0) {
-        // Nobody holds it and nothing more is sent or taken in: all that
-        // is left is to answer a FIN that comes again. Its buffers go
-        // now, not when TIME-WAIT is over.
+    // Nobody holds it and nothing more is sent or taken in: all that is
+    // left is to answer a FIN that comes again. Its buffers go now, not
+    // when TIME-WAIT is over.
+    const into_tw = cn.c.state == .time_wait and cn.orphan and cn.c.rx.buf.len != 0;
+    if (into_tw) {
         heap.allocator.free(cn.c.rx.buf);
         heap.allocator.free(cn.c.tx.buf);
         cn.c.rx = .{ .buf = &.{} };
         cn.c.tx = .{ .buf = &.{} };
+    }
+    const due = cn.c.nextDeadline() orelse NO_DEADLINE;
+    cn.due.store(due, .seq_cst);
+    // (`acceptable` is written with both locks held, so it is read here
+    // with this one.)
+    const open = cn.c.state == .established or cn.c.state == .close_wait;
+    const queued = @atomicLoad(?*Listener, &cn.listener, .acquire) != null;
+    const ended = cn.c.state == .closed and (cn.orphan or queued);
+    const sooner = due < @atomicLoad(u64, &tcp_armed_at, .seq_cst);
+    if (!(queued and open != cn.acceptable) and !ended and !into_tw and !sooner) return;
+    const held = lock.acquire();
+    defer lock.release(held);
+    if (cn.listener) |l| {
+        // Its listener hears when it comes to be there to accept, or
+        // leaves (one thread in `accept` is woken for each that comes,
+        // as Linux wakes one).
+        if (open != cn.acceptable or cn.c.state == .closed) {
+            cn.acceptable = open;
+            if (open and !cn.arrived) {
+                cn.arrived = true; // one more to accept: an edge for its listener's socket
+                l.arrived +%= 1;
+            }
+            if (l.on_change) |f| f(l.ctx);
+            if (open) _ = l.waiting.wakeOne();
+        }
+    }
+    if (cn.c.state == .closed and (cn.orphan or cn.listener != null)) {
+        markDead(cn); // (freed by the caller's `unref`)
+    } else if (into_tw) {
         twAdd(cn);
     }
-    tcpRearmFor(cn, now);
+    if (due < tcp_armed_at) armTimer(due, now);
 }
 
 /// What `out` holds after room for the Ethernet and IPv4 headers (`len`
 /// bytes of the protocol `proto`: a TCP segment, a UDP datagram) goes
-/// from `src` to `dst`: to the card at `mac`, or back to ourselves.
+/// from `src` to `dst`: to the card at `mac`, or back to ourselves. With
+/// the stack's lock held.
 fn ipSend(mac: ?packet.Mac, src: Ip, dst: Ip, proto: u8, len: usize) void {
-    const at = packet.ETH_HEADER + packet.IP_HEADER;
-    packet.writeIpv4(out[packet.ETH_HEADER..], src, dst, proto, nextId(), len);
-    const to = mac orelse return loopSend(out[packet.ETH_HEADER .. at + len]);
-    const dev = device orelse return drop();
-    packet.writeEthernet(&out, to, dev.mac, packet.ETHERTYPE_IPV4);
-    sendFrame(dev, out[0..@max(at + len, packet.ETH_MIN_FRAME)]);
+    ipSendIn(&out, mac, src, dst, proto, len);
 }
 
-/// When the one timer is set to go off (milliseconds, as `nowMs`; null:
-/// it is not set). A connection whose deadline comes before that sets it
-/// earlier (`tcpRearmFor`), without looking at the others; TCP's thread
-/// sets it for the earliest deadline of all after each round
-/// (`tcpRearmAll`). So a deadline that moved later costs at most a round
-/// that finds nothing to do, and a segment never looks through the table.
-var tcp_armed_at: ?u64 = null;
+/// `ipSend` from `frame`: `out`, or a CPU's own buffer.
+fn ipSendIn(frame: *[FRAME]u8, mac: ?packet.Mac, src: Ip, dst: Ip, proto: u8, len: usize) void {
+    const at = packet.ETH_HEADER + packet.IP_HEADER;
+    packet.writeIpv4(frame[packet.ETH_HEADER..], src, dst, proto, nextId(), len);
+    const to = mac orelse return loopSend(frame[packet.ETH_HEADER .. at + len]);
+    const dev = device orelse return drop();
+    packet.writeEthernet(frame, to, dev.mac, packet.ETHERTYPE_IPV4);
+    sendFrame(dev, frame[0..@max(at + len, packet.ETH_MIN_FRAME)]);
+}
+
+/// When the one timer is set to go off (milliseconds, as `nowMs`;
+/// `NO_DEADLINE`: it is not set). Written with the stack's lock held. A
+/// connection whose deadline comes before that sets it earlier
+/// (`tcpPump`), without looking at the others; TCP's thread sets it for
+/// the earliest deadline of all after each round (`tcpTimers`). So a
+/// deadline that moved later costs at most a round that finds nothing to
+/// do, and a segment never looks through the table.
+var tcp_armed_at: u64 = NO_DEADLINE;
 
 fn armTimer(at: u64, now: u64) void {
     _ = timer.cancel(&tcp_timer);
-    tcp_armed_at = at;
+    @atomicStore(u64, &tcp_armed_at, at, .seq_cst);
     timer.add(&tcp_timer, timer.msToTicks(at -| now));
-}
-
-/// `cn`'s deadline may have changed: the timer goes off by then.
-fn tcpRearmFor(cn: *const Conn, now: u64) void {
-    const d = cn.c.nextDeadline() orelse return;
-    if (tcp_armed_at) |a| if (a <= d) return;
-    armTimer(d, now);
-}
-
-/// Set the one timer for the earliest deadline any connection has.
-fn tcpRearmAll(now: u64) void {
-    var earliest: ?u64 = null;
-    for (conns[0..conns_top]) |*cn| {
-        if (!cn.used) continue;
-        const d = cn.c.nextDeadline() orelse continue;
-        earliest = if (earliest) |e| @min(e, d) else d;
-    }
-    const at = earliest orelse {
-        _ = timer.cancel(&tcp_timer);
-        tcp_armed_at = null;
-        return;
-    };
-    armTimer(at, now);
 }
 
 /// The timer's interrupt: the work is the thread's.
 fn tcpTimerFired(_: *timer.Timer) void {
-    tcp_due.store(true, .release);
-    if (tcp_thread) |t| thread.wake(t);
+    wakeTcp();
 }
 
-/// TCP's thread: when the timer has fired, every connection whose
-/// deadline has come says what it has to (a segment again, a probe) or
-/// ends (TIME-WAIT over, given up).
+/// TCP's thread: what the CPUs' loopback queues still hold after the
+/// calls that filled them took in what they could; and when the timer
+/// has fired, every connection whose deadline has come says what it has
+/// to (a segment again, a probe) or ends (TIME-WAIT over, given up).
 fn tcpWorker() void {
     _ = cpu.saveAndDisableInterrupts(); // `block` wants them off
     while (true) {
         while (!tcp_due.swap(false, .acq_rel)) thread.block();
         cpu.restoreInterrupts(1 << 9);
+        for (&net_cpus) |*slot| {
+            const q = @atomicLoad(?*NetCpu, slot, .acquire) orelse continue;
+            _ = drainQueue(q, 4 * LOOP_SLOTS);
+        }
+        tcpTimers(nowMs());
+        _ = cpu.saveAndDisableInterrupts();
+    }
+}
+
+/// A round of the deadlines: each connection that is due is looked at,
+/// with its lock (and a reference, taken a few at a time under the
+/// stack's lock); then the timer is set for the earliest of all. With no
+/// lock held.
+///
+/// The timer is first marked as not set: a connection whose deadline
+/// changes during the round then sets it itself (`tcpPump`), and one
+/// whose deadline changed before is seen by the round (both sides write
+/// and then read, in one order for all: `seq_cst`), so none is missed.
+fn tcpTimers(now: u64) void {
+    const top = blk: {
+        const held = lock.acquire();
+        defer lock.release(held);
+        @atomicStore(u64, &tcp_armed_at, NO_DEADLINE, .seq_cst);
+        break :blk conns_top;
+    };
+    var i: usize = 0;
+    while (i < top) {
+        var batch: [16]*Conn = undefined;
+        var n: usize = 0;
         {
             const held = lock.acquire();
-            defer unlock(held);
-            loopDeliver(4 * LOOP_SLOTS);
-            const now = nowMs();
-            for (conns[0..conns_top]) |*cn| {
-                if (!cn.used) continue;
-                const d = cn.c.nextDeadline() orelse continue;
-                if (d <= now) tcpPump(cn);
+            defer lock.release(held);
+            while (i < top and n < batch.len) : (i += 1) {
+                const cn = &conns[i];
+                if (!cn.used or cn.dead or cn.due.load(.seq_cst) > now) continue;
+                ref(cn);
+                batch[n] = cn;
+                n += 1;
             }
-            tcpRearmAll(now);
         }
-        _ = cpu.saveAndDisableInterrupts();
+        for (batch[0..n]) |cn| {
+            const held = connLock(cn);
+            tcpPump(cn);
+            connUnlock(cn, held);
+            unref(cn);
+        }
+    }
+    var earliest: u64 = NO_DEADLINE;
+    for (conns[0..top]) |*cn| earliest = @min(earliest, cn.due.load(.seq_cst));
+    const held = lock.acquire();
+    defer lock.release(held);
+    if (earliest < tcp_armed_at) {
+        armTimer(earliest, nowMs());
+    } else if (tcp_armed_at == NO_DEADLINE) {
+        _ = timer.cancel(&tcp_timer);
     }
 }
 
@@ -1558,12 +1868,13 @@ pub fn halfOpenLimit(l: *const Listener) usize {
     return @min(tcp_half_open_limit, @max(1, l.limit / 2));
 }
 
-/// The connections in `l`'s queue that are not open yet.
+/// The connections in `l`'s queue that are not open yet (as their last
+/// `tcpPump` found them).
 fn halfOpen(l: *const Listener) usize {
     var n: usize = 0;
     for (l.queue) |q| {
         const cn = q orelse continue;
-        n += @intFromBool(cn.c.state == .syn_received);
+        n += @intFromBool(!cn.acceptable);
     }
     return n;
 }
@@ -1579,110 +1890,177 @@ fn cameFrom(cn: *Conn, from: ?packet.Mac, peer: Ip) void {
 }
 
 /// Answer the SYN `s` that came to `l` with a cookie, keeping nothing.
+/// With the stack's lock held.
 fn synCookie(l: *Listener, local: tcp.Endpoint, remote: tcp.Endpoint, s: tcp.Segment, from: ?packet.Mac) void {
     const now = nowMs();
     const iss = tcp.cookie.make(&cookie_secret, local, remote, s.seq, s.mss orelse 536, now);
     l.cookie_at = now;
-    tcp_stats.cookies_sent += 1;
+    count(&tcp_stats.cookies_sent);
     if (remote.addr == tcp_lose_to) return;
     const at = packet.ETH_HEADER + packet.IP_HEADER;
     const len = tcp.cookie.writeSynAck(out[at..], s, local, remote, iss, BUFFER, now);
     ipSend(from, local.addr, remote.addr, packet.PROTO_TCP, len);
 }
 
+/// What `noConnection` made of a segment.
+const Taken = union(enum) {
+    /// Nothing more to do.
+    done,
+    /// A new connection, with a reference: its first `tcpPump` is the
+    /// caller's, with its lock.
+    made: *Conn,
+};
+
 /// The acknowledgment `s` came to `l` for no connection: if it brings
 /// back a cookie `l` sent lately, the connection is made now, in `l`'s
-/// queue. True if it was a cookie (taken, or dropped for want of room:
-/// the peer sends again, with the same cookie); false if not, and it is
-/// answered as any segment for no connection.
-fn cookieAck(l: *Listener, local: tcp.Endpoint, remote: tcp.Endpoint, s: tcp.Segment, from: ?packet.Mac) bool {
+/// queue. Null if it was not a cookie, and it is answered as any segment
+/// for no connection. With the stack's lock held.
+fn cookieAck(l: *Listener, local: tcp.Endpoint, remote: tcp.Endpoint, s: tcp.Segment, from: ?packet.Mac) ?Taken {
     const now = nowMs();
-    const sent = l.cookie_at orelse return false;
-    if (now -| sent >= tcp.cookie.LIFETIME) return false;
+    const sent = l.cookie_at orelse return null;
+    if (now -| sent >= tcp.cookie.LIFETIME) return null;
     const iss = s.ack -% 1;
-    const mss = tcp.cookie.check(&cookie_secret, local, remote, s.seq -% 1, iss, now) orelse return false;
-    const place = freePlace(l) orelse return true;
-    const cn = allocConn() catch return true;
+    const mss = tcp.cookie.check(&cookie_secret, local, remote, s.seq -% 1, iss, now) orelse return null;
+    // (Dropped for want of room: the peer sends again, with the same cookie.)
+    const place = freePlace(l) orelse return .done;
+    const cn = allocConn() catch return .done;
     cameFrom(cn, from, remote.addr);
     cn.listener = l;
     place.* = cn;
-    tcp_stats.cookies_taken += 1;
+    count(&tcp_stats.cookies_taken);
     cn.c.acceptCookie(now, local, remote, s, iss, mss);
-    hashConn(cn);
     // (It is open now; if the ACK was not taken after all, the connection
     // is not left half open with no timer to end it.)
     if (cn.c.state == .syn_received) cn.c.abort();
-    tcpPump(cn);
-    return true;
+    hashConn(cn);
+    cn.refs.store(1, .release);
+    return .{ .made = cn };
 }
 
 /// A TCP segment came in an IPv4 datagram for us, from the card at `from`
-/// (null: from ourselves).
+/// (null: from ourselves). With no lock held: its connection is found
+/// under the stack's lock and the segment taken in under its own.
 fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
     const s = tcp.parse(p.payload, p.src, p.dst) orelse return drop();
     const local: tcp.Endpoint = .{ .addr = p.dst, .port = s.dst_port };
     const remote: tcp.Endpoint = .{ .addr = p.src, .port = s.src_port };
-    if (findConn(local, remote)) |cn| {
+    var again = true;
+    while (true) {
+        const got: union(enum) { done, old: *Conn, new: *Conn } = blk: {
+            const held = lock.acquire();
+            if (findConn(local, remote)) |cn| {
+                lock.release(held);
+                break :blk .{ .old = cn };
+            }
+            defer unlock(held); // (what a reset queued for ourselves is taken in)
+            break :blk switch (noConnection(p, s, local, remote, from)) {
+                .done => .done,
+                .made => |cn| .{ .new = cn },
+            };
+        };
+        const cn = switch (got) {
+            .done => return,
+            .old => |cn| cn,
+            .new => |cn| {
+                // Made by the segment: its first segment goes now.
+                const held = connLock(cn);
+                tcpPump(cn);
+                connUnlock(cn, held);
+                unref(cn);
+                return;
+            },
+        };
         // A new connection of the same two ends, to a listener, ends the
         // old one's TIME-WAIT if nobody holds it (as Linux): else the SYN
         // would be answered from TIME-WAIT, reset by the peer, and sent
-        // again a second later.
-        if (cn.orphan and cn.c.takesNewSyn(s) and findListenerFor(s.dst_port, p.dst) != null) {
-            freeConn(cn);
-            tcp_stats.time_wait_reopened += 1;
+        // again a second later. Then the SYN is looked at again: it is
+        // the listener's now.
+        const held = connLock(cn);
+        var reopen = false;
+        if (cn.c.takesNewSyn(s)) {
+            const st = lock.acquire();
+            reopen = cn.orphan and findListenerFor(s.dst_port, p.dst) != null;
+            lock.release(st);
+        }
+        if (reopen) {
+            cn.c.endTimeWait();
+            count(&tcp_stats.time_wait_reopened);
         } else {
             cn.c.receive(nowMs(), s);
-            return tcpPump(cn);
         }
+        tcpPump(cn);
+        connUnlock(cn, held);
+        unref(cn);
+        if (!reopen or !again) return;
+        again = false;
     }
-    // A SYN for a listener: a connection of its own, if there is room in
-    // the listener's queue, for another half-open one, and in the table.
-    // Without room for half-open ones (or a slot in the table) it is
-    // answered with a cookie and nothing is kept; with the queue full of
-    // connections nobody accepted, nothing is said (as Linux), and the
-    // peer's SYN comes again.
+}
+
+/// A segment for no connection, with the stack's lock held: a SYN for a
+/// listener makes one, if there is room in the listener's queue, for
+/// another half-open one, and in the table. Without room for half-open
+/// ones (or a slot in the table) it is answered with a cookie and nothing
+/// is kept; with the queue full of connections nobody accepted, nothing
+/// is said (as Linux), and the peer's SYN comes again. An acknowledgment
+/// for a listener may bring a cookie back. Anything else is answered
+/// with a reset.
+fn noConnection(p: packet.Ipv4, s: tcp.Segment, local: tcp.Endpoint, remote: tcp.Endpoint, from: ?packet.Mac) Taken {
     if (s.flags.syn and !s.flags.ack and !s.flags.rst) {
         if (findListenerFor(s.dst_port, p.dst)) |l| {
-            const place = freePlace(l) orelse return drop();
-            if (halfOpen(l) >= halfOpenLimit(l)) return synCookie(l, local, remote, s, from);
-            const cn = allocConn() catch return synCookie(l, local, remote, s, from);
+            const place = freePlace(l) orelse {
+                drop();
+                return .done;
+            };
+            if (halfOpen(l) >= halfOpenLimit(l)) {
+                synCookie(l, local, remote, s, from);
+                return .done;
+            }
+            const cn = allocConn() catch {
+                synCookie(l, local, remote, s, from);
+                return .done;
+            };
             cn.c.accept(nowMs(), local, remote, s, initialSequence(local, remote));
             hashConn(cn);
             cameFrom(cn, from, remote.addr);
             cn.listener = l;
             place.* = cn;
-            return tcpPump(cn);
+            cn.refs.store(1, .release);
+            return .{ .made = cn };
         }
     }
-    // An acknowledgment for a listener may bring a cookie back.
     if (s.flags.ack and !s.flags.syn and !s.flags.rst) {
         if (findListenerFor(s.dst_port, p.dst)) |l| {
-            if (cookieAck(l, local, remote, s, from)) return;
+            if (cookieAck(l, local, remote, s, from)) |t| return t;
         }
     }
-    // For no connection and no listener: a reset says so.
-    if (p.src == tcp_lose_to) return;
+    if (p.src == tcp_lose_to) return .done;
     const at = packet.ETH_HEADER + packet.IP_HEADER;
-    const len = tcp.writeReset(out[at..], s, p.src, p.dst) orelse return;
+    const len = tcp.writeReset(out[at..], s, p.src, p.dst) orelse return .done;
     ipSend(from, p.dst, p.src, packet.PROTO_TCP, len);
+    return .done;
 }
 
 /// Wait on `queue` (a connection's, a listener's, a datagram socket's)
 /// for something to happen to it, at most until `until` (nanoseconds of
-/// the clock). False if that time has come. With the lock held; released
-/// while waiting.
-fn tcpWait(queue: *WaitQueue, until: u64) TcpError!bool {
+/// the clock). False if that time has come. With `on` held, the lock of
+/// what is waited for and the only one: let go while waiting.
+fn tcpWait(queue: *WaitQueue, on: *SpinLock, until: u64) TcpError!bool {
     const t = clock.nanos();
     if (t >= until) return false;
     // What this thread sent to ourselves is taken in before it sleeps:
-    // it may be what it is about to wait for.
-    if (loop_count != 0) {
-        loopDeliver(32);
-        return true; // look again: something may have come of it
+    // it may be what it is about to wait for. (Unless the queue is being
+    // taken in already: whoever does it wakes this thread.)
+    if (myNetCpu()) |q| {
+        if (@atomicLoad(usize, &q.count, .monotonic) != 0 and !@atomicLoad(bool, &q.draining, .monotonic)) {
+            on.drop();
+            if (drainQueue(q, 32)) wakeTcp();
+            on.take();
+            return true; // look again: something may have come of it
+        }
     }
     // (In pieces of at most a minute: `until` may be "never".)
     const ticks = @max(timer.msToTicks(@min((until - t) / std.time.ns_per_ms, 60_000)), 1);
-    if (queue.waitTimeoutKillable(&lock, ticks) == .interrupted) return error.Interrupted;
+    if (queue.waitTimeoutKillable(on, ticks) == .interrupted) return error.Interrupted;
     return true;
 }
 
@@ -1707,51 +2085,57 @@ fn tcpFailure(cn: *const Conn) TcpError {
 /// elsewhere ARP is asked where the next hop is, which may take a
 /// moment. From a thread. The connection is the caller's until `tcpClose`.
 pub fn tcpOpen(dst: Ip, port: u16, local_port: u16) TcpError!*Conn {
-    const held = lock.acquire();
-    defer unlock(held);
-    var mac: ?packet.Mac = null;
-    var hop: Ip = 0;
-    // (As the routing was before ARP was waited for: if it changed in
-    // the meantime, the first segment looks again.)
-    const gen = route_gen;
-    const loopback = isLocal(dst);
-    if (!loopback) {
-        const dev = device orelse return error.NoDevice;
-        hop = nextHop(dst) orelse return error.NoRoute;
-        mac = resolveLocked(dev, hop, 3000) orelse return error.NoRoute;
-    }
-    const remote: tcp.Endpoint = .{ .addr = dst, .port = port };
-    var local: tcp.Endpoint = .{ .addr = if (isLoopback(dst)) packet.ip(127, 0, 0, 1) else address, .port = local_port };
-    if (local_port != 0) {
-        if (findConn(local, remote) != null) return error.PortTaken;
-    } else {
-        // A port of ours no connection to that peer has: from the range
-        // for such ports, starting somewhere nobody can tell.
-        var tries: usize = 0;
-        while (tries < 16384) : (tries += 1) {
-            local.port = @intCast(49152 + (random.below(16384) + tries) % 16384);
-            if (findConn(local, remote) == null and findListener(local.port) == null) break;
-        } else return error.TooMany;
-    }
-    const cn = try allocConn();
-    cn.loopback = loopback;
-    cn.hop = hop;
-    cn.route_gen = gen;
-    cn.mac = mac;
-    cn.c.connect(nowMs(), local, remote, initialSequence(local, remote));
-    hashConn(cn);
+    const cn = blk: {
+        const held = lock.acquire();
+        defer lock.release(held);
+        var mac: ?packet.Mac = null;
+        var hop: Ip = 0;
+        // (As the routing was before ARP was waited for: if it changed in
+        // the meantime, the first segment looks again.)
+        const gen = route_gen;
+        const loopback = isLocal(dst);
+        if (!loopback) {
+            const dev = device orelse return error.NoDevice;
+            hop = nextHop(dst) orelse return error.NoRoute;
+            mac = resolveLocked(dev, hop, 3000) orelse return error.NoRoute;
+        }
+        const remote: tcp.Endpoint = .{ .addr = dst, .port = port };
+        var local: tcp.Endpoint = .{ .addr = if (isLoopback(dst)) packet.ip(127, 0, 0, 1) else address, .port = local_port };
+        if (local_port != 0) {
+            if (connExists(local, remote)) return error.PortTaken;
+        } else {
+            // A port of ours no connection to that peer has: from the range
+            // for such ports, starting somewhere nobody can tell.
+            var tries: usize = 0;
+            while (tries < 16384) : (tries += 1) {
+                local.port = @intCast(49152 + (random.below(16384) + tries) % 16384);
+                if (!connExists(local, remote) and findListener(local.port) == null) break;
+            } else return error.TooMany;
+        }
+        const cn = try allocConn();
+        cn.loopback = loopback;
+        cn.hop = hop;
+        cn.route_gen = gen;
+        cn.mac = mac;
+        cn.c.connect(nowMs(), local, remote, initialSequence(local, remote));
+        hashConn(cn);
+        cn.refs.store(1, .release); // the caller's
+        break :blk cn;
+    };
+    const held = connLock(cn);
     tcpPump(cn);
+    connUnlock(cn, held);
     return cn;
 }
 
 /// Wait up to `ms` for a connection `tcpOpen` started to be open; the
 /// reason, if it is not to be (refused, no answer, a signal while waiting).
 pub fn tcpAwaitOpen(cn: *Conn, ms: u64) TcpError!void {
-    const held = lock.acquire();
-    defer unlock(held);
+    const held = connLock(cn);
+    defer connUnlock(cn, held);
     const until = deadline(ms);
     while (cn.c.state == .syn_sent or cn.c.state == .syn_received) {
-        if (!try tcpWait(&cn.waiting, until)) return error.TimedOut;
+        if (!try tcpWait(&cn.waiting, &cn.lock, until)) return error.TimedOut;
     }
     if (cn.c.state == .closed) return tcpFailure(cn);
 }
@@ -1783,11 +2167,11 @@ pub fn tcpListen(port: u16, addr: Ip) TcpError!*Listener {
 }
 
 /// A connection in `l`'s queue that is open (or was, and the peer has
-/// closed it since). With the lock held.
+/// closed it since). With the stack's lock held.
 fn acceptable(l: *Listener) ?*?*Conn {
     for (&l.queue) |*q| {
         const cn = q.* orelse continue;
-        if (cn.c.state == .established or cn.c.state == .close_wait) return q;
+        if (cn.acceptable) return q;
     }
     return null;
 }
@@ -1799,15 +2183,21 @@ pub fn tcpAccept(l: *Listener, ms: u64) TcpError!*Conn {
     const held = lock.acquire();
     defer unlock(held);
     const until = deadline(ms);
+    // One waiter is woken for each connection that comes (`tcpPump`):
+    // one that leaves with one still there wakes the next.
+    defer if (acceptable(l) != null) {
+        _ = l.waiting.wakeOne();
+    };
     while (true) {
         if (acceptable(l)) |q| {
             const cn = q.*.?;
             q.* = null;
-            cn.listener = null;
+            @atomicStore(?*Listener, &cn.listener, null, .release);
+            ref(cn); // the caller's
             return cn;
         }
         if (ms == 0) return error.WouldBlock;
-        if (!try tcpWait(&l.waiting, until)) return error.TimedOut;
+        if (!try tcpWait(&l.waiting, &lock, until)) return error.TimedOut;
     }
 }
 
@@ -1818,37 +2208,59 @@ pub fn tcpAcceptReady(l: *Listener) bool {
     return acceptable(l) != null;
 }
 
-/// Stop listening: connections nobody accepted are reset.
+/// Stop listening: connections nobody accepted are reset. The listener
+/// is out of its chain at once, so no SYN finds it; its slot is free
+/// again once its queue is empty.
 pub fn tcpUnlisten(l: *Listener) void {
-    const held = lock.acquire();
-    defer unlock(held);
-    l.on_change = null;
-    _ = l.waiting.wakeAll();
-    for (&l.queue) |*q| {
-        const cn = q.* orelse continue;
-        cn.c.abort();
-        tcpPump(cn); // sends the reset and frees it
-    }
-    var at = listenBucket(l.port);
-    while (at.*) |one| : (at = &one.hash_next) {
-        if (one == l) {
-            at.* = l.hash_next;
-            break;
+    {
+        const held = lock.acquire();
+        defer lock.release(held);
+        l.on_change = null;
+        _ = l.waiting.wakeAll();
+        var at = listenBucket(l.port);
+        while (at.*) |one| : (at = &one.hash_next) {
+            if (one == l) {
+                at.* = l.hash_next;
+                break;
+            }
         }
     }
-    l.* = .{};
+    while (true) {
+        // One at a time: out of the queue under the stack's lock, then
+        // reset under its own.
+        const cn = blk: {
+            const held = lock.acquire();
+            defer lock.release(held);
+            for (&l.queue) |*q| {
+                const one = q.* orelse continue;
+                q.* = null;
+                @atomicStore(?*Listener, &one.listener, null, .release);
+                one.orphan = true;
+                ref(one);
+                break :blk one;
+            }
+            l.* = .{};
+            break :blk null;
+        } orelse break;
+        const held = connLock(cn);
+        cn.c.abort();
+        tcpPump(cn); // sends the reset, and it leaves the tables
+        connUnlock(cn, held);
+        unref(cn);
+    }
 }
 
-/// Have `f(ctx)` called (with the stack's lock held) whenever something
-/// about `cn` may have changed; null: no more.
+/// Have `f(ctx)` called (with `cn`'s lock held) whenever something about
+/// `cn` may have changed; null: no more.
 pub fn tcpNotify(cn: *Conn, f: ?*const fn (usize) void, ctx: usize) void {
-    const held = lock.acquire();
-    defer unlock(held);
+    const held = connLock(cn);
+    defer connUnlock(cn, held);
     cn.on_change = f;
     cn.ctx = ctx;
 }
 
-/// The same for a listener: a connection may be there to accept.
+/// The same for a listener (called with the stack's lock held): a
+/// connection may be there to accept.
 pub fn tcpListenerNotify(l: *Listener, f: ?*const fn (usize) void, ctx: usize) void {
     const held = lock.acquire();
     defer unlock(held);
@@ -1873,8 +2285,8 @@ pub const TcpStatus = struct {
 };
 
 pub fn tcpStatus(cn: *Conn) TcpStatus {
-    const held = lock.acquire();
-    defer unlock(held);
+    const held = connLock(cn);
+    defer connUnlock(cn, held);
     const closed = cn.c.state == .closed or cn.c.state == .time_wait;
     return .{
         .opening = cn.c.state == .syn_sent or cn.c.state == .syn_received,
@@ -1897,7 +2309,7 @@ pub const TcpEdges = struct {
     state: u16 = 0,
 };
 
-/// `TcpEdges` of `cn`, from a `tcpNotify` callback: with the lock held.
+/// `TcpEdges` of `cn`, from a `tcpNotify` callback: with `cn`'s lock held.
 pub fn tcpEdgesLocked(cn: *Conn) TcpEdges {
     const room = cn.c.sendRoom();
     return .{
@@ -1909,22 +2321,22 @@ pub fn tcpEdgesLocked(cn: *Conn) TcpEdges {
 }
 
 /// `Listener.arrived` of `l`, from a `tcpListenerNotify` callback: with
-/// the lock held.
+/// the stack's lock held.
 pub fn tcpArrivedLocked(l: *Listener) u64 {
     return l.arrived;
 }
 
 /// The bytes of `cn` that can be read now (`FIONREAD`).
 pub fn tcpPending(cn: *Conn) usize {
-    const held = lock.acquire();
-    defer unlock(held);
+    const held = connLock(cn);
+    defer connUnlock(cn, held);
     return cn.c.readable();
 }
 
 /// The two ends of `cn`: ours and the peer's.
 pub fn tcpEnds(cn: *Conn) struct { local: tcp.Endpoint, remote: tcp.Endpoint } {
-    const held = lock.acquire();
-    defer unlock(held);
+    const held = connLock(cn);
+    defer connUnlock(cn, held);
     return .{ .local = cn.c.local, .remote = cn.c.remote };
 }
 
@@ -1942,50 +2354,50 @@ pub fn tcpBacklog(l: *Listener, n: usize) void {
 /// before it is probed, how long between probes, and how many go
 /// unanswered before it is given up. They count from now if keepalive
 /// is on.
-pub fn tcpKeepaliveTimes(cn: *Conn, idle_ms: u64, interval_ms: u64, count: u8) void {
-    const held = lock.acquire();
-    defer unlock(held);
+pub fn tcpKeepaliveTimes(cn: *Conn, idle_ms: u64, interval_ms: u64, probes: u8) void {
+    const held = connLock(cn);
+    defer connUnlock(cn, held);
     cn.c.config.keep_idle = idle_ms;
     cn.c.config.keep_interval = interval_ms;
-    cn.c.config.keep_count = count;
+    cn.c.config.keep_count = probes;
     if (cn.c.keepalive) cn.c.setKeepalive(nowMs(), true);
-    tcpRearmFor(cn, nowMs());
+    tcpPump(cn); // (for its deadline: nothing is sent for it now)
 }
 
 pub fn tcpKeepalive(cn: *Conn, on: bool) void {
-    const held = lock.acquire();
-    defer unlock(held);
+    const held = connLock(cn);
+    defer connUnlock(cn, held);
     cn.c.setKeepalive(nowMs(), on);
-    tcpRearmFor(cn, nowMs());
+    tcpPump(cn); // (for its deadline: nothing is sent for it now)
 }
 
 /// `TCP_NODELAY`: turned on, what Nagle's rule holds goes now.
 pub fn tcpNodelay(cn: *Conn, on: bool) void {
-    const held = lock.acquire();
-    defer unlock(held);
+    const held = connLock(cn);
+    defer connUnlock(cn, held);
     cn.c.setNodelay(on);
     tcpPump(cn);
 }
 
 /// `TCP_QUICKACK`: turned on, an acknowledgment that waits goes now.
 pub fn tcpQuickack(cn: *Conn, on: bool) void {
-    const held = lock.acquire();
-    defer unlock(held);
+    const held = connLock(cn);
+    defer connUnlock(cn, held);
     cn.c.setQuickack(on);
     tcpPump(cn);
 }
 
 /// What `TCP_QUICKACK` reads back.
 pub fn tcpQuickackOn(cn: *Conn) bool {
-    const held = lock.acquire();
-    defer unlock(held);
+    const held = connLock(cn);
+    defer connUnlock(cn, held);
     return cn.c.quickack();
 }
 
 /// Queue what fits of `data` to be sent, without waiting; how much.
 pub fn tcpSend(cn: *Conn, data: []const u8) TcpError!usize {
-    const held = lock.acquire();
-    defer unlock(held);
+    const held = connLock(cn);
+    defer connUnlock(cn, held);
     if (!cn.c.canSend()) return tcpFailure(cn);
     const n = cn.c.send(data);
     if (n != 0) tcpPump(cn);
@@ -2000,8 +2412,8 @@ pub fn tcpRecv(cn: *Conn, buf: []u8, closed: *bool) TcpError!usize {
 
 /// `tcpRecv`, or with `peek` the same bytes left where they are.
 pub fn tcpRecvOrPeek(cn: *Conn, buf: []u8, closed: *bool, peek: bool) TcpError!usize {
-    const held = lock.acquire();
-    defer unlock(held);
+    const held = connLock(cn);
+    defer connUnlock(cn, held);
     closed.* = false;
     const n = if (peek) cn.c.peek(buf) else cn.c.recv(buf);
     if (n != 0) {
@@ -2028,9 +2440,9 @@ pub fn tcpWrite(cn: *Conn, data: []const u8, ms: u64) TcpError!void {
     while (done < data.len) {
         done += try tcpSend(cn, data[done..]);
         if (done == data.len) break;
-        const held = lock.acquire();
-        defer unlock(held);
-        if (cn.c.canSend() and cn.c.sendRoom() == 0 and !try tcpWait(&cn.waiting, until)) return error.TimedOut;
+        const held = connLock(cn);
+        defer connUnlock(cn, held);
+        if (cn.c.canSend() and cn.c.sendRoom() == 0 and !try tcpWait(&cn.waiting, &cn.lock, until)) return error.TimedOut;
     }
 }
 
@@ -2042,9 +2454,9 @@ pub fn tcpRead(cn: *Conn, buf: []u8, ms: u64) TcpError!usize {
         var closed = false;
         const n = try tcpRecv(cn, buf, &closed);
         if (n != 0 or closed) return n;
-        const held = lock.acquire();
-        defer unlock(held);
-        if (cn.c.readable() == 0 and !cn.c.peerClosed() and cn.c.state != .closed and !try tcpWait(&cn.waiting, until)) return error.TimedOut;
+        const held = connLock(cn);
+        defer connUnlock(cn, held);
+        if (cn.c.readable() == 0 and !cn.c.peerClosed() and cn.c.state != .closed and !try tcpWait(&cn.waiting, &cn.lock, until)) return error.TimedOut;
     }
 }
 
@@ -2070,22 +2482,22 @@ pub fn tcpFreePort() u16 {
 /// (`.data`), or can never have: its end, which the next call reports.
 /// A signal ends the wait.
 pub fn tcpAwait(cn: *Conn, what: enum { room, data }) TcpError!void {
-    const held = lock.acquire();
-    defer unlock(held);
+    const held = connLock(cn);
+    defer connUnlock(cn, held);
     while (true) {
         switch (what) {
             .room => if (!cn.c.canSend() or cn.c.sendRoom() != 0) return,
             .data => if (cn.c.readable() != 0 or cn.c.peerClosed() or cn.c.state == .closed) return,
         }
-        _ = try tcpWait(&cn.waiting, FOREVER);
+        _ = try tcpWait(&cn.waiting, &cn.lock, FOREVER);
     }
 }
 
 /// Close our side and keep the connection: what is queued is still sent,
 /// then a FIN; the peer may go on sending (`shutdown(SHUT_WR)`).
 pub fn tcpShutdown(cn: *Conn) void {
-    const held = lock.acquire();
-    defer unlock(held);
+    const held = connLock(cn);
+    defer connUnlock(cn, held);
     cn.c.close();
     tcpPump(cn);
 }
@@ -2095,20 +2507,25 @@ pub fn tcpShutdown(cn: *Conn) void {
 /// is data the caller never read, the peer is reset instead (it is told
 /// that what it sent was not taken, as Linux does).
 pub fn tcpClose(cn: *Conn) void {
-    const held = lock.acquire();
-    defer unlock(held);
-    cn.on_change = null;
-    if (cn.c.readable() != 0) cn.c.abort() else cn.c.close();
-    cn.orphan = true;
-    tcpPump(cn);
+    {
+        const held = connLock(cn);
+        defer connUnlock(cn, held);
+        cn.on_change = null;
+        if (cn.c.readable() != 0) cn.c.abort() else cn.c.close();
+        {
+            const st = lock.acquire();
+            defer lock.release(st);
+            cn.orphan = true;
+        }
+        tcpPump(cn);
+    }
+    unref(cn); // the caller's
 }
 
 /// For tests: the segment `s` comes from `src` to `dst` as if from the
 /// wire (no options beyond a SYN's, no data). Its answers go where its
 /// source is: to the loopback queue, or nowhere for `tcp_lose_to`.
 pub fn tcpInject(src: Ip, dst: Ip, s: tcp.Segment) void {
-    const held = lock.acquire();
-    defer unlock(held);
     var buf: [tcp.HEADER + tcp.MAX_OPTIONS]u8 = undefined;
     const len = tcp.write(&buf, .{
         .src_port = s.src_port,
@@ -2122,7 +2539,10 @@ pub fn tcpInject(src: Ip, dst: Ip, s: tcp.Segment) void {
         .ts = s.ts,
         .sack_permitted = s.sack_permitted,
     }, src, dst);
+    const flags = cpu.saveAndDisableInterrupts();
     tcpIn(.{ .src = src, .dst = dst, .proto = packet.PROTO_TCP, .ttl = 64, .id = 0, .payload = buf[0..len] }, null);
+    deliverQueued();
+    cpu.restoreInterrupts(flags);
 }
 
 /// For tests: every connection nobody holds that sits out TIME-WAIT
@@ -2130,7 +2550,11 @@ pub fn tcpInject(src: Ip, dst: Ip, s: tcp.Segment) void {
 pub fn tcpEndTimeWaits() void {
     const held = lock.acquire();
     defer unlock(held);
-    while (tw_oldest) |cn| freeConn(cn);
+    var at = tw_oldest;
+    while (at) |cn| {
+        at = cn.tw_next;
+        markDead(cn);
+    }
 }
 
 /// Connections in the table (for tests: none are left behind).
@@ -2162,22 +2586,37 @@ pub const ConnReport = struct {
 /// written. For a report of what is still there when nothing should be
 /// (a test's, a crash's): which one, in which state, waiting for what.
 pub fn tcpReport(into: []ConnReport) usize {
-    const held = lock.acquire();
-    defer unlock(held);
     var n: usize = 0;
-    for (conns[0..conns_top]) |*cn| {
-        if (!cn.used) continue;
-        if (n == into.len) break;
+    var i: usize = 0;
+    while (n < into.len) : (i += 1) {
+        // The next one, with a reference; then looked at under its lock.
+        const Found = struct { cn: *Conn, orphan: bool, queued: bool };
+        const next: ?Found = blk: {
+            const held = lock.acquire();
+            defer lock.release(held);
+            while (i < conns_top) : (i += 1) {
+                const cn = &conns[i];
+                if (!cn.used or cn.dead) continue;
+                ref(cn);
+                break :blk .{ .cn = cn, .orphan = cn.orphan, .queued = cn.listener != null };
+            }
+            break :blk null;
+        };
+        const found = next orelse break;
+        const cn = found.cn;
+        const held = connLock(cn);
         into[n] = .{
             .state = cn.c.state,
             .local = cn.c.local,
             .remote = cn.c.remote,
-            .orphan = cn.orphan,
-            .queued = cn.listener != null,
+            .orphan = found.orphan,
+            .queued = found.queued,
             .unacknowledged = cn.c.tx.len,
             .unread = cn.c.rx.len,
             .retries = cn.c.retries,
         };
+        connUnlock(cn, held);
+        unref(cn);
         n += 1;
     }
     return n;
