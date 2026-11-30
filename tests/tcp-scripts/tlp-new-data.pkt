@@ -29,10 +29,8 @@
 
 +.1   < . 1:1(0) ack 1 win 257 <sack 10001:11001,nop,nop>
 +0    > . 1:1001(1000) ack 1
-// The window is half of what was out (5500): with nothing on the wire,
-// four more go after the first.
+// The threshold is half of what was out (5500); with nothing left on
+// the wire, PRR's reduction bound (RFC 6937) lets what was delivered
+// and a segment more go: one more after the first, not four.
 +0    > . 1001:2001(1000) ack 1
-+0    > . 2001:3001(1000) ack 1
-+0    > . 3001:4001(1000) ack 1
-+0    > . 4001:5001(1000) ack 1
 +0    %{ assert tcpi_ca_state == 3; assert tcpi_retransmits == 0 }%

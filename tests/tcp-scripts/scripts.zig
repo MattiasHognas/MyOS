@@ -26,4 +26,5 @@ pub const all = [_]Script{
     s("rack-reordering.pkt"),
     s("tlp-tail-loss.pkt"),
     s("tlp-new-data.pkt"),
+    s("prr.pkt"),
 };

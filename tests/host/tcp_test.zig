@@ -357,7 +357,9 @@ test "a wire that loses, reorders and repeats segments still delivers every byte
     // millisecond clock reads as 0 or 1), where RFC 8985's window (a
     // quarter of that, at least 1 ms here) cannot wait for it: recoveries
     // went from about 13 a run to 31 at 2 % (about 11 segments lost), each
-    // undone when D-SACKs show it, which costs the extra segments.
+    // undone when D-SACKs show it, which costs the extra segments. With
+    // PRR (RFC 6937) in recovery: 540, 524, 538 in 576, 958, 4987 ms; over
+    // 64 seeds 541, 524, 536 in 582, 895, 10610.
     const runs = [_]struct { loss: u8, sack: bool, most: usize, ms: u64 }{
         .{ .loss = 2, .sack = true, .most = 560, .ms = 700 },
         .{ .loss = 10, .sack = true, .most = 560, .ms = 1400 },
@@ -1675,15 +1677,17 @@ test "SetPipe by RACK's marks: what is neither held nor lost, and copies sent ag
     try expect(a.transmit(n.now, &out) == null);
     // A round trip later 2's copy is held: the copies of 0 and 1, sent
     // before it, are lost too (lost copies sent again, which RFC 6675
-    // could not find), and so is 9, sent before it and not held. They go
-    // again, 6 among them, in order. On the wire then: 4's copy alone, so
-    // room for four.
+    // could not find), and so is 9, sent before it and not held. On the
+    // wire then: 4's copy alone, far below the threshold of five; PRR's
+    // reduction bound (RFC 6937) lets what was delivered and a segment
+    // more go, two, in order: 0 and 1.
     const later = n.now + a.min_rtt.? + 1;
     sackTo(&a, later, segBlocks(&a, una, &.{.{ 2, 4 }}, &blocks));
     try expect(a.isLost(una) and a.isLost(una +% mss) and !a.isLost(una +% 2 * mss));
     try expect(a.isLost(una +% 9 * mss) and !a.isLost(una +% 8 * mss));
     try expectEqual(@as(u32, 1) * mss, a.pipe());
-    for ([_]u32{ 0, 1, 6, 9 }) |k| {
+    try expectEqual(@as(u32, 3) * mss, a.cwnd);
+    for ([_]u32{ 0, 1 }) |k| {
         len = a.transmit(later, &out).?;
         s = tcp.parse(out[0..len], A.addr, B.addr).?;
         try expect(s.seq == una +% k * mss);

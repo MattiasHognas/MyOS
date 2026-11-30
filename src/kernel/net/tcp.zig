@@ -38,7 +38,12 @@
 //! again, and a copy sent again that is lost is found too. Recovery starts
 //! when anything is lost; while it lasts what goes is what `pipe` (what is
 //! taken to be on the wire) leaves of the congestion window, chosen by
-//! `nextSeg` (what is lost, then new data). At the tail, where nothing
+//! `nextSeg` (what is lost, then new data), and the window falls to half
+//! of what was out by Proportional Rate Reduction (RFC 6937): a segment
+//! for every two delivered while the pipe is above that, and after further
+//! losses back up to it no faster than what is delivered and a segment
+//! (its Slow Start Reduction Bound); no pause at the start, no burst at
+//! the end. At the tail, where nothing
 //! sent after a loss comes back to tell of it, a probe (TLP, RFC 8985
 //! section 7) goes two round trips after the last acknowledgment, before
 //! the retransmission timeout: new data, or the last segment again, and
@@ -96,8 +101,8 @@
 //! back makes the connection (`acceptCookie`), with its window scale and
 //! SACK if the peer has timestamps to carry them.
 //!
-//! What it does not do yet is in `docs/todo.md` (12.2): Proportional
-//! Rate Reduction.
+//! Scripts in packetdrill's language play exchanges against it on the
+//! host (`tests/tcp-scripts/`, `tests/host/tcp_script.zig`).
 
 const std = @import("std");
 const packet = @import("packet.zig");
@@ -953,6 +958,13 @@ pub const Connection = struct {
     /// The recovery going on was undone: when it ends the window stays.
     undone: bool = false,
 
+    // Proportional Rate Reduction (RFC 6937), in SACK's recovery: what
+    // was out when it began (RecoverFS), what the peer has had of it
+    // since (prr_delivered), and what was sent since (prr_out).
+    recover_fs: u32 = 0,
+    prr_delivered: u32 = 0,
+    prr_out: u32 = 0,
+
     // The retransmission timer (RFC 6298).
     srtt: u64 = 0,
     rttvar: u64 = 0,
@@ -1653,6 +1665,8 @@ pub const Connection = struct {
         // newly tells, RACK's).
         const old_una = self.snd_una;
         const old_sacked = self.sacked;
+        var old_sacked_bytes: i64 = 0;
+        for (old_sacked.slice()) |r| old_sacked_bytes += r.right -% r.left;
         var dup = false;
         if (seqLt(self.snd_una, s.ack)) {
             var acked = s.ack -% self.snd_una;
@@ -1764,6 +1778,12 @@ pub const Connection = struct {
             _ = self.rackDetectLoss(now);
             self.tlpAck(s, old_una);
             self.sackLoss();
+            // PRR (RFC 6937): the window for what this one delivered.
+            if (self.in_recovery and !self.undone) {
+                const now_sacked: i64 = self.sackedBytes();
+                const delivered = @as(i64, self.snd_una -% old_una) + now_sacked - old_sacked_bytes;
+                self.prrAck(@intCast(@max(delivered, 0)));
+            }
             // The probe timer: started again by what acknowledges new data
             // (7.2), and not while anything is SACKed or recovery goes on.
             if (seqLt(old_una, self.snd_una)) self.tlpArm(now) else if (self.sacked.count != 0 or self.in_recovery) self.tlp_deadline = null;
@@ -2172,8 +2192,9 @@ pub const Connection = struct {
     /// After an acknowledgment or RACK's timer: recovery starts if
     /// anything is lost, unless one is going on, what a timeout sent is
     /// not all acknowledged yet, or what was sent is being gone over
-    /// again. The window is halved, without NewReno's inflation: `pipe`
-    /// counts what has left the wire.
+    /// again. The threshold is half of what was out; the window falls to
+    /// it by Proportional Rate Reduction (`prrAck`), without NewReno's
+    /// inflation: `pipe` counts what has left the wire.
     fn sackLoss(self: *Connection) void {
         // An old recovery is no longer undone once the numbers have gone
         // far past what was sent again in it (a D-SACK of them then would
@@ -2197,7 +2218,11 @@ pub const Connection = struct {
         self.undone = false;
         const mss: u32 = self.mss;
         self.ssthresh = @max((self.snd_max -% self.snd_una) / 2, 2 * mss);
-        self.cwnd = self.ssthresh;
+        // Proportional Rate Reduction (RFC 6937) takes the window down
+        // to the threshold as what was out is delivered (`prrAck`).
+        self.recover_fs = self.snd_max -% self.snd_una;
+        self.prr_delivered = 0;
+        self.prr_out = 0;
         self.recover = self.snd_max;
         self.in_recovery = true;
         self.fast_retransmit = true; // the first lost, whatever the window says
@@ -2288,12 +2313,42 @@ pub const Connection = struct {
     }
 
     /// `r` went out at `now` with `mark`'s marks (with SACK only: the
-    /// runs are RACK's).
+    /// runs are RACK's), and counts as sent in a recovery (PRR's prr_out).
     fn noteSent(self: *Connection, now: u64, r: Range, mark: SentRuns.Run) void {
         if (!self.sack_ok) return;
         var m = mark;
         m.at = now;
         self.xmit.paint(r.seq, r.seq +% r.len +% @intFromBool(r.fin), m);
+        if (self.in_recovery) self.prr_out +%= r.len;
+    }
+
+    /// Proportional Rate Reduction (RFC 6937, section 3), for an
+    /// acknowledgment in recovery that delivered `delivered` bytes (what
+    /// it acknowledged and newly SACKed): the window is what is on the
+    /// wire and what may go now. While more is out than the threshold,
+    /// what goes keeps pace with what is delivered, the threshold's share
+    /// of it (half: one segment for every two), so the window falls to the
+    /// threshold by the end of the round trip, smoothly, rather than at
+    /// once with a pause until the pipe has drained (RFC 6675 as it was).
+    /// Below the threshold (further losses took more off the pipe) it
+    /// grows back towards it, by what is delivered and a segment more at
+    /// the most (the Slow Start Reduction Bound, the RFC's choice and
+    /// Linux's). A window that would be below the pipe is the pipe:
+    /// nothing goes.
+    fn prrAck(self: *Connection, delivered: u32) void {
+        self.prr_delivered +%= delivered;
+        const pipe_now = self.pipe();
+        const out: i64 = self.prr_out;
+        var sndcnt: i64 = undefined;
+        if (pipe_now > self.ssthresh) {
+            const fs: u64 = @max(self.recover_fs, 1);
+            const share: u64 = (@as(u64, self.prr_delivered) * self.ssthresh + fs - 1) / fs;
+            sndcnt = @as(i64, @intCast(share)) - out;
+        } else {
+            const limit = @max(@as(i64, self.prr_delivered) - out, @as(i64, delivered)) + self.mss;
+            sndcnt = @min(@as(i64, self.ssthresh) - pipe_now, limit);
+        }
+        self.cwnd = pipe_now + @as(u32, @intCast(@max(sndcnt, 0)));
     }
 
     /// The SACK blocks an acknowledgment carries now: the ranges held,
@@ -2379,7 +2434,14 @@ pub const Connection = struct {
         // window is lost now, and recovery may start.
         if (self.rack_deadline) |d| {
             if (now >= d) {
-                if (self.rackDetectLoss(now)) self.sackLoss();
+                if (self.rackDetectLoss(now)) {
+                    self.sackLoss();
+                    // (PRR with a segment taken as delivered, as Linux's
+                    // tcp_rack_reo_timeout has it: nothing came, but what
+                    // the timer found lost has left the wire, and it is not
+                    // to wait for an acknowledgment that may not come.)
+                    if (self.in_recovery and !self.undone) self.prrAck(self.mss);
+                }
             }
         }
         // The probe timer (RFC 8985, 7.3): a probe goes at once, and the
