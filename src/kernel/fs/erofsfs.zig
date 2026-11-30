@@ -6,9 +6,15 @@
 //! `blockfs.zig`'s, shared with `fatfs.zig`.
 //!
 //! Each volume has a mutex around its reader (its block buffer is the
-//! volume's, and reading the disk sleeps). A file looked up is a small
-//! block of the heap (`File`) holding its inode, which the node points
-//! at, counted. A file's inode number is its nid plus one (nid 0 is a
+//! volume's, and reading the disk sleeps). Its files are on a disk
+//! (`vfs.Ops.on_disk`), so `read` calls in with up to 64 KiB at a time,
+//! not 256 bytes. In 256-byte pieces a 4 KiB `read` was 16 calls, each
+//! taking the mutex; with two threads reading, the mutex went to each in
+//! turn (`Mutex.unlock` hands it to the longest waiter), each piece found
+//! the other thread's block in the buffer, and every piece read the disk
+//! again: 2.8 ms a 4 KiB read with two threads, against 90 µs with one.
+//! A file looked up is a small block of the heap (`File`) holding its
+//! inode, which the node points at, counted. A file's inode number is its nid plus one (nid 0 is a
 //! real inode; the VFS takes 0 to mean "none"), the same each time.
 //!
 //! What the image keeps, `stat` shows: modes (set-user-ID and the others
@@ -20,9 +26,10 @@
 //!
 //! Every change is `EROFS` (the `Fs` has no functions that change it). A
 //! file can be read and run (`execve` reads the whole program into
-//! memory), but not mapped (`ENODEV`, as FAT32's: a page fault cannot
-//! read a disk), so a program that needs its libraries mapped cannot be
-//! run from a volume yet.
+//! memory), and mapped as FAT32's are: the pages a mapping covers are
+//! read when it is made (a page fault cannot read a disk), and it is
+//! then memory of its own (`user_memory.mmap`); a shared mapping can only
+//! be read, and is the same as a private one.
 
 const std = @import("std");
 const erofs = @import("erofs.zig");
@@ -108,6 +115,7 @@ const ops: vfs.Ops = .{
     .meta = meta,
     .retain = Files.retain,
     .release = Files.release,
+    .on_disk = true,
 };
 
 /// The inode at `path` (links not followed) into `out`, with the volume

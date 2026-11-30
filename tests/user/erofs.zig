@@ -6,9 +6,11 @@
 //! contents at offsets, modes, owners and times in `stat`, symbolic links
 //! read and followed (one out of the volume, to `/etc/motd`),
 //! `getdents64` with types, `openat` below one of its directories, a
-//! program run from it, `ENODEV` for `mmap`, `EROFS` for every change,
-//! `EBUSY` while a file of it is open; then `umount2`, after which the
-//! directory is empty again; and `EPERM` for a process that is not user 0.
+//! program run from it, a private `mmap` (read when it is made), `EROFS`
+//! for every change, `EBUSY` while a file of it is open; then `umount2`,
+//! after which the directory is empty again; and `EPERM` for a process
+//! that is not user 0. With the argument `readers`, two processes reading
+//! at once (`readers`).
 //!
 //! Exits with 0, or with the number of the first failing check.
 
@@ -134,7 +136,38 @@ fn listing(fd: u64) []const u8 {
     return names[0..len];
 }
 
+/// 4 KiB reads each of two processes makes in `readers`.
+const READER_ROUNDS = 64;
+
+/// `/test/erofs readers`: two processes read 4 KiB blocks of
+/// `data/pattern.bin` at once, `READER_ROUNDS` each, each its own blocks;
+/// the kernel case counts the reads the disk was asked for (one a block:
+/// `erofsfs.zig`, where a read in 256-byte pieces made one a piece).
+fn readers() noreturn {
+    expect(mount(DEVICE, "/mnt", "erofs", abi.MS.RDONLY) == 0, 200);
+    const fd = open("/mnt/data/pattern.bin", O.RDONLY);
+    expect(!lib.isError(fd), 201);
+    const child = lib.syscall(Sys.fork, 0, 0, 0);
+    expect(!lib.isError(child), 202);
+    const first: u64 = if (child == 0) 1 else 0;
+    for (0..READER_ROUNDS) |i| {
+        // Blocks 0..73 (the 75th holds the tail), the child's odd and
+        // the parent's even, so that no two reads in a row are of one.
+        const block = (2 * i + first) % 74;
+        const off = block * 4096;
+        expect(pread(fd, buf[0..4096], off) == 4096 and isPattern(buf[0..4096], off), 203);
+    }
+    if (child == 0) lib.exit(0);
+    var status: u32 = 0;
+    expect(lib.syscall6(Sys.wait4, child, @intFromPtr(&status), 0, 0, 0, 0) == child and status == 0, 204);
+    _ = lib.close(fd);
+    expect(umount("/mnt") == 0, 205);
+    lib.exit(0);
+}
+
 pub fn main() noreturn {
+    const args = lib.argv();
+    if (args.len > 1 and std.mem.eql(u8, std.mem.span(args[1]), "readers")) readers();
     const RO = abi.MS.RDONLY;
     // Refused before anything is mounted.
     expect(mount(DEVICE, "/mnt", "erofs", 0) == lib.err(.ROFS), 1);
@@ -221,8 +254,12 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.chown, @intFromPtr("/mnt/README.txt"), 1, 1) == lib.err(.ROFS), 79);
     expect(lib.syscall(Sys.symlink, @intFromPtr("x"), @intFromPtr("/mnt/link"), 0) == lib.err(.ROFS), 80);
     expect(lib.syscall(Sys.link, @intFromPtr("/mnt/README.txt"), @intFromPtr("/mnt/hard"), 0) == lib.err(.ROFS), 81);
-    // Not mappable: a page fault cannot read a disk.
-    expect(lib.syscall6(Sys.mmap, 0, 4096, abi.PROT.READ, abi.MAP.PRIVATE, fd, 0) == lib.err(.NODEV), 82);
+    // A private mapping reads the pages it maps when it is made (a page
+    // fault cannot read a disk); a shared one that would write is refused.
+    const mapped = lib.syscall6(Sys.mmap, 0, 8192, abi.PROT.READ, abi.MAP.PRIVATE, fd, 4096);
+    expect(!lib.isError(mapped) and isPattern(@as([*]const u8, @ptrFromInt(mapped))[0..8192], 4096), 82);
+    _ = lib.munmap(mapped, 8192);
+    expect(lib.syscall6(Sys.mmap, 0, 4096, abi.PROT.READ | abi.PROT.WRITE, abi.MAP.SHARED, fd, 0) == lib.err(.ACCES), 83);
 
     // Directories: getdents64 with types, and openat below one.
     const root = open("/mnt", O.RDONLY | O.DIRECTORY);
