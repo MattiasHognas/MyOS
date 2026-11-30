@@ -287,6 +287,13 @@ fn tcpSynCookies() TestError!void {
     try expectChecks("SYN cookies", helpers.tcpSynCookies());
 }
 
+/// A TCP connection follows its next hop: ARP's new answers, a gratuitous
+/// ARP, an entry pushed out of the cache, a new gateway.
+fn tcpNextHop() TestError!void {
+    try expectChecks("TCP next hop", helpers.networkNextHop());
+    try check(helpers.networkTcpSettled()); // nothing left open
+}
+
 /// Sockets from ring 3: TCP over the loopback address, between a program
 /// and its child; then the same program through the card, to the host's
 /// echo server (if the script started one).
@@ -3097,6 +3104,7 @@ fn runCases() noreturn {
         .{ .name = "DHCP: the lease renewed at T1, from anyone at T2, given up when it runs out, given back (short times)", .func = networkDhcpLease },
         .{ .name = "TCP with the host: 300 KiB out and back, a refusal, a connection from the host answered", .func = networkTcp },
         .{ .name = "TCP SYN cookies: a flood past the half-open limit keeps nothing; a connection opens through a cookie", .func = tcpSynCookies },
+        .{ .name = "TCP follows its next hop: a gratuitous ARP, an entry pushed out of the cache, a new gateway; ARP asked again when nothing gets through", .func = tcpNextHop },
         .{ .name = "UDP to a closed port: ICMP port unreachable (never to a broadcast, limited in rate), ECONNREFUSED on a connected socket", .func = networkUdpRefused },
         .{ .name = "sockets: listen, accept, connect, data, poll and epoll, refusals, over loopback and to the host (ring 3)", .func = socketsProgram },
         .{ .name = "UDP longer than a frame: whole over loopback, in fragments to the host and back, put together in any order, dropped on overlap", .func = networkUdpLarge },
