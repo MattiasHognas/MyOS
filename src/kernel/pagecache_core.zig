@@ -656,6 +656,34 @@ pub fn Cache(comptime Env: type) type {
             return n;
         }
 
+        /// `read` of bytes within one page of `o`, only if that page is in
+        /// the cache and not being read in: true if `buf` was filled, false
+        /// (nothing done) if the device would have to be read, or `buf`
+        /// crosses a page. Never waits: for a caller deep on a kernel stack
+        /// that has the device read elsewhere when this says no
+        /// (`fs/myfsfs.zig`).
+        pub fn readCached(c: *Self, o: *Object, offset: u64, buf: []u8) bool {
+            const at: usize = @intCast(offset % PAGE_SIZE);
+            if (at + buf.len > PAGE_SIZE or offset + buf.len > o.size()) return false;
+            const held = c.env.lock();
+            const e = c.find(o, offset / PAGE_SIZE) orelse {
+                c.env.unlock(held);
+                return false;
+            };
+            if (e.state == .filling) {
+                c.env.unlock(held);
+                return false;
+            }
+            c.touch(e);
+            e.pins += 1;
+            c.env.unlock(held);
+            @memcpy(buf, c.env.bytes(e.page)[at..][0..buf.len]);
+            const again = c.env.lock();
+            c.unpin(e);
+            c.env.unlock(again);
+            return true;
+        }
+
         /// Write `data` to `o` from `offset`, all of it inside the object
         /// (`error.OutOfRange` otherwise: the cache does not make objects
         /// grow; a filesystem sets the new size first). The pages are

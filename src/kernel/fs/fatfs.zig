@@ -57,7 +57,7 @@ pub const UnmountError = blockfs.UnmountError;
 /// absolute, normalized path of a directory: the caller has checked).
 /// `error.Unrecognized` for a device without one (the log says why).
 pub fn mount(device: []const u8, path: []const u8) MountError!void {
-    return blockfs.mount(device, path, open, fsOf);
+    return blockfs.mount(device, path, true, open, fsOf);
 }
 
 /// Unmount what `mount` (of any filesystem on a block device) put at
@@ -68,7 +68,7 @@ pub const unmount = blockfs.unmount;
 /// tests.
 pub const mountedCount = blockfs.mountedCount;
 
-fn open(dev: *const blk.Device, name: []const u8) MountError!*blockfs.Mounted {
+fn open(dev: *const blk.Device, name: []const u8, _: bool) MountError!*blockfs.Mounted {
     const v = try heap.allocator.create(Volume);
     errdefer heap.allocator.destroy(v);
     v.common = .{ .dev = dev, .destroy = destroy };

@@ -5,11 +5,14 @@ promises. Decided in [design-beyond-linux.md](design-beyond-linux.md#4-storage)
 (decision 3): a copy-on-write format of MyOS's own, with its tools, that
 MyOS is not stuck with. Its name is **myfs**.
 
-**Status: the format, its code and its tools, tested on the host.** The
-code is `src/kernel/fs/myfs/`, with no dependencies but `std` and the block
-layer's `Device`; the tools are `tools/mkfs-myfs` and `tools/fsck-myfs`.
-Nothing in the kernel uses it yet: mounting it through the VFS, the page
-cache and the promises of 11.4 are later work ([roadmap 11](todo.md#11-persistent-storage)).
+**Status: the format, its code and its tools, tested on the host, and
+mounted by the kernel.** The code is `src/kernel/fs/myfs/`, with no
+dependencies but `std` and the block layer's `Device`; the tools are
+`tools/mkfs-myfs` and `tools/fsck-myfs`. The kernel mounts a volume
+through the VFS (`mount(2)`, type `"myfs"`) in `src/kernel/fs/myfsfs.zig`,
+the only file of the kernel that imports it (as the module `myfs`), on
+the page cache; what that promises a program is
+[persistence.md](persistence.md).
 The code is the format: `format.zig` holds every layout, and where this
 page and that file differ, the file is right and this page is to be fixed.
 
@@ -32,8 +35,8 @@ page and that file differ, the file is right and this page is to be fixed.
   commit is on the medium.
 - **A commit** writes the new tree and the free-space map, flushes,
   writes the superblock, and flushes. **Recovery** is reading the two
-  superblocks and taking the newer valid one: there is no log to replay and
-  no repair.
+  superblocks and taking the newer valid one (and freeing what a crash
+  left on the orphan list): there is no log to replay and no repair.
 - **`fsync` is a commit** of everything changed. Every operation is part
   of a commit, and commits are made in order, so a `rename` is always on
   the medium after the writes made before it.
@@ -167,6 +170,7 @@ directory entries, then its extents.
 | Inode | 1 | 0 | The inode (104 bytes) |
 | Directory entry | 2 | The name's position (below) | The inode named, its type, the name |
 | Extent | 3 | The file block it starts at | Where it is, its length, a checksum per block |
+| Orphan | 4 | The orphan's inode number (the key's inode number is 0) | Nothing |
 
 A node is one block:
 
@@ -207,7 +211,7 @@ halves that fit.
 | 0 | 4 | Mode: the type (`S_IFMT`, Linux's values) and the permission, set-id and sticky bits |
 | 4 | 4 | Owner |
 | 8 | 4 | Group |
-| 12 | 4 | Links |
+| 12 | 4 | Links (0 only for a file on the orphan list) |
 | 16 | 8 | Size in bytes |
 | 24 | 8 | Data blocks it holds (its extents' lengths added up) |
 | 32 | 8 × 4 | Seconds of the access, modification, change and birth times (signed, since 1970) |
@@ -294,6 +298,19 @@ directory. If the newest valid superblock's tree or map is damaged, the
 volume is refused as damaged: the older commit is not tried in its place,
 since its blocks may already be in use again.
 
+### The orphan list
+
+A file whose last name goes while it is open (the caller says which inodes
+are open: `Volume.keep_open`) is not removed: its link count becomes 0 and
+an item of kind 4 (orphan) is put at key (0, 4, its inode number), with
+no value. Inode number 0 is never an inode, so the whole list sorts before
+everything else and is found by one search. When the file is closed for
+the last time, `releaseOrphan` removes it, its data and its item. Opening
+a volume read-write frees every file on the list (what a crash left
+there: none of them can be open now) and commits that, so a crash while a
+nameless file is open leaks nothing. A volume opened read-only keeps the
+list as it is. A directory is never an orphan.
+
 An operation first checks everything that can make it fail: the names,
 what exists, and room for the most blocks it can need. Changing one item
 can dirty a path from the root and split a node at each level, so it needs
@@ -340,8 +357,13 @@ The version is 1, and a different one is refused. Changes come as feature
 flags, three 64-bit words, as ext4 has them: an unknown bit in
 **incompatible** makes the volume one this code must not open; in
 **read-only compatible**, one it may open only to read; in **compatible**,
-one it may ignore. Version 1 defines no flags. What the format leaves room
-for:
+one it may ignore. Version 1 defines one:
+
+| Kind | Bit | Name | What |
+| --- | --- | --- | --- |
+| Read-only compatible | 0 | `RO_COMPAT_ORPHANS` | The volume may have an orphan list (above). Code that does not know it can read the volume (an orphan is an inode nothing names) but must not write it: it would neither free the orphans nor keep the list right. Set on every volume made, and on an older one when its first orphan is listed. |
+
+What the format leaves room for:
 
 - **Inline data** (small files and link targets as tree items): a new item
   kind, under an incompatible flag.
@@ -366,7 +388,9 @@ used; the other, if valid, of the same volume and older; one not valid is
 said, since a crash while it was written leaves it so); the free-space map
 (every index and bitmap checksum, nothing past the end, the fixed blocks
 marked, the count); every tree node (checksum, header, level, keys in
-order and in range, layout, not empty); every item; every block reached
+order and in range, layout, not empty); every item; the orphan list (every
+entry a nameless file, every nameless file listed: one not listed would
+never be freed); every block reached
 exactly once and the map marking exactly the blocks reached; inodes
 (numbers below the next one, the count, link counts against the entries
 naming them, directories named once, their parents, reachable from the
@@ -425,15 +449,31 @@ On the host (`tests/host/myfs_test.zig`, `myfs_damage_test.zig`, in
   directory, 300 directories deep, a file of 1000 extents, sparse files to
   the largest size, failing and read-only devices, unknown features, and
   `mkfs-myfs`'s same bytes for the same command line.
+- **The orphan list**: files open when their last name goes (by `unlink`
+  and by a `rename` over them) are read and written on, listed on the
+  medium and checked clean, freed when closed, kept by a read-only open
+  and freed by a read-write one; a list that names a file with names, or
+  a nameless file not listed, is found. And the names' hash, written out
+  for the kernel's stack, is the standard library's SipHash-2-4 for every
+  length of name.
+- **In QEMU** (`tests/kernel/myfs_cases.zig`, `tests/user/tmp.zig`,
+  `myfs.zig`, `myfs_persist.zig`): a volume on a disk in memory and on the
+  test disk's NVMe partition, through the VFS and the system calls (the
+  same ring-3 program as `/tmp`'s, and one for what only a disk has),
+  committed by its timer, on a disk that fails, from four threads at
+  once; across a reboot, with every crash state of the first boot's
+  writes replayed and checked (`persistence.md`); and `fsck-myfs` on the
+  disk every scenario leaves behind.
 
 ## Not yet
 
-- Mounting it through the VFS, with the page cache, `fsync` and the sticky
-  errors of 11.4, `mmap`, `fallocate`; tests in QEMU across reboots and
-  the crash replay of a QEMU run.
-- Files open after their last name is removed: the code removes a file
-  with its last name at once; the kernel needs an orphan list (files with
-  no name, still open, reclaimed at the next mount after a crash).
+- One lock for the whole volume while it is mounted (`myfsfs.zig`): one
+  operation at a time; finer locking (per inode, readers in parallel) is
+  later.
+- `fallocate` that reserves blocks (today it makes a file longer, sparse),
+  and a shared mapping of a file (`MAP_SHARED` that may write).
+- Access times are kept as they were set, not changed by reads (as with
+  `noatime`).
 - The free-space maps are held whole in memory (two bitmaps of a bit per
   block: 2 × 3.2 MiB for 100 GiB); reading them as they are needed, through
   the page cache, is later.

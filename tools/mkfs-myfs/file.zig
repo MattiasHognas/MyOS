@@ -69,6 +69,38 @@ pub fn fileSize(fd: i32) ?u64 {
     return st.size;
 }
 
+/// Make the open file `dst` a copy of the file at `path`: as long, with
+/// what is not zero written (in 64 KiB pieces) and the rest left a hole,
+/// so that a sparse image stays sparse.
+pub fn copyFile(path: []const u8, dst: i32) error{Io}!void {
+    var pb: [4096]u8 = undefined;
+    const cpath = cPath(&pb, path) orelse return error.Io;
+    const in: i32 = @intCast(ok(linux.open(cpath, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0)) orelse return error.Io);
+    defer _ = linux.close(in);
+    const size = fileSize(in) orelse return error.Io;
+    _ = ok(linux.ftruncate(dst, @intCast(size))) orelse return error.Io;
+    var chunk: [1 << 16]u8 = undefined;
+    var at: u64 = 0;
+    while (at < size) {
+        const n: usize = @intCast(@min(chunk.len, size - at));
+        var done: usize = 0;
+        while (done < n) {
+            const got = ok(linux.pread(in, chunk[done..n].ptr, n - done, @intCast(at + done))) orelse return error.Io;
+            if (got == 0) return error.Io;
+            done += got;
+        }
+        if (!std.mem.allEqual(u8, chunk[0..n], 0)) {
+            done = 0;
+            while (done < n) {
+                const put = ok(linux.pwrite(dst, chunk[done..n].ptr, n - done, @intCast(at + done))) orelse return error.Io;
+                if (put == 0) return error.Io;
+                done += put;
+            }
+        }
+        at += n;
+    }
+}
+
 pub fn say(comptime tool: []const u8, comptime fmt: []const u8, args: anytype) void {
     var buf: [1024]u8 = undefined;
     const line = std.fmt.bufPrint(&buf, tool ++ ": " ++ fmt ++ "\n", args) catch return;

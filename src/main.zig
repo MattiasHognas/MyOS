@@ -139,6 +139,9 @@ pub const kernel = struct {
         /// EROFS volumes, read (`erofs.zig`) and mounted (`erofsfs.zig`).
         pub const erofs = @import("kernel/fs/erofs.zig");
         pub const erofsfs = @import("kernel/fs/erofsfs.zig");
+        /// myfs volumes mounted in the VFS (`myfsfs.zig`; myfs itself is
+        /// the module `myfs`).
+        pub const myfsfs = @import("kernel/fs/myfsfs.zig");
     };
 };
 

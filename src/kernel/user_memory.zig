@@ -386,6 +386,27 @@ pub fn mmap(p: *Process, hint: u64, length: u64, prot_bits: u64, flags: u64, fil
         may_write = true;
     }
     const fixed = flags & (abi.MAP.FIXED | abi.MAP.FIXED_NOREPLACE) != 0;
+    // A private mapping of a file on a disk (`vfs.Ops.on_disk`): its
+    // pages are read now, before the lock, since a page fault cannot
+    // wait for a disk; the mapping is then anonymous memory holding them.
+    var copied: []u64 = &.{};
+    defer {
+        for (copied) |page| if (page != 0) pmm.free(page);
+        heap.allocator.free(copied);
+    }
+    if (!anonymous and share_node == null and file.?.node.ops.on_disk) {
+        // Not more than the process may have, looked at before anything
+        // is read: a mapping of a huge file must not take the machine's
+        // memory first and be refused after. (Looked at again under the
+        // lock below, where it counts.)
+        const size = vfs.sizeOf(&file.?.node);
+        const in_file = if (file.?.offset >= size) 0 else std.mem.alignForward(u64, size - file.?.offset, PAGE);
+        if (@atomicLoad(u64, &p.pages, .monotonic) +| @min(len, in_file) / PAGE > p.limits.max_pages) return abi.err(.NOMEM);
+        copied = copyIn(&file.?.node, file.?.offset, len) catch |e| return switch (e) {
+            error.OutOfMemory => abi.err(.NOMEM),
+            error.Io => abi.err(.IO),
+        };
+    }
 
     const held = p.mem.lock.acquire();
     defer p.mem.lock.release(held);
@@ -413,6 +434,20 @@ pub fn mmap(p: *Process, hint: u64, length: u64, prot_bits: u64, flags: u64, fil
         p.mem.regions.addBacked(heap.allocator, addr, len, prot, .shared, backing) catch |e| return mapError(e);
     } else if (anonymous) {
         p.mem.regions.add(heap.allocator, addr, len, prot, .anon) catch |e| return mapError(e);
+    } else if (file.?.node.ops.on_disk) {
+        // The pages read before the lock, mapped now; what is past the
+        // file's end within the mapping is zeroes, given when touched.
+        if (p.pages + copied.len > p.limits.max_pages) return abi.err(.NOMEM);
+        p.mem.regions.add(heap.allocator, addr, len, prot, .anon) catch |e| return mapError(e);
+        for (copied, 0..) |*page, i| {
+            var tables: usize = 0;
+            vmm.mapCounting(p.root, addr + i * PAGE, page.*, pteFlags(prot), &tables) catch {
+                unmapLocked(p, addr, len) catch {};
+                return abi.err(.NOMEM);
+            };
+            page.* = 0; // the mapping's now
+            p.pages += 1 + tables;
+        }
     } else {
         // A private mapping: its pages copied from the file when touched.
         // A memory object's mapping holds it, so that it is there to be
@@ -450,6 +485,26 @@ fn holdBacking(backing: vm_regions.Backing, take: bool) void {
 /// before the first process.
 pub fn init() void {
     vm_regions.hold = &holdBacking;
+}
+
+/// The pages of `node` from `offset` that a private mapping of `len`
+/// bytes covers (up to the file's end), read into new pages; the caller
+/// owns the array and the pages.
+fn copyIn(node: *const vfs.Node, offset: u64, len: u64) error{ OutOfMemory, Io }![]u64 {
+    const size = vfs.sizeOf(node);
+    const in_file = if (offset >= size) 0 else std.mem.alignForward(u64, size - offset, PAGE);
+    const count: usize = @intCast(@min(len, in_file) / PAGE);
+    const pages = try heap.allocator.alloc(u64, count);
+    @memset(pages, 0);
+    errdefer {
+        for (pages) |page| if (page != 0) pmm.free(page);
+        heap.allocator.free(pages);
+    }
+    for (pages, 0..) |*page, i| {
+        page.* = pmm.allocZeroed() orelse return error.OutOfMemory;
+        _ = vfs.readChecked(node, offset + i * PAGE, pmm.physToVirt(page.*)[0..PAGE]) catch return error.Io;
+    }
+    return pages;
 }
 
 /// The file behind a mapping and where in it the mapping starts.

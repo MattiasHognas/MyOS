@@ -157,23 +157,30 @@ pub fn build(b: *std.Build) void {
     user_lib.addImport("abi", abi);
     var hello_program: ?*std.Build.Step.Compile = null;
     inline for (.{
-        "syscalls",   "kernel_read", "privileged", "write_text",     "user_pointers",
-        "entry_regs", "umip",        "div_zero",   "invalid_opcode", "syscall_abi",
-        "preempt",    "gs_base",     "fpu",        "fpu_clean",      "fuzz",
-        "bad_return", "single_step", "recurse",    "open_count",     "run_many",
-        "getchar",    "zero_pages",  "linux_abi",  "vm",             "threads",
-        "pipes",      "files",       "tmp",        "terminal",
-        "signals",    "epoll",       "fsgsbase",   "fork",           "exec",
-        "clock",      "jobs",        "errors",     "sigqueue",       "flock",
-        "hugepages",  "rseq",        "memfd",      "fifo",           "inotify",
-        "robust",     "view",        "rights",     "ids",        "sockets",
-        "hello",      "netgrant",    "unix",       "fat",
-        "messages",   "dns",        "timeouts",   "dotnetdiag",     "readiness",
-        "wakeups",    "sockopts",   "erofs",
+        "syscalls",   "kernel_read", "privileged",   "write_text",     "user_pointers",
+        "entry_regs", "umip",        "div_zero",     "invalid_opcode", "syscall_abi",
+        "preempt",    "gs_base",     "fpu",          "fpu_clean",      "fuzz",
+        "bad_return", "single_step", "recurse",      "open_count",     "run_many",
+        "getchar",    "zero_pages",  "linux_abi",    "vm",             "threads",
+        "pipes",      "files",       "tmp",          "terminal",       "signals",
+        "epoll",      "fsgsbase",    "fork",         "exec",           "clock",
+        "jobs",       "errors",      "sigqueue",     "flock",          "hugepages",
+        "rseq",       "memfd",       "fifo",         "inotify",        "robust",
+        "view",       "rights",      "ids",          "sockets",        "hello",
+        "netgrant",   "unix",        "fat",          "messages",       "dns",
+        "timeouts",   "dotnetdiag",  "readiness",    "wakeups",        "sockopts",
+        "erofs",      "myfs",        "myfs_persist",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);
         exe.root_module.addImport("abi", abi);
+        // What the "persist" scenario writes and promises, shared with
+        // `tools/crash-replay`.
+        if (comptime std.mem.eql(u8, name, "myfs_persist")) exe.root_module.addImport("myfs_persist", b.createModule(.{
+            .root_source_file = b.path("tests/kernel/myfs_persist.zig"),
+            .target = user_target,
+            .optimize = optimize,
+        }));
         b.installArtifact(exe); // scripts/build.sh --package-test picks them up from zig-out/bin
         // A program for the test disk's EROFS volume to hold, which
         // `/test/erofs` runs from it.
@@ -325,6 +332,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseSafe,
     });
     image_file.addImport("block", tool_block);
+    var mkfs_myfs: ?*std.Build.Step.Compile = null;
     inline for (.{ .{ "mkfs-myfs", "tools/mkfs-myfs/main.zig" }, .{ "fsck-myfs", "tools/fsck-myfs/main.zig" } }) |t| {
         const exe = b.addExecutable(.{
             .name = t[0],
@@ -338,6 +346,7 @@ pub fn build(b: *std.Build) void {
         exe.root_module.addImport("myfs", tool_myfs);
         exe.root_module.addImport("image_file", image_file);
         b.installArtifact(exe);
+        if (comptime std.mem.eql(u8, t[0], "mkfs-myfs")) mkfs_myfs = exe;
     }
     // Replays a recorded run's block writes at every crash point
     // (`tools/crash-replay`); scripts/test-qemu.sh runs it on the
@@ -352,6 +361,15 @@ pub fn build(b: *std.Build) void {
     });
     crash_replay.root_module.addImport("crash_record", b.createModule(.{
         .root_source_file = b.path("tests/kernel/crash_record.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    }));
+    // With `--myfs`, the myfs volume's record: checked with myfs's own
+    // `fsck` and the promises of the "persist" program.
+    crash_replay.root_module.addImport("block", tool_block);
+    crash_replay.root_module.addImport("myfs", tool_myfs);
+    crash_replay.root_module.addImport("myfs_persist", b.createModule(.{
+        .root_source_file = b.path("tests/kernel/myfs_persist.zig"),
         .target = b.graph.host,
         .optimize = .ReleaseSafe,
     }));
@@ -376,20 +394,25 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(mkerofs);
 
     // The QEMU tests' NVMe disk (scripts/test-qemu.sh copies it for each
-    // boot): 64 MiB, sparse, with three partitions whose first and last
+    // boot): 96 MiB, sparse, with four partitions whose first and last
     // blocks are marked, which tests/kernel/main.zig reads back through
     // the block layer. The second (52 MiB) is then made a FAT32 volume
     // holding tests/fixtures/fat and a generated file of 300 KiB, which
     // the kernel tests mount (its first block becomes the boot sector;
     // its last is in a cluster no file uses, and keeps its mark). The
-    // third (9 MiB, to the end of the usable blocks) is made an EROFS
-    // volume holding tests/fixtures/erofs, the same generated file and a
-    // program; EROFS leaves its first 1024 bytes alone, and the image
-    // stops short of its last block, so both keep their marks.
+    // third (9 MiB) is made an EROFS volume holding tests/fixtures/erofs,
+    // the same generated file and a program; EROFS leaves its first 1024
+    // bytes alone, and the image stops short of its last block, so both
+    // keep their marks. The fourth (32 MiB, from 64 MiB to the end of the
+    // usable blocks) is made a myfs volume holding tests/fixtures/myfs,
+    // which the tests mount read-write and the "persist" scenario keeps
+    // across a reboot: its first block becomes superblock 0, and its
+    // last 7 blocks are past the volume's last 4096-byte block, so the
+    // last keeps its mark.
     const make_gpt = b.addRunArtifact(mkgpt);
-    make_gpt.addArgs(&.{ "--size", "64M", "--mark" });
+    make_gpt.addArgs(&.{ "--size", "96M", "--mark" });
     const gpt_disk = make_gpt.addOutputFileArg("nvme-gpt.img");
-    make_gpt.addArgs(&.{ "one:2048:6143", "two:6144:112639", "three:112640:131038" });
+    make_gpt.addArgs(&.{ "one:2048:6143", "two:6144:112639", "three:112640:131038", "four:131072:196574" });
     const make_fat = b.addRunArtifact(mkfat);
     make_fat.addArg("--base");
     make_fat.addFileArg(gpt_disk);
@@ -405,8 +428,15 @@ pub fn build(b: *std.Build) void {
     });
     make_disk.addArg("--add");
     make_disk.addPrefixedFileArg("bin/hello:", hello_program.?.getEmittedBin());
-    const test_disk = make_disk.addOutputFileArg("nvme-test.img");
+    const erofs_disk = make_disk.addOutputFileArg("nvme-erofs.img");
     make_disk.addDirectoryArg(b.path("tests/fixtures/erofs"));
+    const make_myfs = b.addRunArtifact(mkfs_myfs.?);
+    make_myfs.addArg("--base");
+    make_myfs.addFileArg(erofs_disk);
+    // 131072 and 65503 blocks of 512 bytes; 2026-01-01 00:00 UTC.
+    make_myfs.addArgs(&.{ "--offset", "67108864", "--length", "33537536", "--seed", "4", "--time", "1767225600", "--from" });
+    make_myfs.addDirectoryArg(b.path("tests/fixtures/myfs"));
+    const test_disk = make_myfs.addOutputFileArg("nvme-test.img");
     b.getInstallStep().dependOn(&b.addInstallFile(test_disk, "disk/nvme-test.img").step);
 
     // scripts/test-qemu.sh packages already installed binaries; it never calls zig build.
@@ -638,6 +668,30 @@ fn kernelArtifact(
         .sanitize_c = .off,
         .omit_frame_pointer = false,
     }));
+    // myfs (`src/kernel/fs/myfs/`), as a module of its own as on the host,
+    // so that it stays apart from the rest of the kernel: only
+    // `fs/myfsfs.zig` imports it. Its `block` is the kernel's own block
+    // layer (`fs/myfs_block.zig`, which reaches it through the root).
+    const kernel_block = b.createModule(.{
+        .root_source_file = b.path("src/kernel/fs/myfs_block.zig"),
+        .target = target,
+        .optimize = optimize,
+        .red_zone = false,
+        .pic = true,
+        .sanitize_c = .off,
+        .omit_frame_pointer = false,
+    });
+    const kernel_myfs = b.createModule(.{
+        .root_source_file = b.path("src/kernel/fs/myfs/core.zig"),
+        .target = target,
+        .optimize = optimize,
+        .red_zone = false,
+        .pic = true,
+        .sanitize_c = .off,
+        .omit_frame_pointer = false,
+    });
+    kernel_myfs.addImport("block", kernel_block);
+    kernel.root_module.addImport("myfs", kernel_myfs);
     return kernel;
 }
 

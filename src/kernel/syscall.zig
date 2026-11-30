@@ -53,9 +53,32 @@ const pagecache = @import("pagecache.zig");
 const kview = @import("view.zig");
 const fatfs = @import("fs/fatfs.zig");
 const erofsfs = @import("fs/erofsfs.zig");
+const myfsfs = @import("fs/myfsfs.zig");
 
 /// Size of the kernel bounce buffer used to move data to and from user space.
 const CHUNK = 256;
+
+/// The buffer a file's data moves through between the filesystem and
+/// user space: `CHUNK` bytes on the stack, or for a file on a disk
+/// (`vfs.Ops.on_disk`) and more than that to move, up to 64 KiB of the
+/// heap, so that its filesystem is called once a block and not 16 times
+/// (the stack one if there is no memory).
+const Bounce = struct {
+    buf: []u8,
+    owned: bool,
+
+    const BIG = 64 * 1024;
+
+    fn of(node: *const vfs.Node, len: u64, chunk: *[CHUNK]u8) Bounce {
+        if (!node.ops.on_disk or len <= CHUNK) return .{ .buf = chunk, .owned = false };
+        const b = heap.allocator.alloc(u8, @intCast(@min(len, BIG))) catch return .{ .buf = chunk, .owned = false };
+        return .{ .buf = b, .owned = true };
+    }
+
+    fn deinit(b: Bounce) void {
+        if (b.owned) heap.allocator.free(b.buf);
+    }
+};
 
 /// `AT_FDCWD` as a system call argument.
 const CWD: u64 = @bitCast(@as(i64, abi.AT_FDCWD));
@@ -298,6 +321,7 @@ fn vfsError(e: vfs.Error) u64 {
         error.CrossDevice => err(.XDEV),
         error.NotPermitted => err(.PERM),
         error.Io => err(.IO),
+        error.TooManyLinks => err(.MLINK),
     };
 }
 
@@ -503,10 +527,12 @@ fn fileWrite(of: *OpenFile, ptr: u64, len: u64, at: ?u64) u64 {
         break :blk open_file.getOffset(of);
     };
     var chunk: [CHUNK]u8 = undefined;
+    const bounce = Bounce.of(&of.node, len, &chunk);
+    defer bounce.deinit();
     var done: u64 = 0;
     var failure: ?u64 = null;
     while (done < len) {
-        const part = chunk[0..@intCast(@min(CHUNK, len - done))];
+        const part = bounce.buf[0..@intCast(@min(bounce.buf.len, len - done))];
         uaccess.copyFromUser(part, ptr + done) catch {
             failure = err(.FAULT);
             break;
@@ -556,22 +582,29 @@ fn sysFtruncate(fd: u64, length: u64) u64 {
 
 /// `fsync` and `fdatasync`: what was written to the file is on the medium
 /// once they return 0; `EIO` if a write-back or flush of it failed, then
-/// and every time after until it is rewritten or truncated
-/// (`docs/persistence.md`). A file kept in memory only (the image, `/tmp`)
-/// has nothing to put anywhere, nor has a directory of theirs.
+/// and every time after until it is rewritten or truncated (on myfs: until
+/// the volume is mounted again; `docs/persistence.md`). A file kept in
+/// memory only (the image, `/tmp`) has nothing to put anywhere, nor has a
+/// directory of theirs; a directory of a filesystem on a disk is put on
+/// the medium with what is in it (`vfs.syncAt`: for myfs, a commit).
 fn sysFsync(fd: u64, data_only: bool) u64 {
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
+    if (of.kind == .directory) {
+        vfs.syncAt(of.path) catch |e| return vfsError(e);
+        return 0;
+    }
     if (of.kind != .file) return 0;
     vfs.sync(&of.node, data_only) catch |e| return vfsError(e);
     return 0;
 }
 
-/// `sync` and `syncfs`: every cached object written back and flushed.
-/// Errors are not told (Linux's `sync` returns nothing; `syncfs` of the
-/// filesystems there are, all in memory, has none to tell): they stay with
-/// their objects, for the next `fsync` of each.
+/// `sync` and `syncfs`: every filesystem on a disk committed (myfs), and
+/// every cached object written back and flushed. Errors are not told
+/// (Linux's `sync` returns nothing; `syncfs` should tell its own
+/// filesystem's, `docs/todo.md`): they stay, for the next `fsync` of each.
 fn sysSync() u64 {
+    _ = vfs.syncAll(); // the filesystems on disks: a commit each
     _ = pagecache.syncAll();
     return 0;
 }
@@ -1386,16 +1419,18 @@ fn sysDup2(old: u64, new: u64, same_is_error: bool, cloexec: bool) u64 {
 fn readAt(of: *OpenFile, offset: u64, ptr: u64, len: u64) u64 {
     if (!user_range.valid(ptr, len)) return err(.FAULT);
     var chunk: [CHUNK]u8 = undefined;
+    const bounce = Bounce.of(&of.node, len, &chunk);
+    defer bounce.deinit();
     var done: u64 = 0;
     var faulted = false;
     while (done < len) {
-        const want: usize = @intCast(@min(CHUNK, len - done));
-        const n = vfs.readChecked(&of.node, offset + done, chunk[0..want]) catch |e| {
+        const want: usize = @intCast(@min(bounce.buf.len, len - done));
+        const n = vfs.readChecked(&of.node, offset + done, bounce.buf[0..want]) catch |e| {
             if (done == 0) return vfsError(e);
             break;
         };
         if (n == 0) break; // end of file
-        uaccess.copyToUser(ptr + done, chunk[0..n]) catch {
+        uaccess.copyToUser(ptr + done, bounce.buf[0..n]) catch {
             faulted = true;
             break;
         };
@@ -1693,9 +1728,9 @@ fn timeSpecOf(ns: i64) abi.TimeSpec {
 }
 
 /// `fallocate`: make room for `[offset, offset + len)` of a file open for
-/// writing. Files here are in memory and take memory as they are written,
-/// so this only makes the file at least that long (mode 0), or nothing
-/// (`FALLOC_FL_KEEP_SIZE`). `EOPNOTSUPP` for punching holes and the other
+/// writing. Files take memory (in memory) or blocks (on myfs) as they are
+/// written, and no room is reserved, so this only makes the file at least
+/// that long (mode 0), or nothing (`FALLOC_FL_KEEP_SIZE`). `EOPNOTSUPP` for punching holes and the other
 /// modes, `EBADF`, `ESPIPE` for a pipe, `EINVAL`, `EFBIG`.
 fn sysFallocate(fd: u64, mode: u64, offset: u64, len: u64) u64 {
     if (lacks(fd, "attrs")) return err(.PERM);
@@ -2221,11 +2256,13 @@ fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
             break;
         }
         @memset(record[0..size], 0);
-        // An inode number, which is never 0: a hash of the name (FNV-1a;
-        // the standard library's hashes take kilobytes of stack unoptimized).
+        // An inode number, which is never 0: the filesystem's own where it
+        // has numbers that stay (one on a disk), else a hash of the name
+        // (FNV-1a; the standard library's hashes take kilobytes of stack
+        // unoptimized).
         var ino: u64 = 0xcbf29ce484222325;
         for (entry.name) |c| ino = (ino ^ c) *% 0x100000001b3;
-        std.mem.writeInt(u64, record[0..8], ino | 1, .little);
+        std.mem.writeInt(u64, record[0..8], if (entry.ino != 0) entry.ino else ino | 1, .little);
         std.mem.writeInt(u64, record[8..16], position, .little);
         std.mem.writeInt(u16, record[16..18], @intCast(size), .little);
         record[18] = entry.type;
@@ -2238,7 +2275,7 @@ fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
 }
 
 /// One entry of a listing, for `getdents64`.
-const ListEntry = struct { name: []const u8, type: u8 };
+const ListEntry = struct { name: []const u8, type: u8, ino: u64 = 0 };
 
 /// Positions of a listing before what the filesystem layer gives: "."
 /// and "..", then what this file adds to a directory (`extraEntries`).
@@ -2348,7 +2385,7 @@ fn nextEntry(dir: []const u8, position: *u64, name_buf: []u8) ?ListEntry {
             .file => abi.DT.REG,
             .symlink => abi.DT.LNK,
             .fifo => abi.DT.FIFO,
-        } };
+        }, .ino = entry.ino };
     }
     return null;
 }
@@ -5158,7 +5195,8 @@ fn sysSysinfo(ptr: u64) u64 {
     return if (toUser(ptr, info)) 0 else err(.FAULT);
 }
 
-/// `statfs`: the filesystems are in memory; `/proc`, `/sys` and
+/// `statfs`: a filesystem on a disk says how large and full it is
+/// (`statFsOf`); the rest are in memory; `/proc`, `/sys` and
 /// `/sys/fs/cgroup` say they are what Linux's are (`procfs.fsMagic`),
 /// which is how a runtime finds control groups (v2) to read its limits
 /// from. `ENOENT` for a path that does not exist.
@@ -5168,8 +5206,7 @@ fn sysSysinfo(ptr: u64) u64 {
 fn sysFstatfs(fd: u64, ptr: u64) u64 {
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
-    const magic: i64 = if (of.generated != null) 0x9fa0 else if (of.path.len != 0) procfs.fsMagic(of.path) else procfs.fsMagic("/");
-    const st: abi.StatFs = .{ .type = magic };
+    const st: abi.StatFs = if (of.generated != null) .{ .type = 0x9fa0 } else statFsOf(if (of.path.len != 0) of.path else "/");
     return if (toUser(ptr, st)) 0 else err(.FAULT);
 }
 
@@ -5300,12 +5337,15 @@ fn sysSetgroups(size: u64, list: u64) u64 {
 
 /// `mount(source, target, type, flags, data)`: mount the FAT32 ("vfat",
 /// `fs/fatfs.zig`) or EROFS ("erofs", `fs/erofsfs.zig`) volume on the
-/// block device `source` at the directory `target`, read-only. The source
+/// block device `source` at the directory `target`, read-only, or the
+/// myfs one ("myfs", `fs/myfsfs.zig`), read-write unless `MS_RDONLY`
+/// asks for read-only (`EROFS` for read-write on a device that cannot be
+/// written). The source
 /// is "/dev/" and the name the block layer gave the device
 /// (`/dev/nvme0n1p2`), as `mount(8)` passes it; there are no device files
 /// yet, so the name is not looked up as a path. Another type is `ENODEV`;
-/// `MS_RDONLY` is needed (`EROFS` without it: the volume cannot be
-/// written), and a flag beyond those that ask for no more than that is
+/// `MS_RDONLY` is needed for the first two (`EROFS` without
+/// it: they cannot be written), and a flag beyond those that ask for no more than that is
 /// `EINVAL` (no remount, bind or move); `data` (the options) is not
 /// looked at. Only for user 0 seeing the whole filesystem (`EPERM`; Linux
 /// needs `CAP_SYS_ADMIN`): mounts are seen by every process, so one in a
@@ -5323,16 +5363,12 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
         error.Fault => err(.FAULT),
         error.TooLong => err(.NODEV),
     };
-    const mountFn = if (std.mem.eql(u8, text[0..type_len], "vfat"))
-        &fatfs.mount
-    else if (std.mem.eql(u8, text[0..type_len], "erofs"))
-        &erofsfs.mount
-    else
-        return err(.NODEV);
+    const kind = std.meta.stringToEnum(MountType, text[0..type_len]) orelse return err(.NODEV);
     // The magic number old programs put in the high half is ignored.
     const bits = if (flags & abi.MS.MGC_MASK == abi.MS.MGC_VAL) flags & ~@as(u64, abi.MS.MGC_MASK) else flags;
     if (bits & ~@as(u64, abi.MS.ACCEPTED) != 0) return err(.INVAL);
-    if (bits & abi.MS.RDONLY == 0) return err(.ROFS);
+    const read_only = bits & abi.MS.RDONLY != 0;
+    if (!read_only and kind != .myfs) return err(.ROFS);
     const source_len = uaccess.copyStringFromUser(&text, source_ptr) catch |e| return switch (e) {
         error.Fault => err(.FAULT),
         error.TooLong => err(.NOENT),
@@ -5349,18 +5385,34 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
         .none => return missing(target.text),
         else => return err(.NOTDIR),
     }
-    mountFn(source["/dev/".len..], target.text) catch |e| return switch (e) {
+    return mountAs(kind, source["/dev/".len..], target.text, read_only);
+}
+
+const MountType = enum { vfat, erofs, myfs };
+
+/// The rest of `mount`: the filesystem's own. Not inlined: the volume is
+/// read below it, deep on the kernel stack, and `sysMount`'s frame holds
+/// the path and the names.
+noinline fn mountAs(kind: MountType, device: []const u8, target: []const u8, read_only: bool) u64 {
+    const mounted = switch (kind) {
+        .vfat => fatfs.mount(device, target),
+        .erofs => erofsfs.mount(device, target),
+        .myfs => myfsfs.mount(device, target, read_only),
+    };
+    mounted catch |e| return switch (e) {
         error.NoDevice => err(.NOENT),
         error.Busy => err(.BUSY),
         error.Unrecognized => err(.INVAL),
         error.Io => err(.IO),
         error.OutOfMemory => err(.NOMEM),
         error.TooManyMounts => err(.NOSPC),
+        error.ReadOnly => err(.ROFS),
     };
     return 0;
 }
 
-/// `umount2(target, flags)`: unmount what `mount` put at `target`.
+/// `umount2(target, flags)`: unmount what `mount` put at `target` (a myfs
+/// volume is committed first).
 /// `EBUSY` while a file of it is open; `EINVAL` for a directory nothing
 /// was mounted at by `mount` (the kernel's own mounts, the root and
 /// `/tmp`, stay) and for flags other than `UMOUNT_NOFOLLOW` (no forcing,
@@ -5388,6 +5440,25 @@ noinline fn mayNotMount() ?u64 {
     return null;
 }
 
+/// What `statfs` says of the filesystem `path` is on: a filesystem on a
+/// disk says how large and how full it is (`vfs.spaceAt`); the rest are
+/// in memory, and say what `procfs.fsMagic` gives.
+fn statFsOf(path: []const u8) abi.StatFs {
+    var sp: vfs.Space = undefined;
+    if (!vfs.spaceAt(path, &sp)) return .{ .type = procfs.fsMagic(path) };
+    return .{
+        .type = sp.magic,
+        .bsize = sp.block_size,
+        .blocks = sp.blocks,
+        .bfree = sp.free,
+        .bavail = sp.available,
+        .files = sp.files,
+        .ffree = sp.free_files,
+        .frsize = sp.block_size,
+        .flags = if (sp.read_only) 1 else 0, // ST_RDONLY
+    };
+}
+
 fn sysStatfs(path_ptr: u64, ptr: u64) u64 {
     var given = switch (Path.from(CWD, path_ptr)) {
         .path => |p| p,
@@ -5396,7 +5467,7 @@ fn sysStatfs(path_ptr: u64, ptr: u64) u64 {
     defer given.deinit();
     const path = given.text;
     if (named(path) == .none) return missing(path);
-    const st: abi.StatFs = .{ .type = procfs.fsMagic(path) };
+    const st = statFsOf(path);
     return if (toUser(ptr, st)) 0 else err(.FAULT);
 }
 
@@ -5443,8 +5514,9 @@ fn memory(comptime call: enum { mmap, mprotect, munmap, mremap, brk, madvise }, 
             // A memory object can (`memfd.zig`): it has a lock of its own.
             if (of.kind != .file or of.generated != null) break :blk err(.NODEV);
             // (Counted files can be mapped where their filesystem holds
-            // them for a mapping: memory files and `/tmp`'s.)
-            if (vfs.isCounted(&of.node) and of.node.ops.hold_map == null) break :blk err(.NODEV);
+            // them for a mapping: memory files and `/tmp`'s; and a file on a
+            // disk that is copied in when it is mapped, `vfs.Ops.on_disk`.)
+            if (vfs.isCounted(&of.node) and of.node.ops.hold_map == null and !of.node.ops.on_disk) break :blk err(.NODEV);
             if (!of.readable) break :blk err(.ACCES);
             break :blk user_memory.mmap(p, f.rdi, f.rsi, f.rdx, f.r10, .{ .node = of.node, .offset = f.r9, .writable = of.writable });
         },

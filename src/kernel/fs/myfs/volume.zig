@@ -135,6 +135,15 @@ pub const Attr = struct {
     mtime: ?Time = null,
 };
 
+/// Who tells the volume which files are open: a file whose last name goes
+/// while it is open is put on the orphan list instead of being removed
+/// (`releaseOrphan` removes it when it is closed). Null: no file is ever
+/// open (the tools, most tests).
+pub const KeepOpen = struct {
+    ctx: *anyopaque,
+    is_open: *const fn (ctx: *anyopaque, ino: u64) bool,
+};
+
 pub const Stats = struct {
     blocks: u64,
     /// Blocks not used by the tree being built.
@@ -168,6 +177,10 @@ pub const Volume = struct {
     slack: u64,
     /// The time stamped on what is changed; the caller keeps it current.
     now: Time = .{},
+    /// Files the caller has open (see `KeepOpen`).
+    keep_open: ?KeepOpen = null,
+    /// Data blocks written since the last commit.
+    written: u64 = 0,
     buf: *[BLOCK]u8,
     buf2: *[BLOCK]u8,
 
@@ -255,6 +268,7 @@ pub const Volume = struct {
             .dev = dev.*,
             .per_block = per,
             .sb = .{
+                .ro_compat = format.RO_COMPAT_ORPHANS,
                 .layout = layout,
                 .generation = 0,
                 .slot = 0,
@@ -268,7 +282,7 @@ pub const Volume = struct {
                 .index_csums = @splat(0),
             },
             .tree = undefined,
-            .space = try Space.initEmpty(gpa, layout),
+            .space = undefined,
             .read_only = false,
             .next_ino = format.ROOT_INO + 1,
             .inodes = 1,
@@ -277,6 +291,7 @@ pub const Volume = struct {
             .buf = bufs[0],
             .buf2 = bufs[1],
         };
+        try v.space.initEmpty(gpa, layout);
         errdefer v.space.deinit();
         v.tree = try Tree.initEmpty(gpa, v.store());
         errdefer v.tree.deinit();
@@ -291,7 +306,7 @@ pub const Volume = struct {
             .btime = opts.time,
             .parent = format.ROOT_INO,
         };
-        v.putInode(format.ROOT_INO, root) catch |e| return openErr(e);
+        v.putInode(format.ROOT_INO, &root) catch |e| return openErr(e);
         @memset(v.buf, 0);
         v.writeBlock(format.SB_BLOCK[0], v.buf) catch |e| return openErr(e);
         v.changed = true;
@@ -310,15 +325,26 @@ pub const Volume = struct {
     }
 
     /// The valid superblock with the higher generation, read from `dev`.
-    pub noinline fn newestSuperblock(dev: *const block.Device, buf: *[BLOCK]u8) OpenError!format.Superblock {
+    pub fn newestSuperblock(dev: *const block.Device, buf: *[BLOCK]u8) OpenError!format.Superblock {
+        var sb: format.Superblock = undefined;
+        try newestSuperblockInto(dev, buf, &sb);
+        return sb;
+    }
+
+    /// `newestSuperblock` into `out`: no superblock is copied in this
+    /// frame (a kernel stack has little room). A superblock with a
+    /// generation no higher than one already found is not decoded at all.
+    pub noinline fn newestSuperblockInto(dev: *const block.Device, buf: *[BLOCK]u8, out: *format.Superblock) OpenError!void {
         const per = try perBlock(dev);
         const avail = deviceBlocks(dev, per);
         if (avail < 2) return error.BadSize;
-        var best: ?format.Superblock = null;
+        var found = false;
         var why: OpenError = error.NotMyfs;
         for (format.SB_BLOCK, 0..) |at, slot| {
             dev.read(at * per, per, buf) catch return error.Io;
-            const sb = format.Superblock.decode(buf, @intCast(slot), avail) catch |e| {
+            if (found and format.get(u64, buf, format.Superblock.fields.generation) <= out.generation) continue;
+            // `out` is changed only if this one is valid.
+            format.Superblock.decodeInto(buf, @intCast(slot), avail, out) catch |e| {
                 // The most telling reason, if neither is good.
                 why = switch (e) {
                     error.Unsupported => error.Unsupported,
@@ -327,9 +353,9 @@ pub const Volume = struct {
                 };
                 continue;
             };
-            if (best == null or sb.generation > best.?.generation) best = sb;
+            found = true;
         }
-        return best orelse why;
+        if (!found) return why;
     }
 
     /// Open the volume on `dev` at its newest commit.
@@ -337,38 +363,55 @@ pub const Volume = struct {
         const per = try perBlock(dev);
         const bufs = try allocBuffers(gpa);
         errdefer for (bufs) |b| gpa.destroy(b);
-        const sb = try newestSuperblock(dev, bufs[0]);
-        const read_only = opts.read_only or dev.ops.write == null;
-        if (!read_only and sb.ro_compat & ~format.KNOWN_RO_COMPAT != 0) return error.Unsupported;
-
+        // The volume first, and the superblock read into it, so that no
+        // copy of either is in this frame.
         const v = try gpa.create(Volume);
         errdefer gpa.destroy(v);
-        v.* = .{
-            .gpa = gpa,
-            .dev = dev.*,
-            .per_block = per,
-            .sb = sb,
-            .tree = undefined,
-            .space = undefined,
-            .read_only = read_only,
-            .next_ino = sb.next_ino,
-            .inodes = sb.inodes,
-            .slack = slackOf(sb.layout.blocks),
-            .buf = bufs[0],
-            .buf2 = bufs[1],
-        };
-        v.space = Space.load(gpa, &v.sb, v.io(), v.buf) catch |e| return switch (e) {
+        try newestSuperblockInto(dev, bufs[0], &v.sb);
+        const read_only = opts.read_only or dev.ops.write == null;
+        if (!read_only and v.sb.ro_compat & ~format.KNOWN_RO_COMPAT != 0) return error.Unsupported;
+        v.gpa = gpa;
+        v.dev = dev.*;
+        v.per_block = per;
+        v.read_only = read_only;
+        v.failed = false;
+        v.changed = false;
+        v.next_ino = v.sb.next_ino;
+        v.inodes = v.sb.inodes;
+        v.slack = slackOf(v.sb.layout.blocks);
+        v.now = .{};
+        v.keep_open = null;
+        v.written = 0;
+        v.buf = bufs[0];
+        v.buf2 = bufs[1];
+        try v.openInner(gpa);
+        return v;
+    }
+
+    /// The root directory must be there and be one.
+    noinline fn checkRoot(v: *Volume) OpenError!void {
+        var root: Inode = undefined;
+        v.getInode(format.ROOT_INO, &root) catch |e| return openErr(e);
+        if (root.fileType() != .directory or root.parent != format.ROOT_INO) return error.Corrupt;
+    }
+
+    /// The rest of `open`, once `v` holds its superblock.
+    noinline fn openInner(v: *Volume, gpa: std.mem.Allocator) OpenError!void {
+        v.space.load(gpa, &v.sb, v.io(), v.buf) catch |e| return switch (e) {
             error.Io => error.Io,
             error.OutOfMemory => error.OutOfMemory,
             else => error.Corrupt,
         };
         errdefer v.space.deinit();
-        v.tree = Tree.init(gpa, v.store(), sb.root, sb.root_level, sb.generation) catch return error.OutOfMemory;
+        v.tree = Tree.init(gpa, v.store(), v.sb.root, v.sb.root_level, v.sb.generation) catch return error.OutOfMemory;
         errdefer v.tree.deinit();
-        // The root directory must be there and be one.
-        const root = v.getInode(format.ROOT_INO) catch |e| return openErr(e);
-        if (root.fileType() != .directory or root.parent != format.ROOT_INO) return error.Corrupt;
-        return v;
+        try v.checkRoot();
+        // Recovery: files left on the orphan list by a crash (open when their
+        // last name went) are freed, and that is committed.
+        if (!v.read_only) {
+            const freed = v.reclaimOrphans() catch |e| return openErr(e);
+            if (freed != 0) v.commit() catch |e| return openErr(e);
+        }
     }
 
     /// Let go of the volume. What was not committed is lost.
@@ -383,6 +426,24 @@ pub const Volume = struct {
 
     pub fn generation(v: *const Volume) u64 {
         return v.sb.generation;
+    }
+
+    /// Whether anything changed since the last commit.
+    pub fn isChanged(v: *const Volume) bool {
+        return v.changed;
+    }
+
+    /// Whether an operation or a commit failed after it began changing
+    /// the transaction: everything is refused (`error.Failed`) until the
+    /// volume is opened again.
+    pub fn isFailed(v: *const Volume) bool {
+        return v.failed;
+    }
+
+    /// Blocks the next commit has to write at least: the dirty tree nodes
+    /// and the data blocks written since the last one.
+    pub fn pending(v: *const Volume) u64 {
+        return v.tree.dirty + v.written;
     }
 
     pub fn stats(v: *const Volume) Stats {
@@ -433,6 +494,7 @@ pub const Volume = struct {
         v.space.committed(slot);
         v.tree.committed(gen);
         v.changed = false;
+        v.written = 0;
     }
 
     // -----------------------------------------------------------------
@@ -471,23 +533,31 @@ pub const Volume = struct {
         return .{ .ino = ino, .kind = @backingInt(Kind.inode), .off = 0 };
     }
 
-    fn getInode(v: *Volume, ino: u64) Error!Inode {
+    /// Inode `ino` into `out`. Inodes go by pointer throughout: copies of
+    /// them, and of error unions holding them, made the frames of the
+    /// operations too large for a kernel stack.
+    noinline fn getInode(v: *Volume, ino: u64, out: *Inode) Error!void {
         if (ino == 0 or ino > format.MAX_INO) return error.NotFound;
         const val = (try v.tree.get(inodeKey(ino))) orelse return error.NotFound;
-        return Inode.decode(val);
+        try Inode.decodeInto(val, out);
     }
 
-    fn putInode(v: *Volume, ino: u64, i: Inode) Error!void {
+    noinline fn putInode(v: *Volume, ino: u64, i: *const Inode) Error!void {
         var b: [Inode.SIZE]u8 = undefined;
         i.encode(&b);
         try v.tree.put(inodeKey(ino), &b);
         v.changed = true;
     }
 
-    fn dirInode(v: *Volume, dir: u64) Error!Inode {
-        const i = try v.getInode(dir);
-        if (i.fileType() != .directory) return error.NotDirectory;
-        return i;
+    noinline fn dirInode(v: *Volume, dir: u64, out: *Inode) Error!void {
+        try v.getInode(dir, out);
+        if (out.fileType() != .directory) return error.NotDirectory;
+    }
+
+    /// `dir` must be a directory.
+    noinline fn mustBeDir(v: *Volume, dir: u64) Error!void {
+        var i: Inode = undefined;
+        try v.dirInode(dir, &i);
     }
 
     fn checkName(name: []const u8) Error!void {
@@ -499,7 +569,7 @@ pub const Volume = struct {
 
     /// The entry `name` of directory `dir`, by walking the positions its
     /// hash allows (at most `POS_SLOTS` entries, in practice one).
-    fn findEntry(v: *Volume, dir: u64, name: []const u8) Error!?Found {
+    noinline fn findEntry(v: *Volume, dir: u64, name: []const u8) Error!?Found {
         const base = format.direntHash(&v.sb.hash_key, name);
         var key: Key = .{ .ino = dir, .kind = @backingInt(Kind.dirent), .off = base };
         while (true) {
@@ -512,7 +582,7 @@ pub const Volume = struct {
     }
 
     /// The first free position for `name` in `dir`.
-    fn freePos(v: *Volume, dir: u64, name: []const u8) Error!u64 {
+    noinline fn freePos(v: *Volume, dir: u64, name: []const u8) Error!u64 {
         const base = format.direntHash(&v.sb.hash_key, name);
         var want = base;
         while (want < base + format.POS_SLOTS) {
@@ -523,7 +593,7 @@ pub const Volume = struct {
         return error.NoSpace;
     }
 
-    fn putEntry(v: *Volume, dir: u64, pos: u64, ino: u64, t: FileType, name: []const u8) Error!void {
+    noinline fn putEntry(v: *Volume, dir: u64, pos: u64, ino: u64, t: FileType, name: []const u8) Error!void {
         var b: [format.Dirent.HEADER + format.NAME_MAX]u8 = undefined;
         const d: format.Dirent = .{ .ino = ino, .type = t, .name = name };
         d.encode(&b);
@@ -531,7 +601,7 @@ pub const Volume = struct {
         v.changed = true;
     }
 
-    fn deleteItem(v: *Volume, key: Key) Error!void {
+    noinline fn deleteItem(v: *Volume, key: Key) Error!void {
         if (!try v.tree.delete(key)) return error.Corrupt;
         v.changed = true;
     }
@@ -540,14 +610,21 @@ pub const Volume = struct {
     // Looking up and listing
 
     pub fn stat(v: *Volume, ino: u64) Error!Inode {
+        var i: Inode = undefined;
+        try v.statInto(ino, &i);
+        return i;
+    }
+
+    /// `stat` into `out`, without a copy in the caller's frame.
+    pub fn statInto(v: *Volume, ino: u64, out: *Inode) Error!void {
         try v.readable();
-        return v.getInode(ino);
+        return v.getInode(ino, out);
     }
 
     /// What `name` in directory `dir` names, or null.
     pub fn lookup(v: *Volume, dir: u64, name: []const u8) Error!?Entry {
         try v.readable();
-        _ = try v.dirInode(dir);
+        try v.mustBeDir(dir);
         try checkName(name);
         const f = (try v.findEntry(dir, name)) orelse return null;
         return .{ .ino = f.ino, .type = f.type };
@@ -560,7 +637,7 @@ pub const Volume = struct {
     /// entry made or removed meanwhile does not move the others.
     pub fn readDir(v: *Volume, dir: u64, cookie: *u64, name_buf: *[format.NAME_MAX]u8) Error!?DirEntry {
         try v.readable();
-        _ = try v.dirInode(dir);
+        try v.mustBeDir(dir);
         if (cookie.* >> 62 != 0) return null;
         const f = (try v.tree.findGE(.{ .ino = dir, .kind = @backingInt(Kind.dirent), .off = cookie.* })) orelse return null;
         if (f.key.ino != dir or f.key.kind != @backingInt(Kind.dirent)) return null;
@@ -574,10 +651,11 @@ pub const Volume = struct {
     /// it fits; its whole length is returned.
     pub fn readlink(v: *Volume, ino: u64, buf: []u8) Error!usize {
         try v.readable();
-        const i = try v.getInode(ino);
+        var i: Inode = undefined;
+        try v.getInode(ino, &i);
         if (i.fileType() != .symlink) return error.Invalid;
         const n: usize = @intCast(i.size);
-        _ = try v.readData(ino, i, 0, buf[0..@min(buf.len, n)]);
+        _ = try v.readData(ino, &i, 0, buf[0..@min(buf.len, n)]);
         return n;
     }
 
@@ -616,19 +694,19 @@ pub const Volume = struct {
     };
 
     /// Checks for adding `name` to `dir`, which must not have it.
-    fn checkNew(v: *Volume, dir: u64, name: []const u8) Error!Inode {
+    noinline fn checkNew(v: *Volume, dir: u64, name: []const u8, d: *Inode) Error!void {
         try v.writable();
-        const d = try v.dirInode(dir);
+        try v.dirInode(dir, d);
         try checkName(name);
         if (try v.findEntry(dir, name) != null) return error.Exists;
-        return d;
     }
 
     /// Make a file of any type but a directory or a link (`New.type`) named
     /// `name` in `dir`; its inode number is returned.
     pub fn create(v: *Volume, dir: u64, name: []const u8, new: New) Error!u64 {
         if (new.type == .directory or new.type == .symlink) return error.Invalid;
-        var d = try v.checkNew(dir, name);
+        var d: Inode = undefined;
+        try v.checkNew(dir, name, &d);
         if (v.next_ino > format.MAX_INO) return error.NoSpace;
         try v.reserve(3, 0, false);
         const pos = try v.freePos(dir, name);
@@ -657,16 +735,17 @@ pub const Volume = struct {
     fn addNew(v: *Volume, dir: u64, d: *Inode, pos: u64, ino: u64, i: Inode, name: []const u8) Error!void {
         v.next_ino += 1;
         v.inodes += 1;
-        try v.putInode(ino, i);
+        try v.putInode(ino, &i);
         try v.putEntry(dir, pos, ino, i.fileType(), name);
         d.size += 1;
         d.mtime = v.now;
         d.ctime = v.now;
-        try v.putInode(dir, d.*);
+        try v.putInode(dir, d);
     }
 
     pub fn mkdir(v: *Volume, dir: u64, name: []const u8, mode: u32, uid: u32, gid: u32) Error!u64 {
-        var d = try v.checkNew(dir, name);
+        var d: Inode = undefined;
+        try v.checkNew(dir, name, &d);
         if (d.nlink == std.math.maxInt(u32)) return error.TooManyLinks;
         if (v.next_ino > format.MAX_INO) return error.NoSpace;
         try v.reserve(3, 0, false);
@@ -685,7 +764,8 @@ pub const Volume = struct {
     pub fn symlink(v: *Volume, dir: u64, name: []const u8, target: []const u8, uid: u32, gid: u32) Error!u64 {
         if (target.len > format.SYMLINK_MAX) return error.NameTooLong;
         if (target.len == 0 or std.mem.indexOfScalar(u8, target, 0) != null) return error.InvalidName;
-        var d = try v.checkNew(dir, name);
+        var d: Inode = undefined;
+        try v.checkNew(dir, name, &d);
         if (v.next_ino > format.MAX_INO) return error.NoSpace;
         const nblocks = format.blocksFor(target.len);
         try v.reserve(3 + 4 * nblocks, nblocks, false);
@@ -700,14 +780,16 @@ pub const Volume = struct {
             off += n;
         }
         i.size = target.len;
-        v.putInode(ino, i) catch |e| return v.fail(e);
+        v.putInode(ino, &i) catch |e| return v.fail(e);
         return ino;
     }
 
     /// A second name `name` in `dir` for `ino`, which is not a directory.
     pub fn link(v: *Volume, ino: u64, dir: u64, name: []const u8) Error!void {
-        var d = try v.checkNew(dir, name);
-        var i = try v.getInode(ino);
+        var d: Inode = undefined;
+        try v.checkNew(dir, name, &d);
+        var i: Inode = undefined;
+        try v.getInode(ino, &i);
         if (i.fileType() == .directory) return error.Invalid;
         if (i.nlink >= format.LINK_MAX) return error.TooManyLinks;
         try v.reserve(3, 0, false);
@@ -717,10 +799,10 @@ pub const Volume = struct {
         d.size += 1;
         d.mtime = v.now;
         d.ctime = v.now;
-        v.linkInner(ino, i, dir, d, pos, name) catch |e| return v.fail(e);
+        v.linkInner(ino, &i, dir, &d, pos, name) catch |e| return v.fail(e);
     }
 
-    fn linkInner(v: *Volume, ino: u64, i: Inode, dir: u64, d: Inode, pos: u64, name: []const u8) Error!void {
+    fn linkInner(v: *Volume, ino: u64, i: *const Inode, dir: u64, d: *const Inode, pos: u64, name: []const u8) Error!void {
         try v.putInode(ino, i);
         try v.putEntry(dir, pos, ino, i.fileType(), name);
         try v.putInode(dir, d);
@@ -731,7 +813,7 @@ pub const Volume = struct {
 
     /// Blocks removing the last name of a file can cost beyond its inode:
     /// its extents' (`Tree.removalCost`).
-    fn removalBlocks(v: *Volume, ino: u64, i: Inode) Error!u64 {
+    noinline fn removalBlocks(v: *Volume, ino: u64, i: *const Inode) Error!u64 {
         if (!i.fileType().hasData() or i.nlink > 1) return 0;
         return v.tree.removalCost(extentKey(ino, 0), extentKey(ino, std.math.maxInt(u64)));
     }
@@ -740,45 +822,105 @@ pub const Volume = struct {
     /// with its last name.
     pub fn unlink(v: *Volume, dir: u64, name: []const u8) Error!void {
         try v.writable();
-        var d = try v.dirInode(dir);
+        var d: Inode = undefined;
+        try v.dirInode(dir, &d);
         try checkName(name);
         const e = (try v.findEntry(dir, name)) orelse return error.NotFound;
         if (e.type == .directory) return error.IsDirectory;
-        const i = try v.getInode(e.ino);
-        try v.reserve(3, try v.removalBlocks(e.ino, i), true);
-        v.unlinkInner(dir, &d, e, i) catch |err| return v.fail(err);
+        var i: Inode = undefined;
+        try v.getInode(e.ino, &i);
+        try v.reserve(4, try v.removalBlocks(e.ino, &i), true);
+        v.unlinkInner(dir, &d, e, &i) catch |err| return v.fail(err);
     }
 
-    fn unlinkInner(v: *Volume, dir: u64, d: *Inode, e: Found, i: Inode) Error!void {
+    fn unlinkInner(v: *Volume, dir: u64, d: *Inode, e: Found, i: *Inode) Error!void {
         try v.deleteItem(.{ .ino = dir, .kind = @backingInt(Kind.dirent), .off = e.pos });
         d.size -= 1;
         d.mtime = v.now;
         d.ctime = v.now;
-        try v.putInode(dir, d.*);
+        try v.putInode(dir, d);
         try v.dropLink(e.ino, i);
     }
 
     /// One name less for `ino`: the file goes when it was the last.
-    fn dropLink(v: *Volume, ino: u64, i_in: Inode) Error!void {
-        var i = i_in;
+    fn dropLink(v: *Volume, ino: u64, i: *Inode) Error!void {
         if (i.nlink > 1) {
             i.nlink -= 1;
             i.ctime = v.now;
             return v.putInode(ino, i);
         }
-        if (i.fileType().hasData()) try v.dropBlocksFrom(ino, &i, 0);
+        if (v.keep_open) |k| {
+            if (k.is_open(k.ctx, ino)) {
+                // Still open: nameless, on the orphan list, until it is
+                // closed (`releaseOrphan`) or the volume next opened.
+                i.nlink = 0;
+                i.ctime = v.now;
+                try v.putInode(ino, i);
+                v.sb.ro_compat |= format.RO_COMPAT_ORPHANS;
+                try v.tree.put(orphanKey(ino), &.{});
+                return;
+            }
+        }
+        try v.removeInode(ino, i);
+    }
+
+    /// Remove the inode `ino` (`i`) and its data.
+    fn removeInode(v: *Volume, ino: u64, i: *Inode) Error!void {
+        if (i.fileType().hasData()) try v.dropBlocksFrom(ino, i, 0);
         try v.deleteItem(inodeKey(ino));
         v.inodes -= 1;
+    }
+
+    fn orphanKey(ino: u64) Key {
+        return .{ .ino = format.ORPHAN_LIST_INO, .kind = @backingInt(Kind.orphan), .off = ino };
+    }
+
+    /// Whether `ino` is on the orphan list: no name, kept while open.
+    pub fn isOrphan(v: *Volume, ino: u64) Error!bool {
+        try v.readable();
+        return (try v.tree.get(orphanKey(ino))) != null;
+    }
+
+    /// The orphan `ino` is closed for the last time: it and its data go,
+    /// and it leaves the orphan list.
+    pub fn releaseOrphan(v: *Volume, ino: u64) Error!void {
+        try v.writable();
+        if (!try v.isOrphan(ino)) return error.Invalid;
+        var i: Inode = undefined;
+        try v.getInode(ino, &i);
+        if (i.nlink != 0 or i.fileType() == .directory) return error.Corrupt;
+        try v.reserve(2, try v.removalBlocks(ino, &i), true);
+        v.releaseInner(ino, &i) catch |e| return v.fail(e);
+    }
+
+    fn releaseInner(v: *Volume, ino: u64, i: *Inode) Error!void {
+        try v.deleteItem(orphanKey(ino));
+        try v.removeInode(ino, i);
+    }
+
+    /// Free every file on the orphan list (what a crash left there: none
+    /// of them can be open now); returns how many. Not committed.
+    pub fn reclaimOrphans(v: *Volume) Error!usize {
+        var n: usize = 0;
+        while (true) {
+            try v.readable();
+            const f = (try v.tree.findGE(orphanKey(0))) orelse return n;
+            if (f.key.ino != format.ORPHAN_LIST_INO or f.key.kind != @backingInt(Kind.orphan)) return n;
+            try v.releaseOrphan(f.key.off);
+            n += 1;
+        }
     }
 
     /// Remove the empty directory `name` from `dir`.
     pub fn rmdir(v: *Volume, dir: u64, name: []const u8) Error!void {
         try v.writable();
-        var d = try v.dirInode(dir);
+        var d: Inode = undefined;
+        try v.dirInode(dir, &d);
         try checkName(name);
         const e = (try v.findEntry(dir, name)) orelse return error.NotFound;
         if (e.type != .directory) return error.NotDirectory;
-        const i = try v.getInode(e.ino);
+        var i: Inode = undefined;
+        try v.getInode(e.ino, &i);
         if (i.fileType() != .directory or i.parent != dir) return error.Corrupt;
         if (i.size != 0) return error.NotEmpty;
         try v.reserve(4, 0, true);
@@ -793,19 +935,20 @@ pub const Volume = struct {
         d.nlink -= 1;
         d.mtime = v.now;
         d.ctime = v.now;
-        try v.putInode(dir, d.*);
+        try v.putInode(dir, d);
     }
 
     /// Whether `dir` is `ino` or below it, by its parents (bounded: a cycle
     /// in a damaged volume is found, not followed for ever).
-    fn isWithin(v: *Volume, dir: u64, ino: u64) Error!bool {
+    noinline fn isWithin(v: *Volume, dir: u64, ino: u64) Error!bool {
         var at = dir;
         var steps: u64 = 0;
         while (true) : (steps += 1) {
             if (at == ino) return true;
             if (at == format.ROOT_INO) return false;
             if (steps > v.inodes) return error.Corrupt;
-            const i = try v.dirInode(at);
+            var i: Inode = undefined;
+            try v.dirInode(at, &i);
             at = i.parent;
         }
     }
@@ -817,65 +960,92 @@ pub const Volume = struct {
     /// the medium, and after everything done before it.
     pub fn rename(v: *Volume, old_dir: u64, old_name: []const u8, new_dir: u64, new_name: []const u8) Error!void {
         try v.writable();
-        _ = try v.dirInode(old_dir);
-        _ = try v.dirInode(new_dir);
+        try v.mustBeDir(old_dir);
+        try v.mustBeDir(new_dir);
         try checkName(old_name);
         try checkName(new_name);
         const src = (try v.findEntry(old_dir, old_name)) orelse return error.NotFound;
         const dst = try v.findEntry(new_dir, new_name);
-        const src_i = try v.getInode(src.ino);
         const is_dir = src.type == .directory;
         if (is_dir and old_dir != new_dir and try v.isWithin(new_dir, src.ino)) return error.Invalid;
         var extra: u64 = 0;
-        var dst_i: ?Inode = null;
         if (dst) |t| {
             if (t.ino == src.ino) return;
-            const ti = try v.getInode(t.ino);
-            if (is_dir) {
-                if (t.type != .directory) return error.NotDirectory;
-                if (ti.size != 0) return error.NotEmpty;
-            } else if (t.type == .directory) return error.IsDirectory;
-            extra = try v.removalBlocks(t.ino, ti);
-            dst_i = ti;
-        } else if (is_dir and old_dir != new_dir) {
-            const nd = try v.getInode(new_dir);
-            if (nd.nlink == std.math.maxInt(u32)) return error.TooManyLinks;
-        }
+            extra = try v.replaceable(t, is_dir);
+        } else if (is_dir and old_dir != new_dir) try v.mayGainLink(new_dir);
         try v.reserve(9, extra, dst != null);
         const pos = if (dst) |t| t.pos else try v.freePos(new_dir, new_name);
-        v.renameInner(old_dir, src, src_i, new_dir, new_name, pos, dst, dst_i) catch |e| return v.fail(e);
+        v.renameInner(old_dir, src, new_dir, new_name, pos, dst) catch |e| return v.fail(e);
     }
 
-    fn renameInner(v: *Volume, old_dir: u64, src: Found, src_i: Inode, new_dir: u64, new_name: []const u8, pos: u64, dst: ?Found, dst_i: ?Inode) Error!void {
+    /// Whether what `t` names may be replaced by a rename of a directory
+    /// (`is_dir`) or of something else; the blocks removing it can cost.
+    noinline fn replaceable(v: *Volume, t: Found, is_dir: bool) Error!u64 {
+        var ti: Inode = undefined;
+        try v.getInode(t.ino, &ti);
+        if (is_dir) {
+            if (t.type != .directory) return error.NotDirectory;
+            if (ti.size != 0) return error.NotEmpty;
+        } else if (t.type == .directory) return error.IsDirectory;
+        return v.removalBlocks(t.ino, &ti);
+    }
+
+    /// Directory `dir` may get one more link (a subdirectory moved in).
+    noinline fn mayGainLink(v: *Volume, dir: u64) Error!void {
+        var nd: Inode = undefined;
+        try v.getInode(dir, &nd);
+        if (nd.nlink == std.math.maxInt(u32)) return error.TooManyLinks;
+    }
+
+    /// The rename's changes, each step a function of its own so that
+    /// their inodes are not all in one frame (a kernel stack has little
+    /// room under a system call).
+    fn renameInner(v: *Volume, old_dir: u64, src: Found, new_dir: u64, new_name: []const u8, pos: u64, dst: ?Found) Error!void {
         const is_dir = src.type == .directory;
         // What was at the new name goes.
-        if (dst) |t| {
-            if (t.type == .directory) {
-                try v.deleteItem(inodeKey(t.ino));
-                v.inodes -= 1;
-                var nd = try v.getInode(new_dir);
-                nd.nlink -= 1;
-                try v.putInode(new_dir, nd);
-            } else try v.dropLink(t.ino, dst_i.?);
-        }
+        if (dst) |t| try v.dropReplaced(t, new_dir);
         try v.deleteItem(.{ .ino = old_dir, .kind = @backingInt(Kind.dirent), .off = src.pos });
         try v.putEntry(new_dir, pos, src.ino, src.type, new_name);
-        var si = src_i;
-        si.ctime = v.now;
-        if (is_dir) si.parent = new_dir;
-        try v.putInode(src.ino, si);
-        var od = try v.getInode(old_dir);
-        od.size -= 1;
-        od.mtime = v.now;
-        od.ctime = v.now;
-        if (is_dir and old_dir != new_dir) od.nlink -= 1;
-        try v.putInode(old_dir, od);
-        var nd = try v.getInode(new_dir);
-        if (dst == null) nd.size += 1;
-        if (is_dir and old_dir != new_dir) nd.nlink += 1;
-        nd.mtime = v.now;
-        nd.ctime = v.now;
-        try v.putInode(new_dir, nd);
+        try v.movedInode(src.ino, if (is_dir) new_dir else null);
+        const moves_dir = is_dir and old_dir != new_dir;
+        try v.dirChanged(old_dir, -1, if (moves_dir) -1 else 0);
+        try v.dirChanged(new_dir, if (dst == null) 1 else 0, if (moves_dir) 1 else 0);
+    }
+
+    /// What a rename replaces goes: an empty directory, or one name of a
+    /// file (the file with it if it was the last).
+    noinline fn dropReplaced(v: *Volume, t: Found, new_dir: u64) Error!void {
+        var ti: Inode = undefined;
+        if (t.type == .directory) {
+            try v.deleteItem(inodeKey(t.ino));
+            v.inodes -= 1;
+            try v.dirChanged(new_dir, 0, -1);
+        } else {
+            try v.getInode(t.ino, &ti);
+            try v.dropLink(t.ino, &ti);
+        }
+    }
+
+    /// The inode renamed: changed now, and a directory's parent is
+    /// `parent` if not null.
+    noinline fn movedInode(v: *Volume, ino: u64, parent: ?u64) Error!void {
+        var i: Inode = undefined;
+        try v.getInode(ino, &i);
+        i.ctime = v.now;
+        if (parent) |p| i.parent = p;
+        try v.putInode(ino, &i);
+    }
+
+    /// Directory `dir` has `entries` more entries and `links` more links
+    /// (either may be negative or 0), and is changed now.
+    noinline fn dirChanged(v: *Volume, dir: u64, entries: i2, links: i2) Error!void {
+        var d: Inode = undefined;
+        try v.getInode(dir, &d);
+        if (entries != 0) d.size = if (entries > 0) d.size + 1 else d.size - 1;
+        if (links != 0) d.nlink = if (links > 0) d.nlink + 1 else d.nlink - 1;
+        d.mtime = v.now;
+        d.ctime = v.now;
+        try v.putInode(dir, &d);
     }
 
     // -----------------------------------------------------------------
@@ -883,7 +1053,8 @@ pub const Volume = struct {
 
     pub fn setAttr(v: *Volume, ino: u64, a: Attr) Error!void {
         try v.writable();
-        var i = try v.getInode(ino);
+        var i: Inode = undefined;
+        try v.getInode(ino, &i);
         try v.reserve(1, 0, false);
         if (a.mode) |m| i.mode = (i.mode & format.S_IFMT) | (m & format.PERM_MASK);
         if (a.uid) |u| i.uid = u;
@@ -897,7 +1068,7 @@ pub const Volume = struct {
             i.mtime = t;
         }
         i.ctime = v.now;
-        v.putInode(ino, i) catch |e| return v.fail(e);
+        v.putInode(ino, &i) catch |e| return v.fail(e);
     }
 
     // -----------------------------------------------------------------
@@ -911,7 +1082,7 @@ pub const Volume = struct {
 
     /// The extent of `ino` that holds file block `fb`, if any. It starts
     /// at most `MAX_EXTENT - 1` blocks before, so few are looked at.
-    fn findExtent(v: *Volume, ino: u64, fb: u64, out: *Located) Error!bool {
+    noinline fn findExtent(v: *Volume, ino: u64, fb: u64, out: *Located) Error!bool {
         var key = extentKey(ino, fb - @min(fb, format.MAX_EXTENT - 1));
         while (true) {
             const f = (try v.tree.findGE(key)) orelse return false;
@@ -925,7 +1096,7 @@ pub const Volume = struct {
         }
     }
 
-    fn putExtent(v: *Volume, ino: u64, fstart: u64, e: *const Extent) Error!void {
+    noinline fn putExtent(v: *Volume, ino: u64, fstart: u64, e: *const Extent) Error!void {
         var b: [Extent.HEADER + 4 * format.MAX_EXTENT]u8 = undefined;
         e.encode(&b);
         try v.tree.put(extentKey(ino, fstart), b[0..Extent.size(e.count)]);
@@ -945,7 +1116,7 @@ pub const Volume = struct {
         if (format.crc(buf) != loc.ext.csums[k]) return error.Corrupt;
     }
 
-    fn readData(v: *Volume, ino: u64, i: Inode, offset: u64, buf: []u8) Error!usize {
+    fn readData(v: *Volume, ino: u64, i: *const Inode, offset: u64, buf: []u8) Error!usize {
         if (offset >= i.size) return 0;
         const n: usize = @intCast(@min(buf.len, i.size - offset));
         var done: usize = 0;
@@ -964,13 +1135,14 @@ pub const Volume = struct {
     /// the end. Times are not changed (the kernel decides about `atime`).
     pub fn read(v: *Volume, ino: u64, offset: u64, buf: []u8) Error!usize {
         try v.readable();
-        const i = try v.getInode(ino);
+        var i: Inode = undefined;
+        try v.getInode(ino, &i);
         switch (i.fileType()) {
             .file => {},
             .directory => return error.IsDirectory,
             else => return error.Invalid,
         }
-        return v.readData(ino, i, offset, buf);
+        return v.readData(ino, &i, offset, buf);
     }
 
     /// Write `data` into file block `fb` of `ino` at `at` (bytes into the
@@ -986,6 +1158,7 @@ pub const Volume = struct {
         const nb = try v.space.allocBlock();
         try v.writeBlock(nb, b);
         try v.mapBlock(ino, i, fb, nb, format.crc(b));
+        v.written += 1;
     }
 
     /// File block `fb` of `ino` is now disk block `nb` (with checksum
@@ -993,6 +1166,15 @@ pub const Volume = struct {
     /// freed), and `nb` joins the extent before it when it follows it on
     /// the disk too, else becomes an extent of its own.
     fn mapBlock(v: *Volume, ino: u64, i: *Inode, fb: u64, nb: u64, csum: u32) Error!void {
+        try v.unmapBlock(ino, i, fb);
+        i.blocks += 1;
+        return v.joinBlock(ino, fb, nb, csum);
+    }
+
+    /// File block `fb` of `ino` leaves the extent that holds it, if one
+    /// does (which is cut around it), and its block is freed. Apart from
+    /// `joinBlock`, so that the two extents each has are not in one frame.
+    noinline fn unmapBlock(v: *Volume, ino: u64, i: *Inode, fb: u64) Error!void {
         var loc: Located = undefined;
         if (try v.findExtent(ino, fb, &loc)) {
             const e = &loc.ext;
@@ -1010,7 +1192,13 @@ pub const Volume = struct {
                 try v.putExtent(ino, loc.fstart, e);
             }
         }
-        i.blocks += 1;
+    }
+
+    /// Disk block `nb` (checksum `csum`) becomes file block `fb` of `ino`:
+    /// at the end of the extent before it if it follows that one on the
+    /// disk too, else an extent of its own.
+    noinline fn joinBlock(v: *Volume, ino: u64, fb: u64, nb: u64, csum: u32) Error!void {
+        var loc: Located = undefined;
         if (fb > 0 and try v.findExtent(ino, fb - 1, &loc)) {
             const e = &loc.ext;
             if (e.start + e.count == nb and e.count < format.MAX_EXTENT) {
@@ -1055,7 +1243,8 @@ pub const Volume = struct {
     /// (or `NoSpace` if that is nothing).
     pub fn write(v: *Volume, ino: u64, offset: u64, data: []const u8) Error!usize {
         try v.writable();
-        var i = try v.getInode(ino);
+        var i: Inode = undefined;
+        try v.getInode(ino, &i);
         switch (i.fileType()) {
             .file => {},
             .directory => return error.IsDirectory,
@@ -1079,7 +1268,7 @@ pub const Volume = struct {
         }
         i.mtime = v.now;
         i.ctime = v.now;
-        v.putInode(ino, i) catch |e| return v.fail(e);
+        v.putInode(ino, &i) catch |e| return v.fail(e);
         return done;
     }
 
@@ -1087,7 +1276,8 @@ pub const Volume = struct {
     /// growing it adds zeroes (a hole, no blocks).
     pub fn truncate(v: *Volume, ino: u64, size: u64) Error!void {
         try v.writable();
-        var i = try v.getInode(ino);
+        var i: Inode = undefined;
+        try v.getInode(ino, &i);
         switch (i.fileType()) {
             .file => {},
             .directory => return error.IsDirectory,
@@ -1108,7 +1298,7 @@ pub const Volume = struct {
         i.size = size;
         i.mtime = v.now;
         i.ctime = v.now;
-        v.putInode(ino, i) catch |e| return v.fail(e);
+        v.putInode(ino, &i) catch |e| return v.fail(e);
     }
 
     fn shrink(v: *Volume, ino: u64, i: *Inode, size: u64, keep: u64, tail: usize) Error!void {
@@ -1123,5 +1313,6 @@ pub const Volume = struct {
         const nb = try v.space.allocBlock();
         try v.writeBlock(nb, b);
         try v.mapBlock(ino, i, keep - 1, nb, format.crc(b));
+        v.written += 1;
     }
 };

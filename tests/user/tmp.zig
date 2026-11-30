@@ -1,4 +1,6 @@
-//! `/test/tmp`: a filesystem that can be written, at `/tmp`: files made,
+//! `/test/tmp [<directory>]`: a filesystem that can be written, at `/tmp`
+//! or at the mount point given (the same body for every writable
+//! filesystem: `/tmp` in memory, a myfs volume on a disk): files made,
 //! written, cut short, renamed and removed; directories; a program copied
 //! there and run; and the read-only filesystem beside it, which still
 //! refuses all of that.
@@ -114,9 +116,16 @@ fn listing(path: [*:0]const u8) []const u8 {
 }
 
 pub fn main() noreturn {
+    // The mount point: `/tmp` unless another is given.
+    const args = lib.argv();
+    const root_text: []const u8 = if (args.len > 1) std.mem.span(args[1]) else "/tmp";
+    var root_buf: [64]u8 = undefined;
+    var root2_buf: [64]u8 = undefined;
+    const root: [*:0]const u8 = @ptrCast((std.fmt.bufPrint(&root_buf, "{s}\x00", .{root_text}) catch lib.exit(251)).ptr);
+    const root2: [*:0]const u8 = @ptrCast((std.fmt.bufPrint(&root2_buf, "{s}2\x00", .{root_text}) catch lib.exit(251)).ptr);
     // --- /tmp is there, a directory, and can be written; the rest cannot.
-    expect(stat("/tmp").?.mode & S.IFMT == S.IFDIR, 1);
-    expect(lib.syscall(Sys.access, @intFromPtr("/tmp"), abi.ACCESS.W_OK, 0) == 0, 2);
+    expect(stat(root).?.mode & S.IFMT == S.IFDIR, 1);
+    expect(lib.syscall(Sys.access, @intFromPtr(root), abi.ACCESS.W_OK, 0) == 0, 2);
     expect(open("/etc/new", O.WRONLY | O.CREAT) == lib.err(.ROFS), 3);
     expect(open("/etc/motd", O.WRONLY) == lib.err(.ROFS) and open("/etc/motd", O.RDWR) == lib.err(.ROFS), 4);
     expect(call1(Sys.mkdir, "/etc/dir") == lib.err(.ROFS) and call1(Sys.unlink, "/etc/motd") == lib.err(.ROFS), 5);
@@ -126,7 +135,7 @@ pub fn main() noreturn {
 
     // Everything else happens in a directory of this process's own.
     var dir_buf: [32]u8 = undefined;
-    const dir = std.fmt.bufPrint(&dir_buf, "/tmp/t{d}\x00", .{lib.syscall(Sys.getpid, 0, 0, 0)}) catch unreachable;
+    const dir = std.fmt.bufPrint(&dir_buf, "{s}/t{d}\x00", .{ root_text, lib.syscall(Sys.getpid, 0, 0, 0) }) catch unreachable;
     const dir_z: [*:0]const u8 = @ptrCast(dir.ptr);
     expect(call1(Sys.mkdir, dir_z) == 0, 10);
     expect(call1(Sys.mkdir, dir_z) == lib.err(.EXIST), 11);
@@ -182,7 +191,10 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.ftruncate, rw, 8, 0) == 0 and std.mem.eql(u8, contents("note"), "Jello\x00\x00\x00"), 44);
     expect(lib.syscall(Sys.truncate, @intFromPtr("note"), 2, 0) == 0 and stat("note").?.size == 2, 45);
     expect(lib.syscall(Sys.ftruncate, rw, ~@as(u64, 0), 0) == lib.err(.INVAL), 46);
-    expect(lib.syscall(Sys.ftruncate, rw, 1 << 40, 0) == lib.err(.FBIG), 47);
+    // Past the largest file: in memory that is 1 GiB; on a disk it may be
+    // far more (myfs: 2^63 - 1 bytes), and the file is then sparse.
+    const huge = lib.syscall(Sys.ftruncate, rw, 1 << 40, 0);
+    expect(huge == lib.err(.FBIG) or (huge == 0 and lib.syscall(Sys.ftruncate, rw, 2, 0) == 0), 47);
     expect(lib.syscall(Sys.fsync, rw, 0, 0) == 0 and lib.syscall(Sys.fchmod, rw, 0o600, 0) == 0, 48);
     _ = lib.close(rw);
     put("note", "new");
@@ -268,8 +280,8 @@ pub fn main() noreturn {
     expect(rename("moved/a", "/etc/a") == lib.err(.XDEV) and rename("/etc/motd", "motd") == lib.err(.XDEV), 91); // not between filesystems
     expect(lib.syscall6(Sys.renameat2, CWD, @intFromPtr("moved/a"), CWD, @intFromPtr("moved/z"), 1, 0) == lib.err(.INVAL), 92); // no flags
     // The mount point itself stays what and where it is.
-    expect(call1(Sys.rmdir, "/tmp") == lib.err(.BUSY) and call1(Sys.unlink, "/tmp") == lib.err(.ISDIR), 93);
-    expect(rename("/tmp", "/tmp2") == lib.err(.BUSY) and call1(Sys.mkdir, "/tmp") == lib.err(.EXIST), 94);
+    expect(call1(Sys.rmdir, root) == lib.err(.BUSY) and call1(Sys.unlink, root) == lib.err(.ISDIR), 93);
+    expect(rename(root, root2) == lib.err(.BUSY) and call1(Sys.mkdir, root) == lib.err(.EXIST), 94);
     // A FIFO can be made here (`/test/fifo` uses one), and removed again.
     expect(lib.syscall6(Sys.mknodat, CWD, @intFromPtr("fifo"), S.IFIFO | 0o600, 0, 0, 0) == 0 and call1(Sys.unlink, "fifo") == 0, 95);
 

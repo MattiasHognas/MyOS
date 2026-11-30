@@ -73,6 +73,9 @@ pub const Problem = enum {
     data_checksum,
     data_past_end,
     symlink_target,
+    orphan_bad,
+    orphan_missing,
+    orphan_feature,
 
     pub fn message(p: Problem) []const u8 {
         return switch (p) {
@@ -121,6 +124,9 @@ pub const Problem = enum {
             .data_checksum => "a data block does not match its checksum in its extent",
             .data_past_end => "bytes past the end of a file in its last block are not zero",
             .symlink_target => "a symbolic link's target holds a NUL",
+            .orphan_bad => "an orphan list entry names no file, or one that has names",
+            .orphan_missing => "a file with no names is not on the orphan list (its blocks would never be freed)",
+            .orphan_feature => "the volume has an orphan list but not the feature flag for one",
         };
     }
 };
@@ -140,6 +146,9 @@ pub const Report = struct {
     used_blocks: u64 = 0,
     blocks: u64 = 0,
     nodes: u64 = 0,
+    /// Files on the orphan list: open when their last name went (not
+    /// damage: the next read-write open frees them).
+    orphans: u64 = 0,
 
     pub fn ok(r: *const Report) bool {
         for (r.counts) |c| if (c != 0) return false;
@@ -190,6 +199,8 @@ const Checker = struct {
     marked: []u8,
     inodes: std.AutoHashMapUnmanaged(u64, Info) = .empty,
     refs: std.ArrayList(Ref) = .empty,
+    /// The inodes the orphan list names.
+    orphans: std.ArrayList(u64) = .empty,
     /// One block for each level of the tree being walked, and one for data.
     bufs: [format.MAX_LEVEL + 1]*[BLOCK]u8,
     data: *[BLOCK]u8,
@@ -358,6 +369,7 @@ const Checker = struct {
     // its extents.
 
     fn item(c: *Checker, key: Key, value: []const u8) void {
+        if (key.ino == format.ORPHAN_LIST_INO) return c.orphanItem(key, value);
         if (c.cur == null or c.cur.? != key.ino) c.endInode();
         switch (key.kind) {
             @backingInt(Kind.inode) => c.inodeItem(key, value),
@@ -365,6 +377,17 @@ const Checker = struct {
             @backingInt(Kind.extent) => c.extentItem(key, value),
             else => c.r.add(.item_kind, "key {d}/{d}/{d}", .{ key.ino, key.kind, key.off }),
         }
+    }
+
+    /// An item of the orphan list (inode number 0, before every inode).
+    fn orphanItem(c: *Checker, key: Key, value: []const u8) void {
+        if (key.kind != @backingInt(Kind.orphan) or value.len != 0 or key.off == 0 or key.off > format.MAX_INO) {
+            c.r.add(.item_kind, "key {d}/{d}/{d}", .{ key.ino, key.kind, key.off });
+            return;
+        }
+        if (c.sb.ro_compat & format.RO_COMPAT_ORPHANS == 0) c.r.add(.orphan_feature, "inode {d}", .{key.off});
+        c.orphans.append(c.gpa, key.off) catch {};
+        c.r.orphans += 1;
     }
 
     fn inodeItem(c: *Checker, key: Key, value: []const u8) void {
@@ -504,6 +527,13 @@ const Checker = struct {
             t.refs +|= 1;
             if (t.type == .directory and t.parent != ref.dir) c.r.add(.directory_parent, "directory {d}", .{ref.child});
         }
+        for (c.orphans.items) |ino| {
+            const i = c.inodes.get(ino) orelse {
+                c.r.add(.orphan_bad, "inode {d} is not there", .{ino});
+                continue;
+            };
+            if (i.type == .directory or i.nlink != 0) c.r.add(.orphan_bad, "inode {d}", .{ino});
+        }
         var it = c.inodes.iterator();
         while (it.next()) |e| {
             const ino = e.key_ptr.*;
@@ -516,6 +546,8 @@ const Checker = struct {
                 if (!c.reachesRoot(ino)) c.r.add(.directory_unreachable, "directory {d}", .{ino});
             } else if (i.refs != i.nlink) {
                 c.r.add(.link_count, "inode {d}: {d}, named {d} times", .{ ino, i.nlink, i.refs });
+            } else if (i.nlink == 0 and std.mem.indexOfScalar(u64, c.orphans.items, ino) == null) {
+                c.r.add(.orphan_missing, "inode {d}", .{ino});
             }
         }
     }
@@ -598,6 +630,7 @@ pub fn check(gpa: std.mem.Allocator, dev: *const block.Device, r: *Report) error
         c.names.deinit(gpa);
         c.inodes.deinit(gpa);
         c.refs.deinit(gpa);
+        c.orphans.deinit(gpa);
     }
     c.checkMap();
     c.walk(sb.root, sb.root_level, Key.min, null, true);

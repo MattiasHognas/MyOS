@@ -1011,3 +1011,145 @@ test "mkfs-myfs: the same command line and files make the same bytes; fsck reads
     try expectEqual(1234, i.mtime.sec);
     try expectEqual(0o100644, i.mode);
 }
+
+// ---------------------------------------------------------------------------
+// The orphan list
+
+/// Which inodes the test says are open (`Volume.KeepOpen`).
+const OpenSet = struct {
+    open: [4]u64 = @splat(0),
+
+    fn keep(s: *OpenSet) myfs.volume.KeepOpen {
+        return .{ .ctx = s, .is_open = isOpen };
+    }
+
+    fn isOpen(ctx: *anyopaque, ino: u64) bool {
+        const s: *OpenSet = @ptrCast(@alignCast(ctx));
+        return std.mem.indexOfScalar(u64, &s.open, ino) != null;
+    }
+};
+
+test "myfs: a file open when its last name goes is an orphan until closed, and a crash frees it" {
+    const d = try Disk.init(1 << 20, 512);
+    defer d.deinit();
+    var open: OpenSet = .{};
+    var v = try t.makeOn(d);
+    v.keep_open = open.keep();
+    const empty_free = v.stats().free;
+    const a = try v.create(ROOT, "a", .{});
+    var data: [5 * BS]u8 = undefined;
+    for (&data, 0..) |*x, i| x.* = @truncate(i * 7 + 3);
+    _ = try v.write(a, 0, &data);
+    const b = try v.create(ROOT, "b", .{});
+    _ = try v.write(b, 0, "replaced by a rename");
+    try v.link(a, ROOT, "a2");
+    open.open[0] = a;
+    open.open[1] = b;
+    // Not the last name: nothing happens to the file.
+    try v.unlink(ROOT, "a");
+    try expect(!try v.isOrphan(a));
+    // The last one: an orphan, still read and written, named by nothing.
+    try v.unlink(ROOT, "a2");
+    try expect(try v.isOrphan(a));
+    try expectEqual(0, (try v.stat(a)).nlink);
+    var back: [5 * BS]u8 = undefined;
+    try expectEqual(data.len, try v.read(a, 0, &back));
+    try expectEqualSlices(u8, &data, &back);
+    _ = try v.write(a, 5 * BS, "more");
+    // A rename over an open file makes it an orphan too.
+    const c = try v.create(ROOT, "c", .{});
+    try v.rename(ROOT, "c", ROOT, "b");
+    try expect(try v.isOrphan(b));
+    try expectEqual(c, (try v.lookup(ROOT, "b")).?.ino);
+    // On the medium, checked clean: the orphans are listed.
+    try v.commit();
+    try t.expectClean(d);
+    const r = try t.report(d);
+    try expectEqual(2, r.orphans);
+    // Closing one frees it.
+    try v.releaseOrphan(b);
+    try expectError(error.NotFound, v.stat(b));
+    try expectError(error.Invalid, v.releaseOrphan(c)); // not an orphan
+    try v.commit();
+    try t.expectClean(d);
+    try expectEqual(1, (try t.report(d)).orphans);
+    // A crash with `a` still an orphan: opening it read-only leaves it,
+    // read-write frees it and commits that.
+    v.close();
+    const dev = d.device();
+    const ro = try Volume.open(gpa, &dev, .{ .read_only = true });
+    try expect(try ro.isOrphan(a));
+    ro.close();
+    v = try t.openOn(d);
+    defer v.close();
+    try expectError(error.NotFound, v.stat(a));
+    try t.expectClean(d);
+    try expectEqual(0, (try t.report(d)).orphans);
+    _ = try v.unlink(ROOT, "b");
+    try v.commit();
+    try expectEqual(empty_free, v.stats().free);
+}
+
+test "myfs: an orphan list that is wrong is found" {
+    // A nameless file not on the list (its blocks would leak), and a list
+    // entry for a file that still has a name.
+    const d = try Disk.init(1 << 20, 512);
+    defer d.deinit();
+    var open: OpenSet = .{};
+    const v = try t.makeOn(d);
+    defer v.close();
+    v.keep_open = open.keep();
+    const a = try v.create(ROOT, "a", .{});
+    _ = try v.create(ROOT, "b", .{});
+    open.open[0] = a;
+    try v.unlink(ROOT, "a");
+    try v.commit();
+    try t.expectClean(d);
+    // The list's item, found in its leaf, moved to name "b"'s inode: "a"
+    // is then nameless and unlisted, and "b" listed though named.
+    const found = try findItem(d, .orphan, 0);
+    const at = fmt.NODE_HEADER + found.index * fmt.ITEM_SIZE;
+    const leaf = blockOf(d, found.leaf);
+    var key = found.key;
+    key.off = a + 1;
+    key.encode(leaf[at..][0..fmt.Key.SIZE]);
+    try expect(resealTree(d));
+    try expectProblem(d, .orphan_missing);
+    try expectProblem(d, .orphan_bad);
+}
+
+test "myfs: a volume of 8187 blocks filled in pieces of 64 KiB, committed, emptied" {
+    const d = try Disk.init(8187 * BS, 512);
+    defer d.deinit();
+    const v = try t.makeOn(d);
+    defer v.close();
+    const f = try v.create(ROOT, "fill", .{});
+    const piece = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(piece);
+    @memset(piece, 0xA5);
+    var total: u64 = 0;
+    while (true) {
+        const n = v.write(f, total, piece) catch |e| {
+            try expectEqual(error.NoSpace, e);
+            break;
+        };
+        total += n;
+    }
+    try expect(total > (8187 - 600) * BS);
+    try v.commit();
+    try t.expectClean(d);
+    try v.unlink(ROOT, "fill");
+    try v.commit();
+    try t.expectClean(d);
+}
+
+test "myfs: the names' hash is SipHash-2-4, the standard library's, for every length" {
+    var key: [16]u8 = undefined;
+    for (&key, 0..) |*b, i| b.* = @truncate(i * 37 + 5);
+    var name: [255]u8 = undefined;
+    for (&name, 0..) |*b, i| b.* = @truncate(i * 11 + 1);
+    for (0..name.len + 1) |len| {
+        const want = std.crypto.auth.siphash.SipHash64(2, 4).toInt(name[0..len], &key);
+        try expectEqual(want, fmt.sipHash24(&key, name[0..len]));
+    }
+}

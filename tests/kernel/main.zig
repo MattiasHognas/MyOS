@@ -21,6 +21,7 @@ const qemu_exit = @import("qemu_exit");
 
 const fw_cfg = @import("fw_cfg.zig");
 const helpers = @import("helpers.zig");
+const myfs_cases = @import("myfs_cases.zig");
 const crash_record = @import("crash_record.zig");
 
 const log = std.log.scoped(.tests);
@@ -2268,21 +2269,26 @@ fn nvmeRead() TestError!void {
 /// so a read of all of it is cut in three by the block device's adapter.
 var block_buf: [16 * 512]u8 = undefined;
 
-/// The test disk's layout (build.zig makes it with `tools/mkgpt`): 64 MiB,
+/// The test disk's layout (build.zig makes it with `tools/mkgpt`): 96 MiB,
 /// partition 1 from block 2048 to 6143, partition 2 from 6144 to 112639,
-/// partition 3 from 112640 to 131038 (the last usable block), the first
-/// and last block of each marked; then `tools/mkfat` makes the second a
-/// FAT32 volume, whose boot sector takes its first block (its last is in
-/// a cluster no file uses, and keeps the mark), and `tools/mkerofs` the
-/// third an EROFS volume, which leaves its first 1024 bytes alone and
-/// ends well before its last block: both marks stay.
-const test_disk_blocks = 131072;
+/// partition 3 from 112640 to 131038, partition 4 from 131072 to 196574
+/// (the last usable block), the first and last block of each marked; then
+/// `tools/mkfat` makes the second a FAT32 volume, whose boot sector takes
+/// its first block (its last is in a cluster no file uses, and keeps the
+/// mark), `tools/mkerofs` the third an EROFS volume, which leaves its
+/// first 1024 bytes alone and ends well before its last block: both marks
+/// stay; and `tools/mkfs-myfs` the fourth a myfs volume, whose superblock
+/// 0 takes its first block (its last 7 are past the volume: the last mark
+/// stays).
+const test_disk_blocks = 196608;
 const part1_first = 2048;
 const part1_last = 6143;
 const part2_first = 6144;
 const part2_last = 112639;
 const part3_first = 112640;
 const part3_last = 131038;
+const part4_first = 131072;
+const part4_last = 196574;
 
 /// The line `tools/mkgpt --mark` writes at the start of a partition's
 /// first or last block.
@@ -2334,12 +2340,14 @@ fn blockDeviceNvme() TestError!void {
 /// of their own, each a window of the disk that nothing reaches out of.
 fn blockDeviceGpt() TestError!void {
     var names: [256]u8 = undefined;
-    try check(std.mem.startsWith(u8, helpers.blockDeviceNames(&names), "nvme0n1 nvme0n1p1 nvme0n1p2 nvme0n1p3"));
+    try check(std.mem.startsWith(u8, helpers.blockDeviceNames(&names), "nvme0n1 nvme0n1p1 nvme0n1p2 nvme0n1p3 nvme0n1p4"));
     const disk = helpers.blockDevice("nvme0n1") orelse return error.Failed;
     const one = helpers.blockDevice("nvme0n1p1") orelse return error.Failed;
     const two = helpers.blockDevice("nvme0n1p2") orelse return error.Failed;
     const three = helpers.blockDevice("nvme0n1p3") orelse return error.Failed;
-    try check(helpers.blockDevice("nvme0n1p4") == null);
+    const four = helpers.blockDevice("nvme0n1p4") orelse return error.Failed;
+    try check(helpers.blockDevice("nvme0n1p5") == null);
+    try check(four.blocks == part4_last - part4_first + 1 and four.block_size == 512);
     try check(one.blocks == part1_last - part1_first + 1 and two.blocks == part2_last - part2_first + 1);
     try check(three.blocks == part3_last - part3_first + 1);
     try check(one.block_size == 512 and two.block_size == 512 and three.block_size == 512);
@@ -2364,6 +2372,11 @@ fn blockDeviceGpt() TestError!void {
     disk.read(part3_first + 2, 1, page_buf[0..512]) catch return error.Failed;
     try check(std.mem.eql(u8, b, page_buf[0..512]));
     try check(three.read(three.blocks, 1, b) == error.OutOfRange);
+    // The fourth: its last mark, and myfs's superblock 0 at its start.
+    four.read(four.blocks - 1, 1, b) catch return error.Failed;
+    try check(std.mem.startsWith(u8, b, mark(&text, 4, true)));
+    four.read(0, 1, b) catch return error.Failed;
+    try check(std.mem.eql(u8, b[0..8], "MyOS-fs\x00"));
     // The same block through the disk.
     disk.read(part1_first, 1, page_buf[0..512]) catch return error.Failed;
     one.read(0, 1, b) catch return error.Failed;
@@ -2410,6 +2423,10 @@ fn marksIntact() TestError!void {
         p.read(p.blocks - 1, 1, b) catch return error.Failed;
         try check(std.mem.startsWith(u8, b, mark(&text, number, true)));
     }
+    // The fourth's first block is its myfs volume's superblock 0.
+    const four = helpers.blockDevice("nvme0n1p4") orelse return error.Failed;
+    four.read(four.blocks - 1, 1, b) catch return error.Failed;
+    try check(std.mem.startsWith(u8, b, mark(&text, 4, true)));
 }
 
 /// Write a pattern to `count` blocks at `lba` of `dev` and read it back,
@@ -2827,6 +2844,86 @@ fn erofsProgram() TestError!void {
     try expectFootprint(memory);
 }
 
+/// myfs on a disk in memory through the VFS (`myfs_cases.memory`). Run
+/// twice: the first mount starts the committer thread and grows the
+/// heap's caches, which stay.
+fn myfsMemory() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    _ = myfs_cases.onThread(myfs_cases.memory);
+    try expectChecks("myfs in memory", myfs_cases.onThread(myfs_cases.memory));
+}
+
+/// The committer commits by itself, after its time and when much waits.
+fn myfsCommitter() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("myfs committer", myfs_cases.onThread(myfs_cases.committer));
+}
+
+/// A disk that fails: the error sticks, to every `fsync`, and the last
+/// commit is what mounts again.
+fn myfsFailing() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("myfs on a failing disk", myfs_cases.onThread(myfs_cases.failing));
+}
+
+/// Four threads on several CPUs, in directories of their own and in one
+/// they share.
+fn myfsParallel() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("myfs from several threads", myfs_cases.onThread(myfs_cases.parallel));
+}
+
+/// The test disk's myfs partition through NVMe; the GPT's marks stay.
+fn myfsNvme() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("myfs on NVMe", myfs_cases.onThread(myfs_cases.nvme));
+    try marksIntact();
+}
+
+/// `/test/tmp`, the body every writable filesystem runs, on the myfs
+/// partition mounted at /mnt: what `/tmp` does, a myfs volume does the
+/// same; the kernel's memory as it was after.
+fn myfsTmpProgram() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try check(myfs_cases.onThread(myfs_cases.mountNvme) == 0);
+    _ = helpers.runProgramArgs("/test/tmp", &.{ "/test/tmp", "/mnt" }, &.{}); // warmed up
+    try check(myfs_cases.onThread(myfs_cases.unmountMnt) == 0);
+    _ = helpers.page_cache.dropAll();
+    const memory = helpers.footprint();
+    try check(myfs_cases.onThread(myfs_cases.mountNvme) == 0);
+    const code = helpers.runProgramArgs("/test/tmp", &.{ "/test/tmp", "/mnt" }, &.{}) orelse 255;
+    try check(myfs_cases.onThread(myfs_cases.unmountMnt) == 0);
+    if (code != 0) report("/test/tmp /mnt failed check", code);
+    try check(code == 0);
+    try check(helpers.page_cache.dropAll() == 0);
+    try expectFootprint(memory);
+}
+
+/// `/test/myfs`: what only a disk has, through `mount(2)` and the
+/// ordinary calls (ring 3).
+fn myfsProgram() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    const warm = helpers.runProgram("/test/myfs") orelse return error.Failed; // warmed up
+    if (warm != 0) {
+        report("/test/myfs (the first run) failed check", warm);
+        _ = myfs_cases.onThread(myfs_cases.unmountMnt); // what it may have left
+    }
+    _ = helpers.page_cache.dropAll();
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/myfs") orelse return error.Failed;
+    if (code != 0) report("/test/myfs failed check", code);
+    try check(code == 0);
+    try check(helpers.page_cache.dropAll() == 0);
+    try expectFootprint(memory);
+}
+
 fn blockDeviceMemory() TestError!void {
     // The disk is made (and its table read) after the footprint is taken:
     // the registry's entries and the disk's bytes are static, so the
@@ -3076,6 +3173,11 @@ fn scenarioPersistWrite() noreturn {
     var line: [64]u8 = undefined;
     serial.puts(std.fmt.bufPrint(&line, "MYOS_PERSIST_WROTE {x:0>16}\n", .{token}) catch unreachable);
     persistThroughCache(d, token);
+    {
+        const irq = helpers.enableInterrupts();
+        defer helpers.restoreInterrupts(irq);
+        myfs_cases.persistWrite();
+    }
     qemu_exit.exit(0);
 }
 
@@ -3180,6 +3282,11 @@ fn scenarioPersistRead() noreturn {
         serial.puts(std.fmt.bufPrint(&line, "MYOS_PERSIST_READ {x:0>16}\n", .{token}) catch unreachable);
         persistReadThroughCache(d, token);
     } else serial.puts("MYOS_PERSIST_READ none\n");
+    {
+        const irq = helpers.enableInterrupts();
+        defer helpers.restoreInterrupts(irq);
+        myfs_cases.persistRead();
+    }
     qemu_exit.exit(0);
 }
 
@@ -3342,6 +3449,13 @@ fn runCases() noreturn {
         .{ .name = "FAT32: mount(2), the ordinary calls on the volume, EROFS, umount2 (ring 3)", .func = fatProgram },
         .{ .name = "EROFS: the test disk's volume mounted at /mnt and read through the VFS", .func = erofsVolume },
         .{ .name = "EROFS: mount(2), the ordinary calls on the volume, a program run from it, umount2 (ring 3)", .func = erofsProgram },
+        .{ .name = "myfs: a volume on a disk in memory mounted at /mnt, used through the VFS, an orphan, unmounted and mounted read-only", .func = myfsMemory },
+        .{ .name = "myfs: the committer commits after its time and when much is waiting", .func = myfsCommitter },
+        .{ .name = "myfs: a failing disk: the error sticks to every fsync, and the last commit mounts again", .func = myfsFailing },
+        .{ .name = "myfs: four threads on several CPUs, in directories of their own and one they share", .func = myfsParallel },
+        .{ .name = "myfs: the test disk's volume through NVMe, written, unmounted, read again", .func = myfsNvme },
+        .{ .name = "myfs: /test/tmp, the body every writable filesystem runs, on the volume at /mnt (ring 3)", .func = myfsTmpProgram },
+        .{ .name = "myfs: mount(2), fsync, many files, deep paths, a sparse file, open files renamed over and removed, ENOSPC, read-only (ring 3)", .func = myfsProgram },
         .{ .name = "block device: a partitioned disk in memory", .func = blockDeviceMemory },
         .{ .name = "NVMe writes read back: sizes past the largest transfer, page offsets, PRP lists, the ends of the disk and partitions, flush, errors", .func = nvmeWrites },
         .{ .name = "NVMe from several threads at once: own blocks, own patterns, several commands in flight", .func = nvmeParallel },

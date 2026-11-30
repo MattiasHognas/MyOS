@@ -24,7 +24,10 @@ pub const BLOCK = 512;
 /// One block written.
 pub const Unit = struct { lba: u64, data: *const [BLOCK]u8 };
 
-pub const Event = union(enum) { write: Unit, flush };
+/// A run's events: a block written, a flush returned, and a mark the
+/// program printed (`S <name>`: that an `fsync` of its had returned, so
+/// that the check knows from where on its promise holds).
+pub const Event = union(enum) { write: Unit, flush, mark: []const u8 };
 
 /// Epochs this long or shorter are tried in every subset: 2^12 states.
 pub const MAX_SUBSET = 12;
@@ -35,14 +38,20 @@ pub const ParseError = error{ BadLine, OutOfMemory, NoRecord };
 /// and `MYOS_REC END`: `MYOS_REC W <lba> <block in hex>` and `MYOS_REC F`.
 /// The data is kept in `arena`.
 pub fn parse(arena: std.mem.Allocator, log: []const u8) ParseError![]Event {
+    return parseTagged(arena, log, "MYOS_REC");
+}
+
+/// `parse` of the lines that start with `tag` (and a space) instead, and
+/// their marks too: `<tag> S <name>`.
+pub fn parseTagged(arena: std.mem.Allocator, log: []const u8, tag: []const u8) ParseError![]Event {
     var events: std.ArrayList(Event) = .empty;
     var lines = std.mem.splitScalar(u8, log, '\n');
     var inside = false;
     var seen = false;
     while (lines.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
-        if (!std.mem.startsWith(u8, line, "MYOS_REC ")) continue;
-        const rest = line["MYOS_REC ".len..];
+        if (!std.mem.startsWith(u8, line, tag) or line.len <= tag.len or line[tag.len] != ' ') continue;
+        const rest = line[tag.len + 1 ..];
         if (std.mem.eql(u8, rest, "BEGIN")) {
             inside = true;
             seen = true;
@@ -52,6 +61,10 @@ pub fn parse(arena: std.mem.Allocator, log: []const u8) ParseError![]Event {
         if (std.mem.eql(u8, rest, "END")) break;
         if (std.mem.eql(u8, rest, "F")) {
             try events.append(arena, .flush);
+            continue;
+        }
+        if (std.mem.startsWith(u8, rest, "S ")) {
+            try events.append(arena, .{ .mark = try arena.dupe(u8, rest[2..]) });
             continue;
         }
         if (!std.mem.startsWith(u8, rest, "W ")) return error.BadLine;
@@ -83,9 +96,19 @@ pub const Result = struct {
 /// `durable` what was on the medium for sure. True if it is consistent.
 pub const Check = *const fn (ctx: *anyopaque, state: []const u8, durable: []const u8) bool;
 
+/// Told of a mark (`Event.mark`) before the states it holds for are tried.
+pub const OnMark = *const fn (ctx: *anyopaque, name: []const u8) void;
+
 /// Try every crash state of `events` from the image `base` (changed: it
-/// ends as the run left it, every write applied).
+/// ends as the run left it, every write applied). A mark is given to
+/// `on_mark` before the states of the epoch it is in: it was printed after
+/// the flush that began that epoch had returned, so what it promises is
+/// durable in all of them.
 pub fn explore(gpa: std.mem.Allocator, base: []u8, events: []const Event, ctx: *anyopaque, check: Check) error{ OutOfMemory, OutOfRange }!Result {
+    return exploreMarked(gpa, base, events, ctx, check, null);
+}
+
+pub fn exploreMarked(gpa: std.mem.Allocator, base: []u8, events: []const Event, ctx: *anyopaque, check: Check, on_mark: ?OnMark) error{ OutOfMemory, OutOfRange }!Result {
     const state = try gpa.dupe(u8, base);
     defer gpa.free(state);
     const durable = base;
@@ -97,7 +120,11 @@ pub fn explore(gpa: std.mem.Allocator, base: []u8, events: []const Event, ctx: *
         // The writes of events[start..i]: one epoch.
         var units: std.ArrayList(Unit) = .empty;
         defer units.deinit(gpa);
-        for (events[start..i]) |e| try units.append(gpa, e.write);
+        for (events[start..i]) |e| switch (e) {
+            .write => |w| try units.append(gpa, w),
+            .mark => |name| if (on_mark) |f| f(ctx, name),
+            .flush => unreachable,
+        };
         for (units.items) |u| if ((u.lba + 1) * BLOCK > base.len) return error.OutOfRange;
         try tryEpoch(&r, state, durable, units.items, ctx, check);
         // The epoch is durable now.

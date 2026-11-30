@@ -50,11 +50,13 @@ pub const MountError = error{
     OutOfMemory,
     /// The mount table is full.
     TooManyMounts,
+    /// Read-write asked of a device that cannot be written.
+    ReadOnly,
 };
 
 /// Open a volume on `dev` (called `name`), allocated with its `Mounted`
 /// (whose `dev` and `destroy` it sets): the filesystem's part of `mount`.
-pub const Open = *const fn (dev: *const blk.Device, name: []const u8) MountError!*Mounted;
+pub const Open = *const fn (dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*Mounted;
 
 /// The volumes mounted, and the lock that makes one mount or unmount at
 /// a time.
@@ -63,9 +65,16 @@ var volumes: [vfs.MAX_MOUNTS]?*Mounted = @splat(null);
 
 /// Mount the volume `open` finds on the block device `device` at `path`
 /// (an absolute, normalized path of a directory: the caller has checked),
-/// with the filesystem `fsOf` makes of it.
-pub fn mount(device: []const u8, path: []const u8, open: Open, fsOf: *const fn (m: *Mounted) vfs.Fs) MountError!void {
+/// with the filesystem `fsOf` makes of it; `read_only` unless the
+/// filesystem can be written and is asked to be.
+pub fn mount(device: []const u8, path: []const u8, read_only: bool, open: Open, fsOf: *const fn (m: *Mounted) vfs.Fs) MountError!void {
     const dev = registry.find(device) orelse return error.NoDevice;
+    return mountDevice(dev, device, path, read_only, open, fsOf);
+}
+
+/// `mount` of a device that need not be in the registry (a test's, or
+/// one recorded): it must stay where it is while it is mounted.
+pub fn mountDevice(dev: *const blk.Device, device: []const u8, path: []const u8, read_only: bool, open: Open, fsOf: *const fn (m: *Mounted) vfs.Fs) MountError!void {
     table_lock.lock();
     defer table_lock.unlock();
     var free: ?*?*Mounted = null;
@@ -78,12 +87,19 @@ pub fn mount(device: []const u8, path: []const u8, open: Open, fsOf: *const fn (
     const slot = free orelse return error.TooManyMounts;
     const own_path = try heap.allocator.dupe(u8, path);
     errdefer heap.allocator.free(own_path);
-    const m = try open(dev, device);
+    const m = try open(dev, device, read_only);
     errdefer m.destroy(m);
     m.path = own_path;
+    try install(slot, m, fsOf, device, read_only);
+}
+
+/// The volume `m`, opened, put in the VFS and the table. Not inlined: its
+/// `vfs.Fs` and its log line would be in `mountDevice`'s frame, under
+/// which the volume is read (deep, on a kernel stack).
+noinline fn install(slot: *?*Mounted, m: *Mounted, fsOf: *const fn (m: *Mounted) vfs.Fs, device: []const u8, read_only: bool) MountError!void {
     try vfs.mount(m.path, fsOf(m));
     slot.* = m;
-    log.info("{s}: mounted read-only at {s}", .{ device, m.path });
+    log.info("{s}: mounted {s} at {s}", .{ device, if (read_only) "read-only" else "read-write", m.path });
 }
 
 pub const UnmountError = error{ NotMounted, Busy };

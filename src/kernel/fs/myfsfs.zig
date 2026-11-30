@@ -1,0 +1,997 @@
+//! myfs volumes (`docs/filesystem.md`) mounted in the VFS, read-write or
+//! read-only: the one place in the kernel that knows both the VFS and
+//! myfs. myfs itself (`fs/myfs/`, a module of its own) knows nothing of
+//! the kernel, and nothing else in the kernel reaches into it: what the
+//! rest sees is a `vfs.Fs` and its nodes (decision 3 of
+//! `docs/design-beyond-linux.md`, "kept replaceable"). The table of
+//! mounted volumes, mounting and unmounting are `blockfs.zig`'s, shared
+//! with FAT32 and EROFS.
+//!
+//! **Through the page cache.** myfs reads and writes a block device of
+//! its own making (`Cached`), whose blocks are the cache's pages of the
+//! partition (`pagecache.openDevice`) and whose flush is the cache's
+//! `sync` of it. So file data, tree nodes and free-space maps are cached
+//! pages, written back by the cache when it likes, and myfs's commit
+//! ("tree, flush, superblock, flush") becomes: write the tree and the map
+//! into the cache; `sync` (every page dirtied before it written back, the
+//! device flushed); write the superblock into the cache; `sync` again.
+//! The order holds whatever write-back does meanwhile: every page myfs
+//! dirties between two commits is a block the newest commit on the medium
+//! does not use (myfs hands out no other), so writing it early harms
+//! nothing; and the only block that does matter, the superblock, reaches
+//! the cache after the first `sync` has returned, so neither write-back
+//! nor a writer held at the cache's hard limit can put it on the medium
+//! before what it points to. The volume's lock keeps every other writer
+//! of the volume out while a commit runs. A block the cache does not have
+//! is read by the reader thread (`reader`), on a stack of its own: below
+//! a path walk, the VFS and the tree, the driver's wait does not fit on
+//! the caller's.
+//!
+//! **When data is on the medium.** A commit is whole: everything done
+//! before it, in order. `fsync` and `fdatasync` of a file or directory,
+//! `syncfs`, `sync` and unmounting commit; and so does the committer
+//! thread (`committer`): 5 seconds (`commit_ticks`, ext4's default
+//! `commit=5`) after the first change since the last commit, and at once
+//! when much is waiting (`much_blocks`: 8 MiB of blocks). A failed commit
+//! or operation makes the volume refuse everything after it (myfs's
+//! `Failed`): every `fsync` of every descriptor says `EIO` until the
+//! volume is mounted again, and the failures are counted per mount
+//! (`errorsOf`).
+//!
+//! **Locking.** One mutex per volume (`blockfs.Mounted.lock`), held for
+//! each call into myfs: I/O sleeps, so not a spinlock. A finer one (a
+//! lock per inode, readers in parallel) is later work. The committer
+//! takes `list_lock` and then each volume's; mounting and unmounting take
+//! `blockfs`'s table lock, then `list_lock`, then the volume's.
+//!
+//! **Files.** A file looked up or made is a small block of the heap
+//! (`File`) holding its inode number, counted (the volume is busy while
+//! there are any), and listed in its volume, so that myfs can ask whether
+//! an inode is open (`KeepOpen`): a file whose last name goes while it is
+//! open goes on myfs's orphan list, on the medium, and is freed when its
+//! last holder lets go (or, after a crash, at the next read-write mount).
+//! Inode numbers are myfs's own, the same each time.
+//!
+//! **FIFOs and sockets' names** are inodes of those types; the number the
+//! kernel knows a FIFO's pipe (or a socket) by is kept in memory beside
+//! them (`fifos`), and one is given again after a mount.
+//!
+//! A private mapping of a file reads its pages when it is made
+//! (`vfs.Ops.on_disk`, `user_memory.mmap`). Not yet: `MAP_SHARED` of a
+//! file that may write (its pages are the cache's, not the mapping's);
+//! `fallocate` that reserves blocks; access times (reads do not change
+//! them, as with `noatime`).
+
+const std = @import("std");
+const myfs = @import("myfs");
+const vfs = @import("../vfs.zig");
+const blk = @import("../block/device.zig");
+const blockfs = @import("blockfs.zig");
+const heap = @import("../heap.zig");
+const pagecache = @import("../pagecache.zig");
+const clock = @import("../clock.zig");
+const thread = @import("../thread.zig");
+const timer = @import("../timer.zig");
+const kfifo = @import("../fifo.zig");
+const kunix = @import("../unix.zig");
+const random = @import("../random.zig");
+const Mutex = @import("../sync/mutex.zig").Mutex;
+const SpinLock = @import("../sync/spinlock.zig").SpinLock;
+const WaitQueue = @import("../sync/wait_queue.zig").WaitQueue;
+
+const log = std.log.scoped(.myfs);
+
+/// `statfs`'s `f_type` for myfs: "myfs" in ASCII.
+pub const MAGIC: i64 = 0x6d79_6673;
+
+/// The bit of a name's number that says it is a socket's (`syscall.zig`'s
+/// `SOCKET_ENTRY`): such a name is kept as a socket inode.
+const SOCKET_ENTRY: u64 = 1 << 63;
+
+/// The partition's cached pages as a block device for myfs (see the top
+/// of the file).
+const Cached = struct {
+    inner: *const blk.Device,
+    obj: *pagecache.Object,
+
+    const dev_ops: blk.Ops = .{ .read = devRead, .write = devWrite, .flush = devFlush };
+    const read_only_ops: blk.Ops = .{ .read = devRead, .flush = devFlush };
+
+    fn device(c: *Cached, read_only: bool) blk.Device {
+        return .{ .name = c.inner.name, .block_size = c.inner.block_size, .blocks = c.inner.blocks, .ctx = c, .ops = if (read_only) &read_only_ops else &dev_ops };
+    }
+
+    /// A block from memory if the cache has it; otherwise read by the
+    /// reader thread (`reader`), which waits for the device on a stack
+    /// of its own: a lookup reaches here below the path walk, the VFS and
+    /// the tree, and the driver's wait below that is more than a kernel
+    /// stack has room for.
+    fn devRead(ctx: *anyopaque, lba: u64, _: u32, buf: []u8) blk.Error!void {
+        const c: *Cached = @ptrCast(@alignCast(ctx));
+        const offset = lba * c.inner.block_size;
+        if (pagecache.readCached(c.obj, offset, buf)) return;
+        return readElsewhere(c.obj, offset, buf);
+    }
+
+    fn devWrite(ctx: *anyopaque, lba: u64, _: u32, data: []const u8) blk.Error!void {
+        const c: *Cached = @ptrCast(@alignCast(ctx));
+        const n = pagecache.write(c.obj, lba * c.inner.block_size, data) catch return error.Io;
+        if (n != data.len) return error.Io;
+    }
+
+    /// Everything written before is on the medium: the cache's `sync`,
+    /// which also says `error.Io` while the object has a sticky error (a
+    /// page whose write-back failed, a flush that failed).
+    fn devFlush(ctx: *anyopaque) blk.Error!void {
+        const c: *Cached = @ptrCast(@alignCast(ctx));
+        pagecache.sync(c.obj) catch return error.Io;
+    }
+};
+
+/// A volume, mounted.
+const Volume = struct {
+    common: blockfs.Mounted,
+    cached: Cached,
+    /// What myfs reads and writes: `cached`'s device.
+    dev: blk.Device,
+    vol: *myfs.Volume,
+    read_only: bool,
+    /// The files nodes hold, listed (`File.prev`, `File.next`).
+    files: ?*File = null,
+    /// The numbers the kernel knows FIFOs and sockets' names by, by inode.
+    /// (A list, searched: few, and a hash map's hash takes kilobytes of a
+    /// Debug kernel's stack.)
+    fifos: std.ArrayList(FifoName) = .empty,
+    /// Operations and commits that failed (each time the volume said so).
+    errors: u32 = 0,
+    /// Commits made, for tests.
+    commits: u64 = 0,
+    /// The committer knows of the last change (reset when it commits).
+    noted: bool = false,
+    /// In the committer's list.
+    next: ?*Volume = null,
+};
+
+/// A FIFO's or socket's name, and the number the kernel knows it by.
+const FifoName = struct { ino: u64, id: u64 };
+
+fn fifoId(v: *Volume, ino: u64) ?u64 {
+    for (v.fifos.items) |n| if (n.ino == ino) return n.id;
+    return null;
+}
+
+/// A file of a volume, as nodes hold it.
+const File = struct {
+    vol: *Volume,
+    ino: u64,
+    refs: std.atomic.Value(u32),
+    /// Its last name went while it was open: on the orphan list.
+    orphan: bool = false,
+    prev: ?*File = null,
+    next: ?*File = null,
+};
+
+pub const MountError = blockfs.MountError;
+
+/// Mount the myfs volume on the block device `device` at `path` (an
+/// absolute, normalized path of a directory: the caller has checked),
+/// read-only if `read_only`. `error.Unrecognized` for a device without
+/// one, or with one this code does not open (the log says why).
+pub fn mount(device: []const u8, path: []const u8, read_only: bool) MountError!void {
+    return blockfs.mount(device, path, read_only, open, fsOf);
+}
+
+/// `mount` of a device that need not be in the registry (a test's, a
+/// recorded one), which stays where it is while it is mounted.
+pub fn mountDevice(dev: *const blk.Device, path: []const u8, read_only: bool) MountError!void {
+    return blockfs.mountDevice(dev, dev.name, path, read_only, open, fsOf);
+}
+
+/// Unmount what `mount` (of any filesystem on a block device) put at
+/// `path`; a myfs volume is committed first.
+pub const unmount = blockfs.unmount;
+
+/// Make a new, empty myfs volume on all of `dev` (what `mkfs-myfs` does on
+/// the host), with a random identity and key of names' hash, the root
+/// directory root's and the time now; straight on the device, not through
+/// the cache (its pages of the device are dropped first, so none is
+/// stale). For tests and, later, an installer.
+pub fn makeVolume(dev: *const blk.Device) error{ Io, OutOfMemory, Unrecognized }!void {
+    if (pagecache.openDevice(dev)) |o| pagecache.closeDevice(o);
+    var opts: myfs.volume.FormatOptions = .{ .uuid = undefined, .hash_key = undefined, .time = timeOf(@intCast(clock.wallNanos())) };
+    random.bytes(&opts.uuid);
+    random.bytes(&opts.hash_key);
+    const v = myfs.Volume.make(heap.allocator, dev, opts) catch |e| return switch (e) {
+        error.Io => error.Io,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.Unrecognized,
+    };
+    v.close();
+}
+
+// ---------------------------------------------------------------------
+// Mounting
+
+fn open(dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*blockfs.Mounted {
+    if (!read_only and dev.ops.write == null) return error.ReadOnly;
+    startThreads();
+    const obj = pagecache.openDevice(dev) orelse {
+        say(name, "its blocks cannot be cached");
+        return error.Unrecognized;
+    };
+    errdefer pagecache.closeDevice(obj);
+    const v = try heap.allocator.create(Volume);
+    errdefer heap.allocator.destroy(v);
+    v.* = .{
+        .common = .{ .dev = dev, .destroy = destroy },
+        .cached = .{ .inner = dev, .obj = obj },
+        .dev = undefined,
+        .vol = undefined,
+        .read_only = read_only,
+    };
+    v.dev = v.cached.device(read_only);
+    v.vol = myfs.Volume.open(heap.allocator, &v.dev, .{ .read_only = read_only }) catch |e| {
+        say(name, @errorName(e));
+        return switch (e) {
+            error.Io => error.Io,
+            error.OutOfMemory, error.NoSpace => error.OutOfMemory,
+            error.ReadOnly => error.ReadOnly,
+            else => error.Unrecognized,
+        };
+    };
+    v.vol.keep_open = .{ .ctx = v, .is_open = isOpen };
+    opened(v, name);
+    return &v.common;
+}
+
+/// Why `name` was not mounted. Not inlined, as `opened`: a log line's
+/// arguments would be in `open`'s frame, under which the volume is read.
+noinline fn say(name: []const u8, why: []const u8) void {
+    log.warn("{s}: not mounted: {s}", .{ name, why });
+}
+
+/// `v`, opened, is told of and listed for the committer.
+noinline fn opened(v: *Volume, name: []const u8) void {
+    const st = v.vol.stats();
+    log.info("{s}: myfs, generation {d}, {d} blocks of 4096 bytes, {d} free, {d} inodes", .{ name, st.generation, st.blocks, st.free, st.inodes });
+    list_lock.lock();
+    defer list_lock.unlock();
+    v.next = volumes;
+    volumes = v;
+}
+
+/// The committer and the reader, made with the first volume mounted
+/// (before it is read) and kept.
+noinline fn startThreads() void {
+    list_lock.lock();
+    defer list_lock.unlock();
+    if (started) return;
+    started = true;
+    _ = thread.spawn(committer, null) catch log.warn("no committer thread: volumes are committed only by fsync, sync and unmounting", .{});
+    if (thread.spawn(reader, null)) |_| {
+        @atomicStore(bool, &reader_running, true, .release);
+    } else |_| log.warn("no reader thread: blocks are read on the stack of whoever asks", .{});
+}
+
+/// Unmounting: committed, then let go of, with its cached pages.
+fn destroy(m: *blockfs.Mounted) void {
+    const v: *Volume = @fieldParentPtr("common", m);
+    {
+        list_lock.lock();
+        defer list_lock.unlock();
+        var at = &volumes;
+        while (at.*) |one| : (at = &one.next) {
+            if (one == v) {
+                at.* = one.next;
+                break;
+            }
+        }
+    }
+    v.common.lock.lock();
+    if (!v.read_only) commitLocked(v) catch log.warn("{s}: the last commit failed: what was not committed before is lost", .{v.common.dev.name});
+    v.vol.close();
+    v.common.lock.unlock();
+    v.fifos.deinit(heap.allocator);
+    pagecache.closeDevice(v.cached.obj);
+    heap.allocator.destroy(v);
+}
+
+fn fsOf(m: *blockfs.Mounted) vfs.Fs {
+    const v: *Volume = @fieldParentPtr("common", m);
+    var fs: vfs.Fs = .{
+        .ctx = m,
+        .lookup = lookup,
+        .is_dir = isDir,
+        .next = next,
+        .readlink = readLink,
+        .fifo_at = fifoAt,
+        .mode_of = modeOf,
+        .owner_of = ownerOf,
+        .meta_of = metaOf,
+        .busy = blockfs.busy,
+        .statfs = statfs,
+    };
+    if (!v.read_only) {
+        fs.create = create;
+        fs.mkdir = mkdir;
+        fs.unlink = unlink;
+        fs.rmdir = rmdir;
+        fs.rename = rename;
+        fs.mkfifo = mkfifo;
+        fs.symlink = symlink;
+        fs.set_mode = setMode;
+        fs.set_owner = setOwner;
+        fs.link = link;
+        fs.sync = syncFs;
+    }
+    return fs;
+}
+
+fn volumeOf(ctx: *anyopaque) *Volume {
+    return @fieldParentPtr("common", blockfs.mountedOf(ctx));
+}
+
+/// The failures counted on the volume mounted at `path` (null: none is):
+/// for tests.
+pub fn errorsOf(path: []const u8) ?u32 {
+    list_lock.lock();
+    defer list_lock.unlock();
+    var it = volumes;
+    while (it) |v| : (it = v.next) if (std.mem.eql(u8, v.common.path, path)) return v.errors;
+    return null;
+}
+
+/// The generation of the volume's newest commit and how many commits this
+/// mount made, of the volume mounted at `path`: for tests.
+pub fn commitsOf(path: []const u8) ?struct { generation: u64, commits: u64 } {
+    list_lock.lock();
+    defer list_lock.unlock();
+    var it = volumes;
+    while (it) |v| : (it = v.next) {
+        if (!std.mem.eql(u8, v.common.path, path)) continue;
+        v.common.lock.lock();
+        defer v.common.lock.unlock();
+        return .{ .generation = v.vol.generation(), .commits = v.commits };
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------
+// Reading what the cache does not have
+
+/// A block a thread waits for the reader to read.
+const ReadRequest = struct {
+    obj: *pagecache.Object,
+    offset: u64,
+    buf: []u8,
+    failed: bool = false,
+    done: bool = false,
+    next: ?*ReadRequest = null,
+};
+
+/// The reader's queue (first in, first out), and what both sides wait
+/// on; a spinlock of the default rank, only for the queues.
+var read_lock: SpinLock = .{};
+var read_work: WaitQueue = .{};
+var read_done: WaitQueue = .{};
+var read_head: ?*ReadRequest = null;
+var read_tail: ?*ReadRequest = null;
+var reader_running = false;
+
+/// Have the reader read `buf` from `o` at `offset`, and wait for it. If
+/// there is no reader (the thread could not be made), read here.
+fn readElsewhere(o: *pagecache.Object, offset: u64, buf: []u8) blk.Error!void {
+    if (!@atomicLoad(bool, &reader_running, .acquire)) {
+        const n = pagecache.read(o, offset, buf) catch return error.Io;
+        if (n != buf.len) return error.Io;
+        return;
+    }
+    var req: ReadRequest = .{ .obj = o, .offset = offset, .buf = buf };
+    const held = read_lock.acquire();
+    defer read_lock.release(held);
+    if (read_tail) |t| t.next = &req else read_head = &req;
+    read_tail = &req;
+    _ = read_work.wakeAll();
+    while (!req.done) read_done.wait(&read_lock);
+    if (req.failed) return error.Io;
+}
+
+/// The reader: blocks the cache does not have, read through it on a
+/// stack nothing else is on, for threads that wait deep on theirs.
+fn reader() void {
+    while (true) {
+        const req = blk: {
+            const held = read_lock.acquire();
+            defer read_lock.release(held);
+            while (read_head == null) read_work.wait(&read_lock);
+            const r = read_head.?;
+            read_head = r.next;
+            if (read_head == null) read_tail = null;
+            break :blk r;
+        };
+        const ok = if (pagecache.read(req.obj, req.offset, req.buf)) |n| n == req.buf.len else |_| false;
+        const held = read_lock.acquire();
+        defer read_lock.release(held);
+        req.failed = !ok;
+        req.done = true;
+        _ = read_done.wakeAll();
+    }
+}
+
+// ---------------------------------------------------------------------
+// Committing
+
+/// The committer's volumes, and the lock that keeps them while it goes
+/// through them (and while one comes or goes).
+var list_lock: Mutex = .{};
+var volumes: ?*Volume = null;
+var started = false;
+
+/// What wakes the committer: a change noted (`pending`) or much waiting
+/// (`kicked`). A spinlock of the default rank, only for its wait queue.
+var wake_lock: SpinLock = .{};
+var wake: WaitQueue = .{};
+var pending = false;
+var kicked = false;
+
+/// How long after the first change since the last commit the committer
+/// commits: ext4's default (`commit=5`). Tests set it shorter.
+pub var commit_ticks: u64 = 5 * timer.HZ;
+/// Blocks waiting for a commit (dirty tree nodes and data written) that
+/// make the committer commit at once: 8 MiB, so that a writer does not
+/// build a transaction the volume or memory has no room for.
+pub var much_blocks: u64 = 2048;
+
+/// Tell the committer that `v` (locked) has changed.
+fn noteChange(v: *Volume) void {
+    const much = v.vol.pending() >= much_blocks;
+    if (v.noted and !much) return;
+    v.noted = true;
+    const held = wake_lock.acquire();
+    defer wake_lock.release(held);
+    if (much) kicked = true;
+    if (!pending or much) {
+        pending = true;
+        _ = wake.wakeAll();
+    }
+}
+
+/// Commits, in a thread of its own: sleeps while nothing has changed (no
+/// timer: an idle system takes no wake-ups for it).
+fn committer() void {
+    while (true) {
+        {
+            const held = wake_lock.acquire();
+            defer wake_lock.release(held);
+            while (!pending and !kicked) wake.wait(&wake_lock);
+            if (!kicked) _ = wake.waitTimeout(&wake_lock, @max(commit_ticks, 1));
+            pending = false;
+            kicked = false;
+        }
+        commitAll();
+    }
+}
+
+fn commitAll() void {
+    list_lock.lock();
+    defer list_lock.unlock();
+    var it = volumes;
+    while (it) |v| : (it = v.next) {
+        v.common.lock.lock();
+        defer v.common.lock.unlock();
+        v.noted = false;
+        if (!v.read_only and v.vol.isChanged() and !v.vol.isFailed()) commitLocked(v) catch {};
+    }
+}
+
+/// Commit `v` (locked); `error.Io` if that failed or anything failed
+/// before (the error sticks).
+fn commitLocked(v: *Volume) vfs.Error!void {
+    if (v.read_only) return if (v.vol.isFailed()) error.Io else {};
+    const changed = v.vol.isChanged();
+    v.vol.commit() catch |e| return failedImpl(v, e);
+    if (changed) v.commits += 1;
+}
+
+// ---------------------------------------------------------------------
+// Helpers
+
+/// myfs's time now: the wall clock. With a volume, the time it stamps.
+fn setNow(v: ?*Volume) void {
+    const t = timeOf(@intCast(clock.wallNanos()));
+    if (v) |one| one.vol.now = t;
+}
+
+fn timeOf(ns: i64) myfs.Time {
+    return .{ .sec = @divFloor(ns, std.time.ns_per_s), .nsec = @intCast(@mod(ns, std.time.ns_per_s)) };
+}
+
+fn nanosOf(t: myfs.Time) i64 {
+    const s = std.math.mul(i64, t.sec, std.time.ns_per_s) catch return if (t.sec < 0) std.math.minInt(i64) else std.math.maxInt(i64);
+    return std.math.add(i64, s, t.nsec) catch std.math.maxInt(i64);
+}
+
+/// The VFS's error for myfs's; a failure of the device or of the volume
+/// is counted.
+fn toVfs(v: *Volume, e: myfs.Error) vfs.Error {
+    return switch (e) {
+        error.Corrupt, error.Io, error.Failed => failedImpl(v, e),
+        error.NoSpace, error.OutOfMemory => error.NoSpace,
+        error.NotFound => error.NotFound,
+        error.Exists => error.Exists,
+        error.NotDirectory => error.NotDirectory,
+        error.IsDirectory => error.IsDirectory,
+        error.NotEmpty => error.NotEmpty,
+        error.NameTooLong => error.NameTooLong,
+        error.InvalidName, error.Invalid => error.Invalid,
+        error.TooManyLinks => error.TooManyLinks,
+        error.TooLarge => error.TooLarge,
+        error.ReadOnly => error.ReadOnly,
+    };
+}
+
+fn failedImpl(v: *Volume, e: myfs.Error) vfs.Error {
+    if (v.errors == 0) log.err("{s}: {s}: the volume refuses everything now, until it is mounted again", .{ v.common.dev.name, @errorName(e) });
+    v.errors +|= 1;
+    return error.Io;
+}
+
+/// The directory `path` is in and its last part.
+const Place = struct { dir: u64, name: []const u8 };
+
+fn placeOf(v: *Volume, path: []const u8) vfs.Error!Place {
+    if (path.len <= 1) return error.Invalid; // the root has no parent here
+    const p = v.vol.parentOf(path) catch |e| return toVfs(v, e);
+    return .{ .dir = p.dir, .name = p.name };
+}
+
+/// The inode `path` names into `out` (its number returned), or null. By
+/// pointer: an inode is large for a frame under a system call.
+fn inodeAt(v: *Volume, path: []const u8, out: *myfs.Inode) ?u64 {
+    const ino = v.vol.resolve(path) catch return null;
+    v.vol.statInto(ino, out) catch return null;
+    return ino;
+}
+
+/// Whether a node holds inode `ino` (`myfs.volume.KeepOpen`); `v` locked.
+fn isOpen(ctx: *anyopaque, ino: u64) bool {
+    const v: *Volume = @ptrCast(@alignCast(ctx));
+    var it = v.files;
+    while (it) |f| : (it = f.next) if (f.ino == ino) return true;
+    return false;
+}
+
+/// The files of `ino` are orphans now if its last name went.
+fn markOrphan(v: *Volume, ino: u64) void {
+    const orphan = v.vol.isOrphan(ino) catch false;
+    var i: myfs.Inode = undefined;
+    const gone = orphan or if (v.vol.statInto(ino, &i)) |_| false else |_| true;
+    if (gone) {
+        for (v.fifos.items, 0..) |n, at| if (n.ino == ino) {
+            _ = v.fifos.swapRemove(at);
+            break;
+        };
+    }
+    if (!orphan) return;
+    var it = v.files;
+    while (it) |f| : (it = f.next) {
+        if (f.ino == ino) f.orphan = true;
+    }
+}
+
+/// A node for inode `ino` (a file of `size` bytes), held once; `v` locked.
+fn nodeFor(v: *Volume, ino: u64, bytes: u64) ?vfs.Node {
+    const f = heap.allocator.create(File) catch return null;
+    f.* = .{ .vol = v, .ino = ino, .refs = .init(1), .next = v.files };
+    if (v.files) |first| first.prev = f;
+    v.files = f;
+    _ = v.common.open.fetchAdd(1, .monotonic);
+    return .{ .size = bytes, .ctx = @intFromPtr(f), .ops = if (v.read_only) &ro_ops else &ops, .ino = ino };
+}
+
+fn fileOf(node: *const vfs.Node) *File {
+    return @ptrFromInt(node.ctx);
+}
+
+fn metaFor(ino: u64, i: *const myfs.Inode) vfs.Meta {
+    return .{
+        .atime = nanosOf(i.atime),
+        .mtime = nanosOf(i.mtime),
+        .ctime = nanosOf(i.ctime),
+        .nlink = i.nlink,
+        .mode = @intCast(i.mode & 0o7777),
+        .uid = i.uid,
+        .gid = i.gid,
+        .ino = ino,
+    };
+}
+
+// ---------------------------------------------------------------------
+// The filesystem's functions (`vfs.Fs`): each with the volume locked
+
+fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    const ino = v.vol.resolve(path) catch return null;
+    var i: myfs.Inode = undefined;
+    v.vol.statInto(ino, &i) catch return null;
+    if (i.fileType() != .file) return null;
+    return nodeFor(v, ino, i.size);
+}
+
+fn isDir(ctx: *anyopaque, path: []const u8) bool {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    var i: myfs.Inode = undefined;
+    _ = inodeAt(v, path, &i) orelse return false;
+    return i.fileType() == .directory;
+}
+
+/// `vfs.Fs.next`: the cookie is myfs's (an entry's position, plus one:
+/// stable while others come and go). Devices are passed over: the VFS
+/// has no nodes for them yet.
+fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.DirEntry {
+    if (name_buf.len < myfs.format.NAME_MAX) return null;
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    const ino = v.vol.resolve(dir) catch return null;
+    while (true) {
+        const e = (v.vol.readDir(ino, cookie, name_buf[0..myfs.format.NAME_MAX]) catch return null) orelse return null;
+        const kind: @FieldType(vfs.DirEntry, "kind") = switch (e.type) {
+            .file => .file,
+            .directory => .directory,
+            .symlink => .symlink,
+            .fifo, .socket => .fifo,
+            .char_device, .block_device => continue,
+        };
+        return .{ .name = e.name, .kind = kind, .ino = e.ino };
+    }
+}
+
+fn readLink(ctx: *anyopaque, path: []const u8, buf: []u8) ?usize {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    const ino = v.vol.resolve(path) catch return null;
+    var i: myfs.Inode = undefined;
+    v.vol.statInto(ino, &i) catch return null;
+    if (i.fileType() != .symlink) return null;
+    return v.vol.readlink(ino, buf) catch null;
+}
+
+fn create(ctx: *anyopaque, path: []const u8) vfs.Error!vfs.Node {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    const at = try placeOf(v, path);
+    setNow(v);
+    const ino = v.vol.create(at.dir, at.name, .{}) catch |e| return toVfs(v, e);
+    noteChange(v);
+    return nodeFor(v, ino, 0) orelse error.NoSpace;
+}
+
+fn mkdir(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    const at = try placeOf(v, path);
+    setNow(v);
+    _ = v.vol.mkdir(at.dir, at.name, 0o755, 0, 0) catch |e| return toVfs(v, e);
+    noteChange(v);
+}
+
+fn unlink(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    const at = try placeOf(v, path);
+    const e = (v.vol.lookup(at.dir, at.name) catch |err| return toVfs(v, err)) orelse return error.NotFound;
+    setNow(v);
+    v.vol.unlink(at.dir, at.name) catch |err| return toVfs(v, err);
+    markOrphan(v, e.ino);
+    noteChange(v);
+}
+
+fn rmdir(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    const at = try placeOf(v, path);
+    setNow(v);
+    v.vol.rmdir(at.dir, at.name) catch |e| return toVfs(v, e);
+    noteChange(v);
+}
+
+/// POSIX's `rename`: what `new` named is replaced in the same step, and
+/// the step is part of one transaction, so on the medium it is whole and
+/// after everything done before it.
+fn rename(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    const from = try placeOf(v, old);
+    const to = try placeOf(v, new);
+    const replaced = v.vol.lookup(to.dir, to.name) catch |e| return toVfs(v, e);
+    setNow(v);
+    v.vol.rename(from.dir, from.name, to.dir, to.name) catch |e| return toVfs(v, e);
+    if (replaced) |r| markOrphan(v, r.ino);
+    noteChange(v);
+}
+
+fn link(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    const ino = v.vol.resolve(old) catch |e| return toVfs(v, e);
+    const to = try placeOf(v, new);
+    setNow(v);
+    v.vol.link(ino, to.dir, to.name) catch |e| return toVfs(v, e);
+    noteChange(v);
+}
+
+fn symlink(ctx: *anyopaque, path: []const u8, target: []const u8) vfs.Error!void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    const at = try placeOf(v, path);
+    setNow(v);
+    _ = v.vol.symlink(at.dir, at.name, target, 0, 0) catch |e| return toVfs(v, e);
+    noteChange(v);
+}
+
+/// `vfs.Fs.fifo_at`: the number of the FIFO or socket's name at `path`,
+/// given now if this mount has not given it one yet.
+fn fifoAt(ctx: *anyopaque, path: []const u8) ?u64 {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    const ino = v.vol.resolve(path) catch return null;
+    var i: myfs.Inode = undefined;
+    v.vol.statInto(ino, &i) catch return null;
+    const t = i.fileType();
+    if (t != .fifo and t != .socket) return null;
+    if (fifoId(v, ino)) |id| return id;
+    // A name from before this mount: its socket is gone (connecting is
+    // refused), a FIFO's pipe starts empty.
+    const id = if (t == .socket) kunix.newId() | SOCKET_ENTRY else kfifo.newId();
+    v.fifos.append(heap.allocator, .{ .ino = ino, .id = id }) catch return null;
+    return id;
+}
+
+fn mkfifo(ctx: *anyopaque, path: []const u8, id: u64) vfs.Error!void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    const at = try placeOf(v, path);
+    v.fifos.ensureUnusedCapacity(heap.allocator, 1) catch return error.NoSpace;
+    setNow(v);
+    const ino = v.vol.create(at.dir, at.name, .{ .type = if (id & SOCKET_ENTRY != 0) .socket else .fifo }) catch |e| return toVfs(v, e);
+    v.fifos.appendAssumeCapacity(.{ .ino = ino, .id = id });
+    noteChange(v);
+}
+
+fn modeOf(ctx: *anyopaque, path: []const u8) ?u16 {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    var i: myfs.Inode = undefined;
+    _ = inodeAt(v, path, &i) orelse return null;
+    return @intCast(i.mode & 0o7777);
+}
+
+fn ownerOf(ctx: *anyopaque, path: []const u8) ?[2]u32 {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    var i: myfs.Inode = undefined;
+    _ = inodeAt(v, path, &i) orelse return null;
+    return .{ i.uid, i.gid };
+}
+
+fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    const ino = v.vol.resolve(path) catch return false;
+    var i: myfs.Inode = undefined;
+    v.vol.statInto(ino, &i) catch return false;
+    out.* = metaFor(ino, &i);
+    return true;
+}
+
+fn changeAt(v: *Volume, path: []const u8, a: myfs.volume.Attr) vfs.Error!void {
+    const ino = v.vol.resolve(path) catch |e| return toVfs(v, e);
+    setNow(v);
+    v.vol.setAttr(ino, a) catch |e| return toVfs(v, e);
+    noteChange(v);
+}
+
+fn setMode(ctx: *anyopaque, path: []const u8, mode: u16) vfs.Error!void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    return changeAt(v, path, .{ .mode = mode });
+}
+
+fn setOwner(ctx: *anyopaque, path: []const u8, uid: ?u32, gid: ?u32) vfs.Error!void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    return changeAt(v, path, .{ .uid = uid, .gid = gid });
+}
+
+/// `vfs.Fs.sync`: a commit.
+fn syncFs(ctx: *anyopaque) vfs.Error!void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    return commitLocked(v);
+}
+
+fn statfs(ctx: *anyopaque, out: *vfs.Space) void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    const st = v.vol.stats();
+    out.* = .{
+        .magic = MAGIC,
+        .block_size = myfs.BLOCK,
+        .blocks = st.blocks,
+        .free = st.free,
+        .available = st.free,
+        // Inodes are not counted out in advance: as many as blocks allow.
+        .files = st.inodes + st.free,
+        .free_files = st.free,
+        .read_only = v.read_only,
+    };
+}
+
+// ---------------------------------------------------------------------
+// The nodes' functions (`vfs.Ops`)
+
+const ops: vfs.Ops = .{
+    .read = read,
+    .read_checked = readChecked,
+    .write = write,
+    .truncate = truncate,
+    .size = size,
+    .meta = meta,
+    .set_times = setTimes,
+    .set_mode = setNodeMode,
+    .set_owner = setNodeOwner,
+    .retain = retain,
+    .release = release,
+    .sync = syncNode,
+    .on_disk = true,
+};
+
+/// A read-only volume's: nothing that changes the file, so that it is
+/// not opened for writing (`EROFS`).
+const ro_ops: vfs.Ops = .{
+    .read = read,
+    .read_checked = readChecked,
+    .size = size,
+    .meta = meta,
+    .retain = retain,
+    .release = release,
+    .sync = syncNode,
+    .on_disk = true,
+};
+
+fn readChecked(node: *const vfs.Node, offset: u64, buf: []u8) vfs.Error!usize {
+    const f = fileOf(node);
+    const v = f.vol;
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    return v.vol.read(f.ino, offset, buf) catch |e| toVfs(v, e);
+}
+
+fn read(node: *const vfs.Node, offset: u64, buf: []u8) usize {
+    return readChecked(node, offset, buf) catch 0;
+}
+
+fn write(node: *const vfs.Node, offset: u64, data: []const u8) vfs.Error!usize {
+    const f = fileOf(node);
+    const v = f.vol;
+    if (v.read_only) return error.ReadOnly;
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    setNow(v);
+    const n = v.vol.write(f.ino, offset, data) catch |e| return toVfs(v, e);
+    noteChange(v);
+    return n;
+}
+
+fn truncate(node: *const vfs.Node, new_size: u64) vfs.Error!void {
+    const f = fileOf(node);
+    const v = f.vol;
+    if (v.read_only) return error.ReadOnly;
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    setNow(v);
+    v.vol.truncate(f.ino, new_size) catch |e| return toVfs(v, e);
+    noteChange(v);
+}
+
+fn size(node: *const vfs.Node) u64 {
+    const f = fileOf(node);
+    const v = f.vol;
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    var i: myfs.Inode = undefined;
+    v.vol.statInto(f.ino, &i) catch return 0;
+    return i.size;
+}
+
+fn meta(node: *const vfs.Node) vfs.Meta {
+    const f = fileOf(node);
+    const v = f.vol;
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    var i: myfs.Inode = undefined;
+    v.vol.statInto(f.ino, &i) catch return .{ .atime = 0, .mtime = 0, .ctime = 0, .nlink = 0, .mode = 0, .ino = f.ino };
+    return metaFor(f.ino, &i);
+}
+
+fn changeNode(node: *const vfs.Node, a: myfs.volume.Attr) vfs.Error!void {
+    const f = fileOf(node);
+    const v = f.vol;
+    if (v.read_only) return error.ReadOnly;
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    setNow(v);
+    v.vol.setAttr(f.ino, a) catch |e| return toVfs(v, e);
+    noteChange(v);
+}
+
+fn setTimes(node: *const vfs.Node, atime: ?i64, mtime: ?i64) vfs.Error!void {
+    return changeNode(node, .{ .atime = if (atime) |t| timeOf(t) else null, .mtime = if (mtime) |t| timeOf(t) else null });
+}
+
+fn setNodeMode(node: *const vfs.Node, mode: u16) vfs.Error!void {
+    return changeNode(node, .{ .mode = mode });
+}
+
+fn setNodeOwner(node: *const vfs.Node, uid: ?u32, gid: ?u32) vfs.Error!void {
+    return changeNode(node, .{ .uid = uid, .gid = gid });
+}
+
+fn retain(node: *const vfs.Node) void {
+    _ = fileOf(node).refs.fetchAdd(1, .monotonic);
+}
+
+/// The last holder lets go: the file leaves the volume's list, and an
+/// orphan no other node holds is freed.
+fn release(node: *const vfs.Node) void {
+    const f = fileOf(node);
+    if (f.refs.fetchSub(1, .acq_rel) != 1) return;
+    const v = f.vol;
+    {
+        v.common.lock.lock();
+        defer v.common.lock.unlock();
+        if (f.prev) |p| p.next = f.next else v.files = f.next;
+        if (f.next) |n| n.prev = f.prev;
+        if (f.orphan and !isOpen(v, f.ino)) {
+            setNow(v);
+            if (v.vol.releaseOrphan(f.ino)) {
+                noteChange(v);
+            } else |e| {
+                _ = toVfs(v, e) catch {}; // counted; nobody to tell
+            }
+        }
+    }
+    heap.allocator.destroy(f);
+    _ = v.common.open.fetchSub(1, .release);
+}
+
+/// `fsync` and `fdatasync`: a commit of the whole volume (myfs has no
+/// log to put one file's changes in: `docs/filesystem.md`).
+fn syncNode(node: *const vfs.Node, _: bool) vfs.Error!void {
+    const v = fileOf(node).vol;
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    return commitLocked(v);
+}

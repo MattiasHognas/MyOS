@@ -46,6 +46,8 @@ pub const Error = error{
     /// disk: `fs/fatfs.zig`), or a write-back or flush of the file did
     /// not succeed (`fsync`, `docs/persistence.md`).
     Io,
+    /// A file has as many names as its filesystem allows.
+    TooManyLinks,
 };
 
 /// Longest name of one file or directory, as on Linux.
@@ -99,6 +101,9 @@ pub const DirEntry = struct {
     /// In the buffer the caller gave.
     name: []const u8,
     kind: enum { file, directory, symlink, fifo },
+    /// Its inode number, for a filesystem that has numbers that stay the
+    /// same (one on a disk); 0: none given.
+    ino: u64 = 0,
 };
 
 /// A file as the rest of the kernel sees it.
@@ -144,6 +149,12 @@ pub const Ops = struct {
     /// A region of a mapping of it comes (`take`) or goes: it holds the
     /// file meanwhile. `may_write`: a shared mapping that may write.
     hold_map: ?*const fn (node: *const Node, take: bool, may_write: bool) void = null,
+    /// A file on a disk, whose reads may wait for it: a private mapping of
+    /// it reads its pages when it is made (a page fault cannot wait), and
+    /// is then anonymous memory holding them; and `read` and `write` move
+    /// its data in pieces of up to 64 KiB, not 256 bytes, since each call
+    /// into its filesystem costs more than a copy.
+    on_disk: bool = false,
     /// Its times and number of names, for `stat`; null for a file whose
     /// times are not kept (those of the image: the boot time is given).
     meta: ?*const fn (node: *const Node) Meta = null,
@@ -254,7 +265,59 @@ pub const Fs = struct {
     /// Whether something of the filesystem is in use (a file of it open),
     /// so that it cannot be unmounted. Null: it never is.
     busy: ?*const fn (ctx: *anyopaque) bool = null,
+    /// Put everything changed in the filesystem on the medium (`syncfs`,
+    /// `sync`, and `fsync` of a directory), with `error.Io` if that failed
+    /// or ever failed since it was mounted. Null: kept in memory only.
+    sync: ?*const fn (ctx: *anyopaque) Error!void = null,
+    /// How large it is and how full, for `statfs`. Null: in memory.
+    statfs: ?*const fn (ctx: *anyopaque, out: *Space) void = null,
 };
+
+/// What `statfs` says of a filesystem on a disk.
+pub const Space = struct {
+    /// Its `f_type` (a magic number of its own).
+    magic: i64,
+    block_size: u32,
+    blocks: u64,
+    free: u64,
+    /// Free for anyone (`f_bavail`).
+    available: u64,
+    files: u64,
+    free_files: u64,
+    read_only: bool,
+};
+
+/// `Fs.sync` of the filesystem `path` is on; nothing for one in memory.
+pub fn syncAt(path: []const u8) Error!void {
+    const at = resolve(path) orelse return error.NotFound;
+    defer at.done();
+    const f = at.fs().sync orelse return;
+    return f(at.fs().ctx);
+}
+
+/// `Fs.sync` of every filesystem mounted (`sync`). False if one failed.
+pub fn syncAll() bool {
+    var ok = true;
+    for (&slots) |*s| {
+        const m = pin(s) orelse continue;
+        defer unpin(s);
+        const f = m.fs.sync orelse continue;
+        f(m.fs.ctx) catch {
+            ok = false;
+        };
+    }
+    return ok;
+}
+
+/// What `statfs` says of the filesystem `path` is on, into `out`; false
+/// for one kept in memory.
+pub fn spaceAt(path: []const u8, out: *Space) bool {
+    const at = resolve(path) orelse return false;
+    defer at.done();
+    const f = at.fs().statfs orelse return false;
+    f(at.fs().ctx, out);
+    return true;
+}
 
 /// The permission bits of what `path` names, where its filesystem keeps
 /// them (null elsewhere).

@@ -42,6 +42,12 @@ pub const Kind = enum(u8) {
     dirent = 2,
     /// A run of a file's data blocks (offset: the file block it starts at).
     extent = 3,
+    /// A file on the orphan list: no name is left, but it was still open
+    /// when its last one went (key: `ORPHAN_LIST_INO`, this kind, the
+    /// orphan's inode number; no value). Freed when it is closed, or by
+    /// the next read-write open after a crash. Under the read-only
+    /// compatible feature `RO_COMPAT_ORPHANS`.
+    orphan = 4,
     _,
 };
 
@@ -98,13 +104,20 @@ pub const Key = struct {
 pub const MAGIC = "MyOS-fs\x00".*;
 pub const VERSION: u32 = 1;
 
-/// Feature flags this code knows, by kind. Version 1 defines none: a bit set
-/// in `incompat` that is not known here makes the volume one this code must
-/// not open; in `ro_compat`, one it may only read; in `compat`, one it may
-/// ignore. The kinds are ext4's (and btrfs's, and APFS's).
+/// Feature flags this code knows, by kind: a bit set in `incompat` that is
+/// not known here makes the volume one this code must not open; in
+/// `ro_compat`, one it may only read; in `compat`, one it may ignore. The
+/// kinds are ext4's (and btrfs's, and APFS's).
 pub const KNOWN_COMPAT: u64 = 0;
-pub const KNOWN_RO_COMPAT: u64 = 0;
+pub const KNOWN_RO_COMPAT: u64 = RO_COMPAT_ORPHANS;
 pub const KNOWN_INCOMPAT: u64 = 0;
+
+/// The volume may have an orphan list (items of kind `orphan`): files whose
+/// last name went while they were open. Code that does not know it may
+/// read the volume (an orphan is an inode nothing names), but must not
+/// write it: it would neither free orphans nor keep the list right. Set on
+/// every volume made, and on an older one when its first orphan is listed.
+pub const RO_COMPAT_ORPHANS: u64 = 1 << 0;
 
 /// Bits of the free-space map in one of its blocks.
 pub const BITS_PER_BITMAP: u64 = BLOCK * 8;
@@ -267,6 +280,14 @@ pub const Superblock = struct {
     /// Decode the superblock read from block `SB_BLOCK[slot]`, checking
     /// its checksum and every field. `device_blocks`: the volume must fit.
     pub fn decode(in: *const [BLOCK]u8, slot: u1, device_blocks: u64) DecodeError!Superblock {
+        var sb: Superblock = undefined;
+        try decodeInto(in, slot, device_blocks, &sb);
+        return sb;
+    }
+
+    /// `decode` into `out` (left as it was on an error): no copy of a
+    /// superblock in the caller's frame, which matters on a kernel stack.
+    pub fn decodeInto(in: *const [BLOCK]u8, slot: u1, device_blocks: u64, out: *Superblock) DecodeError!void {
         if (!std.mem.eql(u8, in[F.magic..][0..8], &MAGIC)) return error.NotMyfs;
         if (get(u32, in, SB_CSUM_AT) != crc(in[0..SB_CSUM_AT])) return error.Corrupt;
         const version = get(u32, in, F.version);
@@ -293,7 +314,11 @@ pub const Superblock = struct {
         const used = get(u64, in, F.used_blocks);
         if (next_ino <= ROOT_INO or next_ino > MAX_INO + 1 or inodes == 0 or inodes >= next_ino) return error.Corrupt;
         if (used < layout.dataStart() + 1 or used > blocks) return error.Corrupt;
-        var sb: Superblock = .{
+        // What is not used must be zero, so that a later version can use it.
+        for (in[F.index_blocks + 4 .. F.next_ino]) |b| if (b != 0) return error.Corrupt;
+        for (in[F.hash_key + 16 .. F.reserved_end]) |b| if (b != 0) return error.Corrupt;
+        for (in[SB_INDEX_AT + 4 * @as(usize, layout.index_blocks) .. SB_CSUM_AT]) |b| if (b != 0) return error.Corrupt;
+        out.* = .{
             .version = version,
             .compat = get(u64, in, F.compat),
             .ro_compat = get(u64, in, F.ro_compat),
@@ -310,12 +335,7 @@ pub const Superblock = struct {
             .hash_key = in[F.hash_key..][0..16].*,
             .index_csums = @splat(0),
         };
-        for (0..layout.index_blocks) |i| sb.index_csums[i] = get(u32, in, SB_INDEX_AT + 4 * i);
-        // What is not used must be zero, so that a later version can use it.
-        for (in[F.index_blocks + 4 .. F.next_ino]) |b| if (b != 0) return error.Corrupt;
-        for (in[F.hash_key + 16 .. F.reserved_end]) |b| if (b != 0) return error.Corrupt;
-        for (in[SB_INDEX_AT + 4 * @as(usize, layout.index_blocks) .. SB_CSUM_AT]) |b| if (b != 0) return error.Corrupt;
-        return sb;
+        for (0..layout.index_blocks) |i| out.index_csums[i] = get(u32, in, SB_INDEX_AT + 4 * i);
     }
 };
 
@@ -412,6 +432,9 @@ pub const NodeHeader = struct {
 pub const ROOT_INO: u64 = 1;
 /// Largest inode number (keys of later kinds could use the rest).
 pub const MAX_INO: u64 = (1 << 63) - 1;
+/// The key's inode number of the orphan list's items: 0, never an inode,
+/// so the list sorts before everything else and is found in one search.
+pub const ORPHAN_LIST_INO: u64 = 0;
 
 /// File types, with Linux's (and every Unix's) `S_IFMT` values, which the
 /// mode holds as it is.
@@ -557,6 +580,14 @@ pub const Inode = struct {
     /// Decode an inode item's value, checking what can be checked of one
     /// inode alone.
     pub fn decode(in: []const u8) Corrupt!Inode {
+        var i: Inode = undefined;
+        try decodeInto(in, &i);
+        return i;
+    }
+
+    /// `decode` into `out` (left as it was if it fails): no inode copied
+    /// through the caller's frame.
+    pub fn decodeInto(in: []const u8, out: *Inode) Corrupt!void {
         if (in.len != SIZE) return error.Corrupt;
         var i: Inode = .{
             .mode = get(u32, in, 0),
@@ -576,7 +607,8 @@ pub const Inode = struct {
         if (get(u32, in, 100) != 0 or i.flags != 0) return error.Corrupt;
         if (i.mode & ~(S_IFMT | PERM_MASK) != 0) return error.Corrupt;
         const t = FileType.ofMode(i.mode) orelse return error.Corrupt;
-        if (i.nlink == 0) return error.Corrupt;
+        // No names: only a file on the orphan list (a directory never is).
+        if (i.nlink == 0 and t == .directory) return error.Corrupt;
         if (i.size > MAX_FILE_SIZE) return error.Corrupt;
         switch (t) {
             .directory => if (i.parent == 0 or i.blocks != 0 or i.rdev != 0 or i.nlink < 2) return error.Corrupt,
@@ -592,7 +624,7 @@ pub const Inode = struct {
             // Never more blocks than the size covers.
             if (i.blocks > blocksFor(i.size)) return error.Corrupt;
         }
-        return i;
+        out.* = i;
     }
 };
 
@@ -620,8 +652,46 @@ pub const POS_SLOTS: u64 = 1 << POS_BITS;
 /// chooses names cannot choose ones that collide (bcachefs's default for
 /// the same reason); the 47 bits kept make collisions rare even so.
 pub fn direntHash(key: *const [16]u8, name: []const u8) u64 {
-    const h = std.crypto.auth.siphash.SipHash64(2, 4).toInt(name, key);
-    return (h >> 17) << POS_BITS;
+    return (sipHash24(key, name) >> 17) << POS_BITS;
+}
+
+/// SipHash-2-4 with a 64-bit result (Aumasson and Bernstein), the same
+/// as `std.crypto.auth.siphash.SipHash64(2, 4)` (a host test compares
+/// them), written out with four words of state: the standard library's
+/// takes kilobytes of a kernel stack in a Debug build, and a lookup of a
+/// name runs deep under a system call.
+pub fn sipHash24(key: *const [16]u8, msg: []const u8) u64 {
+    const k0 = std.mem.readInt(u64, key[0..8], .little);
+    const k1 = std.mem.readInt(u64, key[8..16], .little);
+    var s: [4]u64 = .{ k0 ^ 0x736f6d6570736575, k1 ^ 0x646f72616e646f6d, k0 ^ 0x6c7967656e657261, k1 ^ 0x7465646279746573 };
+    var at: usize = 0;
+    while (at + 8 <= msg.len) : (at += 8) sipCompress(&s, std.mem.readInt(u64, msg[at..][0..8], .little));
+    var last: u64 = @as(u64, @truncate(msg.len)) << 56;
+    for (msg[at..], 0..) |b, i| last |= @as(u64, b) << @intCast(8 * i);
+    sipCompress(&s, last);
+    s[2] ^= 0xff;
+    for (0..4) |_| sipRound(&s);
+    return s[0] ^ s[1] ^ s[2] ^ s[3];
+}
+
+fn sipCompress(s: *[4]u64, m: u64) void {
+    s[3] ^= m;
+    sipRound(s);
+    sipRound(s);
+    s[0] ^= m;
+}
+
+fn sipRound(s: *[4]u64) void {
+    s[0] +%= s[1];
+    s[1] = std.math.rotl(u64, s[1], 13) ^ s[0];
+    s[0] = std.math.rotl(u64, s[0], 32);
+    s[2] +%= s[3];
+    s[3] = std.math.rotl(u64, s[3], 16) ^ s[2];
+    s[0] +%= s[3];
+    s[3] = std.math.rotl(u64, s[3], 21) ^ s[0];
+    s[2] +%= s[1];
+    s[1] = std.math.rotl(u64, s[1], 17) ^ s[2];
+    s[2] = std.math.rotl(u64, s[2], 32);
 }
 
 pub const Dirent = struct {
