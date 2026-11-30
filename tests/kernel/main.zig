@@ -388,6 +388,22 @@ fn networkGrant() TestError!void {
     try expectFootprint(memory); // the grants went with their processes
 }
 
+/// Messages in pieces (`sendmsg`, `recvmsg`), several in one call
+/// (`sendmmsg`, `recvmmsg`) and what there is to read (`FIONREAD`), on
+/// UDP, TCP and Unix-domain sockets; nothing left behind.
+fn socketMessages() TestError!void {
+    root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    defer root.kernel.net.stack.tcp_config = .{};
+    _ = helpers.runProgram("/test/messages"); // warm up: the heap may grow
+    try check(helpers.networkTcpSettled());
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/messages") orelse return error.Failed;
+    if (code != 0) report("/test/messages failed check", code);
+    try check(code == 0);
+    try check(helpers.networkTcpSettled());
+    try expectFootprint(memory);
+}
+
 /// UDP to a closed port: ICMP "port unreachable", limited in rate, and
 /// `ECONNREFUSED` for a connected socket.
 fn networkUdpRefused() TestError!void {
@@ -2701,6 +2717,7 @@ fn runCases() noreturn {
         .{ .name = "UDP longer than a frame: whole over loopback, in fragments to the host and back, put together in any order, dropped on overlap", .func = networkUdpLarge },
         .{ .name = "the network as a grant: only what was allowed, for a process and its children; never widened (ring 3)", .func = networkGrant },
         .{ .name = "Unix-domain sockets: pairs, paths and abstract names, datagrams, credentials, epoll (ring 3)", .func = unixSockets },
+        .{ .name = "messages in pieces and several at once: sendmsg, recvmsg, sendmmsg, recvmmsg, FIONREAD (ring 3)", .func = socketMessages },
         .{ .name = "a web server in Go (net/http) answers the host through a forwarded port", .func = goHttpServer },
         .{ .name = "an ASP.NET Core API on Kestrel answers the host through a forwarded port", .func = aspNetServer },
         .{ .name = "flock waiters are woken by their own file's locks only", .func = flockWakesOwnWaiters },
