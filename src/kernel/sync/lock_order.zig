@@ -49,6 +49,10 @@ pub const Rank = enum(u8) {
     /// The table of block devices (`block/registry.zig`): held only to
     /// add a device or look one up, taking nothing inside.
     block_registry,
+    /// One NVMe queue pair's commands in flight (`drivers/nvme.zig`):
+    /// taken by a thread submitting and by the queue's interrupt, which
+    /// wakes the threads whose commands completed.
+    nvme_queue,
     /// The timer queue and the tick count.
     timer,
     /// The ready queue and every thread's scheduling state.

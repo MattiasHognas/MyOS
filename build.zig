@@ -160,6 +160,7 @@ pub fn build(b: *std.Build) void {
         "hugepages",  "rseq",        "memfd",      "fifo",           "inotify",
         "robust",     "view",        "rights",     "ids",        "sockets",
         "hello",      "netgrant",    "unix",
+        "messages",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);
@@ -384,6 +385,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "net_packet", "src/kernel/net/packet.zig" },
         .{ "netgrant", "src/kernel/netgrant.zig" },
         .{ "block", "src/kernel/block/core.zig" },
+        .{ "nvme_cmd", "src/drivers/nvme_cmd.zig" },
         .{ "mkgpt", "tools/mkgpt/image.zig" },
     }) |m| {
         tests.root_module.addImport(m[0], b.createModule(.{

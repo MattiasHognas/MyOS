@@ -849,6 +849,30 @@ pub fn adoptBootStack(stack: []u8) void {
     const top = @intFromPtr(stack.ptr) + stack.len;
     gdt.setKernelStack(top);
     percpu.setKernelStack(top);
+    giveInterruptStack(percpu.current());
+}
+
+/// Give CPU `c` its interrupt stack (`PerCpu.irq_stack_top`): a kernel
+/// stack like a thread's, with its guard page. Without memory for one the
+/// CPU goes on as before, its interrupts on the stacks they land on.
+fn giveInterruptStack(c: *percpu.PerCpu) void {
+    const s = kstack.alloc() orelse return;
+    c.irq_stack_base = @intFromPtr(s.ptr);
+    c.irq_stack_top = @intFromPtr(s.ptr) + s.len;
+}
+
+/// The most any CPU's interrupt stack has been used, in kernels that
+/// measure stack use; null otherwise.
+pub fn interruptStackPeak() ?usize {
+    var most: ?usize = null;
+    for (0..percpu.count()) |i| {
+        const c = percpu.get(i);
+        if (c.irq_stack_top == 0) continue;
+        const s = @as([*]const u8, @ptrFromInt(c.irq_stack_base))[0 .. c.irq_stack_top - c.irq_stack_base];
+        const used = kstack.used(s) orelse return null;
+        most = @max(most orelse 0, used);
+    }
+    return most;
 }
 
 /// Make the boot thread the boot CPU's running thread. Called once, right
@@ -899,6 +923,7 @@ pub fn adoptCpu(c: *percpu.PerCpu, stack: []u8) !*Thread {
     c.thread = t;
     c.idle_thread = t;
     c.slice_left = SLICE_TICKS;
+    giveInterruptStack(c);
     const top = @intFromPtr(stack.ptr) + stack.len;
     c.kernel_rsp = top;
     c.tables.?.tss.rsp0 = top;
@@ -1048,18 +1073,40 @@ pub fn retire() noreturn {
     while (true) block();
 }
 
-/// Timer tick: count down the current thread's time slice and preempt it with
-/// `yield` once the slice is used up. Called from the timer interrupt handler.
+/// Timer tick: count down the current thread's time slice, and ask for it
+/// to be preempted once the slice is used up. Called from the timer
+/// interrupt handler, which may be on the interrupt stack: the switch
+/// itself is `afterInterrupt`'s.
 pub fn tick() void {
     const c = percpu.current();
     c.ticks += 1;
     if (!c.runs_threads) {
         // Parked while it was running a thread: give the thread back.
-        if (c.thread != c.idle_thread) yield();
+        if (c.thread != c.idle_thread) c.switch_for_tick = true;
         return;
     }
     if (c.slice_left > 0) c.slice_left -= 1;
-    if (c.slice_left == 0) yield();
+    if (c.slice_left == 0) c.switch_for_tick = true;
+}
+
+/// The switch of threads an interrupt's handler asked for (the timer's
+/// for a slice used up, another CPU's for a thread it woke), made when
+/// the handler has returned and the CPU is back on the interrupted
+/// thread's own stack. On the interrupt stack a switch would leave the
+/// thread suspended there, and the next interrupt would run over it.
+/// Called by the interrupt entry with interrupts off.
+pub fn afterInterrupt() void {
+    const c = percpu.current();
+    if (c.on_irq_stack) return; // an interrupt inside a handler: the outer one's exit does it
+    const for_tick = c.switch_for_tick;
+    const for_preempt = c.switch_for_preempt;
+    if (!for_tick and !for_preempt) return;
+    // Cleared before the switch: when this thread runs again it may be on
+    // another CPU, whose requests are not this interrupt's.
+    c.switch_for_tick = false;
+    c.switch_for_preempt = false;
+    if (for_tick) yield();
+    if (for_preempt) preemptRequested();
 }
 
 /// Terminate the current thread. It is marked dead; the next thread to run

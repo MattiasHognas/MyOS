@@ -35,4 +35,5 @@ test {
     std.testing.refAllDecls(@import("netgrant_test.zig"));
     std.testing.refAllDecls(@import("block_test.zig"));
     std.testing.refAllDecls(@import("gpt_test.zig"));
+    std.testing.refAllDecls(@import("nvme_test.zig"));
 }

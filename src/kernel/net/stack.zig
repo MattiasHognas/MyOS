@@ -517,6 +517,14 @@ pub fn udpRecv(u: *Udp, buf: []u8, peek: bool) UdpError!?Datagram {
     return u.pop(buf, peek);
 }
 
+/// The length of the next datagram for `u` (`FIONREAD`); 0 if none.
+pub fn udpPending(u: *Udp) usize {
+    const held = lock.acquire();
+    defer unlock(held);
+    const d = u.pop(&.{}, true) orelse return 0;
+    return d.full_len;
+}
+
 pub fn udpReadable(u: *Udp) bool {
     const held = lock.acquire();
     defer unlock(held);
@@ -1566,6 +1574,13 @@ pub fn tcpStatus(cn: *Conn) TcpStatus {
     };
 }
 
+/// The bytes of `cn` that can be read now (`FIONREAD`).
+pub fn tcpPending(cn: *Conn) usize {
+    const held = lock.acquire();
+    defer unlock(held);
+    return cn.c.readable();
+}
+
 /// The two ends of `cn`: ours and the peer's.
 pub fn tcpEnds(cn: *Conn) struct { local: tcp.Endpoint, remote: tcp.Endpoint } {
     const held = lock.acquire();
@@ -1752,6 +1767,47 @@ pub fn tcpCount() usize {
     defer unlock(held);
     var n: usize = 0;
     for (conns[0..conns_top]) |*cn| n += @intFromBool(cn.used);
+    return n;
+}
+
+/// One connection of the table, as a report shows it.
+pub const ConnReport = struct {
+    state: tcp.State,
+    local: tcp.Endpoint,
+    remote: tcp.Endpoint,
+    /// Nobody holds it any more: it is only waiting for the protocol.
+    orphan: bool,
+    /// Not accepted yet.
+    queued: bool,
+    /// Bytes written and not acknowledged, bytes that came and were not
+    /// read, and how often the oldest segment has been sent again.
+    unacknowledged: usize,
+    unread: usize,
+    retries: u8,
+};
+
+/// The connections there are, up to `into.len` of them; how many were
+/// written. For a report of what is still there when nothing should be
+/// (a test's, a crash's): which one, in which state, waiting for what.
+pub fn tcpReport(into: []ConnReport) usize {
+    const held = lock.acquire();
+    defer unlock(held);
+    var n: usize = 0;
+    for (conns[0..conns_top]) |*cn| {
+        if (!cn.used) continue;
+        if (n == into.len) break;
+        into[n] = .{
+            .state = cn.c.state,
+            .local = cn.c.local,
+            .remote = cn.c.remote,
+            .orphan = cn.orphan,
+            .queued = cn.listener != null,
+            .unacknowledged = cn.c.tx.len,
+            .unread = cn.c.rx.len,
+            .retries = cn.c.retries,
+        };
+        n += 1;
+    }
     return n;
 }
 

@@ -459,8 +459,9 @@ pub fn tarfsRead(image: []const u8, path: []const u8, offset: u64, buf: []u8) ?u
 /// The read fails.
 pub fn nvmeRead(lba: u64, buf: []u8) ?[]u8 {
     if (!kernel_root.nvme_ready) return null;
-    nvme.read(lba, 1, buf) catch return null;
-    return buf[0..nvme.sector_size];
+    const sector = buf[0..nvme.sector_size];
+    nvme.read(lba, 1, sector) catch return null;
+    return sector;
 }
 
 /// A block device (`src/kernel/block/device.zig`).
@@ -1213,8 +1214,13 @@ fn checkKernelState(base: u32) void {
     if (percpu.current().kernel_rsp != top) violated(base + 5);
     if (gdt.kernelStack() != top) violated(base + 6);
     if (cpu.readCr3() & ~@as(u64, 0xFFF) != p.root) violated(base + 7);
+    // Running on the thread's own kernel stack; or, in the handler of an
+    // interrupt that came in ring 0, on this CPU's interrupt stack.
     const rsp = @frameAddress();
-    if (rsp < @intFromPtr(stack.ptr) or rsp >= top) violated(base + 8);
+    const c = percpu.current();
+    if (c.on_irq_stack) {
+        if (rsp < c.irq_stack_base or rsp >= c.irq_stack_top) violated(base + 8);
+    } else if (rsp < @intFromPtr(stack.ptr) or rsp >= top) violated(base + 8);
 }
 
 /// Syscall handler installed by `installProbes`: check the state every
@@ -1306,14 +1312,26 @@ fn tickProbe(f: *idt.Frame) void {
             if (@intFromPtr(f) + @sizeOf(idt.Frame) != @intFromPtr(stack.ptr) + stack.len) violated(41);
         }
         if (f.rflags & RFLAGS_IF == 0) violated(42);
+        if (percpu.current().on_irq_stack) violated(45); // that stack was empty: no other is needed
         checkKernelState(50);
     } else if (t.process != null) {
         probes.syscall_ticks += 1;
-        // From ring 0 there is no stack switch: the frame is on the stack
+        // From ring 0 the CPU switches no stack: the frame is on the stack
         // the syscall was using, and the kernel state is already set up.
+        // The handler itself runs on the CPU's interrupt stack.
         if (t.stack) |stack| {
             const at = @intFromPtr(f);
             if (at < @intFromPtr(stack.ptr) or at >= @intFromPtr(stack.ptr) + stack.len) violated(43);
+        }
+        if (!percpu.current().on_irq_stack) violated(44);
+        // A backtrace taken here goes on from the interrupt stack into
+        // the thread's: the interrupted code's own callers are in it.
+        var here: [32]u64 = undefined;
+        var there: [8]u64 = undefined;
+        const n_here = kernel_root.kernel.debug.backtrace.capture(@frameAddress(), &here);
+        const n_there = kernel_root.kernel.debug.backtrace.capture(f.rbp, &there);
+        if (n_there != 0 and n_here < here.len) {
+            if (std.mem.indexOf(u64, here[0..n_here], there[0..n_there]) == null) violated(46);
         }
         checkKernelState(60);
     }
@@ -2507,6 +2525,31 @@ pub fn networkTcpSettled() bool {
     while (clock.nanos() < until) {
         if (stack.tcpCount() == 0) return true;
         timer.sleepTicks(1);
+    }
+    // Which ones, and what they wait for: one that stays has been seen
+    // (CI, four CPUs, 2026-11-30) and not explained.
+    var left: [8]stack.ConnReport = undefined;
+    for (left[0..stack.tcpReport(&left)]) |c| {
+        const l = c.local;
+        const r = c.remote;
+        kernel_root.print("  a connection is still there: {t}, {d}.{d}.{d}.{d}:{d} to {d}.{d}.{d}.{d}:{d}{s}{s}, {d} bytes not acknowledged, {d} not read, sent again {d} times\n", .{
+            c.state,
+            @as(u8, @truncate(l.addr >> 24)),
+            @as(u8, @truncate(l.addr >> 16)),
+            @as(u8, @truncate(l.addr >> 8)),
+            @as(u8, @truncate(l.addr)),
+            l.port,
+            @as(u8, @truncate(r.addr >> 24)),
+            @as(u8, @truncate(r.addr >> 16)),
+            @as(u8, @truncate(r.addr >> 8)),
+            @as(u8, @truncate(r.addr)),
+            r.port,
+            if (c.orphan) ", nobody holds it" else "",
+            if (c.queued) ", not accepted" else "",
+            c.unacknowledged,
+            c.unread,
+            c.retries,
+        });
     }
     return false;
 }
@@ -5116,6 +5159,121 @@ pub fn clockChecks() u32 {
     // The wall clock is a date after this code was written.
     if (clock.wallNanos() / 1_000_000_000 < 1_767_225_600) return 4;
     return 0;
+}
+
+// ---------------------------------------------------------------- NVMe
+
+/// The NVMe driver, for the cases that look at it directly.
+pub const nvme_driver = nvme;
+
+/// Fill `buf` (whole 512-byte blocks) with what a write to disk block
+/// `first_lba` on pass `seed` puts there: each block names its own block
+/// number and the pass, then bytes made from both, so a block that lands
+/// one off, or one left from another pass, does not match.
+pub fn diskPattern(buf: []u8, first_lba: u64, seed: u64) void {
+    for (0..buf.len / 512) |i| {
+        const b = buf[i * 512 ..][0..512];
+        const lba = first_lba + i;
+        std.mem.writeInt(u64, b[0..8], lba, .little);
+        std.mem.writeInt(u64, b[8..16], seed, .little);
+        for (b[16..], 16..) |*c, j| c.* = @truncate(lba *% 31 +% seed *% 7 +% j);
+    }
+}
+
+/// True if `buf` holds what `diskPattern` writes.
+pub fn isDiskPattern(buf: []const u8, first_lba: u64, seed: u64) bool {
+    var want: [512]u8 = undefined;
+    for (0..buf.len / 512) |i| {
+        diskPattern(&want, first_lba + i, seed);
+        if (!std.mem.eql(u8, buf[i * 512 ..][0..512], &want)) return false;
+    }
+    return true;
+}
+
+const NVME_WORKERS = 8;
+const NVME_ROUNDS = 10;
+/// Disk blocks each worker has to itself.
+const NVME_SPAN = 256;
+var nvme_first: u64 = 0;
+var nvme_next_worker: Atomic(usize) = .init(0);
+var nvme_errors: Atomic(usize) = .init(0);
+var nvme_done: usize = 0;
+
+/// One of `nvmeParallel`'s threads: writes runs of its own blocks of
+/// every length up to its span, from buffers at different offsets in a
+/// page, and reads each back.
+fn nvmeWorker() void {
+    defer signalDone(&nvme_done, &done_queue);
+    const me = nvme_next_worker.fetchAdd(1, .monotonic);
+    const d = blockDevice("nvme0n1") orelse {
+        _ = nvme_errors.fetchAdd(1, .monotonic);
+        return;
+    };
+    const len = NVME_SPAN * 512 + pmm.PAGE_SIZE;
+    const w = heap.allocator.alloc(u8, len) catch return noteNvmeError();
+    defer heap.allocator.free(w);
+    const r = heap.allocator.alloc(u8, len) catch return noteNvmeError();
+    defer heap.allocator.free(r);
+    const base = nvme_first + me * NVME_SPAN;
+    for (0..NVME_ROUNDS) |round| {
+        const n: u32 = @intCast(1 + (me * 37 + round * 101) % NVME_SPAN);
+        const off = ((me + round) % 8) * 512;
+        const seed = (@as(u64, me) << 32) | round;
+        const wb = w[off..][0 .. n * 512];
+        const rb = r[(off + 512 * round) % pmm.PAGE_SIZE ..][0 .. n * 512];
+        diskPattern(wb, base, seed);
+        d.write(base, n, wb) catch return noteNvmeError();
+        noteCpu();
+        @memset(rb, 0xEE);
+        d.read(base, n, rb) catch return noteNvmeError();
+        if (!isDiskPattern(rb, base, seed)) return noteNvmeError();
+        noteCpu();
+    }
+}
+
+fn noteNvmeError() void {
+    _ = nvme_errors.fetchAdd(1, .monotonic);
+}
+
+/// Eight threads write and read back blocks of the NVMe disk from
+/// `first` on, each its own 256, at once: on several CPUs where there
+/// are several, with several commands in flight on the queue. Returns
+/// the number of the first check that failed, or 0.
+pub fn nvmeParallel(first: u64) u32 {
+    const before = footprint();
+    nvme.resetPeakInFlight();
+    const stats_before = nvme.ioStats();
+    nvme_first = first;
+    nvme_next_worker.store(0, .monotonic);
+    nvme_errors.store(0, .monotonic);
+    nvme_done = 0;
+    seen_cpus.store(0, .monotonic);
+    var started: usize = 0;
+    while (started < NVME_WORKERS) : (started += 1) {
+        _ = thread.spawn(nvmeWorker, null) catch break;
+    }
+    if (started != NVME_WORKERS) {
+        nvme_errors.store(1000, .monotonic);
+        waitForDone(&nvme_done, started, &done_queue);
+        return 1;
+    }
+    waitForDone(&nvme_done, NVME_WORKERS, &done_queue);
+    if (nvme_errors.load(.monotonic) != 0) return 2;
+    if (schedulingCpus() > 1 and @popCount(seen_cpus.load(.monotonic)) < 2) return 3;
+    const stats = nvme.ioStats();
+    if (stats.peak_in_flight < 2) return 4; // commands of several threads were in flight together
+    if (stats.by_interrupt == stats_before.by_interrupt) return 5;
+    return if (untilFootprint(before)) 0 else 6;
+}
+
+/// `len` bytes from the kernel heap, or null.
+pub fn allocBytes(len: usize) ?[]u8 {
+    return heap.allocator.alloc(u8, len) catch null;
+}
+
+/// Give back what `allocBytes` gave.
+pub fn freeBytes(buf: []u8) void {
+    heap.allocator.free(buf);
 }
 
 // The SYN cookie test's buffers (not on the kernel stack: it is 16 KiB).
