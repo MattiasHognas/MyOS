@@ -35,7 +35,9 @@ jobs:
     name: Build and test (${{ matrix.optimize }})
     if: github.event_name != 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # (The Debug job took 23 minutes of 30 on 2026-11-30, with the
+    # runners busy: room, so that a slow runner is not a failed check.)
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
