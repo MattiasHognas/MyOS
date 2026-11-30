@@ -580,6 +580,17 @@ fn tickWhenAlone() TestError!void {
     try expectChecks("tick when alone", helpers.tickWhenAlone());
 }
 
+fn wakesWhilePolling() TestError!void {
+    var interrupts: u64 = 0;
+    var halts: u64 = 0;
+    const failed = helpers.wakesWhilePolling(&interrupts, &halts);
+    if (failed != 0) {
+        report("wake interrupts to the polling CPUs", interrupts);
+        report("halts of the polling CPUs", halts);
+    }
+    try expectChecks("wakes while polling", failed);
+}
+
 fn timers() TestError!void {
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
@@ -3618,6 +3629,7 @@ fn runCases() noreturn {
         .{ .name = "kernel timers (order, expiry, cancel, sleep)", .func = timers },
         .{ .name = "an idle CPU takes interrupts with a request to switch threads left standing", .func = idleWithPreemptRequest },
         .{ .name = "a thread alone on a CPU takes no ticks; a second one brings them back", .func = tickWhenAlone },
+        .{ .name = "a CPU that polls and finds work is sent no interrupt for it", .func = wakesWhilePolling },
         .{ .name = "poll waiters are woken only by the objects they watch; retired objects outlive their waiters", .func = readinessPerObject },
         .{ .name = "exclusive hooks: one told in turn, each told if none wakes a thread, a wake passed on as one goes", .func = readinessExclusive },
         .{ .name = "the network stack starts with no address: loopback only; one set by hand and cleared", .func = networkNoAddress },
