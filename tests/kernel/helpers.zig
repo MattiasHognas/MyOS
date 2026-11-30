@@ -1213,8 +1213,13 @@ fn checkKernelState(base: u32) void {
     if (percpu.current().kernel_rsp != top) violated(base + 5);
     if (gdt.kernelStack() != top) violated(base + 6);
     if (cpu.readCr3() & ~@as(u64, 0xFFF) != p.root) violated(base + 7);
+    // Running on the thread's own kernel stack; or, in the handler of an
+    // interrupt that came in ring 0, on this CPU's interrupt stack.
     const rsp = @frameAddress();
-    if (rsp < @intFromPtr(stack.ptr) or rsp >= top) violated(base + 8);
+    const c = percpu.current();
+    if (c.on_irq_stack) {
+        if (rsp < c.irq_stack_base or rsp >= c.irq_stack_top) violated(base + 8);
+    } else if (rsp < @intFromPtr(stack.ptr) or rsp >= top) violated(base + 8);
 }
 
 /// Syscall handler installed by `installProbes`: check the state every
@@ -1306,14 +1311,26 @@ fn tickProbe(f: *idt.Frame) void {
             if (@intFromPtr(f) + @sizeOf(idt.Frame) != @intFromPtr(stack.ptr) + stack.len) violated(41);
         }
         if (f.rflags & RFLAGS_IF == 0) violated(42);
+        if (percpu.current().on_irq_stack) violated(45); // that stack was empty: no other is needed
         checkKernelState(50);
     } else if (t.process != null) {
         probes.syscall_ticks += 1;
-        // From ring 0 there is no stack switch: the frame is on the stack
+        // From ring 0 the CPU switches no stack: the frame is on the stack
         // the syscall was using, and the kernel state is already set up.
+        // The handler itself runs on the CPU's interrupt stack.
         if (t.stack) |stack| {
             const at = @intFromPtr(f);
             if (at < @intFromPtr(stack.ptr) or at >= @intFromPtr(stack.ptr) + stack.len) violated(43);
+        }
+        if (!percpu.current().on_irq_stack) violated(44);
+        // A backtrace taken here goes on from the interrupt stack into
+        // the thread's: the interrupted code's own callers are in it.
+        var here: [32]u64 = undefined;
+        var there: [8]u64 = undefined;
+        const n_here = kernel_root.kernel.debug.backtrace.capture(@frameAddress(), &here);
+        const n_there = kernel_root.kernel.debug.backtrace.capture(f.rbp, &there);
+        if (n_there != 0 and n_here < here.len) {
+            if (std.mem.indexOf(u64, here[0..n_here], there[0..n_there]) == null) violated(46);
         }
         checkKernelState(60);
     }

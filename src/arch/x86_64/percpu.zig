@@ -83,6 +83,23 @@ pub const PerCpu = extern struct {
     /// Another CPU has asked this one to switch threads, for a thread it
     /// woke (`thread.wake`). Guarded by the scheduler lock.
     preempt_requested: bool = false,
+    /// The highest address of this CPU's interrupt stack: where the
+    /// handlers of device and timer interrupts run when the interrupt
+    /// came in ring 0, so that a thread's kernel stack holds only the
+    /// thread's own calls (Linux's `hardirq_stack`). 0 until the CPU has
+    /// one (early in boot): then handlers run on the stack they land on.
+    irq_stack_top: u64 = 0,
+    /// The lowest address of that stack (for measuring its use).
+    irq_stack_base: u64 = 0,
+    /// A handler is running on the interrupt stack now. Read and written
+    /// by this CPU with interrupts off.
+    on_irq_stack: bool = false,
+    /// What an interrupt's handler asked for and is done once the CPU is
+    /// back on the thread's stack (`thread.afterInterrupt`): never on the
+    /// interrupt stack, which a thread switched away from there would
+    /// keep. Set and cleared by this CPU with interrupts off.
+    switch_for_tick: bool = false,
+    switch_for_preempt: bool = false,
     /// Times this CPU halted because no thread was ready.
     halts: u64 = 0,
     /// Timer interrupts this CPU has taken.
@@ -145,7 +162,7 @@ comptime {
 }
 
 /// Lock classes counted per CPU: one for each rank of the lock order.
-pub const LOCK_CLASSES = @as(usize, @intFromEnum(@import("../../kernel/sync/lock_order.zig").Rank.console)) + 1; // the last rank
+pub const LOCK_CLASSES = @as(usize, @backingInt(@import("../../kernel/sync/lock_order.zig").Rank.console)) + 1; // the last rank
 
 /// The boot CPU's state.
 var boot_cpu: PerCpu = .{ .self = undefined, .runs_threads = true };

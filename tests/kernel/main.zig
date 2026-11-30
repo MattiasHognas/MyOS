@@ -2503,6 +2503,16 @@ noinline fn reportStackPeaks() usize {
         serial.puts("[FAIL] kernel stack usage below the warning level\n");
     } else serial.puts("[PASS] kernel stack usage below the warning level\n");
 
+    // The same for the stacks the interrupts' handlers run on.
+    if (root.kernel.thread.interruptStackPeak()) |irq_peak| {
+        var irq_line: [96]u8 = undefined;
+        serial.puts(std.fmt.bufPrint(&irq_line, "MYOS_IRQ_STACK_PEAK bytes={d} of={d} limit={d}\n", .{ irq_peak, helpers.STACK_SIZE, helpers.STACK_WARN_BYTES }) catch unreachable);
+        if (irq_peak > helpers.STACK_WARN_BYTES) {
+            too_deep += 1;
+            serial.puts("[FAIL] interrupt stack usage below the warning level\n");
+        } else serial.puts("[PASS] interrupt stack usage below the warning level\n");
+    }
+
     if (helpers.istPeak()) |ist_peak| {
         var ist_line: [96]u8 = undefined;
         serial.puts(std.fmt.bufPrint(&ist_line, "MYOS_IST_PEAK bytes={d} of={d}\n", .{ ist_peak, helpers.IST_STACK_SIZE }) catch unreachable);

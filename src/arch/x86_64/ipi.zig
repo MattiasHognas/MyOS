@@ -86,7 +86,9 @@ pub fn init() void {
 }
 
 fn onPreempt(_: *idt.Frame) void {
-    @import("../../kernel/thread.zig").preemptRequested();
+    // Done when the interrupt is over, on the thread's own stack
+    // (`thread.afterInterrupt`).
+    percpu.current().switch_for_preempt = true;
 }
 
 /// Ask CPU `c` to switch threads.
