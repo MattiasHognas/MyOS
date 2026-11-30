@@ -420,6 +420,38 @@ fn networkUdpLarge() TestError!void {
     try expectFootprint(memory); // every buffer given back
 }
 
+/// Names looked up by unmodified programs: the C library's resolver reads
+/// `/etc/resolv.conf`, which the kernel makes from the network's
+/// configuration, and asks the name server there over UDP. By musl's
+/// resolver (`sendto`, `recvfrom`, `poll`) and by glibc's (`sendmmsg`,
+/// `recvmsg`, `FIONREAD`). The name server is `/test/dns`, on the
+/// loopback address: nothing outside the machine is asked.
+fn nameLookup() TestError!void {
+    // The file's text: the name server the network was told of, or none.
+    {
+        const procfs = root.kernel.procfs;
+        const named = procfs.resolvConf(0x0A00_0203) catch return error.Failed;
+        defer root.kernel.heap.allocator.free(named);
+        try check(std.mem.endsWith(u8, named, "\nnameserver 10.0.2.3\n"));
+        const none = procfs.resolvConf(0) catch return error.Failed;
+        defer root.kernel.heap.allocator.free(none);
+        try check(std.mem.indexOf(u8, none, "nameserver") == null and none[0] == '#');
+    }
+    if (helpers.haveFixtures(&.{"musl-resolve-static"})) {
+        try expectChecks("name lookup (musl)", helpers.resolveNames("/fixtures/musl-resolve-static"));
+    }
+    if (helpers.haveFixtures(&.{"glibc-resolve-dynamic"})) {
+        if (!helpers.fileExists("/lib64/ld-linux-x86-64.so.2")) {
+            root.print("  skipped for glibc: the image has no C library (scripts/fetch-sysroot.sh)\n", .{});
+            return;
+        }
+        helpers.traceUnknownSyscalls(true);
+        defer helpers.traceUnknownSyscalls(false);
+        try expectChecks("name lookup (glibc)", helpers.resolveNames("/fixtures/glibc-resolve-dynamic"));
+    }
+    try check(helpers.networkTcpSettled());
+}
+
 /// Unix-domain sockets: pairs, a listener at a path and at an abstract
 /// name, datagrams, `epoll`; nothing left behind (their buffers, the
 /// names in `/tmp`).
@@ -2718,6 +2750,7 @@ fn runCases() noreturn {
         .{ .name = "the network as a grant: only what was allowed, for a process and its children; never widened (ring 3)", .func = networkGrant },
         .{ .name = "Unix-domain sockets: pairs, paths and abstract names, datagrams, credentials, epoll (ring 3)", .func = unixSockets },
         .{ .name = "messages in pieces and several at once: sendmsg, recvmsg, sendmmsg, recvmmsg, FIONREAD (ring 3)", .func = socketMessages },
+        .{ .name = "names looked up by musl's and glibc's getaddrinfo, through /etc/resolv.conf and a name server on the loopback address", .func = nameLookup },
         .{ .name = "a web server in Go (net/http) answers the host through a forwarded port", .func = goHttpServer },
         .{ .name = "an ASP.NET Core API on Kestrel answers the host through a forwarded port", .func = aspNetServer },
         .{ .name = "flock waiters are woken by their own file's locks only", .func = flockWakesOwnWaiters },

@@ -1160,6 +1160,13 @@ pub const IPPROTO = struct {
     pub const UDP = 17;
 };
 
+/// Options of the IP level (`IPPROTO.IP`).
+pub const IP = struct {
+    /// Errors that come back for what a socket sent (ICMP) are to be
+    /// reported to it.
+    pub const RECVERR = 11;
+};
+
 /// Option levels and options (`setsockopt`, `getsockopt`).
 pub const SOL = struct {
     pub const SOCKET = 1;

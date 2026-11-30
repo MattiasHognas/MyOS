@@ -152,13 +152,14 @@ pub fn main() noreturn {
     expect(lib.read(etc, &buf) == lib.err(.ISDIR) and lib.syscall(Sys.write, etc, bufp, 1) == lib.err(.BADF), 111);
     expect(lib.syscall(Sys.fcntl, etc, 3, 0) == abi.O.RDONLY | abi.O.DIRECTORY, 112);
     {
-        // `motd`, and the one user there is to programs (`passwd`, `group`,
-        // `nsswitch.conf`), in whatever order the image has them.
+        // `motd`, the one user there is to programs (`passwd`, `group`,
+        // `nsswitch.conf`) and `hosts`, in whatever order the image has
+        // them.
         const etc_list = listing(etc);
         var names: usize = 0;
         var it = std.mem.tokenizeScalar(u8, etc_list, ' ');
         while (it.next()) |_| names += 1;
-        expect(std.mem.startsWith(u8, etc_list, ". .. ") and names == 6 and std.mem.indexOf(u8, etc_list, "motd") != null and
+        expect(std.mem.startsWith(u8, etc_list, ". .. ") and names == 7 and std.mem.indexOf(u8, etc_list, "motd") != null and std.mem.indexOf(u8, etc_list, "hosts") != null and
             std.mem.indexOf(u8, etc_list, "passwd") != null and std.mem.indexOf(u8, etc_list, "nsswitch.conf") != null, 113);
     }
     expect(std.mem.eql(u8, listing(etc), ""), 114); // at the end it stays at the end
@@ -188,7 +189,19 @@ pub fn main() noreturn {
         const got = lib.syscall(Sys.getdents64, etc, bufp, 40); // one record: `nsswitch.conf`'s is 40 bytes
         if (got == 0 or lib.isError(got)) break;
     }
-    expect(rest_left == 3, 121);
+    expect(rest_left == 4, 121);
+    // The resolver's configuration is there to be read though the image
+    // has no such file: the kernel makes it from what the network was told.
+    {
+        const conf = lib.syscall(Sys.open, @intFromPtr("/etc/resolv.conf"), abi.O.RDONLY, 0);
+        var conf_text: [128]u8 = undefined;
+        const n = lib.read(conf, &conf_text);
+        expect(!lib.isError(conf) and !lib.isError(n) and n != 0 and conf_text[0] == '#', 125);
+        expect(lib.syscall(Sys.open, @intFromPtr("/etc/resolv.conf"), abi.O.WRONLY, 0) == lib.err(.ROFS), 126);
+        var conf_st: abi.Stat = undefined;
+        expect(lib.syscall(Sys.stat, @intFromPtr("/etc/resolv.conf"), @intFromPtr(&conf_st), 0) == 0 and conf_st.mode & S.IFMT == S.IFREG, 127);
+        expect(lib.close(conf) == 0, 128);
+    }
     expect(lib.syscall(Sys.getdents64, etc, 8, 4096) == lib.err(.INVAL) or lib.syscall(Sys.getdents64, etc, 8, 4096) == 0, 122);
     expect(lib.syscall(Sys.getdents64, 99, bufp, 64) == lib.err(.BADF), 123);
     const motd_for_dents = lib.open("/etc/motd");

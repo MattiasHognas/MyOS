@@ -77,6 +77,7 @@ pub const kernel = struct {
     pub const elf = @import("kernel/elf.zig");
     pub const elf_image = @import("kernel/elf_image.zig");
     pub const heap = @import("kernel/heap.zig");
+    pub const procfs = @import("kernel/procfs.zig");
     pub const kstack = @import("kernel/kstack.zig");
     pub const pmm = @import("kernel/pmm.zig");
     pub const process = @import("kernel/process.zig");
