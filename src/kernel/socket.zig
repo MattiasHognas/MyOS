@@ -33,6 +33,7 @@ const heap = @import("heap.zig");
 const readiness = @import("readiness.zig");
 const stack = @import("net/stack.zig");
 const kunix = @import("unix.zig");
+const knetlink = @import("netlink.zig");
 const packet = @import("net/packet.zig");
 
 const E = abi.E;
@@ -78,6 +79,8 @@ pub const Socket = struct {
     echo: bool = false,
     /// For a socket of the Unix domain: the socket itself (`unix.zig`).
     unix: ?*kunix.Unix = null,
+    /// For a netlink socket: the socket itself (`netlink.zig`).
+    netlink: ?*knetlink.Netlink = null,
     /// Why the last `connect` failed, for `SO_ERROR` to report once.
     pending_error: std.atomic.Value(u16) = .init(0),
     /// The last `connect` failed: shut down both ways, as Linux leaves it.
@@ -170,13 +173,25 @@ pub fn wrapUnix(u: *kunix.Unix) error{OutOfMemory}!*Socket {
     return s;
 }
 
+/// A netlink socket around `n` (which it owns from here on).
+pub fn wrapNetlink(n: *knetlink.Netlink) error{OutOfMemory}!*Socket {
+    const s = create() catch {
+        knetlink.destroy(n);
+        return error.OutOfMemory;
+    };
+    s.netlink = n;
+    return s;
+}
+
 /// What `poll` and `epoll` wait on for `s`, and its edges so far.
 pub fn sourceOf(s: *Socket) *readiness.Source {
+    if (s.netlink) |n| return &n.source;
     return if (s.unix) |u| &u.source else &s.source;
 }
 
 pub fn versionOf(s: *Socket) struct { in: u64, out: u64 } {
     if (s.unix) |u| return .{ .in = u.in_version.load(.monotonic), .out = u.out_version.load(.monotonic) };
+    if (s.netlink) |n| return .{ .in = n.in_version.load(.monotonic), .out = n.out_version.load(.monotonic) };
     return .{ .in = s.in_version.load(.monotonic), .out = s.out_version.load(.monotonic) };
 }
 
@@ -219,6 +234,8 @@ pub fn destroy(s: *Socket) void {
     if (s.udp) |u| stack.udpClose(u);
     s.udp = null;
     if (s.unix) |u| kunix.destroy(u);
+    if (s.netlink) |n| knetlink.destroy(n);
+    s.netlink = null;
     s.unix = null;
     s.conn = null;
     s.listener = null;
@@ -233,7 +250,7 @@ pub fn destroy(s: *Socket) void {
 /// wait: Linux's `inet_release` does not look at `O_NONBLOCK`.
 pub fn lingerBeforeClose(s: *Socket) void {
     if (!s.linger_on or s.linger_s == 0) return;
-    if (s.unix != null or s.udp != null) return;
+    if (s.unix != null or s.udp != null or s.netlink != null) return;
     settle(s);
     if (s.state.load(.acquire) != .connected) return;
     const cn = s.conn orelse return;
@@ -675,6 +692,7 @@ pub fn peerName(s: *Socket) ?Name {
 /// failure (a reset, a timeout; Unix: the peer closed with bytes unread):
 /// told once.
 pub fn takeError(s: *Socket) u16 {
+    if (s.netlink != null) return 0;
     if (s.unix) |u| return if (kunix.takeError(u)) @intFromEnum(E.CONNRESET) else 0;
     if (s.udp) |u| return if (stack.udpPendingError(u, true)) @intFromEnum(E.CONNREFUSED) else 0;
     settle(s);
@@ -754,6 +772,7 @@ pub const Ready = struct {
 /// The bytes that can be read from `s` now without waiting (`FIONREAD`):
 /// of a stream what has come, of a datagram socket the next datagram's.
 pub fn pending(s: *Socket) usize {
+    if (s.netlink) |n| return knetlink.pending(n);
     if (s.unix) |u| return kunix.readableBytes(u);
     if (s.udp) |u| return stack.udpPending(u);
     settle(s);
@@ -768,6 +787,10 @@ pub fn pending(s: *Socket) usize {
 /// so is a TCP socket that is not connected; `POLLERR` while there is an
 /// error no call has told yet.
 pub fn ready(s: *Socket) Ready {
+    if (s.netlink) |n| {
+        const r = knetlink.ready(n);
+        return .{ .in = r.in, .out = true, .err = r.err };
+    }
     if (s.unix) |u| {
         const r = kunix.ready(u);
         return .{ .in = r.in, .out = r.out, .rdhup = r.rdhup, .hup = r.hup, .err = r.err };

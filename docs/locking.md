@@ -28,6 +28,12 @@ protocols have also been model-checked (see
   for every call into its filesystem, since reading the disk sleeps; they
   are taken after the table of mounted volumes' mutex and, for myfs, the
   list of its volumes' (`fs/myfsfs.zig`), never the other way round.
+  So a page fault in a mapping of a file on a disk lets the address-space
+  lock go to read the page, and looks again under it after
+  (`user_memory.handleFault`, "A page of a file on a disk"); and a
+  mapping's hold on such a file is given up by a thread of its own
+  (`blockfs.releaseLater`), since a region goes under the address-space
+  lock or with interrupts off.
 - **Interrupt handlers do not block.** They may take spinlocks and wake
   threads.
 - **Each piece of shared state has one lock**, named below. State that
@@ -57,11 +63,11 @@ belongs to this CPU.
 | A process's address-space lock | `address_space` | Its regions, its `brk` heap, its user page tables, and the taking of its slots for ranges being unmapped (`retiring`; a slot is let go without it, after the flush, see [below](#address-spaces-and-the-tlb)). Taken once per page fault | `user_memory.zig` |
 | A process's descriptor-table lock | `descriptor_table` | Its open files and their reference counts | `syscall.zig` |
 | Page-cache index lock (one, global) | `cached_pages` | The cached pages of every object: the index, each page's state and pins, the clean and dirty lists, the counts, the objects' sticky errors, and the threads waiting for a busy page or for write-back work; released while a page is read or written back and while a thread sleeps | `pagecache.zig`, `pagecache_core.zig` |
-| A network card's receive-queue lock | `net_rx` | The card's receive ring; held while it gives the stack a frame | `drivers/virtio_net.zig` |
+| A network card's receive-queue lock | `net_rx` | The card's receive ring; held while it gives the stack a frame, for at most one round of NAPI's budget (64 frames), then let go before the card's thread lets others of its CPU run. A change of the link is told to the stack with no lock held | `drivers/virtio_net.zig` |
 | A TCP connection's lock (one per connection) | `net_conn` | Its protocol state and buffers, where its segments go, its socket's callback and the threads waiting for it; taken by the calls on it, by a segment for it and by TCP's thread, with a reference to the connection held; never two at once | `net/stack.zig` |
 | Network stack lock (one, global) | `net_stack` | The address, ARP, ICMP, DHCP, reassembly, UDP's ports and sockets with their waiters, the frame buffer `out`; the connection table (slots, the hash of the ends, the TIME-WAIT list, references), the listeners with their accept queues and waiters, the one TCP timer; held to find, add or remove a connection, and inside a connection's lock for its next hop, its listener and its end | `net/stack.zig` |
 | A CPU's loopback queue lock | `net_loop` | The datagrams that CPU sent to the machine itself, and who is taking them in; held only to put one in or take one out | `net/stack.zig` |
-| A condition's lock | `condition` | A condition some thread waits for, together with the wait queue for it: the keyboard's modifier state, a mutex's owner and its waiters, every futex and its waiters (one lock for all of them), a pipe's buffer with its readers and writers (one lock per pipe), the terminal's input with its readers, the myfs committer's wake-up and the myfs reader's queue of blocks to read | `ps2_keyboard.zig`, `sync/mutex.zig`, `futex.zig`, `pipe.zig`, `tty.zig`, `fs/myfsfs.zig` |
+| A condition's lock | `condition` | A condition some thread waits for, together with the wait queue for it: the keyboard's modifier state, a mutex's owner and its waiters, every futex and its waiters (one lock for all of them), a pipe's buffer with its readers and writers (one lock per pipe), the terminal's input with its readers, the myfs committer's wake-up and the myfs reader's queue of blocks to read, every netlink socket's queue of answers and the list of their ports (one lock for all; never held while the network stack is asked) | `ps2_keyboard.zig`, `sync/mutex.zig`, `futex.zig`, `pipe.zig`, `tty.zig`, `fs/myfsfs.zig`, `netlink.zig` |
 | An object's pollers' lock | `readiness` | The hooks of the threads asleep in `poll` and `epoll_wait` on one object (a pipe, the terminal, an eventfd, an inotify instance, a process's signals, an epoll instance), woken when it reports a change; taken by the object holding its own condition lock. An epoll instance watched by `poll` or another instance is told of a change below it after the lock of the object that changed is let go (`readiness.Later`), so two of these locks are never held together | `readiness.zig` |
 | Block-device table lock | `block_registry` | Which block devices there are, by name; held to add or find one, never across I/O | `block/registry.zig` |
 | An NVMe queue pair's lock (the admin queue's, and each CPU's I/O queue's) | `nvme_queue` | Its submission and completion queues, the command IDs in flight and the threads waiting for each; taken by a thread submitting a command, by the interrupt handler of the CPU the queue's interrupts go to, which wakes the threads whose commands completed, and by a controller reset, which ends the commands still in flight and empties the queue; never two at once; released while a thread sleeps, and while it sends an Abort for its command or resets the controller. The admin queue's is also the condition lock of the threads waiting for a reset to end | `drivers/nvme.zig` |
@@ -98,7 +104,7 @@ Outermost first. Holding a lock, code may take any lock below it and none
 above it.
 
 1. Process-tree lock
-2. A process's address-space lock, then its descriptor-table lock, then a memory object's lock (`memfd.zig`; a page fault of a shared mapping takes it), then the page cache's lock (`pagecache.zig`; never held across I/O, it may allocate pages and heap blocks)
+2. A process's address-space lock, then its descriptor-table lock, then a memory object's lock (`memfd.zig`; a page fault of a shared mapping takes it), then the page cache's lock (`pagecache.zig`; never held across I/O, it may allocate pages and heap blocks; a page fault of a shared mapping of a file on a disk takes it to find the page, `filemap.zig`)
 3. The FIFO table's lock (`fifo.zig`), before a pipe's
 4. The epoll registry's lock (`epoll.zig`: which watches are on which open file), before an epoll instance's own
 5. A network card's receive-queue lock (held while it gives the stack a frame), then a TCP connection's lock (never two of them), then the network stack's lock, then a CPU's loopback queue's lock (`net_loop`); a connection's or the stack's is held while it sends through the card's transmit queue, a condition lock
@@ -249,6 +255,15 @@ program may stay in for as long as it likes (`WaitQueue.waitKillable`, a
 futex wait, a sleep). Waits inside the kernel that are over in a moment (a
 mutex) are not ended early: their callers could not cope, and need not.
 
+**A page fault may sleep only where the code it interrupted could.** A
+page of a mapping of a file on a disk is read with interrupts on and no
+lock held, also for a fault inside a user copy; the handler knows it may
+by the interrupt flag the faulting code had (a spinlock turns it off).
+A copy made with a spinlock held that would need such a page fails as a
+bad address (`EFAULT`). No system call copies to or from its program
+while it holds a filesystem's mutex: data goes through a buffer of the
+kernel's first (`syscall.zig`, `Bounce`).
+
 **A futex is read under its lock with page faults off.** The comparison
 "is the word still what the caller saw" and going to sleep must be one
 step against a waker, so the word is read with the futex lock held; a
@@ -332,6 +347,23 @@ it may be anywhere.
   finds no region, as it would a moment later. This is what Linux's
   `munmap` does under its lock taken for reading. With every slot taken,
   an `munmap` flushes under the lock, as before.
+- **A file's page is writable only while it is dirty.** A shared mapping
+  of a file on a disk maps the page cache's pages (`filemap.zig`): read
+  only at first (`vmm.FILE_MAP`); a write faults, which marks the page
+  dirty in the cache (under the cache's lock, inside the address-space
+  lock) and then makes the entry writable. Before the cache writes a page
+  back to its file, every process that has mapped the file (its mappers,
+  kept under one mutex, `filemap`'s `mappers_lock`, which is taken with no
+  spinlock held and before any address-space lock) has the page's
+  entries made read-only and flushed from every CPU, under its
+  address-space lock, after waiting for its unmaps still flushing (one may
+  have taken a writable entry of the page out and not yet flushed it).
+  Only then is the page copied. A write after that faults and makes the
+  page dirty again, during the write-back too. `mprotect` never makes such
+  an entry writable, and `fork` does not copy one (the child, a mapper
+  before it runs, faults it in). A file cut short has its mappers' entries
+  past the new end taken out, after its size is set, so no fault maps one
+  again (the size is looked at under the cache's lock).
 - **Tearing down an address space.** It must be loaded on no CPU:
   `vmm.unloadRoot` has every CPU that still has it switch to the kernel's
   own page tables, before anything is freed. Nothing can load it again,

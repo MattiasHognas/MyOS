@@ -77,6 +77,21 @@ fn writePhase() noreturn {
     _ = lib.close(fd);
     mark("gone");
     expect(lib.syscall(Sys.unlink, @intFromPtr(at(plan.gone.path)), 0, 0) == 0, 43);
+    // Made its size, written through a shared mapping, `msync`ed.
+    {
+        const f = plan.mapped;
+        fd = lib.syscall(Sys.open, @intFromPtr(at(f.path)), O.RDWR | O.CREAT | O.TRUNC, 0o644);
+        expect(!lib.isError(fd) and lib.syscall(Sys.ftruncate, fd, f.len, 0) == 0, 44);
+        const len = std.mem.alignForward(usize, f.len, 4096);
+        const m = lib.syscall6(Sys.mmap, 0, len, abi.PROT.READ | abi.PROT.WRITE, abi.MAP.SHARED, fd, 0);
+        expect(!lib.isError(m), 45);
+        plan.fill(f, &data);
+        @memcpy(@as([*]u8, @ptrFromInt(m))[0..f.len], data[0..f.len]);
+        expect(lib.syscall(Sys.msync, m, len, abi.MSYNC.SYNC) == 0, 46);
+        mark("mapped");
+        expect(lib.syscall(Sys.munmap, m, len, 0) == 0, 47);
+        _ = lib.close(fd);
+    }
     // `state`, replaced by a temporary file renamed over it: the first
     // versions synced after the rename (by `fsync` of the directory), the
     // last not.

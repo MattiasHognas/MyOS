@@ -1,0 +1,49 @@
+// Delayed acknowledgments (RFC 1122, 4.2.3.2; RFC 5681, 4.2) and Nagle's
+// algorithm (RFC 896) with Minshall's change, as Linux has them. With
+// quick acknowledgments off (TCP_QUICKACK 0, as an interactive
+// connection is) an answer within 40 ms carries the acknowledgment; one
+// segment with nothing to ride on is acknowledged after 40 ms (Linux's
+// least), and that ends the interactive mode (as Linux's delayed-ACK
+// timer does), so the next segments are acknowledged at once again. With
+// it off once more, the second full segment is acknowledged at once. A
+// small segment waits while another small one is unacknowledged;
+// TCP_NODELAY sends each at once.
+0     socket(..., SOCK_STREAM, IPPROTO_TCP) = 3
++0    setsockopt(3, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
++0    bind(3, ..., ...) = 0
++0    listen(3, 1) = 0
++0    < S 0:0(0) win 32792 <mss 1000,sackOK,nop,nop,nop,wscale 7>
++0    > S. 0:0(0) ack 1 <mss 1460,sackOK,nop,wscale 1>
++.1   < . 1:1(0) ack 1 win 257
++0    accept(3, ..., ...) = 4
++0    setsockopt(4, SOL_TCP, TCP_QUICKACK, [0], 4) = 0
+
++0    < P. 1:101(100) ack 1 win 257
++.01  write(4, ..., 50) = 50
++0    > P. 1:51(50) ack 101
++.01  < P. 101:201(100) ack 51 win 257
++.04  > . 51:51(0) ack 201
++.01  < P. 201:301(100) ack 51 win 257
++0    > . 51:51(0) ack 301
+
++0    setsockopt(4, SOL_TCP, TCP_QUICKACK, [0], 4) = 0
++0    < . 301:1301(1000) ack 51 win 257
++0    < . 1301:2301(1000) ack 51 win 257
++0    > . 51:51(0) ack 2301
+
+// Small writes: the first goes, the next wait for its acknowledgment
+// and then go together.
++0    write(4, ..., 10) = 10
++0    > P. 51:61(10) ack 2301
++0    write(4, ..., 10) = 10
++0    write(4, ..., 10) = 10
++.05  < . 2301:2301(0) ack 61 win 257
++0    > P. 61:81(20) ack 2301
+
+// TCP_NODELAY: each goes as it is written.
++0    setsockopt(4, SOL_TCP, TCP_NODELAY, [1], 4) = 0
++0    write(4, ..., 10) = 10
++0    > P. 81:91(10) ack 2301
++0    write(4, ..., 10) = 10
++0    > P. 91:101(10) ack 2301
++0    getsockopt(4, SOL_TCP, TCP_NODELAY, [1], [4]) = 0

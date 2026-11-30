@@ -6,15 +6,9 @@
 //! `blockfs.zig`'s, shared with `fatfs.zig`.
 //!
 //! Each volume has a mutex around its reader (its block buffer is the
-//! volume's, and reading the disk sleeps). Its files are on a disk
-//! (`vfs.Ops.on_disk`), so `read` calls in with up to 64 KiB at a time,
-//! not 256 bytes. In 256-byte pieces a 4 KiB `read` was 16 calls, each
-//! taking the mutex; with two threads reading, the mutex went to each in
-//! turn (`Mutex.unlock` hands it to the longest waiter), each piece found
-//! the other thread's block in the buffer, and every piece read the disk
-//! again: 2.8 ms a 4 KiB read with two threads, against 90 µs with one.
-//! A file looked up is a small block of the heap (`File`) holding its
-//! inode, which the node points at, counted. A file's inode number is its nid plus one (nid 0 is a
+//! volume's, and reading the disk sleeps). A file looked up is a small
+//! block of the heap (`File`) holding its inode, which the node points
+//! at, counted. A file's inode number is its nid plus one (nid 0 is a
 //! real inode; the VFS takes 0 to mean "none"), the same each time.
 //!
 //! What the image keeps, `stat` shows: modes (set-user-ID and the others
@@ -26,10 +20,11 @@
 //!
 //! Every change is `EROFS` (the `Fs` has no functions that change it). A
 //! file can be read and run (`execve` reads the whole program into
-//! memory), and mapped as FAT32's are: the pages a mapping covers are
-//! read when it is made (a page fault cannot read a disk), and it is
-//! then memory of its own (`user_memory.mmap`); a shared mapping can only
-//! be read, and is the same as a private one.
+//! memory), and mapped privately: a page fault reads the page it needs
+//! with the address-space lock let go (`vfs.Ops.on_disk`,
+//! `user_memory.handleFault`), the region holding the file
+//! (`Files.holdMap`). A shared mapping that may only read is a private
+//! one (the volume never changes); one that may write is refused.
 
 const std = @import("std");
 const erofs = @import("erofs.zig");
@@ -50,6 +45,7 @@ const Volume = struct {
 const File = struct {
     mounted: *blockfs.Mounted,
     refs: std.atomic.Value(u32),
+    later: blockfs.Later,
     inode: erofs.Inode,
 };
 
@@ -115,6 +111,7 @@ const ops: vfs.Ops = .{
     .meta = meta,
     .retain = Files.retain,
     .release = Files.release,
+    .hold_map = Files.holdMap,
     .on_disk = true,
 };
 

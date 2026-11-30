@@ -56,9 +56,13 @@
 //! kernel knows a FIFO's pipe (or a socket) by is kept in memory beside
 //! them (`fifos`), and one is given again after a mount.
 //!
-//! A private mapping of a file reads its pages when it is made
-//! (`vfs.Ops.on_disk`, `user_memory.mmap`). Not yet: `MAP_SHARED` of a
-//! file that may write (its pages are the cache's, not the mapping's);
+//! **Mappings.** A private mapping of a file is filled page by page as it
+//! is touched (`user_memory.handleFault`), its region holding the file
+//! (`holdMap`, given up through `blockfs`'s releaser). A shared mapping
+//! maps the page cache's pages of the file's own object (`filemap.zig`;
+//! "Files mapped shared" below), which `read`, `write` and `ftruncate` of
+//! the file go through while it exists, and whose dirty pages `fsync`,
+//! `sync` and `syncfs` write into the volume before they commit. Not yet:
 //! `fallocate` that reserves blocks; access times (reads do not change
 //! them, as with `noatime`).
 
@@ -69,6 +73,7 @@ const blk = @import("../block/device.zig");
 const blockfs = @import("blockfs.zig");
 const heap = @import("../heap.zig");
 const pagecache = @import("../pagecache.zig");
+const filemap = @import("../filemap.zig");
 const clock = @import("../clock.zig");
 const thread = @import("../thread.zig");
 const timer = @import("../timer.zig");
@@ -98,6 +103,9 @@ const Volume = struct {
     read_only: bool,
     /// The files nodes hold, listed (`File.prev`, `File.next`).
     files: ?*File = null,
+    /// The page-cache objects of files mapped shared (`filemap.zig`), by
+    /// inode (`FileObject.key`, `.next`); one at most per inode.
+    objects: ?*filemap.FileObject = null,
     /// The numbers the kernel knows FIFOs and sockets' names by, by inode.
     /// (A list, searched: few, and a hash map's hash takes kilobytes of a
     /// Debug kernel's stack.)
@@ -127,6 +135,8 @@ const File = struct {
     refs: std.atomic.Value(u32),
     /// Its last name went while it was open: on the orphan list.
     orphan: bool = false,
+    /// Mappings' holds given up, waiting for the releaser (`holdMap`).
+    later: blockfs.Later = .{},
     prev: ?*File = null,
     next: ?*File = null,
 };
@@ -246,6 +256,8 @@ fn destroy(m: *blockfs.Mounted) void {
         }
     }
     v.common.lock.lock();
+    // (No object is left: each holds a file, and the volume was not busy.)
+    std.debug.assert(v.objects == null);
     if (!v.read_only) commitLocked(v) catch log.warn("{s}: the last commit failed: what was not committed before is lost", .{v.common.dev.name});
     v.vol.close();
     v.common.lock.unlock();
@@ -719,12 +731,14 @@ fn setOwner(ctx: *anyopaque, path: []const u8, uid: ?u32, gid: ?u32) vfs.Error!v
     return changeAt(v, path, .{ .uid = uid, .gid = gid });
 }
 
-/// `vfs.Fs.sync`: a commit.
+/// `vfs.Fs.sync`: a commit, with what shared mappings wrote in it.
 fn syncFs(ctx: *anyopaque) vfs.Error!void {
     const v = volumeOf(ctx);
+    const written = writeBackObjects(v);
     v.common.lock.lock();
     defer v.common.lock.unlock();
-    return commitLocked(v);
+    try commitLocked(v);
+    if (!written) return error.Io;
 }
 
 fn statfs(ctx: *anyopaque, out: *vfs.Space) void {
@@ -760,6 +774,8 @@ const ops: vfs.Ops = .{
     .set_owner = setNodeOwner,
     .retain = retain,
     .release = release,
+    .hold_map = holdMap,
+    .map_object = mapObject,
     .sync = syncNode,
     .on_disk = true,
 };
@@ -773,14 +789,150 @@ const ro_ops: vfs.Ops = .{
     .meta = meta,
     .retain = retain,
     .release = release,
+    .hold_map = holdMap,
+    .map_object = mapObject,
     .sync = syncNode,
     .on_disk = true,
 };
+
+// ---------------------------------------------------------------------
+// Files mapped shared: their pages in the page cache (`filemap.zig`)
+//
+// A file mapped shared has an object of its own in the cache, listed in
+// its volume (`Volume.objects`) from the first such `mmap` until the last
+// hold on it goes. While it is listed, the file's data is read through it
+// (`readChecked`), written into it as well as to the volume (`write`), and
+// cut short through it (`truncate`), so `read`, `write` and the mappings
+// see one copy. The object reads and writes the file as any call does,
+// with the volume locked (`object_fs`); what it writes back goes into the
+// next commit like any write, and `fsync`, `sync` and `syncfs` write its
+// dirty pages back first, so a commit they make has them.
+
+/// The object of inode `ino` of `v` (locked), held once, or null.
+fn objectOf(v: *Volume, ino: u64) ?*filemap.FileObject {
+    var it = v.objects;
+    while (it) |fo| : (it = fo.next) {
+        if (fo.key != ino) continue;
+        filemap.get(fo);
+        return fo;
+    }
+    return null;
+}
+
+/// `vfs.Ops.map_object`: the file's object, made on the first shared
+/// mapping, held once for the caller.
+fn mapObject(node: *const vfs.Node) vfs.Error!vfs.Node {
+    const f = fileOf(node);
+    const v = f.vol;
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    if (objectOf(v, f.ino)) |fo| return filemap.node(fo);
+    if (v.vol.isFailed()) return error.Io;
+    var i: myfs.Inode = undefined;
+    v.vol.statInto(f.ino, &i) catch |e| return toVfs(v, e);
+    const fo = filemap.create(&object_fs, node, f.ino, i.size) orelse return error.NoSpace;
+    fo.next = v.objects;
+    v.objects = fo;
+    return filemap.node(fo);
+}
+
+const object_fs: filemap.Fs = .{ .read = objectRead, .write = objectWrite, .forget = objectForget };
+
+/// `filemap.Fs.read`: a page of the file, zeroes past its end.
+fn objectRead(fo: *filemap.FileObject, offset: u64, buf: []u8) filemap.IoError!void {
+    const f = fileOf(&fo.file);
+    const v = f.vol;
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    const n = v.vol.read(f.ino, offset, buf) catch |e| {
+        _ = toVfs(v, e) catch {};
+        return error.Io;
+    };
+    @memset(buf[n..], 0);
+}
+
+/// `filemap.Fs.write`: a page written back, as far as the file goes now
+/// (it may have been cut short since the page was written).
+fn objectWrite(fo: *filemap.FileObject, offset: u64, data: []const u8) filemap.IoError!void {
+    const f = fileOf(&fo.file);
+    const v = f.vol;
+    if (v.read_only) return error.ReadOnly;
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    var i: myfs.Inode = undefined;
+    v.vol.statInto(f.ino, &i) catch return error.Io;
+    if (offset >= i.size) return;
+    const n: usize = @intCast(@min(data.len, i.size - offset));
+    setNow(v);
+    const done = v.vol.write(f.ino, offset, data[0..n]) catch |e| {
+        _ = toVfs(v, e) catch {};
+        return error.Io;
+    };
+    noteChange(v);
+    if (done != n) return error.Io;
+}
+
+/// `filemap.Fs.forget`: the object's last hold went; out of the list
+/// unless it was found again. Pages it could not write back are lost: the
+/// volume refuses everything from now on, as for any failed write.
+fn objectForget(fo: *filemap.FileObject, failed: bool, seen: u64) bool {
+    const v = fileOf(&fo.file).vol;
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    if (!filemap.isIdle(fo, seen)) return false;
+    var at = &v.objects;
+    while (at.*) |one| : (at = &one.next) {
+        if (one == fo) {
+            at.* = one.next;
+            break;
+        }
+    }
+    if (failed) _ = failedImpl(v, error.Io) catch {};
+    return true;
+}
+
+/// Write back the dirty pages of every object of `v` (not locked) into
+/// the volume: before a commit that is to have them.
+fn writeBackObjects(v: *Volume) bool {
+    var ok = true;
+    var skip: usize = 0;
+    while (true) {
+        var found: [8]*filemap.FileObject = undefined;
+        var n: usize = 0;
+        {
+            v.common.lock.lock();
+            defer v.common.lock.unlock();
+            var it = v.objects;
+            var seen: usize = 0;
+            while (it) |fo| : (it = fo.next) {
+                seen += 1;
+                if (seen <= skip) continue;
+                if (n == found.len) break;
+                filemap.get(fo);
+                found[n] = fo;
+                n += 1;
+            }
+        }
+        if (n == 0) return ok;
+        for (found[0..n]) |fo| {
+            filemap.writeBack(fo) catch {
+                ok = false;
+            };
+            filemap.put(fo);
+        }
+        skip += n;
+    }
+}
 
 fn readChecked(node: *const vfs.Node, offset: u64, buf: []u8) vfs.Error!usize {
     const f = fileOf(node);
     const v = f.vol;
     v.common.lock.lock();
+    if (objectOf(v, f.ino)) |fo| {
+        v.common.lock.unlock();
+        defer filemap.put(fo);
+        return pagecache.read(&fo.obj, offset, buf) catch error.Io;
+    }
     defer v.common.lock.unlock();
     return v.vol.read(f.ino, offset, buf) catch |e| toVfs(v, e);
 }
@@ -794,6 +946,11 @@ fn write(node: *const vfs.Node, offset: u64, data: []const u8) vfs.Error!usize {
     const v = f.vol;
     if (v.read_only) return error.ReadOnly;
     v.common.lock.lock();
+    if (objectOf(v, f.ino)) |fo| {
+        v.common.lock.unlock();
+        defer filemap.put(fo);
+        return writeMapped(v, f, fo, offset, data);
+    }
     defer v.common.lock.unlock();
     setNow(v);
     const n = v.vol.write(f.ino, offset, data) catch |e| return toVfs(v, e);
@@ -801,15 +958,74 @@ fn write(node: *const vfs.Node, offset: u64, data: []const u8) vfs.Error!usize {
     return n;
 }
 
+/// `write` of a file that has an object: each piece copied into the
+/// object's pages (pinned, so that none is read again from the volume in
+/// between), then written to the volume, then let go of: the two agree
+/// once it returns, and a mapping sees it at once.
+fn writeMapped(v: *Volume, f: *File, fo: *filemap.FileObject, offset: u64, data: []const u8) vfs.Error!usize {
+    const PAGE = pagecache.PAGE_SIZE;
+    var done: usize = 0;
+    while (done < data.len) {
+        const pos = offset + done;
+        const piece = @min(data.len - done, (pagecache.MAX_PINNED - 1) * PAGE);
+        // What was past the old end within its last page reads as zeroes
+        // once the file grows over it.
+        const old = fo.size.load(.acquire);
+        if (pos + piece > old) pagecache.zeroTail(&fo.obj, old);
+        var pinned: pagecache.Pinned = .{};
+        defer pagecache.unpinAll(&pinned);
+        pagecache.copyIn(&fo.obj, pos, data[done..][0..piece], &pinned) catch |e| {
+            if (done != 0) return done;
+            return if (e == error.OutOfMemory) error.NoSpace else error.Io;
+        };
+        v.common.lock.lock();
+        defer v.common.lock.unlock();
+        setNow(v);
+        const n = v.vol.write(f.ino, pos, data[done..][0..piece]) catch |e| {
+            if (done != 0) return done;
+            return toVfs(v, e);
+        };
+        if (pos + n > fo.size.load(.acquire)) fo.size.store(pos + n, .release);
+        noteChange(v);
+        done += n;
+        if (n != piece) break;
+    }
+    return done;
+}
+
 fn truncate(node: *const vfs.Node, new_size: u64) vfs.Error!void {
     const f = fileOf(node);
     const v = f.vol;
     if (v.read_only) return error.ReadOnly;
     v.common.lock.lock();
-    defer v.common.lock.unlock();
-    setNow(v);
-    v.vol.truncate(f.ino, new_size) catch |e| return toVfs(v, e);
-    noteChange(v);
+    const object = objectOf(v, f.ino);
+    defer if (object) |fo| filemap.put(fo);
+    var old: u64 = 0;
+    if (object) |fo| {
+        old = fo.size.load(.acquire);
+        if (new_size < old) {
+            // No mapping reaches past the new end from here on (the
+            // object's size first, then every mapper's entries), then the
+            // file and the cache are cut.
+            v.common.lock.unlock();
+            filemap.shrink(fo, new_size);
+            v.common.lock.lock();
+        } else pagecache.zeroTail(&fo.obj, old);
+    }
+    const cut: vfs.Error!void = blk: {
+        defer v.common.lock.unlock();
+        setNow(v);
+        v.vol.truncate(f.ino, new_size) catch |e| break :blk toVfs(v, e);
+        if (object) |fo| fo.size.store(new_size, .release);
+        noteChange(v);
+        break :blk {};
+    };
+    if (object) |fo| {
+        if (cut) |_| {
+            if (new_size < old) pagecache.truncate(&fo.obj, new_size);
+        } else |_| if (new_size < old) fo.size.store(old, .release); // not cut: as it was
+    }
+    return cut;
 }
 
 fn size(node: *const vfs.Node) u64 {
@@ -859,6 +1075,14 @@ fn retain(node: *const vfs.Node) void {
     _ = fileOf(node).refs.fetchAdd(1, .monotonic);
 }
 
+/// `vfs.Ops.hold_map`: a private mapping holds the file as a node does;
+/// its hold is given up by `blockfs`'s releaser, since a region goes
+/// where the volume's lock cannot be taken (and the last hold on an
+/// orphan frees its blocks).
+fn holdMap(node: *const vfs.Node, take: bool, _: bool) void {
+    if (take) retain(node) else blockfs.releaseLater(&fileOf(node).later, node.*);
+}
+
 /// The last holder lets go: the file leaves the volume's list, and an
 /// orphan no other node holds is freed.
 fn release(node: *const vfs.Node) void {
@@ -886,8 +1110,20 @@ fn release(node: *const vfs.Node) void {
 /// `fsync` and `fdatasync`: a commit of the whole volume (myfs has no
 /// log to put one file's changes in: `docs/filesystem.md`).
 fn syncNode(node: *const vfs.Node, _: bool) vfs.Error!void {
-    const v = fileOf(node).vol;
+    const f = fileOf(node);
+    const v = f.vol;
+    // What its shared mappings wrote, into the volume first (`filemap`).
+    var written = true;
     v.common.lock.lock();
+    if (objectOf(v, f.ino)) |fo| {
+        v.common.lock.unlock();
+        filemap.writeBack(fo) catch {
+            written = false;
+        };
+        filemap.put(fo);
+        v.common.lock.lock();
+    }
     defer v.common.lock.unlock();
-    return commitLocked(v);
+    try commitLocked(v);
+    if (!written) return error.Io;
 }

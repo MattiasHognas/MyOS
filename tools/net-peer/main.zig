@@ -16,14 +16,27 @@
 //! - A web client: when a connection to the echo server begins with the
 //!   line "http-ready <kind>", a server in the guest says it listens on
 //!   the forwarded port: a page of its is fetched, then "/quit".
+//! - A source: a connection to the echo server that begins with the line
+//!   "source" is sent 64 KiB for every byte that comes after it (the
+//!   stream's byte i is `pattern(i)`), for a flood from the host and the
+//!   benchmark of receiving (`tools/bench`).
+//! - A flood of datagrams: a datagram "flood N SIZE" to the UDP echo port
+//!   is answered with N datagrams of SIZE bytes (each starting with its
+//!   number, 4 bytes little-endian), as fast as the host's loopback takes
+//!   them.
+//! - The cable: a connection that begins with the line "link-cycle MS"
+//!   has the guest's network card's link taken down for MS milliseconds
+//!   and brought up again, through QEMU's monitor (QMP, on a port of its
+//!   own that QEMU listens on); then it is echoed as any other.
 //!
 //! Usage: net-peer <ports-file> <log-file>
 //!
-//! Writes "<echo port> <forwarded port>" to the ports file once the echo
-//! server listens, and what happened to the log file, a line each, which
-//! the test script reads: "echo: N bytes" for each connection echoed,
-//! "udp echo: datagram N, M bytes", "caller: ok", "http: ok <kind>:
-//! <page>". Runs until it is killed.
+//! Writes "<echo port> <forwarded port> <monitor port>" to the ports file
+//! once the echo server listens, and what happened to the log file, a
+//! line each, which the test script reads: "echo: N bytes" for each
+//! connection echoed, "udp echo: datagram N, M bytes", "caller: ok",
+//! "http: ok <kind>: <page>", "source: N bytes", "udp flood: N
+//! datagrams", "link: down for MS ms, up again". Runs until it is killed.
 //!
 //! Linux only, with the system calls themselves: it is a test tool for a
 //! Linux host, and needs nothing of a network library.
@@ -42,6 +55,8 @@ var echoed = std.atomic.Value(bool).init(false);
 /// web client, a byte each ('g' for Go, 'a' for ASP.NET Core).
 var ready_pipe: [2]i32 = .{ -1, -1 };
 var forwarded_port: u16 = 0;
+/// Where QEMU's monitor listens (QMP).
+var monitor_port: u16 = 0;
 
 /// The value of a system call, or null if it failed.
 fn ok(rc: usize) ?usize {
@@ -123,23 +138,36 @@ fn echo(fd: i32) void {
     var buf: [65536]u8 = undefined;
     var total: usize = 0;
     var failed = false;
+    var first = true;
     while (true) {
         const n = ok(linux.read(fd, &buf, buf.len)) orelse {
             failed = true;
             break;
         };
         if (n == 0) break;
-        // A server in the guest says it is ready, and of which kind.
-        const prefix = "http-ready ";
-        if (total == 0 and std.mem.startsWith(u8, buf[0..n], prefix)) {
-            const kind: u8 = if (n > prefix.len) buf[prefix.len] else '?';
-            _ = linux.write(ready_pipe[1], @ptrCast(&kind), 1);
+        var rest = buf[0..n];
+        if (first) {
+            first = false;
+            // A server in the guest says it is ready, and of which kind.
+            const prefix = "http-ready ";
+            if (std.mem.startsWith(u8, rest, prefix)) {
+                const kind: u8 = if (n > prefix.len) buf[prefix.len] else '?';
+                _ = linux.write(ready_pipe[1], @ptrCast(&kind), 1);
+            }
+            if (std.mem.startsWith(u8, rest, "source\n")) return source(fd, n - "source\n".len);
+            // The cable out for a while; then an echo as any other (the
+            // command itself is not echoed).
+            if (std.mem.startsWith(u8, rest, "link-cycle ")) {
+                const end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+                linkCycle(std.fmt.parseInt(u64, rest["link-cycle ".len..end], 10) catch 0);
+                rest = rest[@min(end + 1, rest.len)..];
+            }
         }
-        if (!writeAll(fd, buf[0..n])) {
+        if (!writeAll(fd, rest)) {
             failed = true;
             break;
         }
-        total += n;
+        total += rest.len;
     }
     _ = linux.close(fd);
     if (failed) log("echo: failed after {d} bytes", .{total}) else log("echo: {d} bytes", .{total});
@@ -154,9 +182,105 @@ fn udpEcho(fd: i32) void {
         var from: linux.sockaddr.in = undefined;
         var from_len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
         const n = ok(linux.recvfrom(fd, &buf, buf.len, 0, @ptrCast(&from), &from_len)) orelse continue;
+        if (std.mem.startsWith(u8, buf[0..n], "flood ")) {
+            flood(fd, buf[0..n], &from, from_len);
+            continue;
+        }
         _ = linux.sendto(fd, &buf, n, 0, @ptrCast(&from), from_len);
         count += 1;
         log("udp echo: datagram {d}, {d} bytes", .{ count, n });
+    }
+}
+
+/// "flood N SIZE": N datagrams of SIZE bytes back to `from`, each with its
+/// number first. In bursts of eight with a pause between: QEMU's user
+/// networking takes one datagram from its socket per round of its loop,
+/// and what does not fit in that socket's buffer meanwhile would be lost
+/// here, on the host, before the guest's card ever saw it.
+fn flood(fd: i32, request: []const u8, from: *const linux.sockaddr.in, from_len: linux.socklen_t) void {
+    var words = std.mem.tokenizeAny(u8, request["flood ".len..], " \n");
+    const n = std.fmt.parseInt(u32, words.next() orelse "", 10) catch return;
+    const size = @max(4, @min(std.fmt.parseInt(usize, words.next() orelse "", 10) catch return, 1472));
+    var datagram: [1472]u8 = @splat(0x5a);
+    for (0..n) |i| {
+        std.mem.writeInt(u32, datagram[0..4], @intCast(i), .little);
+        _ = linux.sendto(fd, &datagram, size, 0, @ptrCast(from), from_len);
+        if (i % 8 == 7) {
+            const ts: linux.timespec = .{ .sec = 0, .nsec = 200_000 };
+            _ = linux.nanosleep(&ts, null);
+        }
+    }
+    log("udp flood: {d} datagrams of {d} bytes", .{ n, size });
+}
+
+/// The byte at position `i` of a stream the source sends (as the kernel
+/// test's `tcpPattern`).
+fn pattern(i: usize) u8 {
+    return @truncate(i *% 31 +% (i >> 8));
+}
+
+/// A connection that asked for a source: 64 KiB for each byte that comes
+/// (`asked` of them came with the request), until it ends.
+fn source(fd: i32, asked: usize) void {
+    var chunk: [65536]u8 = undefined;
+    var sent: usize = 0;
+    var owed = asked;
+    var failed = false;
+    while (true) {
+        while (owed > 0) : (owed -= 1) {
+            for (&chunk, 0..) |*b, i| b.* = pattern(sent + i);
+            if (!writeAll(fd, &chunk)) {
+                failed = true;
+                break;
+            }
+            sent += chunk.len;
+        }
+        if (failed) break;
+        var more: [256]u8 = undefined;
+        owed = ok(linux.read(fd, &more, more.len)) orelse break;
+        if (owed == 0) break;
+    }
+    _ = linux.close(fd);
+    if (failed) log("source: failed after {d} bytes", .{sent}) else log("source: {d} bytes", .{sent});
+}
+
+/// The guest's card's link down for `ms`, then up again, through QEMU's
+/// monitor (QMP: a line of JSON each way; events may come between).
+fn linkCycle(ms: u64) void {
+    const fd = connectTo(monitor_port, 5) orelse return log("link: failed: no monitor", .{});
+    defer _ = linux.close(fd);
+    if (!qmpAnswer(fd, "QMP")) return log("link: failed: no greeting", .{});
+    if (!qmp(fd, "{\"execute\":\"qmp_capabilities\"}\n")) return log("link: failed: capabilities", .{});
+    if (!qmp(fd, "{\"execute\":\"set_link\",\"arguments\":{\"name\":\"net0\",\"up\":false}}\n")) return log("link: failed: down", .{});
+    sleepMs(ms);
+    if (!qmp(fd, "{\"execute\":\"set_link\",\"arguments\":{\"name\":\"net0\",\"up\":true}}\n")) return log("link: failed: up", .{});
+    log("link: down for {d} ms, up again", .{ms});
+}
+
+/// Send a command to the monitor and wait for its answer: true if it
+/// returned, false for an error or no answer.
+fn qmp(fd: i32, command: []const u8) bool {
+    if (!writeAll(fd, command)) return false;
+    return qmpAnswer(fd, "\"return\"");
+}
+
+/// Read lines from the monitor until one has `want` (true) or an error
+/// (false); events on the way are passed over.
+fn qmpAnswer(fd: i32, want: []const u8) bool {
+    var line: [4096]u8 = undefined;
+    var len: usize = 0;
+    while (true) {
+        var c: u8 = 0;
+        if (ok(linux.read(fd, @ptrCast(&c), 1)) != 1) return false;
+        if (c != '\n') {
+            if (len < line.len) line[len] = c;
+            len += 1;
+            continue;
+        }
+        const text = line[0..@min(len, line.len)];
+        len = 0;
+        if (std.mem.indexOf(u8, text, want) != null) return true;
+        if (std.mem.indexOf(u8, text, "\"error\"") != null) return false;
     }
 }
 
@@ -243,12 +367,16 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     const server = bound(linux.SOCK.STREAM, 0) orelse return 4;
     if (ok(linux.listen(server.fd, 8)) == null) return 4;
-    // The same number for UDP; and a port that is free now, for QEMU to
-    // forward from (it binds it when it starts, a moment later).
+    // The same number for UDP; and two ports that are free now, for QEMU
+    // to forward from and for its monitor to listen on (it binds them
+    // when it starts, a moment later).
     const udp = bound(linux.SOCK.DGRAM, server.port) orelse return 5;
     const probe = bound(linux.SOCK.STREAM, 0) orelse return 6;
+    const probe_monitor = bound(linux.SOCK.STREAM, 0) orelse return 6;
     forwarded_port = probe.port;
+    monitor_port = probe_monitor.port;
     _ = linux.close(probe.fd);
+    _ = linux.close(probe_monitor.fd);
 
     // The ports, in a file that is there only when it is whole.
     var name_buf: [512]u8 = undefined;
@@ -256,7 +384,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const tmp_path: [*:0]const u8 = @ptrCast(tmp_text.ptr);
     const ports_fd: i32 = @intCast(ok(linux.open(tmp_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644)) orelse return 7);
     var line_buf: [32]u8 = undefined;
-    const line = std.fmt.bufPrint(&line_buf, "{d} {d}\n", .{ server.port, forwarded_port }) catch return 7;
+    const line = std.fmt.bufPrint(&line_buf, "{d} {d} {d}\n", .{ server.port, forwarded_port, monitor_port }) catch return 7;
     if (!writeAll(ports_fd, line)) return 7;
     _ = linux.close(ports_fd);
     if (ok(linux.rename(tmp_path, args[1])) == null) return 7;

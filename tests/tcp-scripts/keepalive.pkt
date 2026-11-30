@@ -1,0 +1,29 @@
+// Keepalive (RFC 1122, 4.2.3.6) with Linux's socket options: after the
+// idle time a probe one number back (old to the peer, so it answers
+// with what it expects); an answer starts the idle time over; unanswered
+// probes go every interval, and after the count of them the connection
+// is given up (ETIMEDOUT). Linux then also sends a reset; MyOS sends
+// nothing more (the peer is not answering anyway).
+0     socket(..., SOCK_STREAM, IPPROTO_TCP) = 3
++0    setsockopt(3, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
++0    bind(3, ..., ...) = 0
++0    listen(3, 1) = 0
++0    < S 0:0(0) win 32792 <mss 1000,sackOK,nop,nop,nop,wscale 7>
++0    > S. 0:0(0) ack 1 <mss 1460,sackOK,nop,wscale 1>
++.1   < . 1:1(0) ack 1 win 257
++0    accept(3, ..., ...) = 4
+
++0    setsockopt(4, SOL_SOCKET, SO_KEEPALIVE, [1], 4) = 0
++0    setsockopt(4, SOL_TCP, TCP_KEEPIDLE, [10], 4) = 0
++0    setsockopt(4, SOL_TCP, TCP_KEEPINTVL, [2], 4) = 0
++0    setsockopt(4, SOL_TCP, TCP_KEEPCNT, [3], 4) = 0
++0    getsockopt(4, SOL_SOCKET, SO_KEEPALIVE, [1], [4]) = 0
+
++10   > . 0:0(0) ack 1
++.05  < . 1:1(0) ack 1 win 257
++10   > . 0:0(0) ack 1
++2    > . 0:0(0) ack 1
++2    > . 0:0(0) ack 1
++1.9  getsockopt(4, SOL_SOCKET, SO_ERROR, [0], [4]) = 0
++.1   getsockopt(4, SOL_SOCKET, SO_ERROR, [ETIMEDOUT], [4]) = 0
++0    read(4, ..., 100) = -1 ETIMEDOUT (Connection timed out)

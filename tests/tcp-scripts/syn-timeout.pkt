@@ -1,0 +1,17 @@
+// A SYN nobody answers is sent again after the initial timeout of one
+// second (RFC 6298, 2.1), each time twice as long after (5.5), six times
+// (Linux's tcp_syn_retries), then given up: the program is told
+// ETIMEDOUT. 1 + 2 + 4 + 8 + 16 + 32 + 64 = 127 s.
+0     socket(..., SOCK_STREAM, IPPROTO_TCP) = 3
++0    fcntl(3, F_SETFL, O_RDWR|O_NONBLOCK) = 0
++0    connect(3, ..., ...) = -1 EINPROGRESS (Operation now in progress)
++0    > S 0:0(0) <...>
++1    > S 0:0(0) <...>
++2    > S 0:0(0) <...>
++4    > S 0:0(0) <...>
++8    > S 0:0(0) <...>
++16   > S 0:0(0) <...>
++32   > S 0:0(0) <...>
++63.9 getsockopt(3, SOL_SOCKET, SO_ERROR, [0], [4]) = 0
++.1   getsockopt(3, SOL_SOCKET, SO_ERROR, [ETIMEDOUT], [4]) = 0
++0    %{ assert tcpi_state == 7 }%

@@ -389,6 +389,8 @@ and 9.2 for the EROFS one). What the profiles say about each:
   5.5–5.9 ms), `erofs_seq_read` 131 µs, 283–289 µs and 539–553 µs (was
   1.3 ms, 45 ms and 86–94 ms). That several threads take N times as long
   is the volume's mutex held across each read of the disk (a 9.2 task).
+  (The mark itself came with the mapping of files on a disk, 11.4, the
+  same day: the benchmark above was run on the tree before it.)
 
 ## Project layout
 

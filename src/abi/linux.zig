@@ -490,6 +490,8 @@ pub const E = enum(u16) {
     NOPROTOOPT = 92,
     /// The protocol is not there.
     PROTONOSUPPORT = 93,
+    /// The family has no sockets of that type.
+    SOCKTNOSUPPORT = 94,
     /// The address is in use.
     ADDRINUSE = 98,
     /// The address is not one of this machine's.
@@ -1204,12 +1206,14 @@ pub const AF = struct {
     pub const UNIX = 1;
     pub const INET = 2;
     pub const INET6 = 10;
+    pub const NETLINK = 16;
 };
 
 /// Socket types, and the flags `socket` and `accept4` take with them.
 pub const SOCK = struct {
     pub const STREAM = 1;
     pub const DGRAM = 2;
+    pub const RAW = 3;
     pub const TYPE_MASK = 0xF;
     pub const NONBLOCK = 0o4000;
     pub const CLOEXEC = 0o2000000;
@@ -1235,6 +1239,28 @@ pub const IP = struct {
 /// Option levels and options (`setsockopt`, `getsockopt`).
 pub const SOL = struct {
     pub const SOCKET = 1;
+    pub const NETLINK = 270;
+};
+
+/// Netlink: the one protocol there is (`socket`'s third argument), and
+/// the options of `SOL.NETLINK`.
+pub const NETLINK = struct {
+    pub const ROUTE = 0;
+    pub const ADD_MEMBERSHIP = 1;
+    pub const DROP_MEMBERSHIP = 2;
+    pub const NO_ENOBUFS = 5;
+    pub const CAP_ACK = 10;
+    pub const EXT_ACK = 11;
+    pub const GET_STRICT_CHK = 12;
+};
+
+/// A netlink socket's address (`struct sockaddr_nl`): a port (0: the
+/// kernel) and multicast groups.
+pub const SockaddrNl = extern struct {
+    family: u16 = AF.NETLINK,
+    pad: u16 = 0,
+    pid: u32 = 0,
+    groups: u32 = 0,
 };
 
 pub const SO = struct {
@@ -1344,6 +1370,8 @@ pub const SockaddrIn = extern struct {
 pub const NetRule = extern struct {
     pub const CONNECT = 1;
     pub const BIND = 2;
+    /// Setting the machine's addresses and routes (route netlink).
+    pub const CONFIGURE = 4;
 
     actions: u32,
     addr: [4]u8,

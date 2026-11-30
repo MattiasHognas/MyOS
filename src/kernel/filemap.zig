@@ -1,0 +1,375 @@
+//! A file's pages in the page cache, mapped shared (`MAP_SHARED`) by
+//! programs: one copy of each page, which `read`, `write` and every
+//! mapping of the file see, written back to the file by the cache.
+//!
+//! ## The object
+//!
+//! A file of a filesystem on a disk that is mapped shared gets a page-cache
+//! object of its own (`FileObject`), keyed by the file and the page: its
+//! pages are read from the file through the filesystem (`Fs.read`) and
+//! written back to it the same way (`Fs.write`). The filesystem keeps a
+//! list of its files' objects, so that `read`, `write` and `ftruncate` of a
+//! file that has one go through it (`myfsfs.zig`): one copy, whoever looks.
+//! The object holds the file (its node), and is held by every region of a
+//! mapping of it and by every call using it for a moment; the last hold
+//! goes through `blockfs`'s releaser (`blockfs.releaseLater`), so that the
+//! object goes away in one thread at a time and never under a spinlock:
+//! its pages are written back first, and the filesystem forgets it unless
+//! it was found and held again meanwhile (`Fs.forget`).
+//!
+//! The object's pages are not written back by writers of other objects
+//! (`pagecache_core.Object.by_writers`): writing one takes the filesystem's
+//! lock, which such a writer (the filesystem itself) may hold. The
+//! write-back thread and `sync` write them.
+//!
+//! ## Pages written through mappings
+//!
+//! The rule that keeps every write through a mapping on its way to the
+//! file: **an entry that lets a program write a file's page exists only
+//! while the cache has that page dirty.**
+//!
+//! - A page is mapped read-only first (`vmm.FILE_MAP`), and a write to it
+//!   faults: the fault marks the page dirty in the cache
+//!   (`pagecache.markMappedWrite`, or `mapPage` with `write`), then makes
+//!   the entry writable (`user_memory.handleFault`).
+//! - Before a page is written back (`writePage`) the write permission is
+//!   taken from every entry that maps it, in every process that maps the
+//!   object, and flushed from every CPU; unmaps of those processes still
+//!   flushing are waited for (`user_memory.denyFileWrites`). Only then is
+//!   the page copied to the file. A write after that faults, and marks the
+//!   page dirty again (during the write-back too: then it is dirty again
+//!   once that is over), so it is written back once more.
+//! - `mprotect` never makes such an entry writable (`vmm.FILE_MAP`), and
+//!   `fork` does not copy one: the child faults the pages in itself.
+//!
+//! So `msync(MS_SYNC)` and `fsync` (which write back the object's dirty
+//! pages, then commit the filesystem), unmounting (the object is gone, and
+//! written back, before a volume can be), the write-back thread and the
+//! end of a process (its pages are dirty in the cache already) lose no
+//! write.
+//!
+//! ## Finding the entries: the mappers
+//!
+//! The processes that have mapped the object are its mappers, listed with
+//! it (and it with each of them, `UserMemory.file_maps`): a process is
+//! added when it maps the object (`addMapper`, from `mmap`, and for a child
+//! from `fork` before it runs) and taken out when it ends (`forgetProcess`,
+//! after its other threads are gone and before its memory is freed, so no
+//! write through it can follow). A process that unmaps the object stays
+//! listed and has nothing to visit. Visiting a mapper takes its
+//! address-space lock and looks through its regions for those of the
+//! object (`user_memory.denyFileWrites`, `zapFilePages`). One mutex
+//! (`mappers_lock`) keeps both lists and every visit: no process is freed
+//! while it is visited.
+//!
+//! ## Cut short
+//!
+//! A file cut short (`truncate`) first sets the object's size, so that no
+//! fault maps a page past the new end any more (the size is looked at
+//! under the cache's lock, inside the fault's address-space lock); then
+//! the entries of every mapper past the new end are taken out (with a
+//! flush); then the cache's pages past it go. A program touching such a
+//! page afterwards gets `SIGBUS`, as on Linux.
+//!
+//! ## Locking
+//!
+//! `mappers_lock` (a mutex) is taken without any spinlock held, before an
+//! address-space lock. A page fault takes the cache's lock under the
+//! address-space lock (`pagecache.mapPage`); it never takes
+//! `mappers_lock` or a filesystem's lock, and reading a page in (`fill`)
+//! is done with no lock held.
+
+const std = @import("std");
+const vfs = @import("vfs.zig");
+const pagecache = @import("pagecache.zig");
+const core = @import("pagecache_core.zig");
+const blockfs = @import("fs/blockfs.zig");
+const proc = @import("process.zig");
+const heap = @import("heap.zig");
+const user_memory = @import("user_memory.zig");
+const Mutex = @import("sync/mutex.zig").Mutex;
+
+const PAGE = pagecache.PAGE_SIZE;
+
+pub const IoError = core.IoError;
+
+/// What a filesystem gives a file's object.
+pub const Fs = struct {
+    /// Fill `buf` (a page) with the file's bytes from `offset`, zeroes past
+    /// its end. Sleeps; no lock is held.
+    read: *const fn (fo: *FileObject, offset: u64, buf: []u8) IoError!void,
+    /// Write `data` to the file at `offset` (inside its size): a page
+    /// written back. Sleeps; no lock is held.
+    write: *const fn (fo: *FileObject, offset: u64, data: []const u8) IoError!void,
+    /// The object's last hold went and its pages were written back
+    /// (`failed`: some could not be, and are lost now: the filesystem
+    /// makes that an error that sticks). With the filesystem's lock held,
+    /// if `isIdle(fo, seen)` (not held, and not found and held again since
+    /// `seen` was taken: a holder found since may have written to it),
+    /// take it out of the list and say true; else say false.
+    forget: *const fn (fo: *FileObject, failed: bool, seen: u64) bool,
+};
+
+/// A file's object (see the top of the file).
+pub const FileObject = struct {
+    obj: pagecache.Object = undefined,
+    volume: core.Volume = .{},
+    fs: *const Fs,
+    /// The filesystem's node of the file, held while the object is.
+    file: vfs.Node,
+    /// The filesystem's name for the file (myfs: its inode number), and
+    /// its list of objects.
+    key: u64,
+    next: ?*FileObject = null,
+    /// The file's size as the object goes by: set by the filesystem as it
+    /// changes, before a page past a new end is taken out (`truncate`).
+    size: std.atomic.Value(u64),
+    /// Holds: regions of mappings, and calls using it for a moment. Made
+    /// more from nothing only under the filesystem's lock, as it is found.
+    refs: std.atomic.Value(u32) = .init(1),
+    /// How often it was held again from nothing (found while it was being
+    /// let go of), for `isIdle`.
+    revivals: std.atomic.Value(u64) = .init(0),
+    /// Holds given up, waiting for the releaser.
+    later: blockfs.Later = .{},
+    /// The processes that have mapped it (`mappers_lock`).
+    mappers: std.ArrayListUnmanaged(*proc.Process) = .empty,
+};
+
+/// The mappers of every object, and each process's objects
+/// (`UserMemory.file_maps`).
+var mappers_lock: Mutex = .{};
+
+/// A new object for the file `file` (held for it), called `key` by its
+/// filesystem, `size` bytes now, held once by the caller. Null without
+/// memory.
+pub fn create(fs: *const Fs, file: *const vfs.Node, key: u64, size: u64) ?*FileObject {
+    const fo = heap.allocator.create(FileObject) catch return null;
+    fo.* = .{ .fs = fs, .file = file.*, .key = key, .size = .init(size) };
+    fo.obj = .{ .backing = .{ .ctx = fo, .ops = &backing_ops }, .volume = &fo.volume, .by_writers = false, .is_file = true };
+    vfs.retain(&fo.file);
+    return fo;
+}
+
+/// The node a region of a shared mapping of `fo` keeps (`vm_regions.Backing`).
+pub fn node(fo: *FileObject) vfs.Node {
+    return .{ .size = 0, .ctx = @intFromPtr(fo), .ops = &ops };
+}
+
+/// The object behind `n`, if it is one.
+pub fn of(n: *const vfs.Node) ?*FileObject {
+    return if (n.ops == &ops) @ptrFromInt(n.ctx) else null;
+}
+
+/// One more hold on `fo`, by a holder that has one or with the
+/// filesystem's lock held (found in its list).
+pub fn get(fo: *FileObject) void {
+    if (fo.refs.fetchAdd(1, .acq_rel) == 0) _ = fo.revivals.fetchAdd(1, .acq_rel);
+}
+
+/// For `Fs.forget`, with the filesystem's lock held: nobody holds `fo`,
+/// and nobody found it and held it again since its last hold went (and
+/// `seen` was taken), so nothing was written to it since it was written
+/// back.
+pub fn isIdle(fo: *FileObject, seen: u64) bool {
+    return fo.refs.load(.acquire) == 0 and fo.revivals.load(.acquire) == seen;
+}
+
+/// Give up a hold on `fo`: through the releaser, from anywhere.
+pub fn put(fo: *FileObject) void {
+    blockfs.releaseLater(&fo.later, node(fo));
+}
+
+const ops: vfs.Ops = .{
+    .read = nodeRead,
+    .size = nodeSize,
+    .retain = nodeRetain,
+    .release = nodeRelease,
+    .hold_map = holdMap,
+    .sync = nodeSync,
+};
+
+fn nodeRead(n: *const vfs.Node, offset: u64, buf: []u8) usize {
+    return pagecache.read(&of(n).?.obj, offset, buf) catch 0;
+}
+
+fn nodeSize(n: *const vfs.Node) u64 {
+    return of(n).?.size.load(.acquire);
+}
+
+fn nodeRetain(n: *const vfs.Node) void {
+    get(of(n).?);
+}
+
+/// The releaser gives up a hold (`put`, `holdMap`): the last one writes the
+/// object back and lets it go, unless the filesystem found it again.
+/// Only from the releaser (or `blockfs.drainLater`), one at a time.
+fn nodeRelease(n: *const vfs.Node) void {
+    const fo = of(n).?;
+    if (fo.refs.fetchSub(1, .acq_rel) != 1) return;
+    // Held again after this (and let go of again: the releaser comes back
+    // for it), it is not to be freed by this call.
+    const seen = fo.revivals.load(.acquire);
+    pagecache.sync(&fo.obj) catch {};
+    if (!fo.fs.forget(fo, pagecache.hasError(&fo.obj), seen)) return; // held again
+    // Nothing reaches it now: no region (no hold), not in the list.
+    {
+        mappers_lock.lock();
+        defer mappers_lock.unlock();
+        for (fo.mappers.items) |p| removeFrom(&p.mem.file_maps, fo);
+        fo.mappers.deinit(heap.allocator);
+    }
+    pagecache.discard(&fo.obj);
+    vfs.release(&fo.file);
+    heap.allocator.destroy(fo);
+}
+
+fn removeFrom(list: *std.ArrayListUnmanaged(*FileObject), fo: *FileObject) void {
+    for (list.items, 0..) |x, i| if (x == fo) {
+        _ = list.swapRemove(i);
+        return;
+    };
+}
+
+/// A region of a mapping comes or goes: a hold; given up by the releaser,
+/// since a region goes under its address-space lock.
+fn holdMap(n: *const vfs.Node, take: bool, _: bool) void {
+    const fo = of(n).?;
+    if (take) get(fo) else put(fo);
+}
+
+/// `msync(MS_SYNC)`, and `fsync` through the object: its dirty pages
+/// written back to the file, then the file put on the medium (its
+/// filesystem's `sync`: for myfs, a commit).
+fn nodeSync(n: *const vfs.Node, data_only: bool) vfs.Error!void {
+    return syncObject(of(n).?, data_only);
+}
+
+/// `nodeSync`: for `msync(MS_SYNC)`.
+pub fn syncObject(fo: *FileObject, data_only: bool) vfs.Error!void {
+    const written = pagecache.sync(&fo.obj);
+    try vfs.sync(&fo.file, data_only);
+    written catch return error.Io;
+}
+
+/// Write the object's dirty pages back to the file (not on the medium yet:
+/// the filesystem's commit does that). `error.Io` if any could not be.
+pub fn writeBack(fo: *FileObject) vfs.Error!void {
+    pagecache.sync(&fo.obj) catch return error.Io;
+}
+
+// ---------------------------------------------------------------------
+// The object as the cache sees it
+
+const backing_ops: core.Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .size = backingSize };
+
+fn objectOf(ctx: *anyopaque) *FileObject {
+    return @ptrCast(@alignCast(ctx));
+}
+
+fn readPage(ctx: *anyopaque, index: u64, page: *core.Page) IoError!void {
+    const fo = objectOf(ctx);
+    return fo.fs.read(fo, index * PAGE, page);
+}
+
+/// A dirty page written back: first no entry may write it any more (the
+/// rule at the top), then its part inside the file is written.
+fn writePage(ctx: *anyopaque, index: u64, page: *const core.Page) IoError!void {
+    const fo = objectOf(ctx);
+    denyWrites(fo, index * PAGE);
+    const size = fo.size.load(.acquire);
+    const at = index * PAGE;
+    if (at >= size) return; // cut short meanwhile: nothing of it is the file's
+    const n: usize = @intCast(@min(PAGE, size - at));
+    return fo.fs.write(fo, at, page[0..n]);
+}
+
+fn backingSize(ctx: *anyopaque) u64 {
+    return objectOf(ctx).size.load(.acquire);
+}
+
+// ---------------------------------------------------------------------
+// Mappers
+
+/// `p` maps `fo` (`mmap`, and `fork` for a child before it runs).
+pub fn addMapper(fo: *FileObject, p: *proc.Process) error{OutOfMemory}!void {
+    mappers_lock.lock();
+    defer mappers_lock.unlock();
+    for (fo.mappers.items) |x| if (x == p) return;
+    try fo.mappers.ensureUnusedCapacity(heap.allocator, 1);
+    try p.mem.file_maps.ensureUnusedCapacity(heap.allocator, 1);
+    fo.mappers.appendAssumeCapacity(p);
+    p.mem.file_maps.appendAssumeCapacity(fo);
+}
+
+/// A child made by `fork`, before it runs: a mapper of every object its
+/// regions map (`OutOfMemory`: of none, and it is not to run).
+pub fn addChild(child: *proc.Process) error{OutOfMemory}!void {
+    // (Nothing else uses the child's regions yet: no lock.)
+    for (child.mem.regions.items()) |r| {
+        if (r.kind != .shared) continue;
+        const fo = of(&user_memory.nodeOfBacking(r.backing)) orelse continue;
+        addMapper(fo, child) catch |e| {
+            forgetProcess(child);
+            return e;
+        };
+    }
+}
+
+/// `p` ends (its other threads gone, its memory not yet freed) or a child
+/// that was never to run is let go of: a mapper of nothing any more.
+pub fn forgetProcess(p: *proc.Process) void {
+    mappers_lock.lock();
+    defer mappers_lock.unlock();
+    for (p.mem.file_maps.items) |fo| {
+        for (fo.mappers.items, 0..) |x, i| if (x == p) {
+            _ = fo.mappers.swapRemove(i);
+            break;
+        };
+    }
+    p.mem.file_maps.deinit(heap.allocator);
+    p.mem.file_maps = .empty;
+}
+
+/// No entry of any mapper may write the page at `offset` of `fo` once
+/// this returns (`writePage`).
+fn denyWrites(fo: *FileObject, offset: u64) void {
+    mappers_lock.lock();
+    defer mappers_lock.unlock();
+    for (fo.mappers.items) |p| user_memory.denyFileWrites(p, @intFromPtr(fo), offset);
+}
+
+/// `fo`'s file is cut short to `size`: no fault maps a page past it from
+/// now on, and the entries of every mapper past it are taken out. The
+/// filesystem then shortens the file and the cache (`truncate`).
+pub fn shrink(fo: *FileObject, size: u64) void {
+    fo.size.store(size, .release);
+    mappers_lock.lock();
+    defer mappers_lock.unlock();
+    const from = std.mem.alignForward(u64, size, PAGE);
+    for (fo.mappers.items) |p| user_memory.zapFilePages(p, @intFromPtr(fo), from);
+}
+
+// ---------------------------------------------------------------------
+// For the page fault (`user_memory.handleFault`)
+
+/// The page at `offset` of `fo` for a page-table entry, one more owner of
+/// it (dirty if `write`); null if it is to be read first (`fill`).
+pub fn mapPage(fo: *FileObject, offset: u64, writing: bool) pagecache.MapError!?u64 {
+    return pagecache.mapPage(&fo.obj, offset / PAGE, writing);
+}
+
+/// A read-only entry of the page `page` at `offset` is to become writable:
+/// dirty from now on. `PastEnd` if it is past the end now.
+pub fn markWrite(fo: *FileObject, offset: u64, page: u64) error{PastEnd}!void {
+    return pagecache.markMappedWrite(&fo.obj, offset / PAGE, page);
+}
+
+/// Have the page at `offset` of `fo` in the cache (sleeps; no lock held).
+pub fn fill(fo: *FileObject, offset: u64) error{ PastEnd, OutOfMemory }!void {
+    if (offset >= fo.size.load(.acquire)) return error.PastEnd;
+    pagecache.fill(&fo.obj, offset / PAGE) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.PastEnd, // the file could not be read: `SIGBUS`
+    };
+}

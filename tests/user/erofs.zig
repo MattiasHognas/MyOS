@@ -6,11 +6,11 @@
 //! contents at offsets, modes, owners and times in `stat`, symbolic links
 //! read and followed (one out of the volume, to `/etc/motd`),
 //! `getdents64` with types, `openat` below one of its directories, a
-//! program run from it, a private `mmap` (read when it is made), `EROFS`
-//! for every change, `EBUSY` while a file of it is open; then `umount2`,
-//! after which the directory is empty again; and `EPERM` for a process
-//! that is not user 0. With the argument `readers`, two processes reading
-//! at once (`readers`).
+//! program run from it, a private `mmap` filled as it is touched,
+//! `EROFS` for every change, `EBUSY` while a file of it is open; then
+//! `umount2`, after which the directory is empty again; and `EPERM` for a
+//! process that is not user 0. With the argument `readers`, two
+//! processes reading at once (`readers`).
 //!
 //! Exits with 0, or with the number of the first failing check.
 
@@ -254,12 +254,29 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.chown, @intFromPtr("/mnt/README.txt"), 1, 1) == lib.err(.ROFS), 79);
     expect(lib.syscall(Sys.symlink, @intFromPtr("x"), @intFromPtr("/mnt/link"), 0) == lib.err(.ROFS), 80);
     expect(lib.syscall(Sys.link, @intFromPtr("/mnt/README.txt"), @intFromPtr("/mnt/hard"), 0) == lib.err(.ROFS), 81);
-    // A private mapping reads the pages it maps when it is made (a page
-    // fault cannot read a disk); a shared one that would write is refused.
-    const mapped = lib.syscall6(Sys.mmap, 0, 8192, abi.PROT.READ, abi.MAP.PRIVATE, fd, 4096);
-    expect(!lib.isError(mapped) and isPattern(@as([*]const u8, @ptrFromInt(mapped))[0..8192], 4096), 82);
-    _ = lib.munmap(mapped, 8192);
-    expect(lib.syscall6(Sys.mmap, 0, 4096, abi.PROT.READ | abi.PROT.WRITE, abi.MAP.SHARED, fd, 0) == lib.err(.ACCES), 83);
+    // A private mapping, filled as it is touched; past the file's end
+    // within its last page, zeroes. One that may write is refused for a
+    // shared mapping (the file is read-only) and is its own when private.
+    {
+        const len = std.mem.alignForward(u64, PATTERN_SIZE, 4096);
+        const mapped = lib.syscall6(Sys.mmap, 0, len, abi.PROT.READ, abi.MAP.PRIVATE, fd, 0);
+        expect(!lib.isError(mapped), 82);
+        const bytes: [*]const u8 = @ptrFromInt(mapped);
+        // Backwards, so that no page is read ahead of its fault.
+        var page_at: u64 = len;
+        while (page_at > 0) {
+            page_at -= 4096;
+            const n = @min(4096, PATTERN_SIZE -| page_at);
+            expect(isPattern(bytes[page_at..][0..n], page_at) and std.mem.allEqual(u8, bytes[page_at + n .. page_at + 4096], 0), 83);
+        }
+        expect(lib.syscall(Sys.munmap, mapped, len, 0) == 0, 84);
+        expect(lib.syscall6(Sys.mmap, 0, 4096, abi.PROT.READ | abi.PROT.WRITE, abi.MAP.SHARED, fd, 0) == lib.err(.ACCES), 85);
+        const own = lib.syscall6(Sys.mmap, 0, 4096, abi.PROT.READ | abi.PROT.WRITE, abi.MAP.PRIVATE, fd, 0);
+        expect(!lib.isError(own), 86);
+        @as(*volatile u8, @ptrFromInt(own)).* ^= 0xFF;
+        expect(pread(fd, buf[0..1], 0) == 1 and isPattern(buf[0..1], 0), 87);
+        expect(lib.syscall(Sys.munmap, own, 4096, 0) == 0, 88);
+    }
 
     // Directories: getdents64 with types, and openat below one.
     const root = open("/mnt", O.RDONLY | O.DIRECTORY);

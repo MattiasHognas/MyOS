@@ -137,7 +137,14 @@ fn addLocked(timer: *Timer, deadline: u64) void {
     if (percpu.count() > 0) {
         const zero = percpu.get(0);
         const waits = @atomicLoad(bool, &zero.idle, .seq_cst) or @atomicLoad(bool, &zero.tickless, .seq_cst);
-        if (waits and percpu.currentIfReady() != zero) ipi.wake(zero);
+        // Or its timer is set for later than this one, though it says it
+        // neither idles nor runs alone: it has been seen running a thread
+        // with the second-long timer of its idling still set (how it came
+        // to that is an open task, docs/todo.md 9.2). This CPU stops its
+        // own timer when it idles, so without CPU 0 the timer came up to
+        // a second late (a keepalive probe, in the four-CPU tests).
+        const later = @atomicLoad(u64, &zero.timer_deadline, .seq_cst) > due;
+        if ((waits or later) and percpu.currentIfReady() != zero) ipi.wake(zero);
     }
 }
 
@@ -146,7 +153,7 @@ fn addLocked(timer: *Timer, deadline: u64) void {
 /// timer anew. (One that halted does so when its halt ends.)
 pub fn wakeUp() void {
     const c = percpu.currentIfReady() orelse return;
-    if (@atomicLoad(bool, &c.tickless, .seq_cst) and apic.timerReady()) arm(.running);
+    if ((c.id == 0 or @atomicLoad(bool, &c.tickless, .seq_cst)) and apic.timerReady()) arm(.running);
 }
 
 /// Disarm `timer`. Returns true if it was still pending: its callback will
