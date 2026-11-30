@@ -86,6 +86,7 @@ const kunix = @import("../unix.zig");
 const random = @import("../random.zig");
 const Mutex = @import("../sync/mutex.zig").Mutex;
 const SpinLock = @import("../sync/spinlock.zig").SpinLock;
+const crc32c = @import("../../arch/x86_64/crc32c.zig");
 const WaitQueue = @import("../sync/wait_queue.zig").WaitQueue;
 
 const log = std.log.scoped(.myfs);
@@ -97,6 +98,12 @@ pub const MAGIC: i64 = 0x6d79_6673;
 /// `SOCKET_ENTRY`): such a name is kept as a socket inode.
 const SOCKET_ENTRY: u64 = 1 << 63;
 
+const OBJECT_CHAINS = 256;
+/// The files a volume keeps the pages of at most (each holds its file,
+/// some hundred bytes; their pages are the page cache's, counted and
+/// given up there).
+const OBJECTS_KEPT = 1024;
+
 /// A volume, mounted.
 const Volume = struct {
     common: blockfs.Mounted,
@@ -107,9 +114,15 @@ const Volume = struct {
     read_only: bool,
     /// The files nodes hold, listed (`File.prev`, `File.next`).
     files: ?*File = null,
-    /// The page-cache objects of files mapped shared (`filemap.zig`), by
-    /// inode (`FileObject.key`, `.next`); one at most per inode.
-    objects: ?*filemap.FileObject = null,
+    /// The page-cache objects of its files (`filemap.zig`): of files that
+    /// were read (kept, `FileObject.cached`, so that their pages stay from
+    /// one call and one open to the next) and of files mapped shared; one
+    /// at most for an inode, in chains by inode (`FileObject.key`, `.next`).
+    objects: [OBJECT_CHAINS]?*filemap.FileObject = @splat(null),
+    object_count: usize = 0,
+    /// The chain the next object to let go of is looked for in
+    /// (`letOneGo`).
+    object_hand: usize = 0,
     /// The numbers the kernel knows FIFOs and sockets' names by, by inode.
     /// (A list, searched: few, and a hash map's hash takes kilobytes of a
     /// Debug kernel's stack.)
@@ -141,6 +154,10 @@ const File = struct {
     orphan: bool = false,
     /// Mappings' holds given up, waiting for the releaser (`holdMap`).
     later: blockfs.Later = .{},
+    /// It is the hold of a page-cache object on its file (`objectFor`):
+    /// that object. While the volume only keeps the object (nobody uses
+    /// it), the file is not open for it (`isOpen`).
+    object: ?*filemap.FileObject = null,
     prev: ?*File = null,
     next: ?*File = null,
 };
@@ -186,8 +203,19 @@ pub fn makeVolume(dev: *const blk.Device) error{ Io, OutOfMemory, Unrecognized }
 // ---------------------------------------------------------------------
 // Mounting
 
+/// The checksum of myfs's blocks by the CPU's `crc32` instruction, where
+/// it has one and it gives what the tables give (`myfs.format.crc_fn`);
+/// looked at once, before the first volume.
+var crc_chosen = std.atomic.Value(bool).init(false);
+
+fn chooseCrc() void {
+    if (crc_chosen.swap(true, .acq_rel)) return;
+    if (crc32c.available() and crc32c.agrees()) myfs.format.crc_fn = crc32c.hash;
+}
+
 fn open(dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*blockfs.Mounted {
     if (!read_only and dev.ops.write == null) return error.ReadOnly;
+    chooseCrc();
     startThreads();
     const obj = pagecache.openDevice(dev) orelse {
         say(name, "its blocks cannot be cached");
@@ -197,7 +225,7 @@ fn open(dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*b
     const v = try heap.allocator.create(Volume);
     errdefer heap.allocator.destroy(v);
     v.* = .{
-        .common = .{ .dev = dev, .destroy = destroy },
+        .common = .{ .dev = dev, .destroy = destroy, .uncache = uncacheAll },
         .cached = .{ .inner = dev, .obj = obj },
         .dev = undefined,
         .vol = undefined,
@@ -260,7 +288,7 @@ fn destroy(m: *blockfs.Mounted) void {
     }
     v.common.lock.lock();
     // (No object is left: each holds a file, and the volume was not busy.)
-    std.debug.assert(v.objects == null);
+    std.debug.assert(v.object_count == 0);
     if (!v.read_only) commitLocked(v) catch log.warn("{s}: the last commit failed: what was not committed before is lost", .{v.common.dev.name});
     v.vol.close();
     v.common.lock.unlock();
@@ -479,8 +507,21 @@ fn inodeAt(v: *Volume, path: []const u8, out: *myfs.Inode) ?u64 {
 fn isOpen(ctx: *anyopaque, ino: u64) bool {
     const v: *Volume = @ptrCast(@alignCast(ctx));
     var it = v.files;
-    while (it) |f| : (it = f.next) if (f.ino == ino) return true;
+    while (it) |f| : (it = f.next) {
+        if (f.ino != ino) continue;
+        // Pages kept of a file nobody has open or mapped do not keep the
+        // file: its last name gone, its blocks are freed at once, and the
+        // object with them (`markOrphan`).
+        if (f.object) |fo| if (onlyKept(fo)) continue;
+        return true;
+    }
     return false;
+}
+
+/// Whether the volume alone holds `fo`: kept for its pages, used by
+/// nobody just now, never mapped.
+fn onlyKept(fo: *const filemap.FileObject) bool {
+    return fo.cached and !fo.mapped and fo.refs.load(.acquire) == 1;
 }
 
 /// The files of `ino` are orphans now if its last name went.
@@ -494,10 +535,31 @@ fn markOrphan(v: *Volume, ino: u64) void {
             break;
         };
     }
+    if (gone and !orphan) {
+        // The inode is freed: pages kept of it are of no file any more.
+        // The object is out of its chain now (the number may be another
+        // file's next) and goes with the volume's hold.
+        var at = chainOf(v, ino);
+        while (at.*) |fo| {
+            if (fo.key != ino) {
+                at = &fo.next;
+                continue;
+            }
+            at.* = fo.next;
+            v.object_count -= 1;
+            uncache(fo);
+        }
+    }
     if (!orphan) return;
     var it = v.files;
     while (it) |f| : (it = f.next) {
         if (f.ino == ino) f.orphan = true;
+    }
+    // Its pages are kept no longer: the object holds the file, and an
+    // orphan's blocks are freed with its last hold.
+    var kept = chainOf(v, ino).*;
+    while (kept) |fo| : (kept = fo.next) {
+        if (fo.key == ino) uncache(fo);
     }
 }
 
@@ -830,9 +892,13 @@ const ro_ops: vfs.Ops = .{
 // next commit like any write, and `fsync`, `sync` and `syncfs` write its
 // dirty pages back first, so a commit they make has them.
 
+fn chainOf(v: *Volume, ino: u64) *?*filemap.FileObject {
+    return &v.objects[@intCast(ino % OBJECT_CHAINS)];
+}
+
 /// The object of inode `ino` of `v` (locked), held once, or null.
 fn objectOf(v: *Volume, ino: u64) ?*filemap.FileObject {
-    var it = v.objects;
+    var it = chainOf(v, ino).*;
     while (it) |fo| : (it = fo.next) {
         if (fo.key != ino) continue;
         filemap.get(fo);
@@ -841,20 +907,90 @@ fn objectOf(v: *Volume, ino: u64) ?*filemap.FileObject {
     return null;
 }
 
-/// `vfs.Ops.map_object`: the file's object, made on the first shared
-/// mapping, held once for the caller.
+/// The object of the file `node` (inode `ino`) of `v` (locked), held once
+/// for the caller: the one there is, or a new one, which the volume keeps
+/// (`FileObject.cached`). `error.IsDirectory` for what is not a file.
+noinline fn objectFor(v: *Volume, node: *const vfs.Node, ino: u64) vfs.Error!*filemap.FileObject {
+    if (objectOf(v, ino)) |fo| return fo;
+    if (v.vol.isFailed()) return error.Io;
+    var i: myfs.Inode = undefined;
+    v.vol.statInto(ino, &i) catch |e| return toVfs(v, e);
+    if (i.fileType() != .file) return error.IsDirectory;
+    if (v.object_count >= OBJECTS_KEPT) letOneGo(v);
+    // A hold on the file of the object's own (not the caller's node,
+    // which goes with the caller's descriptor): `isOpen` tells it apart.
+    _ = node;
+    const own = nodeFor(v, ino, i.size) orelse return error.NoSpace;
+    const fo = filemap.create(&object_fs, &own, ino, i.size) orelse {
+        dropNew(v, fileOf(&own));
+        return error.NoSpace;
+    };
+    fileOf(&own).object = fo;
+    _ = fileOf(&own).refs.fetchSub(1, .acq_rel); // (the object has its own hold now)
+    const head = chainOf(v, ino);
+    fo.next = head.*;
+    head.* = fo;
+    v.object_count += 1;
+    // The volume's own hold: its pages stay from call to call.
+    filemap.get(fo);
+    fo.cached = true;
+    return fo;
+}
+
+/// A file made a moment ago for nothing (`v` locked): out of the list.
+fn dropNew(v: *Volume, f: *File) void {
+    if (f.prev) |p| p.next = f.next else v.files = f.next;
+    if (f.next) |n| n.prev = f.prev;
+    heap.allocator.destroy(f);
+    _ = v.common.open.fetchSub(1, .release);
+}
+
+/// The volume (locked) no longer keeps `fo`: it goes with its last other
+/// hold (its file's last name went, the volume has too many, or is to be
+/// unmounted).
+fn uncache(fo: *filemap.FileObject) void {
+    if (!fo.cached) return;
+    fo.cached = false;
+    filemap.put(fo);
+}
+
+/// Too many objects kept: one that nobody uses just now is let go of,
+/// the next one found from where the last was (`v` locked).
+fn letOneGo(v: *Volume) void {
+    for (0..OBJECT_CHAINS) |_| {
+        const chain = v.object_hand;
+        v.object_hand = (v.object_hand + 1) % OBJECT_CHAINS;
+        var it = v.objects[chain];
+        while (it) |fo| : (it = fo.next) {
+            if (fo.cached and !fo.mapped and fo.refs.load(.acquire) == 1) {
+                uncache(fo);
+                return;
+            }
+        }
+    }
+}
+
+/// `blockfs.Mounted.uncache`: before the volume is unmounted, nothing is
+/// kept (each object holds a file, and would make the volume busy).
+fn uncacheAll(m: *blockfs.Mounted) void {
+    const v: *Volume = @fieldParentPtr("common", m);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    for (v.objects) |head| {
+        var it = head;
+        while (it) |fo| : (it = fo.next) uncache(fo);
+    }
+}
+
+/// `vfs.Ops.map_object`: the file's object (made now, if it was neither
+/// read nor mapped before), held once for the caller.
 fn mapObject(node: *const vfs.Node) vfs.Error!vfs.Node {
     const f = fileOf(node);
     const v = f.vol;
     v.common.lock.lock();
     defer v.common.lock.unlock();
-    if (objectOf(v, f.ino)) |fo| return filemap.node(fo);
-    if (v.vol.isFailed()) return error.Io;
-    var i: myfs.Inode = undefined;
-    v.vol.statInto(f.ino, &i) catch |e| return toVfs(v, e);
-    const fo = filemap.create(&object_fs, node, f.ino, i.size) orelse return error.NoSpace;
-    fo.next = v.objects;
-    v.objects = fo;
+    const fo = objectFor(v, node, f.ino) catch |e| return if (e == error.IsDirectory) error.Invalid else e;
+    fo.mapped = true; // it may have dirty pages from now on
     return filemap.node(fo);
 }
 
@@ -866,11 +1002,30 @@ fn objectRead(fo: *filemap.FileObject, offset: u64, buf: []u8) filemap.IoError!v
     const v = f.vol;
     v.common.lock.lock();
     defer v.common.lock.unlock();
-    const n = v.vol.read(f.ino, offset, buf) catch |e| {
+    // A page is a block of the volume: the one block, by the short way
+    // (`readBlockOfFile`: this lies under a `read`, a page fault or an
+    // `execve`, and above the device's own reading), and what of it is
+    // past the file's end is zeroes.
+    const file_size = fo.size.load(.acquire);
+    if (buf.len != myfs.BLOCK or offset % myfs.BLOCK != 0 or offset >= file_size) {
+        const n = if (offset >= file_size) 0 else v.vol.read(f.ino, offset, buf) catch |e| {
+            _ = toVfs(v, e) catch {};
+            return error.Io;
+        };
+        @memset(buf[n..], 0);
+        return;
+    }
+    _ = v.vol.takeDataBlockRead();
+    v.vol.readBlockOfFile(f.ino, offset / myfs.BLOCK, buf[0..myfs.BLOCK]) catch |e| {
         _ = toVfs(v, e) catch {};
         return error.Io;
     };
-    @memset(buf[n..], 0);
+    if (file_size - offset < myfs.BLOCK) @memset(buf[@intCast(file_size - offset)..], 0);
+    // The file's page has the data now: the volume's block it came from
+    // need not stay in the cache as the device's page too. Read ahead on
+    // the device, the next blocks are there for the next pages, and go
+    // the same way.
+    if (v.vol.takeDataBlockRead()) |b| _ = pagecache.forget(v.cached.obj, b, 1);
 }
 
 /// `filemap.Fs.write`: a page written back, as far as the file goes now
@@ -902,10 +1057,11 @@ fn objectForget(fo: *filemap.FileObject, failed: bool, seen: u64) bool {
     v.common.lock.lock();
     defer v.common.lock.unlock();
     if (!filemap.isIdle(fo, seen)) return false;
-    var at = &v.objects;
+    var at = chainOf(v, fo.key);
     while (at.*) |one| : (at = &one.next) {
         if (one == fo) {
             at.* = one.next;
+            v.object_count -= 1;
             break;
         }
     }
@@ -924,15 +1080,20 @@ fn writeBackObjects(v: *Volume) bool {
         {
             v.common.lock.lock();
             defer v.common.lock.unlock();
-            var it = v.objects;
+            // (Only one that was mapped can have a dirty page: a `write`
+            // puts its bytes in the volume as it puts them in the page.)
             var seen: usize = 0;
-            while (it) |fo| : (it = fo.next) {
-                seen += 1;
-                if (seen <= skip) continue;
-                if (n == found.len) break;
-                filemap.get(fo);
-                found[n] = fo;
-                n += 1;
+            chains: for (v.objects) |head| {
+                var it = head;
+                while (it) |fo| : (it = fo.next) {
+                    if (!fo.mapped) continue;
+                    seen += 1;
+                    if (seen <= skip) continue;
+                    if (n == found.len) break :chains;
+                    filemap.get(fo);
+                    found[n] = fo;
+                    n += 1;
+                }
             }
         }
         if (n == 0) return ok;
@@ -950,11 +1111,15 @@ fn readChecked(node: *const vfs.Node, offset: u64, buf: []u8) vfs.Error!usize {
     const f = fileOf(node);
     const v = f.vol;
     v.common.lock.lock();
-    if (objectOf(v, f.ino)) |fo| {
+    // Through the file's pages in the cache, which are made at its first
+    // read and kept (`filemap.zig`, "Files that are only read"): what was
+    // read before is a look there and a copy, the volume not asked.
+    if (objectFor(v, node, f.ino)) |fo| {
         v.common.lock.unlock();
         defer filemap.put(fo);
         return pagecache.read(&fo.obj, offset, buf) catch error.Io;
-    }
+    } else |_| {}
+    // (No object: not a file, or no memory for one. The volume says.)
     defer v.common.lock.unlock();
     return v.vol.read(f.ino, offset, buf) catch |e| toVfs(v, e);
 }

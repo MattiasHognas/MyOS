@@ -382,6 +382,12 @@ pub fn dropAll() usize {
     return stats().pages;
 }
 
+/// Drop the clean pages `first` to `first + count - 1` of `o` that nobody
+/// is using (`Cache.forget`); returns how many.
+pub fn forget(o: *Object, first: u64, count: u64) usize {
+    return cache.forget(o, first, count);
+}
+
 /// Drop the clean pages nobody is using; returns how many.
 pub fn dropClean() usize {
     return cache.dropClean();

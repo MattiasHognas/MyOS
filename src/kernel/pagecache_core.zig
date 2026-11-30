@@ -1567,6 +1567,27 @@ pub fn Cache(comptime Env: type) type {
             o.needs_flush = false;
         }
 
+        /// Drop the pages `first` to `first + count - 1` of `o` that are
+        /// clean and that nobody holds; returns how many. For what was
+        /// read through this object only to be kept elsewhere (a file's
+        /// data read through its volume's device into the file's own
+        /// pages): not twice in memory. A page that is dirty, being read
+        /// or written, pinned or failed stays.
+        pub fn forget(c: *Self, o: *Object, first: u64, count: u64) usize {
+            const held = c.env.lock();
+            defer c.env.unlock(held);
+            var n: usize = 0;
+            var i: u64 = 0;
+            while (i < count) : (i += 1) {
+                const e = c.find(o, first + i) orelse continue;
+                if (e.state != .clean or !c.droppable(e)) continue;
+                c.unlink(e);
+                c.free(e);
+                n += 1;
+            }
+            return n;
+        }
+
         /// Drop every clean page nobody holds (Linux's `drop_caches`);
         /// returns how many.
         pub fn dropClean(c: *Self) usize {

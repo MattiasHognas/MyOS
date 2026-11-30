@@ -3363,6 +3363,15 @@ fn myfsMemory() TestError!void {
     try expectChecks("myfs in memory", myfs_cases.onThread(myfs_cases.memory));
 }
 
+/// A file that is read keeps its pages in the cache
+/// (`myfs_cases.cachedReads`). Twice, as `myfsMemory`.
+fn myfsCachedReads() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    _ = myfs_cases.onThread(myfs_cases.cachedReads);
+    try expectChecks("myfs cached reads", myfs_cases.onThread(myfs_cases.cachedReads));
+}
+
 /// The committer commits by itself, after its time and when much waits.
 fn myfsCommitter() TestError!void {
     const irq = helpers.enableInterrupts();
@@ -4016,6 +4025,7 @@ fn runCases() noreturn {
         .{ .name = "EROFS: mount(2), the ordinary calls on the volume, a program run from it, umount2 (ring 3)", .func = erofsProgram },
         .{ .name = "EROFS: two processes reading 4 KiB blocks at once ask the disk for one read a block (ring 3)", .func = erofsReaders },
         .{ .name = "myfs: a volume on a disk in memory mounted at /mnt, used through the VFS, an orphan, unmounted and mounted read-only", .func = myfsMemory },
+        .{ .name = "myfs: a file that is read has its pages in the cache: read once, not kept twice, written through, cut, removed", .func = myfsCachedReads },
         .{ .name = "myfs: the committer commits after its time and when much is waiting", .func = myfsCommitter },
         .{ .name = "myfs: a failing disk: the error sticks to every fsync, and the last commit mounts again", .func = myfsFailing },
         .{ .name = "myfs: four threads on several CPUs, in directories of their own and one they share", .func = myfsParallel },

@@ -22,6 +22,21 @@
 //! lock, which such a writer (the filesystem itself) may hold. The
 //! write-back thread and `sync` write them.
 //!
+//! ## Files that are only read
+//!
+//! A file that is read gets an object too, at its first `read`, and its
+//! filesystem keeps a hold on it (`cached`): a second read of the same
+//! bytes is a look in the cache and a copy, and the filesystem is not
+//! asked (Linux's page cache of files; before, every read went into the
+//! filesystem: for myfs a walk of its tree, the block's checksum and two
+//! copies, 27 to 73 times Linux's time for a cached read, measured
+//! 2026-11-30). A `write` to such a file puts its bytes in the object's
+//! page and in the filesystem at once, as for a mapped file, so the order
+//! of what reaches the disk is as it was; such an object has no dirty
+//! pages unless it is also mapped. The filesystem gives its hold up
+//! (`put`) when the file's last name goes, when it has too many, and
+//! before the volume is unmounted: the object then goes as any does.
+//!
 //! ## Pages written through mappings
 //!
 //! The rule that keeps every write through a mapping on its way to the
@@ -134,6 +149,14 @@ pub const FileObject = struct {
     later: blockfs.Later = .{},
     /// The processes that have mapped it (`mappers_lock`).
     mappers: std.ArrayListUnmanaged(*proc.Process) = .empty,
+    /// The filesystem keeps a hold of its own on it, so that its pages
+    /// stay from one call to the next and from one open of the file to
+    /// the next: the filesystem's, under its lock (see "Files that are
+    /// only read" at the top of the file).
+    cached: bool = false,
+    /// It was mapped shared at some time: it may have dirty pages to
+    /// write back. The filesystem's, under its lock.
+    mapped: bool = false,
 };
 
 /// The mappers of every object, and each process's objects
@@ -175,8 +198,16 @@ pub fn isIdle(fo: *FileObject, seen: u64) bool {
     return fo.refs.load(.acquire) == 0 and fo.revivals.load(.acquire) == seen;
 }
 
-/// Give up a hold on `fo`: through the releaser, from anywhere.
+/// Give up a hold on `fo`, from anywhere. Any hold but the last is
+/// counted down here; the last goes through the releaser, which writes
+/// the object back and lets it go (`nodeRelease`). An object its
+/// filesystem caches (`cached`) is never at its last hold in a call, so a
+/// `read` wakes no thread.
 pub fn put(fo: *FileObject) void {
+    var have = fo.refs.load(.acquire);
+    while (have > 1) {
+        have = fo.refs.cmpxchgWeak(have, have - 1, .acq_rel, .acquire) orelse return;
+    }
     blockfs.releaseLater(&fo.later, node(fo));
 }
 

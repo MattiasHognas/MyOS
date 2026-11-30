@@ -44,6 +44,11 @@ pub const Mounted = struct {
     path: []u8 = &.{},
     /// Free the volume this is in, once nothing reaches it.
     destroy: *const fn (m: *Mounted) void,
+    /// Let go of what the volume holds only to have it at hand (the
+    /// page-cache objects of files that were read, `filemap.zig`), each
+    /// of which holds a file: before it is unmounted, so that they do not
+    /// make it busy.
+    uncache: ?*const fn (m: *Mounted) void = null,
 };
 
 pub const MountError = error{
@@ -117,7 +122,17 @@ pub const UnmountError = error{ NotMounted, Busy };
 /// it is open or a call is in it. Filesystems the kernel mounted itself
 /// (the root, `/tmp`) are not this module's: `error.NotMounted`.
 pub fn unmount(path: []const u8) UnmountError!void {
-    // Mappings gone a moment ago hold their files no longer.
+    {
+        table_lock.lock();
+        defer table_lock.unlock();
+        for (volumes) |slot| {
+            const m = slot orelse continue;
+            if (!std.mem.eql(u8, m.path, path)) continue;
+            if (m.uncache) |f| f(m);
+        }
+    }
+    // Mappings gone a moment ago, and what was cached, hold their files
+    // no longer.
     drainLater();
     table_lock.lock();
     defer table_lock.unlock();

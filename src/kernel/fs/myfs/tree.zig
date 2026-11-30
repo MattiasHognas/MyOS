@@ -107,6 +107,9 @@ pub const Tree = struct {
     /// at the commit).
     loaded: usize = 0,
     dirty: usize = 0,
+    /// Counts the changes made to the tree (`put`, `delete`): what was
+    /// found in it holds for as long as this stands still.
+    changes: u64 = 0,
     scratch: *[BLOCK]u8,
 
     pub fn init(gpa: std.mem.Allocator, store: Store, root: Ptr, level: u8, generation: u64) Error!Tree {
@@ -377,6 +380,7 @@ pub const Tree = struct {
     /// Insert `value` at `key`, or replace the value there.
     pub fn put(t: *Tree, key: Key, value: []const u8) Error!void {
         std.debug.assert(format.ITEM_SIZE + value.len <= format.NODE_ROOM / 4);
+        t.changes +%= 1; // (also if it fails halfway: nothing found before is trusted)
         const v = try t.gpa.dupe(u8, value);
         errdefer t.gpa.free(v);
         var path: [format.MAX_LEVEL + 1]Step = undefined;
@@ -449,6 +453,7 @@ pub const Tree = struct {
     /// Remove the item at `key`. False if there is none (nothing changes).
     pub fn delete(t: *Tree, key: Key) Error!bool {
         if ((try t.get(key)) == null) return false;
+        t.changes +%= 1;
         var path: [format.MAX_LEVEL + 1]Step = undefined;
         const top = try t.walkDirty(key, &path);
         const leaf = path[0].node;

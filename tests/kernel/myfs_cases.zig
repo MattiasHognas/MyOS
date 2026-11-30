@@ -193,6 +193,138 @@ fn memoryMounted() u32 {
     return 0;
 }
 
+/// A file that is read has its pages in the cache, as the file's own
+/// (`filemap.zig`, "Files that are only read"): the first read fills
+/// them from the volume, once each, and the volume's blocks they came
+/// from are not kept as the device's pages too; a second read reads
+/// nothing from anywhere; a write shows in the next read and is on the
+/// volume after a remount; a file cut short reads short; a file removed
+/// takes its pages with it. Then the kernel's memory as before.
+pub fn cachedReads() u32 {
+    const before = helpers.footprint();
+    if (!openDisk(8)) return 1;
+    defer closeDisk();
+    const r = cachedReadsMounted();
+    myfsfs.unmount("/mnt") catch {};
+    if (r != 0) return r;
+    return if (memoryBack(before)) 0 else 99;
+}
+
+/// The file at `path` read whole, `chunk` bytes a call, into `out`; how
+/// many bytes, or null.
+fn readWhole(path: []const u8, out: []u8, chunk: usize) ?usize {
+    const node = vfs.lookup(path) orelse return null;
+    defer vfs.release(&node);
+    var done: usize = 0;
+    while (done < out.len) {
+        const n = vfs.read(&node, done, out[done..][0..@min(chunk, out.len - done)]);
+        if (n == 0) break;
+        done += n;
+    }
+    return done;
+}
+
+var big_back: [40 * 4096 + 512]u8 = undefined;
+
+const CACHED_PAGES = 40;
+const CACHED_SIZE = CACHED_PAGES * 4096 + 100; // (a last page in part)
+
+noinline fn mountMnt() bool {
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return false;
+    return true;
+}
+
+noinline fn unmountOk() bool {
+    myfsfs.unmount("/mnt") catch return false;
+    return true;
+}
+
+/// (In steps, each a function of its own, with the mounts between them
+/// made from here: a mount is among the deepest paths of a kernel stack,
+/// and a step's frame is not to lie under it.)
+fn cachedReadsMounted() u32 {
+    if (!mountMnt()) return 2;
+    if (!cachedMake()) return 3;
+    // Mounted again: nothing of it is in memory.
+    if (!unmountOk()) return 4;
+    if (!mountMnt()) return 5;
+    const first = cachedFirstReads();
+    if (first != 0) return first;
+    if (!unmountOk()) return 18;
+    if (!mountMnt()) return 19;
+    return cachedAfterRemount();
+}
+
+noinline fn cachedMake() bool {
+    for (big[0..CACHED_SIZE], 0..) |*b, i| b.* = @truncate(i *% 31 +% (i >> 11));
+    return put("/mnt/big", big[0..CACHED_SIZE]);
+}
+
+noinline fn cachedFirstReads() u32 {
+    const SIZE = CACHED_SIZE;
+    const s0 = pagecache.stats();
+    // The first read, 3000 bytes a call: every page of the file filled
+    // once, and the file's pages are what stays (41 of them); the
+    // volume's data blocks do not stay as the device's pages as well
+    // (some of its tree and maps do).
+    if (readWhole("/mnt/big", &big_back, 3000) != SIZE) return 6;
+    if (!std.mem.eql(u8, big_back[0..SIZE], big[0..SIZE])) return 7;
+    const s1 = pagecache.stats();
+    if (s1.file_pages - s0.file_pages != CACHED_PAGES + 1) return 8;
+    if (s1.reads == s0.reads) return 9;
+    if (s1.pages - s0.pages >= 2 * CACHED_PAGES) return 10;
+
+    // Again, other sizes: nothing is read from the volume or the disk.
+    @memset(&big_back, 0);
+    if (readWhole("/mnt/big", &big_back, 64 * 1024) != SIZE) return 11;
+    if (!std.mem.eql(u8, big_back[0..SIZE], big[0..SIZE])) return 12;
+    if (pagecache.stats().reads != s1.reads) return 13;
+
+    // A write shows in the next read, and reaches the volume (looked at
+    // after the remount).
+    {
+        const node = vfs.lookup("/mnt/big") orelse return 14;
+        defer vfs.release(&node);
+        if ((vfs.write(&node, 3 * 4096 + 7, "written over") catch return 15) != 12) return 15;
+    }
+    @memcpy(big[3 * 4096 + 7 ..][0..12], "written over");
+    if (readWhole("/mnt/big", &big_back, 4096) != SIZE) return 16;
+    if (!std.mem.eql(u8, big_back[0..SIZE], big[0..SIZE])) return 17;
+    return 0;
+}
+
+noinline fn cachedAfterRemount() u32 {
+    const SIZE = CACHED_SIZE;
+    if (readWhole("/mnt/big", &big_back, 5000) != SIZE) return 20;
+    if (!std.mem.eql(u8, big_back[0..SIZE], big[0..SIZE])) return 21;
+
+    // Cut short: it reads short, and grown again the rest is zeroes, not
+    // what the pages held.
+    {
+        const node = vfs.lookup("/mnt/big") orelse return 22;
+        defer vfs.release(&node);
+        vfs.truncate(&node, 5 * 4096 + 10) catch return 23;
+        if (readWhole("/mnt/big", &big_back, 4096) != 5 * 4096 + 10) return 24;
+        vfs.truncate(&node, 7 * 4096) catch return 25;
+    }
+    if (readWhole("/mnt/big", &big_back, 4096) != 7 * 4096) return 26;
+    if (!std.mem.eql(u8, big_back[0 .. 5 * 4096 + 10], big[0 .. 5 * 4096 + 10])) return 27;
+    for (big_back[5 * 4096 + 10 .. 7 * 4096]) |b| if (b != 0) return 28;
+
+    // Removed: its pages go with it.
+    const with = pagecache.stats().file_pages;
+    vfs.unlink("/mnt/big") catch return 29;
+    if (vfs.lookup("/mnt/big") != null) return 30;
+    // (Let go of by the releaser thread, a moment later.)
+    if (with < 7) return 31;
+    var tries: usize = 0;
+    while (pagecache.stats().file_pages + 7 > with) : (tries += 1) {
+        if (tries == 200) return 32;
+        timer.sleepTicks(1);
+    }
+    return 0;
+}
+
 var big: [100 * 4096]u8 = undefined;
 
 /// The last name of a held file goes: an orphan, read on, committed so,

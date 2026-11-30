@@ -320,6 +320,39 @@ test "a page is read from its object once and then comes from memory" {
     try expectEqual(0, c.env.entries);
 }
 
+test "pages forgotten: the clean ones of a range go and are read again; a dirty one stays, and nothing written is lost" {
+    var c = newCache(.{ .max_pages = 8 });
+    var f: Fake = .{ .size = 4 * PAGE };
+    pattern(&f.medium, 3);
+    var vol: pc.Volume = .{};
+    var o: pc.Object = .{ .backing = f.backing(), .volume = &vol };
+    var buf: [4 * PAGE]u8 = undefined;
+    try expectEqual(buf.len, try c.read(&o, 0, &buf));
+    const reads = f.reads;
+    // Page 2 is written (dirty); pages 1 to 3 are to be forgotten: 1 and
+    // 3 go, 2 stays with what was written.
+    var page: [PAGE]u8 = @splat(0x5A);
+    _ = try c.write(&o, 2 * PAGE, &page);
+    try expectEqual(2, c.forget(&o, 1, 3));
+    try expectEqual(pc.State.clean, c.stateOf(&o, 0).?);
+    try expectEqual(@as(?pc.State, null), c.stateOf(&o, 1));
+    try expectEqual(pc.State.dirty, c.stateOf(&o, 2).?);
+    try expectEqual(@as(?pc.State, null), c.stateOf(&o, 3));
+    try expect(c.consistent());
+    // Read again: the two forgotten come from the object, the dirty one
+    // from memory, with what was written.
+    try expectEqual(buf.len, try c.read(&o, 0, &buf));
+    try expect(f.reads > reads);
+    try expectEqualSlices(u8, f.medium[0 .. 2 * PAGE], buf[0 .. 2 * PAGE]);
+    try expectEqualSlices(u8, &page, buf[2 * PAGE ..][0..PAGE]);
+    try c.sync(&o);
+    try expectEqualSlices(u8, &page, f.medium[2 * PAGE ..][0..PAGE]);
+    // Nothing there to forget, and past the end: nothing happens.
+    try expectEqual(0, c.forget(&o, 100, 5));
+    c.discard(&o);
+    try expectEqual(0, c.env.pages);
+}
+
 test "a write makes pages dirty; sync writes them back and flushes before it returns" {
     var c = newCache(.{ .max_pages = 8 });
     var f: Fake = .{ .size = 4 * PAGE };
@@ -750,7 +783,9 @@ fn randomRun(seed: u64, steps: usize, mode: Mode) !void {
                     @memset(m.content[size..new_size], 0);
                 }
             },
-            80...83 => _ = c.dropClean(),
+            80...81 => _ = c.dropClean(),
+            // (Whatever the pages' states: only clean ones may go.)
+            82...83 => _ = c.forget(o, random.uintLessThan(u64, MAX_OBJECT_PAGES), random.uintAtMost(u64, 4)),
             84...87 => f.fail_writes = random.uintLessThan(u8, 3) == 0,
             88...89 => f.fail_reads = random.uintLessThan(u8, 4) == 0,
             90...91 => f.fail_flush = random.uintLessThan(u8, 3) == 0,
