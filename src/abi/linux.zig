@@ -1187,6 +1187,7 @@ pub const TCP = struct {
     pub const KEEPIDLE = 4;
     pub const KEEPINTVL = 5;
     pub const KEEPCNT = 6;
+    pub const QUICKACK = 12;
 };
 
 /// Flags of `send` and `recv`.

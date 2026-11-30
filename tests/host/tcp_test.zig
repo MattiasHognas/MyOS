@@ -99,6 +99,9 @@ const Net = struct {
     /// Segments put on the wire, lost, and how many carried data again.
     sent: usize = 0,
     lost: usize = 0,
+    /// Segments that carried nothing but an acknowledgment (and a
+    /// window): from `a`, from `b`.
+    pure_acks: [2]usize = .{ 0, 0 },
 
     const Frame = struct { to_b: bool, len: usize, bytes: [1600]u8 };
 
@@ -112,6 +115,8 @@ const Net = struct {
                 f.to_b = from_a;
                 self.count += 1;
                 self.sent += 1;
+                const s = tcp.parse(f.bytes[0..f.len], from.local.addr, from.remote.addr).?;
+                if (s.payload.len == 0 and !s.flags.syn and !s.flags.fin and !s.flags.rst) self.pure_acks[@intFromBool(!from_a)] += 1;
             }
         }
     }
@@ -314,14 +319,16 @@ test "sequence numbers wrap in the middle of the data" {
 test "a wire that loses, reorders and repeats segments still delivers every byte once" {
     // How many segments the exchange may take. Before segments out of
     // order were kept (and with no SACK) it took 1260, 1310 and 1042
-    // (loss 2, 10, 25); now about 660-700 each, with SACK or without.
+    // (loss 2, 10, 25); then 661, 653, 653 with SACK and 669, 706, 680
+    // without; with acknowledgments delayed 598, 550, 553 and 598, 534,
+    // 588.
     const runs = [_]struct { loss: u8, sack: bool, most: usize }{
-        .{ .loss = 2, .sack = true, .most = 850 },
-        .{ .loss = 10, .sack = true, .most = 850 },
-        .{ .loss = 25, .sack = true, .most = 800 },
-        .{ .loss = 2, .sack = false, .most = 850 },
-        .{ .loss = 10, .sack = false, .most = 850 },
-        .{ .loss = 25, .sack = false, .most = 800 },
+        .{ .loss = 2, .sack = true, .most = 650 },
+        .{ .loss = 10, .sack = true, .most = 650 },
+        .{ .loss = 25, .sack = true, .most = 650 },
+        .{ .loss = 2, .sack = false, .most = 650 },
+        .{ .loss = 10, .sack = false, .most = 650 },
+        .{ .loss = 25, .sack = false, .most = 650 },
     };
     for (runs) |run| {
         const loss = run.loss;
@@ -628,10 +635,12 @@ test "random and mutated segments at an open connection: refused or handled, its
     var out: [1600]u8 = undefined;
     var raw: [1600]u8 = undefined;
     var now: u64 = 0;
+    var delacks_due: usize = 0;
     for (0..300) |round| {
         try pairAgain(&a, &b, &bufs);
         var n: Net = .{ .a = &a, .b = &b, .now = now };
         try handshake(&n, random.int(u32), random.int(u32));
+        if (random.boolean()) b.quick_acks = 0; // past the first segments
         for (0..400) |_| {
             now = n.now;
             switch (random.uintLessThan(u8, 12)) {
@@ -665,14 +674,14 @@ test "random and mutated segments at an open connection: refused or handled, its
                 },
                 7 => _ = b.send(raw[0..random.uintLessThan(usize, 1600)]),
                 8 => _ = b.recv(raw[0..random.uintLessThan(usize, 1600)]),
-                // Data from beyond where the connection is, as a peer that
+                // Data where the connection is, or beyond, as a peer that
                 // lost something would send it next, with SACK blocks of
                 // what it says it holds of the connection's own.
                 9, 10 => {
                     var s: tcp.Segment = .{
                         .src_port = A.port,
                         .dst_port = B.port,
-                        .seq = b.rcv_nxt +% random.uintLessThan(u32, 10000),
+                        .seq = b.rcv_nxt +% (if (random.boolean()) 0 else random.uintLessThan(u32, 10000)),
                         .ack = b.snd_una,
                         .flags = .{ .ack = true },
                         .window = random.int(u16),
@@ -685,6 +694,10 @@ test "random and mutated segments at an open connection: refused or handled, its
                 else => n.now += random.uintLessThan(u64, 3000),
             }
             if (round % 7 == 0 and random.uintLessThan(u16, 300) == 0) b.close();
+            // Nagle and the delayed acknowledgments, switched now and then.
+            if (random.uintLessThan(u8, 40) == 0) b.setNodelay(random.boolean());
+            if (random.uintLessThan(u8, 40) == 0) b.setQuickack(random.boolean());
+            if (b.delack_deadline) |d| delacks_due += @intFromBool(d <= n.now);
             // Whatever it says in answer can be read, and its numbers hold.
             for (0..64) |_| {
                 const len = b.transmit(n.now, &out) orelse break;
@@ -696,9 +709,12 @@ test "random and mutated segments at an open connection: refused or handled, its
             try expect(@as(i32, @bitCast(b.snd_max -% b.snd_nxt)) >= 0);
             try expect(b.snd_max -% b.snd_una <= b.tx.buf.len + 2);
             try checkRanges(&b);
+            // An acknowledgment that waits does so for at most 40 ms.
+            if (b.delack_deadline) |d| try expect(d > n.now and d <= n.now + b.config.delack);
             if (b.state == .closed) break;
         }
     }
+    try expect(delacks_due > 50); // (the timer ran out, many times)
 }
 
 test "the congestion window: ten segments at first, more as they are acknowledged, one after a timeout" {
@@ -1333,4 +1349,505 @@ test "a SACK block over the FIN: the data is skipped, the FIN still sent again" 
     len = a.transmit(n.now, &out).?;
     s = tcp.parse(out[0..len], A.addr, B.addr).?;
     try expect(s.seq == una +% 1000 and s.payload.len == 0 and s.flags.fin);
+}
+
+// ---------------------------------------------------------------------
+// Delayed acknowledgments, and Nagle's rule
+
+/// The bytes `from..to` of the stream, as `give` does, with PSH set.
+fn givePush(c: *Connection, now: u64, start: u32, from: usize, to: usize) void {
+    c.receive(now, .{
+        .src_port = c.remote.port,
+        .dst_port = c.local.port,
+        .seq = start +% @as(u32, @intCast(from)),
+        .ack = c.snd_nxt,
+        .flags = .{ .ack = true, .psh = true },
+        .window = 0xFFFF,
+        .payload = pattern[from..to],
+    });
+}
+
+/// An acknowledgment from `b`'s side to `a` of everything up to `ack`.
+fn ackTo(a: *Connection, now: u64, ack: u32) void {
+    a.receive(now, .{
+        .src_port = B.port,
+        .dst_port = A.port,
+        .seq = a.rcv_nxt,
+        .ack = ack,
+        .flags = .{ .ack = true },
+        .window = @intCast(a.snd_wnd >> a.snd_wscale),
+    });
+}
+
+test "a delayed acknowledgment: one segment waits 40 ms, the second full one is acknowledged at once, PSH changes nothing" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    var n: Net = undefined;
+    const start = try opened(65536, &a, &b, &bufs, &n);
+    defer free(&bufs);
+    var out: [1600]u8 = undefined;
+    b.quick_acks = 0; // past the first segments of the connection
+    const full: usize = a.mss; // what the peer sends when it has enough
+    const t0 = n.now;
+
+    give(&b, t0, start, 0, full);
+    try expect(answer(&b, t0, &out) == null);
+    try expectEqual(@as(?u64, t0 + 40), b.delack_deadline);
+    try expectEqual(@as(?u64, t0 + 40), b.nextDeadline());
+    try expect(answer(&b, t0 + 39, &out) == null);
+    const late = answer(&b, t0 + 40, &out).?;
+    try expect(late.ack == start +% @as(u32, @intCast(full)) and late.payload.len == 0);
+    try expect(b.delack_deadline == null and b.nextDeadline() == null);
+
+    // Every second full segment: at once.
+    give(&b, t0 + 50, start, full, 2 * full);
+    try expect(answer(&b, t0 + 50, &out) == null);
+    give(&b, t0 + 51, start, 2 * full, 3 * full);
+    const both = answer(&b, t0 + 51, &out).?;
+    try expectEqual(start +% @as(u32, @intCast(3 * full)), both.ack);
+    try expect(b.delack_deadline == null);
+
+    // Small segments, pushed: they wait, from the first one on, until
+    // more than a full segment has come.
+    const at = 3 * full;
+    givePush(&b, t0 + 100, start, at, at + 100);
+    givePush(&b, t0 + 110, start, at + 100, at + 200);
+    givePush(&b, t0 + 120, start, at + 200, at + 300);
+    try expect(answer(&b, t0 + 120, &out) == null);
+    try expectEqual(@as(?u64, t0 + 140), b.delack_deadline);
+    give(&b, t0 + 130, start, at + 300, at + 300 + full);
+    try expectEqual(start +% @as(u32, @intCast(at + 300 + full)), answer(&b, t0 + 130, &out).?.ack);
+    try expectEqual(at + 300 + full, try readStream(&b, 0));
+}
+
+test "acknowledged at once: data out of order, a gap filled, old data, a full buffer, the FIN" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    var n: Net = undefined;
+    const start = try opened(8192, &a, &b, &bufs, &n);
+    defer free(&bufs);
+    var out: [1600]u8 = undefined;
+    b.quick_acks = 0;
+    const now = n.now;
+    give(&b, now, start, 2000, 3000); // beyond a gap: a repeated acknowledgment with its block
+    var s = answer(&b, now, &out).?;
+    try expect(s.ack == start and s.sack_count == 1);
+    give(&b, now, start, 0, 100); // a little of the gap filled
+    s = answer(&b, now, &out).?;
+    try expect(s.ack == start +% 100 and s.sack_count == 1);
+    give(&b, now, start, 100, 2000); // the rest of it
+    try expectEqual(start +% 3000, answer(&b, now, &out).?.ack);
+    give(&b, now, start, 0, 1000); // here already: our acknowledgment was lost
+    try expectEqual(start +% 3000, answer(&b, now, &out).?.ack);
+    give(&b, now, start, 3000, 3100); // nothing urgent: waits
+    try expect(answer(&b, now, &out) == null and b.delack_deadline != null);
+    give(&b, now, start, 3100, 8100);
+    _ = answer(&b, now, &out).?;
+    // More than the buffer has room for: the window is closed, said now.
+    give(&b, now, start, 8100, 8300);
+    s = answer(&b, now, &out).?;
+    try expect(s.ack == start +% 8192 and s.window == 0 and b.delack_deadline == null);
+    try expectEqual(@as(usize, 8192), try readStream(&b, 0));
+    _ = answer(&b, now, &out); // (the window opened)
+    // The FIN.
+    b.receive(now, .{ .src_port = A.port, .dst_port = B.port, .seq = start +% 8192, .ack = b.snd_nxt, .flags = .{ .ack = true, .fin = true }, .window = 0xFFFF, .payload = pattern[8192..8200] });
+    s = answer(&b, now, &out).?;
+    try expect(s.ack == start +% 8201 and b.state == .close_wait);
+}
+
+test "a window update is sent at once only when it matters" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    var n: Net = undefined;
+    const start = try opened(8192, &a, &b, &bufs, &n);
+    defer free(&bufs);
+    var out: [1600]u8 = undefined;
+    b.quick_acks = 0;
+    const now = n.now;
+    give(&b, now, start, 0, 8192);
+    try expectEqual(@as(u16, 0), answer(&b, now, &out).?.window); // full
+    var sink: [8192]u8 = undefined;
+    // A little read: the window stays silly small, nothing said.
+    try expectEqual(@as(usize, 100), b.recv(sink[0..100]));
+    try expect(answer(&b, now, &out) == null);
+    // Half the buffer: the peer, which knows of none, is told.
+    try expectEqual(@as(usize, 4000), b.recv(sink[0..4000]));
+    try expectEqual(@as(u16, 4100), answer(&b, now, &out).?.window);
+    // The rest: the peer knows of more than half the buffer, which keeps
+    // it sending; this goes with the next acknowledgment.
+    try expectEqual(@as(usize, 4092), b.recv(&sink));
+    try expect(answer(&b, now, &out) == null);
+    give(&b, now, start, 8192, 8192 + 100);
+    try expect(answer(&b, now, &out) == null); // (delayed)
+    try expectEqual(@as(u16, 8192 - 100), answer(&b, b.delack_deadline.?, &out).?.window);
+}
+
+test "an acknowledgment rides on the data of the answer, and the connection is seen to be interactive" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    var n: Net = undefined;
+    const start = try opened(65536, &a, &b, &bufs, &n);
+    defer free(&bufs);
+    var out: [1600]u8 = undefined;
+    b.quick_acks = 0;
+    give(&b, n.now, start, 0, 100);
+    try expect(b.delack_deadline != null and !b.pingpong);
+    try expectEqual(@as(usize, 100), try readStream(&b, 0));
+    try expectEqual(@as(usize, 6), b.send("answer"));
+    const len = b.transmit(n.now + 1, &out).?;
+    const s = tcp.parse(out[0..len], B.addr, A.addr).?;
+    try expect(std.mem.eql(u8, s.payload, "answer") and s.ack == start +% 100);
+    try expect(b.transmit(n.now + 1, &out) == null); // and no acknowledgment of its own
+    try expect(b.delack_deadline == null and b.pingpong);
+}
+
+test "quick acknowledgments: the first segments at once, until the connection answers; TCP_QUICKACK" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    var n: Net = undefined;
+    const start = try opened(65536, &a, &b, &bufs, &n);
+    defer free(&bufs);
+    var out: [1600]u8 = undefined;
+    try expectEqual(@as(u8, tcp.QUICK_ACKS), b.quick_acks);
+    try expect(b.quickack());
+    var at: usize = 0;
+    for (0..tcp.QUICK_ACKS) |_| {
+        give(&b, n.now, start, at, at + 10);
+        at += 10;
+        try expectEqual(start +% @as(u32, @intCast(at)), answer(&b, n.now, &out).?.ack);
+    }
+    give(&b, n.now, start, at, at + 10);
+    at += 10;
+    try expect(answer(&b, n.now, &out) == null and b.delack_deadline != null);
+    _ = answer(&b, b.delack_deadline.?, &out).?;
+
+    // Another connection, which answers what comes: no more quick ones.
+    try pairAgain(&a, &b, &bufs);
+    n = .{ .a = &a, .b = &b };
+    try handshake(&n, 0xFFFF_F000, 5000);
+    give(&b, n.now, start, 0, 10);
+    _ = answer(&b, n.now, &out).?; // the first: at once
+    _ = b.send("ok");
+    _ = answer(&b, n.now, &out).?;
+    try expect(b.pingpong and !b.quickack() and b.quick_acks == tcp.QUICK_ACKS - 1);
+    give(&b, n.now, start, 10, 20);
+    try expect(answer(&b, n.now, &out) == null); // waits for the answer
+    // None came in time: not interactive after all, quick again.
+    _ = answer(&b, b.delack_deadline.?, &out).?;
+    try expect(!b.pingpong);
+    give(&b, n.now + 100, start, 20, 30);
+    try expect(answer(&b, n.now + 100, &out) != null);
+
+    // TCP_QUICKACK off: they wait; on: the one waiting goes now.
+    b.setQuickack(false);
+    try expect(!b.quickack());
+    give(&b, n.now + 200, start, 30, 40);
+    try expect(answer(&b, n.now + 200, &out) == null);
+    b.setQuickack(true);
+    try expect(b.quickack() and b.delack_deadline == null);
+    try expectEqual(start +% 40, answer(&b, n.now + 200, &out).?.ack);
+}
+
+/// How many segments of data `c` puts on the wire now.
+fn countData(c: *Connection, now: u64, out: *[1600]u8) !usize {
+    var k: usize = 0;
+    for (0..64) |_| {
+        const len = c.transmit(now, out) orelse break;
+        if (tcp.parse(out[0..len], c.local.addr, c.remote.addr).?.payload.len != 0) k += 1;
+    }
+    return k;
+}
+
+test "Nagle: a small segment waits while another is unacknowledged; not with NODELAY, not with the FIN" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    var n: Net = undefined;
+    _ = try opened(65536, &a, &b, &bufs, &n);
+    defer free(&bufs);
+    var out: [1600]u8 = undefined;
+    _ = a.send("abc");
+    var s = answer(&a, n.now, &out).?;
+    try expect(std.mem.eql(u8, s.payload, "abc"));
+    _ = a.send("def");
+    try expect(a.transmit(n.now, &out) == null); // held: "abc" is out there
+    ackTo(&a, n.now, a.snd_max);
+    s = answer(&a, n.now, &out).?;
+    try expect(std.mem.eql(u8, s.payload, "def")); // let go by the acknowledgment
+    // With more written, it goes as soon as it fills a segment.
+    _ = a.send("ghi");
+    try expect(a.transmit(n.now, &out) == null);
+    _ = a.send(pattern[0 .. a.mss - 3]);
+    s = answer(&a, n.now, &out).?;
+    try expect(s.payload.len == a.mss and std.mem.eql(u8, s.payload[0..3], "ghi"));
+    ackTo(&a, n.now, a.snd_max);
+    // NODELAY: at once, however much is unacknowledged.
+    a.setNodelay(true);
+    _ = a.send("jkl");
+    try expectEqual(@as(usize, 1), try countData(&a, n.now, &out));
+    _ = a.send("mno");
+    try expectEqual(@as(usize, 1), try countData(&a, n.now, &out));
+    // The FIN takes what waits with it.
+    a.setNodelay(false);
+    _ = a.send("pqr");
+    try expect(a.transmit(n.now, &out) == null);
+    a.close();
+    s = answer(&a, n.now, &out).?;
+    try expect(std.mem.eql(u8, s.payload, "pqr") and s.flags.fin);
+}
+
+test "Minshall: the short tail of a long write goes at once; the next small one waits for the tail's acknowledgment" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    var n: Net = undefined;
+    _ = try opened(65536, &a, &b, &bufs, &n);
+    defer free(&bufs);
+    var out: [1600]u8 = undefined;
+    const mss: u32 = a.mss;
+    const una = a.snd_una;
+    // A full segment out there and no small one: a small one goes (plain
+    // Nagle would hold it until the full one is acknowledged).
+    _ = a.send(pattern[0 .. mss + 100]);
+    try expectEqual(@as(usize, 2), try countData(&a, n.now, &out));
+    _ = a.send(pattern[0..50]);
+    try expect(a.transmit(n.now, &out) == null); // the 100 are out there
+    ackTo(&a, n.now, una +% mss); // the full one only
+    try expect(a.transmit(n.now, &out) == null);
+    ackTo(&a, n.now, una +% mss + 100);
+    try expectEqual(@as(usize, 1), try countData(&a, n.now, &out));
+}
+
+/// A program at `a` writes a request in two pieces and waits for the
+/// answer, which the program at `b` writes when it has the whole request:
+/// how long that takes, in the simulated milliseconds of `n`.
+fn writeWriteRead(n: *Net) !u64 {
+    const t0 = n.now;
+    try expectEqual(@as(usize, 5), n.a.send("HEAD "));
+    n.flush();
+    try expectEqual(@as(usize, 5), n.a.send("body\n"));
+    var answered = false;
+    var got: usize = 0;
+    var buf: [64]u8 = undefined;
+    for (0..10_000) |_| {
+        if (!answered and n.b.readable() == 10) {
+            try expectEqual(@as(usize, 10), n.b.recv(&buf));
+            try expect(std.mem.eql(u8, buf[0..10], "HEAD body\n"));
+            _ = n.b.send("answer");
+            answered = true;
+        }
+        got += n.a.recv(buf[got..]);
+        if (got == 6) break;
+        if (!try n.step()) break;
+    }
+    try expectEqual(@as(usize, 6), got);
+    return n.now - t0;
+}
+
+test "write, write, read: Nagle and delayed acknowledgments cost one delay; NODELAY none" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    var n: Net = undefined;
+    _ = try opened(65536, &a, &b, &bufs, &n);
+    defer free(&bufs);
+    // A new connection: the first "HEAD " is acknowledged at once (quick).
+    try expect(try writeWriteRead(&n) < 10);
+    // From then on the server is seen to answer, and waits for the whole
+    // request before it does: "body" waits for the acknowledgment of
+    // "HEAD ", which waits 40 ms for an answer that waits for "body".
+    for (0..3) |_| {
+        const took = try writeWriteRead(&n);
+        try expect(took >= 40 and took < 50);
+    }
+    a.setNodelay(true);
+    for (0..3) |_| try expect(try writeWriteRead(&n) < 10);
+}
+
+/// Pure acknowledgments the receiver sends while a megabyte goes one way,
+/// with acknowledgments delayed up to `delack` (0: none delayed).
+fn bulkPureAcks(delack: u64) !usize {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    try pair(65536, &a, &b, &bufs);
+    defer free(&bufs);
+    a.config.delack = delack;
+    b.config.delack = delack;
+    var n: Net = .{ .a = &a, .b = &b };
+    try handshake(&n, 1, 2);
+    n.pure_acks = .{ 0, 0 };
+    const total = 1 << 20;
+    var chunk: [4096]u8 = undefined;
+    @memset(&chunk, 0x42);
+    var sent: usize = 0;
+    var got: usize = 0;
+    for (0..1_000_000) |_| {
+        if (got == total) break;
+        sent += a.send(chunk[0..@min(chunk.len, total - sent)]);
+        got += b.recv(&chunk);
+        if (!try n.step()) break;
+    }
+    try expectEqual(@as(usize, total), got);
+    return n.pure_acks[1];
+}
+
+test "a megabyte one way: about half as many acknowledgments as segments of data" {
+    const now = try bulkPureAcks(0);
+    const delayed = try bulkPureAcks(40);
+    const segments = (1 << 20) / 1448;
+    try expect(now >= segments - 10); // one each, at once
+    try expect(delayed * 10 >= now * 4 and delayed * 10 <= now * 6);
+}
+
+// ---------------------------------------------------------------------
+// SYN cookies
+
+const cookie = tcp.cookie;
+const key: cookie.Key = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+
+test "a SYN cookie is accepted with the MSS it carries, taken down to the table's" {
+    const now: u64 = 5 * cookie.PERIOD + 1234;
+    const cases = [_][2]u16{
+        .{ 1460, 1460 }, .{ 9000, 1460 }, .{ 1459, 1440 }, .{ 1440, 1440 },
+        .{ 1400, 1300 }, .{ 1300, 1300 }, .{ 1299, 536 },  .{ 536, 536 },
+        .{ 100, 536 }, // less than the least: the least (as Linux)
+    };
+    for (cases) |c| {
+        for ([_]u32{ 0, 1, 0x7FFF_FFFF, 0xFFFF_FFFF, 0x1234_5678 }) |isn| {
+            const v = cookie.make(&key, B, A, isn, c[0], now);
+            try expectEqual(@as(?u16, c[1]), cookie.check(&key, B, A, isn, v, now));
+        }
+    }
+}
+
+test "a SYN cookie with any field changed is refused, and so is one too old or from the future" {
+    const now: u64 = 7 * cookie.PERIOD + 10;
+    const isn: u32 = 0xDEAD_BEEF;
+    const v = cookie.make(&key, B, A, isn, 1460, now);
+    try expect(cookie.check(&key, B, A, isn, v, now) != null);
+    // Another end, another number of the peer's, another key.
+    const other_addr: tcp.Endpoint = .{ .addr = A.addr +% 1, .port = A.port };
+    const other_port: tcp.Endpoint = .{ .addr = A.addr, .port = A.port +% 1 };
+    try expect(cookie.check(&key, B, other_addr, isn, v, now) == null);
+    try expect(cookie.check(&key, B, other_port, isn, v, now) == null);
+    try expect(cookie.check(&key, other_addr, A, isn, v, now) == null);
+    try expect(cookie.check(&key, .{ .addr = B.addr, .port = B.port + 1 }, A, isn, v, now) == null);
+    try expect(cookie.check(&key, .{ .addr = B.addr +% 1, .port = B.port }, A, isn, v, now) == null);
+    try expect(cookie.check(&key, A, B, isn, v, now) == null); // the ends swapped
+    try expect(cookie.check(&key, B, A, isn +% 1, v, now) == null);
+    var other_key = key;
+    other_key[3] ^= 0x40;
+    try expect(cookie.check(&other_key, B, A, isn, v, now) == null);
+    // Any one bit of the cookie; but for the lowest two, which only move
+    // the MSS's index (as in Linux's: the peer's own SYN says its MSS
+    // anyway), never to the MSS it was made with.
+    for (0..32) |bit| {
+        const got = cookie.check(&key, B, A, isn, v ^ (@as(u32, 1) << @intCast(bit)), now);
+        if (bit >= 2) try expect(got == null) else try expect(got != @as(?u16, 1460));
+    }
+    // Its age: this step and the next, not the one after, nor before it was made.
+    try expect(cookie.check(&key, B, A, isn, v, now + cookie.PERIOD) != null);
+    try expect(cookie.check(&key, B, A, isn, v, now + 2 * cookie.PERIOD) == null);
+    try expect(cookie.check(&key, B, A, isn, v, now + 300 * cookie.PERIOD) == null);
+    try expect(cookie.check(&key, B, A, isn, v, now - cookie.PERIOD) == null);
+    // Random values pass a check by chance about four times in 2^24.
+    var prng = std.Random.DefaultPrng.init(0x636f6f6b);
+    var passed: usize = 0;
+    for (0..200_000) |_| passed += @intFromBool(cookie.check(&key, B, A, isn, prng.random().int(u32), now) != null);
+    try expect(passed <= 2);
+}
+
+test "the options a cookie's timestamp carries, and the timestamp is never later than now" {
+    for ([_]u64{ 0, 63, 64, 1000, 0xFFFF_FFFF, 0x1_0000_0005 }) |now| {
+        for ([_]?u8{ null, 0, 1, 7, 14 }) |w| {
+            for ([_]bool{ false, true }) |sack| {
+                const ts = cookie.timestamp(now, w, sack);
+                const t: u32 = @truncate(now);
+                try expect(t -% ts < 64);
+                const o = cookie.options(ts);
+                try expectEqual(w, o.wscale);
+                try expectEqual(sack, o.sack);
+            }
+        }
+    }
+    try expectEqual(@as(?u8, null), cookie.options(0x3F).wscale); // 15: none
+}
+
+/// `a` opens to `b`, which is a listener that keeps nothing: it answers
+/// with a cookie, and `b` is made from the ACK. `syn_change` alters the
+/// SYN on its way (to take options off).
+fn cookieHandshake(n: *Net, syn_change: *const fn (*tcp.Segment) void) !void {
+    var buf: [128]u8 = undefined;
+    var out: [128]u8 = undefined;
+    n.a.connect(n.now, A, B, 0xFFFF_FF00);
+    var len = n.a.transmit(n.now, &buf).?;
+    var syn = tcp.parse(buf[0..len], A.addr, B.addr).?;
+    syn_change(&syn);
+    const iss = cookie.make(&key, B, A, syn.seq, syn.mss orelse 536, n.now);
+    len = cookie.writeSynAck(&out, syn, B, A, iss, n.b.rx.buf.len, n.now);
+    n.now += 1;
+    n.a.receive(n.now, tcp.parse(out[0..len], B.addr, A.addr).?);
+    try expectEqual(tcp.State.established, n.a.state);
+    len = n.a.transmit(n.now, &buf).?;
+    const ack = tcp.parse(buf[0..len], A.addr, B.addr).?;
+    try expect(ack.flags.ack and !ack.flags.syn);
+    n.now += 1;
+    const mss = cookie.check(&key, B, A, ack.seq -% 1, ack.ack -% 1, n.now).?;
+    n.b.acceptCookie(n.now, B, A, ack, ack.ack -% 1, mss);
+    try expectEqual(tcp.State.established, n.b.state);
+}
+
+fn keepAll(_: *tcp.Segment) void {}
+fn noTimestamps(s: *tcp.Segment) void {
+    s.ts = null;
+}
+fn smallMss(s: *tcp.Segment) void {
+    s.mss = 1400;
+}
+
+test "a connection made from a cookie: the options carried by the timestamp, data both ways" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    try pair(256 * 1024, &a, &b, &bufs);
+    defer free(&bufs);
+    var n: Net = .{ .a = &a, .b = &b, .now = 3 * cookie.PERIOD };
+    try cookieHandshake(&n, keepAll);
+    // As the handshake a listener keeps would have agreed.
+    try expect(b.ts_ok and a.ts_ok and b.sack_ok and a.sack_ok);
+    try expectEqual(@as(u4, 3), b.snd_wscale); // a's: 256 KiB
+    try expectEqual(@as(u4, 3), b.rcv_wscale);
+    try expectEqual(@as(u4, 3), a.snd_wscale);
+    try expectEqual(@as(u16, 1460 - 12), b.mss);
+    try expectEqual(@as(u32, 256 * 1024), b.snd_wnd);
+    try exchange(&n, 300_000);
+    a.close();
+    b.close();
+    try n.until(.closed, .closed);
+}
+
+test "a connection made from a cookie without timestamps: no window scale, no SACK; the MSS of the table" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    try pair(256 * 1024, &a, &b, &bufs);
+    defer free(&bufs);
+    var n: Net = .{ .a = &a, .b = &b };
+    try cookieHandshake(&n, noTimestamps);
+    try expect(!b.ts_ok and !a.ts_ok and !b.sack_ok and !a.sack_ok);
+    try expect(b.snd_wscale == 0 and b.rcv_wscale == 0 and a.snd_wscale == 0 and a.rcv_wscale == 0);
+    try expectEqual(@as(u16, 1460), b.mss);
+    try exchange(&n, 100_000);
+
+    try pairAgain(&a, &b, &bufs);
+    n = .{ .a = &a, .b = &b };
+    try cookieHandshake(&n, smallMss);
+    try expectEqual(@as(u16, 1300 - 12), b.mss); // 1400 said, 1300 kept
+    try exchange(&n, 100_000);
 }

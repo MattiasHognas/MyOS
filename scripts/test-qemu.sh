@@ -566,6 +566,8 @@ run_scenario() {
             expect_line '^there$'
             expect_line "^ls: cannot access '/nonexistent': No such file or directory$"
             expect_line '^status 2$'
+            expect_line '^status-in-line 1$'
+            expect_line '^late set-in-line$'
             expect_line '^sh: nosuch: command not found$'
             expect_line '^b$'
             expect_line '^or-branch$'

@@ -966,9 +966,10 @@ pub fn describe(buf: []u8) []const u8 {
 // has its last data and FIN to get through, and TIME-WAIT to sit out).
 //
 // What comes in is handled on the device's thread; what a timer brings
-// (a retransmission, the end of TIME-WAIT) on a thread of TCP's own,
-// woken by one kernel timer set for the earliest deadline of all
-// connections. Both, and the programs' calls, hold the stack's lock.
+// (a retransmission, the end of TIME-WAIT, an acknowledgment that has
+// waited long enough) on a thread of TCP's own, woken by one kernel
+// timer set for the earliest deadline of all connections. Both, and the
+// programs' calls, hold the stack's lock.
 // One table and one lock for now: tables per CPU are an open task.
 
 const tcp = packet.tcp;
@@ -1001,6 +1002,13 @@ const BUFFER = 64 * 1024;
 const MAX_CONNECTIONS = 1024;
 const MAX_LISTENERS = 8;
 const BACKLOG = 16;
+/// The most connections of a listener's queue that are not open yet
+/// (half-open: our SYN+ACK sent, its ACK not come): half of it, so that
+/// a flood of SYNs leaves room for the connections that open, through
+/// cookies (Linux keeps a SYN queue apart from the accept queue for the
+/// same reason). Beyond it a SYN is answered with a cookie and nothing
+/// is kept. Tests set it lower.
+pub var tcp_half_open_limit: usize = BACKLOG / 2;
 
 pub const Conn = struct {
     c: tcp.Connection = tcp.Connection.init(&.{}, &.{}),
@@ -1034,6 +1042,10 @@ pub const Listener = struct {
     ctx: usize = 0,
     /// Threads waiting in `accept`.
     waiting: WaitQueue = .{},
+    /// When it last answered a SYN with a cookie (milliseconds): only
+    /// for a while after that is an ACK taken to bring one back, so that
+    /// nobody can guess at cookies when there was no reason for them.
+    cookie_at: ?u64 = null,
 };
 
 /// The times and limits new connections get (Linux's; tests shorten them).
@@ -1045,12 +1057,20 @@ var listeners: [MAX_LISTENERS]Listener = @splat(.{});
 /// What initial sequence numbers are derived with (RFC 6528): nobody who
 /// does not know it can tell where a connection's numbers start.
 var tcp_secret: [16]u8 = @splat(0);
+/// The key of the SYN cookies (`tcp.cookie`).
+var cookie_secret: tcp.cookie.Key = @splat(0);
+/// Counted, for tests and `/proc` later.
+pub var tcp_stats: struct { cookies_sent: u64 = 0, cookies_taken: u64 = 0 } = .{};
+/// For tests: what goes to this address is lost on the way (0: nothing),
+/// as for a peer that is not there.
+pub var tcp_lose_to: Ip = 0;
 var tcp_timer: timer.Timer = .{ .callback = tcpTimerFired };
 var tcp_thread: ?*thread.Thread = null;
 var tcp_due: std.atomic.Value(bool) = .init(false);
 
 fn tcpInit() void {
     random.bytes(&tcp_secret);
+    random.bytes(&cookie_secret);
     tcp_thread = thread.spawn(tcpWorker, null) catch null;
 }
 
@@ -1130,7 +1150,7 @@ fn tcpPump(cn: *Conn) void {
     // (Bounded: a window's worth at a time; the rest when it is acknowledged.)
     while (sent < 64) : (sent += 1) {
         const len = cn.c.transmit(now, out[at..]) orelse break;
-        ipSend(cn.mac, cn.c.local.addr, cn.c.remote.addr, packet.PROTO_TCP, len);
+        if (cn.c.remote.addr != tcp_lose_to) ipSend(cn.mac, cn.c.local.addr, cn.c.remote.addr, packet.PROTO_TCP, len);
     }
     if (cn.on_change) |f| f(cn.ctx);
     _ = cn.waiting.wakeAll();
@@ -1207,6 +1227,61 @@ fn tcpWorker() void {
     }
 }
 
+/// A free place in `l`'s queue.
+fn freePlace(l: *Listener) ?*?*Conn {
+    for (&l.queue) |*q| {
+        if (q.* == null) return q;
+    }
+    return null;
+}
+
+/// The connections in `l`'s queue that are not open yet.
+fn halfOpen(l: *const Listener) usize {
+    var n: usize = 0;
+    for (l.queue) |q| {
+        const cn = q orelse continue;
+        n += @intFromBool(cn.c.state == .syn_received);
+    }
+    return n;
+}
+
+/// Answer the SYN `s` that came to `l` with a cookie, keeping nothing.
+fn synCookie(l: *Listener, local: tcp.Endpoint, remote: tcp.Endpoint, s: tcp.Segment, from: ?packet.Mac) void {
+    const now = nowMs();
+    const iss = tcp.cookie.make(&cookie_secret, local, remote, s.seq, s.mss orelse 536, now);
+    l.cookie_at = now;
+    tcp_stats.cookies_sent += 1;
+    if (remote.addr == tcp_lose_to) return;
+    const at = packet.ETH_HEADER + packet.IP_HEADER;
+    const len = tcp.cookie.writeSynAck(out[at..], s, local, remote, iss, BUFFER, now);
+    ipSend(from, local.addr, remote.addr, packet.PROTO_TCP, len);
+}
+
+/// The acknowledgment `s` came to `l` for no connection: if it brings
+/// back a cookie `l` sent lately, the connection is made now, in `l`'s
+/// queue. True if it was a cookie (taken, or dropped for want of room:
+/// the peer sends again, with the same cookie); false if not, and it is
+/// answered as any segment for no connection.
+fn cookieAck(l: *Listener, local: tcp.Endpoint, remote: tcp.Endpoint, s: tcp.Segment, from: ?packet.Mac) bool {
+    const now = nowMs();
+    const sent = l.cookie_at orelse return false;
+    if (now -| sent >= tcp.cookie.LIFETIME) return false;
+    const iss = s.ack -% 1;
+    const mss = tcp.cookie.check(&cookie_secret, local, remote, s.seq -% 1, iss, now) orelse return false;
+    const place = freePlace(l) orelse return true;
+    const cn = allocConn() catch return true;
+    cn.mac = from;
+    cn.listener = l;
+    place.* = cn;
+    tcp_stats.cookies_taken += 1;
+    cn.c.acceptCookie(now, local, remote, s, iss, mss);
+    // (It is open now; if the ACK was not taken after all, the connection
+    // is not left half open with no timer to end it.)
+    if (cn.c.state == .syn_received) cn.c.abort();
+    tcpPump(cn);
+    return true;
+}
+
 /// A TCP segment came in an IPv4 datagram for us, from the card at `from`
 /// (null: from ourselves).
 fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
@@ -1215,17 +1290,19 @@ fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
         cn.c.receive(nowMs(), s);
         return tcpPump(cn);
     }
+    const local: tcp.Endpoint = .{ .addr = p.dst, .port = s.dst_port };
+    const remote: tcp.Endpoint = .{ .addr = p.src, .port = s.src_port };
     // A SYN for a listener: a connection of its own, if there is room in
-    // the listener's queue and the table (else nothing is said, and the
-    // peer's SYN comes again).
+    // the listener's queue, for another half-open one, and in the table.
+    // Without room for half-open ones (or a slot in the table) it is
+    // answered with a cookie and nothing is kept; with the queue full of
+    // connections nobody accepted, nothing is said (as Linux), and the
+    // peer's SYN comes again.
     if (s.flags.syn and !s.flags.ack and !s.flags.rst) {
         if (findListenerFor(s.dst_port, p.dst)) |l| {
-            const place = for (&l.queue) |*q| {
-                if (q.* == null) break q;
-            } else return drop();
-            const cn = allocConn() catch return drop();
-            const local: tcp.Endpoint = .{ .addr = p.dst, .port = s.dst_port };
-            const remote: tcp.Endpoint = .{ .addr = p.src, .port = s.src_port };
+            const place = freePlace(l) orelse return drop();
+            if (halfOpen(l) >= tcp_half_open_limit) return synCookie(l, local, remote, s, from);
+            const cn = allocConn() catch return synCookie(l, local, remote, s, from);
             cn.c.accept(nowMs(), local, remote, s, initialSequence(local, remote));
             cn.mac = from;
             cn.listener = l;
@@ -1233,7 +1310,14 @@ fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
             return tcpPump(cn);
         }
     }
+    // An acknowledgment for a listener may bring a cookie back.
+    if (s.flags.ack and !s.flags.syn and !s.flags.rst) {
+        if (findListenerFor(s.dst_port, p.dst)) |l| {
+            if (cookieAck(l, local, remote, s, from)) return;
+        }
+    }
     // For no connection and no listener: a reset says so.
+    if (p.src == tcp_lose_to) return;
     const at = packet.ETH_HEADER + packet.IP_HEADER;
     const len = tcp.writeReset(out[at..], s, p.src, p.dst) orelse return;
     ipSend(from, p.dst, p.src, packet.PROTO_TCP, len);
@@ -1460,6 +1544,29 @@ pub fn tcpKeepalive(cn: *Conn, on: bool) void {
     tcpRearm(nowMs());
 }
 
+/// `TCP_NODELAY`: turned on, what Nagle's rule holds goes now.
+pub fn tcpNodelay(cn: *Conn, on: bool) void {
+    const held = lock.acquire();
+    defer unlock(held);
+    cn.c.setNodelay(on);
+    tcpPump(cn);
+}
+
+/// `TCP_QUICKACK`: turned on, an acknowledgment that waits goes now.
+pub fn tcpQuickack(cn: *Conn, on: bool) void {
+    const held = lock.acquire();
+    defer unlock(held);
+    cn.c.setQuickack(on);
+    tcpPump(cn);
+}
+
+/// What `TCP_QUICKACK` reads back.
+pub fn tcpQuickackOn(cn: *Conn) bool {
+    const held = lock.acquire();
+    defer unlock(held);
+    return cn.c.quickack();
+}
+
 /// Queue what fits of `data` to be sent, without waiting; how much.
 pub fn tcpSend(cn: *Conn, data: []const u8) TcpError!usize {
     const held = lock.acquire();
@@ -1579,6 +1686,28 @@ pub fn tcpClose(cn: *Conn) void {
     if (cn.c.readable() != 0) cn.c.abort() else cn.c.close();
     cn.orphan = true;
     tcpPump(cn);
+}
+
+/// For tests: the segment `s` comes from `src` to `dst` as if from the
+/// wire (no options beyond a SYN's, no data). Its answers go where its
+/// source is: to the loopback queue, or nowhere for `tcp_lose_to`.
+pub fn tcpInject(src: Ip, dst: Ip, s: tcp.Segment) void {
+    const held = lock.acquire();
+    defer unlock(held);
+    var buf: [tcp.HEADER + tcp.MAX_OPTIONS]u8 = undefined;
+    const len = tcp.write(&buf, .{
+        .src_port = s.src_port,
+        .dst_port = s.dst_port,
+        .seq = s.seq,
+        .ack = s.ack,
+        .flags = s.flags,
+        .window = s.window,
+        .mss = s.mss,
+        .wscale = s.wscale,
+        .ts = s.ts,
+        .sack_permitted = s.sack_permitted,
+    }, src, dst);
+    tcpIn(.{ .src = src, .dst = dst, .proto = packet.PROTO_TCP, .ttl = 64, .id = 0, .payload = buf[0..len] }, null);
 }
 
 /// Connections in the table (for tests: none are left behind).
