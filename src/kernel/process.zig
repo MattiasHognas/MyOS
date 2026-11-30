@@ -1993,6 +1993,19 @@ pub fn setViewIds(p: *Process, users: []const u32, groups: []const u32) kview.Id
     if (old) |o| kview.release(o);
 }
 
+/// Narrow the abstract Unix-domain names `p` may bind to those that begin
+/// with one of `prefixes` (`view.narrowNames`): `error.Wider` if that
+/// would allow one it may not bind now.
+pub fn setViewNames(p: *Process, prefixes: []const []const u8) kview.Error!void {
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    const old = p.view;
+    const new = try kview.narrowNames(old, prefixes);
+    // As `setView`: the old one stays, kept by the new.
+    @atomicStore(?*kview.View, &p.view, new, .release);
+    if (old) |o| kview.release(o);
+}
+
 /// Narrow `p`'s view to `paths` (normalized, absolute): `error.Wider` if
 /// that would show anything it does not see now.
 pub fn setView(p: *Process, paths: []const []const u8) kview.Error!void {

@@ -4077,7 +4077,7 @@ fn runCases() noreturn {
         .{ .name = "real-time signals, rt_sigtimedwait, signalfd (ring 3)", .func = queuedSignals },
         .{ .name = "flock: shared, exclusive, waiting, given up on close (ring 3)", .func = fileLocks },
         .{ .name = "views: what is outside not there in any call that names a path, no way out by .. or links, only narrowed, inherited (ring 3)", .func = views },
-        .{ .name = "views and abstract Unix-domain names: reached only if bound in the same view or a narrower one, across threads, fork and execve (ring 3)", .func = viewAbstractNames },
+        .{ .name = "views and abstract Unix-domain names: reached only if bound in the same view or a narrower one, bound only if the view lists them, across threads, fork and execve (ring 3)", .func = viewAbstractNames },
         .{ .name = "rights on descriptors: each one stops what it is for, only narrowed, kept by dup, fork, execve and SCM_RIGHTS (ring 3)", .func = rights },
         .{ .name = "users and groups: dropped as a server does, reported, owners of what they make, chown's rules (ring 3)", .func = identities },
         .{ .name = "identities bound to views: no other user or group taken, not even by user 0, across threads, fork and execve; only narrowed (ring 3)", .func = viewIdentities },

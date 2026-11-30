@@ -347,6 +347,11 @@ pub const Sys = struct {
     /// groups the caller's view lets it take to the `u32` lists at
     /// `users` and `groups` (`viewids.zig`).
     pub const myos_ids = 1027;
+    /// `myos_names(names, count)`: narrow the abstract Unix-domain names
+    /// the caller may bind to those that begin with one of the `count`
+    /// prefixes at `names` (`struct iovec` each); none: no abstract name
+    /// (`view.zig`).
+    pub const myos_names = 1028;
     /// `faccessat(dirfd, path, mode)` and `faccessat2(..., flags)`.
     pub const faccessat = 269;
     pub const faccessat2 = 439;

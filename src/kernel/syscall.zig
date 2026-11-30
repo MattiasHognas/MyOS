@@ -259,6 +259,39 @@ fn sysViewIds(users_ptr: u64, nusers: u64, groups_ptr: u64, ngroups: u64) u64 {
     return 0;
 }
 
+/// `myos_names(names, count)` (MyOS's own): narrow the abstract
+/// Unix-domain names the caller may bind (`view.narrowNames`) to those
+/// that begin with one of the `count` prefixes at `names` (an array of
+/// `struct iovec`: a pointer and a length each, the bytes after the NUL
+/// an abstract name begins with; any byte may be in them). With none, it
+/// may bind no abstract name. Its threads and the children it makes from
+/// then on may bind that much (`bind` says `EACCES` for any other); names
+/// it has bound stay. A view of its own, narrowed from the one it had.
+/// `EPERM` for a prefix it may not bind all of now; `EINVAL` for more
+/// than 16, or one longer than 107 bytes; `EFAULT`, `ENOMEM`.
+fn sysViewNames(names_ptr: u64, count: u64) u64 {
+    const p = thread.current().process orelse return err(.NOSYS);
+    if (count > kview.NAMES_MAX) return err(.INVAL);
+    const storage = heap.allocator.alloc(u8, kview.NAMES_MAX * kview.NAME_MAX) catch return err(.NOMEM);
+    defer heap.allocator.free(storage);
+    var list: [kview.NAMES_MAX][]const u8 = undefined;
+    for (0..count) |i| {
+        const v = readIoVec(names_ptr, i) orelse return err(.FAULT);
+        if (v.len > kview.NAME_MAX) return err(.INVAL);
+        const bytes = storage[i * kview.NAME_MAX ..][0..@intCast(v.len)];
+        if (bytes.len != 0) {
+            if (!user_range.valid(v.base, v.len)) return err(.FAULT);
+            uaccess.copyFromUser(bytes, v.base) catch return err(.FAULT);
+        }
+        list[i] = bytes;
+    }
+    proc.setViewNames(p, list[0..count]) catch |e| return switch (e) {
+        error.Wider => err(.PERM),
+        error.OutOfMemory => err(.NOMEM),
+    };
+    return 0;
+}
+
 /// `myos_net(rules, count)` (MyOS's own): narrow what of the network the
 /// caller may use (`netgrant.zig`) to the `count` rules at `rules`; with
 /// none, to nothing. Its threads and the children it makes from then on
@@ -3564,6 +3597,7 @@ fn unixBind(u: *kunix.Unix, addr: u64, len: u64) u64 {
             kunix.bind(u, name, 0, viewNow()) catch |e| return switch (e) {
                 error.InUse => err(.ADDRINUSE),
                 error.AlreadyBound => err(.INVAL),
+                error.NotAllowed => err(.ACCES), // not one of its view's names (`myos_names`)
             };
             return 0;
         },
@@ -6413,6 +6447,7 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.myos_rights => sysRights(f.rdi, f.rsi),
         Sys.myos_net => sysNet(f.rdi, f.rsi),
         Sys.myos_ids => sysViewIds(f.rdi, f.rsi, f.rdx, f.r10),
+        Sys.myos_names => sysViewNames(f.rdi, f.rsi),
         Sys.myos_view => sysView(f.rdi, f.rsi),
         Sys.clone3 => sysClone3(f),
         Sys.sched_setaffinity => sysSchedSetAffinity(f.rdi, f.rsi, f.rdx),
