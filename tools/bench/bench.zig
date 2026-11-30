@@ -26,6 +26,14 @@
 //! ended. `http_go` and `http_aspnet` are the nanoseconds a request takes,
 //! there and back.
 //!
+//! Then connections made and closed (`tcp_connect`): a connection to a
+//! listener of the benchmark's own over the loopback address, a small
+//! request and its answer, and the end (the server closes first, as an
+//! HTTP/1.0 server does, so its side sits out TIME-WAIT): `socket`,
+//! `connect`, the handshake, `accept`, `write` and `read` on both sides,
+//! `close` and the FINs. Nanoseconds per connection, by one thread and by
+//! several at once (with as many server threads accepting).
+//!
 //! Then it runs the .NET workload of `tools/bench/dotnet` if the image has
 //! it (`/dotnet-bench` or `/usr/bin/dotnet-bench`), which prints lines of
 //! the same form.
@@ -455,6 +463,7 @@ pub fn main(init: std.process.Init.Minimal) void {
         benchCopies("madv_dontneed", opDontneed, copies);
     }
     runHttp(cpus);
+    runConnections(cpus);
     if (selected("dotnet")) runDotnet();
     // MyOS's counters, where there are any (Linux has no such files): where
     // the time of this run went.
@@ -622,6 +631,83 @@ fn runHttp(cpus: usize) void {
         _ = linux.wait4(@intCast(pid), &status, 0, null);
         if (status != 0) print("bench,error,{s} ended with status {d}\n", .{ server.name, status });
     }
+}
+
+// ---------------------------------------------------------------------------
+// Connections made and closed.
+
+const CONNECT_PORT = 8090;
+/// The listening socket the server threads accept on.
+var connect_listener: i32 = -1;
+const CONNECT_REQUEST = "GET / HTTP/1.0\r\n\r\n";
+const CONNECT_ANSWER = "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+fn loopbackAddress(port: u16) linux.sockaddr.in {
+    return .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7F00_0001) };
+}
+
+/// A server thread: takes a connection, reads the request, answers and
+/// closes, for ever (the process ends with it).
+fn connectServer() void {
+    var buf: [256]u8 = undefined;
+    while (true) {
+        const rc = linux.accept4(connect_listener, null, null, 0);
+        if (linux.errno(rc) != .SUCCESS) continue;
+        const fd: i32 = @intCast(rc);
+        var have: usize = 0;
+        while (have < CONNECT_REQUEST.len) {
+            const n = linux.read(fd, buf[have..].ptr, buf.len - have);
+            if (linux.errno(n) != .SUCCESS or n == 0) break;
+            have += n;
+        }
+        if (have >= CONNECT_REQUEST.len) _ = linux.write(fd, CONNECT_ANSWER, CONNECT_ANSWER.len);
+        _ = linux.close(fd);
+    }
+}
+
+/// A connection made, a request and its answer, and the connection
+/// closed: the answer is read to its end (the server's FIN).
+fn opConnect(n: u64) bool {
+    var buf: [256]u8 = undefined;
+    const address = loopbackAddress(CONNECT_PORT);
+    for (0..n) |_| {
+        const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+        if (linux.errno(rc) != .SUCCESS) return false;
+        const fd: i32 = @intCast(rc);
+        defer _ = linux.close(fd);
+        if (linux.errno(linux.connect(fd, @ptrCast(&address), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return false;
+        if (linux.write(fd, CONNECT_REQUEST, CONNECT_REQUEST.len) != CONNECT_REQUEST.len) return false;
+        var have: usize = 0;
+        while (true) {
+            const got = linux.read(fd, buf[have..].ptr, buf.len - have);
+            if (linux.errno(got) != .SUCCESS) return false;
+            if (got == 0) break;
+            have += got;
+        }
+        if (have != CONNECT_ANSWER.len) return false;
+    }
+    return true;
+}
+
+/// Listen on the loopback address with a server thread for each copy
+/// there will be, and measure `opConnect` by 1, 2, 4, ... threads.
+fn runConnections(cpus: usize) void {
+    if (!selected("tcp_connect")) return;
+    if (linux.getpid() == 1) loopbackUp();
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+    if (linux.errno(rc) != .SUCCESS) return print("bench,error,tcp_connect: no socket\n", .{});
+    connect_listener = @intCast(rc);
+    const one: u32 = 1;
+    _ = linux.setsockopt(connect_listener, linux.SOL.SOCKET, linux.SO.REUSEADDR, std.mem.asBytes(&one), 4);
+    const address = loopbackAddress(CONNECT_PORT);
+    if (linux.errno(linux.bind(connect_listener, @ptrCast(&address), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return print("bench,error,tcp_connect: bind\n", .{});
+    if (linux.errno(linux.listen(connect_listener, 128)) != .SUCCESS) return print("bench,error,tcp_connect: listen\n", .{});
+    for (0..@min(cpus, MAX_COPIES)) |_| {
+        _ = std.Thread.spawn(.{ .stack_size = 64 * 1024 }, connectServer, .{}) catch return print("bench,error,tcp_connect: thread\n", .{});
+    }
+    bench("tcp_connect", opConnect);
+    var copies: usize = 2;
+    while (copies <= @min(cpus, MAX_COPIES)) : (copies *= 2) benchCopies("tcp_connect", opConnect, copies);
 }
 
 /// Each line of `path`, prefixed with `counters,<path>,`.
