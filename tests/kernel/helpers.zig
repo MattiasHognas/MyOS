@@ -3306,6 +3306,31 @@ pub fn networkDhcpLease() u32 {
     if (stack.address != 0 or stack.lease != null) return 51;
     if (stack.release()) return 52;
     if (!stack.configure(3000) or stack.address != qemu) return 53;
+
+    // Kept (`stack.keepAddress`, the boot thread's steps): with no lease
+    // and nobody answering, DHCP is asked again, after a wait that
+    // doubles (50 and 100 ms here); the answer is taken when one comes.
+    stack.discover_wait_ms = 50;
+    defer stack.discover_wait_ms = 4000;
+    stack.clearAddress();
+    stack.dhcp_deaf = true;
+    var keeper: stack.Keeper = .{};
+    if (stack.keepAddress(&keeper, 200) != .no_answer or keeper.unanswered != 1) return 60;
+    var before = clock.nanos();
+    if (stack.keepAddress(&keeper, 200) != .no_answer or keeper.unanswered != 2) return 61;
+    if (clock.nanos() - before < (50 + 200 - 20) * std.time.ns_per_ms) return 62; // it waited, then asked
+    stack.dhcp_deaf = false;
+    before = clock.nanos();
+    if (stack.keepAddress(&keeper, 3000) != .address or keeper.unanswered != 0) return 63;
+    if (clock.nanos() - before < (100 - 20) * std.time.ns_per_ms) return 64; // twice the wait
+    if (stack.address != qemu or stack.lease == null) return 65;
+    // With a lease there is nothing to ask: its next step is waited for
+    // (not here: it is half the lease away). An address set by hand is
+    // left alone, and looked at again after a while.
+    const by_hand = ip(10, 0, 2, 99);
+    stack.setAddress(by_hand, ip(255, 255, 255, 0), ip(10, 0, 2, 2));
+    if (stack.keepAddress(&keeper, 200) != .waited or stack.address != by_hand or stack.lease != null) return 66;
+    if (!stack.configure(3000) or stack.address != qemu) return 67;
     return 0;
 }
 

@@ -221,27 +221,35 @@ fn findModule(name: []const u8) ?[]const u8 {
 fn netConfigure() void {
     const stack = kernel.net.stack;
     const log_net = std.log.scoped(.net);
-    const got = stack.configure(4000);
     var line: [112]u8 = undefined;
-    if (got) {
-        log_net.info("{s} (from DHCP)", .{stack.describe(&line)});
-    } else log_net.info("no DHCP server answered: no address (the loopback one works)", .{});
-    // Then the lease is kept: renewed at its half, from anyone at seven
-    // eighths, asked for again when it runs out, renewed at once when the
-    // link comes back. The thread sleeps in between (a minute at most, in
-    // case the clock was set meanwhile; woken when the link comes back).
-    while (stack.leaseNextMs()) |next| {
-        const now = kernel.clock.nanos() / std.time.ns_per_ms;
-        if (next > now) {
-            stack.leaseWait(@min(next - now, 60_000));
-            continue;
-        }
-        switch (stack.maintainLease(4000)) {
-            .nothing, .no_answer, .renewed => {},
-            .refused, .expired => |why| log_net.info("the lease was {s}: {s}", .{
-                @tagName(why),
-                if (stack.address != 0) stack.describe(&line) else "no address",
-            }),
+    // The address is asked for, and then the lease is kept: renewed at its
+    // half, from anyone at seven eighths, asked for again when it runs
+    // out, renewed at once when the link comes back. With no answer it is
+    // asked for again and again, at growing waits (`stack.keepAddress`).
+    // The thread sleeps in between (a minute at most, in case the clock
+    // was set meanwhile; woken when the link comes back).
+    var keeper: stack.Keeper = .{};
+    var said_none = false;
+    while (true) {
+        switch (stack.keepAddress(&keeper, 4000)) {
+            .waited => {},
+            .address => {
+                log_net.info("{s} (from DHCP)", .{stack.describe(&line)});
+                said_none = false;
+            },
+            .no_answer => {
+                // (Said once, not at every ask.)
+                if (!said_none) log_net.info("no DHCP server answered: no address (the loopback one works); asking again now and then", .{});
+                said_none = true;
+            },
+            .lease => |event| switch (event) {
+                .nothing, .no_answer, .renewed => {},
+                .refused, .expired => |why| log_net.info("the lease was {s}: {s}", .{
+                    @tagName(why),
+                    if (stack.address != 0) stack.describe(&line) else "no address",
+                }),
+            },
+            .no_card => break,
         }
     }
     kernel.thread.exit();

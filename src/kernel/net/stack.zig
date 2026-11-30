@@ -166,6 +166,11 @@ pub fn linkChanged(_: *const netdev.Device, up: bool) void {
         } else if (lease != null) {
             lease_verify = true;
             _ = lease_waiters.wakeAll();
+        } else {
+            // No lease to renew: whoever keeps asking for one asks now
+            // (`keepAddress`), not when its wait is over.
+            link_came = true;
+            _ = lease_waiters.wakeAll();
         }
         _ = waiters.wakeAll(); // (those waiting for ARP or an echo look again)
     }
@@ -1271,6 +1276,105 @@ pub fn leaseWait(ms: u64) void {
     defer unlock(held);
     if (lease_verify) return;
     _ = lease_waiters.waitTimeoutKillable(&lock, timer.msToTicks(ms));
+}
+
+/// The link came up while there was no lease (`linkChanged`): the one who
+/// keeps asking for an address asks now. With the lock held.
+var link_came: bool = false;
+
+/// The first wait before DHCP is asked again when no server answered; it
+/// doubles with each ask that goes unanswered, to sixteen times
+/// (`discoverWaitMs`). Tests shorten it.
+pub var discover_wait_ms: u64 = 4000;
+
+/// How long to wait before asking DHCP again from scratch, after `tries`
+/// asks in a row that nobody answered: 4 s, doubling to 64 (the backoff of
+/// RFC 2131 4.1, which `dhclient` keeps to, then asking for as long as it
+/// runs).
+pub fn discoverWaitMs(tries: u32) u64 {
+    return discover_wait_ms << @intCast(@min(tries, 4));
+}
+
+/// The thread that keeps the address: how many asks in a row went
+/// unanswered.
+pub const Keeper = struct { unanswered: u32 = 0 };
+
+/// What `keepAddress` did.
+pub const Kept = union(enum) {
+    /// It waited: for the lease's next step, or to ask again.
+    waited,
+    /// A step of the lease (`maintainLease`).
+    lease: LeaseEvent,
+    /// DHCP was asked from scratch and gave an address.
+    address,
+    /// DHCP was asked from scratch and nobody answered.
+    no_answer,
+    /// There is no card: nothing to keep, ever.
+    no_card,
+};
+
+/// One step of keeping the network address, for the thread that does
+/// (the boot's, `main.zig`): the lease's next step when there is one
+/// (`maintainLease`, waiting for it first); with none, DHCP asked from
+/// scratch (`configure`), and again and again for as long as nobody
+/// answers, 4 s after the first and then at twice the time up to 64 s,
+/// at once when the link comes up. (It used to ask once: a lease that ran
+/// out with no server there, or a boot before the cable was in, left the
+/// machine without an address until it was started again.) An address
+/// set by hand (`setAddress`, route netlink) is left alone: nothing is
+/// asked while there is one without a lease. Each call waits `ms` at most
+/// for a server's answer. From a thread.
+pub fn keepAddress(k: *Keeper, ms: u64) Kept {
+    if (leaseNextMs()) |next| {
+        k.unanswered = 0;
+        const now = nowMs();
+        if (next > now) {
+            leaseWait(@min(next - now, 60_000));
+            return .waited;
+        }
+        const event = maintainLease(ms);
+        // (Run out or refused: asked again already, once.)
+        if ((event == .expired or event == .refused) and !hasLease()) k.unanswered = 1;
+        return .{ .lease = event };
+    }
+    const State = enum { no_card, by_hand, none };
+    const state: State = blk: {
+        const held = lock.acquire();
+        defer unlock(held);
+        if (device == null) break :blk .no_card;
+        const s: State = if (address != 0) .by_hand else .none;
+        // Not at once after an ask that went unanswered, and not at all
+        // while an address is there by hand (looked at again now and
+        // then); the link coming up ends the wait.
+        const wait = if (s == .by_hand) discoverWaitMs(4) else if (k.unanswered != 0) discoverWaitMs(k.unanswered - 1) else 0;
+        if (wait != 0 and !link_came) {
+            _ = lease_waiters.waitTimeoutKillable(&lock, timer.msToTicks(wait));
+            if (link_came) k.unanswered = 0;
+            link_came = false;
+            // The wait before an ask is over: it goes now, unless there
+            // is an address meanwhile (then that is looked at next).
+            break :blk if (s == .by_hand or address != 0) .by_hand else .none;
+        }
+        link_came = false;
+        break :blk s;
+    };
+    switch (state) {
+        .no_card => return .no_card,
+        .by_hand => return .waited,
+        .none => {},
+    }
+    if (configure(ms)) {
+        k.unanswered = 0;
+        return .address;
+    }
+    k.unanswered +|= 1;
+    return .no_answer;
+}
+
+fn hasLease() bool {
+    const held = lock.acquire();
+    defer unlock(held);
+    return lease != null;
 }
 
 /// For tests: the lease runs from now with these times (ms from now), as
