@@ -88,7 +88,7 @@ Linux calls, with Linux's numbers:
 | 13 | `rt_sigaction(sig, act, oldact, size)` | What a signal does: default, ignore, or a handler with `SA_SIGINFO`, `SA_ONSTACK`, `SA_RESTART`, `SA_NODEFER`, `SA_RESETHAND` and `sa_mask`. A handler needs `SA_RESTORER` (C libraries always set it); without, delivering to it kills the program, as on Linux. `EINVAL` for `SIGKILL` and `SIGSTOP`. |
 | 14 | `rt_sigprocmask(how, set, oldset, size)` | The thread's blocked signals; `SIGKILL` and `SIGSTOP` cannot be blocked. A signal unblocked here is delivered as the call returns. |
 | 15 | `rt_sigreturn()` | Back from a handler: registers, signal mask, alternate stack and FP state as the frame says, with what the handler changed in it. Selectors are user mode's whatever it says, flags only user-settable ones, the return address checked like any; an FP image cannot make the kernel fault. A frame that cannot be read kills the program. |
-| 16 | `ioctl(fd, request, arg)` | The terminal: `TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF` (line editing, echo, Ctrl+C, CR to newline; other settings are ignored), `TIOCGWINSZ` (80 by 25 until set), `TIOCSWINSZ` (kept and reported; a new size sends `SIGWINCH` to the foreground group, as on Linux), `FIONREAD`, `TCFLSH`, `TIOCSPGRP` and `TIOCGPGRP` (the foreground process group, which Ctrl+C, Ctrl+\\ and Ctrl+Z send `SIGINT`, `SIGQUIT` and `SIGTSTP` to; until one is set, the caller's group; it has none again when the group's last process ends). A process in the background that reads the terminal gets `SIGTTIN` and `EINTR` (`EIO` if it blocks or ignores `SIGTTIN`), and one that sets the foreground group `SIGTTOU` unless it blocks or ignores that. `EINVAL` for other requests; `ENOTTY` for every descriptor that is not the terminal (how a C library finds out that its output is not one), `EBADF` otherwise. |
+| 16 | `ioctl(fd, request, arg)` | The terminal: `TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF` (line editing, echo, Ctrl+C, CR to newline; other settings are ignored), `TIOCGWINSZ` (80 by 25 until set), `TIOCSWINSZ` (kept and reported; a new size sends `SIGWINCH` to the foreground group, as on Linux), `FIONREAD`, `TCFLSH`, `TIOCSPGRP` and `TIOCGPGRP` (the foreground process group, which Ctrl+C, Ctrl+\\ and Ctrl+Z send `SIGINT`, `SIGQUIT` and `SIGTSTP` to; until one is set, the caller's group; it has none again when the group's last process ends). A process in the background that reads the terminal gets `SIGTTIN` and `EINTR` (`EIO` if it blocks or ignores `SIGTTIN`), and one that sets the foreground group `SIGTTOU` unless it blocks or ignores that. `EINVAL` for other requests. A socket: `FIONREAD`, and the interfaces' questions of `struct ifreq` (`SIOCGIFINDEX`, `SIOCGIFNAME`, `SIOCGIFFLAGS`, `SIOCGIFMTU`, `SIOCGIFHWADDR`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFBRDADDR`: what `if_nametoindex` and `if_indextoname` ask; `ENODEV`, `EADDRNOTAVAIL`), answered from what route netlink tells. `ENOTTY` for every other request on a descriptor that is not the terminal (how a C library finds out that its output is not one), `EBADF` otherwise. |
 | 17 | `pread64(fd, buf, count, offset)` | |
 | 18 | `pwrite64(fd, buf, count, offset)` | `write` to a file at an offset; the descriptor's own stays. |
 | 19 | `readv(fd, iov, iovcnt)` | `read` into up to 1024 buffers. |
@@ -105,7 +105,7 @@ Linux calls, with Linux's numbers:
 | 35 | `nanosleep(req, rem)` | Whole timer ticks (10 ms) while more than a tick is left, so a sleep ends at most a tick late; under 2 ms left the CPU goes to others until the deadline, so short sleeps are short. A signal ends it with `EINTR`, and what was left is written at `rem`. |
 | 39 | `getpid()` | The ID of the process's first thread. |
 | 40 | `sendfile(out_fd, in_fd, offset, count)` | Copies from a file (from its offset, which moves, or from `*offset`, which moves instead) to a file, pipe or the console, in the kernel. `EINVAL` if `in_fd` is not a file. |
-| 41 | `socket(domain, type, protocol)` | No networking yet: `EAFNOSUPPORT`. |
+| 41 | `socket(domain, type, protocol)` | IPv4 TCP (`SOCK_STREAM`), UDP (`SOCK_DGRAM`) and ICMP echo (`SOCK_DGRAM`, `IPPROTO_ICMP`); the Unix domain (`SOCK_STREAM`, `SOCK_DGRAM`); route netlink (`AF_NETLINK`, `SOCK_RAW` or `SOCK_DGRAM`, `NETLINK_ROUTE`; below). `SOCK_NONBLOCK`, `SOCK_CLOEXEC`. `EAFNOSUPPORT` for other families (IPv6), `EPROTONOSUPPORT` for other protocols, `ESOCKTNOSUPPORT` for another type of netlink socket. |
 | 56 | `clone(flags, stack, ptid, ctid, tls)` | With `CLONE_THREAD` a new thread (it must come with `CLONE_VM` and `CLONE_SIGHAND`): `CLONE_SETTLS`, `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID` and `CLONE_CHILD_CLEARTID` are honoured. Without it, a new process as `fork` makes, the low byte of `flags` the signal its parent gets when it ends; `CLONE_VFORK` holds the caller until the child calls `execve` or ends. `CLONE_VM` without `CLONE_THREAD` gets a copy of the memory, not the same memory (Linux shares it; `vfork` and `posix_spawn` work either way, but what the child writes before `execve` stays its own). `EINVAL` for sharing the descriptor table or the signal actions between processes. |
 | 57 | `fork()` | A new process: a copy of the caller's memory (every page copied: no copy-on-write yet), the same open files (descriptors and their close-on-exec flags copied), working directory, signal actions, mask and alternate stack, and limits; one thread with the caller's registers, returning 0. The parent gets the child's ID, and `SIGCHLD` when it ends. `EAGAIN` past the descendant limit, `ENOMEM`. |
 | 58 | `vfork()` | `fork` that holds the caller until the child calls `execve` or ends. |
@@ -235,7 +235,7 @@ Linux calls, with Linux's numbers:
 | 441 | `epoll_pwait2(epfd, events, max, timeout_ts, sigmask, size)` | `epoll_pwait` with the timeout as a `timespec`. |
 | 1024 | `myos_view(paths, count)` | MyOS's own, above every Linux number. Narrows the caller's view of the filesystem (`view.zig`) to the `count` absolute paths at `paths` (at most 64) and what is under them; the directories on the way stay, to walk through and list (showing only what leads into the view). Every path the process gives is checked after `..`, at each symbolic link and at its end, so neither leads out; a directory it has open is a capability (paths beneath it open relative to it). A child inherits the view, `execve` keeps it; it can only narrow (`EPERM` for anything it does not see now). Each narrowing (this call or `myos_ids`) makes a view of its own: a Unix-domain socket's abstract name, which no path can hide, is reached (`connect`, `sendto`) from a process with a view only if it was bound in that same view or in one narrowed from it, never in a wider one, a sibling (even with the same paths), or with no view; for any other `ECONNREFUSED`, as for a name nobody has (Landlock's scope for abstract sockets). The names are still one space: `bind` to one bound out of reach is `EADDRINUSE`. `EINVAL` for none, more than 64, or a relative path; `EFAULT`, `ENOMEM`. |
 | 1025 | `myos_rights(fd, mask)` | MyOS's own. Keeps only the rights of `mask` on descriptor `fd` (bit 0 read, 1 write, 2 seek, 3 map, 4 stat, 5 lookup, 6 ioctl, 7 attributes, 8 lock, 9 poll) and returns those it has, so a mask of all ones only asks. Rights are never widened; `dup`, `dup2`, `dup3`, `F_DUPFD`, `fork` and `execve` keep them. A call needing one the descriptor lacks fails cleanly: `EBADF` for reading and writing (as a descriptor not open for it), `EACCES` from `mmap`, `ENOTTY` from `ioctl`, `POLLNVAL` from `poll`, `EPERM` for the rest (`lseek`, `fstat`, `getdents64` and paths relative to it, `ftruncate`, `fchmod` and the like, `flock` and record locks, `epoll_ctl`). `EBADF` for a descriptor not open. |
-| 1026 | `myos_net(rules, count)` | MyOS's own. Narrows what of the network the calling process may use to `count` rules of 16 bytes each (`NetRule`: actions, bit 0 connecting or sending to an address, bit 1 binding and listening; an IPv4 address and how many of its first bits count; a range of ports); with none, to nothing. Inherited by children, kept by `execve`, never widened. A call outside it (`bind`, `listen`, `connect`, `sendto` with an address) fails with `EACCES`; sockets the process has already stay as they are. `EPERM` for a rule that allows what it may not do now, `EINVAL` for more than 16 rules or one that is none, `EFAULT`, `ENOMEM`. |
+| 1026 | `myos_net(rules, count)` | MyOS's own. Narrows what of the network the calling process may use to `count` rules of 16 bytes each (`NetRule`: actions, bit 0 connecting or sending to an address, bit 1 binding and listening, bit 2 setting the machine's addresses and routes through route netlink within the rule's addresses, whatever its ports; an IPv4 address and how many of its first bits count; a range of ports); with none, to nothing. Inherited by children, kept by `execve`, never widened. A call outside it (`bind`, `listen`, `connect`, `sendto` with an address) fails with `EACCES`; sockets the process has already stay as they are. `EPERM` for a rule that allows what it may not do now, `EINVAL` for more than 16 rules or one that is none, `EFAULT`, `ENOMEM`. |
 | 1027 | `myos_ids(users, nusers, groups, ngroups)` | MyOS's own. Narrows the users and groups the caller's view lets it take to the `nusers` user IDs at `users` and the `ngroups` group IDs at `groups` (`u32` each, 1 to 16 of each; `viewids.zig`), keeping the view's paths. From then on no thread of it, no child and no program it runs can take another, with any privilege: `setuid`, `setreuid`, `setresuid`, their group forms and `setgroups` fail with `EPERM` for an ID not listed, even for an effective user 0 (which may still take the listed ones). Never widened: `EPERM` for an ID it may not take now; `EINVAL` for an empty list, more than 16, or lists that leave out an ID it holds now (real, effective or saved user or group, or a supplementary group: a launcher drops to the user first, then binds it). A view of its own, as `myos_view` makes (for abstract socket names). `EFAULT`, `ENOMEM`. |
 
 There are no calls of MyOS's own any more: the two there were
@@ -312,6 +312,36 @@ Every other number returns `ENOSYS`.
   `memory.max` is the reader's memory limit and `memory.current` its use,
   for runtimes that size themselves by them.
   `/dev/null`, `/dev/urandom` and `/dev/random` are devices.
+- **Route netlink** (`socket(AF_NETLINK, SOCK_RAW or SOCK_DGRAM,
+  NETLINK_ROUTE)`, `netlink.zig`, `net/rtnetlink.zig`) tells what
+  `getifaddrs`, `if_nameindex`, Go's `net.Interfaces`, .NET's
+  `NetworkInterface` and `ip` ask: dumps of the links (`RTM_GETLINK`:
+  `lo`, number 1, and the card, `eth0`, number 2), the IPv4 addresses
+  (`RTM_GETADDR`: 127.0.0.1/8 and the card's; none for IPv6) and the
+  routes (`RTM_GETROUTE`: the subnet's, the default one, the local
+  ones), one link by number or name and the route to one address. Its
+  messages are Linux's to the byte; a dump comes in datagrams of at most
+  3776 bytes, `NLMSG_DONE` at its end; answers are made when the request
+  is sent and wait in the socket's queue (32 KiB; what does not fit is
+  lost and the next receive says `ENOBUFS`). `RTM_NEWADDR`,
+  `RTM_DELADDR`, `RTM_NEWROUTE` and `RTM_DELROUTE` set and take away the
+  card's one address and the default route, with Linux's errors
+  (`EEXIST`, `EADDRNOTAVAIL`, `ESRCH`, `ENETUNREACH`, `ENOENT` without
+  `NLM_F_CREATE`); what the stack cannot hold is `EOPNOTSUPP` (another
+  route, IPv6, the loopback interface's address, changing a link) or
+  `EBUSY` (a second address on the card without `NLM_F_REPLACE`). Only
+  for an effective user 0, on a socket a process of user 0 opened
+  (`EPERM`, as Linux's `CAP_NET_ADMIN`), and within what the process's
+  network grant allows (`myos_net`'s `CONFIGURE` rules; `EACCES`).
+  Reading needs nothing. A socket's port is the process's ID at its
+  first `send` or `bind` (another one's from -4096 down); only the kernel
+  answers (`EPERM` to send to another port or a group without the right,
+  `ECONNREFUSED` with it), and nothing is told to the groups a socket
+  joins yet. `SO_RCVTIMEO`, `MSG_PEEK`, `MSG_TRUNC`, `MSG_DONTWAIT`,
+  `poll` and `epoll` as for any datagram socket; `NETLINK_CAP_ACK`,
+  `NETLINK_GET_STRICT_CHK` (a dump's filters looked at), `NETLINK_EXT_ACK`
+  and `NETLINK_NO_ENOBUFS` are taken; `listen`, `accept` and `shutdown`
+  are `EOPNOTSUPP`.
 - **Counts** above `0x7ffff000` are shortened to that, as on Linux.
 - **Limits.** Every process has limits, inherited from the process that
   started it: memory (its program, stack, page tables and kernel stack;

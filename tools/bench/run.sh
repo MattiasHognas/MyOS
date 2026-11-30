@@ -191,13 +191,35 @@ run_linux() { # $1: extra kernel arguments; $2: the output file
         </dev/null | tr -d '\r' >"$2" || true
 }
 
+# MyOS also gets a network card on QEMU's user networking, and the host
+# the test suite's peer (`tools/net-peer`) for it to receive from
+# (`tcp_rx_host`); the Linux guest has no card (its kernel's virtio-net
+# is a module, not in the benchmark's initramfs).
 run_myos() { # $1: the output file
+    local net=() peer_pid=""
     fresh_disk
+    if [[ -x zig-out/bin/net-peer ]]; then
+        rm -f "$out/peer.ports" "$out/peer.log"
+        zig-out/bin/net-peer "$out/peer.ports" "$out/peer.log" &
+        peer_pid=$!
+        local waited=0
+        while [[ ! -s "$out/peer.ports" ]] && ((waited++ < 100)); do sleep 0.05; done
+        if [[ -s "$out/peer.ports" ]]; then
+            local echo_port
+            read -r echo_port _ <"$out/peer.ports"
+            net=(-netdev user,id=net0,ipv6=off -device virtio-net-pci,netdev=net0
+                -fw_cfg "name=opt/myos/tcp_echo_port,string=$echo_port")
+        fi
+    fi
     timeout 1800 qemu-system-x86_64 "${qemu_common[@]}" \
         -cdrom zig-out/test/os.iso -boot d \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -fw_cfg name=opt/myos/scenario,string="bench${only:+:$only}" \
-        </dev/null | tr -d '\r' >"$1" || true
+        "${net[@]}" </dev/null | tr -d '\r' >"$1" || true
+    if [[ -n "$peer_pid" ]]; then
+        kill "$peer_pid" 2>/dev/null || true
+        wait "$peer_pid" 2>/dev/null || true
+    fi
 }
 
 if $linux; then

@@ -27,6 +27,9 @@
 #   musl-resolve-static, glibc-resolve-dynamic
 #                       a name looked up with getaddrinfo, by musl's
 #                       resolver and by glibc's
+#   musl-ifaddrs-static, glibc-ifaddrs-dynamic
+#                       the machine's interfaces and addresses, with
+#                       getifaddrs and if_nameindex (route netlink)
 #   c-hello-gcc         the C program built with plain `gcc` (needs gcc)
 #   rust-hello-static, rust-hello-static-pie
 #                       Rust with its standard library, statically linked
@@ -84,6 +87,9 @@ zig cc -target x86_64-linux-gnu.2.36 -O2 -s -o bin/glibc-hello-dynamic src/hello
 # A name looked up with each C library's own resolver.
 zig cc -target x86_64-linux-musl -static -no-pie -O2 -s -o bin/musl-resolve-static src/resolve.c
 zig cc -target x86_64-linux-gnu.2.36 -O2 -s -o bin/glibc-resolve-dynamic src/resolve.c
+# The machine's interfaces as each C library reads them (getifaddrs).
+zig cc -target x86_64-linux-musl -static -no-pie -O2 -s -o bin/musl-ifaddrs-static src/ifaddrs.c
+zig cc -target x86_64-linux-gnu.2.36 -O2 -s -o bin/glibc-ifaddrs-dynamic src/ifaddrs.c
 
 if have gcc; then
     gcc -O2 -o bin/c-hello-gcc src/hello.c

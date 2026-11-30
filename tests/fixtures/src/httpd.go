@@ -13,6 +13,10 @@
 // With "0" as the port there is no peer to tell: whoever started it finds
 // the port open, asks what it likes for as long as it likes, and ends it
 // with "/quit" (tools/bench measures it so).
+//
+// With INTERFACES set ("lo=127.0.0.1/8 eth0=10.0.2.15/24") it first looks
+// for each among the machine's interfaces (net.Interfaces and their
+// addresses: route netlink) and ends with 9 if one is not there.
 package main
 
 import (
@@ -22,6 +26,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -30,6 +35,7 @@ func main() {
 		fmt.Println("httpd: needs the peer's port")
 		os.Exit(2)
 	}
+	checkInterfaces()
 	listener, err := net.Listen("tcp", ":8080")
 	if err != nil {
 		fmt.Println("httpd: listen:", err)
@@ -80,4 +86,40 @@ func main() {
 		os.Exit(7)
 	}
 	fmt.Printf("httpd: served %d, done\n", served)
+}
+
+// The interfaces INTERFACES names, each found with its address.
+func checkInterfaces() {
+	want := os.Getenv("INTERFACES")
+	if want == "" {
+		return
+	}
+	found := map[string]bool{}
+	ifs, err := net.Interfaces()
+	if err != nil {
+		fmt.Println("interfaces:", err)
+		os.Exit(9)
+	}
+	for _, ifi := range ifs {
+		addrs, err := ifi.Addrs()
+		if err != nil {
+			fmt.Println("interfaces:", ifi.Name, err)
+			os.Exit(9)
+		}
+		for _, a := range addrs {
+			fmt.Printf("interface: %s %d %v %s\n", ifi.Name, ifi.Index, ifi.Flags, a)
+			found[ifi.Name+"="+a.String()] = true
+		}
+	}
+	if all, err := net.InterfaceAddrs(); err != nil || len(all) == 0 {
+		fmt.Println("interface addresses:", len(all), err)
+		os.Exit(9)
+	}
+	for _, w := range strings.Fields(want) {
+		if !found[w] {
+			fmt.Println("interfaces: not found:", w)
+			os.Exit(9)
+		}
+	}
+	fmt.Println("interfaces: all found")
 }

@@ -2,9 +2,11 @@
 // tests: the generic host with a configuration file that reloads when it
 // changes (a FileSystemWatcher under it, on inotify), a FileSystemWatcher
 // of its own, Process.Start of a child with its output read, File.Copy, a
-// named Mutex held across processes, and the console in raw mode. Each
+// named Mutex held across processes, the console in raw mode, and the
+// machine's network interfaces (NetworkInterface). Each
 // step prints what it found; the exit code is the number that failed.
 using System.Diagnostics;
+using System.Net.NetworkInformation;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -96,6 +98,22 @@ if (!Console.IsInputRedirected)
     var raw = Console.TreatControlCAsInput;
     Console.TreatControlCAsInput = false;
     Check("console raw mode", raw && !Console.TreatControlCAsInput);
+}
+
+// --- The machine's interfaces (getifaddrs: route netlink under it).
+try
+{
+    var nics = NetworkInterface.GetAllNetworkInterfaces();
+    var seen = string.Join(", ", nics.Select(n =>
+        $"{n.Name} {n.NetworkInterfaceType} {n.OperationalStatus} " +
+        string.Join(" ", n.GetIPProperties().UnicastAddresses.Select(a => $"{a.Address}/{a.PrefixLength}"))));
+    var lo = nics.FirstOrDefault(n => n.NetworkInterfaceType == NetworkInterfaceType.Loopback);
+    Check($"network interfaces ({seen})", lo != null && lo.Name == "lo" &&
+        lo.GetIPProperties().UnicastAddresses.Any(a => a.Address.ToString() == "127.0.0.1" && a.PrefixLength == 8));
+}
+catch (Exception e)
+{
+    Check($"network interfaces ({e.GetType().Name}: {e.Message})", false);
 }
 
 await host.StopAsync();

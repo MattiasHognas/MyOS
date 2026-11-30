@@ -11,7 +11,9 @@
 //! again before its segments go (`route`), without waiting, so it follows
 //! new ARP answers and a changed gateway. UDP datagrams go to whoever has taken
 //! their port (`udpBind`, the DHCP client's) or to sockets. `ping` is
-//! the kernel's own use, and the tests'.
+//! the kernel's own use, and the tests'. While the card's link is down
+//! nothing goes to it, and when it comes back TCP sends again at once and
+//! the lease is renewed (`linkChanged`).
 //!
 //! Locks (`docs/locking.md`), outermost first; the lock order checks
 //! every one of these rules where it can:
@@ -116,10 +118,87 @@ const REASSEMBLY_SLOTS = 4;
 var reassembly_slots: [REASSEMBLY_SLOTS]packet.reassembly.Slot = @splat(.{});
 var fragments: packet.reassembly.Table = .{ .slots = &reassembly_slots, .max_bytes = REASSEMBLY_SLOTS * packet.reassembly.MAX_DATA };
 
-/// Take `dev` as the stack's device: what it receives comes here.
+/// Take `dev` as the stack's device: what it receives comes here, and so
+/// does what its link does.
 pub fn init(dev: *const netdev.Device) void {
     device = dev;
+    carrier.store(dev.link_up(), .release);
     netdev.receiver = receive;
+    netdev.link_listener = linkChanged;
+}
+
+/// Whether the device's link is up (the cable in), as it last said. While
+/// it is down nothing is sent to it (`sendFrame`): what would go is lost
+/// on the way, as on Linux, whose card's queue is replaced by one that
+/// drops everything (`noop_qdisc`) until the link comes back.
+var carrier: std.atomic.Value(bool) = .init(true);
+
+pub fn linkIsUp() bool {
+    return carrier.load(.acquire);
+}
+
+/// The device's link went down or came up (from its thread, no lock held).
+///
+/// Down: what ARP knew is forgotten, as Linux does (`neigh_carrier_down`):
+/// the cable may come back on another network. Sending goes on and is
+/// lost (a datagram is reported sent, as on Linux; TCP sends again).
+///
+/// Up: every TCP connection waiting to send something again does so now,
+/// not when its backed-off timer says (up to two minutes later; Linux
+/// waits for it): what was lost while the cable was out is all that TCP
+/// resends, and it goes at once. And a lease DHCP gave is renewed at once
+/// (`lease_verify`), as DHCP clients do when a link comes back (`dhcpcd`,
+/// `systemd-networkd`; RFC 4436): the cable may be in another network
+/// now, whose server says no.
+pub fn linkChanged(_: *const netdev.Device, up: bool) void {
+    {
+        const held = lock.acquire();
+        defer unlock(held);
+        if (carrier.load(.acquire) == up) return;
+        carrier.store(up, .release);
+        if (!up) {
+            arp = .{};
+        } else if (lease != null) {
+            lease_verify = true;
+            _ = lease_waiters.wakeAll();
+        }
+        _ = waiters.wakeAll(); // (those waiting for ARP or an echo look again)
+    }
+    if (up) tcpLinkUp(nowMs());
+}
+
+/// The link came back: each connection that waits to send something again
+/// sends it now (`tcp.Connection.linkUp`). A few at a time, each with its
+/// lock and a reference taken under the stack's lock, as `tcpTimers`.
+fn tcpLinkUp(now: u64) void {
+    const top = blk: {
+        const held = lock.acquire();
+        defer lock.release(held);
+        break :blk conns_top;
+    };
+    var i: usize = 0;
+    while (i < top) {
+        var batch: [16]*Conn = undefined;
+        var n: usize = 0;
+        {
+            const held = lock.acquire();
+            defer lock.release(held);
+            while (i < top and n < batch.len) : (i += 1) {
+                const cn = &conns[i];
+                if (!cn.used or cn.dead) continue;
+                ref(cn);
+                batch[n] = cn;
+                n += 1;
+            }
+        }
+        for (batch[0..n]) |cn| {
+            const held = connLock(cn);
+            cn.c.linkUp(now);
+            tcpPump(cn);
+            connUnlock(cn, held);
+            unref(cn);
+        }
+    }
 }
 
 /// Start the stack itself, card or no card: the loopback address works
@@ -610,7 +689,9 @@ pub fn echoSend(u: *Udp, dst: Ip, seq: u16, data: []const u8) UdpError!void {
         return ipSend(null, src, dst, packet.PROTO_ICMP, len);
     }
     const dev = device orelse return error.NoDevice;
-    const mac = resolveLocked(dev, nextHop(dst) orelse return error.NoRoute, 1000) orelse return error.NoRoute;
+    const next = nextHop(dst) orelse return error.NoRoute;
+    if (!carrier.load(.acquire)) return drop(); // (as a datagram: `udpSendFromLocked`)
+    const mac = resolveLocked(dev, next, 1000) orelse return error.NoRoute;
     // (After the wait for ARP: `out` is anybody's while the lock is let go.)
     const len = packet.writeIcmpEcho(out[icmp_at..], packet.ICMP_ECHO_REQUEST, u.port, seq, data);
     return ipSend(mac, address, dst, packet.PROTO_ICMP, len);
@@ -826,10 +907,12 @@ fn udpSendFromLocked(chosen: Ip, dst: Ip, src_port: u16, dst_port: u16, data: []
     // (A loopback address never goes on the wire: Linux says `EINVAL`.)
     if (chosen != 0 and isLoopback(chosen)) return error.BadSource;
     const dev = device orelse return error.NoDevice;
-    const mac = if (isBroadcast(dst))
-        packet.BROADCAST
-    else
-        resolveLocked(dev, nextHop(dst) orelse return error.NoRoute, 1000) orelse return error.NoRoute;
+    const next = if (isBroadcast(dst)) dst else nextHop(dst) orelse return error.NoRoute;
+    // The link is down: the datagram is lost on the way and reported sent,
+    // as Linux reports it (its card's queue drops it), without a wait for
+    // ARP, which nobody would answer.
+    if (!carrier.load(.acquire)) return drop();
+    const mac = if (isBroadcast(dst)) packet.BROADCAST else resolveLocked(dev, next, 1000) orelse return error.NoRoute;
     // (The address now: ARP's wait let the lock go.)
     const src = address;
     if (packet.UDP_HEADER + data.len <= packet.FRAGMENT_ROOM) {
@@ -898,6 +981,11 @@ fn newXid(dev: *const netdev.Device) u32 {
 /// from DHCP), and when to ask again for it if the last ask got no answer.
 pub var lease: ?dhcp.Lease = null;
 var lease_retry_ms: u64 = 0;
+/// The link came back (`linkChanged`): the lease is renewed now, whatever
+/// its phase; with no answer it stays as it was.
+pub var lease_verify: bool = false;
+/// Whoever keeps the lease (`leaseWait`), woken when the link comes back.
+var lease_waiters: WaitQueue = .{};
 /// The least time between two asks while renewing (RFC 2131 4.4.5: 60
 /// seconds); tests shorten it.
 pub var lease_min_retry_ms: u64 = 60_000;
@@ -935,6 +1023,47 @@ pub fn setAddress(addr: Ip, mask: Ip, gw: Ip) void {
     routeChanged();
 }
 
+/// What a program is told of the network (route netlink, `netlink.zig`):
+/// the card, the address and what goes with it, as they are now.
+pub const Config = struct {
+    card: ?struct { mac: [6]u8, link_up: bool } = null,
+    address: Ip = 0,
+    netmask: Ip = 0,
+    gateway: Ip = 0,
+    /// Seconds left of the DHCP lease (null: none, set by hand).
+    lease_left_s: ?u32 = null,
+};
+
+pub fn config() Config {
+    // (The card's link is asked before the lock: a driver's question.)
+    const card: @FieldType(Config, "card") = if (device) |d| .{ .mac = d.mac, .link_up = d.link_up() } else null;
+    const held = lock.acquire();
+    defer unlock(held);
+    var c: Config = .{ .card = card, .address = address, .netmask = netmask, .gateway = gateway };
+    if (lease) |l| {
+        const never = std.math.maxInt(u64);
+        c.lease_left_s = if (l.end_ms == never) null else @intCast(@min((l.end_ms -| nowMs()) / 1000, std.math.maxInt(u32) - 1));
+    }
+    return c;
+}
+
+/// Set the address, netmask and gateway a program asked for, if they are
+/// still `old`'s (false: they changed meanwhile; look again). A new
+/// address (or netmask) is one set by hand: what DHCP gave is forgotten
+/// with its lease, as `setAddress` does; a new gateway alone keeps the
+/// lease.
+pub fn changeConfig(old: Config, addr: Ip, mask: Ip, gw: Ip) bool {
+    const held = lock.acquire();
+    defer unlock(held);
+    if (address != old.address or netmask != old.netmask or gateway != old.gateway) return false;
+    if (addr != address or mask != netmask) dropAddressLocked();
+    address = addr;
+    netmask = mask;
+    gateway = gw;
+    routeChanged();
+    return true;
+}
+
 /// No address: only the loopback addresses work.
 pub fn clearAddress() void {
     const held = lock.acquire();
@@ -951,6 +1080,7 @@ fn dropAddressLocked() void {
     dns = 0;
     lease_seconds = 0;
     lease = null;
+    lease_verify = false;
     arp = .{};
     routeChanged();
 }
@@ -1029,8 +1159,12 @@ fn leaseStep(ms: u64) LeaseEvent {
     const dev = device orelse return .nothing;
     const l = lease orelse return .nothing;
     const now = nowMs();
-    const to = switch (l.phase(now)) {
-        .bound => return .nothing,
+    // The link came back: renewed now, from the server that gave it.
+    const verify = lease_verify;
+    lease_verify = false;
+    const phase = l.phase(now);
+    const to = switch (phase) {
+        .bound => if (verify) l.server else return .nothing,
         .expired => {
             dropAddressLocked();
             return .expired;
@@ -1038,12 +1172,14 @@ fn leaseStep(ms: u64) LeaseEvent {
         .renewing => l.server,
         .rebinding => packet.IP_BROADCAST,
     };
-    if (now < lease_retry_ms) return .nothing;
+    if (now < lease_retry_ms and !verify) return .nothing;
     dhcp_xid = newXid(dev);
     defer dhcp_xid = 0;
     var message: [dhcp.MIN_LEN]u8 = undefined;
     const len = dhcp.writeRenew(&message, dhcp_xid, dev.mac, l.address);
     const r = dhcpExchange(to, message[0..len], .ack, ms) orelse {
+        // Not yet due: the lease goes on as it was, renewed at T1.
+        if (phase == .bound) return .no_answer;
         // Counted from when it asked, in the phase it asked in: at T2 the
         // next ask goes to everyone at once.
         lease_retry_ms = l.nextAt(now, lease_min_retry_ms);
@@ -1066,11 +1202,21 @@ pub fn leaseNextMs() ?u64 {
     const held = lock.acquire();
     defer unlock(held);
     const l = lease orelse return null;
+    if (lease_verify) return nowMs();
     return switch (l.phase(nowMs())) {
         .bound => l.t1_ms,
         .renewing, .rebinding => @max(lease_retry_ms, l.t1_ms),
         .expired => nowMs(),
     };
+}
+
+/// Wait up to `ms` for the lease's next step, or less if the link comes
+/// back meanwhile (`linkChanged`). For the thread that keeps the lease.
+pub fn leaseWait(ms: u64) void {
+    const held = lock.acquire();
+    defer unlock(held);
+    if (lease_verify) return;
+    _ = lease_waiters.waitTimeoutKillable(&lock, timer.msToTicks(ms));
 }
 
 /// For tests: the lease runs from now with these times (ms from now), as
@@ -1165,7 +1311,9 @@ fn nextId() u16 {
     return @atomicRmw(u16, &ip_id, .Add, 1, .monotonic) +% 1;
 }
 
+/// `frame` to the card; lost (counted as dropped) while its link is down.
 fn sendFrame(dev: *const netdev.Device, frame: []const u8) void {
+    if (!carrier.load(.acquire)) return drop();
     dev.send(frame) catch return drop();
     count(&stats.sent);
 }
@@ -1206,6 +1354,7 @@ pub fn ping(dst: Ip, id: u16, seq: u16, ms: u64) bool {
     defer unlock(held);
     const dev = device orelse return false;
     const next = nextHop(dst) orelse return false;
+    if (!carrier.load(.acquire)) return false;
     const mac = resolveLocked(dev, next, ms) orelse return false;
     echo_wanted = .{ .from = dst, .id = id, .seq = seq };
     echo_seen = false;
@@ -2457,7 +2606,7 @@ pub fn tcpEdgesLocked(cn: *Conn) TcpEdges {
         .received = cn.c.rcv_nxt,
         .room = room,
         .writable = cn.c.canSend() and room != 0,
-        .state = @as(u16, @intFromEnum(cn.c.state)) | @as(u16, @intFromBool(cn.c.peerClosed())) << 8 | @as(u16, @intFromBool(cn.c.err != null)) << 9,
+        .state = @as(u16, @backingInt(cn.c.state)) | @as(u16, @intFromBool(cn.c.peerClosed())) << 8 | @as(u16, @intFromBool(cn.c.err != null)) << 9,
     };
 }
 

@@ -383,6 +383,81 @@ fn readFilePage(node: *const vfs.Node, offset: u64, phys: u64) FaultError!void {
 /// fault is resolved (or the instruction is simply to run again); a
 /// `DiskRead` when a page of a file on a disk has to be read first, the
 /// file held once more for it (`handleFault`).
+/// `faultLocked` for a page that is there. (Each kind of fault in a
+/// function of its own, not inlined: one frame held them all, 2016 bytes
+/// in a Debug build, under every copy to or from user memory that
+/// faults, which is where the kernel's stack is deepest.)
+noinline fn presentFault(p: *Process, region: *const vm_regions.Region, page: u64, access: Access) FaultError!void {
+    // Permissions are right and the page is there: another CPU gave
+    // it between the fault and now, or this CPU's TLB still had the
+    // entry from before the permissions were widened. Run it again.
+    // No longer there: another thread gave it back (`MADV_DONTNEED`)
+    // between the fault and now. The region allows the access, so
+    // the instruction runs again and faults for a page that is not
+    // there, which it is then given. (Taken for a bad access, this
+    // killed a program whose thread wrote to a page copied on write
+    // while another gave the memory back.)
+    const entry = vmm.leafEntry(p.root, page) orelse return;
+    // A write to a page shared copy-on-write since a `fork`: a page of
+    // its own now (or the same one, if the others let go of it).
+    if (access.write and entry & vmm.COW != 0) {
+        _ = vmm.breakCow(p.root, page) catch return error.OutOfMemory;
+        return;
+    }
+    // A write to a file's page mapped read-only (`vmm.FILE_MAP`): the
+    // cache's page is dirty from now on, then the entry writable (the
+    // rule of `filemap.zig`).
+    if (access.write and entry & vmm.FILE_MAP != 0 and entry & vmm.WRITABLE == 0) {
+        const fo = filemap.of(&nodeOf(region.backing)) orelse return error.BadAccess;
+        filemap.markWrite(fo, region.fileOffset(page), vmm.entryAddress(entry)) catch return error.PastEnd;
+        _ = vmm.allowFileWrite(p.root, page);
+        return;
+    }
+    const want = pteFlags(region.prot);
+    // (A file's page is writable only once written: for a read, the
+    // rest of the bits.)
+    const bits = if (entry & vmm.FILE_MAP != 0 and !access.write) vmm.USER else vmm.USER | vmm.WRITABLE;
+    if (entry & bits == want & bits) {
+        vmm.flushLocal(page, 1);
+        return;
+    }
+    return error.BadAccess;
+}
+
+/// `faultLocked` for a page of a shared mapping that is not there yet.
+noinline fn sharedFault(p: *Process, region: *const vm_regions.Region, page: u64, access: Access) FaultError!?DiskRead {
+    if (p.pages + 1 > p.limits.max_pages) return error.OutOfMemory;
+    const node = nodeOf(region.backing);
+    if (filemap.of(&node)) |fo| return fileSharedLocked(p, region.*, page, access, node, fo);
+    const map_page = node.ops.map_page.?; // only such files are mapped shared
+    const phys = map_page(&node, region.fileOffset(page)) catch |e| return switch (e) {
+        error.PastEnd => error.PastEnd,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+    var tables: usize = 0;
+    vmm.mapCounting(p.root, page, phys, pteFlags(region.prot) | vmm.SHARED_MAP, &tables) catch |e| {
+        pmm.release(phys);
+        return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.AlreadyMapped => null,
+        };
+    };
+    p.pages += 1 + tables;
+    return null;
+}
+
+/// `faultLocked` for a page of the vDSO.
+noinline fn vdsoFault(p: *Process, region: *const vm_regions.Region, page: u64) FaultError!void {
+    const index = (page - region.start) / PAGE + @as(u64, if (region.kind == .vdso) 1 else 0);
+    var tables: usize = 0;
+    vmm.mapCounting(p.root, page, vdso.page(@intCast(index)), pteFlags(region.prot) | vmm.SHARED, &tables) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.AlreadyMapped => {},
+    };
+    p.pages += tables;
+    return;
+}
+
 fn faultLocked(p: *Process, addr: u64, access: Access, fresh: *?u64) FaultError!?DiskRead {
     var held = p.mem.lock.acquire();
     // Whether this is a fault for a 2 MiB page is looked at under the same
@@ -403,76 +478,19 @@ fn faultLocked(p: *Process, addr: u64, access: Access, fresh: *?u64) FaultError!
     if (!allowed) return error.BadAccess;
     const page = addr & ~@as(u64, PAGE - 1);
     if (access.present) {
-        // Permissions are right and the page is there: another CPU gave
-        // it between the fault and now, or this CPU's TLB still had the
-        // entry from before the permissions were widened. Run it again.
-        // No longer there: another thread gave it back (`MADV_DONTNEED`)
-        // between the fault and now. The region allows the access, so
-        // the instruction runs again and faults for a page that is not
-        // there, which it is then given. (Taken for a bad access, this
-        // killed a program whose thread wrote to a page copied on write
-        // while another gave the memory back.)
-        const entry = vmm.leafEntry(p.root, page) orelse return null;
-        // A write to a page shared copy-on-write since a `fork`: a page of
-        // its own now (or the same one, if the others let go of it).
-        if (access.write and entry & vmm.COW != 0) {
-            _ = vmm.breakCow(p.root, page) catch return error.OutOfMemory;
-            return null;
-        }
-        // A write to a file's page mapped read-only (`vmm.FILE_MAP`): the
-        // cache's page is dirty from now on, then the entry writable (the
-        // rule of `filemap.zig`).
-        if (access.write and entry & vmm.FILE_MAP != 0 and entry & vmm.WRITABLE == 0) {
-            const fo = filemap.of(&nodeOf(region.backing)) orelse return error.BadAccess;
-            filemap.markWrite(fo, region.fileOffset(page), vmm.entryAddress(entry)) catch return error.PastEnd;
-            _ = vmm.allowFileWrite(p.root, page);
-            return null;
-        }
-        const want = pteFlags(region.prot);
-        // (A file's page is writable only once written: for a read, the
-        // rest of the bits.)
-        const bits = if (entry & vmm.FILE_MAP != 0 and !access.write) vmm.USER else vmm.USER | vmm.WRITABLE;
-        if (entry & bits == want & bits) {
-            vmm.flushLocal(page, 1);
-            return null;
-        }
-        return error.BadAccess;
+        try presentFault(p, &region, page, access);
+        return null;
     }
     if (vmm.leafEntry(p.root, page) != null) return null; // given meanwhile
 
     // A shared mapping of a memory object: the object's own page, one
     // more owner of it; counted against the process like any it maps.
-    if (region.kind == .shared) {
-        if (p.pages + 1 > p.limits.max_pages) return error.OutOfMemory;
-        const node = nodeOf(region.backing);
-        if (filemap.of(&node)) |fo| return fileSharedLocked(p, region, page, access, node, fo);
-        const map_page = node.ops.map_page.?; // only such files are mapped shared
-        const phys = map_page(&node, region.fileOffset(page)) catch |e| return switch (e) {
-            error.PastEnd => error.PastEnd,
-            error.OutOfMemory => error.OutOfMemory,
-        };
-        var tables: usize = 0;
-        vmm.mapCounting(p.root, page, phys, pteFlags(region.prot) | vmm.SHARED_MAP, &tables) catch |e| {
-            pmm.release(phys);
-            return switch (e) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.AlreadyMapped => null,
-            };
-        };
-        p.pages += 1 + tables;
-        return null;
-    }
+    if (region.kind == .shared) return sharedFault(p, &region, page, access);
 
     // The vDSO's pages: the ones every process shares, not a page of its
     // own; not counted against its limit.
     if (region.kind == .vvar or region.kind == .vdso) {
-        const index = (page - region.start) / PAGE + @as(u64, if (region.kind == .vdso) 1 else 0);
-        var tables: usize = 0;
-        vmm.mapCounting(p.root, page, vdso.page(@intCast(index)), pteFlags(region.prot) | vmm.SHARED, &tables) catch |e| return switch (e) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.AlreadyMapped => null,
-        };
-        p.pages += tables;
+        try vdsoFault(p, &region, page);
         return null;
     }
 
