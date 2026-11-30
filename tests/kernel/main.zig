@@ -3266,6 +3266,19 @@ fn erofsVolume() TestError!void {
         try checkAt(@src(), data.len == fat_buf.len);
         for (data, 0..) |b, i| if (b != patternByte(i)) return error.Failed;
     }
+    // Read through the cache (`erofsfs.zig`): the file's pages are the
+    // cache's now, as the file's own, and reading it again, and listing
+    // its directory again, reads nothing from the disk.
+    {
+        const cache = root.kernel.pagecache;
+        const before = cache.stats();
+        try checkAt(@src(), before.file_pages >= fat_buf.len / 4096);
+        const data = helpers.vfsContents("/mnt/data/pattern.bin", &fat_buf, 3000) orelse return error.Failed;
+        try checkAt(@src(), data.len == fat_buf.len and data[70_000] == patternByte(70_000));
+        _ = helpers.vfsListing("/mnt/data", &fat_names);
+        _ = helpers.vfsListing("/mnt/data", &fat_names);
+        try checkAt(@src(), cache.stats().reads == before.reads);
+    }
     // The program (a megabyte, in a debug build): its start and its end.
     const hello = vfs.lookup("/mnt/bin/hello") orelse return error.Failed;
     const head = vfs.readChecked(&hello, 0, small) catch 0;
