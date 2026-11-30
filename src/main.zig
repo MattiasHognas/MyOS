@@ -69,7 +69,11 @@ pub const kernel = struct {
         pub const registry = @import("kernel/block/registry.zig");
         pub const memory = @import("kernel/block/memory.zig");
         pub const table = @import("kernel/block/table.zig");
+        pub const recorder = @import("kernel/block/recorder.zig");
     };
+    /// The page cache, and its core.
+    pub const pagecache = @import("kernel/pagecache.zig");
+    pub const pagecache_core = @import("kernel/pagecache_core.zig");
     pub const tty = @import("kernel/tty.zig");
     pub const clock = @import("kernel/clock.zig");
     pub const calendar = @import("kernel/calendar.zig");
@@ -507,6 +511,7 @@ fn kmainOnStack() callconv(.c) noreturn {
     kernel.stats.initCpu(); // the boot CPU's counters (the others make theirs as they come up)
     kernel.profile.initCpu();
 
+    kernel.pagecache.init(); // before the disks: they may be read through it from now on
     pci.scan();
     if (pci.find(0x01, 0x08, 0x02)) |dev| {
         if (nvme.init(dev)) {

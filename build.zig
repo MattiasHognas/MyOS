@@ -327,6 +327,23 @@ pub fn build(b: *std.Build) void {
         exe.root_module.addImport("image_file", image_file);
         b.installArtifact(exe);
     }
+    // Replays a recorded run's block writes at every crash point
+    // (`tools/crash-replay`); scripts/test-qemu.sh runs it on the
+    // "persist" scenario's record.
+    const crash_replay = b.addExecutable(.{
+        .name = "crash-replay",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/crash-replay/main.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    crash_replay.root_module.addImport("crash_record", b.createModule(.{
+        .root_source_file = b.path("tests/kernel/crash_record.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    }));
+    b.installArtifact(crash_replay);
 
     // The QEMU tests' NVMe disk (scripts/test-qemu.sh copies it for each
     // boot): 64 MiB, sparse, with two partitions whose first and last
@@ -446,12 +463,15 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "net_packet", "src/kernel/net/packet.zig" },
         .{ "netgrant", "src/kernel/netgrant.zig" },
         .{ "block", "src/kernel/block/core.zig" },
+        .{ "pagecache", "src/kernel/pagecache_core.zig" },
         .{ "nvme_cmd", "src/drivers/nvme_cmd.zig" },
         .{ "mkgpt", "tools/mkgpt/image.zig" },
         .{ "fat32", "src/kernel/fs/fat32.zig" },
         .{ "mkfat", "tools/mkfat/image.zig" },
         .{ "myfs", "src/kernel/fs/myfs/core.zig" },
         .{ "mkfs_myfs", "tools/mkfs-myfs/image.zig" },
+        .{ "crash_replay", "tools/crash-replay/replay.zig" },
+        .{ "crash_record", "tests/kernel/crash_record.zig" },
     }) |m| {
         tests.root_module.addImport(m[0], b.createModule(.{
             .root_source_file = b.path(m[1]),

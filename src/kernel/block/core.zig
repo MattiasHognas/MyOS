@@ -18,3 +18,5 @@ pub const gpt = @import("gpt.zig");
 pub const Device = device.Device;
 pub const Ops = device.Ops;
 pub const Error = device.Error;
+/// A device that records the writes and flushes done to another.
+pub const recorder = @import("recorder.zig");

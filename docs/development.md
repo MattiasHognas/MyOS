@@ -143,7 +143,7 @@ whatever is in `zig-out/bin`.
 
 | Path | Contents |
 | --- | --- |
-| `zig-out/bin/` | `kernel.elf`, `kernel-test.elf`, the system's programs (`bin-*`, put at `/usr/bin/<name>`), test programs (`test-*.elf`, at `/test/<name>` in the test image), `net-peer` (the host's end of the network tests), `mkgpt` (writes a GPT onto a disk image), `mkfs-myfs` and `fsck-myfs` (make and check a [myfs](filesystem.md) volume) |
+| `zig-out/bin/` | `kernel.elf`, `kernel-test.elf`, the system's programs (`bin-*`, put at `/usr/bin/<name>`), test programs (`test-*.elf`, at `/test/<name>` in the test image), `net-peer` (the host's end of the network tests), `mkgpt` (writes a GPT onto a disk image), `mkfs-myfs` and `fsck-myfs` (make and check a [myfs](filesystem.md) volume), `crash-replay` (replays a recorded run's block writes at every crash point: `docs/persistence.md`) |
 | `zig-out/disk/nvme-test.img` | The QEMU tests' NVMe disk, 8 MiB with a GPT of two partitions, made by `mkgpt` (`scripts/test-qemu.sh` boots each scenario with a copy of it) |
 | `os.iso`, `iso_root/`, `initrd/` | Bootable image and the files packed into it (from `scripts/build.sh`) |
 | `disk.img` | Empty 64 MiB NVMe disk for `scripts/run-qemu.sh`; kept between builds, delete it to recreate |

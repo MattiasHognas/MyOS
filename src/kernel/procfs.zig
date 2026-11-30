@@ -39,6 +39,7 @@ const std = @import("std");
 
 const heap = @import("heap.zig");
 const pmm = @import("pmm.zig");
+const pagecache = @import("pagecache.zig");
 const proc = @import("process.zig");
 const user_memory = @import("user_memory.zig");
 const cpuinfo = @import("cpuinfo.zig");
@@ -421,15 +422,22 @@ pub fn generateArg(file: File, p: *proc.Process, arg: u8) error{OutOfMemory}![]u
         .meminfo => {
             const total = pmm.totalPages() * pmm.PAGE_SIZE / 1024;
             const free = pmm.free_pages * pmm.PAGE_SIZE / 1024;
+            // The page cache's, in kB: its clean pages can be had back.
+            const c = pagecache.meminfo();
+            const kb = pmm.PAGE_SIZE / 1024;
             return std.fmt.allocPrint(heap.allocator,
                 \\MemTotal:       {d: >8} kB
                 \\MemFree:        {d: >8} kB
                 \\MemAvailable:   {d: >8} kB
+                \\Buffers:        {d: >8} kB
+                \\Cached:         {d: >8} kB
+                \\Dirty:          {d: >8} kB
+                \\Writeback:      {d: >8} kB
                 \\SwapTotal:             0 kB
                 \\SwapFree:              0 kB
                 \\AnonHugePages:  {d: >8} kB
                 \\
-            , .{ total, free, free, @import("../arch/x86_64/vmm.zig").huge_mapped.load(.monotonic) * 2048 });
+            , .{ total, free, free + c.reclaimable * kb, c.buffers * kb, c.cached * kb, c.dirty * kb, c.writeback * kb, @import("../arch/x86_64/vmm.zig").huge_mapped.load(.monotonic) * 2048 });
         },
     }
 }

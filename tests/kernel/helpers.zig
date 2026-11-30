@@ -5422,3 +5422,416 @@ pub fn tcpSynCookies() u32 {
     if (stack.tcpCount() != count or heap.stats().bytes_in_use != memory) return 31;
     return 0;
 }
+
+// ---- The page cache (`src/kernel/pagecache.zig`) ----
+
+const pagecache = kernel_root.kernel.pagecache;
+pub const page_cache = pagecache;
+const CACHE_PAGE = pagecache.PAGE_SIZE;
+const block_device = kernel_root.kernel.block.device;
+
+/// A disk in memory for the cache's cases, which fails writes or flushes
+/// on command and counts what it was asked, in order: `last_write` and
+/// `last_flush` are the numbers of the last write and flush among all its
+/// calls, so a test can tell that a flush came after the writes.
+const CacheDisk = struct {
+    bytes: []u8 = &.{},
+    fail_writes: Atomic(bool) = .init(false),
+    fail_flush: Atomic(bool) = .init(false),
+    calls: Atomic(u64) = .init(0),
+    writes: Atomic(u64) = .init(0),
+    flushes: Atomic(u64) = .init(0),
+    last_write: Atomic(u64) = .init(0),
+    last_flush: Atomic(u64) = .init(0),
+
+    const ops: block_device.Ops = .{ .read = read, .write = write, .flush = flush };
+
+    fn read(ctx: *anyopaque, lba: u64, count: u32, buf: []u8) block_device.Error!void {
+        const d: *CacheDisk = @ptrCast(@alignCast(ctx));
+        const at: usize = @intCast(lba * 512);
+        @memcpy(buf, d.bytes[at..][0 .. @as(usize, count) * 512]);
+    }
+
+    fn write(ctx: *anyopaque, lba: u64, count: u32, data: []const u8) block_device.Error!void {
+        const d: *CacheDisk = @ptrCast(@alignCast(ctx));
+        const n = d.calls.fetchAdd(1, .monotonic) + 1;
+        _ = d.writes.fetchAdd(1, .monotonic);
+        if (d.fail_writes.load(.monotonic)) return error.Io;
+        const at: usize = @intCast(lba * 512);
+        @memcpy(d.bytes[at..][0 .. @as(usize, count) * 512], data);
+        _ = d.last_write.fetchMax(n, .monotonic);
+    }
+
+    fn flush(ctx: *anyopaque) block_device.Error!void {
+        const d: *CacheDisk = @ptrCast(@alignCast(ctx));
+        const n = d.calls.fetchAdd(1, .monotonic) + 1;
+        _ = d.flushes.fetchAdd(1, .monotonic);
+        if (d.fail_flush.load(.monotonic)) return error.Io;
+        _ = d.last_flush.fetchMax(n, .monotonic);
+    }
+
+    /// Everything written has been flushed since.
+    fn flushed(d: *const CacheDisk) bool {
+        return d.last_flush.load(.monotonic) > d.last_write.load(.monotonic);
+    }
+};
+
+var cache_disk: CacheDisk = .{};
+var cache_dev: BlockDevice = undefined;
+
+/// The test disk (`pages` pages, zeroed), as a cached object; null if
+/// there is no memory.
+fn openCacheDisk(pages: usize) ?*pagecache.Object {
+    const bytes = heap.allocator.alloc(u8, pages * CACHE_PAGE) catch return null;
+    @memset(bytes, 0);
+    cache_disk = .{ .bytes = bytes };
+    cache_dev = .{ .name = "cachetest", .block_size = 512, .blocks = pages * CACHE_PAGE / 512, .ctx = &cache_disk, .ops = &CacheDisk.ops };
+    return pagecache.openDevice(&cache_dev) orelse {
+        heap.allocator.free(bytes);
+        return null;
+    };
+}
+
+/// Its pages thrown away, its memory freed.
+fn closeCacheDisk(o: *pagecache.Object) void {
+    pagecache.closeDevice(o);
+    heap.allocator.free(cache_disk.bytes);
+}
+
+/// Page `p` of the test disk holds what `diskPattern` writes with `seed`.
+fn cacheDiskHas(p: usize, seed: u64) bool {
+    return isDiskPattern(cache_disk.bytes[p * CACHE_PAGE ..][0..CACHE_PAGE], p * 8, seed);
+}
+
+var cache_page: [CACHE_PAGE]u8 = undefined;
+var cache_page2: [CACHE_PAGE]u8 = undefined;
+
+/// Wait up to `ticks` for `cond()`.
+fn waitFor(ticks: u64, comptime cond: fn () bool) bool {
+    for (0..ticks) |_| {
+        if (cond()) return true;
+        timer.sleepTicks(1);
+    }
+    return cond();
+}
+
+/// Limits for a case: the kernel's, with nothing written back by age or
+/// threshold unless the case says so.
+fn quietLimits(saved: pagecache.Limits) pagecache.Limits {
+    var l = saved;
+    l.expire_ticks = 1 << 40;
+    l.period_ticks = 1 << 30;
+    l.background_pages = 1 << 20;
+    l.hard_pages = 1 << 20;
+    return l;
+}
+
+/// The page cache on a disk in memory: writes stay in memory until a
+/// `sync`, which writes them back and flushes after the last write before
+/// it returns; reads come from the cache; `/proc/meminfo`'s numbers count
+/// it. A write-back that fails sticks: every `sync` after it fails, the
+/// page is never dropped or made clean, and the device counts the error,
+/// until the page is rewritten whole. A failed flush sticks too, until
+/// the object is truncated. Then the disk is closed and the kernel's
+/// memory is as before. 0, or the first failing check.
+pub fn pageCacheBasics() u32 {
+    const before = footprint();
+    const saved = pagecache.limits();
+    defer pagecache.setLimits(saved);
+    pagecache.setLimits(quietLimits(saved));
+    const o = openCacheDisk(16) orelse return 1;
+    {
+        defer closeCacheDisk(o);
+        if (pagecache.openDevice(&cache_dev) != o) return 2; // one object per device
+        for (0..8) |p| {
+            diskPattern(&cache_page, p * 8, 1);
+            if ((pagecache.write(o, p * CACHE_PAGE, &cache_page) catch return 3) != CACHE_PAGE) return 3;
+        }
+        if (cache_disk.writes.load(.monotonic) != 0) return 4; // all in memory still
+        if (pagecache.stateOf(o, 3) != .dirty) return 5;
+        const info = pagecache.meminfo();
+        if (info.buffers < 8 or info.dirty < 8) return 6;
+        // Read back from the cache, across pages.
+        const r = pagecache.read(o, 3 * CACHE_PAGE + 100, &cache_page2) catch return 7;
+        if (r != CACHE_PAGE) return 7;
+        diskPattern(&cache_page, 3 * 8, 1);
+        if (!std.mem.eql(u8, cache_page[100..], cache_page2[0 .. CACHE_PAGE - 100])) return 8;
+        pagecache.sync(o) catch return 9;
+        if (cache_disk.writes.load(.monotonic) != 8 or !cache_disk.flushed()) return 10;
+        for (0..8) |p| if (!cacheDiskHas(p, 1)) return 11;
+        if (pagecache.stateOf(o, 3) != .clean) return 12;
+
+        // A write-back fails: every sync says so, and the page stays.
+        diskPattern(&cache_page, 9 * 8, 2);
+        _ = pagecache.write(o, 9 * CACHE_PAGE, &cache_page) catch return 13;
+        cache_disk.fail_writes.store(true, .monotonic);
+        if (pagecache.sync(o)) |_| return 14 else |_| {}
+        cache_disk.fail_writes.store(false, .monotonic);
+        for (0..3) |_| {
+            if (pagecache.sync(o)) |_| return 15 else |e| if (e != error.Io) return 15;
+        }
+        if (pagecache.stateOf(o, 9) != .failed) return 16;
+        if (pagecache.volumeOf(o).writeback_errors != 1) return 17;
+        _ = pagecache.dropClean();
+        if (pagecache.stateOf(o, 9) != .failed) return 18;
+        if (pagecache.meminfo().dirty < 1) return 19;
+        // Rewritten whole: an ordinary page again.
+        diskPattern(&cache_page, 9 * 8, 3);
+        _ = pagecache.write(o, 9 * CACHE_PAGE, &cache_page) catch return 20;
+        pagecache.sync(o) catch return 21;
+        if (!cacheDiskHas(9, 3)) return 22;
+
+        // A flush fails: it sticks too, until the object is truncated.
+        _ = pagecache.write(o, 10 * CACHE_PAGE, "x") catch return 23;
+        cache_disk.fail_flush.store(true, .monotonic);
+        if (pagecache.sync(o)) |_| return 24 else |_| {}
+        cache_disk.fail_flush.store(false, .monotonic);
+        if (pagecache.sync(o)) |_| return 25 else |_| {}
+        if (pagecache.volumeOf(o).flush_errors != 1) return 26;
+        pagecache.truncate(o, 16 * CACHE_PAGE);
+        pagecache.sync(o) catch return 27;
+        // Past the end is refused.
+        if (pagecache.write(o, 16 * CACHE_PAGE, "y")) |_| return 28 else |_| {}
+    }
+    if (pagecache.stats().pages != 0) return 29;
+    return if (untilFootprint(before)) 0 else 30;
+}
+
+fn cacheClean() bool {
+    const s = pagecache.stats();
+    return s.dirty == 0 and s.writeback == 0;
+}
+
+fn cacheAtBackground() bool {
+    const s = pagecache.stats();
+    return s.dirty + s.writeback <= 3;
+}
+
+/// Write-back by the thread: on its timer (a short period, pages that
+/// expire at once), and when a writer passes the background threshold;
+/// a writer at the hard threshold writes back itself and the dirty pages
+/// never grow past it. 0, or the first failing check.
+pub fn pageCacheWriteback() u32 {
+    const before = footprint();
+    const saved = pagecache.limits();
+    defer pagecache.setLimits(saved);
+    var l = quietLimits(saved);
+    const o = openCacheDisk(64) orelse return 1;
+    {
+        defer closeCacheDisk(o);
+        // The timer: a pass every two ticks, every page due at once.
+        l.period_ticks = 2;
+        l.expire_ticks = 0;
+        pagecache.setLimits(l);
+        const passes = pagecache.passes.load(.monotonic);
+        diskPattern(&cache_page, 1 * 8, 4);
+        _ = pagecache.write(o, CACHE_PAGE, &cache_page) catch return 2;
+        if (!waitFor(500, cacheClean)) return 3;
+        if (pagecache.passes.load(.monotonic) == passes) return 4;
+        if (!cacheDiskHas(1, 4)) return 5;
+        if (cache_disk.flushes.load(.monotonic) != 0) return 6; // write-back is not a flush
+        // The background threshold: nothing expires, the period is long,
+        // and still the thread brings the dirty pages down to it at once.
+        l = quietLimits(saved);
+        l.background_pages = 3;
+        pagecache.setLimits(l);
+        for (0..12) |p| {
+            diskPattern(&cache_page, p * 8, 5);
+            _ = pagecache.write(o, p * CACHE_PAGE, &cache_page) catch return 7;
+        }
+        if (!waitFor(500, cacheAtBackground)) return 8;
+        // The hard threshold: the writer itself writes back.
+        l = quietLimits(saved);
+        l.hard_pages = 4;
+        pagecache.setLimits(l);
+        const throttled = pagecache.stats().throttled;
+        const big = heap.allocator.alloc(u8, 32 * CACHE_PAGE) catch return 9;
+        defer heap.allocator.free(big);
+        diskPattern(big, 16 * 8, 6);
+        _ = pagecache.write(o, 16 * CACHE_PAGE, big) catch return 10;
+        const s = pagecache.stats();
+        if (s.dirty + s.writeback > 5) return 11;
+        if (s.throttled < throttled + 20) return 12;
+        pagecache.sync(o) catch return 13;
+        for (16..48) |p| if (!cacheDiskHas(p, 6)) return 14;
+    }
+    if (pagecache.stats().pages != 0) return 15;
+    return if (untilFootprint(before)) 0 else 16;
+}
+
+/// Under memory pressure: a cache bounded to 8 pages never holds more,
+/// drops clean pages first, and writes back dirty ones rather than lose
+/// them; with the machine short of memory, clean pages go before a new
+/// one is taken. 0, or the first failing check.
+pub fn pageCachePressure() u32 {
+    const before = footprint();
+    const saved = pagecache.limits();
+    defer pagecache.setLimits(saved);
+    var l = quietLimits(saved);
+    l.max_pages = 8;
+    pagecache.setLimits(l);
+    const o = openCacheDisk(48) orelse return 1;
+    {
+        defer closeCacheDisk(o);
+        const evictions = pagecache.stats().evictions;
+        for (0..32) |p| {
+            _ = pagecache.read(o, p * CACHE_PAGE, &cache_page) catch return 2;
+            if (pagecache.stats().pages > 8) return 3;
+        }
+        if (pagecache.stats().evictions < evictions + 24) return 4;
+        // Dirty pages beyond the bound: written back, never lost.
+        for (0..32) |p| {
+            diskPattern(&cache_page, p * 8, 7);
+            _ = pagecache.write(o, p * CACHE_PAGE, &cache_page) catch return 5;
+            if (pagecache.stats().pages > 8) return 6;
+        }
+        for (0..32) |p| {
+            _ = pagecache.read(o, p * CACHE_PAGE, &cache_page) catch return 7;
+            if (!isDiskPattern(&cache_page, p * 8, 7)) return 8;
+        }
+        // The machine short of memory: clean pages go first.
+        pagecache.sync(o) catch return 9;
+        l.max_pages = saved.max_pages;
+        l.low_free = pmm.totalPages();
+        pagecache.setLimits(l);
+        _ = pagecache.read(o, 40 * CACHE_PAGE, &cache_page) catch return 10;
+        // The new page, or none: woken by the new limits, the thread drops
+        // clean pages too while memory is short, perhaps this one already.
+        if (pagecache.stats().pages > 1) return 11;
+    }
+    return if (pagecache.stats().pages == 0 and untilFootprint(before)) 0 else 12;
+}
+
+const CACHE_WORKERS = 8;
+const CACHE_WORKER_PAGES = 6;
+const CACHE_ROUNDS = 12;
+var cache_object: ?*pagecache.Object = null;
+var cache_next_worker: Atomic(usize) = .init(0);
+var cache_errors: Atomic(usize) = .init(0);
+var cache_done: usize = 0;
+
+/// Where worker `me`'s part of the shared page (the last one) is.
+fn cacheShared(me: usize) usize {
+    return CACHE_WORKERS * CACHE_WORKER_PAGES * CACHE_PAGE + me * 512;
+}
+
+/// One of `pageCacheParallel`'s threads: writes its own pages again and
+/// again, and its part of one shared page, reads back, and syncs.
+fn cacheWorker() void {
+    defer signalDone(&cache_done, &done_queue);
+    const me = cache_next_worker.fetchAdd(1, .monotonic);
+    const o = cache_object.?;
+    const buf = heap.allocator.alloc(u8, CACHE_PAGE + 512) catch return noteCacheError();
+    defer heap.allocator.free(buf);
+    for (0..CACHE_ROUNDS) |round| {
+        const p = me * CACHE_WORKER_PAGES + round % CACHE_WORKER_PAGES;
+        const seed = (@as(u64, me) << 32) | round;
+        diskPattern(buf[0..CACHE_PAGE], p * 8, seed);
+        _ = pagecache.write(o, p * CACHE_PAGE, buf[0..CACHE_PAGE]) catch return noteCacheError();
+        noteCpu();
+        diskPattern(buf[CACHE_PAGE..], 1000 + me, seed);
+        _ = pagecache.write(o, cacheShared(me), buf[CACHE_PAGE..]) catch return noteCacheError();
+        @memset(buf, 0xEE);
+        _ = pagecache.read(o, p * CACHE_PAGE, buf[0..CACHE_PAGE]) catch return noteCacheError();
+        if (!isDiskPattern(buf[0..CACHE_PAGE], p * 8, seed)) return noteCacheError();
+        _ = pagecache.read(o, cacheShared(me), buf[CACHE_PAGE..]) catch return noteCacheError();
+        if (!isDiskPattern(buf[CACHE_PAGE..], 1000 + me, seed)) return noteCacheError();
+        if (round % 4 == 3) pagecache.sync(o) catch return noteCacheError();
+        noteCpu();
+    }
+}
+
+fn noteCacheError() void {
+    _ = cache_errors.fetchAdd(1, .monotonic);
+}
+
+/// Eight threads at once on one cached disk, from several CPUs where
+/// there are several: each its own pages and its own part of a shared
+/// one, with the cache bounded below what they use (pages dropped and
+/// written back while others copy), the write-back thread making a pass
+/// every tick and syncs between. Everything is on the disk at the end,
+/// and the memory is as before. 0, or the first failing check.
+pub fn pageCacheParallel() u32 {
+    const before = footprint();
+    const saved = pagecache.limits();
+    defer pagecache.setLimits(saved);
+    var l = saved;
+    l.max_pages = 20;
+    l.period_ticks = 1;
+    l.expire_ticks = 2;
+    l.background_pages = 8;
+    l.hard_pages = 14;
+    pagecache.setLimits(l);
+    const o = openCacheDisk(CACHE_WORKERS * CACHE_WORKER_PAGES + 1) orelse return 1;
+    {
+        defer closeCacheDisk(o);
+        cache_object = o;
+        cache_next_worker.store(0, .monotonic);
+        cache_errors.store(0, .monotonic);
+        cache_done = 0;
+        seen_cpus.store(0, .monotonic);
+        var started: usize = 0;
+        while (started < CACHE_WORKERS) : (started += 1) {
+            _ = thread.spawn(cacheWorker, null) catch break;
+        }
+        waitForDone(&cache_done, started, &done_queue);
+        if (started != CACHE_WORKERS) return 2;
+        if (cache_errors.load(.monotonic) != 0) return 3;
+        if (schedulingCpus() > 1 and @popCount(seen_cpus.load(.monotonic)) < 2) return 4;
+        pagecache.sync(o) catch return 5;
+        for (0..CACHE_WORKERS) |me| {
+            for (0..CACHE_WORKER_PAGES) |i| {
+                // The last round that wrote the page.
+                var last: usize = CACHE_ROUNDS - 1;
+                while (last % CACHE_WORKER_PAGES != i) last -= 1;
+                if (!cacheDiskHas(me * CACHE_WORKER_PAGES + i, (@as(u64, me) << 32) | last)) return 6;
+            }
+            const seed = (@as(u64, me) << 32) | (CACHE_ROUNDS - 1);
+            if (!isDiskPattern(cache_disk.bytes[cacheShared(me)..][0..512], 1000 + me, seed)) return 7;
+        }
+        if (!cache_disk.flushed()) return 8;
+    }
+    return if (pagecache.stats().pages == 0 and untilFootprint(before)) 0 else 9;
+}
+
+/// The page cache on the NVMe disk's second partition, in blocks no
+/// other case uses (from its block 5000: pages 625 on): the blocks there
+/// saved, a pattern written through the cache, `sync` (write-back, then
+/// the controller's Flush command before it returns), read back past the
+/// cache and through it (from memory), and what was there put back the
+/// same way. Everything dropped after, the memory as before. 0, or the
+/// first failing check.
+pub fn pageCacheNvme() u32 {
+    const before = footprint();
+    const d = blockDevice("nvme0n1p2") orelse return 1;
+    const o = pagecache.openDevice(d) orelse return 2;
+    const first: u64 = 625;
+    const pages = 32;
+    {
+        const saved = heap.allocator.alloc(u8, pages * CACHE_PAGE) catch return 3;
+        defer heap.allocator.free(saved);
+        const buf = heap.allocator.alloc(u8, pages * CACHE_PAGE) catch return 4;
+        defer heap.allocator.free(buf);
+        d.read(first * 8, pages * 8, saved) catch return 5;
+        diskPattern(buf, first * 8, 8);
+        const flushes = nvme.flushes.load(.monotonic);
+        _ = pagecache.write(o, first * CACHE_PAGE, buf) catch return 6;
+        pagecache.sync(o) catch return 7;
+        if (nvme.flushes.load(.monotonic) == flushes) return 8;
+        @memset(buf, 0);
+        d.read(first * 8, pages * 8, buf) catch return 9;
+        if (!isDiskPattern(buf, first * 8, 8)) return 10;
+        const reads = pagecache.stats().reads;
+        @memset(buf, 0);
+        _ = pagecache.read(o, first * CACHE_PAGE, buf) catch return 11;
+        if (!isDiskPattern(buf, first * 8, 8) or pagecache.stats().reads != reads) return 12;
+        // Put back.
+        _ = pagecache.write(o, first * CACHE_PAGE, saved) catch return 13;
+        pagecache.sync(o) catch return 14;
+        d.read(first * 8, pages * 8, buf) catch return 15;
+        if (!std.mem.eql(u8, buf, saved)) return 16;
+    }
+    if (pagecache.dropAll() != 0) return 17;
+    if (pagecache.volumeOf(o).writeback_errors != 0) return 18;
+    return if (untilFootprint(before)) 0 else 19;
+}

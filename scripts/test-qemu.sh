@@ -36,7 +36,10 @@
 #   sleep_with_lock  sleep while holding a spinlock; must panic
 #   persist  boot twice with the same copy of the NVMe disk: the first
 #          boot writes blocks made from a random token and flushes, the
-#          second must read the same token back
+#          second must read the same token back; then the same through
+#          the page cache, synced and not, with the first boot's block
+#          writes recorded and replayed at every crash point
+#          (tools/crash-replay)
 #   shell  the system as a user boots it: init starts the shell, and a
 #          session is typed over the serial line (tests/shell/session.txt):
 #          commands, pipelines with Zig and C programs, redirection, line
@@ -679,6 +682,19 @@ run_scenario() {
                 fail "the first boot wrote nothing ($first_log)"
             elif [[ "$got" != "$wrote" ]]; then
                 fail "the second boot read '$got' back, the first wrote $wrote"
+            fi
+            # Through the page cache: what was synced is there after the
+            # reboot, what was not may be lost but damaged nothing; and
+            # every crash point of the first boot's block writes keeps the
+            # record (`tools/crash-replay`, ALICE's method).
+            grep -aqE '^MYOS_PERSIST_CACHE_WROTE 6$' "$first_log" || fail "the first boot did not write through the page cache ($first_log)"
+            got=$(grep -aoE '^MYOS_PERSIST_CACHE_READ .*$' "$log" | cut -d' ' -f2- || true)
+            [[ "$got" =~ ^ok\ [67]$ ]] || fail "through the page cache the second boot read '$got', expected the synced data and record 6 or 7"
+            local replayed
+            if replayed=$(zig-out/bin/crash-replay "$test_disk" "$first_log" 2>&1); then
+                echo "  $replayed" | head -1
+            else
+                fail "a crash state of the first boot's writes is inconsistent: $replayed"
             fi
             ;;
         sleep_with_lock)

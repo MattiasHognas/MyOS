@@ -43,7 +43,8 @@ pub const Error = error{
     /// Forbidden for this file (a sealed memory object: `memfd.zig`).
     NotPermitted,
     /// The device failed, or what is on it is damaged (a filesystem on a
-    /// disk: `fs/fatfs.zig`).
+    /// disk: `fs/fatfs.zig`), or a write-back or flush of the file did
+    /// not succeed (`fsync`, `docs/persistence.md`).
     Io,
 };
 
@@ -162,6 +163,12 @@ pub const Ops = struct {
     /// where files stay for good.
     retain: ?*const fn (node: *const Node) void = null,
     release: ?*const fn (node: *const Node) void = null,
+    /// Put what was written to the file on the medium (`fsync`; with
+    /// `data_only`, `fdatasync`: its size and data, not its times), and
+    /// return `error.Io` if that failed or ever failed since the file was
+    /// last rewritten or truncated. Null for a file kept in memory only:
+    /// there is nothing to put anywhere.
+    sync: ?*const fn (node: *const Node, data_only: bool) Error!void = null,
 };
 
 pub const MapError = error{ PastEnd, OutOfMemory };
@@ -490,6 +497,12 @@ pub fn isWritable(node: *const Node) bool {
 pub fn write(node: *const Node, offset: u64, data: []const u8) Error!usize {
     const f = node.ops.write orelse return error.ReadOnly;
     return f(node, offset, data);
+}
+
+/// `fsync` and `fdatasync` of a file: see `Ops.sync`.
+pub fn sync(node: *const Node, data_only: bool) Error!void {
+    const f = node.ops.sync orelse return;
+    return f(node, data_only);
 }
 
 /// Make the file exactly `size` bytes.
