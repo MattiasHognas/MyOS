@@ -461,6 +461,42 @@ test "closing: both at once; a FIN sent again is answered from TIME-WAIT" {
     try expect(a.time_wait_deadline.? == n.now + quick.time_wait); // and the wait began again
 }
 
+test "TIME-WAIT: a new SYN of the same ends may end it, an old one may not" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    try pair(8192, &a, &b, &bufs);
+    defer free(&bufs);
+    var n: Net = .{ .a = &a, .b = &b };
+    try handshake(&n, 1000, 2000);
+    a.close(); // `a` closes first: it sits out TIME-WAIT
+    try n.until(.fin_wait_2, .close_wait);
+    b.close();
+    try n.until(.time_wait, .closed);
+    const old = a;
+    const syn: tcp.Segment = .{ .src_port = B.port, .dst_port = A.port, .seq = a.rcv_nxt +% 100_000, .flags = .{ .syn = true }, .window = 65535 };
+    // With timestamps (as they agreed): a newer one is a new connection,
+    // an older one is not, whatever the numbers say; none: the numbers.
+    try expect(a.ts_ok);
+    var with_ts = syn;
+    with_ts.ts = .{ .val = a.ts_recent +% 1, .ecr = 0 };
+    try expect(a.takesNewSyn(with_ts));
+    with_ts.ts = .{ .val = a.ts_recent -% 1, .ecr = 0 };
+    try expect(!a.takesNewSyn(with_ts));
+    try expect(a.takesNewSyn(syn));
+    var below = syn;
+    below.seq = a.rcv_nxt -% 1; // the old SYN, or anything before the old FIN
+    try expect(!a.takesNewSyn(below));
+    var acked = syn;
+    acked.flags.ack = true;
+    try expect(!a.takesNewSyn(acked));
+    // Only in TIME-WAIT.
+    try expect(!b.takesNewSyn(syn));
+    a.ts_ok = false;
+    try expect(a.takesNewSyn(syn) and !a.takesNewSyn(below));
+    a = old;
+}
+
 fn pairAgain(a: *Connection, b: *Connection, bufs: *[4][]u8) !void {
     a.* = Connection.init(bufs[0], bufs[1]);
     b.* = Connection.init(bufs[2], bufs[3]);

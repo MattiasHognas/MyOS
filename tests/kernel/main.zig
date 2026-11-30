@@ -22,6 +22,7 @@ const qemu_exit = @import("qemu_exit");
 const fw_cfg = @import("fw_cfg.zig");
 const helpers = @import("helpers.zig");
 const myfs_cases = @import("myfs_cases.zig");
+const fat_cases = @import("fat_cases.zig");
 const crash_record = @import("crash_record.zig");
 
 const log = std.log.scoped(.tests);
@@ -289,6 +290,26 @@ fn tcpSynCookies() TestError!void {
     try expectChecks("SYN cookies", helpers.tcpSynCookies());
 }
 
+/// Connections made and closed: TIME-WAIT ended by a new SYN of the same
+/// two ends, and given up oldest first when the table is full.
+fn tcpTimeWait() TestError!void {
+    try expectChecks("TIME-WAIT", helpers.tcpTimeWait());
+}
+
+/// TCP and UDP from several threads on every CPU at once, the lock
+/// order checked all the while (a connection's lock, the stack's, a
+/// loopback queue's): no two connections are ever locked together.
+fn tcpConcurrency() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("TCP from every CPU", helpers.tcpConcurrency());
+}
+
+/// The connection table's hash: connections that share a bucket.
+fn tcpHashChains() TestError!void {
+    try expectChecks("TCP hash chains", helpers.tcpHashChains());
+}
+
 /// A TCP connection follows its next hop: ARP's new answers, a gratuitous
 /// ARP, an entry pushed out of the cache, a new gateway.
 fn tcpNextHop() TestError!void {
@@ -319,6 +340,23 @@ fn socketsProgram() TestError!void {
         try check(status == 0);
     }
     // Every connection closed and gone, its buffers with it.
+    try check(helpers.networkTcpSettled());
+    try expectFootprint(memory);
+}
+
+/// `SO_REUSEPORT` from ring 3: listeners sharing a port, connections
+/// spread over them and none lost when one closes; and a connection
+/// shared by three processes, one closing it while the others wait in it.
+fn reusePortProgram() TestError!void {
+    // (TIME-WAIT shortened, as for `/test/sockets`.)
+    root.kernel.net.stack.tcp_config.time_wait = 200;
+    defer root.kernel.net.stack.tcp_config = .{};
+    _ = helpers.runProgram("/test/reuseport"); // warm up: the heap may grow
+    try check(helpers.networkTcpSettled());
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/reuseport") orelse return error.Failed;
+    if (code != 0) report("/test/reuseport failed check", code);
+    try check(code == 0);
     try check(helpers.networkTcpSettled());
     try expectFootprint(memory);
 }
@@ -414,11 +452,30 @@ fn socketOptions() TestError!void {
     try expectFootprint(memory);
 }
 
+/// `SO_LINGER` from ring 3: a reset with no time, a close that waits for
+/// what was sent to be taken, one whose time runs out first, and an end
+/// of the process that does not wait; nothing left behind.
+fn socketLinger() TestError!void {
+    root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    defer root.kernel.net.stack.tcp_config = .{};
+    _ = helpers.runProgram("/test/linger"); // warm up: the heap may grow
+    try check(helpers.networkTcpSettled());
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/linger") orelse return error.Failed;
+    if (code != 0) report("/test/linger failed check", code);
+    try check(code == 0);
+    try check(helpers.networkTcpSettled());
+    try expectFootprint(memory);
+}
+
 /// `SO_RCVTIMEO` and `SO_SNDTIMEO`: calls that wait give up after their
 /// time, on UDP, TCP and Unix-domain sockets; nothing left behind.
 fn socketTimeouts() TestError!void {
     root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
     defer root.kernel.net.stack.tcp_config = .{};
+    // A peer that is not there, for `connect`'s timeout.
+    root.kernel.net.stack.tcp_lose_to = root.kernel.net.packet.ip(127, 0, 0, 9);
+    defer root.kernel.net.stack.tcp_lose_to = 0;
     _ = helpers.runProgram("/test/timeouts"); // warm up: the heap may grow
     try check(helpers.networkTcpSettled());
     const memory = helpers.footprint();
@@ -541,6 +598,17 @@ fn readinessExclusive() TestError!void {
 /// One thread alone on a CPU: no tick there; two: slices again.
 fn tickWhenAlone() TestError!void {
     try expectChecks("tick when alone", helpers.tickWhenAlone());
+}
+
+fn wakesWhilePolling() TestError!void {
+    var interrupts: u64 = 0;
+    var halts: u64 = 0;
+    const failed = helpers.wakesWhilePolling(&interrupts, &halts);
+    if (failed != 0) {
+        report("wake interrupts to the polling CPUs", interrupts);
+        report("halts of the polling CPUs", halts);
+    }
+    try expectChecks("wakes while polling", failed);
 }
 
 fn timers() TestError!void {
@@ -2684,18 +2752,18 @@ fn fatVolume() TestError!void {
     const fatfs = helpers.fatfs;
     const vfs = helpers.Vfs;
     // Once first: the heap's caches grow to what a mount takes.
-    fatfs.mount("nvme0n1p2", "/mnt") catch return error.Failed;
+    fatfs.mount("nvme0n1p2", "/mnt", true) catch return error.Failed;
     fatfs.unmount("/mnt") catch return error.Failed;
     const memory = helpers.footprint();
 
-    fatfs.mount("nvme0n1p2", "/mnt") catch return error.Failed;
+    fatfs.mount("nvme0n1p2", "/mnt", true) catch return error.Failed;
     try check(fatfs.mountedCount() == 1);
     // Refused: the device again, the directory again, no FAT32, no device.
-    try check(fatfs.mount("nvme0n1p2", "/media") == error.Busy);
-    try check(fatfs.mount("nvme0n1p1", "/mnt") == error.Busy);
-    try check(fatfs.mount("nvme0n1p1", "/media") == error.Unrecognized);
-    try check(fatfs.mount("nvme0n1p3", "/media") == error.Unrecognized); // EROFS
-    try check(fatfs.mount("nvme9n9", "/media") == error.NoDevice);
+    try check(fatfs.mount("nvme0n1p2", "/media", true) == error.Busy);
+    try check(fatfs.mount("nvme0n1p1", "/mnt", true) == error.Busy);
+    try check(fatfs.mount("nvme0n1p1", "/media", true) == error.Unrecognized);
+    try check(fatfs.mount("nvme0n1p3", "/media", true) == error.Unrecognized); // EROFS
+    try check(fatfs.mount("nvme9n9", "/media", true) == error.NoDevice);
     try check(fatfs.unmount("/media") == error.NotMounted);
 
     const small = page_buf[0..512];
@@ -2746,6 +2814,60 @@ fn fatProgram() TestError!void {
     try expectFootprint(memory);
 }
 
+/// FAT32 written on a disk in memory through the VFS (`fat_cases.memory`).
+/// Run twice: the first mount starts the committer thread and grows the
+/// heap's caches, which stay.
+fn fatWriteMemory() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    _ = myfs_cases.onThread(fat_cases.memory);
+    try expectChecks("FAT32 written in memory", myfs_cases.onThread(fat_cases.memory));
+}
+
+/// The committer writes entries and syncs by itself, after its time.
+fn fatWriteCommitter() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("FAT32 committer", myfs_cases.onThread(fat_cases.committer));
+}
+
+/// A disk that fails: the volume refuses every change and sync after it.
+fn fatWriteFailing() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("FAT32 on a failing disk", myfs_cases.onThread(fat_cases.failing));
+}
+
+/// The test disk's FAT32 partition through NVMe, written and read again.
+fn fatWriteNvme() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("FAT32 written on NVMe", myfs_cases.onThread(fat_cases.nvme));
+    try marksIntact();
+}
+
+/// `/test/fatwrite`: the test disk's FAT32 volume written with the
+/// ordinary calls (ring 3); the kernel's memory as it was after.
+fn fatWriteProgram() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    const warm = helpers.runProgram("/test/fatwrite") orelse return error.Failed; // warmed up
+    if (warm != 0) {
+        report("/test/fatwrite (the first run) failed check", warm);
+        _ = myfs_cases.onThread(myfs_cases.unmountMnt); // what it may have left
+    }
+    _ = helpers.page_cache.dropAll();
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/fatwrite") orelse return error.Failed;
+    if (code != 0) {
+        report("/test/fatwrite failed check", code);
+        _ = myfs_cases.onThread(myfs_cases.unmountMnt); // for the cases after it
+    }
+    try check(code == 0);
+    try check(helpers.page_cache.dropAll() == 0);
+    try expectFootprint(memory);
+}
+
 /// 2026-01-01 00:00 UTC, in nanoseconds: the time `tools/mkerofs` gives
 /// everything on the test disk's EROFS volume.
 const MKEROFS_TIME_NS: i64 = 1_767_225_600 * std.time.ns_per_s;
@@ -2773,7 +2895,7 @@ fn erofsVolume() TestError!void {
     // Refused: the device again (as either format), the directory again,
     // no EROFS there, no device.
     try checkAt(@src(), erofsfs.mount("nvme0n1p3", "/media") == error.Busy);
-    try checkAt(@src(), fatfs.mount("nvme0n1p3", "/media") == error.Busy);
+    try checkAt(@src(), fatfs.mount("nvme0n1p3", "/media", true) == error.Busy);
     try checkAt(@src(), erofsfs.mount("nvme0n1p2", "/mnt") == error.Busy);
     try checkAt(@src(), erofsfs.mount("nvme0n1p2", "/media") == error.Unrecognized); // FAT32
     try checkAt(@src(), erofsfs.mount("nvme0n1p1", "/media") == error.Unrecognized);
@@ -3463,6 +3585,11 @@ fn runCases() noreturn {
         .{ .name = "block device: GPT partitions of the NVMe disk", .func = blockDeviceGpt },
         .{ .name = "FAT32: the test disk's volume mounted at /mnt and read through the VFS", .func = fatVolume },
         .{ .name = "FAT32: mount(2), the ordinary calls on the volume, EROFS, umount2 (ring 3)", .func = fatProgram },
+        .{ .name = "FAT32 written: a volume on a disk in memory through the VFS, held files removed and replaced, EPERM for what FAT cannot hold, mounted read-only again", .func = fatWriteMemory },
+        .{ .name = "FAT32 written: the committer writes entries and syncs after its time", .func = fatWriteCommitter },
+        .{ .name = "FAT32 written: a failing disk: every change and sync after it fails", .func = fatWriteFailing },
+        .{ .name = "FAT32 written: the test disk's volume through NVMe, written, unmounted, read again, removed", .func = fatWriteNvme },
+        .{ .name = "FAT32 written: mount(2) read-write, files and directories made, written, truncated, renamed, removed, fsync, statfs (ring 3)", .func = fatWriteProgram },
         .{ .name = "EROFS: the test disk's volume mounted at /mnt and read through the VFS", .func = erofsVolume },
         .{ .name = "EROFS: mount(2), the ordinary calls on the volume, a program run from it, umount2 (ring 3)", .func = erofsProgram },
         .{ .name = "myfs: a volume on a disk in memory mounted at /mnt, used through the VFS, an orphan, unmounted and mounted read-only", .func = myfsMemory },
@@ -3598,6 +3725,7 @@ fn runCases() noreturn {
         .{ .name = "kernel timers (order, expiry, cancel, sleep)", .func = timers },
         .{ .name = "an idle CPU takes interrupts with a request to switch threads left standing", .func = idleWithPreemptRequest },
         .{ .name = "a thread alone on a CPU takes no ticks; a second one brings them back", .func = tickWhenAlone },
+        .{ .name = "a CPU that polls and finds work is sent no interrupt for it", .func = wakesWhilePolling },
         .{ .name = "poll waiters are woken only by the objects they watch; retired objects outlive their waiters", .func = readinessPerObject },
         .{ .name = "exclusive hooks: one told in turn, each told if none wakes a thread, a wake passed on as one goes", .func = readinessExclusive },
         .{ .name = "the network stack starts with no address: loopback only; one set by hand and cleared", .func = networkNoAddress },
@@ -3607,14 +3735,19 @@ fn runCases() noreturn {
         .{ .name = "DHCP: the lease renewed at T1, from anyone at T2, given up when it runs out, given back (short times)", .func = networkDhcpLease },
         .{ .name = "TCP with the host: 300 KiB out and back, a refusal, a connection from the host answered", .func = networkTcp },
         .{ .name = "TCP SYN cookies: a flood past the half-open limit keeps nothing; a connection opens through a cookie", .func = tcpSynCookies },
+        .{ .name = "TCP TIME-WAIT: ended by a new SYN of the same two ends, not an old one; a full table gives up the oldest", .func = tcpTimeWait },
+        .{ .name = "TCP connections found by a hash of their ends: five in one bucket each get their own, also with one gone from the middle", .func = tcpHashChains },
+        .{ .name = "TCP and UDP from every CPU at once: connections made, used, reset and closed while others carry data; cookies, a timeout, a listener closed with a queue, keepalive, TIME-WAIT; datagrams to sockets coming and going", .func = tcpConcurrency },
         .{ .name = "TCP follows its next hop: a gratuitous ARP, an entry pushed out of the cache, a new gateway; ARP asked again when nothing gets through", .func = tcpNextHop },
         .{ .name = "UDP to a closed port: ICMP port unreachable (never to a broadcast, limited in rate), ECONNREFUSED on a connected socket", .func = networkUdpRefused },
         .{ .name = "sockets: listen, accept, connect, data, poll and epoll, refusals, over loopback and to the host (ring 3)", .func = socketsProgram },
+        .{ .name = "SO_REUSEPORT: listeners sharing a port, connections spread over them, none lost when one closes; a connection shared by three processes (ring 3)", .func = reusePortProgram },
         .{ .name = "UDP longer than a frame: whole over loopback, in fragments to the host and back, put together in any order, dropped on overlap", .func = networkUdpLarge },
         .{ .name = "the network as a grant: only what was allowed, for a process and its children; never widened (ring 3)", .func = networkGrant },
         .{ .name = "Unix-domain sockets: pairs, paths and abstract names, datagrams, credentials, epoll (ring 3)", .func = unixSockets },
-        .{ .name = "messages in pieces and several at once: sendmsg, recvmsg, sendmmsg, recvmmsg, FIONREAD (ring 3)", .func = socketMessages },
-        .{ .name = "socket timeouts: receives, accept and sends give up after SO_RCVTIMEO and SO_SNDTIMEO (ring 3)", .func = socketTimeouts },
+        .{ .name = "messages in pieces and several at once: sendmsg, recvmsg, sendmmsg, recvmmsg, FIONREAD, recvmmsg's timeout, MSG_TRUNC, IP_PKTINFO (ring 3)", .func = socketMessages },
+        .{ .name = "socket timeouts: receives, accept, sends and connect give up after SO_RCVTIMEO and SO_SNDTIMEO (ring 3)", .func = socketTimeouts },
+        .{ .name = "SO_LINGER: a reset, a close that waits, one whose time runs out, an end that does not wait (ring 3)", .func = socketLinger },
         .{ .name = "socket options: the keepalive times, a silent peer given up, listen's backlog (ring 3 and the host)", .func = socketOptions },
         .{ .name = "names looked up by musl's and glibc's getaddrinfo, through /etc/resolv.conf and a name server on the loopback address", .func = nameLookup },
         .{ .name = "a web server in Go (net/http) answers the host through a forwarded port", .func = goHttpServer },

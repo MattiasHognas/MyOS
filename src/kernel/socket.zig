@@ -21,10 +21,11 @@
 //! about the connection or the listener may have changed.
 //!
 //! Several threads may use one socket. What it is (its state, its
-//! connection) changes only forward and is set before the state says so;
-//! two threads that connect or listen on the same fresh socket at the
-//! same moment are not kept apart yet (the second may find it changed
-//! under it and fail).
+//! connection) changes only forward and is set before the state says so.
+//! A thread that makes a fresh socket connect or listen claims it first
+//! (`claimed`, by an atomic exchange): another one that tries the same at
+//! that moment is told `EALREADY` (`connect`) or `EINVAL` (`listen`), and
+//! never makes a second connection or listener for it.
 
 const std = @import("std");
 const abi = @import("abi");
@@ -40,6 +41,10 @@ const Ip = packet.Ip;
 pub const State = enum(u8) {
     /// Made, perhaps bound; neither listening nor connected.
     fresh,
+    /// A thread is making it connect or listen, and nobody else may: for
+    /// the moment it takes, then `connecting` or `listening`, or `fresh`
+    /// again if that failed.
+    claimed,
     listening,
     /// A connection is being made (`connect` without waiting, or one a
     /// signal interrupted).
@@ -56,7 +61,7 @@ pub const Socket = struct {
     /// the end, an error); counted from what the stack says (`edges`).
     in_version: std.atomic.Value(u64) = .init(0),
     out_version: std.atomic.Value(u64) = .init(0),
-    /// What the stack said last, under its lock (`tcpChanged`).
+    /// What the stack said last, under the connection's lock (`tcpChanged`).
     edges: stack.TcpEdges = .{},
     /// For a listener: `stack.Listener.arrived` when it was told last.
     accepts: u64 = 0,
@@ -101,6 +106,20 @@ pub const Socket = struct {
     send_timeout_ms: u32 = 0,
     reuse_addr: bool = false,
     reuse_port: bool = false,
+    /// `SO_LINGER`: on, and the time in seconds as it was set (read back
+    /// as it was; a negative one is taken as Linux takes it, unsigned:
+    /// as good as for ever). For every kind of socket; it does something
+    /// for TCP only: with no time, the last close resets the connection;
+    /// with a time, it waits for what was sent to be acknowledged
+    /// (`lingerBeforeClose`).
+    linger_on: bool = false,
+    linger_s: i32 = 0,
+    /// `IP_PKTINFO`: each datagram received says where it came to (a
+    /// control message of `recvmsg`).
+    pktinfo: bool = false,
+    /// The last close waited (`lingerBeforeClose`): the connection is let
+    /// go of as one already closed.
+    lingered: bool = false,
 };
 
 /// A stream socket (TCP).
@@ -187,13 +206,15 @@ fn udpErrno(e: stack.UdpError) E {
         error.NoDevice, error.NoRoute => .NETUNREACH,
         error.TooLong => .MSGSIZE,
         error.Refused => .CONNREFUSED,
+        error.BadSource => .INVAL,
     };
 }
 
 /// The last descriptor on it is closed: its connection is closed in
 /// order (the stack sees it through), its listener ends.
 pub fn destroy(s: *Socket) void {
-    if (s.conn) |cn| stack.tcpClose(cn); // also: no more calls to `changed`
+    // (Also: no more calls to `changed`.)
+    if (s.conn) |cn| stack.tcpRelease(cn, if (s.lingered) .lingered else if (s.linger_on and s.linger_s == 0) .reset else .orderly);
     if (s.listener) |l| stack.tcpUnlisten(l);
     if (s.udp) |u| stack.udpClose(u);
     s.udp = null;
@@ -202,6 +223,22 @@ pub fn destroy(s: *Socket) void {
     s.conn = null;
     s.listener = null;
     s.source.retire(free);
+}
+
+/// `close` of the last descriptor of `s`, from the program (not its end:
+/// as on Linux, a process that ends never lingers), before it is let go
+/// of: with `SO_LINGER` on and a time, a TCP connection's side is closed
+/// now and the call waits for the peer to acknowledge it, for that time
+/// at the most (`stack.tcpLinger`). Also on a descriptor that does not
+/// wait: Linux's `inet_release` does not look at `O_NONBLOCK`.
+pub fn lingerBeforeClose(s: *Socket) void {
+    if (!s.linger_on or s.linger_s == 0) return;
+    if (s.unix != null or s.udp != null) return;
+    settle(s);
+    if (s.state.load(.acquire) != .connected) return;
+    const cn = s.conn orelse return;
+    const seconds: u64 = @as(u32, @bitCast(s.linger_s));
+    s.lingered = stack.tcpLinger(cn, seconds * 1000);
 }
 
 fn free(source: *readiness.Source) void {
@@ -218,13 +255,13 @@ fn changed(s: *Socket) void {
 }
 
 /// The stack says something about the socket's connection may have
-/// changed (with its lock held; it says so for every segment and every
-/// call). Who polls it is told; which edges it was, if any, is found
-/// from what the stack says now against what it said last (Linux wakes
-/// for data that came, for room after a send ran out of it, and for the
-/// connection's state): new data or the state for reading, more room or
-/// the state for writing. An acknowledgment that changes nothing is no
-/// edge, nor is our own read.
+/// changed (with the connection's lock held; it says so for every
+/// segment and every call). Who polls it is told; which edges it was,
+/// if any, is found from what the stack says now against what it said
+/// last (Linux wakes for data that came, for room after a send ran out
+/// of it, and for the connection's state): new data or the state for
+/// reading, more room or the state for writing. An acknowledgment that
+/// changes nothing is no edge, nor is our own read.
 fn tcpChanged(ctx: usize) void {
     const s: *Socket = @ptrFromInt(ctx);
     if (@atomicLoad(?*stack.Conn, &s.conn, .acquire)) |cn| {
@@ -232,9 +269,17 @@ fn tcpChanged(ctx: usize) void {
         const was = s.edges;
         s.edges = now;
         const state = now.state != was.state;
-        if (state or now.received != was.received) _ = s.in_version.fetchAdd(1, .monotonic);
-        if (state or (now.writable and (!was.writable or now.room > was.room))) _ = s.out_version.fetchAdd(1, .monotonic);
-        s.source.changed();
+        const in = state or now.received != was.received;
+        const out = state or (now.writable and (!was.writable or now.room > was.room));
+        if (in) _ = s.in_version.fetchAdd(1, .monotonic);
+        if (out) _ = s.out_version.fetchAdd(1, .monotonic);
+        // Nothing has come to be ready that was not (what is ready comes
+        // with an edge; what stops being ready needs nobody woken): who
+        // polls it is not told. (Each read and write tells this callback;
+        // waking the pollers each time woke the ASP.NET Core server's
+        // epoll thread for nothing several times a request: about 1 us a
+        // request with one connection.)
+        if (in or out) s.source.changed();
     } else changed(s); // (being taken apart: both, to be safe)
 }
 
@@ -290,7 +335,8 @@ pub fn bind(s: *Socket, addr: Ip, port: u16) ?E {
         s.bound = true;
         return null;
     }
-    if (port != 0 and stack.tcpListening(port)) return .ADDRINUSE;
+    // (With `SO_REUSEPORT`, a port others listen on with it too.)
+    if (port != 0 and !stack.tcpMayListen(port, addr, s.reuse_port)) return .ADDRINUSE;
     s.addr = addr;
     s.port = port;
     s.bound = true;
@@ -312,18 +358,19 @@ pub fn listen(s: *Socket, backlog: u64) ?E {
             stack.tcpBacklog(s.listener.?, wanted);
             return null;
         },
-        .fresh => {},
+        .fresh => if (s.state.cmpxchgStrong(.fresh, .claimed, .acq_rel, .acquire) != null) return .INVAL,
         else => return .INVAL,
     }
     // Not bound, or to port 0: a port is chosen, as Linux does.
     var tries: usize = 0;
     const l = while (true) : (tries += 1) {
         const port = if (s.port != 0) s.port else stack.tcpFreePort();
-        if (stack.tcpListen(port, s.addr)) |l| {
+        if (stack.tcpListenShared(port, s.addr, s.reuse_port)) |l| {
             s.port = port;
             break l;
         } else |e| {
             if (e == error.PortTaken and s.port == 0 and tries < 8) continue;
+            s.state.store(.fresh, .release);
             return errno(e);
         }
     };
@@ -361,6 +408,8 @@ pub fn accept(s: *Socket, nonblock: bool) Accepted {
     giveKeepalive(new, cn);
     new.recv_timeout_ms = s.recv_timeout_ms; // as Linux: a connection has its listener's
     new.send_timeout_ms = s.send_timeout_ms;
+    new.linger_on = s.linger_on; // (Linux's clone of the listener has it too)
+    new.linger_s = s.linger_s;
     if (new.nodelay) stack.tcpNodelay(cn, true);
     const ends = stack.tcpEnds(cn);
     new.addr = ends.local.addr;
@@ -393,8 +442,10 @@ fn settle(s: *Socket) void {
 
 /// `connect`: open a connection to `addr`:`port`. On a descriptor that
 /// does not wait it is started (`EINPROGRESS`), and `poll` says when it
-/// is done.
-pub fn connect(s: *Socket, addr: Ip, port: u16, nonblock: bool) ?E {
+/// is done. One that waits waits `timeout_ms` at the most (0: for ever;
+/// `SO_SNDTIMEO`); then, as on Linux, the connection goes on being made
+/// and the answer is `EINPROGRESS`, as if it had not waited.
+pub fn connect(s: *Socket, addr: Ip, port: u16, nonblock: bool, timeout_ms: u32) ?E {
     // A datagram socket: nothing is sent; it has a peer from now on.
     if (s.udp) |u| {
         stack.udpConnect(u, if (addr == 0 and port != 0) packet.ip(127, 0, 0, 1) else addr, port) catch |e| return udpErrno(e);
@@ -404,13 +455,20 @@ pub fn connect(s: *Socket, addr: Ip, port: u16, nonblock: bool) ?E {
     switch (s.state.load(.acquire)) {
         .fresh => {},
         .listening => return .INVAL,
-        .connecting => return .ALREADY,
+        .claimed, .connecting => return .ALREADY,
         .connected => return .ISCONN,
     }
     if (port == 0) return .ADDRNOTAVAIL;
+    // Ours to make connect, or another thread's that is doing it now.
+    if (s.state.cmpxchgStrong(.fresh, .claimed, .acq_rel, .acquire)) |now| {
+        return if (now == .listening) .INVAL else if (now == .connected) .ISCONN else .ALREADY;
+    }
     // "Any address" as a destination is this machine, as on Linux.
     const dst = if (addr == 0) packet.ip(127, 0, 0, 1) else addr;
-    const cn = stack.tcpOpen(dst, port, s.port) catch |e| return errno(e);
+    const cn = stack.tcpOpen(dst, port, s.port) catch |e| {
+        s.state.store(.fresh, .release);
+        return errno(e);
+    };
     s.conn = cn;
     if (s.nodelay) stack.tcpNodelay(cn, true);
     giveKeepalive(s, cn);
@@ -422,10 +480,13 @@ pub fn connect(s: *Socket, addr: Ip, port: u16, nonblock: bool) ?E {
         settle(s); // to ourselves it may be done already
         return if (s.state.load(.acquire) == .connected) null else .INPROGRESS;
     }
-    stack.tcpAwaitOpen(cn, stack.FOREVER) catch |e| {
+    stack.tcpAwaitOpen(cn, if (timeout_ms == 0) stack.FOREVER else timeout_ms) catch |e| {
         // A signal: the connection goes on being made (`EINTR`, then
-        // `EALREADY`, as on Linux). Anything else: it is not to be.
+        // `EALREADY`, as on Linux); so does one whose time is up (not
+        // the connection's own timeout: it is still opening). Anything
+        // else: it is not to be.
         if (e == error.Interrupted) return .INTR;
+        if (e == error.TimedOut and timeout_ms != 0 and stack.tcpStatus(cn).opening) return .INPROGRESS;
         settle(s);
         _ = s.pending_error.swap(0, .acq_rel); // told here, not by `SO_ERROR` too
         return errno(e);
@@ -444,7 +505,7 @@ pub fn send(s: *Socket, data: []const u8, nonblock: bool) Bytes {
         const n = (if (u.kind == .stream) kunix.send(u, data, nonblock) else kunix.sendTo(u, null, data, nonblock)) catch |e| return .{ .err = unixErrno(e) };
         return .{ .n = n };
     }
-    if (s.udp != null) return sendTo(s, data, null);
+    if (s.udp != null) return sendTo(s, data, null, 0);
     settle(s);
     if (s.state.load(.acquire) != .connected) return .{ .err = if (s.state.load(.acquire) == .connecting) .AGAIN else .NOTCONN };
     const cn = s.conn.?;
@@ -473,10 +534,10 @@ pub fn send(s: *Socket, data: []const u8, nonblock: bool) Bytes {
 /// `nonblock`. With `peek` it is left there for the next read. 0: the peer has closed and everything was read.
 pub fn recv(s: *Socket, buf: []u8, nonblock: bool, peek: bool) Bytes {
     if (s.unix) |u| {
-        const n = (if (u.kind == .stream) kunix.recv(u, buf, nonblock, peek) else kunix.recvFrom(u, buf, null, nonblock, peek)) catch |e| return .{ .err = unixErrno(e) };
+        const n = (if (u.kind == .stream) kunix.recv(u, buf, nonblock, peek) else kunix.recvFrom(u, buf, null, nonblock, peek, null)) catch |e| return .{ .err = unixErrno(e) };
         return .{ .n = n };
     }
-    if (s.udp != null) return recvFrom(s, buf, nonblock, peek, null);
+    if (s.udp != null) return recvFrom(s, buf, nonblock, peek, null, null);
     settle(s);
     switch (s.state.load(.acquire)) {
         .connected => {},
@@ -510,8 +571,10 @@ fn tellFailure(s: *Socket, e: stack.TcpError) ?E {
 }
 
 /// `sendto` on a datagram socket: `data` as one datagram to `to`, or to
-/// the socket's peer. Never waits: there is nothing to wait for.
-pub fn sendTo(s: *Socket, data: []const u8, to: ?Name) Bytes {
+/// the socket's peer, from the address `src` (0: the one the route gives;
+/// else one of ours, `IP_PKTINFO`). Never waits: there is nothing to wait
+/// for.
+pub fn sendTo(s: *Socket, data: []const u8, to: ?Name, src: Ip) Bytes {
     const u = s.udp orelse return .{ .err = .OPNOTSUPP };
     if (s.shut_write) return .{ .err = .PIPE }; // as on Linux
     const names = stack.udpNames(u);
@@ -527,17 +590,23 @@ pub fn sendTo(s: *Socket, data: []const u8, to: ?Name) Bytes {
     }
     const dst: Name = to orelse if (names.peer_port != 0) Name{ .addr = names.peer_addr, .port = names.peer_port } else return .{ .err = .DESTADDRREQ };
     if (dst.port == 0) return .{ .err = .INVAL };
-    stack.udpSendFrom(u, if (dst.addr == 0) packet.ip(127, 0, 0, 1) else dst.addr, dst.port, data) catch |e| return .{ .err = udpErrno(e) };
+    stack.udpSendVia(u, src, if (dst.addr == 0) packet.ip(127, 0, 0, 1) else dst.addr, dst.port, data) catch |e| return .{ .err = udpErrno(e) };
     return .{ .n = data.len };
 }
 
+/// What else a datagram taken says (`recvFrom`): how long it was
+/// (`MSG_TRUNC`), and the address it was sent to (`IP_PKTINFO`).
+pub const Arrival = struct { full_len: usize = 0, dst: Ip = 0 };
+
 /// `recvfrom` on a datagram socket: the next datagram, as much of it as
-/// `buf` holds, and who sent it (`from`, if asked for).
-pub fn recvFrom(s: *Socket, buf: []u8, nonblock: bool, peek: bool, from: ?*Name) Bytes {
+/// `buf` holds, who sent it (`from`) and the rest of what is known of it
+/// (`arrival`), if asked for.
+pub fn recvFrom(s: *Socket, buf: []u8, nonblock: bool, peek: bool, from: ?*Name, arrival: ?*Arrival) Bytes {
     const u = s.udp orelse return .{ .err = .OPNOTSUPP };
     while (true) {
         if (stack.udpRecv(u, buf, peek) catch |e| return .{ .err = udpErrno(e) }) |d| {
             if (from) |f| f.* = .{ .addr = d.addr, .port = d.port };
+            if (arrival) |a| a.* = .{ .full_len = d.full_len, .dst = d.dst };
             return .{ .n = d.len };
         }
         if (s.shut_read) return .{ .n = 0 };
@@ -721,7 +790,7 @@ pub fn ready(s: *Socket) Ready {
             const failed = s.connect_failed.load(.acquire);
             return .{ .in = failed, .out = true, .rdhup = failed, .hup = true, .err = s.pending_error.load(.acquire) != 0 };
         },
-        .connecting => return .{},
+        .claimed, .connecting => return .{},
         .connected => {
             const st = stack.tcpStatus(s.conn.?);
             const ended = st.closed or st.failed != null;

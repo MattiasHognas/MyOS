@@ -1,5 +1,6 @@
-//! FAT32 volumes mounted in the VFS, read-only: the reader of `fat32.zig`
-//! on a block device of the registry, behind a `vfs.Fs`.
+//! FAT32 volumes mounted in the VFS, read-write or read-only: the volume
+//! code of `fat32.zig` on a block device of the registry, behind a
+//! `vfs.Fs`.
 //!
 //! `mount` opens the volume on a registered device (`nvme0n1p2`) and puts
 //! it at a directory; `unmount` takes it away again when no file of it is
@@ -8,18 +9,49 @@
 //! that are held (which is what makes it busy), are `blockfs.zig`'s,
 //! shared with the other filesystems on block devices.
 //!
-//! Each volume has a mutex around its reader: the reader's buffers are the
-//! volume's, and reading the disk sleeps, so it is a mutex, not a
-//! spinlock. A file looked up is a small block of the heap (`File`) that
-//! the node points at, counted: every descriptor and `dup` of it holds it.
-//! The inode number of a file is where its directory entry is on the
-//! volume, so it is the same each time the file is looked up.
+//! **Through the page cache.** The volume is read and written through the
+//! cache's pages of its partition (`blockfs.Cached`), and `fat32.zig`'s
+//! barrier (`Disk.flush`) is the cache's `sync` of them: everything
+//! written before it back on the medium and the device flushed. The write
+//! order that keeps a crash to the file being changed is `fat32.zig`'s
+//! (the rules at its top); it holds whatever write-back does between two
+//! barriers, since the order only ever asks that something be on the
+//! medium before something else is written at all. Blocks the cache does
+//! not have, and the syncs, are done by `blockfs`'s reader thread: they
+//! wait for the disk below a path walk, deeper than a kernel stack holds.
 //!
-//! What a volume cannot do, it says: every change is `EROFS` (the `Fs`
-//! has no functions that change it), and a file of it cannot be mapped
-//! (`ENODEV`: a page fault cannot read a disk). Files are `rwxr-xr-x`, as
-//! Linux shows a FAT volume by default, without the write bits when they
-//! have the read-only attribute; directories `rwxr-xr-x`.
+//! **Files.** A file looked up or made is a small block of the heap
+//! (`File`) with what its entry says (`fat32.File`), one per file however
+//! many nodes hold it, listed in its volume: its size and first cluster
+//! change in memory as it is written and reach its entry when it is
+//! committed (rule 4), so every node of it must see the same. A file
+//! written and let go stays listed until it is committed. A file whose
+//! name goes while it is held (`unlink`, a `rename` over it) keeps its
+//! clusters until it is let go; a crash meanwhile leaves them lost
+//! (`fsck.fat` frees them), as FAT has no list of such files.
+//!
+//! **When it is on the medium.** `fsync` and `fdatasync` of a file write
+//! its entry and sync the volume; `sync`, `syncfs`, `fsync` of a directory
+//! and unmounting commit every file and sync; and the committer thread
+//! (`committer`) does the same 5 seconds after the first change since it
+//! last did. Unmounting also marks the volume cleanly unmounted again.
+//! A write or flush that fails makes the volume refuse every change and
+//! every sync after it (`EIO`) until it is mounted again.
+//!
+//! **What FAT cannot do, it says.** No owners, no permission bits but the
+//! read-only attribute, no links, no FIFOs or sockets: `EPERM`, as Linux's
+//! `vfat` says. Files are `rwxr-xr-x`, as Linux shows a FAT volume by
+//! default, without the write bits when they have the read-only
+//! attribute, which `chmod` sets and clears (a mode with other bits
+//! changed is `EPERM`); directories `rwxr-xr-x`. Times are FAT's: the
+//! last change to two seconds, the last access to the day, the creation
+//! time as `ctime`. Names are found without regard to the case of ASCII
+//! letters. A `rename` is not atomic (`fat32.zig`, rule 5). A private
+//! `mmap` reads the pages it maps when it is made (`vfs.Ops.on_disk`).
+//!
+//! **Locking.** One mutex per volume (`blockfs.Mounted.lock`) around every
+//! call into `fat32.zig`. The committer takes `list_lock`, then each
+//! volume's.
 
 const std = @import("std");
 const fat32 = @import("fat32.zig");
@@ -27,87 +59,357 @@ const vfs = @import("../vfs.zig");
 const blk = @import("../block/device.zig");
 const blockfs = @import("blockfs.zig");
 const heap = @import("../heap.zig");
+const pagecache = @import("../pagecache.zig");
+const clock = @import("../clock.zig");
+const thread = @import("../thread.zig");
+const timer = @import("../timer.zig");
+const Mutex = @import("../sync/mutex.zig").Mutex;
+const SpinLock = @import("../sync/spinlock.zig").SpinLock;
+const WaitQueue = @import("../sync/wait_queue.zig").WaitQueue;
 
 const log = std.log.scoped(.fat);
+
+/// `statfs`'s `f_type` for a FAT volume (Linux's `MSDOS_SUPER_MAGIC`).
+pub const MAGIC: i64 = 0x4d44;
 
 /// A volume, mounted.
 const Volume = struct {
     common: blockfs.Mounted,
+    cached: blockfs.Cached,
+    /// What `fat32.zig` reads and writes: `cached`'s device.
+    dev: blk.Device,
+    read_only: bool,
+    /// The files nodes hold, or held and not yet committed.
+    files: ?*File = null,
+    /// Its first failure has been told (the volume refuses changes since).
+    told: bool = false,
+    /// The committer knows of a change since it last committed.
+    noted: bool = false,
+    /// In the committer's list.
+    next: ?*Volume = null,
     vol: fat32.Volume,
 };
 
-/// A file of a volume, as a node holds it.
+/// A file of a volume: one for every file nodes hold.
 const File = struct {
-    mounted: *blockfs.Mounted,
+    vol: *Volume,
+    /// Nodes holding it. 0 while it is kept only to be committed.
     refs: std.atomic.Value(u32),
-    first_cluster: u32,
-    size: u32,
-    attributes: u8,
-    mtime: i64,
-    ctime: i64,
-    atime: i64,
+    f: fat32.File,
+    prev: ?*File = null,
+    next: ?*File = null,
 };
-
-const Files = blockfs.Files(File);
 
 pub const MountError = blockfs.MountError;
 pub const UnmountError = blockfs.UnmountError;
 
 /// Mount the FAT32 volume on the block device `device` at `path` (an
-/// absolute, normalized path of a directory: the caller has checked).
-/// `error.Unrecognized` for a device without one (the log says why).
-pub fn mount(device: []const u8, path: []const u8) MountError!void {
-    return blockfs.mount(device, path, true, open, fsOf);
+/// absolute, normalized path of a directory: the caller has checked),
+/// read-only if `read_only`. `error.Unrecognized` for a device without
+/// one (the log says why).
+pub fn mount(device: []const u8, path: []const u8, read_only: bool) MountError!void {
+    return blockfs.mount(device, path, read_only, open, fsOf);
+}
+
+/// `mount` of a device that need not be in the registry (a test's), which
+/// stays where it is while it is mounted.
+pub fn mountDevice(dev: *const blk.Device, path: []const u8, read_only: bool) MountError!void {
+    return blockfs.mountDevice(dev, dev.name, path, read_only, open, fsOf);
 }
 
 /// Unmount what `mount` (of any filesystem on a block device) put at
-/// `path`.
+/// `path`; a FAT volume is committed and marked clean first.
 pub const unmount = blockfs.unmount;
 
 /// How many volumes are mounted, of any filesystem on a block device: for
 /// tests.
 pub const mountedCount = blockfs.mountedCount;
 
-fn open(dev: *const blk.Device, name: []const u8, _: bool) MountError!*blockfs.Mounted {
+/// Make an empty FAT32 volume on all of `dev` (`fat32.format`), straight
+/// on the device: for tests.
+pub fn makeVolume(dev: *const blk.Device, zeroed: bool) error{ Io, OutOfMemory, Unrecognized }!void {
+    if (pagecache.openDevice(dev)) |o| pagecache.closeDevice(o);
+    const scratch = try heap.allocator.create([fat32.MAX_SECTOR]u8);
+    defer heap.allocator.destroy(scratch);
+    const disk: fat32.Disk = .{ .ctx = dev, .block_size = dev.block_size, .blocks = dev.blocks, .read = blockfs.diskRead, .write = blockfs.diskWrite, .flush = blockfs.diskFlush };
+    fat32.format(disk, .{ .volume_id = @truncate(@as(u64, @bitCast(clock.wallNanos()))), .zeroed = zeroed }, scratch) catch |e| return if (e == error.Io) error.Io else error.Unrecognized;
+}
+
+// ---------------------------------------------------------------------
+// Mounting
+
+fn open(dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*blockfs.Mounted {
+    if (!read_only and dev.ops.write == null) return error.ReadOnly;
+    blockfs.startReader();
+    if (!read_only) startCommitter();
+    const obj = pagecache.openDevice(dev) orelse {
+        say(name, "its blocks cannot be cached");
+        return error.Unrecognized;
+    };
+    errdefer pagecache.closeDevice(obj);
     const v = try heap.allocator.create(Volume);
     errdefer heap.allocator.destroy(v);
+    // Field by field: the volume is larger than a frame may be.
     v.common = .{ .dev = dev, .destroy = destroy };
-    v.vol.open(.{ .ctx = dev, .block_size = dev.block_size, .blocks = dev.blocks, .read = blockfs.diskRead }) catch |e| {
-        log.warn("{s}: not mounted: {s}", .{ name, @errorName(e) });
+    v.cached = .{ .inner = dev, .obj = obj, .sync_elsewhere = true };
+    v.dev = v.cached.device(read_only);
+    v.read_only = read_only;
+    v.files = null;
+    v.told = false;
+    v.noted = false;
+    v.next = null;
+    v.vol.open(.{ .ctx = &v.dev, .block_size = dev.block_size, .blocks = dev.blocks, .read = blockfs.diskRead, .write = if (read_only) null else blockfs.diskWrite, .flush = blockfs.diskFlush }) catch |e| {
+        say(name, @errorName(e));
         return if (e == error.Io) error.Io else error.Unrecognized;
     };
-    const fv = &v.vol;
-    log.info("{s}: FAT32, {d} clusters of {d} bytes{s}{s}", .{
-        name,                                                                       fv.cluster_count,                                          fv.cluster_bytes,
-        if (fv.backup_matches == false) ", the backup boot sector differs" else "", if (fv.dirty) ", not cleanly unmounted last time" else "",
-    });
+    if (!read_only) {
+        setNow(v);
+        v.vol.startWriting() catch {
+            say(name, "the first write failed");
+            return error.Io;
+        };
+    }
+    opened(v, name);
     return &v.common;
 }
 
+/// Why `name` was not mounted. Not inlined, as `opened`: a log line's
+/// arguments would be in `open`'s frame, under which the volume is read.
+noinline fn say(name: []const u8, why: []const u8) void {
+    log.warn("{s}: not mounted: {s}", .{ name, why });
+}
+
+noinline fn opened(v: *Volume, name: []const u8) void {
+    const fv = &v.vol;
+    log.info("{s}: FAT32, {d} clusters of {d} bytes{s}{s}", .{
+        name,                                                                       fv.cluster_count,                                                                    fv.cluster_bytes,
+        if (fv.backup_matches == false) ", the backup boot sector differs" else "", if (fv.dirty) ", not cleanly unmounted last time (fsck.fat can check it)" else "",
+    });
+    if (v.read_only) return;
+    list_lock.lock();
+    defer list_lock.unlock();
+    v.next = volumes;
+    volumes = v;
+}
+
+/// Unmounting: every file committed, the volume synced and marked clean,
+/// then let go of, with its cached pages.
 fn destroy(m: *blockfs.Mounted) void {
     const v: *Volume = @fieldParentPtr("common", m);
+    if (!v.read_only) {
+        list_lock.lock();
+        defer list_lock.unlock();
+        var at = &volumes;
+        while (at.*) |one| : (at = &one.next) {
+            if (one == v) {
+                at.* = one.next;
+                break;
+            }
+        }
+    }
+    v.common.lock.lock();
+    if (!v.read_only) {
+        setNow(v);
+        commitAllLocked(v) catch {};
+        v.vol.finish() catch log.warn("{s}: the last sync failed: what was written since the last one may be lost", .{v.common.dev.name});
+    }
+    while (v.files) |f| {
+        v.files = f.next;
+        heap.allocator.destroy(f);
+    }
+    v.common.lock.unlock();
+    pagecache.closeDevice(v.cached.obj);
     heap.allocator.destroy(v);
 }
 
 fn fsOf(m: *blockfs.Mounted) vfs.Fs {
-    return .{ .ctx = m, .lookup = lookup, .is_dir = isDir, .next = next, .mode_of = modeOf, .busy = blockfs.busy };
+    const v: *Volume = @fieldParentPtr("common", m);
+    var fs: vfs.Fs = .{
+        .ctx = m,
+        .lookup = lookup,
+        .is_dir = isDir,
+        .next = next,
+        .mode_of = modeOf,
+        .owner_of = ownerOf,
+        .busy = blockfs.busy,
+        .statfs = statfs,
+    };
+    if (!v.read_only) {
+        fs.create = create;
+        fs.mkdir = mkdir;
+        fs.unlink = unlink;
+        fs.rmdir = rmdir;
+        fs.rename = rename;
+        fs.mkfifo = mkfifo;
+        fs.symlink = symlink;
+        fs.link = link;
+        fs.set_mode = setMode;
+        fs.set_owner = setOwner;
+        fs.sync = syncFs;
+    }
+    return fs;
 }
 
 fn volumeOf(ctx: *anyopaque) *Volume {
     return @fieldParentPtr("common", blockfs.mountedOf(ctx));
 }
 
-const ops: vfs.Ops = .{
-    .read = read,
-    .read_checked = readChecked,
-    .meta = meta,
-    .retain = Files.retain,
-    .release = Files.release,
-};
+// ---------------------------------------------------------------------
+// Committing
 
-/// `vfs.Fs.lookup`: a node for the file at `path`, or null if there is
-/// none, it is a directory, or the volume cannot say (a read failed, or
-/// what is on it is damaged: then `ENOENT`).
+var list_lock: Mutex = .{};
+var volumes: ?*Volume = null;
+var committer_started = false;
+var wake_lock: SpinLock = .{};
+var wake: WaitQueue = .{};
+var pending = false;
+
+/// How long after the first change since the committer last committed it
+/// commits: as myfs's (ext4's `commit=5`). Tests set it shorter.
+pub var commit_ticks: u64 = 5 * timer.HZ;
+
+noinline fn startCommitter() void {
+    list_lock.lock();
+    defer list_lock.unlock();
+    if (committer_started) return;
+    committer_started = true;
+    _ = thread.spawn(committer, null) catch log.warn("no committer thread: FAT volumes are committed only by fsync, sync and unmounting", .{});
+}
+
+/// Tell the committer that `v` (locked) has changed.
+fn noteChange(v: *Volume) void {
+    if (v.noted) return;
+    v.noted = true;
+    const held = wake_lock.acquire();
+    defer wake_lock.release(held);
+    if (!pending) {
+        pending = true;
+        _ = wake.wakeAll();
+    }
+}
+
+fn committer() void {
+    while (true) {
+        {
+            const held = wake_lock.acquire();
+            defer wake_lock.release(held);
+            while (!pending) wake.wait(&wake_lock);
+            _ = wake.waitTimeout(&wake_lock, @max(commit_ticks, 1));
+            pending = false;
+        }
+        list_lock.lock();
+        defer list_lock.unlock();
+        var it = volumes;
+        while (it) |v| : (it = v.next) {
+            v.common.lock.lock();
+            defer v.common.lock.unlock();
+            v.noted = false;
+            if (!v.vol.failed) commitAllLocked(v) catch {};
+        }
+    }
+}
+
+/// Every file of `v` (locked) committed, those no node holds let go of,
+/// and the volume synced.
+fn commitAllLocked(v: *Volume) vfs.Error!void {
+    var it = v.files;
+    var first_error: ?vfs.Error = null;
+    while (it) |f| {
+        it = f.next;
+        v.vol.commitFile(&f.f) catch |e| {
+            first_error = toVfs(v, e);
+            continue;
+        };
+        if (f.refs.load(.acquire) == 0 and f.f.location != 0) unlist(v, f);
+    }
+    v.vol.sync() catch |e| return toVfs(v, e);
+    if (first_error) |e| return e;
+}
+
+// ---------------------------------------------------------------------
+// Helpers
+
+fn setNow(v: *Volume) void {
+    v.vol.now = @intCast(clock.wallNanos());
+}
+
+/// The VFS's error for FAT's; a failure of the device is told once.
+fn toVfs(v: *Volume, e: fat32.Error) vfs.Error {
+    return switch (e) {
+        error.Io, error.Damaged => failed(v, e),
+        error.NotFound => error.NotFound,
+        error.NotDirectory => error.NotDirectory,
+        error.NameTooLong => error.NameTooLong,
+        error.Exists => error.Exists,
+        error.NotEmpty => error.NotEmpty,
+        error.IsDirectory => error.IsDirectory,
+        error.NoSpace => error.NoSpace,
+        error.TooLarge => error.TooLarge,
+        error.Invalid => error.Invalid,
+        error.ReadOnly => error.ReadOnly,
+    };
+}
+
+fn failed(v: *Volume, e: fat32.Error) vfs.Error {
+    if (v.vol.failed and !v.told) {
+        v.told = true;
+        log.err("{s}: a write or flush failed: the volume refuses every change now, until it is mounted again", .{v.common.dev.name});
+    } else if (e == error.Damaged) log.warn("{s}: damage found on the volume (fsck.fat can check it)", .{v.common.dev.name});
+    return error.Io;
+}
+
+/// The file listed for the entry at `location`, if any.
+fn listed(v: *Volume, location: u64) ?*File {
+    var it = v.files;
+    while (it) |f| : (it = f.next) if (f.f.location == location) return f;
+    return null;
+}
+
+fn unlist(v: *Volume, f: *File) void {
+    if (f.prev) |p| p.next = f.next else v.files = f.next;
+    if (f.next) |n| n.prev = f.prev;
+    heap.allocator.destroy(f);
+}
+
+/// A node for the file whose entry is `e`, holding it: the file listed
+/// for it, or a new one. `v` locked.
+fn nodeFor(v: *Volume, e: *const fat32.Entry) ?vfs.Node {
+    const f = listed(v, e.location) orelse blk: {
+        const made = heap.allocator.create(File) catch return null;
+        made.* = .{ .vol = v, .refs = .init(0), .f = fat32.File.of(e), .next = v.files };
+        if (v.files) |first| first.prev = made;
+        v.files = made;
+        break :blk made;
+    };
+    if (f.refs.fetchAdd(1, .acq_rel) == 0) _ = v.common.open.fetchAdd(1, .monotonic);
+    return .{ .size = f.f.size, .ctx = @intFromPtr(f), .ops = if (v.read_only) &ro_ops else &ops, .ino = e.location };
+}
+
+fn fileOf(node: *const vfs.Node) *File {
+    return @ptrFromInt(node.ctx);
+}
+
+const MODE = 0o755;
+
+fn modeFor(attributes: u8) u16 {
+    return if (attributes & fat32.ATTR.READ_ONLY != 0 and attributes & fat32.ATTR.DIRECTORY == 0) MODE & ~@as(u16, 0o222) else MODE;
+}
+
+/// The attributes a `chmod` to `mode` gives a file of `attributes`, as
+/// Linux's `vfat` allows it: the read and execute bits as they are shown,
+/// the write bits all there (or, for a file, all gone: read-only);
+/// anything else is `EPERM`.
+fn attributesFor(attributes: u8, mode: u16) vfs.Error!u8 {
+    const perm = mode & 0o777 & ~@as(u16, 0o022);
+    if (perm & 0o555 != 0o555) return error.NotPermitted;
+    if (perm & 0o200 != 0) return attributes & ~@as(u8, fat32.ATTR.READ_ONLY);
+    if (attributes & fat32.ATTR.DIRECTORY != 0) return error.NotPermitted;
+    return attributes | fat32.ATTR.READ_ONLY;
+}
+
+// ---------------------------------------------------------------------
+// The filesystem's functions (`vfs.Fs`): each with the volume locked
+
 fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
     const v = volumeOf(ctx);
     v.common.lock.lock();
@@ -115,14 +417,7 @@ fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
     var e: fat32.Entry = undefined;
     v.vol.lookupInto(path, &e) catch return null;
     if (e.kind != .file) return null;
-    const f = Files.make(&v.common) orelse return null;
-    f.first_cluster = e.first_cluster;
-    f.size = e.size;
-    f.attributes = e.attributes;
-    f.mtime = e.mtime;
-    f.ctime = e.ctime;
-    f.atime = e.atime;
-    return .{ .size = e.size, .ctx = @intFromPtr(f), .ops = &ops, .ino = e.location };
+    return nodeFor(v, &e);
 }
 
 fn isDir(ctx: *anyopaque, path: []const u8) bool {
@@ -134,8 +429,9 @@ fn isDir(ctx: *anyopaque, path: []const u8) bool {
     return e.kind == .directory;
 }
 
-/// `vfs.Fs.next`: the cookie is the reader's (the next directory entry to
-/// look at).
+/// `vfs.Fs.next`: the cookie is the volume's (the next directory entry to
+/// look at: entries do not move, so it stays good while others come and
+/// go).
 fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.DirEntry {
     const v = volumeOf(ctx);
     v.common.lock.lock();
@@ -144,13 +440,7 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
     v.vol.lookupInto(dir, &e) catch return null;
     if (e.kind != .directory) return null;
     if (!(v.vol.nextEntryInto(e.first_cluster, cookie, name_buf, &e) catch return null)) return null;
-    return .{ .name = e.name, .kind = if (e.kind == .directory) .directory else .file };
-}
-
-const MODE = 0o755;
-
-fn modeFor(attributes: u8) u16 {
-    return if (attributes & fat32.ATTR.READ_ONLY != 0 and attributes & fat32.ATTR.DIRECTORY == 0) MODE & ~@as(u16, 0o222) else MODE;
+    return .{ .name = e.name, .kind = if (e.kind == .directory) .directory else .file, .ino = e.location };
 }
 
 fn modeOf(ctx: *anyopaque, path: []const u8) ?u16 {
@@ -159,23 +449,369 @@ fn modeOf(ctx: *anyopaque, path: []const u8) ?u16 {
     defer v.common.lock.unlock();
     var e: fat32.Entry = undefined;
     v.vol.lookupInto(path, &e) catch return null;
+    if (listed(v, e.location)) |f| return modeFor(f.f.attributes);
     return modeFor(e.attributes);
 }
 
-/// `vfs.Ops.read_checked`: a damaged file is an I/O error, as Linux says.
-fn readChecked(node: *const vfs.Node, offset: u64, buf: []u8) vfs.Error!usize {
-    const f = Files.of(node);
-    const v: *Volume = @fieldParentPtr("common", f.mounted);
+/// Everything on a FAT volume is root's, as Linux shows it by default.
+fn ownerOf(ctx: *anyopaque, path: []const u8) ?[2]u32 {
+    const v = volumeOf(ctx);
     v.common.lock.lock();
     defer v.common.lock.unlock();
-    return v.vol.read(f.first_cluster, f.size, offset, buf) catch error.Io;
+    var e: fat32.Entry = undefined;
+    v.vol.lookupInto(path, &e) catch return null;
+    return .{ 0, 0 };
+}
+
+fn make(ctx: *anyopaque, path: []const u8, kind: fat32.Kind, out: *fat32.Entry) vfs.Error!*Volume {
+    const v = volumeOf(ctx);
+    var dir: fat32.Entry = undefined;
+    const name = v.vol.parentOf(path, &dir) catch |e| return toVfs(v, e);
+    setNow(v);
+    v.vol.create(&dir, name, kind, out) catch |e| return toVfs(v, e);
+    noteChange(v);
+    return v;
+}
+
+fn create(ctx: *anyopaque, path: []const u8) vfs.Error!vfs.Node {
+    const m = blockfs.mountedOf(ctx);
+    m.lock.lock();
+    defer m.lock.unlock();
+    var e: fat32.Entry = undefined;
+    const v = try make(ctx, path, .file, &e);
+    return nodeFor(v, &e) orelse error.NoSpace;
+}
+
+fn mkdir(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+    const m = blockfs.mountedOf(ctx);
+    m.lock.lock();
+    defer m.lock.unlock();
+    var e: fat32.Entry = undefined;
+    _ = try make(ctx, path, .directory, &e);
+}
+
+/// The file at `location`, whose name is gone: held, it keeps its
+/// clusters until it is let go; else they are freed now (`v` locked).
+fn nameGone(v: *Volume, location: u64, first_cluster: u32) vfs.Error!void {
+    if (listed(v, location)) |f| {
+        if (f.refs.load(.acquire) != 0) {
+            f.f.location = 0;
+            return;
+        }
+        const first = f.f.first_cluster;
+        unlist(v, f);
+        v.vol.freeChain(first) catch |e| return toVfs(v, e);
+        return;
+    }
+    v.vol.freeChain(first_cluster) catch |e| return toVfs(v, e);
+}
+
+fn unlink(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    var e: fat32.Entry = undefined;
+    v.vol.lookupInto(path, &e) catch |err| return toVfs(v, err);
+    setNow(v);
+    v.vol.removeFile(&e, false) catch |err| return toVfs(v, err);
+    noteChange(v);
+    return nameGone(v, e.location, e.first_cluster);
+}
+
+fn rmdir(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    var e: fat32.Entry = undefined;
+    v.vol.lookupInto(path, &e) catch |err| return toVfs(v, err);
+    setNow(v);
+    v.vol.removeDir(&e) catch |err| return toVfs(v, err);
+    noteChange(v);
+}
+
+/// Not atomic on FAT: the new name is written before the old one goes
+/// (`fat32.zig`, rule 5).
+fn rename(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    setNow(v);
+    var src: fat32.Entry = undefined;
+    v.vol.lookupInto(old, &src) catch |e| return toVfs(v, e);
+    // What is written of a file held reaches its entry first, so that the
+    // entry that names it next says the same.
+    const moving = listed(v, src.location);
+    if (moving) |f| {
+        v.vol.commitFile(&f.f) catch |e| return toVfs(v, e);
+        v.vol.lookupInto(old, &src) catch |e| return toVfs(v, e);
+    }
+    var to: fat32.Entry = undefined;
+    const name = v.vol.parentOf(new, &to) catch |e| return toVfs(v, e);
+    var r: fat32.Volume.Renamed = undefined;
+    v.vol.rename(&src, &to, name, &r) catch |e| return toVfs(v, e);
+    noteChange(v);
+    // A file held and replaced keeps its own size and clusters, not those
+    // its entry has now.
+    if (r.replaced_location != 0) {
+        if (listed(v, r.replaced_location)) |f| if (f != moving) {
+            const first = f.f.first_cluster;
+            f.f.location = 0;
+            if (f.refs.load(.acquire) == 0) {
+                unlist(v, f);
+                v.vol.freeChain(first) catch |e| return toVfs(v, e);
+            }
+            if (moving) |m| m.f.location = r.location;
+            return;
+        };
+        if (moving) |m| m.f.location = r.location;
+        v.vol.freeChain(r.replaced_first) catch |e| return toVfs(v, e);
+        return;
+    }
+    if (moving) |m| m.f.location = r.location;
+}
+
+/// What FAT cannot hold: links, FIFOs and sockets, owners.
+fn mkfifo(_: *anyopaque, _: []const u8, _: u64) vfs.Error!void {
+    return error.NotPermitted;
+}
+
+fn symlink(_: *anyopaque, _: []const u8, _: []const u8) vfs.Error!void {
+    return error.NotPermitted;
+}
+
+fn link(_: *anyopaque, _: []const u8, _: []const u8) vfs.Error!void {
+    return error.NotPermitted;
+}
+
+fn setOwner(_: *anyopaque, _: []const u8, uid: ?u32, gid: ?u32) vfs.Error!void {
+    return if ((uid orelse 0) == 0 and (gid orelse 0) == 0) {} else error.NotPermitted;
+}
+
+fn setMode(ctx: *anyopaque, path: []const u8, mode: u16) vfs.Error!void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    var e: fat32.Entry = undefined;
+    v.vol.lookupInto(path, &e) catch |err| return toVfs(v, err);
+    if (e.kind == .directory) {
+        _ = try attributesFor(e.attributes, mode);
+        return; // a directory's are always rwxr-xr-x
+    }
+    // Through the file listed for it (made for this if there is none), so
+    // that what nodes of it hold stays the same as its entry.
+    const node = nodeFor(v, &e) orelse return error.NoSpace;
+    const f = fileOf(&node);
+    defer releaseLocked(v, f);
+    const attributes = try attributesFor(f.f.attributes, mode);
+    if (attributes == f.f.attributes) return;
+    f.f.attributes = attributes;
+    f.f.stale = true;
+    setNow(v);
+    v.vol.commitFile(&f.f) catch |err| return toVfs(v, err);
+    noteChange(v);
+}
+
+fn syncFs(ctx: *anyopaque) vfs.Error!void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    setNow(v);
+    return commitAllLocked(v);
+}
+
+/// Sizes in clusters; FAT has no inodes to count.
+fn statfs(ctx: *anyopaque, out: *vfs.Space) void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    const free = v.vol.freeClusters() catch 0;
+    out.* = .{
+        .magic = MAGIC,
+        .block_size = v.vol.cluster_bytes,
+        .blocks = v.vol.cluster_count,
+        .free = free,
+        .available = free,
+        .files = 0,
+        .free_files = 0,
+        .read_only = v.read_only,
+    };
+}
+
+// ---------------------------------------------------------------------
+// The nodes' functions (`vfs.Ops`)
+
+const ops: vfs.Ops = .{
+    .read = read,
+    .read_checked = readChecked,
+    .write = write,
+    .truncate = truncate,
+    .size = size,
+    .meta = meta,
+    .set_times = setTimes,
+    .set_mode = setNodeMode,
+    .set_owner = setNodeOwner,
+    .retain = retain,
+    .release = release,
+    .sync = syncNode,
+    .on_disk = true,
+};
+
+/// A read-only volume's: nothing that changes the file, so that it is
+/// not opened for writing (`EROFS`).
+const ro_ops: vfs.Ops = .{
+    .read = read,
+    .read_checked = readChecked,
+    .size = size,
+    .meta = meta,
+    .retain = retain,
+    .release = release,
+    .on_disk = true,
+};
+
+/// `vfs.Ops.read_checked`: a damaged file is an I/O error, as Linux says.
+fn readChecked(node: *const vfs.Node, offset: u64, buf: []u8) vfs.Error!usize {
+    const f = fileOf(node);
+    const v = f.vol;
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    return v.vol.read(f.f.first_cluster, f.f.size, offset, buf) catch error.Io;
 }
 
 fn read(node: *const vfs.Node, offset: u64, buf: []u8) usize {
     return readChecked(node, offset, buf) catch 0;
 }
 
+fn write(node: *const vfs.Node, offset: u64, data: []const u8) vfs.Error!usize {
+    const f = fileOf(node);
+    const v = f.vol;
+    if (v.read_only) return error.ReadOnly;
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    setNow(v);
+    const n = v.vol.writeFile(&f.f, offset, data) catch |e| return toVfs(v, e);
+    noteChange(v);
+    return n;
+}
+
+fn truncate(node: *const vfs.Node, new_size: u64) vfs.Error!void {
+    const f = fileOf(node);
+    const v = f.vol;
+    if (v.read_only) return error.ReadOnly;
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    if (new_size == f.f.size) return;
+    setNow(v);
+    v.vol.truncateFile(&f.f, new_size) catch |e| return toVfs(v, e);
+    noteChange(v);
+}
+
+fn size(node: *const vfs.Node) u64 {
+    const f = fileOf(node);
+    f.vol.common.lock.lock();
+    defer f.vol.common.lock.unlock();
+    return f.f.size;
+}
+
 fn meta(node: *const vfs.Node) vfs.Meta {
-    const f = Files.of(node);
-    return .{ .atime = f.atime, .mtime = f.mtime, .ctime = f.ctime, .nlink = 1, .mode = modeFor(f.attributes) };
+    const f = fileOf(node);
+    f.vol.common.lock.lock();
+    defer f.vol.common.lock.unlock();
+    return .{ .atime = f.f.atime, .mtime = f.f.mtime, .ctime = f.f.ctime, .nlink = if (f.f.location == 0) 0 else 1, .mode = modeFor(f.f.attributes), .ino = node.ino };
+}
+
+/// FAT keeps the last change to two seconds and the last access to the
+/// day: what is set is that, read back.
+fn setTimes(node: *const vfs.Node, atime: ?i64, mtime: ?i64) vfs.Error!void {
+    const f = fileOf(node);
+    const v = f.vol;
+    if (v.read_only) return error.ReadOnly;
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    if (mtime) |t| f.f.mtime = fatRounded(t, false);
+    if (atime) |t| f.f.atime = fatRounded(t, true);
+    f.f.stale = true;
+    noteChange(v);
+}
+
+fn fatRounded(ns: i64, day: bool) i64 {
+    const st = fat32.stamp(ns);
+    return fat32.fatTime(st.date, if (day) 0 else st.time, 0) orelse fat32.FAT_EPOCH;
+}
+
+fn setNodeMode(node: *const vfs.Node, mode: u16) vfs.Error!void {
+    const f = fileOf(node);
+    const v = f.vol;
+    if (v.read_only) return error.ReadOnly;
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    const attributes = try attributesFor(f.f.attributes, mode);
+    if (attributes == f.f.attributes) return;
+    f.f.attributes = attributes;
+    f.f.stale = true;
+    noteChange(v);
+}
+
+fn setNodeOwner(_: *const vfs.Node, uid: ?u32, gid: ?u32) vfs.Error!void {
+    return if ((uid orelse 0) == 0 and (gid orelse 0) == 0) {} else error.NotPermitted;
+}
+
+fn retain(node: *const vfs.Node) void {
+    _ = fileOf(node).refs.fetchAdd(1, .monotonic);
+}
+
+/// The last holder lets go: a file without a name has its clusters freed
+/// (its entry went before: rule 2); one written and not yet committed
+/// stays listed for the committer; any other is let go of.
+fn release(node: *const vfs.Node) void {
+    const f = fileOf(node);
+    // Any hold but the last is let go of without the lock. The last one
+    // goes under it: whoever finds a file with no holders while it has
+    // the volume locked (the committer, a rename over it) frees it, and
+    // a count that reached nothing before the lock was taken would leave
+    // this call with a file that is gone.
+    var have = f.refs.load(.acquire);
+    while (have > 1) {
+        have = f.refs.cmpxchgWeak(have, have - 1, .acq_rel, .acquire) orelse return;
+    }
+    const v = f.vol; // (ours still: the hold is not let go of yet)
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    if (f.refs.fetchSub(1, .acq_rel) != 1) return; // held again meanwhile, by a copy of the node
+    _ = v.common.open.fetchSub(1, .release);
+    forget(v, f);
+}
+
+/// `release` with `v` locked, for a node made inside a call.
+fn releaseLocked(v: *Volume, f: *File) void {
+    if (f.refs.fetchSub(1, .acq_rel) != 1) return;
+    _ = v.common.open.fetchSub(1, .release);
+    forget(v, f);
+}
+
+fn forget(v: *Volume, f: *File) void {
+    if (f.f.location == 0) {
+        const first = f.f.first_cluster;
+        unlist(v, f);
+        if (!v.read_only) {
+            setNow(v);
+            v.vol.freeChain(first) catch |e| {
+                _ = toVfs(v, e) catch {}; // told; nobody to tell it to
+            };
+        }
+        return;
+    }
+    if (!f.f.stale) unlist(v, f);
+}
+
+/// `fsync` and `fdatasync`: the file's entry written, and the volume
+/// synced (FAT has nothing smaller to put on the medium).
+fn syncNode(node: *const vfs.Node, _: bool) vfs.Error!void {
+    const f = fileOf(node);
+    const v = f.vol;
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    if (v.read_only) return;
+    setNow(v);
+    v.vol.commitFile(&f.f) catch |e| return toVfs(v, e);
+    v.vol.sync() catch |e| return toVfs(v, e);
 }
