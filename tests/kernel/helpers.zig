@@ -2526,6 +2526,31 @@ pub fn networkTcpSettled() bool {
         if (stack.tcpCount() == 0) return true;
         timer.sleepTicks(1);
     }
+    // Which ones, and what they wait for: one that stays has been seen
+    // (CI, four CPUs, 2026-11-30) and not explained.
+    var left: [8]stack.ConnReport = undefined;
+    for (left[0..stack.tcpReport(&left)]) |c| {
+        const l = c.local;
+        const r = c.remote;
+        kernel_root.print("  a connection is still there: {t}, {d}.{d}.{d}.{d}:{d} to {d}.{d}.{d}.{d}:{d}{s}{s}, {d} bytes not acknowledged, {d} not read, sent again {d} times\n", .{
+            c.state,
+            @as(u8, @truncate(l.addr >> 24)),
+            @as(u8, @truncate(l.addr >> 16)),
+            @as(u8, @truncate(l.addr >> 8)),
+            @as(u8, @truncate(l.addr)),
+            l.port,
+            @as(u8, @truncate(r.addr >> 24)),
+            @as(u8, @truncate(r.addr >> 16)),
+            @as(u8, @truncate(r.addr >> 8)),
+            @as(u8, @truncate(r.addr)),
+            r.port,
+            if (c.orphan) ", nobody holds it" else "",
+            if (c.queued) ", not accepted" else "",
+            c.unacknowledged,
+            c.unread,
+            c.retries,
+        });
+    }
     return false;
 }
 
