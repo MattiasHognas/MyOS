@@ -170,7 +170,13 @@ pub fn main() noreturn {
     connectMany(port, &clients);
     var taken: [LISTENERS]usize = @splat(0);
     expect(acceptAll(&group, &taken, CONNECTIONS) == CONNECTIONS, 20);
-    for (taken) |n| expect(n != 0 and n != CONNECTIONS, 21);
+    // (How they are spread is not looked at here: which listener a
+    // connection goes to is a keyed hash of its ends, the key and the
+    // clients' ports new in every boot, and "every listener got some of
+    // 24" then fails one run in 250 by chance, as it did in CI. The spread
+    // is tested where the key and the ends can be the same every time:
+    // `tests/host/tcp_test.zig` and the kernel case "listeners that share
+    // a port: which one a connection goes to".)
     closeAll(&clients);
 
     // --- A listener that closes with connections waiting: they go to
@@ -188,7 +194,7 @@ pub fn main() noreturn {
     connectMany(port, &clients);
     taken = @splat(0);
     expect(acceptAll(group[1..], taken[1..], CONNECTIONS) == CONNECTIONS, 25);
-    for (taken[1..]) |n| expect(n != 0, 26);
+    // (Nor here: see above.)
     closeAll(&clients);
     closeAll(group[1..]);
 
