@@ -251,29 +251,50 @@ fn place(t: *const Thread) usize {
 }
 
 /// Put `t` in the queue of the CPU it is to wait on (`place`), and have
-/// that CPU look if it is idle; returns the CPU. Scheduler lock held.
-///
-/// The CPU it tells is taken off the idle list here, so to `wake` and
-/// `start`, which look at its `idle` flag after this, it is a busy CPU,
-/// and they tell a second idle CPU too (`kickIdleCpu`), or ask a busy one
-/// to switch (`preemptForWoken`). That is kept on purpose: the second
-/// CPU, finding nothing, polls (`pollForWork`) and takes the next thread
-/// of a chain of hand-offs (one thread waking the next, as a web server's
-/// do for a request) without the halt and the interrupt that would end
-/// it. Measured 2026-11-30 (`http_aspnet`, ns a request with 1/2/4
-/// connections): telling one CPU only made it 7960/12960/19868,
-/// 7828/11754/14246 and 9207/11889/15459, against 6933/11334/13973 and
-/// 6975/11947/13809 as it is. Not a bug to fix; making the spare polling
-/// CPU deliberate is a task (`docs/todo.md`).
-fn enqueue(t: *Thread) *percpu.PerCpu {
+/// that CPU look if it is idle (it is taken off the idle list here).
+/// Returns the CPU, and whether another idle CPU was told to take the
+/// thread (`told`: the CPU was idle, and is not the running one, which
+/// looks at its queue by itself). Scheduler lock held.
+const Placed = struct { cpu: *percpu.PerCpu, told: bool };
+
+fn enqueue(t: *Thread) Placed {
     const i = place(t);
     pushOn(i, t);
     const c = percpu.get(i);
     if (c.idle and c != percpu.current()) {
         @atomicStore(bool, &c.idle, false, .seq_cst);
         wakeCpu(c);
+        return .{ .cpu = c, .told = true };
     }
-    return c;
+    return .{ .cpu = c, .told = false };
+}
+
+/// After `enqueue` put `t` on `placed.cpu`: who else is to know.
+///
+/// The thread went to an idle CPU, which was told: one more idle CPU is
+/// told too, the spare. Finding nothing, it polls for 50 µs
+/// (`pollForWork`, `POLL_NS`) and halts again; within that time it takes
+/// the next thread of a chain of hand-offs (one thread waking the next,
+/// as a web server's do for a request) without the halt and the interrupt
+/// that would end it. One spare, never more, and for no longer than that:
+/// a CPU that polls is not idle for its host. Measured 2026-11-30
+/// (`http_aspnet`, ns a request with 1/2/4 connections): without the
+/// spare 7960/12960/19868, 7828/11754/14246 and 9207/11889/15459; with it
+/// 6933/11334/13973 and 6975/11947/13809. (It came about by accident,
+/// `wake` reading the CPU's `idle` flag after `enqueue` had cleared it;
+/// it is here on purpose now, and with no idle CPU left for a spare no
+/// busy one is asked to switch for a thread that has a CPU already, which
+/// the accident did.)
+///
+/// The thread went to a busy CPU: an idle one is told to take it over,
+/// or (`preempt`, for a woken thread) a busy one is asked to switch.
+/// The scheduler lock must be held.
+fn tellOthers(t: *const Thread, placed: Placed, preempt: bool) void {
+    if (placed.told) {
+        _ = kickIdleCpu(t); // the spare
+    } else if (!placed.cpu.idle) {
+        if (!kickIdleCpu(t) and preempt) preemptForWoken(t, placed.cpu);
+    }
 }
 
 /// The next thread for CPU `c`: the head of its own queue, or one taken
@@ -804,11 +825,7 @@ pub fn wake(t: *Thread) void {
         if (c != percpu.current()) wakeCpu(c);
     } else {
         t.state = .ready;
-        // A CPU that was idle reads as busy here (`enqueue` took it off
-        // the idle list), so a second idle one is told too: on purpose,
-        // see `enqueue`.
-        const c = enqueue(t);
-        if (!c.idle and !kickIdleCpu(t)) preemptForWoken(t, c);
+        tellOthers(t, enqueue(t), true);
     }
 }
 
@@ -885,9 +902,9 @@ pub fn start(t: *Thread) void {
         t.id = next_id;
         next_id += 1;
     }
-    // As in `wake`: a second idle CPU is told too, on purpose (`enqueue`).
-    const c = enqueue(t);
-    if (!c.idle) _ = kickIdleCpu(t);
+    // As in `wake`, but for the switch asked of a busy CPU: a new thread
+    // waits its turn.
+    tellOthers(t, enqueue(t), false);
 }
 
 /// Make thread `t` notice, soon, that something has changed for it (its
