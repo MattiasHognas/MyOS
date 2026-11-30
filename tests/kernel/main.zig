@@ -1575,6 +1575,26 @@ fn dotnetSelfContained() TestError!void {
     try expectFootprint(memory); // code heaps, mapped assemblies, threads: all gone
 }
 
+/// The .NET runtime's diagnostics port: a real server at the other end of
+/// a Unix-domain socket. `/test/dotnetdiag` starts the self-contained
+/// fixture told to wait for a diagnostics client, finds its socket in
+/// `/tmp`, asks it who it is and tells it to go on, as `dotnet-counters`
+/// would; then the program runs.
+fn dotnetDiagnostics() TestError!void {
+    if (!helpers.haveFixtures(&.{"dotnet-hello-app/hello"})) return;
+    if (!helpers.fileExists("/lib64/ld-linux-x86-64.so.2")) {
+        root.print("  skipped: the image has no C library (scripts/fetch-sysroot.sh)\n", .{});
+        return;
+    }
+    const args = [_][]const u8{ "dotnetdiag", "/fixtures/dotnet-hello-app/hello" };
+    _ = helpers.runProgramArgs("/test/dotnetdiag", &args, &.{}); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const code = helpers.runProgramArgs("/test/dotnetdiag", &args, &.{}) orelse return error.Failed;
+    if (code != 0) report("/test/dotnetdiag failed check", code);
+    try check(code == 0);
+    try expectFootprint(memory); // the socket's name in /tmp and its buffers went with the runtime
+}
+
 /// A .NET app rather than a hello-world (`tests/fixtures/src/dotnet-realapp`):
 /// the generic host with its configuration in `/tmp`, reloaded when the
 /// file changes; a `FileSystemWatcher`; `File.Copy`; a named `Mutex` (a
@@ -3072,6 +3092,7 @@ fn runCases() noreturn {
         .{ .name = "C, Rust and Go built with plain gcc, cargo build, go build run", .func = plainBuilds },
         .{ .name = "a .NET program published ahead of time for linux-x64 (glibc, dynamic) runs", .func = dotnetAot, .fxsave = true },
         .{ .name = "a self-contained .NET program with the JIT runtime runs", .func = dotnetSelfContained, .fxsave = true },
+        .{ .name = "the .NET runtime answers on its diagnostics socket (a Unix-domain socket in /tmp): who it is, and to go on", .func = dotnetDiagnostics },
         .{ .name = "a .NET app: the generic host, configuration reload, FileSystemWatcher, Process.Start, a named Mutex", .func = dotnetRealApp },
         .{ .name = "descriptors: standard streams, dup, pipes that wait, closed ends (ring 3)", .func = descriptorsAndPipes },
         .{ .name = "directories, /proc/self, /dev/null, a growing descriptor table, scheduling calls (ring 3)", .func = filesAndProc },
