@@ -450,6 +450,8 @@ pub const E = enum(u16) {
     SPIPE = 29,
     /// Broken pipe: nobody is left to read what is written.
     PIPE = 32,
+    /// A number out of the range a call takes.
+    DOM = 33,
     /// A value too large for its type (a lock range past the largest offset).
     OVERFLOW = 75,
     /// Operation not supported (`EOPNOTSUPP`).
@@ -1174,6 +1176,13 @@ pub const SO = struct {
     pub const BROADCAST = 6;
     pub const KEEPALIVE = 9;
     pub const LINGER = 13;
+    /// How long a receive, or a send, waits at the most (`struct timeval`;
+    /// zero: for ever). The second pair are the numbers newer C libraries
+    /// use for the same on 64-bit machines.
+    pub const RCVTIMEO = 20;
+    pub const SNDTIMEO = 21;
+    pub const RCVTIMEO_NEW = 66;
+    pub const SNDTIMEO_NEW = 67;
     pub const PASSCRED = 16;
     pub const PEERCRED = 17;
     pub const REUSEPORT = 15;
