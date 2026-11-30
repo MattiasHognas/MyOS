@@ -51,8 +51,15 @@ pub const Socket = struct {
     /// What `poll` and `epoll` wait on; it outlives the socket while
     /// someone still waits (`readiness.Source.retire`).
     source: readiness.Source = .{},
-    /// Counts the changes, for edge-triggered `epoll`.
-    version: std.atomic.Value(u64) = .init(0),
+    /// Its edges, for edge-triggered `epoll`: for reading (data or a
+    /// connection came, the end, an error) and for writing (room came,
+    /// the end, an error); counted from what the stack says (`edges`).
+    in_version: std.atomic.Value(u64) = .init(0),
+    out_version: std.atomic.Value(u64) = .init(0),
+    /// What the stack said last, under its lock (`tcpChanged`).
+    edges: stack.TcpEdges = .{},
+    /// For a listener: `stack.Listener.arrived` when it was told last.
+    accepts: u64 = 0,
     state: std.atomic.Value(State) = .init(.fresh),
     /// The address and port `bind` gave (0: none yet, or any).
     addr: Ip = 0,
@@ -68,8 +75,16 @@ pub const Socket = struct {
     unix: ?*kunix.Unix = null,
     /// Why the last `connect` failed, for `SO_ERROR` to report once.
     pending_error: std.atomic.Value(u16) = .init(0),
-    /// `shutdown(SHUT_RD)`: reads find the end.
+    /// The last `connect` failed: shut down both ways, as Linux leaves it.
+    connect_failed: std.atomic.Value(bool) = .init(false),
+    /// The connection ended by a reset or a timeout, and a call has said
+    /// so (`recv`, `send`, `SO_ERROR`): `POLLERR` no more, reads find the
+    /// end and writes `EPIPE` (Linux clears `sk_err` so).
+    error_told: std.atomic.Value(bool) = .init(false),
+    /// `shutdown(SHUT_RD)`: reads find the end; `SHUT_WR`: nothing more
+    /// to send.
     shut_read: bool = false,
+    shut_write: bool = false,
     /// Options that are kept and told back.
     keepalive: bool = false,
     /// `TCP_KEEPIDLE`, `TCP_KEEPINTVL` (seconds) and `TCP_KEEPCNT`:
@@ -102,7 +117,7 @@ pub fn createDatagram() error{ OutOfMemory, TooMany }!*Socket {
         heap.allocator.destroy(s);
         return if (e == error.OutOfMemory) error.OutOfMemory else error.TooMany;
     };
-    stack.udpNotify(s.udp.?, changed, @intFromPtr(s));
+    stack.udpNotify(s.udp.?, datagramChanged, @intFromPtr(s));
     return s;
 }
 
@@ -118,7 +133,7 @@ pub fn createEcho() error{ OutOfMemory, TooMany }!*Socket {
         return if (e == error.OutOfMemory) error.OutOfMemory else error.TooMany;
     };
     s.echo = true;
-    stack.udpNotify(s.udp.?, changed, @intFromPtr(s));
+    stack.udpNotify(s.udp.?, datagramChanged, @intFromPtr(s));
     return s;
 }
 
@@ -136,13 +151,14 @@ pub fn wrapUnix(u: *kunix.Unix) error{OutOfMemory}!*Socket {
     return s;
 }
 
-/// What `poll` and `epoll` wait on for `s`, and how often it has changed.
+/// What `poll` and `epoll` wait on for `s`, and its edges so far.
 pub fn sourceOf(s: *Socket) *readiness.Source {
     return if (s.unix) |u| &u.source else &s.source;
 }
 
-pub fn versionOf(s: *Socket) u64 {
-    return if (s.unix) |u| u.version.load(.monotonic) else s.version.load(.monotonic);
+pub fn versionOf(s: *Socket) struct { in: u64, out: u64 } {
+    if (s.unix) |u| return .{ .in = u.in_version.load(.monotonic), .out = u.out_version.load(.monotonic) };
+    return .{ .in = s.in_version.load(.monotonic), .out = s.out_version.load(.monotonic) };
 }
 
 fn unixErrno(e: kunix.Error) E {
@@ -155,6 +171,7 @@ fn unixErrno(e: kunix.Error) E {
         error.IsConnected => .ISCONN,
         error.Broken => .PIPE,
         error.TooLong => .MSGSIZE,
+        error.Reset => .CONNRESET,
         error.OutOfMemory => .NOMEM,
     };
 }
@@ -192,12 +209,55 @@ fn free(source: *readiness.Source) void {
     heap.allocator.destroy(s);
 }
 
-/// The stack says something about the socket's connection or listener
-/// may have changed (with its lock held).
-fn changed(ctx: usize) void {
-    const s: *Socket = @ptrFromInt(ctx);
-    _ = s.version.fetchAdd(1, .monotonic);
+/// Something about the socket changed that is an edge both ways (our own
+/// `shutdown`): tell who polls it.
+fn changed(s: *Socket) void {
+    _ = s.in_version.fetchAdd(1, .monotonic);
+    _ = s.out_version.fetchAdd(1, .monotonic);
     s.source.changed();
+}
+
+/// The stack says something about the socket's connection may have
+/// changed (with its lock held; it says so for every segment and every
+/// call). Who polls it is told; which edges it was, if any, is found
+/// from what the stack says now against what it said last (Linux wakes
+/// for data that came, for room after a send ran out of it, and for the
+/// connection's state): new data or the state for reading, more room or
+/// the state for writing. An acknowledgment that changes nothing is no
+/// edge, nor is our own read.
+fn tcpChanged(ctx: usize) void {
+    const s: *Socket = @ptrFromInt(ctx);
+    if (@atomicLoad(?*stack.Conn, &s.conn, .acquire)) |cn| {
+        const now = stack.tcpEdgesLocked(cn);
+        const was = s.edges;
+        s.edges = now;
+        const state = now.state != was.state;
+        if (state or now.received != was.received) _ = s.in_version.fetchAdd(1, .monotonic);
+        if (state or (now.writable and (!was.writable or now.room > was.room))) _ = s.out_version.fetchAdd(1, .monotonic);
+        s.source.changed();
+    } else changed(s); // (being taken apart: both, to be safe)
+}
+
+/// The same for a listener (told for every segment of a connection that
+/// has come to it and was not accepted yet): only a connection that has
+/// come to be there to accept is a change, and it is one edge, as Linux
+/// wakes a listener's waiters once for each. So that of the instances
+/// watching it with `EPOLLEXCLUSIVE` one is woken for each, not one for
+/// each of its segments.
+fn listenerChanged(ctx: usize) void {
+    const s: *Socket = @ptrFromInt(ctx);
+    const l = s.listener orelse return;
+    const n = stack.tcpArrivedLocked(l);
+    if (n == s.accepts) return;
+    s.accepts = n;
+    _ = s.in_version.fetchAdd(1, .monotonic);
+    s.source.changed();
+}
+
+/// The same for a datagram socket: a datagram came, or an error (both
+/// edges: an error is reported whatever is asked for).
+fn datagramChanged(ctx: usize) void {
+    changed(@ptrFromInt(ctx));
 }
 
 fn errno(e: stack.TcpError) E {
@@ -270,7 +330,7 @@ pub fn listen(s: *Socket, backlog: u64) ?E {
     stack.tcpBacklog(l, wanted);
     s.listener = l;
     s.state.store(.listening, .release);
-    stack.tcpListenerNotify(l, changed, @intFromPtr(s));
+    stack.tcpListenerNotify(l, listenerChanged, @intFromPtr(s));
     return null;
 }
 
@@ -307,7 +367,7 @@ pub fn accept(s: *Socket, nonblock: bool) Accepted {
     new.port = ends.local.port;
     new.bound = true;
     new.state.store(.connected, .release);
-    stack.tcpNotify(cn, changed, @intFromPtr(new));
+    stack.tcpNotify(cn, tcpChanged, @intFromPtr(new));
     return .{ .socket = new };
 }
 
@@ -322,6 +382,7 @@ fn settle(s: *Socket) void {
         // Failed: the socket is as it was before `connect`, with the
         // reason kept for `SO_ERROR`.
         if (s.state.cmpxchgStrong(.connecting, .fresh, .acq_rel, .acquire) != null) return;
+        s.connect_failed.store(true, .release);
         s.pending_error.store(@backingInt(errno(why)), .release);
         s.conn = null;
         stack.tcpClose(cn);
@@ -354,8 +415,9 @@ pub fn connect(s: *Socket, addr: Ip, port: u16, nonblock: bool) ?E {
     if (s.nodelay) stack.tcpNodelay(cn, true);
     giveKeepalive(s, cn);
     s.pending_error.store(0, .release);
+    s.connect_failed.store(false, .release);
     s.state.store(.connecting, .release);
-    stack.tcpNotify(cn, changed, @intFromPtr(s));
+    stack.tcpNotify(cn, tcpChanged, @intFromPtr(s));
     if (nonblock) {
         settle(s); // to ourselves it may be done already
         return if (s.state.load(.acquire) == .connected) null else .INPROGRESS;
@@ -390,7 +452,8 @@ pub fn send(s: *Socket, data: []const u8, nonblock: bool) Bytes {
     while (done < data.len) {
         const n = stack.tcpSend(cn, data[done..]) catch |e| {
             if (done != 0) break;
-            return .{ .err = if (e == error.NotConnected) .PIPE else errno(e) };
+            if (e == error.NotConnected) return .{ .err = .PIPE };
+            return .{ .err = tellFailure(s, e) orelse .PIPE };
         };
         done += n;
         if (done == data.len) break;
@@ -424,17 +487,33 @@ pub fn recv(s: *Socket, buf: []u8, nonblock: bool, peek: bool) Bytes {
     while (true) {
         if (s.shut_read) return .{ .n = 0 };
         var closed = false;
-        const n = stack.tcpRecvOrPeek(cn, buf, &closed, peek) catch |e| return .{ .err = errno(e) };
+        const n = stack.tcpRecvOrPeek(cn, buf, &closed, peek) catch |e| {
+            return if (tellFailure(s, e)) |x| .{ .err = x } else .{ .n = 0 };
+        };
         if (n != 0 or closed or buf.len == 0) return .{ .n = n };
         if (nonblock) return .{ .err = .AGAIN };
         stack.tcpAwait(cn, .data) catch |e| return .{ .err = errno(e) };
     }
 }
 
+/// The error `e` of a call on a connected socket: the connection's
+/// failure (a reset, a timeout) is told once, by whichever call comes
+/// first (`error_told`); null after that, where a read finds the end and
+/// a write `EPIPE`, as on Linux. Other errors are told every time.
+fn tellFailure(s: *Socket, e: stack.TcpError) ?E {
+    switch (e) {
+        error.Reset, error.TimedOut, error.Refused => {},
+        else => return errno(e),
+    }
+    if (s.error_told.swap(true, .acq_rel)) return null;
+    return errno(e);
+}
+
 /// `sendto` on a datagram socket: `data` as one datagram to `to`, or to
 /// the socket's peer. Never waits: there is nothing to wait for.
 pub fn sendTo(s: *Socket, data: []const u8, to: ?Name) Bytes {
     const u = s.udp orelse return .{ .err = .OPNOTSUPP };
+    if (s.shut_write) return .{ .err = .PIPE }; // as on Linux
     const names = stack.udpNames(u);
     if (s.echo) {
         // An echo request: the header the program wrote says which kind
@@ -468,23 +547,29 @@ pub fn recvFrom(s: *Socket, buf: []u8, nonblock: bool, peek: bool, from: ?*Name)
 }
 
 /// `shutdown`: no more to send (`SHUT_WR`: a FIN follows what is
-/// queued), no more to read (`SHUT_RD`), or both.
+/// queued), no more to read (`SHUT_RD`), or both. A datagram socket
+/// with no peer says `ENOTCONN` and is shut down all the same, as on
+/// Linux (where it is how another thread waiting on it is woken).
 pub fn shutdown(s: *Socket, how: u64) ?E {
     if (how > abi.SHUT.RDWR) return .INVAL;
     if (s.unix) |u| {
         kunix.shutdown(u, how != abi.SHUT.WR, how != abi.SHUT.RD) catch |e| return unixErrno(e);
         return null;
     }
-    if (s.udp != null) {
+    if (s.udp) |u| {
         if (how != abi.SHUT.WR) s.shut_read = true;
-        changed(@intFromPtr(s));
-        return null;
+        if (how != abi.SHUT.RD) s.shut_write = true;
+        changed(s);
+        return if (stack.udpNames(u).peer_port == 0) .NOTCONN else null;
     }
     settle(s);
     if (s.state.load(.acquire) != .connected) return .NOTCONN;
     if (how != abi.SHUT.WR) s.shut_read = true;
-    if (how != abi.SHUT.RD) stack.tcpShutdown(s.conn.?);
-    changed(@intFromPtr(s));
+    if (how != abi.SHUT.RD) {
+        s.shut_write = true;
+        stack.tcpShutdown(s.conn.?);
+    }
+    changed(s);
     return null;
 }
 
@@ -517,10 +602,18 @@ pub fn peerName(s: *Socket) ?Name {
     return .{ .addr = ends.remote.addr, .port = ends.remote.port };
 }
 
-/// The error a failed `connect` left (`SO_ERROR`): told once.
+/// The error a failed `connect` left (`SO_ERROR`), or the connection's
+/// failure (a reset, a timeout; Unix: the peer closed with bytes unread):
+/// told once.
 pub fn takeError(s: *Socket) u16 {
+    if (s.unix) |u| return if (kunix.takeError(u)) @intFromEnum(E.CONNRESET) else 0;
     if (s.udp) |u| return if (stack.udpPendingError(u, true)) @intFromEnum(E.CONNREFUSED) else 0;
     settle(s);
+    if (s.state.load(.acquire) == .connected) {
+        if (stack.tcpStatus(s.conn.?).failed) |why| {
+            return if (tellFailure(s, why)) |e| @backingInt(e) else 0;
+        }
+    }
     return s.pending_error.swap(0, .acq_rel);
 }
 
@@ -599,28 +692,47 @@ pub fn pending(s: *Socket) usize {
     return stack.tcpPending(s.conn.?);
 }
 
+/// What `poll` says of `s`, as Linux's `tcp_poll` and `datagram_poll` do:
+/// reading shut down (our `SHUT_RD`, the peer's FIN, the connection's
+/// end) is readable and `POLLRDHUP`; writing shut down (our `SHUT_WR`,
+/// the end) is writable (a write fails at once); both is `POLLHUP`, and
+/// so is a TCP socket that is not connected; `POLLERR` while there is an
+/// error no call has told yet.
 pub fn ready(s: *Socket) Ready {
     if (s.unix) |u| {
         const r = kunix.ready(u);
-        return .{ .in = r.in, .out = r.out, .rdhup = r.rdhup, .hup = r.hup };
+        return .{ .in = r.in, .out = r.out, .rdhup = r.rdhup, .hup = r.hup, .err = r.err };
     }
     // A datagram can always be sent; one can be read when one is there.
-    if (s.udp) |u| return .{ .in = stack.udpReadable(u) or s.shut_read, .out = true, .err = stack.udpPendingError(u, false) };
+    if (s.udp) |u| return .{
+        .in = stack.udpReadable(u) or s.shut_read,
+        .out = true,
+        .rdhup = s.shut_read,
+        .hup = s.shut_read and s.shut_write,
+        .err = stack.udpPendingError(u, false),
+    };
     settle(s);
     switch (s.state.load(.acquire)) {
         .listening => return .{ .in = stack.tcpAcceptReady(s.listener.?) },
-        // Not connected: writing would fail at once, and after a failed
-        // `connect` there is an error to fetch (Linux says the same).
-        .fresh => return .{ .out = true, .hup = true, .err = s.pending_error.load(.acquire) != 0 },
+        // Not connected: writing would fail at once. After a failed
+        // `connect` it is shut down both ways too, and has an error to
+        // fetch.
+        .fresh => {
+            const failed = s.connect_failed.load(.acquire);
+            return .{ .in = failed, .out = true, .rdhup = failed, .hup = true, .err = s.pending_error.load(.acquire) != 0 };
+        },
         .connecting => return .{},
         .connected => {
             const st = stack.tcpStatus(s.conn.?);
+            const ended = st.closed or st.failed != null;
+            const no_more_in = s.shut_read or st.peer_closed or ended;
+            const no_more_out = s.shut_write or ended;
             return .{
-                .in = st.readable or s.shut_read,
-                .out = st.writable,
-                .rdhup = st.peer_closed or s.shut_read,
-                .hup = st.closed,
-                .err = st.failed != null,
+                .in = st.readable or no_more_in,
+                .out = st.writable or no_more_out,
+                .rdhup = no_more_in,
+                .hup = no_more_in and no_more_out,
+                .err = st.failed != null and !s.error_told.load(.acquire),
             };
         },
     }

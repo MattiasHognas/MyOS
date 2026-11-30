@@ -282,9 +282,11 @@ pub fn main() noreturn {
     expect(made == 16, 71); // the queue's length
     const first = lib.syscall6(Sys.accept4, listener, 0, 0, 0, 0, 0);
     expect(!lib.isError(first) and connect(waiting[made], path) == 0, 72);
-    // The listener goes with connections nobody accepted: they see the end.
+    // The listener goes with connections nobody accepted: they are reset
+    // (`ECONNRESET`, told once), then see the end, as on Linux.
     expect(lib.close(listener) == 0, 73);
-    expect(recv(waiting[3], &buf, 0) == 0, 74);
+    expect(poll(waiting[3], POLL.IN | POLL.OUT | POLL.RDHUP, 0) == POLL.IN | POLL.OUT | POLL.ERR | POLL.HUP | POLL.RDHUP, 74);
+    expect(recv(waiting[3], &buf, 0) == lib.err(.CONNRESET) and recv(waiting[3], &buf, 0) == 0, 79);
     expect(connect(waiting[made], path) == lib.err(.ISCONN), 75);
     const late = socket(SOCK.STREAM);
     expect(connect(late, path) == lib.err(.CONNREFUSED), 76); // the name is there, its socket is not

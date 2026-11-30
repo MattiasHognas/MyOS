@@ -2351,6 +2351,78 @@ pub fn readinessPerObject() u32 {
     return 0;
 }
 
+var ex_source: readiness.Source = .{};
+var ex_next: readiness.Source = .{};
+var ex_hooks: [4]readiness.Hook = undefined;
+var ex_next_hook: readiness.Hook = .{};
+/// How often each hook was told, and what each says (a thread woken).
+var ex_told: [4]u32 = @splat(0);
+var ex_says: [4]bool = @splat(true);
+var ex_next_told: u32 = 0;
+
+fn exNotify(h: *readiness.Hook, later: *readiness.Later) bool {
+    const i = (@intFromPtr(h) - @intFromPtr(&ex_hooks)) / @sizeOf(readiness.Hook);
+    ex_told[i] += 1;
+    if (i == 0) later.add(&ex_next); // an instance's change: told after
+    return ex_says[i];
+}
+
+fn exNextNotify(_: *readiness.Hook, _: *readiness.Later) bool {
+    ex_next_told += 1;
+    return true;
+}
+
+fn exTold(a: u32, b: u32, c: u32, d: u32) bool {
+    return std.mem.eql(u32, &ex_told, &.{ a, b, c, d });
+}
+
+/// The routing of a change among a source's hooks (`readiness.zig`): every
+/// hook that is not exclusive is told; of the exclusive ones, in turn,
+/// until one says it woke a thread, and that one goes last; one that goes
+/// passes a wake on to the next that wakes one; a source put on the
+/// `Later` list is told once the first one's lock is let go. Returns 0, or
+/// the first failing check.
+pub fn readinessExclusive() u32 {
+    ex_source = .{};
+    ex_next = .{};
+    ex_told = @splat(0);
+    ex_says = @splat(true);
+    ex_next_told = 0;
+    readiness.watchCall(&ex_hooks[0], &ex_source, exNotify, false);
+    for (ex_hooks[1..]) |*h| readiness.watchCall(h, &ex_source, exNotify, true);
+    readiness.watchCall(&ex_next_hook, &ex_next, exNextNotify, false);
+    ex_source.changed();
+    if (!exTold(1, 1, 0, 0)) return 1; // all of the others, the first exclusive
+    if (ex_next_told != 1) return 2; // and what it put on the list, after
+    ex_source.changed();
+    if (!exTold(2, 1, 1, 0)) return 3; // the next exclusive one: the first went last
+    ex_source.changed();
+    if (!exTold(3, 1, 1, 1)) return 4;
+    // One that woke nobody (its thread is busy): the next is told too.
+    ex_says[1] = false;
+    ex_source.changed();
+    if (!exTold(4, 2, 2, 1)) return 5;
+    ex_source.changed();
+    if (!exTold(5, 3, 2, 2)) return 6; // 1 says no again, then 3
+    // None wakes anyone: each is told, so each has the change waiting.
+    @memset(&ex_says, false);
+    ex_source.changed();
+    if (!exTold(6, 4, 3, 3)) return 7;
+    // An exclusive one goes: the wake is passed on (to the exclusive ones
+    // only), until one wakes a thread.
+    ex_says[3] = true;
+    readiness.unwatch(&ex_hooks[2]);
+    if (!exTold(6, 5, 3, 4)) return 8;
+    // One that is not exclusive goes: nothing passed on.
+    readiness.unwatch(&ex_hooks[0]);
+    if (!exTold(6, 5, 3, 4)) return 9;
+    readiness.unwatch(&ex_hooks[1]);
+    readiness.unwatch(&ex_hooks[3]);
+    readiness.unwatch(&ex_next_hook);
+    if (ex_source.hooks != null or ex_source.hooked != 0 or ex_next.pins.load(.acquire) != 0) return 10;
+    return 0;
+}
+
 const kflock = kernel_root.kernel.flock;
 var fl_key_a: kflock.Key = .{ .a = 0x1000, .b = 1 };
 var fl_got: std.atomic.Value(bool) = .init(false);

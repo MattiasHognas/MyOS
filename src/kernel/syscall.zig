@@ -2797,6 +2797,7 @@ fn sourceOf(of: *OpenFile) ?*readiness.Source {
         .eventfd => &of.eventfd.source,
         .inotify => kinotify.sourceOf(of.inotify),
         .socket => ksocket.sourceOf(of.socket),
+        .epoll => &of.epoll.source,
         // A signalfd reports its reader's signals: the caller's process.
         .signalfd => if (thread.current().process) |p| &p.signal_source else null,
         else => null,
@@ -2845,8 +2846,11 @@ const Hooks = struct {
 };
 
 /// What `poll` reports for an open file, of the events asked for; hang-up
-/// and error are reported whether asked for or not.
+/// and error are reported whether asked for or not. Pipes and sockets say
+/// `POLLRDNORM` and `POLLWRNORM` with `POLLIN` and `POLLOUT`, as on Linux.
 fn pollState(of: *OpenFile, events: i16) i16 {
+    const in_bits: i16 = abi.POLL.IN | abi.POLL.RDNORM;
+    const out_bits: i16 = abi.POLL.OUT | abi.POLL.WRNORM;
     switch (of.kind) {
         // The console can be written to, and read once a line is typed.
         .console => return events & (abi.POLL.OUT | if (tty.readable()) @as(i16, abi.POLL.IN) else 0),
@@ -2857,7 +2861,7 @@ fn pollState(of: *OpenFile, events: i16) i16 {
         .pipe_read => {
             const st = kpipe.state(of.pipe);
             var r: i16 = 0;
-            if (st.readable) r |= events & abi.POLL.IN;
+            if (st.readable) r |= events & in_bits;
             if (st.hung_up) r |= abi.POLL.HUP;
             return r;
         },
@@ -2865,14 +2869,18 @@ fn pollState(of: *OpenFile, events: i16) i16 {
             // Its own reader and writer: never hung up, never broken.
             const st = kpipe.state(of.pipe);
             var r: i16 = 0;
-            if (st.readable) r |= events & abi.POLL.IN;
-            if (st.writable) r |= events & abi.POLL.OUT;
+            if (st.readable) r |= events & in_bits;
+            if (st.writable) r |= events & out_bits;
             return r;
         },
         .pipe_write => {
+            // With no reader left: an error, and still writable while there
+            // is room (the write fails at once), as on Linux.
             const st = kpipe.state(of.pipe);
-            if (st.broken) return abi.POLL.ERR;
-            return if (st.writable) events & abi.POLL.OUT else 0;
+            var r: i16 = 0;
+            if (st.writable) r |= events & out_bits;
+            if (st.broken) r |= abi.POLL.ERR;
+            return r;
         },
         .eventfd => {
             const st = kepoll.eventState(of.eventfd);
@@ -2885,16 +2893,18 @@ fn pollState(of: *OpenFile, events: i16) i16 {
         .socket => {
             const st = ksocket.ready(of.socket);
             var r: i16 = 0;
-            if (st.in) r |= events & abi.POLL.IN;
-            if (st.out) r |= events & abi.POLL.OUT;
+            if (st.in) r |= events & in_bits;
+            if (st.out) r |= events & out_bits;
             if (st.rdhup) r |= events & abi.POLL.RDHUP;
             if (st.hup) r |= abi.POLL.HUP;
             if (st.err) r |= abi.POLL.ERR;
             return r;
         },
-        // Ready when one of what it watches is; that is for `epoll_wait`
-        // to find out, and nothing waits on an epoll inside another yet.
-        .epoll => return 0,
+        // Readable while a watch on its ready list is ready (`epoll.zig`).
+        .epoll => {
+            if (events & in_bits == 0) return 0;
+            return if (kepoll.anyReady(of.epoll, watchLook)) events & in_bits else 0;
+        },
         // Readable while a signal of its set is pending for the caller.
         .signalfd => {
             const t = thread.current();
@@ -4275,7 +4285,7 @@ fn sysGetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len_ptr: u64) u
             return if (toUser(len_ptr, @as(u32, @sizeOf(abi.Ucred)))) 0 else err(.FAULT);
         }
         const answer: u32 = switch (name) {
-            abi.SO.ERROR => 0,
+            abi.SO.ERROR => ksocket.takeError(of.socket), // the peer closed with bytes unread: ECONNRESET, once
             abi.SO.TYPE => if (u.kind == .stream) abi.SOCK.STREAM else abi.SOCK.DGRAM,
             abi.SO.DOMAIN => abi.AF.UNIX,
             abi.SO.PROTOCOL => 0,
@@ -4369,43 +4379,45 @@ fn sysEpollCreate(flags: u64) u64 {
     };
 }
 
-/// `epoll_ctl`: watch `fd`, change how, or stop. `EBADF`, `EINVAL` for an
-/// instance that is not one or watching itself, `EPERM` for what cannot be
-/// waited on (files and directories, which are always ready, as on Linux),
+/// What `EPOLLEXCLUSIVE` may come with (Linux's `EPOLLEXCLUSIVE_OK_BITS`).
+const EPOLL_EXCLUSIVE_OK: u32 = abi.EPOLL.IN | abi.EPOLL.OUT | abi.EPOLL.ERR | abi.EPOLL.HUP | abi.EPOLL.WAKEUP | abi.EPOLL.ET | abi.EPOLL.EXCLUSIVE;
+
+/// `epoll_ctl`: watch `fd`, change how, or stop. In Linux's order: `EFAULT`
+/// for the event, `EBADF`, `EPERM` for what cannot be waited on (files
+/// and directories, which are always ready, as on Linux), `EINVAL` for an
+/// instance that is not one or watching itself and for `EPOLLEXCLUSIVE`
+/// where it may not be (with `EPOLL_CTL_MOD`, on a watch that has it, on
+/// an epoll instance, with other events than `EPOLL_EXCLUSIVE_OK`),
+/// `ELOOP` for instances that would watch each other round or too deep,
 /// `EEXIST`, `ENOENT`, `ENOSPC`, `ENOMEM`.
 fn sysEpollCtl(epfd: u64, op_code: u64, fd: u64, event_ptr: u64) u64 {
+    var event: abi.EpollEvent = .{ .events = 0, .data = 0 };
+    if (op_code != abi.EPOLL.CTL_DEL) event = fromUser(abi.EpollEvent, event_ptr) orelse return err(.FAULT);
     if (op_code != abi.EPOLL.CTL_DEL and lacks(fd, "poll")) return err(.PERM);
     const ep_file = getFile(epfd) orelse return err(.BADF);
     defer putFile(ep_file);
-    if (ep_file.kind != .epoll or epfd == fd) return err(.INVAL);
-    const target = getFile(fd) orelse return err(.BADF);
-    const kind = target.kind;
-    putFile(target);
-    switch (kind) {
+    // The open file the descriptor is on now is what is watched.
+    const watched = getFile(fd) orelse return err(.BADF);
+    defer putFile(watched);
+    switch (watched.kind) {
         .file, .directory => return err(.PERM),
-        .epoll => return err(.INVAL), // one inside another: not yet
         else => {},
     }
+    if (ep_file.kind != .epoll) return err(.INVAL);
+    const ep = ep_file.epoll;
+    const target: ?*kepoll.Epoll = if (watched.kind == .epoll) watched.epoll else null;
+    if (target == ep) return err(.INVAL); // itself, under any number
     const op: kepoll.Op = switch (op_code) {
         abi.EPOLL.CTL_ADD => .add,
         abi.EPOLL.CTL_DEL => .del,
         abi.EPOLL.CTL_MOD => .mod,
         else => return err(.INVAL),
     };
-    var event: abi.EpollEvent = .{ .events = 0, .data = 0 };
-    if (op != .del) event = fromUser(abi.EpollEvent, event_ptr) orelse return err(.FAULT);
-    // The open file the descriptor is on now is what is watched.
-    const watched = getFile(fd) orelse return err(.BADF);
-    defer putFile(watched);
-    const ep = ep_file.epoll;
+    if (op != .del and event.events & abi.EPOLL.EXCLUSIVE != 0) {
+        if (op == .mod or target != null or event.events & ~EPOLL_EXCLUSIVE_OK != 0) return err(.INVAL);
+    }
     const result = switch (op) {
-        .add => kepoll.add(ep, @intCast(fd), open_file.id(watched), &watched.epoll_watches, sourceOf(watched), event.events, event.data, struct {
-            // Ready already: on the ready list at once (`epoll_wait` looks
-            // at it as at any other there).
-            fn f(_: *kepoll.Watch) bool {
-                return true;
-            }
-        }.f),
+        .add => kepoll.add(ep, @intCast(fd), open_file.id(watched), &watched.epoll_watches, sourceOf(watched), target, event.events, event.data),
         .mod => kepoll.modify(ep, @intCast(fd), event.events, event.data),
         .del => kepoll.delete(ep, @intCast(fd)),
     };
@@ -4414,6 +4426,8 @@ fn sysEpollCtl(epfd: u64, op_code: u64, fd: u64, event_ptr: u64) u64 {
         error.NotFound => err(.NOENT),
         error.TooMany => err(.NOSPC),
         error.OutOfMemory => err(.NOMEM),
+        error.Invalid => err(.INVAL),
+        error.Loop => err(.LOOP),
     };
     return 0;
 }
@@ -4469,18 +4483,14 @@ fn sysEpollWait(epfd: u64, events_ptr: u64, max: u64, timeout_ms: i64, sigmask_p
                 continue;
             }
             const a = kepoll.asked(w);
-            if (a.disabled) {
-                kepoll.done(w); // one-shot, reported: until EPOLL_CTL_MOD
+            // Not ready (any more), edge-triggered and nothing new since it
+            // was reported, or one-shot and reported: until EPOLL_CTL_MOD.
+            const seen = watchEvents(of, a) orelse {
+                kepoll.done(w);
                 continue;
-            }
-            const asked_events: i16 = @truncate(@as(i32, @bitCast(a.events & (abi.EPOLL.IN | abi.EPOLL.OUT | abi.EPOLL.PRI | abi.EPOLL.RDHUP))));
-            const version = objectVersion(of);
-            const ready = pollState(of, asked_events);
-            if (ready == 0 or (a.events & abi.EPOLL.ET != 0 and version == a.seen)) {
-                kepoll.done(w); // not ready (any more), or reported and nothing new
-                continue;
-            }
-            const ev: abi.EpollEvent = .{ .events = @as(u32, @bitCast(@as(i32, ready))) & 0xFFFF, .data = a.data };
+            };
+            const version = seen.version;
+            const ev: abi.EpollEvent = .{ .events = seen.events, .data = a.data };
             if (!toUser(events_ptr + n * @sizeOf(abi.EpollEvent), ev)) {
                 kepoll.putBack(w);
                 for (taken[k + 1 ..]) |rest| kepoll.putBack(rest);
@@ -4510,18 +4520,57 @@ fn deadlineAfter(ticks: u64) u64 {
     return timer.now() + if (ticks == 0) 0 else ticks + 1;
 }
 
-/// How many times the object behind `of` has changed (pipe, terminal,
-/// eventfd), for edge-triggered `epoll`; 0 for what never changes.
-fn objectVersion(of: *OpenFile) u64 {
+/// What a watch taken off the ready list is to report: the events of the
+/// open file `of` it asks for (with hang-up and error), and the edge count
+/// they are of; null if there is nothing (not ready, edge-triggered with
+/// no new edge since it was reported, one-shot and reported).
+fn watchEvents(of: *OpenFile, a: kepoll.Asked) ?struct { events: u32, version: u64 } {
+    if (a.disabled) return null;
+    const asked_events: i16 = @truncate(@as(i32, @bitCast(a.events & (abi.EPOLL.IN | abi.EPOLL.OUT | abi.EPOLL.PRI | abi.EPOLL.RDHUP | abi.POLL.RDNORM | abi.POLL.WRNORM))));
+    // Read before the state: an edge after it is seen by the next look.
+    const version = objectVersion(of, a.events);
+    const ready = pollState(of, asked_events);
+    if (ready == 0 or (a.events & abi.EPOLL.ET != 0 and version == a.seen)) return null;
+    return .{ .events = @as(u32, @bitCast(@as(i32, ready))) & 0xFFFF, .version = version };
+}
+
+/// Whether a watch on an epoll instance's ready list is ready now, for
+/// `poll` on the instance or a watch on it (`kepoll.anyReady`); `gone` for
+/// one whose descriptor is closed or on another open file now.
+fn watchLook(w: *kepoll.Watch) kepoll.Look {
+    const of = getFile(w.fd) orelse return .gone;
+    defer putFile(of);
+    if (open_file.id(of) != w.file) return .gone;
+    return if (watchEvents(of, kepoll.asked(w)) != null) .ready else .not_ready;
+}
+
+/// How many edges the object behind `of` has had (new data, room, a
+/// hang-up), of those `events` asks for, for edge-triggered `epoll`; 0
+/// for what never changes. Reading and writing have each their own count
+/// where Linux wakes each apart, so that reading what is there is no new
+/// edge for a reader, nor writing for a writer that has room.
+fn objectVersion(of: *OpenFile, events: u32) u64 {
+    const in = events & (abi.EPOLL.IN | abi.EPOLL.PRI | abi.EPOLL.RDHUP | abi.POLL.RDNORM) != 0;
+    const out = events & (abi.EPOLL.OUT | abi.POLL.WRNORM) != 0;
     return switch (of.kind) {
-        .pipe_read, .pipe_write, .pipe_both => kpipe.version(of.pipe),
+        .pipe_read => kpipe.versions(of.pipe).in,
+        .pipe_write => kpipe.versions(of.pipe).out,
+        .pipe_both => pickVersion(kpipe.versions(of.pipe), in, out),
         .console => tty.changeCount(),
-        .eventfd => kepoll.eventVersion(of.eventfd),
+        .eventfd => pickVersion(kepoll.eventVersion(of.eventfd), in, out),
         .inotify => kinotify.state(of.inotify).version,
-        .socket => ksocket.versionOf(of.socket),
+        .socket => pickVersion(ksocket.versionOf(of.socket), in, out),
         .signalfd => if (thread.current().process) |p| p.signal_version.load(.monotonic) else 0,
+        .epoll => kepoll.versionOf(of.epoll),
         else => 0,
     };
+}
+
+/// The edges for reading, for writing, or both (asking neither: hang-up
+/// and error only, which move both).
+fn pickVersion(v: anytype, in: bool, out: bool) u64 {
+    if (in == out) return v.in +% v.out;
+    return if (in) v.in else v.out;
 }
 
 const NS_PER_SEC: u64 = 1_000_000_000;

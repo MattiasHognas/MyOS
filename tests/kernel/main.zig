@@ -529,6 +529,11 @@ fn readinessPerObject() TestError!void {
     try expectChecks("readiness per object", helpers.readinessPerObject());
 }
 
+/// `EPOLLEXCLUSIVE`'s routing among an object's hooks, and the `Later` list.
+fn readinessExclusive() TestError!void {
+    try expectChecks("exclusive hooks", helpers.readinessExclusive());
+}
+
 /// One thread alone on a CPU: no tick there; two: slices again.
 fn tickWhenAlone() TestError!void {
     try expectChecks("tick when alone", helpers.tickWhenAlone());
@@ -1738,6 +1743,46 @@ fn filesAndProc() TestError!void {
     try check(code == 0);
     try check(helpers.runPair("/test/files"));
     try expectFootprint(memory); // generated files and grown tables are freed
+}
+
+/// What `poll` and `epoll` report, as Linux does: hang-ups, `POLLRDHUP` and
+/// errors of pipes and sockets, edges, one-shot watches, taking fewer than
+/// are ready, instances watching instances; two copies at once; nothing
+/// left behind.
+fn readinessReports() TestError!void {
+    // TIME-WAIT for a moment only, as in `socketsProgram`.
+    root.kernel.net.stack.tcp_config.time_wait = 200;
+    defer root.kernel.net.stack.tcp_config = .{};
+    // (A warm-up: the heap may grow. What it says is said, so that a
+    // failure in it is not only seen as what it left behind.)
+    if (helpers.runProgram("/test/readiness")) |c| if (c != 0) report("/test/readiness (first run) failed check", c);
+    try check(helpers.networkTcpSettled());
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/readiness") orelse return error.Failed;
+    if (code != 0) report("/test/readiness failed check", code);
+    try check(code == 0);
+    try check(helpers.runPair("/test/readiness"));
+    try check(helpers.networkTcpSettled()); // every connection closed and gone
+    try expectFootprint(memory);
+}
+
+/// Who is woken, counted from ring 3: of worker processes watching one
+/// listener with `EPOLLEXCLUSIVE`, one for each connection, and the
+/// connection not lost when it is slow or ends; of processes waiting on
+/// pipes of their own, only the one whose pipe is written to. Two copies
+/// at once; nothing left behind.
+fn wakeups() TestError!void {
+    root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    defer root.kernel.net.stack.tcp_config = .{};
+    if (helpers.runProgram("/test/wakeups")) |c| if (c != 0) report("/test/wakeups (first run) failed check", c); // warm up, as above
+    try check(helpers.networkTcpSettled());
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/wakeups") orelse return error.Failed;
+    if (code != 0) report("/test/wakeups failed check", code);
+    try check(code == 0);
+    try check(helpers.runPair("/test/wakeups"));
+    try check(helpers.networkTcpSettled());
+    try expectFootprint(memory);
 }
 
 /// `eventfd` and `epoll`: a counter, a set of descriptors waited on
@@ -3341,8 +3386,8 @@ fn runCases() noreturn {
         .{ .name = "every system call's documented errors (ring 3)", .func = documentedErrors },
         .{ .name = "real-time signals, rt_sigtimedwait, signalfd (ring 3)", .func = queuedSignals },
         .{ .name = "flock: shared, exclusive, waiting, given up on close (ring 3)", .func = fileLocks },
-        .{ .name = "views: what is outside not there, no way out by .. or links, only narrowed, inherited (ring 3)", .func = views },
-        .{ .name = "rights on descriptors: each one stops what it is for, only narrowed, kept by dup and fork (ring 3)", .func = rights },
+        .{ .name = "views: what is outside not there in any call that names a path, no way out by .. or links, only narrowed, inherited (ring 3)", .func = views },
+        .{ .name = "rights on descriptors: each one stops what it is for, only narrowed, kept by dup, fork, execve and SCM_RIGHTS (ring 3)", .func = rights },
         .{ .name = "users and groups: dropped as a server does, reported, owners of what they make, chown's rules (ring 3)", .func = identities },
         .{ .name = "rseq and getcpu: the CPU in the area, a critical section aborted, kept by fork (ring 3)", .func = restartableSequences },
         .{ .name = "memfd_create and shared mappings: two views of one file, the JIT's W^X, fork, seals (ring 3)", .func = memoryFiles },
@@ -3406,6 +3451,8 @@ fn runCases() noreturn {
         .{ .name = "a woken thread preempts a busy CPU", .func = wakeLatency },
         .{ .name = "a spurious kernel page fault (stale TLB entry) is retried", .func = spuriousKernelFault },
         .{ .name = "eventfd and epoll: counters, waiting on several descriptors (ring 3)", .func = eventLoop },
+        .{ .name = "poll and epoll report hang-ups, edges, one-shot and nested instances as Linux (ring 3)", .func = readinessReports },
+        .{ .name = "EPOLLEXCLUSIVE wakes one worker per connection and loses none; a change wakes only its waiters (ring 3)", .func = wakeups },
         .{ .name = "signals: handlers, masks, faults, alternate stack, EINTR and SA_RESTART (ring 3)", .func = signals, .fxsave = true },
         .{ .name = "the terminal: line editing, Ctrl+D, raw keys, settings, Ctrl+C ends the foreground (ring 3)", .func = terminal },
         .{ .name = "a writable filesystem at /tmp: files, directories, rename, a program run from it (ring 3)", .func = writableFiles },
@@ -3418,6 +3465,7 @@ fn runCases() noreturn {
         .{ .name = "an idle CPU takes interrupts with a request to switch threads left standing", .func = idleWithPreemptRequest },
         .{ .name = "a thread alone on a CPU takes no ticks; a second one brings them back", .func = tickWhenAlone },
         .{ .name = "poll waiters are woken only by the objects they watch; retired objects outlive their waiters", .func = readinessPerObject },
+        .{ .name = "exclusive hooks: one told in turn, each told if none wakes a thread, a wake passed on as one goes", .func = readinessExclusive },
         .{ .name = "the network stack starts with no address: loopback only; one set by hand and cleared", .func = networkNoAddress },
         .{ .name = "the network card: an ARP request for the gateway, its reply by interrupt (virtio-net)", .func = networkCard },
         .{ .name = "the network stack: the gateway answers a ping (ARP, IPv4, ICMP)", .func = networkPing },

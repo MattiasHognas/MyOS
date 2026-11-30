@@ -125,9 +125,12 @@ pub const Unix = struct {
     /// Under the lock: its descriptor's, and its peer's while connected.
     refs: u32 = 1,
     state: State = .fresh,
-    /// What `poll` and `epoll` wait on, and how often it has changed.
+    /// What `poll` and `epoll` wait on; and its edges, for edge-triggered
+    /// `epoll`: for reading (bytes or a connection came, the end), and
+    /// for writing (room, the peer gone). Reading is no edge for reading.
     source: readiness.Source = .{},
-    version: std.atomic.Value(u64) = .init(0),
+    in_version: std.atomic.Value(u64) = .init(0),
+    out_version: std.atomic.Value(u64) = .init(0),
     /// What it is bound to, and for a path the number of its filesystem
     /// entry (0: not a path).
     name: Name = .{},
@@ -142,6 +145,10 @@ pub const Unix = struct {
     /// Our own `shutdown`.
     shut_read: bool = false,
     shut_write: bool = false,
+    /// The peer closed with bytes it had not read, or was a connection
+    /// nobody accepted (stream): `ECONNRESET`, told once by a read with
+    /// nothing to read or by `SO_ERROR` (Linux's `sk_err`).
+    reset: bool = false,
     /// What has come and was not read: bytes (stream), or records of a
     /// length (2 bytes), the sender's name (a length byte and the name),
     /// then the data (datagram). A ring; none until it is needed.
@@ -193,9 +200,11 @@ pub fn newId() u64 {
     return next_fs_id.fetchAdd(1, .monotonic);
 }
 
-/// `u` may be ready for something it was not: tell who polls it. With the lock.
-fn moved(u: *Unix) void {
-    _ = u.version.fetchAdd(1, .monotonic);
+/// `u` may be ready for something it was not, for reading, writing or
+/// both: tell who polls it. With the lock.
+fn moved(u: *Unix, for_in: bool, for_out: bool) void {
+    if (for_in) _ = u.in_version.fetchAdd(1, .monotonic);
+    if (for_out) _ = u.out_version.fetchAdd(1, .monotonic);
     u.source.changed();
 }
 
@@ -285,16 +294,18 @@ fn unbindLocked(u: *Unix) void {
     }
 }
 
-/// `u` is closing, or its connection is cut: its peer is told and let go.
-fn dropPeerLocked(u: *Unix, gone: *Gone) void {
+/// `u` is closing, or its connection is cut: its peer is told and let go;
+/// with `reset` it finds an error too (see `Unix.reset`).
+fn dropPeerLocked(u: *Unix, gone: *Gone, reset: bool) void {
     const p = u.peer orelse return;
     u.peer = null;
     if (u.kind == .stream) {
         p.eof = true;
         p.broken = true;
+        if (reset) p.reset = true;
         _ = p.readers.wakeAll();
         _ = p.writers.wakeAll();
-        moved(p);
+        moved(p, true, true);
     }
     if (release(p)) gone.add(p);
 }
@@ -325,10 +336,10 @@ pub fn destroy(u: *Unix) void {
             const pending = slot.* orelse continue;
             slot.* = null;
             pending.state = .closed;
-            dropPeerLocked(pending, &gone);
+            dropPeerLocked(pending, &gone, true);
             if (release(pending)) gone.add(pending);
         }
-        dropPeerLocked(u, &gone);
+        dropPeerLocked(u, &gone, u.len != 0); // with bytes nobody will read: a reset
         if (release(u)) gone.add(u);
     }
     gone.finish();
@@ -395,6 +406,8 @@ pub const Error = error{
     Broken,
     /// Longer than a datagram may be.
     TooLong,
+    /// The peer closed with bytes it had not read (`Unix.reset`).
+    Reset,
     OutOfMemory,
 };
 
@@ -418,7 +431,7 @@ pub fn connect(u: *Unix, target: Target, nonblock: bool) Error!void {
         const held = lock.acquire();
         defer lock.release(held);
         const to = findLocked(target, .dgram) orelse return error.Refused;
-        dropPeerLocked(u, &gone);
+        dropPeerLocked(u, &gone, false);
         u.peer = to;
         to.refs += 1;
         u.peer_cred = to.cred;
@@ -475,8 +488,8 @@ pub fn connect(u: *Unix, target: Target, nonblock: bool) Error!void {
         slot.* = end; // the queue holds `end`'s first reference until `accept`
         used = true;
         _ = listener.readers.wakeAll();
-        moved(listener);
-        moved(u);
+        moved(listener, true, false); // a connection to accept
+        moved(u, true, true);
         return;
     }
 }
@@ -539,7 +552,7 @@ pub fn sendWith(u: *Unix, data: []const u8, nonblock: bool, parcel: ?*Parcel) Er
         p.written += n;
         done += n;
         _ = p.readers.wakeAll();
-        moved(p);
+        moved(p, true, false);
     }
     return done;
 }
@@ -592,14 +605,27 @@ pub fn recvWith(u: *Unix, buf: []u8, nonblock: bool, peek: bool, parcel: *?*Parc
                 u.head = (u.head + n) % u.buf.len;
                 u.len -= n;
                 _ = u.writers.wakeAll(); // room for the peer's writes
-                if (u.peer) |p| moved(p);
+                if (u.peer) |p| moved(p, false, true); // room: for the writer only
             }
             return n;
         }
-        if (u.eof or u.shut_read or buf.len == 0) return 0;
+        if (buf.len == 0) return 0;
+        if (u.reset) {
+            u.reset = false; // told once; the end after that
+            return error.Reset;
+        }
+        if (u.eof or u.shut_read) return 0;
         if (nonblock) return error.Again;
         if (!u.readers.waitKillable(&lock)) return error.Interrupted;
     }
+}
+
+/// The error `u` has for `SO_ERROR` (`ECONNRESET`: `Unix.reset`), told once.
+pub fn takeError(u: *Unix) bool {
+    const held = lock.acquire();
+    defer lock.release(held);
+    defer u.reset = false;
+    return u.reset;
 }
 
 const RECORD = 3;
@@ -667,7 +693,7 @@ pub fn sendToWith(u: *Unix, target: ?Target, data: []const u8, nonblock: bool, p
         to.put(at, data);
         to.len += need;
         _ = to.readers.wakeAll();
-        moved(to);
+        moved(to, true, false);
         return data.len;
     }
 }
@@ -735,21 +761,32 @@ pub fn shutdown(u: *Unix, read: bool, write: bool) Error!void {
             if (read) p.broken = true;
             _ = p.readers.wakeAll();
             _ = p.writers.wakeAll();
-            moved(p);
+            moved(p, true, true);
         }
     }
     _ = u.readers.wakeAll();
     _ = u.writers.wakeAll();
-    moved(u);
+    moved(u, true, true);
 }
 
 /// What `poll` is to say of `u`.
-pub const Ready = struct { in: bool = false, out: bool = false, rdhup: bool = false, hup: bool = false };
+pub const Ready = struct { in: bool = false, out: bool = false, rdhup: bool = false, hup: bool = false, err: bool = false };
 
+/// As Linux's `unix_poll` and `unix_dgram_poll` say it: reading is shut
+/// down by our `SHUT_RD` or the peer's `SHUT_WR` or close (readable, and
+/// `POLLRDHUP`), writing by our `SHUT_WR` or the peer's `SHUT_RD` or
+/// close; both: `POLLHUP`. Writable while the peer has room, or is gone
+/// (a write fails at once), whatever our own `shutdown` says. A datagram
+/// socket has only its own `shutdown`.
 pub fn ready(u: *Unix) Ready {
     const held = lock.acquire();
     defer lock.release(held);
-    if (u.kind == .dgram) return .{ .in = u.len != 0 or u.shut_read, .out = true };
+    if (u.kind == .dgram) return .{
+        .in = u.len != 0 or u.shut_read,
+        .out = true,
+        .rdhup = u.shut_read,
+        .hup = u.shut_read and u.shut_write,
+    };
     switch (u.state) {
         .listening => {
             for (u.backlog) |slot| if (slot != null) return .{ .in = true };
@@ -757,12 +794,15 @@ pub fn ready(u: *Unix) Ready {
         },
         .fresh => return .{ .out = true, .hup = true },
         .connected, .closed => {
-            const room = if (u.peer) |p| p.buf.len - p.len != 0 else false;
+            const room = if (u.peer) |p| p.buf.len - p.len != 0 else true;
+            const no_more_in = u.eof or u.shut_read;
+            const no_more_out = u.broken or u.shut_write;
             return .{
-                .in = u.len != 0 or u.eof or u.shut_read,
-                .out = (room and !u.shut_write) or u.broken,
-                .rdhup = u.eof or u.shut_read,
-                .hup = u.eof and u.broken,
+                .in = u.len != 0 or no_more_in,
+                .out = room,
+                .rdhup = no_more_in,
+                .hup = no_more_in and no_more_out,
+                .err = u.reset,
             };
         },
     }
