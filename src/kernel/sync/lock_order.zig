@@ -34,10 +34,18 @@ pub const Rank = enum(u8) {
     /// A network card's receive queue (`virtio_net.zig`): held while it
     /// gives a frame to the stack.
     net_rx,
-    /// The network stack's state (`net/stack.zig`): taken with a frame
-    /// in hand, held while it sends (the card's transmit queue is a
-    /// condition lock, after it).
+    /// One TCP connection (`net/stack.zig`): its protocol state and
+    /// buffers, its wait queue. Never two at once; a segment from one to
+    /// another goes through a loopback queue.
+    net_conn,
+    /// The network stack's tables and the rest of its state
+    /// (`net/stack.zig`): taken with a frame in hand, and inside a
+    /// connection's lock to find, add or remove one.
     net_stack,
+    /// One CPU's loopback queue (`net/stack.zig`): held only to put a
+    /// datagram in or take one out. The card's transmit queue is a
+    /// condition lock, after it.
+    net_loop,
     /// A condition some thread waits for, with the wait queue for it: the
     /// keyboard buffer, a mutex's owner. The default.
     condition,
@@ -84,7 +92,7 @@ pub const Stack = extern struct {
     len: u32 = 0,
 
     /// More than the deepest nesting the lock order allows for.
-    pub const capacity = 24;
+    pub const capacity = 28;
 
     pub const PushError = error{
         /// The lock's rank is not higher than that of the innermost lock held.
