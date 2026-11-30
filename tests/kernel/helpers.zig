@@ -2820,15 +2820,17 @@ pub fn networkRxFlood() u32 {
         if (got >= FLOOD_COUNT or clock.nanos() - last_at > 500 * std.time.ns_per_ms) break;
     }
     floodSpinnerStop(rx_affinity);
-    // The counts are read with the card's thread at rest: a frame that is
-    // not the flood's (the host's ARP, a late datagram) may have it in the
-    // middle of a round just now, its interrupt off and not yet on again,
-    // which is no "off with no on" (seen once in seven runs under KVM on
-    // a busy machine, 2026-11-30). One that stays off fails below.
+    // The counts are read with the card's thread at rest, and the offs
+    // and ons compared as they stand since boot, not since `before`: the
+    // thread may have been in the middle of a round when `before` was
+    // read (the reply to the ping above had just come in: its interrupt
+    // off, and not yet on again), and then one more on than off follows
+    // however long one waits (check 15, one run in seven under KVM on a
+    // busy machine, 2026-11-30). At rest the two are equal.
     var after = virtio_net.stats;
     const settled_by = clock.nanos() + 2 * std.time.ns_per_s;
     while (clock.nanos() < settled_by) {
-        if (virtio_net.interruptOn() and after.irq_off - before.irq_off == after.irq_on - before.irq_on) break;
+        if (virtio_net.interruptOn() and after.irq_off == after.irq_on) break;
         timer.sleepTicks(1);
         after = virtio_net.stats;
     }
@@ -2843,7 +2845,7 @@ pub fn networkRxFlood() u32 {
     if (after.budget_spent == before.budget_spent) return 12; // no round stopped at the budget
     if (after.most_in_round > virtio_net.BUDGET) return 13;
     if (after.rounds - before.rounds < frames / virtio_net.BUDGET) return 14;
-    if (after.irq_off - before.irq_off != after.irq_on - before.irq_on) return 15; // an off with no on
+    if (after.irq_off != after.irq_on) return 15; // an off with no on
     if (after.irq_off == before.irq_off) return 16;
     if (!virtio_net.interruptOn()) return 17;
     if (interrupts * 4 > frames) return 18; // not fewer interrupts than frames
