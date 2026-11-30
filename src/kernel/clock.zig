@@ -68,17 +68,48 @@ fn invariantTsc() bool {
     return cpu.cpuid(0x8000_0007, 0).edx & (1 << 8) != 0;
 }
 
+/// The TSC and the HPET read at one moment, as nearly as can be: the HPET
+/// read between two readings of the TSC, taken as read halfway between
+/// them, and again (up to 64 times) while those two are more than 20 µs
+/// apart; the closest of all is kept. The readings are not one
+/// instruction: reading the HPET leaves a virtual machine, and its host
+/// can keep the CPU stopped there for a millisecond and more. Read once,
+/// one after the other, such a stop at either end of the 50 ms measured
+/// put the TSC's rate off by 2% and more for the whole run (the clocks
+/// test, which compares the clock with the HPET to 0.5%, failed so in CI
+/// now and then, 2026-11-30).
+fn tscBesideHpet() struct { tsc: u64, hpet: u64 } {
+    var best_tsc: u64 = 0;
+    var best_hpet: u64 = 0;
+    var best_gap: u64 = std.math.maxInt(u64);
+    for (0..64) |_| {
+        const t0 = rdtsc();
+        const h = hpet.nanos();
+        const t1 = rdtsc();
+        const gap = t1 -% t0;
+        if (gap < best_gap) {
+            best_gap = gap;
+            best_tsc = t0 +% gap / 2;
+            best_hpet = h;
+        }
+        // (In cycles, the rate not being known yet: 20 µs at 4 GHz and
+        // more at less, which is as good.)
+        if (best_gap <= 80_000) break;
+    }
+    return .{ .tsc = best_tsc, .hpet = best_hpet };
+}
+
 /// Calibrate the TSC against the HPET (over 50 ms), and read the RTC.
 /// Once, on the boot CPU, after `hpet.init`.
 pub fn init() void {
     {
-        const t0 = rdtsc();
-        const h0 = hpet.nanos();
+        const a = tscBesideHpet();
         hpet.sleepNs(50_000_000);
-        const t1 = rdtsc();
-        const h1 = hpet.nanos();
-        const ticks = t1 -% t0;
-        const ns = h1 - h0;
+        const b = tscBesideHpet();
+        const t1 = b.tsc;
+        const h1 = b.hpet;
+        const ticks = b.tsc -% a.tsc;
+        const ns = b.hpet - a.hpet;
         // The rate, whether or not the TSC can be the clock: what the
         // counters of CPU time, kept in TSC cycles, are turned into time
         // with (`cycleHz`).

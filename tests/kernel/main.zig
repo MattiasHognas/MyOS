@@ -1639,7 +1639,19 @@ var expect_cpus: usize = 1;
 fn cpus() TestError!void {
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
-    try expectChecks("CPU", helpers.cpuChecks(expect_cpus));
+    const failed = helpers.cpuChecks(expect_cpus);
+    if (failed == 9 or failed == 10) {
+        // A sleep of ten ticks that was not ten: how long, and by whose
+        // timer interrupt it ended.
+        const seen = helpers.cpu_sleep_seen;
+        report("the sleep of 10 ticks took (ticks)", seen.ticks);
+        report("and by the HPET (ms)", seen.ms);
+        report("ended by the timer interrupt of CPU", seen.fired_on);
+        report("which came this long after its tick (us)", seen.fired_late_us);
+        report("the sleeper woke on CPU", seen.woke_on);
+        report("the timers count per ms", seen.apic_per_ms);
+    }
+    try expectChecks("CPU", failed);
 }
 
 /// What a Linux program relies on at startup and in its first calls: the

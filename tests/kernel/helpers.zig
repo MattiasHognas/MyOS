@@ -4698,6 +4698,13 @@ pub fn swapgsFences() u32 {
 /// with no lock left held; only the boot CPU runs threads, and time
 /// advances once per tick however many CPUs there are. The other CPUs must
 /// be parked (`setOthersParked`). Must be called with interrupts on. Returns 0, or the number of the first failing check.
+/// What `cpuChecks` saw of its sleep of ten ticks, for the report of its
+/// checks 9 and 10: how long it took by the ticks and by the HPET, the
+/// CPU whose timer interrupt ended it and how long after the tick that
+/// interrupt came, the CPU the sleeper woke on, and the rate the CPUs'
+/// timers were measured at.
+pub var cpu_sleep_seen: struct { ticks: u64 = 0, ms: u64 = 0, fired_on: usize = 0, fired_late_us: u64 = 0, woke_on: usize = 0, apic_per_ms: u64 = 0 } = .{};
+
 pub fn cpuChecks(want: usize) u32 {
     if (!interruptsOn()) return 1;
     const n = percpu.count();
@@ -4774,6 +4781,14 @@ pub fn cpuChecks(want: usize) u32 {
     timer.sleepTicks(10);
     const ticks = timer.now() - t0;
     const ms = (hpet.nanos() - ns0) / 1_000_000;
+    cpu_sleep_seen = .{
+        .ticks = ticks,
+        .ms = ms,
+        .fired_on = timer.fired_on,
+        .fired_late_us = timer.fired_late_ns / 1000,
+        .woke_on = percpu.current().id,
+        .apic_per_ms = apic.ticks_per_ms,
+    };
     if (ticks < 10 or ticks > 13) return 9;
     if (ms < 100 or ms > 100 + 10 * 5) return 10; // 10 ms a tick: nobody else advanced it
     for (0..n) |i| {
