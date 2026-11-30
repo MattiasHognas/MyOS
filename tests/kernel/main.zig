@@ -343,6 +343,23 @@ fn socketsProgram() TestError!void {
     try expectFootprint(memory);
 }
 
+/// `SO_REUSEPORT` from ring 3: listeners sharing a port, connections
+/// spread over them and none lost when one closes; and a connection
+/// shared by three processes, one closing it while the others wait in it.
+fn reusePortProgram() TestError!void {
+    // (TIME-WAIT shortened, as for `/test/sockets`.)
+    root.kernel.net.stack.tcp_config.time_wait = 200;
+    defer root.kernel.net.stack.tcp_config = .{};
+    _ = helpers.runProgram("/test/reuseport"); // warm up: the heap may grow
+    try check(helpers.networkTcpSettled());
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/reuseport") orelse return error.Failed;
+    if (code != 0) report("/test/reuseport failed check", code);
+    try check(code == 0);
+    try check(helpers.networkTcpSettled());
+    try expectFootprint(memory);
+}
+
 /// A web server written in Go (`net/http`), unmodified, reached from the
 /// host: the fixture listens on port 8080, tells the test's peer so over
 /// a connection it makes itself, and the peer fetches two pages through
@@ -3616,6 +3633,7 @@ fn runCases() noreturn {
         .{ .name = "TCP follows its next hop: a gratuitous ARP, an entry pushed out of the cache, a new gateway; ARP asked again when nothing gets through", .func = tcpNextHop },
         .{ .name = "UDP to a closed port: ICMP port unreachable (never to a broadcast, limited in rate), ECONNREFUSED on a connected socket", .func = networkUdpRefused },
         .{ .name = "sockets: listen, accept, connect, data, poll and epoll, refusals, over loopback and to the host (ring 3)", .func = socketsProgram },
+        .{ .name = "SO_REUSEPORT: listeners sharing a port, connections spread over them, none lost when one closes; a connection shared by three processes (ring 3)", .func = reusePortProgram },
         .{ .name = "UDP longer than a frame: whole over loopback, in fragments to the host and back, put together in any order, dropped on overlap", .func = networkUdpLarge },
         .{ .name = "the network as a grant: only what was allowed, for a process and its children; never widened (ring 3)", .func = networkGrant },
         .{ .name = "Unix-domain sockets: pairs, paths and abstract names, datagrams, credentials, epoll (ring 3)", .func = unixSockets },

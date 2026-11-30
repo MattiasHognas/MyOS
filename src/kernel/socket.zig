@@ -290,7 +290,8 @@ pub fn bind(s: *Socket, addr: Ip, port: u16) ?E {
         s.bound = true;
         return null;
     }
-    if (port != 0 and stack.tcpListening(port)) return .ADDRINUSE;
+    // (With `SO_REUSEPORT`, a port others listen on with it too.)
+    if (port != 0 and !stack.tcpMayListen(port, addr, s.reuse_port)) return .ADDRINUSE;
     s.addr = addr;
     s.port = port;
     s.bound = true;
@@ -319,7 +320,7 @@ pub fn listen(s: *Socket, backlog: u64) ?E {
     var tries: usize = 0;
     const l = while (true) : (tries += 1) {
         const port = if (s.port != 0) s.port else stack.tcpFreePort();
-        if (stack.tcpListen(port, s.addr)) |l| {
+        if (stack.tcpListenShared(port, s.addr, s.reuse_port)) |l| {
             s.port = port;
             break l;
         } else |e| {

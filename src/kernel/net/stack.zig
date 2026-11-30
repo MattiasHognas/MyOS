@@ -1238,7 +1238,7 @@ const BUFFER = 64 * 1024;
 /// server that opens and closes many needs many; when they are all
 /// taken, the oldest TIME-WAIT nobody holds gives its slot up.)
 const MAX_CONNECTIONS = 1024;
-const MAX_LISTENERS = 8;
+const MAX_LISTENERS = 32;
 /// The most connections a listener's queue holds, whatever `listen` asks
 /// for (Linux's limit, `somaxconn`, is 4096), and what it holds when
 /// nothing was asked (`tcpListen`).
@@ -1299,10 +1299,11 @@ pub const Conn = struct {
     /// Nobody holds it any more: it leaves the tables when the protocol
     /// is done. Written with both locks held, so read with either.
     orphan: bool = false,
-    /// The listener it came to, until a program accepts it. It is only
-    /// ever cleared once set (and set before anything can find it), so a
-    /// connection may look at it without the stack's lock to know
-    /// whether it has to take it.
+    /// The listener it came to, until a program accepts it. Once set
+    /// (before anything can find it) it is only ever cleared, or moved to
+    /// another listener of its group (`tcpUnlisten`), so a connection may
+    /// look at it without the stack's lock to know whether it has to
+    /// take it.
     listener: ?*Listener = null,
     /// While queued: open (or closed by the peer since), to be accepted;
     /// as its last `tcpPump` found it.
@@ -1338,6 +1339,9 @@ pub const Listener = struct {
     /// How many connections have come to be there to accept, ever: what
     /// its socket counts edges by for `epoll` (`tcpArrivedLocked`).
     arrived: u64 = 0,
+    /// It shares its port with others that asked to (`SO_REUSEPORT`):
+    /// each new connection goes to one of them (`findListenerFor`).
+    reuse_port: bool = false,
     /// Told when a connection may be there to accept (as `Conn.on_change`),
     /// with the stack's lock held.
     on_change: ?*const fn (ctx: usize) void = null,
@@ -1432,14 +1436,20 @@ fn initialSequence(local: tcp.Endpoint, remote: tcp.Endpoint) u32 {
     return @as(u32, @truncate(hash)) +% @as(u32, @truncate(clock.nanos() / 64));
 }
 
-/// The bucket of `conn_buckets` for a connection of these two ends.
-fn connBucket(local: tcp.Endpoint, remote: tcp.Endpoint) usize {
+/// A keyed hash of a connection's two ends: nobody who does not know the
+/// key can pick ends that hash alike.
+fn endsHash(local: tcp.Endpoint, remote: tcp.Endpoint) u64 {
     var ends: [12]u8 = undefined;
     std.mem.writeInt(u32, ends[0..4], local.addr, .little);
     std.mem.writeInt(u32, ends[4..8], remote.addr, .little);
     std.mem.writeInt(u16, ends[8..10], local.port, .little);
     std.mem.writeInt(u16, ends[10..12], remote.port, .little);
-    return @intCast(std.hash.SipHash64(1, 3).toInt(&ends, &hash_secret) % CONN_BUCKETS);
+    return std.hash.SipHash64(1, 3).toInt(&ends, &hash_secret);
+}
+
+/// The bucket of `conn_buckets` for a connection of these two ends.
+fn connBucket(local: tcp.Endpoint, remote: tcp.Endpoint) usize {
+    return @intCast(endsHash(local, remote) % CONN_BUCKETS);
 }
 
 /// For tests: the bucket a connection of these ends is in, to make
@@ -1497,10 +1507,59 @@ fn findListener(port: u16) ?*Listener {
     return null;
 }
 
-/// The listener on `port` that takes what comes to the address `to`.
-fn findListenerFor(port: u16, to: Ip) ?*Listener {
-    const l = findListener(port) orelse return null;
-    return if (l.addr == 0 or l.addr == to) l else null;
+/// The listener on `port` that takes a connection from `remote` to the
+/// address `to`. Of several that share the port (`SO_REUSEPORT`), the
+/// one a keyed hash of the two ends picks, as Linux's
+/// `reuseport_select_sock` does: each connection to one of them, and
+/// the connections spread over all of them, a SYN and the ACK that
+/// brings its cookie back to the same one while they stay the same.
+fn findListenerFor(port: u16, to: Ip, remote: tcp.Endpoint) ?*Listener {
+    var n: u64 = 0;
+    var at = listenBucket(port).*;
+    while (at) |l| : (at = l.hash_next) {
+        if (l.port == port and (l.addr == 0 or l.addr == to)) n += 1;
+    }
+    if (n == 0) return null;
+    var pick = endsHash(.{ .addr = to, .port = port }, remote) % n;
+    at = listenBucket(port).*;
+    while (at) |l| : (at = l.hash_next) {
+        if (l.port != port or (l.addr != 0 and l.addr != to)) continue;
+        if (pick == 0) return l;
+        pick -= 1;
+    }
+    unreachable;
+}
+
+/// Where `cn`, waiting at `l`, goes when `l` closes: another listener of
+/// its group (`SO_REUSEPORT`, the same port and address) with room in
+/// its queue, the one its SYN would go to now if that one has room (so
+/// they spread as new ones do), else the first with room; null if there
+/// is none. `l` is out of its chain already. With the stack's lock held.
+fn groupMate(l: *const Listener, cn: *const Conn) ?*Listener {
+    if (!l.reuse_port) return null;
+    if (findListenerFor(l.port, cn.c.local.addr, cn.c.remote)) |to| {
+        if (to.reuse_port and to.addr == l.addr and freePlace(to) != null) return to;
+    }
+    var at = listenBucket(l.port).*;
+    while (at) |one| : (at = one.hash_next) {
+        if (one != l and one.port == l.port and one.addr == l.addr and one.reuse_port and freePlace(one) != null) return one;
+    }
+    return null;
+}
+
+/// Whether a socket may listen on `port` at `addr`: nothing listens there,
+/// or only listeners that share it (`SO_REUSEPORT`) at the same address,
+/// and the socket asks to share it too. As Linux, every one of them must
+/// have asked; which programs may listen on a port at all is the
+/// network grant's to say (12.0), where Linux also wants the same user.
+/// With the stack's lock held.
+fn mayListen(port: u16, addr: Ip, reuse_port: bool) bool {
+    var at = listenBucket(port).*;
+    while (at) |l| : (at = l.hash_next) {
+        if (l.port != port) continue;
+        if (!reuse_port or !l.reuse_port or l.addr != addr) return false;
+    }
+    return true;
 }
 
 /// A free slot with buffers of its own; with none free, the slot of the
@@ -1979,7 +2038,7 @@ fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
         var reopen = false;
         if (cn.c.takesNewSyn(s)) {
             const st = lock.acquire();
-            reopen = cn.orphan and findListenerFor(s.dst_port, p.dst) != null;
+            reopen = cn.orphan and findListenerFor(s.dst_port, p.dst, remote) != null;
             lock.release(st);
         }
         if (reopen) {
@@ -2006,7 +2065,7 @@ fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
 /// with a reset.
 fn noConnection(p: packet.Ipv4, s: tcp.Segment, local: tcp.Endpoint, remote: tcp.Endpoint, from: ?packet.Mac) Taken {
     if (s.flags.syn and !s.flags.ack and !s.flags.rst) {
-        if (findListenerFor(s.dst_port, p.dst)) |l| {
+        if (findListenerFor(s.dst_port, p.dst, remote)) |l| {
             const place = freePlace(l) orelse {
                 drop();
                 return .done;
@@ -2029,7 +2088,7 @@ fn noConnection(p: packet.Ipv4, s: tcp.Segment, local: tcp.Endpoint, remote: tcp
         }
     }
     if (s.flags.ack and !s.flags.syn and !s.flags.rst) {
-        if (findListenerFor(s.dst_port, p.dst)) |l| {
+        if (findListenerFor(s.dst_port, p.dst, remote)) |l| {
             if (cookieAck(l, local, remote, s, from)) |t| return t;
         }
     }
@@ -2153,17 +2212,32 @@ pub fn tcpConnect(dst: Ip, port: u16, ms: u64) TcpError!*Conn {
 /// Take connections that come to `port` at the address `addr` (0: at any
 /// of ours).
 pub fn tcpListen(port: u16, addr: Ip) TcpError!*Listener {
+    return tcpListenShared(port, addr, false);
+}
+
+/// `tcpListen`, sharing the port with other listeners that asked to, at
+/// the same address, if `reuse_port` (`SO_REUSEPORT`): each new
+/// connection goes to one of them, by a hash of its two ends.
+pub fn tcpListenShared(port: u16, addr: Ip, reuse_port: bool) TcpError!*Listener {
     const held = lock.acquire();
     defer unlock(held);
-    if (findListener(port) != null) return error.PortTaken;
+    if (!mayListen(port, addr, reuse_port)) return error.PortTaken;
     for (&listeners) |*l| {
         if (l.used) continue;
         const head = listenBucket(port);
-        l.* = .{ .port = port, .addr = addr, .used = true, .hash_next = head.* };
+        l.* = .{ .port = port, .addr = addr, .reuse_port = reuse_port, .used = true, .hash_next = head.* };
         head.* = l;
         return l;
     }
     return error.TooMany;
+}
+
+/// Whether a socket may listen on `port` at `addr` (`mayListen`), for
+/// `bind`.
+pub fn tcpMayListen(port: u16, addr: Ip, reuse_port: bool) bool {
+    const held = lock.acquire();
+    defer unlock(held);
+    return mayListen(port, addr, reuse_port);
 }
 
 /// A connection in `l`'s queue that is open (or was, and the peer has
@@ -2226,16 +2300,30 @@ pub fn tcpUnlisten(l: *Listener) void {
         }
     }
     while (true) {
-        // One at a time: out of the queue under the stack's lock, then
-        // reset under its own.
+        // One at a time: out of the queue under the stack's lock; into
+        // the queue of another listener of its group if there is one
+        // with room (none is lost when one of the listeners that share a
+        // port closes: Linux resets them unless told to move them,
+        // `tcp_migrate_req`); else reset, under its own lock.
         const cn = blk: {
             const held = lock.acquire();
             defer lock.release(held);
             for (&l.queue) |*q| {
                 const one = q.* orelse continue;
                 q.* = null;
+                if (groupMate(l, one)) |to| {
+                    if (freePlace(to)) |place| {
+                        place.* = one;
+                        @atomicStore(?*Listener, &one.listener, to, .release);
+                        if (one.acceptable) {
+                            to.arrived +%= 1; // (new there: an edge for its socket)
+                            if (to.on_change) |f| f(to.ctx);
+                            _ = to.waiting.wakeOne();
+                        }
+                        continue;
+                    }
+                }
                 @atomicStore(?*Listener, &one.listener, null, .release);
-                one.orphan = true;
                 ref(one);
                 break :blk one;
             }
@@ -2243,6 +2331,12 @@ pub fn tcpUnlisten(l: *Listener) void {
             break :blk null;
         } orelse break;
         const held = connLock(cn);
+        {
+            // (Nobody holds it, nor will: written with both locks held.)
+            const st = lock.acquire();
+            defer lock.release(st);
+            cn.orphan = true;
+        }
         cn.c.abort();
         tcpPump(cn); // sends the reset, and it leaves the tables
         connUnlock(cn, held);
