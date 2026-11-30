@@ -237,9 +237,17 @@ fn tcpChanged(ctx: usize) void {
         const was = s.edges;
         s.edges = now;
         const state = now.state != was.state;
-        if (state or now.received != was.received) _ = s.in_version.fetchAdd(1, .monotonic);
-        if (state or (now.writable and (!was.writable or now.room > was.room))) _ = s.out_version.fetchAdd(1, .monotonic);
-        s.source.changed();
+        const in = state or now.received != was.received;
+        const out = state or (now.writable and (!was.writable or now.room > was.room));
+        if (in) _ = s.in_version.fetchAdd(1, .monotonic);
+        if (out) _ = s.out_version.fetchAdd(1, .monotonic);
+        // Nothing has come to be ready that was not (what is ready comes
+        // with an edge; what stops being ready needs nobody woken): who
+        // polls it is not told. (Each read and write tells this callback;
+        // waking the pollers each time woke the ASP.NET Core server's
+        // epoll thread for nothing several times a request: about 1 us a
+        // request with one connection.)
+        if (in or out) s.source.changed();
     } else changed(s); // (being taken apart: both, to be safe)
 }
 
