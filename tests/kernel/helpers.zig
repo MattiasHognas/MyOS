@@ -5694,6 +5694,457 @@ pub fn tcpSynCookies() u32 {
     return 0;
 }
 
+/// One connection over loopback from `local_port` (0: any) to the
+/// listener `l` on `port`: a few bytes each way, and the server closes
+/// first, so that its side sits out TIME-WAIT with nobody holding it.
+/// What that side had received by then (its `rcv_nxt`), or null if
+/// anything failed.
+fn connectAndClose(l: *kernel_root.kernel.net.stack.Listener, port: u16, local_port: u16) ?u32 {
+    const stack = kernel_root.kernel.net.stack;
+    const loopback = kernel_root.kernel.net.packet.ip(127, 0, 0, 1);
+    const client = stack.tcpOpen(loopback, port, local_port) catch return null;
+    stack.tcpAwaitOpen(client, 5000) catch {
+        stack.tcpClose(client);
+        return null;
+    };
+    const server = stack.tcpAccept(l, 5000) catch {
+        stack.tcpClose(client);
+        return null;
+    };
+    var buf: [16]u8 = undefined;
+    var ok = true;
+    stack.tcpWrite(client, "ask", 5000) catch {
+        ok = false;
+    };
+    ok = ok and (stack.tcpRead(server, &buf, 5000) catch 0) == 3;
+    stack.tcpWrite(server, "answer", 5000) catch {
+        ok = false;
+    };
+    stack.tcpClose(server); // first: TIME-WAIT is the server's
+    ok = ok and (stack.tcpRead(client, &buf, 5000) catch 0) == 6;
+    ok = ok and (stack.tcpRead(client, &buf, 5000) catch 1) == 0;
+    stack.tcpClose(client);
+    return if (ok) server.c.rcv_nxt else null;
+}
+
+/// Connections made and closed: a new SYN of the same two ends ends a
+/// TIME-WAIT nobody holds (and opens at once, without the second a SYN
+/// sent again would cost), an old SYN does not; and a table full of
+/// TIME-WAIT takes new connections in the slots of the oldest.
+pub fn tcpTimeWait() u32 {
+    const stack = kernel_root.kernel.net.stack;
+    if (!networkTcpSettled()) return 1;
+    const memory = heap.stats().bytes_in_use;
+    const port = stack.tcpFreePort();
+    const listener = stack.tcpListen(port, 0) catch return 2;
+    const result = timeWaitCases(listener, port);
+    stack.tcpUnlisten(listener);
+    stack.tcpEndTimeWaits();
+    if (result != 0) return result;
+    if (stack.tcpCount() != 0) return 3;
+    if (heap.stats().bytes_in_use != memory) return 4;
+    return 0;
+}
+
+/// The connection table's hash: connections whose ends fall in one
+/// bucket each find their own segments, also when one of them in the
+/// middle of the bucket's chain is gone.
+pub fn tcpHashChains() u32 {
+    const stack = kernel_root.kernel.net.stack;
+    const loopback = kernel_root.kernel.net.packet.ip(127, 0, 0, 1);
+    if (!networkTcpSettled()) return 1;
+    const memory = heap.stats().bytes_in_use;
+    const port = stack.tcpFreePort();
+    const listener = stack.tcpListen(port, 0) catch return 2;
+    const result = hashChainCases(listener, port, loopback);
+    stack.tcpUnlisten(listener);
+    stack.tcpEndTimeWaits();
+    if (result != 0) return result;
+    if (!networkTcpSettled()) return 3;
+    if (heap.stats().bytes_in_use != memory) return 4;
+    return 0;
+}
+
+/// TCP from every CPU at once (`tcpConcurrency`): what the threads share.
+const NetStress = struct {
+    port: u16 = 0,
+    listener: ?*kernel_root.kernel.net.stack.Listener = null,
+    /// Connections the server thread is to take, and has taken.
+    to_accept: usize = 0,
+    /// The threads that are done, and the first error any of them had.
+    done: usize = 0,
+    failed: Atomic(u32) = .init(0),
+    /// The listener has a half-open connection that never opens (the
+    /// flood's), so the churners' SYNs are answered with cookies.
+    flooded: Atomic(bool) = .init(false),
+    churned: Atomic(usize) = .init(0),
+};
+var net_stress: NetStress = .{};
+var net_stress_queue: WaitQueue = .{};
+const STRESS_CHURN = 120;
+const STRESS_CHURNERS = 3;
+const NET_STRESS_ROUNDS = 300;
+
+fn stressFail(code: u32) void {
+    _ = net_stress.failed.cmpxchgStrong(0, code, .acq_rel, .acquire);
+}
+
+/// Accepts every connection the churners make and answers each in its
+/// own way: an echo, closed first by the server (TIME-WAIT here) or
+/// after the client; and one in eight closed with what came unread (a
+/// reset).
+fn stressServer() void {
+    const stack = kernel_root.kernel.net.stack;
+    var buf: [64]u8 = undefined;
+    for (0..net_stress.to_accept) |i| {
+        const cn = stack.tcpAccept(net_stress.listener.?, 10_000) catch {
+            stressFail(100);
+            break;
+        };
+        if (i % 8 == 7) {
+            // Closed with the request unread: the peer is reset.
+            while ((stack.tcpPending(cn)) == 0 and stack.tcpStatus(cn).failed == null and !stack.tcpStatus(cn).peer_closed) thread.yield();
+            stack.tcpClose(cn);
+            continue;
+        }
+        var have: usize = 0;
+        while (have < buf.len) {
+            const n = stack.tcpRead(cn, buf[have..], 5000) catch break;
+            if (n == 0) break;
+            have += n;
+        }
+        if (have != buf.len) stressFail(101);
+        stack.tcpWrite(cn, &buf, 5000) catch stressFail(102);
+        if (i % 2 == 0) {
+            // The client closes first: wait for its end.
+            _ = stack.tcpRead(cn, &buf, 5000) catch {};
+        }
+        stack.tcpClose(cn);
+    }
+    signalDone(&net_stress.done, &net_stress_queue);
+}
+
+/// Connections made, used and closed, one after the other.
+fn stressChurner() void {
+    const stack = kernel_root.kernel.net.stack;
+    const loopback = kernel_root.kernel.net.packet.ip(127, 0, 0, 1);
+    var msg: [64]u8 = undefined;
+    var got: [64]u8 = undefined;
+    while (!net_stress.flooded.load(.acquire)) thread.yield();
+    defer _ = net_stress.churned.fetchAdd(1, .acq_rel);
+    for (0..STRESS_CHURN) |i| {
+        const cn = stack.tcpConnect(loopback, net_stress.port, 10_000) catch {
+            stressFail(110);
+            break;
+        };
+        for (&msg, 0..) |*b, k| b.* = @truncate(i *% 7 +% k);
+        stack.tcpWrite(cn, &msg, 5000) catch {};
+        var have: usize = 0;
+        while (have < got.len) {
+            const n = stack.tcpRead(cn, got[have..], 5000) catch break; // (a reset, one in eight)
+            if (n == 0) break;
+            have += n;
+        }
+        if (have == got.len and !std.mem.eql(u8, &got, &msg)) stressFail(111);
+        stack.tcpClose(cn);
+    }
+    signalDone(&net_stress.done, &net_stress_queue);
+}
+
+fn stressPattern(round: usize, i: usize) u8 {
+    return @truncate(round *% 13 +% i *% 31 +% (i >> 7));
+}
+
+/// Read exactly `buf.len` bytes from `cn`.
+fn readFull(cn: *kernel_root.kernel.net.stack.Conn, buf: []u8) bool {
+    const stack = kernel_root.kernel.net.stack;
+    var have: usize = 0;
+    while (have < buf.len) {
+        const n = stack.tcpRead(cn, buf[have..], 5000) catch return false;
+        if (n == 0) return false;
+        have += n;
+    }
+    return true;
+}
+
+/// A connection that stays open, both its ends this thread's, with
+/// keepalive on: data one way and back all the while, every byte checked.
+fn stressSender() void {
+    defer signalDone(&net_stress.done, &net_stress_queue);
+    const stack = kernel_root.kernel.net.stack;
+    const loopback = kernel_root.kernel.net.packet.ip(127, 0, 0, 1);
+    const l = stack.tcpListen(stack.tcpFreePort(), 0) catch return stressFail(120);
+    defer stack.tcpUnlisten(l);
+    const client = stack.tcpConnect(loopback, l.port, 5000) catch return stressFail(121);
+    defer stack.tcpClose(client);
+    const server = stack.tcpAccept(l, 5000) catch return stressFail(122);
+    defer stack.tcpClose(server);
+    stack.tcpKeepalive(server, true);
+    var out: [512]u8 = undefined;
+    var in: [512]u8 = undefined;
+    for (0..NET_STRESS_ROUNDS) |r| {
+        for (&out, 0..) |*b, i| b.* = stressPattern(r, i);
+        const from = if (r % 2 == 0) client else server;
+        const to = if (r % 2 == 0) server else client;
+        stack.tcpWrite(from, &out, 5000) catch return stressFail(123);
+        if (!readFull(to, &in)) return stressFail(124);
+        if (!std.mem.eql(u8, &in, &out)) return stressFail(125);
+    }
+}
+
+/// The unusual ends, while the others run: a connection to a peer that
+/// is not there times out; connections queued at a listener that closes
+/// are reset; an idle connection is kept by keepalive probes.
+fn stressEnds() void {
+    defer signalDone(&net_stress.done, &net_stress_queue);
+    const stack = kernel_root.kernel.net.stack;
+    const ip = kernel_root.kernel.net.packet.ip;
+    const loopback = ip(127, 0, 0, 1);
+    // Nobody there (what goes to it is lost): given up by TCP's thread.
+    if (stack.tcpConnect(ip(127, 0, 0, 2), 9, 20_000)) |cn| {
+        stack.tcpClose(cn);
+        return stressFail(130);
+    } else |e| if (e != error.TimedOut) return stressFail(131);
+    // Queued and never accepted: reset when the listener goes.
+    const l = stack.tcpListen(stack.tcpFreePort(), 0) catch return stressFail(132);
+    var queued: [4]*kernel_root.kernel.net.stack.Conn = undefined;
+    var made: usize = 0;
+    defer for (queued[0..made]) |cn| stack.tcpClose(cn);
+    for (&queued) |*cn| {
+        cn.* = stack.tcpConnect(loopback, l.port, 5000) catch break;
+        made += 1;
+    }
+    stack.tcpUnlisten(l);
+    if (made != queued.len) return stressFail(133);
+    var buf: [8]u8 = undefined;
+    for (queued[0..made]) |cn| {
+        if (stack.tcpRead(cn, &buf, 5000)) |_| return stressFail(134) else |e| if (e != error.Reset) return stressFail(135);
+    }
+    // Idle with keepalive (30 ms, as the case set it): probed and
+    // answered, still open after many of them.
+    const l2 = stack.tcpListen(stack.tcpFreePort(), 0) catch return stressFail(136);
+    defer stack.tcpUnlisten(l2);
+    const client = stack.tcpConnect(loopback, l2.port, 5000) catch return stressFail(137);
+    defer stack.tcpClose(client);
+    const server = stack.tcpAccept(l2, 5000) catch return stressFail(138);
+    defer stack.tcpClose(server);
+    stack.tcpKeepalive(client, true);
+    timer.sleepTicks(timer.msToTicks(300));
+    const st = stack.tcpStatus(client);
+    if (st.failed != null or st.closed) return stressFail(139);
+}
+
+/// UDP sockets made, bound, read from and closed over and over while
+/// another thread sends to their port all the while.
+fn stressUdpOpener() void {
+    defer signalDone(&net_stress.done, &net_stress_queue);
+    const stack = kernel_root.kernel.net.stack;
+    var buf: [64]u8 = undefined;
+    for (0..200) |_| {
+        const u = stack.udpOpen() catch return stressFail(140);
+        defer stack.udpClose(u);
+        stack.udpBindSocket(u, 0, STRESS_UDP_PORT) catch continue; // (the last one's may not be gone yet)
+        for (0..4) |_| _ = stack.udpRecv(u, &buf, false) catch {};
+    }
+}
+
+const STRESS_UDP_PORT = 47_111;
+
+/// SYNs to the churners' listener from a peer that is not there (what
+/// goes to it is lost), one every 20 ms while the churners run: there
+/// is always a half-open connection at the listener, past its limit of
+/// one, and the churners' connections are made through SYN cookies,
+/// from several CPUs at once.
+fn stressFlood() void {
+    defer signalDone(&net_stress.done, &net_stress_queue);
+    const stack = kernel_root.kernel.net.stack;
+    const ip = kernel_root.kernel.net.packet.ip;
+    var i: u16 = 0;
+    while (net_stress.churned.load(.acquire) < STRESS_CHURNERS) : (i +%= 1) {
+        stack.tcpInject(ip(127, 0, 0, 2), ip(127, 0, 0, 1), .{ .src_port = 2000 + i % 1000, .dst_port = net_stress.port, .seq = @as(u32, i) * 99_991, .flags = .{ .syn = true }, .window = 65535, .mss = 1460 });
+        net_stress.flooded.store(true, .release);
+        timer.sleepTicks(@max(timer.msToTicks(20), 1));
+    }
+}
+
+fn stressUdpSender() void {
+    defer signalDone(&net_stress.done, &net_stress_queue);
+    const stack = kernel_root.kernel.net.stack;
+    const loopback = kernel_root.kernel.net.packet.ip(127, 0, 0, 1);
+    for (0..2000) |i| {
+        const data: [32]u8 = @splat(@truncate(i));
+        stack.udpSend(loopback, 47_112, STRESS_UDP_PORT, &data) catch {};
+        if (i % 64 == 0) thread.yield();
+    }
+}
+
+/// TCP and UDP from every CPU at once, with the lock order checked all
+/// the while: connections made, used and closed by several threads (one
+/// in eight reset, half closed first by the server, so in TIME-WAIT here,
+/// some through SYN cookies) while others send on connections that stay
+/// open and a server accepts; a connection that times out, a listener
+/// closed with connections queued, keepalive probes, TIME-WAIT running
+/// out; UDP sockets made and closed while datagrams come for them. Then
+/// nothing is left and the memory is as it was.
+pub fn tcpConcurrency() u32 {
+    const stack = kernel_root.kernel.net.stack;
+    const ip = kernel_root.kernel.net.packet.ip;
+    if (!networkTcpSettled()) return 1;
+    // Warm: what the stack makes once (a CPU's loopback queue) is not
+    // counted against the case.
+    const memory = heap.stats().bytes_in_use;
+    const config = stack.tcp_config;
+    const half_open = stack.tcp_half_open_limit;
+    stack.tcp_config.time_wait = 100;
+    stack.tcp_config.rto_initial = 100;
+    stack.tcp_config.syn_retries = 2;
+    stack.tcp_config.keep_idle = 30;
+    stack.tcp_config.keep_interval = 30;
+    stack.tcp_config.keep_count = 3;
+    stack.tcp_half_open_limit = 1; // (so that some of the churners' SYNs are answered with cookies)
+    stack.tcp_lose_to = ip(127, 0, 0, 2);
+    defer {
+        stack.tcp_config = config;
+        stack.tcp_half_open_limit = half_open;
+        stack.tcp_lose_to = 0;
+    }
+    const cookies = stack.tcp_stats.cookies_taken;
+    const l = stack.tcpListen(stack.tcpFreePort(), 0) catch return 2;
+    net_stress = .{ .port = l.port, .listener = l, .to_accept = STRESS_CHURN * STRESS_CHURNERS };
+    const workers = [_]*const fn () void{ stressServer, stressSender, stressSender, stressEnds, stressUdpOpener, stressUdpSender, stressFlood, stressChurner, stressChurner, stressChurner };
+    comptime std.debug.assert(STRESS_CHURNERS == 3); // (the three above)
+    var started: usize = 0;
+    for (workers) |w| {
+        _ = thread.spawn(w, null) catch break;
+        started += 1;
+    }
+    waitForDone(&net_stress.done, started, &net_stress_queue);
+    stack.tcpUnlisten(l);
+    if (started != workers.len) return 3;
+    const failed = net_stress.failed.load(.acquire);
+    if (failed != 0) return failed;
+    if (stack.tcp_stats.cookies_taken == cookies) return 4;
+    if (!networkTcpSettled()) return 5;
+    if (heap.stats().bytes_in_use != memory) return 6;
+    return 0;
+}
+
+const CHAIN = 5;
+
+/// Over the connection `from`, 8 bytes that name `tag`, read whole at
+/// `to` and sent back: true if both came as sent.
+fn echoTag(from: *kernel_root.kernel.net.stack.Conn, to: *kernel_root.kernel.net.stack.Conn, tag: u64) bool {
+    const stack = kernel_root.kernel.net.stack;
+    var msg: [8]u8 = undefined;
+    std.mem.writeInt(u64, &msg, tag, .little);
+    stack.tcpWrite(from, &msg, 5000) catch return false;
+    var got: [8]u8 = undefined;
+    var have: usize = 0;
+    while (have < 8) {
+        const n = stack.tcpRead(to, got[have..], 5000) catch return false;
+        if (n == 0) return false;
+        have += n;
+    }
+    if (!std.mem.eql(u8, &got, &msg)) return false;
+    stack.tcpWrite(to, &got, 5000) catch return false;
+    have = 0;
+    while (have < 8) {
+        const n = stack.tcpRead(from, got[have..], 5000) catch return false;
+        if (n == 0) return false;
+        have += n;
+    }
+    return std.mem.eql(u8, &got, &msg);
+}
+
+fn hashChainCases(listener: *kernel_root.kernel.net.stack.Listener, port: u16, loopback: u32) u32 {
+    const stack = kernel_root.kernel.net.stack;
+    // Local ports whose clients' ends all fall in one bucket.
+    var ports: [CHAIN]u16 = undefined;
+    const server: kernel_root.kernel.net.packet.tcp.Endpoint = .{ .addr = loopback, .port = port };
+    ports[0] = 40_000;
+    const want = stack.tcpBucket(.{ .addr = loopback, .port = ports[0] }, server);
+    var found: usize = 1;
+    var p: u16 = 40_001;
+    while (found < CHAIN and p < 65_000) : (p += 1) {
+        if (stack.tcpBucket(.{ .addr = loopback, .port = p }, server) == want) {
+            ports[found] = p;
+            found += 1;
+        }
+    }
+    if (found < CHAIN) return 10;
+    var clients: [CHAIN]*kernel_root.kernel.net.stack.Conn = undefined;
+    var servers: [CHAIN]*kernel_root.kernel.net.stack.Conn = undefined;
+    var alive: [CHAIN]bool = @splat(false);
+    defer for (0..CHAIN) |i| if (alive[i]) {
+        stack.tcpClose(clients[i]);
+        stack.tcpClose(servers[i]);
+    };
+    for (0..CHAIN) |i| {
+        clients[i] = stack.tcpOpen(loopback, port, ports[i]) catch return 11;
+        stack.tcpAwaitOpen(clients[i], 5000) catch {
+            stack.tcpClose(clients[i]);
+            return 12;
+        };
+        servers[i] = stack.tcpAccept(listener, 5000) catch {
+            stack.tcpClose(clients[i]);
+            return 13;
+        };
+        alive[i] = true;
+        if (stack.tcpEnds(servers[i]).remote.port != ports[i]) return 14;
+    }
+    // The same ends again: taken.
+    if (stack.tcpOpen(loopback, port, ports[1])) |cn| {
+        stack.tcpClose(cn);
+        return 15;
+    } else |e| if (e != error.PortTaken) return 16;
+    // Each gets what its own peer sent; then the one in the middle of
+    // the chain goes, both its ends, and the others still find theirs.
+    for (0..CHAIN) |i| if (!echoTag(clients[i], servers[i], @as(u64, ports[i]) << 8)) return 20;
+    // (The server first: TIME-WAIT is its, and the client's end leaves
+    // the chain at once.)
+    const in_table = stack.tcpCount();
+    stack.tcpClose(servers[2]);
+    stack.tcpClose(clients[2]);
+    alive[2] = false;
+    if (stack.tcpCount() != in_table - 1) return 22;
+    for (0..CHAIN) |i| if (alive[i] and !echoTag(clients[i], servers[i], @as(u64, ports[i]) << 8 | 1)) return 21;
+    return 0;
+}
+
+fn timeWaitCases(listener: *kernel_root.kernel.net.stack.Listener, port: u16) u32 {
+    const stack = kernel_root.kernel.net.stack;
+    const loopback = kernel_root.kernel.net.packet.ip(127, 0, 0, 1);
+    const reopened = stack.tcp_stats.time_wait_reopened;
+    const recycled = stack.tcp_stats.time_wait_recycled;
+
+    // The same two ends twice: the second SYN ends the first's TIME-WAIT.
+    const local_port: u16 = 40_123;
+    _ = connectAndClose(listener, port, local_port) orelse return 10;
+    if (stack.tcpCount() != 1) return 11; // the server's side, in TIME-WAIT
+    const start = clock.nanos();
+    const received = connectAndClose(listener, port, local_port) orelse return 12;
+    if (clock.nanos() - start > 800 * std.time.ns_per_ms) return 13; // no SYN sent again
+    if (stack.tcp_stats.time_wait_reopened - reopened != 1) return 14;
+    if (stack.tcpCount() != 1) return 15;
+    // A SYN from before (below what the old connection received): not a
+    // new connection. (It is answered from TIME-WAIT; the reset that
+    // answer gets from the port nobody has now ends the wait, as on Linux.)
+    stack.tcpInject(loopback, loopback, .{ .src_port = local_port, .dst_port = port, .seq = received -% 100, .flags = .{ .syn = true }, .window = 65535 });
+    if (stack.tcp_stats.time_wait_reopened - reopened != 1 or stack.tcpCount() > 1) return 16;
+
+    // More connections than the table has slots: those in TIME-WAIT give
+    // theirs up, oldest first, and every connection is made.
+    const many = 1100;
+    for (0..many) |i| {
+        if (connectAndClose(listener, port, 0) == null) {
+            kernel_root.print("  connection {d} of {d} failed\n", .{ i, many });
+            return 20;
+        }
+    }
+    if (stack.tcp_stats.time_wait_recycled == recycled) return 21;
+    return 0;
+}
+
 // ---- The page cache (`src/kernel/pagecache.zig`) ----
 
 const pagecache = kernel_root.kernel.pagecache;

@@ -289,6 +289,26 @@ fn tcpSynCookies() TestError!void {
     try expectChecks("SYN cookies", helpers.tcpSynCookies());
 }
 
+/// Connections made and closed: TIME-WAIT ended by a new SYN of the same
+/// two ends, and given up oldest first when the table is full.
+fn tcpTimeWait() TestError!void {
+    try expectChecks("TIME-WAIT", helpers.tcpTimeWait());
+}
+
+/// TCP and UDP from several threads on every CPU at once, the lock
+/// order checked all the while (a connection's lock, the stack's, a
+/// loopback queue's): no two connections are ever locked together.
+fn tcpConcurrency() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("TCP from every CPU", helpers.tcpConcurrency());
+}
+
+/// The connection table's hash: connections that share a bucket.
+fn tcpHashChains() TestError!void {
+    try expectChecks("TCP hash chains", helpers.tcpHashChains());
+}
+
 /// A TCP connection follows its next hop: ARP's new answers, a gratuitous
 /// ARP, an entry pushed out of the cache, a new gateway.
 fn tcpNextHop() TestError!void {
@@ -319,6 +339,23 @@ fn socketsProgram() TestError!void {
         try check(status == 0);
     }
     // Every connection closed and gone, its buffers with it.
+    try check(helpers.networkTcpSettled());
+    try expectFootprint(memory);
+}
+
+/// `SO_REUSEPORT` from ring 3: listeners sharing a port, connections
+/// spread over them and none lost when one closes; and a connection
+/// shared by three processes, one closing it while the others wait in it.
+fn reusePortProgram() TestError!void {
+    // (TIME-WAIT shortened, as for `/test/sockets`.)
+    root.kernel.net.stack.tcp_config.time_wait = 200;
+    defer root.kernel.net.stack.tcp_config = .{};
+    _ = helpers.runProgram("/test/reuseport"); // warm up: the heap may grow
+    try check(helpers.networkTcpSettled());
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/reuseport") orelse return error.Failed;
+    if (code != 0) report("/test/reuseport failed check", code);
+    try check(code == 0);
     try check(helpers.networkTcpSettled());
     try expectFootprint(memory);
 }
@@ -3590,9 +3627,13 @@ fn runCases() noreturn {
         .{ .name = "DHCP: the lease renewed at T1, from anyone at T2, given up when it runs out, given back (short times)", .func = networkDhcpLease },
         .{ .name = "TCP with the host: 300 KiB out and back, a refusal, a connection from the host answered", .func = networkTcp },
         .{ .name = "TCP SYN cookies: a flood past the half-open limit keeps nothing; a connection opens through a cookie", .func = tcpSynCookies },
+        .{ .name = "TCP TIME-WAIT: ended by a new SYN of the same two ends, not an old one; a full table gives up the oldest", .func = tcpTimeWait },
+        .{ .name = "TCP connections found by a hash of their ends: five in one bucket each get their own, also with one gone from the middle", .func = tcpHashChains },
+        .{ .name = "TCP and UDP from every CPU at once: connections made, used, reset and closed while others carry data; cookies, a timeout, a listener closed with a queue, keepalive, TIME-WAIT; datagrams to sockets coming and going", .func = tcpConcurrency },
         .{ .name = "TCP follows its next hop: a gratuitous ARP, an entry pushed out of the cache, a new gateway; ARP asked again when nothing gets through", .func = tcpNextHop },
         .{ .name = "UDP to a closed port: ICMP port unreachable (never to a broadcast, limited in rate), ECONNREFUSED on a connected socket", .func = networkUdpRefused },
         .{ .name = "sockets: listen, accept, connect, data, poll and epoll, refusals, over loopback and to the host (ring 3)", .func = socketsProgram },
+        .{ .name = "SO_REUSEPORT: listeners sharing a port, connections spread over them, none lost when one closes; a connection shared by three processes (ring 3)", .func = reusePortProgram },
         .{ .name = "UDP longer than a frame: whole over loopback, in fragments to the host and back, put together in any order, dropped on overlap", .func = networkUdpLarge },
         .{ .name = "the network as a grant: only what was allowed, for a process and its children; never widened (ring 3)", .func = networkGrant },
         .{ .name = "Unix-domain sockets: pairs, paths and abstract names, datagrams, credentials, epoll (ring 3)", .func = unixSockets },

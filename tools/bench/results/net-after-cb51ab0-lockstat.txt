@@ -1,0 +1,26 @@
+# class contended wait_ns
+process_tree 29 42771
+address_space 406 104542
+descriptor_table 490435 24124120
+memory_object 2 210
+cached_pages 0 0
+fifo_table 0 0
+epoll_registry 0 0
+net_rx 0 0
+net_conn 376976 152615618
+net_stack 89985 4271023
+net_loop 9 1853
+condition 2602 344293
+condition_nested 0 0
+readiness 0 0
+epoll_ready 385466 53121641
+block_registry 0 0
+nvme_queue 0 0
+timer 52959 5219390
+scheduler 6568217 4026235462
+heap_cache 0 0
+kernel_region 642896 51807816
+page_cache 0 0
+page_allocator 0 0
+random 0 0
+console 0 0
