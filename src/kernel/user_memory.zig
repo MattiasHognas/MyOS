@@ -395,6 +395,13 @@ pub fn mmap(p: *Process, hint: u64, length: u64, prot_bits: u64, flags: u64, fil
         heap.allocator.free(copied);
     }
     if (!anonymous and share_node == null and file.?.node.ops.on_disk) {
+        // Not more than the process may have, looked at before anything
+        // is read: a mapping of a huge file must not take the machine's
+        // memory first and be refused after. (Looked at again under the
+        // lock below, where it counts.)
+        const size = vfs.sizeOf(&file.?.node);
+        const in_file = if (file.?.offset >= size) 0 else std.mem.alignForward(u64, size - file.?.offset, PAGE);
+        if (@atomicLoad(u64, &p.pages, .monotonic) +| @min(len, in_file) / PAGE > p.limits.max_pages) return abi.err(.NOMEM);
         copied = copyIn(&file.?.node, file.?.offset, len) catch |e| return switch (e) {
             error.OutOfMemory => abi.err(.NOMEM),
             error.Io => abi.err(.IO),
