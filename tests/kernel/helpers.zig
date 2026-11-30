@@ -347,6 +347,7 @@ pub fn waitUntilGone(p: *process.Process) u64 {
     var tries: usize = 0;
     while (@atomicLoad(u32, &p.refs, .monotonic) != 1) : (tries += 1) {
         if (tries >= 100_000 and (timer.now() >= deadline or tries >= 20_000_000)) break;
+        answerOtherCpus();
         thread.yield();
     }
     process.release(p);
@@ -1738,8 +1739,23 @@ fn settle() void {
     // the next part of the case is measured.
     while (!settled()) : (tries += 1) {
         if (tries >= 100_000 and (timer.now() >= deadline or tries >= 20_000_000)) return;
+        answerOtherCpus();
         thread.yield();
     }
+}
+
+/// For a loop that waits with interrupts off (the test thread has them
+/// off unless a case turns them on): do what other CPUs have asked of
+/// this one. Freeing a thread's kernel stack can need every CPU to drop
+/// a mapping; the CPU doing that waits, holding the kernel stacks' lock,
+/// until all have. A loop here that waits for that very thread to be
+/// freed, and never answers, waits for itself: until it gives up, which
+/// is longer than another CPU waits for that lock before it calls it
+/// stuck (seen in CI 2026-11-30: "spinlock: stuck", in `kstack.free`).
+/// The kernel's own waits with interrupts off answer the same way
+/// (`ipi.poll` in the spinlock's wait).
+fn answerOtherCpus() void {
+    if (cpu.readFlags() & RFLAGS_IF == 0) ipi.poll();
 }
 
 /// Whether no thread is on its way out. The counts are read in the order
