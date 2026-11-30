@@ -285,7 +285,7 @@ pub const Access = struct {
 ///    with an `munmap` meanwhile) and the lock is let go.
 /// 2. With interrupts on and no lock held, a zeroed page is filled from
 ///    the file (its reads may sleep, and a block not cached is read by
-///    `blockfs`'s reader thread); past the file's end, or if the file
+///    the page cache's I/O threads); past the file's end, or if the file
 ///    cannot be read, the fault is `PastEnd` (`SIGBUS`).
 /// 3. Under the lock again everything is looked at anew: if the address
 ///    is no longer in a region of that file at that offset, or allows

@@ -17,6 +17,7 @@ const BLOCKS = 512;
 const Run = struct {
     events: std.ArrayList(replay.Event) = .empty,
     blocks: std.ArrayList(*[replay.BLOCK]u8) = .empty,
+    req: u32 = 0,
 
     fn deinit(r: *Run) void {
         for (r.blocks.items) |b| std.testing.allocator.destroy(b);
@@ -24,13 +25,25 @@ const Run = struct {
         r.events.deinit(std.testing.allocator);
     }
 
+    /// Blocks written each as a request of its own.
     fn write(r: *Run, lba: u64, data: []const u8) !void {
         for (0..data.len / replay.BLOCK) |i| {
-            const b = try std.testing.allocator.create([replay.BLOCK]u8);
-            try r.blocks.append(std.testing.allocator, b);
-            @memcpy(b, data[i * replay.BLOCK ..][0..replay.BLOCK]);
-            try r.events.append(std.testing.allocator, .{ .write = .{ .lba = lba + i, .data = b } });
+            r.req += 1;
+            try r.block(lba + i, data[i * replay.BLOCK ..][0..replay.BLOCK]);
         }
+    }
+
+    /// Blocks written as one request.
+    fn request(r: *Run, lba: u64, data: []const u8) !void {
+        r.req += 1;
+        for (0..data.len / replay.BLOCK) |i| try r.block(lba + i, data[i * replay.BLOCK ..][0..replay.BLOCK]);
+    }
+
+    fn block(r: *Run, lba: u64, data: []const u8) !void {
+        const b = try std.testing.allocator.create([replay.BLOCK]u8);
+        try r.blocks.append(std.testing.allocator, b);
+        @memcpy(b, data);
+        try r.events.append(std.testing.allocator, .{ .write = .{ .lba = lba, .data = b, .req = r.req } });
     }
 
     fn flush(r: *Run) !void {
@@ -92,6 +105,98 @@ test "the log is read as the test kernel prints it" {
     try expect(events[1] == .flush);
     try std.testing.expectError(error.NoRecord, replay.parse(arena.allocator(), "nothing\n"));
     try std.testing.expectError(error.BadLine, replay.parse(arena.allocator(), "MYOS_REC BEGIN\nMYOS_REC W 1 zz\n"));
+}
+
+test "a request's blocks are one request; a lone block is a request of its own" {
+    var hex: [2 * replay.BLOCK]u8 = undefined;
+    var block: [replay.BLOCK]u8 = @splat(7);
+    _ = std.fmt.bufPrint(&hex, "{x}", .{&block}) catch unreachable;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(std.testing.allocator);
+    const a = std.testing.allocator;
+    try text.appendSlice(a, "MYOS_REC BEGIN\nMYOS_REC R 2\n");
+    for ([_][]const u8{ "MYOS_REC W 5 ", "MYOS_REC W 6 ", "MYOS_REC W 9 " }, 0..) |head, i| {
+        try text.appendSlice(a, head);
+        try text.appendSlice(a, &hex);
+        try text.appendSlice(a, "\n");
+        if (i == 1) try text.appendSlice(a, "some other line\n");
+    }
+    try text.appendSlice(a, "MYOS_REC F\nMYOS_REC END\n");
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const events = try replay.parse(arena.allocator(), text.items);
+    try expectEqual(4, events.len);
+    try expectEqual(events[0].write.req, events[1].write.req);
+    try expect(events[2].write.req != events[1].write.req);
+    // A request cut short by a flush, or by the end, is a bad record.
+    try std.testing.expectError(error.BadLine, replay.parse(arena.allocator(), "MYOS_REC BEGIN\nMYOS_REC R 2\nMYOS_REC F\n"));
+    try std.testing.expectError(error.BadLine, replay.parse(arena.allocator(), "MYOS_REC BEGIN\nMYOS_REC R 0\n"));
+}
+
+/// Blocks 100 .. 102 are one request, 200 another and 300 .. 315 a
+/// third: what a check refuses (`refused`).
+const Refused = enum { end_without_start, third_without_first };
+var refused: Refused = .end_without_start;
+
+fn checkOrder(_: *anyopaque, state: []const u8, _: []const u8) bool {
+    const has = struct {
+        fn f(s: []const u8, lba: usize) bool {
+            return s[lba * replay.BLOCK] != 0;
+        }
+    }.f;
+    return switch (refused) {
+        // The last block of the first request without either before it.
+        .end_without_start => !(has(state, 102) and !has(state, 100) and !has(state, 101)),
+        // Any of the third request without any of the first.
+        .third_without_first => !((has(state, 300) or has(state, 315)) and !has(state, 100) and !has(state, 101) and !has(state, 102)),
+    };
+}
+
+fn exploreOrder(r: *Run) !replay.Result {
+    const image = try std.testing.allocator.alloc(u8, BLOCKS * replay.BLOCK);
+    defer std.testing.allocator.free(image);
+    @memset(image, 0);
+    var dummy: u8 = 0;
+    return replay.explore(std.testing.allocator, image, r.events.items, &dummy, checkOrder);
+}
+
+fn orderRun(r: *Run, grouped: bool) !void {
+    var data: [16 * replay.BLOCK]u8 = @splat(1);
+    if (grouped) {
+        try r.request(100, data[0 .. 3 * replay.BLOCK]);
+        try r.request(200, data[0..replay.BLOCK]);
+        try r.request(300, &data);
+    } else {
+        try r.write(100, data[0 .. 3 * replay.BLOCK]);
+        try r.write(200, data[0..replay.BLOCK]);
+        try r.write(300, &data);
+    }
+}
+
+test "a long epoch's requests: torn from the end, and done out of order" {
+    // 20 blocks in three requests: more than every subset can try.
+    for ([_]Refused{ .end_without_start, .third_without_first }) |what| {
+        refused = what;
+        var by_blocks: Run = .{};
+        defer by_blocks.deinit();
+        try orderRun(&by_blocks, false);
+        try by_blocks.flush();
+        // Block by block (prefixes, one missing), neither is reached.
+        const plain = try exploreOrder(&by_blocks);
+        try expectEqual(0, plain.failures);
+        try expectEqual(0, plain.request_subsets + plain.torn_requests);
+        // By requests, both are.
+        var grouped: Run = .{};
+        defer grouped.deinit();
+        try orderRun(&grouped, true);
+        try grouped.flush();
+        const res = try exploreOrder(&grouped);
+        try expect(res.failures > 0);
+        // Subsets of three requests but the three prefixes and none: 4;
+        // suffixes of the 3- and 16-block ones, with the rest and without.
+        try expectEqual(4, res.request_subsets);
+        try expectEqual(2 * (2 + 15), res.torn_requests);
+    }
 }
 
 test "every subset of a short epoch is tried" {

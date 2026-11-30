@@ -16,6 +16,14 @@
 //! once. After a pass, if the machine is short of memory, it drops clean
 //! pages (`trim`).
 //!
+//! **The I/O threads** (`ioThread`, `ioThreadsFor`: two per CPU, two to
+//! eight) do the requests of many pages (`pagecache_core.Run`): reads of
+//! missing pages and read-ahead, write-backs of neighbours, flushes. Each
+//! waits for the driver on its own stack, so several requests are in
+//! flight at once (one per thread, on the NVMe queue of the thread's
+//! CPU), and a thread deep in a filesystem waits only for a page's state.
+//! A block device's object keeps a read-ahead table (`Slot.readahead`).
+//!
 //! **Memory** is bounded: at most a quarter of the machine's pages, and
 //! below Linux's low watermark of free memory (`min_free_kbytes` and a
 //! quarter more) clean pages are dropped before new ones are taken. The
@@ -42,6 +50,7 @@ const pmm = @import("pmm.zig");
 const heap = @import("heap.zig");
 const thread = @import("thread.zig");
 const timer = @import("timer.zig");
+const acpi = @import("../firmware/acpi.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
 const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
 
@@ -64,8 +73,25 @@ const Env = struct {
     worker: WaitQueue = .{},
     /// A writer passed the background threshold: a pass now.
     kicked: bool = false,
+    /// The requests waiting for an I/O thread (`core.Run.next`), first
+    /// in first out, and the I/O threads waiting for one; how many threads
+    /// there are.
+    io_head: ?*core.Run = null,
+    io_tail: ?*core.Run = null,
+    io_work: WaitQueue = .{},
+    io_threads: usize = 0,
 
     pub const Held = SpinLock.Held;
+
+    /// A request for an I/O thread (`ioThread`); false if there is none.
+    pub fn submit(e: *Env, run: *core.Run) bool {
+        if (e.io_threads == 0) return false;
+        run.next = null;
+        if (e.io_tail) |t| t.next = run else e.io_head = run;
+        e.io_tail = run;
+        _ = e.io_work.wakeOne();
+        return true;
+    }
 
     pub fn lock(e: *Env) Held {
         return e.spin.acquire();
@@ -134,6 +160,7 @@ const Slot = struct {
     used: bool = false,
     dev: DeviceBacking = undefined,
     volume: core.Volume = .{},
+    readahead: core.Readahead = .{},
     obj: Object = undefined,
 };
 
@@ -158,9 +185,45 @@ pub fn defaultLimits() Limits {
 /// Set up the cache and start its write-back thread. Once, at boot,
 /// once threads can be made.
 pub fn init() void {
-    cache = Cache.init(.{}, &buckets, defaultLimits());
+    cache.initAt(.{}, &buckets, defaultLimits());
     ready = true;
     _ = thread.spawn(worker, null) catch log.warn("no write-back thread: pages are written back only by sync and by writers", .{});
+    const want = ioThreadsFor(acpi.cpu_count);
+    for (0..want) |_| {
+        _ = thread.spawn(ioThread, null) catch break;
+        const held = cache.env.lock();
+        defer cache.env.unlock(held);
+        cache.env.io_threads += 1;
+    }
+    if (cache.env.io_threads == 0) log.warn("no I/O threads: the disks are read and written on the stack of whoever asks", .{});
+}
+
+/// The I/O threads for `cpus` CPUs: two each, at least two and at most
+/// eight. Each has one request in flight at a time (the NVMe driver's
+/// calls wait), so these are the requests a disk sees at once: what read-
+/// ahead and write-back keep busy (Linux keeps more in flight per queue;
+/// this is below its depth).
+pub fn ioThreadsFor(cpus: usize) usize {
+    return std.math.clamp(2 * cpus, 2, 8);
+}
+
+/// An I/O thread: requests (`core.Run`) done, one at a time, on a stack of
+/// its own, so that a thread deep in a filesystem never waits for the
+/// driver on its own (a path walk, the VFS and a filesystem's structures
+/// leave no room for the driver's wait below them).
+fn ioThread() void {
+    while (true) {
+        const run = blk: {
+            const held = cache.env.lock();
+            defer cache.env.unlock(held);
+            while (cache.env.io_head == null) cache.env.io_work.wait(&cache.env.spin);
+            const r = cache.env.io_head.?;
+            cache.env.io_head = r.next;
+            if (cache.env.io_head == null) cache.env.io_tail = null;
+            break :blk r;
+        };
+        cache.perform(run);
+    }
 }
 
 /// The longest the thread sleeps between passes while anything is dirty,
@@ -196,7 +259,7 @@ pub fn openDevice(dev: *const blk.Device) ?*Object {
     }
     const s = free orelse return null;
     s.* = .{ .used = true, .dev = .{ .dev = dev } };
-    s.obj = .{ .backing = s.dev.backing(), .volume = &s.volume };
+    s.obj = .{ .backing = s.dev.backing(), .volume = &s.volume, .readahead = &s.readahead };
     return &s.obj;
 }
 

@@ -314,7 +314,9 @@ and 9.2 for the EROFS one). What the profiles say about each:
   waits for it (`writeOne`), so 64 MiB with its `fsync` is 16 384
   synchronous 4 KiB writes. Random reads from the disk scale the same way:
   with 4 threads 5–7 times Linux, as every miss of every thread waits in
-  the one reader's line.
+  the one reader's line. (Since then: requests of many pages, read-ahead
+  and write-back in batches; "After 11.4's requests of many pages"
+  below.)
 - **myfs with several threads: one lock per volume** (every `native_*`
   with 2 and 4 copies: the time per operation doubles with each doubling
   of copies; `native_lookup` 346–406× with 4, `native_stat` 142–148×,
@@ -377,9 +379,57 @@ and 9.2 for the EROFS one). What the profiles say about each:
   minute), and the scheduler's lock is waited for 168 000 times but for
   only 0.13 s in all. A handed-over mutex whose new owner is woken late (a
   wake-up that waits for a timer instead of an interrupt) would do this;
-  myfs and FAT32 do not show it, as their reads from the disk are made by
-  the one reader thread. Reproduced alone by
+  myfs and FAT32 do not show it, as their reads from the disk were made
+  by the one reader thread (now by the page cache's I/O threads).
+  Reproduced alone by
   `tools/bench/run.sh --myos-only --only erofs_rand_read`.
+
+**After 11.4's requests of many pages** (2026-11-30). A read that misses
+now reads the missing pages after it as one request (up to 128 KiB), and
+sequential reads are read ahead (Linux's on-demand windows, 16 KiB
+growing to 128 KiB). Write-back sends dirty neighbours as one request
+(up to 512 KiB), with up to 16 in flight per `sync`. The I/O threads (two
+per CPU, at most eight) do the requests, in place of the one reader
+thread (`pagecache_core.zig`, `pagecache.zig`). MyOS alone was run twice
+before (`tools/bench/results/disk-io-before-3065d6f.csv`) and twice after
+(`disk-io-after.csv`); Linux and MyOS were run together once after
+(`disk-io-after-linux.csv`). Times per call, one copy, the ratio with
+four last:
+
+| Benchmark | MyOS before | MyOS after | Linux | MyOS ÷ Linux | ÷ with 4 copies |
+| --- | --- | --- | --- | --- | --- |
+| `native_seq_read_cold` | 1382 µs – 1737 µs | 109 µs – 112 µs | 16.0 µs – 16.8 µs | 6.38 – 6.71 | 11.4 – 12.4 |
+| `native_seq_write` | 1433 µs – 1710 µs | 159 µs – 166 µs | 21.3 µs | 7.80 | 11.9 |
+| `native_rand_write_cold` | 110 µs – 111 µs | 38.5 µs – 40.1 µs | 9.54 µs | 4.09 | – |
+| `native_fsync_append` | 1634 µs – 1671 µs | 1443 µs – 1487 µs | 865 µs | 2.10 | 1.40 |
+| `native_rand_read_cold` | 85.9 µs | 88.7 µs – 91.7 µs | 67.2 µs | 1.32 | 6.06 |
+| `vfat_seq_read_cold` | 1292 µs – 2050 µs | 44.3 µs – 49.8 µs | 24.8 µs – 27.0 µs | 1.58 – 1.78 | 1.11 – 3.99 |
+| `vfat_seq_write` | 1281 µs – 1300 µs | 19.9 µs – 24.8 µs | 47.8 µs | 0.42 | 0.25 |
+| `vfat_rand_write_cold` | 94.5 µs – 94.8 µs | 36.2 µs – 36.9 µs | 13.3 µs | 2.79 | – |
+| `vfat_fsync_append` | 1557 µs – 1567 µs | 1430 µs – 1535 µs | 792 µs | 1.88 | 1.38 |
+| `vfat_rand_read_cold` | 92.5 µs – 96.9 µs | 94.2 µs – 98.5 µs | 61.5 µs | 1.53 | 6.67 |
+
+What is left:
+- A cold sequential read on myfs now costs what a cached one does
+  (`native_seq_read` 102 µs – 107 µs, 74×).
+- The `native_seq` set is now myfs's CPU per block (above), no longer
+  the disk. Its profile has 405 samples: `Volume.readFileBlock` 58%,
+  `writeBlockOf` 26%, and 2 samples idle.
+- With four threads, random reads from the disk still wait for each
+  other. The I/O threads would have their requests in flight together
+  (the kernel case `page cache: on the NVMe disk ...` shows it). But
+  myfs and FAT32 hold the volume's lock across the read (the 11.5 task
+  "Finer locking").
+- FAT32 now writes sequentially faster than Linux's `vfat` here, which
+  is itself twice as slow as Linux's ext4. Why has not been looked at.
+- `fsync_append` is the two flushes of a commit, not the writes.
+
+No other benchmark moved: `http_aspnet` 6.53 µs – 6.71 µs before and
+6.53 µs – 6.87 µs after, `mmap_churn` 685 ns – 771 ns and
+754 ns – 767 ns, `fork_wait` 9.75 µs – 10.2 µs and 9.35 µs – 9.45 µs.
+The before tree's `http_aspnet` was run again with the same fresh test
+fixtures as the after tree. Every run in a column is given; the host was
+a busy development machine.
 
 ## Project layout
 

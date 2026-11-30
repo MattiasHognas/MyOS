@@ -2971,6 +2971,15 @@ fn pageCacheNvme() TestError!void {
     try marksIntact();
 }
 
+/// The page cache's requests of many pages on the NVMe disk: a write of
+/// neighbours, read-ahead, readers' commands in flight together.
+fn pageCacheNvmeRuns() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("page cache's requests on NVMe", helpers.pageCacheNvmeRuns());
+    try marksIntact();
+}
+
 /// A command the controller never sees (its doorbell held back) times
 /// out, is aborted and times out again, and the reset that follows fails
 /// (the test kernel's `fail_reinit`): the controller is given up on, bus
@@ -3633,16 +3642,11 @@ const unsynced_lba = cached_lba + cached_blocks;
 /// The records' generations: the last one synced, and one more not.
 const record_synced = 6;
 
-/// Print each block written and each flush, for `tools/crash-replay`.
+/// Print each block written and each flush, for `tools/crash-replay`: a
+/// write as `R <blocks>` and then its blocks, a request's lines together
+/// (the page cache's I/O threads record at once).
 fn recordEvent(_: *anyopaque, event: root.kernel.block.recorder.Event) void {
-    switch (event) {
-        .flush => serial.puts("MYOS_REC F\n"),
-        .write => |w| for (0..w.count) |i| {
-            var line: [64 + 2 * 512]u8 = undefined;
-            const block = w.data[i * 512 ..][0..512];
-            serial.puts(std.fmt.bufPrint(&line, "MYOS_REC W {d} {x}\n", .{ w.lba + i, block }) catch unreachable);
-        },
-    }
+    helpers.printRecord("MYOS_REC", event);
 }
 
 var persist_recorder: root.kernel.block.recorder.Recorder = undefined;
@@ -3919,6 +3923,7 @@ fn runCases() noreturn {
         .{ .name = "page cache: bounded, short of memory, nothing written is lost", .func = pageCachePressure },
         .{ .name = "page cache: eight threads at once on several CPUs", .func = pageCacheParallel },
         .{ .name = "page cache: on the NVMe disk, sync ends with a flush", .func = pageCacheNvme },
+        .{ .name = "page cache: on the NVMe disk, neighbours written as one command, reads read ahead, readers' commands in flight together", .func = pageCacheNvmeRuns },
         .{
             .name = "VFS lookup",
             .func = vfsLookup,

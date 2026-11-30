@@ -29,8 +29,45 @@ const Env = struct {
     alloc_left: ?usize = null,
     /// Pages a mapping holds, and how many times.
     mapped: [8]struct { page: u64, n: u32 } = @splat(.{ .page = 0, .n = 0 }),
+    /// Requests are left for "I/O threads" (`queue`) instead of done at
+    /// once; a wait does them (all, or with `wait_does_one` the oldest
+    /// only), as the threads would while the waiter sleeps.
+    io_threads: bool = false,
+    wait_does_one: bool = false,
+    queue: [pc.RUNS]*pc.Run = undefined,
+    queued: usize = 0,
+    most_queued: usize = 0,
+    /// Waits, and waits that found nothing to do (a waiter that would
+    /// sleep for ever).
+    waits: usize = 0,
 
     pub const Held = void;
+
+    pub fn submit(e: *Env, run: *pc.Run) bool {
+        std.debug.assert(e.locked);
+        if (!e.io_threads) return false;
+        e.queue[e.queued] = run;
+        e.queued += 1;
+        e.most_queued = @max(e.most_queued, e.queued);
+        return true;
+    }
+
+    /// Do the oldest request waiting, as an I/O thread does (without the
+    /// lock); false if there is none.
+    fn doOne(e: *Env) bool {
+        std.debug.assert(!e.locked);
+        if (e.queued == 0) return false;
+        const run = e.queue[0];
+        std.mem.copyForwards(*pc.Run, e.queue[0 .. e.queued - 1], e.queue[1..e.queued]);
+        e.queued -= 1;
+        cacheOf(e).perform(run);
+        return true;
+    }
+
+    /// Do every request waiting.
+    fn drain(e: *Env) void {
+        while (e.doOne()) {}
+    }
 
     pub fn lock(e: *Env) void {
         std.debug.assert(!e.locked);
@@ -40,8 +77,18 @@ const Env = struct {
         std.debug.assert(e.locked);
         e.locked = false;
     }
-    pub fn wait(_: *Env) void {
-        @panic("one thread never waits for a busy page");
+    pub fn wait(e: *Env) void {
+        // One thread waits only for requests it left to the I/O threads.
+        std.debug.assert(e.locked);
+        e.waits += 1;
+        e.locked = false;
+        defer e.locked = true;
+        if (e.wait_does_one) {
+            if (!e.doOne()) @panic("a wait with no request to wait for");
+        } else {
+            if (e.queued == 0) @panic("a wait with no request to wait for");
+            e.drain();
+        }
     }
     pub fn wake(_: *Env) void {}
     pub fn kick(e: *Env) void {
@@ -117,6 +164,10 @@ const Env = struct {
 
 const Cache = pc.Cache(Env);
 
+fn cacheOf(e: *Env) *Cache {
+    return @fieldParentPtr("env", e);
+}
+
 const MAX_OBJECT_PAGES = 12;
 
 /// An object kept in memory that records what it was asked and fails on
@@ -139,10 +190,58 @@ const Fake = struct {
     last_write: u64 = 0,
     last_flush: u64 = 0,
 
+    /// Requests of many pages (`read_pages`, `write_pages`), and the most
+    /// pages one had.
+    read_requests: usize = 0,
+    write_requests: usize = 0,
+    largest: usize = 0,
+
     const ops: pc.Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .flush = flush, .size = sizeOf };
+    /// Read and written in runs, as a block device is.
+    const run_ops: pc.Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .flush = flush, .size = sizeOf, .read_pages = readPages, .write_pages = writePages };
 
     fn backing(f: *Fake) pc.Backing {
         return .{ .ctx = f, .ops = &ops };
+    }
+
+    fn runBacking(f: *Fake) pc.Backing {
+        return .{ .ctx = f, .ops = &run_ops };
+    }
+
+    fn readPages(ctx: *anyopaque, first: u64, pages: []const *pc.Page) block.Error!void {
+        const f: *Fake = @ptrCast(@alignCast(ctx));
+        f.read_requests += 1;
+        f.largest = @max(f.largest, pages.len);
+        if (f.fail_reads) return error.Io;
+        for (pages, 0..) |p, i| {
+            const at = (first + i) * PAGE;
+            const n: usize = if (at >= f.size) 0 else @intCast(@min(PAGE, f.size - at));
+            @memcpy(p[0..n], f.medium[@intCast(at)..][0..n]);
+            @memset(p[n..], 0);
+        }
+    }
+
+    /// As far as the first page that fails, then the error: the pages
+    /// before it landed (a request is not atomic). The cache tries a
+    /// request of several pages that failed again a page at a time, so the
+    /// pages that failed are counted there; a request of one is that page.
+    fn writePages(ctx: *anyopaque, first: u64, pages: []const *const pc.Page) block.Error!void {
+        const f: *Fake = @ptrCast(@alignCast(ctx));
+        f.write_requests += 1;
+        f.largest = @max(f.largest, pages.len);
+        f.events += 1;
+        for (pages, 0..) |p, i| {
+            const index = first + i;
+            if (f.fail_writes or f.bad_page == index) {
+                if (pages.len == 1) f.failed_now[@intCast(index)] += 1;
+                return error.Io;
+            }
+            const at = index * PAGE;
+            std.debug.assert(at < f.size);
+            const n: usize = @intCast(@min(PAGE, f.size - at));
+            @memcpy(f.medium[@intCast(at)..][0..n], p[0..n]);
+        }
+        f.last_write = f.events;
     }
 
     fn readPage(ctx: *anyopaque, index: u64, page: *pc.Page) block.Error!void {
@@ -521,7 +620,7 @@ fn checkAll(c: *Cache, fakes: []Fake, objs: []pc.Object, models: []Model, vols: 
             if (m.failed[p]) try expectEqual(pc.State.failed, state.?);
             if (state == .failed) try expect(m.failed[p]);
             // A cached page holds what the program wrote.
-            if (state != null) {
+            if (state != null and state != .filling) {
                 const e = c.find(o, p).?;
                 try expectEqualSlices(u8, m.content[at..][0..n], c.env.bytes(e.page)[0..n]);
             }
@@ -529,7 +628,12 @@ fn checkAll(c: *Cache, fakes: []Fake, objs: []pc.Object, models: []Model, vols: 
     }
 }
 
-fn randomRun(seed: u64, steps: usize) !void {
+/// How the objects of a random run are read and written: a page at a
+/// time; in runs, done at once; in runs left to "I/O threads" (done
+/// while someone waits, and now and then between steps), with read-ahead.
+const Mode = enum { pages, runs, threads };
+
+fn randomRun(seed: u64, steps: usize, mode: Mode) !void {
     var prng = std.Random.DefaultPrng.init(seed);
     const random = prng.random();
     var c = newCache(.{
@@ -546,14 +650,23 @@ fn randomRun(seed: u64, steps: usize) !void {
     var failures: [2]u64 = @splat(0);
     var flush_failures: [2]u64 = @splat(0);
     var objs: [OBJECTS]pc.Object = undefined;
-    for (&fakes, &objs, &models, 0..) |*f, *o, *m, i| {
+    var ras: [OBJECTS]pc.Readahead = @splat(.{});
+    c.env.io_threads = mode == .threads;
+    for (&fakes, &objs, &models, &ras, 0..) |*f, *o, *m, *ra, i| {
         f.* = .{ .size = random.intRangeAtMost(u64, 1, MAX_OBJECT_PAGES * PAGE) };
         random.bytes(f.medium[0..@intCast(f.size)]);
         @memcpy(m.content[0..@intCast(f.size)], f.medium[0..@intCast(f.size)]);
-        o.* = .{ .backing = f.backing(), .volume = &vols[@min(i, 1)] };
+        o.* = .{ .backing = if (mode == .pages) f.backing() else f.runBacking(), .volume = &vols[@min(i, 1)] };
+        if (mode == .threads) o.readahead = ra;
     }
     var buf: [3 * PAGE]u8 = undefined;
+    var next_read: [OBJECTS]usize = @splat(0);
+    defer if (mode == .threads) {
+        read_ahead_pages += c.counts.readahead_pages;
+    };
     for (0..steps) |_| {
+        // The I/O threads get on with what was left to them.
+        if (mode == .threads and random.boolean()) _ = c.env.doOne();
         const i = random.uintLessThan(usize, OBJECTS);
         const f = &fakes[i];
         const o = &objs[i];
@@ -561,10 +674,14 @@ fn randomRun(seed: u64, steps: usize) !void {
         const vol_index = @min(i, 1);
         const size: usize = @intCast(f.size);
         const flushes_before = f.flushes;
-        switch (random.uintLessThan(u8, 100)) {
-            0...24 => { // read
-                const off = random.uintAtMost(usize, size + 10);
-                const len = random.uintAtMost(usize, buf.len);
+        const op = random.uintLessThan(u8, 100);
+        errdefer std.debug.print("random run: seed {x}, {t}, operation {d} on object {d}\n", .{ seed, mode, op, i });
+        switch (op) {
+            0...24 => { // read; with read-ahead, often on from the last read
+                const on = mode == .threads and random.uintLessThan(u8, 3) != 0;
+                const off = if (on) next_read[i] else random.uintAtMost(usize, size + 10);
+                const len = if (on) random.intRangeAtMost(usize, 1, PAGE) else random.uintAtMost(usize, buf.len);
+                next_read[i] = if (off + len >= size) 0 else off + len;
                 const n = c.read(o, off, buf[0..len]) catch |e| blk: {
                     try expect(e == error.Io and f.fail_reads or e == error.OutOfMemory);
                     break :blk 0;
@@ -589,7 +706,9 @@ fn randomRun(seed: u64, steps: usize) !void {
                 // Failures during it (the writer's own write-backs) first,
                 // then the page written whole is no longer failed.
                 try noteFailures(&fakes, &models, &failures);
-                if (n == len and whole) m.failed[page] = false;
+                // (All of the page that is inside the object, however it
+                // was chosen.)
+                if (n == len and at == 0 and len == in_page) m.failed[page] = false;
                 // The writer was held back at the hard threshold.
                 try expect(c.dirtyNow() <= c.hardLimit() + 1);
             },
@@ -641,8 +760,12 @@ fn randomRun(seed: u64, steps: usize) !void {
         }
         try noteFailures(&fakes, &models, &failures);
         try checkAll(&c, &fakes, &objs, &models, &vols, &failures, &flush_failures);
+        // Only read-ahead is left behind, and no request is lost.
+        try expectEqual(c.env.queued, c.runsInUse());
     }
     for (&objs) |*o| c.discard(o);
+    try expectEqual(0, c.env.queued);
+    try expectEqual(0, c.runsInUse());
     try expectEqual(0, c.env.pages);
     try expectEqual(0, c.env.entries);
 }
@@ -663,9 +786,30 @@ fn noteFailures(fakes: []Fake, models: []Model, failures: []u64) !void {
 test "random sequences keep every rule" {
     var seed: u64 = 0x7061_6765;
     for (0..300) |_| {
-        try randomRun(seed, 400);
+        try randomRun(seed, 400, .pages);
         seed = seed *% 6364136223846793005 +% 1442695040888963407;
     }
+}
+
+test "random sequences keep every rule with requests of many pages" {
+    var seed: u64 = 0x7275_6e73;
+    for (0..300) |_| {
+        try randomRun(seed, 400, .runs);
+        seed = seed *% 6364136223846793005 +% 1442695040888963407;
+    }
+}
+
+/// Pages the random runs with I/O threads read ahead, all told.
+var read_ahead_pages: u64 = 0;
+
+test "random sequences keep every rule with I/O threads and read-ahead" {
+    var seed: u64 = 0x7468_7264;
+    read_ahead_pages = 0;
+    for (0..300) |_| {
+        try randomRun(seed, 400, .threads);
+        seed = seed *% 6364136223846793005 +% 1442695040888963407;
+    }
+    try expect(read_ahead_pages > 1000);
 }
 
 test "readCached reads only what is in memory, and never the object" {
@@ -841,4 +985,357 @@ test "copyIn puts a write in the cache's pages as it is, pinned until let go" {
     c.env.unshare(p0);
     c.discard(&o);
     try expect(c.consistent());
+}
+
+// ---- Read-ahead (`Readahead`) ----
+
+test "read-ahead: a sequence opens windows that grow to the most, ahead of the reader" {
+    var ra: pc.Readahead = .{};
+    const max = pc.MAX_READ_RUN;
+    // The first read: nothing yet (it may be a random one).
+    try expectEqual(@as(?pc.Readahead.Window, null), ra.access(100, 1, 10_000, max));
+    // The second in a row: a window of four pages after it.
+    try expectEqual(pc.Readahead.Window{ .first = 102, .n = 4 }, ra.access(101, 1, 10_000, max).?);
+    // Reading on into the window opens the next, after it, larger each
+    // time: 8, 16, 32, and then 32.
+    var at: u64 = 102;
+    var expect_first: u64 = 106;
+    for ([_]u64{ 8, 16, 32, 32, 32 }) |size| {
+        var opened: ?pc.Readahead.Window = null;
+        while (opened == null) : (at += 1) opened = ra.access(at, 1, 10_000, max);
+        try expectEqual(pc.Readahead.Window{ .first = expect_first, .n = size }, opened.?);
+        expect_first += size;
+    }
+    // Never past the end.
+    var end: pc.Readahead = .{};
+    _ = end.access(0, 4, 6, max);
+    try expectEqual(pc.Readahead.Window{ .first = 5, .n = 1 }, end.access(4, 1, 6, max).?);
+    try expectEqual(@as(?pc.Readahead.Window, null), end.access(5, 1, 6, max));
+    try expectEqual(@as(?pc.Readahead.Window, null), end.access(6, 1, 6, max));
+    // A large read starts with the largest window.
+    var big: pc.Readahead = .{};
+    _ = big.access(0, 16, 10_000, max);
+    try expectEqual(pc.Readahead.Window{ .first = 32, .n = 32 }, big.access(16, 16, 10_000, max).?);
+}
+
+test "read-ahead: random reads read nothing ahead; a page read again says nothing" {
+    var ra: pc.Readahead = .{};
+    var prng = std.Random.DefaultPrng.init(7);
+    var opened: usize = 0;
+    for (0..1000) |_| {
+        const page = prng.random().uintLessThan(u64, 1 << 30);
+        if (ra.access(page, 1, 1 << 31, pc.MAX_READ_RUN) != null) opened += 1;
+    }
+    try expectEqual(0, opened);
+    // Pieces of one page, read one after another: not a sequence.
+    var same: pc.Readahead = .{};
+    for (0..8) |_| try expectEqual(@as(?pc.Readahead.Window, null), same.access(40, 1, 100, pc.MAX_READ_RUN));
+}
+
+test "read-ahead: files read at once on one device are streams of their own" {
+    var ra: pc.Readahead = .{};
+    const max = pc.MAX_READ_RUN;
+    // Two files, page by page in turn, with a block of metadata read
+    // between each: both are seen as sequences.
+    var windows: [2]usize = @splat(0);
+    for (0..40) |k| {
+        for ([_]u64{ 1000, 5000 }, 0..) |base, f| {
+            if (ra.access(base + k, 1, 10_000, max) != null) windows[f] += 1;
+            _ = ra.access(7, 1, 10_000, max);
+        }
+    }
+    try expect(windows[0] >= 3 and windows[1] >= 3);
+}
+
+// ---- Requests of many pages (`Run`) ----
+
+/// A disk in memory read and written in requests of pages, which counts
+/// them and fails on command: a block device as the cache sees one.
+const RunDisk = struct {
+    bytes: []u8,
+    fail_reads: bool = false,
+    fail_writes: bool = false,
+    /// Fail writes that cover this block.
+    bad_lba: ?u64 = null,
+    read_requests: usize = 0,
+    write_requests: usize = 0,
+    flushes: usize = 0,
+    /// The order of writes and flushes: a write after the last flush is
+    /// not known to be on the medium.
+    events: u64 = 0,
+    last_write: u64 = 0,
+    last_flush: u64 = 0,
+
+    const ops: block.device.Ops = .{ .read = read, .write = write, .flush = flush, .read_pages = readPages, .write_pages = writePages };
+
+    fn device(d: *RunDisk) block.Device {
+        return .{ .name = "runs", .block_size = 512, .blocks = d.bytes.len / 512, .ctx = d, .ops = &ops };
+    }
+
+    fn of(ctx: *anyopaque) *RunDisk {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn read(ctx: *anyopaque, lba: u64, count: u32, buf: []u8) block.Error!void {
+        const d = of(ctx);
+        if (d.fail_reads) return error.Io;
+        @memcpy(buf, d.bytes[@intCast(lba * 512)..][0 .. @as(usize, count) * 512]);
+    }
+
+    fn write(ctx: *anyopaque, lba: u64, count: u32, data: []const u8) block.Error!void {
+        const d = of(ctx);
+        d.events += 1;
+        if (d.fail_writes) return error.Io;
+        if (d.bad_lba) |bad| if (bad >= lba and bad < lba + count) return error.Io;
+        @memcpy(d.bytes[@intCast(lba * 512)..][0 .. @as(usize, count) * 512], data);
+        d.last_write = d.events;
+    }
+
+    fn readPages(ctx: *anyopaque, lba: u64, count: u32, pages: []const *block.device.Page) block.Error!void {
+        const d = of(ctx);
+        d.read_requests += 1;
+        for (pages, 0..) |p, i| {
+            const k: usize = @min(8, count - i * 8);
+            try read(ctx, lba + i * 8, @intCast(k), p[0 .. k * 512]);
+        }
+    }
+
+    fn writePages(ctx: *anyopaque, lba: u64, count: u32, pages: []const *const block.device.Page) block.Error!void {
+        const d = of(ctx);
+        d.write_requests += 1;
+        for (pages, 0..) |p, i| {
+            const k: usize = @min(8, count - i * 8);
+            try write(ctx, lba + i * 8, @intCast(k), p[0 .. k * 512]);
+        }
+    }
+
+    fn flush(ctx: *anyopaque) block.Error!void {
+        const d = of(ctx);
+        d.flushes += 1;
+        d.events += 1;
+        d.last_flush = d.events;
+    }
+};
+
+/// A cache, a `RunDisk` of `pages` pages and its object, with or without
+/// I/O threads, read-ahead on.
+const RunSetup = struct {
+    c: Cache,
+    disk: RunDisk,
+    dev: block.Device,
+    db: pc.DeviceBacking(block.Device),
+    vol: pc.Volume = .{},
+    ra: pc.Readahead = .{},
+    o: pc.Object,
+
+    fn init(s: *RunSetup, pages: usize, max_pages: usize, threads: bool) !void {
+        const bytes = try std.testing.allocator.alloc(u8, pages * PAGE);
+        pattern(bytes, 3);
+        s.c = newCache(.{ .max_pages = max_pages });
+        s.c.env.io_threads = threads;
+        s.disk = .{ .bytes = bytes };
+        s.dev = s.disk.device();
+        s.db = .{ .dev = &s.dev };
+        s.vol = .{};
+        s.ra = .{};
+        s.o = .{ .backing = s.db.backing(), .volume = &s.vol, .readahead = &s.ra };
+    }
+
+    /// Pages `p` and `p + 1` read in, then read one after the other from
+    /// the cache: a sequence, whose first window is left to the threads.
+    fn readTwo(s: *RunSetup, p: u64) !void {
+        var buf: [2 * PAGE]u8 = undefined;
+        s.o.readahead = null;
+        _ = try s.c.read(&s.o, p * PAGE, &buf);
+        s.o.readahead = &s.ra;
+        _ = try s.c.read(&s.o, p * PAGE, buf[0..PAGE]);
+        _ = try s.c.read(&s.o, (p + 1) * PAGE, buf[0..PAGE]);
+    }
+
+    fn deinit(s: *RunSetup) void {
+        s.c.discard(&s.o);
+        std.debug.assert(s.c.env.pages == 0 and s.c.runsInUse() == 0);
+        std.testing.allocator.free(s.disk.bytes);
+    }
+};
+
+test "a read that misses reads the missing pages as one request" {
+    var s: RunSetup = undefined;
+    try s.init(64, 64, false);
+    defer s.deinit();
+    s.o.readahead = null;
+    var buf: [10 * PAGE]u8 = undefined;
+    try expectEqual(buf.len, try s.c.read(&s.o, 0, &buf));
+    try expectEqualSlices(u8, s.disk.bytes[0..buf.len], &buf);
+    try expectEqual(1, s.disk.read_requests);
+    try expectEqual(10, s.c.counts.reads);
+    // With a page in the middle already there: two requests, around it.
+    _ = s.c.dropClean();
+    _ = try s.c.read(&s.o, 4 * PAGE, buf[0..1]);
+    s.disk.read_requests = 0;
+    try expectEqual(buf.len, try s.c.read(&s.o, 0, &buf));
+    try expectEqual(2, s.disk.read_requests);
+    try expectEqualSlices(u8, s.disk.bytes[0..buf.len], &buf);
+    // A request is at most `MAX_READ_RUN` pages.
+    _ = s.c.dropClean();
+    s.disk.read_requests = 0;
+    var big: [40 * PAGE]u8 = undefined;
+    _ = try s.c.read(&s.o, 0, &big);
+    try expectEqual(2, s.disk.read_requests);
+    try expect(s.c.consistent());
+}
+
+test "sync writes neighbours as one request, at most MAX_RUN pages, then flushes" {
+    var s: RunSetup = undefined;
+    try s.init(300, 300, false);
+    defer s.deinit();
+    var page: [PAGE]u8 = undefined;
+    pattern(&page, 9);
+    // Pages 0..9 and 20..22 dirty: two requests.
+    for (0..10) |p| _ = try s.c.write(&s.o, p * PAGE, &page);
+    for (20..23) |p| _ = try s.c.write(&s.o, p * PAGE, &page);
+    try s.c.sync(&s.o);
+    try expectEqual(2, s.disk.write_requests);
+    try expectEqual(1, s.disk.flushes);
+    try expect(s.disk.last_flush > s.disk.last_write);
+    for (0..10) |p| try expectEqualSlices(u8, &page, s.disk.bytes[p * PAGE ..][0..PAGE]);
+    // 200 pages in a row: two requests, of 128 and 72.
+    for (0..200) |p| _ = try s.c.write(&s.o, p * PAGE, &page);
+    s.disk.write_requests = 0;
+    try s.c.sync(&s.o);
+    try expectEqual(2, s.disk.write_requests);
+    try expectEqual(@as(usize, 0), s.c.counts.dirty);
+}
+
+test "a request that fails is written again a page at a time: only the bad page fails" {
+    var s: RunSetup = undefined;
+    try s.init(16, 16, false);
+    defer s.deinit();
+    var page: [PAGE]u8 = undefined;
+    pattern(&page, 4);
+    for (0..8) |p| _ = try s.c.write(&s.o, p * PAGE, &page);
+    s.disk.bad_lba = 5 * 8 + 3; // in page 5
+    try expectError(error.Io, s.c.sync(&s.o));
+    try expectEqual(pc.State.failed, s.c.stateOf(&s.o, 5).?);
+    for ([_]u64{ 0, 1, 2, 3, 4, 6, 7 }) |p| {
+        try expectEqual(pc.State.clean, s.c.stateOf(&s.o, p).?);
+        try expectEqualSlices(u8, &page, s.disk.bytes[p * PAGE ..][0..PAGE]);
+    }
+    try expectEqual(1, s.vol.writeback_errors);
+    // It sticks.
+    s.disk.bad_lba = null;
+    try expectError(error.Io, s.c.sync(&s.o));
+    // Rewritten whole: written back with the rest again.
+    _ = try s.c.write(&s.o, 5 * PAGE, &page);
+    try s.c.sync(&s.o);
+}
+
+test "a read request that fails: the reader sees the error, nothing is kept" {
+    var s: RunSetup = undefined;
+    try s.init(16, 16, false);
+    defer s.deinit();
+    s.disk.fail_reads = true;
+    var buf: [4 * PAGE]u8 = undefined;
+    try expectError(error.Io, s.c.read(&s.o, 0, &buf));
+    try expectEqual(0, s.c.counts.pages);
+    s.disk.fail_reads = false;
+    try expectEqual(buf.len, try s.c.read(&s.o, 0, &buf));
+    try expectEqualSlices(u8, s.disk.bytes[0..buf.len], &buf);
+}
+
+test "I/O threads: a page being read is nobody's until it is whole" {
+    var s: RunSetup = undefined;
+    try s.init(64, 64, true);
+    defer s.deinit();
+    var buf: [PAGE]u8 = undefined;
+    // Two reads in a row: a window read ahead, left to the threads.
+    try s.readTwo(10);
+    try expect(s.c.env.queued != 0);
+    try expectEqual(pc.State.filling, s.c.stateOf(&s.o, 12).?);
+    // Not to be seen before the request is done: not by a read that must
+    // not wait, nor a mapping.
+    try expect(!s.c.readCached(&s.o, 12 * PAGE, buf[0..10]));
+    try expectEqual(@as(?u64, null), try s.c.mapPage(&s.o, 12, false));
+    // A whole-page write to it waits for it, then writes over it.
+    var page: [PAGE]u8 = undefined;
+    pattern(&page, 200);
+    const waits = s.c.env.waits;
+    _ = try s.c.write(&s.o, 12 * PAGE, &page);
+    try expect(s.c.env.waits > waits);
+    try expectEqual(pc.State.dirty, s.c.stateOf(&s.o, 12).?);
+    _ = try s.c.read(&s.o, 12 * PAGE, &buf);
+    try expectEqualSlices(u8, &page, &buf);
+    // The rest, as on the disk.
+    _ = try s.c.read(&s.o, 13 * PAGE, &buf);
+    try expectEqualSlices(u8, s.disk.bytes[13 * PAGE ..][0..PAGE], &buf);
+    s.c.env.drain();
+    try s.c.sync(&s.o);
+}
+
+test "I/O threads: read-ahead that fails is dropped; the reader reads again and sees its own error" {
+    var s: RunSetup = undefined;
+    try s.init(64, 64, true);
+    defer s.deinit();
+    var buf: [PAGE]u8 = undefined;
+    try s.readTwo(0);
+    try expect(s.c.env.queued != 0);
+    // The window fails: its pages are dropped, nobody is told.
+    s.disk.fail_reads = true;
+    s.c.env.drain();
+    try expectEqual(@as(?pc.State, null), s.c.stateOf(&s.o, 2));
+    try expectEqual(0, s.c.runsInUse());
+    // Read again: with the disk well, the data; failing, the error.
+    try expectError(error.Io, s.c.read(&s.o, 2 * PAGE, &buf));
+    s.disk.fail_reads = false;
+    _ = try s.c.read(&s.o, 2 * PAGE, &buf);
+    try expectEqualSlices(u8, s.disk.bytes[2 * PAGE ..][0..PAGE], &buf);
+    s.c.env.drain();
+}
+
+test "I/O threads: cut short while read ahead, the pages past the end go" {
+    var s: RunSetup = undefined;
+    try s.init(64, 64, true);
+    defer s.deinit();
+    try s.readTwo(0);
+    try expect(s.c.env.queued != 0);
+    // `truncate` waits for the busy pages it cuts away (the threads end
+    // them meanwhile).
+    s.c.truncate(&s.o, 2 * PAGE);
+    try expectEqual(0, s.c.env.queued);
+    try expectEqual(@as(?pc.State, null), s.c.stateOf(&s.o, 2));
+    try expect(s.c.consistent());
+}
+
+test "I/O threads: sync has at most BATCH_IN_FLIGHT requests in flight, all done before its flush" {
+    var s: RunSetup = undefined;
+    try s.init(100, 100, true);
+    defer s.deinit();
+    s.c.env.wait_does_one = true;
+    var page: [PAGE]u8 = undefined;
+    pattern(&page, 6);
+    // Every other page: 40 requests of one page.
+    for (0..40) |k| _ = try s.c.write(&s.o, 2 * k * PAGE, &page);
+    try s.c.sync(&s.o);
+    try expectEqual(40, s.disk.write_requests);
+    try expectEqual(pc.BATCH_IN_FLIGHT, s.c.env.most_queued);
+    try expectEqual(1, s.disk.flushes);
+    try expect(s.disk.last_flush > s.disk.last_write);
+    for (0..40) |k| try expectEqualSlices(u8, &page, s.disk.bytes[2 * k * PAGE ..][0..PAGE]);
+    try expectEqual(0, s.c.runsInUse());
+}
+
+test "I/O threads: a write-back pass writes requests together and waits for them" {
+    var s: RunSetup = undefined;
+    try s.init(64, 64, true);
+    defer s.deinit();
+    s.c.limits.expire_ticks = 10;
+    var page: [PAGE]u8 = undefined;
+    pattern(&page, 8);
+    for (0..10) |p| _ = try s.c.write(&s.o, p * PAGE, &page);
+    for (30..33) |p| _ = try s.c.write(&s.o, p * PAGE, &page);
+    s.c.env.now_ticks = 100;
+    try expectEqual(13, s.c.writebackPass());
+    try expectEqual(2, s.disk.write_requests);
+    try expectEqual(0, s.c.counts.dirty + s.c.counts.writeback);
+    try expectEqual(0, s.c.runsInUse());
 }

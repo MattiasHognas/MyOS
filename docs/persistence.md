@@ -49,6 +49,20 @@ about 35 seconds, or sooner when much is dirty: Linux's
 early, but nothing on the disk points to them until the commit's
 superblock does, so a crash then finds the last commit as it was.
 
+The cache writes back in requests of neighbouring pages (up to 512 KiB
+each), several in flight at once, and reads what it lacks as one
+request of the missing pages after it, with pages read ahead when a
+file is read in sequence. None of this changes a promise. A commit's
+`sync` waits for every request it started, and for those already on
+their way, before it flushes the disk; only then does it write the
+superblock. A request is not atomic (the disk may land any of its
+blocks), and requests in flight together may land in any order; the
+replay below tries these states too. A request that fails is written
+again a page at a time, so the error sticks to the pages that failed
+and to no others. A page read ahead is nobody's until it is whole. A
+read ahead that fails is dropped, and whoever reads that page reads it
+again and gets that read's own error, if any.
+
 ## What `fsync` returning 0 means
 
 On myfs, `fsync` and `fdatasync` of a file or a directory are a commit of
@@ -95,7 +109,9 @@ first boot makes (`src/kernel/block/recorder.zig`), and
 `tools/crash-replay` replays them onto the disk it started from, cut
 short at every point a crash could cut them (every subset of the writes
 between two flushes, for up to 12; every prefix, with one write missing
-or not, for more), and checks each state. For the myfs volume
+or not, for more; and, by the requests the record marks, every subset
+of whole requests (for up to 12) and every request torn from its other
+end, with the rest of the stretch there or not), and checks each state. For the myfs volume
 (`crash-replay --myfs`) the check of each state is `fsck-myfs`'s, the
 volume opened, and the promises of the ring-3 program that wrote it
 (`tests/kernel/myfs_persist.zig`): a file `fsync`ed is there whole once

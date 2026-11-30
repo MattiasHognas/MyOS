@@ -503,16 +503,9 @@ const recorder = kernel_root.kernel.block.recorder;
 /// disk's own record). The line is not on the stack: a commit writes
 /// from deep in a system call.
 fn recordEvent(_: *anyopaque, event: recorder.Event) void {
-    switch (event) {
-        .flush => serial.puts("MYOS_MYFS_REC F\n"),
-        .write => |w| for (0..w.count) |i| {
-            const block = w.data[i * 512 ..][0..512];
-            serial.puts(std.fmt.bufPrint(&record_line, "MYOS_MYFS_REC W {d} {x}\n", .{ w.lba + i, block }) catch unreachable);
-        },
-    }
+    helpers.printRecord("MYOS_MYFS_REC", event);
 }
 
-var record_line: [64 + 2 * 512]u8 = undefined;
 var persist_recorder: recorder.Recorder = undefined;
 var persist_dev: BlockDevice = undefined;
 var persist_dummy: u8 = 0;

@@ -6648,6 +6648,32 @@ fn timeWaitCases(listener: *kernel_root.kernel.net.stack.Listener, port: u16) u3
     return 0;
 }
 
+// ---- A record of block writes, for `tools/crash-replay` ----
+
+/// One request's lines at a time: the page cache's I/O threads record
+/// writes at once. A mutex, not a spinlock: a request's lines take a
+/// while on the serial line.
+var record_lock: Mutex = .{};
+var record_line: [64 + 2 * 512]u8 = undefined;
+
+/// Print `event` of a `block.recorder.Recorder` (blocks of 512 bytes) as
+/// lines tagged `tag`: a flush as `F`, a write as `R <blocks>` and a `W
+/// <lba> <hex>` line for each block (`tools/crash-replay/replay.zig`).
+pub fn printRecord(tag: []const u8, event: kernel_root.kernel.block.recorder.Event) void {
+    const serial = kernel_root.drivers.serial;
+    record_lock.lock();
+    defer record_lock.unlock();
+    switch (event) {
+        .flush => serial.puts(std.fmt.bufPrint(&record_line, "{s} F\n", .{tag}) catch unreachable),
+        .write => |w| {
+            serial.puts(std.fmt.bufPrint(&record_line, "{s} R {d}\n", .{ tag, w.count }) catch unreachable);
+            for (0..w.count) |i| {
+                serial.puts(std.fmt.bufPrint(&record_line, "{s} W {d} {x}\n", .{ tag, w.lba + i, w.block(i, 512) }) catch unreachable);
+            }
+        },
+    }
+}
+
 // ---- The page cache (`src/kernel/pagecache.zig`) ----
 
 const pagecache = kernel_root.kernel.pagecache;
@@ -7059,4 +7085,102 @@ pub fn pageCacheNvme() u32 {
     if (pagecache.dropAll() != 0) return 17;
     if (pagecache.volumeOf(o).writeback_errors != 0) return 18;
     return if (untilFootprint(before)) 0 else 19;
+}
+
+/// The NVMe commands sent so far, on every I/O queue.
+fn nvmeCommands() u64 {
+    var n: u64 = 0;
+    for (0..nvme.ioQueues()) |i| n += nvme.queueStats(i).commands;
+    return n;
+}
+
+const RUN_FIRST: u64 = 625;
+const RUN_PAGES = 32;
+const RUN_READERS = 4;
+var run_object: ?*pagecache.Object = null;
+var run_buf: []u8 = &.{};
+var run_next: Atomic(usize) = .init(0);
+var run_errors: Atomic(usize) = .init(0);
+var run_done: usize = 0;
+
+/// One of `pageCacheNvmeRuns`'s readers: its own pages, cold, in one call.
+fn runReader() void {
+    defer signalDone(&run_done, &done_queue);
+    const me = run_next.fetchAdd(1, .monotonic);
+    const per = RUN_PAGES / RUN_READERS;
+    const at = me * per * CACHE_PAGE;
+    _ = pagecache.read(run_object.?, RUN_FIRST * CACHE_PAGE + at, run_buf[at..][0 .. per * CACHE_PAGE]) catch {
+        _ = run_errors.fetchAdd(1, .monotonic);
+    };
+}
+
+/// The page cache's requests of many pages on the NVMe disk (the blocks
+/// `pageCacheNvme` uses, saved and put back): 32 dirty pages in a row
+/// are one write command and the flush after it; read back cold a page
+/// at a time, a few requests, the rest read ahead; four threads reading
+/// their own pages cold at once have their commands in flight together.
+/// 0, or the first failing check.
+pub fn pageCacheNvmeRuns() u32 {
+    const before = footprint();
+    const d = blockDevice("nvme0n1p2") orelse return 1;
+    const o = pagecache.openDevice(d) orelse return 2;
+    const bytes = RUN_PAGES * CACHE_PAGE;
+    {
+        const saved = heap.allocator.alloc(u8, bytes) catch return 3;
+        defer heap.allocator.free(saved);
+        const buf = heap.allocator.alloc(u8, bytes) catch return 4;
+        defer heap.allocator.free(buf);
+        d.read(RUN_FIRST * 8, RUN_PAGES * 8, saved) catch return 5;
+        diskPattern(buf, RUN_FIRST * 8, 21);
+        _ = pagecache.write(o, RUN_FIRST * CACHE_PAGE, buf) catch return 6;
+        const s0 = pagecache.stats();
+        const c0 = nvmeCommands();
+        pagecache.sync(o) catch return 7;
+        if (pagecache.stats().write_requests - s0.write_requests != 1) return 8;
+        if (nvmeCommands() - c0 > 3) return 9; // the write and the flush (and one of someone else's, perhaps)
+        // Cold, a page at a time: two pages read before the sequence is
+        // seen, then windows read ahead.
+        _ = pagecache.dropAll();
+        @memset(buf, 0);
+        const s1 = pagecache.stats();
+        for (0..RUN_PAGES) |p| {
+            _ = pagecache.read(o, (RUN_FIRST + p) * CACHE_PAGE, buf[p * CACHE_PAGE ..][0..CACHE_PAGE]) catch return 10;
+        }
+        if (!isDiskPattern(buf, RUN_FIRST * 8, 21)) return 11;
+        const s2 = pagecache.stats();
+        if (s2.read_requests - s1.read_requests > 8) return 12;
+        if (s2.readahead_pages - s1.readahead_pages < RUN_PAGES / 2) return 13;
+        // Four readers at once, each its own pages cold: commands in
+        // flight together (tried a few times: the threads must overlap).
+        var overlapped = false;
+        for (0..10) |_| {
+            _ = pagecache.dropAll();
+            @memset(buf, 0);
+            nvme.resetPeakInFlight();
+            run_object = o;
+            run_buf = buf;
+            run_next.store(0, .monotonic);
+            run_errors.store(0, .monotonic);
+            run_done = 0;
+            var started: usize = 0;
+            while (started < RUN_READERS) : (started += 1) {
+                _ = thread.spawn(runReader, null) catch break;
+            }
+            waitForDone(&run_done, started, &done_queue);
+            if (started != RUN_READERS or run_errors.load(.monotonic) != 0) return 14;
+            if (!isDiskPattern(buf, RUN_FIRST * 8, 21)) return 15;
+            if (nvme.ioStats().peak_in_flight >= 2) {
+                overlapped = true;
+                break;
+            }
+        }
+        if (!overlapped) return 16;
+        // Put back.
+        _ = pagecache.write(o, RUN_FIRST * CACHE_PAGE, saved) catch return 17;
+        pagecache.sync(o) catch return 18;
+        d.read(RUN_FIRST * 8, RUN_PAGES * 8, buf) catch return 19;
+        if (!std.mem.eql(u8, buf, saved)) return 20;
+    }
+    if (pagecache.dropAll() != 0) return 21;
+    return if (untilFootprint(before)) 0 else 22;
 }

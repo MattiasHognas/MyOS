@@ -38,8 +38,8 @@ pub const Partition = struct {
         };
     }
 
-    const ops: blk.Ops = .{ .read = read, .write = write, .flush = flush };
-    const read_only_ops: blk.Ops = .{ .read = read, .flush = flush };
+    const ops: blk.Ops = .{ .read = read, .write = write, .flush = flush, .read_pages = readPages, .write_pages = writePages };
+    const read_only_ops: blk.Ops = .{ .read = read, .flush = flush, .read_pages = readPages };
 
     /// The disk block for partition block `lba` of a request of `count`
     /// blocks, refused if any of it is past the partition's end.
@@ -57,6 +57,16 @@ pub const Partition = struct {
     fn write(ctx: *anyopaque, lba: u64, count: u32, data: []const u8) blk.Error!void {
         const p: *const Partition = @ptrCast(@alignCast(ctx));
         return p.disk.write(try p.toDisk(lba, count), count, data);
+    }
+
+    fn readPages(ctx: *anyopaque, lba: u64, count: u32, pages: []const *blk.Page) blk.Error!void {
+        const p: *const Partition = @ptrCast(@alignCast(ctx));
+        return p.disk.readPages(try p.toDisk(lba, count), count, pages);
+    }
+
+    fn writePages(ctx: *anyopaque, lba: u64, count: u32, pages: []const *const blk.Page) blk.Error!void {
+        const p: *const Partition = @ptrCast(@alignCast(ctx));
+        return p.disk.writePages(try p.toDisk(lba, count), count, pages);
     }
 
     /// A partition has no cache: flushing it flushes its disk.
