@@ -30,12 +30,18 @@ fn inb(port: u16) u8 {
 fn putc(c: u8) void {
     if (c == '\n') putc('\r');
     while (inb(COM1 + 5) & 0x20 == 0) {}
-    outb(COM1, c);
+    // Noted before it is sent: a CPU stopped between the two (for another
+    // CPU's panic) has then at the worst noted a character it did not
+    // send, and the report begins after an empty line. The other way
+    // round the character was out and not noted, and the report began in
+    // the middle of that line ("cPANIC: ...", seen in CI 2026-11-30).
     last = c;
+    outb(COM1, c);
 }
 
-/// The last character sent (whoever sent it: read and written without a
-/// lock, by `freshLine` when the other CPUs are stopped).
+/// The last character sent, or about to be (whoever sends it: read and
+/// written without a lock, by `freshLine` when the other CPUs are
+/// stopped).
 var last: u8 = '\n';
 
 /// Start a new line unless the port is at the start of one: for a report
