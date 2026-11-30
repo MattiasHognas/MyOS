@@ -118,7 +118,7 @@ scripts/run-qemu.sh   # boots into the shell; type "hello", or "exit"
 | `zig build test` | Host tests, the model checks, the stack frame and syscall dispatch checks and QEMU scenarios. |
 | `zig build coverage` | Host tests under kcov; report in `zig-out/coverage/`. |
 | `tools/add-glibc/test.sh` | Build a release image, add the C library to it with `tools/add-glibc/add-glibc.sh` and boot both: a dynamically linked program must run in the second only. |
-| `tools/bench/run.sh [--cpus N] [--save]` | The benchmark (`tools/bench/bench.zig`) in a Linux guest (the host's kernel, with and without mitigations) and a MyOS guest under the same QEMU and KVM; prints the medians side by side. `--save` keeps them in `tools/bench/results/<commit>.csv`; every run is compared with the newest kept results for the same CPU count and names what is more than 10% worse, as MyOS / Linux (a commit that changes speed keeps its results, so the next one is compared with it). The results say what MyOS ran with (ReleaseSafe, UMIP, SMEP, SMAP, guard pages, user-copy checks, KASLR). Needs KVM. |
+| `tools/bench/run.sh [--cpus N] [--save]` | The benchmark (`tools/bench/bench.zig`) in a Linux guest (the host's kernel, with and without mitigations) and a MyOS guest under the same QEMU and KVM; prints the medians side by side. `--save` keeps them in `tools/bench/results/<commit>.csv`; every run is compared with the newest kept results for the same CPU count and names what is more than 10% worse, as MyOS / Linux (a commit that changes speed keeps its results, so the next one is compared with it). The results say what MyOS ran with (ReleaseSafe, UMIP, SMEP, SMAP, guard pages, user-copy checks, KASLR). It also measures storage on an NVMe disk both guests get alike ([below](#storage-against-linux)). Needs KVM. |
 
 Build options (they apply to the test commands too):
 
@@ -183,6 +183,203 @@ redirection, `;`, `&&`, `||`, quotes and `$VARIABLES`; `cd`, `pwd`,
 `ps`, `wc`, `head`, `nc`, `curl`, `ping` and the rest in `/usr/bin` (`app/bin/`). When
 the shell ends, `init` starts a new one. Quit QEMU by closing the window,
 or with Ctrl+A X on the serial line.
+
+## Storage against Linux
+
+`tools/bench/run.sh` also measures storage (`bench.zig`, its storage
+section): the same program in both guests, on the same virtual disk.
+
+**How the two are made alike.** Each guest gets one NVMe disk, a raw file
+on the host's filesystem (`zig-out/bench/disk.img`), copied afresh from a
+template for every boot, so every run starts with fresh filesystems. The
+template has four partitions: myfs (`tools/mkfs-myfs`), ext4 (the host's
+`mkfs.ext4`, its tables written at once so that no lazy initialization
+runs in the background), FAT32 (`tools/mkfat`) and EROFS (`tools/mkerofs`,
+holding the files the read benchmarks read). The disk is
+`cache=none,aio=native`: QEMU opens the file with `O_DIRECT`, so the host's
+page cache is not a second cache under either guest and a cold read comes
+from the host's disk; and the emulated disk reports a volatile write
+cache, so a guest's Flush command becomes an `fdatasync` of the file on
+the host. Both kernels send Flush for `fsync`, so `fsync` means "on the
+host's disk" in both (`cache=writeback` would serve cold reads from the
+host's memory, `cache=unsafe` would make Flush free, `writethrough` and
+`directsync` would make every write synchronous). Both guests have 1 GiB
+and 4 CPUs. Linux's NVMe driver, FAT and EROFS are modules of the host's
+kernel (7.3), which `run.sh` puts into its initramfs; ext4 is built in.
+MyOS measures myfs, FAT32 and EROFS, Linux ext4, FAT32 and EROFS; myfs
+and ext4 are compared as `native_*`, a system's own filesystem.
+
+**The benchmarks**, each a fixed amount of work per run (a warm-up and five
+runs, each after an untimed preparation; reads stop after 2 s of a run):
+`seq_write` (a 64 MiB file written in 64 KiB calls, then `fsync`; ns per
+call), `seq_read` (64 MiB read back in 64 KiB calls), `rand_read` (4 KiB
+`pread`s at random in a 32 MiB file), `rand_write` (4096 4 KiB `pwrite`s
+over a 32 MiB file, then `fsync`, per write), `fsync_append` (512 bytes
+appended and `fsync`ed, 128 times: a database's log), `create`, `stat` and
+`unlink` (2000 files of 1 KiB in one directory), `lookup` (`stat` of
+random names in a directory of 10 000) and `tree_walk` (`getdents64` and
+`stat` of each of the 4368 entries of a tree three deep, per entry). The
+`_cold` ones are measured after the volume was unmounted and mounted
+again, which drops its cached pages on both kernels (MyOS has no
+`drop_caches`); the others with the files cached. With 2 and 4 copies
+each thread has its own files or directory (the large directory is
+shared), and the time is per operation of one copy: flat is perfect
+scaling.
+
+**Where it is not fair.** ext4 is mounted with its defaults
+(`data=ordered`, barriers, `relatime`): it journals metadata only, and an
+`fsync` commits the journal; myfs copies data and metadata on write and
+checksums every block, and its `fsync` is a commit of the whole volume
+(`docs/filesystem.md`), so `fsync_append` and `rand_write` compare
+different promises (myfs's is the stronger: data never overwritten in
+place). MyOS's page cache holds at most a quarter of the memory (256 MiB
+here), Linux's most of it; the files are sized so that what a cached
+benchmark reads fits in both (64 MiB, or 4 × 32 MiB), but Linux reads
+ahead and keeps more. The FAT32 and EROFS volumes are the very same bytes
+on both. MyOS's EROFS has no cache at all (it reads the disk on every
+call, the 11.6 tasks), so its cached and cold numbers are the same. The
+host is a busy development machine: the numbers are two full runs on
+2026-11-30 (`tools/bench/results/storage-338eac8-1.csv` and `-2.csv`),
+and each cell gives both; the profiles of each family run alone are in
+`storage-338eac8-profile.txt`.
+
+**Results** (Linux with its default mitigations; one copy, and the ratio
+with four):
+
+| Benchmark | Linux | MyOS | MyOS ÷ Linux | ÷ with 4 copies |
+| --- | --- | --- | --- | --- |
+| `erofs_lookup` | 382 ns – 581 ns | 3175 µs – 3200 µs | 5468 – 8385 | 54377 – 55546 |
+| `erofs_lookup_cold` | 14.2 µs – 14.4 µs | 3193 µs – 3199 µs | 222 – 224 | – |
+| `erofs_rand_read` | 186 ns – 203 ns | 90.5 µs – 94.6 µs | 465 – 486 | 14705 – 14782 |
+| `erofs_rand_read_cold` | 62.6 µs – 67.1 µs | 89.1 µs – 91.4 µs | 1.36 – 1.42 | 34.4 – 85.6 |
+| `erofs_seq_read` | 1.42 µs – 1.45 µs | 1312 µs – 1314 µs | 902 – 925 | 27630 – 30618 |
+| `erofs_seq_read_cold` | 15.4 µs – 38.5 µs | 1309 µs | 34.0 – 84.9 | 1200 – 2117 |
+| `erofs_tree_walk` | 209 ns | 4905 µs – 4935 µs | 23479 – 23648 | – |
+| `erofs_tree_walk_cold` | 1.32 µs – 1.39 µs | 4913 µs – 4928 µs | 3534 – 3732 | – |
+| `native_create` | 2.99 µs – 3.30 µs | 95.8 µs – 96.8 µs | 29.0 – 32.4 | 80.0 – 99.3 |
+| `native_fsync_append` | 900 µs – 933 µs | 1906 µs – 2007 µs | 2.04 – 2.23 | 2.42 – 2.75 |
+| `native_lookup` | 256 ns – 272 ns | 18.5 µs – 18.7 µs | 68.7 – 72.3 | 346 – 406 |
+| `native_lookup_cold` | 14.6 µs – 16.2 µs | 112 µs | 6.90 – 7.66 | – |
+| `native_rand_read` | 248 ns – 252 ns | 6.73 µs – 7.01 µs | 27.2 – 27.9 | 256 – 366 |
+| `native_rand_read_cold` | 66.8 µs – 67.5 µs | 84.7 µs – 86.4 µs | 1.26 – 1.29 | 5.08 – 6.57 |
+| `native_rand_write` | 6.05 µs – 6.15 µs | 101 µs | 16.5 – 16.6 | 23.1 – 25.1 |
+| `native_rand_write_cold` | 9.88 µs – 11.6 µs | 118 µs – 119 µs | 10.3 – 11.9 | – |
+| `native_seq_read` | 1.47 µs – 1.70 µs | 106 µs – 108 µs | 62.3 – 73.1 | 145 – 180 |
+| `native_seq_read_cold` | 35.5 µs – 35.9 µs | 1403 µs – 1407 µs | 39.1 – 39.6 | 83.3 – 90.1 |
+| `native_seq_write` | 21.7 µs – 21.9 µs | 1442 µs – 1453 µs | 66.4 | 88.5 – 89.3 |
+| `native_stat` | 217 ns – 289 ns | 4.08 µs – 4.14 µs | 14.1 – 19.0 | 142 – 148 |
+| `native_tree_walk` | 267 ns – 273 ns | 14.1 µs – 14.2 µs | 52.1 – 52.7 | – |
+| `native_tree_walk_cold` | 5.42 µs – 5.62 µs | 22.5 µs – 22.6 µs | 4.01 – 4.17 | – |
+| `native_unlink` | 2.64 µs – 3.00 µs | 4.29 µs – 4.36 µs | 1.45 – 1.63 | 5.76 – 6.43 |
+| `vfat_create` | 120 µs – 122 µs | 174 µs – 176 µs | 1.44 – 1.45 | 2.39 – 2.43 |
+| `vfat_fsync_append` | 854 µs – 921 µs | 1395 µs – 1403 µs | 1.52 – 1.63 | 1.41 – 1.53 |
+| `vfat_lookup` | 417 ns – 442 ns | 688 µs – 689 µs | 1557 – 1654 | 5558 – 5586 |
+| `vfat_lookup_cold` | 445 µs – 446 µs | 701 µs – 716 µs | 1.57 – 1.61 | – |
+| `vfat_rand_read` | 238 ns | 15.4 µs – 15.7 µs | 64.6 – 66.1 | 348 – 405 |
+| `vfat_rand_read_cold` | 70.2 µs – 71.2 µs | 92.3 µs – 94.1 µs | 1.30 – 1.34 | 6.92 – 7.26 |
+| `vfat_rand_write` | 7.11 µs – 7.23 µs | 79.5 µs – 80.0 µs | 11.0 – 11.2 | 15.7 – 16.2 |
+| `vfat_rand_write_cold` | 14.1 µs – 14.5 µs | 94.1 µs – 94.2 µs | 6.49 – 6.69 | – |
+| `vfat_seq_read` | 1.65 µs – 1.79 µs | 7.46 µs – 7.93 µs | 4.43 – 4.52 | 31.7 – 36.1 |
+| `vfat_seq_read_cold` | 26.4 µs – 45.6 µs | 1276 µs – 1441 µs | 31.6 – 48.4 | 33.3 – 55.5 |
+| `vfat_seq_write` | 46.7 µs – 49.5 µs | 1273 µs – 1284 µs | 25.7 – 27.5 | 6.61 – 7.70 |
+| `vfat_stat` | 352 ns – 357 ns | 141 µs – 143 µs | 400 – 401 | 1188 – 1714 |
+| `vfat_tree_walk` | 417 ns – 422 ns | 22.9 µs – 23.1 µs | 54.6 – 54.9 | – |
+| `vfat_tree_walk_cold` | 11.2 µs | 29.3 µs – 29.8 µs | 2.60 – 2.66 | – |
+| `vfat_unlink` | 8.60 µs – 9.00 µs | 944 µs – 955 µs | 106 – 110 | 124 – 126 |
+
+Nothing crashed or hung. Where MyOS is within 1.5 times of Linux: random
+4 KiB reads from the disk with one thread (`rand_read_cold`, 1.3 to 1.4 on
+all three filesystems: one request to the disk each, as on Linux),
+`native_unlink` (1.5 to 1.6), `vfat_create` (1.44) and `vfat_fsync_append`
+(1.4 to 1.6). Every other gap is a task in `docs/todo.md` (11.4 to 11.7,
+and 9.2 for the EROFS one). What the profiles say about each:
+
+- **myfs's data path: CPU per 4 KiB block** (`native_seq_read` 62–73×,
+  `native_rand_read` 27–28×, `native_seq_write` 66×, `native_rand_write`
+  16–17×). Read alone, 60% of the samples are `Volume.readFileBlock`
+  (`native_seq`: 225 of 377), 57% with random reads: every 4 KiB block of
+  every call looks up its extent in the tree (`findExtent`), is copied out
+  of the page cache into a buffer of the volume (`readBlock`), its CRC-32C
+  computed in software (`std.hash.crc`, inlined there) and compared, and
+  copied again to the caller. A cached 64 KiB read costs 106 µs, 6.6 µs a
+  block; Linux copies 64 KiB from its cache in 1.5 µs. Writing,
+  `writeBlockOf` is 22% and the rest is waiting for the disk (below).
+- **myfs and FAT32 on the disk: one 4 KiB request at a time**
+  (`native_seq_read_cold` 39×, `vfat_seq_read_cold` 32–48×,
+  `native_seq_write` 66×, `vfat_seq_write` 26–28×). A block the cache
+  does not have is read by `blockfs`'s one reader thread, a block at a
+  time, with no read-ahead: 64 KiB cold takes 1.4 ms, 16 round trips of
+  some 85 µs, where Linux reads ahead in large requests (36 µs). Write-back
+  (`pagecache` `sync`, so `fsync`) writes one dirty page at a time and
+  waits for it (`writeOne`), so 64 MiB with its `fsync` is 16 384
+  synchronous 4 KiB writes. Random reads from the disk scale the same way:
+  with 4 threads 5–7 times Linux, as every miss of every thread waits in
+  the one reader's line.
+- **myfs with several threads: one lock per volume** (every `native_*`
+  with 2 and 4 copies: the time per operation doubles with each doubling
+  of copies; `native_lookup` 346–406× with 4, `native_stat` 142–148×,
+  `native_create` 80–99×): each call into myfs holds the volume's mutex,
+  across its reads from the disk too (the open 11.5 task "Finer locking").
+- **myfs's metadata** (`native_lookup` 69–72×, `native_stat` 14–19×,
+  `native_create` 29–32×, `native_tree_walk` 52×, cold 4×,
+  `native_lookup_cold` 7–8×). The lookup profile is `Tree.load` 21%,
+  `heap.free` 17%, `heap.alloc` 6%, `trimBelow` 6%, `freeNode` 4%: the tree
+  keeps 256 decoded nodes (`KEEP_NODES`): past that, every call
+  (`Volume.readable`, `Tree.trim`) frees every clean node, so random names
+  in a large directory have their nodes read, checked (CRC-32C) and
+  decoded again on every call; there is no
+  cache of names or inodes above the filesystem, and a path is walked by
+  the VFS up to four times per call (`syscall.named`). `create` is 97 µs
+  on average while its 99th percentile is 22 µs: a few creates take
+  milliseconds (in the profile, `trimBelow` 14% and `writeBlockOf` 9%
+  beside 49% idle, waiting for the disk), likely the committer's commit
+  every 8 MiB or a write-back of the cache's dirty pages under the volume
+  lock.
+- **myfs's `fsync`** (`native_fsync_append` 2.0–2.2×, 2.4–2.8× with 4
+  threads). The profile is idle: the time is the disk's. A commit writes
+  the data and the changed tree, flushes, writes the superblock and
+  flushes again, each page written and waited for in turn (above); ext4's
+  `fsync` of an append writes the data and the journal together, then the
+  commit block. Two threads' commits do not share a flush (no group
+  commit), so 4 threads take 4.6 ms an append against Linux's 1.9.
+- **FAT32's directories: a linear scan that decodes every entry**
+  (`vfat_lookup` 1557–1654×, `vfat_stat` 400×, `vfat_unlink` 106–110×,
+  `vfat_tree_walk` 55×). The profile of `stat` is `fatTime` 18%,
+  `Volume.scan` 17%, `putShortChar` 9%, `findInto` 9%, `shortName` 4%;
+  of `unlink`, `scan` 25%, `fatTime` 21%, `readCached` 9%,
+  `putShortChar` 8%, `findInto` 6%, `shortName` 6%: every lookup reads the
+  directory from its start, through the cache a block at a time, and
+  turns each entry's date and short name into what a lookup would return
+  before it compares the name. In a directory of 10 000 that is 688 µs a
+  name; Linux's dentry cache answers in 0.4 µs. `vfat_lookup_cold` is
+  1.6×: Linux too scans the directory once, then remembers.
+- **FAT32's data** (`vfat_seq_read` 4.4–4.5× cached, `vfat_rand_read`
+  65–66×, `vfat_rand_write` 11×): a 4 KiB `pread` before the last place
+  read in the file walks the cluster chain (`fatEntry`, `step`) from the
+  file's start, as the volume keeps one place in one chain (`clusterAt`'s
+  hint), which random reads, and several files read at once, keep losing;
+  and every call holds the volume's lock.
+- **EROFS: no cache, and a path looked up again for each directory entry**
+  (`erofs_seq_read` 902–925×, `erofs_rand_read` 465–486×,
+  `erofs_lookup` 5468–8385×, `erofs_tree_walk` 23 479–23 648×). The reader
+  reads the disk itself on every call (`blockfs.diskRead`; a 64 KiB read
+  takes 1.3 ms whether or not it was read before), each lookup of a name
+  in the directory of 10 000 reads its blocks again (3.2 ms), and `next`
+  (`getdents64`) looks the directory's path up again for every entry it
+  returns (4.9 ms an entry). The profile is all idle: the time is the
+  disk's.
+- **EROFS with two threads: 30 times slower per read than one**
+  (`erofs_rand_read` 90 µs with one thread, 2.8 ms with two, 5.4 ms with
+  four; the same for `seq_read`, 1.3 ms to 45 ms per 64 KiB). Two threads
+  reading their own files take turns at the volume's mutex, which is held
+  across the read from the disk; each turn costs about 1.4 ms instead of
+  the 80 µs of the read, the CPUs are idle (profile: 6 samples in a
+  minute), and the scheduler's lock is waited for 168 000 times but for
+  only 0.13 s in all. A handed-over mutex whose new owner is woken late (a
+  wake-up that waits for a timer instead of an interrupt) would do this;
+  myfs and FAT32 do not show it, as their reads from the disk are made by
+  the one reader thread. Reproduced alone by
+  `tools/bench/run.sh --myos-only --only erofs_rand_read`.
 
 ## Project layout
 
