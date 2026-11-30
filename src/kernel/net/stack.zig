@@ -1076,13 +1076,18 @@ const BUFFER = 64 * 1024;
 /// lock, searched from the start: tables per CPU are an open task.)
 const MAX_CONNECTIONS = 1024;
 const MAX_LISTENERS = 8;
-const BACKLOG = 16;
+/// The most connections a listener's queue holds, whatever `listen` asks
+/// for (Linux's limit, `somaxconn`, is 4096), and what it holds when
+/// nothing was asked (`tcpListen`).
+const BACKLOG = 128;
+const DEFAULT_BACKLOG = 16;
 /// The most connections of a listener's queue that are not open yet
 /// (half-open: our SYN+ACK sent, its ACK not come): half of it, so that
 /// a flood of SYNs leaves room for the connections that open, through
 /// cookies (Linux keeps a SYN queue apart from the accept queue for the
 /// same reason). Beyond it a SYN is answered with a cookie and nothing
-/// is kept. Tests set it lower.
+/// is kept: half of what the listener's queue holds (`Listener.limit`),
+/// and never more than this, which tests set lower.
 pub var tcp_half_open_limit: usize = BACKLOG / 2;
 
 pub const Conn = struct {
@@ -1119,8 +1124,10 @@ pub const Conn = struct {
 pub const Listener = struct {
     port: u16 = 0,
     used: bool = false,
-    /// Connections that came and no program has accepted yet.
+    /// Connections that came and no program has accepted yet: at most
+    /// `limit` of them, which is what `listen` asked for.
     queue: [BACKLOG]?*Conn = @splat(null),
+    limit: usize = DEFAULT_BACKLOG,
     /// The address it listens on (0: any of ours).
     addr: Ip = 0,
     /// Told when a connection may be there to accept (as `Conn.on_change`).
@@ -1373,10 +1380,19 @@ fn tcpWorker() void {
 
 /// A free place in `l`'s queue.
 fn freePlace(l: *Listener) ?*?*Conn {
+    var free: ?*?*Conn = null;
+    var used: usize = 0;
     for (&l.queue) |*q| {
-        if (q.* == null) return q;
+        if (q.* == null) {
+            if (free == null) free = q;
+        } else used += 1;
     }
-    return null;
+    return if (used < l.limit) free else null;
+}
+
+/// The most half-open connections `l` keeps (see `tcp_half_open_limit`).
+pub fn halfOpenLimit(l: *const Listener) usize {
+    return @min(tcp_half_open_limit, @max(1, l.limit / 2));
 }
 
 /// The connections in `l`'s queue that are not open yet.
@@ -1455,7 +1471,7 @@ fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
     if (s.flags.syn and !s.flags.ack and !s.flags.rst) {
         if (findListenerFor(s.dst_port, p.dst)) |l| {
             const place = freePlace(l) orelse return drop();
-            if (halfOpen(l) >= tcp_half_open_limit) return synCookie(l, local, remote, s, from);
+            if (halfOpen(l) >= halfOpenLimit(l)) return synCookie(l, local, remote, s, from);
             const cn = allocConn() catch return synCookie(l, local, remote, s, from);
             cn.c.accept(nowMs(), local, remote, s, initialSequence(local, remote));
             cameFrom(cn, from, remote.addr);
@@ -1698,6 +1714,30 @@ pub fn tcpEnds(cn: *Conn) struct { local: tcp.Endpoint, remote: tcp.Endpoint } {
     const held = lock.acquire();
     defer unlock(held);
     return .{ .local = cn.c.local, .remote = cn.c.remote };
+}
+
+/// How many connections `l`'s queue holds (`listen`'s backlog): at least
+/// one, at most `BACKLOG`. Those already there stay, also above a new,
+/// lower number.
+pub fn tcpBacklog(l: *Listener, n: usize) void {
+    const held = lock.acquire();
+    defer unlock(held);
+    l.limit = std.math.clamp(n, 1, BACKLOG);
+}
+
+/// The keepalive times of `cn` (`TCP_KEEPIDLE`, `TCP_KEEPINTVL`,
+/// `TCP_KEEPCNT`), in milliseconds and probes: how long it is quiet
+/// before it is probed, how long between probes, and how many go
+/// unanswered before it is given up. They count from now if keepalive
+/// is on.
+pub fn tcpKeepaliveTimes(cn: *Conn, idle_ms: u64, interval_ms: u64, count: u8) void {
+    const held = lock.acquire();
+    defer unlock(held);
+    cn.c.config.keep_idle = idle_ms;
+    cn.c.config.keep_interval = interval_ms;
+    cn.c.config.keep_count = count;
+    if (cn.c.keepalive) cn.c.setKeepalive(nowMs(), true);
+    tcpRearm(nowMs());
 }
 
 pub fn tcpKeepalive(cn: *Conn, on: bool) void {

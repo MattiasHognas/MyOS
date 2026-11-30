@@ -396,6 +396,23 @@ fn networkGrant() TestError!void {
     try expectFootprint(memory); // the grants went with their processes
 }
 
+/// The keepalive times and `listen`'s backlog from ring 3, and keepalive
+/// itself against the host: a quiet connection is probed and stays; one
+/// whose peer falls silent is given up after the probes it was told.
+fn socketOptions() TestError!void {
+    root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    defer root.kernel.net.stack.tcp_config = .{};
+    _ = helpers.runProgram("/test/sockopts"); // warm up: the heap may grow
+    try check(helpers.networkTcpSettled());
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/sockopts") orelse return error.Failed;
+    if (code != 0) report("/test/sockopts failed check", code);
+    try check(code == 0);
+    try check(helpers.networkTcpSettled());
+    try expectChecks("keepalive", helpers.networkKeepalive());
+    try expectFootprint(memory);
+}
+
 /// `SO_RCVTIMEO` and `SO_SNDTIMEO`: calls that wait give up after their
 /// time, on UDP, TCP and Unix-domain sockets; nothing left behind.
 fn socketTimeouts() TestError!void {
@@ -3416,6 +3433,7 @@ fn runCases() noreturn {
         .{ .name = "Unix-domain sockets: pairs, paths and abstract names, datagrams, credentials, epoll (ring 3)", .func = unixSockets },
         .{ .name = "messages in pieces and several at once: sendmsg, recvmsg, sendmmsg, recvmmsg, FIONREAD (ring 3)", .func = socketMessages },
         .{ .name = "socket timeouts: receives, accept and sends give up after SO_RCVTIMEO and SO_SNDTIMEO (ring 3)", .func = socketTimeouts },
+        .{ .name = "socket options: the keepalive times, a silent peer given up, listen's backlog (ring 3 and the host)", .func = socketOptions },
         .{ .name = "names looked up by musl's and glibc's getaddrinfo, through /etc/resolv.conf and a name server on the loopback address", .func = nameLookup },
         .{ .name = "a web server in Go (net/http) answers the host through a forwarded port", .func = goHttpServer },
         .{ .name = "an ASP.NET Core API on Kestrel answers the host through a forwarded port", .func = aspNetServer },
