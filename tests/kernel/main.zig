@@ -280,10 +280,18 @@ fn networkTcp() TestError!void {
     try check(helpers.networkTcpSettled()); // nothing left open
 }
 
+/// SYN cookies: a flood of SYNs is answered with cookies past the limit
+/// of half-open connections, nothing is kept for them, and a connection
+/// still opens through a cookie.
+fn tcpSynCookies() TestError!void {
+    try expectChecks("SYN cookies", helpers.tcpSynCookies());
+}
+
 /// Sockets from ring 3: TCP over the loopback address, between a program
 /// and its child; then the same program through the card, to the host's
 /// echo server (if the script started one).
 fn socketsProgram() TestError!void {
+    helpers.useQemuAddress(); // for the host part
     // TIME-WAIT is a minute: a connection closed here would be freed in
     // the middle of a later case, which counts memory. A moment, here.
     root.kernel.net.stack.tcp_config.time_wait = 200;
@@ -311,6 +319,7 @@ fn socketsProgram() TestError!void {
 /// a connection it makes itself, and the peer fetches two pages through
 /// the port QEMU forwards (the script checks what it got).
 fn goHttpServer() TestError!void {
+    helpers.useQemuAddress();
     if (!helpers.haveFixtures(&.{"go-httpd-static"})) return;
     var text: [16]u8 = undefined;
     const port = helpers.tcpEchoPort(&text) orelse {
@@ -336,6 +345,7 @@ fn goHttpServer() TestError!void {
 /// milestone 12's exit test. As `goHttpServer`, with the .NET runtime:
 /// the peer fetches `/api/hello/host` (JSON) and `/quit`.
 fn aspNetServer() TestError!void {
+    helpers.useQemuAddress();
     if (!helpers.haveFixtures(&.{"dotnet-webapi/webapi"})) return;
     if (!helpers.fileExists("/lib64/ld-linux-x86-64.so.2")) {
         root.print("  skipped: the image has no C library (scripts/fetch-sysroot.sh)\n", .{});
@@ -365,6 +375,7 @@ fn aspNetServer() TestError!void {
 /// The network as a grant: a process narrows what of the network it may
 /// use, and what is outside is refused, for it and its children.
 fn networkGrant() TestError!void {
+    helpers.useQemuAddress();
     root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
     defer root.kernel.net.stack.tcp_config = .{};
     _ = helpers.runProgram("/test/netgrant"); // warm up: the heap may grow
@@ -375,6 +386,22 @@ fn networkGrant() TestError!void {
     try check(code == 0);
     try check(helpers.networkTcpSettled());
     try expectFootprint(memory); // the grants went with their processes
+}
+
+/// UDP to a closed port: ICMP "port unreachable", limited in rate, and
+/// `ECONNREFUSED` for a connected socket.
+fn networkUdpRefused() TestError!void {
+    try expectChecks("UDP refused", helpers.networkUdpRefused());
+}
+
+/// UDP datagrams longer than a frame: whole over loopback, in fragments
+/// to the host and back, put back together whatever their order. After
+/// `/test/sockets`, whose datagrams the host's echo counts first.
+fn networkUdpLarge() TestError!void {
+    _ = helpers.networkUdpLarge(); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    try expectChecks("UDP large", helpers.networkUdpLarge());
+    try expectFootprint(memory); // every buffer given back
 }
 
 /// Unix-domain sockets: pairs, a listener at a path and at an abstract
@@ -392,6 +419,16 @@ fn unixSockets() TestError!void {
 /// The address from a DHCP server.
 fn networkDhcp() TestError!void {
     try expectChecks("network DHCP", helpers.networkDhcp());
+}
+
+/// The DHCP lease renewed, rebound, run out and given back.
+fn networkDhcpLease() TestError!void {
+    try expectChecks("network DHCP lease", helpers.networkDhcpLease());
+}
+
+/// No address until one is given; loopback works without.
+fn networkNoAddress() TestError!void {
+    try expectChecks("network without an address", helpers.networkNoAddress());
 }
 
 /// The network card sends and receives a frame.
@@ -2652,11 +2689,16 @@ fn runCases() noreturn {
         .{ .name = "an idle CPU takes interrupts with a request to switch threads left standing", .func = idleWithPreemptRequest },
         .{ .name = "a thread alone on a CPU takes no ticks; a second one brings them back", .func = tickWhenAlone },
         .{ .name = "poll waiters are woken only by the objects they watch; retired objects outlive their waiters", .func = readinessPerObject },
+        .{ .name = "the network stack starts with no address: loopback only; one set by hand and cleared", .func = networkNoAddress },
         .{ .name = "the network card: an ARP request for the gateway, its reply by interrupt (virtio-net)", .func = networkCard },
         .{ .name = "the network stack: the gateway answers a ping (ARP, IPv4, ICMP)", .func = networkPing },
         .{ .name = "DHCP: address, netmask, gateway and name server from QEMU's server (UDP, broadcast)", .func = networkDhcp },
+        .{ .name = "DHCP: the lease renewed at T1, from anyone at T2, given up when it runs out, given back (short times)", .func = networkDhcpLease },
         .{ .name = "TCP with the host: 300 KiB out and back, a refusal, a connection from the host answered", .func = networkTcp },
+        .{ .name = "TCP SYN cookies: a flood past the half-open limit keeps nothing; a connection opens through a cookie", .func = tcpSynCookies },
+        .{ .name = "UDP to a closed port: ICMP port unreachable (never to a broadcast, limited in rate), ECONNREFUSED on a connected socket", .func = networkUdpRefused },
         .{ .name = "sockets: listen, accept, connect, data, poll and epoll, refusals, over loopback and to the host (ring 3)", .func = socketsProgram },
+        .{ .name = "UDP longer than a frame: whole over loopback, in fragments to the host and back, put together in any order, dropped on overlap", .func = networkUdpLarge },
         .{ .name = "the network as a grant: only what was allowed, for a process and its children; never widened (ring 3)", .func = networkGrant },
         .{ .name = "Unix-domain sockets: pairs, paths and abstract names, datagrams, credentials, epoll (ring 3)", .func = unixSockets },
         .{ .name = "a web server in Go (net/http) answers the host through a forwarded port", .func = goHttpServer },

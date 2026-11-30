@@ -3511,8 +3511,10 @@ fn socketRecv(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
 /// the socket's peer. `EMSGSIZE` if it does not fit one.
 fn datagramSend(of: *OpenFile, ptr: u64, count: u64, to: ?ksocket.Name) u64 {
     if (count > knet.UDP_MAX) return err(.MSGSIZE);
-    var data: [knet.UDP_MAX]u8 = undefined;
     const len: usize = @intCast(count);
+    // (Up to 64 KiB: on the heap, not the kernel stack.)
+    const data = heap.allocator.alloc(u8, @max(len, 1)) catch return err(.NOMEM);
+    defer heap.allocator.free(data);
     uaccess.copyFromUser(data[0..len], ptr) catch return err(.FAULT);
     return switch (ksocket.sendTo(of.socket, data[0..len], to)) {
         .n => |n| n,
@@ -3522,7 +3524,8 @@ fn datagramSend(of: *OpenFile, ptr: u64, count: u64, to: ?ksocket.Name) u64 {
 
 /// The next datagram into the program's buffer; its sender in `from`.
 fn datagramRecv(of: *OpenFile, ptr: u64, len: u64, nonblock: bool, peek: bool, from: ?*ksocket.Name) u64 {
-    var data: [knet.UDP_MAX]u8 = undefined;
+    const data = heap.allocator.alloc(u8, @intCast(@max(@min(len, knet.UDP_MAX), 1))) catch return err(.NOMEM);
+    defer heap.allocator.free(data);
     switch (ksocket.recvFrom(of.socket, data[0..@intCast(@min(len, data.len))], nonblock, peek, from)) {
         .n => |n| {
             uaccess.copyToUser(ptr, data[0..n]) catch return err(.FAULT);
@@ -3616,8 +3619,8 @@ fn sysSockName(fd: u64, addr: u64, len_ptr: u64, peer: bool) u64 {
 }
 
 /// `setsockopt`: the options servers set. Those that change nothing here
-/// yet (address reuse, no delay: nothing is delayed) are kept and told
-/// back; unknown ones are `ENOPROTOOPT`.
+/// yet (address reuse) are kept and told back; unknown ones are
+/// `ENOPROTOOPT`.
 fn sysSetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len: u64) u64 {
     const of = switch (socketFile(fd)) {
         .of => |o| o,
@@ -3648,7 +3651,8 @@ fn sysSetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len: u64) u64 {
             else => return err(.NOPROTOOPT),
         },
         abi.IPPROTO.TCP => switch (name) {
-            abi.TCP.NODELAY => sock.nodelay = value != 0,
+            abi.TCP.NODELAY => ksocket.setNodelay(sock, value != 0),
+            abi.TCP.QUICKACK => ksocket.setQuickack(sock, value != 0),
             abi.TCP.KEEPIDLE, abi.TCP.KEEPINTVL, abi.TCP.KEEPCNT => {},
             else => return err(.NOPROTOOPT),
         },
@@ -3704,6 +3708,7 @@ fn sysGetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len_ptr: u64) u
         },
         abi.IPPROTO.TCP => switch (name) {
             abi.TCP.NODELAY => @intFromBool(sock.nodelay),
+            abi.TCP.QUICKACK => @intFromBool(ksocket.quickack(sock)),
             else => return err(.NOPROTOOPT),
         },
         else => return err(.NOPROTOOPT),

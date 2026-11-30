@@ -140,6 +140,7 @@ fn udpErrno(e: stack.UdpError) E {
         error.NoPorts, error.OutOfMemory => .NOMEM,
         error.NoDevice, error.NoRoute => .NETUNREACH,
         error.TooLong => .MSGSIZE,
+        error.Refused => .CONNREFUSED,
     };
 }
 
@@ -255,6 +256,9 @@ pub fn accept(s: *Socket, nonblock: bool) Accepted {
         return .{ .err = errno(e) };
     };
     new.conn = cn;
+    // As on Linux, it has its listener's `TCP_NODELAY`.
+    new.nodelay = s.nodelay;
+    if (new.nodelay) stack.tcpNodelay(cn, true);
     const ends = stack.tcpEnds(cn);
     new.addr = ends.local.addr;
     new.port = ends.local.port;
@@ -304,6 +308,7 @@ pub fn connect(s: *Socket, addr: Ip, port: u16, nonblock: bool) ?E {
     const dst = if (addr == 0) packet.ip(127, 0, 0, 1) else addr;
     const cn = stack.tcpOpen(dst, port, s.port) catch |e| return errno(e);
     s.conn = cn;
+    if (s.nodelay) stack.tcpNodelay(cn, true);
     s.pending_error.store(0, .release);
     s.state.store(.connecting, .release);
     stack.tcpNotify(cn, changed, @intFromPtr(s));
@@ -398,7 +403,7 @@ pub fn sendTo(s: *Socket, data: []const u8, to: ?Name) Bytes {
 pub fn recvFrom(s: *Socket, buf: []u8, nonblock: bool, peek: bool, from: ?*Name) Bytes {
     const u = s.udp orelse return .{ .err = .OPNOTSUPP };
     while (true) {
-        if (stack.udpRecv(u, buf, peek)) |d| {
+        if (stack.udpRecv(u, buf, peek) catch |e| return .{ .err = udpErrno(e) }) |d| {
             if (from) |f| f.* = .{ .addr = d.addr, .port = d.port };
             return .{ .n = d.len };
         }
@@ -460,6 +465,7 @@ pub fn peerName(s: *Socket) ?Name {
 
 /// The error a failed `connect` left (`SO_ERROR`): told once.
 pub fn takeError(s: *Socket) u16 {
+    if (s.udp) |u| return if (stack.udpPendingError(u, true)) @intFromEnum(E.CONNREFUSED) else 0;
     settle(s);
     return s.pending_error.swap(0, .acq_rel);
 }
@@ -467,6 +473,22 @@ pub fn takeError(s: *Socket) u16 {
 pub fn setKeepalive(s: *Socket, on: bool) void {
     s.keepalive = on;
     if (s.conn) |cn| stack.tcpKeepalive(cn, on);
+}
+
+/// `TCP_NODELAY`: kept, and given to its connection (now, or when it has one).
+pub fn setNodelay(s: *Socket, on: bool) void {
+    s.nodelay = on;
+    if (s.conn) |cn| stack.tcpNodelay(cn, on);
+}
+
+/// `TCP_QUICKACK`, for its connection; without one there is nothing to do.
+pub fn setQuickack(s: *Socket, on: bool) void {
+    if (s.conn) |cn| stack.tcpQuickack(cn, on);
+}
+
+/// What `TCP_QUICKACK` reads back (on, without a connection, as on Linux).
+pub fn quickack(s: *Socket) bool {
+    return if (s.conn) |cn| stack.tcpQuickackOn(cn) else true;
 }
 
 /// What `poll` is to say of it.
@@ -485,7 +507,7 @@ pub fn ready(s: *Socket) Ready {
         return .{ .in = r.in, .out = r.out, .rdhup = r.rdhup, .hup = r.hup };
     }
     // A datagram can always be sent; one can be read when one is there.
-    if (s.udp) |u| return .{ .in = stack.udpReadable(u) or s.shut_read, .out = true };
+    if (s.udp) |u| return .{ .in = stack.udpReadable(u) or s.shut_read, .out = true, .err = stack.udpPendingError(u, false) };
     settle(s);
     switch (s.state.load(.acquire)) {
         .listening => return .{ .in = stack.tcpAcceptReady(s.listener.?) },

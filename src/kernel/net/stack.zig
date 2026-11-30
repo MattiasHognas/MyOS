@@ -1,15 +1,15 @@
 //! The network stack's kernel half: one device (`netdev.zig`), one IPv4
 //! address, and what comes in handled on the device's thread.
 //!
-//! The address is asked for with DHCP (`configure`); until a server has
-//! answered it is what is set here: 10.0.2.15/24 with the gateway
-//! 10.0.2.2, which is what QEMU's user networking gives. ARP requests
-//! for the address are answered and every ARP reply for it is kept
+//! The address is asked for with DHCP (`configure`, and the lease kept
+//! with `maintainLease`), or set by hand (`setAddress`); until then there
+//! is none (0), and only the loopback addresses work. ARP requests for
+//! the address are answered and every ARP reply for it is kept
 //! (`packet.ArpCache`); ICMP echo requests are answered; an IPv4
 //! datagram is sent to its next hop (on the subnet, or the gateway) once
 //! ARP has said where that is. UDP datagrams go to whoever has taken
-//! their port (`udpBind`): the DHCP client for now, sockets next.
-//! `ping` is the kernel's own use, and the tests'.
+//! their port (`udpBind`, the DHCP client's) or to sockets. `ping` is
+//! the kernel's own use, and the tests'.
 //!
 //! One lock (rank `net_stack`, after the card's receive queue's and before
 //! its transmit queue's) covers the cache, the waiters and the one
@@ -31,9 +31,11 @@ const cpu = @import("../../arch/x86_64/cpu.zig");
 
 pub const Ip = packet.Ip;
 
-pub var address: Ip = packet.ip(10, 0, 2, 15);
-pub var netmask: Ip = packet.ip(255, 255, 255, 0);
-pub var gateway: Ip = packet.ip(10, 0, 2, 2);
+/// The machine's address on the card's network, its netmask and the
+/// gateway: none (0) until DHCP or `setAddress` gives them.
+pub var address: Ip = 0;
+pub var netmask: Ip = 0;
+pub var gateway: Ip = 0;
 /// The name server DHCP named (0: none); for `/etc/resolv.conf`.
 pub var dns: Ip = 0;
 /// Seconds the address is ours, as DHCP said (0: not from DHCP).
@@ -59,7 +61,16 @@ pub const UdpHandler = *const fn (src: Ip, src_port: u16, data: []const u8) void
 var udp_ports: [8]?struct { port: u16, handler: UdpHandler } = @splat(null);
 
 /// Frames and datagrams counted, for tests and `/proc` later.
-pub var stats: struct { received: u64 = 0, dropped: u64 = 0, sent: u64 = 0 } = .{};
+pub var stats: struct { received: u64 = 0, dropped: u64 = 0, sent: u64 = 0, unreachable_sent: u64 = 0, reassembled: u64 = 0 } = .{};
+
+/// Datagrams that come in fragments are put back together here (from the
+/// wire: over loopback nothing is fragmented). Four at a time, each in a
+/// static buffer of its own for the largest there is: 270 KiB in all,
+/// never more (Linux lets fragments take up to 4 MiB). The bytes held are
+/// limited by the buffers, so the table's own limit is set to them.
+const REASSEMBLY_SLOTS = 4;
+var reassembly_slots: [REASSEMBLY_SLOTS]packet.reassembly.Slot = @splat(.{});
+var fragments: packet.reassembly.Table = .{ .slots = &reassembly_slots, .max_bytes = REASSEMBLY_SLOTS * packet.reassembly.MAX_DATA };
 
 /// Take `dev` as the stack's device: what it receives comes here.
 pub fn init(dev: *const netdev.Device) void {
@@ -82,20 +93,24 @@ pub fn receive(dev: *const netdev.Device, frame: []const u8) void {
     switch (eth.ethertype) {
         packet.ETHERTYPE_ARP => arpIn(dev, packet.parseArp(eth.payload) orelse return drop()),
         packet.ETHERTYPE_IPV4 => {
-            const p = packet.parseIpv4(eth.payload) orelse return drop();
+            const piece = packet.parseIpv4(eth.payload) orelse return drop();
             // Nothing from the wire is for the loopback addresses (RFC 1122).
-            if (isLoopback(p.dst) or isLoopback(p.src)) return drop();
+            if (isLoopback(piece.dst) or isLoopback(piece.src)) return drop();
             // To us, or to everyone; and while there is no address yet
             // (DHCP is asking for one), whatever the card took in: the
             // server may answer to the address it is about to give.
-            const ours = p.dst == address and address != 0;
-            if (!ours and address != 0 and !isBroadcast(p.dst)) return drop();
+            const ours = piece.dst == address and address != 0;
+            if (!ours and address != 0 and !isBroadcast(piece.dst)) return drop();
             // Whoever sends to us is where it says it is: no ARP needed
             // to answer.
-            if (ours and sameSubnet(p.src)) arp.insert(p.src, eth.src);
+            if (ours and sameSubnet(piece.src)) arp.insert(piece.src, eth.src);
+            // A fragment waits for the rest; the last one to come brings
+            // the datagram, handled as if it had come whole.
+            const p = packet.reassemble(&fragments, nowMs(), piece) orelse return;
+            if (piece.isFragment()) stats.reassembled += 1;
             switch (p.proto) {
                 packet.PROTO_ICMP => if (ours) icmpIn(p, eth.src) else drop(),
-                packet.PROTO_UDP => udpIn(p),
+                packet.PROTO_UDP => udpIn(p, eth.src, eth.dst[0] & 1 != 0),
                 packet.PROTO_TCP => if (ours) tcpIn(p, eth.src) else drop(),
                 else => drop(),
             }
@@ -117,6 +132,14 @@ var loop_packets: [LOOP_SLOTS][LOOP_MAX]u8 = undefined;
 var loop_lens: [LOOP_SLOTS]u16 = @splat(0);
 var loop_head: usize = 0;
 var loop_count: usize = 0;
+/// A UDP datagram longer than a slot goes over loopback whole, as on
+/// Linux (whose loopback takes 64 KiB at once: nothing is fragmented
+/// there), in a buffer from the heap that its slot points to, freed when
+/// it is taken in. At most `LOOP_BIG_BYTES` of them wait at once; more
+/// are dropped, as a full queue drops.
+const LOOP_BIG_BYTES = 256 * 1024;
+var loop_big: [LOOP_SLOTS]?[]u8 = @splat(null);
+var loop_big_bytes: usize = 0;
 
 pub fn isLoopback(a: Ip) bool {
     return a >> 24 == 127;
@@ -134,6 +157,22 @@ fn loopSend(datagram: []const u8) void {
     const slot = (loop_head + loop_count) % LOOP_SLOTS;
     @memcpy(loop_packets[slot][0..datagram.len], datagram);
     loop_lens[slot] = @intCast(datagram.len);
+    loop_count += 1;
+    stats.sent += 1;
+}
+
+/// Queue a UDP datagram for ourselves that is longer than a slot: written
+/// whole into a buffer of its own (`loop_big`). With the lock held.
+fn loopSendUdp(src: Ip, dst: Ip, src_port: u16, dst_port: u16, data: []const u8) void {
+    const len = packet.IP_HEADER + packet.UDP_HEADER + data.len;
+    if (loop_count == LOOP_SLOTS or loop_big_bytes + len > LOOP_BIG_BYTES) return drop();
+    const buf = heap.allocator.alloc(u8, len) catch return drop();
+    const udp_len = packet.writeUdp(buf[packet.IP_HEADER..], src, dst, src_port, dst_port, data);
+    packet.writeIpv4(buf, src, dst, packet.PROTO_UDP, nextId(), udp_len);
+    const slot = (loop_head + loop_count) % LOOP_SLOTS;
+    loop_big[slot] = buf;
+    loop_lens[slot] = @intCast(len);
+    loop_big_bytes += len;
     loop_count += 1;
     stats.sent += 1;
 }
@@ -163,10 +202,18 @@ fn loopDeliver(most: usize) void {
     while (loop_count != 0 and budget != 0) : (budget -= 1) {
         const slot = loop_head;
         stats.received += 1;
-        if (packet.parseIpv4(loop_packets[slot][0..loop_lens[slot]])) |p| {
+        const bytes = loop_big[slot] orelse loop_packets[slot][0..loop_lens[slot]];
+        defer if (loop_big[slot]) |b| {
+            loop_big_bytes -= b.len;
+            loop_big[slot] = null;
+            heap.allocator.free(b);
+        };
+        const piece = packet.parseIpv4(bytes);
+        if (if (piece) |one| packet.reassemble(&fragments, nowMs(), one) else null) |p| {
             switch (p.proto) {
                 packet.PROTO_TCP => tcpIn(p, null),
-                packet.PROTO_UDP => udpIn(p),
+                packet.PROTO_UDP => udpIn(p, null, false),
+                packet.PROTO_ICMP => icmpIn(p, null),
                 else => drop(),
             }
         } else drop();
@@ -183,12 +230,23 @@ fn sameSubnet(a: Ip) bool {
     return a & netmask == address & netmask;
 }
 
+/// Where a datagram to `dst` goes first: `dst` itself on the subnet,
+/// else the gateway. Null when there is no way: no address, or no
+/// gateway for what is not on the subnet (Linux's `ENETUNREACH`).
+fn nextHop(dst: Ip) ?Ip {
+    if (address == 0) return null;
+    if (sameSubnet(dst)) return dst;
+    return if (gateway != 0) gateway else null;
+}
+
 /// Everyone on this network: the limited broadcast, or the subnet's.
 fn isBroadcast(a: Ip) bool {
     return a == packet.IP_BROADCAST or (address != 0 and a == (address | ~netmask));
 }
 
-fn udpIn(p: packet.Ipv4) void {
+/// A UDP datagram came, from the card at `from` (null: from ourselves);
+/// in a frame to everyone on the wire if `link_broadcast`.
+fn udpIn(p: packet.Ipv4, from: ?packet.Mac, link_broadcast: bool) void {
     const u = packet.parseUdp(p.payload, p.src, p.dst) orelse return drop();
     for (udp_ports) |slot| {
         const s = slot orelse continue;
@@ -205,7 +263,48 @@ fn udpIn(p: packet.Ipv4) void {
         _ = sock.waiting.wakeAll();
         return;
     }
-    drop(); // nobody has the port (an ICMP "port unreachable" is an open task)
+    drop(); // nobody has the port: its sender is told so
+    portUnreachable(p, from, link_broadcast);
+}
+
+/// ICMP errors sent to the wire: at most `ICMP_ERRORS_BURST` at once and
+/// one a second after that (Linux's limit for one destination; this one
+/// is for all of them together).
+const ICMP_ERRORS_BURST = 6;
+const ICMP_ERRORS_PER_SECOND = 1;
+var icmp_errors: packet.TokenBucket = .{ .per_second = ICMP_ERRORS_PER_SECOND, .burst = ICMP_ERRORS_BURST };
+
+/// Tell the sender of `p` that nobody has the port it went to (ICMP
+/// "port unreachable", RFC 1122 4.1.3.1): how a program learns that its
+/// peer is gone. Never for what RFC 1122 says must not be answered
+/// (`packet.icmpErrorAllowed`); from the wire only for what came to our
+/// own address, and within the limit. Over loopback there is no limit,
+/// as on Linux. With the lock held.
+fn portUnreachable(p: packet.Ipv4, from: ?packet.Mac, link_broadcast: bool) void {
+    if (!packet.icmpErrorAllowed(p, link_broadcast, if (address != 0) address | ~netmask else 0)) return;
+    if (from != null) {
+        if (address == 0 or p.dst != address) return;
+        if (!icmp_errors.take(nowMs())) return;
+    }
+    const at = packet.ETH_HEADER + packet.IP_HEADER;
+    const len = packet.writeIcmpUnreachable(out[at..], packet.ICMP_PORT_UNREACHABLE, p);
+    ipSend(from, p.dst, p.src, packet.PROTO_ICMP, len);
+    stats.unreachable_sent += 1;
+}
+
+/// An ICMP "port unreachable" came for a datagram of ours: a connected
+/// socket that sent it (from its port, to its peer) hears of it, as
+/// `ECONNREFUSED` from its next call. Linux tells only connected ones:
+/// an unconnected socket could not tell which of its peers is meant.
+fn udpRefused(u: packet.Unreachable) void {
+    for (&udp_socks) |*sock| {
+        if (!sock.used or sock.port != u.src_port or sock.peer_port == 0) continue;
+        if (sock.peer_addr != u.dst or sock.peer_port != u.dst_port) continue;
+        if (sock.addr != 0 and sock.addr != u.src) continue;
+        sock.refused = true;
+        if (sock.on_change) |f| f(sock.ctx);
+        _ = sock.waiting.wakeAll();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -214,10 +313,12 @@ fn udpIn(p: packet.Ipv4) void {
 // comes, as UDP may.
 
 const UDP_SOCKETS = 32;
-const UDP_QUEUE = 32 * 1024;
-/// The most data in one datagram: what fits one frame (nothing is
-/// fragmented yet).
-pub const UDP_MAX = 1472;
+/// A socket's queue: room for the longest datagram and then some (Linux's
+/// is about 208 KiB, counted with what it spends on each datagram).
+const UDP_QUEUE = 128 * 1024;
+/// The most data in one datagram: what fits in the longest IPv4 datagram
+/// with its headers. Longer than a frame, it goes in fragments.
+pub const UDP_MAX = 65507;
 
 pub const Udp = struct {
     used: bool = false,
@@ -237,6 +338,9 @@ pub const Udp = struct {
     ctx: usize = 0,
     /// Threads waiting for a datagram of it.
     waiting: WaitQueue = .{},
+    /// Its peer's machine said nobody has the port (ICMP): the next `send`
+    /// or `recv` fails with that, once.
+    refused: bool = false,
 
     const RECORD = 8;
 
@@ -350,14 +454,23 @@ pub fn udpSendFrom(u: *Udp, dst: Ip, port: u16, data: []const u8) UdpError!void 
     const held = lock.acquire();
     defer unlock(held);
     if (data.len > UDP_MAX) return error.TooLong;
+    if (u.refused) {
+        u.refused = false;
+        return error.Refused;
+    }
     if (u.port == 0) try udpBindLocked(u, 0, 0);
     return udpSendLocked(dst, u.port, port, data);
 }
 
 /// The next datagram that came for `u`, without waiting; null if none.
-pub fn udpRecv(u: *Udp, buf: []u8, peek: bool) ?Datagram {
+/// An error the peer's machine sent comes first (as on Linux), once.
+pub fn udpRecv(u: *Udp, buf: []u8, peek: bool) UdpError!?Datagram {
     const held = lock.acquire();
     defer unlock(held);
+    if (u.refused) {
+        u.refused = false;
+        return error.Refused;
+    }
     return u.pop(buf, peek);
 }
 
@@ -367,11 +480,21 @@ pub fn udpReadable(u: *Udp) bool {
     return u.len != 0;
 }
 
+/// Whether an error waits to be told (`poll`'s `POLLERR`); with `take`,
+/// it is told now (`SO_ERROR`) and not again.
+pub fn udpPendingError(u: *Udp, take: bool) bool {
+    const held = lock.acquire();
+    defer unlock(held);
+    const was = u.refused;
+    if (take) u.refused = false;
+    return was;
+}
+
 /// Wait until a datagram is there for `u`. A signal ends the wait.
 pub fn udpAwait(u: *Udp) TcpError!void {
     const held = lock.acquire();
     defer unlock(held);
-    while (u.used and u.len == 0) _ = try tcpWait(&u.waiting, FOREVER);
+    while (u.used and u.len == 0 and !u.refused) _ = try tcpWait(&u.waiting, FOREVER);
 }
 
 pub fn udpNotify(u: *Udp, f: ?*const fn (usize) void, ctx: usize) void {
@@ -388,7 +511,16 @@ pub fn udpNames(u: *Udp) struct { addr: Ip, port: u16, peer_addr: Ip, peer_port:
     return .{ .addr = u.addr, .port = u.port, .peer_addr = u.peer_addr, .peer_port = u.peer_port };
 }
 
-pub const UdpError = error{ PortTaken, NoPorts, NoDevice, TooLong, NoRoute, OutOfMemory };
+pub const UdpError = error{
+    PortTaken,
+    NoPorts,
+    NoDevice,
+    TooLong,
+    NoRoute,
+    OutOfMemory,
+    /// The peer's machine said nobody has the port (ICMP).
+    Refused,
+};
 
 /// Have `handler` take the datagrams that come for `port`.
 pub fn udpBind(port: u16, handler: UdpHandler) UdpError!void {
@@ -425,10 +557,11 @@ pub fn udpSend(dst: Ip, src_port: u16, dst_port: u16, data: []const u8) UdpError
 
 fn udpSendLocked(dst: Ip, src_port: u16, dst_port: u16, data: []const u8) UdpError!void {
     const udp_at = packet.ETH_HEADER + packet.IP_HEADER;
-    if (data.len > out.len - udp_at - packet.UDP_HEADER) return error.TooLong;
+    if (data.len > UDP_MAX) return error.TooLong;
     // To ourselves: through the loopback queue, card or no card.
     if (isLocal(dst)) {
         const src = if (isLoopback(dst)) packet.ip(127, 0, 0, 1) else address;
+        if (data.len > LOOP_MAX - packet.IP_HEADER - packet.UDP_HEADER) return loopSendUdp(src, dst, src_port, dst_port, data);
         const len = packet.writeUdp(out[udp_at..], src, dst, src_port, dst_port, data);
         return ipSend(null, src, dst, packet.PROTO_UDP, len);
     }
@@ -436,9 +569,23 @@ fn udpSendLocked(dst: Ip, src_port: u16, dst_port: u16, data: []const u8) UdpErr
     const mac = if (isBroadcast(dst))
         packet.BROADCAST
     else
-        resolveLocked(dev, if (sameSubnet(dst)) dst else gateway, 1000) orelse return error.NoRoute;
-    const len = packet.writeUdp(out[udp_at..], address, dst, src_port, dst_port, data);
-    ipSend(mac, address, dst, packet.PROTO_UDP, len);
+        resolveLocked(dev, nextHop(dst) orelse return error.NoRoute, 1000) orelse return error.NoRoute;
+    if (packet.UDP_HEADER + data.len <= packet.FRAGMENT_ROOM) {
+        const len = packet.writeUdp(out[udp_at..], address, dst, src_port, dst_port, data);
+        return ipSend(mac, address, dst, packet.PROTO_UDP, len);
+    }
+    // Longer than a frame: in fragments of 1480 bytes, one frame each,
+    // all with one identification. (If the card's queue is full on the
+    // way, the rest is lost, and with it the datagram: UDP may lose it.)
+    var header: [packet.UDP_HEADER]u8 = undefined;
+    packet.writeUdpHeader(&header, address, dst, src_port, dst_port, data);
+    const id = nextId();
+    var pieces: packet.Fragments = .{ .len = packet.UDP_HEADER + data.len };
+    while (pieces.next()) |piece| {
+        const len = packet.writeFragment(out[packet.ETH_HEADER..], address, dst, packet.PROTO_UDP, id, piece, &header, data);
+        packet.writeEthernet(&out, mac, dev.mac, packet.ETHERTYPE_IPV4);
+        sendFrame(dev, out[0..@max(packet.ETH_HEADER + len, packet.ETH_MIN_FRAME)]);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -452,16 +599,17 @@ var dhcp_xid: u32 = 0;
 var dhcp_reply: ?dhcp.Reply = null;
 
 fn dhcpIn(_: Ip, src_port: u16, data: []const u8) void {
-    if (src_port != dhcp.SERVER_PORT) return;
+    if (src_port != dhcp.SERVER_PORT or dhcp_deaf) return;
     const dev = device orelse return;
     dhcp_reply = dhcp.parseReply(data, dhcp_xid, dev.mac) orelse return;
     _ = waiters.wakeAll();
 }
 
-/// Send `message` (written by `write` into a buffer) to every DHCP server
-/// and wait for an answer of kind `want`, sending again each second, for
-/// `ms` in all. With the lock held; released while waiting.
-fn dhcpExchange(message: []const u8, want: dhcp.Kind, ms: u64) ?dhcp.Reply {
+/// Send `message` to the DHCP server at `to` (the broadcast address:
+/// every server) and wait for an answer of kind `want`, sending again
+/// each second, for `ms` in all. With the lock held; released while
+/// waiting.
+fn dhcpExchange(to: Ip, message: []const u8, want: dhcp.Kind, ms: u64) ?dhcp.Reply {
     const until = clock.nanos() + ms * std.time.ns_per_ms;
     var again: u64 = 0;
     dhcp_reply = null;
@@ -471,12 +619,75 @@ fn dhcpExchange(message: []const u8, want: dhcp.Kind, ms: u64) ?dhcp.Reply {
             dhcp_reply = null; // an answer to an earlier message
         }
         if (clock.nanos() >= again) {
-            udpSendLocked(packet.IP_BROADCAST, dhcp.CLIENT_PORT, dhcp.SERVER_PORT, message) catch return null;
+            udpSendLocked(to, dhcp.CLIENT_PORT, dhcp.SERVER_PORT, message) catch return null;
             again = clock.nanos() + std.time.ns_per_s;
         }
         _ = waiters.waitTimeoutKillable(&lock, timer.msToTicks(20));
     }
     return null;
+}
+
+/// A number for an exchange nobody else on the wire is likely to use.
+fn newXid(dev: *const netdev.Device) u32 {
+    return @truncate(clock.nanos() ^ std.mem.readInt(u32, dev.mac[2..6], .big));
+}
+
+/// The lease the address came with (null: none, or the address was not
+/// from DHCP), and when to ask again for it if the last ask got no answer.
+pub var lease: ?dhcp.Lease = null;
+var lease_retry_ms: u64 = 0;
+/// The least time between two asks while renewing (RFC 2131 4.4.5: 60
+/// seconds); tests shorten it.
+pub var lease_min_retry_ms: u64 = 60_000;
+/// For tests: what DHCP servers say is not heard, as if none answered
+/// (QEMU's server cannot be stopped).
+pub var dhcp_deaf: bool = false;
+
+/// Take what an ACK said: the address and what goes with it, and the
+/// lease's times from `now_ms`. With the lock held.
+fn takeLease(r: dhcp.Reply, now_ms: u64) void {
+    if (address != r.address) arp = .{}; // another network, maybe: nothing known of it yet
+    address = r.address;
+    // A server that names no netmask: the address's old class would be
+    // the rule; a /24 is what such servers mean in practice.
+    netmask = if (r.netmask != 0) r.netmask else packet.ip(255, 255, 255, 0);
+    gateway = r.router;
+    dns = r.dns;
+    lease_seconds = r.lease;
+    lease = dhcp.Lease.fromReply(r, now_ms);
+    lease_retry_ms = 0;
+}
+
+/// Set the address by hand: `addr` with `mask`, and `gw` as the gateway
+/// (0: none, only the subnet is reached). What DHCP gave is forgotten,
+/// its lease with it (nothing renews it any more). From the kernel; the
+/// calls a program sets it with are 12.3's.
+pub fn setAddress(addr: Ip, mask: Ip, gw: Ip) void {
+    const held = lock.acquire();
+    defer unlock(held);
+    dropAddressLocked();
+    address = addr;
+    netmask = mask;
+    gateway = gw;
+}
+
+/// No address: only the loopback addresses work.
+pub fn clearAddress() void {
+    const held = lock.acquire();
+    defer unlock(held);
+    dropAddressLocked();
+}
+
+/// No address any more (a lease run out or refused, one given back).
+/// With the lock held.
+fn dropAddressLocked() void {
+    address = 0;
+    netmask = 0;
+    gateway = 0;
+    dns = 0;
+    lease_seconds = 0;
+    lease = null;
+    arp = .{};
 }
 
 /// Ask for an address with DHCP and take what a server gives: the
@@ -494,16 +705,15 @@ pub fn configure(ms: u64) bool {
     const dev = device orelse return false;
     const before = .{ address, netmask, gateway };
     address = 0;
-    // A number for the exchange nobody else on the wire is likely to use.
-    dhcp_xid = @truncate(clock.nanos() ^ std.mem.readInt(u32, dev.mac[2..6], .big));
+    dhcp_xid = newXid(dev);
     defer dhcp_xid = 0;
     var message: [dhcp.MIN_LEN]u8 = undefined;
     const got: ?dhcp.Reply = blk: {
         var len = dhcp.writeDiscover(&message, dhcp_xid, dev.mac);
-        const offer = dhcpExchange(message[0..len], .offer, ms) orelse break :blk null;
+        const offer = dhcpExchange(packet.IP_BROADCAST, message[0..len], .offer, ms) orelse break :blk null;
         if (offer.kind != .offer or offer.address == 0) break :blk null;
         len = dhcp.writeRequest(&message, dhcp_xid, dev.mac, offer.address, offer.server);
-        const ack = dhcpExchange(message[0..len], .ack, ms) orelse break :blk null;
+        const ack = dhcpExchange(packet.IP_BROADCAST, message[0..len], .ack, ms) orelse break :blk null;
         if (ack.kind != .ack or ack.address != offer.address) break :blk null;
         break :blk ack;
     };
@@ -511,14 +721,120 @@ pub fn configure(ms: u64) bool {
         address, netmask, gateway = before;
         return false;
     };
-    address = r.address;
-    // A server that names no netmask: the address's old class would be
-    // the rule; a /24 is what such servers mean in practice.
-    netmask = if (r.netmask != 0) r.netmask else packet.ip(255, 255, 255, 0);
-    gateway = r.router;
-    dns = r.dns;
-    lease_seconds = r.lease;
     arp = .{}; // another network, maybe: nothing known of it yet
+    takeLease(r, nowMs());
+    return true;
+}
+
+/// What `maintainLease` did.
+pub const LeaseEvent = enum {
+    /// Nothing was due (or there is no lease).
+    nothing,
+    /// The server (renewing) or a server (rebinding) gave the lease again.
+    renewed,
+    /// Asked, and no answer: asked again later (`leaseNextMs`); the
+    /// address stays meanwhile.
+    no_answer,
+    /// A server said no (NAK), or gave another address: the address was
+    /// given up and asked for again from scratch.
+    refused,
+    /// The lease ran out with no answer: the address was given up and
+    /// asked for again from scratch.
+    expired,
+};
+
+/// Keep the lease (RFC 2131 4.4.5): from T1 a REQUEST to the server that
+/// gave it, from T2 to everyone, each waiting up to `ms` for the answer
+/// and sent again later if none came (`dhcp.Lease.nextAt`); at the end
+/// of the lease the address is given up and asked for again
+/// (`configure`). While it asks, the address stays: everything else goes
+/// on. One step, for whatever is due now; from a thread (it waits).
+pub fn maintainLease(ms: u64) LeaseEvent {
+    const event = leaseStep(ms);
+    if (event == .refused or event == .expired) _ = configure(ms);
+    return event;
+}
+
+fn leaseStep(ms: u64) LeaseEvent {
+    udpBind(dhcp.CLIENT_PORT, dhcpIn) catch return .nothing;
+    defer udpUnbind(dhcp.CLIENT_PORT);
+    const held = lock.acquire();
+    defer unlock(held);
+    const dev = device orelse return .nothing;
+    const l = lease orelse return .nothing;
+    const now = nowMs();
+    const to = switch (l.phase(now)) {
+        .bound => return .nothing,
+        .expired => {
+            dropAddressLocked();
+            return .expired;
+        },
+        .renewing => l.server,
+        .rebinding => packet.IP_BROADCAST,
+    };
+    if (now < lease_retry_ms) return .nothing;
+    dhcp_xid = newXid(dev);
+    defer dhcp_xid = 0;
+    var message: [dhcp.MIN_LEN]u8 = undefined;
+    const len = dhcp.writeRenew(&message, dhcp_xid, dev.mac, l.address);
+    const r = dhcpExchange(to, message[0..len], .ack, ms) orelse {
+        // Counted from when it asked, in the phase it asked in: at T2 the
+        // next ask goes to everyone at once.
+        lease_retry_ms = l.nextAt(now, lease_min_retry_ms);
+        return .no_answer;
+    };
+    if (r.kind != .ack or r.address != l.address) {
+        dropAddressLocked();
+        return .refused;
+    }
+    // (A server that does not name itself again is still the one.)
+    var given = r;
+    if (given.server == 0) given.server = l.server;
+    takeLease(given, nowMs());
+    return .renewed;
+}
+
+/// When `maintainLease` has something to do next (milliseconds of
+/// `clock.nanos`); null if there is no lease to keep.
+pub fn leaseNextMs() ?u64 {
+    const held = lock.acquire();
+    defer unlock(held);
+    const l = lease orelse return null;
+    return switch (l.phase(nowMs())) {
+        .bound => l.t1_ms,
+        .renewing, .rebinding => @max(lease_retry_ms, l.t1_ms),
+        .expired => nowMs(),
+    };
+}
+
+/// For tests: the lease runs from now with these times (ms from now), as
+/// if the server had given a short one.
+pub fn leaseShorten(t1_ms: u64, t2_ms: u64, end_ms: u64) void {
+    const held = lock.acquire();
+    defer unlock(held);
+    const now = nowMs();
+    if (lease) |*l| {
+        l.start_ms = now;
+        l.t1_ms = now + t1_ms;
+        l.t2_ms = now + t2_ms;
+        l.end_ms = now + end_ms;
+    }
+    lease_retry_ms = 0;
+}
+
+/// Give the address back to the server that gave it (DHCPRELEASE, RFC
+/// 2131 4.4.6) and have none. False if there was no lease to give back.
+/// From a thread (the server's hardware address may have to be asked).
+pub fn release() bool {
+    const held = lock.acquire();
+    defer unlock(held);
+    const dev = device orelse return false;
+    const l = lease orelse return false;
+    var message: [dhcp.MIN_LEN]u8 = undefined;
+    const len = dhcp.writeRelease(&message, newXid(dev), dev.mac, l.address, l.server);
+    // (Nothing is answered; if it cannot be sent, the lease runs out.)
+    udpSendLocked(l.server, dhcp.CLIENT_PORT, dhcp.SERVER_PORT, message[0..len]) catch {};
+    dropAddressLocked();
     return true;
 }
 
@@ -533,18 +849,21 @@ fn arpIn(dev: *const netdev.Device, a: packet.Arp) void {
     sendFrame(dev, out[0..packet.ETH_MIN_FRAME]);
 }
 
-fn icmpIn(p: packet.Ipv4, from_mac: packet.Mac) void {
+/// An ICMP message came for us, from the card at `from_mac` (null: from
+/// ourselves, through the loopback queue).
+fn icmpIn(p: packet.Ipv4, from_mac: ?packet.Mac) void {
     const e = packet.parseIcmp(p.payload) orelse return drop();
     switch (e.type) {
         packet.ICMP_ECHO_REQUEST => {
             // The reply, with what the request carried.
-            const dev = device orelse return;
             if (e.data.len > out.len - packet.ETH_HEADER - packet.IP_HEADER - packet.ICMP_HEADER) return drop();
-            packet.writeEthernet(&out, from_mac, dev.mac, packet.ETHERTYPE_IPV4);
             const icmp_at = packet.ETH_HEADER + packet.IP_HEADER;
             const len = packet.writeIcmpEcho(out[icmp_at..], packet.ICMP_ECHO_REPLY, e.id, e.seq, e.data);
-            packet.writeIpv4(out[packet.ETH_HEADER..], address, p.src, packet.PROTO_ICMP, nextId(), len);
-            sendFrame(dev, out[0..@max(icmp_at + len, packet.ETH_MIN_FRAME)]);
+            ipSend(from_mac, p.dst, p.src, packet.PROTO_ICMP, len);
+        },
+        packet.ICMP_DEST_UNREACHABLE => {
+            const u = packet.parseIcmpUnreachable(e) orelse return drop();
+            if (u.proto == packet.PROTO_UDP and u.code == packet.ICMP_PORT_UNREACHABLE) udpRefused(u);
         },
         packet.ICMP_ECHO_REPLY => {
             const w = echo_wanted orelse return;
@@ -595,7 +914,7 @@ pub fn ping(dst: Ip, id: u16, seq: u16, ms: u64) bool {
     const held = lock.acquire();
     defer unlock(held);
     const dev = device orelse return false;
-    const next = if (sameSubnet(dst)) dst else gateway;
+    const next = nextHop(dst) orelse return false;
     const mac = resolveLocked(dev, next, ms) orelse return false;
     echo_wanted = .{ .from = dst, .id = id, .seq = seq };
     echo_seen = false;
@@ -639,9 +958,10 @@ pub fn describe(buf: []u8) []const u8 {
 // has its last data and FIN to get through, and TIME-WAIT to sit out).
 //
 // What comes in is handled on the device's thread; what a timer brings
-// (a retransmission, the end of TIME-WAIT) on a thread of TCP's own,
-// woken by one kernel timer set for the earliest deadline of all
-// connections. Both, and the programs' calls, hold the stack's lock.
+// (a retransmission, the end of TIME-WAIT, an acknowledgment that has
+// waited long enough) on a thread of TCP's own, woken by one kernel
+// timer set for the earliest deadline of all connections. Both, and the
+// programs' calls, hold the stack's lock.
 // One table and one lock for now: tables per CPU are an open task.
 
 const tcp = packet.tcp;
@@ -674,6 +994,13 @@ const BUFFER = 64 * 1024;
 const MAX_CONNECTIONS = 1024;
 const MAX_LISTENERS = 8;
 const BACKLOG = 16;
+/// The most connections of a listener's queue that are not open yet
+/// (half-open: our SYN+ACK sent, its ACK not come): half of it, so that
+/// a flood of SYNs leaves room for the connections that open, through
+/// cookies (Linux keeps a SYN queue apart from the accept queue for the
+/// same reason). Beyond it a SYN is answered with a cookie and nothing
+/// is kept. Tests set it lower.
+pub var tcp_half_open_limit: usize = BACKLOG / 2;
 
 pub const Conn = struct {
     c: tcp.Connection = tcp.Connection.init(&.{}, &.{}),
@@ -707,6 +1034,10 @@ pub const Listener = struct {
     ctx: usize = 0,
     /// Threads waiting in `accept`.
     waiting: WaitQueue = .{},
+    /// When it last answered a SYN with a cookie (milliseconds): only
+    /// for a while after that is an ACK taken to bring one back, so that
+    /// nobody can guess at cookies when there was no reason for them.
+    cookie_at: ?u64 = null,
 };
 
 /// The times and limits new connections get (Linux's; tests shorten them).
@@ -718,12 +1049,20 @@ var listeners: [MAX_LISTENERS]Listener = @splat(.{});
 /// What initial sequence numbers are derived with (RFC 6528): nobody who
 /// does not know it can tell where a connection's numbers start.
 var tcp_secret: [16]u8 = @splat(0);
+/// The key of the SYN cookies (`tcp.cookie`).
+var cookie_secret: tcp.cookie.Key = @splat(0);
+/// Counted, for tests and `/proc` later.
+pub var tcp_stats: struct { cookies_sent: u64 = 0, cookies_taken: u64 = 0 } = .{};
+/// For tests: what goes to this address is lost on the way (0: nothing),
+/// as for a peer that is not there.
+pub var tcp_lose_to: Ip = 0;
 var tcp_timer: timer.Timer = .{ .callback = tcpTimerFired };
 var tcp_thread: ?*thread.Thread = null;
 var tcp_due: std.atomic.Value(bool) = .init(false);
 
 fn tcpInit() void {
     random.bytes(&tcp_secret);
+    random.bytes(&cookie_secret);
     tcp_thread = thread.spawn(tcpWorker, null) catch null;
 }
 
@@ -803,7 +1142,7 @@ fn tcpPump(cn: *Conn) void {
     // (Bounded: a window's worth at a time; the rest when it is acknowledged.)
     while (sent < 64) : (sent += 1) {
         const len = cn.c.transmit(now, out[at..]) orelse break;
-        ipSend(cn.mac, cn.c.local.addr, cn.c.remote.addr, packet.PROTO_TCP, len);
+        if (cn.c.remote.addr != tcp_lose_to) ipSend(cn.mac, cn.c.local.addr, cn.c.remote.addr, packet.PROTO_TCP, len);
     }
     if (cn.on_change) |f| f(cn.ctx);
     _ = cn.waiting.wakeAll();
@@ -880,6 +1219,61 @@ fn tcpWorker() void {
     }
 }
 
+/// A free place in `l`'s queue.
+fn freePlace(l: *Listener) ?*?*Conn {
+    for (&l.queue) |*q| {
+        if (q.* == null) return q;
+    }
+    return null;
+}
+
+/// The connections in `l`'s queue that are not open yet.
+fn halfOpen(l: *const Listener) usize {
+    var n: usize = 0;
+    for (l.queue) |q| {
+        const cn = q orelse continue;
+        n += @intFromBool(cn.c.state == .syn_received);
+    }
+    return n;
+}
+
+/// Answer the SYN `s` that came to `l` with a cookie, keeping nothing.
+fn synCookie(l: *Listener, local: tcp.Endpoint, remote: tcp.Endpoint, s: tcp.Segment, from: ?packet.Mac) void {
+    const now = nowMs();
+    const iss = tcp.cookie.make(&cookie_secret, local, remote, s.seq, s.mss orelse 536, now);
+    l.cookie_at = now;
+    tcp_stats.cookies_sent += 1;
+    if (remote.addr == tcp_lose_to) return;
+    const at = packet.ETH_HEADER + packet.IP_HEADER;
+    const len = tcp.cookie.writeSynAck(out[at..], s, local, remote, iss, BUFFER, now);
+    ipSend(from, local.addr, remote.addr, packet.PROTO_TCP, len);
+}
+
+/// The acknowledgment `s` came to `l` for no connection: if it brings
+/// back a cookie `l` sent lately, the connection is made now, in `l`'s
+/// queue. True if it was a cookie (taken, or dropped for want of room:
+/// the peer sends again, with the same cookie); false if not, and it is
+/// answered as any segment for no connection.
+fn cookieAck(l: *Listener, local: tcp.Endpoint, remote: tcp.Endpoint, s: tcp.Segment, from: ?packet.Mac) bool {
+    const now = nowMs();
+    const sent = l.cookie_at orelse return false;
+    if (now -| sent >= tcp.cookie.LIFETIME) return false;
+    const iss = s.ack -% 1;
+    const mss = tcp.cookie.check(&cookie_secret, local, remote, s.seq -% 1, iss, now) orelse return false;
+    const place = freePlace(l) orelse return true;
+    const cn = allocConn() catch return true;
+    cn.mac = from;
+    cn.listener = l;
+    place.* = cn;
+    tcp_stats.cookies_taken += 1;
+    cn.c.acceptCookie(now, local, remote, s, iss, mss);
+    // (It is open now; if the ACK was not taken after all, the connection
+    // is not left half open with no timer to end it.)
+    if (cn.c.state == .syn_received) cn.c.abort();
+    tcpPump(cn);
+    return true;
+}
+
 /// A TCP segment came in an IPv4 datagram for us, from the card at `from`
 /// (null: from ourselves).
 fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
@@ -888,17 +1282,19 @@ fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
         cn.c.receive(nowMs(), s);
         return tcpPump(cn);
     }
+    const local: tcp.Endpoint = .{ .addr = p.dst, .port = s.dst_port };
+    const remote: tcp.Endpoint = .{ .addr = p.src, .port = s.src_port };
     // A SYN for a listener: a connection of its own, if there is room in
-    // the listener's queue and the table (else nothing is said, and the
-    // peer's SYN comes again).
+    // the listener's queue, for another half-open one, and in the table.
+    // Without room for half-open ones (or a slot in the table) it is
+    // answered with a cookie and nothing is kept; with the queue full of
+    // connections nobody accepted, nothing is said (as Linux), and the
+    // peer's SYN comes again.
     if (s.flags.syn and !s.flags.ack and !s.flags.rst) {
         if (findListenerFor(s.dst_port, p.dst)) |l| {
-            const place = for (&l.queue) |*q| {
-                if (q.* == null) break q;
-            } else return drop();
-            const cn = allocConn() catch return drop();
-            const local: tcp.Endpoint = .{ .addr = p.dst, .port = s.dst_port };
-            const remote: tcp.Endpoint = .{ .addr = p.src, .port = s.src_port };
+            const place = freePlace(l) orelse return drop();
+            if (halfOpen(l) >= tcp_half_open_limit) return synCookie(l, local, remote, s, from);
+            const cn = allocConn() catch return synCookie(l, local, remote, s, from);
             cn.c.accept(nowMs(), local, remote, s, initialSequence(local, remote));
             cn.mac = from;
             cn.listener = l;
@@ -906,7 +1302,14 @@ fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
             return tcpPump(cn);
         }
     }
+    // An acknowledgment for a listener may bring a cookie back.
+    if (s.flags.ack and !s.flags.syn and !s.flags.rst) {
+        if (findListenerFor(s.dst_port, p.dst)) |l| {
+            if (cookieAck(l, local, remote, s, from)) return;
+        }
+    }
     // For no connection and no listener: a reset says so.
+    if (p.src == tcp_lose_to) return;
     const at = packet.ETH_HEADER + packet.IP_HEADER;
     const len = tcp.writeReset(out[at..], s, p.src, p.dst) orelse return;
     ipSend(from, p.dst, p.src, packet.PROTO_TCP, len);
@@ -957,8 +1360,7 @@ pub fn tcpOpen(dst: Ip, port: u16, local_port: u16) TcpError!*Conn {
     var mac: ?packet.Mac = null;
     if (!isLocal(dst)) {
         const dev = device orelse return error.NoDevice;
-        if (address == 0) return error.NoRoute;
-        mac = resolveLocked(dev, if (sameSubnet(dst)) dst else gateway, 3000) orelse return error.NoRoute;
+        mac = resolveLocked(dev, nextHop(dst) orelse return error.NoRoute, 3000) orelse return error.NoRoute;
     }
     const remote: tcp.Endpoint = .{ .addr = dst, .port = port };
     var local: tcp.Endpoint = .{ .addr = if (isLoopback(dst)) packet.ip(127, 0, 0, 1) else address, .port = local_port };
@@ -1127,6 +1529,29 @@ pub fn tcpKeepalive(cn: *Conn, on: bool) void {
     tcpRearm(nowMs());
 }
 
+/// `TCP_NODELAY`: turned on, what Nagle's rule holds goes now.
+pub fn tcpNodelay(cn: *Conn, on: bool) void {
+    const held = lock.acquire();
+    defer unlock(held);
+    cn.c.setNodelay(on);
+    tcpPump(cn);
+}
+
+/// `TCP_QUICKACK`: turned on, an acknowledgment that waits goes now.
+pub fn tcpQuickack(cn: *Conn, on: bool) void {
+    const held = lock.acquire();
+    defer unlock(held);
+    cn.c.setQuickack(on);
+    tcpPump(cn);
+}
+
+/// What `TCP_QUICKACK` reads back.
+pub fn tcpQuickackOn(cn: *Conn) bool {
+    const held = lock.acquire();
+    defer unlock(held);
+    return cn.c.quickack();
+}
+
 /// Queue what fits of `data` to be sent, without waiting; how much.
 pub fn tcpSend(cn: *Conn, data: []const u8) TcpError!usize {
     const held = lock.acquire();
@@ -1248,6 +1673,28 @@ pub fn tcpClose(cn: *Conn) void {
     tcpPump(cn);
 }
 
+/// For tests: the segment `s` comes from `src` to `dst` as if from the
+/// wire (no options beyond a SYN's, no data). Its answers go where its
+/// source is: to the loopback queue, or nowhere for `tcp_lose_to`.
+pub fn tcpInject(src: Ip, dst: Ip, s: tcp.Segment) void {
+    const held = lock.acquire();
+    defer unlock(held);
+    var buf: [tcp.HEADER + tcp.MAX_OPTIONS]u8 = undefined;
+    const len = tcp.write(&buf, .{
+        .src_port = s.src_port,
+        .dst_port = s.dst_port,
+        .seq = s.seq,
+        .ack = s.ack,
+        .flags = s.flags,
+        .window = s.window,
+        .mss = s.mss,
+        .wscale = s.wscale,
+        .ts = s.ts,
+        .sack_permitted = s.sack_permitted,
+    }, src, dst);
+    tcpIn(.{ .src = src, .dst = dst, .proto = packet.PROTO_TCP, .ttl = 64, .id = 0, .payload = buf[0..len] }, null);
+}
+
 /// Connections in the table (for tests: none are left behind).
 pub fn tcpCount() usize {
     const held = lock.acquire();
@@ -1262,4 +1709,11 @@ pub fn knows(a: Ip) bool {
     const held = lock.acquire();
     defer unlock(held);
     return arp.lookup(a) != null;
+}
+
+/// Where ARP has said `a` is, if it has (for tests that make frames).
+pub fn macOf(a: Ip) ?packet.Mac {
+    const held = lock.acquire();
+    defer unlock(held);
+    return arp.lookup(a);
 }
