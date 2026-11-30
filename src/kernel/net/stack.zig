@@ -105,6 +105,11 @@ var udp_ports: [8]?struct { port: u16, handler: UdpHandler } = @splat(null);
 /// its own lock held.
 pub var stats: struct { received: u64 = 0, dropped: u64 = 0, sent: u64 = 0, unreachable_sent: u64 = 0, reassembled: u64 = 0, arp_asked: u64 = 0 } = .{};
 
+/// The loopback queues, counted: system calls that waited at their end
+/// for another CPU's taking-in (`settleLoopback`), the time that took in
+/// all and the longest.
+pub var loop_stats: struct { settled: u64 = 0, settle_ns: u64 = 0, settle_longest_ns: u64 = 0 } = .{};
+
 fn count(field: *u64) void {
     _ = @atomicRmw(u64, field, .Add, 1, .monotonic);
 }
@@ -308,6 +313,10 @@ const NetCpu = struct {
     /// the order they were sent, and the one being taken in stays in its
     /// slot (at `head`: a datagram put in goes behind it).
     draining: bool = false,
+    /// Which CPU takes it in while `draining`, and how many takings-in
+    /// have ended: what `settleLoopback` waits for.
+    drainer: usize = 0,
+    drains: u64 = 0,
     head: usize = 0,
     count: usize = 0,
     big_bytes: usize = 0,
@@ -403,7 +412,13 @@ fn unlock(held: SpinLock.Held) void {
 /// exchange between two of our own connections still has to say after
 /// that goes to TCP's thread, so that no call carries a whole
 /// conversation. Nothing if the queue is being taken in already (further
-/// up this CPU's own stack, or by TCP's thread): that one goes on.
+/// up this CPU's own stack, or by TCP's thread): that one goes on. When
+/// it is TCP's thread, on another CPU, the running thread's system call
+/// waits for it before it returns (`settleLoopback`): else the call
+/// returned before what it sent was in, and the program saw a connection
+/// open on its side before its listener had it (`accept` failed right
+/// after a non-blocking `connect`), or no "port unreachable" yet for a
+/// datagram it had sent.
 fn deliverQueued() void {
     const q = myNetCpu() orelse return;
     if (@atomicLoad(usize, &q.count, .monotonic) == 0) return;
@@ -411,15 +426,20 @@ fn deliverQueued() void {
 }
 
 /// Take in up to `most` datagrams of `q`, oldest first (what they bring
-/// may be queued behind, and taken in the same round). With no lock held.
-/// True if some are left.
+/// may be queued behind, and taken in the same round). With no lock held
+/// and interrupts off. True if some are left. If another CPU is taking
+/// `q` in, the running thread is marked to wait for it
+/// (`Thread.loopback_handed`).
 fn drainQueue(q: *NetCpu, most: usize) bool {
     var held = q.lock.acquire();
+    const me = percpu.current().id;
     if (q.draining or q.count == 0) {
+        if (q.draining and q.drainer != me) thread.current().loopback_handed = true;
         q.lock.release(held);
         return false;
     }
     q.draining = true;
+    q.drainer = me;
     var budget = most;
     while (q.count != 0 and budget != 0) : (budget -= 1) {
         // (The slot at `head` is the taker's until `head` moves on.)
@@ -436,10 +456,38 @@ fn drainQueue(q: *NetCpu, most: usize) bool {
         q.head = (q.head + 1) % LOOP_SLOTS;
         q.count -= 1;
     }
-    q.draining = false;
+    @atomicStore(bool, &q.draining, false, .release);
+    @atomicStore(u64, &q.drains, q.drains + 1, .release);
     const left = q.count != 0;
     q.lock.release(held);
     return left;
+}
+
+/// At the end of a system call whose thread found its loopback queue
+/// being taken in by another CPU (`drainQueue`): wait until no other CPU
+/// is in the middle of taking in a queue it was taking in then, so that
+/// what the call sent to ourselves, and the answers, are in when it
+/// returns, as when the call takes them in itself. TCP's thread takes in
+/// with interrupts off (`tcpWorker`), so this is a wait of a few
+/// segments' work. With no lock held and interrupts on.
+pub fn settleLoopback() void {
+    const me = thread.current();
+    me.loopback_handed = false;
+    const began = clock.nanos();
+    defer {
+        const took = clock.nanos() - began;
+        count(&loop_stats.settled);
+        _ = @atomicRmw(u64, &loop_stats.settle_ns, .Add, took, .monotonic);
+        _ = @atomicRmw(u64, &loop_stats.settle_longest_ns, .Max, took, .monotonic);
+    }
+    for (&net_cpus) |*slot| {
+        const q = @atomicLoad(?*NetCpu, slot, .acquire) orelse continue;
+        if (!@atomicLoad(bool, &q.draining, .acquire)) continue;
+        const drains = @atomicLoad(u64, &q.drains, .acquire);
+        while (@atomicLoad(bool, &q.draining, .acquire) and @atomicLoad(u64, &q.drains, .acquire) == drains) {
+            std.atomic.spinLoopHint();
+        }
+    }
 }
 
 /// A datagram from the loopback queue, as one from the wire: TCP's taken
@@ -457,6 +505,12 @@ fn takeIn(bytes: []const u8) void {
         packet.PROTO_ICMP => icmpIn(p, null),
         else => drop(),
     }
+}
+
+/// For tests: have TCP's thread look at every CPU's loopback queue now,
+/// as its timer does (`tcpWorker`).
+pub fn pokeTcp() void {
+    wakeTcp();
 }
 
 /// TCP's thread is to look: at the loopback queues, and at the deadlines.
@@ -2048,9 +2102,18 @@ fn tcpWorker() void {
     while (true) {
         while (!tcp_due.swap(false, .acq_rel)) thread.block();
         cpu.restoreInterrupts(1 << 9);
+        // With interrupts off, as a CPU takes in its own (`deliverQueued`),
+        // in rounds of as many: never preempted in the middle of another
+        // CPU's queue, whose threads may be waiting for it to be done
+        // (`settleLoopback`).
         for (&net_cpus) |*slot| {
             const q = @atomicLoad(?*NetCpu, slot, .acquire) orelse continue;
-            _ = drainQueue(q, 4 * LOOP_SLOTS);
+            for (0..4 * LOOP_SLOTS / 32) |_| {
+                const flags = cpu.saveAndDisableInterrupts();
+                const left = drainQueue(q, 32);
+                cpu.restoreInterrupts(flags);
+                if (!left) break;
+            }
         }
         tcpTimers(nowMs());
         _ = cpu.saveAndDisableInterrupts();

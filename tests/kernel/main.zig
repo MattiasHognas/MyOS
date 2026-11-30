@@ -359,6 +359,17 @@ fn socketsProgram() TestError!void {
     try expectFootprint(memory);
 }
 
+/// `/test/sockets` while TCP's thread is busy taking in loopback queues
+/// (`helpers.socketsWhileTcpPoked`).
+fn socketsTcpPoked() TestError!void {
+    root.kernel.net.stack.tcp_config.time_wait = 200;
+    defer root.kernel.net.stack.tcp_config = .{};
+    const code = helpers.socketsWhileTcpPoked(5);
+    if (code != 0) report("/test/sockets with TCP's thread busy failed check", code);
+    try check(code == 0);
+    try check(helpers.networkTcpSettled());
+}
+
 /// `SO_REUSEPORT` from ring 3: listeners sharing a port, connections
 /// spread over them and none lost when one closes; and a connection
 /// shared by three processes, one closing it while the others wait in it.
@@ -1557,6 +1568,12 @@ fn jobControl() TestError!void {
 fn clocks() TestError!void {
     const failed = helpers.clockChecks();
     if (failed != 0) report("clock check", failed);
+    if (failed == 1) {
+        const seen = helpers.clock_check_seen;
+        report("clock ns over the sleep", seen.dc);
+        report("HPET ns over the sleep", seen.dh);
+        report("ns the clock and HPET readings could be apart", seen.gaps);
+    }
     try check(failed == 0);
     const code = helpers.runProgram("/test/clock") orelse return error.Failed;
     if (code != 0) report("/test/clock failed check", code);
@@ -3545,6 +3562,8 @@ fn scenarioBench(only: []const u8) noreturn {
     const card = root.drivers.virtio_net.stats;
     var line: [200]u8 = undefined;
     if (port.len != 0) serial.puts(std.fmt.bufPrint(&line, "bench,note,virtio-net: {d} frames received, {d} interrupts, {d} rounds, {d} with the budget used, interrupt off {d} times\n", .{ card.frames, card.interrupts, card.rounds, card.budget_spent, card.irq_off }) catch unreachable);
+    const loop = root.kernel.net.stack.loop_stats;
+    serial.puts(std.fmt.bufPrint(&line, "bench,note,loopback: {d} system calls waited for another CPU's taking-in, {d} us in all, the longest {d} us; {d} datagrams taken in\n", .{ loop.settled, loop.settle_ns / 1000, loop.settle_longest_ns / 1000, root.kernel.net.stack.stats.received }) catch unreachable);
     serial.puts(std.fmt.bufPrint(&line, "MYOS_BENCH_DONE status={d}\n", .{code}) catch unreachable);
     qemu_exit.exit(if (code == 0) 0 else 1);
 }
@@ -3876,6 +3895,22 @@ noinline fn reportStackPeaks() usize {
     return too_deep;
 }
 
+/// Which cases to run, and how many times each: from `opt/myos/cases`
+/// (`MYOS_TEST_CASES` of `scripts/test-qemu.sh`), "PART" or "PART*N":
+/// the cases whose name has PART in it, each N times in a row. Every
+/// case once when the host says nothing.
+const CaseFilter = struct { part: ?[]const u8 = null, repeat: usize = 1 };
+
+fn caseFilter(buf: []u8) CaseFilter {
+    const text = fw_cfg.readFile("opt/myos/cases", buf) orelse return .{};
+    if (text.len == 0) return .{};
+    if (std.mem.lastIndexOfScalar(u8, text, '*')) |star| {
+        const n = std.fmt.parseInt(usize, text[star + 1 ..], 10) catch panicFmt("MYOS_TEST_CASES: '{s}' is not PART*N", .{text});
+        return .{ .part = text[0..star], .repeat = @max(n, 1) };
+    }
+    return .{ .part = text };
+}
+
 /// Run every test case, log the results and exit QEMU with 0 if all passed, 1 otherwise.
 fn runCases() noreturn {
     serial.puts("MYOS_TEST_BEGIN\n");
@@ -4092,6 +4127,7 @@ fn runCases() noreturn {
         .{ .name = "TCP follows its next hop: a gratuitous ARP, an entry pushed out of the cache, a new gateway; ARP asked again when nothing gets through", .func = tcpNextHop },
         .{ .name = "UDP to a closed port: ICMP port unreachable (never to a broadcast, limited in rate), ECONNREFUSED on a connected socket", .func = networkUdpRefused },
         .{ .name = "sockets: listen, accept, connect, data, poll and epoll, refusals, over loopback and to the host (ring 3)", .func = socketsProgram },
+        .{ .name = "sockets over loopback while TCP's thread takes in the loopback queues (ring 3)", .func = socketsTcpPoked },
         .{ .name = "SO_REUSEPORT: listeners sharing a port, connections spread over them, none lost when one closes; a connection shared by three processes (ring 3)", .func = reusePortProgram },
         .{ .name = "UDP longer than a frame: whole over loopback, in fragments to the host and back, put together in any order, dropped on overlap", .func = networkUdpLarge },
         .{ .name = "the card under a flood from the host: frames taken a budget of 64 at a time, its interrupt off and on again, other threads of its CPU in between; a TCP stream whole", .func = networkRxFlood },
@@ -4166,8 +4202,13 @@ fn runCases() noreturn {
     };
     var ran: usize = 0;
     var deepest_stack: usize = 0;
-    for (&table) |*case| {
+    // Only some cases, some times over, when the host asks
+    // (`MYOS_TEST_CASES`): to run a case that fails now and then in a loop.
+    var filter_buf: [96]u8 = undefined;
+    const filter = caseFilter(&filter_buf);
+    for (&table) |*case| for (0..filter.repeat) |_| {
         if (expect_fxsave and !case.fxsave) continue;
+        if (filter.part) |part| if (std.mem.indexOf(u8, case.name, part) == null) continue;
         ran += 1;
         // A case that hangs panics instead (`watchdog` in `main.zig`): the
         // report says where every CPU was. No case takes a minute.
@@ -4196,7 +4237,7 @@ fn runCases() noreturn {
                 serial.puts(std.fmt.bufPrint(&line_buf, "  kernel stack: {d} bytes deep now\n", .{stack_now}) catch "");
             }
         }
-    }
+    };
 
     failed += reportStackPeaks();
 

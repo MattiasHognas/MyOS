@@ -189,18 +189,24 @@ fn sourceFor(addr: u32) u32 {
     _ = lib.syscall6(Sys.setsockopt, fd, abi.SOL.SOCKET, abi.SO.LINGER, @intFromPtr(&lin), @sizeOf(abi.Linger), 0);
     var a = sockaddr(addr, 9);
     const r = lib.syscall(Sys.connect, fd, @intFromPtr(&a), @sizeOf(abi.SockaddrIn));
+    last_result = r;
     if (r != 0 and r != lib.err(.INPROGRESS)) return 0;
     var len: u32 = @sizeOf(abi.SockaddrIn);
     _ = lib.syscall(Sys.getsockname, fd, @intFromPtr(&a), @intFromPtr(&len));
     return std.mem.readInt(u32, &a.addr, .big);
 }
 
+/// What the last `connect` of `sourceFor` or `sendto` of `reaches`
+/// returned: for the report of a failure.
+var last_result: u64 = 0;
+
 /// Whether a datagram to `addr` can be sent (not `ENETUNREACH`).
 fn reaches(addr: u32) bool {
     const fd = lib.syscall(Sys.socket, abi.AF.INET, abi.SOCK.DGRAM, 0);
     defer _ = lib.close(fd);
     const a = sockaddr(addr, 9);
-    return lib.syscall6(Sys.sendto, fd, @intFromPtr("x"), 1, 0, @intFromPtr(&a), @sizeOf(abi.SockaddrIn)) == 1;
+    last_result = lib.syscall6(Sys.sendto, fd, @intFromPtr("x"), 1, 0, @intFromPtr(&a), @sizeOf(abi.SockaddrIn));
+    return last_result == 1;
 }
 
 /// Somewhere off the subnet nobody answers for (TEST-NET-1).
@@ -356,7 +362,15 @@ pub fn main() noreturn {
     // subnet), set again (they can); the address replaced (they send from
     // it), taken away (nothing but loopback), set again.
     var body: [32]u8 = undefined;
-    expect(reaches(AWAY) and sourceFor(GATEWAY) == HERE, 55);
+    // (Each said apart, with what the call returned: this check failed
+    // once in CI right after the card's link went down and up, with
+    // nothing to say which.)
+    const away = reaches(AWAY);
+    if (!away) lib.print("netlink: a datagram to 192.0.2.1 not sent: {d}\n", .{@as(i64, @bitCast(last_result))});
+    expect(away, 55);
+    const src = sourceFor(GATEWAY);
+    if (src != HERE) lib.print("netlink: a connection to the gateway from 0x{x}: {d}\n", .{ src, @as(i64, @bitCast(last_result)) });
+    expect(src == HERE, 106);
     expect(change(fd, RTM_DELROUTE, 0, defaultRouteBody(&body, ip(10, 0, 2, 3)), port) == @intFromEnum(abi.E.SRCH), 56);
     expect(change(fd, RTM_DELROUTE, 0, defaultRouteBody(&body, 0), port) == 0, 57);
     expect(!reaches(AWAY) and sourceFor(GATEWAY) == HERE, 58);

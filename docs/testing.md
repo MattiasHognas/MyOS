@@ -80,6 +80,12 @@ Run a subset with `scripts/test-qemu.sh tests panic` (after `zig build test-kern
 and `zig build`). A boot that takes longer than 300 s (or `MYOS_QEMU_TIMEOUT` seconds) is
 ended as hung; the suite takes 15 to 30 s on a developer's machine.
 
+Run one case, or one many times in a boot, to chase a failure that comes
+now and then: `MYOS_TEST_CASES="sockets: listen*40" scripts/test-qemu.sh
+tests_kvm` runs only the cases whose name has `sockets: listen` in it, 40
+times each (`PART` alone: once). The checks of a whole run's output are
+left out then; a failing case still fails the scenario.
+
 Each scenario keeps its logs in `zig-out/test/<scenario>/serial.log` (raw) and
 `serial-clean.log` (CR removed). When a check fails, the script prints the
 serial log; CI uploads the logs as the `serial-logs-<mode>` artifact.

@@ -668,7 +668,7 @@ pub fn dumpForPanic(comptime print: fn (comptime []const u8, anytype) void) void
     while (p) |one| : (p = one.all_next) {
         shown += 1;
         if (shown > 64) return print("  (more processes)\n", .{});
-        print("  pid {d} {s}: signals pending 0x{x}\n", .{ one.pid, one.name, one.signal_pending.load(.monotonic) });
+        print("  pid {d} {s}: signals pending 0x{x}, {d} queued in all\n", .{ one.pid, one.name, one.signal_pending.load(.monotonic), one.signals_queued });
         var t = one.thread_list;
         var threads: usize = 0;
         while (t) |th| : (t = th.proc_next) {
@@ -684,6 +684,14 @@ pub fn dumpForPanic(comptime print: fn (comptime []const u8, anytype) void) void
                 print("      in system call {d} (its {d}th)\n", .{ th.syscall_now, th.syscalls });
             } else print("      in no system call ({d} made)\n", .{th.syscalls});
             if (th.signals_handled != 0) print("      {d} signals handled, the last at 0x{x}, {d} in a row there\n", .{ th.signals_handled, th.signal_at, th.signals_at_same });
+            // Its name (".NET Finalizer", a runtime's thread), what waits
+            // in its queue, and how many handlers in a row it has gone
+            // into as the one before returned, without running its
+            // program in between (`Thread.signals_back_to_back`).
+            const queued = th.signal_queue.length(10_000);
+            if (th.comm_len != 0 or queued != 0 or th.signals_back_to_back != 0) {
+                print("      name \"{s}\", {d} signals queued, {d} handlers back to back\n", .{ th.comm[0..th.comm_len], queued, th.signals_back_to_back });
+            }
         }
     }
 }
