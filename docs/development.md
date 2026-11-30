@@ -363,7 +363,9 @@ and 9.2 for the EROFS one). What the profiles say about each:
   (`erofs_seq_read` 902–925×, `erofs_rand_read` 465–486×,
   `erofs_lookup` 5468–8385×, `erofs_tree_walk` 23 479–23 648×). The reader
   reads the disk itself on every call (`blockfs.diskRead`; a 64 KiB read
-  takes 1.3 ms whether or not it was read before), each lookup of a name
+  took 1.3 ms whether or not it was read before, 131 µs since a `read`
+  calls into the volume once and not in 256-byte pieces, below), each
+  lookup of a name
   in the directory of 10 000 reads its blocks again (3.2 ms), and `next`
   (`getdents64`) looks the directory's path up again for every entry it
   returns (4.9 ms an entry). The profile is all idle: the time is the
@@ -375,11 +377,20 @@ and 9.2 for the EROFS one). What the profiles say about each:
   across the read from the disk; each turn costs about 1.4 ms instead of
   the 80 µs of the read, the CPUs are idle (profile: 6 samples in a
   minute), and the scheduler's lock is waited for 168 000 times but for
-  only 0.13 s in all. A handed-over mutex whose new owner is woken late (a
-  wake-up that waits for a timer instead of an interrupt) would do this;
-  myfs and FAT32 do not show it, as their reads from the disk are made by
-  the one reader thread. Reproduced alone by
-  `tools/bench/run.sh --myos-only --only erofs_rand_read`.
+  only 0.13 s in all. Found and fixed later that day (`docs/todo.md`,
+  9.2): not a late wake-up (a hand-over reached the next owner in about
+  9 µs), but EROFS files not marked as on a disk, so that a 4 KiB `read`
+  called into the volume 16 times, 256 bytes at a time, each call taking
+  the mutex; with two threads taking turns every call found the other's
+  block in the reader's one-block buffer and read the disk again.
+  Afterwards, with one, two and four threads
+  (`tools/bench/results/erofs-reads-idle-switch.csv`): `erofs_rand_read`
+  89–99 µs, 199–217 µs and 410–437 µs (was 89 µs, 2.8 ms and
+  5.5–5.9 ms), `erofs_seq_read` 131 µs, 283–289 µs and 539–553 µs (was
+  1.3 ms, 45 ms and 86–94 ms). That several threads take N times as long
+  is the volume's mutex held across each read of the disk (a 9.2 task).
+  (The mark itself came with the mapping of files on a disk, 11.4, the
+  same day: the benchmark above was run on the tree before it.)
 
 ## Project layout
 

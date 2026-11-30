@@ -1,0 +1,32 @@
+# 2026-11-30T16:40Z commit 2779b0f (before) and with EROFS files read as files on a disk (64 KiB a call into the volume, not 256 bytes) and no thread switch from inside an idle halt (after), 4 CPUs under KVM (AMD Ryzen 9 9950X3D 16-Core Processor), MyOS only (run.sh --myos-only), a busy host (load 3 to 5)
+# MyOS: ReleaseSafe; UMIP on, SMEP on, SMAP on; guard pages, user-copy checks, KASLR
+# The median of the runs' medians, ns per operation: two whole runs each side, and for http_aspnet and dotnet_threadpool more runs alone, before and after taking turns. Runs (copies 1, 2, 4):
+# erofs_rand_read before 88691 88798 (1), 2787530 2829156 (2), 5927847 5456123 (4); after 88680 98842 (1), 198902 216812 (2), 409642 436597 (4).
+# erofs_seq_read before 1296548 1303087 (1), 44962570 44988188 (2), 86257381 93631361 (4); after 131231 131443 (1), 283365 288623 (2), 538546 553019 (4).
+# http_aspnet before 7065 6840 6759 6973 7028 6532 6779 6708 6742 6644 6501 6488 (1), 11058 11876 11874 11308 13373 11833 11145 10929 10654 11544 10555 11044 (2), 14509 14723 15268 14688 15509 13080 13878 13342 13800 13696 13069 13446 (4); after 6697 9556 6783 9593 6802 6856 6530 6683 6566 6749 6679 6682 (1), 11597 17040 12124 20291 11910 11766 10678 10956 11963 11215 11225 11239 (2), 13748 22870 15013 30151 14581 13593 12830 13683 14239 13991 13261 13696 (4). Two of the twelve boots after were slow throughout (9.6 µs with one connection), both while the host's load was at its highest; none of the last eight were.
+# dotnet_threadpool before 63.4 63.7 62.3 63.6 (1), 90.3 92.6 95.0 109.2 (2), 206.9 189.5 199.1 211.9 (4); after 63.3 63.2 64.1 63.5 (1), 91.4 90.9 111.6 100.5 (2), 218.3 615.5 211.3 221.6 (4; the 615.5 a run whose fastest sample was 209.3).
+# http_go before 15017 13395 (1), 7949 7795 (2), 11615 13032 (4); after 11498 10501 (1), 7792 7942 (2), 13073 12231 (4). tcp_connect before 11243 11151 (1), 19016 18872 (2), 35593 36108 (4); after 11234 12608 (1), 18914 19579 (2), 36172 36316 (4). futex_pingpong before 78.6 76.6, after 79.1 76.5. pipe_pingpong before 435.8 457.1, after 439.6 435.5. mmap_churn before 754 835 (1), 10637 5799 (2), 21686 21563 (4); after 749 747 (1), 8230 6313 (2), 21391 22400 (4).
+name,copies,myos_before_ns,myos_after_ns,after_vs_before
+erofs_rand_read,1,88745,93761,1.06
+erofs_rand_read,2,2808343,207857,0.07
+erofs_rand_read,4,5691985,423120,0.07
+erofs_seq_read,1,1299817,131337,0.10
+erofs_seq_read,2,44975379,285994,0.01
+erofs_seq_read,4,89944371,545783,0.01
+http_aspnet,1,6751,6723,1.00
+http_aspnet,2,11227,11681,1.04
+http_aspnet,4,13839,13870,1.00
+http_go,1,14206,10999,0.77
+http_go,2,7872,7867,1.00
+http_go,4,12324,12652,1.03
+tcp_connect,1,11197,11921,1.06
+tcp_connect,2,18944,19246,1.02
+tcp_connect,4,35851,36244,1.01
+futex_pingpong,1,77.6,77.8,1.00
+pipe_pingpong,1,446.5,437.6,0.98
+dotnet_threadpool,1,63.5,63.4,1.00
+dotnet_threadpool,2,93.8,96.0,1.02
+dotnet_threadpool,4,203.0,220.0,1.08
+mmap_churn,1,794,748,0.94
+mmap_churn,2,8218,7271,0.88
+mmap_churn,4,21624,21896,1.01

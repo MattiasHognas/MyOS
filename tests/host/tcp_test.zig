@@ -3071,3 +3071,39 @@ test "a connection made from a cookie without timestamps: no window scale, no SA
     try expectEqual(@as(u16, 1300 - 12), b.mss); // 1400 said, 1300 kept
     try exchange(&n, 100_000);
 }
+
+test "listeners that share a port: the same ends pick the same one, and many ends all of them alike" {
+    // A key that is always this one, and ends that are always these: what
+    // is counted below is the same in every run.
+    const fixed_key: [16]u8 = "MyOS reuseport!!".*;
+    const local: tcp.Endpoint = .{ .addr = 0x7F00_0001, .port = 8080 };
+    const ENDS = 4096;
+    for ([_]u64{ 2, 3, 4, 8 }) |n| {
+        var got: [8]u32 = @splat(0);
+        for (0..ENDS) |i| {
+            // Clients as they come: a few addresses, ports one after another.
+            const remote: tcp.Endpoint = .{ .addr = 0x0A00_0000 + @as(u32, @intCast(i % 7)), .port = @intCast(32768 + i) };
+            const pick = tcp.pickAmong(tcp.endsHash(&fixed_key, local, remote), n);
+            try expect(pick < n);
+            try expectEqual(pick, tcp.pickAmong(tcp.endsHash(&fixed_key, local, remote), n)); // the same ends, the same one
+            got[@intCast(pick)] += 1;
+        }
+        // Each within 15% of its share.
+        const share = ENDS / n;
+        for (got[0..@intCast(n)]) |count| {
+            try expect(count * 100 >= share * 85 and count * 100 <= share * 115);
+        }
+    }
+    // Another key spreads the same ends otherwise (the key matters), and
+    // another port or address is another connection.
+    const other: [16]u8 = "another key 1234".*;
+    const remote: tcp.Endpoint = .{ .addr = 0x0A00_0001, .port = 40000 };
+    var differ: u32 = 0;
+    for (0..64) |i| {
+        const r: tcp.Endpoint = .{ .addr = remote.addr, .port = remote.port + @as(u16, @intCast(i)) };
+        differ += @intFromBool(tcp.endsHash(&fixed_key, local, r) != tcp.endsHash(&other, local, r));
+    }
+    try expectEqual(@as(u32, 64), differ);
+    try expect(tcp.endsHash(&fixed_key, local, remote) != tcp.endsHash(&fixed_key, .{ .addr = local.addr, .port = 8081 }, remote));
+    try expect(tcp.endsHash(&fixed_key, local, remote) != tcp.endsHash(&fixed_key, local, .{ .addr = 0x0A00_0002, .port = 40000 }));
+}

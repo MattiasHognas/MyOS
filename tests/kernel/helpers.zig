@@ -3706,6 +3706,196 @@ pub fn idleWithPreemptRequest() u32 {
     return 0;
 }
 
+/// What `preemptWhileHalted`'s thread found when it got CPU 1: 0 all
+/// well, 1 the CPU's timer set for idling (stopped, or later than a tick)
+/// while it was not running a thread alone, 2 still said to poll, 3 not
+/// on CPU 1.
+var halted_preempt_state: u32 = 0;
+var halted_preempt_done: usize = 0;
+var halted_preempt_waiter: WaitQueue = .{};
+
+fn haltedPreemptBody() void {
+    _ = cpu.saveAndDisableInterrupts(); // restored when the thread exits
+    const c = percpu.current();
+    const deadline = c.timer_deadline;
+    const ticking = @atomicLoad(bool, &c.tickless, .seq_cst) or deadline <= clock.nanos() + timer.NS_PER_TICK;
+    halted_preempt_state = if (c.id != 1) 3 else if (!ticking) 1 else if (@atomicLoad(bool, &c.polling, .seq_cst)) 2 else 0;
+    signalDone(&halted_preempt_done, &halted_preempt_waiter);
+}
+
+/// A CPU halted with nothing to run that is given a thread and, before it
+/// has answered, asked to switch for one (`thread.preemptHaltedCpu`: two
+/// wakers at once) runs that thread as a running CPU does: its timer at
+/// most a tick away (or none, running it alone, `tickless`), not saying
+/// it polls. The interrupt that asked used to switch threads inside the
+/// halt (`thread.idleOnce`), with the timer still set for idling: on CPU 0
+/// up to a second away (timers other CPUs added came that late), on the
+/// others stopped. 20 rounds on CPU 1, each once it has halted. Needs two
+/// CPUs (0 without them). Returns 0, or the first failing check (10 plus
+/// the thread's state for a wrong one).
+pub fn preemptWhileHalted() u32 {
+    if (percpu.count() < 2 or thread.isParked(1)) return 0;
+    const target = percpu.get(1);
+    for (0..20) |_| {
+        halted_preempt_done = 0;
+        halted_preempt_state = 0;
+        const t = thread.create(haltedPreemptBody, null) catch return 1;
+        t.affinity = 1 << 1;
+        // CPU 1 halts once it has polled 50 µs with nothing to run.
+        const until = clock.nanos() + 2 * std.time.ns_per_s;
+        while (!thread.preemptHaltedCpu(1, t)) {
+            if (clock.nanos() > until) {
+                thread.destroy(t);
+                return 0; // never seen halted (a busy host): nothing to check
+            }
+            if (@atomicLoad(bool, &target.idle, .monotonic)) std.atomic.spinLoopHint() else thread.yield();
+        }
+        waitForDone(&halted_preempt_done, 1, &halted_preempt_waiter);
+        if (halted_preempt_state != 0) return 10 + halted_preempt_state;
+    }
+    return 0;
+}
+
+/// Two threads, on CPUs 1 and 2, take turns at a mutex held across an
+/// "I/O" (`HAND_OVER_IO_NS` of waiting for a third thread on CPU 3 to say
+/// it is done, as a disk's interrupt would): how long from the release to
+/// the next holder running (`hand_over_ns`).
+const HAND_OVER_ROUNDS = 400;
+const HAND_OVER_IO_NS = 80_000;
+var hand_over_mutex: Mutex = .{};
+var hand_over_released: std.atomic.Value(u64) = .init(0);
+var hand_over_last: std.atomic.Value(u32) = .init(2);
+var hand_over_ns: [2 * HAND_OVER_ROUNDS]u64 = undefined;
+var hand_over_count: std.atomic.Value(usize) = .init(0);
+var hand_over_io_lock: SpinLock = .{};
+var hand_over_io_queue: WaitQueue = .{};
+var hand_over_io_done: WaitQueue = .{};
+var hand_over_io_asked: ?*thread.Thread = null;
+var hand_over_io_finished = false;
+var hand_over_stop = std.atomic.Value(bool).init(false);
+var hand_over_done: usize = 0;
+var hand_over_waiter: WaitQueue = .{};
+
+/// Ask the "device" for an I/O and sleep until it is done.
+fn handOverIo() void {
+    const held = hand_over_io_lock.acquire();
+    defer hand_over_io_lock.release(held);
+    hand_over_io_asked = thread.current();
+    hand_over_io_finished = false;
+    _ = hand_over_io_queue.wakeAll();
+    while (!hand_over_io_finished) hand_over_io_done.wait(&hand_over_io_lock);
+}
+
+/// The "device": waits `HAND_OVER_IO_NS` for each I/O, then wakes its thread.
+fn handOverDevice() void {
+    while (true) {
+        {
+            const held = hand_over_io_lock.acquire();
+            defer hand_over_io_lock.release(held);
+            while (hand_over_io_asked == null and !hand_over_stop.load(.acquire)) hand_over_io_queue.wait(&hand_over_io_lock);
+            if (hand_over_io_asked == null) break;
+        }
+        const until = clock.nanos() + HAND_OVER_IO_NS;
+        while (clock.nanos() < until) std.atomic.spinLoopHint();
+        const held = hand_over_io_lock.acquire();
+        defer hand_over_io_lock.release(held);
+        hand_over_io_asked = null;
+        hand_over_io_finished = true;
+        _ = hand_over_io_done.wakeAll();
+    }
+    _ = cpu.saveAndDisableInterrupts(); // restored when the thread exits
+    signalDone(&hand_over_done, &hand_over_waiter);
+}
+
+fn handOverTurns(me: u32) void {
+    for (0..HAND_OVER_ROUNDS) |_| {
+        hand_over_mutex.lock();
+        const now = clock.nanos();
+        // Handed over by the other thread: the time since it let go.
+        if (hand_over_last.load(.acquire) == 1 - me) {
+            const i = hand_over_count.fetchAdd(1, .monotonic);
+            if (i < hand_over_ns.len) hand_over_ns[i] = now -| hand_over_released.load(.acquire);
+        }
+        handOverIo();
+        hand_over_last.store(me, .release);
+        hand_over_released.store(clock.nanos(), .release);
+        hand_over_mutex.unlock();
+    }
+    _ = cpu.saveAndDisableInterrupts(); // restored when the thread exits
+    signalDone(&hand_over_done, &hand_over_waiter);
+}
+fn handOverFirst() void {
+    handOverTurns(0);
+}
+fn handOverSecond() void {
+    handOverTurns(1);
+}
+
+/// True if the CPU says it runs under KVM (CPUID's hypervisor leaf).
+fn underKvm() bool {
+    if (cpu.cpuid(1, 0).ecx & (1 << 31) == 0) return false;
+    const r = cpu.cpuid(0x4000_0000, 0);
+    var sig: [12]u8 = undefined;
+    std.mem.writeInt(u32, sig[0..4], r.ebx, .little);
+    std.mem.writeInt(u32, sig[4..8], r.ecx, .little);
+    std.mem.writeInt(u32, sig[8..12], r.edx, .little);
+    return std.mem.eql(u8, &sig, "KVMKVMKVM\x00\x00\x00");
+}
+
+/// A mutex held across an I/O and handed between two threads on CPUs of
+/// their own reaches the next holder in microseconds (the median of the
+/// hand-overs into `median_ns`), not at the next tick: the waiter's CPU
+/// polls or halts, and its waker either finds it polling or interrupts it.
+/// The bound (100 µs) holds under KVM, where it measures 5 to 15 µs; the
+/// emulator's CPUs take their interrupts too unevenly to time, so there it
+/// is only run. Needs four CPUs (0 without them). Returns 0, or the first
+/// failing check.
+pub fn mutexHandOver(median_ns: *u64) u32 {
+    median_ns.* = 0;
+    if (percpu.count() < 4) return 0;
+    for (1..4) |i| if (thread.isParked(i)) return 0;
+    hand_over_count.store(0, .release);
+    hand_over_last.store(2, .release);
+    hand_over_stop.store(false, .release);
+    hand_over_done = 0;
+    const device = thread.create(handOverDevice, null) catch return 1;
+    device.affinity = 1 << 3;
+    const first = thread.create(handOverFirst, null) catch {
+        thread.destroy(device);
+        return 2;
+    };
+    first.affinity = 1 << 1;
+    const second = thread.create(handOverSecond, null) catch {
+        thread.destroy(device);
+        thread.destroy(first);
+        return 3;
+    };
+    second.affinity = 1 << 2;
+    thread.start(device);
+    thread.start(first);
+    thread.start(second);
+    {
+        const held = test_lock.acquire();
+        defer test_lock.release(held);
+        while (hand_over_done < 2) hand_over_waiter.wait(&test_lock);
+    }
+    {
+        const held = hand_over_io_lock.acquire();
+        defer hand_over_io_lock.release(held);
+        hand_over_stop.store(true, .release);
+        _ = hand_over_io_queue.wakeAll();
+    }
+    waitForDone(&hand_over_done, 3, &hand_over_waiter);
+    const n = @min(hand_over_count.load(.acquire), hand_over_ns.len);
+    if (n == 0) return 4; // they never took turns
+    const taken = hand_over_ns[0..n];
+    // In place: `std.mem.sort` keeps a 4 KiB cache on the stack.
+    std.mem.sortUnstable(u64, taken, {}, std.sort.asc(u64));
+    median_ns.* = taken[n / 2];
+    if (underKvm() and median_ns.* > 100_000) return 5;
+    return 0;
+}
+
 /// Let other threads run until `count` returns `n`. False if it never happens.
 fn untilCount(comptime count: fn () usize, n: usize) bool {
     // Bounded by time, not by a number of yields: with the other virtual
@@ -6268,6 +6458,77 @@ pub fn tcpHashChains() u32 {
     return 0;
 }
 
+/// Listeners that share a port (`SO_REUSEPORT`): which one a connection
+/// goes to. With the stack's key set to one that is always the same and
+/// 4096 ends that are always the same, so that nothing here is chance:
+/// the same ends are given the same listener each time; the four get as
+/// many each as the hash of `tcp.zig` says (so the stack picks by it,
+/// over the listeners there are), each within 15% of a quarter; with
+/// three, then one, left, every connection goes to one that is there.
+pub fn tcpSharedPortPick() u32 {
+    const stack = kernel_root.kernel.net.stack;
+    const tcp = kernel_root.kernel.net.packet.tcp;
+    const loopback = kernel_root.kernel.net.packet.ip(127, 0, 0, 1);
+    if (!networkTcpSettled()) return 1;
+    stack.tcpEndTimeWaits();
+    const key: [16]u8 = "MyOS reuseport!!".*;
+    const was = stack.tcpSetHashKey(key) orelse return 2; // (a connection is there)
+    defer _ = stack.tcpSetHashKey(was);
+    const port = stack.tcpFreePort();
+    const N = 4;
+    const ENDS = 4096;
+    var group: [N]?*stack.Listener = @splat(null);
+    defer for (group) |l| if (l) |one| stack.tcpUnlisten(one);
+    for (&group) |*l| l.* = stack.tcpListenShared(port, 0, true) catch return 3;
+
+    var got: [N]u32 = @splat(0);
+    var said: [N]u32 = @splat(0);
+    for (0..ENDS) |i| {
+        const remote: tcp.Endpoint = .{ .addr = 0x0A00_0000 + @as(u32, @intCast(i % 7)), .port = @intCast(32768 + i) };
+        const l = stack.tcpListenerFor(port, loopback, remote) orelse return 4;
+        if (stack.tcpListenerFor(port, loopback, remote) != l) return 5; // the same ends, the same one
+        const index = for (group, 0..) |g, k| {
+            if (g == l) break k;
+        } else return 6; // one of the group
+        got[index] += 1;
+        said[@intCast(tcp.pickAmong(tcp.endsHash(&key, .{ .addr = loopback, .port = port }, remote), N))] += 1;
+    }
+    // As many each as the hash says, in whatever order the stack keeps
+    // its listeners; and each its share.
+    std.sort.insertion(u32, &got, {}, std.sort.asc(u32)); // (four numbers: `std.mem.sort` keeps a buffer of kilobytes on the stack)
+    std.sort.insertion(u32, &said, {}, std.sort.asc(u32));
+    if (!std.mem.eql(u32, &got, &said)) return 7;
+    for (got) |count| {
+        if (count * 100 < (ENDS / N) * 85 or count * 100 > (ENDS / N) * 115) return 8;
+    }
+    // One gone: every connection to one of the three; then to the last.
+    stack.tcpUnlisten(group[0].?);
+    const gone = group[0];
+    group[0] = null;
+    var three: [N]u32 = @splat(0);
+    for (0..ENDS) |i| {
+        const remote: tcp.Endpoint = .{ .addr = 0x0A00_0000 + @as(u32, @intCast(i % 7)), .port = @intCast(32768 + i) };
+        const l = stack.tcpListenerFor(port, loopback, remote) orelse return 9;
+        if (l == gone) return 10;
+        for (group, 0..) |g, k| {
+            if (g == l) three[k] += 1;
+        }
+    }
+    if (three[0] != 0 or three[1] + three[2] + three[3] != ENDS) return 11;
+    for (three[1..]) |count| {
+        if (count * 100 < (ENDS / 3) * 85 or count * 100 > (ENDS / 3) * 115) return 12;
+    }
+    stack.tcpUnlisten(group[1].?);
+    group[1] = null;
+    stack.tcpUnlisten(group[2].?);
+    group[2] = null;
+    for (0..64) |i| {
+        const remote: tcp.Endpoint = .{ .addr = 0x0A00_0001, .port = @intCast(40000 + i) };
+        if (stack.tcpListenerFor(port, loopback, remote) != group[3]) return 13;
+    }
+    return 0;
+}
+
 /// TCP from every CPU at once (`tcpConcurrency`): what the threads share.
 const NetStress = struct {
     port: u16 = 0,
@@ -6827,6 +7088,13 @@ fn cacheClean() bool {
     return s.dirty == 0 and s.writeback == 0;
 }
 
+/// The write-back thread's passes when `pageCacheWriteback` began waiting.
+var passes_before: u64 = 0;
+
+fn passCounted() bool {
+    return pagecache.passes.load(.monotonic) != passes_before;
+}
+
 fn cacheAtBackground() bool {
     const s = pagecache.stats();
     return s.dirty + s.writeback <= 3;
@@ -6848,11 +7116,13 @@ pub fn pageCacheWriteback() u32 {
         l.period_ticks = 2;
         l.expire_ticks = 0;
         pagecache.setLimits(l);
-        const passes = pagecache.passes.load(.monotonic);
+        passes_before = pagecache.passes.load(.monotonic);
         diskPattern(&cache_page, 1 * 8, 4);
         _ = pagecache.write(o, CACHE_PAGE, &cache_page) catch return 2;
         if (!waitFor(500, cacheClean)) return 3;
-        if (pagecache.passes.load(.monotonic) == passes) return 4;
+        // The thread counts a pass after the pass and its trim: the page
+        // can be seen clean a moment before that.
+        if (!waitFor(500, passCounted)) return 4;
         if (!cacheDiskHas(1, 4)) return 5;
         if (cache_disk.flushes.load(.monotonic) != 0) return 6; // write-back is not a flush
         // The background threshold: nothing expires, the period is long,

@@ -45,7 +45,10 @@
 //! thread never waits behind an idle one. A blocked thread whose CPU idles
 //! on its stack is still "on a CPU" (`Thread.on_cpu`): waking it lets it
 //! carry on where it is and does not put it in the ready queue, where
-//! another CPU could pick it up and run on the same stack.
+//! another CPU could pick it up and run on the same stack. An interrupt
+//! that ends the halt switches no threads itself, whatever it asks for:
+//! the CPU first leaves its idle state (timer, flags) and then looks,
+//! with the lock (`idleOnce`).
 //!
 //! ## Address spaces
 //!
@@ -541,6 +544,18 @@ pub fn block() void {
 /// in before the CPU looks again (`sti; nop; cli`: one instruction with
 /// them on), so that no flag left standing can shut this CPU's interrupts
 /// out for good.
+///
+/// No interrupt taken in here switches threads (`PerCpu.in_idle`,
+/// `afterInterrupt`): the CPU's state is an idle one until the end, and
+/// the caller (`block`, `exit`) looks for a thread right after, with the
+/// lock (`switchToNext`). A switch made from in here used to run the next
+/// thread with the CPU still set up for idling: its timer set for the
+/// first kernel timer (CPU 0: up to a second away, so timers that other
+/// CPUs added came that late) or not at all (the others: no slices
+/// counted, no tick until the CPU next idled), and `polling` perhaps
+/// still said (wakers then sent it no interrupt). That was what a woken
+/// thread's request to switch (`preemptForWoken`) did when it reached a
+/// CPU halted here that another waker had just taken off the idle list.
 fn idleOnce() void {
     const c = percpu.current();
     assert.check(.thread, queues[c.id].head == null or !c.runs_threads, "halting while thread {d} is ready", .{if (queues[c.id].head) |t| t.id else 0});
@@ -550,6 +565,9 @@ fn idleOnce() void {
     // CPU idle and not polling while it is about to poll.
     if (clock.tscHz() != 0) @atomicStore(bool, &c.polling, true, .seq_cst);
     vmm.enterLazy(); // not to be woken for flushes of the address space it has loaded
+    // Before the lock goes and interrupts can come; this CPU's own flag,
+    // read only by its interrupts' exit, so no ordering with others.
+    c.in_idle = true;
     lock.drop();
     if (!pollForWork(c)) {
         c.halts += 1;
@@ -568,6 +586,9 @@ fn idleOnce() void {
     // Still polling if `pollForWork` found work (see there), until now.
     @atomicStore(bool, &c.polling, false, .seq_cst);
     c.idle = false;
+    // With interrupts off until the caller's switch: a switch asked for
+    // meanwhile is made by `switchToNext`, which clears the request.
+    c.in_idle = false;
 }
 
 /// How long a CPU with nothing to run spins before it halts: work that
@@ -686,6 +707,29 @@ pub fn requestPreemptHere() void {
     const held = lock.acquire();
     defer lock.release(held);
     percpu.current().preempt_requested = true;
+}
+
+/// For tests: what two wakers do to CPU `i` while it halts with nothing
+/// to run, when the second comes before the CPU has answered the first:
+/// the first gives it thread `t` (from `create`, kept to `i`) and takes it
+/// off the idle list; the second, finding it busy, asks it to switch for
+/// a thread of its own (`preemptForWoken`), here `t` again, with only the
+/// interrupt for that. False, having done nothing, if `i` is not halted
+/// (idle and not polling) at the moment; then `t` is not started.
+pub fn preemptHaltedCpu(i: usize, t: *Thread) bool {
+    const held = lock.acquire();
+    defer lock.release(held);
+    const c = percpu.get(i);
+    if (!c.idle or @atomicLoad(bool, &c.polling, .seq_cst) or !c.runs_threads or !allowed(t, i)) return false;
+    if (t.id == 0) {
+        t.id = next_id;
+        next_id += 1;
+    }
+    pushOn(i, t);
+    @atomicStore(bool, &c.idle, false, .seq_cst);
+    c.preempt_requested = true;
+    ipi.preempt(c);
+    return true;
 }
 
 /// The interrupt `preemptForWoken` sends: switch threads, if the request
@@ -985,11 +1029,13 @@ pub fn yieldIfWaiting() void {
 /// one hands it over again.
 fn switchToNext() bool {
     spinlock.assertHeld(1, "switching threads");
-    // Switched to from an interrupt taken while halting (preemption by the
-    // tick): no longer lazy, and flushed if a flush passed this CPU by,
-    // before a thread of the address space it has loaded runs.
-    vmm.leaveLazy();
     const c = percpu.current();
+    // Never from an interrupt taken while idling (`idleOnce`).
+    assert.check(.thread, !c.in_idle, "switching threads from inside idleOnce on CPU {d}", .{c.id});
+    // No longer lazy, and flushed if a flush passed this CPU by, before a
+    // thread of the address space it has loaded runs (`idleOnce` has done
+    // it already; this is the one place every switch passes).
+    vmm.leaveLazy();
     const prev = current();
     const next: *Thread = (if (c.runs_threads) dequeue(c) else null) orelse blk: {
         // Nothing to take from the queue. The CPU halts where it is,
@@ -1120,6 +1166,11 @@ pub fn afterInterrupt() void {
     // another CPU, whose requests are not this interrupt's.
     c.switch_for_tick = false;
     c.switch_for_preempt = false;
+    // Taken while the CPU idles (`idleOnce`): no switch from in there. The
+    // halt is over, and the CPU sets its timer for running, stops saying
+    // it polls and is idle, and then switches, with the lock (`block`'s
+    // loop); `preempt_requested` stays for that switch to clear.
+    if (c.in_idle) return;
     if (for_tick) yield();
     if (for_preempt) preemptRequested();
 }

@@ -325,6 +325,13 @@ fn tcpHashChains() TestError!void {
     try expectChecks("TCP hash chains", helpers.tcpHashChains());
 }
 
+/// Which of the listeners that share a port a connection goes to, with
+/// the key and the ends the same every time.
+fn tcpSharedPortPick() TestError!void {
+    try expectChecks("TCP shared port", helpers.tcpSharedPortPick());
+    try check(helpers.networkTcpSettled());
+}
+
 /// A TCP connection follows its next hop: ARP's new answers, a gratuitous
 /// ARP, an entry pushed out of the cache, a new gateway.
 fn tcpNextHop() TestError!void {
@@ -680,6 +687,20 @@ fn wakesWhilePolling() TestError!void {
         report("halts of the polling CPUs", halts);
     }
     try expectChecks("wakes while polling", failed);
+}
+
+/// A halted CPU asked to switch for a thread runs it with its timer set
+/// for running (`helpers.preemptWhileHalted`).
+fn preemptWhileHalted() TestError!void {
+    try expectChecks("switch asked of a halted CPU", helpers.preemptWhileHalted());
+}
+
+/// A mutex held across an I/O reaches the next holder in microseconds.
+fn mutexHandOver() TestError!void {
+    var median: u64 = 0;
+    const failed = helpers.mutexHandOver(&median);
+    if (failed != 0) report("median mutex hand-over (ns)", median);
+    try expectChecks("mutex hand-over", failed);
 }
 
 fn timers() TestError!void {
@@ -3260,6 +3281,26 @@ fn erofsProgram() TestError!void {
     try expectFootprint(memory);
 }
 
+/// Two processes reading 4 KiB blocks of one EROFS file at once
+/// (`/test/erofs readers`, 64 reads each) ask the disk for one read a
+/// block, plus the few of the mount and the lookup. Read in 256-byte
+/// pieces, each taking the volume's mutex, they were handed it in turn
+/// and every piece read the other's block over again: up to 16 reads of
+/// the disk a block (`erofsfs.zig`; 2.8 ms a read with two threads in
+/// `tools/bench`, against 90 µs with one).
+fn erofsReaders() TestError!void {
+    const nvme = helpers.nvme_driver;
+    const before = nvme.ioStats();
+    const code = helpers.runProgramArgs("/test/erofs", &.{ "/test/erofs", "readers" }, &.{}) orelse return error.Failed;
+    const after = nvme.ioStats();
+    if (code != 0) report("/test/erofs readers failed check", code);
+    try check(code == 0);
+    const commands = (after.by_interrupt + after.by_waiter) - (before.by_interrupt + before.by_waiter);
+    if (commands > 2 * 64 + 64) report("disk reads for 128 reads of a 4 KiB block", commands);
+    try check(commands <= 2 * 64 + 64);
+    try check(helpers.erofsfs.mountedCount() == 0);
+}
+
 /// myfs on a disk in memory through the VFS (`myfs_cases.memory`). Run
 /// twice: the first mount starts the committer thread and grows the
 /// heap's caches, which stay.
@@ -3898,6 +3939,7 @@ fn runCases() noreturn {
         .{ .name = "FAT32 written: mount(2) read-write, files and directories made, written, truncated, renamed, removed, fsync, statfs (ring 3)", .func = fatWriteProgram },
         .{ .name = "EROFS: the test disk's volume mounted at /mnt and read through the VFS", .func = erofsVolume },
         .{ .name = "EROFS: mount(2), the ordinary calls on the volume, a program run from it, umount2 (ring 3)", .func = erofsProgram },
+        .{ .name = "EROFS: two processes reading 4 KiB blocks at once ask the disk for one read a block (ring 3)", .func = erofsReaders },
         .{ .name = "myfs: a volume on a disk in memory mounted at /mnt, used through the VFS, an orphan, unmounted and mounted read-only", .func = myfsMemory },
         .{ .name = "myfs: the committer commits after its time and when much is waiting", .func = myfsCommitter },
         .{ .name = "myfs: a failing disk: the error sticks to every fsync, and the last commit mounts again", .func = myfsFailing },
@@ -4040,6 +4082,8 @@ fn runCases() noreturn {
         .{ .name = "an idle CPU takes interrupts with a request to switch threads left standing", .func = idleWithPreemptRequest },
         .{ .name = "a thread alone on a CPU takes no ticks; a second one brings them back", .func = tickWhenAlone },
         .{ .name = "a CPU that polls and finds work is sent no interrupt for it", .func = wakesWhilePolling },
+        .{ .name = "a halted CPU asked to switch threads runs the next with its timer set for running", .func = preemptWhileHalted },
+        .{ .name = "a mutex held across an I/O is handed to the next thread in microseconds", .func = mutexHandOver },
         .{ .name = "poll waiters are woken only by the objects they watch; retired objects outlive their waiters", .func = readinessPerObject },
         .{ .name = "exclusive hooks: one told in turn, each told if none wakes a thread, a wake passed on as one goes", .func = readinessExclusive },
         .{ .name = "the network stack starts with no address: loopback only; one set by hand and cleared", .func = networkNoAddress },
@@ -4051,6 +4095,7 @@ fn runCases() noreturn {
         .{ .name = "TCP SYN cookies: a flood past the half-open limit keeps nothing; a connection opens through a cookie", .func = tcpSynCookies },
         .{ .name = "TCP TIME-WAIT: ended by a new SYN of the same two ends, not an old one; a full table gives up the oldest", .func = tcpTimeWait },
         .{ .name = "TCP connections found by a hash of their ends: five in one bucket each get their own, also with one gone from the middle", .func = tcpHashChains },
+        .{ .name = "listeners that share a port: which one a connection goes to (a key and ends that are always the same)", .func = tcpSharedPortPick },
         .{ .name = "TCP and UDP from every CPU at once: connections made, used, reset and closed while others carry data; cookies, a timeout, a listener closed with a queue, keepalive, TIME-WAIT; datagrams to sockets coming and going", .func = tcpConcurrency },
         .{ .name = "TCP follows its next hop: a gratuitous ARP, an entry pushed out of the cache, a new gateway; ARP asked again when nothing gets through", .func = tcpNextHop },
         .{ .name = "UDP to a closed port: ICMP port unreachable (never to a broadcast, limited in rate), ECONNREFUSED on a connected socket", .func = networkUdpRefused },
