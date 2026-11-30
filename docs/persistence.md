@@ -121,6 +121,14 @@ holds. Its room comes back when it is closed.
 
 ## What happens when the disk fails
 
+A failure here is one the driver could not get past. The NVMe driver
+sends a command again when the controller's status allows it (up to five
+times, as Linux does), and aborts a command that takes too long and
+resets the controller, sending again what was in flight; a request that
+comes through that is a success, and nothing above the driver sees an
+error. A request that does not fails once, with one error (`EIO`); a
+controller that cannot be brought back fails every request from then on.
+
 A page whose write-back fails keeps its data in memory, stays *failed*,
 is never marked clean, never dropped, and is not tried again behind the
 program's back. For a myfs volume, the commit that meets the failure (or

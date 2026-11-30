@@ -53,6 +53,16 @@ whose first and last blocks are marked). The suites read it through the
 driver, as the block device `nvme0n1` and as its partitions
 `nvme0n1p1` and `nvme0n1p2`, which the kernel found at boot.
 
+QEMU's controller does not fail commands or lose completions when asked,
+so the test kernel's NVMe driver can be told to (`nvme.injectFault`): to
+change the status of the next completions of reads and writes at a given
+block, or to take them off the queue and forget them; to hold back the
+doorbell of I/O commands (`hold_doorbell`), so they never start; to reset
+the controller now (`resetNow`); and to fail the reset after the
+controller has stopped (`fail_reinit`). The cases that use them lower the
+timeouts to 50 to 150 ms and check the driver's counters (`retries`,
+`aborts`, `resets`, `failures`) besides the data.
+
 The scenarios that boot, do one thing and end (the panics and faults) are
 booted at once, as many at a time as the host has CPUs: they measure no
 time. The suites and the shell session are booted one at a time: their
