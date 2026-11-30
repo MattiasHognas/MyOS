@@ -2099,9 +2099,8 @@ fn ipSendIn(frame: *[FRAME]u8, mac: ?packet.Mac, src: Ip, dst: Ip, proto: u8, le
 var tcp_armed_at: u64 = NO_DEADLINE;
 
 fn armTimer(at: u64, now: u64) void {
-    _ = timer.cancel(&tcp_timer);
     @atomicStore(u64, &tcp_armed_at, at, .seq_cst);
-    timer.add(&tcp_timer, timer.msToTicks(at -| now));
+    timer.set(&tcp_timer, timer.msToTicks(at -| now));
 }
 
 /// The timer's interrupt: the work is the thread's.

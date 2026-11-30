@@ -238,7 +238,8 @@ pub fn committer() u32 {
     defer closeDisk();
     const ticks = fatfs.commit_ticks;
     defer fatfs.commit_ticks = ticks;
-    fatfs.commit_ticks = 20; // 200 ms
+    fatfs.setCommitTicks(20); // 20 ticks, from now
+    timer.sleepTicks(1);
     fatfs.mountDevice(&dev, "/mnt", false) catch return 2;
     const r = committerMounted();
     fatfs.unmount("/mnt") catch {};

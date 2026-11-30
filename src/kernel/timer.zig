@@ -103,8 +103,12 @@ pub fn arm(mode: enum { running, idle }) void {
             const due = first.deadline * NS_PER_TICK;
             ns = if (due <= t) 1_000 else @min(due - t, most);
         }
+        // Said with the lock still held: whoever adds a timer holds it
+        // too, so it either was in the queue for this to see, or finds
+        // what this CPU's timer is being set for (`addLocked`, which
+        // interrupts CPU 0 only if that is too late).
+        @atomicStore(u64, &c.timer_deadline, t + ns, .seq_cst);
     }
-    c.timer_deadline = t + ns;
     apic.timerOneShot(ns);
 }
 
@@ -114,6 +118,20 @@ pub fn add(timer: *Timer, delay: u64) void {
     const held = lock.acquire();
     defer lock.release(held);
     assert.check(.timer, !timer.armed, "arming a timer that is already armed", .{});
+    addLocked(timer, now() + @max(delay, 1));
+}
+
+/// `timer` fires `delay` ticks from now (at least one), whether or not it
+/// was armed: `cancel` and `add` in one, with the lock held throughout.
+/// For a timer set again and again (TCP's, at each round of its thread):
+/// cancelled and then added, it was out of the queue for a moment, and
+/// CPU 0, setting its own timer just then, set it for whatever came
+/// after and had to be interrupted for the next `add`. If the callback
+/// has started (see `cancel`), it may still be running when this returns.
+pub fn set(timer: *Timer, delay: u64) void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    _ = queue.cancel(timer);
     addLocked(timer, now() + @max(delay, 1));
 }
 
@@ -136,16 +154,34 @@ fn addLocked(timer: *Timer, deadline: u64) void {
     }
     if (percpu.count() > 0) {
         const zero = percpu.get(0);
-        const waits = @atomicLoad(bool, &zero.idle, .seq_cst) or @atomicLoad(bool, &zero.tickless, .seq_cst);
-        // Or its timer is set for later than this one, though it says it
-        // neither idles nor runs alone: it has been seen running a thread
-        // with the second-long timer of its idling still set (how it came
-        // to that is an open task, docs/todo.md 9.2). This CPU stops its
-        // own timer when it idles, so without CPU 0 the timer came up to
-        // a second late (a keepalive probe, in the four-CPU tests).
+        // Only if its timer is set for later than this one: CPU 0 says
+        // what its timer is set for with this lock held (`arm`), so what
+        // is read here is what it will be woken by, whether it idles,
+        // runs a thread alone or counts slices. (It used to be
+        // interrupted for every new first timer while it idled or ran
+        // alone, also with its timer already set early enough, and each
+        // such interrupt sets the timer anew: with TCP's thread at its
+        // rounds every few microseconds, each of which sets TCP's timer
+        // again, CPU 0 did nothing else until that timer's deadline had
+        // passed, and a program on it stood still for 40 ms at a time, or
+        // for a whole probe of a closed window. 2026-11-30, the tests'
+        // poker of TCP's thread; once in CI for more than 90 s.) This CPU
+        // stops its own timer when it idles, so without CPU 0 the timer
+        // came up to a second late (a keepalive probe, in the four-CPU
+        // tests).
         const later = @atomicLoad(u64, &zero.timer_deadline, .seq_cst) > due;
-        if ((waits or later) and percpu.currentIfReady() != zero) ipi.wake(zero);
+        if (later and percpu.currentIfReady() != zero) {
+            _ = zero_woken.fetchAdd(1, .monotonic);
+            ipi.wake(zero);
+        }
     }
+}
+
+/// How often CPU 0 was interrupted to set its timer for a new first
+/// timer (`addLocked`): for tests.
+var zero_woken: std.atomic.Value(u64) = .init(0);
+pub fn zeroWoken() u64 {
+    return zero_woken.load(.monotonic);
 }
 
 /// The interrupt that wakes a CPU (`ipi.wake`): one that ran a thread

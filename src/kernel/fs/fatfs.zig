@@ -274,6 +274,17 @@ var pending = false;
 /// commits: as myfs's (ext4's `commit=5`). Tests set it shorter.
 pub var commit_ticks: u64 = 5 * timer.HZ;
 
+/// For tests: `commit_ticks` set, and the committer taken out of a wait it
+/// began with the time there was before (it had the five seconds of a
+/// change an earlier case made still to wait: four seconds of each case
+/// that shortens the time).
+pub fn setCommitTicks(ticks: u64) void {
+    commit_ticks = ticks;
+    const held = wake_lock.acquire();
+    defer wake_lock.release(held);
+    _ = wake.wakeAll();
+}
+
 noinline fn startCommitter() void {
     list_lock.lock();
     defer list_lock.unlock();

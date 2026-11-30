@@ -422,6 +422,24 @@ fn neighbours() void {
 
 const PROTECT_PAGES = 16;
 var protected: u64 = 0;
+/// How often each writer has tried to write.
+var tries: [WORKERS]std.atomic.Value(u64) = @splat(.init(0));
+
+/// Wait until every writer has tried `n` more times. (Not a number of
+/// `yield`s: on one CPU each yield waits out a time slice of every
+/// writer, and 25 of them a round made this part take 15 s there.)
+fn writersTry(n: u64) void {
+    var from: [WORKERS]u64 = undefined;
+    for (&from, &tries) |*f, *t| f.* = t.load(.acquire);
+    while (true) {
+        var behind = false;
+        for (from, &tries) |f, *t| {
+            if (t.load(.acquire) - f < n) behind = true;
+        }
+        if (!behind) return;
+        lib.yield();
+    }
+}
 
 fn writer(index: usize) callconv(.c) u32 {
     var count: u64 = 1;
@@ -429,6 +447,7 @@ fn writer(index: usize) callconv(.c) u32 {
     while (stop.load(.acquire) == 0) : (n += 1) {
         const at = protected + (n % PROTECT_PAGES) * PAGE + index * 64;
         if (vr_write(at, mark(index, count)) == 0) count += 1;
+        _ = tries[index].fetchAdd(1, .monotonic);
     }
     return 0;
 }
@@ -446,13 +465,13 @@ fn protectPart() void {
             const words: [*]const volatile u64 = @ptrFromInt(protected + page * PAGE);
             for (0..WORKERS) |w| snapshot[page * WORKERS + w] = words[w * 8];
         }
-        for (0..20) |_| lib.yield(); // the writers keep trying
+        writersTry(4 * PROTECT_PAGES); // the writers keep trying: every page, several times
         for (0..PROTECT_PAGES) |page| {
             const words: [*]const volatile u64 = @ptrFromInt(protected + page * PAGE);
             for (0..WORKERS) |w| expect(words[w * 8] == snapshot[page * WORKERS + w], 72);
         }
         expect(lib.mprotect(protected, PROTECT_PAGES * PAGE, RW) == 0, 73);
-        for (0..5) |_| lib.yield();
+        writersTry(PROTECT_PAGES); // and write again, every page
     }
     stopAll();
     expect(lib.munmap(protected, PROTECT_PAGES * PAGE) == 0, 74);

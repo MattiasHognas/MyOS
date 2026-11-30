@@ -2317,9 +2317,22 @@ pub fn quiesce() void {
         if (threadsAlive() <= alive_at_start) return;
         thread.yield();
     }
+    // More threads than at the start still: the test's own on their way
+    // out, or threads the kernel started in this case and keeps (a
+    // filesystem's committer at its first mount, the cache's I/O threads).
+    // The second kind never go, and waiting the whole second for them, in
+    // every case that mounts something first, was seconds of every run.
+    // So: until the number has stood still for five ticks with no thread
+    // on its way out, or a second at the most.
+    var alive = threadsAlive();
+    var still: usize = 0;
     for (0..50) |_| {
-        if (threadsAlive() <= alive_at_start) return;
+        if (alive <= alive_at_start) return;
         timer.sleepTicks(1);
+        const now = threadsAlive();
+        still = if (now == alive and settled()) still + 1 else 0;
+        alive = now;
+        if (still >= 5) return;
     }
 }
 
@@ -3756,6 +3769,70 @@ pub fn preemptWhileHalted() u32 {
     return 0;
 }
 
+/// What `firstTimerBody` found: 0 all well, 1 not on CPU 1, 2 CPU 0's
+/// timer not set for the new first timer in time, 3 CPU 0 interrupted
+/// again for timers no earlier than the one its timer is set for.
+var first_timer_state: u32 = 0;
+var first_timer_done: usize = 0;
+var first_timer_waiter: WaitQueue = .{};
+
+fn firstTimerNothing(_: *timer.Timer) void {}
+
+fn firstTimerBody() void {
+    defer signalDone(&first_timer_done, &first_timer_waiter);
+    thread.setAffinity(thread.current(), 1 << 1);
+    thread.moveIfNotAllowed();
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    if (percpu.current().id != 1) {
+        first_timer_state = 1;
+        return;
+    }
+    const zero = percpu.get(0);
+    var t: timer.Timer = .{ .callback = firstTimerNothing };
+    // The first timer of all, three ticks on (nothing in the tests is due
+    // sooner for long): CPU 0, if its timer was set for later, is told,
+    // and sets it for this one.
+    const DELAY = 3;
+    timer.add(&t, DELAY);
+    defer _ = timer.cancel(&t);
+    const due = t.deadline * timer.NS_PER_TICK;
+    const until = clock.nanos() + timer.NS_PER_TICK;
+    while (@atomicLoad(u64, &zero.timer_deadline, .seq_cst) > due) {
+        if (clock.nanos() > until) {
+            first_timer_state = 2;
+            return;
+        }
+        ipi.poll();
+        std.atomic.spinLoopHint();
+    }
+    // Set again and again, as TCP's thread does at each of its rounds: no
+    // earlier than before, and never out of the queue (`timer.set`), so
+    // CPU 0 is left alone. (A few are let pass: an earlier timer of
+    // someone else's may come and go meanwhile.)
+    const before = timer.zeroWoken();
+    const ROUNDS = 200;
+    for (0..ROUNDS) |_| timer.set(&t, DELAY);
+    if (timer.zeroWoken() - before > ROUNDS / 10) first_timer_state = 3;
+}
+
+/// A timer that becomes the first of all interrupts CPU 0, which keeps
+/// the timers, only if CPU 0's own timer is set for later
+/// (`timer.addLocked`): from CPU 1, a first timer is added (CPU 0's timer
+/// must be set for it within a tick) and then set again 200 times, for
+/// which CPU 0 must not be interrupted each time. It used to be, whenever
+/// it idled or ran a thread alone, and did nothing else while TCP's
+/// thread was at its rounds. Needs two CPUs (0 without them). Returns 0,
+/// or 10 plus what the thread found.
+pub fn firstTimerWakesCpuZero() u32 {
+    if (percpu.count() < 2 or thread.isParked(1)) return 0;
+    first_timer_done = 0;
+    first_timer_state = 0;
+    _ = thread.spawn(firstTimerBody, null) catch return 1;
+    waitForDone(&first_timer_done, 1, &first_timer_waiter);
+    return if (first_timer_state != 0) 10 + first_timer_state else 0;
+}
+
 /// Two threads, on CPUs 1 and 2, take turns at a mutex held across an
 /// "I/O" (`HAND_OVER_IO_NS` of waiting for a third thread on CPU 3 to say
 /// it is done, as a disk's interrupt would): how long from the release to
@@ -4198,6 +4275,22 @@ pub fn timerChecks() u32 {
     waitForDone(&sleep_len, 2, &sleep_done);
     if (!std.mem.eql(u8, &sleep_order, "SL")) return 12;
     if (timer.pending() != pending_before) return 13;
+
+    // `set`: a timer that is not armed is armed; one that is armed is
+    // moved, later and earlier, and is in the queue once and fires once,
+    // on the tick it was last set for.
+    tm_len = 0;
+    const irq = cpu.saveAndDisableInterrupts();
+    const from = timer.now();
+    timer.set(&timers[0], 2);
+    timer.set(&timers[0], 8);
+    timer.set(&timers[0], 4);
+    const once = timer.pending() == pending_before + 1;
+    cpu.restoreInterrupts(irq);
+    if (!once) return 15;
+    timer.sleepTicks(10);
+    if (tm_len != 1 or tm_order[0] != 0 or tm_ticks[0] != from + 4) return 16;
+    if (timer.pending() != pending_before) return 17;
     quiesce();
     return if (footprint().eql(before)) 0 else 14;
 }
@@ -4723,9 +4816,19 @@ fn schedulingCpus() usize {
 /// Sleep until memory is back to `before` (threads that have exited are
 /// freed by whichever CPU switches threads next). False if it never is.
 pub fn untilFootprint(before: Footprint) bool {
+    // False as soon as it has stood still, away from `before`, for ten
+    // ticks: it is not on its way back then. (A case's first run, which
+    // is there to have the kernel take what it keeps, waited out all 200
+    // ticks before: four seconds of every such case.)
+    var last = footprint();
+    var still: usize = 0;
     for (0..200) |_| {
-        if (footprint().eql(before)) return true;
+        if (last.eql(before)) return true;
         timer.sleepTicks(1);
+        const now = footprint();
+        still = if (now.eql(last)) still + 1 else 0;
+        last = now;
+        if (still >= 10) return last.eql(before);
     }
     return false;
 }
@@ -7501,8 +7604,15 @@ var tcp_poker_waiter: WaitQueue = .{};
 fn tcpPokerBody() void {
     while (!tcp_poker_stop.load(.acquire)) {
         kernel_root.kernel.net.stack.pokeTcp();
-        const until = clock.nanos() + 5_000;
-        while (clock.nanos() < until) std.atomic.spinLoopHint();
+        // Ten microseconds to the next, given to whoever waits for this
+        // CPU. (A megabyte over loopback took up to 15 s with this at
+        // work, and once in CI more than the watchdog's 90: each round of
+        // TCP's thread sets its timer again, and each time CPU 0 was
+        // interrupted to set its own, `timer.addLocked`, so the program
+        // on CPU 0 stood still until the timer's deadline. It is
+        // interrupted now only if its timer is set too late.)
+        const until = clock.nanos() + 10_000;
+        while (clock.nanos() < until and !tcp_poker_stop.load(.acquire)) thread.yield();
     }
     signalDone(&tcp_poker_done, &tcp_poker_waiter);
 }
