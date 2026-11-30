@@ -104,10 +104,12 @@ fsck_fat() {
     return "$status"
 }
 # Only there to end a boot that hangs (a test case that hangs is reported
-# by the kernel's own watchdog first): the test scenarios take 60 to 80 s
-# on a developer's machine and about twice that on a CI runner. Cases that
-# take more than 2 s say so in the log ("took N ms").
-timeout_s="${MYOS_QEMU_TIMEOUT:-300}"
+# by the kernel's own watchdog first): the test scenarios take 100 to
+# 140 s on a developer's machine, and the Debug build on a CI runner up to
+# 300 s (measured 2026-11-30, when two of its runs were ended at 300 s a
+# few cases from the end). Cases that take more than 2 s say so in the log
+# ("took N ms").
+timeout_s="${MYOS_QEMU_TIMEOUT:-600}"
 # More QEMU options, for debugging: MYOS_QEMU_EXTRA="-s" lets gdb attach
 # to a boot that hangs (`target remote :1234`).
 read -ra extra <<<"${MYOS_QEMU_EXTRA:-}"
