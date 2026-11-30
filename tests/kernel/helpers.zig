@@ -459,8 +459,9 @@ pub fn tarfsRead(image: []const u8, path: []const u8, offset: u64, buf: []u8) ?u
 /// The read fails.
 pub fn nvmeRead(lba: u64, buf: []u8) ?[]u8 {
     if (!kernel_root.nvme_ready) return null;
-    nvme.read(lba, 1, buf) catch return null;
-    return buf[0..nvme.sector_size];
+    const sector = buf[0..nvme.sector_size];
+    nvme.read(lba, 1, sector) catch return null;
+    return sector;
 }
 
 /// A block device (`src/kernel/block/device.zig`).
@@ -5116,4 +5117,119 @@ pub fn clockChecks() u32 {
     // The wall clock is a date after this code was written.
     if (clock.wallNanos() / 1_000_000_000 < 1_767_225_600) return 4;
     return 0;
+}
+
+// ---------------------------------------------------------------- NVMe
+
+/// The NVMe driver, for the cases that look at it directly.
+pub const nvme_driver = nvme;
+
+/// Fill `buf` (whole 512-byte blocks) with what a write to disk block
+/// `first_lba` on pass `seed` puts there: each block names its own block
+/// number and the pass, then bytes made from both, so a block that lands
+/// one off, or one left from another pass, does not match.
+pub fn diskPattern(buf: []u8, first_lba: u64, seed: u64) void {
+    for (0..buf.len / 512) |i| {
+        const b = buf[i * 512 ..][0..512];
+        const lba = first_lba + i;
+        std.mem.writeInt(u64, b[0..8], lba, .little);
+        std.mem.writeInt(u64, b[8..16], seed, .little);
+        for (b[16..], 16..) |*c, j| c.* = @truncate(lba *% 31 +% seed *% 7 +% j);
+    }
+}
+
+/// True if `buf` holds what `diskPattern` writes.
+pub fn isDiskPattern(buf: []const u8, first_lba: u64, seed: u64) bool {
+    var want: [512]u8 = undefined;
+    for (0..buf.len / 512) |i| {
+        diskPattern(&want, first_lba + i, seed);
+        if (!std.mem.eql(u8, buf[i * 512 ..][0..512], &want)) return false;
+    }
+    return true;
+}
+
+const NVME_WORKERS = 8;
+const NVME_ROUNDS = 10;
+/// Disk blocks each worker has to itself.
+const NVME_SPAN = 256;
+var nvme_first: u64 = 0;
+var nvme_next_worker: Atomic(usize) = .init(0);
+var nvme_errors: Atomic(usize) = .init(0);
+var nvme_done: usize = 0;
+
+/// One of `nvmeParallel`'s threads: writes runs of its own blocks of
+/// every length up to its span, from buffers at different offsets in a
+/// page, and reads each back.
+fn nvmeWorker() void {
+    defer signalDone(&nvme_done, &done_queue);
+    const me = nvme_next_worker.fetchAdd(1, .monotonic);
+    const d = blockDevice("nvme0n1") orelse {
+        _ = nvme_errors.fetchAdd(1, .monotonic);
+        return;
+    };
+    const len = NVME_SPAN * 512 + pmm.PAGE_SIZE;
+    const w = heap.allocator.alloc(u8, len) catch return noteNvmeError();
+    defer heap.allocator.free(w);
+    const r = heap.allocator.alloc(u8, len) catch return noteNvmeError();
+    defer heap.allocator.free(r);
+    const base = nvme_first + me * NVME_SPAN;
+    for (0..NVME_ROUNDS) |round| {
+        const n: u32 = @intCast(1 + (me * 37 + round * 101) % NVME_SPAN);
+        const off = ((me + round) % 8) * 512;
+        const seed = (@as(u64, me) << 32) | round;
+        const wb = w[off..][0 .. n * 512];
+        const rb = r[(off + 512 * round) % pmm.PAGE_SIZE ..][0 .. n * 512];
+        diskPattern(wb, base, seed);
+        d.write(base, n, wb) catch return noteNvmeError();
+        noteCpu();
+        @memset(rb, 0xEE);
+        d.read(base, n, rb) catch return noteNvmeError();
+        if (!isDiskPattern(rb, base, seed)) return noteNvmeError();
+        noteCpu();
+    }
+}
+
+fn noteNvmeError() void {
+    _ = nvme_errors.fetchAdd(1, .monotonic);
+}
+
+/// Eight threads write and read back blocks of the NVMe disk from
+/// `first` on, each its own 256, at once: on several CPUs where there
+/// are several, with several commands in flight on the queue. Returns
+/// the number of the first check that failed, or 0.
+pub fn nvmeParallel(first: u64) u32 {
+    const before = footprint();
+    nvme.resetPeakInFlight();
+    const stats_before = nvme.ioStats();
+    nvme_first = first;
+    nvme_next_worker.store(0, .monotonic);
+    nvme_errors.store(0, .monotonic);
+    nvme_done = 0;
+    seen_cpus.store(0, .monotonic);
+    var started: usize = 0;
+    while (started < NVME_WORKERS) : (started += 1) {
+        _ = thread.spawn(nvmeWorker, null) catch break;
+    }
+    if (started != NVME_WORKERS) {
+        nvme_errors.store(1000, .monotonic);
+        waitForDone(&nvme_done, started, &done_queue);
+        return 1;
+    }
+    waitForDone(&nvme_done, NVME_WORKERS, &done_queue);
+    if (nvme_errors.load(.monotonic) != 0) return 2;
+    if (schedulingCpus() > 1 and @popCount(seen_cpus.load(.monotonic)) < 2) return 3;
+    const stats = nvme.ioStats();
+    if (stats.peak_in_flight < 2) return 4; // commands of several threads were in flight together
+    if (stats.by_interrupt == stats_before.by_interrupt) return 5;
+    return if (untilFootprint(before)) 0 else 6;
+}
+
+/// `len` bytes from the kernel heap, or null.
+pub fn allocBytes(len: usize) ?[]u8 {
+    return heap.allocator.alloc(u8, len) catch null;
+}
+
+/// Give back what `allocBytes` gave.
+pub fn freeBytes(buf: []u8) void {
+    heap.allocator.free(buf);
 }

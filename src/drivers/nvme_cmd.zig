@@ -1,0 +1,447 @@
+//! The parts of the NVMe driver that do not touch the hardware: the
+//! layout of commands and completions, what the Identify data says,
+//! building a command's PRP entries for a buffer, the queues' index
+//! arithmetic, the bookkeeping of command IDs, and what a completion's
+//! status means. `nvme.zig` puts them to work on a controller; here they
+//! are tested on the host (`tests/host/nvme_test.zig`) with a fake
+//! completion queue and fake page tables.
+//!
+//! Everything the controller writes is untrusted: a completion names a
+//! command ID that must be one in flight, the Identify data is checked
+//! before the block layer is told anything, and every loop over what
+//! the controller wrote is bounded by the size of the queue.
+//!
+//! The facts used, from the NVM Express Base Specification (2.0) and
+//! checked against QEMU's `hw/nvme` (11.1): a submission entry is 64
+//! bytes and a completion 16 (Figures "Common Command Format" and
+//! "Common Completion Queue Entry Layout"); a completion's last word
+//! holds the phase tag in bit 0 and the status above it (SC in bits 1-8,
+//! SCT 9-11, CRD 12-13, More 14, DNR 15); PRP entries are as in section
+//! 4.1.1: PRP1 may start anywhere in a page that is a multiple of four
+//! bytes, PRP2 is the second page if the transfer ends there and
+//! otherwise the address of a list of the remaining pages, each entry
+//! page-aligned (QEMU's `nvme_map_prp` refuses others with "Invalid PRP
+//! Offset"); MDTS (byte 77 of Identify Controller) is a power of two in
+//! units of CAP.MPSMIN, 0 meaning no limit; VWC (byte 525) bit 0 says
+//! there is a volatile write cache to flush.
+
+const std = @import("std");
+
+/// The memory page size the driver programs (CC.MPS = 0) and builds PRP
+/// entries for.
+pub const PAGE: u64 = 4096;
+
+/// 64-byte submission queue entry.
+pub const Sqe = extern struct {
+    /// Opcode (bits 0-7) and command ID (bits 16-31).
+    cdw0: u32,
+    nsid: u32,
+    rsvd: u64 = 0,
+    mptr: u64 = 0,
+    prp1: u64 = 0,
+    prp2: u64 = 0,
+    cdw10: u32 = 0,
+    cdw11: u32 = 0,
+    cdw12: u32 = 0,
+    cdw13: u32 = 0,
+    cdw14: u32 = 0,
+    cdw15: u32 = 0,
+};
+
+/// 16-byte completion queue entry.
+pub const Cqe = extern struct {
+    dw0: u32,
+    dw1: u32,
+    sq_head: u16,
+    sq_id: u16,
+    cid: u16,
+    /// Bit 0 = phase tag, bits 1-15 = status.
+    status: u16,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(Sqe) == 64 and @sizeOf(Cqe) == 16);
+}
+
+/// Admin command opcodes.
+pub const admin = struct {
+    pub const create_sq: u8 = 0x01;
+    pub const create_cq: u8 = 0x05;
+    pub const identify: u8 = 0x06;
+};
+
+/// NVM command set opcodes.
+pub const io = struct {
+    pub const flush: u8 = 0x00;
+    pub const write: u8 = 0x01;
+    pub const read: u8 = 0x02;
+};
+
+// ---------------------------------------------------------------- status
+
+/// What a command's status (the 15 bits above the phase tag) means for
+/// the request that sent it.
+pub const Outcome = enum {
+    ok,
+    /// LBA Out of Range: the blocks are not on the namespace.
+    out_of_range,
+    /// The namespace, or that range of it, cannot be written.
+    read_only,
+    /// The driver gave up on the command (a timeout, a failed
+    /// controller): `DRIVER_ABORTED`.
+    aborted,
+    /// Anything else: a media error, a data transfer error, a field the
+    /// controller did not take.
+    io_error,
+};
+
+/// The status the driver puts on a command it gave up on itself. Not a
+/// value a controller sends: SCT 7 is vendor specific, SC 0xFF.
+pub const DRIVER_ABORTED: u16 = 0x7FF;
+
+/// Status Code Type and Status Code of a status.
+pub fn statusType(status: u16) u3 {
+    return @truncate(status >> 8);
+}
+pub fn statusCode(status: u16) u8 {
+    return @truncate(status);
+}
+
+/// Do Not Retry: the controller says trying again will fail the same way.
+pub fn doNotRetry(status: u16) bool {
+    return status & (1 << 14) != 0;
+}
+
+/// What `status` means (`Outcome`).
+pub fn outcome(status: u16) Outcome {
+    const code: u11 = @truncate(status); // SCT and SC; CRD, More and DNR do not change what happened
+    return switch (code) {
+        0x000 => .ok,
+        0x080 => .out_of_range, // generic: LBA Out of Range
+        0x020 => .read_only, // generic: Namespace is Write Protected
+        0x182 => .read_only, // command specific: Write to Read Only Range
+        DRIVER_ABORTED => .aborted,
+        else => .io_error,
+    };
+}
+
+// ------------------------------------------------------- controller state
+
+/// What CSTS says about the controller.
+pub const Health = enum { ready, not_ready, fatal, gone };
+
+/// Read the Controller Status register `csts`: all ones when the device
+/// no longer answers (taken off the bus), CFS (bit 1) on a fatal error,
+/// RDY (bit 0) clear when it has stopped processing commands.
+pub fn health(csts: u32) Health {
+    if (csts == 0xFFFF_FFFF) return .gone;
+    if (csts & 2 != 0) return .fatal;
+    if (csts & 1 == 0) return .not_ready;
+    return .ready;
+}
+
+/// How long CAP.TO (bits 24-31 of CAP, in units of 500 ms) lets the
+/// controller take to become ready or stop, in milliseconds; at least
+/// 500, so a controller that says 0 still gets some time.
+pub fn readyTimeoutMs(cap: u64) u64 {
+    const units: u64 = (cap >> 24) & 0xFF;
+    return @max(units, 1) * 500;
+}
+
+/// Byte offset of a doorbell from the start of the registers: queue
+/// `qid`'s submission tail doorbell, or its completion head doorbell,
+/// with CAP.DSTRD `dstrd` (section 3.1.4: 0x1000 + (2 qid + c) (4 << DSTRD)).
+pub fn doorbellOffset(qid: u16, completion: bool, dstrd: u4) usize {
+    const stride = @as(usize, 4) << dstrd;
+    return 0x1000 + (2 * @as(usize, qid) + @intFromBool(completion)) * stride;
+}
+
+// --------------------------------------------------------------- identify
+
+/// What the driver uses of Identify Controller.
+pub const Controller = struct {
+    /// The largest transfer of one command, in bytes.
+    max_transfer: u32,
+    /// There is a volatile write cache, which a flush empties.
+    volatile_cache: bool,
+    /// Number of namespaces (NN).
+    namespaces: u32,
+};
+
+/// The largest transfer the driver makes in one command: what one page
+/// of PRP list can describe (512 entries, after the page PRP1 points at)
+/// is at least 2 MiB. Linux allows up to 4 MiB (NVME_MAX_KB_SZ); this is
+/// below it.
+pub const MAX_TRANSFER: u32 = 512 * PAGE;
+
+pub const IdentifyError = error{
+    /// The controller cannot take 64-byte submission or 16-byte
+    /// completion entries.
+    EntrySize,
+    /// It has no namespace.
+    NoNamespace,
+    /// Namespace 1 is not active (its size is zero).
+    Inactive,
+    /// The LBA format in use is not one the namespace lists.
+    BadFormat,
+    /// The format carries metadata with each block (separately or in an
+    /// extended block): the driver gives the controller no room for it.
+    Metadata,
+    /// The block size is not 512 to 4096 bytes.
+    BlockSize,
+    /// The namespace is larger than 2^64 bytes.
+    TooLarge,
+};
+
+/// The largest transfer allowed by MDTS `mdts` (in units of 4 KiB, the
+/// minimum page size the driver requires), never above `MAX_TRANSFER`.
+pub fn maxTransfer(mdts: u8) u32 {
+    if (mdts == 0 or mdts > std.math.log2_int(u64, MAX_TRANSFER / PAGE)) return MAX_TRANSFER;
+    return @intCast(PAGE << @intCast(mdts));
+}
+
+/// Read Identify Controller data `id`.
+pub fn parseController(id: *const [4096]u8) IdentifyError!Controller {
+    // SQES (byte 512) and CQES (513): the required (smallest) entry size in
+    // bits 0-3, the largest in bits 4-7, as powers of two.
+    const sqes = id[512];
+    const cqes = id[513];
+    if (sqes & 0xF > 6 or sqes >> 4 < 6) return error.EntrySize;
+    if (cqes & 0xF > 4 or cqes >> 4 < 4) return error.EntrySize;
+    const nn = std.mem.readInt(u32, id[516..520], .little);
+    if (nn == 0) return error.NoNamespace;
+    return .{
+        .max_transfer = maxTransfer(id[77]),
+        .volatile_cache = id[525] & 1 != 0,
+        .namespaces = nn,
+    };
+}
+
+/// What the block layer is told about a namespace.
+pub const Namespace = struct {
+    /// NSZE: its size in logical blocks.
+    blocks: u64,
+    block_size: u32,
+};
+
+/// Read Identify Namespace data `id`: the LBA format in use (FLBAS bits
+/// 0-3, and bits 5-6 above them when there are more than 16 formats),
+/// which must be one of the NLBAF + 1 the namespace lists, have no
+/// metadata (MS = 0) and blocks of 512 to 4096 bytes (LBADS 9 to 12).
+pub fn parseNamespace(id: *const [4096]u8) IdentifyError!Namespace {
+    const nsze = std.mem.readInt(u64, id[0..8], .little);
+    if (nsze == 0) return error.Inactive;
+    const nlbaf: usize = id[25]; // zero-based
+    const flbas = id[26];
+    const index: usize = (flbas & 0xF) | (@as(usize, (flbas >> 5) & 3) << 4);
+    if (index > nlbaf or index >= 64) return error.BadFormat;
+    const lbaf = std.mem.readInt(u32, id[128 + index * 4 ..][0..4], .little);
+    const ms: u16 = @truncate(lbaf);
+    if (ms != 0) return error.Metadata;
+    const lbads: u8 = @truncate(lbaf >> 16);
+    if (lbads < 9 or lbads > 12) return error.BlockSize;
+    const block_size = @as(u32, 1) << @intCast(lbads);
+    _ = std.math.mul(u64, nsze, block_size) catch return error.TooLarge;
+    return .{ .blocks = nsze, .block_size = block_size };
+}
+
+/// The most blocks of `block_size` bytes one command moves.
+pub fn maxBlocks(max_transfer: u32, block_size: u32) u32 {
+    return @max(max_transfer / block_size, 1);
+}
+
+// -------------------------------------------------------------------- PRP
+
+/// A command's data pointer.
+pub const Prps = struct {
+    prp1: u64,
+    prp2: u64,
+    /// Entries written to the PRP list (0: no list).
+    list_entries: usize,
+};
+
+pub const PrpError = error{
+    /// Nothing to transfer.
+    Empty,
+    /// The buffer does not start on a multiple of four bytes, which PRP1
+    /// requires.
+    Misaligned,
+    /// A page of the buffer is not mapped.
+    Unmapped,
+    /// More pages than the list has room for.
+    TooLong,
+};
+
+/// The number of pages `len` bytes from address `addr` touch.
+pub fn pagesSpanned(addr: u64, len: u64) u64 {
+    if (len == 0) return 0;
+    const first = addr / PAGE;
+    const last = (addr + len - 1) / PAGE;
+    return last - first + 1;
+}
+
+/// True if a list is needed for `len` bytes at `addr`: more than two pages.
+pub fn needsList(addr: u64, len: u64) bool {
+    return pagesSpanned(addr, len) > 2;
+}
+
+/// Build the PRP entries for `len` bytes at virtual address `virt`.
+/// `pages.phys(v)` gives the physical address of virtual address `v`, or
+/// null if it is not mapped. The first entry is the buffer's own first
+/// byte; each later page's physical page goes into PRP2 (a second page)
+/// or into `list`, whose physical address is `list_phys` (more). Every
+/// page of the buffer is looked up, so a buffer that is not physically
+/// contiguous is fine.
+pub fn buildPrps(virt: u64, len: u64, pages: anytype, list: []u64, list_phys: u64) PrpError!Prps {
+    if (len == 0) return error.Empty;
+    if (virt % 4 != 0) return error.Misaligned;
+    const n = pagesSpanned(virt, len);
+    const first = pages.phys(virt) orelse return error.Unmapped;
+    if (n == 1) return .{ .prp1 = first, .prp2 = 0, .list_entries = 0 };
+    const second_virt = std.mem.alignBackward(u64, virt, PAGE) + PAGE;
+    if (n == 2) {
+        const second = pages.phys(second_virt) orelse return error.Unmapped;
+        return .{ .prp1 = first, .prp2 = second & ~(PAGE - 1), .list_entries = 0 };
+    }
+    if (n - 1 > list.len) return error.TooLong;
+    for (0..n - 1) |i| {
+        const p = pages.phys(second_virt + i * PAGE) orelse return error.Unmapped;
+        list[i] = p & ~(PAGE - 1);
+    }
+    return .{ .prp1 = first, .prp2 = list_phys, .list_entries = n - 1 };
+}
+
+// ----------------------------------------------------------------- queues
+
+/// The driver's end of a submission queue of `size` entries: where the
+/// next command goes. The controller is told the new tail through the
+/// queue's doorbell.
+pub const SqCursor = struct {
+    tail: u16 = 0,
+    size: u16,
+
+    /// The entry for the next command; moves the tail past it.
+    pub fn push(c: *SqCursor) u16 {
+        const at = c.tail;
+        c.tail = if (at + 1 == c.size) 0 else at + 1;
+        return at;
+    }
+};
+
+/// The driver's end of a completion queue of `size` entries: the entry
+/// it looks at next, and the phase tag a new entry there carries (1 on
+/// the first pass, flipped each time the queue wraps around).
+pub const CqCursor = struct {
+    head: u16 = 0,
+    phase: u1 = 1,
+    size: u16,
+
+    pub fn advance(c: *CqCursor) void {
+        c.head += 1;
+        if (c.head == c.size) {
+            c.head = 0;
+            c.phase ^= 1;
+        }
+    }
+};
+
+/// The commands in flight on a queue, by command ID, for `n` of them (at
+/// most 64, so a set of them fits in a `u64`). A command ID is taken when
+/// a command is submitted, finished when its completion arrives (or the
+/// driver gives up on it), and released by the thread that waited for it
+/// once it has read the status, so no completion can be mistaken for
+/// that of a later command with the same ID.
+pub fn Slots(comptime n: u16) type {
+    comptime std.debug.assert(n > 0 and n <= 64);
+    return struct {
+        const Self = @This();
+        pub const count = n;
+        pub const State = enum(u8) { free, busy, done };
+
+        state: [n]State = @splat(.free),
+        status: [n]u16 = @splat(0),
+        in_use: u16 = 0,
+
+        /// A free command ID, now busy; null if all are taken.
+        pub fn take(s: *Self) ?u16 {
+            for (&s.state, 0..) |*st, i| {
+                if (st.* == .free) {
+                    st.* = .busy;
+                    s.in_use += 1;
+                    return @intCast(i);
+                }
+            }
+            return null;
+        }
+
+        /// The completion for `cid` arrived with `status`. False, changing
+        /// nothing, if no command with that ID is in flight: a controller
+        /// that completes what it was not given, or twice.
+        pub fn finish(s: *Self, cid: u16, status: u16) bool {
+            if (cid >= n or s.state[cid] != .busy) return false;
+            s.state[cid] = .done;
+            s.status[cid] = status;
+            return true;
+        }
+
+        pub fn isDone(s: *const Self, cid: u16) bool {
+            return s.state[cid] == .done;
+        }
+
+        /// Give back a command ID whose completion has been read.
+        pub fn release(s: *Self, cid: u16) void {
+            std.debug.assert(s.state[cid] == .done);
+            s.state[cid] = .free;
+            s.in_use -= 1;
+        }
+
+        /// Finish every command in flight with `status`; returns them.
+        pub fn finishAll(s: *Self, status: u16) u64 {
+            var set: u64 = 0;
+            for (&s.state, 0..) |*st, i| {
+                if (st.* == .busy) {
+                    st.* = .done;
+                    s.status[i] = status;
+                    set |= @as(u64, 1) << @intCast(i);
+                }
+            }
+            return set;
+        }
+    };
+}
+
+/// What `reap` found.
+pub const Reaped = struct {
+    /// The command IDs that completed.
+    completed: u64 = 0,
+    /// Entries consumed (the completion doorbell is to be told).
+    consumed: u16 = 0,
+    /// An entry named a command that is not in flight, or another
+    /// submission queue: the controller is not to be trusted any more.
+    bad: bool = false,
+};
+
+/// Take the new entries of completion queue `cq` (of `cursor.size`
+/// entries) for submission queue `sq_id`, finishing their commands in
+/// `slots`. Stops at the first entry not yet written, at a bad one, and
+/// after one pass around the queue at most: what a controller writes
+/// cannot keep this going.
+pub fn reap(cq: []volatile Cqe, cursor: *CqCursor, slots: anytype, sq_id: u16) Reaped {
+    var r: Reaped = .{};
+    while (r.consumed < cursor.size) {
+        const e = &cq[cursor.head];
+        // The phase tag first: the rest of the entry is only read once it
+        // says the entry is new.
+        const status = e.status;
+        if (status & 1 != cursor.phase) break;
+        const cid = e.cid;
+        if (e.sq_id != sq_id or !slots.finish(cid, status >> 1)) {
+            r.bad = true;
+            break;
+        }
+        r.completed |= @as(u64, 1) << @intCast(cid);
+        r.consumed += 1;
+        cursor.advance();
+    }
+    return r;
+}
