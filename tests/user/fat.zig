@@ -192,7 +192,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.truncate, @intFromPtr("/mnt/README.TXT"), 0, 0) == lib.err(.ROFS), 56);
     expect(lib.syscall(Sys.chmod, @intFromPtr("/mnt/README.TXT"), 0o600, 0) == lib.err(.ROFS), 57);
     expect(lib.syscall(Sys.symlink, @intFromPtr("x"), @intFromPtr("/mnt/link"), 0) == lib.err(.ROFS), 58);
-    // A private mapping reads the pages it maps when it is made.
+    // A private mapping, filled as it is touched.
     const mapped = lib.syscall6(Sys.mmap, 0, 8192, abi.PROT.READ, abi.MAP.PRIVATE, fd, 4096);
     expect(!lib.isError(mapped) and isPattern(@as([*]const u8, @ptrFromInt(mapped))[0..8192], 4096), 59);
     _ = lib.syscall(Sys.munmap, mapped, 8192, 0);

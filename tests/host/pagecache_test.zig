@@ -27,6 +27,8 @@ const Env = struct {
     notes: usize = 0,
     /// Fail every allocation of a page after this many more.
     alloc_left: ?usize = null,
+    /// Pages a mapping holds, and how many times.
+    mapped: [8]struct { page: u64, n: u32 } = @splat(.{ .page = 0, .n = 0 }),
 
     pub const Held = void;
 
@@ -61,10 +63,37 @@ const Env = struct {
         return @intFromPtr(p);
     }
     pub fn freePage(e: *Env, page: u64) void {
+        // The cache never lets go of a page a mapping has (it is never
+        // dropped; a caller cutting an object short takes its entries
+        // out first, `filemap.shrink`).
+        std.debug.assert(!e.isMapped(page));
         const p: *pc.Page = @ptrFromInt(page);
         @memset(p, 0xDF);
         std.testing.allocator.destroy(p);
         e.pages -= 1;
+    }
+    pub fn share(e: *Env, page: u64) bool {
+        for (&e.mapped) |*m| if (m.page == page and m.n != 0) {
+            m.n += 1;
+            return true;
+        };
+        for (&e.mapped) |*m| if (m.n == 0) {
+            m.* = .{ .page = page, .n = 1 };
+            return true;
+        };
+        return false;
+    }
+    pub fn isMapped(e: *Env, page: u64) bool {
+        for (e.mapped) |m| if (m.page == page and m.n != 0) return true;
+        return false;
+    }
+    /// A mapping lets go of a page (an entry unmapped).
+    fn unshare(e: *Env, page: u64) void {
+        for (&e.mapped) |*m| if (m.page == page and m.n != 0) {
+            m.n -= 1;
+            return;
+        };
+        unreachable;
     }
     pub fn bytes(_: *Env, page: u64) *pc.Page {
         return @ptrFromInt(page);
@@ -662,4 +691,154 @@ test "readCached reads only what is in memory, and never the object" {
     try expect(c.consistent());
     c.discard(&o);
     try expectEqual(0, c.env.pages);
+}
+
+// ---- A file's pages mapped by programs (`filemap.zig`)
+
+test "a mapped page: shared with the mapping, never dropped while mapped, dirty when written" {
+    var c = newCache(.{ .max_pages = 8 });
+    var f: Fake = .{ .size = 3 * PAGE + 10 };
+    pattern(&f.medium, 5);
+    var vol: pc.Volume = .{};
+    var o: pc.Object = .{ .backing = f.backing(), .volume = &vol, .by_writers = false, .is_file = true };
+    // Not in the cache: the fault has it read, without its lock, and asks again.
+    try expectEqual(@as(?u64, null), try c.mapPage(&o, 1, false));
+    try c.fill(&o, 1);
+    try expectEqual(1, f.reads);
+    const page = (try c.mapPage(&o, 1, false)).?;
+    try expect(c.env.isMapped(page));
+    try expectEqual(pc.State.clean, c.stateOf(&o, 1).?);
+    try expectEqual(1, c.counts.file_pages);
+    // Mapped: not dropped, by `dropClean` or to make room.
+    try expectEqual(0, c.dropClean());
+    try expect(c.counts.mapped_skips > 0);
+    try expectEqual(pc.State.clean, c.stateOf(&o, 1).?);
+    // The last page, partly inside; past it, nothing.
+    try c.fill(&o, 3);
+    const last = (try c.mapPage(&o, 3, true)).?;
+    try expectEqual(pc.State.dirty, c.stateOf(&o, 3).?);
+    try expectError(error.PastEnd, c.mapPage(&o, 4, false));
+    // A write through the read-only entry of page 1: dirty from now on.
+    try c.markMappedWrite(&o, 1, page);
+    try expectEqual(pc.State.dirty, c.stateOf(&o, 1).?);
+    try expectError(error.PastEnd, c.markMappedWrite(&o, 1, last)); // not that page's
+    // Written back by `sync` (a file's object is not by writers'), as far
+    // as the object goes.
+    @memset(c.env.bytes(last)[10..], 0x77); // written past the end through the mapping
+    try c.sync(&o);
+    try expectEqual(pc.State.clean, c.stateOf(&o, 3).?);
+    try expectEqual(@as(u8, 5) +% @as(u8, @truncate((3 * PAGE + 10) *% 31 +% (3 * PAGE + 10) / 251)), f.medium[3 * PAGE + 10]); // as it was
+    // Unmapped: droppable again.
+    c.env.unshare(page);
+    c.env.unshare(last);
+    try expectEqual(2, c.dropClean());
+    try expectEqual(0, c.counts.file_pages);
+    try expect(c.consistent());
+    c.discard(&o);
+    try expectEqual(0, c.env.pages);
+}
+
+var hook_cache: ?*Cache = null;
+var hook_object: ?*pc.Object = null;
+var hook_page: u64 = 0;
+
+/// A write-back that the program writes during: the page is written again
+/// through its mapping while it is being written back.
+fn writtenDuringWriteBack(ctx: *anyopaque, index: u64, page: *const pc.Page) block.Error!void {
+    const f: *Fake = @ptrCast(@alignCast(ctx));
+    _ = page;
+    f.writes += 1;
+    hook_cache.?.markMappedWrite(hook_object.?, index, hook_page) catch unreachable;
+}
+
+test "a page written through its mapping during its write-back is dirty again after" {
+    var c = newCache(.{ .max_pages = 8 });
+    var f: Fake = .{ .size = 2 * PAGE };
+    const ops: pc.Backing.Ops = .{ .read_page = Fake.readPage, .write_page = writtenDuringWriteBack, .size = Fake.sizeOf };
+    var vol: pc.Volume = .{};
+    var o: pc.Object = .{ .backing = .{ .ctx = &f, .ops = &ops }, .volume = &vol, .by_writers = false, .is_file = true };
+    try c.fill(&o, 0);
+    hook_page = (try c.mapPage(&o, 0, true)).?;
+    hook_cache = &c;
+    hook_object = &o;
+    defer hook_cache = null;
+    // `sync` writes back what was dirty when it began: once.
+    try c.sync(&o);
+    try expectEqual(1, f.writes);
+    try expectEqual(pc.State.dirty, c.stateOf(&o, 0).?);
+    c.env.unshare(hook_page);
+    c.discard(&o);
+}
+
+test "writers do not write back a file's pages, nor wait for them; the thread and sync do" {
+    var c = newCache(.{ .max_pages = 4, .background_pages = 1, .hard_pages = 2 });
+    var file: Fake = .{ .size = 4 * PAGE };
+    var dev: Fake = .{ .size = 8 * PAGE };
+    var vol: pc.Volume = .{};
+    var fo: pc.Object = .{ .backing = file.backing(), .volume = &vol, .by_writers = false, .is_file = true };
+    var o: pc.Object = .{ .backing = dev.backing(), .volume = &vol };
+    // Three of the file's pages written through mappings: over the hard
+    // threshold, and the cache nearly full.
+    var pages: [3]u64 = undefined;
+    for (&pages, 0..) |*p, i| {
+        try c.fill(&fo, i);
+        p.* = (try c.mapPage(&fo, i, true)).?;
+    }
+    try expectEqual(3, c.dirtyNow());
+    // A writer of the device: held at the threshold, it writes back the
+    // device's own pages only, and does not wait for the file's.
+    var page: [PAGE]u8 = undefined;
+    pattern(&page, 9);
+    _ = try c.write(&o, 0, &page);
+    try expectEqual(0, file.writes);
+    // A full cache: room is made by dropping the device's clean page, not by
+    // writing a file's back.
+    _ = try c.read(&o, 4 * PAGE, page[0..1]);
+    try expectEqual(3, c.counts.dirty);
+    try expectEqual(0, file.writes);
+    // The write-back thread does write them.
+    c.env.now_ticks = 1 << 20;
+    _ = c.writebackPass();
+    try expectEqual(3, file.writes);
+    for (pages) |p| c.env.unshare(p);
+    c.discard(&fo);
+    c.discard(&o);
+    try expectEqual(0, c.env.pages);
+}
+
+test "copyIn puts a write in the cache's pages as it is, pinned until let go" {
+    var c = newCache(.{ .max_pages = 8 });
+    var f: Fake = .{ .size = 4 * PAGE };
+    pattern(&f.medium, 3);
+    var vol: pc.Volume = .{};
+    var o: pc.Object = .{ .backing = f.backing(), .volume = &vol, .by_writers = false, .is_file = true };
+    // Page 0 cached and dirty (a mapping wrote it); 1 and 2 not cached.
+    try c.fill(&o, 0);
+    const p0 = (try c.mapPage(&o, 0, true)).?;
+    var data: [PAGE + 200]u8 = undefined;
+    pattern(&data, 77);
+    var pinned: Cache.Pinned = .{};
+    // From the end of page 0 over the whole of page 1 into page 2.
+    try c.copyIn(&o, PAGE - 100, data[0 .. PAGE + 200], &pinned);
+    try expectEqual(3, pinned.n);
+    try expectEqual(2, f.reads); // pages 0 and 2; page 1 is covered whole
+    try expectEqual(pc.State.dirty, c.stateOf(&o, 0).?); // as it was
+    try expectEqual(pc.State.clean, c.stateOf(&o, 1).?); // new, as the object will be
+    try expectEqual(pc.State.clean, c.stateOf(&o, 2).?);
+    // Pinned: not dropped.
+    try expectEqual(0, c.dropClean());
+    var got: [PAGE + 200]u8 = undefined;
+    _ = try c.read(&o, PAGE - 100, &got);
+    try expectEqualSlices(u8, &data, &got);
+    _ = try c.read(&o, 2 * PAGE + 100, got[0..50]);
+    try expectEqualSlices(u8, f.medium[2 * PAGE + 100 ..][0..50], got[0..50]); // the rest of page 2 read in
+    c.unpinAll(&pinned);
+    try expectEqual(2, c.dropClean());
+    // `zeroTail`: past a byte, zeroes, within its page.
+    c.zeroTail(&o, 50);
+    try expectEqual(@as(u8, 0), c.env.bytes(p0)[50]);
+    try expectEqual(@as(u8, 0), c.env.bytes(p0)[PAGE - 1]);
+    c.env.unshare(p0);
+    c.discard(&o);
+    try expect(c.consistent());
 }

@@ -3245,6 +3245,26 @@ fn myfsProgram() TestError!void {
     try expectFootprint(memory);
 }
 
+/// `/test/filemap`: mappings of files on the myfs volume, private ones
+/// filled as touched and shared ones through the page cache, from ring 3;
+/// the kernel's memory as it was after (the page cache dropped).
+fn filemapProgram() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    const warm = helpers.runProgram("/test/filemap") orelse return error.Failed; // warmed up
+    if (warm != 0) {
+        report("/test/filemap (the first run) failed check", warm);
+        _ = myfs_cases.onThread(myfs_cases.unmountMnt); // what it may have left
+    }
+    _ = helpers.page_cache.dropAll();
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/filemap") orelse return error.Failed;
+    if (code != 0) report("/test/filemap failed check", code);
+    try check(code == 0);
+    try check(helpers.page_cache.dropAll() == 0);
+    try expectFootprint(memory);
+}
+
 fn blockDeviceMemory() TestError!void {
     // The disk is made (and its table read) after the footprint is taken:
     // the registry's entries and the disk's bytes are static, so the
@@ -3782,6 +3802,7 @@ fn runCases() noreturn {
         .{ .name = "myfs: the test disk's volume through NVMe, written, unmounted, read again", .func = myfsNvme },
         .{ .name = "myfs: /test/tmp, the body every writable filesystem runs, on the volume at /mnt (ring 3)", .func = myfsTmpProgram },
         .{ .name = "myfs: mount(2), fsync, many files, deep paths, a sparse file, open files renamed over and removed, ENOSPC, read-only (ring 3)", .func = myfsProgram },
+        .{ .name = "file mappings on myfs: private ones filled as touched, shared ones through the page cache, msync, fsync, fork, SIGBUS past a cut, threads (ring 3)", .func = filemapProgram },
         .{ .name = "block device: a partitioned disk in memory", .func = blockDeviceMemory },
         .{ .name = "NVMe writes read back: sizes past the largest transfer, page offsets, PRP lists, the ends of the disk and partitions, flush, errors", .func = nvmeWrites },
         .{ .name = "NVMe from several threads at once: own blocks, own patterns, several commands in flight", .func = nvmeParallel },

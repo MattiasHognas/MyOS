@@ -33,9 +33,13 @@
 //!
 //! A process's regions, `brk` and page tables are protected by its
 //! address-space lock (`docs/locking.md`). The page-fault handler takes it
-//! too, once, after zeroing the page it will most likely need without it.
+//! too, once, after zeroing the page it will most likely need without it;
+//! a page of a file on a disk is read with it let go, and the lock taken
+//! again to map it ("A page of a file on a disk", at `handleFault`).
 //! Pages are allocated under it; the list of regions may allocate from
-//! the heap under it. Both rank after it.
+//! the heap under it. Both rank after it. The page cache's lock ranks
+//! after it too: a shared mapping of a file on a disk maps the cache's
+//! pages (`filemap.zig`).
 //!
 //! ## Unmapping after the lock
 //!
@@ -84,6 +88,7 @@ const vm_regions = @import("vm_regions.zig");
 const vfs = @import("vfs.zig");
 const vdso = @import("vdso.zig");
 const memfd = @import("memfd.zig");
+const filemap = @import("filemap.zig");
 const cpu = @import("../arch/x86_64/cpu.zig");
 const ipi = @import("../arch/x86_64/ipi.zig");
 const assert = @import("debug/assert.zig");
@@ -107,6 +112,9 @@ pub const UserMemory = struct {
     /// lock" above). A slot is taken under the lock and let go without
     /// it, once the flush is done; nothing is mapped where one is busy.
     retiring: [RETIRING_SLOTS]Retiring = @splat(.{}),
+    /// The files' objects this process has mapped shared, and is a mapper
+    /// of (`filemap.zig`: its lock, not this one's).
+    file_maps: std.ArrayListUnmanaged(*filemap.FileObject) = .empty,
 };
 
 /// Unmaps whose flush may wait until the lock is let go, at once; one
@@ -228,6 +236,8 @@ pub fn addInitialRegion(p: *Process, start: u64, len: u64, prot: Prot, kind: vm_
 /// Free what `p.mem` holds besides the address space itself. Called when
 /// the process exits.
 pub fn deinit(p: *Process) void {
+    // A mapper still listed would be visited after it is freed.
+    assert.check(.vm, p.mem.file_maps.items.len == 0, "process '{s}' freed while a mapper of {d} files' objects", .{ p.name, p.mem.file_maps.items.len });
     p.mem.regions.deinit(heap.allocator);
 }
 
@@ -237,6 +247,9 @@ pub const FaultError = error{
     BadAccess,
     /// It is a valid access to a page the process cannot be given.
     OutOfMemory,
+    /// A page of a file's mapping past the file's end, or one its file
+    /// could not be read for (Linux: `SIGBUS`).
+    PastEnd,
 };
 
 /// What the program was doing when it faulted.
@@ -245,13 +258,45 @@ pub const Access = struct {
     exec: bool,
     /// The page was mapped: the access broke its permissions.
     present: bool,
+    /// The code that faulted had interrupts on, so holds no spinlock: the
+    /// fault may sleep (a page of a file on a disk read meanwhile). Always
+    /// so from ring 3; inside a user copy, so where the copy is made
+    /// without a spinlock held.
+    may_sleep: bool = false,
 };
 
 /// Resolve a page fault at `addr` in the address space of `p`: if the
 /// address is in a region that allows the access and has no page there
-/// yet, give it a zeroed one. Returns normally if the faulting instruction
-/// can be run again. Interrupts are off. Called for faults from ring 3
-/// and for faults on user addresses inside a user copy.
+/// yet, give it a zeroed one, or the file's page for a mapping of a file.
+/// Returns normally if the faulting instruction can be run again.
+/// Interrupts are off. Called for faults from ring 3 and for faults on
+/// user addresses inside a user copy.
+///
+/// ## A page of a file on a disk
+///
+/// A private mapping of a file on a disk (`vfs.Ops.on_disk`: myfs, FAT32,
+/// EROFS) is filled page by page as it is touched, as Linux fills it:
+/// mapping a large file costs nothing, and only the pages touched take
+/// memory. Reading the page waits for the disk, and the address-space lock
+/// is a spinlock, so the read is made without it (`fillFromDisk`):
+///
+/// 1. Under the lock the region is found and checked as for any page; the
+///    file is held once more (`vfs.retain`: the region's own hold may go
+///    with an `munmap` meanwhile) and the lock is let go.
+/// 2. With interrupts on and no lock held, a zeroed page is filled from
+///    the file (its reads may sleep, and a block not cached is read by
+///    `blockfs`'s reader thread); past the file's end, or if the file
+///    cannot be read, the fault is `PastEnd` (`SIGBUS`).
+/// 3. Under the lock again everything is looked at anew: if the address
+///    is no longer in a region of that file at that offset, or allows
+///    the access no more, or has a page now (another thread's fault), the
+///    page read is given back and the instruction runs again, to fault as
+///    the address space now says. So the three rules of "Unmapping after
+///    the lock" hold as for any fault: a page is mapped only in a region,
+///    found under the lock it is mapped under.
+///
+/// A fault that may not sleep (a user copy made with a spinlock held) and
+/// would have to read is a bad access: the copy fails with `EFAULT`.
 pub fn handleFault(p: *Process, addr: u64, access: Access) FaultError!void {
     if (addr >= vmm.USER_END) return error.BadAccess;
     // A page that is not there yet is most likely wanted, zeroed: get it
@@ -261,13 +306,91 @@ pub fn handleFault(p: *Process, addr: u64, access: Access) FaultError!void {
     // instead, one fault in 512 there).
     var fresh: ?u64 = if (access.present) null else pmm.allocZeroed();
     defer if (fresh) |f| pmm.free(f);
+    const read = (try faultLocked(p, addr, access, &fresh)) orelse return;
+    return fillFromDisk(p, addr, access, read, &fresh);
+}
+
+/// A page of a file on a disk that a fault has to read (step 1 of "A page
+/// of a file on a disk"): the file, held once for the read, and where.
+const DiskRead = struct {
+    node: vfs.Node,
+    offset: u64,
+    /// The region's file, to know it again under the lock.
+    file: [3]u64,
+    /// A shared mapping's: the file's object, whose page is read into the
+    /// cache (held once for it, `filemap.get`); the instruction then runs
+    /// again and finds it there.
+    object: ?*filemap.FileObject = null,
+};
+
+/// Steps 2 and 3 of "A page of a file on a disk" (`handleFault`).
+fn fillFromDisk(p: *Process, addr: u64, access: Access, want: DiskRead, fresh: *?u64) FaultError!void {
+    const page = addr & ~@as(u64, PAGE - 1);
+    if (want.object) |fo| {
+        cpu.restoreInterrupts(1 << 9);
+        const got = filemap.fill(fo, want.offset);
+        filemap.put(fo);
+        _ = cpu.saveAndDisableInterrupts();
+        return got;
+    }
+    var node = want.node;
+    // The program's thread waits for the disk here as it would in a read:
+    // interrupts on, no lock held (the fault came with interrupts on).
+    cpu.restoreInterrupts(1 << 9);
+    const got: FaultError!u64 = blk: {
+        const phys = fresh.* orelse pmm.allocZeroed() orelse break :blk error.OutOfMemory;
+        fresh.* = null;
+        readFilePage(&node, want.offset, phys) catch |e| {
+            pmm.free(phys);
+            break :blk e;
+        };
+        break :blk phys;
+    };
+    vfs.release(&node);
+    _ = cpu.saveAndDisableInterrupts();
+    const phys = try got;
+    var mapped = false;
+    defer if (!mapped) pmm.free(phys);
+
+    const held = p.mem.lock.acquire();
+    defer p.mem.lock.release(held);
+    // Looked at anew: anything may have changed while the lock was let go.
+    const region = p.mem.regions.find(addr) orelse return; // gone: runs again, and faults as it should
+    assert.check(.vm, retiringIn(&p.mem, addr, addr + 1) == null, "a fault at 0x{x} in a region over a range being unmapped", .{addr});
+    if (region.kind != .file or !std.mem.eql(u64, &region.backing.file, &want.file) or region.fileOffset(page) != want.offset) return;
+    const allowed = if (access.exec) region.prot.exec else if (access.write) region.prot.write else region.prot.read;
+    if (!allowed) return;
+    if (vmm.leafEntry(p.root, page) != null) return; // given meanwhile
+    if (p.pages + 1 > p.limits.max_pages) return error.OutOfMemory;
+    var tables: usize = 0;
+    vmm.mapCounting(p.root, page, phys, pteFlags(region.prot), &tables) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.AlreadyMapped => {},
+    };
+    mapped = true;
+    p.pages += 1 + tables;
+}
+
+/// Fill the zeroed page `phys` with the 4 KiB of the file from `offset`
+/// (zeroes past its end). `PastEnd` if the page is wholly past the end or
+/// the file cannot be read. Sleeps: interrupts on, no lock held.
+fn readFilePage(node: *const vfs.Node, offset: u64, phys: u64) FaultError!void {
+    if (offset >= vfs.sizeOf(node)) return error.PastEnd;
+    _ = vfs.readChecked(node, offset, pmm.physToVirt(phys)[0..PAGE]) catch return error.PastEnd;
+}
+
+/// Everything a fault does under the address-space lock. Null when the
+/// fault is resolved (or the instruction is simply to run again); a
+/// `DiskRead` when a page of a file on a disk has to be read first, the
+/// file held once more for it (`handleFault`).
+fn faultLocked(p: *Process, addr: u64, access: Access, fresh: *?u64) FaultError!?DiskRead {
     var held = p.mem.lock.acquire();
     // Whether this is a fault for a 2 MiB page is looked at under the same
     // hold as the rest: one taking of the lock per small fault, not two
     // (measured 2026-11-30: a quarter of the waits for it at 8 CPUs).
     if (!access.present and huge_pages and hugeFits(p, addr, access) != null) {
         p.mem.lock.release(held);
-        if (tryHugePage(p, addr, access)) return;
+        if (tryHugePage(p, addr, access)) return null;
         held = p.mem.lock.acquire(); // changed meanwhile, or no 2 MiB to be had
     }
     defer p.mem.lock.release(held);
@@ -289,30 +412,43 @@ pub fn handleFault(p: *Process, addr: u64, access: Access) FaultError!void {
         // there, which it is then given. (Taken for a bad access, this
         // killed a program whose thread wrote to a page copied on write
         // while another gave the memory back.)
-        const entry = vmm.leafEntry(p.root, page) orelse return;
+        const entry = vmm.leafEntry(p.root, page) orelse return null;
         // A write to a page shared copy-on-write since a `fork`: a page of
         // its own now (or the same one, if the others let go of it).
         if (access.write and entry & vmm.COW != 0) {
             _ = vmm.breakCow(p.root, page) catch return error.OutOfMemory;
-            return;
+            return null;
+        }
+        // A write to a file's page mapped read-only (`vmm.FILE_MAP`): the
+        // cache's page is dirty from now on, then the entry writable (the
+        // rule of `filemap.zig`).
+        if (access.write and entry & vmm.FILE_MAP != 0 and entry & vmm.WRITABLE == 0) {
+            const fo = filemap.of(&nodeOf(region.backing)) orelse return error.BadAccess;
+            filemap.markWrite(fo, region.fileOffset(page), vmm.entryAddress(entry)) catch return error.PastEnd;
+            _ = vmm.allowFileWrite(p.root, page);
+            return null;
         }
         const want = pteFlags(region.prot);
-        if (entry & (vmm.USER | vmm.WRITABLE) == want & (vmm.USER | vmm.WRITABLE)) {
+        // (A file's page is writable only once written: for a read, the
+        // rest of the bits.)
+        const bits = if (entry & vmm.FILE_MAP != 0 and !access.write) vmm.USER else vmm.USER | vmm.WRITABLE;
+        if (entry & bits == want & bits) {
             vmm.flushLocal(page, 1);
-            return;
+            return null;
         }
         return error.BadAccess;
     }
-    if (vmm.leafEntry(p.root, page) != null) return; // given meanwhile
+    if (vmm.leafEntry(p.root, page) != null) return null; // given meanwhile
 
     // A shared mapping of a memory object: the object's own page, one
     // more owner of it; counted against the process like any it maps.
     if (region.kind == .shared) {
         if (p.pages + 1 > p.limits.max_pages) return error.OutOfMemory;
         const node = nodeOf(region.backing);
+        if (filemap.of(&node)) |fo| return fileSharedLocked(p, region, page, access, node, fo);
         const map_page = node.ops.map_page.?; // only such files are mapped shared
         const phys = map_page(&node, region.fileOffset(page)) catch |e| return switch (e) {
-            error.PastEnd => error.BadAccess,
+            error.PastEnd => error.PastEnd,
             error.OutOfMemory => error.OutOfMemory,
         };
         var tables: usize = 0;
@@ -320,11 +456,11 @@ pub fn handleFault(p: *Process, addr: u64, access: Access) FaultError!void {
             pmm.release(phys);
             return switch (e) {
                 error.OutOfMemory => error.OutOfMemory,
-                error.AlreadyMapped => {},
+                error.AlreadyMapped => null,
             };
         };
         p.pages += 1 + tables;
-        return;
+        return null;
     }
 
     // The vDSO's pages: the ones every process shares, not a page of its
@@ -334,10 +470,10 @@ pub fn handleFault(p: *Process, addr: u64, access: Access) FaultError!void {
         var tables: usize = 0;
         vmm.mapCounting(p.root, page, vdso.page(@intCast(index)), pteFlags(region.prot) | vmm.SHARED, &tables) catch |e| return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
-            error.AlreadyMapped => {},
+            error.AlreadyMapped => null,
         };
         p.pages += tables;
-        return;
+        return null;
     }
 
     if (p.pages + 1 > p.limits.max_pages) return error.OutOfMemory;
@@ -349,18 +485,23 @@ pub fn handleFault(p: *Process, addr: u64, access: Access) FaultError!void {
     if (region.kind == .file) {
         node = nodeOf(region.backing);
         file_offset = region.fileOffset(page);
-        if (file_offset >= vfs.sizeOf(&node)) return error.BadAccess;
+        if (node.ops.on_disk) {
+            // Read without the lock (`handleFault`), the file held for it.
+            if (!access.may_sleep) return error.BadAccess;
+            vfs.retain(&node);
+            return .{ .node = node, .offset = file_offset, .file = region.backing.file };
+        }
+        if (file_offset >= vfs.sizeOf(&node)) return error.PastEnd;
     }
     const phys = blk: {
-        if (fresh) |f| {
-            fresh = null; // used: not freed on the way out
+        if (fresh.*) |f| {
+            fresh.* = null; // used: not freed on the way out
             break :blk f;
         }
         break :blk pmm.allocZeroed() orelse return error.OutOfMemory;
     };
     if (region.kind == .file) {
-        // (The file is in memory, so reading it cannot wait; a file on a
-        // disk will have to be read before this lock is taken.)
+        // (A file in memory: reading it cannot wait.)
         _ = node.ops.read(&node, file_offset, pmm.physToVirt(phys)[0..PAGE]);
     }
     var tables: usize = 0;
@@ -368,10 +509,114 @@ pub fn handleFault(p: *Process, addr: u64, access: Access) FaultError!void {
         pmm.free(phys);
         return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
-            error.AlreadyMapped => {},
+            error.AlreadyMapped => null,
         };
     };
     p.pages += 1 + tables;
+    return null;
+}
+
+/// A fault in a shared mapping of a file's object (`filemap.zig`), under
+/// the lock: the cache's page, mapped read-only unless the program writes
+/// (then dirty first); or, if the cache does not have it, a `DiskRead` to
+/// have it read without the lock, after which the instruction runs again.
+fn fileSharedLocked(p: *Process, region: vm_regions.Region, page: u64, access: Access, node: vfs.Node, fo: *filemap.FileObject) FaultError!?DiskRead {
+    const offset = region.fileOffset(page);
+    const phys = (filemap.mapPage(fo, offset, access.write) catch |e| return switch (e) {
+        error.PastEnd => error.PastEnd,
+        error.OutOfMemory => error.OutOfMemory,
+    }) orelse {
+        if (!access.may_sleep) return error.BadAccess;
+        filemap.get(fo); // given up by `fillFromDisk`
+        return .{ .node = node, .offset = offset, .file = region.backing.file, .object = fo };
+    };
+    var flags = pteFlags(region.prot) | vmm.SHARED_MAP | vmm.FILE_MAP;
+    if (!access.write) flags &= ~vmm.WRITABLE;
+    var tables: usize = 0;
+    vmm.mapCounting(p.root, page, phys, flags, &tables) catch |e| {
+        pmm.release(phys);
+        return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.AlreadyMapped => null,
+        };
+    };
+    p.pages += 1 + tables;
+    return null;
+}
+
+/// For `filemap.zig`: no entry of `p` may write the page at `offset` of the
+/// object `ctx` once this returns. Unmaps of `p` still flushing are waited
+/// for first: one may have taken a writable entry of the page out and not
+/// yet flushed it everywhere ("Unmapping after the lock"). Then every
+/// entry of a region of the object that maps the page loses its write
+/// permission, flushed from every CPU. Without a lock held but `filemap`'s
+/// mutex.
+pub fn denyFileWrites(p: *Process, ctx: u64, offset: u64) void {
+    var held = p.mem.lock.acquire();
+    defer p.mem.lock.release(held);
+    waitRetired(p, 0, std.math.maxInt(u64), &held);
+    for (p.mem.regions.items()) |r| {
+        if (r.kind != .shared or r.backing.file[1] != ctx) continue;
+        if (offset < r.backing.offset or offset - r.backing.offset >= r.end - r.start) continue;
+        const va = r.start + (offset - r.backing.offset);
+        if (vmm.denyFileWrite(p.root, va) != null) vmm.flushUserRange(p.root, va, 1);
+    }
+}
+
+/// For `filemap.zig`: the entries of `p` that map pages of the object
+/// `ctx` at `from` (a page's start) and after it taken out, flushed and
+/// let go of (the file was cut short). The regions stay: a touch there
+/// now faults, past the file's end.
+pub fn zapFilePages(p: *Process, ctx: u64, from: u64) void {
+    const held = p.mem.lock.acquire();
+    defer p.mem.lock.release(held);
+    for (p.mem.regions.items()) |r| {
+        if (r.kind != .shared or r.backing.file[1] != ctx) continue;
+        const len = r.end - r.start;
+        if (r.backing.offset + len <= from) continue;
+        const skip = if (from > r.backing.offset) from - r.backing.offset else 0;
+        releasePages(p, r.start + skip, r.end);
+    }
+}
+
+/// `msync` with `MS_SYNC`: the shared mappings of files' objects in
+/// `[addr, addr + len)` written back to their files and put on the medium
+/// (`filemap.zig`). `EIO` if any could not be.
+pub fn syncFileMappings(p: *Process, addr: u64, len: u64) u64 {
+    const end = addr +| len;
+    var at = addr;
+    var failed = false;
+    while (at < end) {
+        // A few objects at a time, held, found under the lock; synced
+        // without it.
+        var found: [8]*filemap.FileObject = undefined;
+        var n: usize = 0;
+        {
+            const held = p.mem.lock.acquire();
+            defer p.mem.lock.release(held);
+            var next = end;
+            for (p.mem.regions.items()) |r| {
+                if (r.end <= at or r.start >= end) continue;
+                if (r.kind != .shared) continue;
+                const fo = filemap.of(&nodeOf(r.backing)) orelse continue;
+                if (n == found.len) {
+                    next = @max(at, r.start);
+                    break;
+                }
+                filemap.get(fo);
+                found[n] = fo;
+                n += 1;
+            }
+            at = next;
+        }
+        for (found[0..n]) |fo| {
+            filemap.syncObject(fo, false) catch {
+                failed = true;
+            };
+            filemap.put(fo);
+        }
+    }
+    return if (failed) abi.err(.IO) else 0;
 }
 
 /// Where a mapping of `len` bytes with no address asked for goes: the
@@ -492,11 +737,25 @@ pub fn mmap(p: *Process, hint: u64, length: u64, prot_bits: u64, flags: u64, fil
     // memory file, a file of `/tmp`), and whether it may write them.
     var share_node: ?vfs.Node = null;
     var may_write = false;
+    // A file's object a shared mapping maps (`filemap.zig`), held while
+    // the mapping is made (its region takes a hold of its own).
+    var object: ?*filemap.FileObject = null;
+    defer if (object) |fo| filemap.put(fo);
     if (!anonymous) {
         const f = file orelse return abi.err(.BADF);
         if (f.offset % PAGE != 0) return abi.err(.INVAL);
         if (f.offset > MAP_MAX or len > MAP_MAX - f.offset) return abi.err(.INVAL); // Linux: EOVERFLOW
-        if (shared and vfs.canMapShared(&f.node)) {
+        if (shared and f.node.ops.map_object != null) {
+            // A file on a disk: the cache's pages, through its object;
+            // this process one of its mappers before any of them is
+            // mapped here.
+            if (prot.write and !f.writable) return abi.err(.ACCES);
+            const n = f.node.ops.map_object.?(&f.node) catch |e| return abi.err(if (e == error.Io) .IO else .NOMEM);
+            object = filemap.of(&n).?;
+            filemap.addMapper(object.?, p) catch return abi.err(.NOMEM);
+            may_write = f.writable;
+            share_node = n;
+        } else if (shared and vfs.canMapShared(&f.node)) {
             // One that may write needs a descriptor open for writing, and
             // (a memory file) no seal against it.
             if (prot.write and !f.writable) return abi.err(.ACCES);
@@ -524,28 +783,6 @@ pub fn mmap(p: *Process, hint: u64, length: u64, prot_bits: u64, flags: u64, fil
         may_write = true;
     }
     const fixed = flags & (abi.MAP.FIXED | abi.MAP.FIXED_NOREPLACE) != 0;
-    // A private mapping of a file on a disk (`vfs.Ops.on_disk`): its
-    // pages are read now, before the lock, since a page fault cannot
-    // wait for a disk; the mapping is then anonymous memory holding them.
-    var copied: []u64 = &.{};
-    defer {
-        for (copied) |page| if (page != 0) pmm.free(page);
-        heap.allocator.free(copied);
-    }
-    if (!anonymous and share_node == null and file.?.node.ops.on_disk) {
-        // Not more than the process may have, looked at before anything
-        // is read: a mapping of a huge file must not take the machine's
-        // memory first and be refused after. (Looked at again under the
-        // lock below, where it counts.)
-        const size = vfs.sizeOf(&file.?.node);
-        const in_file = if (file.?.offset >= size) 0 else std.mem.alignForward(u64, size - file.?.offset, PAGE);
-        if (@atomicLoad(u64, &p.pages, .monotonic) +| @min(len, in_file) / PAGE > p.limits.max_pages) return abi.err(.NOMEM);
-        copied = copyIn(&file.?.node, file.?.offset, len) catch |e| return switch (e) {
-            error.OutOfMemory => abi.err(.NOMEM),
-            error.Io => abi.err(.IO),
-        };
-    }
-
     if (fixed and !mappable(hint, len)) return abi.err(if (hint % PAGE != 0) .INVAL else .NOMEM);
     var held = p.mem.lock.acquire();
     defer p.mem.lock.release(held);
@@ -575,24 +812,12 @@ pub fn mmap(p: *Process, hint: u64, length: u64, prot_bits: u64, flags: u64, fil
         p.mem.regions.addBacked(heap.allocator, addr, len, prot, .shared, backing) catch |e| return mapError(e);
     } else if (anonymous) {
         p.mem.regions.add(heap.allocator, addr, len, prot, .anon) catch |e| return mapError(e);
-    } else if (file.?.node.ops.on_disk) {
-        // The pages read before the lock, mapped now; what is past the
-        // file's end within the mapping is zeroes, given when touched.
-        if (p.pages + copied.len > p.limits.max_pages) return abi.err(.NOMEM);
-        p.mem.regions.add(heap.allocator, addr, len, prot, .anon) catch |e| return mapError(e);
-        for (copied, 0..) |*page, i| {
-            var tables: usize = 0;
-            vmm.mapCounting(p.root, addr + i * PAGE, page.*, pteFlags(prot), &tables) catch {
-                unmapLocked(p, addr, len) catch {};
-                return abi.err(.NOMEM);
-            };
-            page.* = 0; // the mapping's now
-            p.pages += 1 + tables;
-        }
     } else {
-        // A private mapping: its pages copied from the file when touched.
-        // A memory object's mapping holds it, so that it is there to be
-        // read from while the mapping is.
+        // A private mapping: its pages copied from the file when touched
+        // (from a file on a disk, read without the lock: `handleFault`).
+        // A counted file's mapping holds it (a memory object, a file of a
+        // volume), so that it is there to be read from while the mapping
+        // is.
         const f = file.?;
         const backing: vm_regions.Backing = .{ .file = .{ f.node.size, f.node.ctx, @intFromPtr(f.node.ops) }, .offset = f.offset, .counted = f.node.ops.hold_map != null };
         p.mem.regions.addBacked(heap.allocator, addr, len, prot, .file, backing) catch |e| return mapError(e);
@@ -628,26 +853,6 @@ pub fn init() void {
     vm_regions.hold = &holdBacking;
 }
 
-/// The pages of `node` from `offset` that a private mapping of `len`
-/// bytes covers (up to the file's end), read into new pages; the caller
-/// owns the array and the pages.
-fn copyIn(node: *const vfs.Node, offset: u64, len: u64) error{ OutOfMemory, Io }![]u64 {
-    const size = vfs.sizeOf(node);
-    const in_file = if (offset >= size) 0 else std.mem.alignForward(u64, size - offset, PAGE);
-    const count: usize = @intCast(@min(len, in_file) / PAGE);
-    const pages = try heap.allocator.alloc(u64, count);
-    @memset(pages, 0);
-    errdefer {
-        for (pages) |page| if (page != 0) pmm.free(page);
-        heap.allocator.free(pages);
-    }
-    for (pages, 0..) |*page, i| {
-        page.* = pmm.allocZeroed() orelse return error.OutOfMemory;
-        _ = vfs.readChecked(node, offset + i * PAGE, pmm.physToVirt(page.*)[0..PAGE]) catch return error.Io;
-    }
-    return pages;
-}
-
 /// The file behind a mapping and where in it the mapping starts.
 pub const FileMap = struct {
     node: vfs.Node,
@@ -661,6 +866,9 @@ pub const FileMap = struct {
 fn nodeOf(backing: vm_regions.Backing) vfs.Node {
     return .{ .size = backing.file[0], .ctx = backing.file[1], .ops = @ptrFromInt(backing.file[2]) };
 }
+
+/// `nodeOf`, for `filemap.zig`.
+pub const nodeOfBacking = nodeOf;
 
 /// `mremap`: change the size of the mapping at `addr` from `old_length`
 /// to `new_length` and return its address.

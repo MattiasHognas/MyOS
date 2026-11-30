@@ -3,7 +3,10 @@
 //! that stick to an object after a write-back failed.
 //!
 //! An object is anything with pages and a way to read and write them (a
-//! `Backing`): a block device now, a file of a filesystem on disk later.
+//! `Backing`): a block device, or a file on a disk mapped shared
+//! (`filemap.zig`), whose pages programs map: such a page is never dropped
+//! while a page table maps it (`Env.isMapped`), and is made dirty when a
+//! mapping is to write it (`mapPage`, `markMappedWrite`).
 //! The cache keeps a page of an object under (object, page number) and
 //! every `read` and `write` of the object goes through it, so there is one
 //! copy of each page in memory however many use it.
@@ -175,6 +178,15 @@ pub const Object = struct {
     backing: Backing,
     /// Where its errors are counted.
     volume: *Volume,
+    /// Whether a writer of another object held at the hard threshold, or a
+    /// page taken when the cache is full, may write its pages back. False
+    /// for a file's object (`filemap.zig`): writing one of its pages back
+    /// takes its filesystem's lock, which such a writer (the filesystem
+    /// itself, writing its volume's blocks) may hold. Its pages are written
+    /// back by the write-back thread and by `sync`.
+    by_writers: bool = true,
+    /// A file's object, not a block device's (`/proc/meminfo`'s `Cached`).
+    is_file: bool = false,
     /// Its pages, in no order.
     entries: List("in_object") = .{},
     /// Its dirty pages, the first dirtied first.
@@ -235,6 +247,11 @@ pub const Limits = struct {
 /// What the cache holds, by state.
 pub const Counts = struct {
     pages: usize = 0,
+    /// Of `pages`, files' (`Object.is_file`).
+    file_pages: usize = 0,
+    /// Pages a program's page tables map (a file's shared mapping): never
+    /// dropped while they are, counted when one is looked for.
+    mapped_skips: u64 = 0,
     filling: usize = 0,
     clean: usize = 0,
     dirty: usize = 0,
@@ -260,7 +277,13 @@ pub const Counts = struct {
 /// - `allocPage(*Env) ?u64`, `freePage(*Env, u64)`, `bytes(*Env, u64) *Page`;
 /// - `allocEntry(*Env) ?*Entry`, `freeEntry(*Env, *Entry)`;
 /// - `freeMemory(*Env) usize`: free pages in the machine;
-/// - `now(*Env) u64`: the clock `Limits` counts in.
+/// - `now(*Env) u64`: the clock `Limits` counts in;
+/// - `share(*Env, u64) bool`: one more owner of a page, for a page-table
+///   entry that maps it (false: as many as can be counted); the entry's
+///   owner gives it up without the cache (an unmapped page is released,
+///   so `freePage` lets go of the cache's own claim only);
+/// - `isMapped(*Env, u64) bool`: whether a page has owners besides the
+///   cache, that is, is mapped: such a page is never dropped.
 ///
 /// The functions that wait for something (`wait`) are only called by an
 /// operation that cannot go on without it; a single-threaded user never
@@ -277,6 +300,10 @@ pub fn Cache(comptime Env: type) type {
         dirty_list: List("in_dirty") = .{},
         /// Dirtyings so far: what `sync` tells older pages from newer by.
         seq: u64 = 0,
+        /// Pages filling or being written back of objects that writers do
+        /// not write back (`Object.by_writers`): what a writer making room
+        /// must not wait for, since finishing them may need a lock it holds.
+        not_by_writers_busy: usize = 0,
 
         const Self = @This();
         const Held = Env.Held;
@@ -312,6 +339,7 @@ pub fn Cache(comptime Env: type) type {
             b.* = e;
             e.object.entries.append(e);
             c.counts.pages += 1;
+            if (e.object.is_file) c.counts.file_pages += 1;
             c.enter(e, e.state);
         }
 
@@ -334,6 +362,7 @@ pub fn Cache(comptime Env: type) type {
             e.hash_next = null;
             e.object.entries.remove(e);
             c.counts.pages -= 1;
+            if (e.object.is_file) c.counts.file_pages -= 1;
         }
 
         fn free(c: *Self, e: *Entry) void {
@@ -344,6 +373,7 @@ pub fn Cache(comptime Env: type) type {
         // ---- States and what is counted for them ----
 
         fn enter(c: *Self, e: *Entry, s: State) void {
+            if ((s == .filling or s == .writeback) and !e.object.by_writers) c.not_by_writers_busy += 1;
             switch (s) {
                 .filling => c.counts.filling += 1,
                 .clean => {
@@ -367,6 +397,7 @@ pub fn Cache(comptime Env: type) type {
         }
 
         fn leave(c: *Self, e: *Entry, s: State) void {
+            if ((s == .filling or s == .writeback) and !e.object.by_writers) c.not_by_writers_busy -= 1;
             switch (s) {
                 .filling => c.counts.filling -= 1,
                 .clean => {
@@ -464,13 +495,37 @@ pub fn Cache(comptime Env: type) type {
         fn evictOne(c: *Self) bool {
             var it = c.lru.head;
             while (it) |e| : (it = List("in_lru").next(e)) {
-                if (e.pins != 0) continue;
+                if (!c.droppable(e)) continue;
                 c.unlink(e);
                 c.free(e);
                 c.counts.evictions += 1;
                 return true;
             }
             return false;
+        }
+
+        /// Whether the clean page `e` may be dropped: nobody copies from or
+        /// into it, and no page table maps it. A mapped page dropped would
+        /// leave the mapping with a copy the cache no longer knows: the
+        /// next fault would read the object into another, and `read`,
+        /// `write` and the mapping would part ways.
+        fn droppable(c: *Self, e: *const Entry) bool {
+            if (e.pins != 0) return false;
+            if (c.env.isMapped(e.page)) {
+                c.counts.mapped_skips += 1;
+                return false;
+            }
+            return true;
+        }
+
+        /// The oldest dirty page a writer that is not its object's may
+        /// write back (`Object.by_writers`), or null.
+        fn oldestByWriters(c: *Self) ?*Entry {
+            var it = c.dirty_list.head;
+            while (it) |e| : (it = List("in_dirty").next(e)) {
+                if (e.object.by_writers) return e;
+            }
+            return null;
         }
 
         fn short(c: *Self) bool {
@@ -489,21 +544,29 @@ pub fn Cache(comptime Env: type) type {
                 // Short of memory, and nothing to give: let the allocation try.
                 if (c.counts.pages < c.limits.max_pages) return;
                 if (tries > 4 * c.limits.max_pages + 64) return error.OutOfMemory;
-                if (c.dirty_list.head) |e| {
+                if (c.oldestByWriters()) |e| {
                     c.writeOne(held, e) catch {}; // failed: one page fewer to try
                     continue;
                 }
-                if (c.counts.filling + c.counts.writeback != 0 or c.anyPinned()) {
+                // Waited for only if what keeps it busy cannot need a
+                // lock this writer holds (`Object.by_writers`).
+                if (c.busyByWriters() or c.anyPinned()) {
                     c.env.wait();
                     continue;
                 }
-                return error.OutOfMemory; // all failed
+                return error.OutOfMemory; // all failed, or mapped, or files' own
             }
+        }
+
+        /// Whether a page of an object writers may write back is being
+        /// read or written back.
+        fn busyByWriters(c: *const Self) bool {
+            return c.counts.filling + c.counts.writeback > c.not_by_writers_busy;
         }
 
         fn anyPinned(c: *const Self) bool {
             var it = c.lru.head;
-            while (it) |e| : (it = List("in_lru").next(e)) if (e.pins != 0) return true;
+            while (it) |e| : (it = List("in_lru").next(e)) if (e.pins != 0 and e.object.by_writers) return true;
             return false;
         }
 
@@ -617,10 +680,12 @@ pub fn Cache(comptime Env: type) type {
         fn balance(c: *Self, held: Held) void {
             var tries: usize = 0;
             while (c.dirtyNow() > c.hardLimit() and tries < 4096) : (tries += 1) {
-                if (c.dirty_list.head) |e| {
+                // Not a file's page (`Object.by_writers`): those are the
+                // write-back thread's, and so is waiting for them.
+                if (c.oldestByWriters()) |e| {
                     c.writeOne(held, e) catch {};
                     c.counts.throttled += 1;
-                } else if (c.counts.writeback != 0) {
+                } else if (c.busyByWriters()) {
                     c.env.wait();
                 } else break;
             }
@@ -719,6 +784,124 @@ pub fn Cache(comptime Env: type) type {
                 done += len;
             }
             return data.len;
+        }
+
+        // ---- A file's pages mapped by programs (`filemap.zig`) ----
+
+        pub const MapError = error{ PastEnd, OutOfMemory };
+
+        /// The page `index` of `o` for a page-table entry to map, with one
+        /// more owner taken for the entry (`Env.share`); with `write` it is
+        /// dirty from now on (the entry will let the program write it).
+        /// Null if the page is not in the cache or is being read in: the
+        /// caller has it read (`fill`, which may sleep) and asks again.
+        /// `PastEnd` for a page wholly past the object's end. Never waits:
+        /// for a page fault, under its address-space lock.
+        pub fn mapPage(c: *Self, o: *Object, index: u64, writing: bool) MapError!?u64 {
+            const held = c.env.lock();
+            defer c.env.unlock(held);
+            if (index >= pagesIn(o.size())) return error.PastEnd;
+            const e = c.find(o, index) orelse return null;
+            if (e.state == .filling) return null;
+            if (!c.env.share(e.page)) return error.OutOfMemory;
+            c.touch(e);
+            if (writing) c.mappedWrite(e);
+            return e.page;
+        }
+
+        /// A page-table entry that maps page `index` of `o` as `page`, read
+        /// only until now, is to let the program write: the page is dirty
+        /// from now on. `PastEnd` if it is wholly past the object's end now
+        /// (cut short meanwhile), or not the cache's page there any more.
+        /// Never waits.
+        pub fn markMappedWrite(c: *Self, o: *Object, index: u64, page: u64) error{PastEnd}!void {
+            const held = c.env.lock();
+            defer c.env.unlock(held);
+            if (index >= pagesIn(o.size())) return error.PastEnd;
+            const e = c.find(o, index) orelse return error.PastEnd;
+            if (e.page != page or e.state == .filling) return error.PastEnd;
+            c.mappedWrite(e);
+        }
+
+        fn mappedWrite(c: *Self, e: *Entry) void {
+            c.written(e, false);
+            if (c.dirtyNow() > c.backgroundLimit()) c.env.kick();
+        }
+
+        /// Have page `index` of `o` in the cache: read from the object if it
+        /// is not there (the lock let go meanwhile). For a page fault that
+        /// found it missing (`mapPage`), without its address-space lock.
+        pub fn fill(c: *Self, o: *Object, index: u64) Error!void {
+            const held = c.env.lock();
+            defer c.env.unlock(held);
+            const got = try c.getPage(held, o, index, false);
+            c.unpin(got.e);
+        }
+
+        /// The most pages one `copyIn` pins.
+        pub const MAX_PINNED = 17;
+        pub const Pinned = struct { entries: [MAX_PINNED]*Entry = undefined, n: usize = 0 };
+
+        /// Copy `data` into the pages of `o` from `offset` (a page not in
+        /// the cache read first, unless `data` covers it whole), leaving
+        /// each in the state it was in (a new one clean): what a filesystem
+        /// does just before it writes the same bytes to the object itself
+        /// (`write` of a file that has mappings), so that the two agree
+        /// once it has. The pages stay pinned in `out`, so none is dropped
+        /// and read again from the object in between, until `unpinAll`,
+        /// which the caller calls after its write, also when this fails
+        /// part way. At most `MAX_PINNED - 1` pages' worth of `data`.
+        pub fn copyIn(c: *Self, o: *Object, offset: u64, data: []const u8, out: *Pinned) Error!void {
+            std.debug.assert(data.len <= (MAX_PINNED - 1) * PAGE_SIZE);
+            var done: usize = 0;
+            while (done < data.len) {
+                const pos = offset + done;
+                const at: usize = @intCast(pos % PAGE_SIZE);
+                const len = @min(PAGE_SIZE - at, data.len - done);
+                const held = c.env.lock();
+                const got = c.getPage(held, o, pos / PAGE_SIZE, at == 0 and len == PAGE_SIZE) catch |e| {
+                    c.env.unlock(held);
+                    return e;
+                };
+                c.env.unlock(held);
+                @memcpy(c.env.bytes(got.e.page)[at..][0..len], data[done..][0..len]);
+                if (got.fresh) {
+                    const again = c.env.lock();
+                    c.setState(got.e, .clean);
+                    c.env.wake();
+                    c.env.unlock(again);
+                }
+                out.entries[out.n] = got.e;
+                out.n += 1;
+                done += len;
+            }
+        }
+
+        /// Let go of the pages `copyIn` pinned.
+        pub fn unpinAll(c: *Self, p: *Pinned) void {
+            const held = c.env.lock();
+            defer c.env.unlock(held);
+            for (p.entries[0..p.n]) |e| c.unpin(e);
+            p.n = 0;
+        }
+
+        /// Zero the page of `o` that holds byte `from`, from there to its
+        /// end, if the cache has it: an object grown from `from` reads as
+        /// zeroes past its old end, whatever a mapping wrote there while it
+        /// was past the end (as Linux zeroes it). A page being read in
+        /// reads the zeroes from the object itself.
+        pub fn zeroTail(c: *Self, o: *Object, from: u64) void {
+            const at: usize = @intCast(from % PAGE_SIZE);
+            if (at == 0) return;
+            const held = c.env.lock();
+            defer c.env.unlock(held);
+            const e = c.find(o, from / PAGE_SIZE) orelse return;
+            if (e.state == .filling) return;
+            @memset(c.env.bytes(e.page)[at..], 0);
+        }
+
+        fn pagesIn(size: u64) u64 {
+            return std.math.divCeil(u64, size, PAGE_SIZE) catch unreachable;
         }
 
         /// What `fsync` is: write back every page of `o` dirtied before
@@ -824,7 +1007,7 @@ pub fn Cache(comptime Env: type) type {
             var it = c.lru.head;
             while (it) |e| {
                 it = List("in_lru").next(e);
-                if (e.pins != 0) continue;
+                if (!c.droppable(e)) continue;
                 c.unlink(e);
                 c.free(e);
                 n += 1;

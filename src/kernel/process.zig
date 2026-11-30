@@ -99,6 +99,7 @@ const netgrant = @import("netgrant.zig");
 const random = @import("random.zig");
 const startup_stack = @import("startup_stack.zig");
 const user_memory = @import("user_memory.zig");
+const filemap = @import("filemap.zig");
 const vm_regions = @import("vm_regions.zig");
 const timer = @import("timer.zig");
 const signal = @import("signal.zig");
@@ -839,6 +840,9 @@ pub fn exit(code: u64) noreturn {
     while (p.thread_count > 1) p.threads_gone.wait(&tree_lock);
     tree_lock.drop();
 
+    // No thread of it writes to memory any more: no longer a mapper of the
+    // files it mapped shared (`filemap.zig`), before its memory goes.
+    filemap.forgetProcess(p);
     closeFiles(p); // nothing else uses them now
     freeAddressSpace(p); // before anyone is told: the memory is back when they hear
     tree_lock.take();
@@ -1588,6 +1592,14 @@ pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signa
     if (args.flags & CLONE.PARENT_SETTID != 0) uaccess.copyToUser(args.parent_tid, std.mem.asBytes(&tid32)) catch {};
     if (args.flags & CLONE.CHILD_SETTID != 0) writeInto(root, args.child_tid, tid32);
 
+    // A mapper of the files' objects its regions map (`filemap.zig`)
+    // before it runs: its writes to them are then always found.
+    filemap.addChild(child) catch {
+        heap.allocator.destroy(start_frame);
+        thread.discard(t);
+        return error.OutOfMemory;
+    };
+
     const charged = blk: {
         const held = tree_lock.acquire();
         defer tree_lock.release(held);
@@ -1606,6 +1618,7 @@ pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signa
     };
     if (!charged) {
         // Freed outside the tree lock; the rest goes with the errdefers.
+        filemap.forgetProcess(child);
         heap.allocator.destroy(start_frame);
         thread.discard(t);
         return error.TooManyProcesses;

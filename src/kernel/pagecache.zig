@@ -29,7 +29,10 @@
 //! **Objects.** A block device's object is made on its first use
 //! (`openDevice`) in a table of their own and kept for as long as the
 //! device is (registered devices are never removed); a device that does
-//! go (a test's) is `closeDevice`d, which throws its pages away.
+//! go (a test's) is `closeDevice`d, which throws its pages away. A file
+//! mapped shared has an object of its own (`filemap.zig`), its owner's:
+//! its pages may be mapped by programs (never dropped while they are), and
+//! only the write-back thread and `sync` write them back.
 
 const std = @import("std");
 const core = @import("pagecache_core.zig");
@@ -86,8 +89,17 @@ const Env = struct {
     pub fn allocPage(_: *Env) ?u64 {
         return pmm.alloc();
     }
+    /// The cache's own claim on a page: a page a mapping still has (a
+    /// file's page whose entry an `munmap` is still flushing) goes with the
+    /// mapping's last owner.
     pub fn freePage(_: *Env, page: u64) void {
-        pmm.free(page);
+        pmm.release(page);
+    }
+    pub fn share(_: *Env, page: u64) bool {
+        return pmm.share(page);
+    }
+    pub fn isMapped(_: *Env, page: u64) bool {
+        return pmm.isShared(page);
     }
     pub fn bytes(_: *Env, page: u64) *core.Page {
         return @ptrCast(pmm.physToVirt(page));
@@ -232,6 +244,52 @@ pub fn truncate(o: *Object, size: u64) void {
     cache.truncate(o, size);
 }
 
+pub const MapError = Cache.MapError;
+pub const Pinned = Cache.Pinned;
+pub const MAX_PINNED = Cache.MAX_PINNED;
+
+/// `pagecache_core.Cache.mapPage`: a page of a file's object for a
+/// page-table entry, one more owner of it; null if it is to be read first.
+pub fn mapPage(o: *Object, index: u64, writing: bool) MapError!?u64 {
+    return cache.mapPage(o, index, writing);
+}
+
+/// `pagecache_core.Cache.markMappedWrite`.
+pub fn markMappedWrite(o: *Object, index: u64, page: u64) error{PastEnd}!void {
+    return cache.markMappedWrite(o, index, page);
+}
+
+/// `pagecache_core.Cache.fill`: sleeps.
+pub fn fill(o: *Object, index: u64) Error!void {
+    return cache.fill(o, index);
+}
+
+/// `pagecache_core.Cache.copyIn` and `unpinAll`.
+pub fn copyIn(o: *Object, offset: u64, data: []const u8, out: *Pinned) Error!void {
+    return cache.copyIn(o, offset, data, out);
+}
+
+pub fn unpinAll(p: *Pinned) void {
+    cache.unpinAll(p);
+}
+
+/// `pagecache_core.Cache.zeroTail`.
+pub fn zeroTail(o: *Object, from: u64) void {
+    cache.zeroTail(o, from);
+}
+
+/// Throw away every page of `o`, dirty ones too: an object going away.
+pub fn discard(o: *Object) void {
+    cache.discard(o);
+}
+
+/// Whether a `sync` of `o` would fail now (its sticky error).
+pub fn hasError(o: *const Object) bool {
+    const held = cache.env.lock();
+    defer cache.env.unlock(held);
+    return o.hasError();
+}
+
 /// `sync(2)`: every object written back and flushed. False if any of
 /// them has an error.
 pub fn syncAll() bool {
@@ -298,9 +356,9 @@ pub fn thresholds() struct { background: usize, hard: usize } {
     return .{ .background = cache.backgroundLimit(), .hard = cache.hardLimit() };
 }
 
-/// What `/proc/meminfo` says of the cache, in pages: all of it is block
-/// devices' for now (Linux's `Buffers`); files' pages will be `Cached`.
+/// What `/proc/meminfo` says of the cache, in pages: block devices'
+/// (Linux's `Buffers`) and files' own (`Cached`, `filemap.zig`).
 pub fn meminfo() struct { buffers: usize, cached: usize, dirty: usize, writeback: usize, reclaimable: usize } {
     const c = stats();
-    return .{ .buffers = c.pages, .cached = 0, .dirty = c.dirty + c.failed, .writeback = c.writeback, .reclaimable = c.clean };
+    return .{ .buffers = c.pages - c.file_pages, .cached = c.file_pages, .dirty = c.dirty + c.failed, .writeback = c.writeback, .reclaimable = c.clean };
 }
