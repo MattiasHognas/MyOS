@@ -85,11 +85,12 @@ jobs:
 
       # The packages are installed even when the caches are full: the cached
       # QEMU needs the shared libraries. binutils (objdump, for the stack
-      # frame check) is the distribution's.
+      # frame check) is the distribution's; so are dosfstools and mtools, with
+      # which the tests check the FAT32 volumes MyOS writes (fsck.fat, mdir).
       - name: Install QEMU, xorriso and binutils
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends binutils \
+          sudo apt-get install -y --no-install-recommends binutils dosfstools mtools \
             ninja-build pkg-config python3-venv libglib2.0-dev libpixman-1-dev libslirp-dev
           scripts/install-qemu.sh "$RUNNER_TEMP/qemu"
           scripts/install-xorriso.sh "$RUNNER_TEMP/xorriso"

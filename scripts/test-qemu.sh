@@ -79,11 +79,37 @@ myfs_length=$((65503 * 512))
 fsck_myfs() {
     zig-out/bin/fsck-myfs --offset "$myfs_offset" --length "$myfs_length" "$1" >"$2" 2>&1
 }
+
+# The FAT32 volume of the test disk's second partition (build.zig: blocks
+# 6144 to 112639 of 512 bytes), which the tests write and Linux's
+# `fsck.fat` checks on every disk a scenario leaves behind, where the host
+# has it (not a tool of this repository: skipped, saying so, without it).
+fat_first_block=6144
+fat_blocks=106496
+have_fsck_fat=false
+if command -v fsck.fat >/dev/null 2>&1; then
+    have_fsck_fat=true
+else
+    echo "note: fsck.fat is not installed: the FAT32 volume the tests write is not checked by Linux's tool"
+fi
+
+# Check the FAT32 volume on the disk image $1 with `fsck.fat -n` (nothing
+# changed), with its report in $2. True if it found nothing wrong.
+fsck_fat() {
+    local part="$2.img"
+    dd if="$1" of="$part" bs=512 skip="$fat_first_block" count="$fat_blocks" conv=sparse status=none &&
+        fsck.fat -n "$part" >"$2" 2>&1
+    local status=$?
+    rm -f "$part"
+    return "$status"
+}
 # Only there to end a boot that hangs (a test case that hangs is reported
-# by the kernel's own watchdog first): the test scenarios take 60 to 80 s
-# on a developer's machine and about twice that on a CI runner. Cases that
-# take more than 2 s say so in the log ("took N ms").
-timeout_s="${MYOS_QEMU_TIMEOUT:-300}"
+# by the kernel's own watchdog first): the test scenarios take 100 to
+# 140 s on a developer's machine, and the Debug build on a CI runner up to
+# 300 s (measured 2026-11-30, when two of its runs were ended at 300 s a
+# few cases from the end). Cases that take more than 2 s say so in the log
+# ("took N ms").
+timeout_s="${MYOS_QEMU_TIMEOUT:-600}"
 # More QEMU options, for debugging: MYOS_QEMU_EXTRA="-s" lets gdb attach
 # to a boot that hangs (`target remote :1234`).
 read -ra extra <<<"${MYOS_QEMU_EXTRA:-}"
@@ -748,6 +774,10 @@ run_scenario() {
     # (`fsck-myfs on every image the QEMU tests leave behind`).
     if [[ -f "$out/$scenario/disk.img" ]] && ! fsck_myfs "$out/$scenario/disk.img" "$out/$scenario/fsck-myfs.txt"; then
         fail "fsck-myfs finds the myfs volume on the disk damaged: $(tr '\n' ' ' <"$out/$scenario/fsck-myfs.txt")"
+    fi
+    # And its FAT32 volume, which the tests write, is whole to Linux's eyes.
+    if $have_fsck_fat && [[ -f "$out/$scenario/disk.img" ]] && ! fsck_fat "$out/$scenario/disk.img" "$out/$scenario/fsck-fat.txt"; then
+        fail "fsck.fat finds the FAT32 volume on the disk damaged: $(tr '\n' ' ' <"$out/$scenario/fsck-fat.txt")"
     fi
 
     if ((${#failures[@]} > before)); then

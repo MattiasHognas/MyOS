@@ -22,6 +22,7 @@ const qemu_exit = @import("qemu_exit");
 const fw_cfg = @import("fw_cfg.zig");
 const helpers = @import("helpers.zig");
 const myfs_cases = @import("myfs_cases.zig");
+const fat_cases = @import("fat_cases.zig");
 const crash_record = @import("crash_record.zig");
 
 const log = std.log.scoped(.tests);
@@ -597,6 +598,17 @@ fn readinessExclusive() TestError!void {
 /// One thread alone on a CPU: no tick there; two: slices again.
 fn tickWhenAlone() TestError!void {
     try expectChecks("tick when alone", helpers.tickWhenAlone());
+}
+
+fn wakesWhilePolling() TestError!void {
+    var interrupts: u64 = 0;
+    var halts: u64 = 0;
+    const failed = helpers.wakesWhilePolling(&interrupts, &halts);
+    if (failed != 0) {
+        report("wake interrupts to the polling CPUs", interrupts);
+        report("halts of the polling CPUs", halts);
+    }
+    try expectChecks("wakes while polling", failed);
 }
 
 fn timers() TestError!void {
@@ -2724,18 +2736,18 @@ fn fatVolume() TestError!void {
     const fatfs = helpers.fatfs;
     const vfs = helpers.Vfs;
     // Once first: the heap's caches grow to what a mount takes.
-    fatfs.mount("nvme0n1p2", "/mnt") catch return error.Failed;
+    fatfs.mount("nvme0n1p2", "/mnt", true) catch return error.Failed;
     fatfs.unmount("/mnt") catch return error.Failed;
     const memory = helpers.footprint();
 
-    fatfs.mount("nvme0n1p2", "/mnt") catch return error.Failed;
+    fatfs.mount("nvme0n1p2", "/mnt", true) catch return error.Failed;
     try check(fatfs.mountedCount() == 1);
     // Refused: the device again, the directory again, no FAT32, no device.
-    try check(fatfs.mount("nvme0n1p2", "/media") == error.Busy);
-    try check(fatfs.mount("nvme0n1p1", "/mnt") == error.Busy);
-    try check(fatfs.mount("nvme0n1p1", "/media") == error.Unrecognized);
-    try check(fatfs.mount("nvme0n1p3", "/media") == error.Unrecognized); // EROFS
-    try check(fatfs.mount("nvme9n9", "/media") == error.NoDevice);
+    try check(fatfs.mount("nvme0n1p2", "/media", true) == error.Busy);
+    try check(fatfs.mount("nvme0n1p1", "/mnt", true) == error.Busy);
+    try check(fatfs.mount("nvme0n1p1", "/media", true) == error.Unrecognized);
+    try check(fatfs.mount("nvme0n1p3", "/media", true) == error.Unrecognized); // EROFS
+    try check(fatfs.mount("nvme9n9", "/media", true) == error.NoDevice);
     try check(fatfs.unmount("/media") == error.NotMounted);
 
     const small = page_buf[0..512];
@@ -2786,6 +2798,60 @@ fn fatProgram() TestError!void {
     try expectFootprint(memory);
 }
 
+/// FAT32 written on a disk in memory through the VFS (`fat_cases.memory`).
+/// Run twice: the first mount starts the committer thread and grows the
+/// heap's caches, which stay.
+fn fatWriteMemory() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    _ = myfs_cases.onThread(fat_cases.memory);
+    try expectChecks("FAT32 written in memory", myfs_cases.onThread(fat_cases.memory));
+}
+
+/// The committer writes entries and syncs by itself, after its time.
+fn fatWriteCommitter() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("FAT32 committer", myfs_cases.onThread(fat_cases.committer));
+}
+
+/// A disk that fails: the volume refuses every change and sync after it.
+fn fatWriteFailing() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("FAT32 on a failing disk", myfs_cases.onThread(fat_cases.failing));
+}
+
+/// The test disk's FAT32 partition through NVMe, written and read again.
+fn fatWriteNvme() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("FAT32 written on NVMe", myfs_cases.onThread(fat_cases.nvme));
+    try marksIntact();
+}
+
+/// `/test/fatwrite`: the test disk's FAT32 volume written with the
+/// ordinary calls (ring 3); the kernel's memory as it was after.
+fn fatWriteProgram() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    const warm = helpers.runProgram("/test/fatwrite") orelse return error.Failed; // warmed up
+    if (warm != 0) {
+        report("/test/fatwrite (the first run) failed check", warm);
+        _ = myfs_cases.onThread(myfs_cases.unmountMnt); // what it may have left
+    }
+    _ = helpers.page_cache.dropAll();
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/fatwrite") orelse return error.Failed;
+    if (code != 0) {
+        report("/test/fatwrite failed check", code);
+        _ = myfs_cases.onThread(myfs_cases.unmountMnt); // for the cases after it
+    }
+    try check(code == 0);
+    try check(helpers.page_cache.dropAll() == 0);
+    try expectFootprint(memory);
+}
+
 /// 2026-01-01 00:00 UTC, in nanoseconds: the time `tools/mkerofs` gives
 /// everything on the test disk's EROFS volume.
 const MKEROFS_TIME_NS: i64 = 1_767_225_600 * std.time.ns_per_s;
@@ -2813,7 +2879,7 @@ fn erofsVolume() TestError!void {
     // Refused: the device again (as either format), the directory again,
     // no EROFS there, no device.
     try checkAt(@src(), erofsfs.mount("nvme0n1p3", "/media") == error.Busy);
-    try checkAt(@src(), fatfs.mount("nvme0n1p3", "/media") == error.Busy);
+    try checkAt(@src(), fatfs.mount("nvme0n1p3", "/media", true) == error.Busy);
     try checkAt(@src(), erofsfs.mount("nvme0n1p2", "/mnt") == error.Busy);
     try checkAt(@src(), erofsfs.mount("nvme0n1p2", "/media") == error.Unrecognized); // FAT32
     try checkAt(@src(), erofsfs.mount("nvme0n1p1", "/media") == error.Unrecognized);
@@ -3503,6 +3569,11 @@ fn runCases() noreturn {
         .{ .name = "block device: GPT partitions of the NVMe disk", .func = blockDeviceGpt },
         .{ .name = "FAT32: the test disk's volume mounted at /mnt and read through the VFS", .func = fatVolume },
         .{ .name = "FAT32: mount(2), the ordinary calls on the volume, EROFS, umount2 (ring 3)", .func = fatProgram },
+        .{ .name = "FAT32 written: a volume on a disk in memory through the VFS, held files removed and replaced, EPERM for what FAT cannot hold, mounted read-only again", .func = fatWriteMemory },
+        .{ .name = "FAT32 written: the committer writes entries and syncs after its time", .func = fatWriteCommitter },
+        .{ .name = "FAT32 written: a failing disk: every change and sync after it fails", .func = fatWriteFailing },
+        .{ .name = "FAT32 written: the test disk's volume through NVMe, written, unmounted, read again, removed", .func = fatWriteNvme },
+        .{ .name = "FAT32 written: mount(2) read-write, files and directories made, written, truncated, renamed, removed, fsync, statfs (ring 3)", .func = fatWriteProgram },
         .{ .name = "EROFS: the test disk's volume mounted at /mnt and read through the VFS", .func = erofsVolume },
         .{ .name = "EROFS: mount(2), the ordinary calls on the volume, a program run from it, umount2 (ring 3)", .func = erofsProgram },
         .{ .name = "myfs: a volume on a disk in memory mounted at /mnt, used through the VFS, an orphan, unmounted and mounted read-only", .func = myfsMemory },
@@ -3637,6 +3708,7 @@ fn runCases() noreturn {
         .{ .name = "kernel timers (order, expiry, cancel, sleep)", .func = timers },
         .{ .name = "an idle CPU takes interrupts with a request to switch threads left standing", .func = idleWithPreemptRequest },
         .{ .name = "a thread alone on a CPU takes no ticks; a second one brings them back", .func = tickWhenAlone },
+        .{ .name = "a CPU that polls and finds work is sent no interrupt for it", .func = wakesWhilePolling },
         .{ .name = "poll waiters are woken only by the objects they watch; retired objects outlive their waiters", .func = readinessPerObject },
         .{ .name = "exclusive hooks: one told in turn, each told if none wakes a thread, a wake passed on as one goes", .func = readinessExclusive },
         .{ .name = "the network stack starts with no address: loopback only; one set by hand and cleared", .func = networkNoAddress },

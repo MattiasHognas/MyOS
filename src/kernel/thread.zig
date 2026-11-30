@@ -546,6 +546,9 @@ fn idleOnce() void {
     assert.check(.thread, queues[c.id].head == null or !c.runs_threads, "halting while thread {d} is ready", .{if (queues[c.id].head) |t| t.id else 0});
     c.idle = true;
     c.preempt_requested = false; // under the scheduler lock, as it is set
+    // Polling from here on, said under the lock: a waker never finds this
+    // CPU idle and not polling while it is about to poll.
+    if (clock.tscHz() != 0) @atomicStore(bool, &c.polling, true, .seq_cst);
     vmm.enterLazy(); // not to be woken for flushes of the address space it has loaded
     lock.drop();
     if (!pollForWork(c)) {
@@ -562,6 +565,8 @@ fn idleOnce() void {
     }
     vmm.leaveLazy();
     lock.take();
+    // Still polling if `pollForWork` found work (see there), until now.
+    @atomicStore(bool, &c.polling, false, .seq_cst);
     c.idle = false;
 }
 
@@ -575,18 +580,26 @@ const POLL_NS: u64 = 50_000;
 /// may be work for this CPU (another CPU took it off the idle list to give
 /// it a thread, woke the thread it idles in, or a thread is ready) or
 /// `POLL_NS` have passed. True if there may be work: the caller does not
-/// halt. While spinning the CPU says so (`PerCpu.polling`), and wakers
-/// skip the interrupt; it stops saying so before it looks one last time,
-/// and a waker makes the work visible before it looks whether the CPU
-/// polls, so one of them sees the other and no wake-up is lost.
+/// halt. While spinning the CPU says so (`PerCpu.polling`, set by
+/// `idleOnce`), and wakers skip the interrupt. If it gives up, it stops
+/// saying so before it looks one last time, and a waker makes the work
+/// visible before it looks whether the CPU polls, so one of them sees the
+/// other and no wake-up is lost. If it finds work, it goes on saying so
+/// until it holds the scheduler lock again (`idleOnce`), from where it
+/// looks at everything anyway: a waker, which holds that lock, need not
+/// interrupt it. (It used to stop saying so the moment it saw the work,
+/// usually before the waker that made it visible looked: that waker then
+/// sent an interrupt for nothing, a guest exit of a microsecond or two
+/// with the scheduler lock held, which the polling CPU was waiting for,
+/// and the interrupt itself after. ASP.NET Core with one connection lost
+/// some 7 us a request to it.)
 fn pollForWork(c: *percpu.PerCpu) bool {
     const me = current();
     const hz = clock.tscHz();
-    if (hz == 0) return false; // no clock to poll by
+    if (hz == 0) return false; // no clock to poll by (and not said to poll)
     const until = stats.rdtsc() + POLL_NS * hz / std.time.ns_per_s;
-    @atomicStore(bool, &c.polling, true, .seq_cst);
     while (stats.rdtsc() < until) {
-        if (workMayBeThere(c, me)) break;
+        if (workMayBeThere(c, me)) return true;
         ipi.poll(); // a request for this CPU is not to wait either
         std.atomic.spinLoopHint();
     }
@@ -612,6 +625,7 @@ fn workMayBeThere(c: *percpu.PerCpu, me: *Thread) bool {
 /// is to be visible already. Scheduler lock held.
 fn wakeCpu(c: *percpu.PerCpu) void {
     if (@atomicLoad(bool, &c.polling, .seq_cst)) return;
+    @atomicStore(u64, &c.wake_interrupts, c.wake_interrupts + 1, .monotonic);
     ipi.wake(c);
 }
 

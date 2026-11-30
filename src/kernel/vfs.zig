@@ -812,25 +812,33 @@ pub fn followLinksChecked(out: []u8, scratch: []u8, path: []const u8, follow_las
             };
             hops += 1;
             if (hops > MAX_LINKS) return error.Loop;
-            // What it comes to: the target in place of the link, the rest
-            // of the path after it, made plain again.
-            const dir_end = std.mem.lastIndexOfScalar(u8, out[0..end], '/').?;
-            const base = if (dir_end == 0) "/" else out[0..dir_end];
-            const rest = out[end..len];
-            if (target_len + rest.len > scratch.len) return error.NameTooLong;
-            const target = scratch[0..target_len];
-            @memcpy(scratch[target.len..][0..rest.len], rest);
-            const joined = scratch[0 .. target.len + rest.len];
-            // `normalize` writes `out` while reading `base` from it: the
-            // base is copied first, behind the joined path.
-            if (joined.len + base.len > scratch.len) return error.NameTooLong;
-            @memcpy(scratch[joined.len..][0..base.len], base);
-            const plain = try normalize(out, scratch[joined.len..][0..base.len], if (joined.len == 0) "." else joined);
-            len = plain.len;
+            len = try spliceTarget(out, scratch, end, len, target_len);
             continue :outer;
         }
         return out[0..len];
     }
+}
+
+/// For `followLinksChecked`: the link that is `out[0..end]` of the path
+/// `out[0..len]` replaced by its target (the first `target_len` bytes of
+/// `scratch`), the rest of the path after it, made plain again in `out`;
+/// the new length. Its own function, not inlined: its temporaries stay
+/// out of the frame that is on the stack while a link is read, which for
+/// a filesystem on a disk is the deepest the kernel's stack goes.
+noinline fn spliceTarget(out: []u8, scratch: []u8, end: usize, len: usize, target_len: usize) Error!usize {
+    const dir_end = std.mem.lastIndexOfScalar(u8, out[0..end], '/').?;
+    const base = if (dir_end == 0) "/" else out[0..dir_end];
+    const rest = out[end..len];
+    if (target_len + rest.len > scratch.len) return error.NameTooLong;
+    const target = scratch[0..target_len];
+    @memcpy(scratch[target.len..][0..rest.len], rest);
+    const joined = scratch[0 .. target.len + rest.len];
+    // `normalize` writes `out` while reading `base` from it: the base is
+    // copied first, behind the joined path.
+    if (joined.len + base.len > scratch.len) return error.NameTooLong;
+    @memcpy(scratch[joined.len..][0..base.len], base);
+    const plain = try normalize(out, scratch[joined.len..][0..base.len], if (joined.len == 0) "." else joined);
+    return plain.len;
 }
 
 /// Make an absolute, normalized path of `path` in `out`: relative to the

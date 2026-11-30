@@ -119,6 +119,51 @@ const Path = struct {
         return fromFollowing(dirfd, ptr, false);
     }
 
+    const Plain = union(enum) {
+        plain: struct { text: []const u8, directory_wanted: bool, relative_to_dir: bool },
+        fail: u64,
+    };
+
+    /// The first half of `fromFollowing`: the path at the user address
+    /// `ptr` copied into `raw_buf` and made absolute and plain in `out`,
+    /// against the working directory or the directory `dirfd`. Its own
+    /// function, not inlined: its temporaries stay out of the frame that
+    /// is on the stack while links are followed (through a filesystem on
+    /// a disk, the deepest the kernel's stack goes).
+    noinline fn plainFromUser(p: *proc.Process, dirfd: u64, ptr: u64, raw_buf: []u8, out: []u8) Plain {
+        const len = uaccess.copyStringFromUser(raw_buf, ptr) catch |e| return .{ .fail = switch (e) {
+            error.Fault => err(.FAULT),
+            error.TooLong => err(.NAMETOOLONG),
+        } };
+        const raw = raw_buf[0..len];
+        if (len == 0) return .{ .fail = err(.NOENT) };
+        // The base is looked at only while it cannot change: the working
+        // directory under its lock, a directory's path while this call
+        // holds the open file.
+        const result = if (raw[0] == '/')
+            vfs.normalize(out, "/", raw)
+        else if (dirfd == CWD) with_cwd: {
+            const held = p.files_lock.acquire();
+            defer p.files_lock.release(held);
+            break :with_cwd vfs.normalize(out, p.cwd, raw);
+        } else with_dir: {
+            const of = getFile(dirfd) orelse return .{ .fail = err(.BADF) };
+            if (lacks(dirfd, "lookup")) {
+                putFile(of);
+                return .{ .fail = err(.PERM) };
+            }
+            defer putFile(of);
+            if (of.kind != .directory) return .{ .fail = err(.NOTDIR) };
+            break :with_dir vfs.normalize(out, of.path, raw);
+        };
+        const plain = result catch |e| return .{ .fail = vfsError(e) };
+        return .{ .plain = .{
+            .text = plain,
+            .directory_wanted = raw[len - 1] == '/',
+            .relative_to_dir = raw[0] != '/' and dirfd != CWD,
+        } };
+    }
+
     fn fromFollowing(dirfd: u64, ptr: u64, follow_last: bool) Result {
         const p = thread.current().process orelse return .{ .fail = err(.NOSYS) };
         const storage = heap.allocator.alloc(u8, 3 * abi.PATH_MAX) catch return .{ .fail = err(.NOMEM) };
@@ -127,38 +172,18 @@ const Path = struct {
         // bytes, so that it fits a buffer of `PATH_MAX` with its NUL.
         const out = storage[abi.PATH_MAX..][0 .. abi.PATH_MAX - 1];
         const fail: u64 = blk: {
-            const len = uaccess.copyStringFromUser(raw_buf, ptr) catch |e| break :blk switch (e) {
-                error.Fault => err(.FAULT),
-                error.TooLong => err(.NAMETOOLONG),
+            const given = switch (plainFromUser(p, dirfd, ptr, raw_buf, out)) {
+                .plain => |g| g,
+                .fail => |e| break :blk e,
             };
-            const raw = raw_buf[0..len];
-            if (len == 0) break :blk err(.NOENT);
-            const directory_wanted = raw[len - 1] == '/';
-            // The base is looked at only while it cannot change: the
-            // working directory under its lock, a directory's path while
-            // this call holds the open file.
-            const result = if (raw[0] == '/')
-                vfs.normalize(out, "/", raw)
-            else if (dirfd == CWD) with_cwd: {
-                const held = p.files_lock.acquire();
-                defer p.files_lock.release(held);
-                break :with_cwd vfs.normalize(out, p.cwd, raw);
-            } else with_dir: {
-                const of = getFile(dirfd) orelse break :blk err(.BADF);
-                if (lacks(dirfd, "lookup")) {
-                    putFile(of);
-                    break :blk err(.PERM);
-                }
-                defer putFile(of);
-                if (of.kind != .directory) break :blk err(.NOTDIR);
-                break :with_dir vfs.normalize(out, of.path, raw);
-            };
-            const plain = result catch |e| break :blk vfsError(e);
+            const plain = given.text;
+            const directory_wanted = given.directory_wanted;
+            const relative_to_dir = given.relative_to_dir;
             // Within the process's view, everywhere on the way (`view.zig`);
             // relative to an open directory, anywhere beneath it as well.
             var reach: Reach = .{
                 .view = @atomicLoad(?*kview.View, &p.view, .acquire),
-                .beneath = if (raw[0] != '/' and dirfd != CWD) dirPathOf(dirfd) else null,
+                .beneath = if (relative_to_dir) dirPathOf(dirfd) else null,
             };
             defer reach.deinit();
             if (!reach.allows(plain)) break :blk err(.NOENT);
@@ -2002,62 +2027,78 @@ fn statPath(dirfd: u64, path_ptr: u64, flags: u64) StatResult {
     return statNamed(&given, flags);
 }
 
-/// The rest of `statPath` once the path is resolved. Not inlined: its
-/// temporaries (a `Stat` for each kind of thing) stay out of the frame
-/// that is on the stack while the path is looked up and links followed.
+/// The rest of `statPath` once the path is resolved. What kind of thing
+/// the path names is found first, in a frame of its own with nothing else
+/// in it (following a link on a disk goes deep from there); then each
+/// kind is filled in by a function of its own, straight into the result,
+/// so that no frame here holds a `Stat` for every kind at once (measured
+/// 2026-11-30: 2160 bytes in a Debug build, under the deepest path the
+/// kernel has, a `stat` through a filesystem on a disk).
 noinline fn statNamed(given: *const Path, flags: u64) StatResult {
     const path = given.text;
     const what = named(path);
     if (given.directory_wanted and what != .directory and what != .none) return .{ .fail = err(.NOTDIR) };
-    const st = switch (what) {
-        .none => return .{ .fail = missing(path) },
-        .directory => directoryStat(path),
-        .file => blk: {
-            const node = fileAt(path) orelse return .{ .fail = err(.NOENT) };
-            defer vfs.release(&node);
-            break :blk fileStat(node);
-        },
-        .generated => generatedStat(),
-        .device => deviceStat(),
-        .fifo, .socket => |id| blk: {
-            var fifo_st: abi.Stat = .{};
-            const kind: u32 = if (id & SOCKET_ENTRY != 0) abi.S.IFSOCK else abi.S.IFIFO;
-            fifo_st.mode = kind | @as(u32, vfs.modeOf(path) orelse 0o644);
-            if (vfs.ownerOf(path)) |o| {
-                fifo_st.uid = o[0];
-                fifo_st.gid = o[1];
-            }
-            fifo_st.dev = 3;
-            fifo_st.ino = id;
-            fifo_st.blksize = 4096;
-            break :blk fifo_st;
-        },
+    var result: StatResult = .{ .stat = undefined };
+    if (statInto(what, path, flags, &result.stat)) |e| return .{ .fail = e };
+    return result;
+}
+
+/// `out` filled in for the thing `what` at `path`; an error number, or
+/// null.
+noinline fn statInto(what: Named, path: []const u8, flags: u64, out: *abi.Stat) ?u64 {
+    switch (what) {
+        .none => return missing(path),
+        .directory => statDirectoryInto(path, out),
+        .file => return statFileInto(path, out),
+        .generated => out.* = generatedStat(),
+        .device => out.* = deviceStat(),
+        .fifo, .socket => |id| statFifoInto(path, id, out),
         // Only seen with AT_SYMLINK_NOFOLLOW: the link itself.
-        .symlink => blk: {
-            var link: abi.Stat = .{};
-            link.mode = abi.S.IFLNK | 0o777;
-            link.size = @intCast(vfs.readLink(path, &.{}) orelse 0);
-            link.dev = 1;
-            link.ino = std.hash.Wyhash.hash(0, path) | 1; // the same link, the same number
-            // Its owner and time where they are kept (an image on a disk).
-            var m: vfs.Meta = undefined;
-            if (vfs.metaAt(path, &m)) metaStat(&link, &m);
-            break :blk link;
+        .symlink => statLinkInto(path, out),
+        .exe_link => {
+            if (flags & abi.AT_SYMLINK_NOFOLLOW == 0) return statFileInto(path, out);
+            out.* = .{};
+            out.mode = abi.S.IFLNK | 0o777;
+            out.dev = 1;
+            out.ino = 3;
         },
-        .exe_link => blk: {
-            if (flags & abi.AT_SYMLINK_NOFOLLOW != 0) {
-                var link: abi.Stat = .{};
-                link.mode = abi.S.IFLNK | 0o777;
-                link.dev = 1;
-                link.ino = 3;
-                break :blk link;
-            }
-            const node = fileAt(path) orelse return .{ .fail = err(.NOENT) };
-            defer vfs.release(&node);
-            break :blk fileStat(node);
-        },
-    };
-    return .{ .stat = st };
+    }
+    return null;
+}
+
+noinline fn statDirectoryInto(path: []const u8, out: *abi.Stat) void {
+    out.* = directoryStat(path);
+}
+
+noinline fn statFileInto(path: []const u8, out: *abi.Stat) ?u64 {
+    const node = fileAt(path) orelse return err(.NOENT);
+    defer vfs.release(&node);
+    out.* = fileStat(node);
+    return null;
+}
+
+noinline fn statFifoInto(path: []const u8, id: u64, out: *abi.Stat) void {
+    out.* = .{};
+    const kind: u32 = if (id & SOCKET_ENTRY != 0) abi.S.IFSOCK else abi.S.IFIFO;
+    out.mode = kind | @as(u32, vfs.modeOf(path) orelse 0o644);
+    if (vfs.ownerOf(path)) |o| {
+        out.uid = o[0];
+        out.gid = o[1];
+    }
+    out.dev = 3;
+    out.ino = id;
+    out.blksize = 4096;
+}
+
+noinline fn statLinkInto(path: []const u8, out: *abi.Stat) void {
+    out.* = .{};
+    out.mode = abi.S.IFLNK | 0o777;
+    out.size = @intCast(vfs.readLink(path, &.{}) orelse 0);
+    out.dev = 1;
+    out.ino = std.hash.Wyhash.hash(0, path) | 1; // the same link, the same number
+    // Its owner and time where they are kept (an image on a disk).
+    var m: vfs.Meta = undefined;
+    if (vfs.metaAt(path, &m)) metaStat(out, &m);
 }
 
 /// `mknodat`: devices and FIFOs cannot be made anywhere: `EROFS` where
@@ -5528,17 +5569,16 @@ fn sysSetgroups(size: u64, list: u64) u64 {
     return 0;
 }
 
-/// `mount(source, target, type, flags, data)`: mount the FAT32 ("vfat",
-/// `fs/fatfs.zig`) or EROFS ("erofs", `fs/erofsfs.zig`) volume on the
-/// block device `source` at the directory `target`, read-only, or the
-/// myfs one ("myfs", `fs/myfsfs.zig`), read-write unless `MS_RDONLY`
-/// asks for read-only (`EROFS` for read-write on a device that cannot be
-/// written). The source
-/// is "/dev/" and the name the block layer gave the device
+/// `mount(source, target, type, flags, data)`: mount the EROFS ("erofs",
+/// `fs/erofsfs.zig`) volume on the block device `source` at the directory
+/// `target`, read-only, or the myfs ("myfs", `fs/myfsfs.zig`) or FAT32
+/// ("vfat", `fs/fatfs.zig`) one, read-write unless `MS_RDONLY` asks for
+/// read-only (`EROFS` for read-write on a device that cannot be written).
+/// The source is "/dev/" and the name the block layer gave the device
 /// (`/dev/nvme0n1p2`), as `mount(8)` passes it; there are no device files
 /// yet, so the name is not looked up as a path. Another type is `ENODEV`;
-/// `MS_RDONLY` is needed for the first two (`EROFS` without
-/// it: they cannot be written), and a flag beyond those that ask for no more than that is
+/// `MS_RDONLY` is needed for EROFS (`EROFS` without it: it cannot be
+/// written), and a flag beyond those that ask for no more than that is
 /// `EINVAL` (no remount, bind or move); `data` (the options) is not
 /// looked at. Only for user 0 seeing the whole filesystem (`EPERM`; Linux
 /// needs `CAP_SYS_ADMIN`): mounts are seen by every process, so one in a
@@ -5561,7 +5601,7 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
     const bits = if (flags & abi.MS.MGC_MASK == abi.MS.MGC_VAL) flags & ~@as(u64, abi.MS.MGC_MASK) else flags;
     if (bits & ~@as(u64, abi.MS.ACCEPTED) != 0) return err(.INVAL);
     const read_only = bits & abi.MS.RDONLY != 0;
-    if (!read_only and kind != .myfs) return err(.ROFS);
+    if (!read_only and kind == .erofs) return err(.ROFS);
     const source_len = uaccess.copyStringFromUser(&text, source_ptr) catch |e| return switch (e) {
         error.Fault => err(.FAULT),
         error.TooLong => err(.NOENT),
@@ -5588,7 +5628,7 @@ const MountType = enum { vfat, erofs, myfs };
 /// the path and the names.
 noinline fn mountAs(kind: MountType, device: []const u8, target: []const u8, read_only: bool) u64 {
     const mounted = switch (kind) {
-        .vfat => fatfs.mount(device, target),
+        .vfat => fatfs.mount(device, target, read_only),
         .erofs => erofsfs.mount(device, target),
         .myfs => myfsfs.mount(device, target, read_only),
     };
