@@ -243,6 +243,118 @@ pub const Cached = struct {
 };
 
 // ---------------------------------------------------------------------
+// Paths looked up before
+
+/// A volume's cache of paths looked up: what each named when it was last
+/// asked (`V`, the filesystem's own: an inode, a directory entry), or
+/// that it named nothing. Linux has its dentry cache for this; the VFS
+/// here asks a filesystem by whole paths, several times a system call
+/// (`syscall.named`: does it exist, is it a directory, its mode, then
+/// the call itself), and each time the filesystem walked the path from
+/// its root, through every directory on the way: a `stat` of a name in a
+/// directory of 10 000 took 70 times Linux's time on myfs, 1600 on FAT32
+/// and 5000 on EROFS (measured 2026-11-30).
+///
+/// By the path's bytes as given (normalized by the VFS, links followed
+/// before it asks), so two spellings of one FAT name are two entries of
+/// the cache. `SLOTS` entries, one for each hash: a new path takes the
+/// place of the one there. A path longer than `PATH_MAX` is not kept.
+///
+/// What is kept holds until the volume changes: a filesystem that can
+/// change calls `changed` at every change (of anything at all: a name,
+/// a size, a time), which forgets everything at once, in constant time.
+/// The volume's lock is the cache's.
+pub fn Names(comptime V: type) type {
+    return struct {
+        const Self = @This();
+        pub const SLOTS = 256;
+        pub const PATH_MAX = 119;
+
+        const Slot = struct {
+            /// The generation it was put in (0: never).
+            gen: u32 = 0,
+            hash: u32 = 0,
+            len: u8 = 0,
+            found: bool = false,
+            path: [PATH_MAX]u8 = undefined,
+            value: V = undefined,
+        };
+
+        /// From the heap (some 60 KiB): null without memory, and then
+        /// nothing is kept.
+        slots: ?*[SLOTS]Slot = null,
+        gen: u32 = 1,
+        /// Looked for, and of those found (named something or nothing):
+        /// for tests.
+        asked: u64 = 0,
+        hits: u64 = 0,
+
+        pub fn init(self: *Self) void {
+            self.* = .{};
+            const slots = heap.allocator.create([SLOTS]Slot) catch return;
+            for (slots) |*s| s.gen = 0;
+            self.slots = slots;
+        }
+
+        pub fn deinit(self: *Self) void {
+            if (self.slots) |s| heap.allocator.destroy(s);
+            self.slots = null;
+        }
+
+        /// The volume changed: nothing kept is known any more.
+        pub fn changed(self: *Self) void {
+            self.gen +%= 1;
+            if (self.gen == 0) {
+                // Wrapped: a slot of four thousand million changes ago
+                // would look current.
+                if (self.slots) |slots| for (slots) |*s| {
+                    s.gen = 0;
+                };
+                self.gen = 1;
+            }
+        }
+
+        fn hashOf(path: []const u8) u32 {
+            return @truncate(std.hash.Wyhash.hash(0x6e616d6573, path));
+        }
+
+        pub const Found = union(enum) {
+            /// Not kept: the filesystem is to be asked.
+            unknown,
+            /// It named nothing when last asked.
+            nothing,
+            /// What it named.
+            value: *const V,
+        };
+
+        pub fn get(self: *Self, path: []const u8) Found {
+            self.asked += 1;
+            const slots = self.slots orelse return .unknown;
+            if (path.len == 0 or path.len > PATH_MAX) return .unknown;
+            const h = hashOf(path);
+            const s = &slots[h % SLOTS];
+            if (s.gen != self.gen or s.hash != h or s.len != path.len or !std.mem.eql(u8, s.path[0..s.len], path)) return .unknown;
+            self.hits += 1;
+            return if (s.found) .{ .value = &s.value } else .nothing;
+        }
+
+        /// `path` names `value` now (null: nothing).
+        pub fn put(self: *Self, path: []const u8, value: ?*const V) void {
+            const slots = self.slots orelse return;
+            if (path.len == 0 or path.len > PATH_MAX) return;
+            const h = hashOf(path);
+            const s = &slots[h % SLOTS];
+            s.gen = self.gen;
+            s.hash = h;
+            s.len = @intCast(path.len);
+            @memcpy(s.path[0..path.len], path);
+            s.found = value != null;
+            if (value) |x| s.value = x.*;
+        }
+    };
+}
+
+// ---------------------------------------------------------------------
 // Holds given up where nothing may sleep
 
 /// A mapping's hold on a file of a volume (`vfs.Ops.hold_map`), given up

@@ -174,6 +174,9 @@ fn memoryMounted() u32 {
         if (found != 3) return 34;
     }
     if (orphan() != 0) return orphan();
+    // Paths looked up before follow what changes (`myfsfs.resolveCached`).
+    const followed = helpers.namesFollowChanges();
+    if (followed != 0) return 200 + followed;
     vfs.unlink("/mnt/l") catch return 46;
     // Unmounted: committed. Mounted again read-only: all there, nothing
     // can be changed.

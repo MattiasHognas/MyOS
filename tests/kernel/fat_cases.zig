@@ -158,6 +158,9 @@ fn memoryMounted() u32 {
     if (!has("/mnt/old.txt", "hello, FAT") or vfs.lookup("/mnt/A Directory/a file with a long name.txt") != null) return 13;
     vfs.rename("/mnt/old.txt", "/mnt/A Directory/back.txt") catch return 14;
     if (!std.mem.eql(u8, helpers.vfsListing("/mnt/A Directory", &names), "back.txt")) return 15;
+    // Paths looked up before follow what changes (`fatfs.lookupCached`).
+    const followed = helpers.namesFollowChanges();
+    if (followed != 0) return 200 + followed;
     // What FAT cannot hold.
     if (vfs.link("/mnt/A Directory/back.txt", "/mnt/hard") != error.NotPermitted) return 16;
     if (vfs.symlink("/mnt/soft", "back.txt") != error.NotPermitted) return 17;

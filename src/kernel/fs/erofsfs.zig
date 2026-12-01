@@ -83,6 +83,8 @@ const Volume = struct {
     dir_path: [DIR_PATH_MAX]u8,
     dir_len: usize,
     dir_inode: erofs.Inode,
+    /// Paths looked up before, and what they named (`findLocked`).
+    names: blockfs.Names(erofs.Inode),
 };
 
 /// A file of a volume, as a node holds it.
@@ -133,6 +135,8 @@ fn open(dev: *const blk.Device, name: []const u8, _: bool) MountError!*blockfs.M
     v.object_count = 0;
     v.object_hand = 0;
     v.dir_len = 0;
+    v.names.init();
+    errdefer v.names.deinit();
     v.vol.open(.{ .ctx = &v.dev, .block_size = dev.block_size, .blocks = dev.blocks, .read = blockfs.diskRead }) catch |e| {
         log.warn("{s}: not mounted: {s}", .{ name, @errorName(e) });
         return if (e == error.Io) error.Io else error.Unrecognized;
@@ -146,6 +150,7 @@ fn destroy(m: *blockfs.Mounted) void {
     const v: *Volume = @fieldParentPtr("common", m);
     // (No object is left: each holds a file, and the volume was not busy.)
     std.debug.assert(v.object_count == 0);
+    v.names.deinit();
     pagecache.closeDevice(v.cached.obj);
     heap.allocator.destroy(v);
 }
@@ -272,7 +277,8 @@ fn uncacheAll(m: *blockfs.Mounted) void {
     const v: *Volume = @fieldParentPtr("common", m);
     v.common.lock.lock();
     defer v.common.lock.unlock();
-    for (v.objects) |head| {
+    for (&v.objects) |*chain| {
+        const head = chain.*;
         var it = head;
         while (it) |fo| : (it = fo.next) uncache(fo);
     }
@@ -335,7 +341,28 @@ fn objectForget(fo: *filemap.FileObject, _: bool, seen: u64) bool {
 fn find(v: *Volume, path: []const u8, out: *erofs.Inode) bool {
     v.common.lock.lock();
     defer v.common.lock.unlock();
-    v.vol.lookupInto(path, out) catch return false;
+    return findLocked(v, path, out);
+}
+
+/// `find` with the volume locked. A path looked up before is not walked
+/// again (`blockfs.Names`: the volume never changes, so what a path named
+/// it names for as long as the volume is mounted).
+fn findLocked(v: *Volume, path: []const u8, out: *erofs.Inode) bool {
+    switch (v.names.get(path)) {
+        .value => |known| {
+            out.* = known.*;
+            return true;
+        },
+        .nothing => return false,
+        .unknown => {},
+    }
+    v.vol.lookupInto(path, out) catch |e| {
+        // (Only what the volume says is not there: a read that failed
+        // may work the next time.)
+        if (e == error.NotFound or e == error.NotDirectory) v.names.put(path, null);
+        return false;
+    };
+    v.names.put(path, out);
     return true;
 }
 
@@ -367,7 +394,7 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
     // changes: its inode is what it was).
     if (v.dir_len == 0 or !std.mem.eql(u8, v.dir_path[0..v.dir_len], dir)) {
         v.dir_len = 0;
-        v.vol.lookupInto(dir, &v.dir_inode) catch return null;
+        if (!findLocked(v, dir, &v.dir_inode)) return null;
         if (dir.len <= DIR_PATH_MAX) {
             @memcpy(v.dir_path[0..dir.len], dir);
             v.dir_len = dir.len;
@@ -406,7 +433,7 @@ fn readLink(ctx: *anyopaque, path: []const u8, buf: []u8) ?usize {
     v.common.lock.lock();
     defer v.common.lock.unlock();
     var ino: erofs.Inode = undefined;
-    v.vol.lookupInto(path, &ino) catch return null;
+    if (!findLocked(v, path, &ino)) return null;
     if (ino.kind != .symlink) return null;
     return v.vol.readLink(&ino, buf) catch null;
 }

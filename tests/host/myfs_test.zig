@@ -907,6 +907,51 @@ fn commitAndCheck(r: *Run, cr: *Crash, crash: bool) !void {
     r.d.recording = crash;
 }
 
+test "myfs: of a tree larger than is kept in memory, the nodes used lately stay: a few names looked up again and again read nothing" {
+    const d = try Disk.init(64 << 20, 512);
+    defer d.deinit();
+    {
+        const v = try makeOn(d);
+        defer v.close();
+        const dir = try v.mkdir(ROOT, "many", 0o755, 0, 0);
+        var name: [24]u8 = undefined;
+        for (0..40_000) |i| {
+            _ = try v.create(dir, try std.fmt.bufPrint(&name, "file-{d:0>6}", .{i}), .{});
+            if (i % 2000 == 1999) try v.commit();
+        }
+        try v.commit();
+    }
+    const v = try openOn(d);
+    defer v.close();
+    const dir = (try v.lookup(ROOT, "many")).?.ino;
+    var name: [24]u8 = undefined;
+    // Every name once: more nodes than are kept go through memory, and
+    // not many more than that are there at any time.
+    var most: usize = 0;
+    for (0..40_000) |i| {
+        try expect((try v.lookup(dir, try std.fmt.bufPrint(&name, "file-{d:0>6}", .{i}))) != null);
+        most = @max(most, v.tree.loaded);
+    }
+    try expect(v.tree.loads > 2 * myfs.tree.KEEP_NODES);
+    try expect(most <= 2 * myfs.tree.KEEP_NODES);
+    // Thirty names, two hundred times each, with a stranger now and then:
+    // after the first round the thirty are in memory and stay there (all
+    // of the tree's clean nodes used to go whenever there were too many,
+    // and every lookup read its path again).
+    for (0..30) |k| _ = try v.lookup(dir, try std.fmt.bufPrint(&name, "file-{d:0>6}", .{k * 1319}));
+    const before = v.tree.loads;
+    var strangers: u64 = 0;
+    for (0..200) |round| {
+        for (0..30) |k| try expect((try v.lookup(dir, try std.fmt.bufPrint(&name, "file-{d:0>6}", .{k * 1319}))) != null);
+        if (round % 10 == 0) {
+            _ = try v.lookup(dir, try std.fmt.bufPrint(&name, "file-{d:0>6}", .{round * 53 + 11}));
+            strangers += 1;
+        }
+    }
+    // (A stranger reads its own path: a few nodes each, no more.)
+    try expect(v.tree.loads - before <= strangers * 4);
+}
+
 test "myfs: random operations match the model, across commits and reopens (seeds 1 to 6, 400 operations each)" {
     for (1..7) |seed| try randomRun(seed, 4 << 20, if (seed % 2 == 0) 4096 else 512, 400, false);
 }

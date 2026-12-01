@@ -581,6 +581,52 @@ pub const erofs = kernel_root.kernel.fs.erofs;
 /// The VFS, for what a test reads through it.
 pub const Vfs = vfs;
 
+fn vfsHas(path: []const u8) bool {
+    const n = kernel_root.kernel.vfs.lookup(path) orelse return false;
+    kernel_root.kernel.vfs.release(&n);
+    return true;
+}
+
+/// What a path names follows every change, on a filesystem that keeps
+/// the paths it has looked up (`blockfs.Names`): in the directory `/mnt`,
+/// a name that is not there (asked twice), made, written, renamed away
+/// (the old name asked first), a directory made and removed, the file
+/// removed, made again. Each asked twice, so that the second answer is
+/// one that was kept. Returns 0, or the first failing check.
+pub fn namesFollowChanges() u32 {
+    const kvfs = kernel_root.kernel.vfs;
+    const a = "/mnt/names-a.txt";
+    const b = "/mnt/names-b.txt";
+    const d = "/mnt/names-d";
+    if (vfsHas(a) or vfsHas(a)) return 1;
+    var m: kvfs.Meta = undefined;
+    if (kvfs.metaAt(a, &m)) return 2;
+    {
+        const n = kvfs.create(a) catch return 3;
+        defer kvfs.release(&n);
+        if ((kvfs.write(&n, 0, "12345") catch return 4) != 5) return 4;
+    }
+    if (!vfsHas(a) or !vfsHas(a) or kvfs.isDirectory(a)) return 5;
+    if (vfsHas(b)) return 6;
+    kvfs.rename(a, b) catch return 7;
+    if (vfsHas(a) or vfsHas(a) or !vfsHas(b) or !vfsHas(b)) return 8;
+    if (kvfs.isDirectory(d) or kvfs.isDirectory(d)) return 9;
+    kvfs.mkdir(d) catch return 10;
+    if (!kvfs.isDirectory(d) or !kvfs.isDirectory(d) or vfsHas(d)) return 11;
+    kvfs.rmdir(d) catch return 12;
+    if (kvfs.isDirectory(d) or kvfs.isDirectory(d)) return 13;
+    kvfs.unlink(b) catch return 14;
+    if (vfsHas(b) or vfsHas(b) or kvfs.metaAt(b, &m)) return 15;
+    {
+        const n = kvfs.create(a) catch return 16;
+        kvfs.release(&n);
+    }
+    if (!vfsHas(a) or !vfsHas(a)) return 17;
+    kvfs.unlink(a) catch return 18;
+    if (vfsHas(a)) return 19;
+    return 0;
+}
+
 /// The whole of the file at `path` (no links followed), read through the
 /// VFS in pieces of `piece` bytes into `buf`; null if there is none, it
 /// does not fit, or a read fails.

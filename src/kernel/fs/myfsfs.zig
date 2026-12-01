@@ -87,6 +87,7 @@ const random = @import("../random.zig");
 const Mutex = @import("../sync/mutex.zig").Mutex;
 const SpinLock = @import("../sync/spinlock.zig").SpinLock;
 const crc32c = @import("../../arch/x86_64/crc32c.zig");
+const pmm = @import("../pmm.zig");
 const WaitQueue = @import("../sync/wait_queue.zig").WaitQueue;
 
 const log = std.log.scoped(.myfs);
@@ -123,6 +124,8 @@ const Volume = struct {
     /// The chain the next object to let go of is looked for in
     /// (`letOneGo`).
     object_hand: usize = 0,
+    /// Paths looked up before, and the inodes they named (`resolveCached`).
+    names: blockfs.Names(u64) = .{},
     /// The numbers the kernel knows FIFOs and sockets' names by, by inode.
     /// (A list, searched: few, and a hash map's hash takes kilobytes of a
     /// Debug kernel's stack.)
@@ -242,6 +245,13 @@ fn open(dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*b
         };
     };
     v.vol.keep_open = .{ .ctx = v, .is_open = isOpen };
+    // Of the tree, as many nodes in memory as a five-hundredth of the
+    // machine's pages (a node read and taken apart is two or three
+    // pages; so about half a percent of memory), at least what a volume
+    // keeps anywhere and at most 4096: a directory of ten thousand names
+    // stays in memory where there is room for it.
+    v.vol.tree.keepNodes(@min(pmm.totalPages() / 512, 4096));
+    v.names.init();
     opened(v, name);
     return &v.common;
 }
@@ -289,6 +299,7 @@ fn destroy(m: *blockfs.Mounted) void {
     v.common.lock.lock();
     // (No object is left: each holds a file, and the volume was not busy.)
     std.debug.assert(v.object_count == 0);
+    v.names.deinit();
     if (!v.read_only) commitLocked(v) catch log.warn("{s}: the last commit failed: what was not committed before is lost", .{v.common.dev.name});
     v.vol.close();
     v.common.lock.unlock();
@@ -393,7 +404,33 @@ pub fn setCommitTicks(ticks: u64) void {
 pub var much_blocks: u64 = 2048;
 
 /// Tell the committer that `v` (locked) has changed.
+/// `myfs.Volume.resolve`, for the calls that only look: a path looked up
+/// since the volume last changed is not walked again (`blockfs.Names`;
+/// the VFS asks by whole paths, up to four times a system call, and each
+/// walked every directory on the way: a `stat` of a name in a directory
+/// of 10 000 took 70 times Linux's time, measured 2026-11-30). What is
+/// kept is the inode's number; the inode itself is read as ever. Null
+/// for a path that names nothing, or that could not be looked up. `v`
+/// locked.
+noinline fn resolveCached(v: *Volume, path: []const u8) ?u64 {
+    switch (v.names.get(path)) {
+        .value => |ino| return ino.*,
+        .nothing => return null,
+        .unknown => {},
+    }
+    const ino = v.vol.resolve(path) catch |e| {
+        // (Only what the volume says is not there: a failure is told
+        // every time.)
+        if (e == error.NotFound or e == error.NotDirectory) v.names.put(path, null);
+        return null;
+    };
+    v.names.put(path, &ino);
+    return ino;
+}
+
 fn noteChange(v: *Volume) void {
+    // Whatever changed, no path looked up before is known any more.
+    v.names.changed();
     const much = v.vol.pending() >= much_blocks;
     if (v.noted and !much) return;
     v.noted = true;
@@ -498,7 +535,7 @@ fn placeOf(v: *Volume, path: []const u8) vfs.Error!Place {
 /// The inode `path` names into `out` (its number returned), or null. By
 /// pointer: an inode is large for a frame under a system call.
 fn inodeAt(v: *Volume, path: []const u8, out: *myfs.Inode) ?u64 {
-    const ino = v.vol.resolve(path) catch return null;
+    const ino = resolveCached(v, path) orelse return null;
     v.vol.statInto(ino, out) catch return null;
     return ino;
 }
@@ -597,7 +634,7 @@ fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
     const v = volumeOf(ctx);
     v.common.lock.lock();
     defer v.common.lock.unlock();
-    const ino = v.vol.resolve(path) catch return null;
+    const ino = resolveCached(v, path) orelse return null;
     var i: myfs.Inode = undefined;
     v.vol.statInto(ino, &i) catch return null;
     if (i.fileType() != .file) return null;
@@ -621,7 +658,7 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
     const v = volumeOf(ctx);
     v.common.lock.lock();
     defer v.common.lock.unlock();
-    const ino = v.vol.resolve(dir) catch return null;
+    const ino = resolveCached(v, dir) orelse return null;
     while (true) {
         const e = (v.vol.readDir(ino, cookie, name_buf[0..myfs.format.NAME_MAX]) catch return null) orelse return null;
         const kind: @FieldType(vfs.DirEntry, "kind") = switch (e.type) {
@@ -639,7 +676,7 @@ fn readLink(ctx: *anyopaque, path: []const u8, buf: []u8) ?usize {
     const v = volumeOf(ctx);
     v.common.lock.lock();
     defer v.common.lock.unlock();
-    const ino = v.vol.resolve(path) catch return null;
+    const ino = resolveCached(v, path) orelse return null;
     return linkTargetOf(v, ino, buf);
 }
 
@@ -740,7 +777,7 @@ fn fifoAt(ctx: *anyopaque, path: []const u8) ?u64 {
     const v = volumeOf(ctx);
     v.common.lock.lock();
     defer v.common.lock.unlock();
-    const ino = v.vol.resolve(path) catch return null;
+    const ino = resolveCached(v, path) orelse return null;
     var i: myfs.Inode = undefined;
     v.vol.statInto(ino, &i) catch return null;
     const t = i.fileType();
@@ -787,7 +824,7 @@ fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
     const v = volumeOf(ctx);
     v.common.lock.lock();
     defer v.common.lock.unlock();
-    const ino = v.vol.resolve(path) catch return false;
+    const ino = resolveCached(v, path) orelse return false;
     var i: myfs.Inode = undefined;
     v.vol.statInto(ino, &i) catch return false;
     out.* = metaFor(ino, &i);
@@ -976,7 +1013,8 @@ fn uncacheAll(m: *blockfs.Mounted) void {
     const v: *Volume = @fieldParentPtr("common", m);
     v.common.lock.lock();
     defer v.common.lock.unlock();
-    for (v.objects) |head| {
+    for (&v.objects) |*chain| {
+        const head = chain.*;
         var it = head;
         while (it) |fo| : (it = fo.next) uncache(fo);
     }
@@ -1083,7 +1121,8 @@ fn writeBackObjects(v: *Volume) bool {
             // (Only one that was mapped can have a dirty page: a `write`
             // puts its bytes in the volume as it puts them in the page.)
             var seen: usize = 0;
-            chains: for (v.objects) |head| {
+            chains: for (&v.objects) |*chain| {
+                const head = chain.*;
                 var it = head;
                 while (it) |fo| : (it = fo.next) {
                     if (!fo.mapped) continue;
