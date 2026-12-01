@@ -998,3 +998,183 @@ test "myfs: where a file's blocks lie: one piece for a file written in one go, a
     try v.commit();
     try expectEqual(whole, (try v.pieceOf(c, 0, 150)).?);
 }
+
+// ---------------------------------------------------------------------------
+// Readers in parallel (`Volume.shared_readers`: the kernel's locking,
+// `docs/filesystem.md`, "Locking in the kernel")
+
+/// The kernel's two locks, spinning: one change at a time (`change`), and
+/// the tree shared by readers and the commit, a change's alone (`tree`;
+/// a writer waiting keeps new readers out).
+const HostLocks = struct {
+    change: std.atomic.Value(bool) = .init(false),
+    tree: std.atomic.Value(i32) = .init(0),
+    writer_waits: std.atomic.Value(bool) = .init(false),
+
+    fn changeBegin(l: *HostLocks) void {
+        while (l.change.swap(true, .acquire)) std.atomic.spinLoopHint();
+        l.writer_waits.store(true, .release);
+        while (l.tree.cmpxchgWeak(0, -1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+        l.writer_waits.store(false, .release);
+    }
+    fn changeEnd(l: *HostLocks) void {
+        l.tree.store(0, .release);
+        l.change.store(false, .release);
+    }
+    fn readBegin(l: *HostLocks) void {
+        while (true) {
+            if (l.writer_waits.load(.acquire)) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            const s = l.tree.load(.acquire);
+            if (s >= 0 and l.tree.cmpxchgWeak(s, s + 1, .acquire, .monotonic) == null) return;
+            std.atomic.spinLoopHint();
+        }
+    }
+    fn readEnd(l: *HostLocks) void {
+        _ = l.tree.fetchSub(1, .release);
+    }
+};
+
+const SHARED_KEPT = 1500;
+
+/// The bytes of file `i`'s block `b` in the test below.
+fn keptByte(i: usize, b: usize) u8 {
+    return @truncate(i *% 31 +% b *% 7 +% 1);
+}
+
+const SharedReader = struct {
+    vol: *Volume,
+    locks: *HostLocks,
+    dir: u64,
+    seed: u64,
+    stop: *std.atomic.Value(bool),
+    wrong: std.atomic.Value(usize) = .init(0),
+    failed: std.atomic.Value(usize) = .init(0),
+
+    fn run(s: *SharedReader) void {
+        var r = std.Random.DefaultPrng.init(s.seed);
+        var nb: [24]u8 = undefined;
+        const buf = gpa.create([BS]u8) catch return;
+        defer gpa.destroy(buf);
+        const hint = gpa.create(myfs.volume.ExtentHint) catch return;
+        defer gpa.destroy(hint);
+        hint.* = .{};
+        var rounds: usize = 0;
+        while (!s.stop.load(.acquire) or rounds < 2000) : (rounds += 1) {
+            const i = r.random().uintLessThan(usize, SHARED_KEPT);
+            const b = r.random().uintLessThan(usize, 2);
+            s.locks.readBegin();
+            s.one(i, b, buf, hint, r.random().boolean(), r.random().uintLessThan(u64, 1 << 40), &nb);
+            s.locks.readEnd();
+            if (s.vol.wantsTrim()) {
+                s.locks.changeBegin();
+                s.vol.trim();
+                s.locks.changeEnd();
+            }
+        }
+    }
+
+    fn one(s: *SharedReader, i: usize, b: usize, buf: *[BS]u8, hint: *myfs.volume.ExtentHint, quiet: bool, cookie_in: u64, nb: *[24]u8) void {
+        const name = std.fmt.bufPrint(nb, "k{d:0>5}", .{i}) catch unreachable;
+        const found = s.vol.lookup(s.dir, name) catch {
+            _ = s.failed.fetchAdd(1, .monotonic);
+            return;
+        };
+        const e = found orelse {
+            _ = s.wrong.fetchAdd(1, .monotonic);
+            return;
+        };
+        var inode: myfs.Inode = undefined;
+        s.vol.statInto(e.ino, &inode) catch {
+            _ = s.failed.fetchAdd(1, .monotonic);
+            return;
+        };
+        if (inode.size != 2 * BS) _ = s.wrong.fetchAdd(1, .monotonic);
+        const at = s.vol.readBlockOfFile(e.ino, b, buf, hint, quiet) catch {
+            _ = s.failed.fetchAdd(1, .monotonic);
+            return;
+        };
+        if (at == null) _ = s.wrong.fetchAdd(1, .monotonic);
+        for (buf) |c| if (c != keptByte(i, b)) {
+            _ = s.wrong.fetchAdd(1, .monotonic);
+            break;
+        };
+        var cookie = cookie_in;
+        var dn: [fmt.NAME_MAX]u8 = undefined;
+        _ = s.vol.readDir(s.dir, &cookie, &dn) catch {
+            _ = s.failed.fetchAdd(1, .monotonic);
+        };
+    }
+};
+
+test "myfs: readers in parallel with each other, with changes and with commits: what they find is whole" {
+    const d = try Disk.init(32 << 20, 4096);
+    defer d.deinit();
+    const v = try makeOn(d);
+    defer v.close();
+    const kept = try v.mkdir(ROOT, "kept", 0o755, 0, 0);
+    const churn = try v.mkdir(ROOT, "churn", 0o755, 0, 0);
+    var name: [24]u8 = undefined;
+    var data: [2 * BS]u8 = undefined;
+    for (0..SHARED_KEPT) |i| {
+        const ino = try v.create(kept, try std.fmt.bufPrint(&name, "k{d:0>5}", .{i}), .{});
+        for (0..2) |b| @memset(data[b * BS ..][0..BS], keptByte(i, b));
+        _ = try v.write(ino, 0, &data);
+    }
+    try v.commit();
+    v.shareReaders();
+    // Nothing of the tree in memory: the readers read it in, at once.
+    v.tree.dropClean();
+
+    var locks: HostLocks = .{};
+    var stop: std.atomic.Value(bool) = .init(false);
+    var readers: [3]SharedReader = undefined;
+    var threads: [3]std.Thread = undefined;
+    for (&readers, &threads, 0..) |*s, *t, k| {
+        s.* = .{ .vol = v, .locks = &locks, .dir = kept, .seed = k + 1, .stop = &stop };
+        t.* = try std.Thread.spawn(.{}, SharedReader.run, .{s});
+    }
+    // The writer: files made and removed beside them, and a commit now
+    // and then, which the readers go on beside (it holds the tree shared).
+    var r = std.Random.DefaultPrng.init(77);
+    var live: [64]bool = @splat(false);
+    var result: anyerror!void = {};
+    for (0..3000) |n| {
+        const slot = r.random().uintLessThan(usize, live.len);
+        const nm = try std.fmt.bufPrint(&name, "c{d:0>3}", .{slot});
+        locks.changeBegin();
+        const changed = if (live[slot]) v.unlink(churn, nm) else if (v.create(churn, nm, .{})) |_| {} else |e| e;
+        locks.changeEnd();
+        changed catch |e| {
+            result = e;
+            break;
+        };
+        live[slot] = !live[slot];
+        if (n % 100 == 99) {
+            while (locks.change.swap(true, .acquire)) std.atomic.spinLoopHint();
+            locks.readBegin();
+            const c = v.commit();
+            locks.readEnd();
+            locks.change.store(false, .release);
+            c catch |e| {
+                result = e;
+                break;
+            };
+        }
+    }
+    stop.store(true, .release);
+    for (threads) |t| t.join();
+    try result;
+    for (&readers) |*s| {
+        try expectEqual(@as(usize, 0), s.wrong.load(.acquire));
+        try expectEqual(@as(usize, 0), s.failed.load(.acquire));
+    }
+    try v.commit();
+    try expectClean(d);
+    // And the same volume opened again has what was kept.
+    const again = try openOn(d);
+    defer again.close();
+    try expect((try again.lookup(kept, "k01499")) != null);
+}
