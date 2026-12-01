@@ -85,7 +85,10 @@ boot (the test kernel prints `MYOS_KERNEL_SLIDE`): with KASLR the addresses
 must not all be the same.
 
 Run a subset with `scripts/test-qemu.sh tests panic` (after `zig build test-kernel`
-and `zig build`). A boot that takes longer than 300 s (or `MYOS_QEMU_TIMEOUT` seconds) is
+and `zig build`), or all but some with `scripts/test-qemu.sh --except tests
+tests_smp`. The script packages the test image first
+(`scripts/build.sh --package-test`); `MYOS_TEST_PREBUILT=1` boots the one
+packaged last instead, which is how CI boots one image in several jobs. A boot that takes longer than 300 s (or `MYOS_QEMU_TIMEOUT` seconds) is
 ended as hung. A suite takes a few minutes under emulation (in CI's
 ReleaseFast job, 2026-12-01: `tests` about 2½, `tests_smp` 2⅓) and about
 a minute with KVM.
@@ -139,7 +142,8 @@ one of the scheduler's.
 
 Each scenario keeps its logs in `zig-out/test/<scenario>/serial.log` (raw) and
 `serial-clean.log` (CR removed). When a check fails, the script prints the
-serial log; CI uploads the logs as the `serial-logs-<mode>` artifact.
+serial log; CI uploads the logs of a failed job as the
+`serial-logs-<mode>-<part>` artifact ([CI](#ci)).
 
 In the test kernel, `root.halt()` and the panic handler exit QEMU with status
 1 (host status 3) instead of hanging, so crashes end the run immediately.
@@ -196,7 +200,10 @@ anything that several CPUs share.
    to it in `run`.
 2. Add a `X)` case to `run_scenario` in `scripts/test-qemu.sh` with its expected exit
    status (`expect_status`) and output (`expect_line`), and add it to the
-   default list.
+   default list (`all_scenarios`). CI boots it in each mode's `others` job,
+   which runs all but the long suites. A long suite that is to have a job
+   of its own goes into the `qemu` job's matrix in
+   `.github/workflows/ci.yml` and into that job's `--except` list.
 3. Document it in the table above.
 
 ## Stack frame check
@@ -529,13 +536,75 @@ documentation alone may be pushed to `main` directly. `.github/workflows/ci.yml`
 runs the tests on a pull request, and only the release on a push to `main`:
 what was tested is not built and tested again.
 
-- **Build and test** (Debug, ReleaseSafe, ReleaseFast; pull requests): builds the kernel and
-  apps, runs the host tests, the model checks, the stack frame and syscall dispatch checks and all QEMU scenarios, builds the docs (Debug only),
-  and uploads the serial logs if anything fails.
-- **Host test coverage** (pull requests): runs `zig build coverage` and uploads the report.
-  Informational; it does not fail the workflow.
+```
+Tools ──┬── Host tests
+        ├── Host test coverage
+        └── Build (Debug | ReleaseSafe | ReleaseFast)
+              └── QEMU tests | tests_smp | tests_kvm | others   (per mode)
+```
+
+- **Tools** (every event): looks up the cache of every tool (Zig, Limine,
+  QEMU, xorriso, kcov), of the C library for test images (`sysroot/`), of
+  the test fixtures (`tests/fixtures/bin`, the one job with Go, .NET and
+  Rust) and of the Ubuntu packages the jobs run with
+  (`scripts/ci-debs.sh`), and builds and saves what is missing. The other
+  jobs only restore (`.github/actions/tools`, where the keys are); a
+  cache missing there fails the job, saying which, instead of building
+  the tool again in every job at once (run the failed jobs again). It
+  also runs on a push to `main`, because what is cached there is what
+  every pull request can restore; a pull request's own caches are its
+  alone.
+- **Host tests** (pull requests): `zig build test-host`, the model checks
+  (`check-models`) and the tests of the scripts (`test-next-version.sh`,
+  `test-check-frames.sh`, `test-check-tools.sh`): what does not depend on
+  the kernel's build mode, once.
+- **Host test coverage** (pull requests): runs `zig build coverage` and
+  uploads the report. Informational; it does not fail the workflow. It
+  does not stand in for the host tests: it runs an LLVM build of them,
+  not the build of Zig's own backend that `zig build test-host` makes.
+- **Build** (Debug, ReleaseSafe, ReleaseFast; pull requests): builds the
+  kernel, the test kernel and the apps, runs the stack frame and syscall
+  dispatch checks (which read that mode's kernels), packages the test
+  image (`scripts/build.sh --package-test`, with the fixtures as cached:
+  `MYOS_FIXTURES_PREBUILT=1`), builds the docs (Debug only), and uploads
+  what the QEMU jobs need as the artifact `build-<mode>` (a tar of the
+  test image, its initrd tree, the NVMe test disk, `zig-out/bin` and the
+  console font: about 135 MB, kept 7 days). The host's programs in it
+  (`net-peer`, `fsck-myfs`, `crash-replay`, ...) are built for any x86-64
+  CPU, not the build runner's: the QEMU jobs may get another CPU.
+- **QEMU** (each mode × `tests`, `tests_smp`, `tests_kvm`, `others`; pull
+  requests): unpacks its mode's build and boots scenarios from it without
+  building anything (`MYOS_TEST_PREBUILT=1 scripts/test-qemu.sh ...`).
+  The three long suites have a job each: they time things, so they are
+  never booted next to each other on one runner (four CPUs). `others` is
+  `scripts/test-qemu.sh --except tests tests_smp tests_kvm`: `tests_fxsave`,
+  the short scenarios (booted at once, as locally), `persist`, `image`
+  and `shell`, and the KASLR check, which compares the boots of the run it
+  is in (13 to 16 of them here); in Debug also the add-glibc test
+  (`tools/add-glibc/test.sh`). `tests_kvm` enables `/dev/kvm` and is
+  skipped, saying so, on a runner without it. A failed job uploads its
+  serial logs as `serial-logs-<mode>-<part>`.
 - **Release** (pushes to `main` only): tags the commit and publishes a
   GitHub release. See [releases](development.md#releases).
+
+Why this shape (measured on PR #60, 2026-12-01, when each mode was one
+job): the Debug job took 22 minutes, of which building 3.2, the host
+tests 3.3, the QEMU scenarios 14 (one after another: `tests` 5.1,
+`tests_smp` 4.8, `tests_kvm` 1.6, `tests_fxsave` 1, `shell` 0.5) and
+add-glibc 0.6; ReleaseSafe and ReleaseFast 14 each (QEMU 7.5); coverage 7
+(installing kcov 3 of them). The host tests ran four times, in every job,
+and every job installed its tools itself. Now the longest path is the
+tools lookup, the Debug build (about 4 minutes with packing and upload)
+and the Debug `tests` job (about 6 with the download): about 11 minutes,
+if runners are free (a pull request takes 18 jobs, the 3 × 4 QEMU jobs
+at once).
+
+To run one part again, open the run on GitHub and use **Re-run failed
+jobs** (or a single job's re-run button): a QEMU job downloads its
+mode's build again (the artifact is kept 7 days) and does not rebuild.
+`gh run rerun <run-id> --failed` does the same from the command line.
+Locally the same parts are `scripts/test-qemu.sh tests_smp`,
+`scripts/test-qemu.sh --except tests tests_smp tests_kvm` and so on.
 
 A pull request's checks test its merge with `main` as `main` was when they
 ran. If `main` has moved since, bring the branch up to date (which runs
@@ -545,7 +614,8 @@ break each other.
 To check that a failing run publishes its serial logs, start the workflow by
 hand with **simulate failure** enabled (Actions → CI → Run workflow, or
 `gh workflow run ci.yml -f simulate_failure=true`). The QEMU tests then fail
-on purpose after running, and each matrix job uploads `serial-logs-<mode>`.
+on purpose after running, and each QEMU job uploads
+`serial-logs-<mode>-<part>`.
 
 CI uses the same tool versions as development. They are written down in
 one file, `tools.versions`, with the checksum of each release archive:
@@ -561,7 +631,8 @@ one file, `tools.versions`, with the checksum of each release archive:
 `scripts/check-tools.sh` compares the tools on `PATH` with that file. Every
 `zig build` checks Zig, `zig build test-qemu` checks Limine, QEMU and
 xorriso too, `zig build coverage` checks kcov, and `scripts/build.sh`
-checks what makes the ISO.
+checks what makes the ISO. Each CI job also checks the tools it restored,
+as a step of its own.
 
 - **In CI** (the `CI` variable is set) a missing tool or another version
   fails the job.
@@ -584,12 +655,22 @@ follow from that file. `scripts/test-check-tools.sh` tests the check with
 fake tools.
 
 The console font comes from `scripts/fetch-font.sh`. `objdump`, for the
-stack frame check, is the one tool taken from the runner's distribution.
+stack frame check, is the one tool taken from the runner's distribution as
+the runner has it. The packages from Ubuntu the jobs run with (`fsck.fat`,
+`mdir` and `mtype`, and the shared libraries of the cached QEMU and kcov)
+are fetched by the tools job and installed from its cache
+(`scripts/ci-debs.sh`), so a run whose caches are there fetches nothing
+from Ubuntu's mirror; if they do not install, the script takes them from
+the mirror. What building QEMU and kcov needs comes from the mirror, only
+when the tools job builds them.
 
-The jobs cache the Zig toolchain and the QEMU, xorriso and kcov builds (keyed
-on `tools.versions` and the install script, so a version change rebuilds them
-once; QEMU takes several minutes to build when its cache is empty) and, except for the release job, the Zig
-build cache `.zig-cache`. The build cache is keyed on job, build mode,
+The tools job caches the Zig toolchain, Limine, and the QEMU, xorriso and
+kcov builds (keyed on `tools.versions` and the install script, so a version
+change rebuilds each once; QEMU takes several minutes to build when its
+cache is empty), the C library, the fixtures (keyed on their sources, their
+script and `tools.versions`) and the Ubuntu packages. The jobs that
+compile (host tests, coverage, the builds, and Debug's QEMU `others` for
+its add-glibc test) each cache the Zig build cache `.zig-cache`. The build cache is keyed on job, build mode,
 `tools.versions` and `build.zig` only, not on the sources: what it saves is compiler-rt,
 the build runner and unchanged programs (about 80 s from nothing), while the
 kernel is recompiled on every change anyway. A commit that changes `build.zig`

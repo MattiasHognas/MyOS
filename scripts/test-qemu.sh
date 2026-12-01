@@ -4,6 +4,7 @@
 # fw_cfg device (opt/myos/scenario).
 #
 # Usage: scripts/test-qemu.sh [scenario...]   (default: all scenarios)
+#        scripts/test-qemu.sh --except scenario...   (all but those)
 #
 # Scenarios:
 #   tests  run the in-kernel test suite; must report MYOS_TEST_PASS
@@ -57,11 +58,24 @@
 #
 # MYOS_SIMULATE_FAILURE=true makes the run fail after all scenarios ran (used
 # by CI to check that the serial logs of a failing run are uploaded).
+#
+# MYOS_TEST_PREBUILT=1 boots the test image as it is (zig-out/test/os.iso,
+# with zig-out/test/initrd beside it) instead of packaging it again first:
+# CI packages it once per build mode and boots it in several jobs. It is
+# what was packaged last, so not for local use after a change.
 set -euo pipefail
 cd "$(dirname "$0")/.."  # run from the repository root
 
-# Package the test ISO without recursively invoking zig build.
-bash scripts/build.sh --package-test
+# Package the test ISO without recursively invoking zig build (unless it
+# was packaged already: MYOS_TEST_PREBUILT, above).
+if [[ "${MYOS_TEST_PREBUILT:-}" == 1 ]]; then
+    if [[ ! -f zig-out/test/os.iso || ! -d zig-out/test/initrd ]]; then
+        echo "MYOS_TEST_PREBUILT=1, but there is no zig-out/test/os.iso and zig-out/test/initrd: run scripts/build.sh --package-test first" >&2
+        exit 1
+    fi
+else
+    bash scripts/build.sh --package-test
+fi
 # The NVMe test disk, which `zig build` makes with `tools/mkgpt`.
 test_disk="zig-out/disk/nvme-test.img"
 if [[ ! -f "$test_disk" ]]; then
@@ -837,8 +851,19 @@ run_scenario() {
     fi
 }
 
-scenarios=("$@")
-((${#scenarios[@]})) || scenarios=(tests tests_fxsave tests_smp tests_kvm panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell)
+all_scenarios=(tests tests_fxsave tests_smp tests_kvm panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell)
+if [[ "${1:-}" == --except ]]; then
+    # All but the ones named: CI runs the long suites in jobs of their own
+    # and the rest with this, so a scenario added above is not missed.
+    shift
+    scenarios=()
+    for s in "${all_scenarios[@]}"; do
+        [[ " $* " == *" $s "* ]] || scenarios+=("$s")
+    done
+else
+    scenarios=("$@")
+    ((${#scenarios[@]})) || scenarios=("${all_scenarios[@]}")
+fi
 boot_short_scenarios "${scenarios[@]}"
 for s in "${scenarios[@]}"; do run_scenario "$s"; done
 

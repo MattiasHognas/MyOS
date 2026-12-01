@@ -105,7 +105,10 @@ if [[ "$mode" == --package-test ]]; then
     # toolchains (tests/fixtures/build.sh, which builds what this machine
     # has toolchains for, and only when something changed): /fixtures/<name>.
     # Only in test images: they are not MyOS's to hand out.
-    bash tests/fixtures/build.sh >/dev/null
+    # MYOS_FIXTURES_PREBUILT=1 takes tests/fixtures/bin as it is, without
+    # building or checking it: CI builds the fixtures once, in its setup
+    # job, and its build jobs have no toolchains for them.
+    [[ "${MYOS_FIXTURES_PREBUILT:-}" == 1 ]] || bash tests/fixtures/build.sh >/dev/null
     mkdir -p "$initrd/fixtures"
     cp -r tests/fixtures/bin/. "$initrd/fixtures/"
     rm -f "$initrd/fixtures/.stamp"
