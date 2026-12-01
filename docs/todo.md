@@ -121,6 +121,13 @@ hold up these.
   volume's lock. The read-ahead of several sequences, or the I/O threads
   (since 2026-12-01 they wait for no request they could start: measure
   again first).
+- [ ] **One reader of cached pages as fast as Linux's**: with the
+  cache's one lock gone from it (2026-12-01), one copy of `seq_read` is
+  still 4.5–4.9 times Linux (6.5–6.8 µs a 64 KiB call) and `rand_read`
+  2.1–2.5 ([development](development.md#storage-against-linux)); with 4
+  copies 2.5–3.6 (5.8 for myfs's `rand_read`). Profile `erofs_seq_read`
+  alone first: `readPlain`'s work a page, the read-ahead table's lock
+  once a call (`lookAhead`), the copy.
 - [ ] **Sockets' receives as requests that carry the bytes**: a TCP or
   Unix-domain `recv` that waits is ended with "something changed" and
   copies itself (`io.waitKillable`), as the terminal's and inotify's do;
