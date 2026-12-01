@@ -326,7 +326,9 @@ const NAME_KEPT = 64;
 /// `stat`, a listing's directory): a path looked up since the volume last
 /// changed is not walked again (`blockfs.Names`). Every lookup of a name
 /// in a directory of 10 000 read through all of it: 1600 times Linux's
-/// time for one, measured 2026-11-30. The calls that change something
+/// time for one, measured 2026-11-30; 370 times with this cache
+/// (2026-12-01), as random names there are mostly not kept and a name not
+/// kept is still a scan of the directory. The calls that change something
 /// look for themselves. `v` locked.
 noinline fn lookupCached(v: *Volume, path: []const u8, out: *fat32.Entry) fat32.Error!void {
     switch (v.names.get(path)) {
@@ -782,7 +784,9 @@ fn readChecked(node: *const vfs.Node, offset: u64, buf: []u8) vfs.Error!usize {
     // kept (`filemap.zig`, "Files that are only read"): what was read
     // before is a look there and a copy, with the volume not locked and
     // its chain not walked (a cached 4 KiB read took 65 times Linux's
-    // time, and with four threads, which took turns at the lock, 350).
+    // time, and with four threads, which took turns at the lock, 350;
+    // through the pages, 2.1 to 2.2 times, and 5.7 to 7 with four,
+    // measured 2026-12-01).
     if (objectFor(v, f)) |fo| {
         v.common.lock.unlock();
         defer filemap.put(fo);

@@ -30,7 +30,9 @@
 //! asked (Linux's page cache of files; before, every read went into the
 //! filesystem: for myfs a walk of its tree, the block's checksum and two
 //! copies, 27 to 73 times Linux's time for a cached read, measured
-//! 2026-11-30). A `write` to such a file puts its bytes in the object's
+//! 2026-11-30; 2.1 to 4.9 times since, on myfs, FAT32 and EROFS alike,
+//! measured 2026-12-01: what is left is the cache's own lock, taken
+//! twice a page by `pagecache_core.readPlain`). A `write` to such a file puts its bytes in the object's
 //! page and in the filesystem at once, as for a mapped file, so the order
 //! of what reaches the disk is as it was; such an object has no dirty
 //! pages unless it is also mapped. The filesystem gives its hold up

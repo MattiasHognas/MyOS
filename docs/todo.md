@@ -91,9 +91,36 @@ hold up these.
     and the crash replay's promises with them; an error found after
     `write` returned kept for the next `fsync` or `close` of that
     descriptor.
+  - The baseline, 2026-12-01 ([development](development.md#storage-against-linux)):
+    `native_seq_write` 3.0–3.1 times Linux's ext4 (4.8–5.0 with 4
+    copies), `native_rand_write` 1.6 (2.8–2.9), `native_rand_write_cold`
+    2.65, `native_create` 3.2–3.6 (12–17), `vfat_rand_write` 1.8
+    (2.0–2.5), `vfat_rand_write_cold` 1.35–1.52.
 
 *When needed*
 
+- [ ] **A cached read without the cache's one lock for every page.**
+  `pagecache_core.readPlain` finds and pins each page under the cache's
+  spinlock (`cached_pages`), copies it, and takes the lock again to unpin
+  it: 32 turns at one lock for a 64 KiB `read`. Measured 2026-12-01 on
+  all three filesystems alike: `seq_read` 4.0–4.9 times Linux (6.7 µs a
+  64 KiB call against 1.4–1.7 µs), `rand_read` 2.1–2.6 times, 4–7 times
+  with 4 copies; in `erofs_seq_read`'s run the lock was contended 7.0
+  million times, 3.4 s waited. Pages found and pinned for a whole call at
+  once, and a lookup that does not take the cache's one lock (a lock per
+  object, or lookups without a lock as Linux's `filemap_read`).
+- [ ] **Reads from the disk by several threads, and FAT32's in
+  sequence.** Measured 2026-12-01, not looked at yet: two threads reading
+  in sequence are slower than four (`native_seq_read_cold` 374–379 µs a
+  64 KiB call with 2 copies against 192–206 µs with 4, Linux 70 µs and
+  71–121 µs: 5.3–5.4 times, and 1.7–2.7 with 4; `vfat_seq_read_cold`
+  199–234 µs against 171 µs, 6.8–8.5 and 1.9–2.3 times), in both runs;
+  `vfat_seq_read_cold` with one copy is 1.8 times (45 µs against 25 µs,
+  where myfs's is 1.33); and EROFS's random reads from the disk with 4
+  copies are 1.9–2.2 times, though EROFS fills a page without its
+  volume's lock. The read-ahead of several sequences, or the I/O threads
+  (each starts up to eight requests and then waits for each: the
+  Planned task of NVMe requests ended through the completion core).
 - [ ] **Threads of one epoll instance woken one at a time**: a change
   wakes every thread waiting in `epoll_wait` on it; Linux's waits are
   exclusive, and it wakes the next only if events are left.
@@ -152,26 +179,45 @@ hold up these.
   walking component by component and a filesystem asked for one name in
   one directory. Today the VFS asks by whole paths, and each filesystem
   on a disk keeps the paths it looked up (`blockfs.Names`, 256 a volume,
-  all forgotten at any change).
+  all forgotten at any change), and myfs and EROFS read the inode again
+  each time.
+  - Measured 2026-12-01 (one copy): `native_lookup` 9.8–9.9 times Linux,
+    `native_stat` 11, `erofs_lookup` 6.6–7.5, `native_tree_walk` and
+    `erofs_tree_walk` 17, `vfat_tree_walk` 9.4, `native_lookup_cold`
+    6.1–6.8: random names in a directory of 10 000, or the 4368 entries
+    of a tree, are mostly not among the 256 ([development](development.md#storage-against-linux)).
+    The cold walks too, not profiled: `native_tree_walk_cold` 2.2–2.4,
+    `erofs_tree_walk_cold` 2.8.
 - [ ] **myfs: a lock for each inode, and readers of its tree in
   parallel.** One mutex for the whole volume today; reads of cached file
   data no longer take it, but lookups, `stat`, listings, filling pages
   not yet cached and every change take turns. Needs the tree's nodes in
   memory shared by readers, the volume's buffers per caller, and an order
-  of inode locks for `rename`. Measure first, with the storage benchmarks
-  run again (Testing).
+  of inode locks for `rename`.
+  - Measured 2026-12-01, with 4 copies against Linux's ext4:
+    `native_lookup` 126–128 times, `native_stat` 109–140, `native_create`
+    12–17, `native_unlink` 6.7–7.5, `native_seq_write` 4.8–5.0,
+    `native_rand_write` 2.8–2.9, and random reads from the disk
+    (`native_rand_read_cold`) 4.1–5.2, as a page not yet cached is filled
+    under the volume's lock, held across the read from the disk
+    (`myfsfs.objectRead`). With one copy each is 1.1 to 11 times. In the
+    profile of `native_lookup` the mutex is 26% of the samples and 56% is
+    idle ([development](development.md#storage-against-linux)).
 - [ ] **myfs's `fsync` as fast as ext4's**: `native_fsync_append` (512
-  bytes appended and synced) 1.9–2.0 ms against ext4's 0.90–0.93 ms, and
-  4.6 ms against 1.7–1.9 ms with 4 threads (2026-11-30). The time is the
-  disk's: a commit writes the data and the changed tree, flushes, writes
-  the superblock and flushes again, and several threads' commits go one
-  after another. To do: the commit's writes in flight together, the
+  bytes appended and synced) 1.46–1.49 ms against ext4's 0.85–0.87 ms
+  (1.7 times), and 2.9 ms against 1.9 ms with 4 threads (1.5 times;
+  2026-12-01; on 2026-11-30 2.0–2.2 and 2.4–2.8 times). The time was the
+  disk's on 2026-11-30 (not profiled again): a commit writes the data
+  and the changed tree, flushes, writes the superblock and flushes
+  again, and several threads' commits go one after another. To do: the commit's writes in flight together, the
   superblock with FUA instead of a second flush where the device has it,
   and commits of several threads joined (group commit). (myfs commits the
   whole volume and copies data on write; ext4 journals metadata only.)
 - [ ] **Where the tail of myfs's `create` comes from**: 97 µs on average
   with a 99th percentile of 22 µs, so a few take milliseconds (a commit
   every 8 MiB, or write-back, under the volume's lock; 2026-11-30).
+  Smaller on 2026-12-01: 10.2–10.7 µs on average, 9.9–10.0 µs at the 99th
+  percentile; `native_create` is 3.2–3.6 times ext4's with one copy.
 - [ ] **myfs's free-space bitmaps read as needed**, through the page
   cache, not whole into memory at mount (two bitmaps of a bit per block:
   2 × 3.2 MiB for 100 GiB).
@@ -189,6 +235,15 @@ hold up these.
   `compressed_full` and `compressed_compact`, compressed tails and
   fragments), tested against `mkfs.erofs -z` images. Today a compressed
   inode is refused (`error.Compressed`, `ENOENT` through the VFS).
+- [ ] **EROFS: lookups without the volume's mutex.** The volume never
+  changes, yet each call into it takes turns at one mutex: `erofs_lookup`
+  is 6.6–7.5 times Linux with one copy and 73–84 times with 4
+  (2026-12-01). Readers of an image need no lock against each other
+  beyond the caches they share (`erofsfs.zig`).
+- [ ] **EROFS: read-ahead by file** (`filemap.Fs.ahead`, as myfs and
+  FAT32 have): `erofs_seq_read_cold` is 4.1–4.3 times Linux (63 µs a
+  64 KiB call against 15 µs; myfs's is 1.33) with only the device's own
+  look for sequences (2026-12-01).
 - [ ] **EROFS: devices, FIFOs and sockets of an image through the VFS**
   (the reader reads them; the VFS has no nodes for them outside `/dev`),
   and `EIO` rather than `ENOENT` for a file of a damaged or compressed
@@ -209,9 +264,28 @@ hold up these.
   `noatime`, and a directory keeps the time it was made).
 - [ ] **FAT32: names ending in a dot or a space** taken as Linux's `vfat`
   takes them (the dots and spaces dropped); refused with `EINVAL` today.
-- [ ] **FAT32's `fsync`**: `vfat_fsync_append` 1.4 ms against Linux's
-  0.85–0.92 ms (2026-11-30); the time is the disk's (write-back a page at
-  a time then; look again after the run of the benchmarks).
+- [ ] **FAT32's `fsync`**: `vfat_fsync_append` 1.33 ms against Linux's
+  0.76 ms, 1.75 times, and 1.4–1.5 times with 4 threads (2026-12-01;
+  1.5–1.6 on 2026-11-30, when the time was the disk's and write-back went
+  a page at a time). Not profiled again.
+- [ ] **FAT32's directories: a name found without scanning and decoding
+  the whole directory.** A lookup the cache of paths does not have
+  (`blockfs.Names`) reads the directory from its start and turns every
+  entry's short name and date into what a lookup returns before it
+  compares (`fat32.Volume.scan`, `putShortChar`, `shortName`: 67% of
+  `vfat_lookup`'s samples). Measured 2026-12-01 in a directory of 10 000:
+  `vfat_lookup` 369 times Linux (1275–1293 with 4 copies), `vfat_stat` 95
+  (416–419), `vfat_unlink` 85–87 (101–104); the first lookup is already
+  faster than Linux's (`vfat_lookup_cold` 0.36), where Linux's dentry
+  cache answers every later one. Compare the name's bytes on the disk
+  before decoding anything, and keep a large directory's names hashed
+  while the volume does not change.
+- [ ] **FAT32: a page not yet cached filled without the volume's lock
+  held across the read from the disk** (`fatfs.objectRead`): random reads
+  from the disk with 4 copies are 4.9–5.0 times Linux (1.1–1.3 with one;
+  2026-12-01), each thread's miss waiting for the others'. With 4 copies
+  `vfat_rand_write` is 2.0–2.5 times and `vfat_create` 1.65–1.72, every
+  change taking the same lock.
 
 ## Networking
 
@@ -587,12 +661,6 @@ hold up these.
 
 *Planned*
 
-- [ ] **The storage benchmarks run again against Linux** after the files'
-  pages, the caches of paths, FAT32's runs and the read-ahead by file of
-  2026-12-01 (`native_*`, `vfat_*`, `erofs_*`; cached and cold; 1, 2 and 4
-  threads), the new numbers beside the old in
-  [development](development.md#storage-against-linux), and a task for
-  every gap still above 1.5 times.
 - [ ] **The QEMU scenarios under UEFI (OVMF) too**: CI boots them with
   legacy BIOS only.
 
