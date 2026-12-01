@@ -1906,9 +1906,24 @@ pub fn Cache(comptime Env: type) type {
                 const len = @min(PAGE_SIZE - at, data.len - done);
                 const held = c.env.lock();
                 if (any) c.balanceAny(held);
-                const got = c.getPage(held, o, pos / PAGE_SIZE, at == 0 and len == PAGE_SIZE, 1) catch |e| {
-                    c.env.unlock(held);
-                    return e;
+                var waits: usize = 0;
+                const got = while (true) {
+                    break c.getPage(held, o, pos / PAGE_SIZE, at == 0 and len == PAGE_SIZE, 1) catch |e| {
+                        // A cache full of pages only the write-back thread
+                        // may write (files' own): it writes the oldest back
+                        // and this writer, which holds no filesystem's
+                        // lock, waits for them (as `fill`).
+                        const no_room = e == error.OutOfMemory or (e == error.Io and c.short());
+                        if (any and no_room and c.dirtyNow() != 0 and waits < FILL_WAITS) {
+                            waits += 1;
+                            c.starved = true;
+                            c.env.kick();
+                            c.env.wait();
+                            continue;
+                        }
+                        c.env.unlock(held);
+                        return e;
+                    };
                 };
                 c.env.unlock(held);
                 @memcpy(c.env.bytes(got.e.page)[at..][0..len], data[done..][0..len]);
