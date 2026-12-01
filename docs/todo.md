@@ -38,21 +38,26 @@ and its notes, is this file at the tag `v0.1.0`
 
 ## Next
 
-1. **The I/O core as completions**, whole and in one go, with the NVMe
+1. **Pseudo-terminals** ([Programs and
+   compatibility](#programs-and-compatibility)). Decided 2026-12-01: now,
+   before the rest.
+2. **The I/O core as completions**, whole and in one go, with the NVMe
    driver's requests and the page cache's writing side on it
    ([I/O core](#io-core-and-the-page-cache)). Decided 2026-11-30 as the
    first work after 0.1.
-2. **Profiles, and the sandboxing calls onto views and rights**: the
-   Planned tasks of [Views, rights and profiles](#views-rights-and-profiles).
-   They come before any graphical program does.
-3. **A research session before the desktop**: whose programs run there
-   (unmodified Linux programs through Wayland, MyOS's own, or both), what a
-   terminal is (pseudo-terminals; Ghostty-like terminals as goals to
-   weigh), and what drives the screen. Its result decides the
-   [Desktop](#desktop) tasks, which come last.
+3. **Profiles, and the sandboxing calls onto views and rights** (the
+   Planned tasks of [Views, rights and profiles](#views-rights-and-profiles)),
+   **together with the desktop's groundwork** (the framebuffer
+   write-combining, the KMS core, input devices: [Desktop](#desktop),
+   *Groundwork*), so the profiles have a display and input devices to
+   grant. Decided 2026-12-01. They come before any graphical program does.
+4. **The desktop**, the rest of [Desktop](#desktop), as the research of
+   2026-12-01 decided it ([research](research.md#graphics-and-the-desktop)):
+   Debian's compositors without a GPU first, then the GPU, then a
+   compositor of MyOS's own.
 
 The other Planned tasks of each area fit in between, where they do not
-hold up these three.
+hold up these.
 
 ---
 
@@ -364,6 +369,15 @@ hold up these three.
   launcher applies at `execve` (pledge's vocabulary), with ready ones for
   ".NET app", "Go server" and "command". A graphical program is started
   through one.
+  - Decided 2026-12-01 ([research](research.md#graphics-and-the-desktop)):
+    also a "graphical app" profile (one Wayland connection, made and
+    tagged by the launcher through `security-context-v1`; a render node
+    only if the GPU is granted; no input devices) and a "compositor"
+    profile (the primary DRM node and the input devices; no network).
+- [ ] **Rights taken back from a running process**: a right on a
+  descriptor that the one who gave it can revoke, so a compositor's
+  display and input devices can be taken away at a seat switch (Linux:
+  DRM master dropped, `EVIOCREVOKE`), and a grant withdrawn generally.
 - [ ] **Linux's self-sandboxing calls onto views and rights**, for
   programs that confine themselves: Landlock (`landlock_create_ruleset`
   and the rest) onto views, seccomp filters onto rights. Denials are clean
@@ -469,6 +483,15 @@ hold up these three.
 
 *Planned*
 
+- [ ] **Pseudo-terminals** (Next 1): `/dev/ptmx` and a `devpts`
+  filesystem at `/dev/pts`, as Linux's (`TIOCGPTN`, `TIOCSPTLCK`,
+  `TIOCGPTPEER`, glibc's `posix_openpt`/`grantpt`/`unlockpt`/`ptsname`),
+  the console's line discipline (`tty_core.zig`) shared, with controlling
+  terminals, job control, window sizes (`TIOCSWINSZ`, `SIGWINCH`) and
+  hang-up when the master closes. Needed by ssh, tmux, `script`,
+  `expect`, test harnesses and every terminal emulator. Tested with a
+  fixture that drives a shell through one; Debian's `script` and tmux as
+  the check that real programs agree.
 - [ ] **The real `curl`** in place of `app/bin/curl.zig` (HTTP/1.0 GETs, no
   TLS), installed as the C library is (`tools/add-glibc/fetch.sh`:
   Debian's packages pinned by checksum, outside the repository), with the
@@ -575,46 +598,88 @@ hold up these three.
 
 ## Desktop
 
-Last, after the research session of [Next](#next), whose answers may
-change these tasks.
+As decided on 2026-12-01 ([research](research.md#graphics-and-the-desktop)):
+Wayland is the only display protocol, MyOS's own programs included;
+Debian's compositors run first, unmodified, and a compositor of MyOS's own
+in Zig follows; QEMU's virtio-gpu is driven in the kernel and real GPUs
+by drivers that are processes; NVIDIA's (Turing on) is the first real
+GPU. Not goals for now: KDE Plasma and GNOME as desktops (their
+programs run as programs), X11 window managers (X11 programs run through
+Xwayland).
 
 **Done when:** several user programs show windows and are used through
 them, and a graphical terminal runs.
 
-*Graphics*
+*Groundwork* (Next 3, with the profiles)
 
 - [ ] **The framebuffer mapped write-combining** (through the PAT), not
   with ordinary caching: the usual setting, and much faster for drawing
   ([research](research.md)).
-- [ ] **Framebuffer information through a safe userspace interface.**
-- [ ] **Pixel, rectangle, image and text rendering.**
-- [ ] **Back-buffering and a display update mechanism.**
-- [ ] **A basic software renderer.**
-- [ ] **Rendering tested on the host against reference images.**
+- [ ] **A KMS core with Linux's uAPI**: `/dev/dri/card0` with DRM master,
+  atomic commits and the legacy calls libdrm still uses, dumb buffers,
+  `dma-buf` export, `/sys/class/drm`. Its first device the firmware's
+  framebuffer (as Linux's `simpledrm`); the kernel still draws a panic
+  over whatever the compositor showed. Tested by a program that sets a
+  mode and draws, the screen (QEMU's `screendump`) compared with
+  reference images.
+- [ ] **Input devices as evdev**: `/dev/input/event*` with the `EVIOC*`
+  calls libinput uses, `/sys/class/input`; virtio-input first (a
+  keyboard and a tablet), a PS/2 mouse beside the keyboard. Tested with
+  events injected through QEMU's monitor.
 
-*Input*
+*A first desktop, without a GPU*
 
-- [ ] **Generic keyboard and pointer events to userspace.**
-- [ ] **A mouse** (PS/2 or USB).
-- [ ] **Pointer coordinates and button states tracked.**
-- [ ] **Focus and event routing.**
-- [ ] **Event delivery and focus tested** with injected input events.
+- [ ] **The seat and the devices found**: `seatd` and `libudev-zero`,
+  unmodified, the devices given to the compositor through its profile,
+  and devices coming and going announced as Linux does (a
+  `NETLINK_KOBJECT_UEVENT` socket, the `uevent` files).
+- [ ] **Debian's graphical packages installed** as the C library is
+  (`tools/add-glibc/`: pinned by checksum, outside the repository):
+  wlroots, sway or labwc, River, foot, fontconfig and fonts.
+- [ ] **sway or labwc running** with foot in it, on the KMS core and
+  evdev, rendering with pixman. Tested by a scripted Wayland client and
+  `screendump`.
+- [ ] **Xwayland** for X11 programs, under Debian's compositors.
+- [ ] **D-Bus**, unmodified, when the first program asks for it.
 
-*Window system*
+*The GPU*
 
-- [ ] **A basic userspace compositor and window manager.**
-- [ ] **Windows created and destroyed, with decorations.**
-- [ ] **Movement, resizing, overlap and focus.**
-- [ ] **Window buffers in shared memory**: `memfd_create` and `MAP_SHARED`
-  are there, passed to the compositor as descriptors.
-- [ ] **IPC for graphical clients over Unix-domain sockets**, descriptors
-  passed with `SCM_RIGHTS` and narrowed by their rights, the compositor
-  waiting on input and clients through `epoll`'s per-object wait lists.
-- [ ] **A graphical terminal and a minimal desktop and launcher.**
-- [ ] **A simple editor or file viewer.**
-- [ ] **Window management and graphical IPC tested** with scripted
-  clients, checking framebuffer output.
+- [ ] **virtio-gpu, the display**: its 2D side under the KMS core, with
+  several outputs, a size that follows QEMU's window, EDID and hotplug.
+- [ ] **Mesa's CPU renderers for clients** (llvmpipe, lavapipe): GTK4
+  programs and Ghostty. Find out whether Ghostty's `dma-buf`s need a
+  kernel device (Linux's `udmabuf`).
+- [ ] **virtio-gpu, the 3D side**: Linux's `virtgpu` uAPI (about a dozen
+  ioctls), GEM handles, `dma-buf`, sync objects and `sync_file`s
+  (explicit sync first; the implicit side only as far as Mesa needs it),
+  so Mesa's virgl, Venus (and Zink on it) and DRM native contexts run
+  unmodified. Find out whether CI can test it without a GPU
+  (virglrenderer on the host's lavapipe).
+- [ ] **Devices served by processes**: a process given a device's MMIO
+  and interrupts, its DMA confined by the IOMMU (VT-d first, which QEMU
+  emulates; AMD-Vi), and the ioctls on its device node forwarded to it,
+  so programs still see Linux's uAPI. For real GPUs first, and any driver
+  after.
+- [ ] **NVIDIA's GPUs from Turing (RTX 20) on**, as such a process: a thin
+  driver over the GSP firmware (as Linux's Nova; Haiku's port of NVIDIA's
+  open kernel module is the other reference), Mesa's NVK on top. Needs a
+  machine with such a card to test on.
+- [ ] **GPU memory charged to the process** that made it, and a GPU hang
+  reset for the context that caused it.
 
+*MyOS's own compositor*
+
+- [ ] **A compositor of MyOS's own in Zig**, the default once it is
+  ready: Wayland to programs, `river-window-management-v1` to window
+  managers (River's run on it), Xwayland, its rendering tested on the
+  host against reference images. It refuses what a program's profile does
+  not allow (screen capture, global grabs, virtual input, surfaces over
+  everything) and draws a mark no client can on prompts and the chooser.
+- [ ] **The file chooser as a powerbox**: a trusted chooser that adds the
+  chosen file to the program's view, through a right only it holds ("add
+  to another process's view").
+- [ ] **A launcher, and a simple editor or file viewer**, as the desktop's
+  first programs of MyOS's own.
 ---
 
 ## Development rules
