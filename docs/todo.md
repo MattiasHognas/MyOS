@@ -38,12 +38,11 @@ and its notes, is this file at the tag `v0.1.0`
 
 ## Next
 
-1. **The I/O core as completions**, whole and in one go, with the NVMe
-   driver's requests and the page cache's writing side on it
-   (and a cached read without the cache's one lock for every page, which
-   the same rewrite touches: decided 2026-12-01)
-   ([I/O core](#io-core-and-the-page-cache)). Decided 2026-11-30 as the
-   first work after 0.1.
+1. **The page cache's writing side** on the completion core
+   ([I/O core](#io-core-and-the-page-cache)): the rest of the I/O core's
+   work decided 2026-11-30 as the first after 0.1 (the completion core,
+   the NVMe requests on it and the cached read without the cache's one
+   lock were done 2026-12-01).
 2. **A first boot on a real machine**: the Planned tasks of
    [Hardware and platform](#hardware-and-platform) (reboot and shutdown,
    USB keyboards and mice, a real network card, booting without an HPET,
@@ -69,19 +68,6 @@ hold up these.
 
 *Planned*
 
-- [ ] **The I/O core as completions.** An operation on a socket, pipe or
-  file is a request that ends in a callback, and a readiness change is one
-  such event; `epoll` and `poll` are built on it ([beyond
-  Linux](design-beyond-linux.md), decision 2).
-  - Decided 2026-11-30: done whole, in one go (sockets, pipes, files, the
-    disk, `epoll` and `poll` on top), as the first work after 0.1, not in
-    parts. Sized then: about 15 000 lines in 15 files and 60 to 70 places
-    that wait (the disk alone: about 3 500 lines, 14 places). Timeouts,
-    signals and cancelling a request that is ending are the hard part,
-    and `epoll`'s exact edges are built on it again.
-- [ ] **NVMe requests ended through the completion core**, as the
-  network's are: today an I/O thread starts up to eight commands and then
-  waits for each (`pagecache.ioThread`, `nvme.startPages`).
 - [ ] **The page cache's writing side**: `write` into a file's pages only,
   the filesystem told at write-back or `fsync` (Linux's delayed
   allocation), on myfs and FAT32. Until then `write` puts the bytes in the
@@ -93,21 +79,33 @@ hold up these.
     and the crash replay's promises with them; an error found after
     `write` returned kept for the next `fsync` or `close` of that
     descriptor.
+  - Left for a work of its own on 2026-12-01, when the completion core
+    was built without it. What it needs, as found then: every regular
+    file written through its object (`myfsfs.objectFor` at the first
+    `write`, as at the first `read`); the object's size the file's while
+    it is larger than the volume's, and the modification time kept with
+    it until write-back (`size`, `meta`, `stat` read them); the
+    write-back (`objectWrite`) growing the file in the volume up to the
+    object's size and setting the time the write had; every commit
+    (committer, `fsync`, `syncfs`, `sync`, unmount, `much_blocks`)
+    preceded by the write-back of every object with dirty pages, not
+    only mapped ones (`writeBackObjects`), so that a commit still holds
+    everything written before it; a file whose inode is freed (orphan
+    released, `unlink` of a closed file) has its object's pages thrown
+    away before any write-back can reach the freed inode; room reserved
+    per page newly dirtied (myfs writes copy-on-write, so an overwrite
+    needs room too, and tree nodes on top) and given back at write-back;
+    `truncate` and `fallocate` with an object larger than the volume's
+    file; an error sequence per object, recorded per open file, for
+    `fsync` and `close`. FAT32: clusters chosen at write-back in its
+    rules' order (data, then the FAT, then the entry). The persist
+    scenario and `crash-replay --myfs` are the check, with the
+    `tests/kernel/myfs_persist.zig` promises unchanged.
   - The baseline, 2026-12-01 ([development](development.md#storage-against-linux)):
     `native_seq_write` 3.0–3.1 times Linux's ext4 (4.8–5.0 with 4
     copies), `native_rand_write` 1.6 (2.8–2.9), `native_rand_write_cold`
     2.65, `native_create` 3.2–3.6 (12–17), `vfat_rand_write` 1.8
     (2.0–2.5), `vfat_rand_write_cold` 1.35–1.52.
-- [ ] **A cached read without the cache's one lock for every page.**
-  `pagecache_core.readPlain` finds and pins each page under the cache's
-  spinlock (`cached_pages`), copies it, and takes the lock again to unpin
-  it: 32 turns at one lock for a 64 KiB `read`. Measured 2026-12-01 on
-  all three filesystems alike: `seq_read` 4.0–4.9 times Linux (6.7 µs a
-  64 KiB call against 1.4–1.7 µs), `rand_read` 2.1–2.6 times, 4–7 times
-  with 4 copies; in `erofs_seq_read`'s run the lock was contended 7.0
-  million times, 3.4 s waited. Pages found and pinned for a whole call at
-  once, and a lookup that does not take the cache's one lock (a lock per
-  object, or lookups without a lock as Linux's `filemap_read`).
 
 *When needed*
 
@@ -121,8 +119,25 @@ hold up these.
   where myfs's is 1.33); and EROFS's random reads from the disk with 4
   copies are 1.9–2.2 times, though EROFS fills a page without its
   volume's lock. The read-ahead of several sequences, or the I/O threads
-  (each starts up to eight requests and then waits for each: the
-  Planned task of NVMe requests ended through the completion core).
+  (since 2026-12-01 they wait for no request they could start: measure
+  again first).
+- [ ] **Sockets' receives as requests that carry the bytes**: a TCP or
+  Unix-domain `recv` that waits is ended with "something changed" and
+  copies itself (`io.waitKillable`), as the terminal's and inotify's do;
+  a pipe's and an eventfd's are ended with their bytes. Once a benchmark
+  shows the second look, the segment's data handed to the request
+  (`MSG_PEEK`, `MSG_WAITALL`, `SO_RCVLOWAT` and the window a read opens
+  are what make it more than a copy).
+- [ ] **A page cache's waiter woken only by what it waits for**: a
+  thread waiting for a busy page, a request or a page's pins sleeps on
+  one queue of the cache's, which every such change wakes
+  (`pagecache.Env.busy`); a request's own queue (`io.Queue`) for each.
+- [ ] **NVMe commands a thread waits for on the completion core too**:
+  the driver's waiting calls (`nvme.read`, `write`, `flush`, the admin
+  commands, the requests the page cache cannot start) still sleep on a
+  queue per command ID and watch their own time (`waitFor`, `stalled`);
+  a request of their own ended by the interrupt, with the watchdog's
+  timeouts, would leave one way.
 - [ ] **Threads of one epoll instance woken one at a time**: a change
   wakes every thread waiting in `epoll_wait` on it; Linux's waits are
   exclusive, and it wakes the next only if events are left.
