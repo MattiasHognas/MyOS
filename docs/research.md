@@ -220,7 +220,7 @@ the kernel fault on user addresses unless RFLAGS.AC is set, as SMAP does. In
 Linux 6.19, mostly off by default; corner cases fixed for 7.1. The maintainers
 call it a generic defence against side channels on kernel addresses.
 
-*For MyOS:* **adopt** in [13](todo.md#13-long-term--optional). We already keep
+*For MyOS:* **adopt**: a task under [Hardening](todo.md#hardening). We already keep
 user access inside one `stac`/`clac` section, and we have no vsyscall page or
 firmware runtime calls, which are what made it hard for Linux.
 
