@@ -1006,7 +1006,8 @@ Off the critical path (programs can ship in the initrd). It does not depend on m
 
 
 ### 11.10 Version 0.1.0
-- [ ] Bump the version to 0.1.0 once milestone 9, networking (12) and persistent storage (11) are all done (decided 2026-11-28): the first release in which stock .NET apps run, serve over the network and keep their data.
+- [x] Bump the version to 0.1.0 once milestone 9, networking (12) and persistent storage (11) are all done (decided 2026-11-28): the first release in which stock .NET apps run, serve over the network and keep their data.
+  - Done 2026-12-01: `VERSION` is `0.1`, so the release made when this reaches `main` is `0.1.0` (`scripts/next-version.sh`). Every task of milestones 1 to 9, 11 and 12 is ticked; what was found on the way and is not needed for it is in 13.
 
 ---
 

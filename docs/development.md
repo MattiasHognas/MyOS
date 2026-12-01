@@ -551,12 +551,13 @@ Nothing is tagged by hand.
   the `VERSION` file; `<patch>` is one more than the highest existing tag
   `v<major>.<minor>.*`, starting at 0 (`scripts/next-version.sh`, tested by
   `scripts/test-next-version.sh`).
-- **Automatic part**: the patch number. With `VERSION` at `0.0`, releases are
-  `0.0.0`, `0.0.1`, `0.0.2`, ... with no manual step.
+- **Automatic part**: the patch number. With `VERSION` at `0.1`, releases are
+  `0.1.0`, `0.1.1`, `0.1.2`, ... with no manual step.
 - **Bumping the minor or major number**: change the one line in `VERSION`
-  (for example from `0.0` to `0.1`) and push it to `main` like any other
-  change. That push is released as `0.1.0`, and the patch number counts up
-  from there. Versions below 1.0 are published as pre-releases.
+  (for example from `0.1` to `0.2`) and push it to `main` like any other
+  change. That push is released as `0.2.0`, and the patch number counts up
+  from there. (`0.1` since 2026-12-01: the first in which stock .NET
+  programs run, serve over the network and keep their data.) Versions below 1.0 are published as pre-releases.
 - **Contents**: `myos-<version>.iso` (BIOS and UEFI, built with
   `-Doptimize=ReleaseSafe`), `myos-<version>-kernel.elf` (the same kernel
   with symbols, for backtraces) and `SHA256SUMS`. The release notes list the
