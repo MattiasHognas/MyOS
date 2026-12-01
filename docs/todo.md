@@ -41,6 +41,12 @@ and its notes, is this file at the tag `v0.1.0`
 
 ## Next
 
+- **Storage performance**, each measured before and after, in this order: a
+  cache of names in the VFS, myfs's lock for each inode, FAT32's directory
+  lookups without scanning, one reader of cached pages ([Storage and
+  filesystems](#storage-and-filesystems), [I/O core](#io-core-and-the-page-cache)).
+  Decided 2026-12-01: after the I/O core, since metadata (lookups, `stat`,
+  creating files) is where MyOS is furthest behind Linux.
 - **Compatibility checks with real programs**: Debian's `script` and tmux on
   the pseudo-terminals, and a static busybox ([Programs and
   compatibility](#programs-and-compatibility)). Decided 2026-12-01: early,
@@ -69,6 +75,16 @@ hold up these.
 
 ## I/O core and the page cache
 
+*Planned*
+
+- [ ] **One reader of cached pages as fast as Linux's**: with the
+  cache's one lock gone from it (2026-12-01), one copy of `seq_read` is
+  still 4.5–4.9 times Linux (6.5–6.8 µs a 64 KiB call) and `rand_read`
+  2.1–2.5 ([development](development.md#storage-against-linux)); with 4
+  copies 2.5–3.6 (5.8 for myfs's `rand_read`). Profile `erofs_seq_read`
+  alone first: `readPlain`'s work a page, the read-ahead table's lock
+  once a call (`lookAhead`), the copy.
+
 *When needed*
 
 - [ ] **Reads from the disk by several threads, and FAT32's in
@@ -83,13 +99,6 @@ hold up these.
   volume's lock. The read-ahead of several sequences, or the I/O threads
   (since 2026-12-01 they wait for no request they could start: measure
   again first).
-- [ ] **One reader of cached pages as fast as Linux's**: with the
-  cache's one lock gone from it (2026-12-01), one copy of `seq_read` is
-  still 4.5–4.9 times Linux (6.5–6.8 µs a 64 KiB call) and `rand_read`
-  2.1–2.5 ([development](development.md#storage-against-linux)); with 4
-  copies 2.5–3.6 (5.8 for myfs's `rand_read`). Profile `erofs_seq_read`
-  alone first: `readPlain`'s work a page, the read-ahead table's lock
-  once a call (`lookAhead`), the copy.
 - [ ] **Sockets' receives as requests that carry the bytes**: a TCP or
   Unix-domain `recv` that waits is ended with "something changed" and
   copies itself (`io.waitKillable`), as the terminal's and inotify's do;
@@ -162,6 +171,19 @@ hold up these.
 
 *Planned*
 
+- [ ] **A cache of names in the VFS** (Linux's dentry cache), the VFS
+  walking component by component and a filesystem asked for one name in
+  one directory. Today the VFS asks by whole paths, and each filesystem
+  on a disk keeps the paths it looked up (`blockfs.Names`, 256 a volume,
+  all forgotten at any change), and myfs and EROFS read the inode again
+  each time.
+  - Measured 2026-12-01 (one copy): `native_lookup` 9.8–9.9 times Linux,
+    `native_stat` 11, `erofs_lookup` 6.6–7.5, `native_tree_walk` and
+    `erofs_tree_walk` 17, `vfat_tree_walk` 9.4, `native_lookup_cold`
+    6.1–6.8: random names in a directory of 10 000, or the 4368 entries
+    of a tree, are mostly not among the 256 ([development](development.md#storage-against-linux)).
+    The cold walks too, not profiled: `native_tree_walk_cold` 2.2–2.4,
+    `erofs_tree_walk_cold` 2.8.
 - [ ] **Writing a large file as fast as Linux's ext4**: `native_seq_write`
   3.7 times Linux with one copy (72.8 µs a 64 KiB call against 19.7 µs)
   and 3.6 with four (235 µs against 65 µs), measured 2026-12-01 after the
@@ -229,19 +251,6 @@ hold up these.
 
 *When needed*
 
-- [ ] **A cache of names in the VFS** (Linux's dentry cache), the VFS
-  walking component by component and a filesystem asked for one name in
-  one directory. Today the VFS asks by whole paths, and each filesystem
-  on a disk keeps the paths it looked up (`blockfs.Names`, 256 a volume,
-  all forgotten at any change), and myfs and EROFS read the inode again
-  each time.
-  - Measured 2026-12-01 (one copy): `native_lookup` 9.8–9.9 times Linux,
-    `native_stat` 11, `erofs_lookup` 6.6–7.5, `native_tree_walk` and
-    `erofs_tree_walk` 17, `vfat_tree_walk` 9.4, `native_lookup_cold`
-    6.1–6.8: random names in a directory of 10 000, or the 4368 entries
-    of a tree, are mostly not among the 256 ([development](development.md#storage-against-linux)).
-    The cold walks too, not profiled: `native_tree_walk_cold` 2.2–2.4,
-    `erofs_tree_walk_cold` 2.8.
 - [ ] **myfs's `fsync` as fast as ext4's**: `native_fsync_append` (512
   bytes appended and synced) 1.46–1.49 ms against ext4's 0.85–0.87 ms
   (1.7 times), and 2.9 ms against 1.9 ms with 4 threads (1.5 times;
