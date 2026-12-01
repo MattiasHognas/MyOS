@@ -3019,6 +3019,68 @@ fn nvmeLostCompletion() TestError!void {
     try expectFootprint(memory);
 }
 
+/// Requests nobody waits for (`nvme.startPages`: the page cache's, started
+/// by an I/O thread): a status that allows another try is sent again from
+/// the interrupt; a lost completion is found by the watchdog, the command
+/// aborted, then the controller reset and the command sent again by the
+/// reset; the reader waiting for the page gets it whole each time.
+fn nvmeStartedRecovery() TestError!void {
+    const nvme = helpers.nvme_driver;
+    const cache = root.kernel.pagecache;
+    const d = helpers.blockDevice("nvme0n1") orelse return error.Failed;
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    const memory = helpers.footprint();
+    {
+        const o = cache.openDevice(d) orelse return error.Failed;
+        const old = nvme.timeout_ms;
+        nvme.timeout_ms = 100;
+        defer nvme.timeout_ms = old;
+        // A page of the scratch blocks, its first block a page's.
+        const page: u64 = (scratch_first + 4000 + 7) / 8;
+        const lba = page * 8;
+        const b = page_buf[0..];
+        for ([_]u64{ 91, 92 }) |seed| {
+            helpers.diskPattern(b, lba, seed);
+            d.write(lba, 8, b) catch return error.Failed;
+            _ = cache.forget(o, page, 1);
+            const retries = nvme.retries.load(.monotonic);
+            const resets = nvme.resets.load(.monotonic);
+            const aborts = nvme.aborts.load(.monotonic);
+            const rounds = nvme.watchdog_rounds.load(.monotonic);
+            const started = cache.stats().started;
+            if (seed == 91) {
+                nvme.injectFault(.fail, lba, 1, 0x281); // unrecovered read error, may be retried
+            } else nvme.injectFault(.lose, lba, 1, 0);
+            const began = root.kernel.clock.nanos();
+            cache.prefetch(o, page, 1);
+            @memset(b, 0xEE);
+            _ = cache.read(o, page * 4096, b) catch return error.Failed;
+            const took = root.kernel.clock.nanos() - began;
+            try checkAt(@src(), helpers.isDiskPattern(b, lba, seed));
+            try checkAt(@src(), nvme.faultsLeft() == 0);
+            try checkAt(@src(), cache.stats().started > started);
+            if (seed == 91) {
+                try checkAt(@src(), nvme.retries.load(.monotonic) == retries + 1);
+                try checkAt(@src(), nvme.resets.load(.monotonic) == resets);
+            } else {
+                // Its time up: an abort; up again: the reset, which sent it again.
+                if (took < 200 * std.time.ns_per_ms or took > 5 * std.time.ns_per_s) {
+                    report("the lost read took (ms):", took / std.time.ns_per_ms);
+                    return error.Failed;
+                }
+                try checkAt(@src(), nvme.aborts.load(.monotonic) == aborts + 1);
+                try checkAt(@src(), nvme.resets.load(.monotonic) == resets + 1);
+                try checkAt(@src(), nvme.watchdog_rounds.load(.monotonic) > rounds);
+            }
+        }
+        try checkAt(@src(), !nvme.failed() and nvme.busMastering());
+        _ = cache.dropAll();
+        try marksIntact();
+    }
+    try expectFootprint(memory);
+}
+
 /// The controller reset while eight threads have commands in flight:
 /// theirs are sent again, and every one reads back what it wrote
 /// (`helpers.nvmeResetUnderLoad`).
@@ -4240,6 +4302,7 @@ fn runCases() noreturn {
         .{ .name = "NVMe from several threads at once: own blocks, own patterns, several commands in flight", .func = nvmeParallel },
         .{ .name = "NVMe: a status that allows it is sent again; Do Not Retry, or too many tries, is one error", .func = nvmeStatusRetry },
         .{ .name = "NVMe: a lost completion times out, is aborted, the controller reset and the command sent again", .func = nvmeLostCompletion },
+        .{ .name = "NVMe: requests nobody waits for: sent again from the interrupt, a lost one aborted and the controller reset by the watchdog, the reader given its page", .func = nvmeStartedRecovery },
         .{ .name = "NVMe: the controller reset while eight threads have commands in flight; all sent again, nothing lost", .func = nvmeResetUnderLoad },
         .{ .name = "NVMe: a queue pair per CPU, every CPU at once, completions on the CPU", .func = nvmePerCpu },
         .{ .name = "NVMe: a command that never starts fails after the retries, with one error; the controller stays", .func = nvmeNeverCompletes },

@@ -100,10 +100,32 @@ pub const IoError = error{ OutOfRange, BadBuffer, Io, ReadOnly, NoDevice };
 pub const Error = IoError || error{OutOfMemory};
 
 /// What has pages: the interface every cached object has.
-/// What is kept of a request between `Backing.Ops.start` and `finish` by
+/// What is kept of a request between `Backing.Ops.start` and its end by
 /// whoever makes it (a block device's driver: `block.device.Pending`,
 /// the same eight words).
 pub const Pending = extern struct { words: [8]u64 = @splat(0) };
+
+/// A request started without waiting (`Backing.Ops.start`): how its end
+/// is told, and room for whoever is below. The block layer's
+/// `block.device.Ending`, the same words (so this file imports nothing).
+pub const Ending = extern struct {
+    /// Called once when the request has ended, perhaps in an interrupt
+    /// handler: with 0 or an error's code (`errorOf`).
+    done: *const fn (e: *Ending, code: u16) callconv(.c) void,
+    driver: Pending = .{},
+};
+
+/// The error an `Ending` is told by its code (`block.device.codeOf`).
+pub fn errorOf(code: u16) IoError!void {
+    return switch (code) {
+        0 => {},
+        1 => error.OutOfRange,
+        2 => error.BadBuffer,
+        4 => error.ReadOnly,
+        5 => error.NoDevice,
+        else => error.Io,
+    };
+}
 
 /// What `Backing.Ops.unmap` did.
 pub const Unmapped = enum { gone, referenced };
@@ -146,14 +168,13 @@ pub const Backing = struct {
         /// (an object read in runs).
         ahead: ?*const fn (ctx: *anyopaque, first: u64, n: u64) void = null,
         /// Start the request `read_pages` (or, with `write`, `write_pages`)
-        /// would make and return without waiting for it; `finish` waits
-        /// and says how it ended. `p` is the request's, for whoever is
-        /// below to keep what it needs. The pages stay as they are until
-        /// `finish` has returned. An error: not started, and the request
-        /// is made the waiting way. Null, both or neither: every request
-        /// of the object waits (`Cache.performMany`).
-        start: ?*const fn (ctx: *anyopaque, first: u64, pages: []const *const Page, write: bool, p: *Pending) IoError!void = null,
-        finish: ?*const fn (ctx: *anyopaque, p: *Pending) IoError!void = null,
+        /// would make and return without waiting for it: it is ended once,
+        /// through `e.done`, wherever it ends (the driver's interrupt),
+        /// and the thread that started it waits for nothing. The pages
+        /// stay as they are until then. An error: not started (`done` not
+        /// called), and the request is made the waiting way. Null: every
+        /// request of the object waits (`Cache.performMany`).
+        start: ?*const fn (ctx: *anyopaque, first: u64, pages: []const *const Page, write: bool, e: *Ending) IoError!void = null,
         /// Fill `pages` with the object's pages from `first` on, as one
         /// request (what is past the end reads as zeroes). Null: the
         /// object is read a page at a time, on the reader's own stack.
@@ -206,8 +227,13 @@ pub const Run = struct {
     batch_next: ?*Run = null,
     /// The environment's, for its queue.
     next: ?*Run = null,
-    /// Between `Backing.Ops.start` and `finish` (`performMany`).
-    pending: Pending = .{},
+    /// Started without waiting (`Backing.Ops.start`): how its end is told
+    /// (`Cache.runEnded`), and the cache it is of.
+    ending: Ending = .{ .done = undefined },
+    owner: ?*anyopaque = null,
+    /// It failed once started that way: made the waiting way now, which
+    /// tries its pages one at a time.
+    waiting_way: bool = false,
 
     /// What a request does: read pages, write them, or flush the device.
     pub const Kind = enum(u8) { read, write, flush };
@@ -1102,17 +1128,18 @@ pub fn Cache(comptime Env: type) type {
             c.complete(run, ok);
         }
 
-        /// The most requests one `performMany` has in flight.
+        /// The most requests one `performMany` is given at once.
         pub const MANY = 8;
 
         /// `perform` of several requests at once (none a flush), by one
         /// thread: each that its object can start without waiting for
-        /// (`Backing.Ops.start`) is started, all of them before any is
-        /// waited for, so they are in flight together; then each is
-        /// finished in turn, and those that could not be started are made
-        /// the waiting way. `scratch` holds the pages' addresses meanwhile:
-        /// `MAX_RUN` for each request (the caller's: more than a stack has
-        /// room for).
+        /// (`Backing.Ops.start`) is started and left: its object ends it
+        /// (`runEnded`, from the driver's interrupt), and the thread waits
+        /// for none of them. Those that could not be started, and those
+        /// handed back after they failed (`Run.waiting_way`), are made
+        /// the waiting way, here. `scratch` holds the pages' addresses
+        /// while they are started: `MAX_RUN` for each request (the
+        /// caller's: more than a stack has room for).
         pub fn performMany(c: *Self, runs: []const *Run, scratch: []*Page) void {
             std.debug.assert(runs.len <= MANY and scratch.len >= runs.len * MAX_RUN);
             {
@@ -1123,34 +1150,56 @@ pub fn Cache(comptime Env: type) type {
                     for (scratch[i * MAX_RUN ..][0..run.n], 0..) |*p, k| p.* = c.env.bytes(c.find(run.object, run.first + k).?.page);
                 }
             }
-            var started: u32 = 0;
-            for (runs, 0..) |run, i| {
-                const b = run.object.backing;
-                const start = b.ops.start orelse continue;
-                if (b.ops.finish == null) continue;
-                if (start(b.ctx, run.first, @ptrCast(scratch[i * MAX_RUN ..][0..run.n]), run.kind == .write, &run.pending)) |_| {
-                    started |= @as(u32, 1) << @intCast(i);
-                } else |_| {}
-            }
-            if (started != 0) c.counts.started += @popCount(started);
             for (runs, 0..) |run, i| {
                 const pages = scratch[i * MAX_RUN ..][0..run.n];
-                var ok: Mask = 0;
-                var done = false;
-                if (started & (@as(u32, 1) << @intCast(i)) != 0) {
-                    const b = run.object.backing;
-                    if (b.ops.finish.?(b.ctx, &run.pending)) |_| {
-                        ok = all(run.n);
-                        done = true;
-                    } else |_| {}
-                }
+                const b = run.object.backing;
+                if (!run.waiting_way) if (b.ops.start) |start| {
+                    run.ending = .{ .done = runEnded };
+                    run.owner = c;
+                    // Counted first: once started, it may be over (and the
+                    // request reused) before `start` returns.
+                    {
+                        const held = c.env.lock();
+                        defer c.env.unlock(held);
+                        c.counts.started += 1;
+                    }
+                    if (start(b.ctx, run.first, @ptrCast(pages), run.kind == .write, &run.ending)) |_| {
+                        continue;
+                    } else |_| {
+                        const held = c.env.lock();
+                        defer c.env.unlock(held);
+                        c.counts.started -= 1;
+                    }
+                };
                 // Not started, or it failed: the waiting way, which tries
                 // the pages one by one where a request of many fails.
-                if (!done) ok = if (run.kind == .read) readPages(run, pages) else writePages(run, pages);
+                const ok = if (run.kind == .read) readPages(run, pages) else writePages(run, pages);
                 const held = c.env.lock();
                 c.complete(run, ok);
                 c.env.unlock(held);
             }
+        }
+
+        /// A request started without waiting has ended (`Ending.done`,
+        /// perhaps in the driver's interrupt handler). Done: its pages in
+        /// their new states, as `perform` would leave them. Failed: handed
+        /// back to the environment's threads (`Env.submit`), which make it
+        /// the waiting way, a page at a time where the whole fails, so
+        /// that the error sticks to the pages that failed and no others;
+        /// that may wait, which an interrupt handler may not.
+        fn runEnded(e: *Ending, code: u16) callconv(.c) void {
+            const run: *Run = @fieldParentPtr("ending", e);
+            const c: *Self = @ptrCast(@alignCast(run.owner.?));
+            const held = c.env.lock();
+            defer c.env.unlock(held);
+            if (code == 0) return c.complete(run, all(run.n));
+            run.result = errorOf(code);
+            run.waiting_way = true;
+            if (comptime @hasDecl(Env, "submit")) {
+                if (c.env.submit(run)) return;
+            }
+            // Started only by the environment's threads, which are there.
+            @panic("page cache: a failed request with no thread to make it again");
         }
 
         fn all(n: u32) Mask {
@@ -1982,24 +2031,19 @@ pub fn DeviceBacking(comptime Device: type) type {
             return .{ .ctx = d, .ops = if (d.dev.ops.write != null) &ops else &read_only_ops };
         }
 
-        const ops: Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .flush = flush, .size = size, .read_pages = readPages, .write_pages = writePages, .start = startPages, .finish = finishPages };
-        const read_only_ops: Backing.Ops = .{ .read_page = readPage, .flush = flush, .size = size, .read_pages = readPages, .start = startPages, .finish = finishPages };
+        const ops: Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .flush = flush, .size = size, .read_pages = readPages, .write_pages = writePages, .start = startPages };
+        const read_only_ops: Backing.Ops = .{ .read_page = readPage, .flush = flush, .size = size, .read_pages = readPages, .start = startPages };
 
         /// A request of whole pages, all of them on the device, started
         /// (`Device.startPages`); one that ends past the device or in the
         /// middle of a page is not (the waiting way fills in the zeroes).
-        fn startPages(ctx: *anyopaque, index: u64, pages: []const *const Page, writing: bool, p: *Pending) IoError!void {
+        /// The device's `Ending` is this one (`Ending`).
+        fn startPages(ctx: *anyopaque, index: u64, pages: []const *const Page, writing: bool, e: *Ending) IoError!void {
             const d: *DeviceBackingT = @ptrCast(@alignCast(ctx));
             if (!@hasDecl(Device, "startPages")) return error.NoDevice;
             const s = d.spanPages(index, pages.len);
             if (s.count == 0 or @as(u64, s.count) * d.dev.block_size != pages.len * PAGE_SIZE) return error.OutOfRange;
-            return d.dev.startPages(s.lba, s.count, pages, writing, @ptrCast(p));
-        }
-
-        fn finishPages(ctx: *anyopaque, p: *Pending) IoError!void {
-            const d: *DeviceBackingT = @ptrCast(@alignCast(ctx));
-            if (!@hasDecl(Device, "finishPages")) return error.NoDevice;
-            return d.dev.finishPages(@ptrCast(p));
+            return d.dev.startPages(s.lba, s.count, pages, writing, @ptrCast(e));
         }
 
         /// The blocks of pages `index ..` that `n` pages hold and are on the

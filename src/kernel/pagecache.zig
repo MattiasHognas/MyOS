@@ -21,11 +21,17 @@
 //!
 //! **The I/O threads** (`ioThread`, `ioThreadsFor`: two per CPU, two to
 //! eight) do the requests of many pages (`pagecache_core.Run`): reads of
-//! missing pages and read-ahead, write-backs of neighbours, flushes. Each
-//! waits for the driver on its own stack, so several requests are in
-//! flight at once (up to eight per thread, started together and then
-//! each waited for, on the NVMe queue of the thread's CPU), and a thread
-//! deep in a filesystem waits only for a page's state.
+//! missing pages and read-ahead, write-backs of neighbours, flushes. A
+//! thread starts what is queued on the NVMe queue of its CPU and goes on
+//! to the next: it waits for none of it. Each request ends through the
+//! completion core (`io_core.zig`): the driver's interrupt calls the
+//! request's callback (`pagecache_core.Cache.runEnded`), which puts its
+//! pages in their new states and wakes whoever waits for them; one that
+//! failed is handed back to an I/O thread, which makes it again the
+//! waiting way, a page at a time. What cannot be started so (a flush, a
+//! request larger than one command, a disk without interrupts yet) is
+//! made the waiting way on the I/O thread's stack, so a thread deep in a
+//! filesystem waits only for a page's state.
 //! A block device's object keeps a read-ahead table (`Slot.readahead`).
 //!
 //! **Memory** is bounded: at most a quarter of the machine's pages, and
@@ -218,18 +224,24 @@ pub fn init() void {
 }
 
 /// The I/O threads for `cpus` CPUs: two each, at least two and at most
-/// eight. Each has up to eight requests in flight at a time (`MANY`:
-/// started together, then each waited for), so a disk sees as many at
-/// once as read-ahead and write-back ask for, up to the cache's pool of
-/// requests (`core.RUNS`).
+/// eight. Each starts up to eight requests at a time (`MANY`) and waits
+/// for none it could start, so a disk sees as many at once as read-ahead
+/// and write-back ask for, up to the cache's pool of requests
+/// (`core.RUNS`); the threads are for what must be made the waiting way.
 pub fn ioThreadsFor(cpus: usize) usize {
     return std.math.clamp(2 * cpus, 2, 8);
 }
 
-/// An I/O thread: requests (`core.Run`) done, one at a time, on a stack of
-/// its own, so that a thread deep in a filesystem never waits for the
-/// driver on its own (a path walk, the VFS and a filesystem's structures
-/// leave no room for the driver's wait below them).
+comptime {
+    // The cache's `Ending` is the block layer's (`DeviceBacking`).
+    std.debug.assert(@sizeOf(core.Ending) == @sizeOf(blk.Ending) and @offsetOf(core.Ending, "driver") == @offsetOf(blk.Ending, "driver"));
+}
+
+/// An I/O thread: requests (`core.Run`) started, or done on a stack of
+/// its own where they must be waited for, so that a thread deep in a
+/// filesystem never waits for the driver on its own (a path walk, the VFS
+/// and a filesystem's structures leave no room for the driver's wait
+/// below them).
 fn ioThread() void {
     // Where the pages of the requests it has in flight are listed: more
     // than its stack has room for (8 KiB). Without it, one at a time.
@@ -254,7 +266,8 @@ fn ioThread() void {
                 if (r.kind == .flush) break;
             }
         }
-        if (n == 1) cache.perform(runs[0]) else cache.performMany(runs[0..n], scratch.?);
+        // A flush, or without room to list pages: the waiting way.
+        if (runs[0].kind == .flush or scratch == null) cache.perform(runs[0]) else cache.performMany(runs[0..n], scratch.?);
     }
 }
 

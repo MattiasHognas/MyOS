@@ -109,6 +109,8 @@ const WaitQueue = @import("../kernel/sync/wait_queue.zig").WaitQueue;
 const msix = @import("msix.zig");
 const pci = @import("pci.zig");
 const cmd = @import("nvme_cmd.zig");
+const blk = @import("../kernel/block/device.zig");
+const thread = @import("../kernel/thread.zig");
 
 const log = std.log.scoped(.nvme);
 
@@ -186,6 +188,11 @@ const Queue = struct {
     /// thread (polling, or after a wait that ran out first).
     by_interrupt: u64 = 0,
     by_waiter: u64 = 0,
+    /// The command of each ID that `startPages` started (nobody waits for
+    /// it), and those that ended and are to be told once the lock is let
+    /// go (`unlockQueue`).
+    started: [SLOTS]?*Started = @splat(null),
+    ended: ?*Started = null,
 };
 
 var regs: usize = 0;
@@ -330,8 +337,10 @@ fn want(why: Why) void {
     _ = wanted.cmpxchgStrong(.none, why, .acq_rel, .acquire);
 }
 
-/// Take the new completions of `q` and wake the threads whose commands
-/// they end. `q.lock` is held. A completion for a command that is not in
+/// Take the new completions of `q`: a command `startPages` started ends
+/// (or is sent again: `completedLocked`), and the threads whose commands
+/// they end are woken. `q.lock` is held; what ended is told once it is
+/// let go (`unlockQueue`). A completion for a command that is not in
 /// flight asks for a reset, and wakes every thread waiting on `q` to do it.
 fn reapLocked(q: *Queue, by_interrupt: bool) void {
     if (failed()) return; // its queues are not looked at any more
@@ -341,6 +350,14 @@ fn reapLocked(q: *Queue, by_interrupt: bool) void {
     if (build_options.is_test) done = injectFaults(q, done);
     const n = @popCount(done);
     if (by_interrupt) q.by_interrupt += n else q.by_waiter += n;
+    var it = done;
+    while (it != 0) : (it &= it - 1) {
+        const cid: u16 = @ctz(it);
+        if (q.started[cid]) |s| {
+            completedLocked(q, s, cid);
+            done &= ~(@as(u64, 1) << @intCast(cid));
+        }
+    }
     wakeSet(q, done);
     if (r.bad) {
         want(.bad_completion);
@@ -363,9 +380,12 @@ fn busySet(q: *const Queue) u64 {
     return set;
 }
 
-/// End every command in flight on `q` with `status`, `q.lock` held, and
-/// wake their threads and those waiting for a command ID.
+/// End every command in flight on `q` with `status`, `q.lock` held: those
+/// `startPages` started kept to be sent again or failed
+/// (`takeStartedLocked`), the threads of the others woken, and those
+/// waiting for a command ID.
 fn endAllLocked(q: *Queue, status: u16) void {
+    takeStartedLocked(q, status);
     wakeSet(q, q.slots.finishAll(status));
     _ = q.free_slot.wakeAll();
 }
@@ -478,7 +498,7 @@ const Ended = struct { status: u16, result: u32 };
 /// or the controller given up ended it, when it can no longer touch memory.
 fn attempt(q: *Queue, c: *const cmd.Sqe, in_reset: bool) ?Ended {
     const held = q.lock.acquire();
-    defer q.lock.release(held);
+    defer unlockQueue(q, held);
     const cid = takeSlot(q, in_reset) orelse return null;
     const gen = generation.load(.acquire);
     submit(q, c, cid);
@@ -496,13 +516,19 @@ fn attempt(q: *Queue, c: *const cmd.Sqe, in_reset: bool) ?Ended {
 /// `q.lock` is held. (Apart from `attempt`, so that its frame is not on
 /// the stack while the thread waits.)
 noinline fn submit(q: *Queue, c_in: *const cmd.Sqe, cid: u16) void {
+    const now_in_flight = in_flight.fetchAdd(1, .monotonic) + 1;
+    _ = peak_in_flight.fetchMax(now_in_flight, .monotonic);
+    resubmit(q, c_in, cid);
+}
+
+/// `submit` of a command whose ID is in flight already: sent again under
+/// it (`completedLocked`).
+fn resubmit(q: *Queue, c_in: *const cmd.Sqe, cid: u16) void {
     var c = c_in.*;
     c.cdw0 = (c.cdw0 & 0xFFFF) | (@as(u32, cid) << 16);
     q.tag[cid] = tagOf(c);
     q.sq[q.sq_cursor.push()] = c;
     q.commands += 1;
-    const now_in_flight = in_flight.fetchAdd(1, .monotonic) + 1;
-    _ = peak_in_flight.fetchMax(now_in_flight, .monotonic);
     // The entry is written before the doorbell (x86 keeps stores in order,
     // also to uncached memory).
     if (!(build_options.is_test and hold_doorbell and q.id != 0)) q.sq_db.* = q.sq_cursor.tail;
@@ -700,7 +726,7 @@ fn reset() !void {
     for (0..queueCount()) |i| {
         const q = queueAt(i);
         const held = q.lock.acquire();
-        defer q.lock.release(held);
+        defer unlockQueue(q, held);
         reapLocked(q, false); // what did complete, before the controller stopped
         endAllLocked(q, cmd.DRIVER_RESET);
         @memset(@as([*]u8, @ptrCast(@volatileCast(q.cq)))[0..cmd.PAGE], 0);
@@ -722,6 +748,9 @@ fn reset() !void {
     const ns = try cmd.parseNamespace(pmm.physToVirt(page)[0..4096]);
     if (ns.blocks != namespace.blocks or ns.block_size != namespace.block_size) return error.NamespaceChanged;
     if (try makeIoQueues(.reset, io_count) != io_count) return error.FewerQueues;
+    // What the reset ended of the commands nobody waits for, sent again
+    // before anything else can be started.
+    resendAll();
 }
 
 /// Give the controller up (see the file's comment), holding no lock: stop
@@ -736,9 +765,10 @@ fn giveUp(why: Why) void {
     for (0..queueCount()) |i| {
         const q = queueAt(i);
         const held = q.lock.acquire();
-        defer q.lock.release(held);
+        defer unlockQueue(q, held);
         endAllLocked(q, cmd.DRIVER_ABORTED);
     }
+    failResends();
     const held = admin.lock.acquire();
     defer admin.lock.release(held);
     _ = reset_done.wakeAll();
@@ -753,7 +783,7 @@ fn onInterrupt(_: *idt.Frame) void {
         const q = queueAt(i);
         if (@atomicLoad(u32, &q.irq_cpu, .acquire) != me) continue;
         const held = q.lock.acquire();
-        defer q.lock.release(held);
+        defer unlockQueue(q, held);
         reapLocked(q, true);
     }
 }
@@ -918,6 +948,11 @@ pub fn init(dev: pci.Device, cpus: usize) !void {
 pub fn useInterrupts() void {
     if (msix_table == null or regs == 0) return;
     interrupts_on = true;
+    // Commands nobody waits for (`startPages`) only once their timeouts
+    // are watched.
+    if (thread.spawn(watchdog, null)) |_| {
+        watchdog_running = true;
+    } else |_| log.warn("no watchdog: every request waits on its caller's stack", .{});
     log.info("completions by interrupt (vectors {d} and {d})", .{ ADMIN_VECTOR, IO_VECTOR });
 }
 
@@ -1116,44 +1151,72 @@ fn transferPages(op: Op, lba: u64, count: u32, pages: []const *const [cmd.PAGE]u
 }
 
 // ---------------------------------------------------------------------
-// A request started, and waited for later
+// A request started, and ended by its interrupt
 
-/// What `startPages` keeps of a command for `finishPages`: the queue it
-/// is on and its ID there, the reset generation it was sent in, when,
-/// and what it takes to send it again (the caller's storage:
-/// `block.device.Pending`).
+/// What the driver keeps of a command `startPages` started, in the
+/// caller's `block.device.Ending` (its eight words): the queue it is on
+/// and its ID there, the reset generation it was sent in, what it takes
+/// to send it again, how often it was, when its time is up, and its link
+/// in the lists of commands ended (to be told) and to be sent again after
+/// a reset.
 pub const Started = extern struct {
-    queue: u16 = 0,
+    queue: u8 = 0,
+    /// An Abort was sent for it since it was last sent.
+    abort_sent: u8 = 0,
     cid: u16 = 0,
     generation: u32 = 0,
-    write: u32 = 0,
+    write: u8 = 0,
+    sent_again: u8 = 0,
+    /// How it ended: 0, or a block-layer error's code (`blk.codeOf`).
+    code: u16 = 0,
     count: u32 = 0,
     lba: u64 = 0,
     prp1: u64 = 0,
     prp2: u64 = 0,
     /// The page of its PRP list, or 0.
     list: u64 = 0,
-    sent_at: u64 = 0,
-    spare: u64 = 0,
+    /// When its time is up (`clock.nanos`): aborted then, and the
+    /// controller reset if it is up again.
+    deadline: u64 = 0,
+    next: ?*Started = null,
+
+    fn ending(s: *Started) *blk.Ending {
+        return @fieldParentPtr("driver", @as(*blk.Pending, @ptrCast(s)));
+    }
 };
 
 comptime {
-    std.debug.assert(@sizeOf(Started) == 8 * 8);
+    std.debug.assert(@sizeOf(Started) == @sizeOf(blk.Pending));
 }
 
+/// Commands started and not yet ended, on all queues: while there are
+/// any, the watchdog looks at them every `WAIT_SLICE_TICKS`.
+var started_count: std.atomic.Value(u32) = .init(0);
+/// Commands a reset ended (`DRIVER_RESET`), to be sent again once the
+/// controller is back (`resendAll`), or failed if it is given up
+/// (`failResends`). Only the thread that resets the controller touches
+/// it (one at a time: `recover`), so it has no lock.
+var resend_head: ?*Started = null;
+
 /// Start the command `readPages` or `writePages` would send for the same
-/// request, and return without waiting for it: `finishPages` waits. So a
-/// thread can have several commands in flight, as many as it has started,
-/// where a call that waits has one (the queues hold 63 each; the cache's
-/// I/O threads had one request each in flight before this).
-/// The pages must stay as they are until `finishPages` has returned.
+/// request, and return without waiting for it: the request ends through
+/// `e.done`, called once from the interrupt that takes the command's
+/// completion (or from the reset or the watchdog that ends it), with the
+/// queue's lock let go. A status that asks for it is sent again from
+/// there (`nvme_cmd.decide`), a command a reset ended is sent again by the
+/// reset, and one that takes too long is aborted and then has the
+/// controller reset by the watchdog (`watchdog`), as for a command a
+/// thread waits for. So a thread has as many commands in flight as it
+/// has started, and waits for none. The pages must stay as they are
+/// until `done` has been called.
 ///
 /// `error.Failed` if it cannot be started now without waiting (the
-/// controller is being reset, or the queue is full): the caller then
-/// makes the request the waiting way, which waits for either.
-pub fn startPages(write_it: bool, lba: u64, count: u32, pages: []const *const [cmd.PAGE]u8, s: *Started) Error!void {
+/// controller is being reset, the queue is full, or completions are not
+/// taken by interrupt yet): the caller then makes the request the
+/// waiting way, which waits for either.
+pub fn startPages(write_it: bool, lba: u64, count: u32, pages: []const *const [cmd.PAGE]u8, e: *blk.Ending) Error!void {
     const op: Op = if (write_it) .write else .read;
-    if (!io_ready) return error.Failed;
+    if (!io_ready or !interrupts_on or !watchdog_running) return error.Failed;
     if (count == 0 or count > max_blocks) return error.BadRequest;
     const len = @as(u64, count) * sector_size;
     if (pages.len != std.math.divCeil(u64, len, cmd.PAGE) catch unreachable) return error.BadRequest;
@@ -1168,8 +1231,14 @@ pub fn startPages(write_it: bool, lba: u64, count: u32, pages: []const *const [c
     }
     errdefer if (list_phys != 0) pmm.free(list_phys);
     const prps = cmd.buildPrps(0, len, PagesOf{ .pages = pages, .writable = op == .read }, list, list_phys) catch return error.BadRequest;
+    const s: *Started = @ptrCast(&e.driver);
     s.* = .{ .write = @intFromBool(write_it), .count = count, .lba = lba, .prp1 = prps.prp1, .prp2 = prps.prp2, .list = list_phys };
     try sendStarted(s);
+}
+
+/// The read or write command of `s`.
+fn commandOf(s: *const Started) cmd.Sqe {
+    return rw(if (s.write != 0) .write else .read, s.lba, s.count, s.prp1, s.prp2);
 }
 
 /// Put the command of `s` on the calling CPU's queue, if that can be done
@@ -1178,47 +1247,237 @@ pub fn startPages(write_it: bool, lba: u64, count: u32, pages: []const *const [c
 noinline fn sendStarted(s: *Started) Error!void {
     const index = ioQueueIndex();
     const q = &io_queues[index];
-    const c = rw(if (s.write != 0) .write else .read, s.lba, s.count, s.prp1, s.prp2);
-    const held = q.lock.acquire();
-    defer q.lock.release(held);
-    if (state.load(.acquire) != .live or wanted.load(.acquire) != .none) return error.Failed;
-    const cid = q.slots.take() orelse return error.Failed;
-    s.queue = index;
+    const c = commandOf(s);
+    {
+        const held = q.lock.acquire();
+        defer q.lock.release(held);
+        if (state.load(.acquire) != .live or wanted.load(.acquire) != .none) return error.Failed;
+        const cid = q.slots.take() orelse return error.Failed;
+        s.queue = @intCast(index);
+        placeLocked(q, s, cid, &c);
+    }
+    if (started_count.fetchAdd(1, .acq_rel) == 0) wakeWatchdog();
+}
+
+/// `s` sent on `q` under command ID `cid` (taken): its time from now.
+/// `q.lock` held.
+fn placeLocked(q: *Queue, s: *Started, cid: u16, c: *const cmd.Sqe) void {
     s.cid = cid;
     s.generation = generation.load(.acquire);
-    s.sent_at = clock.nanos();
-    submit(q, &c, cid);
+    s.deadline = clock.nanos() + timeout_ms * std.time.ns_per_ms;
+    s.abort_sent = 0;
+    q.started[cid] = s;
+    submit(q, c, cid);
 }
 
-/// Wait for the command `startPages` started as `s` and say how the
-/// request ended: as `readPages` or `writePages` would have. A command
-/// that is to be sent again (its status says so, or a reset ended it) is
-/// sent again the waiting way.
-pub fn finishPages(s: *Started) Error!void {
-    defer if (s.list != 0) pmm.free(s.list);
-    const c = rw(if (s.write != 0) .write else .read, s.lba, s.count, s.prp1, s.prp2);
-    const q = &io_queues[s.queue];
-    const ended = awaitStarted(q, s);
-    var sent_again: u8 = 0;
-    if (try judge(&c, q.id, ended.status, &sent_again)) return;
-    _ = try executeAgain(.io, c, sent_again);
+/// The command of `s` (in flight on `q` as `cid`) has a completion, with
+/// `status`: done or failed (then it ends, to be told once the lock is
+/// let go: `endedLocked`), or to be sent again (then it is, at once, under
+/// the same ID). `q.lock` held; from the interrupt handler, or whoever
+/// took the completion.
+fn completedLocked(q: *Queue, s: *Started, cid: u16) void {
+    const status = q.slots.status[cid];
+    var sent_again: u8 = s.sent_again;
+    const code: u16 = if (judge(&commandOf(s), q.id, status, &sent_again)) |done| blk: {
+        if (done) break :blk 0;
+        // Sent again, now: its ID stays its own.
+        s.sent_again = sent_again;
+        s.deadline = clock.nanos() + timeout_ms * std.time.ns_per_ms;
+        s.abort_sent = 0;
+        q.slots.reopen(cid);
+        resubmit(q, &commandOf(s), cid);
+        return;
+    } else |err| blk.codeOf(toBlockError(err));
+    endedLocked(q, s, cid, code);
 }
 
-/// The end of the command `s` on `q`, waited for as `attempt` waits for
-/// its own: its time running out (from when it was sent) and a broken
-/// controller dealt with on the way.
-noinline fn awaitStarted(q: *Queue, s: *const Started) Ended {
-    const held = q.lock.acquire();
-    defer q.lock.release(held);
-    var abort_sent = false;
-    var deadline = s.sent_at + timeout_ms * std.time.ns_per_ms;
-    while (true) {
-        const w = waitFor(q, s.cid, deadline, false);
-        if (w == .done) break;
-        stalled(q, s.cid, w, false, s.generation, &abort_sent);
-        deadline = clock.nanos() + timeout_ms * std.time.ns_per_ms;
+/// `s` (on `q` as `cid`) has ended with `code`: its ID free again, its PRP
+/// list given back, and it on the queue's list of those to be told
+/// (`tellEnded`). `q.lock` held.
+fn endedLocked(q: *Queue, s: *Started, cid: u16, code: u16) void {
+    q.slots.release(cid);
+    q.started[cid] = null;
+    _ = in_flight.fetchSub(1, .monotonic);
+    _ = started_count.fetchSub(1, .acq_rel);
+    _ = q.free_slot.wakeOne();
+    if (s.list != 0) pmm.free(s.list);
+    s.list = 0;
+    s.code = code;
+    s.next = q.ended;
+    q.ended = s;
+}
+
+/// Let `q.lock` go, and tell the requests that ended meanwhile (their
+/// callbacks may take locks that rank before the queue's: the page
+/// cache's).
+fn unlockQueue(q: *Queue, held: SpinLock.Held) void {
+    var list = q.ended;
+    q.ended = null;
+    q.lock.release(held);
+    // In the order they ended.
+    var rev: ?*Started = null;
+    while (list) |s| {
+        list = s.next;
+        s.next = rev;
+        rev = s;
     }
-    return finish(q, s.cid);
+    while (rev) |s| {
+        rev = s.next;
+        s.next = null;
+        const e = s.ending();
+        e.done(e, s.code);
+    }
+}
+
+/// The error the block layer gets for the driver's.
+fn toBlockError(e: Error) blk.Error {
+    return switch (e) {
+        error.OutOfRange => error.OutOfRange,
+        error.ReadOnly => error.ReadOnly,
+        error.Failed => error.NoDevice,
+        error.BadRequest, error.Io, error.OutOfMemory => error.Io,
+    };
+}
+
+/// A reset ends the commands in flight on `q` (`endAllLocked`): those of
+/// `startPages` are kept to be sent again once the controller is back
+/// (`DRIVER_RESET`), or failed (`DRIVER_ABORTED`: given up). Their IDs
+/// are given back. `q.lock` held.
+fn takeStartedLocked(q: *Queue, status: u16) void {
+    for (&q.started, 0..) |*slot, i| {
+        const s = slot.* orelse continue;
+        const cid: u16 = @intCast(i);
+        if (q.slots.state[cid] == .busy) _ = q.slots.finish(cid, status);
+        if (status == cmd.DRIVER_RESET) {
+            q.slots.release(cid);
+            slot.* = null;
+            _ = in_flight.fetchSub(1, .monotonic);
+            s.next = resend_head;
+            resend_head = s;
+        } else endedLocked(q, s, cid, blk.codeOf(error.NoDevice));
+    }
+}
+
+/// After a reset, the controller back (still `resetting`, so nothing else
+/// is started): send the commands it ended again, each on its own queue,
+/// as a retry.
+fn resendAll() void {
+    while (true) {
+        const s = blk: {
+            const s = resend_head orelse return;
+            resend_head = s.next;
+            s.next = null;
+            break :blk s;
+        };
+        const q = &io_queues[s.queue];
+        const held = q.lock.acquire();
+        if (q.slots.take()) |cid| {
+            _ = retries.fetchAdd(1, .monotonic);
+            placeLocked(q, s, cid, &commandOf(s));
+        } else {
+            // (Cannot be: the queue was emptied by the reset, and nothing
+            // else is started while it is under way.)
+            _ = started_count.fetchSub(1, .acq_rel);
+            if (s.list != 0) pmm.free(s.list);
+            s.list = 0;
+            s.code = blk.codeOf(error.Io);
+            s.next = q.ended;
+            q.ended = s;
+        }
+        unlockQueue(q, held);
+    }
+}
+
+/// The controller given up: the commands a reset ended fail.
+fn failResends() void {
+    while (true) {
+        const s = blk: {
+            const s = resend_head orelse return;
+            resend_head = s.next;
+            break :blk s;
+        };
+        _ = started_count.fetchSub(1, .acq_rel);
+        if (s.list != 0) pmm.free(s.list);
+        s.list = 0;
+        s.next = null;
+        const e = s.ending();
+        e.done(e, blk.codeOf(error.NoDevice));
+    }
+}
+
+// The watchdog: what a thread waiting for its command does, for the
+// commands nobody waits for.
+
+var watchdog_running: bool = false;
+var watchdog_lock: SpinLock = .{ .rank = .nvme_queue };
+var watchdog_idle: WaitQueue = .{};
+
+/// The first command started since there were none: the watchdog looks
+/// again.
+fn wakeWatchdog() void {
+    const held = watchdog_lock.acquire();
+    defer watchdog_lock.release(held);
+    _ = watchdog_idle.wakeAll();
+}
+
+/// Rounds the watchdog made, for tests.
+pub var watchdog_rounds: std.atomic.Value(u64) = .init(0);
+
+/// While commands of `startPages` are in flight, every `WAIT_SLICE_TICKS`
+/// (sooner when one's time is up before then): take the completions
+/// whose interrupt did not come, look at the controller's status, abort a
+/// command whose time is up (once) and reset the controller for one whose
+/// time is up again, or for a problem seen where nothing could be done
+/// about it (`wanted`). Sleeps, with no timer, while there are none.
+fn watchdog() void {
+    var next_ns: u64 = WAIT_SLICE_TICKS * timer.NS_PER_TICK;
+    while (true) {
+        {
+            const held = watchdog_lock.acquire();
+            defer watchdog_lock.release(held);
+            while (started_count.load(.acquire) == 0) watchdog_idle.wait(&watchdog_lock);
+        }
+        timer.sleepTicks(std.math.clamp(next_ns / timer.NS_PER_TICK, 1, WAIT_SLICE_TICKS));
+        _ = watchdog_rounds.fetchAdd(1, .monotonic);
+        next_ns = watchRound();
+    }
+}
+
+/// One look at the commands in flight (`watchdog`): how long until the
+/// next one's time is up (at most a slice).
+noinline fn watchRound() u64 {
+    const slice: u64 = WAIT_SLICE_TICKS * timer.NS_PER_TICK;
+    if (state.load(.acquire) != .live) return slice; // a reset or a give-up deals with them
+    const problem = healthProblem();
+    if (problem != .none) want(problem);
+    var aborts_due: [8]struct { qid: u16, cid: u16 } = undefined;
+    var n_aborts: usize = 0;
+    var overdue = false;
+    var next: u64 = slice;
+    const gen = generation.load(.acquire);
+    for (io_queues[0..io_count]) |*q| {
+        const held = q.lock.acquire();
+        reapLocked(q, false);
+        const now = clock.nanos();
+        for (q.started, 0..) |slot, i| {
+            const s = slot orelse continue;
+            if (now < s.deadline) {
+                next = @min(next, s.deadline - now);
+                continue;
+            }
+            if (s.abort_sent == 0 and n_aborts < aborts_due.len) {
+                s.abort_sent = 1;
+                s.deadline = now + timeout_ms * std.time.ns_per_ms;
+                next = @min(next, timeout_ms * std.time.ns_per_ms);
+                aborts_due[n_aborts] = .{ .qid = q.id, .cid = @intCast(i) };
+                n_aborts += 1;
+            } else if (s.abort_sent != 0) overdue = true;
+        }
+        unlockQueue(q, held);
+    }
+    for (aborts_due[0..n_aborts]) |a| abort(a.qid, a.cid);
+    if (overdue or wanted.load(.acquire) != .none) recover(gen, if (overdue) .timeout else .none);
+    return next;
 }
 
 /// Through a bounce page, a page at a time: for a buffer that does not

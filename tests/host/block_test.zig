@@ -382,23 +382,34 @@ fn rep(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
     }
 }
 
-// ---- A request started, and waited for later (`start_pages`, `finish_pages`)
+// ---- A request started, and ended by the driver later (`start_pages`)
 
 var started_lba: u64 = 0;
 var started_count: u32 = 0;
 var started_writing = false;
 var finished: usize = 0;
+var finished_code: u16 = 0;
+/// The request the fake driver has in flight, ended by `fakeInterrupt`.
+var in_flight: ?*block.device.Ending = null;
 
-fn fakeStart(_: *anyopaque, lba: u64, count: u32, _: []const *const block.device.Page, writing: bool, p: *block.device.Pending) Error!void {
+fn fakeStart(_: *anyopaque, lba: u64, count: u32, _: []const *const block.device.Page, writing: bool, e: *block.device.Ending) Error!void {
     started_lba = lba;
     started_count = count;
     started_writing = writing;
-    p.words[0] = lba;
+    e.driver.words[0] = lba;
+    in_flight = e;
 }
 
-fn fakeFinish(_: *anyopaque, p: *block.device.Pending) Error!void {
+/// What the driver's interrupt does: the request ends, block 13 with an error.
+fn fakeInterrupt() void {
+    const e = in_flight.?;
+    in_flight = null;
+    e.done(e, if (e.driver.words[0] == 13) block.device.codeOf(error.Io) else 0);
+}
+
+fn noteEnd(_: *block.device.Ending, code: u16) callconv(.c) void {
     finished += 1;
-    if (p.words[0] == 13) return error.Io;
+    finished_code = code;
 }
 
 test "a request started on a partition is the disk's, moved to where the partition is; a device whose calls wait says it cannot" {
@@ -406,29 +417,37 @@ test "a request started on a partition is the disk's, moved to where the partiti
     var disk = f.device();
     var page: block.device.Page = undefined;
     const pages = [_]*const block.device.Page{&page};
-    var pending: block.device.Pending = .{};
+    var ending: block.device.Ending = .{ .done = noteEnd };
     // No such driver: not started, to be made the waiting way.
-    try expectError(error.NoDevice, disk.startPages(0, 8, &pages, false, &pending));
+    try expectError(error.NoDevice, disk.startPages(0, 8, &pages, false, &ending));
     var ops = disk.ops.*;
     ops.start_pages = fakeStart;
-    ops.finish_pages = fakeFinish;
     disk.ops = &ops;
     var p = try Partition.init(&disk, 10, 20);
     const d = p.device("fake0p1");
     finished = 0;
-    try d.startPages(2, 8, &pages, true, &pending);
+    try d.startPages(2, 8, &pages, true, &ending);
     try expectEqual(@as(u64, 12), started_lba);
     try expectEqual(@as(u32, 8), started_count);
     try expect(started_writing);
-    try d.finishPages(&pending);
+    try expectEqual(0, finished); // not ended until the driver says so
+    fakeInterrupt();
     try expectEqual(1, finished);
-    // The driver's error when it is waited for comes back as it is.
-    try d.startPages(3, 8, &pages, false, &pending);
-    try expectError(error.Io, d.finishPages(&pending));
+    try block.device.errorOf(finished_code);
+    // The driver's error comes back as it is.
+    try d.startPages(3, 8, &pages, false, &ending);
+    fakeInterrupt();
+    try expectEqual(2, finished);
+    try expectError(error.Io, block.device.errorOf(finished_code));
     // Checked like any request: past the partition's end, or with pages
     // that are not the blocks' size, it never reaches the driver.
     started_lba = 0;
-    try expectError(error.OutOfRange, d.startPages(16, 8, &pages, false, &pending));
-    try expectError(error.BadBuffer, d.startPages(0, 16, &pages, false, &pending));
+    try expectError(error.OutOfRange, d.startPages(16, 8, &pages, false, &ending));
+    try expectError(error.BadBuffer, d.startPages(0, 16, &pages, false, &ending));
     try expectEqual(@as(u64, 0), started_lba);
+    try expectEqual(null, in_flight);
+    // Every error has a code, and the code is the error again.
+    inline for (.{ error.OutOfRange, error.BadBuffer, error.Io, error.ReadOnly, error.NoDevice }) |err| {
+        try expectError(err, block.device.errorOf(block.device.codeOf(err)));
+    }
 }
