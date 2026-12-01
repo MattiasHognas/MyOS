@@ -444,8 +444,12 @@ fn failingMounted() u32 {
         if (vfs.syncAt("/mnt") != error.Io) return 12;
     }
     if (vfs.write(&a, 0, "x") != error.Io) return 13;
+    // What the file's pages in the cache have is read from there still
+    // (the volume is not asked); what they have not, the volume refuses.
     var piece: [4]u8 = undefined;
-    if (vfs.readChecked(&a, 0, &piece) != error.Io) return 14;
+    const got = vfs.readChecked(&a, 0, &piece) catch return 14;
+    if (got != 4 or !std.mem.eql(u8, &piece, "comm")) return 14;
+    if (vfs.lookup("/mnt/never") != null) return 17;
     if ((myfsfs.errorsOf("/mnt") orelse 0) < 4) return 15;
     if (vfs.syncAll()) return 16;
     return 0;
@@ -772,6 +776,10 @@ noinline fn writeBlocks(path: []const u8, first: usize, count: usize, fill: ?usi
         @memset(block, @truncate(fill orelse i));
         if ((vfs.write(&node, i * 4096, block) catch return false) != 4096) return false;
     }
+    // Into the volume now, so that the files written in turns are in
+    // pieces on it: written back later, each file's pages would go
+    // together (what delayed allocation is for).
+    if (!pieces_on_fat) myfsfs.writeBackNode(&node);
     return true;
 }
 

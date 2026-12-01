@@ -460,6 +460,17 @@ pub const Volume = struct {
         return v.tree.dirty + v.written;
     }
 
+    /// Blocks that writes could still take now: those free, less what the
+    /// dirty tree nodes need at the commit, the worst case of one more
+    /// write of a block (its tree items and the block) and the slack kept
+    /// for removing. A caller that keeps writes back to make later (the
+    /// kernel's cache of a file's pages) keeps room for them below this.
+    pub fn room(v: *const Volume) u64 {
+        if (v.failed or v.read_only) return 0;
+        const need = @as(u64, v.tree.dirty) + v.tree.worstCase(5) + 1 + v.slack;
+        return v.space.free_now -| need;
+    }
+
     /// The volume's size and what is free, with the changes not yet committed.
     pub fn stats(v: *const Volume) Stats {
         return .{
@@ -1320,6 +1331,14 @@ pub const Volume = struct {
     /// place. If the volume fills, what was written so far is returned
     /// (or `NoSpace` if that is nothing).
     pub fn write(v: *Volume, ino: u64, offset: u64, data: []const u8) Error!usize {
+        return v.writeTimed(ino, offset, data, true);
+    }
+
+    /// `write`, the file's modification and change times set to `now` only
+    /// if `stamp`: for a caller that writes data back later than it was
+    /// written (the kernel's cache of the file's pages), and sets `now` to
+    /// when that was, or leaves the times alone when they were set since.
+    pub fn writeTimed(v: *Volume, ino: u64, offset: u64, data: []const u8, stamp: bool) Error!usize {
         try v.writable();
         var i: Inode = undefined;
         try v.getInode(ino, &i);
@@ -1344,8 +1363,10 @@ pub const Volume = struct {
             done += len;
             if (at + len > i.size) i.size = at + len;
         }
-        i.mtime = v.now;
-        i.ctime = v.now;
+        if (stamp) {
+            i.mtime = v.now;
+            i.ctime = v.now;
+        }
         v.putInode(ino, &i) catch |e| return v.fail(e);
         return done;
     }

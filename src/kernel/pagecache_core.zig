@@ -368,6 +368,18 @@ fn pinsOf(e: *const Entry) u32 {
     return @atomicLoad(u32, &e.pins, .seq_cst);
 }
 
+/// A page of `o` became written-and-not-in-the-object (`more`) or stopped
+/// being (`Object.unwritten`, `Object.group`).
+fn countUnwritten(o: *Object, more: bool) void {
+    if (more) {
+        _ = o.unwritten.fetchAdd(1, .release);
+        if (o.group) |g| _ = g.fetchAdd(1, .release);
+    } else {
+        _ = o.unwritten.fetchSub(1, .release);
+        if (o.group) |g| _ = g.fetchSub(1, .release);
+    }
+}
+
 /// A doubly linked list's links in an entry.
 const Links = struct { prev: ?*Entry = null, next: ?*Entry = null };
 
@@ -479,6 +491,13 @@ pub const Object = struct {
     /// Its reads are watched for sequences, and pages read ahead (an
     /// object read in runs only: `Backing.Ops.read_pages`).
     readahead: ?*Readahead = null,
+    /// Its pages written and not yet in the object: dirty, being written
+    /// back, or failed. Changed under the cache's lock, read without it
+    /// (a filesystem looking for objects to write back).
+    unwritten: std.atomic.Value(usize) = .init(0),
+    /// Where such pages are counted for a group of objects as well (a
+    /// filesystem's: the room its volume keeps for them), or null.
+    group: ?*std.atomic.Value(usize) = null,
 
     /// The object's size in bytes, as its backing says.
     pub fn size(o: *const Object) u64 {
@@ -773,6 +792,7 @@ pub fn Cache(comptime Env: type) type {
 
         fn enter(c: *Self, e: *Entry, s: State) void {
             if ((s == .filling or s == .writeback) and !e.object.by_writers) c.not_by_writers_busy += 1;
+            if (s == .dirty or s == .writeback or s == .failed) countUnwritten(e.object, true);
             switch (s) {
                 .filling => c.counts.filling += 1,
                 .clean => {
@@ -797,6 +817,7 @@ pub fn Cache(comptime Env: type) type {
 
         fn leave(c: *Self, e: *Entry, s: State) void {
             if ((s == .filling or s == .writeback) and !e.object.by_writers) c.not_by_writers_busy -= 1;
+            if (s == .dirty or s == .writeback or s == .failed) countUnwritten(e.object, false);
             switch (s) {
                 .filling => c.counts.filling -= 1,
                 .clean => {
@@ -1836,6 +1857,40 @@ pub fn Cache(comptime Env: type) type {
         /// which the caller calls after its write, also when this fails
         /// part way. At most `MAX_PINNED - 1` pages' worth of `data`.
         pub fn copyIn(c: *Self, o: *Object, offset: u64, data: []const u8, out: *Pinned) Error!void {
+            return c.copyInAs(o, offset, data, out, false);
+        }
+
+        /// `copyIn` for a filesystem's `write` of a file whose pages alone
+        /// it changes (delayed allocation), which then makes them written
+        /// (`markWritten`), for the cache to write back later, once it has
+        /// set the file's new size. The caller holds no lock its
+        /// filesystem's write-back takes, so it may write back pages of
+        /// any object itself, files' too (`Object.by_writers`): above the
+        /// hard threshold the oldest dirty pages first, and when the cache
+        /// is full of dirty pages.
+        pub fn copyInDirty(c: *Self, o: *Object, offset: u64, data: []const u8, out: *Pinned) Error!void {
+            return c.copyInAs(o, offset, data, out, true);
+        }
+
+        /// The pages `copyInDirty` pinned for the bytes `[offset, offset +
+        /// len)` are written: dirty from now on (or again after the
+        /// write-back under way). Returns how many of them were not
+        /// written before (clean: what the filesystem keeps room for).
+        pub fn markWritten(c: *Self, offset: u64, len: u64, p: *const Pinned) usize {
+            const held = c.env.lock();
+            defer c.env.unlock(held);
+            var added: usize = 0;
+            for (p.entries[0..p.n]) |e| {
+                const start = e.index * PAGE_SIZE;
+                const whole = offset <= start and offset + len >= start + PAGE_SIZE;
+                if (e.state == .clean) added += 1;
+                c.written(e, whole);
+            }
+            if (c.dirtyNow() > c.backgroundLimit()) c.env.kick();
+            return added;
+        }
+
+        fn copyInAs(c: *Self, o: *Object, offset: u64, data: []const u8, out: *Pinned, any: bool) Error!void {
             std.debug.assert(data.len <= (MAX_PINNED - 1) * PAGE_SIZE);
             var done: usize = 0;
             while (done < data.len) {
@@ -1843,6 +1898,7 @@ pub fn Cache(comptime Env: type) type {
                 const at: usize = @intCast(pos % PAGE_SIZE);
                 const len = @min(PAGE_SIZE - at, data.len - done);
                 const held = c.env.lock();
+                if (any) c.balanceAny(held);
                 const got = c.getPage(held, o, pos / PAGE_SIZE, at == 0 and len == PAGE_SIZE, 1) catch |e| {
                     c.env.unlock(held);
                     return e;
@@ -1859,6 +1915,82 @@ pub fn Cache(comptime Env: type) type {
                 out.n += 1;
                 done += len;
             }
+        }
+
+        /// A writer that holds no filesystem's lock (`copyInDirty`) waits
+        /// for room before it takes a page: above the hard threshold, or
+        /// with the cache full and no clean page to drop, it has the
+        /// write-back thread write the oldest dirty pages back, files'
+        /// too, and sleeps until they are fewer (as Linux's writers have
+        /// since 3.2, `balance_dirty_pages`). It writes none back itself:
+        /// a file's page goes into its filesystem, whose write-back is too
+        /// deep for the stack of a call already deep in `write`.
+        fn balanceAny(c: *Self, held: Held) void {
+            _ = held;
+            var tries: usize = 0;
+            while (tries < BALANCE_WAITS) : (tries += 1) {
+                const over = c.dirtyNow() > c.hardLimit();
+                const full = c.short() and c.lru.len == 0;
+                if (!over and !full) break;
+                if (c.dirty_list.head == null and c.counts.writeback == 0) break;
+                if (full) c.starved = true;
+                c.counts.throttled += 1;
+                c.env.kick();
+                c.env.wait();
+            }
+            if (c.dirtyNow() > c.backgroundLimit()) c.env.kick();
+        }
+
+        /// How often one writer waits in `balanceAny` before it goes on
+        /// all the same (each wait ends at any change of a page's state).
+        const BALANCE_WAITS = 4096;
+
+        /// The pages of `o` in `[from, to)` but `skip` that are written and
+        /// not yet in the object (dirty, being written back, failed),
+        /// pinned into `out`, the lowest first, as many as it holds; the
+        /// rest are those above the last one in it. For a filesystem
+        /// writing page `skip` back, which grows the file past them: it
+        /// writes them first, from their bytes as they are (`bytesOf`),
+        /// so the file never grows over a page it does not have yet.
+        /// Looks at each page of the range or at each page of `o`,
+        /// whichever are fewer.
+        pub fn pinUnwritten(c: *Self, o: *Object, from: u64, to: u64, skip: u64, out: *Pinned) void {
+            const held = c.env.lock();
+            defer c.env.unlock(held);
+            if (from >= to) return;
+            const wanted = struct {
+                fn f(e: *const Entry, s: u64) bool {
+                    return e.index != s and (e.state == .dirty or e.state == .writeback or e.state == .failed);
+                }
+            }.f;
+            if (to - from <= o.entries.len) {
+                var i = from;
+                while (i < to and out.n < MAX_PINNED) : (i += 1) {
+                    const e = c.find(o, i) orelse continue;
+                    if (!wanted(e, skip)) continue;
+                    _ = @atomicRmw(u32, &e.pins, .Add, 1, .seq_cst);
+                    out.entries[out.n] = e;
+                    out.n += 1;
+                }
+                return;
+            }
+            // The lowest `MAX_PINNED` of the object's pages in the range,
+            // by insertion.
+            var it = o.entries.head;
+            while (it) |e| : (it = List("in_object").next(e)) {
+                if (e.index < from or e.index >= to or !wanted(e, skip)) continue;
+                if (out.n == MAX_PINNED and e.index > out.entries[out.n - 1].index) continue;
+                var k = @min(out.n, MAX_PINNED - 1);
+                while (k > 0 and out.entries[k - 1].index > e.index) : (k -= 1) out.entries[k] = out.entries[k - 1];
+                out.entries[k] = e;
+                if (out.n < MAX_PINNED) out.n += 1;
+            }
+            for (out.entries[0..out.n]) |e| _ = @atomicRmw(u32, &e.pins, .Add, 1, .seq_cst);
+        }
+
+        /// The bytes of a page pinned (`Pinned`).
+        pub fn bytesOf(c: *Self, e: *const Entry) *Page {
+            return c.env.bytes(e.page);
         }
 
         /// Let go of the pages `copyIn` pinned.

@@ -150,7 +150,22 @@ pub const FileObject = struct {
     next: ?*FileObject = null,
     /// The file's size as the object goes by: set by the filesystem as it
     /// changes, before a page past a new end is taken out (`truncate`).
+    /// Larger than the filesystem's own while pages written past its end
+    /// are not written back yet (see "Writing" above): then it is the
+    /// file's size, which `stat` and every call see.
     size: std.atomic.Value(u64),
+    /// When the file was last written through the object and not yet
+    /// written back with that time (nanoseconds since 1970; 0: never, or
+    /// the time was set since): the file's modification and change time
+    /// until then, and what the write-back sets them to. The filesystem's.
+    mtime: std.atomic.Value(i64) = .init(0),
+    /// The file is gone (its inode freed): pages written back go nowhere.
+    /// Set by the filesystem, under its lock.
+    gone: bool = false,
+    /// Write-backs that failed for want of room on the volume (of the
+    /// failed ones: `pagecache.errorCount`), for the error a holder is
+    /// told (`ENOSPC`, not `EIO`).
+    no_space: std.atomic.Value(u64) = .init(0),
     /// Holds: regions of mappings, and calls using it for a moment. Made
     /// more from nothing only under the filesystem's lock, as it is found.
     refs: std.atomic.Value(u32) = .init(1),
@@ -297,15 +312,18 @@ fn nodeSync(n: *const vfs.Node, data_only: bool) vfs.Error!void {
 
 /// `nodeSync`: for `msync(MS_SYNC)`.
 pub fn syncObject(fo: *FileObject, data_only: bool) vfs.Error!void {
-    const written = pagecache.sync(&fo.obj);
+    const written = pagecache.syncAway(&fo.obj);
     try vfs.sync(&fo.file, data_only);
     written catch return error.Io;
 }
 
 /// Write the object's dirty pages back to the file (not on the medium yet:
 /// the filesystem's commit does that). `error.Io` if any could not be.
+/// By a syncer thread (`pagecache.syncAway`): the callers are deep in a
+/// system call already, and a page's write-back is deep in its
+/// filesystem.
 pub fn writeBack(fo: *FileObject) vfs.Error!void {
-    pagecache.sync(&fo.obj) catch return error.Io;
+    pagecache.syncAway(&fo.obj) catch return error.Io;
 }
 
 // ---------------------------------------------------------------------

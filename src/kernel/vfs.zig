@@ -185,7 +185,17 @@ pub const Ops = struct {
     /// last rewritten or truncated. Null for a file kept in memory only:
     /// there is nothing to put anywhere.
     sync: ?*const fn (node: *const Node, data_only: bool) Error!void = null,
+    /// A descriptor of it is closed (`close`): an error its filesystem met
+    /// writing back what was written through this node, since the node
+    /// last told one, is told now, once (Linux's `errseq`; the file's
+    /// writes are in its pages only until write-back). Null: none can be.
+    flush: ?*const fn (node: *const Node) Error!void = null,
 };
+
+/// `Ops.flush` of `node`, if it has one.
+pub fn flush(node: *const Node) Error!void {
+    if (node.ops.flush) |f| return f(node);
+}
 
 pub const MapError = error{ PastEnd, OutOfMemory };
 
