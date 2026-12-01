@@ -177,12 +177,6 @@ fn onSend(p: *Process, sig: u32) void {
     if (sig == SIG.CONT) proc.continueLocked(p);
 }
 
-/// The exit status of a process a signal ended: 128 + the signal, as a
-/// shell reports it.
-pub fn killedStatus(sig: u32) u64 {
-    return 128 + sig;
-}
-
 /// The signal a CPU exception from ring 3 stands for (as `fault` sends).
 pub fn forVector(vector: u64) u32 {
     return switch (vector) {
@@ -587,11 +581,6 @@ const Regs = union(enum) {
             },
         }
     }
-};
-
-/// What the system call that is returning was, for restarting it.
-const Syscall = struct {
-    number: u64,
 };
 
 /// Calls that `SA_RESTART` makes again when a handler interrupted them;

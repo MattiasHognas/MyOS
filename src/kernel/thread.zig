@@ -327,13 +327,6 @@ fn dequeue(c: *percpu.PerCpu) ?*Thread {
     return null;
 }
 
-/// Threads in every queue: for tests and reports.
-pub fn readyCount() usize {
-    var n: usize = 0;
-    for (0..percpu.count()) |i| n += @atomicLoad(usize, &queues[i].len, .seq_cst);
-    return n;
-}
-
 /// Take every thread off the zombie list and return them, linked through
 /// `next`. The scheduler lock must be held; the threads belong to the
 /// caller afterwards, to be freed with `reap` once the lock is released.

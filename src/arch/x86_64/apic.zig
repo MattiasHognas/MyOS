@@ -190,9 +190,9 @@ pub fn route(irq: u8, vector: u8) void {
 ///
 /// Measures the timer rate by letting it count down for 10 ms of HPET time,
 /// stores the result in `ticks_per_ms`, then arms it one-shot
-/// (`timer.arm`). `hz` is no longer used: the timer is not periodic.
+/// (`timer.arm`).
 /// Requires `init` and `hpet.init` to have run.
-pub fn timerInit(hz: u32) void {
+pub fn timerInit() void {
     writeReg(0x3E0, 0x3); // divide the bus clock by 16
     writeReg(0x320, 1 << 16); // masked, one-shot: measure only
 
@@ -223,7 +223,6 @@ pub fn timerInit(hz: u32) void {
         if (unknown <= 50_000) break;
     }
 
-    _ = hz;
     @import("../../kernel/timer.zig").arm(.running); // one-shot, set again at every interrupt
 }
 
@@ -246,13 +245,4 @@ pub fn timerOneShot(ns: u64) void {
 /// True once `timerInit` has measured the timer.
 pub fn timerReady() bool {
     return ticks_per_ms != 0;
-}
-
-/// Start this CPU's LAPIC timer firing `TIMER_VECTOR` `hz` times per second,
-/// at the rate `timerInit` measured on the boot CPU: the timers of all CPUs
-/// count the same clock.
-pub fn timerStart(hz: u32) void {
-    writeReg(0x3E0, 0x3); // divide the bus clock by 16
-    writeReg(0x320, @as(u32, TIMER_VECTOR) | (1 << 17)); // periodic, unmasked
-    writeReg(0x380, @intCast(@as(u64, ticks_per_ms) * 1000 / hz));
 }

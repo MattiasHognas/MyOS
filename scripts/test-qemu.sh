@@ -707,6 +707,8 @@ run_scenario() {
             expect_line '^\[1\] [0-9]+$' # sleep 1 &
             expect_line '^started-in-background$'
             expect_line '^\[1\]\+  Done +sleep 1$' # said before the next prompt
+            expect_line '^echo is off$'
+            expect_line '^\$ echo typed-after-noecho$' # echoed: the shell put the settings back
             expect_line '^argv\[1\]=from-shell$'
             expect_line '^init: the shell ended \(status 5\); starting a new one$'
             expect_line '^second shell$'

@@ -203,8 +203,6 @@ fn claimRetiring(m: *UserMemory, start: u64, end: u64) ?*Retiring {
 /// Lowest and highest address a mapping may have.
 const MAP_MIN = proc.IMAGE_MIN;
 const MAP_MAX = vmm.USER_MAP_END;
-/// Address space kept free between the stack's reservation and the mappings.
-const STACK_GAP: u64 = 256 * PAGE;
 
 /// The page-table bits for a page of a region with permissions `prot`.
 fn pteFlags(prot: Prot) u64 {
@@ -221,15 +219,6 @@ fn protFromAbi(prot: u64) ?Prot {
         .read = prot & abi.PROT.READ != 0,
         .write = prot & abi.PROT.WRITE != 0,
         .exec = prot & abi.PROT.EXEC != 0,
-    };
-}
-
-/// Record a region of a process that is being created (its program
-/// segments, its stack). No locking: nothing else can see the process yet.
-pub fn addInitialRegion(p: *Process, start: u64, len: u64, prot: Prot, kind: vm_regions.Kind) !void {
-    p.mem.regions.add(heap.allocator, start, len, prot, kind) catch |e| return switch (e) {
-        error.OutOfMemory, error.TooManyRegions => error.OutOfMemory,
-        else => error.BadSegment,
     };
 }
 

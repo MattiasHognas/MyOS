@@ -3011,13 +3011,6 @@ pub fn tcpRead(cn: *Conn, buf: []u8, ms: u64) TcpError!usize {
     }
 }
 
-/// Whether something listens on `port`.
-pub fn tcpListening(port: u16) bool {
-    const held = lock.acquire();
-    defer unlock(held);
-    return findListener(port) != null;
-}
-
 /// A port nothing listens on, from the range for ports nobody asked for.
 pub fn tcpFreePort() u16 {
     const held = lock.acquire();
