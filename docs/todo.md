@@ -44,18 +44,23 @@ and its notes, is this file at the tag `v0.1.0`
    the same rewrite touches: decided 2026-12-01)
    ([I/O core](#io-core-and-the-page-cache)). Decided 2026-11-30 as the
    first work after 0.1.
-2. **A first boot on a real machine**: the Planned tasks of
+2. **Compatibility checks with real programs**: Debian's `script` and tmux on
+   the pseudo-terminals, and a static busybox ([Programs and
+   compatibility](#programs-and-compatibility)). Decided 2026-12-01: early,
+   right after the I/O core, so what they find is fixed before more is
+   built on it.
+3. **A first boot on a real machine**: the Planned tasks of
    [Hardware and platform](#hardware-and-platform) (reboot and shutdown,
    USB keyboards and mice, a real network card, booting without an HPET,
    then the boot itself). Decided 2026-12-01: after the I/O core, so the
    new drivers are written on the completion core once.
-3. **Profiles, and the sandboxing calls onto views and rights** (the
+4. **Profiles, and the sandboxing calls onto views and rights** (the
    Planned tasks of [Views, rights and profiles](#views-rights-and-profiles)),
    **together with the desktop's groundwork** (the framebuffer
    write-combining, the KMS core, input devices: [Desktop](#desktop),
    *Groundwork*), so the profiles have a display and input devices to
    grant. Decided 2026-12-01. They come before any graphical program does.
-4. **The desktop**, the rest of [Desktop](#desktop), as the research of
+5. **The desktop**, the rest of [Desktop](#desktop), as the research of
    2026-12-01 decided it ([research](research.md#graphics-and-the-desktop)):
    Debian's compositors without a GPU first, then the GPU, then a
    compositor of MyOS's own.
@@ -625,7 +630,7 @@ hold up these.
 
 ## Hardware and platform
 
-*Planned* (Next 2: for a first boot on a real machine; decided 2026-12-01)
+*Planned* (Next 3: for a first boot on a real machine; decided 2026-12-01)
 
 - [ ] **Reboot and shutdown**: Linux's `reboot` call (`RESTART`,
   `POWER_OFF`, `HALT`, with its magic numbers; for user 0, as Linux's
