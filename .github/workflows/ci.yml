@@ -72,6 +72,7 @@ jobs:
       # QEMU and xorriso are the versions MyOS is developed with, built from
       # pinned source releases (Ubuntu's packages are older) and cached.
       - name: Cache QEMU
+        id: qemu-cache
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/qemu
@@ -83,15 +84,24 @@ jobs:
           path: ${{ runner.temp }}/xorriso
           key: xorriso-ubuntu-24.04-${{ hashFiles('tools.versions', 'scripts/install-xorriso.sh') }}
 
-      # The packages are installed even when the caches are full: the cached
-      # QEMU needs the shared libraries. binutils (objdump, for the stack
-      # frame check) is the distribution's; so are dosfstools and mtools, with
-      # which the tests check the FAT32 volumes MyOS writes (fsck.fat, mdir).
+      # From Ubuntu: binutils (objdump, for the stack frame check),
+      # dosfstools and mtools (the tests check the FAT32 volumes MyOS writes
+      # with fsck.fat and mdir), and the shared libraries the cached QEMU
+      # runs with. What building QEMU needs (the -dev packages, ninja) only
+      # when its cache missed: each package fetched is a chance for a mirror
+      # to fail the job (2026-12-01: libslirp-dev, twice), and apt tries a
+      # fetch again before giving up.
       - name: Install QEMU, xorriso and binutils
+        env:
+          QEMU_CACHED: ${{ steps.qemu-cache.outputs.cache-hit }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends binutils dosfstools mtools \
-            ninja-build pkg-config python3-venv libglib2.0-dev libpixman-1-dev libslirp-dev
+          apt_opts=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30)
+          packages=(binutils dosfstools mtools libglib2.0-0t64 libpixman-1-0 libslirp0)
+          if [[ "$QEMU_CACHED" != true ]]; then
+            packages+=(ninja-build pkg-config python3-venv libglib2.0-dev libpixman-1-dev libslirp-dev)
+          fi
+          sudo apt-get "${apt_opts[@]}" update
+          sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends "${packages[@]}"
           scripts/install-qemu.sh "$RUNNER_TEMP/qemu"
           scripts/install-xorriso.sh "$RUNNER_TEMP/xorriso"
           echo "$RUNNER_TEMP/qemu/bin" >> "$GITHUB_PATH"
@@ -379,8 +389,8 @@ jobs:
       # cached binary needs their shared libraries.
       - name: Install kcov
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake binutils-dev \
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends cmake binutils-dev \
             libssl-dev libcurl4-openssl-dev libelf-dev zlib1g-dev libdw-dev libiberty-dev
           scripts/install-kcov.sh "$RUNNER_TEMP/kcov"
           echo "$RUNNER_TEMP/kcov/bin" >> "$GITHUB_PATH"
