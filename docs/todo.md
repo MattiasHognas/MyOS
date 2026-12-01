@@ -555,14 +555,6 @@ hold up these.
 
 *Planned*
 
-- [ ] **Why the scheduler case fails in CI**: "a thread woken after a
-  third took the CPU for a moment does not wait a slice" failed its check
-  7 in about half of CI's four-CPU suites (2026-12-01) and never on the
-  development machine. CPU 1's ticks are counted from when a thread on CPU
-  0 says so, so a stopped virtual CPU may be counted, or the scheduler may
-  really let the woken thread wait. The case now tries five times and
-  prints the ticks it saw (`helpers.wokenAfterThird`); read CI's logs for
-  them, and take the retries out once it is understood.
 - [ ] **The storage benchmarks run again against Linux** after the files'
   pages, the caches of paths, FAT32's runs and the read-ahead by file of
   2026-12-01 (`native_*`, `vfat_*`, `erofs_*`; cached and cold; 1, 2 and 4

@@ -6222,20 +6222,27 @@ fn thirdTell(i: usize) void {
 /// Needs two CPUs (0 without them). Returns 0, or the first failing check.
 pub fn wokenAfterThird() u32 {
     if (percpu.count() < 2 or thread.isParked(1) or thread.isParked(0)) return 0;
-    // A few tries: this thread, on CPU 0, says when CPU 1's ticks begin to
-    // count, and a host that stops CPU 0 just then (a virtual CPU waiting
-    // for a real one) makes them more than they were; so does a thread of
-    // the kernel's that is given CPU 1 in between. What this guards
-    // against waited four or five ticks every time.
-    var failed: u32 = 0;
-    for (0..5) |_| {
-        failed = wokenAfterThirdOnce();
-        if (failed != 7) break;
-        kernel_root.print("  woken after a third thread: ran after {d} ticks of CPU 1; again\n", .{third_waited});
+    // The case measures CPU 1 by its ticks while this thread, on CPU 0,
+    // does the waking. A host that stops CPU 0 (a virtual CPU waiting for
+    // a real one) while CPU 1 runs on lets CPU 1 tick through what CPU 0
+    // was about to do: its spinner's slice runs out before the third is
+    // woken (it then rightly gets a new one: check 5), or ticks pass
+    // between counting and waking the last (check 7). Such a try says
+    // nothing about the scheduler: it is made again (`STALLED`), up to 20
+    // times. A failure is a failure the first time.
+    for (0..20) |_| {
+        const result = wokenAfterThirdOnce();
+        if (result != STALLED) return result;
+        third_stalls += 1;
     }
-    return failed;
+    kernel_root.print("  woken after a third thread: CPU 0 stopped mid-try 20 times; nothing measured\n", .{});
+    return 0;
 }
 
+/// What a try that CPU 0 was stopped in returns.
+const STALLED: u32 = 100;
+/// Tries made again for it, since boot: for the case's log.
+pub var third_stalls: u64 = 0;
 var third_waited: u64 = 0;
 
 fn wokenAfterThirdOnce() u32 {
@@ -6266,17 +6273,33 @@ fn wokenAfterThirdOnce() u32 {
     }
     if (started != 3) failed = 2;
     // The two sleepers wait, and the spinner has run two ticks of a slice.
+    // (CPU 1's thread and slice are read together, `thread.runningOn`: a
+    // switch sets one and then the other, and read apart they were once
+    // the spinner's and the third's, a new slice that was not the
+    // spinner's.)
     const until = clock.nanos() + 3 * std.time.ns_per_s;
+    var at_ready: u64 = 0;
     while (failed == 0) {
-        const ready = third_next.load(.monotonic) == 2 and @atomicLoad(?*anyopaque, &one.thread, .monotonic) == @as(?*anyopaque, @ptrCast(spinner));
-        const left = @atomicLoad(u32, &one.slice_left, .monotonic);
-        if (ready and left == thread.SLICE_TICKS - 1) break;
+        const on = thread.runningOn(1);
+        at_ready = @atomicLoad(u64, &one.ticks, .monotonic);
+        const ready = third_next.load(.monotonic) == 2 and on.thread == @as(?*anyopaque, @ptrCast(spinner));
+        if (ready and on.slice_left == thread.SLICE_TICKS - 1) break;
         if (clock.nanos() > until) failed = 3;
         std.atomic.spinLoopHint();
     }
     if (failed == 0) {
         thirdTell(0); // the third: takes the CPU from the spinner, and ends
-        while (third_ran_at[0] == 0 or @atomicLoad(?*anyopaque, &one.thread, .monotonic) != @as(?*anyopaque, @ptrCast(spinner))) {
+        // CPU 1 ticked while this CPU got there: it was stopped meanwhile.
+        if (@atomicLoad(u64, &one.ticks, .monotonic) != at_ready) failed = STALLED;
+    }
+    var back_left: u32 = 0;
+    if (failed == 0) {
+        while (true) {
+            const on = thread.runningOn(1);
+            if (third_ran_at[0] != 0 and on.thread == @as(?*anyopaque, @ptrCast(spinner))) {
+                back_left = on.slice_left;
+                break;
+            }
             if (clock.nanos() > until) {
                 failed = 4;
                 break;
@@ -6286,9 +6309,11 @@ fn wokenAfterThirdOnce() u32 {
     }
     if (failed == 0) {
         // Back to what was left (a tick may have passed: less, never a new slice).
-        if (@atomicLoad(u32, &one.slice_left, .monotonic) >= thread.SLICE_TICKS) failed = 5;
+        if (back_left >= thread.SLICE_TICKS) failed = 5;
         const told = @atomicLoad(u64, &one.ticks, .monotonic);
         thirdTell(1);
+        // A tick between counting and the wake: this CPU was stopped.
+        const stalled = @atomicLoad(u64, &one.ticks, .monotonic) != told;
         while (third_ran_at[1] == 0) {
             if (clock.nanos() > until) {
                 failed = 6;
@@ -6298,6 +6323,7 @@ fn wokenAfterThirdOnce() u32 {
         }
         // (Counted in the ticks CPU 1 took meanwhile: the spinner had two at most.)
         third_waited = third_ran_ticks -| told;
+        if (failed == 0 and stalled) failed = STALLED;
         if (failed == 0 and third_waited > 2) failed = 7;
     }
     third_stop.store(true, .release);

@@ -1415,6 +1415,16 @@ pub fn spawnedCount() usize {
     return next_id - 1;
 }
 
+/// For tests: the thread CPU `i` runs and what is left of its slice,
+/// read together under the scheduler lock. A switch sets the two one
+/// after the other, so read apart they may be of two threads.
+pub fn runningOn(i: usize) struct { thread: ?*anyopaque, slice_left: u32 } {
+    const held = lock.acquire();
+    defer lock.release(held);
+    const c = percpu.get(i);
+    return .{ .thread = c.thread, .slice_left = c.slice_left };
+}
+
 /// Context switches since boot.
 pub fn switchCount() usize {
     const held = lock.acquire();

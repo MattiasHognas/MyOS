@@ -2065,7 +2065,11 @@ fn spuriousKernelFault() TestError!void {
 fn wokenAfterThird() TestError!void {
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
-    try expectChecks("woken after a third thread", helpers.wokenAfterThird());
+    const stalls = helpers.third_stalls;
+    const result = helpers.wokenAfterThird();
+    // Tries made again because CPU 0 was stopped in them (the host's doing).
+    if (helpers.third_stalls != stalls) report("woken after a third thread: tries made again, CPU 0 stopped", helpers.third_stalls - stalls);
+    try expectChecks("woken after a third thread", result);
 }
 
 fn wakeLatency() TestError!void {

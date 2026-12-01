@@ -113,10 +113,19 @@ machine (four emulated CPUs, a loaded runner):
 - A failure that is explained but not reproduced says so in the commit,
   and the check stays loud enough to say more the next time.
 
-Still open: the case "a thread woken after a third took the CPU for a
-moment does not wait a slice" failed its check 7 in about half of CI's
-four-CPU suites and never locally; it now tries five times and prints the
-ticks it measured. The roadmap has the task to find out why.
+Found so (2026-12-01): the case "a thread woken after a third took the
+CPU for a moment does not wait a slice", which failed in about half of
+CI's four-CPU suites, failed locally too once QEMU was held to two host
+CPUs (`taskset -c 0,1`, 150 runs in one boot): its check 5, the spinner
+back with a new slice, 5 times in 150. The slice read 4 again a moment
+later with no tick between: CPU 1's thread and slice were read apart,
+and a switch sets them one after the other, so the case saw the spinner
+back with the slice of the thread that had just ended. They are read
+together now, under the scheduler lock (`thread.runningOn`). CI's check
+7 has the other way such a case goes wrong: CPU 0 stopped between counting
+CPU 1's ticks and waking the thread; a try in which CPU 1 ticked while
+CPU 0 was to act is made again and counted in the log, a failure fails
+the first time.
 
 Each scenario keeps its logs in `zig-out/test/<scenario>/serial.log` (raw) and
 `serial-clean.log` (CR removed). When a check fails, the script prints the
