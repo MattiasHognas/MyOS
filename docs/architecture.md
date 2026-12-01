@@ -207,7 +207,8 @@ Read: `src/kernel/vfs.zig`, and for each part:
 - what a descriptor can refer to besides a file (the console, a pipe, a
   device): `src/kernel/open_file.zig`, `pipe.zig`;
 - the text files of `/proc`: `procfs.zig`;
-- the terminal: `tty_core.zig` (line editing), `tty.zig`;
+- the terminal: `tty_core.zig` (line editing), `tty.zig`; pseudo-terminals:
+  `pty.zig`;
 - signals: `signal.zig`, `signal_frame.zig`;
 - `eventfd` and `epoll`: `epoll.zig`, `readiness.zig`.
 

@@ -29,6 +29,7 @@ const cpu = @import("../arch/x86_64/cpu.zig");
 const nospec = @import("../arch/x86_64/nospec.zig");
 const arch = @import("../arch/x86_64/syscall.zig");
 const tty = @import("tty.zig");
+const kpty = @import("pty.zig");
 const signal = @import("signal.zig");
 const heap = @import("heap.zig");
 const proc = @import("process.zig");
@@ -1007,6 +1008,7 @@ fn sysWrite(fd: u64, ptr: u64, count: u64) u64 {
         defer putFile(of);
         switch (of.kind) {
             .console => {},
+            .pty_master, .pty_slave => return ptyWrite(of, ptr, @min(count, abi.MAX_RW_COUNT)),
             .pipe_write, .pipe_both => return pipeWrite(of, ptr, @min(count, abi.MAX_RW_COUNT)),
             .null_device, .random_device => {
                 // Thrown away unread; only an address outside user space is refused.
@@ -1130,6 +1132,10 @@ fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
     // A block device says how large it is: its bytes (`BLKGETSIZE64`),
     // its blocks of 512 bytes (`BLKGETSIZE`), its block (`BLKSSZGET`).
     const disk: ?*const blk_device.Device = if (kind == .file) devnode.of(&of.node) else null;
+    if (kind == .pty_master or kind == .pty_slave) {
+        defer putFile(of);
+        return ptyIoctl(of, request, arg);
+    }
     putFile(of);
     if (disk) |d| switch (request) {
         0x8008_1272 => return if (toUser(arg, devnode.bytes(d))) 0 else err(.FAULT),
@@ -1202,6 +1208,106 @@ fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
     }
 }
 
+
+/// `ioctl` on either end of a pseudo-terminal: the terminal's requests
+/// (settings, window size, foreground group, session, what waits), and
+/// the master's own (`TIOCGPTN`, `TIOCSPTLCK`, `TIOCGPTLCK`,
+/// `TIOCGPTPEER`). The job-control requests on the slave need it to be
+/// the caller's controlling terminal, as on Linux (`ENOTTY` otherwise).
+fn ptyIoctl(of: *OpenFile, request: u64, arg: u64) u64 {
+    const t = of.pty;
+    const master = of.kind == .pty_master;
+    switch (request) {
+        abi.TIOC.TCGETS => return if (toUser(arg, kpty.getAttributes(t))) 0 else err(.FAULT),
+        abi.TIOC.TCSETS, abi.TIOC.TCSETSW, abi.TIOC.TCSETSF => {
+            const term = fromUser(abi.Termios, arg) orelse return err(.FAULT);
+            kpty.setAttributes(t, term, request == abi.TIOC.TCSETSF);
+            return 0;
+        },
+        abi.TIOC.TIOCGWINSZ => return if (toUser(arg, kpty.windowSize(t))) 0 else err(.FAULT),
+        abi.TIOC.TIOCSWINSZ => {
+            const size = fromUser(abi.WinSize, arg) orelse return err(.FAULT);
+            kpty.setWindowSize(t, size);
+            return 0;
+        },
+        abi.TIOC.FIONREAD => return if (toUser(arg, @as(i32, @intCast(kpty.available(t, master))))) 0 else err(.FAULT),
+        abi.TIOC.TIOCOUTQ => return if (toUser(arg, @as(i32, @intCast(kpty.available(t, !master))))) 0 else err(.FAULT),
+        abi.TIOC.TCFLSH => {
+            if (arg > 2) return err(.INVAL);
+            // Seen from the master, its input is the slave's output.
+            kpty.flush(t, if (master and arg != 2) 1 - arg else arg);
+            return 0;
+        },
+        // `tcdrain` and `tcsendbreak`, and `tcflow`: output is never held.
+        abi.TIOC.TCSBRK, abi.TIOC.TCXONC => return 0,
+        abi.TIOC.TIOCGPGRP => {
+            if (!master and !proc.isControllingPty(t)) return err(.NOTTY);
+            return if (toUser(arg, @as(i32, @intCast(proc.ptyGroups(t).foreground)))) 0 else err(.FAULT);
+        },
+        abi.TIOC.TIOCGSID => {
+            if (!master and !proc.isControllingPty(t)) return err(.NOTTY);
+            const sid = proc.ptyGroups(t).session;
+            if (sid == 0) return err(.NOTTY);
+            return if (toUser(arg, @as(i32, @intCast(sid)))) 0 else err(.FAULT);
+        },
+        abi.TIOC.TIOCSPGRP => {
+            const g = fromUser(i32, arg) orelse return err(.FAULT);
+            if (g < 0) return err(.INVAL);
+            if (proc.isControllingPty(t) and proc.inBackgroundOn(t)) if (backgroundStopsOn(signal.SIG.TTOU)) |e| return e;
+            return switch (proc.setPtyForeground(t, @intCast(g))) {
+                .ok => 0,
+                .not_controlling => err(.NOTTY),
+                .no_such => err(.PERM),
+            };
+        },
+        abi.TIOC.TIOCSCTTY => {
+            if (master) return err(.PERM); // (Linux takes the slave of a master; nothing asks it so)
+            proc.acquirePty(t) catch return err(.PERM);
+            return 0;
+        },
+        abi.TIOC.TIOCNOTTY => {
+            proc.releasePty(t) catch return err(.NOTTY);
+            return 0;
+        },
+        abi.TIOC.TIOCGPTN => {
+            if (!master) return err(.NOTTY);
+            return if (toUser(arg, @as(u32, t.index))) 0 else err(.FAULT);
+        },
+        abi.TIOC.TIOCSPTLCK => {
+            if (!master) return err(.NOTTY);
+            const lock = fromUser(i32, arg) orelse return err(.FAULT);
+            kpty.setLocked(t, lock != 0);
+            return 0;
+        },
+        abi.TIOC.TIOCGPTLCK => {
+            if (!master) return err(.NOTTY);
+            return if (toUser(arg, @as(i32, @intFromBool(kpty.isLocked(t))))) 0 else err(.FAULT);
+        },
+        abi.TIOC.TIOCGPTPEER => return if (master) openPeer(t, arg) else err(.NOTTY),
+        else => return err(.NOTTY),
+    }
+}
+
+/// `TIOCGPTPEER`: open the slave of the master's pseudo-terminal, with the
+/// flags `O_RDWR`, `O_NOCTTY`, `O_NONBLOCK` and `O_CLOEXEC` in `flags`,
+/// as a new descriptor; no path is looked up, so a view that hides
+/// `/dev/pts` does not stop it (why Linux has it).
+fn openPeer(t: *kpty.Pty, flags: u64) u64 {
+    const allowed: u64 = abi.O.ACCMODE | abi.O.NOCTTY | abi.O.NONBLOCK | abi.O.CLOEXEC;
+    if (flags & ~allowed != 0) return err(.INVAL);
+    const p = thread.current().process orelse return err(.BADF);
+    kpty.retain(t);
+    _ = kpty.addSlave(t) catch |e| {
+        kpty.unrefOpen(t);
+        return switch (e) {
+            error.NotFound => err(.IO),
+            error.Locked => err(.IO),
+        };
+    };
+    if (flags & abi.O.NOCTTY == 0) proc.acquirePty(t) catch {};
+    var opened: OpenFile = .{ .kind = .pty_slave, .pty = t, .writable = true };
+    return installOpened(p, "", flags, &opened);
+}
 /// A process in the background that uses the terminal as only the
 /// foreground may: `sig` (`SIGTTIN` for a read, `SIGTTOU`) goes to its
 /// process group, which stops, and the call returns `EINTR`, to be made
@@ -1234,6 +1340,80 @@ fn consoleRead(of: *OpenFile, ptr: u64, len: u64) u64 {
     }
 }
 
+
+/// A pseudo-terminal's end as the `pty.zig` calls take it.
+fn ptyEnd(of: *OpenFile) struct { t: *kpty.Pty, master: bool } {
+    return .{ .t = of.pty, .master = of.kind == .pty_master };
+}
+
+/// `read` from either end of a pseudo-terminal: the slave reads what was
+/// typed (a line at most, or each key without line editing), the master
+/// what the slave wrote. A process in the background on its controlling
+/// pseudo-terminal that reads the slave gets `SIGTTIN`, as on the console.
+fn ptyRead(of: *OpenFile, ptr: u64, len: u64) u64 {
+    if (!user_range.valid(ptr, len)) return err(.FAULT);
+    const end = ptyEnd(of);
+    if (!end.master and proc.inBackgroundOn(end.t)) if (backgroundStopsOn(signal.SIG.TTIN)) |e| return e;
+    var chunk: [CHUNK]u8 = undefined;
+    var done: u64 = 0;
+    while (done < len) {
+        const want: usize = @intCast(@min(CHUNK, len - done));
+        // Only the first part waits; the slave gives one line a read.
+        const nonblock = done != 0 or nonblocking(of);
+        const r = if (end.master) kpty.readMaster(end.t, chunk[0..want], nonblock) else kpty.readSlave(end.t, chunk[0..want], nonblock);
+        switch (r) {
+            .bytes => |n| {
+                uaccess.copyToUser(ptr + done, chunk[0..n]) catch return if (done != 0) done else err(.FAULT);
+                done += n;
+                if (n < want or !end.master) break;
+            },
+            .again => return if (done != 0) done else err(.AGAIN),
+            .killed => return if (done != 0) done else err(.INTR),
+            .hung_up => return if (done != 0) done else err(.IO),
+        }
+    }
+    return done;
+}
+
+/// `write` to either end of a pseudo-terminal: the master types on the
+/// slave, the slave writes for the master to read. `EIO` once the other
+/// end is gone.
+fn ptyWrite(of: *OpenFile, ptr: u64, len: u64) u64 {
+    if (!user_range.valid(ptr, len)) return err(.FAULT);
+    var chunk: [CHUNK]u8 = undefined;
+    var done: u64 = 0;
+    while (done < len) {
+        const part = chunk[0..@intCast(@min(CHUNK, len - done))];
+        uaccess.copyFromUser(part, ptr + done) catch return if (done != 0) done else err(.FAULT);
+        const n = ptyWriteKernel(of, part);
+        if (abi.isError(n)) return if (done != 0) done else n;
+        done += n;
+        if (n < part.len) break;
+    }
+    return done;
+}
+
+/// `data`, the kernel's, written to an end of a pseudo-terminal.
+fn ptyWriteKernel(of: *OpenFile, data: []const u8) u64 {
+    const end = ptyEnd(of);
+    const r = if (end.master) kpty.writeMaster(end.t, data, nonblocking(of)) else kpty.writeSlave(end.t, data, nonblocking(of));
+    return switch (r) {
+        .bytes => |n| n,
+        .again => err(.AGAIN),
+        .killed => err(.INTR),
+        .hung_up => err(.IO),
+    };
+}
+
+/// `backgroundStops` for a caller already known to be in the background
+/// on its controlling pseudo-terminal.
+fn backgroundStopsOn(sig: u32) ?u64 {
+    if (!signal.wouldTake(sig)) return if (sig == signal.SIG.TTIN) err(.IO) else null;
+    if (proc.ownGroupOrphaned()) return err(.IO);
+    const g = proc.groupOf(0, .group) orelse return null;
+    _ = proc.signalGroup(g, sig);
+    return err(.INTR);
+}
 /// `prctl`: `PR_SET_NAME` and `PR_GET_NAME`, the calling thread's name
 /// (at most 15 bytes; what `pthread_setname_np` and `pthread_getname_np`
 /// use for the caller). Other options are not offered (`EINVAL`):
@@ -1380,6 +1560,9 @@ noinline fn openNamed(given: *const Path, flags: u64, mode: u64) u64 {
         },
         // A socket's name is not opened: it is connected to (Linux's error).
         .socket => err(.NXIO),
+        .ptmx => if (directory_wanted) err(.NOTDIR) else openPtmx(&opened),
+        .pts => |n| if (directory_wanted) err(.NOTDIR) else openPts(n, flags, &opened),
+        .controlling_tty => if (directory_wanted) err(.NOTDIR) else openControlling(&opened),
         .fifo => |id| if (directory_wanted) err(.NOTDIR) else openFifo(id, flags, &opened),
         .generated => if (directory_wanted) err(.NOTDIR) else openGenerated(p, &what, access, &opened),
         .file, .exe_link => if (directory_wanted) err(.NOTDIR) else openFile(path, flags, &opened),
@@ -1415,6 +1598,54 @@ noinline fn openDirectory(path: []const u8, access: u64, opened: *OpenFile) ?u64
     return null;
 }
 
+
+/// `openNamed` of `/dev/ptmx`: a new pseudo-terminal, its master end;
+/// the slave is locked until `unlockpt`. `ENOSPC` when there are as many
+/// as there may be.
+noinline fn openPtmx(opened: *OpenFile) ?u64 {
+    const cred = credNow();
+    const t = kpty.create(cred.uid[proc.Cred.EFFECTIVE], cred.gid[proc.Cred.EFFECTIVE]) catch |e| return switch (e) {
+        error.NoSpace => err(.NOSPC),
+        error.OutOfMemory => err(.NOMEM),
+    };
+    opened.kind = .pty_master;
+    opened.pty = t;
+    opened.writable = true;
+    return null;
+}
+
+/// `openNamed` of `/dev/pts/<n>`: the slave of pseudo-terminal `n`.
+/// `EIO` while it is locked. A session leader without a controlling
+/// terminal takes it as its own unless `O_NOCTTY`.
+noinline fn openPts(n: u32, flags: u64, opened: *OpenFile) ?u64 {
+    const t = kpty.openSlave(n) catch |e| return switch (e) {
+        error.NotFound => err(.NOENT),
+        error.Locked => err(.IO),
+    };
+    opened.kind = .pty_slave;
+    opened.pty = t;
+    opened.writable = true;
+    if (flags & abi.O.NOCTTY == 0) proc.acquirePty(t) catch {};
+    return null;
+}
+
+/// `openNamed` of `/dev/tty`: the caller's controlling pseudo-terminal's
+/// slave, or the console for a process that has none (as the processes
+/// the kernel starts have the console).
+noinline fn openControlling(opened: *OpenFile) ?u64 {
+    opened.writable = true;
+    const t = proc.controllingPty() orelse {
+        opened.kind = .console;
+        return null;
+    };
+    _ = kpty.addSlave(t) catch {
+        kpty.unrefOpen(t);
+        return err(.IO); // hung up
+    };
+    opened.kind = .pty_slave;
+    opened.pty = t;
+    return null;
+}
 /// `openNamed` of the FIFO `id`.
 noinline fn openFifo(id: u64, flags: u64, opened: *OpenFile) ?u64 {
     const access = flags & abi.O.ACCMODE;
@@ -1507,6 +1738,8 @@ fn installOpened(p: *proc.Process, path: []const u8, flags: u64, opened: *OpenFi
     // Allocated before the table is locked, and freed again if it is full.
     const of = heap.allocator.create(OpenFile) catch {
         if (opened.kind == .file and opened.generated == null) vfs.release(&opened.node);
+        if (opened.kind == .pty_master) kpty.closeMaster(opened.pty);
+        if (opened.kind == .pty_slave) kpty.closeSlave(opened.pty);
         open_file.freeContents(opened);
         return err(.NOMEM);
     };
@@ -1655,6 +1888,7 @@ fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
         .socket => return socketRecv(of, ptr, count, 0),
         .epoll => return err(.INVAL),
         .console => return consoleRead(of, ptr, @min(count, abi.MAX_RW_COUNT)),
+        .pty_master, .pty_slave => return ptyRead(of, ptr, @min(count, abi.MAX_RW_COUNT)),
         .pipe_write => return err(.BADF),
     }
     const start = open_file.getOffset(of);
@@ -1730,6 +1964,12 @@ const Named = union(enum) {
     generated: struct { file: procfs.File, pid: u64, arg: u8 = 0, tid: u64 = 0 },
     /// `/dev/null`, `/dev/urandom`, `/dev/random`.
     device: open_file.Kind,
+    /// `/dev/ptmx`: opening it makes a pseudo-terminal (`pty.zig`).
+    ptmx,
+    /// `/dev/pts/<n>`, a pseudo-terminal's slave, by its number.
+    pts: u32,
+    /// `/dev/tty`: the caller's controlling terminal.
+    controlling_tty,
     /// A block device, `/dev/<its name in the registry>` (`devnode.zig`).
     block: *const blk_device.Device,
     /// A FIFO (named pipe), by its number (`fifo.zig`).
@@ -1758,6 +1998,13 @@ fn named(path: []const u8) Named {
     if (std.mem.eql(u8, path, "/dev/null")) return .{ .device = .null_device };
     if (std.mem.eql(u8, path, "/dev/urandom") or std.mem.eql(u8, path, "/dev/random")) return .{ .device = .random_device };
     if (std.mem.eql(u8, std.mem.trimEnd(u8, path, "/"), "/dev")) return .directory;
+    if (std.mem.eql(u8, path, "/dev/ptmx")) return .ptmx;
+    if (std.mem.eql(u8, path, "/dev/tty")) return .controlling_tty;
+    if (std.mem.eql(u8, std.mem.trimEnd(u8, path, "/"), "/dev/pts")) return .directory;
+    if (std.mem.startsWith(u8, path, "/dev/pts/")) {
+        const n = std.fmt.parseInt(u32, path["/dev/pts/".len..], 10) catch return .none;
+        return if (kpty.find(n) != null) .{ .pts = n } else .none;
+    }
     // A block device, by the name the block layer gave it.
     if (std.mem.startsWith(u8, path, "/dev/")) {
         if (blk_registry.find(path["/dev/".len..])) |d| return .{ .block = d };
@@ -1836,7 +2083,7 @@ fn fileAt(path: []const u8) ?vfs.Node {
         .file => vfs.lookup(path), // null if it was removed just now
         .exe_link => vfs.lookup(thread.current().process.?.name),
         .block => |d| devnode.node(d),
-        .none, .directory, .generated, .device, .symlink, .fifo, .socket => null,
+        .none, .directory, .generated, .device, .symlink, .fifo, .socket, .ptmx, .pts, .controlling_tty => null,
     };
 }
 
@@ -1897,6 +2144,37 @@ noinline fn blockStat(d: *const blk_device.Device) abi.Stat {
     return st;
 }
 
+
+/// `/dev/ptmx`, and its master ends: Linux's 5, 2.
+fn ptmxStat() abi.Stat {
+    var st: abi.Stat = .{};
+    st.mode = abi.S.IFCHR | 0o666;
+    st.rdev = (5 << 8) | 2;
+    st.dev = 3;
+    st.ino = 6;
+    st.blksize = 1024;
+    return st;
+}
+
+/// The device `devpts` says its files are on, for `stat` of
+/// `/dev/pts/<n>` and `fstat` of a slave to agree (glibc's `ttyname`
+/// compares them).
+const DEVPTS_DEV = 0x18;
+
+/// `/dev/pts/<index>`, and a slave end of it: major 136, its number as
+/// the minor, as on Linux; its maker's, mode 0620.
+fn ptsStat(index: u32, uid: u32, gid: u32) abi.Stat {
+    var st: abi.Stat = .{};
+    st.mode = abi.S.IFCHR | 0o620;
+    st.rdev = (@as(u64, kpty.MAJOR + index / 256) << 8) | (index % 256);
+    st.dev = DEVPTS_DEV;
+    st.ino = index + 3; // devpts's numbering: 1 is the root, 2 ptmx
+    st.uid = uid;
+    st.gid = gid;
+    st.nlink = 1;
+    st.blksize = 1024;
+    return st;
+}
 /// What `stat` says about `/dev/null` and the random devices.
 fn deviceStat() abi.Stat {
     var st: abi.Stat = .{};
@@ -2000,6 +2278,7 @@ fn writeKernel(of: *OpenFile, data: []const u8, at: ?u64) u64 {
         },
         .null_device => return data.len,
         .socket => return socketSendKernel(of, data),
+        .pty_master, .pty_slave => return ptyWriteKernel(of, data),
         else => return err(.BADF),
     }
 }
@@ -2284,6 +2563,16 @@ noinline fn statInto(what: *const Named, path: []const u8, flags: u64, out: *abi
         .file => return statFileInto(path, out),
         .generated, .device => statOtherInto(what, out),
         .block => |d| out.* = blockStat(d),
+        .ptmx => out.* = ptmxStat(),
+        .pts => |n| {
+            const owner = kpty.find(n) orelse return err(.NOENT);
+            out.* = ptsStat(n, owner.uid, owner.gid);
+        },
+        .controlling_tty => {
+            out.* = ptmxStat();
+            out.rdev = 5 << 8; // 5, 0
+            out.ino = 7;
+        },
         .fifo, .socket => |id| statFifoInto(path, id, out),
         // Only seen with AT_SYMLINK_NOFOLLOW: the link itself.
         .symlink => statLinkInto(path, out),
@@ -2427,7 +2716,7 @@ fn sysReadlink(dirfd: u64, path_ptr: u64, buf: u64, size: u64) u64 {
     defer if (heap_buf) |h| heap.allocator.free(h);
     const target = switch (named(path)) {
         .none => return missing(path),
-        .file, .directory, .generated, .device, .block, .fifo, .socket => return err(.INVAL),
+        .file, .directory, .generated, .device, .block, .fifo, .socket, .ptmx, .pts, .controlling_tty => return err(.INVAL),
         .symlink => blk: {
             const len = vfs.readLink(path, &target_buf) orelse return err(.NOENT);
             if (len <= target_buf.len) break :blk target_buf[0..len];
@@ -2600,6 +2889,9 @@ fn extraEntries(dir: []const u8) []const ListEntry {
         .{ .name = "null", .type = abi.DT.CHR },
         .{ .name = "urandom", .type = abi.DT.CHR },
         .{ .name = "random", .type = abi.DT.CHR },
+        .{ .name = "ptmx", .type = abi.DT.CHR },
+        .{ .name = "tty", .type = abi.DT.CHR },
+        .{ .name = "pts", .type = DIR },
     };
     if (std.mem.eql(u8, dir, "/proc")) return &.{ .{ .name = "self", .type = DIR }, .{ .name = "meminfo", .type = REG }, .{ .name = "cpuinfo", .type = REG }, .{ .name = "syscalls", .type = REG }, .{ .name = "lockstat", .type = REG }, .{ .name = "mounts", .type = REG } };
     // A thread's directory, `/proc/<pid>/task/<tid>`.
@@ -2675,6 +2967,15 @@ noinline fn ownEntry(dir: []const u8, extra: []const ListEntry, position: *u64, 
         position.* = LIST_BASE + next;
         const name = std.fmt.bufPrint(name_buf, "{d}", .{next}) catch return .end;
         out.* = .{ .name = name, .type = abi.DT.DIR };
+        return .entry;
+    }
+    if (std.mem.eql(u8, std.mem.trimEnd(u8, dir, "/"), "/dev/pts")) {
+        // A device for each pseudo-terminal whose master is open, by
+        // number: the position is LIST_BASE + the next number to look at.
+        const next = kpty.nextListed(position.* - LIST_BASE) orelse return .end;
+        position.* = LIST_BASE + next + 1;
+        const name = std.fmt.bufPrint(name_buf, "{d}", .{next}) catch return .end;
+        out.* = .{ .name = name, .type = abi.DT.CHR, .ino = next + 3 };
         return .entry;
     }
     if (std.mem.eql(u8, dir, "/proc")) {
@@ -2808,6 +3109,8 @@ fn statFd(fd: u64, st: *abi.Stat) ?u64 {
         // No file of any kind: what Linux says of its anonymous files.
         .eventfd, .epoll, .signalfd, .inotify => st.mode = 0o600,
         .socket => st.mode = abi.S.IFSOCK | 0o777,
+        .pty_master => st.* = ptmxStat(),
+        .pty_slave => st.* = ptsStat(of.pty.index, of.pty.uid, of.pty.gid),
         .file => if (devnode.of(&of.node)) |d| {
             st.* = blockStat(d);
         } else fileStat(&of.node, st),
@@ -2902,7 +3205,7 @@ fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
         },
         3 => { // F_GETFL
             const access: u64 = switch (of.kind) {
-                .console, .null_device, .random_device, .eventfd, .socket => abi.O.RDWR,
+                .console, .null_device, .random_device, .eventfd, .socket, .pty_master, .pty_slave => abi.O.RDWR,
                 .epoll, .signalfd, .inotify => abi.O.RDONLY,
                 .file => (if (!of.readable) @as(u64, abi.O.WRONLY) else if (of.writable) @as(u64, abi.O.RDWR) else abi.O.RDONLY) |
                     (if (of.append) @as(u64, abi.O.APPEND) else 0),
@@ -3190,6 +3493,7 @@ fn sourceOf(of: *OpenFile) ?*readiness.Source {
     return switch (of.kind) {
         .pipe_read, .pipe_write, .pipe_both => kpipe.sourceOf(of.pipe),
         .console => &tty.source,
+        .pty_master, .pty_slave => &of.pty.source,
         .eventfd => &of.eventfd.source,
         .inotify => kinotify.sourceOf(of.inotify),
         .socket => ksocket.sourceOf(of.socket),
@@ -3250,6 +3554,15 @@ fn pollState(of: *OpenFile, events: i16) i16 {
     switch (of.kind) {
         // The console can be written to, and read once a line is typed.
         .console => return events & (abi.POLL.OUT | if (tty.readable()) @as(i16, abi.POLL.IN) else 0),
+        // A pseudo-terminal's end: hung up once the other end is gone.
+        .pty_master, .pty_slave => {
+            const st = kpty.state(of.pty, of.kind == .pty_master);
+            var r: i16 = 0;
+            if (st.readable) r |= events & in_bits;
+            if (st.writable) r |= events & out_bits;
+            if (st.hung_up) r |= abi.POLL.HUP;
+            return r;
+        },
         .null_device, .random_device => return events & (abi.POLL.IN | abi.POLL.OUT),
         .directory => return events & abi.POLL.IN,
         // A file can always be read.
@@ -5441,6 +5754,10 @@ fn objectVersion(of: *OpenFile, events: u32) u64 {
         .pipe_write => kpipe.versions(of.pipe).out,
         .pipe_both => pickVersion(kpipe.versions(of.pipe), in, out),
         .console => tty.changeCount(),
+        .pty_master, .pty_slave => blk: {
+            const v = kpty.versions(of.pty, of.kind == .pty_master);
+            break :blk pickVersion(.{ .in = v.in, .out = v.out }, in, out);
+        },
         .eventfd => pickVersion(kepoll.eventVersion(of.eventfd), in, out),
         .inotify => kinotify.state(of.inotify).version,
         .socket => pickVersion(ksocket.versionOf(of.socket), in, out),
@@ -5864,8 +6181,8 @@ fn sysSchedPriorityRange(policy: u64) u64 {
     return if (policy == abi.SCHED.OTHER) 0 else err(.INVAL);
 }
 
-/// `getsid`: every process is a session of its own, since there is no
-/// terminal to share. `ESRCH` for another process.
+/// `getsid`: the session of a process (0: the caller's), as `setsid` and
+/// `fork` left it. `ESRCH` for a process there is not.
 fn sysGetsid(pid: u64) u64 {
     if (thread.current().process == null) return err(.NOSYS);
     return proc.groupOf(pid, .session) orelse err(.SRCH);

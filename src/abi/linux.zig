@@ -577,6 +577,7 @@ pub const O = struct {
     pub const ACCMODE = 3;
     pub const CREAT = 0o100;
     pub const EXCL = 0o200;
+    pub const NOCTTY = 0o400;
     pub const TRUNC = 0o1000;
     pub const APPEND = 0o2000;
     pub const NONBLOCK = 0o4000;
@@ -1023,12 +1024,22 @@ pub const TIOC = struct {
     pub const TCSETS = 0x5402;
     pub const TCSETSW = 0x5403;
     pub const TCSETSF = 0x5404;
+    pub const TCSBRK = 0x5409;
+    pub const TCXONC = 0x540A;
     pub const TCFLSH = 0x540B;
+    pub const TIOCSCTTY = 0x540E;
     pub const TIOCGPGRP = 0x540F;
     pub const TIOCSPGRP = 0x5410;
+    pub const TIOCOUTQ = 0x5411;
     pub const TIOCGWINSZ = 0x5413;
     pub const TIOCSWINSZ = 0x5414;
     pub const FIONREAD = 0x541B;
+    pub const TIOCNOTTY = 0x5422;
+    pub const TIOCGSID = 0x5429;
+    pub const TIOCGPTN = 0x8004_5430;
+    pub const TIOCSPTLCK = 0x4004_5431;
+    pub const TIOCGPTLCK = 0x8004_5439;
+    pub const TIOCGPTPEER = 0x5441;
 };
 
 /// `struct epoll_event`: packed on x86-64, 12 bytes.

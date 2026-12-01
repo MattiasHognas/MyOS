@@ -521,11 +521,10 @@ its own and hands frames to GTK as `dma-buf`s.
 
 *For MyOS:* pseudo-terminals (`/dev/ptmx`, `devpts`) are needed before any
 desktop (ssh, tmux, `script`, test harnesses, every terminal emulator);
-a task now, before the I/O completions (decided below). foot is the
-first graphical terminal (no GPU needed); Ghostty a goal once GTK4 and GL
-run. To try:
-whether Ghostty under llvmpipe needs a kernel DRM device for its
-`dma-buf`s (Linux has `udmabuf`).
+done first (decided below): `pty.zig`, with Debian's `script` and tmux
+as a roadmap task still. foot is the first graphical terminal (no GPU
+needed); Ghostty a goal once GTK4 and GL run. To try: whether Ghostty
+under llvmpipe needs a kernel DRM device for its `dma-buf`s (Linux has `udmabuf`).
 
 ### Decided (2026-12-01)
 
