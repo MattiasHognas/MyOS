@@ -1,0 +1,43 @@
+# samples 96
+# count percent function
+52 54.2 kernel.thread.idleOnce
+18 18.8 kernel.sync.mutex.Mutex.lock
+6 6.3 kernel.sync.mutex.Mutex.unlock
+3 3.1 kernel.syscall.sysWrite
+2 2.1 kernel.vfs.mountBelow
+2 2.1 tree.Tree.itemIndex
+1 1.0 kernel.heap.alloc
+1 1.0 kernel.vfs.normalize
+1 1.0 kernel.thread.firstRun
+1 1.0 kernel.vfs.resolve
+1 1.0 kernel.names_core.Cache(kernel.names.Env).findOpaque
+1 1.0 tree.Tree.leafFor
+1 1.0 tree.Tree.childIndex
+1 1.0 volume.Volume.findEntry
+1 1.0 format.Dirent.decode
+1 1.0 volume.Volume.statInto
+1 1.0 kernel.syscall.Path.fromFollowing
+1 1.0 kernel.fs.myfsfs.meta
+1 1.0 memcpy
+# count address
+49 kernel.thread.idleOnce+0x141
+18 kernel.sync.mutex.Mutex.lock+0xe3
+6 kernel.sync.mutex.Mutex.unlock+0xd8
+3 kernel.thread.idleOnce+0x16c
+3 kernel.syscall.sysWrite+0x3c1
+2 tree.Tree.itemIndex+0x97
+1 kernel.vfs.mountBelow+0x193
+1 kernel.vfs.mountBelow+0x199
+1 kernel.vfs.resolve+0x48
+1 tree.Tree.leafFor+0x1db
+1 tree.Tree.childIndex+0x34
+1 volume.Volume.findEntry+0x342
+1 format.Dirent.decode+0x89
+1 volume.Volume.statInto+0x29
+1 kernel.thread.firstRun+0xd3
+1 kernel.vfs.normalize+0xe0
+1 kernel.heap.alloc+0x2c4
+1 kernel.syscall.Path.fromFollowing+0x37a
+1 kernel.names_core.Cache(kernel.names.Env).findOpaque+0x409
+1 kernel.fs.myfsfs.meta+0xac
+1 memcpy+0x7f

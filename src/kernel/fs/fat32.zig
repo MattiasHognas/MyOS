@@ -1420,6 +1420,24 @@ pub const Volume = struct {
         @memcpy(out, data[@intCast((location * ENTRY_SIZE) % v.bytes_per_sector)..][0..ENTRY_SIZE]);
     }
 
+    /// The file or directory whose short entry is at `location` (as a
+    /// lookup gave it, `Entry.location`), read again without a walk:
+    /// `error.NotFound` if the entry there is free, removed, a long name's
+    /// or the label. Its name is not read (`out.name` is empty), nor where
+    /// it is in its directory (`dir`, `slot`, `long_slots`).
+    pub fn entryInto(v: *Volume, location: u64, out: *Entry) Error!void {
+        var e: [ENTRY_SIZE]u8 = undefined;
+        try v.entryAt(location, &e);
+        const attr = e[11];
+        if (e[0] == 0 or e[0] == 0xE5 or attr & ATTR.LONG_NAME_MASK == ATTR.LONG_NAME or attr & ATTR.VOLUME_ID != 0 or isDot(&e) != 0) return error.NotFound;
+        const bytes = location * ENTRY_SIZE;
+        v.fill(out, &e, bytes / v.bytes_per_sector, @intCast(bytes % v.bytes_per_sector), "");
+        out.dir = 0;
+        out.slot = 0;
+        out.long_slots = 0;
+        out.short_len = 0;
+    }
+
     fn putEntryAt(v: *Volume, location: u64, e: *const [ENTRY_SIZE]u8) Error!void {
         const s = (location * ENTRY_SIZE) / v.bytes_per_sector;
         if (location == 0 or s < v.data_start) return error.Damaged;

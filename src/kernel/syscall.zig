@@ -102,7 +102,7 @@ const Path = struct {
     directory_wanted: bool,
 
     fn deinit(self: *Path) void {
-        heap.allocator.free(self.storage);
+        putPathBuffer(self.storage);
     }
 
     const Result = union(enum) { path: Path, fail: u64 };
@@ -173,7 +173,7 @@ const Path = struct {
 
     fn fromFollowing(dirfd: u64, ptr: u64, follow_last: bool) Result {
         const p = thread.current().process orelse return .{ .fail = err(.NOSYS) };
-        const storage = heap.allocator.alloc(u8, 3 * abi.PATH_MAX) catch return .{ .fail = err(.NOMEM) };
+        const storage = getPathBuffer() orelse return .{ .fail = err(.NOMEM) };
         const raw_buf = storage[0..abi.PATH_MAX];
         // One byte less than the buffer: a path is at most `PATH_MAX - 1`
         // bytes, so that it fits a buffer of `PATH_MAX` with its NUL.
@@ -204,10 +204,55 @@ const Path = struct {
             if (!reach.allows(text)) break :blk err(.NOENT);
             return .{ .path = .{ .storage = storage, .text = text, .directory_wanted = directory_wanted } };
         };
-        heap.allocator.free(storage);
+        putPathBuffer(storage);
         return .{ .fail = fail };
     }
 };
+
+/// The bytes of a `Path`'s buffers: three of `PATH_MAX`.
+const PATH_BUFFER = 3 * abi.PATH_MAX;
+
+/// A `Path`'s buffer kept for the next one, one a CPU (Linux's
+/// `names_cache`): 12 KiB is a large block of the heap, cut from its
+/// first-fit list under the heap's one lock, which every system call that
+/// takes a path took twice, on every CPU. Taken and put back by an atomic
+/// swap on the slot of the CPU the caller is on (any slot is right: a
+/// thread moved meanwhile puts it back on another CPU's).
+var path_buffers: [percpu.MAX_CPUS]std.atomic.Value(?*[PATH_BUFFER]u8) align(64) = @splat(.init(null));
+
+fn pathSlot() *std.atomic.Value(?*[PATH_BUFFER]u8) {
+    const id: usize = if (percpu.currentIfReady()) |c| c.id else 0;
+    return &path_buffers[id];
+}
+
+/// A buffer for a `Path`: the one this CPU keeps, or a new one; null
+/// without memory.
+fn getPathBuffer() ?[]u8 {
+    const flags = cpu.saveAndDisableInterrupts();
+    const kept = pathSlot().swap(null, .acquire);
+    cpu.restoreInterrupts(flags);
+    if (kept) |b| return b;
+    const b = heap.allocator.alloc(u8, PATH_BUFFER) catch return null;
+    return b;
+}
+
+/// The buffer of a `Path` done with: kept for the next one if this CPU
+/// keeps none, else given back.
+fn putPathBuffer(storage: []u8) void {
+    const b: *[PATH_BUFFER]u8 = storage[0..PATH_BUFFER];
+    const flags = cpu.saveAndDisableInterrupts();
+    const kept = pathSlot().cmpxchgStrong(null, b, .release, .monotonic) == null;
+    cpu.restoreInterrupts(flags);
+    if (!kept) heap.allocator.free(storage);
+}
+
+/// Every buffer kept given back to the heap: for tests that count what
+/// the kernel holds.
+pub fn dropPathBuffers() void {
+    for (&path_buffers) |*slot| {
+        if (slot.swap(null, .acquire)) |b| heap.allocator.free(b);
+    }
+}
 
 /// `myos_view(paths, count)` (MyOS's own): narrow the caller's view of the
 /// filesystem (`view.zig`) to the `count` absolute paths in the array at

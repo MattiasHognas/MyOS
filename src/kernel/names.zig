@@ -10,7 +10,7 @@
 //! lock held.
 //!
 //! The cache holds at most one entry for every 8 KiB of memory (an entry
-//! is some 60 bytes and its name: about 1% of memory at most; 131 072
+//! is 64 bytes and its name: about 1% of memory at most; 131 072
 //! names with 1 GiB), and lets half of them go at once when memory is
 //! short (below the page cache's low watermark), as the page cache lets
 //! its clean pages go.

@@ -230,10 +230,11 @@ hold up these.
     in memory. Its times and size kept in the `File` (or an inode cache)
     would let `stat` go by without the mutex.
 - [ ] **FAT32's directories: a name found without scanning and decoding
-  the whole directory.** The VFS's cache of names knows a FAT32 name
-  (2026-12-01), but a file's node is still asked by its path
-  (`fatfs.lookup`: FAT32 gives no handle for `vfs.Fs.node_of`, which
-  could be the entry's place, `Entry.location`, read back directly). A
+  the whole directory.** Since the VFS's cache of names (2026-12-01) a
+  name seen before costs no scan (a file's node by its entry's place,
+  `fatfs.nodeOf`): `vfat_stat` 11.6 times Linux, `vfat_lookup` 10.6–14
+  with 2 and 4 copies, where most names were seen before; with one copy
+  84 (a 99th percentile of 275 µs), the names first seen in the run. A
   lookup the cache of paths does not have
   (`blockfs.Names`) reads the directory from its start and turns every
   entry's short name and date into what a lookup returns before it
@@ -246,9 +247,10 @@ hold up these.
   before decoding anything, and keep a large directory's names hashed
   while the volume does not change.
 - [ ] **A path walked once a system call.** With the cache of names
-  (2026-12-01) a `stat` on myfs is 5.45 times Linux's, `erofs_lookup`
-  3.7, and part of what is left is the VFS's own: `syscall.Path` takes
-  12 KiB of the heap for every path; `vfs.followLinksChecked` asks
+  (2026-12-01) a `stat` on myfs is 4.1 times Linux's (815 ns),
+  `native_lookup` 4.1, `erofs_lookup` 3.1, and part of what is left is
+  the VFS's own (in the profile of `erofs_lookup`, `vfs.resolve` is the
+  largest part of the kernel's own time): `vfs.followLinksChecked` asks
   `readLink` of every part's path, each walked from the mount's root
   again (a path of k parts is k(k+1)/2 looks in the cache); every call
   into the VFS finds its mount by pinning every mount there is

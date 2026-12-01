@@ -1778,6 +1778,7 @@ pub fn footprint() Footprint {
         // What the cache of names keeps is a cache, as the page cache's
         // pages are: let go of, so that it is not counted as held.
         if (name_cache.get()) |c| c.clear();
+        kernel_root.kernel.syscall.dropPathBuffers(); // (kept for the next path, one a CPU)
         const made = thread.spawnedCount();
         const freed = thread.reapedCount();
         f = footprintNow();

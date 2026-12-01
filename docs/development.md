@@ -451,15 +451,28 @@ before → after):
   2.22; `erofs_lookup_cold` 2.36 → 1.29.
 - Changes of names: `native_create` 1.78 → 1.34, `native_unlink` 1.83 →
   1.42, 10.9 → 5.9 with 4 copies (the lookups on the way are the cache's).
-- FAT32 as before (`vfat_lookup` 352, `vfat_stat` 96, `vfat_unlink` 86):
-  its node is still asked by the path (no handle: `node_of`), which
-  scans the directory; FAT32's own task. `vfat_tree_walk` 9.3 → 7.8.
-- What is left in a `stat` on myfs: four turns at the volume's mutex
-  (the node by its handle, the file made and listed, its size and its
-  times, the last hold given back), and the path's work in the VFS
-  (a heap buffer of 12 KiB for the path, each part's link looked at from
-  the mount's root again, every mount pinned to find the one a path is
-  on). The cache's group locks were met 3 times in the run.
+- FAT32 as before in that run (`vfat_lookup` 352, `vfat_stat` 96,
+  `vfat_unlink` 86): the cache knew the names, but a file's node was
+  still asked by its path, which scanned the directory. `vfat_tree_walk`
+  9.3 → 7.8.
+- The cache's group locks were met 3 times in the whole run.
+
+Then (the same day, the families run again alone, with Linux: `--only
+lookup`, `--only stat`), with FAT32's node by its entry's place
+(`fatfs.nodeOf`) and a `Path`'s 12 KiB buffer kept per CPU (it was a
+large block of the heap, under the heap's one lock, twice a call):
+`native_stat` 4.08 (815 ns), `native_lookup` 4.10 (1.08 µs),
+`erofs_lookup` 3.14 (1.09 µs), `vfat_stat` 11.6 (3.9 µs; 26.6 and 56.6
+with 2 and 4 copies), `vfat_lookup` 84 with one copy (a 99th percentile
+of 275 µs: the names first seen in the run, each a scan of the
+directory) and 10.6 and 14.1 with 2 and 4 copies, where most names were
+seen before. With several copies myfs is its volume's mutex: in the
+profile of `native_lookup` (two runs summed, 187 samples) `Mutex.lock`
+and `unlock` are 25% and idle 51%; a `stat` takes it four times
+(`nodeOf`, `size`, `meta`, the last `release`). Of `erofs_lookup`'s few
+samples (38) the kernel's own are led by `vfs.resolve` (every mount
+pinned for every path asked). Both are tasks (myfs's lock for each
+inode; a path walked once a system call).
 - More than 10% slower, each run again alone and within the spread of
   the runs kept before (none touches a name): `mmap_churn` 654 → 791 ns
   (710 alone; 733 and 762 in 21c60bb and b41b68c), `http_go` 25.0 →

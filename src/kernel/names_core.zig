@@ -76,7 +76,7 @@
 //! a spinlock of its own rank, innermost but for the allocators': nothing
 //! is allocated or freed under it.
 //!
-//! **Memory.** An entry is some 56 bytes and its name (and a link's
+//! **Memory.** An entry is 64 bytes and its name (and a link's
 //! target), from the heap: less than Linux's dentry of 192 for the same
 //! name, and there is no inode beside it. The cache holds at most `limit`
 //! entries (`names.zig` sets it from the machine's memory, as the page
@@ -193,6 +193,11 @@ const Entry = struct {
         return std.mem.eql(u8, @constCast(e).name(), name_bytes);
     }
 };
+
+comptime {
+    // What the top of the file says an entry is, against Linux's 192.
+    std.debug.assert(@sizeOf(Entry) == 64);
+}
 
 /// FNV-1a over the parent's id and the name (its ASCII letters in lower
 /// case with `fold`), folded to 32 bits (the standard library's hashes

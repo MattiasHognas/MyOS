@@ -341,6 +341,31 @@ test "writing: files made, written in pieces of every size, read back before and
     try expectEqual(t.v.cluster_count - r.used, try t.v.freeClusters());
 }
 
+test "an entry read again by its place, without a walk: as a lookup gave it, until its name goes" {
+    const t = try T.make(SIZE, 512, 0);
+    defer t.deinit();
+    try t.mkdir("/dir");
+    try t.put("/dir/A Long Name.txt", "contents", 3);
+    const e = try t.entry("/dir/a long name.TXT");
+    var again: fat32.Entry = undefined;
+    try t.v.entryInto(e.location, &again);
+    try expectEqual(e.kind, again.kind);
+    try expectEqual(e.size, again.size);
+    try expectEqual(e.first_cluster, again.first_cluster);
+    try expectEqual(e.attributes, again.attributes);
+    try expectEqual(e.mtime, again.mtime);
+    try expectEqual(e.location, again.location);
+    // A directory's, too.
+    const d = try t.entry("/dir");
+    try t.v.entryInto(d.location, &again);
+    try expectEqual(fat32.Kind.directory, again.kind);
+    // Removed: nothing there.
+    try t.remove("/dir/A Long Name.txt");
+    try std.testing.expectError(error.NotFound, t.v.entryInto(e.location, &again));
+    // The place of a long name's piece is no entry of a file either.
+    try std.testing.expectError(error.NotFound, t.v.entryInto(e.location - 1, &again));
+}
+
 test "writing: at offsets, past the end (zeros between), overwriting in place" {
     const t = try T.make(SIZE, 512, 0);
     defer t.deinit();
