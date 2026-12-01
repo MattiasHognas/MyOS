@@ -40,6 +40,8 @@ and its notes, is this file at the tag `v0.1.0`
 
 1. **The I/O core as completions**, whole and in one go, with the NVMe
    driver's requests and the page cache's writing side on it
+   (and a cached read without the cache's one lock for every page, which
+   the same rewrite touches: decided 2026-12-01)
    ([I/O core](#io-core-and-the-page-cache)). Decided 2026-11-30 as the
    first work after 0.1.
 2. **A first boot on a real machine**: the Planned tasks of
@@ -96,9 +98,6 @@ hold up these.
     copies), `native_rand_write` 1.6 (2.8–2.9), `native_rand_write_cold`
     2.65, `native_create` 3.2–3.6 (12–17), `vfat_rand_write` 1.8
     (2.0–2.5), `vfat_rand_write_cold` 1.35–1.52.
-
-*When needed*
-
 - [ ] **A cached read without the cache's one lock for every page.**
   `pagecache_core.readPlain` finds and pins each page under the cache's
   spinlock (`cached_pages`), copies it, and takes the lock again to unpin
@@ -109,6 +108,9 @@ hold up these.
   million times, 3.4 s waited. Pages found and pinned for a whole call at
   once, and a lookup that does not take the cache's one lock (a lock per
   object, or lookups without a lock as Linux's `filemap_read`).
+
+*When needed*
+
 - [ ] **Reads from the disk by several threads, and FAT32's in
   sequence.** Measured 2026-12-01, not looked at yet: two threads reading
   in sequence are slower than four (`native_seq_read_cold` 374–379 µs a
@@ -172,6 +174,33 @@ hold up these.
   `/etc` work (`fs/subtree.zig` refuses them with `EROFS` today; replacing
   a file by rename works). And partitions named by UUID as well as by
   label (`root=UUID=`).
+- [ ] **myfs: a lock for each inode, and readers of its tree in
+  parallel.** One mutex for the whole volume today; reads of cached file
+  data no longer take it, but lookups, `stat`, listings, filling pages
+  not yet cached and every change take turns. Needs the tree's nodes in
+  memory shared by readers, the volume's buffers per caller, and an order
+  of inode locks for `rename`.
+  - Measured 2026-12-01, with 4 copies against Linux's ext4:
+    `native_lookup` 126–128 times, `native_stat` 109–140, `native_create`
+    12–17, `native_unlink` 6.7–7.5, `native_seq_write` 4.8–5.0,
+    `native_rand_write` 2.8–2.9, and random reads from the disk
+    (`native_rand_read_cold`) 4.1–5.2, as a page not yet cached is filled
+    under the volume's lock, held across the read from the disk
+    (`myfsfs.objectRead`). With one copy each is 1.1 to 11 times. In the
+    profile of `native_lookup` the mutex is 26% of the samples and 56% is
+    idle ([development](development.md#storage-against-linux)).
+- [ ] **FAT32's directories: a name found without scanning and decoding
+  the whole directory.** A lookup the cache of paths does not have
+  (`blockfs.Names`) reads the directory from its start and turns every
+  entry's short name and date into what a lookup returns before it
+  compares (`fat32.Volume.scan`, `putShortChar`, `shortName`: 67% of
+  `vfat_lookup`'s samples). Measured 2026-12-01 in a directory of 10 000:
+  `vfat_lookup` 369 times Linux (1275–1293 with 4 copies), `vfat_stat` 95
+  (416–419), `vfat_unlink` 85–87 (101–104); the first lookup is already
+  faster than Linux's (`vfat_lookup_cold` 0.36), where Linux's dentry
+  cache answers every later one. Compare the name's bytes on the disk
+  before decoding anything, and keep a large directory's names hashed
+  while the volume does not change.
 
 *When needed*
 
@@ -188,21 +217,6 @@ hold up these.
     of a tree, are mostly not among the 256 ([development](development.md#storage-against-linux)).
     The cold walks too, not profiled: `native_tree_walk_cold` 2.2–2.4,
     `erofs_tree_walk_cold` 2.8.
-- [ ] **myfs: a lock for each inode, and readers of its tree in
-  parallel.** One mutex for the whole volume today; reads of cached file
-  data no longer take it, but lookups, `stat`, listings, filling pages
-  not yet cached and every change take turns. Needs the tree's nodes in
-  memory shared by readers, the volume's buffers per caller, and an order
-  of inode locks for `rename`.
-  - Measured 2026-12-01, with 4 copies against Linux's ext4:
-    `native_lookup` 126–128 times, `native_stat` 109–140, `native_create`
-    12–17, `native_unlink` 6.7–7.5, `native_seq_write` 4.8–5.0,
-    `native_rand_write` 2.8–2.9, and random reads from the disk
-    (`native_rand_read_cold`) 4.1–5.2, as a page not yet cached is filled
-    under the volume's lock, held across the read from the disk
-    (`myfsfs.objectRead`). With one copy each is 1.1 to 11 times. In the
-    profile of `native_lookup` the mutex is 26% of the samples and 56% is
-    idle ([development](development.md#storage-against-linux)).
 - [ ] **myfs's `fsync` as fast as ext4's**: `native_fsync_append` (512
   bytes appended and synced) 1.46–1.49 ms against ext4's 0.85–0.87 ms
   (1.7 times), and 2.9 ms against 1.9 ms with 4 threads (1.5 times;
@@ -268,18 +282,6 @@ hold up these.
   0.76 ms, 1.75 times, and 1.4–1.5 times with 4 threads (2026-12-01;
   1.5–1.6 on 2026-11-30, when the time was the disk's and write-back went
   a page at a time). Not profiled again.
-- [ ] **FAT32's directories: a name found without scanning and decoding
-  the whole directory.** A lookup the cache of paths does not have
-  (`blockfs.Names`) reads the directory from its start and turns every
-  entry's short name and date into what a lookup returns before it
-  compares (`fat32.Volume.scan`, `putShortChar`, `shortName`: 67% of
-  `vfat_lookup`'s samples). Measured 2026-12-01 in a directory of 10 000:
-  `vfat_lookup` 369 times Linux (1275–1293 with 4 copies), `vfat_stat` 95
-  (416–419), `vfat_unlink` 85–87 (101–104); the first lookup is already
-  faster than Linux's (`vfat_lookup_cold` 0.36), where Linux's dentry
-  cache answers every later one. Compare the name's bytes on the disk
-  before decoding anything, and keep a large directory's names hashed
-  while the volume does not change.
 - [ ] **FAT32: a page not yet cached filled without the volume's lock
   held across the read from the disk** (`fatfs.objectRead`): random reads
   from the disk with 4 copies are 4.9–5.0 times Linux (1.1–1.3 with one;
