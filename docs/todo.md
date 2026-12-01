@@ -11,7 +11,10 @@ and its notes, is this file at the tag `v0.1.0`
 ## How this file is kept
 
 - **By area, not by milestone.** A task sits under the part of the system
-  it changes. What comes when is the list [Next](#next) alone.
+  it changes. What comes when is the list [Next](#next) alone: a list
+  without numbers, in the order the work comes (the first is the work
+  now), so that nothing elsewhere points at an item by its place. A
+  finished item is taken out of Next, as its tasks are out of their area.
 - **Two kinds of task in each area.** *Planned*: decided, and done when its
   turn in Next comes. *When needed*: known and written down, but done only
   when a program, a benchmark or a bug asks for it (corners of exactness
@@ -38,32 +41,32 @@ and its notes, is this file at the tag `v0.1.0`
 
 ## Next
 
-1. **The I/O core as completions**, whole and in one go, with the NVMe
-   driver's requests and the page cache's writing side on it
-   (and a cached read without the cache's one lock for every page, which
-   the same rewrite touches: decided 2026-12-01)
-   ([I/O core](#io-core-and-the-page-cache)). Decided 2026-11-30 as the
-   first work after 0.1.
-2. **Compatibility checks with real programs**: Debian's `script` and tmux on
-   the pseudo-terminals, and a static busybox ([Programs and
-   compatibility](#programs-and-compatibility)). Decided 2026-12-01: early,
-   right after the I/O core, so what they find is fixed before more is
-   built on it.
-3. **A first boot on a real machine**: the Planned tasks of
-   [Hardware and platform](#hardware-and-platform) (reboot and shutdown,
-   USB keyboards and mice, a real network card, booting without an HPET,
-   then the boot itself). Decided 2026-12-01: after the I/O core, so the
-   new drivers are written on the completion core once.
-4. **Profiles, and the sandboxing calls onto views and rights** (the
-   Planned tasks of [Views, rights and profiles](#views-rights-and-profiles)),
-   **together with the desktop's groundwork** (the framebuffer
-   write-combining, the KMS core, input devices: [Desktop](#desktop),
-   *Groundwork*), so the profiles have a display and input devices to
-   grant. Decided 2026-12-01. They come before any graphical program does.
-5. **The desktop**, the rest of [Desktop](#desktop), as the research of
-   2026-12-01 decided it ([research](research.md#graphics-and-the-desktop)):
-   Debian's compositors without a GPU first, then the GPU, then a
-   compositor of MyOS's own.
+- **The I/O core as completions**, whole and in one go, with the NVMe
+  driver's requests and the page cache's writing side on it
+  (and a cached read without the cache's one lock for every page, which
+  the same rewrite touches: decided 2026-12-01)
+  ([I/O core](#io-core-and-the-page-cache)). Decided 2026-11-30 as the
+  first work after 0.1.
+- **Compatibility checks with real programs**: Debian's `script` and tmux on
+  the pseudo-terminals, and a static busybox ([Programs and
+  compatibility](#programs-and-compatibility)). Decided 2026-12-01: early,
+  right after the I/O core, so what they find is fixed before more is
+  built on it.
+- **A first boot on a real machine**: the Planned tasks of
+  [Hardware and platform](#hardware-and-platform) (reboot and shutdown,
+  USB keyboards and mice, a real network card, booting without an HPET,
+  then the boot itself). Decided 2026-12-01: after the I/O core, so the
+  new drivers are written on the completion core once.
+- **Profiles, and the sandboxing calls onto views and rights** (the
+  Planned tasks of [Views, rights and profiles](#views-rights-and-profiles)),
+  **together with the desktop's groundwork** (the framebuffer
+  write-combining, the KMS core, input devices: [Desktop](#desktop),
+  *Groundwork*), so the profiles have a display and input devices to
+  grant. Decided 2026-12-01. They come before any graphical program does.
+- **The desktop**, the rest of [Desktop](#desktop), as the research of
+  2026-12-01 decided it ([research](research.md#graphics-and-the-desktop)):
+  Debian's compositors without a GPU first, then the GPU, then a
+  compositor of MyOS's own.
 
 The other Planned tasks of each area fit in between, where they do not
 hold up these.
@@ -469,7 +472,7 @@ hold up these.
 
 ## Views, rights and profiles
 
-*Planned* (Next 2; [beyond Linux](design-beyond-linux.md), decision 1)
+*Planned* (in Next, with the desktop's groundwork; [beyond Linux](design-beyond-linux.md), decision 1)
 
 - [ ] **Profiles applied from outside**: a short declaration of a view,
   rights, limits, the network grant (`myos_net`: set by the process itself
@@ -653,7 +656,7 @@ hold up these.
 
 ## Hardware and platform
 
-*Planned* (Next 3: for a first boot on a real machine; decided 2026-12-01)
+*Planned* (in Next: the first boot on a real machine; decided 2026-12-01)
 
 - [ ] **Reboot and shutdown**: Linux's `reboot` call (`RESTART`,
   `POWER_OFF`, `HALT`, with its magic numbers; for user 0, as Linux's
@@ -748,7 +751,7 @@ Xwayland).
 **Done when:** several user programs show windows and are used through
 them, and a graphical terminal runs.
 
-*Groundwork* (Next 3, with the profiles)
+*Groundwork* (in Next, with the profiles)
 
 - [ ] **The framebuffer mapped write-combining** (through the PAT), not
   with ordinary caching: the usual setting, and much faster for drawing
