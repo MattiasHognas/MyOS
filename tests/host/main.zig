@@ -49,6 +49,7 @@ test {
     std.testing.refAllDecls(@import("myfs_test.zig"));
     std.testing.refAllDecls(@import("myfs_damage_test.zig"));
     std.testing.refAllDecls(@import("pagecache_test.zig"));
+    std.testing.refAllDecls(@import("names_test.zig"));
     std.testing.refAllDecls(@import("crash_replay_test.zig"));
     std.testing.refAllDecls(@import("persist_plan_test.zig"));
 }

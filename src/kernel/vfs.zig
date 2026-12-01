@@ -7,10 +7,27 @@
 //! paths here are absolute and normalized (`normalize`): no "." or "..",
 //! no doubled or trailing slashes.
 //!
+//! A path inside a filesystem is walked a name at a time through the
+//! cache of names (`names_core.zig`, whose top says what is kept and
+//! when it goes; the kernel's cache is `names.zig`'s, given here with
+//! `useNames`): `whatAt` asks the cache about each name in turn, and the
+//! filesystem (`Fs.what`, by the path up to that name) only about a name
+//! the cache does not have. What a path names, whether it is a link (and
+//! where to), a directory or a FIFO, and that it names nothing, are
+//! answered from the cache; a file's node is asked of its filesystem by
+//! the handle kept (`Fs.node_of`), or by the path. Every change of a
+//! name (`create`, `mkdir`, `unlink`, `rmdir`, `rename`, `link`,
+//! `symlink`, `makeFifo`) is counted in its mount while it is made
+//! (`beginChange`) and removes the entries of the names it changed
+//! (`endChange`). Mounts come before the cache: a path goes to the
+//! filesystem mounted at its longest prefix first, and each mount has
+//! names of its own (`Slot.instance`).
+//!
 //! This module has no kernel dependencies, so it is also tested natively
 //! on the host.
 
 const std = @import("std");
+pub const names_core = @import("names_core.zig");
 
 /// What can go wrong with a path or a file. `syscall.zig` gives each its
 /// Linux error number.
@@ -74,7 +91,32 @@ pub const MAX_MOUNTS = 8;
 const Slot = struct {
     state: std.atomic.Value(u32) = .init(0),
     mount: Mount = undefined,
+    /// The mount's id in the cache of names, the parent of its root's
+    /// names: a new one for every mount, so nothing kept of another
+    /// filesystem is found under it.
+    instance: u64 = 0,
+    /// Changes of names begun in the mount, and those not yet ended
+    /// (`beginChange`): a walk keeps what it found only if the first has
+    /// not moved, and keeps nothing while the second is not 0.
+    gen: std.atomic.Value(u64) = .init(0),
+    changing: std.atomic.Value(u32) = .init(0),
 };
+
+/// The ids of mounts, apart from the cache's own (which count from 1).
+var next_instance: std.atomic.Value(u64) = .init(1 << 63);
+
+fn newInstance() u64 {
+    return next_instance.fetchAdd(1, .monotonic);
+}
+
+/// The cache of names, once there is one (`useNames`).
+var names: ?names_core.Interface = null;
+
+/// Walk paths through `cache` from now on (null: ask the filesystems
+/// every time). Set once at boot, and by tests.
+pub fn useNames(cache: ?names_core.Interface) void {
+    names = cache;
+}
 
 /// The slot holds a mount (and the low bits count its users).
 const LIVE: u32 = 1 << 31;
@@ -286,7 +328,56 @@ pub const Fs = struct {
     sync: ?*const fn (ctx: *anyopaque) Error!void = null,
     /// How large it is and how full, for `statfs`. Null: in memory.
     statfs: ?*const fn (ctx: *anyopaque, out: *Space) void = null,
+    /// What `path` names, in one call, for the cache of names: into
+    /// `out`, a link's target copied into `target` as far as it fits.
+    /// `.unknown` if that could not be found out (a read failed), which
+    /// is not kept. Null: the VFS asks `readlink`, `is_dir`, `fifo_at`
+    /// and `lookup` in turn.
+    what: ?*const fn (ctx: *anyopaque, path: []const u8, out: *What, target: []u8) void = null,
+    /// The node of the file whose handle `what` gave (`What.handle`),
+    /// which `path` named then, as `lookup` would give it, without a
+    /// walk of the path; null if it is not a file (any more), and the VFS
+    /// then asks `lookup`. Null: `lookup` is asked.
+    node_of: ?*const fn (ctx: *anyopaque, handle: u64, path: []const u8) ?Node = null,
 };
+
+/// What a name is, as a filesystem says it (`Fs.what`).
+pub const What = struct {
+    kind: names_core.Kind = .unknown,
+    /// The filesystem's own for it, for `Fs.node_of` (0: none).
+    handle: u64 = 0,
+    /// A FIFO's or a socket's number (`Fs.fifo_at`).
+    fifo: u64 = 0,
+    /// A link's whole target length.
+    target_len: usize = 0,
+};
+
+/// `fs.what` of `path`, or what the other calls of `fs` say if it has
+/// none. For a filesystem made of others (`fs/subtree.zig`) too.
+pub fn whatIn(fs: *const Fs, path: []const u8, out: *What, target: []u8) void {
+    if (fs.what) |f| return f(fs.ctx, path, out, target);
+    out.* = .{ .kind = .none };
+    if (path.len == 1) {
+        out.kind = .directory;
+        return;
+    }
+    if (fs.readlink) |f| if (f(fs.ctx, path, target)) |n| {
+        out.* = .{ .kind = .symlink, .target_len = n };
+        return;
+    };
+    if (fs.is_dir) |f| if (f(fs.ctx, path)) {
+        out.kind = .directory;
+        return;
+    };
+    if (fs.fifo_at) |f| if (f(fs.ctx, path)) |id| {
+        out.* = .{ .kind = .fifo, .fifo = id };
+        return;
+    };
+    if (fs.lookup(fs.ctx, path)) |node| {
+        release(&node);
+        out.kind = .file;
+    }
+}
 
 /// What `statfs` says of a filesystem on a disk.
 pub const Space = struct {
@@ -396,6 +487,8 @@ pub fn symlink(path: []const u8, target: []const u8) Error!void {
     const at = resolve(path) orelse return error.NotFound;
     defer at.done();
     const f = at.fs().symlink orelse return error.ReadOnly;
+    beginChange(&at);
+    defer endChange(&at);
     return f(at.fs().ctx, at.rest, target);
 }
 
@@ -407,6 +500,8 @@ pub fn link(old: []const u8, new: []const u8) Error!void {
     defer to.done();
     if (from.fs().ctx != to.fs().ctx or from.skipped() != to.skipped()) return error.CrossDevice;
     const f = from.fs().link orelse return error.ReadOnly;
+    beginChange(&to);
+    defer endChange(&to);
     return f(from.fs().ctx, from.rest, to.rest);
 }
 
@@ -415,8 +510,13 @@ pub fn link(old: []const u8, new: []const u8) Error!void {
 pub fn fifoAt(path: []const u8) ?u64 {
     const at = resolve(path) orelse return null;
     defer at.done();
-    const f = at.fs().fifo_at orelse return null;
-    return f(at.fs().ctx, at.rest);
+    if (names == null or at.fs().what == null and at.fs().fifo_at == null) {
+        const f = at.fs().fifo_at orelse return null;
+        return f(at.fs().ctx, at.rest);
+    }
+    var a: Answer = undefined;
+    whatAt(&at, &.{}, &a);
+    return if (a.w.kind == .fifo) a.w.fifo else null;
 }
 
 /// Make a FIFO at `path`, known as `id`. `error.ReadOnly` on a filesystem
@@ -425,6 +525,8 @@ pub fn makeFifo(path: []const u8, id: u64) Error!void {
     const at = resolve(path) orelse return error.NotFound;
     defer at.done();
     const f = at.fs().mkfifo orelse return error.ReadOnly;
+    beginChange(&at);
+    defer endChange(&at);
     return f(at.fs().ctx, at.rest, id);
 }
 
@@ -439,6 +541,7 @@ pub fn mountRoot(fs: Fs) void {
         if (!is_root) continue;
         while (s.state.cmpxchgWeak(LIVE, FILLING, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
         s.mount = .{ .path = "/", .fs = fs };
+        s.instance = newInstance();
         s.state.store(LIVE, .release);
         return;
     }
@@ -452,6 +555,7 @@ pub fn mount(path: []const u8, fs: Fs) error{TooManyMounts}!void {
     for (&slots) |*s| {
         if (s.state.cmpxchgStrong(0, FILLING, .acquire, .monotonic) != null) continue;
         s.mount = .{ .path = path, .fs = fs };
+        s.instance = newInstance();
         s.state.store(LIVE, .release);
         return;
     }
@@ -552,13 +656,165 @@ fn resolve(path: []const u8) ?At {
     return .{ .slot = s, .rest = if (rest.len == 0) "/" else rest };
 }
 
+/// What `whatAt` found.
+const Answer = struct {
+    w: What = .{},
+    /// The mount's change count when the walk began, if no change was in
+    /// progress then: a handle in `w` may be used if it has not moved
+    /// since (`lookup`).
+    seen: ?u64 = null,
+};
+
+/// What `at.rest` names: from the cache of names as far as it has the
+/// path, a name at a time, and from the filesystem for the rest (what it
+/// says is kept, unless a change of a name began meanwhile). A link's
+/// target is copied into `target` as far as it fits (its whole length in
+/// `out.w.target_len`).
+fn whatAt(at: *const At, target: []u8, out: *Answer) void {
+    out.* = .{};
+    const rest = at.rest;
+    if (rest.len == 1) {
+        out.w.kind = .directory; // the filesystem's root
+        return;
+    }
+    const nc = names orelse return whatIn(at.fs(), rest, &out.w, target);
+    const slot = at.slot;
+    const seen = slot.gen.load(.acquire);
+    if (slot.changing.load(.acquire) != 0) return whatIn(at.fs(), rest, &out.w, target);
+    out.seen = seen;
+    var parent = slot.instance;
+    var start: usize = 1;
+    while (true) {
+        const end = std.mem.indexOfScalarPos(u8, rest, start, '/') orelse rest.len;
+        const last = end == rest.len;
+        const name = rest[start..end];
+        var w: What = .{};
+        var id: ?u64 = null;
+        if (nc.find(nc.ctx, parent, name, if (last) target else &.{})) |info| {
+            w = .{ .kind = info.kind, .handle = info.handle, .fifo = info.fifo, .target_len = info.target_len orelse 0 };
+            id = info.id;
+            // A link kept without its target, which is wanted now: asked
+            // again, and kept with it.
+            if (last and info.kind == .symlink and info.target_len == null and target.len != 0) id = missed(nc, at, end, parent, target, seen, &w);
+        } else id = missed(nc, at, end, parent, if (last) target else &.{}, seen, &w);
+        if (last) {
+            out.w = w;
+            return;
+        }
+        switch (w.kind) {
+            .directory => parent = id orelse return whatIn(at.fs(), rest, &out.w, target),
+            // Nothing on the way: nothing at the end.
+            .none => {
+                out.w = .{ .kind = .none };
+                return;
+            },
+            // A file on the way, or what could not be read: the filesystem
+            // says what the whole path is (`ENOTDIR` is the caller's).
+            else => return whatIn(at.fs(), rest, &out.w, target),
+        }
+        start = end + 1;
+    }
+}
+
+/// For `whatAt`: the name ending at `end` of `at.rest` was not in the
+/// cache (or not all of it). What its filesystem says of the path up to
+/// it, into `w`, kept as the name `at.rest[..end]`'s last part in
+/// `parent`; the id of its entry, or null if nothing was kept.
+noinline fn missed(nc: names_core.Interface, at: *const At, end: usize, parent: u64, target: []u8, seen: u64, w: *What) ?u64 {
+    const prefix = at.rest[0..end];
+    whatIn(at.fs(), prefix, w, target);
+    const name = prefix[std.mem.lastIndexOfScalar(u8, prefix, '/').? + 1 ..];
+    const whole = w.kind == .symlink and target.len != 0 and w.target_len <= target.len;
+    const found: names_core.Found = .{ .kind = w.kind, .handle = w.handle, .fifo = w.fifo, .target = if (whole) target[0..w.target_len] else null };
+    return nc.insert(nc.ctx, parent, name, &found, &at.slot.gen, seen);
+}
+
+/// What `path` names, for a caller that would otherwise ask whether it is
+/// a link, a FIFO, a file and a directory in turn (`syscall.named`): the
+/// kind (a mount point, and what leads to one, are directories) and a
+/// FIFO's number.
+pub const Kind = struct {
+    kind: names_core.Kind,
+    fifo: u64 = 0,
+    /// A mount lies below it: it is a directory if it is nothing else.
+    mount_below: bool = false,
+};
+
+pub fn kindOf(path: []const u8) Kind {
+    const at = resolve(path) orelse return .{ .kind = .none };
+    defer at.done();
+    var a: Answer = undefined;
+    whatAt(&at, &.{}, &a);
+    return .{ .kind = a.w.kind, .fifo = a.w.fifo, .mount_below = mountBelow(path) };
+}
+
 /// Look up the file at `path`. Returns null if there is none (or it is a
 /// directory, or nothing is mounted). The node holds the file until it is
 /// given to `release`.
 pub fn lookup(path: []const u8) ?Node {
     const at = resolve(path) orelse return null;
     defer at.done();
+    if (names == null) return at.fs().lookup(at.fs().ctx, at.rest);
+    var a: Answer = undefined;
+    whatAt(&at, &.{}, &a);
+    switch (a.w.kind) {
+        .file => {},
+        .unknown => return at.fs().lookup(at.fs().ctx, at.rest),
+        else => return null,
+    }
+    if (a.w.handle != 0) if (at.fs().node_of) |node_of| if (a.seen) |seen| {
+        if (node_of(at.fs().ctx, a.w.handle, at.rest)) |node| {
+            // Taken only if no change of a name began since the walk did:
+            // the handle may be another file's after one.
+            if (at.slot.changing.load(.acquire) == 0 and at.slot.gen.load(.acquire) == seen) return node;
+            release(&node);
+        }
+    };
     return at.fs().lookup(at.fs().ctx, at.rest);
+}
+
+/// Whether a mount lies below `path` (not at it).
+fn mountBelow(path: []const u8) bool {
+    for (&slots) |*s| {
+        const m = pin(s) orelse continue;
+        defer unpin(s);
+        if (m.path.len > path.len and within(m.path, path)) return true;
+    }
+    return false;
+}
+
+/// A change of names in the mount of `at` begins: walks keep nothing
+/// they find from now until it ends, and what they found before is not
+/// kept either.
+fn beginChange(at: *const At) void {
+    _ = at.slot.changing.fetchAdd(1, .seq_cst);
+    _ = at.slot.gen.fetchAdd(1, .seq_cst);
+}
+
+/// The change ends: the entry of `at.rest`, whose name it changed, is
+/// removed (and with a directory's, everything below it).
+fn endChange(at: *const At) void {
+    forget(at, at.rest);
+    _ = at.slot.changing.fetchSub(1, .seq_cst);
+}
+
+/// The entry kept for `rest` (a path in the filesystem of `at`), if the
+/// cache has it: found by the names before it, as a walk finds it; if
+/// one of them is not kept, neither is it.
+fn forget(at: *const At, rest: []const u8) void {
+    const nc = names orelse return;
+    if (rest.len <= 1) return;
+    var parent = at.slot.instance;
+    var start: usize = 1;
+    while (true) {
+        const end = std.mem.indexOfScalarPos(u8, rest, start, '/') orelse rest.len;
+        const name = rest[start..end];
+        if (end == rest.len) return nc.remove(nc.ctx, parent, name);
+        const info = nc.find(nc.ctx, parent, name, &.{}) orelse return;
+        if (info.kind != .directory) return;
+        parent = info.id;
+        start = end + 1;
+    }
 }
 
 /// Let go of a node from `lookup` or `create`.
@@ -639,6 +895,8 @@ pub fn create(path: []const u8) Error!Node {
     defer at.done();
     const f = at.fs().create orelse return error.ReadOnly;
     if (at.rest.len == 1) return error.Exists; // a mount point is a directory
+    beginChange(&at);
+    defer endChange(&at);
     return f(at.fs().ctx, at.rest);
 }
 
@@ -648,6 +906,8 @@ pub fn mkdir(path: []const u8) Error!void {
     defer at.done();
     if (at.rest.len == 1 or isDirectory(path)) return error.Exists;
     const f = at.fs().mkdir orelse return error.ReadOnly;
+    beginChange(&at);
+    defer endChange(&at);
     return f(at.fs().ctx, at.rest);
 }
 
@@ -657,6 +917,8 @@ pub fn unlink(path: []const u8) Error!void {
     defer at.done();
     if (holdsMount(path)) return error.IsDirectory;
     const f = at.fs().unlink orelse return if (lookupExists(path) or isLink(path)) error.ReadOnly else if (isDirectory(path)) error.IsDirectory else error.NotFound;
+    beginChange(&at);
+    defer endChange(&at);
     return f(at.fs().ctx, at.rest);
 }
 
@@ -666,6 +928,8 @@ pub fn rmdir(path: []const u8) Error!void {
     defer at.done();
     if (holdsMount(path)) return error.Busy;
     const f = at.fs().rmdir orelse return if (isDirectory(path)) error.ReadOnly else if (lookupExists(path)) error.NotDirectory else error.NotFound;
+    beginChange(&at);
+    defer endChange(&at);
     return f(at.fs().ctx, at.rest);
 }
 
@@ -678,6 +942,10 @@ pub fn rename(old: []const u8, new: []const u8) Error!void {
     if (holdsMount(old) or holdsMount(new)) return error.Busy;
     if (from.fs().ctx != to.fs().ctx or from.skipped() != to.skipped()) return error.CrossDevice;
     const f = from.fs().rename orelse return if (lookupExists(old) or isDirectory(old) or isLink(old)) error.ReadOnly else error.NotFound;
+    beginChange(&from);
+    defer endChange(&from);
+    if (to.slot != from.slot) beginChange(&to);
+    defer if (to.slot != from.slot) endChange(&to) else forget(&to, to.rest);
     return f(from.fs().ctx, from.rest, to.rest);
 }
 
@@ -693,13 +961,14 @@ pub fn isDirectory(path: []const u8) bool {
     const at = resolve(path) orelse return false;
     defer at.done();
     if (at.rest.len == 1) return true; // the root of a filesystem
-    for (&slots) |*s| {
-        const m = pin(s) orelse continue;
-        defer unpin(s);
-        if (m.path.len > path.len and within(m.path, path)) return true;
+    if (mountBelow(path)) return true;
+    if (names == null) {
+        const is_dir = at.fs().is_dir orelse return false;
+        return is_dir(at.fs().ctx, at.rest);
     }
-    const is_dir = at.fs().is_dir orelse return false;
-    return is_dir(at.fs().ctx, at.rest);
+    var a: Answer = undefined;
+    whatAt(&at, &.{}, &a);
+    return a.w.kind == .directory;
 }
 
 /// The name mount `m` (pinned) puts into the directory `dir`: the part of
@@ -769,8 +1038,13 @@ pub fn readLink(path: []const u8, buf: []u8) ?usize {
     const at = resolve(path) orelse return null;
     defer at.done();
     if (at.rest.len == 1) return null; // a mount point is a directory
-    const f = at.fs().readlink orelse return null;
-    return f(at.fs().ctx, at.rest, buf);
+    if (names == null or at.fs().what == null and at.fs().readlink == null) {
+        const f = at.fs().readlink orelse return null;
+        return f(at.fs().ctx, at.rest, buf);
+    }
+    var a: Answer = undefined;
+    whatAt(&at, buf, &a);
+    return if (a.w.kind == .symlink) a.w.target_len else null;
 }
 
 /// Whether `path` is a symbolic link.
