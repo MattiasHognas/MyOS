@@ -6222,6 +6222,23 @@ fn thirdTell(i: usize) void {
 /// Needs two CPUs (0 without them). Returns 0, or the first failing check.
 pub fn wokenAfterThird() u32 {
     if (percpu.count() < 2 or thread.isParked(1) or thread.isParked(0)) return 0;
+    // A few tries: this thread, on CPU 0, says when CPU 1's ticks begin to
+    // count, and a host that stops CPU 0 just then (a virtual CPU waiting
+    // for a real one) makes them more than they were; so does a thread of
+    // the kernel's that is given CPU 1 in between. What this guards
+    // against waited four or five ticks every time.
+    var failed: u32 = 0;
+    for (0..5) |_| {
+        failed = wokenAfterThirdOnce();
+        if (failed != 7) break;
+        kernel_root.print("  woken after a third thread: ran after {d} ticks of CPU 1; again\n", .{third_waited});
+    }
+    return failed;
+}
+
+var third_waited: u64 = 0;
+
+fn wokenAfterThirdOnce() u32 {
     const mine = thread.affinityOf(thread.current());
     thread.setAffinity(thread.current(), 1 << 0);
     thread.moveIfNotAllowed();
@@ -6280,7 +6297,8 @@ pub fn wokenAfterThird() u32 {
             std.atomic.spinLoopHint();
         }
         // (Counted in the ticks CPU 1 took meanwhile: the spinner had two at most.)
-        if (failed == 0 and third_ran_ticks -| told > 2) failed = 7;
+        third_waited = third_ran_ticks -| told;
+        if (failed == 0 and third_waited > 2) failed = 7;
     }
     third_stop.store(true, .release);
     thirdTell(0);
