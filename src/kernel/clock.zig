@@ -1,38 +1,52 @@
 //! The clocks programs read (`clock_gettime` and the like).
 //!
-//! **Monotonic time** comes from the TSC where the CPU's is invariant (it
-//! runs at one rate whatever the CPU's speed and sleep states: CPUID
-//! 0x80000007, EDX bit 8), calibrated against the HPET at boot, and from
-//! the HPET otherwise. Reading the TSC is an instruction; reading the
-//! HPET is a slow access to a device, and runtimes read the clock all the
-//! time. Every CPU that comes up checks that its TSC is in step with the
-//! boot CPU's (`syncCpu`, as Linux's `check_tsc_sync_target`): the two
-//! read their TSCs in turn under a lock for 2 ms, and no reading may come
-//! out earlier than the other CPU's before it. One out of step is moved
-//! into step with `IA32_TSC_ADJUST` (by the offset `tsc_sync.zig` makes
-//! of the readings) and checked again; if it cannot be, every CPU goes
-//! back to the HPET. Programs read the same TSC through the vDSO, so what
-//! holds here holds there.
+//! **Monotonic time** comes from one of three (`Source`):
 //!
-//! What it is for: a thread read the time on one CPU and then an earlier
-//! time on another (the clocks case, CI's tests_kvm on a nested AMD EPYC
-//! host, 2026-12-01; no amounts were printed then). KVM gives each
-//! virtual CPU its own TSC offset, exactly the same only where it trusts
-//! the host's TSC, and the check before this one could not see a small
-//! one: it compared one reading each way, and on the boot CPU an HPET
-//! read (a VM exit of microseconds) came between, so a CPU ahead by less
-//! than that passed. Moving a CPU's TSC on purpose (`IA32_TSC_ADJUST`,
-//! 2026-12-01): 400 cycles (90 ns) and 8000 cycles (1.8 µs) ahead both
-//! passed it, and the clocks case then failed every time, the time going
-//! back 50 to 75 ns and 1.8 µs. This check finds both and moves the CPU
-//! into step, to within about 60 cycles, which no thread can see: a
-//! reading takes longer than that to reach another CPU.
+//! - **The TSC**, where the CPU's is invariant (it runs at one rate
+//!   whatever the CPU's speed and sleep states: CPUID 0x80000007, EDX bit
+//!   8), calibrated against the HPET at boot, and every CPU's in step with
+//!   the boot CPU's. Reading it is an instruction, and programs read it
+//!   through the vDSO without the kernel. Under KVM only where KVM says it
+//!   keeps the virtual CPUs' TSCs in step (`kvmclock.tscStable`).
+//! - **kvmclock**, under KVM where it does not say so (`kvmclock.zig`):
+//!   the TSC turned into the host's time by what KVM keeps for each
+//!   virtual CPU, kept in order across CPUs by one latest value (as Linux's
+//!   `pvclock_clocksource_read`); programs make the system call, as on
+//!   Linux then. 55 ns a `clock_gettime` against the TSC's 16 (Zen 5 host,
+//!   2026-12-01).
+//! - **The HPET** otherwise: a slow access to a device (a VM exit under a
+//!   hypervisor), and runtimes read the clock all the time.
+//!
+//! **Every CPU's TSC in step.** Every CPU that comes up checks its TSC
+//! against the boot CPU's (`syncCpu`, as Linux's `check_tsc_sync_target`):
+//! the two read their TSCs in turn under a lock for 2 ms, and no reading
+//! may come out earlier than the other CPU's before it. On a machine of
+//! its own a CPU out of step is moved into step with `IA32_TSC_ADJUST` (by
+//! the offset `tsc_sync.zig` makes of the readings) and checked again; if
+//! any reading is still out of order, the HPET is the clock. Under a
+//! hypervisor the TSC is not moved: out of step at all, and kvmclock (or
+//! the HPET) is the clock.
+//!
+//! Why, measured (2026-12-01): a thread read the time on one CPU and then
+//! an earlier time on another (the clocks case, CI's tests_kvm on a nested
+//! AMD EPYC host). The check before this one compared one reading each
+//! way with an HPET read between, and let a CPU ahead by microseconds
+//! through: moving one on purpose, 8000 cycles (1.8 µs) passed it and the
+//! case saw the time go back 1.8 µs. This check finds what the lock shows,
+//! but no more: it bounds a CPU's offset by how long a reading takes to
+//! reach the boot CPU, and a reading reaches some other CPU faster (two
+//! virtual CPUs on host cores closer together, or moved there later).
+//! With two CPUs moved 100 cycles (23 ns), one forward and one back, the
+//! check saw nothing and the case saw the time go back up to 17 ns
+//! between the two; with 200 cycles, 63 ns. In CI, after this check had
+//! moved a CPU 88 cycles into step, the case saw 14 ns back.
+//! Offsets that small no check can rule out; only KVM knows them, and it
+//! says it keeps them all the same (its master clock) or not. On bare
+//! metal the TSCs run from one clock from reset, as Linux trusts too.
 //!
 //! What it does not do: watch the TSCs after bring-up (Linux's clocksource
-//! watchdog, against the HPET), for a host that lets its guests' TSCs drift
-//! apart later; and it compares each CPU with the boot CPU only, as Linux
-//! does, so two others each just inside the latency each way could still
-//! be twice that apart.
+//! watchdog, against the HPET), for a machine whose TSCs drift apart
+//! later, or follow KVM taking back its word later.
 //!
 //! The conversion is `ns = base_ns + ((tsc - base_tsc) * mult) >> SHIFT`,
 //! with `mult` fixed at calibration: no division when the clock is read.
@@ -46,14 +60,18 @@ const cpu = @import("../arch/x86_64/cpu.zig");
 const hpet = @import("../drivers/hpet.zig");
 const rtc = @import("../drivers/rtc.zig");
 const tsc_sync = @import("tsc_sync.zig");
+const kvmclock = @import("../arch/x86_64/kvmclock.zig");
 
 const log = std.log.scoped(.clock);
 
 const SHIFT = 32;
 
-/// Where the TSC is used, and its calibration. Written once at boot,
-/// before any other CPU runs, and `use_tsc` again only to turn it off.
-var use_tsc = std.atomic.Value(bool).init(false);
+/// What the monotonic clock is read from.
+pub const Source = enum(u8) { hpet, tsc, kvmclock };
+
+/// The clock's source, and the TSC's calibration. Written once at boot,
+/// before any other CPU runs, and `source` again only to leave the TSC.
+var source = std.atomic.Value(Source).init(.hpet);
 var base_tsc: u64 = 0;
 var base_ns: u64 = 0;
 var mult: u64 = 0;
@@ -129,6 +147,7 @@ fn tscBesideHpet() struct { tsc: u64, hpet: u64 } {
 /// Calibrate the TSC against the HPET (over 50 ms), and read the RTC.
 /// Once, on the boot CPU, after `hpet.init`.
 pub fn init() void {
+    kvm = kvmclock.init();
     {
         const a = tscBesideHpet();
         hpet.sleepNs(50_000_000);
@@ -141,13 +160,25 @@ pub fn init() void {
         // counters of CPU time, kept in TSC cycles, are turned into time
         // with (`cycleHz`).
         if (ticks > 0 and ns > 0) cycle_hz = @intCast(@as(u128, ticks) * NS_PER_SEC / ns);
+        if (kvm) {
+            // KVM's time, counted from where the HPET's is.
+            kvm_offset = h1 -% kvmclock.timeAt(t1);
+        }
         if (invariantTsc() and ticks > 0 and ns > 0) {
             tsc_hz = @intCast(@as(u128, ticks) * NS_PER_SEC / ns);
             mult = @intCast((@as(u128, ns) << SHIFT) / ticks);
             base_tsc = t1;
             base_ns = h1;
-            use_tsc.store(true, .release);
-            log.info("TSC: invariant, {d} MHz, the monotonic clock", .{tsc_hz / 1_000_000});
+            if (kvm and !kvmclock.tscStable()) {
+                source.store(.kvmclock, .release);
+                log.info("TSC: invariant, {d} MHz; KVM does not say the CPUs' TSCs are in step: the monotonic clock is kvmclock", .{tsc_hz / 1_000_000});
+            } else {
+                source.store(.tsc, .release);
+                log.info("TSC: invariant, {d} MHz, the monotonic clock{s}", .{ tsc_hz / 1_000_000, if (kvm) " (KVM keeps the CPUs' TSCs in step)" else "" });
+            }
+        } else if (kvm) {
+            source.store(.kvmclock, .release);
+            log.info("TSC: not invariant; the monotonic clock is kvmclock", .{});
         } else log.info("TSC: not invariant; the monotonic clock is the HPET", .{});
     }
 
@@ -160,17 +191,45 @@ pub fn init() void {
 }
 
 /// Nanoseconds since boot (more exactly: since the HPET started), on any
-/// CPU, never less than a moment before on the same CPU.
+/// CPU, never less than a moment before on any CPU.
 pub fn nanos() u64 {
-    if (use_tsc.load(.acquire)) {
-        const d = rdtsc() -% base_tsc;
-        return base_ns + @as(u64, @intCast((@as(u128, d) * mult) >> SHIFT));
-    }
-    return hpet.nanos();
+    return switch (source.load(.acquire)) {
+        .tsc => tscNanos(),
+        .kvmclock => kvmNanos(),
+        .hpet => hpet.nanos(),
+    };
 }
 
-/// The TSC's value `ns` nanoseconds from now, for a timer set by TSC
-/// deadline (`apic.timerOneShot`). Only while the TSC is the clock.
+fn tscNanos() u64 {
+    const d = rdtsc() -% base_tsc;
+    return base_ns + @as(u64, @intCast((@as(u128, d) * mult) >> SHIFT));
+}
+
+/// Whether kvmclock is there (`kvmclock.init`), and what is added to its
+/// time to count from where the HPET's does.
+var kvm = false;
+var kvm_offset: u64 = 0;
+/// The latest time `kvmNanos` gave on any CPU.
+var kvm_last = std.atomic.Value(u64).init(0);
+
+/// kvmclock's time, never earlier than any it gave before on any CPU:
+/// KVM's readings on two CPUs are not in step where it does not keep
+/// their TSCs in step, so the latest is kept in one place every CPU
+/// reads and moves forward, and a reading behind it gives it instead
+/// (Linux's `pvclock_clocksource_read`). Programs cannot share that
+/// value, so they make the system call (`vdsoState`).
+fn kvmNanos() u64 {
+    const flags = cpu.saveAndDisableInterrupts();
+    const raw = if (kvmclock.readyHere()) kvmclock.read(rdtsc) +% kvm_offset else hpet.nanos(); // (a CPU coming up, before `syncCpu`)
+    cpu.restoreInterrupts(flags);
+    var last = kvm_last.load(.acquire);
+    while (raw > last) last = kvm_last.cmpxchgWeak(last, raw, .acq_rel, .acquire) orelse return raw;
+    return last;
+}
+
+/// The TSC's value `ns` nanoseconds from now on this CPU, for a timer set
+/// by TSC deadline (`apic.timerOneShot`). Where the TSC is invariant
+/// (`tscHz`), whether or not it is the clock: only this CPU's TSC counts.
 pub fn tscAfter(ns: u64) u64 {
     const cycles: u64 = @intCast(@min(@as(u128, ns) * tsc_hz / NS_PER_SEC, std.math.maxInt(u64) / 2));
     return rdtsc() +| cycles;
@@ -183,12 +242,26 @@ pub fn wallNanos() u64 {
 
 /// Whether the monotonic clock is the TSC (for tests and the boot log).
 pub fn usingTsc() bool {
-    return use_tsc.load(.acquire);
+    return source.load(.acquire) == .tsc;
 }
 
-/// The TSC's rate in Hz, 0 if it is not used.
+/// What the monotonic clock is read from.
+pub fn clockSource() Source {
+    return source.load(.acquire);
+}
+
+/// The TSC's rate in Hz where it is invariant, 0 where not: for what
+/// counts time in one CPU's TSC (a timer's deadline, polling, cycles
+/// counted), which holds whether or not the CPUs' TSCs are in step and
+/// the TSC is the clock.
 pub fn tscHz() u64 {
-    return if (usingTsc()) tsc_hz else 0;
+    return tsc_hz;
+}
+
+/// kvmclock's time as `nanos` gives it there, or null where there is no
+/// kvmclock (for the tests: under KVM, whatever the clock is).
+pub fn kvmclockNanos() ?u64 {
+    return if (kvm) kvmNanos() else null;
 }
 
 // ---------------------------------------------------------------------------
@@ -259,16 +332,25 @@ fn cyclesToNs(cycles: u64) u64 {
 /// `answerSync`: check that its TSC runs in step with the boot CPU's, as
 /// Linux's `check_tsc_sync_target` does. The two read their TSCs in turn
 /// for 2 ms, each reading after the other's by a lock, and no reading may
-/// come out earlier than the other CPU's before it. A thread that sees
-/// another's time learns it through memory, as the lock is handed on
-/// here, so an offset too small to show here cannot show to threads
-/// either. Where the CPU has `IA32_TSC_ADJUST`, a TSC out of step is moved
-/// by the offset measured (`tsc_sync.Run.offset`) and checked again, once,
-/// as Linux does; if it is still out of step, or cannot be moved, the TSC
-/// is not used, here or anywhere. A run in which the lock did not go both
-/// ways is made again.
+/// come out earlier than the other CPU's before it. That bounds the
+/// offset by how fast the lock goes between these two CPUs now, not
+/// between any two at any time (the file's header). On a machine of its own, where the CPU has `IA32_TSC_ADJUST`, a
+/// TSC out of step is moved by the offset measured (`tsc_sync.Run.offset`)
+/// and checked again, once, as Linux does; if any reading is still out of
+/// order, or it cannot be moved, the TSC is not the clock, here or
+/// anywhere. Under a hypervisor it is not moved: a virtual CPU out of
+/// step at all, or one KVM does not say is in step, and the clock is
+/// kvmclock (or the HPET). A run in which the lock did not go both ways
+/// is made again. Under KVM this CPU's kvmclock is set up first, whatever
+/// the clock is.
 pub fn syncCpu(apic_id: u32) void {
+    if (kvm and !kvmclock.initCpu()) disableTsc("a CPU has no kvmclock");
     if (!usingTsc()) return;
+    if (kvm and !kvmclock.tscStable()) {
+        disableTsc("KVM does not say a CPU's TSC is in step");
+        return;
+    }
+    const can_move = hasTscAdjust() and !underHypervisor();
     var moved: i64 = 0;
     var runs: u32 = 0;
     while (true) {
@@ -279,7 +361,7 @@ pub fn syncCpu(apic_id: u32) void {
         sync_step.store(0, .release);
         runs += 1;
         if (run.warped()) log.warn("TSC: CPU with APIC ID {d} out of step with the boot CPU: {d} ns behind, {d} ns ahead", .{ apic_id, cyclesToNs(run.behind()), cyclesToNs(run.ahead()) });
-        switch (tsc_sync.verdict(run, runs, moved != 0, hasTscAdjust())) {
+        switch (tsc_sync.verdict(run, runs, moved != 0, can_move)) {
             .in_step => {
                 if (moved != 0) log.info("TSC: CPU with APIC ID {d} moved by {d} cycles into step with the boot CPU", .{ apic_id, moved });
                 return;
@@ -295,11 +377,19 @@ pub fn syncCpu(apic_id: u32) void {
     disableTsc("a CPU's TSC is out of step with the boot CPU's");
 }
 
-/// Go back to the HPET, on every CPU, saying why. Only while CPUs come up,
-/// before any program has read the clock.
+/// Whether the kernel runs under a hypervisor (CPUID.01H:ECX bit 31).
+fn underHypervisor() bool {
+    return cpu.cpuid(1, 0).ecx & (1 << 31) != 0;
+}
+
+/// Leave the TSC for kvmclock where there is one, else the HPET, on every
+/// CPU, saying why. Only while CPUs come up, before any program has read
+/// the clock. kvmclock's time starts no earlier than the TSC's last.
 pub fn disableTsc(why: []const u8) void {
-    if (!use_tsc.swap(false, .acq_rel)) return;
-    log.warn("TSC: {s}; the monotonic clock is the HPET", .{why});
+    const to: Source = if (kvm) .kvmclock else .hpet;
+    if (to == .kvmclock) _ = kvm_last.fetchMax(tscNanos(), .acq_rel);
+    if (source.cmpxchgStrong(.tsc, to, .acq_rel, .acquire) != null) return;
+    log.warn("TSC: {s}; the monotonic clock is {s}", .{ why, if (to == .kvmclock) "kvmclock" else "the HPET" });
     @import("vdso.zig").update(); // programs make the system call from now on
 }
 
@@ -307,7 +397,7 @@ pub fn disableTsc(why: []const u8) void {
 /// rate as `nanos` uses them, and the wall clock's offset.
 pub fn vdsoState() struct { tsc: bool, tsc_base: u64, ns_base: u64, mult: u64, shift: u32, realtime_offset: i64 } {
     return .{
-        .tsc = use_tsc.load(.acquire),
+        .tsc = usingTsc(),
         .tsc_base = base_tsc,
         .ns_base = base_ns,
         .mult = mult,

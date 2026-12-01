@@ -6439,7 +6439,7 @@ fn clockWorker() void {
         // named is the one that read.
         const flags = cpu.saveAndDisableInterrupts();
         const seen = clock_latest.load(.acquire);
-        const t = kernel_root.kernel.clock.nanos();
+        const t = clock_read();
         const me: u64 = percpu.current().id & 0xff;
         if (t < seen >> 8) {
             _ = clock_backwards.fetchAdd(1, .monotonic);
@@ -6485,12 +6485,28 @@ fn clockBesideHpet() ClockPair {
     var best: ClockPair = .{ .clock = 0, .hpet = 0, .gap = std.math.maxInt(u64) };
     for (0..64) |_| {
         const h0 = hpet.nanos();
-        const c = clock.nanos();
+        const c = clock_read();
         const h1 = hpet.nanos();
         if (h1 - h0 < best.gap) best = .{ .clock = c, .hpet = h0 + (h1 - h0) / 2, .gap = h1 - h0 };
         if (best.gap <= 20_000) break;
     }
     return best;
+}
+
+/// The clock `clockChecks` checks: the monotonic clock, or kvmclock.
+var clock_read: *const fn () u64 = &clock.nanos;
+
+fn kvmclockRead() u64 {
+    return clock.kvmclockNanos().?;
+}
+
+/// kvmclock as `clockChecks` checks the monotonic clock, under KVM whatever
+/// the clock is (`clock.kvmclockNanos`); 0 at once where there is none.
+pub fn kvmclockChecks() u32 {
+    if (clock.kvmclockNanos() == null) return 0;
+    clock_read = &kvmclockRead;
+    defer clock_read = &clock.nanos;
+    return clockChecks();
 }
 
 /// The monotonic clock: it keeps time with the HPET (within 0.5% over

@@ -250,7 +250,7 @@ pub fn timerStop() void {
 }
 
 /// Have this CPU's timer fire once, `ns` nanoseconds from now: at that
-/// value of the TSC where it is the clock and the CPU has TSC-deadline
+/// value of this CPU's TSC where it is invariant and the CPU has TSC-deadline
 /// mode (no rate measured against the HPET comes into it); otherwise in
 /// count mode, at least one count of the timer and at most what its 32
 /// bits hold.
@@ -295,13 +295,13 @@ const LVT_TSC_DEADLINE: u32 = 2 << 17;
 const IA32_TSC_DEADLINE: u32 = 0x6E0;
 
 /// Decided on the boot CPU in `timerInit`: every CPU has what the boot CPU
-/// has. Used only while the TSC is the clock, which a CPU coming up with a
-/// TSC out of step can still turn off (`clock.syncCpu`): every CPU then
-/// goes back to count mode at its next `timerOneShot`.
+/// has. Used where the TSC is invariant (`clock.tscHz`), whether or not it
+/// is the clock: a deadline is in this CPU's own TSC, so CPUs whose TSCs
+/// are not in step with each other (`clock.syncCpu`) can still use it.
 var tsc_deadline = false;
 
 fn useDeadline() bool {
-    return tsc_deadline and clock.usingTsc();
+    return tsc_deadline and clock.tscHz() != 0;
 }
 
 /// Whether this CPU's LVT entry is in TSC-deadline mode, by CPU index.

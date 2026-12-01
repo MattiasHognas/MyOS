@@ -108,6 +108,9 @@ pub const PerCpu = extern struct {
     /// interrupt stack, which a thread switched away from there would
     /// keep. Set and cleared by this CPU with interrupts off.
     switch_for_tick: bool = false,
+    /// Where KVM keeps this CPU's clock for it (`kvmclock.zig`), or null
+    /// where it does not.
+    pvclock: ?*const anyopaque = null,
     switch_for_preempt: bool = false,
     /// Times this CPU halted because no thread was ready.
     halts: u64 = 0,

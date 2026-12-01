@@ -1595,7 +1595,7 @@ fn apicTimerMode() TestError!void {
     const apic = root.arch.x86_64.apic;
     const clock = root.kernel.clock;
     const timer = root.kernel.timer;
-    const want: @TypeOf(apic.timerMode()) = if (apic.hasTscDeadline() and clock.usingTsc()) .tsc_deadline else .count;
+    const want: @TypeOf(apic.timerMode()) = if (apic.hasTscDeadline() and clock.tscHz() != 0) .tsc_deadline else .count;
     if (apic.timerMode() != want) report("APIC timer mode, 0 TSC deadline, 1 count:", @backingInt(apic.timerMode()));
     try check(apic.timerMode() == want);
     const irq = helpers.enableInterrupts();
@@ -1628,6 +1628,25 @@ fn pseudoTerminals() TestError!void {
 /// step on every CPU; from ring 3, sleeps and the wall clock.
 fn clocks() TestError!void {
     const failed = helpers.clockChecks();
+    reportClockCheck(failed);
+    try check(failed == 0);
+    const code = helpers.runProgram("/test/clock") orelse return error.Failed;
+    if (code != 0) report("/test/clock failed check", code);
+    try check(code == 0);
+}
+
+/// kvmclock, under KVM, whatever the monotonic clock is: in the kernel as
+/// the clock is checked (where KVM does not say the CPUs' TSCs are in
+/// step it is the clock, and `clocks` checks it then too). Nothing to
+/// check elsewhere.
+fn kvmclock() TestError!void {
+    const failed = helpers.kvmclockChecks();
+    reportClockCheck(failed);
+    try check(failed == 0);
+}
+
+/// What a failing check of `helpers.clockChecks` saw.
+fn reportClockCheck(failed: u32) void {
     if (failed != 0) report("clock check", failed);
     if (failed == 1) {
         const seen = helpers.clock_check_seen;
@@ -1642,10 +1661,6 @@ fn clocks() TestError!void {
         report("  read on CPU", seen.back_cpu);
         report("  after a later time read on CPU", seen.ahead_cpu);
     }
-    try check(failed == 0);
-    const code = helpers.runProgram("/test/clock") orelse return error.Failed;
-    if (code != 0) report("/test/clock failed check", code);
-    try check(code == 0);
 }
 
 /// `execve`: arguments, environment, descriptors and signal actions across
@@ -4281,7 +4296,8 @@ fn runCases() noreturn {
         .{ .name = "futexes shared between processes, robust mutexes whose owner dies (ring 3)", .func = sharedFutexes },
         .{ .name = "2 MiB pages: given, split, copied, moved (ring 3)", .func = hugePages },
         .{ .name = "execve: arguments, descriptors, signal actions, scripts, threads (ring 3)", .func = execProgram, .fxsave = true },
-        .{ .name = "clocks: TSC or HPET, in step on every CPU; sleeps; the wall clock from the RTC", .func = clocks, .fxsave = true },
+        .{ .name = "clocks: TSC, kvmclock or HPET, in step on every CPU; sleeps; the wall clock from the RTC", .func = clocks, .fxsave = true },
+        .{ .name = "clocks: kvmclock under KVM, with the HPET and never back across CPUs", .func = kvmclock },
         .{ .name = "APIC timer: TSC-deadline mode where the CPU has it, count mode otherwise; sleeps take their ticks", .func = apicTimerMode, .fxsave = true },
         .{ .name = "extended state setup (SSE, XSAVE or FXSAVE)", .func = extendedStateSetup, .fxsave = true },
         .{ .name = "x87/SSE/AVX registers survive process switches", .func = extendedStateSwitching, .fxsave = true },

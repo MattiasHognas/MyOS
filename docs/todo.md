@@ -379,15 +379,16 @@ hold up these.
   Broadwell-X, Skylake-X: `apic_check_deadline_errata`) and has
   `lapic=notscdeadline`; MyOS trusts CPUID. A list of the same, and a
   kernel option to force count mode, once MyOS runs on such hardware.
-- [ ] **The TSCs watched after bring-up**: `clock.syncCpu` puts each
-  CPU's TSC in step with the boot CPU's as it comes up (2026-12-01), and
-  nothing looks again; Linux's clocksource watchdog compares the TSC with
-  the HPET every half second and goes back to the HPET when they part. A
-  host that does not trust its own TSC can let its guests' drift apart
-  later. When the clocks case's check 3 fails again with no "out of
-  step" line in the boot log (it prints how far the time went back and
-  on which CPUs): such a watch, and a way to leave the TSC while programs
-  read it through the vDSO (`disableTsc` is safe only before any has).
+- [ ] **The clock watched after bring-up**: the TSCs are checked as each
+  CPU comes up, and KVM's word that it keeps them in step
+  (`PVCLOCK_TSC_STABLE_BIT`) is read then (2026-12-01); nothing looks
+  again. Linux's clocksource watchdog compares the TSC with the HPET
+  every half second and leaves it when they part, and follows KVM's
+  flag. When the clocks case's check 3 fails again (it prints how far
+  the time went back and on which CPUs) or MyOS runs on machines whose
+  TSCs drift: such a watch, and a way to leave the TSC while programs
+  read it through the vDSO (`clock.disableTsc` is safe only before any
+  has).
 - [ ] **Faults, `mmap` and `munmap` of one process under finer locks**
   than one per address space (a lock per region, or per page table as
   CortenMM has: [research](research.md)). After 2026-11-30 the lock's

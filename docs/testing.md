@@ -194,6 +194,15 @@ some things stand that hardware does not (a reserved bit written as 0
 reads back as 0). Run `scripts/test-qemu.sh tests_kvm` when you change
 anything that several CPUs share.
 
+Under KVM the clock is the TSC where KVM says it keeps the virtual CPUs'
+TSCs in step, which a host with a TSC it trusts does, and kvmclock where
+it does not (`src/kernel/clock.zig`). `tests_kvm` checks kvmclock either
+way (the case "clocks: kvmclock under KVM ..."); to run everything with
+kvmclock as the clock, as on a host without that word (CI's nested
+runners may be one), hide it:
+`MYOS_QEMU_EXTRA="-cpu host,+invtsc,kvmclock-stable-bit=off" scripts/test-qemu.sh tests_kvm`
+(the later `-cpu` wins). The boot log says which clock it is.
+
 ### Adding a scenario
 
 1. Add a `noinline fn scenarioX() void` to `tests/kernel/main.zig` and dispatch
