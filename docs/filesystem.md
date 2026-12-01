@@ -552,12 +552,21 @@ On the host (`tests/host/myfs_test.zig`, `myfs_damage_test.zig`, in
   a nameless file not listed, is found. And the names' hash, written out
   for the kernel's stack, is the standard library's SipHash-2-4 for every
   length of name.
+- **Readers in parallel**: three threads look up names, read inodes,
+  file blocks and listings of a directory of 1500 files, with the tree
+  read in from nothing, while a fourth makes and removes files beside
+  them and commits with the readers still in (the kernel's locks, as
+  spinning ones); every reader finds every file whole, and the volume is
+  clean after. With the readers not marked as in parallel (each may let
+  nodes go, one buffer for all) it fails.
 - **In QEMU** (`tests/kernel/myfs_cases.zig`, `tests/user/tmp.zig`,
   `myfs.zig`, `myfs_persist.zig`): a volume on a disk in memory and on the
   test disk's NVMe partition, through the VFS and the system calls (the
   same ring-3 program as `/tmp`'s, and one for what only a disk has),
   committed by its timer, on a disk that fails, from four threads at
-  once; across a reboot, with every crash state of the first boot's
+  once, and with readers (`stat` by handle and by node, reads) on two
+  CPUs while two others make and remove files, move directories in
+  opposite directions and commit; across a reboot, with every crash state of the first boot's
   writes replayed and checked (`persistence.md`); and `fsck-myfs` on the
   disk every scenario leaves behind.
 
