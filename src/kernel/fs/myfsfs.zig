@@ -146,6 +146,10 @@ const Volume = struct {
     /// committed, and of much of it waiting (`noteData`).
     data_noted: std.atomic.Value(bool) = .init(false),
     much_noted: std.atomic.Value(bool) = .init(false),
+    /// To be unmounted: the committer leaves it alone (its write-back
+    /// holds the files, which would make the volume busy). Under
+    /// `list_lock`.
+    unmounting: bool = false,
     /// Commits writing back before they commit (`commitWhole`); changed
     /// under the lock, atomically, and looked at without it too.
     gate: u32 = 0,
@@ -259,7 +263,7 @@ fn open(dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*b
     const v = try heap.allocator.create(Volume);
     errdefer heap.allocator.destroy(v);
     v.* = .{
-        .common = .{ .dev = dev, .destroy = destroy, .uncache = uncacheAll },
+        .common = .{ .dev = dev, .destroy = destroy, .uncache = uncacheAll, .kept = keptMounted },
         .cached = .{ .inner = dev, .obj = obj },
         .dev = undefined,
         .vol = undefined,
@@ -559,7 +563,7 @@ fn commitAll() void {
     defer list_lock.unlock();
     var it = volumes;
     while (it) |v| : (it = v.next) {
-        if (v.read_only) continue;
+        if (v.read_only or v.unmounting) continue;
         v.data_noted.store(false, .release);
         v.much_noted.store(false, .release);
         if (v.vol.isFailed()) continue;
@@ -1207,6 +1211,13 @@ fn letOneGo(v: *Volume) void {
 /// kept (each object holds a file, and would make the volume busy).
 fn uncacheAll(m: *blockfs.Mounted) void {
     const v: *Volume = @fieldParentPtr("common", m);
+    {
+        // The committer leaves it alone from now on (and a round of it
+        // under way is over first: it holds the files it writes back).
+        list_lock.lock();
+        defer list_lock.unlock();
+        v.unmounting = true;
+    }
     v.common.lock.lock();
     defer v.common.lock.unlock();
     for (&v.objects) |*chain| {
@@ -1214,6 +1225,14 @@ fn uncacheAll(m: *blockfs.Mounted) void {
         var it = head;
         while (it) |fo| : (it = fo.next) uncache(fo);
     }
+}
+
+/// `blockfs.Mounted.kept`: busy, it stays mounted: committed as before.
+fn keptMounted(m: *blockfs.Mounted) void {
+    const v: *Volume = @fieldParentPtr("common", m);
+    list_lock.lock();
+    defer list_lock.unlock();
+    v.unmounting = false;
 }
 
 /// `vfs.Ops.map_object`: the file's object (made now, if it was neither
@@ -1467,7 +1486,7 @@ fn objectThrough(v: *Volume, f: *File, node: *const vfs.Node) vfs.Error!*filemap
     if (f.through) |fo| return fo;
     // (The hold `objectFor` gives is the open file's from here on.)
     const fo = try objectFor(v, node, f.ino);
-    f.seen_errors = pagecache.errorCount(&fo.obj);
+    f.seen_errors = errorsSeen(v, fo);
     f.seen_no_space = fo.no_space.load(.acquire);
     @atomicStore(?*filemap.FileObject, &f.through, fo, .release);
     return fo;
@@ -1768,18 +1787,26 @@ fn release(node: *const vfs.Node) void {
     _ = v.common.open.fetchSub(1, .release);
 }
 
-/// The error of a write-back of `f`'s file that failed since `f` last
-/// looked, told once (`File.seen_errors`): `ENOSPC` if it was for want of
-/// room, else `EIO`.
+/// The error met since `f` last looked (`v` locked), told once
+/// (`File.seen_errors`): a write-back of its file that failed, or a
+/// failure of the volume (a commit that failed: what was written through
+/// `f` may not be on the medium); `ENOSPC` if it was for want of room,
+/// else `EIO`.
 fn newError(f: *File) vfs.Error!void {
     const fo = @atomicLoad(?*filemap.FileObject, &f.through, .acquire) orelse return;
-    const errors = pagecache.errorCount(&fo.obj);
+    const errors = errorsSeen(f.vol, fo);
     const no_space = fo.no_space.load(.acquire);
     if (errors == f.seen_errors and no_space == f.seen_no_space) return;
     const full = no_space != f.seen_no_space;
     f.seen_errors = errors;
     f.seen_no_space = no_space;
     return if (full) error.NoSpace else error.Io;
+}
+
+/// The failures an open file of `fo`'s file is told of, counted (`v`
+/// locked): its object's write-backs and the volume's.
+fn errorsSeen(v: *Volume, fo: *filemap.FileObject) u64 {
+    return pagecache.errorCount(&fo.obj) + v.errors;
 }
 
 /// `vfs.Ops.flush`: a descriptor of the file is closed: an error of a

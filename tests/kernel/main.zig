@@ -3554,6 +3554,13 @@ fn myfsFailing() TestError!void {
     try expectChecks("myfs on a failing disk", myfs_cases.onThread(myfs_cases.failing));
 }
 
+/// The writing side: delayed allocation (`myfs_cases.delayed`).
+fn myfsDelayed() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("myfs written into the pages", myfs_cases.onThread(myfs_cases.delayed));
+}
+
 /// Four threads on several CPUs, in directories of their own and in one
 /// they share.
 fn myfsParallel() TestError!void {
@@ -4289,6 +4296,7 @@ fn runCases() noreturn {
         .{ .name = "myfs: a file that is read has its pages in the cache: read once, not kept twice, written through, cut, removed", .func = myfsCachedReads },
         .{ .name = "myfs: the committer commits after its time and when much is waiting", .func = myfsCommitter },
         .{ .name = "myfs: a failing disk: the error sticks to every fsync, and the last commit mounts again", .func = myfsFailing },
+        .{ .name = "myfs: a write goes into the file's pages only: size and time before write-back, ENOSPC to the write that fills the volume, errors told at close", .func = myfsDelayed },
         .{ .name = "myfs: four threads on several CPUs, in directories of their own and one they share", .func = myfsParallel },
         .{ .name = "myfs: the test disk's volume through NVMe, written, unmounted, read again", .func = myfsNvme },
         .{ .name = "myfs, FAT32: a file in pieces is read ahead by its extents or its chain, as far as the file goes", .func = myfsReadAhead },

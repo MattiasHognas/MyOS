@@ -98,6 +98,12 @@ const Volume = struct {
     object_count: usize = 0,
     /// Paths looked up before, and what they named (`lookupCached`).
     names: blockfs.Names(Named) = .{},
+    /// Clusters kept for what was written to its files and not yet
+    /// written back (`File.reserved`, `keepRoom`).
+    reserved: u64 = 0,
+    /// To be unmounted: the committer leaves it alone (its write-back
+    /// holds the files). Under `list_lock`.
+    unmounting: bool = false,
     vol: fat32.Volume,
 };
 
@@ -113,6 +119,9 @@ const File = struct {
     /// `filemap.zig`, "Files that are only read"). The object holds this
     /// file, as a node does. With the volume's lock.
     object: ?*filemap.FileObject = null,
+    /// Clusters kept on the volume for the file's growth that its pages
+    /// have and the volume has not yet (`keepRoom`, `settle`).
+    reserved: u64 = 0,
     prev: ?*File = null,
     next: ?*File = null,
 };
@@ -169,7 +178,7 @@ fn open(dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*b
     const v = try heap.allocator.create(Volume);
     errdefer heap.allocator.destroy(v);
     // Field by field: the volume is larger than a frame may be.
-    v.common = .{ .dev = dev, .destroy = destroy, .uncache = uncacheAll };
+    v.common = .{ .dev = dev, .destroy = destroy, .uncache = uncacheAll, .kept = keptMounted };
     v.cached = .{ .inner = dev, .obj = obj };
     v.dev = v.cached.device(read_only);
     v.read_only = read_only;
@@ -177,6 +186,8 @@ fn open(dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*b
     v.told = false;
     v.noted = false;
     v.object_count = 0;
+    v.reserved = 0;
+    v.unmounting = false;
     v.names.init();
     errdefer v.names.deinit();
     v.next = null;
@@ -385,6 +396,9 @@ fn committer() void {
         defer list_lock.unlock();
         var it = volumes;
         while (it) |v| : (it = v.next) {
+            // What was written to files, into the volume first.
+            if (v.unmounting) continue;
+            _ = writeBackAll(v);
             v.common.lock.lock();
             defer v.common.lock.unlock();
             v.noted = false;
@@ -451,6 +465,7 @@ fn listed(v: *Volume, location: u64) ?*File {
 }
 
 fn unlist(v: *Volume, f: *File) void {
+    unreserve(v, f);
     if (f.prev) |p| p.next = f.next else v.files = f.next;
     if (f.next) |n| n.prev = f.prev;
     heap.allocator.destroy(f);
@@ -467,7 +482,8 @@ fn nodeFor(v: *Volume, e: *const fat32.Entry) ?vfs.Node {
         break :blk made;
     };
     if (f.refs.fetchAdd(1, .acq_rel) == 0) _ = v.common.open.fetchAdd(1, .monotonic);
-    return .{ .size = f.f.size, .ctx = @intFromPtr(f), .ops = if (v.read_only) &ro_ops else &ops, .ino = e.location };
+    const bytes: u64 = if (f.object) |fo| fo.size.load(.acquire) else f.f.size;
+    return .{ .size = bytes, .ctx = @intFromPtr(f), .ops = if (v.read_only) &ro_ops else &ops, .ino = e.location };
 }
 
 fn fileOf(node: *const vfs.Node) *File {
@@ -587,6 +603,15 @@ fn nameGone(v: *Volume, location: u64, first_cluster: u32) vfs.Error!void {
             // not when the releaser gets to the object. The file stays
             // listed, with no name and no chain, until that hold goes.
             const idle = fo.cached and fo.refs.load(.acquire) == 1 and f.refs.load(.acquire) == 1;
+            if (f.refs.load(.acquire) == 1) {
+                // No node holds it (only its object does): nobody reads
+                // it again, and what was written to it and not yet
+                // written back goes nowhere (a write-back takes nothing
+                // past the object's size), with no room kept for it.
+                // (Held, it keeps its room, as its clusters.)
+                fo.size.store(0, .release);
+                unreserve(v, f);
+            }
             uncache(f);
             if (idle) {
                 const first = f.f.first_cluster;
@@ -636,6 +661,7 @@ fn rmdir(ctx: *anyopaque, path: []const u8) vfs.Error!void {
 /// (`fat32.zig`, rule 5).
 fn rename(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
     const v = volumeOf(ctx);
+    writeBackNamed(v, old);
     v.common.lock.lock();
     defer v.common.lock.unlock();
     setNow(v);
@@ -656,20 +682,17 @@ fn rename(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
     noteChange(v);
     // A file held and replaced keeps its own size and clusters, not those
     // its entry has now.
+    // Its name is gone as by `unlink` (its pages, its room, its clusters
+    // when nothing holds it: `nameGone`), before the renamed file's
+    // place is set, which may be the replaced one's.
     if (r.replaced_location != 0) {
-        if (listed(v, r.replaced_location)) |f| if (f != moving) {
-            const first = f.f.first_cluster;
-            f.f.location = 0;
-            if (f.refs.load(.acquire) == 0) {
-                unlist(v, f);
-                v.vol.freeChain(first) catch |e| return toVfs(v, e);
-            }
-            if (moving) |m| m.f.location = r.location;
-            return;
-        };
+        const replaced = listed(v, r.replaced_location);
+        const gone: vfs.Error!void = if (replaced != null and replaced == moving)
+            v.vol.freeChain(r.replaced_first) catch |e| toVfs(v, e)
+        else
+            nameGone(v, r.replaced_location, r.replaced_first);
         if (moving) |m| m.f.location = r.location;
-        v.vol.freeChain(r.replaced_first) catch |e| return toVfs(v, e);
-        return;
+        return gone;
     }
     if (moving) |m| m.f.location = r.location;
 }
@@ -718,10 +741,12 @@ fn setMode(ctx: *anyopaque, path: []const u8, mode: u16) vfs.Error!void {
 
 fn syncFs(ctx: *anyopaque) vfs.Error!void {
     const v = volumeOf(ctx);
+    const written = writeBackAll(v);
     v.common.lock.lock();
     defer v.common.lock.unlock();
     setNow(v);
-    return commitAllLocked(v);
+    try commitAllLocked(v);
+    if (!written) return error.Io;
 }
 
 /// Sizes in clusters; FAT has no inodes to count.
@@ -729,7 +754,9 @@ fn statfs(ctx: *anyopaque, out: *vfs.Space) void {
     const v = volumeOf(ctx);
     v.common.lock.lock();
     defer v.common.lock.unlock();
-    const free = v.vol.freeClusters() catch 0;
+    // (Clusters kept for what is written and not yet written back are
+    // not free.)
+    const free = (v.vol.freeClusters() catch 0) -| v.reserved;
     out.* = .{
         .magic = MAGIC,
         .block_size = v.vol.cluster_bytes,
@@ -759,6 +786,7 @@ const ops: vfs.Ops = .{
     .release = release,
     .hold_map = holdMap,
     .sync = syncNode,
+    .flush = flush,
     .on_disk = true,
 };
 
@@ -801,17 +829,31 @@ fn read(node: *const vfs.Node, offset: u64, buf: []u8) usize {
     return readChecked(node, offset, buf) catch 0;
 }
 
+/// `write`: into the file's pages in the cache only (delayed allocation,
+/// as on myfs): the volume is told at write-back (`objectWrite`), by the
+/// write-back thread, the committer, `fsync`, `sync` and `syncfs` before
+/// they commit, and unmounting. The clusters the file will grow by are
+/// kept now (`keepRoom`), so that a full volume is `ENOSPC` to this call.
+/// Clusters are chosen at write-back, in `fat32.zig`'s order (the data,
+/// then the FAT, and the entry only at the commit: rules 1 and 4).
 fn write(node: *const vfs.Node, offset: u64, data: []const u8) vfs.Error!usize {
     const f = fileOf(node);
     const v = f.vol;
     if (v.read_only) return error.ReadOnly;
+    if (data.len == 0) return 0;
+    if (offset >= fat32.MAX_FILE) return error.TooLarge;
+    const len: usize = @intCast(@min(data.len, fat32.MAX_FILE - offset));
     v.common.lock.lock();
-    if (f.object) |fo| {
-        filemap.get(fo);
+    if (v.vol.failed) {
+        v.common.lock.unlock();
+        return error.Io;
+    }
+    if (objectFor(v, f)) |fo| {
         v.common.lock.unlock();
         defer filemap.put(fo);
-        return writeThrough(v, f, fo, offset, data);
+        return writePages(v, f, fo, offset, data[0..len]);
     }
+    // (No object: no memory for one, or a file whose name is gone.)
     defer v.common.lock.unlock();
     setNow(v);
     const n = v.vol.writeFile(&f.f, offset, data) catch |e| return toVfs(v, e);
@@ -819,45 +861,170 @@ fn write(node: *const vfs.Node, offset: u64, data: []const u8) vfs.Error!usize {
     return n;
 }
 
-/// `write` of a file whose pages are in the cache: each piece copied
-/// into the pages (pinned, so that none is read again from the volume in
-/// between), then written to the volume: the two agree once it returns,
-/// and what reaches the disk, and in what order, is as without the pages.
-fn writeThrough(v: *Volume, f: *File, fo: *filemap.FileObject, offset: u64, data: []const u8) vfs.Error!usize {
+/// `write` of the file `f` whose object is `fo`: in pieces of as many
+/// pages as one `copyInDirty` pins, room kept for each, copied in, the
+/// object's size grown and only then the pages made written.
+fn writePages(v: *Volume, f: *File, fo: *filemap.FileObject, offset: u64, data: []const u8) vfs.Error!usize {
     const PAGE = pagecache.PAGE_SIZE;
     var done: usize = 0;
     while (done < data.len) {
         const pos = offset + done;
-        const piece = @min(data.len - done, (pagecache.MAX_PINNED - 1) * PAGE);
+        const want = @min(data.len - done, (pagecache.MAX_PINNED - 1) * PAGE);
+        const piece = keepRoom(v, f, fo, pos, want) catch |e| return if (done != 0) done else e;
         // What was past the old end within its last page reads as zeroes
         // once the file grows over it.
         const old = fo.size.load(.acquire);
         if (pos + piece > old) pagecache.zeroTail(&fo.obj, old);
         var pinned: pagecache.Pinned = .{};
         defer pagecache.unpinAll(&pinned);
-        pagecache.copyIn(&fo.obj, pos, data[done..][0..piece], &pinned) catch |e| {
-            if (done != 0) return done;
-            return if (e == error.OutOfMemory) error.NoSpace else error.Io;
+        const lead: usize = @intCast(pos % PAGE);
+        const copied: usize = if (pagecache.copyInDirty(&fo.obj, pos, data[done..][0..piece], &pinned)) |_| piece else |e| blk: {
+            // The pages pinned were copied whole: those bytes are written.
+            const whole = if (pinned.n == 0) 0 else @min(piece, pinned.n * PAGE - lead);
+            if (whole == 0) {
+                if (done != 0) return done;
+                return if (e == error.OutOfMemory) error.NoSpace else error.Io;
+            }
+            break :blk whole;
         };
-        v.common.lock.lock();
-        defer v.common.lock.unlock();
-        setNow(v);
-        const n = v.vol.writeFile(&f.f, pos, data[done..][0..piece]) catch |e| {
-            // What the pages took and the volume did not is not the
-            // file's: read again from the volume when next wanted.
-            pagecache.truncate(&fo.obj, 0);
-            if (done != 0) return done;
-            return toVfs(v, e);
-        };
-        fo.size.store(f.f.size, .release);
-        noteChange(v);
-        done += n;
-        if (n != piece) {
-            pagecache.truncate(&fo.obj, 0);
-            break;
-        }
+        growSize(fo, pos + copied);
+        fo.mtime.store(@intCast(clock.wallNanos()), .release);
+        _ = pagecache.markWritten(pos, copied, &pinned);
+        noteData(v);
+        done += copied;
+        if (copied != want) break;
     }
     return done;
+}
+
+/// The object's size at least `end`.
+fn growSize(fo: *filemap.FileObject, end: u64) void {
+    var have = fo.size.load(.acquire);
+    while (have < end) have = fo.size.cmpxchgWeak(have, end, .acq_rel, .acquire) orelse return;
+}
+
+/// Clusters of `bytes`.
+fn clustersFor(v: *const Volume, bytes: u64) u64 {
+    const cb: u64 = v.vol.cluster_bytes;
+    return (bytes + cb - 1) / cb;
+}
+
+/// Room for `want` bytes written to `f` at `pos` (`v` not locked): the
+/// clusters the file grows by past what it has on the volume and what is
+/// kept for it already (FAT has no holes: a write past the end takes the
+/// clusters before it too), kept (`File.reserved`, `Volume.reserved`).
+/// How many of the bytes have room: all, or, once what was written to
+/// every file is written back and the clusters are counted again, as
+/// many as fit; `error.NoSpace` for none.
+fn keepRoom(v: *Volume, f: *File, fo: *filemap.FileObject, pos: u64, want: usize) vfs.Error!usize {
+    var tried = false;
+    while (true) {
+        {
+            v.common.lock.lock();
+            defer v.common.lock.unlock();
+            if (v.vol.failed) return error.Io;
+            const end = @max(pos + want, fo.size.load(.acquire));
+            const have = clustersFor(v, f.f.size) + f.reserved;
+            const more = clustersFor(v, end) -| have;
+            const free = @as(u64, v.vol.freeClusters() catch 0) -| v.reserved;
+            if (more <= free) {
+                f.reserved += more;
+                v.reserved += more;
+                return want;
+            }
+            if (tried) {
+                const fits_end = (have + free) * @as(u64, v.vol.cluster_bytes);
+                if (fits_end <= pos) return error.NoSpace;
+                f.reserved += free;
+                v.reserved += free;
+                return @intCast(@min(want, fits_end - pos));
+            }
+        }
+        tried = true;
+        _ = writeBackAll(v);
+    }
+}
+
+/// The clusters kept for `f` (`v` locked) down to what its pages still
+/// have past the volume's file (after a write-back, a cut).
+fn settle(v: *Volume, f: *File) void {
+    const fo = f.object orelse return unreserve(v, f);
+    const need = clustersFor(v, fo.size.load(.acquire)) -| clustersFor(v, f.f.size);
+    if (need >= f.reserved) return;
+    v.reserved -= f.reserved - need;
+    f.reserved = need;
+}
+
+/// No clusters kept for `f` any more (`v` locked).
+fn unreserve(v: *Volume, f: *File) void {
+    v.reserved -= f.reserved;
+    f.reserved = 0;
+}
+
+/// Tell the committer that data was written to a file of `v` (not locked).
+fn noteData(v: *Volume) void {
+    if (@atomicLoad(bool, &v.noted, .acquire)) return;
+    const held = wake_lock.acquire();
+    defer wake_lock.release(held);
+    if (!pending) {
+        pending = true;
+        _ = wake.wakeAll();
+    }
+}
+
+/// Write back the pages of every file of `v` (not locked) written and not
+/// yet in the volume: before a commit that is to have them. False if any
+/// could not be.
+fn writeBackAll(v: *Volume) bool {
+    var ok = true;
+    var skip: usize = 0;
+    while (true) {
+        var found: [8]*filemap.FileObject = undefined;
+        var n: usize = 0;
+        {
+            v.common.lock.lock();
+            defer v.common.lock.unlock();
+            var seen: usize = 0;
+            var it = v.files;
+            while (it) |f| : (it = f.next) {
+                seen += 1;
+                if (seen <= skip) continue;
+                const fo = f.object orelse continue;
+                if (fo.obj.unwritten.load(.acquire) == 0) continue;
+                if (n == found.len) break;
+                filemap.get(fo);
+                found[n] = fo;
+                n += 1;
+                skip = seen;
+            }
+        }
+        if (n == 0) return ok;
+        for (found[0..n]) |fo| {
+            filemap.writeBack(fo) catch {
+                ok = false;
+            };
+            filemap.put(fo);
+        }
+    }
+}
+
+/// What was written to the file `path` names, written into the volume
+/// now (`v` not locked): before a rename, whose entries say what the
+/// volume has (rule 5).
+fn writeBackNamed(v: *Volume, path: []const u8) void {
+    const fo = blk: {
+        v.common.lock.lock();
+        defer v.common.lock.unlock();
+        var e: fat32.Entry = undefined;
+        v.vol.lookupInto(path, &e) catch return;
+        const f = listed(v, e.location) orelse return;
+        const fo = f.object orelse return;
+        if (fo.obj.unwritten.load(.acquire) == 0) return;
+        filemap.get(fo);
+        break :blk fo;
+    };
+    defer filemap.put(fo);
+    filemap.writeBack(fo) catch {};
 }
 
 fn truncate(node: *const vfs.Node, new_size: u64) vfs.Error!void {
@@ -865,13 +1032,20 @@ fn truncate(node: *const vfs.Node, new_size: u64) vfs.Error!void {
     const v = f.vol;
     if (v.read_only) return error.ReadOnly;
     v.common.lock.lock();
-    if (new_size == f.f.size) {
-        v.common.lock.unlock();
-        return;
-    }
     const object = f.object;
     if (object) |fo| filemap.get(fo);
     defer if (object) |fo| filemap.put(fo);
+    if (object) |fo| if (fo.obj.unwritten.load(.acquire) != 0) {
+        // What was written, into the volume first: the cut is then of
+        // the volume's file as the pages have it.
+        v.common.lock.unlock();
+        filemap.writeBack(fo) catch {};
+        v.common.lock.lock();
+    };
+    if (new_size == f.f.size and (if (object) |fo| fo.size.load(.acquire) == new_size else true)) {
+        v.common.lock.unlock();
+        return;
+    }
     var old: u64 = 0;
     if (object) |fo| {
         old = fo.size.load(.acquire);
@@ -887,7 +1061,11 @@ fn truncate(node: *const vfs.Node, new_size: u64) vfs.Error!void {
         defer v.common.lock.unlock();
         setNow(v);
         v.vol.truncateFile(&f.f, new_size) catch |e| break :blk toVfs(v, e);
-        if (object) |fo| fo.size.store(f.f.size, .release);
+        if (object) |fo| {
+            fo.size.store(f.f.size, .release);
+            fo.mtime.store(0, .release); // (the file has the cut's time)
+        }
+        settle(v, f);
         noteChange(v);
         break :blk {};
     };
@@ -948,10 +1126,25 @@ fn letOneGo(v: *Volume) void {
 /// kept (each object holds a file, and would make the volume busy).
 fn uncacheAll(m: *blockfs.Mounted) void {
     const v: *Volume = @fieldParentPtr("common", m);
+    {
+        // The committer leaves it alone from now on (and a round of it
+        // under way is over first: it holds the files it writes back).
+        list_lock.lock();
+        defer list_lock.unlock();
+        v.unmounting = true;
+    }
     v.common.lock.lock();
     defer v.common.lock.unlock();
     var it = v.files;
     while (it) |f| : (it = f.next) uncache(f);
+}
+
+/// `blockfs.Mounted.kept`: busy, it stays mounted: committed as before.
+fn keptMounted(m: *blockfs.Mounted) void {
+    const v: *Volume = @fieldParentPtr("common", m);
+    list_lock.lock();
+    defer list_lock.unlock();
+    v.unmounting = false;
 }
 
 const object_fs: filemap.Fs = .{ .read = objectRead, .write = objectWrite, .forget = objectForget, .ahead = objectAhead };
@@ -1018,22 +1211,89 @@ fn objectRead(fo: *filemap.FileObject, offset: u64, buf: []u8) filemap.IoError!v
     @memset(buf[n..], 0);
 }
 
-/// `filemap.Fs.write`: a page written back. None of a FAT file's pages is
-/// ever dirty (a `write` puts its bytes in the volume as it puts them in
-/// the page, and no mapping of one is shared), so this is not reached;
-/// it writes all the same, so that nothing is lost if one ever is.
+/// For tests: what was written through `node` (a file of a FAT volume)
+/// written into the volume now, its clusters chosen, not committed.
+pub fn writeBackNode(node: *const vfs.Node) void {
+    const f = fileOf(node);
+    const fo = blk: {
+        f.vol.common.lock.lock();
+        defer f.vol.common.lock.unlock();
+        const fo = f.object orelse return;
+        filemap.get(fo);
+        break :blk fo;
+    };
+    defer filemap.put(fo);
+    filemap.writeBack(fo) catch {};
+}
+
+/// `filemap.Fs.write`: a page written back into the volume, as far as the
+/// file goes now (the object's size, under the lock), the file growing
+/// with it: its clusters chosen now, the data written and the FAT after
+/// it (`fat32.zig`, rules 1 and 4: the entry at the commit). Pages past
+/// the volume's end below this one that are written and not yet in the
+/// volume are written first (`writeBelow`), so that the file never grows
+/// over zeroes where its pages have data. A file whose name is gone and
+/// that is still held is written as any (its holders read it on, from
+/// the volume once its pages are dropped); its clusters go with its last
+/// holder.
 fn objectWrite(fo: *filemap.FileObject, offset: u64, data: []const u8) filemap.IoError!void {
     const f = fileOf(&fo.file);
     const v = f.vol;
     if (v.read_only) return error.ReadOnly;
     v.common.lock.lock();
     defer v.common.lock.unlock();
-    if (offset >= f.f.size) return;
-    const n: usize = @intCast(@min(data.len, f.f.size - offset));
-    setNow(v);
-    const done = v.vol.writeFile(&f.f, offset, data[0..n]) catch return error.Io;
+    // (No read-ahead below a write-back: as myfs's.)
+    v.cached.quiet = true;
+    defer v.cached.quiet = false;
+    defer settle(v, f);
+    const file_size = fo.size.load(.acquire);
+    if (offset >= file_size) return;
+    const end = @min(offset + data.len, file_size);
+    const PAGE = pagecache.PAGE_SIZE;
+    if (end > f.f.size and offset / PAGE > f.f.size / PAGE) {
+        try writeBelow(v, f, fo, f.f.size / PAGE, offset / PAGE, file_size);
+    }
+    try writeOut(v, f, fo, offset, data[0..@intCast(end - offset)]);
+}
+
+/// The pages of `fo` from `from` to before `to` written and not yet in
+/// the volume, written into it (`v` locked), lowest first.
+noinline fn writeBelow(v: *Volume, f: *File, fo: *filemap.FileObject, from: u64, to: u64, file_size: u64) filemap.IoError!void {
+    const PAGE = pagecache.PAGE_SIZE;
+    var at = from;
+    while (at < to) {
+        var pinned: pagecache.Pinned = .{};
+        pagecache.pinUnwritten(&fo.obj, at, to, to, &pinned);
+        defer pagecache.unpinAll(&pinned);
+        if (pinned.n == 0) return;
+        for (pinned.entries[0..pinned.n]) |e| {
+            const start = e.index * PAGE;
+            if (start >= file_size) return;
+            const n: usize = @intCast(@min(PAGE, file_size - start));
+            try writeOut(v, f, fo, start, pagecache.bytesOf(e)[0..n]);
+        }
+        at = pinned.entries[pinned.n - 1].index + 1;
+    }
+}
+
+/// `data` written into the file at `offset` (`v` locked), with the time
+/// of the write that put it in the page (the file's time left as it is
+/// if it was set since).
+fn writeOut(v: *Volume, f: *File, fo: *filemap.FileObject, offset: u64, data: []const u8) filemap.IoError!void {
+    const t = fo.mtime.load(.acquire);
+    const kept = f.f.mtime;
+    v.vol.now = if (t != 0) t else @intCast(clock.wallNanos());
+    const done = v.vol.writeFile(&f.f, offset, data) catch |e| {
+        if (e == error.NoSpace) _ = fo.no_space.fetchAdd(1, .acq_rel);
+        _ = toVfs(v, e) catch {};
+        return error.Io;
+    };
+    if (t == 0) f.f.mtime = kept;
     noteChange(v);
-    if (done != n) return error.Io;
+    if (done != data.len) {
+        _ = fo.no_space.fetchAdd(1, .acq_rel);
+        return error.Io;
+    }
 }
 
 /// `filemap.Fs.forget`: the file has no object any more, if nobody found
@@ -1049,10 +1309,13 @@ fn objectForget(fo: *filemap.FileObject, _: bool, seen: u64) bool {
     return true;
 }
 
+/// The file's size: its object's (larger than the volume's while pages
+/// written past its end are not written back).
 fn size(node: *const vfs.Node) u64 {
     const f = fileOf(node);
     f.vol.common.lock.lock();
     defer f.vol.common.lock.unlock();
+    if (f.object) |fo| return fo.size.load(.acquire);
     return f.f.size;
 }
 
@@ -1060,7 +1323,9 @@ fn meta(node: *const vfs.Node) vfs.Meta {
     const f = fileOf(node);
     f.vol.common.lock.lock();
     defer f.vol.common.lock.unlock();
-    return .{ .atime = f.f.atime, .mtime = f.f.mtime, .ctime = f.f.ctime, .nlink = if (f.f.location == 0) 0 else 1, .mode = modeFor(f.f.attributes), .ino = node.ino };
+    // A write not yet written back changed the file's time.
+    const written: i64 = if (f.object) |fo| fo.mtime.load(.acquire) else 0;
+    return .{ .atime = f.f.atime, .mtime = @max(f.f.mtime, written), .ctime = f.f.ctime, .nlink = if (f.f.location == 0) 0 else 1, .mode = modeFor(f.f.attributes), .ino = node.ino };
 }
 
 /// FAT keeps the last change to two seconds and the last access to the
@@ -1071,7 +1336,11 @@ fn setTimes(node: *const vfs.Node, atime: ?i64, mtime: ?i64) vfs.Error!void {
     if (v.read_only) return error.ReadOnly;
     v.common.lock.lock();
     defer v.common.lock.unlock();
-    if (mtime) |t| f.f.mtime = fatRounded(t, false);
+    if (mtime) |t| {
+        f.f.mtime = fatRounded(t, false);
+        // What was written before is written back without a time of its own.
+        if (f.object) |fo| fo.mtime.store(0, .release);
+    }
     if (atime) |t| f.f.atime = fatRounded(t, true);
     f.f.stale = true;
     noteChange(v);
@@ -1159,11 +1428,37 @@ fn forget(v: *Volume, f: *File) void {
 fn syncNode(node: *const vfs.Node, _: bool) vfs.Error!void {
     const f = fileOf(node);
     const v = f.vol;
+    if (v.read_only) return;
+    // What was written to it, into the volume first.
+    const fo = blk: {
+        v.common.lock.lock();
+        defer v.common.lock.unlock();
+        const fo = f.object orelse break :blk null;
+        filemap.get(fo);
+        break :blk fo;
+    };
+    defer if (fo) |o| filemap.put(o);
+    if (fo) |o| filemap.writeBack(o) catch {};
     v.common.lock.lock();
     defer v.common.lock.unlock();
-    if (v.read_only) return;
     setNow(v);
     v.names.changed(); // (the entry is written)
     v.vol.commitFile(&f.f) catch |e| return toVfs(v, e);
     v.vol.sync() catch |e| return toVfs(v, e);
+    if (fo) |o| if (pagecache.hasError(&o.obj)) {
+        return if (o.no_space.load(.acquire) != 0) error.NoSpace else error.Io;
+    };
+}
+
+/// `vfs.Ops.flush`: a descriptor of the file is closed: a write-back of
+/// it that failed is told (FAT's nodes of a file share what they know of
+/// it, so every close after says so, as every `fsync` does).
+fn flush(node: *const vfs.Node) vfs.Error!void {
+    const f = fileOf(node);
+    const v = f.vol;
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    const fo = f.object orelse return;
+    if (!pagecache.hasError(&fo.obj)) return;
+    return if (fo.no_space.load(.acquire) != 0) error.NoSpace else error.Io;
 }

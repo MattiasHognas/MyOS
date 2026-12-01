@@ -49,6 +49,10 @@ pub const Mounted = struct {
     /// of which holds a file: before it is unmounted, so that they do not
     /// make it busy.
     uncache: ?*const fn (m: *Mounted) void = null,
+    /// The volume was found busy after `uncache`, and stays mounted: what
+    /// `uncache` stopped (the committer's write-back of its files, which
+    /// holds them) goes on.
+    kept: ?*const fn (m: *Mounted) void = null,
 };
 
 pub const MountError = error{
@@ -197,9 +201,12 @@ pub fn unmount(path: []const u8) UnmountError!void {
     for (&volumes) |*slot| {
         const m = slot.* orelse continue;
         if (!std.mem.eql(u8, m.path, path)) continue;
-        _ = vfs.unmount(path) catch |e| return switch (e) {
-            error.Busy => error.Busy,
-            error.NotMounted => error.NotMounted,
+        _ = vfs.unmount(path) catch |e| {
+            if (m.kept) |f| f(m);
+            return switch (e) {
+                error.Busy => error.Busy,
+                error.NotMounted => error.NotMounted,
+            };
         };
         slot.* = null;
         log.info("{s}: unmounted from {s}", .{ m.dev.name, m.path });
