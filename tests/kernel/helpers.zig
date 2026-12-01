@@ -6283,7 +6283,9 @@ fn wokenAfterThirdOnce() u32 {
         const on = thread.runningOn(1);
         at_ready = @atomicLoad(u64, &one.ticks, .monotonic);
         const ready = third_next.load(.monotonic) == 2 and on.thread == @as(?*anyopaque, @ptrCast(spinner));
-        if (ready and on.slice_left == thread.SLICE_TICKS - 1) break;
+        // Any part of the slice gone and some left: watched for exactly one
+        // tick gone, a CPU 0 the host runs seldom missed it for seconds.
+        if (ready and on.slice_left >= 1 and on.slice_left < thread.SLICE_TICKS) break;
         if (clock.nanos() > until) failed = 3;
         std.atomic.spinLoopHint();
     }
@@ -6314,6 +6316,7 @@ fn wokenAfterThirdOnce() u32 {
         thirdTell(1);
         // A tick between counting and the wake: this CPU was stopped.
         const stalled = @atomicLoad(u64, &one.ticks, .monotonic) != told;
+        const after = thread.runningOn(1);
         while (third_ran_at[1] == 0) {
             if (clock.nanos() > until) {
                 failed = 6;
@@ -6324,7 +6327,18 @@ fn wokenAfterThirdOnce() u32 {
         // (Counted in the ticks CPU 1 took meanwhile: the spinner had two at most.)
         third_waited = third_ran_ticks -| told;
         if (failed == 0 and stalled) failed = STALLED;
-        if (failed == 0 and third_waited > 2) failed = 7;
+        if (failed == 0 and third_waited > 2) {
+            failed = 7;
+            // What CPU 1 was doing just after the wake: for the log.
+            kernel_root.print("  woken after a third thread: ran after {d} ticks of CPU 1; just after the wake its thread was {s} (slice left {d}, {s}, {s} switch asked, {d} queued)\n", .{
+                third_waited,
+                if (after.thread == @as(?*anyopaque, @ptrCast(spinner))) "the spinner" else "another",
+                after.slice_left,
+                if (after.fresh) "no tick yet" else "ticked",
+                if (after.switch_asked) "a" else "no",
+                after.queued,
+            });
+        }
     }
     third_stop.store(true, .release);
     thirdTell(0);

@@ -1418,11 +1418,11 @@ pub fn spawnedCount() usize {
 /// For tests: the thread CPU `i` runs and what is left of its slice,
 /// read together under the scheduler lock. A switch sets the two one
 /// after the other, so read apart they may be of two threads.
-pub fn runningOn(i: usize) struct { thread: ?*anyopaque, slice_left: u32 } {
+pub fn runningOn(i: usize) struct { thread: ?*anyopaque, slice_left: u32, fresh: bool, switch_asked: bool, queued: usize } {
     const held = lock.acquire();
     defer lock.release(held);
     const c = percpu.get(i);
-    return .{ .thread = c.thread, .slice_left = c.slice_left };
+    return .{ .thread = c.thread, .slice_left = c.slice_left, .fresh = c.fresh, .switch_asked = c.preempt_requested, .queued = queues[i].len };
 }
 
 /// Context switches since boot.
