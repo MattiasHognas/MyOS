@@ -809,3 +809,10 @@ them, and a graphical terminal runs.
   user space.
 - Disposable QEMU disk images for storage development.
 - The documentation changed with the APIs and invariants it describes.
+- A task meant to make something faster, or one that changes a path a
+  benchmark covers (the I/O core, the page cache, the filesystems, the
+  scheduler, the network stack, locks), is measured before and after with
+  `tools/bench/run.sh --save` on an idle machine: the numbers go into
+  [development](development.md#measured-against-linux) and the PR, and
+  what got worse by more than 10 % is explained or is a task (decided
+  2026-12-01).
