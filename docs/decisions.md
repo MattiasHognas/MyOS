@@ -149,6 +149,18 @@ A decision that is changed is changed here too, with the date and why.
   inode cache read as a seqlock); [filesystem](filesystem.md#locking-in-the-kernel).
   Changes in parallel are a task. FAT32 still holds its volume's lock
   across a page filled from the disk (a task).
+- **FAT32: a large directory's names hashed in memory, removed files'
+  clusters freed after the next flush** (2026-12-02). FAT has no index
+  on the disk, and Linux's `vfat` reads a directory through for a name
+  its dentry cache does not have; MyOS keeps a hash of each large
+  directory's names (4 bytes a name, made by the first lookup, kept up
+  as entries are written, up to 8 directories and 1 MiB a volume, let
+  go of when memory is short: less than Linux's dentries for the same
+  names), and every slot it gives is read and compared on the disk, so
+  it never answers what a scan would not. Rule 2 (a cluster freed only
+  once no entry on the disk points at it) waits for the next flush
+  anything makes instead of making one a file: Linux's `vfat` orders
+  nothing there at all ([persistence](persistence.md#fat32)).
 - **The system on a disk** (2026-11-30, done 2026-12-01): the kernel's
   command line names an EROFS partition as the root and a myfs partition
   as the state (`root=LABEL=root state=LABEL=state` in `limine.conf`;

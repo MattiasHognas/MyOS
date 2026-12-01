@@ -337,7 +337,10 @@ less than myfs, and says so here. The code is `src/kernel/fs/fat32.zig`
   commit at its old size, or with more clusters than its size (the old
   contents to `fsck.fat`, which gives the old size back); a file being
   made, missing or empty; clusters in use by no file (lost: `fsck.fat`
-  frees them; nothing else is touched). The FAT's clean-unmount bit is
+  frees them; nothing else is touched: a file removed shortly before the
+  crash may leave its clusters so, as its clusters are freed only after
+  the next flush that anything makes, not a flush for each file
+  removed). The FAT's clean-unmount bit is
   cleared on the disk before the first change of a mount, and set again
   after the last flush of a clean unmount, so Windows and Linux know to
   check a volume that was not.
@@ -360,8 +363,9 @@ hold as they did, and so do the crash states below.
 This is tested on the host (`tests/host/fat32_write_test.zig`): every
 crash state of a file grown and cut short, files and directories made,
 a file removed, one renamed over another, a directory moved and one
-grown, replayed as `tools/crash-replay` replays the QEMU runs, and each
-checked for the promises above (about 1900 states); with any one of the
+grown, files removed and their clusters taken by a file written after,
+replayed as `tools/crash-replay` replays the QEMU runs, and each
+checked for the promises above (about 2500 states); with any one of the
 flushes the rules need taken away, the replay refuses states. Linux's
 `fsck.fat` checks what MyOS wrote, on the host and on the disk every
 QEMU scenario leaves behind.

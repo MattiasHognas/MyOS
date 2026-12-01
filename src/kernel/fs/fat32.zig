@@ -24,6 +24,15 @@
 //! read in; nothing else. Every change goes through them, so they never go
 //! stale (the kernel reads the disk through its page cache below this).
 //!
+//! **Large directories** (`INDEX_MIN_SLOTS` slots or more) have their names
+//! hashed (`Index`): a lookup reads the one entry (and the long-name entries
+//! before it) the hash gives, compared as a scan compares, instead of the
+//! directory from its start; a name not there reads nothing. Made by the
+//! first lookup in the directory, which reads it through; kept as entries
+//! are written; up to `INDEXES` directories and `INDEX_BYTES` a volume,
+//! from the caller's allocator (`index_alloc`), let go of when memory is
+//! short (`index_room`).
+//!
 //! **Writing** (`startWriting`; the "Writing" part below). FAT has no
 //! journal, so a crash can always cut a change short; what this keeps is
 //! that it cuts short only the change it was in, by never letting a block
@@ -37,7 +46,9 @@
 //!    points at a free cluster or at data not yet there.
 //! 2. Clusters are freed only once the entries that stopped pointing at
 //!    them are on the medium. So a crash never leaves a freed cluster in
-//!    a file, where a later allocation would give it to two.
+//!    a file, where a later allocation would give it to two. They
+//!    wait for the next barrier anything makes (`freeChain`: up to
+//!    `PENDING` chains, counted free meanwhile), not a flush each.
 //! 3. A cluster a directory grows by is zeroed, and that is on the medium,
 //!    before the FAT links it into the directory.
 //! 4. A file's new size and first cluster are kept in memory (`File`) and

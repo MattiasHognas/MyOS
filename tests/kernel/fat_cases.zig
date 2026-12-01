@@ -128,7 +128,7 @@ fn freeAt(path: []const u8) ?u64 {
 /// removed, with long names found in any case; what FAT cannot hold
 /// refused (`EPERM`); the read-only attribute by `chmod`; a file removed
 /// and one replaced while held, which read on and give their room back
-/// when let go; `statfs`; then unmounted, mounted again read-only with
+/// when let go; a directory large enough to be indexed; `statfs`; then unmounted, mounted again read-only with
 /// everything there and nothing to be changed; the kernel's memory as
 /// before.
 pub fn memory() u32 {
@@ -179,6 +179,8 @@ fn memoryMounted() u32 {
         if (m.mtime != 1_796_042_096 * std.time.ns_per_s or m.nlink != 1 or m.mode != 0o755 or m.ino == 0) return 26;
     }
     if (heldFiles() != 0) return heldFiles();
+    const large = largeDirectory();
+    if (large != 0) return large;
     if (vfs.rmdir("/mnt/A Directory") != error.NotEmpty) return 40;
     vfs.unlink("/mnt/A Directory/back.txt") catch return 41;
     vfs.rmdir("/mnt/A Directory") catch return 42;
@@ -197,6 +199,30 @@ fn memoryMounted() u32 {
     defer vfs.release(&f);
     if (vfs.write(&f, 0, "x") != error.ReadOnly) return 51;
     if (!vfs.spaceAt("/mnt", &sp) or !sp.read_only) return 52;
+    return 0;
+}
+
+/// A directory large enough to be indexed (`fat32.Index`): 300 files made
+/// and found, in another case too; names not there not found; half of
+/// them removed, their room back at once and their names gone; the rest
+/// removed and the directory with them (its index given back at the
+/// unmount, which `memoryBack` sees).
+fn largeDirectory() u32 {
+    var path_buf: [64]u8 = undefined;
+    vfs.mkdir("/mnt/many") catch return 60;
+    for (0..300) |i| if (!put(std.fmt.bufPrint(&path_buf, "/mnt/many/F{d:0>7}.TXT", .{i}) catch return 61, "f")) return 61;
+    for (0..300) |i| if (!has(std.fmt.bufPrint(&path_buf, "/mnt/many/f{d:0>7}.txt", .{i}) catch return 62, "f")) return 62;
+    if (vfs.lookup("/mnt/many/F0000300.TXT") != null or vfs.lookup("/mnt/many/nothing") != null) return 63;
+    const free0 = freeAt("/mnt") orelse return 64;
+    for (0..150) |i| vfs.unlink(std.fmt.bufPrint(&path_buf, "/mnt/many/F{d:0>7}.TXT", .{2 * i}) catch return 65) catch return 65;
+    if (freeAt("/mnt") != free0 + 150) return 66; // a cluster each, free at once
+    for (0..300) |i| {
+        const found = vfs.lookup(std.fmt.bufPrint(&path_buf, "/mnt/many/F{d:0>7}.TXT", .{i}) catch return 67);
+        if (found) |n| vfs.release(&n);
+        if ((found != null) != (i % 2 == 1)) return 67;
+    }
+    for (0..150) |i| vfs.unlink(std.fmt.bufPrint(&path_buf, "/mnt/many/F{d:0>7}.TXT", .{2 * i + 1}) catch return 68) catch return 68;
+    vfs.rmdir("/mnt/many") catch return 69;
     return 0;
 }
 

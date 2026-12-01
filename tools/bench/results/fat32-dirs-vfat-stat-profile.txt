@@ -1,0 +1,44 @@
+# samples 133
+# count percent function
+88 66.2 kernel.thread.idleOnce
+10 7.5 kernel.fs.fatfs.nodeFor
+10 7.5 kernel.fs.fatfs.nodeAt
+4 3.0 kernel.sync.mutex.Mutex.lock
+3 2.3 kernel.vfs.resolve
+3 2.3 kernel.sync.mutex.Mutex.unlock
+3 2.3 kernel.syscall.sysWrite
+1 0.8 mem.eqlBytes
+1 0.8 kernel.vfs.normalize
+1 0.8 kernel.vfs.followLinksChecked
+1 0.8 kernel.thread.firstRun
+1 0.8 kernel.vfs.mountBelow
+1 0.8 kernel.names_core.Cache(kernel.names.Env).findOpaque
+1 0.8 kernel.pagecache_core.Cache(kernel.pagecache.Env).readPlain
+1 0.8 kernel.fs.fat32.Volume.clusterAt
+1 0.8 kernel.fs.fatfs.release
+1 0.8 kernel.pagecache_core.DeviceBacking(kernel.block.device.Device).size
+1 0.8 kernel.fs.blockfs.Cached.devRead
+1 0.8 [user]
+# count address
+85 kernel.thread.idleOnce+0x141
+8 kernel.fs.fatfs.nodeAt+0x74
+7 kernel.fs.fatfs.nodeFor+0x35
+4 kernel.sync.mutex.Mutex.lock+0xe3
+3 kernel.sync.mutex.Mutex.unlock+0xd8
+3 kernel.thread.idleOnce+0x16c
+3 kernel.fs.fatfs.nodeFor+0x43
+3 kernel.syscall.sysWrite+0x3c1
+2 kernel.vfs.resolve+0x93
+2 kernel.fs.fatfs.nodeAt+0x81
+1 kernel.vfs.mountBelow+0xf6
+1 kernel.vfs.resolve+0x154
+1 kernel.thread.firstRun+0xd3
+1 kernel.vfs.followLinksChecked+0x1d0
+1 kernel.vfs.normalize+0x1f4
+1 kernel.pagecache_core.Cache(kernel.pagecache.Env).readPlain+0xde
+1 mem.eqlBytes+0x37
+1 kernel.fs.fat32.Volume.clusterAt+0x91
+1 kernel.names_core.Cache(kernel.names.Env).findOpaque+0x409
+1 kernel.fs.fatfs.release+0x25
+1 kernel.pagecache_core.DeviceBacking(kernel.block.device.Device).size+0x9
+1 kernel.fs.blockfs.Cached.devRead+0xa

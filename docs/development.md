@@ -514,6 +514,40 @@ parallel and beside the commit, one change at a time, an inode cache,
   1106 ns (749 alone), `native_rand_read` with 4 copies 1065 → 1284 ns
   (1025 alone), `vfat_seq_read_cold` with 2 copies 435 → 488 µs.
 
+**After FAT32's directory index** (2026-12-02, commit e224698, one full
+run: `tools/bench/results/e224698.csv`; the baseline is 6e27c7d's run
+above; MyOS ÷ Linux, before → after, with 1/2/4 copies; a large
+directory's names hashed, `fat32.Index`, and removed files' clusters
+freed after the next flush instead of a flush each,
+[persistence](persistence.md#fat32)):
+- `vfat_lookup` 91/11.0/11.6 → 2.57/6.6/12.0 (35.8 → 1.02 µs; the 99th
+  percentile 278 → 2.0 µs); `vfat_lookup_cold` 0.35 → 0.02 (150 → 10
+  µs: the first lookup reads the directory through once, the others
+  read one entry).
+- `vfat_unlink` 89/103/101 → 1.80/2.57/3.20 (739 → 14.9 µs; the 99th
+  percentile 0.69 ms, the flush every 64 files removed).
+- `vfat_create` 0.86/1.20/1.52 → 0.15/0.21/0.45 (101 → 17.2 µs: the
+  check that the name is new is the index's, and no flush waits for the
+  files the run before removed).
+- As before: `vfat_stat` 13.7/33/71 → 13.7/21.8/47.7 (4.6 µs), and
+  `vfat_lookup` with 4 copies. Not the directory: in the profile of
+  `vfat_stat` (`fat32-dirs-vfat-stat-profile.txt`, 133 samples, two
+  thirds idle) `fatfs.nodeAt` and `nodeFor` are 15%, a walk of the
+  volume's list of files held or not yet committed (`listed`: some
+  2000 here) for every node asked; with several copies the volume's
+  mutex. A task.
+- `vfat_tree_walk` 3.86 → 3.88; `vfat_tree_walk_cold` 0.33 → 0.38 (3.6
+  → 4.0 µs; 0.29, 3.2 µs, run again alone: its directories are small,
+  not indexed).
+- More than 10% worse, each run again alone and within the spread of the
+  runs before (none touches FAT32's names): `native_seq_write` 4.03 →
+  6.46 (3.76 alone), `http_go` 1.09 → 2.91 (2.33 alone; 1.12–1.71
+  before), `native_rand_read_cold` with 4 copies 1.65 → 2.72 (2.62 alone,
+  5.0 in b496ec8's run), `erofs_rand_read_cold` with 4 2.06 → 2.60
+  (2.75 alone; 1.9–2.2 before), `vfat_seq_read_cold` with 4 1.23 → 2.00
+  (2.35 alone; 1.9–2.3 before), `native_seq_read` 4.71 → 5.28, and the
+  .NET workloads with 2 copies 0.87–0.93 → 1.00–1.04.
+
 **What is left** (every gap above 1.5 times is a task in the roadmap;
 the profiles are in `storage-ea27d6a-profile.txt`):
 - **A cached read took the page cache's one lock twice a page** (done
@@ -552,7 +586,8 @@ the profiles are in `storage-ea27d6a-profile.txt`):
   FAT32 fill a file's page under the volume's lock (`objectRead`), held
   across the read from the disk.
 - **FAT32's directories: a lookup the cache of paths does not have scans
-  the directory from its start and decodes every entry** (`vfat_lookup`
+  the directory from its start and decodes every entry** (done
+  2026-12-02: the directory index, above) (`vfat_lookup`
   369 times, 1275–1293 with 4 copies; `vfat_stat` 95, 416–419;
   `vfat_unlink` 85–87, 101–104). The profile of `vfat_lookup`:
   `Volume.scan` 34%, `putShortChar` 20%, `shortName` 13%; of

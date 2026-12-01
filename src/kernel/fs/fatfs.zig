@@ -369,7 +369,8 @@ const NAME_KEPT = 64;
 /// in a directory of 10 000 read through all of it: 1600 times Linux's
 /// time for one, measured 2026-11-30; 370 times with this cache
 /// (2026-12-01), as random names there are mostly not kept and a name not
-/// kept is still a scan of the directory. The calls that change something
+/// kept was still a scan of the directory (since 2026-12-02 a large
+/// directory's names are hashed: `fat32.Index`). The calls that change something
 /// look for themselves. `v` locked.
 noinline fn lookupCached(v: *Volume, path: []const u8, out: *fat32.Entry) fat32.Error!void {
     switch (v.names.get(path)) {
