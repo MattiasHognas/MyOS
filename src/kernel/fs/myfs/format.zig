@@ -74,16 +74,19 @@ pub const Key = struct {
     pub const min: Key = .{ .ino = 0, .kind = 0, .off = 0 };
     pub const max: Key = .{ .ino = std.math.maxInt(u64), .kind = 255, .off = std.math.maxInt(u64) };
 
+    /// The tree's order of keys: by inode, then kind, then offset.
     pub fn order(a: Key, b: Key) std.math.Order {
         if (a.ino != b.ino) return std.math.order(a.ino, b.ino);
         if (a.kind != b.kind) return std.math.order(a.kind, b.kind);
         return std.math.order(a.off, b.off);
     }
 
+    /// Whether `a` sorts before `b`.
     pub fn lt(a: Key, b: Key) bool {
         return a.order(b) == .lt;
     }
 
+    /// Whether `a` and `b` are the same key.
     pub fn eql(a: Key, b: Key) bool {
         return a.order(b) == .eq;
     }
@@ -96,12 +99,14 @@ pub const Key = struct {
         return null;
     }
 
+    /// The key as it is stored: `SIZE` bytes, little-endian.
     pub fn encode(k: Key, out: *[SIZE]u8) void {
         std.mem.writeInt(u64, out[0..8], k.ino, .little);
         out[8] = k.kind;
         std.mem.writeInt(u64, out[9..17], k.off, .little);
     }
 
+    /// The key `encode` stored.
     pub fn decode(in: *const [SIZE]u8) Key {
         return .{
             .ino = std.mem.readInt(u64, in[0..8], .little),
@@ -166,6 +171,8 @@ pub const Layout = struct {
     bitmap_blocks: u32,
     index_blocks: u32,
 
+    /// The layout of a volume of `blocks` blocks; `error.BadSize` outside
+    /// `MIN_BLOCKS` to `MAX_BLOCKS`.
     pub fn of(blocks: u64) error{BadSize}!Layout {
         if (blocks < MIN_BLOCKS or blocks > MAX_BLOCKS) return error.BadSize;
         const bm = std.math.divCeil(u64, blocks, BITS_PER_BITMAP) catch unreachable;
@@ -185,10 +192,12 @@ pub const Layout = struct {
         return 2 + @as(u64, r) * l.regionBlocks();
     }
 
+    /// Block number of index block `i` of free-space map `r`.
     pub fn indexBlock(l: Layout, r: u1, i: u32) u64 {
         return l.regionStart(r) + i;
     }
 
+    /// Block number of bitmap block `i` of free-space map `r`.
     pub fn bitmapBlock(l: Layout, r: u1, i: u32) u64 {
         return l.regionStart(r) + l.index_blocks + i;
     }
@@ -206,6 +215,9 @@ pub const Ptr = struct {
     csum: u32,
 };
 
+/// A superblock as it is decoded: the volume's version and features, its
+/// size, the generation of the commit it names, and where that commit's
+/// tree and free-space map are. `F` gives each field's offset.
 pub const Superblock = struct {
     version: u32 = VERSION,
     compat: u64 = 0,
@@ -256,6 +268,7 @@ pub const Superblock = struct {
     };
     pub const fields = F;
 
+    /// The superblock as block 0 or 1 holds it, its own checksum included.
     pub fn encode(sb: *const Superblock, out: *[BLOCK]u8) void {
         @memset(out, 0);
         @memcpy(out[F.magic..][0..8], &MAGIC);
@@ -359,12 +372,15 @@ pub const Superblock = struct {
 
 pub const INDEX_MAGIC: u32 = 0x5844_4e49; // "INDX"
 
+/// The header of an index block of a free-space map: which of the two
+/// maps, which block of it, and the commit that wrote it.
 pub const IndexHeader = struct {
     region: u1,
     number: u32,
     generation: u64,
 };
 
+/// Write `h` at the start of an index block.
 pub fn encodeIndexHeader(h: IndexHeader, out: *[BLOCK]u8) void {
     put(u32, out, 0, INDEX_MAGIC);
     put(u32, out, 4, h.region);
@@ -397,6 +413,9 @@ pub const CHILD_SIZE = Key.SIZE + 12;
 pub const NODE_ROOM = BLOCK - NODE_HEADER;
 pub const MAX_CHILDREN = NODE_ROOM / CHILD_SIZE;
 
+/// The header of a tree node: its level (0: a leaf), how many items or
+/// children it holds, the commit that wrote it, and its own block number
+/// (so that a node read from the wrong place is caught).
 pub const NodeHeader = struct {
     level: u8,
     count: u16,
@@ -413,6 +432,7 @@ pub const NodeHeader = struct {
         const reserved = 24;
     };
 
+    /// Write `h` at the start of a node block.
     pub fn encode(h: NodeHeader, out: *[BLOCK]u8) void {
         put(u32, out, F.magic, NODE_MAGIC);
         out[F.level] = h.level;
@@ -462,6 +482,7 @@ pub const S_IFIFO: u32 = 0o010000;
 /// Permission bits, set-id and sticky.
 pub const PERM_MASK: u32 = 0o7777;
 
+/// What an inode is, as its mode's `S_IFMT` bits say.
 pub const FileType = enum {
     file,
     directory,
@@ -471,6 +492,7 @@ pub const FileType = enum {
     block_device,
     socket,
 
+    /// The type a mode's `S_IFMT` bits name; null for none of them.
     pub fn ofMode(mode: u32) ?FileType {
         return switch (mode & S_IFMT) {
             S_IFREG => .file,
@@ -484,6 +506,7 @@ pub const FileType = enum {
         };
     }
 
+    /// The `S_IFMT` bits of type `t`.
     pub fn modeBits(t: FileType) u32 {
         return switch (t) {
             .file => S_IFREG,
@@ -510,6 +533,7 @@ pub const FileType = enum {
         };
     }
 
+    /// The type a directory entry's `d_type` byte names; null for none.
     pub fn ofDtype(d: u8) ?FileType {
         return switch (d) {
             1 => .fifo,
@@ -534,6 +558,7 @@ pub const Time = struct {
     sec: i64 = 0,
     nsec: u32 = 0,
 
+    /// Whether two times are the same to the nanosecond.
     pub fn eql(a: Time, b: Time) bool {
         return a.sec == b.sec and a.nsec == b.nsec;
     }
@@ -548,6 +573,8 @@ pub const NAME_MAX = 255;
 /// Longest target of a symbolic link (Linux's `PATH_MAX` less the NUL).
 pub const SYMLINK_MAX = 4095;
 
+/// An inode as it is stored in the tree's inode item: mode, owner,
+/// links, size, times and flags.
 pub const Inode = struct {
     mode: u32,
     uid: u32 = 0,
@@ -569,10 +596,12 @@ pub const Inode = struct {
 
     pub const SIZE = 104;
 
+    /// What the inode is (its mode was checked when it was made or read).
     pub fn fileType(i: Inode) FileType {
         return FileType.ofMode(i.mode).?; // checked when decoded or made
     }
 
+    /// The inode as its item holds it: `SIZE` bytes.
     pub fn encode(i: Inode, out: *[SIZE]u8) void {
         put(u32, out, 0, i.mode);
         put(u32, out, 4, i.uid);
@@ -707,6 +736,7 @@ fn sipRound(s: *[4]u64) void {
     s[2] = std.math.rotl(u64, s[2], 32);
 }
 
+/// A directory entry: the inode it names, its type and its name.
 pub const Dirent = struct {
     ino: u64,
     type: FileType,
@@ -715,10 +745,12 @@ pub const Dirent = struct {
 
     pub const HEADER = 10;
 
+    /// The bytes an entry with a name of `name_len` bytes takes.
     pub fn size(name_len: usize) usize {
         return HEADER + name_len;
     }
 
+    /// The entry as its item holds it: `size(name.len)` bytes of `out`.
     pub fn encode(d: Dirent, out: []u8) void {
         put(u64, out, 0, d.ino);
         out[8] = d.type.dtype();
@@ -760,10 +792,12 @@ pub const Extent = struct {
 
     pub const HEADER = 16;
 
+    /// The bytes an extent of `count` blocks takes (a checksum per block).
     pub fn size(count: u32) usize {
         return HEADER + 4 * @as(usize, count);
     }
 
+    /// The extent as its item holds it: `size(count)` bytes of `out`.
     pub fn encode(e: *const Extent, out: []u8) void {
         put(u64, out, 0, e.start);
         put(u32, out, 8, e.count);
@@ -793,10 +827,12 @@ pub const Extent = struct {
 
 // ---------------------------------------------------------------------------
 
+/// Write `v` little-endian at offset `at` of `b`.
 pub fn put(comptime T: type, b: []u8, at: usize, v: T) void {
     std.mem.writeInt(T, b[at..][0..@sizeOf(T)], v, .little);
 }
 
+/// Read a little-endian `T` at offset `at` of `b`.
 pub fn get(comptime T: type, b: []const u8, at: usize) T {
     return std.mem.readInt(T, b[at..][0..@sizeOf(T)], .little);
 }

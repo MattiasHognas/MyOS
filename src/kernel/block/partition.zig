@@ -10,6 +10,7 @@
 const std = @import("std");
 const blk = @import("device.zig");
 
+/// A partition as a device of its own: blocks of a disk, from an offset.
 pub const Partition = struct {
     /// The disk the partition is on. Must outlive the partition.
     disk: *const blk.Device,

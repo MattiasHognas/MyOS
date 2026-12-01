@@ -34,11 +34,14 @@ pub const Error = error{
     TooLarge,
 };
 
+/// What an entry is.
 pub const Kind = enum { file, directory, fifo, symlink };
 
 /// What a path names: the kind, and for a file its size.
 pub const Info = struct { kind: Kind, size: u64 };
 
+/// A filesystem in memory: a list of entries by path, files' data in
+/// blocks that `Blocks` hands out.
 pub fn RamFs(comptime Blocks: type) type {
     return struct {
         gpa: std.mem.Allocator,
@@ -53,6 +56,7 @@ pub fn RamFs(comptime Blocks: type) type {
         /// the table itself becomes unreasonable (1 GiB).
         pub const MAX_FILE = 1 << 30;
 
+        /// A file's data: its blocks and its size.
         pub const File = struct {
             /// The first `size` bytes are the file. A null block is zeroes.
             blocks: std.ArrayListUnmanaged(?*[BLOCK]u8) = .empty,
@@ -166,6 +170,7 @@ pub fn RamFs(comptime Blocks: type) type {
             return f;
         }
 
+        /// Make the directory `path`; its parent must be there.
         pub fn mkdir(self: *Self, path: []const u8) Error!void {
             if (path.len == 1 or self.find(path) != null) return error.Exists;
             try self.checkParent(path);
@@ -331,6 +336,7 @@ pub fn RamFs(comptime Blocks: type) type {
             return path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
         }
 
+        /// Remove the empty directory `path`.
         pub fn rmdir(self: *Self, path: []const u8) Error!void {
             if (path.len == 1) return error.Invalid;
             const i = self.find(path) orelse return error.NotFound;

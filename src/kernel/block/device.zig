@@ -2,7 +2,7 @@
 //! else that is read and written in whole blocks.
 //!
 //! A driver fills in an `Ops` table and describes its device (block size,
-//! capacity); everything above it (partitions, the page cache of 11.4,
+//! capacity); everything above it (partitions, the page cache,
 //! filesystems) goes through `Device.read`, `write` and `flush`, which
 //! check the request before the driver sees it. So a driver can trust that
 //! the blocks asked for exist and that the buffer is exactly their size,
@@ -73,6 +73,8 @@ pub const Pending = extern struct { words: [8]u64 = @splat(0) };
 pub const PAGE = 4096;
 pub const Page = [PAGE]u8;
 
+/// A block device: its name, block size and count, and its driver's
+/// functions (the file's top comment).
 pub const Device = struct {
     name: []const u8,
     /// Bytes in a block: a power of two, `MIN_BLOCK_SIZE` at least.

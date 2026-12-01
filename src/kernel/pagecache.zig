@@ -95,25 +95,32 @@ const Env = struct {
         return true;
     }
 
+    /// The cache's lock (what each of these must do: `pagecache_core.Cache`).
     pub fn lock(e: *Env) Held {
         return e.spin.acquire();
     }
+    /// Release the cache's lock.
     pub fn unlock(e: *Env, held: Held) void {
         e.spin.release(held);
     }
+    /// With the lock held: let it go, sleep until `wake`, take it again.
     pub fn wait(e: *Env) void {
         e.busy.wait(&e.spin);
     }
+    /// Wake every waiter: a busy page is no longer busy.
     pub fn wake(e: *Env) void {
         _ = e.busy.wakeAll();
     }
+    /// Tell the write-back thread there is work beyond the background threshold.
     pub fn kick(e: *Env) void {
         e.kicked = true;
         _ = e.worker.wakeAll();
     }
+    /// The first page became dirty: the write-back thread starts counting time.
     pub fn noteDirty(e: *Env) void {
         _ = e.worker.wakeAll();
     }
+    /// A page of memory for the cache, contents undefined.
     pub fn allocPage(_: *Env) ?u64 {
         return pmm.alloc();
     }
@@ -123,24 +130,31 @@ const Env = struct {
     pub fn freePage(_: *Env, page: u64) void {
         pmm.release(page);
     }
+    /// One more owner of `page`, for a page-table entry that maps it.
     pub fn share(_: *Env, page: u64) bool {
         return pmm.share(page);
     }
+    /// Whether `page` has owners besides the cache: is mapped.
     pub fn isMapped(_: *Env, page: u64) bool {
         return pmm.isShared(page);
     }
+    /// The page's bytes, through the direct map.
     pub fn bytes(_: *Env, page: u64) *core.Page {
         return @ptrCast(pmm.physToVirt(page));
     }
+    /// An entry for one cached page, from the heap.
     pub fn allocEntry(_: *Env) ?*core.Entry {
         return heap.allocator.create(core.Entry) catch null;
     }
+    /// Give an entry back to the heap.
     pub fn freeEntry(_: *Env, e: *core.Entry) void {
         heap.allocator.destroy(e);
     }
+    /// Free pages in the machine.
     pub fn freeMemory(_: *Env) usize {
         return @atomicLoad(usize, &pmm.free_pages, .monotonic);
     }
+    /// The clock the cache's limits count in: kernel ticks.
     pub fn now(_: *Env) u64 {
         return timer.now();
     }
@@ -362,6 +376,7 @@ pub fn copyIn(o: *Object, offset: u64, data: []const u8, out: *Pinned) Error!voi
     return cache.copyIn(o, offset, data, out);
 }
 
+/// Let go of the pages `copyIn` pinned.
 pub fn unpinAll(p: *Pinned) void {
     cache.unpinAll(p);
 }
@@ -423,6 +438,8 @@ pub fn dropClean() usize {
     return cache.dropClean();
 }
 
+/// The cache's counts, for `/proc/meminfo` and the tests (zeroes before
+/// `init`).
 pub fn stats() Counts {
     if (!ready) return .{};
     return cache.stats();

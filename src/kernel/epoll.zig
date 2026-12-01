@@ -43,6 +43,7 @@ const readiness = @import("readiness.zig");
 // ---------------------------------------------------------------------------
 // eventfd
 
+/// An `eventfd`: a counter, and who waits on it.
 pub const EventFd = struct {
     lock: SpinLock = .{ .rank = .condition },
     value: u64 = 0,
@@ -66,16 +67,20 @@ fn freeEventFd(s: *readiness.Source) void {
 /// The most the counter can hold.
 pub const EVENTFD_MAX: u64 = std.math.maxInt(u64) - 1;
 
+/// A new `eventfd` counter starting at `initial`.
 pub fn createEventFd(initial: u32, semaphore: bool) error{OutOfMemory}!*EventFd {
     const e = try heap.allocator.create(EventFd);
     e.* = .{ .value = initial, .semaphore = semaphore };
     return e;
 }
 
+/// Let go of `e`; it is freed once no `poll` or `epoll` waits on it.
 pub fn destroyEventFd(e: *EventFd) void {
     e.source.retire(freeEventFd);
 }
 
+/// What a read of an `eventfd` gives: a value, nothing yet (`EAGAIN`),
+/// or the thread was killed.
 pub const Result = union(enum) { value: u64, again, killed };
 
 /// Take what a read of the counter gets: all of it, or 1 in semaphore
@@ -175,6 +180,7 @@ pub const Watch = struct {
     on_ready: bool = false,
 };
 
+/// An `epoll` instance: what it watches, and which of those are ready.
 pub const Epoll = struct {
     /// The watches and what they ask for. Their links also change only
     /// with `registry` held, so with it the lists can be walked without
@@ -209,6 +215,7 @@ var registry: SpinLock = .{ .rank = .epoll_registry };
 /// Counts the loop checks, to know what one has looked at (`registry`).
 var check_gen: u64 = 0;
 
+/// A new `epoll` instance, watching nothing.
 pub fn createEpoll() error{OutOfMemory}!*Epoll {
     const ep = try heap.allocator.create(Epoll);
     ep.* = .{};
@@ -236,6 +243,7 @@ pub fn destroyEpoll(ep: *Epoll) void {
 
 pub const CtlError = error{ Exists, NotFound, OutOfMemory, TooMany, Invalid, Loop };
 
+/// `epoll_ctl`'s operations.
 pub const Op = enum { add, del, mod };
 
 /// Most descriptors one instance watches.
@@ -575,6 +583,7 @@ pub fn anyReady(ep: *Epoll, look: *const fn (*Watch) Look) bool {
 /// What a watch asks for, read under the instance's lock.
 pub const Asked = struct { events: u32, data: u64, seen: u64, disabled: bool };
 
+/// What `w` asks for now.
 pub fn asked(w: *Watch) Asked {
     const held = w.ep.lock.acquire();
     defer w.ep.lock.release(held);

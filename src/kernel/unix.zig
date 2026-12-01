@@ -65,6 +65,7 @@ const BACKLOG = 16;
 /// `sizeof(sun_path)`.
 pub const NAME_MAX = 108;
 
+/// A stream socket (a connection) or a datagram one.
 pub const Kind = enum { stream, dgram };
 
 /// A socket's address as `sun_path` has it: a path, or an abstract name
@@ -73,16 +74,19 @@ pub const Name = struct {
     len: u8 = 0,
     bytes: [NAME_MAX]u8 = undefined,
 
+    /// The name `text` (cut to `NAME_MAX`).
     pub fn of(text: []const u8) Name {
         var n: Name = .{ .len = @intCast(@min(text.len, NAME_MAX)) };
         @memcpy(n.bytes[0..n.len], text[0..n.len]);
         return n;
     }
 
+    /// The name's bytes.
     pub fn slice(n: *const Name) []const u8 {
         return n.bytes[0..n.len];
     }
 
+    /// Whether it is an abstract name (its first byte 0).
     pub fn abstract(n: *const Name) bool {
         return n.len != 0 and n.bytes[0] == 0;
     }
@@ -115,6 +119,7 @@ pub const Parcel = struct {
     next: ?*Parcel = null,
 };
 
+/// A parcel holding `items`, the files of one message.
 pub fn newParcel(items: []const Passed) error{OutOfMemory}!*Parcel {
     const p = try heap.allocator.create(Parcel);
     p.* = .{ .count = items.len };
@@ -139,6 +144,8 @@ fn dropParcels(first: ?*Parcel) void {
     }
 }
 
+/// A Unix-domain socket: its name, its peer or what it listens for, its
+/// buffer, and the files passed with what is in it.
 pub const Unix = struct {
     kind: Kind,
     /// Under the lock: its descriptor's, and its peer's while connected.
@@ -268,6 +275,7 @@ const Gone = struct {
     }
 };
 
+/// A new socket of `kind`, owned by `cred` (what `SO_PEERCRED` tells).
 pub fn create(kind: Kind, cred: Cred) error{OutOfMemory}!*Unix {
     const u = try heap.allocator.create(Unix);
     u.* = .{ .kind = kind, .cred = cred };
@@ -401,6 +409,7 @@ pub fn bind(u: *Unix, name: Name, fs_id: u64, view: ?*kview.View) BindError!void
     bound_list = u;
 }
 
+/// Whether `u` has a name.
 pub fn isBound(u: *Unix) bool {
     const held = lock.acquire();
     defer lock.release(held);
@@ -884,6 +893,7 @@ pub fn peerCred(u: *Unix) ?Cred {
     return u.peer_cred;
 }
 
+/// Whether `u` listens for connections.
 pub fn isListening(u: *Unix) bool {
     const held = lock.acquire();
     defer lock.release(held);

@@ -12,6 +12,7 @@ pub fn ok(rc: usize) ?usize {
     return if (@as(isize, @bitCast(rc)) < 0 and @as(isize, @bitCast(rc)) > -4096) null else rc;
 }
 
+/// The image file, read and written in whole blocks at an offset.
 pub const File = struct {
     fd: i32,
     block_size: u32,
@@ -101,12 +102,14 @@ pub fn copyFile(path: []const u8, dst: i32) error{Io}!void {
     }
 }
 
+/// `<tool>: <message>` on standard error.
 pub fn say(comptime tool: []const u8, comptime fmt: []const u8, args: anytype) void {
     var buf: [1024]u8 = undefined;
     const line = std.fmt.bufPrint(&buf, tool ++ ": " ++ fmt ++ "\n", args) catch return;
     _ = linux.write(2, line.ptr, line.len);
 }
 
+/// A message on standard output.
 pub fn out(comptime fmt: []const u8, args: anytype) void {
     var buf: [1024]u8 = undefined;
     const line = std.fmt.bufPrint(&buf, fmt ++ "\n", args) catch return;

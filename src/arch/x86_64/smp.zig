@@ -18,9 +18,9 @@
 //! exactly the protections that are checked once at boot, so the kernel
 //! refuses to go on.
 //!
-//! Once it is up, a CPU takes threads from the ready queue like the boot
-//! CPU (`thread.zig`); the context it started in retires and is where it
-//! idles first.
+//! Once it is up, a CPU takes threads from its own ready queue, and from
+//! another CPU's when its own is empty, like the boot CPU (`thread.zig`); the context it started in
+//! retires and is where it idles first.
 //!
 //! Time is kept by the boot CPU alone: its timer interrupt advances the
 //! tick count and runs the timers. The other CPUs' timer interrupts only

@@ -64,10 +64,12 @@ const Thread = thread.Thread;
 /// Signals that cannot be blocked, caught or ignored.
 pub const UNBLOCKABLE: u64 = bit(abi.SIGKILL) | bit(abi.SIGSTOP);
 
+/// The bit of signal `sig` in a signal set.
 pub fn bit(sig: u32) u64 {
     return @as(u64, 1) << @intCast(sig - 1);
 }
 
+/// Signal numbers.
 pub const SIG = struct {
     pub const HUP = 1;
     pub const INT = 2;

@@ -51,6 +51,8 @@ const Datagram = struct {
     bytes: []u8,
 };
 
+/// A route netlink socket: its port and groups, and the answers and
+/// notices waiting for it.
 pub const Netlink = struct {
     /// What `poll` and `epoll` wait on, and its edges (an answer came;
     /// writing is always possible).
@@ -95,6 +97,8 @@ var bound_list: ?*Netlink = null;
 /// -4096 as Linux's `netlink_autobind` does.
 var rover: u32 = 0xFFFF_F000;
 
+/// A new route netlink socket; `admin` if its process's effective user
+/// was 0 (what may change the network, with the grant: `docs/decisions.md`).
 pub fn create(admin: bool) error{OutOfMemory}!*Netlink {
     const nl = try heap.allocator.create(Netlink);
     nl.* = .{ .admin = admin };
@@ -272,8 +276,10 @@ pub fn connect(nl: *Netlink, port: u32, groups: u32, pid: u32) void {
     autobindLocked(nl, pid);
 }
 
+/// A socket's port and groups, and those of the peer it is connected to.
 pub const Names = struct { port: u32, groups: u32, peer_port: u32, peer_groups: u32 };
 
+/// `nl`'s names (`getsockname`, `getpeername`).
 pub fn names(nl: *Netlink) Names {
     const held = lock.acquire();
     defer lock.release(held);
@@ -515,6 +521,7 @@ fn queue(nl: *Netlink, first: ?*Datagram) void {
     freeList(lost);
 }
 
+/// What a receive got.
 pub const Received = struct {
     /// Bytes stored into the buffer.
     n: usize,
@@ -560,6 +567,7 @@ pub fn pending(nl: *Netlink) usize {
     return if (nl.head) |d| d.bytes.len else 0;
 }
 
+/// Whether an answer is waiting, and whether an error is to be told.
 pub const Ready = struct { in: bool, err: bool };
 
 /// Readable with an answer waiting or an overrun to tell (`POLLERR`, as

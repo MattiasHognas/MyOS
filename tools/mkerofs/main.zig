@@ -1,8 +1,8 @@
 //! Make an uncompressed EROFS image, or one in a partition of a disk
 //! image, of a directory tree of the host's: what `zig build` makes the
 //! EROFS partition of the QEMU tests' NVMe disk with
-//! (`zig-out/disk/nvme-test.img`, its third partition), and what the
-//! system image will be made with. `image.zig` says what is written; this
+//! (`zig-out/disk/nvme-test.img`, its third partition), and the system
+//! image of the bootable disk (`scripts/build.sh`). `image.zig` says what is written; this
 //! is the host's side: the command line, the directory read, the image
 //! file.
 //!

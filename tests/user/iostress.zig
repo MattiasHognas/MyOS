@@ -1,5 +1,5 @@
-//! `/test/iostress <directory> [tcp]`: file I/O from every CPU at once
-//! (`docs/todo.md`, 11.1), on the filesystem `<directory>` is on: `/tmp`
+//! `/test/iostress <directory> [tcp]`: file I/O from every CPU at once,
+//! on the filesystem `<directory>` is on: `/tmp`
 //! in memory, or a volume on the disk.
 //!
 //! Eight processes at once, each in a directory of its own and all of

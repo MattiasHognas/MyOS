@@ -36,6 +36,7 @@ pub const IP_BROADCAST: Ip = 0xFFFF_FFFF;
 /// its bytes: 10.0.2.15 is 0x0A00020F).
 pub const Ip = u32;
 
+/// The address `a.b.c.d`, in host order.
 pub fn ip(a: u8, b: u8, c: u8, d: u8) Ip {
     return @as(u32, a) << 24 | @as(u32, b) << 16 | @as(u32, c) << 8 | d;
 }
@@ -87,6 +88,7 @@ pub fn pseudoSum(src: Ip, dst: Ip, proto: u8, len: u16) u32 {
 // ---------------------------------------------------------------------------
 // Ethernet
 
+/// An Ethernet frame's header, and its payload (within the frame).
 pub const Ethernet = struct {
     dst: Mac,
     src: Mac,
@@ -94,6 +96,7 @@ pub const Ethernet = struct {
     payload: []const u8,
 };
 
+/// Read an Ethernet frame; null if it is too short for a header.
 pub fn parseEthernet(frame: []const u8) ?Ethernet {
     if (frame.len < ETH_HEADER) return null;
     return .{
@@ -119,6 +122,7 @@ pub const ARP_LEN = 28;
 pub const ARP_REQUEST: u16 = 1;
 pub const ARP_REPLY: u16 = 2;
 
+/// An ARP packet for IPv4 over Ethernet.
 pub const Arp = struct {
     op: u16,
     sender_mac: Mac,
@@ -127,6 +131,7 @@ pub const Arp = struct {
     target_ip: Ip,
 };
 
+/// Read an ARP packet; null if it is not IPv4 over Ethernet or too short.
 pub fn parseArp(p: []const u8) ?Arp {
     if (p.len < ARP_LEN) return null;
     if (get16(p, 0) != 1 or get16(p, 2) != ETHERTYPE_IPV4 or p[4] != 6 or p[5] != 4) return null;
@@ -163,6 +168,7 @@ pub const ArpCache = struct {
     pub const SIZE = 32;
     const Entry = struct { ip: Ip = 0, mac: Mac = @splat(0), used: u64 = 0 };
 
+    /// The hardware address of `addr`, if known (and marked recently used).
     pub fn lookup(self: *ArpCache, addr: Ip) ?Mac {
         for (&self.entries) |*e| {
             if (e.used != 0 and e.ip == addr) {
@@ -174,6 +180,8 @@ pub const ArpCache = struct {
         return null;
     }
 
+    /// Learn or refresh `addr`'s hardware address, putting out the least
+    /// recently used entry when the table is full.
     pub fn insert(self: *ArpCache, addr: Ip, mac: Mac) void {
         self.clock += 1;
         var oldest: *Entry = &self.entries[0];
@@ -198,6 +206,7 @@ pub const ArpCache = struct {
 /// Fragments put back together, a table of them with its limits.
 pub const reassembly = @import("reassembly.zig");
 
+/// An IPv4 header as it was read, and its payload (within the packet).
 pub const Ipv4 = struct {
     src: Ip,
     dst: Ip,
@@ -218,6 +227,8 @@ pub const Ipv4 = struct {
     }
 };
 
+/// Read an IPv4 packet; null if it is not version 4, too short, or its
+/// header checksum is wrong.
 pub fn parseIpv4(p: []const u8) ?Ipv4 {
     if (p.len < IP_HEADER) return null;
     if (p[0] >> 4 != 4) return null;
@@ -273,8 +284,11 @@ pub const Fragments = struct {
     room: usize = FRAGMENT_ROOM,
     at: usize = 0,
 
+    /// One piece: where it begins in the payload, its length, and whether
+    /// more follow.
     pub const Piece = struct { offset: usize, len: usize, more: bool };
 
+    /// The next piece, or null when the payload is all sent.
     pub fn next(self: *Fragments) ?Piece {
         if (self.at >= self.len) return null;
         const n = @min(self.room, self.len - self.at);
@@ -327,6 +341,8 @@ pub fn writeIpv4(buf: []u8, src: Ip, dst: Ip, proto: u8, id: u16, payload_len: u
 pub const ICMP_ECHO_REPLY: u8 = 0;
 pub const ICMP_ECHO_REQUEST: u8 = 8;
 
+/// An ICMP message: its type and code, the echo's identifier and
+/// sequence number, and what follows the header.
 pub const Icmp = struct {
     type: u8,
     code: u8,
@@ -335,6 +351,7 @@ pub const Icmp = struct {
     data: []const u8,
 };
 
+/// Read an ICMP message; null if it is too short or its checksum is wrong.
 pub fn parseIcmp(p: []const u8) ?Icmp {
     if (p.len < ICMP_HEADER) return null;
     if (checksum(p, 0) != 0) return null;
@@ -357,6 +374,7 @@ pub fn writeIcmpEcho(buf: []u8, kind: u8, id: u16, seq: u16, data: []const u8) u
 // ---------------------------------------------------------------------------
 // UDP (RFC 768)
 
+/// A UDP datagram's ports and data (within the packet).
 pub const Udp = struct {
     src_port: u16,
     dst_port: u16,

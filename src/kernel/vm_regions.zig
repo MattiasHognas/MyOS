@@ -12,9 +12,10 @@
 //! (`docs/research.md`): the regions say what a fault at an address means
 //! without looking at page tables, and reserving a gigabyte costs one
 //! entry here and no page table at all. The cost is one lock per address
-//! space around both, which is fine while a process has one thread and is
-//! the first thing to look at when many threads of one process fault at
-//! once (milestone 7).
+//! space around both, held only for a lookup and a page-table change (not
+//! across the disk, a TLB flush or freeing); a finer lock is the first
+//! thing to look at when a benchmark shows many threads of one process
+//! waiting for it (a task in `docs/todo.md`).
 //!
 //! The regions are kept sorted by address in one array, never overlapping.
 //! Neighbours that are alike are merged, so that a program that maps
@@ -38,6 +39,7 @@ pub const Prot = packed struct(u8) {
     pub const none: Prot = .{};
     pub const rw: Prot = .{ .read = true, .write = true };
 
+    /// Whether two protections are the same.
     pub fn eql(a: Prot, b: Prot) bool {
         return @as(u8, @bitCast(a)) == @as(u8, @bitCast(b));
     }
@@ -96,6 +98,8 @@ fn holdOf(r: Region, take: bool) void {
     if (hold) |f| f(r.backing, take);
 }
 
+/// A range of a process's addresses: its permissions and what its pages
+/// are (anonymous, a file, the stack), whether given yet or not.
 pub const Region = struct {
     /// First address, page aligned.
     start: u64,
@@ -115,10 +119,12 @@ pub const Region = struct {
         return r.kind == .file or r.kind == .shared;
     }
 
+    /// Where in the file the page at `addr` of a file's region is.
     pub fn fileOffset(r: *const Region, addr: u64) u64 {
         return r.backing.offset + (addr - r.start);
     }
 
+    /// How many pages the region spans.
     pub fn pages(r: *const Region) u64 {
         return (r.end - r.start) / PAGE_SIZE;
     }
@@ -158,9 +164,11 @@ pub fn overlapping(spans: []const Span, start: u64, end: u64) ?Span {
 /// Most regions one address space may have (Linux's default is 65530).
 pub const MAX_REGIONS = 65530;
 
+/// A process's regions, sorted by address, never overlapping.
 pub const Regions = struct {
     list: std.ArrayListUnmanaged(Region) = .empty,
 
+    /// Let go of every region (and what each holds) and of the list.
     pub fn deinit(self: *Regions, gpa: std.mem.Allocator) void {
         for (self.list.items) |r| holdOf(r, false);
         self.list.deinit(gpa);
@@ -277,6 +285,7 @@ pub const Regions = struct {
         self.list.ensureUnusedCapacity(gpa, n) catch return error.OutOfMemory;
     }
 
+    /// Add a region of `len` bytes at `start` that is not a file's.
     pub fn add(self: *Regions, gpa: std.mem.Allocator, start: u64, len: u64, prot: Prot, kind: Kind) Error!void {
         return self.addBacked(gpa, start, len, prot, kind, .{});
     }
@@ -370,6 +379,8 @@ pub const Regions = struct {
     /// How much of `[start, end)` is in regions left out of `fork`.
     pub const Share = enum { none, all, part };
 
+    /// How much of `[start, end)` is in regions left out of `fork`
+    /// (`MADV_DONTFORK`).
     pub fn dontForkIn(self: *const Regions, start: u64, end: u64) Share {
         var covered: u64 = 0;
         var i = self.lowerBound(start);

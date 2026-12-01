@@ -106,8 +106,8 @@ pub const Kind = enum {
     /// A file of the filesystem: read with an offset.
     file,
     /// The console: what a process starts with as descriptors 0, 1 and 2.
-    /// Writing prints; there is nothing to read from it yet (the keyboard
-    /// becomes its input with the terminal, milestone 6).
+    /// Writing prints; reading takes the lines the terminal has edited
+    /// from the keyboard and the serial line (`tty.zig`).
     console,
     /// The reading and the writing end of a pipe (`pipe.zig`).
     pipe_read,
@@ -197,18 +197,22 @@ pub fn unref(of: *OpenFile) void {
     if (@atomicRmw(u32, &of.refs, .Sub, 1, .acq_rel) == 1) destroy(of);
 }
 
+/// Whether `O_NONBLOCK` is set.
 pub fn isNonblocking(of: *const OpenFile) bool {
     return @atomicLoad(bool, &of.nonblock, .monotonic);
 }
 
+/// Set or clear `O_NONBLOCK`.
 pub fn setNonblocking(of: *OpenFile, on: bool) void {
     @atomicStore(bool, &of.nonblock, on, .monotonic);
 }
 
+/// The file offset.
 pub fn getOffset(of: *const OpenFile) u64 {
     return @atomicLoad(u64, &of.offset, .monotonic);
 }
 
+/// Move the file offset to `to`.
 pub fn setOffset(of: *OpenFile, to: u64) void {
     @atomicStore(u64, &of.offset, to, .monotonic);
 }

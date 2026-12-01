@@ -16,11 +16,13 @@ const ChaCha = std.Random.ChaCha;
 
 pub const SEED_LENGTH = ChaCha.secret_seed_length;
 
+/// A ChaCha generator: what the kernel's random numbers come from.
 pub const Generator = struct {
     chacha: ChaCha,
     /// Bytes produced since the last `mix`.
     produced: u64 = 0,
 
+    /// A generator seeded with `seed`.
     pub fn init(seed: [SEED_LENGTH]u8) Generator {
         return .{ .chacha = ChaCha.init(seed) };
     }

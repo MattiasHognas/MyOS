@@ -41,6 +41,8 @@ const packet = @import("net/packet.zig");
 const E = abi.E;
 const Ip = packet.Ip;
 
+/// Where a TCP socket is between being made and being connected or
+/// listening.
 pub const State = enum(u8) {
     /// Made, perhaps bound; neither listening nor connected.
     fresh,
@@ -55,6 +57,8 @@ pub const State = enum(u8) {
     connected,
 };
 
+/// A socket behind a descriptor: of the stack (UDP, TCP, ICMP), or a
+/// Unix-domain or netlink one (`unix`, `netlink`).
 pub const Socket = struct {
     /// What `poll` and `epoll` wait on; it outlives the socket while
     /// someone still waits (`readiness.Source.retire`).
@@ -98,7 +102,7 @@ pub const Socket = struct {
     /// `connect` that is refused may be over before it returns (a reset
     /// from the next machine comes back in no time), and a program that
     /// asks for its own address right after was told 0.0.0.0, now and
-    /// then (`docs/todo.md`, 12.2: `/test/netlink`).
+    /// then (`/test/netlink` saw it).
     failed_addr: Ip = 0,
     failed_port: u16 = 0,
     /// The connection ended by a reset or a timeout, and a call has said
@@ -175,6 +179,7 @@ pub fn createEcho() error{ OutOfMemory, TooMany }!*Socket {
     return s;
 }
 
+/// Whether `s` is a UDP socket.
 pub fn isDatagram(s: *const Socket) bool {
     return s.udp != null;
 }
@@ -205,6 +210,7 @@ pub fn sourceOf(s: *Socket) *readiness.Source {
     return if (s.unix) |u| &u.source else &s.source;
 }
 
+/// Its edges so far, for reading and for writing (edge-triggered `epoll`).
 pub fn versionOf(s: *Socket) struct { in: u64, out: u64 } {
     if (s.unix) |u| return .{ .in = u.in_version.load(.monotonic), .out = u.out_version.load(.monotonic) };
     if (s.netlink) |n| return .{ .in = n.in_version.load(.monotonic), .out = n.out_version.load(.monotonic) };
@@ -226,6 +232,7 @@ fn unixErrno(e: kunix.Error) E {
     };
 }
 
+/// The error number a Unix-domain socket's error is told as.
 pub fn unixError(e: kunix.Error) E {
     return unixErrno(e);
 }
@@ -449,6 +456,7 @@ pub fn listen(s: *Socket, backlog: u64) ?E {
     return null;
 }
 
+/// What `accept` gives: a socket, or an error number.
 pub const Accepted = union(enum) { socket: *Socket, err: E };
 
 /// `accept`: the next connection that came, as a socket of its own.
@@ -567,6 +575,7 @@ pub fn connect(s: *Socket, addr: Ip, port: u16, nonblock: bool, timeout_ms: u32)
     return null;
 }
 
+/// What a send or receive gives: bytes, or an error number.
 pub const Bytes = union(enum) { n: usize, err: E };
 
 /// `send`: queue `data`. All of it, waiting for room, or with `nonblock`
@@ -714,6 +723,7 @@ pub fn shutdown(s: *Socket, how: u64) ?E {
     return null;
 }
 
+/// An IPv4 address and port.
 pub const Name = struct { addr: Ip, port: u16 };
 
 /// The socket's own address (`getsockname`).
@@ -764,6 +774,8 @@ pub fn takeError(s: *Socket) u16 {
     return s.pending_error.swap(0, .acq_rel);
 }
 
+/// `SO_KEEPALIVE`: kept for a socket not yet connected, applied to its
+/// connection when it has one.
 pub fn setKeepalive(s: *Socket, on: bool) void {
     s.keepalive = on;
     if (s.conn) |cn| stack.tcpKeepalive(cn, on);
@@ -776,6 +788,7 @@ fn giveKeepalive(s: *const Socket, cn: *stack.Conn) void {
     if (s.keepalive) stack.tcpKeepalive(cn, true);
 }
 
+/// Which of the keep-alive times.
 pub const KeepTime = enum { idle, interval, count };
 
 /// `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`: false for a value
@@ -795,6 +808,7 @@ pub fn setKeepTime(s: *Socket, which: KeepTime, value: u32) bool {
     return true;
 }
 
+/// The keep-alive time `which` (`TCP_KEEPIDLE` and the others).
 pub fn keepTime(s: *const Socket, which: KeepTime) u32 {
     return switch (which) {
         .idle => s.keep_idle_s,

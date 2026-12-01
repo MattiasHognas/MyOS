@@ -26,6 +26,7 @@ const panicFmt = @import("../debug/panic.zig").panicFmt;
 
 const Thread = thread.Thread;
 
+/// A sleeping lock (the file's top comment says how).
 pub const Mutex = struct {
     /// Protects `owner` and `waiters`.
     guard: SpinLock = .{ .rank = .condition },

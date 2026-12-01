@@ -59,7 +59,7 @@
 //!
 //! ## Locking
 //!
-//! One spinlock, the scheduler lock, protects the ready queue, the zombie
+//! One spinlock, the scheduler lock, protects every CPU's ready queue, the zombie
 //! list and every thread's `state`, `link`, `on_cpu` and wake-up permit
 //! (`docs/locking.md`). It is nearly innermost: nothing is allocated, freed
 //! or printed while it is held, so threads are created before it is taken
@@ -85,9 +85,9 @@
 //! queue first and, when that is empty, from the longest queue of another
 //! (`dequeue`), so no CPU sits idle while threads wait elsewhere. A thread
 //! kept to some CPUs (`sched_setaffinity`, `Thread.affinity`) waits only on
-//! those and is taken over only by them. Splitting the lock per CPU is a
-//! later step (`docs/todo.md`): with a few CPUs one lock does not show in
-//! the benchmarks. Each CPU starts in a context of its own, which `adoptCpu`
+//! those and is taken over only by them. Splitting the lock per CPU was
+//! measured and not done (`docs/decisions.md`): with a few CPUs one lock
+//! does not show in the benchmarks. Each CPU starts in a context of its own, which `adoptCpu`
 //! makes a thread; once the CPU is up that thread retires, like the boot
 //! thread.
 //!
@@ -1049,7 +1049,7 @@ pub fn adoptCpu(c: *percpu.PerCpu, stack: []u8) !*Thread {
 
 /// Switch to the next ready thread, if there is one.
 ///
-/// A running thread goes back to the tail of the ready queue; a blocked or
+/// A running thread goes back to the tail of its CPU's ready queue; a blocked or
 /// dead one does not. Loads the next thread's address space (if it belongs
 /// to a process; a kernel thread keeps the one that is loaded), kernel stack
 /// and extended CPU state (saving the previous thread's), resets the time

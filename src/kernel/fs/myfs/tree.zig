@@ -48,11 +48,14 @@ pub const Store = struct {
     end: u64,
 };
 
+/// An item of a leaf: its key and its value.
 pub const Item = struct {
     key: Key,
     value: []u8,
 };
 
+/// A child of an inner node: its first key, where it is on the device,
+/// and the node itself once it is read.
 pub const Child = struct {
     key: Key,
     /// Where the child is on the device; meaningless while `node` is dirty.
@@ -60,6 +63,7 @@ pub const Child = struct {
     node: ?*Node = null,
 };
 
+/// A tree node in memory: a leaf's items or an inner node's children.
 pub const Node = struct {
     level: u8,
     /// Changed since it was read: its old block is freed, and it gets a
@@ -97,6 +101,8 @@ pub const Found = struct {
 /// Nodes kept in memory before `trim` lets go of the clean ones.
 pub const KEEP_NODES = 256;
 
+/// The volume's B+tree, copied on write: nodes read as they are needed,
+/// changed in memory, and written to new blocks at the commit.
 pub const Tree = struct {
     gpa: std.mem.Allocator,
     store: Store,
@@ -123,6 +129,8 @@ pub const Tree = struct {
     trim_age: u32 = 64,
     scratch: *[BLOCK]u8,
 
+    /// The tree whose root is at `root`, at `level` (0: a leaf), as the commit
+    /// of `generation` wrote it.
     pub fn init(gpa: std.mem.Allocator, store: Store, root: Ptr, level: u8, generation: u64) Error!Tree {
         const scratch = try gpa.create([BLOCK]u8);
         return .{
@@ -144,6 +152,7 @@ pub const Tree = struct {
         return t;
     }
 
+    /// Free the nodes held in memory.
     pub fn deinit(t: *Tree) void {
         if (t.root.node) |n| t.freeSubtree(n);
         t.root.node = null;

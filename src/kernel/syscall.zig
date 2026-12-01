@@ -728,7 +728,8 @@ fn sysFsync(fd: u64, data_only: bool) u64 {
 /// `sync` and `syncfs`: every filesystem on a disk committed (myfs), and
 /// every cached object written back and flushed. Errors are not told
 /// (Linux's `sync` returns nothing; `syncfs` should tell its own
-/// filesystem's, `docs/todo.md`): they stay, for the next `fsync` of each.
+/// filesystem's, a task in `docs/todo.md`): they stay, for the next
+/// `fsync` of each.
 fn sysSync() u64 {
     _ = vfs.syncAll(); // the filesystems on disks: a commit each
     _ = pagecache.syncAll();
@@ -848,11 +849,10 @@ fn sysRename(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: 
     return 0;
 }
 
-/// `fchmod`: there are no permissions; a file that can be written
-/// accepts any, the rest is `EROFS`.
 /// `fchmod`: a file's or directory's permission bits, where they are kept
-/// (`/tmp`); `EROFS` elsewhere. Kept and reported by `stat`; not enforced:
-/// there are no users to keep out.
+/// (`/tmp`, myfs, and FAT32's read-only bit); `EROFS` elsewhere. Kept and
+/// reported by `stat`; not enforced between processes: what keeps them
+/// apart is views and rights (`docs/decisions.md`, "User identities").
 fn sysFchmod(fd: u64, mode: u64) u64 {
     if (lacks(fd, "attrs")) return err(.PERM);
     const of = getFile(fd) orelse return err(.BADF);
@@ -1114,10 +1114,12 @@ fn readIoVec(iov: u64, index: usize) ?abi.IoVec {
     return v;
 }
 
-/// `ioctl`: no descriptor has device requests yet. The standard streams
-/// and open files answer `ENOTTY` ("not a terminal", which is how a C
-/// library asks whether to buffer its output by line); anything else is
-/// `EBADF`.
+/// `ioctl`: the terminal's requests on the console (attributes, window
+/// size, the foreground group, what is typed), `FIONREAD` on a socket,
+/// the interface requests of `netlink.zig` on any socket, and a block
+/// device's size. Anything else on an open descriptor is `ENOTTY` ("not a
+/// terminal", which is how a C library asks whether to buffer its output
+/// by line); a descriptor that is not open is `EBADF`.
 fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
     if (lacks(fd, "ioctl")) return err(.NOTTY); // as for what is no terminal: programs go on without
     const of = getFile(fd) orelse return err(.BADF);
@@ -1290,8 +1292,8 @@ fn sysArchPrctl(code: u64, addr: u64) u64 {
 }
 
 /// `set_tid_address`: remember where the thread's exit is to be announced
-/// and return its ID. Nothing waits for a thread yet (milestone 7), so the
-/// address is only kept.
+/// and return its ID. When the thread ends, the kernel writes 0 there and
+/// wakes a futex waiter on it (`process.zig`), as `pthread_join` expects.
 fn sysSetTidAddress(ptr: u64) u64 {
     const me = thread.current();
     me.clear_child_tid = ptr;
@@ -1635,7 +1637,7 @@ fn readAt(of: *OpenFile, offset: u64, ptr: u64, len: u64) u64 {
 /// buffer at `ptr`, advancing the file offset by what was read. Returns the
 /// number of bytes read (0 at end of file), which is short if a later part
 /// of the buffer cannot be written; `EBADF` if `fd` is not an open file
-/// (descriptor 0 has no input yet: milestone 6); `EFAULT` if nothing could
+/// or not open for reading; `EFAULT` if nothing could
 /// be stored. On `EFAULT` the offset is unchanged.
 fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
     if (lacks(fd, "read")) return err(.BADF);
@@ -2383,7 +2385,8 @@ fn sysMknod(dirfd: u64, path_ptr: u64, mode: u64) u64 {
 /// `access`, `faccessat` and `faccessat2`: files can be read; written
 /// where their filesystem can be (`EROFS` elsewhere); run if their mode
 /// has an execute bit (`EACCES` otherwise, as on Linux even for root).
-/// There are no users, so only that bit is looked at. `ENOENT`, `EINVAL`
+/// Permissions are not enforced between users (`sysFchmod`), so only that
+/// bit is looked at. `ENOENT`, `EINVAL`
 /// for an unknown mode.
 fn sysAccess(dirfd: u64, path_ptr: u64, mode: u64) u64 {
     if (mode & ~@as(u64, abi.ACCESS.R_OK | abi.ACCESS.W_OK | abi.ACCESS.X_OK) != 0) return err(.INVAL);
@@ -2878,8 +2881,10 @@ fn sysPreadv(fd: u64, iov: u64, count: u64, offset: u64, write: bool) u64 {
     return done;
 }
 
-/// `fcntl`: the descriptor and status flags can be read; setting them is
-/// accepted and changes nothing (there is nothing they would change yet).
+/// `fcntl`: duplicating (`F_DUPFD`, `F_DUPFD_CLOEXEC`), the descriptor
+/// flag `FD_CLOEXEC`, the status flags (of which only `O_NONBLOCK` can be
+/// changed), record locks (the POSIX and the open-file-description
+/// kinds) and `memfd` seals.
 fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
@@ -3352,7 +3357,7 @@ fn sysSigQueueInfo(tgid: u64, tid: ?u64, sig_arg: u64, info_ptr: u64) u64 {
     if ((info.code >= 0 or info.code == signal.SI.TKILL) and tgid != me.pid) return err(.PERM);
     if (sig != 0) info.signo = @intCast(sig);
     if (tid) |one| {
-        if (tgid != me.pid) return err(.SRCH); // other processes' threads: not reachable yet, as with tgkill
+        if (tgid != me.pid) return err(.SRCH); // other processes' threads: not reached, as with tgkill (a task in docs/todo.md)
         return switch (proc.signalThreadInfo(me, one, sig, info)) {
             .sent => 0,
             .no_such, .zombie => err(.SRCH),
@@ -3727,7 +3732,7 @@ fn unixBind(u: *kunix.Unix, addr: u64, len: u64) u64 {
     if (kunix.isBound(u)) return err(.INVAL);
     switch (unixAddress(addr, len)) {
         .err => |e| return e,
-        .unnamed => return err(.INVAL), // (Linux gives it a name of its own choosing: not yet)
+        .unnamed => return err(.INVAL), // (Linux gives it a name of its own choosing, autobind: a task in docs/todo.md)
         .abstract => |name| {
             kunix.bind(u, name, 0, viewNow()) catch |e| return switch (e) {
                 error.InUse => err(.ADDRINUSE),
@@ -5612,10 +5617,10 @@ fn futexError(e: kfutex.WaitError) u64 {
     };
 }
 
-/// `clone`: a new thread of the calling process. Only that: the flags must
-/// say that it shares the address space and the signal handlers and is
-/// part of the same thread group (`EINVAL` otherwise; there is no `fork`
-/// yet). Returns the new thread's ID in the caller, 0 in the new thread.
+/// `clone`: a new thread of the calling process, or without `CLONE_THREAD`
+/// a new process (`newProcess`). A thread must share the address space
+/// and the signal handlers (`EINVAL` otherwise). Returns the new thread's
+/// or process's ID in the caller, 0 in the new one.
 fn sysClone(f: *const arch.Frame) u64 {
     const flags = f.rdi;
     if (thread.current().process == null) return err(.NOSYS);
@@ -5688,8 +5693,8 @@ fn newProcess(f: *const arch.Frame, args: proc.CloneArgs, exit_signal: u32) u64 
 
 /// `wait4`: collect a child that has ended (`proc.waitChild`), writing its
 /// status at `status_ptr` and nothing (zeroes) at `rusage_ptr`. `WNOHANG`
-/// returns 0 if none has ended yet; `WUNTRACED` and `WCONTINUED` are
-/// accepted and change nothing, as nothing stops yet. `ECHILD` if no child
+/// returns 0 if none has ended yet; `WUNTRACED` and `WCONTINUED` report a
+/// child that stopped or went on as well. `ECHILD` if no child
 /// matches, `EINTR`, `EINVAL`, `EFAULT`.
 fn sysWait4(pid_arg: u64, status_ptr: u64, options: u64, rusage_ptr: u64) u64 {
     if (options & ~@as(u64, abi.WNOHANG | abi.WUNTRACED | abi.WCONTINUED) != 0) return err(.INVAL);
@@ -5729,7 +5734,8 @@ fn rusageOf(cycles: u64, slices: u64, pages: u64) abi.RUsage {
 /// ID and status). `P_ALL`, `P_PID`, `P_PGID` (0: the caller's group);
 /// `WEXITED`, `WSTOPPED`, `WCONTINUED` (at least one), `WNOHANG` (then
 /// `si_pid` 0 if nothing is ready), `WNOWAIT` (the child can be waited
-/// for again). `EINVAL` for other flags or `P_PIDFD` (no pidfds yet).
+/// for again). `EINVAL` for other flags or `P_PIDFD` (MyOS has no pidfds:
+/// a task in `docs/todo.md`).
 fn sysWaitid(idtype: u64, id: u64, info_ptr: u64, options: u64, rusage_ptr: u64) u64 {
     const known = abi.WNOHANG | abi.WSTOPPED | abi.WEXITED | abi.WCONTINUED | abi.WNOWAIT;
     if (options & ~@as(u64, known) != 0) return err(.INVAL);
@@ -5803,8 +5809,8 @@ fn sysSetpriority(which: u64, who: u64, prio: u64) u64 {
 }
 
 /// The thread a scheduling call is about: `tid` 0 is the caller, anything
-/// else must be a thread of the calling process (`ESRCH`; other
-/// processes' threads are nobody's business yet).
+/// else must be a thread of the calling process (`ESRCH`; Linux also
+/// reaches other processes' threads: a task in `docs/todo.md`).
 fn schedTarget(tid: u64) ?u64 {
     const p = thread.current().process orelse return err(.NOSYS);
     if (tid != 0 and !proc.hasThread(p, tid)) return err(.SRCH);
@@ -5937,9 +5943,11 @@ fn sysPrlimit(pid: u64, resource_arg: u64, new: u64, old: u64) u64 {
     return 0;
 }
 
-/// `kill`: send `sig` to the process `pid`, which must be the caller's
-/// own: other processes cannot be reached yet. Signal 0 only checks that
-/// it exists. `EINVAL` for a number above 64, `ESRCH`.
+/// `kill`: send `sig` to the process `pid`; to a process group for 0 (the
+/// caller's) or a negative `pid`; to every process but init for -1, the
+/// caller last. Signal 0 only checks that it exists. `EINVAL` for a
+/// number above 64, `ESRCH`, `EAGAIN` when a real-time signal cannot be
+/// queued.
 fn sysKill(pid_arg: u64, sig: u64) u64 {
     const p = thread.current().process orelse return err(.NOSYS);
     if (sig > abi.NSIG) return err(.INVAL);
@@ -5969,7 +5977,8 @@ fn sendTkillLocked(p: *proc.Process, t: *thread.Thread, sig: u32) void {
 }
 
 /// `tgkill` and `tkill`: send `sig` to the thread `tid` of the process
-/// `tgid` (the caller's own). `ESRCH` for a thread that is not one of it.
+/// `tgid`, which must be the caller's own (Linux reaches any: a task in
+/// `docs/todo.md`). `ESRCH` for a thread that is not one of it.
 fn sysTgkill(tgid: u64, tid: u64, sig: u64) u64 {
     const p = thread.current().process orelse return err(.NOSYS);
     if (sig > abi.NSIG) return err(.INVAL);
@@ -6106,6 +6115,7 @@ fn sysSetid(which: enum { uid, gid }, form: enum { set, re, res }, a: u64, b: u6
         which: @TypeOf(which),
         form: @TypeOf(form),
         args: [3]?u32,
+        /// Apply the change to `cred`, if it is allowed.
         pub fn change(self: @This(), cred: *proc.Cred) error{NotPermitted}!void {
             const privileged = cred.uid[proc.Cred.EFFECTIVE] == 0;
             const ids = if (self.which == .uid) &cred.uid else &cred.gid;
@@ -6167,6 +6177,7 @@ fn sysSetgroups(size: u64, list: u64) u64 {
     const Change = struct {
         groups: [proc.Cred.MAX_GROUPS]u32,
         n: u8,
+        /// Set the groups, if the caller's effective user is 0.
         pub fn change(self: @This(), cred: *proc.Cred) error{NotPermitted}!void {
             if (cred.uid[proc.Cred.EFFECTIVE] != 0) return error.NotPermitted;
             cred.groups = self.groups;
@@ -6183,8 +6194,9 @@ fn sysSetgroups(size: u64, list: u64) u64 {
 /// ("vfat", `fs/fatfs.zig`) one, read-write unless `MS_RDONLY` asks for
 /// read-only (`EROFS` for read-write on a device that cannot be written).
 /// The source is "/dev/" and the name the block layer gave the device
-/// (`/dev/nvme0n1p2`), as `mount(8)` passes it; there are no device files
-/// yet, so the name is not looked up as a path. Another type is `ENODEV`;
+/// (`/dev/nvme0n1p2`), as `mount(8)` passes it; the name is taken as the
+/// device's, not looked up as a path (so a link to the node is not
+/// followed). Another type is `ENODEV`;
 /// `MS_RDONLY` is needed for EROFS (`EROFS` without it: it cannot be
 /// written), and a flag beyond those that ask for no more than that is
 /// `EINVAL` (no remount, bind or move); `data` (the options) is not
@@ -6493,7 +6505,7 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.syncfs => sysSyncfs(f.rdi),
         Sys.msync => sysMsync(f.rdi, f.rsi, f.rdx),
         Sys.ftruncate => sysFtruncate(f.rdi, f.rsi),
-        // No networking yet (12): every address family is unsupported.
+        // Sockets: `socket.zig` (IPv4, UDP, TCP, ICMP), `unix.zig`, `netlink.zig`.
         Sys.socket => sysSocket(f.rdi, f.rsi, f.rdx),
         Sys.bind => sysBind(f.rdi, f.rsi, f.rdx),
         Sys.socketpair => sysSocketPair(f.rdi, f.rsi, f.rdx, f.r10),
@@ -6611,10 +6623,10 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.fstatfs => sysFstatfs(f.rdi, f.rsi),
         Sys.mount => sysMount(f.rdi, f.rsi, f.rdx, f.r10, f.r8),
         Sys.umount2 => sysUmount2(f.rdi, f.rsi),
-        // There are no users (security comes from what a process is
-        // given, not from who it is): every process is user 0 and group
-        // 0, which is also who `stat` says owns every file, with no
-        // supplementary groups.
+        // User identities as a compatibility layer (`proc.Cred`): real,
+        // effective and saved IDs and supplementary groups, changed as
+        // POSIX has it, within what the view allows (`viewids.zig`).
+        // Security comes from what a process is given, not from who it is.
         Sys.getuid => idNow(.uid, proc.Cred.REAL),
         Sys.geteuid => idNow(.uid, proc.Cred.EFFECTIVE),
         Sys.getgid => idNow(.gid, proc.Cred.REAL),

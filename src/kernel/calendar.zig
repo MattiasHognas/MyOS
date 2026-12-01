@@ -2,6 +2,7 @@
 //! year) into seconds since 1970. No kernel dependencies: tested on the
 //! host.
 
+/// What the RTC says, as its registers hold it.
 pub const Fields = struct {
     sec: u8,
     min: u8,

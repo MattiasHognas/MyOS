@@ -41,6 +41,7 @@ pub const Iterator = struct {
     i: usize = 0,
     len: usize,
 
+    /// The next device, or null after the last.
     pub fn next(it: *Iterator) ?*const blk.Device {
         if (it.i >= it.len) return null;
         defer it.i += 1;
@@ -49,6 +50,7 @@ pub const Iterator = struct {
     }
 };
 
+/// The devices registered now.
 pub fn iterator() Iterator {
     const held = lock.acquire();
     defer lock.release(held);

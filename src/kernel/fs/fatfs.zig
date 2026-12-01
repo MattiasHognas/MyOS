@@ -52,7 +52,8 @@
 //! letters. A `rename` is not atomic (`fat32.zig`, rule 5). A private
 //! `mmap` is filled page by page as it is touched (`vfs.Ops.on_disk`,
 //! `user_memory.handleFault`); a shared one that may write is refused
-//! (`EACCES`: not yet through the page cache, as myfs's are).
+//! (`EACCES`: not through the page cache, as myfs's are; a task in
+//! `docs/todo.md`).
 //!
 //! **Locking.** One mutex per volume (`blockfs.Mounted.lock`) around every
 //! call into `fat32.zig`. The committer takes `list_lock`, then each

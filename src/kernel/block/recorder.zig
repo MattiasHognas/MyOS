@@ -18,6 +18,7 @@
 
 const blk = @import("device.zig");
 
+/// One thing the recorder saw.
 pub const Event = union(enum) {
     /// `count` blocks went to block `lba`, as one request.
     write: Write,
@@ -41,6 +42,8 @@ pub const Write = struct {
     }
 };
 
+/// A device that passes requests to another and records each write and
+/// flush (the crash replay's record).
 pub const Recorder = struct {
     /// The device written to. Must outlive the recorder.
     inner: *const blk.Device,

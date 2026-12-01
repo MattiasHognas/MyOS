@@ -9,7 +9,7 @@
 //! page-table isolation), which MyOS does not do: every address space
 //! shares the kernel half.
 //!
-//! The decision (roadmap 2.9): MyOS does not implement page-table
+//! The decision (`docs/decisions.md`, "Kernel"): MyOS does not implement page-table
 //! isolation. It finds out whether the CPU is affected and **refuses to
 //! boot** on one that is, because every secret in the kernel (and with the
 //! direct map, all of physical memory) would be readable by any program.

@@ -104,6 +104,7 @@ pub fn parseTagged(arena: std.mem.Allocator, log: []const u8, tag: []const u8) P
     return events.toOwnedSlice(arena);
 }
 
+/// What a replay found.
 pub const Result = struct {
     /// Crash states checked.
     states: usize = 0,
@@ -136,6 +137,7 @@ pub fn explore(gpa: std.mem.Allocator, base: []u8, events: []const Event, ctx: *
     return exploreMarked(gpa, base, events, ctx, check, null);
 }
 
+/// `explore`, with each mark given to `on_mark`.
 pub fn exploreMarked(gpa: std.mem.Allocator, base: []u8, events: []const Event, ctx: *anyopaque, check: Check, on_mark: ?OnMark) error{ OutOfMemory, OutOfRange }!Result {
     const state = try gpa.dupe(u8, base);
     defer gpa.free(state);

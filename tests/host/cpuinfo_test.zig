@@ -1,3 +1,7 @@
+//! Host tests of `/proc/cpuinfo` and the CPU files of `/sys` built from
+//! `cpuid` (`src/kernel/cpuinfo.zig`): family, model and flags worked out and
+//! named as Linux does, the CPU lists, the caches.
+
 const std = @import("std");
 const cpuinfo = @import("cpuinfo");
 

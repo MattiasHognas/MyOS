@@ -1,5 +1,5 @@
 //! Identities bound to a view: which users and groups a process in the
-//! view may take (`docs/todo.md` 12.0; decision 1 of
+//! view may take (`docs/decisions.md`, and decision 1 of
 //! `docs/design-beyond-linux.md`: security stays with views and rights,
 //! identities are a picture programs expect). A launcher gives a server
 //! its one user; then not even an effective user 0, which may take any
@@ -22,12 +22,14 @@ const std = @import("std");
 /// The most IDs of each kind a view lists.
 pub const MAX = 16;
 
+/// IDs a view allows: some, or any.
 pub const List = struct {
     /// No list: every ID.
     any: bool = true,
     n: u8 = 0,
     ids: [MAX]u32 = @splat(0),
 
+    /// Whether `id` is allowed.
     pub fn has(l: *const List, id: u32) bool {
         if (l.any) return true;
         return std.mem.indexOfScalar(u32, l.ids[0..l.n], id) != null;
@@ -40,6 +42,7 @@ pub const List = struct {
     }
 };
 
+/// The users and groups a view allows.
 pub const Ids = struct {
     users: List = .{},
     groups: List = .{},

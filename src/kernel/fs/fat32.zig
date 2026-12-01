@@ -233,6 +233,7 @@ pub const Error = error{
 /// The largest file FAT can hold.
 pub const MAX_FILE: u64 = 0xFFFF_FFFF;
 
+/// What an entry is.
 pub const Kind = enum { file, directory };
 
 /// A file or a directory, as its directory entry describes it.
@@ -264,6 +265,7 @@ pub const Entry = struct {
     slot: u32 = 0,
     long_slots: u8 = 0,
 
+    /// The entry's short (8.3) name as text.
     pub fn shortName(e: *const Entry) []const u8 {
         return e.short[0..e.short_len];
     }
@@ -718,6 +720,7 @@ pub const Volume = struct {
     /// not walk its chain from the start again.
     pub const Walk = struct { hint: Hint, run_cur: ?usize };
 
+    /// Where the walk is now, for `walkBack` to put it back.
     pub fn walkNow(v: *const Volume) Walk {
         return .{ .hint = v.hint, .run_cur = v.run_cur };
     }
@@ -1956,6 +1959,7 @@ pub const File = struct {
     /// Its entry on the volume says less than this does.
     stale: bool = false,
 
+    /// What `e` says of its file.
     pub fn of(e: *const Entry) File {
         return .{ .first_cluster = e.first_cluster, .size = e.size, .attributes = e.attributes, .mtime = e.mtime, .ctime = e.ctime, .atime = e.atime, .location = e.location };
     }

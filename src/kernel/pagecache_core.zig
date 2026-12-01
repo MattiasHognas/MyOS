@@ -108,10 +108,13 @@ pub const Pending = extern struct { words: [8]u64 = @splat(0) };
 /// What `Backing.Ops.unmap` did.
 pub const Unmapped = enum { gone, referenced };
 
+/// What an object's pages are of: a device or a file, and how they are
+/// read, written and unmapped (`Ops`).
 pub const Backing = struct {
     ctx: *anyopaque,
     ops: *const Ops,
 
+    /// The functions of a backing, called without the cache's lock.
     pub const Ops = struct {
         /// Fill `page` with the object's page `index` (bytes from `index *
         /// PAGE_SIZE`); what is past the object's end reads as zeroes.
@@ -206,6 +209,7 @@ pub const Run = struct {
     /// Between `Backing.Ops.start` and `finish` (`performMany`).
     pending: Pending = .{},
 
+    /// What a request does: read pages, write them, or flush the device.
     pub const Kind = enum(u8) { read, write, flush };
 };
 
@@ -220,6 +224,8 @@ pub const Readahead = struct {
 
     pub const STREAMS = 8;
 
+    /// One sequence a reader is reading in: where it is and what was read
+    /// ahead of it.
     pub const Stream = struct {
         /// The page after the last one read.
         next: u64 = 0,
@@ -246,6 +252,7 @@ pub const Readahead = struct {
         }
     };
 
+    /// Pages `first .. first + n` to read ahead.
     pub const Window = struct { first: u64, n: u64 };
 
     /// A read of pages `first .. first + n` of an object `end` pages long:
@@ -316,6 +323,7 @@ pub const Volume = struct {
     flush_errors: u64 = 0,
 };
 
+/// Where a cached page is in its life (the file's top comment says each).
 pub const State = enum(u8) { filling, clean, dirty, writeback, failed };
 
 /// A doubly linked list's links in an entry.
@@ -424,6 +432,7 @@ pub const Object = struct {
     /// object read in runs only: `Backing.Ops.read_pages`).
     readahead: ?*Readahead = null,
 
+    /// The object's size in bytes, as its backing says.
     pub fn size(o: *const Object) u64 {
         return o.backing.ops.size(o.backing.ctx);
     }
@@ -434,10 +443,12 @@ pub const Object = struct {
         return o.failed != 0 or o.flush_failed;
     }
 
+    /// How many of its pages are in the cache.
     pub fn pages(o: *const Object) usize {
         return o.entries.len;
     }
 
+    /// How many of its pages are dirty.
     pub fn dirtyPages(o: *const Object) usize {
         return o.dirty_list.len;
     }
@@ -558,6 +569,7 @@ pub fn Cache(comptime Env: type) type {
         /// Which pages of a request were read or written: a bit each.
         const Mask = u128;
 
+        /// A cache with no pages, its hash table in `buckets`.
         pub fn init(env: Env, buckets: []?*Entry, limits: Limits) Self {
             @memset(buckets, null);
             return .{ .env = env, .buckets = buckets, .limits = limits };
@@ -737,10 +749,14 @@ pub fn Cache(comptime Env: type) type {
             return c.env.freeMemory() + c.counts.pages;
         }
 
+        /// Dirty pages above which the write-back thread writes back at once
+        /// (Linux's `dirty_background_ratio`).
         pub fn backgroundLimit(c: *Self) usize {
             return c.limits.background_pages orelse c.dirtyable() * c.limits.background_percent / 100;
         }
 
+        /// Dirty pages above which a writer writes back itself before it goes
+        /// on (Linux's `dirty_ratio`).
         pub fn hardLimit(c: *Self) usize {
             return c.limits.hard_pages orelse c.dirtyable() * c.limits.hard_percent / 100;
         }
@@ -1650,6 +1666,7 @@ pub fn Cache(comptime Env: type) type {
 
         /// The most pages one `copyIn` pins.
         pub const MAX_PINNED = 17;
+        /// The pages one `copyIn` pinned, for `unpinAll`.
         pub const Pinned = struct { entries: [MAX_PINNED]*Entry = undefined, n: usize = 0 };
 
         /// Copy `data` into the pages of `o` from `offset` (a page not in
@@ -1959,6 +1976,8 @@ pub fn DeviceBacking(comptime Device: type) type {
             return dev.block_size <= PAGE_SIZE and PAGE_SIZE % dev.block_size == 0 and dev.bytes() != null;
         }
 
+        /// The device's pages as a backing: read-only if the device cannot be
+        /// written.
         pub fn backing(d: *DeviceBackingT) Backing {
             return .{ .ctx = d, .ops = if (d.dev.ops.write != null) &ops else &read_only_ops };
         }

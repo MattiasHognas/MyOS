@@ -24,8 +24,10 @@ const readiness = @import("readiness.zig");
 /// Bytes a pipe holds, and the most a write puts in as one piece.
 pub const SIZE = 4096;
 
+/// Which end of a pipe.
 pub const End = enum { read, write };
 
+/// A pipe: its buffer, its two ends' counts, and who waits on it.
 pub const Pipe = struct {
     lock: SpinLock = .{ .rank = .condition },
     buf: [SIZE]u8 = undefined,
@@ -73,6 +75,7 @@ pub fn versions(p: *Pipe) struct { in: u64, out: u64 } {
     return .{ .in = p.in_version, .out = p.out_version };
 }
 
+/// What a read of a pipe gives.
 pub const ReadResult = union(enum) {
     /// Bytes read; 0 is end of file (no writer left and nothing buffered).
     bytes: usize,
@@ -82,6 +85,7 @@ pub const ReadResult = union(enum) {
     killed,
 };
 
+/// What a write to a pipe gives.
 pub const WriteResult = union(enum) {
     bytes: usize,
     /// Full, and the caller would not wait.
@@ -117,6 +121,7 @@ pub fn sourceOf(p: *Pipe) *readiness.Source {
     return &p.source;
 }
 
+/// Mark `p` as the pipe of the FIFO `id` (`fifo.zig`).
 pub fn setFifo(p: *Pipe, id: u64) void {
     p.fifo_id = id;
 }
@@ -229,6 +234,7 @@ pub fn write(p: *Pipe, src: []const u8, nonblock: bool) WriteResult {
     return .{ .bytes = need };
 }
 
+/// What `state` reports.
 pub const State = struct { readable: bool, writable: bool, hung_up: bool, broken: bool };
 
 /// What `poll` reports: bytes to read, room to write, no writer, no reader.

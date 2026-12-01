@@ -28,6 +28,7 @@ pub const usage =
 /// The largest image `--size` makes: 1 TiB, sparse.
 pub const MAX_SIZE: u64 = 1 << 40;
 
+/// One partition to make: its name and its first and last block.
 pub const Spec = struct {
     name: []const u8,
     first: u64,
@@ -44,6 +45,7 @@ pub const Plan = struct {
     parts: [gpt.MAX_PARTITIONS]Spec = undefined,
     count: usize = 0,
 
+    /// The partitions asked for.
     pub fn specs(p: *const Plan) []const Spec {
         return p.parts[0..p.count];
     }

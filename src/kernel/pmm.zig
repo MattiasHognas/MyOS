@@ -3,8 +3,9 @@
 //! The bookkeeping (two bitmaps with one bit per page, built from the Limine
 //! memory map) is `page_bitmap.zig`; this file gives it memory, turns
 //! addresses into page numbers and makes every operation safe against
-//! preemption, interrupt handlers and (later) other CPUs with a spinlock. The bitmaps are stored in the first
-//! usable region that is large enough. Physical page 0 is never handed out,
+//! preemption, interrupt handlers and the other CPUs with a spinlock (and
+//! the per-CPU caches below). The bitmaps are stored in the first usable
+//! region that is large enough. Physical page 0 is never handed out,
 //! so 0 can mean "none". Physical memory is accessed through the HHDM with
 //! `physToVirt`.
 //!
@@ -149,6 +150,7 @@ pub fn virtToPhys(virt: u64) u64 {
     return virt - hhdm;
 }
 
+/// Where physical address `phys` is in the direct map.
 pub fn physToVirt(phys: u64) [*]u8 {
     return @ptrFromInt(phys + hhdm);
 }

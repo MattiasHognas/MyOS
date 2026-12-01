@@ -27,6 +27,7 @@ const BLOCK = format.BLOCK;
 const Key = format.Key;
 const Kind = format.Kind;
 
+/// A kind of damage `check` finds; `message` says it in words.
 pub const Problem = enum {
     no_superblock,
     superblocks_disagree,
@@ -77,6 +78,7 @@ pub const Problem = enum {
     orphan_missing,
     orphan_feature,
 
+    /// What the damage is, in words.
     pub fn message(p: Problem) []const u8 {
         return switch (p) {
             .no_superblock => "no valid superblock",
@@ -133,6 +135,8 @@ pub const Problem = enum {
 
 const N = @typeInfo(Problem).@"enum".field_names.len;
 
+/// What a check found: how often each kind of damage, the first case of
+/// each in detail, and what the volume holds.
 pub const Report = struct {
     counts: [N]u32 = @splat(0),
     /// The first case of each kind, said in more detail.
@@ -150,15 +154,18 @@ pub const Report = struct {
     /// damage: the next read-write open frees them).
     orphans: u64 = 0,
 
+    /// Whether nothing was found.
     pub fn ok(r: *const Report) bool {
         for (r.counts) |c| if (c != 0) return false;
         return true;
     }
 
+    /// How often damage `p` was found.
     pub fn count(r: *const Report, p: Problem) u32 {
         return r.counts[@backingInt(p)];
     }
 
+    /// The first case of damage `p`, in detail.
     pub fn first(r: *const Report, p: Problem) []const u8 {
         const i = @backingInt(p);
         return r.detail[i][0..r.detail_len[i]];

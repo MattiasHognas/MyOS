@@ -369,7 +369,7 @@ expect_case_output() {
             expect_line '^interface: eth0 2 up\|broadcast\|multicast\|running 10\.0\.2\.15/24$'
             expect_line '^interfaces: all found$'
         fi
-        # An ASP.NET Core API on Kestrel: milestone 12's exit test.
+        # An ASP.NET Core API on Kestrel, answering the host.
         if [[ -e zig-out/test/initrd/fixtures/dotnet-webapi/webapi && -f zig-out/test/initrd/lib64/ld-linux-x86-64.so.2 ]]; then
             grep -q '^http: ok aspnet: {"message":"hello host from ASP.NET Core on MyOS","askedBy":"the host","cpus":[0-9]*}$' "$peer_log" 2>/dev/null ||
                 fail "the host did not get its answer from the ASP.NET Core API ($peer_log: $(grep '^http' "$peer_log" 2>/dev/null | tr '\n' ';'))"

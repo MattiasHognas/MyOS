@@ -1,3 +1,7 @@
+//! Host tests of the RTC's date and time turned into seconds since 1970
+//! (`src/kernel/calendar.zig`): leap years and centuries, BCD and binary,
+//! 12- and 24-hour clocks.
+
 const std = @import("std");
 const cal = @import("calendar");
 

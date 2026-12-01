@@ -33,6 +33,7 @@ const readiness = @import("readiness.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
 const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
 
+/// Event bits and flags, as Linux's `IN_*`.
 pub const IN = struct {
     pub const ACCESS: u32 = 0x1;
     pub const MODIFY: u32 = 0x2;
@@ -81,6 +82,7 @@ const Event = struct {
     next: ?*Event = null,
 };
 
+/// An inotify instance: its watches and the events queued for reading.
 pub const Instance = struct {
     watches: ?*Watch = null,
     next_wd: i32 = 1,
@@ -102,6 +104,7 @@ var instances: ?*Instance = null;
 var active: std.atomic.Value(usize) = .init(0);
 var next_cookie: std.atomic.Value(u32) = .init(1);
 
+/// A new instance, watching nothing.
 pub fn create() error{OutOfMemory}!*Instance {
     const inst = try heap.allocator.create(Instance);
     inst.* = .{};
@@ -354,6 +357,7 @@ fn recordSize(len: usize) usize {
     return 16 + name_len;
 }
 
+/// What a read of an instance gives.
 pub const ReadResult = union(enum) {
     /// Records written into the buffer: their length.
     bytes: usize,

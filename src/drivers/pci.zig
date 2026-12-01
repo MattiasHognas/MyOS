@@ -107,14 +107,18 @@ pub fn findId(vendor: u16, ids: []const u16) ?Device {
     return null;
 }
 
+/// A byte of the device's configuration space.
 pub fn read8(d: Device, off: u8) u8 {
     return @truncate(read32(d, off) >> @intCast((off & 3) * 8));
 }
 
+/// A 16-bit word of the device's configuration space.
 pub fn read16(d: Device, off: u8) u16 {
     return @truncate(read32(d, off) >> @intCast((off & 2) * 8));
 }
 
+/// Write a 16-bit word of the configuration space (the other half of its
+/// 32-bit word kept).
 pub fn write16(d: Device, off: u8, val: u16) void {
     const shift: u5 = @intCast((off & 2) * 8);
     const old = read32(d, off);

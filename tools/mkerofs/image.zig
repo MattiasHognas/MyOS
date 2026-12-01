@@ -31,6 +31,7 @@ const erofs = @import("erofs");
 /// `tools/mkfat`'s).
 pub const DEFAULT_TIME: i64 = 1_767_225_600;
 
+/// What an entry of the tree is.
 pub const Kind = enum { file, directory, symlink, char_device, block_device, fifo, socket, hardlink };
 
 /// An extended attribute: a prefix by index (1: "user.", 4: "trusted.",
@@ -75,6 +76,7 @@ pub const Layout = enum {
     chunk_indexes,
 };
 
+/// How the image is made.
 pub const Options = struct {
     /// 512 to 4096 bytes, a power of two.
     block_size: u32 = 4096,

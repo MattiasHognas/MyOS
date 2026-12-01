@@ -42,6 +42,7 @@ pub fn partitionName(buf: *[MAX_NAME]u8, disk: []const u8, number: usize) ?[]con
     return std.fmt.bufPrint(buf, "{s}{s}{d}", .{ disk, sep, number }) catch null;
 }
 
+/// A table of up to `capacity` devices, by name.
 pub fn Table(comptime capacity: usize) type {
     return struct {
         const Self = @This();

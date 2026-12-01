@@ -1,8 +1,8 @@
 //! A directory of one filesystem shown as a filesystem of its own, and,
 //! if wanted, laid over a directory of another that is only read.
 //!
-//! What the system's writable state is mounted with (`docs/todo.md`,
-//! 11.6): one myfs volume holds `/var`, `/home`, `/root` and `/etc`, and
+//! What the system's writable state is mounted with (`sysdisk.zig`): one
+//! myfs volume holds `/var`, `/home`, `/root` and `/etc`, and
 //! each is put at its place over the read-only image, which the VFS's
 //! mounts (a whole filesystem at a path) could not do alone. `/var`,
 //! `/home` and `/root` are the volume's directories and nothing else.
@@ -37,6 +37,8 @@ const heap = @import("../heap.zig");
 /// below 2^62).
 const LOWER: u64 = 1 << 62;
 
+/// A directory of one filesystem as a filesystem, perhaps over a
+/// directory of another (the file's top comment).
 pub const Subtree = struct {
     /// (Both filesystems are the caller's, and stay where they are.)
     upper: *const vfs.Fs,
@@ -511,6 +513,7 @@ pub fn loosen(fs: vfs.Fs) void {
     of(fs.ctx).fixed = false;
 }
 
+/// Free what `make` made (once it is unmounted).
 pub fn destroy(fs: vfs.Fs) void {
     heap.allocator.destroy(of(fs.ctx));
 }

@@ -96,6 +96,7 @@ pub fn areaSize() usize {
 /// makes `FXRSTOR` and `XRSTOR` fault.
 var mxcsr_mask: u32 = 0xFFBF;
 
+/// The MXCSR bits this CPU has (`FXSAVE`'s mask).
 pub fn mxcsrMask() u32 {
     return mxcsr_mask;
 }
