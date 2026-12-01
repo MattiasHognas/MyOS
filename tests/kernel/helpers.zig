@@ -2632,6 +2632,13 @@ pub fn networkNoAddress() u32 {
     if (!loopbackWorks()) return 11;
     const card = netdev.first() != null;
     if (card and !stack.ping(host, 0x4d59, 21, 2000)) return 12;
+    // A neighbour that does not answer ARP (an address nobody has): the
+    // datagram is lost and reported sent, as on Linux; not "no route".
+    if (card) {
+        const dropped = stack.stats.dropped;
+        stack.udpSendFrom(u, ip(10, 0, 2, 99), 9, "x") catch return 15;
+        if (stack.stats.dropped == dropped) return 16;
+    }
     // No gateway: the subnet only.
     stack.setAddress(ip(10, 0, 2, 15), ip(255, 255, 255, 0), 0);
     if (stack.udpSendFrom(u, ip(192, 0, 2, 1), 9, "x")) |_| return 13 else |e| if (e != error.NoRoute and e != error.NoDevice) return 13;

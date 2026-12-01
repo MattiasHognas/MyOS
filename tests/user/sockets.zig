@@ -59,6 +59,15 @@ fn connect(fd: u64, addr: [4]u8, port: u16) u64 {
 }
 
 /// The port of the address `call` (`getsockname` or `getpeername`) gives.
+/// Whether `getsockname` of `fd` says the loopback address and a port of
+/// the range connections are made from.
+fn nameIsLoopback(fd: u64) bool {
+    var a: abi.SockaddrIn = .{};
+    var len: u32 = @sizeOf(abi.SockaddrIn);
+    if (lib.syscall(Sys.getsockname, fd, @intFromPtr(&a), @intFromPtr(&len)) != 0) return false;
+    return std.mem.eql(u8, &a.addr, &LOOPBACK) and std.mem.readInt(u16, &a.port, .big) >= 49152;
+}
+
 fn portOf(fd: u64, call: u64) ?u16 {
     var a: abi.SockaddrIn = .{};
     var len: u32 = @sizeOf(abi.SockaddrIn);
@@ -333,6 +342,9 @@ pub fn main() noreturn {
     expect(lib.close(listener) == 0, 80);
     const refused = socket(0);
     expect(connect(refused, LOOPBACK, port) == lib.err(.CONNREFUSED), 81);
+    // The end it chose is still its name (as on Linux: a program that
+    // asks right after a refusal is not told 0.0.0.0).
+    expect(nameIsLoopback(refused), 88);
     expect(lib.close(refused) == 0, 82);
     const late = socket(SOCK.NONBLOCK);
     const begun = connect(late, LOOPBACK, port);
@@ -342,6 +354,7 @@ pub fn main() noreturn {
         expect(revents & POLL.ERR != 0, 84);
         expect(option(late, abi.SOL.SOCKET, abi.SO.ERROR) == @intFromEnum(abi.E.CONNREFUSED), 85);
         expect(option(late, abi.SOL.SOCKET, abi.SO.ERROR) == 0, 86); // told once
+        expect(nameIsLoopback(late), 89);
     }
     expect(lib.close(late) == 0, 87);
 

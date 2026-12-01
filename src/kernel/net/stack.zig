@@ -751,7 +751,7 @@ pub fn echoSend(u: *Udp, dst: Ip, seq: u16, data: []const u8) UdpError!void {
     const dev = device orelse return error.NoDevice;
     const next = nextHop(dst) orelse return error.NoRoute;
     if (!carrier.load(.acquire)) return drop(); // (as a datagram: `udpSendFromLocked`)
-    const mac = resolveLocked(dev, next, 1000) orelse return error.NoRoute;
+    const mac = resolveLocked(dev, next, 1000) orelse return drop(); // (the same)
     // (After the wait for ARP: `out` is anybody's while the lock is let go.)
     const len = packet.writeIcmpEcho(out[icmp_at..], packet.ICMP_ECHO_REQUEST, u.port, seq, data);
     return ipSend(mac, address, dst, packet.PROTO_ICMP, len);
@@ -972,7 +972,14 @@ fn udpSendFromLocked(chosen: Ip, dst: Ip, src_port: u16, dst_port: u16, data: []
     // as Linux reports it (its card's queue drops it), without a wait for
     // ARP, which nobody would answer.
     if (!carrier.load(.acquire)) return drop();
-    const mac = if (isBroadcast(dst)) packet.BROADCAST else resolveLocked(dev, next, 1000) orelse return error.NoRoute;
+    // The next hop does not answer ARP in time: the datagram is lost, and
+    // reported sent, as Linux reports it (there it waits on the
+    // neighbour's entry and is dropped when that fails; the call has
+    // returned by then). `ENETUNREACH` is for no route, not for a
+    // neighbour that is slow: one asked for just after the address was
+    // set, on a machine whose host had stopped it for a second, made a
+    // datagram beyond the gateway "unreachable" (`docs/todo.md`, 12.2).
+    const mac = if (isBroadcast(dst)) packet.BROADCAST else resolveLocked(dev, next, 1000) orelse return drop();
     // (The address now: ARP's wait let the lock go.)
     const src = address;
     if (packet.UDP_HEADER + data.len <= packet.FRAGMENT_ROOM) {

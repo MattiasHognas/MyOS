@@ -92,6 +92,15 @@ pub const Socket = struct {
     pending_error: std.atomic.Value(u16) = .init(0),
     /// The last `connect` failed: shut down both ways, as Linux leaves it.
     connect_failed: std.atomic.Value(bool) = .init(false),
+    /// The address and port the last `connect` chose for this end, kept
+    /// when it failed: what `getsockname` goes on saying, as on Linux
+    /// (there the socket keeps them until it is connected anew). A
+    /// `connect` that is refused may be over before it returns (a reset
+    /// from the next machine comes back in no time), and a program that
+    /// asks for its own address right after was told 0.0.0.0, now and
+    /// then (`docs/todo.md`, 12.2: `/test/netlink`).
+    failed_addr: Ip = 0,
+    failed_port: u16 = 0,
     /// The connection ended by a reset or a timeout, and a call has said
     /// so (`recv`, `send`, `SO_ERROR`): `POLLERR` no more, reads find the
     /// end and writes `EPIPE` (Linux clears `sk_err` so).
@@ -488,7 +497,11 @@ fn settle(s: *Socket) void {
     if (st.opening) return;
     if (st.failed) |why| {
         // Failed: the socket is as it was before `connect`, with the
-        // reason kept for `SO_ERROR`.
+        // reason kept for `SO_ERROR`, and its end's name for
+        // `getsockname` (written before the state says so).
+        const ends = stack.tcpEnds(cn);
+        s.failed_addr = ends.local.addr;
+        s.failed_port = ends.local.port;
         if (s.state.cmpxchgStrong(.connecting, .fresh, .acq_rel, .acquire) != null) return;
         s.connect_failed.store(true, .release);
         s.pending_error.store(@backingInt(errno(why)), .release);
@@ -714,6 +727,11 @@ pub fn localName(s: *Socket) Name {
             const ends = stack.tcpEnds(cn);
             return .{ .addr = ends.local.addr, .port = ends.local.port };
         }
+    }
+    // After a `connect` that failed: what it chose, where `bind` chose
+    // nothing.
+    if (s.connect_failed.load(.acquire)) {
+        return .{ .addr = if (s.addr != 0) s.addr else s.failed_addr, .port = if (s.port != 0) s.port else s.failed_port };
     }
     return .{ .addr = s.addr, .port = s.port };
 }
