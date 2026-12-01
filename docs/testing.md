@@ -113,10 +113,29 @@ machine (four emulated CPUs, a loaded runner):
 - A failure that is explained but not reproduced says so in the commit,
   and the check stays loud enough to say more the next time.
 
-Still open: the case "a thread woken after a third took the CPU for a
-moment does not wait a slice" failed its check 7 in about half of CI's
-four-CPU suites and never locally; it now tries five times and prints the
-ticks it measured. The roadmap has the task to find out why.
+Found so (2026-12-01): the case "a thread woken after a third took the
+CPU for a moment does not wait a slice", which failed its check 7 in
+about half of CI's four-CPU suites, had two faults of its own and found
+one of the scheduler's.
+
+- The case's: it read CPU 1's thread and its slice apart, and a switch
+  sets them one after the other, so it saw the spinner back with the
+  slice of the thread that had just ended (check 5, 5 of 150 with QEMU
+  held to two host CPUs, `taskset -c 0,1`); they are read together
+  under the scheduler lock now (`thread.runningOn`). And it started only
+  on catching the spinner with exactly one tick of its slice gone, which
+  a seldom-run CPU 0 missed for seconds (check 3). A try in which CPU 1
+  ticked while CPU 0 was to act is made again and counted in the log.
+- The scheduler's, which made check 7 (a print of CPU 1's state just
+  after the wake, from CI, gave it away: the spinner, no tick yet, no
+  switch asked, one thread queued): the wake of the third woke the other
+  sleeper too (`wakeAll`); it was queued behind the spinner the third had
+  taken the CPU from, the switch that ended the third gave the CPU back
+  to the spinner and cleared the request, and the real wake later found
+  the sleeper ready already and asked nothing. It waited out the
+  spinner's slice. A switch back to a thread that was only taken off the
+  CPU for a moment, with others waiting, now keeps the request
+  (`thread.switchToNext`).
 
 Each scenario keeps its logs in `zig-out/test/<scenario>/serial.log` (raw) and
 `serial-clean.log` (CR removed). When a check fails, the script prints the
@@ -213,7 +232,10 @@ time. The test kernel records the high-water mark of every kernel stack
 fail if any thread used more than 10 of its 16 KiB (`MYOS_STACK_PEAK ...
 limit=10240`; the interrupt stacks the same). The Debug runs reach about
 9.5 KiB (2026-12-01); an interrupt that preempts a thread at its deepest
-adds about a kilobyte on the thread's stack. Where the depth of a path comes
+adds about a kilobyte on the thread's stack. (So it went once: 10336
+bytes in the I/O stress case under KVM, a `stat` through myfs on the disk
+reading a tree node through the page cache, preempted. `statInto` and
+myfs's `fifoAt` gave about a kilobyte of their frames back for it.) Where the depth of a path comes
 from: build the test kernel with `-Dstack-probe` ([debugging](debugging.md)),
 which lists the deepest path of each system call with every frame's size.
 

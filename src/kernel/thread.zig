@@ -1139,9 +1139,18 @@ fn switchToNext() bool {
     next.cpu = c;
     c.thread = next;
     c.slice_left = if (next.slice_rest != 0) next.slice_rest else SLICE_TICKS;
+    // A woken thread asked for this CPU (`preemptForWoken`), and the CPU
+    // goes back to a thread that was only taken off it for a moment (it
+    // comes back to the rest of its slice) while others still wait: the
+    // request stands, for the next of them, from the first tick after
+    // this one's first (`tick`). Cleared, it left the woken thread
+    // waiting out the slice: woken while a third thread had the CPU, it
+    // was queued behind the thread the third had taken the CPU from, and
+    // a second wake of it found it ready already and asked nothing.
+    const asked = c.preempt_requested and next.slice_rest != 0 and queues[c.id].len != 0;
     next.slice_rest = 0;
     c.fresh = true;
-    c.preempt_requested = false;
+    c.preempt_requested = asked;
     switches += 1;
 
     if (next.stack) |s| {
@@ -1413,6 +1422,16 @@ pub fn spawnedCount() usize {
     const held = lock.acquire();
     defer lock.release(held);
     return next_id - 1;
+}
+
+/// For tests: the thread CPU `i` runs and what is left of its slice,
+/// read together under the scheduler lock. A switch sets the two one
+/// after the other, so read apart they may be of two threads.
+pub fn runningOn(i: usize) struct { thread: ?*anyopaque, slice_left: u32, fresh: bool, switch_asked: bool, queued: usize } {
+    const held = lock.acquire();
+    defer lock.release(held);
+    const c = percpu.get(i);
+    return .{ .thread = c.thread, .slice_left = c.slice_left, .fresh = c.fresh, .switch_asked = c.preempt_requested, .queued = queues[i].len };
 }
 
 /// Context switches since boot.

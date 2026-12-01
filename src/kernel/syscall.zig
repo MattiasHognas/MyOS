@@ -2561,18 +2561,8 @@ noinline fn statInto(what: *const Named, path: []const u8, flags: u64, out: *abi
         .none => return missing(path),
         .directory => statDirectoryInto(path, out),
         .file => return statFileInto(path, out),
-        .generated, .device => statOtherInto(what, out),
-        .block => |d| out.* = blockStat(d),
-        .ptmx => out.* = ptmxStat(),
-        .pts => |n| {
-            const owner = kpty.find(n) orelse return err(.NOENT);
-            out.* = ptsStat(n, owner.uid, owner.gid);
-        },
-        .controlling_tty => {
-            out.* = ptmxStat();
-            out.rdev = 5 << 8; // 5, 0
-            out.ino = 7;
-        },
+        .generated, .device, .block, .ptmx, .controlling_tty => statOtherInto(what, out),
+        .pts => |n| return statPtsInto(n, out),
         .fifo, .socket => |id| statFifoInto(path, id, out),
         // Only seen with AT_SYMLINK_NOFOLLOW: the link itself.
         .symlink => statLinkInto(path, out),
@@ -2585,11 +2575,21 @@ noinline fn statInto(what: *const Named, path: []const u8, flags: u64, out: *abi
 }
 
 /// `statInto` for what is not a file of a filesystem: a generated text,
-/// a device, `/proc/self/exe` itself.
+/// a device, a terminal, `/proc/self/exe` itself. Each `Stat` built here
+/// is a temporary of this frame, not of `statInto`'s, which is under the
+/// deepest path (`statFileInto` through a filesystem on a disk): kept
+/// there, they made it 848 bytes in a Debug build (2026-12-01).
 noinline fn statOtherInto(what: *const Named, out: *abi.Stat) void {
     switch (what.*) {
         .generated => out.* = generatedStat(),
         .device => out.* = deviceStat(),
+        .block => |d| out.* = blockStat(d),
+        .ptmx => out.* = ptmxStat(),
+        .controlling_tty => {
+            out.* = ptmxStat();
+            out.rdev = 5 << 8; // 5, 0
+            out.ino = 7;
+        },
         else => {
             out.* = .{};
             out.mode = abi.S.IFLNK | 0o777;
@@ -2597,6 +2597,13 @@ noinline fn statOtherInto(what: *const Named, out: *abi.Stat) void {
             out.ino = 3;
         },
     }
+}
+
+/// `statInto` for `/dev/pts/<n>`: an error number, or null.
+noinline fn statPtsInto(n: u32, out: *abi.Stat) ?u64 {
+    const owner = kpty.find(n) orelse return err(.NOENT);
+    out.* = ptsStat(n, owner.uid, owner.gid);
+    return null;
 }
 
 noinline fn statDirectoryInto(path: []const u8, out: *abi.Stat) void {

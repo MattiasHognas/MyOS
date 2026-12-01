@@ -230,6 +230,22 @@ pub fn pending() usize {
     return queue.count();
 }
 
+/// Number of timers pending with this callback (and context, if given).
+/// For tests, whose own timers are counted among those of the rest of
+/// the kernel: a committer's, the page cache's, NVMe's, TCP's come and
+/// go meanwhile (`pending` alone counts them too).
+pub fn pendingOf(callback: *const fn (*Timer) void, context: ?usize) usize {
+    const held = lock.acquire();
+    defer lock.release(held);
+    return queue.countOf(callback, context);
+}
+
+/// Number of `WakeTimer`s pending that wake `t` (for tests: a wait with
+/// a timeout that has returned leaves none).
+pub fn pendingWakeTimersOf(t: *const thread.Thread) usize {
+    return pendingOf(WakeTimer.fire, @intFromPtr(t));
+}
+
 /// The CPU whose interrupt ran the timer that fired last, and how long
 /// after that timer's tick had begun (for the tests' reports: a sleep
 /// that ended late says by whose tick, and how late that came). Written
