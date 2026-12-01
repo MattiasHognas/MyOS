@@ -797,6 +797,15 @@ fn fifoAt(ctx: *anyopaque, path: []const u8) ?u64 {
     v.common.lock.lock();
     defer v.common.lock.unlock();
     const ino = resolveCached(v, path) orelse return null;
+    return fifoOf(v, ino);
+}
+
+/// The rest of `fifoAt` once the path is resolved, in a frame of its own:
+/// the inode and the rest of what is made here are not on the stack
+/// while the lookup goes deep (a `stat` of a path through a disk's
+/// volume, the deepest path the kernel has; 512 bytes in a Debug build
+/// when it was all one function, 2026-12-01).
+noinline fn fifoOf(v: *Volume, ino: u64) ?u64 {
     var i: myfs.Inode = undefined;
     v.vol.statInto(ino, &i) catch return null;
     const t = i.fileType();

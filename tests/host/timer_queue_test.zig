@@ -211,3 +211,41 @@ test "a timer of another queue is not cancelled by this one" {
     try expect(t[1].armed and b.count() == 1);
     try expect(b.cancel(&t[1]));
 }
+
+fn another(_: *Timer) void {}
+
+test "countOf finds every pending timer with a callback (and context), however the heap is shaped" {
+    const N = 48;
+    var q: Queue = .{};
+    var t = timers(N);
+    for (&t, 0..) |*one, i| {
+        if (i % 3 == 0) one.callback = another;
+        one.context = i % 4;
+    }
+    try expectEqual(@as(usize, 0), q.countOf(nothing, null));
+    var prng = std.Random.DefaultPrng.init(0x636F_756E_74); // fixed seed
+    const random = prng.random();
+    var now: u64 = 0;
+    for (0..20_000) |_| {
+        const i = random.uintLessThan(usize, N);
+        switch (random.uintLessThan(u8, 8)) {
+            0...3 => if (!t[i].armed) q.add(&t[i], now + random.uintLessThan(u64, 30)),
+            4...5 => _ = q.cancel(&t[i]),
+            else => {
+                now += random.uintLessThan(u64, 4);
+                while (q.popExpired(now)) |_| {}
+            },
+        }
+        // The model: the timers' own `armed`.
+        var want_nothing: usize = 0;
+        var want_other_1: usize = 0;
+        for (t) |one| {
+            if (!one.armed) continue;
+            if (one.callback == nothing) want_nothing += 1;
+            if (one.callback == another and one.context == 1) want_other_1 += 1;
+        }
+        try expectEqual(want_nothing, q.countOf(nothing, null));
+        try expectEqual(want_other_1, q.countOf(another, 1));
+        try expectEqual(q.count(), q.countOf(nothing, null) + q.countOf(another, null));
+    }
+}

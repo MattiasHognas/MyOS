@@ -232,7 +232,10 @@ time. The test kernel records the high-water mark of every kernel stack
 fail if any thread used more than 10 of its 16 KiB (`MYOS_STACK_PEAK ...
 limit=10240`; the interrupt stacks the same). The Debug runs reach about
 9.5 KiB (2026-12-01); an interrupt that preempts a thread at its deepest
-adds about a kilobyte on the thread's stack. Where the depth of a path comes
+adds about a kilobyte on the thread's stack. (So it went once: 10336
+bytes in the I/O stress case under KVM, a `stat` through myfs on the disk
+reading a tree node through the page cache, preempted. `statInto` and
+myfs's `fifoAt` gave about a kilobyte of their frames back for it.) Where the depth of a path comes
 from: build the test kernel with `-Dstack-probe` ([debugging](debugging.md)),
 which lists the deepest path of each system call with every frame's size.
 

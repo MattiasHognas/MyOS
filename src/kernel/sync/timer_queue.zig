@@ -163,4 +163,31 @@ pub const Queue = struct {
     pub fn count(self: *const Queue) usize {
         return self.len;
     }
+
+    /// Number of timers waiting with this callback (and, if given, this
+    /// context): a test's own timers, among those of the rest of the
+    /// kernel. Walks the whole heap, with a loop (kernel stacks).
+    pub fn countOf(self: *const Queue, callback: *const fn (*Timer) void, context: ?usize) usize {
+        var n: usize = 0;
+        var at = self.root;
+        while (at) |t| {
+            if (t.callback == callback and (context == null or t.context == context.?)) n += 1;
+            if (t.child) |c| {
+                at = c;
+                continue;
+            }
+            // The next sibling of this timer or of the nearest parent that
+            // has one. A first child's `prev` is its parent; another's is
+            // the sibling before it.
+            var cur = t;
+            at = while (true) {
+                if (cur.next) |next| break next;
+                while (cur.prev) |p| : (cur = p) {
+                    if (p.child == cur) break;
+                }
+                cur = cur.prev orelse break null; // the root: done
+            };
+        }
+        return n;
+    }
 };

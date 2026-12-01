@@ -4220,7 +4220,13 @@ pub fn waitQueueChecks() u32 {
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
     const before = footprint();
-    const timers_before = timer.pending();
+    // Its own timers are what is checked, not `timer.pending()`: that
+    // counts every timer of the kernel, and others come and go while this
+    // runs (a thread's wait with a timeout ending, NVMe's, a committer's;
+    // once in CI, check 24, 2026-12-01). The waits' timeouts are
+    // `WakeTimer`s of this thread.
+    const me = thread.current();
+    if (timer.pendingWakeTimersOf(me) != 0) return 25;
     wq_go = @splat(false);
     wq_wakeups = @splat(0);
     wq_order_len = 0;
@@ -4274,14 +4280,14 @@ pub fn waitQueueChecks() u32 {
     const t1 = timer.now();
     if (!wqWaitTimeout(500)) return 19;
     if (timer.now() - t1 > 10) return 20;
-    if (timer.pending() != timers_before) return 21;
+    if (waker.armed or timer.pendingWakeTimersOf(me) != 0) return 21;
 
     // Woken and out of time on the same tick: the wake-up counts. (The
     // waker was armed first, so it fires first and takes this thread off
     // the queue; then the timeout fires, before the thread has run.)
     timer.add(&waker, 3);
     if (!wqWaitTimeout(3)) return 23;
-    if (timer.pending() != timers_before or wqWaiting() != 0) return 24;
+    if (waker.armed or timer.pendingWakeTimersOf(me) != 0 or wqWaiting() != 0) return 24;
 
     quiesce();
     return if (footprint().eql(before)) 0 else 22;
