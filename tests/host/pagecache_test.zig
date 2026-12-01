@@ -40,6 +40,21 @@ const Env = struct {
     /// Waits, and waits that found nothing to do (a waiter that would
     /// sleep for ever).
     waits: usize = 0,
+    /// Times the cache's lock was taken.
+    locks: usize = 0,
+    /// Times a chain's lock was taken (`lockIndex`), and whether one is held.
+    index_locks: usize = 0,
+    index_locked: bool = false,
+    pub const IndexHeld = void;
+    pub fn lockIndex(e: *Env, _: usize) void {
+        std.debug.assert(!e.index_locked);
+        e.index_locked = true;
+        e.index_locks += 1;
+    }
+    pub fn unlockIndex(e: *Env, _: usize, _: void) void {
+        std.debug.assert(e.index_locked);
+        e.index_locked = false;
+    }
 
     pub const Held = void;
 
@@ -72,6 +87,7 @@ const Env = struct {
     pub fn lock(e: *Env) void {
         std.debug.assert(!e.locked);
         e.locked = true;
+        e.locks += 1;
     }
     pub fn unlock(e: *Env, _: void) void {
         std.debug.assert(e.locked);
@@ -318,6 +334,45 @@ test "a page is read from its object once and then comes from memory" {
     c.discard(&o);
     try expectEqual(0, c.env.pages);
     try expectEqual(0, c.env.entries);
+}
+
+test "a read of cached pages takes no lock of the cache's, only its chains'; a page read so has its second chance before it is dropped" {
+    var c = newCache(.{ .max_pages = 8 });
+    var f: Fake = .{ .size = 8 * PAGE };
+    pattern(&f.medium, 4);
+    var vol: pc.Volume = .{};
+    var o: pc.Object = .{ .backing = f.backing(), .volume = &vol };
+    var buf: [8 * PAGE]u8 = undefined;
+    try expectEqual(buf.len, try c.read(&o, 0, &buf));
+    try expectEqual(8, f.reads);
+    // All of it again: a chain's lock a page, the cache's never.
+    const locks = c.env.locks;
+    const chains = c.env.index_locks;
+    @memset(&buf, 0);
+    try expectEqual(buf.len, try c.read(&o, 0, &buf));
+    try expectEqualSlices(u8, f.medium[0..buf.len], &buf);
+    try expectEqual(locks, c.env.locks);
+    try expectEqual(chains + 8, c.env.index_locks);
+    try expectEqual(8, f.reads);
+    var one: [10]u8 = undefined;
+    try expect(c.readCached(&o, 3 * PAGE + 5, &one));
+    try expectEqual(locks, c.env.locks);
+    // Each page was read again: marked, and moved to the end of the clean
+    // list when looked at; so the room made for a ninth (the cache holds
+    // eight) goes past all eight to
+    // the oldest once more, page 0 (its mark gone now).
+    for (0..8) |i| try expect(c.find(&o, i).?.referenced);
+    var f2: Fake = .{ .size = PAGE };
+    var o2: pc.Object = .{ .backing = f2.backing(), .volume = &vol };
+    _ = try c.read(&o2, 0, buf[0..PAGE]);
+    try expectEqual(null, c.stateOf(&o, 0));
+    for (1..8) |i| try expectEqual(pc.State.clean, c.stateOf(&o, i).?);
+    // Nobody holds a pin, and none is lost.
+    for (1..8) |i| try expectEqual(0, c.find(&o, i).?.pins);
+    try expect(c.consistent());
+    c.discard(&o);
+    c.discard(&o2);
+    try expectEqual(0, c.env.pages);
 }
 
 test "pages forgotten: the clean ones of a range go and are read again; a dirty one stays, and nothing written is lost" {

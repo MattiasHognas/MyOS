@@ -6,10 +6,14 @@
 //! never held across I/O: a page being read or written back is busy, and
 //! a thread that needs it sleeps on `busy` until it is not. Pages come
 //! from `pmm` and entries from the heap, both taken under the lock (their
-//! own locks rank after it). A cached read takes it twice a page
-//! (`pagecache_core.readPlain`): a 64 KiB `read` of cached pages took 4 to
-//! 5 times Linux's time, and 4 to 7 with four threads, which met at the
-//! lock millions of times (measured 2026-12-01; a roadmap task).
+//! own locks rank after it). A read of cached pages does not take it: the
+//! index's chains have locks of their own (`Env.index`, rank
+//! `cached_index`, one for a group of chains), and a page the cache has
+//! is found and pinned under its chain's lock alone
+//! (`pagecache_core.Cache.pinCached`). Before, a 64 KiB `read` of cached
+//! pages took the one lock 32 times, 4 to 5 times Linux's time and 4 to 7
+//! with four threads, which met at it millions of times (measured
+//! 2026-12-01).
 //!
 //! **The write-back thread** sleeps while nothing is dirty (no timer, so
 //! an idle system takes no wake-ups for it); once a page is dirty it wakes
@@ -92,7 +96,20 @@ const Env = struct {
     io_work: WaitQueue = .{},
     io_threads: usize = 0,
 
+    /// The locks of the index's chains, a group each (`pagecache_core`,
+    /// "The index").
+    index: [core.INDEX_LOCKS]SpinLock = @splat(.{ .rank = .cached_index }),
+
     pub const Held = SpinLock.Held;
+    pub const IndexHeld = SpinLock.Held;
+
+    /// A group of chains' lock.
+    pub fn lockIndex(e: *Env, i: usize) IndexHeld {
+        return e.index[i].acquire();
+    }
+    pub fn unlockIndex(e: *Env, i: usize, held: IndexHeld) void {
+        e.index[i].release(held);
+    }
 
     /// A request for an I/O thread (`ioThread`); false if there is none.
     pub fn submit(e: *Env, run: *core.Run) bool {

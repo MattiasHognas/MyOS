@@ -937,7 +937,7 @@ pub fn init(dev: pci.Device, cpus: usize) !void {
     io_ready = true;
 
     log.info("{d} sectors of {d} bytes ({d} MiB); up to {d} KiB a command; {s}write cache; {d} I/O queue pairs", .{
-        sector_count,                              sector_size,                         (std.math.mul(u64, sector_count, sector_size) catch std.math.maxInt(u64)) >> 20,
+        sector_count,                              sector_size,                       (std.math.mul(u64, sector_count, sector_size) catch std.math.maxInt(u64)) >> 20,
         @as(u64, max_blocks) * sector_size / 1024, if (volatile_cache) "" else "no ", io_count,
     });
 }

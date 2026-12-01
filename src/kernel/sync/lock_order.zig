@@ -25,6 +25,10 @@ pub const Rank = enum(u8) {
     /// the threads waiting for a busy page; never held across I/O. Pages
     /// and entries are allocated under it.
     cached_pages,
+    /// A group of the page cache's hash chains (`pagecache_core.zig`, "The
+    /// index"): taken inside the cache's lock to change a chain, or alone
+    /// by a read of cached pages to find and pin a page.
+    cached_index,
     /// The FIFO table (`fifo.zig`): taken before a pipe's lock.
     fifo_table,
     /// Which epoll watches are on which open file (`epoll.zig`): taken by
