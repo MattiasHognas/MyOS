@@ -77,7 +77,33 @@ A decision that is changed is changed here too, with the date and why.
   Where the CPU has TSC-deadline mode and the TSC is the clock, a timer
   is due at a value of the TSC (2026-12-01, as Linux): no rate measured
   against the HPET comes into it. Count mode is the fallback, and what
-  QEMU's emulated CPUs get (their TSC is not invariant).
+  QEMU's emulated CPUs get (their TSC is not invariant). The deadline is
+  in the CPU's own TSC, so it is used wherever the TSC is invariant, also
+  where the TSC is not the clock (2026-12-01).
+- **Under KVM the TSC is the clock only where KVM says it keeps the
+  virtual CPUs' TSCs in step; kvmclock otherwise** (2026-12-01,
+  `clock.zig`, `kvmclock.zig`): `PVCLOCK_TSC_STABLE_BIT`, its master
+  clock. Without it, kvmclock kept in order across CPUs by one latest
+  value, and programs make the system call (Linux's way in that case;
+  55 ns a `clock_gettime` against the vDSO's 16, the HPET a VM exit of
+  microseconds). Why not a better check of the TSCs instead: the TSCs'
+  offsets KVM leaves are nanoseconds, smaller than how long a reading
+  takes to reach another CPU, and no check by readings handed between
+  CPUs can rule them out; virtual CPUs also move between host cores, so
+  the latency at bring-up is not the latency later. A check moved one
+  into step in CI and the time still went back 14 ns; offsets of 23 ns
+  made on purpose passed the check and the time went back 17 ns.
+- **Every CPU's TSC is checked against the boot CPU's as Linux checks it**
+  (2026-12-01, `clock.syncCpu`, `tsc_sync.zig`): the two read their TSCs
+  in turn under a lock for 2 ms, and no reading may be earlier than the
+  other's before it. On a machine of its own a TSC out of step is moved
+  once with `IA32_TSC_ADJUST`, by its offset (half the difference of the
+  fastest handover each way, not the warp as Linux, which leaves it a
+  handover's latency off), and any reading out of order after that makes
+  the HPET the clock. Under a hypervisor it is not moved: out of step at
+  all, and kvmclock (or the HPET) is the clock. The check before it
+  compared one reading each way and let a TSC microseconds ahead through.
+  No watch after bring-up yet (a task).
 - **An idle CPU polls for up to 50 µs before it halts**, as Linux's guest
   halt polling; a waker skips the interrupt to a CPU that polls. A spare
   idle CPU is told of a woken thread too (2026-11-30: kept deliberately).

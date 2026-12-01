@@ -587,7 +587,7 @@ run_scenario() {
                 expect_line "APIC timer: count "
             elif [[ "$scenario" == tests_kvm ]]; then
                 expect_line 'extended state: (XSAVE|FXSAVE), [0-9]+ bytes' # whatever the host has
-                expect_line "APIC timer: tsc_deadline " # KVM's local APIC has it, and the host's TSC is the clock
+                expect_line "APIC timer: tsc_deadline " # KVM's local APIC has it, and the host's TSC is invariant
             else
                 expect_line 'extended state: XSAVE, 832 bytes, AVX on, AVX-512 not supported$' # QEMU's emulated CPU has no AVX-512
             fi

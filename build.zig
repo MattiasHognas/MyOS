@@ -539,6 +539,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "lock_order", "src/kernel/sync/lock_order.zig" },
         .{ "random_core", "src/kernel/random_core.zig" },
         .{ "meltdown_rule", "src/arch/x86_64/meltdown_rule.zig" },
+        .{ "tsc_sync", "src/kernel/tsc_sync.zig" },
         .{ "timer_queue", "src/kernel/sync/timer_queue.zig" },
         .{ "startup_stack", "src/kernel/startup_stack.zig" },
         .{ "sh_words", "app/sh_words.zig" },

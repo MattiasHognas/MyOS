@@ -165,13 +165,16 @@ fn unref(t: *Pty) void {
 
 /// The master's open file has gone: the slave is hung up.
 pub fn closeMaster(t: *Pty) void {
+    // The session is told first (`SIGHUP`), then the readers are woken,
+    // as Linux's hang-up does: woken first, a reader got end of file and
+    // its program could end before the signal came (CI, 2026-12-01).
+    proc.hangUpPty(t);
     {
         const held = t.lock.acquire();
         defer t.lock.release(held);
         @atomicStore(bool, &t.master_open, false, .monotonic); // (`find` looks without the lock)
         t.changedLocked(true, true);
     }
-    proc.hangUpPty(t);
     unref(t);
 }
 

@@ -379,6 +379,16 @@ hold up these.
   Broadwell-X, Skylake-X: `apic_check_deadline_errata`) and has
   `lapic=notscdeadline`; MyOS trusts CPUID. A list of the same, and a
   kernel option to force count mode, once MyOS runs on such hardware.
+- [ ] **The clock watched after bring-up**: the TSCs are checked as each
+  CPU comes up, and KVM's word that it keeps them in step
+  (`PVCLOCK_TSC_STABLE_BIT`) is read then (2026-12-01); nothing looks
+  again. Linux's clocksource watchdog compares the TSC with the HPET
+  every half second and leaves it when they part, and follows KVM's
+  flag. When the clocks case's check 3 fails again (it prints how far
+  the time went back and on which CPUs) or MyOS runs on machines whose
+  TSCs drift: such a watch, and a way to leave the TSC while programs
+  read it through the vDSO (`clock.disableTsc` is safe only before any
+  has).
 - [ ] **Faults, `mmap` and `munmap` of one process under finer locks**
   than one per address space (a lock per region, or per page table as
   CortenMM has: [research](research.md)). After 2026-11-30 the lock's
@@ -662,17 +672,6 @@ hold up these.
 ## Testing, CI and observability
 
 *Planned*
-
-- [ ] **The clock went backwards across CPUs once under KVM**: the case
-  "clocks: TSC or HPET, in step on every CPU" failed its check 3 in CI's
-  `tests_kvm` (ReleaseFast, PR #60, 2026-12-01): a worker read a time
-  earlier than one another CPU had already read. The clock is the TSC
-  there; `clock.checkCpu` refuses a CPU whose TSC is behind the boot
-  CPU's at bring-up but allows one ahead by up to 5 ms, and nothing
-  keeps the CPUs' readings in order afterwards (Linux checks TSC
-  synchronization at bring-up and keeps watching the clocksource). Find
-  out by how much it went back and why (a vCPU's TSC offset, a read not
-  ordered, the conversion), and fix the clock rather than the case.
 
 - [ ] **The QEMU scenarios under UEFI (OVMF) too**: CI boots them with
   legacy BIOS only.
