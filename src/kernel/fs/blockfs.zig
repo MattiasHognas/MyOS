@@ -320,8 +320,8 @@ pub const Cached = struct {
 
 /// A volume's cache of paths looked up: what each named when it was last
 /// asked (`V`, the filesystem's own: an inode, a directory entry), or
-/// that it named nothing. Linux has its dentry cache for this; the VFS
-/// here asks a filesystem by whole paths, several times a system call
+/// that it named nothing. Before the VFS had its cache of names, it asked
+/// a filesystem by whole paths, several times a system call
 /// (`syscall.named`: does it exist, is it a directory, its mode, then
 /// the call itself), and each time the filesystem walked the path from
 /// its root, through every directory on the way: a `stat` of a name in a
@@ -329,7 +329,11 @@ pub const Cached = struct {
 /// and 5000 on EROFS (measured 2026-11-30). With this cache, 10, 370 and 7
 /// times (measured 2026-12-01): random names in a directory of 10 000 are
 /// mostly not among the `SLOTS` kept, and a name not kept is walked as
-/// before (a cache of names in the VFS is a roadmap task).
+/// before. Since the VFS's cache of names (`names_core.zig`) a filesystem
+/// is asked about a path only when the VFS does not have it, a name at a
+/// time (`vfs.Fs.what`), and for a file's node by its handle; this cache
+/// still serves those questions and the calls the VFS does not keep
+/// (`meta_of`, `mode_of`, a listing's directory).
 ///
 /// By the path's bytes as given (normalized by the VFS, links followed
 /// before it asks), so two spellings of one FAT name are two entries of

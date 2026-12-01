@@ -476,8 +476,8 @@ pub var much_blocks: u64 = 2048;
 /// Tell the committer that `v` (locked) has changed.
 /// `myfs.Volume.resolve`, for the calls that only look: a path looked up
 /// since the volume last changed is not walked again (`blockfs.Names`;
-/// the VFS asks by whole paths, up to four times a system call, and each
-/// walked every directory on the way: a `stat` of a name in a directory
+/// the VFS asked by whole paths, up to four times a system call, before it
+/// had its cache of names, and each walked every directory on the way: a `stat` of a name in a directory
 /// of 10 000 took 70 times Linux's time, measured 2026-11-30; 10 times
 /// with this cache, measured 2026-12-01). What is
 /// kept is the inode's number; the inode itself is read as ever. Null
