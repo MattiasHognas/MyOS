@@ -559,8 +559,10 @@ hold up these.
   `qemu-xhci` and `usb-kbd`, `usb-mouse` and `usb-tablet`, keys injected.
 - [ ] **A network card of real machines**: Intel's e1000e first (QEMU
   emulates it, so CI tests it as it tests virtio-net), then the test
-  machine's own (Realtek's r8169/r8125 or Intel's igc, most boards have
-  one of them), under the same interface as virtio-net (`netdev`).
+  machine's own: a Realtek RTL8125 (2.5 GbE; Linux's `r8169` drives it),
+  under the same interface as virtio-net (`netdev`). Its Wi-Fi (Realtek
+  RTL8922AE, Wi-Fi 7) is not planned: firmware, 802.11 and WPA are a
+  stack of their own.
 - [ ] **Booting without an HPET**: the kernel panics without one ("no
   HPET"), and some firmware hides it. The TSC's rate from CPUID (leaves
   0x15 and 0x16) or measured against the ACPI PM timer, and the timers
