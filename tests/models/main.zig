@@ -1,6 +1,6 @@
 //! Model checks of the kernel's blocking protocols for several CPUs.
 //!
-//! Each model (`sleep_wake.zig`, `timeout.zig`, `mutex.zig`, `request.zig`) describes a
+//! Each model (`sleep_wake.zig`, `timeout.zig`, `mutex.zig`, `rwlock.zig`, `request.zig`) describes a
 //! protocol as `docs/locking.md` says it works, and is checked here in
 //! every order its steps can happen (`tools/modelcheck`). Each rule the
 //! protocol depends on can be switched off, and for each there is a test
@@ -17,6 +17,7 @@ const sleep_wake = @import("sleep_wake.zig");
 const timeout = @import("timeout.zig");
 const mutex = @import("mutex.zig");
 const request = @import("request.zig");
+const rwlock = @import("rwlock.zig");
 
 /// More than any model here needs; reaching it means a model grew by mistake.
 const max_states = 2_000_000;
@@ -100,6 +101,18 @@ test "mutex: one owner at a time, and every thread gets in" {
 
 test "mutex: looking and taking in two steps lets two threads in" {
     try expectOutcome(mutex.Model(.{ .internal_lock = false }), .invariant);
+}
+
+test "rwlock: a writer is alone inside, and every thread gets in" {
+    try expectOutcome(rwlock.Model(.{}), null);
+}
+
+test "rwlock: looking and taking in two steps lets a writer in with a reader" {
+    try expectViolation(rwlock.Model(.{ .internal_lock = false }), "a writer is inside with another thread");
+}
+
+test "rwlock: a last reader that hands nothing over leaves a writer waiting for good" {
+    try expectOutcome(rwlock.Model(.{ .last_reader_hands = false }), .stuck);
 }
 
 test "request: ended once or cancelled once, and not touched after its submitter returned" {

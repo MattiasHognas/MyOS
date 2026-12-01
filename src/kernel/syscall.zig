@@ -2240,8 +2240,15 @@ fn deviceStat() abi.Stat {
 
 /// What `stat` says about a file of the filesystem, in `st`.
 fn fileStat(node: *const vfs.Node, st: *abi.Stat) void {
-    st.* = .{};
     const size = vfs.sizeOf(node);
+    if (vfs.metaOf(node)) |m| {
+        statOfMeta(size, &m, st);
+        // Two files are the same file if these two are equal: a dynamic
+        // loader tells by them whether it has a library already.
+        st.ino = vfs.inoOf(node);
+        return;
+    }
+    st.* = .{};
     st.mode = abi.S.IFREG | @as(u32, vfs.modeOfNode(node) orelse if (vfs.isWritable(node)) 0o644 else 0o555);
     st.size = @intCast(size);
     st.blocks = @intCast((size + 511) / 512);
@@ -2251,21 +2258,29 @@ fn fileStat(node: *const vfs.Node, st: *abi.Stat) void {
     // loader tells by them whether it has a library already.
     st.dev = 1;
     st.ino = vfs.inoOf(node);
-    // Its times where its filesystem keeps them (`/tmp`); those of the
-    // image are when the system started.
-    if (vfs.metaOf(node)) |m| {
-        st.uid = m.uid;
-        st.gid = m.gid;
-        st.atime = timeSpecOf(m.atime);
-        st.mtime = timeSpecOf(m.mtime);
-        st.ctime = timeSpecOf(m.ctime);
-        st.nlink = m.nlink;
-    } else {
-        const boot: i64 = @intCast(kclock.wallNanos() -| kclock.nanos());
-        st.atime = timeSpecOf(boot);
-        st.mtime = st.atime;
-        st.ctime = st.atime;
-    }
+    // The times of the image are when the system started.
+    const boot: i64 = @intCast(kclock.wallNanos() -| kclock.nanos());
+    st.atime = timeSpecOf(boot);
+    st.mtime = st.atime;
+    st.ctime = st.atime;
+}
+
+/// `stat` of a file whose filesystem keeps its metadata (`m`, with its
+/// permission bits and inode number) and is `size` bytes.
+fn statOfMeta(size: u64, m: *const vfs.Meta, st: *abi.Stat) void {
+    st.* = .{};
+    st.mode = abi.S.IFREG | @as(u32, m.mode);
+    st.size = @intCast(size);
+    st.blocks = @intCast((size + 511) / 512);
+    st.blksize = 4096;
+    st.dev = 1;
+    st.ino = m.ino;
+    st.uid = m.uid;
+    st.gid = m.gid;
+    st.atime = timeSpecOf(m.atime);
+    st.mtime = timeSpecOf(m.mtime);
+    st.ctime = timeSpecOf(m.ctime);
+    st.nlink = m.nlink;
 }
 
 fn timeSpecOf(ns: i64) abi.TimeSpec {
@@ -2666,9 +2681,28 @@ noinline fn statDirectoryInto(path: []const u8, out: *abi.Stat) void {
 /// `is_file`: `path` was found to name a file (`named`), which is not
 /// asked again; else it is (`/proc/self/exe`).
 noinline fn statFileInto(path: []const u8, is_file: bool, out: *abi.Stat) ?u64 {
-    const node = (if (is_file) vfs.lookup(path) else fileAt(path)) orelse return err(.NOENT);
-    defer vfs.release(&node);
-    fileStat(&node, out);
+    if (!is_file) {
+        const node = fileAt(path) orelse return err(.NOENT);
+        defer vfs.release(&node);
+        fileStat(&node, out);
+        return null;
+    }
+    return statNamedFile(path, out);
+}
+
+/// `stat` of the file at `path`: by the handle the cache of names kept,
+/// with no node made where its filesystem can (`vfs.statFile`: on myfs,
+/// no lock of the volume's), else by its node; one walk either way.
+noinline fn statNamedFile(path: []const u8, out: *abi.Stat) ?u64 {
+    var fm: vfs.FileMeta = undefined;
+    switch (vfs.statFile(path, &fm)) {
+        .none => return err(.NOENT),
+        .meta => statOfMeta(fm.size, &fm.meta, out),
+        .node => |node| {
+            defer vfs.release(&node);
+            fileStat(&node, out);
+        },
+    }
     return null;
 }
 

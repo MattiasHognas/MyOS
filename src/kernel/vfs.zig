@@ -250,6 +250,9 @@ pub fn canMapShared(node: *const Node) bool {
 /// `ino`: an inode number that stays the same (as `Node.ino`), or 0.
 pub const Meta = struct { atime: i64, mtime: i64, ctime: i64, nlink: u32, mode: u16, uid: u32 = 0, gid: u32 = 0, ino: u64 = 0 };
 
+/// What `stat` tells about a file, by its handle (`Fs.file_meta`).
+pub const FileMeta = struct { size: u64, meta: Meta };
+
 /// The file's times and names, if its filesystem keeps them.
 pub fn metaOf(node: *const Node) ?Meta {
     return if (node.ops.meta) |f| f(node) else null;
@@ -339,6 +342,11 @@ pub const Fs = struct {
     /// walk of the path; null if it is not a file (any more), and the VFS
     /// then asks `lookup`. Null: `lookup` is asked.
     node_of: ?*const fn (ctx: *anyopaque, handle: u64, path: []const u8) ?Node = null,
+    /// What `stat` says of the file whose handle `what` gave, into `out`,
+    /// with no node made (nothing held, nothing listed): false if it is
+    /// not a file (any more) or could not be read, and the VFS then makes
+    /// its node. Null: the node is made.
+    file_meta: ?*const fn (ctx: *anyopaque, handle: u64, out: *FileMeta) bool = null,
     /// Names are found without regard to the case of ASCII letters (FAT32):
     /// the cache of names keeps one entry for every spelling.
     fold_case: bool = false,
@@ -801,21 +809,56 @@ pub fn kindOf(path: []const u8) Kind {
 /// directory, or nothing is mounted). The node holds the file until it is
 /// given to `release`.
 pub fn lookup(path: []const u8) ?Node {
-    const at = resolve(path) orelse return null;
+    return switch (lookupFile(path, null)) {
+        .node => |n| n,
+        else => null,
+    };
+}
+
+/// What `statFile` found.
+pub const FileFound = union(enum) {
+    /// Nothing, or not a file.
+    none,
+    /// Its metadata, in the caller's `FileMeta`.
+    meta,
+    /// Its node, to be released.
+    node: Node,
+};
+
+/// What `stat` needs of the file at `path`, in one walk: its metadata by
+/// the handle the cache of names kept, from its filesystem with no node
+/// made (`Fs.file_meta`), into `out`; else its node, as `lookup` gives it.
+pub fn statFile(path: []const u8, out: *FileMeta) FileFound {
+    return lookupFile(path, out);
+}
+
+/// `lookup`, or with `meta` `statFile`.
+fn lookupFile(path: []const u8, meta: ?*FileMeta) FileFound {
+    const at = resolve(path) orelse return .none;
     defer at.done();
-    if (names == null) return at.fs().lookup(at.fs().ctx, at.rest);
+    if (names == null) return nodeFound(at.fs().lookup(at.fs().ctx, at.rest));
     var a: Answer = undefined;
     whatAt(&at, &.{}, &a);
     switch (a.w.kind) {
         .file => {},
-        .unknown => return at.fs().lookup(at.fs().ctx, at.rest),
-        else => return null,
+        .unknown => return nodeFound(at.fs().lookup(at.fs().ctx, at.rest)),
+        else => return .none,
     }
-    if (a.w.handle != 0 and a.seen != null and at.fs().node_of != null) {
-        if (nodeByHandle(&at, &a)) |node| return node;
+    if (a.w.handle != 0 and a.seen != null) {
+        if (meta) |out| if (at.fs().file_meta) |f| {
+            // (As `nodeByHandle`: the handle may be another file's after
+            // a change.)
+            if (f(at.fs().ctx, a.w.handle, out) and at.slot.changing.load(.acquire) == 0 and at.slot.gen.load(.acquire) == a.seen.?) return .meta;
+        };
+        if (at.fs().node_of != null) if (nodeByHandle(&at, &a)) |node| return .{ .node = node };
     }
-    return at.fs().lookup(at.fs().ctx, at.rest);
+    return nodeFound(at.fs().lookup(at.fs().ctx, at.rest));
 }
+
+fn nodeFound(n: ?Node) FileFound {
+    return if (n) |node| .{ .node = node } else .none;
+}
+
 
 /// The node of the file `a` found, by its handle; null if it is not a file
 /// any more, or a change of a name began since the walk did (the handle

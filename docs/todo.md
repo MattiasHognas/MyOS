@@ -42,8 +42,8 @@ and its notes, is this file at the tag `v0.1.0`
 ## Next
 
 - **Storage performance**, each measured before and after, in this order:
-  myfs's lock for each inode, FAT32's directory lookups without
-  scanning, one reader of cached pages ([Storage and
+  FAT32's directory lookups without scanning, one reader of cached
+  pages ([Storage and
   filesystems](#storage-and-filesystems), [I/O core](#io-core-and-the-page-cache)).
   Decided 2026-12-01: after the I/O core, since metadata (lookups, `stat`,
   creating files) is where MyOS is furthest behind Linux.
@@ -186,14 +186,28 @@ hold up these.
   copied again into the device's pages: write the file's page as the
   block, with no second copy); one object written back by one thread at
   `fsync` (several runs in flight); copy-on-write and the commit are not
-  what it costs.
-- [ ] **Many small files written at once as before the writing side**:
-  `native_create` with 2 copies 11.8 times Linux, with 4 29.9 (5.5 and
-  11.8 before it; with one copy it is faster, 1.97 against 3.9),
-  `native_unlink` 1.8 (1.25). Each file has an object from its first
-  `write`, the volume lets one of its 1024 go for each new one past that
-  (written back by a syncer), and every `write` and `close` takes the
-  volume's mutex a moment (`keepRoom`, `flush`). Profile it first.
+  what it costs. Not moved by myfs's locks (2026-12-01): 4.03 with one
+  copy, 3.81 with four.
+- [ ] **myfs: many small files written at once; changes in parallel**:
+  `native_create` 1.53/10.3/14.1 times Linux with 1/2/4 copies (2026-12-01,
+  after myfs's locks; 1.34/9.8/18.9 before them, and 5.5 and 11.8 with
+  2 and 4 before the writing side), `native_unlink` 1.05/1.85/3.28. A
+  `write` keeps room and a `close` tells errors with no lock of the
+  volume's now, and lookups run in parallel; what is left is that
+  changes take turns (`Volume.change` and the tree alone: one
+  copy-on-write tree, whose every change dirties its root;
+  [filesystem](filesystem.md#locking-in-the-kernel)), and that a
+  commit holds them across its two flushes: the profile of
+  `native_create` with 4 copies is half idle. Two steps, each measured:
+  a commit that lets changes into the next transaction once it has
+  written the tree (the nodes it wrote are clean; a change after it
+  copies them again, and the blocks it frees are the next commit's),
+  so that only the writing of the tree is between two changes; then
+  changes in parallel (a tree locked by node, taken from the root down
+  and let go as a change goes, as btrfs's, or a transaction a change of
+  one directory joins). Each file also has an object from its first
+  `write`, the volume letting one of its 1024 go for each new one past
+  that (written back by a syncer).
 
 - [ ] **A and B partitions for the system image**: boot from the one
   marked active; an update writes the other with `tools/mkerofs`'s image
@@ -208,27 +222,6 @@ hold up these.
   `/etc` work (`fs/subtree.zig` refuses them with `EROFS` today; replacing
   a file by rename works). And partitions named by UUID as well as by
   label (`root=UUID=`).
-- [ ] **myfs: a lock for each inode, and readers of its tree in
-  parallel.** One mutex for the whole volume today; reads of cached file
-  data no longer take it, but lookups, `stat`, listings, filling pages
-  not yet cached and every change take turns. Needs the tree's nodes in
-  memory shared by readers, the volume's buffers per caller, and an order
-  of inode locks for `rename`.
-  - Measured 2026-12-01, with 4 copies against Linux's ext4:
-    `native_lookup` 126–128 times, `native_stat` 109–140, `native_create`
-    12–17, `native_unlink` 6.7–7.5, `native_seq_write` 4.8–5.0,
-    `native_rand_write` 2.8–2.9, and random reads from the disk
-    (`native_rand_read_cold`) 4.1–5.2, as a page not yet cached is filled
-    under the volume's lock, held across the read from the disk
-    (`myfsfs.objectRead`). With one copy each is 1.1 to 11 times. In the
-    profile of `native_lookup` the mutex is 26% of the samples and 56% is
-    idle ([development](development.md#storage-against-linux)).
-  - After the VFS's cache of names (2026-12-01): `native_stat` 5.45 with
-    one copy and 30 with 4, `native_lookup` 5.65 and 36. A `stat` takes
-    the volume's mutex four times (`nodeOf`, `size`, `meta`, the last
-    `release`, which unlists the `File`); Linux answers from the inode
-    in memory. Its times and size kept in the `File` (or an inode cache)
-    would let `stat` go by without the mutex.
 - [ ] **FAT32's directories: a name found without scanning and decoding
   the whole directory.** Since the VFS's cache of names (2026-12-01) a
   name seen before costs no scan (a file's node by its entry's place,
@@ -257,6 +250,13 @@ hold up these.
   (`vfs.resolve`: an atomic on a line all CPUs share, for each). Walk a
   path once, a name after another, keeping where the walk is (Linux's
   `nameidata`), and find a mount without writing to it.
+  - After myfs's locks (2026-12-01) a `stat` on myfs takes no lock of the
+    volume's, and what is left with several copies is this: `native_stat`
+    2.43/4.49/11.7 times Linux with 1/2/4 copies (498 ns, 2.53 µs with 4),
+    `native_lookup` 2.70/4.11/12.2; in the profile of `native_stat` with
+    4 copies `vfs.resolve` leads (every mount pinned, an atomic each on a
+    line all CPUs share, for each of the paths a `stat` asks: `named`,
+    then `statFile`).
 
 *When needed*
 
@@ -339,7 +339,9 @@ hold up these.
   from the disk with 4 copies are 4.9–5.0 times Linux (1.1–1.3 with one;
   2026-12-01), each thread's miss waiting for the others'. With 4 copies
   `vfat_rand_write` is 2.0–2.5 times and `vfat_create` 1.65–1.72, every
-  change taking the same lock.
+  change taking the same lock. myfs's way (2026-12-01: its readers
+  share a reader-writer lock, `sync/rwlock.zig`, and fill pages in
+  parallel; 4 copies 1.65 times Linux from 5.0) would fit here.
 
 ## Networking
 

@@ -273,17 +273,29 @@ pub const Cached = struct {
     obj: *pagecache.Object,
     /// The reads now are of blocks a file's read-ahead has had made ready
     /// (`filemap.Fs.ahead`): not looked at for a sequence on the device,
-    /// which would read on past the file's piece. The volume's, under
-    /// its lock, around such reads.
+    /// which would read on past the file's piece; or a write-back's tree
+    /// nodes. The volume's, set around such reads by a caller alone in
+    /// the volume (FAT32: under its lock; myfs: in a change); readers in
+    /// parallel read such blocks through `quietDevice` instead.
     quiet: bool = false,
 
     const dev_ops: blk.Ops = .{ .read = devRead, .write = devWrite, .flush = devFlush };
     const read_only_ops: blk.Ops = .{ .read = devRead, .flush = devFlush };
+    const quiet_ops: blk.Ops = .{ .read = devReadQuiet, .flush = devFlush };
 
     /// The cached blocks as a device of their own, to give a filesystem's
     /// reader in place of the disk; read-only if asked.
     pub fn device(c: *Cached, read_only: bool) blk.Device {
         return .{ .name = c.inner.name, .block_size = c.inner.block_size, .blocks = c.inner.blocks, .ctx = c, .ops = if (read_only) &read_only_ops else &dev_ops };
+    }
+
+    /// The cached blocks as a device that only reads, by a way the
+    /// device's look for sequences does not see: for blocks a file's
+    /// read-ahead had made ready, read by readers in parallel (where
+    /// `quiet`, one flag of the volume's, would be one reader's for
+    /// all).
+    pub fn quietDevice(c: *Cached) blk.Device {
+        return .{ .name = c.inner.name, .block_size = c.inner.block_size, .blocks = c.inner.blocks, .ctx = c, .ops = &quiet_ops };
     }
 
     fn of(ctx: *anyopaque) *Cached {
@@ -295,6 +307,12 @@ pub const Cached = struct {
     fn devRead(ctx: *anyopaque, lba: u64, _: u32, buf: []u8) blk.Error!void {
         const c = of(ctx);
         const n = (if (c.quiet) pagecache.readPlain(c.obj, lba * c.inner.block_size, buf) else pagecache.read(c.obj, lba * c.inner.block_size, buf)) catch return error.Io;
+        if (n != buf.len) return error.Io;
+    }
+
+    fn devReadQuiet(ctx: *anyopaque, lba: u64, _: u32, buf: []u8) blk.Error!void {
+        const c = of(ctx);
+        const n = pagecache.readPlain(c.obj, lba * c.inner.block_size, buf) catch return error.Io;
         if (n != buf.len) return error.Io;
     }
 

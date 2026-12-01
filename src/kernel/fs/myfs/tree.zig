@@ -128,6 +128,10 @@ pub const Tree = struct {
     trim_at: usize = KEEP_NODES,
     trim_age: u32 = 64,
     scratch: *[BLOCK]u8,
+    /// Readers walk the tree in parallel (`Volume.shared_readers`): `load`
+    /// and `touch` change only what they share atomically, and `trim`
+    /// is left to the caller (`wantsTrim`).
+    shared: bool = false,
 
     /// The tree whose root is at `root`, at `level` (0: a leaf), as the commit
     /// of `generation` wrote it.
@@ -162,7 +166,7 @@ pub const Tree = struct {
     fn newNode(t: *Tree, level: u8) Error!*Node {
         const n = try t.gpa.create(Node);
         n.* = .{ .level = level, .dirty = true, .used = t.clock };
-        t.loaded += 1;
+        _ = @atomicRmw(usize, &t.loaded, .Add, 1, .monotonic);
         t.dirty += 1;
         return n;
     }
@@ -173,7 +177,7 @@ pub const Tree = struct {
         n.items.deinit(t.gpa);
         n.children.deinit(t.gpa);
         if (n.dirty) t.dirty -= 1;
-        t.loaded -= 1;
+        _ = @atomicRmw(usize, &t.loaded, .Sub, 1, .monotonic);
         t.gpa.destroy(n);
     }
 
@@ -195,15 +199,20 @@ pub const Tree = struct {
     /// `trim_age` calls, from the leaves up. If that leaves too many, the
     /// age is halved for the next pass, which comes when a quarter more
     /// have been read; with few left it doubles again.
+    /// More nodes in memory than kept: `trim` would let some go.
+    pub fn wantsTrim(t: *const Tree) bool {
+        return @atomicLoad(usize, &t.loaded, .monotonic) > @atomicLoad(usize, &t.trim_at, .monotonic);
+    }
+
     pub fn trim(t: *Tree) void {
         t.clock +%= 1;
         if (t.loaded <= t.trim_at) return;
         _ = t.trimOld(&t.root);
         if (t.loaded > t.keep) {
             t.trim_age = @max(t.trim_age / 2, 1);
-            t.trim_at = t.loaded + t.keep / 4;
+            @atomicStore(usize, &t.trim_at, t.loaded + t.keep / 4, .monotonic);
         } else {
-            t.trim_at = t.keep;
+            @atomicStore(usize, &t.trim_at, t.keep, .monotonic);
             if (t.loaded < t.keep / 2) t.trim_age = @min(t.trim_age * 2, 1 << 20);
         }
     }
@@ -223,6 +232,24 @@ pub const Tree = struct {
         return true;
     }
 
+    /// Let go of every clean node in memory with nothing dirty below it,
+    /// old or not (for tests: the next walk reads the tree in again).
+    pub fn dropClean(t: *Tree) void {
+        _ = t.dropBelow(&t.root);
+    }
+
+    fn dropBelow(t: *Tree, c: *Child) bool {
+        const n = c.node orelse return true;
+        var all = true;
+        for (n.children.items) |*below| {
+            if (!t.dropBelow(below)) all = false;
+        }
+        if (!all or n.dirty) return false;
+        t.freeNode(n);
+        c.node = null;
+        return true;
+    }
+
     /// Keep about `n` nodes in memory (at least `KEEP_NODES`): for a
     /// caller that knows how much memory there is.
     pub fn keepNodes(t: *Tree, n: usize) void {
@@ -233,39 +260,66 @@ pub const Tree = struct {
     // -----------------------------------------------------------------
     // Reading nodes
 
+    /// `n` was walked through now (`trim`'s clock). With readers in
+    /// parallel its last use is written only when it moved, so readers of
+    /// the nodes in memory write nothing they share.
+    fn touch(t: *Tree, n: *Node) void {
+        if (!t.shared) {
+            n.used = t.clock;
+            return;
+        }
+        const now = @atomicLoad(u32, &t.clock, .monotonic);
+        if (@atomicLoad(u32, &n.used, .monotonic) != now) @atomicStore(u32, &n.used, now, .monotonic);
+    }
+
     /// The node `c` points to, read and checked if it is not in memory:
     /// it must have level `level` and keys in `[lo, hi)` (`hi` null: no
-    /// bound above).
+    /// bound above). With readers in parallel (`shared`) it is read into
+    /// a buffer of the caller's own, and hung on `c` only if no other
+    /// reader did first (else the other's is taken, and this one freed).
     fn load(t: *Tree, c: *Child, level: u8, lo: Key, hi: ?Key, is_root: bool) Error!*Node {
-        if (c.node) |n| {
-            n.used = t.clock;
+        if (@atomicLoad(?*Node, &c.node, .acquire)) |n| {
+            t.touch(n);
             return n;
         }
         const ptr = c.ptr;
         if (ptr.block < t.store.first or ptr.block >= t.store.end) return error.Corrupt;
-        try t.store.read(t.store.ctx, ptr.block, t.scratch);
-        if (format.crc(t.scratch) != ptr.csum) return error.Corrupt;
+        const buf = if (t.shared) try t.gpa.create([BLOCK]u8) else t.scratch;
+        defer if (t.shared) t.gpa.destroy(buf);
+        try t.store.read(t.store.ctx, ptr.block, buf);
+        if (format.crc(buf) != ptr.csum) return error.Corrupt;
         const n = try t.gpa.create(Node);
-        n.* = .{ .level = level, .dirty = false, .block = ptr.block, .used = t.clock };
-        t.loads += 1;
-        t.loaded += 1;
+        n.* = .{ .level = level, .dirty = false, .block = ptr.block, .used = @atomicLoad(u32, &t.clock, .monotonic) };
+        _ = @atomicRmw(u64, &t.loads, .Add, 1, .monotonic);
+        _ = @atomicRmw(usize, &t.loaded, .Add, 1, .monotonic);
         errdefer t.freeNode(n);
-        try t.decodeNode(n, ptr.block, lo, hi, is_root);
-        c.node = n;
+        try t.decodeNode(n, buf, ptr.block, lo, hi, is_root);
+        if (!t.shared) {
+            c.node = n;
+            return n;
+        }
+        if (@cmpxchgStrong(?*Node, &c.node, null, n, .acq_rel, .acquire)) |got| {
+            const first = got.?;
+            t.freeNode(n);
+            t.touch(first);
+            return first;
+        }
+        // The clock moves with what is read in: nodes not walked through
+        // while many others were read are the old ones.
+        _ = @atomicRmw(u32, &t.clock, .Add, 1, .monotonic);
         return n;
     }
 
-    fn decodeNode(t: *Tree, n: *Node, block: u64, lo: Key, hi: ?Key, is_root: bool) Error!void {
-        const h = try format.NodeHeader.decode(t.scratch, block, n.level, t.generation);
+    fn decodeNode(t: *Tree, n: *Node, b: *const [BLOCK]u8, block: u64, lo: Key, hi: ?Key, is_root: bool) Error!void {
+        const h = try format.NodeHeader.decode(b, block, n.level, @atomicLoad(u64, &t.generation, .acquire));
         const count: usize = h.count;
         // Each kind in a function of its own: a node is read deep below a
         // system call, and the two together made one large frame.
-        if (n.level == 0) return t.decodeLeaf(n, count, lo, hi, is_root);
-        return t.decodeInternal(n, count, lo, hi, is_root);
+        if (n.level == 0) return t.decodeLeaf(n, b, count, lo, hi, is_root);
+        return t.decodeInternal(n, b, count, lo, hi, is_root);
     }
 
-    noinline fn decodeLeaf(t: *Tree, n: *Node, count: usize, lo: Key, hi: ?Key, is_root: bool) Error!void {
-        const b = t.scratch;
+    noinline fn decodeLeaf(t: *Tree, n: *Node, b: *const [BLOCK]u8, count: usize, lo: Key, hi: ?Key, is_root: bool) Error!void {
         var prev: ?Key = null;
         {
             if (count == 0 and !is_root) return error.Corrupt;
@@ -290,8 +344,7 @@ pub const Tree = struct {
         }
     }
 
-    noinline fn decodeInternal(t: *Tree, n: *Node, count: usize, lo: Key, hi: ?Key, is_root: bool) Error!void {
-        const b = t.scratch;
+    noinline fn decodeInternal(t: *Tree, n: *Node, b: *const [BLOCK]u8, count: usize, lo: Key, hi: ?Key, is_root: bool) Error!void {
         var prev: ?Key = null;
         {
             if (count == 0 or (is_root and count < 2)) return error.Corrupt;
@@ -591,7 +644,7 @@ pub const Tree = struct {
 
     fn writeNode(t: *Tree, n: *Node, generation: u64) Error!Ptr {
         for (n.children.items) |*c| {
-            const cn = c.node orelse continue;
+            const cn = @atomicLoad(?*Node, &c.node, .acquire) orelse continue;
             if (cn.dirty) c.ptr = try t.writeNode(cn, generation);
         }
         const block = try t.store.alloc(t.store.ctx);
@@ -630,12 +683,14 @@ pub const Tree = struct {
     }
 
     /// After a commit: the tree on the device is the one just written.
-    /// Everything in memory goes; it is read again as it is needed.
+    /// What is in memory stays, clean.
     pub fn committed(t: *Tree, generation: u64) void {
         std.debug.assert(t.dirty == 0);
-        if (t.root.node) |n| t.freeSubtree(n);
-        t.root.node = null;
-        t.generation = generation;
+        // The nodes in memory stay: each is clean now, and the one its
+        // block on the device holds (`writeNode` gave the dirty ones
+        // theirs). Readers may be walking them meanwhile. (They were all
+        // let go of here once, and read again by the next call.)
+        @atomicStore(u64, &t.generation, generation, .release);
     }
 
     /// Blocks that removing or shrinking items with keys in `[lo, hi]` can

@@ -27,8 +27,11 @@
 //! `error.Failed`, and opening it again gives the last commit. So a
 //! failure never reaches the medium, and an error from a commit sticks.
 //!
-//! Nothing here locks: the caller lets one thread in at a time. Times are
-//! `now`, which the caller sets.
+//! Nothing here locks: the caller lets one thread in at a time, or, once
+//! it said so (`shareReaders`), any number of calls that only read at
+//! once, and a commit beside them, but never a change beside anything
+//! (`docs/filesystem.md`, "Locking in the kernel"). Times are `now`, which
+//! the caller sets.
 
 const std = @import("std");
 const block = @import("block");
@@ -156,6 +159,24 @@ pub const Stats = struct {
     generation: u64,
 };
 
+/// Where an extent of a file was found, kept by a reader of the file's
+/// blocks one after another (`readBlockOfFile`): while the tree does not
+/// change (`Tree.changes`), the next block of the same extent is read
+/// without a walk of the tree.
+pub const ExtentHint = struct {
+    loc: Volume.Located = undefined,
+    /// Of which inode (0: none).
+    ino: u64 = 0,
+    changes: u64 = 0,
+};
+
+/// Who is told of every inode written (`inode`: the new one) or removed
+/// (`inode` null), as the change is made, by its caller's thread.
+pub const InodeHook = struct {
+    ctx: *anyopaque,
+    changed: *const fn (ctx: *anyopaque, ino: u64, inode: ?*const Inode) void,
+};
+
 /// Blocks kept back from every operation that does not remove anything,
 /// so that removing still has room to copy the nodes it changes on a full
 /// volume: 1/64 of it, at least 16 blocks, at most 8192 (32 MiB). Below
@@ -189,13 +210,22 @@ pub const Volume = struct {
     written: u64 = 0,
     buf: *[BLOCK]u8,
     buf2: *[BLOCK]u8,
-    /// The extent `readFileBlock` found last: of which inode (0: none),
-    /// and the tree's count of changes then (`Tree.changes`).
-    last_extent: Located = undefined,
-    last_extent_ino: u64 = 0,
-    last_extent_changes: u64 = 0,
-    /// `takeDataBlockRead`.
-    data_block_read: ?u64 = null,
+    /// The extent `readFileBlock` found last, for a caller that gives
+    /// none of its own (one thread in at a time).
+    hint: ExtentHint = .{},
+    /// Readers run in parallel (the kernel's: `docs/filesystem.md`,
+    /// "Locking in the kernel"): a call that only reads changes nothing
+    /// shared but the tree's nodes it reads in (`Tree.shared`), and old
+    /// nodes are let go of only by a change, or by `trim` when the caller
+    /// sees `wantsTrim`. Off: any call may let them go, as one thread in
+    /// at a time allows.
+    shared_readers: bool = false,
+    /// Told of every inode written or removed (the kernel's inode cache).
+    inode_hook: ?InodeHook = null,
+    /// What a file's block is read from when its reader says it was read
+    /// ahead (`readBlockOfFile`'s `quiet`): the same blocks, by a way the
+    /// device's look for sequences does not see. Null: `dev`.
+    quiet_dev: ?block.Device = null,
 
     // -----------------------------------------------------------------
     // Making, opening, closing
@@ -395,6 +425,10 @@ pub const Volume = struct {
         v.now = .{};
         v.keep_open = null;
         v.written = 0;
+        v.hint = .{};
+        v.shared_readers = false;
+        v.inode_hook = null;
+        v.quiet_dev = null;
         v.buf = bufs[0];
         v.buf2 = bufs[1];
         try v.openInner(gpa);
@@ -451,7 +485,7 @@ pub const Volume = struct {
     /// the transaction: everything is refused (`error.Failed`) until the
     /// volume is opened again.
     pub fn isFailed(v: *const Volume) bool {
-        return v.failed;
+        return @atomicLoad(bool, &v.failed, .acquire);
     }
 
     /// Blocks the next commit has to write at least: the dirty tree nodes
@@ -493,7 +527,7 @@ pub const Volume = struct {
         if (v.read_only) return error.ReadOnly;
         if (!v.changed) return;
         v.commitInner() catch |e| {
-            v.failed = true;
+            @atomicStore(bool, &v.failed, true, .release);
             return e;
         };
     }
@@ -516,7 +550,15 @@ pub const Volume = struct {
         sb.encode(v.buf);
         try v.writeBlock(format.SB_BLOCK[slot], v.buf);
         v.dev.flush() catch return error.Io;
-        v.sb = sb;
+        // Field by field: readers may be reading the rest meanwhile.
+        v.sb.generation = sb.generation;
+        v.sb.slot = sb.slot;
+        v.sb.root = sb.root;
+        v.sb.root_level = sb.root_level;
+        v.sb.next_ino = sb.next_ino;
+        v.sb.inodes = sb.inodes;
+        v.sb.used_blocks = sb.used_blocks;
+        v.sb.index_csums = sb.index_csums;
         v.space.committed(slot);
         v.tree.committed(gen);
         v.changed = false;
@@ -527,13 +569,31 @@ pub const Volume = struct {
     // Guards
 
     fn readable(v: *Volume) Error!void {
-        if (v.failed) return error.Failed;
-        v.tree.trim();
+        if (v.isFailed()) return error.Failed;
+        if (!v.shared_readers) v.tree.trim();
     }
 
     fn writable(v: *Volume) Error!void {
-        try v.readable();
+        if (v.isFailed()) return error.Failed;
+        v.tree.trim();
         if (v.read_only) return error.ReadOnly;
+    }
+
+    /// With `shared_readers`: the tree has more nodes in memory than it
+    /// keeps, and `trim` (with no reader in) would let some go.
+    pub fn wantsTrim(v: *const Volume) bool {
+        return v.tree.wantsTrim();
+    }
+
+    /// Let go of old nodes now (`Tree.trim`): with no other call in.
+    pub fn trim(v: *Volume) void {
+        v.tree.trim();
+    }
+
+    /// Readers in parallel from now on (`shared_readers`).
+    pub fn shareReaders(v: *Volume) void {
+        v.shared_readers = true;
+        v.tree.shared = true;
     }
 
     /// Room for changing `items` tree items and `extra` more blocks (data,
@@ -548,7 +608,7 @@ pub const Volume = struct {
 
     /// The operation began changing the transaction and then failed.
     fn fail(v: *Volume, e: Error) Error {
-        v.failed = true;
+        @atomicStore(bool, &v.failed, true, .release);
         return e;
     }
 
@@ -573,6 +633,13 @@ pub const Volume = struct {
         i.encode(&b);
         try v.tree.put(inodeKey(ino), &b);
         v.changed = true;
+        if (v.inode_hook) |h| h.changed(h.ctx, ino, i);
+    }
+
+    /// Remove inode `ino`'s item.
+    noinline fn deleteInode(v: *Volume, ino: u64) Error!void {
+        if (v.inode_hook) |h| h.changed(h.ctx, ino, null);
+        try v.deleteItem(inodeKey(ino));
     }
 
     noinline fn dirInode(v: *Volume, dir: u64, out: *Inode) Error!void {
@@ -896,7 +963,7 @@ pub const Volume = struct {
     /// Remove the inode `ino` (`i`) and its data.
     fn removeInode(v: *Volume, ino: u64, i: *Inode) Error!void {
         if (i.fileType().hasData()) try v.dropBlocksFrom(ino, i, 0);
-        try v.deleteItem(inodeKey(ino));
+        try v.deleteInode(ino);
         v.inodes -= 1;
     }
 
@@ -958,7 +1025,7 @@ pub const Volume = struct {
 
     fn rmdirInner(v: *Volume, dir: u64, d: *Inode, e: Found) Error!void {
         try v.deleteItem(.{ .ino = dir, .kind = @backingInt(Kind.dirent), .off = e.pos });
-        try v.deleteItem(inodeKey(e.ino));
+        try v.deleteInode(e.ino);
         v.inodes -= 1;
         d.size -= 1;
         d.nlink -= 1;
@@ -1046,7 +1113,7 @@ pub const Volume = struct {
     noinline fn dropReplaced(v: *Volume, t: Found, new_dir: u64) Error!void {
         var ti: Inode = undefined;
         if (t.type == .directory) {
-            try v.deleteItem(inodeKey(t.ino));
+            try v.deleteInode(t.ino);
             v.inodes -= 1;
             try v.dirChanged(new_dir, 0, -1);
         } else {
@@ -1108,7 +1175,7 @@ pub const Volume = struct {
         return .{ .ino = ino, .kind = @backingInt(Kind.extent), .off = fblock };
     }
 
-    const Located = struct { fstart: u64, ext: Extent };
+    pub const Located = struct { fstart: u64, ext: Extent };
 
     /// The extent of `ino` that holds file block `fb`, if any. It starts
     /// at most `MAX_EXTENT - 1` blocks before, so few are looked at.
@@ -1133,39 +1200,48 @@ pub const Volume = struct {
         v.changed = true;
     }
 
-    /// Read file block `fb` of `ino` into `buf`, checked against its
-    /// extent's checksum; a hole reads as zeroes.
-    fn readFileBlock(v: *Volume, ino: u64, fb: u64, buf: *[BLOCK]u8) Error!void {
+    /// Read file block `fb` of `ino` into `buf` from `dev`, checked
+    /// against its extent's checksum; a hole reads as zeroes. The block
+    /// it was read from is returned (null for a hole).
+    fn readFileBlock(v: *Volume, ino: u64, fb: u64, buf: *[BLOCK]u8, hint: *ExtentHint, dev: *const block.Device) Error!?u64 {
         // The extent found for the block before, if this one is in it and
         // the tree has not changed since: a file read block after block
         // walks the tree once an extent (64 blocks), not once a block.
-        const known = v.last_extent_ino == ino and v.last_extent_changes == v.tree.changes and
-            fb >= v.last_extent.fstart and fb < v.last_extent.fstart + v.last_extent.ext.count;
+        const known = hint.ino == ino and hint.changes == v.tree.changes and
+            fb >= hint.loc.fstart and fb < hint.loc.fstart + hint.loc.ext.count;
         if (!known) {
-            v.last_extent_ino = 0;
-            if (!try v.findExtent(ino, fb, &v.last_extent)) {
+            hint.ino = 0;
+            if (!try v.findExtent(ino, fb, &hint.loc)) {
                 @memset(buf, 0);
-                return;
+                return null;
             }
-            v.last_extent_ino = ino;
-            v.last_extent_changes = v.tree.changes;
+            hint.ino = ino;
+            hint.changes = v.tree.changes;
         }
-        const loc = &v.last_extent;
+        const loc = &hint.loc;
         const k: usize = @intCast(fb - loc.fstart);
-        try v.readBlock(loc.ext.start + k, buf);
+        const at = loc.ext.start + k;
+        if (at >= v.sb.layout.blocks) return error.Corrupt;
+        dev.read(at * v.per_block, v.per_block, buf) catch return error.Io;
         if (format.crc(buf) != loc.ext.csums[k]) return error.Corrupt;
-        v.data_block_read = loc.ext.start + k;
+        return at;
     }
 
     /// File block `fb` of the file `ino`, whole, into `buf`: zeroes for a
-    /// hole or past the end. For a caller that knows `ino` is a file it
-    /// holds and keeps its size itself (the kernel's cache of the file's
-    /// pages, filling one): nothing but the block's extent is looked up,
-    /// and the path is short (it lies under a `read`, a page fault or an
-    /// `execve`, and above the device's own reading).
-    pub fn readBlockOfFile(v: *Volume, ino: u64, fb: u64, buf: *[BLOCK]u8) Error!void {
+    /// hole or past the end; the volume's block it was read from returned
+    /// (null for a hole), for a caller that keeps the file's data itself
+    /// and need not have it kept as the device's as well. For a caller
+    /// that knows `ino` is a file it holds and keeps its size itself (the
+    /// kernel's cache of the file's pages, filling one): nothing but the
+    /// block's extent is looked up, `hint` (the caller's, for this file)
+    /// remembering it, and the path is short (it lies under a `read`, a
+    /// page fault or an `execve`, and above the device's own reading).
+    /// `quiet`: the block was read ahead for it, and is read from
+    /// `quiet_dev`.
+    pub fn readBlockOfFile(v: *Volume, ino: u64, fb: u64, buf: *[BLOCK]u8, hint: *ExtentHint, quiet: bool) Error!?u64 {
         try v.readable();
-        return v.readFileBlock(ino, fb, buf);
+        const dev = if (quiet) if (v.quiet_dev) |*q| q else &v.dev else &v.dev;
+        return v.readFileBlock(ino, fb, buf, hint, dev);
     }
 
     /// A piece of a file on the volume: `count` blocks from `start`.
@@ -1190,19 +1266,16 @@ pub const Volume = struct {
         return if (piece.count == 0) null else piece;
     }
 
-    /// The volume's block the last read of a file's block came from, if
-    /// one has since `takeDataBlockRead` was last asked: for a caller
-    /// that keeps the file's data itself (the kernel's cache of the
-    /// file's pages) and need not have it kept as the device's as well.
-    pub fn takeDataBlockRead(v: *Volume) ?u64 {
-        const b = v.data_block_read;
-        v.data_block_read = null;
-        return b;
-    }
+    /// What `readData` reads with: a block for a piece of one, and where
+    /// its extent was, its own (readers may be in at once).
+    const ReadScratch = struct { block: [BLOCK]u8, hint: ExtentHint };
 
     fn readData(v: *Volume, ino: u64, i: *const Inode, offset: u64, buf: []u8) Error!usize {
         if (offset >= i.size) return 0;
         const n: usize = @intCast(@min(buf.len, i.size - offset));
+        const s = try v.gpa.create(ReadScratch);
+        defer v.gpa.destroy(s);
+        s.hint = .{};
         var done: usize = 0;
         while (done < n) {
             const at = offset + done;
@@ -1210,10 +1283,10 @@ pub const Volume = struct {
             const len = @min(n - done, BLOCK - in_block);
             if (len == BLOCK) {
                 // A whole block: read where it is wanted, not copied.
-                try v.readFileBlock(ino, at / BLOCK, buf[done..][0..BLOCK]);
+                _ = try v.readFileBlock(ino, at / BLOCK, buf[done..][0..BLOCK], &s.hint, &v.dev);
             } else {
-                try v.readFileBlock(ino, at / BLOCK, v.buf2);
-                @memcpy(buf[done..][0..len], v.buf2[in_block..][0..len]);
+                _ = try v.readFileBlock(ino, at / BLOCK, &s.block, &s.hint, &v.dev);
+                @memcpy(buf[done..][0..len], s.block[in_block..][0..len]);
             }
             done += len;
         }
@@ -1241,7 +1314,7 @@ pub const Volume = struct {
         const b = v.buf2;
         if (at != 0 or data.len != BLOCK) {
             // Only what the file holds is read: past its end is zeroes.
-            if (fb * BLOCK < i.size) try v.readFileBlock(ino, fb, b) else @memset(b, 0);
+            if (fb * BLOCK < i.size) _ = try v.readFileBlock(ino, fb, b, &v.hint, &v.dev) else @memset(b, 0);
         }
         @memcpy(b[at..][0..data.len], data);
         const nb = try v.space.allocBlock();
@@ -1441,7 +1514,7 @@ pub const Volume = struct {
         var loc: Located = undefined;
         if (!try v.findExtent(ino, keep - 1, &loc)) return; // a hole: zeroes already
         const b = v.buf;
-        try v.readFileBlock(ino, keep - 1, b);
+        _ = try v.readFileBlock(ino, keep - 1, b, &v.hint, &v.dev);
         @memset(b[tail..], 0);
         _ = size;
         const nb = try v.space.allocBlock();
