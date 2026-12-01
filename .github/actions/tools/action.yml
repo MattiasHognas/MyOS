@@ -1,0 +1,150 @@
+# The caches of CI's tools, in one place: their paths and keys, and
+# restoring them. The setup job (`tools` in ci.yml) looks them up
+# (lookup-only), builds what is missing and saves it under the key and
+# path given here; every other job restores what it needs. A cache missing
+# there is a bug or an evicted cache, not something to build again in
+# parallel: the job fails, saying which (run the workflow's failed jobs
+# again, which runs the setup job first).
+#
+# The keys are on what the contents follow from: tools.versions (every
+# version and checksum) and the script that makes each.
+name: CI tools
+description: Restore (or only look up) the CI caches of the tools MyOS is built and tested with.
+inputs:
+  tools:
+    description: >-
+      The caches, separated by spaces: zig limine qemu xorriso kcov sysroot
+      fixtures debs.
+    required: true
+  lookup-only:
+    description: >-
+      "true": only look the caches up (outputs <tool>-hit and <tool>-key),
+      do not restore or fail. Otherwise each is restored, a miss fails the
+      job, and the tools are put on PATH (and the packages installed).
+    required: false
+    default: "false"
+outputs:
+  zig-hit: { description: "Zig toolchain cached", value: "${{ steps.zig.outputs.cache-hit }}" }
+  zig-key: { description: "its key", value: "${{ steps.zig.outputs.cache-primary-key }}" }
+  limine-hit: { description: "Limine cached", value: "${{ steps.limine.outputs.cache-hit }}" }
+  limine-key: { description: "its key", value: "${{ steps.limine.outputs.cache-primary-key }}" }
+  qemu-hit: { description: "QEMU cached", value: "${{ steps.qemu.outputs.cache-hit }}" }
+  qemu-key: { description: "its key", value: "${{ steps.qemu.outputs.cache-primary-key }}" }
+  xorriso-hit: { description: "xorriso cached", value: "${{ steps.xorriso.outputs.cache-hit }}" }
+  xorriso-key: { description: "its key", value: "${{ steps.xorriso.outputs.cache-primary-key }}" }
+  kcov-hit: { description: "kcov cached", value: "${{ steps.kcov.outputs.cache-hit }}" }
+  kcov-key: { description: "its key", value: "${{ steps.kcov.outputs.cache-primary-key }}" }
+  sysroot-hit: { description: "C library cached", value: "${{ steps.sysroot.outputs.cache-hit }}" }
+  sysroot-key: { description: "its key", value: "${{ steps.sysroot.outputs.cache-primary-key }}" }
+  fixtures-hit: { description: "test fixtures cached", value: "${{ steps.fixtures.outputs.cache-hit }}" }
+  fixtures-key: { description: "its key", value: "${{ steps.fixtures.outputs.cache-primary-key }}" }
+  debs-hit: { description: "Ubuntu packages cached", value: "${{ steps.debs.outputs.cache-hit }}" }
+  debs-key: { description: "its key", value: "${{ steps.debs.outputs.cache-primary-key }}" }
+runs:
+  using: composite
+  steps:
+    # The Zig toolchain (scripts/install-zig.sh). The release job, which
+    # runs on main without this action, uses the same key.
+    - id: zig
+      if: contains(format(' {0} ', inputs.tools), ' zig ')
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ runner.temp }}/zig
+        key: zig-toolchain-${{ runner.os }}-${{ hashFiles('tools.versions') }}
+        lookup-only: ${{ inputs.lookup-only }}
+        fail-on-cache-miss: ${{ inputs.lookup-only != 'true' }}
+
+    # Limine's binary release with its host tool built (scripts/install-limine.sh).
+    - id: limine
+      if: contains(format(' {0} ', inputs.tools), ' limine ')
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ runner.temp }}/limine
+        key: limine-ubuntu-24.04-${{ hashFiles('tools.versions', 'scripts/install-limine.sh') }}
+        lookup-only: ${{ inputs.lookup-only }}
+        fail-on-cache-miss: ${{ inputs.lookup-only != 'true' }}
+
+    # QEMU and xorriso, built from pinned source releases (Ubuntu's
+    # packages are older).
+    - id: qemu
+      if: contains(format(' {0} ', inputs.tools), ' qemu ')
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ runner.temp }}/qemu
+        key: qemu-ubuntu-24.04-${{ hashFiles('tools.versions', 'scripts/install-qemu.sh') }}
+        lookup-only: ${{ inputs.lookup-only }}
+        fail-on-cache-miss: ${{ inputs.lookup-only != 'true' }}
+
+    - id: xorriso
+      if: contains(format(' {0} ', inputs.tools), ' xorriso ')
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ runner.temp }}/xorriso
+        key: xorriso-ubuntu-24.04-${{ hashFiles('tools.versions', 'scripts/install-xorriso.sh') }}
+        lookup-only: ${{ inputs.lookup-only }}
+        fail-on-cache-miss: ${{ inputs.lookup-only != 'true' }}
+
+    # kcov, built from a pinned release (Ubuntu 24.04 has no package).
+    - id: kcov
+      if: contains(format(' {0} ', inputs.tools), ' kcov ')
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ runner.temp }}/kcov
+        key: kcov-ubuntu-24.04-${{ hashFiles('tools.versions', 'scripts/install-kcov.sh') }}
+        lookup-only: ${{ inputs.lookup-only }}
+        fail-on-cache-miss: ${{ inputs.lookup-only != 'true' }}
+
+    # The C library dynamically linked test programs are loaded with
+    # (scripts/fetch-sysroot.sh: pinned Debian packages, checked by checksum).
+    - id: sysroot
+      if: contains(format(' {0} ', inputs.tools), ' sysroot ')
+      uses: actions/cache/restore@v6
+      with:
+        path: sysroot
+        key: sysroot-${{ hashFiles('scripts/fetch-sysroot.sh', 'tools/add-glibc/fetch.sh', 'tools/add-glibc/packages.txt') }}
+        lookup-only: ${{ inputs.lookup-only }}
+        fail-on-cache-miss: ${{ inputs.lookup-only != 'true' }}
+
+    # The test programs for Linux (tests/fixtures/build.sh), built with Go,
+    # .NET, Rust and Zig: kept until their sources, the script or the Zig
+    # version change.
+    - id: fixtures
+      if: contains(format(' {0} ', inputs.tools), ' fixtures ')
+      uses: actions/cache/restore@v6
+      with:
+        path: tests/fixtures/bin
+        key: fixtures-${{ hashFiles('tests/fixtures/src/**', 'tests/fixtures/build.sh', 'tests/fixtures/zig-link', 'tools.versions') }}
+        lookup-only: ${{ inputs.lookup-only }}
+        fail-on-cache-miss: ${{ inputs.lookup-only != 'true' }}
+
+    # The packages from Ubuntu the jobs run with (scripts/ci-debs.sh).
+    - id: debs
+      if: contains(format(' {0} ', inputs.tools), ' debs ')
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ runner.temp }}/debs
+        key: debs-ubuntu-24.04-${{ hashFiles('scripts/ci-debs.sh') }}
+        lookup-only: ${{ inputs.lookup-only }}
+        fail-on-cache-miss: ${{ inputs.lookup-only != 'true' }}
+
+    - name: Put the tools on PATH
+      if: inputs.lookup-only != 'true'
+      shell: bash
+      env:
+        TOOLS: ${{ inputs.tools }}
+      run: |
+        for tool in $TOOLS; do
+          case "$tool" in
+            zig) echo "$RUNNER_TEMP/zig" >>"$GITHUB_PATH" ;;
+            limine)
+              echo "$RUNNER_TEMP/limine" >>"$GITHUB_PATH"
+              echo "LIMINE=$RUNNER_TEMP/limine" >>"$GITHUB_ENV"
+              ;;
+            qemu) echo "$RUNNER_TEMP/qemu/bin" >>"$GITHUB_PATH" ;;
+            xorriso) echo "$RUNNER_TEMP/xorriso/bin" >>"$GITHUB_PATH" ;;
+            kcov) echo "$RUNNER_TEMP/kcov/bin" >>"$GITHUB_PATH" ;;
+            debs) bash scripts/ci-debs.sh install "$RUNNER_TEMP/debs" ;;
+            sysroot | fixtures) ;;
+            *) echo "unknown tool cache: $tool" >&2; exit 1 ;;
+          esac
+        done

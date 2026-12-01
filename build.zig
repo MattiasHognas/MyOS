@@ -276,13 +276,19 @@ pub fn build(b: *std.Build) void {
     const coverage_step = b.step("coverage", "Run host tests under kcov and write zig-out/coverage");
     coverage_step.dependOn(&install_coverage.step);
 
+    // The programs below run on the host (they make the test disk and
+    // check what the QEMU tests leave), built for this machine's OS and
+    // architecture but any x86-64 CPU, not this one's features: CI builds
+    // them in one job and runs them in others, on whatever CPU those get.
+    const tool_target = b.resolveTargetQuery(.{ .cpu_model = .baseline });
+
     // The host's end of the network tests (`tools/net-peer`): a program
     // for this machine, started by scripts/test-qemu.sh for each suite boot.
     const net_peer = b.addExecutable(.{
         .name = "net-peer",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/net-peer/main.zig"),
-            .target = b.graph.host,
+            .target = tool_target,
             .optimize = .ReleaseSafe,
         }),
     });
@@ -294,13 +300,13 @@ pub fn build(b: *std.Build) void {
         .name = "mkgpt",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/mkgpt/main.zig"),
-            .target = b.graph.host,
+            .target = tool_target,
             .optimize = .ReleaseSafe,
         }),
     });
     mkgpt.root_module.addImport("block", b.createModule(.{
         .root_source_file = b.path("src/kernel/block/core.zig"),
-        .target = b.graph.host,
+        .target = tool_target,
         .optimize = .ReleaseSafe,
     }));
     b.installArtifact(mkgpt);
@@ -309,14 +315,14 @@ pub fn build(b: *std.Build) void {
     // a tree of the host's files in it (`tools/mkfat`).
     const fat32_host = b.createModule(.{
         .root_source_file = b.path("src/kernel/fs/fat32.zig"),
-        .target = b.graph.host,
+        .target = tool_target,
         .optimize = .ReleaseSafe,
     });
     const mkfat = b.addExecutable(.{
         .name = "mkfat",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/mkfat/main.zig"),
-            .target = b.graph.host,
+            .target = tool_target,
             .optimize = .ReleaseSafe,
         }),
     });
@@ -327,18 +333,18 @@ pub fn build(b: *std.Build) void {
     // with the kernel's own myfs code (`src/kernel/fs/myfs/`).
     const tool_block = b.createModule(.{
         .root_source_file = b.path("src/kernel/block/core.zig"),
-        .target = b.graph.host,
+        .target = tool_target,
         .optimize = .ReleaseSafe,
     });
     const tool_myfs = b.createModule(.{
         .root_source_file = b.path("src/kernel/fs/myfs/core.zig"),
-        .target = b.graph.host,
+        .target = tool_target,
         .optimize = .ReleaseSafe,
     });
     tool_myfs.addImport("block", tool_block);
     const image_file = b.createModule(.{
         .root_source_file = b.path("tools/mkfs-myfs/file.zig"),
-        .target = b.graph.host,
+        .target = tool_target,
         .optimize = .ReleaseSafe,
     });
     image_file.addImport("block", tool_block);
@@ -348,7 +354,7 @@ pub fn build(b: *std.Build) void {
             .name = t[0],
             .root_module = b.createModule(.{
                 .root_source_file = b.path(t[1]),
-                .target = b.graph.host,
+                .target = tool_target,
                 .optimize = .ReleaseSafe,
             }),
         });
@@ -365,13 +371,13 @@ pub fn build(b: *std.Build) void {
         .name = "crash-replay",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/crash-replay/main.zig"),
-            .target = b.graph.host,
+            .target = tool_target,
             .optimize = .ReleaseSafe,
         }),
     });
     crash_replay.root_module.addImport("crash_record", b.createModule(.{
         .root_source_file = b.path("tests/kernel/crash_record.zig"),
-        .target = b.graph.host,
+        .target = tool_target,
         .optimize = .ReleaseSafe,
     }));
     // With `--myfs`, the myfs volume's record: checked with myfs's own
@@ -380,7 +386,7 @@ pub fn build(b: *std.Build) void {
     crash_replay.root_module.addImport("myfs", tool_myfs);
     crash_replay.root_module.addImport("myfs_persist", b.createModule(.{
         .root_source_file = b.path("tests/kernel/myfs_persist.zig"),
-        .target = b.graph.host,
+        .target = tool_target,
         .optimize = .ReleaseSafe,
     }));
     b.installArtifact(crash_replay);
@@ -392,13 +398,13 @@ pub fn build(b: *std.Build) void {
         .name = "mkerofs",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/mkerofs/main.zig"),
-            .target = b.graph.host,
+            .target = tool_target,
             .optimize = .ReleaseSafe,
         }),
     });
     mkerofs.root_module.addImport("erofs", b.createModule(.{
         .root_source_file = b.path("src/kernel/fs/erofs.zig"),
-        .target = b.graph.host,
+        .target = tool_target,
         .optimize = .ReleaseSafe,
     }));
     b.installArtifact(mkerofs);

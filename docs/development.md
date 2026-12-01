@@ -65,7 +65,8 @@ with `tests/fixtures/build.sh`, using whatever of zig, gcc, rustc (with the
 `x86_64-unknown-linux-musl` target), cargo, go and the .NET SDK this
 machine has, and only when their sources or the toolchains changed. A
 program whose toolchain is missing is left out, and the kernel test for
-it says it was skipped.
+it says it was skipped. (`MYOS_FIXTURES_PREBUILT=1` takes `tests/fixtures/bin` as it
+is, without building: CI builds the fixtures once, in its tools job.)
 
 To run a program of your own, published elsewhere, put its folder under
 a directory and name that directory when building the image:
@@ -618,7 +619,7 @@ a busy development machine.
 | `scripts/` | Build, run, test, release, CI install scripts and the GDB setup |
 | `VERSION` | `<major>.<minor>` of the next release (see [releases](#releases)) |
 | `linker.ld`, `limine.conf` | Kernel link layout (a position-independent executable linked at 0xffffffff80000000) and boot menu, which turns on KASLR |
-| `.github/workflows/ci.yml` | CI (see [testing](testing.md#ci)) |
+| `.github/workflows/ci.yml`, `.github/actions/tools/` | CI, and the keys of its tool caches (see [testing](testing.md#ci)) |
 
 How the parts work together, the boot order and the layout of the address
 space are in [architecture](architecture.md).
@@ -696,7 +697,7 @@ for gets a private number.
 
 Every push to `main` is released automatically by the `release` job in
 `.github/workflows/ci.yml`. Changes to code reach `main` through pull
-requests, whose checks are the three build-and-test jobs; a change of
+requests, whose checks are the host, build and QEMU jobs ([CI](testing.md#ci)); a change of
 documentation alone may be pushed directly, and is released all the same.
 Nothing is tagged by hand.
 

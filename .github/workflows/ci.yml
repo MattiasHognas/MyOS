@@ -3,7 +3,8 @@ name: CI
 # The tests run on pull requests: everything reaches main through one, so
 # what is on main has been built and tested as the pull request's merge
 # with main. A push to main (a merged pull request) only makes the
-# release; it does not build and test the same thing again. (A pull
+# release (and refreshes the tool caches, which pull requests share); it
+# does not build and test the same thing again. (A pull
 # request is tested against main as it was when its checks ran: bring its
 # branch up to date before merging if main has moved since.)
 on:
@@ -22,22 +23,291 @@ permissions:
 
 env:
   # The tool versions are in tools.versions: the install scripts install
-  # them, and scripts/check-tools.sh (run by every build and test step)
+  # them, and scripts/check-tools.sh (run by every job that uses a tool)
   # fails the job if a tool on PATH is any other version. The caches of
   # the tools are keyed on that file, so changing any version there
-  # rebuilds them all once.
+  # rebuilds them all once, in the tools job.
   # One Zig cache directory per job, saved and restored by actions/cache.
   ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
   ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
 
+# The jobs of a pull request (docs/testing.md#ci has the times and how to
+# run one part again):
+#
+#   tools ──┬── host-tests
+#           ├── coverage
+#           └── build (Debug, ReleaseSafe, ReleaseFast)
+#                 └── qemu (each mode × tests, tests_smp, tests_kvm, others)
+#
+# The tools are made once, by the first job, and the others only restore
+# them. Each mode is built once and its test image booted in four jobs at
+# once: the three long suites one to a job (they time things, and a busy
+# runner would show in them) and everything else in the fourth.
 jobs:
-  build-and-test:
-    name: Build and test (${{ matrix.optimize }})
+  # Every tool cache, looked up and, where it is missing, made and saved;
+  # the other jobs only restore them (.github/actions/tools, where the keys
+  # are), so a new tool version is built once, not by every job at once.
+  # It also runs on a push to main: caches saved there are the ones every
+  # pull request can restore (a pull request's own are its alone).
+  tools:
+    name: Tools
+    runs-on: ubuntu-24.04
+    # (Warm, a few seconds of lookups. Cold, QEMU takes several minutes to
+    # build, and kcov and the fixtures a few each.)
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Look up the caches
+        id: cached
+        uses: ./.github/actions/tools
+        with:
+          tools: zig limine qemu xorriso kcov sysroot fixtures debs
+          lookup-only: "true"
+
+      # What building QEMU and kcov needs, only when one of them is to be
+      # built: each package fetched is a chance for a mirror to fail the job
+      # (2026-12-01: libslirp-dev, twice), and apt tries a fetch again
+      # before giving up.
+      - name: Install the packages QEMU and kcov are built with
+        if: steps.cached.outputs.qemu-hit != 'true' || steps.cached.outputs.kcov-hit != 'true'
+        env:
+          QEMU_CACHED: ${{ steps.cached.outputs.qemu-hit }}
+          KCOV_CACHED: ${{ steps.cached.outputs.kcov-hit }}
+        run: |
+          apt_opts=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30)
+          packages=()
+          if [[ "$QEMU_CACHED" != true ]]; then
+            packages+=(ninja-build pkg-config python3-venv libglib2.0-dev libpixman-1-dev libslirp-dev)
+          fi
+          if [[ "$KCOV_CACHED" != true ]]; then
+            packages+=(cmake binutils-dev libssl-dev libcurl4-openssl-dev libelf-dev zlib1g-dev libdw-dev libiberty-dev)
+          fi
+          sudo apt-get "${apt_opts[@]}" update
+          sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends "${packages[@]}"
+
+      # Also when only the fixtures are to be built: they are built with it.
+      - name: Install Zig
+        if: steps.cached.outputs.zig-hit != 'true' || steps.cached.outputs.fixtures-hit != 'true'
+        run: |
+          scripts/install-zig.sh "$RUNNER_TEMP/zig"
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+
+      - name: Save Zig
+        if: steps.cached.outputs.zig-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/zig
+          key: ${{ steps.cached.outputs.zig-key }}
+
+      - name: Install Limine
+        if: steps.cached.outputs.limine-hit != 'true'
+        run: scripts/install-limine.sh "$RUNNER_TEMP/limine"
+
+      - name: Save Limine
+        if: steps.cached.outputs.limine-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/limine
+          key: ${{ steps.cached.outputs.limine-key }}
+
+      - name: Build QEMU
+        if: steps.cached.outputs.qemu-hit != 'true'
+        run: scripts/install-qemu.sh "$RUNNER_TEMP/qemu"
+
+      - name: Save QEMU
+        if: steps.cached.outputs.qemu-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/qemu
+          key: ${{ steps.cached.outputs.qemu-key }}
+
+      - name: Build xorriso
+        if: steps.cached.outputs.xorriso-hit != 'true'
+        run: scripts/install-xorriso.sh "$RUNNER_TEMP/xorriso"
+
+      - name: Save xorriso
+        if: steps.cached.outputs.xorriso-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/xorriso
+          key: ${{ steps.cached.outputs.xorriso-key }}
+
+      - name: Build kcov
+        if: steps.cached.outputs.kcov-hit != 'true'
+        run: scripts/install-kcov.sh "$RUNNER_TEMP/kcov"
+
+      - name: Save kcov
+        if: steps.cached.outputs.kcov-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/kcov
+          key: ${{ steps.cached.outputs.kcov-key }}
+
+      - name: Fetch sysroot
+        if: steps.cached.outputs.sysroot-hit != 'true'
+        run: scripts/fetch-sysroot.sh
+
+      - name: Save sysroot
+        if: steps.cached.outputs.sysroot-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: sysroot
+          key: ${{ steps.cached.outputs.sysroot-key }}
+
+      # The test programs for Linux are built from tests/fixtures/src with
+      # the toolchains below, here only: the build jobs take them as they
+      # are (MYOS_FIXTURES_PREBUILT) and need none of these toolchains.
+      - name: Set up Go
+        if: steps.cached.outputs.fixtures-hit != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: false
+
+      - name: Set up .NET
+        if: steps.cached.outputs.fixtures-hit != 'true'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Set up Rust
+        if: steps.cached.outputs.fixtures-hit != 'true'
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
+          rustup default stable
+
+      - name: Build fixtures
+        if: steps.cached.outputs.fixtures-hit != 'true'
+        run: tests/fixtures/build.sh
+
+      - name: Save fixtures
+        if: steps.cached.outputs.fixtures-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: tests/fixtures/bin
+          key: ${{ steps.cached.outputs.fixtures-key }}
+
+      - name: Fetch Ubuntu packages
+        if: steps.cached.outputs.debs-hit != 'true'
+        run: scripts/ci-debs.sh fetch "$RUNNER_TEMP/debs"
+
+      - name: Save Ubuntu packages
+        if: steps.cached.outputs.debs-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/debs
+          key: ${{ steps.cached.outputs.debs-key }}
+
+  # The host's unit tests and the other checks that do not depend on the
+  # kernel's build mode, once (until 2026-12-01 the unit tests ran in every
+  # build job). The coverage job does not stand in for this one: it runs
+  # an LLVM build of the same tests, not the one `zig build test-host`
+  # makes with Zig's own backend, and it does not block a merge.
+  host-tests:
+    name: Host tests
+    needs: tools
     if: github.event_name != 'push'
     runs-on: ubuntu-24.04
-    # (The Debug job took 23 minutes of 30 on 2026-11-30, with the
-    # runners busy: room, so that a slow runner is not a failed check.)
-    timeout-minutes: 45
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Restore tools
+        uses: ./.github/actions/tools
+        with:
+          tools: zig debs
+
+      - name: Check tool versions
+        run: scripts/check-tools.sh zig
+
+      # What is worth caching is what does not change between commits:
+      # compiler-rt, the build runner and unchanged programs (about 80 s when
+      # built from nothing). So the key is only the Zig version and
+      # build.zig: one cache per job, saved once, built from an empty
+      # directory (no fallback key), so it never accumulates old objects.
+      # Zig's cache is content-addressed, so a restored cache cannot give
+      # stale results.
+      - name: Cache Zig build cache
+        uses: actions/cache@v6
+        with:
+          path: .zig-cache
+          key: zig-build-${{ runner.os }}-host-${{ hashFiles('tools.versions', 'build.zig') }}
+
+      - name: Host unit tests
+        run: zig build test-host --summary all
+
+      - name: Model checks of the blocking protocols
+        run: zig build check-models --summary all
+
+      - name: Release version script tests
+        run: scripts/test-next-version.sh
+
+      - name: Stack frame check script tests
+        run: scripts/test-check-frames.sh
+
+      - name: Tool version check script tests
+        run: scripts/test-check-tools.sh
+
+  coverage:
+    name: Host test coverage
+    needs: tools
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # Coverage is informational; a kcov problem must not block merges.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Restore tools
+        uses: ./.github/actions/tools
+        with:
+          tools: zig kcov debs
+
+      # The cached kcov needs the shared libraries it was built against;
+      # the packages of scripts/ci-debs.sh are meant to be all of them. If
+      # they are not, they come from the mirror, as before 2026-12-01.
+      - name: Make sure kcov starts
+        run: |
+          if ! kcov --version; then
+            echo "warning: kcov does not start with the cached packages; installing its build packages from the mirror" >&2
+            sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update
+            sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
+              binutils-dev libssl-dev libcurl4-openssl-dev libelf-dev zlib1g-dev libdw-dev libiberty-dev
+          fi
+
+      - name: Check tool versions
+        run: scripts/check-tools.sh zig kcov
+
+      # Keyed like the build cache of the host-tests job (see there).
+      - name: Cache Zig build cache
+        uses: actions/cache@v6
+        with:
+          path: .zig-cache
+          key: zig-build-${{ runner.os }}-coverage-${{ hashFiles('tools.versions', 'build.zig') }}
+
+      - name: Run host tests under kcov
+        run: zig build coverage
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v7
+        with:
+          name: host-coverage
+          path: zig-out/coverage
+
+  # Each build mode built once, with the checks of its kernels, and packed
+  # for its QEMU jobs: the test image (os.iso, and the initrd tree it was
+  # made from, in which the checks look for the fixtures), the NVMe test
+  # disk, the programs the tests run on the host (net-peer, fsck-myfs,
+  # crash-replay) and the console font (for the add-glibc test's own
+  # builds). Tar keeps the file modes and the sparse disk.
+  build:
+    name: Build (${{ matrix.optimize }})
+    needs: tools
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -45,153 +315,110 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Cache Zig toolchain
-        uses: actions/cache@v6
+      - name: Restore tools
+        uses: ./.github/actions/tools
         with:
-          path: ${{ runner.temp }}/zig
-          key: zig-toolchain-${{ runner.os }}-${{ hashFiles('tools.versions') }}
+          tools: zig limine xorriso sysroot fixtures
 
-      - name: Install Zig
-        run: |
-          scripts/install-zig.sh "$RUNNER_TEMP/zig"
-          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+      # The builds check this themselves; as a step of its own, a wrong
+      # version is the first thing the log shows.
+      - name: Check tool versions
+        run: scripts/check-tools.sh zig limine xorriso
 
-      # What is worth caching is what does not change between commits:
-      # compiler-rt, the build runner and unchanged programs (about 80 s when
-      # built from nothing). The kernel is recompiled on every change anyway,
-      # in seconds. So the key is only the Zig version and build.zig: one
-      # cache per job, saved once, built from an empty directory (no fallback
-      # key), so it never accumulates old objects. Zig's cache is
-      # content-addressed, so a restored cache cannot give stale results.
+      - name: Fetch console font
+        run: scripts/fetch-font.sh
+
+      # Keyed like the build cache of the host-tests job (see there); the
+      # kernel is recompiled on every change anyway, in seconds.
       - name: Cache Zig build cache
         uses: actions/cache@v6
         with:
           path: .zig-cache
           key: zig-build-${{ runner.os }}-${{ matrix.optimize }}-${{ hashFiles('tools.versions', 'build.zig') }}
 
-      # QEMU and xorriso are the versions MyOS is developed with, built from
-      # pinned source releases (Ubuntu's packages are older) and cached.
-      - name: Cache QEMU
-        id: qemu-cache
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/qemu
-          key: qemu-ubuntu-24.04-${{ hashFiles('tools.versions', 'scripts/install-qemu.sh') }}
+      - name: Build kernel, test kernel and apps
+        run: zig build install test-kernel -Doptimize=${{ matrix.optimize }}
 
-      - name: Cache xorriso
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/xorriso
-          key: xorriso-ubuntu-24.04-${{ hashFiles('tools.versions', 'scripts/install-xorriso.sh') }}
-
-      # From Ubuntu: binutils (objdump, for the stack frame check),
-      # dosfstools and mtools (the tests check the FAT32 volumes MyOS writes
-      # with fsck.fat and mdir), and the shared libraries the cached QEMU
-      # runs with. What building QEMU needs (the -dev packages, ninja) only
-      # when its cache missed: each package fetched is a chance for a mirror
-      # to fail the job (2026-12-01: libslirp-dev, twice), and apt tries a
-      # fetch again before giving up.
-      - name: Install QEMU, xorriso and binutils
-        env:
-          QEMU_CACHED: ${{ steps.qemu-cache.outputs.cache-hit }}
-        run: |
-          apt_opts=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30)
-          packages=(binutils dosfstools mtools libglib2.0-0t64 libpixman-1-0 libslirp0)
-          if [[ "$QEMU_CACHED" != true ]]; then
-            packages+=(ninja-build pkg-config python3-venv libglib2.0-dev libpixman-1-dev libslirp-dev)
-          fi
-          sudo apt-get "${apt_opts[@]}" update
-          sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends "${packages[@]}"
-          scripts/install-qemu.sh "$RUNNER_TEMP/qemu"
-          scripts/install-xorriso.sh "$RUNNER_TEMP/xorriso"
-          echo "$RUNNER_TEMP/qemu/bin" >> "$GITHUB_PATH"
-          echo "$RUNNER_TEMP/xorriso/bin" >> "$GITHUB_PATH"
-
-      - name: Install Limine
-        run: |
-          scripts/install-limine.sh "$RUNNER_TEMP/limine"
-          echo "LIMINE=$RUNNER_TEMP/limine" >> "$GITHUB_ENV"
-          echo "$RUNNER_TEMP/limine" >> "$GITHUB_PATH"
-
-      # The builds and tests check this themselves; as a step of its own, a
-      # wrong version is the first thing the log shows.
-      - name: Check tool versions
-        run: scripts/check-tools.sh zig limine qemu xorriso
-
-      - name: Fetch console font
-        run: scripts/fetch-font.sh
-
-      # The C library dynamically linked test programs are loaded with
-      # (pinned Debian packages, checked by checksum).
-      - name: Cache sysroot
-        uses: actions/cache@v6
-        with:
-          path: sysroot
-          key: sysroot-${{ hashFiles('scripts/fetch-sysroot.sh', 'tools/add-glibc/fetch.sh', 'tools/add-glibc/packages.txt') }}
-
-      - name: Fetch sysroot
-        run: scripts/fetch-sysroot.sh
-
-      # The test programs for Linux are built from tests/fixtures/src with
-      # the toolchains below, and kept until their sources or the script
-      # change (the script also rebuilds when a toolchain's version does).
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.25"
-          cache: false
-
-      - name: Set up .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "10.0.x"
-
-      - name: Set up Rust
-        run: |
-          rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
-          rustup default stable
-
-      - name: Cache fixtures
-        uses: actions/cache@v6
-        with:
-          path: tests/fixtures/bin
-          key: fixtures-${{ hashFiles('tests/fixtures/src/**', 'tests/fixtures/build.sh', 'tests/fixtures/zig-link') }}
-
-      - name: Build fixtures
-        run: tests/fixtures/build.sh
-
-      - name: Build kernel and apps
-        run: zig build -Doptimize=${{ matrix.optimize }}
-
-      - name: Host unit tests
-        run: zig build test-host --summary all
-
-      - name: Model checks of the blocking protocols
-        if: matrix.optimize == 'Debug'
-        run: zig build check-models --summary all
-
-      - name: Release version script tests
-        if: matrix.optimize == 'Debug'
-        run: scripts/test-next-version.sh
-
-      - name: Stack frame check script tests
-        if: matrix.optimize == 'Debug'
-        run: scripts/test-check-frames.sh
-
-      - name: Tool version check script tests
-        if: matrix.optimize == 'Debug'
-        run: scripts/test-check-tools.sh
-
+      # objdump, for this check, is the runner's own (binutils).
       - name: Kernel stack frame sizes
         run: zig build check-frames -Doptimize=${{ matrix.optimize }}
 
       - name: Syscall dispatch is direct in the normal kernel
         run: zig build check-dispatch -Doptimize=${{ matrix.optimize }}
 
+      - name: Package the test image
+        env:
+          MYOS_FIXTURES_PREBUILT: "1"
+        run: scripts/build.sh --package-test
+
+      - name: Build documentation
+        if: matrix.optimize == 'Debug'
+        run: zig build docs
+
+      - name: Pack the build
+        run: |
+          tar -c --zstd --sparse -f "$RUNNER_TEMP/build.tar.zst" \
+            zig-out/bin zig-out/disk zig-out/test/os.iso zig-out/test/initrd src/assets/font.psf
+          ls -l "$RUNNER_TEMP/build.tar.zst"
+
+      - name: Upload the build
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-${{ matrix.optimize }}
+          path: ${{ runner.temp }}/build.tar.zst
+          if-no-files-found: error
+          compression-level: 0 # compressed already
+          retention-days: 7 # a failed QEMU job can be run again for a week
+
+  # The QEMU scenarios of one build mode, booted from its build job's test
+  # image without building anything (MYOS_TEST_PREBUILT): the long suites
+  # one to a job, and the rest in "others", with the KASLR check (which
+  # compares their boots) and, in Debug, the add-glibc test.
+  qemu:
+    name: QEMU ${{ matrix.part }} (${{ matrix.optimize }})
+    needs: build
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    # (The Debug suites take about 5 minutes; a boot that hangs is ended
+    # by scripts/test-qemu.sh after 10.)
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        optimize: [Debug, ReleaseSafe, ReleaseFast]
+        part: [tests, tests_smp, tests_kvm, others]
+    env:
+      ADD_GLIBC: ${{ matrix.optimize == 'Debug' && matrix.part == 'others' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # The add-glibc test builds a release image, so it needs what the
+      # build jobs need; the scenarios only QEMU and the host's packages.
+      - name: Restore tools
+        uses: ./.github/actions/tools
+        with:
+          tools: ${{ env.ADD_GLIBC == 'true' && 'qemu debs zig limine xorriso sysroot fixtures' || 'qemu debs' }}
+
+      - name: Check tool versions
+        run: scripts/check-tools.sh ${{ env.ADD_GLIBC == 'true' && 'qemu zig limine xorriso' || 'qemu' }}
+
+      - name: Download the build
+        uses: actions/download-artifact@v8
+        with:
+          name: build-${{ matrix.optimize }}
+          path: ${{ runner.temp }}
+
+      - name: Unpack the build
+        run: |
+          tar -x --zstd -f "$RUNNER_TEMP/build.tar.zst"
+          rm "$RUNNER_TEMP/build.tar.zst"
+
       # The hosted Linux runners have KVM; only the device's permissions
       # keep the runner's user from it. The scenario tests_kvm then runs
-      # on the runner's own CPU, whatever it is.
+      # on the runner's own CPU, whatever it is (and is skipped, saying so,
+      # where there is no KVM).
       - name: Enable KVM
+        if: matrix.part == 'tests_kvm'
         run: |
           if [ -e /dev/kvm ]; then
             echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -202,30 +429,43 @@ jobs:
           fi
 
       - name: QEMU integration tests
-        run: zig build test-qemu -Doptimize=${{ matrix.optimize }}
         env:
+          MYOS_TEST_PREBUILT: "1"
           MYOS_SIMULATE_FAILURE: ${{ inputs.simulate_failure }}
+          PART: ${{ matrix.part }}
+        run: |
+          if [[ "$PART" == others ]]; then
+            scripts/test-qemu.sh --except tests tests_smp tests_kvm
+          else
+            scripts/test-qemu.sh "$PART"
+          fi
+
+      # Keyed like the build cache of the host-tests job (see there).
+      - name: Cache Zig build cache
+        if: env.ADD_GLIBC == 'true'
+        uses: actions/cache@v6
+        with:
+          path: .zig-cache
+          key: zig-build-${{ runner.os }}-add-glibc-${{ hashFiles('tools.versions', 'build.zig') }}
 
       # A release image, the C library added to it as a user adds it, and
       # a dynamically linked program run in both.
       - name: add-glibc on a release image
-        if: matrix.optimize == 'Debug'
+        if: env.ADD_GLIBC == 'true'
         run: tools/add-glibc/test.sh
-
-      - name: Build documentation
-        if: matrix.optimize == 'Debug'
-        run: zig build docs
 
       - name: Upload serial logs
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: serial-logs-${{ matrix.optimize }}
-          path: zig-out/test/*/serial*.log
+          name: serial-logs-${{ matrix.optimize }}-${{ matrix.part }}
+          path: |
+            zig-out/test/*/serial*.log
+            zig-out/test/add-glibc/*.log
           if-no-files-found: ignore
 
   # Every push to main (a merged pull request, whose checks were the
-  # build-and-test jobs above) becomes a GitHub release: tag
+  # jobs above) becomes a GitHub release: tag
   # v<major>.<minor>.<patch>, with the bootable ISO, the kernel ELF
   # (symbols) and checksums attached. <major>.<minor> comes from the
   # VERSION file, <patch> counts up automatically (scripts/next-version.sh).
@@ -350,59 +590,3 @@ jobs:
             --generate-notes \
             "${prerelease[@]}"
 
-  coverage:
-    name: Host test coverage
-    if: github.event_name != 'push'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    # Coverage is informational; a kcov problem must not block merges.
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Cache Zig toolchain
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/zig
-          key: zig-toolchain-${{ runner.os }}-${{ hashFiles('tools.versions') }}
-
-      - name: Install Zig
-        run: |
-          scripts/install-zig.sh "$RUNNER_TEMP/zig"
-          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
-
-      # Keyed like the build cache of the build-and-test jobs (see there).
-      - name: Cache Zig build cache
-        uses: actions/cache@v6
-        with:
-          path: .zig-cache
-          key: zig-build-${{ runner.os }}-coverage-${{ hashFiles('tools.versions', 'build.zig') }}
-
-      - name: Cache kcov
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/kcov
-          key: kcov-ubuntu-24.04-${{ hashFiles('tools.versions', 'scripts/install-kcov.sh') }}
-
-      # Ubuntu 24.04 has no kcov package, so build a pinned release, unless
-      # the cache already has it. The packages are installed either way: the
-      # cached binary needs their shared libraries.
-      - name: Install kcov
-        run: |
-          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update
-          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y --no-install-recommends cmake binutils-dev \
-            libssl-dev libcurl4-openssl-dev libelf-dev zlib1g-dev libdw-dev libiberty-dev
-          scripts/install-kcov.sh "$RUNNER_TEMP/kcov"
-          echo "$RUNNER_TEMP/kcov/bin" >> "$GITHUB_PATH"
-
-      - name: Check tool versions
-        run: scripts/check-tools.sh zig kcov
-
-      - name: Run host tests under kcov
-        run: zig build coverage
-
-      - name: Upload coverage report
-        uses: actions/upload-artifact@v7
-        with:
-          name: host-coverage
-          path: zig-out/coverage
