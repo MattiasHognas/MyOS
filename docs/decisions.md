@@ -182,6 +182,27 @@ A decision that is changed is changed here too, with the date and why.
   (sockets, pipes, files, the disk, with `epoll` and `poll` on top), not
   in parts (2026-11-30). Sized then: about 15 000 lines in 15 files and 60
   to 70 places that wait. The page cache's writing side comes with it.
+  Built 2026-12-01 (the writing side not yet), as decided while building:
+  - **Two kinds of request.** One that moves bytes (a pipe's, an
+    eventfd's) is ended by the other side with the bytes moved, so a
+    signal that comes at the same moment never loses them; one that waits
+    for readiness (a socket, the terminal, `epoll_wait`, `poll`) ends with
+    "something changed" and the call looks again. Sockets' calls stay of
+    the second kind: their receive paths (`MSG_PEEK`, `MSG_WAITALL`, the
+    low-water mark, the window opened by a read) are the call's, not the
+    segment's.
+  - **`ended` after the callback**, so a submitter that lost the race to
+    cancel waits out the callback before its frame goes (the `WakeTimer`
+    rule, modelled in `tests/models/request.zig`).
+  - **A disk command's callback runs after the queue's lock is let go**
+    (the page cache's lock ranks before it); a command nobody waits for
+    has its timeout watched by a thread of the driver's, which runs only
+    while there are such commands; a command a reset ended is sent again
+    by the reset before anything else starts.
+  - **The cache's hash chains get locks of their own**, 64 of them, and a
+    read of cached pages takes only its chain's (rather than a lookup
+    with no lock, which would need a way to free entries safely that the
+    kernel does not have).
 - **Views that move, and mounts into one view, come with the profiles**
   (2026-11-30), which are what will use them.
 - **A research session comes before any graphics work** (2026-11-27):

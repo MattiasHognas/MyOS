@@ -278,7 +278,8 @@ disassembly. The limits can be changed with `MYOS_FRAME_HARD_LIMIT`,
 ## Model checks
 
 The kernel's blocking protocols (sleeping and waking, the context switch
-and idling, timeouts, the mutex) are checked as models before they are
+and idling, timeouts, the mutex, a request ended while its submitter
+cancels it) are checked as models before they are
 relied on with several CPUs. A model
 describes a protocol as a handful of variables and steps;
 `tools/modelcheck/modelcheck.zig` tries the steps in every order they can

@@ -8,7 +8,10 @@
 //! `unwatch`); the object calls `Source.changed` when it may have become
 //! readable or writable or hung up, which wakes the waiters hooked to it
 //! and no others (Linux's poll table on each object's wait queue). A
-//! woken waiter looks at what it watches again.
+//! waiter is a request of the completion core (`io.zig`): the first of
+//! its objects to change ends it (by compare-and-swap, so once), and the
+//! woken waiter looks at what it watches again; a change that comes as
+//! the wait gives up (its time, a signal) counts as one.
 //!
 //! `changed` takes no lock when nobody waits on the object: it moves the
 //! object's sequence on (a full fence) and then looks whether there are

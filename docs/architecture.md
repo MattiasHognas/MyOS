@@ -155,7 +155,11 @@ whichever address space is loaded. Read: `src/kernel/thread.zig`,
 `src/arch/x86_64/context.zig`.
 
 **Waiting and time.** Spinlocks, wait queues, mutexes and timers; the rules
-for using them and for several CPUs. Each CPU's timer is one-shot: at most
+for using them and for several CPUs. I/O waits are requests that end in a
+callback (the completion core, `src/kernel/io_core.zig`, `io.zig`): a call
+on a pipe, a socket, the terminal, `poll`, `epoll_wait` or the disk hands
+the object a request and waits for it to end ([concurrency and
+locking](locking.md#requests-and-completions)). Each CPU's timer is one-shot: at most
 a tick away while it runs threads, not at all while a thread runs alone
 on it, and at the first kernel timer while it idles (CPU 0 keeps the
 kernel's timers). The clock is the TSC where it is invariant, else the
@@ -217,16 +221,18 @@ node in `/dev`) behind one interface, and one page cache in front of
 them: the devices' blocks and every regular file's pages, read ahead by
 file, written back by a thread and by `fsync`, with errors that stick;
 mapped pages are taken back out of the page tables when the cache is
-full. Requests of many pages go to the disk from a pool of I/O threads,
-several commands in flight from each. The system can boot with an EROFS
+full. Requests of many pages are started by a pool of I/O threads and
+ended by the disk's interrupt through their callbacks, so no thread waits
+for one; a read of pages the cache has takes none of its global lock. The system can boot with an EROFS
 image on the disk as its root and a myfs volume as its writable state
 (`src/kernel/fs/sysdisk.zig`). Read: [persistence](persistence.md),
 `src/kernel/block/`, `src/kernel/pagecache_core.zig`, `pagecache.zig`.
 
 **Devices.** Serial port, framebuffer console, PS/2 keyboard, HPET, local
 APIC (x2APIC where the CPU has it) and I/O APIC, PCI with MSI-X, virtio-net, and NVMe (a queue pair per CPU,
-completions by interrupt, commands retried and the controller reset as
-Linux does). Read: `src/drivers/`,
+completions by interrupt that end the requests through their callbacks,
+commands retried and the controller reset as Linux does, a watchdog for
+the commands nobody waits for). Read: `src/drivers/`,
 `src/arch/x86_64/apic.zig`, `src/firmware/acpi.zig`.
 
 **Hardening.** What limits a bug or an attacker: SMEP, SMAP and UMIP
