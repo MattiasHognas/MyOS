@@ -1605,3 +1605,87 @@ test "a file read in sequence has its pages' blocks read ahead where they are, a
     c.discard(&dev);
     try expectEqual(0, c.env.pages);
 }
+
+// ---- Several requests in flight from one thread (`performMany`)
+
+var many_scratch: [Cache.MANY * pc.MAX_RUN]*pc.Page = undefined;
+var many_in_flight: usize = 0;
+var many_peak: usize = 0;
+/// A request from this page is not started; one from this page fails
+/// when it is waited for.
+var many_refuse: ?u64 = null;
+var many_fail: ?u64 = null;
+
+/// Started: noted, and done only when it is waited for (so what was
+/// started together is seen to be in flight together).
+fn manyStart(_: *anyopaque, first: u64, pages: []const *const pc.Page, writing: bool, p: *pc.Pending) pc.IoError!void {
+    if (many_refuse == first) return error.NoDevice;
+    p.words = .{ first, pages.len, @intFromBool(writing), @intFromPtr(pages.ptr), 0, 0, 0, 0 };
+    many_in_flight += 1;
+    many_peak = @max(many_peak, many_in_flight);
+}
+
+fn manyFinish(ctx: *anyopaque, p: *pc.Pending) pc.IoError!void {
+    many_in_flight -= 1;
+    if (many_fail == p.words[0]) return error.Io;
+    const pages = @as([*]const *const pc.Page, @ptrFromInt(p.words[3]))[0..p.words[1]];
+    if (p.words[2] != 0) return Fake.writePages(ctx, p.words[0], pages);
+    return Fake.readPages(ctx, p.words[0], @ptrCast(pages));
+}
+
+const many_ops: pc.Backing.Ops = .{ .read_page = Fake.readPage, .write_page = Fake.writePage, .flush = Fake.flush, .size = Fake.sizeOf, .read_pages = Fake.readPages, .write_pages = Fake.writePages, .start = manyStart, .finish = manyFinish };
+
+/// The requests waiting, performed together as one I/O thread does.
+fn performWaiting(c: *Cache) usize {
+    const n = c.env.queued;
+    var runs: [Cache.MANY]*pc.Run = undefined;
+    @memcpy(runs[0..n], c.env.queue[0..n]);
+    c.env.queued = 0;
+    c.performMany(runs[0..n], &many_scratch);
+    return n;
+}
+
+test "several requests by one thread: all started before any is waited for; one not started, or failed, is made the waiting way" {
+    var c = newCache(.{ .max_pages = 64 });
+    c.env.io_threads = true;
+    var f: Fake = .{ .size = 12 * PAGE };
+    pattern(&f.medium, 6);
+    var vol: pc.Volume = .{};
+    var o: pc.Object = .{ .backing = .{ .ctx = &f, .ops = &many_ops }, .volume = &vol };
+    many_in_flight = 0;
+    many_peak = 0;
+    many_refuse = null;
+    many_fail = null;
+    var buf: [PAGE]u8 = undefined;
+    // Every other page read; then all asked for: the four between are
+    // four requests, in flight together.
+    for ([_]u64{ 0, 2, 4, 6, 8 }) |i| _ = try c.read(&o, i * PAGE, &buf);
+    c.prefetch(&o, 0, 9);
+    try expectEqual(4, performWaiting(&c));
+    try expectEqual(4, many_peak);
+    try expectEqual(0, many_in_flight);
+    try expectEqual(4, c.counts.started);
+    for ([_]u64{ 1, 3, 5, 7 }) |i| {
+        try expect(c.readCached(&o, i * PAGE, &buf));
+        try expectEqualSlices(u8, f.medium[i * PAGE ..][0..PAGE], &buf);
+    }
+    // Again, one of them not started and one that fails when waited for:
+    // both are read the waiting way, and all four are there.
+    for ([_]u64{ 1, 3, 5, 7 }) |i| try expectEqual(1, c.forget(&o, i, 1));
+    many_refuse = 3;
+    many_fail = 5;
+    many_peak = 0;
+    c.prefetch(&o, 0, 9);
+    try expectEqual(4, performWaiting(&c));
+    try expectEqual(3, many_peak);
+    try expectEqual(7, c.counts.started);
+    for ([_]u64{ 1, 3, 5, 7 }) |i| {
+        try expect(c.readCached(&o, i * PAGE, &buf));
+        try expectEqualSlices(u8, f.medium[i * PAGE ..][0..PAGE], &buf);
+    }
+    many_refuse = null;
+    many_fail = null;
+    try expect(c.consistent());
+    c.discard(&o);
+    try expectEqual(0, c.env.pages);
+}

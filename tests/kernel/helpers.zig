@@ -7802,6 +7802,26 @@ pub fn pageCacheNvmeRuns() u32 {
             }
         }
         if (!overlapped) return 16;
+        // One thread with several commands in flight: every other page
+        // read first (plainly: nothing read ahead with it), then all of
+        // them asked for at once, so the sixteen
+        // between are sixteen requests waiting together; an I/O thread
+        // takes eight, starts them all and then waits for each (it had
+        // one in flight, so two threads had two: `docs/todo.md`, 11.4).
+        _ = pagecache.dropAll();
+        for (0..RUN_PAGES / 2) |p| {
+            _ = pagecache.readPlain(o, (RUN_FIRST + 2 * p) * CACHE_PAGE, buf[2 * p * CACHE_PAGE ..][0..CACHE_PAGE]) catch return 23;
+        }
+        nvme.resetPeakInFlight();
+        const started_before = pagecache.stats().started;
+        pagecache.prefetch(o, RUN_FIRST, RUN_PAGES);
+        @memset(buf, 0);
+        for (0..RUN_PAGES) |p| {
+            _ = pagecache.read(o, (RUN_FIRST + p) * CACHE_PAGE, buf[p * CACHE_PAGE ..][0..CACHE_PAGE]) catch return 24;
+        }
+        if (!isDiskPattern(buf, RUN_FIRST * 8, 21)) return 25;
+        if (pagecache.stats().started < started_before + 8) return 26;
+        if (nvme.ioStats().peak_in_flight < 8) return 27;
         // Put back.
         _ = pagecache.write(o, RUN_FIRST * CACHE_PAGE, saved) catch return 17;
         pagecache.sync(o) catch return 18;

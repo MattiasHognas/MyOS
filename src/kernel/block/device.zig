@@ -50,10 +50,24 @@ pub const Ops = struct {
     read_pages: ?*const fn (ctx: *anyopaque, lba: u64, count: u32, pages: []const *Page) Error!void = null,
     /// The same for a write. Null: a page at a time (through `write`).
     write_pages: ?*const fn (ctx: *anyopaque, lba: u64, count: u32, pages: []const *const Page) Error!void = null,
+    /// Start the request `read_pages` (or, with `write`, `write_pages`)
+    /// would make, and return without waiting for it: `finish_pages` waits,
+    /// and says how it ended. What the driver keeps of it meanwhile is in
+    /// `p`. The pages stay as they are until `finish_pages` has returned.
+    /// So one thread has as many requests in flight as it has started.
+    /// An error: not started (the driver cannot now without waiting, or
+    /// not this request at all), and the caller makes it the waiting way.
+    /// Null, both or neither: a driver whose every call waits.
+    start_pages: ?*const fn (ctx: *anyopaque, lba: u64, count: u32, pages: []const *const Page, write: bool, p: *Pending) Error!void = null,
+    finish_pages: ?*const fn (ctx: *anyopaque, p: *Pending) Error!void = null,
 };
 
 /// The smallest block size a device may have (a disk sector).
 pub const MIN_BLOCK_SIZE: u32 = 512;
+
+/// What a driver keeps of a request between `Ops.start_pages` and
+/// `Ops.finish_pages`: its own, in the caller's memory.
+pub const Pending = extern struct { words: [8]u64 = @splat(0) };
 
 /// A page of memory, as `Ops.read_pages` and `write_pages` move them.
 pub const PAGE = 4096;
@@ -123,6 +137,23 @@ pub const Device = struct {
         const size = std.math.mul(u64, count, d.block_size) catch return error.OutOfRange;
         try d.check(lba, count, std.math.cast(usize, size) orelse return error.OutOfRange);
         if (pages != std.math.divCeil(u64, size, PAGE) catch unreachable) return error.BadBuffer;
+    }
+
+    /// Start a request of pages without waiting for it (`Ops.start_pages`),
+    /// to be waited for with `finishPages`. `error.NoDevice` from a
+    /// device whose calls all wait, and any error means: not started, to
+    /// be made with `readPages` or `writePages`.
+    pub fn startPages(d: *const Device, lba: u64, count: u32, pages: []const *const Page, writing: bool, p: *Pending) Error!void {
+        const op = d.ops.start_pages orelse return error.NoDevice;
+        if (d.ops.finish_pages == null) return error.NoDevice;
+        if (writing and d.ops.write == null) return error.ReadOnly;
+        try d.checkPages(lba, count, pages.len);
+        return op(d.ctx, lba, count, pages, writing, p);
+    }
+
+    /// Wait for a request `startPages` started, and say how it ended.
+    pub fn finishPages(d: *const Device, p: *Pending) Error!void {
+        return d.ops.finish_pages.?(d.ctx, p);
     }
 
     /// Read `count` blocks from `lba` into `pages`, as one request if the

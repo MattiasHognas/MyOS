@@ -100,6 +100,11 @@ pub const IoError = error{ OutOfRange, BadBuffer, Io, ReadOnly, NoDevice };
 pub const Error = IoError || error{OutOfMemory};
 
 /// What has pages: the interface every cached object has.
+/// What is kept of a request between `Backing.Ops.start` and `finish` by
+/// whoever makes it (a block device's driver: `block.device.Pending`,
+/// the same eight words).
+pub const Pending = extern struct { words: [8]u64 = @splat(0) };
+
 /// What `Backing.Ops.unmap` did.
 pub const Unmapped = enum { gone, referenced };
 
@@ -137,6 +142,15 @@ pub const Backing = struct {
         /// without. Null: the cache reads the object's own pages ahead
         /// (an object read in runs).
         ahead: ?*const fn (ctx: *anyopaque, first: u64, n: u64) void = null,
+        /// Start the request `read_pages` (or, with `write`, `write_pages`)
+        /// would make and return without waiting for it; `finish` waits
+        /// and says how it ended. `p` is the request's, for whoever is
+        /// below to keep what it needs. The pages stay as they are until
+        /// `finish` has returned. An error: not started, and the request
+        /// is made the waiting way. Null, both or neither: every request
+        /// of the object waits (`Cache.performMany`).
+        start: ?*const fn (ctx: *anyopaque, first: u64, pages: []const *const Page, write: bool, p: *Pending) IoError!void = null,
+        finish: ?*const fn (ctx: *anyopaque, p: *Pending) IoError!void = null,
         /// Fill `pages` with the object's pages from `first` on, as one
         /// request (what is past the end reads as zeroes). Null: the
         /// object is read a page at a time, on the reader's own stack.
@@ -189,6 +203,8 @@ pub const Run = struct {
     batch_next: ?*Run = null,
     /// The environment's, for its queue.
     next: ?*Run = null,
+    /// Between `Backing.Ops.start` and `finish` (`performMany`).
+    pending: Pending = .{},
 
     pub const Kind = enum(u8) { read, write, flush };
 };
@@ -465,6 +481,9 @@ pub const Counts = struct {
     /// Pages of a device's object taken past `max_pages`, the cache being
     /// full of files' pages that could not go (`makeRoom`).
     over_bound: u64 = 0,
+    /// Requests started without being waited for, several in flight from
+    /// one thread (`performMany`).
+    started: u64 = 0,
     filling: usize = 0,
     clean: usize = 0,
     dirty: usize = 0,
@@ -1065,6 +1084,57 @@ pub fn Cache(comptime Env: type) type {
             const held = c.env.lock();
             defer c.env.unlock(held);
             c.complete(run, ok);
+        }
+
+        /// The most requests one `performMany` has in flight.
+        pub const MANY = 8;
+
+        /// `perform` of several requests at once (none a flush), by one
+        /// thread: each that its object can start without waiting for
+        /// (`Backing.Ops.start`) is started, all of them before any is
+        /// waited for, so they are in flight together; then each is
+        /// finished in turn, and those that could not be started are made
+        /// the waiting way. `scratch` holds the pages' addresses meanwhile:
+        /// `MAX_RUN` for each request (the caller's: more than a stack has
+        /// room for).
+        pub fn performMany(c: *Self, runs: []const *Run, scratch: []*Page) void {
+            std.debug.assert(runs.len <= MANY and scratch.len >= runs.len * MAX_RUN);
+            {
+                const held = c.env.lock();
+                defer c.env.unlock(held);
+                for (runs, 0..) |run, i| {
+                    std.debug.assert(run.kind != .flush);
+                    for (scratch[i * MAX_RUN ..][0..run.n], 0..) |*p, k| p.* = c.env.bytes(c.find(run.object, run.first + k).?.page);
+                }
+            }
+            var started: u32 = 0;
+            for (runs, 0..) |run, i| {
+                const b = run.object.backing;
+                const start = b.ops.start orelse continue;
+                if (b.ops.finish == null) continue;
+                if (start(b.ctx, run.first, @ptrCast(scratch[i * MAX_RUN ..][0..run.n]), run.kind == .write, &run.pending)) |_| {
+                    started |= @as(u32, 1) << @intCast(i);
+                } else |_| {}
+            }
+            if (started != 0) c.counts.started += @popCount(started);
+            for (runs, 0..) |run, i| {
+                const pages = scratch[i * MAX_RUN ..][0..run.n];
+                var ok: Mask = 0;
+                var done = false;
+                if (started & (@as(u32, 1) << @intCast(i)) != 0) {
+                    const b = run.object.backing;
+                    if (b.ops.finish.?(b.ctx, &run.pending)) |_| {
+                        ok = all(run.n);
+                        done = true;
+                    } else |_| {}
+                }
+                // Not started, or it failed: the waiting way, which tries
+                // the pages one by one where a request of many fails.
+                if (!done) ok = if (run.kind == .read) readPages(run, pages) else writePages(run, pages);
+                const held = c.env.lock();
+                c.complete(run, ok);
+                c.env.unlock(held);
+            }
         }
 
         fn all(n: u32) Mask {
@@ -1893,8 +1963,25 @@ pub fn DeviceBacking(comptime Device: type) type {
             return .{ .ctx = d, .ops = if (d.dev.ops.write != null) &ops else &read_only_ops };
         }
 
-        const ops: Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .flush = flush, .size = size, .read_pages = readPages, .write_pages = writePages };
-        const read_only_ops: Backing.Ops = .{ .read_page = readPage, .flush = flush, .size = size, .read_pages = readPages };
+        const ops: Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .flush = flush, .size = size, .read_pages = readPages, .write_pages = writePages, .start = startPages, .finish = finishPages };
+        const read_only_ops: Backing.Ops = .{ .read_page = readPage, .flush = flush, .size = size, .read_pages = readPages, .start = startPages, .finish = finishPages };
+
+        /// A request of whole pages, all of them on the device, started
+        /// (`Device.startPages`); one that ends past the device or in the
+        /// middle of a page is not (the waiting way fills in the zeroes).
+        fn startPages(ctx: *anyopaque, index: u64, pages: []const *const Page, writing: bool, p: *Pending) IoError!void {
+            const d: *DeviceBackingT = @ptrCast(@alignCast(ctx));
+            if (!@hasDecl(Device, "startPages")) return error.NoDevice;
+            const s = d.spanPages(index, pages.len);
+            if (s.count == 0 or @as(u64, s.count) * d.dev.block_size != pages.len * PAGE_SIZE) return error.OutOfRange;
+            return d.dev.startPages(s.lba, s.count, pages, writing, @ptrCast(p));
+        }
+
+        fn finishPages(ctx: *anyopaque, p: *Pending) IoError!void {
+            const d: *DeviceBackingT = @ptrCast(@alignCast(ctx));
+            if (!@hasDecl(Device, "finishPages")) return error.NoDevice;
+            return d.dev.finishPages(@ptrCast(p));
+        }
 
         /// The blocks of pages `index ..` that `n` pages hold and are on the
         /// device: the first, and how many (0 past the end).
