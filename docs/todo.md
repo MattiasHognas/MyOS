@@ -41,12 +41,6 @@ and its notes, is this file at the tag `v0.1.0`
 
 ## Next
 
-- **The I/O core as completions**, whole and in one go, with the NVMe
-  driver's requests and the page cache's writing side on it
-  (and a cached read without the cache's one lock for every page, which
-  the same rewrite touches: decided 2026-12-01)
-  ([I/O core](#io-core-and-the-page-cache)). Decided 2026-11-30 as the
-  first work after 0.1.
 - **Compatibility checks with real programs**: Debian's `script` and tmux on
   the pseudo-terminals, and a static busybox ([Programs and
   compatibility](#programs-and-compatibility)). Decided 2026-12-01: early,
@@ -74,47 +68,6 @@ hold up these.
 ---
 
 ## I/O core and the page cache
-
-*Planned*
-
-- [ ] **The page cache's writing side**: `write` into a file's pages only,
-  the filesystem told at write-back or `fsync` (Linux's delayed
-  allocation), on myfs and FAT32. Until then `write` puts the bytes in the
-  file's page and in the filesystem at once.
-  - Decided 2026-11-30: with the completions (both change how data
-    reaches the disk). Sized then: 5000 to 7000 lines in 12 files. Room
-    kept at `write`, so a full volume is still reported to the call that
-    filled it; myfs's commit order and FAT32's six rules stated again,
-    and the crash replay's promises with them; an error found after
-    `write` returned kept for the next `fsync` or `close` of that
-    descriptor.
-  - Left for a work of its own on 2026-12-01, when the completion core
-    was built without it. What it needs, as found then: every regular
-    file written through its object (`myfsfs.objectFor` at the first
-    `write`, as at the first `read`); the object's size the file's while
-    it is larger than the volume's, and the modification time kept with
-    it until write-back (`size`, `meta`, `stat` read them); the
-    write-back (`objectWrite`) growing the file in the volume up to the
-    object's size and setting the time the write had; every commit
-    (committer, `fsync`, `syncfs`, `sync`, unmount, `much_blocks`)
-    preceded by the write-back of every object with dirty pages, not
-    only mapped ones (`writeBackObjects`), so that a commit still holds
-    everything written before it; a file whose inode is freed (orphan
-    released, `unlink` of a closed file) has its object's pages thrown
-    away before any write-back can reach the freed inode; room reserved
-    per page newly dirtied (myfs writes copy-on-write, so an overwrite
-    needs room too, and tree nodes on top) and given back at write-back;
-    `truncate` and `fallocate` with an object larger than the volume's
-    file; an error sequence per object, recorded per open file, for
-    `fsync` and `close`. FAT32: clusters chosen at write-back in its
-    rules' order (data, then the FAT, then the entry). The persist
-    scenario and `crash-replay --myfs` are the check, with the
-    `tests/kernel/myfs_persist.zig` promises unchanged.
-  - The baseline, 2026-12-01 ([development](development.md#storage-against-linux)):
-    `native_seq_write` 3.0–3.1 times Linux's ext4 (4.8–5.0 with 4
-    copies), `native_rand_write` 1.6 (2.8–2.9), `native_rand_write_cold`
-    2.65, `native_create` 3.2–3.6 (12–17), `vfat_rand_write` 1.8
-    (2.0–2.5), `vfat_rand_write_cold` 1.35–1.52.
 
 *When needed*
 
@@ -179,10 +132,27 @@ hold up these.
   reclaim than visiting every region of every mapper under one mutex
   (`filemap.zig`'s `mappers_lock`): a reverse map or an interval tree per
   object, once a benchmark of many mappers or large mappings shows it.
-- [ ] **`ENOSPC` from `msync` and `fsync`** when a mapped page could not be
-  written back for want of room (`EIO` today), and a file's modification
-  time set at the first write through a mapping (Linux's `page_mkwrite`;
-  today when the page is written back).
+- [ ] **Room kept for a page written through a mapping**, and its
+  modification time set at that first write (Linux's `page_mkwrite`,
+  which gives `SIGBUS` on a full volume): `write` keeps room since the
+  writing side (2026-12-01), a mapping's write does not, so a full
+  volume is found at its write-back (`ENOSPC` from `msync`, `fsync` and
+  `close` then), and its time is that of the write-back.
+- [ ] **Room kept without the volume's mutex**: every `write` to a file
+  on a disk takes it a moment to keep room (`myfsfs.keepRoom`,
+  `fatfs.keepRoom`); a count of the volume's, as the finer locking of
+  myfs comes ([locking](locking.md), the table of calls).
+- [ ] **The room a myfs page keeps, measured**: two blocks for each page
+  written and not yet in the volume (`ROOM_PER_PAGE`), which is the
+  worst case of the tree; on a volume nearly full each `write` then
+  waits for a commit round before `ENOSPC` is sure. Count what the tree
+  takes, if a program on a nearly full volume shows it.
+- [ ] **A write through a mapping wakes the committer**, as a `write`
+  does: today the commit after it comes once the write-back thread has
+  written the page (up to 35 seconds; `persistence.md`, "Mappings").
+- [ ] **An error of a FAT32 file told once to each open file**: FAT32's
+  nodes of a file share one `fatfs.File`, so a failed write-back is told
+  to every `close` after it, not once to each (as myfs's are).
 - [ ] **A ring interface for I/O**, if one is ever offered (the completion
   core is underneath): a few operations, no hidden worker threads, the
   same checks as the ordinary calls (io_uring's record: [beyond
@@ -191,6 +161,30 @@ hold up these.
 ## Storage and filesystems
 
 *Planned*
+
+- [ ] **Writing a large file as fast as Linux's ext4**: `native_seq_write`
+  3.7 times Linux with one copy (72.8 µs a 64 KiB call against 19.7 µs)
+  and 3.6 with four (235 µs against 65 µs), measured 2026-12-01 after the
+  writing side ([development](development.md#storage-against-linux)).
+  The profile of it alone (`tools/bench/results/storage-21c60bb-seq-write-profile.txt`):
+  45% in `copyInDirty` at the page cache's one lock, 22% idle (the
+  writer waiting for the write-back thread, the `fsync` for a syncer),
+  12% the copy from the program, `crc32c` 2.6%; the lock met 3.9
+  million times in the run, 2.7 s waited. Where to look: the writer
+  takes the lock about three times a page (`getPage`, `markWritten`,
+  `unpinAll`: once a call would do), and the write-back once a page and
+  twice a block for the volume's copy of the data (myfs's file pages are
+  copied again into the device's pages: write the file's page as the
+  block, with no second copy); one object written back by one thread at
+  `fsync` (several runs in flight); copy-on-write and the commit are not
+  what it costs.
+- [ ] **Many small files written at once as before the writing side**:
+  `native_create` with 2 copies 11.8 times Linux, with 4 29.9 (5.5 and
+  11.8 before it; with one copy it is faster, 1.97 against 3.9),
+  `native_unlink` 1.8 (1.25). Each file has an object from its first
+  `write`, the volume lets one of its 1024 go for each new one past that
+  (written back by a syncer), and every `write` and `close` takes the
+  volume's mutex a moment (`keepRoom`, `flush`). Profile it first.
 
 - [ ] **A and B partitions for the system image**: boot from the one
   marked active; an update writes the other with `tools/mkerofs`'s image
