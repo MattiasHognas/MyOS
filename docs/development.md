@@ -375,9 +375,37 @@ Linux, `native_seq_read` with 2 copies 8.1–12.8 µs on MyOS).
   `vfat_tree_walk_cold` (0.4): MyOS's first scan of a FAT32 directory is
   cheaper than Linux's.
 
+**After the completion core** (2026-12-01, commit b41b68c, one full run:
+`tools/bench/results/b41b68c.csv`; I/O waits as requests, NVMe commands
+ended by their interrupt with the page cache's I/O threads waiting for
+none, a cached read without the cache's one lock):
+- Cached reads with several copies, where the lock was met: with 4
+  copies `native_seq_read` 4.7–4.9 times Linux to 2.9, `vfat_seq_read`
+  4.6–4.7 to 2.7, `erofs_seq_read` 4.0–4.7 to 3.6, `erofs_rand_read`
+  4.2–4.4 to 2.5, `native_rand_read` 6.1–7.4 to 5.8. With one copy
+  nothing moved (`seq_read` 4.5–4.9, 6.5–6.8 µs a 64 KiB call;
+  `rand_read` 2.1–2.5): the lock was not what one reader paid for. The
+  profile of `erofs_seq_read` alone is the next look (`readPlain`'s
+  per-page work, the read-ahead table's lock once a call in
+  `lookAhead`, `memcpy`).
+- The disk: within the spread of the runs before with one copy
+  (`native_seq_read_cold` 47 µs, 1.34; `erofs_rand_read_cold` 1.23;
+  `native_rand_read_cold` 1.16). Two copies reading in sequence are still
+  slower than four (`native_seq_read_cold` 484 µs a call, 6.8 times;
+  `vfat_seq_read_cold` 435 µs, 10.4), as before (5.3 and 8.5 then): not
+  the I/O threads' waiting, which is gone; the task in the roadmap stays.
+- Writes as before (the writing side is not done): `native_seq_write`
+  3.0, `native_rand_write` 1.7, `native_create` 3.9 (3.2–3.6 before),
+  `vfat_rand_write` 1.7.
+- Pipes, futexes and the network as before or better: `pipe_pingpong`
+  0.40 (0.49), `tcp_connect` 1.1, 1.6 with 4; `http_go` with one copy
+  came out at 1.71 in this run and 1.12 (13.0 µs, from 7.7 to 24.9 µs)
+  run again alone: the spread of that benchmark, not a change.
+
 **What is left** (every gap above 1.5 times is a task in the roadmap;
 the profiles are in `storage-ea27d6a-profile.txt`):
-- **A cached read takes the page cache's one lock twice a page**
+- **A cached read took the page cache's one lock twice a page** (done
+  2026-12-01: above; what one reader pays is the next look)
   (`seq_read` 4.0–4.9 times Linux on all three filesystems, 6.7 µs a
   64 KiB call against 1.4–1.7 µs; `rand_read` 2.1–2.6 times; 4–7 times
   with 4 copies). `pagecache_core.readPlain` finds and pins each page
