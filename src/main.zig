@@ -589,7 +589,7 @@ noinline fn initRest() void {
 
     idt.register(apic.TIMER_VECTOR, onTick);
     apic.timerInit();
-    log.info("APIC timer: {d} ticks/ms, running at {d} Hz", .{ apic.ticks_per_ms, kernel.timer.HZ });
+    log.info("APIC timer: {s} ({d} ticks/ms in count mode), running at {d} Hz", .{ @tagName(apic.timerMode()), apic.ticks_per_ms, kernel.timer.HZ });
     // The disk's commands wait for their interrupts from now on: their waits have a timeout.
     if (nvme_ready) nvme.useInterrupts();
 

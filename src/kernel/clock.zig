@@ -142,6 +142,13 @@ pub fn nanos() u64 {
     return hpet.nanos();
 }
 
+/// The TSC's value `ns` nanoseconds from now, for a timer set by TSC
+/// deadline (`apic.timerOneShot`). Only while the TSC is the clock.
+pub fn tscAfter(ns: u64) u64 {
+    const cycles: u64 = @intCast(@min(@as(u128, ns) * tsc_hz / NS_PER_SEC, std.math.maxInt(u64) / 2));
+    return rdtsc() +| cycles;
+}
+
 /// Nanoseconds since 1970: the wall clock.
 pub fn wallNanos() u64 {
     return wall_offset_ns + nanos();

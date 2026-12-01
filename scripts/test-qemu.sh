@@ -482,7 +482,8 @@ boot_scenario() {
         # With the host's invariant TSC passed through: the clock's TSC path.
         tests_kvm) boot "$1" host,+invtsc 4 tests_smp ;;
         # Without XSAVE there is no AVX either (and nothing that builds on it).
-        tests_fxsave) boot "$1" max,xsave=off ;;
+        # (and without TSC-deadline mode: the APIC timer's count mode)
+        tests_fxsave) boot "$1" max,xsave=off,-tsc-deadline ;;
         tests_smp | panic_smp) boot "$1" max 4 ;;
         shell) boot "$1" max 2 shell tests/shell/session.txt ;;
         # Twice, the second time with the disk the first left.
@@ -569,8 +570,10 @@ run_scenario() {
             expect_status 1
             if [[ "$scenario" == tests_fxsave ]]; then
                 expect_line 'extended state: FXSAVE, 512 bytes \(no XSAVE; AVX off\)$'
+                expect_line "APIC timer: count "
             elif [[ "$scenario" == tests_kvm ]]; then
                 expect_line 'extended state: (XSAVE|FXSAVE), [0-9]+ bytes' # whatever the host has
+                expect_line "APIC timer: tsc_deadline " # KVM's local APIC has it, and the host's TSC is the clock
             else
                 expect_line 'extended state: XSAVE, 832 bytes, AVX on, AVX-512 not supported$' # QEMU's emulated CPU has no AVX-512
             fi
