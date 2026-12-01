@@ -777,6 +777,14 @@ run_scenario() {
             # program's promises kept (`crash-replay --myfs`).
             grep -aqE '^MYOS_MYFS_PERSIST_WROTE 0$' "$first_log" || fail "the first boot's myfs program did not end well: $(grep -a 'MYOS_MYFS_PERSIST_WROTE' "$first_log" || echo nothing)"
             grep -aqE '^MYOS_MYFS_PERSIST_READ 0$' "$log" || fail "the second boot's myfs program found a promise broken: $(grep -a 'MYOS_MYFS_PERSIST_READ' "$log" || echo nothing)"
+            # A .NET program that saves as .NET programs do (a temporary
+            # file synced, then `File.Move` or `File.Replace`), if it was
+            # built: its promises are among those the replay checks.
+            if [[ -e zig-out/test/initrd/fixtures/dotnet-persist-static ]]; then
+                grep -aqE '^MYOS_MYFS_PERSIST_NET_WROTE 0$' "$first_log" || fail "the first boot's .NET program did not end well: $(grep -a 'MYOS_MYFS_PERSIST_NET_WROTE\|dotnet-persist:' "$first_log" | tr '\n' ' ')"
+                grep -aqE '^MYOS_MYFS_REC S nstate3$' "$first_log" || fail "the first boot's .NET program did not mark its last save"
+                grep -aqE '^MYOS_MYFS_PERSIST_NET_READ 0$' "$log" || fail "the second boot's .NET program found something wrong: $(grep -a 'MYOS_MYFS_PERSIST_NET_READ\|dotnet-persist:' "$log" | tr '\n' ' ')"
+            fi
             [[ "$(cat "$out/persist/fsck-first" 2>/dev/null)" == ok ]] || fail "fsck-myfs after the first boot: $(tr '\n' ' ' <"$out/persist/fsck-first.txt" 2>/dev/null)"
             if replayed=$(zig-out/bin/crash-replay --myfs "$myfs_offset" "$myfs_length" "$test_disk" "$first_log" 2>&1); then
                 echo "  $replayed" | tail -1

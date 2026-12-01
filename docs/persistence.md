@@ -118,9 +118,20 @@ volume opened, and the promises of the ring-3 program that wrote it
 its `fsync` returned (the program prints a mark, which the replay
 follows); a file replaced by a temporary file renamed over it is always
 one whole version, at least the last synced; a file never synced is
-missing or a prefix of what was written. The second boot checks the same
+missing or a prefix of what was written. A second program in the same
+record is a .NET one (`tests/fixtures/src/dotnet-persist`, where the
+fixtures are built), which saves as .NET programs do: its settings to a
+temporary file, `FileStream.Flush(true)` (an `fsync`), then `File.Move`
+over the old file, or `File.Replace` with a backup (a `link` and a
+`rename`); and a log appended to and synced a line at a time. .NET has
+no call that syncs a directory, so a save is known to be on the disk
+once something after it was synced (on myfs any `fsync` is a commit of
+everything before it): the settings are always missing or one whole
+version, at least the last save marked; the backup is missing or the
+version before, whole; the log is whole lines from the first, at least
+those marked. The second boot checks the same
 promises through the system calls, and `fsck-myfs` checks the volume
-after each boot. (About 28 000 crash states of about 440 block writes;
+after each boot. (About 51 000 crash states of about 930 block writes;
 the blocks of the cache's own record, in the disk's first megabyte, are
 replayed the same way with their own invariant.)
 

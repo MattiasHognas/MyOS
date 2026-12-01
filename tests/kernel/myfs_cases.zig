@@ -659,6 +659,8 @@ fn recordEvent(_: *anyopaque, event: recorder.Event) void {
     helpers.printRecord("MYOS_MYFS_REC", event);
 }
 
+const NET_PROGRAM = "/fixtures/dotnet-persist-static";
+
 var persist_recorder: recorder.Recorder = undefined;
 var persist_dev: BlockDevice = undefined;
 var persist_dummy: u8 = 0;
@@ -675,9 +677,14 @@ pub fn persistWrite() void {
     serial.puts("MYOS_MYFS_REC BEGIN\n");
     myfsfs.mountDevice(&persist_dev, "/mnt", false) catch return serial.puts("MYOS_MYFS_REC END\nMYOS_MYFS_PERSIST_WROTE nomount\n");
     const code = helpers.runProgramArgs("/test/myfs_persist", &.{ "/test/myfs_persist", "write" }, &.{}) orelse 255;
+    // And a .NET program that saves as .NET programs do, if it was built
+    // (`tests/fixtures/src/dotnet-persist`): its writes are in the same
+    // record, and its promises are checked with the others.
+    const net: ?u64 = if (helpers.haveFixtures(&.{"dotnet-persist-static"})) helpers.runProgramArgs(NET_PROGRAM, &.{ "dotnet-persist", "write", "/mnt/n" }, &.{}) orelse 255 else null;
     serial.puts("MYOS_MYFS_REC END\n");
     var line: [64]u8 = undefined;
     serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_WROTE {d}\n", .{code}) catch unreachable);
+    if (net) |n| serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_NET_WROTE {d}\n", .{n}) catch unreachable);
 }
 
 /// The second boot: the volume mounted (orphans of the first freed, if
@@ -686,9 +693,11 @@ pub fn persistWrite() void {
 pub fn persistRead() void {
     myfsfs.mount("nvme0n1p4", "/mnt", false) catch return serial.puts("MYOS_MYFS_PERSIST_READ nomount\n");
     const code = helpers.runProgramArgs("/test/myfs_persist", &.{ "/test/myfs_persist", "read" }, &.{}) orelse 255;
+    const net: ?u64 = if (helpers.haveFixtures(&.{"dotnet-persist-static"})) helpers.runProgramArgs(NET_PROGRAM, &.{ "dotnet-persist", "read", "/mnt/n" }, &.{}) orelse 255 else null;
     myfsfs.unmount("/mnt") catch return serial.puts("MYOS_MYFS_PERSIST_READ nounmount\n");
     var line: [64]u8 = undefined;
     serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_READ {d}\n", .{code}) catch unreachable);
+    if (net) |n| serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_NET_READ {d}\n", .{n}) catch unreachable);
 }
 
 // ---------------------------------------------------------------------

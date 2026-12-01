@@ -561,6 +561,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "mkfs_myfs", "tools/mkfs-myfs/image.zig" },
         .{ "crash_replay", "tools/crash-replay/replay.zig" },
         .{ "crash_record", "tests/kernel/crash_record.zig" },
+        .{ "myfs_persist", "tests/kernel/myfs_persist.zig" },
         .{ "erofs", "src/kernel/fs/erofs.zig" },
         .{ "mkerofs", "tools/mkerofs/image.zig" },
     }) |m| {

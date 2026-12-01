@@ -47,6 +47,8 @@
 #                       with Zig as the linker (zig-link). Not how a .NET
 #                       developer builds (docs/todo.md, 9): it shows what
 #                       the runtime's core asks of the kernel
+#   dotnet-persist-static  the "persist" scenario's .NET program
+#                       (`src/dotnet-persist`), static as the one above
 #   dotnet-hello-aot    `dotnet publish -r linux-x64 -p:PublishAot=true`:
 #                       dynamically linked against glibc
 #   dotnet-realapp/     the same of an app (`src/dotnet-realapp`): the generic
@@ -154,6 +156,13 @@ if have dotnet; then
         -p:PublishAot=true -p:StaticExecutable=true -p:PositionIndependentExecutable=false \
         -p:CppCompilerAndLinker="$PWD/zig-link" -p:LinkerFlavor=lld
     cp "$work/static/hello" bin/dotnet-hello-static
+    # The "persist" scenario's .NET program (`src/dotnet-persist`), static
+    # the same way: it saves as .NET programs do, and the crash replay
+    # checks what it may count on.
+    ZIG_LINK_TARGET=x86_64-linux-musl publishFrom src/dotnet-persist persist.csproj "$work/persist" -r linux-musl-x64 \
+        -p:PublishAot=true -p:StaticExecutable=true -p:PositionIndependentExecutable=false \
+        -p:CppCompilerAndLinker="$PWD/zig-link" -p:LinkerFlavor=lld
+    cp "$work/persist/persist" bin/dotnet-persist-static
     # As its tools build it, linked against a plain glibc instead of this
     # machine's: a distribution built for newer CPUs only (x86-64-v3, -v4)
     # marks every program linked on it as needing such a CPU, which would
