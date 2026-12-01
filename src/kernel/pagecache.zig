@@ -6,7 +6,10 @@
 //! never held across I/O: a page being read or written back is busy, and
 //! a thread that needs it sleeps on `busy` until it is not. Pages come
 //! from `pmm` and entries from the heap, both taken under the lock (their
-//! own locks rank after it).
+//! own locks rank after it). A cached read takes it twice a page
+//! (`pagecache_core.readPlain`): a 64 KiB `read` of cached pages took 4 to
+//! 5 times Linux's time, and 4 to 7 with four threads, which met at the
+//! lock millions of times (measured 2026-12-01; a roadmap task).
 //!
 //! **The write-back thread** sleeps while nothing is dirty (no timer, so
 //! an idle system takes no wake-ups for it); once a page is dirty it wakes

@@ -472,7 +472,9 @@ Each of these is a task in the [roadmap](todo.md#storage-and-filesystems).
 - One lock for the whole volume while it is mounted (`myfsfs.zig`): one
   operation at a time, but for reads of a file's data that the page cache
   has, which take none; finer locking (per inode, readers in parallel) is
-  later.
+  later. With four threads a lookup or `stat` took 110 to 140 times
+  Linux's ext4 on 2026-12-01, a `create` 12 to 17 times
+  ([development](development.md#storage-against-linux)).
 - `fallocate` that reserves blocks (today it makes a file longer, sparse).
 - Access times are kept as they were set, not changed by reads (as with
   `noatime`).

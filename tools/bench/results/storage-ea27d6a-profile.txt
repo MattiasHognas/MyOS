@@ -1,0 +1,233 @@
+# Where MyOS's time went (/proc/profile, the -Dbench kernel's sampling profiler), the families still far behind Linux each run alone: tools/bench/run.sh --myos-only --only NAME, 4 CPUs, commit ea27d6a, 2026-12-01 (after the files' pages, the caches of paths, FAT32's runs and the read-ahead by file). Each run is 1, 2 and 4 copies of the family. The families that now take little time give few samples a run (18 to 29), so those were run 10 times and their samples summed. Samples are taken on CPUs that are not idle-halted; a thread asleep on a mutex or waiting for the disk shows as idleOnce on its CPU or not at all. Top entries per family; the lock classes (spinlocks) that waited, from /proc/lockstat (sleeping mutexes are not in it).
+
+## --only native_seq
+# samples 268 (10 runs summed)
+# count percent function
+70 26.1 memcpy
+38 14.2 memset
+34 12.7 kernel.syscall.sysWrite
+30 11.2 kernel.pagecache_core.Cache(kernel.pagecache.Env).readPlain
+29 10.8 kernel.pagecache_core.Cache(kernel.pagecache.Env).truncate
+24 9.0 kernel.thread.idleOnce
+10 3.7 kernel.thread.firstRun
+9 3.4 arch.x86_64.crc32c.hash
+5 1.9 kernel.pagecache_core.Cache(kernel.pagecache.Env).getPage
+5 1.9 kernel.pagecache.forget
+4 1.5 user_copy
+4 1.5 kernel.pagecache_core.Cache(kernel.pagecache.Env).lookAhead
+1 0.4 kernel.sync.mutex.Mutex.unlock
+1 0.4 kernel.pagecache_core.DeviceBacking(kernel.block.device.Device).size
+# lock class, contended, ns waited
+process_tree 30 5606
+address_space 84 1072143
+descriptor_table 691 35896
+cached_pages 2412383 1589378524
+condition 35715 4537528
+nvme_queue 1582 18536941
+timer 4073 1058003
+scheduler 1740131 761168106
+kernel_region 12995 1500872
+page_allocator 1166 225530
+
+## --only native_create
+# samples 1181 (10 runs summed)
+# count percent function
+741 62.7 kernel.thread.idleOnce
+56 4.7 kernel.sync.mutex.Mutex.lock
+32 2.7 kernel.syscall.sysWrite
+25 2.1 memset
+23 1.9 kernel.sync.mutex.Mutex.unlock
+20 1.7 tree.Tree.leafFor
+19 1.6 kernel.vfs.resolve
+16 1.4 volume.Volume.getInode
+16 1.4 tree.Tree.get
+16 1.4 tree.Tree.childIndex
+16 1.4 format.direntHash
+15 1.3 kernel.pagecache.write
+15 1.3 kernel.heap.free
+14 1.2 drivers.nvme.sendStarted
+# lock class, contended, ns waited
+process_tree 1 90
+address_space 35 337986
+descriptor_table 2542 178616
+cached_pages 8085 129725476
+condition 1710364 120359434
+nvme_queue 158 2789520
+timer 377 132318
+scheduler 5090937 469524346
+kernel_region 16366 1893464
+page_allocator 7 6010
+
+## --only native_lookup
+# samples 296
+# count percent function
+165 55.7 kernel.thread.idleOnce
+42 14.2 kernel.sync.mutex.Mutex.lock
+35 11.8 kernel.sync.mutex.Mutex.unlock
+9 3.0 kernel.vfs.resolve
+8 2.7 tree.Tree.leafFor
+5 1.7 memset
+4 1.4 kernel.fs.myfsfs.resolveCached
+3 1.0 tree.Tree.itemIndex
+3 1.0 kernel.syscall.sysWrite
+3 1.0 kernel.heap.free
+2 0.7 volume.Volume.getInode
+2 0.7 kernel.heap.alloc
+2 0.7 kernel.fs.myfsfs.linkTargetOf
+1 0.3 volume.Volume.findEntry
+# lock class, contended, ns waited
+address_space 4 35958
+cached_pages 83 71265
+condition 412807 26315154
+timer 19 612
+scheduler 2345989 221219183
+kernel_region 3470 270594
+
+## --only native_tree_walk
+# samples 250 (10 runs summed)
+# count percent function
+30 12.0 kernel.syscall.sysWrite
+20 8.0 kernel.vfs.resolve
+20 8.0 kernel.thread.idleOnce
+17 6.8 kernel.fs.myfsfs.resolveCached
+16 6.4 memset
+15 6.0 volume.Volume.getInode
+13 5.2 kernel.sync.mutex.Mutex.unlock
+11 4.4 tree.Tree.get
+11 4.4 kernel.sync.mutex.Mutex.lock
+10 4.0 tree.Tree.leafFor
+10 4.0 kernel.thread.firstRun
+9 3.6 tree.Tree.itemIndex
+8 3.2 kernel.heap.alloc
+6 2.4 tree.Tree.childIndex
+# lock class, contended, ns waited
+cached_pages 746 874854
+timer 112 15227
+scheduler 2980 2349912
+
+## --only vfat_lookup
+# samples 703
+# count percent function
+241 34.3 kernel.fs.fat32.Volume.scan
+143 20.3 kernel.fs.fat32.putShortChar
+91 12.9 kernel.fs.fat32.shortName
+53 7.5 memcpy
+44 6.3 kernel.pagecache_core.Cache(kernel.pagecache.Env).readPlain
+26 3.7 kernel.pagecache_core.DeviceBacking(kernel.block.device.Device).size
+22 3.1 kernel.pagecache_core.Cache(kernel.pagecache.Env).lookAhead
+21 3.0 kernel.fs.fat32.Volume.clusterAt
+16 2.3 kernel.fs.blockfs.diskRead
+15 2.1 kernel.fs.blockfs.Cached.devRead
+14 2.0 kernel.fs.fat32.Volume.nextSlot
+10 1.4 kernel.thread.idleOnce
+3 0.4 kernel.syscall.sysWrite
+2 0.3 kernel.fs.fat32.Volume.addEntries
+# lock class, contended, ns waited
+process_tree 17 5790
+address_space 10 1373
+cached_pages 192 61276
+condition 142480 9866679
+timer 47 10409
+scheduler 944273 97364561
+kernel_region 50371 5443260
+
+## --only vfat_unlink
+# samples 957
+# count percent function
+250 26.1 kernel.fs.fat32.Volume.scan
+102 10.7 kernel.pagecache_core.Cache(kernel.pagecache.Env).readPlain
+89 9.3 kernel.fs.fat32.putShortChar
+72 7.5 kernel.fs.fatfs.create
+69 7.2 kernel.fs.fat32.shortName
+67 7.0 kernel.fs.fat32.Volume.clusterAt
+53 5.5 memcpy
+49 5.1 kernel.pagecache_core.Cache(kernel.pagecache.Env).lookAhead
+45 4.7 kernel.pagecache_core.DeviceBacking(kernel.block.device.Device).size
+37 3.9 kernel.fs.blockfs.Cached.devRead
+28 2.9 kernel.fs.fat32.Volume.nextSlot
+27 2.8 kernel.thread.idleOnce
+17 1.8 kernel.fs.blockfs.diskRead
+8 0.8 kernel.fs.fat32.Volume.newRun
+# lock class, contended, ns waited
+cached_pages 451455 218043232
+condition 24094 2270306
+nvme_queue 78 2430706
+timer 15508 5287664
+scheduler 1158292 739474538
+page_allocator 1 120
+
+## --only erofs_lookup
+# samples 204
+# count percent function
+142 69.6 kernel.thread.idleOnce
+14 6.9 kernel.sync.mutex.Mutex.lock
+6 2.9 memcpy
+6 2.9 kernel.sync.mutex.Mutex.unlock
+5 2.5 kernel.vfs.resolve
+5 2.5 kernel.pagecache_core.Cache(kernel.pagecache.Env).readPlain
+3 1.5 memset
+3 1.5 kernel.syscall.sysWrite
+3 1.5 kernel.pagecache_core.Cache(kernel.pagecache.Env).lookAhead
+2 1.0 kernel.heap.free
+2 1.0 kernel.heap.alloc
+1 0.5 user_copy_from
+1 0.5 kernel.vfs.normalize
+1 0.5 kernel.vfs.followLinksChecked
+# lock class, contended, ns waited
+address_space 1 13996
+cached_pages 154 104698
+condition 491212 52819490
+timer 11 1793
+scheduler 776553 97745405
+kernel_region 2409 163967
+
+## --only erofs_tree_walk
+# samples 212 (10 runs summed)
+# count percent function
+30 14.2 kernel.syscall.sysWrite
+28 13.2 kernel.vfs.resolve
+22 10.4 kernel.thread.idleOnce
+14 6.6 kernel.sync.mutex.Mutex.lock
+12 5.7 memset
+12 5.7 kernel.heap.alloc
+11 5.2 kernel.fs.erofsfs.findLocked
+10 4.7 kernel.thread.firstRun
+7 3.3 memcpy
+7 3.3 kernel.sync.mutex.Mutex.unlock
+5 2.4 kernel.vfs.isDirectory
+4 1.9 kernel.pagecache_core.Cache(kernel.pagecache.Env).readPlain
+4 1.9 kernel.heap.free
+4 1.9 kernel.fs.erofs.Volume.inode
+# lock class, contended, ns waited
+cached_pages 517 366730
+timer 48 13783
+scheduler 854 541353
+
+## --only erofs_seq_read
+# samples 456 (10 runs summed)
+# count percent function
+118 25.9 kernel.pagecache_core.Cache(kernel.pagecache.Env).readPlain
+74 16.2 memcpy
+49 10.7 kernel.pagecache_core.Cache(kernel.pagecache.Env).lookAhead
+48 10.5 kernel.thread.idleOnce
+30 6.6 kernel.syscall.sysWrite
+29 6.4 memset
+25 5.5 kernel.pagecache_core.Cache(kernel.pagecache.Env).getPage
+20 4.4 kernel.pagecache.forget
+10 2.2 kernel.thread.firstRun
+9 2.0 user_copy
+9 2.0 kernel.pagecache_core.Cache(kernel.pagecache.Env).perform
+9 2.0 drivers.nvme.sendStarted
+4 0.9 drivers.nvme.attempt
+3 0.7 kernel.pagecache.ioThread
+# lock class, contended, ns waited
+process_tree 4 600
+address_space 37 420392
+descriptor_table 952 50634
+cached_pages 6953048 3418527920
+condition 7 610
+nvme_queue 2873 14351669
+timer 1204 228820
+scheduler 919894 203588266
+kernel_region 12867 1137545
+page_allocator 2557 234304

@@ -114,6 +114,10 @@ A decision that is changed is changed here too, with the date and why.
 - **A volume's lock: many readers or one writer, never held while the
   disk is waited for** (2026-11-30). Done so far for reads of cached
   data, which take no lock of the volume's; per-inode locks are a task.
+  Not yet for filling a page that is not cached: myfs and FAT32 hold the
+  volume's lock across that read from the disk (EROFS does not), so four
+  threads reading at random from the disk took 4 to 5 times Linux's time
+  on 2026-12-01 (one thread 1.1 to 1.3); tasks in the roadmap.
 - **The system on a disk** (2026-11-30, done 2026-12-01): the kernel's
   command line names an EROFS partition as the root and a myfs partition
   as the state (`root=LABEL=root state=LABEL=state` in `limine.conf`;

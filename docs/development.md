@@ -232,9 +232,10 @@ reached is in the commit that moved it.
 
 ## Storage against Linux
 
-Measured 2026-11-30, before the page cache of files, the caches of paths
-and the read-ahead by file of 2026-12-01; running the set again is a task
-in the roadmap.
+Measured 2026-11-30 (commit 338eac8), and again 2026-12-01 (commit
+ea27d6a) after the files' pages in the page cache, the caches of paths,
+FAT32's runs and the read-ahead by file of that day; the table below has
+both.
 
 `tools/bench/run.sh` also measures storage (`bench.zig`, its storage
 section): the same program in both guests, on the same virtual disk.
@@ -286,59 +287,156 @@ place). MyOS's page cache holds at most a quarter of the memory (256 MiB
 here), Linux's most of it; the files are sized so that what a cached
 benchmark reads fits in both (64 MiB, or 4 × 32 MiB), but Linux reads
 ahead and keeps more. The FAT32 and EROFS volumes are the very same bytes
-on both. MyOS's EROFS had no cache then (it read the disk on every
-call; files' pages are in the page cache since 2026-12-01), so its cached
-and cold numbers are the same. The
-host is a busy development machine: the numbers are two full runs on
-2026-11-30 (`tools/bench/results/storage-338eac8-1.csv` and `-2.csv`),
-and each cell gives both; the profiles of each family run alone are in
-`storage-338eac8-profile.txt`.
+on both. On 2026-11-30 MyOS's EROFS had no cache (it read the disk on
+every call), so its cached and cold numbers were the same; since
+2026-12-01 its files' pages are in the page cache as myfs's and FAT32's
+are. The host is a development machine (idle for the runs of
+2026-12-01): each set is two full runs (`tools/bench/results/
+storage-338eac8-1.csv` and `-2.csv`, `storage-ea27d6a-1.csv` and
+`-2.csv`), and each cell gives both; the profiles of the families run
+alone are in `storage-338eac8-profile.txt` and
+`storage-ea27d6a-profile.txt`.
 
 **Results** (Linux with its default mitigations; one copy, and the ratio
-with four):
+with four; 2026-12-01, with MyOS's time and the ratios of 2026-11-30
+beside them):
 
-| Benchmark | Linux | MyOS | MyOS ÷ Linux | ÷ with 4 copies |
-| --- | --- | --- | --- | --- |
-| `erofs_lookup` | 382 ns – 581 ns | 3175 µs – 3200 µs | 5468 – 8385 | 54377 – 55546 |
-| `erofs_lookup_cold` | 14.2 µs – 14.4 µs | 3193 µs – 3199 µs | 222 – 224 | – |
-| `erofs_rand_read` | 186 ns – 203 ns | 90.5 µs – 94.6 µs | 465 – 486 | 14705 – 14782 |
-| `erofs_rand_read_cold` | 62.6 µs – 67.1 µs | 89.1 µs – 91.4 µs | 1.36 – 1.42 | 34.4 – 85.6 |
-| `erofs_seq_read` | 1.42 µs – 1.45 µs | 1312 µs – 1314 µs | 902 – 925 | 27630 – 30618 |
-| `erofs_seq_read_cold` | 15.4 µs – 38.5 µs | 1309 µs | 34.0 – 84.9 | 1200 – 2117 |
-| `erofs_tree_walk` | 209 ns | 4905 µs – 4935 µs | 23479 – 23648 | – |
-| `erofs_tree_walk_cold` | 1.32 µs – 1.39 µs | 4913 µs – 4928 µs | 3534 – 3732 | – |
-| `native_create` | 2.99 µs – 3.30 µs | 95.8 µs – 96.8 µs | 29.0 – 32.4 | 80.0 – 99.3 |
-| `native_fsync_append` | 900 µs – 933 µs | 1906 µs – 2007 µs | 2.04 – 2.23 | 2.42 – 2.75 |
-| `native_lookup` | 256 ns – 272 ns | 18.5 µs – 18.7 µs | 68.7 – 72.3 | 346 – 406 |
-| `native_lookup_cold` | 14.6 µs – 16.2 µs | 112 µs | 6.90 – 7.66 | – |
-| `native_rand_read` | 248 ns – 252 ns | 6.73 µs – 7.01 µs | 27.2 – 27.9 | 256 – 366 |
-| `native_rand_read_cold` | 66.8 µs – 67.5 µs | 84.7 µs – 86.4 µs | 1.26 – 1.29 | 5.08 – 6.57 |
-| `native_rand_write` | 6.05 µs – 6.15 µs | 101 µs | 16.5 – 16.6 | 23.1 – 25.1 |
-| `native_rand_write_cold` | 9.88 µs – 11.6 µs | 118 µs – 119 µs | 10.3 – 11.9 | – |
-| `native_seq_read` | 1.47 µs – 1.70 µs | 106 µs – 108 µs | 62.3 – 73.1 | 145 – 180 |
-| `native_seq_read_cold` | 35.5 µs – 35.9 µs | 1403 µs – 1407 µs | 39.1 – 39.6 | 83.3 – 90.1 |
-| `native_seq_write` | 21.7 µs – 21.9 µs | 1442 µs – 1453 µs | 66.4 | 88.5 – 89.3 |
-| `native_stat` | 217 ns – 289 ns | 4.08 µs – 4.14 µs | 14.1 – 19.0 | 142 – 148 |
-| `native_tree_walk` | 267 ns – 273 ns | 14.1 µs – 14.2 µs | 52.1 – 52.7 | – |
-| `native_tree_walk_cold` | 5.42 µs – 5.62 µs | 22.5 µs – 22.6 µs | 4.01 – 4.17 | – |
-| `native_unlink` | 2.64 µs – 3.00 µs | 4.29 µs – 4.36 µs | 1.45 – 1.63 | 5.76 – 6.43 |
-| `vfat_create` | 120 µs – 122 µs | 174 µs – 176 µs | 1.44 – 1.45 | 2.39 – 2.43 |
-| `vfat_fsync_append` | 854 µs – 921 µs | 1395 µs – 1403 µs | 1.52 – 1.63 | 1.41 – 1.53 |
-| `vfat_lookup` | 417 ns – 442 ns | 688 µs – 689 µs | 1557 – 1654 | 5558 – 5586 |
-| `vfat_lookup_cold` | 445 µs – 446 µs | 701 µs – 716 µs | 1.57 – 1.61 | – |
-| `vfat_rand_read` | 238 ns | 15.4 µs – 15.7 µs | 64.6 – 66.1 | 348 – 405 |
-| `vfat_rand_read_cold` | 70.2 µs – 71.2 µs | 92.3 µs – 94.1 µs | 1.30 – 1.34 | 6.92 – 7.26 |
-| `vfat_rand_write` | 7.11 µs – 7.23 µs | 79.5 µs – 80.0 µs | 11.0 – 11.2 | 15.7 – 16.2 |
-| `vfat_rand_write_cold` | 14.1 µs – 14.5 µs | 94.1 µs – 94.2 µs | 6.49 – 6.69 | – |
-| `vfat_seq_read` | 1.65 µs – 1.79 µs | 7.46 µs – 7.93 µs | 4.43 – 4.52 | 31.7 – 36.1 |
-| `vfat_seq_read_cold` | 26.4 µs – 45.6 µs | 1276 µs – 1441 µs | 31.6 – 48.4 | 33.3 – 55.5 |
-| `vfat_seq_write` | 46.7 µs – 49.5 µs | 1273 µs – 1284 µs | 25.7 – 27.5 | 6.61 – 7.70 |
-| `vfat_stat` | 352 ns – 357 ns | 141 µs – 143 µs | 400 – 401 | 1188 – 1714 |
-| `vfat_tree_walk` | 417 ns – 422 ns | 22.9 µs – 23.1 µs | 54.6 – 54.9 | – |
-| `vfat_tree_walk_cold` | 11.2 µs | 29.3 µs – 29.8 µs | 2.60 – 2.66 | – |
-| `vfat_unlink` | 8.60 µs – 9.00 µs | 944 µs – 955 µs | 106 – 110 | 124 – 126 |
+| Benchmark | Linux | MyOS | MyOS ÷ Linux | ÷ with 4 copies | MyOS 2026-11-30 | ÷ then | ÷ with 4 then |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `erofs_lookup` | 357 ns – 403 ns | 2.67 µs – 2.69 µs | 6.63 – 7.54 | 72.7 – 84.0 | 3175 µs – 3200 µs | 5468 – 8385 | 54377 – 55546 |
+| `erofs_lookup_cold` | 13.3 µs – 13.5 µs | 17.0 µs – 18.1 µs | 1.26 – 1.36 | – | 3193 µs – 3199 µs | 222 – 224 | – |
+| `erofs_rand_read` | 187 ns – 190 ns | 476 ns – 501 ns | 2.54 – 2.64 | 4.24 – 4.41 | 90.5 µs – 94.6 µs | 465 – 486 | 14705 – 14782 |
+| `erofs_rand_read_cold` | 63.9 µs – 66.8 µs | 85.4 µs – 85.7 µs | 1.28 – 1.34 | 1.88 – 2.17 | 89.1 µs – 91.4 µs | 1.36 – 1.42 | 34.4 – 85.6 |
+| `erofs_seq_read` | 1.43 µs | 6.73 µs – 6.74 µs | 4.70 – 4.72 | 3.96 – 4.72 | 1312 µs – 1314 µs | 902 – 925 | 27630 – 30618 |
+| `erofs_seq_read_cold` | 15.0 µs – 15.2 µs | 63.0 µs – 63.9 µs | 4.14 – 4.26 | 3.12 – 4.56 | 1309 µs | 34.0 – 84.9 | 1200 – 2117 |
+| `erofs_tree_walk` | 198 ns – 202 ns | 3.47 µs | 17.2 – 17.5 | – | 4905 µs – 4935 µs | 23479 – 23648 | – |
+| `erofs_tree_walk_cold` | 1.25 µs – 1.32 µs | 3.58 µs – 3.65 µs | 2.76 – 2.86 | – | 4913 µs – 4928 µs | 3534 – 3732 | – |
+| `native_create` | 2.96 µs – 3.19 µs | 10.2 µs – 10.7 µs | 3.21 – 3.63 | 12.0 – 16.9 | 95.8 µs – 96.8 µs | 29.0 – 32.4 | 80.0 – 99.3 |
+| `native_fsync_append` | 849 µs – 869 µs | 1457 µs – 1487 µs | 1.68 – 1.75 | 1.53 – 1.54 | 1906 µs – 2007 µs | 2.04 – 2.23 | 2.42 – 2.75 |
+| `native_lookup` | 245 ns – 258 ns | 2.44 µs – 2.53 µs | 9.79 – 9.94 | 126 – 128 | 18.5 µs – 18.7 µs | 68.7 – 72.3 | 346 – 406 |
+| `native_lookup_cold` | 12.8 µs – 14.1 µs | 86.0 µs – 86.4 µs | 6.12 – 6.76 | – | 112 µs | 6.90 – 7.66 | – |
+| `native_rand_read` | 210 ns – 216 ns | 479 ns – 496 ns | 2.22 – 2.36 | 6.05 – 7.43 | 6.73 µs – 7.01 µs | 27.1 – 27.9 | 256 – 366 |
+| `native_rand_read_cold` | 66.8 µs – 66.9 µs | 80.9 µs – 81.5 µs | 1.21 – 1.22 | 4.10 – 5.22 | 84.7 µs – 86.4 µs | 1.26 – 1.29 | 5.08 – 6.57 |
+| `native_rand_write` | 5.84 µs – 6.01 µs | 9.42 µs – 9.64 µs | 1.60 – 1.61 | 2.81 – 2.91 | 101 µs | 16.5 – 16.6 | 23.1 – 25.1 |
+| `native_rand_write_cold` | 10.7 µs – 10.8 µs | 28.3 µs – 28.9 µs | 2.65 – 2.67 | – | 118 µs – 119 µs | 10.3 – 11.9 | – |
+| `native_seq_read` | 1.38 µs – 1.58 µs | 6.69 µs – 6.70 µs | 4.23 – 4.87 | 4.68 – 4.88 | 106 µs – 108 µs | 62.3 – 73.1 | 145 – 180 |
+| `native_seq_read_cold` | 35.3 µs – 35.7 µs | 46.9 µs – 48.0 µs | 1.33 – 1.34 | 1.70 – 2.71 | 1403 µs – 1407 µs | 39.1 – 39.6 | 83.3 – 90.1 |
+| `native_seq_write` | 18.9 µs – 19.7 µs | 58.9 µs – 59.0 µs | 3.00 – 3.13 | 4.81 – 5.03 | 1442 µs – 1453 µs | 66.3 – 66.4 | 88.5 – 89.3 |
+| `native_stat` | 199 ns – 202 ns | 2.20 µs – 2.21 µs | 10.9 – 11.1 | 109 – 140 | 4.08 µs – 4.14 µs | 14.1 – 19.0 | 142 – 148 |
+| `native_tree_walk` | 260 ns – 266 ns | 4.56 µs – 4.60 µs | 17.3 – 17.6 | – | 14.1 µs – 14.2 µs | 52.1 – 52.7 | – |
+| `native_tree_walk_cold` | 5.09 µs – 5.35 µs | 12.0 µs – 12.1 µs | 2.24 – 2.37 | – | 22.5 µs – 22.6 µs | 4.01 – 4.17 | – |
+| `native_unlink` | 2.58 µs – 2.88 µs | 3.22 µs | 1.12 – 1.25 | 6.66 – 7.50 | 4.29 µs – 4.36 µs | 1.45 – 1.63 | 5.76 – 6.43 |
+| `vfat_create` | 116 µs | 96.2 µs – 96.3 µs | 0.83 | 1.65 – 1.72 | 174 µs – 176 µs | 1.44 – 1.45 | 2.39 – 2.43 |
+| `vfat_fsync_append` | 759 µs | 1328 µs – 1333 µs | 1.75 – 1.76 | 1.44 – 1.49 | 1395 µs – 1403 µs | 1.52 – 1.63 | 1.41 – 1.53 |
+| `vfat_lookup` | 393 ns – 394 ns | 145 µs | 369 | 1275 – 1293 | 688 µs – 689 µs | 1557 – 1654 | 5558 – 5586 |
+| `vfat_lookup_cold` | 428 µs – 429 µs | 154 µs | 0.36 | – | 701 µs – 716 µs | 1.57 – 1.61 | – |
+| `vfat_rand_read` | 227 ns – 240 ns | 502 ns – 503 ns | 2.09 – 2.22 | 5.71 – 6.99 | 15.4 µs – 15.7 µs | 64.6 – 66.1 | 348 – 405 |
+| `vfat_rand_read_cold` | 62.4 µs – 71.1 µs | 78.5 µs – 79.2 µs | 1.11 – 1.26 | 4.89 – 4.96 | 92.3 µs – 94.1 µs | 1.30 – 1.34 | 6.92 – 7.26 |
+| `vfat_rand_write` | 6.65 µs – 6.72 µs | 11.9 µs – 12.2 µs | 1.77 – 1.84 | 2.03 – 2.47 | 79.5 µs – 80.0 µs | 11.0 – 11.2 | 15.7 – 16.2 |
+| `vfat_rand_write_cold` | 12.7 µs – 13.2 µs | 17.8 µs – 19.4 µs | 1.35 – 1.52 | – | 94.1 µs – 94.2 µs | 6.49 – 6.69 | – |
+| `vfat_seq_read` | 1.66 µs – 1.67 µs | 6.72 µs – 6.78 µs | 4.04 – 4.06 | 4.59 – 4.68 | 7.46 µs – 7.93 µs | 4.43 – 4.52 | 31.7 – 36.1 |
+| `vfat_seq_read_cold` | 25.4 µs – 25.5 µs | 45.3 µs – 45.9 µs | 1.78 – 1.80 | 1.94 – 2.31 | 1276 µs – 1441 µs | 31.6 – 48.4 | 33.3 – 55.5 |
+| `vfat_seq_write` | 45.3 µs – 45.7 µs | 22.9 µs – 24.3 µs | 0.51 – 0.53 | 0.12 | 1273 µs – 1284 µs | 25.7 – 27.5 | 6.61 – 7.70 |
+| `vfat_stat` | 337 ns – 338 ns | 32.1 µs – 32.3 µs | 95.1 – 95.6 | 416 – 419 | 141 µs – 143 µs | 400 – 401 | 1188 – 1714 |
+| `vfat_tree_walk` | 404 ns – 407 ns | 3.78 µs – 3.81 µs | 9.37 – 9.38 | – | 22.9 µs – 23.1 µs | 54.6 – 54.9 | – |
+| `vfat_tree_walk_cold` | 10.6 µs | 4.15 µs – 4.17 µs | 0.39 – 0.40 | – | 29.3 µs – 29.8 µs | 2.60 – 2.66 | – |
+| `vfat_unlink` | 8.27 µs – 8.44 µs | 698 µs – 734 µs | 84.5 – 87.0 | 101 – 104 | 944 µs – 955 µs | 106 – 110 | 124 – 126 |
 
-Nothing crashed or hung. Where MyOS is within 1.5 times of Linux: random
+**What changed most, 2026-11-30 to 2026-12-01.** Nothing crashed or hung,
+and the two runs agree within a few percent, but for some with several
+copies, Linux's as well as MyOS's (`erofs_seq_read_cold` with 4 copies
+129–236 µs on MyOS, `native_seq_read_cold` with 4 copies 71–121 µs on
+Linux, `native_seq_read` with 2 copies 8.1–12.8 µs on MyOS).
+- Reads of what was read before, on all three filesystems: now a look in
+  the page cache and a copy. `erofs_seq_read` 1.3 ms to 6.7 µs a 64 KiB
+  call, `native_seq_read` 107 µs to 6.7 µs, `erofs_rand_read` 92 µs to
+  0.49 µs, `native_rand_read` 6.9 µs to 0.49 µs, `vfat_rand_read` 15.5 µs
+  to 0.50 µs.
+- Names: `erofs_lookup` 3.2 ms to 2.7 µs and `erofs_tree_walk` 4.9 ms to
+  3.5 µs an entry (EROFS read its directories from the disk every time),
+  `native_lookup` 18.6 µs to 2.5 µs, `native_tree_walk` 14.1 µs to
+  4.6 µs; FAT32's less (`vfat_lookup` 688 µs to 145 µs, `vfat_stat`
+  142 µs to 32 µs, `vfat_unlink` 950 µs to 700–730 µs).
+- The disk, with requests of many pages and read-ahead:
+  `native_seq_read_cold` 1.4 ms to 47 µs, `vfat_seq_read_cold` 1.3–1.4 ms
+  to 45 µs, `erofs_seq_read_cold` 1.3 ms to 63 µs; `native_seq_write`
+  1.45 ms to 59 µs, `vfat_seq_write` 1.28 ms to 23 µs; myfs's writes
+  `native_rand_write` 101 µs to 9.5 µs and `native_create` 96 µs to
+  10.5 µs.
+- Within 1.5 times of Linux with one copy now: `rand_read_cold` on all
+  three (1.1 to 1.3: one request to the disk each, as on Linux),
+  `native_seq_read_cold` (1.33), `erofs_lookup_cold` (1.3),
+  `native_unlink` (1.1 to 1.25), and about `vfat_rand_write_cold` (1.35
+  to 1.52).
+  Faster than Linux's: `vfat_create` (0.83), `vfat_seq_write` (0.5, and
+  0.12 with 4 copies: Linux's `vfat` here writes more slowly than its
+  ext4, which has not been looked at), `vfat_lookup_cold` (0.36) and
+  `vfat_tree_walk_cold` (0.4): MyOS's first scan of a FAT32 directory is
+  cheaper than Linux's.
+
+**What is left** (every gap above 1.5 times is a task in the roadmap;
+the profiles are in `storage-ea27d6a-profile.txt`):
+- **A cached read takes the page cache's one lock twice a page**
+  (`seq_read` 4.0–4.9 times Linux on all three filesystems, 6.7 µs a
+  64 KiB call against 1.4–1.7 µs; `rand_read` 2.1–2.6 times; 4–7 times
+  with 4 copies). `pagecache_core.readPlain` finds and pins each page
+  under the cache's spinlock, copies it, and takes the lock again to
+  unpin it: 32 turns at one lock for 64 KiB. The profile of
+  `erofs_seq_read` is `readPlain` 26%, `memcpy` 16%, `lookAhead` 11%,
+  `getPage` 5%; the lock (`cached_pages`) was contended 7.0 million times
+  in that run, 3.4 s waited, and 2.4 million times (1.6 s) in
+  `native_seq`'s. The same on every filesystem, so it is the cache, not
+  them.
+- **Names the cache of paths does not have** (`native_lookup` 9.8–9.9
+  times, `native_stat` 11, `erofs_lookup` 6.6–7.5, `native_tree_walk` and
+  `erofs_tree_walk` 17, `vfat_tree_walk` 9.4, `native_lookup_cold`
+  6.1–6.8). `blockfs.Names` keeps 256 paths a volume and forgets them all
+  at any change, so random names in a directory of 10 000, or the 4368
+  entries of a tree, are mostly walked again, and the inode read again
+  from the volume (`native_tree_walk`: `vfs.resolve` 8%,
+  `resolveCached` 7%, `getInode` 6%, the tree's lookups 12%;
+  `erofs_tree_walk`: `vfs.resolve` 13%, `findLocked` 5%). Linux's dentry
+  and inode caches answer from memory.
+- **One lock per volume, with several copies** (with 4 copies
+  `native_lookup` 126–128 times, `native_stat` 109–140, `native_create`
+  12–17, `native_unlink` 6.7–7.5, `erofs_lookup` 73–84). In the profile of
+  `native_lookup` `Mutex.lock` and `unlock` are 26% of the samples, and
+  56% is idle (threads asleep on the volume's mutex). Reads from the disk
+  of several threads wait for each other too (`rand_read_cold` with 4
+  copies: myfs 4.1–5.2 times, FAT32 4.9–5.0, EROFS 1.9–2.2): myfs and
+  FAT32 fill a file's page under the volume's lock (`objectRead`), held
+  across the read from the disk.
+- **FAT32's directories: a lookup the cache of paths does not have scans
+  the directory from its start and decodes every entry** (`vfat_lookup`
+  369 times, 1275–1293 with 4 copies; `vfat_stat` 95, 416–419;
+  `vfat_unlink` 85–87, 101–104). The profile of `vfat_lookup`:
+  `Volume.scan` 34%, `putShortChar` 20%, `shortName` 13%; of
+  `vfat_unlink`: `scan` 26%, `readPlain` 11%, `putShortChar` 9%,
+  `shortName` 7%, `clusterAt` 7%.
+- **Writes go into the filesystem at once** (`native_seq_write` 3.0–3.1
+  times, 4.8–5.0 with 4 copies; `native_create` 3.2–3.6; `native_rand_write`
+  1.6, 2.8–2.9 with 4; `native_rand_write_cold` 2.65; `vfat_rand_write`
+  1.8, 2.0–2.5 with 4): a `write` puts its bytes in the file's page and
+  in the filesystem, under the volume's lock (the page cache's writing
+  side is a task of the I/O core). `native_create`'s profile is 63%
+  idle. Its tail is smaller: 10.2–10.7 µs on average against a 99th
+  percentile of 9.9–10.0 µs (97 µs and 22 µs before).
+- **`fsync`** (`native_fsync_append` 1.7 times, 1.5 with 4 copies;
+  `vfat_fsync_append` 1.75, 1.4–1.5 with 4): not profiled again; on
+  2026-11-30 the time was the disk's.
+- **EROFS from the disk in sequence** (`erofs_seq_read_cold` 4.1–4.3
+  times, 63 µs against 15 µs, where myfs is 1.33): EROFS has no
+  read-ahead by file (`filemap.Fs.ahead`, which myfs and FAT32 have),
+  only the device's own look for sequences.
+- **Two copies reading from the disk in sequence are slower than four**:
+  `native_seq_read_cold` 374–379 µs a call with 2 copies against
+  192–206 µs with 4 (Linux 70 µs and 71–121 µs), `vfat_seq_read_cold`
+  199–234 µs against 171 µs, in both runs. Not looked at, nor
+  `vfat_seq_read_cold` with one copy (1.8 times) and EROFS's random reads
+  from the disk with 4 copies (1.9–2.2 times, though EROFS fills a page
+  without its volume's lock).
+
+**On 2026-11-30** nothing crashed or hung. Where MyOS was within 1.5 times of Linux: random
 4 KiB reads from the disk with one thread (`rand_read_cold`, 1.3 to 1.4 on
 all three filesystems: one request to the disk each, as on Linux),
 `native_unlink` (1.5 to 1.6), `vfat_create` (1.44) and `vfat_fsync_append`

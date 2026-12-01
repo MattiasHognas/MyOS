@@ -319,7 +319,10 @@ pub const Cached = struct {
 /// the call itself), and each time the filesystem walked the path from
 /// its root, through every directory on the way: a `stat` of a name in a
 /// directory of 10 000 took 70 times Linux's time on myfs, 1600 on FAT32
-/// and 5000 on EROFS (measured 2026-11-30).
+/// and 5000 on EROFS (measured 2026-11-30). With this cache, 10, 370 and 7
+/// times (measured 2026-12-01): random names in a directory of 10 000 are
+/// mostly not among the `SLOTS` kept, and a name not kept is walked as
+/// before (a cache of names in the VFS is a roadmap task).
 ///
 /// By the path's bytes as given (normalized by the VFS, links followed
 /// before it asks), so two spellings of one FAT name are two entries of
