@@ -43,11 +43,13 @@ they are is in [decisions](decisions.md).
    timer interrupt ends its time slice. Each of the three enters the kernel
    on that thread's kernel stack.
 4. A system call is carried out by the thread that made it; it may block.
-   An exception the program caused kills the process. A timer interrupt may
-   switch to another thread.
+   An exception the program caused becomes a signal (`SIGSEGV`, `SIGFPE`,
+   ...), which its handler may catch, as on Linux; one it does not handle
+   ends the process. A timer interrupt may switch to another thread.
 5. When the program exits, its files are closed and its exit status is kept
-   for whoever waits for it. Its address space and kernel stack are freed by
-   the next thread that runs.
+   for whoever waits for it. Its other threads are ended first, and its
+   address space is freed before the parent is told; each thread's kernel
+   stack is freed by the next thread that runs (from the zombie list).
 
 ## Boot
 
@@ -60,14 +62,17 @@ Limine loads the kernel and the initrd, answers the requests declared in
 3. the Meltdown check, x87/SSE/AVX state, the random-number generator;
 4. a guarded kernel stack for the boot thread, which then leaves the
    bootloader's stack;
-5. kernel symbols, ACPI, the interrupt controllers, the HPET, PCI and NVMe,
-   the timer and system calls;
+5. kernel symbols, ACPI, the interrupt controllers, the HPET, the page
+   cache, PCI and the disks (NVMe), the network (the stack, virtio-net,
+   DHCP), the timer and system calls;
 6. the other CPUs, one at a time, each set up like the boot CPU and
    checked against it (`src/arch/x86_64/smp.zig`);
-7. the initrd as the root filesystem.
+7. the initrd as the root filesystem, and `/tmp`.
 
-The normal kernel then starts `/sbin/init`, which starts the shell, and its
-boot thread blocks for good.
+The normal kernel then puts the system's image and state from the disk in
+place when the command line names them (`root=`, `state=`:
+`src/kernel/fs/sysdisk.zig`), starts `/sbin/init`, which starts the shell,
+and its boot thread retires (`thread.retire`): there is no idle thread.
 The test kernel runs the test scenario QEMU asked for instead
 ([testing](testing.md)).
 
@@ -119,17 +124,24 @@ copies through routines that check the range, cannot be made to reach kernel
 memory, and turn a fault into an error. Read: `src/kernel/uaccess.zig`,
 `src/arch/x86_64/usercopy.zig`, `nospec.zig`.
 
-**Physical memory.** One bit per 4 KiB page; pages that go to a program or
-become page tables are zeroed first. Read: `src/kernel/pmm.zig`,
+**Physical memory.** One bit per 4 KiB page, with a cache of free pages
+per CPU in front (as Linux's per-CPU page lists); pages that go to a
+program or become page tables are zeroed first. Read: `src/kernel/pmm.zig`,
 `page_bitmap.zig`.
 
-**Virtual memory.** Four-level page tables. Mapping never replaces a
-mapping, and either succeeds or changes nothing. Read:
-`src/arch/x86_64/vmm.zig`.
+**Virtual memory.** Four-level page tables, 2 MiB pages where a region
+allows them. Mapping never replaces a mapping, and either succeeds or
+changes nothing. A process's memory is a list of regions beside its page
+tables (what `mmap` made, with its permissions and file); pages come when
+they are touched, and `fork` shares them copy-on-write. Read:
+`src/arch/x86_64/vmm.zig`, `src/kernel/vm_regions.zig`,
+`src/kernel/user_memory.zig`.
 
-**Kernel heap and kernel stacks.** A first-fit heap for the kernel's own
-objects; stacks in their own region with guard pages, so an overflow faults
-instead of corrupting memory. Read: `src/kernel/heap.zig`, `kstack.zig`.
+**Kernel heap and kernel stacks.** The heap for the kernel's own objects:
+small blocks in size classes from slabs, with a stack of free blocks per
+CPU (as Bonwick's magazines), large ones from a first-fit list. Stacks in
+their own region with guard pages, so an overflow faults instead of
+corrupting memory. Read: `src/kernel/heap.zig`, `kstack.zig`.
 
 **Threads and scheduling.** A ready queue per CPU, round robin with a
 50 ms time slice, under one scheduler lock; kernel code can be preempted.
@@ -165,20 +177,39 @@ user thread to another. Read: `src/arch/x86_64/fpu.zig`.
 paths: the read-only initrd at the root (or, when the command line names
 them, the system's EROFS image from the disk as the root and the
 directories of its myfs state volume at `/var`, `/home`, `/root` and over
-the image's `/etc`: `src/kernel/fs/sysdisk.zig`, `src/kernel/fs/subtree.zig`),
-the filesystem in memory at `/tmp`, and FAT32, EROFS and myfs volumes that
-`mount(2)` puts at a directory. The mount
-table has eight slots and no lock: each slot has a word that says whether
-it holds a mount and counts the calls using it; a call pins the slot it
-resolves a path to while it is in the filesystem, and `vfs.unmount`
-empties a slot only when no call uses it and the filesystem is not busy
-(`Fs.busy`: a file of it open), in one atomic step. Any filesystem can be
-unmounted that way, myfs too. A filesystem on a disk
-gives inode numbers that stay the same (`Node.ino`) and reads that can
-fail (`Ops.read_checked`, `EIO`). Read: `src/kernel/vfs.zig`,
-`src/kernel/fs/tarfs.zig`; for FAT32, the volume code (read, and written in an order that keeps a crash to the file changed) in
-`src/kernel/fs/fat32.zig` (no kernel dependencies, tested on the host
-with `tools/mkfat`'s images, `fsck.fat` and every crash state of its writes) and the mount in `src/kernel/fs/fatfs.zig`, through the page cache; for EROFS (the system image), the reader in `src/kernel/fs/erofs.zig` (no kernel dependencies, tested on the host with `tools/mkerofs`'s images and `mkcomposefs`'s) and the mount in `src/kernel/fs/erofsfs.zig`; for the table of mounted volumes they share, and the page cache as a partition's blocks, `src/kernel/fs/blockfs.zig` (its requests of many pages, read-ahead and I/O threads: `src/kernel/pagecache_core.zig`, `src/kernel/pagecache.zig`); for what a descriptor can refer to besides a file (the console, a pipe, a device): `src/kernel/open_file.zig`, `src/kernel/pipe.zig`; for the text files of `/proc`: `src/kernel/procfs.zig`; for the archive format of the initrd: `src/kernel/fs/tar.zig`; for the filesystem in memory at `/tmp`: `src/kernel/fs/ramfs.zig`, `src/kernel/fs/tmpfs.zig`; for the disk's own format: [myfs](filesystem.md), `src/kernel/fs/myfs/` (no kernel dependencies, tested on the host), and its mount, through the page cache, with the committer and the orphan list: `src/kernel/fs/myfsfs.zig` (what a program is promised: [persistence.md](persistence.md)); for the terminal: `src/kernel/tty_core.zig` (line editing), `src/kernel/tty.zig`; for signals: `src/kernel/signal.zig`, `src/kernel/signal_frame.zig`; for `eventfd` and `epoll`: `src/kernel/epoll.zig`.
+the image's `/etc`), the filesystem in memory at `/tmp`, and FAT32, EROFS
+and myfs volumes that `mount(2)` puts at a directory. The mount table has
+eight slots and no lock: each slot has a word that says whether it holds a
+mount and counts the calls using it; a call pins the slot it resolves a
+path to while it is in the filesystem, and `vfs.unmount` empties a slot
+only when no call uses it and the filesystem is not busy (`Fs.busy`: a
+file of it open), in one atomic step. Any filesystem can be unmounted that
+way, myfs too. A filesystem on a disk gives inode numbers that stay the
+same (`Node.ino`) and reads that can fail (`Ops.read_checked`, `EIO`).
+Read: `src/kernel/vfs.zig`, and for each part:
+
+- the initrd: `src/kernel/fs/tarfs.zig`, its archive format `fs/tar.zig`;
+- `/tmp`: `fs/ramfs.zig`, `fs/tmpfs.zig`;
+- FAT32: the volume code in `fs/fat32.zig` (read, and written in an order
+  that keeps a crash to the file changed; no kernel dependencies, tested on
+  the host with `tools/mkfat`'s images, `fsck.fat` and every crash state of
+  its writes) and the mount in `fs/fatfs.zig`;
+- EROFS (the system image): the reader in `fs/erofs.zig` (no kernel
+  dependencies, tested on the host with `tools/mkerofs`'s images and
+  `mkcomposefs`'s) and the mount in `fs/erofsfs.zig`;
+- myfs, the disk's own format: [myfs](filesystem.md), `fs/myfs/` (no kernel
+  dependencies, tested on the host), and its mount with the committer and
+  the orphan list, `fs/myfsfs.zig` (what a program is promised:
+  [persistence](persistence.md));
+- what volumes on disks share (the table of mounted volumes, the page cache
+  as a partition's blocks): `fs/blockfs.zig`;
+- the system on the disk: `fs/sysdisk.zig`, `fs/subtree.zig`;
+- what a descriptor can refer to besides a file (the console, a pipe, a
+  device): `src/kernel/open_file.zig`, `pipe.zig`;
+- the text files of `/proc`: `procfs.zig`;
+- the terminal: `tty_core.zig` (line editing), `tty.zig`;
+- signals: `signal.zig`, `signal_frame.zig`;
+- `eventfd` and `epoll`: `epoll.zig`, `readiness.zig`.
 
 **Storage.** Block devices (disks, their GPT partitions, each with a
 node in `/dev`) behind one interface, and one page cache in front of
@@ -242,7 +273,7 @@ so MyOS uses those names rather than names of its own.
 
 | Path | Holds |
 | --- | --- |
-| `/usr/bin` | Programs: MyOS's own (`sh`, `hello`) and installed ones |
+| `/usr/bin` | Programs: MyOS's own (`init`, `sh`, `ls`, `cat`, `ps`, ...: `app/bin/`) and installed ones |
 | `/usr/lib`, `/usr/lib/x86_64-linux-gnu` | Libraries; glibc's in the second, where Debian puts them, with its loader |
 | `/usr/lib64` | The loader's name programs ask for (`ld-linux-x86-64.so.2`), a link into `/usr/lib/x86_64-linux-gnu` |
 | `/bin`, `/sbin`, `/lib`, `/lib64` | Links into `/usr` |
@@ -252,7 +283,7 @@ so MyOS uses those names rather than names of its own.
 | `/var`, `/run` | State the system keeps (on the state partition, when the system boots from its disk); what is only there while it runs |
 | `/tmp` | Temporary files, in memory (`fs/tmpfs.zig`) |
 | `/mnt`, `/media` | Other disks |
-| `/proc`, `/dev` | Made by the kernel (`procfs.zig`, `syscall.zig`) |
+| `/proc`, `/dev` | Made by the kernel (`procfs.zig`; `syscall.zig` and, for the disks and their partitions, `block/devnode.zig`) |
 | `/boot` | The kernel and the boot loader, on the ISO |
 | `/test`, `/fixtures` | Test images only: MyOS's test programs, and programs built for Linux by `tests/fixtures/build.sh` |
 

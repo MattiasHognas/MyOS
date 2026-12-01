@@ -61,9 +61,9 @@ A decision that is changed is changed here too, with the date and why.
   TLB flushes or freeing (`munmap` flushes after it lets go); finer locks
   are a task for when a benchmark shows the lock again.
 - **Programs are started as on Linux**: `fork` (copy-on-write), `vfork`,
-  `clone` and `execve`; there is no private spawn call. `app/lib.zig`'s
-  `run` is `fork`, `execve` and `wait4` with a close-on-exec pipe for the
-  error, as `posix_spawn` does it.
+  `clone` and `execve`; there is no private spawn call. MyOS's own
+  programs start others with `fork`, `execve` and `wait4` (`app/bin/init.zig`,
+  `app/bin/sh.zig`, which runs a pipeline that way).
 - **Scheduling: a ready queue per CPU under one scheduler lock**
   (`thread.zig`). Splitting the lock per CPU was measured on 8 CPUs
   (2026-11-28: 0.03 % of the CPU time waited) and not done; measure again
