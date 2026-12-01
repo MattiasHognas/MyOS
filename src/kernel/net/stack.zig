@@ -3090,6 +3090,7 @@ pub fn tcpRelease(cn: *Conn, how: Release) void {
             .reset => cn.c.abort(),
             .lingered => cn.c.close(),
         }
+        cn.c.letGo(nowMs());
         {
             const st = lock.acquire();
             defer lock.release(st);

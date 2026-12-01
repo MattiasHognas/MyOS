@@ -3189,3 +3189,66 @@ test "two window updates that say nothing else, come the wrong way round: the la
         try expectEqual(@as(u32, 0), a.snd_wnd);
     }
 }
+
+test "a connection its program let go of does not wait for the peer's end for ever; one still held does" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    try pair(8192, &a, &b, &bufs);
+    defer free(&bufs);
+    a.config.fin_timeout = 3000;
+    var n: Net = .{ .a = &a, .b = &b };
+    try handshake(&n, 1, 2);
+    // Closed and let go of: our FIN is acknowledged, and the peer, which
+    // never closes, sends none of its own.
+    a.close();
+    try n.until(.fin_wait_2, .close_wait);
+    try expectEqual(@as(?u64, null), a.fin_wait_deadline);
+    a.letGo(n.now);
+    const let_go_at = n.now;
+    try expectEqual(@as(?u64, let_go_at + 3000), a.nextDeadline());
+    // Given up when the time is over, and not before; without an error
+    // and without a word to the peer.
+    try n.until(.closed, .close_wait);
+    try expect(n.now >= let_go_at + 3000 and n.now < let_go_at + 3000 + 500);
+    try expectEqual(@as(?tcp.Error, null), a.err);
+
+    // Let go of before the FIN is acknowledged: the time runs from when
+    // it is.
+    var c: Connection = undefined;
+    var d: Connection = undefined;
+    var more: [4][]u8 = undefined;
+    try pair(8192, &c, &d, &more);
+    defer free(&more);
+    c.config.fin_timeout = 3000;
+    var m: Net = .{ .a = &c, .b = &d };
+    try handshake(&m, 3, 4);
+    c.close();
+    c.letGo(m.now);
+    try expectEqual(@as(?u64, null), c.fin_wait_deadline);
+    try m.until(.fin_wait_2, .close_wait);
+    try expect(c.fin_wait_deadline != null);
+    // The peer ends its side in time: TIME-WAIT as ever, the limit gone.
+    d.close();
+    try m.until(.time_wait, .closed);
+    try expectEqual(@as(?u64, null), c.fin_wait_deadline);
+    try m.until(.closed, .closed);
+
+    // Closed for writing but still held (a program that reads on after
+    // `shutdown`): it waits for the peer as long as the peer likes.
+    var e: Connection = undefined;
+    var f: Connection = undefined;
+    var last: [4][]u8 = undefined;
+    try pair(8192, &e, &f, &last);
+    defer free(&last);
+    e.config.fin_timeout = 3000;
+    var k: Net = .{ .a = &e, .b = &f };
+    try handshake(&k, 5, 6);
+    e.close();
+    try k.until(.fin_wait_2, .close_wait);
+    try expectEqual(@as(?u64, null), e.nextDeadline());
+    try expectEqual(@as(usize, 4), f.send("late"));
+    try k.until(.fin_wait_2, .close_wait);
+    var buf: [8]u8 = undefined;
+    try expectEqual(@as(usize, 4), e.recv(&buf));
+}

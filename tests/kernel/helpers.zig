@@ -2689,6 +2689,7 @@ pub fn networkTcp() u32 {
     // TIME-WAIT is a minute: the connection closed here would be freed
     // in the middle of a later case, which counts memory. A moment, here.
     stack.tcp_config.time_wait = 200;
+    stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer stack.tcp_config = .{};
 
     // Listening before anything else: the host's caller has been trying
@@ -2935,6 +2936,7 @@ pub fn networkRxStream() u32 {
     const stack = kernel_root.kernel.net.stack;
     const host = kernel_root.kernel.net.packet.ip(10, 0, 2, 2);
     stack.tcp_config.time_wait = 200; // (as in `networkTcp`)
+    stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer stack.tcp_config = .{};
     const cn = stack.tcpConnect(host, port, 5000) catch return 2;
     defer stack.tcpClose(cn);
@@ -2996,6 +2998,7 @@ pub fn networkLinkChange() u32 {
     defer stack.setAddress(ip(10, 0, 2, 15), ip(255, 255, 255, 0), host);
     if (!stack.ping(host, 0x4d59, 40, 2000)) return 4;
     stack.tcp_config.time_wait = 200; // (as in `networkTcp`)
+    stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer stack.tcp_config = .{};
     const cn = stack.tcpConnect(host, port, 5000) catch return 5;
     defer stack.tcpClose(cn);
@@ -3093,6 +3096,7 @@ pub fn networkKeepalive() u32 {
     const port = std.fmt.parseInt(u16, port_text, 10) catch return 1;
     useQemuAddress();
     stack.tcp_config.time_wait = 200; // (as in `networkTcp`)
+    stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer stack.tcp_config = .{};
     const host = ip(10, 0, 2, 2);
     const cn = stack.tcpOpen(host, port, 0) catch return 2;
@@ -6682,6 +6686,7 @@ pub fn tcpSynCookies() u32 {
     const stack = kernel_root.kernel.net.stack;
     const ip = kernel_root.kernel.net.packet.ip;
     stack.tcp_config.time_wait = 200; // (as in `networkTcp`)
+    stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer stack.tcp_config = .{};
     if (!networkTcpSettled()) return 1;
     const memory = heap.stats().bytes_in_use;
@@ -7124,6 +7129,7 @@ pub fn tcpConcurrency() u32 {
     const config = stack.tcp_config;
     const half_open = stack.tcp_half_open_limit;
     stack.tcp_config.time_wait = 100;
+    stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     stack.tcp_config.rto_initial = 100;
     stack.tcp_config.syn_retries = 2;
     stack.tcp_config.keep_idle = 30;

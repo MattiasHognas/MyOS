@@ -348,6 +348,7 @@ fn socketsProgram() TestError!void {
     // TIME-WAIT is a minute: a connection closed here would be freed in
     // the middle of a later case, which counts memory. A moment, here.
     root.kernel.net.stack.tcp_config.time_wait = 200;
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     _ = helpers.runProgram("/test/sockets"); // warm up: the heap may grow
     if (!helpers.networkTcpSettled()) report("connections left after the first run", root.kernel.net.stack.tcpCount());
@@ -371,6 +372,7 @@ fn socketsProgram() TestError!void {
 /// (`helpers.socketsWhileTcpPoked`).
 fn socketsTcpPoked() TestError!void {
     root.kernel.net.stack.tcp_config.time_wait = 200;
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     const code = helpers.socketsWhileTcpPoked(5);
     if (code != 0) report("/test/sockets with TCP's thread busy failed check", code);
@@ -384,6 +386,7 @@ fn socketsTcpPoked() TestError!void {
 fn reusePortProgram() TestError!void {
     // (TIME-WAIT shortened, as for `/test/sockets`.)
     root.kernel.net.stack.tcp_config.time_wait = 200;
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     _ = helpers.runProgram("/test/reuseport"); // warm up: the heap may grow
     try check(helpers.networkTcpSettled());
@@ -408,6 +411,7 @@ fn goHttpServer() TestError!void {
         return;
     };
     root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     helpers.traceUnknownSyscalls(true); // anything it asks for that is missing shows in the log
     defer helpers.traceUnknownSyscalls(false);
@@ -440,6 +444,7 @@ fn aspNetServer() TestError!void {
         return;
     };
     root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     helpers.traceUnknownSyscalls(true);
     defer helpers.traceUnknownSyscalls(false);
@@ -460,6 +465,7 @@ fn aspNetServer() TestError!void {
 fn networkGrant() TestError!void {
     helpers.useQemuAddress();
     root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     _ = helpers.runProgram("/test/netgrant"); // warm up: the heap may grow
     try check(helpers.networkTcpSettled());
@@ -497,6 +503,7 @@ fn netlinkProgram() TestError!void {
 /// whose peer falls silent is given up after the probes it was told.
 fn socketOptions() TestError!void {
     root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     _ = helpers.runProgram("/test/sockopts"); // warm up: the heap may grow
     try check(helpers.networkTcpSettled());
@@ -514,6 +521,7 @@ fn socketOptions() TestError!void {
 /// of the process that does not wait; nothing left behind.
 fn socketLinger() TestError!void {
     root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     _ = helpers.runProgram("/test/linger"); // warm up: the heap may grow
     try check(helpers.networkTcpSettled());
@@ -529,6 +537,7 @@ fn socketLinger() TestError!void {
 /// time, on UDP, TCP and Unix-domain sockets; nothing left behind.
 fn socketTimeouts() TestError!void {
     root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     // A peer that is not there, for `connect`'s timeout.
     root.kernel.net.stack.tcp_lose_to = root.kernel.net.packet.ip(127, 0, 0, 9);
@@ -548,6 +557,7 @@ fn socketTimeouts() TestError!void {
 /// UDP, TCP and Unix-domain sockets; nothing left behind.
 fn socketMessages() TestError!void {
     root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     _ = helpers.runProgram("/test/messages"); // warm up: the heap may grow
     try check(helpers.networkTcpSettled());
@@ -1992,6 +2002,7 @@ fn filesAndProc() TestError!void {
 fn readinessReports() TestError!void {
     // TIME-WAIT for a moment only, as in `socketsProgram`.
     root.kernel.net.stack.tcp_config.time_wait = 200;
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     // (A warm-up: the heap may grow. What it says is said, so that a
     // failure in it is not only seen as what it left behind.)
@@ -2013,6 +2024,7 @@ fn readinessReports() TestError!void {
 /// at once; nothing left behind.
 fn wakeups() TestError!void {
     root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     if (helpers.runProgram("/test/wakeups")) |c| if (c != 0) report("/test/wakeups (first run) failed check", c); // warm up, as above
     try check(helpers.networkTcpSettled());
@@ -3518,6 +3530,7 @@ fn ioStress() TestError!void {
     // And with TCP connections over the loopback between the processes.
     // (TIME-WAIT is a minute: a moment here, as for `/test/sockets`.)
     root.kernel.net.stack.tcp_config.time_wait = 200;
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     const tcp = helpers.runProgramArgs("/test/iostress", &.{ "/test/iostress", "/tmp", "tcp" }, &.{}) orelse 255;
     if (tcp != 0) report("/test/iostress /tmp tcp failed check", tcp);

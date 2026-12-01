@@ -383,6 +383,11 @@ pub const Config = struct {
     retries: u8 = 15,
     /// TIME-WAIT: twice the longest a segment lives.
     time_wait: u64 = 60_000,
+    /// How long a connection its program has let go of waits in
+    /// FIN-WAIT-2 for the peer's end before it is given up (Linux's
+    /// `tcp_fin_timeout`). The standard has no limit there: a peer that
+    /// never ends its side would keep the connection for ever.
+    fin_timeout: u64 = 60_000,
     /// Keepalive, when turned on (`Connection.keepalive`): idle time
     /// before the first probe, time between probes, probes unanswered
     /// before the peer is given up.
@@ -1028,6 +1033,11 @@ pub const Connection = struct {
     rto_deadline: ?u64 = null,
 
     time_wait_deadline: ?u64 = null,
+    /// Its program has let go of it (`letGo`): nobody will read what the
+    /// peer sends or wait for its end.
+    let_go: bool = false,
+    /// When such a one in FIN-WAIT-2 is given up (`Config.fin_timeout`).
+    fin_wait_deadline: ?u64 = null,
     keepalive: bool = false,
     keep_deadline: ?u64 = null,
     keep_sent: u8 = 0,
@@ -1252,6 +1262,17 @@ pub const Connection = struct {
         }
     }
 
+    /// The program has let go of the connection (its descriptor closed):
+    /// from FIN-WAIT-2 on, the peer's end is waited for only
+    /// `Config.fin_timeout` long, then the connection is over without
+    /// another word (as Linux's orphans: a peer that acknowledged our FIN
+    /// and never sends its own, a machine gone or a middlebox that drops
+    /// it, kept such a connection for ever).
+    pub fn letGo(self: *Connection, now: u64) void {
+        self.let_go = true;
+        if (self.state == .fin_wait_2 and self.fin_wait_deadline == null) self.fin_wait_deadline = now + self.config.fin_timeout;
+    }
+
     /// Whether the segment `s` brings data this connection has not had,
     /// after its own side was closed (FIN-WAIT-1, FIN-WAIT-2). For a
     /// connection its program has let go of there is nobody to read it:
@@ -1278,6 +1299,7 @@ pub const Connection = struct {
         if (self.err == null) self.err = why;
         self.rto_deadline = null;
         self.time_wait_deadline = null;
+        self.fin_wait_deadline = null;
         self.keep_deadline = null;
         self.fast_retransmit = false;
         self.ack_pending = false;
@@ -1803,7 +1825,10 @@ pub const Connection = struct {
             self.rto_deadline = if (self.snd_una == self.snd_max) null else now + self.rto;
 
             if (fin_acked) switch (self.state) {
-                .fin_wait_1 => self.state = .fin_wait_2,
+                .fin_wait_1 => {
+                    self.state = .fin_wait_2;
+                    if (self.let_go) self.fin_wait_deadline = now + self.config.fin_timeout;
+                },
                 .closing => self.enterTimeWait(now),
                 .last_ack => {
                     self.finish(null);
@@ -2542,6 +2567,7 @@ pub const Connection = struct {
     fn enterTimeWait(self: *Connection, now: u64) void {
         self.state = .time_wait;
         self.time_wait_deadline = now + self.config.time_wait;
+        self.fin_wait_deadline = null;
         self.rto_deadline = null;
         self.keep_deadline = null;
         self.delack_deadline = null; // (the FIN that brought us here is acknowledged at once)
@@ -2559,7 +2585,7 @@ pub const Connection = struct {
     /// program did nothing; null if never.
     pub fn nextDeadline(self: *const Connection) ?u64 {
         var d: ?u64 = self.rto_deadline;
-        for ([_]?u64{ self.time_wait_deadline, self.keep_deadline, self.delack_deadline, self.sws_deadline, self.rack_deadline, self.tlp_deadline }) |other| {
+        for ([_]?u64{ self.time_wait_deadline, self.fin_wait_deadline, self.keep_deadline, self.delack_deadline, self.sws_deadline, self.rack_deadline, self.tlp_deadline }) |other| {
             if (other) |o| d = if (d) |have| @min(have, o) else o;
         }
         return d;
@@ -2579,6 +2605,10 @@ pub const Connection = struct {
     /// What has run out by `now`.
     fn expire(self: *Connection, now: u64) void {
         if (self.time_wait_deadline) |d| {
+            if (now >= d) return self.finish(null);
+        }
+        // Let go of, and the peer's end never came (`letGo`).
+        if (self.fin_wait_deadline) |d| {
             if (now >= d) return self.finish(null);
         }
         if (self.delack_deadline) |d| {
