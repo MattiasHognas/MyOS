@@ -252,7 +252,8 @@ The same QEMU GDB server works from the editor, with the CodeLLDB extension
 1. Set breakpoints in the kernel sources.
 2. Run and Debug -> "MyOS: Debug kernel (QEMU)" (F5) for the kernel alone, or
    "MyOS: Debug kernel + user programs (QEMU)" to also stop at breakpoints
-   in `app/`.
+   in a test program (`tests/user/`; the system's programs in `app/` are
+   built stripped).
 
 This runs the task "MyOS: QEMU (wait for debugger)" (`scripts/build.sh`, then
 `scripts/run-qemu.sh --gdb --no-kvm`) and attaches LLDB to `localhost:1234`
@@ -274,12 +275,30 @@ task's terminal.
   as kernel breakpoints. The test programs are all linked at `0x400000`
   (`build.zig`), so the debugger can have the symbols of one of them at a
   time: change the `target modules add` line in `.vscode/launch.json` to
-  the one you are after.
+  the one you are after (the comment there, which says to add a line for
+  every program, would give overlapping symbols).
 - User programs keep their symbols and debug info in Debug builds only
   (`strip` in `build.zig`), so this needs the default `scripts/build.sh` build.
 - Stepping over a syscall does not follow it
   into the kernel. Set a kernel breakpoint (e.g. in the syscall handler) to
   cross over.
+
+## Counters while it runs
+
+What the kernel counts all the time, read as files (`stats.zig`, cheap
+enough to leave on):
+
+- `/proc/syscalls`: for each system call, how many calls, their total and
+  average time, and a histogram of their times in powers of two.
+- `/proc/lockstat`: for each lock class, the acquisitions that had to wait
+  and how long they waited.
+- `/proc/<pid>/schedstat`: as Linux's, the time a process ran, waited
+  ready, and its time slices.
+- `/proc/profile`, in kernels built with `-Dbench`: a sampling profiler,
+  every timer tick; `tools/bench/run.sh --only NAME --myos-only` profiles
+  one benchmark.
+
+`tools/bench` prints the first two at the end of a MyOS run.
 
 ## Other QEMU tools
 

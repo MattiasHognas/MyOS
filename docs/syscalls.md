@@ -35,8 +35,9 @@ overwrites `rcx`.
   care how `rsp` is aligned; there is no red-zone problem.
 - **Extended registers.** x87, SSE and AVX registers are preserved across
   syscalls, interrupts and thread switches.
-- **Segment bases.** FS and GS are the program's own (both bases are 0;
-  nothing can set them yet). The kernel's GS base is never visible.
+- **Segment bases.** FS and GS are the program's own: 0 at its start,
+  set with `arch_prctl`, `clone`'s `CLONE_SETTLS`, or `wrfsbase` and
+  `wrgsbase` where FSGSBASE is on. The kernel's GS base is never visible.
 
 A program must not rely on `rcx` and `r11` holding the values named above;
 that is what Linux does too, and what `tests/user/checked.zig` checks, so
@@ -48,6 +49,9 @@ A call returns a value, or a negated error number: results from `-4095` to
 `-1` (as a signed number) are errors, everything else is a value. There is
 no `errno` variable in the kernel ABI; a libc builds one from this.
 
+The ones most calls give; each call's own are in its row below, with
+Linux's meanings.
+
 | Error | Number | When |
 | --- | --- | --- |
 | `ENOENT` | 2 | No file at the path; empty path |
@@ -56,10 +60,10 @@ no `errno` variable in the kernel ABI; a libc builds one from this.
 | `EAGAIN` | 11 | `fork`: the caller, or a process above it, has as many descendants as it may |
 | `ENOMEM` | 12 | Out of memory; `execve`: the program is larger than the memory limit |
 | `EFAULT` | 14 | A pointer is outside user space, not mapped, or (for output) not writable |
-| `EINVAL` | 22 | Invalid argument (reserved; no call returns it yet) |
+| `EINVAL` | 22 | An argument the call does not take (a flag, a size, a value out of range) |
 | `EMFILE` | 24 | The process has as many descriptors as its limit allows |
-| `EROFS` | 30 | Opening for writing, or creating: every filesystem is read-only |
-| `ENAMETOOLONG` | 36 | Path longer than 255 bytes |
+| `EROFS` | 30 | A change to a filesystem that cannot be written: the image, an EROFS volume, a volume mounted read-only |
+| `ENAMETOOLONG` | 36 | A path longer than 4095 bytes, or a name in it longer than 255 |
 | `ENOSYS` | 38 | Unknown syscall number |
 
 A bad pointer never kills the process: the call fails with `EFAULT`. If a
@@ -72,16 +76,16 @@ Linux calls, with Linux's numbers:
 
 | Number | Call | Notes |
 | --- | --- | --- |
-| 0 | `read(fd, buf, count)` | Files, pipes, the terminal. The terminal gives one line once Enter is typed (with line editing on), or each key at once (off); 0 after Ctrl+D on an empty line. A pipe gives what it holds, waiting only while it is empty and has a writer; 0 at its end. `/dev/null` is at its end at once, the random devices give random bytes. |
-| 1 | `write(fd, buf, count)` | The console (serial port and screen), which descriptors 0, 1 and 2 start out as; files opened for writing (in `/tmp`), at the descriptor's offset or at the end with `O_APPEND`; pipes; `/dev/null` and the random devices, which throw it away. A pipe takes all of it, waiting for room; `EPIPE` when no reader is left (no `SIGPIPE` yet). `ENOSPC`, `EFBIG`. |
-| 2 | `open(path, flags, mode)` | In `/tmp`, which can be written: `O_CREAT` (with `O_EXCL`: `EEXIST`), `O_TRUNC`, `O_APPEND`, any access mode. Elsewhere opening for writing or creating is `EROFS`. `/dev/null`, `/dev/urandom` and `/dev/random` may be opened for writing. The text files of `/proc` (see below) are made when they are opened. A directory is opened for reading only (`EISDIR`), to be listed or to start paths from; `O_DIRECTORY` or a slash at the end of the path on anything else is `ENOTDIR`. `O_NONBLOCK` is kept; `mode` and other flags are ignored: there are no permissions. |
+| 0 | `read(fd, buf, count)` | Files, block devices (`/dev/nvme0n1p2`), sockets, pipes, the terminal. The terminal gives one line once Enter is typed (with line editing on), or each key at once (off); 0 after Ctrl+D on an empty line. A pipe gives what it holds, waiting only while it is empty and has a writer; 0 at its end. `/dev/null` is at its end at once, the random devices give random bytes. |
+| 1 | `write(fd, buf, count)` | The console (serial port and screen), which descriptors 0, 1 and 2 start out as; files opened for writing (in `/tmp`, and on myfs and FAT32 volumes mounted read-write), at the descriptor's offset or at the end with `O_APPEND`; sockets; pipes; `/dev/null` and the random devices, which throw it away. A pipe takes all of it, waiting for room; `EPIPE` and `SIGPIPE` when no reader is left. `ENOSPC`, `EFBIG`. |
+| 2 | `open(path, flags, mode)` | Where files can be written (`/tmp`, and myfs and FAT32 volumes mounted read-write): `O_CREAT` (with `O_EXCL`: `EEXIST`), `O_TRUNC`, `O_APPEND`, any access mode. Elsewhere (the image, EROFS, a read-only mount) opening for writing or creating is `EROFS`. A block device in `/dev` opens for reading only (`EACCES` for writing). `/dev/null`, `/dev/urandom` and `/dev/random` may be opened for writing. The text files of `/proc` (see below) are made when they are opened. A directory is opened for reading only (`EISDIR`), to be listed or to start paths from; `O_DIRECTORY` or a slash at the end of the path on anything else is `ENOTDIR`. `O_NONBLOCK` is kept. A new file's mode is `mode` less the `umask`; modes and owners are kept and reported, not enforced (views and rights keep processes apart). |
 | 3 | `close(fd)` | Any open descriptor, the standard ones too. What it referred to goes with its last descriptor. |
 | 4 | `stat(path, statbuf)` | `newfstatat` for a path. |
-| 5 | `fstat(fd, statbuf)` | The console is a character device, a pipe a FIFO, an open file a regular file with its size. Two descriptors or paths are the same file if device and inode number are equal. |
+| 5 | `fstat(fd, statbuf)` | The console is a character device, a pipe a FIFO, an open file a regular file with its size, a disk or partition in `/dev` a block device (major 259, as Linux's NVMe). Two descriptors or paths are the same file if device and inode number are equal. |
 | 6 | `lstat(path, statbuf)` | `stat` without following a link at the end. |
 | 7 | `poll(fds, nfds, timeout)` | The console is writable, a file readable, a pipe when it has bytes or room, a socket as Linux's `tcp_poll`, `datagram_poll` and `unix_poll` say (`POLLRDHUP` when reading is shut down, by us or the peer; `POLLHUP` when both ways are, or a TCP socket is not connected; `POLLERR` until the error is told), an epoll instance readable while one of its ready watches is ready; `POLLRDNORM` and `POLLWRNORM` with `POLLIN` and `POLLOUT` for pipes and sockets; `POLLHUP` for a pipe whose writer is gone, `POLLERR` (and `POLLOUT`) for one whose reader is; `POLLNVAL` for a descriptor that is not open. Waits until one of the objects reports a change, and looks again then; an object's change wakes only its own waiters. |
 | 8 | `lseek(fd, offset, whence)` | Open files; a directory only back to its start (`SEEK_SET`, 0); `ESPIPE` for the console and pipes. |
-| 9 | `mmap(addr, length, prot, flags, fd, offset)` | Anonymous memory, files of the image, of `/tmp` and memory files (`memfd_create`): a private mapping gets each page from the file when it is first touched and keeps its changes to itself. A private mapping of a myfs file reads the pages it maps (up to the file's end) when it is made, since a page fault cannot wait for a disk. A shared mapping of a memory file or a file of `/tmp` maps its pages themselves: every mapping of it, in this process and in children made by `fork`, and the descriptor see the same memory (writable only from a descriptor open for writing, `EACCES`; not with a seal against writing, `EPERM`); `MAP_SHARED \| MAP_ANONYMOUS` is memory of its own that children share. A shared mapping of another file may only be read (`EACCES`). A page wholly past the end of the file kills the program that touches it. `MAP_FIXED`, `MAP_FIXED_NOREPLACE`, hints, `MAP_NORESERVE`; `MAP_DENYWRITE` is ignored. `ENODEV` for a descriptor that is not a file. A file shrunk under a shared mapping keeps the pages already mapped past its new end in the mapping (Linux takes them out). |
+| 9 | `mmap(addr, length, prot, flags, fd, offset)` | Anonymous memory, files of the image, of `/tmp` and memory files (`memfd_create`): a private mapping gets each page from the file when it is first touched and keeps its changes to itself. A page of a file on a disk is read when it is first touched, the fault waiting for the disk. A shared mapping of a memory file or a file of `/tmp` maps its pages themselves: every mapping of it, in this process and in children made by `fork`, and the descriptor see the same memory (writable only from a descriptor open for writing, `EACCES`; not with a seal against writing, `EPERM`); `MAP_SHARED \| MAP_ANONYMOUS` is memory of its own that children share. A shared mapping of a myfs file maps the page cache's pages of it, which `read`, `write` and every mapping see, and written pages are written back to the file (`msync`, `fsync`, the write-back thread). A shared mapping of a file of the image, of EROFS or of FAT32 may only be read (`EACCES`). A page wholly past the end of the file kills the program that touches it. `MAP_FIXED`, `MAP_FIXED_NOREPLACE`, hints, `MAP_NORESERVE`; `MAP_DENYWRITE` is ignored. `ENODEV` for a descriptor that is not a file. A myfs file cut short under a shared mapping has the pages past its new end taken out of every mapping, as on Linux; a file of `/tmp` or a memory file keeps them mapped (Linux takes them out). |
 | 10 | `mprotect(addr, length, prot)` | `ENOMEM` if part of the range is not mapped. Memory may be writable and executable at once. |
 | 11 | `munmap(addr, length)` | Any part of any mappings; unmapping what is not mapped succeeds. |
 | 12 | `brk(addr)` | Returns the new end of the heap, or the old one if it cannot move. |
@@ -97,24 +101,24 @@ Linux calls, with Linux's numbers:
 | 22 | `pipe(fds)` | See `pipe2`. |
 | 24 | `sched_yield()` | If another thread waits in this CPU's queue, it runs; otherwise the call returns at once, without the scheduler's lock. It never sleeps, never moves the caller and takes no thread over from another CPU (`docs/design-beyond-linux.md`, section 5). |
 | 25 | `mremap(old, old_size, new_size, flags, new)` | Shrinks a mapping, or grows it into free addresses after it (a file's mapping goes on in the file). With `MREMAP_MAYMOVE` it moves where it cannot grow, also from the middle of a mapping, and with `MREMAP_FIXED` to `new` (unmapping what is there): the pages move, not their contents. `EFAULT` if the old range is not one mapping; `EINVAL` for `MREMAP_FIXED` alone or a new range overlapping the old; `ENOMEM` without room or leave to move. Not: `MREMAP_DONTUNMAP`. |
-| 26 | `msync(addr, length, flags)` | `EINVAL` for an address not on a page, unknown flags, or `MS_ASYNC` with `MS_SYNC`; `ENOMEM` if the range is not all mapped. The files that can be mapped shared are in memory, their mappings their pages: nothing to write, 0. |
+| 26 | `msync(addr, length, flags)` | `EINVAL` for an address not on a page, unknown flags, or `MS_ASYNC` with `MS_SYNC`; `ENOMEM` if the range is not all mapped. With `MS_SYNC` the shared mappings of myfs files in the range are written back and put on the disk (`EIO` if that failed); the files in memory have nothing to write. `MS_ASYNC` returns at once (the write-back thread writes them). |
 | 28 | `madvise(addr, length, advice)` | `MADV_DONTNEED` and `MADV_FREE` give the pages back at once: they read as zeroes afterwards. `MADV_DONTFORK` leaves the range out of a child made by `fork` (the child has nothing there; kept through `mprotect` and `mremap`), `MADV_DOFORK` puts it back. Other advice is accepted and ignored. |
 | 32 | `dup(fd)` | The lowest free descriptor, for the same open file: they share its offset. |
 | 33 | `dup2(old, new)` | Closes what `new` was. |
 | 34 | `pause()` | Waits for a signal to be handled; `EINTR`. |
 | 35 | `nanosleep(req, rem)` | Whole timer ticks (10 ms) while more than a tick is left, so a sleep ends at most a tick late; under 2 ms left the CPU goes to others until the deadline, so short sleeps are short. A signal ends it with `EINTR`, and what was left is written at `rem`. |
 | 39 | `getpid()` | The ID of the process's first thread. |
-| 40 | `sendfile(out_fd, in_fd, offset, count)` | Copies from a file (from its offset, which moves, or from `*offset`, which moves instead) to a file, pipe or the console, in the kernel. `EINVAL` if `in_fd` is not a file. |
+| 40 | `sendfile(out_fd, in_fd, offset, count)` | Copies from a file (from its offset, which moves, or from `*offset`, which moves instead) to a file, socket, pipe or the console, in the kernel. `EINVAL` if `in_fd` is not a file. |
 | 41 | `socket(domain, type, protocol)` | IPv4 TCP (`SOCK_STREAM`), UDP (`SOCK_DGRAM`) and ICMP echo (`SOCK_DGRAM`, `IPPROTO_ICMP`); the Unix domain (`SOCK_STREAM`, `SOCK_DGRAM`); route netlink (`AF_NETLINK`, `SOCK_RAW` or `SOCK_DGRAM`, `NETLINK_ROUTE`; below). `SOCK_NONBLOCK`, `SOCK_CLOEXEC`. `EAFNOSUPPORT` for other families (IPv6), `EPROTONOSUPPORT` for other protocols, `ESOCKTNOSUPPORT` for another type of netlink socket. |
 | 56 | `clone(flags, stack, ptid, ctid, tls)` | With `CLONE_THREAD` a new thread (it must come with `CLONE_VM` and `CLONE_SIGHAND`): `CLONE_SETTLS`, `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID` and `CLONE_CHILD_CLEARTID` are honoured. Without it, a new process as `fork` makes, the low byte of `flags` the signal its parent gets when it ends; `CLONE_VFORK` holds the caller until the child calls `execve` or ends. `CLONE_VM` without `CLONE_THREAD` gets a copy of the memory, not the same memory (Linux shares it; `vfork` and `posix_spawn` work either way, but what the child writes before `execve` stays its own). `EINVAL` for sharing the descriptor table or the signal actions between processes. |
-| 57 | `fork()` | A new process: a copy of the caller's memory (every page copied: no copy-on-write yet), the same open files (descriptors and their close-on-exec flags copied), working directory, signal actions, mask and alternate stack, and limits; one thread with the caller's registers, returning 0. The parent gets the child's ID, and `SIGCHLD` when it ends. `EAGAIN` past the descendant limit, `ENOMEM`. |
+| 57 | `fork()` | A new process: a copy of the caller's memory (its pages shared copy-on-write, each copied when either side first writes it; a 2 MiB page is copied as small pages), the same open files (descriptors and their close-on-exec flags copied), working directory, signal actions, mask and alternate stack, and limits; one thread with the caller's registers, returning 0. The parent gets the child's ID, and `SIGCHLD` when it ends. `EAGAIN` past the descendant limit, `ENOMEM`. |
 | 58 | `vfork()` | `fork` that holds the caller until the child calls `execve` or ends. |
 | 59 | `execve(path, argv, envp)` | Replaces the program of the calling process. The new one is loaded first: on an error the old one goes on as it was. Then the process's other threads end; it keeps its ID, parent, children, descriptors (but those marked close-on-exec), working directory, signal mask, pending signals and limits. Signal handlers go back to the default (ignored signals stay ignored); the alternate stack, FS and GS base and extended state are cleared; a parent waiting in `vfork` goes on. A file that starts with `#!` runs its interpreter with the file as an argument (one level, as on Linux). `ENOENT`, `ENOEXEC`, `EACCES` (the file's mode has no execute bit, as on Linux even for root), `E2BIG`, `EFAULT`, `ENOMEM`, `EINTR` (another thread replaced or ended the process first). |
 | 60 | `exit(status)` | Ends the calling thread. The last thread's status is the process's: the parent sees `status & 0xff`. |
 | 61 | `wait4(pid, status, options, rusage)` | Collects a child that has ended, any (`pid` -1), the one given, any in the caller's process group (0) or in the group `-pid`, and writes its status as Linux does (`code << 8`, or the signal that ended it; a fault the kernel killed it for counts as that fault's signal). An ended child is a zombie until then, or until its parent ends. `WNOHANG` returns 0 if none has ended; `WUNTRACED` also reports a child that stopped (`(sig << 8) | 0x7f`) and `WCONTINUED` one that was continued (`0xffff`), each once. `rusage` gets the child's CPU time (with its waited-for children's, all as user time) and the most memory it had. `ECHILD`, `EINTR`, `EINVAL`, `EFAULT`. |
 | 62 | `kill(pid, sig)` | Any process by its ID; `-1`: every process but `init` and the caller, then the caller; `0`: the caller's process group; `-pgid`: that group. Any of the process's threads that does not block the signal takes it. Signal 0 checks. An ended process not yet collected takes nothing, without an error. `ESRCH`, `EINVAL`. |
 | 63 | `uname(buf)` | Says `Linux`, release `6.1.0-myos`, machine `x86_64`: programs built for Linux check. |
-| 72 | `fcntl(fd, cmd, arg)` | `F_DUPFD` and `F_DUPFD_CLOEXEC` (the lowest free descriptor from `arg` up), `F_GETFL`, `F_SETFL` (only `O_NONBLOCK` changes), `F_GETFD`; `F_SETFD` is accepted and changes nothing: there is no exec. Record locks (`reclock.zig`): `F_GETLK`, `F_SETLK` (`EAGAIN` when another owner's lock is in the way), `F_SETLKW` (waits; `EINTR`), on byte ranges (`l_whence`, `l_len` 0 to the end, negative before `l_start`), read locks shared and write locks exclusive; POSIX locks are the process's and go when it closes any descriptor of the file or ends, the `F_OFD_` forms' are the open file's and go with it. Deadlocks are not detected (`EDEADLK` never comes). `F_ADD_SEALS` and `F_GET_SEALS` on a memory file: `F_SEAL_SEAL`, `SHRINK`, `GROW`, `WRITE` (`EBUSY` while a shared mapping that may write exists), `FUTURE_WRITE`; `EPERM` once sealed against seals, or for a descriptor not open for writing; `EINVAL` on another file. |
+| 72 | `fcntl(fd, cmd, arg)` | `F_DUPFD` and `F_DUPFD_CLOEXEC` (the lowest free descriptor from `arg` up), `F_GETFL`, `F_SETFL` (only `O_NONBLOCK` changes), `F_GETFD` and `F_SETFD` (`FD_CLOEXEC`, which `execve` honours). Record locks (`reclock.zig`): `F_GETLK`, `F_SETLK` (`EAGAIN` when another owner's lock is in the way), `F_SETLKW` (waits; `EINTR`), on byte ranges (`l_whence`, `l_len` 0 to the end, negative before `l_start`), read locks shared and write locks exclusive; POSIX locks are the process's and go when it closes any descriptor of the file or ends, the `F_OFD_` forms' are the open file's and go with it. A wait that would close a ring of owners waiting for each other is refused with `EDEADLK`, as on Linux. `F_ADD_SEALS` and `F_GET_SEALS` on a memory file: `F_SEAL_SEAL`, `SHRINK`, `GROW`, `WRITE` (`EBUSY` while a shared mapping that may write exists), `FUTURE_WRITE`; `EPERM` once sealed against seals, or for a descriptor not open for writing; `EINVAL` on another file. |
 | 73 | `flock(fd, operation)` | An advisory lock on the whole file, held by the open file (shared by duplicates and across `fork`): `LOCK_SH`, `LOCK_EX`, `LOCK_UN`; it waits for a lock in the way unless `LOCK_NB` (`EWOULDBLOCK`). Given up when the open file's last descriptor closes; changing its kind gives up the old one first, as on Linux. |
 | 74 | `fsync(fd)` | Returns once what was written to the file is on the medium: the filesystem's `sync`. On myfs, of a file or a directory, a commit of the whole volume (its pages written back from the page cache, the device flushed, the superblock written and flushed). `EIO` if that failed or anything failed on the volume before, then and every time after, through every descriptor, until it is mounted again (`docs/persistence.md`). A file or directory in memory (the image, `/tmp`): 0. |
 | 75 | `fdatasync(fd)` | The same, for the data and size. |
@@ -126,13 +130,13 @@ Linux calls, with Linux's numbers:
 | 82 | `rename(old, new)` | A file or a directory with all in it; a file of the new name, or an empty directory, is replaced. Within one filesystem (`EXDEV`); `EINVAL` into itself; `EBUSY` for a mount point. |
 | 83 | `mkdir(path, mode)` | `EEXIST`, `ENOENT`, `ENOTDIR`, `EROFS`. |
 | 84 | `rmdir(path)` | An empty directory: `ENOTEMPTY`, `ENOTDIR`, `EBUSY` for a mount point. |
-| 86 | `link(old, new)` | A second name for a file of `/tmp` (a hard link: `stat` says `st_nlink` 2, the same `st_ino`). `EPERM` for a directory, FIFO or symbolic link, `EXDEV` across filesystems, `EROFS`, `EEXIST`. |
+| 86 | `link(old, new)` | A second name for a file of `/tmp` or myfs (a hard link: `stat` says `st_nlink` 2, the same `st_ino`). `EPERM` for a directory, FIFO or symbolic link, and on FAT32; `EXDEV` across filesystems, `EROFS`, `EEXIST`. |
 | 87 | `unlink(path)` | Takes the name away; the file lives while it is open. `EISDIR`, `EROFS`, `ENOENT`. |
-| 88 | `symlink(target, path)` | A symbolic link in `/tmp`, stored as given (the target need not exist); followed by every call that follows links, read with `readlink`. `EROFS` elsewhere, `EEXIST`. |
-| 89 | `readlink(path, buf, size)` | What a symbolic link points to, cut to `size`: the links of the image (`/bin` and the rest) and `/proc/self/exe`. `EINVAL` for anything else that exists, `ENOENT` otherwise. |
-| 90 | `chmod(path, mode)` | Permission bits of a file or directory of `/tmp`, kept and reported by `stat` (`/tmp` itself 1777); not enforced, as there are no users to keep out. `EROFS` elsewhere. |
+| 88 | `symlink(target, path)` | A symbolic link in `/tmp` or on myfs, stored as given (the target need not exist); followed by every call that follows links, read with `readlink`. `EPERM` on FAT32, `EROFS` where nothing can be written, `EEXIST`. |
+| 89 | `readlink(path, buf, size)` | What a symbolic link points to, cut to `size`: the image's (`/bin` and the rest), those made in `/tmp` and on myfs and EROFS volumes, and `/proc/self/exe` and the other links of `/proc`. `EINVAL` for anything else that exists, `ENOENT` otherwise. |
+| 90 | `chmod(path, mode)` | Permission bits of a file or directory of `/tmp` or myfs, kept and reported by `stat` (`/tmp` itself 1777); on FAT32 the write bits only (its read-only attribute). Not enforced: views and rights keep processes apart. `EROFS` where nothing can be written. |
 | 91 | `fchmod(fd, mode)` | The same through a descriptor (a file, or a directory). |
-| 92 | `chown(path, owner, group)` | Owner and group of a file or directory of `/tmp` (`-1` leaves one as it is), which `stat` reports; `EROFS` elsewhere (the image's are user 0's). As on Linux: an effective user 0 may give any; another may give its own file to one of its groups, nothing else (`EPERM`). Also `fchown` (93), `lchown` (94, the link itself), `fchownat` (260; `AT_SYMLINK_NOFOLLOW`, `AT_EMPTY_PATH`). Not what keeps processes apart: views and rights do. |
+| 92 | `chown(path, owner, group)` | Owner and group of a file or directory of `/tmp` or myfs (`-1` leaves one as it is), which `stat` reports; on FAT32 only user and group 0 (`EPERM`); `EROFS` where nothing can be written (the image's are user 0's). As on Linux: an effective user 0 may give any; another may give its own file to one of its groups, nothing else (`EPERM`). Also `fchown` (93), `lchown` (94, the link itself), `fchownat` (260; `AT_SYMLINK_NOFOLLOW`, `AT_EMPTY_PATH`). Not what keeps processes apart: views and rights do. |
 | 95 | `umask(mask)` | The process's creation mask (022 at first; a child has its parent's): what `open` with `O_CREAT`, `mkdir` and `mknod` take from the mode asked for. Returns the old one. |
 | 96 | `gettimeofday(tv, tz)` | |
 | 98 | `getrusage(who, usage)` | The calling process's CPU time (`RUSAGE_SELF`; `RUSAGE_THREAD` says the same), its ended threads' included, or that of its children that were waited for (`RUSAGE_CHILDREN`): all of it as user time (the kernel does not tell user and system time apart), the most memory had (`ru_maxrss`, KiB) and the time slices (`ru_nvcsw`); the other fields 0. `EINVAL` for another `who`. |
@@ -168,18 +172,18 @@ Linux calls, with Linux's numbers:
 | 157 | `prctl(option, ...)` | `PR_SET_NAME` and `PR_GET_NAME`: the calling thread's name (15 bytes; a new thread has its creator's, `execve` gives the program's). Other options: `EINVAL`. |
 | 158 | `arch_prctl(code, addr)` | `ARCH_SET_FS`, `ARCH_SET_GS`, `ARCH_GET_FS`, `ARCH_GET_GS`: the thread's FS and GS base, kept across switches, also when the program sets them itself with `wrfsbase`/`wrgsbase` (FSGSBASE, on where the CPU has it). A base outside user space is `EPERM`. |
 | 162 | `sync()` | Every myfs volume committed, and every object in the page cache written back and its device flushed; always 0 (errors stay for the next `fsync`). |
-| 165 | `mount(source, target, type, flags, data)` | A myfs volume (`"myfs"`) or a FAT32 volume (`"vfat"`), read-write unless `MS_RDONLY` (`EROFS` for read-write on a device that cannot be written; at a read-write myfs mount, files a crash left nameless on its orphan list are freed); or an uncompressed EROFS volume (`"erofs"`; any other type is `ENODEV`), read-only: on the block device `/dev/<name>`, `<name>` as the block layer registered it (`/dev/nvme0n1p2`; there are no device files yet, `ENOTBLK` outside `/dev`, `ENOENT` for no such device), mounted at the directory `target`: for EROFS `MS_RDONLY` is needed (`EROFS` without it); `MS_NOSUID`, `MS_NODEV`, `MS_NOEXEC`, `MS_NOATIME`, `MS_NODIRATIME`, `MS_RELATIME` and `MS_SILENT` are taken, any other flag is `EINVAL` (no remount, bind or move); `data` is not looked at. `EINVAL` for a device without a volume of that type (FAT12, FAT16 and exFAT are not read; nor are EROFS images with unknown incompatible features, extra devices or the 48-bit layout; the log says why), `EBUSY` for a device or directory something is mounted on already, `ENOTDIR`, `EIO`, `ENOMEM`, `ENOSPC` when 8 filesystems are mounted. Only user 0 in a process without a view (`EPERM`): mounts are seen by every process. Every change to an EROFS volume, or to a volume mounted read-only, is `EROFS`; a private `mmap` of a myfs or FAT32 file reads the pages it maps when it is made. A FAT32 volume has no links, FIFOs, sockets or owners (`EPERM` for them, and for an owner other than 0); `chmod` sets and clears the read-only attribute (a mode with other bits changed is `EPERM`); its times are to two seconds (the last access to the day); its names are found without regard to the case of ASCII letters; its `rename` is not atomic, and what a crash can do to it is in [persistence.md](persistence.md); `statfs` says `MSDOS_SUPER_MAGIC`, in clusters. An EROFS volume shows the image's modes, owners, groups, link counts and times in `stat` (of directories and links too), its symbolic links, and runs its programs (`execve` reads them whole); a compressed or damaged file is not found (`ENOENT`), and its devices, FIFOs and sockets are not shown. |
+| 165 | `mount(source, target, type, flags, data)` | A myfs volume (`"myfs"`) or a FAT32 volume (`"vfat"`), read-write unless `MS_RDONLY` (`EROFS` for read-write on a device that cannot be written; at a read-write myfs mount, files a crash left nameless on its orphan list are freed); or an uncompressed EROFS volume (`"erofs"`; any other type is `ENODEV`), read-only: on the block device `/dev/<name>`, `<name>` as the block layer registered it (`/dev/nvme0n1p2`, a block device node; `ENOTBLK` outside `/dev`, `ENOENT` for no such device), mounted at the directory `target`: for EROFS `MS_RDONLY` is needed (`EROFS` without it); `MS_NOSUID`, `MS_NODEV`, `MS_NOEXEC`, `MS_NOATIME`, `MS_NODIRATIME`, `MS_RELATIME` and `MS_SILENT` are taken, any other flag is `EINVAL` (no remount, bind or move); `data` is not looked at. `EINVAL` for a device without a volume of that type (FAT12, FAT16 and exFAT are not read; nor are EROFS images with unknown incompatible features, extra devices or the 48-bit layout; the log says why), `EBUSY` for a device or directory something is mounted on already, `ENOTDIR`, `EIO`, `ENOMEM`, `ENOSPC` when 8 filesystems are mounted. Only user 0 in a process without a view (`EPERM`): mounts are seen by every process. Every change to an EROFS volume, or to a volume mounted read-only, is `EROFS`; a private `mmap` of a myfs or FAT32 file reads the pages it maps when it is made. A FAT32 volume has no links, FIFOs, sockets or owners (`EPERM` for them, and for an owner other than 0); `chmod` sets and clears the read-only attribute (a mode with other bits changed is `EPERM`); its times are to two seconds (the last access to the day); its names are found without regard to the case of ASCII letters; its `rename` is not atomic, and what a crash can do to it is in [persistence.md](persistence.md); `statfs` says `MSDOS_SUPER_MAGIC`, in clusters. An EROFS volume shows the image's modes, owners, groups, link counts and times in `stat` (of directories and links too), its symbolic links, and runs its programs (`execve` reads them whole); a compressed or damaged file is not found (`ENOENT`), and its devices, FIFOs and sockets are not shown. |
 | 166 | `umount2(target, flags)` | Takes away what `mount` put at `target`; a myfs volume is committed first. `EBUSY` while a file of it is open; `EINVAL` for a directory nothing was mounted on by `mount` (the root and `/tmp` stay) and for flags but `UMOUNT_NOFOLLOW`; `EPERM` as for `mount`. |
 | 186 | `gettid()` | |
 | 200 | `tkill(tid, sig)` | As `tgkill` with the calling process. |
 | 201 | `time(tloc)` | Seconds of the real-time clock. |
-| 202 | `futex(addr, op, val, timeout, addr2, val3)` | `FUTEX_WAIT`, `FUTEX_WAKE`, `FUTEX_WAIT_BITSET`, `FUTEX_WAKE_BITSET`, `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE`, with or without `FUTEX_PRIVATE_FLAG` and `FUTEX_CLOCK_REALTIME`. Only within one process. Timeouts have the timer's resolution and never end early. |
+| 202 | `futex(addr, op, val, timeout, addr2, val3)` | `FUTEX_WAIT`, `FUTEX_WAKE`, `FUTEX_WAIT_BITSET`, `FUTEX_WAKE_BITSET`, `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE`, with or without `FUTEX_PRIVATE_FLAG` and `FUTEX_CLOCK_REALTIME`. A futex in memory several processes share (a shared mapping) is known by the object and offset, so processes wait and wake on it together. Timeouts have the timer's resolution and never end early. |
 | 203 | `sched_setaffinity(pid, size, mask)` | Kept and obeyed: the thread waits and runs only on the CPUs of the mask (the first 64 are looked at), and the caller is moved before the call returns, as on Linux. A new thread has its creator's. `EINVAL` for a mask with no CPU that is up, `EFAULT`, `ESRCH`. |
 | 204 | `sched_getaffinity(pid, size, mask)` | The thread's mask, of the CPUs that are up; 8 bytes. `EINVAL` for a size below 8, `ESRCH` for a thread not of the caller's process. |
 | 217 | `getdents64(fd, buf, count)` | The next entries of a directory as `struct linux_dirent64`, "." and ".." first; 0 at the end. On myfs `d_ino` is the inode number `stat` gives, and the offsets stay valid while other entries come and go. `EINVAL` if not one entry fits. |
 | 218 | `set_tid_address(ptr)` | Returns the thread ID. When the thread exits, zero is written to `ptr` and one futex waiter on it is woken. |
-| 221 | `fadvise64(fd, offset, len, advice)` | `posix_fadvise`: advice checked (`EINVAL` beyond `POSIX_FADV_NOREUSE`) and taken; files are in memory, so it changes nothing. `ESPIPE` for a pipe. |
-| 228 | `clock_gettime(clock, ts)` | `CLOCK_MONOTONIC` (and `_RAW`, `_COARSE`, `CLOCK_BOOTTIME`): time since boot, from the TSC where it is invariant and the HPET otherwise. `CLOCK_REALTIME` (and `_COARSE`): the RTC's date at boot plus that. The CPU-time clocks give time since boot, an upper bound: CPU time is not counted yet. `EINVAL` for other clocks. |
+| 221 | `fadvise64(fd, offset, len, advice)` | `posix_fadvise`: advice checked (`EINVAL` beyond `POSIX_FADV_NOREUSE`) and taken, but nothing is done with it: the page cache reads ahead by what it sees. `ESPIPE` for a pipe. |
+| 228 | `clock_gettime(clock, ts)` | `CLOCK_MONOTONIC` (and `_RAW`, `_COARSE`, `CLOCK_BOOTTIME`): time since boot, from the TSC where it is invariant and the HPET otherwise. `CLOCK_REALTIME` (and `_COARSE`): the RTC's date at boot plus that. The CPU-time clocks (`CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID`) give time since boot, an upper bound: they do not count the process's or thread's own time yet (`getrusage` does). `EINVAL` for other clocks. |
 | 230 | `clock_nanosleep(clock, flags, req, rem)` | With `TIMER_ABSTIME` too. |
 | 231 | `exit_group(status)` | Ends the process: every thread, wherever it is. |
 | 232 | `epoll_wait(epfd, events, max, timeout)` | The watched descriptors that are ready, waiting up to `timeout` ms (for ever if negative). Only what is on the instance's ready list is looked at: a watched object's change puts its watch there (Linux's `ep_poll_callback`), and a level-triggered watch that is still ready goes back on it after it is reported, at its end (fewer asked for than are ready: the rest are taken in turn by the next calls). `EPOLLET` reports a ready file once, and again only on a new edge of what it asks for (new data, where there was some already too; room; a hang-up or an error), not for a read of its own; `EPOLLONESHOT` reports once until `EPOLL_CTL_MOD`. Of instances watching one object with `EPOLLEXCLUSIVE`, a change wakes one with a thread waiting (in turn), and is left on the ready lists of those before it whose threads were busy; one that is closed passes its wake on (`readiness.zig`). A watch is on the open file: closing the descriptor, or reusing its number for another file, ends it. A signal ends the wait with `EINTR`. |
@@ -188,7 +192,7 @@ Linux calls, with Linux's numbers:
 | 239 | `get_mempolicy(mode, nodemask, maxnode, addr, flags)` | One memory node, the default policy: mode 0 and an empty mask. No flags. |
 | 247 | `waitid(idtype, id, info, options, rusage)` | `wait4` told in a `siginfo` (`SIGCHLD`; `CLD_EXITED`, `CLD_KILLED`, `CLD_STOPPED`, `CLD_CONTINUED`; the child's ID and status). `P_ALL`, `P_PID`, `P_PGID` (0: the caller's group); `WEXITED`, `WSTOPPED`, `WCONTINUED` (at least one), `WNOHANG` (`si_pid` 0 if nothing is ready), `WNOWAIT` (the child stays to be waited for). `EINVAL` for `P_PIDFD` (no pidfds) and other flags. |
 | 253 | `inotify_init()` | `inotify_init1` with no flags. |
-| 254 | `inotify_add_watch(fd, path, mask)` | Watches a path for the events of `mask` (`inotify.zig`): a directory's watch hears its entries made, written, closed after writing, given new times, moved (`IN_MOVED_FROM`/`IN_MOVED_TO` with one cookie) and removed, with their names; a watch on a file or directory hears its own, `IN_MOVE_SELF` when it is renamed (the watch follows it, and the watches on what is under a renamed directory), `IN_DELETE_SELF` and then `IN_IGNORED` when it goes (removed, or replaced by a rename). The same path again gives the same watch (`IN_MASK_ADD`, `IN_MASK_CREATE` as on Linux); `IN_ONLYDIR`, `IN_DONT_FOLLOW`, `IN_ONESHOT`. A file with two names is watched by the name the watch was given. Only `/tmp` changes. `ENOENT`, `ENOTDIR`, `EINVAL` for no event. |
+| 254 | `inotify_add_watch(fd, path, mask)` | Watches a path for the events of `mask` (`inotify.zig`): a directory's watch hears its entries made, written, closed after writing, given new times, moved (`IN_MOVED_FROM`/`IN_MOVED_TO` with one cookie) and removed, with their names; a watch on a file or directory hears its own, `IN_MOVE_SELF` when it is renamed (the watch follows it, and the watches on what is under a renamed directory), `IN_DELETE_SELF` and then `IN_IGNORED` when it goes (removed, or replaced by a rename). The same path again gives the same watch (`IN_MASK_ADD`, `IN_MASK_CREATE` as on Linux); `IN_ONLYDIR`, `IN_DONT_FOLLOW`, `IN_ONESHOT`. A file with two names is watched by the name the watch was given. Changes made through system calls are heard on every filesystem; what a filesystem changes by itself (none does yet) would not be. `ENOENT`, `ENOTDIR`, `EINVAL` for no event. |
 | 255 | `inotify_rm_watch(fd, wd)` | The watch goes, with `IN_IGNORED`. `EINVAL` for one the instance does not have. |
 | 257 | `openat(dirfd, path, flags, mode)` | `open` with a relative path starting at the directory `dirfd` is open on, or at the working directory for `AT_FDCWD`. `ENOTDIR` if `dirfd` is open on something else, `EBADF` if it is not open; neither matters for an absolute path. |
 | 258 | `mkdirat(dirfd, path, mode)` | As `mkdir`. |
@@ -203,7 +207,7 @@ Linux calls, with Linux's numbers:
 | 269 | `faccessat(dirfd, path, mode)` | As `access`. |
 | 273 | `set_robust_list(head, size)` | The thread's list of robust mutexes: when it ends (on its own, with its process, or for `execve`), each futex word on the list (and the one `list_op_pending` names) that still has its thread ID gets `FUTEX_OWNER_DIED`, keeping `FUTEX_WAITERS`, by an atomic compare-and-swap, and one waiter is woken (`robust.zig`); at most 2048 entries. New threads and `fork` children start without one, as on Linux. |
 | 274 | `get_robust_list(tid, head, len)` | What a thread of the caller's process registered. `ESRCH`. |
-| 280 | `utimensat(dirfd, path, times, flags)` | A file's access and modification times: now (null `times`), as given, `UTIME_NOW`, `UTIME_OMIT`; a null path is the descriptor (`futimens`). Files of `/tmp` keep their times (set by writing too; the change time follows); those of the image report when the system started and cannot be changed (`EROFS`). |
+| 280 | `utimensat(dirfd, path, times, flags)` | A file's access and modification times: now (null `times`), as given, `UTIME_NOW`, `UTIME_OMIT`; a null path is the descriptor (`futimens`). Files of `/tmp` and myfs keep their times (set by writing too; the change time follows; myfs's in nanoseconds), FAT32's in its units; those of the image report when the system started and cannot be changed (`EROFS`). |
 | 281 | `epoll_pwait(epfd, events, max, timeout, sigmask, size)` | `epoll_wait` with `sigmask` blocked meanwhile. |
 | 282 | `signalfd(fd, mask, size)` | See `signalfd4`. |
 | 284 | `eventfd(initval)` | See `eventfd2`. |
@@ -219,6 +223,7 @@ Linux calls, with Linux's numbers:
 | 297 | `rt_tgsigqueueinfo(tgid, tid, sig, info)` | `rt_sigqueueinfo` to a thread of the caller's process. |
 | 302 | `prlimit64(pid, resource, new, old)` | The calling process's limits: `RLIMIT_DATA` is its memory limit (in bytes, whole pages), `RLIMIT_NOFILE` its descriptors, `RLIMIT_NPROC` the processes alive below it (Linux counts per user); the others are kept and reported as set (`RLIMIT_STACK` 8 MiB, the rest unlimited), not enforced. A limit may be set up to its ceiling, and the ceiling lowered, never raised (`EPERM`). `EINVAL` for a resource above 15 or `cur` above `max`, `ESRCH` for another process. `getrlimit` (97) and `setrlimit` (160) are the same for the caller. |
 | 306 | `syncfs(fd)` | `sync` (every filesystem, not only the descriptor's); `EBADF` for a bad descriptor. |
+| 309 | `getcpu(cpu, node, cache)` | The CPU the caller runs on, node 0; either pointer may be null. Also in the vDSO. |
 | 316 | `renameat2(olddirfd, old, newdirfd, new, flags)` | As `rename`; no flags (`EINVAL`). |
 | 318 | `getrandom(buf, len, flags)` | Never blocks, so `GRND_NONBLOCK`, `GRND_RANDOM` and `GRND_INSECURE` change nothing; `EINVAL` for other flags. |
 | 319 | `memfd_create(name, flags)` | A file in memory only (`memfd.zig`), open for reading and writing, of size 0: written, read, sized with `ftruncate`, mapped (shared or private); it goes when its last descriptor and mapping do. `MFD_CLOEXEC`, `MFD_ALLOW_SEALING` (without it the file comes sealed against seals), `MFD_NOEXEC_SEAL` and `MFD_EXEC` are accepted; `EINVAL` for `MFD_HUGETLB`, other flags, or a name over 249 bytes. `/proc/self/maps` shows its mappings as `/memfd:NAME (deleted)`. Shrinking a file leaves pages already mapped past the new end in their mappings (Linux takes them out). |
@@ -228,7 +233,6 @@ Linux calls, with Linux's numbers:
 | 327 | `preadv2(fd, iov, count, offset, flags)` | `preadv`, or `readv` with offset -1; `flags` must be 0 (`EOPNOTSUPP`). |
 | 328 | `pwritev2(fd, iov, count, offset, flags)` | The same for writing. |
 | 332 | `statx(dirfd, path, flags, mask, buf)` | What `newfstatat` says, in `struct statx`, every basic field filled whatever `mask` asks (no birth time). The Zig standard library uses it. |
-| 309 | `getcpu(cpu, node, cache)` | The CPU the caller runs on, node 0; either pointer may be null. Also in the vDSO. |
 | 334 | `rseq(area, len, flags, sig)` | Registers the calling thread's 32-byte area (aligned to 32): the kernel writes the CPU's number into `cpu_id_start` and `cpu_id` whenever the thread is switched onto a CPU, and a thread switched out or given a signal inside the critical section named by `rseq_cs` goes on at the section's abort address (whose 4 bytes before must be `sig`), as on Linux; a bad area or section ends the process (`SIGSEGV`). `RSEQ_FLAG_UNREGISTER` takes it back (`EPERM` for another signature). Same registration twice `EBUSY`, another one `EINVAL`. Kept by a forked child, not by a thread or a child sharing the memory; cleared by `execve`. |
 | 435 | `clone3(args, size)` | `clone` with its arguments in a structure, under the same rules (threads, and processes with `exit_signal`). Fields past the first version of the structure must be zero. |
 | 439 | `faccessat2(dirfd, path, mode, flags)` | As `access`; `AT_EACCESS`, `AT_SYMLINK_NOFOLLOW`, `AT_EMPTY_PATH` accepted, `EINVAL` for other flags. |
@@ -240,7 +244,8 @@ Linux calls, with Linux's numbers:
 | 1028 | `myos_names(names, count)` | MyOS's own. Narrows the abstract Unix-domain names the calling process may bind to those that begin with one of the `count` prefixes at `names` (an array of `struct iovec`, at most 16, each at most 107 bytes: the bytes after the NUL an abstract name begins with; `view.zig`); with none, it may bind no abstract name. Its threads and the children it makes from then on may bind that much: `bind` of any other name is `EACCES`, said before the name is looked for, so what is bound outside its names is not told. Names it has bound stay. The list can be made shorter, never longer. A view of its own, narrowed from the one it had (as `myos_ids`). `EPERM` for a prefix it may not bind all of now; `EINVAL`, `EFAULT`, `ENOMEM`. |
 | 1029 | `myos_socket_net(fd, rules, count)` | MyOS's own. Narrows what may still be done with the socket `fd` (where it may connect, send and bind) to `count` rules of 16 bytes each (`NetRule`, as `myos_net`'s; at most 16; none: nothing, the socket can only go on as what it is). The socket carries that from then on, whoever holds it: a process it is handed to (`SCM_RIGHTS`, `fork`, `execve`) may do with it what the rules allow, also when its own grant allows less, and no more than that when its own allows more (`netgrant.zig`). Made from what may be done with the socket now: its own grant if it carries one, else the caller's. `EPERM` for a rule that allows more; `EINVAL`, `ENOTSOCK`, `EBADF`, `EFAULT`, `ENOMEM`. |
 
-There are no calls of MyOS's own any more: the two there were
+MyOS's own calls are the `myos_*` ones above (1024 and up), which confine a
+process; there are no others. The two there were before
 (`myos_getchar` and `myos_run`, at `0x4D5900` and `0x4D5901`) gave way to
 `read` on the terminal and to `fork` and `execve`, and their numbers stay
 unused. The test kernel answers a few numbers above `0x4D5A00` of its own.
@@ -249,8 +254,6 @@ Every other number returns `ENOSYS`.
 
 ### Differences from Linux to know about
 
-- **Paths** are as on Linux: at most 4095 bytes (`PATH_MAX` 4096), a name
-  at most 255, relative to the working directory or to a descriptor.
 - **Threads** share their process's address space, descriptors and signal
   handlers, and each has its own registers, FS and GS base and signal
   mask. `getpid` is the same in all of them, `gettid` different.
@@ -273,23 +276,25 @@ Every other number returns `ENOSYS`.
   `unlink`, `rename` and `open` with `O_NOFOLLOW` (`ELOOP`). Paths are
   made plain before links are followed, so ".." after a link goes back
   to where the link is, not up from where it points, as Linux has it.
-  The image has the links of a merged `/usr`; none can be made yet.
+  The image has the links of a merged `/usr`; `symlink` makes them in `/tmp` and on myfs.
 - **Paths** are at most 4095 bytes, each name in them at most 255
   (`ENAMETOOLONG`). A relative path starts at the working directory, or
   at a directory descriptor for the `...at` calls. "." and ".." and
   doubled slashes are resolved before anything is looked up, ".." at the
   root staying there; a slash at the end asks for a directory.
-- **Directories** are not stored in the image's filesystem: a path is a
-  directory if a file is somewhere below it. They are opened, listed
-  (`getdents64`), and made the working directory. Filesystems are mounted
-  at paths (`vfs.mount`): the image at the root, which cannot be changed,
-  and a filesystem in memory at `/tmp`, which can, holds at most half the
-  machine's memory, and is empty again after a restart. A file there is
-  at most 1 GiB. There are no owners and no permissions. A FAT32 volume
-  on a disk can be mounted with `mount`, read-write or read-only (for exchanging files:
-  a USB stick, the EFI system partition) and taken away with `umount2`;
-  so can an EROFS image (what the system image is to be), with its
-  owners, permissions and symbolic links. A myfs volume (MyOS's own
+- **Filesystems** are mounted at paths (`vfs.mount`). The root is the
+  image: the archive in memory the kernel was started with, or, when its
+  command line names one, the EROFS image on the disk, with the state
+  volume's directories at `/var`, `/home`, `/root` and over `/etc`
+  ([architecture](architecture.md)). Neither can be changed. In the
+  archive a path is a directory if a file is somewhere below it. `/tmp`
+  is a filesystem in memory that can be written, holds at most half the
+  machine's memory, and is empty again after a restart; a file there is
+  at most 1 GiB. Files have owners and modes, reported and kept, not
+  enforced. A FAT32 volume on a disk can be mounted with `mount`,
+  read-write or read-only (for exchanging files: a USB stick, the EFI
+  system partition) and taken away with `umount2`; so can an EROFS
+  image, with its owners, permissions and symbolic links. A myfs volume (MyOS's own
   format) is mounted read-write: files, directories, links of both kinds,
   modes, owners and nanosecond times that stay across a restart, committed
   whole by `fsync`, `sync`, unmounting and every 5 seconds
@@ -313,7 +318,9 @@ Every other number returns `ENOSYS`.
   `/sys/fs/cgroup` is laid out as the root of a cgroup v2 hierarchy whose
   `memory.max` is the reader's memory limit and `memory.current` its use,
   for runtimes that size themselves by them.
-  `/dev/null`, `/dev/urandom` and `/dev/random` are devices.
+  `/dev/null`, `/dev/urandom` and `/dev/random` are devices, and each
+  disk and partition the block layer found is a block device there
+  (`/dev/nvme0n1`, `/dev/nvme0n1p1`, ...), to be read and mounted.
 - **Route netlink** (`socket(AF_NETLINK, SOCK_RAW or SOCK_DGRAM,
   NETLINK_ROUTE)`, `netlink.zig`, `net/rtnetlink.zig`) tells what
   `getifaddrs`, `if_nameindex`, Go's `net.Interfaces`, .NET's
@@ -338,8 +345,12 @@ Every other number returns `ENOSYS`.
   Reading needs nothing. A socket's port is the process's ID at its
   first `send` or `bind` (another one's from -4096 down); only the kernel
   answers (`EPERM` to send to another port or a group without the right,
-  `ECONNREFUSED` with it), and nothing is told to the groups a socket
-  joins yet. `SO_RCVTIMEO`, `MSG_PEEK`, `MSG_TRUNC`, `MSG_DONTWAIT`,
+  `ECONNREFUSED` with it). A socket that joins a group (`bind`'s
+  `nl_groups`, `NETLINK_ADD_MEMBERSHIP`: `RTMGRP_LINK`,
+  `RTMGRP_IPV4_IFADDR`, `RTMGRP_IPV4_ROUTE`) is told of each change in it
+  (`RTM_NEWLINK`, `RTM_NEWADDR`, `RTM_DELADDR`, `RTM_NEWROUTE`,
+  `RTM_DELROUTE`), made by a program, by DHCP or by the card's link; one
+  with no room misses them and its next receive says `ENOBUFS`. `SO_RCVTIMEO`, `MSG_PEEK`, `MSG_TRUNC`, `MSG_DONTWAIT`,
   `poll` and `epoll` as for any datagram socket; `NETLINK_CAP_ACK`,
   `NETLINK_GET_STRICT_CHK` (a dump's filters looked at), `NETLINK_EXT_ACK`
   and `NETLINK_NO_ENOBUFS` are taken; `listen`, `accept` and `shutdown`
@@ -409,7 +420,8 @@ one, with:
 
 SSE and SSE2 are always available. AVX is available when CPUID reports
 `OSXSAVE` and AVX and `xgetbv` shows bits 1 and 2 of XCR0 set: the usual
-check, which `tests/user/fpu_regs.zig` shows. AVX-512 is never enabled.
+check, which `tests/user/fpu_regs.zig` shows. AVX-512 is enabled where
+the CPU has it (programs built for x86-64-v4 require it).
 
 ### The initial stack
 
@@ -430,10 +442,10 @@ A program started without arguments gets the path it was started under as
 | --- | --- |
 | `AT_PHDR` (3), `AT_PHENT` (4), `AT_PHNUM` (5) | address, entry size and number of the program headers in memory. `AT_PHDR` is 0 if the program was linked so that its headers are not part of a loaded segment. A C library finds its thread-local data through these; the kernel does not set that up |
 | `AT_PAGESZ` (6) | 4096 |
-| `AT_BASE` (7) | 0: there is no ELF interpreter |
+| `AT_BASE` (7) | where the ELF interpreter (`PT_INTERP`) was loaded; 0 for a program without one |
 | `AT_FLAGS` (8) | 0 |
 | `AT_ENTRY` (9) | the entry point |
-| `AT_UID` (11), `AT_EUID` (12), `AT_GID` (13), `AT_EGID` (14) | 0: there are no users yet |
+| `AT_UID` (11), `AT_EUID` (12), `AT_GID` (13), `AT_EGID` (14) | 0, whatever the process's IDs are (a task in the roadmap) |
 | `AT_PLATFORM` (15) | address of the string `x86_64` |
 | `AT_HWCAP` (16) | CPUID leaf 1, EDX |
 | `AT_HWCAP2` (26) | `HWCAP2_FSGSBASE` (bit 1) where the CPU has FSGSBASE: the program may use `rdfsbase`, `wrfsbase`, `rdgsbase` and `wrgsbase` |

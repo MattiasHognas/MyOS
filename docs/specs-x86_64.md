@@ -60,7 +60,7 @@ These are physical addresses. Map them before use, for example at HHDM offset + 
 
 | Virtual address | What |
 | --- | --- |
-| 0xFFFFFFFF80000000 | Kernel base (linker script, `-mcmodel=kernel`) |
+| 0xFFFFFFFF80000000 | Kernel base the linker script links at; MyOS's kernel is position independent, and Limine loads it at a random address in the top 2 GiB (KASLR) |
 | HHDM offset | All physical memory mapped linearly. Read the offset from the HHDM response, commonly 0xFFFF800000000000 with 4-level paging |
 | 0x00007FFFFFFFFFFF | Top of the lower canonical half (userspace) |
 | 0xFFFF800000000000 | Start of the upper canonical half (kernel) |
@@ -73,7 +73,8 @@ Read with `rdmsr`, write with `wrmsr` (index in ECX, value in EDX:EAX).
 | --- | --- | --- |
 | 0x1B | IA32\_APIC\_BASE | Bit 11 = APIC enable, bits 12+ = LAPIC physical base |
 | 0x277 | IA32\_PAT | Page attribute table (memory types) |
-| 0x6E0 | IA32\_TSC\_DEADLINE | APIC timer in TSC-deadline mode |
+| 0x6E0 | IA32\_TSC\_DEADLINE | APIC timer in TSC-deadline mode (MyOS uses one-shot count mode instead) |
+| 0x800 + (offset >> 4) | x2APIC registers | The local APIC's registers as MSRs in x2APIC mode (MyOS's mode where the CPU has it): the MMIO offset divided by 16 |
 | 0xC0000080 | IA32\_EFER | Bit 0 SCE (syscall), bit 8 LME, bit 10 LMA, bit 11 NXE |
 | 0xC0000081 | STAR | Bits 32–47 kernel CS, bits 48–63 user segment base for `sysret` |
 | 0xC0000082 | LSTAR | 64-bit `syscall` entry point |
@@ -201,7 +202,7 @@ This order makes `syscall`/`sysret` work with STAR = (0x0013 << 48) | (0x0008 <<
 
 ## Limine protocol
 
-Every request ID is the common magic followed by two request-specific values. These were written from memory, so check them against `limine.h` in the Limine protocol repo before relying on them.
+Every request ID is the common magic followed by two request-specific values. They match `src/boot/limine.zig`, which boots.
 
 | Item | Values |
 | --- | --- |
@@ -212,6 +213,9 @@ Every request ID is the common magic followed by two request-specific values. Th
 | HHDM request | 0x48dcf1cb8ad2b852, 0x63984e959a98244b |
 | RSDP request | 0xc5e77b6b397e7b43, 0x27637845accdcf3c |
 | Kernel address request | 0x71ba76863cc55f63, 0xb2644a48c516a487 |
+| Executable file request | 0xad97e90e83f1ed67, 0x31eb5d1c5ff23b69 |
+| Module request | 0x3e7e279702be32af, 0xca1c4f3bd1280cee |
+| MP (other CPUs) request | 0x95a67b819a1b857e, 0xa0b61b723b6a73e0 |
 
 **Memory map entry types**
 

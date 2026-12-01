@@ -7,7 +7,7 @@ Linux with `strace -f`. It decides the order of work in milestones 4 to 9
 before one that only some program might make later.
 
 The programs are the smallest ones each toolchain produces, statically
-linked. `tests/fixtures/` will hold them with the commands that built them
+linked. `tests/fixtures/` holds them with the commands that built them
 ([roadmap 4.3](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#43-fixtures)).
 
 Measured on 2026-11-25 with Zig's bundled musl, Go 1.27 and Rust 1.95.
@@ -178,13 +178,20 @@ for the time. MyOS has one since 9.2 (glibc and Go use it for the clock).
 | Rust with std, static, musl, fixed address | Runs (`tests/fixtures/` builds `rust-hello-static`) |
 | C with pthreads, static, musl | Runs, its threads on several CPUs (`tests/fixtures/` builds `musl-threads-static`) |
 | C and Rust as static position-independent executables | Run, at a random address (`musl-hello-static-pie`, `rust-hello-static-pie`) |
-| Go, static | Runs: the runtime's threads, goroutines on every CPU, a channel, a garbage collection (`tests/fixtures/` builds `go-hello-static`). No signal has to be delivered for that; the runtime sends itself some (to preempt goroutines that do not yield) and carries on when they do not arrive |
-| .NET Native AOT, static, musl, fixed address | Runs: the runtime, eight managed threads that allocate, a garbage collection that stops them (`tests/fixtures/` builds `dotnet-hello-static`). No signal has to be delivered: the collector stops threads through `membarrier` and the checks compiled into managed code |
+| Go, static | Runs: the runtime's threads, goroutines on every CPU, a channel, a garbage collection (`tests/fixtures/` builds `go-hello-static`); with signals delivered (since milestone 8) a spinning goroutine is preempted and a nil dereference recovered as a panic |
+| Go `net/http` server, static | Serves pages to the host through QEMU's port forwarding (`go-httpd-static`) |
+| .NET Native AOT, static, musl, fixed address | Runs: the runtime, eight managed threads that allocate, a garbage collection that stops them (`tests/fixtures/` builds `dotnet-hello-static`); faults become `NullReferenceException` and `DivideByZeroException` through signals, and the collector stops a thread that spins without a safe point with one |
 | C, dynamically linked against glibc | Runs (`tests/fixtures/` builds `glibc-hello-dynamic`): the kernel loads `ld-linux-x86-64.so.2`, which maps `libc.so.6` from its file. Loader and library are Debian 13's, unchanged (`scripts/fetch-sysroot.sh`). Beyond a static program it calls `newfstatat`, `access`, `mmap` of a file, `set_robust_list` and `rseq` (which it registers, and reads the CPU from for `sched_getcpu`) |
 | .NET ahead of time as its tools build it (`dotnet publish -r linux-x64 -p:PublishAot=true`) | Runs (`tests/fixtures/` builds `dotnet-hello-aot`): dynamically linked against glibc, position independent. glibc makes its threads with `clone3` |
-| .NET as its tools build it (`dotnet publish -r linux-x64 --self-contained`) | Runs (`tests/fixtures/` builds `dotnet-hello-app`): the host program, `libhostfxr`, `libhostpolicy`, `libcoreclr` and the JIT compiler `libclrjit` from the program's folder, eight managed threads, a garbage collection. Trimmed in the fixture; the untrimmed 80 MB folder runs the same. No signal has to be delivered for this program |
+| .NET as its tools build it (`dotnet publish -r linux-x64 --self-contained`) | Runs (`tests/fixtures/` builds `dotnet-hello-app`): the host program, `libhostfxr`, `libhostpolicy`, `libcoreclr` and the JIT compiler `libclrjit` from the program's folder, eight managed threads, a garbage collection. Trimmed in the fixture; the untrimmed 80 MB folder runs the same |
+| An app on .NET's generic host (`dotnet-realapp`) | Runs: configuration that reloads, file watching, a child process, a named mutex |
+| ASP.NET Core minimal API on Kestrel (`dotnet-webapi`) | Answers the host's requests through QEMU's port forwarding |
+| A .NET program that saves as .NET programs do (`dotnet-persist-static`) | Runs in the `persist` scenario; its promises hold in every crash state of its writes ([persistence](persistence.md)) |
 
-## What this means for the order of work
+## What this meant for the order of work
+
+(As it was worked out on 2026-11-25; every step below was done by
+version 0.1.)
 
 1. **The static musl program needs five new calls and the startup stack**,
    and nothing else: milestone 4.

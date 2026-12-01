@@ -1,15 +1,16 @@
 # Testing MyOS
 
-There are three layers of tests. Add tests to the layer that fits whenever you
-change or add a subsystem.
+There are four layers of tests: the three in the table, and model checks of
+the kernel's blocking protocols ([below](#model-checks)). Add tests to the
+layer that fits whenever you change or add a subsystem.
 
 | Layer | Command | Where | What it is for |
 | --- | --- | --- | --- |
 | Host unit tests | `zig build test-host` | `tests/host/` | Hardware-independent kernel code (VFS, ELF image validation with a fixed-seed mutation fuzzer, ELF symbol lookup, log formatting, user address-range checks, the ABI's numbers and struct layouts against Linux's, the `sysretq`/`iretq` decision, extended-state feature selection, the physical allocator's page bookkeeping against a model and at every position in a 64-bit word, the timer queue against a model, the regions of an address space against a page-by-page model, the initial stack of a program read back as a C library reads it, how the shell splits a line, the console's escape sequences, the spinlock under real multi-threaded contention, the lock order and the record of locks held, the random generator's core, the Meltdown rule, the network's packets and TCP (exchanges step by step, a lossy wire, damaged and recorded segments, and [scripts in packetdrill's language](#tcp-scripts)), the myfs filesystem against a model and in every crash state of its commits ([how](filesystem.md#how-it-is-tested)); two coverage-guided fuzz tests, see [fuzzing](#fuzzing)), compiled natively with fakes. Fast; covered by `zig build coverage`. |
-| In-kernel tests | `zig build test-qemu` (scenarios `tests`, `tests_fxsave`) | `tests/kernel/main.zig`, `tests/user/` | Code that needs the real kernel: PMM, VMM (mapping conflicts, unmapping, TLB flushes for user and global kernel mappings, which kernel mappings are global, what in the kernel is writable), memory exhaustion and failed allocations, heap, kernel stacks, process limits, spinlocks, wait queues, mutexes, timers and sleeping, several CPUs at once (programs; allocators, locks and wait queues; TLB shootdown), the CPUs (all of them up; per-CPU state, GDT, TSS, emergency and kernel stacks of their own; control registers and `syscall` MSRs the same on each; timer interrupts on each), the speculation barrier after the conditional `swapgs`, the locking model (the locks a CPU holds through waits, switches and interrupts; a thread woken while its CPU idles on its stack; timers that wake a thread), the random-number generator, poisoning and zeroing of memory, speculation guards (also that the user-copy routines cannot be made to touch kernel memory), address randomization, the process lifecycle (late waits, orphans, a stress run), ELF loading, scheduler and processes (round robin, no idling while a thread is ready, the address space a kernel thread runs on), syscalls from ring 3 (errors, register preservation, return states, a fuzzer), memory on demand (`mmap`, `munmap`, `mprotect`, `madvise`, `brk`, a 4 GiB reservation, stack growth, the kills for bad accesses and at the memory limit), what a Linux program relies on at startup (initial stack, FS and GS base, `writev`, `ioctl`), threads and futexes (`clone`, each thread's FS base, join, wake counts, timeouts, requeue, the ways a threaded process ends), a C program, a pthreads program and a Rust program built for Linux against musl, the C and the Rust program again as position-independent executables, a Go program and a .NET Native AOT program (`tests/fixtures/`, checked by their output), a program started through its ELF interpreter, a C program and an ahead-of-time compiled .NET program linked dynamically against glibc, and a self-contained .NET program with the JIT runtime (with the native libraries of `scripts/fetch-dotnet-runtime.sh`) (with the loader and library of `scripts/fetch-sysroot.sh`; skipped, and said so, in an image without them), files mapped into memory, the writable filesystem at `/tmp` (`/test/tmp`; the filesystem itself on the host), the terminal (`/test/terminal`, typed to from the kernel test; the line discipline itself on the host), signals (`/test/signals`; the frame layout on the host), `eventfd` and `epoll` (`/test/epoll`), stopping and continuing processes and the terminal's background rules (`/test/jobs`), every system call's documented errors (`/test/errors`), real-time signals, `rt_sigtimedwait` and `signalfd` (`/test/sigqueue`), `flock` (`/test/flock`), 2 MiB pages (`/test/hugepages`), one address space changed from several threads at once (`/test/vmrace`: faults racing `munmap`, `mmap`, `mprotect` and `fork` of the same and of neighbouring ranges, unmaps flushed after the lock), directories with their listings, relative paths and the working directory, `/proc/self` and devices (`/test/files`), descriptors and pipes (`/test/pipes`: the standard streams, `dup`, readers and writers that wait, closed ends, a process that ends with a thread asleep in a pipe), kernel entry and exit (GS base, stacks, address spaces, preemption), x87/SSE/AVX state, user-memory copies, tarfs, NVMe reads, symbolization, fw_cfg. |
+| In-kernel tests | `zig build test-qemu` (scenarios `tests`, `tests_fxsave`, `tests_smp`, `tests_kvm`) | `tests/kernel/` (the cases, `helpers.zig`, and a file each for the filesystems, the system image and the crash record), `tests/user/` | Code that needs the real kernel, each case on one and on four CPUs: memory (physical, virtual, the heap, kernel stacks, running out, address randomization, poisoning), threads, scheduling, locks, timers and the clocks, the lock order and the locking model; every system call from ring 3 through the programs of `tests/user/` (errors, bad pointers, register preservation, a fuzzer); signals, threads and futexes, processes and the terminal; the programs built for Linux in `tests/fixtures/` (C, Rust, Go and .NET, static and dynamic); the NVMe driver with injected faults; the page cache and the filesystems (tarfs, `/tmp`, FAT32, EROFS, myfs) on the test disk; the network, with a peer on the host. The case list in `tests/kernel/main.zig` names each case. |
 | QEMU scenarios | `zig build test-qemu` | `scripts/test-qemu.sh` | Whole-system behaviour checked from the serial log, including runs that are meant to crash. |
 
-`zig build test` runs the host tests, the [stack frame check](#stack-frame-check) and all QEMU scenarios. Add
+`zig build test` runs the host tests, the model checks, the [stack frame check](#stack-frame-check), the [syscall dispatch check](#syscall-dispatch-check) and all QEMU scenarios. Add
 `-Doptimize=ReleaseSafe` or `-Doptimize=ReleaseFast` to run the QEMU tests
 against an optimized kernel. CI runs all three build modes.
 
@@ -24,7 +25,7 @@ scenario. The scenario name reaches the kernel through QEMU's fw_cfg device
 | --- | --- | --- |
 | `tests` | Runs the in-kernel test suite | Exit code 0, `MYOS_TEST_PASS`, `failed=0`, no `[FAIL]` lines, the peak kernel stack usage (`MYOS_STACK_PEAK`) and the peak use of an emergency stack (`MYOS_IST_PEAK`) under their warning levels, the diagnostics of the user faults the suite provokes (program name, vector, error code, RIP/RSP, CR2), the reports of syscall returns to invalid states, and the fuzzer finishing |
 | `tests_fxsave` | Runs a part of the suite on a CPU without XSAVE and AVX (`-cpu max,xsave=off`), so extended state is saved with FXSAVE: the cases marked `.fxsave = true` in `tests/kernel/main.zig`, where it matters how a thread's x87 and SSE registers are saved (switches, fork, clone, execve, signal frames, threads), and one program of each runtime (they choose other code without AVX). The rest would repeat `tests` | Exit code 0, every case run passed, and the boot log names FXSAVE (`tests` requires XSAVE with AVX); the lines single cases print are not checked here |
-| `tests_smp` | Runs the same suite on a machine with four CPUs (`-smp 4`), all taking threads, except during the seven tests that must be alone (see [below](#tests-and-several-cpus)) | As `tests`, and the boot log says `4 of 4 CPUs online` (`tests` and `tests_fxsave` require `1 of 1`) |
+| `tests_smp` | Runs the same suite on a machine with four CPUs (`-smp 4`), all taking threads, except during the tests that must be alone (see [below](#tests-and-several-cpus)) | As `tests`, and the boot log says `4 of 4 CPUs online` (`tests` and `tests_fxsave` require `1 of 1`) |
 | `tests_kvm` | The same as `tests_smp`, on the host's own CPU with KVM (`-enable-kvm -cpu host`): real hardware and real parallelism instead of the emulator | As `tests_smp`, with whatever extended state the host has. Skipped, with a notice, if `/dev/kvm` cannot be used or the kernel refuses the host's CPU (Meltdown) |
 | `panic_smp` | Panics on a machine with four CPUs while a thread on each prints without end | Exit code 1, the panic message and a backtrace through `scenarioPanicSmp`, and no other output after the panic began (the panicking CPU halts the others first) |
 | `panic` | Fails a subsystem assertion two calls deep | Exit code 1, the panic message, a symbolized backtrace through `scenarioPanicInner` and `scenarioPanic` |
@@ -37,6 +38,7 @@ scenario. The scenario name reaches the kernel through QEMU's fw_cfg device
 | `relro` | Writes to the heap's table of function pointers, which the bootloader relocated | Exit code 1, `Page fault` with error 0x3 and CR2 in the kernel image, frame `#0` in `writeRelocatedTable` (relocated tables are read-only once the kernel runs) |
 | `lock_order` | Takes two spinlocks against the lock order | Exit code 1, a panic naming both locks' ranks, a backtrace through `takeLocksOutOfOrder` (the order is enforced on one CPU too, see [locking](locking.md#checks-in-the-code)) |
 | `sleep_with_lock` | Sleeps while holding a spinlock | Exit code 1, a panic saying a spinlock was held when the thread blocked, a backtrace through `sleepHoldingSpinlock` |
+| `persist` | Two boots on one copy of the disk. The first writes blocks made from a random token and flushes, writes through the page cache (synced and not), and runs a ring-3 program and a .NET program that save on the myfs volume, with every block write and flush recorded (`tests/kernel/myfs_persist.zig`); then the boot ends without an unmount, as a power cut would | The second boot reads the token and the synced data back and the programs find what they were promised; `fsck-myfs` is clean after each boot; and `tools/crash-replay` replays the first boot's writes at every point a crash could cut them, each state checked whole and for the programs' promises ([persistence](persistence.md)) |
 | `image` | Two boots on one copy of the disk, with its EROFS partition as the root and its myfs partition as the system's state, named as a command line names them (`LABEL=three`, `LABEL=four`; `tests/kernel/image_cases.zig`): the image's files are there and none of the initrd's, the root is not written, files are written under `/home`, `/root`, `/var` and `/etc` (one new, one of the image's replaced by a rename), and the image's program runs and reads a file the state holds; the second boot finds all of it, and a name removed from the state shows the image's again | Exit code 1 from both boots, `MYOS_IMAGE_FIRST 0` and `MYOS_IMAGE_SECOND 0`, and `fsck-myfs` clean on the disk they leave |
 | `shell` | The system as a user boots it, with two CPUs: `init` starts the shell, and the script types `tests/shell/session.txt` over the serial line, each line when the shell's prompt is there (it reads the serial log; a `#wait N` line in the session pauses, for a program to be running before it is sent a key): commands, pipelines mixing the Zig and C programs, redirection, `;`, `&&`, `||`, quotes and variables, errors, backspace, Ctrl+U, Ctrl+C on a running program, a shell that ends and is started again, Ctrl+D | Exit code 1 (`init --restarts 1` ends after the second shell, with its status 0), and the output of every command in the log |
 | `text_alias` | Writes to kernel code through the direct map of physical memory | Exit code 1, `Page fault` with error 0x3 and CR2 in the direct map, frame `#0` in `writeTextThroughDirectMap` (kernel code is read-only under every address) |
@@ -52,11 +54,16 @@ stream ("source"), and takes the card's link down and up again
 a port the peer chose. The script checks what the peer saw
 (`zig-out/test/<scenario>/peer.log`) as well as what the kernel reports.
 
-Every boot has an NVMe disk: a copy of `zig-out/disk/nvme-test.img`,
-which `zig build` makes with `tools/mkgpt` (a GPT with two partitions
-whose first and last blocks are marked). The suites read it through the
-driver, as the block device `nvme0n1` and as its partitions
-`nvme0n1p1` and `nvme0n1p2`, which the kernel found at boot.
+Every boot has an NVMe disk: a copy of `zig-out/disk/nvme-test.img`
+(96 MiB, sparse), which `zig build` makes with the tools: a GPT of four
+partitions whose first and last blocks are marked (`tools/mkgpt`), the
+second made a FAT32 volume (`tools/mkfat`, from `tests/fixtures/fat`),
+the third an EROFS volume (`tools/mkerofs`, from `tests/fixtures/erofs`
+and a program) and the fourth a myfs volume (`tools/mkfs-myfs`, from
+`tests/fixtures/myfs`). The suites use it as the block device `nvme0n1`,
+as its partitions `nvme0n1p1` to `nvme0n1p4`, which the kernel found at
+boot, and through the filesystems on them; the comment above `make_gpt`
+in `build.zig` says which blocks are where.
 
 QEMU's controller does not fail commands or lose completions when asked,
 so the test kernel's NVMe driver can be told to (`nvme.injectFault`): to
@@ -79,7 +86,9 @@ must not all be the same.
 
 Run a subset with `scripts/test-qemu.sh tests panic` (after `zig build test-kernel`
 and `zig build`). A boot that takes longer than 300 s (or `MYOS_QEMU_TIMEOUT` seconds) is
-ended as hung; the suite takes 15 to 30 s on a developer's machine.
+ended as hung. A suite takes a few minutes under emulation (in CI's
+ReleaseFast job, 2026-12-01: `tests` about 2½, `tests_smp` 2⅓) and about
+a minute with KVM.
 
 Run one case, or one many times in a boot, to chase a failure that comes
 now and then: `MYOS_TEST_CASES="sockets: listen*40" scripts/test-qemu.sh
@@ -133,21 +142,26 @@ may be on a different CPU after every switch. So:
   finished, on another CPU. A test that needs an order of events arranges
   it (a program that waits for a key, a flag the threads wait for).
 
-Six tests cannot work that way, and say so with `.alone = true` and the
-reason in the case list of `tests/kernel/main.zig`: the runner parks the
-other CPUs while they run (`thread.setParked`). They check the exact
-interleaving of two threads, the order woken threads run in, one CPU's CR3
+A few tests cannot work that way, and say so with `.alone = true` and the
+reason in the case list of `tests/kernel/main.zig` (nine today): the runner
+parks the other CPUs while they run (`thread.setParked`). Among what they
+check: the exact interleaving of two threads, the order woken threads run in, one CPU's CR3
 loads, switches and halts, the state of the other CPUs while parked, and
 what happens when every page allocation in the machine fails.
 
-Three tests exist for several CPUs in particular:
+Some tests exist for several CPUs in particular:
 
 - programs on every CPU at once (extended state, long syscalls, a crash,
   fresh memory), ending with memory as it was;
 - the kernel's shared parts from every CPU at once: page allocator, heap,
   kernel stacks, a spinlock, a mutex, a wait queue with timeouts;
 - a kernel page read on every CPU, then unmapped and replaced: no CPU may
-  see the old page.
+  see the old page;
+- one address space changed by four threads at once (`/test/vmrace`);
+- eight processes doing file I/O on `/tmp`, myfs and FAT32 at once, and
+  over TCP (`/test/iostress`);
+- the scheduler's rules between CPUs (a woken thread preempting a busy
+  CPU, CPU 0 told of a new first timer).
 
 With one CPU everything runs the same way, without the parallelism.
 
@@ -198,7 +212,7 @@ time. The test kernel records the high-water mark of every kernel stack
 (`-Dstack-usage`, see [debugging](debugging.md)) and the test scenarios
 fail if any thread used more than 10 of its 16 KiB (`MYOS_STACK_PEAK ...
 limit=10240`; the interrupt stacks the same). The Debug runs reach about
-8.5 KiB (2026-11-30); an interrupt that preempts a thread at its deepest
+9.5 KiB (2026-12-01); an interrupt that preempts a thread at its deepest
 adds about a kilobyte on the thread's stack. Where the depth of a path comes
 from: build the test kernel with `-Dstack-probe` ([debugging](debugging.md)),
 which lists the deepest path of each system call with every frame's size.
@@ -278,7 +292,10 @@ calls `process.wait`; one that does not calls `process.release`.
 ## User-mode test programs
 
 Programs in `tests/user/` run in ring 3 and test the kernel from the outside
-(syscall validation, bad user pointers, user/kernel isolation). The build installs each as
+(syscall validation, bad user pointers, user/kernel isolation, and each
+area's calls: files, sockets, signals, memory, the filesystems on the test
+disk). The table below is the first of them; each program says at its top
+what it checks. The build installs each as
 `zig-out/bin/test-<name>.elf`, and `scripts/build.sh --package-test` puts them
 in the test initrd as `/test/<name>`. In-kernel tests run them with
 `helpers.runProgram("/test/<name>")`, which returns the exit status (255 if the
@@ -485,12 +502,13 @@ cannot read the debug info of Zig's self-hosted x86 backend (used by
 
 ## CI
 
-Changes reach `main` through pull requests. `.github/workflows/ci.yml`
-runs the tests on a pull request, and only the release on a push to `main`
-(a merged pull request): what was tested is not built and tested again.
+Changes to code reach `main` through pull requests; a change of
+documentation alone may be pushed to `main` directly. `.github/workflows/ci.yml`
+runs the tests on a pull request, and only the release on a push to `main`:
+what was tested is not built and tested again.
 
 - **Build and test** (Debug, ReleaseSafe, ReleaseFast; pull requests): builds the kernel and
-  apps, runs the host tests, the stack frame check and all QEMU scenarios, builds the docs (Debug only),
+  apps, runs the host tests, the model checks, the stack frame and syscall dispatch checks and all QEMU scenarios, builds the docs (Debug only),
   and uploads the serial logs if anything fails.
 - **Host test coverage** (pull requests): runs `zig build coverage` and uploads the report.
   Informational; it does not fail the workflow.

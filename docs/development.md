@@ -54,6 +54,11 @@ scripts/fetch-font.sh
 scripts/fetch-sysroot.sh   # done by scripts/build.sh when needed: the C library for dynamically linked programs
 ```
 
+`scripts/fetch-font.sh` copies kbd's `default8x16` font from
+`/usr/share/kbd/consolefonts/` to `src/assets/font.psf`, or downloads the
+same file (checksum verified) if kbd is not installed. The kernel embeds it
+at compile time, so the build fails without it.
+
 The test programs for Linux (`tests/fixtures/src`: C, Rust, Go and .NET)
 are not stored as binaries. `scripts/build.sh --package-test` builds them
 with `tests/fixtures/build.sh`, using whatever of zig, gcc, rustc (with the
@@ -90,16 +95,11 @@ It is `tools/add-glibc/` (the pinned packages are in its `packages.txt`,
 which `scripts/fetch-sysroot.sh` uses too); `tools/add-glibc/test.sh`
 checks it on a release image with a dynamically linked program in it.
 
-It copies kbd's `default8x16` font from `/usr/share/kbd/consolefonts/` to
-`src/assets/font.psf`, or downloads the same file (checksum verified) if kbd
-is not installed. The kernel embeds it at compile time, so the build fails
-without it.
-
 Then build and boot:
 
 ```bash
 scripts/build.sh      # zig build + os.iso (+ disk.img the first time)
-scripts/run-qemu.sh   # boots into the shell; type "hello", or "exit"
+scripts/run-qemu.sh   # boots into the shell; try "ls /usr/bin", or "exit"
 ```
 
 ## Building
@@ -131,6 +131,9 @@ Build options (they apply to the test commands too):
 | `-Dstack-usage` | `true`, `false` (measure kernel stack high-water marks) | `true` for Debug, else `false` |
 | `-Dpoison` | `true`, `false` (fill freed heap memory and pages with a pattern, and check it when heap memory is reused) | `true` for Debug, else `false` |
 | `-Dallow-meltdown` | `true`, `false` (boot on CPUs where user programs can read kernel memory, instead of refusing) | `false` |
+| `-Dstack-probe` | `true`, `false` (the test kernel measures the deepest path of each call: [debugging](debugging.md)) | `false` |
+| `-Dbench` | `true`, `false` (the test kernel built as a release kernel is, without poisoning and stack measuring, and with the sampling profiler, `/proc/profile`: what `tools/bench` runs) | `false` |
+| `-Dversion` | the name in the boot banner (releases) | `dev` |
 | `-Dtest-filter` | name filter for `test-host` | none |
 
 `scripts/build.sh` always builds with the defaults. `MYOS_KASLR=no
@@ -143,8 +146,8 @@ whatever is in `zig-out/bin`.
 
 | Path | Contents |
 | --- | --- |
-| `zig-out/bin/` | `kernel.elf`, `kernel-test.elf`, the system's programs (`bin-*`, put at `/usr/bin/<name>`), test programs (`test-*.elf`, at `/test/<name>` in the test image), `net-peer` (the host's end of the network tests), `mkgpt` (writes a GPT onto a disk image), `mkfs-myfs` and `fsck-myfs` (make and check a [myfs](filesystem.md) volume), `crash-replay` (replays a recorded run's block writes at every crash point: `docs/persistence.md`) |
-| `zig-out/disk/nvme-test.img` | The QEMU tests' NVMe disk, 8 MiB with a GPT of two partitions, made by `mkgpt` (`scripts/test-qemu.sh` boots each scenario with a copy of it) |
+| `zig-out/bin/` | `kernel.elf`, `kernel-test.elf`, the system's programs (`bin-*`, put at `/usr/bin/<name>`), test programs (`test-*.elf`, at `/test/<name>` in the test image), `net-peer` (the host's end of the network tests), `mkgpt` (writes a GPT onto a disk image), `mkfat` (makes a FAT32 volume), `mkerofs` (makes an EROFS image), `mkfs-myfs` and `fsck-myfs` (make and check a [myfs](filesystem.md) volume), `crash-replay` (replays a recorded run's block writes at every crash point: `docs/persistence.md`) |
+| `zig-out/disk/nvme-test.img` | The QEMU tests' NVMe disk, 96 MiB with a GPT of four partitions (FAT32, EROFS and myfs volumes on three of them: [testing](testing.md#qemu-integration-test-scenarios)); `scripts/test-qemu.sh` boots each scenario with a copy of it |
 | `os.iso`, `iso_root/`, `initrd/` | Bootable image and the files packed into it (from `scripts/build.sh`) |
 | `disk.img` | The NVMe disk for `scripts/run-qemu.sh` (256 MiB, sparse): a partition `root` holding the system's image (EROFS, the same tree as the initrd; written again by every build) and a partition `state` holding what the machine wrote (myfs; made once and kept: delete `disk.img` to start afresh). The command line in `limine.conf` names both (`root=LABEL=root state=LABEL=state`): the image is the root, and the state's directories are `/var`, `/home`, `/root` and, over the image's, `/etc` (`src/kernel/fs/sysdisk.zig`). Without the disk, or with one that has no such partitions, the system runs from the initrd and keeps nothing. |
 | `zig-out/test/` | Test ISO and per-scenario serial logs (`<scenario>/serial.log`) |
@@ -495,11 +498,14 @@ a busy development machine.
 | `src/abi/linux.zig` | The user/kernel ABI (Linux's syscall numbers, error values and flags), imported by the kernel and by user programs (see [syscalls](syscalls.md)) |
 | `src/arch/x86_64/` | GDT/TSS with the double-fault, NMI, debug and machine-check emergency stacks, IDT and interrupt entry, APIC, paging (`vmm`), context switch, syscall entry and the `sysretq`/`iretq` choice (`syscall`, `sysret`), per-CPU data behind the GS base (`percpu`), starting the other CPUs (`smp`), requests between CPUs (`ipi`), x87/SSE/AVX state (`fpu`), fault-tolerant user copies and UMIP/SMEP/SMAP (`usercopy`), speculation guards (`nospec`), the Meltdown check (`meltdown`), port I/O |
 | `src/boot/limine.zig` | Limine boot protocol requests and responses |
-| `src/drivers/` | Serial, PS/2 keyboard, HPET, PCI, NVMe |
+| `src/drivers/` | Serial, PS/2 keyboard, HPET, the RTC, PCI with MSI-X, NVMe (`nvme`, its commands `nvme_cmd`, and the block device `nvme_block`), virtio-net |
 | `src/firmware/acpi.zig` | ACPI table discovery and MADT parsing |
-| `src/kernel/` | Physical memory (`pmm`, with its bookkeeping in `page_bitmap`), heap, guarded kernel stacks (`kstack`), threads/scheduler, processes and their limits, the random-number generator (`random`), ELF image validation (`elf_image`) and loader (`elf`), syscalls, user-memory access (`uaccess`, `user_range`), VFS, console |
+| `src/kernel/` | Physical memory (`pmm`, `page_bitmap`), heap, guarded kernel stacks (`kstack`), user memory (`vm_regions`, `user_memory`), threads and the scheduler, processes and their limits, signals, futexes, the random-number generator, ELF loading (`elf_image`, `elf`), the system calls (`syscall`, `uaccess`), the VFS, `/proc` (`procfs`), pipes, epoll and readiness, sockets (`socket`, `unix`, `netlink`), views and the network grant (`view`, `viewids`, `netgrant`), the page cache (`pagecache_core`, `pagecache`, `filemap`), the terminal, the vDSO's data (`vdso`), counters and the profiler (`stats`, `profile`) |
+| `src/kernel/block/` | The block layer: devices and their registry, GPT partitions, nodes in `/dev`, a disk in memory, the recorder of writes for the crash replay |
+| `src/kernel/net/` | The network stack (`stack`), TCP (`tcp`), packets, DHCP, fragment reassembly, route netlink's messages |
 | `src/kernel/sync/` | Spinlocks, wait queues, mutexes and the timer queue; `src/kernel/timer.zig` drives the timers and provides sleep |
-| `src/kernel/fs/` | Filesystems (`tarfs` for the initrd) |
+| `src/kernel/fs/` | Filesystems: `tarfs` (the initrd), `tmpfs` on `ramfs` (`/tmp`), FAT32 (`fat32`, mounted by `fatfs`), EROFS (`erofs`, `erofsfs`), myfs (`myfs/`, mounted by `myfsfs`), what volumes on disks share (`blockfs`), the system on a disk (`sysdisk`, `subtree`) |
+| `src/vdso/` | The vDSO image every process maps |
 | `src/kernel/debug/` | Assertions, small-buffer panic formatting, backtraces, ELF symbol lookup, log formatting |
 | `src/assets/` | Console font (fetched, not committed) |
 | `app/` | The system's programs, in Zig with the standard library: `bin/<name>.zig` (the shell, `init`, the commands), `util.zig` (system calls and helpers they share), `sh_words.zig` (the shell's parsing, tested on the host) |
@@ -508,7 +514,7 @@ a busy development machine.
 | `tests/user/` | Ring 3 test programs, packaged as `/test/<name>` in the test initrd; their small runtime `lib.zig` (system calls, no standard library) and `linker.ld` |
 | `tests/support/` | QEMU exit device helper for the test kernel |
 | `tests/models/` | Models of the blocking protocols, checked in every order of their steps (see [testing](testing.md#model-checks)) |
-| `tools/` | Tools that are not part of the OS. `tools/modelcheck/` is the model checker; `tools/syscall-survey/` measures which system calls a Linux program needs (`docs/linux-programs.md`); `tools/add-glibc/` adds the C library to a release image; `tools/bench/` compares speed with Linux; `tools/mkgpt/` writes a GPT; `tools/mkfs-myfs/` and `tools/fsck-myfs/` make and check [myfs](filesystem.md) volumes |
+| `tools/` | Tools that are not part of the OS. `tools/modelcheck/` is the model checker; `tools/syscall-survey/` measures which system calls a Linux program needs (`docs/linux-programs.md`); `tools/add-glibc/` adds the C library to a release image; `tools/bench/` compares speed with Linux; `tools/mkgpt/` writes a GPT; `tools/mkfat/` and `tools/mkerofs/` make FAT32 and EROFS volumes; `tools/mkfs-myfs/` and `tools/fsck-myfs/` make and check [myfs](filesystem.md) volumes; `tools/crash-replay/` replays a recorded run at every crash point; `tools/net-peer/` is the host's end of the network tests |
 | `scripts/` | Build, run, test, release, CI install scripts and the GDB setup |
 | `VERSION` | `<major>.<minor>` of the next release (see [releases](#releases)) |
 | `linker.ld`, `limine.conf` | Kernel link layout (a position-independent executable linked at 0xffffffff80000000) and boot menu, which turns on KASLR |
@@ -589,8 +595,9 @@ for gets a private number.
 ### Releases
 
 Every push to `main` is released automatically by the `release` job in
-`.github/workflows/ci.yml`. Changes reach `main` through pull requests, whose
-checks are the three build-and-test jobs: a release is a merged pull request.
+`.github/workflows/ci.yml`. Changes to code reach `main` through pull
+requests, whose checks are the three build-and-test jobs; a change of
+documentation alone may be pushed directly, and is released all the same.
 Nothing is tagged by hand.
 
 - **Version**: `<major>.<minor>.<patch>`. `<major>.<minor>` is the contents of

@@ -468,6 +468,11 @@ hold up these three.
   Debian's packages over the network to the disk.
 - [ ] **A static busybox** as a broad compatibility test and the standard
   utilities.
+- [ ] **The process's IDs in the auxiliary vector**: `AT_UID`, `AT_EUID`,
+  `AT_GID` and `AT_EGID` are always 0 (`src/kernel/startup_stack.zig`),
+  though a process has the identities of its view; give its own, and
+  `AT_SECURE` when they differ, as Linux does. Tested from a program
+  started under another identity.
 
 *When needed*
 

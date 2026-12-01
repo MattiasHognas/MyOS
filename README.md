@@ -1,8 +1,9 @@
 # MyOS
 
 My own operating system: a small kernel in Zig with preemptive
-threads, ring 3 user programs, syscalls, an initrd filesystem and a shell,
-booted by Limine. Currently on x86-64, will add arm later.
+threads on every CPU, ring 3 user programs on Linux's system-call ABI
+(unmodified C, Rust, Go and .NET programs run), filesystems on an NVMe disk
+and a network stack of its own, booted by Limine. Currently on x86-64, will add arm later.
 
 ## Quick start
 
@@ -24,8 +25,12 @@ project layout are in [docs/development.md](docs/development.md).
 - [Testing](docs/testing.md): host tests, in-kernel tests, QEMU scenarios, coverage, CI
 - [Syscall ABI](docs/syscalls.md): Linux's x86-64 ABI as MyOS implements it
 - [Debugging](docs/debugging.md): logging, backtraces, QEMU + GDB
-- [Concurrency and locking](docs/locking.md): the model the SMP work follows (proposed)
+- [Concurrency and locking](docs/locking.md): locks, their order, sleeping and waking, the TLB
+- [Persistence](docs/persistence.md): what a program is promised about its data on the disk
 - [myfs](docs/filesystem.md): the on-disk format of MyOS's own filesystem, its commit and recovery, and its tools
-- [Roadmap](docs/todo.md)
+- [Decisions](docs/decisions.md): what was decided while building it, and why
+- [Beyond Linux](docs/design-beyond-linux.md): where MyOS means to differ from Linux, and its three design decisions
+- [What Linux programs ask of the kernel](docs/linux-programs.md): the system calls runtimes make, measured
+- [Roadmap](docs/todo.md): open work, by area, and what comes next
 - [Research notes](docs/research.md): code-review findings, papers and techniques, and what we do with each
 - [Specs x86-64 (cheat sheet)](docs/specs-x86_64.md)

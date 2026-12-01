@@ -427,6 +427,31 @@ storage (11), then research before graphics. What changes inside it:
    - FAT32 (and read-write ext4 later, perhaps) for exchanging files, not as
      the disk.
 
+## What came of it (2026-12-01, version 0.1)
+
+The "Where MyOS stands" paragraphs above describe 2026-11-27. Since then:
+
+1. **Built:** per-process views (paths, and the abstract socket names a
+   view may bind), rights on descriptors, the network grant (per process
+   and carried by a socket), user identities as a compatibility layer
+   bound to views. **Open:** profiles applied by the launcher, Landlock
+   and seccomp onto views and rights, views that move (the roadmap's
+   Views, rights and profiles).
+2. **Built:** per-object wait lists with `epoll` on them, virtio-net, a TCP
+   of MyOS's own tested with packetdrill-language scripts and fuzzing
+   (SACK, RACK, D-SACK, PRR, SYN cookies), connection tables found by hash
+   with `SO_REUSEPORT` groups, Unix-domain sockets, route netlink.
+   **Open:** completion inside, which was decided on 2026-11-30 to be built
+   whole as the first work after 0.1, and per-core tables with a queue pair
+   per CPU.
+3. **Built:** myfs with its tools and the crash replay, the page cache
+   (devices and files) with errors that stick, FAT32 for exchanging files,
+   the EROFS image as the root with a myfs state volume over it. **Open:**
+   A and B partitions for the image, snapshots.
+
+The smaller decisions taken while building are in
+[decisions](decisions.md).
+
 ## Sources
 
 The researchers' citations, by section.

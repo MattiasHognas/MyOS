@@ -3,7 +3,7 @@
 This page says what MyOS promises a program about the data it writes:
 when it is in memory, when it is on the disk, what a crash can take, and
 what happens when the disk fails. It is accurate to the code as of
-2026-11-30; what is not yet true is marked **Not yet**. The code is
+2026-12-01; what is not yet true is marked **Not yet**. The code is
 `src/kernel/pagecache_core.zig` (the cache's rules), `src/kernel/pagecache.zig`
 (the kernel's half and the write-back thread), `src/kernel/fs/myfsfs.zig`
 (the native filesystem, myfs, mounted: [filesystem.md](filesystem.md)),
@@ -13,16 +13,19 @@ of [design-beyond-linux.md](design-beyond-linux.md).
 
 ## Where the data is
 
-Files a program keeps on a disk are on a **myfs** volume, mounted with
-`mount(2)` (type `"myfs"`, read-write). Everything on such a volume, its
-files' data and its own tree and free-space map, is read and written
-through one page cache: the volume's blocks are the cache's pages of its
-partition, one copy of each 4 KiB page in memory, whoever reads or writes
-it. A page is *clean* (as on the disk), *dirty* (written, not yet on the
+Files a program keeps on a disk are on a **myfs** volume: the system's
+state, when the system boots from its disk (`/home`, `/root`, `/var`, and
+what is written in `/etc`: [architecture](architecture.md)), or one
+mounted with `mount(2)` (type `"myfs"`, read-write). Everything on such a
+volume is read and written through one page cache, one copy of each
+4 KiB page in memory whoever reads or writes it: a file's data as the
+file's own pages, the volume's tree and free-space map as the pages of
+its partition. A page is *clean* (as on the disk), *dirty* (written, not yet on the
 disk), *being written back*, or *failed* (its write-back failed).
 
-The other filesystems keep their files in memory only and lose them at
-power-off: the system image, `/tmp`. EROFS volumes are read-only. FAT32
+`/tmp` keeps its files in memory only and loses them at power-off. The
+system image (the archive in memory, or EROFS on the disk) and other
+EROFS volumes are read-only. FAT32
 volumes (for exchanging files) can be written, with weaker promises: see
 "FAT32" at the end.
 
@@ -135,9 +138,6 @@ after each boot. (About 51 000 crash states of about 930 block writes;
 the blocks of the cache's own record, in the disk's first megabyte, are
 replayed the same way with their own invariant.)
 
-**Not yet:** a .NET program that saves by writing a temporary file and
-renaming it, replayed the same way (the Zig program does it now).
-
 ## Files removed while open
 
 A file whose last name is removed (`unlink`, or a `rename` over it) while
@@ -249,14 +249,9 @@ at, when nothing else can go; a touch after reads it again. A
 filesystem's own blocks are not refused for the files' pages: they go
 past the quarter by as much as the files hold, while the machine has the
 memory. What it holds is in `/proc/meminfo`:
-`Buffers` (block devices' pages, myfs volumes' included), `Cached`
-(files' own pages: those of files mapped shared), `Dirty` (failed pages
-included) and `Writeback`; its clean pages count as `MemAvailable`.
-**Not yet:** taking pages away from mappings to make room (Linux's
-reclaim through its reverse map): a file's pages a mapping maps stay
-until it is unmapped, within the quarter of memory, and a shared
-mapping's page that finds the cache full of such pages fails as out of
-memory.
+`Buffers` (block devices' pages: the volumes' own structures),
+`Cached` (files' pages), `Dirty` (failed pages included) and
+`Writeback`; its clean pages count as `MemAvailable`.
 
 ## FAT32
 

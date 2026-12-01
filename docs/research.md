@@ -46,6 +46,12 @@ describes the code as it was reviewed.
 
 ### Fix before the milestone that makes it a bug
 
+All three were dealt with in their milestones: `isr_paranoid` saves the GS
+base and loads the CPU's own from ring 0, whatever it finds
+(`src/arch/x86_64/idt.zig`); an `lfence` follows the conditional `swapgs`;
+`vmm.unmap` flushes every CPU that has the address space before it frees
+anything. The table describes the code as it was reviewed.
+
 | Finding | Milestone | Detail |
 | --- | --- | --- |
 | `isr_paranoid` takes a GS base with the top bit set to be the kernel's. | [4.1](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#41-process-startup), with FSGSBASE | Once a program can run `wrgsbase` it can load a kernel-looking value, and an NMI or debug exception would then skip `swapgs` and run on the user's GS base. Linux saves the GS base and loads the kernel's own unconditionally on these paths. |
@@ -56,16 +62,21 @@ describes the code as it was reviewed.
 
 - **Scheduler (3.4).** A woken thread goes to the tail of the queue and waits
   for the running thread's slice to end: up to 50 ms. Futex-heavy programs
-  such as the .NET runtime need wake-up preemption or a shorter path.
+  such as the .NET runtime need wake-up preemption or a shorter path. Done:
+  a woken thread preempts a busy CPU (3.4), and queues are per CPU (9.2).
 - **Extended state (9.2).** Linux saves on every switch out but restores only
   on the return to user mode, and skips the restore when the CPU still holds
   that thread's state. That, with XSAVEOPT or XSAVES, is the modern form of
-  the lazy switch. *Unverified*: written from memory.
+  the lazy switch. *Unverified*: written from memory. Done in part (9.2):
+  a switch saves with XSAVEOPT where the CPU has it; the restore is not
+  deferred to the return to user mode.
 - **Framebuffer (10.1).** The framebuffer is reached through the direct map
   with ordinary caching. Write-combining (through the PAT) is the usual
-  setting and much faster for drawing. *Unverified*.
+  setting and much faster for drawing. *Unverified*. A task under the
+  roadmap's Desktop.
 - **Speculation (13).** KASLR without page-table isolation can be probed from
-  ring 3 by timing (prefetch attacks). *Unverified*. See LASS below.
+  ring 3 by timing (prefetch attacks). *Unverified*. See LASS below, and
+  the roadmap's Hardening tasks.
 
 ## Memory management
 
@@ -79,7 +90,10 @@ Linux-ABI kernel.
 
 *For MyOS:* **read first**, before the "user virtual-memory regions" item of
 [milestone 5](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#5-user-memory). It is one of two opposite answers to
-that item; the next entry is the other.
+that item; the next entry is the other. Done: MyOS chose a list of
+regions per process beside the page tables, under one lock per address
+space ([decisions](decisions.md)); a lock per region or per page table,
+as here, is a roadmap task for when a benchmark shows the lock again.
 
 ### Scalable Address Spaces using Concurrent Interval Skiplist (SOSP 2025)
 
@@ -89,7 +103,8 @@ of an address space run in parallel.
 
 *For MyOS:* **read first**, with CortenMM. A garbage collector with many
 threads faulting and calling `mprotect` and `madvise` in one address space is
-exactly the load both papers target.
+exactly the load both papers target. (Read for milestone 5; the outcome is
+in the entry above.)
 
 ### LLFree (USENIX ATC 2023)
 
@@ -101,7 +116,8 @@ implementations are public.
 *For MyOS:* evaluated in [3.4](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#34-smp-scheduling-and-memory),
 which chose per-CPU caches of free pages in front of the bitmap instead
 (simpler, and what Linux does). LLFree stays the candidate for the bitmap
-behind the caches once 2 MiB frames are needed (9.2).
+behind the caches if finding 2 MiB frames ever shows in a benchmark (2 MiB
+pages came in 9.2 with the bitmap as it is).
 
 ### Per-CPU object caches: magazines, sheaves, snmalloc, mimalloc
 
@@ -112,7 +128,9 @@ returns objects freed on another CPU to their owner in lock-free batches;
 mimalloc keeps separate free lists per page for local and remote frees.
 
 *For MyOS:* **adopt** in [3.4](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#34-smp-scheduling-and-memory). The
-first-fit list under one lock is correct but will not scale.
+first-fit list under one lock is correct but will not scale. Done in
+3.4: per-CPU caches of heap blocks and of pages; returning a block to the
+CPU it came from is a roadmap task.
 
 ### Broadcast TLB invalidation: AMD INVLPGB (Linux 6.15)
 
@@ -121,8 +139,9 @@ CPUs without interrupting them. 28% to 56% better on a flush-heavy benchmark.
 Intel's equivalent (RAR) is not in Linux yet.
 
 *For MyOS:* **watch**. The interrupt-based shootdown of 3.4 is needed
-regardless; this is a fast path to add once benchmarks (9.2) show shootdowns
-cost.
+regardless; this is a fast path to add once benchmarks show shootdowns
+cost. They do for `madvise(MADV_DONTNEED)` with 8 threads (2026-11-30): a
+roadmap task under Memory and scheduling.
 
 ### Operating-system primitives for garbage collectors
 
@@ -150,8 +169,8 @@ add private extensions for a modified runtime.
 *Claims:* data is rarely used the moment it is copied, so the kernel can copy
 in the background and overlap the copy with the program's own work.
 
-*For MyOS:* **watch**. Our copies still bounce through 256-byte buffers
-(9.2); fix that first.
+*For MyOS:* **watch**. Reads and writes of files in memory still bounce
+through 256-byte buffers (a roadmap task); fix that first.
 
 ## Concurrency and scaling
 
@@ -176,7 +195,8 @@ model and the code still agree; that is by hand.
 implementation exists in which they do not contend. So an interface decides
 how well its implementation can scale.
 
-*For MyOS:* **adopt** as a design check in 3.1. Our interface is Linux's and
+*For MyOS:* **adopt** as a design check; done in 3.1, the table in
+[locking](locking.md#system-calls-and-contention). Our interface is Linux's and
 fixed, so the rule tells us which calls cannot scale whatever we do (`open`
 must return the lowest free descriptor) and which must (two threads faulting
 on different pages).
@@ -230,8 +250,9 @@ firmware runtime calls, which are what made it hard for Linux.
 branch predictions trained in ring 3 from steering ring 0, at close to no
 cost. *Unverified*: written from memory.
 
-*For MyOS:* **adopt** as the first step of the Spectre item in 13, decided
-from capability bits like the Meltdown check.
+*For MyOS:* **adopt** as the first step of the Spectre task under
+[Hardening](todo.md#hardening), decided from capability bits like the
+Meltdown check.
 
 ### Pointer masking instead of `lfence` in user copies
 
@@ -254,13 +275,15 @@ OSv supports need 37 calls. Tool and database are public.
 
 *For MyOS:* **adopt** in [4.2](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#42-minimal-syscall-set). It gives a
 better work order than a plain `strace` list, which only says what is called.
+Done: `tools/syscall-survey` and [linux-programs](linux-programs.md).
 
 ### "A fork() in the road" (HotOS 2019)
 
 *Claims:* `fork` is a poor primitive: it is slow, does not compose with
 threads, and forces overcommit and copy-on-write on the kernel.
 
-*For MyOS:* supports choosing spawn or `vfork` plus `execve` in
+*For MyOS:* weighed when choosing spawn or `vfork` plus `execve` (MyOS
+has both `fork`, copy-on-write since 9.2, and `vfork`) in
 [6.4](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#64-process-control-and-time). μFork (SOSP 2025) shows what
 `fork` costs a kernel that was not built around it.
 
@@ -287,7 +310,8 @@ part that transfers.
 *Claims:* reaches the coverage of syzkaller on ten Linux components with
 configurations under 2% of the size of its hand-written grammars.
 
-*For MyOS:* **read first** for the coverage-guided syscall fuzzer in 13.
+*For MyOS:* **read first** for the coverage-guided syscall fuzzer (a
+roadmap task under Testing).
 Because our ABI is Linux's, syzkaller's own descriptions apply to us too.
 
 ### Biscuit (OSDI 2018)
@@ -295,8 +319,9 @@ Because our ABI is Linux's, syzkaller's own descriptions apply to us too.
 *Claims:* a POSIX kernel in Go is 5% to 15% slower than C on identical
 syscall, page-fault and context-switch paths.
 
-*For MyOS:* a method to copy for the comparison with Linux in 9.2: the same
-paths, measured one by one.
+*For MyOS:* a method to copy for the comparison with Linux: the same paths,
+measured one by one. Done in 9.2: `tools/bench`
+([development](development.md#measured-against-linux)).
 
 ## Not looked at
 

@@ -467,11 +467,13 @@ On the host (`tests/host/myfs_test.zig`, `myfs_damage_test.zig`, in
 
 ## Not yet
 
+Each of these is a task in the [roadmap](todo.md#storage-and-filesystems).
+
 - One lock for the whole volume while it is mounted (`myfsfs.zig`): one
-  operation at a time; finer locking (per inode, readers in parallel) is
+  operation at a time, but for reads of a file's data that the page cache
+  has, which take none; finer locking (per inode, readers in parallel) is
   later.
-- `fallocate` that reserves blocks (today it makes a file longer, sparse),
-  and a shared mapping of a file (`MAP_SHARED` that may write).
+- `fallocate` that reserves blocks (today it makes a file longer, sparse).
 - Access times are kept as they were set, not changed by reads (as with
   `noatime`).
 - The free-space maps are held whole in memory (two bitmaps of a bit per
