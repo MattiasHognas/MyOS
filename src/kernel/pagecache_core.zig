@@ -207,6 +207,10 @@ pub const Backing = struct {
 /// The most pages one request writes: 512 KiB, an NVMe controller's usual
 /// largest transfer (Linux's `max_sectors_kb` is held to the same).
 pub const MAX_RUN = 128;
+/// The most pages one write of an object written on the thread that
+/// writes it back (`Object.runs_here`: a file's, into its filesystem)
+/// takes: 128 KiB, a smaller frame below which the filesystem goes deep.
+pub const MAX_RUN_HERE = 32;
 /// The most pages one read asks for, and the largest read-ahead window:
 /// 128 KiB, Linux's default `read_ahead_kb`.
 pub const MAX_READ_RUN = 32;
@@ -481,6 +485,12 @@ pub const Object = struct {
     by_writers: bool = true,
     /// A file's object, not a block device's (`/proc/meminfo`'s `Cached`).
     is_file: bool = false,
+    /// Its requests of many pages (writes: `Backing.Ops.write_pages`) are
+    /// made on the thread that starts them, never handed to the
+    /// environment's I/O threads: a file's write-back goes through its
+    /// filesystem, which reads the device's pages through those threads
+    /// and would wait for them from one of them.
+    runs_here: bool = false,
     /// Its pages, in no order.
     entries: List("in_object") = .{},
     /// Its dirty pages, the first dirtied first.
@@ -1237,10 +1247,10 @@ pub fn Cache(comptime Env: type) type {
                 .flush => {},
             }
             if (comptime @hasDecl(Env, "submit")) {
-                if (c.env.submit(run)) return;
+                if (!run.object.runs_here and c.env.submit(run)) return;
             }
             c.env.unlock(held);
-            c.perform(run);
+            if (run.object.runs_here) c.performUpTo(MAX_RUN_HERE, run) else c.perform(run);
             _ = c.env.lock();
         }
 
@@ -1249,10 +1259,19 @@ pub fn Cache(comptime Env: type) type {
         /// without the lock (taken here). Never waits for anything but the
         /// object and the lock, so every request started ends.
         pub fn perform(c: *Self, run: *Run) void {
+            return c.performUpTo(MAX_RUN, run);
+        }
+
+        /// `perform` with room for `max` pages' addresses on the stack: a
+        /// run of an object written on the thread that writes it back
+        /// (`Object.runs_here`), with a filesystem deep below, has a
+        /// smaller frame (`MAX_RUN_HERE`).
+        fn performUpTo(c: *Self, comptime max: usize, run: *Run) void {
+            std.debug.assert(run.n <= max);
             const o = run.object;
             // The pages are busy (`filling`, `writeback`) until this is
             // done, so they stay where they are.
-            var pages: [MAX_RUN]*Page = undefined;
+            var pages: [max]*Page = undefined;
             if (run.kind != .flush) {
                 const held = c.env.lock();
                 for (pages[0..run.n], 0..) |*p, i| p.* = c.env.bytes(c.find(o, run.first + i).?.page);
@@ -1504,18 +1523,20 @@ pub fn Cache(comptime Env: type) type {
         }
 
         /// `e` (dirty) and its dirty neighbours, as far as `MAX_RUN` pages
-        /// in all, made `writeback`, as `run`.
+        /// in all (`MAX_RUN_HERE` for an object written on the thread
+        /// that writes back), made `writeback`, as `run`.
         fn claimWrite(c: *Self, run: *Run, e: *Entry) void {
             std.debug.assert(e.state == .dirty);
             const o = e.object;
+            const most: u64 = if (o.runs_here) MAX_RUN_HERE else MAX_RUN;
             var first = e.index;
             var last = e.index + 1;
-            while (last - first < MAX_RUN and first > 0) {
+            while (last - first < most and first > 0) {
                 const p = c.find(o, first - 1) orelse break;
                 if (p.state != .dirty) break;
                 first -= 1;
             }
-            while (last - first < MAX_RUN) {
+            while (last - first < most) {
                 const p = c.find(o, last) orelse break;
                 if (p.state != .dirty) break;
                 last += 1;

@@ -1267,7 +1267,7 @@ fn mapObject(node: *const vfs.Node) vfs.Error!vfs.Node {
     return filemap.node(fo);
 }
 
-const object_fs: filemap.Fs = .{ .read = objectRead, .write = objectWrite, .forget = objectForget, .ahead = objectAhead };
+const object_fs: filemap.Fs = .{ .read = objectRead, .write = objectWrite, .write_pages = objectWritePages, .forget = objectForget, .ahead = objectAhead };
 
 /// Pieces of a file at most this many blocks apart are read ahead as one.
 const AHEAD_GAP = 16;
@@ -1383,6 +1383,42 @@ fn objectWrite(fo: *filemap.FileObject, offset: u64, data: []const u8) filemap.I
         try writeBelow(v, f, fo, on_volume / PAGE, offset / PAGE, file_size);
     }
     try writeOut(v, f, fo, offset, data[0..@intCast(end - offset)]);
+}
+
+/// `filemap.Fs.write_pages`: neighbouring pages written back as one
+/// write into the volume (`myfs.Volume.writePieces`: the inode read and
+/// written once, the blocks given out together), with `objectWrite`'s
+/// rules.
+fn objectWritePages(fo: *filemap.FileObject, offset: u64, pages: []const *const pagecache.Page) filemap.IoError!void {
+    const f = fileOf(&fo.file);
+    const v = f.vol;
+    if (v.read_only) return error.ReadOnly;
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    if (fo.gone) return;
+    v.cached.quiet = true;
+    defer v.cached.quiet = false;
+    const file_size = fo.size.load(.acquire);
+    if (offset >= file_size) return;
+    const PAGE = pagecache.PAGE_SIZE;
+    const on_volume = try volumeSize(v, f.ino);
+    if (offset / PAGE > on_volume / PAGE) {
+        try writeBelow(v, f, fo, on_volume / PAGE, offset / PAGE, file_size);
+    }
+    const bytes: usize = @intCast(@min(pages.len * PAGE, file_size - offset));
+    const n = (bytes + PAGE - 1) / PAGE;
+    const t = fo.mtime.load(.acquire);
+    if (t != 0) v.vol.now = timeOf(t) else setNow(v);
+    const done = v.vol.writeBlocks(f.ino, offset, pages[0..n], bytes, t != 0 or fo.mapped) catch |e| {
+        if (e == error.NoSpace) _ = fo.no_space.fetchAdd(1, .acq_rel);
+        _ = toVfs(v, e) catch {};
+        return error.Io;
+    };
+    noteChange(v);
+    if (done != bytes) {
+        _ = fo.no_space.fetchAdd(1, .acq_rel);
+        return error.Io;
+    }
 }
 
 /// The size of the file `ino` in the volume (`v` locked).

@@ -1158,7 +1158,7 @@ fn keptMounted(m: *blockfs.Mounted) void {
     v.unmounting = false;
 }
 
-const object_fs: filemap.Fs = .{ .read = objectRead, .write = objectWrite, .forget = objectForget, .ahead = objectAhead };
+const object_fs: filemap.Fs = .{ .read = objectRead, .write = objectWrite, .write_pages = objectWritePages, .forget = objectForget, .ahead = objectAhead };
 
 /// Pieces of a chain at most this many pages apart on the device are read
 /// ahead as one request.
@@ -1265,6 +1265,30 @@ fn objectWrite(fo: *filemap.FileObject, offset: u64, data: []const u8) filemap.I
         try writeBelow(v, f, fo, f.f.size / PAGE, offset / PAGE, file_size);
     }
     try writeOut(v, f, fo, offset, data[0..@intCast(end - offset)]);
+}
+
+/// `filemap.Fs.write_pages`: neighbouring pages written back under one
+/// hold of the volume's lock, with `objectWrite`'s rules.
+fn objectWritePages(fo: *filemap.FileObject, offset: u64, pages: []const *const pagecache.Page) filemap.IoError!void {
+    const f = fileOf(&fo.file);
+    const v = f.vol;
+    if (v.read_only) return error.ReadOnly;
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    v.cached.quiet = true;
+    defer v.cached.quiet = false;
+    defer settle(v, f);
+    const file_size = fo.size.load(.acquire);
+    if (offset >= file_size) return;
+    const PAGE = pagecache.PAGE_SIZE;
+    if (offset / PAGE > f.f.size / PAGE) {
+        try writeBelow(v, f, fo, f.f.size / PAGE, offset / PAGE, file_size);
+    }
+    for (pages, 0..) |p, i| {
+        const at = offset + i * PAGE;
+        if (at >= file_size) return;
+        try writeOut(v, f, fo, at, p[0..@intCast(@min(PAGE, file_size - at))]);
+    }
 }
 
 /// The pages of `fo` from `from` to before `to` written and not yet in

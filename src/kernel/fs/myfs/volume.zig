@@ -1339,6 +1339,40 @@ pub const Volume = struct {
     /// written (the kernel's cache of the file's pages), and sets `now` to
     /// when that was, or leaves the times alone when they were set since.
     pub fn writeTimed(v: *Volume, ino: u64, offset: u64, data: []const u8, stamp: bool) Error!usize {
+        return v.writeData(ino, offset, .{ .bytes = data }, stamp);
+    }
+
+    /// `writeTimed` of whole blocks, one after another in the file from
+    /// `offset` (a block's), `bytes` of them in all (the last may be cut
+    /// short): many pages of a cache in one call, the inode read and
+    /// written once.
+    pub fn writeBlocks(v: *Volume, ino: u64, offset: u64, blocks: []const *const [BLOCK]u8, bytes: usize, stamp: bool) Error!usize {
+        std.debug.assert(offset % BLOCK == 0 and bytes <= blocks.len * BLOCK);
+        return v.writeData(ino, offset, .{ .blocks = .{ .blocks = blocks, .len = bytes } }, stamp);
+    }
+
+    /// What `writeData` writes: bytes, or whole blocks.
+    const Data = union(enum) {
+        bytes: []const u8,
+        blocks: struct { blocks: []const *const [BLOCK]u8, len: usize },
+
+        fn len(d: Data) usize {
+            return switch (d) {
+                .bytes => |b| b.len,
+                .blocks => |b| b.len,
+            };
+        }
+
+        /// The bytes from `at` (into the data) to the end of their block.
+        fn piece(d: Data, at: usize, max: usize) []const u8 {
+            return switch (d) {
+                .bytes => |b| b[at..][0..max],
+                .blocks => |b| b.blocks[at / BLOCK][at % BLOCK ..][0..max],
+            };
+        }
+    };
+
+    fn writeData(v: *Volume, ino: u64, offset: u64, data: Data, stamp: bool) Error!usize {
         try v.writable();
         var i: Inode = undefined;
         try v.getInode(ino, &i);
@@ -1347,19 +1381,20 @@ pub const Volume = struct {
             .directory => return error.IsDirectory,
             else => return error.Invalid,
         }
-        if (data.len == 0) return 0;
-        const end = std.math.add(u64, offset, data.len) catch return error.TooLarge;
+        const total = data.len();
+        if (total == 0) return 0;
+        const end = std.math.add(u64, offset, total) catch return error.TooLarge;
         if (end > format.MAX_FILE_SIZE) return error.TooLarge;
         var done: usize = 0;
-        while (done < data.len) {
+        while (done < total) {
             const at = offset + done;
             const in_block: usize = @intCast(at % BLOCK);
-            const len = @min(data.len - done, BLOCK - in_block);
+            const len = @min(total - done, BLOCK - in_block);
             v.reserve(5, 1, false) catch |e| {
                 if (done > 0) break;
                 return e;
             };
-            v.writeBlockOf(ino, &i, at / BLOCK, in_block, data[done..][0..len]) catch |e| return v.fail(e);
+            v.writeBlockOf(ino, &i, at / BLOCK, in_block, data.piece(done, len)) catch |e| return v.fail(e);
             done += len;
             if (at + len > i.size) i.size = at + len;
         }

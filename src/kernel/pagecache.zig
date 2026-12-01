@@ -85,6 +85,7 @@ pub const Counts = core.Counts;
 pub const State = core.State;
 pub const Error = core.Error;
 pub const PAGE_SIZE = core.PAGE_SIZE;
+pub const Page = core.Page;
 const DeviceBacking = core.DeviceBacking(blk.Device);
 
 const log = std.log.scoped(.pagecache);
