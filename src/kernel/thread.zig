@@ -1139,9 +1139,18 @@ fn switchToNext() bool {
     next.cpu = c;
     c.thread = next;
     c.slice_left = if (next.slice_rest != 0) next.slice_rest else SLICE_TICKS;
+    // A woken thread asked for this CPU (`preemptForWoken`), and the CPU
+    // goes back to a thread that was only taken off it for a moment (it
+    // comes back to the rest of its slice) while others still wait: the
+    // request stands, for the next of them, from the first tick after
+    // this one's first (`tick`). Cleared, it left the woken thread
+    // waiting out the slice: woken while a third thread had the CPU, it
+    // was queued behind the thread the third had taken the CPU from, and
+    // a second wake of it found it ready already and asked nothing.
+    const asked = c.preempt_requested and next.slice_rest != 0 and queues[c.id].len != 0;
     next.slice_rest = 0;
     c.fresh = true;
-    c.preempt_requested = false;
+    c.preempt_requested = asked;
     switches += 1;
 
     if (next.stack) |s| {

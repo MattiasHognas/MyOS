@@ -114,18 +114,28 @@ machine (four emulated CPUs, a loaded runner):
   and the check stays loud enough to say more the next time.
 
 Found so (2026-12-01): the case "a thread woken after a third took the
-CPU for a moment does not wait a slice", which failed in about half of
-CI's four-CPU suites, failed locally too once QEMU was held to two host
-CPUs (`taskset -c 0,1`, 150 runs in one boot): its check 5, the spinner
-back with a new slice, 5 times in 150. The slice read 4 again a moment
-later with no tick between: CPU 1's thread and slice were read apart,
-and a switch sets them one after the other, so the case saw the spinner
-back with the slice of the thread that had just ended. They are read
-together now, under the scheduler lock (`thread.runningOn`). CI's check
-7 has the other way such a case goes wrong: CPU 0 stopped between counting
-CPU 1's ticks and waking the thread; a try in which CPU 1 ticked while
-CPU 0 was to act is made again and counted in the log, a failure fails
-the first time.
+CPU for a moment does not wait a slice", which failed its check 7 in
+about half of CI's four-CPU suites, had two faults of its own and found
+one of the scheduler's.
+
+- The case's: it read CPU 1's thread and its slice apart, and a switch
+  sets them one after the other, so it saw the spinner back with the
+  slice of the thread that had just ended (check 5, 5 of 150 with QEMU
+  held to two host CPUs, `taskset -c 0,1`); they are read together
+  under the scheduler lock now (`thread.runningOn`). And it started only
+  on catching the spinner with exactly one tick of its slice gone, which
+  a seldom-run CPU 0 missed for seconds (check 3). A try in which CPU 1
+  ticked while CPU 0 was to act is made again and counted in the log.
+- The scheduler's, which made check 7 (a print of CPU 1's state just
+  after the wake, from CI, gave it away: the spinner, no tick yet, no
+  switch asked, one thread queued): the wake of the third woke the other
+  sleeper too (`wakeAll`); it was queued behind the spinner the third had
+  taken the CPU from, the switch that ended the third gave the CPU back
+  to the spinner and cleared the request, and the real wake later found
+  the sleeper ready already and asked nothing. It waited out the
+  spinner's slice. A switch back to a thread that was only taken off the
+  CPU for a moment, with others waiting, now keeps the request
+  (`thread.switchToNext`).
 
 Each scenario keeps its logs in `zig-out/test/<scenario>/serial.log` (raw) and
 `serial-clean.log` (CR removed). When a check fails, the script prints the
