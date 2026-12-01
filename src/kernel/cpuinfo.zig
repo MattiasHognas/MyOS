@@ -140,38 +140,67 @@ pub fn signature(eax: u32) struct { family: u32, model: u32, stepping: u32 } {
 /// `/proc/cpuinfo` for `cpus`, all of them like the one `leaves` came
 /// from. `tsc_hz` is 0 if the rate is not known. In memory from
 /// `allocator`, which the caller frees.
-pub fn format(allocator: std.mem.Allocator, leaves: Leaves, cpus: []const Cpu, tsc_hz: u64) error{OutOfMemory}![]u8 {
+///
+/// (In the kernel this is under `open`: the text is made in room taken
+/// for it first, so that formatting it does not grow it, which goes deep
+/// into the allocator, and each processor's lines are formatted by a
+/// function of its own, with their arguments in its frame.)
+pub fn format(allocator: std.mem.Allocator, leaves: *const Leaves, cpus: []const Cpu, tsc_hz: u64) error{OutOfMemory}![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-
-    var vendor: [12]u8 = undefined;
-    std.mem.writeInt(u32, vendor[0..4], leaves.l0.ebx, .little);
-    std.mem.writeInt(u32, vendor[4..8], leaves.l0.edx, .little);
-    std.mem.writeInt(u32, vendor[8..12], leaves.l0.ecx, .little);
-    var brand_buf: [48]u8 = undefined;
-    for (leaves.brand, 0..) |b, i| {
-        for ([_]u32{ b.eax, b.ebx, b.ecx, b.edx }, 0..) |r, j| std.mem.writeInt(u32, brand_buf[i * 16 + j * 4 ..][0..4], r, .little);
-    }
-    const brand_end = std.mem.indexOfScalar(u8, &brand_buf, 0) orelse brand_buf.len;
-    const brand = std.mem.trim(u8, brand_buf[0..brand_end], " ");
-    const sig = signature(leaves.l1.eax);
-
-    var flag_line: std.ArrayList(u8) = .empty;
-    defer flag_line.deinit(allocator);
-    for (flags) |f| {
-        if (word(&leaves, f.word) & (@as(u32, 1) << f.bit) == 0) continue;
-        if (flag_line.items.len != 0) try flag_line.append(allocator, ' ');
-        try flag_line.appendSlice(allocator, f.name);
-    }
-
-    for (cpus) |c| {
-        try out.print(allocator, "processor\t: {d}\nvendor_id\t: {s}\ncpu family\t: {d}\nmodel\t\t: {d}\nmodel name\t: {s}\nstepping\t: {d}\n", .{ c.number, vendor, sig.family, sig.model, if (brand.len == 0) "unknown" else brand, sig.stepping });
-        if (tsc_hz != 0) try out.print(allocator, "cpu MHz\t\t: {d}.{d:0>3}\n", .{ tsc_hz / 1_000_000, tsc_hz / 1000 % 1000 });
-        try out.print(allocator, "physical id\t: 0\nsiblings\t: {d}\ncore id\t\t: {d}\ncpu cores\t: {d}\napicid\t\t: {d}\n", .{ cpus.len, c.number, cpus.len, c.apic_id });
-        try out.print(allocator, "fpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: {d}\nwp\t\t: yes\nflags\t\t: {s}\n", .{ leaves.l0.eax, flag_line.items });
-        try out.appendSlice(allocator, "clflush size\t: 64\ncache_alignment\t: 64\naddress sizes\t: 48 bits virtual\n\n");
-    }
+    var head: Head = undefined;
+    try head.fill(allocator, leaves);
+    defer head.flag_line.deinit(allocator);
+    // Room for all of it: a processor's lines are some 400 bytes besides
+    // its brand and flags.
+    try out.ensureTotalCapacity(allocator, cpus.len * (512 + head.text.brand.len + head.text.flags.len));
+    head.text.count = cpus.len;
+    head.text.tsc_hz = tsc_hz;
+    for (cpus) |c| try formatCpu(allocator, &out, &head.text, c);
     return out.toOwnedSlice(allocator);
+}
+
+/// What `format` says of every processor.
+const CpuText = struct { vendor: []const u8, family: u32, model: u32, stepping: u32, brand: []const u8, flags: []const u8, level: u32, count: usize, tsc_hz: u64 };
+
+/// What `format` says of every processor, and where its texts are.
+const Head = struct {
+    vendor: [12]u8,
+    brand_buf: [48]u8,
+    flag_line: std.ArrayList(u8),
+    text: CpuText,
+
+    /// From `leaves` (a function of its own, which has returned when the
+    /// lines are formatted).
+    noinline fn fill(h: *Head, allocator: std.mem.Allocator, leaves: *const Leaves) error{OutOfMemory}!void {
+        std.mem.writeInt(u32, h.vendor[0..4], leaves.l0.ebx, .little);
+        std.mem.writeInt(u32, h.vendor[4..8], leaves.l0.edx, .little);
+        std.mem.writeInt(u32, h.vendor[8..12], leaves.l0.ecx, .little);
+        for (leaves.brand, 0..) |b, i| {
+            for ([_]u32{ b.eax, b.ebx, b.ecx, b.edx }, 0..) |r, j| std.mem.writeInt(u32, h.brand_buf[i * 16 + j * 4 ..][0..4], r, .little);
+        }
+        const brand_end = std.mem.indexOfScalar(u8, &h.brand_buf, 0) orelse h.brand_buf.len;
+        const brand = std.mem.trim(u8, h.brand_buf[0..brand_end], " ");
+        const sig = signature(leaves.l1.eax);
+
+        h.flag_line = .empty;
+        errdefer h.flag_line.deinit(allocator);
+        for (flags) |f| {
+            if (word(leaves, f.word) & (@as(u32, 1) << f.bit) == 0) continue;
+            if (h.flag_line.items.len != 0) try h.flag_line.append(allocator, ' ');
+            try h.flag_line.appendSlice(allocator, f.name);
+        }
+        h.text = .{ .vendor = &h.vendor, .family = sig.family, .model = sig.model, .stepping = sig.stepping, .brand = if (brand.len == 0) "unknown" else brand, .flags = h.flag_line.items, .level = leaves.l0.eax, .count = 0, .tsc_hz = 0 };
+    }
+};
+
+/// `format`'s lines for the processor `c`.
+noinline fn formatCpu(allocator: std.mem.Allocator, out: *std.ArrayList(u8), w: *const CpuText, c: Cpu) error{OutOfMemory}!void {
+    try out.print(allocator, "processor\t: {d}\nvendor_id\t: {s}\ncpu family\t: {d}\nmodel\t\t: {d}\nmodel name\t: {s}\nstepping\t: {d}\n", .{ c.number, w.vendor, w.family, w.model, w.brand, w.stepping });
+    if (w.tsc_hz != 0) try out.print(allocator, "cpu MHz\t\t: {d}.{d:0>3}\n", .{ w.tsc_hz / 1_000_000, w.tsc_hz / 1000 % 1000 });
+    try out.print(allocator, "physical id\t: 0\nsiblings\t: {d}\ncore id\t\t: {d}\ncpu cores\t: {d}\napicid\t\t: {d}\n", .{ w.count, c.number, w.count, c.apic_id });
+    try out.print(allocator, "fpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: {d}\nwp\t\t: yes\nflags\t\t: {s}\n", .{ w.level, w.flags });
+    try out.appendSlice(allocator, "clflush size\t: 64\ncache_alignment\t: 64\naddress sizes\t: 48 bits virtual\n\n");
 }
 
 /// The text of `/sys/devices/system/cpu/online` (and `possible`,

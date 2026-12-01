@@ -22,6 +22,7 @@ const qemu_exit = @import("qemu_exit");
 const fw_cfg = @import("fw_cfg.zig");
 const helpers = @import("helpers.zig");
 const myfs_cases = @import("myfs_cases.zig");
+const image_cases = @import("image_cases.zig");
 const fat_cases = @import("fat_cases.zig");
 const crash_record = @import("crash_record.zig");
 
@@ -347,6 +348,7 @@ fn socketsProgram() TestError!void {
     // TIME-WAIT is a minute: a connection closed here would be freed in
     // the middle of a later case, which counts memory. A moment, here.
     root.kernel.net.stack.tcp_config.time_wait = 200;
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     _ = helpers.runProgram("/test/sockets"); // warm up: the heap may grow
     if (!helpers.networkTcpSettled()) report("connections left after the first run", root.kernel.net.stack.tcpCount());
@@ -370,6 +372,7 @@ fn socketsProgram() TestError!void {
 /// (`helpers.socketsWhileTcpPoked`).
 fn socketsTcpPoked() TestError!void {
     root.kernel.net.stack.tcp_config.time_wait = 200;
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     const code = helpers.socketsWhileTcpPoked(5);
     if (code != 0) report("/test/sockets with TCP's thread busy failed check", code);
@@ -383,6 +386,7 @@ fn socketsTcpPoked() TestError!void {
 fn reusePortProgram() TestError!void {
     // (TIME-WAIT shortened, as for `/test/sockets`.)
     root.kernel.net.stack.tcp_config.time_wait = 200;
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     _ = helpers.runProgram("/test/reuseport"); // warm up: the heap may grow
     try check(helpers.networkTcpSettled());
@@ -407,6 +411,7 @@ fn goHttpServer() TestError!void {
         return;
     };
     root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     helpers.traceUnknownSyscalls(true); // anything it asks for that is missing shows in the log
     defer helpers.traceUnknownSyscalls(false);
@@ -439,6 +444,7 @@ fn aspNetServer() TestError!void {
         return;
     };
     root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     helpers.traceUnknownSyscalls(true);
     defer helpers.traceUnknownSyscalls(false);
@@ -459,6 +465,7 @@ fn aspNetServer() TestError!void {
 fn networkGrant() TestError!void {
     helpers.useQemuAddress();
     root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     _ = helpers.runProgram("/test/netgrant"); // warm up: the heap may grow
     try check(helpers.networkTcpSettled());
@@ -496,6 +503,7 @@ fn netlinkProgram() TestError!void {
 /// whose peer falls silent is given up after the probes it was told.
 fn socketOptions() TestError!void {
     root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     _ = helpers.runProgram("/test/sockopts"); // warm up: the heap may grow
     try check(helpers.networkTcpSettled());
@@ -513,6 +521,7 @@ fn socketOptions() TestError!void {
 /// of the process that does not wait; nothing left behind.
 fn socketLinger() TestError!void {
     root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     _ = helpers.runProgram("/test/linger"); // warm up: the heap may grow
     try check(helpers.networkTcpSettled());
@@ -528,6 +537,7 @@ fn socketLinger() TestError!void {
 /// time, on UDP, TCP and Unix-domain sockets; nothing left behind.
 fn socketTimeouts() TestError!void {
     root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     // A peer that is not there, for `connect`'s timeout.
     root.kernel.net.stack.tcp_lose_to = root.kernel.net.packet.ip(127, 0, 0, 9);
@@ -547,6 +557,7 @@ fn socketTimeouts() TestError!void {
 /// UDP, TCP and Unix-domain sockets; nothing left behind.
 fn socketMessages() TestError!void {
     root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     _ = helpers.runProgram("/test/messages"); // warm up: the heap may grow
     try check(helpers.networkTcpSettled());
@@ -1639,7 +1650,19 @@ var expect_cpus: usize = 1;
 fn cpus() TestError!void {
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
-    try expectChecks("CPU", helpers.cpuChecks(expect_cpus));
+    const failed = helpers.cpuChecks(expect_cpus);
+    if (failed == 9 or failed == 10) {
+        // A sleep of ten ticks that was not ten: how long, and by whose
+        // timer interrupt it ended.
+        const seen = helpers.cpu_sleep_seen;
+        report("the sleep of 10 ticks took (ticks)", seen.ticks);
+        report("and by the HPET (ms)", seen.ms);
+        report("ended by the timer interrupt of CPU", seen.fired_on);
+        report("which came this long after its tick (us)", seen.fired_late_us);
+        report("the sleeper woke on CPU", seen.woke_on);
+        report("the timers count per ms", seen.apic_per_ms);
+    }
+    try expectChecks("CPU", failed);
 }
 
 /// What a Linux program relies on at startup and in its first calls: the
@@ -1979,6 +2002,7 @@ fn filesAndProc() TestError!void {
 fn readinessReports() TestError!void {
     // TIME-WAIT for a moment only, as in `socketsProgram`.
     root.kernel.net.stack.tcp_config.time_wait = 200;
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     // (A warm-up: the heap may grow. What it says is said, so that a
     // failure in it is not only seen as what it left behind.)
@@ -2000,6 +2024,7 @@ fn readinessReports() TestError!void {
 /// at once; nothing left behind.
 fn wakeups() TestError!void {
     root.kernel.net.stack.tcp_config.time_wait = 200; // as in `socketsProgram`
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer root.kernel.net.stack.tcp_config = .{};
     if (helpers.runProgram("/test/wakeups")) |c| if (c != 0) report("/test/wakeups (first run) failed check", c); // warm up, as above
     try check(helpers.networkTcpSettled());
@@ -2035,6 +2060,14 @@ fn spuriousKernelFault() TestError!void {
 
 /// A woken thread runs soon even when every CPU is busy: within a few
 /// ticks, not after a time slice (`thread.preemptForWoken`).
+/// A thread woken right after a third took the CPU from a busy one for
+/// a moment does not wait a slice (`helpers.wokenAfterThird`).
+fn wokenAfterThird() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("woken after a third thread", helpers.wokenAfterThird());
+}
+
 fn wakeLatency() TestError!void {
     const worst = helpers.wakeLatency() orelse return error.Failed;
     if (worst > 1) report("ticks from a wake-up to running", worst);
@@ -3246,6 +3279,19 @@ fn erofsVolume() TestError!void {
         try checkAt(@src(), data.len == fat_buf.len);
         for (data, 0..) |b, i| if (b != patternByte(i)) return error.Failed;
     }
+    // Read through the cache (`erofsfs.zig`): the file's pages are the
+    // cache's now, as the file's own, and reading it again, and listing
+    // its directory again, reads nothing from the disk.
+    {
+        const cache = root.kernel.pagecache;
+        const before = cache.stats();
+        try checkAt(@src(), before.file_pages >= fat_buf.len / 4096);
+        const data = helpers.vfsContents("/mnt/data/pattern.bin", &fat_buf, 3000) orelse return error.Failed;
+        try checkAt(@src(), data.len == fat_buf.len and data[70_000] == patternByte(70_000));
+        _ = helpers.vfsListing("/mnt/data", &fat_names);
+        _ = helpers.vfsListing("/mnt/data", &fat_names);
+        try checkAt(@src(), cache.stats().reads == before.reads);
+    }
     // The program (a megabyte, in a debug build): its start and its end.
     const hello = vfs.lookup("/mnt/bin/hello") orelse return error.Failed;
     const head = vfs.readChecked(&hello, 0, small) catch 0;
@@ -3343,6 +3389,26 @@ fn myfsMemory() TestError!void {
     try expectChecks("myfs in memory", myfs_cases.onThread(myfs_cases.memory));
 }
 
+/// A directory of one filesystem laid over a read-only one of another
+/// (`image_cases.overlay`), and the partitions the command line names
+/// (`image_cases.labels`). The first twice: the heap's caches.
+fn systemImage() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    _ = myfs_cases.onThread(image_cases.overlay);
+    try expectChecks("a directory over an image's", myfs_cases.onThread(image_cases.overlay));
+    try expectChecks("partitions by label", myfs_cases.onThread(image_cases.labels));
+}
+
+/// A file that is read keeps its pages in the cache
+/// (`myfs_cases.cachedReads`). Twice, as `myfsMemory`.
+fn myfsCachedReads() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    _ = myfs_cases.onThread(myfs_cases.cachedReads);
+    try expectChecks("myfs cached reads", myfs_cases.onThread(myfs_cases.cachedReads));
+}
+
 /// The committer commits by itself, after its time and when much waits.
 fn myfsCommitter() TestError!void {
     const irq = helpers.enableInterrupts();
@@ -3364,6 +3430,16 @@ fn myfsParallel() TestError!void {
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
     try expectChecks("myfs from several threads", myfs_cases.onThread(myfs_cases.parallel));
+}
+
+/// A file in pieces on the disk is read ahead by its extents, or by its
+/// chain on FAT32 (`myfs_cases.readAheadByFile`, `readAheadByFileFat`).
+fn myfsReadAhead() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("myfs read-ahead by file", myfs_cases.onThread(myfs_cases.readAheadByFile));
+    try expectChecks("FAT32 read-ahead by file", myfs_cases.onThread(myfs_cases.readAheadByFileFat));
+    try marksIntact();
 }
 
 /// The test disk's myfs partition through NVMe; the GPT's marks stay.
@@ -3392,6 +3468,75 @@ fn myfsTmpProgram() TestError!void {
     try check(code == 0);
     try check(helpers.page_cache.dropAll() == 0);
     try expectFootprint(memory);
+}
+
+/// `/test/mapreclaim`: a file of 160 pages mapped shared, read and written
+/// through the mapping with the page cache bounded to 48 pages: the cache
+/// takes pages back out of the mapping to make room, and nothing written
+/// is lost.
+fn mappedReclaim() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try check(myfs_cases.onThread(myfs_cases.mountNvme) == 0);
+    const saved = helpers.page_cache.limits();
+    var bounded = saved;
+    bounded.max_pages = 48;
+    helpers.page_cache.setLimits(bounded);
+    const before = helpers.page_cache.stats();
+    const code = helpers.runProgram("/test/mapreclaim") orelse 255;
+    const after = helpers.page_cache.stats();
+    helpers.page_cache.setLimits(saved);
+    try check(myfs_cases.onThread(myfs_cases.unmountMnt) == 0);
+    if (code != 0) report("/test/mapreclaim failed check", code);
+    try check(code == 0);
+    // Taken out of the mapping, not only dropped once it was unmapped.
+    if (after.unmapped < before.unmapped + 100) report("mapped pages taken back", after.unmapped - before.unmapped);
+    try check(after.unmapped >= before.unmapped + 100);
+    try check(helpers.page_cache.dropAll() == 0);
+}
+
+/// `/test/iostress` on the filesystem at `dir`: 0, or its failing check.
+fn ioStressAt(comptime dir: []const u8) u64 {
+    return helpers.runProgramArgs("/test/iostress", &.{ "/test/iostress", dir }, &.{}) orelse 255;
+}
+
+/// File I/O from every CPU at once (`tests/user/iostress.zig`): eight
+/// processes writing, reading back, renaming, mapping, cutting short and
+/// removing files, in directories of their own and in one they share, on
+/// `/tmp`, on the myfs volume and on the FAT32 volume; each filesystem
+/// whole after (the volumes unmount, nothing of the cache is left, the
+/// kernel's memory as it was after a first pass).
+fn ioStress() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    var memory: helpers.Footprint = undefined;
+    for (0..2) |pass| {
+        const tmp = ioStressAt("/tmp");
+        if (tmp != 0) report("/test/iostress /tmp failed check", tmp);
+        try check(tmp == 0);
+        try check(myfs_cases.onThread(myfs_cases.mountNvme) == 0);
+        const myfs = ioStressAt("/mnt");
+        try check(myfs_cases.onThread(myfs_cases.unmountMnt) == 0);
+        if (myfs != 0) report("/test/iostress on myfs failed check", myfs);
+        try check(myfs == 0);
+        try check(myfs_cases.onThread(fat_cases.mountMnt) == 0);
+        const fat = ioStressAt("/mnt");
+        try check(myfs_cases.onThread(fat_cases.unmountMnt) == 0);
+        if (fat != 0) report("/test/iostress on FAT32 failed check", fat);
+        try check(fat == 0);
+        try check(helpers.page_cache.dropAll() == 0);
+        if (pass == 0) memory = helpers.footprint() else try expectFootprint(memory);
+    }
+    // And with TCP connections over the loopback between the processes.
+    // (TIME-WAIT is a minute: a moment here, as for `/test/sockets`.)
+    root.kernel.net.stack.tcp_config.time_wait = 200;
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
+    defer root.kernel.net.stack.tcp_config = .{};
+    const tcp = helpers.runProgramArgs("/test/iostress", &.{ "/test/iostress", "/tmp", "tcp" }, &.{}) orelse 255;
+    if (tcp != 0) report("/test/iostress /tmp tcp failed check", tcp);
+    try check(tcp == 0);
+    try check(helpers.networkTcpSettled());
+    try marksIntact();
 }
 
 /// `/test/myfs`: what only a disk has, through `mount(2)` and the
@@ -3804,10 +3949,31 @@ fn scenarioPersistRead() noreturn {
     qemu_exit.exit(0);
 }
 
+/// Integration-test scenario "image" (`image_cases.zig`): the disk's EROFS
+/// partition as the root and its myfs partition as the system's state,
+/// in two boots on one disk ("image_first", "image_second").
+fn scenarioImage(is_first: bool) noreturn {
+    {
+        const irq = helpers.enableInterrupts();
+        defer helpers.restoreInterrupts(irq);
+        if (is_first) image_cases.first() else image_cases.second();
+    }
+    qemu_exit.exit(0);
+}
+
 /// Entry point of the test kernel, called by `kmain` after boot: run the
 /// scenario the host passed through fw_cfg (`opt/myos/scenario`, default
 /// "tests"). Never returns; every scenario ends by exiting QEMU.
 pub fn run() noreturn {
+    // (What the host asked for is looked at in a frame of its own, which
+    // is not under the cases.)
+    pickScenario();
+    runCases();
+}
+
+/// Run the scenario the host asked for, if it is not the test suite
+/// (none of those returns); for the suite, what kind of run it is.
+noinline fn pickScenario() void {
     var buf: [32]u8 = undefined;
     const scenario = fw_cfg.readFile("opt/myos/scenario", &buf) orelse "tests";
     log.info("test scenario: {s}", .{scenario});
@@ -3830,6 +3996,8 @@ pub fn run() noreturn {
     if (std.mem.eql(u8, scenario, "shell")) scenarioShell();
     if (std.mem.eql(u8, scenario, "persist_write")) scenarioPersistWrite();
     if (std.mem.eql(u8, scenario, "persist_read")) scenarioPersistRead();
+    if (std.mem.eql(u8, scenario, "image_first")) scenarioImage(true);
+    if (std.mem.eql(u8, scenario, "image_second")) scenarioImage(false);
     // "bench", or "bench:<name>" for only the benchmarks named so.
     if (std.mem.eql(u8, scenario, "bench")) scenarioBench("");
     if (std.mem.startsWith(u8, scenario, "bench:")) scenarioBench(scenario["bench:".len..]);
@@ -3837,7 +4005,6 @@ pub fn run() noreturn {
     const smp_run = std.mem.eql(u8, scenario, "tests_smp");
     expect_cpus = if (smp_run) 4 else 1; // as `scripts/test-qemu.sh` starts QEMU
     if (!std.mem.eql(u8, scenario, "tests") and !expect_fxsave and !smp_run) panicFmt("unknown test scenario '{s}'", .{scenario});
-    runCases();
 }
 
 /// Run one test case and return whether it passed. Unless the case must
@@ -3862,6 +4029,7 @@ noinline fn runCase(func: *const fn () TestError!void, alone: bool) bool {
 /// frame is large enough.
 noinline fn reportStackPeaks() usize {
     var too_deep: usize = 0;
+    root.kernel.stack_probe.report(24); // `-Dstack-probe` only
     // The deepest any kernel stack got in this run (every thread that exited,
     // and this one). Past the warning level the run fails: the stack is too
     // tight, even though nothing overflowed.
@@ -3931,6 +4099,7 @@ fn caseFilter(buf: []u8) CaseFilter {
 /// Run every test case, log the results and exit QEMU with 0 if all passed, 1 otherwise.
 fn runCases() noreturn {
     serial.puts("MYOS_TEST_BEGIN\n");
+    root.kernel.stack_probe.arm(); // `-Dstack-probe` only
 
     var passed: usize = 0;
     var failed: usize = 0;
@@ -3986,11 +4155,16 @@ fn runCases() noreturn {
         .{ .name = "EROFS: mount(2), the ordinary calls on the volume, a program run from it, umount2 (ring 3)", .func = erofsProgram },
         .{ .name = "EROFS: two processes reading 4 KiB blocks at once ask the disk for one read a block (ring 3)", .func = erofsReaders },
         .{ .name = "myfs: a volume on a disk in memory mounted at /mnt, used through the VFS, an orphan, unmounted and mounted read-only", .func = myfsMemory },
+        .{ .name = "system image: a directory laid over a read-only one, partitions by label, the command line's words", .func = systemImage },
+        .{ .name = "myfs: a file that is read has its pages in the cache: read once, not kept twice, written through, cut, removed", .func = myfsCachedReads },
         .{ .name = "myfs: the committer commits after its time and when much is waiting", .func = myfsCommitter },
         .{ .name = "myfs: a failing disk: the error sticks to every fsync, and the last commit mounts again", .func = myfsFailing },
         .{ .name = "myfs: four threads on several CPUs, in directories of their own and one they share", .func = myfsParallel },
         .{ .name = "myfs: the test disk's volume through NVMe, written, unmounted, read again", .func = myfsNvme },
+        .{ .name = "myfs, FAT32: a file in pieces is read ahead by its extents or its chain, as far as the file goes", .func = myfsReadAhead },
         .{ .name = "myfs: /test/tmp, the body every writable filesystem runs, on the volume at /mnt (ring 3)", .func = myfsTmpProgram },
+        .{ .name = "file mappings: a mapped file larger than the page cache may be, its pages taken back out of the mapping (ring 3)", .func = mappedReclaim },
+        .{ .name = "I/O stress: eight processes on every CPU writing, reading, renaming, mapping and removing files on /tmp, myfs and FAT32 (ring 3)", .func = ioStress },
         .{ .name = "myfs: mount(2), fsync, many files, deep paths, a sparse file, open files renamed over and removed, ENOSPC, read-only (ring 3)", .func = myfsProgram },
         .{ .name = "file mappings on myfs: private ones filled as touched, shared ones through the page cache, msync, fsync, fork, SIGBUS past a cut, threads (ring 3)", .func = filemapProgram },
         .{ .name = "block device: a partitioned disk in memory", .func = blockDeviceMemory },
@@ -4047,7 +4221,7 @@ fn runCases() noreturn {
         .{ .name = "real-time signals, rt_sigtimedwait, signalfd (ring 3)", .func = queuedSignals },
         .{ .name = "flock: shared, exclusive, waiting, given up on close (ring 3)", .func = fileLocks },
         .{ .name = "views: what is outside not there in any call that names a path, no way out by .. or links, only narrowed, inherited (ring 3)", .func = views },
-        .{ .name = "views and abstract Unix-domain names: reached only if bound in the same view or a narrower one, across threads, fork and execve (ring 3)", .func = viewAbstractNames },
+        .{ .name = "views and abstract Unix-domain names: reached only if bound in the same view or a narrower one, bound only if the view lists them, across threads, fork and execve (ring 3)", .func = viewAbstractNames },
         .{ .name = "rights on descriptors: each one stops what it is for, only narrowed, kept by dup, fork, execve and SCM_RIGHTS (ring 3)", .func = rights },
         .{ .name = "users and groups: dropped as a server does, reported, owners of what they make, chown's rules (ring 3)", .func = identities },
         .{ .name = "identities bound to views: no other user or group taken, not even by user 0, across threads, fork and execve; only narrowed (ring 3)", .func = viewIdentities },
@@ -4112,6 +4286,7 @@ fn runCases() noreturn {
         .{ .name = "descriptors: standard streams, dup, pipes that wait, closed ends (ring 3)", .func = descriptorsAndPipes },
         .{ .name = "directories, /proc/self, /dev/null, a growing descriptor table, scheduling calls (ring 3)", .func = filesAndProc },
         .{ .name = "a woken thread preempts a busy CPU", .func = wakeLatency },
+        .{ .name = "a thread woken after a third took the CPU for a moment does not wait a slice", .func = wokenAfterThird },
         .{ .name = "a spurious kernel page fault (stale TLB entry) is retried", .func = spuriousKernelFault },
         .{ .name = "eventfd and epoll: counters, waiting on several descriptors (ring 3)", .func = eventLoop },
         .{ .name = "poll and epoll report hang-ups, edges, one-shot and nested instances as Linux (ring 3)", .func = readinessReports },
@@ -4137,7 +4312,7 @@ fn runCases() noreturn {
         .{ .name = "the network card: an ARP request for the gateway, its reply by interrupt (virtio-net)", .func = networkCard },
         .{ .name = "the network stack: the gateway answers a ping (ARP, IPv4, ICMP)", .func = networkPing },
         .{ .name = "DHCP: address, netmask, gateway and name server from QEMU's server (UDP, broadcast)", .func = networkDhcp },
-        .{ .name = "DHCP: the lease renewed at T1, from anyone at T2, given up when it runs out, given back (short times)", .func = networkDhcpLease },
+        .{ .name = "DHCP: the lease renewed at T1, from anyone at T2, given up when it runs out, given back; asked for again and again with no answer (short times)", .func = networkDhcpLease },
         .{ .name = "TCP with the host: 300 KiB out and back, a refusal, a connection from the host answered", .func = networkTcp },
         .{ .name = "TCP SYN cookies: a flood past the half-open limit keeps nothing; a connection opens through a cookie", .func = tcpSynCookies },
         .{ .name = "TCP TIME-WAIT: ended by a new SYN of the same two ends, not an old one; a full table gives up the oldest", .func = tcpTimeWait },
@@ -4234,32 +4409,45 @@ fn runCases() noreturn {
         // report says where every CPU was. No case takes a minute.
         const began = root.kernel.clock.nanos();
         root.test_deadline.store(began + WATCHDOG_NS, .monotonic);
+        root.kernel.stack_probe.newPath(case.name); // `-Dstack-probe` only
         const ok = runCase(case.func, case.alone);
         root.test_deadline.store(0, .monotonic);
         if (ok) passed += 1 else failed += 1;
-        serial.puts(if (ok) "[PASS] " else "[FAIL] ");
-        serial.puts(case.name);
-        serial.puts("\n");
-        // The slow ones say so: what makes a run long (a line of its own,
-        // after the result, which the host's patterns match whole).
-        const took_ms = (root.kernel.clock.nanos() - began) / std.time.ns_per_ms;
-        if (took_ms >= 2000) {
-            var line_buf: [48]u8 = undefined;
-            serial.puts(std.fmt.bufPrint(&line_buf, "  took {d} ms\n", .{took_ms}) catch "");
-        }
-        // The cases that took a kernel stack deeper than any before them,
-        // once it is deep at all: which one the run's peak is.
-        const stack_now = helpers.stackPeak();
-        if (stack_now > deepest_stack) {
-            deepest_stack = stack_now;
-            if (stack_now >= helpers.STACK_WARN_BYTES / 4 * 3) {
-                var line_buf: [64]u8 = undefined;
-                serial.puts(std.fmt.bufPrint(&line_buf, "  kernel stack: {d} bytes deep now\n", .{stack_now}) catch "");
-            }
-        }
+        afterCase(case.name, ok, began, &deepest_stack);
     };
+    finish(passed, failed, ran);
+}
 
-    failed += reportStackPeaks();
+/// What the run says after a case: its result, and how long it took and
+/// how deep a stack got if that is worth saying. (Not in `runCases`,
+/// whose frame is under every case.)
+noinline fn afterCase(name: []const u8, ok: bool, began: u64, deepest_stack: *usize) void {
+    serial.puts(if (ok) "[PASS] " else "[FAIL] ");
+    serial.puts(name);
+    serial.puts("\n");
+    // The slow ones say so: what makes a run long (a line of its own,
+    // after the result, which the host's patterns match whole).
+    const took_ms = (root.kernel.clock.nanos() - began) / std.time.ns_per_ms;
+    if (took_ms >= 2000) {
+        var line_buf: [48]u8 = undefined;
+        serial.puts(std.fmt.bufPrint(&line_buf, "  took {d} ms\n", .{took_ms}) catch "");
+    }
+    // The cases that took a kernel stack deeper than any before them,
+    // once it is deep at all: which one the run's peak is.
+    const stack_now = helpers.stackPeak();
+    if (stack_now > deepest_stack.*) {
+        deepest_stack.* = stack_now;
+        if (stack_now >= helpers.STACK_WARN_BYTES / 4 * 3) {
+            var line_buf: [64]u8 = undefined;
+            serial.puts(std.fmt.bufPrint(&line_buf, "  kernel stack: {d} bytes deep now\n", .{stack_now}) catch "");
+        }
+    }
+}
+
+/// The end of a run: the stacks' report, the summary, QEMU ended with
+/// the result.
+noinline fn finish(passed: usize, failed_cases: usize, ran: usize) noreturn {
+    const failed = failed_cases + reportStackPeaks();
 
     var summary: [128]u8 = undefined;
 

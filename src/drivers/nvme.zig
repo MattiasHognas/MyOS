@@ -558,18 +558,27 @@ fn abort(qid: u16, cid: u16) void {
 /// not live, never sent again).
 const Target = enum { admin, io, reset };
 
-/// The calling CPU's I/O queue.
+/// The calling CPU's I/O queue, and which of `io_queues` it is.
 fn ioQueue() *Queue {
+    return &io_queues[ioQueueIndex()];
+}
+
+fn ioQueueIndex() u16 {
     const flags = cpu.saveAndDisableInterrupts();
     const id: u32 = if (percpu.currentIfReady()) |c| c.id else 0;
     cpu.restoreInterrupts(flags);
-    return &io_queues[cmd.queueForCpu(id, io_count)];
+    return @intCast(cmd.queueForCpu(id, io_count));
 }
 
 /// Send `c` to `target` and wait for it to end, sending it again while
 /// its status allows (`nvme_cmd.decide`). Returns the completion's DW0.
 fn execute(target: Target, c: cmd.Sqe) Error!u32 {
-    var sent_again: u8 = if (target == .reset) cmd.MAX_RETRIES else 0;
+    return executeAgain(target, c, if (target == .reset) cmd.MAX_RETRIES else 0);
+}
+
+/// `execute` of a command that was sent `sent_before` times already.
+fn executeAgain(target: Target, c: cmd.Sqe, sent_before: u8) Error!u32 {
+    var sent_again: u8 = sent_before;
     while (true) {
         if (target != .reset) try awaitLive();
         const q = if (target == .io) ioQueue() else &admin;
@@ -1098,6 +1107,112 @@ fn transferPages(op: Op, lba: u64, count: u32, pages: []const *const [cmd.PAGE]u
     defer if (list_phys != 0) pmm.free(list_phys);
     const prps = cmd.buildPrps(0, len, PagesOf{ .pages = pages, .writable = op == .read }, list, list_phys) catch return error.BadRequest;
     _ = try execute(.io, rw(op, lba, count, prps.prp1, prps.prp2));
+}
+
+// ---------------------------------------------------------------------
+// A request started, and waited for later
+
+/// What `startPages` keeps of a command for `finishPages`: the queue it
+/// is on and its ID there, the reset generation it was sent in, when,
+/// and what it takes to send it again (the caller's storage:
+/// `block.device.Pending`).
+pub const Started = extern struct {
+    queue: u16 = 0,
+    cid: u16 = 0,
+    generation: u32 = 0,
+    write: u32 = 0,
+    count: u32 = 0,
+    lba: u64 = 0,
+    prp1: u64 = 0,
+    prp2: u64 = 0,
+    /// The page of its PRP list, or 0.
+    list: u64 = 0,
+    sent_at: u64 = 0,
+    spare: u64 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(Started) == 8 * 8);
+}
+
+/// Start the command `readPages` or `writePages` would send for the same
+/// request, and return without waiting for it: `finishPages` waits. So a
+/// thread can have several commands in flight, as many as it has started,
+/// where a call that waits has one (the queues hold 63 each; the cache's
+/// I/O threads had one request each in flight: `docs/todo.md`, 11.4).
+/// The pages must stay as they are until `finishPages` has returned.
+///
+/// `error.Failed` if it cannot be started now without waiting (the
+/// controller is being reset, or the queue is full): the caller then
+/// makes the request the waiting way, which waits for either.
+pub fn startPages(write_it: bool, lba: u64, count: u32, pages: []const *const [cmd.PAGE]u8, s: *Started) Error!void {
+    const op: Op = if (write_it) .write else .read;
+    if (!io_ready) return error.Failed;
+    if (count == 0 or count > max_blocks) return error.BadRequest;
+    const len = @as(u64, count) * sector_size;
+    if (pages.len != std.math.divCeil(u64, len, cmd.PAGE) catch unreachable) return error.BadRequest;
+    for (pages) |p| {
+        if (@intFromPtr(p) % cmd.PAGE != 0 or @intFromPtr(p) < vmm.KERNEL_BASE) return error.BadRequest;
+    }
+    var list_phys: u64 = 0;
+    var list: []u64 = &.{};
+    if (cmd.needsList(0, len)) {
+        list_phys = pmm.alloc() orelse return error.OutOfMemory;
+        list = @as([*]u64, @ptrCast(@alignCast(pmm.physToVirt(list_phys))))[0 .. cmd.PAGE / 8];
+    }
+    errdefer if (list_phys != 0) pmm.free(list_phys);
+    const prps = cmd.buildPrps(0, len, PagesOf{ .pages = pages, .writable = op == .read }, list, list_phys) catch return error.BadRequest;
+    s.* = .{ .write = @intFromBool(write_it), .count = count, .lba = lba, .prp1 = prps.prp1, .prp2 = prps.prp2, .list = list_phys };
+    try sendStarted(s);
+}
+
+/// Put the command of `s` on the calling CPU's queue, if that can be done
+/// without waiting. (Apart from `startPages`: the queue's lock, and
+/// nothing of the request's set-up on the stack with it.)
+noinline fn sendStarted(s: *Started) Error!void {
+    const index = ioQueueIndex();
+    const q = &io_queues[index];
+    const c = rw(if (s.write != 0) .write else .read, s.lba, s.count, s.prp1, s.prp2);
+    const held = q.lock.acquire();
+    defer q.lock.release(held);
+    if (state.load(.acquire) != .live or wanted.load(.acquire) != .none) return error.Failed;
+    const cid = q.slots.take() orelse return error.Failed;
+    s.queue = index;
+    s.cid = cid;
+    s.generation = generation.load(.acquire);
+    s.sent_at = clock.nanos();
+    submit(q, &c, cid);
+}
+
+/// Wait for the command `startPages` started as `s` and say how the
+/// request ended: as `readPages` or `writePages` would have. A command
+/// that is to be sent again (its status says so, or a reset ended it) is
+/// sent again the waiting way.
+pub fn finishPages(s: *Started) Error!void {
+    defer if (s.list != 0) pmm.free(s.list);
+    const c = rw(if (s.write != 0) .write else .read, s.lba, s.count, s.prp1, s.prp2);
+    const q = &io_queues[s.queue];
+    const ended = awaitStarted(q, s);
+    var sent_again: u8 = 0;
+    if (try judge(&c, q.id, ended.status, &sent_again)) return;
+    _ = try executeAgain(.io, c, sent_again);
+}
+
+/// The end of the command `s` on `q`, waited for as `attempt` waits for
+/// its own: its time running out (from when it was sent) and a broken
+/// controller dealt with on the way.
+noinline fn awaitStarted(q: *Queue, s: *const Started) Ended {
+    const held = q.lock.acquire();
+    defer q.lock.release(held);
+    var abort_sent = false;
+    var deadline = s.sent_at + timeout_ms * std.time.ns_per_ms;
+    while (true) {
+        const w = waitFor(q, s.cid, deadline, false);
+        if (w == .done) break;
+        stalled(q, s.cid, w, false, s.generation, &abort_sent);
+        deadline = clock.nanos() + timeout_ms * std.time.ns_per_ms;
+    }
+    return finish(q, s.cid);
 }
 
 /// Through a bounce page, a page at a time: for a buffer that does not

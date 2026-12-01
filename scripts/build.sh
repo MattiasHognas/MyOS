@@ -134,8 +134,25 @@ fi
 cp "$LIMINE"/limine-{bios.sys,bios-cd.bin,uefi-cd.bin} "$iso_root/boot/limine/"
 cp "$LIMINE/BOOTX64.EFI" "$iso_root/EFI/BOOT/"
 
-if [[ "$mode" == normal && ! -f disk.img ]]; then
-    truncate -s 64M disk.img # empty NVMe disk for scripts/run-qemu.sh
+# The NVMe disk scripts/run-qemu.sh starts the machine with: a partition
+# "root" (128 MiB) holding the system's image, the same tree as the initrd,
+# as an EROFS volume, and a partition "state" (126 MiB) holding a myfs
+# volume, the machine's own files. The kernel's command line (limine.conf)
+# names both: the image becomes the root and the state goes over it at
+# /var, /home, /root and /etc (src/kernel/fs/sysdisk.zig). The disk and its
+# state are made once and kept; the image is written again by every build.
+# A disk.img without that partition table (an older one, or the user's
+# own) is left alone, and the system runs from the initrd.
+if [[ "$mode" == normal ]]; then
+    if [[ ! -f disk.img ]]; then
+        zig-out/bin/mkgpt --size 256M disk.img root:2048:264191 state:264192:522239
+        zig-out/bin/mkfs-myfs --offset 135266304 --length 132120576 --time "$(date +%s)" disk.img
+    fi
+    # (Its first partition is "root", at the blocks above: the entry's first
+    # and last block, and its name in UTF-16.)
+    if [[ "$(od -An -tu8 -j1056 -N16 disk.img | tr -s ' ')" == " 2048 264191" && "$(dd if=disk.img bs=1 skip=1080 count=10 2>/dev/null | tr -d '\0')" == root ]]; then
+        zig-out/bin/mkerofs --offset 1048576 --length 134217728 --label root --host-modes disk.img "$initrd"
+    fi
 fi
 
 xorriso -as mkisofs -R -r -J \

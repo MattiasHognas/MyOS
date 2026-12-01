@@ -37,7 +37,7 @@ test "one block per CPU, with vendor, name and Linux's flag names" {
     const name = "  Test CPU @ 3.00GHz\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
     for (&leaves.brand, 0..) |*b, i| b.* = regs(name[i * 16 ..][0..16]);
     const cpus = [_]cpuinfo.Cpu{ .{ .number = 0, .apic_id = 0 }, .{ .number = 1, .apic_id = 2 } };
-    const text = try cpuinfo.format(std.testing.allocator, leaves, &cpus, 2_995_200_000);
+    const text = try cpuinfo.format(std.testing.allocator, &leaves, &cpus, 2_995_200_000);
     defer std.testing.allocator.free(text);
 
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "processor\t: "));
@@ -55,7 +55,7 @@ test "one block per CPU, with vendor, name and Linux's flag names" {
 
 test "no clock rate when the TSC gives none, and no name when there is none" {
     const cpus = [_]cpuinfo.Cpu{.{ .number = 0, .apic_id = 0 }};
-    const text = try cpuinfo.format(std.testing.allocator, .{}, &cpus, 0);
+    const text = try cpuinfo.format(std.testing.allocator, &.{}, &cpus, 0);
     defer std.testing.allocator.free(text);
     try std.testing.expect(std.mem.indexOf(u8, text, "cpu MHz") == null);
     try std.testing.expect(std.mem.indexOf(u8, text, "model name\t: unknown\n") != null);

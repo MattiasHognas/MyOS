@@ -59,6 +59,15 @@ fn connect(fd: u64, addr: [4]u8, port: u16) u64 {
 }
 
 /// The port of the address `call` (`getsockname` or `getpeername`) gives.
+/// Whether `getsockname` of `fd` says the loopback address and a port of
+/// the range connections are made from.
+fn nameIsLoopback(fd: u64) bool {
+    var a: abi.SockaddrIn = .{};
+    var len: u32 = @sizeOf(abi.SockaddrIn);
+    if (lib.syscall(Sys.getsockname, fd, @intFromPtr(&a), @intFromPtr(&len)) != 0) return false;
+    return std.mem.eql(u8, &a.addr, &LOOPBACK) and std.mem.readInt(u16, &a.port, .big) >= 49152;
+}
+
 fn portOf(fd: u64, call: u64) ?u16 {
     var a: abi.SockaddrIn = .{};
     var len: u32 = @sizeOf(abi.SockaddrIn);
@@ -237,6 +246,56 @@ pub fn main() noreturn {
     expect(lib.close(conn) == 0, 45);
     expect(wait(child) == 0, 46);
 
+    // --- `sendfile` to a connection: a file's bytes sent by the kernel,
+    // as web servers send what they serve. A file of the image, 40 000
+    // bytes of it from an offset given (which moves; the file's stays),
+    // then some from the file's own offset; read at the other end and
+    // compared with what `pread` says the file holds.
+    {
+        const out = socket(0);
+        expect(lib.syscall6(Sys.sendfile, out, 0, 0, 16, 0, 0) == lib.err(.INVAL), 170); // from the console: not a file
+        const file = lib.open("/test/data"); // (108 KiB of text; the program itself is 29 KiB when built small)
+        expect(!lib.isError(file), 171);
+        expect(lib.syscall6(Sys.sendfile, out, file, 0, 16, 0, 0) == lib.err(.NOTCONN), 172); // no connection yet
+        expect(connect(out, LOOPBACK, port) == 0, 173);
+        const in = lib.syscall6(Sys.accept4, listener, 0, 0, 0, 0, 0);
+        expect(!lib.isError(in), 174);
+        const SENT = 40_000;
+        var off: u64 = 100;
+        var sent: usize = 0;
+        while (sent < SENT) {
+            const n = lib.syscall6(Sys.sendfile, out, file, @intFromPtr(&off), SENT - sent, 0, 0);
+            expect(!lib.isError(n) and n != 0, 175);
+            sent += n;
+        }
+        expect(off == 100 + SENT, 176);
+        expect(lib.syscall(Sys.lseek, file, 0, 1) == 0, 177); // SEEK_CUR: not moved
+        expect(readAll(in, huge[0..SENT]) == SENT, 178);
+        var at: usize = 0;
+        while (at < SENT) {
+            const n = lib.syscall6(Sys.pread64, file, @intFromPtr(&big), @min(big.len, SENT - at), 100 + at, 0, 0);
+            expect(!lib.isError(n) and n != 0, 179);
+            expect(std.mem.eql(u8, big[0..n], huge[at..][0..n]), 180);
+            at += n;
+        }
+        // From the file's own offset, which moves.
+        expect(lib.syscall6(Sys.sendfile, out, file, 0, 300, 0, 0) == 300, 181);
+        expect(lib.syscall(Sys.lseek, file, 0, 1) == 300, 182);
+        expect(readAll(in, huge[0..300]) == 300, 183);
+        expect(lib.syscall6(Sys.pread64, file, @intFromPtr(&big), 300, 0, 0, 0) == 300 and std.mem.eql(u8, big[0..300], huge[0..300]), 184);
+        // The peer gone: `EPIPE` (SIGPIPE is ignored, `main`).
+        expect(lib.close(in) == 0, 185);
+        var tries: usize = 0;
+        while (tries < 200) : (tries += 1) {
+            // (The first may go into the buffer before the reset comes back.)
+            if (lib.isError(lib.syscall6(Sys.sendfile, out, file, 0, 300, 0, 0))) break;
+            _ = lib.syscall(Sys.sched_yield, 0, 0, 0);
+        }
+        const gone = lib.syscall6(Sys.sendfile, out, file, 0, 300, 0, 0);
+        expect(gone == lib.err(.PIPE) or gone == lib.err(.CONNRESET), 186);
+        expect(lib.close(file) == 0 and lib.close(out) == 0, 187);
+    }
+
     // --- Without waiting: a connection in progress, then made.
     const c = socket(SOCK.NONBLOCK);
     expect(recv(c, &buf, 0) == lib.err(.NOTCONN), 50);
@@ -283,6 +342,9 @@ pub fn main() noreturn {
     expect(lib.close(listener) == 0, 80);
     const refused = socket(0);
     expect(connect(refused, LOOPBACK, port) == lib.err(.CONNREFUSED), 81);
+    // The end it chose is still its name (as on Linux: a program that
+    // asks right after a refusal is not told 0.0.0.0).
+    expect(nameIsLoopback(refused), 88);
     expect(lib.close(refused) == 0, 82);
     const late = socket(SOCK.NONBLOCK);
     const begun = connect(late, LOOPBACK, port);
@@ -292,6 +354,7 @@ pub fn main() noreturn {
         expect(revents & POLL.ERR != 0, 84);
         expect(option(late, abi.SOL.SOCKET, abi.SO.ERROR) == @intFromEnum(abi.E.CONNREFUSED), 85);
         expect(option(late, abi.SOL.SOCKET, abi.SO.ERROR) == 0, 86); // told once
+        expect(nameIsLoopback(late), 89);
     }
     expect(lib.close(late) == 0, 87);
 

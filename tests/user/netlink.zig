@@ -165,6 +165,22 @@ fn change(fd: u64, kind: u16, flags: u16, body: []const u8, port: u32) i32 {
     return answerError(fd, seq, port);
 }
 
+const RTMGRP_LINK = 0x1;
+const RTMGRP_IPV4_IFADDR = 0x10;
+const RTMGRP_IPV4_ROUTE = 0x40;
+
+/// The next datagram of the listening socket `fd` is one message of
+/// `kind` that nobody asked for (sequence and port 0), as long as the
+/// datagram, with `attr` in it.
+fn told(fd: u64, kind: u16, attr: []const u8) bool {
+    var buf: [256]u8 = undefined;
+    const n = recv(fd, &buf, 0);
+    if (lib.isError(n) or n < 16) return false;
+    if (std.mem.readInt(u32, buf[0..4], .little) != n or std.mem.readInt(u16, buf[4..6], .little) != kind) return false;
+    if (std.mem.readInt(u32, buf[8..12], .little) != 0 or std.mem.readInt(u32, buf[12..16], .little) != 0) return false;
+    return std.mem.indexOf(u8, buf[0..n], attr) != null;
+}
+
 fn portOf(fd: u64) u32 {
     var a: abi.SockaddrNl = .{ .family = 0 };
     var len: u32 = @sizeOf(abi.SockaddrNl);
@@ -371,22 +387,59 @@ pub fn main() noreturn {
     const src = sourceFor(GATEWAY);
     if (src != HERE) lib.print("netlink: a connection to the gateway from 0x{x}: {d}\n", .{ src, @as(i64, @bitCast(last_result)) });
     expect(src == HERE, 106);
+    // Two sockets that listen for changes, as .NET's NetworkChange and
+    // network daemons do: one bound to the groups of addresses and routes
+    // (and links), one that joined the addresses' group alone and has no
+    // port. Each change below is told to those that listen for it, once,
+    // as a message nobody asked for (sequence and port 0); a change
+    // refused is not told.
+    const mon = netlinkSocket();
+    const groups: abi.SockaddrNl = .{ .groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE };
+    expect(lib.syscall(Sys.bind, mon, @intFromPtr(&groups), @sizeOf(abi.SockaddrNl)) == 0, 110);
+    const mon_addr = netlinkSocket();
+    var group: u32 = 5; // RTNLGRP_IPV4_IFADDR
+    expect(lib.syscall6(Sys.setsockopt, mon_addr, abi.SOL.NETLINK, abi.NETLINK.ADD_MEMBERSHIP, @intFromPtr(&group), 4, 0) == 0, 111);
+    expect(recv(mon, &buf, 0) == lib.err(.AGAIN) and recv(mon_addr, &buf, 0) == lib.err(.AGAIN), 112);
+
     expect(change(fd, RTM_DELROUTE, 0, defaultRouteBody(&body, ip(10, 0, 2, 3)), port) == @intFromEnum(abi.E.SRCH), 56);
+    expect(recv(mon, &buf, 0) == lib.err(.AGAIN), 113); // refused: nothing changed
     expect(change(fd, RTM_DELROUTE, 0, defaultRouteBody(&body, 0), port) == 0, 57);
+    expect(told(mon, RTM_DELROUTE, &[_]u8{ 8, 0, RTA_GATEWAY, 0, 10, 0, 2, 2 }), 114);
+    expect(recv(mon, &buf, 0) == lib.err(.AGAIN) and recv(mon_addr, &buf, 0) == lib.err(.AGAIN), 115); // once; not an address
     expect(!reaches(AWAY) and sourceFor(GATEWAY) == HERE, 58);
     expect(change(fd, RTM_DELROUTE, 0, defaultRouteBody(&body, 0), port) == @intFromEnum(abi.E.SRCH), 59);
     expect(change(fd, RTM_NEWROUTE, F_CREATE | F_EXCL, defaultRouteBody(&body, ip(10, 0, 3, 1)), port) == @intFromEnum(abi.E.NETUNREACH), 60);
     expect(change(fd, RTM_NEWROUTE, F_CREATE | F_EXCL, defaultRouteBody(&body, GATEWAY), port) == 0, 61);
+    expect(told(mon, RTM_NEWROUTE, &[_]u8{ 8, 0, RTA_GATEWAY, 0, 10, 0, 2, 2 }), 116);
     expect(reaches(AWAY), 62);
     expect(change(fd, RTM_NEWROUTE, F_CREATE | F_EXCL, defaultRouteBody(&body, GATEWAY), port) == @intFromEnum(abi.E.EXIST), 63);
     expect(change(fd, RTM_NEWADDR, F_CREATE | F_EXCL, addrBody(&body, 2, ip(10, 0, 2, 77), 24), port) == @intFromEnum(abi.E.BUSY), 64);
+    expect(recv(mon, &buf, 0) == lib.err(.AGAIN), 117);
     expect(change(fd, RTM_NEWADDR, F_CREATE | F_REPLACE, addrBody(&body, 2, ip(10, 0, 2, 77), 24), port) == 0, 65);
+    // The old address gone and the new one come, to both; then the routes
+    // that go with each (the subnet's and the local one), to the first.
+    for ([_]u64{ mon, mon_addr }) |m| {
+        expect(told(m, RTM_DELADDR, &[_]u8{ 8, 0, IFA_LOCAL, 0, 10, 0, 2, 15 }), 118);
+        expect(told(m, RTM_NEWADDR, &[_]u8{ 8, 0, IFA_LOCAL, 0, 10, 0, 2, 77 }), 119);
+    }
+    expect(recv(mon_addr, &buf, 0) == lib.err(.AGAIN), 120);
+    expect(told(mon, RTM_DELROUTE, &[_]u8{ 8, 0, RTA_DST, 0, 10, 0, 2, 0 }) and told(mon, RTM_DELROUTE, &[_]u8{ 8, 0, RTA_DST, 0, 10, 0, 2, 15 }), 121);
+    expect(told(mon, RTM_NEWROUTE, &[_]u8{ 8, 0, RTA_DST, 0, 10, 0, 2, 0 }) and told(mon, RTM_NEWROUTE, &[_]u8{ 8, 0, RTA_DST, 0, 10, 0, 2, 77 }), 122);
+    expect(recv(mon, &buf, 0) == lib.err(.AGAIN), 123);
+    // Not listening any more: nothing comes.
+    expect(lib.close(mon_addr) == 0, 124);
     expect(sourceFor(GATEWAY) == ip(10, 0, 2, 77) and reaches(AWAY), 66); // (the gateway stayed: on the subnet)
     expect(ask(fd, RTM_GETADDR, F_DUMP, 13, &.{abi.AF.INET}) == 17, 67);
     s = readDump(fd, RTM_NEWADDR, 13, port, 8, 4, 2, IFA_LOCAL);
     expect(s.count == 2 and std.mem.readInt(u32, s.found[0..4], .big) == ip(10, 0, 2, 77), 68);
     expect(change(fd, RTM_DELADDR, 0, addrBody(&body, 2, HERE, 24), port) == @intFromEnum(abi.E.ADDRNOTAVAIL), 69);
     expect(change(fd, RTM_DELADDR, 0, addrBody(&body, 2, ip(10, 0, 2, 77), 24), port) == 0, 70);
+    // The address gone, and its routes with it, the default one too.
+    expect(told(mon, RTM_DELADDR, &[_]u8{ 8, 0, IFA_LOCAL, 0, 10, 0, 2, 77 }), 125);
+    expect(told(mon, RTM_DELROUTE, &[_]u8{ 8, 0, RTA_GATEWAY, 0, 10, 0, 2, 2 }), 126);
+    expect(told(mon, RTM_DELROUTE, &[_]u8{ 8, 0, RTA_DST, 0, 10, 0, 2, 0 }) and told(mon, RTM_DELROUTE, &[_]u8{ 8, 0, RTA_DST, 0, 10, 0, 2, 77 }), 127);
+    expect(recv(mon, &buf, 0) == lib.err(.AGAIN), 128);
+    expect(lib.close(mon) == 0, 129);
     expect(sourceFor(GATEWAY) == 0 and !reaches(AWAY) and reaches(ip(127, 0, 0, 1)), 71);
     expect(ask(fd, RTM_GETADDR, F_DUMP, 14, &.{abi.AF.INET}) == 17, 72);
     s = readDump(fd, RTM_NEWADDR, 14, port, 8, 4, 2, IFA_LOCAL);

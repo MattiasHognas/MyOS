@@ -1,0 +1,89 @@
+//! A block device as a file: what `/dev/nvme0n1p2` is when it is opened.
+//!
+//! A node of the VFS whose bytes are the device's, read straight from the
+//! device (not through the page cache: a filesystem mounted on it has the
+//! cache's pages of it, and a second view of them here could show them
+//! as they were before a write). Read-only: nothing here writes a device,
+//! which a mounted filesystem would not survive; a tool that makes a
+//! filesystem writes its image on the host (`tools/`).
+//!
+//! `syscall.zig` gives the names (`/dev/<the registry's name>`), `stat`
+//! (a block device, with its number) and the two `ioctl`s tools ask a
+//! disk its size with.
+
+const std = @import("std");
+const vfs = @import("../vfs.zig");
+const blk = @import("device.zig");
+const registry = @import("registry.zig");
+const heap = @import("../heap.zig");
+
+pub const ops: vfs.Ops = .{
+    .read = read,
+    .read_checked = readChecked,
+    .size = size,
+    .on_disk = true,
+};
+
+/// A node for `d` (which the registry keeps for good: nothing is held).
+pub fn node(d: *const blk.Device) vfs.Node {
+    return .{ .size = bytes(d), .ctx = @intFromPtr(d), .ops = &ops };
+}
+
+/// The device behind `n`, if it is one of these nodes.
+pub fn of(n: *const vfs.Node) ?*const blk.Device {
+    return if (n.ops == &ops) @ptrFromInt(n.ctx) else null;
+}
+
+pub fn bytes(d: *const blk.Device) u64 {
+    return d.blocks * d.block_size;
+}
+
+/// The device's number for `stat` (`st_rdev`): major 259, as Linux's
+/// "blkext" which NVMe partitions have, and its place in the registry.
+pub fn number(d: *const blk.Device) u64 {
+    var it = registry.iterator();
+    var minor: u64 = 0;
+    while (it.next()) |one| : (minor += 1) {
+        if (one == d) break;
+    }
+    return (259 << 8) | (minor & 0xFF);
+}
+
+fn size(n: *const vfs.Node) u64 {
+    return bytes(of(n).?);
+}
+
+fn read(n: *const vfs.Node, offset: u64, buf: []u8) usize {
+    return readChecked(n, offset, buf) catch 0;
+}
+
+/// Any bytes of the device: whole blocks straight into `buf`, the parts
+/// of blocks at either end through a block of the heap.
+fn readChecked(n: *const vfs.Node, offset: u64, buf: []u8) vfs.Error!usize {
+    const d = of(n).?;
+    const total = bytes(d);
+    if (offset >= total or buf.len == 0) return 0;
+    const want: usize = @intCast(@min(buf.len, total - offset));
+    const bs: usize = d.block_size;
+    var part: ?[]u8 = null;
+    defer if (part) |p| heap.allocator.free(p);
+    var done: usize = 0;
+    while (done < want) {
+        const pos = offset + done;
+        const in: usize = @intCast(pos % bs);
+        const lba = pos / bs;
+        if (in == 0 and want - done >= bs) {
+            // (As many whole blocks as a request may carry.)
+            const count: u32 = @intCast(@min((want - done) / bs, 128));
+            d.read(lba, count, buf[done..][0 .. count * bs]) catch return if (done != 0) done else error.Io;
+            done += count * bs;
+            continue;
+        }
+        if (part == null) part = heap.allocator.alloc(u8, bs) catch return if (done != 0) done else error.NoSpace;
+        d.read(lba, 1, part.?) catch return if (done != 0) done else error.Io;
+        const k = @min(want - done, bs - in);
+        @memcpy(buf[done..][0..k], part.?[in..][0..k]);
+        done += k;
+    }
+    return done;
+}

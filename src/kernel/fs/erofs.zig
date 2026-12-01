@@ -614,6 +614,27 @@ pub const Volume = struct {
         }
     }
 
+    /// The block of the volume that is block `k` of the data of `ino`, if
+    /// that can be said without reading anything and the block is a
+    /// whole one of its own: a flat inode's, and not its tail packed
+    /// after the inode. Null for a hole, a tail, a chunked file (its table
+    /// has to be read) and past the end: `read` does those. Touches
+    /// nothing of the volume's that changes, so it needs no lock: for a
+    /// caller that then reads the block itself.
+    pub fn plainBlock(v: *const Volume, ino: *const Inode, k: u64) ?u64 {
+        if (ino.size == 0 or k > (ino.size - 1) >> v.block_bits) return null;
+        const b = switch (ino.layout) {
+            .flat_plain => if (ino.start == Inode.NO_BLOCK) return null else ino.start + k,
+            .flat_inline => blk: {
+                const full = (std.math.divCeil(u64, ino.size, v.block_size) catch unreachable) - 1;
+                if (k >= full) return null;
+                break :blk ino.start + k;
+            },
+            else => return null,
+        };
+        return if (b < v.blocks) b else null;
+    }
+
     /// Read up to `buf.len` bytes at `offset` of the data of `ino` (a
     /// file, a symbolic link's target, a directory's blocks). Returns the
     /// bytes read: 0 at or past the end.

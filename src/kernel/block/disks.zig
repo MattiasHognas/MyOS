@@ -25,6 +25,11 @@ const log = std.log.scoped(.block);
 /// under `lock`.
 var partitions: [registry.CAPACITY]Partition = undefined;
 var partition_count: usize = 0;
+/// Each partition's name in its table (its GPT label), for `find`: as
+/// `partitions`, by the same index.
+var labels: [registry.CAPACITY][gpt.MAX_NAME]u8 = undefined;
+var label_lens: [registry.CAPACITY]u8 = @splat(0);
+var partition_devs: [registry.CAPACITY]?*const blk.Device = @splat(null);
 /// One disk is added at a time: a mutex, since reading its table is I/O.
 var lock: Mutex = .{};
 
@@ -67,6 +72,12 @@ fn addPartitions(disk: *const blk.Device) void {
             log.warn("{s}: not registered ({s})", .{ name, @errorName(e) });
             continue;
         };
+        // Its label, as it is in the table (compared byte for byte).
+        const text = p.name();
+        const kept = @min(text.len, gpt.MAX_NAME);
+        @memcpy(labels[partition_count][0..kept], text[0..kept]);
+        label_lens[partition_count] = @intCast(kept);
+        partition_devs[partition_count] = dev;
         partition_count += 1;
         var type_text: [36]u8 = undefined;
         var label: [gpt.MAX_NAME]u8 = undefined;
@@ -75,6 +86,26 @@ fn addPartitions(disk: *const blk.Device) void {
             gpt.guidText(p.type_guid, &type_text),
         });
     }
+}
+
+/// The device `what` names: `LABEL=<a partition's name in its table>`
+/// (the first partition with that label), or a device's name in the
+/// registry (`nvme0n1p2`), with or without `/dev/` before it. Null if
+/// there is none. How the kernel's command line names the system's
+/// partitions (`root=`, `state=`).
+pub fn find(what: []const u8) ?*const blk.Device {
+    if (std.mem.startsWith(u8, what, "LABEL=")) {
+        const label = what["LABEL=".len..];
+        if (label.len == 0) return null;
+        lock.lock();
+        defer lock.unlock();
+        for (0..partition_count) |i| {
+            if (std.mem.eql(u8, labels[i][0..label_lens[i]], label)) return partition_devs[i];
+        }
+        return null;
+    }
+    const name = if (std.mem.startsWith(u8, what, "/dev/")) what["/dev/".len..] else what;
+    return registry.find(name);
 }
 
 /// `text` (read from a disk) with every byte that is not printable ASCII

@@ -416,25 +416,32 @@ pub const Taken = struct { sig: u32, info: ?sf.SigInfo };
 /// its own before its process's, with what was queued for it. Null if
 /// there is none.
 pub fn take(t: *Thread, p: *Process, allowed: u64) ?Taken {
+    var taken: Taken = undefined;
+    return if (takeInto(t, p, allowed, &taken)) taken else null;
+}
+
+/// `take`, into `out`; false if there is nothing to take.
+pub fn takeInto(t: *Thread, p: *Process, allowed: u64, out: *Taken) bool {
     // Nothing there: the usual case, after every system call; no lock.
-    if ((t.signal_pending.load(.acquire) | p.signal_pending.load(.acquire)) & allowed == 0) return null;
+    if ((t.signal_pending.load(.acquire) | p.signal_pending.load(.acquire)) & allowed == 0) return false;
     const held = p.signal_lock.acquire();
     defer p.signal_lock.release(held);
     for ([_]*std.atomic.Value(u64){ &t.signal_pending, &p.signal_pending }, [_]*Queue{ &t.signal_queue, &p.signal_queue }) |bits, queue| {
         const ready = bits.load(.acquire) & allowed;
         if (ready == 0) continue;
         const sig: u32 = @ctz(ready) + 1;
-        var info: ?sf.SigInfo = null;
+        out.sig = sig;
+        out.info = null;
         if (queue.takeSig(sig)) |e| {
-            info = e.info;
+            out.info = e.info;
             p.signals_queued -= 1;
             heap.allocator.destroy(e);
         }
         // A real-time signal sent more often than taken stays pending.
         if (sig < SIGRTMIN or !queue.has(sig)) _ = bits.fetchAnd(~bit(sig), .acq_rel);
-        return .{ .sig = sig, .info = info };
+        return true;
     }
-    return null;
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -484,31 +491,63 @@ const Regs = union(enum) {
     syscall: *arch_syscall.Frame,
     interrupt: *idt.Frame,
 
-    fn context(self: Regs) sf.Context {
-        return switch (self) {
-            inline else => |f| .{
-                .r8 = f.r8,
-                .r9 = f.r9,
-                .r10 = f.r10,
-                .r11 = f.r11,
-                .r12 = f.r12,
-                .r13 = f.r13,
-                .r14 = f.r14,
-                .r15 = f.r15,
-                .rdi = f.rdi,
-                .rsi = f.rsi,
-                .rbp = f.rbp,
-                .rbx = f.rbx,
-                .rdx = f.rdx,
-                .rax = f.rax,
-                .rcx = f.rcx,
-                .rsp = f.rsp,
-                .rip = f.rip,
-                .rflags = f.rflags,
-                .cs = @truncate(f.cs),
-                .ss = @truncate(f.ss),
+    /// The registers as a signal frame keeps them, in `c` (the rest of it
+    /// zero).
+    fn contextInto(self: Regs, c: *sf.Context) void {
+        @memset(std.mem.asBytes(c), 0);
+        switch (self) {
+            inline else => |f| {
+                c.r8 = f.r8;
+                c.r9 = f.r9;
+                c.r10 = f.r10;
+                c.r11 = f.r11;
+                c.r12 = f.r12;
+                c.r13 = f.r13;
+                c.r14 = f.r14;
+                c.r15 = f.r15;
+                c.rdi = f.rdi;
+                c.rsi = f.rsi;
+                c.rbp = f.rbp;
+                c.rbx = f.rbx;
+                c.rdx = f.rdx;
+                c.rax = f.rax;
+                c.rcx = f.rcx;
+                c.rsp = f.rsp;
+                c.rip = f.rip;
+                c.rflags = f.rflags;
+                c.cs = @truncate(f.cs);
+                c.ss = @truncate(f.ss);
             },
+        }
+    }
+
+    fn rip(self: Regs) u64 {
+        return switch (self) {
+            inline else => |f| f.rip,
         };
+    }
+
+    /// Into a signal handler at `entry`, with its stack at `sp` and its
+    /// three arguments: as `load` of the context the frame saved with
+    /// those changed, and the flags the C ABI and Linux clear (direction
+    /// and trap) cleared.
+    fn enterHandler(self: Regs, entry: u64, sp: u64, a: u64, b: u64, c: u64) void {
+        switch (self) {
+            inline else => |f| {
+                const flags = f.rflags & ~@as(u64, sysret.FLAG_TF | sysret.FLAG_RF | 0x400);
+                f.rip = entry;
+                f.rsp = sp;
+                f.rdi = a;
+                f.rsi = b;
+                f.rdx = c;
+                f.rax = 0;
+                f.rcx = entry;
+                f.r11 = flags;
+                f.rflags = sysret.sanitizeFlags(flags);
+                f.cs = sysret.USER_CS;
+                f.ss = sysret.USER_SS;
+            },
+        }
     }
 
     /// Load the registers of `c`. Selectors are always user mode's,
@@ -520,7 +559,7 @@ const Regs = union(enum) {
         };
     }
 
-    fn load(self: Regs, c: sf.Context) void {
+    fn load(self: Regs, c: *const sf.Context) void {
         switch (self) {
             inline else => |f| {
                 f.r8 = c.r8;
@@ -650,7 +689,8 @@ const Outcome = enum { none, ignored, handled };
 /// again first if the handler has `SA_RESTART`.
 fn deliverNext(t: *Thread, p: *Process, regs: Regs, interrupted: ?u64) Outcome {
     var outcome: Outcome = .none;
-    while (take(t, p, ~t.signal_mask)) |taken| {
+    var taken: Taken = undefined;
+    while (takeInto(t, p, ~t.signal_mask, &taken)) {
         const sig = taken.sig;
         const action = actionOf(p, sig);
         const from_fault = t.signal_fault != null and t.signal_fault.?.signo == @as(i32, @intCast(sig));
@@ -685,45 +725,61 @@ fn deliverNext(t: *Thread, p: *Process, regs: Regs, interrupted: ?u64) Outcome {
             }
         }
         // Where the program was, for the record (see `Thread.signal_at`).
-        const at: u64 = switch (regs) {
-            inline else => |f| f.rip,
-        };
+        const at = regs.rip();
         t.signals_handled += 1;
         t.signals_at_same = if (at == t.signal_at) t.signals_at_same + 1 else 0;
         t.signal_at = at;
-        const info = if (from_fault) t.signal_fault.? else taken.info orelse sf.SigInfo.fromProcess(sig, SI.KERNEL, 0, 0);
-        const fault_regs = if (from_fault) t.signal_fault_regs else @TypeOf(t.signal_fault_regs){};
-        t.signal_fault = null;
-        setUpHandler(t, p, regs, sig, action, info, fault_regs) catch |e| {
-            // No room for the frame, a stack that cannot be written, a
-            // handler with nowhere to return to: the program cannot be
-            // told, and dies of it, as on Linux.
-            const why = switch (e) {
-                error.NoRestorer => "a handler without SA_RESTORER",
-                error.NoRoom => "no room on its stack for a signal frame",
-                error.BadRseq => "an rseq area or critical section that cannot be used",
-                else => "a signal frame that cannot be written",
-            };
-            root.print("\n*** thread {d} ({s}): {s} for signal {d}, killed\n", .{ thread.id(), p.name, why, sig });
-            proc.exitForFault(SIG.SEGV);
-        };
+        // (The signal's information is read where it is, by the frame
+        // that is written: `setUpHandler`.)
+        setUpHandler(t, p, regs, sig, &action, &taken, from_fault) catch |e| cannotDeliver(e, p, sig);
         return .handled;
     }
     return outcome;
 }
 
-fn setUpHandler(t: *Thread, p: *Process, regs: Regs, sig: u32, action: abi.SigAction, info: sf.SigInfo, fault_regs: anytype) !void {
+/// No room for the frame, a stack that cannot be written, a handler with
+/// nowhere to return to: the program cannot be told, and dies of it, as
+/// on Linux.
+noinline fn cannotDeliver(e: anyerror, p: *Process, sig: u32) noreturn {
+    const why = switch (e) {
+        error.NoRestorer => "a handler without SA_RESTORER",
+        error.NoRoom => "no room on its stack for a signal frame",
+        error.BadRseq => "an rseq area or critical section that cannot be used",
+        else => "a signal frame that cannot be written",
+    };
+    root.print("\n*** thread {d} ({s}): {s} for signal {d}, killed\n", .{ thread.id(), p.name, why, sig });
+    proc.exitForFault(SIG.SEGV);
+}
+
+/// Set the thread up to run the handler `action` of signal `sig`: the
+/// signal frame on the program's stack (with what `taken` says of the
+/// signal, or the fault the thread made, `from_fault`), the registers.
+///
+/// (Everything goes where it is to be, through pointers: in a Debug build
+/// each struct made or passed by value is a copy of its own in the frame,
+/// and this frame is under every copy to the program's stack, each of
+/// which may fault: one of the deepest paths there is.)
+fn setUpHandler(t: *Thread, p: *Process, regs: Regs, sig: u32, action: *const abi.SigAction, taken: *const Taken, from_fault: bool) !void {
+    // The fault's information is the thread's no more, whatever happens.
+    defer t.signal_fault = null;
     if (action.flags & SA.RESTORER == 0 or action.restorer == 0) return error.NoRestorer;
     // A critical section the thread was in is aborted: the handler
     // returns to its abort address (`rseq.zig`).
     if (!rseq.beforeSignal(t, regs.ripPtr())) return error.BadRseq;
     const old_mask = t.signal_saved_mask orelse t.signal_mask;
     t.signal_saved_mask = null;
-    var ctx = regs.context();
-    ctx.err = fault_regs.err;
-    ctx.trapno = fault_regs.trapno;
-    ctx.cr2 = fault_regs.cr2;
+
+    var frame: sf.Frame = undefined;
+    frame.pretcode = action.restorer;
+    const ctx = &frame.uc.mcontext;
+    regs.contextInto(ctx);
+    if (from_fault) {
+        ctx.err = t.signal_fault_regs.err;
+        ctx.trapno = t.signal_fault_regs.trapno;
+        ctx.cr2 = t.signal_fault_regs.cr2;
+    }
     ctx.oldmask = old_mask;
+    infoInto(&frame.info, t, sig, taken, from_fault);
 
     // The FP state as it is now, which the handler is not to see.
     const xsave = fpu.currentMode() == .xsave;
@@ -743,26 +799,16 @@ fn setUpHandler(t: *Thread, p: *Process, regs: Regs, sig: u32, action: abi.SigAc
     // (If the thread is switched away from while it copies, the same
     // state is saved to the area again: the registers have not changed.)
     try uaccess.copyToUser(at.fpstate, area_ptr[0..area_size]);
-    if (xsave) {
-        const description = sf.xsaveDescription(@intCast(area_size), fpu.enabledFeatures());
-        try uaccess.copyToUser(at.fpstate + sf.SW_BYTES_OFFSET, &description);
-        try uaccess.copyToUser(at.fpstate + area_size, &sf.XSAVE_END);
-    }
+    if (xsave) try copyXsaveMarks(at.fpstate, area_size);
 
-    const frame: sf.Frame = .{
-        .pretcode = action.restorer,
-        .uc = .{
-            .flags = (if (xsave) @as(u64, sf.UC_FP_XSTATE) else 0) | sf.UC_SIGCONTEXT_SS | sf.UC_STRICT_RESTORE_SS,
-            .stack = .{
-                .sp = alt.sp,
-                .size = alt.size,
-                .flags = if (at.on_alt_stack) abi.SS.ONSTACK else alt.flags,
-            },
-            .mcontext = ctx,
-            .sigmask = old_mask,
-        },
-        .info = info,
+    frame.uc.flags = (if (xsave) @as(u64, sf.UC_FP_XSTATE) else 0) | sf.UC_SIGCONTEXT_SS | sf.UC_STRICT_RESTORE_SS;
+    frame.uc.link = 0;
+    frame.uc.stack = .{
+        .sp = alt.sp,
+        .size = alt.size,
+        .flags = if (at.on_alt_stack) abi.SS.ONSTACK else alt.flags,
     };
+    frame.uc.sigmask = old_mask;
     try uaccess.copyToUser(at.frame, std.mem.asBytes(&frame));
 
     // The handler: its arguments, a clean FP state, and the signal mask
@@ -776,21 +822,30 @@ fn setUpHandler(t: *Thread, p: *Process, regs: Regs, sig: u32, action: abi.SigAc
         defer p.signal_lock.release(held);
         p.signal_actions[nospec.index(sig - 1, abi.NSIG)] = .{};
     }
-    // The saved context is in the frame now; `ctx` becomes the handler's.
-    ctx.rip = action.handler;
-    ctx.rsp = at.frame;
-    ctx.rdi = sig;
-    ctx.rsi = at.frame + @offsetOf(sf.Frame, "info");
-    ctx.rdx = at.frame + @offsetOf(sf.Frame, "uc");
-    ctx.rax = 0;
-    // Direction and trap flags cleared, as the C ABI and Linux have it.
-    ctx.rflags &= ~@as(u64, sysret.FLAG_TF | sysret.FLAG_RF | 0x400);
-    ctx.rcx = ctx.rip;
-    ctx.r11 = ctx.rflags;
-    regs.load(ctx);
+    // The saved context is in the frame now; the registers become the
+    // handler's.
+    regs.enterHandler(action.handler, at.frame, sig, at.frame + @offsetOf(sf.Frame, "info"), at.frame + @offsetOf(sf.Frame, "uc"));
     t.fpu_filling = true; // the registers still hold what the handler is not to see
     fpu.initArea(area_ptr[0..area_size]);
     loadFilled(t, area_ptr);
+}
+
+/// What the frame of a handler of `sig` says of the signal (`setUpHandler`).
+fn infoInto(out: *sf.SigInfo, t: *const Thread, sig: u32, taken: *const Taken, from_fault: bool) void {
+    if (from_fault) {
+        out.* = t.signal_fault.?;
+    } else if (taken.info) |*info| {
+        out.* = info.*;
+    } else out.* = sf.SigInfo.fromProcess(sig, SI.KERNEL, 0, 0);
+}
+
+/// Linux's marks of an XSAVE image at `fpstate` on the program's stack,
+/// `area_size` bytes long: its description over the FXSAVE part's
+/// software-reserved bytes, and the second magic word behind it.
+fn copyXsaveMarks(fpstate: u64, area_size: usize) !void {
+    const description = sf.xsaveDescription(@intCast(area_size), fpu.enabledFeatures());
+    try uaccess.copyToUser(fpstate + sf.SW_BYTES_OFFSET, &description);
+    try uaccess.copyToUser(fpstate + area_size, &sf.XSAVE_END);
 }
 
 // ---------------------------------------------------------------------------
@@ -809,7 +864,7 @@ pub fn sigreturn(f: *arch_syscall.Frame) void {
     const frame_addr = f.rsp -% 8; // the handler's `ret` took the return address
     var frame: sf.Frame = undefined;
     uaccess.copyFromUser(std.mem.asBytes(&frame), frame_addr) catch return badFrame(p);
-    const ctx = frame.uc.mcontext;
+    const ctx = &frame.uc.mcontext;
     t.signal_mask = frame.uc.sigmask & ~UNBLOCKABLE;
 
     // The alternate stack, as `sigaltstack` would take it; not while on it.

@@ -107,7 +107,7 @@ scripts/run-qemu.sh   # boots into the shell; type "hello", or "exit"
 | Command | What it does |
 | --- | --- |
 | `zig build` | Build the kernel (`zig-out/bin/kernel.elf`) and user programs (`zig-out/bin/*.elf`). |
-| `scripts/build.sh` | `zig build`, then pack the initrd and create `os.iso`. Creates `disk.img` (64 MiB NVMe disk) only if it doesn't exist. |
+| `scripts/build.sh` | `zig build`, then pack the initrd and create `os.iso`. Creates `disk.img` (the NVMe disk: the system's image and its state, below) if it doesn't exist, and writes the image onto it again each time. |
 | `zig build docs` | Generate API docs from `//!` and `///` comments into `zig-out/docs/`. |
 | `zig build test-host` | Native host unit tests. |
 | `zig build test-kernel` | Compile the test kernel only (no QEMU). |
@@ -146,7 +146,7 @@ whatever is in `zig-out/bin`.
 | `zig-out/bin/` | `kernel.elf`, `kernel-test.elf`, the system's programs (`bin-*`, put at `/usr/bin/<name>`), test programs (`test-*.elf`, at `/test/<name>` in the test image), `net-peer` (the host's end of the network tests), `mkgpt` (writes a GPT onto a disk image), `mkfs-myfs` and `fsck-myfs` (make and check a [myfs](filesystem.md) volume), `crash-replay` (replays a recorded run's block writes at every crash point: `docs/persistence.md`) |
 | `zig-out/disk/nvme-test.img` | The QEMU tests' NVMe disk, 8 MiB with a GPT of two partitions, made by `mkgpt` (`scripts/test-qemu.sh` boots each scenario with a copy of it) |
 | `os.iso`, `iso_root/`, `initrd/` | Bootable image and the files packed into it (from `scripts/build.sh`) |
-| `disk.img` | Empty 64 MiB NVMe disk for `scripts/run-qemu.sh`; kept between builds, delete it to recreate |
+| `disk.img` | The NVMe disk for `scripts/run-qemu.sh` (256 MiB, sparse): a partition `root` holding the system's image (EROFS, the same tree as the initrd; written again by every build) and a partition `state` holding what the machine wrote (myfs; made once and kept: delete `disk.img` to start afresh). The command line in `limine.conf` names both (`root=LABEL=root state=LABEL=state`): the image is the root, and the state's directories are `/var`, `/home`, `/root` and, over the image's, `/etc` (`src/kernel/fs/sysdisk.zig`). Without the disk, or with one that has no such partitions, the system runs from the initrd and keeps nothing. |
 | `zig-out/test/` | Test ISO and per-scenario serial logs (`<scenario>/serial.log`) |
 | `zig-out/docs/` | Generated API docs (serve over HTTP: `python3 -m http.server -d zig-out/docs`) |
 | `zig-out/coverage/` | kcov report |
@@ -551,12 +551,13 @@ Nothing is tagged by hand.
   the `VERSION` file; `<patch>` is one more than the highest existing tag
   `v<major>.<minor>.*`, starting at 0 (`scripts/next-version.sh`, tested by
   `scripts/test-next-version.sh`).
-- **Automatic part**: the patch number. With `VERSION` at `0.0`, releases are
-  `0.0.0`, `0.0.1`, `0.0.2`, ... with no manual step.
+- **Automatic part**: the patch number. With `VERSION` at `0.1`, releases are
+  `0.1.0`, `0.1.1`, `0.1.2`, ... with no manual step.
 - **Bumping the minor or major number**: change the one line in `VERSION`
-  (for example from `0.0` to `0.1`) and push it to `main` like any other
-  change. That push is released as `0.1.0`, and the patch number counts up
-  from there. Versions below 1.0 are published as pre-releases.
+  (for example from `0.1` to `0.2`) and push it to `main` like any other
+  change. That push is released as `0.2.0`, and the patch number counts up
+  from there. (`0.1` since 2026-12-01: the first in which stock .NET
+  programs run, serve over the network and keep their data.) Versions below 1.0 are published as pre-releases.
 - **Contents**: `myos-<version>.iso` (BIOS and UEFI, built with
   `-Doptimize=ReleaseSafe`), `myos-<version>-kernel.elf` (the same kernel
   with symbols, for backtraces) and `SHA256SUMS`. The release notes list the
@@ -623,4 +624,4 @@ debugger; see [debugging.md](debugging.md#debugging-in-vs-code).
 | Compile errors in `std` or the build script | Check `zig version`; MyOS tracks Zig 0.17.1 and its standard library changes between versions. |
 | QEMU test timed out | Look at `zig-out/test/<scenario>/serial.log`; raise the limit with `MYOS_QEMU_TIMEOUT=<seconds>`. |
 | Machine reboots or freezes early | Triple fault: run with `-- -d int,cpu_reset -D qemu.log` (see [debugging](debugging.md)). |
-| `disk.img` has old contents | It is only created when missing; delete it and run `scripts/build.sh`. |
+| `disk.img` has old contents | Its `state` partition (`/var`, `/home`, `/root`, changes to `/etc`) is kept between builds on purpose; delete `disk.img` and run `scripts/build.sh` for a fresh one. A `disk.img` from before the partitions (64 MiB, empty) is left alone, and the system then runs from the initrd: delete it too. |

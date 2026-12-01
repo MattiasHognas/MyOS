@@ -941,3 +941,49 @@ test "Linux's tools: fsck.fat finds nothing wrong with what this wrote, mtools r
         }
     } else std.debug.print("skipped: mcopy is not installed\n", .{});
 }
+
+test "where a chain goes: one piece for a file written in one go, pieces for one written in turns with another; the reader's place in the chain is kept" {
+    const t = try T.make(SIZE, 512, 0);
+    defer t.deinit();
+    const cb = t.v.cluster_bytes;
+    const data = try gpa.alloc(u8, 8 * cb);
+    defer gpa.free(data);
+    pattern(data, 3);
+    // In turns, eight clusters each time: `a` has pieces of eight
+    // clusters with eight of `b` between them.
+    var a = try t.openTrunc("/a.bin");
+    var b = try t.openTrunc("/b.bin");
+    for (0..4) |i| {
+        try expectEqual(data.len, try t.v.writeFile(&a, i * data.len, data));
+        try expectEqual(data.len, try t.v.writeFile(&b, i * data.len, data));
+    }
+    var c = try t.openTrunc("/c.bin");
+    for (0..4) |i| try expectEqual(data.len, try t.v.writeFile(&c, i * data.len, data));
+    // In one go: one piece, as much of it as is asked for.
+    const whole = (try t.v.pieceOf(c.first_cluster, 0, 20)).?;
+    try expectEqual(@as(u32, 20), whole.clusters);
+    const rest = (try t.v.pieceOf(c.first_cluster, 20, 100)).?;
+    try expectEqual(@as(u32, 12), rest.clusters);
+    try expectEqual(whole.sector + 20 * t.v.sectors_per_cluster, rest.sector);
+    // In turns: eight clusters, then eight of the other file's skipped.
+    const p0 = (try t.v.pieceOf(a.first_cluster, 0, 100)).?;
+    const p1 = (try t.v.pieceOf(a.first_cluster, 8, 100)).?;
+    try expectEqual(@as(u32, 8), p0.clusters);
+    try expectEqual(@as(u32, 8), p1.clusters);
+    try expectEqual(p0.sector + 16 * t.v.sectors_per_cluster, p1.sector);
+    // Past the chain's end, and with nothing asked for: nothing.
+    try expectEqual(@as(?fat32.Volume.Piece, null), try t.v.pieceOf(a.first_cluster, 32, 4));
+    try expectEqual(@as(?fat32.Volume.Piece, null), try t.v.pieceOf(a.first_cluster, 0, 0));
+    // A reader in the middle of `a`, a walk ahead of it, and the reader
+    // goes on from where it was: no step of the chain is walked twice.
+    var buf: [512]u8 = undefined;
+    _ = try t.v.read(a.first_cluster, a.size, 3 * cb, &buf);
+    const place = t.v.walkNow();
+    _ = try t.v.pieceOf(a.first_cluster, 8, 100);
+    _ = try t.v.pieceOf(a.first_cluster, 16, 100);
+    t.v.walkBack(place);
+    const walked = t.v.walked;
+    _ = try t.v.read(a.first_cluster, a.size, 4 * cb, &buf);
+    try std.testing.expectEqualSlices(u8, data[4 * cb ..][0..512], &buf);
+    try expect(t.v.walked - walked <= 1);
+}

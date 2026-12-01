@@ -71,6 +71,8 @@ pub const Node = struct {
     bytes: usize = 0,
     /// The block it was read from, while it is clean.
     block: u64 = 0,
+    /// When it was last walked through, by the tree's clock (`Tree.trim`).
+    used: u32 = 0,
 
     fn fits(n: *const Node) bool {
         return if (n.level == 0) n.bytes <= format.NODE_ROOM else n.children.items.len <= format.MAX_CHILDREN;
@@ -106,7 +108,19 @@ pub const Tree = struct {
     /// Nodes in memory, and how many of them are dirty (each needs a block
     /// at the commit).
     loaded: usize = 0,
+    /// Nodes read and decoded (`load`): for tests of what is kept.
+    loads: u64 = 0,
     dirty: usize = 0,
+    /// Counts the changes made to the tree (`put`, `delete`): what was
+    /// found in it holds for as long as this stands still.
+    changes: u64 = 0,
+    /// For `trim`: the clock nodes' last use is told by (it counts
+    /// calls), how many nodes are kept, how many there must be before
+    /// the next pass, and how long unused a node is let go of.
+    clock: u32 = 0,
+    keep: usize = KEEP_NODES,
+    trim_at: usize = KEEP_NODES,
+    trim_age: u32 = 64,
     scratch: *[BLOCK]u8,
 
     pub fn init(gpa: std.mem.Allocator, store: Store, root: Ptr, level: u8, generation: u64) Error!Tree {
@@ -138,7 +152,7 @@ pub const Tree = struct {
 
     fn newNode(t: *Tree, level: u8) Error!*Node {
         const n = try t.gpa.create(Node);
-        n.* = .{ .level = level, .dirty = true };
+        n.* = .{ .level = level, .dirty = true, .used = t.clock };
         t.loaded += 1;
         t.dirty += 1;
         return n;
@@ -159,28 +173,52 @@ pub const Tree = struct {
         t.freeNode(n);
     }
 
-    /// Let go of every clean node in memory, if more than `KEEP_NODES`
-    /// are. A clean node has only clean nodes below it (a change dirties
-    /// the whole path to the root), so whole subtrees go.
+    /// Let go of clean nodes in memory when there are more than `keep`
+    /// (`KEEP_NODES`, or what `keepNodes` said). A clean node has only
+    /// clean nodes below it (a change dirties the whole path to the root).
+    ///
+    /// Not every clean node, as it was (then a tree of more nodes than may
+    /// be kept, a directory of 10 000 names, was read, checked and decoded
+    /// again at every call: `load` and the allocator were half of a
+    /// lookup's time): the ones used longest ago. Each node says when it
+    /// was last walked through (`Node.used`, by the tree's clock, which
+    /// counts calls); a pass lets go of the clean nodes not used for
+    /// `trim_age` calls, from the leaves up. If that leaves too many, the
+    /// age is halved for the next pass, which comes when a quarter more
+    /// have been read; with few left it doubles again.
     pub fn trim(t: *Tree) void {
-        if (t.loaded <= KEEP_NODES) return;
-        const root = t.root.node orelse return;
-        if (!root.dirty) {
-            t.freeSubtree(root);
-            t.root.node = null;
-            return;
+        t.clock +%= 1;
+        if (t.loaded <= t.trim_at) return;
+        _ = t.trimOld(&t.root);
+        if (t.loaded > t.keep) {
+            t.trim_age = @max(t.trim_age / 2, 1);
+            t.trim_at = t.loaded + t.keep / 4;
+        } else {
+            t.trim_at = t.keep;
+            if (t.loaded < t.keep / 2) t.trim_age = @min(t.trim_age * 2, 1 << 20);
         }
-        t.trimBelow(root);
     }
 
-    fn trimBelow(t: *Tree, n: *Node) void {
-        for (n.children.items) |*c| {
-            const cn = c.node orelse continue;
-            if (cn.dirty) t.trimBelow(cn) else {
-                t.freeSubtree(cn);
-                c.node = null;
-            }
+    /// Let go of what is below `c` and old (`trim`), and of its node if
+    /// that leaves it with nothing in memory below it and it is old and
+    /// clean itself. True if nothing of it is in memory any more.
+    fn trimOld(t: *Tree, c: *Child) bool {
+        const n = c.node orelse return true;
+        var all = true;
+        for (n.children.items) |*below| {
+            if (!t.trimOld(below)) all = false;
         }
+        if (!all or n.dirty or t.clock -% n.used <= t.trim_age) return false;
+        t.freeNode(n);
+        c.node = null;
+        return true;
+    }
+
+    /// Keep about `n` nodes in memory (at least `KEEP_NODES`): for a
+    /// caller that knows how much memory there is.
+    pub fn keepNodes(t: *Tree, n: usize) void {
+        t.keep = @max(n, KEEP_NODES);
+        t.trim_at = t.keep;
     }
 
     // -----------------------------------------------------------------
@@ -190,13 +228,17 @@ pub const Tree = struct {
     /// it must have level `level` and keys in `[lo, hi)` (`hi` null: no
     /// bound above).
     fn load(t: *Tree, c: *Child, level: u8, lo: Key, hi: ?Key, is_root: bool) Error!*Node {
-        if (c.node) |n| return n;
+        if (c.node) |n| {
+            n.used = t.clock;
+            return n;
+        }
         const ptr = c.ptr;
         if (ptr.block < t.store.first or ptr.block >= t.store.end) return error.Corrupt;
         try t.store.read(t.store.ctx, ptr.block, t.scratch);
         if (format.crc(t.scratch) != ptr.csum) return error.Corrupt;
         const n = try t.gpa.create(Node);
-        n.* = .{ .level = level, .dirty = false, .block = ptr.block };
+        n.* = .{ .level = level, .dirty = false, .block = ptr.block, .used = t.clock };
+        t.loads += 1;
         t.loaded += 1;
         errdefer t.freeNode(n);
         try t.decodeNode(n, ptr.block, lo, hi, is_root);
@@ -377,6 +419,7 @@ pub const Tree = struct {
     /// Insert `value` at `key`, or replace the value there.
     pub fn put(t: *Tree, key: Key, value: []const u8) Error!void {
         std.debug.assert(format.ITEM_SIZE + value.len <= format.NODE_ROOM / 4);
+        t.changes +%= 1; // (also if it fails halfway: nothing found before is trusted)
         const v = try t.gpa.dupe(u8, value);
         errdefer t.gpa.free(v);
         var path: [format.MAX_LEVEL + 1]Step = undefined;
@@ -449,6 +492,7 @@ pub const Tree = struct {
     /// Remove the item at `key`. False if there is none (nothing changes).
     pub fn delete(t: *Tree, key: Key) Error!bool {
         if ((try t.get(key)) == null) return false;
+        t.changes +%= 1;
         var path: [format.MAX_LEVEL + 1]Step = undefined;
         const top = try t.walkDirty(key, &path);
         const leaf = path[0].node;

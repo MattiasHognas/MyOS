@@ -83,6 +83,7 @@ pub const kernel = struct {
     pub const heap = @import("kernel/heap.zig");
     pub const procfs = @import("kernel/procfs.zig");
     pub const kstack = @import("kernel/kstack.zig");
+    pub const stack_probe = @import("kernel/stack_probe.zig");
     pub const pmm = @import("kernel/pmm.zig");
     pub const process = @import("kernel/process.zig");
     pub const signal = @import("kernel/signal.zig");
@@ -102,6 +103,7 @@ pub const kernel = struct {
         pub const stack = @import("kernel/net/stack.zig");
         pub const packet = @import("kernel/net/packet.zig");
     };
+    pub const netlink = @import("kernel/netlink.zig");
     pub const random_core = @import("kernel/random_core.zig");
     pub const syscall = @import("kernel/syscall.zig");
     pub const thread = @import("kernel/thread.zig");
@@ -133,6 +135,11 @@ pub const kernel = struct {
     pub const fs = struct {
         pub const tarfs = @import("kernel/fs/tarfs.zig");
         pub const tmpfs = @import("kernel/fs/tmpfs.zig");
+        /// A directory of a filesystem as one of its own, over another's
+        /// (`subtree.zig`): the system's writable state over its image.
+        pub const subtree = @import("kernel/fs/subtree.zig");
+        /// The image and the state on a disk, by the command line.
+        pub const sysdisk = @import("kernel/fs/sysdisk.zig");
         /// FAT32 volumes, read (`fat32.zig`) and mounted (`fatfs.zig`).
         pub const fat32 = @import("kernel/fs/fat32.zig");
         pub const fatfs = @import("kernel/fs/fatfs.zig");
@@ -220,27 +227,35 @@ fn findModule(name: []const u8) ?[]const u8 {
 fn netConfigure() void {
     const stack = kernel.net.stack;
     const log_net = std.log.scoped(.net);
-    const got = stack.configure(4000);
     var line: [112]u8 = undefined;
-    if (got) {
-        log_net.info("{s} (from DHCP)", .{stack.describe(&line)});
-    } else log_net.info("no DHCP server answered: no address (the loopback one works)", .{});
-    // Then the lease is kept: renewed at its half, from anyone at seven
-    // eighths, asked for again when it runs out, renewed at once when the
-    // link comes back. The thread sleeps in between (a minute at most, in
-    // case the clock was set meanwhile; woken when the link comes back).
-    while (stack.leaseNextMs()) |next| {
-        const now = kernel.clock.nanos() / std.time.ns_per_ms;
-        if (next > now) {
-            stack.leaseWait(@min(next - now, 60_000));
-            continue;
-        }
-        switch (stack.maintainLease(4000)) {
-            .nothing, .no_answer, .renewed => {},
-            .refused, .expired => |why| log_net.info("the lease was {s}: {s}", .{
-                @tagName(why),
-                if (stack.address != 0) stack.describe(&line) else "no address",
-            }),
+    // The address is asked for, and then the lease is kept: renewed at its
+    // half, from anyone at seven eighths, asked for again when it runs
+    // out, renewed at once when the link comes back. With no answer it is
+    // asked for again and again, at growing waits (`stack.keepAddress`).
+    // The thread sleeps in between (a minute at most, in case the clock
+    // was set meanwhile; woken when the link comes back).
+    var keeper: stack.Keeper = .{};
+    var said_none = false;
+    while (true) {
+        switch (stack.keepAddress(&keeper, 4000)) {
+            .waited => {},
+            .address => {
+                log_net.info("{s} (from DHCP)", .{stack.describe(&line)});
+                said_none = false;
+            },
+            .no_answer => {
+                // (Said once, not at every ask.)
+                if (!said_none) log_net.info("no DHCP server answered: no address (the loopback one works); asking again now and then", .{});
+                said_none = true;
+            },
+            .lease => |event| switch (event) {
+                .nothing, .no_answer, .renewed => {},
+                .refused, .expired => |why| log_net.info("the lease was {s}: {s}", .{
+                    @tagName(why),
+                    if (stack.address != 0) stack.describe(&line) else "no address",
+                }),
+            },
+            .no_card => break,
         }
     }
     kernel.thread.exit();
@@ -496,10 +511,23 @@ export fn kmain() callconv(.c) noreturn {
 
 /// Second half of boot, on the boot thread's own kernel stack.
 ///
-/// Initializes the remaining subsystems in dependency order, mounts the
-/// initrd as the root filesystem, then either runs the kernel test suite
-/// (test builds) or starts `/bin/sh` and blocks for good. Never returns.
+/// Initializes the remaining subsystems (`initRest`), then either runs
+/// the kernel test suite (test builds) or starts `/bin/sh` and blocks for
+/// good. Never returns.
 fn kmainOnStack() callconv(.c) noreturn {
+    initRest();
+    // The test kernel runs an integration-test scenario (tests/kernel/)
+    // instead of the shell: on this stack, with nothing of boot under it
+    // (`initRest` has returned), so that its cases have the room a
+    // thread's stack has.
+    if (comptime build_options.is_test) @import("kernel_tests").run();
+    startUserSpace();
+}
+
+/// The subsystems in dependency order, the initrd mounted as the root
+/// filesystem. A function of its own, not inlined: its locals are not on
+/// the stack while the system (or the test suite) runs.
+noinline fn initRest() void {
     const hhdm = response(&hhdm_request).offset;
 
     const exec_file: *volatile @TypeOf(exec_file_request) = &exec_file_request;
@@ -584,11 +612,22 @@ fn kmainOnStack() callconv(.c) noreturn {
     serial.initInput(kernel.tty.input);
     idt.register(apic.IRQ_BASE + 4, serialIrq);
     apic.route(4, apic.IRQ_BASE + 4);
+}
 
-    // The test kernel runs an integration-test scenario (tests/kernel/) instead of the shell.
-    if (comptime build_options.is_test) @import("kernel_tests").run();
+/// The kernel's command line, as the bootloader's configuration gives it
+/// (`cmdline:` in limine.conf); "" if there is none.
+pub fn commandLine() []const u8 {
+    const exec_file: *volatile @TypeOf(exec_file_request) = &exec_file_request;
+    const r = exec_file.response orelse return "";
+    return std.mem.span(r.executable_file.string);
+}
 
+/// The end of boot in a kernel that is not the test kernel: the first
+/// program, then nothing more for the boot thread.
+fn startUserSpace() noreturn {
     keyboard.init();
+    // The system's image and state, if the command line names them.
+    kernel.fs.sysdisk.useAtBoot(commandLine());
     // The first program, which starts the shell and adopts orphans. It
     // keeps its reference for as long as the kernel runs.
     if (process.spawnPath("/sbin/init", .{ .argv = &.{"init"} })) |init| {

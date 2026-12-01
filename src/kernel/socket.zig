@@ -34,6 +34,8 @@ const readiness = @import("readiness.zig");
 const stack = @import("net/stack.zig");
 const kunix = @import("unix.zig");
 const knetlink = @import("netlink.zig");
+const netgrant = @import("netgrant.zig");
+const SpinLock = @import("sync/spinlock.zig").SpinLock;
 const packet = @import("net/packet.zig");
 
 const E = abi.E;
@@ -81,10 +83,24 @@ pub const Socket = struct {
     unix: ?*kunix.Unix = null,
     /// For a netlink socket: the socket itself (`netlink.zig`).
     netlink: ?*knetlink.Netlink = null,
+    /// What may still be done with it (where it may connect, send and
+    /// bind), if it carries that itself (`narrowGrant`); null: what the
+    /// process doing it may (`netgrant.zig`). Replaced only by a narrower
+    /// one that keeps it, so read without a lock.
+    grant: ?*netgrant.Grant = null,
     /// Why the last `connect` failed, for `SO_ERROR` to report once.
     pending_error: std.atomic.Value(u16) = .init(0),
     /// The last `connect` failed: shut down both ways, as Linux leaves it.
     connect_failed: std.atomic.Value(bool) = .init(false),
+    /// The address and port the last `connect` chose for this end, kept
+    /// when it failed: what `getsockname` goes on saying, as on Linux
+    /// (there the socket keeps them until it is connected anew). A
+    /// `connect` that is refused may be over before it returns (a reset
+    /// from the next machine comes back in no time), and a program that
+    /// asks for its own address right after was told 0.0.0.0, now and
+    /// then (`docs/todo.md`, 12.2: `/test/netlink`).
+    failed_addr: Ip = 0,
+    failed_port: u16 = 0,
     /// The connection ended by a reset or a timeout, and a call has said
     /// so (`recv`, `send`, `SO_ERROR`): `POLLERR` no more, reads find the
     /// end and writes `EPIPE` (Linux clears `sk_err` so).
@@ -260,7 +276,42 @@ pub fn lingerBeforeClose(s: *Socket) void {
 
 fn free(source: *readiness.Source) void {
     const s: *Socket = @fieldParentPtr("source", source);
+    if (s.grant) |g| netgrant.release(g, heap.allocator);
     heap.allocator.destroy(s);
+}
+
+var grant_lock: SpinLock = .{};
+
+/// Narrow what may be done with `s` to `rules` (`myos_socket_net`): from
+/// what may be done with it now, which is its own grant if it carries
+/// one, else `process_grant` (the caller's, held once for this call by
+/// the caller; null: all of the network). From then on the socket's
+/// grant decides, whoever holds the socket. `error.Wider` if the rules
+/// allow anything that may not be done now, `error.Invalid` for what is
+/// no rule.
+pub fn narrowGrant(s: *Socket, rules: []const netgrant.Rule, process_grant: ?*netgrant.Grant) (netgrant.Error || error{OutOfMemory})!void {
+    const new = try heap.allocator.create(netgrant.Grant);
+    errdefer heap.allocator.destroy(new);
+    const held = grant_lock.acquire();
+    defer grant_lock.release(held);
+    const old = s.grant orelse process_grant;
+    new.* = try netgrant.narrow(old, rules);
+    // The old one stays, kept by the new: a call looking at it now is
+    // safe. The socket's hold on its old grant becomes the new one's;
+    // the process's grant gets a hold of its own.
+    new.parent = old;
+    if (s.grant == null) {
+        if (process_grant) |g| _ = g.refs.fetchAdd(1, .monotonic);
+    }
+    @atomicStore(?*netgrant.Grant, &s.grant, new, .release);
+}
+
+/// Whether `action` (`netgrant.CONNECT` or `BIND`) to `addr`:`port` may
+/// be done with `s` by what it carries itself; null if it carries
+/// nothing, and the process doing it is asked.
+pub fn grantAllows(s: *Socket, action: u32, addr: u32, port: u16) ?bool {
+    const g = @atomicLoad(?*netgrant.Grant, &s.grant, .acquire) orelse return null;
+    return netgrant.allows(g, action, addr, port);
 }
 
 /// Something about the socket changed that is an edge both ways (our own
@@ -446,7 +497,11 @@ fn settle(s: *Socket) void {
     if (st.opening) return;
     if (st.failed) |why| {
         // Failed: the socket is as it was before `connect`, with the
-        // reason kept for `SO_ERROR`.
+        // reason kept for `SO_ERROR`, and its end's name for
+        // `getsockname` (written before the state says so).
+        const ends = stack.tcpEnds(cn);
+        s.failed_addr = ends.local.addr;
+        s.failed_port = ends.local.port;
         if (s.state.cmpxchgStrong(.connecting, .fresh, .acq_rel, .acquire) != null) return;
         s.connect_failed.store(true, .release);
         s.pending_error.store(@backingInt(errno(why)), .release);
@@ -672,6 +727,11 @@ pub fn localName(s: *Socket) Name {
             const ends = stack.tcpEnds(cn);
             return .{ .addr = ends.local.addr, .port = ends.local.port };
         }
+    }
+    // After a `connect` that failed: what it chose, where `bind` chose
+    // nothing.
+    if (s.connect_failed.load(.acquire)) {
+        return .{ .addr = if (s.addr != 0) s.addr else s.failed_addr, .port = if (s.port != 0) s.port else s.failed_port };
     }
     return .{ .addr = s.addr, .port = s.port };
 }

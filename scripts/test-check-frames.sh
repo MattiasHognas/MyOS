@@ -38,6 +38,16 @@ expect soft 0 '^warning .*: medium has a 3000-byte stack frame \(over 2048\)$' \
 ffffffff80000000:	sub    $0xbb8,%rsp
 ffffffff80000007:	ret'
 
+# The kernel's own code has a lower limit: the same frame fails there.
+expect kernel_code 1 '^FAIL .*: kernel.syscall.medium has a 3000-byte stack frame \(limit 2048 for the kernel' \
+'ffffffff80000000 <kernel.syscall.medium>:
+ffffffff80000000:	sub    $0xbb8,%rsp
+ffffffff80000007:	ret'
+expect kernel_code_at_limit 0 'largest in use: 2048 bytes \(arch.x86_64.vmm.edge\)' \
+'ffffffff80000000 <arch.x86_64.vmm.edge>:
+ffffffff80000000:	sub    $0x800,%rsp
+ffffffff80000007:	ret'
+
 # A called function over the hard limit fails.
 expect hard 1 '^FAIL .*: huge has a 4248-byte stack frame \(limit 4088\)' \
 'ffffffff80000000 <caller>:

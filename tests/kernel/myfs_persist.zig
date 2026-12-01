@@ -71,6 +71,10 @@ pub const Marks = struct {
     state: u64 = 0,
     gone: bool = false,
     mapped: bool = false,
+    /// The .NET program's: the last save of its settings known to be on
+    /// the disk, and the lines of its log that are (0: none).
+    net_state: u64 = 0,
+    net_log: u64 = 0,
 
     /// All of them: what the second boot knows.
     pub const all: Marks = .{ .synced = true, .deep = true, .state = STATE_SYNCED, .gone = true, .mapped = true };
@@ -88,6 +92,10 @@ pub const Marks = struct {
             m.mapped = true;
         } else if (std.mem.startsWith(u8, name, "state")) {
             m.state = std.fmt.parseInt(u64, name["state".len..], 10) catch return false;
+        } else if (std.mem.startsWith(u8, name, "nstate")) {
+            m.net_state = std.fmt.parseInt(u64, name["nstate".len..], 10) catch return false;
+        } else if (std.mem.startsWith(u8, name, "nlog")) {
+            m.net_log = std.fmt.parseInt(u64, name["nlog".len..], 10) catch return false;
         } else return false;
         return true;
     }
@@ -126,6 +134,81 @@ pub fn check(reader: anytype, marks: Marks, buf: []u8) u32 {
     // `gone`: missing, or whole.
     if (reader.contents(gone.path, buf)) |data| {
         if (data.len != gone.len or !isPrefix(gone, data)) return 7;
+    }
+    return checkNet(reader, marks, buf);
+}
+
+// ---------------------------------------------------------------------
+// The .NET program (`tests/fixtures/src/dotnet-persist/Program.cs`)
+//
+// In `NET_DIR` on the volume, as .NET programs save: `settings.json`
+// written three times, each time to `settings.json.tmp`, synced
+// (`FileStream.Flush(true)`: `fsync`) and moved over the old file
+// (`File.Move`, then with `overwrite`, then `File.Replace` with a backup,
+// `settings.bak`: `link` and `rename`); a line appended to `log.txt` and
+// synced after each save, and one more; `cache.bin` written and never
+// synced. .NET has no call that syncs a directory, so a save's mark
+// (`nstate<n>`) is printed once the log's line after it is synced, which
+// on myfs is a commit of everything before it (`docs/persistence.md`).
+//
+// The promises: `settings.json` is missing (before the first save is on
+// the disk) or one whole version, never torn, empty or a mix, and at
+// least the last one marked; `settings.bak` is missing or the second
+// version whole; `log.txt` is missing or whole lines from the first on
+// (a prefix of what was written), at least as many as were marked;
+// `cache.bin` is missing or a prefix of what was written.
+
+pub const NET_DIR = "/n";
+pub const NET_STATE = "/n/settings.json";
+pub const NET_BACKUP = "/n/settings.bak";
+pub const NET_LOG = "/n/log.txt";
+pub const NET_CACHE = "/n/cache.bin";
+pub const NET_VERSIONS = 3;
+pub const NET_LOG_LINES = 4;
+pub const NET_LINE = 32;
+pub const NET_CACHE_LEN = 20000;
+
+pub fn netStateLen(version: u64) usize {
+    return 5000 + 1000 * @as(usize, @intCast(version));
+}
+
+/// Byte `i` of what the program writes with `seed` (a version of the
+/// settings, or 9 for the cache): never 0.
+pub fn netByte(seed: u64, i: usize) u8 {
+    return @intCast((i * 31 + @as(usize, @intCast(seed)) * 7) % 251 + 1);
+}
+
+fn netIsPrefix(seed: u64, data: []const u8) bool {
+    for (data, 0..) |b, i| if (b != netByte(seed, i)) return false;
+    return true;
+}
+
+/// Byte `j` of line `k` (from 1) of the log: 31 letters and a newline.
+pub fn netLineByte(k: usize, j: usize) u8 {
+    return if (j == NET_LINE - 1) '\n' else 'a' + @as(u8, @intCast((k + j) % 26));
+}
+
+/// The .NET program's promises (see above): 0, or the number of the one
+/// broken (from 10).
+pub fn checkNet(reader: anytype, marks: Marks, buf: []u8) u32 {
+    if (reader.contents(NET_STATE, buf)) |data| {
+        var version: u64 = 1;
+        const ok = while (version <= NET_VERSIONS) : (version += 1) {
+            if (data.len == netStateLen(version) and netIsPrefix(version, data)) break true;
+        } else false;
+        if (!ok) return 10;
+        if (version < marks.net_state) return 11;
+    } else if (marks.net_state != 0) return 12;
+    if (reader.contents(NET_BACKUP, buf)) |data| {
+        if (data.len != netStateLen(2) or !netIsPrefix(2, data)) return 13;
+    }
+    if (reader.contents(NET_LOG, buf)) |data| {
+        if (data.len > NET_LOG_LINES * NET_LINE) return 14;
+        for (data, 0..) |b, i| if (b != netLineByte(i / NET_LINE + 1, i % NET_LINE)) return 14;
+        if (data.len < marks.net_log * NET_LINE) return 15;
+    } else if (marks.net_log != 0) return 16;
+    if (reader.contents(NET_CACHE, buf)) |data| {
+        if (data.len > NET_CACHE_LEN or !netIsPrefix(9, data)) return 17;
     }
     return 0;
 }

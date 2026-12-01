@@ -31,7 +31,7 @@ test "a segment with every option is read back as written; damage is refused" {
         .ts = .{ .val = 123456, .ecr = 654321 },
         .payload = "hello",
     };
-    const len = tcp.write(&buf, s, A.addr, B.addr);
+    const len = tcp.write(&buf, &s, A.addr, B.addr);
     try expectEqual(@as(usize, 20 + 20 + 5), len);
     const r = tcp.parse(buf[0..len], A.addr, B.addr).?;
     try expectEqual(s.seq, r.seq);
@@ -746,7 +746,7 @@ test "random and mutated segments at an open connection: refused or handled, its
                     };
                     if (random.uintLessThan(u8, 3) == 0) randomSack(random, &s, b.snd_una);
                     // Through the wire's form, as it would come.
-                    const len = tcp.write(&out, s, A.addr, B.addr);
+                    const len = tcp.write(&out, &s, A.addr, B.addr);
                     b.receive(n.now, tcp.parse(out[0..len], A.addr, B.addr).?);
                 },
                 // Bytes that are no segment at all, with a right checksum.
@@ -772,7 +772,7 @@ test "random and mutated segments at an open connection: refused or handled, its
                         .payload = raw[0..random.intRangeAtMost(usize, 1, 1400)],
                     };
                     if (random.boolean()) randomSack(random, &s, b.snd_una);
-                    const len = tcp.write(&out, s, A.addr, B.addr);
+                    const len = tcp.write(&out, &s, A.addr, B.addr);
                     b.receive(n.now, tcp.parse(out[0..len], A.addr, B.addr).?);
                 },
                 else => n.now += random.uintLessThan(u64, 3000),
@@ -1050,14 +1050,14 @@ test "the SACK option and SACK-permitted are read back as written; malformed SAC
     var s: tcp.Segment = .{ .src_port = 1, .dst_port = 2, .seq = 10, .ack = 20, .flags = .{ .ack = true }, .window = 100, .sack_count = 4 };
     for (&s.sack, 0..) |*b, i| b.* = .{ .left = 0xFFFF_FF00 +% @as(u32, @intCast(i)) * 1000, .right = 0xFFFF_FF00 +% @as(u32, @intCast(i)) * 1000 +% 500 };
     // Without timestamps all four fit.
-    var len = tcp.write(&buf, s, A.addr, B.addr);
+    var len = tcp.write(&buf, &s, A.addr, B.addr);
     try expectEqual(@as(usize, 20 + 36), len);
     var r = tcp.parse(buf[0..len], A.addr, B.addr).?;
     try expectEqual(@as(u8, 4), r.sack_count);
     for (s.sack, r.sack) |x, y| try expect(x.left == y.left and x.right == y.right);
     // With them, three: the header has room for no more.
     s.ts = .{ .val = 1, .ecr = 2 };
-    len = tcp.write(&buf, s, A.addr, B.addr);
+    len = tcp.write(&buf, &s, A.addr, B.addr);
     try expectEqual(@as(usize, 20 + 12 + 28), len);
     r = tcp.parse(buf[0..len], A.addr, B.addr).?;
     try expectEqual(@as(u8, 3), r.sack_count);
@@ -1065,7 +1065,7 @@ test "the SACK option and SACK-permitted are read back as written; malformed SAC
     try expectEqual(@as(u32, 1), r.ts.?.val);
     // A SYN with everything: the longest SYN header.
     const syn: tcp.Segment = .{ .src_port = 1, .dst_port = 2, .seq = 10, .flags = .{ .syn = true }, .window = 100, .mss = 1460, .wscale = 7, .ts = .{ .val = 1, .ecr = 0 }, .sack_permitted = true };
-    len = tcp.write(&buf, syn, A.addr, B.addr);
+    len = tcp.write(&buf, &syn, A.addr, B.addr);
     try expectEqual(@as(usize, 20 + 24), len);
     r = tcp.parse(buf[0..len], A.addr, B.addr).?;
     try expect(r.sack_permitted and r.mss.? == 1460 and r.wscale.? == 7 and r.ts.?.val == 1 and r.sack_count == 0);
@@ -1074,7 +1074,7 @@ test "the SACK option and SACK-permitted are read back as written; malformed SAC
     // (length) after two of padding.
     s = .{ .src_port = 1, .dst_port = 2, .seq = 10, .ack = 20, .flags = .{ .ack = true }, .window = 100, .sack_count = 1 };
     s.sack[0] = .{ .left = 500, .right = 100 }; // reversed: read as it is, judged by the connection
-    len = tcp.write(&buf, s, A.addr, B.addr);
+    len = tcp.write(&buf, &s, A.addr, B.addr);
     try expectEqual(@as(usize, 32), len);
     try expectEqual(@as(u8, 5), buf[22]);
     r = tcp.parse(buf[0..len], A.addr, B.addr).?;
@@ -1085,7 +1085,7 @@ test "the SACK option and SACK-permitted are read back as written; malformed SAC
     s.sack_count = 2;
     s.sack[0] = .{ .left = 0x0101_0101, .right = 0x0101_0101 };
     s.sack[1] = s.sack[0];
-    len = tcp.write(&buf, s, A.addr, B.addr);
+    len = tcp.write(&buf, &s, A.addr, B.addr);
     try expectEqual(@as(usize, 40), len);
     try expectEqual(@as(u8, 2), tcp.parse(buf[0..len], A.addr, B.addr).?.sack_count);
     for ([_]u8{ 2, 3, 9, 11, 17, 19, 26 }) |bad_len| {
@@ -1647,6 +1647,43 @@ test "RACK: lost once something sent after it came back, and a round trip and th
     try expect(a.in_recovery and a.isLost(una) and a.isLost(una +% mss));
     try expect(!a.isLost(una +% 2 * mss) and !a.isLost(una +% 3 * mss)); // held; sent after
     try expect(a.retries == 0);
+}
+
+test "RACK by the microsecond: a round trip of 300 us has a reordering window of 75, not a millisecond" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    var n: Net = undefined;
+    const una = try outstanding(&a, &b, &bufs, &n, 10, true);
+    defer free(&bufs);
+    var blocks: [4]tcp.SackBlock = undefined;
+    // All ten went at `t0`, and the first acknowledgment (the peer holds
+    // 2) comes 300 microseconds later, by a clock that has them: the
+    // round trip is 300 us (in milliseconds: none at all), and 0 and 1
+    // wait out a quarter of it.
+    const t0 = n.now;
+    a.clock_us = t0 * 1000 + 300;
+    sackTo(&a, t0, segBlocks(&a, una, &.{.{ 2, 3 }}, &blocks));
+    try expect(a.fine);
+    try expectEqual(@as(u64, 300), a.rack_rtt);
+    try expectEqual(@as(?u64, 300), a.min_rtt_us);
+    try expect(!a.isLost(una) and !a.in_recovery);
+    // (The timer counts milliseconds: the next one.)
+    try expectEqual(@as(?u64, t0 + 1), a.rack_deadline);
+    // Another acknowledgment 374 us after they went: not yet; at 380,
+    // the round trip and the window have gone by: lost, in the same
+    // millisecond. (By a millisecond clock they would wait a whole one.)
+    a.clock_us = t0 * 1000 + 374;
+    sackTo(&a, t0, segBlocks(&a, una, &.{.{ 2, 4 }}, &blocks));
+    try expect(!a.isLost(una) and !a.in_recovery);
+    a.clock_us = t0 * 1000 + 380;
+    sackTo(&a, t0, segBlocks(&a, una, &.{.{ 2, 5 }}, &blocks));
+    try expect(a.isLost(una) and a.in_recovery);
+    // A microsecond of another millisecond is not this call's: the
+    // millisecond's first is taken.
+    var c: Connection = a;
+    c.clock_us = (t0 + 7) * 1000 + 5;
+    try expectEqual(t0 * 1000, c.microsForTest(t0));
 }
 
 test "RACK: a segment that only came late is not sent again, and the window then waits for such" {
@@ -3151,4 +3188,67 @@ test "two window updates that say nothing else, come the wrong way round: the la
         a.receive(n.now, newer);
         try expectEqual(@as(u32, 0), a.snd_wnd);
     }
+}
+
+test "a connection its program let go of does not wait for the peer's end for ever; one still held does" {
+    var a: Connection = undefined;
+    var b: Connection = undefined;
+    var bufs: [4][]u8 = undefined;
+    try pair(8192, &a, &b, &bufs);
+    defer free(&bufs);
+    a.config.fin_timeout = 3000;
+    var n: Net = .{ .a = &a, .b = &b };
+    try handshake(&n, 1, 2);
+    // Closed and let go of: our FIN is acknowledged, and the peer, which
+    // never closes, sends none of its own.
+    a.close();
+    try n.until(.fin_wait_2, .close_wait);
+    try expectEqual(@as(?u64, null), a.fin_wait_deadline);
+    a.letGo(n.now);
+    const let_go_at = n.now;
+    try expectEqual(@as(?u64, let_go_at + 3000), a.nextDeadline());
+    // Given up when the time is over, and not before; without an error
+    // and without a word to the peer.
+    try n.until(.closed, .close_wait);
+    try expect(n.now >= let_go_at + 3000 and n.now < let_go_at + 3000 + 500);
+    try expectEqual(@as(?tcp.Error, null), a.err);
+
+    // Let go of before the FIN is acknowledged: the time runs from when
+    // it is.
+    var c: Connection = undefined;
+    var d: Connection = undefined;
+    var more: [4][]u8 = undefined;
+    try pair(8192, &c, &d, &more);
+    defer free(&more);
+    c.config.fin_timeout = 3000;
+    var m: Net = .{ .a = &c, .b = &d };
+    try handshake(&m, 3, 4);
+    c.close();
+    c.letGo(m.now);
+    try expectEqual(@as(?u64, null), c.fin_wait_deadline);
+    try m.until(.fin_wait_2, .close_wait);
+    try expect(c.fin_wait_deadline != null);
+    // The peer ends its side in time: TIME-WAIT as ever, the limit gone.
+    d.close();
+    try m.until(.time_wait, .closed);
+    try expectEqual(@as(?u64, null), c.fin_wait_deadline);
+    try m.until(.closed, .closed);
+
+    // Closed for writing but still held (a program that reads on after
+    // `shutdown`): it waits for the peer as long as the peer likes.
+    var e: Connection = undefined;
+    var f: Connection = undefined;
+    var last: [4][]u8 = undefined;
+    try pair(8192, &e, &f, &last);
+    defer free(&last);
+    e.config.fin_timeout = 3000;
+    var k: Net = .{ .a = &e, .b = &f };
+    try handshake(&k, 5, 6);
+    e.close();
+    try k.until(.fin_wait_2, .close_wait);
+    try expectEqual(@as(?u64, null), e.nextDeadline());
+    try expectEqual(@as(usize, 4), f.send("late"));
+    try k.until(.fin_wait_2, .close_wait);
+    var buf: [8]u8 = undefined;
+    try expectEqual(@as(usize, 4), e.recv(&buf));
 }

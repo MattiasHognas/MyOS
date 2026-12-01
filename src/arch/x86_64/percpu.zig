@@ -68,6 +68,9 @@ pub const PerCpu = extern struct {
     // The scheduler's (`thread.zig`).
     /// Timer ticks left of the running thread's time slice.
     slice_left: u32 = 0,
+    /// The running thread has had no tick since it got the CPU: it is not
+    /// taken from for a woken thread before its first (`thread.preemptible`).
+    fresh: bool = false,
     /// Whether this CPU takes threads from the ready queue. While it does
     /// not, it runs only the thread it started in (`idle_thread`), which
     /// halts between interrupts: the CPU is parked. Changed under the

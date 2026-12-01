@@ -22,6 +22,21 @@
 //! lock, which such a writer (the filesystem itself) may hold. The
 //! write-back thread and `sync` write them.
 //!
+//! ## Files that are only read
+//!
+//! A file that is read gets an object too, at its first `read`, and its
+//! filesystem keeps a hold on it (`cached`): a second read of the same
+//! bytes is a look in the cache and a copy, and the filesystem is not
+//! asked (Linux's page cache of files; before, every read went into the
+//! filesystem: for myfs a walk of its tree, the block's checksum and two
+//! copies, 27 to 73 times Linux's time for a cached read, measured
+//! 2026-11-30). A `write` to such a file puts its bytes in the object's
+//! page and in the filesystem at once, as for a mapped file, so the order
+//! of what reaches the disk is as it was; such an object has no dirty
+//! pages unless it is also mapped. The filesystem gives its hold up
+//! (`put`) when the file's last name goes, when it has too many, and
+//! before the volume is unmounted: the object then goes as any does.
+//!
 //! ## Pages written through mappings
 //!
 //! The rule that keeps every write through a mapping on its way to the
@@ -108,6 +123,15 @@ pub const Fs = struct {
     /// `seen` was taken: a holder found since may have written to it),
     /// take it out of the list and say true; else say false.
     forget: *const fn (fo: *FileObject, failed: bool, seen: u64) bool,
+    /// The file is being read in sequence and its pages `first .. first +
+    /// n` are likely next (`pagecache_core.Backing.Ops.ahead`): the
+    /// filesystem, which knows where on the device they lie, has those
+    /// blocks read ahead (`pagecache.prefetch`), and sets
+    /// `FileObject.ahead_end`. Called by the reader, no lock held; it
+    /// should not wait for the filesystem's lock. Null: the file's pages
+    /// are read ahead as the device sees its blocks read, in the
+    /// device's order.
+    ahead: ?*const fn (fo: *FileObject, first: u64, n: u64) void = null,
 };
 
 /// A file's object (see the top of the file).
@@ -134,6 +158,21 @@ pub const FileObject = struct {
     later: blockfs.Later = .{},
     /// The processes that have mapped it (`mappers_lock`).
     mappers: std.ArrayListUnmanaged(*proc.Process) = .empty,
+    /// The filesystem keeps a hold of its own on it, so that its pages
+    /// stay from one call to the next and from one open of the file to
+    /// the next: the filesystem's, under its lock (see "Files that are
+    /// only read" at the top of the file).
+    cached: bool = false,
+    /// It was mapped shared at some time: it may have dirty pages to
+    /// write back. The filesystem's, under its lock.
+    mapped: bool = false,
+    /// Where the file is read in sequence (`Fs.ahead`): the file's own
+    /// read-ahead, by its pages, wherever its blocks are on the device.
+    ra: core.Readahead = .{},
+    /// The pages before this one have had their blocks read ahead, or
+    /// asked for: a page filled below it finds its block ready, and its
+    /// read says nothing to the device's own look for sequences.
+    ahead_end: std.atomic.Value(u64) = .init(0),
 };
 
 /// The mappers of every object, and each process's objects
@@ -146,7 +185,7 @@ var mappers_lock: Mutex = .{};
 pub fn create(fs: *const Fs, file: *const vfs.Node, key: u64, size: u64) ?*FileObject {
     const fo = heap.allocator.create(FileObject) catch return null;
     fo.* = .{ .fs = fs, .file = file.*, .key = key, .size = .init(size) };
-    fo.obj = .{ .backing = .{ .ctx = fo, .ops = &backing_ops }, .volume = &fo.volume, .by_writers = false, .is_file = true };
+    fo.obj = .{ .backing = .{ .ctx = fo, .ops = &backing_ops }, .volume = &fo.volume, .by_writers = false, .is_file = true, .readahead = &fo.ra };
     vfs.retain(&fo.file);
     return fo;
 }
@@ -175,8 +214,16 @@ pub fn isIdle(fo: *FileObject, seen: u64) bool {
     return fo.refs.load(.acquire) == 0 and fo.revivals.load(.acquire) == seen;
 }
 
-/// Give up a hold on `fo`: through the releaser, from anywhere.
+/// Give up a hold on `fo`, from anywhere. Any hold but the last is
+/// counted down here; the last goes through the releaser, which writes
+/// the object back and lets it go (`nodeRelease`). An object its
+/// filesystem caches (`cached`) is never at its last hold in a call, so a
+/// `read` wakes no thread.
 pub fn put(fo: *FileObject) void {
+    var have = fo.refs.load(.acquire);
+    while (have > 1) {
+        have = fo.refs.cmpxchgWeak(have, have - 1, .acq_rel, .acquire) orelse return;
+    }
     blockfs.releaseLater(&fo.later, node(fo));
 }
 
@@ -261,7 +308,12 @@ pub fn writeBack(fo: *FileObject) vfs.Error!void {
 // ---------------------------------------------------------------------
 // The object as the cache sees it
 
-const backing_ops: core.Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .size = backingSize };
+const backing_ops: core.Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .size = backingSize, .unmap = unmapPage, .ahead = aheadPages };
+
+fn aheadPages(ctx: *anyopaque, first: u64, n: u64) void {
+    const fo = objectOf(ctx);
+    if (fo.fs.ahead) |f| f(fo, first, n);
+}
 
 fn objectOf(ctx: *anyopaque) *FileObject {
     return @ptrCast(@alignCast(ctx));
@@ -337,6 +389,25 @@ fn denyWrites(fo: *FileObject, offset: u64) void {
     mappers_lock.lock();
     defer mappers_lock.unlock();
     for (fo.mappers.items) |p| user_memory.denyFileWrites(p, @intFromPtr(fo), offset);
+}
+
+/// The cache wants the page `index` back (`pagecache_core.unmapOne`: it is
+/// clean, and pinned): out of every mapper's page tables, unless one of
+/// them used it since this was last asked. A write that comes meanwhile
+/// has made the page dirty first (the rule above), and the cache then
+/// keeps it; a touch after faults, and maps it again or reads it anew.
+fn unmapPage(ctx: *anyopaque, index: u64) core.Unmapped {
+    const fo = objectOf(ctx);
+    const offset = index * PAGE;
+    mappers_lock.lock();
+    defer mappers_lock.unlock();
+    var used = false;
+    for (fo.mappers.items) |p| {
+        if (user_memory.fileUsed(p, @intFromPtr(fo), offset)) used = true;
+    }
+    if (used) return .referenced;
+    for (fo.mappers.items) |p| user_memory.zapFilePage(p, @intFromPtr(fo), offset);
+    return .gone;
 }
 
 /// `fo`'s file is cut short to `size`: no fault maps a page past it from

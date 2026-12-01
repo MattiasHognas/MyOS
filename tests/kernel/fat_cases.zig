@@ -158,6 +158,9 @@ fn memoryMounted() u32 {
     if (!has("/mnt/old.txt", "hello, FAT") or vfs.lookup("/mnt/A Directory/a file with a long name.txt") != null) return 13;
     vfs.rename("/mnt/old.txt", "/mnt/A Directory/back.txt") catch return 14;
     if (!std.mem.eql(u8, helpers.vfsListing("/mnt/A Directory", &names), "back.txt")) return 15;
+    // Paths looked up before follow what changes (`fatfs.lookupCached`).
+    const followed = helpers.namesFollowChanges();
+    if (followed != 0) return 200 + followed;
     // What FAT cannot hold.
     if (vfs.link("/mnt/A Directory/back.txt", "/mnt/hard") != error.NotPermitted) return 16;
     if (vfs.symlink("/mnt/soft", "back.txt") != error.NotPermitted) return 17;
@@ -335,5 +338,17 @@ fn nvmeMounted() u32 {
     vfs.unlink("/mnt/data/written by MyOS.bin") catch return 13;
     if (freeAt("/mnt") != free0) return 14;
     if (!has("/mnt/notes.txt", "lower case, kept short\n")) return 15;
+    return 0;
+}
+
+/// The test disk's FAT32 volume mounted at /mnt (read-write), for a
+/// program to use; and unmounted again. For `onThread`.
+pub fn mountMnt() u32 {
+    fatfs.mount("nvme0n1p2", "/mnt", false) catch return 1;
+    return 0;
+}
+
+pub fn unmountMnt() u32 {
+    fatfs.unmount("/mnt") catch return 1;
     return 0;
 }

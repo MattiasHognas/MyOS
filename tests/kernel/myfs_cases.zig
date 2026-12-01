@@ -174,6 +174,9 @@ fn memoryMounted() u32 {
         if (found != 3) return 34;
     }
     if (orphan() != 0) return orphan();
+    // Paths looked up before follow what changes (`myfsfs.resolveCached`).
+    const followed = helpers.namesFollowChanges();
+    if (followed != 0) return 200 + followed;
     vfs.unlink("/mnt/l") catch return 46;
     // Unmounted: committed. Mounted again read-only: all there, nothing
     // can be changed.
@@ -190,6 +193,138 @@ fn memoryMounted() u32 {
     const f = vfs.lookup("/mnt/d/g") orelse return 54;
     defer vfs.release(&f);
     if (vfs.write(&f, 0, "x") != error.ReadOnly) return 55;
+    return 0;
+}
+
+/// A file that is read has its pages in the cache, as the file's own
+/// (`filemap.zig`, "Files that are only read"): the first read fills
+/// them from the volume, once each, and the volume's blocks they came
+/// from are not kept as the device's pages too; a second read reads
+/// nothing from anywhere; a write shows in the next read and is on the
+/// volume after a remount; a file cut short reads short; a file removed
+/// takes its pages with it. Then the kernel's memory as before.
+pub fn cachedReads() u32 {
+    const before = helpers.footprint();
+    if (!openDisk(8)) return 1;
+    defer closeDisk();
+    const r = cachedReadsMounted();
+    myfsfs.unmount("/mnt") catch {};
+    if (r != 0) return r;
+    return if (memoryBack(before)) 0 else 99;
+}
+
+/// The file at `path` read whole, `chunk` bytes a call, into `out`; how
+/// many bytes, or null.
+fn readWhole(path: []const u8, out: []u8, chunk: usize) ?usize {
+    const node = vfs.lookup(path) orelse return null;
+    defer vfs.release(&node);
+    var done: usize = 0;
+    while (done < out.len) {
+        const n = vfs.read(&node, done, out[done..][0..@min(chunk, out.len - done)]);
+        if (n == 0) break;
+        done += n;
+    }
+    return done;
+}
+
+var big_back: [40 * 4096 + 512]u8 = undefined;
+
+const CACHED_PAGES = 40;
+const CACHED_SIZE = CACHED_PAGES * 4096 + 100; // (a last page in part)
+
+noinline fn mountMnt() bool {
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return false;
+    return true;
+}
+
+noinline fn unmountOk() bool {
+    myfsfs.unmount("/mnt") catch return false;
+    return true;
+}
+
+/// (In steps, each a function of its own, with the mounts between them
+/// made from here: a mount is among the deepest paths of a kernel stack,
+/// and a step's frame is not to lie under it.)
+fn cachedReadsMounted() u32 {
+    if (!mountMnt()) return 2;
+    if (!cachedMake()) return 3;
+    // Mounted again: nothing of it is in memory.
+    if (!unmountOk()) return 4;
+    if (!mountMnt()) return 5;
+    const first = cachedFirstReads();
+    if (first != 0) return first;
+    if (!unmountOk()) return 18;
+    if (!mountMnt()) return 19;
+    return cachedAfterRemount();
+}
+
+noinline fn cachedMake() bool {
+    for (big[0..CACHED_SIZE], 0..) |*b, i| b.* = @truncate(i *% 31 +% (i >> 11));
+    return put("/mnt/big", big[0..CACHED_SIZE]);
+}
+
+noinline fn cachedFirstReads() u32 {
+    const SIZE = CACHED_SIZE;
+    const s0 = pagecache.stats();
+    // The first read, 3000 bytes a call: every page of the file filled
+    // once, and the file's pages are what stays (41 of them); the
+    // volume's data blocks do not stay as the device's pages as well
+    // (some of its tree and maps do).
+    if (readWhole("/mnt/big", &big_back, 3000) != SIZE) return 6;
+    if (!std.mem.eql(u8, big_back[0..SIZE], big[0..SIZE])) return 7;
+    const s1 = pagecache.stats();
+    if (s1.file_pages - s0.file_pages != CACHED_PAGES + 1) return 8;
+    if (s1.reads == s0.reads) return 9;
+    if (s1.pages - s0.pages >= 2 * CACHED_PAGES) return 10;
+
+    // Again, other sizes: nothing is read from the volume or the disk.
+    @memset(&big_back, 0);
+    if (readWhole("/mnt/big", &big_back, 64 * 1024) != SIZE) return 11;
+    if (!std.mem.eql(u8, big_back[0..SIZE], big[0..SIZE])) return 12;
+    if (pagecache.stats().reads != s1.reads) return 13;
+
+    // A write shows in the next read, and reaches the volume (looked at
+    // after the remount).
+    {
+        const node = vfs.lookup("/mnt/big") orelse return 14;
+        defer vfs.release(&node);
+        if ((vfs.write(&node, 3 * 4096 + 7, "written over") catch return 15) != 12) return 15;
+    }
+    @memcpy(big[3 * 4096 + 7 ..][0..12], "written over");
+    if (readWhole("/mnt/big", &big_back, 4096) != SIZE) return 16;
+    if (!std.mem.eql(u8, big_back[0..SIZE], big[0..SIZE])) return 17;
+    return 0;
+}
+
+noinline fn cachedAfterRemount() u32 {
+    const SIZE = CACHED_SIZE;
+    if (readWhole("/mnt/big", &big_back, 5000) != SIZE) return 20;
+    if (!std.mem.eql(u8, big_back[0..SIZE], big[0..SIZE])) return 21;
+
+    // Cut short: it reads short, and grown again the rest is zeroes, not
+    // what the pages held.
+    {
+        const node = vfs.lookup("/mnt/big") orelse return 22;
+        defer vfs.release(&node);
+        vfs.truncate(&node, 5 * 4096 + 10) catch return 23;
+        if (readWhole("/mnt/big", &big_back, 4096) != 5 * 4096 + 10) return 24;
+        vfs.truncate(&node, 7 * 4096) catch return 25;
+    }
+    if (readWhole("/mnt/big", &big_back, 4096) != 7 * 4096) return 26;
+    if (!std.mem.eql(u8, big_back[0 .. 5 * 4096 + 10], big[0 .. 5 * 4096 + 10])) return 27;
+    for (big_back[5 * 4096 + 10 .. 7 * 4096]) |b| if (b != 0) return 28;
+
+    // Removed: its pages go with it.
+    const with = pagecache.stats().file_pages;
+    vfs.unlink("/mnt/big") catch return 29;
+    if (vfs.lookup("/mnt/big") != null) return 30;
+    // (Let go of by the releaser thread, a moment later.)
+    if (with < 7) return 31;
+    var tries: usize = 0;
+    while (pagecache.stats().file_pages + 7 > with) : (tries += 1) {
+        if (tries == 200) return 32;
+        timer.sleepTicks(1);
+    }
     return 0;
 }
 
@@ -333,26 +468,43 @@ var workers_done: Atomic(usize) = .init(0);
 var worker_data: [WORKERS][600]u8 = undefined;
 var worker_got: [WORKERS][600]u8 = undefined;
 
+/// (What a worker does is in functions of their own, `workOne` and
+/// `moveAway`, with their paths formatted in their frames: this one is
+/// under all of them, which go deep into myfs.)
 fn worker() void {
     defer _ = workers_done.fetchAdd(1, .release);
     const me = next_worker.fetchAdd(1, .monotonic);
     if (me >= WORKERS) return fail(1);
-    var path: [64]u8 = undefined;
-    const own = std.fmt.bufPrint(&path, "/mnt/w{d}", .{me}) catch return fail(1);
-    vfs.mkdir(own) catch return fail(2);
+    if (ownDirectory(me)) |code| return fail(code);
     for (0..FILES) |i| {
         for (&worker_data[me], 0..) |*x, j| x.* = @truncate(me * 31 + i * 7 + j);
         if (workOne(me, i, false)) |code| return fail(code);
         if (workOne(me, i, true)) |code| return fail(code);
         if (i % 2 == 1) {
-            var other: [64]u8 = undefined;
-            const from = std.fmt.bufPrint(&other, "/mnt/shared/w{d}-f{d}", .{ me, i }) catch return fail(9);
-            const to = std.fmt.bufPrint(&path, "/mnt/w{d}/moved{d}", .{ me, i }) catch return fail(10);
-            vfs.rename(from, to) catch return fail(11);
-            const gone = std.fmt.bufPrint(&other, "/mnt/w{d}/f{d}", .{ me, i }) catch return fail(12);
-            vfs.unlink(gone) catch return fail(13);
+            if (moveAway(me, i)) |code| return fail(code);
         }
     }
+}
+
+/// Worker `me`'s directory, made. Null, or a failing check.
+noinline fn ownDirectory(me: usize) ?u32 {
+    var path: [64]u8 = undefined;
+    const own = std.fmt.bufPrint(&path, "/mnt/w{d}", .{me}) catch return 1;
+    vfs.mkdir(own) catch return 2;
+    return null;
+}
+
+/// File `i` of worker `me` in the shared directory moved into its own,
+/// and its own file `i` removed. Null, or a failing check.
+noinline fn moveAway(me: usize, i: usize) ?u32 {
+    var path: [64]u8 = undefined;
+    var other: [64]u8 = undefined;
+    const from = std.fmt.bufPrint(&other, "/mnt/shared/w{d}-f{d}", .{ me, i }) catch return 9;
+    const to = std.fmt.bufPrint(&path, "/mnt/w{d}/moved{d}", .{ me, i }) catch return 10;
+    vfs.rename(from, to) catch return 11;
+    const gone = std.fmt.bufPrint(&other, "/mnt/w{d}/f{d}", .{ me, i }) catch return 12;
+    vfs.unlink(gone) catch return 13;
+    return null;
 }
 
 /// File `i` of worker `me`, in its own directory or the shared one:
@@ -507,6 +659,8 @@ fn recordEvent(_: *anyopaque, event: recorder.Event) void {
     helpers.printRecord("MYOS_MYFS_REC", event);
 }
 
+const NET_PROGRAM = "/fixtures/dotnet-persist-static";
+
 var persist_recorder: recorder.Recorder = undefined;
 var persist_dev: BlockDevice = undefined;
 var persist_dummy: u8 = 0;
@@ -523,9 +677,14 @@ pub fn persistWrite() void {
     serial.puts("MYOS_MYFS_REC BEGIN\n");
     myfsfs.mountDevice(&persist_dev, "/mnt", false) catch return serial.puts("MYOS_MYFS_REC END\nMYOS_MYFS_PERSIST_WROTE nomount\n");
     const code = helpers.runProgramArgs("/test/myfs_persist", &.{ "/test/myfs_persist", "write" }, &.{}) orelse 255;
+    // And a .NET program that saves as .NET programs do, if it was built
+    // (`tests/fixtures/src/dotnet-persist`): its writes are in the same
+    // record, and its promises are checked with the others.
+    const net: ?u64 = if (helpers.haveFixtures(&.{"dotnet-persist-static"})) helpers.runProgramArgs(NET_PROGRAM, &.{ "dotnet-persist", "write", "/mnt/n" }, &.{}) orelse 255 else null;
     serial.puts("MYOS_MYFS_REC END\n");
     var line: [64]u8 = undefined;
     serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_WROTE {d}\n", .{code}) catch unreachable);
+    if (net) |n| serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_NET_WROTE {d}\n", .{n}) catch unreachable);
 }
 
 /// The second boot: the volume mounted (orphans of the first freed, if
@@ -534,7 +693,158 @@ pub fn persistWrite() void {
 pub fn persistRead() void {
     myfsfs.mount("nvme0n1p4", "/mnt", false) catch return serial.puts("MYOS_MYFS_PERSIST_READ nomount\n");
     const code = helpers.runProgramArgs("/test/myfs_persist", &.{ "/test/myfs_persist", "read" }, &.{}) orelse 255;
+    const net: ?u64 = if (helpers.haveFixtures(&.{"dotnet-persist-static"})) helpers.runProgramArgs(NET_PROGRAM, &.{ "dotnet-persist", "read", "/mnt/n" }, &.{}) orelse 255 else null;
     myfsfs.unmount("/mnt") catch return serial.puts("MYOS_MYFS_PERSIST_READ nounmount\n");
     var line: [64]u8 = undefined;
     serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_READ {d}\n", .{code}) catch unreachable);
+    if (net) |n| serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_NET_READ {d}\n", .{n}) catch unreachable);
+}
+
+// ---------------------------------------------------------------------
+// A file in pieces, read ahead by its extents (`myfsfs.objectAhead`) or
+// by its chain (`fatfs.objectAhead`)
+
+const PIECES_BLOCKS = 512;
+
+const fatfs = kernel_root.kernel.fs.fatfs;
+
+/// The volume the files in pieces are on: the test disk's myfs partition,
+/// or its FAT32 one.
+var pieces_on_fat = false;
+
+noinline fn piecesMount() bool {
+    if (pieces_on_fat) fatfs.mount("nvme0n1p2", "/mnt", false) catch return false else myfsfs.mount("nvme0n1p4", "/mnt", false) catch return false;
+    return true;
+}
+
+noinline fn piecesUnmount() bool {
+    if (pieces_on_fat) fatfs.unmount("/mnt") catch return false else myfsfs.unmount("/mnt") catch return false;
+    return true;
+}
+
+/// What the disk was asked for a file read cold: requests, and blocks
+/// read ahead. (Not locals of the functions below: a volume is mounted
+/// and read under them, deep.)
+const ColdRead = struct { requests: u64 = 0, ahead: u64 = 0 };
+var cold_whole: ColdRead = .{};
+var cold_pieces: ColdRead = .{};
+var cold_odd: ColdRead = .{};
+
+noinline fn diskAsked() ColdRead {
+    const s = pagecache.stats();
+    return .{ .requests = s.read_requests, .ahead = s.readahead_pages };
+}
+
+/// The file at `path` (`PIECES_BLOCKS` blocks, block `i` full of the byte
+/// `i`) read from its start: whether it is as written; what the disk was
+/// asked for it in `out`.
+noinline fn readWhole512(path: []const u8, out: *ColdRead) bool {
+    const n = vfs.lookup(path) orelse return false;
+    defer vfs.release(&n);
+    const before = diskAsked();
+    const piece = big[0 .. 64 * 1024];
+    var at: usize = 0;
+    while (at < PIECES_BLOCKS * 4096) : (at += piece.len) {
+        if ((vfs.readChecked(&n, at, piece) catch return false) != piece.len) return false;
+        for (0..piece.len / 4096) |i| {
+            const want: u8 = @truncate(at / 4096 + i);
+            if (piece[i * 4096] != want or piece[i * 4096 + 4095] != want) return false;
+        }
+    }
+    const after = diskAsked();
+    out.* = .{ .requests = after.requests - before.requests, .ahead = after.ahead - before.ahead };
+    return true;
+}
+
+/// `readWhole512` with nothing of the volume in memory.
+fn coldRead(path: []const u8, out: *ColdRead) bool {
+    if (!piecesUnmount()) return false;
+    _ = pagecache.dropAll();
+    if (!piecesMount()) return false;
+    return readWhole512(path, out);
+}
+
+noinline fn writeBlocks(path: []const u8, first: usize, count: usize, fill: ?usize) bool {
+    const node = vfs.lookup(path) orelse (vfs.create(path) catch return false);
+    defer vfs.release(&node);
+    const block = read_buf[0..4096];
+    for (first..first + count) |i| {
+        @memset(block, @truncate(fill orelse i));
+        if ((vfs.write(&node, i * 4096, block) catch return false) != 4096) return false;
+    }
+    return true;
+}
+
+/// Three files of 2 MiB on the test disk's volume: one written in one go;
+/// one in pieces of 16 blocks with 128 blocks of another file after each;
+/// one block by block in turns with another, so it has every other block.
+/// Each read from its start, cold: the one in pieces is read ahead as far
+/// as the file goes and in a request or two a piece, where the device's
+/// look for sequences read on past each piece (193 requests and 1920
+/// blocks for its 512, measured before); the one of single blocks is not
+/// read a request a block. For `onThread`.
+pub fn readAheadByFile() u32 {
+    pieces_on_fat = false;
+    return readAheadChecks();
+}
+
+/// The same on the FAT32 volume, whose chains are what the extents are
+/// there (`fatfs.objectAhead`); without the file of every other block
+/// (its clusters are an eighth of a page: every page of the device holds
+/// some of both files).
+pub fn readAheadByFileFat() u32 {
+    pieces_on_fat = true;
+    defer pieces_on_fat = false;
+    return readAheadChecks();
+}
+
+fn readAheadChecks() u32 {
+    if (!piecesMount()) return 1;
+    var failed = piecesMade();
+    if (failed == 0) failed = piecesRead();
+    piecesGone();
+    if (!piecesUnmount()) return 60;
+    _ = pagecache.dropAll();
+    return failed;
+}
+
+noinline fn piecesGone() void {
+    vfs.unlink("/mnt/whole") catch {};
+    vfs.unlink("/mnt/pieces") catch {};
+    vfs.unlink("/mnt/filler") catch {};
+    vfs.unlink("/mnt/odd") catch {};
+    vfs.unlink("/mnt/even") catch {};
+}
+
+fn piecesMade() u32 {
+    if (!writeBlocks("/mnt/whole", 0, PIECES_BLOCKS, null)) return 3;
+    for (0..PIECES_BLOCKS / 16) |p| {
+        if (!writeBlocks("/mnt/pieces", p * 16, 16, null)) return 6;
+        if (!writeBlocks("/mnt/filler", p * 128, 128, 0)) return 7;
+    }
+    if (!pieces_on_fat) {
+        for (0..PIECES_BLOCKS) |i| {
+            if (!writeBlocks("/mnt/odd", i, 1, null) or !writeBlocks("/mnt/even", i, 1, null)) return 10;
+        }
+    }
+    vfs.syncAt("/mnt") catch return 11;
+    return 0;
+}
+
+fn piecesRead() u32 {
+    if (!coldRead("/mnt/whole", &cold_whole)) return 20;
+    if (!coldRead("/mnt/pieces", &cold_pieces)) return 21;
+    // (The volume's own blocks are read too: a FAT's table and its
+    // directories are more of them.)
+    const own: u64 = if (pieces_on_fat) 192 else 64;
+    if (cold_whole.ahead > PIECES_BLOCKS + own or cold_whole.requests > 48 + own / 4) return 30;
+    // In pieces: its blocks and no others, a request or two a piece.
+    if (cold_pieces.ahead > PIECES_BLOCKS + own) return 31;
+    if (cold_pieces.requests > 3 * (PIECES_BLOCKS / 16) + own / 4) return 32;
+    if (pieces_on_fat) return 0;
+    if (!coldRead("/mnt/odd", &cold_odd)) return 22;
+    // Every other block: with the blocks between, in a few requests.
+    if (cold_odd.ahead > 2 * PIECES_BLOCKS + 64) return 33;
+    if (cold_odd.requests > PIECES_BLOCKS / 4) return 34;
+    return 0;
 }

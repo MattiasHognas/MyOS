@@ -581,6 +581,52 @@ pub const erofs = kernel_root.kernel.fs.erofs;
 /// The VFS, for what a test reads through it.
 pub const Vfs = vfs;
 
+fn vfsHas(path: []const u8) bool {
+    const n = kernel_root.kernel.vfs.lookup(path) orelse return false;
+    kernel_root.kernel.vfs.release(&n);
+    return true;
+}
+
+/// What a path names follows every change, on a filesystem that keeps
+/// the paths it has looked up (`blockfs.Names`): in the directory `/mnt`,
+/// a name that is not there (asked twice), made, written, renamed away
+/// (the old name asked first), a directory made and removed, the file
+/// removed, made again. Each asked twice, so that the second answer is
+/// one that was kept. Returns 0, or the first failing check.
+pub fn namesFollowChanges() u32 {
+    const kvfs = kernel_root.kernel.vfs;
+    const a = "/mnt/names-a.txt";
+    const b = "/mnt/names-b.txt";
+    const d = "/mnt/names-d";
+    if (vfsHas(a) or vfsHas(a)) return 1;
+    var m: kvfs.Meta = undefined;
+    if (kvfs.metaAt(a, &m)) return 2;
+    {
+        const n = kvfs.create(a) catch return 3;
+        defer kvfs.release(&n);
+        if ((kvfs.write(&n, 0, "12345") catch return 4) != 5) return 4;
+    }
+    if (!vfsHas(a) or !vfsHas(a) or kvfs.isDirectory(a)) return 5;
+    if (vfsHas(b)) return 6;
+    kvfs.rename(a, b) catch return 7;
+    if (vfsHas(a) or vfsHas(a) or !vfsHas(b) or !vfsHas(b)) return 8;
+    if (kvfs.isDirectory(d) or kvfs.isDirectory(d)) return 9;
+    kvfs.mkdir(d) catch return 10;
+    if (!kvfs.isDirectory(d) or !kvfs.isDirectory(d) or vfsHas(d)) return 11;
+    kvfs.rmdir(d) catch return 12;
+    if (kvfs.isDirectory(d) or kvfs.isDirectory(d)) return 13;
+    kvfs.unlink(b) catch return 14;
+    if (vfsHas(b) or vfsHas(b) or kvfs.metaAt(b, &m)) return 15;
+    {
+        const n = kvfs.create(a) catch return 16;
+        kvfs.release(&n);
+    }
+    if (!vfsHas(a) or !vfsHas(a)) return 17;
+    kvfs.unlink(a) catch return 18;
+    if (vfsHas(a)) return 19;
+    return 0;
+}
+
 /// The whole of the file at `path` (no links followed), read through the
 /// VFS in pieces of `piece` bytes into `buf`; null if there is none, it
 /// does not fit, or a read fails.
@@ -2586,6 +2632,13 @@ pub fn networkNoAddress() u32 {
     if (!loopbackWorks()) return 11;
     const card = netdev.first() != null;
     if (card and !stack.ping(host, 0x4d59, 21, 2000)) return 12;
+    // A neighbour that does not answer ARP (an address nobody has): the
+    // datagram is lost and reported sent, as on Linux; not "no route".
+    if (card) {
+        const dropped = stack.stats.dropped;
+        stack.udpSendFrom(u, ip(10, 0, 2, 99), 9, "x") catch return 15;
+        if (stack.stats.dropped == dropped) return 16;
+    }
     // No gateway: the subnet only.
     stack.setAddress(ip(10, 0, 2, 15), ip(255, 255, 255, 0), 0);
     if (stack.udpSendFrom(u, ip(192, 0, 2, 1), 9, "x")) |_| return 13 else |e| if (e != error.NoRoute and e != error.NoDevice) return 13;
@@ -2636,6 +2689,7 @@ pub fn networkTcp() u32 {
     // TIME-WAIT is a minute: the connection closed here would be freed
     // in the middle of a later case, which counts memory. A moment, here.
     stack.tcp_config.time_wait = 200;
+    stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer stack.tcp_config = .{};
 
     // Listening before anything else: the host's caller has been trying
@@ -2882,6 +2936,7 @@ pub fn networkRxStream() u32 {
     const stack = kernel_root.kernel.net.stack;
     const host = kernel_root.kernel.net.packet.ip(10, 0, 2, 2);
     stack.tcp_config.time_wait = 200; // (as in `networkTcp`)
+    stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer stack.tcp_config = .{};
     const cn = stack.tcpConnect(host, port, 5000) catch return 2;
     defer stack.tcpClose(cn);
@@ -2943,10 +2998,18 @@ pub fn networkLinkChange() u32 {
     defer stack.setAddress(ip(10, 0, 2, 15), ip(255, 255, 255, 0), host);
     if (!stack.ping(host, 0x4d59, 40, 2000)) return 4;
     stack.tcp_config.time_wait = 200; // (as in `networkTcp`)
+    stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer stack.tcp_config = .{};
     const cn = stack.tcpConnect(host, port, 5000) catch return 5;
     defer stack.tcpClose(cn);
     const changes = virtio_net.stats.link_changes;
+    // A netlink socket that listens for links (`RTMGRP_LINK`, what .NET's
+    // NetworkChange opens): told when the link goes down, and when it is
+    // up again.
+    const knetlink = kernel_root.kernel.netlink;
+    const listener = knetlink.create(false) catch return 28;
+    defer knetlink.destroy(listener);
+    knetlink.bind(listener, 0, 0x1, 1) catch return 29;
     stack.tcpWrite(cn, "link-cycle 1000\n", 5000) catch return 6;
 
     // Down: the device says so by its interrupt.
@@ -2985,6 +3048,17 @@ pub fn networkLinkChange() u32 {
     if (!stack.linkIsUp()) return 16;
     const up_ms = clock.nanos() / std.time.ns_per_ms;
     if (virtio_net.stats.link_changes != changes + 2) return 17;
+    // The listener was told of both: two RTM_NEWLINK for eth0, the first
+    // without IFF_RUNNING, the second with it, each saying that it and
+    // IFF_LOWER_UP changed.
+    for ([_]bool{ false, true }) |running| {
+        var message: [128]u8 = undefined;
+        const got_told = knetlink.recv(listener, &message, true, false) catch return 30;
+        if (got_told.n < 32 or std.mem.readInt(u16, message[4..6], .little) != 16) return 31;
+        if (std.mem.readInt(i32, message[20..24], .little) != 2) return 32;
+        const flags = std.mem.readInt(u32, message[24..28], .little);
+        if ((flags & 0x40 != 0) != running or std.mem.readInt(u32, message[28..32], .little) != 0x10040) return 33;
+    }
     if (!stack.lease_verify) return 18; // the lease to be renewed now
     // Everything back from the echo server: sent again when the link came
     // back, before the timer's next try.
@@ -3022,6 +3096,7 @@ pub fn networkKeepalive() u32 {
     const port = std.fmt.parseInt(u16, port_text, 10) catch return 1;
     useQemuAddress();
     stack.tcp_config.time_wait = 200; // (as in `networkTcp`)
+    stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer stack.tcp_config = .{};
     const host = ip(10, 0, 2, 2);
     const cn = stack.tcpOpen(host, port, 0) catch return 2;
@@ -3306,6 +3381,31 @@ pub fn networkDhcpLease() u32 {
     if (stack.address != 0 or stack.lease != null) return 51;
     if (stack.release()) return 52;
     if (!stack.configure(3000) or stack.address != qemu) return 53;
+
+    // Kept (`stack.keepAddress`, the boot thread's steps): with no lease
+    // and nobody answering, DHCP is asked again, after a wait that
+    // doubles (50 and 100 ms here); the answer is taken when one comes.
+    stack.discover_wait_ms = 50;
+    defer stack.discover_wait_ms = 4000;
+    stack.clearAddress();
+    stack.dhcp_deaf = true;
+    var keeper: stack.Keeper = .{};
+    if (stack.keepAddress(&keeper, 200) != .no_answer or keeper.unanswered != 1) return 60;
+    var before = clock.nanos();
+    if (stack.keepAddress(&keeper, 200) != .no_answer or keeper.unanswered != 2) return 61;
+    if (clock.nanos() - before < (50 + 200 - 20) * std.time.ns_per_ms) return 62; // it waited, then asked
+    stack.dhcp_deaf = false;
+    before = clock.nanos();
+    if (stack.keepAddress(&keeper, 3000) != .address or keeper.unanswered != 0) return 63;
+    if (clock.nanos() - before < (100 - 20) * std.time.ns_per_ms) return 64; // twice the wait
+    if (stack.address != qemu or stack.lease == null) return 65;
+    // With a lease there is nothing to ask: its next step is waited for
+    // (not here: it is half the lease away). An address set by hand is
+    // left alone, and looked at again after a while.
+    const by_hand = ip(10, 0, 2, 99);
+    stack.setAddress(by_hand, ip(255, 255, 255, 0), ip(10, 0, 2, 2));
+    if (stack.keepAddress(&keeper, 200) != .waited or stack.address != by_hand or stack.lease != null) return 66;
+    if (!stack.configure(3000) or stack.address != qemu) return 67;
     return 0;
 }
 
@@ -4698,6 +4798,13 @@ pub fn swapgsFences() u32 {
 /// with no lock left held; only the boot CPU runs threads, and time
 /// advances once per tick however many CPUs there are. The other CPUs must
 /// be parked (`setOthersParked`). Must be called with interrupts on. Returns 0, or the number of the first failing check.
+/// What `cpuChecks` saw of its sleep of ten ticks, for the report of its
+/// checks 9 and 10: how long it took by the ticks and by the HPET, the
+/// CPU whose timer interrupt ended it and how long after the tick that
+/// interrupt came, the CPU the sleeper woke on, and the rate the CPUs'
+/// timers were measured at.
+pub var cpu_sleep_seen: struct { ticks: u64 = 0, ms: u64 = 0, fired_on: usize = 0, fired_late_us: u64 = 0, woke_on: usize = 0, apic_per_ms: u64 = 0 } = .{};
+
 pub fn cpuChecks(want: usize) u32 {
     if (!interruptsOn()) return 1;
     const n = percpu.count();
@@ -4774,6 +4881,14 @@ pub fn cpuChecks(want: usize) u32 {
     timer.sleepTicks(10);
     const ticks = timer.now() - t0;
     const ms = (hpet.nanos() - ns0) / 1_000_000;
+    cpu_sleep_seen = .{
+        .ticks = ticks,
+        .ms = ms,
+        .fired_on = timer.fired_on,
+        .fired_late_us = timer.fired_late_ns / 1000,
+        .woke_on = percpu.current().id,
+        .apic_per_ms = apic.ticks_per_ms,
+    };
     if (ticks < 10 or ticks > 13) return 9;
     if (ms < 100 or ms > 100 + 10 * 5) return 10; // 10 ms a tick: nobody else advanced it
     for (0..n) |i| {
@@ -6061,6 +6176,137 @@ fn latencySleeper() void {
     signalDone(&lat_done, &done_queue);
 }
 
+var third_stop: Atomic(bool) = .init(false);
+var third_done: usize = 0;
+var third_go: [2]bool = .{ false, false };
+var third_queue: WaitQueue = .{};
+var third_ran_at: [2]u64 = .{ 0, 0 };
+var third_ran_ticks: u64 = 0;
+var third_next: Atomic(usize) = .init(0);
+
+fn thirdSpinner() void {
+    while (!third_stop.load(.acquire)) std.atomic.spinLoopHint();
+    signalDone(&third_done, &done_queue);
+}
+
+/// Waits to be told, says when it then ran, and ends.
+fn thirdWoken() void {
+    const me = third_next.fetchAdd(1, .monotonic);
+    {
+        const held = test_lock.acquire();
+        defer test_lock.release(held);
+        while (!third_go[me]) third_queue.wait(&test_lock);
+    }
+    if (me == 1) third_ran_ticks = percpu.current().ticks;
+    third_ran_at[me] = clock.nanos();
+    signalDone(&third_done, &done_queue);
+}
+
+fn thirdTell(i: usize) void {
+    const held = test_lock.acquire();
+    defer test_lock.release(held);
+    third_go[i] = true;
+    _ = third_queue.wakeAll();
+}
+
+/// A thread woken right after a third one took the CPU from a busy
+/// thread for a moment does not wait the busy thread's slice out. On CPU
+/// 1 (every thread here is kept to it; this one to CPU 0): a spinner, a
+/// first sleeper woken once the spinner has run one tick of its slice (it
+/// takes the CPU, and ends), then a second woken as soon as the spinner
+/// is back. The spinner must be back with what was left of its slice,
+/// not a new one, and the second must run when CPU 1 has taken two ticks
+/// at most (the spinner's first, which it is left, and the next): it
+/// used to wait the four or five of a new slice, the spinner having "not
+/// run a tick yet" when it was woken, with nobody to ask again after.
+/// Needs two CPUs (0 without them). Returns 0, or the first failing check.
+pub fn wokenAfterThird() u32 {
+    if (percpu.count() < 2 or thread.isParked(1) or thread.isParked(0)) return 0;
+    // A few tries: this thread, on CPU 0, says when CPU 1's ticks begin to
+    // count, and a host that stops CPU 0 just then (a virtual CPU waiting
+    // for a real one) makes them more than they were; so does a thread of
+    // the kernel's that is given CPU 1 in between. What this guards
+    // against waited four or five ticks every time.
+    var failed: u32 = 0;
+    for (0..5) |_| {
+        failed = wokenAfterThirdOnce();
+        if (failed != 7) break;
+        kernel_root.print("  woken after a third thread: ran after {d} ticks of CPU 1; again\n", .{third_waited});
+    }
+    return failed;
+}
+
+var third_waited: u64 = 0;
+
+fn wokenAfterThirdOnce() u32 {
+    const mine = thread.affinityOf(thread.current());
+    thread.setAffinity(thread.current(), 1 << 0);
+    thread.moveIfNotAllowed();
+    defer thread.setAffinity(thread.current(), mine);
+    // (Slices are counted by ticks, and a thread alone on a CPU takes none.)
+    const no_tick = timer.no_tick_when_alone;
+    @atomicStore(bool, &timer.no_tick_when_alone, false, .monotonic);
+    defer @atomicStore(bool, &timer.no_tick_when_alone, no_tick, .monotonic);
+    third_stop.store(false, .release);
+    third_done = 0;
+    third_go = .{ false, false };
+    third_ran_at = .{ 0, 0 };
+    third_next.store(0, .monotonic);
+    const one = percpu.get(1);
+    var failed: u32 = 0;
+    const spinner = thread.create(thirdSpinner, null) catch return 1;
+    spinner.affinity = 1 << 1;
+    thread.start(spinner);
+    var started: usize = 1;
+    for (0..2) |_| {
+        const t = thread.create(thirdWoken, null) catch break;
+        t.affinity = 1 << 1;
+        thread.start(t);
+        started += 1;
+    }
+    if (started != 3) failed = 2;
+    // The two sleepers wait, and the spinner has run two ticks of a slice.
+    const until = clock.nanos() + 3 * std.time.ns_per_s;
+    while (failed == 0) {
+        const ready = third_next.load(.monotonic) == 2 and @atomicLoad(?*anyopaque, &one.thread, .monotonic) == @as(?*anyopaque, @ptrCast(spinner));
+        const left = @atomicLoad(u32, &one.slice_left, .monotonic);
+        if (ready and left == thread.SLICE_TICKS - 1) break;
+        if (clock.nanos() > until) failed = 3;
+        std.atomic.spinLoopHint();
+    }
+    if (failed == 0) {
+        thirdTell(0); // the third: takes the CPU from the spinner, and ends
+        while (third_ran_at[0] == 0 or @atomicLoad(?*anyopaque, &one.thread, .monotonic) != @as(?*anyopaque, @ptrCast(spinner))) {
+            if (clock.nanos() > until) {
+                failed = 4;
+                break;
+            }
+            std.atomic.spinLoopHint();
+        }
+    }
+    if (failed == 0) {
+        // Back to what was left (a tick may have passed: less, never a new slice).
+        if (@atomicLoad(u32, &one.slice_left, .monotonic) >= thread.SLICE_TICKS) failed = 5;
+        const told = @atomicLoad(u64, &one.ticks, .monotonic);
+        thirdTell(1);
+        while (third_ran_at[1] == 0) {
+            if (clock.nanos() > until) {
+                failed = 6;
+                break;
+            }
+            std.atomic.spinLoopHint();
+        }
+        // (Counted in the ticks CPU 1 took meanwhile: the spinner had two at most.)
+        third_waited = third_ran_ticks -| told;
+        if (failed == 0 and third_waited > 2) failed = 7;
+    }
+    third_stop.store(true, .release);
+    thirdTell(0);
+    thirdTell(1);
+    waitForDone(&third_done, started, &done_queue);
+    return failed;
+}
+
 /// With a spinning thread on every CPU, a thread that sleeps 2 ticks over
 /// and over: returns the most ticks it took to be running again after its
 /// timer fired. Without preemption on wake-up that is up to a time slice.
@@ -6458,6 +6704,7 @@ pub fn tcpSynCookies() u32 {
     const stack = kernel_root.kernel.net.stack;
     const ip = kernel_root.kernel.net.packet.ip;
     stack.tcp_config.time_wait = 200; // (as in `networkTcp`)
+    stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer stack.tcp_config = .{};
     if (!networkTcpSettled()) return 1;
     const memory = heap.stats().bytes_in_use;
@@ -6900,6 +7147,7 @@ pub fn tcpConcurrency() u32 {
     const config = stack.tcp_config;
     const half_open = stack.tcp_half_open_limit;
     stack.tcp_config.time_wait = 100;
+    stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     stack.tcp_config.rto_initial = 100;
     stack.tcp_config.syn_retries = 2;
     stack.tcp_config.keep_idle = 30;
@@ -7585,6 +7833,26 @@ pub fn pageCacheNvmeRuns() u32 {
             }
         }
         if (!overlapped) return 16;
+        // One thread with several commands in flight: every other page
+        // read first (plainly: nothing read ahead with it), then all of
+        // them asked for at once, so the sixteen
+        // between are sixteen requests waiting together; an I/O thread
+        // takes eight, starts them all and then waits for each (it had
+        // one in flight, so two threads had two: `docs/todo.md`, 11.4).
+        _ = pagecache.dropAll();
+        for (0..RUN_PAGES / 2) |p| {
+            _ = pagecache.readPlain(o, (RUN_FIRST + 2 * p) * CACHE_PAGE, buf[2 * p * CACHE_PAGE ..][0..CACHE_PAGE]) catch return 23;
+        }
+        nvme.resetPeakInFlight();
+        const started_before = pagecache.stats().started;
+        pagecache.prefetch(o, RUN_FIRST, RUN_PAGES);
+        @memset(buf, 0);
+        for (0..RUN_PAGES) |p| {
+            _ = pagecache.read(o, (RUN_FIRST + p) * CACHE_PAGE, buf[p * CACHE_PAGE ..][0..CACHE_PAGE]) catch return 24;
+        }
+        if (!isDiskPattern(buf, RUN_FIRST * 8, 21)) return 25;
+        if (pagecache.stats().started < started_before + 8) return 26;
+        if (nvme.ioStats().peak_in_flight < 8) return 27;
         // Put back.
         _ = pagecache.write(o, RUN_FIRST * CACHE_PAGE, saved) catch return 17;
         pagecache.sync(o) catch return 18;

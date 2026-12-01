@@ -46,8 +46,14 @@ pub const REGION_START: usize = 0xFFFF_C000_0000_0000;
 /// Maximum number of kernel stacks, and so of threads.
 pub const MAX_STACKS = 4096;
 
-/// `record` warns when a stack was used beyond this many bytes (three quarters).
-pub const WARN_BYTES = STACK_SIZE / 4 * 3;
+/// `record` warns when a stack was used beyond this many bytes, and the
+/// test runs fail past it (`MYOS_STACK_PEAK`): 10 KiB of the 16. The
+/// deepest paths of the Debug test runs reach about 8.5 KiB (measured
+/// 2026-11-30, docs/testing.md); an interrupt that preempts a thread
+/// there adds about a kilobyte (the switch is made on the thread's
+/// stack). More than that is new depth, to be found (`-Dstack-probe`)
+/// and taken out before it adds up.
+pub const WARN_BYTES = 10 * 1024;
 /// What every word of a fresh stack holds when usage is measured.
 const FILL: u64 = 0x5AFE_57AC_5AFE_57AC;
 
@@ -141,7 +147,21 @@ noinline fn noteDepthHere() void {
     const depth = top - at;
     if (depth > STACK_SIZE or depth <= @atomicLoad(usize, &deepest.depth, .monotonic)) return;
     @atomicStore(usize, &deepest.depth, depth, .monotonic);
-    deepest.n = @import("debug/backtrace.zig").capture(at, &deepest.frames);
+    // The chain, walked up this stack only, from here to its top, which
+    // is all mapped: not with `backtrace.capture`, whose look at the page
+    // tables for each frame would make this, at the deepest point there
+    // is, deeper still (it was the deepest point of the test runs).
+    var fp = at;
+    var n: usize = 0;
+    while (n < deepest.frames.len and fp >= at and fp + 16 <= top and fp % 8 == 0) {
+        const frame: *const [2]u64 = @ptrFromInt(fp);
+        if (frame[1] == 0) break;
+        deepest.frames[n] = frame[1];
+        n += 1;
+        if (frame[0] <= fp) break;
+        fp = frame[0];
+    }
+    deepest.n = n;
 }
 
 /// Allocate a smaller stack of `pages` pages (at most `STACK_PAGES`), for a

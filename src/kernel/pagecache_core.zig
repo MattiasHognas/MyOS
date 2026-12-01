@@ -100,6 +100,14 @@ pub const IoError = error{ OutOfRange, BadBuffer, Io, ReadOnly, NoDevice };
 pub const Error = IoError || error{OutOfMemory};
 
 /// What has pages: the interface every cached object has.
+/// What is kept of a request between `Backing.Ops.start` and `finish` by
+/// whoever makes it (a block device's driver: `block.device.Pending`,
+/// the same eight words).
+pub const Pending = extern struct { words: [8]u64 = @splat(0) };
+
+/// What `Backing.Ops.unmap` did.
+pub const Unmapped = enum { gone, referenced };
+
 pub const Backing = struct {
     ctx: *anyopaque,
     ops: *const Ops,
@@ -116,6 +124,33 @@ pub const Backing = struct {
         flush: ?*const fn (ctx: *anyopaque) IoError!void = null,
         /// The object's size in bytes.
         size: *const fn (ctx: *anyopaque) u64,
+        /// Take the object's page `index` out of every page table that maps
+        /// it, unless a program used it through one since this was last
+        /// asked of it (then `.referenced`, and it stays mapped: its second
+        /// chance). Called without the cache's lock, the page pinned, by a
+        /// thread that may sleep. Null: its pages are in no page table
+        /// this could find.
+        unmap: ?*const fn (ctx: *anyopaque, index: u64) Unmapped = null,
+        /// The object is being read in sequence (`Object.readahead`), and
+        /// its pages `first .. first + n` are likely to be read next. For
+        /// an object whose pages are filled one at a time from somewhere
+        /// else (a file's, through its filesystem, from the device's
+        /// blocks): it has that somewhere made ready (the blocks the pages
+        /// lie in read ahead, wherever on the device they are:
+        /// `Cache.prefetch`). Called without the cache's lock, by the
+        /// reader; it should not wait for anything the reader could do
+        /// without. Null: the cache reads the object's own pages ahead
+        /// (an object read in runs).
+        ahead: ?*const fn (ctx: *anyopaque, first: u64, n: u64) void = null,
+        /// Start the request `read_pages` (or, with `write`, `write_pages`)
+        /// would make and return without waiting for it; `finish` waits
+        /// and says how it ended. `p` is the request's, for whoever is
+        /// below to keep what it needs. The pages stay as they are until
+        /// `finish` has returned. An error: not started, and the request
+        /// is made the waiting way. Null, both or neither: every request
+        /// of the object waits (`Cache.performMany`).
+        start: ?*const fn (ctx: *anyopaque, first: u64, pages: []const *const Page, write: bool, p: *Pending) IoError!void = null,
+        finish: ?*const fn (ctx: *anyopaque, p: *Pending) IoError!void = null,
         /// Fill `pages` with the object's pages from `first` on, as one
         /// request (what is past the end reads as zeroes). Null: the
         /// object is read a page at a time, on the reader's own stack.
@@ -168,6 +203,8 @@ pub const Run = struct {
     batch_next: ?*Run = null,
     /// The environment's, for its queue.
     next: ?*Run = null,
+    /// Between `Backing.Ops.start` and `finish` (`performMany`).
+    pending: Pending = .{},
 
     pub const Kind = enum(u8) { read, write, flush };
 };
@@ -437,6 +474,16 @@ pub const Counts = struct {
     /// Pages a program's page tables map (a file's shared mapping): never
     /// dropped while they are, counted when one is looked for.
     mapped_skips: u64 = 0,
+    /// Mapped pages taken out of the page tables and dropped, to make
+    /// room (`unmapOne`); and those left for having been used.
+    unmapped: u64 = 0,
+    unmap_referenced: u64 = 0,
+    /// Pages of a device's object taken past `max_pages`, the cache being
+    /// full of files' pages that could not go (`makeRoom`).
+    over_bound: u64 = 0,
+    /// Requests started without being waited for, several in flight from
+    /// one thread (`performMany`).
+    started: u64 = 0,
     filling: usize = 0,
     clean: usize = 0,
     dirty: usize = 0,
@@ -473,7 +520,8 @@ pub const Counts = struct {
 ///   owner gives it up without the cache (an unmapped page is released,
 ///   so `freePage` lets go of the cache's own claim only);
 /// - `isMapped(*Env, u64) bool`: whether a page has owners besides the
-///   cache, that is, is mapped: such a page is never dropped;
+///   cache, that is, is mapped: such a page is not dropped until it is
+///   unmapped (`Backing.Ops.unmap`);
 /// - optionally `submit(*Env, *Run) bool`, with the lock held: have the
 ///   request done by another thread, which calls `perform` with it (and
 ///   nothing else that could wait); false if there is none, and then the
@@ -498,6 +546,9 @@ pub fn Cache(comptime Env: type) type {
         /// not write back (`Object.by_writers`): what a writer making room
         /// must not wait for, since finishing them may need a lock it holds.
         not_by_writers_busy: usize = 0,
+        /// A page fault waits for room that only the write-back thread can
+        /// make (`fill`, `writebackPass`).
+        starved: bool = false,
         /// The requests (`Run`), and which of them are free (a bit each).
         runs: [RUNS]Run = @splat(.{}),
         runs_free: u32 = std.math.maxInt(u32),
@@ -710,8 +761,9 @@ pub fn Cache(comptime Env: type) type {
             return false;
         }
 
-        /// Whether the clean page `e` may be dropped: nobody copies from or
-        /// into it, and no page table maps it. A mapped page dropped would
+        /// Whether the clean page `e` may be dropped as it is: nobody copies
+        /// from or into it, and no page table maps it (one that is mapped is
+        /// taken out of the page tables first: `unmapOne`). A mapped page dropped would
         /// leave the mapping with a copy the cache no longer knows: the
         /// next fault would read the object into another, and `read`,
         /// `write` and the mapping would part ways.
@@ -722,6 +774,53 @@ pub fn Cache(comptime Env: type) type {
                 return false;
             }
             return true;
+        }
+
+        /// How many mapped pages one `unmapOne` asks about before it gives up.
+        const UNMAP_TRIES = 32;
+
+        /// Room made by a page that page tables map: the least recently
+        /// used clean one whose object can find its mappings
+        /// (`Backing.Ops.unmap`) is taken out of them, the lock let go
+        /// meanwhile and the page pinned, and dropped. One that a program
+        /// used since it was last asked about stays, as recently used: its
+        /// second chance (the next round takes it, if it is not used
+        /// again). So is one mapped again, or written, meanwhile. `.asked`
+        /// if none was dropped but some were asked about (they are at the
+        /// end of the list now, their marks taken off: another call goes
+        /// on with the next, and comes round to them). What Linux does
+        /// through its reverse map; here the object knows the processes
+        /// that map it (`filemap.zig`).
+        fn unmapOne(c: *Self, held: Held) enum { dropped, asked, none } {
+            var asked: usize = 0;
+            var it = c.lru.head;
+            while (it) |e| {
+                const unmap = e.object.backing.ops.unmap;
+                if (unmap == null or e.pins != 0 or !c.env.isMapped(e.page)) {
+                    it = List("in_lru").next(e);
+                    continue;
+                }
+                if (asked == UNMAP_TRIES) return .asked;
+                asked += 1;
+                e.pins += 1;
+                const o = e.object;
+                c.env.unlock(held);
+                const did = unmap.?(o.backing.ctx, e.index);
+                _ = c.env.lock();
+                c.unpin(e);
+                if (did == .gone and e.state == .clean and e.pins == 0 and !c.env.isMapped(e.page)) {
+                    c.unlink(e);
+                    c.free(e);
+                    c.counts.evictions += 1;
+                    c.counts.unmapped += 1;
+                    return .dropped;
+                }
+                if (did == .referenced) c.counts.unmap_referenced += 1;
+                c.touch(e);
+                // (The list changed while the lock was let go.)
+                it = c.lru.head;
+            }
+            return if (asked != 0) .asked else .none;
         }
 
         /// The oldest dirty page a writer that is not its object's may
@@ -739,14 +838,22 @@ pub fn Cache(comptime Env: type) type {
         }
 
         /// Room for one more page: clean pages dropped while the cache is
-        /// full or the machine short of memory; when the cache is full of
+        /// full or the machine short of memory, those that programs map
+        /// last (`unmapOne`); when the cache is full of
         /// pages that cannot be dropped, the oldest dirty one written back
         /// first, or a busy one waited for. `error.OutOfMemory` if nothing
-        /// can be done.
-        fn makeRoom(c: *Self, held: Held) Error!void {
+        /// can be done; but see the end, for an object that is not a file's.
+        fn makeRoom(c: *Self, held: Held, o: *const Object) Error!void {
             var tries: usize = 0;
             while (c.short()) : (tries += 1) {
                 if (c.evictOne()) continue;
+                // Then one that programs map, for a file's page only: a
+                // device's page is wanted by a filesystem deep in a call
+                // of its own, with its lock held; it goes past the bound
+                // instead (below), and the next file's page makes the
+                // room. (Bounded by `tries`, should programs use every
+                // page again between two looks.)
+                if (o.is_file and tries <= 4 * c.limits.max_pages + 64 and c.unmapOne(held) != .none) continue;
                 // Short of memory, and nothing to give: let the allocation try.
                 if (c.counts.pages < c.limits.max_pages) return;
                 if (tries > 4 * c.limits.max_pages + 64) return error.OutOfMemory;
@@ -760,7 +867,19 @@ pub fn Cache(comptime Env: type) type {
                     c.env.wait();
                     continue;
                 }
-                return error.OutOfMemory; // all failed, or mapped, or files' own
+                // What is left is failed, or mapped and in use, or files'
+                // own and dirty. A filesystem's own blocks (a device's
+                // object) are not refused for the files' pages: its reads
+                // and writes would fail as if the disk had, and it cannot
+                // wait for them (writing one back needs its lock). They
+                // go past the bound by as much as the files hold, while
+                // the machine has the memory; the files' pages go as they
+                // are written back.
+                if (!o.is_file and c.counts.pages - c.counts.file_pages < c.limits.max_pages and c.env.freeMemory() >= c.limits.low_free) {
+                    c.counts.over_bound += 1;
+                    return;
+                }
+                return error.OutOfMemory;
             }
         }
 
@@ -797,7 +916,7 @@ pub fn Cache(comptime Env: type) type {
                     const e = try c.readRun(held, o, index, want) orelse continue;
                     return .{ .e = e, .fresh = false };
                 }
-                try c.makeRoom(held);
+                try c.makeRoom(held, o);
                 if (c.find(o, index) != null) continue; // made meanwhile
                 const page = c.env.allocPage() orelse {
                     if (c.evictOne()) continue;
@@ -967,6 +1086,57 @@ pub fn Cache(comptime Env: type) type {
             c.complete(run, ok);
         }
 
+        /// The most requests one `performMany` has in flight.
+        pub const MANY = 8;
+
+        /// `perform` of several requests at once (none a flush), by one
+        /// thread: each that its object can start without waiting for
+        /// (`Backing.Ops.start`) is started, all of them before any is
+        /// waited for, so they are in flight together; then each is
+        /// finished in turn, and those that could not be started are made
+        /// the waiting way. `scratch` holds the pages' addresses meanwhile:
+        /// `MAX_RUN` for each request (the caller's: more than a stack has
+        /// room for).
+        pub fn performMany(c: *Self, runs: []const *Run, scratch: []*Page) void {
+            std.debug.assert(runs.len <= MANY and scratch.len >= runs.len * MAX_RUN);
+            {
+                const held = c.env.lock();
+                defer c.env.unlock(held);
+                for (runs, 0..) |run, i| {
+                    std.debug.assert(run.kind != .flush);
+                    for (scratch[i * MAX_RUN ..][0..run.n], 0..) |*p, k| p.* = c.env.bytes(c.find(run.object, run.first + k).?.page);
+                }
+            }
+            var started: u32 = 0;
+            for (runs, 0..) |run, i| {
+                const b = run.object.backing;
+                const start = b.ops.start orelse continue;
+                if (b.ops.finish == null) continue;
+                if (start(b.ctx, run.first, @ptrCast(scratch[i * MAX_RUN ..][0..run.n]), run.kind == .write, &run.pending)) |_| {
+                    started |= @as(u32, 1) << @intCast(i);
+                } else |_| {}
+            }
+            if (started != 0) c.counts.started += @popCount(started);
+            for (runs, 0..) |run, i| {
+                const pages = scratch[i * MAX_RUN ..][0..run.n];
+                var ok: Mask = 0;
+                var done = false;
+                if (started & (@as(u32, 1) << @intCast(i)) != 0) {
+                    const b = run.object.backing;
+                    if (b.ops.finish.?(b.ctx, &run.pending)) |_| {
+                        ok = all(run.n);
+                        done = true;
+                    } else |_| {}
+                }
+                // Not started, or it failed: the waiting way, which tries
+                // the pages one by one where a request of many fails.
+                if (!done) ok = if (run.kind == .read) readPages(run, pages) else writePages(run, pages);
+                const held = c.env.lock();
+                c.complete(run, ok);
+                c.env.unlock(held);
+            }
+        }
+
         fn all(n: u32) Mask {
             return if (n == MAX_RUN) std.math.maxInt(Mask) else (@as(Mask, 1) << @intCast(n)) - 1;
         }
@@ -1067,7 +1237,7 @@ pub fn Cache(comptime Env: type) type {
                 const index = first + n;
                 if (c.find(o, index) != null) break;
                 if (n == 0 and wait) {
-                    try c.makeRoom(held);
+                    try c.makeRoom(held, o);
                     if (c.find(o, index) != null) break;
                 } else if (!c.roomNow()) break;
                 const page = c.env.allocPage() orelse blk: {
@@ -1225,6 +1395,17 @@ pub fn Cache(comptime Env: type) type {
                 const e = c.dirty_list.head orelse break;
                 n += c.batchWrite(held, &b, e);
             }
+            // A fault waits for room in a cache full of pages written
+            // through mappings (`fill`): the oldest, whatever the
+            // thresholds say.
+            if (c.starved) {
+                c.starved = false;
+                var k: usize = 0;
+                while (k < STARVED_PAGES) : (k += 1) {
+                    const e = c.dirty_list.head orelse break;
+                    n += c.batchWrite(held, &b, e);
+                }
+            }
             c.batchEnd(&b);
             return n;
         }
@@ -1252,17 +1433,21 @@ pub fn Cache(comptime Env: type) type {
         /// object goes; returns how many. An error after some bytes were
         /// read returns those.
         pub fn read(c: *Self, o: *Object, offset: u64, buf: []u8) Error!usize {
+            // (First, and not under the read itself: both go deep.)
+            if (o.readahead != null and buf.len != 0) c.lookAhead(o, offset, buf.len);
+            return c.readPlain(o, offset, buf);
+        }
+
+        /// `read` that is not looked at for a sequence, and reads nothing
+        /// ahead: for a reader that has had what it will read made ready
+        /// itself (`prefetch`), whose reads say nothing about what comes
+        /// next on this object (a file's blocks, in the file's order).
+        pub fn readPlain(c: *Self, o: *Object, offset: u64, buf: []u8) Error!usize {
             const size = o.size();
             if (offset >= size) return 0;
             const n: usize = @intCast(@min(buf.len, size - offset));
             if (n == 0) return 0;
             const end_page = pagesIn(offset + n);
-            if (o.readahead) |ra| {
-                const held = c.env.lock();
-                defer c.env.unlock(held);
-                const first = offset / PAGE_SIZE;
-                if (ra.access(first, end_page - first, pagesIn(size), MAX_READ_RUN)) |w| c.readAhead(held, o, w);
-            }
             var done: usize = 0;
             while (done < n) {
                 const pos = offset + done;
@@ -1281,6 +1466,45 @@ pub fn Cache(comptime Env: type) type {
                 done += len;
             }
             return n;
+        }
+
+        /// Have the pages `first .. first + n` of `o` read, as far as the
+        /// object goes and the cache does not have them, by requests
+        /// nobody waits for (as many as there are free requests and room
+        /// for). For an object read in runs.
+        pub fn prefetch(c: *Self, o: *Object, first: u64, n: u64) void {
+            const end = pagesIn(o.size());
+            if (first >= end or n == 0 or o.backing.ops.read_pages == null) return;
+            const held = c.env.lock();
+            defer c.env.unlock(held);
+            c.readAhead(held, o, .{ .first = first, .n = @min(n, end - first) });
+        }
+
+        /// A read of `len` bytes of `o` from `offset`, which has a read-ahead
+        /// table: if it carries a sequence on and a
+        /// window opens, the window is read ahead (an object read in
+        /// runs), or the object is told (`Backing.Ops.ahead`), without
+        /// the lock. A function of its own: the read goes deep after it.
+        noinline fn lookAhead(c: *Self, o: *Object, offset: u64, len: usize) void {
+            const size = o.size();
+            if (offset >= size) return;
+            const first = offset / PAGE_SIZE;
+            const last = pagesIn(offset + @min(len, size - offset));
+            var from: u64 = 0;
+            var to: u64 = 0;
+            {
+                const held = c.env.lock();
+                defer c.env.unlock(held);
+                const w = o.readahead.?.access(first, last - first, pagesIn(size), MAX_READ_RUN) orelse return;
+                if (o.backing.ops.ahead == null) return c.readAhead(held, o, w);
+                // Of the window, from the first page the cache does not
+                // have to the last: what it has needs nothing made ready.
+                from = w.first;
+                to = w.first + w.n;
+                while (from < to and c.find(o, from) != null) from += 1;
+                while (to > from and c.find(o, to - 1) != null) to -= 1;
+            }
+            if (to > from) o.backing.ops.ahead.?(o.backing.ctx, from, to - from);
         }
 
         /// `read` of bytes within one page of `o`, only if that page is in
@@ -1395,9 +1619,34 @@ pub fn Cache(comptime Env: type) type {
         pub fn fill(c: *Self, o: *Object, index: u64) Error!void {
             const held = c.env.lock();
             defer c.env.unlock(held);
-            const got = try c.getPage(held, o, index, false, 1);
-            c.unpin(got.e);
+            var waits: usize = 0;
+            while (true) {
+                const got = c.getPage(held, o, index, false, 1) catch |e| {
+                    // No room, and pages that only the write-back thread
+                    // may write (files' own, written through mappings):
+                    // this caller holds no lock that thread needs, so it
+                    // has the oldest written back and waits for them. The
+                    // read itself may be what found no room (a file's page
+                    // is read through its filesystem, which reads the
+                    // device's pages and cannot wait for a file's: that
+                    // comes back as a failed read).
+                    const no_room = e == error.OutOfMemory or (e == error.Io and c.short());
+                    if (!no_room or c.dirtyNow() == 0 or waits == FILL_WAITS) return e;
+                    waits += 1;
+                    c.starved = true;
+                    c.env.kick();
+                    c.env.wait();
+                    continue;
+                };
+                c.unpin(got.e);
+                return;
+            }
         }
+
+        /// How often one `fill` waits for the write-back thread, and how
+        /// many pages that thread writes back for a `fill` that waits.
+        const FILL_WAITS = 64;
+        const STARVED_PAGES = 32;
 
         /// The most pages one `copyIn` pins.
         pub const MAX_PINNED = 17;
@@ -1567,6 +1816,27 @@ pub fn Cache(comptime Env: type) type {
             o.needs_flush = false;
         }
 
+        /// Drop the pages `first` to `first + count - 1` of `o` that are
+        /// clean and that nobody holds; returns how many. For what was
+        /// read through this object only to be kept elsewhere (a file's
+        /// data read through its volume's device into the file's own
+        /// pages): not twice in memory. A page that is dirty, being read
+        /// or written, pinned or failed stays.
+        pub fn forget(c: *Self, o: *Object, first: u64, count: u64) usize {
+            const held = c.env.lock();
+            defer c.env.unlock(held);
+            var n: usize = 0;
+            var i: u64 = 0;
+            while (i < count) : (i += 1) {
+                const e = c.find(o, first + i) orelse continue;
+                if (e.state != .clean or !c.droppable(e)) continue;
+                c.unlink(e);
+                c.free(e);
+                n += 1;
+            }
+            return n;
+        }
+
         /// Drop every clean page nobody holds (Linux's `drop_caches`);
         /// returns how many.
         pub fn dropClean(c: *Self) usize {
@@ -1693,8 +1963,25 @@ pub fn DeviceBacking(comptime Device: type) type {
             return .{ .ctx = d, .ops = if (d.dev.ops.write != null) &ops else &read_only_ops };
         }
 
-        const ops: Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .flush = flush, .size = size, .read_pages = readPages, .write_pages = writePages };
-        const read_only_ops: Backing.Ops = .{ .read_page = readPage, .flush = flush, .size = size, .read_pages = readPages };
+        const ops: Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .flush = flush, .size = size, .read_pages = readPages, .write_pages = writePages, .start = startPages, .finish = finishPages };
+        const read_only_ops: Backing.Ops = .{ .read_page = readPage, .flush = flush, .size = size, .read_pages = readPages, .start = startPages, .finish = finishPages };
+
+        /// A request of whole pages, all of them on the device, started
+        /// (`Device.startPages`); one that ends past the device or in the
+        /// middle of a page is not (the waiting way fills in the zeroes).
+        fn startPages(ctx: *anyopaque, index: u64, pages: []const *const Page, writing: bool, p: *Pending) IoError!void {
+            const d: *DeviceBackingT = @ptrCast(@alignCast(ctx));
+            if (!@hasDecl(Device, "startPages")) return error.NoDevice;
+            const s = d.spanPages(index, pages.len);
+            if (s.count == 0 or @as(u64, s.count) * d.dev.block_size != pages.len * PAGE_SIZE) return error.OutOfRange;
+            return d.dev.startPages(s.lba, s.count, pages, writing, @ptrCast(p));
+        }
+
+        fn finishPages(ctx: *anyopaque, p: *Pending) IoError!void {
+            const d: *DeviceBackingT = @ptrCast(@alignCast(ctx));
+            if (!@hasDecl(Device, "finishPages")) return error.NoDevice;
+            return d.dev.finishPages(@ptrCast(p));
+        }
 
         /// The blocks of pages `index ..` that `n` pages hold and are on the
         /// device: the first, and how many (0 past the end).

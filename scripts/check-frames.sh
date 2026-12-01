@@ -19,6 +19,12 @@
 #     disassembly refers to the function,
 #   - notes such a function if nothing refers to it (dead library code that
 #     the linker kept, e.g. compiler-rt's big-integer division),
+#   - fails if a function of the kernel's own code (named kernel.*, arch.*,
+#     drivers.*, firmware.*, boot.*, or of myfs: volume.*, tree.*, space.*,
+#     format.*, check.*) has a frame larger than MYOS_FRAME_KERNEL_LIMIT
+#     (default 2048): frames add up along a call chain, and the kernel's
+#     deepest paths are a dozen frames of its own; one that grows past
+#     this is split before it is on such a path (docs/testing.md),
 #   - warns if a frame is larger than MYOS_FRAME_SOFT_LIMIT (default 2048).
 #
 # Limits: a reference from a data table (a function pointer in .rodata) is
@@ -28,6 +34,8 @@ set -euo pipefail
 
 hard="${MYOS_FRAME_HARD_LIMIT:-4088}"
 soft="${MYOS_FRAME_SOFT_LIMIT:-2048}"
+kernel="${MYOS_FRAME_KERNEL_LIMIT:-2048}"
+kernel_re='^(kernel|arch|drivers|firmware|boot|volume|tree|space|format|check)\.'
 objdump="${OBJDUMP:-objdump}"
 
 from_disasm=false
@@ -116,7 +124,10 @@ for file in "$@"; do
             fi
             continue
         fi
-        if ((size > soft)); then
+        if ((size > kernel)) && [[ "$fn" =~ $kernel_re ]]; then
+            echo "FAIL [$file]: $fn has a $size-byte stack frame (limit $kernel for the kernel's own code): split it (docs/testing.md)" >&2
+            status=1
+        elif ((size > soft)); then
             echo "warning [$file]: $fn has a $size-byte stack frame (over $soft)"
         fi
         if ((size > largest)); then

@@ -18,7 +18,8 @@ Choose how much is printed at build time:
 | --- | --- |
 | `-Dlog-level=err\|warn\|info\|debug` | Messages above the level are compiled out. Default: `debug` for Debug builds, `info` otherwise. |
 | `-Dalloc-debug=true` | Log every kernel heap allocation and free (`debug(heap): ...`). Needs `-Dlog-level=debug`. |
-| `-Dstack-usage=true\|false` | Measure how much of each kernel stack gets used and warn (`warn(kstack): thread N used ...`) when a thread went past 12 of its 16 KiB. Default: on in Debug builds, off otherwise. |
+| `-Dstack-usage=true\|false` | Measure how much of each kernel stack gets used and warn (`warn(kstack): thread N used ...`) when a thread went past 10 of its 16 KiB. Default: on in Debug builds, off otherwise. |
+| `-Dstack-probe=true` | Build the test kernel with every function measuring how deep its kernel stack is (`src/kernel/stack_probe.zig`), and print, at the end of a test run, the deepest paths per system call (and per test case, kernel thread, interrupt stack) with each frame's depth and size: where a stack's depth comes from. Slower; for finding paths, not for the suite's numbers. Default: off. |
 | `-Dassertions=false` | Compile out the subsystem assertions (`kernel/debug/assert.zig`). Default: on, in every build mode. |
 
 In code, use a scoped logger: `const log = std.log.scoped(.my_subsystem);`,
@@ -95,11 +96,38 @@ over the guard page: the build checks that (see
 To see how close the stacks are to that, build with `-Dstack-usage` (the
 default in Debug builds). New stacks are then filled with a pattern, and when
 a thread exits the kernel looks for the lowest word that was overwritten. A
-thread that used more than three quarters of its stack gets a warning:
+thread that used more than 10 KiB of its stack gets a warning:
 
 ```
-warn(kstack): thread 7 used 12840 of 16384 bytes of its kernel stack
+warn(kstack): thread 7 used 10840 of 16384 bytes of its kernel stack
 ```
+
+That says how deep, not along which calls. The test run also prints the call
+chain where a stack was deepest at an allocation or a wait (`kstack.noteDepth`),
+and where an interrupt found one deepest. For every path, build the test kernel
+with `-Dstack-probe` and run a test scenario: every function then measures its
+depth on entry, and the end of the run lists the deepest paths, one for each
+system call, test case and kind of thread, deepest first:
+
+```
+MYOS_STACK_PROBE deepest system calls and paths (bytes):
+probe: 9560 bytes: stat
+    9560    40  kernel.pmm.physToVirt
+    9520    48  arch.x86_64.vmm.table
+    9472   144  arch.x86_64.vmm.leafEntry
+    ...
+     928   272  kernel.syscall.sysNewfstatat
+     656    96  kernel.syscall.dispatchCall
+     560   288  kernel.syscall.dispatch
+     272    96  syscall_handler_c
+     176   176  syscall_entry
+```
+
+Each line is a frame: how deep it reaches, its size, its function. The numbers
+are a little above a normal build's (each function calls the probe); compare
+them with each other. The probe is LLVM's coverage callback
+(`-fsanitize-coverage=func,trace-pc-guard`, compiled by `probeKernel` in
+`build.zig`), so it costs nothing in any other kernel.
 
 The boot thread, which never exits, logs its usage once at the end of boot
 (`debug(boot): boot used ...`).

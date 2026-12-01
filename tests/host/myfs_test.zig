@@ -907,6 +907,51 @@ fn commitAndCheck(r: *Run, cr: *Crash, crash: bool) !void {
     r.d.recording = crash;
 }
 
+test "myfs: of a tree larger than is kept in memory, the nodes used lately stay: a few names looked up again and again read nothing" {
+    const d = try Disk.init(64 << 20, 512);
+    defer d.deinit();
+    {
+        const v = try makeOn(d);
+        defer v.close();
+        const dir = try v.mkdir(ROOT, "many", 0o755, 0, 0);
+        var name: [24]u8 = undefined;
+        for (0..40_000) |i| {
+            _ = try v.create(dir, try std.fmt.bufPrint(&name, "file-{d:0>6}", .{i}), .{});
+            if (i % 2000 == 1999) try v.commit();
+        }
+        try v.commit();
+    }
+    const v = try openOn(d);
+    defer v.close();
+    const dir = (try v.lookup(ROOT, "many")).?.ino;
+    var name: [24]u8 = undefined;
+    // Every name once: more nodes than are kept go through memory, and
+    // not many more than that are there at any time.
+    var most: usize = 0;
+    for (0..40_000) |i| {
+        try expect((try v.lookup(dir, try std.fmt.bufPrint(&name, "file-{d:0>6}", .{i}))) != null);
+        most = @max(most, v.tree.loaded);
+    }
+    try expect(v.tree.loads > 2 * myfs.tree.KEEP_NODES);
+    try expect(most <= 2 * myfs.tree.KEEP_NODES);
+    // Thirty names, two hundred times each, with a stranger now and then:
+    // after the first round the thirty are in memory and stay there (all
+    // of the tree's clean nodes used to go whenever there were too many,
+    // and every lookup read its path again).
+    for (0..30) |k| _ = try v.lookup(dir, try std.fmt.bufPrint(&name, "file-{d:0>6}", .{k * 1319}));
+    const before = v.tree.loads;
+    var strangers: u64 = 0;
+    for (0..200) |round| {
+        for (0..30) |k| try expect((try v.lookup(dir, try std.fmt.bufPrint(&name, "file-{d:0>6}", .{k * 1319}))) != null);
+        if (round % 10 == 0) {
+            _ = try v.lookup(dir, try std.fmt.bufPrint(&name, "file-{d:0>6}", .{round * 53 + 11}));
+            strangers += 1;
+        }
+    }
+    // (A stranger reads its own path: a few nodes each, no more.)
+    try expect(v.tree.loads - before <= strangers * 4);
+}
+
 test "myfs: random operations match the model, across commits and reopens (seeds 1 to 6, 400 operations each)" {
     for (1..7) |seed| try randomRun(seed, 4 << 20, if (seed % 2 == 0) 4096 else 512, 400, false);
 }
@@ -917,4 +962,39 @@ test "myfs: random operations on a small volume, often full (seed 99, 600 operat
 
 test "myfs: every crash state of every commit is the last commit or the new one (seeds 11 to 13, 120 operations each)" {
     for (11..14) |seed| try randomRun(seed, 1 << 20, 512, 120, true);
+}
+
+test "myfs: where a file's blocks lie: one piece for a file written in one go, a piece a block for one written in turns with another" {
+    const d = try Disk.init(8 << 20, 512);
+    defer d.deinit();
+    const v = try makeOn(d);
+    defer v.close();
+    const a = try v.create(ROOT, "a", .{});
+    const b = try v.create(ROOT, "b", .{});
+    const filled: [myfs.BLOCK]u8 = @splat(7);
+    for (0..40) |i| {
+        _ = try v.write(a, i * myfs.BLOCK, &filled);
+        _ = try v.write(b, i * myfs.BLOCK, &filled);
+    }
+    const c = try v.create(ROOT, "c", .{});
+    for (0..200) |i| _ = try v.write(c, i * myfs.BLOCK, &filled);
+    // In one go: one piece, through its extents (64 blocks each), as
+    // much of it as is asked for.
+    const whole = (try v.pieceOf(c, 0, 150)).?;
+    try expectEqual(@as(u64, 150), whole.count);
+    const rest = (try v.pieceOf(c, 100, 500)).?;
+    try expectEqual(@as(u64, 100), rest.count);
+    try expectEqual(whole.start + 100, rest.start);
+    // In turns: every other block of the volume, a piece each.
+    const first = (try v.pieceOf(a, 0, 40)).?;
+    const second = (try v.pieceOf(a, 1, 40)).?;
+    try expectEqual(@as(u64, 1), first.count);
+    try expectEqual(@as(u64, 1), second.count);
+    try expectEqual(first.start + 2, second.start);
+    // Past the file's last block, and with nothing asked for: nothing.
+    try expectEqual(@as(?myfs.Volume.Piece, null), try v.pieceOf(a, 40, 8));
+    try expectEqual(@as(?myfs.Volume.Piece, null), try v.pieceOf(a, 0, 0));
+    // The same after a commit and with the volume opened again.
+    try v.commit();
+    try expectEqual(whole, (try v.pieceOf(c, 0, 150)).?);
 }

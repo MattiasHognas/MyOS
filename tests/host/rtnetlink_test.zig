@@ -572,3 +572,72 @@ test "interfaces through ioctl: numbers, names, flags, addresses" {
     try expectEqual(@as(u16, rt.E.NODEV), rt.ifreq(rt.SIOCGIFINDEX, &r, qemu));
     try expect(rt.isIfreq(rt.SIOCGIFINDEX) and !rt.isIfreq(0x5421));
 }
+
+fn toldKind(t: rt.Told) u16 {
+    return std.mem.readInt(u16, t.bytes[4..6], .little);
+}
+
+test "a change told: nothing for none; the link down and up; an address replaced; the gateway gone" {
+    var buf: [rt.TOLD_BYTES]u8 = undefined;
+    var list: [rt.TOLD_MAX]rt.Told = undefined;
+    try expectEqual(@as(usize, 0), rt.changes(qemu, qemu, &buf, &list).len);
+
+    // The link down: one RTM_NEWLINK for eth0, without RUNNING and
+    // LOWER_UP, which are the flags that changed; nobody asked (sequence
+    // and port 0), and its length is the datagram's.
+    var down = qemu;
+    down.card.?.carrier = false;
+    var told = rt.changes(qemu, down, &buf, &list);
+    try expectEqual(@as(usize, 1), told.len);
+    try expectEqual(rt.RTMGRP_LINK, told[0].group);
+    try expectEqual(rt.RTM_NEWLINK, toldKind(told[0]));
+    try expectEqual(@as(u32, @intCast(told[0].bytes.len)), std.mem.readInt(u32, told[0].bytes[0..4], .little));
+    try expectEqualSlices(u8, &@as([8]u8, @splat(0)), told[0].bytes[8..16]);
+    try expectEqual(@as(i32, 2), std.mem.readInt(i32, told[0].bytes[20..24], .little));
+    try expectEqual(rt.IFF_UP | rt.IFF_BROADCAST | rt.IFF_MULTICAST, std.mem.readInt(u32, told[0].bytes[24..28], .little));
+    try expectEqual(rt.IFF_RUNNING | rt.IFF_LOWER_UP, std.mem.readInt(u32, told[0].bytes[28..32], .little));
+    // And up again: the flags back, the same two changed.
+    told = rt.changes(down, qemu, &buf, &list);
+    try expectEqual(@as(usize, 1), told.len);
+    try expect(std.mem.readInt(u32, told[0].bytes[24..28], .little) & rt.IFF_RUNNING != 0);
+    try expectEqual(rt.IFF_RUNNING | rt.IFF_LOWER_UP, std.mem.readInt(u32, told[0].bytes[28..32], .little));
+
+    // The address replaced: the old one gone, the new one come, then the
+    // routes that named the old one gone and those of the new one come
+    // (the subnet's and the local one; the default route does not name
+    // the address, and stays).
+    var other = qemu;
+    other.address = ip(10, 0, 2, 77);
+    told = rt.changes(qemu, other, &buf, &list);
+    try expectEqual(@as(usize, 2 + 2 + 2), told.len);
+    try expectEqual(rt.RTM_DELADDR, toldKind(told[0]));
+    try expectEqual(rt.RTMGRP_IPV4_IFADDR, told[0].group);
+    try expect(std.mem.indexOf(u8, told[0].bytes, &.{ 8, 0, rt.IFA_LOCAL, 0, 10, 0, 2, 15 }) != null);
+    try expectEqual(rt.RTM_NEWADDR, toldKind(told[1]));
+    try expect(std.mem.indexOf(u8, told[1].bytes, &.{ 8, 0, rt.IFA_LOCAL, 0, 10, 0, 2, 77 }) != null);
+    var gone: usize = 0;
+    var come: usize = 0;
+    for (told[2..]) |t| {
+        try expectEqual(rt.RTMGRP_IPV4_ROUTE, t.group);
+        if (toldKind(t) == rt.RTM_DELROUTE) gone += 1;
+        if (toldKind(t) == rt.RTM_NEWROUTE) come += 1;
+    }
+    try expectEqual(@as(usize, 2), gone);
+    try expectEqual(@as(usize, 2), come);
+
+    // The gateway gone: the default route alone.
+    var no_gw = qemu;
+    no_gw.gateway = 0;
+    told = rt.changes(qemu, no_gw, &buf, &list);
+    try expectEqual(@as(usize, 1), told.len);
+    try expectEqual(rt.RTM_DELROUTE, toldKind(told[0]));
+    try expect(std.mem.indexOf(u8, told[0].bytes, &.{ 8, 0, rt.RTA_GATEWAY, 0, 10, 0, 2, 2 }) != null);
+
+    // No address at all: the address and its three routes gone.
+    var none = qemu;
+    none.address = 0;
+    told = rt.changes(qemu, none, &buf, &list);
+    try expectEqual(@as(usize, 1 + 3), told.len);
+    try expectEqual(rt.RTM_DELADDR, toldKind(told[0]));
+    for (told[1..]) |t| try expectEqual(rt.RTM_DELROUTE, toldKind(t));
+}

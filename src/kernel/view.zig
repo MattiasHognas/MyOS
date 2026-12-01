@@ -17,8 +17,9 @@
 //! opened relative to it, wherever it is.
 //!
 //! A view also says which users and groups a process in it may take
-//! (`viewids.zig`; any, unless narrowed with `narrowIds`), and decides
-//! which abstract Unix-domain names it reaches (`reaches`).
+//! (`viewids.zig`; any, unless narrowed with `narrowIds`), decides which
+//! abstract Unix-domain names it reaches (`reaches`), and says which it
+//! may bind (`allowsName`; any, unless narrowed with `narrowNames`).
 //!
 //! A view is never changed once made. A narrower one keeps the one it
 //! narrowed (`parent`), so that a thread still looking at the old one in
@@ -42,7 +43,19 @@ pub const View = struct {
     list: [][]const u8,
     /// The users and groups a process in it may take.
     ids: viewids.Ids = .{},
+    /// The abstract Unix-domain names a process in it may bind: any
+    /// (`null`), or those that begin with one of these (`narrowNames`;
+    /// none: it may bind none). A view narrowed from this one has these
+    /// too, kept by `parent` or its own (`names_storage`).
+    names: ?[]const []const u8 = null,
+    names_storage: []u8 = &.{},
+    names_list: [][]const u8 = &.{},
 };
+
+/// The most prefixes a view's abstract names are given as, and the
+/// longest of them (`sun_path` after the NUL an abstract name begins with).
+pub const NAMES_MAX = 16;
+pub const NAME_MAX = 107;
 
 /// The paths of a view made from no view: everything.
 const everything = [_][]const u8{"/"};
@@ -116,7 +129,67 @@ pub fn narrow(old: ?*View, paths: []const []const u8) Error!*View {
         at += p.len;
     }
     if (old) |o| retain(o);
-    v.* = .{ .prefixes = list, .parent = old, .storage = storage, .list = list, .ids = if (old) |o| o.ids else .{} };
+    v.* = .{ .prefixes = list, .parent = old, .storage = storage, .list = list, .ids = if (old) |o| o.ids else .{}, .names = if (old) |o| o.names else null };
+    return v;
+}
+
+/// Whether a process with view `v` may bind the abstract name `name`
+/// (the bytes after its first NUL): any, unless the view lists prefixes
+/// (`narrowNames`), and then one that begins with one of them.
+pub fn allowsName(v: ?*const View, name: []const u8) bool {
+    const view = v orelse return true;
+    const list = view.names orelse return true;
+    for (list) |p| {
+        if (std.mem.startsWith(u8, name, p)) return true;
+    }
+    return false;
+}
+
+/// A view with the same paths, users and groups as `old` (null:
+/// everything) whose processes may bind only abstract Unix-domain names
+/// that begin with one of `prefixes` (none: no abstract name at all).
+/// `error.Wider` for a prefix `old` does not allow all of: one that
+/// begins with none of `old`'s. It is a view of its own, narrowed from
+/// `old` (for `reaches`), and keeps `old`.
+///
+/// What it is for: abstract names are one space for every view (a name
+/// is no path, so a view's paths cannot hide it), and a process in a view
+/// could take a well-known name before the service outside bound it, so
+/// that clients connected to it instead. A launcher gives a server the
+/// names it is to bind and everything else none; a view that says
+/// nothing may bind any, as before.
+pub fn narrowNames(old: ?*View, prefixes: []const []const u8) Error!*View {
+    if (prefixes.len > NAMES_MAX) return error.Wider;
+    var bytes: usize = 0;
+    for (prefixes) |p| {
+        // Allowed now: all of what begins with `p` is, if `p` itself
+        // begins with a prefix `old` has (or `old` allows any).
+        if (!allowsName(old, p)) return error.Wider;
+        bytes += p.len;
+    }
+    const storage = try heap.allocator.alloc(u8, bytes);
+    errdefer heap.allocator.free(storage);
+    const list = try heap.allocator.alloc([]const u8, prefixes.len);
+    errdefer heap.allocator.free(list);
+    const v = try heap.allocator.create(View);
+    var at: usize = 0;
+    for (prefixes, 0..) |p, i| {
+        @memcpy(storage[at..][0..p.len], p);
+        list[i] = storage[at..][0..p.len];
+        at += p.len;
+    }
+    if (old) |o| retain(o);
+    // The paths are `old`'s, kept by it while this view keeps it.
+    v.* = .{
+        .prefixes = if (old) |o| o.prefixes else &everything,
+        .parent = old,
+        .storage = &.{},
+        .list = &.{},
+        .ids = if (old) |o| o.ids else .{},
+        .names = list,
+        .names_storage = storage,
+        .names_list = list,
+    };
     return v;
 }
 
@@ -131,7 +204,7 @@ pub fn narrowIds(old: ?*View, users: []const u32, groups: []const u32, now: view
     const v = try heap.allocator.create(View);
     if (old) |o| retain(o);
     // The paths are `old`'s, kept by it while this view keeps it.
-    v.* = .{ .prefixes = if (old) |o| o.prefixes else &everything, .parent = old, .storage = &.{}, .list = &.{}, .ids = ids };
+    v.* = .{ .prefixes = if (old) |o| o.prefixes else &everything, .parent = old, .storage = &.{}, .list = &.{}, .ids = ids, .names = if (old) |o| o.names else null };
     return v;
 }
 
@@ -152,6 +225,8 @@ pub fn release(v: *View) void {
         at = one.parent;
         heap.allocator.free(one.storage);
         heap.allocator.free(one.list);
+        heap.allocator.free(one.names_storage);
+        heap.allocator.free(one.names_list);
         heap.allocator.destroy(one);
     }
 }

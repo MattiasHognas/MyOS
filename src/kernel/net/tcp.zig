@@ -235,7 +235,21 @@ pub fn parse(p: []const u8, src: Ip, dst: Ip) ?Segment {
 /// Write `s` with its options and payload into `buf` as a segment from
 /// `src` to `dst`; its length. `buf` holds at least `HEADER + MAX_OPTIONS`
 /// and the payload.
-pub fn write(buf: []u8, s: Segment, src: Ip, dst: Ip) usize {
+pub fn write(buf: []u8, s: *const Segment, src: Ip, dst: Ip) usize {
+    // (The header in a function of its own, which has returned when the
+    // checksum is summed: in a Debug build its frame is large, a slot for
+    // each value of each statement.)
+    const at = writeHeader(buf, s);
+    // (The payload may lie in `buf` itself, after where it goes: a
+    // connection reads its data to the place after the longest header.)
+    std.mem.copyForwards(u8, buf[at..][0..s.payload.len], s.payload);
+    const len = at + s.payload.len;
+    put16(buf, 16, packet.checksum(buf[0..len], packet.pseudoSum(src, dst, packet.PROTO_TCP, @intCast(len))));
+    return len;
+}
+
+/// `write`'s header and options, with the checksum 0; their length.
+fn writeHeader(buf: []u8, s: *const Segment) usize {
     var at: usize = HEADER;
     if (s.mss) |m| {
         buf[at] = 2;
@@ -288,12 +302,7 @@ pub fn write(buf: []u8, s: Segment, src: Ip, dst: Ip) usize {
     put16(buf, 14, s.window);
     put16(buf, 16, 0);
     put16(buf, 18, 0);
-    // (The payload may lie in `buf` itself, after where it goes: a
-    // connection reads its data to the place after the longest header.)
-    std.mem.copyForwards(u8, buf[at..][0..s.payload.len], s.payload);
-    const len = at + s.payload.len;
-    put16(buf, 16, packet.checksum(buf[0..len], packet.pseudoSum(src, dst, packet.PROTO_TCP, @intCast(len))));
-    return len;
+    return at;
 }
 
 /// The reset that answers `s`, which came from `src` to `dst` for no
@@ -305,7 +314,7 @@ pub fn writeReset(buf: []u8, s: Segment, src: Ip, dst: Ip) ?usize {
         .{ .src_port = s.dst_port, .dst_port = s.src_port, .seq = s.ack, .flags = .{ .rst = true }, .window = 0 }
     else
         .{ .src_port = s.dst_port, .dst_port = s.src_port, .seq = 0, .ack = s.seq +% s.seqLen(), .flags = .{ .rst = true, .ack = true }, .window = 0 };
-    return write(buf, answer, dst, src);
+    return write(buf, &answer, dst, src);
 }
 
 // Sequence numbers wrap: compared by their difference.
@@ -374,6 +383,11 @@ pub const Config = struct {
     retries: u8 = 15,
     /// TIME-WAIT: twice the longest a segment lives.
     time_wait: u64 = 60_000,
+    /// How long a connection its program has let go of waits in
+    /// FIN-WAIT-2 for the peer's end before it is given up (Linux's
+    /// `tcp_fin_timeout`). The standard has no limit there: a peer that
+    /// never ends its side would keep the connection for ever.
+    fin_timeout: u64 = 60_000,
     /// Keepalive, when turned on (`Connection.keepalive`): idle time
     /// before the first probe, time between probes, probes unanswered
     /// before the peer is given up.
@@ -550,6 +564,7 @@ pub const SentRuns = struct {
     pub const N = 16;
     pub const Run = struct {
         end: u32 = 0,
+        /// When it was sent, in microseconds (`Connection.micros`).
         at: u64 = 0,
         /// The numbers of its first and last sending.
         first: u64 = 0,
@@ -818,7 +833,7 @@ pub const cookie = struct {
             if (syn.wscale != null) s.wscale = windowShift(rx_size);
             s.sack_permitted = syn.sack_permitted;
         }
-        return write(buf, s, local.addr, remote.addr);
+        return write(buf, &s, local.addr, remote.addr);
     }
 };
 
@@ -924,8 +939,26 @@ pub const Connection = struct {
     /// null: nothing yet), and where it ends.
     rack_order: ?u64 = null,
     rack_end: u32 = 0,
-    /// RACK.rtt: how long that took.
+    /// RACK.rtt: how long that took, in microseconds.
     rack_rtt: u64 = 0,
+    /// The microsecond of the call being made, given by a caller that has
+    /// such a clock just before the call (the kernel's stack); taken for
+    /// `now`'s only while it lies within that millisecond (`micros`). A
+    /// caller that never gives one (the tests' clocks count
+    /// milliseconds) has RACK's times in whole milliseconds, as before.
+    clock_us: u64 = 0,
+    /// A microsecond was ever given: RACK's times are true microseconds,
+    /// and its round trips are measured by them (`fineRtt`).
+    fine: bool = false,
+    /// The least and the smoothed round trip in microseconds, measured
+    /// from when segments were sent (never one sent twice), for RACK's
+    /// reordering window where the clock is `fine`: over loopback or a
+    /// LAN a round trip is some hundred microseconds, which in
+    /// milliseconds reads 0 or 1, so the window stayed at its floor of a
+    /// millisecond however D-SACKs grew it (Linux counts microseconds).
+    min_rtt_us: ?u64 = null,
+    min_rtt_us_at: u64 = 0,
+    srtt_us: ?u64 = null,
     /// RACK.fack: the highest sequence number acknowledged or SACKed.
     rack_fack: u32 = 0,
     /// RACK.reordering_seen: something that was never sent again was
@@ -1000,6 +1033,11 @@ pub const Connection = struct {
     rto_deadline: ?u64 = null,
 
     time_wait_deadline: ?u64 = null,
+    /// Its program has let go of it (`letGo`): nobody will read what the
+    /// peer sends or wait for its end.
+    let_go: bool = false,
+    /// When such a one in FIN-WAIT-2 is given up (`Config.fin_timeout`).
+    fin_wait_deadline: ?u64 = null,
     keepalive: bool = false,
     keep_deadline: ?u64 = null,
     keep_sent: u8 = 0,
@@ -1224,6 +1262,29 @@ pub const Connection = struct {
         }
     }
 
+    /// The program has let go of the connection (its descriptor closed):
+    /// from FIN-WAIT-2 on, the peer's end is waited for only
+    /// `Config.fin_timeout` long, then the connection is over without
+    /// another word (as Linux's orphans: a peer that acknowledged our FIN
+    /// and never sends its own, a machine gone or a middlebox that drops
+    /// it, kept such a connection for ever).
+    pub fn letGo(self: *Connection, now: u64) void {
+        self.let_go = true;
+        if (self.state == .fin_wait_2 and self.fin_wait_deadline == null) self.fin_wait_deadline = now + self.config.fin_timeout;
+    }
+
+    /// Whether the segment `s` brings data this connection has not had,
+    /// after its own side was closed (FIN-WAIT-1, FIN-WAIT-2). For a
+    /// connection its program has let go of there is nobody to read it:
+    /// the caller answers with a reset (`abort`), as Linux does
+    /// (`tcp_rcv_state_process`), so that the peer's next `write` fails
+    /// instead of filling a buffer nobody empties.
+    pub fn newDataAfterClose(self: *const Connection, s: Segment) bool {
+        if (self.state != .fin_wait_1 and self.state != .fin_wait_2) return false;
+        if (s.flags.rst or s.payload.len == 0) return false;
+        return seqLt(self.rcv_nxt, s.seq +% @as(u32, @intCast(s.payload.len)));
+    }
+
     /// End it now: a reset to the peer, everything queued dropped.
     pub fn abort(self: *Connection) void {
         switch (self.state) {
@@ -1238,6 +1299,7 @@ pub const Connection = struct {
         if (self.err == null) self.err = why;
         self.rto_deadline = null;
         self.time_wait_deadline = null;
+        self.fin_wait_deadline = null;
         self.keep_deadline = null;
         self.fast_retransmit = false;
         self.ack_pending = false;
@@ -1763,7 +1825,10 @@ pub const Connection = struct {
             self.rto_deadline = if (self.snd_una == self.snd_max) null else now + self.rto;
 
             if (fin_acked) switch (self.state) {
-                .fin_wait_1 => self.state = .fin_wait_2,
+                .fin_wait_1 => {
+                    self.state = .fin_wait_2;
+                    if (self.let_go) self.fin_wait_deadline = now + self.config.fin_timeout;
+                },
                 .closing => self.enterTimeWait(now),
                 .last_ack => {
                     self.finish(null);
@@ -2117,10 +2182,12 @@ pub const Connection = struct {
     /// (The sending of a part of a run is taken to be its run's first: so
     /// a run's own parts compare by their numbers, and nothing is taken
     /// to be later than it was.)
-    fn rackUpdate(self: *Connection, now: u64, s: Segment, old_una: u32, old_sacked: *const Ranges) void {
+    fn rackUpdate(self: *Connection, now_ms: u64, s: Segment, old_una: u32, old_sacked: *const Ranges) void {
+        const now = self.micros(now_ms);
         var best_order: ?u64 = null;
         var best_at: u64 = 0;
         var best_end: u32 = 0;
+        var best_ever = false;
         var top: ?u32 = null;
         for (self.xmit.slice(), 0..) |r, i| {
             const rs = self.xmit.runStart(i);
@@ -2140,8 +2207,8 @@ pub const Connection = struct {
             if (top == null or seqLt(top.?, e)) top = e;
             if (!r.ever and seqLt(e, self.rack_fack)) self.reordering_seen = true;
             if (r.ever) {
-                if (self.ts_ok and s.ts != null and seqLt(s.ts.?.ecr, @as(u32, @truncate(r.at)))) continue;
-                if (self.min_rtt) |m| {
+                if (self.ts_ok and s.ts != null and seqLt(s.ts.?.ecr, @as(u32, @truncate(r.at / 1000)))) continue;
+                if (self.leastRttUs()) |m| {
                     if (now -| r.at < m) continue;
                 }
             }
@@ -2149,6 +2216,7 @@ pub const Connection = struct {
                 best_order = r.first;
                 best_at = r.at;
                 best_end = e;
+                best_ever = r.ever;
             }
         }
         if (top) |t| {
@@ -2156,6 +2224,8 @@ pub const Connection = struct {
         }
         const order = best_order orelse return;
         self.rack_rtt = now -| best_at;
+        // A round trip by the microsecond, of a segment sent once.
+        if (self.fine and !best_ever) self.fineRtt(now, self.rack_rtt);
         if (self.rack_order == null or sentAfter(order, best_end, self.rack_order.?, self.rack_end)) {
             self.rack_order = order;
             self.rack_end = best_end;
@@ -2184,6 +2254,56 @@ pub const Connection = struct {
         if (self.reo_wnd_persist == 0) self.reo_wnd_mult = 1;
     }
 
+    /// The microsecond of `now` (milliseconds): the one the caller gave
+    /// for this call (`clock_us`), if it lies in that millisecond; else
+    /// the millisecond's first.
+    fn micros(self: *Connection, now: u64) u64 {
+        if (self.clock_us / 1000 == now) {
+            self.fine = true;
+            return self.clock_us;
+        }
+        return now * 1000;
+    }
+
+    /// `micros`, for the tests.
+    pub fn microsForTest(self: *Connection, now: u64) u64 {
+        return self.micros(now);
+    }
+
+    /// One round trip took `r` microseconds, measured at `now`
+    /// (microseconds) from when a segment sent once went out: the least
+    /// (kept for `MIN_RTT_WINDOW`) and the smoothed one, for `reoWndUs`.
+    fn fineRtt(self: *Connection, now: u64, r: u64) void {
+        if (self.min_rtt_us == null or r <= self.min_rtt_us.? or now -| self.min_rtt_us_at > MIN_RTT_WINDOW * 1000) {
+            self.min_rtt_us = r;
+            self.min_rtt_us_at = now;
+        }
+        self.srtt_us = if (self.srtt_us) |sm| (7 * sm + r) / 8 else r;
+    }
+
+    /// The least round trip in microseconds: measured so where the clock
+    /// is fine, else the milliseconds'.
+    fn leastRttUs(self: *const Connection) ?u64 {
+        if (self.fine) {
+            if (self.min_rtt_us) |m| return m;
+        }
+        return if (self.min_rtt) |m| m * 1000 else null;
+    }
+
+    /// RACK.reo_wnd in microseconds, for `rackDetectLoss`: `reoWnd`'s,
+    /// where the clock counts milliseconds; with a fine clock, the same
+    /// rule on the round trips measured in microseconds (`fineRtt`), with
+    /// no floor of a millisecond: a quarter of the least round trip for
+    /// each step of the multiplier, at most the smoothed one.
+    fn reoWndUs(self: *const Connection) u64 {
+        if (!self.fine or self.min_rtt_us == null or self.srtt_us == null) return self.reoWnd() * 1000;
+        if (!self.reordering_seen) {
+            if (self.in_recovery or self.rto_recovery) return 0;
+            if (self.dupThreshSacked()) return 0;
+        }
+        return @max(@min(@as(u64, self.reo_wnd_mult) * self.min_rtt_us.? / 4, self.srtt_us.?), 1);
+    }
+
     /// RACK.reo_wnd (RFC 8985, 6.2 step 4), in milliseconds: with no
     /// reordering seen, nothing in recovery or with DupThresh segments
     /// SACKed; else a quarter of the least round trip for each step of
@@ -2206,10 +2326,13 @@ pub const Connection = struct {
     /// reordering timer is set (to the latest of them, as the RFC says).
     /// A copy sent again that is lost so is to go again. Whether anything
     /// was newly taken to be lost.
-    fn rackDetectLoss(self: *Connection, now: u64) bool {
+    fn rackDetectLoss(self: *Connection, now_ms: u64) bool {
         self.rack_deadline = null;
         const order = self.rack_order orelse return false;
-        const reo = self.reoWnd();
+        // (In microseconds from here: the sendings' times, RACK's round
+        // trip and the window.)
+        const now = self.micros(now_ms);
+        const reo = self.reoWndUs();
         var wait: u64 = 0;
         var newly = false;
         var i: usize = 0;
@@ -2236,7 +2359,8 @@ pub const Connection = struct {
                 newly = true;
             } else wait = @max(wait, due - now);
         }
-        if (wait != 0) self.rack_deadline = now + wait;
+        // (The timer counts milliseconds: the first at or after it.)
+        if (wait != 0) self.rack_deadline = now_ms + (wait + 999) / 1000;
         return newly;
     }
 
@@ -2368,7 +2492,7 @@ pub const Connection = struct {
     fn noteSent(self: *Connection, now: u64, r: Range, mark: SentRuns.Run) void {
         if (!self.sack_ok) return;
         var m = mark;
-        m.at = now;
+        m.at = self.micros(now);
         self.xmit.paint(r.seq, r.seq +% r.len +% @intFromBool(r.fin), m);
         if (self.in_recovery) self.prr_out +%= r.len;
     }
@@ -2421,7 +2545,7 @@ pub const Connection = struct {
     /// `s` goes on the wire, written into `buf`. A D-SACK block it
     /// carries is not told again (one that did not fit waits for the
     /// next acknowledgment).
-    fn emit(self: *Connection, buf: []u8, s: Segment) usize {
+    fn emit(self: *Connection, buf: []u8, s: *const Segment) usize {
         if (self.dsack != null and s.flags.ack and !s.flags.syn and s.sack_count != 0) self.dsack = null;
         return write(buf, s, self.local.addr, self.remote.addr);
     }
@@ -2443,6 +2567,7 @@ pub const Connection = struct {
     fn enterTimeWait(self: *Connection, now: u64) void {
         self.state = .time_wait;
         self.time_wait_deadline = now + self.config.time_wait;
+        self.fin_wait_deadline = null;
         self.rto_deadline = null;
         self.keep_deadline = null;
         self.delack_deadline = null; // (the FIN that brought us here is acknowledged at once)
@@ -2460,7 +2585,7 @@ pub const Connection = struct {
     /// program did nothing; null if never.
     pub fn nextDeadline(self: *const Connection) ?u64 {
         var d: ?u64 = self.rto_deadline;
-        for ([_]?u64{ self.time_wait_deadline, self.keep_deadline, self.delack_deadline, self.sws_deadline, self.rack_deadline, self.tlp_deadline }) |other| {
+        for ([_]?u64{ self.time_wait_deadline, self.fin_wait_deadline, self.keep_deadline, self.delack_deadline, self.sws_deadline, self.rack_deadline, self.tlp_deadline }) |other| {
             if (other) |o| d = if (d) |have| @min(have, o) else o;
         }
         return d;
@@ -2480,6 +2605,10 @@ pub const Connection = struct {
     /// What has run out by `now`.
     fn expire(self: *Connection, now: u64) void {
         if (self.time_wait_deadline) |d| {
+            if (now >= d) return self.finish(null);
+        }
+        // Let go of, and the peer's end never came (`letGo`).
+        if (self.fin_wait_deadline) |d| {
             if (now >= d) return self.finish(null);
         }
         if (self.delack_deadline) |d| {
@@ -2606,28 +2735,17 @@ pub const Connection = struct {
     /// enough); its length, or null if there is nothing to send now.
     /// Called until it says null, after every `receive`, after what the
     /// program did, and when `nextDeadline` has come.
+    ///
+    /// (Each segment is made in a function of its own: a `Segment` in this
+    /// frame for each kind would be on the stack under all of them.)
     pub fn transmit(self: *Connection, now: u64, buf: []u8) ?usize {
-        if (self.reset_pending) |r| {
-            self.reset_pending = null;
-            const s: Segment = .{
-                .src_port = self.local.port,
-                .dst_port = self.remote.port,
-                .seq = r.seq,
-                .ack = r.ack orelse 0,
-                .flags = .{ .rst = true, .ack = r.ack != null },
-                .window = 0,
-            };
-            return self.emit(buf, s);
-        }
+        if (self.reset_pending != null) return self.sendReset(buf);
         self.expire(now);
         switch (self.state) {
             .closed => return null,
             .syn_sent, .syn_received => {
                 if (self.snd_nxt != self.iss) return null; // sent, and not timed out
-                const s = self.header(now, self.iss, .{ .syn = true, .ack = self.state == .syn_received });
-                self.snd_nxt = self.iss +% 1;
-                self.sent(now, self.iss);
-                return self.emit(buf, s);
+                return self.sendSyn(now, buf);
             },
             else => {},
         }
@@ -2762,8 +2880,7 @@ pub const Connection = struct {
                 self.keep_deadline = now + self.config.keep_interval;
                 // One number back: old to the peer, so it answers with
                 // what it expects.
-                const s = self.header(now, self.snd_una -% 1, .{ .ack = true });
-                return self.emit(buf, s);
+                return self.sendAck(now, buf, self.snd_una -% 1);
             }
         }
 
@@ -2774,10 +2891,38 @@ pub const Connection = struct {
             // is refused before its acknowledgment is read. If its own
             // acknowledgments were lost too and it went back as well, the
             // two would answer each other's refusals until both gave up.
-            const s = self.header(now, self.snd_max, .{ .ack = true });
-            return self.emit(buf, s);
+            return self.sendAck(now, buf, self.snd_max);
         }
         return null;
+    }
+
+    /// `transmit`'s reset, which is pending.
+    fn sendReset(self: *Connection, buf: []u8) usize {
+        const r = self.reset_pending.?;
+        self.reset_pending = null;
+        const s: Segment = .{
+            .src_port = self.local.port,
+            .dst_port = self.remote.port,
+            .seq = r.seq,
+            .ack = r.ack orelse 0,
+            .flags = .{ .rst = true, .ack = r.ack != null },
+            .window = 0,
+        };
+        return self.emit(buf, &s);
+    }
+
+    /// `transmit`'s SYN (with its ACK, for a passive open).
+    fn sendSyn(self: *Connection, now: u64, buf: []u8) usize {
+        const s = self.header(now, self.iss, .{ .syn = true, .ack = self.state == .syn_received });
+        self.snd_nxt = self.iss +% 1;
+        self.sent(now, self.iss);
+        return self.emit(buf, &s);
+    }
+
+    /// `transmit`'s acknowledgment without data, numbered `seq`.
+    fn sendAck(self: *Connection, now: u64, buf: []u8, seq: u32) usize {
+        const s = self.header(now, seq, .{ .ack = true });
+        return self.emit(buf, &s);
     }
 
     /// Send `r` again: data already sent, from `tx`, and the FIN if `r`
@@ -2790,7 +2935,7 @@ pub const Connection = struct {
         self.withData(&s, data);
         self.timing = false;
         if (self.rto_deadline == null) self.rto_deadline = now + self.rto;
-        return self.emit(buf, s);
+        return self.emit(buf, &s);
     }
 
     /// Send what `nextSeg` chose, which is lost, again: the copy is on
@@ -2824,7 +2969,7 @@ pub const Connection = struct {
         // Going back over what was sent: what is lost, sent again.
         self.noteSent(now, .{ .seq = seq, .len = n, .fin = fin }, if (new) .{} else .{ .lost = true, .retrans = true, .ever = true });
         self.sent(now, seq);
-        return self.emit(buf, s);
+        return self.emit(buf, &s);
     }
 
     /// Nagle's rule (RFC 896, RFC 1122 4.2.3.4) with Minshall's change, as

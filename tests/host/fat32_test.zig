@@ -533,6 +533,38 @@ test "FAT12, FAT16 and exFAT are refused, and what is no FAT at all" {
     try expect(!probe.outside);
 }
 
+test "runs of chains are kept: a read anywhere in files walked before takes no step along their chains" {
+    const data = try gpa.alloc(u8, MIB);
+    defer gpa.free(data);
+    for (data, 0..) |*x, i| x.* = mkfat.patternByte(i);
+    const tree = [_]Node{ .{ .name = "one.mib", .data = data }, .{ .name = "two.mib", .data = data } };
+    const img = try Image.make(40 * MIB, 512, &tree, .{});
+    defer img.deinit();
+    const v = try img.open();
+    const one = try v.lookup("/one.mib");
+    const two = try v.lookup("/two.mib");
+    var buf: [700]u8 = undefined;
+    // Both walked once, to their ends.
+    const before = v.walked;
+    for ([_]fat32.Entry{ one, two }) |e| {
+        try expectEqual(buf.len, try v.read(e.first_cluster, e.size, e.size - buf.len, &buf));
+    }
+    const walked = v.walked;
+    const clusters = (MIB + v.cluster_bytes - 1) / v.cluster_bytes;
+    try expect(walked - before >= 2 * (clusters - 2) and walked - before <= 2 * clusters);
+    // Now anywhere in either, in any order: the right bytes, and no step
+    // (but the one or two from a read's first cluster into its next).
+    var prng = std.Random.DefaultPrng.init(0xFA7_C4C4E);
+    const r = prng.random();
+    for (0..600) |_| {
+        const e = if (r.boolean()) one else two;
+        const off = r.uintLessThan(u64, e.size - buf.len);
+        try expectEqual(buf.len, try v.read(e.first_cluster, e.size, off, &buf));
+        try expectEqualSlices(u8, data[@intCast(off)..][0..buf.len], &buf);
+    }
+    try expect(v.walked - walked <= 2 * 600);
+}
+
 test "cluster chains: loops, free, bad and out-of-range clusters, chains shorter and longer than the size" {
     const img = try Image.make(40 * MIB, 512, &sample, .{});
     defer img.deinit();

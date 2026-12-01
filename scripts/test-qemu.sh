@@ -40,6 +40,10 @@
 #          the page cache, synced and not, with the first boot's block
 #          writes recorded and replayed at every crash point
 #          (tools/crash-replay)
+#   image  boot twice with the same copy of the NVMe disk, its EROFS
+#          partition as the root and its myfs partition as the system's
+#          state (/var, /home, /root, /etc over the image's): the second
+#          boot must find what the first wrote
 #   shell  the system as a user boots it: init starts the shell, and a
 #          session is typed over the serial line (tests/shell/session.txt):
 #          commands, pipelines with Zig and C programs, redirection, line
@@ -338,7 +342,7 @@ expect_case_output() {
         fail "the wall clock says $rt, the host $(date +%s)"
     fi
     # Interrupts' handlers run on stacks of their own, which are used and not too deep.
-    expect_line '^MYOS_IRQ_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=12288$'
+    expect_line '^MYOS_IRQ_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=10240$'
     expect_line '^\[PASS\] interrupt stack usage below the warning level$'
     # The deepest use of an emergency stack (a debug trap that ends a process) is reported and under its warning level.
     expect_line '^MYOS_IST_PEAK bytes=[1-9][0-9]* of=4096$'
@@ -494,6 +498,11 @@ boot_scenario() {
             fi
             boot persist_reboot max 1 persist_read "" "$out/persist/disk.img"
             ;;
+        image)
+            boot image max 1 image_first
+            echo "$status" >"$out/image/first-status"
+            boot image_reboot max 1 image_second "" "$out/image/disk.img"
+            ;;
         *) boot "$1" ;;
     esac
 }
@@ -575,7 +584,7 @@ run_scenario() {
             expect_line '^MYOS_TEST_SUMMARY passed=[1-9][0-9]* failed=0$'
             if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
             # The deepest kernel stack use of the run is reported and under the warning level.
-            expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=12288$'
+            expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=10240$'
             expect_line '^\[PASS\] kernel stack usage below the warning level$'
             if grep -q 'of its kernel stack' "$log"; then fail "a thread came close to filling its kernel stack: $(grep 'of its kernel stack' "$log" | tr '\n' ' ')"; fi
             [[ "$scenario" == tests_fxsave || -n "$cases_filter" ]] || expect_case_output
@@ -768,12 +777,30 @@ run_scenario() {
             # program's promises kept (`crash-replay --myfs`).
             grep -aqE '^MYOS_MYFS_PERSIST_WROTE 0$' "$first_log" || fail "the first boot's myfs program did not end well: $(grep -a 'MYOS_MYFS_PERSIST_WROTE' "$first_log" || echo nothing)"
             grep -aqE '^MYOS_MYFS_PERSIST_READ 0$' "$log" || fail "the second boot's myfs program found a promise broken: $(grep -a 'MYOS_MYFS_PERSIST_READ' "$log" || echo nothing)"
+            # A .NET program that saves as .NET programs do (a temporary
+            # file synced, then `File.Move` or `File.Replace`), if it was
+            # built: its promises are among those the replay checks.
+            if [[ -e zig-out/test/initrd/fixtures/dotnet-persist-static ]]; then
+                grep -aqE '^MYOS_MYFS_PERSIST_NET_WROTE 0$' "$first_log" || fail "the first boot's .NET program did not end well: $(grep -a 'MYOS_MYFS_PERSIST_NET_WROTE\|dotnet-persist:' "$first_log" | tr '\n' ' ')"
+                grep -aqE '^MYOS_MYFS_REC S nstate3$' "$first_log" || fail "the first boot's .NET program did not mark its last save"
+                grep -aqE '^MYOS_MYFS_PERSIST_NET_READ 0$' "$log" || fail "the second boot's .NET program found something wrong: $(grep -a 'MYOS_MYFS_PERSIST_NET_READ\|dotnet-persist:' "$log" | tr '\n' ' ')"
+            fi
             [[ "$(cat "$out/persist/fsck-first" 2>/dev/null)" == ok ]] || fail "fsck-myfs after the first boot: $(tr '\n' ' ' <"$out/persist/fsck-first.txt" 2>/dev/null)"
             if replayed=$(zig-out/bin/crash-replay --myfs "$myfs_offset" "$myfs_length" "$test_disk" "$first_log" 2>&1); then
                 echo "  $replayed" | tail -1
             else
                 fail "a crash state of the first boot's writes to the myfs volume is not whole: $(echo "$replayed" | tr '\n' ' ')"
             fi
+            ;;
+        image)
+            expect_status 1
+            # (The second boot's log is the one shown if this fails.)
+            local image_first_log="$out/image/serial-clean.log" image_first_status
+            log="$out/image_reboot/serial-clean.log"
+            image_first_status=$(cat "$out/image/first-status" 2>/dev/null || echo none)
+            [[ "$image_first_status" == 1 ]] || fail "the first boot ended with QEMU exit status $image_first_status, expected 1"
+            grep -aqE '^MYOS_IMAGE_FIRST 0$' "$image_first_log" || fail "the first boot on the image: $(grep -a 'MYOS_IMAGE_FIRST' "$image_first_log" || echo nothing) ($image_first_log)"
+            grep -aqE '^MYOS_IMAGE_SECOND 0$' "$log" || fail "the second boot on the image: $(grep -a 'MYOS_IMAGE_SECOND' "$log" || echo nothing)"
             ;;
         sleep_with_lock)
             expect_status 3
@@ -806,7 +833,7 @@ run_scenario() {
 }
 
 scenarios=("$@")
-((${#scenarios[@]})) || scenarios=(tests tests_fxsave tests_smp tests_kvm panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist shell)
+((${#scenarios[@]})) || scenarios=(tests tests_fxsave tests_smp tests_kvm panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell)
 boot_short_scenarios "${scenarios[@]}"
 for s in "${scenarios[@]}"; do run_scenario "$s"; done
 

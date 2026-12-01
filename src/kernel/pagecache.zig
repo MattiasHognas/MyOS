@@ -20,8 +20,9 @@
 //! eight) do the requests of many pages (`pagecache_core.Run`): reads of
 //! missing pages and read-ahead, write-backs of neighbours, flushes. Each
 //! waits for the driver on its own stack, so several requests are in
-//! flight at once (one per thread, on the NVMe queue of the thread's
-//! CPU), and a thread deep in a filesystem waits only for a page's state.
+//! flight at once (up to eight per thread, started together and then
+//! each waited for, on the NVMe queue of the thread's CPU), and a thread
+//! deep in a filesystem waits only for a page's state.
 //! A block device's object keeps a read-ahead table (`Slot.readahead`).
 //!
 //! **Memory** is bounded: at most a quarter of the machine's pages, and
@@ -39,7 +40,8 @@
 //! device is (registered devices are never removed); a device that does
 //! go (a test's) is `closeDevice`d, which throws its pages away. A file
 //! mapped shared has an object of its own (`filemap.zig`), its owner's:
-//! its pages may be mapped by programs (never dropped while they are), and
+//! its pages may be mapped by programs (taken out of their page tables
+//! before they are dropped: `pagecache_core.unmapOne`), and
 //! only the write-back thread and `sync` write them back.
 
 const std = @import("std");
@@ -199,10 +201,10 @@ pub fn init() void {
 }
 
 /// The I/O threads for `cpus` CPUs: two each, at least two and at most
-/// eight. Each has one request in flight at a time (the NVMe driver's
-/// calls wait), so these are the requests a disk sees at once: what read-
-/// ahead and write-back keep busy (Linux keeps more in flight per queue;
-/// this is below its depth).
+/// eight. Each has up to eight requests in flight at a time (`MANY`:
+/// started together, then each waited for), so a disk sees as many at
+/// once as read-ahead and write-back ask for, up to the cache's pool of
+/// requests (`core.RUNS`).
 pub fn ioThreadsFor(cpus: usize) usize {
     return std.math.clamp(2 * cpus, 2, 8);
 }
@@ -212,19 +214,35 @@ pub fn ioThreadsFor(cpus: usize) usize {
 /// driver on its own (a path walk, the VFS and a filesystem's structures
 /// leave no room for the driver's wait below them).
 fn ioThread() void {
+    // Where the pages of the requests it has in flight are listed: more
+    // than its stack has room for (8 KiB). Without it, one at a time.
+    const scratch: ?[]*core.Page = heap.allocator.alloc(*core.Page, MANY * core.MAX_RUN) catch null;
+    var runs: [MANY]*core.Run = undefined;
     while (true) {
-        const run = blk: {
+        var n: usize = 0;
+        {
             const held = cache.env.lock();
             defer cache.env.unlock(held);
             while (cache.env.io_head == null) cache.env.io_work.wait(&cache.env.spin);
-            const r = cache.env.io_head.?;
-            cache.env.io_head = r.next;
-            if (cache.env.io_head == null) cache.env.io_tail = null;
-            break :blk r;
-        };
-        cache.perform(run);
+            // What is waiting, as far as it goes together: a flush is
+            // made alone, after what was asked for before it.
+            const most: usize = if (scratch == null) 1 else MANY;
+            while (n < most) {
+                const r = cache.env.io_head orelse break;
+                if (r.kind == .flush and n != 0) break;
+                cache.env.io_head = r.next;
+                if (cache.env.io_head == null) cache.env.io_tail = null;
+                runs[n] = r;
+                n += 1;
+                if (r.kind == .flush) break;
+            }
+        }
+        if (n == 1) cache.perform(runs[0]) else cache.performMany(runs[0..n], scratch.?);
     }
 }
+
+/// The requests one I/O thread has in flight at most.
+const MANY = core.Cache(Env).MANY;
 
 /// The longest the thread sleeps between passes while anything is dirty,
 /// whatever `period_ticks` says (30 s): the timer cannot be armed
@@ -283,6 +301,18 @@ pub fn volumeOf(o: *const Object) core.Volume {
 /// Read `buf.len` bytes of `o` from `offset` through the cache.
 pub fn read(o: *Object, offset: u64, buf: []u8) Error!usize {
     return cache.read(o, offset, buf);
+}
+
+/// `read` that says nothing about what is read next, and reads nothing
+/// ahead (`Cache.readPlain`).
+pub fn readPlain(o: *Object, offset: u64, buf: []u8) Error!usize {
+    return cache.readPlain(o, offset, buf);
+}
+
+/// Have pages `first .. first + n` of `o` read by requests nobody waits
+/// for (`Cache.prefetch`).
+pub fn prefetch(o: *Object, first: u64, n: u64) void {
+    cache.prefetch(o, first, n);
 }
 
 /// `read` within one page, only from memory: false if the page is not in
@@ -380,6 +410,12 @@ pub fn dropAll() usize {
     _ = syncAll();
     _ = cache.dropClean();
     return stats().pages;
+}
+
+/// Drop the clean pages `first` to `first + count - 1` of `o` that nobody
+/// is using (`Cache.forget`); returns how many.
+pub fn forget(o: *Object, first: u64, count: u64) usize {
+    return cache.forget(o, first, count);
 }
 
 /// Drop the clean pages nobody is using; returns how many.

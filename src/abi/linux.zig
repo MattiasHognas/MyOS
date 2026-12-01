@@ -347,6 +347,16 @@ pub const Sys = struct {
     /// groups the caller's view lets it take to the `u32` lists at
     /// `users` and `groups` (`viewids.zig`).
     pub const myos_ids = 1027;
+    /// `myos_names(names, count)`: narrow the abstract Unix-domain names
+    /// the caller may bind to those that begin with one of the `count`
+    /// prefixes at `names` (`struct iovec` each); none: no abstract name
+    /// (`view.zig`).
+    pub const myos_names = 1028;
+    /// `myos_socket_net(fd, rules, count)`: narrow what may still be
+    /// done with the socket `fd` to the `count` rules (`NetRule`) at
+    /// `rules`; the socket carries that to whoever holds it
+    /// (`netgrant.zig`).
+    pub const myos_socket_net = 1029;
     /// `faccessat(dirfd, path, mode)` and `faccessat2(..., flags)`.
     pub const faccessat = 269;
     pub const faccessat2 = 439;
@@ -549,6 +559,7 @@ pub const DIRENT_HEADER = 19;
 pub const DT = struct {
     pub const FIFO = 1;
     pub const CHR = 2;
+    pub const BLK = 6;
     pub const DIR = 4;
     pub const REG = 8;
     pub const LNK = 10;
@@ -828,6 +839,7 @@ pub const S = struct {
     /// Mask of the file type bits.
     pub const IFMT = 0o170000;
     pub const IFCHR = 0o020000;
+    pub const IFBLK = 0o060000;
     pub const IFIFO = 0o010000;
     pub const IFREG = 0o100000;
     pub const IFDIR = 0o040000;

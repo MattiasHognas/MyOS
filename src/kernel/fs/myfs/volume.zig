@@ -183,6 +183,13 @@ pub const Volume = struct {
     written: u64 = 0,
     buf: *[BLOCK]u8,
     buf2: *[BLOCK]u8,
+    /// The extent `readFileBlock` found last: of which inode (0: none),
+    /// and the tree's count of changes then (`Tree.changes`).
+    last_extent: Located = undefined,
+    last_extent_ino: u64 = 0,
+    last_extent_changes: u64 = 0,
+    /// `takeDataBlockRead`.
+    data_block_read: ?u64 = null,
 
     // -----------------------------------------------------------------
     // Making, opening, closing
@@ -1106,14 +1113,68 @@ pub const Volume = struct {
     /// Read file block `fb` of `ino` into `buf`, checked against its
     /// extent's checksum; a hole reads as zeroes.
     fn readFileBlock(v: *Volume, ino: u64, fb: u64, buf: *[BLOCK]u8) Error!void {
-        var loc: Located = undefined;
-        if (!try v.findExtent(ino, fb, &loc)) {
-            @memset(buf, 0);
-            return;
+        // The extent found for the block before, if this one is in it and
+        // the tree has not changed since: a file read block after block
+        // walks the tree once an extent (64 blocks), not once a block.
+        const known = v.last_extent_ino == ino and v.last_extent_changes == v.tree.changes and
+            fb >= v.last_extent.fstart and fb < v.last_extent.fstart + v.last_extent.ext.count;
+        if (!known) {
+            v.last_extent_ino = 0;
+            if (!try v.findExtent(ino, fb, &v.last_extent)) {
+                @memset(buf, 0);
+                return;
+            }
+            v.last_extent_ino = ino;
+            v.last_extent_changes = v.tree.changes;
         }
+        const loc = &v.last_extent;
         const k: usize = @intCast(fb - loc.fstart);
         try v.readBlock(loc.ext.start + k, buf);
         if (format.crc(buf) != loc.ext.csums[k]) return error.Corrupt;
+        v.data_block_read = loc.ext.start + k;
+    }
+
+    /// File block `fb` of the file `ino`, whole, into `buf`: zeroes for a
+    /// hole or past the end. For a caller that knows `ino` is a file it
+    /// holds and keeps its size itself (the kernel's cache of the file's
+    /// pages, filling one): nothing but the block's extent is looked up,
+    /// and the path is short (it lies under a `read`, a page fault or an
+    /// `execve`, and above the device's own reading).
+    pub fn readBlockOfFile(v: *Volume, ino: u64, fb: u64, buf: *[BLOCK]u8) Error!void {
+        try v.readable();
+        return v.readFileBlock(ino, fb, buf);
+    }
+
+    /// A piece of a file on the volume: `count` blocks from `start`.
+    pub const Piece = struct { start: u64, count: u64 };
+
+    /// Where file blocks `fb` and after of the file `ino` lie on the
+    /// volume, as far as they are next to each other there (through
+    /// extents that follow one another) and at most `max` blocks. Null
+    /// for a hole, or past the file's last block. For a caller that reads
+    /// a file ahead: the blocks to have ready, wherever they are.
+    pub fn pieceOf(v: *Volume, ino: u64, fb: u64, max: u64) Error!?Piece {
+        try v.readable();
+        var loc: Located = undefined;
+        var piece: Piece = .{ .start = 0, .count = 0 };
+        while (piece.count < max) {
+            if (!try v.findExtent(ino, fb + piece.count, &loc)) break;
+            const k = fb + piece.count - loc.fstart;
+            const at = loc.ext.start + k;
+            if (piece.count == 0) piece.start = at else if (at != piece.start + piece.count) break;
+            piece.count += @min(loc.ext.count - k, max - piece.count);
+        }
+        return if (piece.count == 0) null else piece;
+    }
+
+    /// The volume's block the last read of a file's block came from, if
+    /// one has since `takeDataBlockRead` was last asked: for a caller
+    /// that keeps the file's data itself (the kernel's cache of the
+    /// file's pages) and need not have it kept as the device's as well.
+    pub fn takeDataBlockRead(v: *Volume) ?u64 {
+        const b = v.data_block_read;
+        v.data_block_read = null;
+        return b;
     }
 
     fn readData(v: *Volume, ino: u64, i: *const Inode, offset: u64, buf: []u8) Error!usize {
@@ -1124,8 +1185,13 @@ pub const Volume = struct {
             const at = offset + done;
             const in_block: usize = @intCast(at % BLOCK);
             const len = @min(n - done, BLOCK - in_block);
-            try v.readFileBlock(ino, at / BLOCK, v.buf2);
-            @memcpy(buf[done..][0..len], v.buf2[in_block..][0..len]);
+            if (len == BLOCK) {
+                // A whole block: read where it is wanted, not copied.
+                try v.readFileBlock(ino, at / BLOCK, buf[done..][0..BLOCK]);
+            } else {
+                try v.readFileBlock(ino, at / BLOCK, v.buf2);
+                @memcpy(buf[done..][0..len], v.buf2[in_block..][0..len]);
+            }
             done += len;
         }
         return n;

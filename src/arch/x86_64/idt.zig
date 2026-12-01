@@ -42,6 +42,7 @@ const root = @import("root");
 const apic = @import("../../arch/x86_64/apic.zig");
 const backtrace = @import("../../kernel/debug/backtrace.zig");
 const kstack = @import("../../kernel/kstack.zig");
+const stack_probe = @import("../../kernel/stack_probe.zig");
 const percpu = @import("percpu.zig");
 const context = @import("context.zig");
 const process = @import("../../kernel/process.zig");
@@ -392,74 +393,103 @@ fn runHandler(f: *Frame) void {
 
 fn handlerOnStack(frame: usize) callconv(.c) void {
     const f: *Frame = @ptrFromInt(frame);
+    // How deep the thread's stack was, looked at here, on the interrupt
+    // stack: on the thread's, the call chain it keeps would be on top of
+    // the deepest paths it is there to find.
+    if (comptime kstack.track_usage) noteDepth(f);
     handlers[f.vector].?(f);
 }
 
+/// (The entry from `isr_common`: a frame of its own for hardware
+/// interrupts and one for exceptions, so that what one needs is not on
+/// the stack under the other. An interrupt or a page fault in ring 0 comes
+/// on top of whatever the thread's stack holds, the deepest paths too.)
 export fn interruptHandler(f: *Frame) callconv(.c) void {
     if (f.vector == apic.SPURIOUS) return; // spurious: no EOI
-    if (comptime kstack.track_usage) {
-        if (f.cs & 3 == 0 and f.vector >= 32) noteDepth(f);
+    if (f.cs & 3 == 3) stack_probe.newPath(null); // `-Dstack-probe` only
+    if (f.vector >= 32) hardwareInterrupt(f) else exception(f);
+}
+
+/// A device's or the timer's interrupt, or one from another CPU.
+fn hardwareInterrupt(f: *Frame) void {
+    apic.eoi(); // BEFORE the switch of threads the handler may ask for
+    random.interruptTiming(f.vector, f.rip);
+    runHandler(f);
+    // Back on the thread's stack: the switch a handler asked for.
+    thread.afterInterrupt();
+    // On the way back to a program whose process is ending: not there.
+    // A signal for it is delivered now.
+    if (f.cs & 3 == 3) {
+        process.dieIfKilled();
+        signal.atInterruptReturn(f);
     }
+}
+
+/// An exception (vectors 0 to 31). A page fault on a user address may be
+/// the first touch of memory the program has every right to: then it gets
+/// the page and carries on. That goes for a fault from ring 3, and for one
+/// inside a user copy in a system call (reading into a buffer nothing was
+/// written to yet). Everything else is `unhandled`'s, in a frame that is
+/// not under the fault's handling (the deepest paths of a system call
+/// fault in their copies to user memory).
+fn exception(f: *Frame) void {
+    // The faulting address, read once: a fault that sleeps (a page of a
+    // file read from a disk) may find CR2 another fault's when it is done.
+    const cr2 = if (f.vector == VECTOR_PAGE_FAULT) readCr2() else 0;
+    var outcome: UserFault = .bad;
+    if (f.vector == VECTOR_PAGE_FAULT and (f.cs & 3 == 3 or usercopy.inCopy(f.rip)) and !thread.current().no_fault) {
+        outcome = userPageFault(f, cr2);
+        if (outcome == .handled) return;
+    }
+    unhandled(f, cr2, outcome);
+}
+
+const UserFault = enum { handled, bad, out_of_memory, past_end };
+
+/// A page fault on user memory (`exception`): `handled` if the program, or
+/// the copy that faulted, may go on.
+fn userPageFault(f: *Frame, cr2: u64) UserFault {
+    const p = thread.current().process orelse return .bad;
+    const access: user_memory.Access = .{
+        .write = f.error_code & 2 != 0,
+        .exec = f.error_code & 16 != 0,
+        .present = f.error_code & 1 != 0,
+        // Interrupts on where it faulted: no spinlock held there,
+        // so the fault may sleep (read a page of a file on a disk).
+        .may_sleep = f.rflags & (1 << 9) != 0,
+    };
+    user_memory.handleFault(p, cr2, access) catch |e| return switch (e) {
+        error.OutOfMemory => .out_of_memory,
+        // A page of a file's mapping past its end, or one that could not
+        // be read: `SIGBUS`, as on Linux.
+        error.PastEnd => .past_end,
+        else => .bad,
+    };
+    // The fault may have slept, with interrupts on: a kill or a signal
+    // that came meanwhile interrupted the kernel, not the program, and is
+    // taken now, on the way back to it, as after any interrupt (else a
+    // thread that then only reads what it has would never come through
+    // the kernel again).
+    if (f.cs & 3 == 3) {
+        process.dieIfKilled();
+        signal.atInterruptReturn(f);
+    }
+    return .handled;
+}
+
+/// An exception that is not a page the program may have
+/// (`userPageFault`'s `outcome` for one it was asked about).
+noinline fn unhandled(f: *Frame, cr2: u64, outcome: UserFault) void {
     if (f.vector == VECTOR_NMI) // another CPU is reporting a crash: say where this one was
         ipi.haltIfStoppedAt(.{ .rip = f.rip, .rbp = f.rbp, .user = f.cs & 3 == 3, .rflags = f.rflags });
-    if (f.vector >= 32) {
-        apic.eoi(); // BEFORE the switch of threads the handler may ask for
-        random.interruptTiming(f.vector, f.rip);
-        runHandler(f);
-        // Back on the thread's stack: the switch a handler asked for.
-        thread.afterInterrupt();
-        // On the way back to a program whose process is ending: not there.
-        // A signal for it is delivered now.
-        if (f.cs & 3 == 3) {
-            process.dieIfKilled();
-            signal.atInterruptReturn(f);
-        }
-        return;
-    }
     const name = names[f.vector];
     const from_user = (f.cs & 3) == 3;
     const kernel_fatal = switch (f.vector) {
         VECTOR_NMI, VECTOR_DOUBLE_FAULT, VECTOR_MACHINE_CHECK => true,
         else => false,
     };
-    // A page fault on a user address may be the first touch of memory the
-    // program has every right to: then it gets the page and carries on.
-    // That goes for a fault from ring 3, and for one inside a user copy
-    // in a system call (reading into a buffer nothing was written to yet).
-    var out_of_memory = false;
-    // A page of a file's mapping past its end, or one that could not be
-    // read: `SIGBUS`, as on Linux.
-    var past_end = false;
-    // The faulting address, read once: a fault that sleeps (a page of a
-    // file read from a disk) may find CR2 another fault's when it is done.
-    const cr2 = if (f.vector == VECTOR_PAGE_FAULT) readCr2() else 0;
-    if (f.vector == VECTOR_PAGE_FAULT and (from_user or usercopy.inCopy(f.rip)) and !thread.current().no_fault) {
-        if (thread.current().process) |p| {
-            const access: user_memory.Access = .{
-                .write = f.error_code & 2 != 0,
-                .exec = f.error_code & 16 != 0,
-                .present = f.error_code & 1 != 0,
-                // Interrupts on where it faulted: no spinlock held there,
-                // so the fault may sleep (read a page of a file on a disk).
-                .may_sleep = f.rflags & (1 << 9) != 0,
-            };
-            if (user_memory.handleFault(p, cr2, access)) |_| {
-                // The fault may have slept, with interrupts on: a kill or
-                // a signal that came meanwhile interrupted the kernel, not
-                // the program, and is taken now, on the way back to it, as
-                // after any interrupt (else a thread that then only reads
-                // what it has would never come through the kernel again).
-                if (from_user) {
-                    process.dieIfKilled();
-                    signal.atInterruptReturn(f);
-                }
-                return;
-            } else |e| {
-                out_of_memory = e == error.OutOfMemory;
-                past_end = e == error.PastEnd;
-            }
-        }
-    }
+    const out_of_memory = outcome == .out_of_memory;
+    const past_end = outcome == .past_end;
     if (from_user and !kernel_fatal and !out_of_memory) {
         // A program that handles the signal for this fault is told, and
         // goes on in its handler.

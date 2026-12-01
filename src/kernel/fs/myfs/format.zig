@@ -24,8 +24,21 @@ pub const BLOCK: u32 = 4096;
 /// computes it with the CPU's `crc32` instruction where the target has
 /// SSE4.2 and with tables elsewhere; the results are the same.
 pub fn crc(bytes: []const u8) u32 {
+    return crc_fn(bytes);
+}
+
+/// `std`'s, which for a target without SSE4.2 (the kernel is built for
+/// one: no vector registers in it) is a table and a step for every byte.
+pub fn crcByTable(bytes: []const u8) u32 {
     return std.hash.crc.@"CRC-32/ISCSI".hash(bytes);
 }
+
+/// What computes the checksum. The kernel, built for a CPU without
+/// SSE4.2, puts the `crc32` instruction here when the CPU it runs on has
+/// it (`fs/myfsfs.zig`): every block read or written is checked with it,
+/// and the table took 2 to 3 µs a block where the instruction takes a
+/// tenth of one. Set once, before the first volume is opened.
+pub var crc_fn: *const fn (bytes: []const u8) u32 = crcByTable;
 
 /// What a damaged volume gives.
 pub const Corrupt = error{Corrupt};

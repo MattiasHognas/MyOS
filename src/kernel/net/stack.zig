@@ -156,6 +156,7 @@ pub fn linkIsUp() bool {
 /// `systemd-networkd`; RFC 4436): the cable may be in another network
 /// now, whose server says no.
 pub fn linkChanged(_: *const netdev.Device, up: bool) void {
+    defer tellChange();
     {
         const held = lock.acquire();
         defer unlock(held);
@@ -165,6 +166,11 @@ pub fn linkChanged(_: *const netdev.Device, up: bool) void {
             arp = .{};
         } else if (lease != null) {
             lease_verify = true;
+            _ = lease_waiters.wakeAll();
+        } else {
+            // No lease to renew: whoever keeps asking for one asks now
+            // (`keepAddress`), not when its wait is over.
+            link_came = true;
             _ = lease_waiters.wakeAll();
         }
         _ = waiters.wakeAll(); // (those waiting for ARP or an echo look again)
@@ -745,7 +751,7 @@ pub fn echoSend(u: *Udp, dst: Ip, seq: u16, data: []const u8) UdpError!void {
     const dev = device orelse return error.NoDevice;
     const next = nextHop(dst) orelse return error.NoRoute;
     if (!carrier.load(.acquire)) return drop(); // (as a datagram: `udpSendFromLocked`)
-    const mac = resolveLocked(dev, next, 1000) orelse return error.NoRoute;
+    const mac = resolveLocked(dev, next, 1000) orelse return drop(); // (the same)
     // (After the wait for ARP: `out` is anybody's while the lock is let go.)
     const len = packet.writeIcmpEcho(out[icmp_at..], packet.ICMP_ECHO_REQUEST, u.port, seq, data);
     return ipSend(mac, address, dst, packet.PROTO_ICMP, len);
@@ -966,7 +972,14 @@ fn udpSendFromLocked(chosen: Ip, dst: Ip, src_port: u16, dst_port: u16, data: []
     // as Linux reports it (its card's queue drops it), without a wait for
     // ARP, which nobody would answer.
     if (!carrier.load(.acquire)) return drop();
-    const mac = if (isBroadcast(dst)) packet.BROADCAST else resolveLocked(dev, next, 1000) orelse return error.NoRoute;
+    // The next hop does not answer ARP in time: the datagram is lost, and
+    // reported sent, as Linux reports it (there it waits on the
+    // neighbour's entry and is dropped when that fails; the call has
+    // returned by then). `ENETUNREACH` is for no route, not for a
+    // neighbour that is slow: one asked for just after the address was
+    // set, on a machine whose host had stopped it for a second, made a
+    // datagram beyond the gateway "unreachable" (`docs/todo.md`, 12.2).
+    const mac = if (isBroadcast(dst)) packet.BROADCAST else resolveLocked(dev, next, 1000) orelse return drop();
     // (The address now: ARP's wait let the lock go.)
     const src = address;
     if (packet.UDP_HEADER + data.len <= packet.FRAGMENT_ROOM) {
@@ -1068,6 +1081,7 @@ fn takeLease(r: dhcp.Reply, now_ms: u64) void {
 /// its lease with it (nothing renews it any more). From the kernel; the
 /// calls a program sets it with are 12.3's.
 pub fn setAddress(addr: Ip, mask: Ip, gw: Ip) void {
+    defer tellChange();
     const held = lock.acquire();
     defer unlock(held);
     dropAddressLocked();
@@ -1088,6 +1102,42 @@ pub const Config = struct {
     lease_left_s: ?u32 = null,
 };
 
+/// Who is told when the card's link, the address, the netmask or the
+/// gateway change (route netlink, which tells the sockets that listen:
+/// `netlink.zig`), with what was told last and what is there now. Called
+/// with no lock held, from the thread that made the change.
+var config_hook: ?*const fn (before: Config, after: Config) void = null;
+/// What the hook was last told (`told_lock`).
+var told: Config = .{};
+var told_lock: SpinLock = .{};
+
+/// `f` hears of every change from now on (`config_hook`).
+pub fn setConfigHook(f: *const fn (before: Config, after: Config) void) void {
+    const now = config();
+    const held = told_lock.acquire();
+    defer told_lock.release(held);
+    if (config_hook == null) told = now;
+    config_hook = f;
+}
+
+/// Tell the hook, if what it was told last is not what is there now.
+/// After whatever may have changed it has let the stack's lock go
+/// (a `defer` before the one that takes the lock); from a thread.
+fn tellChange() void {
+    const hook = @atomicLoad(?*const fn (before: Config, after: Config) void, &config_hook, .acquire) orelse return;
+    const now = config();
+    var before: Config = undefined;
+    {
+        const held = told_lock.acquire();
+        defer told_lock.release(held);
+        const same_card = if (told.card) |a| (if (now.card) |b| a.link_up == b.link_up and std.mem.eql(u8, &a.mac, &b.mac) else false) else now.card == null;
+        if (same_card and told.address == now.address and told.netmask == now.netmask and told.gateway == now.gateway) return;
+        before = told;
+        told = now;
+    }
+    hook(before, now);
+}
+
 pub fn config() Config {
     // (The card's link is asked before the lock: a driver's question.)
     const card: @FieldType(Config, "card") = if (device) |d| .{ .mac = d.mac, .link_up = d.link_up() } else null;
@@ -1107,6 +1157,7 @@ pub fn config() Config {
 /// with its lease, as `setAddress` does; a new gateway alone keeps the
 /// lease.
 pub fn changeConfig(old: Config, addr: Ip, mask: Ip, gw: Ip) bool {
+    defer tellChange();
     const held = lock.acquire();
     defer unlock(held);
     if (address != old.address or netmask != old.netmask or gateway != old.gateway) return false;
@@ -1120,6 +1171,7 @@ pub fn changeConfig(old: Config, addr: Ip, mask: Ip, gw: Ip) bool {
 
 /// No address: only the loopback addresses work.
 pub fn clearAddress() void {
+    defer tellChange();
     const held = lock.acquire();
     defer unlock(held);
     dropAddressLocked();
@@ -1147,6 +1199,7 @@ fn dropAddressLocked() void {
 /// While it asks there is no address (the datagrams are from 0.0.0.0, as
 /// the protocol wants), so nothing else can be sent or answered.
 pub fn configure(ms: u64) bool {
+    defer tellChange();
     udpBind(dhcp.CLIENT_PORT, dhcpIn) catch return false;
     defer udpUnbind(dhcp.CLIENT_PORT);
     const held = lock.acquire();
@@ -1200,6 +1253,7 @@ pub const LeaseEvent = enum {
 /// (`configure`). While it asks, the address stays: everything else goes
 /// on. One step, for whatever is due now; from a thread (it waits).
 pub fn maintainLease(ms: u64) LeaseEvent {
+    defer tellChange();
     const event = leaseStep(ms);
     if (event == .refused or event == .expired) _ = configure(ms);
     return event;
@@ -1273,6 +1327,105 @@ pub fn leaseWait(ms: u64) void {
     _ = lease_waiters.waitTimeoutKillable(&lock, timer.msToTicks(ms));
 }
 
+/// The link came up while there was no lease (`linkChanged`): the one who
+/// keeps asking for an address asks now. With the lock held.
+var link_came: bool = false;
+
+/// The first wait before DHCP is asked again when no server answered; it
+/// doubles with each ask that goes unanswered, to sixteen times
+/// (`discoverWaitMs`). Tests shorten it.
+pub var discover_wait_ms: u64 = 4000;
+
+/// How long to wait before asking DHCP again from scratch, after `tries`
+/// asks in a row that nobody answered: 4 s, doubling to 64 (the backoff of
+/// RFC 2131 4.1, which `dhclient` keeps to, then asking for as long as it
+/// runs).
+pub fn discoverWaitMs(tries: u32) u64 {
+    return discover_wait_ms << @intCast(@min(tries, 4));
+}
+
+/// The thread that keeps the address: how many asks in a row went
+/// unanswered.
+pub const Keeper = struct { unanswered: u32 = 0 };
+
+/// What `keepAddress` did.
+pub const Kept = union(enum) {
+    /// It waited: for the lease's next step, or to ask again.
+    waited,
+    /// A step of the lease (`maintainLease`).
+    lease: LeaseEvent,
+    /// DHCP was asked from scratch and gave an address.
+    address,
+    /// DHCP was asked from scratch and nobody answered.
+    no_answer,
+    /// There is no card: nothing to keep, ever.
+    no_card,
+};
+
+/// One step of keeping the network address, for the thread that does
+/// (the boot's, `main.zig`): the lease's next step when there is one
+/// (`maintainLease`, waiting for it first); with none, DHCP asked from
+/// scratch (`configure`), and again and again for as long as nobody
+/// answers, 4 s after the first and then at twice the time up to 64 s,
+/// at once when the link comes up. (It used to ask once: a lease that ran
+/// out with no server there, or a boot before the cable was in, left the
+/// machine without an address until it was started again.) An address
+/// set by hand (`setAddress`, route netlink) is left alone: nothing is
+/// asked while there is one without a lease. Each call waits `ms` at most
+/// for a server's answer. From a thread.
+pub fn keepAddress(k: *Keeper, ms: u64) Kept {
+    if (leaseNextMs()) |next| {
+        k.unanswered = 0;
+        const now = nowMs();
+        if (next > now) {
+            leaseWait(@min(next - now, 60_000));
+            return .waited;
+        }
+        const event = maintainLease(ms);
+        // (Run out or refused: asked again already, once.)
+        if ((event == .expired or event == .refused) and !hasLease()) k.unanswered = 1;
+        return .{ .lease = event };
+    }
+    const State = enum { no_card, by_hand, none };
+    const state: State = blk: {
+        const held = lock.acquire();
+        defer unlock(held);
+        if (device == null) break :blk .no_card;
+        const s: State = if (address != 0) .by_hand else .none;
+        // Not at once after an ask that went unanswered, and not at all
+        // while an address is there by hand (looked at again now and
+        // then); the link coming up ends the wait.
+        const wait = if (s == .by_hand) discoverWaitMs(4) else if (k.unanswered != 0) discoverWaitMs(k.unanswered - 1) else 0;
+        if (wait != 0 and !link_came) {
+            _ = lease_waiters.waitTimeoutKillable(&lock, timer.msToTicks(wait));
+            if (link_came) k.unanswered = 0;
+            link_came = false;
+            // The wait before an ask is over: it goes now, unless there
+            // is an address meanwhile (then that is looked at next).
+            break :blk if (s == .by_hand or address != 0) .by_hand else .none;
+        }
+        link_came = false;
+        break :blk s;
+    };
+    switch (state) {
+        .no_card => return .no_card,
+        .by_hand => return .waited,
+        .none => {},
+    }
+    if (configure(ms)) {
+        k.unanswered = 0;
+        return .address;
+    }
+    k.unanswered +|= 1;
+    return .no_answer;
+}
+
+fn hasLease() bool {
+    const held = lock.acquire();
+    defer unlock(held);
+    return lease != null;
+}
+
 /// For tests: the lease runs from now with these times (ms from now), as
 /// if the server had given a short one.
 pub fn leaseShorten(t1_ms: u64, t2_ms: u64, end_ms: u64) void {
@@ -1292,6 +1445,7 @@ pub fn leaseShorten(t1_ms: u64, t2_ms: u64, end_ms: u64) void {
 /// 2131 4.4.6) and have none. False if there was no lease to give back.
 /// From a thread (the server's hardware address may have to be asked).
 pub fn release() bool {
+    defer tellChange();
     const held = lock.acquire();
     defer unlock(held);
     const dev = device orelse return false;
@@ -1666,6 +1820,15 @@ fn nowMs() u64 {
     return clock.nanos() / std.time.ns_per_ms;
 }
 
+/// The time for a call into `cn`'s connection: the milliseconds it takes,
+/// with the microsecond of the same reading given to it for RACK
+/// (`tcp.Connection.clock_us`). With `cn`'s lock held.
+fn connNow(cn: *Conn) u64 {
+    const ns = clock.nanos();
+    cn.c.clock_us = ns / std.time.ns_per_us;
+    return ns / std.time.ns_per_ms;
+}
+
 /// Where a connection's numbers start: a keyed hash of its two ends, so
 /// each pair has a sequence of its own that nobody else can predict,
 /// plus a clock, so a new connection of the same pair starts above the
@@ -2005,7 +2168,7 @@ fn route(cn: *Conn, now: u64) union(enum) { loopback, card: packet.Mac, nowhere 
 /// `cn`'s lock held.
 fn tcpPump(cn: *Conn) void {
     const at = packet.ETH_HEADER + packet.IP_HEADER;
-    const now = nowMs();
+    const now = connNow(cn);
     // (Before any segment is written: an ARP request takes `out`.)
     const to = route(cn, now);
     // Nothing to write segments in (no memory for this CPU's buffer):
@@ -2318,8 +2481,11 @@ fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
         if (reopen) {
             cn.c.endTimeWait();
             count(&tcp_stats.time_wait_reopened);
+        } else if (cn.orphan and cn.c.newDataAfterClose(s)) {
+            // Data for a connection nobody holds any more: a reset.
+            cn.c.abort();
         } else {
-            cn.c.receive(nowMs(), s);
+            cn.c.receive(connNow(cn), s);
         }
         tcpPump(cn);
         connUnlock(cn, held);
@@ -2924,6 +3090,7 @@ pub fn tcpRelease(cn: *Conn, how: Release) void {
             .reset => cn.c.abort(),
             .lingered => cn.c.close(),
         }
+        cn.c.letGo(nowMs());
         {
             const st = lock.acquire();
             defer lock.release(st);
@@ -2939,7 +3106,7 @@ pub fn tcpRelease(cn: *Conn, how: Release) void {
 /// source is: to the loopback queue, or nowhere for `tcp_lose_to`.
 pub fn tcpInject(src: Ip, dst: Ip, s: tcp.Segment) void {
     var buf: [tcp.HEADER + tcp.MAX_OPTIONS]u8 = undefined;
-    const len = tcp.write(&buf, .{
+    const len = tcp.write(&buf, &.{
         .src_port = s.src_port,
         .dst_port = s.dst_port,
         .seq = s.seq,

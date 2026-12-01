@@ -272,6 +272,22 @@ pub const Entry = struct {
 /// Where the last walk along a cluster chain got to: the cluster at
 /// position `index` of the chain that starts at `start`; and its search
 /// for a loop (`Volume.step`).
+/// How many runs of chains are kept (`Volume.runs`): a file written in
+/// one go is one run, so sixteen are that many files read at once, or
+/// the pieces of a few that lie scattered.
+const RUNS = 16;
+
+/// Clusters one after another on the volume that are one after another
+/// in a chain too: `len` of them (0: none), from position `index` of the
+/// chain that starts at `start`, the first at `cluster`.
+const Run = struct {
+    start: u32 = 0,
+    index: u32 = 0,
+    cluster: u32 = 0,
+    len: u32 = 0,
+    used: u32 = 0,
+};
+
 const Hint = struct {
     start: u32 = 0,
     index: u32 = 0,
@@ -312,8 +328,19 @@ pub const Volume = struct {
     dirty: bool,
     /// Device reads made: for tests of what the buffers save.
     reads: u64 = 0,
+    /// The name `scan` is looking for (`findInto`); null: every entry.
+    scan_for: ?[]const u8 = null,
+    /// Steps taken along cluster chains (`step`): for tests of what the
+    /// runs kept save.
+    walked: u64 = 0,
 
     hint: Hint = .{},
+    /// Runs of clusters one after another in chains walked lately
+    /// (`clusterAt`), and which of them the walk is in (`step` makes it
+    /// longer); the clock that says which was used last.
+    runs: [RUNS]Run = @splat(.{}),
+    run_cur: ?usize = null,
+    run_clock: u32 = 0,
     /// The FAT sectors in `fat_buf`: `fat_first ..< fat_first + fat_len`
     /// (sector numbers of the volume); `fat_len` 0 when it holds none.
     fat_first: u64 = 0,
@@ -384,7 +411,10 @@ pub const Volume = struct {
         v.backup_matches = null;
         v.dirty = false;
         v.reads = 0;
-        v.hint = .{};
+        v.walked = 0;
+        v.run_clock = 0;
+        v.scan_for = null;
+        v.forgetWalks();
         v.fat_len = 0;
         v.sector_at = null;
         v.writable = false;
@@ -588,13 +618,69 @@ pub const Volume = struct {
     /// if the chain ends before it. At most `index` steps, fewer from where
     /// the last walk along the same chain got to (a file read from start to
     /// end, or a directory listed, is walked once).
+    ///
+    /// And from the runs kept of chains walked before (`runs`, as Linux's
+    /// `fat_cache`): a position in a run is there at once, and one past
+    /// every run kept is walked to from the end of the nearest below it.
+    /// One place in one chain was kept before: a read before it, or of
+    /// another file in between, walked from the file's first cluster
+    /// again (a random read of a large file half its chain on average).
     fn clusterAt(v: *Volume, start: u32, index: u32) Error!?u32 {
         if (!v.validCluster(start)) return error.Damaged;
-        if (v.hint.start != start or v.hint.index > index) v.hint = .{ .start = start, .cluster = start, .tortoise = start };
+        if (v.hint.start == start and v.hint.index == index) return v.hint.cluster;
+        // The nearest place known at or below `index`: the walk's own, a
+        // run's cluster (or its last, if the run ends below), else the
+        // chain's first.
+        var from: Hint = if (v.hint.start == start and v.hint.index < index) v.hint else .{ .start = start, .cluster = start, .tortoise = start };
+        var from_run: ?usize = if (v.hint.start == start and v.hint.index < index) v.run_cur else null;
+        var fresh = from.index == 0 and from.cluster == start;
+        for (&v.runs, 0..) |*r, i| {
+            if (r.len == 0 or r.start != start or r.index > index) continue;
+            const at = @min(index, r.index + r.len - 1);
+            if (at < from.index or (at == from.index and !fresh)) continue;
+            const c = r.cluster + (at - r.index);
+            from = .{ .start = start, .index = at, .cluster = c, .tortoise = c };
+            from_run = i;
+            fresh = false;
+        }
+        v.hint = from;
+        v.run_cur = from_run;
+        if (from_run) |i| v.touchRun(i) else v.newRun();
         while (v.hint.index < index) {
             if (try v.step() == null) return null;
         }
         return v.hint.cluster;
+    }
+
+    /// Nothing known of any chain any more: one was cut or freed, and its
+    /// clusters may be another's next.
+    fn forgetWalks(v: *Volume) void {
+        v.hint = .{};
+        v.runs = @splat(.{});
+        v.run_cur = null;
+    }
+
+    fn touchRun(v: *Volume, i: usize) void {
+        v.run_clock +%= 1;
+        v.runs[i].used = v.run_clock;
+    }
+
+    /// A run of one cluster where the walk is, in the place of the run
+    /// used longest ago: the walk makes it longer (`step`).
+    fn newRun(v: *Volume) void {
+        var oldest: usize = 0;
+        for (v.runs, 0..) |r, i| {
+            if (r.len == 0) {
+                oldest = i;
+                break;
+            }
+            // (The clock wraps after four thousand million walks; a run
+            // then looks newer than it is until it is used again.)
+            if (v.run_clock -% r.used > v.run_clock -% v.runs[oldest].used) oldest = i;
+        }
+        v.runs[oldest] = .{ .start = v.hint.start, .index = v.hint.index, .cluster = v.hint.cluster, .len = 1 };
+        v.run_cur = oldest;
+        v.touchRun(oldest);
     }
 
     /// Move the walk one cluster along its chain; null (and no move) at its
@@ -604,8 +690,10 @@ pub const Volume = struct {
     /// comes back to it is going round.
     fn step(v: *Volume) Error!?u32 {
         const h = &v.hint;
+        v.walked += 1;
         const n = (try v.nextCluster(h.cluster)) orelse return null;
         if (n == h.tortoise) return error.Damaged;
+        const was = h.cluster;
         h.cluster = n;
         h.index += 1;
         h.steps += 1;
@@ -614,7 +702,54 @@ pub const Volume = struct {
             h.power *|= 2;
             h.steps = 0;
         }
+        // The run the walk is in grows by a cluster that follows the last
+        // one; a cluster elsewhere begins a run of its own.
+        const grows = if (v.run_cur) |i| blk: {
+            const r = &v.runs[i];
+            break :blk r.start == h.start and r.index + r.len == h.index and n == was + 1 and r.cluster + r.len == n;
+        } else false;
+        if (grows) v.runs[v.run_cur.?].len += 1 else v.newRun();
         return n;
+    }
+
+    /// Where the walk along a chain is (`clusterAt`, `step`): for a caller
+    /// that walks ahead of a reader (`pieceOf`) and puts the walk back
+    /// where the reader left it, so the reader goes on from there and does
+    /// not walk its chain from the start again.
+    pub const Walk = struct { hint: Hint, run_cur: ?usize };
+
+    pub fn walkNow(v: *const Volume) Walk {
+        return .{ .hint = v.hint, .run_cur = v.run_cur };
+    }
+
+    /// (The run the walk was in may have been given to another meanwhile:
+    /// `step` looks at it before it adds to it.)
+    pub fn walkBack(v: *Volume, w: Walk) void {
+        v.hint = w.hint;
+        v.run_cur = w.run_cur;
+    }
+
+    /// A piece of a chain on the volume: `clusters` clusters from the one
+    /// whose first sector is `sector`.
+    pub const Piece = struct { sector: u64, clusters: u32 };
+
+    /// Where the clusters at positions `index` and after of the chain from
+    /// `start` lie, as far as they follow one another on the volume and at
+    /// most `max` of them. Null if the chain ends before `index`. For a
+    /// caller that reads a file ahead: the sectors to have ready, wherever
+    /// the chain goes. The walk is left at the end of the piece, so the
+    /// next piece is asked for at no cost.
+    pub fn pieceOf(v: *Volume, start: u32, index: u32, max: u32) Error!?Piece {
+        if (max == 0) return null;
+        const first = (try v.clusterAt(start, index)) orelse return null;
+        var last = first;
+        var n: u32 = 1;
+        while (n < max) : (n += 1) {
+            const next = (try v.step()) orelse break;
+            if (next != last + 1) break;
+            last = next;
+        }
+        return .{ .sector = v.clusterSector(first), .clusters = n };
     }
 
     /// Read up to `buf.len` bytes at `offset` of the file of `size` bytes
@@ -756,6 +891,12 @@ pub const Volume = struct {
             const short = out.short[0..short_len];
             const long_name = if (pieces.complete(e)) v.longName(pieces, name_buf) else null;
             const name = long_name orelse copyName(name_buf, short) orelse continue;
+            // Looked for by name (`findInto`): an entry that is not the one
+            // is passed over before the rest of it is made out (its three
+            // times were a fifth of a lookup in a large directory).
+            if (v.scan_for) |wanted| {
+                if (!std.ascii.eqlIgnoreCase(name, wanted) and !std.ascii.eqlIgnoreCase(short, wanted)) continue;
+            }
             v.fill(out, e, s, byte, name);
             out.dir = dir;
             out.slot = slot;
@@ -821,9 +962,10 @@ pub const Volume = struct {
             out.kind = .directory;
             return;
         }
-        while (try v.scan(dir, &cookie, &v.name_buf, .listing, out)) {
-            if (std.ascii.eqlIgnoreCase(out.name, name) or std.ascii.eqlIgnoreCase(out.shortName(), name)) return;
-        }
+        v.scan_for = name;
+        defer v.scan_for = null;
+        // (The first entry `scan` gives is one of that name, long or short.)
+        if (try v.scan(dir, &cookie, &v.name_buf, .listing, out)) return;
         return error.NotFound;
     }
 
@@ -1062,7 +1204,7 @@ pub const Volume = struct {
             if (n >= EOC) break;
             c = n;
         }
-        v.hint = .{};
+        v.forgetWalks();
     }
 
     /// Free the chain from `start` (0: none), once whatever stopped

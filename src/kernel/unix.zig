@@ -19,6 +19,15 @@
 //! `ECONNREFUSED`, as for a name nobody has. A process with no view
 //! reaches all of them. The check is at the socket found, not at the name.
 //!
+//! The names themselves are one space for every view. So that a process
+//! in a view cannot take a well-known name before the service outside
+//! binds it (its clients would connect to the wrong one), nor learn from
+//! `EADDRINUSE` what is bound outside, a view can list the names its
+//! processes may bind, by their beginnings (`view.narrowNames`,
+//! `myos_names`): `bind` of any other is `EACCES`, said before the name
+//! is looked for. A view that lists none may bind any, as before; a
+//! launcher gives a server its names and everything else none.
+//!
 //! A stream socket that listens gets a new socket for every `connect`:
 //! the connection is made at once (the client's `connect` returns when
 //! there is room in the listener's queue, as on Linux), and `accept`
@@ -362,7 +371,7 @@ pub fn destroy(u: *Unix) void {
     gone.finish();
 }
 
-pub const BindError = error{ AlreadyBound, InUse };
+pub const BindError = error{ AlreadyBound, InUse, NotAllowed };
 
 /// Bind `u` to `name`: an abstract name (checked against the others
 /// here), bound in the view `view` of the process binding it (kept by the
@@ -373,6 +382,11 @@ pub fn bind(u: *Unix, name: Name, fs_id: u64, view: ?*kview.View) BindError!void
     defer lock.release(held);
     if (u.bound) return error.AlreadyBound;
     if (name.abstract()) {
+        // A view that lists the names its processes may bind allows no
+        // other (`view.narrowNames`), and says so before it says whether
+        // the name is taken: what is bound outside its names is not its
+        // to learn.
+        if (!kview.allowsName(view, name.slice()[1..])) return error.NotAllowed;
         var other = bound_list;
         while (other) |one| : (other = one.next) {
             if (one.name.abstract() and std.mem.eql(u8, one.name.slice(), name.slice())) return error.InUse;

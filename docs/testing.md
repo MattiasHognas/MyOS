@@ -37,6 +37,7 @@ scenario. The scenario name reaches the kernel through QEMU's fw_cfg device
 | `relro` | Writes to the heap's table of function pointers, which the bootloader relocated | Exit code 1, `Page fault` with error 0x3 and CR2 in the kernel image, frame `#0` in `writeRelocatedTable` (relocated tables are read-only once the kernel runs) |
 | `lock_order` | Takes two spinlocks against the lock order | Exit code 1, a panic naming both locks' ranks, a backtrace through `takeLocksOutOfOrder` (the order is enforced on one CPU too, see [locking](locking.md#checks-in-the-code)) |
 | `sleep_with_lock` | Sleeps while holding a spinlock | Exit code 1, a panic saying a spinlock was held when the thread blocked, a backtrace through `sleepHoldingSpinlock` |
+| `image` | Two boots on one copy of the disk, with its EROFS partition as the root and its myfs partition as the system's state, named as a command line names them (`LABEL=three`, `LABEL=four`; `tests/kernel/image_cases.zig`): the image's files are there and none of the initrd's, the root is not written, files are written under `/home`, `/root`, `/var` and `/etc` (one new, one of the image's replaced by a rename), and the image's program runs and reads a file the state holds; the second boot finds all of it, and a name removed from the state shows the image's again | Exit code 1 from both boots, `MYOS_IMAGE_FIRST 0` and `MYOS_IMAGE_SECOND 0`, and `fsck-myfs` clean on the disk they leave |
 | `shell` | The system as a user boots it, with two CPUs: `init` starts the shell, and the script types `tests/shell/session.txt` over the serial line, each line when the shell's prompt is there (it reads the serial log; a `#wait N` line in the session pauses, for a program to be running before it is sent a key): commands, pipelines mixing the Zig and C programs, redirection, `;`, `&&`, `||`, quotes and variables, errors, backspace, Ctrl+U, Ctrl+C on a running program, a shell that ends and is started again, Ctrl+D | Exit code 1 (`init --restarts 1` ends after the second shell, with its status 0), and the output of every command in the log |
 | `text_alias` | Writes to kernel code through the direct map of physical memory | Exit code 1, `Page fault` with error 0x3 and CR2 in the direct map, frame `#0` in `writeTextThroughDirectMap` (kernel code is read-only under every address) |
 
@@ -154,6 +155,12 @@ the guard without touching it, so `zig build check-frames` (run by
   with `objdump` and reads each function's frame size from its prologue.
 - A frame over 4088 bytes fails the build. A frame over 2048 bytes prints a
   warning: fix it before it grows.
+- A frame over 2048 bytes in the kernel's own code (functions named
+  `kernel.*`, `arch.*`, `drivers.*`, `firmware.*`, `boot.*`, and myfs's
+  `volume.*`, `tree.*`, `space.*`, `format.*`, `check.*`) fails too: frames
+  add up along a call chain, and the deepest paths are a dozen frames of the
+  kernel's own (below). The standard library's (`hash.wyhash`, `mem.findPos`
+  for `indexOf`) and the tests' own only warn.
 - A function over the limit that nothing in the disassembly refers to is
   only noted. These are library routines the linker kept in Debug builds
   (compiler-rt's big-integer division); calling one makes the check fail.
@@ -166,12 +173,33 @@ internal buffers (`std.debug.panic`; use `kernel.debug.panic.panicFmt`).
 
 The frame check bounds one function; total stack depth is measured at run
 time. The test kernel records the high-water mark of every kernel stack
-(`-Dstack-usage`, see [debugging](debugging.md)) and the `tests` scenario
-fails if any thread used more than 12 of its 16 KiB.
+(`-Dstack-usage`, see [debugging](debugging.md)) and the test scenarios
+fail if any thread used more than 10 of its 16 KiB (`MYOS_STACK_PEAK ...
+limit=10240`; the interrupt stacks the same). The Debug runs reach about
+8.5 KiB (2026-11-30); an interrupt that preempts a thread at its deepest
+adds about a kilobyte on the thread's stack. Where the depth of a path comes
+from: build the test kernel with `-Dstack-probe` ([debugging](debugging.md)),
+which lists the deepest path of each system call with every frame's size.
+
+What makes a Debug frame large, and what was done about it (2026-11-30):
+every value of every statement gets a slot of its own, and every arm of a
+`switch` and every place a function returns (with a copy of each `defer` and
+`errdefer`) keeps its temporaries in the one frame; a struct returned or
+passed by value is a copy in each frame it passes through. So: results go
+through out-pointers (`statAt`, `faultLocked`, `buildImage`); large structs
+are passed by pointer (`tcp.write`'s `Segment`, signal frames built in
+place); a function whose arms each need their own temporaries hands each arm
+to a function of its own (`dispatchCall`, `openNamed`, `interruptHandler`,
+`mmap`); a function with many returns and a `defer` has its body in a callee
+(`faultLocked`); what is done before or after a deep call, and is not needed
+during it, goes into a callee that has returned by then (`Head.fill` in
+`cpuinfo.format`, `tcp.writeHeader`). Error return traces are off in the
+kernel (`error_tracing = false`): nothing prints them, and every entry point
+kept a buffer of 32 addresses for one.
 
 `scripts/test-check-frames.sh` tests the script itself against hand-written
-disassembly. The limits can be changed with `MYOS_FRAME_HARD_LIMIT` and
-`MYOS_FRAME_SOFT_LIMIT`.
+disassembly. The limits can be changed with `MYOS_FRAME_HARD_LIMIT`,
+`MYOS_FRAME_KERNEL_LIMIT` and `MYOS_FRAME_SOFT_LIMIT`.
 
 ## Model checks
 

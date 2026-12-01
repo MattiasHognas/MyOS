@@ -306,8 +306,13 @@ pub fn handleFault(p: *Process, addr: u64, access: Access) FaultError!void {
     // instead, one fault in 512 there).
     var fresh: ?u64 = if (access.present) null else pmm.allocZeroed();
     defer if (fresh) |f| pmm.free(f);
-    const read = (try faultLocked(p, addr, access, &fresh)) orelse return;
-    return fillFromDisk(p, addr, access, read, &fresh);
+    // (Results through pointers here and below: in a Debug build every
+    // place a function returns a struct makes a copy of its own in the
+    // frame, and these frames are on top of every copy to or from user
+    // memory that faults, where the kernel's stack is deepest.)
+    var read: DiskRead = undefined;
+    if (!try faultLocked(p, addr, access, &fresh, &read)) return;
+    return fillFromDisk(p, addr, access, &read, &fresh);
 }
 
 /// A page of a file on a disk that a fault has to read (step 1 of "A page
@@ -324,7 +329,7 @@ const DiskRead = struct {
 };
 
 /// Steps 2 and 3 of "A page of a file on a disk" (`handleFault`).
-fn fillFromDisk(p: *Process, addr: u64, access: Access, want: DiskRead, fresh: *?u64) FaultError!void {
+fn fillFromDisk(p: *Process, addr: u64, access: Access, want: *const DiskRead, fresh: *?u64) FaultError!void {
     const page = addr & ~@as(u64, PAGE - 1);
     if (want.object) |fo| {
         cpu.restoreInterrupts(1 << 9);
@@ -425,10 +430,10 @@ noinline fn presentFault(p: *Process, region: *const vm_regions.Region, page: u6
 }
 
 /// `faultLocked` for a page of a shared mapping that is not there yet.
-noinline fn sharedFault(p: *Process, region: *const vm_regions.Region, page: u64, access: Access) FaultError!?DiskRead {
+noinline fn sharedFault(p: *Process, region: *const vm_regions.Region, page: u64, access: Access, read: *DiskRead) FaultError!bool {
     if (p.pages + 1 > p.limits.max_pages) return error.OutOfMemory;
     const node = nodeOf(region.backing);
-    if (filemap.of(&node)) |fo| return fileSharedLocked(p, region.*, page, access, node, fo);
+    if (filemap.of(&node)) |fo| return fileSharedLocked(p, region, page, access, &node, fo, read);
     const map_page = node.ops.map_page.?; // only such files are mapped shared
     const phys = map_page(&node, region.fileOffset(page)) catch |e| return switch (e) {
         error.PastEnd => error.PastEnd,
@@ -439,11 +444,11 @@ noinline fn sharedFault(p: *Process, region: *const vm_regions.Region, page: u64
         pmm.release(phys);
         return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
-            error.AlreadyMapped => null,
+            error.AlreadyMapped => false,
         };
     };
     p.pages += 1 + tables;
-    return null;
+    return false;
 }
 
 /// `faultLocked` for a page of the vDSO.
@@ -458,19 +463,29 @@ noinline fn vdsoFault(p: *Process, region: *const vm_regions.Region, page: u64) 
     return;
 }
 
-fn faultLocked(p: *Process, addr: u64, access: Access, fresh: *?u64) FaultError!?DiskRead {
+/// True when a page of a file on a disk has to be read first (`read`,
+/// the file held once more for it).
+fn faultLocked(p: *Process, addr: u64, access: Access, fresh: *?u64, read: *DiskRead) FaultError!bool {
     var held = p.mem.lock.acquire();
     // Whether this is a fault for a 2 MiB page is looked at under the same
     // hold as the rest: one taking of the lock per small fault, not two
     // (measured 2026-11-30: a quarter of the waits for it at 8 CPUs).
     if (!access.present and huge_pages and hugeFits(p, addr, access) != null) {
         p.mem.lock.release(held);
-        if (tryHugePage(p, addr, access)) return null;
+        if (tryHugePage(p, addr, access)) return false;
         held = p.mem.lock.acquire(); // changed meanwhile, or no 2 MiB to be had
     }
     defer p.mem.lock.release(held);
+    // (In a function of its own: a `defer` is made again at every return,
+    // each copy with its temporaries in the frame.)
+    return faultUnderLock(p, addr, access, fresh, read);
+}
 
-    const region = p.mem.regions.find(addr) orelse return error.BadAccess;
+/// `faultLocked` with the lock held.
+fn faultUnderLock(p: *Process, addr: u64, access: Access, fresh: *?u64, read: *DiskRead) FaultError!bool {
+    // (The region where it is in the list: nothing changes the list while
+    // the lock is held.)
+    const region = p.mem.regions.findPtr(addr) orelse return error.BadAccess;
     // Rule 2 of "Unmapping after the lock": no region over a range whose
     // old translations may still be in a TLB, so no page is mapped there.
     assert.check(.vm, retiringIn(&p.mem, addr, addr + 1) == null, "a fault at 0x{x} in a region over a range being unmapped", .{addr});
@@ -478,23 +493,29 @@ fn faultLocked(p: *Process, addr: u64, access: Access, fresh: *?u64) FaultError!
     if (!allowed) return error.BadAccess;
     const page = addr & ~@as(u64, PAGE - 1);
     if (access.present) {
-        try presentFault(p, &region, page, access);
-        return null;
+        try presentFault(p, region, page, access);
+        return false;
     }
-    if (vmm.leafEntry(p.root, page) != null) return null; // given meanwhile
+    if (vmm.leafEntry(p.root, page) != null) return false; // given meanwhile
 
     // A shared mapping of a memory object: the object's own page, one
     // more owner of it; counted against the process like any it maps.
-    if (region.kind == .shared) return sharedFault(p, &region, page, access);
+    if (region.kind == .shared) return sharedFault(p, region, page, access, read);
 
     // The vDSO's pages: the ones every process shares, not a page of its
     // own; not counted against its limit.
     if (region.kind == .vvar or region.kind == .vdso) {
-        try vdsoFault(p, &region, page);
-        return null;
+        try vdsoFault(p, region, page);
+        return false;
     }
 
     if (p.pages + 1 > p.limits.max_pages) return error.OutOfMemory;
+    return newPageFault(p, region, page, access, fresh, read);
+}
+
+/// `faultLocked` for a page of anonymous memory, the stack, the heap or a
+/// file, not there yet: a page of its own.
+fn newPageFault(p: *Process, region: *const vm_regions.Region, page: u64, access: Access, fresh: *?u64, read: *DiskRead) FaultError!bool {
     // A page of a file is filled from it, and what is past the file's end
     // within its last page is zero. A page wholly past the end is not
     // there (Linux: SIGBUS).
@@ -507,7 +528,11 @@ fn faultLocked(p: *Process, addr: u64, access: Access, fresh: *?u64) FaultError!
             // Read without the lock (`handleFault`), the file held for it.
             if (!access.may_sleep) return error.BadAccess;
             vfs.retain(&node);
-            return .{ .node = node, .offset = file_offset, .file = region.backing.file };
+            read.node = node;
+            read.offset = file_offset;
+            read.file = region.backing.file;
+            read.object = null;
+            return true;
         }
         if (file_offset >= vfs.sizeOf(&node)) return error.PastEnd;
     }
@@ -527,18 +552,18 @@ fn faultLocked(p: *Process, addr: u64, access: Access, fresh: *?u64) FaultError!
         pmm.free(phys);
         return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
-            error.AlreadyMapped => null,
+            error.AlreadyMapped => false,
         };
     };
     p.pages += 1 + tables;
-    return null;
+    return false;
 }
 
 /// A fault in a shared mapping of a file's object (`filemap.zig`), under
 /// the lock: the cache's page, mapped read-only unless the program writes
 /// (then dirty first); or, if the cache does not have it, a `DiskRead` to
 /// have it read without the lock, after which the instruction runs again.
-fn fileSharedLocked(p: *Process, region: vm_regions.Region, page: u64, access: Access, node: vfs.Node, fo: *filemap.FileObject) FaultError!?DiskRead {
+fn fileSharedLocked(p: *Process, region: *const vm_regions.Region, page: u64, access: Access, node: *const vfs.Node, fo: *filemap.FileObject, read: *DiskRead) FaultError!bool {
     const offset = region.fileOffset(page);
     const phys = (filemap.mapPage(fo, offset, access.write) catch |e| return switch (e) {
         error.PastEnd => error.PastEnd,
@@ -546,7 +571,8 @@ fn fileSharedLocked(p: *Process, region: vm_regions.Region, page: u64, access: A
     }) orelse {
         if (!access.may_sleep) return error.BadAccess;
         filemap.get(fo); // given up by `fillFromDisk`
-        return .{ .node = node, .offset = offset, .file = region.backing.file, .object = fo };
+        read.* = .{ .node = node.*, .offset = offset, .file = region.backing.file, .object = fo };
+        return true;
     };
     var flags = pteFlags(region.prot) | vmm.SHARED_MAP | vmm.FILE_MAP;
     if (!access.write) flags &= ~vmm.WRITABLE;
@@ -555,11 +581,11 @@ fn fileSharedLocked(p: *Process, region: vm_regions.Region, page: u64, access: A
         pmm.release(phys);
         return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
-            error.AlreadyMapped => null,
+            error.AlreadyMapped => false,
         };
     };
     p.pages += 1 + tables;
-    return null;
+    return false;
 }
 
 /// For `filemap.zig`: no entry of `p` may write the page at `offset` of the
@@ -594,6 +620,36 @@ pub fn zapFilePages(p: *Process, ctx: u64, from: u64) void {
         if (r.backing.offset + len <= from) continue;
         const skip = if (from > r.backing.offset) from - r.backing.offset else 0;
         releasePages(p, r.start + skip, r.end);
+    }
+}
+
+/// For `filemap.zig`: whether `p` used the page at `offset` of the object
+/// `ctx` through an entry of its own since this was last asked (the marks
+/// are taken off: `vmm.fileUsed`).
+pub fn fileUsed(p: *Process, ctx: u64, offset: u64) bool {
+    const held = p.mem.lock.acquire();
+    defer p.mem.lock.release(held);
+    var used = false;
+    for (p.mem.regions.items()) |r| {
+        if (r.kind != .shared or r.backing.file[1] != ctx) continue;
+        if (offset < r.backing.offset or offset - r.backing.offset >= r.end - r.start) continue;
+        if (vmm.fileUsed(p.root, r.start + (offset - r.backing.offset))) used = true;
+    }
+    return used;
+}
+
+/// For `filemap.zig`: the entries of `p` that map the page at `offset` of
+/// the object `ctx` taken out, flushed and let go of (the cache wants the
+/// page back). The regions stay: a touch there faults, and maps the page
+/// again from the cache or from the file.
+pub fn zapFilePage(p: *Process, ctx: u64, offset: u64) void {
+    const held = p.mem.lock.acquire();
+    defer p.mem.lock.release(held);
+    for (p.mem.regions.items()) |r| {
+        if (r.kind != .shared or r.backing.file[1] != ctx) continue;
+        if (offset < r.backing.offset or offset - r.backing.offset >= r.end - r.start) continue;
+        const va = r.start + (offset - r.backing.offset);
+        releasePages(p, va, va + PAGE);
     }
 }
 
@@ -665,8 +721,8 @@ const HUGE = 2 * 1024 * 1024;
 /// memory whose region holds the whole 2 MiB around it, which allows the
 /// access, with nothing mapped there yet, within the memory limit. The
 /// lock must be held.
-fn hugeFits(p: *Process, addr: u64, access: Access) ?vm_regions.Region {
-    const region = p.mem.regions.find(addr) orelse return null;
+fn hugeFits(p: *Process, addr: u64, access: Access) ?*const vm_regions.Region {
+    const region = p.mem.regions.findPtr(addr) orelse return null;
     if (region.kind != .anon) return null;
     const block = addr & ~@as(u64, HUGE - 1);
     if (block < region.start or block + HUGE > region.end) return null;
@@ -759,37 +815,11 @@ pub fn mmap(p: *Process, hint: u64, length: u64, prot_bits: u64, flags: u64, fil
     // the mapping is made (its region takes a hold of its own).
     var object: ?*filemap.FileObject = null;
     defer if (object) |fo| filemap.put(fo);
+    // (The file's part and the placing are functions of their own: every
+    // `return` here makes its own copy of the `defer`s, with their
+    // temporaries, in this frame.)
     if (!anonymous) {
-        const f = file orelse return abi.err(.BADF);
-        if (f.offset % PAGE != 0) return abi.err(.INVAL);
-        if (f.offset > MAP_MAX or len > MAP_MAX - f.offset) return abi.err(.INVAL); // Linux: EOVERFLOW
-        if (shared and f.node.ops.map_object != null) {
-            // A file on a disk: the cache's pages, through its object;
-            // this process one of its mappers before any of them is
-            // mapped here.
-            if (prot.write and !f.writable) return abi.err(.ACCES);
-            const n = f.node.ops.map_object.?(&f.node) catch |e| return abi.err(if (e == error.Io) .IO else .NOMEM);
-            object = filemap.of(&n).?;
-            filemap.addMapper(object.?, p) catch return abi.err(.NOMEM);
-            may_write = f.writable;
-            share_node = n;
-        } else if (shared and vfs.canMapShared(&f.node)) {
-            // One that may write needs a descriptor open for writing, and
-            // (a memory file) no seal against it.
-            if (prot.write and !f.writable) return abi.err(.ACCES);
-            may_write = f.writable;
-            if (memfd.fromNode(&f.node)) |o| {
-                if (f.writable and !memfd.mayMapWritable(o)) {
-                    if (prot.write) return abi.err(.PERM);
-                    may_write = false;
-                }
-            }
-            share_node = f.node;
-        } else if (shared and prot.write) {
-            // Other files cannot be written: a shared mapping may only be
-            // read, and is then the same as a private one.
-            return abi.err(.ACCES);
-        }
+        if (mmapFile(p, file, len, prot, shared, &share_node, &may_write, &object)) |e| return e;
     }
     // Shared anonymous memory is a memory object of its own, which the
     // mapping (and its copies in children) hold.
@@ -800,6 +830,49 @@ pub fn mmap(p: *Process, hint: u64, length: u64, prot_bits: u64, flags: u64, fil
         share_node = memfd.node(anon_object.?);
         may_write = true;
     }
+    return mmapPlace(p, hint, len, prot, flags, &share_node, may_write, file);
+}
+
+/// `mmap`'s checks of the file `file` (null: no descriptor) for a mapping
+/// of `len` bytes; for a shared mapping, the node whose pages it maps
+/// (`share_node`), whether it may write them and the file's object, if
+/// it has one, held. An error number, or null.
+fn mmapFile(p: *Process, file: ?FileMap, len: u64, prot: Prot, shared: bool, share_node: *?vfs.Node, may_write: *bool, object: *?*filemap.FileObject) ?u64 {
+    const f = file orelse return abi.err(.BADF);
+    if (f.offset % PAGE != 0) return abi.err(.INVAL);
+    if (f.offset > MAP_MAX or len > MAP_MAX - f.offset) return abi.err(.INVAL); // Linux: EOVERFLOW
+    if (shared and f.node.ops.map_object != null) {
+        // A file on a disk: the cache's pages, through its object; this
+        // process one of its mappers before any of them is mapped here.
+        if (prot.write and !f.writable) return abi.err(.ACCES);
+        const n = f.node.ops.map_object.?(&f.node) catch |e| return abi.err(if (e == error.Io) .IO else .NOMEM);
+        object.* = filemap.of(&n).?;
+        filemap.addMapper(object.*.?, p) catch return abi.err(.NOMEM);
+        may_write.* = f.writable;
+        share_node.* = n;
+    } else if (shared and vfs.canMapShared(&f.node)) {
+        // One that may write needs a descriptor open for writing, and (a
+        // memory file) no seal against it.
+        if (prot.write and !f.writable) return abi.err(.ACCES);
+        may_write.* = f.writable;
+        if (memfd.fromNode(&f.node)) |o| {
+            if (f.writable and !memfd.mayMapWritable(o)) {
+                if (prot.write) return abi.err(.PERM);
+                may_write.* = false;
+            }
+        }
+        share_node.* = f.node;
+    } else if (shared and prot.write) {
+        // Other files cannot be written: a shared mapping may only be
+        // read, and is then the same as a private one.
+        return abi.err(.ACCES);
+    }
+    return null;
+}
+
+/// `mmap` once what it maps is known: the mapping placed, under the lock.
+fn mmapPlace(p: *Process, hint: u64, len: u64, prot: Prot, flags: u64, share_node: *const ?vfs.Node, may_write: bool, file: ?FileMap) u64 {
+    const anonymous = flags & abi.MAP.ANONYMOUS != 0;
     const fixed = flags & (abi.MAP.FIXED | abi.MAP.FIXED_NOREPLACE) != 0;
     if (fixed and !mappable(hint, len)) return abi.err(if (hint % PAGE != 0) .INVAL else .NOMEM);
     var held = p.mem.lock.acquire();
@@ -823,7 +896,7 @@ pub fn mmap(p: *Process, hint: u64, length: u64, prot_bits: u64, flags: u64, fil
         else
             placeFree(p, len, anonymous) orelse return abi.err(.NOMEM);
     }
-    if (share_node) |n| {
+    if (share_node.*) |n| {
         // The file's own pages, from where in it the offset says (0 for
         // anonymous memory).
         const backing: vm_regions.Backing = .{ .file = .{ n.size, n.ctx, @intFromPtr(n.ops) }, .offset = if (file) |f| f.offset else 0, .counted = true, .may_write = may_write };

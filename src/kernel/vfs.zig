@@ -894,3 +894,26 @@ pub fn readChecked(node: *const Node, offset: u64, buf: []u8) Error!usize {
     const f = node.ops.read_checked orelse return node.ops.read(node, offset, buf);
     return f(node, offset, buf);
 }
+
+/// The root filesystem as it is now, for a caller that lays another over
+/// a directory of it (`fs/subtree.zig`) and knows it stays: the kernel's
+/// own, at boot. Null before there is one.
+pub fn rootFs() ?Fs {
+    for (&slots) |*s| {
+        const m = pin(s) orelse continue;
+        defer unpin(s);
+        if (m.path.len == 1) return m.fs;
+    }
+    return null;
+}
+
+/// The filesystem mounted at `path` itself, for a caller that knows it
+/// stays (`rootFs`).
+pub fn fsMountedAt(path: []const u8) ?Fs {
+    for (&slots) |*s| {
+        const m = pin(s) orelse continue;
+        defer unpin(s);
+        if (std.mem.eql(u8, m.path, path)) return m.fs;
+    }
+    return null;
+}

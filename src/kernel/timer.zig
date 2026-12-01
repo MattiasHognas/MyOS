@@ -229,6 +229,13 @@ pub fn pending() usize {
     return queue.count();
 }
 
+/// The CPU whose interrupt ran the timer that fired last, and how long
+/// after that timer's tick had begun (for the tests' reports: a sleep
+/// that ended late says by whose tick, and how late that came). Written
+/// with the lock held.
+pub var fired_on: usize = 0;
+pub var fired_late_ns: u64 = 0;
+
 /// Advance time by one tick and run the timers that are due, earliest
 /// first. Called from the timer interrupt, before the scheduler's tick, so
 /// a thread a timer wakes can be chosen right away.
@@ -236,6 +243,8 @@ pub fn tick() void {
     var held = lock.acquire();
     ticks = now();
     while (queue.popExpired(ticks)) |timer| {
+        fired_on = if (percpu.currentIfReady()) |c| c.id else 0;
+        fired_late_ns = clock.nanos() -| timer.deadline * NS_PER_TICK;
         // Not under the lock: the callback may arm timers itself.
         lock.release(held);
         timer.callback(timer);

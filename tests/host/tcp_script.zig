@@ -534,7 +534,7 @@ pub const Runner = struct {
         }
         // Through the core's writer and reader, as from the wire.
         var buf: [1600]u8 = undefined;
-        const len = tcp.write(&buf, seg, REMOTE_ADDR, LOCAL_ADDR);
+        const len = tcp.write(&buf, &seg, REMOTE_ADDR, LOCAL_ADDR);
         const s = tcp.parse(buf[0..len], REMOTE_ADDR, LOCAL_ADDR) orelse return self.fail("the segment does not read back", .{});
         try self.deliver(s, local, remote);
     }

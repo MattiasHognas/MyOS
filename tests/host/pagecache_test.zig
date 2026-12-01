@@ -320,6 +320,39 @@ test "a page is read from its object once and then comes from memory" {
     try expectEqual(0, c.env.entries);
 }
 
+test "pages forgotten: the clean ones of a range go and are read again; a dirty one stays, and nothing written is lost" {
+    var c = newCache(.{ .max_pages = 8 });
+    var f: Fake = .{ .size = 4 * PAGE };
+    pattern(&f.medium, 3);
+    var vol: pc.Volume = .{};
+    var o: pc.Object = .{ .backing = f.backing(), .volume = &vol };
+    var buf: [4 * PAGE]u8 = undefined;
+    try expectEqual(buf.len, try c.read(&o, 0, &buf));
+    const reads = f.reads;
+    // Page 2 is written (dirty); pages 1 to 3 are to be forgotten: 1 and
+    // 3 go, 2 stays with what was written.
+    var page: [PAGE]u8 = @splat(0x5A);
+    _ = try c.write(&o, 2 * PAGE, &page);
+    try expectEqual(2, c.forget(&o, 1, 3));
+    try expectEqual(pc.State.clean, c.stateOf(&o, 0).?);
+    try expectEqual(@as(?pc.State, null), c.stateOf(&o, 1));
+    try expectEqual(pc.State.dirty, c.stateOf(&o, 2).?);
+    try expectEqual(@as(?pc.State, null), c.stateOf(&o, 3));
+    try expect(c.consistent());
+    // Read again: the two forgotten come from the object, the dirty one
+    // from memory, with what was written.
+    try expectEqual(buf.len, try c.read(&o, 0, &buf));
+    try expect(f.reads > reads);
+    try expectEqualSlices(u8, f.medium[0 .. 2 * PAGE], buf[0 .. 2 * PAGE]);
+    try expectEqualSlices(u8, &page, buf[2 * PAGE ..][0..PAGE]);
+    try c.sync(&o);
+    try expectEqualSlices(u8, &page, f.medium[2 * PAGE ..][0..PAGE]);
+    // Nothing there to forget, and past the end: nothing happens.
+    try expectEqual(0, c.forget(&o, 100, 5));
+    c.discard(&o);
+    try expectEqual(0, c.env.pages);
+}
+
 test "a write makes pages dirty; sync writes them back and flushes before it returns" {
     var c = newCache(.{ .max_pages = 8 });
     var f: Fake = .{ .size = 4 * PAGE };
@@ -750,7 +783,9 @@ fn randomRun(seed: u64, steps: usize, mode: Mode) !void {
                     @memset(m.content[size..new_size], 0);
                 }
             },
-            80...83 => _ = c.dropClean(),
+            80...81 => _ = c.dropClean(),
+            // (Whatever the pages' states: only clean ones may go.)
+            82...83 => _ = c.forget(o, random.uintLessThan(u64, MAX_OBJECT_PAGES), random.uintAtMost(u64, 4)),
             84...87 => f.fail_writes = random.uintLessThan(u8, 3) == 0,
             88...89 => f.fail_reads = random.uintLessThan(u8, 4) == 0,
             90...91 => f.fail_flush = random.uintLessThan(u8, 3) == 0,
@@ -1338,4 +1373,319 @@ test "I/O threads: a write-back pass writes requests together and waits for them
     try expectEqual(2, s.disk.write_requests);
     try expectEqual(0, s.c.counts.dirty + s.c.counts.writeback);
     try expectEqual(0, s.c.runsInUse());
+}
+
+// ---- Mapped pages taken back when the cache is full (`unmapOne`)
+
+var unmap_cache: ?*Cache = null;
+var unmap_object: ?*pc.Object = null;
+/// What the "page tables" map of each page of the object, whether the
+/// "program" used it since it was last asked, and whether it writes it
+/// while the cache asks.
+var unmap_pages: [8]u64 = @splat(0);
+var unmap_used: [8]bool = @splat(false);
+var unmap_writes: [8]bool = @splat(false);
+var unmap_asked: usize = 0;
+
+fn fakeUnmap(_: *anyopaque, index: u64) pc.Unmapped {
+    const c = unmap_cache.?;
+    const i: usize = @intCast(index);
+    unmap_asked += 1;
+    if (unmap_used[i]) {
+        unmap_used[i] = false;
+        return .referenced;
+    }
+    if (unmap_writes[i]) {
+        // A write through the mapping, just before its entry goes.
+        unmap_writes[i] = false;
+        c.markMappedWrite(unmap_object.?, index, unmap_pages[i]) catch unreachable;
+    }
+    c.env.unshare(unmap_pages[i]);
+    unmap_pages[i] = 0;
+    return .gone;
+}
+
+const unmap_ops: pc.Backing.Ops = .{ .read_page = Fake.readPage, .write_page = Fake.writePage, .flush = Fake.flush, .size = Fake.sizeOf, .unmap = fakeUnmap };
+
+test "a cache full of mapped pages: the oldest unused one is unmapped and dropped; one used gets a second chance; one written stays" {
+    var c = newCache(.{ .max_pages = 4 });
+    var f: Fake = .{ .size = 8 * PAGE };
+    pattern(&f.medium, 9);
+    var vol: pc.Volume = .{};
+    var o: pc.Object = .{ .backing = .{ .ctx = &f, .ops = &unmap_ops }, .volume = &vol, .by_writers = false, .is_file = true };
+    unmap_cache = &c;
+    unmap_object = &o;
+    unmap_pages = @splat(0);
+    unmap_used = @splat(false);
+    unmap_writes = @splat(false);
+    unmap_asked = 0;
+    // Four pages read and mapped: the cache is full, and nothing in it
+    // can be dropped as it is.
+    for (0..4) |i| {
+        try c.fill(&o, i);
+        unmap_pages[i] = (try c.mapPage(&o, i, false)).?;
+    }
+    try expectEqual(0, c.dropClean());
+    // A fifth: the oldest goes out of the page tables and out of the cache.
+    try c.fill(&o, 4);
+    try expectEqual(1, c.counts.unmapped);
+    try expectEqual(@as(?pc.State, null), c.stateOf(&o, 0));
+    try expectEqual(pc.State.clean, c.stateOf(&o, 1).?);
+    try expectEqual(4, c.env.pages);
+    unmap_pages[4] = (try c.mapPage(&o, 4, false)).?;
+    // Page 1 was used since: it stays, and page 2 goes in its place.
+    unmap_used[1] = true;
+    try c.fill(&o, 5);
+    try expectEqual(1, c.counts.unmap_referenced);
+    try expectEqual(2, c.counts.unmapped);
+    try expectEqual(pc.State.clean, c.stateOf(&o, 1).?);
+    try expectEqual(@as(?pc.State, null), c.stateOf(&o, 2));
+    try expect(c.env.isMapped(unmap_pages[1]));
+    unmap_pages[5] = (try c.mapPage(&o, 5, false)).?;
+    // Page 3 is written while the cache asks for it: its entry goes, the
+    // page stays, dirty, and the next oldest goes instead (page 4).
+    unmap_writes[3] = true;
+    try c.fill(&o, 6);
+    try expectEqual(pc.State.dirty, c.stateOf(&o, 3).?);
+    try expectEqual(@as(?pc.State, null), c.stateOf(&o, 4));
+    try expectEqual(pc.State.clean, c.stateOf(&o, 1).?);
+    try expectEqual(3, c.counts.unmapped);
+    try expectEqual(4, c.env.pages);
+    // What was dropped is read again, the same; a page nothing maps
+    // (page 6) makes the room before any that is mapped.
+    var buf: [64]u8 = undefined;
+    const reads = f.reads;
+    _ = try c.read(&o, 100, &buf);
+    try expectEqualSlices(u8, f.medium[100..][0..buf.len], &buf);
+    try expectEqual(reads + 1, f.reads);
+    try expectEqual(@as(?pc.State, null), c.stateOf(&o, 6));
+    try expectEqual(pc.State.clean, c.stateOf(&o, 1).?);
+    try expectEqual(3, c.counts.unmapped);
+    try expect(c.consistent());
+    // Nothing of it is in a page table once it is let go of.
+    try c.sync(&o);
+    for (&unmap_pages) |*p| if (p.* != 0) {
+        c.env.unshare(p.*);
+        p.* = 0;
+    };
+    c.discard(&o);
+    try expectEqual(0, c.env.pages);
+}
+
+test "mapped pages of an object that cannot find its mappings stay: no room is out of memory" {
+    var c = newCache(.{ .max_pages = 2 });
+    var f: Fake = .{ .size = 4 * PAGE };
+    var vol: pc.Volume = .{};
+    var o: pc.Object = .{ .backing = f.backing(), .volume = &vol, .by_writers = false, .is_file = true };
+    var pages: [2]u64 = undefined;
+    for (&pages, 0..) |*p, i| {
+        try c.fill(&o, i);
+        p.* = (try c.mapPage(&o, i, false)).?;
+    }
+    try expectError(error.OutOfMemory, c.fill(&o, 2));
+    try expectEqual(0, c.counts.unmapped);
+    for (pages) |p| c.env.unshare(p);
+    c.discard(&o);
+    try expectEqual(0, c.env.pages);
+}
+
+test "a cache full of files' dirty pages: a device's object goes past the bound, a file's does not" {
+    var c = newCache(.{ .max_pages = 2 });
+    var file: Fake = .{ .size = 4 * PAGE };
+    var disk: Fake = .{ .size = 8 * PAGE };
+    pattern(&disk.medium, 3);
+    var vol: pc.Volume = .{};
+    var fo: pc.Object = .{ .backing = file.backing(), .volume = &vol, .by_writers = false, .is_file = true };
+    var dev: pc.Object = .{ .backing = disk.backing(), .volume = &vol };
+    // Two pages of the file, written through mappings: nothing here may
+    // write them back, and they are not dropped.
+    var pages: [2]u64 = undefined;
+    for (&pages, 0..) |*p, i| {
+        try c.fill(&fo, i);
+        p.* = (try c.mapPage(&fo, i, true)).?;
+    }
+    try expectEqual(2, c.counts.dirty);
+    // The filesystem's own blocks are still read and written: as many as
+    // the bound, beside the file's.
+    var buf: [16]u8 = undefined;
+    _ = try c.read(&dev, 0, &buf);
+    try expectEqualSlices(u8, disk.medium[0..16], &buf);
+    _ = try c.write(&dev, PAGE, &buf);
+    try expect(c.counts.over_bound >= 2);
+    try expectEqual(3, c.counts.pages);
+    // Not more of them than the bound: the oldest is dropped or written.
+    _ = try c.read(&dev, 2 * PAGE, &buf);
+    try expectEqual(3, c.counts.pages);
+    // And not when the machine is short of memory: refused then.
+    try c.sync(&dev);
+    c.env.free_memory = 0;
+    c.limits.low_free = 10;
+    try expectError(error.OutOfMemory, c.read(&dev, 3 * PAGE, &buf));
+    c.env.free_memory = 1 << 20;
+    c.limits.low_free = 0;
+    for (pages) |p| c.env.unshare(p);
+    try c.sync(&fo);
+    c.discard(&fo);
+    c.discard(&dev);
+    try expectEqual(0, c.env.pages);
+}
+
+// ---- A file read ahead by its own pages (`Backing.Ops.ahead`, `prefetch`, `readPlain`)
+
+var ahead_cache: ?*Cache = null;
+var ahead_dev: ?*pc.Object = null;
+var ahead_calls: usize = 0;
+var ahead_last: pc.Readahead.Window = .{ .first = 0, .n = 0 };
+
+/// A "file" of 12 pages whose page `i` is the "device's" page `11 - i`:
+/// in pieces, last first.
+fn aheadWhere(index: u64) u64 {
+    return 11 - index;
+}
+
+fn aheadHook(_: *anyopaque, first: u64, n: u64) void {
+    ahead_calls += 1;
+    ahead_last = .{ .first = first, .n = n };
+    for (first..first + n) |i| ahead_cache.?.prefetch(ahead_dev.?, aheadWhere(i), 1);
+}
+
+fn aheadReadPage(_: *anyopaque, index: u64, page: *pc.Page) pc.IoError!void {
+    const n = ahead_cache.?.readPlain(ahead_dev.?, aheadWhere(index) * PAGE, page) catch return error.Io;
+    if (n != PAGE) return error.Io;
+}
+
+fn aheadSize(_: *anyopaque) u64 {
+    return 12 * PAGE;
+}
+
+const ahead_ops: pc.Backing.Ops = .{ .read_page = aheadReadPage, .size = aheadSize, .ahead = aheadHook };
+
+test "a file read in sequence has its pages' blocks read ahead where they are, and the device reads nothing else" {
+    var c = newCache(.{ .max_pages = 64 });
+    var disk: Fake = .{ .size = 12 * PAGE };
+    pattern(&disk.medium, 4);
+    var vol: pc.Volume = .{};
+    var dev_ra: pc.Readahead = .{};
+    var dev: pc.Object = .{ .backing = disk.runBacking(), .volume = &vol, .readahead = &dev_ra };
+    var file_ra: pc.Readahead = .{};
+    var marker: u8 = 0;
+    var file: pc.Object = .{ .backing = .{ .ctx = &marker, .ops = &ahead_ops }, .volume = &vol, .by_writers = false, .is_file = true, .readahead = &file_ra };
+    ahead_cache = &c;
+    ahead_dev = &dev;
+    ahead_calls = 0;
+    var buf: [PAGE]u8 = undefined;
+    // The first read: nothing yet. The second in a row: the window after it.
+    _ = try c.read(&file, 0, &buf);
+    try expectEqualSlices(u8, disk.medium[11 * PAGE ..][0..PAGE], &buf);
+    try expectEqual(0, ahead_calls);
+    _ = try c.read(&file, PAGE, &buf);
+    try expectEqual(1, ahead_calls);
+    try expectEqual(pc.Readahead.Window{ .first = 2, .n = 4 }, ahead_last);
+    // The window's blocks are the device's pages now, wherever they are,
+    // and no others: the reads of the file's blocks, going down the
+    // device, opened no window of the device's own.
+    for ([_]u64{ 9, 8, 7, 6 }) |p| try expectEqual(pc.State.clean, c.stateOf(&dev, p).?);
+    for ([_]u64{ 5, 4, 0 }) |p| try expectEqual(@as(?pc.State, null), c.stateOf(&dev, p));
+    const read_before = disk.reads + disk.read_requests;
+    for (2..6) |i| {
+        _ = try c.read(&file, i * PAGE, &buf);
+        try expectEqualSlices(u8, disk.medium[aheadWhere(i) * PAGE ..][0..PAGE], &buf);
+    }
+    // Reading on opened the next windows; every page came from memory or
+    // from a block read ahead.
+    try expect(ahead_calls >= 2);
+    for (6..12) |i| _ = try c.read(&file, i * PAGE, &buf);
+    try expect(disk.reads + disk.read_requests <= read_before + 8);
+    // Read again from the start, all of it in the cache: nothing is asked.
+    const calls = ahead_calls;
+    for (0..12) |i| _ = try c.read(&file, i * PAGE, &buf);
+    try expectEqual(calls, ahead_calls);
+    try expect(c.consistent());
+    c.discard(&file);
+    c.discard(&dev);
+    try expectEqual(0, c.env.pages);
+}
+
+// ---- Several requests in flight from one thread (`performMany`)
+
+var many_scratch: [Cache.MANY * pc.MAX_RUN]*pc.Page = undefined;
+var many_in_flight: usize = 0;
+var many_peak: usize = 0;
+/// A request from this page is not started; one from this page fails
+/// when it is waited for.
+var many_refuse: ?u64 = null;
+var many_fail: ?u64 = null;
+
+/// Started: noted, and done only when it is waited for (so what was
+/// started together is seen to be in flight together).
+fn manyStart(_: *anyopaque, first: u64, pages: []const *const pc.Page, writing: bool, p: *pc.Pending) pc.IoError!void {
+    if (many_refuse == first) return error.NoDevice;
+    p.words = .{ first, pages.len, @intFromBool(writing), @intFromPtr(pages.ptr), 0, 0, 0, 0 };
+    many_in_flight += 1;
+    many_peak = @max(many_peak, many_in_flight);
+}
+
+fn manyFinish(ctx: *anyopaque, p: *pc.Pending) pc.IoError!void {
+    many_in_flight -= 1;
+    if (many_fail == p.words[0]) return error.Io;
+    const pages = @as([*]const *const pc.Page, @ptrFromInt(p.words[3]))[0..p.words[1]];
+    if (p.words[2] != 0) return Fake.writePages(ctx, p.words[0], pages);
+    return Fake.readPages(ctx, p.words[0], @ptrCast(pages));
+}
+
+const many_ops: pc.Backing.Ops = .{ .read_page = Fake.readPage, .write_page = Fake.writePage, .flush = Fake.flush, .size = Fake.sizeOf, .read_pages = Fake.readPages, .write_pages = Fake.writePages, .start = manyStart, .finish = manyFinish };
+
+/// The requests waiting, performed together as one I/O thread does.
+fn performWaiting(c: *Cache) usize {
+    const n = c.env.queued;
+    var runs: [Cache.MANY]*pc.Run = undefined;
+    @memcpy(runs[0..n], c.env.queue[0..n]);
+    c.env.queued = 0;
+    c.performMany(runs[0..n], &many_scratch);
+    return n;
+}
+
+test "several requests by one thread: all started before any is waited for; one not started, or failed, is made the waiting way" {
+    var c = newCache(.{ .max_pages = 64 });
+    c.env.io_threads = true;
+    var f: Fake = .{ .size = 12 * PAGE };
+    pattern(&f.medium, 6);
+    var vol: pc.Volume = .{};
+    var o: pc.Object = .{ .backing = .{ .ctx = &f, .ops = &many_ops }, .volume = &vol };
+    many_in_flight = 0;
+    many_peak = 0;
+    many_refuse = null;
+    many_fail = null;
+    var buf: [PAGE]u8 = undefined;
+    // Every other page read; then all asked for: the four between are
+    // four requests, in flight together.
+    for ([_]u64{ 0, 2, 4, 6, 8 }) |i| _ = try c.read(&o, i * PAGE, &buf);
+    c.prefetch(&o, 0, 9);
+    try expectEqual(4, performWaiting(&c));
+    try expectEqual(4, many_peak);
+    try expectEqual(0, many_in_flight);
+    try expectEqual(4, c.counts.started);
+    for ([_]u64{ 1, 3, 5, 7 }) |i| {
+        try expect(c.readCached(&o, i * PAGE, &buf));
+        try expectEqualSlices(u8, f.medium[i * PAGE ..][0..PAGE], &buf);
+    }
+    // Again, one of them not started and one that fails when waited for:
+    // both are read the waiting way, and all four are there.
+    for ([_]u64{ 1, 3, 5, 7 }) |i| try expectEqual(1, c.forget(&o, i, 1));
+    many_refuse = 3;
+    many_fail = 5;
+    many_peak = 0;
+    c.prefetch(&o, 0, 9);
+    try expectEqual(4, performWaiting(&c));
+    try expectEqual(3, many_peak);
+    try expectEqual(7, c.counts.started);
+    for ([_]u64{ 1, 3, 5, 7 }) |i| {
+        try expect(c.readCached(&o, i * PAGE, &buf));
+        try expectEqualSlices(u8, f.medium[i * PAGE ..][0..PAGE], &buf);
+    }
+    many_refuse = null;
+    many_fail = null;
+    try expect(c.consistent());
+    c.discard(&o);
+    try expectEqual(0, c.env.pages);
 }

@@ -171,7 +171,7 @@ fn drain(fd: u64) void {
     }
 }
 
-var names_buf: [4][48]u8 = undefined;
+var names_buf: [10][48]u8 = undefined;
 
 /// The text of name `i`, with a NUL after it (for `execve`'s arguments;
 /// the name itself has none).
@@ -219,12 +219,81 @@ pub fn main() noreturn {
     const status = wait(child);
     expect(status == 0, statusOf(status, 30));
 
+    // A child whose view lists the names it may bind.
+    const named = lib.syscall(Sys.fork, 0, 0, 0);
+    if (named == 0) namesListed(pid);
+    const named_status = wait(named);
+    expect(named_status == 0, statusOf(named_status, 31));
+
     // The parent, with no view, still reaches its own.
     expect(connectStream(&outer) == 0 and sendTo(&outer_dg) == 1, 4);
     _ = lib.close(outer_fd);
     _ = lib.close(outer_dg_fd);
     // Gone with their sockets.
     expect(connectStream(&outer) == lib.err(.CONNREFUSED), 5);
+    lib.exit(0);
+}
+
+/// `myos_names` with these beginnings of names.
+fn names(list: []const abi.IoVec) u64 {
+    return lib.syscall(Sys.myos_names, @intFromPtr(list.ptr), list.len, 0);
+}
+
+fn iov(bytes: []const u8) abi.IoVec {
+    return .{ .base = @intFromPtr(bytes.ptr), .len = bytes.len };
+}
+
+/// A child told which abstract names it may bind (`myos_names`): those
+/// that begin with one of two prefixes. It binds such names; any other
+/// is `EACCES`, also one that is taken outside (it is not told that);
+/// one taken among its own is `EADDRINUSE` as ever. The list can be made
+/// shorter, never longer; with none, no abstract name can be bound.
+fn namesListed(pid: u64) noreturn {
+    const mine = text(4, "myos-abstract-mine-{d}-", .{pid});
+    const other = text(5, "myos-abstract-other-{d}", .{pid});
+    expect(names(&.{ iov(mine), iov(other) }) == 0, 70);
+    var a: Name = .of(text(6, "myos-abstract-mine-{d}-a", .{pid}));
+    const a_fd = listener(&a);
+    expect(!lib.isError(a_fd), 71);
+    var whole: Name = .of(other); // the prefix itself is a name
+    const whole_fd = socket(abi.SOCK.DGRAM);
+    expect(bind(whole_fd, &whole) == 0, 72);
+    const fd = socket(abi.SOCK.STREAM);
+    var free: Name = .of(text(7, "myos-abstract-free-{d}", .{pid}));
+    expect(bind(fd, &free) == lib.err(.ACCES), 73);
+    expect(bind(fd, &outer) == lib.err(.ACCES), 74); // bound by the parent: not said
+    expect(bind(fd, &a) == lib.err(.ADDRINUSE), 75);
+    // A child has the list too.
+    const child = lib.syscall(Sys.fork, 0, 0, 0);
+    if (child == 0) {
+        const s = socket(abi.SOCK.STREAM);
+        expect(bind(s, &free) == lib.err(.ACCES), 76);
+        var b: Name = .of(text(8, "myos-abstract-mine-{d}-b", .{pid}));
+        expect(bind(s, &b) == 0, 77);
+        lib.exit(0);
+    }
+    const status = wait(child);
+    expect(status == 0, statusOf(status, 78));
+    // Never longer: a shorter prefix, another name, more than 16, one
+    // longer than a name can be.
+    expect(names(&.{iov("myos-abstract-")}) == lib.err(.PERM), 79);
+    expect(names(&.{ iov(mine), iov(free.addr.path[1..20]) }) == lib.err(.PERM), 80);
+    const many: [17]abi.IoVec = @splat(iov(mine));
+    expect(names(&many) == lib.err(.INVAL), 81);
+    const long: [108]u8 = @splat('x');
+    expect(names(&.{iov(&long)}) == lib.err(.INVAL), 82);
+    // Shorter: one name under the first prefix only.
+    expect(names(&.{iov(a.addr.path[1 .. a.len - 2])}) == 0, 83);
+    var b: Name = .of(text(8, "myos-abstract-mine-{d}-b2", .{pid}));
+    expect(bind(fd, &b) == lib.err(.ACCES), 84);
+    var a2: Name = .of(text(9, "myos-abstract-mine-{d}-a2", .{pid}));
+    expect(bind(fd, &a2) == 0, 85);
+    // None: no abstract name at all.
+    expect(names(&.{}) == 0, 86);
+    const last = socket(abi.SOCK.STREAM);
+    var a3: Name = .of(text(8, "myos-abstract-mine-{d}-a3", .{pid}));
+    expect(bind(last, &a3) == lib.err(.ACCES), 87);
+    expect(names(&.{iov(mine)}) == lib.err(.PERM), 88); // and never any again
     lib.exit(0);
 }
 

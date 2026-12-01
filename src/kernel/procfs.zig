@@ -271,7 +271,7 @@ noinline fn cpuinfoText() error{OutOfMemory}![]u8 {
     const cpus = try heap.allocator.alloc(cpuinfo.Cpu, n); // up to 256: not on the stack
     defer heap.allocator.free(cpus);
     for (cpus, 0..) |*c, i| c.* = .{ .number = @intCast(i), .apic_id = percpu.get(i).apic_id };
-    return cpuinfo.format(heap.allocator, leaves, cpus, clock.tscHz());
+    return cpuinfo.format(heap.allocator, &leaves, cpus, clock.tscHz());
 }
 
 /// `/proc/<pid>/status`. Not inlined: its formatting of some thirty
@@ -332,9 +332,25 @@ fn signalSets(p: *proc.Process) struct { ignored: u64, caught: u64 } {
 
 /// `generate` for a file that takes an argument (`SysEntry.arg`).
 pub fn generateArg(file: File, p: *proc.Process, arg: u8) error{OutOfMemory}![]u8 {
+    // The texts made by functions of their own straight from here; the
+    // rest, each a line or two, from `smallText`, whose frame holds the
+    // arguments of all of them (and is not under these).
+    return switch (file) {
+        .cpu_cache => cacheText(arg),
+        .maps => user_memory.describe(p),
+        .status => statusText(p),
+        .cpuinfo => cpuinfoText(),
+        .syscalls => stats.syscallReport(heap.allocator),
+        .lockstat => stats.lockReport(heap.allocator),
+        .profile => @import("profile.zig").report(heap.allocator),
+        else => smallText(file, p),
+    };
+}
+
+/// `generateArg` of the short texts.
+noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
     switch (file) {
-        .cpu_cache => return cacheText(arg),
-        .maps => return user_memory.describe(p),
+        .cpu_cache, .maps, .status, .cpuinfo, .syscalls, .lockstat, .profile => unreachable, // `generateArg`'s
         .stat => {
             // pid (comm) state ppid pgrp session tty tpgid flags, four
             // fault counts, utime stime cutime cstime, priority nice
@@ -362,7 +378,6 @@ pub fn generateArg(file: File, p: *proc.Process, arg: u8) error{OutOfMemory}![]u
             var buf: [16]u8 = undefined;
             return std.fmt.allocPrint(heap.allocator, "{s}\n", .{threadComm(p, p.pid, &buf)});
         },
-        .status => return statusText(p),
         .statm => {
             // size resident shared text lib data dt, in pages.
             const size_pages = blk: {
@@ -374,7 +389,6 @@ pub fn generateArg(file: File, p: *proc.Process, arg: u8) error{OutOfMemory}![]u
         },
         .mounts => return heap.allocator.dupe(u8, "initrd / tarfs ro,relatime 0 0\ntmpfs /tmp tmpfs rw,relatime 0 0\nproc /proc proc rw,relatime 0 0\nsysfs /sys sysfs ro,relatime 0 0\ncgroup2 /sys/fs/cgroup cgroup2 ro,relatime 0 0\ndevtmpfs /dev devtmpfs rw,relatime 0 0\n"),
         .task_comm, .task_stat => return heap.allocator.dupe(u8, ""), // through `generateThread`
-        .cpuinfo => return cpuinfoText(),
         .node_list => return heap.allocator.dupe(u8, "0\n"),
         .resolv_conf => return resolvConf(@import("net/stack.zig").dns),
         .node_cpumap => return cpuMask(percpu.count()),
@@ -396,9 +410,6 @@ pub fn generateArg(file: File, p: *proc.Process, arg: u8) error{OutOfMemory}![]u
             const t = proc.schedTotals(p);
             return std.fmt.allocPrint(heap.allocator, "{d} {d} {d}\n", .{ stats.toNs(t.run), stats.toNs(t.wait), t.slices });
         },
-        .syscalls => return stats.syscallReport(heap.allocator),
-        .lockstat => return stats.lockReport(heap.allocator),
-        .profile => return @import("profile.zig").report(heap.allocator),
         .cg_controllers => return heap.allocator.dupe(u8, "cpuset cpu memory\n"),
         .cg_cpu_max => return heap.allocator.dupe(u8, "max 100000\n"),
         .cg_memory_max => {

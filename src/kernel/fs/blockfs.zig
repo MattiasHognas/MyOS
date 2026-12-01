@@ -44,6 +44,11 @@ pub const Mounted = struct {
     path: []u8 = &.{},
     /// Free the volume this is in, once nothing reaches it.
     destroy: *const fn (m: *Mounted) void,
+    /// Let go of what the volume holds only to have it at hand (the
+    /// page-cache objects of files that were read, `filemap.zig`), each
+    /// of which holds a file: before it is unmounted, so that they do not
+    /// make it busy.
+    uncache: ?*const fn (m: *Mounted) void = null,
 };
 
 pub const MountError = error{
@@ -86,20 +91,64 @@ pub fn mountDevice(dev: *const blk.Device, device: []const u8, path: []const u8,
     startReleaser();
     table_lock.lock();
     defer table_lock.unlock();
+    if (vfs.isMountPoint(path)) return error.Busy;
+    const o = try openInto(dev, device, path, read_only, open);
+    install(o.slot, o.m, fsOf, device, read_only) catch |e| {
+        undo(o.m);
+        return e;
+    };
+}
+
+/// The volume on `dev` as the root filesystem, in place of the one there
+/// is (the archive the kernel was started with): the system's image on
+/// the disk (`docs/todo.md`, 11.6). It stays for good.
+pub fn mountRoot(dev: *const blk.Device, device: []const u8, read_only: bool, open: Open, fsOf: *const fn (m: *Mounted) vfs.Fs) MountError!void {
+    startReleaser();
+    table_lock.lock();
+    defer table_lock.unlock();
+    const o = try openInto(dev, device, "/", read_only, open);
+    installRoot(o.slot, o.m, fsOf, device, read_only);
+}
+
+/// The volume on `dev` opened and kept, in no place of the VFS: its
+/// `vfs.Fs` in `out`, for the caller to put where it wants (directories
+/// of it here and there: `subtree.zig`). It stays for good.
+pub fn attach(dev: *const blk.Device, device: []const u8, read_only: bool, open: Open, fsOf: *const fn (m: *Mounted) vfs.Fs, out: *vfs.Fs) MountError!void {
+    startReleaser();
+    table_lock.lock();
+    defer table_lock.unlock();
+    const o = try openInto(dev, device, "", read_only, open);
+    installNowhere(o.slot, o.m, fsOf, out);
+}
+
+const Opened = struct { slot: *?*Mounted, m: *Mounted };
+
+/// The volume on `dev` opened, with a slot of the table for it (not yet
+/// in it) and `path` as its own: "/" for the root and "" for a volume in
+/// no place, at which nothing is mounted or unmounted by this module.
+/// Under `table_lock`. Its frame, and its callers', are small: the
+/// volume is read under them (deep, on a kernel stack), so what is done
+/// with its `vfs.Fs` is done by functions of their own, after.
+fn openInto(dev: *const blk.Device, device: []const u8, path: []const u8, read_only: bool, open: Open) MountError!Opened {
     var free: ?*?*Mounted = null;
     for (&volumes) |*slot| {
         if (slot.*) |m| {
             if (m.dev == dev) return error.Busy;
         } else if (free == null) free = slot;
     }
-    if (vfs.isMountPoint(path)) return error.Busy;
     const slot = free orelse return error.TooManyMounts;
     const own_path = try heap.allocator.dupe(u8, path);
     errdefer heap.allocator.free(own_path);
     const m = try open(dev, device, read_only);
-    errdefer m.destroy(m);
     m.path = own_path;
-    try install(slot, m, fsOf, device, read_only);
+    return .{ .slot = slot, .m = m };
+}
+
+/// A volume `openInto` gave, let go of.
+noinline fn undo(m: *Mounted) void {
+    const path = m.path;
+    m.destroy(m);
+    heap.allocator.free(path);
 }
 
 /// The volume `m`, opened, put in the VFS and the table. Not inlined: its
@@ -111,13 +160,37 @@ noinline fn install(slot: *?*Mounted, m: *Mounted, fsOf: *const fn (m: *Mounted)
     log.info("{s}: mounted {s} at {s}", .{ device, if (read_only) "read-only" else "read-write", m.path });
 }
 
+noinline fn installRoot(slot: *?*Mounted, m: *Mounted, fsOf: *const fn (m: *Mounted) vfs.Fs, device: []const u8, read_only: bool) void {
+    vfs.mountRoot(fsOf(m));
+    slot.* = m;
+    log.info("{s}: the root, {s}", .{ device, if (read_only) "read-only" else "read-write" });
+}
+
+noinline fn installNowhere(slot: *?*Mounted, m: *Mounted, fsOf: *const fn (m: *Mounted) vfs.Fs, out: *vfs.Fs) void {
+    out.* = fsOf(m);
+    slot.* = m;
+}
+
 pub const UnmountError = error{ NotMounted, Busy };
 
 /// Unmount the volume `mount` put at `path`: `error.Busy` while a file of
 /// it is open or a call is in it. Filesystems the kernel mounted itself
 /// (the root, `/tmp`) are not this module's: `error.NotMounted`.
 pub fn unmount(path: []const u8) UnmountError!void {
-    // Mappings gone a moment ago hold their files no longer.
+    // (The root stays, and a volume in no place has no path: `mountRoot`,
+    // `attach`.)
+    if (path.len <= 1) return error.NotMounted;
+    {
+        table_lock.lock();
+        defer table_lock.unlock();
+        for (volumes) |slot| {
+            const m = slot orelse continue;
+            if (!std.mem.eql(u8, m.path, path)) continue;
+            if (m.uncache) |f| f(m);
+        }
+    }
+    // Mappings gone a moment ago, and what was cached, hold their files
+    // no longer.
     drainLater();
     table_lock.lock();
     defer table_lock.unlock();
@@ -190,6 +263,11 @@ pub fn diskFlush(ctx: *const anyopaque) error{Io}!void {
 pub const Cached = struct {
     inner: *const blk.Device,
     obj: *pagecache.Object,
+    /// The reads now are of blocks a file's read-ahead has had made ready
+    /// (`filemap.Fs.ahead`): not looked at for a sequence on the device,
+    /// which would read on past the file's piece. The volume's, under
+    /// its lock, around such reads.
+    quiet: bool = false,
 
     const dev_ops: blk.Ops = .{ .read = devRead, .write = devWrite, .flush = devFlush };
     const read_only_ops: blk.Ops = .{ .read = devRead, .flush = devFlush };
@@ -206,7 +284,7 @@ pub const Cached = struct {
     /// rest read (and read ahead) by the I/O threads.
     fn devRead(ctx: *anyopaque, lba: u64, _: u32, buf: []u8) blk.Error!void {
         const c = of(ctx);
-        const n = pagecache.read(c.obj, lba * c.inner.block_size, buf) catch return error.Io;
+        const n = (if (c.quiet) pagecache.readPlain(c.obj, lba * c.inner.block_size, buf) else pagecache.read(c.obj, lba * c.inner.block_size, buf)) catch return error.Io;
         if (n != buf.len) return error.Io;
     }
 
@@ -226,6 +304,122 @@ pub const Cached = struct {
         pagecache.sync(c.obj) catch return error.Io;
     }
 };
+
+// ---------------------------------------------------------------------
+// Paths looked up before
+
+/// A volume's cache of paths looked up: what each named when it was last
+/// asked (`V`, the filesystem's own: an inode, a directory entry), or
+/// that it named nothing. Linux has its dentry cache for this; the VFS
+/// here asks a filesystem by whole paths, several times a system call
+/// (`syscall.named`: does it exist, is it a directory, its mode, then
+/// the call itself), and each time the filesystem walked the path from
+/// its root, through every directory on the way: a `stat` of a name in a
+/// directory of 10 000 took 70 times Linux's time on myfs, 1600 on FAT32
+/// and 5000 on EROFS (measured 2026-11-30).
+///
+/// By the path's bytes as given (normalized by the VFS, links followed
+/// before it asks), so two spellings of one FAT name are two entries of
+/// the cache. `SLOTS` entries, one for each hash: a new path takes the
+/// place of the one there. A path longer than `PATH_MAX` is not kept.
+///
+/// What is kept holds until the volume changes: a filesystem that can
+/// change calls `changed` at every change (of anything at all: a name,
+/// a size, a time), which forgets everything at once, in constant time.
+/// The volume's lock is the cache's.
+pub fn Names(comptime V: type) type {
+    return struct {
+        const Self = @This();
+        pub const SLOTS = 256;
+        pub const PATH_MAX = 119;
+
+        const Slot = struct {
+            /// The generation it was put in (0: never).
+            gen: u32 = 0,
+            hash: u32 = 0,
+            len: u8 = 0,
+            found: bool = false,
+            path: [PATH_MAX]u8 = undefined,
+            value: V = undefined,
+        };
+
+        /// From the heap (some 60 KiB): null without memory, and then
+        /// nothing is kept.
+        slots: ?*[SLOTS]Slot = null,
+        gen: u32 = 1,
+        /// Looked for, and of those found (named something or nothing):
+        /// for tests.
+        asked: u64 = 0,
+        hits: u64 = 0,
+
+        pub fn init(self: *Self) void {
+            self.* = .{};
+            const slots = heap.allocator.create([SLOTS]Slot) catch return;
+            for (slots) |*s| s.gen = 0;
+            self.slots = slots;
+        }
+
+        pub fn deinit(self: *Self) void {
+            if (self.slots) |s| heap.allocator.destroy(s);
+            self.slots = null;
+        }
+
+        /// The volume changed: nothing kept is known any more.
+        pub fn changed(self: *Self) void {
+            self.gen +%= 1;
+            if (self.gen == 0) {
+                // Wrapped: a slot of four thousand million changes ago
+                // would look current.
+                if (self.slots) |slots| for (slots) |*s| {
+                    s.gen = 0;
+                };
+                self.gen = 1;
+            }
+        }
+
+        /// FNV-1a, folded: the standard library's hashes take kilobytes
+        /// of stack unoptimized, and this is under every path looked up.
+        fn hashOf(path: []const u8) u32 {
+            var h: u64 = 0xcbf29ce484222325;
+            for (path) |c| h = (h ^ c) *% 0x100000001b3;
+            return @truncate(h ^ (h >> 32));
+        }
+
+        pub const Found = union(enum) {
+            /// Not kept: the filesystem is to be asked.
+            unknown,
+            /// It named nothing when last asked.
+            nothing,
+            /// What it named.
+            value: *const V,
+        };
+
+        pub fn get(self: *Self, path: []const u8) Found {
+            self.asked += 1;
+            const slots = self.slots orelse return .unknown;
+            if (path.len == 0 or path.len > PATH_MAX) return .unknown;
+            const h = hashOf(path);
+            const s = &slots[h % SLOTS];
+            if (s.gen != self.gen or s.hash != h or s.len != path.len or !std.mem.eql(u8, s.path[0..s.len], path)) return .unknown;
+            self.hits += 1;
+            return if (s.found) .{ .value = &s.value } else .nothing;
+        }
+
+        /// `path` names `value` now (null: nothing).
+        pub fn put(self: *Self, path: []const u8, value: ?*const V) void {
+            const slots = self.slots orelse return;
+            if (path.len == 0 or path.len > PATH_MAX) return;
+            const h = hashOf(path);
+            const s = &slots[h % SLOTS];
+            s.gen = self.gen;
+            s.hash = h;
+            s.len = @intCast(path.len);
+            @memcpy(s.path[0..path.len], path);
+            s.found = value != null;
+            if (value) |x| s.value = x.*;
+        }
+    };
+}
 
 // ---------------------------------------------------------------------
 // Holds given up where nothing may sleep
