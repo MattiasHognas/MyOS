@@ -1635,6 +1635,13 @@ fn clocks() TestError!void {
         report("HPET ns over the sleep", seen.dh);
         report("ns the clock and HPET readings could be apart", seen.gaps);
     }
+    if (failed == 3) {
+        const seen = helpers.clock_check_seen;
+        report("clock readings that went back", seen.backwards);
+        report("clock went back at most ns", seen.back_ns);
+        report("  read on CPU", seen.back_cpu);
+        report("  after a later time read on CPU", seen.ahead_cpu);
+    }
     try check(failed == 0);
     const code = helpers.runProgram("/test/clock") orelse return error.Failed;
     if (code != 0) report("/test/clock failed check", code);

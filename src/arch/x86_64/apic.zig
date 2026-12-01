@@ -296,7 +296,7 @@ const IA32_TSC_DEADLINE: u32 = 0x6E0;
 
 /// Decided on the boot CPU in `timerInit`: every CPU has what the boot CPU
 /// has. Used only while the TSC is the clock, which a CPU coming up with a
-/// TSC out of step can still turn off (`clock.checkCpu`): every CPU then
+/// TSC out of step can still turn off (`clock.syncCpu`): every CPU then
 /// goes back to count mode at its next `timerOneShot`.
 var tsc_deadline = false;
 

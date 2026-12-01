@@ -78,6 +78,17 @@ A decision that is changed is changed here too, with the date and why.
   is due at a value of the TSC (2026-12-01, as Linux): no rate measured
   against the HPET comes into it. Count mode is the fallback, and what
   QEMU's emulated CPUs get (their TSC is not invariant).
+- **Every CPU's TSC is checked against the boot CPU's as Linux checks it,
+  and moved into step where it can be** (2026-12-01, `clock.syncCpu`,
+  `tsc_sync.zig`): the two read their TSCs in turn under a lock for 2 ms,
+  and no reading may be earlier than the other's before it. Unlike Linux,
+  a TSC out of step is moved by its offset (half the difference of the
+  fastest handover each way) rather than by the warp, which leaves it a
+  handover's latency off; with `IA32_TSC_ADJUST`, once, and the HPET is
+  the clock if that does not do. The check before it compared one reading
+  each way and let a TSC ahead by microseconds through, and under KVM the
+  clocks case saw the time go back across CPUs. No watch after bring-up
+  yet (a task).
 - **An idle CPU polls for up to 50 µs before it halts**, as Linux's guest
   halt polling; a waker skips the interrupt to a CPU that polls. A spare
   idle CPU is told of a woken thread too (2026-11-30: kept deliberately).

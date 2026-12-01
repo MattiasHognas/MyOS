@@ -6420,18 +6420,35 @@ pub fn processCount() usize {
 // ---------------------------------------------------------------------------
 // Clocks
 
+/// The latest reading any worker published: the time shifted left by 8,
+/// the number of the CPU that read it in the low 8 bits (`fetchMax` keeps
+/// the latest time all the same).
 var clock_latest: Atomic(u64) = .init(0);
 var clock_backwards: Atomic(u64) = .init(0);
+/// The most any reading went back (ns), and on which CPUs: the one that
+/// read it, and the one that had published the later time.
+var clock_back_most: Atomic(u64) = .init(0);
+var clock_back_cpus: Atomic(u64) = .init(0);
 var clock_done: usize = 0;
 
 /// Read the clock again and again, each reading after one that another
 /// thread published: none may be earlier than what it saw published.
 fn clockWorker() void {
     for (0..20000) |i| {
+        // On one CPU from the load to the publishing, so that the CPU
+        // named is the one that read.
+        const flags = cpu.saveAndDisableInterrupts();
         const seen = clock_latest.load(.acquire);
         const t = kernel_root.kernel.clock.nanos();
-        if (t < seen) _ = clock_backwards.fetchAdd(1, .monotonic);
-        _ = clock_latest.fetchMax(t, .acq_rel);
+        const me: u64 = percpu.current().id & 0xff;
+        if (t < seen >> 8) {
+            _ = clock_backwards.fetchAdd(1, .monotonic);
+            const back = (seen >> 8) - t;
+            if (clock_back_most.fetchMax(back, .monotonic) < back)
+                clock_back_cpus.store(me << 8 | (seen & 0xff), .monotonic);
+        }
+        _ = clock_latest.fetchMax(t << 8 | me, .acq_rel);
+        cpu.restoreInterrupts(flags);
         if (i % 500 == 0) thread.yield(); // and on another CPU, maybe
     }
     signalDone(&clock_done, &done_queue);
@@ -6439,8 +6456,18 @@ fn clockWorker() void {
 
 /// What `clockChecks` measured last (nanoseconds): the clock's and the
 /// HPET's time over the sleep, and how far apart the readings of the two
-/// could be (`clockBesideHpet`), for the report of a failure.
-pub var clock_check_seen: struct { dc: u64 = 0, dh: u64 = 0, gaps: u64 = 0 } = .{};
+/// could be (`clockBesideHpet`), for the report of a failure; for check
+/// 3, how many readings went back, the most one did (ns), and the CPU
+/// that read it and the one that had read the later time.
+pub var clock_check_seen: struct {
+    dc: u64 = 0,
+    dh: u64 = 0,
+    gaps: u64 = 0,
+    backwards: u64 = 0,
+    back_ns: u64 = 0,
+    back_cpu: u64 = 0,
+    ahead_cpu: u64 = 0,
+} = .{};
 
 const ClockPair = struct { clock: u64, hpet: u64, gap: u64 };
 
@@ -6481,11 +6508,18 @@ pub fn clockChecks() u32 {
     if (dc + slack < dh or dc > dh + slack) return 1;
     clock_latest.store(0, .monotonic);
     clock_backwards.store(0, .monotonic);
+    clock_back_most.store(0, .monotonic);
+    clock_back_cpus.store(0, .monotonic);
     clock_done = 0;
     const n = @max(schedulingCpus(), 2);
     for (0..n) |_| _ = thread.spawn(clockWorker, null) catch return 2;
     waitForDone(&clock_done, n, &done_queue);
-    if (clock_backwards.load(.monotonic) != 0) return 3;
+    const cpus = clock_back_cpus.load(.monotonic);
+    clock_check_seen.backwards = clock_backwards.load(.monotonic);
+    clock_check_seen.back_ns = clock_back_most.load(.monotonic);
+    clock_check_seen.back_cpu = cpus >> 8;
+    clock_check_seen.ahead_cpu = cpus & 0xff;
+    if (clock_check_seen.backwards != 0) return 3;
     // The wall clock is a date after this code was written.
     if (clock.wallNanos() / 1_000_000_000 < 1_767_225_600) return 4;
     return 0;
