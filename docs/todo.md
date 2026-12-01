@@ -534,13 +534,43 @@ hold up these.
 
 ## Hardware and platform
 
-- [ ] **ACPI power management, shutdown and reboot**; with it the
-  network's lease given back at shutdown (`stack.release()`, which nothing
-  calls yet).
-- [ ] **USB**: xHCI and HID devices.
-- [ ] **More storage and network devices.**
-- [ ] **CPU feature discovery, and testing on more QEMU models and on real
-  hardware.**
+*Planned* (for a first boot on a real machine; decided 2026-12-01)
+
+- [ ] **Reboot and shutdown**: Linux's `reboot` call (`RESTART`,
+  `POWER_OFF`, `HALT`, with its magic numbers; for user 0, as Linux's
+  `CAP_SYS_BOOT`, until the profiles say who), and `reboot` and
+  `poweroff` commands in `app/bin`. Before either, filesystems synced and
+  unmounted and the network's lease given back (`stack.release()`, which
+  nothing calls yet). Reboot through the ACPI reset register (FADT), then
+  the keyboard controller's reset line, then a triple fault; power off
+  through ACPI S5 (`SLP_TYP` from the DSDT's `\_S5` package, read without
+  a full AML interpreter, written to PM1a and PM1b control). Tested in
+  QEMU, where both end the machine.
+- [ ] **USB keyboards and mice**: an xHCI host controller driver and HID
+  devices in the boot protocol, keys into the terminal as the PS/2
+  keyboard's go (and into evdev, the Desktop's groundwork, when that is
+  built). Most machines have no PS/2 keyboard, and a firmware's emulation
+  of one under UEFI is not to be counted on. Tested with QEMU's
+  `qemu-xhci` and `usb-kbd`, `usb-mouse` and `usb-tablet`, keys injected.
+- [ ] **A network card of real machines**: Intel's e1000e first (QEMU
+  emulates it, so CI tests it as it tests virtio-net), then the test
+  machine's own (Realtek's r8169/r8125 or Intel's igc, most boards have
+  one of them), under the same interface as virtio-net (`netdev`).
+- [ ] **Booting without an HPET**: the kernel panics without one ("no
+  HPET"), and some firmware hides it. The TSC's rate from CPUID (leaves
+  0x15 and 0x16) or measured against the ACPI PM timer, and the timers
+  without the HPET. Tested by booting QEMU without one (`-machine
+  hpet=off`).
+- [ ] **A first boot on a real machine**: the system from Limine's
+  entry in memory (no partition of its own, no disk written), on a CPU not
+  affected by Meltdown; what it finds, what fails, written down, and a
+  task for each. Needs the four above, and the scenarios under UEFI
+  (Testing). Then CPU feature discovery checked on it.
+
+*When needed*
+
+- [ ] **SATA disks (AHCI)** and USB storage: NVMe is the only storage
+  driver.
 - [ ] **NUMA**: nodes told apart (ACPI's SRAT), memory given from the
   CPU's own node, and `/sys/devices/system/node` saying so (today one
   node with everything: `procfs.zig`). When a machine with several nodes
