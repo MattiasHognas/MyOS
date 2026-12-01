@@ -1587,6 +1587,29 @@ fn jobControl() TestError!void {
     try expectFootprint(memory);
 }
 
+/// The APIC timer: in TSC-deadline mode where the CPU has it and the TSC
+/// is the clock, in count mode otherwise (`apic.timerOneShot`); either way
+/// a sleep of a few ticks takes them, not less and not a tick more. Run in
+/// the FXSAVE scenario too, whose CPU has no TSC-deadline mode.
+fn apicTimerMode() TestError!void {
+    const apic = root.arch.x86_64.apic;
+    const clock = root.kernel.clock;
+    const timer = root.kernel.timer;
+    const want: @TypeOf(apic.timerMode()) = if (apic.hasTscDeadline() and clock.usingTsc()) .tsc_deadline else .count;
+    if (apic.timerMode() != want) report("APIC timer mode, 0 TSC deadline, 1 count:", @backingInt(apic.timerMode()));
+    try check(apic.timerMode() == want);
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    for (0..5) |_| {
+        const began = clock.nanos();
+        timer.sleepTicks(3);
+        const took = clock.nanos() - began;
+        // From somewhere in a tick: more than two, at most four.
+        if (took <= 2 * timer.NS_PER_TICK or took > 4 * timer.NS_PER_TICK + timer.NS_PER_TICK / 2) report("ns a sleep of 3 ticks took", took);
+        try check(took > 2 * timer.NS_PER_TICK and took <= 4 * timer.NS_PER_TICK + timer.NS_PER_TICK / 2);
+    }
+}
+
 /// Pseudo-terminals from ring 3 (`/test/pty`): typing on the master and
 /// reading on the slave, the controlling terminal, Ctrl+C, the hang-up,
 /// a shell driven through one. Nothing is left behind.
@@ -4247,7 +4270,8 @@ fn runCases() noreturn {
         .{ .name = "futexes shared between processes, robust mutexes whose owner dies (ring 3)", .func = sharedFutexes },
         .{ .name = "2 MiB pages: given, split, copied, moved (ring 3)", .func = hugePages },
         .{ .name = "execve: arguments, descriptors, signal actions, scripts, threads (ring 3)", .func = execProgram, .fxsave = true },
-        .{ .name = "clocks: TSC or HPET, in step on every CPU; sleeps; the wall clock from the RTC", .func = clocks },
+        .{ .name = "clocks: TSC or HPET, in step on every CPU; sleeps; the wall clock from the RTC", .func = clocks, .fxsave = true },
+        .{ .name = "APIC timer: TSC-deadline mode where the CPU has it, count mode otherwise; sleeps take their ticks", .func = apicTimerMode, .fxsave = true },
         .{ .name = "extended state setup (SSE, XSAVE or FXSAVE)", .func = extendedStateSetup, .fxsave = true },
         .{ .name = "x87/SSE/AVX registers survive process switches", .func = extendedStateSwitching, .fxsave = true },
         .{ .name = "new process starts with clean x87/SSE/AVX state", .func = extendedStateClean, .fxsave = true },
@@ -4314,7 +4338,7 @@ fn runCases() noreturn {
         .{ .name = "on every CPU at once: allocators, locks, wait queues with timeouts, kernel stacks", .func = kernelStress },
         .{ .name = "on every CPU at once: programs run, are preempted, crash and are torn down", .func = parallelPrograms, .fxsave = true },
         .{ .name = "locking model (locks held per CPU, idle wake-up in place, wake timers, unstarted threads)", .func = lockingModel },
-        .{ .name = "kernel timers (order, expiry, cancel, sleep)", .func = timers },
+        .{ .name = "kernel timers (order, expiry, cancel, sleep)", .func = timers, .fxsave = true },
         .{ .name = "an idle CPU takes interrupts with a request to switch threads left standing", .func = idleWithPreemptRequest },
         .{ .name = "a thread alone on a CPU takes no ticks; a second one brings them back", .func = tickWhenAlone },
         .{ .name = "a CPU that polls and finds work is sent no interrupt for it", .func = wakesWhilePolling },

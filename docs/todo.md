@@ -291,21 +291,13 @@ hold up these.
 
 ## Memory and scheduling
 
-*Planned*
-
-- [ ] **The APIC timer in TSC-deadline mode** where the CPU has it
-  (`CPUID.01H:ECX.TSC_Deadline`, `IA32_TSC_DEADLINE`), as Linux uses it:
-  a timer is due at a TSC value, on the clock kernel time is kept by,
-  with no rate to calibrate against the HPET (the calibration once made
-  every timer of a boot late: `apic.timerInit`). One-shot count mode,
-  what every CPU has today (`apic.timerOneShot`), stays as the fallback.
-  The plan for the one-shot timer asked for this mode; count mode was
-  what was built. Tested: the timer cases on both modes (QEMU's `max`
-  CPU has it; count mode by a kernel option), and the sleep-accuracy
-  checks.
-
 *When needed*
 
+- [ ] **TSC-deadline mode's errata and a way to refuse it**: Linux turns
+  the mode off on some Intel server CPUs with old microcode (Haswell-X,
+  Broadwell-X, Skylake-X: `apic_check_deadline_errata`) and has
+  `lapic=notscdeadline`; MyOS trusts CPUID. A list of the same, and a
+  kernel option to force count mode, once MyOS runs on such hardware.
 - [ ] **Faults, `mmap` and `munmap` of one process under finer locks**
   than one per address space (a lock per region, or per page table as
   CortenMM has: [research](research.md)). After 2026-11-30 the lock's

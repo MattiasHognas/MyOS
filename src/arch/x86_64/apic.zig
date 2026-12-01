@@ -4,7 +4,12 @@
 //! APIC and masks every I/O APIC input. `route` then unmasks individual legacy
 //! IRQs, and `timerInit` calibrates the LAPIC timer against the HPET and arms
 //! it. The timer is one-shot: `timer.arm` sets it again for what is due next
-//! (`timerOneShot`), or stops it (`timerStop`).
+//! (`timerOneShot`), or stops it (`timerStop`). Where the CPU has
+//! TSC-deadline mode and the TSC is the clock, as Linux uses it, a timer is
+//! due at a value of the TSC: on the clock kernel time is kept by, with no
+//! rate measured against the HPET in between (that measurement once made
+//! every timer of a boot late). Count mode, which every CPU has, is the
+//! fallback.
 //!
 //! **x2APIC.** Where the CPU has it, every local APIC runs in x2APIC mode,
 //! with its registers as MSRs instead of a page of memory, as Linux runs
@@ -19,6 +24,8 @@ const hpet = @import("../../drivers/hpet.zig");
 const acpi = @import("../../firmware/acpi.zig");
 const cpu = @import("cpu.zig");
 const vmm = @import("vmm.zig");
+const percpu = @import("percpu.zig");
+const clock = @import("../../kernel/clock.zig");
 
 /// First interrupt vector used for legacy IRQs: IRQ n is delivered as vector `IRQ_BASE + n`.
 pub const IRQ_BASE: u8 = 32;
@@ -223,26 +230,102 @@ pub fn timerInit() void {
         if (unknown <= 50_000) break;
     }
 
+    // TSC-deadline mode where the CPU has it and the TSC is the clock;
+    // the rate measured above stays for count mode, which a TSC turned
+    // off later goes back to.
+    tsc_deadline = hasTscDeadline();
     @import("../../kernel/timer.zig").arm(.running); // one-shot, set again at every interrupt
 }
 
 /// Stop this CPU's timer: a CPU with nothing to run and no timer to keep
 /// (`thread.idleOnce`) is not interrupted for nothing.
 pub fn timerStop() void {
+    if (useDeadline() and lvtIsDeadline()) {
+        writeDeadline(0); // 0: disarmed
+        return;
+    }
     writeReg(0x320, @as(u32, TIMER_VECTOR) | (1 << 16)); // masked
     writeReg(0x380, 0);
+    setLvtDeadline(false);
 }
 
-/// Have this CPU's timer fire once, `ns` nanoseconds from now (at least
-/// one count of the timer, at most what its 32 bits hold).
+/// Have this CPU's timer fire once, `ns` nanoseconds from now: at that
+/// value of the TSC where it is the clock and the CPU has TSC-deadline
+/// mode (no rate measured against the HPET comes into it); otherwise in
+/// count mode, at least one count of the timer and at most what its 32
+/// bits hold.
 pub fn timerOneShot(ns: u64) void {
+    if (useDeadline()) {
+        if (!lvtIsDeadline()) {
+            writeReg(0x320, @as(u32, TIMER_VECTOR) | LVT_TSC_DEADLINE); // unmasked
+            // The mode is set before the deadline is written (the SDM:
+            // in xAPIC mode a memory write, which a WRMSR may pass).
+            mfence();
+            setLvtDeadline(true);
+        }
+        writeDeadline(clock.tscAfter(ns));
+        return;
+    }
     const count = @max(1, @min(@as(u64, ticks_per_ms) * ns / 1_000_000, std.math.maxInt(u32)));
     writeReg(0x3E0, 0x3); // divide the bus clock by 16
     writeReg(0x320, @as(u32, TIMER_VECTOR)); // one-shot, unmasked
     writeReg(0x380, @intCast(count));
+    setLvtDeadline(false);
 }
 
 /// True once `timerInit` has measured the timer.
 pub fn timerReady() bool {
     return ticks_per_ms != 0;
+}
+
+/// How the timers are set (`timerOneShot`), for the boot log and tests.
+pub const TimerMode = enum { tsc_deadline, count };
+
+pub fn timerMode() TimerMode {
+    return if (useDeadline()) .tsc_deadline else .count;
+}
+
+/// Whether the CPU has TSC-deadline mode (CPUID.01H:ECX bit 24).
+pub fn hasTscDeadline() bool {
+    return cpu.cpuid(1, 0).ecx & (1 << 24) != 0;
+}
+
+/// TSC-deadline mode in the timer's LVT entry (bits 17 and 18: 0b10).
+const LVT_TSC_DEADLINE: u32 = 2 << 17;
+const IA32_TSC_DEADLINE: u32 = 0x6E0;
+
+/// Decided on the boot CPU in `timerInit`: every CPU has what the boot CPU
+/// has. Used only while the TSC is the clock, which a CPU coming up with a
+/// TSC out of step can still turn off (`clock.checkCpu`): every CPU then
+/// goes back to count mode at its next `timerOneShot`.
+var tsc_deadline = false;
+
+fn useDeadline() bool {
+    return tsc_deadline and clock.usingTsc();
+}
+
+/// Whether this CPU's LVT entry is in TSC-deadline mode, by CPU index.
+var lvt_deadline: [percpu.MAX_CPUS]bool = @splat(false);
+
+fn lvtIsDeadline() bool {
+    const c = percpu.currentIfReady() orelse return false; // (the boot CPU before then: set it again)
+    return lvt_deadline[c.id];
+}
+
+fn setLvtDeadline(on: bool) void {
+    const c = percpu.currentIfReady() orelse return;
+    lvt_deadline[c.id] = on;
+}
+
+/// Write `IA32_TSC_DEADLINE`, after what came before it: the MSR write is
+/// not serializing (Linux's `weak_wrmsr_fence`: `mfence`, `lfence`).
+fn writeDeadline(tsc: u64) void {
+    mfence();
+    asm volatile (".byte 0x0f, 0xae, 0xe8" ::: .{ .memory = true }); // lfence
+    cpu.wrmsr(IA32_TSC_DEADLINE, tsc);
+}
+
+/// `mfence`, written as bytes: the kernel is built without SSE2.
+fn mfence() void {
+    asm volatile (".byte 0x0f, 0xae, 0xf0" ::: .{ .memory = true });
 }

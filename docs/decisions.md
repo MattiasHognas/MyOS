@@ -74,6 +74,10 @@ A decision that is changed is changed here too, with the date and why.
 - **Timers are one-shot, per CPU; no tick while a thread runs alone**
   (2026-11-28). CPU 0 keeps the kernel's timers and is interrupted only
   when a new first timer is earlier than what its timer is set for.
+  Where the CPU has TSC-deadline mode and the TSC is the clock, a timer
+  is due at a value of the TSC (2026-12-01, as Linux): no rate measured
+  against the HPET comes into it. Count mode is the fallback, and what
+  QEMU's emulated CPUs get (their TSC is not invariant).
 - **An idle CPU polls for up to 50 µs before it halts**, as Linux's guest
   halt polling; a waker skips the interrupt to a CPU that polls. A spare
   idle CPU is told of a woken thread too (2026-11-30: kept deliberately).
