@@ -11,8 +11,10 @@ Rules for this file:
   the two apart.
 - Numbers are the authors' own unless the entry says we measured them.
 - Mark anything written from memory, without the source open, as *unverified*.
-- When an entry becomes a task, link the roadmap section. When a task is done
-  or dropped, say so here.
+- When an entry becomes a task, name the task in [the roadmap](todo.md).
+  When a task is done or dropped, say so here. Links to roadmap sections
+  finished before 0.1.0 go to the roadmap as it was then (tag `v0.1.0`),
+  where every finished task kept its notes.
 
 Status words: **adopt** (there is a task for it), **read first** (read it
 before designing the named milestone), **watch** (not usable yet), **not for
@@ -26,7 +28,7 @@ found in the code as it stands.
 
 ### Fix now
 
-All done in [2.10](todo.md#210-review-follow-ups), each with a test. The table
+All done in [2.10](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#210-review-follow-ups), each with a test. The table
 describes the code as it was reviewed.
 
 | Finding | Where | Why it matters |
@@ -46,9 +48,9 @@ describes the code as it was reviewed.
 
 | Finding | Milestone | Detail |
 | --- | --- | --- |
-| `isr_paranoid` takes a GS base with the top bit set to be the kernel's. | [4.1](todo.md#41-process-startup), with FSGSBASE | Once a program can run `wrgsbase` it can load a kernel-looking value, and an NMI or debug exception would then skip `swapgs` and run on the user's GS base. Linux saves the GS base and loads the kernel's own unconditionally on these paths. |
-| The conditional `swapgs` in `isr_common` can be skipped speculatively (CVE-2019-1125). | [3.2](todo.md#32-per-cpu-state) | Harmless while interrupt handlers do not read through GS. Once `current` comes from GS it needs an `lfence` on both branches. *Unverified*: written from memory. |
-| `vmm.unmap` frees empty page tables and returns the page before `invlpg`. | [3.4](todo.md#34-smp-scheduling-and-memory) | With several CPUs, another CPU can still walk a freed table or use a stale entry. Tables and pages may only be freed after every CPU has flushed. |
+| `isr_paranoid` takes a GS base with the top bit set to be the kernel's. | [4.1](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#41-process-startup), with FSGSBASE | Once a program can run `wrgsbase` it can load a kernel-looking value, and an NMI or debug exception would then skip `swapgs` and run on the user's GS base. Linux saves the GS base and loads the kernel's own unconditionally on these paths. |
+| The conditional `swapgs` in `isr_common` can be skipped speculatively (CVE-2019-1125). | [3.2](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#32-per-cpu-state) | Harmless while interrupt handlers do not read through GS. Once `current` comes from GS it needs an `lfence` on both branches. *Unverified*: written from memory. |
+| `vmm.unmap` frees empty page tables and returns the page before `invlpg`. | [3.4](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#34-smp-scheduling-and-memory) | With several CPUs, another CPU can still walk a freed table or use a stale entry. Tables and pages may only be freed after every CPU has flushed. |
 
 ### Design notes for later milestones
 
@@ -76,7 +78,7 @@ behind a transactional interface with scalable locking. Formally verified.
 Linux-ABI kernel.
 
 *For MyOS:* **read first**, before the "user virtual-memory regions" item of
-[milestone 5](todo.md#5-user-memory). It is one of two opposite answers to
+[milestone 5](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#5-user-memory). It is one of two opposite answers to
 that item; the next entry is the other.
 
 ### Scalable Address Spaces using Concurrent Interval Skiplist (SOSP 2025)
@@ -96,7 +98,7 @@ reservations and cheap 2 MiB frames. Up to 88% less time for concurrent 4 KiB
 allocations and 98% for 2 MiB than Linux's allocator. Rust and C
 implementations are public.
 
-*For MyOS:* evaluated in [3.4](todo.md#34-smp-scheduling-and-memory),
+*For MyOS:* evaluated in [3.4](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#34-smp-scheduling-and-memory),
 which chose per-CPU caches of free pages in front of the bitmap instead
 (simpler, and what Linux does). LLFree stays the candidate for the bitmap
 behind the caches once 2 MiB frames are needed (9.2).
@@ -109,7 +111,7 @@ Linux moved its allocator to the same shape in 2025 ("sheaves"). snmalloc
 returns objects freed on another CPU to their owner in lock-free batches;
 mimalloc keeps separate free lists per page for local and remote frees.
 
-*For MyOS:* **adopt** in [3.4](todo.md#34-smp-scheduling-and-memory). The
+*For MyOS:* **adopt** in [3.4](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#34-smp-scheduling-and-memory). The
 first-fit list under one lock is correct but will not scale.
 
 ### Broadcast TLB invalidation: AMD INVLPGB (Linux 6.15)
@@ -160,7 +162,7 @@ specifications, with the specification kept in step with the code. 20 bugs
 (data races, deadlocks, livelocks, panics) in 12 modules of a Linux-ABI
 kernel, for four person-months of work.
 
-*For MyOS:* **adopt**. Done in [3.1](todo.md#31-synchronization), with our
+*For MyOS:* **adopt**. Done in [3.1](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#31-synchronization), with our
 own checker in place of PlusCal and TLC (`tools/modelcheck`, a few hundred
 lines of Zig, no outside tool): sleep and wake, timeouts and the mutex are
 modelled in `tests/models/`, each with variants that must fail. It found one
@@ -250,7 +252,7 @@ needs, which can return `ENOSYS`, and which can pretend to succeed. More than
 half the calls Redis makes can be stubbed or faked. Half of the applications
 OSv supports need 37 calls. Tool and database are public.
 
-*For MyOS:* **adopt** in [4.2](todo.md#42-minimal-syscall-set). It gives a
+*For MyOS:* **adopt** in [4.2](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#42-minimal-syscall-set). It gives a
 better work order than a plain `strace` list, which only says what is called.
 
 ### "A fork() in the road" (HotOS 2019)
@@ -259,7 +261,7 @@ better work order than a plain `strace` list, which only says what is called.
 threads, and forces overcommit and copy-on-write on the kernel.
 
 *For MyOS:* supports choosing spawn or `vfork` plus `execve` in
-[6.4](todo.md#64-process-control-and-time). μFork (SOSP 2025) shows what
+[6.4](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#64-process-control-and-time). μFork (SOSP 2025) shows what
 `fork` costs a kernel that was not built around it.
 
 ### Asterinas (USENIX ATC 2025)

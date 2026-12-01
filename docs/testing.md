@@ -87,6 +87,28 @@ tests_kvm` runs only the cases whose name has `sockets: listen` in it, 40
 times each (`PART` alone: once). The checks of a whole run's output are
 left out then; a failing case still fails the scenario.
 
+What has worked for failures seen once in CI and never on the development
+machine (four emulated CPUs, a loaded runner):
+
+- Run the case alone many times, and also with its neighbours in the
+  suite (`MYOS_TEST_CASES="thread"`): some failures need what the case
+  before left behind.
+- Hold QEMU to one host CPU (`taskset -c 0`), with busy loops on that CPU
+  beside it, to stop virtual CPUs the way a loaded runner does.
+- Make the check print what it measured before guessing: most of these
+  failures turned out to be a check that took two readings for one moment,
+  or a race of a few microseconds that a stopped virtual CPU widens.
+- Run the case in the first of its two runs too: a case that runs a
+  program twice to compare memory often looks only at the second exit
+  status, and the first one's failures go unseen.
+- A failure that is explained but not reproduced says so in the commit,
+  and the check stays loud enough to say more the next time.
+
+Still open: the case "a thread woken after a third took the CPU for a
+moment does not wait a slice" failed its check 7 in about half of CI's
+four-CPU suites and never locally; it now tries five times and prints the
+ticks it measured. The roadmap has the task to find out why.
+
 Each scenario keeps its logs in `zig-out/test/<scenario>/serial.log` (raw) and
 `serial-clean.log` (CR removed). When a check fails, the script prints the
 serial log; CI uploads the logs as the `serial-logs-<mode>` artifact.

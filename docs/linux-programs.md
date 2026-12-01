@@ -8,7 +8,7 @@ before one that only some program might make later.
 
 The programs are the smallest ones each toolchain produces, statically
 linked. `tests/fixtures/` will hold them with the commands that built them
-([roadmap 4.3](todo.md#43-fixtures)).
+([roadmap 4.3](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#43-fixtures)).
 
 Measured on 2026-11-25 with Zig's bundled musl, Go 1.27 and Rust 1.95.
 Which of them must really work and which may fail is measured below

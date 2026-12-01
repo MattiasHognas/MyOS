@@ -13,22 +13,24 @@ For what is planned, see the [roadmap](todo.md).
 MyOS is a monolithic kernel for x86-64, written in Zig and booted by Limine.
 It runs user programs in ring 3, each in its own address space, and they ask
 for services with Linux's system-call interface, so a program built for
-Linux needs no changes (the first goal, an unmodified .NET program, is
-reached; see the roadmap).
+Linux needs no changes (stock .NET, Go, Rust and C programs run, an
+ASP.NET Core API answers over the network, and data is kept on a disk:
+version 0.1).
 
 The main objects:
 
 - A **thread** is a kernel stack, saved registers and a scheduling state. It
   is what the scheduler runs.
-- A **process** is an address space, a loaded program, a table of open files
-  and limits on what it may use. Today it has exactly one thread.
+- A **process** is an address space, a loaded program, a table of open files,
+  limits on what it may use, and one or more threads.
 - An **address space** is a set of page tables. The upper half is the
   kernel's and the same in every address space; the lower half is the
   process's own.
 
-Every CPU of the machine is started and runs threads: there is one queue
-of ready threads, and a thread runs on whichever CPU picks it up. The rules
-that keep this correct are in [concurrency and locking](locking.md).
+Every CPU of the machine is started and runs threads, each from a queue of
+its own; an idle CPU takes work from another's. The rules that keep this
+correct are in [concurrency and locking](locking.md); why things are as
+they are is in [decisions](decisions.md).
 
 ## How a program runs
 
@@ -129,15 +131,23 @@ mapping, and either succeeds or changes nothing. Read:
 objects; stacks in their own region with guard pages, so an overflow faults
 instead of corrupting memory. Read: `src/kernel/heap.zig`, `kstack.zig`.
 
-**Threads and scheduling.** One round-robin queue for all CPUs, with a
-50 ms time slice; kernel code can be preempted. There is no idle thread
-that takes turns: with nothing to run, a CPU halts inside the thread that
-ran last, and is woken by an interrupt when a thread becomes ready. A kernel thread runs on
+**Threads and scheduling.** A ready queue per CPU, round robin with a
+50 ms time slice, under one scheduler lock; kernel code can be preempted.
+A thread that becomes ready waits on its last CPU if that is idle, else
+on an idle one; a CPU with nothing of its own takes from the longest
+queue; a woken thread whose CPU is busy has a CPU preempted for it.
+There is no idle thread that takes turns: with nothing to run, a CPU
+polls for up to 50 µs and then halts inside the thread that ran last.
+Affinity (`sched_setaffinity`) is obeyed. A kernel thread runs on
 whichever address space is loaded. Read: `src/kernel/thread.zig`,
 `src/arch/x86_64/context.zig`.
 
 **Waiting and time.** Spinlocks, wait queues, mutexes and timers; the rules
-for using them and for several CPUs. Read: [concurrency and
+for using them and for several CPUs. Each CPU's timer is one-shot: at most
+a tick away while it runs threads, not at all while a thread runs alone
+on it, and at the first kernel timer while it idles (CPU 0 keeps the
+kernel's timers). The clock is the TSC where it is invariant, else the
+HPET; a vDSO lets programs read it without a system call. Read: [concurrency and
 locking](locking.md), `src/kernel/sync/`, `src/kernel/timer.zig`.
 
 **Processes.** Who owns what, what is freed when, the process tree, and
@@ -163,30 +173,61 @@ it holds a mount and counts the calls using it; a call pins the slot it
 resolves a path to while it is in the filesystem, and `vfs.unmount`
 empties a slot only when no call uses it and the filesystem is not busy
 (`Fs.busy`: a file of it open), in one atomic step. Any filesystem can be
-unmounted that way, the native one of 11.5 too. A filesystem on a disk
+unmounted that way, myfs too. A filesystem on a disk
 gives inode numbers that stay the same (`Node.ino`) and reads that can
 fail (`Ops.read_checked`, `EIO`). Read: `src/kernel/vfs.zig`,
 `src/kernel/fs/tarfs.zig`; for FAT32, the volume code (read, and written in an order that keeps a crash to the file changed) in
 `src/kernel/fs/fat32.zig` (no kernel dependencies, tested on the host
-with `tools/mkfat`'s images, `fsck.fat` and every crash state of its writes) and the mount in `src/kernel/fs/fatfs.zig`, through the page cache; for EROFS (the system image to be), the reader in `src/kernel/fs/erofs.zig` (no kernel dependencies, tested on the host with `tools/mkerofs`'s images and `mkcomposefs`'s) and the mount in `src/kernel/fs/erofsfs.zig`; for the table of mounted volumes they share, and the page cache as a partition's blocks, `src/kernel/fs/blockfs.zig` (its requests of many pages, read-ahead and I/O threads: `src/kernel/pagecache_core.zig`, `src/kernel/pagecache.zig`); for what a descriptor can refer to besides a file (the console, a pipe, a device): `src/kernel/open_file.zig`, `src/kernel/pipe.zig`; for the text files of `/proc`: `src/kernel/procfs.zig`; for the archive format of the initrd: `src/kernel/fs/tar.zig`; for the filesystem in memory at `/tmp`: `src/kernel/fs/ramfs.zig`, `src/kernel/fs/tmpfs.zig`; for the disk's own format: [myfs](filesystem.md), `src/kernel/fs/myfs/` (no kernel dependencies, tested on the host), and its mount, through the page cache, with the committer and the orphan list: `src/kernel/fs/myfsfs.zig` (what a program is promised: [persistence.md](persistence.md)); for the terminal: `src/kernel/tty_core.zig` (line editing), `src/kernel/tty.zig`; for signals: `src/kernel/signal.zig`, `src/kernel/signal_frame.zig`; for `eventfd` and `epoll`: `src/kernel/epoll.zig`.
+with `tools/mkfat`'s images, `fsck.fat` and every crash state of its writes) and the mount in `src/kernel/fs/fatfs.zig`, through the page cache; for EROFS (the system image), the reader in `src/kernel/fs/erofs.zig` (no kernel dependencies, tested on the host with `tools/mkerofs`'s images and `mkcomposefs`'s) and the mount in `src/kernel/fs/erofsfs.zig`; for the table of mounted volumes they share, and the page cache as a partition's blocks, `src/kernel/fs/blockfs.zig` (its requests of many pages, read-ahead and I/O threads: `src/kernel/pagecache_core.zig`, `src/kernel/pagecache.zig`); for what a descriptor can refer to besides a file (the console, a pipe, a device): `src/kernel/open_file.zig`, `src/kernel/pipe.zig`; for the text files of `/proc`: `src/kernel/procfs.zig`; for the archive format of the initrd: `src/kernel/fs/tar.zig`; for the filesystem in memory at `/tmp`: `src/kernel/fs/ramfs.zig`, `src/kernel/fs/tmpfs.zig`; for the disk's own format: [myfs](filesystem.md), `src/kernel/fs/myfs/` (no kernel dependencies, tested on the host), and its mount, through the page cache, with the committer and the orphan list: `src/kernel/fs/myfsfs.zig` (what a program is promised: [persistence.md](persistence.md)); for the terminal: `src/kernel/tty_core.zig` (line editing), `src/kernel/tty.zig`; for signals: `src/kernel/signal.zig`, `src/kernel/signal_frame.zig`; for `eventfd` and `epoll`: `src/kernel/epoll.zig`.
 
-**Storage.** Block devices (disks, their GPT partitions) behind one
-interface, and one page cache in front of them, written back by a thread
-and by `fsync`, with errors that stick. Read: [persistence](persistence.md),
+**Storage.** Block devices (disks, their GPT partitions, each with a
+node in `/dev`) behind one interface, and one page cache in front of
+them: the devices' blocks and every regular file's pages, read ahead by
+file, written back by a thread and by `fsync`, with errors that stick;
+mapped pages are taken back out of the page tables when the cache is
+full. Requests of many pages go to the disk from a pool of I/O threads,
+several commands in flight from each. The system can boot with an EROFS
+image on the disk as its root and a myfs volume as its writable state
+(`src/kernel/fs/sysdisk.zig`). Read: [persistence](persistence.md),
 `src/kernel/block/`, `src/kernel/pagecache_core.zig`, `pagecache.zig`.
 
 **Devices.** Serial port, framebuffer console, PS/2 keyboard, HPET, local
-and I/O APIC, PCI with MSI-X, virtio-net, and NVMe (a queue pair per CPU,
+APIC (x2APIC where the CPU has it) and I/O APIC, PCI with MSI-X, virtio-net, and NVMe (a queue pair per CPU,
 completions by interrupt, commands retried and the controller reset as
 Linux does). Read: `src/drivers/`,
 `src/arch/x86_64/apic.zig`, `src/firmware/acpi.zig`.
 
-**Hardening.** What limits a bug or an attacker: the kernel is never
-writable and executable at once under any address, kernel and user stacks
-and the kernel image are at random addresses, freed memory is poisoned in
-debug builds, and CPUs on which programs could read kernel memory are
-refused. Read: roadmap sections 2.9 and 2.10, `src/kernel/random.zig`,
-`src/arch/x86_64/meltdown.zig`.
+**Hardening.** What limits a bug or an attacker: SMEP, SMAP and UMIP
+where the CPU has them; the kernel is never writable and executable at
+once under any address, its relocated constants are read-only once it
+runs, and its code is read-only in the direct map too; kernel and user
+stacks and the kernel image are at random addresses (the direct map, the
+heap and the kernel stacks' region are not yet); user addresses are
+clamped without a branch before a copy, and descriptor numbers clamped
+before they index (Spectre v1); freed memory is poisoned in debug builds;
+pages are zeroed before they reach another process; CPUs on which
+programs could read kernel memory (Meltdown) are refused. Read:
+`src/kernel/random.zig`, `src/arch/x86_64/usercopy.zig`, `nospec.zig`,
+`meltdown.zig`.
+
+**Network.** One card (virtio-net, its frames taken on a thread of its
+own with its interrupt off while there is work, as Linux's NAPI), ARP,
+IPv4 with fragments, ICMP, UDP, DHCP (the lease kept, renewed, and asked
+for again while nobody answers), and a TCP of MyOS's own: SACK with
+RACK and D-SACK, PRR, delayed acknowledgments and Nagle, SYN cookies,
+keepalive, a lock per connection, loopback taken in on the sending CPU.
+Sockets: TCP, UDP, ICMP echo, Unix domain (with descriptors passed) and
+route netlink. A process reaches the network only within its grant
+(`myos_net`). Read: `src/kernel/net/stack.zig`, `net/tcp.zig` (the
+protocol, tested on the host and with packetdrill scripts),
+`src/kernel/socket.zig`, `unix.zig`, `netlink.zig`, `netgrant.zig`.
+
+**Views and rights.** What a process may name and do is narrowed, never
+widened: a view lists the paths and the abstract socket names it sees,
+each descriptor carries what may be done with it, and a socket carries
+its network grant. Denials are errors, never a signal. Read:
+`src/kernel/view.zig`, `process.zig` (`Rights`), [beyond Linux](design-beyond-linux.md)
+(decision 1).
 
 **Diagnostics.** Log levels, assertions per subsystem, symbolized
 backtraces, and fault reports. Read: [debugging](debugging.md),
@@ -208,9 +249,9 @@ so MyOS uses those names rather than names of its own.
 | `/etc` | Settings |
 | `/home`, `/root` | Users' files |
 | `/opt/<app>` | Self-contained applications, such as a `dotnet publish` folder |
-| `/var`, `/run` | State the system keeps; what is only there while it runs |
+| `/var`, `/run` | State the system keeps (on the state partition, when the system boots from its disk); what is only there while it runs |
 | `/tmp` | Temporary files, in memory (`fs/tmpfs.zig`) |
-| `/mnt`, `/media` | Other disks, once there are any |
+| `/mnt`, `/media` | Other disks |
 | `/proc`, `/dev` | Made by the kernel (`procfs.zig`, `syscall.zig`) |
 | `/boot` | The kernel and the boot loader, on the ISO |
 | `/test`, `/fixtures` | Test images only: MyOS's test programs, and programs built for Linux by `tests/fixtures/build.sh` |
@@ -220,7 +261,7 @@ in release images, so that it comes from Debian to whoever installs it.
 A release has the tool for that beside the image
 (`myos-<version>-add-glibc.tar.gz`, from `tools/add-glibc/`): run on the
 user's machine, it fetches the pinned packages and writes a new image with
-them. Installing it on a running MyOS waits for a disk and a network.
+them. Installing it on a running MyOS is a task in the roadmap.
 
 ## What is tested, and how
 
@@ -234,6 +275,9 @@ to crash), and model checks of the blocking protocols. Read:
 - [Concurrency and locking](locking.md): locks, their order, sleeping and
   waking, per-CPU state, TLB rules.
 - [Syscall ABI](syscalls.md): what a program sees.
+- [Decisions](decisions.md): what was decided while building it, and why.
+- [Beyond Linux](design-beyond-linux.md): where MyOS means to differ from
+  Linux, and the three design decisions.
 - [myfs](filesystem.md): the format of MyOS's own filesystem, how it commits and recovers, `mkfs-myfs` and `fsck-myfs`.
 - [Persistence](persistence.md): what a program is promised about its
   data: `write`, `fsync`, errors that stick, crashes.

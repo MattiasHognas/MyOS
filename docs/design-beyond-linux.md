@@ -7,7 +7,9 @@ asks for after 9.1: for each area, where MyOS stands, what Linux does,
 what could be done better, and a recommendation. The recommendations
 marked **Decision** change the plan of a later milestone; what was
 decided is at the end ([Decided](#decided-2026-11-27)). The rest are
-tasks in `todo.md`.
+tasks in `todo.md`. (The milestone numbers here are the roadmap's as it
+was then: `docs/todo.md` at the tag `v0.1.0`. What was decided while
+building it since is in [decisions](decisions.md).)
 
 The papers already summarized in `research.md` (CortenMM, LLFree,
 Converos, FRED, LASS, Loupe, Asterinas, ...) are not repeated here.

@@ -2,7 +2,7 @@
 
 How kernel code stays correct when it can be interrupted, preempted and, from
 milestone 3 on, run on several CPUs at once. This is the model the SMP work
-follows ([roadmap 3.1](todo.md#31-synchronization)).
+follows ([roadmap 3.1](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#31-synchronization)).
 
 **Status: implemented.** Every CPU of the machine is started and runs
 threads. Everything below is in the code and tested, on one CPU and on
@@ -443,7 +443,7 @@ with a definite answer: must they contend? The calls that exist today:
 | `exit` of unrelated processes | Yes | Process-tree lock, scheduler lock, page-allocator and heap locks when the thread is freed | Allocators: 3.4. The tree lock stays one until `fork` or `wait4` make it hot |
 | `exit` of a child and of its parent | No: who inherits the grandchildren | Process-tree lock | Cannot be avoided |
 | `fork` or `execve` in different processes | Yes | All of the above, the kernel-stack lock, and for `fork` the parent's address-space lock while its pages are copied | As `exit`; copy-on-write (13) would shorten the copy |
-| Page faults, `mmap` and `munmap` of different ranges in one process | Yes | The address-space lock, for the length of a lookup and a page-table change: `munmap` lets it go before it flushes, a fault takes it once | A lock per region or per page table, as Linux and CortenMM have, once a benchmark shows these waits again ([9.2](todo.md#92-fast-and-multicore)) |
+| Page faults, `mmap` and `munmap` of different ranges in one process | Yes | The address-space lock, for the length of a lookup and a page-table change: `munmap` lets it go before it flushes, a fault takes it once | A lock per region or per page table, as Linux and CortenMM have, once a benchmark shows these waits again ([9.2](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#92-fast-and-multicore)) |
 
 Not system calls, but on every CPU all the time: the timer tick takes the
 timer lock, and a thread switch the scheduler lock. Both are global to begin

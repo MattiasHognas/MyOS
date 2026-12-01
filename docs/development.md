@@ -184,7 +184,54 @@ redirection, `;`, `&&`, `||`, quotes and `$VARIABLES`; `cd`, `pwd`,
 the shell ends, `init` starts a new one. Quit QEMU by closing the window,
 or with Ctrl+A X on the serial line.
 
+## Measured against Linux
+
+`tools/bench/run.sh` runs the same static program (`tools/bench/bench.zig`)
+in a Linux guest (the host's kernel) and a MyOS guest (ReleaseSafe, every
+protection on) under the same QEMU and KVM, and prints the medians side
+by side; `--save` keeps a commit's results in `tools/bench/results/`, and
+every run is compared with the newest kept for the same CPU count. Linux's
+guest loads `cpuidle-haltpoll`, as MyOS polls before it halts, so wake-ups
+are compared like for like.
+
+Where things stood when each was last worked on (4 CPUs under KVM on an
+AMD Zen 5 development machine unless the row says otherwise; times per
+operation, or MyOS's time ÷ Linux's). A row is a measurement of its date,
+not a promise about today: run the benchmark again before relying on one.
+
+| Operation | MyOS | Linux | Measured |
+| --- | --- | --- | --- |
+| `clock_gettime` (through the vDSO) | 17 ns | 15 ns | 2026-11-28 |
+| A signal to oneself and back (`signal_roundtrip`) | 508 ns | 489 ns | 2026-11-30 |
+| Futex round trip, one CPU | 568 ns | 981 ns | 2026-11-28 |
+| Pipe round trip between two processes, one CPU | 0.91 µs | 1.36 µs | 2026-11-28 |
+| `mmap`, touch and `munmap` of a page | 0.9 µs | 1.2 µs | 2026-11-28 |
+| `fork` and `wait4` | 17 µs | 14 µs | 2026-11-28 |
+| A thread started and joined | 31 µs | 32 µs | 2026-11-28 |
+| `mmap_churn`, 4 threads | 23 µs | 29 µs | 2026-11-28 |
+| `madv_dontneed`, 1 / 2 / 4 threads | 0.90 / 0.90 / 1.00 × | | 2026-11-28 |
+| 8 CPUs: `mmap_churn`, 8 threads | 0.45 – 0.47 × | | 2026-11-30 |
+| 8 CPUs: `page_fault`, 8 threads | 0.47 – 0.49 × | | 2026-11-30 |
+| 8 CPUs: `madv_dontneed`, 8 threads | 1.27 – 1.56 × | | 2026-11-30 |
+| .NET: arithmetic, 1 to N threads | 1.0 × | | 2026-11-28 |
+| .NET: allocation, 4 threads (`dotnet_alloc`) | 1.16 – 1.19 × | | 2026-11-28 |
+| .NET: the thread pool, 4 threads | 0.91 – 0.95 × | | 2026-11-28 |
+| .NET: a thread-pool work item | 68 ns | 65 ns | 2026-11-28 |
+| HTTP, one keep-alive connection on loopback, Go `net/http` | 16.8 µs | 14.3 µs | 2026-11-29 |
+| HTTP, the same, ASP.NET Core (Kestrel) | 12.1 µs | 12.0 µs | 2026-11-29 |
+| HTTP, ASP.NET Core, after the wake-up fix of 2026-11-30 | 6.5 – 7.1 µs | | 2026-12-01 |
+
+The result files: `baseline-96acc89.csv` (the first run: a system call
+1.5 times Linux's, `clock_gettime` 3.5, a page fault 13, `mmap` and
+`munmap` 22), `address-space-lock-*.csv`, `http-*.csv`, `net-after-*.csv`,
+`wake-polling.csv`, `disk-io-*.csv`, `storage-*.csv`. How each number was
+reached is in the commit that moved it.
+
 ## Storage against Linux
+
+Measured 2026-11-30, before the page cache of files, the caches of paths
+and the read-ahead by file of 2026-12-01; running the set again is a task
+in the roadmap.
 
 `tools/bench/run.sh` also measures storage (`bench.zig`, its storage
 section): the same program in both guests, on the same virtual disk.
@@ -291,8 +338,8 @@ Nothing crashed or hung. Where MyOS is within 1.5 times of Linux: random
 4 KiB reads from the disk with one thread (`rand_read_cold`, 1.3 to 1.4 on
 all three filesystems: one request to the disk each, as on Linux),
 `native_unlink` (1.5 to 1.6), `vfat_create` (1.44) and `vfat_fsync_append`
-(1.4 to 1.6). Every other gap is a task in `docs/todo.md` (11.4 to 11.7,
-and 9.2 for the EROFS one). What the profiles say about each:
+(1.4 to 1.6). Every other gap became a task (most done on 2026-12-01;
+what is left is in the roadmap). What the profiles said about each:
 
 - **myfs's data path: CPU per 4 KiB block** (`native_seq_read` 62–73×,
   `native_rand_read` 27–28×, `native_seq_write` 66×, `native_rand_write`
@@ -379,8 +426,7 @@ and 9.2 for the EROFS one). What the profiles say about each:
   across the read from the disk; each turn costs about 1.4 ms instead of
   the 80 µs of the read, the CPUs are idle (profile: 6 samples in a
   minute), and the scheduler's lock is waited for 168 000 times but for
-  only 0.13 s in all. Found and fixed later that day (`docs/todo.md`,
-  9.2): not a late wake-up (a hand-over reached the next owner in about
+  only 0.13 s in all. Found and fixed later that day: not a late wake-up (a hand-over reached the next owner in about
   9 µs), but EROFS files not marked as on a disk, so that a 4 KiB `read`
   called into the volume 16 times, 256 bytes at a time, each call taking
   the mutex; with two threads taking turns every call found the other's
@@ -428,8 +474,8 @@ What is left:
 - With four threads, random reads from the disk still wait for each
   other. The I/O threads would have their requests in flight together
   (the kernel case `page cache: on the NVMe disk ...` shows it). But
-  myfs and FAT32 hold the volume's lock across the read (the 11.5 task
-  "Finer locking").
+  myfs and FAT32 held the volume's lock across the read (reads of
+  cached data no longer take it; per-inode locks are a task).
 - FAT32 now writes sequentially faster than Linux's `vfat` here, which
   is itself twice as slow as Linux's ext4. Why has not been looked at.
 - `fsync_append` is the two flushes of a commit, not the writes.
@@ -578,10 +624,14 @@ Nothing is tagged by hand.
 
 ### Conventions
 
-- **Tests with every change.** Each roadmap section has its own test items; a
-  feature is done when its tests are. Where tests go: [testing](testing.md).
-- **Keep [the roadmap](todo.md) current**: tick items when done and demonstrated,
-  add sub-items for partial work.
+- **Tests with every change.** A task is done when its tests are. Where
+  tests go: [testing](testing.md).
+- **Keep [the roadmap](todo.md) current**: it holds open work only. A task
+  that is done is removed in the commit that does it; what is worth keeping
+  from it goes into the documents (a decision into
+  [decisions](decisions.md), a measurement into the tables above, how a
+  part works into the comment at the top of its file), and the commit says
+  what was done. Work found on the way becomes a task in its area.
 - **Doc comments**: `//!` at the top of every file, `///` on declarations. They
   become the generated docs; check them with `zig build docs`. Plain `//` is for
   implementation notes (and is required above `comptime` blocks).

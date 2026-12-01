@@ -1,0 +1,153 @@
+# Decisions
+
+What was decided while building MyOS, why, and where it shows in the
+code. The big design questions and their reasoning are in
+[beyond Linux](design-beyond-linux.md) (decisions 1 to 3); this file keeps
+the smaller ones that were taken inside tasks, which the roadmap no
+longer holds once the task is done. The finished roadmap, with every
+task's notes, is `docs/todo.md` at the tag `v0.1.0`
+(`git show v0.1.0:docs/todo.md`).
+
+A decision that is changed is changed here too, with the date and why.
+
+## How work is done
+
+- **The ABI is Linux's; what is behind it is our own** (2026-11-28).
+  What a program can see (system calls, `/proc`, error values, file
+  formats) follows Linux, so unmodified programs run. What is behind it
+  follows the research (`design-beyond-linux.md`, `research.md`) where it
+  has something better. Where something is built the simple way for now,
+  a task in the roadmap says what replaces it and when.
+- **The native system-call ABI is Linux's x86-64 one, for MyOS's own
+  programs too** (2026-11-23): no translation layer, only the 64-bit
+  `syscall` instruction (no `int 0x80`, no x32). Calls of MyOS's own have
+  numbers above Linux's range ([syscalls](syscalls.md)).
+- **A program a distribution has is taken from the distribution, not
+  written again** (2026-11-30): the real `curl` with its libraries rather
+  than extending `app/bin/curl.zig`. Release images carry no C library
+  (2026-11-26); the user fetches Debian's with `tools/add-glibc`.
+- **Linux's filesystem layout** (2026-11-26): the Filesystem Hierarchy
+  Standard with a merged `/usr`, because programs have those paths
+  written into them ([architecture](architecture.md)).
+- **Benchmarks run under KVM against Linux on the same machine**, not on
+  real hardware (2026-11-28): `tools/bench`.
+- **Version 0.1** once .NET programs run, serve over the network and keep
+  their data (milestones 9, 11 and 12; decided 2026-11-28, released
+  2026-12-01 as 0.1.0).
+
+## Kernel
+
+- **Kernel stacks are 16 KiB, as Linux's** (2.3): not larger, and smaller
+  is not a goal. A deep path is made shallower instead (a frame of the
+  kernel's own may not exceed 2048 bytes, `scripts/check-frames.sh`; the
+  test runs fail above 10 240 bytes in use).
+- **No kernel page-table isolation**: a CPU that Meltdown affects is
+  refused at boot (`src/arch/x86_64/meltdown.zig`; `-Dallow-meltdown`
+  makes it a warning). CPUs made since about 2019, and all AMD ones, are
+  not affected. Without isolation every system call keeps its TLB, which
+  is also why PCID is not used yet (measured 2026-11-28: a pipe round trip
+  between two processes on one CPU 0.91 µs, Linux 1.36 µs).
+- **Running out of memory during boot is a panic** (the direct map, the
+  device window, the NVMe driver's buffer): there is nothing to fall back
+  to. After boot every allocation failure is an error to the caller.
+- **Free pages: per-CPU caches in front of one bitmap**, as Linux's
+  per-CPU page lists (`pmm.zig`: 64 pages a CPU, 32 moved at a time; a
+  third bitmap keeps double frees detectable). LLFree is the candidate if
+  2 MiB frames ever need more than the bitmap's search.
+- **User memory: a list of regions per process beside the page tables,
+  under one lock per address space** (`vm_regions.zig`,
+  `user_memory.zig`). Reserving a gigabyte is one entry, and a fault knows
+  what it means without reading page tables. The lock is not held across
+  TLB flushes or freeing (`munmap` flushes after it lets go); finer locks
+  are a task for when a benchmark shows the lock again.
+- **Programs are started as on Linux**: `fork` (copy-on-write), `vfork`,
+  `clone` and `execve`; there is no private spawn call. `app/lib.zig`'s
+  `run` is `fork`, `execve` and `wait4` with a close-on-exec pipe for the
+  error, as `posix_spawn` does it.
+- **Scheduling: a ready queue per CPU under one scheduler lock**
+  (`thread.zig`). Splitting the lock per CPU was measured on 8 CPUs
+  (2026-11-28: 0.03 % of the CPU time waited) and not done; measure again
+  with more CPUs. A woken thread takes a CPU from a busy thread at once
+  unless that thread has not had a tick yet, so threads waking each other
+  cannot starve a third.
+- **Timers are one-shot, per CPU; no tick while a thread runs alone**
+  (2026-11-28). CPU 0 keeps the kernel's timers and is interrupted only
+  when a new first timer is earlier than what its timer is set for.
+- **An idle CPU polls for up to 50 µs before it halts**, as Linux's guest
+  halt polling; a waker skips the interrupt to a CPU that polls. A spare
+  idle CPU is told of a woken thread too (2026-11-30: kept deliberately).
+- **AVX-512 is enabled where the CPU has it**: programs built for
+  x86-64-v4 require it, so the larger save area (2432 bytes on Zen 5) is
+  the price.
+- **Resource limits as Linux presents them**: memory is `RLIMIT_DATA`
+  (not `RLIMIT_AS`, which runtimes that reserve much would trip over),
+  descendants are `RLIMIT_NPROC` (Linux counts per user; MyOS has no
+  users), descriptors `RLIMIT_NOFILE`. The others are kept and reported,
+  not enforced.
+- **User identities are a compatibility layer** (2026-11-28): each
+  process has real, effective and saved user and group IDs and
+  supplementary groups (`process.Cred`), files have owners, and the
+  `set*id` calls follow POSIX and Linux. Security is views and rights;
+  permissions between processes are not enforced until there is a reason
+  (several people or services on one machine).
+
+## Storage
+
+- **The disk is MyOS's own copy-on-write filesystem** (decision 3,
+  2026-11-27): myfs ([filesystem](filesystem.md)), built so that another
+  format could replace the one module. FAT32 is for exchanging files, not
+  the disk. The system image is EROFS.
+- **No block cache of its own**: the page cache is the cache of block
+  devices and of files alike, so flush ordering has one owner
+  ([persistence](persistence.md)).
+- **Files' pages: the reading side first** (2026-11-30, done
+  2026-12-01): every regular file of myfs, FAT32 and EROFS has its pages
+  in the cache; `write` still puts its bytes in the page and in the
+  filesystem at once, so the order of what reaches the disk, and the
+  crash replay's promises, stay as they were. The writing side (delayed
+  allocation) comes with the completions.
+- **A volume's lock: many readers or one writer, never held while the
+  disk is waited for** (2026-11-30). Done so far for reads of cached
+  data, which take no lock of the volume's; per-inode locks are a task.
+- **The system on a disk** (2026-11-30, done 2026-12-01): the kernel's
+  command line names an EROFS partition as the root and a myfs partition
+  as the state (`root=LABEL=root state=LABEL=state` in `limine.conf`;
+  `src/kernel/fs/sysdisk.zig`). `/var`, `/home` and `/root` are the
+  state's; `/etc` is the state's laid over the image's. The archive in
+  memory stays for a machine without the disk and for the tests. The
+  overlay is not overlayfs: a file of the image cannot be opened for
+  writing or removed, only replaced by a rename.
+- **A and B partitions for the image after 0.1.0** (2026-11-30).
+
+## Network
+
+- **Decisions 1 and 2** (2026-11-27): the network as a grant from the
+  first socket; completion inside the I/O core with `epoll` and `poll` on
+  top; a TCP of MyOS's own (smoltcp's state machine as the reference);
+  per-core connection tables with `SO_REUSEPORT` as the model; no general
+  io_uring.
+- **The first card is modern virtio-net over PCI** (2026-11-27), tested
+  with QEMU's user networking and `hostfwd`.
+- **Abstract Unix-domain names belong to a view** (2026-11-30): each view
+  has its own list (`myos_names`); nothing crosses between views. A
+  launcher hands its child a connected socket, or uses a path.
+- **Who may change the machine's network** (2026-11-30, for now): Linux's
+  effective user 0, and the network grant's `CONFIGURE` rule for a
+  process that has a grant. The final rule comes with the profiles.
+- **Where Linux's behaviour is a matter of choice, Linux's is taken**:
+  data for a connection its program has closed is answered with a reset; a
+  closed connection waits 60 s at most for the peer's FIN
+  (`tcp_fin_timeout`); a datagram to a neighbour that does not answer ARP
+  is reported sent and lost; a socket keeps the name a failed `connect`
+  chose.
+
+## After 0.1.0
+
+- **The I/O core as completions comes first**, whole and in one go
+  (sockets, pipes, files, the disk, with `epoll` and `poll` on top), not
+  in parts (2026-11-30). Sized then: about 15 000 lines in 15 files and 60
+  to 70 places that wait. The page cache's writing side comes with it.
+- **Views that move, and mounts into one view, come with the profiles**
+  (2026-11-30), which are what will use them.
+- **A research session comes before any graphics work** (2026-11-27):
+  whose programs run there, what a terminal is, what drives the screen.
