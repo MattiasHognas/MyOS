@@ -2681,21 +2681,29 @@ noinline fn statDirectoryInto(path: []const u8, out: *abi.Stat) void {
 /// `is_file`: `path` was found to name a file (`named`), which is not
 /// asked again; else it is (`/proc/self/exe`).
 noinline fn statFileInto(path: []const u8, is_file: bool, out: *abi.Stat) ?u64 {
-    if (is_file and statByHandle(path, out)) return null;
-    const node = (if (is_file) vfs.lookup(path) else fileAt(path)) orelse return err(.NOENT);
-    defer vfs.release(&node);
-    fileStat(&node, out);
-    return null;
+    if (!is_file) {
+        const node = fileAt(path) orelse return err(.NOENT);
+        defer vfs.release(&node);
+        fileStat(&node, out);
+        return null;
+    }
+    return statNamedFile(path, out);
 }
 
-/// `stat` of the file at `path` by the handle the cache of names kept, with
-/// no node made (`vfs.fileMeta`: on myfs, no lock of the volume's);
-/// false if that cannot be.
-noinline fn statByHandle(path: []const u8, out: *abi.Stat) bool {
+/// `stat` of the file at `path`: by the handle the cache of names kept,
+/// with no node made where its filesystem can (`vfs.statFile`: on myfs,
+/// no lock of the volume's), else by its node; one walk either way.
+noinline fn statNamedFile(path: []const u8, out: *abi.Stat) ?u64 {
     var fm: vfs.FileMeta = undefined;
-    if (!vfs.fileMeta(path, &fm)) return false;
-    statOfMeta(fm.size, &fm.meta, out);
-    return true;
+    switch (vfs.statFile(path, &fm)) {
+        .none => return err(.NOENT),
+        .meta => statOfMeta(fm.size, &fm.meta, out),
+        .node => |node| {
+            defer vfs.release(&node);
+            fileStat(&node, out);
+        },
+    }
+    return null;
 }
 
 noinline fn statFifoInto(path: []const u8, id: u64, out: *abi.Stat) void {

@@ -853,8 +853,10 @@ noinline fn lookAtKept(me: usize, round: usize) ?u32 {
         const i = (k + round * 7 + me * 11) % KEPT;
         const p = std.fmt.bufPrint(&path, "/mnt/kept/k{d}", .{i}) catch return 1;
         var fm: vfs.FileMeta = undefined;
-        if (vfs.fileMeta(p, &fm)) {
-            if (fm.size != 600 + i or fm.meta.nlink != 1) return 2;
+        switch (vfs.statFile(p, &fm)) {
+            .none => return 2,
+            .meta => if (fm.size != 600 + i or fm.meta.nlink != 1) return 2,
+            .node => |n| vfs.release(&n),
         }
         const n = vfs.lookup(p) orelse return 3;
         defer vfs.release(&n);
