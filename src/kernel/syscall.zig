@@ -5708,8 +5708,7 @@ fn sysEpollWait(epfd: u64, events_ptr: u64, max: u64, timeout_ms: i64, sigmask_p
         }
         if (n != 0) return n;
         if (taken.len != 0) continue; // all looked at were not ready: there may be more
-        const ticks: ?u64 = if (deadline) |d| d -| timer.now() else null;
-        switch (kepoll.waitReady(ep, ticks)) {
+        switch (kepoll.waitReady(ep, deadline)) {
             .ready => {},
             .timed_out => return 0,
             .interrupted => return err(.INTR),

@@ -8001,3 +8001,108 @@ pub fn socketsWhileTcpPoked(rounds: usize) u64 {
     }
     return 0;
 }
+
+// ---- The completion core (`io.zig`) ----
+
+const io = kernel_root.kernel.io;
+const kpipe = kernel_root.kernel.pipe;
+var rq_lock: SpinLock = .{ .rank = .condition };
+var rq_queue: io.Queue = .{};
+var rq_done: usize = 0;
+var rq_done_q: WaitQueue = .{};
+var rq_pipe: *kpipe.Pipe = undefined;
+/// A page for the pipe test (not on the stack).
+var rq_page: [kpipe.SIZE]u8 = undefined;
+
+/// Ends the first request on `rq_queue` with 77 once there is one.
+fn rqEnder() void {
+    while (true) {
+        {
+            const held = rq_lock.acquire();
+            defer rq_lock.release(held);
+            if (rq_queue.endFirst(77) != null) break;
+        }
+        timer.sleepTicks(1);
+    }
+    signalDone(&rq_done, &rq_done_q);
+}
+
+/// Writes "abc" to `rq_pipe` once a reader waits on it.
+fn rqPipeWriter() void {
+    while (kpipe.waiting(rq_pipe) == 0) timer.sleepTicks(1);
+    _ = kpipe.write(rq_pipe, "abc", false);
+    signalDone(&rq_done, &rq_done_q);
+}
+
+/// Reads 100 bytes from `rq_pipe` once a writer waits on it.
+fn rqPipeReader() void {
+    while (kpipe.waiting(rq_pipe) == 0) timer.sleepTicks(1);
+    var buf: [100]u8 = undefined;
+    _ = kpipe.read(rq_pipe, &buf, false);
+    signalDone(&rq_done, &rq_done_q);
+}
+
+/// Requests and their waiters (`io.zig`, `io_core.zig`): a request ended
+/// by another thread brings its result; one whose deadline comes is
+/// cancelled and leaves nothing behind (no request in the queue, no
+/// timer); a pipe's reader that waits is handed the bytes by the write,
+/// and a writer that waits has its bytes put in by the read that made the
+/// room. Returns 0, or the first failing check.
+pub fn ioRequests() u32 {
+    rq_queue = .{};
+    rq_done = 0;
+    // Ended by another thread, with its result.
+    _ = thread.spawn(rqEnder, null) catch return 1;
+    {
+        const held = rq_lock.acquire();
+        defer rq_lock.release(held);
+        var w = io.Waiter.init();
+        if (w.wait(&rq_queue, &rq_lock, null, .never) != .ended) return 2;
+        if (w.req.result != 77 or !w.req.ended()) return 3;
+    }
+    waitForDone(&rq_done, 1, &rq_done_q);
+    // Its deadline comes first: cancelled, the queue empty, no timer left.
+    {
+        const held = rq_lock.acquire();
+        defer rq_lock.release(held);
+        var w = io.Waiter.init();
+        if (w.wait(&rq_queue, &rq_lock, timer.now() + 3, .never) != .timed_out) return 4;
+        if (!rq_queue.empty() or w.req.state.load(.acquire) != .cancelled) return 5;
+        // A deadline already past: no wait at all.
+        var late = io.Waiter.init();
+        if (late.wait(&rq_queue, &rq_lock, timer.now(), .signal) != .timed_out) return 6;
+        if (!rq_queue.empty()) return 7;
+    }
+    if (timer.pendingWakeTimersOf(thread.current()) != 0) return 8;
+    // A pipe's waiting reader is handed the bytes.
+    rq_pipe = kpipe.create() catch return 9;
+    defer {
+        kpipe.closeEnd(rq_pipe, .read);
+        kpipe.closeEnd(rq_pipe, .write);
+    }
+    _ = thread.spawn(rqPipeWriter, null) catch return 10;
+    var buf: [16]u8 = undefined;
+    switch (kpipe.read(rq_pipe, &buf, false)) {
+        .bytes => |n| if (n != 3 or !std.mem.eql(u8, buf[0..3], "abc")) return 11,
+        else => return 12,
+    }
+    waitForDone(&rq_done, 2, &rq_done_q);
+    if (kpipe.waiting(rq_pipe) != 0 or kpipe.state(rq_pipe).readable) return 13;
+    // A waiting writer's bytes are put in by the read that makes room.
+    const full = &rq_page;
+    @memset(full, 1);
+    if (kpipe.write(rq_pipe, full, true) != .bytes) return 14;
+    _ = thread.spawn(rqPipeReader, null) catch return 15;
+    switch (kpipe.write(rq_pipe, &(@as([50]u8, @splat(2))), false)) {
+        .bytes => |n| if (n != 50) return 16,
+        else => return 17,
+    }
+    waitForDone(&rq_done, 3, &rq_done_q);
+    // What is left: the first page less 100, then the 50.
+    const left = &rq_page;
+    switch (kpipe.read(rq_pipe, left, true)) {
+        .bytes => |n| if (n != kpipe.SIZE - 100 + 50 or left[n - 1] != 2 or left[0] != 1) return 18,
+        else => return 19,
+    }
+    return 0;
+}

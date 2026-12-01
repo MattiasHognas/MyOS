@@ -64,6 +64,8 @@ pub const Request = struct {
     state: std.atomic.Value(State) = .init(.idle),
     /// What the request asks for (events, a flag): the operation's own.
     op: u32 = 0,
+    /// A number it asks for (a value to add, a count): the operation's own.
+    arg: u64 = 0,
     /// What it ended with (bytes moved, events, a status): set by the ender
     /// before `done` is called.
     result: u64 = 0,

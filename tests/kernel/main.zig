@@ -690,6 +690,11 @@ fn readinessPerObject() TestError!void {
     try expectChecks("readiness per object", helpers.readinessPerObject());
 }
 
+/// Requests ended, timed out and cancelled; a pipe's bytes handed over.
+fn ioRequests() TestError!void {
+    try expectChecks("I/O requests", helpers.ioRequests());
+}
+
 /// `EPOLLEXCLUSIVE`'s routing among an object's hooks, and the `Later` list.
 fn readinessExclusive() TestError!void {
     try expectChecks("exclusive hooks", helpers.readinessExclusive());
@@ -4373,6 +4378,7 @@ fn runCases() noreturn {
         .{ .name = "a new first timer interrupts CPU 0 only if its timer is set for later", .func = firstTimerWakesCpuZero },
         .{ .name = "a mutex held across an I/O is handed to the next thread in microseconds", .func = mutexHandOver },
         .{ .name = "poll waiters are woken only by the objects they watch; retired objects outlive their waiters", .func = readinessPerObject },
+        .{ .name = "I/O requests: ended with their result, timed out and cancelled; a pipe's bytes handed to the waiting side", .func = ioRequests },
         .{ .name = "exclusive hooks: one told in turn, each told if none wakes a thread, a wake passed on as one goes", .func = readinessExclusive },
         .{ .name = "the network stack starts with no address: loopback only; one set by hand and cleared", .func = networkNoAddress },
         .{ .name = "the network card: an ARP request for the gateway, its reply by interrupt (virtio-net)", .func = networkCard },
