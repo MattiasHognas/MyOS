@@ -247,14 +247,14 @@ pub fn main() noreturn {
     expect(wait(child) == 0, 46);
 
     // --- `sendfile` to a connection: a file's bytes sent by the kernel,
-    // as web servers send what they serve. This program's own file, 40 000
+    // as web servers send what they serve. A file of the image, 40 000
     // bytes of it from an offset given (which moves; the file's stays),
     // then some from the file's own offset; read at the other end and
     // compared with what `pread` says the file holds.
     {
         const out = socket(0);
         expect(lib.syscall6(Sys.sendfile, out, 0, 0, 16, 0, 0) == lib.err(.INVAL), 170); // from the console: not a file
-        const file = lib.open("/test/sockets");
+        const file = lib.open("/test/data"); // (108 KiB of text; the program itself is 29 KiB when built small)
         expect(!lib.isError(file), 171);
         expect(lib.syscall6(Sys.sendfile, out, file, 0, 16, 0, 0) == lib.err(.NOTCONN), 172); // no connection yet
         expect(connect(out, LOOPBACK, port) == 0, 173);
