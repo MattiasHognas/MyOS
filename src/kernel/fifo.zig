@@ -21,7 +21,7 @@ const std = @import("std");
 const heap = @import("heap.zig");
 const pipe = @import("pipe.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
-const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
+const io = @import("io.zig");
 
 const Fifo = struct {
     id: u64,
@@ -32,7 +32,7 @@ const Fifo = struct {
     reader_opens: u64 = 0,
     writer_opens: u64 = 0,
     /// Openers waiting for the other end.
-    waiting: WaitQueue = .{},
+    waiting: io.Queue = .{},
     /// Threads in `open` now: the entry stays while there are any.
     opening: u32 = 0,
     next: ?*Fifo = null,
@@ -103,7 +103,7 @@ pub fn open(id: u64, end: pipe.End, nonblock: bool) OpenError!*pipe.Pipe {
         .read => f.reader_opens += 1,
         .write => f.writer_opens += 1,
     }
-    _ = f.waiting.wakeAll();
+    _ = f.waiting.endAll(0);
     const ends = pipe.ends(p);
     const other_now = if (end == .read) ends.writers else ends.readers;
     if (other_now != 0) return p;
@@ -118,7 +118,7 @@ pub fn open(id: u64, end: pipe.End, nonblock: bool) OpenError!*pipe.Pipe {
     // that the entry goes with the pipe then.
     f.opening += 1;
     while ((if (end == .read) f.writer_opens else f.reader_opens) == seen) {
-        if (!f.waiting.waitKillable(&lock)) {
+        if (!io.waitKillable(&f.waiting, &lock)) {
             f.opening -= 1;
             closeEndLocked(f, p, end);
             return error.Interrupted;

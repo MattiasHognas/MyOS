@@ -21,13 +21,13 @@ const signal = @import("signal.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
 const thread = @import("thread.zig");
 const tty_core = @import("tty_core.zig");
-const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
+const io = @import("io.zig");
 
 /// Interrupt handlers take it, so it is a spinlock; what is shown is
 /// printed after it is released.
 var lock: SpinLock = .{ .rank = .condition };
 var core: tty_core.Tty = .{};
-var readers: WaitQueue = .{};
+var readers: io.Queue = .{};
 
 const Reader = struct { next: ?*Reader = null };
 var first_reader: ?*Reader = null;
@@ -47,7 +47,7 @@ pub var source: readiness.Source = .{};
 /// Wake the threads waiting to read, and the pollers: what there is to
 /// read may have changed. With the lock.
 fn wakeReaders() void {
-    _ = readers.wakeAll();
+    _ = readers.endAll(0);
     version +%= 1;
     source.changed();
 }
@@ -160,7 +160,7 @@ pub fn read(buf: []u8, nonblock: bool) ReadResult {
             }
             if (nonblock) return .again;
         }
-        if (!readers.waitKillable(&lock)) {
+        if (!io.waitKillable(&readers, &lock)) {
             wakeReaders(); // whoever is first now
             return .killed;
         }
@@ -185,7 +185,7 @@ pub fn available() usize {
 pub fn waitingReaders() usize {
     const held = lock.acquire();
     defer lock.release(held);
-    return readers.waiting();
+    return readers.count();
 }
 
 /// The settings as `struct termios` (`TCGETS`).

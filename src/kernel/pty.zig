@@ -46,7 +46,7 @@ const signal = @import("signal.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
 const tty = @import("tty.zig");
 const tty_core = @import("tty_core.zig");
-const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
+const io = @import("io.zig");
 
 /// Pseudo-terminals at once (Linux: 4096 by default, `kernel.pty.max`).
 pub const MAX = 256;
@@ -65,7 +65,7 @@ pub const Pty = struct {
     out_head: usize = 0,
     out_len: usize = 0,
     /// Threads waiting at either end, for anything: woken at every change.
-    waiters: WaitQueue = .{},
+    waiters: io.Queue = .{},
     /// For `poll` and `epoll`, both ends.
     source: readiness.Source = .{},
     /// Edges, for edge-triggered `epoll`: of what goes to the slave
@@ -94,7 +94,7 @@ pub const Pty = struct {
     fn changedLocked(t: *Pty, slave_side: bool, master_side: bool) void {
         if (slave_side) t.to_slave +%= 1;
         if (master_side) t.to_master +%= 1;
-        _ = t.waiters.wakeAll();
+        _ = t.waiters.endAll(0);
         t.source.changed();
     }
 
@@ -264,7 +264,7 @@ pub fn readSlave(t: *Pty, buf: []u8, nonblock: bool) Result {
         }
         if (!t.master_open) return .{ .bytes = 0 };
         if (nonblock) return .again;
-        if (!t.waiters.waitKillable(&t.lock)) return .killed;
+        if (!io.waitKillable(&t.waiters, &t.lock)) return .killed;
     }
 }
 
@@ -286,7 +286,7 @@ pub fn writeSlave(t: *Pty, data: []const u8, nonblock: bool) Result {
         }
         if (done != 0) t.changedLocked(false, true);
         if (nonblock) return if (done != 0) .{ .bytes = done } else .again;
-        if (!t.waiters.waitKillable(&t.lock)) return if (done != 0) .{ .bytes = done } else .killed;
+        if (!io.waitKillable(&t.waiters, &t.lock)) return if (done != 0) .{ .bytes = done } else .killed;
     }
     t.changedLocked(false, true);
     return .{ .bytes = done };
@@ -311,7 +311,7 @@ pub fn readMaster(t: *Pty, buf: []u8, nonblock: bool) Result {
         }
         if (t.slave_seen and t.slaves == 0) return .hung_up;
         if (nonblock) return .again;
-        if (!t.waiters.waitKillable(&t.lock)) return .killed;
+        if (!io.waitKillable(&t.waiters, &t.lock)) return .killed;
     }
 }
 
@@ -328,7 +328,7 @@ pub fn writeMaster(t: *Pty, data: []const u8, nonblock: bool) Result {
             if (t.core.full()) {
                 if (done != 0) t.changedLocked(true, true);
                 if (nonblock) break :blk if (done != 0) Result{ .bytes = done } else .again;
-                if (!t.waiters.waitKillable(&t.lock)) break :blk if (done != 0) Result{ .bytes = done } else .killed;
+                if (!io.waitKillable(&t.waiters, &t.lock)) break :blk if (done != 0) Result{ .bytes = done } else .killed;
                 continue;
             }
             var echo_buf: [64]u8 = undefined;

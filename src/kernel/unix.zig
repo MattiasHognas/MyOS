@@ -51,7 +51,7 @@ const kview = @import("view.zig");
 const open_file = @import("open_file.zig");
 const readiness = @import("readiness.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
-const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
+const io = @import("io.zig");
 const timer = @import("timer.zig");
 
 /// Bytes a stream socket's end holds before its peer's writes wait.
@@ -183,8 +183,8 @@ pub const Unix = struct {
     len: usize = 0,
     /// Threads waiting to read from it (or to accept), and threads
     /// waiting for room to write into it.
-    readers: WaitQueue = .{},
-    writers: WaitQueue = .{},
+    readers: io.Queue = .{},
+    writers: io.Queue = .{},
     /// For a listener: connections made and not yet accepted.
     backlog: [BACKLOG]?*Unix = @splat(null),
     cred: Cred = .{},
@@ -333,8 +333,8 @@ fn dropPeerLocked(u: *Unix, gone: *Gone, reset: bool) void {
         p.eof = true;
         p.broken = true;
         if (reset) p.reset = true;
-        _ = p.readers.wakeAll();
-        _ = p.writers.wakeAll();
+        _ = p.readers.endAll(0);
+        _ = p.writers.endAll(0);
         moved(p, true, true);
     }
     if (release(p)) gone.add(p);
@@ -363,8 +363,8 @@ pub fn destroy(u: *Unix) void {
         // Whoever writes to it, or waits for it, finds it gone.
         u.eof = true;
         u.broken = true;
-        _ = u.readers.wakeAll();
-        _ = u.writers.wakeAll();
+        _ = u.readers.endAll(0);
+        _ = u.writers.endAll(0);
         // Connections nobody accepted: their clients find the end.
         for (&u.backlog) |*slot| {
             const pending = slot.* orelse continue;
@@ -520,9 +520,9 @@ pub fn connect(u: *Unix, target: Target, nonblock: bool, deadline: ?u64) Error!v
             // then: looked up again.
             listener.refs += 1;
             const woken = if (deadline) |d|
-                listener.writers.waitTimeoutKillable(&lock, d - now) != .interrupted
+                io.waitTimeoutKillable(&listener.writers, &lock, d - now) != .interrupted
             else
-                listener.writers.waitKillable(&lock);
+                io.waitKillable(&listener.writers, &lock);
             if (release(listener)) {
                 // (Closed meanwhile, and we were its last holder.)
                 listener.source.retire(free);
@@ -545,7 +545,7 @@ pub fn connect(u: *Unix, target: Target, nonblock: bool, deadline: ?u64) Error!v
         u.state = .connected;
         slot.* = end; // the queue holds `end`'s first reference until `accept`
         used = true;
-        _ = listener.readers.wakeAll();
+        _ = listener.readers.endAll(0);
         moved(listener, true, false); // a connection to accept
         moved(u, true, true);
         return;
@@ -561,11 +561,11 @@ pub fn accept(l: *Unix, nonblock: bool) Error!*Unix {
         for (&l.backlog) |*slot| {
             const end = slot.* orelse continue;
             slot.* = null;
-            _ = l.writers.wakeAll(); // room in the queue
+            _ = l.writers.endAll(0); // room in the queue
             return end;
         }
         if (nonblock) return error.Again;
-        if (!l.readers.waitKillable(&lock)) return error.Interrupted;
+        if (!io.waitKillable(&l.readers, &lock)) return error.Interrupted;
     }
 }
 
@@ -593,7 +593,7 @@ pub fn sendWith(u: *Unix, data: []const u8, nonblock: bool, parcel: ?*Parcel) Er
         if (room == 0) {
             if (nonblock) return if (done != 0) done else error.Again;
             // `p` stays (we hold it) while we wait for its reader.
-            if (!p.writers.waitKillable(&lock)) return if (done != 0) done else error.Interrupted;
+            if (!io.waitKillable(&p.writers, &lock)) return if (done != 0) done else error.Interrupted;
             continue;
         }
         const n = @min(room, data.len - done);
@@ -609,7 +609,7 @@ pub fn sendWith(u: *Unix, data: []const u8, nonblock: bool, parcel: ?*Parcel) Er
         p.len += n;
         p.written += n;
         done += n;
-        _ = p.readers.wakeAll();
+        _ = p.readers.endAll(0);
         moved(p, true, false);
     }
     return done;
@@ -662,7 +662,7 @@ pub fn recvWith(u: *Unix, buf: []u8, nonblock: bool, peek: bool, parcel: *?*Parc
                 u.taken += n;
                 u.head = (u.head + n) % u.buf.len;
                 u.len -= n;
-                _ = u.writers.wakeAll(); // room for the peer's writes
+                _ = u.writers.endAll(0); // room for the peer's writes
                 if (u.peer) |p| moved(p, false, true); // room: for the writer only
             }
             return n;
@@ -674,7 +674,7 @@ pub fn recvWith(u: *Unix, buf: []u8, nonblock: bool, peek: bool, parcel: *?*Parc
         }
         if (u.eof or u.shut_read) return 0;
         if (nonblock) return error.Again;
-        if (!u.readers.waitKillable(&lock)) return error.Interrupted;
+        if (!io.waitKillable(&u.readers, &lock)) return error.Interrupted;
     }
 }
 
@@ -730,7 +730,7 @@ pub fn sendToWith(u: *Unix, target: ?Target, data: []const u8, nonblock: bool, p
         if (to.buf.len - to.len < need) {
             if (nonblock) return error.Again;
             to.refs += 1;
-            const woken = to.writers.waitKillable(&lock);
+            const woken = io.waitKillable(&to.writers, &lock);
             if (release(to)) to.source.retire(free);
             if (!woken) return error.Interrupted;
             continue;
@@ -750,7 +750,7 @@ pub fn sendToWith(u: *Unix, target: ?Target, data: []const u8, nonblock: bool, p
         at += u.name.len;
         to.put(at, data);
         to.len += need;
-        _ = to.readers.wakeAll();
+        _ = to.readers.endAll(0);
         moved(to, true, false);
         return data.len;
     }
@@ -798,13 +798,13 @@ pub fn recvFromWith(u: *Unix, buf: []u8, from: ?*Name, nonblock: bool, peek: boo
                 const whole = RECORD + name_len + size;
                 u.head = (u.head + whole) % u.buf.len;
                 u.len -= whole;
-                _ = u.writers.wakeAll();
+                _ = u.writers.endAll(0);
             }
             return n;
         }
         if (u.shut_read) return 0;
         if (nonblock) return error.Again;
-        if (!u.readers.waitKillable(&lock)) return error.Interrupted;
+        if (!io.waitKillable(&u.readers, &lock)) return error.Interrupted;
     }
 }
 
@@ -819,13 +819,13 @@ pub fn shutdown(u: *Unix, read: bool, write: bool) Error!void {
         if (u.peer) |p| {
             if (write) p.eof = true;
             if (read) p.broken = true;
-            _ = p.readers.wakeAll();
-            _ = p.writers.wakeAll();
+            _ = p.readers.endAll(0);
+            _ = p.writers.endAll(0);
             moved(p, true, true);
         }
     }
-    _ = u.readers.wakeAll();
-    _ = u.writers.wakeAll();
+    _ = u.readers.endAll(0);
+    _ = u.writers.endAll(0);
     moved(u, true, true);
 }
 

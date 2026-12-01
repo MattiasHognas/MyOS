@@ -150,6 +150,35 @@ fn stops(ends: Ends) bool {
     };
 }
 
+// ---- Waits for readiness ----
+//
+// An object whose calls wait for it to change (a socket, the terminal, an
+// inotify instance) ends all of its requests at each change (`endAll`),
+// and each call looks again. These are those calls' waits.
+
+/// Wait on `q` until the object ends the request (true), or a signal or
+/// the end of the process comes first (false). `lock` as for `wait`.
+pub fn waitKillable(q: *Queue, lock: *SpinLock) bool {
+    var w = Waiter.init();
+    return w.wait(q, lock, null, .signal) == .ended;
+}
+
+/// `waitKillable` for the end of the process only (`Ends.death`).
+pub fn waitUnlessEnding(q: *Queue, lock: *SpinLock) bool {
+    var w = Waiter.init();
+    return w.wait(q, lock, null, .death) == .ended;
+}
+
+/// `waitKillable` that also gives up after `ticks` ticks.
+pub fn waitTimeoutKillable(q: *Queue, lock: *SpinLock, ticks: u64) enum { woken, timed_out, interrupted } {
+    var w = Waiter.init();
+    return switch (w.wait(q, lock, timer.now() + @max(ticks, 1), .signal)) {
+        .ended => .woken,
+        .timed_out => .timed_out,
+        .interrupted => .interrupted,
+    };
+}
+
 /// One turn of a spin waiting for another CPU's callback.
 fn relax() void {
     ipi.poll();
