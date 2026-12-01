@@ -661,6 +661,17 @@ hold up these.
 
 *Planned*
 
+- [ ] **The clock went backwards across CPUs once under KVM**: the case
+  "clocks: TSC or HPET, in step on every CPU" failed its check 3 in CI's
+  `tests_kvm` (ReleaseFast, PR #60, 2026-12-01): a worker read a time
+  earlier than one another CPU had already read. The clock is the TSC
+  there; `clock.checkCpu` refuses a CPU whose TSC is behind the boot
+  CPU's at bring-up but allows one ahead by up to 5 ms, and nothing
+  keeps the CPUs' readings in order afterwards (Linux checks TSC
+  synchronization at bring-up and keeps watching the clocksource). Find
+  out by how much it went back and why (a vCPU's TSC offset, a read not
+  ordered, the conversion), and fix the clock rather than the case.
+
 - [ ] **The QEMU scenarios under UEFI (OVMF) too**: CI boots them with
   legacy BIOS only.
 
