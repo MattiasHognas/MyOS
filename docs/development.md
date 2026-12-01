@@ -765,7 +765,9 @@ A test program (`/test/<name>`, in the test image only) is
   Holding the lock, the waiter runs `while (!condition) queue.wait(&lock);`
   and the other side, holding it too, sets the condition and calls
   `wakeOne` or `wakeAll`. `waitTimeout` gives up after a number of ticks.
-- **A longer section that may block:** a `Mutex` (`sync/mutex.zig`).
+- **A longer section that may block:** a `Mutex` (`sync/mutex.zig`); one
+  that many readers may hold at once and a writer alone, an `RwLock`
+  (`sync/rwlock.zig`, fair both ways).
 - **Later, or after a delay:** `timer.sleepTicks`/`sleepMs` for a thread;
   `timer.add` with a callback (run in the timer interrupt: keep it short)
   for anything else. A timer that lives on a waiting thread's stack must be
