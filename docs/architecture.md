@@ -219,7 +219,9 @@ Read: `src/kernel/vfs.zig`, and for each part:
 **Storage.** Block devices (disks, their GPT partitions, each with a
 node in `/dev`) behind one interface, and one page cache in front of
 them: the devices' blocks and every regular file's pages, read ahead by
-file, written back by a thread and by `fsync`, with errors that stick;
+file, written into by `write` alone (the filesystem told at write-back,
+with the room kept at `write`), written back by a thread, by the
+filesystems' commits and by `fsync`, with errors that stick;
 mapped pages are taken back out of the page tables when the cache is
 full. Requests of many pages are started by a pool of I/O threads and
 ended by the disk's interrupt through their callbacks, so no thread waits

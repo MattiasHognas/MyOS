@@ -38,7 +38,14 @@
 //! the thread is told at once (`Env.kick`); and above the hard threshold
 //! (Linux's 20%) a writer writes back the oldest dirty pages itself before
 //! its write goes on, as Linux's writers did before 3.2, so no writer can
-//! make the dirty pages grow past it. `sync` writes back the pages of one
+//! make the dirty pages grow past it. A file's `write` (`copyInDirty`,
+//! which a filesystem makes written with `markWritten` once it has set
+//! the file's size: delayed allocation) waits there instead for the
+//! write-back thread, as Linux's writers have since 3.2: a file's page
+//! goes back through its filesystem, deeper than a stack under `write`
+//! has room for (`balanceAny`). The pages of an object written and not
+//! yet in it (dirty, being written back, failed) are counted
+//! (`Object.unwritten`, and `Object.group` for a filesystem's room). `sync` writes back the pages of one
 //! object that were dirtied before it began, waits for those already on
 //! their way, and then flushes the object, so that when it returns
 //! without an error everything written before it is on the medium.

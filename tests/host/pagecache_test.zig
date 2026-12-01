@@ -1077,6 +1077,73 @@ test "copyIn puts a write in the cache's pages as it is, pinned until let go" {
     try expect(c.consistent());
 }
 
+test "copyInDirty and markWritten: a file's write in its pages only, counted as written until written back" {
+    var c = newCache(.{ .max_pages = 8 });
+    var f: Fake = .{ .size = 4 * PAGE };
+    pattern(&f.medium, 3);
+    var vol: pc.Volume = .{};
+    var group: std.atomic.Value(usize) = .init(0);
+    var o: pc.Object = .{ .backing = f.backing(), .volume = &vol, .by_writers = false, .is_file = true, .group = &group };
+    var data: [PAGE + 200]u8 = undefined;
+    pattern(&data, 41);
+    var pinned: Cache.Pinned = .{};
+    try c.copyInDirty(&o, PAGE - 100, data[0 .. PAGE + 200], &pinned);
+    try expectEqual(3, pinned.n);
+    // Copied, not yet written: clean, nothing counted, nothing written.
+    try expectEqual(pc.State.clean, c.stateOf(&o, 1).?);
+    try expectEqual(0, o.unwritten.load(.acquire));
+    try expectEqual(3, c.markWritten(PAGE - 100, PAGE + 200, &pinned));
+    try expectEqual(pc.State.dirty, c.stateOf(&o, 0).?);
+    try expectEqual(pc.State.dirty, c.stateOf(&o, 1).?);
+    try expectEqual(pc.State.dirty, c.stateOf(&o, 2).?);
+    try expectEqual(3, o.unwritten.load(.acquire));
+    try expectEqual(3, group.load(.acquire));
+    try expectEqual(0, f.writes);
+    // Written again: no page newly written.
+    try expectEqual(0, c.markWritten(PAGE - 100, PAGE + 200, &pinned));
+    c.unpinAll(&pinned);
+    // The written pages of a range but one, lowest first, pinned.
+    var below: Cache.Pinned = .{};
+    c.pinUnwritten(&o, 0, 3, 2, &below);
+    try expectEqual(2, below.n);
+    try expectEqual(0, below.entries[0].index);
+    try expectEqual(1, below.entries[1].index);
+    try expectEqualSlices(u8, data[100..][0..PAGE], c.bytesOf(below.entries[1])[0..PAGE]);
+    c.unpinAll(&below);
+    // Written back: counted no more, the object has the bytes.
+    try c.sync(&o);
+    try expectEqual(0, o.unwritten.load(.acquire));
+    try expectEqual(0, group.load(.acquire));
+    try expectEqualSlices(u8, &data, f.medium[PAGE - 100 ..][0 .. PAGE + 200]);
+    c.discard(&o);
+    try expect(c.consistent());
+}
+
+test "pinUnwritten looks through the object's pages when the range is wider than they are" {
+    var c = newCache(.{ .max_pages = 32 });
+    var f: Fake = .{ .size = 1 << 30 };
+    var vol: pc.Volume = .{};
+    var o: pc.Object = .{ .backing = f.backing(), .volume = &vol, .by_writers = false, .is_file = true };
+    var page: [PAGE]u8 = undefined;
+    // Twenty pages written far apart, from the top down.
+    var k: u64 = 20;
+    while (k > 0) : (k -= 1) {
+        pattern(&page, @intCast(k));
+        var pinned: Cache.Pinned = .{};
+        try c.copyInDirty(&o, k * 1000 * PAGE, &page, &pinned);
+        _ = c.markWritten(k * 1000 * PAGE, PAGE, &pinned);
+        c.unpinAll(&pinned);
+    }
+    var got: Cache.Pinned = .{};
+    c.pinUnwritten(&o, 0, 1 << 18, 20 * 1000, &got);
+    // The lowest of them, in order, as many as fit, the one skipped not.
+    try expectEqual(Cache.MAX_PINNED, got.n);
+    for (got.entries[0..got.n], 1..) |e, i| try expectEqual(i * 1000, e.index);
+    c.unpinAll(&got);
+    c.discard(&o);
+    try expect(c.consistent());
+}
+
 // ---- Read-ahead (`Readahead`) ----
 
 test "read-ahead: a sequence opens windows that grow to the most, ahead of the reader" {

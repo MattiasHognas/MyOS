@@ -38,6 +38,14 @@
 //! filesystem waits only for a page's state.
 //! A block device's object keeps a read-ahead table (`Slot.readahead`).
 //!
+//! **The syncers** (`syncer`, `SYNCERS`: two) write back an object for a
+//! thread deep in a system call (`syncAway`: `fsync`, `ftruncate`, a
+//! commit that writes a volume's files back first), which waits for
+//! them: a file's page goes back through its filesystem's tree and the
+//! device's pages, which does not fit on a kernel stack below such a
+//! call (an `fsync` reached 10.7 KiB of 16 doing it itself). They may
+//! wait for the I/O threads; nothing those do waits for a syncer.
+//!
 //! **Memory** is bounded: at most a quarter of the machine's pages, and
 //! below Linux's low watermark of free memory (`min_free_kbytes` and a
 //! quarter more) clean pages are dropped before new ones are taken. The
@@ -52,10 +60,12 @@
 //! (`openDevice`) in a table of their own and kept for as long as the
 //! device is (registered devices are never removed); a device that does
 //! go (a test's) is `closeDevice`d, which throws its pages away. A file
-//! mapped shared has an object of its own (`filemap.zig`), its owner's:
-//! its pages may be mapped by programs (taken out of their page tables
-//! before they are dropped: `pagecache_core.unmapOne`), and
-//! only the write-back thread and `sync` write them back.
+//! of a filesystem on a disk that is read, written or mapped shared has
+//! an object of its own (`filemap.zig`), its owner's: `write` puts its
+//! bytes there only (`copyInDirty`), its pages may be mapped by programs
+//! (taken out of their page tables before they are dropped:
+//! `pagecache_core.unmapOne`), and only the write-back thread, the
+//! syncers and `sync` write them back.
 
 const std = @import("std");
 const core = @import("pagecache_core.zig");

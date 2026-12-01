@@ -284,7 +284,13 @@ The commit of generation `g`:
 5. **flush**.
 
 File data is written as it comes, before the commit, always to blocks
-that no commit on the medium uses. Until step 4 is on the medium, the
+that no commit on the medium uses. (In the kernel, "as it comes" is when
+a file's pages in the page cache are written back: a `write` goes into
+the pages only, and every commit writes every file's pages back into the
+volume first, so that it has everything written before it: delayed
+allocation, `myfsfs.zig` and [persistence](persistence.md). The pages of
+a file written together then get blocks together, where writes of two
+files in turns gave each every other block.) Until step 4 is on the medium, the
 newest valid superblock is `g - 1`'s, and nothing it reaches has been
 written over: a block that tree `g - 1` uses is not handed out while it is
 the newest. A superblock torn by a crash fails its checksum and is not
@@ -330,7 +336,8 @@ commit. A failed commit does the same: the error sticks.
 `fsync` of one file is a whole commit: the dirty tree nodes, the bitmap
 blocks changed and their index blocks, a superblock, and two flushes. For
 one small file written that is a handful of blocks; with much else dirty,
-it is all of it. A log (btrfs's log tree, ZFS's intent log) would make it
+it is all of it, and every file's pages written and not yet in the
+volume are written back into it first. A log (btrfs's log tree, ZFS's intent log) would make it
 cheaper, but would have to keep the promise that a `rename` is never on the
 medium before the writes before it, which whole commits keep for free, and
 it is a second recovery path to get right. Version 1 has none; an

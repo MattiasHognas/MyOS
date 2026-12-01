@@ -31,6 +31,28 @@
 //! below a path walk, the VFS and the tree, the driver's wait does not
 //! fit on the caller's.
 //!
+//! **Writing** (delayed allocation, as Linux's ext4). `write` copies into
+//! the file's pages in the cache (its object, made at the first read or
+//! write: `objectThrough`) and nothing else: the volume is told at
+//! write-back (`objectWrite`), by the cache's write-back thread, by the
+//! committer and by every commit, which writes back every file of the
+//! volume first (`commitWhole`), so that a commit has everything written
+//! before it. Until then the file's size and modification time are its
+//! object's (`size`, `meta`, `lookup`). The room the pages will take is
+//! kept at `write` (`keepRoom`: `ROOM_PER_PAGE` blocks for each page
+//! written and not yet in the volume, below `myfs.Volume.room`), so a
+//! full volume is `ENOSPC` to the call that filled it, not a failure at
+//! write-back. A write-back grows the volume's file only over pages it
+//! has (`writeBelow`), so a commit at any moment has a prefix of what
+//! was written in order; a `rename` of a file with pages not yet written
+//! back waits while a commit writes back (`renameGate`), so the commit
+//! that has the new name has the data written before it. An error after
+//! `write` returned (a failed write-back, a failed commit) is told once
+//! to each open file at its `close` (`flush`) and at every `fsync`.
+//! Write-backs asked by a system call run on the cache's syncer threads
+//! (`pagecache.syncAway`): below `fsync` or `ftruncate`, a page's way
+//! into the tree and the device's pages does not fit on a kernel stack.
+//!
 //! **When data is on the medium.** A commit is whole: everything done
 //! before it, in order. `fsync` and `fdatasync` of a file or directory,
 //! `syncfs`, `sync` and unmounting commit; and so does the committer
@@ -64,9 +86,8 @@
 //! is touched (`user_memory.handleFault`), its region holding the file
 //! (`holdMap`, given up through `blockfs`'s releaser). A shared mapping
 //! maps the page cache's pages of the file's own object (`filemap.zig`;
-//! "Files mapped shared" below), which `read`, `write` and `ftruncate` of
-//! the file go through while it exists, and whose dirty pages `fsync`,
-//! `sync` and `syncfs` write into the volume before they commit. Not yet:
+//! "Files mapped shared" below), the same pages `read`, `write` and
+//! `ftruncate` of the file go through. Not yet:
 //! `fallocate` that reserves blocks; access times (reads do not change
 //! them, as with `noatime`).
 
@@ -1114,17 +1135,16 @@ const ro_ops: vfs.Ops = .{
 };
 
 // ---------------------------------------------------------------------
-// Files mapped shared: their pages in the page cache (`filemap.zig`)
+// Files' pages in the page cache (`filemap.zig`)
 //
-// A file mapped shared has an object of its own in the cache, listed in
-// its volume (`Volume.objects`) from the first such `mmap` until the last
-// hold on it goes. While it is listed, the file's data is read through it
-// (`readChecked`), written into it as well as to the volume (`write`), and
-// cut short through it (`truncate`), so `read`, `write` and the mappings
-// see one copy. The object reads and writes the file as any call does,
-// with the volume locked (`object_fs`); what it writes back goes into the
-// next commit like any write, and `fsync`, `sync` and `syncfs` write its
-// dirty pages back first, so a commit they make has them.
+// A file read, written or mapped shared has an object of its own in the
+// cache, listed in its volume (`Volume.objects`) until the volume lets it
+// go and its last hold goes. The file's data is read through it
+// (`readChecked`), written into it only (`write`), and cut short through
+// it (`truncate`), so `read`, `write` and the mappings see one copy. The
+// object reads and writes the volume's file with the volume locked
+// (`object_fs`); what it writes back goes into the next commit, and every
+// commit writes its pages back first (`commitWhole`).
 
 fn chainOf(v: *Volume, ino: u64) *?*filemap.FileObject {
     return &v.objects[@intCast(ino % OBJECT_CHAINS)];

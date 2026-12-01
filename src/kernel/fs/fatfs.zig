@@ -33,9 +33,20 @@
 //! clusters until it is let go; a crash meanwhile leaves them lost
 //! (`fsck.fat` frees them), as FAT has no list of such files.
 //!
+//! **Writing** (delayed allocation, as on myfs: `myfsfs.zig`). `write`
+//! copies into the file's pages in the cache only and keeps the clusters
+//! the file will grow by (`keepRoom`: `ENOSPC` to the call that fills the
+//! volume); the clusters are chosen when the pages are written back
+//! (`objectWrite`), in `fat32.zig`'s order: the data and the FAT, the
+//! entry at the commit (rules 1 and 4). Every commit (the committer,
+//! `fsync`, `sync`, `syncfs`, unmounting) writes the pages back first.
+//! A write-back that failed is told to every `fsync` and every `close` of
+//! the file after it.
+//!
 //! **When it is on the medium.** `fsync` and `fdatasync` of a file write
-//! its entry and sync the volume; `sync`, `syncfs`, `fsync` of a directory
-//! and unmounting commit every file and sync; and the committer thread
+//! its pages back, its entry, and sync the volume; `sync`, `syncfs`,
+//! `fsync` of a directory and unmounting commit every file and sync; and
+//! the committer thread
 //! (`committer`) does the same 5 seconds after the first change since it
 //! last did. Unmounting also marks the volume cleanly unmounted again.
 //! A write or flush that fails makes the volume refuse every change and

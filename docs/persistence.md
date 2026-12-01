@@ -31,9 +31,23 @@ volumes (for exchanging files) can be written, with weaker promises: see
 
 ## What `write` returning means
 
-The data is in the cache: every later `read`, by any process, sees it.
-It is **not** on the disk yet, and a crash or power failure can lose it.
-On myfs a change reaches the disk with the next **commit**, which writes
+The data is in the cache, in the file's own pages: every later `read`,
+by any process, sees it, and `stat` sees the file's new size and
+modification time. It is **not** on the disk yet, and a crash or power
+failure can lose it. It is not in the filesystem yet either: the volume
+is told when the pages are written back (Linux's delayed allocation,
+since 2026-12-01), which chooses the blocks they go to. What `write`
+does promise is the room: the blocks the pages will take are kept when
+it is called, so a full volume is `ENOSPC` (or a short count) to the
+`write` that fills it, never an error found later. (myfs keeps two
+blocks for each page written and not yet written back, its own and one
+for the tree; when that is not there, what was written is written back
+and committed, which gives back the blocks written over since the last
+commit, and the room is counted again before `ENOSPC` is said; so
+`statfs` shows the pages not yet written back as taken.)
+
+On myfs a change reaches the disk with the next **commit**, which first
+writes back every page written to every file of the volume, then writes
 everything changed since the one before as one whole (below). Commits
 are made:
 
@@ -48,9 +62,20 @@ are made:
 Between commits the cache may write dirty pages back on its own (within
 about 35 seconds, or sooner when much is dirty: Linux's
 `dirty_expire_centisecs`, `dirty_writeback_centisecs`,
-`dirty_background_ratio` and `dirty_ratio`). That puts blocks on the disk
-early, but nothing on the disk points to them until the commit's
-superblock does, so a crash then finds the last commit as it was.
+`dirty_background_ratio` and `dirty_ratio`). A file's page written back
+goes into the volume's transaction in memory, and the volume's pages
+then to the disk; that puts blocks on the disk early, but nothing on
+the disk points to them until the commit's superblock does, so a crash
+then finds the last commit as it was. A `write` that finds the dirty
+pages above the hard threshold waits for the write-back thread to
+write the oldest back (as Linux's writers have since 3.2).
+
+A page written back grows the file in the volume only over pages the
+volume has: if pages below it that are past the volume's end of the
+file are written and not yet written back (one written again while it
+was being written back comes after the pages written after it), they
+are written first. So whatever order pages are written back in, a
+commit has a prefix of a file written in order.
 
 The cache writes back in requests of neighbouring pages (up to 512 KiB
 each), several in flight at once, and reads what it lacks as one
@@ -69,7 +94,8 @@ again and gets that read's own error, if any.
 ## What `fsync` returning 0 means
 
 On myfs, `fsync` and `fdatasync` of a file or a directory are a commit of
-the whole volume: the new tree and free-space map written into the cache,
+the whole volume: every file's pages written and not yet in the volume
+written back into it, the new tree and free-space map written into the cache,
 the cache's pages of the volume written back and the disk flushed
 (NVMe's Flush command when the controller has a volatile write cache),
 then the superblock written and flushed. When it returns 0, **everything
@@ -84,12 +110,25 @@ to put anywhere and returns 0.
 
 A `rename` on myfs is one step of one commit: after a crash the new name
 is either still the old file or the whole renamed one, never neither and
-never both. And commits are whole and in order, so a `rename` is never
-on the medium before the writes made before it: "write a temporary file,
-then rename it over the old one" leaves either the old file or the whole
-new one after a crash, **even without an `fsync` before the `rename`**.
-An `fsync` after it (of the file, or of the directory) says when the new
-one is there for good.
+never both. And commits are whole and in order, and a `rename` of a file
+is never on the medium before what was written to that file before it:
+a commit writes every file's pages back before it commits, and a
+`rename` of a file with pages not yet written back waits while a commit
+is writing back, so it is in the next one, after its data. So "write a
+temporary file, then rename it over the old one" leaves either the old
+file or the whole new one after a crash, **even without an `fsync`
+before the `rename`** (what ext4 keeps with `auto_da_alloc`). An `fsync`
+after it (of the file, or of the directory) says when the new one is
+there for good.
+
+What is ordered, restated for the writing side (2026-12-01): a commit
+has every change to names and metadata made before it, and every page
+written to any file before it began to write back; a page written to
+another file while it writes back may be in the next commit only,
+though a `rename` or other change made after it is in this one. (The
+promises the crash replay checks, below, are these; before, when
+`write` put its bytes in the volume at once, a commit had every write
+made before it took the volume's lock.)
 
 ## What a crash can do
 
@@ -104,7 +143,7 @@ and frees the files a crash left on the orphan list (below).
 So a file written and not synced may be missing after a crash, or be as
 it was at a commit the committer made meanwhile; it is never torn below
 what a commit saw (a file written in order is a prefix of what was
-written).
+written: the write-back grows a file only over pages it has, above).
 
 This is tested the way ALICE tests programs (Pillai et al., OSDI 2014):
 the QEMU scenario `persist` records every block write and flush its
@@ -134,9 +173,13 @@ version, at least the last save marked; the backup is missing or the
 version before, whole; the log is whole lines from the first, at least
 those marked. The second boot checks the same
 promises through the system calls, and `fsck-myfs` checks the volume
-after each boot. (About 51 000 crash states of about 930 block writes;
-the blocks of the cache's own record, in the disk's first megabyte, are
-replayed the same way with their own invariant.)
+after each boot. (About 24 000 crash states of about 720 block writes
+since the writing side, 2026-12-01: written back together, a file's
+pages take fewer blocks of the tree than when each `write` went into
+the volume, which gave about 51 000 of about 930; the blocks of the
+cache's own record, in the disk's first megabyte, are replayed the
+same way with their own invariant.) The promises are those of before
+the writing side, unchanged in `tests/kernel/myfs_persist.zig`.
 
 ## Files removed while open
 
@@ -163,10 +206,18 @@ program's back. For a myfs volume, the commit that meets the failure (or
 any operation that fails after it began changing the volume) makes the
 volume refuse everything after it: from then on **every** `fsync`,
 `fdatasync` and `syncfs` of it, of every file and through every
-descriptor, returns `EIO`, however often it is asked, and so do reads and
-writes, until the volume is unmounted and mounted again, which gives its
-last commit. Each failure is counted for the mount (and the cache counts
-failed write-backs and flushes for the device).
+descriptor, returns `EIO`, however often it is asked, and so do writes
+and reads of what the cache does not have (what a file's pages have is
+still read from them), until the volume is unmounted and mounted again,
+which gives its last commit. Each failure is counted for the mount (and
+the cache counts failed write-backs and flushes for the device).
+
+Since `write` puts its bytes in the file's pages only, the failure that
+loses them comes after `write` returned. It is told to each open file
+of it once at its `close` (`EIO`, or `ENOSPC` for a write-back that
+found no room, which the room kept at `write` should never let happen;
+the descriptor is closed all the same, as on Linux), as Linux's
+`errseq` tells it once to each, besides every `fsync` after it.
 
 For a block device's cache object used directly, the error sticks until
 the program writes the whole failed page again or truncates the object.
@@ -214,10 +265,13 @@ What a program writes through it is on the medium:
   dirty in the cache already.
 
 `MS_ASYNC` asks for nothing more (as on Linux since 2.6.19). A write
-through a mapping is ordered with nothing else: unlike `write`, it is in
-the commit that follows the write-back of its page, not the next one
-after it was made; "write, then `rename`" through a mapping needs an
-`msync` between, as on Linux. A write-back that fails (`ENOSPC` too)
+through a mapping is ordered as a `write` is (since the writing side,
+2026-12-01): every commit writes back every file's pages first, so it
+is in the first commit after it; but nothing tells the committer of it,
+so with no other change, that commit comes after the write-back thread
+has written the page (the 35 seconds above). Linux orders a mapping's
+writes with nothing; a program that wants them on the disk calls
+`msync`. A write-back that fails (`ENOSPC` too)
 makes the page failed and `msync` and `fsync` say `EIO`; pages that could
 not be written when the last mapping went make the volume refuse
 everything after, as any failed write does.
@@ -239,7 +293,9 @@ but reserves no blocks for it.
 
 ## Memory
 
-The cache holds at most a quarter of memory. Clean pages are dropped,
+The cache holds at most a quarter of memory. A `write` above the hard
+threshold of dirty pages, or into a cache full of them, waits for the
+write-back thread. Clean pages are dropped,
 the least recently used first, when it is full or when the machine has
 less free memory than Linux's low watermark; dirty and failed pages are
 never dropped (a full cache of dirty pages writes the oldest back first).
@@ -262,11 +318,14 @@ less than myfs, and says so here. The code is `src/kernel/fs/fat32.zig`
 (the order of writes, its rules at the top of the file) and
 `src/kernel/fs/fatfs.zig` (the mount, through the same page cache).
 
-- **`write` returning** means the data is in the cache, as on myfs. The
-  file's new size and first cluster are in memory until the file is
-  committed: by `fsync`, `fdatasync`, `sync`, `syncfs`, `fsync` of a
-  directory, unmounting, or the committer thread 5 seconds after the
-  first change since it last ran.
+- **`write` returning** means the data is in the file's pages in the
+  cache, as on myfs, and the clusters it grows by are kept (`ENOSPC` to
+  the `write` that fills the volume). The clusters are chosen, and the
+  data and the FAT written, when the pages are written back; the file's
+  new size and first cluster are in memory until the file is committed:
+  by `fsync`, `fdatasync`, `sync`, `syncfs`, `fsync` of a directory,
+  unmounting, or the committer thread 5 seconds after the first change
+  since it last ran, each of which writes the pages back first.
 - **`fsync` returning 0** means the file's data, its clusters, its size
   and its name are on the medium (the volume's writes so far, flushed).
 - **What a crash can do.** Every change is ordered so that a crash cuts
@@ -292,8 +351,12 @@ less than myfs, and says so here. The code is `src/kernel/fs/fat32.zig`
   crash meanwhile leaves them lost (FAT has no list of such files).
 - **A disk that fails**: the write or flush that fails makes the volume
   refuse every change and every `fsync` and `syncfs` after it (`EIO`)
-  until it is mounted again; reads go on.
+  until it is mounted again; reads go on. A write-back of a file that
+  failed is told to every `close` of it after, too.
 
+The order of writes is `fat32.zig`'s alone, whenever it is asked to
+write (at `write` before 2026-12-01, at write-back since): its six rules
+hold as they did, and so do the crash states below.
 This is tested on the host (`tests/host/fat32_write_test.zig`): every
 crash state of a file grown and cut short, files and directories made,
 a file removed, one renamed over another, a directory moved and one

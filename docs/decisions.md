@@ -182,7 +182,7 @@ A decision that is changed is changed here too, with the date and why.
   (sockets, pipes, files, the disk, with `epoll` and `poll` on top), not
   in parts (2026-11-30). Sized then: about 15 000 lines in 15 files and 60
   to 70 places that wait. The page cache's writing side comes with it.
-  Built 2026-12-01 (the writing side not yet), as decided while building:
+  Built 2026-12-01, the writing side last, as decided while building:
   - **Two kinds of request.** One that moves bytes (a pipe's, an
     eventfd's) is ended by the other side with the bytes moved, so a
     signal that comes at the same moment never loses them; one that waits
@@ -203,6 +203,29 @@ A decision that is changed is changed here too, with the date and why.
     read of cached pages takes only its chain's (rather than a lookup
     with no lock, which would need a way to free entries safely that the
     kernel does not have).
+  - **The writing side: `write` into the file's pages only**, the
+    filesystem told at write-back (delayed allocation), on myfs and
+    FAT32. The room is kept at `write` as a count, not per page: two
+    blocks for each page written and not yet in the volume (the cache
+    counts them per filesystem), below what the volume could still
+    write; when that is short, the committer writes back and commits
+    (blocks written over are free only after a commit) and the room is
+    counted again before `ENOSPC`. FAT32 keeps the clusters a file grows
+    by. Every commit writes back every file's pages first; a `rename` of
+    a file with pages not yet written back waits while a commit writes
+    back, rather than writing the file back itself (which, below a
+    system call, overran the kernel stack); a write-back grows a file
+    only over pages the volume has, so a commit has a prefix of a file
+    written in order whatever order its pages go back in. A writer above
+    the hard threshold waits for the write-back thread (Linux since
+    3.2), and a system call's write-backs run on two syncer threads,
+    both for the stack: a file's page goes back through its
+    filesystem's tree and the device's pages. An error found after
+    `write` returned is told once to each open file at `close`, and to
+    every `fsync` (Linux's `errseq`; on FAT32 to every `close`, its
+    nodes share what they know of a file). What a commit is promised to
+    have, restated: every change to names and metadata before it, every
+    page written before its write-back began.
 - **Views that move, and mounts into one view, come with the profiles**
   (2026-11-30), which are what will use them.
 - **A research session comes before any graphics work** (2026-11-27):

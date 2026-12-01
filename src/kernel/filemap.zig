@@ -20,7 +20,9 @@
 //! The object's pages are not written back by writers of other objects
 //! (`pagecache_core.Object.by_writers`): writing one takes the filesystem's
 //! lock, which such a writer (the filesystem itself) may hold. The
-//! write-back thread and `sync` write them.
+//! write-back thread and `sync` write them; a `write` held at the hard
+//! threshold waits for the write-back thread to (`pagecache_core`,
+//! `balanceAny`).
 //!
 //! ## Files that are only read
 //!
@@ -33,12 +35,25 @@
 //! 2026-11-30; 2.1 to 4.9 times since, on myfs, FAT32 and EROFS alike,
 //! measured 2026-12-01, when the cache's one lock was taken twice a page;
 //! a cached page is now found under its hash chain's lock alone:
-//! `pagecache_core.Cache.pinCached`). A `write` to such a file puts its bytes in the object's
-//! page and in the filesystem at once, as for a mapped file, so the order
-//! of what reaches the disk is as it was; such an object has no dirty
-//! pages unless it is also mapped. The filesystem gives its hold up
+//! `pagecache_core.Cache.pinCached`). The filesystem gives its hold up
 //! (`put`) when the file's last name goes, when it has too many, and
 //! before the volume is unmounted: the object then goes as any does.
+//!
+//! ## Writing
+//!
+//! A `write` to a file on a disk (myfs, FAT32) puts its bytes in the
+//! object's pages only (`pagecache.copyInDirty`), grows the object's size
+//! (`FileObject.size`, the file's size from then on, while it is larger
+//! than the filesystem's) and only then makes the pages written
+//! (`pagecache.markWritten`), so a write-back never takes new bytes
+//! without the size that has them. The filesystem is told at write-back
+//! (`Fs.write`), which grows its file: Linux's delayed allocation. The
+//! time of the write is kept with the object (`FileObject.mtime`) and
+//! given to the file at write-back. The filesystem keeps the room the
+//! pages will take at `write`, counting them in a group of its own
+//! (`pagecache_core.Object.group`). `writeBack` and `syncObject` have the
+//! pages written back by a syncer thread (`pagecache.syncAway`): their
+//! callers are deep in a system call already.
 //!
 //! ## Pages written through mappings
 //!
@@ -116,7 +131,8 @@ pub const Fs = struct {
     /// Fill `buf` (a page) with the file's bytes from `offset`, zeroes past
     /// its end. Sleeps; no lock is held.
     read: *const fn (fo: *FileObject, offset: u64, buf: []u8) IoError!void,
-    /// Write `data` to the file at `offset` (inside its size): a page
+    /// Write `data` to the file at `offset` (inside the object's size,
+    /// which may be past the filesystem's: the file grows): a page
     /// written back. Sleeps; no lock is held.
     write: *const fn (fo: *FileObject, offset: u64, data: []const u8) IoError!void,
     /// The object's last hold went and its pages were written back
@@ -181,8 +197,9 @@ pub const FileObject = struct {
     /// the next: the filesystem's, under its lock (see "Files that are
     /// only read" at the top of the file).
     cached: bool = false,
-    /// It was mapped shared at some time: it may have dirty pages to
-    /// write back. The filesystem's, under its lock.
+    /// It was mapped shared at some time (a page written back without a
+    /// `write`'s time takes the time of its write-back). The
+    /// filesystem's, under its lock.
     mapped: bool = false,
     /// Where the file is read in sequence (`Fs.ahead`): the file's own
     /// read-ahead, by its pages, wherever its blocks are on the device.
