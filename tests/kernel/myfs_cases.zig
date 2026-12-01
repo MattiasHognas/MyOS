@@ -735,6 +735,160 @@ fn nvmeMounted() u32 {
     return 0;
 }
 
+
+// ---------------------------------------------------------------------
+// Readers and changes at once (`docs/filesystem.md`, "Locking in the
+// kernel")
+
+const KEPT = 48;
+const ROUNDS = 150;
+var lock_errors: Atomic(u32) = .init(0);
+var lock_done: Atomic(usize) = .init(0);
+var lock_next: Atomic(usize) = .init(0);
+var lock_stats: Atomic(u64) = .init(0);
+/// Each worker's buffers (not on its stack).
+var lock_got: [4][700]u8 = undefined;
+
+fn lockFail(code: u32) void {
+    _ = lock_errors.cmpxchgStrong(0, code, .monotonic, .monotonic);
+}
+
+/// The bytes of kept file `i`.
+fn keptData(i: usize, out: []u8) void {
+    for (out, 0..) |*x, j| x.* = @truncate(i * 13 + j * 3 + 1);
+}
+
+/// On several CPUs at once: two threads look at the kept files without
+/// end (`stat` by the handle the cache of names kept, and by a node, and
+/// read them), while a third makes and removes files and moves a
+/// directory from `/mnt/a` to `/mnt/b` and back, and a fourth moves
+/// another from `/mnt/b` to `/mnt/a` and back (the two renames of
+/// directories in opposite directions, which with a lock per directory
+/// would be taken in opposite orders) and commits now and then (readers
+/// go on beside a commit). Then every kept file is whole, and is again
+/// after an unmount and a mount; the kernel's memory as before.
+pub fn readersAndChanges() u32 {
+    const before = helpers.footprint();
+    if (!openDisk(16)) return 1;
+    defer closeDisk();
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return 2;
+    const r = readersAndChangesMounted();
+    myfsfs.unmount("/mnt") catch {};
+    if (r != 0) return r;
+    return if (memoryBack(before)) 0 else 99;
+}
+
+fn readersAndChangesMounted() u32 {
+    if (keptFiles()) |code| return code;
+    vfs.syncAt("/mnt") catch return 4;
+    // Nothing of the tree in memory: the readers read it in, at once.
+    if (!myfsfs.dropTreeOf("/mnt")) return 5;
+    lock_errors.store(0, .monotonic);
+    lock_done.store(0, .monotonic);
+    lock_next.store(0, .monotonic);
+    lock_stats.store(0, .monotonic);
+    var started: usize = 0;
+    while (started < 4) : (started += 1) {
+        _ = thread.spawn(lockWorker, null) catch break;
+    }
+    var waited: usize = 0;
+    while (lock_done.load(.acquire) < started) : (waited += 1) {
+        if (waited > 6000) return 6;
+        timer.sleepTicks(1);
+    }
+    helpers.quiesce();
+    if (started != 4) return 7;
+    if (lock_errors.load(.monotonic) != 0) return 100 + lock_errors.load(.monotonic);
+    if (lock_stats.load(.monotonic) < 2 * ROUNDS * KEPT / 4) return 8;
+    // The directories moved are back where they were.
+    if (!vfs.isDirectory("/mnt/a/x") or !vfs.isDirectory("/mnt/b/y")) return 9;
+    myfsfs.unmount("/mnt") catch return 10;
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return 11;
+    return keptWhole();
+}
+
+/// `/mnt/kept`'s files, `/mnt/a/x` and `/mnt/b/y`. Null, or a failing
+/// check.
+noinline fn keptFiles() ?u32 {
+    for ([_][]const u8{ "/mnt/kept", "/mnt/a", "/mnt/b", "/mnt/a/x", "/mnt/b/y", "/mnt/churn" }) |d| vfs.mkdir(d) catch return 3;
+    var path: [64]u8 = undefined;
+    for (0..KEPT) |i| {
+        const p = std.fmt.bufPrint(&path, "/mnt/kept/k{d}", .{i}) catch return 3;
+        keptData(i, read_buf[0 .. 600 + i]);
+        if (!put(p, read_buf[0 .. 600 + i])) return 3;
+    }
+    return null;
+}
+
+/// Every kept file there, with what was written to it.
+noinline fn keptWhole() u32 {
+    var path: [64]u8 = undefined;
+    var want: [700]u8 = undefined;
+    for (0..KEPT) |i| {
+        const p = std.fmt.bufPrint(&path, "/mnt/kept/k{d}", .{i}) catch return 12;
+        keptData(i, want[0 .. 600 + i]);
+        if (!has(p, want[0 .. 600 + i])) return 13;
+    }
+    return 0;
+}
+
+fn lockWorker() void {
+    defer _ = lock_done.fetchAdd(1, .release);
+    const me = lock_next.fetchAdd(1, .monotonic);
+    for (0..ROUNDS) |round| {
+        const code: ?u32 = switch (me) {
+            0, 1 => lookAtKept(me, round),
+            2 => churn(round, "/mnt/a/x", "/mnt/b/x"),
+            else => churn(round, "/mnt/b/y", "/mnt/a/y"),
+        };
+        if (code) |c| return lockFail(c + @as(u32, @intCast(me)) * 20);
+    }
+}
+
+/// A round of a reader: every kept file's `stat`, by its handle and by
+/// its node, and one of them read.
+noinline fn lookAtKept(me: usize, round: usize) ?u32 {
+    var path: [64]u8 = undefined;
+    for (0..KEPT) |k| {
+        const i = (k + round * 7 + me * 11) % KEPT;
+        const p = std.fmt.bufPrint(&path, "/mnt/kept/k{d}", .{i}) catch return 1;
+        var fm: vfs.FileMeta = undefined;
+        if (vfs.fileMeta(p, &fm)) {
+            if (fm.size != 600 + i or fm.meta.nlink != 1) return 2;
+        }
+        const n = vfs.lookup(p) orelse return 3;
+        defer vfs.release(&n);
+        if (vfs.sizeOf(&n) != 600 + i) return 4;
+        const m = vfs.metaOf(&n) orelse return 5;
+        if (m.nlink != 1 or m.mode != 0o644) return 6;
+        if (k == round % KEPT) {
+            const got = lock_got[me][0 .. 600 + i];
+            if ((vfs.readChecked(&n, 0, got) catch return 7) != got.len) return 8;
+            var want: [700]u8 = undefined;
+            keptData(i, want[0..got.len]);
+            if (!std.mem.eql(u8, got, want[0..got.len])) return 9;
+        }
+        _ = lock_stats.fetchAdd(1, .monotonic);
+    }
+    return null;
+}
+
+/// A round of a changer: a file made, written and another removed, the
+/// directory `from` moved to `to` and back; and every tenth round a
+/// commit.
+noinline fn churn(round: usize, from: []const u8, to: []const u8) ?u32 {
+    var path: [64]u8 = undefined;
+    const p = std.fmt.bufPrint(&path, "/mnt/churn/{s}{d}", .{ from[5..6], round }) catch return 1;
+    if (!put(p, "churn")) return 2;
+    if (round > 0) {
+        const q = std.fmt.bufPrint(&path, "/mnt/churn/{s}{d}", .{ from[5..6], round - 1 }) catch return 3;
+        vfs.unlink(q) catch return 4;
+    }
+    vfs.rename(from, to) catch return 5;
+    vfs.rename(to, from) catch return 6;
+    if (round % 10 == 9) vfs.syncAt("/mnt") catch return 7;
+    return null;
+}
 // ---------------------------------------------------------------------
 // On a thread of their own
 
