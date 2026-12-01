@@ -27,8 +27,11 @@
 //! `error.Failed`, and opening it again gives the last commit. So a
 //! failure never reaches the medium, and an error from a commit sticks.
 //!
-//! Nothing here locks: the caller lets one thread in at a time. Times are
-//! `now`, which the caller sets.
+//! Nothing here locks: the caller lets one thread in at a time, or, once
+//! it said so (`shareReaders`), any number of calls that only read at
+//! once, and a commit beside them, but never a change beside anything
+//! (`docs/filesystem.md`, "Locking in the kernel"). Times are `now`, which
+//! the caller sets.
 
 const std = @import("std");
 const block = @import("block");
