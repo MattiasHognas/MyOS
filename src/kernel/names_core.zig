@@ -139,9 +139,9 @@ pub const Info = struct {
 /// (tested on the host too) is bound to no environment.
 pub const Interface = struct {
     ctx: *anyopaque,
-    find: *const fn (ctx: *anyopaque, parent: u64, name: []const u8, target: []u8) ?Info,
-    insert: *const fn (ctx: *anyopaque, parent: u64, name: []const u8, found: *const Found, gen: *const std.atomic.Value(u64), seen: u64) ?u64,
-    remove: *const fn (ctx: *anyopaque, parent: u64, name: []const u8) void,
+    find: *const fn (ctx: *anyopaque, parent: u64, name: []const u8, fold: bool, target: []u8) ?Info,
+    insert: *const fn (ctx: *anyopaque, parent: u64, name: []const u8, fold: bool, found: *const Found, gen: *const std.atomic.Value(u64), seen: u64) ?u64,
+    remove: *const fn (ctx: *anyopaque, parent: u64, name: []const u8, fold: bool) void,
 };
 
 const NO_TARGET = std.math.maxInt(u16);
@@ -185,22 +185,26 @@ const Entry = struct {
         return @as([*]align(@alignOf(Entry)) u8, @ptrCast(e))[0..size(e.name_len, t)];
     }
 
-    fn same(e: *const Entry, hash: u32, parent: u64, name_bytes: []const u8) bool {
+    /// With `fold`, ASCII letters are the same in either case (a
+    /// filesystem that finds names so: FAT32, `vfs.Fs.fold_case`).
+    fn same(e: *const Entry, hash: u32, parent: u64, name_bytes: []const u8, fold: bool) bool {
         if (e.hash != hash or e.parent != parent or e.name_len != name_bytes.len) return false;
+        if (fold) return std.ascii.eqlIgnoreCase(@constCast(e).name(), name_bytes);
         return std.mem.eql(u8, @constCast(e).name(), name_bytes);
     }
 };
 
-/// FNV-1a over the parent's id and the name, folded to 32 bits (the
-/// standard library's hashes take kilobytes of stack unoptimized).
-pub fn hashOf(parent: u64, name: []const u8) u32 {
+/// FNV-1a over the parent's id and the name (its ASCII letters in lower
+/// case with `fold`), folded to 32 bits (the standard library's hashes
+/// take kilobytes of stack unoptimized).
+pub fn hashOf(parent: u64, name: []const u8, fold: bool) u32 {
     var h: u64 = 0xcbf29ce484222325;
     var p = parent;
     for (0..8) |_| {
         h = (h ^ (p & 0xFF)) *% 0x100000001b3;
         p >>= 8;
     }
-    for (name) |c| h = (h ^ c) *% 0x100000001b3;
+    for (name) |c| h = (h ^ (if (fold) std.ascii.toLower(c) else c)) *% 0x100000001b3;
     return @truncate(h ^ (h >> 32));
 }
 
@@ -240,10 +244,6 @@ pub fn Cache(comptime Env: type) type {
         /// Most entries a group holds.
         group_limit: usize,
         next_id: std.atomic.Value(u64) = .init(1),
-        /// Lookups, and those that found an entry: for tests and
-        /// statistics.
-        asked: std.atomic.Value(u64) = .init(0),
-        hits: std.atomic.Value(u64) = .init(0),
 
         /// A cache of at most about `limit` entries (at least one a
         /// group), with a chain for every two.
@@ -270,16 +270,16 @@ pub fn Cache(comptime Env: type) type {
             return @ptrCast(@alignCast(ctx));
         }
 
-        fn findOpaque(ctx: *anyopaque, parent: u64, name: []const u8, target: []u8) ?Info {
-            return of(ctx).find(parent, name, target);
+        fn findOpaque(ctx: *anyopaque, parent: u64, name: []const u8, fold: bool, target: []u8) ?Info {
+            return of(ctx).find(parent, name, fold, target);
         }
 
-        fn insertOpaque(ctx: *anyopaque, parent: u64, name: []const u8, found: *const Found, gen: *const std.atomic.Value(u64), seen: u64) ?u64 {
-            return of(ctx).insert(parent, name, found, gen, seen);
+        fn insertOpaque(ctx: *anyopaque, parent: u64, name: []const u8, fold: bool, found: *const Found, gen: *const std.atomic.Value(u64), seen: u64) ?u64 {
+            return of(ctx).insert(parent, name, fold, found, gen, seen);
         }
 
-        fn removeOpaque(ctx: *anyopaque, parent: u64, name: []const u8) void {
-            of(ctx).remove(parent, name);
+        fn removeOpaque(ctx: *anyopaque, parent: u64, name: []const u8, fold: bool) void {
+            of(ctx).remove(parent, name, fold);
         }
 
         fn chainOf(self: *const Self, hash: u32) usize {
@@ -298,18 +298,16 @@ pub fn Cache(comptime Env: type) type {
         /// What the name `name` in the directory `parent` is, if kept, and
         /// a link's target, if kept, copied into `target` as far as it
         /// fits. Takes no lock.
-        pub fn find(self: *Self, parent: u64, name: []const u8, target: []u8) ?Info {
-            _ = self.asked.fetchAdd(1, .monotonic);
-            const h = hashOf(parent, name);
+        pub fn find(self: *Self, parent: u64, name: []const u8, fold: bool, target: []u8) ?Info {
+            const h = hashOf(parent, name, fold);
             const token = Env.readBegin();
             defer Env.readEnd(token);
             var it = self.chains[self.chainOf(h)].load(.acquire);
             while (it) |e| : (it = e.next.load(.acquire)) {
-                if (!e.same(h, parent, name)) continue;
+                if (!e.same(h, parent, name, fold)) continue;
                 // Written only when it changes: a name every CPU looks up
                 // stays in every CPU's cache.
                 if (!e.used.load(.monotonic)) e.used.store(true, .monotonic);
-                _ = self.hits.fetchAdd(1, .monotonic);
                 var target_len: ?usize = null;
                 if (e.target_len != NO_TARGET) {
                     const t = e.target();
@@ -327,9 +325,9 @@ pub fn Cache(comptime Env: type) type {
         /// filesystem: the top of the file). The id of the entry for it,
         /// or null if nothing was kept (a change came between, no memory,
         /// a name too long, nothing known).
-        pub fn insert(self: *Self, parent: u64, name: []const u8, found: *const Found, gen: *const std.atomic.Value(u64), seen: u64) ?u64 {
+        pub fn insert(self: *Self, parent: u64, name: []const u8, fold: bool, found: *const Found, gen: *const std.atomic.Value(u64), seen: u64) ?u64 {
             if (found.kind == .unknown or name.len == 0 or name.len > std.math.maxInt(u8)) return null;
-            const e = makeEntry(self.newId(), parent, name, found) orelse return null;
+            const e = makeEntry(self.newId(), parent, name, fold, found) orelse return null;
             const chain = self.chainOf(e.hash);
             const g = self.groupOf(chain);
             var kept: ?u64 = null;
@@ -339,7 +337,7 @@ pub fn Cache(comptime Env: type) type {
                 const held = g.lock.acquire();
                 defer g.lock.release(held);
                 if (gen.load(.acquire) == seen) {
-                    if (self.replaceLocked(g, chain, e)) |same_id| {
+                    if (self.replaceLocked(g, chain, e, fold)) |same_id| {
                         kept = same_id; // the entry there says as much
                     } else {
                         e.next.store(self.chains[chain].load(.monotonic), .monotonic);
@@ -362,7 +360,7 @@ pub fn Cache(comptime Env: type) type {
             return kept;
         }
 
-        fn makeEntry(id: u64, parent: u64, name: []const u8, found: *const Found) ?*Entry {
+        fn makeEntry(id: u64, parent: u64, name: []const u8, fold: bool, found: *const Found) ?*Entry {
             const target: ?[]const u8 = if (found.target) |t| (if (t.len <= MAX_TARGET) t else null) else null;
             const target_len: usize = if (target) |t| t.len else 0;
             const mem = Env.allocator().alignedAlloc(u8, .of(Entry), Entry.size(name.len, target_len)) catch return null;
@@ -372,7 +370,7 @@ pub fn Cache(comptime Env: type) type {
                 .id = id,
                 .handle = found.handle,
                 .fifo = found.fifo,
-                .hash = hashOf(parent, name),
+                .hash = hashOf(parent, name, fold),
                 .target_len = if (target) |t| @intCast(t.len) else NO_TARGET,
                 .name_len = @intCast(name.len),
                 .kind = found.kind,
@@ -385,10 +383,10 @@ pub fn Cache(comptime Env: type) type {
         /// Under the lock of `g`, the group of `chain`: the id of an entry
         /// there for the name of `new` that says no less (so `new` is not
         /// needed); else the entry there for it, if any, retired, and null.
-        fn replaceLocked(self: *Self, g: *Group, chain: usize, new: *Entry) ?u64 {
+        fn replaceLocked(self: *Self, g: *Group, chain: usize, new: *Entry, fold: bool) ?u64 {
             var at = &self.chains[chain];
             while (at.load(.monotonic)) |e| : (at = &e.next) {
-                if (!e.same(new.hash, new.parent, new.name())) continue;
+                if (!e.same(new.hash, new.parent, new.name(), fold)) continue;
                 if (e.kind == new.kind and e.handle == new.handle and e.fifo == new.fifo and
                     (e.target_len != NO_TARGET or new.target_len == NO_TARGET)) return e.id;
                 at.store(e.next.load(.monotonic), .release);
@@ -399,8 +397,8 @@ pub fn Cache(comptime Env: type) type {
         }
 
         /// The entry for `name` in `parent` goes, if there is one.
-        pub fn remove(self: *Self, parent: u64, name: []const u8) void {
-            const h = hashOf(parent, name);
+        pub fn remove(self: *Self, parent: u64, name: []const u8, fold: bool) void {
+            const h = hashOf(parent, name, fold);
             const chain = self.chainOf(h);
             const g = self.groupOf(chain);
             var batch: ?*Entry = null;
@@ -409,7 +407,7 @@ pub fn Cache(comptime Env: type) type {
                 defer g.lock.release(held);
                 var at = &self.chains[chain];
                 while (at.load(.monotonic)) |e| : (at = &e.next) {
-                    if (!e.same(h, parent, name)) continue;
+                    if (!e.same(h, parent, name, fold)) continue;
                     at.store(e.next.load(.monotonic), .release);
                     retire(g, e);
                     break;

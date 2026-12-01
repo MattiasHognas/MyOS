@@ -56,16 +56,16 @@ test "names: a name kept is found, with what it is; another is not" {
     var c: Cache = undefined;
     try c.init(1024);
     defer c.deinit();
-    const id = c.insert(1, "etc", &.{ .kind = .directory, .handle = 42 }, &still, 7).?;
-    const got = c.find(1, "etc", &.{}).?;
+    const id = c.insert(1, "etc", false, &.{ .kind = .directory, .handle = 42 }, &still, 7).?;
+    const got = c.find(1, "etc", false, &.{}).?;
     try expectEqual(names.Kind.directory, got.kind);
     try expectEqual(id, got.id);
     try expectEqual(@as(u64, 42), got.handle);
-    try expect(c.find(1, "et", &.{}) == null);
-    try expect(c.find(2, "etc", &.{}) == null); // another directory's
+    try expect(c.find(1, "et", false, &.{}) == null);
+    try expect(c.find(2, "etc", false, &.{}) == null); // another directory's
     // A name below it, keyed by its id.
-    _ = c.insert(id, "passwd", &.{ .kind = .file, .handle = 9 }, &still, 7).?;
-    try expectEqual(names.Kind.file, c.find(id, "passwd", &.{}).?.kind);
+    _ = c.insert(id, "passwd", false, &.{ .kind = .file, .handle = 9 }, &still, 7).?;
+    try expectEqual(names.Kind.file, c.find(id, "passwd", false, &.{}).?.kind);
     try expectEqual(@as(usize, 2), c.count());
 }
 
@@ -73,44 +73,59 @@ test "names: a negative entry, a FIFO's number, a link's target" {
     var c: Cache = undefined;
     try c.init(1024);
     defer c.deinit();
-    _ = c.insert(1, "missing", &.{ .kind = .none }, &still, 7).?;
-    try expectEqual(names.Kind.none, c.find(1, "missing", &.{}).?.kind);
-    _ = c.insert(1, "pipe", &.{ .kind = .fifo, .fifo = 77 }, &still, 7).?;
-    try expectEqual(@as(u64, 77), c.find(1, "pipe", &.{}).?.fifo);
-    _ = c.insert(1, "lib", &.{ .kind = .symlink, .target = "usr/lib" }, &still, 7).?;
+    _ = c.insert(1, "missing", false, &.{ .kind = .none }, &still, 7).?;
+    try expectEqual(names.Kind.none, c.find(1, "missing", false, &.{}).?.kind);
+    _ = c.insert(1, "pipe", false, &.{ .kind = .fifo, .fifo = 77 }, &still, 7).?;
+    try expectEqual(@as(u64, 77), c.find(1, "pipe", false, &.{}).?.fifo);
+    _ = c.insert(1, "lib", false, &.{ .kind = .symlink, .target = "usr/lib" }, &still, 7).?;
     var buf: [16]u8 = undefined;
-    const l = c.find(1, "lib", &buf).?;
+    const l = c.find(1, "lib", false, &buf).?;
     try expectEqual(@as(?usize, 7), l.target_len);
     try std.testing.expectEqualStrings("usr/lib", buf[0..7]);
     // A buffer too short gets what fits, and the whole length.
     var short: [3]u8 = undefined;
-    try expectEqual(@as(?usize, 7), c.find(1, "lib", &short).?.target_len);
+    try expectEqual(@as(?usize, 7), c.find(1, "lib", false, &short).?.target_len);
     try std.testing.expectEqualStrings("usr", &short);
     // A target too long to keep: the link is kept, its target is not.
     const long: [names.MAX_TARGET + 1]u8 = @splat('x');
-    _ = c.insert(1, "far", &.{ .kind = .symlink, .target = &long }, &still, 7).?;
-    const far = c.find(1, "far", &buf).?;
+    _ = c.insert(1, "far", false, &.{ .kind = .symlink, .target = &long }, &still, 7).?;
+    const far = c.find(1, "far", false, &buf).?;
     try expectEqual(names.Kind.symlink, far.kind);
     try expect(far.target_len == null);
     // Nothing is kept of what the filesystem could not say.
-    try expect(c.insert(1, "broken", &.{ .kind = .unknown }, &still, 7) == null);
-    try expect(c.find(1, "broken", &.{}) == null);
+    try expect(c.insert(1, "broken", false, &.{ .kind = .unknown }, &still, 7) == null);
+    try expect(c.find(1, "broken", false, &.{}) == null);
 }
 
 test "names: removed, a name is asked again; a directory's names go with it" {
     var c: Cache = undefined;
     try c.init(1024);
     defer c.deinit();
-    const dir = c.insert(1, "d", &.{ .kind = .directory }, &still, 7).?;
-    _ = c.insert(dir, "f", &.{ .kind = .file }, &still, 7).?;
-    c.remove(1, "d");
-    try expect(c.find(1, "d", &.{}) == null);
+    const dir = c.insert(1, "d", false, &.{ .kind = .directory }, &still, 7).?;
+    _ = c.insert(dir, "f", false, &.{ .kind = .file }, &still, 7).?;
+    c.remove(1, "d", false);
+    try expect(c.find(1, "d", false, &.{}) == null);
     // Looked up again, the directory is a new entry: what was below the
     // old one is found by nobody.
-    const again = c.insert(1, "d", &.{ .kind = .directory }, &still, 7).?;
+    const again = c.insert(1, "d", false, &.{ .kind = .directory }, &still, 7).?;
     try expect(again != dir);
-    try expect(c.find(again, "f", &.{}) == null);
-    c.remove(1, "nothing"); // nothing kept: nothing done
+    try expect(c.find(again, "f", false, &.{}) == null);
+    c.remove(1, "nothing", false); // nothing kept: nothing done
+}
+
+test "names: a filesystem that finds names in either case has one entry for every spelling" {
+    var c: Cache = undefined;
+    try c.init(1024);
+    defer c.deinit();
+    const id = c.insert(1, "ReadMe.TXT", true, &.{ .kind = .file }, &still, 7).?;
+    try expectEqual(id, c.find(1, "readme.txt", true, &.{}).?.id);
+    try expectEqual(id, c.insert(1, "README.TXT", true, &.{ .kind = .file }, &still, 7).?);
+    try expectEqual(@as(usize, 1), c.count());
+    c.remove(1, "readme.TXT", true);
+    try expect(c.find(1, "ReadMe.TXT", true, &.{}) == null);
+    // Without folding, the case counts.
+    _ = c.insert(1, "Big", false, &.{ .kind = .file }, &still, 7).?;
+    try expect(c.find(1, "big", false, &.{}) == null);
 }
 
 test "names: an insert after a change began is not kept" {
@@ -121,8 +136,8 @@ test "names: an insert after a change began is not kept" {
     const seen = gen.load(.acquire);
     // A change of a name began after the filesystem was asked.
     _ = gen.fetchAdd(1, .seq_cst);
-    try expect(c.insert(1, "new", &.{ .kind = .none }, &gen, seen) == null);
-    try expect(c.find(1, "new", &.{}) == null);
+    try expect(c.insert(1, "new", false, &.{ .kind = .none }, &gen, seen) == null);
+    try expect(c.find(1, "new", false, &.{}) == null);
     try expectEqual(@as(usize, 0), c.count());
 }
 
@@ -130,18 +145,18 @@ test "names: the same name put in twice is one entry; a different answer replace
     var c: Cache = undefined;
     try c.init(1024);
     defer c.deinit();
-    const a = c.insert(1, "x", &.{ .kind = .directory, .handle = 5 }, &still, 7).?;
-    try expectEqual(a, c.insert(1, "x", &.{ .kind = .directory, .handle = 5 }, &still, 7).?);
+    const a = c.insert(1, "x", false, &.{ .kind = .directory, .handle = 5 }, &still, 7).?;
+    try expectEqual(a, c.insert(1, "x", false, &.{ .kind = .directory, .handle = 5 }, &still, 7).?);
     try expectEqual(@as(usize, 1), c.count());
-    const b = c.insert(1, "x", &.{ .kind = .file, .handle = 6 }, &still, 7).?;
+    const b = c.insert(1, "x", false, &.{ .kind = .file, .handle = 6 }, &still, 7).?;
     try expect(a != b);
-    try expectEqual(names.Kind.file, c.find(1, "x", &.{}).?.kind);
+    try expectEqual(names.Kind.file, c.find(1, "x", false, &.{}).?.kind);
     try expectEqual(@as(usize, 1), c.count());
     // A link kept without its target, then with it: the second is kept.
-    _ = c.insert(1, "l", &.{ .kind = .symlink }, &still, 7).?;
-    _ = c.insert(1, "l", &.{ .kind = .symlink, .target = "/t" }, &still, 7).?;
+    _ = c.insert(1, "l", false, &.{ .kind = .symlink }, &still, 7).?;
+    _ = c.insert(1, "l", false, &.{ .kind = .symlink, .target = "/t" }, &still, 7).?;
     var buf: [4]u8 = undefined;
-    try expectEqual(@as(?usize, 2), c.find(1, "l", &buf).?.target_len);
+    try expectEqual(@as(?usize, 2), c.find(1, "l", false, &buf).?.target_len);
 }
 
 test "names: bounded, those not used lately go first" {
@@ -152,18 +167,18 @@ test "names: bounded, those not used lately go first" {
     var name_buf: [16]u8 = undefined;
     for (0..2000) |i| {
         const n = try std.fmt.bufPrint(&name_buf, "n{d}", .{i});
-        _ = c.insert(1, n, &.{ .kind = .file }, &still, 7);
+        _ = c.insert(1, n, false, &.{ .kind = .file }, &still, 7);
     }
     try expect(c.count() <= names.GROUPS);
     // The clock: a name looked up again since the hand went by stays.
     c.deinit();
     try c.init(names.GROUPS * 4);
     var kept: usize = 0;
-    _ = c.insert(9, "hot", &.{ .kind = .file }, &still, 7).?;
+    _ = c.insert(9, "hot", false, &.{ .kind = .file }, &still, 7).?;
     for (0..2000) |i| {
         const n = try std.fmt.bufPrint(&name_buf, "c{d}", .{i});
-        _ = c.insert(9, n, &.{ .kind = .file }, &still, 7);
-        if (c.find(9, "hot", &.{}) != null) kept += 1;
+        _ = c.insert(9, n, false, &.{ .kind = .file }, &still, 7);
+        if (c.find(9, "hot", false, &.{}) != null) kept += 1;
     }
     try expectEqual(@as(usize, 2000), kept);
 }
@@ -175,7 +190,7 @@ test "names: memory short, entries go; shrink halves; clear empties" {
     var name_buf: [16]u8 = undefined;
     for (0..4000) |i| {
         const n = try std.fmt.bufPrint(&name_buf, "n{d}", .{i});
-        _ = c.insert(1, n, &.{ .kind = .file }, &still, 7);
+        _ = c.insert(1, n, false, &.{ .kind = .file }, &still, 7);
     }
     try expectEqual(@as(usize, 4000), c.count());
     c.shrink();
@@ -183,7 +198,7 @@ test "names: memory short, entries go; shrink halves; clear empties" {
     HostEnv.low = true;
     for (0..200) |i| {
         const n = try std.fmt.bufPrint(&name_buf, "m{d}", .{i});
-        _ = c.insert(1, n, &.{ .kind = .file }, &still, 7);
+        _ = c.insert(1, n, false, &.{ .kind = .file }, &still, 7);
     }
     HostEnv.low = false;
     try expect(c.count() < 2000);
@@ -200,11 +215,11 @@ test "names: removed entries are freed after the read sections, in batches" {
     var name_buf: [16]u8 = undefined;
     for (0..1000) |i| {
         const n = try std.fmt.bufPrint(&name_buf, "n{d}", .{i});
-        _ = c.insert(1, n, &.{ .kind = .file }, &still, 7);
+        _ = c.insert(1, n, false, &.{ .kind = .file }, &still, 7);
     }
     for (0..1000) |i| {
         const n = try std.fmt.bufPrint(&name_buf, "n{d}", .{i});
-        c.remove(1, n);
+        c.remove(1, n, false);
     }
     try expectEqual(@as(usize, 0), c.count());
     // One wait for a batch, not one for each entry.
@@ -225,7 +240,7 @@ test "names: lookups on several threads while others put in and take out" {
             var i: usize = 0;
             while (!s.load(.acquire)) : (i +%= 1) {
                 const n = std.fmt.bufPrint(&name_buf, "n{d}", .{i % 500}) catch unreachable;
-                if (cache.find(3, n, &buf)) |info| {
+                if (cache.find(3, n, false, &buf)) |info| {
                     // Every entry of these names is a link to its own name.
                     const len = info.target_len orelse {
                         _ = bad.fetchAdd(1, .monotonic);
@@ -243,8 +258,8 @@ test "names: lookups on several threads while others put in and take out" {
             for (0..20000) |_| {
                 const n = std.fmt.bufPrint(&name_buf, "n{d}", .{r.random().uintLessThan(usize, 500)}) catch unreachable;
                 if (r.random().boolean()) {
-                    _ = cache.insert(3, n, &.{ .kind = .symlink, .target = n }, &still, 7);
-                } else cache.remove(3, n);
+                    _ = cache.insert(3, n, false, &.{ .kind = .symlink, .target = n }, &still, 7);
+                } else cache.remove(3, n, false);
             }
         }
     };

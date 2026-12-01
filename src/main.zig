@@ -74,6 +74,9 @@ pub const kernel = struct {
     /// The page cache, and its core.
     pub const pagecache = @import("kernel/pagecache.zig");
     pub const pagecache_core = @import("kernel/pagecache_core.zig");
+    /// The VFS's cache of names, and its core.
+    pub const names = @import("kernel/names.zig");
+    pub const names_core = @import("kernel/names_core.zig");
     pub const tty = @import("kernel/tty.zig");
     pub const clock = @import("kernel/clock.zig");
     pub const calendar = @import("kernel/calendar.zig");
@@ -605,6 +608,7 @@ noinline fn initRest() void {
     if (nvme_ready) nvme.spreadInterrupts();
 
     initrd_image = findModule("initrd.tar") orelse @panic("no initrd.tar module");
+    kernel.names.init(); // paths walked through the cache of names, from the first mount on
     vfs.mountRoot(tarfs.init(initrd_image));
     // The image cannot be written to; /tmp can, and forgets at power-off.
     vfs.mount("/tmp", tmpfs.init()) catch unreachable; // the second of eight mounts

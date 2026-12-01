@@ -158,6 +158,7 @@ pub fn init() vfs.Fs {
         .set_mode = setMode,
         .owner_of = ownerOf,
         .set_owner = setOwner,
+        .what = what,
     };
 }
 
@@ -193,6 +194,27 @@ fn lookup(_: *anyopaque, path: []const u8) ?vfs.Node {
     const held = lock.acquire();
     defer lock.release(held);
     return nodeOf(fs.open(path) catch return null);
+}
+
+/// `vfs.Fs.what`: what `path` names, in one turn at the lock. No handle:
+/// a file's node is `lookup`'s (a file's place in memory is no handle,
+/// as it may be freed).
+fn what(_: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    out.* = .{ .kind = .none };
+    const info = fs.info(path) orelse return;
+    switch (info.kind) {
+        .file => out.kind = .file,
+        .directory => out.kind = .directory,
+        .fifo => out.* = .{ .kind = .fifo, .fifo = fs.fifoAt(path) orelse 0 },
+        .symlink => {
+            const t = fs.readlink(path) orelse "";
+            const n = @min(t.len, target.len);
+            @memcpy(target[0..n], t[0..n]);
+            out.* = .{ .kind = .symlink, .target_len = t.len };
+        },
+    }
 }
 
 fn isDirectory(_: *anyopaque, path: []const u8) bool {

@@ -21,6 +21,7 @@ const pmm = kernel_root.kernel.pmm;
 const process = kernel_root.kernel.process;
 const thread = kernel_root.kernel.thread;
 const vfs = kernel_root.kernel.vfs;
+const name_cache = kernel_root.kernel.names;
 const tarfs = kernel_root.kernel.fs.tarfs;
 const backtrace = kernel_root.kernel.debug.backtrace;
 const percpu = kernel_root.arch.x86_64.percpu;
@@ -1774,6 +1775,9 @@ pub fn footprint() Footprint {
     var f: Footprint = undefined;
     for (0..16) |_| {
         settle();
+        // What the cache of names keeps is a cache, as the page cache's
+        // pages are: let go of, so that it is not counted as held.
+        if (name_cache.get()) |c| c.clear();
         const made = thread.spawnedCount();
         const freed = thread.reapedCount();
         f = footprintNow();
@@ -2059,6 +2063,7 @@ pub fn memoryExhaustion() u32 {
 
         // Everything else that allocates fails cleanly with nothing free.
         if (drainMemory(0) != 0) failed = 16;
+        if (name_cache.get()) |c| c.clear(); // (a cache: what it keeps is not held)
         const stacks = kstack.inUse();
         const in_use = heap.stats().bytes_in_use;
         if (vmm.createAddressSpace()) |r| {
@@ -2079,6 +2084,8 @@ pub fn memoryExhaustion() u32 {
         } else |e| {
             if (e != error.OutOfMemory) failed = 22;
         }
+        // The names looked up on the way are a cache's, let go of.
+        if (name_cache.get()) |c| c.clear();
         if (kstack.inUse() != stacks or heap.stats().bytes_in_use != in_use) failed = 23;
         if (pmm.free_pages != 0) failed = 24;
         // One stack's worth short of a kernel stack: the pages it did get go back.

@@ -339,6 +339,9 @@ pub const Fs = struct {
     /// walk of the path; null if it is not a file (any more), and the VFS
     /// then asks `lookup`. Null: `lookup` is asked.
     node_of: ?*const fn (ctx: *anyopaque, handle: u64, path: []const u8) ?Node = null,
+    /// Names are found without regard to the case of ASCII letters (FAT32):
+    /// the cache of names keeps one entry for every spelling.
+    fold_case: bool = false,
 };
 
 /// What a name is, as a filesystem says it (`Fs.what`).
@@ -356,6 +359,12 @@ pub const What = struct {
 /// none. For a filesystem made of others (`fs/subtree.zig`) too.
 pub fn whatIn(fs: *const Fs, path: []const u8, out: *What, target: []u8) void {
     if (fs.what) |f| return f(fs.ctx, path, out, target);
+    whatByCalls(fs, path, out, target);
+}
+
+/// `whatIn` of a filesystem without `what`, in a frame of its own (under
+/// a walk, `whatIn`'s is under the filesystem's).
+noinline fn whatByCalls(fs: *const Fs, path: []const u8, out: *What, target: []u8) void {
     out.* = .{ .kind = .none };
     if (path.len == 1) {
         out.kind = .directory;
@@ -365,10 +374,7 @@ pub fn whatIn(fs: *const Fs, path: []const u8, out: *What, target: []u8) void {
         out.* = .{ .kind = .symlink, .target_len = n };
         return;
     };
-    if (fs.is_dir) |f| if (f(fs.ctx, path)) {
-        out.kind = .directory;
-        return;
-    };
+    // (In the order `syscall.named` asked them before there was a cache.)
     if (fs.fifo_at) |f| if (f(fs.ctx, path)) |id| {
         out.* = .{ .kind = .fifo, .fifo = id };
         return;
@@ -376,7 +382,11 @@ pub fn whatIn(fs: *const Fs, path: []const u8, out: *What, target: []u8) void {
     if (fs.lookup(fs.ctx, path)) |node| {
         release(&node);
         out.kind = .file;
+        return;
     }
+    if (fs.is_dir) |f| if (f(fs.ctx, path)) {
+        out.kind = .directory;
+    };
 }
 
 /// What `statfs` says of a filesystem on a disk.
@@ -670,63 +680,102 @@ const Answer = struct {
 /// says is kept, unless a change of a name began meanwhile). A link's
 /// target is copied into `target` as far as it fits (its whole length in
 /// `out.w.target_len`).
+///
+/// (Its frame, and `missed`'s, are under the filesystem's when it is
+/// asked, the deepest place a path walk goes: both are kept small, the
+/// walk's state in a `Walk`, the looking in the cache in `walkCached`.)
 fn whatAt(at: *const At, target: []u8, out: *Answer) void {
     out.* = .{};
-    const rest = at.rest;
-    if (rest.len == 1) {
+    if (at.rest.len == 1) {
         out.w.kind = .directory; // the filesystem's root
         return;
     }
-    const nc = names orelse return whatIn(at.fs(), rest, &out.w, target);
-    const slot = at.slot;
-    const seen = slot.gen.load(.acquire);
-    if (slot.changing.load(.acquire) != 0) return whatIn(at.fs(), rest, &out.w, target);
-    out.seen = seen;
-    var parent = slot.instance;
-    var start: usize = 1;
+    var walk: Walk = .{ .parent = at.slot.instance, .start = 1, .seen = at.slot.gen.load(.acquire) };
+    if (names == null or at.slot.changing.load(.acquire) != 0) return whatIn(at.fs(), at.rest, &out.w, target);
+    out.seen = walk.seen;
+    while (true) switch (walkCached(at, target, &walk, out)) {
+        .done => return,
+        .miss => if (!missed(at, target, &walk, out)) return,
+        .whole => return whatIn(at.fs(), at.rest, &out.w, target),
+    };
+}
+
+/// Where a walk through the cache is: the directory's entry, where the
+/// next name starts in the path, and the mount's change count it began
+/// with.
+const Walk = struct { parent: u64, start: usize, seen: u64 };
+
+/// What `walkCached` came to: the answer is in `out`; the next name is
+/// not in the cache (`missed`); or the whole path is the filesystem's to
+/// say.
+const Step = enum { done, miss, whole };
+
+/// The names of `at.rest` from `walk.start` on, as far as the cache has
+/// them.
+noinline fn walkCached(at: *const At, target: []u8, walk: *Walk, out: *Answer) Step {
+    const nc = names.?;
+    const rest = at.rest;
     while (true) {
-        const end = std.mem.indexOfScalarPos(u8, rest, start, '/') orelse rest.len;
+        const end = std.mem.indexOfScalarPos(u8, rest, walk.start, '/') orelse rest.len;
         const last = end == rest.len;
-        const name = rest[start..end];
-        var w: What = .{};
-        var id: ?u64 = null;
-        if (nc.find(nc.ctx, parent, name, if (last) target else &.{})) |info| {
-            w = .{ .kind = info.kind, .handle = info.handle, .fifo = info.fifo, .target_len = info.target_len orelse 0 };
-            id = info.id;
+        const info = nc.find(nc.ctx, walk.parent, rest[walk.start..end], at.fs().fold_case, if (last) target else &.{}) orelse return .miss;
+        if (last) {
             // A link kept without its target, which is wanted now: asked
             // again, and kept with it.
-            if (last and info.kind == .symlink and info.target_len == null and target.len != 0) id = missed(nc, at, end, parent, target, seen, &w);
-        } else id = missed(nc, at, end, parent, if (last) target else &.{}, seen, &w);
-        if (last) {
-            out.w = w;
-            return;
+            if (info.kind == .symlink and info.target_len == null and target.len != 0) return .miss;
+            out.w = .{ .kind = info.kind, .handle = info.handle, .fifo = info.fifo, .target_len = info.target_len orelse 0 };
+            return .done;
         }
-        switch (w.kind) {
-            .directory => parent = id orelse return whatIn(at.fs(), rest, &out.w, target),
+        switch (info.kind) {
+            .directory => {
+                walk.parent = info.id;
+                walk.start = end + 1;
+            },
             // Nothing on the way: nothing at the end.
             .none => {
                 out.w = .{ .kind = .none };
-                return;
+                return .done;
             },
-            // A file on the way, or what could not be read: the filesystem
-            // says what the whole path is (`ENOTDIR` is the caller's).
-            else => return whatIn(at.fs(), rest, &out.w, target),
+            // A file on the way: the filesystem says what the whole path
+            // is (`ENOTDIR` is the caller's).
+            else => return .whole,
         }
-        start = end + 1;
     }
 }
 
-/// For `whatAt`: the name ending at `end` of `at.rest` was not in the
+/// For `whatAt`: the name at `walk.start` of `at.rest` was not in the
 /// cache (or not all of it). What its filesystem says of the path up to
-/// it, into `w`, kept as the name `at.rest[..end]`'s last part in
-/// `parent`; the id of its entry, or null if nothing was kept.
-noinline fn missed(nc: names_core.Interface, at: *const At, end: usize, parent: u64, target: []u8, seen: u64, w: *What) ?u64 {
-    const prefix = at.rest[0..end];
-    whatIn(at.fs(), prefix, w, target);
-    const name = prefix[std.mem.lastIndexOfScalar(u8, prefix, '/').? + 1 ..];
+/// it is kept, and the walk goes on past it (true), or the answer is in
+/// `out` (false).
+noinline fn missed(at: *const At, target: []u8, walk: *Walk, out: *Answer) bool {
+    const end = std.mem.indexOfScalarPos(u8, at.rest, walk.start, '/') orelse at.rest.len;
+    const last = end == at.rest.len;
+    const t = if (last) target else target[0..0];
+    whatIn(at.fs(), at.rest[0..end], &out.w, t);
+    const id = keep(at, walk, end, t, &out.w);
+    if (last) return false;
+    switch (out.w.kind) {
+        .directory => if (id) |i| {
+            walk.parent = i;
+            walk.start = end + 1;
+            return true;
+        },
+        .none => return false,
+        else => {},
+    }
+    // A file on the way, what could not be read, or a directory not kept.
+    whatIn(at.fs(), at.rest, &out.w, target);
+    return false;
+}
+
+/// What `missed` found of the name ending at `end`, kept in the cache;
+/// its entry's id, or null.
+noinline fn keep(at: *const At, walk: *const Walk, end: usize, target: []u8, w: *const What) ?u64 {
+    const nc = names.?;
+    const name = at.rest[walk.start..end];
     const whole = w.kind == .symlink and target.len != 0 and w.target_len <= target.len;
     const found: names_core.Found = .{ .kind = w.kind, .handle = w.handle, .fifo = w.fifo, .target = if (whole) target[0..w.target_len] else null };
-    return nc.insert(nc.ctx, parent, name, &found, &at.slot.gen, seen);
+    return nc.insert(nc.ctx, walk.parent, name, at.fs().fold_case, &found, &at.slot.gen, walk.seen);
 }
 
 /// What `path` names, for a caller that would otherwise ask whether it is
@@ -762,15 +811,20 @@ pub fn lookup(path: []const u8) ?Node {
         .unknown => return at.fs().lookup(at.fs().ctx, at.rest),
         else => return null,
     }
-    if (a.w.handle != 0) if (at.fs().node_of) |node_of| if (a.seen) |seen| {
-        if (node_of(at.fs().ctx, a.w.handle, at.rest)) |node| {
-            // Taken only if no change of a name began since the walk did:
-            // the handle may be another file's after one.
-            if (at.slot.changing.load(.acquire) == 0 and at.slot.gen.load(.acquire) == seen) return node;
-            release(&node);
-        }
-    };
+    if (a.w.handle != 0 and a.seen != null and at.fs().node_of != null) {
+        if (nodeByHandle(&at, &a)) |node| return node;
+    }
     return at.fs().lookup(at.fs().ctx, at.rest);
+}
+
+/// The node of the file `a` found, by its handle; null if it is not a file
+/// any more, or a change of a name began since the walk did (the handle
+/// may be another file's after one).
+noinline fn nodeByHandle(at: *const At, a: *const Answer) ?Node {
+    const node = at.fs().node_of.?(at.fs().ctx, a.w.handle, at.rest) orelse return null;
+    if (at.slot.changing.load(.acquire) == 0 and at.slot.gen.load(.acquire) == a.seen.?) return node;
+    release(&node);
+    return null;
 }
 
 /// Whether a mount lies below `path` (not at it).
@@ -809,8 +863,8 @@ fn forget(at: *const At, rest: []const u8) void {
     while (true) {
         const end = std.mem.indexOfScalarPos(u8, rest, start, '/') orelse rest.len;
         const name = rest[start..end];
-        if (end == rest.len) return nc.remove(nc.ctx, parent, name);
-        const info = nc.find(nc.ctx, parent, name, &.{}) orelse return;
+        if (end == rest.len) return nc.remove(nc.ctx, parent, name, at.fs().fold_case);
+        const info = nc.find(nc.ctx, parent, name, at.fs().fold_case, &.{}) orelse return;
         if (info.kind != .directory) return;
         parent = info.id;
         start = end + 1;

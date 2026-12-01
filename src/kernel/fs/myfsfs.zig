@@ -382,6 +382,8 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         .meta_of = metaOf,
         .busy = blockfs.busy,
         .statfs = statfs,
+        .what = what,
+        .node_of = nodeOf,
     };
     if (!v.read_only) {
         fs.create = create;
@@ -842,6 +844,65 @@ fn withPending(out: *vfs.Meta, fo: ?*const filemap.FileObject) void {
     if (t == 0) return;
     out.mtime = @max(out.mtime, t);
     out.ctime = @max(out.ctime, t);
+}
+
+/// `vfs.Fs.what`: what `path` names, its inode number as the handle.
+fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    out.* = .{};
+    const ino = switch (v.names.get(path)) {
+        .value => |known| known.*,
+        .nothing => {
+            out.kind = .none;
+            return;
+        },
+        .unknown => v.vol.resolve(path) catch |e| {
+            // (Only what the volume says is not there: a failure is told
+            // every time.)
+            if (e == error.NotFound or e == error.NotDirectory) {
+                v.names.put(path, null);
+                out.kind = .none;
+            }
+            return;
+        },
+    };
+    v.names.put(path, &ino);
+    whatOf(v, ino, out, target);
+}
+
+/// The rest of `what` once the path is resolved, in a frame of its own
+/// (the inode is not on the stack while the lookup goes deep).
+noinline fn whatOf(v: *Volume, ino: u64, out: *vfs.What, target: []u8) void {
+    var i: myfs.Inode = undefined;
+    v.vol.statInto(ino, &i) catch return;
+    out.handle = ino;
+    switch (i.fileType()) {
+        .file => out.kind = .file,
+        .directory => out.kind = .directory,
+        .symlink => {
+            out.target_len = v.vol.readlink(ino, target) catch return;
+            out.kind = .symlink;
+        },
+        .fifo, .socket => {
+            out.fifo = fifoOf(v, ino) orelse return;
+            out.kind = .fifo;
+        },
+        .char_device, .block_device => out.kind = .other,
+    }
+}
+
+/// `vfs.Fs.node_of`: the node of the file inode `ino`, without a walk.
+fn nodeOf(ctx: *anyopaque, ino: u64, _: []const u8) ?vfs.Node {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    var i: myfs.Inode = undefined;
+    v.vol.statInto(ino, &i) catch return null;
+    if (i.fileType() != .file) return null;
+    const bytes = if (objectIn(v, ino)) |fo| fo.size.load(.acquire) else i.size;
+    return nodeFor(v, ino, bytes);
 }
 
 fn isDir(ctx: *anyopaque, path: []const u8) bool {

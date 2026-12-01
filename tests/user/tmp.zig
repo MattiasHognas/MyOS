@@ -407,6 +407,34 @@ pub fn main() noreturn {
         expect(call1(Sys.unlink, "src") == 0 and call1(Sys.unlink, "dst") == 0, 162);
     }
 
+    // --- Names asked again after each change (the kernel keeps what it
+    // was told of each name, missing ones too: every change is seen).
+    {
+        expect(stat("cache") == null and stat("cache/x") == null, 200); // missing, kept so
+        expect(call1(Sys.mkdir, "cache") == 0 and stat("cache").?.mode & S.IFMT == S.IFDIR, 201);
+        expect(stat("cache/x") == null, 202);
+        put("cache/x", "one");
+        expect(stat("cache/x").?.size == 3, 203);
+        // A directory renamed: what is in it under the new name only.
+        expect(rename("cache", "cache2") == 0 and stat("cache") == null and stat("cache/x") == null, 204);
+        expect(stat("cache2/x").?.size == 3, 205);
+        // A new directory of the old name has nothing of the old one's.
+        expect(call1(Sys.mkdir, "cache") == 0 and stat("cache/x") == null, 206);
+        // A file renamed over another; removed; a link where it was.
+        put("cache/y", "two!");
+        expect(rename("cache/y", "cache2/x") == 0 and stat("cache/y") == null and stat("cache2/x").?.size == 4, 207);
+        expect(call1(Sys.unlink, "cache2/x") == 0 and stat("cache2/x") == null, 208);
+        expect(lib.syscall(Sys.symlink, @intFromPtr("../cache"), @intFromPtr("cache2/x"), 0) == 0, 209);
+        expect(stat("cache2/x").?.mode & S.IFMT == S.IFDIR, 210); // followed
+        expect(call1(Sys.unlink, "cache2/x") == 0 and stat("cache2/x") == null, 211);
+        // A directory removed and made again is empty.
+        expect(call1(Sys.rmdir, "cache2") == 0 and stat("cache2/x") == null and stat("cache2") == null, 212);
+        expect(call1(Sys.mkdir, "cache2") == 0 and stat("cache2/x") == null, 213);
+        expect(call1(Sys.rmdir, "cache2") == 0 and call1(Sys.rmdir, "cache") == 0, 214);
+        // A file on the way: not a directory.
+        expect(lib.syscall(Sys.stat, @intFromPtr("hello/x"), @intFromPtr(&st), 0) == lib.err(.NOTDIR), 215);
+    }
+
     // --- And away with all of it.
     expect(call1(Sys.unlink, "hello") == 0 and call1(Sys.unlink, "moved/a") == 0, 110);
     expect(call1(Sys.unlink, "moved/deeper/b") == 0 and call1(Sys.unlink, "moved/deeper/other") == 0, 111);

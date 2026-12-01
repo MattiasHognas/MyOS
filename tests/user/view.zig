@@ -31,6 +31,12 @@ fn stat(path: [*:0]const u8) u64 {
     return lib.syscall(Sys.stat, @intFromPtr(path), @intFromPtr(&st), 0);
 }
 
+/// `lstat`: the link itself.
+fn lstat(path: [*:0]const u8) u64 {
+    var st: abi.Stat = undefined;
+    return lib.syscall6(Sys.newfstatat, AT_FDCWD, @intFromPtr(path), @intFromPtr(&st), abi.AT_SYMLINK_NOFOLLOW, 0, 0);
+}
+
 fn openAt(dir: u64, path: [*:0]const u8, flags: u64) u64 {
     return lib.syscall6(Sys.openat, dir, @intFromPtr(path), flags, 0o644, 0, 0);
 }
@@ -77,6 +83,8 @@ var up_buf: [80]u8 = undefined;
 var sock_out_buf: [48]u8 = undefined;
 var sock_in_buf: [64]u8 = undefined;
 var made_buf: [48]u8 = undefined;
+var cold_buf: [64]u8 = undefined;
+var late_buf: [64]u8 = undefined;
 
 /// `call` (`bind` or `connect`) of the Unix-domain socket `fd` with the
 /// path `path`.
@@ -102,9 +110,16 @@ pub fn main() noreturn {
     const sock_out = z(&sock_out_buf, "/tmp/view-sock-{d}", .{pid});
     const sock_in = z(&sock_in_buf, "/tmp/view-{d}/sock", .{pid});
     const made = z(&made_buf, "/tmp/view-made-{d}", .{pid});
+    const cold = z(&cold_buf, "/tmp/view-{d}/cold", .{pid});
+    const late = z(&late_buf, "/tmp/view-{d}/late", .{pid});
     expect(lib.syscall(Sys.mkdir, @intFromPtr(dir), 0o755, 0) == 0, 1);
     _ = lib.close(openAt(AT_FDCWD, inside, abi.O.WRONLY | abi.O.CREAT));
     expect(lib.syscall(Sys.symlink, @intFromPtr("/etc/motd"), @intFromPtr(link), 0) == 0, 2);
+    // The link followed once here, so that the cache of names has it and
+    // its target (warm); another into what the child will not see, never
+    // followed (cold).
+    expect(stat(link) == 0, 48);
+    expect(lib.syscall(Sys.symlink, @intFromPtr("/bin/sh"), @intFromPtr(cold), 0) == 0, 49);
     // A directory opened before the view is narrowed: a capability.
     const etc = openAt(AT_FDCWD, "/etc", abi.O.RDONLY | abi.O.DIRECTORY);
     expect(!lib.isError(etc), 3);
@@ -133,6 +148,16 @@ pub fn main() noreturn {
         // Neither a link nor `..` leads out.
         expect(openAt(AT_FDCWD, link, abi.O.RDONLY) == lib.err(.NOENT), 19);
         expect(openAt(AT_FDCWD, up, abi.O.RDONLY | abi.O.CREAT) == lib.err(.NOENT), 20);
+        // The same, asked again and again, with the names in the cache:
+        // the view is asked of the path the link leads to every time, the
+        // cache only says what is there. The links themselves are inside.
+        for (0..3) |_| {
+            expect(openAt(AT_FDCWD, link, abi.O.RDONLY) == lib.err(.NOENT) and stat(link) == lib.err(.NOENT), 50);
+            expect(openAt(AT_FDCWD, cold, abi.O.RDONLY) == lib.err(.NOENT) and stat(cold) == lib.err(.NOENT), 51);
+            expect(lstat(link) == 0 and lstat(cold) == 0, 52);
+        }
+        // A name that is not there, kept as missing.
+        expect(stat(late) == lib.err(.NOENT), 53);
         // The directory opened before: what is beneath it, and not above.
         const motd = openAt(etc, "motd", abi.O.RDONLY);
         expect(!lib.isError(motd), 21);
@@ -176,6 +201,12 @@ pub fn main() noreturn {
     expect(status == 0, if (status & 0x7F == 0) @as(u64, @intCast((status >> 8) & 0xFF)) else 30);
     // The parent is not touched.
     expect(stat("/etc/motd") == 0 and stat("/bin/sh") == 0, 31);
+    // What the child was refused is there for the parent, through the
+    // links too; and the name it found missing, once made, is there.
+    expect(stat(link) == 0 and stat(cold) == 0, 54);
+    _ = lib.close(openAt(AT_FDCWD, late, abi.O.WRONLY | abi.O.CREAT));
+    expect(stat(late) == 0 and lib.syscall(Sys.unlink, @intFromPtr(late), 0, 0) == 0 and stat(late) == lib.err(.NOENT), 55);
+    expect(lib.syscall(Sys.unlink, @intFromPtr(cold), 0, 0) == 0, 56);
     expect(stat(sock_out) == 0 and stat(made) == lib.err(.NOENT), 46);
     _ = lib.close(listening);
     expect(lib.syscall(Sys.unlink, @intFromPtr(sock_out), 0, 0) == 0, 47);

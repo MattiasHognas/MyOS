@@ -278,6 +278,8 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         .owner_of = ownerOf,
         .busy = blockfs.busy,
         .statfs = statfs,
+        .what = what,
+        .fold_case = true,
     };
     if (!v.read_only) {
         fs.create = create;
@@ -530,6 +532,22 @@ fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
     lookupCached(v, path, &e) catch return null;
     if (e.kind != .file) return null;
     return nodeFor(v, &e);
+}
+
+/// `vfs.Fs.what`: a file or a directory, or nothing (FAT has no links,
+/// FIFOs or devices). No handle: a node is `lookup`'s.
+fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, _: []u8) void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    out.* = .{};
+    var e: fat32.Entry = undefined;
+    lookupCached(v, path, &e) catch |err| {
+        // A read that failed, or damage, is not kept: `unknown`.
+        if (err == error.NotFound or err == error.NotDirectory) out.kind = .none;
+        return;
+    };
+    out.kind = if (e.kind == .directory) .directory else .file;
 }
 
 fn isDir(ctx: *anyopaque, path: []const u8) bool {
