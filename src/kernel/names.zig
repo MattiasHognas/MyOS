@@ -1,0 +1,110 @@
+//! The VFS's cache of names in the kernel: `names_core.zig`'s cache with
+//! the kernel's locks, read sections, heap and memory, given to the VFS
+//! at boot (`init`).
+//!
+//! A read section is interrupts off and the CPU's count of read sections
+//! up by one (odd while it is in one, `counts`); `synchronize` waits for
+//! every CPU whose count it finds odd to change it. A read section only
+//! walks a hash chain and copies an entry, so the wait is short. The
+//! group locks are spinlocks of rank `name_cache`, taken with no other
+//! lock held.
+//!
+//! The cache holds at most one entry for every 8 KiB of memory (an entry
+//! is 64 bytes and its name: about 1% of memory at most; 131 072
+//! names with 1 GiB), and lets half of them go at once when memory is
+//! short (below the page cache's low watermark), as the page cache lets
+//! its clean pages go.
+
+const std = @import("std");
+const core = @import("names_core.zig");
+const vfs = @import("vfs.zig");
+const heap = @import("heap.zig");
+const pmm = @import("pmm.zig");
+const pagecache = @import("pagecache.zig");
+const SpinLock = @import("sync/spinlock.zig").SpinLock;
+const cpu = @import("../arch/x86_64/cpu.zig");
+const percpu = @import("../arch/x86_64/percpu.zig");
+
+const log = std.log.scoped(.names);
+
+/// Each CPU's count of read sections, a cache line each.
+const Count = struct {
+    n: std.atomic.Value(u64) align(64) = .init(0),
+};
+var counts: [percpu.MAX_CPUS]Count = @splat(.{});
+
+/// Free pages below which memory is short: the page cache's watermark.
+var low_free: usize = 0;
+
+const Env = struct {
+    pub const Lock = struct {
+        lock: SpinLock = .{ .rank = .name_cache },
+        pub const Held = SpinLock.Held;
+        pub fn acquire(l: *Lock) Held {
+            return l.lock.acquire();
+        }
+        pub fn release(l: *Lock, held: Held) void {
+            l.lock.release(held);
+        }
+    };
+
+    pub const Token = struct { flags: u64, cpu: u32 };
+
+    pub fn readBegin() Token {
+        const flags = cpu.saveAndDisableInterrupts();
+        const id: u32 = if (percpu.currentIfReady()) |c| c.id else 0;
+        _ = counts[id].n.fetchAdd(1, .seq_cst);
+        return .{ .flags = flags, .cpu = id };
+    }
+
+    pub fn readEnd(t: Token) void {
+        _ = counts[t.cpu].n.fetchAdd(1, .release);
+        cpu.restoreInterrupts(t.flags);
+    }
+
+    pub fn synchronize() void {
+        const n = @max(percpu.count(), 1);
+        for (counts[0..n]) |*c| {
+            const v = c.n.load(.seq_cst);
+            if (v & 1 == 0) continue;
+            while (c.n.load(.acquire) == v) std.atomic.spinLoopHint();
+        }
+    }
+
+    pub fn allocator() std.mem.Allocator {
+        return heap.allocator;
+    }
+
+    pub fn memoryLow() bool {
+        return @atomicLoad(usize, &pmm.free_pages, .monotonic) < low_free;
+    }
+};
+
+pub const Cache = core.Cache(Env);
+
+var cache: Cache = undefined;
+var ready = false;
+
+/// Bytes of memory for each entry the cache may hold.
+const BYTES_PER_ENTRY = 8192;
+
+/// Make the cache and have the VFS walk paths through it. Once, at boot,
+/// before the first filesystem is mounted. Without memory for it, paths
+/// are walked by the filesystems, as without a cache.
+pub fn init() void {
+    const total = pmm.totalPages();
+    low_free = pagecache.defaultLimits().low_free;
+    const limit = total * pmm.PAGE_SIZE / BYTES_PER_ENTRY;
+    cache.init(limit) catch {
+        log.warn("no memory for the cache of names: paths are walked by the filesystems", .{});
+        return;
+    };
+    ready = true;
+    vfs.useNames(cache.interface());
+    log.debug("cache of names: at most {d} names, {d} chains", .{ limit, cache.chains.len });
+}
+
+/// The cache, for tests and statistics; null before `init`.
+pub fn get() ?*Cache {
+    return if (ready) &cache else null;
+}

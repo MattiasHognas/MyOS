@@ -190,6 +190,14 @@ only when no call uses it and the filesystem is not busy (`Fs.busy`: a
 file of it open), in one atomic step. Any filesystem can be unmounted that
 way, myfs too. A filesystem on a disk gives inode numbers that stay the
 same (`Node.ino`) and reads that can fail (`Ops.read_checked`, `EIO`).
+A path is walked a name at a time through the VFS's cache of names
+(Linux's dentry cache: `names_core.zig`, `names.zig`): what each name in
+each directory was when its filesystem was last asked, missing names
+too, with links' targets; a filesystem is asked only about a name the
+cache does not have (`Fs.what`), and for a file's node by the handle the
+cache kept (`Fs.node_of`). Lookups in it take no lock; every change of a
+name goes through the VFS, which removes the entries it changes. A
+process's view is checked on the paths, before the cache is asked.
 Read: `src/kernel/vfs.zig`, and for each part:
 
 - the initrd: `src/kernel/fs/tarfs.zig`, its archive format `fs/tar.zig`;

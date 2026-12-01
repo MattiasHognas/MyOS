@@ -172,6 +172,8 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         .owner_of = ownerOf,
         .meta_of = metaOf,
         .busy = blockfs.busy,
+        .what = what,
+        .node_of = nodeOf,
     };
 }
 
@@ -383,6 +385,67 @@ fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
         return null;
     }
     return .{ .size = f.inode.size, .ctx = @intFromPtr(f), .ops = &ops, .ino = f.inode.nid + 1 };
+}
+
+/// `vfs.Fs.what`: what `path` names, its nid plus one as the handle.
+fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    whatLocked(v, path, out, target);
+}
+
+/// `what` with the volume locked, in a frame of its own (the inode).
+noinline fn whatLocked(v: *Volume, path: []const u8, out: *vfs.What, target: []u8) void {
+    out.* = .{};
+    var ino: erofs.Inode = undefined;
+    switch (v.names.get(path)) {
+        .value => |known| ino = known.*,
+        .nothing => {
+            out.kind = .none;
+            return;
+        },
+        .unknown => {
+            v.vol.lookupInto(path, &ino) catch |e| {
+                // A read that failed, or damage, is not kept: `unknown`.
+                if (e == error.NotFound or e == error.NotDirectory) {
+                    v.names.put(path, null);
+                    out.kind = .none;
+                }
+                return;
+            };
+            v.names.put(path, &ino);
+        },
+    }
+    out.handle = ino.nid + 1;
+    switch (ino.kind) {
+        .file => out.kind = .file,
+        .directory => out.kind = .directory,
+        .symlink => {
+            out.target_len = v.vol.readLink(&ino, target) catch return;
+            out.kind = .symlink;
+        },
+        else => out.kind = .other,
+    }
+}
+
+/// `vfs.Fs.node_of`: the node of the file whose nid is `handle - 1`.
+fn nodeOf(ctx: *anyopaque, handle: u64, _: []const u8) ?vfs.Node {
+    const v = volumeOf(ctx);
+    const f = Files.make(&v.common) orelse return null;
+    f.object = null;
+    const ok = blk: {
+        v.common.lock.lock();
+        defer v.common.lock.unlock();
+        v.vol.inode(handle - 1, &f.inode) catch break :blk false;
+        break :blk f.inode.kind == .file;
+    };
+    if (!ok) {
+        const node: vfs.Node = .{ .size = 0, .ctx = @intFromPtr(f), .ops = &ops };
+        releaseFile(&node);
+        return null;
+    }
+    return .{ .size = f.inode.size, .ctx = @intFromPtr(f), .ops = &ops, .ino = handle };
 }
 
 fn isDir(ctx: *anyopaque, path: []const u8) bool {

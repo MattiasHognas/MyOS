@@ -29,6 +29,11 @@ pub const Rank = enum(u8) {
     /// index"): taken inside the cache's lock to change a chain, or alone
     /// by a read of cached pages to find and pin a page.
     cached_index,
+    /// A group of the VFS's cache of names (`names_core.zig`): taken
+    /// with no other lock held, by a walk putting in what a filesystem
+    /// said, a change removing an entry, and eviction; nothing is
+    /// allocated or freed under it. Lookups take no lock.
+    name_cache,
     /// The FIFO table (`fifo.zig`): taken before a pipe's lock.
     fifo_table,
     /// Which epoll watches are on which open file (`epoll.zig`): taken by

@@ -1,0 +1,52 @@
+# samples 19
+# count percent function
+6 31.6 kernel.thread.idleOnce
+3 15.8 kernel.syscall.sysWrite
+2 10.5 kernel.heap.alloc
+1 5.3 kernel.thread.firstRun
+1 5.3 kernel.vfs.resolve
+1 5.3 kernel.names_core.Cache(kernel.names.Env).findOpaque
+1 5.3 kernel.sync.mutex.Mutex.lock
+1 5.3 kernel.pagecache_core.Cache(kernel.pagecache.Env).readPlain
+1 5.3 kernel.fs.blockfs.Cached.devRead
+1 5.3 memcpy
+1 5.3 [user]
+# count address
+4 kernel.thread.idleOnce+0x141
+3 kernel.syscall.sysWrite+0x3c1
+2 kernel.thread.idleOnce+0x16c
+1 kernel.vfs.resolve+0x48
+1 kernel.sync.mutex.Mutex.lock+0xe3
+1 kernel.thread.firstRun+0xd3
+1 kernel.heap.alloc+0x2c4
+1 kernel.heap.alloc+0x303
+1 kernel.pagecache_core.Cache(kernel.pagecache.Env).readPlain+0x2e3
+1 kernel.names_core.Cache(kernel.names.Env).findOpaque+0x409
+1 kernel.fs.blockfs.Cached.devRead+0x0
+1 memcpy+0xd6
+# samples 19
+# count percent function
+5 26.3 kernel.thread.idleOnce
+3 15.8 kernel.vfs.resolve
+3 15.8 kernel.syscall.sysWrite
+2 10.5 kernel.sync.mutex.Mutex.unlock
+1 5.3 kernel.vfs.lookup
+1 5.3 kernel.thread.firstRun
+1 5.3 kernel.vfs.walkCached
+1 5.3 kernel.fs.blockfs.diskRead
+1 5.3 kernel.pagecache_core.Cache(kernel.pagecache.Env).readPlain
+1 5.3 kernel.pagecache_core.DeviceBacking(kernel.block.device.Device).size
+# count address
+3 kernel.thread.idleOnce+0x16c
+3 kernel.syscall.sysWrite+0x3c1
+2 kernel.sync.mutex.Mutex.unlock+0xd8
+2 kernel.thread.idleOnce+0x141
+1 kernel.vfs.walkCached+0xe3
+1 kernel.vfs.resolve+0x6d
+1 kernel.vfs.resolve+0x93
+1 kernel.vfs.resolve+0x190
+1 kernel.fs.blockfs.diskRead+0x1
+1 kernel.thread.firstRun+0xd3
+1 kernel.vfs.lookup+0x116
+1 kernel.pagecache_core.Cache(kernel.pagecache.Env).readPlain+0xbd
+1 kernel.pagecache_core.DeviceBacking(kernel.block.device.Device).size+0x4

@@ -102,7 +102,7 @@ const Path = struct {
     directory_wanted: bool,
 
     fn deinit(self: *Path) void {
-        heap.allocator.free(self.storage);
+        putPathBuffer(self.storage);
     }
 
     const Result = union(enum) { path: Path, fail: u64 };
@@ -173,7 +173,7 @@ const Path = struct {
 
     fn fromFollowing(dirfd: u64, ptr: u64, follow_last: bool) Result {
         const p = thread.current().process orelse return .{ .fail = err(.NOSYS) };
-        const storage = heap.allocator.alloc(u8, 3 * abi.PATH_MAX) catch return .{ .fail = err(.NOMEM) };
+        const storage = getPathBuffer() orelse return .{ .fail = err(.NOMEM) };
         const raw_buf = storage[0..abi.PATH_MAX];
         // One byte less than the buffer: a path is at most `PATH_MAX - 1`
         // bytes, so that it fits a buffer of `PATH_MAX` with its NUL.
@@ -204,10 +204,55 @@ const Path = struct {
             if (!reach.allows(text)) break :blk err(.NOENT);
             return .{ .path = .{ .storage = storage, .text = text, .directory_wanted = directory_wanted } };
         };
-        heap.allocator.free(storage);
+        putPathBuffer(storage);
         return .{ .fail = fail };
     }
 };
+
+/// The bytes of a `Path`'s buffers: three of `PATH_MAX`.
+const PATH_BUFFER = 3 * abi.PATH_MAX;
+
+/// A `Path`'s buffer kept for the next one, one a CPU (Linux's
+/// `names_cache`): 12 KiB is a large block of the heap, cut from its
+/// first-fit list under the heap's one lock, which every system call that
+/// takes a path took twice, on every CPU. Taken and put back by an atomic
+/// swap on the slot of the CPU the caller is on (any slot is right: a
+/// thread moved meanwhile puts it back on another CPU's).
+var path_buffers: [percpu.MAX_CPUS]std.atomic.Value(?*[PATH_BUFFER]u8) align(64) = @splat(.init(null));
+
+fn pathSlot() *std.atomic.Value(?*[PATH_BUFFER]u8) {
+    const id: usize = if (percpu.currentIfReady()) |c| c.id else 0;
+    return &path_buffers[id];
+}
+
+/// A buffer for a `Path`: the one this CPU keeps, or a new one; null
+/// without memory.
+fn getPathBuffer() ?[]u8 {
+    const flags = cpu.saveAndDisableInterrupts();
+    const kept = pathSlot().swap(null, .acquire);
+    cpu.restoreInterrupts(flags);
+    if (kept) |b| return b;
+    const b = heap.allocator.alloc(u8, PATH_BUFFER) catch return null;
+    return b;
+}
+
+/// The buffer of a `Path` done with: kept for the next one if this CPU
+/// keeps none, else given back.
+fn putPathBuffer(storage: []u8) void {
+    const b: *[PATH_BUFFER]u8 = storage[0..PATH_BUFFER];
+    const flags = cpu.saveAndDisableInterrupts();
+    const kept = pathSlot().cmpxchgStrong(null, b, .release, .monotonic) == null;
+    cpu.restoreInterrupts(flags);
+    if (!kept) heap.allocator.free(storage);
+}
+
+/// Every buffer kept given back to the heap: for tests that count what
+/// the kernel holds.
+pub fn dropPathBuffers() void {
+    for (&path_buffers) |*slot| {
+        if (slot.swap(null, .acquire)) |b| heap.allocator.free(b);
+    }
+}
 
 /// `myos_view(paths, count)` (MyOS's own): narrow the caller's view of the
 /// filesystem (`view.zig`) to the `count` absolute paths in the array at
@@ -1994,7 +2039,11 @@ fn named(path: []const u8) Named {
         .directory => .directory,
         .file => |f| .{ .generated = .{ .file = f.file, .pid = 0, .arg = f.arg } },
     };
-    if (vfs.isLink(path)) return .symlink;
+    // What the filesystem has there, asked once (through the cache of
+    // names): a link, a FIFO, a file or a directory, in that order of
+    // asking, with the devices before all but the link.
+    const fs_kind = vfs.kindOf(path);
+    if (fs_kind.kind == .symlink) return .symlink;
     if (std.mem.eql(u8, path, "/dev/null")) return .{ .device = .null_device };
     if (std.mem.eql(u8, path, "/dev/urandom") or std.mem.eql(u8, path, "/dev/random")) return .{ .device = .random_device };
     if (std.mem.eql(u8, std.mem.trimEnd(u8, path, "/"), "/dev")) return .directory;
@@ -2009,15 +2058,15 @@ fn named(path: []const u8) Named {
     if (std.mem.startsWith(u8, path, "/dev/")) {
         if (blk_registry.find(path["/dev/".len..])) |d| return .{ .block = d };
     }
-    if (vfs.fifoAt(path)) |id| return if (id & SOCKET_ENTRY != 0) .{ .socket = id } else .{ .fifo = id };
-    if (vfs.lookup(path)) |node| {
-        vfs.release(&node); // only asked whether it is there
-        return .file;
+    switch (fs_kind.kind) {
+        .fifo => return if (fs_kind.fifo & SOCKET_ENTRY != 0) .{ .socket = fs_kind.fifo } else .{ .fifo = fs_kind.fifo },
+        .file => return .file,
+        else => {},
     }
     // The resolver's configuration, unless the filesystem has a file of
     // its own there: made from what the network was told (`procfs.zig`).
     if (std.mem.eql(u8, path, "/etc/resolv.conf")) return .{ .generated = .{ .file = .resolv_conf, .pid = 0 } };
-    return if (vfs.isDirectory(path)) .directory else .none;
+    return if (fs_kind.kind == .directory or fs_kind.mount_below) .directory else .none;
 }
 
 /// The error for `path` (absolute), which names nothing: `ENOTDIR` if a
@@ -2090,20 +2139,24 @@ fn fileAt(path: []const u8) ?vfs.Node {
 /// What `stat` says about a directory.
 fn directoryStat(path: []const u8) abi.Stat {
     var st: abi.Stat = .{};
-    // Its own bits where they are kept (`/tmp`), else those of what
+    st.nlink = 2;
+    st.dev = 1;
+    st.ino = 2;
+    // All of it where the filesystem keeps it for directories (one on a
+    // disk), asked once.
+    var m: vfs.Meta = undefined;
+    if (vfs.metaAt(path, &m)) {
+        st.mode = abi.S.IFDIR;
+        metaStat(&st, &m);
+        return st;
+    }
+    // Else its own bits where they are kept (`/tmp`), else those of what
     // cannot be changed.
     st.mode = abi.S.IFDIR | @as(u32, vfs.modeOf(path) orelse 0o555);
     if (vfs.ownerOf(path)) |o| {
         st.uid = o[0];
         st.gid = o[1];
     }
-    st.nlink = 2;
-    st.dev = 1;
-    st.ino = 2;
-    // All of it where the filesystem keeps it for directories (an image
-    // on a disk: `fs/erofsfs.zig`).
-    var m: vfs.Meta = undefined;
-    if (vfs.metaAt(path, &m)) metaStat(&st, &m);
     return st;
 }
 
@@ -2560,14 +2613,14 @@ noinline fn statInto(what: *const Named, path: []const u8, flags: u64, out: *abi
     switch (what.*) {
         .none => return missing(path),
         .directory => statDirectoryInto(path, out),
-        .file => return statFileInto(path, out),
+        .file => return statFileInto(path, true, out),
         .generated, .device, .block, .ptmx, .controlling_tty => statOtherInto(what, out),
         .pts => |n| return statPtsInto(n, out),
         .fifo, .socket => |id| statFifoInto(path, id, out),
         // Only seen with AT_SYMLINK_NOFOLLOW: the link itself.
         .symlink => statLinkInto(path, out),
         .exe_link => {
-            if (flags & abi.AT_SYMLINK_NOFOLLOW == 0) return statFileInto(path, out);
+            if (flags & abi.AT_SYMLINK_NOFOLLOW == 0) return statFileInto(path, false, out);
             statOtherInto(what, out);
         },
     }
@@ -2610,8 +2663,10 @@ noinline fn statDirectoryInto(path: []const u8, out: *abi.Stat) void {
     out.* = directoryStat(path);
 }
 
-noinline fn statFileInto(path: []const u8, out: *abi.Stat) ?u64 {
-    const node = fileAt(path) orelse return err(.NOENT);
+/// `is_file`: `path` was found to name a file (`named`), which is not
+/// asked again; else it is (`/proc/self/exe`).
+noinline fn statFileInto(path: []const u8, is_file: bool, out: *abi.Stat) ?u64 {
+    const node = (if (is_file) vfs.lookup(path) else fileAt(path)) orelse return err(.NOENT);
     defer vfs.release(&node);
     fileStat(&node, out);
     return null;

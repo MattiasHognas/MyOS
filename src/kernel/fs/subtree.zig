@@ -101,6 +101,8 @@ noinline fn fill(out: *vfs.Fs, s: *Subtree) void {
         .busy = busy,
         .sync = sync,
         .statfs = statfs,
+        .what = what,
+        .node_of = nodeOf,
     };
 }
 
@@ -247,6 +249,37 @@ noinline fn aboveHas(s: *Subtree, dir: []const u8, name: []const u8) bool {
     text[at] = '/';
     @memcpy(text[at + 1 ..], name);
     return existsIn(s.upper, text);
+}
+
+/// `vfs.Fs.what`: what the volume has at `path`, else what the image has
+/// (a name the volume has as something else hides the image's). The
+/// volume's handles are kept (`nodeOf` gives them to it), the image's
+/// are not.
+fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
+    const s = of(ctx);
+    out.* = .{};
+    const up = above(s, path) orelse return;
+    defer drop(up);
+    vfs.whatIn(s.upper, up, out, target);
+    if (s.upper.node_of == null) out.handle = 0;
+    if (s.lower == null or (out.kind != .none and out.kind != .other)) return;
+    whatBelow(s, path, out, target);
+}
+
+noinline fn whatBelow(s: *Subtree, path: []const u8, out: *vfs.What, target: []u8) void {
+    const low = below(s, path) orelse return;
+    defer drop(low);
+    vfs.whatIn(s.lower.?, low, out, target);
+    out.handle = 0;
+}
+
+/// `vfs.Fs.node_of`: a handle the volume gave (`what`), given back to it.
+fn nodeOf(ctx: *anyopaque, handle: u64, path: []const u8) ?vfs.Node {
+    const s = of(ctx);
+    const f = s.upper.node_of orelse return null;
+    const up = above(s, path) orelse return null;
+    defer drop(up);
+    return f(s.upper.ctx, handle, up);
 }
 
 fn readLink(ctx: *anyopaque, path: []const u8, buf: []u8) ?usize {

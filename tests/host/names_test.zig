@@ -1,0 +1,692 @@
+//! Host tests for the VFS's cache of names (`src/kernel/names_core.zig`):
+//! keeping and finding names, links' targets, removal, a change racing an
+//! insert, the clock's eviction, shrinking, and lookups from several
+//! threads while others change the cache.
+
+const std = @import("std");
+/// (Through `vfs`, whose module it is part of.)
+const names = @import("vfs").names_core;
+
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+
+/// The host's environment: a spinning lock, read sections counted in one
+/// counter (`synchronize` waits for it to be 0: stricter than it needs
+/// to be, as it waits for sections begun after it too).
+pub const HostEnv = struct {
+    pub const Lock = struct {
+        flag: std.atomic.Value(bool) = .init(false),
+        pub const Held = void;
+        pub fn acquire(l: *Lock) Held {
+            while (l.flag.swap(true, .acquire)) std.atomic.spinLoopHint();
+        }
+        pub fn release(l: *Lock, _: Held) void {
+            l.flag.store(false, .release);
+        }
+    };
+
+    var readers: std.atomic.Value(usize) = .init(0);
+    pub var low: bool = false;
+    pub var syncs: usize = 0;
+
+    pub fn readBegin() void {
+        _ = readers.fetchAdd(1, .seq_cst);
+    }
+    pub fn readEnd(_: void) void {
+        _ = readers.fetchSub(1, .seq_cst);
+    }
+    pub fn synchronize() void {
+        syncs += 1;
+        while (readers.load(.seq_cst) != 0) std.atomic.spinLoopHint();
+    }
+    pub fn allocator() std.mem.Allocator {
+        return std.heap.page_allocator;
+    }
+    pub fn memoryLow() bool {
+        return low;
+    }
+};
+
+const Cache = names.Cache(HostEnv);
+
+/// A change count that never moves.
+var still: std.atomic.Value(u64) = .init(7);
+
+test "names: a name kept is found, with what it is; another is not" {
+    var c: Cache = undefined;
+    try c.init(1024);
+    defer c.deinit();
+    const id = c.insert(1, "etc", false, &.{ .kind = .directory, .handle = 42 }, &still, 7).?;
+    const got = c.find(1, "etc", false, &.{}).?;
+    try expectEqual(names.Kind.directory, got.kind);
+    try expectEqual(id, got.id);
+    try expectEqual(@as(u64, 42), got.handle);
+    try expect(c.find(1, "et", false, &.{}) == null);
+    try expect(c.find(2, "etc", false, &.{}) == null); // another directory's
+    // A name below it, keyed by its id.
+    _ = c.insert(id, "passwd", false, &.{ .kind = .file, .handle = 9 }, &still, 7).?;
+    try expectEqual(names.Kind.file, c.find(id, "passwd", false, &.{}).?.kind);
+    try expectEqual(@as(usize, 2), c.count());
+}
+
+test "names: a negative entry, a FIFO's number, a link's target" {
+    var c: Cache = undefined;
+    try c.init(1024);
+    defer c.deinit();
+    _ = c.insert(1, "missing", false, &.{ .kind = .none }, &still, 7).?;
+    try expectEqual(names.Kind.none, c.find(1, "missing", false, &.{}).?.kind);
+    _ = c.insert(1, "pipe", false, &.{ .kind = .fifo, .fifo = 77 }, &still, 7).?;
+    try expectEqual(@as(u64, 77), c.find(1, "pipe", false, &.{}).?.fifo);
+    _ = c.insert(1, "lib", false, &.{ .kind = .symlink, .target = "usr/lib" }, &still, 7).?;
+    var buf: [16]u8 = undefined;
+    const l = c.find(1, "lib", false, &buf).?;
+    try expectEqual(@as(?usize, 7), l.target_len);
+    try std.testing.expectEqualStrings("usr/lib", buf[0..7]);
+    // A buffer too short gets what fits, and the whole length.
+    var short: [3]u8 = undefined;
+    try expectEqual(@as(?usize, 7), c.find(1, "lib", false, &short).?.target_len);
+    try std.testing.expectEqualStrings("usr", &short);
+    // A target too long to keep: the link is kept, its target is not.
+    const long: [names.MAX_TARGET + 1]u8 = @splat('x');
+    _ = c.insert(1, "far", false, &.{ .kind = .symlink, .target = &long }, &still, 7).?;
+    const far = c.find(1, "far", false, &buf).?;
+    try expectEqual(names.Kind.symlink, far.kind);
+    try expect(far.target_len == null);
+    // Nothing is kept of what the filesystem could not say.
+    try expect(c.insert(1, "broken", false, &.{ .kind = .unknown }, &still, 7) == null);
+    try expect(c.find(1, "broken", false, &.{}) == null);
+}
+
+test "names: removed, a name is asked again; a directory's names go with it" {
+    var c: Cache = undefined;
+    try c.init(1024);
+    defer c.deinit();
+    const dir = c.insert(1, "d", false, &.{ .kind = .directory }, &still, 7).?;
+    _ = c.insert(dir, "f", false, &.{ .kind = .file }, &still, 7).?;
+    c.remove(1, "d", false);
+    try expect(c.find(1, "d", false, &.{}) == null);
+    // Looked up again, the directory is a new entry: what was below the
+    // old one is found by nobody.
+    const again = c.insert(1, "d", false, &.{ .kind = .directory }, &still, 7).?;
+    try expect(again != dir);
+    try expect(c.find(again, "f", false, &.{}) == null);
+    c.remove(1, "nothing", false); // nothing kept: nothing done
+}
+
+test "names: a filesystem that finds names in either case has one entry for every spelling" {
+    var c: Cache = undefined;
+    try c.init(1024);
+    defer c.deinit();
+    const id = c.insert(1, "ReadMe.TXT", true, &.{ .kind = .file }, &still, 7).?;
+    try expectEqual(id, c.find(1, "readme.txt", true, &.{}).?.id);
+    try expectEqual(id, c.insert(1, "README.TXT", true, &.{ .kind = .file }, &still, 7).?);
+    try expectEqual(@as(usize, 1), c.count());
+    c.remove(1, "readme.TXT", true);
+    try expect(c.find(1, "ReadMe.TXT", true, &.{}) == null);
+    // Without folding, the case counts.
+    _ = c.insert(1, "Big", false, &.{ .kind = .file }, &still, 7).?;
+    try expect(c.find(1, "big", false, &.{}) == null);
+}
+
+test "names: an insert after a change began is not kept" {
+    var c: Cache = undefined;
+    try c.init(1024);
+    defer c.deinit();
+    var gen: std.atomic.Value(u64) = .init(3);
+    const seen = gen.load(.acquire);
+    // A change of a name began after the filesystem was asked.
+    _ = gen.fetchAdd(1, .seq_cst);
+    try expect(c.insert(1, "new", false, &.{ .kind = .none }, &gen, seen) == null);
+    try expect(c.find(1, "new", false, &.{}) == null);
+    try expectEqual(@as(usize, 0), c.count());
+}
+
+test "names: the same name put in twice is one entry; a different answer replaces it" {
+    var c: Cache = undefined;
+    try c.init(1024);
+    defer c.deinit();
+    const a = c.insert(1, "x", false, &.{ .kind = .directory, .handle = 5 }, &still, 7).?;
+    try expectEqual(a, c.insert(1, "x", false, &.{ .kind = .directory, .handle = 5 }, &still, 7).?);
+    try expectEqual(@as(usize, 1), c.count());
+    const b = c.insert(1, "x", false, &.{ .kind = .file, .handle = 6 }, &still, 7).?;
+    try expect(a != b);
+    try expectEqual(names.Kind.file, c.find(1, "x", false, &.{}).?.kind);
+    try expectEqual(@as(usize, 1), c.count());
+    // A link kept without its target, then with it: the second is kept.
+    _ = c.insert(1, "l", false, &.{ .kind = .symlink }, &still, 7).?;
+    _ = c.insert(1, "l", false, &.{ .kind = .symlink, .target = "/t" }, &still, 7).?;
+    var buf: [4]u8 = undefined;
+    try expectEqual(@as(?usize, 2), c.find(1, "l", false, &buf).?.target_len);
+}
+
+test "names: bounded, those not used lately go first" {
+    var c: Cache = undefined;
+    // One entry a group.
+    try c.init(names.GROUPS);
+    defer c.deinit();
+    var name_buf: [16]u8 = undefined;
+    for (0..2000) |i| {
+        const n = try std.fmt.bufPrint(&name_buf, "n{d}", .{i});
+        _ = c.insert(1, n, false, &.{ .kind = .file }, &still, 7);
+    }
+    try expect(c.count() <= names.GROUPS);
+    // The clock: a name looked up again since the hand went by stays.
+    c.deinit();
+    try c.init(names.GROUPS * 4);
+    var kept: usize = 0;
+    _ = c.insert(9, "hot", false, &.{ .kind = .file }, &still, 7).?;
+    for (0..2000) |i| {
+        const n = try std.fmt.bufPrint(&name_buf, "c{d}", .{i});
+        _ = c.insert(9, n, false, &.{ .kind = .file }, &still, 7);
+        if (c.find(9, "hot", false, &.{}) != null) kept += 1;
+    }
+    try expectEqual(@as(usize, 2000), kept);
+}
+
+test "names: memory short, entries go; shrink halves; clear empties" {
+    var c: Cache = undefined;
+    try c.init(1 << 16);
+    defer c.deinit();
+    var name_buf: [16]u8 = undefined;
+    for (0..4000) |i| {
+        const n = try std.fmt.bufPrint(&name_buf, "n{d}", .{i});
+        _ = c.insert(1, n, false, &.{ .kind = .file }, &still, 7);
+    }
+    try expectEqual(@as(usize, 4000), c.count());
+    c.shrink();
+    try expect(c.count() <= 2000 + names.GROUPS);
+    HostEnv.low = true;
+    for (0..200) |i| {
+        const n = try std.fmt.bufPrint(&name_buf, "m{d}", .{i});
+        _ = c.insert(1, n, false, &.{ .kind = .file }, &still, 7);
+    }
+    HostEnv.low = false;
+    try expect(c.count() < 2000);
+    c.clear();
+    try expectEqual(@as(usize, 0), c.count());
+    try expectEqual(@as(usize, 0), c.retiredCount());
+}
+
+test "names: removed entries are freed after the read sections, in batches" {
+    var c: Cache = undefined;
+    try c.init(1 << 12);
+    defer c.deinit();
+    const before = HostEnv.syncs;
+    var name_buf: [16]u8 = undefined;
+    for (0..1000) |i| {
+        const n = try std.fmt.bufPrint(&name_buf, "n{d}", .{i});
+        _ = c.insert(1, n, false, &.{ .kind = .file }, &still, 7);
+    }
+    for (0..1000) |i| {
+        const n = try std.fmt.bufPrint(&name_buf, "n{d}", .{i});
+        c.remove(1, n, false);
+    }
+    try expectEqual(@as(usize, 0), c.count());
+    // One wait for a batch, not one for each entry.
+    try expect(HostEnv.syncs - before <= 1000 / 16);
+    try expect(c.retiredCount() <= names.GROUPS * Cache.RETIRE_BATCH);
+}
+
+test "names: lookups on several threads while others put in and take out" {
+    var c: Cache = undefined;
+    try c.init(256);
+    defer c.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var wrong: std.atomic.Value(usize) = .init(0);
+    const Reader = struct {
+        fn run(cache: *Cache, s: *std.atomic.Value(bool), bad: *std.atomic.Value(usize)) void {
+            var buf: [32]u8 = undefined;
+            var name_buf: [16]u8 = undefined;
+            var i: usize = 0;
+            while (!s.load(.acquire)) : (i +%= 1) {
+                const n = std.fmt.bufPrint(&name_buf, "n{d}", .{i % 500}) catch unreachable;
+                if (cache.find(3, n, false, &buf)) |info| {
+                    // Every entry of these names is a link to its own name.
+                    const len = info.target_len orelse {
+                        _ = bad.fetchAdd(1, .monotonic);
+                        continue;
+                    };
+                    if (info.kind != .symlink or !std.mem.eql(u8, buf[0..len], n)) _ = bad.fetchAdd(1, .monotonic);
+                }
+            }
+        }
+    };
+    const Writer = struct {
+        fn run(cache: *Cache, seed: usize) void {
+            var name_buf: [16]u8 = undefined;
+            var r = std.Random.DefaultPrng.init(seed);
+            for (0..20000) |_| {
+                const n = std.fmt.bufPrint(&name_buf, "n{d}", .{r.random().uintLessThan(usize, 500)}) catch unreachable;
+                if (r.random().boolean()) {
+                    _ = cache.insert(3, n, false, &.{ .kind = .symlink, .target = n }, &still, 7);
+                } else cache.remove(3, n, false);
+            }
+        }
+    };
+    var readers: [3]std.Thread = undefined;
+    for (&readers) |*t| t.* = try std.Thread.spawn(.{}, Reader.run, .{ &c, &stop, &wrong });
+    var writers: [2]std.Thread = undefined;
+    for (&writers, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, Writer.run, .{ &c, i + 1 });
+    for (writers) |t| t.join();
+    stop.store(true, .release);
+    for (readers) |t| t.join();
+    try expectEqual(@as(usize, 0), wrong.load(.acquire));
+    try expect(c.count() <= 256 + names.GROUPS);
+}
+
+// ---------------------------------------------------------------------
+// The VFS walking through the cache (`vfs.zig`, `whatAt`)
+
+const vfs = @import("vfs");
+const ramfs = @import("ramfs");
+
+const HostBlocks = struct {
+    pub fn alloc() ?*[ramfs.BLOCK]u8 {
+        return std.testing.allocator.create([ramfs.BLOCK]u8) catch null;
+    }
+    pub fn free(block: *[ramfs.BLOCK]u8) void {
+        std.testing.allocator.destroy(block);
+    }
+};
+
+const Ram = ramfs.RamFs(HostBlocks);
+
+/// A filesystem in memory behind a `vfs.Fs` that counts how often it is
+/// asked what a path is (`what` and the calls it stands for) and for a
+/// node (`lookup`, `node_of`).
+const CountFs = struct {
+    ram: Ram,
+    whats: usize = 0,
+    lookups: usize = 0,
+    node_ofs: usize = 0,
+    /// The files given handles: a handle is the index here, plus one.
+    handles: [64]?*Ram.File = @splat(null),
+    /// A handle's file gone (its name unlinked): never given again.
+    gone: [64]bool = @splat(false),
+
+    fn of(ctx: *anyopaque) *CountFs {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    const ops: vfs.Ops = .{ .read = readNode };
+
+    fn readNode(_: *const vfs.Node, _: u64, _: []u8) usize {
+        return 0;
+    }
+
+    fn nodeOf(f: *Ram.File) vfs.Node {
+        return .{ .size = f.size, .ctx = @intFromPtr(f), .ops = &ops };
+    }
+
+    fn handleOf(self: *CountFs, f: *Ram.File) u64 {
+        for (&self.handles, 1..) |*h, i| {
+            if (h.* == f and !self.gone[i - 1]) return i;
+            if (h.* == null) {
+                h.* = f;
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
+        const self = of(ctx);
+        self.whats += 1;
+        out.* = .{ .kind = .none };
+        const info = self.ram.info(path) orelse return;
+        switch (info.kind) {
+            .file => out.* = .{ .kind = .file, .handle = self.handleOf(self.ram.fileAt(path).?) },
+            .directory => out.kind = .directory,
+            .fifo => out.* = .{ .kind = .fifo, .fifo = self.ram.fifoAt(path).? },
+            .symlink => {
+                const t = self.ram.readlink(path).?;
+                const n = @min(t.len, target.len);
+                @memcpy(target[0..n], t[0..n]);
+                out.* = .{ .kind = .symlink, .target_len = t.len };
+            },
+        }
+    }
+
+    fn nodeOfHandle(ctx: *anyopaque, handle: u64, _: []const u8) ?vfs.Node {
+        const self = of(ctx);
+        self.node_ofs += 1;
+        if (handle == 0 or handle > self.handles.len or self.gone[handle - 1]) return null;
+        return nodeOf(self.handles[handle - 1] orelse return null);
+    }
+
+    fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
+        const self = of(ctx);
+        self.lookups += 1;
+        const info = self.ram.info(path) orelse return null;
+        if (info.kind != .file) return null;
+        return nodeOf(self.ram.fileAt(path).?);
+    }
+
+    fn isDir(ctx: *anyopaque, path: []const u8) bool {
+        const self = of(ctx);
+        self.whats += 1;
+        const info = self.ram.info(path) orelse return false;
+        return info.kind == .directory;
+    }
+
+    fn readlink(ctx: *anyopaque, path: []const u8, buf: []u8) ?usize {
+        const self = of(ctx);
+        self.whats += 1;
+        const t = self.ram.readlink(path) orelse return null;
+        const n = @min(t.len, buf.len);
+        @memcpy(buf[0..n], t[0..n]);
+        return t.len;
+    }
+
+    fn fifoAt(ctx: *anyopaque, path: []const u8) ?u64 {
+        const self = of(ctx);
+        self.whats += 1;
+        return self.ram.fifoAt(path);
+    }
+
+    fn toVfs(e: ramfs.Error) vfs.Error {
+        return switch (e) {
+            error.NotFound => error.NotFound,
+            error.NotDirectory => error.NotDirectory,
+            error.IsDirectory => error.IsDirectory,
+            error.Exists => error.Exists,
+            error.NotEmpty => error.NotEmpty,
+            error.NoSpace => error.NoSpace,
+            error.Invalid => error.Invalid,
+            error.TooLarge => error.TooLarge,
+        };
+    }
+
+    fn create(ctx: *anyopaque, path: []const u8) vfs.Error!vfs.Node {
+        const self = of(ctx);
+        const f = self.ram.create(path) catch |e| return toVfs(e);
+        self.ram.release(f); // (its name holds it)
+        return nodeOf(f);
+    }
+
+    fn mkdir(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+        of(ctx).ram.mkdir(path) catch |e| return toVfs(e);
+    }
+
+    fn unlink(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+        const self = of(ctx);
+        if (self.ram.fileAt(path)) |f| {
+            for (self.handles, 0..) |h, i| if (h == f) {
+                self.gone[i] = true;
+            };
+        }
+        self.ram.unlink(path) catch |e| return toVfs(e);
+    }
+
+    fn rmdir(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+        of(ctx).ram.rmdir(path) catch |e| return toVfs(e);
+    }
+
+    fn rename(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
+        const self = of(ctx);
+        if (self.ram.fileAt(new)) |f| {
+            for (self.handles, 0..) |h, i| if (h == f) {
+                self.gone[i] = true;
+            };
+        }
+        self.ram.rename(old, new) catch |e| return toVfs(e);
+    }
+
+    fn symlink(ctx: *anyopaque, path: []const u8, target: []const u8) vfs.Error!void {
+        of(ctx).ram.symlink(path, target) catch |e| return toVfs(e);
+    }
+
+    fn mkfifo(ctx: *anyopaque, path: []const u8, id: u64) vfs.Error!void {
+        of(ctx).ram.mkfifo(path, id) catch |e| return toVfs(e);
+    }
+
+    fn link(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
+        _ = of(ctx).ram.link(old, new) catch |e| return toVfs(e);
+    }
+
+    fn fs(self: *CountFs, with_what: bool) vfs.Fs {
+        return .{
+            .ctx = self,
+            .lookup = lookup,
+            .is_dir = isDir,
+            .readlink = readlink,
+            .fifo_at = fifoAt,
+            .create = create,
+            .mkdir = mkdir,
+            .unlink = unlink,
+            .rmdir = rmdir,
+            .rename = rename,
+            .symlink = symlink,
+            .mkfifo = mkfifo,
+            .link = link,
+            .what = if (with_what) what else null,
+            .node_of = if (with_what) nodeOfHandle else null,
+        };
+    }
+
+    fn init() CountFs {
+        return .{ .ram = .{ .gpa = std.testing.allocator, .blocks_max = 64 } };
+    }
+
+    fn deinit(self: *CountFs) void {
+        self.ram.deinit();
+    }
+};
+
+/// A cache for the VFS, for one test: `done` when it ends.
+const Using = struct {
+    cache: Cache,
+
+    fn start(u: *Using) !void {
+        try u.cache.init(4096);
+        vfs.unmountAll();
+        vfs.useNames(u.cache.interface());
+    }
+
+    fn done(u: *Using) void {
+        vfs.useNames(null);
+        vfs.unmountAll();
+        u.cache.deinit();
+    }
+};
+
+fn exists(path: []const u8) bool {
+    const node = vfs.lookup(path) orelse return false;
+    vfs.release(&node);
+    return true;
+}
+
+test "names in the VFS: a path asked again is answered from the cache" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root = CountFs.init();
+    defer root.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/etc");
+    try vfs.mkdir("/etc/ssl");
+    _ = try vfs.create("/etc/ssl/cert");
+
+    try expect(exists("/etc/ssl/cert"));
+    const asked = root.whats;
+    try expect(asked > 0);
+    // Again: the names are kept, and the node comes by its handle.
+    try expect(exists("/etc/ssl/cert"));
+    try expect(vfs.isDirectory("/etc/ssl"));
+    try expect(!vfs.isLink("/etc/ssl/cert"));
+    try expect(vfs.fifoAt("/etc/ssl/cert") == null);
+    try expectEqual(asked, root.whats);
+    try expectEqual(@as(usize, 0), root.lookups);
+    try expect(root.node_ofs >= 1);
+    // A name that is not there, asked twice: the filesystem once.
+    try expect(!exists("/etc/ssl/missing"));
+    const after_missing = root.whats;
+    try expect(!exists("/etc/ssl/missing"));
+    try expect(!vfs.isDirectory("/etc/ssl/missing"));
+    try expectEqual(after_missing, root.whats);
+    // Below a name that is not there: nothing, without asking.
+    try expect(!exists("/etc/ssl/missing/deeper"));
+    try expectEqual(after_missing, root.whats);
+}
+
+test "names in the VFS: every change of a name is seen at once" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root = CountFs.init();
+    defer root.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/d");
+
+    // create over a name cached as missing
+    try expect(!exists("/d/f"));
+    _ = try vfs.create("/d/f");
+    try expect(exists("/d/f"));
+    // unlink
+    try vfs.unlink("/d/f");
+    try expect(!exists("/d/f"));
+    // mkdir, symlink, a FIFO, link, each over a name cached as missing
+    try expect(!vfs.isDirectory("/d/sub"));
+    try vfs.mkdir("/d/sub");
+    try expect(vfs.isDirectory("/d/sub"));
+    try expect(!vfs.isLink("/d/l"));
+    try vfs.symlink("/d/l", "sub");
+    var buf: [8]u8 = undefined;
+    try expectEqual(@as(?usize, 3), vfs.readLink("/d/l", &buf));
+    try std.testing.expectEqualStrings("sub", buf[0..3]);
+    try expect(vfs.fifoAt("/d/p") == null);
+    try vfs.makeFifo("/d/p", 99);
+    try expectEqual(@as(?u64, 99), vfs.fifoAt("/d/p"));
+    _ = try vfs.create("/d/a");
+    try expect(!exists("/d/b"));
+    try vfs.link("/d/a", "/d/b");
+    try expect(exists("/d/b"));
+    // A link replaced by a file of the same name.
+    try vfs.unlink("/d/l");
+    try expect(vfs.readLink("/d/l", &buf) == null);
+    _ = try vfs.create("/d/l");
+    try expect(exists("/d/l"));
+    try expect(!vfs.isLink("/d/l"));
+    // rename of a file: the old name gone, the new one there; and a
+    // file renamed over another replaces it.
+    try vfs.rename("/d/a", "/d/c");
+    try expect(!exists("/d/a"));
+    try expect(exists("/d/c"));
+    try vfs.rename("/d/c", "/d/b");
+    try expect(!exists("/d/c"));
+    try expect(exists("/d/b"));
+    // rmdir
+    try vfs.rmdir("/d/sub");
+    try expect(!vfs.isDirectory("/d/sub"));
+    try expect(!vfs.isDirectory("/d/sub/x"));
+}
+
+test "names in the VFS: a directory renamed takes what is below it along" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root = CountFs.init();
+    defer root.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/old");
+    _ = try vfs.create("/old/f");
+    try expect(exists("/old/f"));
+    try expect(!exists("/new/f"));
+    try vfs.rename("/old", "/new");
+    try expect(exists("/new/f"));
+    try expect(!exists("/old/f"));
+    try expect(!vfs.isDirectory("/old"));
+    // A new directory of the old name has nothing of the old one's.
+    try vfs.mkdir("/old");
+    try expect(!exists("/old/f"));
+    // A directory removed and made again: the same.
+    try vfs.unlink("/new/f");
+    try vfs.rmdir("/new");
+    try vfs.mkdir("/new");
+    try expect(!exists("/new/f"));
+}
+
+test "names in the VFS: mounts come first, and a new mount has names of its own" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root = CountFs.init();
+    defer root.deinit();
+    var other = CountFs.init();
+    defer other.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/mnt");
+    _ = try vfs.create("/mnt/under");
+    try expect(exists("/mnt/under"));
+    try expect(!vfs.isDirectory("/mnt/sub"));
+    // Something mounted at /mnt: its names, not the root's.
+    other.ram.release(try other.ram.create("/x"));
+    try other.ram.mkdir("/sub");
+    try vfs.mount("/mnt", other.fs(true));
+    try expect(!exists("/mnt/under"));
+    try expect(exists("/mnt/x"));
+    try expect(vfs.isDirectory("/mnt/sub"));
+    // The mount point, and what leads to a mount, are directories.
+    try vfs.mount("/srv/deep", other.fs(true));
+    try expect(vfs.isDirectory("/srv"));
+    try expect(vfs.kindOf("/srv").mount_below);
+    _ = try vfs.unmount("/srv/deep");
+    _ = try vfs.unmount("/mnt");
+    try expect(exists("/mnt/under"));
+    try expect(!exists("/mnt/x"));
+    // Mounted again: nothing kept of the first mount is taken for it.
+    try vfs.mount("/mnt", other.fs(true));
+    const before = other.whats;
+    try expect(exists("/mnt/x"));
+    try expect(other.whats > before);
+}
+
+test "names in the VFS: a filesystem without `what` is asked by its other calls" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root = CountFs.init();
+    defer root.deinit();
+    vfs.mountRoot(root.fs(false));
+    try vfs.mkdir("/a");
+    try vfs.symlink("/a/l", "/target");
+    _ = try vfs.create("/a/f");
+    var buf: [16]u8 = undefined;
+    try expectEqual(@as(?usize, 7), vfs.readLink("/a/l", &buf));
+    try expect(exists("/a/f"));
+    const asked = root.whats;
+    try expectEqual(@as(?usize, 7), vfs.readLink("/a/l", &buf));
+    try std.testing.expectEqualStrings("/target", buf[0..7]);
+    try expect(vfs.isDirectory("/a"));
+    try expectEqual(asked, root.whats);
+    // (No handles: a node is the filesystem's `lookup`'s.)
+    const lookups = root.lookups;
+    try expect(exists("/a/f"));
+    try expectEqual(lookups + 1, root.lookups);
+}
+
+test "names in the VFS: links followed through the cache, the view asked of every part" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root = CountFs.init();
+    defer root.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/open");
+    try vfs.mkdir("/hidden");
+    _ = try vfs.create("/hidden/secret");
+    try vfs.symlink("/open/way", "../hidden");
+    const View = struct {
+        fn allows(_: *const anyopaque, path: []const u8) bool {
+            return !std.mem.startsWith(u8, path, "/hidden");
+        }
+    };
+    const view: vfs.Allowed = .{ .ctx = &u, .allows = View.allows };
+    var out: [64]u8 = undefined;
+    var scratch: [64]u8 = undefined;
+    // Cold, then warm: refused both times; without the view, followed.
+    for (0..2) |_| {
+        try std.testing.expectError(error.NotFound, vfs.followLinksChecked(&out, &scratch, "/open/way/secret", true, view));
+        try std.testing.expectEqualStrings("/hidden/secret", try vfs.followLinksChecked(&out, &scratch, "/open/way/secret", true, null));
+    }
+}

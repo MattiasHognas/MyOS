@@ -278,6 +278,9 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         .owner_of = ownerOf,
         .busy = blockfs.busy,
         .statfs = statfs,
+        .what = what,
+        .node_of = nodeOf,
+        .fold_case = true,
     };
     if (!v.read_only) {
         fs.create = create;
@@ -529,6 +532,46 @@ fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
     var e: fat32.Entry = undefined;
     lookupCached(v, path, &e) catch return null;
     if (e.kind != .file) return null;
+    return nodeFor(v, &e);
+}
+
+/// `vfs.Fs.what`: a file or a directory, or nothing (FAT has no links,
+/// FIFOs or devices). A file's handle is its short entry's place
+/// (`Entry.location`), which stays while it has the name.
+fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, _: []u8) void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    out.* = .{};
+    var e: fat32.Entry = undefined;
+    lookupCached(v, path, &e) catch |err| {
+        // A read that failed, or damage, is not kept: `unknown`.
+        if (err == error.NotFound or err == error.NotDirectory) out.kind = .none;
+        return;
+    };
+    out.kind = if (e.kind == .directory) .directory else .file;
+    if (e.kind == .file) out.handle = e.location;
+}
+
+/// `vfs.Fs.node_of`: the node of the file whose entry is at `location`:
+/// the file listed for it (open, or written and not yet committed: its
+/// size and cluster are newer than the entry's), else the entry read
+/// again, with no scan of the directory.
+fn nodeOf(ctx: *anyopaque, location: u64, _: []const u8) ?vfs.Node {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    return nodeAt(v, location);
+}
+
+noinline fn nodeAt(v: *Volume, location: u64) ?vfs.Node {
+    var e: fat32.Entry = undefined;
+    if (listed(v, location) != null) {
+        e = .{ .kind = .file, .name = "", .first_cluster = 0, .size = 0, .attributes = 0, .mtime = 0, .ctime = 0, .atime = 0, .location = location };
+    } else {
+        v.vol.entryInto(location, &e) catch return null;
+        if (e.kind != .file) return null;
+    }
     return nodeFor(v, &e);
 }
 
