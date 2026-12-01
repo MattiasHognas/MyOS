@@ -32,8 +32,8 @@ protocols have also been model-checked (see
   are taken after the table of mounted volumes' mutex and, for myfs, the
   list of its volumes' (`fs/myfsfs.zig`), never the other way round.
   A `write` to a file on a disk copies into the file's pages with no
-  volume's mutex held (it takes it a moment to keep room), and its
-  pages' write-back takes the mutex (`filemap.Fs.write`): so a writer
+  volume's mutex held (myfs keeps room for it with no lock), and its
+  pages' write-back takes the volume's lock (myfs: a change, `filemap.Fs.write`): so a writer
   held at the cache's hard threshold waits for the write-back thread
   instead of writing a file's page back itself, and a system call that
   has pages written back (`fsync`, `ftruncate`, a commit's write-back
@@ -531,8 +531,10 @@ with a definite answer: must they contend? The calls that exist today:
 | Calls | Commute? | Contend today on | Verdict |
 | --- | --- | --- | --- |
 | `gettid`, with anything | Yes | Nothing | As it should be |
-| `read` on different open files | Yes | Nothing for files whose pages the page cache has but a lock of a group of its hash chains, a moment a page (the offset is the file's own); the cache's lock and a volume's mutex for a page to read from the disk | As it should be, while the chains' groups are many beside the CPUs |
-| `write` to different files of one volume on a disk | Yes | The volume's mutex a moment a call (to keep room), the cache's lock a page; the write-back, later, takes the mutex a page | The room could be kept without the mutex (a count of the volume's), as the finer locking of myfs comes |
+| `read` on different open files | Yes | Nothing for files whose pages the page cache has but a lock of a group of its hash chains, a moment a page (the offset is the file's own); the cache's lock for a page to read from the disk, and on FAT32 the volume's mutex (on myfs its tree's lock, shared by such readers) | As it should be, while the chains' groups are many beside the CPUs |
+| `write` to different files of one volume on a disk | Yes | On myfs a count of the volume's room (kept without a lock, `keepRoom`) and the cache's lock a page; the write-back, later, is a change of the volume (one at a time) | The write-backs take turns while myfs makes one change at a time |
+| `stat` of different files of one myfs volume | Yes | Nothing of myfs's for a name the cache of names has (the inode cache and an object chain's lock); the VFS pins every mount for every path it is asked (`vfs.resolve`) | The mounts found without a write is a task (a path walked once a system call) |
+| Changes of names in different directories of one myfs volume | Yes | The volume's `change` mutex and its tree's lock: one change at a time | A tree locked by node, or a transaction several changes join, is a task |
 | `read` twice on one open file | No: each moves the offset | The offset | Cannot be avoided |
 | `write` to the console, twice | No: the order shows on the screen | Console lock | Cannot be avoided |
 | `read` of the terminal, twice | No: who gets which line | Terminal lock, readers served in the order they asked | Cannot be avoided |
