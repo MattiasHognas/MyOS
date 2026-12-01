@@ -1374,3 +1374,158 @@ test "I/O threads: a write-back pass writes requests together and waits for them
     try expectEqual(0, s.c.counts.dirty + s.c.counts.writeback);
     try expectEqual(0, s.c.runsInUse());
 }
+
+// ---- Mapped pages taken back when the cache is full (`unmapOne`)
+
+var unmap_cache: ?*Cache = null;
+var unmap_object: ?*pc.Object = null;
+/// What the "page tables" map of each page of the object, whether the
+/// "program" used it since it was last asked, and whether it writes it
+/// while the cache asks.
+var unmap_pages: [8]u64 = @splat(0);
+var unmap_used: [8]bool = @splat(false);
+var unmap_writes: [8]bool = @splat(false);
+var unmap_asked: usize = 0;
+
+fn fakeUnmap(_: *anyopaque, index: u64) pc.Unmapped {
+    const c = unmap_cache.?;
+    const i: usize = @intCast(index);
+    unmap_asked += 1;
+    if (unmap_used[i]) {
+        unmap_used[i] = false;
+        return .referenced;
+    }
+    if (unmap_writes[i]) {
+        // A write through the mapping, just before its entry goes.
+        unmap_writes[i] = false;
+        c.markMappedWrite(unmap_object.?, index, unmap_pages[i]) catch unreachable;
+    }
+    c.env.unshare(unmap_pages[i]);
+    unmap_pages[i] = 0;
+    return .gone;
+}
+
+const unmap_ops: pc.Backing.Ops = .{ .read_page = Fake.readPage, .write_page = Fake.writePage, .flush = Fake.flush, .size = Fake.sizeOf, .unmap = fakeUnmap };
+
+test "a cache full of mapped pages: the oldest unused one is unmapped and dropped; one used gets a second chance; one written stays" {
+    var c = newCache(.{ .max_pages = 4 });
+    var f: Fake = .{ .size = 8 * PAGE };
+    pattern(&f.medium, 9);
+    var vol: pc.Volume = .{};
+    var o: pc.Object = .{ .backing = .{ .ctx = &f, .ops = &unmap_ops }, .volume = &vol, .by_writers = false, .is_file = true };
+    unmap_cache = &c;
+    unmap_object = &o;
+    unmap_pages = @splat(0);
+    unmap_used = @splat(false);
+    unmap_writes = @splat(false);
+    unmap_asked = 0;
+    // Four pages read and mapped: the cache is full, and nothing in it
+    // can be dropped as it is.
+    for (0..4) |i| {
+        try c.fill(&o, i);
+        unmap_pages[i] = (try c.mapPage(&o, i, false)).?;
+    }
+    try expectEqual(0, c.dropClean());
+    // A fifth: the oldest goes out of the page tables and out of the cache.
+    try c.fill(&o, 4);
+    try expectEqual(1, c.counts.unmapped);
+    try expectEqual(@as(?pc.State, null), c.stateOf(&o, 0));
+    try expectEqual(pc.State.clean, c.stateOf(&o, 1).?);
+    try expectEqual(4, c.env.pages);
+    unmap_pages[4] = (try c.mapPage(&o, 4, false)).?;
+    // Page 1 was used since: it stays, and page 2 goes in its place.
+    unmap_used[1] = true;
+    try c.fill(&o, 5);
+    try expectEqual(1, c.counts.unmap_referenced);
+    try expectEqual(2, c.counts.unmapped);
+    try expectEqual(pc.State.clean, c.stateOf(&o, 1).?);
+    try expectEqual(@as(?pc.State, null), c.stateOf(&o, 2));
+    try expect(c.env.isMapped(unmap_pages[1]));
+    unmap_pages[5] = (try c.mapPage(&o, 5, false)).?;
+    // Page 3 is written while the cache asks for it: its entry goes, the
+    // page stays, dirty, and the next oldest goes instead (page 4).
+    unmap_writes[3] = true;
+    try c.fill(&o, 6);
+    try expectEqual(pc.State.dirty, c.stateOf(&o, 3).?);
+    try expectEqual(@as(?pc.State, null), c.stateOf(&o, 4));
+    try expectEqual(pc.State.clean, c.stateOf(&o, 1).?);
+    try expectEqual(3, c.counts.unmapped);
+    try expectEqual(4, c.env.pages);
+    // What was dropped is read again, the same; a page nothing maps
+    // (page 6) makes the room before any that is mapped.
+    var buf: [64]u8 = undefined;
+    const reads = f.reads;
+    _ = try c.read(&o, 100, &buf);
+    try expectEqualSlices(u8, f.medium[100..][0..buf.len], &buf);
+    try expectEqual(reads + 1, f.reads);
+    try expectEqual(@as(?pc.State, null), c.stateOf(&o, 6));
+    try expectEqual(pc.State.clean, c.stateOf(&o, 1).?);
+    try expectEqual(3, c.counts.unmapped);
+    try expect(c.consistent());
+    // Nothing of it is in a page table once it is let go of.
+    try c.sync(&o);
+    for (&unmap_pages) |*p| if (p.* != 0) {
+        c.env.unshare(p.*);
+        p.* = 0;
+    };
+    c.discard(&o);
+    try expectEqual(0, c.env.pages);
+}
+
+test "mapped pages of an object that cannot find its mappings stay: no room is out of memory" {
+    var c = newCache(.{ .max_pages = 2 });
+    var f: Fake = .{ .size = 4 * PAGE };
+    var vol: pc.Volume = .{};
+    var o: pc.Object = .{ .backing = f.backing(), .volume = &vol, .by_writers = false, .is_file = true };
+    var pages: [2]u64 = undefined;
+    for (&pages, 0..) |*p, i| {
+        try c.fill(&o, i);
+        p.* = (try c.mapPage(&o, i, false)).?;
+    }
+    try expectError(error.OutOfMemory, c.fill(&o, 2));
+    try expectEqual(0, c.counts.unmapped);
+    for (pages) |p| c.env.unshare(p);
+    c.discard(&o);
+    try expectEqual(0, c.env.pages);
+}
+
+test "a cache full of files' dirty pages: a device's object goes past the bound, a file's does not" {
+    var c = newCache(.{ .max_pages = 2 });
+    var file: Fake = .{ .size = 4 * PAGE };
+    var disk: Fake = .{ .size = 8 * PAGE };
+    pattern(&disk.medium, 3);
+    var vol: pc.Volume = .{};
+    var fo: pc.Object = .{ .backing = file.backing(), .volume = &vol, .by_writers = false, .is_file = true };
+    var dev: pc.Object = .{ .backing = disk.backing(), .volume = &vol };
+    // Two pages of the file, written through mappings: nothing here may
+    // write them back, and they are not dropped.
+    var pages: [2]u64 = undefined;
+    for (&pages, 0..) |*p, i| {
+        try c.fill(&fo, i);
+        p.* = (try c.mapPage(&fo, i, true)).?;
+    }
+    try expectEqual(2, c.counts.dirty);
+    // The filesystem's own blocks are still read and written: as many as
+    // the bound, beside the file's.
+    var buf: [16]u8 = undefined;
+    _ = try c.read(&dev, 0, &buf);
+    try expectEqualSlices(u8, disk.medium[0..16], &buf);
+    _ = try c.write(&dev, PAGE, &buf);
+    try expect(c.counts.over_bound >= 2);
+    try expectEqual(3, c.counts.pages);
+    // Not more of them than the bound: the oldest is dropped or written.
+    _ = try c.read(&dev, 2 * PAGE, &buf);
+    try expectEqual(3, c.counts.pages);
+    // And not when the machine is short of memory: refused then.
+    try c.sync(&dev);
+    c.env.free_memory = 0;
+    c.limits.low_free = 10;
+    try expectError(error.OutOfMemory, c.read(&dev, 3 * PAGE, &buf));
+    c.env.free_memory = 1 << 20;
+    c.limits.low_free = 0;
+    for (pages) |p| c.env.unshare(p);
+    try c.sync(&fo);
+    c.discard(&fo);
+    c.discard(&dev);
+    try expectEqual(0, c.env.pages);
+}

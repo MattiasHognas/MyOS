@@ -231,8 +231,13 @@ but reserves no blocks for it.
 The cache holds at most a quarter of memory. Clean pages are dropped,
 the least recently used first, when it is full or when the machine has
 less free memory than Linux's low watermark; dirty and failed pages are
-never dropped (a full cache of dirty pages writes the oldest back first),
-nor are pages a mapping maps. What it holds is in `/proc/meminfo`:
+never dropped (a full cache of dirty pages writes the oldest back first).
+A clean page that programs map is taken out of their page tables first,
+the least recently used one that was not used since it was last looked
+at, when nothing else can go; a touch after reads it again. A
+filesystem's own blocks are not refused for the files' pages: they go
+past the quarter by as much as the files hold, while the machine has the
+memory. What it holds is in `/proc/meminfo`:
 `Buffers` (block devices' pages, myfs volumes' included), `Cached`
 (files' own pages: those of files mapped shared), `Dirty` (failed pages
 included) and `Writeback`; its clean pages count as `MemAvailable`.

@@ -623,6 +623,36 @@ pub fn zapFilePages(p: *Process, ctx: u64, from: u64) void {
     }
 }
 
+/// For `filemap.zig`: whether `p` used the page at `offset` of the object
+/// `ctx` through an entry of its own since this was last asked (the marks
+/// are taken off: `vmm.fileUsed`).
+pub fn fileUsed(p: *Process, ctx: u64, offset: u64) bool {
+    const held = p.mem.lock.acquire();
+    defer p.mem.lock.release(held);
+    var used = false;
+    for (p.mem.regions.items()) |r| {
+        if (r.kind != .shared or r.backing.file[1] != ctx) continue;
+        if (offset < r.backing.offset or offset - r.backing.offset >= r.end - r.start) continue;
+        if (vmm.fileUsed(p.root, r.start + (offset - r.backing.offset))) used = true;
+    }
+    return used;
+}
+
+/// For `filemap.zig`: the entries of `p` that map the page at `offset` of
+/// the object `ctx` taken out, flushed and let go of (the cache wants the
+/// page back). The regions stay: a touch there faults, and maps the page
+/// again from the cache or from the file.
+pub fn zapFilePage(p: *Process, ctx: u64, offset: u64) void {
+    const held = p.mem.lock.acquire();
+    defer p.mem.lock.release(held);
+    for (p.mem.regions.items()) |r| {
+        if (r.kind != .shared or r.backing.file[1] != ctx) continue;
+        if (offset < r.backing.offset or offset - r.backing.offset >= r.end - r.start) continue;
+        const va = r.start + (offset - r.backing.offset);
+        releasePages(p, va, va + PAGE);
+    }
+}
+
 /// `msync` with `MS_SYNC`: the shared mappings of files' objects in
 /// `[addr, addr + len)` written back to their files and put on the medium
 /// (`filemap.zig`). `EIO` if any could not be.

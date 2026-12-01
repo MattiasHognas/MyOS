@@ -954,6 +954,24 @@ pub fn denyFileWrite(root: u64, virt: u64) ?u64 {
     return e & ADDR_MASK;
 }
 
+/// The bit the CPU sets in an entry when a program uses the page through it.
+pub const ACCESSED: u64 = 1 << 5;
+
+/// Whether the file's page (`FILE_MAP`) mapped at `virt` under `root` was
+/// used through that entry since this was last asked, the mark taken off
+/// again; false if nothing is mapped there. The caller holds the address
+/// space's lock. Nothing is flushed, as Linux does not on x86: a CPU that
+/// has the translation cached does not set the bit again until it reads the
+/// entry anew, so a page in steady use can look unused once; it is then
+/// read from its file again at the next touch, and nothing is lost.
+pub fn fileUsed(root: u64, virt: u64) bool {
+    const slot = leafEntryPtr(root, virt) orelse return false;
+    const e = slot.*;
+    if (e & PRESENT == 0 or e & FILE_MAP == 0 or e & ACCESSED == 0) return false;
+    _ = @atomicRmw(u64, slot, .And, ~ACCESSED, .release);
+    return true;
+}
+
 /// The 4 KiB leaf entry of `virt` under `root`, to change in place, or null
 /// if there is none. For tests that need a translation the TLB has not
 /// caught up with: nothing is flushed.

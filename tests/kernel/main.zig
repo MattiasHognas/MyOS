@@ -3448,6 +3448,31 @@ fn myfsTmpProgram() TestError!void {
     try expectFootprint(memory);
 }
 
+/// `/test/mapreclaim`: a file of 160 pages mapped shared, read and written
+/// through the mapping with the page cache bounded to 48 pages: the cache
+/// takes pages back out of the mapping to make room, and nothing written
+/// is lost.
+fn mappedReclaim() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try check(myfs_cases.onThread(myfs_cases.mountNvme) == 0);
+    const saved = helpers.page_cache.limits();
+    var bounded = saved;
+    bounded.max_pages = 48;
+    helpers.page_cache.setLimits(bounded);
+    const before = helpers.page_cache.stats();
+    const code = helpers.runProgram("/test/mapreclaim") orelse 255;
+    const after = helpers.page_cache.stats();
+    helpers.page_cache.setLimits(saved);
+    try check(myfs_cases.onThread(myfs_cases.unmountMnt) == 0);
+    if (code != 0) report("/test/mapreclaim failed check", code);
+    try check(code == 0);
+    // Taken out of the mapping, not only dropped once it was unmapped.
+    if (after.unmapped < before.unmapped + 100) report("mapped pages taken back", after.unmapped - before.unmapped);
+    try check(after.unmapped >= before.unmapped + 100);
+    try check(helpers.page_cache.dropAll() == 0);
+}
+
 /// `/test/iostress` on the filesystem at `dir`: 0, or its failing check.
 fn ioStressAt(comptime dir: []const u8) u64 {
     return helpers.runProgramArgs("/test/iostress", &.{ "/test/iostress", dir }, &.{}) orelse 255;
@@ -4114,6 +4139,7 @@ fn runCases() noreturn {
         .{ .name = "myfs: four threads on several CPUs, in directories of their own and one they share", .func = myfsParallel },
         .{ .name = "myfs: the test disk's volume through NVMe, written, unmounted, read again", .func = myfsNvme },
         .{ .name = "myfs: /test/tmp, the body every writable filesystem runs, on the volume at /mnt (ring 3)", .func = myfsTmpProgram },
+        .{ .name = "file mappings: a mapped file larger than the page cache may be, its pages taken back out of the mapping (ring 3)", .func = mappedReclaim },
         .{ .name = "I/O stress: eight processes on every CPU writing, reading, renaming, mapping and removing files on /tmp, myfs and FAT32 (ring 3)", .func = ioStress },
         .{ .name = "myfs: mount(2), fsync, many files, deep paths, a sparse file, open files renamed over and removed, ENOSPC, read-only (ring 3)", .func = myfsProgram },
         .{ .name = "file mappings on myfs: private ones filled as touched, shared ones through the page cache, msync, fsync, fork, SIGBUS past a cut, threads (ring 3)", .func = filemapProgram },

@@ -39,7 +39,8 @@
 //! device is (registered devices are never removed); a device that does
 //! go (a test's) is `closeDevice`d, which throws its pages away. A file
 //! mapped shared has an object of its own (`filemap.zig`), its owner's:
-//! its pages may be mapped by programs (never dropped while they are), and
+//! its pages may be mapped by programs (taken out of their page tables
+//! before they are dropped: `pagecache_core.unmapOne`), and
 //! only the write-back thread and `sync` write them back.
 
 const std = @import("std");

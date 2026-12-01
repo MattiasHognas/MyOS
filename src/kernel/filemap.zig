@@ -292,7 +292,7 @@ pub fn writeBack(fo: *FileObject) vfs.Error!void {
 // ---------------------------------------------------------------------
 // The object as the cache sees it
 
-const backing_ops: core.Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .size = backingSize };
+const backing_ops: core.Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .size = backingSize, .unmap = unmapPage };
 
 fn objectOf(ctx: *anyopaque) *FileObject {
     return @ptrCast(@alignCast(ctx));
@@ -368,6 +368,25 @@ fn denyWrites(fo: *FileObject, offset: u64) void {
     mappers_lock.lock();
     defer mappers_lock.unlock();
     for (fo.mappers.items) |p| user_memory.denyFileWrites(p, @intFromPtr(fo), offset);
+}
+
+/// The cache wants the page `index` back (`pagecache_core.unmapOne`: it is
+/// clean, and pinned): out of every mapper's page tables, unless one of
+/// them used it since this was last asked. A write that comes meanwhile
+/// has made the page dirty first (the rule above), and the cache then
+/// keeps it; a touch after faults, and maps it again or reads it anew.
+fn unmapPage(ctx: *anyopaque, index: u64) core.Unmapped {
+    const fo = objectOf(ctx);
+    const offset = index * PAGE;
+    mappers_lock.lock();
+    defer mappers_lock.unlock();
+    var used = false;
+    for (fo.mappers.items) |p| {
+        if (user_memory.fileUsed(p, @intFromPtr(fo), offset)) used = true;
+    }
+    if (used) return .referenced;
+    for (fo.mappers.items) |p| user_memory.zapFilePage(p, @intFromPtr(fo), offset);
+    return .gone;
 }
 
 /// `fo`'s file is cut short to `size`: no fault maps a page past it from
