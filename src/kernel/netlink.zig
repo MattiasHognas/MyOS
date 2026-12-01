@@ -116,9 +116,14 @@ var hooked: std.atomic.Value(bool) = .init(false);
 /// told it missed some (`ENOBUFS` at its next receive). From a thread,
 /// with no lock held.
 pub fn configChanged(before: stack.Config, after: stack.Config) void {
-    var buf: [rt.TOLD_BYTES]u8 = undefined;
-    var list: [rt.TOLD_MAX]rt.Told = undefined;
-    const told = rt.changes(toPicture(before), toPicture(after), &buf, &list);
+    // The messages are made on the heap: two kilobytes and more, with
+    // what makes them, is more than a function of the kernel's may have
+    // on its stack (`scripts/check-frames.sh`). Without memory for them
+    // nobody is told of this change.
+    const Scratch = struct { buf: [rt.TOLD_BYTES]u8, list: [rt.TOLD_MAX]rt.Told };
+    const s = heap.allocator.create(Scratch) catch return;
+    defer heap.allocator.destroy(s);
+    const told = rt.changes(toPicture(before), toPicture(after), &s.buf, &s.list);
     for (told) |t| tell(t.group, t.bytes);
 }
 
