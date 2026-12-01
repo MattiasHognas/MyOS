@@ -14,6 +14,7 @@ pub const Action = union(enum) {
     command: Command,
 };
 
+/// An escape sequence the console carries out.
 pub const Command = union(enum) {
     /// `ESC[<row>;<col>H` (counted from 1 in the sequence, from 0 here).
     cursor_to: struct { row: usize, col: usize },
@@ -29,6 +30,7 @@ pub const Command = union(enum) {
     erase_line,
 };
 
+/// Reads the bytes written to the console one at a time.
 pub const Parser = struct {
     state: enum { text, escape, csi } = .text,
     params: [4]usize = .{ 0, 0, 0, 0 },
@@ -36,6 +38,8 @@ pub const Parser = struct {
     /// A digit has been read for the current parameter.
     digits: bool = false,
 
+    /// Take one byte: print it, keep it as part of a sequence, or carry out
+    /// the sequence it ends.
     pub fn feed(self: *Parser, c: u8) Action {
         switch (self.state) {
             .text => {

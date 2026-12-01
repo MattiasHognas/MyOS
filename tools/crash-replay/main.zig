@@ -111,6 +111,8 @@ const MyfsCheck = struct {
 const VolumeReader = struct {
     v: *myfs.Volume,
 
+    /// The file at `path`, as much of it as fits in `buf` from its start; null
+    /// if it is not there or cannot be read.
     pub fn contents(r: VolumeReader, path: []const u8, buf: []u8) ?[]const u8 {
         const ino = r.v.resolve(path) catch return null;
         const n = r.v.read(ino, 0, buf) catch return null;

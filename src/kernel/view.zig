@@ -8,7 +8,8 @@
 //! process can only narrow its own (`narrow`): never see more than it did
 //! (`docs/design-beyond-linux.md`, decision 1; Plan 9's namespaces). Paths
 //! are the same inside a view as outside it: a view hides, it does not
-//! move (a directory shown as another, as `chroot` does, is a later step).
+//! move (a directory shown as another, as `chroot` does, is a task in
+//! `docs/todo.md`: "Views that move as well as hide").
 //!
 //! Every path a process gives is looked at after `..` is resolved, at
 //! every symbolic link on the way and at its end (`syscall.Path`,
@@ -31,6 +32,8 @@ const std = @import("std");
 const heap = @import("heap.zig");
 const viewids = @import("viewids.zig");
 
+/// What a process may name: the paths it sees and the abstract socket
+/// names, narrowed from its parent's view.
 pub const View = struct {
     refs: std.atomic.Value(u32) = .init(1),
     /// Normalized absolute paths, none ending in `/` (but `/` itself).
@@ -214,10 +217,12 @@ pub fn allowsIds(v: ?*const View, h: viewids.Held) bool {
     return viewids.allowsAll(&view.ids, h);
 }
 
+/// One more holder.
 pub fn retain(v: *View) void {
     _ = v.refs.fetchAdd(1, .monotonic);
 }
 
+/// Let go of one hold; the last frees the view, and lets go of its parent.
 pub fn release(v: *View) void {
     var at: ?*View = v;
     while (at) |one| {

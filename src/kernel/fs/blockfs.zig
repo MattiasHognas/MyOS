@@ -101,7 +101,7 @@ pub fn mountDevice(dev: *const blk.Device, device: []const u8, path: []const u8,
 
 /// The volume on `dev` as the root filesystem, in place of the one there
 /// is (the archive the kernel was started with): the system's image on
-/// the disk (`docs/todo.md`, 11.6). It stays for good.
+/// the disk (`sysdisk.zig`). It stays for good.
 pub fn mountRoot(dev: *const blk.Device, device: []const u8, read_only: bool, open: Open, fsOf: *const fn (m: *Mounted) vfs.Fs) MountError!void {
     startReleaser();
     table_lock.lock();
@@ -240,6 +240,7 @@ pub fn diskWrite(ctx: *const anyopaque, lba: u64, count: u32, data: []const u8) 
     dev.write(lba, count, data) catch return error.Io;
 }
 
+/// `diskRead`'s flush: the device's volatile cache written out.
 pub fn diskFlush(ctx: *const anyopaque) error{Io}!void {
     const dev: *const blk.Device = @ptrCast(@alignCast(ctx));
     dev.flush() catch return error.Io;
@@ -272,6 +273,8 @@ pub const Cached = struct {
     const dev_ops: blk.Ops = .{ .read = devRead, .write = devWrite, .flush = devFlush };
     const read_only_ops: blk.Ops = .{ .read = devRead, .flush = devFlush };
 
+    /// The cached blocks as a device of their own, to give a filesystem's
+    /// reader in place of the disk; read-only if asked.
     pub fn device(c: *Cached, read_only: bool) blk.Device {
         return .{ .name = c.inner.name, .block_size = c.inner.block_size, .blocks = c.inner.blocks, .ctx = c, .ops = if (read_only) &read_only_ops else &dev_ops };
     }
@@ -352,6 +355,8 @@ pub fn Names(comptime V: type) type {
         asked: u64 = 0,
         hits: u64 = 0,
 
+        /// Ready to keep names: its slots from the heap (without memory it keeps
+        /// nothing, and every lookup asks the filesystem).
         pub fn init(self: *Self) void {
             self.* = .{};
             const slots = heap.allocator.create([SLOTS]Slot) catch return;
@@ -359,6 +364,7 @@ pub fn Names(comptime V: type) type {
             self.slots = slots;
         }
 
+        /// Give the slots back.
         pub fn deinit(self: *Self) void {
             if (self.slots) |s| heap.allocator.destroy(s);
             self.slots = null;
@@ -385,6 +391,7 @@ pub fn Names(comptime V: type) type {
             return @truncate(h ^ (h >> 32));
         }
 
+        /// What `get` knows of a path.
         pub const Found = union(enum) {
             /// Not kept: the filesystem is to be asked.
             unknown,
@@ -394,6 +401,7 @@ pub fn Names(comptime V: type) type {
             value: *const V,
         };
 
+        /// What was kept for `path`, if anything.
         pub fn get(self: *Self, path: []const u8) Found {
             self.asked += 1;
             const slots = self.slots orelse return .unknown;
@@ -528,6 +536,7 @@ pub fn Files(comptime F: type) type {
             return f;
         }
 
+        /// The file a node of the volume stands for.
         pub fn of(node: *const vfs.Node) *F {
             return @ptrFromInt(node.ctx);
         }

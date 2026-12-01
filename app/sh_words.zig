@@ -13,7 +13,9 @@
 
 const std = @import("std");
 
+/// The shell's operators: pipes, `;`, `&&`, `||`, `&` and the redirections.
 pub const Op = enum { pipe, semicolon, and_and, or_or, background, in, out, append, err_out, err_append, err_to_out };
+/// A word (quotes and escapes taken off) or an operator.
 pub const Token = union(enum) { word: [:0]const u8, op: Op };
 
 pub const Error = error{

@@ -180,6 +180,7 @@ fn addLocked(timer: *Timer, deadline: u64) void {
 /// How often CPU 0 was interrupted to set its timer for a new first
 /// timer (`addLocked`): for tests.
 var zero_woken: std.atomic.Value(u64) = .init(0);
+/// How often a CPU was woken for a timer due at once (for tests).
 pub fn zeroWoken() u64 {
     return zero_woken.load(.monotonic);
 }

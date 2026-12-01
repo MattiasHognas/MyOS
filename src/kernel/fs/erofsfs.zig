@@ -1,7 +1,7 @@
 //! EROFS volumes mounted in the VFS, read-only: the reader of `erofs.zig`
 //! on a block device of the registry, behind a `vfs.Fs`. What the system
-//! image will be read through (`docs/todo.md`, 11.6); today `mount(2)`
-//! puts one at a directory (`syscall.zig`), as it does a FAT32 volume,
+//! image is read through when it is the root (`sysdisk.zig`); `mount(2)`
+//! also puts one at a directory (`syscall.zig`), as it does a FAT32 volume,
 //! and the table of mounted volumes and the counting of held files are
 //! `blockfs.zig`'s, shared with `fatfs.zig`.
 //!
@@ -11,7 +11,7 @@
 //! at, counted. A file's inode number is its nid plus one (nid 0 is a
 //! real inode; the VFS takes 0 to mean "none"), the same each time.
 //!
-//! The volume is read through the page cache (`docs/todo.md`, 11.6):
+//! The volume is read through the page cache:
 //! its inodes, directories and tables as the device's cached pages
 //! (`blockfs.Cached`: read once, read ahead, in large requests), and a
 //! file's data as the file's own pages (`filemap.zig`, "Files that are

@@ -145,8 +145,8 @@ pub const FILES_INITIAL = 32;
 ///
 /// Each limit has the value enforced (Linux's soft limit) and a ceiling
 /// (its hard limit): a process may change the first up to the second and
-/// lower the second, never raise it (`prlimit64`). There are no users to
-/// let one raise it.
+/// lower the second, never raise it (`prlimit64`). Not even user 0: on
+/// Linux a privileged process may, but MyOS's identities grant nothing.
 pub const Limits = struct {
     /// Most pages of physical memory the process may take: its program
     /// (code, data, `.bss`), its stack, the page tables of its address
@@ -562,6 +562,8 @@ pub fn setNice(pid: u64, nice: i64) bool {
     return true;
 }
 
+/// The run time (in TSC cycles, a running slice counted so far), waiting
+/// time and time slices of `p`'s threads now (`/proc/<pid>/schedstat`).
 pub fn schedTotals(p: *Process) struct { run: u64, wait: u64, slices: u64 } {
     const held = tree_lock.acquire();
     defer tree_lock.release(held);
@@ -626,6 +628,7 @@ fn joinArgs(argv: []const []const u8, name: []const u8) error{OutOfMemory}![]u8 
 /// nothing, and that is not an error on Linux: `zombie_ok`).
 pub const SignalResult = enum { sent, no_such, zombie, full };
 
+/// Send `sig` to the process `pid` as `kill` does (`SI_USER`).
 pub fn signalPid(pid: u64, sig: u32) SignalResult {
     return signalPidInfo(pid, sig, signal.fromCaller(sig, signal.SI.USER));
 }
@@ -988,6 +991,8 @@ pub fn inBackground() bool {
 /// Under the tree lock.
 var foreground_group: u64 = 0;
 
+/// Make `pgid` the terminal's foreground group (0: none), the one
+/// Ctrl+C goes to (`TIOCSPGRP`).
 pub fn setForegroundGroup(pgid: u64) enum { ok, no_such } {
     const held = tree_lock.acquire();
     defer tree_lock.release(held);
@@ -996,6 +1001,7 @@ pub fn setForegroundGroup(pgid: u64) enum { ok, no_such } {
     return .ok;
 }
 
+/// The terminal's foreground group (0: none).
 pub fn foregroundGroup() u64 {
     const held = tree_lock.acquire();
     defer tree_lock.release(held);
@@ -1527,7 +1533,7 @@ fn setParentLocked(child: *Process, parent: ?*Process) void {
 
 /// Make a new process that is a copy of the calling one (`fork`, and
 /// `clone` without `CLONE_THREAD`). It has a copy of the caller's memory
-/// (every page copied now: there is no copy-on-write yet), of its
+/// (its pages shared copy-on-write: `vmm.copyUserSpace`), of its
 /// descriptors (sharing their open files), its working directory, its
 /// signal actions and limits, and one thread that starts as if it had
 /// just returned from the same call with result 0, with the caller's
@@ -1787,7 +1793,7 @@ noinline fn copyDescriptors(parent: *Process) error{OutOfMemory}!struct { files:
 /// which need not be loaded: through the kernel's mapping of the page.
 /// Nothing is written if the page is not there or not writable. A page
 /// shared copy-on-write (the child of a `fork`, before it runs) gets its
-/// own copy first; nothing else uses `root` yet.
+/// own copy first. For a new child only: nothing else uses `root` yet.
 fn writeInto(root: u64, addr: u64, value: u32) void {
     if (addr % 4 != 0 or addr >= vmm.USER_END) return;
     var e = vmm.leafEntry(root, addr) orelse return;
@@ -2202,8 +2208,8 @@ noinline fn loadInterpreterImage(root: u64, image: []const u8, limits: elf_image
 /// a child inherits. They are reported, kept on what it makes (`/tmp`'s
 /// owners) and changed by the `set*id` calls as POSIX has it (an
 /// effective user 0 may take any; others only those they hold); they are
-/// not what keeps processes apart, which views and rights do (12.0,
-/// `docs/design-beyond-linux.md` decision 1).
+/// not what keeps processes apart, which views and rights do
+/// (`docs/design-beyond-linux.md` decision 1, `viewids.zig`).
 pub const Cred = struct {
     uid: [3]u32 = .{ 0, 0, 0 },
     gid: [3]u32 = .{ 0, 0, 0 },
@@ -2253,6 +2259,7 @@ pub const Rights = packed struct(u16) {
 
     pub const all: Rights = .{};
 
+    /// The rights as the bits a descriptor keeps.
     pub fn bits(r: Rights) u16 {
         return @bitCast(r);
     }

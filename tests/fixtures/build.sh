@@ -45,7 +45,7 @@
 #   dotnet-hello-static .NET compiled ahead of time (Native AOT) for
 #                       linux-musl, statically linked at a fixed address,
 #                       with Zig as the linker (zig-link). Not how a .NET
-#                       developer builds (docs/todo.md, 9): it shows what
+#                       developer builds (dotnet-hello-app is): it shows what
 #                       the runtime's core asks of the kernel
 #   dotnet-persist-static  the "persist" scenario's .NET program
 #                       (`src/dotnet-persist`), static as the one above

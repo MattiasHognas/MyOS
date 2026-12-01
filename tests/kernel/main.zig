@@ -428,8 +428,8 @@ fn goHttpServer() TestError!void {
     try expectFootprint(memory);
 }
 
-/// An ASP.NET Core API on Kestrel, unmodified, reached from the host:
-/// milestone 12's exit test. As `goHttpServer`, with the .NET runtime:
+/// An ASP.NET Core API on Kestrel, unmodified, reached from the host.
+/// As `goHttpServer`, with the .NET runtime:
 /// the peer fetches `/api/hello/host` (JSON) and `/quit`.
 fn aspNetServer() TestError!void {
     helpers.useQemuAddress();
@@ -1882,8 +1882,8 @@ fn dotnetRealApp() TestError!void {
     }
     helpers.traceUnknownSyscalls(true);
     defer helpers.traceUnknownSyscalls(false);
-    // A home that can be written: the image's cannot be until there is a
-    // disk (11), and the runtime keeps per-user state there.
+    // A home that can be written: the test image's cannot (it is the
+    // archive in memory), and the runtime keeps per-user state there.
     const code = helpers.runProgramArgs(path, &.{path}, &.{ "TMPDIR=/tmp", "HOME=/tmp" }) orelse return error.Failed;
     if (code != 0) report("dotnet real app: checks that failed", code);
     try check(code == 0);

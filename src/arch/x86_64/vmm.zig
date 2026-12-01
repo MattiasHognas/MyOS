@@ -503,9 +503,11 @@ pub fn splitHugeIn(root: u64, start: u64, end: u64, all: bool) error{OutOfMemory
     return added;
 }
 
-/// Copy every user page of the address space `from` into the empty address
-/// space `to`: a new page with the same contents and the same entry bits
-/// for each one (`fork`, without copy-on-write). Returns how many pages
+/// Copy the user half of the address space `from` into the empty address
+/// space `to` (`fork`): each private page shared by both, read-only and
+/// marked copy-on-write (`copyPage`; copied now only if it has as many
+/// owners as can be counted), a shared mapping's page shared, a file's
+/// page in the page cache left for the child to fault in. Returns how many pages
 /// and page tables `to` took. On `error.OutOfMemory`, what was copied so
 /// far stays in `to`, for the caller to destroy with it. Whoever holds the
 /// lock of `from`'s mappings must hold it throughout.
@@ -522,6 +524,7 @@ pub const Skip = struct {
     ctx: *const anyopaque,
     in: *const fn (ctx: *const anyopaque, start: u64, end: u64) Share,
 
+    /// How much of a range `in` leaves out: none, all or part.
     pub const Share = enum { none, all, part };
 };
 
@@ -748,6 +751,7 @@ pub const Unmapped = struct {
     /// Pages and page tables taken out.
     freed: usize = 0,
 
+    /// The flush and the freeing: after the lock is let go.
     pub fn finish(self: *Unmapped) void {
         self.gather.small = &self.small;
         self.gather.finish();

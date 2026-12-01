@@ -83,6 +83,7 @@ pub fn buildQuery(buf: []u8, id: u16, name: []const u8) ?usize {
     return at + 5;
 }
 
+/// What a DNS answer says of the name asked for.
 pub const Answer = union(enum) {
     /// The name's address (the first one the answer has).
     address: [4]u8,

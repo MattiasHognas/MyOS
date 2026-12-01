@@ -58,7 +58,8 @@ pub const Sys = struct {
     pub const signalfd4 = 289;
     /// `pread64(fd, buf, count, offset) -> bytes read`, leaving the file's offset.
     pub const pread64 = 17;
-    /// `ioctl(fd, request, arg)`: no device has requests yet, so `ENOTTY`.
+    /// `ioctl(fd, request, arg)`: the terminal's, a socket's and a block
+    /// device's requests (`syscall.zig`); others `ENOTTY`.
     pub const ioctl = 16;
     /// `writev(fd, iov, iovcnt) -> bytes written`: `write` from several buffers.
     pub const writev = 20;
@@ -264,8 +265,8 @@ pub const Sys = struct {
     /// flags) -> 0` takes it away again.
     pub const mount = 165;
     pub const umount2 = 166;
-    /// The identity calls: there are no users (every process is user 0,
-    /// group 0, as `stat` says every file is), so they report that.
+    /// The identity calls: each process has real, effective and saved user
+    /// and group IDs (`process.Cred`), a compatibility layer, not security.
     pub const getuid = 102;
     pub const getgid = 104;
     pub const geteuid = 107;
@@ -286,7 +287,7 @@ pub const Sys = struct {
     /// `mlock(addr, length) -> 0` and `munlock`: memory is never paged out.
     pub const mlock = 149;
     pub const munlock = 150;
-    /// `prctl(option, ...)`: no option is supported yet (`EINVAL`).
+    /// `prctl(option, ...)`: `PR_SET_NAME` and `PR_GET_NAME`; others `EINVAL`.
     pub const prctl = 157;
     /// `arch_prctl(code, addr)`: get or set the thread's FS or GS base (`ARCH`).
     pub const arch_prctl = 158;
@@ -390,9 +391,10 @@ pub const Sys = struct {
     /// process pass a memory barrier.
     pub const membarrier = 324;
 
-    /// First private (non-Linux) syscall number, far above Linux's range
-    /// (under 500) and below the x32 bit (0x4000_0000). Milestone 6 replaces
-    /// the private calls with Linux ones.
+    /// The first number of MyOS's early private calls, far above Linux's
+    /// range (under 500) and below the x32 bit (0x4000_0000). Both were
+    /// replaced by Linux's calls; MyOS's own calls today are the ones
+    /// above from 1024 (`myos_view` and the rest).
     pub const PRIVATE_BASE = 0x4D59_00; // "MY"
     // PRIVATE_BASE + 0 was `myos_getchar` (keys come through `read` on
     // descriptor 0 now), + 1 `myos_run` (programs are started with `fork`
@@ -556,6 +558,7 @@ pub const PATH_MAX = 4096;
 /// (inode number, offset of the next entry, record length, type), and the
 /// types.
 pub const DIRENT_HEADER = 19;
+/// Directory entry types (`d_type`).
 pub const DT = struct {
     pub const FIFO = 1;
     pub const CHR = 2;
@@ -750,6 +753,7 @@ pub const SigStack = extern struct {
     size: u64 = 0,
 };
 
+/// `sigaltstack` flags and sizes.
 pub const SS = struct {
     pub const ONSTACK = 1;
     pub const DISABLE = 2;
@@ -764,6 +768,7 @@ pub const PollFd = extern struct {
     revents: i16,
 };
 
+/// `poll` events.
 pub const POLL = struct {
     pub const IN = 0x001;
     pub const OUT = 0x004;
@@ -784,6 +789,7 @@ pub const TimeSpec = extern struct {
     nsec: i64,
 };
 
+/// Clock IDs (`clock_gettime` and the rest).
 pub const CLOCK = struct {
     pub const REALTIME = 0;
     pub const MONOTONIC = 1;
@@ -847,6 +853,7 @@ pub const S = struct {
     pub const IFSOCK = 0o140000;
 };
 
+/// `lseek`'s `whence`.
 pub const SEEK = struct {
     pub const SET = 0;
     pub const CUR = 1;
@@ -869,6 +876,7 @@ pub const RLimit = extern struct {
     max: u64,
 };
 pub const RLIM_INFINITY: u64 = ~@as(u64, 0);
+/// Resource-limit numbers (`getrlimit`, `prlimit64`).
 pub const RLIMIT = struct {
     pub const DATA = 2;
     pub const STACK = 3;
@@ -975,6 +983,7 @@ pub const Termios = extern struct {
     cc: [19]u8 = @splat(0),
 };
 
+/// The terminal's `termios` flags and control characters.
 pub const TERMIOS = struct {
     // iflag
     pub const ICRNL = 0o400;
@@ -1028,6 +1037,7 @@ pub const EpollEvent = extern struct {
     data: u64 align(1),
 };
 
+/// `epoll` events, flags and `epoll_ctl` operations.
 pub const EPOLL = struct {
     pub const IN = 0x001;
     pub const PRI = 0x002;
@@ -1045,6 +1055,7 @@ pub const EPOLL = struct {
     pub const CLOEXEC = 0o2000000;
 };
 
+/// `flock` operations.
 pub const LOCK = struct {
     pub const SH = 1;
     pub const EX = 2;
@@ -1052,6 +1063,7 @@ pub const LOCK = struct {
     pub const UN = 8;
 };
 
+/// `signalfd4` flags.
 pub const SFD = struct {
     pub const NONBLOCK = 0o4000;
     pub const CLOEXEC = 0o2000000;
@@ -1084,6 +1096,7 @@ pub const SignalfdSiginfo = extern struct {
     _pad: [28]u8 = @splat(0),
 };
 
+/// `eventfd2` flags.
 pub const EFD = struct {
     pub const SEMAPHORE = 1;
     pub const NONBLOCK = 0o4000;
@@ -1203,6 +1216,7 @@ pub const MFD = struct {
 /// `fcntl` commands for seals, and the seals.
 pub const F_ADD_SEALS: u64 = 1033;
 pub const F_GET_SEALS: u64 = 1034;
+/// `memfd` seals.
 pub const F_SEAL = struct {
     pub const SEAL: u64 = 0x1;
     pub const SHRINK: u64 = 0x2;
@@ -1231,6 +1245,7 @@ pub const SOCK = struct {
     pub const CLOEXEC = 0o2000000;
 };
 
+/// IP protocol numbers, and the levels of their socket options.
 pub const IPPROTO = struct {
     pub const IP = 0;
     pub const ICMP = 1;
@@ -1275,6 +1290,7 @@ pub const SockaddrNl = extern struct {
     groups: u32 = 0,
 };
 
+/// Socket options of `SOL_SOCKET`.
 pub const SO = struct {
     pub const REUSEADDR = 2;
     pub const TYPE = 3;
@@ -1299,6 +1315,7 @@ pub const SO = struct {
     pub const DOMAIN = 39;
 };
 
+/// Socket options of `IPPROTO_TCP`.
 pub const TCP = struct {
     pub const NODELAY = 1;
     pub const KEEPIDLE = 4;

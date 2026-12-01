@@ -71,7 +71,7 @@ pub const PerCpu = extern struct {
     /// The running thread has had no tick since it got the CPU: it is not
     /// taken from for a woken thread before its first (`thread.preemptible`).
     fresh: bool = false,
-    /// Whether this CPU takes threads from the ready queue. While it does
+    /// Whether this CPU takes threads from the ready queues. While it does
     /// not, it runs only the thread it started in (`idle_thread`), which
     /// halts between interrupts: the CPU is parked. Changed under the
     /// scheduler lock, by any CPU.
@@ -227,6 +227,7 @@ const MSR_TSC_AUX = 0xC000_0103;
 /// `RDTSCP`, both reading `TSC_AUX`.
 pub const GetcpuMode = enum(u32) { none = 0, rdpid = 1, rdtscp = 2 };
 
+/// What this CPU has.
 pub fn getcpuMode() GetcpuMode {
     if (cpu.cpuid(7, 0).ecx & (1 << 22) != 0) return .rdpid;
     if (cpu.cpuid(0x8000_0000, 0).eax >= 0x8000_0001 and cpu.cpuid(0x8000_0001, 0).edx & (1 << 27) != 0) return .rdtscp;

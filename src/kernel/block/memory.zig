@@ -6,6 +6,7 @@
 const std = @import("std");
 const blk = @import("device.zig");
 
+/// A block device whose blocks are a byte slice in memory.
 pub const Memory = struct {
     /// The device's contents; its length is a whole number of blocks.
     bytes: []u8,

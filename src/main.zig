@@ -98,6 +98,7 @@ pub const kernel = struct {
     pub const reclock = @import("kernel/reclock.zig");
     pub const inotify = @import("kernel/inotify.zig");
     pub const readiness = @import("kernel/readiness.zig");
+    /// The network: devices, the protocol stack, TCP and the rest.
     pub const net = struct {
         pub const netdev = @import("kernel/net/netdev.zig");
         pub const stack = @import("kernel/net/stack.zig");

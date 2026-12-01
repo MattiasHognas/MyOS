@@ -143,6 +143,7 @@ fn allSet(map: *const [WORDS]u64, first: usize, last: usize) bool {
     return true;
 }
 
+/// The datagrams being put back together, with the limits on them.
 pub const Table = struct {
     slots: []Slot,
     /// The most bytes of data held over all datagrams in progress.
@@ -158,6 +159,7 @@ pub const Table = struct {
         duplicates: u64 = 0,
     } = .{},
 
+    /// A table over `slots`, holding at most `max_bytes` of data in all.
     pub fn init(slots: []Slot, max_bytes: usize) Table {
         for (slots) |*s| s.used = false;
         return .{ .slots = slots, .max_bytes = max_bytes };

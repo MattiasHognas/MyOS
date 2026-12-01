@@ -2,8 +2,9 @@
 //!
 //! Replaces the legacy 8259 PIC: `init` masks the PIC, enables this CPU's local
 //! APIC and masks every I/O APIC input. `route` then unmasks individual legacy
-//! IRQs, and `timerInit` calibrates the LAPIC timer against the HPET and starts
-//! it in periodic mode.
+//! IRQs, and `timerInit` calibrates the LAPIC timer against the HPET and arms
+//! it. The timer is one-shot: `timer.arm` sets it again for what is due next
+//! (`timerOneShot`), or stops it (`timerStop`).
 //!
 //! **x2APIC.** Where the CPU has it, every local APIC runs in x2APIC mode,
 //! with its registers as MSRs instead of a page of memory, as Linux runs
@@ -49,6 +50,7 @@ fn msrOf(off: usize) u32 {
     return 0x800 + @as(u32, @intCast(off >> 4));
 }
 
+/// Read a local APIC register (by its MMIO offset, in either mode).
 pub fn readReg(off: usize) u32 {
     return if (x2apic) @truncate(cpu.rdmsr(msrOf(off))) else lapicReg(off).*;
 }
@@ -184,10 +186,11 @@ pub fn route(irq: u8, vector: u8) void {
     ioWrite(0x10 + 2 * idx, low); // write low last: unmasks it
 }
 
-/// Calibrate the LAPIC timer and start it firing `TIMER_VECTOR` `hz` times per second.
+/// Calibrate the LAPIC timer and arm it for the first time.
 ///
 /// Measures the timer rate by letting it count down for 10 ms of HPET time,
-/// stores the result in `ticks_per_ms`, then switches it to periodic mode.
+/// stores the result in `ticks_per_ms`, then arms it one-shot
+/// (`timer.arm`). `hz` is no longer used: the timer is not periodic.
 /// Requires `init` and `hpet.init` to have run.
 pub fn timerInit(hz: u32) void {
     writeReg(0x3E0, 0x3); // divide the bus clock by 16

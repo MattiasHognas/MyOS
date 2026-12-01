@@ -9,7 +9,8 @@
 //! while a mapping has it.
 //!
 //! It may hold half of the machine's memory, as Linux's tmpfs does by
-//! default. What it holds is not charged to any process yet.
+//! default. What it holds is not charged to any process (`docs/todo.md`,
+//! "A process charged for the kernel memory it causes").
 
 const std = @import("std");
 
@@ -26,11 +27,13 @@ fn now() i64 {
 }
 
 const PageBlocks = struct {
+    /// A page for a block of a file (contents undefined).
     pub fn alloc() ?*[ramfs.BLOCK]u8 {
         const phys = pmm.alloc() orelse return null;
         return @ptrCast(pmm.physToVirt(phys));
     }
 
+    /// Give up the file's hold on a block.
     pub fn free(block: *[ramfs.BLOCK]u8) void {
         // One owner less: a shared mapping may have it still.
         pmm.release(pmm.virtToPhys(@intFromPtr(block)));

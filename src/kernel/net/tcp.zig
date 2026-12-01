@@ -122,6 +122,7 @@ pub const DEFAULT_MSS: u16 = 1460;
 /// What a peer that names no MSS is taken to accept (RFC 9293, 3.7.1).
 const PEER_DEFAULT_MSS: u16 = 536;
 
+/// A segment's control bits.
 pub const Flags = packed struct(u8) {
     fin: bool = false,
     syn: bool = false,
@@ -133,6 +134,7 @@ pub const Flags = packed struct(u8) {
     cwr: bool = false,
 };
 
+/// The timestamps option (RFC 7323): our clock, and the peer's echoed.
 pub const Timestamps = struct { val: u32, ecr: u32 };
 
 /// Sequence numbers `left` up to (not including) `right` that a receiver
@@ -325,6 +327,7 @@ fn seqLe(a: u32, b: u32) bool {
     return @as(i32, @bitCast(a -% b)) <= 0;
 }
 
+/// One end of a connection: an address and a port.
 pub const Endpoint = struct { addr: Ip = 0, port: u16 = 0 };
 
 /// A hash of a connection's two ends under `key`: nobody who does not
@@ -349,6 +352,7 @@ pub fn pickAmong(hash: u64, n: u64) u64 {
     return hash % n;
 }
 
+/// The connection's state, as RFC 9293 names them.
 pub const State = enum {
     closed,
     syn_sent,
@@ -477,6 +481,7 @@ const Ring = struct {
 /// above the base it passes (removing those the base has reached).
 const Ranges = struct {
     pub const N = 8;
+    /// One range held beyond the acknowledgement, and when it last changed.
     pub const Range = struct { left: u32, right: u32, changed: u64 };
 
     items: [N]Range = undefined,
@@ -484,6 +489,7 @@ const Ranges = struct {
     /// Counts changes: the range changed last has the highest `changed`.
     clock: u64 = 0,
 
+    /// The ranges there are.
     pub fn slice(self: *const Ranges) []const Range {
         return self.items[0..self.count];
     }
@@ -562,6 +568,7 @@ const Ranges = struct {
 /// same per segment, in each packet buffer, with microseconds.)
 pub const SentRuns = struct {
     pub const N = 16;
+    /// One run of bytes sent at once, up to `end`.
     pub const Run = struct {
         end: u32 = 0,
         /// When it was sent, in microseconds (`Connection.micros`).
@@ -592,6 +599,7 @@ pub const SentRuns = struct {
     /// The number the next sending takes.
     next: u64 = 1,
 
+    /// The runs there are, the oldest first.
     pub fn slice(self: *const SentRuns) []const Run {
         return self.items[0..self.count];
     }
@@ -807,6 +815,7 @@ pub const cookie = struct {
         return ts;
     }
 
+    /// The options a SYN cookie keeps: window scale and SACK permitted.
     pub const Options = struct { wscale: ?u8 = null, sack: bool = false };
 
     /// What `timestamp` put in `ecr`, as the peer echoes it.
@@ -837,6 +846,9 @@ pub const cookie = struct {
     }
 };
 
+/// One TCP connection: its state machine, sequence numbers, timers,
+/// retransmission and congestion control, and its send and receive rings
+/// (over memory `stack.zig` gives it).
 pub const Connection = struct {
     state: State = .closed,
     config: Config = .{},

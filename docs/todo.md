@@ -480,6 +480,15 @@ hold up these three.
   interrupted when no count is given (now four), errors that come back
   for a request (ICMP unreachable, time exceeded) shown, `connect` and
   `bind` on the echo socket. And `nc -u` for UDP.
+- [ ] **Other processes' threads**: `tgkill`, `rt_tgsigqueueinfo` and the
+  `sched_*` calls on a thread of another process, as Linux allows (today
+  `ESRCH`: `syscall.zig`, `schedTarget`, `sysTgkill`), within what the
+  caller's view lets it see.
+- [ ] **pidfds**: `pidfd_open`, `pidfd_send_signal`, `waitid(P_PIDFD)`
+  and `CLONE_PIDFD`, when a runtime asks (systemd-style supervisors,
+  newer glibc's `posix_spawn`).
+- [ ] **Unix-domain autobind**: `bind` with only the family gives an
+  abstract name of the kernel's choosing, as Linux does (today `EINVAL`).
 
 *Ideas, not plans* (the native ABI is Linux's, and there is one of it)
 
@@ -501,6 +510,10 @@ hold up these three.
 - [ ] **More storage and network devices.**
 - [ ] **CPU feature discovery, and testing on more QEMU models and on real
   hardware.**
+- [ ] **NUMA**: nodes told apart (ACPI's SRAT), memory given from the
+  CPU's own node, and `/sys/devices/system/node` saying so (today one
+  node with everything: `procfs.zig`). When a machine with several nodes
+  is a target.
 
 ## Testing, CI and observability
 

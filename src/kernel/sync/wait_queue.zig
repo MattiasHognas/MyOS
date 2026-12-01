@@ -38,6 +38,7 @@ const timer = @import("../timer.zig");
 const spinlock = @import("spinlock.zig");
 const SpinLock = spinlock.SpinLock;
 
+/// Threads waiting for something, woken in the order they came.
 pub const WaitQueue = struct {
     head: ?*Thread = null,
     tail: ?*Thread = null,

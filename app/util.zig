@@ -9,18 +9,23 @@ const linux = std.os.linux;
 
 pub const SYS = linux.SYS;
 
+/// A system call with no arguments; its raw result.
 pub fn sys0(n: SYS) usize {
     return linux.syscall0(n);
 }
+/// A system call with one argument; its raw result.
 pub fn sys1(n: SYS, a: usize) usize {
     return linux.syscall1(n, a);
 }
+/// A system call with two arguments; its raw result.
 pub fn sys2(n: SYS, a: usize, b: usize) usize {
     return linux.syscall2(n, a, b);
 }
+/// A system call with three arguments; its raw result.
 pub fn sys3(n: SYS, a: usize, b: usize, c: usize) usize {
     return linux.syscall3(n, a, b, c);
 }
+/// A system call with four arguments; its raw result.
 pub fn sys4(n: SYS, a: usize, b: usize, c: usize, d: usize) usize {
     return linux.syscall4(n, a, b, c, d);
 }
@@ -29,6 +34,7 @@ pub fn sys4(n: SYS, a: usize, b: usize, c: usize, d: usize) usize {
 pub fn isErr(rc: usize) bool {
     return rc > std.math.maxInt(usize) - 4095;
 }
+/// The error number of a result `isErr` says is an error.
 pub fn errnoOf(rc: usize) u16 {
     return @intCast(0 -% rc);
 }
@@ -81,6 +87,7 @@ pub fn message(e: u16) []const u8 {
 
 pub const AT_FDCWD: usize = @bitCast(@as(isize, -100));
 
+/// `open` flags.
 pub const O = struct {
     pub const RDONLY = 0;
     pub const WRONLY = 1;
@@ -98,10 +105,12 @@ pub fn open(path: [*:0]const u8, flags: usize, mode: usize) usize {
     return sys4(.openat, AT_FDCWD, @intFromPtr(path), flags, mode);
 }
 
+/// `close(fd)`, its result ignored.
 pub fn close(fd: usize) void {
     _ = sys1(.close, fd);
 }
 
+/// `read(fd, buf)`; the raw result.
 pub fn read(fd: usize, buf: []u8) usize {
     return sys3(.read, fd, @intFromPtr(buf.ptr), buf.len);
 }
@@ -162,6 +171,7 @@ pub fn bindTcp(fd: usize, addr: [4]u8, port: u16) usize {
     return sys3(.bind, fd, @intFromPtr(&a), @sizeOf(SockaddrIn));
 }
 
+/// `listen(fd, backlog)`; the raw result.
 pub fn listen(fd: usize, backlog: usize) usize {
     return sys2(.listen, fd, backlog);
 }
@@ -173,6 +183,7 @@ pub fn accept(fd: usize) usize {
 
 pub const SHUT_WR = 1;
 
+/// `shutdown(fd, how)`; the raw result.
 pub fn shutdown(fd: usize, how: usize) usize {
     return sys2(.shutdown, fd, how);
 }
@@ -222,6 +233,7 @@ pub fn recvFromIp4(fd: usize, buf: []u8, from: *[4]u8) usize {
 
 const dns = @import("dns_text");
 
+/// What looking up a host name gave: an address, or why there is none.
 pub const Resolved = union(enum) {
     address: [4]u8,
     /// There is no such name (or it has no IPv4 address).
@@ -350,6 +362,7 @@ pub const Out = struct {
     buf: [4096]u8 = undefined,
     len: usize = 0,
 
+    /// Add `bytes`, writing out what was buffered first if they do not fit.
     pub fn write(self: *Out, bytes: []const u8) void {
         if (bytes.len > self.buf.len - self.len) self.flush();
         if (bytes.len > self.buf.len) {
@@ -360,21 +373,25 @@ pub const Out = struct {
         self.len += bytes.len;
     }
 
+    /// Add formatted text.
     pub fn print(self: *Out, comptime fmt: []const u8, args: anytype) void {
         var tmp: [512]u8 = undefined;
         self.write(std.fmt.bufPrint(&tmp, fmt, args) catch tmp[0..]);
     }
 
+    /// Write out what is buffered.
     pub fn flush(self: *Out) void {
         _ = writeAll(self.fd, self.buf[0..self.len]);
         self.len = 0;
     }
 };
 
+/// Whether two strings are the same.
 pub fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
+/// A NUL-terminated string as a slice.
 pub fn span(s: [*:0]const u8) []const u8 {
     return std.mem.span(s);
 }
@@ -408,6 +425,7 @@ pub fn stat(path: [*:0]const u8, st: *Stat) usize {
     return sys4(.newfstatat, AT_FDCWD, @intFromPtr(path), @intFromPtr(st), 0);
 }
 
+/// Whether a mode is a directory's.
 pub fn isDir(mode: u32) bool {
     return mode & 0o170000 == 0o040000;
 }

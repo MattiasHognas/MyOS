@@ -6,6 +6,7 @@
 
 const std = @import("std");
 
+/// One flag, taken with compare-and-swap and spun on.
 pub const RawSpinLock = struct {
     locked: std.atomic.Value(bool) = .init(false),
 

@@ -88,6 +88,7 @@ fn meldSiblings(first: ?*Timer) ?*Timer {
     return heap;
 }
 
+/// The kernel's timers, ordered by when they are due (a heap).
 pub const Queue = struct {
     /// The earliest timer: the heap's root.
     root: ?*Timer = null,

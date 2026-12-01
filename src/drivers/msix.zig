@@ -11,6 +11,7 @@ const vmm = @import("../arch/x86_64/vmm.zig");
 
 const CAP_MSIX: u8 = 0x11;
 
+/// A device's MSI-X table, mapped: one vector per entry.
 pub const Table = struct {
     dev: pci.Device,
     cap: u8,

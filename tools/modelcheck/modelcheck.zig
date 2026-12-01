@@ -65,6 +65,7 @@ pub fn Result(comptime Model: type) type {
         failing_state: ?Model.State,
         gpa: std.mem.Allocator,
 
+        /// Free what the result holds.
         pub fn deinit(self: *@This()) void {
             if (self.failure) |f| self.gpa.free(f.trace);
             self.* = undefined;

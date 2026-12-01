@@ -93,10 +93,13 @@ pub const OpenError = error{
     ReadOnly,
 };
 
+/// How `open` opens a volume: read-only, or read-write (which frees what
+/// the orphan list holds).
 pub const OpenOptions = struct {
     read_only: bool = false,
 };
 
+/// What `format` makes a new volume with.
 pub const FormatOptions = struct {
     /// The volume's identity, and the key of the hash of names: random for
     /// a volume made by the kernel, given (or made from the command line)
@@ -144,6 +147,7 @@ pub const KeepOpen = struct {
     is_open: *const fn (ctx: *anyopaque, ino: u64) bool,
 };
 
+/// The volume's size and what is free (`statfs`).
 pub const Stats = struct {
     blocks: u64,
     /// Blocks not used by the tree being built.
@@ -160,6 +164,8 @@ fn slackOf(blocks: u64) u64 {
     return std.math.clamp(blocks / 64, 16, 8192);
 }
 
+/// An open myfs volume: its last commit, the changes since (in memory
+/// until the next `commit`), and the device they go to.
 pub const Volume = struct {
     gpa: std.mem.Allocator,
     dev: block.Device,
@@ -431,6 +437,7 @@ pub const Volume = struct {
         gpa.destroy(v);
     }
 
+    /// The generation of the last commit.
     pub fn generation(v: *const Volume) u64 {
         return v.sb.generation;
     }
@@ -453,6 +460,7 @@ pub const Volume = struct {
         return v.tree.dirty + v.written;
     }
 
+    /// The volume's size and what is free, with the changes not yet committed.
     pub fn stats(v: *const Volume) Stats {
         return .{
             .blocks = v.sb.layout.blocks,
@@ -616,6 +624,7 @@ pub const Volume = struct {
     // -----------------------------------------------------------------
     // Looking up and listing
 
+    /// Inode `ino`; `error.NotFound` if there is none.
     pub fn stat(v: *Volume, ino: u64) Error!Inode {
         var i: Inode = undefined;
         try v.statInto(ino, &i);
@@ -690,6 +699,7 @@ pub const Volume = struct {
     // -----------------------------------------------------------------
     // Making
 
+    /// What a new inode is made with.
     pub const New = struct {
         type: FileType = .file,
         /// Permission bits.
@@ -750,6 +760,7 @@ pub const Volume = struct {
         try v.putInode(dir, d);
     }
 
+    /// Make directory `name` in `dir`; its inode number.
     pub fn mkdir(v: *Volume, dir: u64, name: []const u8, mode: u32, uid: u32, gid: u32) Error!u64 {
         var d: Inode = undefined;
         try v.checkNew(dir, name, &d);
@@ -1058,6 +1069,7 @@ pub const Volume = struct {
     // -----------------------------------------------------------------
     // Metadata
 
+    /// Change inode `ino`'s mode, owner, group or times: those `a` gives.
     pub fn setAttr(v: *Volume, ino: u64, a: Attr) Error!void {
         try v.writable();
         var i: Inode = undefined;

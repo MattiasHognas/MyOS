@@ -27,6 +27,7 @@ pub fn parsePort(text: []const u8) ?u16 {
     return if (port == 0) null else port;
 }
 
+/// An `http://` URL taken apart.
 pub const Url = struct {
     /// The host as written (an address, or a name).
     host: []const u8,

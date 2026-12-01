@@ -22,6 +22,8 @@ pub const FreeError = error{
     NotAllocated,
 };
 
+/// The page allocator's bookkeeping: a bit per page for taken and one for
+/// managed, how many are free, and where to look for the next free one.
 pub const PageBitmap = struct {
     /// One bit per page; 1 = taken (or not managed).
     used: []u8,

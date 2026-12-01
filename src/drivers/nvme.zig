@@ -940,6 +940,8 @@ pub fn spreadInterrupts() void {
     log.info("{d} I/O queue pairs for {d} CPUs, {d} with an MSI-X vector of their own", .{ io_count, online, entries });
 }
 
+/// Counts for the tests: who took the completions, and the most commands
+/// in flight at once.
 pub const IoStats = struct { by_interrupt: u64 = 0, by_waiter: u64 = 0, peak_in_flight: u32 = 0 };
 
 /// The I/O queues so far: completions taken by their interrupts and by
@@ -956,6 +958,7 @@ pub fn ioStats() IoStats {
     return s;
 }
 
+/// One I/O queue's counts, and the CPU its interrupt goes to.
 pub const QueueStats = struct { commands: u64 = 0, by_interrupt: u64 = 0, by_waiter: u64 = 0, irq_cpu: u32 = 0 };
 
 /// I/O queue `i`'s commands and completions so far, and where its
@@ -994,6 +997,7 @@ pub fn busMastering() bool {
 const KernelPages = struct {
     writable: bool,
 
+    /// The physical address of `virt`; null if it is not mapped as needed.
     pub fn phys(p: KernelPages, virt: u64) ?u64 {
         if (!vmm.permits(vmm.kernel_root, virt, p.writable, false)) return null;
         return vmm.translate(vmm.kernel_root, virt);
@@ -1081,6 +1085,8 @@ const PagesOf = struct {
     pages: []const *const [cmd.PAGE]u8,
     writable: bool,
 
+    /// The physical address of byte `virt` of the transfer; null if its page
+    /// is not mapped as needed.
     pub fn phys(p: PagesOf, virt: u64) ?u64 {
         const i: usize = @intCast(virt / cmd.PAGE);
         if (i >= p.pages.len) return null;
@@ -1139,7 +1145,7 @@ comptime {
 /// request, and return without waiting for it: `finishPages` waits. So a
 /// thread can have several commands in flight, as many as it has started,
 /// where a call that waits has one (the queues hold 63 each; the cache's
-/// I/O threads had one request each in flight: `docs/todo.md`, 11.4).
+/// I/O threads had one request each in flight before this).
 /// The pages must stay as they are until `finishPages` has returned.
 ///
 /// `error.Failed` if it cannot be started now without waiting (the

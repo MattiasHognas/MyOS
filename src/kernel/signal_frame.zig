@@ -91,12 +91,14 @@ pub const SigInfo = extern struct {
     /// that faulted (signals from faults) in its first 8 bytes.
     fields: [112]u8 = @splat(0),
 
+    /// The `siginfo` of a fault at `addr` (`SIGSEGV`, `SIGBUS`, `SIGFPE`, ...).
     pub fn fromFault(signo: u32, code: i32, addr: u64) SigInfo {
         var info: SigInfo = .{ .signo = @intCast(signo), .code = code };
         std.mem.writeInt(u64, info.fields[0..8], addr, .little);
         return info;
     }
 
+    /// The `siginfo` of a signal a process sent (`kill`, `tgkill`).
     pub fn fromProcess(signo: u32, code: i32, pid: u32, uid: u32) SigInfo {
         var info: SigInfo = .{ .signo = @intCast(signo), .code = code };
         std.mem.writeInt(u32, info.fields[0..4], pid, .little);

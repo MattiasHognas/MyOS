@@ -35,8 +35,8 @@
 //! directory that names an ancestor of its own cannot make it go round.
 //!
 //! What is kept between calls: one block (up to 4 KiB) of the volume, the
-//! last one read through it (decision 3: no cache of the disk, the page
-//! cache of 11.4 will be it). Whole blocks of a file's data go straight
+//! last one read through it (the disk's cache is not this file's: in the
+//! kernel the blocks come from the page cache, `erofsfs.zig`). Whole blocks of a file's data go straight
 //! into the caller's buffer.
 //!
 //! The caller keeps one call at a time on a volume (the kernel's
@@ -232,6 +232,7 @@ pub const Error = error{
     NameTooLong,
 };
 
+/// What an inode is.
 pub const Kind = enum { file, directory, symlink, char_device, block_device, fifo, socket };
 
 /// An inode, read and checked.
@@ -263,10 +264,12 @@ pub const Inode = struct {
 
     pub const NO_BLOCK = std.math.maxInt(u64);
 
+    /// A device's major number.
     pub fn major(i: *const Inode) u32 {
         return (i.rdev & 0xFFF00) >> 8;
     }
 
+    /// A device's minor number.
     pub fn minor(i: *const Inode) u32 {
         return (i.rdev & 0xFF) | ((i.rdev >> 12) & 0xFFF00);
     }

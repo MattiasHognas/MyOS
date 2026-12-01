@@ -57,6 +57,8 @@ fn mask(prefix: u8) u32 {
     return if (prefix == 0) 0 else ~@as(u32, 0) << @intCast(32 - @as(u32, prefix));
 }
 
+/// What of the network a process may reach: its rules, shared by the
+/// processes and sockets that hold it.
 pub const Grant = struct {
     refs: std.atomic.Value(u32) = .init(1),
     count: usize = 0,

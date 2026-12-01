@@ -63,6 +63,7 @@ pub fn changeCount() u64 {
     return version;
 }
 
+/// Have the terminal show what it echoes through `printer`.
 pub fn init(printer: *const fn ([]const u8) void) void {
     show = printer;
 }
@@ -128,6 +129,7 @@ fn leaveLine(me: *Reader) void {
     }
 }
 
+/// What a read of the terminal gives.
 pub const ReadResult = union(enum) {
     /// Bytes read; 0 is the end of input (Ctrl+D on an empty line).
     bytes: usize,
@@ -255,6 +257,7 @@ pub fn reset() void {
 var window: abi.WinSize = .{ .rows = 25, .cols = 80 };
 var window_lock: SpinLock = .{};
 
+/// The window's size (`TIOCGWINSZ`).
 pub fn windowSize() abi.WinSize {
     const held = window_lock.acquire();
     defer window_lock.release(held);

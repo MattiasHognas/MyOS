@@ -1,5 +1,5 @@
 //! Network devices, whatever the hardware: what the protocols above
-//! (12.2) send through and are given frames by. A device has an Ethernet
+//! (`stack.zig`) send through and are given frames by. A device has an Ethernet
 //! address, a link state and a way to send a frame; frames it receives go
 //! to the one receiver set (the protocol stack, or a test).
 
@@ -7,6 +7,7 @@ const std = @import("std");
 
 pub const SendError = error{ NotReady, TooLong, Busy };
 
+/// A network device: its name, Ethernet address, link and how it sends.
 pub const Device = struct {
     name: []const u8,
     mac: [6]u8,
@@ -22,6 +23,7 @@ var devices: [4]?Device = @splat(null);
 /// valid only during the call.
 pub var receiver: ?*const fn (dev: *const Device, frame: []const u8) void = null;
 
+/// Add `d` to the devices.
 pub fn register(d: Device) void {
     for (&devices) |*slot| {
         if (slot.* == null) {

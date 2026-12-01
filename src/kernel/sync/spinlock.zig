@@ -69,6 +69,7 @@ pub inline fn assertHeld(want: usize, comptime what: []const u8) void {
     if (heldCount()) |n| assert.check(.spinlock, n == want, what ++ " with {d} spinlocks held, not {d}", .{ n, want });
 }
 
+/// A spinlock with interrupts off while it is held, and its rank checked.
 pub const SpinLock = struct {
     raw: RawSpinLock = .{},
     /// Where the lock stands in the lock order.

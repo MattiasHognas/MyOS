@@ -31,6 +31,7 @@ pub const usage =
 
 pub const MAX_SIZE: u64 = 1 << 40;
 
+/// What the command line asks for.
 pub const Plan = struct {
     image: []const u8 = "",
     size: ?u64 = null,
@@ -45,6 +46,7 @@ pub const Plan = struct {
 
 pub const ArgError = error{ Usage, BadSize, BadBlockSize, BadNumber };
 
+/// Read the command line into `plan`.
 pub fn parseArgs(args: []const []const u8, plan: *Plan) ArgError!void {
     plan.* = .{};
     var i: usize = 0;

@@ -138,6 +138,7 @@ pub fn init(dev: *const netdev.Device) void {
 /// drops everything (`noop_qdisc`) until the link comes back.
 var carrier: std.atomic.Value(bool) = .init(true);
 
+/// Whether the card's cable is in, as it last told.
 pub fn linkIsUp() bool {
     return carrier.load(.acquire);
 }
@@ -354,6 +355,7 @@ fn myNetCpu() ?*NetCpu {
     return @atomicLoad(?*NetCpu, &net_cpus[i], .acquire) orelse makeNetCpu(i);
 }
 
+/// Whether `a` is in 127.0.0.0/8.
 pub fn isLoopback(a: Ip) bool {
     return a >> 24 == 127;
 }
@@ -623,6 +625,8 @@ const UDP_QUEUE = 128 * 1024;
 /// with its headers. Longer than a frame, it goes in fragments.
 pub const UDP_MAX = 65507;
 
+/// A UDP socket's end in the stack: what it is bound and connected to,
+/// and the datagrams queued for it.
 pub const Udp = struct {
     used: bool = false,
     /// What it is bound to (port 0: not yet; address 0: any of ours).
@@ -757,6 +761,7 @@ pub fn echoSend(u: *Udp, dst: Ip, seq: u16, data: []const u8) UdpError!void {
     return ipSend(mac, address, dst, packet.PROTO_ICMP, len);
 }
 
+/// Let go of `u`: its waiters are woken and its queue freed.
 pub fn udpClose(u: *Udp) void {
     const queue = blk: {
         const held = lock.acquire();
@@ -785,6 +790,7 @@ fn udpBindLocked(u: *Udp, addr: Ip, port: u16) UdpError!void {
     u.port = chosen;
 }
 
+/// `bind` for a UDP socket: `port` at `addr` (0 for either: any).
 pub fn udpBindSocket(u: *Udp, addr: Ip, port: u16) UdpError!void {
     const held = lock.acquire();
     defer unlock(held);
@@ -864,6 +870,7 @@ pub fn udpPending(u: *Udp) usize {
     return d.full_len;
 }
 
+/// Whether a datagram is waiting for `u`.
 pub fn udpReadable(u: *Udp) bool {
     const held = lock.acquire();
     defer unlock(held);
@@ -887,6 +894,7 @@ pub fn udpAwait(u: *Udp) TcpError!void {
     while (u.used and u.len == 0 and !u.refused) _ = try tcpWait(&u.waiting, &lock, FOREVER);
 }
 
+/// Have `f(ctx)` called when `u` changes (null: no longer).
 pub fn udpNotify(u: *Udp, f: ?*const fn (usize) void, ctx: usize) void {
     const held = lock.acquire();
     defer unlock(held);
@@ -928,6 +936,7 @@ pub fn udpBind(port: u16, handler: UdpHandler) UdpError!void {
     udp_ports[free orelse return error.NoPorts] = .{ .port = port, .handler = handler };
 }
 
+/// No handler for `port` any more (`udpBind`'s undoing).
 pub fn udpUnbind(port: u16) void {
     const held = lock.acquire();
     defer unlock(held);
@@ -978,7 +987,7 @@ fn udpSendFromLocked(chosen: Ip, dst: Ip, src_port: u16, dst_port: u16, data: []
     // returned by then). `ENETUNREACH` is for no route, not for a
     // neighbour that is slow: one asked for just after the address was
     // set, on a machine whose host had stopped it for a second, made a
-    // datagram beyond the gateway "unreachable" (`docs/todo.md`, 12.2).
+    // datagram beyond the gateway "unreachable".
     const mac = if (isBroadcast(dst)) packet.BROADCAST else resolveLocked(dev, next, 1000) orelse return drop();
     // (The address now: ARP's wait let the lock go.)
     const src = address;
@@ -1078,8 +1087,9 @@ fn takeLease(r: dhcp.Reply, now_ms: u64) void {
 
 /// Set the address by hand: `addr` with `mask`, and `gw` as the gateway
 /// (0: none, only the subnet is reached). What DHCP gave is forgotten,
-/// its lease with it (nothing renews it any more). From the kernel; the
-/// calls a program sets it with are 12.3's.
+/// its lease with it (nothing renews it any more). From the kernel and
+/// its tests; a program's route netlink request goes through
+/// `changeConfig`.
 pub fn setAddress(addr: Ip, mask: Ip, gw: Ip) void {
     defer tellChange();
     const held = lock.acquire();
@@ -1138,6 +1148,8 @@ fn tellChange() void {
     hook(before, now);
 }
 
+/// The network as it is now: the card, the address, mask and gateway,
+/// and what is left of the DHCP lease (what route netlink answers from).
 pub fn config() Config {
     // (The card's link is asked before the lock: a driver's question.)
     const card: @FieldType(Config, "card") = if (device) |d| .{ .mac = d.mac, .link_up = d.link_up() } else null;
@@ -1601,7 +1613,7 @@ pub fn describe(buf: []u8) []const u8 {
 //
 // A connection is a slot in a table: the protocol's state, its two
 // buffers, where its segments go. A program holds it (through a socket,
-// 12.3; the kernel's tests hold it directly) until it closes it; the slot
+// `socket.zig`; the kernel's tests hold it directly) until it closes it; the slot
 // is freed when the protocol is done as well (a closed connection still
 // has its last data and FIN to get through, and TIME-WAIT to sit out).
 //
@@ -1657,6 +1669,8 @@ const DEFAULT_BACKLOG = 16;
 /// and never more than this, which tests set lower.
 pub var tcp_half_open_limit: usize = BACKLOG / 2;
 
+/// A TCP connection's slot: the protocol's state (`tcp.Connection`), its
+/// two buffers, where its segments go, and who holds it.
 pub const Conn = struct {
     /// Its own lock (rank `net_conn`): `c`, where its segments go, its
     /// callback and its wait queue. Whoever holds it holds a reference.
@@ -1980,7 +1994,8 @@ fn groupMate(l: *const Listener, cn: *const Conn) ?*Listener {
 /// or only listeners that share it (`SO_REUSEPORT`) at the same address,
 /// and the socket asks to share it too. As Linux, every one of them must
 /// have asked; which programs may listen on a port at all is the
-/// network grant's to say (12.0), where Linux also wants the same user.
+/// network grant's to say (`netgrant.zig`), where Linux also wants the
+/// same user.
 /// With the stack's lock held.
 fn mayListen(port: u16, addr: Ip, reuse_port: bool) bool {
     var at = listenBucket(port).*;
@@ -2818,6 +2833,7 @@ pub const TcpStatus = struct {
     failed: ?TcpError,
 };
 
+/// Where `cn` stands, for `poll` and the socket calls.
 pub fn tcpStatus(cn: *Conn) TcpStatus {
     const held = connLock(cn);
     defer connUnlock(cn, held);
@@ -2898,6 +2914,7 @@ pub fn tcpKeepaliveTimes(cn: *Conn, idle_ms: u64, interval_ms: u64, probes: u8) 
     tcpPump(cn); // (for its deadline: nothing is sent for it now)
 }
 
+/// Turn keep-alive probes on or off (`SO_KEEPALIVE`).
 pub fn tcpKeepalive(cn: *Conn, on: bool) void {
     const held = connLock(cn);
     defer connUnlock(cn, held);

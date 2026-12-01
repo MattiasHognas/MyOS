@@ -1242,7 +1242,7 @@ pub fn enterUserPageSpace() bool {
 }
 
 // ---------------------------------------------------------------------------
-// Syscall and context-switch correctness (roadmap 2.5)
+// Syscall and context-switch correctness
 
 // State shared by `runPair` and its two runner threads.
 var pair_path: []const u8 = "";
@@ -1671,7 +1671,7 @@ pub fn debugTrapEntry() u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Memory-management correctness (roadmap 2.6)
+// Memory-management correctness
 
 /// Check that the physical allocator refuses every free that is not of an
 /// allocated page, and that a refusal changes nothing. Returns 0, or the
@@ -2296,7 +2296,7 @@ pub fn chargedPages(path: []const u8) ?u64 {
 }
 
 // ---------------------------------------------------------------------------
-// Synchronization and timers (roadmap 2.8)
+// Synchronization and timers
 
 /// True if interrupts are enabled.
 fn interruptsOn() bool {
@@ -4603,7 +4603,7 @@ pub fn keyboardReaders() u32 {
 }
 
 // ---------------------------------------------------------------------------
-// The locking model on one CPU (roadmap 3.1)
+// The locking model on one CPU
 
 const spinlock = kernel_root.kernel.sync.spinlock;
 
@@ -4733,7 +4733,7 @@ pub fn sleepHoldingSpinlock() void {
 }
 
 // ---------------------------------------------------------------------------
-// Per-CPU state and the other CPUs (roadmap 3.2, 3.3)
+// Per-CPU state and the other CPUs
 
 const smp = kernel_root.arch.x86_64.smp;
 
@@ -4903,7 +4903,7 @@ pub fn cpuChecks(want: usize) u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Several CPUs at once (roadmap 3.4). These tests run with every CPU taking
+// Several CPUs at once. These tests run with every CPU taking
 // threads, so everything they share is atomic or under a lock.
 
 const ipi = kernel_root.arch.x86_64.ipi;
@@ -5325,7 +5325,7 @@ pub fn startChatter() ?usize {
 }
 
 // ---------------------------------------------------------------------------
-// Process and scheduler lifecycle (roadmap 2.7)
+// Process and scheduler lifecycle
 
 /// Sleep until `p` has exited and its thread has been freed, so that the
 /// caller's reference is the only one left. False if that takes more than
@@ -5529,7 +5529,7 @@ pub fn restoreInterrupts(flags: u64) void {
 }
 
 // ---------------------------------------------------------------------------
-// Further hardening (roadmap 2.9)
+// Further hardening
 
 var random_buf: [64 * 1024]u8 = undefined;
 
@@ -5847,7 +5847,7 @@ pub noinline fn writeAfterFree() void {
 }
 
 // ---------------------------------------------------------------------------
-// Review follow-ups (2.10): idling, global mappings, address spaces of kernel
+// Review follow-ups (docs/research.md, "Code review"): idling, global mappings, address spaces of kernel
 // threads, and what in the kernel is writable.
 
 const PTE_PRESENT: u64 = vmm.PRESENT;
@@ -6152,7 +6152,7 @@ pub fn syscallHandlerReplaceable() bool {
 }
 
 // ---------------------------------------------------------------------------
-// Wake-up latency (roadmap 3.4)
+// Wake-up latency
 
 var lat_stop: Atomic(bool) = .init(false);
 var lat_done: usize = 0;
@@ -6372,7 +6372,7 @@ pub fn processCount() usize {
 }
 
 // ---------------------------------------------------------------------------
-// Clocks (roadmap 6.4)
+// Clocks
 
 var clock_latest: Atomic(u64) = .init(0);
 var clock_backwards: Atomic(u64) = .init(0);
@@ -7838,7 +7838,7 @@ pub fn pageCacheNvmeRuns() u32 {
         // them asked for at once, so the sixteen
         // between are sixteen requests waiting together; an I/O thread
         // takes eight, starts them all and then waits for each (it had
-        // one in flight, so two threads had two: `docs/todo.md`, 11.4).
+        // one in flight, so two threads had two).
         _ = pagecache.dropAll();
         for (0..RUN_PAGES / 2) |p| {
             _ = pagecache.readPlain(o, (RUN_FIRST + 2 * p) * CACHE_PAGE, buf[2 * p * CACHE_PAGE ..][0..CACHE_PAGE]) catch return 23;

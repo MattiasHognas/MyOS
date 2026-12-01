@@ -197,6 +197,7 @@ pub fn entryCpu(entry: u16, online: usize) u32 {
 pub fn statusType(status: u16) u3 {
     return @truncate(status >> 8);
 }
+/// The Status Code of a status (its meaning depends on the type).
 pub fn statusCode(status: u16) u8 {
     return @truncate(status);
 }
@@ -430,6 +431,7 @@ pub const CqCursor = struct {
     phase: u1 = 1,
     size: u16,
 
+    /// Past the entry at `head`: the next, and the phase flipped on a wrap.
     pub fn advance(c: *CqCursor) void {
         c.head += 1;
         if (c.head == c.size) {
@@ -450,6 +452,7 @@ pub fn Slots(comptime n: u16) type {
     return struct {
         const Self = @This();
         pub const count = n;
+        /// A slot's state: free, its command in flight, or finished.
         pub const State = enum(u8) { free, busy, done };
 
         state: [n]State = @splat(.free),
@@ -493,6 +496,7 @@ pub fn Slots(comptime n: u16) type {
             s.state[cid] = .busy;
         }
 
+        /// Whether command `cid` has finished.
         pub fn isDone(s: *const Self, cid: u16) bool {
             return s.state[cid] == .done;
         }

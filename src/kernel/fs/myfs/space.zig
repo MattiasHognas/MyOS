@@ -31,6 +31,9 @@ pub const Io = struct {
     write: *const fn (ctx: *anyopaque, block: u64, buf: *const [BLOCK]u8) Error!void,
 };
 
+/// The free-space map: `working` as the changes since the last commit
+/// have it, `durable` as the last commit left it (a block freed is not
+/// handed out until the commit that freed it is on the medium).
 pub const Space = struct {
     gpa: std.mem.Allocator,
     layout: format.Layout,
@@ -86,6 +89,7 @@ pub const Space = struct {
         };
     }
 
+    /// Free the maps.
     pub fn deinit(s: *Space) void {
         s.gpa.free(s.working);
         s.gpa.free(s.durable);
@@ -148,6 +152,7 @@ pub const Space = struct {
         s.region_gen[r] = sb.generation;
     }
 
+    /// Whether block `b` is in use now.
     pub fn isUsed(s: *const Space, b: u64) bool {
         return testBit(s.working, b);
     }
@@ -245,10 +250,12 @@ pub const Space = struct {
     }
 };
 
+/// Whether bit `b` of `map` is set.
 pub fn testBit(map: []const u8, b: u64) bool {
     return map[@intCast(b / 8)] & (@as(u8, 1) << @intCast(b % 8)) != 0;
 }
 
+/// Set bit `b` of `map`.
 pub fn setBit(map: []u8, b: u64) void {
     map[@intCast(b / 8)] |= @as(u8, 1) << @intCast(b % 8);
 }

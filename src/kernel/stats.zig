@@ -37,6 +37,8 @@ pub const SYSCALLS = 512;
 pub const BUCKETS = 16;
 const BUCKET0 = 6;
 
+/// One system call's counts: calls, and of the timed ones their cycles
+/// and how they spread over `BUCKETS`.
 pub const SyscallStat = struct {
     /// Every call.
     count: u64 = 0,
@@ -70,6 +72,7 @@ pub fn runSoFar(run_cycles: u64, on_cpu: bool, since: u64, now: u64) u64 {
     return run_cycles +| (if (on_cpu and since != 0) cyclesSince(now, since) else 0);
 }
 
+/// The time-stamp counter.
 pub inline fn rdtsc() u64 {
     var lo: u32 = undefined;
     var hi: u32 = undefined;

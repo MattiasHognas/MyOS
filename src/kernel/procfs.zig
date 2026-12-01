@@ -48,6 +48,7 @@ const clock = @import("clock.zig");
 const cpu = @import("../arch/x86_64/cpu.zig");
 const percpu = @import("../arch/x86_64/percpu.zig");
 
+/// The files of `/proc` (and the few of `/sys` and `/etc`) the kernel makes.
 pub const File = enum {
     /// `/proc/<pid>/status`, `statm`, `mounts` (also `/proc/mounts`).
     status,
@@ -71,7 +72,7 @@ pub const File = enum {
     cpus_online,
     /// `/sys/devices/system/node`: one NUMA node, 0, with every CPU and
     /// all the memory (the .NET collector looks for nodes there). MyOS
-    /// does not tell nodes apart yet.
+    /// does not tell nodes apart (a task in `docs/todo.md`).
     node_list,
     node_cpumap,
     /// `/etc/resolv.conf`, when the filesystem has none of its own: the

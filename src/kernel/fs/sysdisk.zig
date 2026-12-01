@@ -2,7 +2,7 @@
 //!
 //! The kernel is started with an archive in memory (the initrd) as its
 //! root, which is all there is on a machine without a disk. Its command
-//! line can name two partitions instead (`docs/todo.md`, 11.6):
+//! line can name two partitions instead:
 //!
 //!   root=<partition>    an EROFS volume: the system's image, read-only,
 //!                       which becomes the root in place of the archive;

@@ -352,6 +352,7 @@ pub const Deepest = struct { depth: u64 = 0, rip: u64 = 0, frames: [16]u64 = @sp
 var deepest: Deepest = .{};
 var deepest_depth: std.atomic.Value(u64) = .init(0);
 
+/// Where an interrupt found a kernel stack deepest so far.
 pub fn deepestInterrupted() Deepest {
     return deepest;
 }
@@ -693,6 +694,7 @@ pub fn init() void {
 /// `isr_common` and `isr_paranoid`, for tests.
 extern const isr_common_fence: [3]u8;
 extern const isr_paranoid_fence: [3]u8;
+/// Where the two barriers are.
 pub fn swapgsFences() [2]*const [3]u8 {
     return .{ &isr_common_fence, &isr_paranoid_fence };
 }

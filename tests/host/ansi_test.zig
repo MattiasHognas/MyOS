@@ -1,3 +1,7 @@
+//! Host tests of the console's escape-sequence parser (`src/kernel/ansi_core.zig`):
+//! text printed, cursor movement and clearing as programs write them, and
+//! sequences it does not know swallowed rather than shown.
+
 const std = @import("std");
 const ansi = @import("ansi_core");
 

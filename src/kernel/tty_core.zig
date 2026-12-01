@@ -25,6 +25,7 @@ pub const LINE_MAX = 1024;
 /// Characters that can wait to be read.
 pub const READY_MAX = 4096;
 
+/// The terminal's settings, as `termios` has them.
 pub const Settings = struct {
     /// Lines are edited here and handed over whole.
     canonical: bool = true,
@@ -64,6 +65,8 @@ const Item = packed struct(u16) {
     _: u6 = 0,
 };
 
+/// The terminal's line discipline: what was typed, the line being
+/// edited, and what is ready to be read.
 pub const Tty = struct {
     settings: Settings = .{},
     /// The line being typed, in canonical mode.

@@ -156,6 +156,7 @@ pub const CARD_INDEX = 2;
 
 // --- The picture of the network the answers are made from.
 
+/// The network card as the answers show it (`eth0`).
 pub const Card = struct {
     mac: [6]u8,
     /// The cable is in: running, and up as far as anyone can tell.
@@ -163,6 +164,8 @@ pub const Card = struct {
     mtu: u32 = 1500,
 };
 
+/// What the machine's network is set to: the picture every answer is
+/// made from, and what a change is applied to.
 pub const Config = struct {
     /// The card, if there is one (`eth0`).
     card: ?Card = null,
@@ -176,6 +179,7 @@ pub const Config = struct {
     lease_left: ?u32 = null,
 };
 
+/// The netmask of a prefix of `prefix` bits (host order; at most 32).
 pub fn mask(prefix: u8) u32 {
     return if (prefix == 0) 0 else ~@as(u32, 0) << @intCast(32 - @as(u32, @min(prefix, 32)));
 }
@@ -190,6 +194,7 @@ const LOOPBACK_NET: u32 = 0x7F00_0000;
 
 // --- Reading what was sent.
 
+/// A netlink message's header (`struct nlmsghdr`).
 pub const Header = struct {
     len: u32,
     type: u16,
@@ -197,6 +202,7 @@ pub const Header = struct {
     seq: u32,
     pid: u32,
 
+    /// The header at the start of `b`.
     pub fn read(b: *const [NLMSG_HDRLEN]u8) Header {
         return .{
             .len = std.mem.readInt(u32, b[0..4], .little),
@@ -208,6 +214,7 @@ pub const Header = struct {
     }
 };
 
+/// One message of a datagram a program sent.
 pub const Message = struct {
     header: Header,
     /// The message's bytes after its header (`nlmsg_len` - 16).
@@ -227,6 +234,8 @@ pub const Messages = struct {
     bytes: []const u8,
     at: usize = 0,
 
+    /// The next whole message, or null at the end (or at one whose length
+    /// is wrong, which ends the datagram).
     pub fn next(m: *Messages) ?Message {
         const left = m.bytes.len - m.at;
         if (left < NLMSG_HDRLEN) return null;
@@ -238,6 +247,7 @@ pub const Messages = struct {
     }
 };
 
+/// One attribute (`struct rtattr`): its type and its data.
 pub const Attr = struct { type: u16, data: []const u8 };
 
 /// The attributes after a body's fixed part. `bad` is set (and they
@@ -249,6 +259,7 @@ pub const Attrs = struct {
     at: usize = 0,
     bad: bool = false,
 
+    /// The next attribute, or null at the end (or at a bad one: `bad`).
     pub fn next(a: *Attrs) ?Attr {
         const left = a.bytes.len - a.at;
         if (left < 4) return null;
@@ -305,8 +316,10 @@ fn parse(body: []const u8, fixed: usize) error{Invalid}!Parsed {
 
 // --- What a message asks for.
 
+/// What a dump lists: the interfaces, the addresses or the routes.
 pub const DumpKind = enum { link, addr, route };
 
+/// A request for a dump (`NLM_F_DUMP`): what to list, of which family.
 pub const Dump = struct {
     kind: DumpKind,
     family: u8,
@@ -316,6 +329,7 @@ pub const Dump = struct {
     table: u8 = 0,
 };
 
+/// An address to add (`RTM_NEWADDR`) or take away (`RTM_DELADDR`).
 pub const AddrChange = struct {
     index: u32,
     /// The address (`IFA_LOCAL`, else `IFA_ADDRESS`); null when not given
@@ -327,6 +341,7 @@ pub const AddrChange = struct {
     flags: u16,
 };
 
+/// A route to add (`RTM_NEWROUTE`) or take away (`RTM_DELROUTE`).
 pub const RouteChange = struct {
     dst: u32,
     dst_len: u8,
@@ -337,6 +352,7 @@ pub const RouteChange = struct {
     flags: u16,
 };
 
+/// A change to the network a message asks for.
 pub const Change = union(enum) {
     new_addr: AddrChange,
     del_addr: AddrChange,
@@ -344,6 +360,7 @@ pub const Change = union(enum) {
     del_route: RouteChange,
 };
 
+/// What one message asks for, as `classify` reads it.
 pub const Request = union(enum) {
     /// Nothing to answer (not a request, netlink's own type, a body too
     /// short to say which family): only an acknowledgement if asked for.
@@ -473,6 +490,7 @@ fn isSpecial(a: u32) bool {
     return a == 0 or a >> 24 == 127 or a >> 28 >= 0xE or a == 0xFFFF_FFFF;
 }
 
+/// What `apply` gives: the new configuration, or Linux's error number.
 pub const Outcome = union(enum) { ok: Config, err: u16 };
 
 /// What `cfg` becomes with `c`, or the error Linux answers (an `E`
@@ -590,6 +608,8 @@ fn addrMatches(a: AddrChange, have: u32, prefix: u8) bool {
 /// gateway (a route).
 pub const Touched = struct { net: u32, prefix: u8, gateway: ?u32 };
 
+/// What `c` sets or takes away; `cfg` fills in what the message left out
+/// (the address or the gateway being taken away).
 pub fn touched(c: Change, cfg: Config) Touched {
     return switch (c) {
         .new_addr => |a| .{ .net = a.local.?, .prefix = 32, .gateway = null },
@@ -682,6 +702,7 @@ pub fn writeError(buf: []u8, errno: u16, req: Message, port: u32, capped: bool) 
     return if (w.end()) w.len else 0;
 }
 
+/// The bytes `writeError` needs for the answer to `req`.
 pub fn errorSize(errno: u16, req: Message, capped: bool) usize {
     const cut = errno == 0 or capped;
     return NLMSG_HDRLEN + 4 + align4(if (cut) NLMSG_HDRLEN else req.whole.len);
@@ -694,6 +715,7 @@ pub fn writeDone(w: *Writer, seq: u32, port: u32) bool {
     return w.end();
 }
 
+/// An interface as `RTM_NEWLINK` describes it.
 pub const Link = struct {
     index: u32,
     name: []const u8,
@@ -764,6 +786,7 @@ pub fn writeLinkChanged(w: *Writer, l: Link, change: u32, flags: u16, seq: u32, 
     return w.end();
 }
 
+/// An address of an interface as `RTM_NEWADDR` describes it.
 pub const Addr = struct {
     index: u32,
     address: u32,
@@ -775,6 +798,7 @@ pub const Addr = struct {
     valid: u32,
 };
 
+/// The addresses: the loopback one, then the card's if it has one.
 pub fn addrs(cfg: Config, out: *[2]Addr) []Addr {
     out[0] = .{ .index = LOOPBACK_INDEX, .address = LOOPBACK_ADDR, .prefix = 8, .scope = RT_SCOPE_HOST, .broadcast = null, .label = "lo", .valid = FOREVER };
     if (cfg.card == null or cfg.address == 0) return out[0..1];
@@ -818,6 +842,7 @@ pub fn writeAddrAs(w: *Writer, kind: u16, a: Addr, flags: u16, seq: u32, port: u
     return w.end();
 }
 
+/// A route as `RTM_NEWROUTE` describes it.
 pub const Route = struct {
     table: u8,
     dst: u32,
@@ -958,7 +983,7 @@ pub fn changes(before: Config, after: Config, buf: *[TOLD_BYTES]u8, out: *[TOLD_
     return out[0..n];
 }
 
-/// Writes the `i`th message of the dump `d` into `w` (`NLM_F_MULTI`).
+/// What `dumpStep` did with one message.
 pub const Step = enum {
     /// Written.
     written,
@@ -970,6 +995,7 @@ pub const Step = enum {
     end,
 };
 
+/// Write the `i`th message of the dump `d` into `w` (`NLM_F_MULTI`).
 pub fn dumpStep(d: Dump, cfg: Config, i: usize, w: *Writer, seq: u32, port: u32) Step {
     switch (d.kind) {
         .link => {

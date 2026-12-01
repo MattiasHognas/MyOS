@@ -28,6 +28,7 @@ pub const MIN_LEN = 300;
 
 const COOKIE = [4]u8{ 0x63, 0x82, 0x53, 0x63 };
 
+/// DHCP message types.
 pub const Kind = enum(u8) { discover = 1, offer = 2, request = 3, decline = 4, ack = 5, nak = 6, release = 7, _ };
 
 const OPT_PAD = 0;
@@ -180,6 +181,7 @@ pub const Lease = struct {
     t2_ms: u64,
     end_ms: u64,
 
+    /// Where a lease is in its life.
     pub const Phase = enum {
         /// Nothing to do until T1.
         bound,
@@ -207,6 +209,7 @@ pub const Lease = struct {
         return .{ .address = r.address, .server = r.server, .start_ms = now_ms, .t1_ms = now_ms + t1, .t2_ms = now_ms + t2, .end_ms = now_ms + lease_ms };
     }
 
+    /// Where the lease is at `now_ms`.
     pub fn phase(self: Lease, now_ms: u64) Phase {
         if (now_ms >= self.end_ms) return .expired;
         if (now_ms >= self.t2_ms) return .rebinding;

@@ -62,6 +62,7 @@ pub const Waiter = struct {
     /// before it looks at them.
     fired: std.atomic.Value(bool) = .init(false),
 
+    /// A waiter for the calling thread.
     pub fn init() Waiter {
         return .{ .thread = thread.current() };
     }
@@ -72,6 +73,7 @@ pub const Waiter = struct {
         w.fired.store(false, .seq_cst);
     }
 
+    /// Whether one of its objects has changed.
     pub fn done(w: *const Waiter) bool {
         return w.fired.load(.seq_cst);
     }
@@ -136,6 +138,8 @@ pub const Later = struct {
     }
 };
 
+/// What `poll` and `epoll` wait on for one object: the hooks of those
+/// waiting, and the object's edges.
 pub const Source = struct {
     lock: SpinLock = .{ .rank = .readiness },
     /// The hooks, those that are not exclusive first; and the last one.
@@ -283,6 +287,7 @@ pub fn unwatch(h: *Hook) void {
     if (free) |f| f(s);
 }
 
+/// How `wait` ended.
 pub const Outcome = enum { changed, timed_out, interrupted };
 
 /// Wait until one of `w`'s objects has changed since `w.arm()`, until the

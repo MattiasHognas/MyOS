@@ -571,6 +571,7 @@ pub fn sizeOf(node: *const Node) u64 {
     return if (node.ops.size) |f| f(node) else node.size;
 }
 
+/// Whether the node's filesystem can write it.
 pub fn isWritable(node: *const Node) bool {
     return node.ops.write != null;
 }
@@ -631,6 +632,7 @@ pub fn create(path: []const u8) Error!Node {
     return f(at.fs().ctx, at.rest);
 }
 
+/// Make the directory `path`, in the filesystem it falls in.
 pub fn mkdir(path: []const u8) Error!void {
     const at = resolve(path) orelse return error.NotFound;
     defer at.done();

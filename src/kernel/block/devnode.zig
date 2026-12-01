@@ -34,6 +34,7 @@ pub fn of(n: *const vfs.Node) ?*const blk.Device {
     return if (n.ops == &ops) @ptrFromInt(n.ctx) else null;
 }
 
+/// The device's size in bytes.
 pub fn bytes(d: *const blk.Device) u64 {
     return d.blocks * d.block_size;
 }

@@ -51,6 +51,7 @@ const SpinLock = @import("sync/spinlock.zig").SpinLock;
 
 const PAGE = pmm.PAGE_SIZE;
 
+/// The seals, as Linux's `F_SEAL_*`.
 pub const SEAL = struct {
     pub const SEAL: u32 = 0x1;
     pub const SHRINK: u32 = 0x2;
@@ -64,6 +65,7 @@ pub const SEAL = struct {
 /// only where written).
 pub const MAX_SIZE: u64 = 1 << 40;
 
+/// A `memfd`: its pages, its size, its seals, and who holds it.
 pub const Object = struct {
     lock: SpinLock = .{ .rank = .memory_object },
     /// Holders: open files and regions of mappings. Changed atomically.
@@ -103,6 +105,7 @@ pub fn createAnonymous(size: u64) CreateError!*Object {
     return o;
 }
 
+/// One more holder.
 pub fn retain(o: *Object) void {
     _ = o.refs.fetchAdd(1, .monotonic);
 }
@@ -118,6 +121,7 @@ pub fn release(o: *Object) void {
     heap.allocator.destroy(o);
 }
 
+/// "memfd:" and the name it was made with (what `/proc/self/maps` shows).
 pub fn name(o: *const Object) []const u8 {
     return o.name[0..o.name_len];
 }
