@@ -480,6 +480,40 @@ inode; a path walked once a system call).
   1.31–1.44 before), `native_seq_read_cold` with 4 copies 153 → 224 µs
   (145–200 before), `vfat_seq_read_cold` 40 → 45 µs (40–44 before).
 
+**After myfs's locks** (2026-12-01, one full run:
+`tools/bench/results/6e27c7d.csv`; the baseline is b496ec8's run above;
+MyOS ÷ Linux, before → after, with 1/2/4 copies; readers of the tree in
+parallel and beside the commit, one change at a time, an inode cache,
+`stat` by the handle with no lock of the volume's,
+[filesystem](filesystem.md#locking-in-the-kernel)):
+- `native_stat` 5.45/13.2/30.3 → 2.43/4.49/11.7 (1158 → 498 ns, 7.5 →
+  2.53 µs with 4); `native_lookup` 5.65/13.9/36 → 2.70/4.11/12.2 (1442
+  → 673 ns, 7.6 → 2.54 µs with 4); `native_tree_walk` 7.9 → 5.4 (2087 →
+  1418 ns); `native_tree_walk_cold` 1.82 → 1.77; `native_lookup_cold`
+  5.6 → 6.2 (83.7 → 82.9 µs: Linux's was the faster in this run).
+- Reads from the disk in parallel: `native_rand_read_cold` 1.15/2.71/5.04
+  → 1.18/1.33/1.65 (327 → 104 µs with 4 copies; 87 µs run again alone).
+- Changes: `native_unlink` 1.42/2.66/5.93 → 1.05/1.85/3.28 (24.1 → 12.4
+  µs with 4); `native_create` 1.34/9.8/18.9 → 1.53/10.3/14.1 (80 → 59 µs
+  with 4; 15 and 38 µs with 2 and 4 in a run alone: the spread is wide);
+  `native_rand_write` 1.21/1.51/1.61 → 0.95/1.17/1.39;
+  `native_seq_write` 3.77/4.15/3.59 → 4.03/3.25/3.81 (the page cache's
+  lock, as before); `native_fsync_append` as before (1.63, 0.84 with 4).
+- What is left with several copies is not myfs's: in the profile of
+  `native_stat` with 4 copies `vfs.resolve` leads (every mount pinned for
+  every path, and a `stat` asks for three: a task); `native_create`
+  with 4 copies is half idle, the changes taking turns and a commit
+  holding them across its two flushes (a task).
+- More than 10% slower: `erofs_lookup` with 4 copies 1.90 → 2.66 µs was
+  the first version's `stat`, which walked the path once for the handle
+  and again for a node on a filesystem without `file_meta` (fixed:
+  `vfs.statFile`, one walk; 2.05 µs run again alone). Each of the others
+  run again alone, within the runs before (none touches what changed):
+  `mmap_churn` with 2 copies 5.7 → 10.1 µs (6.7 alone), `vfat_fsync_append`
+  1.33 → 1.70 ms (1.29 alone), `vfat_rand_read` with 2 copies 766 →
+  1106 ns (749 alone), `native_rand_read` with 4 copies 1065 → 1284 ns
+  (1025 alone), `vfat_seq_read_cold` with 2 copies 435 → 488 µs.
+
 **What is left** (every gap above 1.5 times is a task in the roadmap;
 the profiles are in `storage-ea27d6a-profile.txt`):
 - **A cached read took the page cache's one lock twice a page** (done
@@ -506,7 +540,9 @@ the profiles are in `storage-ea27d6a-profile.txt`):
   `resolveCached` 7%, `getInode` 6%, the tree's lookups 12%;
   `erofs_tree_walk`: `vfs.resolve` 13%, `findLocked` 5%). Linux's dentry
   and inode caches answer from memory.
-- **One lock per volume, with several copies** (with 4 copies
+- **One lock per volume, with several copies** (done 2026-12-01 for
+  myfs: its locks, above; FAT32's page filled under its lock is a task)
+  (with 4 copies
   `native_lookup` 126–128 times, `native_stat` 109–140, `native_create`
   12–17, `native_unlink` 6.7–7.5, `erofs_lookup` 73–84). In the profile of
   `native_lookup` `Mutex.lock` and `unlock` are 26% of the samples, and
