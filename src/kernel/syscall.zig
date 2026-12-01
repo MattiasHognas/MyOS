@@ -2518,15 +2518,20 @@ fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
 
     var position = open_file.getOffset(of);
     var done: u64 = 0;
-    var name_buf: [vfs.NAME_MAX]u8 = undefined;
-    var record: [abi.DIRENT_HEADER + vfs.NAME_MAX + 8]u8 align(8) = undefined;
+    // A name and a record, from the heap: a listing goes deep into a
+    // filesystem from here.
+    const RECORD = abi.DIRENT_HEADER + vfs.NAME_MAX + 8;
+    const scratch = heap.allocator.alloc(u8, vfs.NAME_MAX + RECORD) catch return err(.NOMEM);
+    defer heap.allocator.free(scratch);
+    const name_buf = scratch[0..vfs.NAME_MAX];
+    const record = scratch[vfs.NAME_MAX..];
     // In a view: what it hides is not listed (`view.zig`).
     const v: ?*kview.View = if (thread.current().process) |p| @atomicLoad(?*kview.View, &p.view, .acquire) else null;
     const child_buf: []u8 = if (v != null) (heap.allocator.alloc(u8, abi.PATH_MAX + vfs.NAME_MAX + 1) catch return err(.NOMEM)) else &.{};
     defer heap.allocator.free(child_buf);
     while (true) {
         const before = position;
-        const entry = nextEntry(of.path, &position, &name_buf) orelse break;
+        const entry = nextEntry(of.path, &position, name_buf) orelse break;
         if (v != null and !std.mem.eql(u8, entry.name, ".") and !std.mem.eql(u8, entry.name, "..")) {
             const dir = if (of.path.len == 1) "" else of.path;
             const child = std.fmt.bufPrint(child_buf, "{s}/{s}", .{ dir, entry.name }) catch continue;
@@ -2625,45 +2630,67 @@ fn extraEntries(dir: []const u8) []const ListEntry {
 /// The entry of the directory `dir` at `position`, which is moved past it;
 /// null at the end. Position 0 is the start.
 fn nextEntry(dir: []const u8, position: *u64, name_buf: []u8) ?ListEntry {
+    // (A small frame: the filesystem is asked from here, and goes deep.)
     const extra = extraEntries(dir);
+    var out: ListEntry = undefined;
+    var fs_base: u64 = LIST_BASE;
+    switch (ownEntry(dir, extra, position, name_buf, &out, &fs_base)) {
+        .entry => return out,
+        .end => return null,
+        .filesystem => {},
+    }
+    return if (fsEntry(dir, extra, position, fs_base, name_buf, &out)) out else null;
+}
+
+/// What this file lists of `dir` itself, before the filesystem's entries:
+/// "." and "..", `extra`, the threads and processes of `/proc`, the block
+/// devices of `/dev`. `.filesystem`: the filesystem's turn, its positions
+/// moved up by `fs_base`.
+noinline fn ownEntry(dir: []const u8, extra: []const ListEntry, position: *u64, name_buf: []u8, out: *ListEntry, fs_base: *u64) enum { entry, end, filesystem } {
     if (position.* < LIST_BASE) {
         const index: usize = @intCast(position.*);
         position.* += 1;
-        if (index == 0) return .{ .name = ".", .type = abi.DT.DIR };
-        if (index == 1) return .{ .name = "..", .type = abi.DT.DIR };
-        if (index - 2 < extra.len) return extra[index - 2];
+        if (index < 2) {
+            out.* = .{ .name = if (index == 0) "." else "..", .type = abi.DT.DIR };
+            return .entry;
+        }
+        if (index - 2 < extra.len) {
+            out.* = extra[index - 2];
+            return .entry;
+        }
         position.* = LIST_BASE;
     }
     if (std.mem.startsWith(u8, dir, "/proc/") and std.mem.endsWith(u8, dir, "/task") and named(dir) == .directory) {
         // A directory for each thread of the process, lowest ID first, as
         // for the processes in `/proc` below.
         const pid_text = dir["/proc/".len .. dir.len - "/task".len];
-        const me = thread.current().process orelse return null;
-        const pid = if (std.mem.eql(u8, pid_text, "self")) me.pid else std.fmt.parseInt(u64, pid_text, 10) catch return null;
-        const target = if (pid == me.pid) me else proc.findRetained(pid) orelse return null;
+        const me = thread.current().process orelse return .end;
+        const pid = if (std.mem.eql(u8, pid_text, "self")) me.pid else std.fmt.parseInt(u64, pid_text, 10) catch return .end;
+        const target = if (pid == me.pid) me else proc.findRetained(pid) orelse return .end;
         defer if (target != me) proc.release(target);
-        const next = proc.tidAfter(target, position.* - LIST_BASE) orelse return null;
+        const next = proc.tidAfter(target, position.* - LIST_BASE) orelse return .end;
         position.* = LIST_BASE + next;
-        const name = std.fmt.bufPrint(name_buf, "{d}", .{next}) catch return null;
-        return .{ .name = name, .type = abi.DT.DIR };
+        const name = std.fmt.bufPrint(name_buf, "{d}", .{next}) catch return .end;
+        out.* = .{ .name = name, .type = abi.DT.DIR };
+        return .entry;
     }
     if (std.mem.eql(u8, dir, "/proc")) {
         // Then a directory for each process, lowest ID first: the position
         // is LIST_BASE + the last ID listed, so processes that come and go
         // meanwhile move nothing.
-        const next = proc.pidAfter(position.* - LIST_BASE) orelse return null;
+        const next = proc.pidAfter(position.* - LIST_BASE) orelse return .end;
         position.* = LIST_BASE + next;
-        const name = std.fmt.bufPrint(name_buf, "{d}", .{next}) catch return null;
-        return .{ .name = name, .type = abi.DT.DIR };
+        const name = std.fmt.bufPrint(name_buf, "{d}", .{next}) catch return .end;
+        out.* = .{ .name = name, .type = abi.DT.DIR };
+        return .entry;
     }
     // In `/dev`: the block devices first, in the order they were found
     // (the position is `LIST_BASE` and how many were listed), then what
     // a filesystem holds there, from `DEV_FS_BASE` on.
     const DEV_FS_BASE: u64 = 1 << 32;
-    var fs_base: u64 = LIST_BASE;
     if (std.mem.eql(u8, dir, "/dev")) {
-        fs_base = LIST_BASE + DEV_FS_BASE;
-        if (position.* < fs_base) {
+        fs_base.* = LIST_BASE + DEV_FS_BASE;
+        if (position.* < fs_base.*) {
             var it = blk_registry.iterator();
             var i: u64 = 0;
             while (it.next()) |d| : (i += 1) {
@@ -2671,11 +2698,17 @@ fn nextEntry(dir: []const u8, position: *u64, name_buf: []u8) ?ListEntry {
                 position.* += 1;
                 const name = d.name[0..@min(d.name.len, name_buf.len)];
                 @memcpy(name_buf[0..name.len], name);
-                return .{ .name = name_buf[0..name.len], .type = abi.DT.BLK, .ino = 16 + i };
+                out.* = .{ .name = name_buf[0..name.len], .type = abi.DT.BLK, .ino = 16 + i };
+                return .entry;
             }
-            position.* = fs_base;
+            position.* = fs_base.*;
         }
     }
+    return .filesystem;
+}
+
+/// The filesystem's next entry of `dir` that `extra` has not listed.
+noinline fn fsEntry(dir: []const u8, extra: []const ListEntry, position: *u64, fs_base: u64, name_buf: []u8, out: *ListEntry) bool {
     var cookie = position.* - fs_base;
     defer position.* = cookie + fs_base;
     while (vfs.next(dir, &cookie, name_buf)) |entry| {
@@ -2683,14 +2716,15 @@ fn nextEntry(dir: []const u8, position: *u64, name_buf: []u8) ?ListEntry {
         var listed = false;
         for (extra) |e| listed = listed or std.mem.eql(u8, e.name, entry.name);
         if (listed) continue;
-        return .{ .name = entry.name, .type = switch (entry.kind) {
+        out.* = .{ .name = entry.name, .type = switch (entry.kind) {
             .directory => abi.DT.DIR,
             .file => abi.DT.REG,
             .symlink => abi.DT.LNK,
             .fifo => abi.DT.FIFO,
         }, .ino = entry.ino };
+        return true;
     }
-    return null;
+    return false;
 }
 
 /// `rseq`: register the calling thread's restartable-sequence area, or

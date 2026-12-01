@@ -372,8 +372,12 @@ pub fn Names(comptime V: type) type {
             }
         }
 
+        /// FNV-1a, folded: the standard library's hashes take kilobytes
+        /// of stack unoptimized, and this is under every path looked up.
         fn hashOf(path: []const u8) u32 {
-            return @truncate(std.hash.Wyhash.hash(0x6e616d6573, path));
+            var h: u64 = 0xcbf29ce484222325;
+            for (path) |c| h = (h ^ c) *% 0x100000001b3;
+            return @truncate(h ^ (h >> 32));
         }
 
         pub const Found = union(enum) {

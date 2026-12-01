@@ -3448,6 +3448,49 @@ fn myfsTmpProgram() TestError!void {
     try expectFootprint(memory);
 }
 
+/// `/test/iostress` on the filesystem at `dir`: 0, or its failing check.
+fn ioStressAt(comptime dir: []const u8) u64 {
+    return helpers.runProgramArgs("/test/iostress", &.{ "/test/iostress", dir }, &.{}) orelse 255;
+}
+
+/// File I/O from every CPU at once (`tests/user/iostress.zig`): eight
+/// processes writing, reading back, renaming, mapping, cutting short and
+/// removing files, in directories of their own and in one they share, on
+/// `/tmp`, on the myfs volume and on the FAT32 volume; each filesystem
+/// whole after (the volumes unmount, nothing of the cache is left, the
+/// kernel's memory as it was after a first pass).
+fn ioStress() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    var memory: helpers.Footprint = undefined;
+    for (0..2) |pass| {
+        const tmp = ioStressAt("/tmp");
+        if (tmp != 0) report("/test/iostress /tmp failed check", tmp);
+        try check(tmp == 0);
+        try check(myfs_cases.onThread(myfs_cases.mountNvme) == 0);
+        const myfs = ioStressAt("/mnt");
+        try check(myfs_cases.onThread(myfs_cases.unmountMnt) == 0);
+        if (myfs != 0) report("/test/iostress on myfs failed check", myfs);
+        try check(myfs == 0);
+        try check(myfs_cases.onThread(fat_cases.mountMnt) == 0);
+        const fat = ioStressAt("/mnt");
+        try check(myfs_cases.onThread(fat_cases.unmountMnt) == 0);
+        if (fat != 0) report("/test/iostress on FAT32 failed check", fat);
+        try check(fat == 0);
+        try check(helpers.page_cache.dropAll() == 0);
+        if (pass == 0) memory = helpers.footprint() else try expectFootprint(memory);
+    }
+    // And with TCP connections over the loopback between the processes.
+    // (TIME-WAIT is a minute: a moment here, as for `/test/sockets`.)
+    root.kernel.net.stack.tcp_config.time_wait = 200;
+    defer root.kernel.net.stack.tcp_config = .{};
+    const tcp = helpers.runProgramArgs("/test/iostress", &.{ "/test/iostress", "/tmp", "tcp" }, &.{}) orelse 255;
+    if (tcp != 0) report("/test/iostress /tmp tcp failed check", tcp);
+    try check(tcp == 0);
+    try check(helpers.networkTcpSettled());
+    try marksIntact();
+}
+
 /// `/test/myfs`: what only a disk has, through `mount(2)` and the
 /// ordinary calls (ring 3).
 fn myfsProgram() TestError!void {
@@ -4071,6 +4114,7 @@ fn runCases() noreturn {
         .{ .name = "myfs: four threads on several CPUs, in directories of their own and one they share", .func = myfsParallel },
         .{ .name = "myfs: the test disk's volume through NVMe, written, unmounted, read again", .func = myfsNvme },
         .{ .name = "myfs: /test/tmp, the body every writable filesystem runs, on the volume at /mnt (ring 3)", .func = myfsTmpProgram },
+        .{ .name = "I/O stress: eight processes on every CPU writing, reading, renaming, mapping and removing files on /tmp, myfs and FAT32 (ring 3)", .func = ioStress },
         .{ .name = "myfs: mount(2), fsync, many files, deep paths, a sparse file, open files renamed over and removed, ENOSPC, read-only (ring 3)", .func = myfsProgram },
         .{ .name = "file mappings on myfs: private ones filled as touched, shared ones through the page cache, msync, fsync, fork, SIGBUS past a cut, threads (ring 3)", .func = filemapProgram },
         .{ .name = "block device: a partitioned disk in memory", .func = blockDeviceMemory },

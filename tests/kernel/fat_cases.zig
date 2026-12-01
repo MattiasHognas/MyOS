@@ -340,3 +340,15 @@ fn nvmeMounted() u32 {
     if (!has("/mnt/notes.txt", "lower case, kept short\n")) return 15;
     return 0;
 }
+
+/// The test disk's FAT32 volume mounted at /mnt (read-write), for a
+/// program to use; and unmounted again. For `onThread`.
+pub fn mountMnt() u32 {
+    fatfs.mount("nvme0n1p2", "/mnt", false) catch return 1;
+    return 0;
+}
+
+pub fn unmountMnt() u32 {
+    fatfs.unmount("/mnt") catch return 1;
+    return 0;
+}
