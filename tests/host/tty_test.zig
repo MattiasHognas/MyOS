@@ -250,3 +250,41 @@ test "tty: random typing against a simple model" {
     while (h.read(64)) |part| try got.appendSlice(testing.allocator, part);
     try testing.expectEqualStrings(expected.items, got.items);
 }
+
+test "tty: output turns a newline into carriage return and newline unless told not to" {
+    var t: tty_core.Tty = .{};
+    var buf: [2]u8 = undefined;
+    try testing.expectEqualStrings("\r\n", t.output('\n', &buf));
+    try testing.expectEqualStrings("x", t.output('x', &buf));
+    try testing.expectEqualStrings("\r", t.output('\r', &buf));
+    var s = t.settings;
+    s.onlcr = false;
+    t.configure(s);
+    try testing.expectEqualStrings("\n", t.output('\n', &buf));
+}
+
+test "tty: full once nobody reads, for a writer that waits for room" {
+    var h: Harness = .{};
+    // Single keys: full when every place is taken.
+    var s = h.tty.settings;
+    s.canonical = false;
+    s.echo = false;
+    h.tty.configure(s);
+    for (0..tty_core.READY_MAX - 1) |_| h.typeKeys("k");
+    try expect(!h.tty.full());
+    h.typeKeys("k");
+    try expect(h.tty.full());
+    _ = h.read(1);
+    try expect(!h.tty.full());
+
+    // Lines: full when the line being typed could not be handed over.
+    var c: Harness = .{};
+    try expect(!c.tty.full());
+    var typed: usize = 0;
+    while (!c.tty.full()) : (typed += 1) c.typeKeys(if (typed % 100 == 99) "\n" else "x");
+    try expect(c.tty.ready_len + c.tty.line_len >= tty_core.READY_MAX);
+    // A line that cannot grow any more is not full: more is dropped.
+    var d: Harness = .{};
+    for (0..tty_core.LINE_MAX + 10) |_| d.typeKeys("x");
+    try expect(!d.tty.full());
+}

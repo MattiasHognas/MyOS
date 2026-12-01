@@ -62,6 +62,8 @@ pub const OpenFile = struct {
     inotify: *@import("inotify.zig").Instance = undefined,
     /// The socket, for a socket's descriptor.
     socket: *@import("socket.zig").Socket = undefined,
+    /// The pseudo-terminal, for its two ends.
+    pty: *@import("pty.zig").Pty = undefined,
     /// The signals a signalfd is for; changed by `signalfd` on it, so read
     /// and written atomically.
     signal_mask: u64 = 0,
@@ -132,6 +134,10 @@ pub const Kind = enum {
     inotify,
     /// A socket (`socket.zig`).
     socket,
+    /// The master and the slave end of a pseudo-terminal (`pty.zig`):
+    /// `/dev/ptmx` and `/dev/pts/<n>`.
+    pty_master,
+    pty_slave,
 };
 
 /// A node for a file that is `text` in memory.
@@ -172,6 +178,8 @@ pub fn destroy(of: *OpenFile) void {
         .eventfd => epoll.destroyEventFd(of.eventfd),
         .inotify => @import("inotify.zig").destroy(of.inotify),
         .socket => @import("socket.zig").destroy(of.socket),
+        .pty_master => @import("pty.zig").closeMaster(of.pty),
+        .pty_slave => @import("pty.zig").closeSlave(of.pty),
         .epoll => epoll.destroyEpoll(of.epoll),
         .console, .null_device, .random_device, .directory, .signalfd => {},
     }

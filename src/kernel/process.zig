@@ -101,6 +101,7 @@ const random = @import("random.zig");
 const startup_stack = @import("startup_stack.zig");
 const user_memory = @import("user_memory.zig");
 const filemap = @import("filemap.zig");
+const pty = @import("pty.zig");
 const vm_regions = @import("vm_regions.zig");
 const timer = @import("timer.zig");
 const signal = @import("signal.zig");
@@ -380,6 +381,12 @@ pub const Process = struct {
     /// tree lock.
     pgid: u64 = 0,
     sid: u64 = 0,
+    /// Its controlling terminal, if that is a pseudo-terminal (`pty.zig`);
+    /// null for none, and for the console, which the processes the kernel
+    /// starts use as if it were theirs. A child has its parent's;
+    /// `setsid` gives it up. Under the tree lock. Holds no reference: a
+    /// pseudo-terminal that goes clears it (`forgetPty`).
+    ctty: ?*pty.Pty = null,
     /// The thread that is replacing the program (`execve`), while it makes
     /// the others end.
     exec_thread: std.atomic.Value(?*thread.Thread) = .init(null),
@@ -870,6 +877,12 @@ pub fn exit(code: u64) noreturn {
     // The last of the terminal's foreground group: the terminal has none
     // now, until a shell gives it to another.
     if (p.pgid == foreground_group and !groupExistsLocked(p.pgid)) foreground_group = 0;
+    // A session leader that ends takes its pseudo-terminal from the
+    // session; the foreground group hears (`SIGHUP`), as on Linux.
+    if (p.ctty) |tty_of| if (p.pid == p.sid and tty_of.session == p.sid) {
+        if (tty_of.foreground != 0) _ = signalGroupLocked(tty_of.foreground, signal.SIG.HUP);
+        detachPtyLocked(tty_of);
+    };
     wakeOrphanedLocked();
     _ = p.exited.wakeAll(); // before the lock is released: the waiters are still there
     // A zombie in its parent's list until the parent collects it.
@@ -1088,9 +1101,149 @@ pub fn newSession() GroupError!u64 {
     if (me.pgid == me.pid) return error.NotPermitted;
     me.pgid = me.pid;
     me.sid = me.pid;
+    me.ctty = null;
     return me.pid;
 }
 
+// Pseudo-terminals' sessions and foreground groups (`pty.zig`): a
+// pseudo-terminal's `session` and `foreground`, and every process's
+// `ctty`, are under the tree lock.
+
+/// No process has `t` as its controlling terminal any more, and it has no
+/// session. Tree lock held.
+fn detachPtyLocked(t: *pty.Pty) void {
+    var q = all_processes;
+    while (q) |p| : (q = p.all_next) {
+        if (p.ctty == t) p.ctty = null;
+    }
+    t.session = 0;
+    t.foreground = 0;
+}
+
+/// `t` is going: no process keeps a pointer to it.
+pub fn forgetPty(t: *pty.Pty) void {
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    detachPtyLocked(t);
+}
+
+/// `t`'s master was closed: the session leader whose controlling terminal
+/// it was gets `SIGHUP` and `SIGCONT`, and the session loses it, as
+/// Linux's hang-up does.
+pub fn hangUpPty(t: *pty.Pty) void {
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    if (t.session == 0) return;
+    var q = all_processes;
+    while (q) |p| : (q = p.all_next) {
+        if (p.pid != t.session or p.exit_code != null or p.ctty != t) continue;
+        signal.sendProcessLocked(p, signal.SIG.HUP);
+        signal.sendProcessLocked(p, signal.SIG.CONT);
+    }
+    detachPtyLocked(t);
+}
+
+/// Send `sig` to `t`'s foreground group (Ctrl+C typed on it, a new window
+/// size). True if there was anyone to send it to.
+pub fn signalPtyForeground(t: *pty.Pty, sig: u32) bool {
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    if (t.foreground == 0) return false;
+    return signalGroupLocked(t.foreground, sig) != 0;
+}
+
+/// Whether `t` is the calling process's controlling terminal.
+pub fn isControllingPty(t: *pty.Pty) bool {
+    const me = thread.current().process orelse return false;
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    return me.ctty == t;
+}
+
+/// Whether the caller is in the background on `t`: it is its controlling
+/// terminal, and another group is in the foreground.
+pub fn inBackgroundOn(t: *pty.Pty) bool {
+    const me = thread.current().process orelse return false;
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    return me.ctty == t and t.foreground != 0 and me.pgid != t.foreground;
+}
+
+pub const AcquireError = error{ NotLeader, HasOne, Taken };
+
+/// Make `t` the caller's controlling terminal (`TIOCSCTTY`; opening a
+/// slave without `O_NOCTTY`, which ignores the errors): the caller must
+/// lead a session that has none, and `t` must be no other session's.
+/// Its group becomes the foreground. Already its own: nothing to do.
+pub fn acquirePty(t: *pty.Pty) AcquireError!void {
+    const me = thread.current().process.?;
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    if (me.ctty == t) return;
+    if (me.pid != me.sid) return error.NotLeader;
+    if (me.ctty != null) return error.HasOne;
+    if (t.session != 0) return error.Taken;
+    t.session = me.sid;
+    t.foreground = me.pgid;
+    me.ctty = t; // (its children from now on have it too)
+}
+
+/// `TIOCNOTTY`: the caller gives up `t` as its controlling terminal; a
+/// session leader takes it from its whole session, and the foreground
+/// group gets `SIGHUP` and `SIGCONT`. `error.NotControlling` (Linux's
+/// `ENOTTY`) if it is not the caller's.
+pub fn releasePty(t: *pty.Pty) error{NotControlling}!void {
+    const me = thread.current().process.?;
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    if (me.ctty != t) return error.NotControlling;
+    if (me.pid != me.sid) {
+        me.ctty = null;
+        return;
+    }
+    if (t.foreground != 0) {
+        _ = signalGroupLocked(t.foreground, signal.SIG.HUP);
+        _ = signalGroupLocked(t.foreground, signal.SIG.CONT);
+    }
+    detachPtyLocked(t);
+}
+
+/// `t`'s foreground group and session (`TIOCGPGRP`, `TIOCGSID`); 0 for
+/// none.
+pub fn ptyGroups(t: *pty.Pty) struct { foreground: u64, session: u64 } {
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    return .{ .foreground = t.foreground, .session = t.session };
+}
+
+/// `TIOCSPGRP` on `t`: it must be the caller's controlling terminal
+/// (`not_controlling`: `ENOTTY`) and `pgid` a group of its session
+/// (`no_such`: `EPERM`).
+pub fn setPtyForeground(t: *pty.Pty, pgid: u64) enum { ok, not_controlling, no_such } {
+    const me = thread.current().process.?;
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    if (me.ctty != t or t.session != me.sid) return .not_controlling;
+    var q = all_processes;
+    while (q) |p| : (q = p.all_next) {
+        if (p.pgid == pgid and p.sid == me.sid and p.exit_code == null) {
+            t.foreground = pgid;
+            return .ok;
+        }
+    }
+    return .no_such;
+}
+
+/// The caller's controlling pseudo-terminal, with a reference for an open
+/// file on its slave (`/dev/tty`); null if it has none (the console is
+/// then its terminal).
+pub fn controllingPty() ?*pty.Pty {
+    const me = thread.current().process orelse return null;
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    const t = me.ctty orelse return null;
+    return if (pty.tryRetain(t)) t else null;
+}
 /// The group or session of the process `pid` (0 for the caller).
 pub fn groupOf(pid: u64, which: enum { group, session }) ?u64 {
     const me = thread.current().process.?;
@@ -1623,6 +1776,7 @@ pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signa
         child.pid = tid;
         child.pgid = parent.pgid;
         child.sid = parent.sid;
+        child.ctty = parent.ctty;
         child.thread_list = t;
         child.thread_count = 1;
         files_given = true;
