@@ -243,6 +243,59 @@ fn listing(v: *fat32.Volume, dir: u32, buf: []u8) ![]const u8 {
     return buf[0..len];
 }
 
+/// What a lookup of `path` gives, compared field by field (or the same
+/// error) on two volumes: `scanned` without an index, `indexed` with one.
+fn expectSameLookup(scanned: *fat32.Volume, indexed: *fat32.Volume, path: []const u8) !void {
+    var a: fat32.Entry = undefined;
+    var b: fat32.Entry = undefined;
+    const ra = scanned.lookupInto(path, &a);
+    const rb = indexed.lookupInto(path, &b);
+    if (ra) |_| {
+        rb catch |e| {
+            std.debug.print("{s}: found by a scan, {s} with the index\n", .{ path, @errorName(e) });
+            return e;
+        };
+    } else |ea| {
+        if (rb) |_| {
+            std.debug.print("{s}: {s} by a scan, found with the index\n", .{ path, @errorName(ea) });
+            return error.TestUnexpectedResult;
+        } else |eb| try expectEqual(ea, eb);
+        return;
+    }
+    try expectEqualStrings(a.name, b.name);
+    try expectEqualStrings(a.shortName(), b.shortName());
+    try expectEqual(a.kind, b.kind);
+    try expectEqual(a.location, b.location);
+    try expectEqual(a.first_cluster, b.first_cluster);
+    try expectEqual(a.size, b.size);
+    try expectEqual(a.mtime, b.mtime);
+    try expectEqual(a.dir, b.dir);
+    try expectEqual(a.slot, b.slot);
+    try expectEqual(a.long_slots, b.long_slots);
+}
+
+/// A second volume on `img`'s device that indexes every directory, however
+/// small (the caller gives it back with `deinit` and `destroy`).
+fn indexedVolume(img: *Image) !*fat32.Volume {
+    const v = try gpa.create(fat32.Volume);
+    errdefer gpa.destroy(v);
+    try v.open(img.probe.disk());
+    v.index_alloc = gpa;
+    v.index_min = 0;
+    return v;
+}
+
+/// Each of `paths` looked up as `img`'s volume finds it by a scan, and
+/// the same through an index of each directory (twice: as the index is
+/// made, and from it).
+fn expectIndexedSame(img: *Image, paths: []const []const u8) !void {
+    const v = try indexedVolume(img);
+    defer gpa.destroy(v);
+    defer v.deinit();
+    for (0..2) |_| for (paths) |p| try expectSameLookup(img.vol, v, p);
+    try expect(v.index_builds > 0);
+}
+
 test "a volume mkfat made reads back: names, sizes, contents, nested paths" {
     const img = try Image.make(40 * MIB, 512, &sample, .{ .label = "Test Vol" });
     defer img.deinit();
@@ -310,6 +363,18 @@ test "a volume mkfat made reads back: names, sizes, contents, nested paths" {
     try expectEqual(@as(u32, 0), empty.first_cluster);
     var b: [8]u8 = undefined;
     try expectEqual(@as(usize, 0), try v.read(empty.first_cluster, empty.size, 0, &b));
+    // Through an index of each directory, the same.
+    try expectIndexedSame(img, &.{
+        "/README.TXT",                       "/readme.txt",                   "/notes.txt",    "/NOTES.TXT",
+        "/A file with a long name.txt",      "/a FILE with A LONG name.TXT",  "/AFILEW~1.TXT", "/afilew~1.txt",
+        "/Ünïcödé ñame.txt",
+        "/ünïcödé ñame.txt",
+        "/ÜNÏCÖDÉ ÑAME.TXT",
+        "/empty.dat",                        "/big.bin",                      "/ro.txt",       "/docs",
+        "/DOCS/Guide/./deep/NESTED FILE.MD", "/docs/guide/..",                "/docs/..",      "/docs/Empty Dir",
+        "/docs/empty dir/x",                 "/nothing",                      "/docs/nothing", "/README.TXT/x",
+        "/A file with a long name",          "/A file with a long name.txt.", "/README",       "/" ++ comptime rep("x", 64),
+    });
     try expect(!img.probe.outside);
 }
 
@@ -729,6 +794,27 @@ const Crafted = struct {
     }
 };
 
+/// Names the crafted directories' entries have, or nearly have, or had,
+/// in several cases: each looked up with and without an index.
+const craft_paths = [_][]const u8{
+    "/craft/A long name.text", "/craft/a LONG NAME.TEXT", "/craft/ALONGN~1.TEX",                        "/craft/alongn~1.tex",
+    "/craft/ALONGN~1",         "/craft/A long name",      "/craft/A name long enough for three pieces", "/craft/ANAMEL~1",
+    "/craft/anamel~1",         "/craft/OTHER.TXT",        "/craft/other.txt",                           "/craft/GONE.TXT",
+    "/craft/hé 😀.t",
+    "/craft/HÉ 😀.T",
+    "/craft/H_~1.T",           "/craft/BAD~0",            "/craft/bad~3",                               "/craft/a\x01b",
+    "/craft/DELETED.TXT",      "/craft/A B.TXT",          "/craft/a b.txt",                             "/craft/A.B.T.T",
+    "/craft/lower.txt",        "/craft/LOWER.TXT",        "/craft/mixed.txt",                           "/craft/MIXED.TXT",
+    "/craft/NOEXT",            "/craft/noext",
+    "/craft/σABC.TXT",
+    "/craft/\xe5ABC.TXT",
+    "/craft/CAFé.TXT",
+    "/craft/café.txt",
+    "/craft/LAST.TXT",         "/craft/AFTER.TXT",        "/craft/LABEL",                               "/craft/WEIRD",
+    "/craft/.",                "/craft/..",               "/craft/SUBDIR",                              "/craft/S00",
+    "/craft/s49",              "/craft/S50",              "/craft/TXT",                                 "/craft/.TXT",
+};
+
 test "directory entries: long names checked against their short entry, in order, whole" {
     const name = ascii16("A long name.text");
     const short = "ALONGN~1TEX";
@@ -740,6 +826,7 @@ test "directory entries: long names checked against their short entry, in order,
         var c = try Crafted.init(&.{ lfn[0], lfn[1], shortEntry(short, 0, 0, 0, 0) });
         defer c.img.deinit();
         try expectEqualStrings("A long name.text", try c.names(&buf));
+        try expectIndexedSame(c.img, &craft_paths);
     }
     // Out of order, a wrong checksum, cut off (the first or the last piece
     // gone), a piece with a cluster number or a type: the short name.
@@ -760,6 +847,7 @@ test "directory entries: long names checked against their short entry, in order,
         var c = try Crafted.init(entries[0 .. pieces.len + 1]);
         defer c.img.deinit();
         try expectEqualStrings("ALONGN~1.TEX", try c.names(&buf));
+        try expectIndexedSame(c.img, &craft_paths);
     }
     // A set of three with its middle piece gone, or twice: the numbers
     // must come one after the other, down to 1.
@@ -776,6 +864,7 @@ test "directory entries: long names checked against their short entry, in order,
             var c = try Crafted.init(entries[0 .. pieces.len + 1]);
             defer c.img.deinit();
             try expectEqualStrings("ANAMEL~1", try c.names(&buf));
+            try expectIndexedSame(c.img, &craft_paths);
         }
         var c = try Crafted.init(&.{ p[0], p[1], p[2], shortEntry(short3, 0, 0, 0, 0) });
         defer c.img.deinit();
@@ -790,6 +879,7 @@ test "directory entries: long names checked against their short entry, in order,
         var c = try Crafted.init(&.{ lfn[0], lfn[1], deleted, lfn[0], lfn[1], other, lfn[1], other });
         defer c.img.deinit();
         try expectEqualStrings("OTHER.TXT|OTHER.TXT", try c.names(&buf));
+        try expectIndexedSame(c.img, &craft_paths);
     }
     // UTF-16 to UTF-8, with a surrogate pair; an unpaired surrogate, a
     // slash or a control character makes the long name no name.
@@ -812,6 +902,7 @@ test "directory entries: long names checked against their short entry, in order,
         var c = try Crafted.init(entries[0..at]);
         defer c.img.deinit();
         try expectEqualStrings("hé 😀.t|BAD~0|BAD~1|BAD~2|BAD~3|BAD~4|BAD~5", try c.names(&buf));
+        try expectIndexedSame(c.img, &craft_paths);
     }
 }
 
@@ -857,6 +948,7 @@ test "directory entries: attributes, short names, deleted entries and the end" {
     // A directory with cluster 0 that is not "..": damage, when it is looked up.
     try expectError(error.Damaged, v.lookup("/craft/subdir"));
     try expectError(error.Damaged, v.lookup("/craft/SUBDIR/x"));
+    try expectIndexedSame(c.img, &craft_paths);
     try expect(!c.img.probe.outside);
 }
 

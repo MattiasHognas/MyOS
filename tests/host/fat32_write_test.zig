@@ -77,6 +77,9 @@ const Mem = struct {
 const T = struct {
     mem: Mem,
     v: *fat32.Volume,
+    opened: bool = false,
+    /// The fewest slots of a directory indexed (`Volume.index_min`).
+    index_min: u32 = fat32.INDEX_MIN_SLOTS,
 
     fn make(size: usize, ss: u32, cs: u32) !*T {
         const t = try gpa.create(T);
@@ -85,6 +88,8 @@ const T = struct {
         errdefer gpa.free(bytes);
         @memset(bytes, 0);
         t.mem = .{ .bytes = bytes };
+        t.opened = false;
+        t.index_min = fat32.INDEX_MIN_SLOTS;
         var scratch: [fat32.MAX_SECTOR]u8 = undefined;
         try fat32.format(t.mem.disk(), .{ .sector_size = ss, .cluster_size = cs, .label = "WRITTEN    ".*, .volume_id = 0x1234_5678, .zeroed = true }, &scratch);
         t.v = try gpa.create(fat32.Volume);
@@ -94,14 +99,21 @@ const T = struct {
     }
 
     fn deinit(t: *T) void {
+        t.v.deinit();
         gpa.destroy(t.v);
         gpa.free(t.mem.bytes);
         gpa.destroy(t);
     }
 
     fn open(t: *T) !void {
+        // (What it held of the volume opened before given back.)
+        if (t.opened) t.v.deinit();
+        t.opened = true;
         try t.v.open(t.mem.disk());
         t.v.now = 1_796_042_096 * std.time.ns_per_s + 250 * std.time.ns_per_ms;
+        // Large directories indexed, as in the kernel.
+        t.v.index_alloc = gpa;
+        t.v.index_min = t.index_min;
         try t.v.startWriting();
     }
 
@@ -579,6 +591,7 @@ test "the clean-unmount bit: cleared while written, set again after; a volume di
     try v.finish();
     try expect(std.mem.readInt(u32, t.mem.bytes[fat1..][0..4], .little) & fat32.CLEAN_BIT == 0);
     // Read-only: no changes.
+    v.deinit();
     try v.open(t.mem.disk());
     var dir = try t.entry("/");
     var out: fat32.Entry = undefined;
@@ -633,6 +646,9 @@ const Model = struct {
 test "random changes with a fixed seed against a model: the same after every reopen, and checked" {
     const t = try T.make(SIZE, 512, 0);
     defer t.deinit();
+    // Every directory indexed, however small.
+    t.index_min = 0;
+    t.v.index_min = 0;
     try t.mkdir("/sub");
     var m: Model = .{};
     defer for (&m.data) |*d| if (d.*) |*l| l.deinit(gpa);
@@ -881,6 +897,46 @@ test "crash states: a file grown, shrunk; files and a directory made; removed; r
     std.debug.print("fat32 crash states tried: {d}\n", .{states});
 }
 
+/// Files removed and others written between, so that the clusters of the
+/// first removed, freed once a barrier has passed (`freeChain`), are taken
+/// by the file written after the second.
+/// What `setupTwo` makes but the scratch file, so that the first free
+/// clusters are past the last file's, and those of a file removed are
+/// the first.
+fn setupPacked(t: *T) anyerror!void {
+    try t.put("/keep.txt", "another file, never touched", 100);
+    try t.put("/file with a long name", old_data, 100);
+    try t.put("/big file", &big_data, 1000);
+    try t.mkdir("/dir");
+    try t.put("/dir/inner", "inner", 100);
+}
+
+fn removeAndReuse(t: *T) anyerror!void {
+    try t.remove("/big file");
+    try t.put("/new one", new_data[0..1000], 1000);
+    try t.remove("/keep.txt");
+    const freed = t.v.next_free;
+    try t.put("/new two", &new_data, 6000);
+    // (It has the removed file's clusters.)
+    if ((try t.entry("/new two")).first_cluster != freed) return error.NotTaken;
+}
+
+test "crash states: files removed, their clusters taken by files written after" {
+    pattern(&new_data, 42);
+    pattern(&big_data, 43);
+    const r = try crashTest(setupPacked, removeAndReuse, &[_]Want{
+        inner,
+        old_file,
+        .{ .path = "/big file", .any = &.{ null, &big_data } },
+        .{ .path = "/keep.txt", .any = &.{ null, "another file, never touched" } },
+        .{ .path = "/new one", .any = &.{ null, "", new_data[0..1000] } },
+        .{ .path = "/new two", .any = &.{ null, "", &new_data } },
+    }, null);
+    try expectEqual(@as(usize, 0), r.failures);
+    try expect(r.states > 1);
+    std.debug.print("fat32 crash states tried (removed, then taken): {d}\n", .{r.states});
+}
+
 // ---------------------------------------------------------------------
 // Linux's tools on what this writes, and this on what they write.
 
@@ -1011,4 +1067,234 @@ test "where a chain goes: one piece for a file written in one go, pieces for one
     _ = try t.v.read(a.first_cluster, a.size, 4 * cb, &buf);
     try std.testing.expectEqualSlices(u8, data[4 * cb ..][0..512], &buf);
     try expect(t.v.walked - walked <= 1);
+}
+
+// ---------------------------------------------------------------------
+// Large directories: their names indexed; and removed files' clusters
+// freed after the next barrier.
+
+/// The name of file `i` of a large directory: plain 8.3 names, long names,
+/// and names a lookup folds the case of.
+fn bigName(buf: []u8, i: usize) []const u8 {
+    return switch (i % 3) {
+        0 => std.fmt.bufPrint(buf, "F{d:0>7}.TXT", .{i}) catch unreachable,
+        1 => std.fmt.bufPrint(buf, "a long name, number {d}.data", .{i}) catch unreachable,
+        else => std.fmt.bufPrint(buf, "MiXeD {d}", .{i}) catch unreachable,
+    };
+}
+
+/// A lookup of `path` on `t`'s volume (indexed) and on `plain`, a second
+/// volume on the same disk that reads directories through: the same
+/// entry, or the same error.
+fn expectSameAsScan(t: *T, plain: *fat32.Volume, path: []const u8) !void {
+    var a: fat32.Entry = undefined;
+    var b: fat32.Entry = undefined;
+    const ra = plain.lookupInto(path, &a);
+    const rb = t.v.lookupInto(path, &b);
+    if (ra) |_| {
+        try rb;
+    } else |ea| {
+        try expectError(ea, rb);
+        return;
+    }
+    try expectEqualStrings(a.name, b.name);
+    try expectEqualStrings(a.shortName(), b.shortName());
+    try expectEqual(a.location, b.location);
+    try expectEqual(a.first_cluster, b.first_cluster);
+    try expectEqual(a.size, b.size);
+    try expectEqual(a.slot, b.slot);
+    try expectEqual(a.long_slots, b.long_slots);
+}
+
+/// Every name `bigName` gives below `n` in "/big", and each found also in
+/// other cases and by its short name, looked up as `expectSameAsScan`
+/// does; how many were found.
+fn expectBigSame(t: *T, n: usize) !usize {
+    try t.v.sync();
+    var m: Mem = .{ .bytes = t.mem.bytes };
+    const plain = try gpa.create(fat32.Volume);
+    defer gpa.destroy(plain);
+    try plain.open(m.disk());
+    var found: usize = 0;
+    var nb: [64]u8 = undefined;
+    var pb: [96]u8 = undefined;
+    for (0..n) |i| {
+        const name = bigName(&nb, i);
+        const path = try std.fmt.bufPrint(&pb, "/big/{s}", .{name});
+        try expectSameAsScan(t, plain, path);
+        var e: fat32.Entry = undefined;
+        plain.lookupInto(path, &e) catch continue;
+        found += 1;
+        var up: [64]u8 = undefined;
+        try expectSameAsScan(t, plain, try std.fmt.bufPrint(&pb, "/big/{s}", .{std.ascii.upperString(&up, name)}));
+        try expectSameAsScan(t, plain, try std.fmt.bufPrint(&pb, "/BIG/{s}", .{std.ascii.lowerString(&up, name)}));
+        const short = e.shortName();
+        @memcpy(up[0..short.len], short);
+        try expectSameAsScan(t, plain, try std.fmt.bufPrint(&pb, "/big/{s}", .{up[0..short.len]}));
+    }
+    return found;
+}
+
+test "a large directory: names found through its index as a scan finds them, through creations, removals, renames and slots used again" {
+    const t = try T.make(SIZE, 512, 0);
+    defer t.deinit();
+    try t.mkdir("/big");
+    try t.mkdir("/other");
+    const n = 900;
+    var nb: [64]u8 = undefined;
+    var pb: [96]u8 = undefined;
+    for (0..n) |i| try t.put(try std.fmt.bufPrint(&pb, "/big/{s}", .{bigName(&nb, i)}), "x", 1);
+    // Made as the directory grew past `INDEX_MIN_SLOTS`, by a lookup
+    // that read it through (and again each time it grew too full); kept
+    // since.
+    const builds = t.v.index_builds;
+    try expect(builds >= 1);
+    try expectEqual(@as(usize, n), try expectBigSame(t, n));
+    try expectEqual(builds, t.v.index_builds);
+    try expect(t.v.index_lookups > 3 * n);
+    // An entry or two read for each (the directory's slots are some 2100,
+    // in 132 sectors).
+    const reads = t.v.reads;
+    for (0..n) |i| _ = try t.entry(try std.fmt.bufPrint(&pb, "/big/{s}", .{bigName(&nb, i)}));
+    try expect(t.v.reads - reads <= 4 * n);
+    try expectError(error.NotFound, t.entry("/big/not there"));
+    try expectError(error.NotFound, t.entry("/big/F0000001.TXT")); // 1's name is long
+    // Removed: not found, though the index still has their slots.
+    for (0..n) |i| if (i % 4 == 0) try t.remove(try std.fmt.bufPrint(&pb, "/big/{s}", .{bigName(&nb, i)}));
+    try expectEqual(@as(usize, n - n / 4), try expectBigSame(t, n));
+    // Their slots used again, by the same names and by new ones.
+    for (0..n) |i| if (i % 8 == 0) try t.put(try std.fmt.bufPrint(&pb, "/big/{s}", .{bigName(&nb, i)}), "again", 5);
+    for (0..60) |i| try t.put(try std.fmt.bufPrint(&pb, "/big/new {d}", .{i}), "new", 3);
+    try expectEqual(@as(usize, n - n / 4 + (n + 7) / 8), try expectBigSame(t, n));
+    try t.expectFile("/big/NEW 59", "new");
+    try t.expectFile("/big/f0000024.txt", "again");
+    // Renamed within it, out of it, into it over a file there.
+    try t.rename("/big/F0000003.TXT", "/big/renamed in place");
+    try t.rename("/big/a long name, number 7.data", "/other/moved out");
+    try t.put("/other/moved in", "in", 2);
+    try t.rename("/other/moved in", "/big/MiXeD 5");
+    try expectError(error.NotFound, t.entry("/big/F0000003.TXT"));
+    try t.expectFile("/big/RENAMED IN PLACE", "x");
+    try expectError(error.NotFound, t.entry("/big/a long name, number 7.data"));
+    try t.expectFile("/other/moved out", "x");
+    try t.expectFile("/big/mixed 5", "in");
+    _ = try expectBigSame(t, n);
+    // Made again once the volume is opened again, and the same.
+    try t.reopen();
+    try expectEqual(@as(u64, 0), t.v.index_builds);
+    _ = try expectBigSame(t, n);
+    try expectEqual(@as(u64, 1), t.v.index_builds);
+    _ = try checkVolume(t.mem.bytes);
+}
+
+test "a large directory's index: let go of when full, when memory is short, with its directory, and the least used past the most kept" {
+    const t = try T.make(SIZE, 512, 0);
+    defer t.deinit();
+    try t.mkdir("/big");
+    var pb: [96]u8 = undefined;
+    // 300 plain names (with "." and "..", 302 slots, 16 to a cluster):
+    // made by the first lookup at 16 clusters (256 slots), a table of 512 with
+    // room for 384 names.
+    for (0..300) |i| try t.put(try std.fmt.bufPrint(&pb, "/big/F{d:0>7}.TXT", .{i * 3}), "x", 1);
+    try expectEqual(@as(u64, 1), t.v.index_builds);
+    // More names than it has room for: let go of, and made again (larger)
+    // by the next lookup; every name found throughout.
+    for (300..420) |i| try t.put(try std.fmt.bufPrint(&pb, "/big/F{d:0>7}.TXT", .{i * 3}), "x", 1);
+    try expectEqual(@as(u64, 2), t.v.index_builds);
+    for (0..420) |i| _ = try t.entry(try std.fmt.bufPrint(&pb, "/big/F{d:0>7}.TXT", .{i * 3}));
+    try expectEqual(@as(u64, 2), t.v.index_builds);
+    // Memory short: every index let go of, and lookups read directories
+    // through.
+    const Short = struct {
+        var short = false;
+        fn room() bool {
+            return !short;
+        }
+    };
+    t.v.index_room = Short.room;
+    Short.short = true;
+    try t.expectFile("/big/F0000003.TXT", "x");
+    try expectEqual(@as(usize, 0), t.v.index_bytes);
+    try expectError(error.NotFound, t.entry("/big/F0000001.TXT"));
+    Short.short = false;
+    try t.expectFile("/big/F0000003.TXT", "x");
+    try expectEqual(@as(u64, 3), t.v.index_builds);
+    try expect(t.v.index_bytes > 0);
+    // Removed with its directory; a new directory in its clusters is
+    // indexed anew.
+    const first = (try t.entry("/big")).first_cluster;
+    for (0..420) |i| try t.remove(try std.fmt.bufPrint(&pb, "/big/F{d:0>7}.TXT", .{i * 3}));
+    try t.remove("/big");
+    try expectEqual(@as(usize, 0), t.v.index_bytes);
+    try t.v.sync();
+    try t.mkdir("/again");
+    try expectEqual(first, (try t.entry("/again")).first_cluster);
+    for (0..300) |i| try t.put(try std.fmt.bufPrint(&pb, "/again/G{d}", .{i}), "y", 1);
+    try expectError(error.NotFound, t.entry("/again/F0000003.TXT"));
+    try t.expectFile("/again/g299", "y");
+    // More directories than are kept: the least lately used let go of.
+    t.index_min = 0;
+    t.v.index_min = 0;
+    var dirs: usize = 0;
+    while (dirs < fat32.INDEXES + 2) : (dirs += 1) {
+        try t.mkdir(try std.fmt.bufPrint(&pb, "/d{d}", .{dirs}));
+        try t.put(try std.fmt.bufPrint(&pb, "/d{d}/one", .{dirs}), "1", 1);
+        try expectError(error.NotFound, t.entry(try std.fmt.bufPrint(&pb, "/d{d}/none", .{dirs})));
+        try expect(t.v.index_bytes <= fat32.INDEX_BYTES);
+    }
+    var kept: usize = 0;
+    for (t.v.indexes) |ix| kept += @intFromBool(ix.table.len != 0);
+    try expectEqual(@as(usize, fat32.INDEXES), kept);
+    for (0..dirs) |d| try t.expectFile(try std.fmt.bufPrint(&pb, "/d{d}/one", .{d}), "1");
+}
+
+test "files removed: their clusters free at once, freed after the next barrier, not a flush each" {
+    const t = try T.make(SIZE, 512, 0);
+    defer t.deinit();
+    var pb: [64]u8 = undefined;
+    const n = 3 * fat32.PENDING;
+    var data: [1500]u8 = undefined;
+    pattern(&data, 5);
+    for (0..n) |i| try t.put(try std.fmt.bufPrint(&pb, "/f{d}", .{i}), &data, 1500);
+    try t.v.sync();
+    const free0 = try t.v.freeClusters();
+    const flushes = t.mem.flushes;
+    for (0..n) |i| {
+        try t.remove(try std.fmt.bufPrint(&pb, "/f{d}", .{i}));
+        // Counted free as soon as the name is gone.
+        try expectEqual(free0 + 3 * @as(u32, @intCast(i + 1)), try t.v.freeClusters());
+    }
+    // A flush for every `PENDING` removed, not one each.
+    try expect(t.mem.flushes - flushes <= n / fat32.PENDING);
+    try expect(t.v.pending_n > 0);
+    try t.v.sync();
+    try expectEqual(@as(u32, 0), t.v.pending_n);
+    const r = try checkVolume(t.mem.bytes);
+    try expectEqual(@as(u32, 0), r.lost);
+    try expectEqual(t.v.cluster_count - r.used, try t.v.freeClusters());
+    // A volume full but for what waits to be freed: that is freed and
+    // taken, not `NoSpace`.
+    const big = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(big);
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        var f = try t.openTrunc(try std.fmt.bufPrint(&pb, "/fill{d}", .{k}));
+        const wrote = t.v.writeFile(&f, 0, big) catch |e| {
+            try expectEqual(error.NoSpace, e);
+            try t.v.commitFile(&f);
+            break;
+        };
+        try t.v.commitFile(&f);
+        if (wrote < big.len) break;
+    }
+    try t.remove("/fill0");
+    try expectEqual(@as(u32, 1), t.v.pending_n);
+    var f = try t.openTrunc("/after");
+    try expectEqual(@as(usize, 32 * 1024), try t.v.writeFile(&f, 0, big[0 .. 32 * 1024]));
+    try t.v.commitFile(&f);
+    try expectEqual(@as(u32, 0), t.v.pending_n);
+    try t.reopen();
+    try t.expectFile("/after", big[0 .. 32 * 1024]);
+    const r2 = try checkVolume(t.mem.bytes);
+    try expectEqual(@as(u32, 0), r2.lost);
 }

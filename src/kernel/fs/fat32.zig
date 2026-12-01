@@ -299,6 +299,85 @@ const Hint = struct {
     steps: u32 = 0,
 };
 
+/// The most long-name entries one name has (20 of 13 units: 260, room for
+/// `MAX_LONG_NAME`).
+pub const MAX_LONG_ENTRIES = 20;
+
+/// How many directories a volume keeps an index of at most, and the most
+/// bytes their tables take together.
+pub const INDEXES = 8;
+pub const INDEX_BYTES = 1024 * 1024;
+/// A directory of fewer slots than this is read through to find a name,
+/// not indexed (two clusters of 4 KiB).
+pub const INDEX_MIN_SLOTS = 256;
+/// How many chains wait to be freed at most (`Volume.freeChain`).
+pub const PENDING = 64;
+
+/// An index of a large directory's names: where in the directory an entry
+/// of a name may be, so that a lookup reads one entry (and the long-name
+/// entries before it) instead of the whole directory, and a name that is
+/// not there reads nothing.
+///
+/// A hash table with linear probing, a `u32` a name: the high bits of the
+/// name's hash (`nameHash`, ASCII letters folded, as names are compared)
+/// above the slot of its short entry plus one (0: empty). An entry is put
+/// in by each of the names it is found by (its name and its short name,
+/// once if they are the same). The index is a superset: every slot it
+/// gives is read and compared as a scan compares (`Volume.entryNamed`),
+/// so an entry removed (or a slot taken by another name since) is passed
+/// over, and removals leave the index alone. What it must have is every
+/// entry there is: it is made by reading the whole directory
+/// (`Volume.buildIndex`), and every entry written after is put in
+/// (`Volume.addEntries`); a directory freed takes its index along
+/// (`forgetIndex`). Made for a directory of `INDEX_MIN_SLOTS` or more the
+/// first time a name is looked for in it, with room for half as many
+/// names again as it has slots; past three quarters full it is let go of
+/// (and made again by the next lookup).
+const Index = struct {
+    const SLOT_BITS = 17;
+    const SLOT_MASK = (1 << SLOT_BITS) - 1;
+
+    /// The directory's first cluster.
+    dir: u32 = 0,
+    /// Empty: the place is free.
+    table: []u32 = &.{},
+    keys: u32 = 0,
+    /// `Volume.index_clock` when it was last used.
+    used: u32 = 0,
+
+    comptime {
+        std.debug.assert(MAX_DIR_ENTRIES < SLOT_MASK);
+    }
+
+    /// The entry at `slot` put in by `name` and `short`; false if the
+    /// table is too full for it.
+    fn add(ix: *Index, name: []const u8, short: []const u8, slot: u32) bool {
+        if (!ix.put(nameHash(name), slot)) return false;
+        return std.ascii.eqlIgnoreCase(name, short) or ix.put(nameHash(short), slot);
+    }
+
+    fn put(ix: *Index, h: u32, slot: u32) bool {
+        const val = (h & ~@as(u32, SLOT_MASK)) | (slot + 1);
+        const mask: u32 = @intCast(ix.table.len - 1);
+        var i = h & mask;
+        while (ix.table[i] != 0) : (i = (i + 1) & mask) {
+            if (ix.table[i] == val) return true;
+        }
+        if ((ix.keys + 1) * 4 > ix.table.len * 3) return false;
+        ix.table[i] = val;
+        ix.keys += 1;
+        return true;
+    }
+};
+
+/// FNV-1a of `name` with its ASCII letters in lower case, folded to 32
+/// bits: names that a lookup takes for the same hash the same.
+fn nameHash(name: []const u8) u32 {
+    var h: u64 = 0xcbf29ce484222325;
+    for (name) |c| h = (h ^ std.ascii.toLower(c)) *% 0x100000001b3;
+    return @truncate(h ^ (h >> 32));
+}
+
 /// A FAT32 volume, open. Large (its buffers are in it): made in place with
 /// `open`, not copied.
 pub const Volume = struct {
@@ -332,9 +411,34 @@ pub const Volume = struct {
     reads: u64 = 0,
     /// The name `scan` is looking for (`findInto`); null: every entry.
     scan_for: ?[]const u8 = null,
+    /// The one slot `scan` gives (`entryNamed`): the entries before it are
+    /// read only for the long name they may make for it; null: any.
+    scan_only: ?u32 = null,
     /// Steps taken along cluster chains (`step`): for tests of what the
     /// runs kept save.
     walked: u64 = 0,
+
+    // Indexes of large directories' names (`Index`).
+    /// Where their tables come from; null: no directory is indexed. The
+    /// caller sets it after `open`, and gives them back with `deinit`.
+    index_alloc: ?std.mem.Allocator = null,
+    /// Asked before every lookup that would use or make an index: false
+    /// when memory is short, and then every index is let go of. Null:
+    /// there is always room.
+    index_room: ?*const fn () bool = null,
+    /// The fewest slots a directory indexed has (`INDEX_MIN_SLOTS`; tests
+    /// index small ones).
+    index_min: u32 = INDEX_MIN_SLOTS,
+    indexes: [INDEXES]Index = @splat(.{}),
+    /// Bytes their tables take together (at most `INDEX_BYTES`), and the
+    /// clock that says which was used last.
+    index_bytes: usize = 0,
+    index_clock: u32 = 0,
+    /// Indexes made, and lookups answered by one: for tests.
+    index_builds: u64 = 0,
+    index_lookups: u64 = 0,
+    /// Room for the names read while an index is made.
+    index_name: [MAX_NAME_UTF8]u8 = undefined,
 
     hint: Hint = .{},
     /// Runs of clusters one after another in chains walked lately
@@ -385,6 +489,15 @@ pub const Volume = struct {
     /// Device writes and flushes made: for tests.
     writes: u64 = 0,
     flushes: u64 = 0,
+    /// Barriers passed (`barrier`): everything written before the n-th
+    /// is on the medium.
+    barriers: u64 = 0,
+    /// Chains whose entries are gone, to be freed once that is on the
+    /// medium (rule 2, `freeChain`): their first clusters, and `barriers`
+    /// when the last was added. Their clusters are counted free already.
+    pending: [PENDING]struct { start: u32, count: u32 } = undefined,
+    pending_n: u32 = 0,
+    pending_at: u64 = 0,
     /// A name being made, in UTF-16 units; numeric tails taken (`~N`).
     units: [MAX_LONG_NAME]u16 = undefined,
     tails: [MAX_TAIL / 64]u64 = undefined,
@@ -416,6 +529,18 @@ pub const Volume = struct {
         v.walked = 0;
         v.run_clock = 0;
         v.scan_for = null;
+        v.scan_only = null;
+        v.index_alloc = null;
+        v.index_room = null;
+        v.index_min = INDEX_MIN_SLOTS;
+        v.indexes = @splat(.{});
+        v.index_bytes = 0;
+        v.index_clock = 0;
+        v.index_builds = 0;
+        v.index_lookups = 0;
+        v.barriers = 0;
+        v.pending_n = 0;
+        v.pending_at = 0;
         v.forgetWalks();
         v.fat_len = 0;
         v.sector_at = null;
@@ -853,6 +978,7 @@ pub const Volume = struct {
         var long: LongState = .{};
         while (cookie.* < MAX_DIR_ENTRIES) {
             const slot: u32 = @intCast(cookie.*);
+            if (v.scan_only) |only| if (slot > only) return false;
             const c = (try v.clusterAt(dir, slot / per_cluster)) orelse {
                 cookie.* = MAX_DIR_ENTRIES;
                 return false;
@@ -890,6 +1016,7 @@ pub const Volume = struct {
                 return true;
             }
             if (dot != 0) continue;
+            if (v.scan_only) |only| if (slot != only) continue;
             const short_len = shortName(e, &out.short) orelse continue; // not a name
             const short = out.short[0..short_len];
             const long_name = if (pieces.complete(e)) v.longName(pieces, name_buf) else null;
@@ -965,11 +1092,172 @@ pub const Volume = struct {
             out.kind = .directory;
             return;
         }
+        if (v.index_room) |room| if (!room()) v.dropIndexes();
+        if (v.indexOf(dir)) |ix| return v.findIndexed(ix, dir, name, out);
+        if (try v.newIndex(dir)) |ix| return v.buildIndex(ix, dir, name, out);
         v.scan_for = name;
         defer v.scan_for = null;
         // (The first entry `scan` gives is one of that name, long or short.)
         if (try v.scan(dir, &cookie, &v.name_buf, .listing, out)) return;
         return error.NotFound;
+    }
+
+    // -----------------------------------------------------------------
+    // Indexes of large directories' names
+
+    fn indexOf(v: *Volume, dir: u32) ?*Index {
+        for (&v.indexes) |*ix| if (ix.dir == dir and ix.table.len != 0) return ix;
+        return null;
+    }
+
+    fn dropIndex(v: *Volume, ix: *Index) void {
+        if (ix.table.len != 0) {
+            v.index_alloc.?.free(ix.table);
+            v.index_bytes -= ix.table.len * @sizeOf(u32);
+        }
+        ix.* = .{};
+    }
+
+    /// Every index let go of: when memory is short, and before the volume
+    /// is let go of or opened again.
+    pub fn dropIndexes(v: *Volume) void {
+        for (&v.indexes) |*ix| v.dropIndex(ix);
+    }
+
+    /// What the volume holds beyond itself (its indexes), given back.
+    pub fn deinit(v: *Volume) void {
+        v.dropIndexes();
+    }
+
+    /// The index of directory `dir` let go of, if it has one: its
+    /// clusters are freed, and may be another directory's next.
+    fn forgetIndex(v: *Volume, dir: u32) void {
+        if (v.indexOf(dir)) |ix| v.dropIndex(ix);
+    }
+
+    /// A new, empty index for directory `dir`, if it is large enough to
+    /// be worth one and there is room (the least lately used let go of to
+    /// make it); null if not.
+    fn newIndex(v: *Volume, dir: u32) Error!?*Index {
+        const alloc = v.index_alloc orelse return null;
+        if (v.index_room) |room| if (!room()) return null;
+        const per_cluster = v.cluster_bytes / ENTRY_SIZE;
+        const slots = (try v.dirClusters(dir)) * per_cluster;
+        if (slots < v.index_min) return null;
+        const cap = std.math.ceilPowerOfTwo(u32, @max(16, slots + slots / 2)) catch return null;
+        const bytes = @as(usize, cap) * @sizeOf(u32);
+        if (bytes > INDEX_BYTES) return null;
+        var place: ?*Index = null;
+        while (true) {
+            var oldest: ?*Index = null;
+            for (&v.indexes) |*ix| {
+                if (ix.table.len == 0) {
+                    place = place orelse ix;
+                    continue;
+                }
+                if (oldest == null or v.index_clock -% ix.used > v.index_clock -% oldest.?.used) oldest = ix;
+            }
+            if (place != null and v.index_bytes + bytes <= INDEX_BYTES) break;
+            v.dropIndex(oldest orelse return null);
+        }
+        const table = alloc.alloc(u32, cap) catch return null;
+        @memset(table, 0);
+        const ix = place.?;
+        ix.* = .{ .dir = dir, .table = table };
+        v.index_bytes += bytes;
+        v.index_clock +%= 1;
+        ix.used = v.index_clock;
+        return ix;
+    }
+
+    /// Find `name` in directory `dir` (as `findInto`) by reading all of it,
+    /// every name put in the index `ix` on the way.
+    fn buildIndex(v: *Volume, ix: *Index, dir: u32, name: []const u8, out: *Entry) Error!void {
+        v.index_builds += 1;
+        var cookie: u64 = 0;
+        var found = false;
+        var e: Entry = undefined;
+        while (v.scan(dir, &cookie, &v.index_name, .listing, &e) catch |err| {
+            v.dropIndex(ix);
+            return err;
+        }) {
+            const short = e.shortName();
+            // (Cannot fail: a directory has no more names than slots, and
+            // the table has room for half as many again.)
+            if (!ix.add(e.name, short, e.slot)) {
+                v.dropIndex(ix);
+                return error.Damaged;
+            }
+            if (found or !(std.ascii.eqlIgnoreCase(e.name, name) or std.ascii.eqlIgnoreCase(short, name))) continue;
+            found = true;
+            out.* = e;
+            @memcpy(v.name_buf[0..e.name.len], e.name);
+            out.name = v.name_buf[0..e.name.len];
+        }
+        if (!found) return error.NotFound;
+    }
+
+    /// Find `name` in directory `dir` (as `findInto`) by its index `ix`:
+    /// each slot the index has for the name's hash read and compared as a
+    /// scan would; the first in the directory that has the name is the
+    /// one, as for a scan.
+    fn findIndexed(v: *Volume, ix: *Index, dir: u32, name: []const u8, out: *Entry) Error!void {
+        v.index_lookups += 1;
+        v.index_clock +%= 1;
+        ix.used = v.index_clock;
+        const h = nameHash(name);
+        const mask: u32 = @intCast(ix.table.len - 1);
+        var i = h & mask;
+        var best: ?u32 = null;
+        // Whether `out` holds the best: a slot read and not the name
+        // leaves its short name and the name buffer changed.
+        var holds = false;
+        var probes: usize = 0;
+        while (probes < ix.table.len) : (probes += 1) {
+            const val = ix.table[i];
+            if (val == 0) break;
+            i = (i + 1) & mask;
+            if (val >> Index.SLOT_BITS != h >> Index.SLOT_BITS) continue;
+            const slot = (val & Index.SLOT_MASK) - 1;
+            if (best) |b| if (slot >= b) continue;
+            if (try v.entryNamed(dir, slot, name, out)) {
+                best = slot;
+                holds = true;
+            } else holds = false;
+        }
+        const b = best orelse return error.NotFound;
+        if (!holds and !try v.entryNamed(dir, b, name, out)) return error.NotFound;
+    }
+
+    /// Whether the entry at slot `slot` of directory `dir` is a file or a
+    /// directory found by `name`, into `out` if it is: read as a scan
+    /// reads it: from as far back as a long name for it can begin, if
+    /// the entry before it is a long name's; else from itself (a scan
+    /// would come to it with no long name begun).
+    fn entryNamed(v: *Volume, dir: u32, slot: u32, name: []const u8, out: *Entry) Error!bool {
+        var cookie: u64 = slot;
+        if (slot > 0) {
+            var at: u64 = slot - 1;
+            const prev = (try v.nextSlot(dir, &at)) orelse return false;
+            // Past the end: a scan never gets there.
+            if (prev[0] == 0) return false;
+            if (prev[0] != 0xE5 and prev[11] & ATTR.LONG_NAME_MASK == ATTR.LONG_NAME) cookie = slot -| MAX_LONG_ENTRIES;
+        }
+        v.scan_for = name;
+        v.scan_only = slot;
+        defer {
+            v.scan_for = null;
+            v.scan_only = null;
+        }
+        return v.scan(dir, &cookie, &v.name_buf, .listing, out);
+    }
+
+    /// A new entry with `name` (and its short name `short`) at `slot` of
+    /// directory `dir`, put in the directory's index if it has one; the
+    /// index is let go of if it is full.
+    fn indexAdd(v: *Volume, dir: u32, name: []const u8, short: []const u8, slot: u32) void {
+        const ix = v.indexOf(dir) orelse return;
+        if (!ix.add(name, short, slot)) v.dropIndex(ix);
     }
 
     /// The file or directory at `path` ("/" is the root; parts separated by
@@ -1038,6 +1326,7 @@ pub const Volume = struct {
     pub fn sync(v: *Volume) Error!void {
         if (v.failed) return error.Io;
         if (!v.writable) return;
+        try v.settleFrees();
         try v.writeFsInfo();
         try v.barrier();
     }
@@ -1081,7 +1370,10 @@ pub const Volume = struct {
     /// flushed if anything was written since the last flush.
     pub fn barrier(v: *Volume) Error!void {
         try v.writeFatWindow();
-        if (!v.unflushed_data and !v.unflushed_entries) return;
+        if (!v.unflushed_data and !v.unflushed_entries) {
+            v.barriers += 1;
+            return;
+        }
         if (v.failed) return error.Io;
         if (v.disk.flush) |f| {
             v.flushes += 1;
@@ -1092,6 +1384,7 @@ pub const Volume = struct {
         }
         v.unflushed_data = false;
         v.unflushed_entries = false;
+        v.barriers += 1;
     }
 
     /// The changed sectors of the FAT window, written to every FAT kept.
@@ -1147,6 +1440,8 @@ pub const Volume = struct {
             v.free_count = n;
             return n;
         };
+        // (Counted from the FAT: those waiting to be freed freed first.)
+        try v.settleFrees();
         var n: u32 = 0;
         var c: u32 = 2;
         while (c <= v.cluster_count + 1) : (c += 1) {
@@ -1159,6 +1454,17 @@ pub const Volume = struct {
     /// A free cluster, taken and marked as the end of a chain: looked for
     /// from the hint on, once round the volume.
     fn takeCluster(v: *Volume) Error!u32 {
+        if (try v.takeFree()) |c| return c;
+        // Those waiting to be freed are the last left: freed now.
+        if (v.pending_n != 0) {
+            try v.settleFrees();
+            if (try v.takeFree()) |c| return c;
+        }
+        if (v.free_count) |*n| n.* = 0;
+        return error.NoSpace;
+    }
+
+    fn takeFree(v: *Volume) Error!?u32 {
         const top = v.cluster_count + 1;
         var c: u32 = if (v.validCluster(v.next_free)) v.next_free else 2;
         var left = v.cluster_count;
@@ -1171,8 +1477,7 @@ pub const Volume = struct {
             }
             c = if (c == top) 2 else c + 1;
         }
-        if (v.free_count) |*n| n.* = 0;
-        return error.NoSpace;
+        return null;
     }
 
     const Chain = struct { first: u32 = 0, last: u32 = 0, count: u32 = 0 };
@@ -1195,29 +1500,84 @@ pub const Volume = struct {
 
     /// Free the chain from `start` now: for clusters that nothing on the
     /// medium points at. A damaged chain is freed as far as it is sound.
-    fn freeChainNow(v: *Volume, start: u32) Error!void {
+    /// How many were freed; the free count is kept unless `counted` (the
+    /// caller counted them already).
+    fn freeChainNow(v: *Volume, start: u32, counted: bool) Error!u32 {
+        v.forgetIndex(start);
         var c = start;
         var left: u64 = v.cluster_count;
+        var freed: u32 = 0;
         while (left > 0 and v.validCluster(c)) : (left -= 1) {
             const n = try v.fatEntry(c);
             if (n == 0) break; // free already: a damaged chain ends here
             try v.setFat(c, 0);
-            if (v.free_count) |*f| f.* +|= 1;
+            freed += 1;
+            if (!counted) if (v.free_count) |*f| {
+                f.* +|= 1;
+            };
             if (c < v.next_free) v.next_free = c;
             if (n >= EOC) break;
             c = n;
         }
         v.forgetWalks();
+        return freed;
+    }
+
+    /// How many clusters the chain from `start` has, as `freeChainNow`
+    /// would free them.
+    fn chainLength(v: *Volume, start: u32) Error!u32 {
+        var c = start;
+        var left: u64 = v.cluster_count;
+        var n: u32 = 0;
+        while (left > 0 and v.validCluster(c)) : (left -= 1) {
+            const next = try v.fatEntry(c);
+            if (next == 0) break;
+            n += 1;
+            if (next >= EOC) break;
+            c = next;
+        }
+        return n;
     }
 
     /// Free the chain from `start` (0: none), once whatever stopped
-    /// pointing at it is on the medium (rule 2): a file removed while it
-    /// was open, once it is closed; a file a rename replaced.
+    /// pointing at it is on the medium (rule 2): a file removed, at once
+    /// or once it is closed; a file a rename replaced. Its clusters count
+    /// as free from now on, but they wait (`pending`) for the next barrier
+    /// that anything else makes, so that removing many files is not a
+    /// flush each: they are freed by the next call here after it, by
+    /// `sync`, when `PENDING` wait, or when no other free cluster is left
+    /// (`takeCluster`).
     pub fn freeChain(v: *Volume, start: u32) Error!void {
         try v.mayWrite();
         if (start == 0) return;
+        if (v.pending_n != 0 and v.barriers > v.pending_at) try v.freePending();
+        if (v.pending_n == PENDING) try v.settleFrees();
+        const n = try v.chainLength(start);
+        if (v.free_count) |*f| f.* +|= n;
+        v.pending[v.pending_n] = .{ .start = start, .count = n };
+        v.pending_n += 1;
+        v.pending_at = v.barriers;
+    }
+
+    /// The chains waiting, freed: a barrier has passed since the last was
+    /// added. The free count is set right if a damaged chain freed fewer
+    /// than were counted.
+    fn freePending(v: *Volume) Error!void {
+        while (v.pending_n != 0) {
+            const p = v.pending[v.pending_n - 1];
+            const freed = try v.freeChainNow(p.start, true);
+            v.pending_n -= 1;
+            if (freed != p.count) if (v.free_count) |*f| {
+                f.* = f.* -| p.count +| freed;
+            };
+        }
+    }
+
+    /// A barrier, and the chains waiting freed.
+    fn settleFrees(v: *Volume) Error!void {
+        if (v.pending_n == 0) return;
         try v.barrier();
-        try v.freeChainNow(start);
+        try v.freePending();
     }
 
     /// How many clusters `f`'s size takes (at least one if it has a first
@@ -1355,7 +1715,7 @@ pub const Volume = struct {
         try v.commitFile(f);
         try v.barrier();
         if (last != 0) try v.setFat(last, END);
-        try v.freeChainNow(tail);
+        _ = try v.freeChainNow(tail, false);
     }
 
     /// Write `f`'s entry, if it is behind (rule 4), after its data (rule
@@ -1504,7 +1864,7 @@ pub const Volume = struct {
         const last = (try v.clusterAt(dir, clusters - 1)) orelse return error.Damaged;
         const got = try v.takeChain(more);
         if (got.count < more) {
-            if (got.first != 0) try v.freeChainNow(got.first);
+            if (got.first != 0) _ = try v.freeChainNow(got.first, false);
             return error.NoSpace;
         }
         var c = got.first;
@@ -1600,6 +1960,7 @@ pub const Volume = struct {
         out.dir = dir;
         out.slot = room.first + nm.longs;
         out.long_slots = nm.longs;
+        v.indexAdd(dir, name, out.shortName(), out.slot);
     }
 
     /// A short entry for something new, made now: its times, its
@@ -1630,7 +1991,7 @@ pub const Volume = struct {
         v.newEntry(&short, if (kind == .directory) ATTR.DIRECTORY else ATTR.ARCHIVE);
         if (kind == .directory) {
             const c = try v.takeCluster();
-            errdefer v.freeChainNow(c) catch {};
+            errdefer _ = v.freeChainNow(c, false) catch 0;
             // "." and "..", then zeros; ".." of a directory in the root is 0.
             try v.zeroCluster(c);
             _ = try v.sector(v.clusterSector(c));
@@ -1686,6 +2047,7 @@ pub const Volume = struct {
         if (e.kind != .directory) return error.NotDirectory;
         if (e.location == 0) return error.Invalid; // the root
         if (!try v.isEmpty(e.first_cluster)) return error.NotEmpty;
+        v.forgetIndex(e.first_cluster);
         try v.removeEntries(e);
         try v.freeChain(e.first_cluster);
     }

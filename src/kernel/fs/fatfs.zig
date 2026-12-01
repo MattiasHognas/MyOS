@@ -81,6 +81,7 @@ const filemap = @import("../filemap.zig");
 const clock = @import("../clock.zig");
 const thread = @import("../thread.zig");
 const timer = @import("../timer.zig");
+const pmm = @import("../pmm.zig");
 const Mutex = @import("../sync/mutex.zig").Mutex;
 const SpinLock = @import("../sync/spinlock.zig").SpinLock;
 const WaitQueue = @import("../sync/wait_queue.zig").WaitQueue;
@@ -213,8 +214,22 @@ fn open(dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*b
             return error.Io;
         };
     }
+    // Large directories' names indexed (`fat32.Index`), let go of while
+    // memory is short.
+    if (low_free == 0) low_free = pagecache.defaultLimits().low_free;
+    v.vol.index_alloc = heap.allocator;
+    v.vol.index_room = indexRoom;
     opened(v, name);
     return &v.common;
+}
+
+/// Free pages below which memory is short: the page cache's low
+/// watermark, as for the cache of names (`names.zig`).
+var low_free: usize = 0;
+
+/// Whether a directory's index may be kept (`fat32.Volume.index_room`).
+fn indexRoom() bool {
+    return @atomicLoad(usize, &pmm.free_pages, .monotonic) >= low_free;
 }
 
 /// Why `name` was not mounted. Not inlined, as `opened`: a log line's
@@ -261,6 +276,7 @@ fn destroy(m: *blockfs.Mounted) void {
         v.files = f.next;
         heap.allocator.destroy(f);
     }
+    v.vol.deinit();
     v.common.lock.unlock();
     v.names.deinit();
     pagecache.closeDevice(v.cached.obj);
