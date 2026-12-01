@@ -1609,6 +1609,21 @@ fn apicTimerMode() TestError!void {
         try check(took > 2 * timer.NS_PER_TICK and took <= 4 * timer.NS_PER_TICK + timer.NS_PER_TICK / 2);
     }
 }
+
+/// Pseudo-terminals from ring 3 (`/test/pty`): typing on the master and
+/// reading on the slave, the controlling terminal, Ctrl+C, the hang-up,
+/// a shell driven through one. Nothing is left behind.
+fn pseudoTerminals() TestError!void {
+    _ = helpers.runProgram("/test/pty"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const processes = helpers.processCount();
+    const code = helpers.runProgram("/test/pty") orelse return error.Failed;
+    if (code != 0) report("/test/pty failed check", code);
+    try check(code == 0);
+    try check(helpers.processCount() == processes);
+    try expectFootprint(memory);
+}
+
 /// The clocks: in the kernel, the monotonic clock against the HPET and in
 /// step on every CPU; from ring 3, sleeps and the wall clock.
 fn clocks() TestError!void {
@@ -4239,6 +4254,7 @@ fn runCases() noreturn {
         .{ .name = "FS and GS base set by the program itself (FSGSBASE)", .func = fsgsbase },
         .{ .name = "fork, vfork, clone of a process, wait4 (ring 3)", .func = forkWait, .fxsave = true },
         .{ .name = "job control: stop, continue, the terminal's background (ring 3)", .func = jobControl },
+        .{ .name = "pseudo-terminals: master and slave, the controlling terminal, hang-up, a shell (ring 3)", .func = pseudoTerminals },
         .{ .name = "every system call's documented errors (ring 3)", .func = documentedErrors },
         .{ .name = "real-time signals, rt_sigtimedwait, signalfd (ring 3)", .func = queuedSignals },
         .{ .name = "flock: shared, exclusive, waiting, given up on close (ring 3)", .func = fileLocks },

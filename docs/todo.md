@@ -38,20 +38,17 @@ and its notes, is this file at the tag `v0.1.0`
 
 ## Next
 
-1. **Pseudo-terminals** ([Programs and
-   compatibility](#programs-and-compatibility)). Decided 2026-12-01: now,
-   before the rest.
-2. **The I/O core as completions**, whole and in one go, with the NVMe
+1. **The I/O core as completions**, whole and in one go, with the NVMe
    driver's requests and the page cache's writing side on it
    ([I/O core](#io-core-and-the-page-cache)). Decided 2026-11-30 as the
    first work after 0.1.
-3. **Profiles, and the sandboxing calls onto views and rights** (the
+2. **Profiles, and the sandboxing calls onto views and rights** (the
    Planned tasks of [Views, rights and profiles](#views-rights-and-profiles)),
    **together with the desktop's groundwork** (the framebuffer
    write-combining, the KMS core, input devices: [Desktop](#desktop),
    *Groundwork*), so the profiles have a display and input devices to
    grant. Decided 2026-12-01. They come before any graphical program does.
-4. **The desktop**, the rest of [Desktop](#desktop), as the research of
+3. **The desktop**, the rest of [Desktop](#desktop), as the research of
    2026-12-01 decided it ([research](research.md#graphics-and-the-desktop)):
    Debian's compositors without a GPU first, then the GPU, then a
    compositor of MyOS's own.
@@ -475,15 +472,12 @@ hold up these.
 
 *Planned*
 
-- [ ] **Pseudo-terminals** (Next 1): `/dev/ptmx` and a `devpts`
-  filesystem at `/dev/pts`, as Linux's (`TIOCGPTN`, `TIOCSPTLCK`,
-  `TIOCGPTPEER`, glibc's `posix_openpt`/`grantpt`/`unlockpt`/`ptsname`),
-  the console's line discipline (`tty_core.zig`) shared, with controlling
-  terminals, job control, window sizes (`TIOCSWINSZ`, `SIGWINCH`) and
-  hang-up when the master closes. Needed by ssh, tmux, `script`,
-  `expect`, test harnesses and every terminal emulator. Tested with a
-  fixture that drives a shell through one; Debian's `script` and tmux as
-  the check that real programs agree.
+- [ ] **Debian's `script` and tmux on the pseudo-terminals**, installed as
+  the C library is (`tools/add-glibc/fetch.sh`: Debian's packages pinned
+  by checksum, outside the repository), as the check that real programs
+  agree with `/test/pty`: `script -c` recording a command's output, tmux
+  starting a session, a window and a command in it, and detaching. What
+  the kernel lacks for them is fixed.
 - [ ] **The real `curl`** in place of `app/bin/curl.zig` (HTTP/1.0 GETs, no
   TLS), installed as the C library is (`tools/add-glibc/fetch.sh`:
   Debian's packages pinned by checksum, outside the repository), with the
@@ -504,6 +498,15 @@ hold up these.
 
 *When needed*
 
+- [ ] **Pseudo-terminals, what is left**: packet mode (`TIOCPKT`, which
+  some terminal multiplexers and `ssh` servers use), flow control by
+  Ctrl+S and Ctrl+Q (`IXON`), `VMIN` and `VTIME` other than one character
+  and no timeout, the other control characters (`VWERASE`, `VLNEXT`,
+  `VREPRINT`) and `ECHOCTL`'s other keys, `TOSTOP`, and a slave's read of
+  a line longer than 256 bytes in one call (it is given in pieces of 256,
+  the kernel's buffer: `syscall.ptyRead`). And `/proc/self/fd/<n>` as
+  links, which glibc's `ttyname` reads first (it finds a pseudo-terminal
+  by looking through `/dev/pts` meanwhile).
 - [ ] **`ping` as the real one** (if it stays MyOS's own): goes on until
   interrupted when no count is given (now four), errors that come back
   for a request (ICMP unreachable, time exceeded) shown, `connect` and
