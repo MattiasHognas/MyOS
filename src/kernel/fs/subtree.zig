@@ -103,6 +103,7 @@ noinline fn fill(out: *vfs.Fs, s: *Subtree) void {
         .statfs = statfs,
         .what = what,
         .node_of = nodeOf,
+        .file_meta = fileMeta,
     };
 }
 
@@ -280,6 +281,13 @@ fn nodeOf(ctx: *anyopaque, handle: u64, path: []const u8) ?vfs.Node {
     const up = above(s, path) orelse return null;
     defer drop(up);
     return f(s.upper.ctx, handle, up);
+}
+
+/// `vfs.Fs.file_meta`: by a handle the volume gave, as `nodeOf`.
+fn fileMeta(ctx: *anyopaque, handle: u64, out: *vfs.FileMeta) bool {
+    const s = of(ctx);
+    const f = s.upper.file_meta orelse return false;
+    return f(s.upper.ctx, handle, out);
 }
 
 fn readLink(ctx: *anyopaque, path: []const u8, buf: []u8) ?usize {

@@ -250,6 +250,9 @@ pub fn canMapShared(node: *const Node) bool {
 /// `ino`: an inode number that stays the same (as `Node.ino`), or 0.
 pub const Meta = struct { atime: i64, mtime: i64, ctime: i64, nlink: u32, mode: u16, uid: u32 = 0, gid: u32 = 0, ino: u64 = 0 };
 
+/// What `stat` tells about a file, by its handle (`Fs.file_meta`).
+pub const FileMeta = struct { size: u64, meta: Meta };
+
 /// The file's times and names, if its filesystem keeps them.
 pub fn metaOf(node: *const Node) ?Meta {
     return if (node.ops.meta) |f| f(node) else null;
@@ -339,6 +342,11 @@ pub const Fs = struct {
     /// walk of the path; null if it is not a file (any more), and the VFS
     /// then asks `lookup`. Null: `lookup` is asked.
     node_of: ?*const fn (ctx: *anyopaque, handle: u64, path: []const u8) ?Node = null,
+    /// What `stat` says of the file whose handle `what` gave, into `out`,
+    /// with no node made (nothing held, nothing listed): false if it is
+    /// not a file (any more) or could not be read, and the VFS then makes
+    /// its node. Null: the node is made.
+    file_meta: ?*const fn (ctx: *anyopaque, handle: u64, out: *FileMeta) bool = null,
     /// Names are found without regard to the case of ASCII letters (FAT32):
     /// the cache of names keeps one entry for every spelling.
     fold_case: bool = false,
@@ -815,6 +823,24 @@ pub fn lookup(path: []const u8) ?Node {
         if (nodeByHandle(&at, &a)) |node| return node;
     }
     return at.fs().lookup(at.fs().ctx, at.rest);
+}
+
+/// What `stat` says of the file at `path`, without its node: by the
+/// handle the cache of names kept, from its filesystem (`Fs.file_meta`).
+/// False if that cannot be (no cache, no handle, not a file, a change of
+/// a name began since the walk did): the caller makes the file's node
+/// (`lookup`) and asks it.
+pub fn fileMeta(path: []const u8, out: *FileMeta) bool {
+    if (names == null) return false;
+    const at = resolve(path) orelse return false;
+    defer at.done();
+    const f = at.fs().file_meta orelse return false;
+    var a: Answer = undefined;
+    whatAt(&at, &.{}, &a);
+    if (a.w.kind != .file or a.w.handle == 0 or a.seen == null) return false;
+    if (!f(at.fs().ctx, a.w.handle, out)) return false;
+    // (As `nodeByHandle`: the handle may be another file's after a change.)
+    return at.slot.changing.load(.acquire) == 0 and at.slot.gen.load(.acquire) == a.seen.?;
 }
 
 /// The node of the file `a` found, by its handle; null if it is not a file

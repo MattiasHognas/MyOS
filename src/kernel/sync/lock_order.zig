@@ -34,6 +34,12 @@ pub const Rank = enum(u8) {
     /// said, a change removing an entry, and eviction; nothing is
     /// allocated or freed under it. Lookups take no lock.
     name_cache,
+    /// A group of a myfs volume's chains (`fs/myfsfs.zig`): its open files
+    /// and its files' page-cache objects by inode, its cache of paths.
+    /// Taken under the volume's mutexes and reader-writer lock, never two
+    /// at once; a page-cache object let go of under it may be handed to
+    /// the releaser (a condition lock).
+    myfs_lists,
     /// The FIFO table (`fifo.zig`): taken before a pipe's lock.
     fifo_table,
     /// Which epoll watches are on which open file (`epoll.zig`): taken by
