@@ -12,7 +12,6 @@
 
 const std = @import("std");
 const u = @import("util");
-const text = @import("net_text");
 
 /// The data of a request, as the real one sends: 56 bytes, which with
 /// the ICMP header makes the "64 bytes" of its lines.

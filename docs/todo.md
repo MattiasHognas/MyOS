@@ -289,6 +289,19 @@ hold up these three.
 
 ## Memory and scheduling
 
+*Planned*
+
+- [ ] **The APIC timer in TSC-deadline mode** where the CPU has it
+  (`CPUID.01H:ECX.TSC_Deadline`, `IA32_TSC_DEADLINE`), as Linux uses it:
+  a timer is due at a TSC value, on the clock kernel time is kept by,
+  with no rate to calibrate against the HPET (the calibration once made
+  every timer of a boot late: `apic.timerInit`). One-shot count mode,
+  what every CPU has today (`apic.timerOneShot`), stays as the fallback.
+  The plan for the one-shot timer asked for this mode; count mode was
+  what was built. Tested: the timer cases on both modes (QEMU's `max`
+  CPU has it; count mode by a kernel option), and the sleep-accuracy
+  checks.
+
 *When needed*
 
 - [ ] **Faults, `mmap` and `munmap` of one process under finer locks**

@@ -123,6 +123,9 @@ const STACK_PAGES = 4; // 16 KiB
 /// default stack limit. Only `STACK_PAGES` of it are mapped; a program image
 /// may not be loaded into any of it.
 pub const STACK_RESERVE: u64 = 8 * 1024 * 1024;
+/// Address space kept free between the stack's reservation and the
+/// mappings (1 MiB), so that a mapping never sits right under the stack.
+const STACK_GAP: u64 = 256 * pmm.PAGE_SIZE;
 /// Lowest address a program may be loaded at. The first 64 KiB stay unmapped
 /// (as on Linux), so a null pointer faults even with a small offset added.
 pub const IMAGE_MIN: u64 = 0x1_0000;
@@ -1247,11 +1250,6 @@ pub fn threadAffinity(p: *Process, tid: u64, set: ?u64) ?u64 {
 pub fn terminate(p: *Process, code: u64) void {
     const held = tree_lock.acquire();
     defer tree_lock.release(held);
-    requestExit(p, code);
-}
-
-/// `terminate` with the tree lock held.
-pub fn requestExitLocked(p: *Process, code: u64) void {
     requestExit(p, code);
 }
 
@@ -2590,16 +2588,16 @@ const Image = struct {
     }
 };
 
-/// Load the program `image` into a new address space, with a stack holding
-/// its arguments, environment and auxiliary vector, and its interpreter if
-/// it names one. `name` is the path it is started under. On error nothing
-/// is left. Not inlined: its frame stays out of its callers'.
 /// How many regions `buildImage` makes room for before it loads anything:
 /// the segments of a program and of its interpreter (four or five each,
 /// as linkers lay them out), the stack and the vDSO's two. More than that
 /// still works: the list grows where it must.
 const IMAGE_REGIONS = 16;
 
+/// Load the program `image` into a new address space, with a stack holding
+/// its arguments, environment and auxiliary vector, and its interpreter if
+/// it names one. `name` is the path it is started under. On error nothing
+/// is left. Not inlined: its frame stays out of its callers'.
 ///
 /// (What it makes goes into `out`, and what it is given comes through
 /// pointers: in a Debug build a struct returned or passed by value is a
@@ -2689,7 +2687,7 @@ noinline fn setUpStack(root: u64, regions: *vm_regions.Regions, randomize: bool,
         stack_pages[i] = phys;
     }
 
-    var mmap_top = stack_top - STACK_RESERVE - 256 * pmm.PAGE_SIZE;
+    var mmap_top = stack_top - STACK_RESERVE - STACK_GAP;
     // The vDSO, at the top of where mappings go: its clock page, then the
     // image, shared by every process and faulted in when first touched.
     var vdso_base: u64 = 0;

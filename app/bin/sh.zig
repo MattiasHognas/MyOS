@@ -16,6 +16,10 @@
 //! brings one back to the foreground and `bg [%N]` lets it go on in the
 //! background. The shell itself ignores `SIGTSTP`, `SIGTTIN` and
 //! `SIGTTOU`, as shells do; the programs it starts get the defaults.
+//! It keeps the terminal's settings as it started with them and puts them
+//! back when a job ends or stops (a program that turned echo off and
+//! crashed leaves it off otherwise); a stopped job's own settings are
+//! kept and given back by `fg`, as bash does.
 //!
 //! `cd`, `pwd`, `exit`, `export NAME=value`, `unset NAME`, `jobs`, `fg`
 //! and `bg` are built in;
@@ -37,6 +41,7 @@ const MAX_WORDS = 64;
 const MAX_CMDS = 16;
 const TIOCSPGRP = 0x5410;
 const TCGETS = 0x5401;
+const TCSETS = 0x5402;
 
 // ---------------------------------------------------------------------------
 // Variables: the environment, which `export` and `unset` change.
@@ -265,6 +270,10 @@ const Job = struct {
     status: u8 = 0,
     /// Where the last command is in `pids`.
     last: usize = 0,
+    /// The terminal's settings as the job left them when it stopped, for
+    /// `fg` to give back (as bash keeps them).
+    tty: [64]u8 = undefined,
+    has_tty: bool = false,
 
     fn name(j: *const Job) []const u8 {
         return j.name_buf[0..j.name_len];
@@ -358,11 +367,32 @@ fn waitForeground(j: *Job) u8 {
     const status = waitJob(j, false);
     giveTerminal(shell_pgid);
     if (j.stopped) {
+        j.has_tty = getTty(&j.tty);
         u.print(2, "[{d}]+  Stopped                 {s}\n", .{ jobNumber(j), j.name() });
     } else {
         j.* = .{};
     }
+    // A program that changed the terminal's settings (no echo, raw keys)
+    // and ended or stopped without changing them back leaves them to the
+    // shell: its own go back, as bash does before a prompt.
+    if (has_shell_tty) setTty(&shell_tty);
     return status;
+}
+
+/// The terminal's settings as the shell started with them.
+var shell_tty: [64]u8 = undefined;
+var has_shell_tty = false;
+
+/// Read the terminal's settings into `buf`; false if there is no terminal.
+fn getTty(buf: *[64]u8) bool {
+    if (!interactive) return false;
+    return !u.isErr(u.sys3(.ioctl, 0, TCGETS, @intFromPtr(buf)));
+}
+
+/// Set the terminal's settings from `buf`, as `getTty` read them.
+fn setTty(buf: *const [64]u8) void {
+    if (!interactive) return;
+    _ = u.sys3(.ioctl, 0, TCSETS, @intFromPtr(buf));
 }
 
 /// `jobs`, `fg` and `bg`.
@@ -381,6 +411,7 @@ fn jobBuiltin(which: []const u8, c: *Command) u8 {
     if (u.eql(which, "fg")) {
         u.print(1, "{s}\n", .{j.name()});
         giveTerminal(j.pgid);
+        if (j.has_tty) setTty(&j.tty);
         j.stopped = false;
         _ = u.sys2(.kill, -%j.pgid, @intFromEnum(linux.SIG.CONT));
         return waitForeground(j);
@@ -646,6 +677,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         const ign = linux.Sigaction{ .handler = .{ .handler = linux.SIG.IGN }, .mask = std.mem.zeroes(linux.sigset_t), .flags = 0 };
         for ([_]linux.SIG{ .TSTP, .TTIN, .TTOU }) |sig| _ = linux.sigaction(sig, &ign, null);
         giveTerminal(shell_pgid);
+        has_shell_tty = getTty(&shell_tty);
     }
     while (true) {
         if (interactive) {

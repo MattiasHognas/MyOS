@@ -235,15 +235,6 @@ pub fn flushInput() void {
     core.flush();
 }
 
-/// Back to the usual settings, keeping what has been typed: when the
-/// shell takes the terminal back from a program that changed them.
-pub fn restoreSettings() void {
-    const held = lock.acquire();
-    defer lock.release(held);
-    core.configure(.{});
-    wakeReaders();
-}
-
 /// Back to the usual settings with nothing waiting: for tests.
 pub fn reset() void {
     const held = lock.acquire();

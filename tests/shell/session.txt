@@ -50,6 +50,10 @@ echo no-jobs-left
 sleep 1 & echo started-in-background
 #wait 3
 echo after-background
+# A program that turns echo off and ends without turning it back on: the
+# shell puts its own settings back, so the next line is echoed.
+/test/noecho
+echo typed-after-noecho
 # The network programs, over the loopback address: nc both ways, and
 # curl against an answer written by hand and served by nc.
 echo served-over-tcp > /tmp/served
