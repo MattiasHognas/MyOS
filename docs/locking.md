@@ -271,6 +271,79 @@ step against a waker, so the word is read with the futex lock held; a
 fault there would want the address-space lock, which ranks before it. The
 word is read once without the lock first, to bring the page in.
 
+## Requests and completions
+
+The I/O core is built on completions ([beyond Linux](design-beyond-linux.md),
+decision 2): an operation on a pipe, an eventfd, a socket, the terminal,
+an epoll instance or the disk is a **request** that ends once, in a
+callback (`src/kernel/io_core.zig`, `io.zig`). The wait queues above are
+left for what is not I/O: a mutex, a futex, a child's exit, a lock on a
+file.
+
+**Types.** `io.Request` holds the callback (`done`), what the request asks
+for (`op`, a buffer to fill or bytes to take) and what it ended with
+(`result`). An object keeps the requests it has not ended in an
+`io.Queue`, under its own lock; the disk's driver keeps them as commands
+in flight. `io.Waiter` is a thread's own request, in its stack frame,
+whose callback wakes it.
+
+**Lifetime.** `idle`, `queued` (the object has it), `ending` (its callback
+runs), `ended`; or, from `queued`, `cancelled` by its submitter. A
+request ends or is cancelled, once: in a queue under the object's lock,
+alone (a command in flight, a `poll`) by a compare-and-swap from
+`queued`. The ender stores `ended` as the last thing it does, so a
+submitter that lost the race to cancel waits until then before its frame
+goes (`Request.waitOver`; checked as a model, `tests/models/request.zig`,
+with the rule switched off failing). The same two marks as
+`timer.WakeTimer`'s, for the same reason.
+
+**A call that blocks is submit, then wait.** The call hands the object
+its waiter's request and sleeps until it has ended
+(`Waiter.wait(queue, lock, deadline, ends)`): the object's lock held, and
+no other, as for a wait queue. The object ends it holding that lock and
+wakes the thread before it lets the lock go. A request that moves bytes
+(a pipe's `read` and `write`, an eventfd's) is ended by the other side
+with the bytes moved, so the woken call has its result in hand; a
+request that waits for readiness (a socket, the terminal, `epoll_wait`)
+ends with the news that something changed, and the call looks again.
+
+**Timeouts, signals, cancel.** A waiter gives up when its deadline comes
+(a `WakeTimer`), or a signal comes or its process ends, as the caller
+asked (`io.Ends`). It cancels under the object's lock; if the object
+ended the request first, the request counts as ended and the call
+returns its result (bytes moved by a pipe are never lost to a signal
+that came at the same moment: the call returns them, not `EINTR`).
+
+**`poll` and `epoll` on top.** A `poll` call is one request ended by the
+first of its objects to change (each object's `readiness.Source` calls
+the hooks of its watchers, and a `poll` hook ends the call's request, by
+compare-and-swap); an `epoll` watch is a hook whose change puts the watch
+on its instance's ready list and ends the requests of the threads in
+`epoll_wait` (the instance's queue). The edges are as before
+(`epoll.zig`).
+
+**The disk.** An NVMe command is a request too: the driver keeps the
+request of each command ID, and the interrupt that takes the completion
+ends it, after letting the queue's lock go (its callback may take the
+page cache's lock, which ranks before the queue's). A status that asks
+for the command to be sent again sends it again from there; a command
+ended by a controller reset is sent again by the reset once the
+controller is back; a command that takes too long is found by the
+driver's watchdog, which aborts it and resets the controller as a
+waiting thread did before. The page cache's requests of many pages
+(`pagecache_core.Run`) are started by the I/O threads and ended by
+those callbacks, so an I/O thread no longer waits for any of them: it
+starts what is queued and takes the next. A request that failed is
+handed back to an I/O thread, which tries its pages one at a time on its
+own stack.
+
+**Lock order.** Nothing new between the condition locks: a request's
+queue is under its object's lock. The disk's callbacks run in the
+interrupt handler with no lock held, and take the page cache's lock
+(`cached_pages`). The page cache's index gets locks of its own
+(`cached_index`, one per group of hash chains), taken after
+`cached_pages`, or alone by a read of cached pages.
+
 ## Per-CPU state
 
 Each CPU has a `PerCpu` structure, reached through GS (`percpu.zig`). It is
