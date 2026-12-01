@@ -15,7 +15,9 @@
 //!
 //! This is the state machine alone: no locks, no waiting, no hardware, so
 //! it is tested on the host. `tty.zig` puts it between the input drivers,
-//! the console and the readers.
+//! the console and the readers; `pty.zig` between a pseudo-terminal's
+//! master and its slave, with the output processing (`output`) and the
+//! master's wait for room (`full`) that only a pseudo-terminal uses.
 
 const std = @import("std");
 
@@ -37,6 +39,10 @@ pub const Settings = struct {
     /// Carriage return is taken as newline (`ICRNL`): what Enter sends on
     /// a serial line.
     cr_to_nl: bool = true,
+    /// A newline written is sent as carriage return and newline (`OPOST`
+    /// with `ONLCR`). Applied by a pseudo-terminal (`output`); the
+    /// console turns newlines into both whatever this says.
+    onlcr: bool = true,
 };
 
 /// What `input` asks its caller to do besides showing `echo`.
@@ -244,6 +250,24 @@ pub const Tty = struct {
         self.settings = new;
     }
 
+    /// Whether typed input cannot be taken now because nobody has read
+    /// what waits: what a pseudo-terminal's master waits on before it
+    /// types more (Linux's flow control). A canonical line that has
+    /// reached `LINE_MAX` is not full: more is dropped, as on Linux.
+    pub fn full(self: *const Tty) bool {
+        return if (self.settings.canonical) !self.lineFits() else self.ready_len == READY_MAX;
+    }
+
+    /// What is written for `c` on its way out (`OPOST` with `ONLCR`: a
+    /// newline as carriage return and newline), into `buf`.
+    pub fn output(self: *const Tty, c: u8, buf: *[2]u8) []const u8 {
+        if (c == '\n' and self.settings.onlcr) {
+            buf.* = "\r\n".*;
+            return buf[0..2];
+        }
+        buf[0] = c;
+        return buf[0..1];
+    }
     /// Throw away everything typed and not yet read (`TCFLSH`).
     pub fn flush(self: *Tty) void {
         self.line_len = 0;

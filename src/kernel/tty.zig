@@ -195,9 +195,14 @@ pub fn getAttributes() abi.Termios {
         defer lock.release(held);
         break :blk core.settings;
     };
+    return termiosOf(s);
+}
+
+/// `s` as `struct termios`: for the console and the pseudo-terminals.
+pub fn termiosOf(s: tty_core.Settings) abi.Termios {
     var t: abi.Termios = .{};
     t.iflag = if (s.cr_to_nl) @as(u32, abi.TERMIOS.ICRNL) else 0;
-    t.oflag = abi.TERMIOS.OPOST | abi.TERMIOS.ONLCR; // the console turns "\n" into "\r\n"
+    t.oflag = if (s.onlcr) abi.TERMIOS.OPOST | abi.TERMIOS.ONLCR else 0;
     t.cflag = abi.TERMIOS.B38400 | abi.TERMIOS.CS8 | abi.TERMIOS.CREAD;
     t.lflag = (if (s.canonical) @as(u32, abi.TERMIOS.ICANON) else 0) |
         (if (s.echo) @as(u32, abi.TERMIOS.ECHO | abi.TERMIOS.ECHOE | abi.TERMIOS.ECHOK) else 0) |
@@ -219,12 +224,9 @@ pub fn setAttributes(t: abi.Termios, flush: bool) void {
     const held = lock.acquire();
     defer lock.release(held);
     if (flush) core.flush();
-    core.configure(.{
-        .canonical = t.lflag & abi.TERMIOS.ICANON != 0,
-        .echo = t.lflag & abi.TERMIOS.ECHO != 0,
-        .signals = t.lflag & abi.TERMIOS.ISIG != 0,
-        .cr_to_nl = t.iflag & abi.TERMIOS.ICRNL != 0,
-    });
+    var s = settingsFrom(t);
+    s.onlcr = true; // the console turns "\n" into "\r\n" whatever it is told
+    core.configure(s);
     wakeReaders(); // a change of mode can make input readable
 }
 
@@ -263,4 +265,15 @@ pub fn setWindowSize(size: abi.WinSize) bool {
     const changed = !std.meta.eql(window, size);
     window = size;
     return changed;
+}
+
+/// The settings `struct termios` asks for, of those a terminal here has.
+pub fn settingsFrom(t: abi.Termios) tty_core.Settings {
+    return .{
+        .canonical = t.lflag & abi.TERMIOS.ICANON != 0,
+        .echo = t.lflag & abi.TERMIOS.ECHO != 0,
+        .signals = t.lflag & abi.TERMIOS.ISIG != 0,
+        .cr_to_nl = t.iflag & abi.TERMIOS.ICRNL != 0,
+        .onlcr = t.oflag & abi.TERMIOS.OPOST != 0 and t.oflag & abi.TERMIOS.ONLCR != 0,
+    };
 }
