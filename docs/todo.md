@@ -569,6 +569,12 @@ hold up these.
 
 *When needed*
 
+- [ ] **Kernel cases that count every timer of the kernel**: `kernelStress`
+  (check 7) and `timerChecks` (checks 1, 7, 13, 15, 17) compare
+  `timer.pending()` with an earlier count, so another part's timer that
+  comes or goes meanwhile fails them, as it failed the wait-queue case
+  (fixed 2026-12-01 with `timer.pendingOf`). Count only their own timers
+  the same way.
 - [ ] **What `check-frames` cannot see**: a function reached only through a
   pointer in a data table, and assembly that moves RSP by a computed
   amount. Or build with stack probes (`stack_check`), the fallback if a
