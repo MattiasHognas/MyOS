@@ -41,9 +41,9 @@ and its notes, is this file at the tag `v0.1.0`
 
 ## Next
 
-- **Storage performance**, each measured before and after, in this order: a
-  cache of names in the VFS, myfs's lock for each inode, FAT32's directory
-  lookups without scanning, one reader of cached pages ([Storage and
+- **Storage performance**, each measured before and after, in this order:
+  myfs's lock for each inode, FAT32's directory lookups without
+  scanning, one reader of cached pages ([Storage and
   filesystems](#storage-and-filesystems), [I/O core](#io-core-and-the-page-cache)).
   Decided 2026-12-01: after the I/O core, since metadata (lookups, `stat`,
   creating files) is where MyOS is furthest behind Linux.
@@ -171,19 +171,6 @@ hold up these.
 
 *Planned*
 
-- [ ] **A cache of names in the VFS** (Linux's dentry cache), the VFS
-  walking component by component and a filesystem asked for one name in
-  one directory. Today the VFS asks by whole paths, and each filesystem
-  on a disk keeps the paths it looked up (`blockfs.Names`, 256 a volume,
-  all forgotten at any change), and myfs and EROFS read the inode again
-  each time.
-  - Measured 2026-12-01 (one copy): `native_lookup` 9.8–9.9 times Linux,
-    `native_stat` 11, `erofs_lookup` 6.6–7.5, `native_tree_walk` and
-    `erofs_tree_walk` 17, `vfat_tree_walk` 9.4, `native_lookup_cold`
-    6.1–6.8: random names in a directory of 10 000, or the 4368 entries
-    of a tree, are mostly not among the 256 ([development](development.md#storage-against-linux)).
-    The cold walks too, not profiled: `native_tree_walk_cold` 2.2–2.4,
-    `erofs_tree_walk_cold` 2.8.
 - [ ] **Writing a large file as fast as Linux's ext4**: `native_seq_write`
   3.7 times Linux with one copy (72.8 µs a 64 KiB call against 19.7 µs)
   and 3.6 with four (235 µs against 65 µs), measured 2026-12-01 after the
@@ -236,8 +223,18 @@ hold up these.
     (`myfsfs.objectRead`). With one copy each is 1.1 to 11 times. In the
     profile of `native_lookup` the mutex is 26% of the samples and 56% is
     idle ([development](development.md#storage-against-linux)).
+  - After the VFS's cache of names (2026-12-01): `native_stat` 5.45 with
+    one copy and 30 with 4, `native_lookup` 5.65 and 36. A `stat` takes
+    the volume's mutex four times (`nodeOf`, `size`, `meta`, the last
+    `release`, which unlists the `File`); Linux answers from the inode
+    in memory. Its times and size kept in the `File` (or an inode cache)
+    would let `stat` go by without the mutex.
 - [ ] **FAT32's directories: a name found without scanning and decoding
-  the whole directory.** A lookup the cache of paths does not have
+  the whole directory.** The VFS's cache of names knows a FAT32 name
+  (2026-12-01), but a file's node is still asked by its path
+  (`fatfs.lookup`: FAT32 gives no handle for `vfs.Fs.node_of`, which
+  could be the entry's place, `Entry.location`, read back directly). A
+  lookup the cache of paths does not have
   (`blockfs.Names`) reads the directory from its start and turns every
   entry's short name and date into what a lookup returns before it
   compares (`fat32.Volume.scan`, `putShortChar`, `shortName`: 67% of
@@ -248,6 +245,16 @@ hold up these.
   cache answers every later one. Compare the name's bytes on the disk
   before decoding anything, and keep a large directory's names hashed
   while the volume does not change.
+- [ ] **A path walked once a system call.** With the cache of names
+  (2026-12-01) a `stat` on myfs is 5.45 times Linux's, `erofs_lookup`
+  3.7, and part of what is left is the VFS's own: `syscall.Path` takes
+  12 KiB of the heap for every path; `vfs.followLinksChecked` asks
+  `readLink` of every part's path, each walked from the mount's root
+  again (a path of k parts is k(k+1)/2 looks in the cache); every call
+  into the VFS finds its mount by pinning every mount there is
+  (`vfs.resolve`: an atomic on a line all CPUs share, for each). Walk a
+  path once, a name after another, keeping where the walk is (Linux's
+  `nameidata`), and find a mount without writing to it.
 
 *When needed*
 
@@ -286,8 +293,17 @@ hold up these.
 - [ ] **EROFS: lookups without the volume's mutex.** The volume never
   changes, yet each call into it takes turns at one mutex: `erofs_lookup`
   is 6.6–7.5 times Linux with one copy and 73–84 times with 4
-  (2026-12-01). Readers of an image need no lock against each other
-  beyond the caches they share (`erofsfs.zig`).
+  (2026-12-01); 3.7 and 9.1 since the VFS's cache of names, which
+  leaves one turn a lookup (`erofsfs.nodeOf`, reading the inode). Readers
+  of an image need no lock against each other beyond the caches they
+  share (`erofsfs.zig`).
+- [ ] **The filesystem in memory: a file found without a scan.**
+  `ramfs` keeps its entries in one list by path and looks through it for
+  every lookup; under the VFS's cache of names only a file's node is
+  asked of it (`tmpfs.lookup`: no handle for `vfs.Fs.node_of`, as a
+  file's place in memory may be freed). A table by name, or a handle
+  that stays good (a number the file keeps), when a program has many
+  files in `/tmp`.
 - [ ] **EROFS: read-ahead by file** (`filemap.Fs.ahead`, as myfs and
   FAT32 have): `erofs_seq_read_cold` is 4.1–4.3 times Linux (63 µs a
   64 KiB call against 15 µs; myfs's is 1.33) with only the device's own

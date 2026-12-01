@@ -153,6 +153,18 @@ A decision that is changed is changed here too, with the date and why.
   overlay is not overlayfs: a file of the image cannot be opened for
   writing or removed, only replaced by a rename.
 - **A and B partitions for the image after 0.1.0** (2026-11-30).
+- **The VFS keeps names, not inodes** (2026-12-01): its cache of names
+  (`names_core.zig`) says what each name in each directory is, missing
+  names too, and the filesystem's handle for a file; it holds no
+  reference to a file or a volume, so it never makes a volume busy and
+  never keeps an unlinked file alive, and an entry that is wrong is only
+  ever removed. Every change of a name goes through the VFS, which
+  removes what it changed; a change in flight makes walks ask the
+  filesystem. Lookups take no lock (read sections and a grace period,
+  read-copy-update in its simplest form). Views stay on paths, checked
+  before the cache is asked. What `stat` says beyond the kind (size,
+  times) stays the filesystem's, from its node: an inode cache is the
+  filesystems' own task.
 
 ## Network
 

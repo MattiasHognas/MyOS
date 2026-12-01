@@ -437,6 +437,36 @@ up to 32; the baseline is b41b68c's run above and the table's):
   a syncer), and every `write` and `close` takes the volume's mutex a
   moment (`keepRoom`, `flush`). Both are tasks.
 
+**After the cache of names** (2026-12-01, commit b496ec8, one full run:
+`tools/bench/results/b496ec8.csv`; the baseline is a full run of the
+unchanged tree, 695e3b5, `name-cache-before-695e3b5.csv`; MyOS ÷ Linux,
+before → after):
+- Names on myfs: `native_stat` 11.0 → 5.45 (2.22 µs → 1.16 µs), 28.0 →
+  13.2 with 2 copies, 107 → 30.3 with 4; `native_lookup` 9.5 → 5.65
+  (2.44 µs → 1.44 µs), 120 → 36 with 4; `native_tree_walk` 17.6 → 7.9;
+  `native_tree_walk_cold` 2.34 → 1.82; `native_lookup_cold` 6.2 → 5.6
+  (the first lookup of each name is the filesystem's, as before).
+- EROFS: `erofs_lookup` 7.0 → 3.7 (2.59 µs → 1.44 µs), 80 → 9.1 with 4
+  copies; `erofs_tree_walk` 17.1 → 8.5; `erofs_tree_walk_cold` 2.87 →
+  2.22; `erofs_lookup_cold` 2.36 → 1.29.
+- Changes of names: `native_create` 1.78 → 1.34, `native_unlink` 1.83 →
+  1.42, 10.9 → 5.9 with 4 copies (the lookups on the way are the cache's).
+- FAT32 as before (`vfat_lookup` 352, `vfat_stat` 96, `vfat_unlink` 86):
+  its node is still asked by the path (no handle: `node_of`), which
+  scans the directory; FAT32's own task. `vfat_tree_walk` 9.3 → 7.8.
+- What is left in a `stat` on myfs: four turns at the volume's mutex
+  (the node by its handle, the file made and listed, its size and its
+  times, the last hold given back), and the path's work in the VFS
+  (a heap buffer of 12 KiB for the path, each part's link looked at from
+  the mount's root again, every mount pinned to find the one a path is
+  on). The cache's group locks were met 3 times in the run.
+- More than 10% slower, each run again alone and within the spread of
+  the runs kept before (none touches a name): `mmap_churn` 654 → 791 ns
+  (710 alone; 733 and 762 in 21c60bb and b41b68c), `http_go` 25.0 →
+  35.8 µs (23.6 alone), `vfat_fsync_append` 1.14 → 1.33 ms (1.30 alone;
+  1.31–1.44 before), `native_seq_read_cold` with 4 copies 153 → 224 µs
+  (145–200 before), `vfat_seq_read_cold` 40 → 45 µs (40–44 before).
+
 **What is left** (every gap above 1.5 times is a task in the roadmap;
 the profiles are in `storage-ea27d6a-profile.txt`):
 - **A cached read took the page cache's one lock twice a page** (done
@@ -451,7 +481,9 @@ the profiles are in `storage-ea27d6a-profile.txt`):
   in that run, 3.4 s waited, and 2.4 million times (1.6 s) in
   `native_seq`'s. The same on every filesystem, so it is the cache, not
   them.
-- **Names the cache of paths does not have** (`native_lookup` 9.8–9.9
+- **Names the cache of paths does not have** (done 2026-12-01: the VFS's
+  cache of names, above; what a `stat` pays now is the next look)
+  (`native_lookup` 9.8–9.9
   times, `native_stat` 11, `erofs_lookup` 6.6–7.5, `native_tree_walk` and
   `erofs_tree_walk` 17, `vfat_tree_walk` 9.4, `native_lookup_cold`
   6.1–6.8). `blockfs.Names` keeps 256 paths a volume and forgets them all
