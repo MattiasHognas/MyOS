@@ -5,8 +5,9 @@ code. The big design questions and their reasoning are in
 [beyond Linux](design-beyond-linux.md) (decisions 1 to 3); this file keeps
 the smaller ones that were taken inside tasks, which the roadmap no
 longer holds once the task is done. The finished roadmap, with every
-task's notes, is `docs/todo.md` at the tag `v0.1.0`
-(`git show v0.1.0:docs/todo.md`).
+task's notes and its milestone numbers, is `docs/todo.md` at the tag
+`v0.1.0` (`git show v0.1.0:docs/todo.md`); the documents no longer refer
+to those numbers.
 
 A decision that is changed is changed here too, with the date and why.
 
@@ -32,12 +33,12 @@ A decision that is changed is changed here too, with the date and why.
 - **Benchmarks run under KVM against Linux on the same machine**, not on
   real hardware (2026-11-28): `tools/bench`.
 - **Version 0.1** once .NET programs run, serve over the network and keep
-  their data (milestones 9, 11 and 12; decided 2026-11-28, released
+  their data (decided 2026-11-28, released
   2026-12-01 as 0.1.0).
 
 ## Kernel
 
-- **Kernel stacks are 16 KiB, as Linux's** (2.3): not larger, and smaller
+- **Kernel stacks are 16 KiB, as Linux's**: not larger, and smaller
   is not a goal. A deep path is made shallower instead (a frame of the
   kernel's own may not exceed 2048 bytes, `scripts/check-frames.sh`; the
   test runs fail above 10 240 bytes in use).

@@ -12,12 +12,11 @@ Rules for this file:
 - Numbers are the authors' own unless the entry says we measured them.
 - Mark anything written from memory, without the source open, as *unverified*.
 - When an entry becomes a task, name the task in [the roadmap](todo.md).
-  When a task is done or dropped, say so here. Links to roadmap sections
-  finished before 0.1.0 go to the roadmap as it was then (tag `v0.1.0`),
-  where every finished task kept its notes.
+  When a task is done or dropped, say so here, without milestone
+  numbers: the roadmap is by area and keeps open work only.
 
 Status words: **adopt** (there is a task for it), **read first** (read it
-before designing the named milestone), **watch** (not usable yet), **not for
+before designing the work it names), **watch** (not usable yet), **not for
 us** (and why).
 
 ## Code review, 2026-11-23
@@ -28,7 +27,7 @@ found in the code as it stands.
 
 ### Fix now
 
-All done in [2.10](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#210-review-follow-ups), each with a test. The table
+All done, each with a test. The table
 describes the code as it was reviewed.
 
 | Finding | Where | Why it matters |
@@ -44,37 +43,37 @@ describes the code as it was reviewed.
 | Machine checks have no emergency stack. | `istFor` in `src/arch/x86_64/idt.zig` | One that arrives in the first instructions of `syscall_entry` runs on the user's stack pointer. It is fatal either way; with SMAP it becomes a double fault. |
 | The syscall handler is called through a writable function pointer in every build. | `src/arch/x86_64/syscall.zig` | Only tests replace it. A direct call in the normal kernel removes an indirect branch per syscall and a target for an overwrite. |
 
-### Fix before the milestone that makes it a bug
+### Fix before the work that makes it a bug
 
-All three were dealt with in their milestones: `isr_paranoid` saves the GS
+All three were dealt with in time: `isr_paranoid` saves the GS
 base and loads the CPU's own from ring 0, whatever it finds
 (`src/arch/x86_64/idt.zig`); an `lfence` follows the conditional `swapgs`;
 `vmm.unmap` flushes every CPU that has the address space before it frees
 anything. The table describes the code as it was reviewed.
 
-| Finding | Milestone | Detail |
+| Finding | Before | Detail |
 | --- | --- | --- |
-| `isr_paranoid` takes a GS base with the top bit set to be the kernel's. | [4.1](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#41-process-startup), with FSGSBASE | Once a program can run `wrgsbase` it can load a kernel-looking value, and an NMI or debug exception would then skip `swapgs` and run on the user's GS base. Linux saves the GS base and loads the kernel's own unconditionally on these paths. |
-| The conditional `swapgs` in `isr_common` can be skipped speculatively (CVE-2019-1125). | [3.2](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#32-per-cpu-state) | Harmless while interrupt handlers do not read through GS. Once `current` comes from GS it needs an `lfence` on both branches. *Unverified*: written from memory. |
-| `vmm.unmap` frees empty page tables and returns the page before `invlpg`. | [3.4](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#34-smp-scheduling-and-memory) | With several CPUs, another CPU can still walk a freed table or use a stale entry. Tables and pages may only be freed after every CPU has flushed. |
+| `isr_paranoid` takes a GS base with the top bit set to be the kernel's. | Programs could set their GS base (FSGSBASE) | Once a program can run `wrgsbase` it can load a kernel-looking value, and an NMI or debug exception would then skip `swapgs` and run on the user's GS base. Linux saves the GS base and loads the kernel's own unconditionally on these paths. |
+| The conditional `swapgs` in `isr_common` can be skipped speculatively (CVE-2019-1125). | `current` came from GS | Harmless while interrupt handlers do not read through GS. Once `current` comes from GS it needs an `lfence` on both branches. *Unverified*: written from memory. |
+| `vmm.unmap` frees empty page tables and returns the page before `invlpg`. | A second CPU ran | With several CPUs, another CPU can still walk a freed table or use a stale entry. Tables and pages may only be freed after every CPU has flushed. |
 
-### Design notes for later milestones
+### Design notes for later work
 
-- **Scheduler (3.4).** A woken thread goes to the tail of the queue and waits
+- **Scheduler.** A woken thread goes to the tail of the queue and waits
   for the running thread's slice to end: up to 50 ms. Futex-heavy programs
   such as the .NET runtime need wake-up preemption or a shorter path. Done:
-  a woken thread preempts a busy CPU (3.4), and queues are per CPU (9.2).
-- **Extended state (9.2).** Linux saves on every switch out but restores only
+  a woken thread preempts a busy CPU, and queues are per CPU.
+- **Extended state.** Linux saves on every switch out but restores only
   on the return to user mode, and skips the restore when the CPU still holds
   that thread's state. That, with XSAVEOPT or XSAVES, is the modern form of
-  the lazy switch. *Unverified*: written from memory. Done in part (9.2):
+  the lazy switch. *Unverified*: written from memory. Done in part:
   a switch saves with XSAVEOPT where the CPU has it; the restore is not
   deferred to the return to user mode.
-- **Framebuffer (10.1).** The framebuffer is reached through the direct map
+- **Framebuffer.** The framebuffer is reached through the direct map
   with ordinary caching. Write-combining (through the PAT) is the usual
   setting and much faster for drawing. *Unverified*. A task under the
   roadmap's Desktop.
-- **Speculation (13).** KASLR without page-table isolation can be probed from
+- **Speculation.** KASLR without page-table isolation can be probed from
   ring 3 by timing (prefetch attacks). *Unverified*. See LASS below, and
   the roadmap's Hardening tasks.
 
@@ -88,9 +87,8 @@ behind a transactional interface with scalable locking. Formally verified.
 1.2 to 26 times faster than Linux on real applications. Built in Asterinas, a
 Linux-ABI kernel.
 
-*For MyOS:* **read first**, before the "user virtual-memory regions" item of
-[milestone 5](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#5-user-memory). It is one of two opposite answers to
-that item; the next entry is the other. Done: MyOS chose a list of
+*For MyOS:* **read first**, before the user virtual-memory regions were
+built. It is one of two opposite answers to that question; the next entry is the other. Done: MyOS chose a list of
 regions per process beside the page tables, under one lock per address
 space ([decisions](decisions.md)); a lock per region or per page table,
 as here, is a roadmap task for when a benchmark shows the lock again.
@@ -103,8 +101,7 @@ of an address space run in parallel.
 
 *For MyOS:* **read first**, with CortenMM. A garbage collector with many
 threads faulting and calling `mprotect` and `madvise` in one address space is
-exactly the load both papers target. (Read for milestone 5; the outcome is
-in the entry above.)
+exactly the load both papers target. (The outcome is in the entry above.)
 
 ### LLFree (USENIX ATC 2023)
 
@@ -113,11 +110,10 @@ reservations and cheap 2 MiB frames. Up to 88% less time for concurrent 4 KiB
 allocations and 98% for 2 MiB than Linux's allocator. Rust and C
 implementations are public.
 
-*For MyOS:* evaluated in [3.4](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#34-smp-scheduling-and-memory),
-which chose per-CPU caches of free pages in front of the bitmap instead
+*For MyOS:* evaluated for the SMP work, which chose per-CPU caches of free pages in front of the bitmap instead
 (simpler, and what Linux does). LLFree stays the candidate for the bitmap
 behind the caches if finding 2 MiB frames ever shows in a benchmark (2 MiB
-pages came in 9.2 with the bitmap as it is).
+pages came with the bitmap as it is).
 
 ### Per-CPU object caches: magazines, sheaves, snmalloc, mimalloc
 
@@ -127,9 +123,9 @@ Linux moved its allocator to the same shape in 2025 ("sheaves"). snmalloc
 returns objects freed on another CPU to their owner in lock-free batches;
 mimalloc keeps separate free lists per page for local and remote frees.
 
-*For MyOS:* **adopt** in [3.4](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#34-smp-scheduling-and-memory). The
-first-fit list under one lock is correct but will not scale. Done in
-3.4: per-CPU caches of heap blocks and of pages; returning a block to the
+*For MyOS:* **adopt**. The
+first-fit list under one lock is correct but will not scale. Done:
+per-CPU caches of heap blocks and of pages; returning a block to the
 CPU it came from is a roadmap task.
 
 ### Broadcast TLB invalidation: AMD INVLPGB (Linux 6.15)
@@ -138,7 +134,7 @@ CPU it came from is a roadmap task.
 CPUs without interrupting them. 28% to 56% better on a flush-heavy benchmark.
 Intel's equivalent (RAR) is not in Linux yet.
 
-*For MyOS:* **watch**. The interrupt-based shootdown of 3.4 is needed
+*For MyOS:* **watch**. The interrupt-based shootdown is needed
 regardless; this is a fast path to add once benchmarks show shootdowns
 cost. They do for `madvise(MADV_DONTNEED)` with 8 threads (2026-11-30): a
 roadmap task under Memory and scheduling.
@@ -159,10 +155,9 @@ add private extensions for a modified runtime.
 ### What the .NET collector does need
 
 - It reserves about 256 GB of address space at start. Reservations
-  (`PROT_NONE`, no commit) with overcommit are a hard requirement of
-  milestone 5.
+  (`PROT_NONE`, no commit) with overcommit are a hard requirement (met).
 - It calls `membarrier` to implement `FlushProcessWriteBuffers`, which thread
-  suspension relies on (9.1).
+  suspension relies on (done).
 
 ### Copier: asynchronous copy as an OS service (SOSP 2025)
 
@@ -181,7 +176,7 @@ specifications, with the specification kept in step with the code. 20 bugs
 (data races, deadlocks, livelocks, panics) in 12 modules of a Linux-ABI
 kernel, for four person-months of work.
 
-*For MyOS:* **adopt**. Done in [3.1](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#31-synchronization), with our
+*For MyOS:* **adopt**. Done, with our
 own checker in place of PlusCal and TLC (`tools/modelcheck`, a few hundred
 lines of Zig, no outside tool): sleep and wake, timeouts and the mutex are
 modelled in `tests/models/`, each with variants that must fail. It found one
@@ -195,7 +190,7 @@ model and the code still agree; that is by hand.
 implementation exists in which they do not contend. So an interface decides
 how well its implementation can scale.
 
-*For MyOS:* **adopt** as a design check; done in 3.1, the table in
+*For MyOS:* **adopt** as a design check; done, the table in
 [locking](locking.md#system-calls-and-contention). Our interface is Linux's and
 fixed, so the rule tells us which calls cannot scale whatever we do (`open`
 must return the lowest free descriptor) and which must (two threads faulting
@@ -215,7 +210,7 @@ problem is the runtime's own locks, and unmodified .NET would not use it.
 
 *Claims:* a new event-delivery mechanism that replaces the IDT, `swapgs`, the
 interrupt stack table and `sysretq` with one entry point per privilege level
-and an atomic return. It removes the class of hazards that 2.5 audits by
+and an atomic return. It removes the class of hazards that the entry code's audit checks by
 hand. In Panther Lake processors; on by default in Linux 7.1.
 
 *For MyOS:* **watch**. We could not confirm QEMU emulates it without KVM, so
@@ -227,8 +222,7 @@ CI could not test a FRED entry path.
 microsecond granularity and safepoints without signals. A study at NSDI 2025
 found limited benefit unless the whole runtime is designed around them.
 
-*For MyOS:* **not for us**. Unmodified .NET suspends threads with signals
-(milestone 8).
+*For MyOS:* **not for us**. Unmodified .NET suspends threads with signals.
 
 ## Security
 
@@ -261,7 +255,7 @@ branch instead of executing `lfence`, because the barrier was slow. An
 objection about AMD processors was raised on the list and rejected by the
 author; the pattern was already in `get_user`.
 
-*For MyOS:* **adopt**. Done in 2.10: the copy routines clamp the address to 0
+*For MyOS:* **adopt**. Done: the copy routines clamp the address to 0
 when it is outside user space.
 
 ## Compatibility
@@ -273,7 +267,7 @@ needs, which can return `ENOSYS`, and which can pretend to succeed. More than
 half the calls Redis makes can be stubbed or faked. Half of the applications
 OSv supports need 37 calls. Tool and database are public.
 
-*For MyOS:* **adopt** in [4.2](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#42-minimal-syscall-set). It gives a
+*For MyOS:* **adopt**. It gives a
 better work order than a plain `strace` list, which only says what is called.
 Done: `tools/syscall-survey` and [linux-programs](linux-programs.md).
 
@@ -283,8 +277,7 @@ Done: `tools/syscall-survey` and [linux-programs](linux-programs.md).
 threads, and forces overcommit and copy-on-write on the kernel.
 
 *For MyOS:* weighed when choosing spawn or `vfork` plus `execve` (MyOS
-has both `fork`, copy-on-write since 9.2, and `vfork`) in
-[6.4](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#64-process-control-and-time). μFork (SOSP 2025) shows what
+has both `fork`, copy-on-write, and `vfork`). μFork (SOSP 2025) shows what
 `fork` costs a kernel that was not built around it.
 
 ### Asterinas (USENIX ATC 2025)
@@ -320,7 +313,7 @@ Because our ABI is Linux's, syzkaller's own descriptions apply to us too.
 syscall, page-fault and context-switch paths.
 
 *For MyOS:* a method to copy for the comparison with Linux: the same paths,
-measured one by one. Done in 9.2: `tools/bench`
+measured one by one. Done: `tools/bench`
 ([development](development.md#measured-against-linux)).
 
 ## Not looked at

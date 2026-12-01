@@ -2,14 +2,15 @@
 
 MyOS runs unmodified Linux programs, and its system calls are Linux's.
 That decides what programs see; it does not decide what is behind it.
-This document is the research session the order of work in `todo.md`
-asks for after 9.1: for each area, where MyOS stands, what Linux does,
-what could be done better, and a recommendation. The recommendations
-marked **Decision** change the plan of a later milestone; what was
-decided is at the end ([Decided](#decided-2026-11-27)). The rest are
-tasks in `todo.md`. (The milestone numbers here are the roadmap's as it
-was then: `docs/todo.md` at the tag `v0.1.0`. What was decided while
-building it since is in [decisions](decisions.md).)
+This document is the research session held once the first .NET programs
+ran: for each area, where MyOS stood, what Linux does, what could be done
+better, and a recommendation. The recommendations marked **Decision**
+changed the plan; what was decided is at the end
+([Decided](#decided-2026-11-27)), and what came of it after that
+([What came of it](#what-came-of-it-2026-12-01-version-01)). The rest
+became tasks in the [roadmap](todo.md); what was decided while building
+since is in [decisions](decisions.md). "Where MyOS stands" is as of
+2026-11-27.
 
 The papers already summarized in `research.md` (CortenMM, LLFree,
 Converos, FRED, LASS, Loupe, Asterinas, ...) are not repeated here.
@@ -19,15 +20,16 @@ Contents: [the ABI .NET asks for](#1-the-abi-net-asks-for) ·
 [I/O and networking](#3-io-and-networking) ·
 [storage](#4-storage) ·
 [scheduling, memory and measuring](#5-scheduling-memory-and-measuring) ·
-[what this changes in the plan](#6-what-this-changes-in-the-plan)
+[decided](#decided-2026-11-27) ·
+[what came of it](#what-came-of-it-2026-12-01-version-01)
 
 ---
 
 ## 1. The ABI .NET asks for
 
 What MyOS knew it needed came from traces of the fixtures, and a call
-made only on a path they never take was missed (`flock`, found in 9.1
-when the fixture first read a file). This section is from the runtime's
+made only on a path they never take was missed (`flock`, found when
+the fixture first read a file). This section is from the runtime's
 sources instead (`dotnet/runtime`, branch `release/10.0`:
 `src/native/libs/System.Native`, `src/coreclr/pal`, `src/coreclr/gc/unix`,
 `src/native/eventpipe`), so it covers what an ordinary app can reach.
@@ -42,12 +44,12 @@ and must answer `ENOSYS` cleanly for what it lacks (it does).
 
 - The thread-suspension signal is `SIGRTMIN` (34 under glibc), sent with
   `tgkill`, and the handler takes it only if `si_pid` is the process's own.
-  `tgkill` reporting the sender (8, queued signals) is what makes that hold.
+  `tgkill` reporting the sender (queued signals) is what makes that hold.
 - The collector decides on control groups by `statfs("/sys/fs/cgroup")`
   returning `0x63677270`, then reads `memory.max`, `memory.current`,
-  `memory.stat` (`inactive_file`) and `cpu.max` (9.1).
+  `memory.stat` (`inactive_file`) and `cpu.max`.
 - Every `FileStream` takes `flock(LOCK_SH or LOCK_EX | LOCK_NB)`; only
-  `EWOULDBLOCK` is an error (9.1).
+  `EWOULDBLOCK` is an error.
 - Conditions wait with `FUTEX_WAIT_BITSET` and an absolute monotonic time;
   `CLOCK_MONOTONIC_COARSE`, `CLOCK_BOOTTIME`, `/proc/self/maps` for the
   main stack, `membarrier`, the alternate signal stack per thread: all there.
@@ -78,9 +80,9 @@ kernel (`DOTNET_EnableWriteXorExecute`, `DOTNET_GCHeapHardLimit`,
 **Recommendation.** A fixture that is a real app rather than a
 hello-world: the generic host with configuration reload, a
 `FileSystemWatcher`, `Process.Start` of a child, `File.Copy`, a named
-mutex, a console in raw mode, and later Kestrel. Add the rows above to
-`todo.md` where their milestone is (9.3 for files, processes, memory and
-watching; 12 for sockets and names).
+mutex, a console in raw mode, and later Kestrel; and the rows above as
+tasks. (Done: `dotnet-realapp` and `dotnet-webapi` run, see
+[linux-programs](linux-programs.md).)
 
 ---
 
@@ -156,7 +158,7 @@ opens at startup (its own files, `/proc/self`, `/dev/null`,
 `EPERM`).
 
 **Decision 1: adopt views, rights and the network grant?** Recommended:
-yes, with views and rights before networking (12), the network grant
+yes, with views and rights before networking, the network grant
 with the first socket (cheap then, costly to retrofit), profiles before
 graphics, Landlock and seccomp after storage.
 
@@ -218,7 +220,7 @@ queues and per-core connection tables remove the contention that limits
 Linux; `SO_REUSEPORT` (a listen queue per core) as the native model,
 with a plain listener sharing them inside. Locality: the interrupt, the
 protocol work and the woken thread on one core, which needs per-CPU run
-queues (9.2) first.
+queues first.
 
 **The device and the first test.** virtio-net over PCI (shared rings,
 reusable for a virtio disk, multiqueue later) rather than e1000, whose
@@ -230,14 +232,14 @@ virtio-net, Ethernet, ARP, a static IPv4, TCP's passive open, and
 (`filter-dump`) for Wireshark.
 
 **Decision 2: completion inside, per-core connection tables, TCP of our
-own?** Recommended: yes; order in section 6.
+own?** Recommended: yes.
 
 ---
 
 ## 4. Storage
 
 **Where MyOS stands.** A read-only initrd in memory, `/tmp` in memory,
-an NVMe driver that reads. Milestone 11 plans FAT32.
+an NVMe driver that reads. FAT32 was planned.
 
 **FAT32 cannot be the disk.** Linux programs, .NET among them, rely on
 what FAT32 does not have: an atomic `rename` over an existing file (every
@@ -320,7 +322,7 @@ vDSO, so every `clock_gettime` is a system call.
   and calls `membarrier`: fast signals and a fast `membarrier` shorten
   pauses. Server GC places its heaps by `sched_getcpu`.
 - **Go:** since 1.25, `GOMAXPROCS` follows the control group's `cpu.max`
-  (it reads the files 9.1 added); spinning threads call `sched_yield`;
+  (it reads the control-group files); spinning threads call `sched_yield`;
   preemption is `SIGURG` through `tgkill`; `nanotime` is on hot paths and
   comes from the vDSO, which Go parses itself even in static programs.
 
@@ -371,30 +373,15 @@ features; will-it-scale; lmbench):
    can be had.
 5. Warm-up, many runs, median and 99th percentile.
 
-**Order for 9.2** (replacing the list in `todo.md`'s 9.2 where it
-differs): the benchmark harness first (LEBench's operations, ping-pongs,
+**Order of the work on speed:** the benchmark harness first (LEBench's operations, ping-pongs,
 faults, thread churn, `mmap` churn, all as 1 to N copies, plus a .NET
 thread-pool and collector workload and a Go one, on Linux and MyOS,
 results as CSV); the counters; the vDSO and `rseq`; per-CPU queues with
-the one-shot timer (this is also the open task of 3.4); futex buckets;
+the one-shot timer; futex buckets;
 the CPU mask per address space; then XSAVEOPT or XSAVES and PCID once
 the harness says what a switch costs.
 
 ---
-
-## 6. What this changes in the plan
-
-The order of work stays as decided: 9.2 with 3.4, 9.3, networking (12),
-storage (11), then research before graphics. What changes inside it:
-
-| Where | Change | Kind |
-|---|---|---|
-| 9.2 | Reordered as in section 5: harness, counters, vDSO and `rseq`, per-CPU queues and a one-shot timer, futex buckets, CPU mask per address space, then switch costs | Tasks |
-| 9.3 | Gaps from section 1: `waitid`, `getrusage`, `get/setpriority`, `utimensat`/`futimens`, `symlink`, `link`, `fcntl` record locks, `fallocate`, `posix_fadvise`, `sendfile`, `copy_file_range`, `inotify`, `memfd` sealing, shared futexes and robust mutexes, `MADV_DODUMP`/`DONTDUMP`/`DONTFORK`; a real-app .NET fixture | Tasks |
-| Before 12 | Per-process views; rights on descriptors; per-object wait lists for epoll | Decision 1, Decision 2 |
-| 12 | Completion inside; virtio-net; TCP of MyOS's own, tested with packetdrill and fuzzing; per-core connection tables and `SO_REUSEPORT` as the model; the network grant from the first socket; Unix sockets for .NET's diagnostics; `getaddrinfo`'s files and netlink's `getifaddrs` | Decision 2 |
-| 11 | A native copy-on-write filesystem with sticky errors and whole commits; the page cache; crash-replay testing; FAT32 for interchange only; EROFS system image on A/B slots | Decision 3 |
-| Before 10 | Profiles applied by the launcher; Landlock and seccomp | Decision 1 |
 
 ## Decided (2026-11-27)
 

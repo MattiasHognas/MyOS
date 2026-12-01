@@ -286,8 +286,9 @@ place). MyOS's page cache holds at most a quarter of the memory (256 MiB
 here), Linux's most of it; the files are sized so that what a cached
 benchmark reads fits in both (64 MiB, or 4 × 32 MiB), but Linux reads
 ahead and keeps more. The FAT32 and EROFS volumes are the very same bytes
-on both. MyOS's EROFS has no cache at all (it reads the disk on every
-call, the 11.6 tasks), so its cached and cold numbers are the same. The
+on both. MyOS's EROFS had no cache then (it read the disk on every
+call; files' pages are in the page cache since 2026-12-01), so its cached
+and cold numbers are the same. The
 host is a busy development machine: the numbers are two full runs on
 2026-11-30 (`tools/bench/results/storage-338eac8-1.csv` and `-2.csv`),
 and each cell gives both; the profiles of each family run alone are in
@@ -365,13 +366,14 @@ what is left is in the roadmap). What the profiles said about each:
   synchronous 4 KiB writes. Random reads from the disk scale the same way:
   with 4 threads 5–7 times Linux, as every miss of every thread waits in
   the one reader's line. (Since then: requests of many pages, read-ahead
-  and write-back in batches; "After 11.4's requests of many pages"
+  and write-back in batches; "After the requests of many pages"
   below.)
 - **myfs with several threads: one lock per volume** (every `native_*`
   with 2 and 4 copies: the time per operation doubles with each doubling
   of copies; `native_lookup` 346–406× with 4, `native_stat` 142–148×,
   `native_create` 80–99×): each call into myfs holds the volume's mutex,
-  across its reads from the disk too (the open 11.5 task "Finer locking").
+  across its reads from the disk too (the roadmap's task "Finer locking"
+  under Storage and filesystems).
 - **myfs's metadata** (`native_lookup` 69–72×, `native_stat` 14–19×,
   `native_create` 29–32×, `native_tree_walk` 52×, cold 4×,
   `native_lookup_cold` 7–8×). The lookup profile is `Tree.load` 21%,
@@ -439,11 +441,11 @@ what is left is in the roadmap). What the profiles said about each:
   89–99 µs, 199–217 µs and 410–437 µs (was 89 µs, 2.8 ms and
   5.5–5.9 ms), `erofs_seq_read` 131 µs, 283–289 µs and 539–553 µs (was
   1.3 ms, 45 ms and 86–94 ms). That several threads take N times as long
-  is the volume's mutex held across each read of the disk (a 9.2 task).
-  (The mark itself came with the mapping of files on a disk, 11.4, the
+  is the volume's mutex held across each read of the disk (a roadmap
+  task). (The mark itself came with the mapping of files on a disk the
   same day: the benchmark above was run on the tree before it.)
 
-**After 11.4's requests of many pages** (2026-11-30). A read that misses
+**After the requests of many pages** (2026-11-30). A read that misses
 now reads the missing pages after it as one request (up to 128 KiB), and
 sequential reads are read ahead (Linux's on-demand windows, 16 KiB
 growing to 128 KiB). Write-back sends dirty neighbours as one request

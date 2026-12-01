@@ -2,13 +2,12 @@
 
 MyOS runs programs built for Linux, unmodified. This page records what such
 programs actually ask for when they start and print one line, measured on
-Linux with `strace -f`. It decides the order of work in milestones 4 to 9
-([roadmap](todo.md)): a call that every runtime makes before `main` comes
-before one that only some program might make later.
+Linux with `strace -f`. It decided the order in which the system calls
+were built: a call that every runtime makes before `main` came before one
+that only some program might make later.
 
 The programs are the smallest ones each toolchain produces, statically
-linked. `tests/fixtures/` holds them with the commands that built them
-([roadmap 4.3](https://github.com/MattiasHognas/MyOS/blob/v0.1.0/docs/todo.md#43-fixtures)).
+linked. `tests/fixtures/` holds them with the commands that built them.
 
 Measured on 2026-11-25 with Zig's bundled musl, Go 1.27 and Rust 1.95.
 Which of them must really work and which may fail is measured below
@@ -168,7 +167,7 @@ the initial stack, laid out as Linux does. From the auxiliary vector they
 use `AT_PHDR`, `AT_PHNUM` and `AT_PHENT` (to find their thread-local data),
 `AT_PAGESZ`, `AT_RANDOM` (stack protector and hash seeds) and `AT_HWCAP`.
 None needs a vDSO: without `AT_SYSINFO_EHDR` they make real system calls
-for the time. MyOS has one since 9.2 (glibc and Go use it for the clock).
+for the time. MyOS has one now (glibc and Go use it for the clock).
 
 ## What runs
 
@@ -178,7 +177,7 @@ for the time. MyOS has one since 9.2 (glibc and Go use it for the clock).
 | Rust with std, static, musl, fixed address | Runs (`tests/fixtures/` builds `rust-hello-static`) |
 | C with pthreads, static, musl | Runs, its threads on several CPUs (`tests/fixtures/` builds `musl-threads-static`) |
 | C and Rust as static position-independent executables | Run, at a random address (`musl-hello-static-pie`, `rust-hello-static-pie`) |
-| Go, static | Runs: the runtime's threads, goroutines on every CPU, a channel, a garbage collection (`tests/fixtures/` builds `go-hello-static`); with signals delivered (since milestone 8) a spinning goroutine is preempted and a nil dereference recovered as a panic |
+| Go, static | Runs: the runtime's threads, goroutines on every CPU, a channel, a garbage collection (`tests/fixtures/` builds `go-hello-static`); with signals delivered, a spinning goroutine is preempted and a nil dereference recovered as a panic |
 | Go `net/http` server, static | Serves pages to the host through QEMU's port forwarding (`go-httpd-static`) |
 | .NET Native AOT, static, musl, fixed address | Runs: the runtime, eight managed threads that allocate, a garbage collection that stops them (`tests/fixtures/` builds `dotnet-hello-static`); faults become `NullReferenceException` and `DivideByZeroException` through signals, and the collector stops a thread that spins without a safe point with one |
 | C, dynamically linked against glibc | Runs (`tests/fixtures/` builds `glibc-hello-dynamic`): the kernel loads `ld-linux-x86-64.so.2`, which maps `libc.so.6` from its file. Loader and library are Debian 13's, unchanged (`scripts/fetch-sysroot.sh`). Beyond a static program it calls `newfstatat`, `access`, `mmap` of a file, `set_robust_list` and `rseq` (which it registers, and reads the CPU from for `sched_getcpu`) |
@@ -194,12 +193,12 @@ for the time. MyOS has one since 9.2 (glibc and Go use it for the clock).
 version 0.1.)
 
 1. **The static musl program needs five new calls and the startup stack**,
-   and nothing else: milestone 4.
+   and nothing else: the first step.
 2. **Rust adds memory calls and signals as no-ops**: `brk`, `mmap`,
    `munmap`, `mprotect`, signal setup that only has to be accepted, and a
    handful of calls that may fail. No threads. It is the natural second
    program, ahead of where the roadmap has it.
 3. **Go cannot start without threads, futexes and large lazy reservations**
-   (1.1 GiB of address space, almost none of it touched): milestones 5 and 7.
-   With those it runs. The only call it made that the kernel did not know
+   (1.1 GiB of address space, almost none of it touched). With those it
+   runs. The only call it made that the kernel did not know
    was `prctl`, which it does not need.
