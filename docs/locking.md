@@ -579,6 +579,7 @@ is also a model with the rule switched off, which must fail:
 | "Fired" before the wake and "finished" last | The waiter returns and is not touched afterwards | Unsynchronized, or one flag before the wake: a thread that has gone is woken. One flag after the wake: the waiter sleeps for good |
 | Wake before releasing the condition's lock | The woken thread is still there | With timeouts, a thread that has gone is woken. Without timeouts it happens to be safe |
 | Look at a mutex's owner and take it under one lock | One owner at a time; every waiter gets in | Two threads are inside at once |
+| A reader-writer lock: look at its state and take it under one lock, and the last reader out hands it to a writer waiting | A writer is alone inside; every thread gets in | In two steps a writer is inside with a reader; without the hand-over a writer waits for good |
 | A request is marked ended only after its callback, and a submitter that lost the race to cancel waits for that | Ended once or cancelled once, never touched after its submitter returned | Marked ended before the callback: the callback uses a request whose submitter has gone |
 
 A model is not the code: these results say the design holds, and each model
