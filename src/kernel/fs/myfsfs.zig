@@ -64,11 +64,20 @@
 //! volume is mounted again, and the failures are counted per mount
 //! (`errorsOf`).
 //!
-//! **Locking.** One mutex per volume (`blockfs.Mounted.lock`), held for
-//! each call into myfs: I/O sleeps, so not a spinlock. A finer one (a
-//! lock per inode, readers in parallel) is later work. The committer
-//! takes `list_lock` and then each volume's; mounting and unmounting take
-//! `blockfs`'s table lock, then `list_lock`, then the volume's.
+//! **Locking** (`docs/filesystem.md`, "Locking in the kernel", says why).
+//! A change of the volume (names, inodes, a write-back of a file's pages)
+//! holds `Volume.change` and `Volume.tree` exclusive (`changeBegin`); a
+//! call that only reads the volume holds `tree` shared (`readBegin`), so
+//! readers run together, and beside the commit, which holds `change` and
+//! `tree` shared. Inodes read are kept in an inode cache (`Icache`), read
+//! with no lock, and a file's `stat` by its handle (`fileMeta`) takes no
+//! lock of the volume's but an object chain's spinlock. The `File`s nodes
+//! hold and the files' page-cache objects are in chains by inode, each
+//! group of chains under a spinlock (`myfs_lists`); making an object is
+//! under `Volume.objects_lock`. Order: `list_lock` (the committer's),
+//! `change`, `tree`, `objects_lock` or `fifo_lock`, one spinlock;
+//! mounting and unmounting take `blockfs`'s table lock before
+//! `list_lock`. `blockfs.Mounted.lock` is not used by myfs.
 //!
 //! **Files.** A file looked up or made is a small block of the heap
 //! (`File`) holding its inode number, counted (the volume is busy while

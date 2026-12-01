@@ -343,6 +343,95 @@ medium before the writes before it, which whole commits keep for free, and
 it is a second recovery path to get right. Version 1 has none; an
 incompatible feature can add one (below).
 
+## Locking in the kernel
+
+myfs's own code (`fs/myfs/`) takes no lock: its caller decides who is in
+it at once. In the kernel (`fs/myfsfs.zig`) a mounted volume has these
+locks, outermost first (decided 2026-12-01):
+
+| Lock | Kind | Protects |
+| --- | --- | --- |
+| `change` | mutex | The transaction: one change at a time (an operation that changes names, inodes, extents or the free-space map, a write-back of a file's pages into the volume) and the commit. Also the committer's notes (`noted`), the commits' gate and count, `statfs`'s counts |
+| `tree` | reader-writer lock (`sync/rwlock.zig`), sleeping | The tree in memory and the volume's state the operations read. Shared: everything that only reads the volume (a lookup, a listing, a link's target, an inode not in the inode cache, a file's page filled from the disk, read-ahead), and the commit. Exclusive: a change, under `change`; letting old nodes go (`Tree.trim`) |
+| `objects` | mutex | Making a file's page-cache object (one at most an inode), and letting one go when there are too many |
+| `fifos` | mutex | The numbers of FIFOs' and sockets' names |
+| A group of the file chains' (64), of the object chains' (64), the path cache's | spinlocks, rank `myfs_lists` | The `File`s nodes hold, by inode (each listed in its chain); the page-cache objects, by inode; the volume's cache of paths (`blockfs.Names`). Never two at once |
+| An open file's | spinlock | The errors it has been told (`File.seen_errors`) |
+
+A thread takes them in that order: `change`, then `tree`, then `objects`
+or `fifos`, then one spinlock. The committer takes its list of volumes'
+mutex before a volume's `change`; mounting and unmounting take the table
+of mounts' mutex before that.
+
+**Why one change at a time, and no lock per inode.** The tree is one
+B+tree, copied on write: every change dirties the path from its leaf to
+the root, and may split or merge nodes on it. Two changes at once would
+need a lock per node of the tree, taken down from the root and let go
+as the change goes (btrfs's way), and a transaction both could join; a
+lock per inode (Linux's `i_rwsem`) would serialize the changes to one
+directory, but they would still take turns at the tree. So a change
+holds `change` and `tree` exclusive from its checks to its last item,
+which also makes every check hold until the change is made, and no order
+of inode locks is needed (`rename` of two directories takes the same two
+locks as any change; Linux's `lock_rename` rule has nothing to order
+here). What runs in parallel is everything that only reads: those take
+`tree` shared and run together, also while the committer writes and
+flushes. Changes in parallel are a task of their own
+([roadmap](todo.md#storage-and-filesystems)).
+
+**Readers of the tree in parallel.** A reader may read a node from the
+disk and put it in the tree in memory: into its own buffer, decoded
+into a node of its own, and hung on its parent's slot with a
+compare-and-swap (two readers that read the same node keep the first;
+the other frees its own). Nothing else a reader does changes the tree:
+the clock nodes are aged by moves only when a node is read from the
+disk (`Tree.clock`), and a node's last use is written only when it
+changes; letting nodes go (`trim`) is a change's, or, after a reader
+found too many in memory, done under `change` and `tree` exclusive. What
+a reader finds (an item's bytes) holds while it holds `tree`, so it
+copies it out before it lets go. The extent a file's page was last
+found in is remembered by the file's object (`ExtentHint`), not by the
+volume, and a block read for a file's page says which block it was
+read from in its result.
+
+**The commit beside readers.** The commit holds `change` (no change
+meanwhile) and `tree` shared: readers go on through its two flushes,
+which take milliseconds. Writing the dirty nodes changes only what a
+reader does not look at (a node's `dirty` and `block`, a child's
+pointer on the disk for a child that is in memory), and the nodes stay
+in memory after the commit, clean, with their new blocks (they were all
+let go before: the next reader read the tree again from the cache's
+pages).
+
+**`stat` without a lock of the volume.** Inodes are kept decoded in an
+inode cache (`myfsfs.zig`: slots by inode number, each with a sequence
+count, as Linux's seqlock): myfs tells the kernel of every inode it
+writes or removes (`Volume.inode_hook`, called under `tree` exclusive),
+and a reader that found one in the tree puts it in while it still holds
+`tree` shared. A reader of the cache writes nothing: it reads a slot's
+count, copies the slot, and takes the copy if the count is even and has
+not moved; else it asks the tree. A file's size and modification time
+while pages written to it are not yet in the volume are its page-cache
+object's, looked up in its chain under the chain's spinlock, before the
+inode (an object let go of after its write-back leaves the inode with
+the size it had). The VFS asks a file's metadata by the handle its
+cache of names kept (`vfs.Fs.file_meta`), with no node made: so a
+`stat` of a name the cache of names has takes no lock of myfs's at all
+but a spinlock of one object chain.
+
+**Open files.** A node's `File` is listed in its chain under the chain's
+spinlock, with `tree` held shared, and unlisted the same way; a change
+that asks whether an inode is open (myfs's `KeepOpen`, under `tree`
+exclusive) so sees every `File` made before it and none during it. A
+last holder that finds its file an orphan frees it under `change` and
+`tree` exclusive, if the volume still has it on its orphan list and
+no other `File` of it is open.
+
+**Room for writes.** The room the volume has for pages written and not
+yet written back is published after every change and commit
+(`Volume.room_now`), so a `write` keeps room for its pages without a
+lock of the volume.
+
 ## Limits
 
 | What | Limit |
@@ -476,12 +565,10 @@ On the host (`tests/host/myfs_test.zig`, `myfs_damage_test.zig`, in
 
 Each of these is a task in the [roadmap](todo.md#storage-and-filesystems).
 
-- One lock for the whole volume while it is mounted (`myfsfs.zig`): one
-  operation at a time, but for reads of a file's data that the page cache
-  has, which take none; finer locking (per inode, readers in parallel) is
-  later. With four threads a lookup or `stat` took 110 to 140 times
-  Linux's ext4 on 2026-12-01, a `create` 12 to 17 times
-  ([development](development.md#storage-against-linux)).
+- Changes take turns (`myfsfs.zig`, "Locking in the kernel" above):
+  one change or commit at a time, though reads run in parallel with
+  each other and with the commit. A tree locked by node, or a
+  transaction that several changes join, is later.
 - `fallocate` that reserves blocks (today it makes a file longer, sparse).
 - Access times are kept as they were set, not changed by reads (as with
   `noatime`).
