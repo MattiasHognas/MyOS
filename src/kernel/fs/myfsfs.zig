@@ -180,6 +180,13 @@ pub fn mount(device: []const u8, path: []const u8, read_only: bool) MountError!v
     return blockfs.mount(device, path, read_only, open, fsOf);
 }
 
+/// The myfs volume on `dev` opened read-write and kept, in no place of the
+/// VFS (`blockfs.attach`): its `vfs.Fs` in `out`, of which directories are
+/// put here and there (`subtree.zig`): the system's writable state.
+pub fn attach(dev: *const blk.Device, out: *vfs.Fs) MountError!void {
+    return blockfs.attach(dev, dev.name, false, open, fsOf, out);
+}
+
 /// `mount` of a device that need not be in the registry (a test's, a
 /// recorded one), which stays where it is while it is mounted.
 pub fn mountDevice(dev: *const blk.Device, path: []const u8, read_only: bool) MountError!void {

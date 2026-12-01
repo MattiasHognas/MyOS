@@ -152,8 +152,12 @@ registers, so they are saved and restored only when the CPU moves from one
 user thread to another. Read: `src/arch/x86_64/fpu.zig`.
 
 **Files.** A small virtual filesystem layer with filesystems mounted at
-paths: the read-only initrd at the root, the filesystem in memory at
-`/tmp`, and FAT32 and EROFS volumes that `mount(2)` puts at a directory. The mount
+paths: the read-only initrd at the root (or, when the command line names
+them, the system's EROFS image from the disk as the root and the
+directories of its myfs state volume at `/var`, `/home`, `/root` and over
+the image's `/etc`: `src/kernel/fs/sysdisk.zig`, `src/kernel/fs/subtree.zig`),
+the filesystem in memory at `/tmp`, and FAT32, EROFS and myfs volumes that
+`mount(2)` puts at a directory. The mount
 table has eight slots and no lock: each slot has a word that says whether
 it holds a mount and counts the calls using it; a call pins the slot it
 resolves a path to while it is in the filesystem, and `vfs.unmount`

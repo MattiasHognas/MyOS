@@ -135,6 +135,11 @@ pub const kernel = struct {
     pub const fs = struct {
         pub const tarfs = @import("kernel/fs/tarfs.zig");
         pub const tmpfs = @import("kernel/fs/tmpfs.zig");
+        /// A directory of a filesystem as one of its own, over another's
+        /// (`subtree.zig`): the system's writable state over its image.
+        pub const subtree = @import("kernel/fs/subtree.zig");
+        /// The image and the state on a disk, by the command line.
+        pub const sysdisk = @import("kernel/fs/sysdisk.zig");
         /// FAT32 volumes, read (`fat32.zig`) and mounted (`fatfs.zig`).
         pub const fat32 = @import("kernel/fs/fat32.zig");
         pub const fatfs = @import("kernel/fs/fatfs.zig");
@@ -609,10 +614,20 @@ noinline fn initRest() void {
     apic.route(4, apic.IRQ_BASE + 4);
 }
 
+/// The kernel's command line, as the bootloader's configuration gives it
+/// (`cmdline:` in limine.conf); "" if there is none.
+pub fn commandLine() []const u8 {
+    const exec_file: *volatile @TypeOf(exec_file_request) = &exec_file_request;
+    const r = exec_file.response orelse return "";
+    return std.mem.span(r.executable_file.string);
+}
+
 /// The end of boot in a kernel that is not the test kernel: the first
 /// program, then nothing more for the boot thread.
 fn startUserSpace() noreturn {
     keyboard.init();
+    // The system's image and state, if the command line names them.
+    kernel.fs.sysdisk.useAtBoot(commandLine());
     // The first program, which starts the shell and adopts orphans. It
     // keeps its reference for as long as the kernel runs.
     if (process.spawnPath("/sbin/init", .{ .argv = &.{"init"} })) |init| {

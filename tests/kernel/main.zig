@@ -22,6 +22,7 @@ const qemu_exit = @import("qemu_exit");
 const fw_cfg = @import("fw_cfg.zig");
 const helpers = @import("helpers.zig");
 const myfs_cases = @import("myfs_cases.zig");
+const image_cases = @import("image_cases.zig");
 const fat_cases = @import("fat_cases.zig");
 const crash_record = @import("crash_record.zig");
 
@@ -3376,6 +3377,17 @@ fn myfsMemory() TestError!void {
     try expectChecks("myfs in memory", myfs_cases.onThread(myfs_cases.memory));
 }
 
+/// A directory of one filesystem laid over a read-only one of another
+/// (`image_cases.overlay`), and the partitions the command line names
+/// (`image_cases.labels`). The first twice: the heap's caches.
+fn systemImage() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    _ = myfs_cases.onThread(image_cases.overlay);
+    try expectChecks("a directory over an image's", myfs_cases.onThread(image_cases.overlay));
+    try expectChecks("partitions by label", myfs_cases.onThread(image_cases.labels));
+}
+
 /// A file that is read keeps its pages in the cache
 /// (`myfs_cases.cachedReads`). Twice, as `myfsMemory`.
 fn myfsCachedReads() TestError!void {
@@ -3846,6 +3858,18 @@ fn scenarioPersistRead() noreturn {
     qemu_exit.exit(0);
 }
 
+/// Integration-test scenario "image" (`image_cases.zig`): the disk's EROFS
+/// partition as the root and its myfs partition as the system's state,
+/// in two boots on one disk ("image_first", "image_second").
+fn scenarioImage(is_first: bool) noreturn {
+    {
+        const irq = helpers.enableInterrupts();
+        defer helpers.restoreInterrupts(irq);
+        if (is_first) image_cases.first() else image_cases.second();
+    }
+    qemu_exit.exit(0);
+}
+
 /// Entry point of the test kernel, called by `kmain` after boot: run the
 /// scenario the host passed through fw_cfg (`opt/myos/scenario`, default
 /// "tests"). Never returns; every scenario ends by exiting QEMU.
@@ -3881,6 +3905,8 @@ noinline fn pickScenario() void {
     if (std.mem.eql(u8, scenario, "shell")) scenarioShell();
     if (std.mem.eql(u8, scenario, "persist_write")) scenarioPersistWrite();
     if (std.mem.eql(u8, scenario, "persist_read")) scenarioPersistRead();
+    if (std.mem.eql(u8, scenario, "image_first")) scenarioImage(true);
+    if (std.mem.eql(u8, scenario, "image_second")) scenarioImage(false);
     // "bench", or "bench:<name>" for only the benchmarks named so.
     if (std.mem.eql(u8, scenario, "bench")) scenarioBench("");
     if (std.mem.startsWith(u8, scenario, "bench:")) scenarioBench(scenario["bench:".len..]);
@@ -4038,6 +4064,7 @@ fn runCases() noreturn {
         .{ .name = "EROFS: mount(2), the ordinary calls on the volume, a program run from it, umount2 (ring 3)", .func = erofsProgram },
         .{ .name = "EROFS: two processes reading 4 KiB blocks at once ask the disk for one read a block (ring 3)", .func = erofsReaders },
         .{ .name = "myfs: a volume on a disk in memory mounted at /mnt, used through the VFS, an orphan, unmounted and mounted read-only", .func = myfsMemory },
+        .{ .name = "system image: a directory laid over a read-only one, partitions by label, the command line's words", .func = systemImage },
         .{ .name = "myfs: a file that is read has its pages in the cache: read once, not kept twice, written through, cut, removed", .func = myfsCachedReads },
         .{ .name = "myfs: the committer commits after its time and when much is waiting", .func = myfsCommitter },
         .{ .name = "myfs: a failing disk: the error sticks to every fsync, and the last commit mounts again", .func = myfsFailing },

@@ -40,6 +40,10 @@
 #          the page cache, synced and not, with the first boot's block
 #          writes recorded and replayed at every crash point
 #          (tools/crash-replay)
+#   image  boot twice with the same copy of the NVMe disk, its EROFS
+#          partition as the root and its myfs partition as the system's
+#          state (/var, /home, /root, /etc over the image's): the second
+#          boot must find what the first wrote
 #   shell  the system as a user boots it: init starts the shell, and a
 #          session is typed over the serial line (tests/shell/session.txt):
 #          commands, pipelines with Zig and C programs, redirection, line
@@ -494,6 +498,11 @@ boot_scenario() {
             fi
             boot persist_reboot max 1 persist_read "" "$out/persist/disk.img"
             ;;
+        image)
+            boot image max 1 image_first
+            echo "$status" >"$out/image/first-status"
+            boot image_reboot max 1 image_second "" "$out/image/disk.img"
+            ;;
         *) boot "$1" ;;
     esac
 }
@@ -775,6 +784,16 @@ run_scenario() {
                 fail "a crash state of the first boot's writes to the myfs volume is not whole: $(echo "$replayed" | tr '\n' ' ')"
             fi
             ;;
+        image)
+            expect_status 1
+            # (The second boot's log is the one shown if this fails.)
+            local image_first_log="$out/image/serial-clean.log" image_first_status
+            log="$out/image_reboot/serial-clean.log"
+            image_first_status=$(cat "$out/image/first-status" 2>/dev/null || echo none)
+            [[ "$image_first_status" == 1 ]] || fail "the first boot ended with QEMU exit status $image_first_status, expected 1"
+            grep -aqE '^MYOS_IMAGE_FIRST 0$' "$image_first_log" || fail "the first boot on the image: $(grep -a 'MYOS_IMAGE_FIRST' "$image_first_log" || echo nothing) ($image_first_log)"
+            grep -aqE '^MYOS_IMAGE_SECOND 0$' "$log" || fail "the second boot on the image: $(grep -a 'MYOS_IMAGE_SECOND' "$log" || echo nothing)"
+            ;;
         sleep_with_lock)
             expect_status 3
             expect_line '^PANIC: spinlock: assertion failed: blocking with 1 spinlocks held, not 0$'
@@ -806,7 +825,7 @@ run_scenario() {
 }
 
 scenarios=("$@")
-((${#scenarios[@]})) || scenarios=(tests tests_fxsave tests_smp tests_kvm panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist shell)
+((${#scenarios[@]})) || scenarios=(tests tests_fxsave tests_smp tests_kvm panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell)
 boot_short_scenarios "${scenarios[@]}"
 for s in "${scenarios[@]}"; do run_scenario "$s"; done
 

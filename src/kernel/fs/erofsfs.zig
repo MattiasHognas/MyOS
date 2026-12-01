@@ -111,6 +111,12 @@ pub fn mount(device: []const u8, path: []const u8) MountError!void {
     return blockfs.mount(device, path, true, open, fsOf);
 }
 
+/// The EROFS volume on `dev` as the root filesystem (`blockfs.mountRoot`):
+/// the system's image.
+pub fn mountRoot(dev: *const blk.Device) MountError!void {
+    return blockfs.mountRoot(dev, dev.name, true, open, fsOf);
+}
+
 /// Unmount what `mount` (of any filesystem on a block device) put at
 /// `path`.
 pub const unmount = blockfs.unmount;

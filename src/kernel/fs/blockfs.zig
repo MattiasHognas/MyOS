@@ -91,20 +91,64 @@ pub fn mountDevice(dev: *const blk.Device, device: []const u8, path: []const u8,
     startReleaser();
     table_lock.lock();
     defer table_lock.unlock();
+    if (vfs.isMountPoint(path)) return error.Busy;
+    const o = try openInto(dev, device, path, read_only, open);
+    install(o.slot, o.m, fsOf, device, read_only) catch |e| {
+        undo(o.m);
+        return e;
+    };
+}
+
+/// The volume on `dev` as the root filesystem, in place of the one there
+/// is (the archive the kernel was started with): the system's image on
+/// the disk (`docs/todo.md`, 11.6). It stays for good.
+pub fn mountRoot(dev: *const blk.Device, device: []const u8, read_only: bool, open: Open, fsOf: *const fn (m: *Mounted) vfs.Fs) MountError!void {
+    startReleaser();
+    table_lock.lock();
+    defer table_lock.unlock();
+    const o = try openInto(dev, device, "/", read_only, open);
+    installRoot(o.slot, o.m, fsOf, device, read_only);
+}
+
+/// The volume on `dev` opened and kept, in no place of the VFS: its
+/// `vfs.Fs` in `out`, for the caller to put where it wants (directories
+/// of it here and there: `subtree.zig`). It stays for good.
+pub fn attach(dev: *const blk.Device, device: []const u8, read_only: bool, open: Open, fsOf: *const fn (m: *Mounted) vfs.Fs, out: *vfs.Fs) MountError!void {
+    startReleaser();
+    table_lock.lock();
+    defer table_lock.unlock();
+    const o = try openInto(dev, device, "", read_only, open);
+    installNowhere(o.slot, o.m, fsOf, out);
+}
+
+const Opened = struct { slot: *?*Mounted, m: *Mounted };
+
+/// The volume on `dev` opened, with a slot of the table for it (not yet
+/// in it) and `path` as its own: "/" for the root and "" for a volume in
+/// no place, at which nothing is mounted or unmounted by this module.
+/// Under `table_lock`. Its frame, and its callers', are small: the
+/// volume is read under them (deep, on a kernel stack), so what is done
+/// with its `vfs.Fs` is done by functions of their own, after.
+fn openInto(dev: *const blk.Device, device: []const u8, path: []const u8, read_only: bool, open: Open) MountError!Opened {
     var free: ?*?*Mounted = null;
     for (&volumes) |*slot| {
         if (slot.*) |m| {
             if (m.dev == dev) return error.Busy;
         } else if (free == null) free = slot;
     }
-    if (vfs.isMountPoint(path)) return error.Busy;
     const slot = free orelse return error.TooManyMounts;
     const own_path = try heap.allocator.dupe(u8, path);
     errdefer heap.allocator.free(own_path);
     const m = try open(dev, device, read_only);
-    errdefer m.destroy(m);
     m.path = own_path;
-    try install(slot, m, fsOf, device, read_only);
+    return .{ .slot = slot, .m = m };
+}
+
+/// A volume `openInto` gave, let go of.
+noinline fn undo(m: *Mounted) void {
+    const path = m.path;
+    m.destroy(m);
+    heap.allocator.free(path);
 }
 
 /// The volume `m`, opened, put in the VFS and the table. Not inlined: its
@@ -116,12 +160,26 @@ noinline fn install(slot: *?*Mounted, m: *Mounted, fsOf: *const fn (m: *Mounted)
     log.info("{s}: mounted {s} at {s}", .{ device, if (read_only) "read-only" else "read-write", m.path });
 }
 
+noinline fn installRoot(slot: *?*Mounted, m: *Mounted, fsOf: *const fn (m: *Mounted) vfs.Fs, device: []const u8, read_only: bool) void {
+    vfs.mountRoot(fsOf(m));
+    slot.* = m;
+    log.info("{s}: the root, {s}", .{ device, if (read_only) "read-only" else "read-write" });
+}
+
+noinline fn installNowhere(slot: *?*Mounted, m: *Mounted, fsOf: *const fn (m: *Mounted) vfs.Fs, out: *vfs.Fs) void {
+    out.* = fsOf(m);
+    slot.* = m;
+}
+
 pub const UnmountError = error{ NotMounted, Busy };
 
 /// Unmount the volume `mount` put at `path`: `error.Busy` while a file of
 /// it is open or a call is in it. Filesystems the kernel mounted itself
 /// (the root, `/tmp`) are not this module's: `error.NotMounted`.
 pub fn unmount(path: []const u8) UnmountError!void {
+    // (The root stays, and a volume in no place has no path: `mountRoot`,
+    // `attach`.)
+    if (path.len <= 1) return error.NotMounted;
     {
         table_lock.lock();
         defer table_lock.unlock();
