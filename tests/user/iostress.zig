@@ -98,6 +98,8 @@ fn same(data: []const u8, seed: u64, from: u64) bool {
 }
 
 var block: [8192]u8 = undefined;
+/// Where `entries` counts a name nobody asked for.
+var unused: usize = 0;
 
 /// How long the file of round `r` is.
 fn lengthOf(r: u64) u64 {
@@ -106,11 +108,14 @@ fn lengthOf(r: u64) u64 {
 
 /// Entries of the directory at `path` besides "." and "..", or null if
 /// it cannot be listed.
-fn entries(path: [*:0]const u8) ?usize {
+/// The entries of the directory `path` but `.` and `..`, and in `seen` how
+/// many of them were named `want`; null if it cannot be listed.
+fn entries(path: [*:0]const u8, want: []const u8, seen: *usize) ?usize {
     const fd = open(path, O.RDONLY | O.DIRECTORY);
     if (lib.isError(fd)) return null;
     defer _ = lib.close(fd);
     var count: usize = 0;
+    seen.* = 0;
     while (true) {
         const n = lib.syscall(Sys.getdents64, fd, @intFromPtr(&block), block.len);
         if (lib.isError(n)) return null;
@@ -121,6 +126,7 @@ fn entries(path: [*:0]const u8) ?usize {
             if (reclen < 20 or at + reclen > n) return null;
             const name = std.mem.sliceTo(block[at + 19 .. at + reclen], 0);
             if (!std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..")) count += 1;
+            if (std.mem.eql(u8, name, want)) seen.* += 1;
             at += reclen;
         }
     }
@@ -252,8 +258,16 @@ fn worker(dir: [*:0]const u8, w: u64) noreturn {
         fill(block[0..SMALL], seed, 0);
         expect(write(sfd, block[0..SMALL]) == SMALL, 21);
         _ = lib.close(sfd);
-        const there = entries(pathA("{s}/shared", .{dir})) orelse lib.exit(22);
-        expect(there >= 1 and there <= WORKERS * 2, 23);
+        // The listing runs while the others make and remove their files:
+        // those may be listed or not (POSIX), so at most every file the
+        // round could have; but this one is there throughout, and must be
+        // listed exactly once.
+        var mine_buf: [32]u8 = undefined;
+        const mine_name = std.fmt.bufPrint(&mine_buf, "w{d}-r{d}", .{ w, r }) catch lib.exit(250);
+        var seen: usize = 0;
+        const there = entries(pathA("{s}/shared", .{dir}), mine_name, &seen) orelse lib.exit(22);
+        expect(there >= 1 and there <= WORKERS * ROUNDS, 23);
+        expect(seen == 1, 27);
         const next = (w + 1) % WORKERS;
         const nfd = open(pathA("{s}/shared/w{d}-r{d}", .{ dir, next, r }), O.RDONLY);
         if (!lib.isError(nfd)) {
@@ -289,7 +303,7 @@ fn worker(dir: [*:0]const u8, w: u64) noreturn {
     expect(unlink(pathA("{s}/w{d}/f{d}", .{ dir, w, ROUNDS - 2 })) == 0, 40);
     expect(unlink(pathA("{s}/w{d}/f{d}", .{ dir, w, ROUNDS - 1 })) == 0, 41);
     expect(unlink(pathA("{s}/shared/w{d}-r{d}", .{ dir, w, ROUNDS - 1 })) == 0, 42);
-    expect(entries(pathA("{s}/w{d}", .{ dir, w })) == 0, 43);
+    expect(entries(pathA("{s}/w{d}", .{ dir, w }), "", &unused) == 0, 43);
     expect(rmdir(pathA("{s}/w{d}", .{ dir, w })) == 0, 44);
     lib.exit(0);
 }
@@ -320,9 +334,9 @@ pub fn main() noreturn {
     }
     expect(failed == 0, failed);
     // Nothing is left.
-    expect(entries(pathA("{s}/shared", .{dir})) == 0, 106);
+    expect(entries(pathA("{s}/shared", .{dir}), "", &unused) == 0, 106);
     expect(rmdir(pathA("{s}/shared", .{dir})) == 0, 107);
-    expect(entries(dir) == 0, 108);
+    expect(entries(dir, "", &unused) == 0, 108);
     expect(rmdir(dir) == 0, 109);
     lib.exit(0);
 }

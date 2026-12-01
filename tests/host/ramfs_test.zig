@@ -157,6 +157,29 @@ test "ramfs: a removed file lives while it is open" {
     try testing.expectEqualStrings("another", try readAll(&fs, "/temp", &buf));
 }
 
+test "ramfs: a listing changed under it lists what is there throughout exactly once" {
+    var fs = newFs();
+    defer fs.deinit();
+    // Ten that go, then ten that stay.
+    var path_buf: [32]u8 = undefined;
+    for (0..10) |i| try put(&fs, try std.fmt.bufPrint(&path_buf, "/go{d}", .{i}), "g");
+    for (0..10) |i| try put(&fs, try std.fmt.bufPrint(&path_buf, "/stay{d}", .{i}), "s");
+    // Each one that goes is removed right after it is listed (with a
+    // table that moved its last entry into the hole, a staying entry not
+    // yet listed jumped behind the cursor and was never listed), and from
+    // the fifth step on a new one is made, which may be listed or not.
+    var seen: [10]u8 = @splat(0);
+    var cookie: u64 = 0;
+    var name_buf: [32]u8 = undefined;
+    var step: usize = 0;
+    while (fs.next("/", &cookie, &name_buf)) |e| : (step += 1) {
+        if (std.mem.startsWith(u8, e.name, "stay")) seen[try std.fmt.parseInt(usize, e.name[4..], 10)] += 1;
+        if (std.mem.startsWith(u8, e.name, "go")) try fs.unlink(try std.fmt.bufPrint(&path_buf, "/{s}", .{e.name}));
+        if (step >= 5 and step < 30) try put(&fs, try std.fmt.bufPrint(&path_buf, "/new{d}", .{step}), "n");
+    }
+    for (seen) |n| try expectEqual(@as(u8, 1), n);
+}
+
 test "ramfs: directories" {
     var fs = newFs();
     defer fs.deinit();

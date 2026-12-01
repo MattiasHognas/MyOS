@@ -45,7 +45,13 @@ pub const Info = struct { kind: Kind, size: u64 };
 pub fn RamFs(comptime Blocks: type) type {
     return struct {
         gpa: std.mem.Allocator,
+        /// In the order they were made (`Entry.seq`): a name is only ever
+        /// appended, and removed with the order kept, so that a listing
+        /// (`next`) can go on from where it was while others change the
+        /// directory.
         entries: std.ArrayListUnmanaged(Entry) = .empty,
+        /// The `seq` the next entry gets.
+        next_seq: u64 = 1,
         /// Blocks all files hold together, and how many they may.
         blocks_used: usize = 0,
         blocks_max: usize,
@@ -80,6 +86,9 @@ pub fn RamFs(comptime Blocks: type) type {
         const Entry = struct {
             /// Owned. Not "/": the root is not in the table.
             path: []u8,
+            /// When it was made, counted from 1: what a listing's cookie
+            /// says it has passed. Never reused; a rename keeps it.
+            seq: u64 = 0,
             /// Null for a directory or a FIFO.
             file: ?*File,
             /// For a FIFO (a named pipe, `mkfifo`): the number its owner
@@ -139,10 +148,11 @@ pub fn RamFs(comptime Blocks: type) type {
 
         fn addEntry(self: *Self, path: []const u8, file: ?*File) Error!void {
             const copy = self.gpa.dupe(u8, path) catch return error.NoSpace;
-            self.entries.append(self.gpa, .{ .path = copy, .file = file }) catch {
+            self.entries.append(self.gpa, .{ .path = copy, .file = file, .seq = self.next_seq }) catch {
                 self.gpa.free(copy);
                 return error.NoSpace;
             };
+            self.next_seq += 1;
         }
 
         /// The file at `path`, with one more holder (`release` it).
@@ -311,7 +321,7 @@ pub fn RamFs(comptime Blocks: type) type {
             const i = self.find(path) orelse return error.NotFound;
             const e = self.entries.items[i];
             if (e.isDir()) return error.IsDirectory;
-            _ = self.entries.swapRemove(i);
+            _ = self.entries.orderedRemove(i); // the order is what `next` goes by
             self.gpa.free(e.path);
             self.dropEntry(e); // a FIFO's pipe is its owner's
             self.trim();
@@ -342,7 +352,7 @@ pub fn RamFs(comptime Blocks: type) type {
             const i = self.find(path) orelse return error.NotFound;
             if (!self.entries.items[i].isDir()) return error.NotDirectory;
             if (self.hasChildren(path)) return error.NotEmpty;
-            self.gpa.free(self.entries.swapRemove(i).path);
+            self.gpa.free(self.entries.orderedRemove(i).path);
             self.trim();
         }
 
@@ -398,10 +408,24 @@ pub fn RamFs(comptime Blocks: type) type {
         /// The entry of the directory `dir` after the place `cookie` stands
         /// for (0: the first), which is moved past it; null at the end.
         /// The name is in `name_buf`; a name that does not fit is left out.
+        ///
+        /// The cookie is the `seq` of the last entry passed, not a place in
+        /// the table, so a listing that others change between its calls
+        /// (as `getdents` is) lists every entry that is there throughout
+        /// exactly once, as POSIX asks; one made or removed meanwhile may
+        /// be listed or not (Linux's tmpfs keeps a cursor for the same).
         pub fn next(self: *const Self, dir: []const u8, cookie: *u64, name_buf: []u8) ?struct { name: []const u8, kind: Kind } {
-            while (cookie.* < self.entries.items.len) {
-                const e = self.entries.items[@intCast(cookie.*)];
-                cookie.* += 1;
+            const items = self.entries.items;
+            // The first entry made after the cookie: the table is in the
+            // order of `seq`.
+            var lo: usize = 0;
+            var hi: usize = items.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (items[mid].seq <= cookie.*) lo = mid + 1 else hi = mid;
+            }
+            for (items[lo..]) |e| {
+                cookie.* = e.seq;
                 if (!isBelow(e.path, dir)) continue;
                 const name = e.path[(if (dir.len == 1) 1 else dir.len + 1)..];
                 if (std.mem.indexOfScalar(u8, name, '/') != null or name.len > name_buf.len) continue;
