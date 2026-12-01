@@ -690,3 +690,152 @@ pub fn persistRead() void {
     var line: [64]u8 = undefined;
     serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_READ {d}\n", .{code}) catch unreachable);
 }
+
+// ---------------------------------------------------------------------
+// A file in pieces, read ahead by its extents (`myfsfs.objectAhead`) or
+// by its chain (`fatfs.objectAhead`)
+
+const PIECES_BLOCKS = 512;
+
+const fatfs = kernel_root.kernel.fs.fatfs;
+
+/// The volume the files in pieces are on: the test disk's myfs partition,
+/// or its FAT32 one.
+var pieces_on_fat = false;
+
+noinline fn piecesMount() bool {
+    if (pieces_on_fat) fatfs.mount("nvme0n1p2", "/mnt", false) catch return false else myfsfs.mount("nvme0n1p4", "/mnt", false) catch return false;
+    return true;
+}
+
+noinline fn piecesUnmount() bool {
+    if (pieces_on_fat) fatfs.unmount("/mnt") catch return false else myfsfs.unmount("/mnt") catch return false;
+    return true;
+}
+
+/// What the disk was asked for a file read cold: requests, and blocks
+/// read ahead. (Not locals of the functions below: a volume is mounted
+/// and read under them, deep.)
+const ColdRead = struct { requests: u64 = 0, ahead: u64 = 0 };
+var cold_whole: ColdRead = .{};
+var cold_pieces: ColdRead = .{};
+var cold_odd: ColdRead = .{};
+
+noinline fn diskAsked() ColdRead {
+    const s = pagecache.stats();
+    return .{ .requests = s.read_requests, .ahead = s.readahead_pages };
+}
+
+/// The file at `path` (`PIECES_BLOCKS` blocks, block `i` full of the byte
+/// `i`) read from its start: whether it is as written; what the disk was
+/// asked for it in `out`.
+noinline fn readWhole512(path: []const u8, out: *ColdRead) bool {
+    const n = vfs.lookup(path) orelse return false;
+    defer vfs.release(&n);
+    const before = diskAsked();
+    const piece = big[0 .. 64 * 1024];
+    var at: usize = 0;
+    while (at < PIECES_BLOCKS * 4096) : (at += piece.len) {
+        if ((vfs.readChecked(&n, at, piece) catch return false) != piece.len) return false;
+        for (0..piece.len / 4096) |i| {
+            const want: u8 = @truncate(at / 4096 + i);
+            if (piece[i * 4096] != want or piece[i * 4096 + 4095] != want) return false;
+        }
+    }
+    const after = diskAsked();
+    out.* = .{ .requests = after.requests - before.requests, .ahead = after.ahead - before.ahead };
+    return true;
+}
+
+/// `readWhole512` with nothing of the volume in memory.
+fn coldRead(path: []const u8, out: *ColdRead) bool {
+    if (!piecesUnmount()) return false;
+    _ = pagecache.dropAll();
+    if (!piecesMount()) return false;
+    return readWhole512(path, out);
+}
+
+noinline fn writeBlocks(path: []const u8, first: usize, count: usize, fill: ?usize) bool {
+    const node = vfs.lookup(path) orelse (vfs.create(path) catch return false);
+    defer vfs.release(&node);
+    const block = read_buf[0..4096];
+    for (first..first + count) |i| {
+        @memset(block, @truncate(fill orelse i));
+        if ((vfs.write(&node, i * 4096, block) catch return false) != 4096) return false;
+    }
+    return true;
+}
+
+/// Three files of 2 MiB on the test disk's volume: one written in one go;
+/// one in pieces of 16 blocks with 128 blocks of another file after each;
+/// one block by block in turns with another, so it has every other block.
+/// Each read from its start, cold: the one in pieces is read ahead as far
+/// as the file goes and in a request or two a piece, where the device's
+/// look for sequences read on past each piece (193 requests and 1920
+/// blocks for its 512, measured before); the one of single blocks is not
+/// read a request a block. For `onThread`.
+pub fn readAheadByFile() u32 {
+    pieces_on_fat = false;
+    return readAheadChecks();
+}
+
+/// The same on the FAT32 volume, whose chains are what the extents are
+/// there (`fatfs.objectAhead`); without the file of every other block
+/// (its clusters are an eighth of a page: every page of the device holds
+/// some of both files).
+pub fn readAheadByFileFat() u32 {
+    pieces_on_fat = true;
+    defer pieces_on_fat = false;
+    return readAheadChecks();
+}
+
+fn readAheadChecks() u32 {
+    if (!piecesMount()) return 1;
+    var failed = piecesMade();
+    if (failed == 0) failed = piecesRead();
+    piecesGone();
+    if (!piecesUnmount()) return 60;
+    _ = pagecache.dropAll();
+    return failed;
+}
+
+noinline fn piecesGone() void {
+    vfs.unlink("/mnt/whole") catch {};
+    vfs.unlink("/mnt/pieces") catch {};
+    vfs.unlink("/mnt/filler") catch {};
+    vfs.unlink("/mnt/odd") catch {};
+    vfs.unlink("/mnt/even") catch {};
+}
+
+fn piecesMade() u32 {
+    if (!writeBlocks("/mnt/whole", 0, PIECES_BLOCKS, null)) return 3;
+    for (0..PIECES_BLOCKS / 16) |p| {
+        if (!writeBlocks("/mnt/pieces", p * 16, 16, null)) return 6;
+        if (!writeBlocks("/mnt/filler", p * 128, 128, 0)) return 7;
+    }
+    if (!pieces_on_fat) {
+        for (0..PIECES_BLOCKS) |i| {
+            if (!writeBlocks("/mnt/odd", i, 1, null) or !writeBlocks("/mnt/even", i, 1, null)) return 10;
+        }
+    }
+    vfs.syncAt("/mnt") catch return 11;
+    return 0;
+}
+
+fn piecesRead() u32 {
+    if (!coldRead("/mnt/whole", &cold_whole)) return 20;
+    if (!coldRead("/mnt/pieces", &cold_pieces)) return 21;
+    // (The volume's own blocks are read too: a FAT's table and its
+    // directories are more of them.)
+    const own: u64 = if (pieces_on_fat) 192 else 64;
+    if (cold_whole.ahead > PIECES_BLOCKS + own or cold_whole.requests > 48 + own / 4) return 30;
+    // In pieces: its blocks and no others, a request or two a piece.
+    if (cold_pieces.ahead > PIECES_BLOCKS + own) return 31;
+    if (cold_pieces.requests > 3 * (PIECES_BLOCKS / 16) + own / 4) return 32;
+    if (pieces_on_fat) return 0;
+    if (!coldRead("/mnt/odd", &cold_odd)) return 22;
+    // Every other block: with the blocks between, in a few requests.
+    if (cold_odd.ahead > 2 * PIECES_BLOCKS + 64) return 33;
+    if (cold_odd.requests > PIECES_BLOCKS / 4) return 34;
+    return 0;
+}

@@ -123,6 +123,15 @@ pub const Fs = struct {
     /// `seen` was taken: a holder found since may have written to it),
     /// take it out of the list and say true; else say false.
     forget: *const fn (fo: *FileObject, failed: bool, seen: u64) bool,
+    /// The file is being read in sequence and its pages `first .. first +
+    /// n` are likely next (`pagecache_core.Backing.Ops.ahead`): the
+    /// filesystem, which knows where on the device they lie, has those
+    /// blocks read ahead (`pagecache.prefetch`), and sets
+    /// `FileObject.ahead_end`. Called by the reader, no lock held; it
+    /// should not wait for the filesystem's lock. Null: the file's pages
+    /// are read ahead as the device sees its blocks read, in the
+    /// device's order.
+    ahead: ?*const fn (fo: *FileObject, first: u64, n: u64) void = null,
 };
 
 /// A file's object (see the top of the file).
@@ -157,6 +166,13 @@ pub const FileObject = struct {
     /// It was mapped shared at some time: it may have dirty pages to
     /// write back. The filesystem's, under its lock.
     mapped: bool = false,
+    /// Where the file is read in sequence (`Fs.ahead`): the file's own
+    /// read-ahead, by its pages, wherever its blocks are on the device.
+    ra: core.Readahead = .{},
+    /// The pages before this one have had their blocks read ahead, or
+    /// asked for: a page filled below it finds its block ready, and its
+    /// read says nothing to the device's own look for sequences.
+    ahead_end: std.atomic.Value(u64) = .init(0),
 };
 
 /// The mappers of every object, and each process's objects
@@ -169,7 +185,7 @@ var mappers_lock: Mutex = .{};
 pub fn create(fs: *const Fs, file: *const vfs.Node, key: u64, size: u64) ?*FileObject {
     const fo = heap.allocator.create(FileObject) catch return null;
     fo.* = .{ .fs = fs, .file = file.*, .key = key, .size = .init(size) };
-    fo.obj = .{ .backing = .{ .ctx = fo, .ops = &backing_ops }, .volume = &fo.volume, .by_writers = false, .is_file = true };
+    fo.obj = .{ .backing = .{ .ctx = fo, .ops = &backing_ops }, .volume = &fo.volume, .by_writers = false, .is_file = true, .readahead = &fo.ra };
     vfs.retain(&fo.file);
     return fo;
 }
@@ -292,7 +308,12 @@ pub fn writeBack(fo: *FileObject) vfs.Error!void {
 // ---------------------------------------------------------------------
 // The object as the cache sees it
 
-const backing_ops: core.Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .size = backingSize, .unmap = unmapPage };
+const backing_ops: core.Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .size = backingSize, .unmap = unmapPage, .ahead = aheadPages };
+
+fn aheadPages(ctx: *anyopaque, first: u64, n: u64) void {
+    const fo = objectOf(ctx);
+    if (fo.fs.ahead) |f| f(fo, first, n);
+}
 
 fn objectOf(ctx: *anyopaque) *FileObject {
     return @ptrCast(@alignCast(ctx));

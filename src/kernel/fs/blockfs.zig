@@ -263,6 +263,11 @@ pub fn diskFlush(ctx: *const anyopaque) error{Io}!void {
 pub const Cached = struct {
     inner: *const blk.Device,
     obj: *pagecache.Object,
+    /// The reads now are of blocks a file's read-ahead has had made ready
+    /// (`filemap.Fs.ahead`): not looked at for a sequence on the device,
+    /// which would read on past the file's piece. The volume's, under
+    /// its lock, around such reads.
+    quiet: bool = false,
 
     const dev_ops: blk.Ops = .{ .read = devRead, .write = devWrite, .flush = devFlush };
     const read_only_ops: blk.Ops = .{ .read = devRead, .flush = devFlush };
@@ -279,7 +284,7 @@ pub const Cached = struct {
     /// rest read (and read ahead) by the I/O threads.
     fn devRead(ctx: *anyopaque, lba: u64, _: u32, buf: []u8) blk.Error!void {
         const c = of(ctx);
-        const n = pagecache.read(c.obj, lba * c.inner.block_size, buf) catch return error.Io;
+        const n = (if (c.quiet) pagecache.readPlain(c.obj, lba * c.inner.block_size, buf) else pagecache.read(c.obj, lba * c.inner.block_size, buf)) catch return error.Io;
         if (n != buf.len) return error.Io;
     }
 

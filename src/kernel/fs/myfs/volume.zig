@@ -1145,6 +1145,28 @@ pub const Volume = struct {
         return v.readFileBlock(ino, fb, buf);
     }
 
+    /// A piece of a file on the volume: `count` blocks from `start`.
+    pub const Piece = struct { start: u64, count: u64 };
+
+    /// Where file blocks `fb` and after of the file `ino` lie on the
+    /// volume, as far as they are next to each other there (through
+    /// extents that follow one another) and at most `max` blocks. Null
+    /// for a hole, or past the file's last block. For a caller that reads
+    /// a file ahead: the blocks to have ready, wherever they are.
+    pub fn pieceOf(v: *Volume, ino: u64, fb: u64, max: u64) Error!?Piece {
+        try v.readable();
+        var loc: Located = undefined;
+        var piece: Piece = .{ .start = 0, .count = 0 };
+        while (piece.count < max) {
+            if (!try v.findExtent(ino, fb + piece.count, &loc)) break;
+            const k = fb + piece.count - loc.fstart;
+            const at = loc.ext.start + k;
+            if (piece.count == 0) piece.start = at else if (at != piece.start + piece.count) break;
+            piece.count += @min(loc.ext.count - k, max - piece.count);
+        }
+        return if (piece.count == 0) null else piece;
+    }
+
     /// The volume's block the last read of a file's block came from, if
     /// one has since `takeDataBlockRead` was last asked: for a caller
     /// that keeps the file's data itself (the kernel's cache of the

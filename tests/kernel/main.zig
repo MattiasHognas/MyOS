@@ -3420,6 +3420,16 @@ fn myfsParallel() TestError!void {
     try expectChecks("myfs from several threads", myfs_cases.onThread(myfs_cases.parallel));
 }
 
+/// A file in pieces on the disk is read ahead by its extents, or by its
+/// chain on FAT32 (`myfs_cases.readAheadByFile`, `readAheadByFileFat`).
+fn myfsReadAhead() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("myfs read-ahead by file", myfs_cases.onThread(myfs_cases.readAheadByFile));
+    try expectChecks("FAT32 read-ahead by file", myfs_cases.onThread(myfs_cases.readAheadByFileFat));
+    try marksIntact();
+}
+
 /// The test disk's myfs partition through NVMe; the GPT's marks stay.
 fn myfsNvme() TestError!void {
     const irq = helpers.enableInterrupts();
@@ -4138,6 +4148,7 @@ fn runCases() noreturn {
         .{ .name = "myfs: a failing disk: the error sticks to every fsync, and the last commit mounts again", .func = myfsFailing },
         .{ .name = "myfs: four threads on several CPUs, in directories of their own and one they share", .func = myfsParallel },
         .{ .name = "myfs: the test disk's volume through NVMe, written, unmounted, read again", .func = myfsNvme },
+        .{ .name = "myfs, FAT32: a file in pieces is read ahead by its extents or its chain, as far as the file goes", .func = myfsReadAhead },
         .{ .name = "myfs: /test/tmp, the body every writable filesystem runs, on the volume at /mnt (ring 3)", .func = myfsTmpProgram },
         .{ .name = "file mappings: a mapped file larger than the page cache may be, its pages taken back out of the mapping (ring 3)", .func = mappedReclaim },
         .{ .name = "I/O stress: eight processes on every CPU writing, reading, renaming, mapping and removing files on /tmp, myfs and FAT32 (ring 3)", .func = ioStress },

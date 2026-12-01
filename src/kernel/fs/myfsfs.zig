@@ -1051,7 +1051,52 @@ fn mapObject(node: *const vfs.Node) vfs.Error!vfs.Node {
     return filemap.node(fo);
 }
 
-const object_fs: filemap.Fs = .{ .read = objectRead, .write = objectWrite, .forget = objectForget };
+const object_fs: filemap.Fs = .{ .read = objectRead, .write = objectWrite, .forget = objectForget, .ahead = objectAhead };
+
+/// Pieces of a file at most this many blocks apart are read ahead as one.
+const AHEAD_GAP = 16;
+
+/// `filemap.Fs.ahead`: the file is read in sequence, and its pages `first
+/// .. first + n` are likely next. The blocks they lie in are read ahead
+/// as the device's pages, piece by piece wherever the file's extents put
+/// them: a file in pieces (written beside others, or as the volume
+/// filled) is read ahead as far as the file goes and no further, where
+/// the device's own look for sequences reads on past the end of each
+/// piece and starts small again at the next (a file in pieces of 16
+/// blocks took seven times as long to read cold as one in a piece, with
+/// four times its blocks read: measured 2026-12-01). Linux reads ahead
+/// by file too (`file_ra_state`). If the volume is busy, not this
+/// time: the reader does not wait for it.
+fn objectAhead(fo: *filemap.FileObject, first: u64, n: u64) void {
+    const f = fileOf(&fo.file);
+    const v = f.vol;
+    if (!v.common.lock.tryLock()) return;
+    defer v.common.lock.unlock();
+    var at = first;
+    const end = first + n;
+    // Pieces a few blocks apart are read as one request, with what lies
+    // between them: a request costs more than the blocks (a file written
+    // block by block beside another has every other block; so read, it
+    // is one request a window, not one a block).
+    var from: u64 = 0;
+    var to: u64 = 0;
+    while (at < end) {
+        const piece = (v.vol.pieceOf(f.ino, at, end - at) catch break) orelse {
+            at += 1; // a hole: nothing to read
+            continue;
+        };
+        if (to != from and piece.start >= to and piece.start - to <= AHEAD_GAP) {
+            to = piece.start + piece.count;
+        } else {
+            if (to != from) pagecache.prefetch(v.cached.obj, from, to - from);
+            from = piece.start;
+            to = piece.start + piece.count;
+        }
+        at += piece.count;
+    }
+    if (to != from) pagecache.prefetch(v.cached.obj, from, to - from);
+    if (at > fo.ahead_end.load(.monotonic)) fo.ahead_end.store(at, .release);
+}
 
 /// `filemap.Fs.read`: a page of the file, zeroes past its end.
 fn objectRead(fo: *filemap.FileObject, offset: u64, buf: []u8) filemap.IoError!void {
@@ -1073,6 +1118,11 @@ fn objectRead(fo: *filemap.FileObject, offset: u64, buf: []u8) filemap.IoError!v
         return;
     }
     _ = v.vol.takeDataBlockRead();
+    // (A block the file's own read-ahead had made ready: its read says
+    // nothing to the device's look for sequences, which would read on
+    // past the file's piece.)
+    v.cached.quiet = offset / myfs.BLOCK < fo.ahead_end.load(.acquire);
+    defer v.cached.quiet = false;
     v.vol.readBlockOfFile(f.ino, offset / myfs.BLOCK, buf[0..myfs.BLOCK]) catch |e| {
         _ = toVfs(v, e) catch {};
         return error.Io;

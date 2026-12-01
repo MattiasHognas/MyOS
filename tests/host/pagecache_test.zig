@@ -1529,3 +1529,79 @@ test "a cache full of files' dirty pages: a device's object goes past the bound,
     c.discard(&dev);
     try expectEqual(0, c.env.pages);
 }
+
+// ---- A file read ahead by its own pages (`Backing.Ops.ahead`, `prefetch`, `readPlain`)
+
+var ahead_cache: ?*Cache = null;
+var ahead_dev: ?*pc.Object = null;
+var ahead_calls: usize = 0;
+var ahead_last: pc.Readahead.Window = .{ .first = 0, .n = 0 };
+
+/// A "file" of 12 pages whose page `i` is the "device's" page `11 - i`:
+/// in pieces, last first.
+fn aheadWhere(index: u64) u64 {
+    return 11 - index;
+}
+
+fn aheadHook(_: *anyopaque, first: u64, n: u64) void {
+    ahead_calls += 1;
+    ahead_last = .{ .first = first, .n = n };
+    for (first..first + n) |i| ahead_cache.?.prefetch(ahead_dev.?, aheadWhere(i), 1);
+}
+
+fn aheadReadPage(_: *anyopaque, index: u64, page: *pc.Page) pc.IoError!void {
+    const n = ahead_cache.?.readPlain(ahead_dev.?, aheadWhere(index) * PAGE, page) catch return error.Io;
+    if (n != PAGE) return error.Io;
+}
+
+fn aheadSize(_: *anyopaque) u64 {
+    return 12 * PAGE;
+}
+
+const ahead_ops: pc.Backing.Ops = .{ .read_page = aheadReadPage, .size = aheadSize, .ahead = aheadHook };
+
+test "a file read in sequence has its pages' blocks read ahead where they are, and the device reads nothing else" {
+    var c = newCache(.{ .max_pages = 64 });
+    var disk: Fake = .{ .size = 12 * PAGE };
+    pattern(&disk.medium, 4);
+    var vol: pc.Volume = .{};
+    var dev_ra: pc.Readahead = .{};
+    var dev: pc.Object = .{ .backing = disk.runBacking(), .volume = &vol, .readahead = &dev_ra };
+    var file_ra: pc.Readahead = .{};
+    var marker: u8 = 0;
+    var file: pc.Object = .{ .backing = .{ .ctx = &marker, .ops = &ahead_ops }, .volume = &vol, .by_writers = false, .is_file = true, .readahead = &file_ra };
+    ahead_cache = &c;
+    ahead_dev = &dev;
+    ahead_calls = 0;
+    var buf: [PAGE]u8 = undefined;
+    // The first read: nothing yet. The second in a row: the window after it.
+    _ = try c.read(&file, 0, &buf);
+    try expectEqualSlices(u8, disk.medium[11 * PAGE ..][0..PAGE], &buf);
+    try expectEqual(0, ahead_calls);
+    _ = try c.read(&file, PAGE, &buf);
+    try expectEqual(1, ahead_calls);
+    try expectEqual(pc.Readahead.Window{ .first = 2, .n = 4 }, ahead_last);
+    // The window's blocks are the device's pages now, wherever they are,
+    // and no others: the reads of the file's blocks, going down the
+    // device, opened no window of the device's own.
+    for ([_]u64{ 9, 8, 7, 6 }) |p| try expectEqual(pc.State.clean, c.stateOf(&dev, p).?);
+    for ([_]u64{ 5, 4, 0 }) |p| try expectEqual(@as(?pc.State, null), c.stateOf(&dev, p));
+    const read_before = disk.reads + disk.read_requests;
+    for (2..6) |i| {
+        _ = try c.read(&file, i * PAGE, &buf);
+        try expectEqualSlices(u8, disk.medium[aheadWhere(i) * PAGE ..][0..PAGE], &buf);
+    }
+    // Reading on opened the next windows; every page came from memory or
+    // from a block read ahead.
+    try expect(ahead_calls >= 2);
+    for (6..12) |i| _ = try c.read(&file, i * PAGE, &buf);
+    try expect(disk.reads + disk.read_requests <= read_before + 8);
+    // Read again from the start, all of it in the cache: nothing is asked.
+    const calls = ahead_calls;
+    for (0..12) |i| _ = try c.read(&file, i * PAGE, &buf);
+    try expectEqual(calls, ahead_calls);
+    try expect(c.consistent());
+    c.discard(&file);
+    c.discard(&dev);
+    try expectEqual(0, c.env.pages);
+}

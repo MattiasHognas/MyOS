@@ -712,6 +712,46 @@ pub const Volume = struct {
         return n;
     }
 
+    /// Where the walk along a chain is (`clusterAt`, `step`): for a caller
+    /// that walks ahead of a reader (`pieceOf`) and puts the walk back
+    /// where the reader left it, so the reader goes on from there and does
+    /// not walk its chain from the start again.
+    pub const Walk = struct { hint: Hint, run_cur: ?usize };
+
+    pub fn walkNow(v: *const Volume) Walk {
+        return .{ .hint = v.hint, .run_cur = v.run_cur };
+    }
+
+    /// (The run the walk was in may have been given to another meanwhile:
+    /// `step` looks at it before it adds to it.)
+    pub fn walkBack(v: *Volume, w: Walk) void {
+        v.hint = w.hint;
+        v.run_cur = w.run_cur;
+    }
+
+    /// A piece of a chain on the volume: `clusters` clusters from the one
+    /// whose first sector is `sector`.
+    pub const Piece = struct { sector: u64, clusters: u32 };
+
+    /// Where the clusters at positions `index` and after of the chain from
+    /// `start` lie, as far as they follow one another on the volume and at
+    /// most `max` of them. Null if the chain ends before `index`. For a
+    /// caller that reads a file ahead: the sectors to have ready, wherever
+    /// the chain goes. The walk is left at the end of the piece, so the
+    /// next piece is asked for at no cost.
+    pub fn pieceOf(v: *Volume, start: u32, index: u32, max: u32) Error!?Piece {
+        if (max == 0) return null;
+        const first = (try v.clusterAt(start, index)) orelse return null;
+        var last = first;
+        var n: u32 = 1;
+        while (n < max) : (n += 1) {
+            const next = (try v.step()) orelse break;
+            if (next != last + 1) break;
+            last = next;
+        }
+        return .{ .sector = v.clusterSector(first), .clusters = n };
+    }
+
     /// Read up to `buf.len` bytes at `offset` of the file of `size` bytes
     /// whose chain starts at `start`. Returns the bytes read: 0 at or past
     /// the end. `error.Damaged` if the chain is not as long as the size

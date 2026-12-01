@@ -126,6 +126,17 @@ pub const Backing = struct {
         /// thread that may sleep. Null: its pages are in no page table
         /// this could find.
         unmap: ?*const fn (ctx: *anyopaque, index: u64) Unmapped = null,
+        /// The object is being read in sequence (`Object.readahead`), and
+        /// its pages `first .. first + n` are likely to be read next. For
+        /// an object whose pages are filled one at a time from somewhere
+        /// else (a file's, through its filesystem, from the device's
+        /// blocks): it has that somewhere made ready (the blocks the pages
+        /// lie in read ahead, wherever on the device they are:
+        /// `Cache.prefetch`). Called without the cache's lock, by the
+        /// reader; it should not wait for anything the reader could do
+        /// without. Null: the cache reads the object's own pages ahead
+        /// (an object read in runs).
+        ahead: ?*const fn (ctx: *anyopaque, first: u64, n: u64) void = null,
         /// Fill `pages` with the object's pages from `first` on, as one
         /// request (what is past the end reads as zeroes). Null: the
         /// object is read a page at a time, on the reader's own stack.
@@ -1352,17 +1363,21 @@ pub fn Cache(comptime Env: type) type {
         /// object goes; returns how many. An error after some bytes were
         /// read returns those.
         pub fn read(c: *Self, o: *Object, offset: u64, buf: []u8) Error!usize {
+            // (First, and not under the read itself: both go deep.)
+            if (o.readahead != null and buf.len != 0) c.lookAhead(o, offset, buf.len);
+            return c.readPlain(o, offset, buf);
+        }
+
+        /// `read` that is not looked at for a sequence, and reads nothing
+        /// ahead: for a reader that has had what it will read made ready
+        /// itself (`prefetch`), whose reads say nothing about what comes
+        /// next on this object (a file's blocks, in the file's order).
+        pub fn readPlain(c: *Self, o: *Object, offset: u64, buf: []u8) Error!usize {
             const size = o.size();
             if (offset >= size) return 0;
             const n: usize = @intCast(@min(buf.len, size - offset));
             if (n == 0) return 0;
             const end_page = pagesIn(offset + n);
-            if (o.readahead) |ra| {
-                const held = c.env.lock();
-                defer c.env.unlock(held);
-                const first = offset / PAGE_SIZE;
-                if (ra.access(first, end_page - first, pagesIn(size), MAX_READ_RUN)) |w| c.readAhead(held, o, w);
-            }
             var done: usize = 0;
             while (done < n) {
                 const pos = offset + done;
@@ -1381,6 +1396,45 @@ pub fn Cache(comptime Env: type) type {
                 done += len;
             }
             return n;
+        }
+
+        /// Have the pages `first .. first + n` of `o` read, as far as the
+        /// object goes and the cache does not have them, by requests
+        /// nobody waits for (as many as there are free requests and room
+        /// for). For an object read in runs.
+        pub fn prefetch(c: *Self, o: *Object, first: u64, n: u64) void {
+            const end = pagesIn(o.size());
+            if (first >= end or n == 0 or o.backing.ops.read_pages == null) return;
+            const held = c.env.lock();
+            defer c.env.unlock(held);
+            c.readAhead(held, o, .{ .first = first, .n = @min(n, end - first) });
+        }
+
+        /// A read of `len` bytes of `o` from `offset`, which has a read-ahead
+        /// table: if it carries a sequence on and a
+        /// window opens, the window is read ahead (an object read in
+        /// runs), or the object is told (`Backing.Ops.ahead`), without
+        /// the lock. A function of its own: the read goes deep after it.
+        noinline fn lookAhead(c: *Self, o: *Object, offset: u64, len: usize) void {
+            const size = o.size();
+            if (offset >= size) return;
+            const first = offset / PAGE_SIZE;
+            const last = pagesIn(offset + @min(len, size - offset));
+            var from: u64 = 0;
+            var to: u64 = 0;
+            {
+                const held = c.env.lock();
+                defer c.env.unlock(held);
+                const w = o.readahead.?.access(first, last - first, pagesIn(size), MAX_READ_RUN) orelse return;
+                if (o.backing.ops.ahead == null) return c.readAhead(held, o, w);
+                // Of the window, from the first page the cache does not
+                // have to the last: what it has needs nothing made ready.
+                from = w.first;
+                to = w.first + w.n;
+                while (from < to and c.find(o, from) != null) from += 1;
+                while (to > from and c.find(o, to - 1) != null) to -= 1;
+            }
+            if (to > from) o.backing.ops.ahead.?(o.backing.ctx, from, to - from);
         }
 
         /// `read` of bytes within one page of `o`, only if that page is in

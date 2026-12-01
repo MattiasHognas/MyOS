@@ -949,7 +949,55 @@ fn uncacheAll(m: *blockfs.Mounted) void {
     while (it) |f| : (it = f.next) uncache(f);
 }
 
-const object_fs: filemap.Fs = .{ .read = objectRead, .write = objectWrite, .forget = objectForget };
+const object_fs: filemap.Fs = .{ .read = objectRead, .write = objectWrite, .forget = objectForget, .ahead = objectAhead };
+
+/// Pieces of a chain at most this many pages apart on the device are read
+/// ahead as one request.
+const AHEAD_GAP = 16;
+
+/// `filemap.Fs.ahead`: the file is read in sequence, and its pages `first
+/// .. first + n` are likely next. Its chain is walked that far and the
+/// sectors it goes through are read ahead as the device's pages, piece by
+/// piece: a chain in pieces is read ahead as far as the file goes, where
+/// the device's own look for sequences reads on past the end of each
+/// piece (as for myfs: `myfsfs.objectAhead`). If the volume is busy, not
+/// this time: the reader does not wait for it.
+fn objectAhead(fo: *filemap.FileObject, first: u64, n: u64) void {
+    const f = fileOf(&fo.file);
+    const v = f.vol;
+    if (!v.common.lock.tryLock()) return;
+    defer v.common.lock.unlock();
+    const size_now: u64 = f.f.size;
+    const PAGE = 4096;
+    if (f.f.first_cluster == 0 or first * PAGE >= size_now) return;
+    const cb: u64 = v.vol.cluster_bytes;
+    const bps: u64 = v.vol.bytes_per_sector;
+    const end_byte = @min((first + n) * PAGE, size_now);
+    var index: u64 = first * PAGE / cb;
+    const end_index = (end_byte + cb - 1) / cb;
+    // (The reader's place in the chain is put back: it goes on from there.)
+    const reader = v.vol.walkNow();
+    defer v.vol.walkBack(reader);
+    var from: u64 = 0;
+    var to: u64 = 0;
+    while (index < end_index) {
+        const piece = (v.vol.pieceOf(f.f.first_cluster, @intCast(index), @intCast(end_index - index)) catch break) orelse break;
+        const at = piece.sector * bps;
+        const p0 = at / PAGE;
+        const p1 = (at + piece.clusters * cb + PAGE - 1) / PAGE;
+        if (to != from and p0 + 1 >= to and p0 -| to <= AHEAD_GAP) {
+            to = @max(to, p1);
+        } else {
+            if (to != from) pagecache.prefetch(v.cached.obj, from, to - from);
+            from = p0;
+            to = p1;
+        }
+        index += piece.clusters;
+    }
+    if (to != from) pagecache.prefetch(v.cached.obj, from, to - from);
+    const done = index * cb / PAGE;
+    if (done > fo.ahead_end.load(.monotonic)) fo.ahead_end.store(done, .release);
+}
 
 /// `filemap.Fs.read`: a page of the file, zeroes past its end.
 fn objectRead(fo: *filemap.FileObject, offset: u64, buf: []u8) filemap.IoError!void {
@@ -957,6 +1005,10 @@ fn objectRead(fo: *filemap.FileObject, offset: u64, buf: []u8) filemap.IoError!v
     const v = f.vol;
     v.common.lock.lock();
     defer v.common.lock.unlock();
+    // (Sectors the file's own read-ahead had made ready: their read says
+    // nothing to the device's look for sequences.)
+    v.cached.quiet = offset / 4096 < fo.ahead_end.load(.acquire);
+    defer v.cached.quiet = false;
     const n = if (offset >= f.f.size) 0 else v.vol.read(f.f.first_cluster, f.f.size, offset, buf) catch return error.Io;
     @memset(buf[n..], 0);
 }

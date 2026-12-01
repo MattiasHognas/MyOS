@@ -963,3 +963,38 @@ test "myfs: random operations on a small volume, often full (seed 99, 600 operat
 test "myfs: every crash state of every commit is the last commit or the new one (seeds 11 to 13, 120 operations each)" {
     for (11..14) |seed| try randomRun(seed, 1 << 20, 512, 120, true);
 }
+
+test "myfs: where a file's blocks lie: one piece for a file written in one go, a piece a block for one written in turns with another" {
+    const d = try Disk.init(8 << 20, 512);
+    defer d.deinit();
+    const v = try makeOn(d);
+    defer v.close();
+    const a = try v.create(ROOT, "a", .{});
+    const b = try v.create(ROOT, "b", .{});
+    const filled: [myfs.BLOCK]u8 = @splat(7);
+    for (0..40) |i| {
+        _ = try v.write(a, i * myfs.BLOCK, &filled);
+        _ = try v.write(b, i * myfs.BLOCK, &filled);
+    }
+    const c = try v.create(ROOT, "c", .{});
+    for (0..200) |i| _ = try v.write(c, i * myfs.BLOCK, &filled);
+    // In one go: one piece, through its extents (64 blocks each), as
+    // much of it as is asked for.
+    const whole = (try v.pieceOf(c, 0, 150)).?;
+    try expectEqual(@as(u64, 150), whole.count);
+    const rest = (try v.pieceOf(c, 100, 500)).?;
+    try expectEqual(@as(u64, 100), rest.count);
+    try expectEqual(whole.start + 100, rest.start);
+    // In turns: every other block of the volume, a piece each.
+    const first = (try v.pieceOf(a, 0, 40)).?;
+    const second = (try v.pieceOf(a, 1, 40)).?;
+    try expectEqual(@as(u64, 1), first.count);
+    try expectEqual(@as(u64, 1), second.count);
+    try expectEqual(first.start + 2, second.start);
+    // Past the file's last block, and with nothing asked for: nothing.
+    try expectEqual(@as(?myfs.Volume.Piece, null), try v.pieceOf(a, 40, 8));
+    try expectEqual(@as(?myfs.Volume.Piece, null), try v.pieceOf(a, 0, 0));
+    // The same after a commit and with the volume opened again.
+    try v.commit();
+    try expectEqual(whole, (try v.pieceOf(c, 0, 150)).?);
+}

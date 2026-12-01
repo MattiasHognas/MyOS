@@ -286,6 +286,18 @@ pub fn read(o: *Object, offset: u64, buf: []u8) Error!usize {
     return cache.read(o, offset, buf);
 }
 
+/// `read` that says nothing about what is read next, and reads nothing
+/// ahead (`Cache.readPlain`).
+pub fn readPlain(o: *Object, offset: u64, buf: []u8) Error!usize {
+    return cache.readPlain(o, offset, buf);
+}
+
+/// Have pages `first .. first + n` of `o` read by requests nobody waits
+/// for (`Cache.prefetch`).
+pub fn prefetch(o: *Object, first: u64, n: u64) void {
+    cache.prefetch(o, first, n);
+}
+
 /// `read` within one page, only from memory: false if the page is not in
 /// the cache (`pagecache_core.Cache.readCached`).
 pub fn readCached(o: *Object, offset: u64, buf: []u8) bool {
