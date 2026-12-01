@@ -1587,9 +1587,6 @@ fn jobControl() TestError!void {
     try expectFootprint(memory);
 }
 
-/// The clocks: in the kernel, the monotonic clock against the HPET and in
-/// step on every CPU; from ring 3, sleeps and the wall clock.
-
 /// The APIC timer: in TSC-deadline mode where the CPU has it and the TSC
 /// is the clock, in count mode otherwise (`apic.timerOneShot`); either way
 /// a sleep of a few ticks takes them, not less and not a tick more. Run in
@@ -1599,7 +1596,7 @@ fn apicTimerMode() TestError!void {
     const clock = root.kernel.clock;
     const timer = root.kernel.timer;
     const want: @TypeOf(apic.timerMode()) = if (apic.hasTscDeadline() and clock.usingTsc()) .tsc_deadline else .count;
-    if (apic.timerMode() != want) report("APIC timer mode, 0 TSC deadline, 1 count:", @intFromEnum(apic.timerMode()));
+    if (apic.timerMode() != want) report("APIC timer mode, 0 TSC deadline, 1 count:", @backingInt(apic.timerMode()));
     try check(apic.timerMode() == want);
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
@@ -1612,6 +1609,8 @@ fn apicTimerMode() TestError!void {
         try check(took > 2 * timer.NS_PER_TICK and took <= 4 * timer.NS_PER_TICK + timer.NS_PER_TICK / 2);
     }
 }
+/// The clocks: in the kernel, the monotonic clock against the HPET and in
+/// step on every CPU; from ring 3, sleeps and the wall clock.
 fn clocks() TestError!void {
     const failed = helpers.clockChecks();
     if (failed != 0) report("clock check", failed);
