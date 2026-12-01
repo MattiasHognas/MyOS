@@ -16,60 +16,15 @@ finished task and its notes, is this file at the tag `v0.1.0`
 
 ## Order of work from here
 
-1. The I/O core as completions, whole (13, first; decided 2026-11-30 as
+1. The I/O core as completions, whole (10, first; decided 2026-11-30 as
    the first work after 0.1.0), and the page cache's writing side with it.
 2. Before graphics: profiles applied by the launcher, Landlock and
-   seccomp onto views and rights (10.0, decision 1).
-3. A second long research session before any work on graphics (10):
+   seccomp onto views and rights (11.0, decision 1).
+3. A second long research session before any work on graphics (11):
    whose programs run there (unmodified Linux programs through Wayland,
    MyOS's own, or both), what a terminal is, and what drives the screen.
 
-## 10. Graphical environment
-
-**Goal:** Display multiple interactive windows and run a graphical terminal.
-
-### 10.0 Before graphics
-- [ ] Profiles applied from outside (decision 1 of `docs/design-beyond-linux.md`): a short declaration of a view, rights, limits, the network grant (`myos_net`: set by the process itself until then) and the abstract names it may bind (`myos_names`) that the launcher applies at `execve` (pledge's vocabulary), with ready ones for ".NET app", "Go server" and "command". A graphical program is started through one.
-- [ ] Linux's self-sandboxing calls mapped onto views and rights, for programs that confine themselves: Landlock (`landlock_create_ruleset` and the rest) onto views, seccomp filters onto rights. Denials are clean errors, never `SIGSYS` unless the filter asks for it. (After storage, before graphics, as decided.)
-- [ ] Views that move as well as hide: a directory shown at another path, or as `/` (`chroot`, `pivot_root`, a container's root), and a filesystem mounted into one view only (the disk of 11, `/etc/resolv.conf` of 12); paths shown back to the process (`getcwd`, `/proc/self/exe`, `/proc/self/maps`) in its view's terms. With them `chroot` itself.
-  - Decided 2026-11-30: all of it (a directory as `/`, a directory at another path, a mount into one view), decided and built together with the profiles above, which are what will use it; not before 0.1.0. Moved here from 12.0.
-  - Looked at 2026-11-30, not built: what Linux programs call (`chroot`, `pivot_root`, `mount` with `MS_BIND`) and what they then see (`..` at the root stays there, symbolic links read from the new root, `getcwd` and `/proc` links of what lies outside said as Linux says them) are Linux's ABI and settled. Left for the owner, since programs and launchers see it: (1) how a launcher composes a view that moves: a MyOS call taking pairs (path shown, path it is), Linux's calls acting on the caller's view only (as an unshared mount namespace), or both; recommended both, each only narrowing, the MyOS call for launchers and profiles (10.0); (2) who may move: Linux asks for an effective user 0 (`CAP_SYS_CHROOT`, `CAP_SYS_ADMIN`) because of setuid programs, which MyOS does not have; recommended to keep Linux's `EPERM` for the Linux calls (programs check it) and let the MyOS call narrow for anyone; (3) whether a process in a view may mount a filesystem into it (today `mount` is for user 0 with no view): recommended only devices the view was given, once devices are in `/dev`. Every place that shows a path back (`getcwd`, `/proc/<pid>/{cwd,exe,root,fd,maps,mountinfo}`, `readlink`, inotify, a socket's name) changes with it; one translation in `view.zig` both ways, host-tested, is the way to keep them agreeing.
-- [ ] Mounts into per-process views (decision 1): mounts are global today, so `mount` is only for processes without a view.
-  - Decided 2026-11-30: with the views that move, above. Moved here from 11.7.
-- [ ] Decide who may change the machine's network (design question; now: Linux's effective user 0 on both the socket's opener and the sender, and the network grant's `CONFIGURE` rules when the process has a grant). Options: keep both (Linux's rule for programs that check for root, the grant to confine); the grant alone (no users in the kernel, `design-beyond-linux.md`: the identity is the profile; a process with no grant could then change everything); or a right of a profile apart from the network grant (10.0). And whether a process with a grant or a view should see every interface and address in the dumps, or only those its grant reaches.
-  - Decided 2026-11-30: the rule there is stays (Linux's effective user 0, and the grant's `CONFIGURE` for a process that has a grant); the final rule, and what a confined process sees in the dumps, with the profiles above. Moved here from 12.3.
-
-### 10.1 Graphics
-- [ ] Map the framebuffer write-combining (through the PAT), not with ordinary caching: the usual setting, and much faster for drawing (`docs/research.md`, design notes).
-- [ ] Expose framebuffer information through a safe userspace API.
-- [ ] Implement pixel, rectangle, image, and text rendering.
-- [ ] Add back-buffering and a display update mechanism.
-- [ ] Implement a basic software renderer.
-- [ ] Test rendering on the host against reference images.
-
-### 10.2 Input
-- [ ] Expose generic keyboard and pointer events to userspace.
-- [ ] Add mouse support (PS/2 or USB).
-- [ ] Track pointer coordinates and button states.
-- [ ] Implement focus and event routing.
-- [ ] Test event delivery and focus with injected input events.
-
-### 10.3 Window system
-- [ ] Implement a basic userspace compositor/window manager.
-- [ ] Create/destroy windows and draw decorations.
-- [ ] Support movement, resizing, overlap, and focus.
-- [ ] Window buffers in shared memory: `memfd_create` and `MAP_SHARED` are there (9.3), passed to the compositor as descriptors.
-- [ ] IPC for graphical clients over Unix sockets (12.3), descriptors passed with `SCM_RIGHTS` (and narrowed by the rights of 12.0), the compositor waiting on input and clients through the per-object wait lists and `epoll` of 12.0.
-- [ ] Build a graphical terminal and minimal desktop/launcher.
-- [ ] Add a simple editor or file viewer.
-- [ ] Test window management and graphical IPC with scripted clients, checking framebuffer output.
-
-**Milestone 10 done when:** Multiple user applications can display and interact through windows.
-
----
-
-
-## 13. Long-term / optional
+## 10. Long-term / optional
 
 ### First: the I/O core as completions
 Decided 2026-11-30: done whole, in one go (sockets, pipes, files, the disk, `epoll` and `poll` on top), as the first work after 0.1.0, not in parts before it. 0.1.0 is released on the waits there are now (a thread sleeps for its operation; the disk has its pool of I/O threads). Sized then: about 15 000 lines in 15 files and some 60 to 70 places that wait, against about 3 500 lines and 14 places for the disk alone; timeouts, signals and cancelling a request that is ending are the hard part, and `epoll`'s exact edges are built on it again.
@@ -122,7 +77,7 @@ The native ABI is Linux's and there is one of it (see the primary goal). These a
 Sorted out on 2026-11-30: exactness with Linux in corners no program has met, features nothing uses yet, speed that is within about twice Linux's, and tasks that have no end. Each is as it was written where it came from; one that a program turns out to need moves back.
 
 #### From 9 (.NET, fast and multicore)
-- [ ] Profile and remove the hot spots the benchmarks show (the profiling items in 13 move up when this starts); a sampling profiler is in kernels built with `-Dbench` (`profile.zig`, `/proc/profile`; `tools/bench/run.sh --only NAME --myos-only` profiles one benchmark alone).
+- [ ] Profile and remove the hot spots the benchmarks show (the profiling items in 10 move up when this starts); a sampling profiler is in kernels built with `-Dbench` (`profile.zig`, `/proc/profile`; `tools/bench/run.sh --only NAME --myos-only` profiles one benchmark alone).
 - [ ] Known slow paths from the code review before 2.2, to measure first and fix where the benchmarks say so:
   - `read`/`write` bounce every 256 bytes through a kernel stack buffer, and `write` goes through the formatter as well.
   - Spawning a program copies the whole file to the heap and then into pages, although the initrd is already in memory (Debug builds: about 1.1 MiB per spawn, debug info included).
@@ -158,14 +113,14 @@ Sorted out on 2026-11-30: exactness with Linux in corners no program has met, fe
 - [ ] `fsync` on FAT32: `vfat_fsync_append` 1.4 ms against Linux's 0.85–0.92 ms (1.5–1.6×), measured 2026-11-30 (`tools/bench/results/storage-338eac8-*.csv`); the time is the disk's (write-back a page at a time, the 11.4 task).
 
 #### From 12 (networking)
-- [ ] `chown`, `fchown` and `lchown` to a user or group a view does not list: allowed today (giving a file away is no identity taken, and permissions are not enforced). Decide with the enforcement of permissions (13): recommended to refuse with `EPERM` then, so that a bound server cannot make files that look like another user's.
+- [ ] `chown`, `fchown` and `lchown` to a user or group a view does not list: allowed today (giving a file away is no identity taken, and permissions are not enforced). Decide with the enforcement of permissions (10): recommended to refuse with `EPERM` then, so that a bound server cannot make files that look like another user's.
 - [ ] Threads of one epoll instance: a change wakes every thread waiting in `epoll_wait` on it; Linux wakes one (its waits are exclusive), and the next only if events are left after it took its own.
 - [ ] Pipes: writable to `poll` while one byte is free, but a write of up to a page (`PIPE_BUF`) needs room for all of it, so it can fail with `EAGAIN` while `poll` says writable (Linux's pipe has room in pages, and a write that fits a page never does). For that, every read is an edge for an edge-triggered writer; Linux has one only for a read from a full pipe.
 - [ ] Edges MyOS reports that Linux does not (harmless, but not exact): an edge-triggered watch on an epoll instance for a change below a level-triggered watch that is on the ready list already; an `EPOLLOUT`-only edge-triggered watch on a UDP socket for each datagram that comes (the stack's callback does not say what changed).
 - [ ] TCP: `bind` to port 0 chooses no port until `listen` or `connect` (`getsockname` says 0; Linux chooses at `bind`).
 - [ ] The DHCP renewal when the link comes back goes to the server that gave the lease; on another network nobody answers and the old address stays until T1. Detect the network as RFC 4436 does (an ARP probe of the old gateway) or ask with an INIT-REBOOT broadcast, so a new network's server can say no at once.
 - [ ] virtio's `VIRTIO_F_EVENT_IDX` for the receive queue: the no-interrupt flag is a hint a device may ignore, and an event index says exactly from which buffer on it wants to be told (what Linux's driver negotiates).
-- [ ] Nothing calls `stack.release()` at shutdown yet: there is no shutdown path for the network (13: ACPI shutdown).
+- [ ] Nothing calls `stack.release()` at shutdown yet: there is no shutdown path for the network (10: ACPI shutdown).
 - [ ] When a datagram whose first fragment came is given up, send ICMP "time exceeded" (fragment reassembly, RFC 1122 3.3.2), as Linux does; and answer an echo request longer than a frame (the reply would be fragmented; it is dropped now).
 - [ ] TCP: play Linux's own packetdrill scripts (`tools/testing/selftests/net/packetdrill`, and packetdrill's `gtests`; GPLv2, fetched by hand and kept outside the repository) through `tests/host/tcp_script.zig` once, and list which pass, which need the runner extended (blocking calls on threads, Python in `%{ }%`, sysctls, more than one connection), and where MyOS differs from Linux; what is worth keeping becomes scripts of MyOS's own.
 - [ ] Per-core connection tables: a connection's work on the CPU its program runs on, from the card's interrupt to the woken thread. Needs a virtio-net queue pair per CPU (`VIRTIO_NET_F_MQ`, the device's hash steering, an MSI-X vector and a receive thread per queue) and per-CPU run queues (9.2); then the listener of a group chosen by the CPU a connection comes in on (Linux's `SO_INCOMING_CPU`), and the table split by CPU. Over loopback a connection's segments are already taken in on the CPU that sent them.
@@ -203,6 +158,51 @@ Sorted out on 2026-11-30: exactness with Linux in corners no program has met, fe
 - [ ] Cover what `check-frames` (2.3) cannot see: a function reached only through a pointer stored in a data table, and assembly that moves RSP by a computed amount. Or build with stack probes (`stack_check`), the fallback if a function ever needs a larger frame.
 
 ---
+
+## 11. Graphical environment
+
+**Goal:** Display multiple interactive windows and run a graphical terminal.
+
+### 11.0 Before graphics
+- [ ] Profiles applied from outside (decision 1 of `docs/design-beyond-linux.md`): a short declaration of a view, rights, limits, the network grant (`myos_net`: set by the process itself until then) and the abstract names it may bind (`myos_names`) that the launcher applies at `execve` (pledge's vocabulary), with ready ones for ".NET app", "Go server" and "command". A graphical program is started through one.
+- [ ] Linux's self-sandboxing calls mapped onto views and rights, for programs that confine themselves: Landlock (`landlock_create_ruleset` and the rest) onto views, seccomp filters onto rights. Denials are clean errors, never `SIGSYS` unless the filter asks for it. (After storage, before graphics, as decided.)
+- [ ] Views that move as well as hide: a directory shown at another path, or as `/` (`chroot`, `pivot_root`, a container's root), and a filesystem mounted into one view only (the disk of 11, `/etc/resolv.conf` of 12); paths shown back to the process (`getcwd`, `/proc/self/exe`, `/proc/self/maps`) in its view's terms. With them `chroot` itself.
+  - Decided 2026-11-30: all of it (a directory as `/`, a directory at another path, a mount into one view), decided and built together with the profiles above, which are what will use it; not before 0.1.0. Moved here from 12.0.
+  - Looked at 2026-11-30, not built: what Linux programs call (`chroot`, `pivot_root`, `mount` with `MS_BIND`) and what they then see (`..` at the root stays there, symbolic links read from the new root, `getcwd` and `/proc` links of what lies outside said as Linux says them) are Linux's ABI and settled. Left for the owner, since programs and launchers see it: (1) how a launcher composes a view that moves: a MyOS call taking pairs (path shown, path it is), Linux's calls acting on the caller's view only (as an unshared mount namespace), or both; recommended both, each only narrowing, the MyOS call for launchers and profiles (11.0); (2) who may move: Linux asks for an effective user 0 (`CAP_SYS_CHROOT`, `CAP_SYS_ADMIN`) because of setuid programs, which MyOS does not have; recommended to keep Linux's `EPERM` for the Linux calls (programs check it) and let the MyOS call narrow for anyone; (3) whether a process in a view may mount a filesystem into it (today `mount` is for user 0 with no view): recommended only devices the view was given, once devices are in `/dev`. Every place that shows a path back (`getcwd`, `/proc/<pid>/{cwd,exe,root,fd,maps,mountinfo}`, `readlink`, inotify, a socket's name) changes with it; one translation in `view.zig` both ways, host-tested, is the way to keep them agreeing.
+- [ ] Mounts into per-process views (decision 1): mounts are global today, so `mount` is only for processes without a view.
+  - Decided 2026-11-30: with the views that move, above. Moved here from 11.7.
+- [ ] Decide who may change the machine's network (design question; now: Linux's effective user 0 on both the socket's opener and the sender, and the network grant's `CONFIGURE` rules when the process has a grant). Options: keep both (Linux's rule for programs that check for root, the grant to confine); the grant alone (no users in the kernel, `design-beyond-linux.md`: the identity is the profile; a process with no grant could then change everything); or a right of a profile apart from the network grant (11.0). And whether a process with a grant or a view should see every interface and address in the dumps, or only those its grant reaches.
+  - Decided 2026-11-30: the rule there is stays (Linux's effective user 0, and the grant's `CONFIGURE` for a process that has a grant); the final rule, and what a confined process sees in the dumps, with the profiles above. Moved here from 12.3.
+
+### 11.1 Graphics
+- [ ] Map the framebuffer write-combining (through the PAT), not with ordinary caching: the usual setting, and much faster for drawing (`docs/research.md`, design notes).
+- [ ] Expose framebuffer information through a safe userspace API.
+- [ ] Implement pixel, rectangle, image, and text rendering.
+- [ ] Add back-buffering and a display update mechanism.
+- [ ] Implement a basic software renderer.
+- [ ] Test rendering on the host against reference images.
+
+### 11.2 Input
+- [ ] Expose generic keyboard and pointer events to userspace.
+- [ ] Add mouse support (PS/2 or USB).
+- [ ] Track pointer coordinates and button states.
+- [ ] Implement focus and event routing.
+- [ ] Test event delivery and focus with injected input events.
+
+### 11.3 Window system
+- [ ] Implement a basic userspace compositor/window manager.
+- [ ] Create/destroy windows and draw decorations.
+- [ ] Support movement, resizing, overlap, and focus.
+- [ ] Window buffers in shared memory: `memfd_create` and `MAP_SHARED` are there (9.3), passed to the compositor as descriptors.
+- [ ] IPC for graphical clients over Unix sockets (12.3), descriptors passed with `SCM_RIGHTS` (and narrowed by the rights of 12.0), the compositor waiting on input and clients through the per-object wait lists and `epoll` of 12.0.
+- [ ] Build a graphical terminal and minimal desktop/launcher.
+- [ ] Add a simple editor or file viewer.
+- [ ] Test window management and graphical IPC with scripted clients, checking framebuffer output.
+
+**Milestone 11 done when:** Multiple user applications can display and interact through windows.
+
+---
+
 
 ## Development rules
 
