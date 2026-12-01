@@ -161,6 +161,11 @@ const File = struct {
     /// that object. While the volume only keeps the object (nobody uses
     /// it), the file is not open for it (`isOpen`).
     object: ?*filemap.FileObject = null,
+    /// The cache object this open file reads through, held once for as
+    /// long as the file is, from its first read (`readChecked`): later
+    /// reads find it here, with no lock of the volume's. Null before, and
+    /// in an object's own `File`.
+    reads_through: ?*filemap.FileObject = null,
     prev: ?*File = null,
     next: ?*File = null,
 };
@@ -555,10 +560,28 @@ fn isOpen(ctx: *anyopaque, ino: u64) bool {
     return false;
 }
 
-/// Whether the volume alone holds `fo`: kept for its pages, used by
-/// nobody just now, never mapped.
+/// Whether nobody but the volume holds `fo`: used by nobody just now (no
+/// open file reads through it, no call is in it), never mapped; kept for
+/// its pages by the volume, or on its way out (let go of by its last
+/// holder, the releaser not yet come for it).
 fn onlyKept(fo: *const filemap.FileObject) bool {
-    return fo.cached and !fo.mapped and fo.refs.load(.acquire) == 1;
+    return !fo.mapped and fo.refs.load(.acquire) <= @intFromBool(fo.cached);
+}
+
+/// The objects of inode `ino` (`v` locked) are of no file any more (the
+/// inode is freed, and its number may be another file's next): out of
+/// their chain, and no longer kept.
+fn unchainObjects(v: *Volume, ino: u64) void {
+    var at = chainOf(v, ino);
+    while (at.*) |fo| {
+        if (fo.key != ino) {
+            at = &fo.next;
+            continue;
+        }
+        at.* = fo.next;
+        v.object_count -= 1;
+        uncache(fo);
+    }
 }
 
 /// The files of `ino` are orphans now if its last name went.
@@ -574,18 +597,7 @@ fn markOrphan(v: *Volume, ino: u64) void {
     }
     if (gone and !orphan) {
         // The inode is freed: pages kept of it are of no file any more.
-        // The object is out of its chain now (the number may be another
-        // file's next) and goes with the volume's hold.
-        var at = chainOf(v, ino);
-        while (at.*) |fo| {
-            if (fo.key != ino) {
-                at = &fo.next;
-                continue;
-            }
-            at.* = fo.next;
-            v.object_count -= 1;
-            uncache(fo);
-        }
+        unchainObjects(v, ino);
     }
     if (!orphan) return;
     var it = v.files;
@@ -1149,13 +1161,26 @@ fn writeBackObjects(v: *Volume) bool {
 fn readChecked(node: *const vfs.Node, offset: u64, buf: []u8) vfs.Error!usize {
     const f = fileOf(node);
     const v = f.vol;
-    v.common.lock.lock();
     // Through the file's pages in the cache, which are made at its first
     // read and kept (`filemap.zig`, "Files that are only read"): what was
-    // read before is a look there and a copy, the volume not asked.
-    if (objectFor(v, node, f.ino)) |fo| {
+    // read before is a look there and a copy, the volume not asked. The
+    // open file holds the object from its first read on, so every later
+    // read takes no lock of the volume's at all: threads that read at
+    // once (each its own file, or one file) do not wait for each other
+    // (they took turns at the volume's mutex: twice as long a read with
+    // each doubling of threads, measured 2026-11-30).
+    if (@atomicLoad(?*filemap.FileObject, &f.reads_through, .acquire)) |fo| {
+        return pagecache.read(&fo.obj, offset, buf) catch error.Io;
+    }
+    v.common.lock.lock();
+    if (f.reads_through) |fo| {
         v.common.lock.unlock();
-        defer filemap.put(fo);
+        return pagecache.read(&fo.obj, offset, buf) catch error.Io;
+    }
+    if (objectFor(v, node, f.ino)) |fo| {
+        // (The hold `objectFor` gave is the open file's from here on.)
+        @atomicStore(?*filemap.FileObject, &f.reads_through, fo, .release);
+        v.common.lock.unlock();
         return pagecache.read(&fo.obj, offset, buf) catch error.Io;
     } else |_| {}
     // (No object: not a file, or no memory for one. The volume says.)
@@ -1318,12 +1343,33 @@ fn release(node: *const vfs.Node) void {
     {
         v.common.lock.lock();
         defer v.common.lock.unlock();
+        // Its hold on the object it read through, before the volume looks
+        // whether the file is still open (`isOpen` takes an object that
+        // only the volume keeps for no holder). Kept by the volume again
+        // first if it was not (an unmount that found the volume busy has
+        // let its holds go): then this hold is never the object's last,
+        // which would go by the releaser, some time later, and an orphan's
+        // room would not be back when its last descriptor is closed.
+        if (f.reads_through) |fo| {
+            if (!fo.cached) {
+                filemap.get(fo);
+                fo.cached = true;
+            }
+            filemap.put(fo);
+        }
         if (f.prev) |p| p.next = f.next else v.files = f.next;
         if (f.next) |n| n.prev = f.prev;
         if (f.orphan and !isOpen(v, f.ino)) {
             setNow(v);
             if (v.vol.releaseOrphan(f.ino)) {
                 noteChange(v);
+                // Freed: an object of it still on its way out is of no
+                // file now, and its own `File` is no orphan to free again.
+                unchainObjects(v, f.ino);
+                var it = v.files;
+                while (it) |other| : (it = other.next) {
+                    if (other.ino == f.ino) other.orphan = false;
+                }
             } else |e| {
                 _ = toVfs(v, e) catch {}; // counted; nobody to tell
             }
