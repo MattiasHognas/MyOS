@@ -1,24 +1,31 @@
 //! Pipes: a buffer of bytes with a writing end and a reading end.
 //!
 //! What is written to one end is read from the other, in order. A reader
-//! sleeps while the pipe is empty and a writer while it is full, unless
-//! its descriptor is non-blocking. When the last descriptor for the
-//! writing end is closed a reader gets what is left and then end of file;
-//! when the last one for the reading end is closed a writer gets `EPIPE`.
+//! that finds the pipe empty, or a writer that finds it full, hands the
+//! pipe a request (`io.zig`) and sleeps, unless its descriptor is
+//! non-blocking: the other side ends it with the bytes moved. A write
+//! puts its bytes in and then gives the readers waiting what there is; a
+//! read takes bytes out and then puts in the writes waiting that now fit,
+//! each whole. So a woken call has its result in hand, and one that a
+//! signal ends at the same moment still returns what was moved. When the
+//! last descriptor for the writing end is closed a reader gets what is
+//! left and then end of file; when the last one for the reading end is
+//! closed a writer gets `EPIPE`.
 //!
 //! The buffer is one page: Linux gives a pipe sixteen. A write of up to a
 //! page is atomic (it is not mixed with another writer's bytes), as POSIX
 //! asks for `PIPE_BUF` bytes.
 //!
 //! One spinlock per pipe (rank `condition`) protects the buffer, the two
-//! counts and the two wait queues. Bytes never go between the buffer and
-//! a program with the lock held: the callers copy through a buffer of
-//! their own, because touching a program's memory can fault and sleep.
+//! counts and the two queues of requests. Bytes never go between the
+//! buffer and a program with the lock held: the callers copy through a
+//! buffer of their own, because touching a program's memory can fault
+//! and sleep; a request's buffer is that one.
 
 const std = @import("std");
 const heap = @import("heap.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
-const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
+const io = @import("io.zig");
 const readiness = @import("readiness.zig");
 
 /// Bytes a pipe holds, and the most a write puts in as one piece.
@@ -38,9 +45,9 @@ pub const Pipe = struct {
     readers: u32 = 1,
     writers: u32 = 1,
     /// Readers waiting for bytes or for the last writer to go.
-    readable: WaitQueue = .{},
+    read_requests: io.Queue = .{},
     /// Writers waiting for room or for the last reader to go.
-    writable: WaitQueue = .{},
+    write_requests: io.Queue = .{},
     /// For edge-triggered `epoll`: move on with each edge for the reading
     /// end (bytes written, the last writer gone or a new one) and for the
     /// writing end (bytes read, the last reader gone or a new one). A
@@ -153,11 +160,11 @@ pub fn closeEndKeep(p: *Pipe, end: End) bool {
     switch (end) {
         .read => {
             p.readers -= 1;
-            if (p.readers == 0) _ = p.writable.wakeAll();
+            if (p.readers == 0) _ = p.write_requests.endAll(BROKEN);
         },
         .write => {
             p.writers -= 1;
-            if (p.writers == 0) _ = p.readable.wakeAll();
+            if (p.writers == 0) _ = p.read_requests.endAll(0);
         },
     }
     moved(p, if (end == .read) .write else .read);
@@ -174,11 +181,11 @@ pub fn closeEnd(p: *Pipe, end: End) void {
         switch (end) {
             .read => {
                 p.readers -= 1;
-                if (p.readers == 0) _ = p.writable.wakeAll();
+                if (p.readers == 0) _ = p.write_requests.endAll(BROKEN);
             },
             .write => {
                 p.writers -= 1;
-                if (p.writers == 0) _ = p.readable.wakeAll();
+                if (p.writers == 0) _ = p.read_requests.endAll(0);
             },
         }
         moved(p, if (end == .read) .write else .read);
@@ -189,49 +196,100 @@ pub fn closeEnd(p: *Pipe, end: End) void {
 }
 
 /// Take up to `dst.len` bytes out. Waits while the pipe is empty and has
-/// a writer, unless `nonblock`.
+/// a writer, unless `nonblock`: a request to read, ended by the next
+/// write with its bytes (or by the last writer's close with none).
 pub fn read(p: *Pipe, dst: []u8, nonblock: bool) ReadResult {
     if (dst.len == 0) return .{ .bytes = 0 };
     const held = p.lock.acquire();
     defer p.lock.release(held);
-    while (p.len == 0) {
-        if (p.writers == 0) return .{ .bytes = 0 };
-        if (nonblock) return .again;
-        if (!p.readable.waitKillable(&p.lock)) return .killed;
+    if (p.len != 0) {
+        const n = take(p, dst);
+        settle(p, .{ .read = true });
+        return .{ .bytes = n };
     }
+    if (p.writers == 0) return .{ .bytes = 0 };
+    if (nonblock) return .again;
+    var w = io.Waiter.transfer(0, dst, &.{});
+    if (!w.waitEnded(&p.read_requests, &p.lock, .signal)) return .killed;
+    return .{ .bytes = w.req.result };
+}
+
+/// Put `src` in, all of it if it is at most `SIZE` bytes (waiting for the
+/// room), otherwise as much as fits (waiting for some room). `nonblock`
+/// never waits. A write that waits is a request, ended by the reads that
+/// make the room for it (with its bytes put in) or by the last reader's
+/// close (broken).
+pub fn write(p: *Pipe, src: []const u8, nonblock: bool) WriteResult {
+    if (src.len == 0) return .{ .bytes = 0 };
+    const need = @min(src.len, SIZE);
+    const held = p.lock.acquire();
+    defer p.lock.release(held);
+    if (p.readers == 0) return .broken;
+    if (SIZE - p.len >= need) {
+        put(p, src[0..need]);
+        settle(p, .{ .wrote = true });
+        return .{ .bytes = need };
+    }
+    if (nonblock) return .again;
+    var w = io.Waiter.transfer(0, &.{}, src[0..need]);
+    if (!w.waitEnded(&p.write_requests, &p.lock, .signal)) return .killed;
+    if (w.req.result == BROKEN) return .broken;
+    return .{ .bytes = w.req.result };
+}
+
+/// What a write request ends with when no reader is left.
+const BROKEN = std.math.maxInt(u64);
+
+/// Copy the oldest bytes into `dst`, as many as fit: how many.
+fn take(p: *Pipe, dst: []u8) usize {
     const n = @min(dst.len, p.len);
     const first = @min(n, SIZE - p.head);
     @memcpy(dst[0..first], p.buf[p.head..][0..first]);
     @memcpy(dst[first..n], p.buf[0 .. n - first]);
     p.head = (p.head + n) % SIZE;
     p.len -= n;
-    _ = p.writable.wakeAll();
-    moved(p, .write); // room: for the writing end only
-    return .{ .bytes = n };
+    return n;
 }
 
-/// Put `src` in, all of it if it is at most `SIZE` bytes (waiting for the
-/// room), otherwise as much as fits (waiting for some room). `nonblock`
-/// never waits.
-pub fn write(p: *Pipe, src: []const u8, nonblock: bool) WriteResult {
-    if (src.len == 0) return .{ .bytes = 0 };
-    const need = @min(src.len, SIZE);
-    const held = p.lock.acquire();
-    defer p.lock.release(held);
-    while (true) {
-        if (p.readers == 0) return .broken;
-        if (SIZE - p.len >= need) break;
-        if (nonblock) return .again;
-        if (!p.writable.waitKillable(&p.lock)) return .killed;
-    }
+/// Append `src`, which fits.
+fn put(p: *Pipe, src: []const u8) void {
     const tail = (p.head + p.len) % SIZE;
-    const first = @min(need, SIZE - tail);
+    const first = @min(src.len, SIZE - tail);
     @memcpy(p.buf[tail..][0..first], src[0..first]);
-    @memcpy(p.buf[0 .. need - first], src[first..need]);
-    p.len += need;
-    _ = p.readable.wakeAll();
-    moved(p, .read);
-    return .{ .bytes = need };
+    @memcpy(p.buf[0 .. src.len - first], src[first..]);
+    p.len += src.len;
+}
+
+/// After a read or a write: the requests waiting that can end now do,
+/// writers' put in while they fit (in order, each whole), readers' given
+/// what there is, until neither can; then the pollers are told of what
+/// moved. With the lock.
+fn settle(p: *Pipe, first: struct { read: bool = false, wrote: bool = false }) void {
+    var read_any = first.read;
+    var wrote_any = first.wrote;
+    while (true) {
+        var moved_now = false;
+        var it = p.write_requests.first();
+        while (it) |r| {
+            const next = r.next;
+            if (SIZE - p.len >= r.data.len) {
+                put(p, r.data);
+                p.write_requests.end(r, r.data.len);
+                wrote_any = true;
+                moved_now = true;
+            }
+            it = next;
+        }
+        while (p.len != 0) {
+            const r = p.read_requests.first() orelse break;
+            p.read_requests.end(r, take(p, r.buf));
+            read_any = true;
+            moved_now = true;
+        }
+        if (!moved_now) break;
+    }
+    // Written: an edge for the reading end; read: room, for the writing end.
+    if (read_any or wrote_any) moved(p, if (read_any and wrote_any) null else if (wrote_any) .read else .write);
 }
 
 /// What `state` reports.
@@ -253,5 +311,5 @@ pub fn state(p: *Pipe) State {
 pub fn waiting(p: *Pipe) usize {
     const held = p.lock.acquire();
     defer p.lock.release(held);
-    return p.readable.waiting() + p.writable.waiting();
+    return p.read_requests.count() + p.write_requests.count();
 }

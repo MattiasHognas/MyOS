@@ -403,6 +403,133 @@ fn committerMounted() u32 {
     return 0;
 }
 
+/// The writing side (`myfsfs.write`): a write goes into the file's pages
+/// only, and the volume is told at write-back. Before it, the file's size
+/// and time are what was written (the volume has neither, and no commit
+/// was made for it); a time set after a write is not changed by its
+/// write-back; `fsync` writes back and commits; a full volume is
+/// `ENOSPC` to the write that fills it, never an error at write-back
+/// (nothing fails, and everything written before is there after a mount
+/// again); a write-back that fails is told to `close` once, and to every
+/// `fsync`.
+pub fn delayed() u32 {
+    const before = helpers.footprint();
+    if (!openDisk(8)) return 1;
+    defer closeDisk();
+    const ticks = myfsfs.commit_ticks;
+    defer myfsfs.setCommitTicks(ticks);
+    myfsfs.setCommitTicks(100 * timer.HZ); // (no commit by the timer meanwhile)
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return 2;
+    const r = delayedMounted();
+    disk.fail.store(false, .monotonic);
+    myfsfs.unmount("/mnt") catch {};
+    if (r != 0) return r;
+    // Mounted again: what was written before the volume filled is there.
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return 40;
+    const again = delayedAgain();
+    myfsfs.unmount("/mnt") catch return 41;
+    if (again != 0) return again;
+    return if (memoryBack(before)) 0 else 99;
+}
+
+/// How much of `/mnt/full` was written before the volume filled.
+var full_len: u64 = 0;
+
+fn delayedMounted() u32 {
+    const c0 = myfsfs.commitsOf("/mnt") orelse return 3;
+    const node = vfs.create("/mnt/late") catch return 4;
+    defer vfs.release(&node);
+    const writes = disk.writes.load(.monotonic);
+    @memset(big[0 .. 5 * 4096 + 100], 0x3C);
+    if ((vfs.write(&node, 0, big[0 .. 5 * 4096 + 100]) catch return 5) != 5 * 4096 + 100) return 5;
+    // In the pages only: the size and the time are the write's, nothing
+    // reached the disk, no commit was made.
+    if (vfs.sizeOf(&node) != 5 * 4096 + 100) return 6;
+    const other = vfs.lookup("/mnt/late") orelse return 7;
+    defer vfs.release(&other);
+    if (vfs.sizeOf(&other) != 5 * 4096 + 100) return 8;
+    const m = vfs.metaOf(&node) orelse return 9;
+    if (m.mtime < @as(i64, @intCast(kernel_root.kernel.clock.wallNanos())) - 10 * std.time.ns_per_s) return 10;
+    if (disk.writes.load(.monotonic) != writes) return 11;
+    if ((myfsfs.commitsOf("/mnt") orelse return 12).commits != c0.commits) return 12;
+    // A time set after the write stays through its write-back.
+    const set: i64 = 1_000_000_000 * 1_000_000_000;
+    vfs.setTimes(&node, null, set) catch return 13;
+    vfs.sync(&node, false) catch return 14;
+    if ((myfsfs.commitsOf("/mnt") orelse return 15).commits == c0.commits) return 15;
+    if ((vfs.metaOf(&node) orelse return 16).mtime != set) return 16;
+    if (!hasLen("/mnt/late", 5 * 4096 + 100, 0x3C)) return 17;
+    // Full: the write that fills the volume is told so (short, or
+    // `ENOSPC`), and nothing fails after it.
+    const full = vfs.create("/mnt/full") catch return 20;
+    defer vfs.release(&full);
+    @memset(big[0..65536], 0x5D);
+    full_len = 0;
+    var told = false;
+    while (full_len < 64 << 20) {
+        const n = vfs.write(&full, full_len, big[0..65536]) catch |e| {
+            if (e != error.NoSpace) return 21;
+            told = true;
+            break;
+        };
+        full_len += n;
+        if (n != 65536) {
+            told = true;
+            break;
+        }
+    }
+    if (!told or full_len == 0) return 22;
+    vfs.sync(&full, false) catch return 23;
+    if ((myfsfs.errorsOf("/mnt") orelse return 24) != 0) return 24;
+    if (vfs.flush(&full)) |_| {} else |_| return 25;
+    // Room comes back as it is given back.
+    vfs.truncate(&full, 0) catch return 26;
+    vfs.sync(&full, false) catch return 27;
+    if ((vfs.write(&full, 0, big[0..65536]) catch return 28) != 65536) return 28;
+    vfs.truncate(&full, full_len) catch return 29;
+    if ((vfs.write(&full, 0, big[0..65536]) catch return 30) != 65536) return 30;
+    vfs.sync(&full, false) catch return 31;
+    // A commit that fails after the write returned (the disk does, under
+    // the committer, a `sync`): told to `close` once, to `fsync` always.
+    const bad = vfs.create("/mnt/bad") catch return 32;
+    defer vfs.release(&bad);
+    if ((vfs.write(&bad, 0, "lost") catch return 33) != 4) return 33;
+    disk.fail.store(true, .monotonic);
+    if (vfs.syncAt("/mnt") != error.Io) return 34;
+    if (vfs.flush(&bad) != error.Io) return 35;
+    if (vfs.flush(&bad)) |_| {} else |_| return 36;
+    if (vfs.sync(&bad, false) != error.Io) return 37;
+    if (vfs.sync(&bad, false) != error.Io) return 38;
+    return 0;
+}
+
+fn delayedAgain() u32 {
+    if (!hasLen("/mnt/late", 5 * 4096 + 100, 0x3C)) return 42;
+    const node = vfs.lookup("/mnt/full") orelse return 43;
+    defer vfs.release(&node);
+    if (vfs.sizeOf(&node) != full_len) return 44;
+    if (vfs.lookup("/mnt/bad")) |n| {
+        vfs.release(&n);
+        return 45; // made after the last commit
+    }
+    return 0;
+}
+
+/// Whether the file at `path` is `len` bytes of `byte`.
+fn hasLen(path: []const u8, len: usize, byte: u8) bool {
+    const node = vfs.lookup(path) orelse return false;
+    defer vfs.release(&node);
+    if (vfs.sizeOf(&node) != len) return false;
+    var at: usize = 0;
+    while (at < len) {
+        const n = vfs.readChecked(&node, at, read_buf[0..@min(read_buf.len, len - at)]) catch return false;
+        if (n == 0) return false;
+        for (read_buf[0..n]) |b| if (b != byte) return false;
+        at += n;
+    }
+    return true;
+}
+
 /// A disk that fails: the commit fails, and so does every `fsync` after
 /// it, of every file and of the volume, however often asked, and every
 /// operation; the failures are counted; unmounting still works, and
@@ -444,8 +571,12 @@ fn failingMounted() u32 {
         if (vfs.syncAt("/mnt") != error.Io) return 12;
     }
     if (vfs.write(&a, 0, "x") != error.Io) return 13;
+    // What the file's pages in the cache have is read from there still
+    // (the volume is not asked); what they have not, the volume refuses.
     var piece: [4]u8 = undefined;
-    if (vfs.readChecked(&a, 0, &piece) != error.Io) return 14;
+    const got = vfs.readChecked(&a, 0, &piece) catch return 14;
+    if (got != 4 or !std.mem.eql(u8, &piece, "comm")) return 14;
+    if (vfs.lookup("/mnt/never") != null) return 17;
     if ((myfsfs.errorsOf("/mnt") orelse 0) < 4) return 15;
     if (vfs.syncAll()) return 16;
     return 0;
@@ -772,6 +903,10 @@ noinline fn writeBlocks(path: []const u8, first: usize, count: usize, fill: ?usi
         @memset(block, @truncate(fill orelse i));
         if ((vfs.write(&node, i * 4096, block) catch return false) != 4096) return false;
     }
+    // Into the volume now, so that the files written in turns are in
+    // pieces on it: written back later, each file's pages would go
+    // together (what delayed allocation is for).
+    if (pieces_on_fat) fatfs.writeBackNode(&node) else myfsfs.writeBackNode(&node);
     return true;
 }
 

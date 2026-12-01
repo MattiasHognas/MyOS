@@ -1,6 +1,6 @@
 //! Model checks of the kernel's blocking protocols for several CPUs.
 //!
-//! Each model (`sleep_wake.zig`, `timeout.zig`, `mutex.zig`) describes a
+//! Each model (`sleep_wake.zig`, `timeout.zig`, `mutex.zig`, `request.zig`) describes a
 //! protocol as `docs/locking.md` says it works, and is checked here in
 //! every order its steps can happen (`tools/modelcheck`). Each rule the
 //! protocol depends on can be switched off, and for each there is a test
@@ -16,6 +16,7 @@ const modelcheck = @import("modelcheck");
 const sleep_wake = @import("sleep_wake.zig");
 const timeout = @import("timeout.zig");
 const mutex = @import("mutex.zig");
+const request = @import("request.zig");
 
 /// More than any model here needs; reaching it means a model grew by mistake.
 const max_states = 2_000_000;
@@ -99,4 +100,12 @@ test "mutex: one owner at a time, and every thread gets in" {
 
 test "mutex: looking and taking in two steps lets two threads in" {
     try expectOutcome(mutex.Model(.{ .internal_lock = false }), .invariant);
+}
+
+test "request: ended once or cancelled once, and not touched after its submitter returned" {
+    try expectOutcome(request.Model(.{}), null);
+}
+
+test "request: marked ended before its callback, it is used after its submitter returned" {
+    try expectViolation(request.Model(.{ .states = .ended_at_once }), "the ender used the request after the submitter had returned");
 }

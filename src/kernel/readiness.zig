@@ -8,7 +8,10 @@
 //! `unwatch`); the object calls `Source.changed` when it may have become
 //! readable or writable or hung up, which wakes the waiters hooked to it
 //! and no others (Linux's poll table on each object's wait queue). A
-//! woken waiter looks at what it watches again.
+//! waiter is a request of the completion core (`io.zig`): the first of
+//! its objects to change ends it (by compare-and-swap, so once), and the
+//! woken waiter looks at what it watches again; a change that comes as
+//! the wait gives up (its time, a signal) counts as one.
 //!
 //! `changed` takes no lock when nobody waits on the object: it moves the
 //! object's sequence on (a full fence) and then looks whether there are
@@ -52,30 +55,36 @@ const std = @import("std");
 
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
 const thread = @import("thread.zig");
-const timer = @import("timer.zig");
+const io = @import("io.zig");
 
-/// One thread waiting in `poll` (or `select`, `epoll_wait`), on as many
-/// objects as it watches.
+/// One thread waiting in `poll` (or `select`, `epoll_wait`, a signalfd's
+/// `read`), on as many objects as it watches: a request (`io.zig`) that
+/// the first of them to change ends, and that the thread waits for.
 pub const Waiter = struct {
-    thread: *thread.Thread,
-    /// Set by `changed` on any of its objects; cleared by the waiter
-    /// before it looks at them.
-    fired: std.atomic.Value(bool) = .init(false),
+    w: io.Waiter,
 
     /// A waiter for the calling thread.
     pub fn init() Waiter {
-        return .{ .thread = thread.current() };
+        return .{ .w = io.Waiter.init() };
     }
 
-    /// Clear `fired`: from here on a change is either seen by the look
-    /// that follows or wakes the wait after it.
-    pub fn arm(w: *Waiter) void {
-        w.fired.store(false, .seq_cst);
+    /// Hand the request over (again), before the thread looks at its
+    /// objects: from here on a change is either seen by the look that
+    /// follows or ends the request, and the wait after it.
+    pub fn arm(self: *Waiter) void {
+        if (self.w.req.pending()) return; // not ended since: still waiting
+        self.w.req.begin();
     }
 
-    /// Whether one of its objects has changed.
-    pub fn done(w: *const Waiter) bool {
-        return w.fired.load(.seq_cst);
+    /// Whether one of its objects has changed since `arm`.
+    pub fn done(self: *const Waiter) bool {
+        return !self.w.req.pending();
+    }
+
+    /// One of its objects changed: the request ends (once, whichever of
+    /// them comes first), which wakes the thread.
+    fn fire(self: *Waiter) void {
+        _ = self.w.req.endAlone(0);
     }
 };
 
@@ -180,9 +189,7 @@ pub const Source = struct {
                 _ = f(one, later);
                 continue;
             }
-            const w = one.waiter.?;
-            w.fired.store(true, .seq_cst);
-            thread.wake(w.thread);
+            one.waiter.?.fire();
         }
     }
 
@@ -292,11 +299,12 @@ pub const Outcome = enum { changed, timed_out, interrupted };
 
 /// Wait until one of `w`'s objects has changed since `w.arm()`, until the
 /// tick `deadline` (null: for ever). A signal or the end of the process
-/// ends the wait (`interrupted`).
+/// ends the wait (`interrupted`). A change that came as the wait gave up
+/// counts as one.
 pub fn wait(w: *Waiter, deadline: ?u64) Outcome {
-    return switch (timer.blockUntil(deadline, w)) {
-        .done => .changed,
-        .timed_out => if (w.done()) .changed else .timed_out,
+    return switch (w.w.waitAlone(deadline, .signal)) {
+        .ended => .changed,
+        .timed_out => .timed_out,
         .interrupted => .interrupted,
     };
 }

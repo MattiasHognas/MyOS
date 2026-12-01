@@ -20,7 +20,9 @@
 //! The object's pages are not written back by writers of other objects
 //! (`pagecache_core.Object.by_writers`): writing one takes the filesystem's
 //! lock, which such a writer (the filesystem itself) may hold. The
-//! write-back thread and `sync` write them.
+//! write-back thread and `sync` write them; a `write` held at the hard
+//! threshold waits for the write-back thread to (`pagecache_core`,
+//! `balanceAny`).
 //!
 //! ## Files that are only read
 //!
@@ -31,13 +33,27 @@
 //! filesystem: for myfs a walk of its tree, the block's checksum and two
 //! copies, 27 to 73 times Linux's time for a cached read, measured
 //! 2026-11-30; 2.1 to 4.9 times since, on myfs, FAT32 and EROFS alike,
-//! measured 2026-12-01: what is left is the cache's own lock, taken
-//! twice a page by `pagecache_core.readPlain`). A `write` to such a file puts its bytes in the object's
-//! page and in the filesystem at once, as for a mapped file, so the order
-//! of what reaches the disk is as it was; such an object has no dirty
-//! pages unless it is also mapped. The filesystem gives its hold up
+//! measured 2026-12-01, when the cache's one lock was taken twice a page;
+//! a cached page is now found under its hash chain's lock alone:
+//! `pagecache_core.Cache.pinCached`). The filesystem gives its hold up
 //! (`put`) when the file's last name goes, when it has too many, and
 //! before the volume is unmounted: the object then goes as any does.
+//!
+//! ## Writing
+//!
+//! A `write` to a file on a disk (myfs, FAT32) puts its bytes in the
+//! object's pages only (`pagecache.copyInDirty`), grows the object's size
+//! (`FileObject.size`, the file's size from then on, while it is larger
+//! than the filesystem's) and only then makes the pages written
+//! (`pagecache.markWritten`), so a write-back never takes new bytes
+//! without the size that has them. The filesystem is told at write-back
+//! (`Fs.write`), which grows its file: Linux's delayed allocation. The
+//! time of the write is kept with the object (`FileObject.mtime`) and
+//! given to the file at write-back. The filesystem keeps the room the
+//! pages will take at `write`, counting them in a group of its own
+//! (`pagecache_core.Object.group`). `writeBack` and `syncObject` have the
+//! pages written back by a syncer thread (`pagecache.syncAway`): their
+//! callers are deep in a system call already.
 //!
 //! ## Pages written through mappings
 //!
@@ -115,9 +131,14 @@ pub const Fs = struct {
     /// Fill `buf` (a page) with the file's bytes from `offset`, zeroes past
     /// its end. Sleeps; no lock is held.
     read: *const fn (fo: *FileObject, offset: u64, buf: []u8) IoError!void,
-    /// Write `data` to the file at `offset` (inside its size): a page
+    /// Write `data` to the file at `offset` (inside the object's size,
+    /// which may be past the filesystem's: the file grows): a page
     /// written back. Sleeps; no lock is held.
     write: *const fn (fo: *FileObject, offset: u64, data: []const u8) IoError!void,
+    /// Write the whole pages `pages`, neighbours, to the file from
+    /// `offset` (a page's), as far as the object's size goes: `write` of
+    /// many at once. Null: `write` for each.
+    write_pages: ?*const fn (fo: *FileObject, offset: u64, pages: []const *const core.Page) IoError!void = null,
     /// The object's last hold went and its pages were written back
     /// (`failed`: some could not be, and are lost now: the filesystem
     /// makes that an error that sticks). With the filesystem's lock held,
@@ -149,7 +170,22 @@ pub const FileObject = struct {
     next: ?*FileObject = null,
     /// The file's size as the object goes by: set by the filesystem as it
     /// changes, before a page past a new end is taken out (`truncate`).
+    /// Larger than the filesystem's own while pages written past its end
+    /// are not written back yet (see "Writing" above): then it is the
+    /// file's size, which `stat` and every call see.
     size: std.atomic.Value(u64),
+    /// When the file was last written through the object and not yet
+    /// written back with that time (nanoseconds since 1970; 0: never, or
+    /// the time was set since): the file's modification and change time
+    /// until then, and what the write-back sets them to. The filesystem's.
+    mtime: std.atomic.Value(i64) = .init(0),
+    /// The file is gone (its inode freed): pages written back go nowhere.
+    /// Set by the filesystem, under its lock.
+    gone: bool = false,
+    /// Write-backs that failed for want of room on the volume (of the
+    /// failed ones: `pagecache.errorCount`), for the error a holder is
+    /// told (`ENOSPC`, not `EIO`).
+    no_space: std.atomic.Value(u64) = .init(0),
     /// Holds: regions of mappings, and calls using it for a moment. Made
     /// more from nothing only under the filesystem's lock, as it is found.
     refs: std.atomic.Value(u32) = .init(1),
@@ -165,8 +201,9 @@ pub const FileObject = struct {
     /// the next: the filesystem's, under its lock (see "Files that are
     /// only read" at the top of the file).
     cached: bool = false,
-    /// It was mapped shared at some time: it may have dirty pages to
-    /// write back. The filesystem's, under its lock.
+    /// It was mapped shared at some time (a page written back without a
+    /// `write`'s time takes the time of its write-back). The
+    /// filesystem's, under its lock.
     mapped: bool = false,
     /// Where the file is read in sequence (`Fs.ahead`): the file's own
     /// read-ahead, by its pages, wherever its blocks are on the device.
@@ -187,7 +224,7 @@ var mappers_lock: Mutex = .{};
 pub fn create(fs: *const Fs, file: *const vfs.Node, key: u64, size: u64) ?*FileObject {
     const fo = heap.allocator.create(FileObject) catch return null;
     fo.* = .{ .fs = fs, .file = file.*, .key = key, .size = .init(size) };
-    fo.obj = .{ .backing = .{ .ctx = fo, .ops = &backing_ops }, .volume = &fo.volume, .by_writers = false, .is_file = true, .readahead = &fo.ra };
+    fo.obj = .{ .backing = .{ .ctx = fo, .ops = &backing_ops }, .volume = &fo.volume, .by_writers = false, .is_file = true, .runs_here = true, .readahead = &fo.ra };
     vfs.retain(&fo.file);
     return fo;
 }
@@ -259,7 +296,8 @@ fn nodeRelease(n: *const vfs.Node) void {
     // Held again after this (and let go of again: the releaser comes back
     // for it), it is not to be freed by this call.
     const seen = fo.revivals.load(.acquire);
-    pagecache.sync(&fo.obj) catch {};
+    // (By a syncer: this may be an unmount's system call, `drainLater`.)
+    pagecache.syncAway(&fo.obj) catch {};
     if (!fo.fs.forget(fo, pagecache.hasError(&fo.obj), seen)) return; // held again
     // Nothing reaches it now: no region (no hold), not in the list.
     {
@@ -296,21 +334,24 @@ fn nodeSync(n: *const vfs.Node, data_only: bool) vfs.Error!void {
 
 /// `nodeSync`: for `msync(MS_SYNC)`.
 pub fn syncObject(fo: *FileObject, data_only: bool) vfs.Error!void {
-    const written = pagecache.sync(&fo.obj);
+    const written = pagecache.syncAway(&fo.obj);
     try vfs.sync(&fo.file, data_only);
     written catch return error.Io;
 }
 
 /// Write the object's dirty pages back to the file (not on the medium yet:
 /// the filesystem's commit does that). `error.Io` if any could not be.
+/// By a syncer thread (`pagecache.syncAway`): the callers are deep in a
+/// system call already, and a page's write-back is deep in its
+/// filesystem.
 pub fn writeBack(fo: *FileObject) vfs.Error!void {
-    pagecache.sync(&fo.obj) catch return error.Io;
+    pagecache.syncAway(&fo.obj) catch return error.Io;
 }
 
 // ---------------------------------------------------------------------
 // The object as the cache sees it
 
-const backing_ops: core.Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .size = backingSize, .unmap = unmapPage, .ahead = aheadPages };
+const backing_ops: core.Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .write_pages = writePages, .size = backingSize, .unmap = unmapPage, .ahead = aheadPages };
 
 fn aheadPages(ctx: *anyopaque, first: u64, n: u64) void {
     const fo = objectOf(ctx);
@@ -336,6 +377,23 @@ fn writePage(ctx: *anyopaque, index: u64, page: *const core.Page) IoError!void {
     if (at >= size) return; // cut short meanwhile: nothing of it is the file's
     const n: usize = @intCast(@min(PAGE, size - at));
     return fo.fs.write(fo, at, page[0..n]);
+}
+
+/// Neighbouring dirty pages written back as one call into the
+/// filesystem (`Fs.write_pages`, else a page at a time): one walk of its
+/// structures for all of them (a page at a time, a 64 MiB file took nine
+/// times as long to write back into myfs, measured 2026-12-01). On the
+/// thread that writes back (`pagecache_core.Object.runs_here`).
+fn writePages(ctx: *anyopaque, first: u64, pages: []const *const core.Page) IoError!void {
+    const fo = objectOf(ctx);
+    for (pages, 0..) |_, i| denyWrites(fo, (first + i) * PAGE);
+    const size = fo.size.load(.acquire);
+    if (first * PAGE >= size) return;
+    const f = fo.fs.write_pages orelse {
+        for (pages, 0..) |p, i| try writePage(ctx, first + i, p);
+        return;
+    };
+    return f(fo, first * PAGE, pages);
 }
 
 fn backingSize(ctx: *anyopaque) u64 {

@@ -11,7 +11,10 @@ and its notes, is this file at the tag `v0.1.0`
 ## How this file is kept
 
 - **By area, not by milestone.** A task sits under the part of the system
-  it changes. What comes when is the list [Next](#next) alone.
+  it changes. What comes when is the list [Next](#next) alone: a list
+  without numbers, in the order the work comes (the first is the work
+  now), so that nothing elsewhere points at an item by its place. A
+  finished item is taken out of Next, as its tasks are out of their area.
 - **Two kinds of task in each area.** *Planned*: decided, and done when its
   turn in Next comes. *When needed*: known and written down, but done only
   when a program, a benchmark or a bug asks for it (corners of exactness
@@ -38,32 +41,26 @@ and its notes, is this file at the tag `v0.1.0`
 
 ## Next
 
-1. **The I/O core as completions**, whole and in one go, with the NVMe
-   driver's requests and the page cache's writing side on it
-   (and a cached read without the cache's one lock for every page, which
-   the same rewrite touches: decided 2026-12-01)
-   ([I/O core](#io-core-and-the-page-cache)). Decided 2026-11-30 as the
-   first work after 0.1.
-2. **Compatibility checks with real programs**: Debian's `script` and tmux on
-   the pseudo-terminals, and a static busybox ([Programs and
-   compatibility](#programs-and-compatibility)). Decided 2026-12-01: early,
-   right after the I/O core, so what they find is fixed before more is
-   built on it.
-3. **A first boot on a real machine**: the Planned tasks of
-   [Hardware and platform](#hardware-and-platform) (reboot and shutdown,
-   USB keyboards and mice, a real network card, booting without an HPET,
-   then the boot itself). Decided 2026-12-01: after the I/O core, so the
-   new drivers are written on the completion core once.
-4. **Profiles, and the sandboxing calls onto views and rights** (the
-   Planned tasks of [Views, rights and profiles](#views-rights-and-profiles)),
-   **together with the desktop's groundwork** (the framebuffer
-   write-combining, the KMS core, input devices: [Desktop](#desktop),
-   *Groundwork*), so the profiles have a display and input devices to
-   grant. Decided 2026-12-01. They come before any graphical program does.
-5. **The desktop**, the rest of [Desktop](#desktop), as the research of
-   2026-12-01 decided it ([research](research.md#graphics-and-the-desktop)):
-   Debian's compositors without a GPU first, then the GPU, then a
-   compositor of MyOS's own.
+- **Compatibility checks with real programs**: Debian's `script` and tmux on
+  the pseudo-terminals, and a static busybox ([Programs and
+  compatibility](#programs-and-compatibility)). Decided 2026-12-01: early,
+  right after the I/O core, so what they find is fixed before more is
+  built on it.
+- **A first boot on a real machine**: the Planned tasks of
+  [Hardware and platform](#hardware-and-platform) (reboot and shutdown,
+  USB keyboards and mice, a real network card, booting without an HPET,
+  then the boot itself). Decided 2026-12-01: after the I/O core, so the
+  new drivers are written on the completion core once.
+- **Profiles, and the sandboxing calls onto views and rights** (the
+  Planned tasks of [Views, rights and profiles](#views-rights-and-profiles)),
+  **together with the desktop's groundwork** (the framebuffer
+  write-combining, the KMS core, input devices: [Desktop](#desktop),
+  *Groundwork*), so the profiles have a display and input devices to
+  grant. Decided 2026-12-01. They come before any graphical program does.
+- **The desktop**, the rest of [Desktop](#desktop), as the research of
+  2026-12-01 decided it ([research](research.md#graphics-and-the-desktop)):
+  Debian's compositors without a GPU first, then the GPU, then a
+  compositor of MyOS's own.
 
 The other Planned tasks of each area fit in between, where they do not
 hold up these.
@@ -71,48 +68,6 @@ hold up these.
 ---
 
 ## I/O core and the page cache
-
-*Planned*
-
-- [ ] **The I/O core as completions.** An operation on a socket, pipe or
-  file is a request that ends in a callback, and a readiness change is one
-  such event; `epoll` and `poll` are built on it ([beyond
-  Linux](design-beyond-linux.md), decision 2).
-  - Decided 2026-11-30: done whole, in one go (sockets, pipes, files, the
-    disk, `epoll` and `poll` on top), as the first work after 0.1, not in
-    parts. Sized then: about 15 000 lines in 15 files and 60 to 70 places
-    that wait (the disk alone: about 3 500 lines, 14 places). Timeouts,
-    signals and cancelling a request that is ending are the hard part,
-    and `epoll`'s exact edges are built on it again.
-- [ ] **NVMe requests ended through the completion core**, as the
-  network's are: today an I/O thread starts up to eight commands and then
-  waits for each (`pagecache.ioThread`, `nvme.startPages`).
-- [ ] **The page cache's writing side**: `write` into a file's pages only,
-  the filesystem told at write-back or `fsync` (Linux's delayed
-  allocation), on myfs and FAT32. Until then `write` puts the bytes in the
-  file's page and in the filesystem at once.
-  - Decided 2026-11-30: with the completions (both change how data
-    reaches the disk). Sized then: 5000 to 7000 lines in 12 files. Room
-    kept at `write`, so a full volume is still reported to the call that
-    filled it; myfs's commit order and FAT32's six rules stated again,
-    and the crash replay's promises with them; an error found after
-    `write` returned kept for the next `fsync` or `close` of that
-    descriptor.
-  - The baseline, 2026-12-01 ([development](development.md#storage-against-linux)):
-    `native_seq_write` 3.0–3.1 times Linux's ext4 (4.8–5.0 with 4
-    copies), `native_rand_write` 1.6 (2.8–2.9), `native_rand_write_cold`
-    2.65, `native_create` 3.2–3.6 (12–17), `vfat_rand_write` 1.8
-    (2.0–2.5), `vfat_rand_write_cold` 1.35–1.52.
-- [ ] **A cached read without the cache's one lock for every page.**
-  `pagecache_core.readPlain` finds and pins each page under the cache's
-  spinlock (`cached_pages`), copies it, and takes the lock again to unpin
-  it: 32 turns at one lock for a 64 KiB `read`. Measured 2026-12-01 on
-  all three filesystems alike: `seq_read` 4.0–4.9 times Linux (6.7 µs a
-  64 KiB call against 1.4–1.7 µs), `rand_read` 2.1–2.6 times, 4–7 times
-  with 4 copies; in `erofs_seq_read`'s run the lock was contended 7.0
-  million times, 3.4 s waited. Pages found and pinned for a whole call at
-  once, and a lookup that does not take the cache's one lock (a lock per
-  object, or lookups without a lock as Linux's `filemap_read`).
 
 *When needed*
 
@@ -126,8 +81,32 @@ hold up these.
   where myfs's is 1.33); and EROFS's random reads from the disk with 4
   copies are 1.9–2.2 times, though EROFS fills a page without its
   volume's lock. The read-ahead of several sequences, or the I/O threads
-  (each starts up to eight requests and then waits for each: the
-  Planned task of NVMe requests ended through the completion core).
+  (since 2026-12-01 they wait for no request they could start: measure
+  again first).
+- [ ] **One reader of cached pages as fast as Linux's**: with the
+  cache's one lock gone from it (2026-12-01), one copy of `seq_read` is
+  still 4.5–4.9 times Linux (6.5–6.8 µs a 64 KiB call) and `rand_read`
+  2.1–2.5 ([development](development.md#storage-against-linux)); with 4
+  copies 2.5–3.6 (5.8 for myfs's `rand_read`). Profile `erofs_seq_read`
+  alone first: `readPlain`'s work a page, the read-ahead table's lock
+  once a call (`lookAhead`), the copy.
+- [ ] **Sockets' receives as requests that carry the bytes**: a TCP or
+  Unix-domain `recv` that waits is ended with "something changed" and
+  copies itself (`io.waitKillable`), as the terminal's and inotify's do;
+  a pipe's and an eventfd's are ended with their bytes. Once a benchmark
+  shows the second look, the segment's data handed to the request
+  (`MSG_PEEK`, `MSG_WAITALL`, `SO_RCVLOWAT` and the window a read opens
+  are what make it more than a copy).
+- [ ] **A page cache's waiter woken only by what it waits for**: a
+  thread waiting for a busy page, a request or a page's pins sleeps on
+  one queue of the cache's, which every such change wakes
+  (`pagecache.Env.busy`); a request's own queue (`io.Queue`) for each.
+- [ ] **NVMe commands a thread waits for on the completion core too**:
+  the driver's waiting calls (`nvme.read`, `write`, `flush`, the admin
+  commands, the requests the page cache cannot start) still sleep on a
+  queue per command ID and watch their own time (`waitFor`, `stalled`);
+  a request of their own ended by the interrupt, with the watchdog's
+  timeouts, would leave one way.
 - [ ] **Threads of one epoll instance woken one at a time**: a change
   wakes every thread waiting in `epoll_wait` on it; Linux's waits are
   exclusive, and it wakes the next only if events are left.
@@ -153,10 +132,27 @@ hold up these.
   reclaim than visiting every region of every mapper under one mutex
   (`filemap.zig`'s `mappers_lock`): a reverse map or an interval tree per
   object, once a benchmark of many mappers or large mappings shows it.
-- [ ] **`ENOSPC` from `msync` and `fsync`** when a mapped page could not be
-  written back for want of room (`EIO` today), and a file's modification
-  time set at the first write through a mapping (Linux's `page_mkwrite`;
-  today when the page is written back).
+- [ ] **Room kept for a page written through a mapping**, and its
+  modification time set at that first write (Linux's `page_mkwrite`,
+  which gives `SIGBUS` on a full volume): `write` keeps room since the
+  writing side (2026-12-01), a mapping's write does not, so a full
+  volume is found at its write-back (`ENOSPC` from `msync`, `fsync` and
+  `close` then), and its time is that of the write-back.
+- [ ] **Room kept without the volume's mutex**: every `write` to a file
+  on a disk takes it a moment to keep room (`myfsfs.keepRoom`,
+  `fatfs.keepRoom`); a count of the volume's, as the finer locking of
+  myfs comes ([locking](locking.md), the table of calls).
+- [ ] **The room a myfs page keeps, measured**: two blocks for each page
+  written and not yet in the volume (`ROOM_PER_PAGE`), which is the
+  worst case of the tree; on a volume nearly full each `write` then
+  waits for a commit round before `ENOSPC` is sure. Count what the tree
+  takes, if a program on a nearly full volume shows it.
+- [ ] **A write through a mapping wakes the committer**, as a `write`
+  does: today the commit after it comes once the write-back thread has
+  written the page (up to 35 seconds; `persistence.md`, "Mappings").
+- [ ] **An error of a FAT32 file told once to each open file**: FAT32's
+  nodes of a file share one `fatfs.File`, so a failed write-back is told
+  to every `close` after it, not once to each (as myfs's are).
 - [ ] **A ring interface for I/O**, if one is ever offered (the completion
   core is underneath): a few operations, no hidden worker threads, the
   same checks as the ordinary calls (io_uring's record: [beyond
@@ -165,6 +161,30 @@ hold up these.
 ## Storage and filesystems
 
 *Planned*
+
+- [ ] **Writing a large file as fast as Linux's ext4**: `native_seq_write`
+  3.7 times Linux with one copy (72.8 µs a 64 KiB call against 19.7 µs)
+  and 3.6 with four (235 µs against 65 µs), measured 2026-12-01 after the
+  writing side ([development](development.md#storage-against-linux)).
+  The profile of it alone (`tools/bench/results/storage-21c60bb-seq-write-profile.txt`):
+  45% in `copyInDirty` at the page cache's one lock, 22% idle (the
+  writer waiting for the write-back thread, the `fsync` for a syncer),
+  12% the copy from the program, `crc32c` 2.6%; the lock met 3.9
+  million times in the run, 2.7 s waited. Where to look: the writer
+  takes the lock about three times a page (`getPage`, `markWritten`,
+  `unpinAll`: once a call would do), and the write-back once a page and
+  twice a block for the volume's copy of the data (myfs's file pages are
+  copied again into the device's pages: write the file's page as the
+  block, with no second copy); one object written back by one thread at
+  `fsync` (several runs in flight); copy-on-write and the commit are not
+  what it costs.
+- [ ] **Many small files written at once as before the writing side**:
+  `native_create` with 2 copies 11.8 times Linux, with 4 29.9 (5.5 and
+  11.8 before it; with one copy it is faster, 1.97 against 3.9),
+  `native_unlink` 1.8 (1.25). Each file has an object from its first
+  `write`, the volume lets one of its 1024 go for each new one past that
+  (written back by a syncer), and every `write` and `close` takes the
+  volume's mutex a moment (`keepRoom`, `flush`). Profile it first.
 
 - [ ] **A and B partitions for the system image**: boot from the one
   marked active; an update writes the other with `tools/mkerofs`'s image
@@ -446,7 +466,7 @@ hold up these.
 
 ## Views, rights and profiles
 
-*Planned* (Next 2; [beyond Linux](design-beyond-linux.md), decision 1)
+*Planned* (in Next, with the desktop's groundwork; [beyond Linux](design-beyond-linux.md), decision 1)
 
 - [ ] **Profiles applied from outside**: a short declaration of a view,
   rights, limits, the network grant (`myos_net`: set by the process itself
@@ -630,7 +650,7 @@ hold up these.
 
 ## Hardware and platform
 
-*Planned* (Next 3: for a first boot on a real machine; decided 2026-12-01)
+*Planned* (in Next: the first boot on a real machine; decided 2026-12-01)
 
 - [ ] **Reboot and shutdown**: Linux's `reboot` call (`RESTART`,
   `POWER_OFF`, `HALT`, with its magic numbers; for user 0, as Linux's
@@ -725,7 +745,7 @@ Xwayland).
 **Done when:** several user programs show windows and are used through
 them, and a graphical terminal runs.
 
-*Groundwork* (Next 3, with the profiles)
+*Groundwork* (in Next, with the profiles)
 
 - [ ] **The framebuffer mapped write-combining** (through the PAT), not
   with ordinary caching: the usual setting, and much faster for drawing

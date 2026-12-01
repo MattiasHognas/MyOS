@@ -59,7 +59,7 @@ const std = @import("std");
 const packet = @import("packet.zig");
 const netdev = @import("netdev.zig");
 const SpinLock = @import("../sync/spinlock.zig").SpinLock;
-const WaitQueue = @import("../sync/wait_queue.zig").WaitQueue;
+const io = @import("../io.zig");
 const timer = @import("../timer.zig");
 const clock = @import("../clock.zig");
 const heap = @import("../heap.zig");
@@ -85,7 +85,7 @@ var lock: SpinLock = .{ .rank = .net_stack };
 var device: ?*const netdev.Device = null;
 var arp: packet.ArpCache = .{};
 /// Threads waiting for an ARP reply or an echo reply.
-var waiters: WaitQueue = .{};
+var waiters: io.Queue = .{};
 /// (Longer than a frame: TCP writes a segment's data after room for its
 /// longest header, then moves it up.)
 var out: [1600]u8 = undefined;
@@ -167,14 +167,14 @@ pub fn linkChanged(_: *const netdev.Device, up: bool) void {
             arp = .{};
         } else if (lease != null) {
             lease_verify = true;
-            _ = lease_waiters.wakeAll();
+            _ = lease_waiters.endAll(0);
         } else {
             // No lease to renew: whoever keeps asking for one asks now
             // (`keepAddress`), not when its wait is over.
             link_came = true;
-            _ = lease_waiters.wakeAll();
+            _ = lease_waiters.endAll(0);
         }
-        _ = waiters.wakeAll(); // (those waiting for ARP or an echo look again)
+        _ = waiters.endAll(0); // (those waiting for ARP or an echo look again)
     }
     if (up) tcpLinkUp(nowMs());
 }
@@ -565,7 +565,7 @@ fn udpIn(p: packet.Ipv4, from: ?packet.Mac, link_broadcast: bool) void {
         if (sock.peer_port != 0 and (sock.peer_addr != p.src or sock.peer_port != u.src_port)) continue;
         sock.push(p.src, u.src_port, p.dst, u.data);
         if (sock.on_change) |f| f(sock.ctx);
-        _ = sock.waiting.wakeAll();
+        _ = sock.waiting.endAll(0);
         return;
     }
     drop(); // nobody has the port: its sender is told so
@@ -608,7 +608,7 @@ fn udpRefused(u: packet.Unreachable) void {
         if (sock.addr != 0 and sock.addr != u.src) continue;
         sock.refused = true;
         if (sock.on_change) |f| f(sock.ctx);
-        _ = sock.waiting.wakeAll();
+        _ = sock.waiting.endAll(0);
     }
 }
 
@@ -645,7 +645,7 @@ pub const Udp = struct {
     on_change: ?*const fn (ctx: usize) void = null,
     ctx: usize = 0,
     /// Threads waiting for a datagram of it.
-    waiting: WaitQueue = .{},
+    waiting: io.Queue = .{},
     /// Its peer's machine said nobody has the port (ICMP): the next `send`
     /// or `recv` fails with that, once.
     refused: bool = false,
@@ -767,7 +767,7 @@ pub fn udpClose(u: *Udp) void {
         const held = lock.acquire();
         defer unlock(held);
         const q = u.queue;
-        _ = u.waiting.wakeAll();
+        _ = u.waiting.endAll(0);
         u.* = .{};
         break :blk q;
     };
@@ -1023,7 +1023,7 @@ fn dhcpIn(_: Ip, src_port: u16, data: []const u8) void {
     if (src_port != dhcp.SERVER_PORT or dhcp_deaf) return;
     const dev = device orelse return;
     dhcp_reply = dhcp.parseReply(data, dhcp_xid, dev.mac) orelse return;
-    _ = waiters.wakeAll();
+    _ = waiters.endAll(0);
 }
 
 /// Send `message` to the DHCP server at `to` (the broadcast address:
@@ -1043,7 +1043,7 @@ fn dhcpExchange(to: Ip, message: []const u8, want: dhcp.Kind, ms: u64) ?dhcp.Rep
             udpSendLocked(to, dhcp.CLIENT_PORT, dhcp.SERVER_PORT, message) catch return null;
             again = clock.nanos() + std.time.ns_per_s;
         }
-        _ = waiters.waitTimeoutKillable(&lock, timer.msToTicks(20));
+        _ = io.waitTimeoutKillable(&waiters, &lock, timer.msToTicks(20));
     }
     return null;
 }
@@ -1061,7 +1061,7 @@ var lease_retry_ms: u64 = 0;
 /// its phase; with no answer it stays as it was.
 pub var lease_verify: bool = false;
 /// Whoever keeps the lease (`leaseWait`), woken when the link comes back.
-var lease_waiters: WaitQueue = .{};
+var lease_waiters: io.Queue = .{};
 /// The least time between two asks while renewing (RFC 2131 4.4.5: 60
 /// seconds); tests shorten it.
 pub var lease_min_retry_ms: u64 = 60_000;
@@ -1336,7 +1336,7 @@ pub fn leaseWait(ms: u64) void {
     const held = lock.acquire();
     defer unlock(held);
     if (lease_verify) return;
-    _ = lease_waiters.waitTimeoutKillable(&lock, timer.msToTicks(ms));
+    _ = io.waitTimeoutKillable(&lease_waiters, &lock, timer.msToTicks(ms));
 }
 
 /// The link came up while there was no lease (`linkChanged`): the one who
@@ -1409,7 +1409,7 @@ pub fn keepAddress(k: *Keeper, ms: u64) Kept {
         // then); the link coming up ends the wait.
         const wait = if (s == .by_hand) discoverWaitMs(4) else if (k.unanswered != 0) discoverWaitMs(k.unanswered - 1) else 0;
         if (wait != 0 and !link_came) {
-            _ = lease_waiters.waitTimeoutKillable(&lock, timer.msToTicks(wait));
+            _ = io.waitTimeoutKillable(&lease_waiters, &lock, timer.msToTicks(wait));
             if (link_came) k.unanswered = 0;
             link_came = false;
             // The wait before an ask is over: it goes now, unless there
@@ -1484,7 +1484,7 @@ fn arpIn(dev: *const netdev.Device, a: packet.Arp) void {
         return;
     }
     arp.insert(a.sender_ip, a.sender_mac);
-    _ = waiters.wakeAll();
+    _ = waiters.endAll(0);
     if (a.op != packet.ARP_REQUEST) return;
     @memset(out[0..packet.ETH_MIN_FRAME], 0);
     packet.writeEthernet(&out, a.sender_mac, dev.mac, packet.ETHERTYPE_ARP);
@@ -1515,12 +1515,12 @@ fn icmpIn(p: packet.Ipv4, from_mac: ?packet.Mac) void {
                 if (!sock.used or !sock.echo or sock.port != e.id) continue;
                 sock.push(p.src, 0, p.dst, p.payload);
                 if (sock.on_change) |f| f(sock.ctx);
-                _ = sock.waiting.wakeAll();
+                _ = sock.waiting.endAll(0);
             }
             const w = echo_wanted orelse return;
             if (p.src == w.from and e.id == w.id and e.seq == w.seq) {
                 echo_seen = true;
-                _ = waiters.wakeAll();
+                _ = waiters.endAll(0);
             }
         },
         else => {},
@@ -1562,7 +1562,7 @@ fn resolveLocked(dev: *const netdev.Device, next: Ip, ms: u64) ?packet.Mac {
             arpRequest(dev, next);
             asked = clock.nanos() + 200 * std.time.ns_per_ms;
         }
-        _ = waiters.waitTimeoutKillable(&lock, timer.msToTicks(20));
+        _ = io.waitTimeoutKillable(&waiters, &lock, timer.msToTicks(20));
     }
     return arp.lookup(next);
 }
@@ -1586,7 +1586,7 @@ pub fn ping(dst: Ip, id: u16, seq: u16, ms: u64) bool {
     sendFrame(dev, out[0..@max(icmp_at + len, packet.ETH_MIN_FRAME)]);
     const until = clock.nanos() + ms * std.time.ns_per_ms;
     while (!echo_seen and clock.nanos() < until) {
-        _ = waiters.waitTimeoutKillable(&lock, timer.msToTicks(20));
+        _ = io.waitTimeoutKillable(&waiters, &lock, timer.msToTicks(20));
     }
     return echo_seen;
 }
@@ -1699,7 +1699,7 @@ pub const Conn = struct {
     /// Threads waiting for something of this connection (room, data, its
     /// opening, its end), under its lock: woken when it changes, and only
     /// they.
-    waiting: WaitQueue = .{},
+    waiting: io.Queue = .{},
     /// When `c` next has something to do though nothing comes (ms, as
     /// `nowMs`; `NO_DEADLINE`: never), as of its last `tcpPump`: what TCP's
     /// thread looks at, without the lock.
@@ -1765,7 +1765,7 @@ pub const Listener = struct {
     on_change: ?*const fn (ctx: usize) void = null,
     ctx: usize = 0,
     /// Threads waiting in `accept`, under the stack's lock.
-    waiting: WaitQueue = .{},
+    waiting: io.Queue = .{},
     /// When it last answered a SYN with a cookie (milliseconds): only
     /// for a while after that is an ACK taken to bring one back, so that
     /// nobody can guess at cookies when there was no reason for them.
@@ -2205,7 +2205,7 @@ fn tcpPump(cn: *Conn) void {
         }
     }
     if (cn.on_change) |f| f(cn.ctx);
-    _ = cn.waiting.wakeAll();
+    _ = cn.waiting.endAll(0);
     // Nobody holds it and nothing more is sent or taken in: all that is
     // left is to answer a FIN that comes again. Its buffers go now, not
     // when TIME-WAIT is over.
@@ -2238,7 +2238,7 @@ fn tcpPump(cn: *Conn) void {
                 l.arrived +%= 1;
             }
             if (l.on_change) |f| f(l.ctx);
-            if (open) _ = l.waiting.wakeOne();
+            if (open) _ = l.waiting.endFirst(0);
         }
     }
     if (cn.c.state == .closed and (cn.orphan or cn.listener != null)) {
@@ -2558,7 +2558,7 @@ fn noConnection(p: packet.Ipv4, s: tcp.Segment, local: tcp.Endpoint, remote: tcp
 /// for something to happen to it, at most until `until` (nanoseconds of
 /// the clock). False if that time has come. With `on` held, the lock of
 /// what is waited for and the only one: let go while waiting.
-fn tcpWait(queue: *WaitQueue, on: *SpinLock, until: u64) TcpError!bool {
+fn tcpWait(queue: *io.Queue, on: *SpinLock, until: u64) TcpError!bool {
     const t = clock.nanos();
     if (t >= until) return false;
     // What this thread sent to ourselves is taken in before it sleeps:
@@ -2574,7 +2574,7 @@ fn tcpWait(queue: *WaitQueue, on: *SpinLock, until: u64) TcpError!bool {
     }
     // (In pieces of at most a minute: `until` may be "never".)
     const ticks = @max(timer.msToTicks(@min((until - t) / std.time.ns_per_ms, 60_000)), 1);
-    if (queue.waitTimeoutKillable(on, ticks) == .interrupted) return error.Interrupted;
+    if (io.waitTimeoutKillable(queue, on, ticks) == .interrupted) return error.Interrupted;
     return true;
 }
 
@@ -2715,7 +2715,7 @@ pub fn tcpAccept(l: *Listener, ms: u64) TcpError!*Conn {
     // One waiter is woken for each connection that comes (`tcpPump`):
     // one that leaves with one still there wakes the next.
     defer if (acceptable(l) != null) {
-        _ = l.waiting.wakeOne();
+        _ = l.waiting.endFirst(0);
     };
     while (true) {
         if (acceptable(l)) |q| {
@@ -2745,7 +2745,7 @@ pub fn tcpUnlisten(l: *Listener) void {
         const held = lock.acquire();
         defer lock.release(held);
         l.on_change = null;
-        _ = l.waiting.wakeAll();
+        _ = l.waiting.endAll(0);
         var at = listenBucket(l.port);
         while (at.*) |one| : (at = &one.hash_next) {
             if (one == l) {
@@ -2773,7 +2773,7 @@ pub fn tcpUnlisten(l: *Listener) void {
                         if (one.acceptable) {
                             to.arrived +%= 1; // (new there: an edge for its socket)
                             if (to.on_change) |f| f(to.ctx);
-                            _ = to.waiting.wakeOne();
+                            _ = to.waiting.endFirst(0);
                         }
                         continue;
                     }

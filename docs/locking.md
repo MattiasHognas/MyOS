@@ -29,6 +29,16 @@ protocols have also been model-checked (see
   none); they
   are taken after the table of mounted volumes' mutex and, for myfs, the
   list of its volumes' (`fs/myfsfs.zig`), never the other way round.
+  A `write` to a file on a disk copies into the file's pages with no
+  volume's mutex held (it takes it a moment to keep room), and its
+  pages' write-back takes the mutex (`filemap.Fs.write`): so a writer
+  held at the cache's hard threshold waits for the write-back thread
+  instead of writing a file's page back itself, and a system call that
+  has pages written back (`fsync`, `ftruncate`, a commit's write-back
+  of every file) hands them to the cache's syncer threads
+  (`pagecache.syncAway`), holding no volume's mutex while it waits. A
+  `rename` of a file with pages not yet written back waits, its
+  volume's mutex let go, while a commit writes back (`renameGate`).
   So a page fault in a mapping of a file on a disk lets the address-space
   lock go to read the page, and looks again under it after
   (`user_memory.handleFault`, "A page of a file on a disk"); and a
@@ -63,15 +73,16 @@ belongs to this CPU.
 | Process-tree lock (one, global) | `process_tree` | Parent and child links, descendant counts, reference counts, exit statuses and the threads waiting for them | `process.zig` |
 | A process's address-space lock | `address_space` | Its regions, its `brk` heap, its user page tables, and the taking of its slots for ranges being unmapped (`retiring`; a slot is let go without it, after the flush, see [below](#address-spaces-and-the-tlb)). Taken once per page fault | `user_memory.zig` |
 | A process's descriptor-table lock | `descriptor_table` | Its open files and their reference counts | `syscall.zig` |
-| Page-cache index lock (one, global) | `cached_pages` | The cached pages of every object: the index, each page's state and pins, the clean and dirty lists, the counts, the objects' sticky errors, the read-ahead streams of block devices, the pool of requests of many pages (which are free, which done) and the I/O threads' queue of them, and the threads waiting for a busy page, a request, write-back work or a request to do; released while a request is read, written or flushed (by an I/O thread, which takes it only to find the pages and to put them in their new states) and while a thread sleeps | `pagecache.zig`, `pagecache_core.zig` |
+| Page-cache index lock (one, global) | `cached_pages` | The cached pages of every object: the index, each page's state and pins, the clean and dirty lists, the counts, the objects' sticky errors, the read-ahead streams of block devices, the pool of requests of many pages (which are free, which done) and the I/O threads' queue of them, the syncers' queue of objects to write back, and the threads waiting for a busy page, a request, write-back work, a request to do or a sync asked of a syncer; released while a request is read, written or flushed (by an I/O thread, which takes it only to find the pages, or by the callback of a request that ended, which puts them in their new states) and while a thread sleeps. Not taken by a read of pages the cache has (below) | `pagecache.zig`, `pagecache_core.zig` |
+| A group of the page cache's hash chains' lock (64) | `cached_index` | The chains of its group, and the pins of their pages: taken inside the cache's lock to change a chain, or alone by a read of cached pages to find and pin a page; an entry leaves its chain only while unpinned, looked at under it | `pagecache_core.zig` |
 | A network card's receive-queue lock | `net_rx` | The card's receive ring; held while it gives the stack a frame, for at most one round of NAPI's budget (64 frames), then let go before the card's thread lets others of its CPU run. A change of the link is told to the stack with no lock held | `drivers/virtio_net.zig` |
 | A TCP connection's lock (one per connection) | `net_conn` | Its protocol state and buffers, where its segments go, its socket's callback and the threads waiting for it; taken by the calls on it, by a segment for it and by TCP's thread, with a reference to the connection held; never two at once | `net/stack.zig` |
 | Network stack lock (one, global) | `net_stack` | The address, ARP, ICMP, DHCP, reassembly, UDP's ports and sockets with their waiters, the frame buffer `out`; the connection table (slots, the hash of the ends, the TIME-WAIT list, references), the listeners with their accept queues and waiters, the one TCP timer; held to find, add or remove a connection, and inside a connection's lock for its next hop, its listener and its end | `net/stack.zig` |
 | A CPU's loopback queue lock | `net_loop` | The datagrams that CPU sent to the machine itself, and who is taking them in; held only to put one in or take one out | `net/stack.zig` |
-| A condition's lock | `condition` | A condition some thread waits for, together with the wait queue for it: the keyboard's modifier state, a mutex's owner and its waiters, every futex and its waiters (one lock for all of them), a pipe's buffer with its readers and writers (one lock per pipe), the terminal's input with its readers, the myfs committer's wake-up, every netlink socket's queue of answers and the list of their ports (one lock for all; never held while the network stack is asked) | `ps2_keyboard.zig`, `sync/mutex.zig`, `futex.zig`, `pipe.zig`, `tty.zig`, `fs/myfsfs.zig`, `netlink.zig` |
+| A condition's lock | `condition` | A condition some thread waits for, together with the wait queue for it: the keyboard's modifier state, a mutex's owner and its waiters, every futex and its waiters (one lock for all of them), a pipe's buffer with its readers and writers (one lock per pipe), the terminal's input with its readers, the myfs committer's wake-up (and its rounds, which a writer short of room waits for, and the renames waiting for a commit's write-back), every netlink socket's queue of answers and the list of their ports (one lock for all; never held while the network stack is asked) | `ps2_keyboard.zig`, `sync/mutex.zig`, `futex.zig`, `pipe.zig`, `tty.zig`, `fs/myfsfs.zig`, `netlink.zig` |
 | An object's pollers' lock | `readiness` | The hooks of the threads asleep in `poll` and `epoll_wait` on one object (a pipe, the terminal, an eventfd, an inotify instance, a process's signals, an epoll instance), woken when it reports a change; taken by the object holding its own condition lock. An epoll instance watched by `poll` or another instance is told of a change below it after the lock of the object that changed is let go (`readiness.Later`), so two of these locks are never held together | `readiness.zig` |
 | Block-device table lock | `block_registry` | Which block devices there are, by name; held to add or find one, never across I/O | `block/registry.zig` |
-| An NVMe queue pair's lock (the admin queue's, and each CPU's I/O queue's) | `nvme_queue` | Its submission and completion queues, the command IDs in flight and the threads waiting for each; taken by a thread submitting a command, by the interrupt handler of the CPU the queue's interrupts go to, which wakes the threads whose commands completed, and by a controller reset, which ends the commands still in flight and empties the queue; never two at once; released while a thread sleeps, and while it sends an Abort for its command or resets the controller. The admin queue's is also the condition lock of the threads waiting for a reset to end | `drivers/nvme.zig` |
+| An NVMe queue pair's lock (the admin queue's, and each CPU's I/O queue's) | `nvme_queue` | Its submission and completion queues, the command IDs in flight and the threads waiting for each; taken by a thread submitting a command, by the interrupt handler of the CPU the queue's interrupts go to, which wakes the threads whose commands completed and ends the requests of those nobody waits for (their callbacks called once it is let go), by the driver's watchdog, and by a controller reset, which ends the commands still in flight and empties the queue; never two at once; released while a thread sleeps, and while it sends an Abort for its command or resets the controller. The admin queue's is also the condition lock of the threads waiting for a reset to end | `drivers/nvme.zig` |
 | Timer lock | `timer` | The timer queue and the tick count | `timer.zig` |
 | Scheduler lock (one, global) | `scheduler` | Every CPU's ready queue, every thread's `state`, `link`, `on_cpu` and wake-up permit, the idle CPUs, the zombie list | `thread.zig` |
 | Heap lock | `kernel_region` | The kernel heap, and the page tables of the heap's region | `heap.zig` |
@@ -105,7 +116,7 @@ Outermost first. Holding a lock, code may take any lock below it and none
 above it.
 
 1. Process-tree lock
-2. A process's address-space lock, then its descriptor-table lock, then a memory object's lock (`memfd.zig`; a page fault of a shared mapping takes it), then the page cache's lock (`pagecache.zig`; never held across I/O, it may allocate pages and heap blocks; a page fault of a shared mapping of a file on a disk takes it to find the page, `filemap.zig`)
+2. A process's address-space lock, then its descriptor-table lock, then a memory object's lock (`memfd.zig`; a page fault of a shared mapping takes it), then the page cache's lock (`pagecache.zig`; never held across I/O, it may allocate pages and heap blocks; a page fault of a shared mapping of a file on a disk takes it to find the page, `filemap.zig`), then a group of its hash chains' lock (`cached_index`, taken alone by a read of cached pages)
 3. The FIFO table's lock (`fifo.zig`), before a pipe's
 4. The epoll registry's lock (`epoll.zig`: which watches are on which open file), before an epoll instance's own
 5. A network card's receive-queue lock (held while it gives the stack a frame), then a TCP connection's lock (never two of them), then the network stack's lock, then a CPU's loopback queue's lock (`net_loop`); a connection's or the stack's is held while it sends through the card's transmit queue, a condition lock
@@ -270,6 +281,79 @@ kernel's first (`syscall.zig`, `Bounce`).
 step against a waker, so the word is read with the futex lock held; a
 fault there would want the address-space lock, which ranks before it. The
 word is read once without the lock first, to bring the page in.
+
+## Requests and completions
+
+The I/O core is built on completions ([beyond Linux](design-beyond-linux.md),
+decision 2): an operation on a pipe, an eventfd, a socket, the terminal,
+an epoll instance or the disk is a **request** that ends once, in a
+callback (`src/kernel/io_core.zig`, `io.zig`). The wait queues above are
+left for what is not I/O: a mutex, a futex, a child's exit, a lock on a
+file.
+
+**Types.** `io.Request` holds the callback (`done`), what the request asks
+for (`op`, a buffer to fill or bytes to take) and what it ended with
+(`result`). An object keeps the requests it has not ended in an
+`io.Queue`, under its own lock; the disk's driver keeps them as commands
+in flight. `io.Waiter` is a thread's own request, in its stack frame,
+whose callback wakes it.
+
+**Lifetime.** `idle`, `queued` (the object has it), `ending` (its callback
+runs), `ended`; or, from `queued`, `cancelled` by its submitter. A
+request ends or is cancelled, once: in a queue under the object's lock,
+alone (a command in flight, a `poll`) by a compare-and-swap from
+`queued`. The ender stores `ended` as the last thing it does, so a
+submitter that lost the race to cancel waits until then before its frame
+goes (`Request.waitOver`; checked as a model, `tests/models/request.zig`,
+with the rule switched off failing). The same two marks as
+`timer.WakeTimer`'s, for the same reason.
+
+**A call that blocks is submit, then wait.** The call hands the object
+its waiter's request and sleeps until it has ended
+(`Waiter.wait(queue, lock, deadline, ends)`): the object's lock held, and
+no other, as for a wait queue. The object ends it holding that lock and
+wakes the thread before it lets the lock go. A request that moves bytes
+(a pipe's `read` and `write`, an eventfd's) is ended by the other side
+with the bytes moved, so the woken call has its result in hand; a
+request that waits for readiness (a socket, the terminal, `epoll_wait`)
+ends with the news that something changed, and the call looks again.
+
+**Timeouts, signals, cancel.** A waiter gives up when its deadline comes
+(a `WakeTimer`), or a signal comes or its process ends, as the caller
+asked (`io.Ends`). It cancels under the object's lock; if the object
+ended the request first, the request counts as ended and the call
+returns its result (bytes moved by a pipe are never lost to a signal
+that came at the same moment: the call returns them, not `EINTR`).
+
+**`poll` and `epoll` on top.** A `poll` call is one request ended by the
+first of its objects to change (each object's `readiness.Source` calls
+the hooks of its watchers, and a `poll` hook ends the call's request, by
+compare-and-swap); an `epoll` watch is a hook whose change puts the watch
+on its instance's ready list and ends the requests of the threads in
+`epoll_wait` (the instance's queue). The edges are as before
+(`epoll.zig`).
+
+**The disk.** An NVMe command is a request too: the driver keeps the
+request of each command ID, and the interrupt that takes the completion
+ends it, after letting the queue's lock go (its callback may take the
+page cache's lock, which ranks before the queue's). A status that asks
+for the command to be sent again sends it again from there; a command
+ended by a controller reset is sent again by the reset once the
+controller is back; a command that takes too long is found by the
+driver's watchdog, which aborts it and resets the controller as a
+waiting thread did before. The page cache's requests of many pages
+(`pagecache_core.Run`) are started by the I/O threads and ended by
+those callbacks, so an I/O thread no longer waits for any of them: it
+starts what is queued and takes the next. A request that failed is
+handed back to an I/O thread, which tries its pages one at a time on its
+own stack.
+
+**Lock order.** Nothing new between the condition locks: a request's
+queue is under its object's lock. The disk's callbacks run in the
+interrupt handler with no lock held, and take the page cache's lock
+(`cached_pages`). The page cache's index gets locks of its own
+(`cached_index`, one per group of hash chains), taken after
+`cached_pages`, or alone by a read of cached pages.
 
 ## Per-CPU state
 
@@ -443,7 +527,8 @@ with a definite answer: must they contend? The calls that exist today:
 | Calls | Commute? | Contend today on | Verdict |
 | --- | --- | --- | --- |
 | `gettid`, with anything | Yes | Nothing | As it should be |
-| `read` on different open files | Yes | Nothing for files whose pages the page cache has (the offset is the file's own); the cache's one lock for a page to find, and a volume's mutex for one to read | The cache's lock is the next to split |
+| `read` on different open files | Yes | Nothing for files whose pages the page cache has but a lock of a group of its hash chains, a moment a page (the offset is the file's own); the cache's lock and a volume's mutex for a page to read from the disk | As it should be, while the chains' groups are many beside the CPUs |
+| `write` to different files of one volume on a disk | Yes | The volume's mutex a moment a call (to keep room), the cache's lock a page; the write-back, later, takes the mutex a page | The room could be kept without the mutex (a count of the volume's), as the finer locking of myfs comes |
 | `read` twice on one open file | No: each moves the offset | The offset | Cannot be avoided |
 | `write` to the console, twice | No: the order shows on the screen | Console lock | Cannot be avoided |
 | `read` of the terminal, twice | No: who gets which line | Terminal lock, readers served in the order they asked | Cannot be avoided |
@@ -490,6 +575,7 @@ is also a model with the rule switched off, which must fail:
 | "Fired" before the wake and "finished" last | The waiter returns and is not touched afterwards | Unsynchronized, or one flag before the wake: a thread that has gone is woken. One flag after the wake: the waiter sleeps for good |
 | Wake before releasing the condition's lock | The woken thread is still there | With timeouts, a thread that has gone is woken. Without timeouts it happens to be safe |
 | Look at a mutex's owner and take it under one lock | One owner at a time; every waiter gets in | Two threads are inside at once |
+| A request is marked ended only after its callback, and a submitter that lost the race to cancel waits for that | Ended once or cancelled once, never touched after its submitter returned | Marked ended before the callback: the callback uses a request whose submitter has gone |
 
 A model is not the code: these results say the design holds, and each model
 names the functions it describes so that the two can be kept in step. The

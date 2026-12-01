@@ -14,7 +14,7 @@ const std = @import("std");
 const nvme = @import("nvme.zig");
 const blk = @import("../kernel/block/device.zig");
 
-const ops: blk.Ops = .{ .read = read, .write = write, .flush = flush, .read_pages = readPages, .write_pages = writePages, .start_pages = startPages, .finish_pages = finishPages };
+const ops: blk.Ops = .{ .read = read, .write = write, .flush = flush, .read_pages = readPages, .write_pages = writePages, .start_pages = startPages };
 
 /// There is one disk, and its state is the driver's: the device's context
 /// points here only because it must point somewhere.
@@ -95,18 +95,10 @@ fn flush(_: *anyopaque) blk.Error!void {
     nvme.flush() catch |e| return toBlockError(e);
 }
 
-/// One command started and not waited for (`nvme.startPages`); a request
-/// larger than a command holds is not started (it is made the waiting
-/// way, in pieces).
-fn startPages(_: *anyopaque, lba: u64, count: u32, pages: []const *const blk.Page, writing: bool, p: *blk.Pending) blk.Error!void {
+/// One command started and not waited for (`nvme.startPages`), ended by
+/// the driver through `e`; a request larger than a command holds is not
+/// started (it is made the waiting way, in pieces).
+fn startPages(_: *anyopaque, lba: u64, count: u32, pages: []const *const blk.Page, writing: bool, e: *blk.Ending) blk.Error!void {
     if (count > pagePiece()) return error.OutOfRange;
-    nvme.startPages(writing, lba, count, pages, @ptrCast(p)) catch |e| return toBlockError(e);
-}
-
-fn finishPages(_: *anyopaque, p: *blk.Pending) blk.Error!void {
-    nvme.finishPages(@ptrCast(p)) catch |e| return toBlockError(e);
-}
-
-comptime {
-    std.debug.assert(@sizeOf(nvme.Started) == @sizeOf(blk.Pending) and @alignOf(nvme.Started) <= @alignOf(blk.Pending));
+    nvme.startPages(writing, lba, count, pages, e) catch |err| return toBlockError(err);
 }

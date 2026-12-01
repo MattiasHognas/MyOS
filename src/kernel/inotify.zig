@@ -31,7 +31,7 @@ const std = @import("std");
 const heap = @import("heap.zig");
 const readiness = @import("readiness.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
-const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
+const io = @import("io.zig");
 
 /// Event bits and flags, as Linux's `IN_*`.
 pub const IN = struct {
@@ -92,7 +92,7 @@ pub const Instance = struct {
     queued: usize = 0,
     /// Moves on with every event, for edge-triggered `epoll`.
     version: u64 = 0,
-    readers: WaitQueue = .{},
+    readers: io.Queue = .{},
     /// Who waits for it in `poll` and the rest.
     source: readiness.Source = .{},
     next: ?*Instance = null,
@@ -238,7 +238,7 @@ fn enqueueLocked(inst: *Instance, e: *Event) void {
     inst.tail = e;
     inst.queued += 1;
     inst.version +%= 1;
-    _ = inst.readers.wakeAll();
+    _ = inst.readers.endAll(0);
     inst.source.changed();
 }
 
@@ -380,7 +380,7 @@ pub fn read(inst: *Instance, buf: []u8, nonblock: bool) ReadResult {
         defer lock.release(held);
         while (inst.head == null) {
             if (nonblock) return .again;
-            if (!inst.readers.waitKillable(&lock)) return .interrupted;
+            if (!io.waitKillable(&inst.readers, &lock)) return .interrupted;
         }
         if (recordSize(inst.head.?.name.len) > buf.len) return .too_small;
         while (inst.head) |e| {

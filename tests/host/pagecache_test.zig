@@ -40,6 +40,21 @@ const Env = struct {
     /// Waits, and waits that found nothing to do (a waiter that would
     /// sleep for ever).
     waits: usize = 0,
+    /// Times the cache's lock was taken.
+    locks: usize = 0,
+    /// Times a chain's lock was taken (`lockIndex`), and whether one is held.
+    index_locks: usize = 0,
+    index_locked: bool = false,
+    pub const IndexHeld = void;
+    pub fn lockIndex(e: *Env, _: usize) void {
+        std.debug.assert(!e.index_locked);
+        e.index_locked = true;
+        e.index_locks += 1;
+    }
+    pub fn unlockIndex(e: *Env, _: usize, _: void) void {
+        std.debug.assert(e.index_locked);
+        e.index_locked = false;
+    }
 
     pub const Held = void;
 
@@ -72,6 +87,7 @@ const Env = struct {
     pub fn lock(e: *Env) void {
         std.debug.assert(!e.locked);
         e.locked = true;
+        e.locks += 1;
     }
     pub fn unlock(e: *Env, _: void) void {
         std.debug.assert(e.locked);
@@ -318,6 +334,45 @@ test "a page is read from its object once and then comes from memory" {
     c.discard(&o);
     try expectEqual(0, c.env.pages);
     try expectEqual(0, c.env.entries);
+}
+
+test "a read of cached pages takes no lock of the cache's, only its chains'; a page read so has its second chance before it is dropped" {
+    var c = newCache(.{ .max_pages = 8 });
+    var f: Fake = .{ .size = 8 * PAGE };
+    pattern(&f.medium, 4);
+    var vol: pc.Volume = .{};
+    var o: pc.Object = .{ .backing = f.backing(), .volume = &vol };
+    var buf: [8 * PAGE]u8 = undefined;
+    try expectEqual(buf.len, try c.read(&o, 0, &buf));
+    try expectEqual(8, f.reads);
+    // All of it again: a chain's lock a page, the cache's never.
+    const locks = c.env.locks;
+    const chains = c.env.index_locks;
+    @memset(&buf, 0);
+    try expectEqual(buf.len, try c.read(&o, 0, &buf));
+    try expectEqualSlices(u8, f.medium[0..buf.len], &buf);
+    try expectEqual(locks, c.env.locks);
+    try expectEqual(chains + 8, c.env.index_locks);
+    try expectEqual(8, f.reads);
+    var one: [10]u8 = undefined;
+    try expect(c.readCached(&o, 3 * PAGE + 5, &one));
+    try expectEqual(locks, c.env.locks);
+    // Each page was read again: marked, and moved to the end of the clean
+    // list when looked at; so the room made for a ninth (the cache holds
+    // eight) goes past all eight to
+    // the oldest once more, page 0 (its mark gone now).
+    for (0..8) |i| try expect(c.find(&o, i).?.referenced);
+    var f2: Fake = .{ .size = PAGE };
+    var o2: pc.Object = .{ .backing = f2.backing(), .volume = &vol };
+    _ = try c.read(&o2, 0, buf[0..PAGE]);
+    try expectEqual(null, c.stateOf(&o, 0));
+    for (1..8) |i| try expectEqual(pc.State.clean, c.stateOf(&o, i).?);
+    // Nobody holds a pin, and none is lost.
+    for (1..8) |i| try expectEqual(0, c.find(&o, i).?.pins);
+    try expect(c.consistent());
+    c.discard(&o);
+    c.discard(&o2);
+    try expectEqual(0, c.env.pages);
 }
 
 test "pages forgotten: the clean ones of a range go and are read again; a dirty one stays, and nothing written is lost" {
@@ -1022,6 +1077,73 @@ test "copyIn puts a write in the cache's pages as it is, pinned until let go" {
     try expect(c.consistent());
 }
 
+test "copyInDirty and markWritten: a file's write in its pages only, counted as written until written back" {
+    var c = newCache(.{ .max_pages = 8 });
+    var f: Fake = .{ .size = 4 * PAGE };
+    pattern(&f.medium, 3);
+    var vol: pc.Volume = .{};
+    var group: std.atomic.Value(usize) = .init(0);
+    var o: pc.Object = .{ .backing = f.backing(), .volume = &vol, .by_writers = false, .is_file = true, .group = &group };
+    var data: [PAGE + 200]u8 = undefined;
+    pattern(&data, 41);
+    var pinned: Cache.Pinned = .{};
+    try c.copyInDirty(&o, PAGE - 100, data[0 .. PAGE + 200], &pinned);
+    try expectEqual(3, pinned.n);
+    // Copied, not yet written: clean, nothing counted, nothing written.
+    try expectEqual(pc.State.clean, c.stateOf(&o, 1).?);
+    try expectEqual(0, o.unwritten.load(.acquire));
+    try expectEqual(3, c.markWritten(PAGE - 100, PAGE + 200, &pinned));
+    try expectEqual(pc.State.dirty, c.stateOf(&o, 0).?);
+    try expectEqual(pc.State.dirty, c.stateOf(&o, 1).?);
+    try expectEqual(pc.State.dirty, c.stateOf(&o, 2).?);
+    try expectEqual(3, o.unwritten.load(.acquire));
+    try expectEqual(3, group.load(.acquire));
+    try expectEqual(0, f.writes);
+    // Written again: no page newly written.
+    try expectEqual(0, c.markWritten(PAGE - 100, PAGE + 200, &pinned));
+    c.unpinAll(&pinned);
+    // The written pages of a range but one, lowest first, pinned.
+    var below: Cache.Pinned = .{};
+    c.pinUnwritten(&o, 0, 3, 2, &below);
+    try expectEqual(2, below.n);
+    try expectEqual(0, below.entries[0].index);
+    try expectEqual(1, below.entries[1].index);
+    try expectEqualSlices(u8, data[100..][0..PAGE], c.bytesOf(below.entries[1])[0..PAGE]);
+    c.unpinAll(&below);
+    // Written back: counted no more, the object has the bytes.
+    try c.sync(&o);
+    try expectEqual(0, o.unwritten.load(.acquire));
+    try expectEqual(0, group.load(.acquire));
+    try expectEqualSlices(u8, &data, f.medium[PAGE - 100 ..][0 .. PAGE + 200]);
+    c.discard(&o);
+    try expect(c.consistent());
+}
+
+test "pinUnwritten looks through the object's pages when the range is wider than they are" {
+    var c = newCache(.{ .max_pages = 32 });
+    var f: Fake = .{ .size = 1 << 30 };
+    var vol: pc.Volume = .{};
+    var o: pc.Object = .{ .backing = f.backing(), .volume = &vol, .by_writers = false, .is_file = true };
+    var page: [PAGE]u8 = undefined;
+    // Twenty pages written far apart, from the top down.
+    var k: u64 = 20;
+    while (k > 0) : (k -= 1) {
+        pattern(&page, @intCast(k));
+        var pinned: Cache.Pinned = .{};
+        try c.copyInDirty(&o, k * 1000 * PAGE, &page, &pinned);
+        _ = c.markWritten(k * 1000 * PAGE, PAGE, &pinned);
+        c.unpinAll(&pinned);
+    }
+    var got: Cache.Pinned = .{};
+    c.pinUnwritten(&o, 0, 1 << 18, 20 * 1000, &got);
+    // The lowest of them, in order, as many as fit, the one skipped not.
+    try expectEqual(Cache.MAX_PINNED, got.n);
+    for (got.entries[0..got.n], 1..) |e, i| try expectEqual(i * 1000, e.index);
+    c.unpinAll(&got);
+    c.discard(&o);
+    try expect(c.consistent());
+}
+
 // ---- Read-ahead (`Readahead`) ----
 
 test "read-ahead: a sequence opens windows that grow to the most, ahead of the reader" {
@@ -1606,34 +1728,47 @@ test "a file read in sequence has its pages' blocks read ahead where they are, a
     try expectEqual(0, c.env.pages);
 }
 
-// ---- Several requests in flight from one thread (`performMany`)
+// ---- Several requests started by one thread (`performMany`), ended later
 
 var many_scratch: [Cache.MANY * pc.MAX_RUN]*pc.Page = undefined;
+/// The requests started and not ended yet, as a driver keeps them: the
+/// object's, its first page, its pages, whether a write.
+const Started = struct { ctx: *anyopaque, first: u64, pages: [pc.MAX_RUN]*const pc.Page, n: usize, writing: bool, e: *pc.Ending };
+var many_started: [16]Started = undefined;
 var many_in_flight: usize = 0;
 var many_peak: usize = 0;
 /// A request from this page is not started; one from this page fails
-/// when it is waited for.
+/// when it ends.
 var many_refuse: ?u64 = null;
 var many_fail: ?u64 = null;
 
-/// Started: noted, and done only when it is waited for (so what was
-/// started together is seen to be in flight together).
-fn manyStart(_: *anyopaque, first: u64, pages: []const *const pc.Page, writing: bool, p: *pc.Pending) pc.IoError!void {
+/// Started: noted, and ended only by `manyInterrupt` (so what was started
+/// together is seen to be in flight together, and nobody waited).
+fn manyStart(ctx: *anyopaque, first: u64, pages: []const *const pc.Page, writing: bool, e: *pc.Ending) pc.IoError!void {
     if (many_refuse == first) return error.NoDevice;
-    p.words = .{ first, pages.len, @intFromBool(writing), @intFromPtr(pages.ptr), 0, 0, 0, 0 };
+    var s: Started = .{ .ctx = ctx, .first = first, .pages = undefined, .n = pages.len, .writing = writing, .e = e };
+    @memcpy(s.pages[0..pages.len], pages); // (the caller's list is its scratch)
+    many_started[many_in_flight] = s;
     many_in_flight += 1;
     many_peak = @max(many_peak, many_in_flight);
 }
 
-fn manyFinish(ctx: *anyopaque, p: *pc.Pending) pc.IoError!void {
-    many_in_flight -= 1;
-    if (many_fail == p.words[0]) return error.Io;
-    const pages = @as([*]const *const pc.Page, @ptrFromInt(p.words[3]))[0..p.words[1]];
-    if (p.words[2] != 0) return Fake.writePages(ctx, p.words[0], pages);
-    return Fake.readPages(ctx, p.words[0], @ptrCast(pages));
+/// What the driver's interrupt does: each request started ends, the
+/// failing one with an error.
+fn manyInterrupt() void {
+    const n = many_in_flight;
+    many_in_flight = 0;
+    for (many_started[0..n]) |s| {
+        if (many_fail == s.first) {
+            s.e.done(s.e, 3); // `Io`
+            continue;
+        }
+        if (s.writing) Fake.writePages(s.ctx, s.first, s.pages[0..s.n]) catch unreachable else Fake.readPages(s.ctx, s.first, @ptrCast(s.pages[0..s.n])) catch unreachable;
+        s.e.done(s.e, 0);
+    }
 }
 
-const many_ops: pc.Backing.Ops = .{ .read_page = Fake.readPage, .write_page = Fake.writePage, .flush = Fake.flush, .size = Fake.sizeOf, .read_pages = Fake.readPages, .write_pages = Fake.writePages, .start = manyStart, .finish = manyFinish };
+const many_ops: pc.Backing.Ops = .{ .read_page = Fake.readPage, .write_page = Fake.writePage, .flush = Fake.flush, .size = Fake.sizeOf, .read_pages = Fake.readPages, .write_pages = Fake.writePages, .start = manyStart };
 
 /// The requests waiting, performed together as one I/O thread does.
 fn performWaiting(c: *Cache) usize {
@@ -1645,7 +1780,7 @@ fn performWaiting(c: *Cache) usize {
     return n;
 }
 
-test "several requests by one thread: all started before any is waited for; one not started, or failed, is made the waiting way" {
+test "several requests by one thread: all started, none waited for, ended later; one not started is made the waiting way, one that fails is handed back and made so" {
     var c = newCache(.{ .max_pages = 64 });
     c.env.io_threads = true;
     var f: Fake = .{ .size = 12 * PAGE };
@@ -1658,19 +1793,24 @@ test "several requests by one thread: all started before any is waited for; one 
     many_fail = null;
     var buf: [PAGE]u8 = undefined;
     // Every other page read; then all asked for: the four between are
-    // four requests, in flight together.
+    // four requests, in flight together, and the thread is done with
+    // them before any has ended.
     for ([_]u64{ 0, 2, 4, 6, 8 }) |i| _ = try c.read(&o, i * PAGE, &buf);
     c.prefetch(&o, 0, 9);
     try expectEqual(4, performWaiting(&c));
     try expectEqual(4, many_peak);
-    try expectEqual(0, many_in_flight);
+    try expectEqual(4, many_in_flight);
     try expectEqual(4, c.counts.started);
+    try expect(!c.readCached(&o, 1 * PAGE, &buf)); // filling still
+    manyInterrupt();
+    try expectEqual(0, c.runsInUse());
     for ([_]u64{ 1, 3, 5, 7 }) |i| {
         try expect(c.readCached(&o, i * PAGE, &buf));
         try expectEqualSlices(u8, f.medium[i * PAGE ..][0..PAGE], &buf);
     }
-    // Again, one of them not started and one that fails when waited for:
-    // both are read the waiting way, and all four are there.
+    // Again, one of them not started and one that fails when it ends:
+    // the first is read the waiting way at once, the second handed back
+    // to the threads and read so then; all four are there.
     for ([_]u64{ 1, 3, 5, 7 }) |i| try expectEqual(1, c.forget(&o, i, 1));
     many_refuse = 3;
     many_fail = 5;
@@ -1678,6 +1818,11 @@ test "several requests by one thread: all started before any is waited for; one 
     c.prefetch(&o, 0, 9);
     try expectEqual(4, performWaiting(&c));
     try expectEqual(3, many_peak);
+    try expectEqual(7, c.counts.started);
+    manyInterrupt();
+    try expectEqual(1, c.env.queued); // the one that failed, handed back
+    try expectEqual(1, performWaiting(&c)); // the waiting way now, not started again
+    try expectEqual(0, many_in_flight);
     try expectEqual(7, c.counts.started);
     for ([_]u64{ 1, 3, 5, 7 }) |i| {
         try expect(c.readCached(&o, i * PAGE, &buf));

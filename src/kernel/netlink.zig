@@ -34,7 +34,7 @@ const std = @import("std");
 const heap = @import("heap.zig");
 const readiness = @import("readiness.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
-const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
+const io = @import("io.zig");
 const stack = @import("net/stack.zig");
 const rt = @import("net/rtnetlink.zig");
 const netgrant = @import("netgrant.zig");
@@ -72,7 +72,7 @@ pub const Netlink = struct {
     queued: usize = 0,
     /// Answers were lost for want of room: the next receive says so.
     overrun: bool = false,
-    readers: WaitQueue = .{},
+    readers: io.Queue = .{},
     /// Opened by a process whose effective user was 0.
     admin: bool,
     /// `SOCK_RAW` (else `SOCK_DGRAM`: the same here), for `SO_TYPE`.
@@ -171,7 +171,7 @@ fn tell(group: u32, bytes: []const u8) void {
                 n.tail = d;
                 n.queued += d.bytes.len;
             }
-            _ = n.readers.wakeAll();
+            _ = n.readers.endAll(0);
             _ = n.in_version.fetchAdd(1, .monotonic);
             n.source.changed();
         }
@@ -196,7 +196,7 @@ pub fn destroy(nl: *Netlink) void {
         nl.head = null;
         nl.tail = null;
         nl.queued = 0;
-        _ = nl.readers.wakeAll();
+        _ = nl.readers.endAll(0);
     }
     freeList(left);
     nl.source.retire(free);
@@ -514,7 +514,7 @@ fn queue(nl: *Netlink, first: ?*Datagram) void {
             nl.tail = d;
             nl.queued += d.bytes.len;
         }
-        _ = nl.readers.wakeAll();
+        _ = nl.readers.endAll(0);
         _ = nl.in_version.fetchAdd(1, .monotonic);
         nl.source.changed();
     }
@@ -556,7 +556,7 @@ pub fn recv(nl: *Netlink, buf: []u8, nonblock: bool, peek: bool) Error!Received 
             return .{ .n = n, .full = d.bytes.len };
         }
         if (nonblock) return error.Again;
-        if (!nl.readers.waitKillable(&lock)) return error.Interrupted;
+        if (!io.waitKillable(&nl.readers, &lock)) return error.Interrupted;
     }
 }
 

@@ -39,18 +39,13 @@ pub const Partition = struct {
         };
     }
 
-    const ops: blk.Ops = .{ .read = read, .write = write, .flush = flush, .read_pages = readPages, .write_pages = writePages, .start_pages = startPages, .finish_pages = finishPages };
-    const read_only_ops: blk.Ops = .{ .read = read, .flush = flush, .read_pages = readPages, .start_pages = startPages, .finish_pages = finishPages };
+    const ops: blk.Ops = .{ .read = read, .write = write, .flush = flush, .read_pages = readPages, .write_pages = writePages, .start_pages = startPages };
+    const read_only_ops: blk.Ops = .{ .read = read, .flush = flush, .read_pages = readPages, .start_pages = startPages };
 
     /// (The disk says if it cannot: `Device.startPages`.)
-    fn startPages(ctx: *anyopaque, lba: u64, count: u32, pages: []const *const blk.Page, writing: bool, pending: *blk.Pending) blk.Error!void {
+    fn startPages(ctx: *anyopaque, lba: u64, count: u32, pages: []const *const blk.Page, writing: bool, e: *blk.Ending) blk.Error!void {
         const p: *const Partition = @ptrCast(@alignCast(ctx));
-        return p.disk.startPages(try p.toDisk(lba, count), count, pages, writing, pending);
-    }
-
-    fn finishPages(ctx: *anyopaque, pending: *blk.Pending) blk.Error!void {
-        const p: *const Partition = @ptrCast(@alignCast(ctx));
-        return p.disk.finishPages(pending);
+        return p.disk.startPages(try p.toDisk(lba, count), count, pages, writing, e);
     }
 
     /// The disk block for partition block `lba` of a request of `count`

@@ -428,9 +428,10 @@ The "Where MyOS stands" paragraphs above describe 2026-11-27. Since then:
    of MyOS's own tested with packetdrill-language scripts and fuzzing
    (SACK, RACK, D-SACK, PRR, SYN cookies), connection tables found by hash
    with `SO_REUSEPORT` groups, Unix-domain sockets, route netlink.
-   **Open:** completion inside, which was decided on 2026-11-30 to be built
-   whole as the first work after 0.1, and per-core tables with a queue pair
-   per CPU.
+   Completion inside, built after 0.1 (2026-12-01): every I/O wait is a
+   request that ends in a callback, `poll` and `epoll` on top, NVMe
+   commands ended by their interrupt (`docs/locking.md`, "Requests and
+   completions"). **Open:** per-core tables with a queue pair per CPU.
 3. **Built:** myfs with its tools and the crash replay, the page cache
    (devices and files) with errors that stick, FAT32 for exchanging files,
    the EROFS image as the root with a myfs state volume over it. **Open:**

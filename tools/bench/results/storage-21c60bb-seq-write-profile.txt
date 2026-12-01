@@ -1,0 +1,73 @@
+# native_seq_write alone, MyOS only (tools/bench/run.sh --only native_seq_write --myos-only), commit 21c60bb, three runs
+# per call (64 KiB; an fsync ends each run), median ns, by copies:
+#   run 1 copies 1 median 73108.8
+#   run 1 copies 2 median 128972.6
+#   run 1 copies 4 median 246612.4
+#   run 2 copies 1 median 73634.7
+#   run 2 copies 2 median 122869.1
+#   run 2 copies 4 median 247842.3
+#   run 3 copies 1 median 70191.6
+#   run 3 copies 2 median 124288.9
+#   run 3 copies 4 median 248901.3
+# the three runs' profiles summed (functions):
+76 100.0 total
+34 44.7 kernel.pagecache.copyInDirty
+17 22.4 kernel.thread.idleOnce
+9 11.8 kernel.syscall.sysWrite
+3 3.9 memcpy
+3 3.9 kernel.thread.firstRun
+3 3.9 kernel.pagecache_core.Cache(kernel.pagecache.Env).truncate
+2 2.6 kernel.fs.myfsfs.write
+2 2.6 arch.x86_64.crc32c.hash
+1 1.3 kernel.pagecache.write
+1 1.3 kernel.pagecache.markWritten
+1 1.3 drivers.nvme.sendStarted
+# addresses:
+20 kernel.pagecache.copyInDirty+0x731
+14 kernel.thread.idleOnce+0x16c
+14 kernel.pagecache.copyInDirty+0x556
+9 kernel.syscall.sysWrite+0x3c1
+3 kernel.thread.idleOnce+0x141
+3 kernel.thread.firstRun+0xd3
+3 kernel.pagecache_core.Cache(kernel.pagecache.Env).truncate+0x2d8
+2 memcpy+0xba
+2 arch.x86_64.crc32c.hash+0x3b
+1 memcpy+0xc9
+1 kernel.pagecache.write+0x5e2
+1 kernel.pagecache.markWritten+0x349
+1 kernel.fs.myfsfs.write+0xa0d
+1 kernel.fs.myfsfs.write+0x759
+1 drivers.nvme.sendStarted+0x1bc
+# lock contention of the last run (myos-lockstat.txt):
+# class contended wait_ns
+process_tree 28917 1208479
+address_space 654503 601064342
+descriptor_table 1011490 48959120
+memory_object 1 90
+cached_pages 3925187 2678802078
+cached_index 7071 1410053
+fifo_table 0 0
+epoll_registry 0 0
+net_rx 0 0
+net_conn 992056 1153633186
+net_stack 5704604 6312007312
+net_loop 5 291
+condition 3117892 293327599
+condition_nested 0 0
+readiness 0 0
+epoll_ready 140669 34716857
+block_registry 0 0
+nvme_queue 33 338084
+timer 238996 14434772
+scheduler 24428077 12108357557
+heap_cache 0 0
+kernel_region 1561659 120877369
+page_cache 0 0
+page_allocator 49808 6163392
+random 1 1112
+console 0 0
+# system calls of the last run (myos-syscalls.txt: write, pwrite64, fsync):
+# number name calls total_ns avg_ns buckets(<128 cycles, then x2 each; of the calls timed, one in 64)
+1 write 15146423 19935610757 1316 0 39 37577 110630 628 57941 15630 6976 3234 1893 1524 294 207 36 4 49
+18 pwrite64 356352 1983799484 5566 0 0 0 0 301 913 924 961 781 1297 375 14 0 0 0 0
+74 fsync 10948 22629493812 2066997 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 169

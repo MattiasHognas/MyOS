@@ -38,7 +38,14 @@
 //! the thread is told at once (`Env.kick`); and above the hard threshold
 //! (Linux's 20%) a writer writes back the oldest dirty pages itself before
 //! its write goes on, as Linux's writers did before 3.2, so no writer can
-//! make the dirty pages grow past it. `sync` writes back the pages of one
+//! make the dirty pages grow past it. A file's `write` (`copyInDirty`,
+//! which a filesystem makes written with `markWritten` once it has set
+//! the file's size: delayed allocation) waits there instead for the
+//! write-back thread, as Linux's writers have since 3.2: a file's page
+//! goes back through its filesystem, deeper than a stack under `write`
+//! has room for (`balanceAny`). The pages of an object written and not
+//! yet in it (dirty, being written back, failed) are counted
+//! (`Object.unwritten`, and `Object.group` for a filesystem's room). `sync` writes back the pages of one
 //! object that were dirtied before it began, waits for those already on
 //! their way, and then flushes the object, so that when it returns
 //! without an error everything written before it is on the medium.
@@ -82,6 +89,14 @@
 //! cache, which is never held while an object is read, written or
 //! flushed; a page being read or written back is in a busy state
 //! meanwhile, and whoever needs it waits (`Env.wait`) until it is not.
+//! The hash chains have locks of their own (`Env.lockIndex`, a lock for a
+//! group of them): who changes a chain holds both, and a read of a page
+//! the cache has whole takes only its chain's, to find and pin it
+//! (`Cache.pinCached`); an entry leaves its chain only while nobody has
+//! it pinned, looked at under that lock. Such a read marks the page used
+//! (`Entry.referenced`) instead of moving it in the clean list, and the
+//! list gives a marked page a second chance when it looks for one to
+//! drop (Linux's referenced bit).
 //!
 //! No kernel dependencies: the kernel's environment is in `pagecache.zig`,
 //! and the host tests (`tests/host/pagecache_test.zig`) give it one of
@@ -100,10 +115,32 @@ pub const IoError = error{ OutOfRange, BadBuffer, Io, ReadOnly, NoDevice };
 pub const Error = IoError || error{OutOfMemory};
 
 /// What has pages: the interface every cached object has.
-/// What is kept of a request between `Backing.Ops.start` and `finish` by
+/// What is kept of a request between `Backing.Ops.start` and its end by
 /// whoever makes it (a block device's driver: `block.device.Pending`,
 /// the same eight words).
 pub const Pending = extern struct { words: [8]u64 = @splat(0) };
+
+/// A request started without waiting (`Backing.Ops.start`): how its end
+/// is told, and room for whoever is below. The block layer's
+/// `block.device.Ending`, the same words (so this file imports nothing).
+pub const Ending = extern struct {
+    /// Called once when the request has ended, perhaps in an interrupt
+    /// handler: with 0 or an error's code (`errorOf`).
+    done: *const fn (e: *Ending, code: u16) callconv(.c) void,
+    driver: Pending = .{},
+};
+
+/// The error an `Ending` is told by its code (`block.device.codeOf`).
+pub fn errorOf(code: u16) IoError!void {
+    return switch (code) {
+        0 => {},
+        1 => error.OutOfRange,
+        2 => error.BadBuffer,
+        4 => error.ReadOnly,
+        5 => error.NoDevice,
+        else => error.Io,
+    };
+}
 
 /// What `Backing.Ops.unmap` did.
 pub const Unmapped = enum { gone, referenced };
@@ -146,14 +183,13 @@ pub const Backing = struct {
         /// (an object read in runs).
         ahead: ?*const fn (ctx: *anyopaque, first: u64, n: u64) void = null,
         /// Start the request `read_pages` (or, with `write`, `write_pages`)
-        /// would make and return without waiting for it; `finish` waits
-        /// and says how it ended. `p` is the request's, for whoever is
-        /// below to keep what it needs. The pages stay as they are until
-        /// `finish` has returned. An error: not started, and the request
-        /// is made the waiting way. Null, both or neither: every request
-        /// of the object waits (`Cache.performMany`).
-        start: ?*const fn (ctx: *anyopaque, first: u64, pages: []const *const Page, write: bool, p: *Pending) IoError!void = null,
-        finish: ?*const fn (ctx: *anyopaque, p: *Pending) IoError!void = null,
+        /// would make and return without waiting for it: it is ended once,
+        /// through `e.done`, wherever it ends (the driver's interrupt),
+        /// and the thread that started it waits for nothing. The pages
+        /// stay as they are until then. An error: not started (`done` not
+        /// called), and the request is made the waiting way. Null: every
+        /// request of the object waits (`Cache.performMany`).
+        start: ?*const fn (ctx: *anyopaque, first: u64, pages: []const *const Page, write: bool, e: *Ending) IoError!void = null,
         /// Fill `pages` with the object's pages from `first` on, as one
         /// request (what is past the end reads as zeroes). Null: the
         /// object is read a page at a time, on the reader's own stack.
@@ -171,6 +207,10 @@ pub const Backing = struct {
 /// The most pages one request writes: 512 KiB, an NVMe controller's usual
 /// largest transfer (Linux's `max_sectors_kb` is held to the same).
 pub const MAX_RUN = 128;
+/// The most pages one write of an object written on the thread that
+/// writes it back (`Object.runs_here`: a file's, into its filesystem)
+/// takes: 128 KiB, a smaller frame below which the filesystem goes deep.
+pub const MAX_RUN_HERE = 32;
 /// The most pages one read asks for, and the largest read-ahead window:
 /// 128 KiB, Linux's default `read_ahead_kb`.
 pub const MAX_READ_RUN = 32;
@@ -181,6 +221,9 @@ pub const MAX_READ_RUN = 32;
 pub const RUNS = 32;
 /// Requests one `sync` or write-back pass has in flight at most.
 pub const BATCH_IN_FLIGHT = 16;
+/// The index's chains share a lock in groups: this many locks in all
+/// (`Cache`, "The index").
+pub const INDEX_LOCKS = 64;
 
 comptime {
     // `Cache.runs_free` and `Cache.Mask` have a bit for each.
@@ -206,8 +249,13 @@ pub const Run = struct {
     batch_next: ?*Run = null,
     /// The environment's, for its queue.
     next: ?*Run = null,
-    /// Between `Backing.Ops.start` and `finish` (`performMany`).
-    pending: Pending = .{},
+    /// Started without waiting (`Backing.Ops.start`): how its end is told
+    /// (`Cache.runEnded`), and the cache it is of.
+    ending: Ending = .{ .done = undefined },
+    owner: ?*anyopaque = null,
+    /// It failed once started that way: made the waiting way now, which
+    /// tries its pages one at a time.
+    waiting_way: bool = false,
 
     /// What a request does: read pages, write them, or flush the device.
     pub const Kind = enum(u8) { read, write, flush };
@@ -326,6 +374,23 @@ pub const Volume = struct {
 /// Where a cached page is in its life (the file's top comment says each).
 pub const State = enum(u8) { filling, clean, dirty, writeback, failed };
 
+/// How many users have `e` pinned (changed atomically: `Entry.pins`).
+fn pinsOf(e: *const Entry) u32 {
+    return @atomicLoad(u32, &e.pins, .seq_cst);
+}
+
+/// A page of `o` became written-and-not-in-the-object (`more`) or stopped
+/// being (`Object.unwritten`, `Object.group`).
+fn countUnwritten(o: *Object, more: bool) void {
+    if (more) {
+        _ = o.unwritten.fetchAdd(1, .release);
+        if (o.group) |g| _ = g.fetchAdd(1, .release);
+    } else {
+        _ = o.unwritten.fetchSub(1, .release);
+        if (o.group) |g| _ = g.fetchSub(1, .release);
+    }
+}
+
 /// A doubly linked list's links in an entry.
 const Links = struct { prev: ?*Entry = null, next: ?*Entry = null };
 
@@ -342,8 +407,14 @@ pub const Entry = struct {
     /// Written again while its write-back was under way: dirty, not clean,
     /// once that is over.
     redirtied: bool = false,
-    /// Users copying from or into it: it is not dropped meanwhile.
+    /// Users copying from or into it: it is not dropped meanwhile. Changed
+    /// atomically: a read of cached pages pins under its chain's lock only
+    /// (`Cache.pinCached`).
     pins: u32 = 0,
+    /// Read since it was last looked at for dropping (`Cache.evictOne`):
+    /// a read without the cache's lock marks it instead of moving it to
+    /// the end of the clean list, and it is moved when it is looked at.
+    referenced: bool = false,
     /// When it last became dirty (the environment's clock), for expiry,
     /// and the cache's count of dirtyings then, for `sync`. For a page
     /// redirtied during its write-back, `redirty_seq` is when that was.
@@ -364,7 +435,7 @@ pub const Entry = struct {
     in_object_dirty: Links = .{},
 
     fn busy(e: *const Entry) bool {
-        return e.pins != 0 or e.state == .filling or e.state == .writeback;
+        return @atomicLoad(u32, &e.pins, .seq_cst) != 0 or e.state == .filling or e.state == .writeback;
     }
 };
 
@@ -414,6 +485,12 @@ pub const Object = struct {
     by_writers: bool = true,
     /// A file's object, not a block device's (`/proc/meminfo`'s `Cached`).
     is_file: bool = false,
+    /// Its requests of many pages (writes: `Backing.Ops.write_pages`) are
+    /// made on the thread that starts them, never handed to the
+    /// environment's I/O threads: a file's write-back goes through its
+    /// filesystem, which reads the device's pages through those threads
+    /// and would wait for them from one of them.
+    runs_here: bool = false,
     /// Its pages, in no order.
     entries: List("in_object") = .{},
     /// Its dirty pages, the first dirtied first.
@@ -431,6 +508,13 @@ pub const Object = struct {
     /// Its reads are watched for sequences, and pages read ahead (an
     /// object read in runs only: `Backing.Ops.read_pages`).
     readahead: ?*Readahead = null,
+    /// Its pages written and not yet in the object: dirty, being written
+    /// back, or failed. Changed under the cache's lock, read without it
+    /// (a filesystem looking for objects to write back).
+    unwritten: std.atomic.Value(usize) = .init(0),
+    /// Where such pages are counted for a group of objects as well (a
+    /// filesystem's: the room its volume keeps for them), or null.
+    group: ?*std.atomic.Value(usize) = null,
 
     /// The object's size in bytes, as its backing says.
     pub fn size(o: *const Object) u64 {
@@ -560,12 +644,17 @@ pub fn Cache(comptime Env: type) type {
         /// A page fault waits for room that only the write-back thread can
         /// make (`fill`, `writebackPass`).
         starved: bool = false,
+        /// Threads waiting, perhaps, for a page's pins to go (`pinWaitBegin`):
+        /// while there are any, the last unpin of a page read without the
+        /// cache's lock takes it to wake them (`unpinCached`).
+        pin_waiters: std.atomic.Value(u32) = .init(0),
         /// The requests (`Run`), and which of them are free (a bit each).
         runs: [RUNS]Run = @splat(.{}),
         runs_free: u32 = std.math.maxInt(u32),
 
         const Self = @This();
         const Held = Env.Held;
+        const IndexHeld = if (@hasDecl(Env, "IndexHeld")) Env.IndexHeld else void;
         /// Which pages of a request were read or written: a bit each.
         const Mask = u128;
 
@@ -583,6 +672,14 @@ pub fn Cache(comptime Env: type) type {
         }
 
         // ---- The index ----
+        //
+        // The hash chains have locks of their own (`Env.lockIndex`, one per
+        // group of chains), so that a read of cached pages finds and pins
+        // its pages without the cache's lock (`pinCached`). Who changes a
+        // chain holds both: the cache's lock, then the chain's. An entry
+        // leaves its chain only while nobody has it pinned, which is
+        // looked at under the chain's lock (`tryUnlink`), so a reader that
+        // pinned an entry under that lock has it until it lets go.
 
         fn bucketOf(c: *const Self, o: *const Object, index: u64) usize {
             // A multiplicative mix of the two (a general hash's frame is
@@ -593,45 +690,77 @@ pub fn Cache(comptime Env: type) type {
             return @intCast(h % c.buckets.len);
         }
 
-        /// The entry for `o`'s page `index`, or null. With the lock held.
-        pub fn find(c: *const Self, o: *const Object, index: u64) ?*Entry {
-            var it = c.buckets[c.bucketOf(o, index)];
+        fn lockChain(c: *Self, bucket: usize) IndexHeld {
+            if (comptime @hasDecl(Env, "lockIndex")) return c.env.lockIndex(bucket % INDEX_LOCKS);
+            return {};
+        }
+
+        fn unlockChain(c: *Self, bucket: usize, h: IndexHeld) void {
+            if (comptime @hasDecl(Env, "lockIndex")) c.env.unlockIndex(bucket % INDEX_LOCKS, h);
+        }
+
+        fn findIn(c: *const Self, bucket: usize, o: *const Object, index: u64) ?*Entry {
+            var it = c.buckets[bucket];
             while (it) |e| : (it = e.hash_next) {
                 if (e.object == o and e.index == index) return e;
             }
             return null;
         }
 
+        /// The entry for `o`'s page `index`, or null. With the lock held.
+        pub fn find(c: *const Self, o: *const Object, index: u64) ?*Entry {
+            return c.findIn(c.bucketOf(o, index), o, index);
+        }
+
         fn link(c: *Self, e: *Entry) void {
-            const b = &c.buckets[c.bucketOf(e.object, e.index)];
-            e.hash_next = b.*;
-            b.* = e;
+            const bucket = c.bucketOf(e.object, e.index);
+            {
+                const h = c.lockChain(bucket);
+                defer c.unlockChain(bucket, h);
+                e.hash_next = c.buckets[bucket];
+                c.buckets[bucket] = e;
+            }
             e.object.entries.append(e);
             c.counts.pages += 1;
             if (e.object.is_file) c.counts.file_pages += 1;
             c.enter(e, e.state);
         }
 
-        /// Take `e` out of every list; it must not be busy. Its page and
-        /// entry are then the caller's to free.
-        fn unlink(c: *Self, e: *Entry) void {
-            c.leave(e, e.state);
-            const b = &c.buckets[c.bucketOf(e.object, e.index)];
-            if (b.* == e) {
-                b.* = e.hash_next;
-            } else {
-                var it = b.*;
-                while (it) |x| : (it = x.hash_next) {
-                    if (x.hash_next == e) {
-                        x.hash_next = e.hash_next;
-                        break;
+        /// Take `e` out of every list, if nobody has it pinned (looked at
+        /// under its chain's lock: a read of cached pages pins without the
+        /// cache's lock); false if somebody has. Its page and entry are
+        /// then the caller's to free.
+        fn tryUnlink(c: *Self, e: *Entry) bool {
+            const bucket = c.bucketOf(e.object, e.index);
+            {
+                const h = c.lockChain(bucket);
+                defer c.unlockChain(bucket, h);
+                if (@atomicLoad(u32, &e.pins, .seq_cst) != 0) return false;
+                const b = &c.buckets[bucket];
+                if (b.* == e) {
+                    b.* = e.hash_next;
+                } else {
+                    var it = b.*;
+                    while (it) |x| : (it = x.hash_next) {
+                        if (x.hash_next == e) {
+                            x.hash_next = e.hash_next;
+                            break;
+                        }
                     }
                 }
             }
+            c.leave(e, e.state);
             e.hash_next = null;
             e.object.entries.remove(e);
             c.counts.pages -= 1;
             if (e.object.is_file) c.counts.file_pages -= 1;
+            return true;
+        }
+
+        /// `tryUnlink` of an entry nobody can have pinned (filling: a read
+        /// of cached pages never pins one).
+        fn unlink(c: *Self, e: *Entry) void {
+            if (!c.tryUnlink(e)) unreachable;
         }
 
         fn free(c: *Self, e: *Entry) void {
@@ -639,10 +768,48 @@ pub fn Cache(comptime Env: type) type {
             c.env.freeEntry(e);
         }
 
+        /// Pin `o`'s page `index` if the cache has it whole (not
+        /// `filling`), taking only its chain's lock: null if it has not.
+        /// It is marked used for the clean list (`Entry.referenced`), not
+        /// moved there, which would need the cache's lock. `unpinCached`
+        /// lets it go.
+        fn pinCached(c: *Self, o: *const Object, index: u64) ?*Entry {
+            const bucket = c.bucketOf(o, index);
+            const h = c.lockChain(bucket);
+            defer c.unlockChain(bucket, h);
+            const e = c.findIn(bucket, o, index) orelse return null;
+            if (@atomicLoad(State, &e.state, .acquire) == .filling) return null;
+            _ = @atomicRmw(u32, &e.pins, .Add, 1, .seq_cst);
+            if (!@atomicLoad(bool, &e.referenced, .monotonic)) @atomicStore(bool, &e.referenced, true, .monotonic);
+            return e;
+        }
+
+        /// Let go of a page `pinCached` pinned, without the cache's lock
+        /// unless somebody waits for a page's pins to go (`pin_waiters`).
+        fn unpinCached(c: *Self, e: *Entry) void {
+            if (@atomicRmw(u32, &e.pins, .Sub, 1, .seq_cst) != 1) return;
+            if (c.pin_waiters.load(.seq_cst) == 0) return;
+            const held = c.env.lock();
+            defer c.env.unlock(held);
+            c.env.wake();
+        }
+
+        /// A wait that may be for a page's pins to go: counted, before the
+        /// waiter looks (so that the `unpinCached` that ends it, which
+        /// looks at the count after its pin is gone, wakes it).
+        fn pinWaitBegin(c: *Self) void {
+            _ = c.pin_waiters.fetchAdd(1, .seq_cst);
+        }
+
+        fn pinWaitEnd(c: *Self) void {
+            _ = c.pin_waiters.fetchSub(1, .seq_cst);
+        }
+
         // ---- States and what is counted for them ----
 
         fn enter(c: *Self, e: *Entry, s: State) void {
             if ((s == .filling or s == .writeback) and !e.object.by_writers) c.not_by_writers_busy += 1;
+            if (s == .dirty or s == .writeback or s == .failed) countUnwritten(e.object, true);
             switch (s) {
                 .filling => c.counts.filling += 1,
                 .clean => {
@@ -667,6 +834,7 @@ pub fn Cache(comptime Env: type) type {
 
         fn leave(c: *Self, e: *Entry, s: State) void {
             if ((s == .filling or s == .writeback) and !e.object.by_writers) c.not_by_writers_busy -= 1;
+            if (s == .dirty or s == .writeback or s == .failed) countUnwritten(e.object, false);
             switch (s) {
                 .filling => c.counts.filling -= 1,
                 .clean => {
@@ -691,7 +859,7 @@ pub fn Cache(comptime Env: type) type {
 
         fn setState(c: *Self, e: *Entry, s: State) void {
             c.leave(e, e.state);
-            e.state = s;
+            @atomicStore(State, &e.state, s, .release); // (read by `pinCached` without the lock)
             c.enter(e, s);
         }
 
@@ -730,10 +898,10 @@ pub fn Cache(comptime Env: type) type {
             }
         }
 
+        /// Let go of a pin taken with the cache's lock, which is held.
         fn unpin(c: *Self, e: *Entry) void {
-            std.debug.assert(e.pins != 0);
-            e.pins -= 1;
-            if (e.pins == 0) c.env.wake();
+            std.debug.assert(pinsOf(e) != 0);
+            if (@atomicRmw(u32, &e.pins, .Sub, 1, .seq_cst) == 1) c.env.wake();
         }
 
         // ---- Thresholds ----
@@ -764,12 +932,21 @@ pub fn Cache(comptime Env: type) type {
         // ---- Making room ----
 
         /// Drop the least recently used clean page nobody holds. False if
-        /// there is none.
+        /// there is none. One read since it was last looked at
+        /// (`Entry.referenced`) goes to the end of the list instead, once.
         fn evictOne(c: *Self) bool {
+            var looked: usize = 0;
+            const most = c.lru.len;
             var it = c.lru.head;
-            while (it) |e| : (it = List("in_lru").next(e)) {
-                if (!c.droppable(e)) continue;
-                c.unlink(e);
+            while (it) |e| {
+                it = List("in_lru").next(e);
+                if (@atomicLoad(bool, &e.referenced, .monotonic) and looked < most) {
+                    looked += 1;
+                    @atomicStore(bool, &e.referenced, false, .monotonic);
+                    c.touch(e);
+                    continue;
+                }
+                if (!c.droppable(e) or !c.tryUnlink(e)) continue;
                 c.free(e);
                 c.counts.evictions += 1;
                 return true;
@@ -784,7 +961,7 @@ pub fn Cache(comptime Env: type) type {
         /// next fault would read the object into another, and `read`,
         /// `write` and the mapping would part ways.
         fn droppable(c: *Self, e: *const Entry) bool {
-            if (e.pins != 0) return false;
+            if (pinsOf(e) != 0) return false;
             if (c.env.isMapped(e.page)) {
                 c.counts.mapped_skips += 1;
                 return false;
@@ -812,20 +989,19 @@ pub fn Cache(comptime Env: type) type {
             var it = c.lru.head;
             while (it) |e| {
                 const unmap = e.object.backing.ops.unmap;
-                if (unmap == null or e.pins != 0 or !c.env.isMapped(e.page)) {
+                if (unmap == null or pinsOf(e) != 0 or !c.env.isMapped(e.page)) {
                     it = List("in_lru").next(e);
                     continue;
                 }
                 if (asked == UNMAP_TRIES) return .asked;
                 asked += 1;
-                e.pins += 1;
+                _ = @atomicRmw(u32, &e.pins, .Add, 1, .seq_cst);
                 const o = e.object;
                 c.env.unlock(held);
                 const did = unmap.?(o.backing.ctx, e.index);
                 _ = c.env.lock();
                 c.unpin(e);
-                if (did == .gone and e.state == .clean and e.pins == 0 and !c.env.isMapped(e.page)) {
-                    c.unlink(e);
+                if (did == .gone and e.state == .clean and !c.env.isMapped(e.page) and c.tryUnlink(e)) {
                     c.free(e);
                     c.counts.evictions += 1;
                     c.counts.unmapped += 1;
@@ -860,6 +1036,9 @@ pub fn Cache(comptime Env: type) type {
         /// first, or a busy one waited for. `error.OutOfMemory` if nothing
         /// can be done; but see the end, for an object that is not a file's.
         fn makeRoom(c: *Self, held: Held, o: *const Object) Error!void {
+            // (It may wait for pins to go: `anyPinned`.)
+            c.pinWaitBegin();
+            defer c.pinWaitEnd();
             var tries: usize = 0;
             while (c.short()) : (tries += 1) {
                 if (c.evictOne()) continue;
@@ -907,7 +1086,7 @@ pub fn Cache(comptime Env: type) type {
 
         fn anyPinned(c: *const Self) bool {
             var it = c.lru.head;
-            while (it) |e| : (it = List("in_lru").next(e)) if (e.pins != 0 and e.object.by_writers) return true;
+            while (it) |e| : (it = List("in_lru").next(e)) if (pinsOf(e) != 0 and e.object.by_writers) return true;
             return false;
         }
 
@@ -925,7 +1104,7 @@ pub fn Cache(comptime Env: type) type {
                         continue;
                     }
                     c.touch(e);
-                    e.pins += 1;
+                    _ = @atomicRmw(u32, &e.pins, .Add, 1, .seq_cst);
                     return .{ .e = e, .fresh = false };
                 }
                 if (!whole and o.backing.ops.read_pages != null) {
@@ -954,7 +1133,7 @@ pub fn Cache(comptime Env: type) type {
                     c.env.wake();
                     return .{ .e = e, .fresh = false };
                 } else |err| {
-                    e.pins = 0;
+                    @atomicStore(u32, &e.pins, 0, .seq_cst);
                     c.unlink(e);
                     c.free(e);
                     c.env.wake();
@@ -1068,10 +1247,10 @@ pub fn Cache(comptime Env: type) type {
                 .flush => {},
             }
             if (comptime @hasDecl(Env, "submit")) {
-                if (c.env.submit(run)) return;
+                if (!run.object.runs_here and c.env.submit(run)) return;
             }
             c.env.unlock(held);
-            c.perform(run);
+            if (run.object.runs_here) c.performUpTo(MAX_RUN_HERE, run) else c.perform(run);
             _ = c.env.lock();
         }
 
@@ -1080,10 +1259,19 @@ pub fn Cache(comptime Env: type) type {
         /// without the lock (taken here). Never waits for anything but the
         /// object and the lock, so every request started ends.
         pub fn perform(c: *Self, run: *Run) void {
+            return c.performUpTo(MAX_RUN, run);
+        }
+
+        /// `perform` with room for `max` pages' addresses on the stack: a
+        /// run of an object written on the thread that writes it back
+        /// (`Object.runs_here`), with a filesystem deep below, has a
+        /// smaller frame (`MAX_RUN_HERE`).
+        fn performUpTo(c: *Self, comptime max: usize, run: *Run) void {
+            std.debug.assert(run.n <= max);
             const o = run.object;
             // The pages are busy (`filling`, `writeback`) until this is
             // done, so they stay where they are.
-            var pages: [MAX_RUN]*Page = undefined;
+            var pages: [max]*Page = undefined;
             if (run.kind != .flush) {
                 const held = c.env.lock();
                 for (pages[0..run.n], 0..) |*p, i| p.* = c.env.bytes(c.find(o, run.first + i).?.page);
@@ -1102,17 +1290,18 @@ pub fn Cache(comptime Env: type) type {
             c.complete(run, ok);
         }
 
-        /// The most requests one `performMany` has in flight.
+        /// The most requests one `performMany` is given at once.
         pub const MANY = 8;
 
         /// `perform` of several requests at once (none a flush), by one
         /// thread: each that its object can start without waiting for
-        /// (`Backing.Ops.start`) is started, all of them before any is
-        /// waited for, so they are in flight together; then each is
-        /// finished in turn, and those that could not be started are made
-        /// the waiting way. `scratch` holds the pages' addresses meanwhile:
-        /// `MAX_RUN` for each request (the caller's: more than a stack has
-        /// room for).
+        /// (`Backing.Ops.start`) is started and left: its object ends it
+        /// (`runEnded`, from the driver's interrupt), and the thread waits
+        /// for none of them. Those that could not be started, and those
+        /// handed back after they failed (`Run.waiting_way`), are made
+        /// the waiting way, here. `scratch` holds the pages' addresses
+        /// while they are started: `MAX_RUN` for each request (the
+        /// caller's: more than a stack has room for).
         pub fn performMany(c: *Self, runs: []const *Run, scratch: []*Page) void {
             std.debug.assert(runs.len <= MANY and scratch.len >= runs.len * MAX_RUN);
             {
@@ -1123,34 +1312,56 @@ pub fn Cache(comptime Env: type) type {
                     for (scratch[i * MAX_RUN ..][0..run.n], 0..) |*p, k| p.* = c.env.bytes(c.find(run.object, run.first + k).?.page);
                 }
             }
-            var started: u32 = 0;
-            for (runs, 0..) |run, i| {
-                const b = run.object.backing;
-                const start = b.ops.start orelse continue;
-                if (b.ops.finish == null) continue;
-                if (start(b.ctx, run.first, @ptrCast(scratch[i * MAX_RUN ..][0..run.n]), run.kind == .write, &run.pending)) |_| {
-                    started |= @as(u32, 1) << @intCast(i);
-                } else |_| {}
-            }
-            if (started != 0) c.counts.started += @popCount(started);
             for (runs, 0..) |run, i| {
                 const pages = scratch[i * MAX_RUN ..][0..run.n];
-                var ok: Mask = 0;
-                var done = false;
-                if (started & (@as(u32, 1) << @intCast(i)) != 0) {
-                    const b = run.object.backing;
-                    if (b.ops.finish.?(b.ctx, &run.pending)) |_| {
-                        ok = all(run.n);
-                        done = true;
-                    } else |_| {}
-                }
+                const b = run.object.backing;
+                if (!run.waiting_way) if (b.ops.start) |start| {
+                    run.ending = .{ .done = runEnded };
+                    run.owner = c;
+                    // Counted first: once started, it may be over (and the
+                    // request reused) before `start` returns.
+                    {
+                        const held = c.env.lock();
+                        defer c.env.unlock(held);
+                        c.counts.started += 1;
+                    }
+                    if (start(b.ctx, run.first, @ptrCast(pages), run.kind == .write, &run.ending)) |_| {
+                        continue;
+                    } else |_| {
+                        const held = c.env.lock();
+                        defer c.env.unlock(held);
+                        c.counts.started -= 1;
+                    }
+                };
                 // Not started, or it failed: the waiting way, which tries
                 // the pages one by one where a request of many fails.
-                if (!done) ok = if (run.kind == .read) readPages(run, pages) else writePages(run, pages);
+                const ok = if (run.kind == .read) readPages(run, pages) else writePages(run, pages);
                 const held = c.env.lock();
                 c.complete(run, ok);
                 c.env.unlock(held);
             }
+        }
+
+        /// A request started without waiting has ended (`Ending.done`,
+        /// perhaps in the driver's interrupt handler). Done: its pages in
+        /// their new states, as `perform` would leave them. Failed: handed
+        /// back to the environment's threads (`Env.submit`), which make it
+        /// the waiting way, a page at a time where the whole fails, so
+        /// that the error sticks to the pages that failed and no others;
+        /// that may wait, which an interrupt handler may not.
+        fn runEnded(e: *Ending, code: u16) callconv(.c) void {
+            const run: *Run = @fieldParentPtr("ending", e);
+            const c: *Self = @ptrCast(@alignCast(run.owner.?));
+            const held = c.env.lock();
+            defer c.env.unlock(held);
+            if (code == 0) return c.complete(run, all(run.n));
+            run.result = errorOf(code);
+            run.waiting_way = true;
+            if (comptime @hasDecl(Env, "submit")) {
+                if (c.env.submit(run)) return;
+            }
+            // Started only by the environment's threads, which are there.
+            @panic("page cache: a failed request with no thread to make it again");
         }
 
         fn all(n: u32) Mask {
@@ -1191,11 +1402,11 @@ pub fn Cache(comptime Env: type) type {
             switch (run.kind) {
                 .read => for (0..run.n) |i| {
                     const e = c.find(o, run.first + i).?;
-                    std.debug.assert(e.state == .filling and e.pins == 0);
+                    std.debug.assert(e.state == .filling and pinsOf(e) == 0);
                     if (ok & (@as(Mask, 1) << @intCast(i)) != 0) {
                         c.counts.reads += 1;
                         // The reader's page, kept for it.
-                        if (i == 0 and !run.detached) e.pins = 1;
+                        if (i == 0 and !run.detached) @atomicStore(u32, &e.pins, 1, .seq_cst);
                         c.setState(e, .clean);
                     } else {
                         c.unlink(e);
@@ -1312,18 +1523,20 @@ pub fn Cache(comptime Env: type) type {
         }
 
         /// `e` (dirty) and its dirty neighbours, as far as `MAX_RUN` pages
-        /// in all, made `writeback`, as `run`.
+        /// in all (`MAX_RUN_HERE` for an object written on the thread
+        /// that writes back), made `writeback`, as `run`.
         fn claimWrite(c: *Self, run: *Run, e: *Entry) void {
             std.debug.assert(e.state == .dirty);
             const o = e.object;
+            const most: u64 = if (o.runs_here) MAX_RUN_HERE else MAX_RUN;
             var first = e.index;
             var last = e.index + 1;
-            while (last - first < MAX_RUN and first > 0) {
+            while (last - first < most and first > 0) {
                 const p = c.find(o, first - 1) orelse break;
                 if (p.state != .dirty) break;
                 first -= 1;
             }
-            while (last - first < MAX_RUN) {
+            while (last - first < most) {
                 const p = c.find(o, last) orelse break;
                 if (p.state != .dirty) break;
                 last += 1;
@@ -1469,6 +1682,14 @@ pub fn Cache(comptime Env: type) type {
                 const pos = offset + done;
                 const at: usize = @intCast(pos % PAGE_SIZE);
                 const len = @min(PAGE_SIZE - at, n - done);
+                // A page the cache has: found and pinned under its chain's
+                // lock alone, not the cache's (`pinCached`).
+                if (c.pinCached(o, pos / PAGE_SIZE)) |e| {
+                    @memcpy(buf[done..][0..len], c.env.bytes(e.page)[at..][0..len]);
+                    c.unpinCached(e);
+                    done += len;
+                    continue;
+                }
                 const held = c.env.lock();
                 const got = c.getPage(held, o, pos / PAGE_SIZE, false, end_page - pos / PAGE_SIZE) catch |e| {
                     c.env.unlock(held);
@@ -1476,9 +1697,7 @@ pub fn Cache(comptime Env: type) type {
                 };
                 c.env.unlock(held);
                 @memcpy(buf[done..][0..len], c.env.bytes(got.e.page)[at..][0..len]);
-                const again = c.env.lock();
-                c.unpin(got.e);
-                c.env.unlock(again);
+                c.unpinCached(got.e);
                 done += len;
             }
             return n;
@@ -1531,22 +1750,9 @@ pub fn Cache(comptime Env: type) type {
         pub fn readCached(c: *Self, o: *Object, offset: u64, buf: []u8) bool {
             const at: usize = @intCast(offset % PAGE_SIZE);
             if (at + buf.len > PAGE_SIZE or offset + buf.len > o.size()) return false;
-            const held = c.env.lock();
-            const e = c.find(o, offset / PAGE_SIZE) orelse {
-                c.env.unlock(held);
-                return false;
-            };
-            if (e.state == .filling) {
-                c.env.unlock(held);
-                return false;
-            }
-            c.touch(e);
-            e.pins += 1;
-            c.env.unlock(held);
+            const e = c.pinCached(o, offset / PAGE_SIZE) orelse return false;
             @memcpy(buf, c.env.bytes(e.page)[at..][0..buf.len]);
-            const again = c.env.lock();
-            c.unpin(e);
-            c.env.unlock(again);
+            c.unpinCached(e);
             return true;
         }
 
@@ -1679,6 +1885,40 @@ pub fn Cache(comptime Env: type) type {
         /// which the caller calls after its write, also when this fails
         /// part way. At most `MAX_PINNED - 1` pages' worth of `data`.
         pub fn copyIn(c: *Self, o: *Object, offset: u64, data: []const u8, out: *Pinned) Error!void {
+            return c.copyInAs(o, offset, data, out, false);
+        }
+
+        /// `copyIn` for a filesystem's `write` of a file whose pages alone
+        /// it changes (delayed allocation), which then makes them written
+        /// (`markWritten`), for the cache to write back later, once it has
+        /// set the file's new size. The caller holds no lock its
+        /// filesystem's write-back takes, so it may write back pages of
+        /// any object itself, files' too (`Object.by_writers`): above the
+        /// hard threshold the oldest dirty pages first, and when the cache
+        /// is full of dirty pages.
+        pub fn copyInDirty(c: *Self, o: *Object, offset: u64, data: []const u8, out: *Pinned) Error!void {
+            return c.copyInAs(o, offset, data, out, true);
+        }
+
+        /// The pages `copyInDirty` pinned for the bytes `[offset, offset +
+        /// len)` are written: dirty from now on (or again after the
+        /// write-back under way). Returns how many of them were not
+        /// written before (clean: what the filesystem keeps room for).
+        pub fn markWritten(c: *Self, offset: u64, len: u64, p: *const Pinned) usize {
+            const held = c.env.lock();
+            defer c.env.unlock(held);
+            var added: usize = 0;
+            for (p.entries[0..p.n]) |e| {
+                const start = e.index * PAGE_SIZE;
+                const whole = offset <= start and offset + len >= start + PAGE_SIZE;
+                if (e.state == .clean) added += 1;
+                c.written(e, whole);
+            }
+            if (c.dirtyNow() > c.backgroundLimit()) c.env.kick();
+            return added;
+        }
+
+        fn copyInAs(c: *Self, o: *Object, offset: u64, data: []const u8, out: *Pinned, any: bool) Error!void {
             std.debug.assert(data.len <= (MAX_PINNED - 1) * PAGE_SIZE);
             var done: usize = 0;
             while (done < data.len) {
@@ -1686,9 +1926,25 @@ pub fn Cache(comptime Env: type) type {
                 const at: usize = @intCast(pos % PAGE_SIZE);
                 const len = @min(PAGE_SIZE - at, data.len - done);
                 const held = c.env.lock();
-                const got = c.getPage(held, o, pos / PAGE_SIZE, at == 0 and len == PAGE_SIZE, 1) catch |e| {
-                    c.env.unlock(held);
-                    return e;
+                if (any) c.balanceAny(held);
+                var waits: usize = 0;
+                const got = while (true) {
+                    break c.getPage(held, o, pos / PAGE_SIZE, at == 0 and len == PAGE_SIZE, 1) catch |e| {
+                        // A cache full of pages only the write-back thread
+                        // may write (files' own): it writes the oldest back
+                        // and this writer, which holds no filesystem's
+                        // lock, waits for them (as `fill`).
+                        const no_room = e == error.OutOfMemory or (e == error.Io and c.short());
+                        if (any and no_room and c.dirtyNow() != 0 and waits < FILL_WAITS) {
+                            waits += 1;
+                            c.starved = true;
+                            c.env.kick();
+                            c.env.wait();
+                            continue;
+                        }
+                        c.env.unlock(held);
+                        return e;
+                    };
                 };
                 c.env.unlock(held);
                 @memcpy(c.env.bytes(got.e.page)[at..][0..len], data[done..][0..len]);
@@ -1702,6 +1958,82 @@ pub fn Cache(comptime Env: type) type {
                 out.n += 1;
                 done += len;
             }
+        }
+
+        /// A writer that holds no filesystem's lock (`copyInDirty`) waits
+        /// for room before it takes a page: above the hard threshold, or
+        /// with the cache full and no clean page to drop, it has the
+        /// write-back thread write the oldest dirty pages back, files'
+        /// too, and sleeps until they are fewer (as Linux's writers have
+        /// since 3.2, `balance_dirty_pages`). It writes none back itself:
+        /// a file's page goes into its filesystem, whose write-back is too
+        /// deep for the stack of a call already deep in `write`.
+        fn balanceAny(c: *Self, held: Held) void {
+            _ = held;
+            var tries: usize = 0;
+            while (tries < BALANCE_WAITS) : (tries += 1) {
+                const over = c.dirtyNow() > c.hardLimit();
+                const full = c.short() and c.lru.len == 0;
+                if (!over and !full) break;
+                if (c.dirty_list.head == null and c.counts.writeback == 0) break;
+                if (full) c.starved = true;
+                c.counts.throttled += 1;
+                c.env.kick();
+                c.env.wait();
+            }
+            if (c.dirtyNow() > c.backgroundLimit()) c.env.kick();
+        }
+
+        /// How often one writer waits in `balanceAny` before it goes on
+        /// all the same (each wait ends at any change of a page's state).
+        const BALANCE_WAITS = 4096;
+
+        /// The pages of `o` in `[from, to)` but `skip` that are written and
+        /// not yet in the object (dirty, being written back, failed),
+        /// pinned into `out`, the lowest first, as many as it holds; the
+        /// rest are those above the last one in it. For a filesystem
+        /// writing page `skip` back, which grows the file past them: it
+        /// writes them first, from their bytes as they are (`bytesOf`),
+        /// so the file never grows over a page it does not have yet.
+        /// Looks at each page of the range or at each page of `o`,
+        /// whichever are fewer.
+        pub fn pinUnwritten(c: *Self, o: *Object, from: u64, to: u64, skip: u64, out: *Pinned) void {
+            const held = c.env.lock();
+            defer c.env.unlock(held);
+            if (from >= to) return;
+            const wanted = struct {
+                fn f(e: *const Entry, s: u64) bool {
+                    return e.index != s and (e.state == .dirty or e.state == .writeback or e.state == .failed);
+                }
+            }.f;
+            if (to - from <= o.entries.len) {
+                var i = from;
+                while (i < to and out.n < MAX_PINNED) : (i += 1) {
+                    const e = c.find(o, i) orelse continue;
+                    if (!wanted(e, skip)) continue;
+                    _ = @atomicRmw(u32, &e.pins, .Add, 1, .seq_cst);
+                    out.entries[out.n] = e;
+                    out.n += 1;
+                }
+                return;
+            }
+            // The lowest `MAX_PINNED` of the object's pages in the range,
+            // by insertion.
+            var it = o.entries.head;
+            while (it) |e| : (it = List("in_object").next(e)) {
+                if (e.index < from or e.index >= to or !wanted(e, skip)) continue;
+                if (out.n == MAX_PINNED and e.index > out.entries[out.n - 1].index) continue;
+                var k = @min(out.n, MAX_PINNED - 1);
+                while (k > 0 and out.entries[k - 1].index > e.index) : (k -= 1) out.entries[k] = out.entries[k - 1];
+                out.entries[k] = e;
+                if (out.n < MAX_PINNED) out.n += 1;
+            }
+            for (out.entries[0..out.n]) |e| _ = @atomicRmw(u32, &e.pins, .Add, 1, .seq_cst);
+        }
+
+        /// The bytes of a page pinned (`Pinned`).
+        pub fn bytesOf(c: *Self, e: *const Entry) *Page {
+            return c.env.bytes(e.page);
         }
 
         /// Let go of the pages `copyIn` pinned.
@@ -1794,16 +2126,24 @@ pub fn Cache(comptime Env: type) type {
             defer c.env.unlock(held);
             const keep = std.math.divCeil(u64, size, PAGE_SIZE) catch unreachable;
             const tail: usize = @intCast(size % PAGE_SIZE);
-            c.waitIdle(o, if (tail != 0) keep - 1 else keep);
-            var it = o.entries.head;
-            while (it) |e| {
-                it = List("in_object").next(e);
-                if (e.index >= keep) {
-                    c.unlink(e);
-                    c.free(e);
-                } else if (e.state == .failed) {
-                    c.makeDirty(e);
+            // A page pinned by a read of cached pages between the wait and
+            // its removal is waited for again.
+            c.pinWaitBegin();
+            defer c.pinWaitEnd();
+            while (true) {
+                c.waitIdle(o, if (tail != 0) keep - 1 else keep);
+                var pinned = false;
+                var it = o.entries.head;
+                while (it) |e| {
+                    it = List("in_object").next(e);
+                    if (e.index < keep) continue;
+                    if (c.tryUnlink(e)) c.free(e) else pinned = true;
                 }
+                if (!pinned) break;
+            }
+            var it = o.entries.head;
+            while (it) |e| : (it = List("in_object").next(e)) {
+                if (e.state == .failed) c.makeDirty(e);
             }
             if (tail != 0) {
                 if (c.find(o, keep - 1)) |e| @memset(c.env.bytes(e.page)[tail..], 0);
@@ -1846,8 +2186,7 @@ pub fn Cache(comptime Env: type) type {
             var i: u64 = 0;
             while (i < count) : (i += 1) {
                 const e = c.find(o, first + i) orelse continue;
-                if (e.state != .clean or !c.droppable(e)) continue;
-                c.unlink(e);
+                if (e.state != .clean or !c.droppable(e) or !c.tryUnlink(e)) continue;
                 c.free(e);
                 n += 1;
             }
@@ -1863,8 +2202,7 @@ pub fn Cache(comptime Env: type) type {
             var it = c.lru.head;
             while (it) |e| {
                 it = List("in_lru").next(e);
-                if (!c.droppable(e)) continue;
-                c.unlink(e);
+                if (!c.droppable(e) or !c.tryUnlink(e)) continue;
                 c.free(e);
                 n += 1;
             }
@@ -1982,24 +2320,19 @@ pub fn DeviceBacking(comptime Device: type) type {
             return .{ .ctx = d, .ops = if (d.dev.ops.write != null) &ops else &read_only_ops };
         }
 
-        const ops: Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .flush = flush, .size = size, .read_pages = readPages, .write_pages = writePages, .start = startPages, .finish = finishPages };
-        const read_only_ops: Backing.Ops = .{ .read_page = readPage, .flush = flush, .size = size, .read_pages = readPages, .start = startPages, .finish = finishPages };
+        const ops: Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .flush = flush, .size = size, .read_pages = readPages, .write_pages = writePages, .start = startPages };
+        const read_only_ops: Backing.Ops = .{ .read_page = readPage, .flush = flush, .size = size, .read_pages = readPages, .start = startPages };
 
         /// A request of whole pages, all of them on the device, started
         /// (`Device.startPages`); one that ends past the device or in the
         /// middle of a page is not (the waiting way fills in the zeroes).
-        fn startPages(ctx: *anyopaque, index: u64, pages: []const *const Page, writing: bool, p: *Pending) IoError!void {
+        /// The device's `Ending` is this one (`Ending`).
+        fn startPages(ctx: *anyopaque, index: u64, pages: []const *const Page, writing: bool, e: *Ending) IoError!void {
             const d: *DeviceBackingT = @ptrCast(@alignCast(ctx));
             if (!@hasDecl(Device, "startPages")) return error.NoDevice;
             const s = d.spanPages(index, pages.len);
             if (s.count == 0 or @as(u64, s.count) * d.dev.block_size != pages.len * PAGE_SIZE) return error.OutOfRange;
-            return d.dev.startPages(s.lba, s.count, pages, writing, @ptrCast(p));
-        }
-
-        fn finishPages(ctx: *anyopaque, p: *Pending) IoError!void {
-            const d: *DeviceBackingT = @ptrCast(@alignCast(ctx));
-            if (!@hasDecl(Device, "finishPages")) return error.NoDevice;
-            return d.dev.finishPages(@ptrCast(p));
+            return d.dev.startPages(s.lba, s.count, pages, writing, @ptrCast(e));
         }
 
         /// The blocks of pages `index ..` that `n` pages hold and are on the

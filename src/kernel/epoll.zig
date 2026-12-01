@@ -37,7 +37,7 @@ const std = @import("std");
 
 const heap = @import("heap.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
-const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
+const io = @import("io.zig");
 const readiness = @import("readiness.zig");
 
 // ---------------------------------------------------------------------------
@@ -49,8 +49,9 @@ pub const EventFd = struct {
     value: u64 = 0,
     /// `EFD_SEMAPHORE`: a read takes 1 instead of all.
     semaphore: bool = false,
-    readers: WaitQueue = .{},
-    writers: WaitQueue = .{},
+    /// Reads waiting for a value, writes waiting for room (`io.zig`).
+    read_requests: io.Queue = .{},
+    write_requests: io.Queue = .{},
     /// For edge-triggered `epoll`: moves on with every write (an edge for
     /// reading), and with every read (for writing), as Linux wakes each.
     in_version: u64 = 0,
@@ -84,36 +85,76 @@ pub fn destroyEventFd(e: *EventFd) void {
 pub const Result = union(enum) { value: u64, again, killed };
 
 /// Take what a read of the counter gets: all of it, or 1 in semaphore
-/// mode. Waits while it is zero, unless `nonblock`.
+/// mode. Waits while it is zero, unless `nonblock`: a request, ended by
+/// the write that makes it non-zero, with what it took.
 pub fn eventRead(e: *EventFd, nonblock: bool) Result {
     const held = e.lock.acquire();
     defer e.lock.release(held);
-    while (e.value == 0) {
-        if (nonblock) return .again;
-        if (!e.readers.waitKillable(&e.lock)) return .killed;
+    if (e.value != 0) {
+        const taken = takeLocked(e);
+        settleEventFd(e, .{ .read = true });
+        return .{ .value = taken };
     }
-    const taken = if (e.semaphore) 1 else e.value;
-    e.value -= taken;
-    _ = e.writers.wakeAll();
-    e.out_version +%= 1;
-    e.source.changed();
-    return .{ .value = taken };
+    if (nonblock) return .again;
+    var w = io.Waiter.init();
+    if (!w.waitEnded(&e.read_requests, &e.lock, .signal)) return .killed;
+    return .{ .value = w.req.result };
 }
 
 /// Add `n` to the counter. Waits while that would go past `EVENTFD_MAX`,
-/// unless `nonblock`.
+/// unless `nonblock`: a request, ended by the reads that make the room,
+/// with `n` added.
 pub fn eventWrite(e: *EventFd, n: u64, nonblock: bool) Result {
     const held = e.lock.acquire();
     defer e.lock.release(held);
-    while (EVENTFD_MAX - e.value < n) {
-        if (nonblock) return .again;
-        if (!e.writers.waitKillable(&e.lock)) return .killed;
+    if (EVENTFD_MAX - e.value >= n) {
+        e.value += n;
+        settleEventFd(e, .{ .wrote = true });
+        return .{ .value = n };
     }
-    e.value += n;
-    _ = e.readers.wakeAll();
-    e.in_version +%= 1;
-    e.source.changed();
+    if (nonblock) return .again;
+    var w = io.Waiter.init();
+    w.req.arg = n;
+    if (!w.waitEnded(&e.write_requests, &e.lock, .signal)) return .killed;
     return .{ .value = n };
+}
+
+fn takeLocked(e: *EventFd) u64 {
+    const taken = if (e.semaphore) 1 else e.value;
+    e.value -= taken;
+    return taken;
+}
+
+/// After a read or a write: the waiting writes that fit are added (in
+/// order), the waiting reads take what there is, until neither can; each
+/// write an edge for reading and each read one for writing.
+fn settleEventFd(e: *EventFd, first: struct { read: bool = false, wrote: bool = false }) void {
+    var reads: u64 = @intFromBool(first.read);
+    var writes: u64 = @intFromBool(first.wrote);
+    while (true) {
+        var progress = false;
+        var it = e.write_requests.first();
+        while (it) |r| {
+            const next = r.next;
+            if (EVENTFD_MAX - e.value >= r.arg) {
+                e.value += r.arg;
+                e.write_requests.end(r, r.arg);
+                writes += 1;
+                progress = true;
+            }
+            it = next;
+        }
+        while (e.value != 0) {
+            const r = e.read_requests.first() orelse break;
+            e.read_requests.end(r, takeLocked(e));
+            reads += 1;
+            progress = true;
+        }
+        if (!progress) break;
+    }
+    e.in_version +%= writes;
+    e.out_version +%= reads;
+    e.source.changed();
 }
 
 /// Whether a read would not wait, and whether a write of 1 would not.
@@ -192,7 +233,7 @@ pub const Epoll = struct {
     ready_lock: SpinLock = .{ .rank = .epoll_ready },
     ready_head: ?*Watch = null,
     ready_tail: ?*Watch = null,
-    waiters: WaitQueue = .{},
+    waiters: io.Queue = .{},
     /// Who waits for the instance itself: `poll`, or another instance.
     source: readiness.Source = .{},
     /// Moves on with every change of what it watches: for an
@@ -410,7 +451,7 @@ fn queue(w: *Watch, later: ?*readiness.Later) bool {
             if (ep.ready_tail) |t| t.ready_next = w else ep.ready_head = w;
             ep.ready_tail = w;
         }
-        break :blk ep.waiters.wakeAll() != 0;
+        break :blk ep.waiters.endAll(0) != 0;
     };
     if (later) |l| {
         l.add(&ep.source);
@@ -538,7 +579,7 @@ fn putFront(w: *Watch) void {
             w.ready_next = ep.ready_head;
             ep.ready_head = w;
             if (ep.ready_tail == null) ep.ready_tail = w;
-            _ = ep.waiters.wakeAll();
+            _ = ep.waiters.endAll(0);
             return;
         }
     }
@@ -604,20 +645,20 @@ pub fn versionOf(ep: *Epoll) u64 {
     return ep.version.load(.monotonic);
 }
 
-/// Wait until the ready list has something, for at most `ticks` (null:
-/// for ever). False if a signal or the end of the process ended it.
-pub fn waitReady(ep: *Epoll, ticks: ?u64) enum { ready, timed_out, interrupted } {
+/// Wait until the ready list has something, until the tick `deadline`
+/// (null: for ever): a request on the instance (`io.zig`), ended by the
+/// change that puts a watch on the list. `interrupted` if a signal or the
+/// end of the process ended it.
+pub fn waitReady(ep: *Epoll, deadline: ?u64) enum { ready, timed_out, interrupted } {
     const held = ep.ready_lock.acquire();
     defer ep.ready_lock.release(held);
     while (ep.ready_head == null) {
-        if (ticks) |t| {
-            if (t == 0) return .timed_out;
-            switch (ep.waiters.waitTimeoutKillable(&ep.ready_lock, t)) {
-                .woken => {},
-                .timed_out => return if (ep.ready_head != null) .ready else .timed_out,
-                .interrupted => return .interrupted,
-            }
-        } else if (!ep.waiters.waitKillable(&ep.ready_lock)) return .interrupted;
+        var w = io.Waiter.init();
+        switch (w.wait(&ep.waiters, &ep.ready_lock, deadline, .signal)) {
+            .ended => {},
+            .timed_out => return if (ep.ready_head != null) .ready else .timed_out,
+            .interrupted => return .interrupted,
+        }
     }
     return .ready;
 }

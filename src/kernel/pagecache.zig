@@ -6,10 +6,14 @@
 //! never held across I/O: a page being read or written back is busy, and
 //! a thread that needs it sleeps on `busy` until it is not. Pages come
 //! from `pmm` and entries from the heap, both taken under the lock (their
-//! own locks rank after it). A cached read takes it twice a page
-//! (`pagecache_core.readPlain`): a 64 KiB `read` of cached pages took 4 to
-//! 5 times Linux's time, and 4 to 7 with four threads, which met at the
-//! lock millions of times (measured 2026-12-01; a roadmap task).
+//! own locks rank after it). A read of cached pages does not take it: the
+//! index's chains have locks of their own (`Env.index`, rank
+//! `cached_index`, one for a group of chains), and a page the cache has
+//! is found and pinned under its chain's lock alone
+//! (`pagecache_core.Cache.pinCached`). Before, a 64 KiB `read` of cached
+//! pages took the one lock 32 times, 4 to 5 times Linux's time and 4 to 7
+//! with four threads, which met at it millions of times (measured
+//! 2026-12-01).
 //!
 //! **The write-back thread** sleeps while nothing is dirty (no timer, so
 //! an idle system takes no wake-ups for it); once a page is dirty it wakes
@@ -21,12 +25,26 @@
 //!
 //! **The I/O threads** (`ioThread`, `ioThreadsFor`: two per CPU, two to
 //! eight) do the requests of many pages (`pagecache_core.Run`): reads of
-//! missing pages and read-ahead, write-backs of neighbours, flushes. Each
-//! waits for the driver on its own stack, so several requests are in
-//! flight at once (up to eight per thread, started together and then
-//! each waited for, on the NVMe queue of the thread's CPU), and a thread
-//! deep in a filesystem waits only for a page's state.
+//! missing pages and read-ahead, write-backs of neighbours, flushes. A
+//! thread starts what is queued on the NVMe queue of its CPU and goes on
+//! to the next: it waits for none of it. Each request ends through the
+//! completion core (`io_core.zig`): the driver's interrupt calls the
+//! request's callback (`pagecache_core.Cache.runEnded`), which puts its
+//! pages in their new states and wakes whoever waits for them; one that
+//! failed is handed back to an I/O thread, which makes it again the
+//! waiting way, a page at a time. What cannot be started so (a flush, a
+//! request larger than one command, a disk without interrupts yet) is
+//! made the waiting way on the I/O thread's stack, so a thread deep in a
+//! filesystem waits only for a page's state.
 //! A block device's object keeps a read-ahead table (`Slot.readahead`).
+//!
+//! **The syncers** (`syncer`, `SYNCERS`: two) write back an object for a
+//! thread deep in a system call (`syncAway`: `fsync`, `ftruncate`, a
+//! commit that writes a volume's files back first), which waits for
+//! them: a file's page goes back through its filesystem's tree and the
+//! device's pages, which does not fit on a kernel stack below such a
+//! call (an `fsync` reached 10.7 KiB of 16 doing it itself). They may
+//! wait for the I/O threads; nothing those do waits for a syncer.
 //!
 //! **Memory** is bounded: at most a quarter of the machine's pages, and
 //! below Linux's low watermark of free memory (`min_free_kbytes` and a
@@ -42,10 +60,12 @@
 //! (`openDevice`) in a table of their own and kept for as long as the
 //! device is (registered devices are never removed); a device that does
 //! go (a test's) is `closeDevice`d, which throws its pages away. A file
-//! mapped shared has an object of its own (`filemap.zig`), its owner's:
-//! its pages may be mapped by programs (taken out of their page tables
-//! before they are dropped: `pagecache_core.unmapOne`), and
-//! only the write-back thread and `sync` write them back.
+//! of a filesystem on a disk that is read, written or mapped shared has
+//! an object of its own (`filemap.zig`), its owner's: `write` puts its
+//! bytes there only (`copyInDirty`), its pages may be mapped by programs
+//! (taken out of their page tables before they are dropped:
+//! `pagecache_core.unmapOne`), and only the write-back thread, the
+//! syncers and `sync` write them back.
 
 const std = @import("std");
 const core = @import("pagecache_core.zig");
@@ -65,6 +85,7 @@ pub const Counts = core.Counts;
 pub const State = core.State;
 pub const Error = core.Error;
 pub const PAGE_SIZE = core.PAGE_SIZE;
+pub const Page = core.Page;
 const DeviceBacking = core.DeviceBacking(blk.Device);
 
 const log = std.log.scoped(.pagecache);
@@ -86,7 +107,20 @@ const Env = struct {
     io_work: WaitQueue = .{},
     io_threads: usize = 0,
 
+    /// The locks of the index's chains, a group each (`pagecache_core`,
+    /// "The index").
+    index: [core.INDEX_LOCKS]SpinLock = @splat(.{ .rank = .cached_index }),
+
     pub const Held = SpinLock.Held;
+    pub const IndexHeld = SpinLock.Held;
+
+    /// A group of chains' lock.
+    pub fn lockIndex(e: *Env, i: usize) IndexHeld {
+        return e.index[i].acquire();
+    }
+    pub fn unlockIndex(e: *Env, i: usize, held: IndexHeld) void {
+        e.index[i].release(held);
+    }
 
     /// A request for an I/O thread (`ioThread`); false if there is none.
     pub fn submit(e: *Env, run: *core.Run) bool {
@@ -215,21 +249,92 @@ pub fn init() void {
         cache.env.io_threads += 1;
     }
     if (cache.env.io_threads == 0) log.warn("no I/O threads: the disks are read and written on the stack of whoever asks", .{});
+    for (0..SYNCERS) |_| {
+        _ = thread.spawn(syncer, null) catch break;
+        const held = cache.env.lock();
+        defer cache.env.unlock(held);
+        syncers += 1;
+    }
+}
+
+// ---------------------------------------------------------------------
+// Syncs on a stack of their own
+
+/// Threads that sync objects for others (`syncAway`).
+const SYNCERS = 2;
+var syncers: usize = 0;
+
+/// A sync asked of the syncers: the object, and how it went once `done`.
+const Away = struct { o: *Object, result: Error!void = {}, done: bool = false, next: ?*Away = null };
+
+/// The syncs waiting for a syncer, first in first out, and the threads
+/// waiting: syncers for work, askers for theirs to be done (under the
+/// cache's lock).
+var away_head: ?*Away = null;
+var away_tail: ?*Away = null;
+var away_work: WaitQueue = .{};
+var away_done: WaitQueue = .{};
+
+/// `sync` of `o` by a thread of its own, this one waiting for it: for a
+/// caller already deep in a system call (`fsync`, `ftruncate`, a commit
+/// that writes the volume's files back first), below which a file's
+/// write-back (its filesystem's tree, the device's pages, the heap) does
+/// not fit on a kernel stack. Without syncers, done here.
+pub fn syncAway(o: *Object) Error!void {
+    var req: Away = .{ .o = o };
+    {
+        const held = cache.env.lock();
+        defer cache.env.unlock(held);
+        if (syncers != 0) {
+            if (away_tail) |t| t.next = &req else away_head = &req;
+            away_tail = &req;
+            _ = away_work.wakeOne();
+            while (!req.done) away_done.wait(&cache.env.spin);
+            return req.result;
+        }
+    }
+    return cache.sync(o);
+}
+
+fn syncer() void {
+    while (true) {
+        const req = blk: {
+            const held = cache.env.lock();
+            defer cache.env.unlock(held);
+            while (away_head == null) away_work.wait(&cache.env.spin);
+            const r = away_head.?;
+            away_head = r.next;
+            if (away_head == null) away_tail = null;
+            break :blk r;
+        };
+        const result = cache.sync(req.o);
+        const held = cache.env.lock();
+        defer cache.env.unlock(held);
+        req.result = result;
+        req.done = true;
+        _ = away_done.wakeAll();
+    }
 }
 
 /// The I/O threads for `cpus` CPUs: two each, at least two and at most
-/// eight. Each has up to eight requests in flight at a time (`MANY`:
-/// started together, then each waited for), so a disk sees as many at
-/// once as read-ahead and write-back ask for, up to the cache's pool of
-/// requests (`core.RUNS`).
+/// eight. Each starts up to eight requests at a time (`MANY`) and waits
+/// for none it could start, so a disk sees as many at once as read-ahead
+/// and write-back ask for, up to the cache's pool of requests
+/// (`core.RUNS`); the threads are for what must be made the waiting way.
 pub fn ioThreadsFor(cpus: usize) usize {
     return std.math.clamp(2 * cpus, 2, 8);
 }
 
-/// An I/O thread: requests (`core.Run`) done, one at a time, on a stack of
-/// its own, so that a thread deep in a filesystem never waits for the
-/// driver on its own (a path walk, the VFS and a filesystem's structures
-/// leave no room for the driver's wait below them).
+comptime {
+    // The cache's `Ending` is the block layer's (`DeviceBacking`).
+    std.debug.assert(@sizeOf(core.Ending) == @sizeOf(blk.Ending) and @offsetOf(core.Ending, "driver") == @offsetOf(blk.Ending, "driver"));
+}
+
+/// An I/O thread: requests (`core.Run`) started, or done on a stack of
+/// its own where they must be waited for, so that a thread deep in a
+/// filesystem never waits for the driver on its own (a path walk, the VFS
+/// and a filesystem's structures leave no room for the driver's wait
+/// below them).
 fn ioThread() void {
     // Where the pages of the requests it has in flight are listed: more
     // than its stack has room for (8 KiB). Without it, one at a time.
@@ -254,7 +359,8 @@ fn ioThread() void {
                 if (r.kind == .flush) break;
             }
         }
-        if (n == 1) cache.perform(runs[0]) else cache.performMany(runs[0..n], scratch.?);
+        // A flush, or without room to list pages: the waiting way.
+        if (runs[0].kind == .flush or scratch == null) cache.perform(runs[0]) else cache.performMany(runs[0..n], scratch.?);
     }
 }
 
@@ -379,6 +485,27 @@ pub fn copyIn(o: *Object, offset: u64, data: []const u8, out: *Pinned) Error!voi
     return cache.copyIn(o, offset, data, out);
 }
 
+/// `pagecache_core.Cache.copyInDirty`: a file's `write`, into its pages
+/// only, made written by `markWritten` once the file's size is set.
+pub fn copyInDirty(o: *Object, offset: u64, data: []const u8, out: *Pinned) Error!void {
+    return cache.copyInDirty(o, offset, data, out);
+}
+
+/// `pagecache_core.Cache.markWritten`.
+pub fn markWritten(offset: u64, len: u64, p: *const Pinned) usize {
+    return cache.markWritten(offset, len, p);
+}
+
+/// `pagecache_core.Cache.pinUnwritten`.
+pub fn pinUnwritten(o: *Object, from: u64, to: u64, skip: u64, out: *Pinned) void {
+    cache.pinUnwritten(o, from, to, skip, out);
+}
+
+/// The bytes of a page pinned.
+pub fn bytesOf(e: *const core.Entry) *core.Page {
+    return cache.bytesOf(e);
+}
+
 /// Let go of the pages `copyIn` pinned.
 pub fn unpinAll(p: *Pinned) void {
     cache.unpinAll(p);
@@ -399,6 +526,14 @@ pub fn hasError(o: *const Object) bool {
     const held = cache.env.lock();
     defer cache.env.unlock(held);
     return o.hasError();
+}
+
+/// How many write-backs of `o` have failed, ever: a sequence a holder
+/// samples, to tell an error that came after it looked (`Object.errors`).
+pub fn errorCount(o: *const Object) u64 {
+    const held = cache.env.lock();
+    defer cache.env.unlock(held);
+    return o.errors;
 }
 
 /// `sync(2)`: every object written back and flushed. False if any of

@@ -3342,8 +3342,12 @@ fn sysClose(fd: u64) u64 {
     // (Nobody else can take this file any more; one in a call on it now
     // lets it go without waiting.)
     if (of.kind == .socket and @atomicLoad(u32, &of.refs, .acquire) == 1 and !thread.dying()) ksocket.lingerBeforeClose(of.socket);
+    // A file written: an error its write-back met since this open file
+    // last told one (`vfs.flush`). The descriptor is closed all the same,
+    // as on Linux.
+    const told: u64 = if (of.kind == .file and of.writable) (if (vfs.flush(&of.node)) |_| 0 else |e| vfsError(e)) else 0;
     putFile(of); // the descriptor's reference; a call in flight keeps its own
-    return 0;
+    return told;
 }
 
 /// Copy a value of type `T` from the user address `ptr`, or null if it
@@ -5708,8 +5712,7 @@ fn sysEpollWait(epfd: u64, events_ptr: u64, max: u64, timeout_ms: i64, sigmask_p
         }
         if (n != 0) return n;
         if (taken.len != 0) continue; // all looked at were not ready: there may be more
-        const ticks: ?u64 = if (deadline) |d| d -| timer.now() else null;
-        switch (kepoll.waitReady(ep, ticks)) {
+        switch (kepoll.waitReady(ep, deadline)) {
             .ready => {},
             .timed_out => return 0,
             .interrupted => return err(.INTR),

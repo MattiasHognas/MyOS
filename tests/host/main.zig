@@ -28,6 +28,7 @@ test {
     std.testing.refAllDecls(@import("calendar_test.zig"));
     std.testing.refAllDecls(@import("cpuinfo_test.zig"));
     std.testing.refAllDecls(@import("timer_queue_test.zig"));
+    std.testing.refAllDecls(@import("io_test.zig"));
     std.testing.refAllDecls(@import("random_core_test.zig"));
     std.testing.refAllDecls(@import("meltdown_rule_test.zig"));
     std.testing.refAllDecls(@import("tsc_sync_test.zig"));
