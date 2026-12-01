@@ -214,7 +214,8 @@ pub fn main() noreturn {
     expect(std.mem.count(u8, root_list, "etc") == 1 and std.mem.count(u8, root_list, "dev") == 1, 127); // each once
     _ = lib.close(root_dir);
     const dev_dir = lib.open("/dev");
-    expect(std.mem.eql(u8, listing(dev_dir), ". .. null urandom random"), 128);
+    // (Then the block devices, if the machine has a disk: `/test/fat`.)
+    expect(std.mem.startsWith(u8, listing(dev_dir), ". .. null urandom random"), 128);
     _ = lib.close(dev_dir);
     const self_dir = lib.open("/proc/self/");
     expect(std.mem.eql(u8, listing(self_dir), ". .. stat cmdline comm mountinfo cgroup schedstat status statm mounts task exe maps"), 129);

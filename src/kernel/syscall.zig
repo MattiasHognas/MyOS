@@ -11,6 +11,9 @@ const kinotify = @import("inotify.zig");
 const ksocket = @import("socket.zig");
 const kunix = @import("unix.zig");
 const knetlink = @import("netlink.zig");
+const blk_device = @import("block/device.zig");
+const blk_registry = @import("block/registry.zig");
+const devnode = @import("block/devnode.zig");
 const knetgrant = @import("netgrant.zig");
 const knet = @import("net/stack.zig");
 const reclock = @import("reclock.zig");
@@ -1122,7 +1125,16 @@ fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
     // A socket has one: how much there is to read (glibc's resolver asks
     // before it reads an answer).
     const pending: usize = if (kind == .socket and request == abi.TIOC.FIONREAD) ksocket.pending(of.socket) else 0;
+    // A block device says how large it is: its bytes (`BLKGETSIZE64`),
+    // its blocks of 512 bytes (`BLKGETSIZE`), its block (`BLKSSZGET`).
+    const disk: ?*const blk_device.Device = if (kind == .file) devnode.of(&of.node) else null;
     putFile(of);
+    if (disk) |d| switch (request) {
+        0x8008_1272 => return if (toUser(arg, devnode.bytes(d))) 0 else err(.FAULT),
+        0x1260 => return if (toUser(arg, @as(u64, devnode.bytes(d) / 512))) 0 else err(.FAULT),
+        0x1268 => return if (toUser(arg, @as(u32, d.block_size))) 0 else err(.FAULT),
+        else => return err(.NOTTY),
+    };
     if (kind == .socket and request == abi.TIOC.FIONREAD) {
         return if (toUser(arg, @as(i32, @intCast(@min(pending, std.math.maxInt(i32)))))) 0 else err(.FAULT);
     }
@@ -1355,6 +1367,13 @@ noinline fn openNamed(given: *const Path, flags: u64, mode: u64) u64 {
         .directory => openDirectory(path, access, &opened),
         .device => |kind| if (directory_wanted) err(.NOTDIR) else blk: {
             opened.kind = kind; // may be opened for writing: what is written is thrown away
+            break :blk null;
+        },
+        // A block device: its bytes, to read (`devnode.zig`). Not to
+        // write: nothing here writes a device a filesystem may be on.
+        .block => |d| if (directory_wanted) err(.NOTDIR) else if (access != abi.O.RDONLY) err(.ACCES) else blk: {
+            opened.node = devnode.node(d);
+            opened.readable = true;
             break :blk null;
         },
         // A socket's name is not opened: it is connected to (Linux's error).
@@ -1709,6 +1728,8 @@ const Named = union(enum) {
     generated: struct { file: procfs.File, pid: u64, arg: u8 = 0, tid: u64 = 0 },
     /// `/dev/null`, `/dev/urandom`, `/dev/random`.
     device: open_file.Kind,
+    /// A block device, `/dev/<its name in the registry>` (`devnode.zig`).
+    block: *const blk_device.Device,
     /// A FIFO (named pipe), by its number (`fifo.zig`).
     fifo: u64,
     /// A Unix-domain socket's name (`unix.zig`), by its number. The
@@ -1735,6 +1756,10 @@ fn named(path: []const u8) Named {
     if (std.mem.eql(u8, path, "/dev/null")) return .{ .device = .null_device };
     if (std.mem.eql(u8, path, "/dev/urandom") or std.mem.eql(u8, path, "/dev/random")) return .{ .device = .random_device };
     if (std.mem.eql(u8, std.mem.trimEnd(u8, path, "/"), "/dev")) return .directory;
+    // A block device, by the name the block layer gave it.
+    if (std.mem.startsWith(u8, path, "/dev/")) {
+        if (blk_registry.find(path["/dev/".len..])) |d| return .{ .block = d };
+    }
     if (vfs.fifoAt(path)) |id| return if (id & SOCKET_ENTRY != 0) .{ .socket = id } else .{ .fifo = id };
     if (vfs.lookup(path)) |node| {
         vfs.release(&node); // only asked whether it is there
@@ -1808,6 +1833,7 @@ fn fileAt(path: []const u8) ?vfs.Node {
     return switch (named(path)) {
         .file => vfs.lookup(path), // null if it was removed just now
         .exe_link => vfs.lookup(thread.current().process.?.name),
+        .block => |d| devnode.node(d),
         .none, .directory, .generated, .device, .symlink, .fifo, .socket => null,
     };
 }
@@ -1851,6 +1877,21 @@ fn generatedStat() abi.Stat {
     st.mode = abi.S.IFREG | 0o444;
     st.dev = 2;
     st.ino = 4;
+    return st;
+}
+
+/// What `stat` says about a block device (`/dev/nvme0n1p2`): a block
+/// device of its number, readable by its owner and group, with the size
+/// Linux gives one (none: its size is asked with `BLKGETSIZE64`) and its
+/// preferred block.
+noinline fn blockStat(d: *const blk_device.Device) abi.Stat {
+    var st: abi.Stat = .{};
+    st.mode = abi.S.IFBLK | 0o660;
+    st.rdev = devnode.number(d);
+    st.dev = 3;
+    st.ino = 16 + (st.rdev & 0xFF);
+    st.nlink = 1;
+    st.blksize = 4096;
     return st;
 }
 
@@ -2240,6 +2281,7 @@ noinline fn statInto(what: *const Named, path: []const u8, flags: u64, out: *abi
         .directory => statDirectoryInto(path, out),
         .file => return statFileInto(path, out),
         .generated, .device => statOtherInto(what, out),
+        .block => |d| out.* = blockStat(d),
         .fifo, .socket => |id| statFifoInto(path, id, out),
         // Only seen with AT_SYMLINK_NOFOLLOW: the link itself.
         .symlink => statLinkInto(path, out),
@@ -2382,7 +2424,7 @@ fn sysReadlink(dirfd: u64, path_ptr: u64, buf: u64, size: u64) u64 {
     defer if (heap_buf) |h| heap.allocator.free(h);
     const target = switch (named(path)) {
         .none => return missing(path),
-        .file, .directory, .generated, .device, .fifo, .socket => return err(.INVAL),
+        .file, .directory, .generated, .device, .block, .fifo, .socket => return err(.INVAL),
         .symlink => blk: {
             const len = vfs.readLink(path, &target_buf) orelse return err(.NOENT);
             if (len <= target_buf.len) break :blk target_buf[0..len];
@@ -2614,8 +2656,28 @@ fn nextEntry(dir: []const u8, position: *u64, name_buf: []u8) ?ListEntry {
         const name = std.fmt.bufPrint(name_buf, "{d}", .{next}) catch return null;
         return .{ .name = name, .type = abi.DT.DIR };
     }
-    var cookie = position.* - LIST_BASE;
-    defer position.* = cookie + LIST_BASE;
+    // In `/dev`: the block devices first, in the order they were found
+    // (the position is `LIST_BASE` and how many were listed), then what
+    // a filesystem holds there, from `DEV_FS_BASE` on.
+    const DEV_FS_BASE: u64 = 1 << 32;
+    var fs_base: u64 = LIST_BASE;
+    if (std.mem.eql(u8, dir, "/dev")) {
+        fs_base = LIST_BASE + DEV_FS_BASE;
+        if (position.* < fs_base) {
+            var it = blk_registry.iterator();
+            var i: u64 = 0;
+            while (it.next()) |d| : (i += 1) {
+                if (i < position.* - LIST_BASE) continue;
+                position.* += 1;
+                const name = d.name[0..@min(d.name.len, name_buf.len)];
+                @memcpy(name_buf[0..name.len], name);
+                return .{ .name = name_buf[0..name.len], .type = abi.DT.BLK, .ino = 16 + i };
+            }
+            position.* = fs_base;
+        }
+    }
+    var cookie = position.* - fs_base;
+    defer position.* = cookie + fs_base;
     while (vfs.next(dir, &cookie, name_buf)) |entry| {
         // Not twice, if the filesystem has a directory of that name too.
         var listed = false;
@@ -2709,7 +2771,9 @@ fn statFd(fd: u64, st: *abi.Stat) ?u64 {
         // No file of any kind: what Linux says of its anonymous files.
         .eventfd, .epoll, .signalfd, .inotify => st.mode = 0o600,
         .socket => st.mode = abi.S.IFSOCK | 0o777,
-        .file => fileStat(&of.node, st),
+        .file => if (devnode.of(&of.node)) |d| {
+            st.* = blockStat(d);
+        } else fileStat(&of.node, st),
     }
     return null;
 }

@@ -102,6 +102,8 @@ fn listing(fd: u64) []const u8 {
             const kind: u8 = switch (dents[at + 18]) {
                 abi.DT.DIR => 'd',
                 abi.DT.REG => 'f',
+                abi.DT.BLK => 'b',
+                abi.DT.CHR => 'c',
                 else => '?',
             };
             if (len + name.len + 3 > names.len) lib.exit(193);
@@ -120,8 +122,48 @@ fn listing(fd: u64) []const u8 {
     return names[0..len];
 }
 
+/// The disk and its partitions are there in `/dev`, as block devices:
+/// `stat` and `fstat` say so, with a number each of its own; a listing of
+/// `/dev` has them; one opens to be read, at any offset (the FAT32
+/// partition's boot sector ends in 55 AA, and says "FAT32" where FAT32
+/// says it), and says how large it is; none opens to be written; a name
+/// no device has is not there.
+fn blockDevices() void {
+    const disk = stat("/dev/nvme0n1") orelse lib.exit(90);
+    const part = stat("/dev/nvme0n1p2") orelse lib.exit(91);
+    expect(disk.mode & abi.S.IFMT == abi.S.IFBLK and part.mode & abi.S.IFMT == abi.S.IFBLK, 92);
+    expect(disk.rdev != part.rdev and part.rdev >> 8 == 259 and disk.ino != part.ino, 93);
+    expect(stat("/dev/nvme9n9") == null and stat("/dev/nvme0n1p2/x") == null, 94);
+    const dev = open("/dev", abi.O.RDONLY | abi.O.DIRECTORY);
+    expect(!lib.isError(dev), 95);
+    const all = listing(dev);
+    _ = lib.close(dev);
+    expect(std.mem.indexOf(u8, all, "nvme0n1:b") != null and std.mem.indexOf(u8, all, "nvme0n1p2:b") != null and std.mem.indexOf(u8, all, "null:c") != null, 96);
+    expect(open("/dev/nvme0n1p2", abi.O.RDWR) == lib.err(.ACCES) and open("/dev/nvme0n1p2", abi.O.WRONLY) == lib.err(.ACCES), 97);
+    const fd = open("/dev/nvme0n1p2", abi.O.RDONLY);
+    expect(!lib.isError(fd), 98);
+    var st: abi.Stat = undefined;
+    expect(lib.syscall(Sys.fstat, fd, @intFromPtr(&st), 0) == 0 and st.mode & abi.S.IFMT == abi.S.IFBLK and st.rdev == part.rdev, 99);
+    var sector: [512]u8 = undefined;
+    expect(pread(fd, &sector, 0) == 512 and sector[510] == 0x55 and sector[511] == 0xAA, 100);
+    expect(std.mem.eql(u8, sector[82..87], "FAT32"), 101);
+    // A piece that begins and ends inside sectors, across two of them.
+    var piece: [300]u8 = undefined;
+    expect(pread(fd, &piece, 400) == 300 and std.mem.eql(u8, piece[0..112], sector[400..512]), 102);
+    var size: u64 = 0;
+    var block: u32 = 0;
+    expect(lib.syscall(Sys.ioctl, fd, 0x8008_1272, @intFromPtr(&size)) == 0 and size == 106496 * 512, 103);
+    expect(lib.syscall(Sys.ioctl, fd, 0x1268, @intFromPtr(&block)) == 0 and block == 512, 104);
+    // Past its end: nothing; and it is no terminal.
+    expect(pread(fd, &sector, size) == 0 and pread(fd, &sector, size - 100) == 100, 105);
+    expect(lib.syscall(Sys.ioctl, fd, abi.TIOC.TCGETS, @intFromPtr(&sector)) == lib.err(.NOTTY), 106);
+    expect(lib.syscall(Sys.write, fd, @intFromPtr("x"), 1) == lib.err(.BADF), 107);
+    _ = lib.close(fd);
+}
+
 pub fn main() noreturn {
     const RO = abi.MS.RDONLY;
+    blockDevices();
     // Refused before anything is mounted.
     expect(mount("/dev/nvme0n1p2", "/mnt", "ext4", RO) == lib.err(.NODEV), 1);
     expect(mount("/dev/nvme0n1p3", "/mnt", "erofs", 0) == lib.err(.ROFS), 2); // (a FAT32 volume can be written: /test/fatwrite)

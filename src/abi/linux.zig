@@ -559,6 +559,7 @@ pub const DIRENT_HEADER = 19;
 pub const DT = struct {
     pub const FIFO = 1;
     pub const CHR = 2;
+    pub const BLK = 6;
     pub const DIR = 4;
     pub const REG = 8;
     pub const LNK = 10;
@@ -838,6 +839,7 @@ pub const S = struct {
     /// Mask of the file type bits.
     pub const IFMT = 0o170000;
     pub const IFCHR = 0o020000;
+    pub const IFBLK = 0o060000;
     pub const IFIFO = 0o010000;
     pub const IFREG = 0o100000;
     pub const IFDIR = 0o040000;
