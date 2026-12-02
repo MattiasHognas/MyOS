@@ -42,9 +42,8 @@ and its notes, is this file at the tag `v0.1.0`
 ## Next
 
 - **Storage performance**, each measured before and after, in this order:
-  FAT32's directory lookups without scanning, one reader of cached
-  pages ([Storage and
-  filesystems](#storage-and-filesystems), [I/O core](#io-core-and-the-page-cache)).
+  one reader of cached pages ([I/O
+  core](#io-core-and-the-page-cache)).
   Decided 2026-12-01: after the I/O core, since metadata (lookups, `stat`,
   creating files) is where MyOS is furthest behind Linux.
 - **Compatibility checks with real programs**: Debian's `script` and tmux on
@@ -171,6 +170,17 @@ hold up these.
 
 *Planned*
 
+- [ ] **FAT32: a file's node found without walking the volume's list of
+  files.** `vfat_stat` is 13.7 times Linux (4.6 µs; 21.8 and 47.7 with 2
+  and 4 copies), measured 2026-12-02 after the directory index, which
+  took the scans away (`vfat_lookup` 2.57): in its profile
+  (`tools/bench/results/fat32-dirs-vfat-stat-profile.txt`) `fatfs.nodeAt`
+  and `nodeFor` are the kernel's largest part, each a walk of every
+  `File` the volume lists (`listed`: files held, written and not yet
+  committed, or kept with their pages, some 2000 there) for every node
+  asked. A table by the entry's place (`Entry.location`), as myfs's
+  chains by inode; with several copies the volume's mutex is next (the
+  FAT32 page-fill task below).
 - [ ] **Writing a large file as fast as Linux's ext4**: `native_seq_write`
   3.7 times Linux with one copy (72.8 µs a 64 KiB call against 19.7 µs)
   and 3.6 with four (235 µs against 65 µs), measured 2026-12-01 after the
@@ -222,23 +232,6 @@ hold up these.
   `/etc` work (`fs/subtree.zig` refuses them with `EROFS` today; replacing
   a file by rename works). And partitions named by UUID as well as by
   label (`root=UUID=`).
-- [ ] **FAT32's directories: a name found without scanning and decoding
-  the whole directory.** Since the VFS's cache of names (2026-12-01) a
-  name seen before costs no scan (a file's node by its entry's place,
-  `fatfs.nodeOf`): `vfat_stat` 11.6 times Linux, `vfat_lookup` 10.6–14
-  with 2 and 4 copies, where most names were seen before; with one copy
-  84 (a 99th percentile of 275 µs), the names first seen in the run. A
-  lookup the cache of paths does not have
-  (`blockfs.Names`) reads the directory from its start and turns every
-  entry's short name and date into what a lookup returns before it
-  compares (`fat32.Volume.scan`, `putShortChar`, `shortName`: 67% of
-  `vfat_lookup`'s samples). Measured 2026-12-01 in a directory of 10 000:
-  `vfat_lookup` 369 times Linux (1275–1293 with 4 copies), `vfat_stat` 95
-  (416–419), `vfat_unlink` 85–87 (101–104); the first lookup is already
-  faster than Linux's (`vfat_lookup_cold` 0.36), where Linux's dentry
-  cache answers every later one. Compare the name's bytes on the disk
-  before decoding anything, and keep a large directory's names hashed
-  while the volume does not change.
 - [ ] **A path walked once a system call.** With the cache of names
   (2026-12-01) a `stat` on myfs is 4.1 times Linux's (815 ns),
   `native_lookup` 4.1, `erofs_lookup` 3.1, and part of what is left is

@@ -6,6 +6,7 @@
 //! Exits with 0 if every check passes, otherwise with the number of the
 //! first failing check.
 
+const std = @import("std");
 const lib = @import("lib");
 pub const panic = lib.panic;
 comptime {
@@ -35,7 +36,12 @@ fn readAll(total: *u64) u64 {
         const n = checked.call3(Sys.read, fd, @intFromPtr(&buf), buf.len, .{ .flags = 0x891 }) orelse fail(3);
         if (lib.isError(n) or n > buf.len) fail(4);
         if (n == 0) break;
-        for (buf[0..n]) |b| sum = (sum ^ b) *% 0x100000001b3;
+        // Eight bytes a step: summing byte by byte took ten times as long as
+        // the read itself once cached reads got fast, and the timer then
+        // seldom found the program inside a syscall (under KVM, 2 in 10 s).
+        var i: usize = 0;
+        while (i + 8 <= n) : (i += 8) sum = (sum ^ std.mem.readInt(u64, buf[i..][0..8], .little)) *% 0x100000001b3;
+        for (buf[i..n]) |b| sum = (sum ^ b) *% 0x100000001b3;
         total.* += n;
     }
     if (checked.call3(Sys.close, fd, 0, 0, .{}) != 0) fail(5);
