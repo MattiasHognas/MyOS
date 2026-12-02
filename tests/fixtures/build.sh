@@ -57,6 +57,12 @@
 #   dotnet-hello-app/   `dotnet publish -r linux-x64 --self-contained`,
 #                       trimmed: a folder with the JIT runtime (needs the
 #                       .NET SDK)
+#   debian/             not built: Debian 13's `script`, tmux (with its
+#                       libraries and terminfo) and static busybox, fetched
+#                       and checked against pinned checksums
+#                       (debian/fetch.sh, debian/packages.txt). A test
+#                       image has them where Debian installs them, beside
+#                       the C library (scripts/build.sh); needs a network
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -70,7 +76,7 @@ versions() {
         if have "$tool"; then printf '%s: %s\n' "$tool" "$("$tool" version 2>/dev/null || "$tool" --version 2>/dev/null | head -1)"; fi
     done
 }
-stamp="$( (cat build.sh zig-link; find src -type f | sort | xargs cat; versions) | sha256sum | cut -d' ' -f1)"
+stamp="$( (cat build.sh zig-link debian/fetch.sh debian/packages.txt; find src -type f | sort | xargs cat; versions) | sha256sum | cut -d' ' -f1)"
 if [[ "${1:-}" != --force && -f bin/.stamp && "$(cat bin/.stamp)" == "$stamp" ]]; then
     echo "fixtures: tests/fixtures/bin (up to date)"
     exit 0
@@ -181,6 +187,12 @@ if have dotnet; then
     publishFrom src/dotnet-webapi webapi.csproj bin/dotnet-webapi -r linux-x64 --self-contained -p:PublishTrimmed=true
 else
     note "no dotnet: dotnet-hello-static, dotnet-hello-aot and dotnet-hello-app left out"
+fi
+
+# --- Debian's programs: fetched, not built.
+if ! bash debian/fetch.sh bin/debian; then
+    rm -rf bin/debian
+    note "could not fetch Debian's programs (debian/fetch.sh): script, tmux and busybox left out"
 fi
 
 echo "$stamp" >bin/.stamp

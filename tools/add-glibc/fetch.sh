@@ -34,9 +34,9 @@ mirrors=(
 # What an image gets: the loader where programs name it, the libraries
 # where that loader looks first.
 libdir="lib/x86_64-linux-gnu"
-libs=(libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1 libgcc_s.so.1 libstdc++.so.6)
+libs=(libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1 libresolv.so.2 libgcc_s.so.1 libstdc++.so.6)
 
-want="$(printf '%s\n' "${packages[@]}" | sha256sum | cut -d' ' -f1)"
+want="$(printf '%s\n' "${packages[@]}" "${libs[@]}" | sha256sum | cut -d' ' -f1)"
 if [[ -f "$stamp" && "$(cat "$stamp")" == "$want" ]]; then
     echo "sysroot: $dest (up to date)"
     exit 0

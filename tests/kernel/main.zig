@@ -1956,6 +1956,43 @@ fn dotnetRealApp() TestError!void {
     try check(root.kernel.inotify.count() == 0);
 }
 
+/// Real programs from Debian, unchanged (`tests/fixtures/debian`), run by
+/// a script of checks in busybox's shell (`tests/compat/<script>.sh`),
+/// which prints a line for each failing check and exits with how many
+/// failed. Every call the kernel does not know is logged meanwhile (and
+/// fails the run: `test-qemu.sh`).
+fn compatScript(script: []const u8, needs: []const []const u8) TestError!void {
+    for (needs) |path| {
+        if (!helpers.fileExists(path)) {
+            root.print("  skipped: the image has no {s} (tests/fixtures/debian)\n", .{path});
+            return;
+        }
+    }
+    var path_buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/test/compat/{s}.sh", .{script}) catch return error.Failed;
+    helpers.traceUnknownSyscalls(true);
+    defer helpers.traceUnknownSyscalls(false);
+    const processes = helpers.processCount();
+    const code = helpers.runProgramArgs("/usr/bin/busybox", &.{ "sh", path }, &.{"TMPDIR=/tmp"}) orelse return error.Failed;
+    if (code != 0) report("compatibility checks that failed", code);
+    try check(code == 0);
+    try check(helpers.processCount() == processes);
+}
+
+/// busybox's applets (`tests/compat/busybox.sh`): files, text, archives,
+/// the shell, processes and signals, the network on the loopback.
+fn compatBusybox() TestError!void {
+    try compatScript("busybox", &.{"/usr/bin/busybox"});
+}
+
+/// Debian's `script` and tmux on the pseudo-terminals
+/// (`tests/compat/terminals.sh`): a command's output recorded, a tmux
+/// session with two windows, keys sent and the screen read back, a client
+/// attached and detached.
+fn compatTerminals() TestError!void {
+    try compatScript("terminals", &.{ "/usr/bin/busybox", "/usr/bin/script", "/usr/bin/tmux", "/lib64/ld-linux-x86-64.so.2" });
+}
+
 /// The C, Rust and Go programs built the way a developer builds them, with
 /// no flags: `gcc hello.c`, `cargo build --release`, `go build`. The first
 /// two are linked against glibc. A toolchain built for newer CPUs (some
@@ -4434,6 +4471,8 @@ fn runCases() noreturn {
         .{ .name = "a self-contained .NET program with the JIT runtime runs", .func = dotnetSelfContained, .fxsave = true },
         .{ .name = "the .NET runtime answers on its diagnostics socket (a Unix-domain socket in /tmp): who it is, and to go on", .func = dotnetDiagnostics },
         .{ .name = "a .NET app: the generic host, configuration reload, FileSystemWatcher, Process.Start, a named Mutex", .func = dotnetRealApp },
+        .{ .name = "compat: busybox's applets agree with Linux (files, text, archives, shell, processes, loopback network)", .func = compatBusybox },
+        .{ .name = "compat: Debian's script and tmux on the pseudo-terminals", .func = compatTerminals },
         .{ .name = "descriptors: standard streams, dup, pipes that wait, closed ends (ring 3)", .func = descriptorsAndPipes },
         .{ .name = "directories, /proc/self, /dev/null, a growing descriptor table, scheduling calls (ring 3)", .func = filesAndProc },
         .{ .name = "a woken thread preempts a busy CPU", .func = wakeLatency },

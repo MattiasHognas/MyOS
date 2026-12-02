@@ -111,7 +111,16 @@ if [[ "$mode" == --package-test ]]; then
     [[ "${MYOS_FIXTURES_PREBUILT:-}" == 1 ]] || bash tests/fixtures/build.sh >/dev/null
     mkdir -p "$initrd/fixtures"
     cp -r tests/fixtures/bin/. "$initrd/fixtures/"
-    rm -f "$initrd/fixtures/.stamp"
+    rm -rf "$initrd/fixtures/.stamp" "$initrd/fixtures/debian"
+    # Debian's programs for the compatibility checks (`script`, tmux,
+    # busybox: tests/fixtures/debian) where Debian installs them, beside
+    # the C library they are linked against.
+    if [[ -d tests/fixtures/bin/debian ]]; then
+        cp -a tests/fixtures/bin/debian/. "$initrd/"
+    fi
+    # The checks those programs run (tests/compat): /test/compat/<name>.sh
+    mkdir -p "$initrd/test/compat"
+    cp tests/compat/*.sh "$initrd/test/compat/"
 fi
 # Anything else the image is to hold: the tree under MYOS_INITRD_EXTRA is
 # copied over the root, so <dir>/app/hello becomes /app/hello. This is how
