@@ -207,10 +207,24 @@ const Env = struct {
 
 const Cache = core.Cache(Env);
 
-/// The index: 4096 chains, 32 KiB, for a cache of up to a quarter of
-/// memory (Linux sizes its page index per file; one table is enough here).
-var buckets: [4096]?*core.Entry = undefined;
+/// The index: a chain for every two pages the cache may hold (a quarter
+/// of memory), to the next power of two, from the heap at boot: 256 KiB
+/// for 1 GiB, 4 bytes a page it may hold (Linux's index, an `xarray` per
+/// file, takes about 9 a cached page). At least `MIN_BUCKETS`, the table
+/// it had before, kept for a machine whose heap cannot give the larger.
+/// (Those 4096 chains for 65536 pages were 16 entries long when the
+/// cache was full, walked for every page a read found: a cached 64 KiB
+/// read spent more time there than in its copy, measured 2026-12-02.)
+const MIN_BUCKETS = 4096;
+var small_buckets: [MIN_BUCKETS]?*core.Entry = undefined;
 var cache: Cache = undefined;
+
+/// The index's table for a cache of at most `max_pages` (`init`).
+fn bucketsFor(max_pages: usize) []?*core.Entry {
+    const want = std.math.ceilPowerOfTwo(usize, @max(max_pages / 2, MIN_BUCKETS)) catch return &small_buckets;
+    if (want == MIN_BUCKETS) return &small_buckets;
+    return heap.allocator.alloc(?*core.Entry, want) catch &small_buckets;
+}
 var ready = false;
 
 /// Passes the write-back thread has made, for tests.
@@ -246,7 +260,8 @@ pub fn defaultLimits() Limits {
 /// Set up the cache and start its write-back thread. Once, at boot,
 /// once threads can be made.
 pub fn init() void {
-    cache.initAt(.{}, &buckets, defaultLimits());
+    const l = defaultLimits();
+    cache.initAt(.{}, bucketsFor(l.max_pages), l);
     ready = true;
     _ = thread.spawn(worker, null) catch log.warn("no write-back thread: pages are written back only by sync and by writers", .{});
     const want = ioThreadsFor(acpi.cpu_count);

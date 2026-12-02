@@ -462,6 +462,40 @@ test "readUser copies the cache's pages straight into user memory, a copy a page
     try expectEqual(0, c.env.entries);
 }
 
+test "a sequence read again with its pages in the cache: the read-ahead table told under an index lock, the cache's lock never taken" {
+    var c = newCache(.{ .max_pages = 12 });
+    var f: Fake = .{ .size = 12 * PAGE };
+    pattern(&f.medium, 3);
+    var vol: pc.Volume = .{};
+    var ra: pc.Readahead = .{};
+    var o: pc.Object = .{ .backing = f.runBacking(), .volume = &vol, .readahead = &ra };
+    var buf: [PAGE]u8 = undefined;
+    // The first pass reads ahead: requests of many pages.
+    for (0..12) |i| _ = try c.read(&o, i * PAGE, &buf);
+    try expect(c.counts.readahead_pages != 0);
+    const requests = f.read_requests;
+    // Again from the start, windows opening as before: no request, no
+    // lock of the cache's; the table's and two chains' a window.
+    const locks = c.env.locks;
+    for (0..12) |i| {
+        _ = try c.read(&o, i * PAGE, &buf);
+        try expectEqualSlices(u8, f.medium[i * PAGE ..][0..PAGE], &buf);
+    }
+    try expectEqual(locks, c.env.locks);
+    try expectEqual(requests, f.read_requests);
+    // A page of a window gone (the last of the first one, pages 2 to 5):
+    // that window is read ahead again, under the cache's lock.
+    try expectEqual(1, c.forget(&o, 5, 1));
+    var again: pc.Readahead = .{};
+    o.readahead = &again;
+    for (0..2) |i| _ = try c.read(&o, i * PAGE, &buf);
+    try expectEqual(requests + 1, f.read_requests);
+    try expectEqual(pc.State.clean, c.stateOf(&o, 5).?);
+    try expect(c.consistent());
+    c.discard(&o);
+    try expectEqual(0, c.env.pages);
+}
+
 test "pages forgotten: the clean ones of a range go and are read again; a dirty one stays, and nothing written is lost" {
     var c = newCache(.{ .max_pages = 8 });
     var f: Fake = .{ .size = 4 * PAGE };

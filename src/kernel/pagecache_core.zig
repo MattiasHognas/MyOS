@@ -270,7 +270,8 @@ pub const Run = struct {
 /// ahead for it (Linux's on-demand read-ahead, `mm/readahead.c`, as the
 /// guide). A table of streams, so that several files read at once on one
 /// device (its blocks are the object's pages) are each seen as the
-/// sequence they are. No locking of its own: the cache's lock.
+/// sequence they are. No lock of its own: one of the
+/// cache's index locks, by its address (`Cache.lockAhead`).
 pub const Readahead = struct {
     streams: [STREAMS]Stream = @splat(.{}),
     clock: u64 = 0,
@@ -668,6 +669,7 @@ pub fn Cache(comptime Env: type) type {
 
         /// A cache with no pages, its hash table in `buckets`.
         pub fn init(env: Env, buckets: []?*Entry, limits: Limits) Self {
+            std.debug.assert(std.math.isPowerOfTwo(buckets.len));
             @memset(buckets, null);
             return .{ .env = env, .buckets = buckets, .limits = limits };
         }
@@ -675,6 +677,7 @@ pub fn Cache(comptime Env: type) type {
         /// `init` into `c` where it is (the cache is kilobytes: not to be
         /// built in a frame and copied).
         pub fn initAt(c: *Self, env: Env, buckets: []?*Entry, limits: Limits) void {
+            std.debug.assert(std.math.isPowerOfTwo(buckets.len));
             @memset(buckets, null);
             c.* = .{ .env = env, .buckets = buckets, .limits = limits };
         }
@@ -695,7 +698,7 @@ pub fn Cache(comptime Env: type) type {
             var h: u64 = (@as(u64, @intFromPtr(o)) >> 4) *% 0x9E37_79B9_7F4A_7C15;
             h ^= index *% 0xC2B2_AE3D_27D4_EB4F;
             h ^= h >> 29;
-            return @intCast(h % c.buckets.len);
+            return @intCast(h & (c.buckets.len - 1)); // (a power of two: `init`)
         }
 
         fn lockChain(c: *Self, bucket: usize) IndexHeld {
@@ -790,6 +793,29 @@ pub fn Cache(comptime Env: type) type {
             _ = @atomicRmw(u32, &e.pins, .Add, 1, .seq_cst);
             if (!@atomicLoad(bool, &e.referenced, .monotonic)) @atomicStore(bool, &e.referenced, true, .monotonic);
             return e;
+        }
+
+        /// Whether the cache has `o`'s page `index` (whole, or being
+        /// read in), looked at under its chain's lock alone.
+        fn has(c: *Self, o: *const Object, index: u64) bool {
+            const bucket = c.bucketOf(o, index);
+            const h = c.lockChain(bucket);
+            defer c.unlockChain(bucket, h);
+            return c.findIn(bucket, o, index) != null;
+        }
+
+        /// A read-ahead table's lock: one of the index's, by the table's
+        /// address (taken alone, as a chain's is by a read of cached pages).
+        fn lockAhead(c: *Self, ra: *const Readahead) IndexHeld {
+            return c.lockChain(aheadLock(ra));
+        }
+
+        fn unlockAhead(c: *Self, ra: *const Readahead, h: IndexHeld) void {
+            c.unlockChain(aheadLock(ra), h);
+        }
+
+        fn aheadLock(ra: *const Readahead) usize {
+            return @intCast(((@as(u64, @intFromPtr(ra)) >> 6) *% 0x9E37_79B9_7F4A_7C15) >> 58);
         }
 
         /// Let go of a page `pinCached` pinned, without the cache's lock
@@ -1769,17 +1795,35 @@ pub fn Cache(comptime Env: type) type {
         /// window opens, the window is read ahead (an object read in
         /// runs), or the object is told (`Backing.Ops.ahead`), without
         /// the lock. A function of its own: the read goes deep after it.
+        ///
+        /// The table is told under a lock of the index's (`lockAhead`),
+        /// not the cache's, which a read of cached pages takes nowhere
+        /// else; and a window whose first and last pages the cache has
+        /// already (a file read again, its pages all in memory) is taken
+        /// to need nothing, looked at under their chains' locks, so the
+        /// cache's lock is taken only for a window that does. A page
+        /// missing between two the cache has is then read when it is
+        /// reached, as a request from there to the next page it has
+        /// (`readRun`), not ahead. (The cache's lock once a call, 32
+        /// lookups under it each window, weighed on every cached read,
+        /// and on four threads reading at once, measured 2026-12-02.)
         noinline fn lookAhead(c: *Self, o: *Object, offset: u64, len: usize) void {
             const size = o.size();
             if (offset >= size) return;
             const first = offset / PAGE_SIZE;
             const last = pagesIn(offset + @min(len, size - offset));
+            const w = w: {
+                const ra = o.readahead.?;
+                const h = c.lockAhead(ra);
+                defer c.unlockAhead(ra, h);
+                break :w ra.access(first, last - first, pagesIn(size), MAX_READ_RUN) orelse return;
+            };
+            if (c.has(o, w.first) and c.has(o, w.first + w.n - 1)) return;
             var from: u64 = 0;
             var to: u64 = 0;
             {
                 const held = c.env.lock();
                 defer c.env.unlock(held);
-                const w = o.readahead.?.access(first, last - first, pagesIn(size), MAX_READ_RUN) orelse return;
                 if (o.backing.ops.ahead == null) return c.readAhead(held, o, w);
                 // Of the window, from the first page the cache does not
                 // have to the last: what it has needs nothing made ready.
