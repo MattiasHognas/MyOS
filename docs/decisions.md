@@ -270,6 +270,19 @@ A decision that is changed is changed here too, with the date and why.
   page at a time, under their deep stacks. Physically contiguous pages
   for a file (Linux's large folios), which is what is left between a
   sequential cached read and Linux's, are a task.
+- **Lock-free readers' memory order is sequentially consistent where a
+  grace period depends on it, and is modelled with x86's store buffers**
+  (2026-12-02). The cache of names took an entry out with a release
+  store. On x86 that lets `synchronize` read a CPU's count of read
+  sections before the store is seen, so an entry could be freed under a
+  lookup. The host test of lookups on several threads crashed about once
+  in 40 runs. The store is now an `xchg` and a lookup's loads are
+  sequentially consistent, which costs nothing on x86. This was chosen
+  over a fence in each environment's `synchronize`, which would keep
+  the rule out of the code the host tests run. `tests/models/names_grace.zig`
+  checks the protocol in every order, with each CPU's store buffer.
+  Linux has `smp_mb()` in `synchronize_rcu`'s grace-period machinery for
+  the same reason.
 - **Views that move, and mounts into one view, come with the profiles**
   (2026-11-30), which are what will use them.
 - **A research session comes before any graphics work** (2026-11-27):

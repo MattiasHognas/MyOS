@@ -279,8 +279,8 @@ disassembly. The limits can be changed with `MYOS_FRAME_HARD_LIMIT`,
 
 The kernel's blocking protocols (sleeping and waking, the context switch
 and idling, timeouts, the mutex, a request ended while its submitter
-cancels it) are checked as models before they are
-relied on with several CPUs. A model
+cancels it) and the cache of names' grace period are checked as models
+before they are relied on with several CPUs. A model
 describes a protocol as a handful of variables and steps;
 `tools/modelcheck/modelcheck.zig` tries the steps in every order they can
 happen and reports an invariant that breaks, a state where nothing can move
@@ -296,6 +296,14 @@ that leads there.
   failure that follows. Add such a test with every rule: a model that
   cannot fail proves nothing.
 - A model is not the code. When the code it names changes, change the model.
+- The models take one step at a time in one order of all of them, as if
+  every store were seen at once, except `names_grace.zig`, which models
+  x86's store buffers: a plain store waits in its CPU's buffer while the
+  CPU's later loads go first, until the buffer empties (a step of its
+  own) or a locked instruction empties it. A protocol whose safety rests
+  on the order of a store and a later load of another address needs that;
+  the threaded host tests hit such a bug only now and then (the cache of
+  names' was about one run in 40).
 
 ## Syscall dispatch check
 
@@ -403,6 +411,30 @@ time something large is allocated.
 2. Register it as a module for the host tests in `build.zig` (the list next to
    `vfs`, `symbols` and `log_format`).
 3. Add `tests/host/<name>_test.zig` and reference it from `tests/host/main.zig`.
+
+## Reading a host test run
+
+- **A passing run can look like a failure.** Some tests write to
+  stderr (the FAT32 crash states tried, "skipped: mkfs.erofs is not
+  installed"). The build runner prints any stderr under a yellow
+  `run test stderr` heading that ends in `failed command: ...test
+  --listen=-`, even when every test passed. Only the summary and the
+  exit status say whether it failed: `Build Summary: 3/3 steps succeeded`,
+  `test-host success`, status 0. Output cut with `tail` can show the
+  stderr block without the summary.
+- **A passing run is cached.** If nothing changed, `zig build test-host`
+  does not run the tests again and prints no stderr. A rerun after a
+  real failure does run them again. A rerun after a pass does not, so it
+  shows nothing about a failure that comes and goes. To run the same
+  binary many times, run it directly: the path is in the `failed
+  command:` line, or under `.zig-cache/o/`. Run it from the checkout's
+  root, without `--listen=-`. `-Dtest-filter=...` builds a binary with
+  only the matching tests. A fresh `--cache-dir` makes `zig build` run
+  them again too.
+- **A crash shows where it happened.** A test that dies of a signal is
+  reported as `terminated with signal ABRT with stderr:`, followed by the
+  stack of the thread that crashed, even when that is a thread the test
+  started.
 
 ## TCP scripts
 
