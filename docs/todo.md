@@ -730,6 +730,16 @@ hold up these.
 
 *Planned*
 
+- [ ] **The host tests' crash that comes and goes**: `zig build test-host`
+  failed now and then on 2026-12-01 with its output cut off (seen by
+  three agents and once in the main session, always passing on a rerun),
+  and on 2026-12-02 the name cache's "lookups on several threads"
+  (`tests/host/names_test.zig`) crashed once while a benchmark was
+  building, then passed three times. A test of lock-free readers that
+  crashes once may be a real race in `names_core.zig`: run it many times
+  under load (and the whole host suite with `--seed` varied), find which
+  test fails each time, and fix the cause.
+
 - [ ] **The QEMU scenarios under UEFI (OVMF) too**: CI boots them with
   legacy BIOS only.
 
