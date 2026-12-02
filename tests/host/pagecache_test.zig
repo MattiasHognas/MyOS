@@ -207,7 +207,7 @@ fn cacheOf(e: *Env) *Cache {
     return @fieldParentPtr("env", e);
 }
 
-const MAX_OBJECT_PAGES = 12;
+const MAX_OBJECT_PAGES = 20; // (more than a run of the index: `pc.RUN_PAGES`)
 
 /// An object kept in memory that records what it was asked and fails on
 /// command: the medium the cache writes to.
@@ -368,14 +368,14 @@ test "a read of cached pages takes no lock of the cache's, only its chains'; a p
     var buf: [8 * PAGE]u8 = undefined;
     try expectEqual(buf.len, try c.read(&o, 0, &buf));
     try expectEqual(8, f.reads);
-    // All of it again: a chain's lock a page, the cache's never.
+    // All of it again: the lock of the run of pages, the cache's never.
     const locks = c.env.locks;
     const chains = c.env.index_locks;
     @memset(&buf, 0);
     try expectEqual(buf.len, try c.read(&o, 0, &buf));
     try expectEqualSlices(u8, f.medium[0..buf.len], &buf);
     try expectEqual(locks, c.env.locks);
-    try expectEqual(chains + 8, c.env.index_locks);
+    try expectEqual(chains + 1, c.env.index_locks);
     try expectEqual(8, f.reads);
     var one: [10]u8 = undefined;
     try expect(c.readCached(&o, 3 * PAGE + 5, &one));
@@ -415,7 +415,7 @@ test "readUser copies the cache's pages straight into user memory, a copy a page
     try expectEqualSlices(u8, f.medium[100..][0 .. 5 * PAGE], user[50..][0 .. 5 * PAGE]);
     try expectEqual(6, c.env.user_copies);
     try expectEqual(6, f.reads);
-    // Again, cached: no lock of the cache's, a chain's a page.
+    // Again, cached: no lock of the cache's, the run's lock once.
     @memset(&user, 0);
     const locks = c.env.locks;
     const chains = c.env.index_locks;
@@ -423,7 +423,7 @@ test "readUser copies the cache's pages straight into user memory, a copy a page
     try expectEqual(pc.UserRead{ .n = 5 * PAGE }, r);
     try expectEqualSlices(u8, f.medium[100..][0 .. 5 * PAGE], user[50..][0 .. 5 * PAGE]);
     try expectEqual(locks, c.env.locks);
-    try expectEqual(chains + 6, c.env.index_locks);
+    try expectEqual(chains + 1, c.env.index_locks);
     // As far as the file goes; past it, nothing.
     try expectEqual(pc.UserRead{ .n = 300 }, try c.readUser(&o, f.size - 300, base, PAGE));
     try expectEqual(pc.UserRead{ .n = 0 }, try c.readUser(&o, f.size, base, PAGE));
@@ -460,6 +460,38 @@ test "readUser copies the cache's pages straight into user memory, a copy a page
     c.discard(&ob);
     try expectEqual(0, c.env.pages);
     try expectEqual(0, c.env.entries);
+}
+
+test "a read of cached pages pins a run of them under the run's lock taken once; a page missing in a run is read, and the rest pinned after it" {
+    var c = newCache(.{ .max_pages = 20 });
+    var f: Fake = .{ .size = 20 * PAGE };
+    pattern(&f.medium, 6);
+    var vol: pc.Volume = .{};
+    var o: pc.Object = .{ .backing = f.backing(), .volume = &vol };
+    var buf: [10 * PAGE]u8 = undefined;
+    try expectEqual(buf.len, try c.read(&o, 10 * PAGE, &buf));
+    // Pages 10 to 19 again: two runs (10 to 15, 16 to 19), two locks.
+    var chains = c.env.index_locks;
+    const locks = c.env.locks;
+    @memset(&buf, 0);
+    try expectEqual(buf.len, try c.read(&o, 10 * PAGE, &buf));
+    try expectEqualSlices(u8, f.medium[10 * PAGE ..][0..buf.len], &buf);
+    try expectEqual(chains + 2, c.env.index_locks);
+    try expectEqual(locks, c.env.locks);
+    // Page 12 gone: 10 and 11 pinned, 12 read under the cache's lock, 13
+    // to 15 pinned, then the next run.
+    try expectEqual(1, c.forget(&o, 12, 1));
+    const reads = f.reads;
+    chains = c.env.index_locks;
+    @memset(&buf, 0);
+    try expectEqual(buf.len, try c.read(&o, 10 * PAGE, &buf));
+    try expectEqualSlices(u8, f.medium[10 * PAGE ..][0..buf.len], &buf);
+    try expectEqual(reads + 1, f.reads);
+    try expect(c.env.locks > locks);
+    for (10..20) |i| try expectEqual(0, c.find(&o, i).?.pins);
+    try expect(c.consistent());
+    c.discard(&o);
+    try expectEqual(0, c.env.pages);
 }
 
 test "a sequence read again with its pages in the cache: the read-ahead table told under an index lock, the cache's lock never taken" {

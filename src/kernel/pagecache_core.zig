@@ -229,6 +229,9 @@ pub const BATCH_IN_FLIGHT = 16;
 /// The index's chains share a lock in groups: this many locks in all
 /// (`Cache`, "The index").
 pub const INDEX_LOCKS = 64;
+/// The index hashes an object's pages in aligned runs of this many, whose
+/// chains are side by side under one lock (`Cache.pinRun`): 64 KiB.
+pub const RUN_PAGES = 16;
 
 comptime {
     // `Cache.runs_free` and `Cache.Mask` have a bit for each.
@@ -669,7 +672,7 @@ pub fn Cache(comptime Env: type) type {
 
         /// A cache with no pages, its hash table in `buckets`.
         pub fn init(env: Env, buckets: []?*Entry, limits: Limits) Self {
-            std.debug.assert(std.math.isPowerOfTwo(buckets.len));
+            std.debug.assert(std.math.isPowerOfTwo(buckets.len) and buckets.len >= RUN_PAGES);
             @memset(buckets, null);
             return .{ .env = env, .buckets = buckets, .limits = limits };
         }
@@ -677,7 +680,7 @@ pub fn Cache(comptime Env: type) type {
         /// `init` into `c` where it is (the cache is kilobytes: not to be
         /// built in a frame and copied).
         pub fn initAt(c: *Self, env: Env, buckets: []?*Entry, limits: Limits) void {
-            std.debug.assert(std.math.isPowerOfTwo(buckets.len));
+            std.debug.assert(std.math.isPowerOfTwo(buckets.len) and buckets.len >= RUN_PAGES);
             @memset(buckets, null);
             c.* = .{ .env = env, .buckets = buckets, .limits = limits };
         }
@@ -691,23 +694,30 @@ pub fn Cache(comptime Env: type) type {
         // leaves its chain only while nobody has it pinned, which is
         // looked at under the chain's lock (`tryUnlink`), so a reader that
         // pinned an entry under that lock has it until it lets go.
+        //
+        // An object's pages are hashed in runs of `RUN_PAGES` (aligned):
+        // the pages of one run have chains side by side, under one lock,
+        // so a read finds and pins a run's pages under that lock taken
+        // once (`pinRun`), as Linux's `filemap_get_read_batch` looks up a
+        // batch of pages at once.
 
         fn bucketOf(c: *const Self, o: *const Object, index: u64) usize {
             // A multiplicative mix of the two (a general hash's frame is
             // kilobytes in a debug build; this is on every page's path).
             var h: u64 = (@as(u64, @intFromPtr(o)) >> 4) *% 0x9E37_79B9_7F4A_7C15;
-            h ^= index *% 0xC2B2_AE3D_27D4_EB4F;
+            h ^= (index / RUN_PAGES) *% 0xC2B2_AE3D_27D4_EB4F;
             h ^= h >> 29;
-            return @intCast(h & (c.buckets.len - 1)); // (a power of two: `init`)
+            // (A power of two, at least a run's: `init`.)
+            return @intCast(((h *% RUN_PAGES) | (index % RUN_PAGES)) & (c.buckets.len - 1));
         }
 
         fn lockChain(c: *Self, bucket: usize) IndexHeld {
-            if (comptime @hasDecl(Env, "lockIndex")) return c.env.lockIndex(bucket % INDEX_LOCKS);
+            if (comptime @hasDecl(Env, "lockIndex")) return c.env.lockIndex(bucket / RUN_PAGES % INDEX_LOCKS);
             return {};
         }
 
         fn unlockChain(c: *Self, bucket: usize, h: IndexHeld) void {
-            if (comptime @hasDecl(Env, "lockIndex")) c.env.unlockIndex(bucket % INDEX_LOCKS, h);
+            if (comptime @hasDecl(Env, "lockIndex")) c.env.unlockIndex(bucket / RUN_PAGES % INDEX_LOCKS, h);
         }
 
         fn findIn(c: *const Self, bucket: usize, o: *const Object, index: u64) ?*Entry {
@@ -785,14 +795,28 @@ pub fn Cache(comptime Env: type) type {
         /// moved there, which would need the cache's lock. `unpinCached`
         /// lets it go.
         fn pinCached(c: *Self, o: *const Object, index: u64) ?*Entry {
-            const bucket = c.bucketOf(o, index);
+            var one: [1]*Entry = undefined;
+            return if (c.pinRun(o, index, &one) == 1) one[0] else null;
+        }
+
+        /// `pinCached` of `o`'s pages from `first` on, as many as `out`
+        /// has room for and the run of `first` goes (`RUN_PAGES`, aligned),
+        /// up to the first the cache does not have whole: under the run's
+        /// lock, taken once. Returns how many were pinned, in `out`.
+        fn pinRun(c: *Self, o: *const Object, first: u64, out: []*Entry) usize {
+            const n: usize = @intCast(@min(out.len, RUN_PAGES - first % RUN_PAGES));
+            const bucket = c.bucketOf(o, first);
             const h = c.lockChain(bucket);
             defer c.unlockChain(bucket, h);
-            const e = c.findIn(bucket, o, index) orelse return null;
-            if (@atomicLoad(State, &e.state, .acquire) == .filling) return null;
-            _ = @atomicRmw(u32, &e.pins, .Add, 1, .seq_cst);
-            if (!@atomicLoad(bool, &e.referenced, .monotonic)) @atomicStore(bool, &e.referenced, true, .monotonic);
-            return e;
+            for (0..n) |i| {
+                // (The run's chains are side by side: `bucketOf`.)
+                const e = c.findIn(bucket + i, o, first + i) orelse return i;
+                if (@atomicLoad(State, &e.state, .acquire) == .filling) return i;
+                _ = @atomicRmw(u32, &e.pins, .Add, 1, .seq_cst);
+                if (!@atomicLoad(bool, &e.referenced, .monotonic)) @atomicStore(bool, &e.referenced, true, .monotonic);
+                out[i] = e;
+            }
+            return n;
         }
 
         /// Whether the cache has `o`'s page `index` (whole, or being
@@ -815,7 +839,7 @@ pub fn Cache(comptime Env: type) type {
         }
 
         fn aheadLock(ra: *const Readahead) usize {
-            return @intCast(((@as(u64, @intFromPtr(ra)) >> 6) *% 0x9E37_79B9_7F4A_7C15) >> 58);
+            return @as(usize, @intCast(((@as(u64, @intFromPtr(ra)) >> 6) *% 0x9E37_79B9_7F4A_7C15) >> 58)) * RUN_PAGES;
         }
 
         /// Let go of a page `pinCached` pinned, without the cache's lock
@@ -1746,34 +1770,42 @@ pub fn Cache(comptime Env: type) type {
 
         /// The pages of `o` from `offset`, at most `max` bytes, put where
         /// `out` puts them (`put(out, at, bytes) bool`: false if it could
-        /// not, which stops the read there). A page the cache has whole is
-        /// found and pinned under its chain's lock alone (`pinCached`), put
-        /// and let go; one it has not is got under the cache's lock.
+        /// not, which stops the read there). The pages the cache has whole
+        /// are found and pinned a run at a time under the run's lock alone
+        /// (`pinRun`), then each put and let go; a page it has not is got
+        /// under the cache's lock.
         fn readOut(c: *Self, o: *Object, offset: u64, max: usize, out: anytype) Error!UserRead {
             const size = o.size();
             if (offset >= size) return .{ .n = 0 };
             const n: usize = @intCast(@min(max, size - offset));
             if (n == 0) return .{ .n = 0 };
             const end_page = pagesIn(offset + n);
+            var pinned: [RUN_PAGES]*Entry = undefined;
             var done: usize = 0;
             while (done < n) {
-                const pos = offset + done;
-                const at: usize = @intCast(pos % PAGE_SIZE);
-                const len = @min(PAGE_SIZE - at, n - done);
-                const e = c.pinCached(o, pos / PAGE_SIZE) orelse got: {
+                const page = (offset + done) / PAGE_SIZE;
+                var k = c.pinRun(o, page, pinned[0..@intCast(@min(RUN_PAGES, end_page - page))]);
+                if (k == 0) {
                     const held = c.env.lock();
-                    const got = c.getPage(held, o, pos / PAGE_SIZE, false, end_page - pos / PAGE_SIZE) catch |err| {
+                    const got = c.getPage(held, o, page, false, end_page - page) catch |err| {
                         c.env.unlock(held);
                         if (done != 0) return .{ .n = done };
                         return err;
                     };
                     c.env.unlock(held);
-                    break :got got.e;
-                };
-                const put = out.put(done, c.env.bytes(e.page)[at..][0..len]);
-                c.unpinCached(e);
-                if (!put) return .{ .n = done, .stopped = true };
-                done += len;
+                    pinned[0] = got.e;
+                    k = 1;
+                }
+                for (pinned[0..k], 0..) |e, i| {
+                    const at: usize = @intCast((offset + done) % PAGE_SIZE);
+                    const len = @min(PAGE_SIZE - at, n - done);
+                    if (!out.put(done, c.env.bytes(e.page)[at..][0..len])) {
+                        for (pinned[i..k]) |x| c.unpinCached(x);
+                        return .{ .n = done, .stopped = true };
+                    }
+                    c.unpinCached(e);
+                    done += len;
+                }
             }
             return .{ .n = n };
         }
