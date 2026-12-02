@@ -255,6 +255,21 @@ A decision that is changed is changed here too, with the date and why.
     nodes share what they know of a file). What a commit is promised to
     have, restated: every change to names and metadata before it, every
     page written before its write-back began.
+- **A cached read is copied straight from the page cache's pages into
+  the program's memory** (2026-12-02), as Linux's `filemap_read`, not
+  through a buffer of the kernel's: the copy is made deep in a
+  filesystem, so it resolves no fault (the thread's `no_fault`), and a
+  page of the program's memory that is not there yet is moved through
+  a buffer at the system call, where its fault fits on the stack; the
+  copy then goes on from the next. Chosen over faulting the whole buffer
+  in first (Linux's `fault_in_writeable` writes it) and over resolving
+  faults deep (a fault may read a file's page from a disk: two
+  filesystems' stacks on one kernel stack). The page cache's index is
+  sized to the cache (a chain for two pages) and hashes an object's
+  pages in runs of 16 under one lock; the kernel's own reads stay a
+  page at a time, under their deep stacks. Physically contiguous pages
+  for a file (Linux's large folios), which is what is left between a
+  sequential cached read and Linux's, are a task.
 - **Views that move, and mounts into one view, come with the profiles**
   (2026-11-30), which are what will use them.
 - **A research session comes before any graphics work** (2026-11-27):

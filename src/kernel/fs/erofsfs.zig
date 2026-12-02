@@ -184,6 +184,7 @@ fn volumeOf(ctx: *anyopaque) *Volume {
 const ops: vfs.Ops = .{
     .read = read,
     .read_checked = readChecked,
+    .read_user = readUser,
     .meta = meta,
     .retain = Files.retain,
     .release = releaseFile,
@@ -545,6 +546,17 @@ fn readChecked(node: *const vfs.Node, offset: u64, buf: []u8) vfs.Error!usize {
 
 fn read(node: *const vfs.Node, offset: u64, buf: []u8) usize {
     return readChecked(node, offset, buf) catch 0;
+}
+
+/// `vfs.Ops.read_user`: from the file's pages in the cache straight into
+/// the program's memory (without an object, stopped at once: the caller
+/// reads through a buffer).
+fn readUser(node: *const vfs.Node, offset: u64, addr: u64, len: usize) vfs.Error!vfs.UserRead {
+    const f = Files.of(node);
+    const v: *Volume = @fieldParentPtr("common", f.mounted);
+    const fo = objectOfFile(v, f) orelse return .{ .n = 0, .stopped = true };
+    const r = pagecache.readUser(&fo.obj, offset, addr, len) catch return error.Io;
+    return .{ .n = r.n, .stopped = r.stopped };
 }
 
 fn meta(node: *const vfs.Node) vfs.Meta {

@@ -42,6 +42,13 @@ const Env = struct {
     waits: usize = 0,
     /// Times the cache's lock was taken.
     locks: usize = 0,
+    /// "User memory" for `readUser` (`copyToUser`): `user` at the made-up
+    /// address `USER_BASE`, of which the page `user_fault` (a page number
+    /// from `USER_BASE`) faults: a copy touching it fails, having written
+    /// what came before it on that copy (as `rep movsb` would).
+    user: []u8 = &.{},
+    user_fault: ?u64 = null,
+    user_copies: usize = 0,
     /// Times a chain's lock was taken (`lockIndex`), and whether one is held.
     index_locks: usize = 0,
     index_locked: bool = false,
@@ -176,6 +183,22 @@ const Env = struct {
     pub fn now(e: *Env) u64 {
         return e.now_ticks;
     }
+
+    const USER_BASE: u64 = 0x40_0000;
+    pub fn copyToUser(e: *Env, addr: u64, src: []const u8) bool {
+        e.user_copies += 1;
+        const at: usize = @intCast(addr - USER_BASE);
+        std.debug.assert(at + src.len <= e.user.len);
+        if (e.user_fault) |page| {
+            const bad: usize = @intCast(page * PAGE);
+            if (at < bad + PAGE and at + src.len > bad) {
+                if (bad > at) @memcpy(e.user[at..bad], src[0 .. bad - at]);
+                return false;
+            }
+        }
+        @memcpy(e.user[at..][0..src.len], src);
+        return true;
+    }
 };
 
 const Cache = pc.Cache(Env);
@@ -184,7 +207,7 @@ fn cacheOf(e: *Env) *Cache {
     return @fieldParentPtr("env", e);
 }
 
-const MAX_OBJECT_PAGES = 12;
+const MAX_OBJECT_PAGES = 20; // (more than a run of the index: `pc.RUN_PAGES`)
 
 /// An object kept in memory that records what it was asked and fails on
 /// command: the medium the cache writes to.
@@ -345,7 +368,7 @@ test "a read of cached pages takes no lock of the cache's, only its chains'; a p
     var buf: [8 * PAGE]u8 = undefined;
     try expectEqual(buf.len, try c.read(&o, 0, &buf));
     try expectEqual(8, f.reads);
-    // All of it again: a chain's lock a page, the cache's never.
+    // All of it again: a chain's lock a page (a kernel's buffer), the cache's never.
     const locks = c.env.locks;
     const chains = c.env.index_locks;
     @memset(&buf, 0);
@@ -372,6 +395,138 @@ test "a read of cached pages takes no lock of the cache's, only its chains'; a p
     try expect(c.consistent());
     c.discard(&o);
     c.discard(&o2);
+    try expectEqual(0, c.env.pages);
+}
+
+test "readUser copies the cache's pages straight into user memory, a copy a page; a page that would fault stops it, and the rest is read again from there" {
+    var c = newCache(.{ .max_pages = 8 });
+    var f: Fake = .{ .size = 6 * PAGE - 300 };
+    pattern(&f.medium, 9);
+    var vol: pc.Volume = .{};
+    var o: pc.Object = .{ .backing = f.backing(), .volume = &vol };
+    var user: [7 * PAGE]u8 = @splat(0);
+    c.env.user = &user;
+    const base = Env.USER_BASE;
+    // From the middle of a page into a buffer that is not aligned either:
+    // every byte where it belongs, a copy for each page of the file, the
+    // pages read once.
+    var r = try c.readUser(&o, 100, base + 50, 5 * PAGE);
+    try expectEqual(pc.UserRead{ .n = 5 * PAGE }, r);
+    try expectEqualSlices(u8, f.medium[100..][0 .. 5 * PAGE], user[50..][0 .. 5 * PAGE]);
+    try expectEqual(6, c.env.user_copies);
+    try expectEqual(6, f.reads);
+    // Again, cached: no lock of the cache's, the run's lock once.
+    @memset(&user, 0);
+    const locks = c.env.locks;
+    const chains = c.env.index_locks;
+    r = try c.readUser(&o, 100, base + 50, 5 * PAGE);
+    try expectEqual(pc.UserRead{ .n = 5 * PAGE }, r);
+    try expectEqualSlices(u8, f.medium[100..][0 .. 5 * PAGE], user[50..][0 .. 5 * PAGE]);
+    try expectEqual(locks, c.env.locks);
+    try expectEqual(chains + 1, c.env.index_locks);
+    // As far as the file goes; past it, nothing.
+    try expectEqual(pc.UserRead{ .n = 300 }, try c.readUser(&o, f.size - 300, base, PAGE));
+    try expectEqual(pc.UserRead{ .n = 0 }, try c.readUser(&o, f.size, base, PAGE));
+    // User page 2 faults: the copy stops before the file's page that
+    // reaches it, having read every whole page before; the bytes it did
+    // write are rewritten when the caller reads on from `n`.
+    c.env.user_fault = 2;
+    @memset(&user, 0);
+    r = try c.readUser(&o, 0, base + 100, 5 * PAGE);
+    try expectEqual(pc.UserRead{ .n = PAGE, .stopped = true }, r);
+    try expectEqualSlices(u8, f.medium[0..PAGE], user[100..][0..PAGE]);
+    try expectEqual(0, user[2 * PAGE]);
+    // The caller brings the page in and reads on from there.
+    c.env.user_fault = null;
+    r = try c.readUser(&o, r.n, base + 100 + r.n, 4 * PAGE);
+    try expectEqual(pc.UserRead{ .n = 4 * PAGE }, r);
+    try expectEqualSlices(u8, f.medium[0 .. 5 * PAGE], user[100..][0 .. 5 * PAGE]);
+    // At the first byte: nothing read, stopped.
+    c.env.user_fault = 0;
+    try expectEqual(pc.UserRead{ .n = 0, .stopped = true }, try c.readUser(&o, 0, base, PAGE));
+    c.env.user_fault = null;
+    // Nobody holds a pin, and none is lost.
+    for (0..6) |i| try expectEqual(0, c.find(&o, i).?.pins);
+    // An object that cannot be read: the error, if nothing was read; what
+    // was read, if something was.
+    var bad: Fake = .{ .size = 3 * PAGE };
+    var ob: pc.Object = .{ .backing = bad.backing(), .volume = &vol };
+    try expectEqual(pc.UserRead{ .n = PAGE }, try c.readUser(&ob, 0, base, PAGE));
+    bad.fail_reads = true;
+    try expectError(error.Io, c.readUser(&ob, PAGE, base, PAGE));
+    try expectEqual(pc.UserRead{ .n = PAGE }, try c.readUser(&ob, 0, base, 3 * PAGE));
+    try expect(c.consistent());
+    c.discard(&o);
+    c.discard(&ob);
+    try expectEqual(0, c.env.pages);
+    try expectEqual(0, c.env.entries);
+}
+
+test "a read into user memory pins a run of them under the run's lock taken once; a page missing in a run is read, and the rest pinned after it" {
+    var c = newCache(.{ .max_pages = 20 });
+    var f: Fake = .{ .size = 20 * PAGE };
+    pattern(&f.medium, 6);
+    var vol: pc.Volume = .{};
+    var o: pc.Object = .{ .backing = f.backing(), .volume = &vol };
+    var buf: [10 * PAGE]u8 = undefined;
+    try expectEqual(buf.len, try c.read(&o, 10 * PAGE, &buf));
+    // Pages 10 to 19 again, into user memory: two runs (10 to 15, 16 to
+    // 19), two locks.
+    c.env.user = &buf;
+    var chains = c.env.index_locks;
+    const locks = c.env.locks;
+    @memset(&buf, 0);
+    try expectEqual(pc.UserRead{ .n = buf.len }, try c.readUser(&o, 10 * PAGE, Env.USER_BASE, buf.len));
+    try expectEqualSlices(u8, f.medium[10 * PAGE ..][0..buf.len], &buf);
+    try expectEqual(chains + 2, c.env.index_locks);
+    try expectEqual(locks, c.env.locks);
+    // Page 12 gone: 10 and 11 pinned, 12 read under the cache's lock, 13
+    // to 15 pinned, then the next run.
+    try expectEqual(1, c.forget(&o, 12, 1));
+    const reads = f.reads;
+    chains = c.env.index_locks;
+    @memset(&buf, 0);
+    try expectEqual(pc.UserRead{ .n = buf.len }, try c.readUser(&o, 10 * PAGE, Env.USER_BASE, buf.len));
+    try expectEqualSlices(u8, f.medium[10 * PAGE ..][0..buf.len], &buf);
+    try expectEqual(reads + 1, f.reads);
+    try expect(c.env.locks > locks);
+    for (10..20) |i| try expectEqual(0, c.find(&o, i).?.pins);
+    try expect(c.consistent());
+    c.discard(&o);
+    try expectEqual(0, c.env.pages);
+}
+
+test "a sequence read again with its pages in the cache: the read-ahead table told under an index lock, the cache's lock never taken" {
+    var c = newCache(.{ .max_pages = 12 });
+    var f: Fake = .{ .size = 12 * PAGE };
+    pattern(&f.medium, 3);
+    var vol: pc.Volume = .{};
+    var ra: pc.Readahead = .{};
+    var o: pc.Object = .{ .backing = f.runBacking(), .volume = &vol, .readahead = &ra };
+    var buf: [PAGE]u8 = undefined;
+    // The first pass reads ahead: requests of many pages.
+    for (0..12) |i| _ = try c.read(&o, i * PAGE, &buf);
+    try expect(c.counts.readahead_pages != 0);
+    const requests = f.read_requests;
+    // Again from the start, windows opening as before: no request, no
+    // lock of the cache's; the table's and two chains' a window.
+    const locks = c.env.locks;
+    for (0..12) |i| {
+        _ = try c.read(&o, i * PAGE, &buf);
+        try expectEqualSlices(u8, f.medium[i * PAGE ..][0..PAGE], &buf);
+    }
+    try expectEqual(locks, c.env.locks);
+    try expectEqual(requests, f.read_requests);
+    // A page of a window gone (the last of the first one, pages 2 to 5):
+    // that window is read ahead again, under the cache's lock.
+    try expectEqual(1, c.forget(&o, 5, 1));
+    var again: pc.Readahead = .{};
+    o.readahead = &again;
+    for (0..2) |i| _ = try c.read(&o, i * PAGE, &buf);
+    try expectEqual(requests + 1, f.read_requests);
+    try expectEqual(pc.State.clean, c.stateOf(&o, 5).?);
+    try expect(c.consistent());
+    c.discard(&o);
     try expectEqual(0, c.env.pages);
 }
 

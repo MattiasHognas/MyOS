@@ -278,6 +278,55 @@ pub fn main() noreturn {
         expect(lib.syscall(Sys.munmap, own, 4096, 0) == 0, 88);
     }
 
+    // Reads copied straight from the cache's pages into the program's
+    // memory (`syscall.readAt`), where that memory is not there yet, is a
+    // private mapping of the file itself, is shared after a `fork`, runs
+    // out or cannot be written: every byte where it belongs, as on Linux.
+    {
+        const PAGE = 4096;
+        const RW = abi.PROT.READ | abi.PROT.WRITE;
+        // Never touched, from a byte before a page's end: every byte.
+        const fresh = lib.mmap(0, 5 * PAGE, RW, 0);
+        expect(!lib.isError(fresh), 140);
+        const out: [*]u8 = @ptrFromInt(fresh);
+        expect(pread(fd, out[PAGE - 1 ..][0 .. 3 * PAGE], 777) == 3 * PAGE and isPattern(out[PAGE - 1 ..][0 .. 3 * PAGE], 777), 141);
+        // Its last two pages given back: a read running into them stops
+        // at the first byte it cannot write.
+        expect(lib.syscall(Sys.munmap, fresh + 3 * PAGE, 2 * PAGE, 0) == 0, 142);
+        @memset(out[0 .. 3 * PAGE], 0);
+        expect(pread(fd, out[100..][0 .. 4 * PAGE], 5) == 3 * PAGE - 100 and isPattern(out[100 .. 3 * PAGE], 5), 143);
+        // Read-only: `EFAULT`, and the offset stays.
+        expect(lib.syscall(Sys.mprotect, fresh, 3 * PAGE, abi.PROT.READ) == 0, 144);
+        expect(lib.syscall(Sys.lseek, fd, 5000, abi.SEEK.SET) == 5000, 145);
+        expect(lib.syscall(Sys.read, fd, fresh + 10, 2 * PAGE) == lib.err(.FAULT), 146);
+        expect(lib.syscall(Sys.lseek, fd, 0, abi.SEEK.CUR) == 5000, 147);
+        expect(lib.syscall(Sys.munmap, fresh, 3 * PAGE, 0) == 0, 148);
+        // A private mapping of the file itself, untouched: its pages come
+        // from the file as they are written into, then hold what was read.
+        const own = lib.syscall6(Sys.mmap, 0, 3 * PAGE, RW, abi.MAP.PRIVATE, fd, 0);
+        expect(!lib.isError(own), 149);
+        const mine: [*]u8 = @ptrFromInt(own);
+        expect(pread(fd, mine[50..][0 .. 2 * PAGE], 3 * PAGE) == 2 * PAGE, 150);
+        expect(isPattern(mine[0..50], 0) and isPattern(mine[50..][0 .. 2 * PAGE], 3 * PAGE) and isPattern(mine[50 + 2 * PAGE .. 3 * PAGE], 50 + 2 * PAGE), 151);
+        expect(lib.syscall(Sys.munmap, own, 3 * PAGE, 0) == 0, 152);
+        // Written before a `fork`, so shared copy-on-write after it: the
+        // child's read goes into a copy of its own, the parent's stays.
+        const shared = lib.mmap(0, 2 * PAGE, RW, 0);
+        expect(!lib.isError(shared), 153);
+        const both: [*]u8 = @ptrFromInt(shared);
+        @memset(both[0 .. 2 * PAGE], 0x5A);
+        const child = lib.syscall(Sys.fork, 0, 0, 0);
+        expect(!lib.isError(child), 154);
+        if (child == 0) {
+            expect(pread(fd, both[0 .. 2 * PAGE], 9000) == 2 * PAGE and isPattern(both[0 .. 2 * PAGE], 9000), 155);
+            lib.exit(0);
+        }
+        var status: u32 = 0;
+        expect(lib.syscall6(Sys.wait4, child, @intFromPtr(&status), 0, 0, 0, 0) == child and status == 0, 156);
+        expect(std.mem.allEqual(u8, both[0 .. 2 * PAGE], 0x5A), 157);
+        expect(lib.syscall(Sys.munmap, shared, 2 * PAGE, 0) == 0, 158);
+    }
+
     // Directories: getdents64 with types, and openat below one.
     const root = open("/mnt", O.RDONLY | O.DIRECTORY);
     expect(!lib.isError(root), 90);

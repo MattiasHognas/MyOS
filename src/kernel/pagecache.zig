@@ -10,10 +10,14 @@
 //! index's chains have locks of their own (`Env.index`, rank
 //! `cached_index`, one for a group of chains), and a page the cache has
 //! is found and pinned under its chain's lock alone
-//! (`pagecache_core.Cache.pinCached`). Before, a 64 KiB `read` of cached
+//! (`pagecache_core.Cache.pinCached`, a run of 16 pages at a time for a
+//! read into user memory: `pinRun`). Before, a 64 KiB `read` of cached
 //! pages took the one lock 32 times, 4 to 5 times Linux's time and 4 to 7
 //! with four threads, which met at it millions of times (measured
-//! 2026-12-01).
+//! 2026-12-01). Such a read is copied straight into the program's memory
+//! (`readUser`); with the read-ahead table under a lock of the index's,
+//! the index sized to the cache and the runs, a cached 64 KiB `read` went
+//! from 6.5 to 2.3 µs (2026-12-02; Linux 1.4).
 //!
 //! **The write-back thread** sleeps while nothing is dirty (no timer, so
 //! an idle system takes no wake-ups for it); once a page is dirty it wakes
@@ -75,6 +79,7 @@ const pmm = @import("pmm.zig");
 const heap = @import("heap.zig");
 const thread = @import("thread.zig");
 const timer = @import("timer.zig");
+const uaccess = @import("uaccess.zig");
 const acpi = @import("../firmware/acpi.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
 const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
@@ -84,6 +89,7 @@ pub const Limits = core.Limits;
 pub const Counts = core.Counts;
 pub const State = core.State;
 pub const Error = core.Error;
+pub const UserRead = core.UserRead;
 pub const PAGE_SIZE = core.PAGE_SIZE;
 pub const Page = core.Page;
 const DeviceBacking = core.DeviceBacking(blk.Device);
@@ -195,14 +201,34 @@ const Env = struct {
     pub fn now(_: *Env) u64 {
         return timer.now();
     }
+    /// Copy a cached page's bytes to user memory, failing at a fault
+    /// instead of resolving it (`Cache.readUser`).
+    pub fn copyToUser(_: *Env, addr: u64, src: []const u8) bool {
+        uaccess.copyToUserNoFault(addr, src) catch return false;
+        return true;
+    }
 };
 
 const Cache = core.Cache(Env);
 
-/// The index: 4096 chains, 32 KiB, for a cache of up to a quarter of
-/// memory (Linux sizes its page index per file; one table is enough here).
-var buckets: [4096]?*core.Entry = undefined;
+/// The index: a chain for every two pages the cache may hold (a quarter
+/// of memory), to the next power of two, from the heap at boot: 256 KiB
+/// for 1 GiB, 4 bytes a page it may hold (Linux's index, an `xarray` per
+/// file, takes about 9 a cached page). At least `MIN_BUCKETS`, the table
+/// it had before, kept for a machine whose heap cannot give the larger.
+/// (Those 4096 chains for 65536 pages were 16 entries long when the
+/// cache was full, walked for every page a read found: a cached 64 KiB
+/// read spent more time there than in its copy, measured 2026-12-02.)
+const MIN_BUCKETS = 4096;
+var small_buckets: [MIN_BUCKETS]?*core.Entry = undefined;
 var cache: Cache = undefined;
+
+/// The index's table for a cache of at most `max_pages` (`init`).
+fn bucketsFor(max_pages: usize) []?*core.Entry {
+    const want = std.math.ceilPowerOfTwo(usize, @max(max_pages / 2, MIN_BUCKETS)) catch return &small_buckets;
+    if (want == MIN_BUCKETS) return &small_buckets;
+    return heap.allocator.alloc(?*core.Entry, want) catch &small_buckets;
+}
 var ready = false;
 
 /// Passes the write-back thread has made, for tests.
@@ -238,7 +264,8 @@ pub fn defaultLimits() Limits {
 /// Set up the cache and start its write-back thread. Once, at boot,
 /// once threads can be made.
 pub fn init() void {
-    cache.initAt(.{}, &buckets, defaultLimits());
+    const l = defaultLimits();
+    cache.initAt(.{}, bucketsFor(l.max_pages), l);
     ready = true;
     _ = thread.spawn(worker, null) catch log.warn("no write-back thread: pages are written back only by sync and by writers", .{});
     const want = ioThreadsFor(acpi.cpu_count);
@@ -424,6 +451,13 @@ pub fn volumeOf(o: *const Object) core.Volume {
 /// Read `buf.len` bytes of `o` from `offset` through the cache.
 pub fn read(o: *Object, offset: u64, buf: []u8) Error!usize {
     return cache.read(o, offset, buf);
+}
+
+/// `read` into user memory at `addr`, straight from the cache's pages;
+/// stops at a page of it that is not there to be written without a fault
+/// (`Cache.readUser`). On the thread of the process the address is of.
+pub fn readUser(o: *Object, offset: u64, addr: u64, len: usize) Error!core.UserRead {
+    return cache.readUser(o, offset, addr, len);
 }
 
 /// `read` that says nothing about what is read next, and reads nothing

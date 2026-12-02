@@ -460,7 +460,10 @@ pub const Thread = struct {
     return_by_iret: bool = false,
     /// Set while the thread reads user memory under a spinlock: a page
     /// fault then fails the read instead of being resolved, which would
-    /// need the address-space lock (`futex.zig`).
+    /// need the address-space lock (`futex.zig`); and while it copies a
+    /// read straight from the page cache, deep in a filesystem, where
+    /// the fault's handling would not fit on the stack
+    /// (`uaccess.copyToUserNoFault`).
     no_fault: bool = false,
     /// Something it sent to ourselves was being taken in by another CPU
     /// (TCP's thread) when it came to take it in: its system call waits

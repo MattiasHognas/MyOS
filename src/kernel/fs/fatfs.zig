@@ -846,6 +846,7 @@ fn statfs(ctx: *anyopaque, out: *vfs.Space) void {
 const ops: vfs.Ops = .{
     .read = read,
     .read_checked = readChecked,
+    .read_user = readUser,
     .write = write,
     .truncate = truncate,
     .size = size,
@@ -866,6 +867,7 @@ const ops: vfs.Ops = .{
 const ro_ops: vfs.Ops = .{
     .read = read,
     .read_checked = readChecked,
+    .read_user = readUser,
     .size = size,
     .meta = meta,
     .retain = retain,
@@ -898,6 +900,23 @@ fn readChecked(node: *const vfs.Node, offset: u64, buf: []u8) vfs.Error!usize {
 
 fn read(node: *const vfs.Node, offset: u64, buf: []u8) usize {
     return readChecked(node, offset, buf) catch 0;
+}
+
+/// `vfs.Ops.read_user`: from the file's pages in the cache straight into
+/// the program's memory, the object found as `readChecked` finds it
+/// (without one, stopped at once: the caller reads through a buffer).
+fn readUser(node: *const vfs.Node, offset: u64, addr: u64, len: usize) vfs.Error!vfs.UserRead {
+    const f = fileOf(node);
+    const v = f.vol;
+    v.common.lock.lock();
+    const fo = objectFor(v, f) orelse {
+        v.common.lock.unlock();
+        return .{ .n = 0, .stopped = true };
+    };
+    v.common.lock.unlock();
+    defer filemap.put(fo);
+    const r = pagecache.readUser(&fo.obj, offset, addr, len) catch return error.Io;
+    return .{ .n = r.n, .stopped = r.stopped };
 }
 
 /// `write`: into the file's pages in the cache only (delayed allocation,

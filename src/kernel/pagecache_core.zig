@@ -96,7 +96,17 @@
 //! it pinned, looked at under that lock. Such a read marks the page used
 //! (`Entry.referenced`) instead of moving it in the clean list, and the
 //! list gives a marked page a second chance when it looks for one to
-//! drop (Linux's referenced bit).
+//! drop (Linux's referenced bit). An object's pages are hashed in
+//! aligned runs of `RUN_PAGES`, side by side under one lock, so a read
+//! into user memory pins a run under it taken once (`Cache.pinRun`); an
+//! object's read-ahead table is told under one of these locks too
+//! (`Cache.lockAhead`), not the cache's.
+//!
+//! **Reads into user memory** (`Cache.readUser`) copy straight from the
+//! pinned pages with the environment's copy that resolves no fault
+//! (`Env.copyToUser`): no buffer of the kernel's between, as Linux's
+//! `filemap_read` copies. A page of user memory that would fault stops
+//! the read, and the caller moves that part its own way.
 //!
 //! No kernel dependencies: the kernel's environment is in `pagecache.zig`,
 //! and the host tests (`tests/host/pagecache_test.zig`) give it one of
@@ -141,6 +151,11 @@ pub fn errorOf(code: u16) IoError!void {
         else => error.Io,
     };
 }
+
+/// What a read into user memory did (`Cache.readUser`): `n` bytes read;
+/// `stopped`: the copy stopped at byte `n`, at a page of user memory it
+/// could not write without a fault, and the rest was not read.
+pub const UserRead = struct { n: usize, stopped: bool = false };
 
 /// What `Backing.Ops.unmap` did.
 pub const Unmapped = enum { gone, referenced };
@@ -224,6 +239,9 @@ pub const BATCH_IN_FLIGHT = 16;
 /// The index's chains share a lock in groups: this many locks in all
 /// (`Cache`, "The index").
 pub const INDEX_LOCKS = 64;
+/// The index hashes an object's pages in aligned runs of this many, whose
+/// chains are side by side under one lock (`Cache.pinRun`): 64 KiB.
+pub const RUN_PAGES = 16;
 
 comptime {
     // `Cache.runs_free` and `Cache.Mask` have a bit for each.
@@ -265,7 +283,8 @@ pub const Run = struct {
 /// ahead for it (Linux's on-demand read-ahead, `mm/readahead.c`, as the
 /// guide). A table of streams, so that several files read at once on one
 /// device (its blocks are the object's pages) are each seen as the
-/// sequence they are. No locking of its own: the cache's lock.
+/// sequence they are. No lock of its own: one of the
+/// cache's index locks, by its address (`Cache.lockAhead`).
 pub const Readahead = struct {
     streams: [STREAMS]Stream = @splat(.{}),
     clock: u64 = 0,
@@ -617,6 +636,9 @@ pub const Counts = struct {
 /// - `isMapped(*Env, u64) bool`: whether a page has owners besides the
 ///   cache, that is, is mapped: such a page is not dropped until it is
 ///   unmapped (`Backing.Ops.unmap`);
+/// - for `readUser`, `copyToUser(*Env, addr: u64, bytes: []const u8) bool`:
+///   copy to user memory without resolving a fault (false if one came;
+///   some of it may have been written);
 /// - optionally `submit(*Env, *Run) bool`, with the lock held: have the
 ///   request done by another thread, which calls `perform` with it (and
 ///   nothing else that could wait); false if there is none, and then the
@@ -660,6 +682,7 @@ pub fn Cache(comptime Env: type) type {
 
         /// A cache with no pages, its hash table in `buckets`.
         pub fn init(env: Env, buckets: []?*Entry, limits: Limits) Self {
+            std.debug.assert(std.math.isPowerOfTwo(buckets.len) and buckets.len >= RUN_PAGES);
             @memset(buckets, null);
             return .{ .env = env, .buckets = buckets, .limits = limits };
         }
@@ -667,6 +690,7 @@ pub fn Cache(comptime Env: type) type {
         /// `init` into `c` where it is (the cache is kilobytes: not to be
         /// built in a frame and copied).
         pub fn initAt(c: *Self, env: Env, buckets: []?*Entry, limits: Limits) void {
+            std.debug.assert(std.math.isPowerOfTwo(buckets.len) and buckets.len >= RUN_PAGES);
             @memset(buckets, null);
             c.* = .{ .env = env, .buckets = buckets, .limits = limits };
         }
@@ -680,23 +704,30 @@ pub fn Cache(comptime Env: type) type {
         // leaves its chain only while nobody has it pinned, which is
         // looked at under the chain's lock (`tryUnlink`), so a reader that
         // pinned an entry under that lock has it until it lets go.
+        //
+        // An object's pages are hashed in runs of `RUN_PAGES` (aligned):
+        // the pages of one run have chains side by side, under one lock,
+        // so a read finds and pins a run's pages under that lock taken
+        // once (`pinRun`), as Linux's `filemap_get_read_batch` looks up a
+        // batch of pages at once.
 
         fn bucketOf(c: *const Self, o: *const Object, index: u64) usize {
             // A multiplicative mix of the two (a general hash's frame is
             // kilobytes in a debug build; this is on every page's path).
             var h: u64 = (@as(u64, @intFromPtr(o)) >> 4) *% 0x9E37_79B9_7F4A_7C15;
-            h ^= index *% 0xC2B2_AE3D_27D4_EB4F;
+            h ^= (index / RUN_PAGES) *% 0xC2B2_AE3D_27D4_EB4F;
             h ^= h >> 29;
-            return @intCast(h % c.buckets.len);
+            // (A power of two, at least a run's: `init`.)
+            return @intCast(((h *% RUN_PAGES) | (index % RUN_PAGES)) & (c.buckets.len - 1));
         }
 
         fn lockChain(c: *Self, bucket: usize) IndexHeld {
-            if (comptime @hasDecl(Env, "lockIndex")) return c.env.lockIndex(bucket % INDEX_LOCKS);
+            if (comptime @hasDecl(Env, "lockIndex")) return c.env.lockIndex(bucket / RUN_PAGES % INDEX_LOCKS);
             return {};
         }
 
         fn unlockChain(c: *Self, bucket: usize, h: IndexHeld) void {
-            if (comptime @hasDecl(Env, "lockIndex")) c.env.unlockIndex(bucket % INDEX_LOCKS, h);
+            if (comptime @hasDecl(Env, "lockIndex")) c.env.unlockIndex(bucket / RUN_PAGES % INDEX_LOCKS, h);
         }
 
         fn findIn(c: *const Self, bucket: usize, o: *const Object, index: u64) ?*Entry {
@@ -774,14 +805,51 @@ pub fn Cache(comptime Env: type) type {
         /// moved there, which would need the cache's lock. `unpinCached`
         /// lets it go.
         fn pinCached(c: *Self, o: *const Object, index: u64) ?*Entry {
+            var one: [1]*Entry = undefined;
+            return if (c.pinRun(o, index, &one) == 1) one[0] else null;
+        }
+
+        /// `pinCached` of `o`'s pages from `first` on, as many as `out`
+        /// has room for and the run of `first` goes (`RUN_PAGES`, aligned),
+        /// up to the first the cache does not have whole: under the run's
+        /// lock, taken once. Returns how many were pinned, in `out`.
+        fn pinRun(c: *Self, o: *const Object, first: u64, out: []*Entry) usize {
+            const n: usize = @intCast(@min(out.len, RUN_PAGES - first % RUN_PAGES));
+            const bucket = c.bucketOf(o, first);
+            const h = c.lockChain(bucket);
+            defer c.unlockChain(bucket, h);
+            for (0..n) |i| {
+                // (The run's chains are side by side: `bucketOf`.)
+                const e = c.findIn(bucket + i, o, first + i) orelse return i;
+                if (@atomicLoad(State, &e.state, .acquire) == .filling) return i;
+                _ = @atomicRmw(u32, &e.pins, .Add, 1, .seq_cst);
+                if (!@atomicLoad(bool, &e.referenced, .monotonic)) @atomicStore(bool, &e.referenced, true, .monotonic);
+                out[i] = e;
+            }
+            return n;
+        }
+
+        /// Whether the cache has `o`'s page `index` (whole, or being
+        /// read in), looked at under its chain's lock alone.
+        fn has(c: *Self, o: *const Object, index: u64) bool {
             const bucket = c.bucketOf(o, index);
             const h = c.lockChain(bucket);
             defer c.unlockChain(bucket, h);
-            const e = c.findIn(bucket, o, index) orelse return null;
-            if (@atomicLoad(State, &e.state, .acquire) == .filling) return null;
-            _ = @atomicRmw(u32, &e.pins, .Add, 1, .seq_cst);
-            if (!@atomicLoad(bool, &e.referenced, .monotonic)) @atomicStore(bool, &e.referenced, true, .monotonic);
-            return e;
+            return c.findIn(bucket, o, index) != null;
+        }
+
+        /// A read-ahead table's lock: one of the index's, by the table's
+        /// address (taken alone, as a chain's is by a read of cached pages).
+        fn lockAhead(c: *Self, ra: *const Readahead) IndexHeld {
+            return c.lockChain(aheadLock(ra));
+        }
+
+        fn unlockAhead(c: *Self, ra: *const Readahead, h: IndexHeld) void {
+            c.unlockChain(aheadLock(ra), h);
+        }
+
+        fn aheadLock(ra: *const Readahead) usize {
+            return @as(usize, @intCast(((@as(u64, @intFromPtr(ra)) >> 6) *% 0x9E37_79B9_7F4A_7C15) >> 58)) * RUN_PAGES;
         }
 
         /// Let go of a page `pinCached` pinned, without the cache's lock
@@ -1671,6 +1739,11 @@ pub fn Cache(comptime Env: type) type {
         /// ahead: for a reader that has had what it will read made ready
         /// itself (`prefetch`), whose reads say nothing about what comes
         /// next on this object (a file's blocks, in the file's order).
+        ///
+        /// A page at a time (`pinCached`), not a run (`readUser`): the
+        /// kernel's own readers (a filesystem's blocks, a program's pages
+        /// for `execve`) read under deep stacks, and a run's frame would
+        /// weigh on them all.
         pub fn readPlain(c: *Self, o: *Object, offset: u64, buf: []u8) Error!usize {
             const size = o.size();
             if (offset >= size) return 0;
@@ -1703,6 +1776,91 @@ pub fn Cache(comptime Env: type) type {
             return n;
         }
 
+        /// `read` of `len` bytes into user memory at `addr`, copied
+        /// straight from the cache's pages (`Env.copyToUser`), never
+        /// through a buffer of the kernel's, as Linux's `filemap_read`
+        /// copies. The copy resolves no fault: it is made deep in a
+        /// filesystem, where a fault that reads a page of a file from a
+        /// disk would not fit on the stack. A page of user memory it
+        /// cannot write so (not there yet, shared copy-on-write, bad)
+        /// stops it (`UserRead.stopped`), and its caller moves that part
+        /// its own way and asks again. An error only before anything was
+        /// read, as `read`.
+        pub fn readUser(c: *Self, o: *Object, offset: u64, addr: u64, len: usize) Error!UserRead {
+            if (o.readahead != null and len != 0) c.lookAhead(o, offset, len);
+            return c.readOut(o, offset, len, IntoUser{ .env = &c.env, .addr = addr });
+        }
+
+        /// Where `readOut` puts what it reads: user memory, by the
+        /// environment's copy that resolves no fault.
+        const IntoUser = struct {
+            env: *Env,
+            addr: u64,
+            inline fn put(t: IntoUser, at: usize, bytes: []const u8) bool {
+                return t.env.copyToUser(t.addr + at, bytes);
+            }
+        };
+
+        /// The pages of `o` from `offset`, at most `max` bytes, put where
+        /// `out` puts them (`put(out, at, bytes) bool`: false if it could
+        /// not, which stops the read there). The pages the cache has whole
+        /// are found and pinned a run at a time under the run's lock alone
+        /// (`pinRun`), then each put and let go; a page it has not is got
+        /// under the cache's lock.
+        fn readOut(c: *Self, o: *Object, offset: u64, max: usize, out: IntoUser) Error!UserRead {
+            const size = o.size();
+            if (offset >= size) return .{ .n = 0 };
+            const n: usize = @intCast(@min(max, size - offset));
+            if (n == 0) return .{ .n = 0 };
+            const end_page = pagesIn(offset + n);
+            var pinned: [RUN_PAGES]*Entry = undefined;
+            var done: usize = 0;
+            while (done < n) {
+                const page = (offset + done) / PAGE_SIZE;
+                var k = c.pinRun(o, page, pinned[0..@intCast(@min(RUN_PAGES, end_page - page))]);
+                if (k == 0) {
+                    pinned[0] = c.pinMissing(o, page, end_page - page) catch |err| {
+                        if (done != 0) return .{ .n = done };
+                        return err;
+                    };
+                    k = 1;
+                }
+                if (!c.putPinned(pinned[0..k], offset, n, &done, out)) return .{ .n = done, .stopped = true };
+            }
+            return .{ .n = n };
+        }
+
+        /// `readOut`'s pages `pinned`, from the read's byte `done.*` on (of
+        /// `n` from `offset`): each put and let go, `done` moved past it;
+        /// false if one could not be put (all let go). A function of its
+        /// own, not inlined: its temporaries are not in the frame under
+        /// which a page missing is read (`pinMissing`, deep).
+        noinline fn putPinned(c: *Self, pinned: []const *Entry, offset: u64, n: usize, done: *usize, out: IntoUser) bool {
+            for (pinned, 0..) |e, i| {
+                const at: usize = @intCast((offset + done.*) % PAGE_SIZE);
+                const len = @min(PAGE_SIZE - at, n - done.*);
+                if (!out.put(done.*, c.env.bytes(e.page)[at..][0..len])) {
+                    for (pinned[i..]) |x| c.unpinCached(x);
+                    return false;
+                }
+                c.unpinCached(e);
+                done.* += len;
+            }
+            return true;
+        }
+
+        /// `o`'s page `index`, which `pinRun` did not find whole, got
+        /// under the cache's lock (read, with up to `want` pages from it
+        /// for an object read in runs) and pinned. A function of its own,
+        /// not inlined: its frame is not under every read of cached pages
+        /// (`readOut`), and the read below it goes deep.
+        noinline fn pinMissing(c: *Self, o: *Object, index: u64, want: u64) Error!*Entry {
+            const held = c.env.lock();
+            defer c.env.unlock(held);
+            const got = try c.getPage(held, o, index, false, want);
+            return got.e;
+        }
+
         /// Have the pages `first .. first + n` of `o` read, as far as the
         /// object goes and the cache does not have them, by requests
         /// nobody waits for (as many as there are free requests and room
@@ -1720,17 +1878,35 @@ pub fn Cache(comptime Env: type) type {
         /// window opens, the window is read ahead (an object read in
         /// runs), or the object is told (`Backing.Ops.ahead`), without
         /// the lock. A function of its own: the read goes deep after it.
+        ///
+        /// The table is told under a lock of the index's (`lockAhead`),
+        /// not the cache's, which a read of cached pages takes nowhere
+        /// else; and a window whose first and last pages the cache has
+        /// already (a file read again, its pages all in memory) is taken
+        /// to need nothing, looked at under their chains' locks, so the
+        /// cache's lock is taken only for a window that does. A page
+        /// missing between two the cache has is then read when it is
+        /// reached, as a request from there to the next page it has
+        /// (`readRun`), not ahead. (The cache's lock once a call, 32
+        /// lookups under it each window, weighed on every cached read,
+        /// and on four threads reading at once, measured 2026-12-02.)
         noinline fn lookAhead(c: *Self, o: *Object, offset: u64, len: usize) void {
             const size = o.size();
             if (offset >= size) return;
             const first = offset / PAGE_SIZE;
             const last = pagesIn(offset + @min(len, size - offset));
+            const w = w: {
+                const ra = o.readahead.?;
+                const h = c.lockAhead(ra);
+                defer c.unlockAhead(ra, h);
+                break :w ra.access(first, last - first, pagesIn(size), MAX_READ_RUN) orelse return;
+            };
+            if (c.has(o, w.first) and c.has(o, w.first + w.n - 1)) return;
             var from: u64 = 0;
             var to: u64 = 0;
             {
                 const held = c.env.lock();
                 defer c.env.unlock(held);
-                const w = o.readahead.?.access(first, last - first, pagesIn(size), MAX_READ_RUN) orelse return;
                 if (o.backing.ops.ahead == null) return c.readAhead(held, o, w);
                 // Of the window, from the first page the cache does not
                 // have to the last: what it has needs nothing made ready.

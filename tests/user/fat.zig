@@ -223,6 +223,18 @@ pub fn main() noreturn {
         at += n;
     }
     expect(at == PATTERN_SIZE, 49);
+    // Into memory never touched, from the middle of a page (straight from
+    // the cache's pages, each page of it brought in on the way), and on
+    // into memory that is not there: what fits.
+    {
+        const fresh = lib.mmap(0, 4 * 4096, abi.PROT.READ | abi.PROT.WRITE, 0);
+        expect(!lib.isError(fresh), 170);
+        const out: [*]u8 = @ptrFromInt(fresh);
+        expect(pread(fd, out[3000..][0 .. 3 * 4096], 70_001) == 3 * 4096 and isPattern(out[3000..][0 .. 3 * 4096], 70_001), 171);
+        expect(lib.munmap(fresh + 2 * 4096, 2 * 4096) == 0, 172);
+        expect(pread(fd, out[3000..][0 .. 3 * 4096], 9) == 2 * 4096 - 3000 and isPattern(out[3000 .. 2 * 4096], 9), 173);
+        expect(lib.munmap(fresh, 2 * 4096) == 0, 174);
+    }
 
     // Read-only: every change refused.
     expect(open("/mnt/new.txt", O.WRONLY | O.CREAT) == lib.err(.ROFS), 50);

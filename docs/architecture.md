@@ -233,7 +233,9 @@ filesystems' commits and by `fsync`, with errors that stick;
 mapped pages are taken back out of the page tables when the cache is
 full. Requests of many pages are started by a pool of I/O threads and
 ended by the disk's interrupt through their callbacks, so no thread waits
-for one; a read of pages the cache has takes none of its global lock. The system can boot with an EROFS
+for one; a read of pages the cache has takes none of its global lock and
+copies them straight into the program's memory, a run of 16 pages at a
+time. The system can boot with an EROFS
 image on the disk as its root and a myfs volume as its writable state
 (`src/kernel/fs/sysdisk.zig`). Read: [persistence](persistence.md),
 `src/kernel/block/`, `src/kernel/pagecache_core.zig`, `pagecache.zig`.

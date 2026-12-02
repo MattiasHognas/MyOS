@@ -729,8 +729,7 @@ fn fileWrite(of: *OpenFile, ptr: u64, len: u64, at: ?u64) u64 {
 /// own offset alone. `ESPIPE` for what has no offsets, `EBADF` if it is
 /// not open for writing.
 fn sysPwrite(fd: u64, ptr: u64, count: u64, offset: u64) u64 {
-    if (lacks(fd, "write")) return err(.BADF);
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFileWith(fd, "write") orelse return err(.BADF);
     defer putFile(of);
     if (of.kind != .file) return err(.SPIPE);
     if (!of.writable) return err(.BADF);
@@ -1539,6 +1538,21 @@ fn getFile(fd: u64) ?*OpenFile {
     return of;
 }
 
+/// `getFile` of a descriptor that has the right `right` (`lacks`): null
+/// also if it lacks it. The table's lock taken once for both (a `read`
+/// took it twice, which its threads met at: `rightsOf`, then `getFile`).
+fn getFileWith(fd: u64, comptime right: []const u8) ?*OpenFile {
+    const p = thread.current().process orelse return null;
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    if (fd >= p.files.len) return null;
+    const at = nospec.index(fd, p.files.len);
+    const of = p.files[at] orelse return null;
+    if (!@field(p.fd_info[at].rights, right)) return null;
+    open_file.retain(of);
+    return of;
+}
+
 /// Give back a reference from `getFile`; the file is freed with its last one.
 fn putFile(of: *OpenFile) void {
     open_file.unref(of);
@@ -1887,8 +1901,41 @@ fn sysDup2(old: u64, new: u64, same_is_error: bool, cloexec: bool) u64 {
 /// later part of the buffer cannot be written, or `EFAULT` if none could;
 /// `EIO` if the file's device fails (or its filesystem finds it damaged)
 /// before anything was read, else what was read before that.
+///
+/// A file whose pages the page cache has (`vfs.Ops.read_user`) is copied
+/// from them straight into the buffer, as Linux's `filemap_read` copies:
+/// no buffer of the kernel's between, which cost a second copy and, for
+/// more than 256 bytes, a block of the heap (a cached 64 KiB `read` took
+/// 4.5 to 4.9 times Linux's time so, measured 2026-12-01). That copy
+/// resolves no fault (it is made deep in a filesystem): a page of the
+/// buffer that is not there yet stops it, and the rest of that page goes
+/// through a buffer here (`readThrough`), whose copy brings the page in,
+/// or finds it bad; then the copy goes on from the next.
 fn readAt(of: *OpenFile, offset: u64, ptr: u64, len: u64) u64 {
     if (!user_range.valid(ptr, len)) return err(.FAULT);
+    if (of.node.ops.read_user == null) return readThrough(of, offset, ptr, len);
+    var done: u64 = 0;
+    while (done < len) {
+        const r = vfs.readUser(&of.node, offset + done, ptr + done, @intCast(len - done)) catch |e| {
+            if (done == 0) return vfsError(e);
+            break;
+        };
+        done += r.n;
+        if (!r.stopped) break; // all of it, or the end of the file
+        const addr = ptr + done;
+        const piece = @min(len - done, pmm.PAGE_SIZE - addr % pmm.PAGE_SIZE);
+        const n = readThrough(of, offset + done, addr, piece);
+        if (abi.isError(n)) return if (done == 0) n else done;
+        done += n;
+        if (n < piece) break; // the end of the file, or a bad page
+    }
+    return done;
+}
+
+/// `readAt` through a buffer of the kernel's: what the filesystem reads
+/// into it is then copied to the program, a fault in that copy handled
+/// as any (the page brought in, or `EFAULT`).
+fn readThrough(of: *OpenFile, offset: u64, ptr: u64, len: u64) u64 {
     var chunk: [CHUNK]u8 = undefined;
     const bounce = Bounce.of(&of.node, len, &chunk);
     defer bounce.deinit();
@@ -1918,8 +1965,7 @@ fn readAt(of: *OpenFile, offset: u64, ptr: u64, len: u64) u64 {
 /// or not open for reading; `EFAULT` if nothing could
 /// be stored. On `EFAULT` the offset is unchanged.
 fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
-    if (lacks(fd, "read")) return err(.BADF);
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFileWith(fd, "read") orelse return err(.BADF);
     defer putFile(of);
     switch (of.kind) {
         .file => if (!of.readable) return err(.BADF),
@@ -1948,8 +1994,7 @@ fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
 
 /// `pread64`: `read` from `offset`, leaving the file's own offset alone.
 fn sysPread(fd: u64, ptr: u64, count: u64, offset: u64) u64 {
-    if (lacks(fd, "read")) return err(.BADF);
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFileWith(fd, "read") orelse return err(.BADF);
     defer putFile(of);
     if (of.kind != .file) return err(.SPIPE);
     if (!of.readable) return err(.BADF);

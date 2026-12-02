@@ -41,11 +41,6 @@ and its notes, is this file at the tag `v0.1.0`
 
 ## Next
 
-- **Storage performance**, each measured before and after, in this order:
-  one reader of cached pages ([I/O
-  core](#io-core-and-the-page-cache)).
-  Decided 2026-12-01: after the I/O core, since metadata (lookups, `stat`,
-  creating files) is where MyOS is furthest behind Linux.
 - **Compatibility checks with real programs**: Debian's `script` and tmux on
   the pseudo-terminals, and a static busybox ([Programs and
   compatibility](#programs-and-compatibility)). Decided 2026-12-01: early,
@@ -74,17 +69,21 @@ hold up these.
 
 ## I/O core and the page cache
 
-*Planned*
-
-- [ ] **One reader of cached pages as fast as Linux's**: with the
-  cache's one lock gone from it (2026-12-01), one copy of `seq_read` is
-  still 4.5–4.9 times Linux (6.5–6.8 µs a 64 KiB call) and `rand_read`
-  2.1–2.5 ([development](development.md#storage-against-linux)); with 4
-  copies 2.5–3.6 (5.8 for myfs's `rand_read`). Profile `erofs_seq_read`
-  alone first: `readPlain`'s work a page, the read-ahead table's lock
-  once a call (`lookAhead`), the copy.
-
 *When needed*
+
+- [ ] **A file's pages physically contiguous, as Linux's large folios**:
+  a cached sequential read is 1.3–1.6 times Linux with one copy (2.2–2.4
+  µs a 64 KiB call against 1.4–1.7, 2026-12-02), and 85% of it is the
+  copy instruction itself; the same 64 KiB read over and over is as
+  fast as Linux's (0.76 µs against 0.82), so what is left is where the
+  pages lie ([development](development.md#storage-against-linux), "After
+  the cached reads"). Linux keeps a file's pages in folios of 64 KiB and
+  more. Measure first whether pages from one run of the page allocator
+  for a read-ahead window (and one cache entry for them) make the copy
+  faster here; then an entry for a run of pages, which would also make
+  the index and the pins one a run. A random 4 KiB read (1.2–1.5 times)
+  spends 28% finding its page (the chain's entry not in the CPU's
+  cache), which an entry a run would make rarer.
 
 - [ ] **Reads from the disk by several threads, and FAT32's in
   sequence.** Measured 2026-12-01, not looked at yet: two threads reading
@@ -197,7 +196,12 @@ hold up these.
   block, with no second copy); one object written back by one thread at
   `fsync` (several runs in flight); copy-on-write and the commit are not
   what it costs. Not moved by myfs's locks (2026-12-01): 4.03 with one
-  copy, 3.81 with four.
+  copy, 3.81 with four. 2.98 with one after the cached reads
+  (2026-12-02; most likely the index sized to the cache, the writer's
+  lookups shorter: not profiled). The copy from the program could go
+  straight into the pages as a read's does (`uaccess.copyToUserNoFault`
+  the other way, a page that faults moved through a buffer at the system
+  call), once the lock is not what it costs.
 - [ ] **myfs: many small files written at once; changes in parallel**:
   `native_create` 1.53/10.3/14.1 times Linux with 1/2/4 copies (2026-12-01,
   after myfs's locks; 1.34/9.8/18.9 before them, and 5.5 and 11.8 with
@@ -335,6 +339,12 @@ hold up these.
   change taking the same lock. myfs's way (2026-12-01: its readers
   share a reader-writer lock, `sync/rwlock.zig`, and fill pages in
   parallel; 4 copies 1.65 times Linux from 5.0) would fit here.
+- [ ] **FAT32: a cached read without the volume's mutex**: every `read`
+  takes it to find the file's object (`fatfs.readUser`, `objectFor`),
+  so `vfat_rand_read` is 1.26 times Linux with one copy but 2.1–2.4
+  with 2 and 4 (2026-12-02), where myfs's, whose open file holds its
+  object (`myfsfs.objectThrough`), is 1.2–1.9. The object held by the
+  node once found, as myfs does.
 
 ## Networking
 
@@ -719,6 +729,16 @@ hold up these.
 ## Testing, CI and observability
 
 *Planned*
+
+- [ ] **The host tests' crash that comes and goes**: `zig build test-host`
+  failed now and then on 2026-12-01 with its output cut off (seen by
+  three agents and once in the main session, always passing on a rerun),
+  and on 2026-12-02 the name cache's "lookups on several threads"
+  (`tests/host/names_test.zig`) crashed once while a benchmark was
+  building, then passed three times. A test of lock-free readers that
+  crashes once may be a real race in `names_core.zig`: run it many times
+  under load (and the whole host suite with `--seed` varied), find which
+  test fails each time, and fix the cause.
 
 - [ ] **The QEMU scenarios under UEFI (OVMF) too**: CI boots them with
   legacy BIOS only.
