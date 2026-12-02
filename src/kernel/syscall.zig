@@ -729,8 +729,7 @@ fn fileWrite(of: *OpenFile, ptr: u64, len: u64, at: ?u64) u64 {
 /// own offset alone. `ESPIPE` for what has no offsets, `EBADF` if it is
 /// not open for writing.
 fn sysPwrite(fd: u64, ptr: u64, count: u64, offset: u64) u64 {
-    if (lacks(fd, "write")) return err(.BADF);
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFileWith(fd, "write") orelse return err(.BADF);
     defer putFile(of);
     if (of.kind != .file) return err(.SPIPE);
     if (!of.writable) return err(.BADF);
@@ -1539,6 +1538,21 @@ fn getFile(fd: u64) ?*OpenFile {
     return of;
 }
 
+/// `getFile` of a descriptor that has the right `right` (`lacks`): null
+/// also if it lacks it. The table's lock taken once for both (a `read`
+/// took it twice, which its threads met at: `rightsOf`, then `getFile`).
+fn getFileWith(fd: u64, comptime right: []const u8) ?*OpenFile {
+    const p = thread.current().process orelse return null;
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    if (fd >= p.files.len) return null;
+    const at = nospec.index(fd, p.files.len);
+    const of = p.files[at] orelse return null;
+    if (!@field(p.fd_info[at].rights, right)) return null;
+    open_file.retain(of);
+    return of;
+}
+
 /// Give back a reference from `getFile`; the file is freed with its last one.
 fn putFile(of: *OpenFile) void {
     open_file.unref(of);
@@ -1951,8 +1965,7 @@ fn readThrough(of: *OpenFile, offset: u64, ptr: u64, len: u64) u64 {
 /// or not open for reading; `EFAULT` if nothing could
 /// be stored. On `EFAULT` the offset is unchanged.
 fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
-    if (lacks(fd, "read")) return err(.BADF);
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFileWith(fd, "read") orelse return err(.BADF);
     defer putFile(of);
     switch (of.kind) {
         .file => if (!of.readable) return err(.BADF),
@@ -1981,8 +1994,7 @@ fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
 
 /// `pread64`: `read` from `offset`, leaving the file's own offset alone.
 fn sysPread(fd: u64, ptr: u64, count: u64, offset: u64) u64 {
-    if (lacks(fd, "read")) return err(.BADF);
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFileWith(fd, "read") orelse return err(.BADF);
     defer putFile(of);
     if (of.kind != .file) return err(.SPIPE);
     if (!of.readable) return err(.BADF);
