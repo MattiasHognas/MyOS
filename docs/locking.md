@@ -75,8 +75,8 @@ belongs to this CPU.
 | Process-tree lock (one, global) | `process_tree` | Parent and child links, descendant counts, reference counts, exit statuses and the threads waiting for them | `process.zig` |
 | A process's address-space lock | `address_space` | Its regions, its `brk` heap, its user page tables, and the taking of its slots for ranges being unmapped (`retiring`; a slot is let go without it, after the flush, see [below](#address-spaces-and-the-tlb)). Taken once per page fault | `user_memory.zig` |
 | A process's descriptor-table lock | `descriptor_table` | Its open files and their reference counts | `syscall.zig` |
-| Page-cache index lock (one, global) | `cached_pages` | The cached pages of every object: the index, each page's state and pins, the clean and dirty lists, the counts, the objects' sticky errors, the read-ahead streams of block devices, the pool of requests of many pages (which are free, which done) and the I/O threads' queue of them, the syncers' queue of objects to write back, and the threads waiting for a busy page, a request, write-back work, a request to do or a sync asked of a syncer; released while a request is read, written or flushed (by an I/O thread, which takes it only to find the pages, or by the callback of a request that ended, which puts them in their new states) and while a thread sleeps. Not taken by a read of pages the cache has (below) | `pagecache.zig`, `pagecache_core.zig` |
-| A group of the page cache's hash chains' lock (64) | `cached_index` | The chains of its group, and the pins of their pages: taken inside the cache's lock to change a chain, or alone by a read of cached pages to find and pin a page; an entry leaves its chain only while unpinned, looked at under it | `pagecache_core.zig` |
+| Page-cache index lock (one, global) | `cached_pages` | The cached pages of every object: the index, each page's state and pins, the clean and dirty lists, the counts, the objects' sticky errors, the pool of requests of many pages (which are free, which done) and the I/O threads' queue of them, the syncers' queue of objects to write back, and the threads waiting for a busy page, a request, write-back work, a request to do or a sync asked of a syncer; released while a request is read, written or flushed (by an I/O thread, which takes it only to find the pages, or by the callback of a request that ended, which puts them in their new states) and while a thread sleeps. Not taken by a read of pages the cache has, nor to tell an object's read-ahead table of it (below) | `pagecache.zig`, `pagecache_core.zig` |
+| A group of the page cache's hash chains' lock (64) | `cached_index` | The chains of its group (an object's pages hash in aligned runs of 16 whose chains are side by side in one group), and the pins of their pages: taken inside the cache's lock to change a chain, or alone by a read of cached pages to find and pin a run of them (one page for the kernel's own reads) or to see whether one is there (`has`); an entry leaves its chain only while unpinned, looked at under it. One of them, by its address, is also an object's read-ahead table's (`Cache.lockAhead`, taken alone once a read) | `pagecache_core.zig` |
 | A group of the VFS's cache of names' lock (64) | `name_cache` | The chains of its group (putting an entry in, taking one out, the clock hand that evicts), its count and its retired entries; taken with no other lock held, nothing allocated or freed under it. A lookup takes none: it is a read section (interrupts off, its CPU's count of read sections odd), and a removed entry is freed only once every CPU's count has been seen even or changed | `names_core.zig`, `names.zig` |
 | A group of a myfs volume's chains' lock (64 for its open files, 64 for its files' page-cache objects, one for its cache of paths) | `myfs_lists` | The chains of its group: the `File`s nodes hold, listed by inode; the page-cache objects, by inode, and holding one again from nothing; the paths looked up. Taken under the volume's mutexes, never two at once; a page-cache object's hold given up under it may hand the object to the releaser | `fs/myfsfs.zig` |
 | A network card's receive-queue lock | `net_rx` | The card's receive ring; held while it gives the stack a frame, for at most one round of NAPI's budget (64 frames), then let go before the card's thread lets others of its CPU run. A change of the link is told to the stack with no lock held | `drivers/virtio_net.zig` |
@@ -278,7 +278,13 @@ by the interrupt flag the faulting code had (a spinlock turns it off).
 A copy made with a spinlock held that would need such a page fails as a
 bad address (`EFAULT`). No system call copies to or from its program
 while it holds a filesystem's mutex: data goes through a buffer of the
-kernel's first (`syscall.zig`, `Bounce`).
+kernel's first (`syscall.zig`, `Bounce`). The one copy made deep in a
+filesystem, a read's straight from the page cache's pages
+(`pagecache_core.Cache.readUser`, with no lock held, the pages pinned),
+resolves no fault at all (`uaccess.copyToUserNoFault`, the thread's
+`no_fault`): a page of the program's memory that is not there stops it,
+and `syscall.readAt` moves that page's part through a buffer, where the
+fault is handled at a shallow depth.
 
 **A futex is read under its lock with page faults off.** The comparison
 "is the word still what the caller saw" and going to sleep must be one
@@ -357,7 +363,8 @@ queue is under its object's lock. The disk's callbacks run in the
 interrupt handler with no lock held, and take the page cache's lock
 (`cached_pages`). The page cache's index gets locks of its own
 (`cached_index`, one per group of hash chains), taken after
-`cached_pages`, or alone by a read of cached pages.
+`cached_pages`, or alone by a read of cached pages, which also tells its
+object's read-ahead table under one of them alone.
 
 ## Per-CPU state
 
@@ -531,7 +538,7 @@ with a definite answer: must they contend? The calls that exist today:
 | Calls | Commute? | Contend today on | Verdict |
 | --- | --- | --- | --- |
 | `gettid`, with anything | Yes | Nothing | As it should be |
-| `read` on different open files | Yes | Nothing for files whose pages the page cache has but a lock of a group of its hash chains, a moment a page (the offset is the file's own); the cache's lock for a page to read from the disk, and on FAT32 the volume's mutex (on myfs its tree's lock, shared by such readers) | As it should be, while the chains' groups are many beside the CPUs |
+| `read` on different open files | Yes | Nothing for files whose pages the page cache has but a lock of a group of its hash chains, a moment a run of 16 pages, and one for the file's read-ahead table, a moment a call (the offset is the file's own; the descriptor table's lock, a moment, once a call); the cache's lock for a page to read from the disk, and on FAT32 the volume's mutex (on myfs its tree's lock, shared by such readers) | As it should be, while the chains' groups are many beside the CPUs |
 | `write` to different files of one volume on a disk | Yes | On myfs a count of the volume's room (kept without a lock, `keepRoom`) and the cache's lock a page; the write-back, later, is a change of the volume (one at a time) | The write-backs take turns while myfs makes one change at a time |
 | `stat` of different files of one myfs volume | Yes | Nothing of myfs's for a name the cache of names has (the inode cache and an object chain's lock); the VFS pins every mount for every path it is asked (`vfs.resolve`) | The mounts found without a write is a task (a path walked once a system call) |
 | Changes of names in different directories of one myfs volume | Yes | The volume's `change` mutex and its tree's lock: one change at a time | A tree locked by node, or a transaction several changes join, is a task |

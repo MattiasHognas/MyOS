@@ -96,7 +96,17 @@
 //! it pinned, looked at under that lock. Such a read marks the page used
 //! (`Entry.referenced`) instead of moving it in the clean list, and the
 //! list gives a marked page a second chance when it looks for one to
-//! drop (Linux's referenced bit).
+//! drop (Linux's referenced bit). An object's pages are hashed in
+//! aligned runs of `RUN_PAGES`, side by side under one lock, so a read
+//! into user memory pins a run under it taken once (`Cache.pinRun`); an
+//! object's read-ahead table is told under one of these locks too
+//! (`Cache.lockAhead`), not the cache's.
+//!
+//! **Reads into user memory** (`Cache.readUser`) copy straight from the
+//! pinned pages with the environment's copy that resolves no fault
+//! (`Env.copyToUser`): no buffer of the kernel's between, as Linux's
+//! `filemap_read` copies. A page of user memory that would fault stops
+//! the read, and the caller moves that part its own way.
 //!
 //! No kernel dependencies: the kernel's environment is in `pagecache.zig`,
 //! and the host tests (`tests/host/pagecache_test.zig`) give it one of

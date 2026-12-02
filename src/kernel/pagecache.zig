@@ -10,10 +10,14 @@
 //! index's chains have locks of their own (`Env.index`, rank
 //! `cached_index`, one for a group of chains), and a page the cache has
 //! is found and pinned under its chain's lock alone
-//! (`pagecache_core.Cache.pinCached`). Before, a 64 KiB `read` of cached
+//! (`pagecache_core.Cache.pinCached`, a run of 16 pages at a time for a
+//! read into user memory: `pinRun`). Before, a 64 KiB `read` of cached
 //! pages took the one lock 32 times, 4 to 5 times Linux's time and 4 to 7
 //! with four threads, which met at it millions of times (measured
-//! 2026-12-01).
+//! 2026-12-01). Such a read is copied straight into the program's memory
+//! (`readUser`); with the read-ahead table under a lock of the index's,
+//! the index sized to the cache and the runs, a cached 64 KiB `read` went
+//! from 6.5 to 2.3 µs (2026-12-02; Linux 1.4).
 //!
 //! **The write-back thread** sleeps while nothing is dirty (no timer, so
 //! an idle system takes no wake-ups for it); once a page is dirty it wakes
