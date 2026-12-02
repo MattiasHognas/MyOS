@@ -196,6 +196,22 @@ fn actionOf(p: *Process, sig: u32) abi.SigAction {
 
 /// Whether `sig` would be thrown away on arrival: ignored, and nothing to
 /// wake anyone for.
+/// Whether `sig` is blocked where it is sent: by the thread `t`, or for
+/// the process as a whole by one of its threads. A blocked signal is
+/// never thrown away as ignored, as on Linux (`sig_ignored`): its action
+/// may change before it is unblocked, and a program may take it with
+/// `signalfd` or `sigwait` meanwhile; `script` waits for its child's
+/// `SIGCHLD`, whose default is to be ignored, on a signalfd. With the
+/// tree lock held (the threads stay).
+fn blocked(p: *Process, t: ?*Thread, sig: u32) bool {
+    if (t) |one| return one.signal_mask & bit(sig) != 0;
+    var it = p.thread_list;
+    while (it) |one| : (it = one.proc_next) {
+        if (one.signal_mask & bit(sig) != 0) return true;
+    }
+    return false;
+}
+
 fn ignored(p: *Process, sig: u32) bool {
     if (sig == SIG.KILL or sig == SIG.STOP) return false;
     const action = actionOf(p, sig);
@@ -327,7 +343,7 @@ pub const SendError = error{
 pub fn sendLocked(p: *Process, t: ?*Thread, sig: u32, info: ?sf.SigInfo) SendError!void {
     if (sig == SIG.KILL) return proc.requestKillLocked(p, sig);
     onSend(p, sig);
-    if (ignored(p, sig)) return;
+    if (ignored(p, sig) and !blocked(p, t, sig)) return;
     const pending_bits = if (t) |one| &one.signal_pending else &p.signal_pending;
     const realtime = sig >= SIGRTMIN;
     if (realtime or info != null) {

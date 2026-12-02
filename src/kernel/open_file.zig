@@ -121,6 +121,8 @@ pub const Kind = enum {
     directory,
     /// `/dev/null`: reads find the end, writes are thrown away.
     null_device,
+    /// `/dev/zero`: reads give zero bytes, writes are thrown away.
+    zero_device,
     /// `/dev/urandom` and `/dev/random`: reads give random bytes, writes
     /// are thrown away.
     random_device,
@@ -181,7 +183,7 @@ pub fn destroy(of: *OpenFile) void {
         .pty_master => @import("pty.zig").closeMaster(of.pty),
         .pty_slave => @import("pty.zig").closeSlave(of.pty),
         .epoll => epoll.destroyEpoll(of.epoll),
-        .console, .null_device, .random_device, .directory, .signalfd => {},
+        .console, .null_device, .zero_device, .random_device, .directory, .signalfd => {},
     }
     freeContents(of);
     heap.allocator.destroy(of);

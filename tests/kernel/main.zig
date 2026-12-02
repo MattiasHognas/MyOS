@@ -1979,6 +1979,13 @@ fn compatScript(script: []const u8, needs: []const []const u8) TestError!void {
     try check(helpers.processCount() == processes);
 }
 
+/// What real programs found missing, each on its own (`/test/compat_abi`):
+/// descriptor arguments read as `int`s, `/dev/zero`, `close_range`, a
+/// blocked `SIGCHLD` kept for a signalfd with how the child ended.
+fn compatAbi() TestError!void {
+    try expectProgram("/test/compat_abi");
+}
+
 /// busybox's applets (`tests/compat/busybox.sh`): files, text, archives,
 /// the shell, processes and signals, the network on the loopback.
 fn compatBusybox() TestError!void {
@@ -4471,6 +4478,7 @@ fn runCases() noreturn {
         .{ .name = "a self-contained .NET program with the JIT runtime runs", .func = dotnetSelfContained, .fxsave = true },
         .{ .name = "the .NET runtime answers on its diagnostics socket (a Unix-domain socket in /tmp): who it is, and to go on", .func = dotnetDiagnostics },
         .{ .name = "a .NET app: the generic host, configuration reload, FileSystemWatcher, Process.Start, a named Mutex", .func = dotnetRealApp },
+        .{ .name = "compat: what real programs found missing (int descriptors, /dev/zero, close_range, SIGCHLD on a signalfd; ring 3)", .func = compatAbi },
         .{ .name = "compat: busybox's applets agree with Linux (files, text, archives, shell, processes, loopback network)", .func = compatBusybox },
         .{ .name = "compat: Debian's script and tmux on the pseudo-terminals", .func = compatTerminals },
         .{ .name = "descriptors: standard streams, dup, pipes that wait, closed ends (ring 3)", .func = descriptorsAndPipes },

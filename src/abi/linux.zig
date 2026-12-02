@@ -333,6 +333,9 @@ pub const Sys = struct {
     /// `clone3(args, size) -> thread ID`: `clone` with its arguments in a
     /// structure.
     pub const clone3 = 435;
+    /// `close_range(first, last, flags) -> 0`: close (or mark
+    /// close-on-exec) the descriptors from `first` to `last`.
+    pub const close_range = 436;
     /// MyOS's own, above every Linux number (Linux will not come near
     /// it): `myos_view(paths, count)` narrows the caller's view of the
     /// filesystem to `count` absolute paths (`view.zig`).
@@ -1075,6 +1078,12 @@ pub const LOCK = struct {
 };
 
 /// `signalfd4` flags.
+/// `close_range` flags.
+pub const CLOSE_RANGE = struct {
+    pub const UNSHARE = 1 << 1;
+    pub const CLOEXEC = 1 << 2;
+};
+
 pub const SFD = struct {
     pub const NONBLOCK = 0o4000;
     pub const CLOEXEC = 0o2000000;

@@ -90,6 +90,16 @@ const Bounce = struct {
 /// `AT_FDCWD` as a system call argument.
 const CWD: u64 = @bitCast(@as(i64, abi.AT_FDCWD));
 
+/// A descriptor argument as Linux reads it: an `int`, the low 32 bits of
+/// the register, the rest ignored. C libraries pass one that way: glibc
+/// puts `AT_FDCWD` in with a 32-bit move (`mov $0xffffff9c, %edi`), which
+/// leaves the upper half zero; read whole, that is no descriptor at all
+/// (busybox's `stat` and `ls` failed with `EBADF` on every relative path).
+/// Negative ones come out as numbers no descriptor has.
+fn fdArg(v: u64) u64 {
+    return @bitCast(@as(i64, @as(i32, @bitCast(@as(u32, @truncate(v))))));
+}
+
 /// A path a program gave, made absolute and plain (`vfs.normalize`):
 /// relative to the process's working directory, or to the directory a
 /// descriptor is open on, unless it starts with a slash. It lives in heap
@@ -171,7 +181,8 @@ const Path = struct {
         } };
     }
 
-    fn fromFollowing(dirfd: u64, ptr: u64, follow_last: bool) Result {
+    fn fromFollowing(dirfd_arg: u64, ptr: u64, follow_last: bool) Result {
+        const dirfd = fdArg(dirfd_arg);
         const p = thread.current().process orelse return .{ .fail = err(.NOSYS) };
         const storage = getPathBuffer() orelse return .{ .fail = err(.NOMEM) };
         const raw_buf = storage[0..abi.PATH_MAX];
@@ -401,7 +412,8 @@ fn socketNetAllows(of: *OpenFile, action: u32, addr: u32, port: u16) bool {
 
 /// The rights of descriptor `fd` of the calling process (`proc.Rights`);
 /// all of them for one that is not open (the call says `EBADF` itself).
-fn rightsOf(fd: u64) proc.Rights {
+fn rightsOf(fd_arg: u64) proc.Rights {
+    const fd = fdArg(fd_arg);
     const p = thread.current().process orelse return .all;
     const held = p.files_lock.acquire();
     defer p.files_lock.release(held);
@@ -1054,7 +1066,7 @@ fn sysWrite(fd: u64, ptr: u64, count: u64) u64 {
             .console => {},
             .pty_master, .pty_slave => return ptyWrite(of, ptr, @min(count, abi.MAX_RW_COUNT)),
             .pipe_write, .pipe_both => return pipeWrite(of, ptr, @min(count, abi.MAX_RW_COUNT)),
-            .null_device, .random_device => {
+            .null_device, .zero_device, .random_device => {
                 // Thrown away unread; only an address outside user space is refused.
                 const len = @min(count, abi.MAX_RW_COUNT);
                 return if (user_range.valid(ptr, len)) len else err(.FAULT);
@@ -1528,7 +1540,8 @@ fn sysSetTidAddress(ptr: u64) u64 {
 /// reference taken for the caller, who gives it back with `putFile`; null
 /// if `fd` is out of range, not open, or the thread has no process. The
 /// reference keeps the file there while another thread closes the descriptor.
-fn getFile(fd: u64) ?*OpenFile {
+fn getFile(fd_arg: u64) ?*OpenFile {
+    const fd = fdArg(fd_arg);
     const p = thread.current().process orelse return null;
     const held = p.files_lock.acquire();
     defer p.files_lock.release(held);
@@ -1541,7 +1554,8 @@ fn getFile(fd: u64) ?*OpenFile {
 /// `getFile` of a descriptor that has the right `right` (`lacks`): null
 /// also if it lacks it. The table's lock taken once for both (a `read`
 /// took it twice, which its threads met at: `rightsOf`, then `getFile`).
-fn getFileWith(fd: u64, comptime right: []const u8) ?*OpenFile {
+fn getFileWith(fd_arg: u64, comptime right: []const u8) ?*OpenFile {
+    const fd = fdArg(fd_arg);
     const p = thread.current().process orelse return null;
     const held = p.files_lock.acquire();
     defer p.files_lock.release(held);
@@ -1971,6 +1985,7 @@ fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
         .file => if (!of.readable) return err(.BADF),
         .pipe_read, .pipe_both => return pipeRead(of, ptr, @min(count, abi.MAX_RW_COUNT)),
         .null_device => return 0,
+        .zero_device => return zeroRead(ptr, count),
         .random_device => return sysGetRandom(ptr, count),
         .directory => return err(.ISDIR),
         .eventfd => return eventFdRead(of, ptr, count),
@@ -2090,6 +2105,7 @@ fn named(path: []const u8) Named {
     const fs_kind = vfs.kindOf(path);
     if (fs_kind.kind == .symlink) return .symlink;
     if (std.mem.eql(u8, path, "/dev/null")) return .{ .device = .null_device };
+    if (std.mem.eql(u8, path, "/dev/zero")) return .{ .device = .zero_device };
     if (std.mem.eql(u8, path, "/dev/urandom") or std.mem.eql(u8, path, "/dev/random")) return .{ .device = .random_device };
     if (std.mem.eql(u8, std.mem.trimEnd(u8, path, "/"), "/dev")) return .directory;
     if (std.mem.eql(u8, path, "/dev/ptmx")) return .ptmx;
@@ -3028,6 +3044,7 @@ fn extraEntries(dir: []const u8) []const ListEntry {
     }
     if (std.mem.eql(u8, dir, "/dev")) return &.{
         .{ .name = "null", .type = abi.DT.CHR },
+        .{ .name = "zero", .type = abi.DT.CHR },
         .{ .name = "urandom", .type = abi.DT.CHR },
         .{ .name = "random", .type = abi.DT.CHR },
         .{ .name = "ptmx", .type = abi.DT.CHR },
@@ -3245,7 +3262,7 @@ fn statFd(fd: u64, st: *abi.Stat) ?u64 {
             st.mode = abi.S.IFIFO | 0o600;
             st.blksize = kpipe.SIZE;
         },
-        .null_device, .random_device => st.* = deviceStat(),
+        .null_device, .zero_device, .random_device => st.* = deviceStat(),
         .directory => st.* = directoryStat(of.path),
         // No file of any kind: what Linux says of its anonymous files.
         .eventfd, .epoll, .signalfd, .inotify => st.mode = 0o600,
@@ -3346,7 +3363,7 @@ fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
         },
         3 => { // F_GETFL
             const access: u64 = switch (of.kind) {
-                .console, .null_device, .random_device, .eventfd, .socket, .pty_master, .pty_slave => abi.O.RDWR,
+                .console, .null_device, .zero_device, .random_device, .eventfd, .socket, .pty_master, .pty_slave => abi.O.RDWR,
                 .epoll, .signalfd, .inotify => abi.O.RDONLY,
                 .file => (if (!of.readable) @as(u64, abi.O.WRONLY) else if (of.writable) @as(u64, abi.O.RDWR) else abi.O.RDONLY) |
                     (if (of.append) @as(u64, abi.O.APPEND) else 0),
@@ -3482,6 +3499,38 @@ fn sysClose(fd: u64) u64 {
     const told: u64 = if (of.kind == .file and of.writable) (if (vfs.flush(&of.node)) |_| 0 else |e| vfsError(e)) else 0;
     putFile(of); // the descriptor's reference; a call in flight keeps its own
     return told;
+}
+
+/// `close_range(first, last, flags)`: close every descriptor from `first`
+/// to `last` (both `unsigned int`; `~0` for all from `first` on), as
+/// `close` would, the ones not open skipped; with `CLOSE_RANGE_CLOEXEC`
+/// mark them close-on-exec instead. glibc's `closefrom` is this, and
+/// tmux closes what it inherited with it when it becomes a server.
+/// `CLOSE_RANGE_UNSHARE` asks for the table to be the caller's own
+/// first, which it is unless the process has other threads: then
+/// `EINVAL`, as the threads of a MyOS process share one table. `EINVAL`
+/// for `first` after `last` or other flags.
+fn sysCloseRange(first_arg: u64, last_arg: u64, flags: u64) u64 {
+    const first: u32 = @truncate(first_arg);
+    const last: u32 = @truncate(last_arg);
+    if (flags & ~@as(u64, abi.CLOSE_RANGE.UNSHARE | abi.CLOSE_RANGE.CLOEXEC) != 0 or first > last) return err(.INVAL);
+    const p = thread.current().process orelse return err(.BADF);
+    if (flags & abi.CLOSE_RANGE.UNSHARE != 0 and @atomicLoad(u32, &p.thread_count, .acquire) > 1) return err(.INVAL);
+    const end: u64 = @min(@as(u64, last) + 1, p.files.len);
+    if (flags & abi.CLOSE_RANGE.CLOEXEC != 0) {
+        const held = p.files_lock.acquire();
+        defer p.files_lock.release(held);
+        var fd: u64 = first;
+        while (fd < end) : (fd += 1) {
+            if (p.files[fd] != null) p.fd_info[fd].cloexec = true;
+        }
+        return 0;
+    }
+    // One at a time, as `close` does each: closing may wait (a socket
+    // that lingers), which it must not with the table's lock held.
+    var fd: u64 = first;
+    while (fd < end) : (fd += 1) _ = sysClose(fd);
+    return 0;
 }
 
 /// Copy a value of type `T` from the user address `ptr`, or null if it
@@ -3708,7 +3757,7 @@ fn pollState(of: *OpenFile, events: i16) i16 {
             if (st.hung_up) r |= abi.POLL.HUP;
             return r;
         },
-        .null_device, .random_device => return events & (abi.POLL.IN | abi.POLL.OUT),
+        .null_device, .zero_device, .random_device => return events & (abi.POLL.IN | abi.POLL.OUT),
         .directory => return events & abi.POLL.IN,
         // A file can always be read.
         .file => return events & (abi.POLL.IN | abi.POLL.OUT),
@@ -3916,7 +3965,19 @@ fn signalfdRead(of: *OpenFile, ptr: u64, len: u64) u64 {
         while (done + RECORD <= len) {
             const got = signal.take(t, p, mask) orelse break;
             const info = got.info orelse signal.SigInfo.fromProcess(got.sig, signal.SI.KERNEL, 0, 0);
-            const rec: abi.SignalfdSiginfo = .{
+            // A child's end (`SIGCHLD` from the kernel) has its own
+            // layout: who, and its status where the others have a value.
+            const child = got.sig == abi.SIGCHLD and info.code > 0;
+            const rec: abi.SignalfdSiginfo = if (child) .{
+                .signo = got.sig,
+                .errno = info.errno,
+                .code = info.code,
+                .pid = std.mem.readInt(u32, info.fields[0..4], .little),
+                .uid = std.mem.readInt(u32, info.fields[4..8], .little),
+                .status = std.mem.readInt(i32, info.fields[8..12], .little),
+                .utime = std.mem.readInt(u64, info.fields[16..24], .little),
+                .stime = std.mem.readInt(u64, info.fields[24..32], .little),
+            } else .{
                 .signo = got.sig,
                 .errno = info.errno,
                 .code = info.code,
@@ -6369,6 +6430,21 @@ fn sysGetRandom(ptr: u64, count: u64) u64 {
     return done;
 }
 
+/// A read of `/dev/zero`: `count` zero bytes (at most `MAX_RW_COUNT`), or
+/// as many as went in before a fault; `EFAULT` if none did.
+fn zeroRead(ptr: u64, count: u64) u64 {
+    const len = @min(count, abi.MAX_RW_COUNT);
+    if (!user_range.valid(ptr, len)) return err(.FAULT);
+    const zeros: [CHUNK]u8 = @splat(0);
+    var done: u64 = 0;
+    while (done < len) {
+        const part = zeros[0..@intCast(@min(CHUNK, len - done))];
+        uaccess.copyToUser(ptr + done, part) catch return if (done == 0) err(.FAULT) else done;
+        done += part.len;
+    }
+    return done;
+}
+
 /// `uname`: programs written for Linux ask, and some refuse a kernel that
 /// does not say Linux or that claims a version older than they need.
 fn sysUname(ptr: u64) u64 {
@@ -7059,6 +7135,7 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.myos_socket_net => sysSocketNet(f.rdi, f.rsi, f.rdx),
         Sys.myos_view => sysView(f.rdi, f.rsi),
         Sys.clone3 => sysClone3(f),
+        Sys.close_range => sysCloseRange(f.rdi, f.rsi, f.rdx),
         Sys.sched_setaffinity => sysSchedSetAffinity(f.rdi, f.rsi, f.rdx),
         Sys.sched_getscheduler => sysSchedPolicy(.get_policy, f),
         Sys.sched_getparam => sysSchedPolicy(.get_param, f),

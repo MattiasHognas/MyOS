@@ -836,6 +836,21 @@ fn reparentChildren(p: *Process) ?*Process {
     return gone;
 }
 
+/// The `siginfo` of the signal `sig` (`SIGCHLD`, mostly) a parent is sent
+/// when its child `p` ends with status `code`, as Linux fills it in
+/// (`do_notify_parent`): `si_code` `CLD_EXITED` with the status, or
+/// `CLD_KILLED` with the signal that ended it; the child's process ID and
+/// real user. Programs that wait for children on a signalfd look at it:
+/// `script` collects its child only for `CLD_EXITED` or `CLD_KILLED`.
+/// (The times it ran, `si_utime` and `si_stime`, are left 0.)
+fn childInfo(p: *const Process, sig: u32, code: u64) signal.SigInfo {
+    const term = p.term_signal.load(.acquire);
+    var info = signal.SigInfo.fromProcess(sig, if (term != 0) abi.CLD.KILLED else abi.CLD.EXITED, @intCast(p.pid), p.cred.uid[Cred.REAL]);
+    const status: i32 = if (term != 0) @intCast(term & 0x7F) else @intCast(code & 0xFF);
+    std.mem.writeInt(i32, info.fields[8..12], status, .little);
+    return info;
+}
+
 /// Terminate the current process with exit status `code` (0-255; the
 /// `exit_group` syscall masks it, as on Linux), all its threads with it.
 ///
@@ -888,7 +903,7 @@ pub fn exit(code: u64) noreturn {
     // A zombie in its parent's list until the parent collects it.
     if (p.parent) |parent| {
         _ = parent.children_changed.wakeAll();
-        if (p.exit_signal != 0) signal.sendProcessLocked(parent, p.exit_signal);
+        if (p.exit_signal != 0) signal.sendLocked(parent, null, p.exit_signal, childInfo(p, p.exit_signal, code)) catch {};
     }
     if (p == init_process) init_process = null;
     tree_lock.drop();
