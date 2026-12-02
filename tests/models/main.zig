@@ -1,6 +1,6 @@
 //! Model checks of the kernel's blocking protocols for several CPUs.
 //!
-//! Each model (`sleep_wake.zig`, `timeout.zig`, `mutex.zig`, `rwlock.zig`, `request.zig`) describes a
+//! Each model (`sleep_wake.zig`, `timeout.zig`, `mutex.zig`, `rwlock.zig`, `request.zig`, `names_grace.zig`) describes a
 //! protocol as `docs/locking.md` says it works, and is checked here in
 //! every order its steps can happen (`tools/modelcheck`). Each rule the
 //! protocol depends on can be switched off, and for each there is a test
@@ -18,6 +18,7 @@ const timeout = @import("timeout.zig");
 const mutex = @import("mutex.zig");
 const request = @import("request.zig");
 const rwlock = @import("rwlock.zig");
+const names_grace = @import("names_grace.zig");
 
 /// More than any model here needs; reaching it means a model grew by mistake.
 const max_states = 2_000_000;
@@ -121,4 +122,20 @@ test "request: ended once or cancelled once, and not touched after its submitter
 
 test "request: marked ended before its callback, it is used after its submitter returned" {
     try expectViolation(request.Model(.{ .states = .ended_at_once }), "the ender used the request after the submitter had returned");
+}
+
+test "names' grace period: no entry is read after it was freed" {
+    try expectOutcome(names_grace.Model(.{}), null);
+}
+
+test "names' grace period: a release store taking an entry out lets synchronize free it under a lookup" {
+    // The store waits in the writer's store buffer while `synchronize`
+    // reads an even count; a lookup begins, still finds the entry, and
+    // reads it freed: what the host test "lookups on several threads"
+    // hit in about one run of 40 before the store was made an `xchg`.
+    try expectViolation(names_grace.Model(.{ .unlink_seq_cst = false }), "a lookup read an entry after it was freed");
+}
+
+test "names' grace period: a read section begun with a plain store is not seen by synchronize" {
+    try expectViolation(names_grace.Model(.{ .begin_rmw = false }), "a lookup read an entry after it was freed");
 }

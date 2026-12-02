@@ -68,8 +68,13 @@
 //! is not freed at once: it waits in its group's list of retired entries
 //! until every read section that began before it was removed has ended
 //! (`Env.synchronize`: every CPU's count seen even, or changed), a batch
-//! at a time. This is read-copy-update with its grace period in its
-//! simplest form; the read sections are short and cannot sleep.
+//! at a time. The store that takes an entry out, the loads of a lookup,
+//! the count's increment that begins a read section and `synchronize`'s
+//! first look at it are all sequentially consistent: with a release store,
+//! `synchronize` could read a count before the store was seen and free an
+//! entry a section just begun has found (`unlinkRetire`). This is
+//! read-copy-update with its grace period in its simplest form; the read
+//! sections are short and cannot sleep.
 //!
 //! **Writers** (`insert`, `remove`, eviction) take the lock of the
 //! group the chain is in (`GROUPS` groups, the chains spread over them),
@@ -217,9 +222,12 @@ pub fn hashOf(parent: u64, name: []const u8, fold: bool) u32 {
 ///
 /// - `Lock`, a type whose default value is a lock ready to use, with
 ///   `acquire() Held` and `release(Held)` (a group's);
-/// - `readBegin() Token` and `readEnd(Token)`: a read section;
+/// - `readBegin() Token` and `readEnd(Token)`: a read section, begun with
+///   a sequentially consistent read-modify-write of what `synchronize`
+///   reads, and ended with a release (or stronger) one;
 /// - `synchronize()`: returns once every read section that began before
-///   it was called has ended;
+///   it was called has ended, reading the sections' counts with
+///   sequentially consistent loads first (`unlinkRetire` says why);
 /// - `allocator() std.mem.Allocator`;
 /// - `memoryLow() bool`: memory is short, entries are to go.
 pub fn Cache(comptime Env: type) type {
@@ -307,8 +315,8 @@ pub fn Cache(comptime Env: type) type {
             const h = hashOf(parent, name, fold);
             const token = Env.readBegin();
             defer Env.readEnd(token);
-            var it = self.chains[self.chainOf(h)].load(.acquire);
-            while (it) |e| : (it = e.next.load(.acquire)) {
+            var it = self.chains[self.chainOf(h)].load(.seq_cst);
+            while (it) |e| : (it = e.next.load(.seq_cst)) {
                 if (!e.same(h, parent, name, fold)) continue;
                 // Written only when it changes: a name every CPU looks up
                 // stays in every CPU's cache.
@@ -394,8 +402,7 @@ pub fn Cache(comptime Env: type) type {
                 if (!e.same(new.hash, new.parent, new.name(), fold)) continue;
                 if (e.kind == new.kind and e.handle == new.handle and e.fifo == new.fifo and
                     (e.target_len != NO_TARGET or new.target_len == NO_TARGET)) return e.id;
-                at.store(e.next.load(.monotonic), .release);
-                retire(g, e);
+                unlinkRetire(g, at, e);
                 return null;
             }
             return null;
@@ -413,8 +420,7 @@ pub fn Cache(comptime Env: type) type {
                 var at = &self.chains[chain];
                 while (at.load(.monotonic)) |e| : (at = &e.next) {
                     if (!e.same(h, parent, name, fold)) continue;
-                    at.store(e.next.load(.monotonic), .release);
-                    retire(g, e);
+                    unlinkRetire(g, at, e);
                     break;
                 }
                 batch = takeBatch(g, false);
@@ -422,10 +428,21 @@ pub fn Cache(comptime Env: type) type {
             freeBatch(batch);
         }
 
-        /// Out of its chain (already unlinked by the caller, its own
-        /// `next` left for a lookup standing on it): freed after the read
+        /// `e`, which `at` points to, out of its chain (its own `next`
+        /// left for a lookup standing on it), and freed after the read
         /// sections that may see it.
-        fn retire(g: *Group, e: *Entry) void {
+        ///
+        /// The store is sequentially consistent, as `find`'s loads and the
+        /// environment's `readBegin` and `synchronize` are: a release store
+        /// would let `synchronize` read a CPU's count before the store is
+        /// seen (x86 lets a load pass an earlier store to another address,
+        /// the store still in the CPU's store buffer), and a read section
+        /// begun just then would still find `e` after it is freed. In the
+        /// one order of all four, either `synchronize` sees the section, or
+        /// the section begins after the store and does not find `e`
+        /// (`tests/models/names_grace.zig`).
+        fn unlinkRetire(g: *Group, at: *std.atomic.Value(?*Entry), e: *Entry) void {
+            at.store(e.next.load(.monotonic), .seq_cst);
             g.count -= 1;
             e.retired_next = g.retired;
             g.retired = e;
@@ -471,8 +488,7 @@ pub fn Cache(comptime Env: type) type {
                         at = &e.next;
                         continue;
                     }
-                    at.store(e.next.load(.monotonic), .release);
-                    retire(g, e);
+                    unlinkRetire(g, at, e);
                     evicted += 1;
                     if (evicted >= want) return;
                 }
@@ -504,8 +520,7 @@ pub fn Cache(comptime Env: type) type {
                     var chain = gi;
                     while (chain < self.chains.len) : (chain += GROUPS) {
                         while (self.chains[chain].load(.monotonic)) |e| {
-                            self.chains[chain].store(e.next.load(.monotonic), .release);
-                            retire(g, e);
+                            unlinkRetire(g, &self.chains[chain], e);
                         }
                     }
                     batch = takeBatch(g, true);

@@ -730,15 +730,22 @@ hold up these.
 
 *Planned*
 
-- [ ] **The host tests' crash that comes and goes**: `zig build test-host`
-  failed now and then on 2026-12-01 with its output cut off (seen by
-  three agents and once in the main session, always passing on a rerun),
-  and on 2026-12-02 the name cache's "lookups on several threads"
-  (`tests/host/names_test.zig`) crashed once while a benchmark was
-  building, then passed three times. A test of lock-free readers that
-  crashes once may be a real race in `names_core.zig`: run it many times
-  under load (and the whole host suite with `--seed` varied), find which
-  test fails each time, and fix the cause.
+- [ ] **Host tests that print nothing when they pass**: the FAT32 crash
+  states' counts (`fat32_write_test.zig`) and the "skipped: ... is not
+  installed" of FAT32's and EROFS's tests (`fat32_test.zig`,
+  `fat32_write_test.zig`, `erofs_test.zig`) go to stderr. On a pass, the build
+  runner prints them under `run test stderr` with a `failed command:`
+  line ([testing](testing.md#reading-a-host-test-run)), and that has been
+  read as a failure. Print them only when a test fails, or move them to
+  `--summary`'s skip count (`error.SkipZigTest` for the tools missing).
+
+- [ ] **"/tmp" alone fails its memory check**: `MYOS_TEST_CASES="/tmp"
+  scripts/test-qemu.sh tests_kvm` fails "a writable filesystem at /tmp"
+  every time, on main too (2026-12-02). The heap ends with less than it
+  began with (1085712 -> 1057984 bytes), so what the cases before it left
+  is let go during it; the whole scenario passes in CI. Find what is
+  freed (the cache of names' retired entries, or names evicted, are
+  likely) and make the case's footprint check hold in a filtered run.
 
 - [ ] **The QEMU scenarios under UEFI (OVMF) too**: CI boots them with
   legacy BIOS only.
