@@ -175,6 +175,13 @@ pub const Ops = struct {
     /// instead of a short count. `read` is then what it gives, with 0 for
     /// an error, for callers that cannot tell one.
     read_checked: ?*const fn (node: *const Node, offset: u64, buf: []u8) Error!usize = null,
+    /// `read_checked` straight into user memory at `addr`, for a file whose
+    /// pages the page cache has (`pagecache.readUser`): no buffer of the
+    /// kernel's between, and a page of user memory that would fault stops
+    /// it (`UserRead.stopped`; the caller moves that part through a
+    /// buffer, where the fault can be handled). Null: through a buffer
+    /// only (`readUser` says stopped at 0).
+    read_user: ?*const fn (node: *const Node, offset: u64, addr: u64, len: usize) Error!UserRead = null,
     /// Write `data` at `offset`, growing the file as needed, and return
     /// the bytes written. Null for a file that cannot be written.
     write: ?*const fn (node: *const Node, offset: u64, data: []const u8) Error!usize = null,
@@ -1276,6 +1283,17 @@ pub fn read(node: *const Node, offset: u64, buf: []u8) usize {
 pub fn readChecked(node: *const Node, offset: u64, buf: []u8) Error!usize {
     const f = node.ops.read_checked orelse return node.ops.read(node, offset, buf);
     return f(node, offset, buf);
+}
+
+/// What a read straight into user memory did (`Ops.read_user`).
+pub const UserRead = struct { n: usize, stopped: bool = false };
+
+/// `Ops.read_user`: up to `len` bytes from `offset` into user memory at
+/// `addr` without a buffer between, stopped at a page that would fault;
+/// for a file that cannot, stopped at once.
+pub fn readUser(node: *const Node, offset: u64, addr: u64, len: usize) Error!UserRead {
+    const f = node.ops.read_user orelse return .{ .n = 0, .stopped = true };
+    return f(node, offset, addr, len);
 }
 
 /// The root filesystem as it is now, for a caller that lays another over

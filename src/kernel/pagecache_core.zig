@@ -142,6 +142,11 @@ pub fn errorOf(code: u16) IoError!void {
     };
 }
 
+/// What a read into user memory did (`Cache.readUser`): `n` bytes read;
+/// `stopped`: the copy stopped at byte `n`, at a page of user memory it
+/// could not write without a fault, and the rest was not read.
+pub const UserRead = struct { n: usize, stopped: bool = false };
+
 /// What `Backing.Ops.unmap` did.
 pub const Unmapped = enum { gone, referenced };
 
@@ -617,6 +622,9 @@ pub const Counts = struct {
 /// - `isMapped(*Env, u64) bool`: whether a page has owners besides the
 ///   cache, that is, is mapped: such a page is not dropped until it is
 ///   unmapped (`Backing.Ops.unmap`);
+/// - for `readUser`, `copyToUser(*Env, addr: u64, bytes: []const u8) bool`:
+///   copy to user memory without resolving a fault (false if one came;
+///   some of it may have been written);
 /// - optionally `submit(*Env, *Run) bool`, with the lock held: have the
 ///   request done by another thread, which calls `perform` with it (and
 ///   nothing else that could wait); false if there is none, and then the
@@ -1672,35 +1680,76 @@ pub fn Cache(comptime Env: type) type {
         /// itself (`prefetch`), whose reads say nothing about what comes
         /// next on this object (a file's blocks, in the file's order).
         pub fn readPlain(c: *Self, o: *Object, offset: u64, buf: []u8) Error!usize {
+            const r = try c.readOut(o, offset, buf.len, IntoBuffer{ .buf = buf });
+            return r.n;
+        }
+
+        /// `read` of `len` bytes into user memory at `addr`, copied
+        /// straight from the cache's pages (`Env.copyToUser`), never
+        /// through a buffer of the kernel's, as Linux's `filemap_read`
+        /// copies. The copy resolves no fault: it is made deep in a
+        /// filesystem, where a fault that reads a page of a file from a
+        /// disk would not fit on the stack. A page of user memory it
+        /// cannot write so (not there yet, shared copy-on-write, bad)
+        /// stops it (`UserRead.stopped`), and its caller moves that part
+        /// its own way and asks again. An error only before anything was
+        /// read, as `read`.
+        pub fn readUser(c: *Self, o: *Object, offset: u64, addr: u64, len: usize) Error!UserRead {
+            if (o.readahead != null and len != 0) c.lookAhead(o, offset, len);
+            return c.readOut(o, offset, len, IntoUser{ .env = &c.env, .addr = addr });
+        }
+
+        /// Where `readOut` puts what it reads: a buffer of the kernel's.
+        const IntoBuffer = struct {
+            buf: []u8,
+            inline fn put(t: IntoBuffer, at: usize, bytes: []const u8) bool {
+                @memcpy(t.buf[at..][0..bytes.len], bytes);
+                return true;
+            }
+        };
+
+        /// Or user memory, by the environment's copy that resolves no
+        /// fault.
+        const IntoUser = struct {
+            env: *Env,
+            addr: u64,
+            inline fn put(t: IntoUser, at: usize, bytes: []const u8) bool {
+                return t.env.copyToUser(t.addr + at, bytes);
+            }
+        };
+
+        /// The pages of `o` from `offset`, at most `max` bytes, put where
+        /// `out` puts them (`put(out, at, bytes) bool`: false if it could
+        /// not, which stops the read there). A page the cache has whole is
+        /// found and pinned under its chain's lock alone (`pinCached`), put
+        /// and let go; one it has not is got under the cache's lock.
+        fn readOut(c: *Self, o: *Object, offset: u64, max: usize, out: anytype) Error!UserRead {
             const size = o.size();
-            if (offset >= size) return 0;
-            const n: usize = @intCast(@min(buf.len, size - offset));
-            if (n == 0) return 0;
+            if (offset >= size) return .{ .n = 0 };
+            const n: usize = @intCast(@min(max, size - offset));
+            if (n == 0) return .{ .n = 0 };
             const end_page = pagesIn(offset + n);
             var done: usize = 0;
             while (done < n) {
                 const pos = offset + done;
                 const at: usize = @intCast(pos % PAGE_SIZE);
                 const len = @min(PAGE_SIZE - at, n - done);
-                // A page the cache has: found and pinned under its chain's
-                // lock alone, not the cache's (`pinCached`).
-                if (c.pinCached(o, pos / PAGE_SIZE)) |e| {
-                    @memcpy(buf[done..][0..len], c.env.bytes(e.page)[at..][0..len]);
-                    c.unpinCached(e);
-                    done += len;
-                    continue;
-                }
-                const held = c.env.lock();
-                const got = c.getPage(held, o, pos / PAGE_SIZE, false, end_page - pos / PAGE_SIZE) catch |e| {
+                const e = c.pinCached(o, pos / PAGE_SIZE) orelse got: {
+                    const held = c.env.lock();
+                    const got = c.getPage(held, o, pos / PAGE_SIZE, false, end_page - pos / PAGE_SIZE) catch |err| {
+                        c.env.unlock(held);
+                        if (done != 0) return .{ .n = done };
+                        return err;
+                    };
                     c.env.unlock(held);
-                    return if (done != 0) done else e;
+                    break :got got.e;
                 };
-                c.env.unlock(held);
-                @memcpy(buf[done..][0..len], c.env.bytes(got.e.page)[at..][0..len]);
-                c.unpinCached(got.e);
+                const put = out.put(done, c.env.bytes(e.page)[at..][0..len]);
+                c.unpinCached(e);
+                if (!put) return .{ .n = done, .stopped = true };
                 done += len;
             }
-            return n;
+            return .{ .n = n };
         }
 
         /// Have the pages `first .. first + n` of `o` read, as far as the

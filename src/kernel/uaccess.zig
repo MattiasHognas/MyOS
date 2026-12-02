@@ -12,6 +12,7 @@ const std = @import("std");
 
 const usercopy = @import("../arch/x86_64/usercopy.zig");
 const user_range = @import("user_range.zig");
+const thread = @import("thread.zig");
 
 /// The user range is outside user space, not mapped, or not writable.
 pub const Error = error{Fault};
@@ -32,6 +33,24 @@ pub fn copyFromUser(dst: []u8, src: u64) Error!void {
 /// been written. Same address-space rule as `copyFromUser`.
 pub fn copyToUser(dst: u64, src: []const u8) Error!void {
     if (!user_range.valid(dst, src.len)) return error.Fault;
+    if (!usercopy.copyToUser(dst, @intFromPtr(src.ptr), src.len)) return error.Fault;
+}
+
+/// `copyToUser` that resolves no page fault: a page of `dst` that is not
+/// there to be written as it is (never touched yet, shared copy-on-write,
+/// a mapped file's page not read yet, or bad) fails the copy at
+/// once, as a bad pointer does (`thread.Thread.no_fault`). For a copy
+/// made deep in the kernel, where the fault's handling (which may read a
+/// page of a file from a disk) would not fit on the stack: the caller
+/// moves that part another way, at a depth where a fault may be handled
+/// (`syscall.readAt`). Bytes before the page that failed may have been
+/// written.
+pub fn copyToUserNoFault(dst: u64, src: []const u8) Error!void {
+    if (!user_range.valid(dst, src.len)) return error.Fault;
+    const me = thread.current();
+    const was = me.no_fault;
+    me.no_fault = true;
+    defer me.no_fault = was;
     if (!usercopy.copyToUser(dst, @intFromPtr(src.ptr), src.len)) return error.Fault;
 }
 

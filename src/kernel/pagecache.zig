@@ -75,6 +75,7 @@ const pmm = @import("pmm.zig");
 const heap = @import("heap.zig");
 const thread = @import("thread.zig");
 const timer = @import("timer.zig");
+const uaccess = @import("uaccess.zig");
 const acpi = @import("../firmware/acpi.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
 const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
@@ -84,6 +85,7 @@ pub const Limits = core.Limits;
 pub const Counts = core.Counts;
 pub const State = core.State;
 pub const Error = core.Error;
+pub const UserRead = core.UserRead;
 pub const PAGE_SIZE = core.PAGE_SIZE;
 pub const Page = core.Page;
 const DeviceBacking = core.DeviceBacking(blk.Device);
@@ -194,6 +196,12 @@ const Env = struct {
     /// The clock the cache's limits count in: kernel ticks.
     pub fn now(_: *Env) u64 {
         return timer.now();
+    }
+    /// Copy a cached page's bytes to user memory, failing at a fault
+    /// instead of resolving it (`Cache.readUser`).
+    pub fn copyToUser(_: *Env, addr: u64, src: []const u8) bool {
+        uaccess.copyToUserNoFault(addr, src) catch return false;
+        return true;
     }
 };
 
@@ -424,6 +432,13 @@ pub fn volumeOf(o: *const Object) core.Volume {
 /// Read `buf.len` bytes of `o` from `offset` through the cache.
 pub fn read(o: *Object, offset: u64, buf: []u8) Error!usize {
     return cache.read(o, offset, buf);
+}
+
+/// `read` into user memory at `addr`, straight from the cache's pages;
+/// stops at a page of it that is not there to be written without a fault
+/// (`Cache.readUser`). On the thread of the process the address is of.
+pub fn readUser(o: *Object, offset: u64, addr: u64, len: usize) Error!core.UserRead {
+    return cache.readUser(o, offset, addr, len);
 }
 
 /// `read` that says nothing about what is read next, and reads nothing

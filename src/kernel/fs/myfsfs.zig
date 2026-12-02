@@ -1504,6 +1504,7 @@ fn statfs(ctx: *anyopaque, out: *vfs.Space) void {
 const ops: vfs.Ops = .{
     .read = read,
     .read_checked = readChecked,
+    .read_user = readUser,
     .write = write,
     .truncate = truncate,
     .size = size,
@@ -1525,6 +1526,7 @@ const ops: vfs.Ops = .{
 const ro_ops: vfs.Ops = .{
     .read = read,
     .read_checked = readChecked,
+    .read_user = readUser,
     .size = size,
     .meta = meta,
     .retain = retain,
@@ -2034,6 +2036,16 @@ fn readChecked(node: *const vfs.Node, offset: u64, buf: []u8) vfs.Error!usize {
 
 fn read(node: *const vfs.Node, offset: u64, buf: []u8) usize {
     return readChecked(node, offset, buf) catch 0;
+}
+
+/// `vfs.Ops.read_user`: from the file's pages in the cache straight into
+/// the program's memory (without an object, stopped at once: the caller
+/// reads through a buffer, and `readChecked` asks the volume).
+fn readUser(node: *const vfs.Node, offset: u64, addr: u64, len: usize) vfs.Error!vfs.UserRead {
+    const f = fileOf(node);
+    const fo = objectThrough(f.vol, f) catch return .{ .n = 0, .stopped = true };
+    const r = pagecache.readUser(&fo.obj, offset, addr, len) catch return error.Io;
+    return .{ .n = r.n, .stopped = r.stopped };
 }
 
 /// Blocks kept for each page written and not yet in the volume: its block
