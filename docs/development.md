@@ -548,10 +548,58 @@ freed after the next flush instead of a flush each,
   (2.35 alone; 1.9–2.3 before), `native_seq_read` 4.71 → 5.28, and the
   .NET workloads with 2 copies 0.87–0.93 → 1.00–1.04.
 
+**After the cached reads** (2026-12-02, commit bac22be, one full run:
+`tools/bench/results/bac22be.csv`; the baseline is e224698's run above;
+MyOS ÷ Linux, before → after, with 1/2/4 copies; a read of cached pages
+copied straight into the program's memory, the read-ahead table under a
+lock of the index's, the index sized to the cache, a run of 16 pages
+pinned under one lock, the descriptor's table locked once a call:
+[locking](locking.md), `pagecache_core.zig`):
+- `erofs_seq_read` 4.78/3.61/3.37 → 1.63/1.35/1.06 (6.55 → 2.23 µs a
+  64 KiB call), `native_seq_read` 5.28/4.47/3.36 → 1.57/1.57/1.51 (7.44
+  → 2.41 µs), `vfat_seq_read` 4.18/3.74/3.47 → 1.31/1.33/1.44 (7.30 →
+  2.30 µs).
+- `erofs_rand_read` 2.71/2.44/2.61 → 1.46/1.38/1.36 (475 → 264 ns),
+  `native_rand_read` 2.43/3.01/3.55 → 1.22/1.87/1.47 (510 → 270 ns),
+  `vfat_rand_read` 2.34/2.53/3.86 → 1.26/2.11/2.38 (558 → 311 ns; with
+  several copies FAT32's volume mutex, taken once a call to find the
+  file's object, is what is left: a task).
+- Where the time went, one step at a time (MyOS alone, `erofs_seq_read`
+  with one copy): the copy straight into the program's memory 6.5 → 3.0
+  µs (the profile before it: `memcpy` into the 64 KiB buffer from the
+  heap, the compiler's eight bytes at a time, four times the samples of
+  the `rep movsb` to the program for the same bytes); the index sized to
+  the cache 3.7 → 2.8 µs for `native_seq_read` (4096 chains for 65 536
+  pages were 16 entries deep, walked for every page); the runs of 16
+  2.8 → 2.3 µs. The read-ahead table off the cache's lock moved one copy
+  within the spread, and is for several.
+- What is left of a sequential read is the copy itself: in a profile of
+  `erofs_seq_read` looped over its file for 2 s a run, `user_copy` (the
+  `rep movsb`) is 85% of the samples, `pinRun` 5.5%, `unpinCached` 3.4%,
+  `lookAhead` 1.3%. A 64 KiB `pread` of the same cached 64 KiB over and
+  over takes 0.76 µs on MyOS and 0.82 on Linux; read on through 64 MiB
+  it is 2.2 µs against 1.4: the same copy, of memory further away.
+  Linux's file pages are large folios (64 KiB and up, physically
+  contiguous); MyOS's are pages from anywhere. A task. Of a random 4 KiB
+  read (`erofs_rand_read` looped, 3661 samples): `user_copy` 35%,
+  `pinRun` 28% (its chain's entry missing the cache), `lookAhead` 9%,
+  `getFileWith` 8%.
+- `native_seq_write` 6.46/3.13/3.69 → 2.98/2.46/3.25 (125 → 57 µs;
+  72.8 µs in 21c60bb's run): most likely the writer's lookups under the
+  cache's lock walking the shorter chains too (not profiled); the
+  copy-in is the write task's.
+- More than 10% worse in the full run, each run again alone and as
+  before (nothing of theirs changed): `native_lookup` with 4 copies 10.4
+  → 14.4 (2.46 µs alone, 2.50 before), `native_stat` with 4 9.8 → 15.9
+  (2.50 µs alone, 2.48 before), `native_unlink` with 4 3.27 → 5.13 (12.3
+  µs alone, 12.2 before), `vfat_fsync_append` with 2 1.85 → 2.03, and
+  `mmap_churn` 0.72 → 0.75.
+
 **What is left** (every gap above 1.5 times is a task in the roadmap;
 the profiles are in `storage-ea27d6a-profile.txt`):
 - **A cached read took the page cache's one lock twice a page** (done
-  2026-12-01: above; what one reader pays is the next look)
+  2026-12-01, and what one reader paid 2026-12-02: above; what is left
+  of it is where the pages lie, a task)
   (`seq_read` 4.0–4.9 times Linux on all three filesystems, 6.7 µs a
   64 KiB call against 1.4–1.7 µs; `rand_read` 2.1–2.6 times; 4–7 times
   with 4 copies). `pagecache_core.readPlain` finds and pins each page
