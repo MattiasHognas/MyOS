@@ -232,6 +232,16 @@ pub fn main() noreturn {
         expect(call1(Sys.unlink, "big") == 0 and stat("big") == null, 65);
         expect(statfs("/mnt").bfree <= before + 8, 66); // still held (the tree nodes changed move at the commit)
         expect(pread(big, piece[0..8], 300_000) == 8 and piece[0] == @as(u8, @truncate((300_000 % buf.len) *% 13)), 67);
+        // Into memory never touched, from the middle of a page (straight
+        // from the cache's pages, each page of it brought in on the way).
+        {
+            const fresh = lib.mmap(0, 4 * 4096, abi.PROT.READ | abi.PROT.WRITE, 0);
+            expect(!lib.isError(fresh), 103);
+            const out: [*]u8 = @ptrFromInt(fresh);
+            expect(pread(big, out[3000..][0 .. 3 * 4096], 200_001) == 3 * 4096, 104);
+            for (out[3000..][0 .. 3 * 4096], 0..) |b, i| expect(b == @as(u8, @truncate(((200_001 + i) % buf.len) *% 13)), 105);
+            expect(lib.munmap(fresh, 4 * 4096) == 0, 106);
+        }
         // The volume is busy while it is open.
         expect(umount("/mnt") == lib.err(.BUSY), 68);
         _ = lib.close(big);

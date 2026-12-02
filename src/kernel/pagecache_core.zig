@@ -1729,9 +1729,41 @@ pub fn Cache(comptime Env: type) type {
         /// ahead: for a reader that has had what it will read made ready
         /// itself (`prefetch`), whose reads say nothing about what comes
         /// next on this object (a file's blocks, in the file's order).
+        ///
+        /// A page at a time (`pinCached`), not a run (`readUser`): the
+        /// kernel's own readers (a filesystem's blocks, a program's pages
+        /// for `execve`) read under deep stacks, and a run's frame would
+        /// weigh on them all.
         pub fn readPlain(c: *Self, o: *Object, offset: u64, buf: []u8) Error!usize {
-            const r = try c.readOut(o, offset, buf.len, IntoBuffer{ .buf = buf });
-            return r.n;
+            const size = o.size();
+            if (offset >= size) return 0;
+            const n: usize = @intCast(@min(buf.len, size - offset));
+            if (n == 0) return 0;
+            const end_page = pagesIn(offset + n);
+            var done: usize = 0;
+            while (done < n) {
+                const pos = offset + done;
+                const at: usize = @intCast(pos % PAGE_SIZE);
+                const len = @min(PAGE_SIZE - at, n - done);
+                // A page the cache has: found and pinned under its chain's
+                // lock alone, not the cache's (`pinCached`).
+                if (c.pinCached(o, pos / PAGE_SIZE)) |e| {
+                    @memcpy(buf[done..][0..len], c.env.bytes(e.page)[at..][0..len]);
+                    c.unpinCached(e);
+                    done += len;
+                    continue;
+                }
+                const held = c.env.lock();
+                const got = c.getPage(held, o, pos / PAGE_SIZE, false, end_page - pos / PAGE_SIZE) catch |e| {
+                    c.env.unlock(held);
+                    return if (done != 0) done else e;
+                };
+                c.env.unlock(held);
+                @memcpy(buf[done..][0..len], c.env.bytes(got.e.page)[at..][0..len]);
+                c.unpinCached(got.e);
+                done += len;
+            }
+            return n;
         }
 
         /// `read` of `len` bytes into user memory at `addr`, copied
@@ -1749,17 +1781,8 @@ pub fn Cache(comptime Env: type) type {
             return c.readOut(o, offset, len, IntoUser{ .env = &c.env, .addr = addr });
         }
 
-        /// Where `readOut` puts what it reads: a buffer of the kernel's.
-        const IntoBuffer = struct {
-            buf: []u8,
-            inline fn put(t: IntoBuffer, at: usize, bytes: []const u8) bool {
-                @memcpy(t.buf[at..][0..bytes.len], bytes);
-                return true;
-            }
-        };
-
-        /// Or user memory, by the environment's copy that resolves no
-        /// fault.
+        /// Where `readOut` puts what it reads: user memory, by the
+        /// environment's copy that resolves no fault.
         const IntoUser = struct {
             env: *Env,
             addr: u64,
@@ -1774,7 +1797,7 @@ pub fn Cache(comptime Env: type) type {
         /// are found and pinned a run at a time under the run's lock alone
         /// (`pinRun`), then each put and let go; a page it has not is got
         /// under the cache's lock.
-        fn readOut(c: *Self, o: *Object, offset: u64, max: usize, out: anytype) Error!UserRead {
+        fn readOut(c: *Self, o: *Object, offset: u64, max: usize, out: IntoUser) Error!UserRead {
             const size = o.size();
             if (offset >= size) return .{ .n = 0 };
             const n: usize = @intCast(@min(max, size - offset));
@@ -1786,28 +1809,46 @@ pub fn Cache(comptime Env: type) type {
                 const page = (offset + done) / PAGE_SIZE;
                 var k = c.pinRun(o, page, pinned[0..@intCast(@min(RUN_PAGES, end_page - page))]);
                 if (k == 0) {
-                    const held = c.env.lock();
-                    const got = c.getPage(held, o, page, false, end_page - page) catch |err| {
-                        c.env.unlock(held);
+                    pinned[0] = c.pinMissing(o, page, end_page - page) catch |err| {
                         if (done != 0) return .{ .n = done };
                         return err;
                     };
-                    c.env.unlock(held);
-                    pinned[0] = got.e;
                     k = 1;
                 }
-                for (pinned[0..k], 0..) |e, i| {
-                    const at: usize = @intCast((offset + done) % PAGE_SIZE);
-                    const len = @min(PAGE_SIZE - at, n - done);
-                    if (!out.put(done, c.env.bytes(e.page)[at..][0..len])) {
-                        for (pinned[i..k]) |x| c.unpinCached(x);
-                        return .{ .n = done, .stopped = true };
-                    }
-                    c.unpinCached(e);
-                    done += len;
-                }
+                if (!c.putPinned(pinned[0..k], offset, n, &done, out)) return .{ .n = done, .stopped = true };
             }
             return .{ .n = n };
+        }
+
+        /// `readOut`'s pages `pinned`, from the read's byte `done.*` on (of
+        /// `n` from `offset`): each put and let go, `done` moved past it;
+        /// false if one could not be put (all let go). A function of its
+        /// own, not inlined: its temporaries are not in the frame under
+        /// which a page missing is read (`pinMissing`, deep).
+        noinline fn putPinned(c: *Self, pinned: []const *Entry, offset: u64, n: usize, done: *usize, out: IntoUser) bool {
+            for (pinned, 0..) |e, i| {
+                const at: usize = @intCast((offset + done.*) % PAGE_SIZE);
+                const len = @min(PAGE_SIZE - at, n - done.*);
+                if (!out.put(done.*, c.env.bytes(e.page)[at..][0..len])) {
+                    for (pinned[i..]) |x| c.unpinCached(x);
+                    return false;
+                }
+                c.unpinCached(e);
+                done.* += len;
+            }
+            return true;
+        }
+
+        /// `o`'s page `index`, which `pinRun` did not find whole, got
+        /// under the cache's lock (read, with up to `want` pages from it
+        /// for an object read in runs) and pinned. A function of its own,
+        /// not inlined: its frame is not under every read of cached pages
+        /// (`readOut`), and the read below it goes deep.
+        noinline fn pinMissing(c: *Self, o: *Object, index: u64, want: u64) Error!*Entry {
+            const held = c.env.lock();
+            defer c.env.unlock(held);
+            const got = try c.getPage(held, o, index, false, want);
+            return got.e;
         }
 
         /// Have the pages `first .. first + n` of `o` read, as far as the

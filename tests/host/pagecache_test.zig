@@ -368,14 +368,14 @@ test "a read of cached pages takes no lock of the cache's, only its chains'; a p
     var buf: [8 * PAGE]u8 = undefined;
     try expectEqual(buf.len, try c.read(&o, 0, &buf));
     try expectEqual(8, f.reads);
-    // All of it again: the lock of the run of pages, the cache's never.
+    // All of it again: a chain's lock a page (a kernel's buffer), the cache's never.
     const locks = c.env.locks;
     const chains = c.env.index_locks;
     @memset(&buf, 0);
     try expectEqual(buf.len, try c.read(&o, 0, &buf));
     try expectEqualSlices(u8, f.medium[0..buf.len], &buf);
     try expectEqual(locks, c.env.locks);
-    try expectEqual(chains + 1, c.env.index_locks);
+    try expectEqual(chains + 8, c.env.index_locks);
     try expectEqual(8, f.reads);
     var one: [10]u8 = undefined;
     try expect(c.readCached(&o, 3 * PAGE + 5, &one));
@@ -462,7 +462,7 @@ test "readUser copies the cache's pages straight into user memory, a copy a page
     try expectEqual(0, c.env.entries);
 }
 
-test "a read of cached pages pins a run of them under the run's lock taken once; a page missing in a run is read, and the rest pinned after it" {
+test "a read into user memory pins a run of them under the run's lock taken once; a page missing in a run is read, and the rest pinned after it" {
     var c = newCache(.{ .max_pages = 20 });
     var f: Fake = .{ .size = 20 * PAGE };
     pattern(&f.medium, 6);
@@ -470,11 +470,13 @@ test "a read of cached pages pins a run of them under the run's lock taken once;
     var o: pc.Object = .{ .backing = f.backing(), .volume = &vol };
     var buf: [10 * PAGE]u8 = undefined;
     try expectEqual(buf.len, try c.read(&o, 10 * PAGE, &buf));
-    // Pages 10 to 19 again: two runs (10 to 15, 16 to 19), two locks.
+    // Pages 10 to 19 again, into user memory: two runs (10 to 15, 16 to
+    // 19), two locks.
+    c.env.user = &buf;
     var chains = c.env.index_locks;
     const locks = c.env.locks;
     @memset(&buf, 0);
-    try expectEqual(buf.len, try c.read(&o, 10 * PAGE, &buf));
+    try expectEqual(pc.UserRead{ .n = buf.len }, try c.readUser(&o, 10 * PAGE, Env.USER_BASE, buf.len));
     try expectEqualSlices(u8, f.medium[10 * PAGE ..][0..buf.len], &buf);
     try expectEqual(chains + 2, c.env.index_locks);
     try expectEqual(locks, c.env.locks);
@@ -484,7 +486,7 @@ test "a read of cached pages pins a run of them under the run's lock taken once;
     const reads = f.reads;
     chains = c.env.index_locks;
     @memset(&buf, 0);
-    try expectEqual(buf.len, try c.read(&o, 10 * PAGE, &buf));
+    try expectEqual(pc.UserRead{ .n = buf.len }, try c.readUser(&o, 10 * PAGE, Env.USER_BASE, buf.len));
     try expectEqualSlices(u8, f.medium[10 * PAGE ..][0..buf.len], &buf);
     try expectEqual(reads + 1, f.reads);
     try expect(c.env.locks > locks);
