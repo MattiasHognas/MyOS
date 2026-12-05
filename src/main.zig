@@ -56,6 +56,7 @@ pub const drivers = struct {
 /// Firmware tables provided by the platform.
 pub const firmware = struct {
     pub const acpi = @import("firmware/acpi.zig");
+    pub const power = @import("firmware/power.zig");
 };
 
 /// Architecture-independent kernel core: memory, threads, processes, syscalls and files.
@@ -477,11 +478,7 @@ fn logFn(
 /// kernel, exit QEMU with a failure status instead, so a halted test run
 /// ends immediately rather than timing out.
 pub fn halt() noreturn {
-    if (comptime build_options.is_test) {
-        serial.puts("MYOS_HALT\n");
-        @import("qemu_exit").exit(1);
-    }
-    while (true) asm volatile ("cli; hlt");
+    firmware.power.halt();
 }
 
 /// Kernel entry point, jumped to by Limine on the bootloader's stack.

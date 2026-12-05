@@ -131,5 +131,15 @@ pub fn main() noreturn {
     expect(lib.syscall6(Sys.setitimer, 0, @intFromPtr(&tv), 0, 0, 0, 0) == err(.INVAL)); // 71: a negative time
     expect(lib.syscall(Sys.alarm, 0, 0, 0) == 0); // 72: nothing was set, so nothing was left
 
+    // The reboot command's refusals: the magic numbers and the commands
+    // as Linux's take them. A command the machine takes would end the
+    // run, so only the refusals are checked here; the QEMU scenarios
+    // (reboot, poweroff, halt) check the ones taken.
+    const R = lib.abi.REBOOT;
+    expect(lib.syscall6(Sys.reboot, R.MAGIC1, R.MAGIC2, 0x9999_9999, 0, 0, 0) == err(.INVAL)); // 73: not a command
+    expect(lib.syscall6(Sys.reboot, 0x1234_5678, R.MAGIC2, R.CMD_RESTART, 0, 0, 0) == err(.INVAL)); // 74: not the first magic
+    expect(lib.syscall6(Sys.reboot, R.MAGIC1, 12_345, R.CMD_RESTART, 0, 0, 0) == err(.INVAL)); // 75: not the second
+    expect(lib.syscall6(Sys.reboot, R.MAGIC1, R.MAGIC2, 0x4558_4543, 0, 0, 0) == err(.INVAL)); // 76: kexec, which MyOS does not take
+
     lib.exit(0);
 }
