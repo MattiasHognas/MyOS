@@ -121,6 +121,21 @@ A decision that is changed is changed here too, with the date and why.
   `set*id` calls follow POSIX and Linux. Security is views and rights;
   permissions between processes are not enforced until there is a reason
   (several people or services on one machine).
+- **A reboot or power-off is the kernel's, with the syncing inside it**
+  (2026-12-05): Linux's `reboot` leaves the syncing to the caller
+  ("reboot doesn't sync: do that yourself before calling this"); MyOS
+  syncs and unmounts every filesystem and gives back the network's lease
+  before the firmware ends the machine (`syscall.zig`,
+  `firmware/power.zig`), so a reboot cannot lose what a `sync` would have
+  saved. The surface is Linux's and no larger: the magic numbers and the
+  three commands (RESTART, HALT, POWER_OFF); kexec, CAD and suspend are
+  `EINVAL`. Only user 0 without a view, as Linux's `CAP_SYS_BOOT` is,
+  until the profiles say who. A power-off writes the SLP_TYP values of
+  the DSDT's `_S5` package (read without an AML interpreter) with SLP_EN
+  to the PM1a and PM1b control blocks, and halts where there is no S5 to
+  write, as Linux's does; a restart goes through the FADT's reset
+  register, the keyboard controller's reset line and a triple fault, in
+  that order.
 
 ## Storage
 

@@ -270,6 +270,13 @@ pub const Sys = struct {
     /// flags) -> 0` takes it away again.
     pub const mount = 165;
     pub const umount2 = 166;
+    /// `reboot(magic1, magic2, cmd, arg)`: restart, halt or power off the
+    /// machine. The magic numbers and the commands are Linux's, and only
+    /// user 0 may call it (as Linux's `CAP_SYS_BOOT` is, until the
+    /// profiles say who). The filesystems are synced and unmounted and the
+    /// network's lease given back before the firmware ends the machine;
+    /// Linux leaves that to the caller, MyOS does it here.
+    pub const reboot = 169;
     /// The identity calls: each process has real, effective and saved user
     /// and group IDs (`process.Cred`), a compatibility layer, not security.
     pub const getuid = 102;
@@ -1181,6 +1188,22 @@ pub const ITIMER = struct {
     pub const REAL = 0;
     pub const VIRTUAL = 1;
     pub const PROF = 2;
+};
+
+/// The magic numbers and the commands of `reboot`, as Linux's are.
+pub const REBOOT = struct {
+    pub const MAGIC1: u32 = 0xfee1dead;
+    pub const MAGIC2: u32 = 672274793;
+    pub const MAGIC2A: u32 = 85072278;
+    pub const MAGIC2B: u32 = 369367448;
+    pub const MAGIC2C: u32 = 537993216;
+    /// Restart the machine. (Linux also takes a command line in `arg`;
+    /// MyOS has none to set, so `arg` is ignored.)
+    pub const CMD_RESTART: u32 = 0x01234567;
+    /// Stop the CPU for good.
+    pub const CMD_HALT: u32 = 0xCDEF0123;
+    /// Power off through ACPI's S5.
+    pub const CMD_POWER_OFF: u32 = 0x4321FEDC;
 };
 
 /// `struct rusage`.

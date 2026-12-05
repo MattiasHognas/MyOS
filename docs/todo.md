@@ -47,10 +47,10 @@ and its notes, is this file at the tag `v0.1.0`
   right after the I/O core, so what they find is fixed before more is
   built on it.
 - **A first boot on a real machine**: the Planned tasks of
-  [Hardware and platform](#hardware-and-platform) (reboot and shutdown,
-  USB keyboards and mice, a real network card, booting without an HPET,
-  then the boot itself). Decided 2026-12-01: after the I/O core, so the
-  new drivers are written on the completion core once.
+  [Hardware and platform](#hardware-and-platform) (USB keyboards and
+  mice, a real network card, booting without an HPET, then the boot
+  itself). Decided 2026-12-01: after the I/O core, so the new drivers
+  are written on the completion core once.
 - **Profiles, and the sandboxing calls onto views and rights** (the
   Planned tasks of [Views, rights and profiles](#views-rights-and-profiles)),
   **together with the desktop's groundwork** (the framebuffer
@@ -678,16 +678,6 @@ hold up these.
 
 *Planned* (in Next: the first boot on a real machine; decided 2026-12-01)
 
-- [ ] **Reboot and shutdown**: Linux's `reboot` call (`RESTART`,
-  `POWER_OFF`, `HALT`, with its magic numbers; for user 0, as Linux's
-  `CAP_SYS_BOOT`, until the profiles say who), and `reboot` and
-  `poweroff` commands in `app/bin`. Before either, filesystems synced and
-  unmounted and the network's lease given back (`stack.release()`, which
-  nothing calls yet). Reboot through the ACPI reset register (FADT), then
-  the keyboard controller's reset line, then a triple fault; power off
-  through ACPI S5 (`SLP_TYP` from the DSDT's `\_S5` package, read without
-  a full AML interpreter, written to PM1a and PM1b control). Tested in
-  QEMU, where both end the machine.
 - [ ] **USB keyboards and mice**: an xHCI host controller driver and HID
   devices in the boot protocol, keys into the terminal as the PS/2
   keyboard's go (and into evdev, the Desktop's groundwork, when that is
@@ -713,6 +703,11 @@ hold up these.
 
 *When needed*
 
+- [ ] **A restart seen coming back**: the `reboot` scenario ends the
+  machine on the reset request (QEMU runs with `-no-reboot`); a scenario
+  without it, with a marker file written before the restart and read
+  after, would show the machine come back -- and prove the sync the
+  reboot path makes.
 - [ ] **SATA disks (AHCI)** and USB storage: NVMe is the only storage
   driver.
 - [ ] **NUMA**: nodes told apart (ACPI's SRAT), memory given from the

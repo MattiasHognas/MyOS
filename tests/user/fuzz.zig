@@ -10,9 +10,9 @@
 //! lengths.
 //!
 //! Left out on purpose: `exit` and `exit_group` (the run would end early),
-//! the calls that unmap or reprotect memory (the program would take its
-//! own code or stack away), lowering its own limits, closing or replacing
-//! the standard descriptors,
+//! `reboot` (the machine would end), the calls that unmap or reprotect
+//! memory (the program would take its own code or stack away), lowering
+//! its own limits, closing or replacing the standard descriptors,
 //! making pipes, waiting in `poll`, and reading the terminal
 //! (it would wait for a key forever). Console writes of readable memory are
 //! steered to a block of text, to keep the serial log printable.

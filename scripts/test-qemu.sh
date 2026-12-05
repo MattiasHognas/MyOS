@@ -50,6 +50,13 @@
 #          commands, pipelines with Zig and C programs, redirection, line
 #          editing, Ctrl+C, Ctrl+Z with jobs, fg and bg, &, a shell that
 #          ends and is started again
+#   reboot  the reboot command ends the machine: the filesystems are
+#          synced and unmounted and the network's lease given back before
+#          the firmware ends it (QEMU runs with -no-reboot, so a reset
+#          request ends the machine instead of restarting it)
+#   poweroff  the poweroff command ends the machine through ACPI's S5
+#   halt  the HALT command stops the CPU; the test kernel ends QEMU with
+#          a failure status, as the panic scenarios do
 #
 # After the scenarios, the addresses the kernel was loaded at are compared:
 # with KASLR they must not be the same in every boot.
@@ -670,6 +677,24 @@ run_scenario() {
             expect_line '^  #[0-9]+ 0x[0-9a-f]{16} [^ ]*recurseForever\+0x'
             if grep -q 'was not caught' "$log"; then fail "the kernel survived a stack overflow"; fi
             ;;
+        reboot)
+            # The reset request ends the machine (QEMU runs with
+            # -no-reboot, so a reset becomes a shutdown): the sequence
+            # before it must have run, and QEMU must have ended.
+            expect_status 0
+            expect_line '^info\(syscall\): ending the machine$'
+            ;;
+        poweroff)
+            expect_status 0
+            expect_line '^info\(syscall\): ending the machine$'
+            ;;
+        halt)
+            # HALT stops the CPU for good; the test kernel ends QEMU with
+            # a failure status, as the panic scenarios do.
+            expect_status 3
+            expect_line '^info\(syscall\): ending the machine$'
+            expect_line '^MYOS_HALT$'
+            ;;
         shell)
             expect_status 1
             expect_line '^MYOS_SHELL_DONE status=0$'
@@ -851,7 +876,7 @@ run_scenario() {
     fi
 }
 
-all_scenarios=(tests tests_fxsave tests_smp tests_kvm panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell)
+all_scenarios=(tests tests_fxsave tests_smp tests_kvm panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell reboot poweroff halt)
 if [[ "${1:-}" == --except ]]; then
     # All but the ones named: CI runs the long suites in jobs of their own
     # and the rest with this, so a scenario added above is not missed.

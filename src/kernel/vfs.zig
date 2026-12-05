@@ -631,6 +631,50 @@ pub fn unmountAll() void {
     slots = @splat(.{});
 }
 
+/// Remove every mount for a reboot or a power-off, after the syncs: each
+/// filesystem is out of the table, so nothing reaches it while the
+/// firmware ends the machine. The deepest first, the root last. A mount a
+/// caller still holds stays where it is (its data is synced by the syncs)
+/// and is counted in the answer. The filesystems are not taken apart:
+/// there is nothing left to flush, and the machine is going down.
+pub fn unmountForShutdown() usize {
+    var paths: [MAX_MOUNTS][]const u8 = undefined;
+    var n: usize = 0;
+    for (&slots) |*s| {
+        if (pin(s)) |m| {
+            paths[n] = m.path;
+            n += 1;
+            unpin(s);
+        }
+    }
+    // The deepest first: a parent is never unmounted below a child.
+    var i: usize = 1;
+    while (i < n) : (i += 1) {
+        var j = i;
+        while (j > 0 and depth(paths[j]) > depth(paths[j - 1])) : (j -= 1) {
+            const t = paths[j];
+            paths[j] = paths[j - 1];
+            paths[j - 1] = t;
+        }
+    }
+    var left: usize = 0;
+    for (paths[0..n]) |p| {
+        if (unmount(p)) |_| {} else |_| {
+            left += 1;
+        }
+    }
+    return left;
+}
+
+/// How deep a path is: its names, the root included.
+fn depth(path: []const u8) usize {
+    var d: usize = 0;
+    for (path) |c| {
+        if (c == '/') d += 1;
+    }
+    return d;
+}
+
 /// Whether `path` is `dir` or below it. Both normalized.
 fn within(path: []const u8, dir: []const u8) bool {
     if (dir.len == 1) return true; // everything is below "/"

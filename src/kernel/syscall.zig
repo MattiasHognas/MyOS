@@ -59,8 +59,11 @@ const pagecache = @import("pagecache.zig");
 const kview = @import("view.zig");
 const kviewids = @import("viewids.zig");
 const fatfs = @import("fs/fatfs.zig");
+const power = @import("../firmware/power.zig");
 const erofsfs = @import("fs/erofsfs.zig");
 const myfsfs = @import("fs/myfsfs.zig");
+
+const log = std.log.scoped(.syscall);
 
 /// Size of the kernel bounce buffer used to move data to and from user space.
 const CHUNK = 256;
@@ -796,6 +799,51 @@ fn sysSync() u64 {
     _ = vfs.syncAll(); // the filesystems on disks: a commit each
     _ = pagecache.syncAll();
     return 0;
+}
+
+/// End the machine as a reboot command says: every filesystem committed
+/// and out of the table, the network's lease given back, then the
+/// firmware. (Linux leaves the syncing to the caller -- "reboot doesn't
+/// sync: do that yourself before calling this"; MyOS does it here, so a
+/// reboot cannot lose what a `sync` would have saved.) `pub` for the test
+/// kernel's scenarios, which reach the path a command of its own has no
+/// command for (HALT).
+pub fn rebootCommand(cmd: u32) noreturn {
+    _ = vfs.syncAll();
+    _ = pagecache.syncAll();
+    const left = vfs.unmountForShutdown();
+    if (left != 0) log.info("{d} mounts are still in use; left in place", .{left});
+    _ = knet.release();
+    log.info("ending the machine", .{});
+    switch (cmd) {
+        abi.REBOOT.CMD_RESTART => power.reset(),
+        abi.REBOOT.CMD_HALT => power.halt(),
+        abi.REBOOT.CMD_POWER_OFF => power.powerOff(),
+        else => unreachable, // the checks above refuse anything else
+    }
+    unreachable;
+}
+
+/// `reboot(magic1, magic2, cmd, arg)`: restart, halt or power off the
+/// machine, as Linux's `reboot` gives it -- the magic numbers and the
+/// commands as Linux's, the arguments as Linux reads them (the lower
+/// halves of the registers; `arg` is ignored, as with Linux's RESTART).
+/// User 0 only, as Linux's `CAP_SYS_BOOT` is, until the profiles say
+/// who. What a command cannot be is refused as Linux refuses it: the
+/// permission first, then the magic, then the command.
+fn sysReboot(magic1: u64, magic2: u64, cmd: u64, arg: u64) u64 {
+    _ = arg;
+    if (mayNotPrivileged()) |e| return e;
+    if (@as(u32, @truncate(magic1)) != abi.REBOOT.MAGIC1) return err(.INVAL);
+    const m2 = @as(u32, @truncate(magic2));
+    if (m2 != abi.REBOOT.MAGIC2 and m2 != abi.REBOOT.MAGIC2A and
+        m2 != abi.REBOOT.MAGIC2B and m2 != abi.REBOOT.MAGIC2C) return err(.INVAL);
+    switch (@as(u32, @truncate(cmd))) {
+        abi.REBOOT.CMD_RESTART => rebootCommand(abi.REBOOT.CMD_RESTART),
+        abi.REBOOT.CMD_HALT => rebootCommand(abi.REBOOT.CMD_HALT),
+        abi.REBOOT.CMD_POWER_OFF => rebootCommand(abi.REBOOT.CMD_POWER_OFF),
+        else => return err(.INVAL),
+    }
 }
 
 /// `msync`: the range must be mapped (`ENOMEM`), start on a page and
@@ -6848,7 +6896,7 @@ fn sysSetgroups(size: u64, list: u64) u64 {
 /// for `target`.
 fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u64) u64 {
     _ = data;
-    if (mayNotMount()) |e| return e;
+    if (mayNotPrivileged()) |e| return e;
     var text: [64]u8 = undefined;
     const type_len = uaccess.copyStringFromUser(&text, type_ptr) catch |e| return switch (e) {
         error.Fault => err(.FAULT),
@@ -6909,7 +6957,7 @@ noinline fn mountAs(kind: MountType, device: []const u8, target: []const u8, rea
 /// `/tmp`, stay) and for flags other than `UMOUNT_NOFOLLOW` (no forcing,
 /// detaching or expiring); `EPERM` as for `mount`.
 fn sysUmount2(target_ptr: u64, flags: u64) u64 {
-    if (mayNotMount()) |e| return e;
+    if (mayNotPrivileged()) |e| return e;
     if (flags & ~@as(u64, abi.UMOUNT.NOFOLLOW) != 0) return err(.INVAL);
     var target = switch (if (flags & abi.UMOUNT.NOFOLLOW != 0) Path.fromNoFollow(CWD, target_ptr) else Path.from(CWD, target_ptr)) {
         .path => |p| p,
@@ -6923,8 +6971,9 @@ fn sysUmount2(target_ptr: u64, flags: u64) u64 {
     return 0;
 }
 
-/// `EPERM` unless the calling process may mount: user 0, with no view.
-noinline fn mayNotMount() ?u64 {
+/// `EPERM` unless the calling process may do a privileged machine or
+/// filesystem operation: user 0, with no view.
+noinline fn mayNotPrivileged() ?u64 {
     const p = thread.current().process orelse return err(.NOSYS);
     if (@atomicLoad(?*kview.View, &p.view, .acquire) != null) return err(.PERM);
     if (proc.credOf(p).uid[proc.Cred.EFFECTIVE] != 0) return err(.PERM);
@@ -7265,6 +7314,7 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.fstatfs => sysFstatfs(f.rdi, f.rsi),
         Sys.mount => sysMount(f.rdi, f.rsi, f.rdx, f.r10, f.r8),
         Sys.umount2 => sysUmount2(f.rdi, f.rsi),
+        Sys.reboot => sysReboot(f.rdi, f.rsi, f.rdx, f.r10),
         // User identities as a compatibility layer (`proc.Cred`): real,
         // effective and saved IDs and supplementary groups, changed as
         // POSIX has it, within what the view allows (`viewids.zig`).

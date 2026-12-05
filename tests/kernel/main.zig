@@ -3913,6 +3913,39 @@ fn scenarioShell() noreturn {
     qemu_exit.exit(if (code == 0) 0 else 1);
 }
 
+/// The scenarios that end the machine with a command: the command asks
+/// the kernel to end it, and the machine ends at the syscall -- QEMU ends
+/// it too (with -no-reboot a reset request ends the machine instead of
+/// restarting it). Being back here means it did not: the scenario says
+/// so, and the run fails as a panic.
+fn machineEndScenario(path: []const u8, arg0: []const u8, what: []const u8) noreturn {
+    _ = helpers.setOthersParked(false);
+    const cmd = process.spawnPath(path, .{ .argv = &.{arg0} }) catch |e|
+        panicFmt("{s} scenario: cannot start {s}: {s}", .{ what, path, @errorName(e) });
+    // The command asks the kernel to end the machine, and the machine
+    // ends at the syscall: being back here means it did not.
+    const code = process.wait(cmd);
+    panicFmt("{s} scenario: the command ended with {d} instead of ending the machine", .{ what, code });
+}
+
+/// Integration-test scenario "reboot": the reboot command ends the
+/// machine (and the filesystems are synced and unmounted before it).
+fn scenarioReboot() noreturn {
+    machineEndScenario("/usr/bin/reboot", "reboot", "reboot");
+}
+
+/// Integration-test scenario "poweroff": the poweroff command ends the
+/// machine through ACPI's S5.
+fn scenarioPowerOff() noreturn {
+    machineEndScenario("/usr/bin/poweroff", "poweroff", "poweroff");
+}
+
+/// Integration-test scenario "halt": HALT has no command of its own, so
+/// the scenario reaches the path the reboot command's syscall takes.
+fn scenarioHalt() noreturn {
+    root.kernel.syscall.rebootCommand(root.abi.REBOOT.CMD_HALT);
+}
+
 /// Scenario "bench" (`tools/bench/run.sh`): run `/usr/bin/bench` with every
 /// CPU taking threads, as a program a user starts, and end the run. Not a
 /// test: the numbers are for the host to compare with Linux's. `only`
@@ -4196,6 +4229,9 @@ noinline fn pickScenario() void {
     if (std.mem.eql(u8, scenario, "lock_order")) scenarioLockOrder();
     if (std.mem.eql(u8, scenario, "sleep_with_lock")) scenarioSleepWithLock();
     if (std.mem.eql(u8, scenario, "shell")) scenarioShell();
+    if (std.mem.eql(u8, scenario, "reboot")) scenarioReboot();
+    if (std.mem.eql(u8, scenario, "poweroff")) scenarioPowerOff();
+    if (std.mem.eql(u8, scenario, "halt")) scenarioHalt();
     if (std.mem.eql(u8, scenario, "persist_write")) scenarioPersistWrite();
     if (std.mem.eql(u8, scenario, "persist_read")) scenarioPersistRead();
     if (std.mem.eql(u8, scenario, "image_first")) scenarioImage(true);
