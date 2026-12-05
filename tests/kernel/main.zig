@@ -1956,6 +1956,63 @@ fn dotnetRealApp() TestError!void {
     try check(root.kernel.inotify.count() == 0);
 }
 
+/// Real programs from Debian, unchanged (`tests/fixtures/debian`), run by
+/// a script of checks in busybox's shell (`tests/compat/<script>.sh`),
+/// which prints a line for each failing check and exits with how many
+/// failed. Every call the kernel does not know is logged meanwhile (and
+/// fails the run: `test-qemu.sh`).
+fn compatScript(script: []const u8, needs: []const []const u8) TestError!void {
+    for (needs) |path| {
+        if (!helpers.fileExists(path)) {
+            root.print("  skipped: the image has no {s} (tests/fixtures/debian)\n", .{path});
+            return;
+        }
+    }
+    var path_buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/test/compat/{s}.sh", .{script}) catch return error.Failed;
+    helpers.traceUnknownSyscalls(true);
+    defer helpers.traceUnknownSyscalls(false);
+    const processes = helpers.processCount();
+    const code = helpers.runProgramArgs("/usr/bin/busybox", &.{ "sh", path }, &.{"TMPDIR=/tmp"}) orelse return error.Failed;
+    if (code != 0) report("compatibility checks that failed", code);
+    try check(code == 0);
+    try check(helpers.processCount() == processes);
+}
+
+/// The real-time interval timers (`alarm`, `setitimer`, `getitimer`) and
+/// the `SIGALRM` they send: one shot and repeating, cancelled, a sleep a
+/// signal ends with `EINTR`, and what `fork` and `execve` do with the
+/// alarm (`/test/itimer`).
+fn itimers() TestError!void {
+    try expectProgram("/test/itimer");
+}
+
+/// What real programs found missing, each on its own (`/test/compat_abi`):
+/// descriptor arguments read as `int`s, `/dev/zero`, `close_range`, a
+/// blocked `SIGCHLD` kept for a signalfd with how the child ended.
+fn compatAbi() TestError!void {
+    try expectProgram("/test/compat_abi");
+}
+
+/// busybox's applets (`tests/compat/busybox.sh`): files, text, archives,
+/// the shell, processes and signals, the network on the loopback.
+fn compatBusybox() TestError!void {
+    // TIME-WAIT is a minute: the httpd and nc checks leave connections in
+    // it, and a later case's settled check would find them. A moment,
+    // here, as in `socketsProgram`.
+    root.kernel.net.stack.tcp_config.time_wait = 200;
+    defer root.kernel.net.stack.tcp_config = .{};
+    try compatScript("busybox", &.{"/usr/bin/busybox"});
+}
+
+/// Debian's `script` and tmux on the pseudo-terminals
+/// (`tests/compat/terminals.sh`): a command's output recorded, a tmux
+/// session with two windows, keys sent and the screen read back, a client
+/// attached and detached.
+fn compatTerminals() TestError!void {
+    try compatScript("terminals", &.{ "/usr/bin/busybox", "/usr/bin/script", "/usr/bin/tmux", "/lib64/ld-linux-x86-64.so.2" });
+}
+
 /// The C, Rust and Go programs built the way a developer builds them, with
 /// no flags: `gcc hello.c`, `cargo build --release`, `go build`. The first
 /// two are linked against glibc. A toolchain built for newer CPUs (some
@@ -4434,6 +4491,9 @@ fn runCases() noreturn {
         .{ .name = "a self-contained .NET program with the JIT runtime runs", .func = dotnetSelfContained, .fxsave = true },
         .{ .name = "the .NET runtime answers on its diagnostics socket (a Unix-domain socket in /tmp): who it is, and to go on", .func = dotnetDiagnostics },
         .{ .name = "a .NET app: the generic host, configuration reload, FileSystemWatcher, Process.Start, a named Mutex", .func = dotnetRealApp },
+        .{ .name = "compat: what real programs found missing (int descriptors, /dev/zero, close_range, SIGCHLD on a signalfd; ring 3)", .func = compatAbi },
+        .{ .name = "compat: busybox's applets agree with Linux (files, text, archives, shell, processes, loopback network)", .func = compatBusybox },
+        .{ .name = "compat: Debian's script and tmux on the pseudo-terminals", .func = compatTerminals },
         .{ .name = "descriptors: standard streams, dup, pipes that wait, closed ends (ring 3)", .func = descriptorsAndPipes },
         .{ .name = "directories, /proc/self, /dev/null, a growing descriptor table, scheduling calls (ring 3)", .func = filesAndProc },
         .{ .name = "a woken thread preempts a busy CPU", .func = wakeLatency },
@@ -4443,6 +4503,7 @@ fn runCases() noreturn {
         .{ .name = "poll and epoll report hang-ups, edges, one-shot and nested instances as Linux (ring 3)", .func = readinessReports },
         .{ .name = "EPOLLEXCLUSIVE wakes one worker per connection and loses none; a change wakes only its waiters (ring 3)", .func = wakeups },
         .{ .name = "signals: handlers, masks, faults, alternate stack, EINTR and SA_RESTART (ring 3)", .func = signals, .fxsave = true },
+        .{ .name = "interval timers: alarm, setitimer, getitimer, SIGALRM, kept by execve (ring 3)", .func = itimers },
         .{ .name = "the terminal: line editing, Ctrl+D, raw keys, settings, Ctrl+C ends the foreground (ring 3)", .func = terminal },
         .{ .name = "a writable filesystem at /tmp: files, directories, rename, a program run from it (ring 3)", .func = writableFiles },
         .{ .name = "a .NET Native AOT program built for Linux runs (runtime, managed threads, GC)", .func = dotnetHello, .fxsave = true },

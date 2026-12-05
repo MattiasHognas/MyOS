@@ -1819,6 +1819,77 @@ var tw_newest: ?*Conn = null;
 /// For tests: what goes to this address is lost on the way (0: nothing),
 /// as for a peer that is not there.
 pub var tcp_lose_to: Ip = 0;
+
+/// A connection's state as `/proc/net/tcp`'s number (Linux's `TCP_*`).
+fn linuxTcpState(s: tcp.State) u8 {
+    return switch (s) {
+        .closed => 0x07,
+        .syn_sent => 0x02,
+        .syn_received => 0x03,
+        .established => 0x01,
+        .fin_wait_1 => 0x04,
+        .fin_wait_2 => 0x05,
+        .close_wait => 0x08,
+        .closing => 0x0B,
+        .last_ack => 0x09,
+        .time_wait => 0x06,
+    };
+}
+
+/// `/proc/net/tcp`: the TCP connections and listeners, in Linux's format
+/// (what `netstat` reads): each a line with its two ends, the state's
+/// number and the queues and times at zero. The table is copied under
+/// the stack's lock, so what is told is what was, and the text is made
+/// without it.
+pub fn procNetTcp(allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
+    const Entry = struct {
+        local: Ip,
+        local_port: u16,
+        remote: Ip,
+        remote_port: u16,
+        state: u8,
+        inode: u64,
+    };
+    const entries = try allocator.alloc(Entry, MAX_CONNECTIONS + MAX_LISTENERS);
+    defer allocator.free(entries);
+    var n: usize = 0;
+    {
+        const held = lock.acquire();
+        defer unlock(held);
+        // The listeners first: LISTEN, no peer.
+        for (&listeners) |*l| {
+            if (!l.used) continue;
+            entries[n] = .{ .local = l.addr, .local_port = l.port, .remote = 0, .remote_port = 0, .state = 0x0A, .inode = 0 };
+            n += 1;
+        }
+        for (0..conns_top) |i| {
+            const cn = &conns[i];
+            if (!cn.used or cn.dead) continue;
+            entries[n] = .{
+                .local = cn.c.local.addr,
+                .local_port = cn.c.local.port,
+                .remote = cn.c.remote.addr,
+                .remote_port = cn.c.remote.port,
+                .state = linuxTcpState(cn.c.state),
+                .inode = i + 1,
+            };
+            n += 1;
+        }
+    }
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(allocator);
+    try list.appendSlice(allocator, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
+    var line: [128]u8 = undefined;
+    for (entries[0..n], 0..) |e, i| {
+        const text = std.fmt.bufPrint(&line,
+            \\{d: >3}: {X:0>8}:{X:0>4} {X:0>8}:{X:0>4} {X:0>2} 00000000:00000000 00:00000000 00000000 {d: >7} {d: >8} {d} 1 0000000000000000 100 0 0 10 0
+            \\
+            , .{ i, @byteSwap(e.local), e.local_port, @byteSwap(e.remote), e.remote_port, e.state, 0, 0, e.inode },
+        ) catch unreachable; // a line is some 110 bytes
+        try list.appendSlice(allocator, text);
+    }
+    return list.toOwnedSlice(allocator);
+}
 var tcp_timer: timer.Timer = .{ .callback = tcpTimerFired };
 var tcp_thread: ?*thread.Thread = null;
 var tcp_due: std.atomic.Value(bool) = .init(false);

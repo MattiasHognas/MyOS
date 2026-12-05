@@ -620,12 +620,6 @@ hold up these.
 
 *Planned*
 
-- [ ] **Debian's `script` and tmux on the pseudo-terminals**, installed as
-  the C library is (`tools/add-glibc/fetch.sh`: Debian's packages pinned
-  by checksum, outside the repository), as the check that real programs
-  agree with `/test/pty`: `script -c` recording a command's output, tmux
-  starting a session, a window and a command in it, and detaching. What
-  the kernel lacks for them is fixed.
 - [ ] **The real `curl`** in place of `app/bin/curl.zig` (HTTP/1.0 GETs, no
   TLS), installed as the C library is (`tools/add-glibc/fetch.sh`:
   Debian's packages pinned by checksum, outside the repository), with the

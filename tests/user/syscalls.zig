@@ -120,5 +120,16 @@ pub fn main() noreturn {
     // A child's exit status is its low 8 bits, so it can never look like an error.
     expect(lib.run("/test/entry_regs") == 0); // 65
 
+    // The interval timers: only the real-time one, its pointers and times.
+    var tv = lib.abi.ITimerVal{};
+    expect(lib.syscall(Sys.getitimer, 1, 0, 0) == err(.INVAL)); // 66: not the real-time timer
+    expect(lib.syscall(Sys.getitimer, 0, KERNEL_PTR, 0) == err(.FAULT)); // 67
+    expect(lib.syscall6(Sys.setitimer, 1, @intFromPtr(&tv), 0, 0, 0, 0) == err(.INVAL)); // 68
+    expect(lib.syscall6(Sys.setitimer, 0, KERNEL_PTR, 0, 0, 0, 0) == err(.FAULT)); // 69
+    expect(lib.syscall6(Sys.setitimer, 0, @intFromPtr(&tv), KERNEL_PTR, 0, 0, 0) == err(.FAULT)); // 70
+    tv.value.usec = -1;
+    expect(lib.syscall6(Sys.setitimer, 0, @intFromPtr(&tv), 0, 0, 0, 0) == err(.INVAL)); // 71: a negative time
+    expect(lib.syscall(Sys.alarm, 0, 0, 0) == 0); // 72: nothing was set, so nothing was left
+
     lib.exit(0);
 }

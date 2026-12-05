@@ -90,6 +90,16 @@ const Bounce = struct {
 /// `AT_FDCWD` as a system call argument.
 const CWD: u64 = @bitCast(@as(i64, abi.AT_FDCWD));
 
+/// A descriptor argument as Linux reads it: an `int`, the low 32 bits of
+/// the register, the rest ignored. C libraries pass one that way: glibc
+/// puts `AT_FDCWD` in with a 32-bit move (`mov $0xffffff9c, %edi`), which
+/// leaves the upper half zero; read whole, that is no descriptor at all
+/// (busybox's `stat` and `ls` failed with `EBADF` on every relative path).
+/// Negative ones come out as numbers no descriptor has.
+fn fdArg(v: u64) u64 {
+    return @bitCast(@as(i64, @as(i32, @bitCast(@as(u32, @truncate(v))))));
+}
+
 /// A path a program gave, made absolute and plain (`vfs.normalize`):
 /// relative to the process's working directory, or to the directory a
 /// descriptor is open on, unless it starts with a slash. It lives in heap
@@ -98,6 +108,10 @@ const CWD: u64 = @bitCast(@as(i64, abi.AT_FDCWD));
 const Path = struct {
     storage: []u8,
     text: []const u8,
+    /// The last part of the path as the program gave it, before symbolic
+    /// links were followed: the name `execve` gives a process, as Linux's
+    /// `comm` does.
+    plain_name: []const u8 = &.{},
     /// The program ended it with a slash: it has to name a directory.
     directory_wanted: bool,
 
@@ -171,7 +185,8 @@ const Path = struct {
         } };
     }
 
-    fn fromFollowing(dirfd: u64, ptr: u64, follow_last: bool) Result {
+    fn fromFollowing(dirfd_arg: u64, ptr: u64, follow_last: bool) Result {
+        const dirfd = fdArg(dirfd_arg);
         const p = thread.current().process orelse return .{ .fail = err(.NOSYS) };
         const storage = getPathBuffer() orelse return .{ .fail = err(.NOMEM) };
         const raw_buf = storage[0..abi.PATH_MAX];
@@ -202,7 +217,8 @@ const Path = struct {
                 else => |other| vfsError(other),
             };
             if (!reach.allows(text)) break :blk err(.NOENT);
-            return .{ .path = .{ .storage = storage, .text = text, .directory_wanted = directory_wanted } };
+            const plain_name = if (std.mem.lastIndexOfScalar(u8, plain, '/')) |i| plain[i + 1 ..] else plain;
+            return .{ .path = .{ .storage = storage, .text = text, .plain_name = plain_name, .directory_wanted = directory_wanted } };
         };
         putPathBuffer(storage);
         return .{ .fail = fail };
@@ -401,7 +417,8 @@ fn socketNetAllows(of: *OpenFile, action: u32, addr: u32, port: u16) bool {
 
 /// The rights of descriptor `fd` of the calling process (`proc.Rights`);
 /// all of them for one that is not open (the call says `EBADF` itself).
-fn rightsOf(fd: u64) proc.Rights {
+fn rightsOf(fd_arg: u64) proc.Rights {
+    const fd = fdArg(fd_arg);
     const p = thread.current().process orelse return .all;
     const held = p.files_lock.acquire();
     defer p.files_lock.release(held);
@@ -580,7 +597,7 @@ fn sysExecve(f: *arch.Frame, dirfd: u64, ptr: u64, argv: u64, envp: u64) u64 {
         .fail => |e| return e,
     };
     defer env.deinit();
-    proc.execve(f, given.text, args.items(), env.items()) catch |e| return switch (e) {
+    proc.execve(f, given.text, given.plain_name, args.items(), env.items()) catch |e| return switch (e) {
         error.FileNotFound => err(.NOENT),
         error.OutOfMemory, error.TooLarge => err(.NOMEM),
         error.ArgumentsTooLong => err(.@"2BIG"),
@@ -1054,7 +1071,7 @@ fn sysWrite(fd: u64, ptr: u64, count: u64) u64 {
             .console => {},
             .pty_master, .pty_slave => return ptyWrite(of, ptr, @min(count, abi.MAX_RW_COUNT)),
             .pipe_write, .pipe_both => return pipeWrite(of, ptr, @min(count, abi.MAX_RW_COUNT)),
-            .null_device, .random_device => {
+            .null_device, .zero_device, .random_device => {
                 // Thrown away unread; only an address outside user space is refused.
                 const len = @min(count, abi.MAX_RW_COUNT);
                 return if (user_range.valid(ptr, len)) len else err(.FAULT);
@@ -1528,7 +1545,8 @@ fn sysSetTidAddress(ptr: u64) u64 {
 /// reference taken for the caller, who gives it back with `putFile`; null
 /// if `fd` is out of range, not open, or the thread has no process. The
 /// reference keeps the file there while another thread closes the descriptor.
-fn getFile(fd: u64) ?*OpenFile {
+fn getFile(fd_arg: u64) ?*OpenFile {
+    const fd = fdArg(fd_arg);
     const p = thread.current().process orelse return null;
     const held = p.files_lock.acquire();
     defer p.files_lock.release(held);
@@ -1541,7 +1559,8 @@ fn getFile(fd: u64) ?*OpenFile {
 /// `getFile` of a descriptor that has the right `right` (`lacks`): null
 /// also if it lacks it. The table's lock taken once for both (a `read`
 /// took it twice, which its threads met at: `rightsOf`, then `getFile`).
-fn getFileWith(fd: u64, comptime right: []const u8) ?*OpenFile {
+fn getFileWith(fd_arg: u64, comptime right: []const u8) ?*OpenFile {
+    const fd = fdArg(fd_arg);
     const p = thread.current().process orelse return null;
     const held = p.files_lock.acquire();
     defer p.files_lock.release(held);
@@ -1971,6 +1990,7 @@ fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
         .file => if (!of.readable) return err(.BADF),
         .pipe_read, .pipe_both => return pipeRead(of, ptr, @min(count, abi.MAX_RW_COUNT)),
         .null_device => return 0,
+        .zero_device => return zeroRead(ptr, count),
         .random_device => return sysGetRandom(ptr, count),
         .directory => return err(.ISDIR),
         .eventfd => return eventFdRead(of, ptr, count),
@@ -2090,6 +2110,7 @@ fn named(path: []const u8) Named {
     const fs_kind = vfs.kindOf(path);
     if (fs_kind.kind == .symlink) return .symlink;
     if (std.mem.eql(u8, path, "/dev/null")) return .{ .device = .null_device };
+    if (std.mem.eql(u8, path, "/dev/zero")) return .{ .device = .zero_device };
     if (std.mem.eql(u8, path, "/dev/urandom") or std.mem.eql(u8, path, "/dev/random")) return .{ .device = .random_device };
     if (std.mem.eql(u8, std.mem.trimEnd(u8, path, "/"), "/dev")) return .directory;
     if (std.mem.eql(u8, path, "/dev/ptmx")) return .ptmx;
@@ -2143,6 +2164,12 @@ fn procEntry(path: []const u8) ?Named {
     const first = rest[0 .. slash orelse rest.len];
     const pid: u64 = if (std.mem.eql(u8, first, "self")) p.pid else std.fmt.parseInt(u64, first, 10) catch {
         if (slash == null) if (procfs.find(first, false)) |file| return .{ .generated = .{ .file = file, .pid = 0 } };
+        // "/proc/sys/..." and "/proc/net/..." (`procfs.findProc`).
+        if (procfs.findProc(std.mem.trimEnd(u8, path, "/"))) |entry| return switch (entry) {
+            .none => .none,
+            .directory => .directory,
+            .file => |f| .{ .generated = .{ .file = f, .pid = 0 } },
+        };
         return .none;
     };
     if (pid != p.pid) {
@@ -2296,7 +2323,9 @@ fn fileStat(node: *const vfs.Node, st: *abi.Stat) void {
     st.* = .{};
     st.mode = abi.S.IFREG | @as(u32, vfs.modeOfNode(node) orelse if (vfs.isWritable(node)) 0o644 else 0o555);
     st.size = @intCast(size);
-    st.blocks = @intCast((size + 511) / 512);
+    // Blocks of 512 bytes the file takes, as Linux counts them: whole
+    // blocks of the filesystem's (here, its 4 KiB page), none when empty.
+    st.blocks = @intCast(if (size == 0) 0 else (size + 4095) / 4096 * 8);
     st.blksize = 4096;
     st.nlink = 1;
     // Two files are the same file if these two are equal: a dynamic
@@ -2316,7 +2345,7 @@ fn statOfMeta(size: u64, m: *const vfs.Meta, st: *abi.Stat) void {
     st.* = .{};
     st.mode = abi.S.IFREG | @as(u32, m.mode);
     st.size = @intCast(size);
-    st.blocks = @intCast((size + 511) / 512);
+    st.blocks = @intCast(if (size == 0) 0 else (size + 4095) / 4096 * 8); // as `fileStat`
     st.blksize = 4096;
     st.dev = 1;
     st.ino = m.ino;
@@ -3028,13 +3057,14 @@ fn extraEntries(dir: []const u8) []const ListEntry {
     }
     if (std.mem.eql(u8, dir, "/dev")) return &.{
         .{ .name = "null", .type = abi.DT.CHR },
+        .{ .name = "zero", .type = abi.DT.CHR },
         .{ .name = "urandom", .type = abi.DT.CHR },
         .{ .name = "random", .type = abi.DT.CHR },
         .{ .name = "ptmx", .type = abi.DT.CHR },
         .{ .name = "tty", .type = abi.DT.CHR },
         .{ .name = "pts", .type = DIR },
     };
-    if (std.mem.eql(u8, dir, "/proc")) return &.{ .{ .name = "self", .type = DIR }, .{ .name = "meminfo", .type = REG }, .{ .name = "cpuinfo", .type = REG }, .{ .name = "syscalls", .type = REG }, .{ .name = "lockstat", .type = REG }, .{ .name = "mounts", .type = REG } };
+    if (std.mem.eql(u8, dir, "/proc")) return &.{ .{ .name = "self", .type = DIR }, .{ .name = "stat", .type = REG }, .{ .name = "meminfo", .type = REG }, .{ .name = "cpuinfo", .type = REG }, .{ .name = "syscalls", .type = REG }, .{ .name = "lockstat", .type = REG }, .{ .name = "mounts", .type = REG }, .{ .name = "sys", .type = DIR }, .{ .name = "net", .type = DIR } };
     // A thread's directory, `/proc/<pid>/task/<tid>`.
     if (named(dir) == .directory and std.mem.indexOf(u8, dir, "/task/") != null) return &.{ .{ .name = "comm", .type = REG }, .{ .name = "stat", .type = REG } };
     if (named(dir) == .directory and std.mem.endsWith(u8, dir, "/task")) return &.{};
@@ -3245,7 +3275,7 @@ fn statFd(fd: u64, st: *abi.Stat) ?u64 {
             st.mode = abi.S.IFIFO | 0o600;
             st.blksize = kpipe.SIZE;
         },
-        .null_device, .random_device => st.* = deviceStat(),
+        .null_device, .zero_device, .random_device => st.* = deviceStat(),
         .directory => st.* = directoryStat(of.path),
         // No file of any kind: what Linux says of its anonymous files.
         .eventfd, .epoll, .signalfd, .inotify => st.mode = 0o600,
@@ -3346,7 +3376,7 @@ fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
         },
         3 => { // F_GETFL
             const access: u64 = switch (of.kind) {
-                .console, .null_device, .random_device, .eventfd, .socket, .pty_master, .pty_slave => abi.O.RDWR,
+                .console, .null_device, .zero_device, .random_device, .eventfd, .socket, .pty_master, .pty_slave => abi.O.RDWR,
                 .epoll, .signalfd, .inotify => abi.O.RDONLY,
                 .file => (if (!of.readable) @as(u64, abi.O.WRONLY) else if (of.writable) @as(u64, abi.O.RDWR) else abi.O.RDONLY) |
                     (if (of.append) @as(u64, abi.O.APPEND) else 0),
@@ -3482,6 +3512,38 @@ fn sysClose(fd: u64) u64 {
     const told: u64 = if (of.kind == .file and of.writable) (if (vfs.flush(&of.node)) |_| 0 else |e| vfsError(e)) else 0;
     putFile(of); // the descriptor's reference; a call in flight keeps its own
     return told;
+}
+
+/// `close_range(first, last, flags)`: close every descriptor from `first`
+/// to `last` (both `unsigned int`; `~0` for all from `first` on), as
+/// `close` would, the ones not open skipped; with `CLOSE_RANGE_CLOEXEC`
+/// mark them close-on-exec instead. glibc's `closefrom` is this, and
+/// tmux closes what it inherited with it when it becomes a server.
+/// `CLOSE_RANGE_UNSHARE` asks for the table to be the caller's own
+/// first, which it is unless the process has other threads: then
+/// `EINVAL`, as the threads of a MyOS process share one table. `EINVAL`
+/// for `first` after `last` or other flags.
+fn sysCloseRange(first_arg: u64, last_arg: u64, flags: u64) u64 {
+    const first: u32 = @truncate(first_arg);
+    const last: u32 = @truncate(last_arg);
+    if (flags & ~@as(u64, abi.CLOSE_RANGE.UNSHARE | abi.CLOSE_RANGE.CLOEXEC) != 0 or first > last) return err(.INVAL);
+    const p = thread.current().process orelse return err(.BADF);
+    if (flags & abi.CLOSE_RANGE.UNSHARE != 0 and @atomicLoad(u32, &p.thread_count, .acquire) > 1) return err(.INVAL);
+    const end: u64 = @min(@as(u64, last) + 1, p.files.len);
+    if (flags & abi.CLOSE_RANGE.CLOEXEC != 0) {
+        const held = p.files_lock.acquire();
+        defer p.files_lock.release(held);
+        var fd: u64 = first;
+        while (fd < end) : (fd += 1) {
+            if (p.files[fd] != null) p.fd_info[fd].cloexec = true;
+        }
+        return 0;
+    }
+    // One at a time, as `close` does each: closing may wait (a socket
+    // that lingers), which it must not with the table's lock held.
+    var fd: u64 = first;
+    while (fd < end) : (fd += 1) _ = sysClose(fd);
+    return 0;
 }
 
 /// Copy a value of type `T` from the user address `ptr`, or null if it
@@ -3708,7 +3770,7 @@ fn pollState(of: *OpenFile, events: i16) i16 {
             if (st.hung_up) r |= abi.POLL.HUP;
             return r;
         },
-        .null_device, .random_device => return events & (abi.POLL.IN | abi.POLL.OUT),
+        .null_device, .zero_device, .random_device => return events & (abi.POLL.IN | abi.POLL.OUT),
         .directory => return events & abi.POLL.IN,
         // A file can always be read.
         .file => return events & (abi.POLL.IN | abi.POLL.OUT),
@@ -3898,6 +3960,33 @@ fn sysSignalfd(fd: u64, mask_ptr: u64, size: u64, flags: u64) u64 {
     };
 }
 
+/// The record `read` of a signalfd gives for one taken signal: a child's
+/// end (`SIGCHLD` from the kernel) has its own layout: who, and its
+/// status where the others have a value. Its own function, not inlined:
+/// the layouts' temporaries stay out of the frame that waits for the next
+/// signal.
+noinline fn signalfdRecord(sig: u32, info: signal.SigInfo) abi.SignalfdSiginfo {
+    return if (sig == abi.SIGCHLD and info.code > 0) .{
+        .signo = sig,
+        .errno = info.errno,
+        .code = info.code,
+        .pid = std.mem.readInt(u32, info.fields[0..4], .little),
+        .uid = std.mem.readInt(u32, info.fields[4..8], .little),
+        .status = std.mem.readInt(i32, info.fields[8..12], .little),
+        .utime = std.mem.readInt(u64, info.fields[16..24], .little),
+        .stime = std.mem.readInt(u64, info.fields[24..32], .little),
+    } else .{
+        .signo = sig,
+        .errno = info.errno,
+        .code = info.code,
+        .pid = std.mem.readInt(u32, info.fields[0..4], .little),
+        .uid = std.mem.readInt(u32, info.fields[4..8], .little),
+        .int = std.mem.readInt(i32, info.fields[8..12], .little),
+        .ptr = std.mem.readInt(u64, info.fields[8..16], .little),
+        .addr = std.mem.readInt(u64, info.fields[0..8], .little),
+    };
+}
+
 /// `read` of a signalfd: a record for each pending signal of its set, as
 /// many as fit; waits for one unless the file is non-blocking.
 fn signalfdRead(of: *OpenFile, ptr: u64, len: u64) u64 {
@@ -3916,16 +4005,7 @@ fn signalfdRead(of: *OpenFile, ptr: u64, len: u64) u64 {
         while (done + RECORD <= len) {
             const got = signal.take(t, p, mask) orelse break;
             const info = got.info orelse signal.SigInfo.fromProcess(got.sig, signal.SI.KERNEL, 0, 0);
-            const rec: abi.SignalfdSiginfo = .{
-                .signo = got.sig,
-                .errno = info.errno,
-                .code = info.code,
-                .pid = std.mem.readInt(u32, info.fields[0..4], .little),
-                .uid = std.mem.readInt(u32, info.fields[4..8], .little),
-                .int = std.mem.readInt(i32, info.fields[8..12], .little),
-                .ptr = std.mem.readInt(u64, info.fields[8..16], .little),
-                .addr = std.mem.readInt(u64, info.fields[0..8], .little),
-            };
+            const rec = signalfdRecord(got.sig, info);
             if (!toUser(ptr + done, rec)) return if (done == 0) err(.FAULT) else done;
             done += RECORD;
         }
@@ -5967,6 +6047,85 @@ fn sysGetTimeOfDay(tv: u64) u64 {
     return if (toUser(tv, value)) 0 else err(.FAULT);
 }
 
+/// The time of an `itimerval` as whole timer ticks, rounded up (a timer
+/// is counted in ticks, and what is set is never nothing), or `EINVAL`
+/// for a negative time. A time too far off is clamped, as good as
+/// forever.
+fn itimerTicksOf(tv: abi.TimeVal) union(enum) { ticks: u64, fail: u64 } {
+    if (tv.sec < 0 or tv.usec < 0 or tv.usec >= 1_000_000) return .{ .fail = err(.INVAL) }; // as Linux
+    const sec: u64 = @intCast(tv.sec);
+    if (sec > std.math.maxInt(u64) / 1_000_000 / 2) return .{ .ticks = std.math.maxInt(u64) / 1_000_000 / 2 };
+    const us = sec * 1_000_000 + @as(u64, @intCast(tv.usec));
+    const per_tick_us = timer.NS_PER_TICK / 1_000;
+    return .{ .ticks = (us + per_tick_us - 1) / per_tick_us };
+}
+
+/// The ticks of a timer as the time of an `itimerval`: whole ticks only,
+/// a tick being 10 ms.
+fn itimerTimeValOf(ticks: u64) abi.TimeVal {
+    const us = ticks * (timer.NS_PER_TICK / 1_000);
+    return .{ .sec = @intCast(us / 1_000_000), .usec = @intCast(us % 1_000_000) };
+}
+
+/// The state of an alarm as an `itimerval`.
+fn itimerValOf(state: proc.AlarmState) abi.ITimerVal {
+    return .{
+        .interval = itimerTimeValOf(state.interval),
+        .value = itimerTimeValOf(state.left),
+    };
+}
+
+/// `getitimer(which, curr_value)`: the real-time alarm of the calling
+/// process as it stands. `EINVAL` for the virtual and profile timers,
+/// which are not kept.
+fn sysGetitimer(which: u64, ptr: u64) u64 {
+    if (which != abi.ITIMER.REAL) return err(.INVAL);
+    const p = thread.current().process orelse return err(.NOSYS);
+    return if (toUser(ptr, itimerValOf(proc.setAlarm(p, null)))) 0 else err(.FAULT);
+}
+
+/// `alarm(seconds)`: the real-time alarm of the calling process, one
+/// shot, in place of what was set; sends `SIGALRM` when it goes off
+/// (`seconds` 0 takes it away). Returns the seconds that were left.
+fn sysAlarm(seconds: u64) u64 {
+    const p = thread.current().process orelse return err(.NOSYS);
+    const new: proc.AlarmState = if (seconds == 0)
+        .{ .left = 0, .interval = 0 }
+    else blk: {
+        const most = std.math.maxInt(u64) / timer.HZ;
+        break :blk .{ .left = @min(seconds, most) * timer.HZ, .interval = 0 };
+    };
+    return proc.setAlarm(p, new).left / timer.HZ;
+}
+
+/// `setitimer(which, new_value, old_value)`: the real-time alarm of the
+/// calling process set to `new_value` (a `SIGALRM` at `it_value`, and
+/// one every `it_interval` after it), and the alarm it replaces at
+/// `old_value`, if given, before anything is set. No time left cancels
+/// the alarm, whatever the interval; no interval after the first makes
+/// it one shot. `EINVAL` for the virtual and profile timers, which are
+/// not kept.
+fn sysSetitimer(which: u64, new_ptr: u64, old_ptr: u64) u64 {
+    if (which != abi.ITIMER.REAL) return err(.INVAL);
+    const p = thread.current().process orelse return err(.NOSYS);
+    const nv = fromUser(abi.ITimerVal, new_ptr) orelse return err(.FAULT);
+    const interval = switch (itimerTicksOf(nv.interval)) {
+        .ticks => |t| t,
+        .fail => |e| return e,
+    };
+    const value = switch (itimerTicksOf(nv.value)) {
+        .ticks => |t| t,
+        .fail => |e| return e,
+    };
+    const before = proc.setAlarm(p, null);
+    if (old_ptr != 0 and !toUser(old_ptr, itimerValOf(before))) return err(.FAULT);
+    _ = proc.setAlarm(p, if (value == 0)
+        .{ .left = 0, .interval = 0 }
+    else
+        .{ .left = value, .interval = if (interval == 0) 0 else interval });
+    return 0;
+}
+
 /// Below this much time left, a sleep gives the CPU away with `yield`
 /// until its deadline instead of sleeping a timer tick (10 ms), which
 /// would overshoot by most of a tick: runtimes sleep for microseconds
@@ -6271,7 +6430,9 @@ fn sysSetpriority(which: u64, who: u64, prio: u64) u64 {
 
 /// The thread a scheduling call is about: `tid` 0 is the caller, anything
 /// else must be a thread of the calling process (`ESRCH`; Linux also
-/// reaches other processes' threads: a task in `docs/todo.md`).
+/// reaches other processes' threads: a task in `docs/todo.md`. The one
+/// done is `sched_getaffinity`, which reads another process's task too,
+/// as `taskset -p` of another shell needs).
 fn schedTarget(tid: u64) ?u64 {
     const p = thread.current().process orelse return err(.NOSYS);
     if (tid != 0 and !proc.hasThread(p, tid)) return err(.SRCH);
@@ -6344,12 +6505,13 @@ fn sysSetpgid(pid: u64, pgid: u64) u64 {
     return 0;
 }
 
-/// `sched_getaffinity`: the CPUs the thread may run on, of those that are
-/// up. Runtimes count the bits to learn how many CPUs they may use.
-/// Returns the bytes written (8); `EINVAL` if the buffer is smaller.
-fn sysSchedGetAffinity(tid: u64, size: u64, ptr: u64) u64 {
+/// `sched_getaffinity`: the CPUs the thread `tid` of `p` may run on, of
+/// those that are up. Runtimes count the bits to learn how many CPUs they
+/// may use. Returns the bytes written (8); `EINVAL` if the buffer is
+/// smaller.
+fn sysSchedGetAffinity(p: *proc.Process, tid: u64, size: u64, ptr: u64) u64 {
     if (size < 8) return err(.INVAL);
-    const kept = proc.threadAffinity(thread.current().process.?, tid, null) orelse return err(.SRCH);
+    const kept = proc.threadAffinity(p, tid, null) orelse return err(.SRCH);
     return if (toUser(ptr, kept & cpusUp())) 8 else err(.FAULT);
 }
 
@@ -6363,6 +6525,21 @@ fn sysGetRandom(ptr: u64, count: u64) u64 {
     while (done < len) {
         const part = chunk[0..@intCast(@min(CHUNK, len - done))];
         random.bytes(part);
+        uaccess.copyToUser(ptr + done, part) catch return if (done == 0) err(.FAULT) else done;
+        done += part.len;
+    }
+    return done;
+}
+
+/// A read of `/dev/zero`: `count` zero bytes (at most `MAX_RW_COUNT`), or
+/// as many as went in before a fault; `EFAULT` if none did.
+fn zeroRead(ptr: u64, count: u64) u64 {
+    const len = @min(count, abi.MAX_RW_COUNT);
+    if (!user_range.valid(ptr, len)) return err(.FAULT);
+    const zeros: [CHUNK]u8 = @splat(0);
+    var done: u64 = 0;
+    while (done < len) {
+        const part = zeros[0..@intCast(@min(CHUNK, len - done))];
         uaccess.copyToUser(ptr + done, part) catch return if (done == 0) err(.FAULT) else done;
         done += part.len;
     }
@@ -7024,6 +7201,9 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.dup2 => sysDup2(f.rdi, f.rsi, false, false),
         Sys.dup3 => sysDup3(f.rdi, f.rsi, f.rdx),
         Sys.nanosleep => sysSleep(abi.CLOCK.MONOTONIC, false, f.rdi, f.rsi),
+        Sys.getitimer => sysGetitimer(f.rdi, f.rsi),
+        Sys.alarm => sysAlarm(f.rdi),
+        Sys.setitimer => sysSetitimer(f.rdi, f.rsi, f.rdx),
         Sys.clock_nanosleep => sysClockNanosleep(f),
         Sys.clock_gettime => sysClockGetTime(f.rdi, f.rsi),
         Sys.gettimeofday => sysGetTimeOfDay(f.rdi),
@@ -7059,6 +7239,7 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.myos_socket_net => sysSocketNet(f.rdi, f.rsi, f.rdx),
         Sys.myos_view => sysView(f.rdi, f.rsi),
         Sys.clone3 => sysClone3(f),
+        Sys.close_range => sysCloseRange(f.rdi, f.rsi, f.rdx),
         Sys.sched_setaffinity => sysSchedSetAffinity(f.rdi, f.rsi, f.rdx),
         Sys.sched_getscheduler => sysSchedPolicy(.get_policy, f),
         Sys.sched_getparam => sysSchedPolicy(.get_param, f),
@@ -7225,8 +7406,14 @@ fn sysGroups(number: u64, a: u64, b: u64) u64 {
 }
 
 fn sysSchedGetAffinityChecked(pid: u64, len: u64, mask: u64) u64 {
-    if (schedTarget(pid)) |e| return e;
-    return sysSchedGetAffinity(pid, len, mask);
+    const me = thread.current().process orelse return err(.NOSYS);
+    if (pid == 0 or proc.hasThread(me, pid)) return sysSchedGetAffinity(me, pid, len, mask);
+    // As Linux allows, and another process's `taskset -p` needs: a task
+    // of another process, found by its ID (a process by its ID, its
+    // first thread's). Setting stays the caller's own.
+    const target = proc.findRetained(pid) orelse return err(.SRCH);
+    defer proc.release(target);
+    return sysSchedGetAffinity(target, pid, len, mask);
 }
 
 /// `getrandom`: GRND_NONBLOCK, GRND_RANDOM, GRND_INSECURE: the generator

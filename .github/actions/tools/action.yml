@@ -113,7 +113,7 @@ runs:
       uses: actions/cache/restore@v6
       with:
         path: tests/fixtures/bin
-        key: fixtures-${{ hashFiles('tests/fixtures/src/**', 'tests/fixtures/build.sh', 'tests/fixtures/zig-link', 'tools.versions') }}
+        key: fixtures-${{ hashFiles('tests/fixtures/src/**', 'tests/fixtures/debian/**', 'tests/fixtures/build.sh', 'tests/fixtures/zig-link', 'tools.versions') }}
         lookup-only: ${{ inputs.lookup-only }}
         fail-on-cache-miss: ${{ inputs.lookup-only != 'true' }}
 

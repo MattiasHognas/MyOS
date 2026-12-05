@@ -104,6 +104,7 @@ const filemap = @import("filemap.zig");
 const pty = @import("pty.zig");
 const vm_regions = @import("vm_regions.zig");
 const timer = @import("timer.zig");
+const ipi = @import("../arch/x86_64/ipi.zig");
 const signal = @import("signal.zig");
 const vdso = @import("vdso.zig");
 const abi = @import("abi");
@@ -254,6 +255,12 @@ pub const Process = struct {
     entry_rsp: u64 = STACK_TOP_MAX,
     /// Heap-allocated copy of the name the process was spawned with.
     name: []const u8,
+    /// The last part of the path `execve` was given (the name a symbolic
+    /// link is called by), as Linux's `comm` gives it (`/proc/<pid>/comm`
+    /// and `stat`, and so what `ps` shows). Empty until one ran, and for
+    /// a process that never ran one; `/proc/self/exe` links to `name`,
+    /// the program file itself, not to this.
+    exec_name: []const u8 = &.{},
     /// Its arguments as `/proc/<pid>/cmdline` gives them, each ending in a
     /// NUL; on the heap (empty for a structure that never ran). Replaced by
     /// `execve` under `files_lock`.
@@ -356,6 +363,10 @@ pub const Process = struct {
     /// The signal that ended the process, 0 if it ended by itself or by
     /// the kernel without one: what `wait4` reports.
     term_signal: std.atomic.Value(u32) = .init(0),
+    /// Its real-time interval timer (`alarm`, `setitimer`'s
+    /// `ITIMER_REAL`), which sends it `SIGALRM`. Kept across `execve`,
+    /// not given to a child.
+    alarm: AlarmTimer = .{},
     /// CPU time (TSC cycles) of its threads that have ended, and of its
     /// children that were waited for, with theirs; the largest memory one
     /// of those children had (pages). For `getrusage`. Under the tree lock.
@@ -836,6 +847,21 @@ fn reparentChildren(p: *Process) ?*Process {
     return gone;
 }
 
+/// The `siginfo` of the signal `sig` (`SIGCHLD`, mostly) a parent is sent
+/// when its child `p` ends with status `code`, as Linux fills it in
+/// (`do_notify_parent`): `si_code` `CLD_EXITED` with the status, or
+/// `CLD_KILLED` with the signal that ended it; the child's process ID and
+/// real user. Programs that wait for children on a signalfd look at it:
+/// `script` collects its child only for `CLD_EXITED` or `CLD_KILLED`.
+/// (The times it ran, `si_utime` and `si_stime`, are left 0.)
+fn childInfo(p: *const Process, sig: u32, code: u64) signal.SigInfo {
+    const term = p.term_signal.load(.acquire);
+    var info = signal.SigInfo.fromProcess(sig, if (term != 0) abi.CLD.KILLED else abi.CLD.EXITED, @intCast(p.pid), p.cred.uid[Cred.REAL]);
+    const status: i32 = if (term != 0) @intCast(term & 0x7F) else @intCast(code & 0xFF);
+    std.mem.writeInt(i32, info.fields[8..12], status, .little);
+    return info;
+}
+
 /// Terminate the current process with exit status `code` (0-255; the
 /// `exit_group` syscall masks it, as on Linux), all its threads with it.
 ///
@@ -852,6 +878,7 @@ pub fn exit(code: u64) noreturn {
     const me = thread.current();
     const p = me.process.?;
     if (p.killed.swap(true, .acq_rel)) die(); // another thread got there first
+    stopAlarm(p); // its timer is in the process, which goes
 
     // The other threads: each ends as soon as it comes through the kernel.
     tree_lock.take();
@@ -888,7 +915,7 @@ pub fn exit(code: u64) noreturn {
     // A zombie in its parent's list until the parent collects it.
     if (p.parent) |parent| {
         _ = parent.children_changed.wakeAll();
-        if (p.exit_signal != 0) signal.sendProcessLocked(parent, p.exit_signal);
+        if (p.exit_signal != 0) signal.sendLocked(parent, null, p.exit_signal, childInfo(p, p.exit_signal, code)) catch {};
     }
     if (p == init_process) init_process = null;
     tree_lock.drop();
@@ -978,6 +1005,94 @@ pub fn setForeground(p: ?*Process) ?*Process {
     const before = foreground;
     foreground = p;
     return before;
+}
+
+/// A process's real-time interval timer (`ITIMER_REAL`): due at a tick,
+/// then every `interval` ticks if that is not 0, each time sending the
+/// process `SIGALRM`. Under the tree lock, which its callback (in the
+/// timer interrupt) takes to send, as the terminal's Ctrl+C does.
+/// `stopAlarm` waits for the callback before the process goes: the timer
+/// is in the process.
+pub const AlarmTimer = struct {
+    timer: timer.Timer = .{ .callback = alarmFired },
+    /// Ticks between expirations after the first; 0: once.
+    interval: u64 = 0,
+    /// Each setting's number; a firing of an older one (taken out of the
+    /// timer queue just before it was set again) does nothing. In the
+    /// timer's `context` while armed.
+    setting: u64 = 0,
+    /// Armed, or taken out of the queue and not yet done with: the
+    /// callback may still touch the process. Cleared by the callback as
+    /// the last thing it does under the lock, or where a `cancel` took the
+    /// timer out of the queue.
+    outstanding: std.atomic.Value(bool) = .init(false),
+    /// The process is ending: no more firings.
+    stopping: bool = false,
+};
+
+fn alarmFired(t: *timer.Timer) void {
+    const a: *AlarmTimer = @fieldParentPtr("timer", t);
+    const p: *Process = @fieldParentPtr("alarm", a);
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    if (a.stopping) {
+        a.outstanding.store(false, .release);
+    } else if (t.context != a.setting) {
+        // Set again meanwhile: armed for the new setting, or stopped.
+        if (!t.armed) a.outstanding.store(false, .release);
+    } else {
+        signal.sendProcessLocked(p, signal.SIG.ALRM);
+        if (a.interval != 0) timer.add(t, a.interval) else a.outstanding.store(false, .release);
+    }
+}
+
+/// What is left of a process's alarm and its interval, in ticks (0: not
+/// set).
+pub const AlarmState = struct { left: u64, interval: u64 };
+
+/// Set the alarm of `p` (the caller's) to go off in `new.left` ticks (0:
+/// stop it) and every `new.interval` ticks after (null: only look);
+/// returns what it was.
+pub fn setAlarm(p: *Process, new: ?AlarmState) AlarmState {
+    const a = &p.alarm;
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    const before: AlarmState = .{
+        .left = if (a.timer.armed) @max(a.timer.deadline -| timer.now(), 1) else 0,
+        .interval = a.interval,
+    };
+    const set = new orelse return before;
+    a.setting += 1;
+    if (timer.cancel(&a.timer)) a.outstanding.store(false, .release);
+    a.interval = set.interval;
+    if (set.left != 0) {
+        a.timer.context = a.setting;
+        a.outstanding.store(true, .release);
+        timer.add(&a.timer, set.left);
+    }
+    return before;
+}
+
+/// Stop the alarm of `p` for good, waiting for its callback if that has
+/// started: the process is ending. No lock held.
+fn stopAlarm(p: *Process) void {
+    const a = &p.alarm;
+    {
+        const held = tree_lock.acquire();
+        defer tree_lock.release(held);
+        a.stopping = true;
+        if (timer.cancel(&a.timer)) a.outstanding.store(false, .release);
+    }
+    // A callback under way finds `stopping` and says it is done. With
+    // interrupts off this waits doing other CPUs' requests meanwhile
+    // (`ipi.zig`), as `timer.WakeTimer.finish` does.
+    while (a.outstanding.load(.acquire)) {
+        ipi.poll();
+        std.atomic.spinLoopHint();
+    }
+    // Its release of the lock is the last it touches of the process.
+    const held = tree_lock.acquire();
+    tree_lock.release(held);
 }
 
 /// Send `sig` to the foreground: the terminal's foreground process group,
@@ -1734,6 +1849,12 @@ pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signa
     errdefer heap.allocator.destroy(child.signal_actions);
     child.cmdline = try heap.allocator.dupe(u8, parent.cmdline);
     errdefer heap.allocator.free(child.cmdline);
+    if (parent.exec_name.len != 0) {
+        child.exec_name = try heap.allocator.dupe(u8, parent.exec_name);
+    }
+    // At the top level, so it also covers the errors below it (an errdefer
+    // inside a block only covers errors returned from that block).
+    errdefer if (child.exec_name.len != 0) heap.allocator.free(child.exec_name);
     {
         const held = parent.signal_lock.acquire();
         defer parent.signal_lock.release(held);
@@ -2002,6 +2123,9 @@ pub fn release(p: *Process) void {
     if (p.net) |g| releaseNetGrant(g);
     if (p.signal_actions != &none_set) heap.allocator.destroy(p.signal_actions);
     heap.allocator.free(p.cmdline);
+    if (p.exec_name.len != 0) {
+        heap.allocator.free(p.exec_name);
+    }
     heap.allocator.free(p.name);
     heap.allocator.destroy(p);
 }
@@ -2445,20 +2569,20 @@ fn checkExecutable(node: *const vfs.Node) error{AccessDenied}!void {
 /// handlers go back to the default (ignored signals stay ignored), the
 /// alternate stack, FS and GS base and extended state are cleared, and a
 /// parent waiting in `vfork` goes on.
-pub fn execve(frame: *arch_syscall.Frame, path: []const u8, argv: []const []const u8, envp: []const []const u8) ExecError!void {
+pub fn execve(frame: *arch_syscall.Frame, path: []const u8, name: []const u8, argv: []const []const u8, envp: []const []const u8) ExecError!void {
     const me = thread.current();
     const p = me.process.?;
     const file = readProgram(path, argv) catch |e| return e;
     defer heap.allocator.free(file.image);
     defer if (file.argv_storage) |a| heap.allocator.free(a);
     defer if (file.argv) |a| heap.allocator.free(a);
-    return loadAndRun(frame, p, me, &file, path, argv, envp);
+    return loadAndRun(frame, p, me, &file, path, name, argv, envp);
 }
 
 /// `execve` once the program is read: built into an image and run. Not
 /// inlined: the image is large, and `execve`'s frame is on the stack while
 /// the program is looked up (deep, through links and the image's tar).
-noinline fn loadAndRun(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread, file: *const ProgramFile, path: []const u8, argv: []const []const u8, envp: []const []const u8) ExecError!void {
+noinline fn loadAndRun(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread, file: *const ProgramFile, path: []const u8, name: []const u8, argv: []const []const u8, envp: []const []const u8) ExecError!void {
     const run_argv = if (file.argv) |a| a else argv;
     const run_path = file.run_path orelse path;
 
@@ -2479,7 +2603,7 @@ noinline fn loadAndRun(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thre
         else => error.NotExecutable,
     };
     errdefer img.destroy();
-    return execWith(frame, p, me, &img, path, run_argv, run_path);
+    return execWith(frame, p, me, &img, path, name, run_argv, run_path);
 }
 
 /// The rest of `execve`, once the new program is loaded into `img`: the
@@ -2487,9 +2611,13 @@ noinline fn loadAndRun(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thre
 /// inlined, so that `execve`'s frame, which is on the stack while the
 /// program is looked up and loaded (deep, in a Debug build), stays small.
 /// On an error `execve` destroys `img`.
-noinline fn execWith(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread, img: *const Image, path: []const u8, run_argv: []const []const u8, run_path: []const u8) ExecError!void {
-    const name = try heap.allocator.dupe(u8, path);
-    errdefer heap.allocator.free(name);
+noinline fn execWith(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread, img: *const Image, path: []const u8, name: []const u8, run_argv: []const []const u8, run_path: []const u8) ExecError!void {
+    const name_copy = try heap.allocator.dupe(u8, path);
+    errdefer heap.allocator.free(name_copy);
+    const exec_name = if (name.len != 0) try heap.allocator.dupe(u8, name) else &.{};
+    errdefer if (exec_name.len != 0) {
+        heap.allocator.free(exec_name);
+    };
     const cmdline = try joinArgs(run_argv, run_path);
     errdefer heap.allocator.free(cmdline);
 
@@ -2508,7 +2636,7 @@ noinline fn execWith(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread
     p.exec_thread.store(null, .release);
     if (p.killed.load(.acquire)) return error.Interrupted;
 
-    replaceProgram(p, img, name, cmdline);
+    replaceProgram(p, img, name_copy, exec_name, cmdline);
     resetForExec(p, me);
 
     // Into the new program, as a new process starts: every register zero
@@ -2525,7 +2653,7 @@ noinline fn execWith(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread
 /// `execve`'s switch to the new program's address space, name and
 /// arguments, freeing the old ones. Not inlined, to keep `execve`'s frame
 /// small.
-noinline fn replaceProgram(p: *Process, img: *const Image, name: []const u8, cmdline: []u8) void {
+noinline fn replaceProgram(p: *Process, img: *const Image, name: []const u8, exec_name: []const u8, cmdline: []u8) void {
     // The new address space in, the old one out.
     const old_root = p.root;
     var old_regions: vm_regions.Regions = undefined;
@@ -2553,6 +2681,10 @@ noinline fn replaceProgram(p: *Process, img: *const Image, name: []const u8, cmd
     const old_name = p.name;
     p.name = name;
     heap.allocator.free(old_name);
+    if (p.exec_name.len != 0) {
+        heap.allocator.free(p.exec_name);
+    }
+    p.exec_name = exec_name;
     const old_cmdline = blk: {
         // Under the descriptor lock, which readers of it take (`procfs`).
         const held = p.files_lock.acquire();

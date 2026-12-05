@@ -81,6 +81,11 @@ pub const Sys = struct {
     pub const pipe = 22;
     /// `nanosleep(request, remaining) -> 0`.
     pub const nanosleep = 35;
+    /// `getitimer(which, value)`, `alarm(seconds) -> seconds left`,
+    /// `setitimer(which, new, old)`: the interval timers.
+    pub const getitimer = 36;
+    pub const alarm = 37;
+    pub const setitimer = 38;
     /// `getpid() -> id` of the calling process.
     pub const getpid = 39;
     /// `clone(flags, stack, parent_tid, child_tid, tls) -> thread id`: a new thread.
@@ -333,6 +338,9 @@ pub const Sys = struct {
     /// `clone3(args, size) -> thread ID`: `clone` with its arguments in a
     /// structure.
     pub const clone3 = 435;
+    /// `close_range(first, last, flags) -> 0`: close (or mark
+    /// close-on-exec) the descriptors from `first` to `last`.
+    pub const close_range = 436;
     /// MyOS's own, above every Linux number (Linux will not come near
     /// it): `myos_view(paths, count)` narrows the caller's view of the
     /// filesystem to `count` absolute paths (`view.zig`).
@@ -1075,6 +1083,12 @@ pub const LOCK = struct {
 };
 
 /// `signalfd4` flags.
+/// `close_range` flags.
+pub const CLOSE_RANGE = struct {
+    pub const UNSHARE = 1 << 1;
+    pub const CLOEXEC = 1 << 2;
+};
+
 pub const SFD = struct {
     pub const NONBLOCK = 0o4000;
     pub const CLOEXEC = 0o2000000;
@@ -1158,6 +1172,16 @@ pub const RUSAGE = struct {
 };
 /// `struct timeval`.
 pub const TimeVal = extern struct { sec: i64 = 0, usec: i64 = 0 };
+
+/// `struct itimerval` (`setitimer`): the interval after the first expiry, and the time to it.
+pub const ITimerVal = extern struct { interval: TimeVal = .{}, value: TimeVal = .{} };
+
+/// `setitimer`'s timers.
+pub const ITIMER = struct {
+    pub const REAL = 0;
+    pub const VIRTUAL = 1;
+    pub const PROF = 2;
+};
 
 /// `struct rusage`.
 pub const RUsage = extern struct {

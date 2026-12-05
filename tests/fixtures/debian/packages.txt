@@ -1,0 +1,18 @@
+# Debian 13's programs for the compatibility checks, pinned:
+# <file in Debian's pool> <sha256>. The C library they are linked against
+# is tools/add-glibc's (the same release).
+# script(1), from util-linux
+pool/main/u/util-linux/bsdutils_2.41.5-0+deb13u1_amd64.deb d935a5102752a1108bdf1e815c89a84ac88d1949bf049a784178f946a09b14da
+# tmux and the libraries it names
+pool/main/t/tmux/tmux_3.5a-3_amd64.deb e6b6aa51780044e2c4a0e618c33f832b70ec80caa30303e6c254a0c851b5af78
+pool/main/libe/libevent/libevent-core-2.1-7t64_2.1.13-stable-1~deb13u1_amd64.deb faa7d20cc8fa05ac3b0497065fa60bc920eacd3711ff039649d43a7aa34421ce
+pool/main/n/ncurses/libtinfo6_6.5+20250216-2_amd64.deb 8b9f6a7983e9418564e48a627518de4c03917b56efe68d7f3e93bd8fffa1cc10
+pool/main/j/jemalloc/libjemalloc2_5.3.0-3_amd64.deb e7d64919e620e8ea46960104efe1e9c977d751e5b610a5d89b0b51aeae9530d7
+pool/main/s/systemd/libsystemd0_257.13-1~deb13u1_amd64.deb ab0d4127b5e46e6f8c015a1db15a62ba9ae274cdefa150083adf90ada0600ea1
+pool/main/libc/libcap2/libcap2_2.75-10+deb13u1+b3_amd64.deb 89fc4d34fc7a28ad6f0fcd0c561ab253b9dedf6f77f5a000b47c276c8295bf67
+# The terminal descriptions (terminfo) of the common terminals, tmux's among them
+pool/main/n/ncurses/ncurses-base_6.5+20250216-2_all.deb 190e775260a38973c415a36ae99f33ad1b37ea6ca99929d7c5d53843fc23e914
+# busybox, statically linked
+pool/main/b/busybox/busybox-static_1.37.0-6+b9_amd64.deb 598a3fd92bdafc34cd81196b2952ad36e910e47a4ecf162f8ce5e8e262598e53
+# The C library's C.UTF-8 locale (tmux refuses to start without a UTF-8 one)
+pool/main/g/glibc/libc-bin_2.41-12+deb13u5_amd64.deb f30ee7381a9c6a3936165259bcd58e65f4b288e351606d200c8435724c5876dd
