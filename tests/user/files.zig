@@ -215,7 +215,7 @@ pub fn main() noreturn {
     _ = lib.close(root_dir);
     const dev_dir = lib.open("/dev");
     // (Then the block devices, if the machine has a disk: `/test/fat`.)
-    expect(std.mem.startsWith(u8, listing(dev_dir), ". .. null urandom random"), 128);
+    expect(std.mem.startsWith(u8, listing(dev_dir), ". .. null zero urandom random"), 128);
     _ = lib.close(dev_dir);
     const self_dir = lib.open("/proc/self/");
     expect(std.mem.eql(u8, listing(self_dir), ". .. stat cmdline comm mountinfo cgroup schedstat status statm mounts task exe maps"), 129);
@@ -227,7 +227,7 @@ pub fn main() noreturn {
     const my_pid = lib.syscall(Sys.getpid, 0, 0, 0);
     const pid_name = std.fmt.bufPrint(&pid_text, " {d}", .{my_pid}) catch unreachable;
     const proc_list = listing(proc_dir);
-    expect(std.mem.startsWith(u8, proc_list, ". .. self meminfo ") and std.mem.indexOf(u8, proc_list, pid_name) != null, 135);
+    expect(std.mem.startsWith(u8, proc_list, ". .. self stat meminfo ") and std.mem.indexOf(u8, proc_list, pid_name) != null, 135);
     _ = lib.close(proc_dir);
     const comm_fd = lib.open("/proc/self/comm");
     expect(!lib.isError(comm_fd) and lib.read(comm_fd, buf[0..6]) == 6 and std.mem.eql(u8, buf[0..6], "files\n"), 136);
@@ -477,7 +477,7 @@ pub fn main() noreturn {
     var b: [32]u8 = @splat(0);
     expect(lib.read(rnd, &a) == 32 and lib.read(rnd, &b) == 32, 65);
     expect(!std.mem.eql(u8, &a, &b) and !std.mem.allEqual(u8, &a, 0), 66);
-    expect(kind("/dev/null") == S.IFCHR and kind("/dev/random") == S.IFCHR and kind("/dev") == S.IFDIR and kind("/dev/zero") == 0, 67);
+    expect(kind("/dev/null") == S.IFCHR and kind("/dev/random") == S.IFCHR and kind("/dev") == S.IFDIR and kind("/dev/zero") == S.IFCHR, 67);
     _ = lib.close(null_fd);
     _ = lib.close(rnd);
 

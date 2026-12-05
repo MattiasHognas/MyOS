@@ -1979,6 +1979,14 @@ fn compatScript(script: []const u8, needs: []const []const u8) TestError!void {
     try check(helpers.processCount() == processes);
 }
 
+/// The real-time interval timers (`alarm`, `setitimer`, `getitimer`) and
+/// the `SIGALRM` they send: one shot and repeating, cancelled, a sleep a
+/// signal ends with `EINTR`, and what `fork` and `execve` do with the
+/// alarm (`/test/itimer`).
+fn itimers() TestError!void {
+    try expectProgram("/test/itimer");
+}
+
 /// What real programs found missing, each on its own (`/test/compat_abi`):
 /// descriptor arguments read as `int`s, `/dev/zero`, `close_range`, a
 /// blocked `SIGCHLD` kept for a signalfd with how the child ended.
@@ -1989,6 +1997,11 @@ fn compatAbi() TestError!void {
 /// busybox's applets (`tests/compat/busybox.sh`): files, text, archives,
 /// the shell, processes and signals, the network on the loopback.
 fn compatBusybox() TestError!void {
+    // TIME-WAIT is a minute: the httpd and nc checks leave connections in
+    // it, and a later case's settled check would find them. A moment,
+    // here, as in `socketsProgram`.
+    root.kernel.net.stack.tcp_config.time_wait = 200;
+    defer root.kernel.net.stack.tcp_config = .{};
     try compatScript("busybox", &.{"/usr/bin/busybox"});
 }
 
@@ -4490,6 +4503,7 @@ fn runCases() noreturn {
         .{ .name = "poll and epoll report hang-ups, edges, one-shot and nested instances as Linux (ring 3)", .func = readinessReports },
         .{ .name = "EPOLLEXCLUSIVE wakes one worker per connection and loses none; a change wakes only its waiters (ring 3)", .func = wakeups },
         .{ .name = "signals: handlers, masks, faults, alternate stack, EINTR and SA_RESTART (ring 3)", .func = signals, .fxsave = true },
+        .{ .name = "interval timers: alarm, setitimer, getitimer, SIGALRM, kept by execve (ring 3)", .func = itimers },
         .{ .name = "the terminal: line editing, Ctrl+D, raw keys, settings, Ctrl+C ends the foreground (ring 3)", .func = terminal },
         .{ .name = "a writable filesystem at /tmp: files, directories, rename, a program run from it (ring 3)", .func = writableFiles },
         .{ .name = "a .NET Native AOT program built for Linux runs (runtime, managed threads, GC)", .func = dotnetHello, .fxsave = true },

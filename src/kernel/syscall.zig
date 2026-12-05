@@ -108,6 +108,10 @@ fn fdArg(v: u64) u64 {
 const Path = struct {
     storage: []u8,
     text: []const u8,
+    /// The last part of the path as the program gave it, before symbolic
+    /// links were followed: the name `execve` gives a process, as Linux's
+    /// `comm` does.
+    plain_name: []const u8 = &.{},
     /// The program ended it with a slash: it has to name a directory.
     directory_wanted: bool,
 
@@ -213,7 +217,8 @@ const Path = struct {
                 else => |other| vfsError(other),
             };
             if (!reach.allows(text)) break :blk err(.NOENT);
-            return .{ .path = .{ .storage = storage, .text = text, .directory_wanted = directory_wanted } };
+            const plain_name = if (std.mem.lastIndexOfScalar(u8, plain, '/')) |i| plain[i + 1 ..] else plain;
+            return .{ .path = .{ .storage = storage, .text = text, .plain_name = plain_name, .directory_wanted = directory_wanted } };
         };
         putPathBuffer(storage);
         return .{ .fail = fail };
@@ -592,7 +597,7 @@ fn sysExecve(f: *arch.Frame, dirfd: u64, ptr: u64, argv: u64, envp: u64) u64 {
         .fail => |e| return e,
     };
     defer env.deinit();
-    proc.execve(f, given.text, args.items(), env.items()) catch |e| return switch (e) {
+    proc.execve(f, given.text, given.plain_name, args.items(), env.items()) catch |e| return switch (e) {
         error.FileNotFound => err(.NOENT),
         error.OutOfMemory, error.TooLarge => err(.NOMEM),
         error.ArgumentsTooLong => err(.@"2BIG"),
@@ -2159,6 +2164,12 @@ fn procEntry(path: []const u8) ?Named {
     const first = rest[0 .. slash orelse rest.len];
     const pid: u64 = if (std.mem.eql(u8, first, "self")) p.pid else std.fmt.parseInt(u64, first, 10) catch {
         if (slash == null) if (procfs.find(first, false)) |file| return .{ .generated = .{ .file = file, .pid = 0 } };
+        // "/proc/sys/..." and "/proc/net/..." (`procfs.findProc`).
+        if (procfs.findProc(std.mem.trimEnd(u8, path, "/"))) |entry| return switch (entry) {
+            .none => .none,
+            .directory => .directory,
+            .file => |f| .{ .generated = .{ .file = f, .pid = 0 } },
+        };
         return .none;
     };
     if (pid != p.pid) {
@@ -2312,7 +2323,9 @@ fn fileStat(node: *const vfs.Node, st: *abi.Stat) void {
     st.* = .{};
     st.mode = abi.S.IFREG | @as(u32, vfs.modeOfNode(node) orelse if (vfs.isWritable(node)) 0o644 else 0o555);
     st.size = @intCast(size);
-    st.blocks = @intCast((size + 511) / 512);
+    // Blocks of 512 bytes the file takes, as Linux counts them: whole
+    // blocks of the filesystem's (here, its 4 KiB page), none when empty.
+    st.blocks = @intCast(if (size == 0) 0 else (size + 4095) / 4096 * 8);
     st.blksize = 4096;
     st.nlink = 1;
     // Two files are the same file if these two are equal: a dynamic
@@ -2332,7 +2345,7 @@ fn statOfMeta(size: u64, m: *const vfs.Meta, st: *abi.Stat) void {
     st.* = .{};
     st.mode = abi.S.IFREG | @as(u32, m.mode);
     st.size = @intCast(size);
-    st.blocks = @intCast((size + 511) / 512);
+    st.blocks = @intCast(if (size == 0) 0 else (size + 4095) / 4096 * 8); // as `fileStat`
     st.blksize = 4096;
     st.dev = 1;
     st.ino = m.ino;
@@ -3051,7 +3064,7 @@ fn extraEntries(dir: []const u8) []const ListEntry {
         .{ .name = "tty", .type = abi.DT.CHR },
         .{ .name = "pts", .type = DIR },
     };
-    if (std.mem.eql(u8, dir, "/proc")) return &.{ .{ .name = "self", .type = DIR }, .{ .name = "meminfo", .type = REG }, .{ .name = "cpuinfo", .type = REG }, .{ .name = "syscalls", .type = REG }, .{ .name = "lockstat", .type = REG }, .{ .name = "mounts", .type = REG } };
+    if (std.mem.eql(u8, dir, "/proc")) return &.{ .{ .name = "self", .type = DIR }, .{ .name = "stat", .type = REG }, .{ .name = "meminfo", .type = REG }, .{ .name = "cpuinfo", .type = REG }, .{ .name = "syscalls", .type = REG }, .{ .name = "lockstat", .type = REG }, .{ .name = "mounts", .type = REG }, .{ .name = "sys", .type = DIR }, .{ .name = "net", .type = DIR } };
     // A thread's directory, `/proc/<pid>/task/<tid>`.
     if (named(dir) == .directory and std.mem.indexOf(u8, dir, "/task/") != null) return &.{ .{ .name = "comm", .type = REG }, .{ .name = "stat", .type = REG } };
     if (named(dir) == .directory and std.mem.endsWith(u8, dir, "/task")) return &.{};
@@ -6028,6 +6041,85 @@ fn sysGetTimeOfDay(tv: u64) u64 {
     return if (toUser(tv, value)) 0 else err(.FAULT);
 }
 
+/// The time of an `itimerval` as whole timer ticks, rounded up (a timer
+/// is counted in ticks, and what is set is never nothing), or `EINVAL`
+/// for a negative time. A time too far off is clamped, as good as
+/// forever.
+fn itimerTicksOf(tv: abi.TimeVal) union(enum) { ticks: u64, fail: u64 } {
+    if (tv.sec < 0 or tv.usec < 0 or tv.usec >= 1_000_000) return .{ .fail = err(.INVAL) }; // as Linux
+    const sec: u64 = @intCast(tv.sec);
+    if (sec > std.math.maxInt(u64) / 1_000_000 / 2) return .{ .ticks = std.math.maxInt(u64) / 1_000_000 / 2 };
+    const us = sec * 1_000_000 + @as(u64, @intCast(tv.usec));
+    const per_tick_us = timer.NS_PER_TICK / 1_000;
+    return .{ .ticks = (us + per_tick_us - 1) / per_tick_us };
+}
+
+/// The ticks of a timer as the time of an `itimerval`: whole ticks only,
+/// a tick being 10 ms.
+fn itimerTimeValOf(ticks: u64) abi.TimeVal {
+    const us = ticks * (timer.NS_PER_TICK / 1_000);
+    return .{ .sec = @intCast(us / 1_000_000), .usec = @intCast(us % 1_000_000) };
+}
+
+/// The state of an alarm as an `itimerval`.
+fn itimerValOf(state: proc.AlarmState) abi.ITimerVal {
+    return .{
+        .interval = itimerTimeValOf(state.interval),
+        .value = itimerTimeValOf(state.left),
+    };
+}
+
+/// `getitimer(which, curr_value)`: the real-time alarm of the calling
+/// process as it stands. `EINVAL` for the virtual and profile timers,
+/// which are not kept.
+fn sysGetitimer(which: u64, ptr: u64) u64 {
+    if (which != abi.ITIMER.REAL) return err(.INVAL);
+    const p = thread.current().process orelse return err(.NOSYS);
+    return if (toUser(ptr, itimerValOf(proc.setAlarm(p, null)))) 0 else err(.FAULT);
+}
+
+/// `alarm(seconds)`: the real-time alarm of the calling process, one
+/// shot, in place of what was set; sends `SIGALRM` when it goes off
+/// (`seconds` 0 takes it away). Returns the seconds that were left.
+fn sysAlarm(seconds: u64) u64 {
+    const p = thread.current().process orelse return err(.NOSYS);
+    const new: proc.AlarmState = if (seconds == 0)
+        .{ .left = 0, .interval = 0 }
+    else blk: {
+        const most = std.math.maxInt(u64) / timer.HZ;
+        break :blk .{ .left = @min(seconds, most) * timer.HZ, .interval = 0 };
+    };
+    return proc.setAlarm(p, new).left / timer.HZ;
+}
+
+/// `setitimer(which, new_value, old_value)`: the real-time alarm of the
+/// calling process set to `new_value` — a `SIGALRM` at `it_value`, and
+/// one every `it_interval` after it — and the alarm it replaces at
+/// `old_value`, if given, before anything is set. No time left cancels
+/// the alarm, whatever the interval; no interval after the first makes
+/// it one shot. `EINVAL` for the virtual and profile timers, which are
+/// not kept.
+fn sysSetitimer(which: u64, new_ptr: u64, old_ptr: u64) u64 {
+    if (which != abi.ITIMER.REAL) return err(.INVAL);
+    const p = thread.current().process orelse return err(.NOSYS);
+    const nv = fromUser(abi.ITimerVal, new_ptr) orelse return err(.FAULT);
+    const interval = switch (itimerTicksOf(nv.interval)) {
+        .ticks => |t| t,
+        .fail => |e| return e,
+    };
+    const value = switch (itimerTicksOf(nv.value)) {
+        .ticks => |t| t,
+        .fail => |e| return e,
+    };
+    const before = proc.setAlarm(p, null);
+    if (old_ptr != 0 and !toUser(old_ptr, itimerValOf(before))) return err(.FAULT);
+    _ = proc.setAlarm(p, if (value == 0)
+        .{ .left = 0, .interval = 0 }
+    else
+        .{ .left = value, .interval = if (interval == 0) 0 else interval });
+    return 0;
+}
+
 /// Below this much time left, a sleep gives the CPU away with `yield`
 /// until its deadline instead of sleeping a timer tick (10 ms), which
 /// would overshoot by most of a tick: runtimes sleep for microseconds
@@ -6332,7 +6424,9 @@ fn sysSetpriority(which: u64, who: u64, prio: u64) u64 {
 
 /// The thread a scheduling call is about: `tid` 0 is the caller, anything
 /// else must be a thread of the calling process (`ESRCH`; Linux also
-/// reaches other processes' threads: a task in `docs/todo.md`).
+/// reaches other processes' threads: a task in `docs/todo.md`. The one
+/// done is `sched_getaffinity`, which reads another process's task too,
+/// as `taskset -p` of another shell needs).
 fn schedTarget(tid: u64) ?u64 {
     const p = thread.current().process orelse return err(.NOSYS);
     if (tid != 0 and !proc.hasThread(p, tid)) return err(.SRCH);
@@ -6405,12 +6499,13 @@ fn sysSetpgid(pid: u64, pgid: u64) u64 {
     return 0;
 }
 
-/// `sched_getaffinity`: the CPUs the thread may run on, of those that are
-/// up. Runtimes count the bits to learn how many CPUs they may use.
-/// Returns the bytes written (8); `EINVAL` if the buffer is smaller.
-fn sysSchedGetAffinity(tid: u64, size: u64, ptr: u64) u64 {
+/// `sched_getaffinity`: the CPUs the thread `tid` of `p` may run on, of
+/// those that are up. Runtimes count the bits to learn how many CPUs they
+/// may use. Returns the bytes written (8); `EINVAL` if the buffer is
+/// smaller.
+fn sysSchedGetAffinity(p: *proc.Process, tid: u64, size: u64, ptr: u64) u64 {
     if (size < 8) return err(.INVAL);
-    const kept = proc.threadAffinity(thread.current().process.?, tid, null) orelse return err(.SRCH);
+    const kept = proc.threadAffinity(p, tid, null) orelse return err(.SRCH);
     return if (toUser(ptr, kept & cpusUp())) 8 else err(.FAULT);
 }
 
@@ -7100,6 +7195,9 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.dup2 => sysDup2(f.rdi, f.rsi, false, false),
         Sys.dup3 => sysDup3(f.rdi, f.rsi, f.rdx),
         Sys.nanosleep => sysSleep(abi.CLOCK.MONOTONIC, false, f.rdi, f.rsi),
+        Sys.getitimer => sysGetitimer(f.rdi, f.rsi),
+        Sys.alarm => sysAlarm(f.rdi),
+        Sys.setitimer => sysSetitimer(f.rdi, f.rsi, f.rdx),
         Sys.clock_nanosleep => sysClockNanosleep(f),
         Sys.clock_gettime => sysClockGetTime(f.rdi, f.rsi),
         Sys.gettimeofday => sysGetTimeOfDay(f.rdi),
@@ -7302,8 +7400,14 @@ fn sysGroups(number: u64, a: u64, b: u64) u64 {
 }
 
 fn sysSchedGetAffinityChecked(pid: u64, len: u64, mask: u64) u64 {
-    if (schedTarget(pid)) |e| return e;
-    return sysSchedGetAffinity(pid, len, mask);
+    const me = thread.current().process orelse return err(.NOSYS);
+    if (pid == 0 or proc.hasThread(me, pid)) return sysSchedGetAffinity(me, pid, len, mask);
+    // As Linux allows, and another process's `taskset -p` needs: a task
+    // of another process, found by its ID (a process by its ID, its
+    // first thread's). Setting stays the caller's own.
+    const target = proc.findRetained(pid) orelse return err(.SRCH);
+    defer proc.release(target);
+    return sysSchedGetAffinity(target, pid, len, mask);
 }
 
 /// `getrandom`: GRND_NONBLOCK, GRND_RANDOM, GRND_INSECURE: the generator

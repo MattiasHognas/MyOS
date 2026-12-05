@@ -187,8 +187,11 @@ check kill-0 "alive" sh -c 'kill -0 $$ && echo alive'
 check kill-l "TERM" kill -l 15
 check timeout "Terminated
 143" sh -c 'timeout -s TERM 1 sleep 5; echo $?'
-check ps "sleep 30" sh -c 'sleep 30 & p=$!; ps -o pid,args | awk -v p=$p "\$1 == p { print \$2, \$3 }"; kill $p'
-check pidof "1" sh -c 'sleep 30 & p=$!; pidof sleep | tr " " "\n" | grep -qx $p && echo 1; kill $p'
+# The child of `sleep 30 &` is in the table from its fork on, but its
+# execve may not have happened when ps or pidof reads it: what it shows
+# is then still the shell's. Look again for a moment before judging.
+check ps "sleep 30" sh -c 'sleep 30 & p=$!; for i in 1 2 3 4 5 6 7 8 9 10; do out=$(ps -o pid,args | awk -v p=$p "\$1 == p { print \$2, \$3 }"); [ "$out" = "sleep 30" ] && break; usleep 200000; done; echo "$out"; kill $p'
+check pidof "1" sh -c 'sleep 30 & p=$!; for i in 1 2 3 4 5 6 7 8 9 10; do pidof sleep | tr " " "\n" | grep -qx $p && { echo 1; break; }; usleep 200000; done; kill $p'
 check env "B=2" sh -c 'env -i A=1 B=2 env | grep B'
 check env-u "unset" sh -c 'X=1 env -u X sh -c "echo \${X:-unset}"'
 check date "1970-01-01 00:00:00" date -u -d @0 '+%Y-%m-%d %H:%M:%S'

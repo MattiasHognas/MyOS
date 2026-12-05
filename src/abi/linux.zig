@@ -81,6 +81,11 @@ pub const Sys = struct {
     pub const pipe = 22;
     /// `nanosleep(request, remaining) -> 0`.
     pub const nanosleep = 35;
+    /// `getitimer(which, value)`, `alarm(seconds) -> seconds left`,
+    /// `setitimer(which, new, old)`: the interval timers.
+    pub const getitimer = 36;
+    pub const alarm = 37;
+    pub const setitimer = 38;
     /// `getpid() -> id` of the calling process.
     pub const getpid = 39;
     /// `clone(flags, stack, parent_tid, child_tid, tls) -> thread id`: a new thread.
@@ -1167,6 +1172,16 @@ pub const RUSAGE = struct {
 };
 /// `struct timeval`.
 pub const TimeVal = extern struct { sec: i64 = 0, usec: i64 = 0 };
+
+/// `struct itimerval` (`setitimer`): the interval after the first expiry, and the time to it.
+pub const ITimerVal = extern struct { interval: TimeVal = .{}, value: TimeVal = .{} };
+
+/// `setitimer`'s timers.
+pub const ITIMER = struct {
+    pub const REAL = 0;
+    pub const VIRTUAL = 1;
+    pub const PROF = 2;
+};
 
 /// `struct rusage`.
 pub const RUsage = extern struct {

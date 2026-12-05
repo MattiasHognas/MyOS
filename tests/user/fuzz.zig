@@ -42,7 +42,7 @@ const implemented = [_]u64{
     Sys.rt_sigprocmask, Sys.sigaltstack,     Sys.mmap,    Sys.brk,       Sys.futex,       Sys.clock_gettime,
     Sys.fstat,          Sys.lseek,           Sys.pread64, Sys.openat,    Sys.fcntl,       Sys.getpid,
     Sys.kill,           Sys.tgkill,          Sys.uname,   Sys.prlimit64, Sys.getrandom,   Sys.sched_getaffinity,
-    Sys.gettimeofday,
+    Sys.gettimeofday, Sys.getitimer,
 };
 /// Paths a call may be given. Never this program or the shell: one would
 /// recurse, the other waits for the keyboard.
@@ -134,6 +134,9 @@ pub fn main() noreturn {
         // Nor in a futex or a sleep; and a new thread started with random
         // registers would be this program's end, as would a signal to itself.
         if (nr == Sys.nanosleep or nr == Sys.clock_nanosleep or nr == Sys.clone or nr == Sys.clone3) continue;
+        // An alarm set here would send SIGALRM to a program whose signal
+        // actions are random ones.
+        if (nr == Sys.alarm or nr == Sys.setitimer) continue;
         // Back from a signal handler there was none of: the program's end,
         // as on Linux. And waiting for a signal nobody sends.
         if (nr == Sys.rt_sigreturn or nr == Sys.pause or nr == Sys.rt_sigsuspend) continue;
@@ -152,6 +155,7 @@ pub fn main() noreturn {
         // this program goes to one. And nothing reads a pipe made here,
         // so a read from one would wait for ever.
         if (nr == Sys.close and args[0] <= 2) continue;
+        if (nr == Sys.close_range and args[0] <= 2) continue;
         if ((nr == Sys.dup2 or nr == Sys.dup3) and args[1] <= 2) continue;
         // Nor copied to where reads go (above).
         if ((nr == Sys.dup or nr == Sys.dup2 or nr == Sys.dup3 or nr == Sys.fcntl) and args[0] <= 2) continue;

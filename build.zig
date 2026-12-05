@@ -177,7 +177,7 @@ pub fn build(b: *std.Build) void {
         "erofs",      "myfs",        "myfs_persist", "fatwrite",       "reuseport",
         "linger",     "vmrace",      "abstract",     "viewids",        "filemap",
         "netlink",    "iostress",    "mapreclaim",   "noecho",         "pty",
-        "compat_abi",
+        "compat_abi", "itimer",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);

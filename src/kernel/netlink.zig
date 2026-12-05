@@ -492,6 +492,28 @@ fn picture() rt.Config {
     return toPicture(stack.config());
 }
 
+/// `/proc/net/dev`: the interfaces and what has passed through them, in
+/// Linux's format (`ifconfig` reads it). Nothing keeps the counters per
+/// interface yet, so they are zero; the stack's own totals are not of one
+/// interface, and telling them as if they were would be a lie.
+pub fn procNetDev(allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
+    var all: [2]rt.Link = undefined;
+    const list = rt.links(picture(), &all);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator,
+        \\Inter-|   Receive                                                |  Transmit
+        \\ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+        \\
+    );
+    var line: [96]u8 = undefined;
+    for (list) |l| {
+        const text = std.fmt.bufPrint(&line, "{s: >5}: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n", .{l.name}) catch unreachable; // a name is at most IFNAMSIZ
+        try out.appendSlice(allocator, text);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 /// Put the answers `first` in `nl`'s queue, each while there is room;
 /// those that find none are lost (`overrun`).
 fn queue(nl: *Netlink, first: ?*Datagram) void {

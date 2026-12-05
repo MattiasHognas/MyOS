@@ -19,6 +19,15 @@
 //!   /proc/<pid>/mountinfo  the filesystems, as Linux lists them
 //!   /proc/<pid>/cgroup     "0::/": the one control group, at the root
 //!
+//!   /proc/stat               the machine's counters and what the CPUs did
+//!                           (`top` reads it; nothing keeps CPU time
+//!                           system-wide yet, so the counts are zero)
+//!   /proc/sys/kernel/*       what the kernel tells of itself, as `uname`
+//!                           says it (`sysctl` reads them)
+//!   /proc/net/dev, /proc/net/tcp, /proc/net/tcp6
+//!                           the interfaces and the TCP connections, as
+//!                           `ifconfig` and `netstat` read them
+//!
 //! And the files of `/sys` that tell how many CPUs there are and what a
 //! process may use:
 //!
@@ -70,6 +79,21 @@ pub const File = enum {
     profile,
     cpuinfo,
     cpus_online,
+    /// `/proc/stat`: the machine's counters and what the CPUs did, in
+    /// Linux's format (`top` reads it). Nothing keeps CPU time system-wide
+    /// yet, so the counts are zero but the one the clock knows (`btime`).
+    system_stat,
+    /// `/proc/sys/kernel/*`: what the kernel tells of itself (`sysctl`
+    /// reads them), as `uname` says it.
+    sys_ostype,
+    sys_osrelease,
+    sys_version,
+    sys_hostname,
+    sys_domainname,
+    /// `/proc/net/*`: the network as `ifconfig` and `netstat` read it.
+    net_dev,
+    net_tcp,
+    net_tcp6,
     /// `/sys/devices/system/node`: one NUMA node, 0, with every CPU and
     /// all the memory (the .NET collector looks for nodes there). MyOS
     /// does not tell nodes apart (a task in `docs/todo.md`).
@@ -97,7 +121,7 @@ pub fn find(name: []const u8, per_process: bool) ?File {
     const table = if (per_process)
         &[_]struct { []const u8, File }{ .{ "maps", .maps }, .{ "stat", .stat }, .{ "cmdline", .cmdline }, .{ "comm", .comm }, .{ "mountinfo", .mountinfo }, .{ "cgroup", .cgroup }, .{ "schedstat", .schedstat }, .{ "status", .status }, .{ "statm", .statm }, .{ "mounts", .mounts } }
     else
-        &[_]struct { []const u8, File }{ .{ "meminfo", .meminfo }, .{ "cpuinfo", .cpuinfo }, .{ "syscalls", .syscalls }, .{ "lockstat", .lockstat }, .{ "profile", .profile }, .{ "mounts", .mounts } };
+        &[_]struct { []const u8, File }{ .{ "stat", .system_stat }, .{ "meminfo", .meminfo }, .{ "cpuinfo", .cpuinfo }, .{ "syscalls", .syscalls }, .{ "lockstat", .lockstat }, .{ "profile", .profile }, .{ "mounts", .mounts } };
     for (table) |entry| {
         if (std.mem.eql(u8, name, entry[0])) return entry[1];
     }
@@ -177,6 +201,31 @@ pub fn findSys(path: []const u8) ?union(enum) { none, directory, file: struct { 
         return if (e.file) |f| .{ .file = .{ .file = f, .arg = e.arg } } else .directory;
     }
     return .none;
+}
+
+/// The files of `/proc/sys` and `/proc/net` below their directories: what
+/// `sysctl` reads of the kernel's settings and `ifconfig` and `netstat`
+/// of the network. Null if the path (its trailing slashes taken off) is
+/// none of them.
+pub fn findProc(path: []const u8) ?union(enum) { none, directory, file: File } {
+    const table = [_]struct { path: []const u8, file: ?File }{
+        .{ .path = "/proc/sys", .file = null },
+        .{ .path = "/proc/sys/kernel", .file = null },
+        .{ .path = "/proc/sys/kernel/ostype", .file = .sys_ostype },
+        .{ .path = "/proc/sys/kernel/osrelease", .file = .sys_osrelease },
+        .{ .path = "/proc/sys/kernel/version", .file = .sys_version },
+        .{ .path = "/proc/sys/kernel/hostname", .file = .sys_hostname },
+        .{ .path = "/proc/sys/kernel/domainname", .file = .sys_domainname },
+        .{ .path = "/proc/net", .file = null },
+        .{ .path = "/proc/net/dev", .file = .net_dev },
+        .{ .path = "/proc/net/tcp", .file = .net_tcp },
+        .{ .path = "/proc/net/tcp6", .file = .net_tcp6 },
+    };
+    for (table) |e| {
+        if (!std.mem.eql(u8, path, e.path)) continue;
+        return if (e.file) |f| .{ .file = f } else .directory;
+    }
+    return null;
 }
 
 /// The filesystem `statfs` reports `path` (absolute) to be on, by its
@@ -319,6 +368,36 @@ noinline fn statusText(p: *proc.Process) error{OutOfMemory}![]u8 {
     });
 }
 
+/// `/proc/stat`: what the CPUs did and the machine's counters, in Linux's
+/// format (`top` reads it). Nothing keeps CPU time system-wide yet, so
+/// the counts are zero, as the fields nobody reads are; `btime` is the
+/// one the clock knows (the wall time at boot). Not inlined: its making
+/// of up to 256 CPU lines would sit in every generated file's frame.
+noinline fn statText() error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(heap.allocator);
+    try out.appendSlice(heap.allocator, "cpu  0 0 0 0 0 0 0 0 0 0\n");
+    var line: [32]u8 = undefined;
+    for (0..percpu.count()) |i| {
+        const text = std.fmt.bufPrint(&line, "cpu{d} 0 0 0 0 0 0 0 0 0 0\n", .{i}) catch unreachable;
+        try out.appendSlice(heap.allocator, text);
+    }
+    const btime = (clock.wallNanos() -| clock.nanos()) / 1_000_000_000;
+    var rest: [160]u8 = undefined;
+    const text = std.fmt.bufPrint(&rest,
+        \\intr 0
+        \\ctxt 0
+        \\btime {d}
+        \\processes 0
+        \\procs_running 0
+        \\procs_blocked 0
+        \\softirq 0 0 0 0 0 0 0 0 0 0
+        \\
+        , .{btime}) catch unreachable;
+    try out.appendSlice(heap.allocator, text);
+    return out.toOwnedSlice(heap.allocator);
+}
+
 /// The signals `p` ignores and catches, as `/proc/<pid>/status` shows
 /// them (bit `n - 1` for signal `n`).
 fn signalSets(p: *proc.Process) struct { ignored: u64, caught: u64 } {
@@ -389,6 +468,18 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
             return std.fmt.allocPrint(heap.allocator, "{d} {d} 0 0 0 {d} 0\n", .{ size_pages, p.pages, p.pages });
         },
         .mounts => return heap.allocator.dupe(u8, "initrd / tarfs ro,relatime 0 0\ntmpfs /tmp tmpfs rw,relatime 0 0\nproc /proc proc rw,relatime 0 0\nsysfs /sys sysfs ro,relatime 0 0\ncgroup2 /sys/fs/cgroup cgroup2 ro,relatime 0 0\ndevtmpfs /dev devtmpfs rw,relatime 0 0\n"),
+        .system_stat => return statText(),
+        .sys_ostype => return heap.allocator.dupe(u8, "Linux\n"),
+        .sys_osrelease => return heap.allocator.dupe(u8, "6.1.0-myos\n"),
+        .sys_version => return heap.allocator.dupe(u8, "MyOS\n"),
+        .sys_hostname => return heap.allocator.dupe(u8, "myos\n"),
+        .sys_domainname => return heap.allocator.dupe(u8, "\n"),
+        .net_dev => return @import("netlink.zig").procNetDev(heap.allocator),
+        .net_tcp => return @import("net/stack.zig").procNetTcp(heap.allocator),
+        .net_tcp6 => return heap.allocator.dupe(u8,
+            \\  sl  local_address                         remote_address                        st tx_queue:rx_queue tr:tm->when retrnsmt   uid  timeout inode
+            \\
+        ),
         .task_comm, .task_stat => return heap.allocator.dupe(u8, ""), // through `generateThread`
         .node_list => return heap.allocator.dupe(u8, "0\n"),
         .resolv_conf => return resolvConf(@import("net/stack.zig").dns),
@@ -491,6 +582,11 @@ pub fn commOf(p: *const proc.Process) []const u8 {
 }
 
 fn comm(p: *const proc.Process) []const u8 {
-    const base = if (std.mem.lastIndexOfScalar(u8, p.name, '/')) |i| p.name[i + 1 ..] else p.name;
+    // The name as it was run under — `execve`'s last path part, which a
+    // symbolic link is named by, as Linux's `comm` gives it — or, until
+    // one ran, the program file's name.
+    const base = if (p.exec_name.len != 0)
+        p.exec_name
+    else if (std.mem.lastIndexOfScalar(u8, p.name, '/')) |i| p.name[i + 1 ..] else p.name;
     return base[0..@min(base.len, 15)];
 }

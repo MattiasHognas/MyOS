@@ -137,5 +137,18 @@ export fn userPointersMain(entry_rsp: u64) callconv(.c) noreturn {
 
     // Still alive and able to make ordinary syscalls.
     expect(lib.gettid() != 0); // 35
+
+    // The interval timers: their value pointers.
+    expect(lib.syscall(Sys.getitimer, 0, 0, 0) == EFAULT); // 36
+    expect(lib.syscall(Sys.getitimer, 0, UNMAPPED, 0) == EFAULT); // 37
+    expect(lib.syscall6(Sys.setitimer, 0, UNMAPPED, 0, 0, 0, 0) == EFAULT); // 38
+    expect(lib.syscall6(Sys.setitimer, 0, @intFromPtr(&big), STACK_TOP - 8, 0, 0, 0) == EFAULT); // 39: old_value partly mapped
+    expect(lib.syscall6(Sys.setitimer, 0, @intFromPtr(&big), UNMAPPED, 0, 0, 0) == EFAULT); // 40: and nothing was set
+    {
+        var v: lib.abi.ITimerVal = .{};
+        expect(lib.syscall6(Sys.getitimer, 0, @intFromPtr(&v), 0, 0, 0, 0) == 0); // 41
+        expect(v.value.sec == 0 and v.value.usec == 0 and v.interval.sec == 0 and v.interval.usec == 0); // 42
+    }
+
     lib.exit(0);
 }

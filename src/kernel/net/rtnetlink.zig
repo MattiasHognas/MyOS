@@ -1046,6 +1046,7 @@ pub const SIOCGIFNETMASK = 0x891B;
 pub const SIOCGIFMTU = 0x8921;
 pub const SIOCGIFHWADDR = 0x8927;
 pub const SIOCGIFINDEX = 0x8933;
+pub const SIOCGIFTXQLEN = 0x8942;
 
 /// `sizeof(struct ifreq)`: a name of 16 bytes and a union of 24.
 pub const IFREQ = 40;
@@ -1053,7 +1054,7 @@ pub const IFREQ = 40;
 /// Whether `request` is one of the questions `ifreq` answers.
 pub fn isIfreq(request: u64) bool {
     return switch (request) {
-        SIOCGIFNAME, SIOCGIFFLAGS, SIOCGIFADDR, SIOCGIFBRDADDR, SIOCGIFNETMASK, SIOCGIFMTU, SIOCGIFHWADDR, SIOCGIFINDEX => true,
+        SIOCGIFNAME, SIOCGIFFLAGS, SIOCGIFADDR, SIOCGIFBRDADDR, SIOCGIFNETMASK, SIOCGIFMTU, SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFTXQLEN => true,
         else => false,
     };
 }
@@ -1082,6 +1083,7 @@ pub fn ifreq(request: u64, r: *[IFREQ]u8, cfg: Config) u16 {
             @memcpy(r[0..l.name.len], l.name);
         },
         SIOCGIFINDEX => std.mem.writeInt(u32, u[0..4], l.index, .little),
+        SIOCGIFTXQLEN => std.mem.writeInt(i32, u[0..4], 1000, .little), // as Linux's loopback: a thousand
         SIOCGIFFLAGS => std.mem.writeInt(u16, u[0..2], @truncate(l.flags), .little),
         SIOCGIFMTU => std.mem.writeInt(u32, u[0..4], l.mtu, .little),
         SIOCGIFHWADDR => {
