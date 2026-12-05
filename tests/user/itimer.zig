@@ -1,5 +1,5 @@
 //! `/test/itimer`: the real-time interval timers as a program sees them:
-//! `alarm`, `setitimer`, `getitimer` and the `SIGALRM` they send — one
+//! `alarm`, `setitimer`, `getitimer` and the `SIGALRM` they send: one
 //! shot and repeating, cancelled, a sleep a signal ends with `EINTR`,
 //! and what `fork` and `execve` do with the alarm (a child starts
 //! without one; `execve` keeps the process's, and it goes off in the new

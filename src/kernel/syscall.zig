@@ -3960,6 +3960,33 @@ fn sysSignalfd(fd: u64, mask_ptr: u64, size: u64, flags: u64) u64 {
     };
 }
 
+/// The record `read` of a signalfd gives for one taken signal: a child's
+/// end (`SIGCHLD` from the kernel) has its own layout: who, and its
+/// status where the others have a value. Its own function, not inlined:
+/// the layouts' temporaries stay out of the frame that waits for the next
+/// signal.
+noinline fn signalfdRecord(sig: u32, info: signal.SigInfo) abi.SignalfdSiginfo {
+    return if (sig == abi.SIGCHLD and info.code > 0) .{
+        .signo = sig,
+        .errno = info.errno,
+        .code = info.code,
+        .pid = std.mem.readInt(u32, info.fields[0..4], .little),
+        .uid = std.mem.readInt(u32, info.fields[4..8], .little),
+        .status = std.mem.readInt(i32, info.fields[8..12], .little),
+        .utime = std.mem.readInt(u64, info.fields[16..24], .little),
+        .stime = std.mem.readInt(u64, info.fields[24..32], .little),
+    } else .{
+        .signo = sig,
+        .errno = info.errno,
+        .code = info.code,
+        .pid = std.mem.readInt(u32, info.fields[0..4], .little),
+        .uid = std.mem.readInt(u32, info.fields[4..8], .little),
+        .int = std.mem.readInt(i32, info.fields[8..12], .little),
+        .ptr = std.mem.readInt(u64, info.fields[8..16], .little),
+        .addr = std.mem.readInt(u64, info.fields[0..8], .little),
+    };
+}
+
 /// `read` of a signalfd: a record for each pending signal of its set, as
 /// many as fit; waits for one unless the file is non-blocking.
 fn signalfdRead(of: *OpenFile, ptr: u64, len: u64) u64 {
@@ -3978,28 +4005,7 @@ fn signalfdRead(of: *OpenFile, ptr: u64, len: u64) u64 {
         while (done + RECORD <= len) {
             const got = signal.take(t, p, mask) orelse break;
             const info = got.info orelse signal.SigInfo.fromProcess(got.sig, signal.SI.KERNEL, 0, 0);
-            // A child's end (`SIGCHLD` from the kernel) has its own
-            // layout: who, and its status where the others have a value.
-            const child = got.sig == abi.SIGCHLD and info.code > 0;
-            const rec: abi.SignalfdSiginfo = if (child) .{
-                .signo = got.sig,
-                .errno = info.errno,
-                .code = info.code,
-                .pid = std.mem.readInt(u32, info.fields[0..4], .little),
-                .uid = std.mem.readInt(u32, info.fields[4..8], .little),
-                .status = std.mem.readInt(i32, info.fields[8..12], .little),
-                .utime = std.mem.readInt(u64, info.fields[16..24], .little),
-                .stime = std.mem.readInt(u64, info.fields[24..32], .little),
-            } else .{
-                .signo = got.sig,
-                .errno = info.errno,
-                .code = info.code,
-                .pid = std.mem.readInt(u32, info.fields[0..4], .little),
-                .uid = std.mem.readInt(u32, info.fields[4..8], .little),
-                .int = std.mem.readInt(i32, info.fields[8..12], .little),
-                .ptr = std.mem.readInt(u64, info.fields[8..16], .little),
-                .addr = std.mem.readInt(u64, info.fields[0..8], .little),
-            };
+            const rec = signalfdRecord(got.sig, info);
             if (!toUser(ptr + done, rec)) return if (done == 0) err(.FAULT) else done;
             done += RECORD;
         }
@@ -6093,8 +6099,8 @@ fn sysAlarm(seconds: u64) u64 {
 }
 
 /// `setitimer(which, new_value, old_value)`: the real-time alarm of the
-/// calling process set to `new_value` — a `SIGALRM` at `it_value`, and
-/// one every `it_interval` after it — and the alarm it replaces at
+/// calling process set to `new_value` (a `SIGALRM` at `it_value`, and
+/// one every `it_interval` after it), and the alarm it replaces at
 /// `old_value`, if given, before anything is set. No time left cancels
 /// the alarm, whatever the interval; no interval after the first makes
 /// it one shot. `EINVAL` for the virtual and profile timers, which are

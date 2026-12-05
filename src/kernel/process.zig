@@ -255,8 +255,8 @@ pub const Process = struct {
     entry_rsp: u64 = STACK_TOP_MAX,
     /// Heap-allocated copy of the name the process was spawned with.
     name: []const u8,
-    /// The last part of the path `execve` was given — the name a symbolic
-    /// link is called by — as Linux's `comm` gives it (`/proc/<pid>/comm`
+    /// The last part of the path `execve` was given (the name a symbolic
+    /// link is called by), as Linux's `comm` gives it (`/proc/<pid>/comm`
     /// and `stat`, and so what `ps` shows). Empty until one ran, and for
     /// a process that never ran one; `/proc/self/exe` links to `name`,
     /// the program file itself, not to this.

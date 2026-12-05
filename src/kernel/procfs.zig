@@ -582,8 +582,8 @@ pub fn commOf(p: *const proc.Process) []const u8 {
 }
 
 fn comm(p: *const proc.Process) []const u8 {
-    // The name as it was run under — `execve`'s last path part, which a
-    // symbolic link is named by, as Linux's `comm` gives it — or, until
+    // The name as it was run under (`execve`'s last path part, which a
+    // symbolic link is named by, as Linux's `comm` gives it), or, until
     // one ran, the program file's name.
     const base = if (p.exec_name.len != 0)
         p.exec_name
