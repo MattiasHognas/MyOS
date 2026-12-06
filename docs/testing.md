@@ -650,7 +650,11 @@ Tools ──┬── Host tests
   and `shell`, and the KASLR check, which compares the boots of the run it
   is in (21 of them here); in Debug also the add-glibc test
   (`tools/add-glibc/test.sh`). `tests_kvm` enables `/dev/kvm` and is
-  skipped, saying so, on a runner without it. A failed job uploads its
+  skipped, saying so, on a runner without it. In the `tests` part, after
+  the suite, the `/tmp` cases are run once more with the cases before
+  them filtered out (`MYOS_TEST_CASES="/tmp"`): a case's memory check has
+  to hold when the cases it follows do not run (the /tmp case failed its
+  footprint check that way, 2026-12-02). A failed job uploads its
   serial logs as `serial-logs-<mode>-<part>`.
 - **QEMU uefi** (Debug only, pull requests): a job of its own -- a job's
   conditions cannot read the matrix -- and split into parts that run at
