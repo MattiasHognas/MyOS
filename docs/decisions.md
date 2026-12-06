@@ -152,6 +152,25 @@ A decision that is changed is changed here too, with the date and why.
   HPET, no PM timer and no rate the kernel gives up. The whole suite runs
   on a machine QEMU starts without one (`hpet_off`, `-machine
   q35,hpet=off`).
+- **USB keyboards and mice, driven directly** (2026-12-06, `xhci.zig`,
+  `hid.zig`): most machines have no PS/2 keyboard, and a firmware's
+  emulation of one under UEFI is not to be counted on, so the kernel drives
+  USB itself. An xHCI host controller driver (`src/drivers/xhci.zig`) resets
+  the controller, reads its capabilities and sets up the command ring, the
+  event ring and the device contexts, then enumerates the ports and
+  addresses and configures the devices on them; where Linux's `xhci-hcd.c`
+  carries every USB device and USB 2 and 3's power management and bandwidth
+  checks, this drives only the interrupt endpoints of the HID devices in the
+  boot protocol, which is all a keyboard, a mouse and a tablet need. The
+  devices (`src/drivers/hid.zig`) are read with the boot protocol's fixed
+  reports, not by parsing their report descriptors as Linux's `usbhid` does
+  to drive arbitrary devices: the keyboard's 8-byte report, the mouse's, and
+  a generic one for the tablet. The keyboard's keys go to the terminal
+  (`tty.input`) as the PS/2 keyboard's do; evdev, the Desktop's groundwork,
+  is a task of its own. The controller's interrupts come on its MSI-X
+  vector. Tested on a machine QEMU starts with `qemu-xhci` and `usb-kbd`,
+  `usb-mouse` and `usb-tablet` (`usb`), the host injecting keys and pointer
+  events.
 
 ## Storage
 

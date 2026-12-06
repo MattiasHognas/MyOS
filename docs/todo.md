@@ -47,8 +47,8 @@ and its notes, is this file at the tag `v0.1.0`
   right after the I/O core, so what they find is fixed before more is
   built on it.
 - **A first boot on a real machine**: the Planned tasks of
-  [Hardware and platform](#hardware-and-platform) (USB keyboards and
-  mice, a real network card, then the boot itself). Decided 2026-12-01:
+  [Hardware and platform](#hardware-and-platform) (a real network card,
+  then the boot itself). Decided 2026-12-01:
   after the I/O core, so the new drivers are written on the completion
   core once.
 - **Profiles, and the sandboxing calls onto views and rights** (the
@@ -678,12 +678,6 @@ hold up these.
 
 *Planned* (in Next: the first boot on a real machine; decided 2026-12-01)
 
-- [ ] **USB keyboards and mice**: an xHCI host controller driver and HID
-  devices in the boot protocol, keys into the terminal as the PS/2
-  keyboard's go (and into evdev, the Desktop's groundwork, when that is
-  built). Most machines have no PS/2 keyboard, and a firmware's emulation
-  of one under UEFI is not to be counted on. Tested with QEMU's
-  `qemu-xhci` and `usb-kbd`, `usb-mouse` and `usb-tablet`, keys injected.
 - [ ] **A network card of real machines**: Intel's e1000e first (QEMU
   emulates it, so CI tests it as it tests virtio-net), then the test
   machine's own: a Realtek RTL8125 (2.5 GbE; Linux's `r8169` drives it),
@@ -693,7 +687,7 @@ hold up these.
 - [ ] **A first boot on a real machine**: the system from Limine's
   entry in memory (no partition of its own, no disk written), on a CPU not
   affected by Meltdown; what it finds, what fails, written down, and a
-  task for each. Needs the four above, and the scenarios under UEFI
+  task for each. Needs the tasks above, and the scenarios under UEFI
   (Testing). Then CPU feature discovery checked on it.
 
 *When needed*

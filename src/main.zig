@@ -52,6 +52,8 @@ pub const drivers = struct {
     pub const pci = @import("drivers/pci.zig");
     pub const ps2_keyboard = @import("drivers/ps2_keyboard.zig");
     pub const serial = @import("drivers/serial.zig");
+    pub const xhci = @import("drivers/xhci.zig");
+    pub const hid = @import("drivers/hid.zig");
 };
 
 /// Firmware tables provided by the platform.
@@ -619,6 +621,10 @@ noinline fn initRest() void {
     serial.initInput(kernel.tty.input);
     idt.register(apic.IRQ_BASE + 4, serialIrq);
     apic.route(4, apic.IRQ_BASE + 4);
+    // USB: the machine's xHCI controller, if it has one, and the
+    // boot-protocol HID devices on it. The keyboard's characters go to
+    // the terminal like the PS/2 keyboard's.
+    if (drivers.xhci.init()) drivers.hid.start();
 }
 
 /// The kernel's command line, as the bootloader's configuration gives it
