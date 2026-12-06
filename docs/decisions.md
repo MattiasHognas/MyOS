@@ -171,6 +171,17 @@ A decision that is changed is changed here too, with the date and why.
   vector. Tested on a machine QEMU starts with `qemu-xhci` and `usb-kbd`,
   `usb-mouse` and `usb-tablet` (`usb`), the host injecting keys and pointer
   events.
+- **PCI drivers bound by a registry** (2026-12-06, `pci.zig`,
+  `main.zig`): a driver registers what it matches -- vendor and device
+  IDs, or a class -- and a probe function, and the PCI core calls each
+  probe with every device found that it matches (`pci.bind`), so the boot
+  code no longer has to know which drivers the machine has: it registers
+  the drivers once and calls `bind`. A network device carries its own
+  context (`netdev.Device.context`), and `netdev.register` returns the
+  registration, so a driver delivers for its card and not for the first
+  one there is. All PCI drivers -- NVMe, virtio-net, e1000e, xHCI -- moved
+  onto it; none changed inside. The registry is what the driver interface
+  and the driver binaries of their own will be built on.
 
 ## Storage
 

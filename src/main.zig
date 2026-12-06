@@ -310,9 +310,6 @@ fn response(req: anytype) @typeInfo(@TypeOf(req.response)).optional.child {
 /// The initrd image. Public so tests can mount other archives and restore it.
 pub var initrd_image: []const u8 = &.{};
 
-/// True once the NVMe controller has been initialized successfully.
-pub var nvme_ready = false;
-
 /// Set while a panic is being reported, so a panic inside the panic handler
 /// (e.g. while printing the backtrace) halts instead of recursing.
 var panicking = false;
@@ -557,58 +554,18 @@ noinline fn initRest() void {
 
     kernel.pagecache.init(); // before the disks: they may be read through it from now on
     pci.scan();
-    if (pci.find(0x01, 0x08, 0x02)) |dev| {
-        // A queue pair for each CPU the bootloader found (they are started later).
-        const mp: *volatile @TypeOf(mp_request) = &mp_request;
-        const cpus: usize = if (mp.response) |r| @intCast(r.cpu_count) else 1;
-        if (nvme.init(dev, cpus)) {
-            nvme_ready = true;
-            // The disk as a block device, and its partitions.
-            _ = kernel.block.disks.addDisk(drivers.nvme_block.device()) catch |e|
-                log.err("nvme0n1 not registered: {s}", .{@errorName(e)});
-        } else |e| log.err("nvme init failed: {s}", .{@errorName(e)});
-    } else log.warn("no NVMe controller", .{});
+    // The machine's drivers: the PCI core calls each probe with the
+    // devices found that it matches, so nothing here has to know which
+    // drivers the machine has.
+    pci.register(.{ .match = .{ .class = .{ .class = 0x01, .subclass = 0x08, .progif = 0x02 } }, .probe = nvme.probe });
+    pci.register(.{ .match = drivers.virtio_net.MATCH, .probe = drivers.virtio_net.probe });
+    pci.register(.{ .match = drivers.e1000e.MATCH, .probe = drivers.e1000e.probe });
+    pci.register(.{ .match = .{ .class = .{ .class = 0x0c, .subclass = 0x03, .progif = 0x30 } }, .probe = drivers.xhci.probe });
+    const mp: *volatile @TypeOf(mp_request) = &mp_request;
+    // A queue pair for each CPU the bootloader found (they are started later).
+    const cpus: usize = if (mp.response) |r| @intCast(r.cpu_count) else 1;
+    pci.bind(.{ .cpus = cpus });
     kernel.net.stack.start(); // card or no card: the loopback address
-    if (drivers.virtio_net.init()) {
-        drivers.virtio_net.receiver = struct {
-            fn f(frame: []const u8) void {
-                if (kernel.net.netdev.first()) |d| kernel.net.netdev.deliver(d, frame);
-            }
-        }.f;
-        drivers.virtio_net.link_changed = struct {
-            fn f(up: bool) void {
-                if (kernel.net.netdev.first()) |d| kernel.net.netdev.linkChanged(d, up);
-            }
-        }.f;
-        kernel.net.netdev.register(.{
-            .name = "virtio0",
-            .mac = drivers.virtio_net.mac,
-            .send = drivers.virtio_net.send,
-            .link_up = drivers.virtio_net.linkUp,
-            .poll = drivers.virtio_net.poll,
-        });
-    }
-    // The card of a real machine, when there is no virtio one: the same
-    // interface, and the same thread takes its frames.
-    if (drivers.e1000e.init()) {
-        drivers.e1000e.receiver = struct {
-            fn f(frame: []const u8) void {
-                if (kernel.net.netdev.first()) |d| kernel.net.netdev.deliver(d, frame);
-            }
-        }.f;
-        drivers.e1000e.link_changed = struct {
-            fn f(up: bool) void {
-                if (kernel.net.netdev.first()) |d| kernel.net.netdev.linkChanged(d, up);
-            }
-        }.f;
-        kernel.net.netdev.register(.{
-            .name = "e1000e0",
-            .mac = drivers.e1000e.mac,
-            .send = drivers.e1000e.send,
-            .link_up = drivers.e1000e.linkUp,
-            .poll = drivers.e1000e.poll,
-        });
-    }
     if (kernel.net.netdev.first()) |dev0| {
         kernel.net.stack.init(dev0);
         // The address is asked for once threads run. Not in the test
@@ -622,16 +579,15 @@ noinline fn initRest() void {
     apic.timerInit();
     log.info("APIC timer: {s} ({d} ticks/ms in count mode), running at {d} Hz", .{ @tagName(apic.timerMode()), apic.ticks_per_ms, kernel.timer.HZ });
     // The disk's commands wait for their interrupts from now on: their waits have a timeout.
-    if (nvme_ready) nvme.useInterrupts();
+    nvme.useInterrupts();
 
     syscall.init();
 
     // The other CPUs, now that the boot CPU is set up the way each of them must be.
     arch.x86_64.ipi.init();
-    const mp: *volatile @TypeOf(mp_request) = &mp_request;
     arch.x86_64.smp.init(mp.response);
     // Each of the disk's queues interrupts its own CPU, now that they are up.
-    if (nvme_ready) nvme.spreadInterrupts();
+    nvme.spreadInterrupts();
 
     initrd_image = findModule("initrd.tar") orelse @panic("no initrd.tar module");
     kernel.names.init(); // paths walked through the cache of names, from the first mount on
@@ -645,10 +601,10 @@ noinline fn initRest() void {
     serial.initInput(kernel.tty.input);
     idt.register(apic.IRQ_BASE + 4, serialIrq);
     apic.route(4, apic.IRQ_BASE + 4);
-    // USB: the machine's xHCI controller, if it has one, and the
-    // boot-protocol HID devices on it. The keyboard's characters go to
-    // the terminal like the PS/2 keyboard's.
-    if (drivers.xhci.init()) drivers.hid.start();
+    // USB: the machine's xHCI controller, bound by the PCI core above,
+    // and the boot-protocol HID devices on it. The keyboard's characters
+    // go to the terminal like the PS/2 keyboard's.
+    if (drivers.xhci.isPresent()) drivers.hid.start();
 }
 
 /// The kernel's command line, as the bootloader's configuration gives it

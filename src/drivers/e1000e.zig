@@ -29,6 +29,7 @@ const idt = @import("../arch/x86_64/idt.zig");
 const vmm = @import("../arch/x86_64/vmm.zig");
 const msix = @import("msix.zig");
 const pci = @import("pci.zig");
+const netdev = @import("../kernel/net/netdev.zig");
 const pmm = @import("../kernel/pmm.zig");
 const SpinLock = @import("../kernel/sync/spinlock.zig").SpinLock;
 const thread = @import("../kernel/thread.zig");
@@ -44,6 +45,9 @@ const VENDOR: u16 = 0x8086;
 /// ids (I210, I218, I219) share the registers below; they are added
 /// when a machine to try them on is.
 const IDS = [_]u16{ 0x10D3, 0x10F6 };
+
+/// What the PCI core matches this driver against.
+pub const MATCH: pci.Match = .{ .ids = .{ .vendor = VENDOR, .ids = &IDS } };
 
 // Registers, in the BAR0 of memory (Intel's 82574 datasheet, as Linux's
 // `regs.h` and QEMU's model have them).
@@ -164,10 +168,8 @@ fn bump(field: *u64) void {
     _ = @atomicRmw(u64, field, .Add, 1, .monotonic);
 }
 
-/// Find an e1000e and bring it up: false if there is none or it cannot
-/// be used.
-pub fn init() bool {
-    const d = pci.findId(VENDOR, &IDS) orelse return false;
+/// Bring the e1000e device `d` up: false if it cannot be used.
+pub fn init(d: pci.Device) bool {
     pci.enableBusMaster(d);
     mmio = @ptrFromInt(vmm.mapMmio(pci.bar(d, 0), 128 * 1024));
 
@@ -245,6 +247,35 @@ pub fn init() bool {
 fn fail(why: []const u8) bool {
     log.warn("cannot use the device: {s}", .{why});
     return false;
+}
+
+/// The card as the network device table knows it: what the driver
+/// delivers through, so its frames arrive as its own.
+var card: ?*netdev.Device = null;
+
+fn deliverFrame(frame: []const u8) void {
+    if (card) |c| netdev.deliver(c, frame);
+}
+
+fn linkToNetdev(up: bool) void {
+    if (card) |c| netdev.linkChanged(c, up);
+}
+
+/// What the PCI core calls when the e1000e turns up: bring it up, and
+/// register it as a card of its own, so its frames are delivered for it
+/// and not for the first device there is.
+pub fn probe(d: pci.Device, boot: pci.Boot) void {
+    _ = boot;
+    if (!init(d)) return;
+    card = netdev.register(.{
+        .name = "e1000e0",
+        .mac = mac,
+        .send = send,
+        .link_up = linkUp,
+        .poll = poll,
+    });
+    receiver = deliverFrame;
+    link_changed = linkToNetdev;
 }
 
 /// Whether the cable is in.

@@ -513,7 +513,7 @@ pub fn tarfsRead(image: []const u8, path: []const u8, offset: u64, buf: []u8) ?u
 /// Returns the sector's bytes, or null if there is no working NVMe disk or
 /// The read fails.
 pub fn nvmeRead(lba: u64, buf: []u8) ?[]u8 {
-    if (!kernel_root.nvme_ready) return null;
+    if (!nvme.ready) return null;
     const sector = buf[0..nvme.sector_size];
     nvme.read(lba, 1, sector) catch return null;
     return sector;
