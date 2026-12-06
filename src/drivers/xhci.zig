@@ -29,6 +29,7 @@ const std = @import("std");
 
 const pci = @import("pci.zig");
 const msix = @import("msix.zig");
+const driver = @import("driver.zig");
 const pmm = @import("../kernel/pmm.zig");
 const vmm = @import("../arch/x86_64/vmm.zig");
 const idt = @import("../arch/x86_64/idt.zig");
@@ -326,7 +327,8 @@ pub fn init(d: pci.Device) bool {
 /// What the PCI core calls when the xHCI controller turns up: bring the
 /// controller up. The devices on its ports are enumerated by `hid.start`,
 /// once the terminal can take their characters.
-pub fn probe(d: pci.Device, boot: pci.Boot) void {
+pub fn probe(api: *const driver.Api, d: pci.Device, boot: pci.Boot) void {
+    _ = api;
     _ = boot;
     _ = init(d);
 }

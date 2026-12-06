@@ -108,6 +108,7 @@ const SpinLock = @import("../kernel/sync/spinlock.zig").SpinLock;
 const WaitQueue = @import("../kernel/sync/wait_queue.zig").WaitQueue;
 const msix = @import("msix.zig");
 const pci = @import("pci.zig");
+const driver = @import("driver.zig");
 const nvme_block = @import("nvme_block.zig");
 const disks = @import("../kernel/block/disks.zig");
 const cmd = @import("nvme_cmd.zig");
@@ -950,7 +951,8 @@ pub fn init(dev: pci.Device, cpus: usize) !void {
 /// What the PCI core calls when an NVMe controller turns up: initialize
 /// it with a queue pair for each CPU the bootloader found (they are
 /// started later), and the disk as a block device, with its partitions.
-pub fn probe(d: pci.Device, boot: pci.Boot) void {
+pub fn probe(api: *const driver.Api, d: pci.Device, boot: pci.Boot) void {
+    _ = api;
     if (init(d, boot.cpus)) |_| {
         ready = true;
         _ = disks.addDisk(nvme_block.device()) catch |e|

@@ -188,6 +188,7 @@ const tarfs = kernel.fs.tarfs;
 const tmpfs = kernel.fs.tmpfs;
 const pci = drivers.pci;
 const nvme = drivers.nvme;
+const driver_impl = @import("kernel/driver_impl.zig");
 const assert = kernel.debug.assert;
 const backtrace = kernel.debug.backtrace;
 const log_format = kernel.debug.log_format;
@@ -564,7 +565,7 @@ noinline fn initRest() void {
     const mp: *volatile @TypeOf(mp_request) = &mp_request;
     // A queue pair for each CPU the bootloader found (they are started later).
     const cpus: usize = if (mp.response) |r| @intCast(r.cpu_count) else 1;
-    pci.bind(.{ .cpus = cpus });
+    pci.bind(.{ .cpus = cpus }, &driver_impl.api);
     kernel.net.stack.start(); // card or no card: the loopback address
     if (kernel.net.netdev.first()) |dev0| {
         kernel.net.stack.init(dev0);

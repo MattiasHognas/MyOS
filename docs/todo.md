@@ -673,14 +673,6 @@ hold up these.
 
 *Planned* (in Next: the first boot on a real machine; decided 2026-12-01)
 
-- [ ] **A driver interface the e1000e is written against**: one
-  versioned `extern struct` of C-ABI functions, in a file that imports
-  nothing of the kernel, as the only way a driver reaches it: PCI
-  configuration, MSI-X and a vector given out (not fixed), device
-  registers mapped, DMA pages, a lock with its rank, a thread and its
-  waiting, the log, and a network device registered
-  (`src/drivers/e1000e.zig`). Still linked into the kernel. Only what
-  this one driver uses.
 - [ ] **The e1000e as a binary of its own**: a position-independent
   ELF in the initrd with one entry point, loaded at boot from the
   Limine module's tar (before the root is mounted) into a region of
@@ -688,7 +680,7 @@ hold up these.
   `R_X86_64_RELATIVE` relocations, no symbols resolved by name, and an
   image or version that does not fit is refused with a log line. The
   relocation code without kernel dependencies and tested on the host,
-  as `elf_image.zig` is. Needs the interface.
+  as `elf_image.zig` is.
   - Decided 2026-12-06: drivers stay in ring 0; the interface is made
     so that system calls could stand behind it later.
 - [ ] **A Realtek RTL8125**: the test machine's own 2.5 GbE card (Linux's

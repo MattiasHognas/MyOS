@@ -800,9 +800,10 @@ run_scenario() {
             [[ "$scenario" == tests_fxsave || -n "$cases_filter" ]] || expect_case_output
             ;;
         e1000e)
-            # The network cases through the real card's driver.
+            # The network cases through the real card's driver, which
+            # logs through the driver interface (the scope "driver").
             expect_status 1
-            expect_line 'info\(e1000e\): ([0-9a-f]{2}:){5}[0-9a-f]{2}, link up$'
+            expect_line 'info\(driver\): ([0-9a-f]{2}:){5}[0-9a-f]{2}, link up$'
             expect_line '^MYOS_TEST_PASS$'
             expect_line '^MYOS_TEST_SUMMARY passed=[0-9]+ failed=0$'
             if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi

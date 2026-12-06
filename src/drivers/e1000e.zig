@@ -1,9 +1,9 @@
 //! Intel e1000e -- the GbE card QEMU emulates (`-device e1000e`, an
-//! 82574L) and real machines have, under the same interface as
-//! virtio-net (`net/netdev.zig`): registers in a BAR0 of memory, a
-//! receive ring and a transmit ring of 16-byte legacy descriptors in
-//! the kernel's memory, and MSI-X interrupts (one vector, for the
-//! receive queue and for link changes).
+//! 82574L) and real machines have. It is written against the driver
+//! interface (`driver.zig`) and reaches nothing of the kernel but that:
+//! registers in a BAR0 of memory, a receive ring and a transmit ring of
+//! 16-byte legacy descriptors in the kernel's memory, and MSI-X
+//! interrupts (one vector, for the receive queue and for link changes).
 //!
 //! Frames go through the two rings: buffers are posted for the device
 //! to fill (receive) and a frame is handed a descriptor to send
@@ -23,22 +23,11 @@
 //! sees the slot is done (`DD`) when it comes to send again.
 
 const std = @import("std");
+const driver = @import("driver.zig");
 
-const apic = @import("../arch/x86_64/apic.zig");
-const idt = @import("../arch/x86_64/idt.zig");
-const vmm = @import("../arch/x86_64/vmm.zig");
-const msix = @import("msix.zig");
-const pci = @import("pci.zig");
-const netdev = @import("../kernel/net/netdev.zig");
-const pmm = @import("../kernel/pmm.zig");
-const SpinLock = @import("../kernel/sync/spinlock.zig").SpinLock;
-const thread = @import("../kernel/thread.zig");
-const cpu = @import("../arch/x86_64/cpu.zig");
-
-const log = std.log.scoped(.e1000e);
-
-/// The interrupt vector: the receive queue's and the link changes'.
-pub const VECTOR: u8 = 61;
+/// The interface the kernel hands the driver's probe: everything the
+/// card reaches the kernel through.
+var api: *const driver.Api = undefined;
 
 const VENDOR: u16 = 0x8086;
 /// The 82574L and its 82574LA: what QEMU emulates. Other e1000e-family
@@ -47,7 +36,7 @@ const VENDOR: u16 = 0x8086;
 const IDS = [_]u16{ 0x10D3, 0x10F6 };
 
 /// What the PCI core matches this driver against.
-pub const MATCH: pci.Match = .{ .ids = .{ .vendor = VENDOR, .ids = &IDS } };
+pub const MATCH: driver.Match = .{ .ids = .{ .vendor = VENDOR, .ids = &IDS } };
 
 // Registers, in the BAR0 of memory (Intel's 82574 datasheet, as Linux's
 // `regs.h` and QEMU's model have them).
@@ -128,14 +117,16 @@ const TxDesc = extern struct {
 
 var mmio: [*]volatile u8 = undefined;
 
-pub var mac: [6]u8 = @splat(0);
-pub var ready: bool = false;
+var mac: [6]u8 = @splat(0);
+var ready: bool = false;
 
 var rx_descs: [*]volatile RxDesc = undefined;
 var rx_bufs: [RING_SLOTS]u64 = undefined;
 /// The descriptor looked at last, of the ones the device has used.
 var rx_seen: u16 = 0;
-var rx_lock: SpinLock = .{ .rank = .net_rx };
+/// The receive queue's lock, of the kernel's: held while a frame is
+/// given to the stack.
+var rx_lock: ?*anyopaque = null;
 
 var tx_descs: [*]volatile TxDesc = undefined;
 var tx_bufs: [RING_SLOTS]u64 = undefined;
@@ -144,14 +135,7 @@ var tx_busy: [RING_SLOTS]bool = @splat(false);
 /// The transmit slot posted next: the slots go in order, as the device
 /// takes them in order.
 var tx_next: u16 = 0;
-var tx_lock: SpinLock = .{};
-
-/// Frames received, to whoever listens (`netdev.zig`): called on the
-/// card's thread, the frame valid only during the call.
-pub var receiver: ?*const fn (frame: []const u8) void = null;
-/// Who is told when the link goes down or comes up (`netdev.zig`): on
-/// the card's thread, with no lock held.
-pub var link_changed: ?*const fn (up: bool) void = null;
+var tx_lock: ?*anyopaque = null;
 
 fn rd32(off: usize) u32 {
     return @as(*volatile u32, @ptrCast(@alignCast(mmio + off))).*;
@@ -168,10 +152,20 @@ fn bump(field: *u64) void {
     _ = @atomicRmw(u64, field, .Add, 1, .monotonic);
 }
 
+/// A line of log through the interface, formatted here.
+fn logf(level: driver.Level, comptime fmt: []const u8, args: anytype) void {
+    var buf: [128]u8 = undefined;
+    const msg = std.mem.printSentinel(&buf, fmt, args, 0) catch
+        std.mem.printSentinel(&buf, "(message too long)", .{}, 0) catch unreachable;
+    api.log(level, msg.ptr);
+}
+
 /// Bring the e1000e device `d` up: false if it cannot be used.
-pub fn init(d: pci.Device) bool {
-    pci.enableBusMaster(d);
-    mmio = @ptrFromInt(vmm.mapMmio(pci.bar(d, 0), 128 * 1024));
+fn init(d: driver.Device) bool {
+    rx_lock = api.lock_new(.net_rx) orelse return fail("no lock");
+    tx_lock = api.lock_new(.condition) orelse return fail("no lock");
+    api.pci_bus_master(d);
+    mmio = @ptrFromInt(api.map_registers(api.pci_bar(d, 0), 128 * 1024));
 
     // Reset, then the device's own address.
     wr32(CTRL, CTRL_RST);
@@ -184,11 +178,9 @@ pub fn init(d: pci.Device) bool {
     mac[4] = @truncate(rah);
     mac[5] = @truncate(rah >> 8);
 
-    // One MSI-X vector for the receive queue and the link changes.
-    const table = msix.find(d) orelse return fail("no MSI-X");
-    idt.register(VECTOR, onInterrupt);
-    msix.route(table, 0, VECTOR, apic.id());
-    msix.enable(table);
+    // One MSI-X vector for the receive queue and the link changes,
+    // given out by the kernel and not fixed here.
+    if (!api.msix_setup(d, 0, onInterrupt)) return fail("no MSI-X");
 
     // Where the vector of each cause is: all of them vector 0. An entry
     // is the slot's number with the valid bit; the receive queue's is
@@ -205,14 +197,20 @@ pub fn init(d: pci.Device) bool {
 
     // The rings: descriptors in one page each, a buffer of 2 KiB for
     // each slot, two to a page -- one set of pages for each ring.
-    const rx_page = pmm.allocZeroed() orelse return fail("no memory");
-    const tx_page = pmm.allocZeroed() orelse return fail("no memory");
-    rx_descs = @ptrCast(@alignCast(pmm.physToVirt(rx_page)));
-    tx_descs = @ptrCast(@alignCast(pmm.physToVirt(tx_page)));
+    const rx_page = api.alloc_page();
+    if (rx_page == 0) return fail("no memory");
+    const tx_page = api.alloc_page();
+    if (tx_page == 0) return fail("no memory");
+    const rx_virt: [*]u8 = @ptrFromInt(api.page_address(rx_page));
+    const tx_virt: [*]u8 = @ptrFromInt(api.page_address(tx_page));
+    rx_descs = @ptrCast(@alignCast(rx_virt));
+    tx_descs = @ptrCast(@alignCast(tx_virt));
     var i: usize = 0;
     while (i < RING_SLOTS) : (i += 2) {
-        const rx = pmm.allocZeroed() orelse return fail("no memory");
-        const tx = pmm.allocZeroed() orelse return fail("no memory");
+        const rx = api.alloc_page();
+        if (rx == 0) return fail("no memory");
+        const tx = api.alloc_page();
+        if (tx == 0) return fail("no memory");
         rx_bufs[i] = rx;
         tx_bufs[i] = tx;
         if (i + 1 < RING_SLOTS) {
@@ -238,59 +236,60 @@ pub fn init(d: pci.Device) bool {
     wr32(RCTL, RCTL_EN | RCTL_UPE | RCTL_BAM | RCTL_SECRC);
 
     link_seen = linkUp();
-    rx_thread = thread.spawn(rxWorker, null) catch return fail("no thread for it");
+    rx_thread = api.thread_spawn(rxWorker) orelse return fail("no thread for it");
     ready = true;
-    log.info("{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}, link {s}", .{ mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], if (linkUp()) "up" else "down" });
+    logf(.info, "{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}, link {s}", .{ mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], if (linkUp()) "up" else "down" });
     return true;
 }
 
 fn fail(why: []const u8) bool {
-    log.warn("cannot use the device: {s}", .{why});
+    logf(.warn, "cannot use the device: {s}", .{why});
     return false;
 }
 
-/// The card as the network device table knows it: what the driver
+/// The card as the kernel's device table knows it: what the driver
 /// delivers through, so its frames arrive as its own.
-var card: ?*netdev.Device = null;
+var card: ?*anyopaque = null;
 
-fn deliverFrame(frame: []const u8) void {
-    if (card) |c| netdev.deliver(c, frame);
-}
-
-fn linkToNetdev(up: bool) void {
-    if (card) |c| netdev.linkChanged(c, up);
-}
-
-/// What the PCI core calls when the e1000e turns up: bring it up, and
-/// register it as a card of its own, so its frames are delivered for it
-/// and not for the first device there is.
-pub fn probe(d: pci.Device, boot: pci.Boot) void {
+/// What the PCI core calls when the e1000e turns up: check the
+/// interface it is handed, bring the card up, and register it as a card
+/// of its own, so its frames are delivered for it and not for the first
+/// device there is.
+pub fn probe(api_: *const driver.Api, d: driver.Device, boot: driver.Boot) void {
     _ = boot;
+    api = api_;
+    if (api.version != driver.VERSION) {
+        logf(.err, "driver interface version {d}, the card was written for {d}: not using it", .{ api.version, driver.VERSION });
+        return;
+    }
     if (!init(d)) return;
-    card = netdev.register(.{
-        .name = "e1000e0",
-        .mac = mac,
-        .send = send,
-        .link_up = linkUp,
-        .poll = poll,
-    });
-    receiver = deliverFrame;
-    link_changed = linkToNetdev;
+    if (api.netdev_register("e1000e0", &mac, sendC, linkUp, poll)) |c| {
+        card = c;
+    } else {
+        _ = fail("no card slot");
+    }
 }
 
 /// Whether the cable is in.
-pub fn linkUp() bool {
+fn linkUp() callconv(.c) bool {
     return rd32(STATUS) & STATUS_LU != 0;
 }
 
-pub const SendError = error{ NotReady, TooLong, Busy };
+const SendError = error{ NotReady, TooLong, Busy };
+
+/// Send `frame` (an Ethernet frame, without its checksum): true when
+/// it was handed to the device.
+fn sendC(data: [*]const u8, len: usize) callconv(.c) bool {
+    send(data[0..len]) catch return false;
+    return true;
+}
 
 /// Send `frame` (an Ethernet frame, without its checksum).
-pub fn send(frame: []const u8) SendError!void {
+fn send(frame: []const u8) SendError!void {
     if (!ready) return error.NotReady;
     if (frame.len > BUF_LEN) return error.TooLong;
-    const held = tx_lock.acquire();
-    defer tx_lock.release(held);
+    const held = api.lock_acquire(tx_lock);
+    defer api.lock_release(tx_lock, held);
     reclaimTx();
     var busy: usize = 0;
     for (tx_busy) |b| {
@@ -301,7 +300,7 @@ pub fn send(frame: []const u8) SendError!void {
     if (busy >= RING_SLOTS - 1) return error.Busy;
     const slot = tx_next;
     tx_next = @intCast((@as(usize, slot) + 1) % RING_SLOTS);
-    const buf: [*]u8 = pmm.physToVirt(tx_bufs[slot]);
+    const buf: [*]u8 = @ptrFromInt(api.page_address(tx_bufs[slot]));
     @memcpy(buf[0..frame.len], frame);
     tx_descs[slot].addr = tx_bufs[slot];
     tx_descs[slot].lower = @as(u32, @intCast(frame.len)) | TXD_CMD_EOP | TXD_CMD_IFCS | TXD_CMD_RS;
@@ -318,11 +317,11 @@ fn reclaimTx() void {
     }
 }
 
-/// The card's thread (tests keep it to a CPU), as in `virtio_net.zig`.
-pub var rx_thread: ?*thread.Thread = null;
+/// The card's thread, woken by the interrupt.
+var rx_thread: ?*anyopaque = null;
 
 /// Frames taken in one round before the card's thread lets others run.
-pub const BUDGET = 64;
+const BUDGET = 64;
 
 /// Whether the card's thread has work to do: set by the interrupt.
 var scheduled: std.atomic.Value(bool) = .init(false);
@@ -331,8 +330,8 @@ var config_pending: std.atomic.Value(bool) = .init(false);
 /// The link state the thread saw last.
 var link_seen: bool = true;
 
-/// What the card did, counted from boot, for tests and the benchmark.
-pub var stats: struct {
+/// What the card did, counted from boot.
+var stats: struct {
     /// Interrupts taken.
     interrupts: u64 = 0,
     /// Frames taken from the receive ring.
@@ -349,23 +348,26 @@ pub var stats: struct {
 
 /// The receive queue's interrupt (Linux's `skb_recv_done` and
 /// `napi_schedule`), and the link's.
-fn onInterrupt(_: *idt.Frame) void {
+fn onInterrupt() callconv(.c) void {
     bump(&stats.interrupts);
     // The causes are cleared from ICR when the vector is told of them
     // (EIAC): the handler looks at the rings and the link, not at ICR.
     scheduled.store(true, .release);
     config_pending.store(true, .release);
-    if (rx_thread) |t| thread.wake(t);
+    if (rx_thread) |t| api.thread_wake(t);
 }
 
-fn rxWorker() void {
-    _ = cpu.saveAndDisableInterrupts(); // `block` wants them off
+/// Whether the card's thread has work to do: the interrupt set it, or
+/// the link changed.
+fn checkWaiting(_: ?*anyopaque) callconv(.c) bool {
+    return scheduled.load(.acquire) or config_pending.load(.acquire);
+}
+
+fn rxWorker() callconv(.c) void {
     while (true) {
-        while (!scheduled.load(.acquire) and !config_pending.load(.acquire)) thread.block();
-        cpu.restoreInterrupts(1 << 9);
+        api.wait_while(checkWaiting, null);
         if (config_pending.swap(false, .acq_rel)) linkCheck();
         if (scheduled.load(.acquire)) pollLoop();
-        _ = cpu.saveAndDisableInterrupts();
     }
 }
 
@@ -376,7 +378,7 @@ fn pollLoop() void {
         if (n > @atomicLoad(u64, &stats.most_in_round, .monotonic)) @atomicStore(u64, &stats.most_in_round, n, .monotonic);
         if (n == BUDGET) {
             bump(&stats.budget_spent);
-            thread.yieldIfWaiting();
+            api.thread_yield();
             continue;
         }
         // Empty: give the queue up, then a last look, for a frame that
@@ -395,24 +397,25 @@ fn linkCheck() void {
     if (up == link_seen) return;
     link_seen = up;
     bump(&stats.link_changes);
-    log.info("link {s}", .{if (up) "up" else "down"});
-    if (link_changed) |f| f(up);
+    logf(.info, "link {s}", .{if (up) "up" else "down"});
+    if (card) |c| api.netdev_link_changed(c, up);
 }
 
 /// Take up to `limit` slots the device has used; how many it took.
 fn pollSome(limit: usize) usize {
     if (!ready) return 0;
-    const held = rx_lock.acquire();
-    defer rx_lock.release(held);
+    const held = api.lock_acquire(rx_lock);
+    defer api.lock_release(rx_lock, held);
     var given: u16 = 0;
     const head: u16 = @truncate(rd32(RDH));
     while (given < limit and rx_seen != head) : (rx_seen = (rx_seen + 1) % RING_SLOTS) {
         const d = &rx_descs[rx_seen];
         if (d.status & RXD_STAT_DD != 0 and d.status & RXD_STAT_EOP != 0 and d.length != 0) {
             bump(&stats.frames);
-            if (receiver) |r| {
-                const buf: [*]const u8 = pmm.physToVirt(rx_bufs[rx_seen]);
-                r(buf[0..(d.length & 0x1FFF)]);
+            if (card) |c| {
+                const n: usize = d.length & 0x1FFF;
+                const buf: [*]const u8 = @ptrFromInt(api.page_address(rx_bufs[rx_seen]));
+                api.netdev_deliver(c, buf, n);
             }
         }
         // Offered again, at the slot the device comes back to.
@@ -425,7 +428,7 @@ fn pollSome(limit: usize) usize {
 }
 
 /// Take what the device has received, a budget's worth, without waiting
-/// for the interrupt (`netdev.Device.poll`).
-pub fn poll() void {
+/// for the interrupt.
+fn poll() callconv(.c) void {
     _ = pollSome(BUDGET);
 }

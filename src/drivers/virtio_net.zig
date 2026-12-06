@@ -29,6 +29,7 @@ const idt = @import("../arch/x86_64/idt.zig");
 const vmm = @import("../arch/x86_64/vmm.zig");
 const msix = @import("msix.zig");
 const pci = @import("pci.zig");
+const driver = @import("driver.zig");
 const netdev = @import("../kernel/net/netdev.zig");
 const pmm = @import("../kernel/pmm.zig");
 const SpinLock = @import("../kernel/sync/spinlock.zig").SpinLock;
@@ -298,7 +299,8 @@ fn linkToNetdev(up: bool) void {
 /// What the PCI core calls when the virtio-net device turns up: bring it
 /// up, and register it as a card of its own, so its frames are delivered
 /// for it and not for the first device there is.
-pub fn probe(d: pci.Device, boot: pci.Boot) void {
+pub fn probe(api: *const driver.Api, d: pci.Device, boot: pci.Boot) void {
+    _ = api;
     _ = boot;
     if (!init(d)) return;
     card = netdev.register(.{
