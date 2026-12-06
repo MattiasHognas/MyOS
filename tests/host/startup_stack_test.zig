@@ -23,6 +23,8 @@ fn sample(argv: []const []const u8, envp: []const []const u8) startup_stack.Args
         .phnum = 6,
         .entry = 0x401000,
         .hwcap = 0x178bfbff,
+        .uid = .{ 0, 0, 0 },
+        .gid = .{ 0, 0, 0 },
         .clktck = 100,
     };
 }
@@ -96,6 +98,40 @@ test "arguments, environment and auxiliary vector read back as written" {
         const p = v.word(rsp + 8 + 8 * i);
         try expect(p > rsp and p < TOP);
     }
+}
+
+test "the process's users and groups go on the stack, and AT_SECURE says when they differ" {
+    var mem: [2048]u8 = @splat(0xAA);
+    const argv = [_][]const u8{"/bin/prog"};
+    var args = sample(&argv, &.{});
+    args.uid = .{ 1000, 1000, 1000 };
+    args.gid = .{ 100, 100, 100 };
+    const rsp = try startup_stack.build(&mem, TOP, args);
+    const v = View{ .mem = &mem, .top = TOP };
+    // argc, argv[0], its NUL, the envp's NUL: the vector is four words down.
+    const aux = rsp + 32;
+    try expectEqual(1000, v.auxValue(aux, AT.UID).?);
+    try expectEqual(1000, v.auxValue(aux, AT.EUID).?);
+    try expectEqual(100, v.auxValue(aux, AT.GID).?);
+    try expectEqual(100, v.auxValue(aux, AT.EGID).?);
+    // Every user and every group is its real one: not secure.
+    try expectEqual(0, v.auxValue(aux, AT.SECURE).?);
+
+    // The effective user is not the real one: secure, as Linux says.
+    args.uid = .{ 0, 1000, 0 };
+    const rsp2 = try startup_stack.build(&mem, TOP, args);
+    const v2 = View{ .mem = &mem, .top = TOP };
+    try expectEqual(0, v2.auxValue(rsp2 + 32, AT.UID).?);
+    try expectEqual(1000, v2.auxValue(rsp2 + 32, AT.EUID).?);
+    try expectEqual(1, v2.auxValue(rsp2 + 32, AT.SECURE).?);
+
+    // A saved group that is not the real one: secure too.
+    args.uid = .{ 0, 0, 0 };
+    args.gid = .{ 100, 0, 0 };
+    const rsp3 = try startup_stack.build(&mem, TOP, args);
+    const v3 = View{ .mem = &mem, .top = TOP };
+    try expectEqual(100, v3.auxValue(rsp3 + 32, AT.GID).?);
+    try expectEqual(1, v3.auxValue(rsp3 + 32, AT.SECURE).?);
 }
 
 test "the stack pointer is on a 16-byte boundary for every number of strings" {

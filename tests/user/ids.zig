@@ -5,7 +5,11 @@
 //! groups, owns what it makes in `/tmp` (`stat` says so), may give its
 //! file to one of its groups but not to another user or group;
 //! `/proc/self/status` says the same. A saved user 0 lets one come back
-//! (`setuid(0)` with the real user 0). The parent stays user 0. Exits
+//! (`setuid(0)` with the real user 0). Each of the two children then
+//! re-execs the program under its IDs, which says them in the auxiliary
+//! vector (`AT_UID` and the rest, and `AT_SECURE`: 1 when an effective or
+//! a saved user or group is not the real one, as Linux's is).
+//! The parent stays user 0. Exits
 //! with 0, or with the number of the first failing check.
 
 const std = @import("std");
@@ -41,10 +45,59 @@ fn wait(pid: u64) i32 {
     return status;
 }
 
+/// Re-exec this program under the IDs `want` names, which checks them in
+/// its auxiliary vector (`auxvMode`): `want[0]` to `want[2]` the real,
+/// effective and saved user, `want[3]` to `want[5]` the same of the
+/// group, `want[6]` whether `AT_SECURE` must say 1. `check` is the
+/// number of the first failing check on the way.
+fn execAuxv(want: [7]u64, check: u64) noreturn {
+    var nums: [7][21]u8 = undefined;
+    // The name, the marker, the seven numbers, and the NULL that ends it.
+    var arg_list: [10]?[*:0]const u8 = undefined;
+    const name = lib.argv()[0];
+    arg_list[0] = name;
+    arg_list[1] = "auxv";
+    for (want, 0..) |n, i| {
+        // The NUL goes through the array, not the slice: `bufPrint`'s
+        // slice ends at the last digit, and the array has the room.
+        const s = std.fmt.bufPrint(nums[i][0..20], "{d}", .{n}) catch lib.exit(check);
+        nums[i][s.len] = 0;
+        arg_list[2 + i] = @ptrCast(&nums[i]);
+    }
+    arg_list[9] = null;
+    _ = lib.syscall(Sys.execve, @intFromPtr(name), @intFromPtr(&arg_list[0]), @intFromPtr(lib.environPointers()));
+    lib.exit(check); // an execve that failed comes back here
+}
+
+/// The program a child re-execs after dropping its IDs: the auxiliary
+/// vector says the ones it was started with. The arguments after "auxv"
+/// are the numbers `execAuxv` expects.
+fn auxvMode() noreturn {
+    const av = lib.argv();
+    expect(av.len == 9, 60);
+    var want: [7]u64 = undefined;
+    for (av[2..9], 0..) |arg, i| {
+        want[i] = std.fmt.parseInt(u64, std.mem.span(arg), 10) catch lib.exit(61);
+    }
+    expect(lib.auxValue(abi.AT.UID).? == want[0], 62);
+    expect(lib.auxValue(abi.AT.EUID).? == want[1], 63);
+    expect(lib.auxValue(abi.AT.GID).? == want[3], 64);
+    expect(lib.auxValue(abi.AT.EGID).? == want[4], 65);
+    expect(lib.auxValue(abi.AT.SECURE).? == want[6], 66);
+    // What the program can ask for says the same.
+    expect(std.mem.eql(u32, &ids(Sys.getresuid), &.{ @intCast(want[0]), @intCast(want[1]), @intCast(want[2]) }), 67);
+    expect(std.mem.eql(u32, &ids(Sys.getresgid), &.{ @intCast(want[3]), @intCast(want[4]), @intCast(want[5]) }), 68);
+    lib.exit(0);
+}
+
 var path_buf: [32]u8 = undefined;
 var status_buf: [2048]u8 = undefined;
 
 pub fn main() noreturn {
+    // A child re-execs this program with "auxv" under the IDs it dropped
+    // to: it checks the auxiliary vector then, and nothing else.
+    const av = lib.argv();
+    if (av.len > 1 and std.mem.eql(u8, std.mem.span(av[1]), "auxv")) auxvMode();
     expect(lib.syscall(Sys.getuid, 0, 0, 0) == 0 and lib.syscall(Sys.geteuid, 0, 0, 0) == 0 and lib.syscall(Sys.getgid, 0, 0, 0) == 0, 1);
     expect(lib.syscall(Sys.getgroups, 0, 0, 0) == 0, 2);
     const text = std.fmt.bufPrint(path_buf[0..31], "/tmp/ids-{d}", .{lib.syscall(Sys.getpid, 0, 0, 0)}) catch unreachable;
@@ -89,7 +142,10 @@ pub fn main() noreturn {
         const grandchild = lib.syscall(Sys.fork, 0, 0, 0);
         if (grandchild == 0) lib.exit(if (lib.syscall(Sys.geteuid, 0, 0, 0) == 1000) 0 else 1);
         expect(wait(grandchild) == 0, 29);
-        lib.exit(0);
+        // The program started now is under these IDs, and its auxiliary
+        // vector says them, with AT_SECURE 0: every user and every group
+        // is its real one.
+        execAuxv(.{ 1000, 1000, 1000, 100, 100, 100, 0 }, 70);
     }
     expect(wait(child) == 0, 30);
 
@@ -104,7 +160,9 @@ pub fn main() noreturn {
         expect(lib.syscall(Sys.setreuid, 500, 600, 0) == 0 and std.mem.eql(u32, &ids(Sys.getresuid), &.{ 500, 600, 600 }), 44);
         expect(lib.syscall(Sys.setreuid, 600, 500, 0) == 0 and std.mem.eql(u32, &ids(Sys.getresuid), &.{ 600, 500, 500 }), 45);
         expect(lib.syscall(Sys.setreuid, 7, NONE, 0) == lib.err(.PERM), 46);
-        lib.exit(0);
+        // Under these IDs -- an effective user that is not the real one --
+        // the auxiliary vector says them, with AT_SECURE 1.
+        execAuxv(.{ 600, 500, 500, 0, 0, 0, 1 }, 71);
     }
     expect(wait(second) == 0, 47);
 
