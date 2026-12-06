@@ -245,11 +245,10 @@ fn barSize(d: pci.Device, idx: u8) u64 {
     return size;
 }
 
-/// Bring the controller up: find it, reset it, lay out its rings and
+/// Bring the xHCI controller `d` up: reset it, lay out its rings and
 /// run it. Ports are then readable; nothing is enumerated until
-/// `hid.start`. True when a controller was found and is running.
-pub fn init() bool {
-    const d = pci.find(0x0c, 0x03, 0x30) orelse return false;
+/// `hid.start`. True when the controller is running.
+pub fn init(d: pci.Device) bool {
     pci.enableBusMaster(d);
     const bar = pci.bar(d, 0);
     const size = barSize(d, 0);
@@ -322,6 +321,14 @@ pub fn init() bool {
     present = true;
     log.info("{d} ports, {d} slots", .{ num_ports, num_slots });
     return true;
+}
+
+/// What the PCI core calls when the xHCI controller turns up: bring the
+/// controller up. The devices on its ports are enumerated by `hid.start`,
+/// once the terminal can take their characters.
+pub fn probe(d: pci.Device, boot: pci.Boot) void {
+    _ = boot;
+    _ = init(d);
 }
 
 /// True when a controller is up.

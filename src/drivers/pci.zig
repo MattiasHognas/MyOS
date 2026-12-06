@@ -1,7 +1,12 @@
-//! PCI bus enumeration and configuration space access.
+//! PCI bus enumeration, configuration space access, and the binding of
+//! drivers to the devices found.
 //!
 //! Uses the legacy I/O port mechanism (0xCF8 address / 0xCFC data). `scan`
-//! records up to 64 devices at boot; drivers then look them up with `find`.
+//! records up to 64 devices at boot. A driver registers what it matches --
+//! vendor and device ids, or a class -- and a probe function; `bind` then
+//! calls each probe with every device found that it matches, so no boot
+//! code has to know which drivers the machine has. `find` and `findId`
+//! remain for lookups outside the binding.
 
 const std = @import("std");
 
@@ -143,4 +148,61 @@ pub fn findCap(d: Device, id: u8, after: u8) ?u8 {
 /// MMIO accesses and can perform DMA.
 pub fn enableBusMaster(d: Device) void {
     write32(d, 0x04, read32(d, 0x04) | 0b110);
+}
+
+/// What a driver matches: a vendor with its device ids, or a class with
+/// its subclass and programming interface.
+pub const Match = union(enum) {
+    ids: struct { vendor: u16, ids: []const u16 },
+    class: struct { class: u8, subclass: u8, progif: u8 },
+};
+
+/// What the PCI core tells a driver's probe about the machine: the CPUs
+/// the bootloader found, for the drivers that size their queues by them.
+pub const Boot = struct {
+    cpus: usize,
+};
+
+/// A driver: what it matches, and what the PCI core calls with each device
+/// found that it matches.
+pub const Driver = struct {
+    match: Match,
+    probe: *const fn (d: Device, boot: Boot) void,
+};
+
+/// The most drivers registered: a machine's worth of controllers, with
+/// room for the ones a second card and a hub add.
+const MAX_DRIVERS = 8;
+
+var registry: [MAX_DRIVERS]Driver = undefined;
+var n_drivers: usize = 0;
+
+/// Add a driver to the registry, for `bind` to call its probe with every
+/// device found that it matches. Call before `bind`; a driver registered
+/// twice is called twice.
+pub fn register(d: Driver) void {
+    if (n_drivers >= registry.len) {
+        log.warn("driver registry full: a driver was not registered", .{});
+        return;
+    }
+    registry[n_drivers] = d;
+    n_drivers += 1;
+}
+
+fn matches(m: Match, dev: Device) bool {
+    return switch (m) {
+        .ids => |i| dev.vendor == i.vendor and std.mem.indexOfScalar(u16, i.ids, dev.device) != null,
+        .class => |c| dev.class == c.class and dev.subclass == c.subclass and dev.progif == c.progif,
+    };
+}
+
+/// Call each registered driver's probe for each device found that it
+/// matches, the drivers in the order they were registered. Call once,
+/// after `scan`.
+pub fn bind(boot: Boot) void {
+    for (registry[0..n_drivers]) |drv| {
+        for (devices[0..count]) |*dev| {
+            if (matches(drv.match, dev.*)) drv.probe(dev.*, boot);
+        }
+    }
 }

@@ -108,6 +108,8 @@ const SpinLock = @import("../kernel/sync/spinlock.zig").SpinLock;
 const WaitQueue = @import("../kernel/sync/wait_queue.zig").WaitQueue;
 const msix = @import("msix.zig");
 const pci = @import("pci.zig");
+const nvme_block = @import("nvme_block.zig");
+const disks = @import("../kernel/block/disks.zig");
 const cmd = @import("nvme_cmd.zig");
 const blk = @import("../kernel/block/device.zig");
 const thread = @import("../kernel/thread.zig");
@@ -194,6 +196,10 @@ const Queue = struct {
     started: [SLOTS]?*Started = @splat(null),
     ended: ?*Started = null,
 };
+
+/// True once the controller is up and its disk is on its way to being
+/// registered: what the boot code and the tests ask.
+pub var ready = false;
 
 var regs: usize = 0;
 var device: pci.Device = undefined;
@@ -852,9 +858,8 @@ fn abandon() void {
     state.store(.failed, .release);
 }
 
-/// Initialize the NVMe controller `dev` (found by the caller with
-/// `pci.find`) for `cpus` CPUs (what the bootloader reports: the others
-/// are not up yet).
+/// Initialize the NVMe controller `dev` for `cpus` CPUs (what the
+/// bootloader found: the others are not up yet).
 ///
 /// Enables bus mastering, maps the registers and doorbells, resets the
 /// controller, sets up the admin queues and MSI-X, reads Identify
@@ -940,6 +945,17 @@ pub fn init(dev: pci.Device, cpus: usize) !void {
         sector_count,                              sector_size,                       (std.math.mul(u64, sector_count, sector_size) catch std.math.maxInt(u64)) >> 20,
         @as(u64, max_blocks) * sector_size / 1024, if (volatile_cache) "" else "no ", io_count,
     });
+}
+
+/// What the PCI core calls when an NVMe controller turns up: initialize
+/// it with a queue pair for each CPU the bootloader found (they are
+/// started later), and the disk as a block device, with its partitions.
+pub fn probe(d: pci.Device, boot: pci.Boot) void {
+    if (init(d, boot.cpus)) |_| {
+        ready = true;
+        _ = disks.addDisk(nvme_block.device()) catch |e|
+            log.err("nvme0n1 not registered: {s}", .{@errorName(e)});
+    } else |e| log.err("nvme init failed: {s}", .{@errorName(e)});
 }
 
 /// From now on a thread sleeps until its command's interrupt instead of

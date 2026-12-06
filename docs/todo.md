@@ -673,14 +673,6 @@ hold up these.
 
 *Planned* (in Next: the first boot on a real machine; decided 2026-12-01)
 
-- [ ] **PCI drivers bound by a registry**: a driver registers what it
-  matches (vendor and device IDs, or class) and a probe function, and
-  the PCI core calls probe for each device found, instead of `kmain`
-  starting every driver by name and wiring its callbacks by hand
-  (`src/drivers/pci.zig`, `src/main.zig`). A network device carries its
-  own context, so a driver delivers for its card and not for
-  `netdev.first()` (`src/kernel/net/netdev.zig`). All PCI drivers move
-  onto it; none changes inside.
 - [ ] **A driver interface the e1000e is written against**: one
   versioned `extern struct` of C-ABI functions, in a file that imports
   nothing of the kernel, as the only way a driver reaches it: PCI
@@ -688,7 +680,7 @@ hold up these.
   registers mapped, DMA pages, a lock with its rank, a thread and its
   waiting, the log, and a network device registered
   (`src/drivers/e1000e.zig`). Still linked into the kernel. Only what
-  this one driver uses. Needs the registry.
+  this one driver uses.
 - [ ] **The e1000e as a binary of its own**: a position-independent
   ELF in the initrd with one entry point, loaded at boot from the
   Limine module's tar (before the root is mounted) into a region of

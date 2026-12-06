@@ -29,6 +29,7 @@ const idt = @import("../arch/x86_64/idt.zig");
 const vmm = @import("../arch/x86_64/vmm.zig");
 const msix = @import("msix.zig");
 const pci = @import("pci.zig");
+const netdev = @import("../kernel/net/netdev.zig");
 const pmm = @import("../kernel/pmm.zig");
 const SpinLock = @import("../kernel/sync/spinlock.zig").SpinLock;
 const thread = @import("../kernel/thread.zig");
@@ -45,6 +46,9 @@ pub const CONFIG_VECTOR: u8 = 59;
 const VENDOR: u16 = 0x1AF4;
 /// Transitional (also legacy) and modern-only virtio-net.
 const IDS = [_]u16{ 0x1000, 0x1041 };
+
+/// What the PCI core matches this driver against.
+pub const MATCH: pci.Match = .{ .ids = .{ .vendor = VENDOR, .ids = &IDS } };
 
 const CAP_VENDOR: u8 = 0x09;
 const CFG_COMMON: u8 = 1;
@@ -200,10 +204,8 @@ noinline fn setupQueue(q: *Queue, index: u16, writable: bool) !void {
     wr64(common, C_QUEUE_DEVICE, rings_page + 2048);
 }
 
-/// Find a virtio-net device and bring it up: false if there is none or it
-/// cannot be used.
-pub fn init() bool {
-    const d = pci.findId(VENDOR, &IDS) orelse return false;
+/// Bring the virtio-net device `d` up: false if it cannot be used.
+pub fn init(d: pci.Device) bool {
     pci.enableBusMaster(d);
     common = @ptrFromInt(mapCap(d, CFG_COMMON, null) orelse return fail("no common configuration"));
     device_cfg = @ptrFromInt(mapCap(d, CFG_DEVICE, null) orelse return fail("no device configuration"));
@@ -279,6 +281,35 @@ fn fail(why: []const u8) bool {
     log.warn("cannot use the device: {s}", .{why});
     if (@intFromPtr(common) != 0) wr8(common, C_DEVICE_STATUS, STATUS_FAILED);
     return false;
+}
+
+/// The card as the network device table knows it: what the driver
+/// delivers through, so its frames arrive as its own.
+var card: ?*netdev.Device = null;
+
+fn deliverFrame(frame: []const u8) void {
+    if (card) |c| netdev.deliver(c, frame);
+}
+
+fn linkToNetdev(up: bool) void {
+    if (card) |c| netdev.linkChanged(c, up);
+}
+
+/// What the PCI core calls when the virtio-net device turns up: bring it
+/// up, and register it as a card of its own, so its frames are delivered
+/// for it and not for the first device there is.
+pub fn probe(d: pci.Device, boot: pci.Boot) void {
+    _ = boot;
+    if (!init(d)) return;
+    card = netdev.register(.{
+        .name = "virtio0",
+        .mac = mac,
+        .send = send,
+        .link_up = linkUp,
+        .poll = poll,
+    });
+    receiver = deliverFrame;
+    link_changed = linkToNetdev;
 }
 
 /// Whether the cable is in (always, if the device does not say).
