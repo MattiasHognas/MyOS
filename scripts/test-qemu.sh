@@ -73,6 +73,14 @@
 # with zig-out/test/initrd beside it) instead of packaging it again first:
 # CI packages it once per build mode and boots it in several jobs. It is
 # what was packaged last, so not for local use after a change.
+#
+# MYOS_UEFI=1 boots the scenarios under UEFI instead: QEMU is given OVMF's
+# firmware as pflash drives, and boots the ISO's El Torito UEFI image
+# (boot/limine/limine-uefi-cd.bin, which scripts/build.sh puts there) rather
+# than the BIOS boot QEMU's own boot does. Every scenario boots with a fresh
+# copy of the OVMF VARS image, so each is a machine that never booted
+# before. MYOS_OVMF_CODE and MYOS_OVMF_VARS name the two firmware images
+# where the common places of them do not have them.
 set -euo pipefail
 cd "$(dirname "$0")/.."  # run from the repository root
 
@@ -160,6 +168,40 @@ if [[ -n "$cases_filter" ]]; then
     extra+=(-fw_cfg "name=opt/myos/cases,string=${cases_filter//,/,,}")
 fi
 
+# Booting under UEFI (MYOS_UEFI, above): QEMU is given OVMF's firmware as
+# pflash drives, and each boot a fresh copy of the VARS image (OVMF's NVRAM),
+# as a machine that has never booted before. The firmware images are found in
+# the common places of them, or named by MYOS_OVMF_CODE and MYOS_OVMF_VARS.
+uefi="${MYOS_UEFI:-0}"
+ovmf_code=""
+ovmf_vars=""
+if [[ "$uefi" == 1 || "$uefi" == true ]]; then
+    uefi=1
+    ovmf_code="${MYOS_OVMF_CODE:-}"
+    ovmf_vars="${MYOS_OVMF_VARS:-}"
+    if [[ -z "$ovmf_code" ]]; then
+        for d in /usr/share/OVMF /usr/share/ovmf/x64 /usr/share/ovmf /usr/share/edk2/ovmf /usr/share/edk2/x64; do
+            [[ -n "$ovmf_code" ]] && break
+            for c in OVMF_CODE_4M.fd OVMF_CODE.4m.fd OVMF_CODE.fd; do
+                if [[ -z "$ovmf_code" && -f "$d/$c" ]]; then ovmf_code="$d/$c"; fi
+            done
+        done
+    fi
+    if [[ -z "$ovmf_vars" && -n "$ovmf_code" ]]; then
+        # The VARS image of the same package: the one that goes with it.
+        case "${ovmf_code##*/}" in
+            *CODE_4M.fd) ovmf_vars="${ovmf_code%/*}/OVMF_VARS_4M.fd" ;;
+            *CODE.4m.fd) ovmf_vars="${ovmf_code%/*}/OVMF_VARS.4m.fd" ;;
+            *CODE.fd) ovmf_vars="${ovmf_code%/*}/OVMF_VARS.fd" ;;
+        esac
+        [[ -n "$ovmf_vars" && -f "$ovmf_vars" ]] || ovmf_vars=""
+    fi
+    if [[ -z "$ovmf_code" || -z "$ovmf_vars" ]]; then
+        echo "MYOS_UEFI is set, but no OVMF firmware was found: install the ovmf package, or name the two images with MYOS_OVMF_CODE and MYOS_OVMF_VARS" >&2
+        exit 1
+    fi
+fi
+
 # Boot one scenario on the CPU model $2 (default: max, every feature QEMU
 # emulates; "host" runs on the host's CPU with KVM) with $3 CPUs (default:
 # 1). $4 is the scenario name the kernel is told (default: $1); $5, if
@@ -192,6 +234,15 @@ boot() {
         cp --sparse=always "$test_disk" "$disk"
         printf 'Hello from the NVMe test disk!' |
             dd of="$disk" conv=notrunc status=none
+    fi
+
+    # UEFI: OVMF's firmware, with a fresh copy of the VARS image (OVMF's
+    # NVRAM), so every boot is of a machine that has never booted before.
+    local -a ovmf_pflash=()
+    if ((uefi)); then
+        cp "$ovmf_vars" "$dir/ovmf-vars.fd"
+        ovmf_pflash=(-drive "if=pflash,format=raw,readonly=on,file=$ovmf_code"
+            -drive "if=pflash,format=raw,file=$dir/ovmf-vars.fd")
     fi
 
     # The suites talk with the host (`tools/net-peer`, built by `zig
@@ -244,8 +295,11 @@ boot() {
         wait "$peer_pid" 2>/dev/null || true
     fi
 
-    # Normalize serial CRLF line endings for log validation.
-    tr -d '\r' <"$raw" >"$log"
+    # Normalize serial CRLF line endings for log validation, and strip the
+    # ANSI escape sequences OVMF's firmware leaves on the line (a cursor
+    # position, say, right before the kernel's first output under UEFI).
+    tr -d '\r' <"$raw" |
+        sed -E 's/\x1b\[[0-9;?]*[a-zA-Z]//g' >"$log"
 }
 
 # Wait until the shell asks for a line: the serial log $1 ends with its
@@ -305,6 +359,7 @@ run_qemu() {
         -cdrom "$iso" -boot d \
         -display none -monitor none -serial stdio \
         -no-reboot \
+        "${ovmf_pflash[@]}" \
         -drive file="$disk",if=none,id=nvm,format=raw \
         -device nvme,serial=myos-test,drive=nvm \
         -netdev "user,id=net0,ipv6=off$forward" -device virtio-net-pci,netdev=net0 \

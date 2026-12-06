@@ -687,8 +687,8 @@ hold up these.
 - [ ] **A first boot on a real machine**: the system from Limine's
   entry in memory (no partition of its own, no disk written), on a CPU not
   affected by Meltdown; what it finds, what fails, written down, and a
-  task for each. Needs the tasks above, and the scenarios under UEFI
-  (Testing). Then CPU feature discovery checked on it.
+  task for each. Needs the tasks above. Then CPU feature discovery
+  checked on it.
 
 *When needed*
 
@@ -716,8 +716,15 @@ hold up these.
   freed (the cache of names' retired entries, or names evicted, are
   likely) and make the case's footprint check hold in a filtered run.
 
-- [ ] **The QEMU scenarios under UEFI (OVMF) too**: CI boots them with
-  legacy BIOS only.
+- [ ] **A deep case can spike past the stack warning now and then**: the
+  .NET diagnostics case of the suite reaches 10064 bytes of a thread's
+  kernel stack, 176 below the 10240 the host checks `MYOS_STACK_PEAK`
+  against, and now and then takes it to 10280 and fails the run: one
+  UEFI run of `hpet_off` and one CI run of `tests` (Debug) did, both on
+  2026-12-06, every other run at 10064. The extra 216 bytes are the
+  same every time, most likely a page fault nested in the case's
+  syscall path. What the frames are, and whether the case or the check
+  should give way.
 
 *When needed*
 
