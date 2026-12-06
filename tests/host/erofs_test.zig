@@ -825,10 +825,7 @@ fn run(dir: std.Io.Dir, argv: []const []const u8) !?std.process.RunResult {
 }
 
 fn ran(dir: std.Io.Dir, argv: []const []const u8) !bool {
-    const r = (try run(dir, argv)) orelse {
-        std.debug.print("skipped: {s} is not installed\n", .{argv[0]});
-        return false;
-    };
+    const r = (try run(dir, argv)) orelse return false;
     defer gpa.free(r.stdout);
     defer gpa.free(r.stderr);
     if (!r.term.success()) {

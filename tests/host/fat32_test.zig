@@ -1239,10 +1239,7 @@ fn run(dir: std.Io.Dir, argv: []const []const u8) !?std.process.RunResult {
 }
 
 fn ran(dir: std.Io.Dir, argv: []const []const u8) !bool {
-    const r = (try run(dir, argv)) orelse {
-        std.debug.print("skipped: {s} is not installed\n", .{argv[0]});
-        return false;
-    };
+    const r = (try run(dir, argv)) orelse return false;
     defer gpa.free(r.stdout);
     defer gpa.free(r.stderr);
     if (!r.term.success()) {
@@ -1328,10 +1325,7 @@ test "Linux's tools: fsck.fat accepts what mkfat makes" {
         const dev = mem.device("mkfat");
         _ = try mkfat.make(gpa, &dev, &tree, .{ .sector_size = c[0], .cluster_size = c[1], .label = "FROM MKFAT" });
         try tmp.dir.writeFile(io, .{ .sub_path = "mkfat.img", .data = bytes });
-        const r = (try run(tmp.dir, &.{ "fsck.fat", "-n", "-v", "mkfat.img" })) orelse {
-            std.debug.print("skipped: fsck.fat is not installed\n", .{});
-            return error.SkipZigTest;
-        };
+        const r = (try run(tmp.dir, &.{ "fsck.fat", "-n", "-v", "mkfat.img" })) orelse return error.SkipZigTest;
         defer gpa.free(r.stdout);
         defer gpa.free(r.stderr);
         if (!r.term.success() or std.mem.indexOf(u8, r.stdout, "differ") != null) {

@@ -887,14 +887,11 @@ test "crash states: a file grown, shrunk; files and a directory made; removed; r
         .{ setupTwo, moveDir, &[_]Want{ keep_txt, old_file, big_file, .{ .path = "/dir/inner", .any = &.{ null, "inner" } }, .{ .path = "/moved/inner", .any = &.{ null, "inner" } } }, Keep{ .paths = &.{ "/dir/inner", "/moved/inner" }, .data = "inner" } },
         .{ setupTwo, manyEntries, &[_]Want{ keep_txt, inner, old_file, big_file }, null },
     };
-    var states: usize = 0;
     inline for (cases) |c| {
         const r = try crashTest(c[0], c[1], c[2], c[3]);
         try expectEqual(@as(usize, 0), r.failures);
         try expect(r.states > 1);
-        states += r.states;
     }
-    std.debug.print("fat32 crash states tried: {d}\n", .{states});
 }
 
 /// Files removed and others written between, so that the clusters of the
@@ -934,7 +931,6 @@ test "crash states: files removed, their clusters taken by files written after" 
     }, null);
     try expectEqual(@as(usize, 0), r.failures);
     try expect(r.states > 1);
-    std.debug.print("fat32 crash states tried (removed, then taken): {d}\n", .{r.states});
 }
 
 // ---------------------------------------------------------------------
@@ -975,10 +971,7 @@ test "Linux's tools: fsck.fat finds nothing wrong with what this wrote, mtools r
     try t.v.commitFile(&f);
     try t.v.finish();
     try tmp.dir.writeFile(io, .{ .sub_path = "mine.img", .data = t.mem.bytes });
-    const r = (try run(tmp.dir, &.{ "fsck.fat", "-n", "-v", "mine.img" })) orelse {
-        std.debug.print("skipped: fsck.fat is not installed\n", .{});
-        return error.SkipZigTest;
-    };
+    const r = (try run(tmp.dir, &.{ "fsck.fat", "-n", "-v", "mine.img" })) orelse return error.SkipZigTest;
     defer gpa.free(r.stdout);
     defer gpa.free(r.stderr);
     if (!r.term.success() or std.mem.indexOf(u8, r.stdout, "differ") != null) {
@@ -1020,7 +1013,7 @@ test "Linux's tools: fsck.fat finds nothing wrong with what this wrote, mtools r
             std.debug.print("fsck.fat after mcopy and more:\n{s}{s}\n", .{ again.stdout, again.stderr });
             return error.TestUnexpectedResult;
         }
-    } else std.debug.print("skipped: mcopy is not installed\n", .{});
+    }
 }
 
 test "where a chain goes: one piece for a file written in one go, pieces for one written in turns with another; the reader's place in the chain is kept" {
