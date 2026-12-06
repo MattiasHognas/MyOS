@@ -11,23 +11,17 @@
 const std = @import("std");
 
 const cpu = @import("../arch/x86_64/cpu.zig");
+const driver = @import("driver.zig");
 
 const log = std.log.scoped(.pci);
 
 var devices: [64]Device = undefined;
 var count: usize = 0;
 
-/// A PCI function found by `scan`: its bus address, IDs and class codes.
-pub const Device = struct {
-    bus: u8,
-    dev: u8,
-    func: u8,
-    vendor: u16,
-    device: u16,
-    class: u8,
-    subclass: u8,
-    progif: u8,
-};
+/// A PCI function found by `scan`: its bus address, IDs and class codes
+/// -- the device the driver interface describes, so the drivers the PCI
+/// core binds are handed the very type they are written against.
+pub const Device = driver.Device;
 
 /// Read the 32-bit configuration register at offset `off` (rounded down to a
 /// multiple of 4) of function `bus:dev.func`.
@@ -150,24 +144,19 @@ pub fn enableBusMaster(d: Device) void {
     write32(d, 0x04, read32(d, 0x04) | 0b110);
 }
 
-/// What a driver matches: a vendor with its device ids, or a class with
-/// its subclass and programming interface.
-pub const Match = union(enum) {
-    ids: struct { vendor: u16, ids: []const u16 },
-    class: struct { class: u8, subclass: u8, progif: u8 },
-};
+/// What a driver matches, as the driver interface describes it: a
+/// driver declares the match it is found by (`MATCH`).
+pub const Match = driver.Match;
 
-/// What the PCI core tells a driver's probe about the machine: the CPUs
-/// the bootloader found, for the drivers that size their queues by them.
-pub const Boot = struct {
-    cpus: usize,
-};
+/// What the PCI core tells a driver's probe about the machine, as the
+/// driver interface describes it.
+pub const Boot = driver.Boot;
 
 /// A driver: what it matches, and what the PCI core calls with each device
-/// found that it matches.
+/// found that it matches, with the interface of the driver (`driver.zig`).
 pub const Driver = struct {
     match: Match,
-    probe: *const fn (d: Device, boot: Boot) void,
+    probe: *const fn (api: *const driver.Api, d: Device, boot: Boot) void,
 };
 
 /// The most drivers registered: a machine's worth of controllers, with
@@ -197,12 +186,12 @@ fn matches(m: Match, dev: Device) bool {
 }
 
 /// Call each registered driver's probe for each device found that it
-/// matches, the drivers in the order they were registered. Call once,
-/// after `scan`.
-pub fn bind(boot: Boot) void {
+/// matches, the drivers in the order they were registered, with the
+/// interface of the drivers. Call once, after `scan`.
+pub fn bind(boot: Boot, api: *const driver.Api) void {
     for (registry[0..n_drivers]) |drv| {
         for (devices[0..count]) |*dev| {
-            if (matches(drv.match, dev.*)) drv.probe(dev.*, boot);
+            if (matches(drv.match, dev.*)) drv.probe(api, dev.*, boot);
         }
     }
 }

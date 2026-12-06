@@ -182,6 +182,19 @@ A decision that is changed is changed here too, with the date and why.
   one there is. All PCI drivers -- NVMe, virtio-net, e1000e, xHCI -- moved
   onto it; none changed inside. The registry is what the driver interface
   and the driver binaries of their own will be built on.
+- **The driver interface the e1000e is written against** (2026-12-06,
+  `drivers/driver.zig`, `kernel/driver_impl.zig`): one versioned
+  `extern struct` of C-ABI functions, in a file that imports nothing of
+  the kernel, as the only way a driver reaches it: a device's BAR and
+  bus mastering, MSI-X with a vector given out (not fixed), device
+  registers mapped, DMA pages, a lock with its rank, a thread and its
+  waiting, the log, and a network device registered. The kernel builds
+  the instance and the PCI core hands it to each driver's probe; the
+  e1000e is written against the interface alone and refuses an interface
+  it was not written for. It is still linked into the kernel, so it can
+  become a binary of its own -- a task of its own -- without change.
+  Only what this one driver uses: the other drivers keep their
+  kernel-side probes.
 
 ## Storage
 
