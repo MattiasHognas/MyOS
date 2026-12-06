@@ -25,7 +25,8 @@
 //!
 //! **Files.** A file looked up or made is a small block of the heap
 //! (`File`) with what its entry says (`fat32.File`), one per file however
-//! many nodes hold it, listed in its volume: its size and first cluster
+//! many nodes hold it, listed in its volume by the place of its entry
+//! (`Volume.index`): its size and first cluster
 //! change in memory as it is written and reach its entry when it is
 //! committed (rule 4), so every node of it must see the same. A file
 //! written and let go stays listed until it is committed. A file whose
@@ -98,8 +99,10 @@ const Volume = struct {
     /// What `fat32.zig` reads and writes: `cached`'s device.
     dev: blk.Device,
     read_only: bool,
-    /// The files nodes hold, or held and not yet committed.
-    files: ?*File = null,
+    /// The files nodes hold, or held and not yet committed, chained by
+    /// the place of their entry (`Entry.location`): a file's node is
+    /// found without walking them all.
+    index: [BUCKETS]?*File = @splat(null),
     /// Its first failure has been told (the volume refuses changes since).
     told: bool = false,
     /// The committer knows of a change since it last committed.
@@ -134,12 +137,20 @@ const File = struct {
     /// Clusters kept on the volume for the file's growth that its pages
     /// have and the volume has not yet (`keepRoom`, `settle`).
     reserved: u64 = 0,
-    prev: ?*File = null,
-    next: ?*File = null,
+    /// The bucket of `Volume.index` it is chained in, and the next file
+    /// in that chain. Changed only under the volume's lock, as the
+    /// volume's files are.
+    bucket: u16 = 0,
+    hnext: ?*File = null,
 };
 
 /// The files a volume keeps the pages of at most.
 const OBJECTS_KEPT = 1024;
+
+/// The buckets `Volume.index` chains its files in, a power of two: the
+/// some 2000 files listed at once the benchmarks have leave chains of
+/// about one file.
+const BUCKETS = 2048;
 
 pub const MountError = blockfs.MountError;
 pub const UnmountError = blockfs.UnmountError;
@@ -194,7 +205,7 @@ fn open(dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*b
     v.cached = .{ .inner = dev, .obj = obj };
     v.dev = v.cached.device(read_only);
     v.read_only = read_only;
-    v.files = null;
+    @memset(&v.index, null);
     v.told = false;
     v.noted = false;
     v.object_count = 0;
@@ -241,7 +252,7 @@ noinline fn say(name: []const u8, why: []const u8) void {
 noinline fn opened(v: *Volume, name: []const u8) void {
     const fv = &v.vol;
     log.info("{s}: FAT32, {d} clusters of {d} bytes{s}{s}", .{
-        name,                                                                       fv.cluster_count,                                                                    fv.cluster_bytes,
+        name,                                                                       fv.cluster_count,                                                                  fv.cluster_bytes,
         if (fv.backup_matches == false) ", the backup boot sector differs" else "", if (fv.dirty) ", not cleanly unmounted last time (fsck.fat can check it)" else "",
     });
     if (v.read_only) return;
@@ -272,9 +283,13 @@ fn destroy(m: *blockfs.Mounted) void {
         commitAllLocked(v) catch {};
         v.vol.finish() catch log.warn("{s}: the last sync failed: what was written since the last one may be lost", .{v.common.dev.name});
     }
-    while (v.files) |f| {
-        v.files = f.next;
-        heap.allocator.destroy(f);
+    for (&v.index) |*slot| {
+        var f = slot.*;
+        slot.* = null;
+        while (f) |x| {
+            f = x.hnext;
+            heap.allocator.destroy(x);
+        }
     }
     v.vol.deinit();
     v.common.lock.unlock();
@@ -441,16 +456,18 @@ fn committer() void {
 /// Every file of `v` (locked) committed, those no node holds let go of,
 /// and the volume synced.
 fn commitAllLocked(v: *Volume) vfs.Error!void {
-    var it = v.files;
     var first_error: ?vfs.Error = null;
-    while (it) |f| {
-        it = f.next;
-        v.names.changed();
-        v.vol.commitFile(&f.f) catch |e| {
-            first_error = toVfs(v, e);
-            continue;
-        };
-        if (f.refs.load(.acquire) == 0 and f.f.location != 0) unlist(v, f);
+    for (&v.index) |*slot| {
+        var it = slot.*;
+        while (it) |f| {
+            it = f.hnext; // first: `unlist` below takes `f` out of the chain
+            v.names.changed();
+            v.vol.commitFile(&f.f) catch |e| {
+                first_error = toVfs(v, e);
+                continue;
+            };
+            if (f.refs.load(.acquire) == 0 and f.f.location != 0) unlist(v, f);
+        }
     }
     v.vol.sync() catch |e| return toVfs(v, e);
     if (first_error) |e| return e;
@@ -488,17 +505,53 @@ fn failed(v: *Volume, e: fat32.Error) vfs.Error {
     return error.Io;
 }
 
+/// The bucket of `Volume.index` the entry at `location` chains in. FAT's
+/// entry locations run in step (multiples of 32), so the location's own
+/// bits would put neighbours in one chain: Knuth's multiplicative
+/// constant, and the top bits of the product, spread them.
+fn bucketOf(location: u64) usize {
+    return @intCast((location *% 0x9E3779B97F4A7C15) >> (64 - @ctz(@as(u64, BUCKETS))));
+}
+
 /// The file listed for the entry at `location`, if any.
 fn listed(v: *Volume, location: u64) ?*File {
-    var it = v.files;
-    while (it) |f| : (it = f.next) if (f.f.location == location) return f;
+    var it = v.index[bucketOf(location)];
+    while (it) |f| : (it = f.hnext) if (f.f.location == location) return f;
     return null;
+}
+
+/// The file `f` listed for its entry's place (`v` locked).
+fn addListed(v: *Volume, f: *File) void {
+    f.bucket = @intCast(bucketOf(f.f.location));
+    f.hnext = v.index[f.bucket];
+    v.index[f.bucket] = f;
+}
+
+/// The file `f` unlisted from the bucket it is chained in (`v` locked).
+/// Its entry's place may have gone since (`nameGone`), so the bucket is
+/// the one kept, not the one the place says now.
+fn removeListed(v: *Volume, f: *File) void {
+    var at = &v.index[f.bucket];
+    while (at.*) |x| {
+        if (x == f) {
+            at.* = x.hnext;
+            return;
+        }
+        at = &x.hnext;
+    }
+}
+
+/// The file `f`'s entry has moved to `location` (a `rename`): listed for
+/// the new place, and not for the old (`v` locked).
+fn rehashListed(v: *Volume, f: *File, location: u64) void {
+    removeListed(v, f);
+    f.f.location = location;
+    addListed(v, f);
 }
 
 fn unlist(v: *Volume, f: *File) void {
     unreserve(v, f);
-    if (f.prev) |p| p.next = f.next else v.files = f.next;
-    if (f.next) |n| n.prev = f.prev;
+    removeListed(v, f);
     heap.allocator.destroy(f);
 }
 
@@ -507,9 +560,8 @@ fn unlist(v: *Volume, f: *File) void {
 fn nodeFor(v: *Volume, e: *const fat32.Entry) ?vfs.Node {
     const f = listed(v, e.location) orelse blk: {
         const made = heap.allocator.create(File) catch return null;
-        made.* = .{ .vol = v, .refs = .init(0), .f = fat32.File.of(e), .next = v.files };
-        if (v.files) |first| first.prev = made;
-        v.files = made;
+        made.* = .{ .vol = v, .refs = .init(0), .f = fat32.File.of(e) };
+        addListed(v, made);
         break :blk made;
     };
     if (f.refs.fetchAdd(1, .acq_rel) == 0) _ = v.common.open.fetchAdd(1, .monotonic);
@@ -762,10 +814,10 @@ fn rename(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
             v.vol.freeChain(r.replaced_first) catch |e| toVfs(v, e)
         else
             nameGone(v, r.replaced_location, r.replaced_first);
-        if (moving) |m| m.f.location = r.location;
+        if (moving) |m| rehashListed(v, m, r.location);
         return gone;
     }
-    if (moving) |m| m.f.location = r.location;
+    if (moving) |m| rehashListed(v, m, r.location);
 }
 
 /// What FAT cannot hold: links, FIFOs and sockets, owners.
@@ -1075,17 +1127,19 @@ fn writeBackAll(v: *Volume) bool {
             v.common.lock.lock();
             defer v.common.lock.unlock();
             var seen: usize = 0;
-            var it = v.files;
-            while (it) |f| : (it = f.next) {
-                seen += 1;
-                if (seen <= skip) continue;
-                const fo = f.object orelse continue;
-                if (fo.obj.unwritten.load(.acquire) == 0) continue;
-                if (n == found.len) break;
-                filemap.get(fo);
-                found[n] = fo;
-                n += 1;
-                skip = seen;
+            buckets: for (&v.index) |*slot| {
+                var it = slot.*;
+                while (it) |f| : (it = f.hnext) {
+                    seen += 1;
+                    if (seen <= skip) continue;
+                    const fo = f.object orelse continue;
+                    if (fo.obj.unwritten.load(.acquire) == 0) continue;
+                    if (n == found.len) break :buckets;
+                    filemap.get(fo);
+                    found[n] = fo;
+                    n += 1;
+                    skip = seen;
+                }
             }
         }
         if (n == 0) return ok;
@@ -1205,10 +1259,12 @@ fn uncache(f: *File) void {
 /// Too many objects kept: one that nobody uses just now is let go of
 /// (`v` locked).
 fn letOneGo(v: *Volume) void {
-    var it = v.files;
-    while (it) |f| : (it = f.next) {
-        const fo = f.object orelse continue;
-        if (fo.cached and fo.refs.load(.acquire) == 1) return uncache(f);
+    for (&v.index) |*slot| {
+        var it = slot.*;
+        while (it) |f| : (it = f.hnext) {
+            const fo = f.object orelse continue;
+            if (fo.cached and fo.refs.load(.acquire) == 1) return uncache(f);
+        }
     }
 }
 
@@ -1225,8 +1281,10 @@ fn uncacheAll(m: *blockfs.Mounted) void {
     }
     v.common.lock.lock();
     defer v.common.lock.unlock();
-    var it = v.files;
-    while (it) |f| : (it = f.next) uncache(f);
+    for (&v.index) |*slot| {
+        var it = slot.*;
+        while (it) |f| : (it = f.hnext) uncache(f);
+    }
 }
 
 /// `blockfs.Mounted.kept`: busy, it stays mounted: committed as before.

@@ -142,17 +142,6 @@ and its notes, is this file at the tag `v0.1.0`
 
 *Planned*
 
-- [ ] **FAT32: a file's node found without walking the volume's list of
-  files.** `vfat_stat` is 13.7 times Linux (4.6 µs; 21.8 and 47.7 with 2
-  and 4 copies), measured 2026-12-02 after the directory index, which
-  took the scans away (`vfat_lookup` 2.57): in its profile
-  (`tools/bench/results/fat32-dirs-vfat-stat-profile.txt`) `fatfs.nodeAt`
-  and `nodeFor` are the kernel's largest part, each a walk of every
-  `File` the volume lists (`listed`: files held, written and not yet
-  committed, or kept with their pages, some 2000 there) for every node
-  asked. A table by the entry's place (`Entry.location`), as myfs's
-  chains by inode; with several copies the volume's mutex is next (the
-  FAT32 page-fill task below).
 - [ ] **Writing a large file as fast as Linux's ext4**: `native_seq_write`
   3.7 times Linux with one copy (72.8 µs a 64 KiB call against 19.7 µs)
   and 3.6 with four (235 µs against 65 µs), measured 2026-12-01 after the
