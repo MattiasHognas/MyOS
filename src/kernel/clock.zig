@@ -4,7 +4,9 @@
 //!
 //! - **The TSC**, where the CPU's is invariant (it runs at one rate
 //!   whatever the CPU's speed and sleep states: CPUID 0x80000007, EDX bit
-//!   8), calibrated against the HPET at boot, and every CPU's in step with
+//!   8), calibrated at boot -- against the HPET where there is one, else
+//!   from the CPUID's leaves 0x15 and 0x16, and where those say nothing
+//!   against the PM timer (`pm_timer.zig`) -- and every CPU's in step with
 //!   the boot CPU's. Reading it is an instruction, and programs read it
 //!   through the vDSO without the kernel. Under KVM only where KVM says it
 //!   keeps the virtual CPUs' TSCs in step (`kvmclock.tscStable`).
@@ -15,7 +17,9 @@
 //!   Linux then. 55 ns a `clock_gettime` against the TSC's 16 (Zen 5 host,
 //!   2026-12-01).
 //! - **The HPET** otherwise: a slow access to a device (a VM exit under a
-//!   hypervisor), and runtimes read the clock all the time.
+//!   hypervisor), and runtimes read the clock all the time. Where there
+//!   is no HPET (some firmwares hide it) and the TSC is not invariant, the
+//!   TSC is the clock and may drift -- the machine has nothing better.
 //!
 //! **Every CPU's TSC in step.** Every CPU that comes up checks its TSC
 //! against the boot CPU's (`syncCpu`, as Linux's `check_tsc_sync_target`):
@@ -58,6 +62,7 @@ const std = @import("std");
 
 const cpu = @import("../arch/x86_64/cpu.zig");
 const hpet = @import("../drivers/hpet.zig");
+const pm_timer = @import("../drivers/pm_timer.zig");
 const rtc = @import("../drivers/rtc.zig");
 const tsc_sync = @import("tsc_sync.zig");
 const kvmclock = @import("../arch/x86_64/kvmclock.zig");
@@ -92,6 +97,13 @@ var wall_offset_ns: u64 = 0;
 /// 2026-01-01, for a machine whose RTC says nothing usable.
 const FALLBACK_EPOCH_SECONDS: u64 = 1_767_225_600;
 const NS_PER_SEC: u64 = 1_000_000_000;
+
+/// Busy-wait for at least `ns` nanoseconds on the clock's source. Does
+/// not yield the CPU. (The LAPIC timer's calibration waits with it.)
+pub fn sleepNs(ns: u64) void {
+    const end = nanos() + ns;
+    while (nanos() < end) std.atomic.spinLoopHint();
+}
 
 /// The TSC, read after everything before it (`lfence`, written as bytes:
 /// the kernel is built without SSE2). A plain `rdtsc` may be done ahead
@@ -144,42 +156,137 @@ fn tscBesideHpet() struct { tsc: u64, hpet: u64 } {
     return .{ .tsc = best_tsc, .hpet = best_hpet };
 }
 
-/// Calibrate the TSC against the HPET (over 50 ms), and read the RTC.
-/// Once, on the boot CPU, after `hpet.init`.
+/// Whether the CPU is Intel's: the TSC-rate leaves 0x15 and 0x16 are
+/// Intel's (Linux checks the vendor the same way).
+fn intelCpuid() bool {
+    const v = cpu.cpuid(0, 0);
+    // "GenuineIntel", as the vendor string's three registers hold it.
+    return v.ebx == 0x756E_6547 and v.edx == 0x4965_6E69 and v.ecx == 0x6C65_746E;
+}
+
+/// The TSC's rate from the CPUID's leaves, as Linux's `native_calibrate_tsc`
+/// does: leaf 0x15 gives the ratio of the TSC to the core crystal (the
+/// denominator in EAX, the numerator in EBX) and, where it reports one
+/// (ECX), the crystal's frequency in Hz; leaf 0x16 gives the processor's
+/// base frequency in MHz, and the TSC runs at it. Null where the leaves
+/// say nothing.
+fn tscRateCpuid() ?u64 {
+    if (!intelCpuid()) return null;
+    if (cpu.cpuid(0, 0).eax < 0x15) return null;
+    const r15 = cpu.cpuid(0x15, 0);
+    if (r15.eax == 0 or r15.ebx == 0) return null; // no ratio
+    if (r15.ecx != 0) {
+        // The crystal reported: the rate follows from the ratio.
+        return @intCast(@as(u128, r15.ecx) * r15.ebx / r15.eax);
+    }
+    if (cpu.cpuid(0, 0).eax < 0x16) return null;
+    const r16 = cpu.cpuid(0x16, 0);
+    if (r16.eax == 0) return null;
+    // The base frequency: the TSC runs at it (Linux takes the crystal
+    // from the two leaves the same way, to the same rate).
+    return @as(u64, r16.eax) * 1_000_000;
+}
+
+/// The TSC's rate measured against the PM timer: five windows of 10 ms
+/// of PM timer time, the TSC counted in each, and the middle rate kept --
+/// a stop of the CPU by its host (KVM) inside a window puts that window's
+/// rate off, and the median of five takes two of them out. Null where
+/// there is no PM timer or it does not run.
+fn tscRatePmTimer() ?u64 {
+    if (!pm_timer.present) return null;
+    var rates: [5]u64 = undefined;
+    var n: usize = 0;
+    while (n < rates.len) {
+        const want: u32 = @intCast(pm_timer.HZ / 100); // ~10 ms of ticks
+        const p1 = pm_timer.raw();
+        const t1 = rdtsc();
+        var p2 = p1;
+        var spins: u32 = 0;
+        while (((p2 -% p1) & pm_timer.MASK) < want) {
+            p2 = pm_timer.raw();
+            std.atomic.spinLoopHint();
+            spins += 1;
+            if (spins > 10_000_000) return null; // the counter does not run
+        }
+        const t2 = rdtsc();
+        rates[n] = @intCast(@as(u128, t2 -% t1) * pm_timer.HZ / ((p2 -% p1) & pm_timer.MASK));
+        n += 1;
+    }
+    // The median of five, by insertion sort. Not `std.mem.sort`: for this
+    // it pulls in a block sort whose frame is over twelve kilobytes
+    // (`sort.block`, check-frames: 12752 bytes) -- a kernel stack that
+    // big in one frame steps over the guard page.
+    for (1..rates.len) |i| {
+        const v = rates[i];
+        var j = i;
+        while (j > 0 and rates[j - 1] > v) : (j -= 1) {
+            rates[j] = rates[j - 1];
+        }
+        rates[j] = v;
+    }
+    return rates[rates.len / 2];
+}
+
+/// Calibrate the TSC -- against the HPET where there is one (over 50 ms),
+/// else from the CPUID's leaves and where those say nothing against the
+/// PM timer -- and read the RTC. Once, on the boot CPU, after `hpet.init`
+/// and `pm_timer.init`.
 pub fn init() void {
     kvm = kvmclock.init();
     {
-        const a = tscBesideHpet();
-        hpet.sleepNs(50_000_000);
-        const b = tscBesideHpet();
-        const t1 = b.tsc;
-        const h1 = b.hpet;
-        const ticks = b.tsc -% a.tsc;
-        const ns = b.hpet - a.hpet;
+        var t1: u64 = 0; // the TSC at the end of the measurement
+        var ref_ns: u64 = 0; // the clock's reading there: where the HPET's is, else 0
+        var hz: u64 = 0; // the TSC's rate the measurement gave
+
+        if (hpet.present) {
+            const a = tscBesideHpet();
+            hpet.sleepNs(50_000_000);
+            const b = tscBesideHpet();
+            t1 = b.tsc;
+            ref_ns = b.hpet;
+            const ticks = b.tsc -% a.tsc;
+            const ns = b.hpet - a.hpet;
+            if (ticks > 0 and ns > 0) hz = @intCast(@as(u128, ticks) * NS_PER_SEC / ns);
+        } else {
+            hz = tscRateCpuid() orelse tscRatePmTimer() orelse 0;
+        }
+
         // The rate, whether or not the TSC can be the clock: what the
         // counters of CPU time, kept in TSC cycles, are turned into time
-        // with (`cycleHz`).
-        if (ticks > 0 and ns > 0) cycle_hz = @intCast(@as(u128, ticks) * NS_PER_SEC / ns);
-        if (kvm) {
-            // KVM's time, counted from where the HPET's is.
-            kvm_offset = h1 -% kvmclock.timeAt(t1);
-        }
-        if (invariantTsc() and ticks > 0 and ns > 0) {
-            tsc_hz = @intCast(@as(u128, ticks) * NS_PER_SEC / ns);
-            mult = @intCast((@as(u128, ns) << SHIFT) / ticks);
+        // with (`cycleHz`). Where the TSC is not invariant this is only
+        // roughly right, as Linux's accounting is then too.
+        if (hz != 0) {
+            cycle_hz = hz;
+            mult = @intCast((@as(u128, NS_PER_SEC) << SHIFT) / hz);
             base_tsc = t1;
-            base_ns = h1;
+            base_ns = ref_ns;
+        }
+        if (kvm) {
+            // KVM's time, counted from where the clock's is.
+            kvm_offset = ref_ns -% kvmclock.timeAt(t1);
+        }
+        if (invariantTsc() and hz != 0) {
+            tsc_hz = hz;
             if (kvm and !kvmclock.tscStable()) {
                 source.store(.kvmclock, .release);
-                log.info("TSC: invariant, {d} MHz; KVM does not say the CPUs' TSCs are in step: the monotonic clock is kvmclock", .{tsc_hz / 1_000_000});
+                log.info("TSC: invariant, {d} MHz; KVM does not say the CPUs' TSCs are in step: the monotonic clock is kvmclock", .{hz / 1_000_000});
             } else {
                 source.store(.tsc, .release);
-                log.info("TSC: invariant, {d} MHz, the monotonic clock{s}", .{ tsc_hz / 1_000_000, if (kvm) " (KVM keeps the CPUs' TSCs in step)" else "" });
+                log.info("TSC: invariant, {d} MHz, the monotonic clock{s}", .{ hz / 1_000_000, if (kvm) " (KVM keeps the CPUs' TSCs in step)" else "" });
             }
         } else if (kvm) {
             source.store(.kvmclock, .release);
             log.info("TSC: not invariant; the monotonic clock is kvmclock", .{});
-        } else log.info("TSC: not invariant; the monotonic clock is the HPET", .{});
+        } else if (hpet.present) {
+            log.info("TSC: not invariant; the monotonic clock is the HPET", .{});
+        } else if (hz != 0) {
+            // No HPET and the TSC not invariant: the TSC is the clock,
+            // which may drift -- the machine has nothing better.
+            source.store(.tsc, .release);
+            log.warn("TSC: not invariant and no HPET; the monotonic clock is the TSC, which may drift", .{});
+        } else {
+            @panic("no HPET, no PM timer, and the TSC's rate unknown; the machine has no clock");
+        }
     }
 
     const now_ns = nanos();
@@ -220,7 +327,7 @@ var kvm_last = std.atomic.Value(u64).init(0);
 /// value, so they make the system call (`vdsoState`).
 fn kvmNanos() u64 {
     const flags = cpu.saveAndDisableInterrupts();
-    const raw = if (kvmclock.readyHere()) kvmclock.read(rdtsc) +% kvm_offset else hpet.nanos(); // (a CPU coming up, before `syncCpu`)
+    const raw = if (kvmclock.readyHere()) kvmclock.read(rdtsc) +% kvm_offset else tscNanos(); // (a CPU coming up, before `syncCpu`)
     cpu.restoreInterrupts(flags);
     var last = kvm_last.load(.acquire);
     while (raw > last) last = kvm_last.cmpxchgWeak(last, raw, .acq_rel, .acquire) orelse return raw;

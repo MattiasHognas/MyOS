@@ -952,7 +952,8 @@ noinline fn backtraceInner() TestError!void {
 fn fwCfgScenario() TestError!void {
     var buf: [32]u8 = undefined;
     const scenario = fw_cfg.readFile("opt/myos/scenario", &buf) orelse return error.Failed;
-    const want = if (expect_fxsave) "tests_fxsave" else if (expect_cpus > 1) "tests_smp" else "tests";
+    const want = if (expect_fxsave) "tests_fxsave" else if (expect_cpus > 1) "tests_smp"
+        else if (expect_hpet_off) "hpet_off" else "tests";
     try check(std.mem.eql(u8, scenario, want));
     try check(fw_cfg.readFile("opt/myos/does-not-exist", &buf) == null);
 }
@@ -1707,6 +1708,8 @@ fn debugTrapEntry() TestError!void {
 
 /// True in the `tests_fxsave` scenario, where QEMU hides XSAVE from the kernel.
 var expect_fxsave = false;
+/// True in the `hpet_off` scenario, where the machine has no HPET at all.
+var expect_hpet_off = false;
 /// CPUs the scenario's machine has.
 var expect_cpus: usize = 1;
 
@@ -4240,9 +4243,11 @@ noinline fn pickScenario() void {
     if (std.mem.eql(u8, scenario, "bench")) scenarioBench("");
     if (std.mem.startsWith(u8, scenario, "bench:")) scenarioBench(scenario["bench:".len..]);
     expect_fxsave = std.mem.eql(u8, scenario, "tests_fxsave");
+    expect_hpet_off = std.mem.eql(u8, scenario, "hpet_off");
     const smp_run = std.mem.eql(u8, scenario, "tests_smp");
     expect_cpus = if (smp_run) 4 else 1; // as `scripts/test-qemu.sh` starts QEMU
-    if (!std.mem.eql(u8, scenario, "tests") and !expect_fxsave and !smp_run) panicFmt("unknown test scenario '{s}'", .{scenario});
+    if (!std.mem.eql(u8, scenario, "tests") and !expect_fxsave and !smp_run and
+        !std.mem.eql(u8, scenario, "hpet_off")) panicFmt("unknown test scenario '{s}'", .{scenario});
 }
 
 /// Run one test case and return whether it passed. Unless the case must

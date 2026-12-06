@@ -48,9 +48,9 @@ and its notes, is this file at the tag `v0.1.0`
   built on it.
 - **A first boot on a real machine**: the Planned tasks of
   [Hardware and platform](#hardware-and-platform) (USB keyboards and
-  mice, a real network card, booting without an HPET, then the boot
-  itself). Decided 2026-12-01: after the I/O core, so the new drivers
-  are written on the completion core once.
+  mice, a real network card, then the boot itself). Decided 2026-12-01:
+  after the I/O core, so the new drivers are written on the completion
+  core once.
 - **Profiles, and the sandboxing calls onto views and rights** (the
   Planned tasks of [Views, rights and profiles](#views-rights-and-profiles)),
   **together with the desktop's groundwork** (the framebuffer
@@ -690,11 +690,6 @@ hold up these.
   under the same interface as virtio-net (`netdev`). Its Wi-Fi (Realtek
   RTL8922AE, Wi-Fi 7) is not planned: firmware, 802.11 and WPA are a
   stack of their own.
-- [ ] **Booting without an HPET**: the kernel panics without one ("no
-  HPET"), and some firmware hides it. The TSC's rate from CPUID (leaves
-  0x15 and 0x16) or measured against the ACPI PM timer, and the timers
-  without the HPET. Tested by booting QEMU without one (`-machine
-  hpet=off`).
 - [ ] **A first boot on a real machine**: the system from Limine's
   entry in memory (no partition of its own, no disk written), on a CPU not
   affected by Meltdown; what it finds, what fails, written down, and a
