@@ -28,6 +28,7 @@ scenario. The scenario name reaches the kernel through QEMU's fw_cfg device
 | `tests_smp` | Runs the same suite on a machine with four CPUs (`-smp 4`), all taking threads, except during the tests that must be alone (see [below](#tests-and-several-cpus)) | As `tests`, and the boot log says `4 of 4 CPUs online` (`tests` and `tests_fxsave` require `1 of 1`) |
 | `tests_kvm` | The same as `tests_smp`, on the host's own CPU with KVM (`-enable-kvm -cpu host`): real hardware and real parallelism instead of the emulator | As `tests_smp`, with whatever extended state the host has. Skipped, with a notice, if `/dev/kvm` cannot be used or the kernel refuses the host's CPU (Meltdown) |
 | `hpet_off` | The whole suite on a machine without an HPET (`-machine q35,hpet=off`): the clocks go without it -- the TSC's rate from the CPUID's leaves or measured against the ACPI PM timer, and the TSC as the monotonic clock where it is not invariant | As `tests`, and the boot log says `no HPET; the clocks go without it` |
+| `e1000e` | The network cases through the e1000e card (`-device e1000e`, QEMU's 82574L) instead of virtio-net: the ARP request and its reply by interrupt, the gateway answering a ping, and 300 KiB of TCP with the host -- the driver of a real machine's card, under the same interface as virtio-net | Exit code 0, `MYOS_TEST_PASS`, the summary with nothing failing, no `[FAIL]` lines, and the boot log naming the card and its link (`info(e1000e): <mac>, link up`) |
 | `usb` | The usb case alone, on a machine with an xHCI controller and the boot-protocol devices on it (`-device qemu-xhci -device usb-kbd -device usb-mouse -device usb-tablet`): the controller is reset, its ports and slots enumerated and the three devices bound, the keyboard's keys reach the terminal as the PS/2 keyboard's do, and the mouse's and the tablet's reports arrive; the host injects keys and pointer events through QMP once it sees the `MYOS_USB_KEYS` marker the kernel prints | Exit code 0, `info(xhci): N ports, N slots`, `info(hid): 3 device(s) bound`, `MYOS_USB_KEYS`, `MYOS_TEST_PASS`, `MYOS_TEST_SUMMARY passed=1 failed=0`, no `[FAIL]` lines, and the peak kernel stack usage (`MYOS_STACK_PEAK`) under its warning level |
 | `panic_smp` | Panics on a machine with four CPUs while a thread on each prints without end | Exit code 1, the panic message and a backtrace through `scenarioPanicSmp`, and no other output after the panic began (the panicking CPU halts the others first) |
 | `panic` | Fails a subsystem assertion two calls deep | Exit code 1, the panic message, a symbolized backtrace through `scenarioPanicInner` and `scenarioPanic` |
@@ -642,10 +643,11 @@ Tools ──┬── Host tests
   never booted next to each other on one runner (four CPUs). `others` is
   `scripts/test-qemu.sh --except tests tests_smp tests_kvm`: `tests_fxsave`,
   `hpet_off` (the suite on a machine without an HPET, its own boot, not
-  booted next to the short ones), the short scenarios (booted at once, as
-  locally), `persist`, `image`
+  booted next to the short ones), `e1000e` (the network cases through the
+  real card's driver, its own boot), the short scenarios (booted at once,
+  as locally), `persist`, `image`
   and `shell`, and the KASLR check, which compares the boots of the run it
-  is in (20 of them here); in Debug also the add-glibc test
+  is in (21 of them here); in Debug also the add-glibc test
   (`tools/add-glibc/test.sh`). `tests_kvm` enables `/dev/kvm` and is
   skipped, saying so, on a runner without it. A failed job uploads its
   serial logs as `serial-logs-<mode>-<part>`.

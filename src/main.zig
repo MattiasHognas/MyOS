@@ -49,6 +49,7 @@ pub const drivers = struct {
     pub const nvme = @import("drivers/nvme.zig");
     pub const nvme_block = @import("drivers/nvme_block.zig");
     pub const virtio_net = @import("drivers/virtio_net.zig");
+    pub const e1000e = @import("drivers/e1000e.zig");
     pub const pci = @import("drivers/pci.zig");
     pub const ps2_keyboard = @import("drivers/ps2_keyboard.zig");
     pub const serial = @import("drivers/serial.zig");
@@ -586,7 +587,30 @@ noinline fn initRest() void {
             .link_up = drivers.virtio_net.linkUp,
             .poll = drivers.virtio_net.poll,
         });
-        kernel.net.stack.init(kernel.net.netdev.first().?);
+    }
+    // The card of a real machine, when there is no virtio one: the same
+    // interface, and the same thread takes its frames.
+    if (drivers.e1000e.init()) {
+        drivers.e1000e.receiver = struct {
+            fn f(frame: []const u8) void {
+                if (kernel.net.netdev.first()) |d| kernel.net.netdev.deliver(d, frame);
+            }
+        }.f;
+        drivers.e1000e.link_changed = struct {
+            fn f(up: bool) void {
+                if (kernel.net.netdev.first()) |d| kernel.net.netdev.linkChanged(d, up);
+            }
+        }.f;
+        kernel.net.netdev.register(.{
+            .name = "e1000e0",
+            .mac = drivers.e1000e.mac,
+            .send = drivers.e1000e.send,
+            .link_up = drivers.e1000e.linkUp,
+            .poll = drivers.e1000e.poll,
+        });
+    }
+    if (kernel.net.netdev.first()) |dev0| {
+        kernel.net.stack.init(dev0);
         // The address is asked for once threads run. Not in the test
         // kernel: its cases count threads and memory, and ask themselves.
         if (comptime !build_options.is_test) {
