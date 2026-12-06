@@ -673,16 +673,6 @@ hold up these.
 
 *Planned* (in Next: the first boot on a real machine; decided 2026-12-01)
 
-- [ ] **The e1000e as a binary of its own**: a position-independent
-  ELF in the initrd with one entry point, loaded at boot from the
-  Limine module's tar (before the root is mounted) into a region of
-  its own, under the kernel image's W^X rules; only
-  `R_X86_64_RELATIVE` relocations, no symbols resolved by name, and an
-  image or version that does not fit is refused with a log line. The
-  relocation code without kernel dependencies and tested on the host,
-  as `elf_image.zig` is.
-  - Decided 2026-12-06: drivers stay in ring 0; the interface is made
-    so that system calls could stand behind it later.
 - [ ] **A Realtek RTL8125**: the test machine's own 2.5 GbE card (Linux's
   `r8169` drives it), under the same interface as virtio-net and the
   e1000e (`netdev`), as a binary of its own through the driver
@@ -702,6 +692,13 @@ hold up these.
   receive thread, the held doorbell), so the driver interface needs a
   way to ask a driver for those first; NVMe also its per-CPU queues
   and block completions.
+- [ ] **The loader picks up every driver in the initrd**: rather than
+  `main.zig` naming each driver image, the loader enumerates the driver
+  images in the initrd (`drivers/*.elf`) and loads each one -- checking
+  its descriptor, the interface version and the W^X rules, and refusing
+  what does not fit -- so adding a driver is putting its image in the
+  folder and nothing more. The e1000e is the first; virtio-net, NVMe
+  and the RTL8125 join it as binaries of their own.
 - [ ] **Driver frames named in backtraces**: a loaded driver's symbols
   beside the kernel's (`src/kernel/debug/symbols.zig`), and the stack
   frame check over driver binaries.

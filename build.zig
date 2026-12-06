@@ -533,6 +533,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "log_format", "src/kernel/debug/log_format.zig" },
         .{ "user_range", "src/kernel/user_range.zig" },
         .{ "elf_image", "src/kernel/elf_image.zig" },
+        .{ "elf_reloc", "src/kernel/elf_reloc.zig" },
         .{ "abi", "src/abi/linux.zig" },
         .{ "sysret", "src/arch/x86_64/sysret.zig" },
         .{ "fpu", "src/arch/x86_64/fpu.zig" },

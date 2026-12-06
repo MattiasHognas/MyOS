@@ -59,6 +59,20 @@ for f in zig-out/bin/bin-*; do
     name=$(basename "$f")
     cp "$f" "$initrd/usr/bin/${name#bin-}"
 done
+
+# The e1000e driver, as a binary of its own: a position-independent ELF with
+# the single entry point `driver_entry`, which the kernel loads from the
+# initrd before the root is mounted and binds through the PCI core
+# (src/kernel/driver_load.zig). Built here rather than by `zig build` because
+# the descriptor in `.myos_driver` -- what the kernel reads to check the
+# interface version and find the card -- is kept only with `-rdynamic`, an
+# option the build step's linker does not offer.
+mkdir -p "$initrd/drivers"
+zig build-exe src/drivers/e1000e_bin.zig \
+    -fPIE -fPIC -fentry=driver_entry -rdynamic \
+    -O ReleaseSmall -target x86_64-freestanding-none \
+    -femit-bin="$initrd/drivers/e1000e.elf"
+
 printf 'Welcome to MyOS!\n' > "$initrd/etc/motd"
 # The one user there is to programs: user 0 (the kernel has no users; this
 # is what the identity calls and `stat` report). C libraries look it up

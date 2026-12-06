@@ -49,7 +49,6 @@ pub const drivers = struct {
     pub const nvme = @import("drivers/nvme.zig");
     pub const nvme_block = @import("drivers/nvme_block.zig");
     pub const virtio_net = @import("drivers/virtio_net.zig");
-    pub const e1000e = @import("drivers/e1000e.zig");
     pub const pci = @import("drivers/pci.zig");
     pub const ps2_keyboard = @import("drivers/ps2_keyboard.zig");
     pub const serial = @import("drivers/serial.zig");
@@ -189,6 +188,19 @@ const tmpfs = kernel.fs.tmpfs;
 const pci = drivers.pci;
 const nvme = drivers.nvme;
 const driver_impl = @import("kernel/driver_impl.zig");
+const driver_load = @import("kernel/driver_load.zig");
+const driver = @import("drivers/driver.zig");
+
+/// The entry point of the e1000e binary, set when the loader hands it back:
+/// the trampoline the PCI core calls for the card goes through here to reach
+/// the loaded image.
+var e1000e_entry: driver_load.Entry = undefined;
+
+/// The PCI core's probe for the e1000e card, which is a binary of its own:
+/// it calls the entry point the loader gave back.
+fn e1000e_probe(api: *const driver.Api, d: driver.Device, mach: driver.Boot) void {
+    e1000e_entry(api, d, mach);
+}
 const assert = kernel.debug.assert;
 const backtrace = kernel.debug.backtrace;
 const log_format = kernel.debug.log_format;
@@ -554,13 +566,21 @@ noinline fn initRest() void {
     kernel.profile.initCpu();
 
     kernel.pagecache.init(); // before the disks: they may be read through it from now on
+    initrd_image = findModule("initrd.tar") orelse @panic("no initrd.tar module");
     pci.scan();
     // The machine's drivers: the PCI core calls each probe with the
     // devices found that it matches, so nothing here has to know which
     // drivers the machine has.
     pci.register(.{ .match = .{ .class = .{ .class = 0x01, .subclass = 0x08, .progif = 0x02 } }, .probe = nvme.probe });
     pci.register(.{ .match = drivers.virtio_net.MATCH, .probe = drivers.virtio_net.probe });
-    pci.register(.{ .match = drivers.e1000e.MATCH, .probe = drivers.e1000e.probe });
+    // The e1000e is a binary of its own: the loader reads it from the
+    // initrd, maps and relocates it into the driver window, and the PCI core
+    // binds it through the trampoline above. A machine without that card
+    // simply does not bind it.
+    if (driver_load.load(initrd_image, "drivers/e1000e.elf")) |bin| {
+        e1000e_entry = bin.entry;
+        pci.register(.{ .match = bin.match, .probe = e1000e_probe });
+    } else |_| {}
     pci.register(.{ .match = .{ .class = .{ .class = 0x0c, .subclass = 0x03, .progif = 0x30 } }, .probe = drivers.xhci.probe });
     const mp: *volatile @TypeOf(mp_request) = &mp_request;
     // A queue pair for each CPU the bootloader found (they are started later).
@@ -590,7 +610,6 @@ noinline fn initRest() void {
     // Each of the disk's queues interrupts its own CPU, now that they are up.
     nvme.spreadInterrupts();
 
-    initrd_image = findModule("initrd.tar") orelse @panic("no initrd.tar module");
     kernel.names.init(); // paths walked through the cache of names, from the first mount on
     vfs.mountRoot(tarfs.init(initrd_image));
     // The image cannot be written to; /tmp can, and forgets at power-off.

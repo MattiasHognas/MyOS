@@ -826,9 +826,11 @@ a busy development machine.
 | `src/abi/linux.zig` | The user/kernel ABI (Linux's syscall numbers, error values and flags), imported by the kernel and by user programs (see [syscalls](syscalls.md)) |
 | `src/arch/x86_64/` | GDT/TSS with the double-fault, NMI, debug and machine-check emergency stacks, IDT and interrupt entry, APIC, paging (`vmm`), context switch, syscall entry and the `sysretq`/`iretq` choice (`syscall`, `sysret`), per-CPU data behind the GS base (`percpu`), starting the other CPUs (`smp`), requests between CPUs (`ipi`), x87/SSE/AVX state (`fpu`), fault-tolerant user copies and UMIP/SMEP/SMAP (`usercopy`), speculation guards (`nospec`), the Meltdown check (`meltdown`), port I/O |
 | `src/boot/limine.zig` | Limine boot protocol requests and responses |
-| `src/drivers/` | Serial, PS/2 keyboard, HPET, the RTC, PCI with MSI-X and the registry that binds drivers to the devices found, the driver interface (`driver.zig`) the e1000e is written against, NVMe (`nvme`, its commands `nvme_cmd`, and the block device `nvme_block`), virtio-net, the e1000e, USB (`xhci`, `hid`) |
+| `src/drivers/` | Serial, PS/2 keyboard, HPET, the RTC, PCI with MSI-X and the registry that binds drivers to the devices found, the driver interface (`driver.zig`) the e1000e is written against, NVMe (`nvme`, its commands `nvme_cmd`, and the block device `nvme_block`), virtio-net, the e1000e (and `e1000e_bin`, the entry point the kernel loads
+it from as a binary of its own), USB (`xhci`, `hid`) |
 | `src/firmware/acpi.zig` | ACPI table discovery and MADT parsing |
-| `src/kernel/` | Physical memory (`pmm`, `page_bitmap`), heap, guarded kernel stacks (`kstack`), user memory (`vm_regions`, `user_memory`), threads and the scheduler, processes and their limits, signals, futexes, the random-number generator, ELF loading (`elf_image`, `elf`), the system calls (`syscall`, `uaccess`), the VFS, `/proc` (`procfs`), pipes, epoll and readiness, sockets (`socket`, `unix`, `netlink`), views and the network grant (`view`, `viewids`, `netgrant`), the page cache (`pagecache_core`, `pagecache`, `filemap`), the terminal, the vDSO's data (`vdso`), counters and the profiler (`stats`, `profile`) |
+| `src/kernel/` | Physical memory (`pmm`, `page_bitmap`), heap, guarded kernel stacks (`kstack`), user memory (`vm_regions`, `user_memory`), threads and the scheduler, processes and their limits, signals, futexes, the random-number generator, ELF loading (`elf_image`, `elf`, `elf_reloc`) and loading a driver that is
+a binary of its own (`driver_load`), the system calls (`syscall`, `uaccess`), the VFS, `/proc` (`procfs`), pipes, epoll and readiness, sockets (`socket`, `unix`, `netlink`), views and the network grant (`view`, `viewids`, `netgrant`), the page cache (`pagecache_core`, `pagecache`, `filemap`), the terminal, the vDSO's data (`vdso`), counters and the profiler (`stats`, `profile`) |
 | `src/kernel/block/` | The block layer: devices and their registry, GPT partitions, nodes in `/dev`, a disk in memory, the recorder of writes for the crash replay |
 | `src/kernel/net/` | The network stack (`stack`), TCP (`tcp`), packets, DHCP, fragment reassembly, route netlink's messages |
 | `src/kernel/sync/` | Spinlocks, wait queues, mutexes and the timer queue; `src/kernel/timer.zig` drives the timers and provides sleep |
@@ -870,6 +872,40 @@ A test program (`/test/<name>`, in the test image only) is
 `tests/user/<name>.zig` with MyOS's own small runtime (`tests/user/lib.zig`): see
 `tests/user/hello.zig`, and add its name to the test programs' list in
 `build.zig`.
+
+### A driver that is a binary of its own
+
+The e1000e is the first driver shipped this way: `drivers/e1000e_bin.zig`
+wraps it, `scripts/build.sh` builds it and the kernel loads it in
+`kernel/driver_load.zig` before the root is mounted. To build one:
+
+1. Write the driver against the driver interface (`drivers/driver.zig`) --
+   reach nothing of the kernel but the interface -- with a single
+   `callconv(.c)` entry point taking the interface, the matched device and
+   the machine.
+2. Export a descriptor in `.myos_driver` (`driver.Descriptor`, built with
+   `driver.descriptor` from the driver's `Match`). The kernel reads it to
+   check the interface version and find the card, before calling the entry
+   point.
+3. Build it position-independent with a single entry point, and keep the
+   descriptor with `-rdynamic` -- the linker the build step uses does not
+   offer it, so `scripts/build.sh` builds the driver rather than `zig
+   build`:
+
+   ```bash
+   zig build-exe <src>.zig -fPIE -fPIC -fentry=<entry> -rdynamic \
+       -O ReleaseSmall -target x86_64-freestanding-none \
+       -femit-bin=initrd/drivers/<name>.elf
+   ```
+
+4. Load it with `driver_load.load` and register the match it returns with
+   the PCI core (`main.zig`).
+
+The kernel maps the image into a window of its own under the kernel image's
+W^X rules, applies its `R_X86_64_RELATIVE` relocations and calls the entry
+point; nothing is resolved by name, so the driver must not need a symbol
+resolved by name or a copy relocation. The relocation code (`elf_reloc.zig`)
+has no kernel dependencies and is tested on the host.
 
 ### Waiting, locking and time in kernel code
 

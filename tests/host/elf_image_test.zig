@@ -442,3 +442,83 @@ fn fuzzOne(_: void, smith: *std.testing.Smith) anyerror!void {
 test "elf image: coverage-guided fuzz" {
     try std.testing.fuzz({}, fuzzOne, .{});
 }
+
+// ---- findSection ----
+
+var sect_image: [1024]u8 = undefined;
+
+/// Build an ELF image in `sect_image` with a section header table for
+/// `findSection` to search: a null section, the section name string table,
+/// then one section per name in `names`, each holding `payload_len` bytes
+/// at address `0x1000 + i * 0x100`. Returns the image.
+fn buildSections(names: []const []const u8, payload_len: u64) []u8 {
+    const buf = &sect_image;
+    @memset(buf, 0);
+    @memcpy(buf[0..4], "\x7fELF");
+    buf[4] = 2;
+    buf[5] = 1;
+    buf[6] = 1;
+    std.mem.writeInt(u16, buf[16..18], 3, .little); // ET_DYN
+    std.mem.writeInt(u16, buf[18..20], 0x3E, .little); // EM_X86_64
+    std.mem.writeInt(u32, buf[20..24], 1, .little);
+    std.mem.writeInt(u64, buf[40..48], 64, .little); // e_shoff
+    std.mem.writeInt(u16, buf[52..54], 64, .little); // e_ehsize
+    std.mem.writeInt(u16, buf[54..56], 56, .little); // e_phentsize
+    std.mem.writeInt(u16, buf[56..58], 0, .little); // e_phnum
+    const shnum: u16 = @intCast(names.len + 2);
+    std.mem.writeInt(u16, buf[58..60], 64, .little); // e_shentsize
+    std.mem.writeInt(u16, buf[60..62], shnum, .little); // e_shnum
+    std.mem.writeInt(u16, buf[62..64], 1, .little); // e_shstrndx
+
+    // The section name string table: a leading NUL, then each name
+    // NUL-terminated. Its own header is section 1.
+    const str_off: u64 = 64 + @as(u64, shnum) * 64;
+    var cur: u64 = str_off + 1;
+    var name_offs = std.mem.zeroes([8]u64);
+    for (names, 0..) |nm, i| {
+        name_offs[i] = cur - str_off;
+        @memcpy(buf[@intCast(cur)..][0..nm.len], nm);
+        cur += nm.len + 1;
+    }
+    const str_size = cur - str_off;
+    const shstrtab = buf[@intCast(64 + 1 * 64)..][0..64];
+    std.mem.writeInt(u32, shstrtab[4..8], 3, .little); // SHT_STRTAB
+    std.mem.writeInt(u64, shstrtab[24..32], str_off, .little); // sh_offset
+    std.mem.writeInt(u64, shstrtab[32..40], str_size, .little); // sh_size
+
+    // The named sections: their headers, then their payloads after the
+    // string table.
+    var data_off = (cur + 15) & ~@as(u64, 15);
+    for (names, 0..) |_, i| {
+        const sh = buf[@intCast(64 + (i + 2) * 64)..][0..64];
+        std.mem.writeInt(u32, sh[0..4], @intCast(name_offs[i]), .little); // sh_name
+        std.mem.writeInt(u32, sh[4..8], 1, .little); // SHT_PROGBITS
+        std.mem.writeInt(u64, sh[16..24], 0x1000 + i * 0x100, .little); // sh_addr
+        std.mem.writeInt(u64, sh[24..32], data_off, .little); // sh_offset
+        std.mem.writeInt(u64, sh[32..40], payload_len, .little); // sh_size
+        data_off += payload_len;
+    }
+    return buf[0..];
+}
+
+test "elf image: findSection finds each named section" {
+    const names = [_][]const u8{ ".myos_driver", ".text", ".data" };
+    const img = buildSections(&names, 36);
+    try expectEqual(@as(u64, 0x1000), elf_image.findSection(img, ".myos_driver").?.vaddr);
+    try expectEqual(@as(u64, 0x1100), elf_image.findSection(img, ".text").?.vaddr);
+    try expectEqual(@as(u64, 0x1200), elf_image.findSection(img, ".data").?.vaddr);
+    try expectEqual(@as(u64, 36), elf_image.findSection(img, ".text").?.size);
+}
+
+test "elf image: findSection returns null for an absent name" {
+    const names = [_][]const u8{ ".myos_driver", ".text" };
+    const img = buildSections(&names, 16);
+    try expectEqual(null, elf_image.findSection(img, ".nope"));
+}
+
+test "elf image: findSection returns null for a malformed table" {
+    const names = [_][]const u8{ ".myos_driver" };
+    const img = buildSections(&names, 16);
+    std.mem.writeInt(u16, img[62..64], 99, .little); // e_shstrndx out of range
+    try expectEqual(null, elf_image.findSection(img, ".myos_driver"));
+}
