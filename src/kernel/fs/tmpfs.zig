@@ -95,8 +95,10 @@ fn setNodeMode(node: *const vfs.Node, mode: u16) vfs.Error!void {
     f.ctime = now();
 }
 
-/// Room for `n` entries in `/tmp`'s table, which keeps the room it grew
-/// to: for a test that measures memory around programs that make files.
+/// Room for `n` entries in `/tmp`'s table. The table keeps the room it
+/// grows to while it has entries, and gives it back with its last one
+/// (`ramfs`'s `trim`); this keeps room for a program that will make
+/// files, for tests that measure memory around them.
 pub fn reserve(n: usize) error{OutOfMemory}!void {
     const held = lock.acquire();
     defer lock.release(held);

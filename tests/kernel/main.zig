@@ -2255,7 +2255,12 @@ fn writableFiles() TestError!void {
     // Warmed up as it is run, two at once too. `/tmp`'s table of entries
     // keeps the room it grows to, and how far it grows depends on how the
     // two copies happen to overlap: room for more than they make at once,
-    // first, so that the table does not grow while it is measured.
+    // first, so that the table does not grow while it is measured. The
+    // table gives its room back with its last entry (`ramfs`'s `trim`),
+    // and the case's own files are its last when it ends, so the room is
+    // kept again after the run: what is compared is what the case left,
+    // not the room the filesystem holds. Without it, the case fails when
+    // it runs with the cases before it filtered out (2026-12-02).
     _ = helpers.runProgram("/test/tmp");
     _ = helpers.runPair("/test/tmp");
     root.kernel.fs.tmpfs.reserve(256) catch return error.Failed;
@@ -2265,6 +2270,7 @@ fn writableFiles() TestError!void {
     try check(code == 0);
     try check(helpers.runPair("/test/tmp"));
     try check(helpers.tmpBlocksUsed() == 0);
+    root.kernel.fs.tmpfs.reserve(256) catch return error.Failed;
     try expectFootprint(memory);
 }
 

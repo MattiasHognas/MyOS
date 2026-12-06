@@ -440,6 +440,17 @@ jobs:
             scripts/test-qemu.sh "$PART"
           fi
 
+      # The /tmp cases with the cases before them filtered out: a case's
+      # memory check must hold when it runs alone (the /tmp case failed
+      # its footprint check that way, 2026-12-02).
+      - name: Filtered cases (the /tmp area alone)
+        if: matrix.part == 'tests'
+        env:
+          MYOS_TEST_PREBUILT: "1"
+          MYOS_TEST_CASES: "/tmp"
+          MYOS_SIMULATE_FAILURE: ${{ inputs.simulate_failure }}
+        run: scripts/test-qemu.sh tests
+
       # Keyed like the build cache of the host-tests job (see there).
       - name: Cache Zig build cache
         if: env.ADD_GLIBC == 'true'

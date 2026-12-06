@@ -716,16 +716,6 @@ hold up these.
 
 ## Testing, CI and observability
 
-*Planned*
-
-- [ ] **"/tmp" alone fails its memory check**: `MYOS_TEST_CASES="/tmp"
-  scripts/test-qemu.sh tests_kvm` fails "a writable filesystem at /tmp"
-  every time, on main too (2026-12-02). The heap ends with less than it
-  began with (1085712 -> 1057984 bytes), so what the cases before it left
-  is let go during it; the whole scenario passes in CI. Find what is
-  freed (the cache of names' retired entries, or names evicted, are
-  likely) and make the case's footprint check hold in a filtered run.
-
 *When needed*
 
 - [ ] **Kernel cases that count every timer of the kernel**: `kernelStress`
