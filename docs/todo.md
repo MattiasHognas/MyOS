@@ -47,8 +47,8 @@ and its notes, is this file at the tag `v0.1.0`
   right after the I/O core, so what they find is fixed before more is
   built on it.
 - **A first boot on a real machine**: the Planned tasks of
-  [Hardware and platform](#hardware-and-platform) (a real network card,
-  then the boot itself). Decided 2026-12-01:
+  [Hardware and platform](#hardware-and-platform) (the driver interface, a real
+  network card, then the boot itself). Decided 2026-12-01:
   after the I/O core, so the new drivers are written on the completion
   core once.
 - **Profiles, and the sandboxing calls onto views and rights** (the
@@ -673,10 +673,37 @@ hold up these.
 
 *Planned* (in Next: the first boot on a real machine; decided 2026-12-01)
 
+- [ ] **PCI drivers bound by a registry**: a driver registers what it
+  matches (vendor and device IDs, or class) and a probe function, and
+  the PCI core calls probe for each device found, instead of `kmain`
+  starting every driver by name and wiring its callbacks by hand
+  (`src/drivers/pci.zig`, `src/main.zig`). A network device carries its
+  own context, so a driver delivers for its card and not for
+  `netdev.first()` (`src/kernel/net/netdev.zig`). All PCI drivers move
+  onto it; none changes inside.
+- [ ] **A driver interface the e1000e is written against**: one
+  versioned `extern struct` of C-ABI functions, in a file that imports
+  nothing of the kernel, as the only way a driver reaches it: PCI
+  configuration, MSI-X and a vector given out (not fixed), device
+  registers mapped, DMA pages, a lock with its rank, a thread and its
+  waiting, the log, and a network device registered
+  (`src/drivers/e1000e.zig`). Still linked into the kernel. Only what
+  this one driver uses. Needs the registry.
+- [ ] **The e1000e as a binary of its own**: a position-independent
+  ELF in the initrd with one entry point, loaded at boot from the
+  Limine module's tar (before the root is mounted) into a region of
+  its own, under the kernel image's W^X rules; only
+  `R_X86_64_RELATIVE` relocations, no symbols resolved by name, and an
+  image or version that does not fit is refused with a log line. The
+  relocation code without kernel dependencies and tested on the host,
+  as `elf_image.zig` is. Needs the interface.
+  - Decided 2026-12-06: drivers stay in ring 0; the interface is made
+    so that system calls could stand behind it later.
 - [ ] **A Realtek RTL8125**: the test machine's own 2.5 GbE card (Linux's
   `r8169` drives it), under the same interface as virtio-net and the
-  e1000e (`netdev`); QEMU does not emulate it, so it is tried on the
-  machine itself. Its Wi-Fi (Realtek RTL8922AE, Wi-Fi 7) is not planned:
+  e1000e (`netdev`), as a binary of its own through the driver
+  interface; QEMU does not emulate it, so it is tried on the machine
+  itself. Its Wi-Fi (Realtek RTL8922AE, Wi-Fi 7) is not planned:
   firmware, 802.11 and WPA are a stack of their own.
 - [ ] **A first boot on a real machine**: the system from Limine's
   entry in memory (no partition of its own, no disk written), on a CPU not
@@ -686,6 +713,14 @@ hold up these.
 
 *When needed*
 
+- [ ] **virtio-net and NVMe as binaries of their own**: both are read
+  by the in-kernel tests (`tests/kernel/helpers.zig`: statistics, the
+  receive thread, the held doorbell), so the driver interface needs a
+  way to ask a driver for those first; NVMe also its per-CPU queues
+  and block completions.
+- [ ] **Driver frames named in backtraces**: a loaded driver's symbols
+  beside the kernel's (`src/kernel/debug/symbols.zig`), and the stack
+  frame check over driver binaries.
 - [ ] **A restart seen coming back**: the `reboot` scenario ends the
   machine on the reset request (QEMU runs with `-no-reboot`); a scenario
   without it, with a marker file written before the restart and read
