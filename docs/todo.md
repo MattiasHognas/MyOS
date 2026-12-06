@@ -630,8 +630,6 @@ hold up these.
   a C library still has.
 - [ ] **Install the C library on a running MyOS**: a command that fetches
   Debian's packages over the network to the disk.
-- [ ] **A static busybox** as a broad compatibility test and the standard
-  utilities.
 
 *When needed*
 
