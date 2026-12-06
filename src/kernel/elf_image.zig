@@ -319,3 +319,63 @@ pub fn parse(image: []const u8, limits: Limits) Error!Image {
         .interp = interp,
     };
 }
+
+/// Size of one section header.
+const SHDR_SIZE = 64;
+
+/// One section of an image, as the section header table describes it.
+/// Sections are metadata, not loadable segments: a driver's descriptor
+/// lives in one, and the loader reads it out of the image by name.
+pub const Section = struct {
+    /// Address of the section's first byte in the image, or 0 if the
+    /// section is not loaded.
+    vaddr: u64,
+    /// Offset of the section's first byte in the file.
+    offset: u64,
+    /// Size of the section's data in the file.
+    size: u64,
+};
+
+/// Return section header `index` of the table at `shoff` in `image`. The
+/// table must already be known to lie inside the image.
+fn shdr(image: []const u8, shoff: u64, index: u64) []const u8 {
+    return image[@intCast(shoff + index * SHDR_SIZE)..][0..SHDR_SIZE];
+}
+
+/// Find the section named `name` in the ELF image `image` and return what
+/// it holds, or null if there is no such section or the section header
+/// table is malformed. The table is at `e_shoff`, with `e_shnum` headers
+/// of `e_shentsize` bytes; a header's `sh_name` is an offset into the
+/// section name string table, itself the section `e_shstrndx` names. Like
+/// `parse`, nothing in the file is trusted and all arithmetic on its
+/// values is checked.
+pub fn findSection(image: []const u8, name: []const u8) ?Section {
+    if (image.len < EHDR_SIZE or r32(image, 0) != 0x464C_457F) return null;
+    const shoff = r64(image, 40);
+    const shentsize = r16(image, 58);
+    const shnum: u64 = r16(image, 60);
+    const shstrndx: u64 = r16(image, 62);
+    if (shentsize != SHDR_SIZE or shnum == 0 or shstrndx >= shnum) return null;
+    if (shoff > image.len or image.len - shoff < shnum * SHDR_SIZE) return null;
+
+    // The section name string table, to read the names out of.
+    const strtab = shdr(image, shoff, shstrndx);
+    const str_off = r64(strtab, 24);
+    const str_size = r64(strtab, 32);
+    if (str_off > image.len or image.len - str_off < str_size) return null;
+
+    for (0..shnum) |i| {
+        const sh = shdr(image, shoff, i);
+        const name_off = r32(sh, 0);
+        if (name_off >= str_size) continue;
+        const rest = image[@intCast(str_off + name_off)..];
+        const zlen = std.mem.indexOfScalar(u8, rest, 0) orelse continue;
+        if (zlen == 0 or !std.mem.eql(u8, rest[0..zlen], name)) continue;
+        return .{
+            .vaddr = r64(sh, 16),
+            .offset = r64(sh, 24),
+            .size = r64(sh, 32),
+        };
+    }
+    return null;
+}

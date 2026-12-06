@@ -195,6 +195,26 @@ A decision that is changed is changed here too, with the date and why.
   become a binary of its own -- a task of its own -- without change.
   Only what this one driver uses: the other drivers keep their
   kernel-side probes.
+- **The e1000e as a binary of its own** (2026-12-06,
+  `kernel/driver_load.zig`, `kernel/elf_reloc.zig`,
+  `drivers/e1000e_bin.zig`): the driver is built as a position-independent
+  ELF (`ET_DYN`) with the one entry point `driver_entry` and shipped in the
+  initrd as `drivers/e1000e.elf`, then loaded at boot from the Limine
+  module's tar before the root is mounted. It stays in ring 0 -- a window of
+  the kernel half of its own, mapped under the same W^X rules as the kernel
+  image -- but is now a separate image rather than part of the kernel: the
+  kernel maps its segments, applies its `R_X86_64_RELATIVE` relocations and
+  calls its entry point with the driver interface, the matched device and
+  the machine, and nothing is resolved by name. What the driver is -- the
+  interface version it was written for and the devices it matches -- is a
+  descriptor in a section of its own (`.myos_driver`, `driver.Descriptor`),
+  read from the loaded image before the entry point is called, and an image
+  or a version that does not fit is refused with a log line. The relocation
+  code has no kernel dependencies and is tested on the host, as
+  `elf_image.zig` is. The driver itself did not change -- it was already
+  written against the interface -- so building it as a binary needed no
+  change to the driver. The interface is made so system calls could stand
+  behind it later.
 
 ## Storage
 

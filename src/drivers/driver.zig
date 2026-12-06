@@ -29,7 +29,9 @@ pub const Device = extern struct {
 
 /// What the machine is, as a driver's probe is told: the CPUs the
 /// bootloader found, for the drivers that size their queues by them.
-pub const Boot = struct {
+/// An `extern struct`, like `Device`, so a driver loaded as a binary of
+/// its own is handed it through the C calling convention.
+pub const Boot = extern struct {
     cpus: usize,
 };
 
@@ -132,3 +134,87 @@ pub const Api = extern struct {
     /// The card's link went down (`up` false) or came up.
     netdev_link_changed: *const fn (card: ?*anyopaque, up: bool) callconv(.c) void,
 };
+
+/// Magic in the first field of a driver descriptor: `MYOS`, little
+/// endian. A driver loaded as a binary of its own begins with it, and
+/// the kernel refuses an image that does not carry it.
+pub const DESCRIPTOR_MAGIC: u32 = 0x534F_594D;
+
+/// Most device ids a driver's descriptor names: a driver matches at most
+/// this many device ids of its vendor. `descriptor` cuts a longer match
+/// to the first of them.
+pub const MAX_DEVICE_IDS: usize = 8;
+
+/// Which kind of match a descriptor carries.
+pub const MatchKind = enum(u32) {
+    /// A vendor with its device ids.
+    ids,
+    /// A class with its subclass and programming interface.
+    class,
+};
+
+/// What a driver loaded as a binary of its own declares about itself, in
+/// a section of its own (`.myos_driver`): the magic that says it is one,
+/// the interface version it was written for, and the match the PCI core
+/// binds it by. The kernel reads this from the loaded image before it
+/// calls the entry point, and refuses an image it does not run.
+///
+/// An `extern struct` with the match flattened into fields the C ABI
+/// lays out: `Match`'s tagged union and slice have no guaranteed
+/// in-memory representation, so they cannot cross into a loaded image.
+/// `descriptor` builds one from a driver's `Match`.
+pub const Descriptor = extern struct {
+    /// `DESCRIPTOR_MAGIC`: the first thing the kernel checks.
+    magic: u32,
+    /// The interface version this driver was written for (`VERSION`).
+    version: u32,
+    /// Which of `vendor`/`ids` or `class`/`subclass`/`progif` the match
+    /// below uses.
+    kind: MatchKind,
+    /// For an ids match: the vendor the device ids belong to.
+    vendor: u16,
+    /// For an ids match: how many of `ids` are device ids.
+    n_ids: u16,
+    /// For an ids match: the device ids, `n_ids` of them.
+    ids: [MAX_DEVICE_IDS]u16,
+    /// For a class match: the class code.
+    class: u8,
+    /// For a class match: the subclass code.
+    subclass: u8,
+    /// For a class match: the programming interface.
+    progif: u8,
+};
+
+/// The descriptor a driver's match and this interface's version make, for
+/// the driver to export in `.myos_driver`. A match naming more than
+/// `MAX_DEVICE_IDS` device ids is cut to the first of them.
+pub fn descriptor(m: Match) Descriptor {
+    var d: Descriptor = .{
+        .magic = DESCRIPTOR_MAGIC,
+        .version = VERSION,
+        .kind = .ids,
+        .vendor = 0,
+        .n_ids = 0,
+        .ids = undefined,
+        .class = 0,
+        .subclass = 0,
+        .progif = 0,
+    };
+    var i: usize = 0;
+    while (i < MAX_DEVICE_IDS) : (i += 1) d.ids[i] = 0;
+    switch (m) {
+        .ids => |by_ids| {
+            d.kind = .ids;
+            d.vendor = by_ids.vendor;
+            d.n_ids = @intCast(@min(by_ids.ids.len, MAX_DEVICE_IDS));
+            for (by_ids.ids[0..d.n_ids], 0..) |id, k| d.ids[k] = id;
+        },
+        .class => |by_class| {
+            d.kind = .class;
+            d.class = by_class.class;
+            d.subclass = by_class.subclass;
+            d.progif = by_class.progif;
+        },
+    }
+    return d;
+}
