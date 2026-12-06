@@ -29,8 +29,8 @@ project layout are in [docs/development.md](docs/development.md).
 - [Persistence](docs/persistence.md): what a program is promised about its data on the disk
 - [myfs](docs/filesystem.md): the on-disk format of MyOS's own filesystem, its commit and recovery, and its tools
 - [Decisions](docs/decisions.md): what was decided while building it, and why
-- [Beyond Linux](docs/design-beyond-linux.md): where MyOS means to differ from Linux, and its three design decisions
+- [Beyond Linux](docs/design-beyond-linux.md): where MyOS means to differ from Linux
 - [What Linux programs ask of the kernel](docs/linux-programs.md): the system calls runtimes make, measured
 - [Roadmap](docs/todo.md): open work, by area, and what comes next
 - [Research notes](docs/research.md): code-review findings, papers and techniques, and what we do with each
-- [Specs x86-64 (cheat sheet)](docs/specs-x86_64.md)
+- [Specs x86-64 (cheat sheet)](docs/specs-x86_64.md): the x86-64 standard and magic numbers
