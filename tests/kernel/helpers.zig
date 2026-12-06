@@ -30,6 +30,7 @@ const apic = kernel_root.arch.x86_64.apic;
 const arch_syscall = kernel_root.arch.x86_64.syscall;
 const abi = kernel_root.abi;
 const hpet = kernel_root.drivers.hpet;
+const pm_timer = kernel_root.drivers.pm_timer;
 const tty = kernel_root.kernel.tty;
 const timer = kernel_root.kernel.timer;
 const clock = kernel_root.kernel.clock;
@@ -399,9 +400,9 @@ pub fn istPeak() ?usize {
     return gdt.istPeak();
 }
 
-/// Nanoseconds since boot, by the HPET.
+/// Nanoseconds since boot, by the kernel's clock (whatever its source).
 pub fn nanos() u64 {
-    return hpet.nanos();
+    return clock.nanos();
 }
 
 /// Bytes currently allocated from the kernel heap.
@@ -2235,8 +2236,8 @@ fn lockHook() void {
     if (cpu.readFlags() & RFLAGS_IF != 0) lock_irq_on += 1;
     lock_inside += 1;
     if (lock_inside != 1) lock_overlaps += 1;
-    const until = hpet.nanos() + LOCK_HOLD_NS;
-    while (hpet.nanos() < until) {}
+    const until = clock.nanos() + LOCK_HOLD_NS;
+    while (clock.nanos() < until) {}
     if (lock_inside != 1) lock_overlaps += 1;
     lock_inside -= 1;
 }
@@ -4369,10 +4370,10 @@ pub fn timerChecks() u32 {
 
     // A sleep is never shorter than asked: by ticks and by an independent clock.
     const t0 = timer.now();
-    const ns0 = hpet.nanos();
+    const ns0 = clock.nanos();
     timer.sleepTicks(5);
     const ticks = timer.now() - t0;
-    const ns = hpet.nanos() - ns0;
+    const ns = clock.nanos() - ns0;
     if (ticks < 5 or ticks > 8) return 8;
     if (ns < 5 * timer.NS_PER_TICK or ns > 20 * timer.NS_PER_TICK) return 9;
     if (timer.msToTicks(0) != 0 or timer.msToTicks(1) != 1 or timer.msToTicks(10) != 1 or timer.msToTicks(11) != 2 or timer.msToTicks(1000) != timer.HZ) return 10;
@@ -4891,10 +4892,10 @@ pub fn cpuChecks(want: usize) u32 {
     if (n > ticks_before.len) return 8;
     for (0..n) |i| ticks_before[i] = @atomicLoad(u64, &percpu.get(i).ticks, .monotonic);
     const t0 = timer.now();
-    const ns0 = hpet.nanos();
+    const ns0 = clock.nanos();
     timer.sleepTicks(10);
     const ticks = timer.now() - t0;
-    const ms = (hpet.nanos() - ns0) / 1_000_000;
+    const ms = (clock.nanos() - ns0) / 1_000_000;
     cpu_sleep_seen = .{
         .ticks = ticks,
         .ms = ms,
@@ -5881,8 +5882,8 @@ const HOG_NS = 200_000_000;
 fn hogWorker() void {
     const switches = thread.switchCount();
     const halts = thread.haltCount();
-    const until = hpet.nanos() + HOG_NS;
-    while (hpet.nanos() < until) {}
+    const until = clock.nanos() + HOG_NS;
+    while (clock.nanos() < until) {}
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
     hog_switches = thread.switchCount() - switches;
@@ -5925,9 +5926,9 @@ pub fn idleChecks() u32 {
 
     hog_done = 0;
     _ = thread.spawn(hogWorker, null) catch return 3;
-    const t0 = hpet.nanos();
+    const t0 = clock.nanos();
     waitForDone(&hog_done, 1, &done_queue);
-    const elapsed = hpet.nanos() - t0;
+    const elapsed = clock.nanos() - t0;
     if (hog_switches != 0) return 4; // something else was given the CPU
     if (hog_halts != 0) return 5; // the CPU slept while the thread was ready
     // It started at once and nothing delayed it: within a tick of its own run time.
@@ -6477,25 +6478,44 @@ pub var clock_check_seen: struct {
     ahead_cpu: u64 = 0,
 } = .{};
 
-const ClockPair = struct { clock: u64, hpet: u64, gap: u64 };
+const ClockPair = struct { clock: u64, ref: u64, gap: u64 };
 
-/// The clock and the HPET read at one moment, as nearly as can be: the
-/// clock between two readings of the HPET, whose midpoint is taken, and
-/// how far apart those two were (`gap`). Read again, up to 64 times,
-/// while they are more than 20 µs apart: the readings are not one
-/// instruction, and a virtual CPU can be stopped by its host between them
-/// for a millisecond or more. Read one after the other, as they were
-/// first, such a stop alone is 1% of the 100 ms measured. The closest
-/// pair is kept.
-fn clockBesideHpet() ClockPair {
+/// The reference the clock is checked against: nanoseconds where there
+/// is an HPET, else the PM timer's raw 24-bit counter (deltas of it are
+/// taken modulo the counter and turned into nanoseconds; the window is
+/// far below its ~4.7 s turn-over).
+fn referenceRead() u64 {
+    return if (hpet.present) hpet.nanos() else pm_timer.raw();
+}
+
+/// The distance between two reference readings, in nanoseconds.
+fn refNs(r0: u64, r1: u64) u64 {
+    if (hpet.present) return r1 - r0;
+    return @as(u64, (r1 -% r0) & pm_timer.MASK) * 1_000_000_000 / pm_timer.HZ;
+}
+
+/// The clock and the reference read at one moment, as nearly as can be:
+/// the clock between two readings of the reference, whose midpoint is
+/// taken (where the reference is the HPET's nanoseconds; for the PM
+/// timer's raw counter `r0` stands, the difference being a couple of
+/// microseconds the slack below covers), and how far apart those two
+/// were (`gap`). Read again, up to 64 times, while they are more than
+/// 20 µs apart: the readings are not one instruction, and a virtual CPU
+/// can be stopped by its host between them for a millisecond or more.
+/// Read one after the other, as they were first, such a stop alone is
+/// 1% of the 100 ms measured. The closest pair is kept.
+fn clockBesideReference() ClockPair {
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
-    var best: ClockPair = .{ .clock = 0, .hpet = 0, .gap = std.math.maxInt(u64) };
+    var best: ClockPair = .{ .clock = 0, .ref = 0, .gap = std.math.maxInt(u64) };
     for (0..64) |_| {
-        const h0 = hpet.nanos();
+        const r0 = referenceRead();
         const c = clock_read();
-        const h1 = hpet.nanos();
-        if (h1 - h0 < best.gap) best = .{ .clock = c, .hpet = h0 + (h1 - h0) / 2, .gap = h1 - h0 };
+        const r1 = referenceRead();
+        const gap = refNs(r0, r1);
+        if (gap < best.gap) {
+            best = .{ .clock = c, .ref = if (hpet.present) r0 + gap / 2 else r0, .gap = gap };
+        }
         if (best.gap <= 20_000) break;
     }
     return best;
@@ -6518,14 +6538,15 @@ pub fn kvmclockChecks() u32 {
 }
 
 /// The monotonic clock: it keeps time with the HPET (within 0.5% over
-/// 100 ms), and threads on every CPU never see it go back. Returns 0, or
-/// the number of the first failing check.
+/// 100 ms), or with the PM timer where there is no HPET, and threads on
+/// every CPU never see it go back. Returns 0, or the number of the first
+/// failing check.
 pub fn clockChecks() u32 {
-    const a = clockBesideHpet();
+    const a = clockBesideReference();
     timer.sleepMs(100);
-    const b = clockBesideHpet();
+    const b = clockBesideReference();
     const dc = b.clock - a.clock;
-    const dh = b.hpet - a.hpet;
+    const dh = refNs(a.ref, b.ref);
     // Within 0.5%, and what the two readings could be apart besides.
     const slack = dh / 200 + (a.gap + b.gap) / 2;
     clock_check_seen = .{ .dc = dc, .dh = dh, .gaps = a.gap + b.gap };

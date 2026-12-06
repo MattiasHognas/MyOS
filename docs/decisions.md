@@ -136,6 +136,22 @@ A decision that is changed is changed here too, with the date and why.
   write, as Linux's does; a restart goes through the FADT's reset
   register, the keyboard controller's reset line and a triple fault, in
   that order.
+- **A machine without an HPET boots too** (2026-12-06, `hpet.zig`,
+  `pm_timer.zig`, `clock.zig`): the kernel used to panic where the firmware
+  hides the HPET, which some do. The HPET is now optional: without one the
+  TSC's rate comes from the CPUID's leaves (0x15's ratio and crystal, else
+  0x16's base frequency, Intel only, as Linux's `native_calibrate_tsc`
+  does) and where those say nothing, it is measured against the ACPI PM
+  timer -- the port the FADT's PM timer block gives, the counter's rate the
+  spec fixes (3.579545 MHz) and its 24 bits masked as Linux limits them,
+  readings taken three times and the consistent one kept (ICH4 and PIIX4
+  chipsets do not latch it), the median of five windows so a stop of the
+  CPU by its host cannot skew the rate. Where the TSC is not invariant and
+  there is no HPET, the TSC is the monotonic clock and may drift: the
+  machine has nothing better, and the boot says so. Only where there is no
+  HPET, no PM timer and no rate the kernel gives up. The whole suite runs
+  on a machine QEMU starts without one (`hpet_off`, `-machine
+  q35,hpet=off`).
 
 ## Storage
 

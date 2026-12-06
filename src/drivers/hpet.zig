@@ -8,8 +8,15 @@ const std = @import("std");
 const vmm = @import("../arch/x86_64/vmm.zig");
 const acpi = @import("../firmware/acpi.zig");
 
+const log = std.log.scoped(.hpet);
+
 var base: usize = 0;
 var period_fs: u64 = 0; // femtoseconds per counter tick
+
+/// Whether `init` found the HPET and started its counter. A machine
+/// without one (some firmwares hide it) leaves it false, and the clocks
+/// go without it.
+pub var present: bool = false;
 
 /// Return a pointer to the 64-bit HPET register at byte offset `off`.
 fn reg(off: usize) *volatile u64 {
@@ -18,14 +25,19 @@ fn reg(off: usize) *volatile u64 {
 
 /// Find the HPET through its ACPI table, map its registers, read the counter
 /// period and start the main counter. Requires `acpi.init` and `vmm.init` to
-/// have run. Panics if there is no HPET table.
+/// have run. Where there is no HPET table, nothing is started and
+/// `present` stays false; the clocks go without it.
 pub fn init() void {
-    const t = acpi.findTable("HPET") orelse @panic("no HPET");
+    const t = acpi.findTable("HPET") orelse {
+        log.info("no HPET; the clocks go without it", .{});
+        return;
+    };
     const phys = std.mem.readInt(u64, t[44..52], .little); // address field of the table
     base = vmm.mapMmio(phys, 0x400);
 
     period_fs = reg(0x000).* >> 32; // capabilities: upper 32 bits = period
     reg(0x010).* |= 1; // configuration: bit 0 = start the counter
+    present = true;
 }
 
 /// Return the number of nanoseconds since the HPET counter was started by `init`.

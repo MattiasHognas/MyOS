@@ -16,6 +16,9 @@
 #   tests_kvm  the four-CPU run on the host's own CPU, with KVM: real
 #          hardware and real parallelism instead of the emulator. Skipped
 #          where KVM cannot be used, or where the kernel refuses the host CPU
+#   hpet_off  the suite on a machine without an HPET (`-machine hpet=off`,
+#          as some firmwares hide it): the clocks go without it, and every
+#          case must pass as on a machine with one
 #   panic  fail a subsystem assertion; must print a symbolized backtrace
 #   panic_smp  panic on a machine with four CPUs that are all printing;
 #          the report must come out whole, with nothing after it
@@ -138,6 +141,9 @@ timeout_s="${MYOS_QEMU_TIMEOUT:-600}"
 # More QEMU options, for debugging: MYOS_QEMU_EXTRA="-s" lets gdb attach
 # to a boot that hangs (`target remote :1234`).
 read -ra extra <<<"${MYOS_QEMU_EXTRA:-}"
+# Extra `-machine` options for the scenario being booted (set by
+# `boot_scenario`): the hpet_off scenario boots without an HPET.
+machine_opts=""
 # Only the test cases whose name has PART in it, each N times in a row:
 # MYOS_TEST_CASES="PART" or "PART*N" (`caseFilter` in tests/kernel/main.zig),
 # to run a case that fails now and then in a loop. The checks of a whole
@@ -188,7 +194,7 @@ boot() {
     # for the peer to take the card's link down and up when the kernel
     # asks it to.
     local forward="" peer_args=() peer_pid=""
-    if [[ "$told" == tests* && -x zig-out/bin/net-peer ]]; then
+    if [[ ("$told" == tests* || "$told" == hpet_off) && -x zig-out/bin/net-peer ]]; then
         rm -f "$dir/peer.ports" "$dir/peer.log"
         zig-out/bin/net-peer "$dir/peer.ports" "$dir/peer.log" &
         peer_pid=$!
@@ -275,7 +281,7 @@ type_session() {
 # router advertisements nobody asked for into tests that time things.)
 run_qemu() {
     timeout --foreground "${timeout_s}s" qemu-system-x86_64 \
-        -machine q35 "${accel[@]}" -cpu "$cpu" -smp "$cpus" -m 384M \
+        -machine q35${machine_opts:+,$machine_opts} "${accel[@]}" -cpu "$cpu" -smp "$cpus" -m 384M \
         -cdrom "$iso" -boot d \
         -display none -monitor none -serial stdio \
         -no-reboot \
@@ -499,12 +505,16 @@ expect_case_output() {
 
 # Boot scenario $1 on the machine it is for (`boot`).
 boot_scenario() {
+    machine_opts=""
     case "$1" in
         # With the host's invariant TSC passed through: the clock's TSC path.
         tests_kvm) boot "$1" host,+invtsc 4 tests_smp ;;
         # Without XSAVE there is no AVX either (and nothing that builds on it).
         # (and without TSC-deadline mode: the APIC timer's count mode)
         tests_fxsave) boot "$1" max,xsave=off,-tsc-deadline ;;
+        # Without an HPET: the clocks go without it, and the suite must
+        # pass as on a machine with one.
+        hpet_off) machine_opts="hpet=off"; boot hpet_off ;;
         tests_smp | panic_smp) boot "$1" max 4 ;;
         shell) boot "$1" max 2 shell tests/shell/session.txt ;;
         # Twice, the second time with the disk the first left.
@@ -535,7 +545,7 @@ boot_scenario() {
 # time things, and a busy host would show in them.
 is_short() {
     case "$1" in
-        tests | tests_fxsave | tests_smp | tests_kvm | shell) return 1 ;;
+        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | shell) return 1 ;;
         *) return 0 ;;
     esac
 }
@@ -587,7 +597,7 @@ run_scenario() {
     fi
 
     case "$scenario" in
-        tests | tests_fxsave | tests_smp | tests_kvm)
+        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off)
             expect_status 1
             if [[ "$scenario" == tests_fxsave ]]; then
                 expect_line 'extended state: FXSAVE, 512 bytes \(no XSAVE; AVX off\)$'
@@ -595,6 +605,10 @@ run_scenario() {
             elif [[ "$scenario" == tests_kvm ]]; then
                 expect_line 'extended state: (XSAVE|FXSAVE), [0-9]+ bytes' # whatever the host has
                 expect_line "APIC timer: tsc_deadline " # KVM's local APIC has it, and the host's TSC is invariant
+            elif [[ "$scenario" == hpet_off ]]; then
+                # The suite on a machine without an HPET: the clocks go
+                # without it, and every case passes as on one with.
+                expect_line '^info\(hpet\): no HPET; the clocks go without it$'
             else
                 expect_line 'extended state: XSAVE, 832 bytes, AVX on, AVX-512 not supported$' # QEMU's emulated CPU has no AVX-512
             fi
@@ -876,7 +890,7 @@ run_scenario() {
     fi
 }
 
-all_scenarios=(tests tests_fxsave tests_smp tests_kvm panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell reboot poweroff halt)
+all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell reboot poweroff halt)
 if [[ "${1:-}" == --except ]]; then
     # All but the ones named: CI runs the long suites in jobs of their own
     # and the rest with this, so a scenario added above is not missed.

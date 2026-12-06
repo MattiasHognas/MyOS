@@ -29,7 +29,6 @@
 const std = @import("std");
 
 const limine = @import("../../boot/limine.zig");
-const hpet = @import("../../drivers/hpet.zig");
 const heap = @import("../../kernel/heap.zig");
 const clock = @import("../../kernel/clock.zig");
 const pmm = @import("../../kernel/pmm.zig");
@@ -148,10 +147,10 @@ fn start(info: *limine.MpInfo) !void {
     info.extra_argument = @intFromPtr(c);
     @atomicStore(@TypeOf(info.goto_address), &info.goto_address, &apEntry, .seq_cst);
 
-    const deadline = hpet.nanos() + START_TIMEOUT_NS;
+    const deadline = clock.nanos() + START_TIMEOUT_NS;
     while (percpu.count() == before) {
         clock.answerSync(); // the check that its TSC is in step (`clock.syncCpu`)
-        if (hpet.nanos() > deadline) {
+        if (clock.nanos() > deadline) {
             log.err("CPU with APIC ID {d} did not come up within {d} ms", .{ info.lapic_id, START_TIMEOUT_NS / 1_000_000 });
             return;
         }

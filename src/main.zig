@@ -44,6 +44,7 @@ pub const boot = struct {
 /// Hardware device drivers.
 pub const drivers = struct {
     pub const hpet = @import("drivers/hpet.zig");
+    pub const pm_timer = @import("drivers/pm_timer.zig");
     pub const rtc = @import("drivers/rtc.zig");
     pub const nvme = @import("drivers/nvme.zig");
     pub const nvme_block = @import("drivers/nvme_block.zig");
@@ -173,6 +174,7 @@ const acpi = firmware.acpi;
 const apic = arch.x86_64.apic;
 const cpu = arch.x86_64.cpu;
 const hpet = drivers.hpet;
+const pm_timer = drivers.pm_timer;
 const keyboard = drivers.ps2_keyboard;
 const thread = kernel.thread;
 const context = arch.x86_64.context;
@@ -543,7 +545,8 @@ noinline fn initRest() void {
     acpi.init(response(&rsdp_request).address, hhdm);
     apic.init();
     hpet.init();
-    kernel.clock.init(); // the TSC calibrated against the HPET, the wall clock from the RTC
+    pm_timer.init(); // for the TSC's rate where there is no HPET
+    kernel.clock.init(); // the TSC calibrated, the wall clock from the RTC
     kernel.vdso.init(); // the clock for programs, after the clock itself
     kernel.user_memory.init(); // region lists that hold memory objects
     kernel.stats.initCpu(); // the boot CPU's counters (the others make theirs as they come up)

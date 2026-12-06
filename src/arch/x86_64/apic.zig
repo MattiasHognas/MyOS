@@ -20,7 +20,6 @@
 //! register functions below pick the access.
 
 const std = @import("std");
-const hpet = @import("../../drivers/hpet.zig");
 const acpi = @import("../../firmware/acpi.zig");
 const cpu = @import("cpu.zig");
 const vmm = @import("vmm.zig");
@@ -195,32 +194,32 @@ pub fn route(irq: u8, vector: u8) void {
 
 /// Calibrate the LAPIC timer and arm it for the first time.
 ///
-/// Measures the timer rate by letting it count down for 10 ms of HPET time,
-/// stores the result in `ticks_per_ms`, then arms it one-shot
-/// (`timer.arm`).
-/// Requires `init` and `hpet.init` to have run.
+/// Measures the timer rate by letting it count down for 10 ms of the
+/// clock's time, stores the result in `ticks_per_ms`, then arms it
+/// one-shot (`timer.arm`).
+/// Requires `init` and `clock.init` to have run.
 pub fn timerInit() void {
     writeReg(0x3E0, 0x3); // divide the bus clock by 16
     writeReg(0x320, 1 << 16); // masked, one-shot: measure only
 
-    // The counts of 10 ms, by the HPET's time read around the start and
+    // The counts of 10 ms, by the clock's time read around the start and
     // around the reading of the count: what is not known of the time
     // that passed is how long those two took. Each leaves a virtual
     // machine, whose host can keep the CPU stopped there for
-    // milliseconds: counted as 10 ms whatever the HPET said, one such
+    // milliseconds: counted as 10 ms whatever the clock said, one such
     // stop made the rate too high by as much, and every timer of that
     // boot came late by it (a sleep of 10 ticks on an idle CPU that took
     // 13, 2026-11-30). Measured again, up to five times, while more than
     // 50 µs (0.5%) are not known; the best is kept.
     var best_unknown: u64 = std.math.maxInt(u64);
     for (0..5) |_| {
-        const h0 = hpet.nanos();
+        const h0 = clock.nanos();
         writeReg(0x380, 0xFFFF_FFFF); // start counting down
-        const h1 = hpet.nanos();
-        hpet.sleepNs(10_000_000); // 10 ms
-        const h2 = hpet.nanos();
+        const h1 = clock.nanos();
+        clock.sleepNs(10_000_000); // 10 ms
+        const h2 = clock.nanos();
         const elapsed: u64 = 0xFFFF_FFFF - readReg(0x390);
-        const h3 = hpet.nanos();
+        const h3 = clock.nanos();
         const unknown = (h1 - h0) + (h3 - h2);
         if (unknown >= best_unknown) continue;
         best_unknown = unknown;
