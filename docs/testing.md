@@ -80,6 +80,17 @@ controller has stopped (`fail_reinit`). The cases that use them lower the
 timeouts to 50 to 150 ms and check the driver's counters (`retries`,
 `aborts`, `resets`, `failures`) besides the data.
 
+The scenarios boot through QEMU's BIOS by default. `MYOS_UEFI=1` boots
+them under UEFI instead: QEMU is given OVMF's firmware as two pflash
+drives -- the code read-only, the VARS a fresh copy for every boot, as a
+machine that never booted before -- and OVMF boots the ISO's El Torito
+UEFI image (`boot/limine/limine-uefi-cd.bin`, which `scripts/build.sh`
+puts there). The firmware images are found in the common places of them
+(`/usr/share/OVMF` and the like) or named by `MYOS_OVMF_CODE` and
+`MYOS_OVMF_VARS`. The serial log then holds the firmware's own lines and
+the escape sequences it leaves on them, which the clean log's
+normalization strips (the raw log keeps everything).
+
 The scenarios that boot, do one thing and end (the panics and faults) are
 booted at once, as many at a time as the host has CPUs: they measure no
 time. The suites and the shell session are booted one at a time: their
@@ -588,7 +599,8 @@ what was tested is not built and tested again.
 Tools ──┬── Host tests
         ├── Host test coverage
         └── Build (Debug | ReleaseSafe | ReleaseFast)
-              └── QEMU tests | tests_smp | tests_kvm | others   (per mode)
+              ├── QEMU tests | tests_smp | tests_kvm | others   (per mode)
+              └── QEMU uefi   (Debug only: every scenario under OVMF)
 ```
 
 - **Tools** (every event): looks up the cache of every tool (Zig, Limine,
@@ -634,6 +646,16 @@ Tools ──┬── Host tests
   (`tools/add-glibc/test.sh`). `tests_kvm` enables `/dev/kvm` and is
   skipped, saying so, on a runner without it. A failed job uploads its
   serial logs as `serial-logs-<mode>-<part>`.
+- **QEMU uefi** (Debug only, pull requests): a job of its own -- a job's
+  conditions cannot read the matrix -- of
+  `MYOS_UEFI=1 scripts/test-qemu.sh --except tests_kvm`: every scenario
+  but the KVM one, booted through OVMF's UEFI firmware as a machine that
+  never booted before (a fresh VARS image every boot; see
+  [above](#qemu-integration-test-scenarios)). Debug only: the firmware's
+  boot path is one whatever the optimize mode is, and Debug is where the
+  kernel's own checks are strongest. The job installs OVMF if the
+  runner's image lacks it, and uploads its serial logs as
+  `serial-logs-Debug-uefi` on failure.
 - **Release** (pushes to `main` only): tags the commit and publishes a
   GitHub release. See [releases](development.md#releases).
 
@@ -646,8 +668,8 @@ add-glibc 0.6; ReleaseSafe and ReleaseFast 14 each (QEMU 7.5); coverage 7
 and every job installed its tools itself. Now the longest path is the
 tools lookup, the Debug build (about 4 minutes with packing and upload)
 and the Debug `tests` job (about 6 with the download): about 11 minutes,
-if runners are free (a pull request takes 18 jobs, the 3 × 4 QEMU jobs
-at once).
+if runners are free (a pull request takes 19 jobs, the 13 QEMU jobs at
+once).
 
 To run one part again, open the run on GitHub and use **Re-run failed
 jobs** (or a single job's re-run button): a QEMU job downloads its

@@ -464,6 +464,65 @@ jobs:
             zig-out/test/add-glibc/*.log
           if-no-files-found: ignore
 
+  # Every scenario but the KVM one, booted through OVMF's UEFI firmware
+  # instead of the BIOS (`MYOS_UEFI=1`). Its own job, because a job's
+  # conditions cannot read the matrix: the firmware's boot path is one
+  # whatever the optimize mode is, so it runs in Debug only, where the
+  # kernel's own checks are strongest.
+  qemu-uefi:
+    name: QEMU uefi (Debug)
+    needs: build
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    # (A boot that hangs is ended by scripts/test-qemu.sh after 10; the
+    # long timeout is for the scenario list, which is the long suites and
+    # the rest, one after another.)
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Restore tools
+        uses: ./.github/actions/tools
+        with:
+          tools: qemu debs
+
+      - name: Check tool versions
+        run: scripts/check-tools.sh qemu
+
+      - name: Download the build
+        uses: actions/download-artifact@v8
+        with:
+          name: build-Debug
+          path: ${{ runner.temp }}
+
+      - name: Unpack the build
+        run: |
+          tar -x --zstd -f "$RUNNER_TEMP/build.tar.zst"
+          rm "$RUNNER_TEMP/build.tar.zst"
+
+      # OVMF, which the runner images may not have.
+      - name: Install OVMF
+        run: |
+          if [ ! -e /usr/share/OVMF/OVMF_CODE_4M.fd ] && [ ! -e /usr/share/ovmf/x64/OVMF_CODE.4m.fd ]; then
+            sudo apt-get update
+            sudo apt-get install -y ovmf
+          fi
+
+      - name: QEMU integration tests under UEFI
+        env:
+          MYOS_TEST_PREBUILT: "1"
+          MYOS_SIMULATE_FAILURE: ${{ inputs.simulate_failure }}
+          MYOS_UEFI: "1"
+        run: scripts/test-qemu.sh --except tests_kvm
+
+      - name: Upload serial logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: serial-logs-Debug-uefi
+          path: zig-out/test/*/serial*.log
+          if-no-files-found: ignore
+
   # Every push to main (a merged pull request, whose checks were the
   # jobs above) becomes a GitHub release: tag
   # v<major>.<minor>.<patch>, with the bootable ISO, the kernel ELF
