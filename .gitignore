@@ -19,3 +19,4 @@ tests/fixtures/bin/
 
 # Working copies of branches beside the main one (git worktree)
 .claude/
+.pi/
