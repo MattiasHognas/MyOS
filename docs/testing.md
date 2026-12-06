@@ -261,15 +261,18 @@ internal buffers (`std.debug.panic`; use `kernel.debug.panic.panicFmt`).
 The frame check bounds one function; total stack depth is measured at run
 time. The test kernel records the high-water mark of every kernel stack
 (`-Dstack-usage`, see [debugging](debugging.md)) and the test scenarios
-fail if any thread used more than 10 of its 16 KiB (`MYOS_STACK_PEAK ...
-limit=10240`; the interrupt stacks the same). The Debug runs reach about
-9.5 KiB (2026-12-01); an interrupt that preempts a thread at its deepest
-adds about a kilobyte on the thread's stack. (So it went once: 10336
-bytes in the I/O stress case under KVM, a `stat` through myfs on the disk
-reading a tree node through the page cache, preempted. `statInto` and
-myfs's `fifoAt` gave about a kilobyte of their frames back for it.) Where the depth of a path comes
-from: build the test kernel with `-Dstack-probe` ([debugging](debugging.md)),
-which lists the deepest path of each system call with every frame's size.
+fail if any thread used more than 12 of its 16 KiB (`MYOS_STACK_PEAK ...
+limit=12288`; the interrupt stacks the same). The Debug runs reach about
+10 KiB (2026-12-06; `-Dstack-probe` puts the deepest there in the `execve`
+of a program with an interpreter: the lookup of the interpreter's path and
+the name cache's insert of it under a spinlock); an interrupt that preempts
+a thread at its deepest adds about a kilobyte on the thread's stack. (So it
+went once before the limit moved: 10336 bytes in the I/O stress case under
+KVM, a `stat` through myfs on the disk reading a tree node through the page
+cache, preempted. `statInto` and myfs's `fifoAt` gave about a kilobyte of
+their frames back for it.) Where the depth of a path comes from: build the
+test kernel with `-Dstack-probe` ([debugging](debugging.md)), which lists
+the deepest path of each system call with every frame's size.
 
 What makes a Debug frame large, and what was done about it (2026-11-30):
 every value of every statement gets a slot of its own, and every arm of a

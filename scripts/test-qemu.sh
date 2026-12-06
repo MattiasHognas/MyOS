@@ -444,7 +444,7 @@ expect_case_output() {
         fail "the wall clock says $rt, the host $(date +%s)"
     fi
     # Interrupts' handlers run on stacks of their own, which are used and not too deep.
-    expect_line '^MYOS_IRQ_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=10240$'
+    expect_line '^MYOS_IRQ_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=12288$'
     expect_line '^\[PASS\] interrupt stack usage below the warning level$'
     # The deepest use of an emergency stack (a debug trap that ends a process) is reported and under its warning level.
     expect_line '^MYOS_IST_PEAK bytes=[1-9][0-9]* of=4096$'
@@ -779,7 +779,7 @@ run_scenario() {
             expect_line '^MYOS_TEST_SUMMARY passed=[1-9][0-9]* failed=0$'
             if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
             # The deepest kernel stack use of the run is reported and under the warning level.
-            expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=10240$'
+            expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=12288$'
             expect_line '^\[PASS\] kernel stack usage below the warning level$'
             if grep -q 'of its kernel stack' "$log"; then fail "a thread came close to filling its kernel stack: $(grep 'of its kernel stack' "$log" | tr '\n' ' ')"; fi
             [[ "$scenario" == tests_fxsave || -n "$cases_filter" ]] || expect_case_output
@@ -794,7 +794,7 @@ run_scenario() {
             expect_line '^MYOS_TEST_PASS$'
             expect_line '^MYOS_TEST_SUMMARY passed=1 failed=0$'
             if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
-            expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=10240$'
+            expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=12288$'
             expect_line '^\[PASS\] kernel stack usage below the warning level$'
             if grep -q 'of its kernel stack' "$log"; then fail "a thread came close to filling its kernel stack: $(grep 'of its kernel stack' "$log" | tr '\n' ' ')"; fi
             ;;

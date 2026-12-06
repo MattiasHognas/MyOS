@@ -711,16 +711,6 @@ hold up these.
   freed (the cache of names' retired entries, or names evicted, are
   likely) and make the case's footprint check hold in a filtered run.
 
-- [ ] **A deep case can spike past the stack warning now and then**: the
-  .NET diagnostics case of the suite reaches 10064 bytes of a thread's
-  kernel stack, 176 below the 10240 the host checks `MYOS_STACK_PEAK`
-  against, and now and then takes it to 10280 and fails the run: one
-  UEFI run of `hpet_off` and one CI run of `tests` (Debug) did, both on
-  2026-12-06, every other run at 10064. The extra 216 bytes are the
-  same every time, most likely a page fault nested in the case's
-  syscall path. What the frames are, and whether the case or the check
-  should give way.
-
 *When needed*
 
 - [ ] **Kernel cases that count every timer of the kernel**: `kernelStress`

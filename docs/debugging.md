@@ -96,10 +96,10 @@ over the guard page: the build checks that (see
 To see how close the stacks are to that, build with `-Dstack-usage` (the
 default in Debug builds). New stacks are then filled with a pattern, and when
 a thread exits the kernel looks for the lowest word that was overwritten. A
-thread that used more than 10 KiB of its stack gets a warning:
+thread that used more than 12 KiB of its stack gets a warning:
 
 ```
-warn(kstack): thread 7 used 10840 of 16384 bytes of its kernel stack
+warn(kstack): thread 7 used 12840 of 16384 bytes of its kernel stack
 ```
 
 That says how deep, not along which calls. The test run also prints the call
