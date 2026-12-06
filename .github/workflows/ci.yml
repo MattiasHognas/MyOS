@@ -468,16 +468,24 @@ jobs:
   # instead of the BIOS (`MYOS_UEFI=1`). Its own job, because a job's
   # conditions cannot read the matrix: the firmware's boot path is one
   # whatever the optimize mode is, so it runs in Debug only, where the
-  # kernel's own checks are strongest.
+  # kernel's own checks are strongest. The scenarios are split into parts
+  # that run at the same time, as the BIOS job's are: the long suites one
+  # after another took about 19 minutes on one runner, and each part here
+  # is as long as a BIOS job's.
   qemu-uefi:
-    name: QEMU uefi (Debug)
+    name: QEMU uefi ${{ matrix.part }} (Debug)
     needs: build
     if: github.event_name != 'push'
     runs-on: ubuntu-24.04
-    # (A boot that hangs is ended by scripts/test-qemu.sh after 10; the
-    # long timeout is for the scenario list, which is the long suites and
-    # the rest, one after another.)
-    timeout-minutes: 45
+    # (A boot that hangs is ended by scripts/test-qemu.sh after 10; each
+    # part is one suite or the rest of the scenarios -- the longest of
+    # them about six minutes -- so 20 leaves room for the setup and the
+    # boots.)
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [tests, tests_smp, hpet_off, others]
     steps:
       - uses: actions/checkout@v7
 
@@ -513,13 +521,19 @@ jobs:
           MYOS_TEST_PREBUILT: "1"
           MYOS_SIMULATE_FAILURE: ${{ inputs.simulate_failure }}
           MYOS_UEFI: "1"
-        run: scripts/test-qemu.sh --except tests_kvm
+          PART: ${{ matrix.part }}
+        run: |
+          if [[ "$PART" == others ]]; then
+            scripts/test-qemu.sh --except tests tests_smp tests_kvm hpet_off
+          else
+            scripts/test-qemu.sh "$PART"
+          fi
 
       - name: Upload serial logs
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: serial-logs-Debug-uefi
+          name: serial-logs-Debug-uefi-${{ matrix.part }}
           path: zig-out/test/*/serial*.log
           if-no-files-found: ignore
 
