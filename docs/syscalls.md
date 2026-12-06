@@ -453,12 +453,12 @@ A program started without arguments gets the path it was started under as
 | `AT_BASE` (7) | where the ELF interpreter (`PT_INTERP`) was loaded; 0 for a program without one |
 | `AT_FLAGS` (8) | 0 |
 | `AT_ENTRY` (9) | the entry point |
-| `AT_UID` (11), `AT_EUID` (12), `AT_GID` (13), `AT_EGID` (14) | 0, whatever the process's IDs are (a task in the roadmap) |
+| `AT_UID` (11), `AT_EUID` (12), `AT_GID` (13), `AT_EGID` (14) | the process's real and effective user and group IDs (`execve` keeps them; a new process starts as 0) |
 | `AT_PLATFORM` (15) | address of the string `x86_64` |
 | `AT_HWCAP` (16) | CPUID leaf 1, EDX |
 | `AT_HWCAP2` (26) | `HWCAP2_FSGSBASE` (bit 1) where the CPU has FSGSBASE: the program may use `rdfsbase`, `wrfsbase`, `rdgsbase` and `wrgsbase` |
 | `AT_CLKTCK` (17) | 100 |
-| `AT_SECURE` (23) | 0 |
+| `AT_SECURE` (23) | 1 when the program's effective or saved user is not its real one, or the same of its groups (Linux's `elf_at_secure`); 0 otherwise |
 | `AT_RANDOM` (25) | address of 16 random bytes, new for every process |
 | `AT_EXECFN` (31) | address of the path the program was started under |
 | `AT_SYSINFO_EHDR` (33) | address of the vDSO |

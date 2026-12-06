@@ -36,6 +36,13 @@ pub const Args = struct {
     phent: u64,
     phnum: u64,
     entry: u64,
+    /// The process's users: its real, effective and saved one (the layout
+    /// of `process.Cred`'s). They go on the stack as `AT_UID` and
+    /// `AT_EUID`, and, with the saved one and the groups', say whether the
+    /// program is started secure (`AT_SECURE`).
+    uid: [3]u32,
+    /// The process's groups, laid out as `uid` is.
+    gid: [3]u32,
     /// Where the program's interpreter (the dynamic loader) was put; 0
     /// without one (`AT_BASE`).
     base: u64 = 0,
@@ -124,6 +131,11 @@ pub fn build(mem: []u8, top: u64, a: Args) Error!u64 {
     putWord(mem, argv_slot + a.argv.len * 8, 0);
     putWord(mem, envp_slot + a.envp.len * 8, 0);
     var w = Writer{ .mem = mem, .at = envp_slot + (a.envp.len + 1) * 8 };
+    // As Linux's `elf_at_secure`: a program is started secure when its
+    // effective or its saved user is not its real one, or the same of
+    // its groups.
+    const secure = a.uid[1] != a.uid[0] or a.uid[2] != a.uid[0] or a.uid[1] != a.uid[2] or
+        a.gid[1] != a.gid[0] or a.gid[2] != a.gid[0] or a.gid[1] != a.gid[2];
     const aux = [AUX_PAIRS][2]u64{
         .{ AT.HWCAP, a.hwcap },
         .{ AT.HWCAP2, a.hwcap2 },
@@ -135,11 +147,11 @@ pub fn build(mem: []u8, top: u64, a: Args) Error!u64 {
         .{ AT.BASE, a.base },
         .{ AT.FLAGS, 0 },
         .{ AT.ENTRY, a.entry },
-        .{ AT.UID, 0 },
-        .{ AT.EUID, 0 },
-        .{ AT.GID, 0 },
-        .{ AT.EGID, 0 },
-        .{ AT.SECURE, 0 },
+        .{ AT.UID, a.uid[0] },
+        .{ AT.EUID, a.uid[1] },
+        .{ AT.GID, a.gid[0] },
+        .{ AT.EGID, a.gid[1] },
+        .{ AT.SECURE, @intFromBool(secure) },
         .{ AT.RANDOM, random },
         .{ AT.EXECFN, execfn },
         .{ AT.PLATFORM, platform_addr },

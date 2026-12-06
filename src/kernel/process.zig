@@ -2391,6 +2391,8 @@ noinline fn writeStartupData(
     loaded: *const elf.Loaded,
     interp_base: u64,
     vdso_base: u64,
+    uid: [3]u32,
+    gid: [3]u32,
     stack_pages: *const [STACK_PAGES]u64,
     stack_top: u64,
     data_top: u64,
@@ -2409,6 +2411,8 @@ noinline fn writeStartupData(
         .base = interp_base,
         .hwcap = cpu.cpuid(1, 0).edx,
         .hwcap2 = if (@import("../arch/x86_64/percpu.zig").fsgsbase) abi.HWCAP2.FSGSBASE else 0,
+        .uid = uid,
+        .gid = gid,
         .clktck = timer.HZ,
         .sysinfo_ehdr = vdso_base,
     };
@@ -2595,7 +2599,10 @@ noinline fn loadAndRun(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thre
     defer if (interp_image) |i| heap.allocator.free(i);
     // (The working directory does not matter: `path` is absolute.)
     var img: Image = undefined;
-    buildImage(run_path, file.image, &.{ .argv = run_argv, .envp = envp, .interp_image = interp_image }, &p.limits, &img) catch |e| return switch (e) {
+    // The program's users and groups go on its stack as they are: an
+    // `execve` keeps them (`AT_UID` and the rest, and `AT_SECURE`).
+    const cred = credOf(p);
+    buildImage(run_path, file.image, &.{ .argv = run_argv, .envp = envp, .interp_image = interp_image }, &p.limits, cred.uid, cred.gid, &img) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.TooLarge => error.TooLarge,
         error.ArgumentsTooLong => error.ArgumentsTooLong,
@@ -2882,14 +2889,16 @@ const IMAGE_REGIONS = 16;
 
 /// Load the program `image` into a new address space, with a stack holding
 /// its arguments, environment and auxiliary vector, and its interpreter if
-/// it names one. `name` is the path it is started under. On error nothing
-/// is left. Not inlined: its frame stays out of its callers'.
+/// it names one. `name` is the path it is started under; `uid` and `gid`
+/// are the process's users and groups (the layout of `Cred`'s), which go
+/// on the stack as `AT_UID` and the rest. On error nothing is left. Not
+/// inlined: its frame stays out of its callers'.
 ///
 /// (What it makes goes into `out`, and what it is given comes through
 /// pointers: in a Debug build a struct returned or passed by value is a
 /// copy in the frame, and this frame is under the deepest part of loading
 /// a program.)
-noinline fn buildImage(name: []const u8, image: []const u8, options: *const SpawnOptions, limits: *const Limits, out: *Image) !void {
+noinline fn buildImage(name: []const u8, image: []const u8, options: *const SpawnOptions, limits: *const Limits, uid: [3]u32, gid: [3]u32, out: *Image) !void {
     const root = try vmm.createAddressSpace();
     errdefer vmm.destroyAddressSpace(root);
 
@@ -2932,7 +2941,7 @@ noinline fn buildImage(name: []const u8, image: []const u8, options: *const Spaw
         interp_pages = interp.pages;
     }
 
-    const entry_rsp = try writeStartupData(name, options, loaded, interp_base, vdso_base, &stack_pages, stack_top, data_top);
+    const entry_rsp = try writeStartupData(name, options, loaded, interp_base, vdso_base, uid, gid, &stack_pages, stack_top, data_top);
 
     // Everything the program takes, now that its page tables exist (the
     // thread's kernel stack comes on top).
@@ -3002,7 +3011,9 @@ noinline fn setUpStack(root: u64, regions: *vm_regions.Regions, randomize: bool,
 pub fn spawn(name: []const u8, image: []const u8, options: SpawnOptions) !*Process {
     const limits = options.limits orelse if (options.parent) |parent| parent.limits else Limits.default();
     var img: Image = undefined;
-    try buildImage(name, image, &options, &limits, &img);
+    // A new process starts with the default `Cred`: its users and groups
+    // are 0, and so they go on its stack.
+    try buildImage(name, image, &options, &limits, .{ 0, 0, 0 }, .{ 0, 0, 0 }, &img);
     errdefer img.destroy();
     return spawnWith(name, &img, options, limits);
 }
