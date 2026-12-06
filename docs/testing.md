@@ -419,14 +419,15 @@ time something large is allocated.
 
 ## Reading a host test run
 
-- **A passing run can look like a failure.** Some tests write to
-  stderr (the FAT32 crash states tried, "skipped: mkfs.erofs is not
-  installed"). The build runner prints any stderr under a yellow
-  `run test stderr` heading that ends in `failed command: ...test
-  --listen=-`, even when every test passed. Only the summary and the
-  exit status say whether it failed: `Build Summary: 3/3 steps succeeded`,
-  `test-host success`, status 0. Output cut with `tail` can show the
-  stderr block without the summary.
+- **A passing run is quiet.** The host tests write nothing to stderr
+  when they pass -- the FAT32 crash states tried and the "skipped: ... is not
+  installed" notes are gone, and a missing tool skips through
+  `error.SkipZigTest`, so it is only counted in the summary. The build
+  runner prints any stderr under a yellow `run test stderr` heading that
+  ends in `failed command: ...test --listen=-`, so stderr now means a test
+  failed and printed its diagnostics. Only the summary and the exit
+  status say whether it failed: `Build Summary: 3/3 steps succeeded`,
+  `test-host success`, status 0.
 - **A passing run is cached.** If nothing changed, `zig build test-host`
   does not run the tests again and prints no stderr. A rerun after a
   real failure does run them again. A rerun after a pass does not, so it

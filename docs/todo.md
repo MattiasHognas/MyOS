@@ -708,15 +708,6 @@ hold up these.
 
 *Planned*
 
-- [ ] **Host tests that print nothing when they pass**: the FAT32 crash
-  states' counts (`fat32_write_test.zig`) and the "skipped: ... is not
-  installed" of FAT32's and EROFS's tests (`fat32_test.zig`,
-  `fat32_write_test.zig`, `erofs_test.zig`) go to stderr. On a pass, the build
-  runner prints them under `run test stderr` with a `failed command:`
-  line ([testing](testing.md#reading-a-host-test-run)), and that has been
-  read as a failure. Print them only when a test fails, or move them to
-  `--summary`'s skip count (`error.SkipZigTest` for the tools missing).
-
 - [ ] **"/tmp" alone fails its memory check**: `MYOS_TEST_CASES="/tmp"
   scripts/test-qemu.sh tests_kvm` fails "a writable filesystem at /tmp"
   every time, on main too (2026-12-02). The heap ends with less than it
