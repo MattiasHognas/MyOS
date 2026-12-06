@@ -4246,7 +4246,8 @@ noinline fn pickScenario() void {
     const smp_run = std.mem.eql(u8, scenario, "tests_smp");
     expect_cpus = if (smp_run) 4 else 1; // as `scripts/test-qemu.sh` starts QEMU
     if (!std.mem.eql(u8, scenario, "tests") and !expect_fxsave and !smp_run and
-        !std.mem.eql(u8, scenario, "hpet_off") and !std.mem.eql(u8, scenario, "usb"))
+        !std.mem.eql(u8, scenario, "hpet_off") and !std.mem.eql(u8, scenario, "usb") and
+        !std.mem.eql(u8, scenario, "e1000e"))
         panicFmt("unknown test scenario '{s}'", .{scenario});
 }
 
@@ -4337,6 +4338,18 @@ fn caseFilter(buf: []u8) CaseFilter {
         return .{ .part = text[0..star], .repeat = @max(n, 1) };
     }
     return .{ .part = text };
+}
+
+/// Whether a case runs under the filter: its name has one of the filter's
+/// parts, the parts separated by `;` (a scenario asks for the cases of a
+/// kind: the `e1000e` one, the network cases through the real card).
+fn caseMatches(filter: ?[]const u8, name: []const u8) bool {
+    const part = filter orelse return true;
+    var it = std.mem.splitScalar(u8, part, ';');
+    while (it.next()) |one| {
+        if (one.len != 0 and std.mem.indexOf(u8, name, one) != null) return true;
+    }
+    return false;
 }
 
 /// The `usb` scenario: the machine's xHCI controller, and the
@@ -4613,7 +4626,7 @@ fn runCases() noreturn {
         .{ .name = "I/O requests: ended with their result, timed out and cancelled; a pipe's bytes handed to the waiting side", .func = ioRequests },
         .{ .name = "exclusive hooks: one told in turn, each told if none wakes a thread, a wake passed on as one goes", .func = readinessExclusive },
         .{ .name = "the network stack starts with no address: loopback only; one set by hand and cleared", .func = networkNoAddress },
-        .{ .name = "the network card: an ARP request for the gateway, its reply by interrupt (virtio-net)", .func = networkCard },
+        .{ .name = "the network card: an ARP request for the gateway, its reply by interrupt", .func = networkCard },
         .{ .name = "the network stack: the gateway answers a ping (ARP, IPv4, ICMP)", .func = networkPing },
         .{ .name = "DHCP: address, netmask, gateway and name server from QEMU's server (UDP, broadcast)", .func = networkDhcp },
         .{ .name = "DHCP: the lease renewed at T1, from anyone at T2, given up when it runs out, given back; asked for again and again with no answer (short times)", .func = networkDhcpLease },
@@ -4708,7 +4721,7 @@ fn runCases() noreturn {
     const filter = caseFilter(&filter_buf);
     for (&table) |*case| for (0..filter.repeat) |_| {
         if (expect_fxsave and !case.fxsave) continue;
-        if (filter.part) |part| if (std.mem.indexOf(u8, case.name, part) == null) continue;
+        if (!caseMatches(filter.part, case.name)) continue;
         ran += 1;
         // A case that hangs panics instead (`watchdog` in `main.zig`): the
         // report says where every CPU was. No case takes a minute.

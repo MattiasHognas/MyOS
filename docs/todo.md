@@ -673,12 +673,11 @@ hold up these.
 
 *Planned* (in Next: the first boot on a real machine; decided 2026-12-01)
 
-- [ ] **A network card of real machines**: Intel's e1000e first (QEMU
-  emulates it, so CI tests it as it tests virtio-net), then the test
-  machine's own: a Realtek RTL8125 (2.5 GbE; Linux's `r8169` drives it),
-  under the same interface as virtio-net (`netdev`). Its Wi-Fi (Realtek
-  RTL8922AE, Wi-Fi 7) is not planned: firmware, 802.11 and WPA are a
-  stack of their own.
+- [ ] **A Realtek RTL8125**: the test machine's own 2.5 GbE card (Linux's
+  `r8169` drives it), under the same interface as virtio-net and the
+  e1000e (`netdev`); QEMU does not emulate it, so it is tried on the
+  machine itself. Its Wi-Fi (Realtek RTL8922AE, Wi-Fi 7) is not planned:
+  firmware, 802.11 and WPA are a stack of their own.
 - [ ] **A first boot on a real machine**: the system from Limine's
   entry in memory (no partition of its own, no disk written), on a CPU not
   affected by Meltdown; what it finds, what fails, written down, and a

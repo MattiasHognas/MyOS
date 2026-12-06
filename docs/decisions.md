@@ -242,6 +242,14 @@ A decision that is changed is changed here too, with the date and why.
   io_uring.
 - **The first card is modern virtio-net over PCI** (2026-11-27), tested
   with QEMU's user networking and `hostfwd`.
+- **The second card is the e1000e of real machines** (2026-12-06): Intel's
+  82574L, which QEMU emulates (`-device e1000e`), under the same interface
+  as virtio-net (`netdev`): registers in a BAR0 of memory, 16-byte legacy
+  descriptors in a receive and a transmit ring, one MSI-X vector for the
+  receive queue and the link changes, and the card's thread taking the
+  frames as NAPI does. The `e1000e` scenario runs the network cases
+  through it; the Realtek of the test machine (RTL8125) is a task of its
+  own.
 - **Abstract Unix-domain names belong to a view** (2026-11-30): each view
   has its own list (`myos_names`); nothing crosses between views. A
   launcher hands its child a connected socket, or uses a path.

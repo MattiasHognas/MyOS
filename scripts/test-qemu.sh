@@ -19,6 +19,9 @@
 #   hpet_off  the suite on a machine without an HPET (`-machine hpet=off`,
 #          as some firmwares hide it): the clocks go without it, and every
 #          case must pass as on a machine with one
+#   e1000e  the network cases through the e1000e card (`-device e1000e`,
+#          QEMU's 82574L) instead of virtio-net: the driver of a real
+#          machine's card, under the same interface
 #   panic  fail a subsystem assertion; must print a symbolized backtrace
 #   panic_smp  panic on a machine with four CPUs that are all printing;
 #          the report must come out whole, with nothing after it
@@ -152,6 +155,10 @@ read -ra extra <<<"${MYOS_QEMU_EXTRA:-}"
 # Extra `-machine` options for the scenario being booted (set by
 # `boot_scenario`): the hpet_off scenario boots without an HPET.
 machine_opts=""
+# The network card of the machine being booted (set by `boot_scenario`):
+# virtio-net for every scenario but the e1000e one, which has the real
+# card's instead.
+nic_device=("-device" "virtio-net-pci,netdev=net0")
 # Extra QEMU options for the scenario being booted (set by
 # `boot_scenario`): the usb scenario's controller and devices, and the
 # QMP socket the host injects keys through.
@@ -252,7 +259,7 @@ boot() {
     # for the peer to take the card's link down and up when the kernel
     # asks it to.
     local forward="" peer_args=() peer_pid=""
-    if [[ ("$told" == tests* || "$told" == hpet_off) && -x zig-out/bin/net-peer ]]; then
+    if [[ ("$told" == tests* || "$told" == hpet_off || "$told" == e1000e) && -x zig-out/bin/net-peer ]]; then
         rm -f "$dir/peer.ports" "$dir/peer.log"
         zig-out/bin/net-peer "$dir/peer.ports" "$dir/peer.log" &
         peer_pid=$!
@@ -362,7 +369,7 @@ run_qemu() {
         "${ovmf_pflash[@]}" \
         -drive file="$disk",if=none,id=nvm,format=raw \
         -device nvme,serial=myos-test,drive=nvm \
-        -netdev "user,id=net0,ipv6=off$forward" -device virtio-net-pci,netdev=net0 \
+        -netdev "user,id=net0,ipv6=off$forward" "${nic_device[@]}" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -fw_cfg name=opt/myos/scenario,string="$told" \
         "${peer_args[@]}" "${scenario_args[@]}" "${extra[@]}" \
@@ -653,6 +660,7 @@ boot_scenario() {
     machine_opts=""
     scenario_args=()
     usb_qmp_port=""
+    nic_device=("-device" "virtio-net-pci,netdev=net0")
     case "$1" in
         # With the host's invariant TSC passed through: the clock's TSC path.
         tests_kvm) boot "$1" host,+invtsc 4 tests_smp ;;
@@ -662,6 +670,13 @@ boot_scenario() {
         # Without an HPET: the clocks go without it, and the suite must
         # pass as on a machine with one.
         hpet_off) machine_opts="hpet=off"; boot hpet_off ;;
+        # With the e1000e card instead of virtio-net: the network cases
+        # run through the driver of a real machine's card.
+        e1000e)
+            nic_device=("-device" "e1000e,netdev=net0")
+            scenario_args+=(-fw_cfg "name=opt/myos/cases,string=network card;network stack starts;gateway answers a ping;TCP with the host")
+            boot e1000e
+            ;;
         # With a USB controller and the boot-protocol devices on it: the
         # kernel's usb case runs alone, and the host injects keys and
         # pointer events when the kernel asks for them.
@@ -702,7 +717,7 @@ boot_scenario() {
 # time things, and a busy host would show in them.
 is_short() {
     case "$1" in
-        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | shell) return 1 ;;
+        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | shell) return 1 ;;
         *) return 0 ;;
     esac
 }
@@ -783,6 +798,14 @@ run_scenario() {
             expect_line '^\[PASS\] kernel stack usage below the warning level$'
             if grep -q 'of its kernel stack' "$log"; then fail "a thread came close to filling its kernel stack: $(grep 'of its kernel stack' "$log" | tr '\n' ' ')"; fi
             [[ "$scenario" == tests_fxsave || -n "$cases_filter" ]] || expect_case_output
+            ;;
+        e1000e)
+            # The network cases through the real card's driver.
+            expect_status 1
+            expect_line 'info\(e1000e\): ([0-9a-f]{2}:){5}[0-9a-f]{2}, link up$'
+            expect_line '^MYOS_TEST_PASS$'
+            expect_line '^MYOS_TEST_SUMMARY passed=[0-9]+ failed=0$'
+            if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
             ;;
         usb)
             # The usb case alone: the controller, the devices, and the
@@ -1061,7 +1084,7 @@ run_scenario() {
     fi
 }
 
-all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off usb panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell reboot poweroff halt)
+all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e usb panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell reboot poweroff halt)
 if [[ "${1:-}" == --except ]]; then
     # All but the ones named: CI runs the long suites in jobs of their own
     # and the rest with this, so a scenario added above is not missed.
