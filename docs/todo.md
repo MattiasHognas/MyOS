@@ -11,12 +11,11 @@ and its notes, is this file at the tag `v0.1.0`
 ## How this file is kept
 
 - **By area, not by milestone.** A task sits under the part of the system
-  it changes. What comes when is the list [Next](#next) alone: a list
-  without numbers, in the order the work comes (the first is the work
-  now), so that nothing elsewhere points at an item by its place. A
-  finished item is taken out of Next, as its tasks are out of their area.
-- **Two kinds of task in each area.** *Planned*: decided, and done when its
-  turn in Next comes. *When needed*: known and written down, but done only
+  it changes. Nothing fixes the order the work comes; tasks are taken as
+  they seem most important, and nothing elsewhere points at an item by its
+  place. A finished item is taken out of its area.
+- **Two kinds of task in each area.** *Planned*: decided, to be done.
+  *When needed*: known and written down, but done only
   when a program, a benchmark or a bug asks for it (corners of exactness
   with Linux that no program has met, features nothing uses yet, speed
   already within about twice Linux's). One that turns out to be needed
@@ -38,32 +37,6 @@ and its notes, is this file at the tag `v0.1.0`
 - Easy to extend
 - Minimal core
 - Fast
-
-## Next
-
-- **Compatibility checks with real programs**: Debian's `script` and tmux on
-  the pseudo-terminals, and a static busybox ([Programs and
-  compatibility](#programs-and-compatibility)). Decided 2026-12-01: early,
-  right after the I/O core, so what they find is fixed before more is
-  built on it.
-- **A first boot on a real machine**: the Planned tasks of
-  [Hardware and platform](#hardware-and-platform) (the driver interface, a real
-  network card, then the boot itself). Decided 2026-12-01:
-  after the I/O core, so the new drivers are written on the completion
-  core once.
-- **Profiles, and the sandboxing calls onto views and rights** (the
-  Planned tasks of [Views, rights and profiles](#views-rights-and-profiles)),
-  **together with the desktop's groundwork** (the framebuffer
-  write-combining, the KMS core, input devices: [Desktop](#desktop),
-  *Groundwork*), so the profiles have a display and input devices to
-  grant. Decided 2026-12-01. They come before any graphical program does.
-- **The desktop**, the rest of [Desktop](#desktop), as the research of
-  2026-12-01 decided it ([research](research.md#graphics-and-the-desktop)):
-  Debian's compositors without a GPU first, then the GPU, then a
-  compositor of MyOS's own.
-
-The other Planned tasks of each area fit in between, where they do not
-hold up these.
 
 ---
 
@@ -498,7 +471,7 @@ hold up these.
 
 ## Views, rights and profiles
 
-*Planned* (in Next, with the desktop's groundwork; [beyond Linux](design-beyond-linux.md), decision 1)
+*Planned* (with the desktop's groundwork; [beyond Linux](design-beyond-linux.md), decision 1)
 
 - [ ] **Profiles applied from outside**: a short declaration of a view,
   rights, limits, the network grant (`myos_net`: set by the process itself
@@ -669,7 +642,7 @@ hold up these.
 
 ## Hardware and platform
 
-*Planned* (in Next: the first boot on a real machine; decided 2026-12-01)
+*Planned* (the first boot on a real machine; decided 2026-12-01)
 
 - [ ] **A Realtek RTL8125**: the test machine's own 2.5 GbE card (Linux's
   `r8169` drives it), under the same interface as virtio-net and the
@@ -758,7 +731,7 @@ Xwayland).
 **Done when:** several user programs show windows and are used through
 them, and a graphical terminal runs.
 
-*Groundwork* (in Next, with the profiles)
+*Groundwork* (with the profiles)
 
 - [ ] **The framebuffer mapped write-combining** (through the PAT), not
   with ordinary caching: the usual setting, and much faster for drawing
