@@ -952,8 +952,7 @@ noinline fn backtraceInner() TestError!void {
 fn fwCfgScenario() TestError!void {
     var buf: [32]u8 = undefined;
     const scenario = fw_cfg.readFile("opt/myos/scenario", &buf) orelse return error.Failed;
-    const want = if (expect_fxsave) "tests_fxsave" else if (expect_cpus > 1) "tests_smp"
-        else if (expect_hpet_off) "hpet_off" else "tests";
+    const want = if (expect_fxsave) "tests_fxsave" else if (expect_cpus > 1) "tests_smp" else if (expect_hpet_off) "hpet_off" else "tests";
     try check(std.mem.eql(u8, scenario, want));
     try check(fw_cfg.readFile("opt/myos/does-not-exist", &buf) == null);
 }
@@ -4247,7 +4246,8 @@ noinline fn pickScenario() void {
     const smp_run = std.mem.eql(u8, scenario, "tests_smp");
     expect_cpus = if (smp_run) 4 else 1; // as `scripts/test-qemu.sh` starts QEMU
     if (!std.mem.eql(u8, scenario, "tests") and !expect_fxsave and !smp_run and
-        !std.mem.eql(u8, scenario, "hpet_off")) panicFmt("unknown test scenario '{s}'", .{scenario});
+        !std.mem.eql(u8, scenario, "hpet_off") and !std.mem.eql(u8, scenario, "usb"))
+        panicFmt("unknown test scenario '{s}'", .{scenario});
 }
 
 /// Run one test case and return whether it passed. Unless the case must
@@ -4337,6 +4337,56 @@ fn caseFilter(buf: []u8) CaseFilter {
         return .{ .part = text[0..star], .repeat = @max(n, 1) };
     }
     return .{ .part = text };
+}
+
+/// The `usb` scenario: the machine's xHCI controller, and the
+/// boot-protocol keyboard, mouse and tablet on it. The host injects
+/// keys and pointer events when it sees the marker below; the case
+/// checks the keyboard's characters reach the terminal, and that the
+/// mouse's and the tablet's reports arrive.
+fn usbInput() TestError!void {
+    const xhci = root.drivers.xhci;
+    const hid = root.drivers.hid;
+    const tty = root.kernel.tty;
+    const clock = root.kernel.clock;
+    const timer = root.kernel.timer;
+    // Only the `usb` scenario's machine has a controller and the
+    // boot-protocol devices on it; every other scenario skips this case.
+    if (!xhci.isPresent() or !hid.keyboard_ready) {
+        root.print("  skipped: no USB keyboard on an xHCI controller\n", .{});
+        return;
+    }
+
+    // A raw terminal, so the injected keys come through as they are.
+    tty.reset();
+    var attrs = tty.getAttributes();
+    attrs.lflag &= ~@as(u32, root.abi.TERMIOS.ICANON | root.abi.TERMIOS.ECHO);
+    tty.setAttributes(attrs, true);
+
+    // The host injects a, b and c when it sees the marker, then clicks
+    // and moves the mouse and moves the tablet.
+    serial.puts("MYOS_USB_KEYS\n");
+    var buf: [3]u8 = undefined;
+    var got: usize = 0;
+    const until_keys = clock.nanos() + 20 * std.time.ns_per_s;
+    while (clock.nanos() < until_keys) {
+        if (tty.available() != 0 and got < buf.len) {
+            const r = tty.read(buf[got .. got + 1], true);
+            if (r == .bytes and r.bytes == 1) got += 1;
+        }
+        // The host sends the keys first, then the mouse click and move,
+        // then the tablet move: wait for all three devices, not just the
+        // keys, or the case would end before the others arrive.
+        if (got >= buf.len and hid.mouse_reports != 0 and hid.generic_reports != 0) break;
+        // Sleep rather than spin: threads block with interrupts off and
+        // the CPU takes a device interrupt only while it idles, so a
+        // spinning thread would sit on the pending interrupt until the
+        // case ended. Sleeping lets the CPU idle and deliver it.
+        timer.sleepTicks(1);
+    }
+    try check(got == buf.len);
+    try check(hid.mouse_reports != 0);
+    try check(hid.generic_reports != 0);
 }
 
 /// Run every test case, log the results and exit QEMU with 0 if all passed, 1 otherwise.
@@ -4595,6 +4645,7 @@ fn runCases() noreturn {
         .{ .name = "flock waiters are woken by their own file's locks only", .func = flockWakesOwnWaiters },
         .{ .name = "mutex exclusion and hand-off under preemption", .func = mutexes },
         .{ .name = "keyboard readers wait on a queue", .func = keyboardReaders },
+        .{ .name = "usb: the xHCI controller, and a boot-protocol keyboard, mouse and tablet", .func = usbInput },
         .{ .name = "process exit status outlives the process; early exit, shared and no waiters", .func = processWaiting },
         .{ .name = "orphaned child is handed to its grandparent", .func = orphanedChild },
         .{ .name = "lifecycle stress (spawn, exit, wait, orphan, failures)", .func = lifecycleStress },

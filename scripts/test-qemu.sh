@@ -144,6 +144,13 @@ read -ra extra <<<"${MYOS_QEMU_EXTRA:-}"
 # Extra `-machine` options for the scenario being booted (set by
 # `boot_scenario`): the hpet_off scenario boots without an HPET.
 machine_opts=""
+# Extra QEMU options for the scenario being booted (set by
+# `boot_scenario`): the usb scenario's controller and devices, and the
+# QMP socket the host injects keys through.
+scenario_args=()
+# The port the usb scenario's QMP socket listens on (set by
+# `boot_scenario`; the host injects through it while the kernel runs).
+usb_qmp_port=""
 # Only the test cases whose name has PART in it, each N times in a row:
 # MYOS_TEST_CASES="PART" or "PART*N" (`caseFilter` in tests/kernel/main.zig),
 # to run a case that fails now and then in a loop. The checks of a whole
@@ -209,6 +216,15 @@ boot() {
         fi
     fi
 
+    # The usb scenario's host side: when the kernel asks for keys (the
+    # case prints its marker), type a, b and c, then click and move the
+    # mouse and move the tablet, through the QMP socket.
+    local watcher_pid=""
+    if [[ "$told" == usb && -n "$usb_qmp_port" ]]; then
+        usb_watch "$raw" "$usb_qmp_port" &
+        watcher_pid=$!
+    fi
+
     set +e
     if [[ -n "$session" ]]; then
         type_session "$session" "$raw" | run_qemu
@@ -219,6 +235,10 @@ boot() {
         status=$?
     fi
     set -e
+    if [[ -n "$watcher_pid" ]]; then
+        kill "$watcher_pid" 2>/dev/null || true
+        wait "$watcher_pid" 2>/dev/null || true
+    fi
     if [[ -n "$peer_pid" ]]; then
         kill "$peer_pid" 2>/dev/null || true
         wait "$peer_pid" 2>/dev/null || true
@@ -290,7 +310,7 @@ run_qemu() {
         -netdev "user,id=net0,ipv6=off$forward" -device virtio-net-pci,netdev=net0 \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -fw_cfg name=opt/myos/scenario,string="$told" \
-        "${peer_args[@]}" "${extra[@]}" \
+        "${peer_args[@]}" "${scenario_args[@]}" "${extra[@]}" \
         >"$raw" 2>&1
 }
 
@@ -503,9 +523,81 @@ expect_case_output() {
     expect_line '^\*\*\* thread [0-9]+ \(/test/vm\): Page fault in user mode \(vector 14, error 0x[0-9a-f]+\), killed$'
 }
 
+# A free port for a QEMU socket to listen on: one that refuses a
+# connection now, tried from 49152 up.
+usb_find_port() {
+    local p=$((49152 + RANDOM % 1024)) tries=0
+    while ((tries < 64)); do
+        if (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null; then
+            p=$((p + 1))
+        else
+            echo "$p"
+            return 0
+        fi
+        tries=$((tries + 1))
+    done
+    return 1
+}
+
+# Send one batch of QMP input events through the socket QEMU listens on,
+# once: the greeting and the capabilities answer are read, the event is
+# sent, and its answer read back, so a batch that QEMU has not taken is
+# not counted as sent.
+qmp_once() {
+    local port="$1" events="$2" resp=""
+    exec 3<>/dev/tcp/127.0.0.1/"$port" || return 1
+    IFS= read -r -t 5 _greeting <&3 || { exec 3>&-; return 1; }
+    printf '{"execute":"qmp_capabilities"}\r\n' >&3 || { exec 3>&-; return 1; }
+    IFS= read -r -t 5 _capabilities <&3 || { exec 3>&-; return 1; }
+    printf '{"execute":"input-send-event","arguments":{"events":%s}}\r\n' "$events" >&3 || { exec 3>&-; return 1; }
+    IFS= read -r -t 5 resp <&3 || { exec 3>&-; return 1; }
+    exec 3>&-
+    [[ "$resp" == *'"return"'* ]]
+}
+
+# Send one batch of QMP input events, trying until QEMU takes it.
+qmp_event() {
+    local port="$1" events="$2" tries=0
+    while ((tries < 8)); do
+        qmp_once "$port" "$events" && return 0
+        tries=$((tries + 1))
+        sleep 0.25
+    done
+    echo "qmp: the batch was not taken: $events" >&2
+    return 1
+}
+
+# The usb scenario's host side: wait for the kernel to ask for keys (the
+# case prints its marker), then type a, b and c, click and move the
+# mouse, and move the tablet. The mouse's button and motion go to the
+# mouse (the first pointer device that takes them); the tablet's
+# absolute move goes to the tablet, which is the only device that takes
+# it.
+usb_watch() {
+    local raw="$1" port="$2" tries=0
+    while ((tries < 1200)) && ! grep -q MYOS_USB_KEYS "$raw" 2>/dev/null; do
+        sleep 0.25
+        tries=$((tries + 1))
+    done
+    # If the kernel never asked for the keys, there is nothing to inject.
+    grep -q MYOS_USB_KEYS "$raw" 2>/dev/null || return 0
+    local k
+    for k in a b c; do
+        qmp_event "$port" "[{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"$k\"}}},{\"type\":\"key\",\"data\":{\"down\":false,\"key\":{\"type\":\"qcode\",\"data\":\"$k\"}}}]"
+        sleep 0.2
+    done
+    qmp_event "$port" '[{"type":"btn","data":{"down":true,"button":"left"}},{"type":"btn","data":{"down":false,"button":"left"}}]'
+    sleep 0.2
+    qmp_event "$port" '[{"type":"rel","data":{"axis":"x","value":5}},{"type":"rel","data":{"axis":"y","value":3}}]'
+    sleep 0.2
+    qmp_event "$port" '[{"type":"abs","data":{"axis":"x","value":100}},{"type":"abs","data":{"axis":"y","value":50}}]'
+}
+
 # Boot scenario $1 on the machine it is for (`boot`).
 boot_scenario() {
     machine_opts=""
+    scenario_args=()
+    usb_qmp_port=""
     case "$1" in
         # With the host's invariant TSC passed through: the clock's TSC path.
         tests_kvm) boot "$1" host,+invtsc 4 tests_smp ;;
@@ -515,6 +607,16 @@ boot_scenario() {
         # Without an HPET: the clocks go without it, and the suite must
         # pass as on a machine with one.
         hpet_off) machine_opts="hpet=off"; boot hpet_off ;;
+        # With a USB controller and the boot-protocol devices on it: the
+        # kernel's usb case runs alone, and the host injects keys and
+        # pointer events when the kernel asks for them.
+        usb)
+            usb_qmp_port=$(usb_find_port) || usb_qmp_port=49777
+            scenario_args+=(-device qemu-xhci -device usb-kbd -device usb-mouse -device usb-tablet
+                -qmp "tcp:127.0.0.1:$usb_qmp_port,server=on,wait=off"
+                -fw_cfg "name=opt/myos/cases,string=usb")
+            boot usb
+            ;;
         tests_smp | panic_smp) boot "$1" max 4 ;;
         shell) boot "$1" max 2 shell tests/shell/session.txt ;;
         # Twice, the second time with the disk the first left.
@@ -626,6 +728,20 @@ run_scenario() {
             expect_line '^\[PASS\] kernel stack usage below the warning level$'
             if grep -q 'of its kernel stack' "$log"; then fail "a thread came close to filling its kernel stack: $(grep 'of its kernel stack' "$log" | tr '\n' ' ')"; fi
             [[ "$scenario" == tests_fxsave || -n "$cases_filter" ]] || expect_case_output
+            ;;
+        usb)
+            # The usb case alone: the controller, the devices, and the
+            # host's keys and pointer events getting through.
+            expect_status 1
+            expect_line '^info\(xhci\): [0-9]+ ports, [0-9]+ slots$'
+            expect_line '^info\(hid\): 3 device\(s\) bound$'
+            expect_line '^MYOS_USB_KEYS$'
+            expect_line '^MYOS_TEST_PASS$'
+            expect_line '^MYOS_TEST_SUMMARY passed=1 failed=0$'
+            if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
+            expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=10240$'
+            expect_line '^\[PASS\] kernel stack usage below the warning level$'
+            if grep -q 'of its kernel stack' "$log"; then fail "a thread came close to filling its kernel stack: $(grep 'of its kernel stack' "$log" | tr '\n' ' ')"; fi
             ;;
         panic)
             expect_status 3
@@ -890,7 +1006,7 @@ run_scenario() {
     fi
 }
 
-all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell reboot poweroff halt)
+all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off usb panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell reboot poweroff halt)
 if [[ "${1:-}" == --except ]]; then
     # All but the ones named: CI runs the long suites in jobs of their own
     # and the rest with this, so a scenario added above is not missed.
