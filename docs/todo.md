@@ -198,6 +198,10 @@ and its notes, is this file at the tag `v0.1.0`
   `/etc` work (`fs/subtree.zig` refuses them with `EROFS` today; replacing
   a file by rename works). And partitions named by UUID as well as by
   label (`root=UUID=`).
+  - Decided 2026-12-07: over the whole tree, `/usr` too, not `/etc`
+    alone, so that a package manager on the running system writes its
+    files to the state volume and the image stays read-only (chosen over
+    a root on myfs and over a new image written to the other partition).
 - [ ] **A path walked once a system call.** With the cache of names
   (2026-12-01) a `stat` on myfs is 4.1 times Linux's (815 ns),
   `native_lookup` 4.1, `erofs_lookup` 3.1, and part of what is left is
