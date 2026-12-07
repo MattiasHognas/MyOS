@@ -1557,25 +1557,38 @@ pub fn exitThread(code: u64) noreturn {
     const me = thread.current();
     const p = me.process.?;
     @import("robust.zig").release(p); // the mutexes it dies holding
+    // Announced while it is still one of the process's threads: the
+    // process cannot end, and its memory cannot go, before the thread has
+    // left the list below, so its memory is there to write to. (Announced
+    // after leaving, with the lock released, the thread could lose its
+    // CPU here while another ended the process and freed the address
+    // space: it then wrote to memory that was gone, or was given a CPU
+    // again in a process without one.) Announced also when it turns out
+    // to be the last, or the process to be ending: as on Linux.
+    if (me.clear_child_tid != 0) {
+        const zero: u32 = 0;
+        uaccess.copyToUser(me.clear_child_tid, std.mem.asBytes(&zero)) catch {};
+        // Both kinds: a C library may wait on it either way.
+        const own = futex.privateKey(p, me.clear_child_tid);
+        _ = futex.wake(own, 1, futex.ANY);
+        const shared = user_memory.futexKey(p, me.clear_child_tid, false);
+        if (!std.meta.eql(shared, own)) _ = futex.wake(shared, 1, futex.ANY);
+    }
     {
-        const held = tree_lock.acquire();
+        // Interrupts off from before it leaves the list until it is gone
+        // (as in `die`): once it is not counted, the thread that ends the
+        // process waits for it no longer, so it must not be taken off its
+        // CPU and put back on one.
+        const flags = cpu.saveAndDisableInterrupts();
+        tree_lock.take();
         const last = p.thread_count == 1;
         if (!last and !p.killed.load(.acquire)) {
             unlinkThread(p, me);
-            tree_lock.release(held);
-            // The process lives on: its memory is there to write to.
-            if (me.clear_child_tid != 0) {
-                const zero: u32 = 0;
-                uaccess.copyToUser(me.clear_child_tid, std.mem.asBytes(&zero)) catch {};
-                // Both kinds: a C library may wait on it either way.
-                const own = futex.privateKey(p, me.clear_child_tid);
-                _ = futex.wake(own, 1, futex.ANY);
-                const shared = user_memory.futexKey(p, me.clear_child_tid, false);
-                if (!std.meta.eql(shared, own)) _ = futex.wake(shared, 1, futex.ANY);
-            }
+            tree_lock.drop();
             thread.exit();
         }
-        tree_lock.release(held);
+        tree_lock.drop();
+        cpu.restoreInterrupts(flags);
     }
     exit(code); // the last thread, or the process is ending anyway
 }
