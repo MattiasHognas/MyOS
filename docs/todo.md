@@ -1149,13 +1149,6 @@ Next free id: TEST-9
 - [ ] **TEST-6 CPU and memory usage statistics, scheduler tracing and kernel
   profiling** beyond `/proc/syscalls`, `/proc/lockstat`, `schedstat` and
   the `-Dbench` profiler.
-- [ ] **TEST-8 The host tests under kcov near the job's 20 minutes**: the
-  coverage job took 18 minutes on one green run (2026-12-06) and was
-  stopped at 20 twice on 2026-12-07; here the same step takes 5 to 9
-  minutes, a threaded test (`walk_test.zig`'s unmount under walks) 3.7
-  of them before its rounds were cut to a tenth. Find what the time
-  goes to under kcov (threads, each stopped at every new line), and
-  bound the threaded tests by time there.
 
 ---
 
