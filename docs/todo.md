@@ -12,8 +12,9 @@ and its notes, is this file at the tag `v0.1.0`
 
 The order of the work that has one, first at the top. A line names a
 step and, in parentheses, the tasks it is made of by their ids; the tasks
-themselves are in their areas. A planned task not named here has no
-place yet.
+themselves are in their areas. Every planned task is named here: one
+with no place in the order is not planned, and stands under *When
+needed*.
 
 - A path walked once a system call (FS-6)
 - The state over the whole tree (FS-5)
@@ -30,6 +31,10 @@ place yet.
 - Wi-Fi (HW-3)
 - The GPU (DESK-14, DESK-15, DESK-16, DESK-17, DESK-18, DESK-19)
 - MyOS's own compositor (DESK-20, DESK-21, DESK-22)
+- A and B partitions for the system image (FS-3)
+- Hardening (HARD-1, HARD-2, HARD-3)
+- myfs and the page cache as fast as ext4 at writing (FS-2, FS-1)
+- Per-core connection tables (NET-1)
 
 Beside these, whenever the owner is at the test machine: the test
 machine's network card, then the first boot on it (HW-1, HW-2).
@@ -47,7 +52,8 @@ machine's network card, then the first boot on it (HW-1, HW-2).
   line goes up by one. A task that moves between Planned and When needed
   keeps its id; one that moves to another area keeps it too. Commits,
   pull requests and comments may name a task by its id.
-- **Two kinds of task in each area.** *Planned*: decided, to be done.
+- **Two kinds of task in each area.** *Planned*: decided, to be done,
+  and placed in Next.
   *When needed*: known and written down, but done only
   when a program, a benchmark or a bug asks for it (corners of exactness
   with Linux that no program has met, features nothing uses yet, speed
