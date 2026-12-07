@@ -31,7 +31,7 @@ needed*.
 - A first desktop, without a GPU (DESK-4, DESK-5, DESK-6, DESK-7, DESK-8)
 - The session and sound (DESK-9, DESK-10, DESK-11, DESK-12, DESK-13)
 - Disks, and MyOS installed onto one (HW-8, PROG-12)
-- The desktop ISO (PROG-11, FS-4)
+- The desktop ISO (PROG-11)
 - Wi-Fi (HW-3)
 - The GPU (DESK-14, DESK-15, DESK-16, DESK-17, DESK-18, DESK-19)
 - MyOS's own compositor (DESK-20, DESK-21, DESK-22)
@@ -285,15 +285,6 @@ Next free id: FS-29
     when*: a QEMU case updates a running system, restarts into the new
     image, and after an update cut short or an image that does not boot
     comes up in the old one.
-- [ ] **FS-4 EROFS: compressed files** (LZ4 first; the layouts
-  `compressed_full` and `compressed_compact`, compressed tails and
-  fragments), tested against `mkfs.erofs -z` images. Today a compressed
-  inode is refused (`error.Compressed`, `ENOENT` through the VFS).
-  Planned since 2026-12-07: the desktop ISO's seed is such an image in a
-  live session (PROG-11).
-  - *Done when*: every file of a `mkfs.erofs -zlz4` and `-zlz4hc` image
-    of the test tree reads back as its source, by `read` and through a
-    mapping, and a damaged compressed block gives `EIO`.
 - [ ] **FS-5 The state over the image as overlayfs has it**: a file of the
   image opened to be written copied to the state volume first (copy-up),
   and a name of the image taken away with a mark on the volume (a
@@ -373,6 +364,29 @@ Next free id: FS-29
   leaves one turn a lookup (`erofsfs.nodeOf`, reading the inode). Readers
   of an image need no lock against each other beyond the caches they
   share (`erofsfs.zig`).
+- [ ] **FS-? EROFS: fragments** (`-Efragments`, `-Eall-fragments`): the
+  tails of compressed files, or whole files, kept in one packed inode
+  the superblock names. Refused today (`error.Unsupported`, `EIO` to a
+  read; the reason in the file's top comment); `mkfs.erofs` does not
+  make them unless asked. Needs a decoded extent of the packed inode
+  kept for the files that share it (taken out of FS-4, 2026-12-07).
+  - *Done when*: every file of a `mkfs.erofs -zlz4hc -Efragments` and
+    `-Eall-fragments` image of the test tree reads back as its source.
+- [ ] **FS-? EROFS: the other compression algorithms** (LZMA, DEFLATE,
+  zstd: `-zlzma`, `-zdeflate`, `-zzstd`), each a decoder of our own in
+  Zig with the bounds of the LZ4 one; refused today
+  (`error.Unsupported`). When an image we must read uses one (taken out
+  of FS-4, 2026-12-07).
+- [ ] **FS-? EROFS: lclusters of more than one block** (`h_clusterbits`
+  not 0, made by no `mkfs.erofs` today) **and the 48-bit layout's extent
+  records** (`Z_EROFS_ADVISE_EXTENTS`); both refused today
+  (`error.Unsupported`) (taken out of FS-4, 2026-12-07).
+- [ ] **FS-? EROFS: a pcluster decoded into all of its pages at once**,
+  as Linux does, instead of each page from the extent's start or from
+  where the last read of the volume stopped (`erofs.Decoding`): a read
+  that goes backwards, or two files read in turn, decodes again what it
+  had (taken out of FS-4, 2026-12-07). Measured first (development.md):
+  the read of a compressed file against Linux's.
 - [ ] **FS-16 The filesystem in memory: a file found without a scan.**
   `ramfs` keeps its entries in one list by path and looks through it for
   every lookup; under the VFS's cache of names only a file's node is
@@ -880,11 +894,11 @@ Next free id: PROG-13
 - [ ] **PROG-11 The desktop ISO, and a session from it without installing**:
   a second seed with the compositor, a terminal, fonts, Mesa and the
   session's parts, booting into a window; it is also what CI's desktop
-  cases run on. In a live session the seed is mounted read-only as a
-  compressed EROFS image (FS-4) under the changes, which are kept in
+  cases run on. In a live session the seed is mounted read-only as an
+  EROFS image compressed with LZ4 under the changes, which are kept in
   memory (FS-5's layers), and is copied to the state volume only when
   MyOS is installed (PROG-12).
-  - *Needs* DESK-6, DESK-9, FS-4, FS-5, PROG-12. *Done when*: the ISO
+  - *Needs* DESK-6, DESK-9, FS-5, PROG-12. *Done when*: the ISO
     boots in QEMU to the compositor with a terminal in it with no disk
     at all, a program is installed with `apt` in that session, and
     installed to a disk it comes up the same after a restart; its size

@@ -6,7 +6,7 @@ layer that fits whenever you change or add a subsystem.
 
 | Layer | Command | Where | What it is for |
 | --- | --- | --- | --- |
-| Host unit tests | `zig build test-host` | `tests/host/` | Hardware-independent kernel code (VFS, ELF image validation with a fixed-seed mutation fuzzer, ELF symbol lookup, log formatting, user address-range checks, the ABI's numbers and struct layouts against Linux's, the `sysretq`/`iretq` decision, extended-state feature selection, the physical allocator's page bookkeeping against a model and at every position in a 64-bit word, the timer queue against a model, the regions of an address space against a page-by-page model, the initial stack of a program read back as a C library reads it, how the shell splits a line, the console's escape sequences, the spinlock under real multi-threaded contention, the lock order and the record of locks held, the random generator's core, the Meltdown rule, the network's packets and TCP (exchanges step by step, a lossy wire, damaged and recorded segments, and [scripts in packetdrill's language](#tcp-scripts)), the myfs filesystem against a model and in every crash state of its commits ([how](filesystem.md#how-it-is-tested)); two coverage-guided fuzz tests, see [fuzzing](#fuzzing)), compiled natively with fakes. Fast; covered by `zig build coverage`. |
+| Host unit tests | `zig build test-host` | `tests/host/` | Hardware-independent kernel code (VFS, ELF image validation with a fixed-seed mutation fuzzer, ELF symbol lookup, log formatting, user address-range checks, the ABI's numbers and struct layouts against Linux's, the `sysretq`/`iretq` decision, extended-state feature selection, the physical allocator's page bookkeeping against a model and at every position in a 64-bit word, the timer queue against a model, the regions of an address space against a page-by-page model, the initial stack of a program read back as a C library reads it, how the shell splits a line, the console's escape sequences, the spinlock under real multi-threaded contention, the lock order and the record of locks held, the random generator's core, the Meltdown rule, the network's packets and TCP (exchanges step by step, a lossy wire, damaged and recorded segments, and [scripts in packetdrill's language](#tcp-scripts)), the myfs filesystem against a model and in every crash state of its commits ([how](filesystem.md#how-it-is-tested)), the EROFS reader and `tools/mkerofs` (files compressed with LZ4 in every layout, the LZ4 decoder against the `lz4` tool's blocks and fuzzed with a fixed seed, damaged images, and Linux's `mkfs.erofs` and `fsck.erofs` where the host has them); two coverage-guided fuzz tests, see [fuzzing](#fuzzing)), compiled natively with fakes. Fast; covered by `zig build coverage`. |
 | In-kernel tests | `zig build test-qemu` (scenarios `tests`, `tests_fxsave`, `tests_smp`, `tests_kvm`, `hpet_off`) | `tests/kernel/` (the cases, `helpers.zig`, and a file each for the filesystems, the system image and the crash record), `tests/user/` | Code that needs the real kernel, each case on one and on four CPUs: memory (physical, virtual, the heap, kernel stacks, running out, address randomization, poisoning), threads, scheduling, locks, timers and the clocks, the lock order and the locking model; every system call from ring 3 through the programs of `tests/user/` (errors, bad pointers, register preservation, a fuzzer); signals, threads and futexes, processes and the terminal; the programs built for Linux in `tests/fixtures/` (C, Rust, Go and .NET, static and dynamic); the NVMe driver with injected faults; the page cache and the filesystems (tarfs, `/tmp`, FAT32, EROFS, myfs) on the test disk; the network, with a peer on the host. The case list in `tests/kernel/main.zig` names each case. |
 | QEMU scenarios | `zig build test-qemu` | `scripts/test-qemu.sh` | Whole-system behaviour checked from the serial log, including runs that are meant to crash. |
 
@@ -64,8 +64,9 @@ Every boot has an NVMe disk: a copy of `zig-out/disk/nvme-test.img`
 (96 MiB, sparse), which `zig build` makes with the tools: a GPT of four
 partitions whose first and last blocks are marked (`tools/mkgpt`), the
 second made a FAT32 volume (`tools/mkfat`, from `tests/fixtures/fat`),
-the third an EROFS volume (`tools/mkerofs`, from `tests/fixtures/erofs`
-and a program) and the fourth a myfs volume (`tools/mkfs-myfs`, from
+the third an EROFS volume (`tools/mkerofs`, from `tests/fixtures/erofs`,
+a program and generated files, some compressed with LZ4 under
+`data/z`) and the fourth a myfs volume (`tools/mkfs-myfs`, from
 `tests/fixtures/myfs`). The suites use it as the block device `nvme0n1`,
 as its partitions `nvme0n1p1` to `nvme0n1p4`, which the kernel found at
 boot, and through the filesystems on them; the comment above `make_gpt`
@@ -747,7 +748,8 @@ fake tools.
 The console font comes from `scripts/fetch-font.sh`. `objdump`, for the
 stack frame check, is the one tool taken from the runner's distribution as
 the runner has it. The packages from Ubuntu the jobs run with (`fsck.fat`,
-`mdir` and `mtype`, and the shared libraries of the cached QEMU and kcov)
+`mdir` and `mtype`, `mkfs.erofs` and `fsck.erofs`, and the shared
+libraries of the cached QEMU and kcov)
 are fetched by the tools job and installed from its cache
 (`scripts/ci-debs.sh`), so a run whose caches are there fetches nothing
 from Ubuntu's mirror; if they do not install, the script takes them from

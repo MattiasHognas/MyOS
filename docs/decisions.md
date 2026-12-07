@@ -255,6 +255,24 @@ A decision that is changed is changed here too, with the date and why.
   once no entry on the disk points at it) waits for the next flush
   anything makes instead of making one a file: Linux's `vfat` orders
   nothing there at all ([persistence](persistence.md#fat32)).
+- **EROFS: files compressed with LZ4 read through the page cache, a
+  decoder of our own** (2026-12-07). The image is untrusted input, so
+  the LZ4 decoder is MyOS's own Zig, every length and distance checked
+  against what it was given (`src/kernel/fs/lz4.zig`), and nothing of
+  Linux's GPL code is taken: the layouts are from the format's
+  documentation (`erofs.zig`'s top comment). A page is decoded when the
+  page cache fills it, into a 64 KiB window each volume has from its
+  mount (LZ4's distance is at most 64 KiB), never on the kernel's stack,
+  with no buffer the size of a pcluster's output; the decode stays where
+  it stopped, so a file read in order is decoded once (Linux decodes a
+  pcluster into all of its pages at once: a task, measured first). Both
+  index forms, big pclusters, compressed tails inline (ztailpacking) and
+  extents stored as they are are read. Refused (`EIO` to a read):
+  fragments (a packed inode `mkfs.erofs` makes only when asked), the
+  other algorithms, lclusters of more than a block and the 48-bit
+  layout's extent records; each is a task. LZ4 has no checksum: damage that still decodes gives other bytes,
+  as on Linux; what does not decode, or a damaged index, is `EIO`.
+  `tools/mkerofs` compresses too (`--compress`), for the tests' disk.
 - **The system on a disk** (2026-11-30, done 2026-12-01): the kernel's
   command line names an EROFS partition as the root and a myfs partition
   as the state (`root=LABEL=root state=LABEL=state` in `limine.conf`;
