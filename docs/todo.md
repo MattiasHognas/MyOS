@@ -880,7 +880,7 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-14
+Next free id: PROG-15
 
 *Planned*
 
@@ -981,6 +981,14 @@ Next free id: PROG-14
 
 *When needed*
 
+- [ ] **PROG-14 The CPU-time clocks tell CPU time**:
+  `CLOCK_PROCESS_CPUTIME_ID` and `CLOCK_THREAD_CPUTIME_ID` answer with
+  the monotonic clock (`syscall.zig`), though the kernel counts what a
+  process has run (`proc.usage`, what `getrusage` tells); and
+  `getrusage` tells all of it as user time, none as system time. Found
+  when `/test/fork`'s check of a child's CPU time was made to go by the
+  kernel's count (2026-12-07): a program that measures itself with
+  these clocks measures the time that passed.
 - [ ] **PROG-2 Pseudo-terminals, what is left**: packet mode (`TIOCPKT`, which
   some terminal multiplexers and `ssh` servers use), flow control by
   Ctrl+S and Ctrl+Q (`IXON`), `VMIN` and `VTIME` other than one character
@@ -1127,14 +1135,6 @@ Next free id: TEST-9
 - [ ] **TEST-6 CPU and memory usage statistics, scheduler tracing and kernel
   profiling** beyond `/proc/syscalls`, `/proc/lockstat`, `schedstat` and
   the `-Dbench` profiler.
-- [ ] **TEST-7 `/test/fork`'s check of a child's CPU time goes by the machine's
-  load**: check 99 has a child spin for 30 ms of the clock and expects
-  20 ms of user time in `RUSAGE_CHILDREN`; with two copies at once on a
-  busy CI machine the child gets less, and its loop asks the clock by a
-  system call each round, so much of its time is system time (failed
-  once, `QEMU tests (ReleaseSafe)`, 2026-12-07, passed when run again).
-  Spin until the child's own CPU time (`CLOCK_PROCESS_CPUTIME_ID`) is
-  30 ms, and count user and system time together.
 - [ ] **TEST-8 The host tests under kcov near the job's 20 minutes**: the
   coverage job took 18 minutes on one green run (2026-12-06) and was
   stopped at 20 twice on 2026-12-07; here the same step takes 5 to 9
