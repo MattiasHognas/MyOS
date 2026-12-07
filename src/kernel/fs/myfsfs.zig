@@ -643,6 +643,12 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         fs.set_owner = setOwner;
         fs.link = link;
         fs.sync = syncFs;
+        fs.whiteout = whiteoutAt;
+        fs.rename_whiteout = renameWhiteout;
+        fs.rmdir_whiteout = rmdirWhiteout;
+        fs.mkdir_opaque = mkdirOpaque;
+        fs.create_unnamed = createUnnamed;
+        fs.link_unnamed = linkUnnamed;
     }
     return fs;
 }
@@ -893,17 +899,32 @@ fn renameGate(v: *Volume, path: []const u8) void {
     while (@atomicLoad(u32, &v.gate, .acquire) != 0) {
         const ino = resolveCached(v, path) orelse return;
         if (unwrittenOf(v, ino) == 0) return;
-        changeEnd(v);
-        {
-            const held = wake_lock.acquire();
-            defer wake_lock.release(held);
-            // (`gate` is the volume's, looked at without its lock here:
-            // a wake after the look is not missed, it comes under
-            // `wake_lock`.)
-            if (@atomicLoad(u32, &v.gate, .acquire) != 0) gate_wait.wait(&wake_lock);
-        }
-        changeBegin(v);
+        gateWait(v);
     }
+}
+
+/// `renameGate` for the file `ino`, which has no name yet
+/// (`linkUnnamed`): the commit that has its name has its data.
+fn linkGate(v: *Volume, ino: u64) void {
+    while (@atomicLoad(u32, &v.gate, .acquire) != 0) {
+        if (unwrittenOf(v, ino) == 0) return;
+        gateWait(v);
+    }
+}
+
+/// Out of the change until the commits writing back now are through
+/// their write-back, and in again.
+fn gateWait(v: *Volume) void {
+    changeEnd(v);
+    {
+        const held = wake_lock.acquire();
+        defer wake_lock.release(held);
+        // (`gate` is the volume's, looked at without its lock here:
+        // a wake after the look is not missed, it comes under
+        // `wake_lock`.)
+        if (@atomicLoad(u32, &v.gate, .acquire) != 0) gate_wait.wait(&wake_lock);
+    }
+    changeBegin(v);
 }
 
 /// Renames waiting for a commit's write-back (`renameGate`).
@@ -1034,7 +1055,9 @@ fn unchainObjects(v: *Volume, ino: u64) void {
 }
 
 /// The files of `ino` are orphans now if its last name went (in a change).
+/// (0: a whiteout went, which was no file.)
 fn markOrphan(v: *Volume, ino: u64) void {
+    if (ino == 0) return;
     const orphan = v.vol.isOrphan(ino) catch false;
     var i: myfs.Inode = undefined;
     const gone = orphan or if (v.vol.statInto(ino, &i)) |_| false else |_| true;
@@ -1194,12 +1217,22 @@ fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
 /// The rest of `what` once the path is resolved, in a frame of its own
 /// (the inode is not on the stack while the lookup goes deep).
 noinline fn whatOf(v: *Volume, ino: u64, out: *vfs.What, target: []u8) void {
+    if (ino == 0) {
+        // A whiteout: a character device 0/0 to a program (a device, which
+        // the VFS has no node for), and said so to an overlay.
+        out.kind = .other;
+        out.whiteout = true;
+        return;
+    }
     var i: myfs.Inode = undefined;
     inodeOf(v, ino, &i) catch return;
     out.handle = ino;
     switch (i.fileType()) {
         .file => out.kind = .file,
-        .directory => out.kind = .directory,
+        .directory => {
+            out.kind = .directory;
+            out.opaque_dir = i.isOpaque();
+        },
         .symlink => {
             out.target_len = v.vol.readlink(ino, target) catch return;
             out.kind = .symlink;
@@ -1369,6 +1402,118 @@ fn symlink(ctx: *anyopaque, path: []const u8, target: []const u8) vfs.Error!void
     const at = try placeOf(v, path);
     setNow(v);
     _ = v.vol.symlink(at.dir, at.name, target, 0, 0) catch |e| return toVfs(v, e);
+    noteChange(v);
+}
+
+// ---------------------------------------------------------------------
+// For a filesystem laid over others (`vfs.Fs.whiteout` and the rest): the
+// writable layer's operations, each one of myfs's, so whole or not there
+// after a crash. No caller in the VFS: an overlay's.
+
+/// `vfs.Fs.whiteout`: what was at `path` goes (a file with its last name,
+/// or onto the orphan list if it is open), a whiteout in its place.
+fn whiteoutAt(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+    const v = volumeOf(ctx);
+    changeBegin(v);
+    defer changeEnd(v);
+    const at = try placeOf(v, path);
+    const old = v.vol.lookup(at.dir, at.name) catch |e| return toVfs(v, e);
+    setNow(v);
+    v.vol.whiteout(at.dir, at.name) catch |e| return toVfs(v, e);
+    if (old) |o| markOrphan(v, o.ino);
+    noteChange(v);
+}
+
+/// `vfs.Fs.rename_whiteout`: `rename` (with its gate: the data written
+/// before it is in the commit that has the new name), a whiteout left at
+/// `old`.
+fn renameWhiteout(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
+    const v = volumeOf(ctx);
+    changeBegin(v);
+    defer changeEnd(v);
+    renameGate(v, old);
+    const from = try placeOf(v, old);
+    const to = try placeOf(v, new);
+    const replaced = v.vol.lookup(to.dir, to.name) catch |e| return toVfs(v, e);
+    setNow(v);
+    v.vol.renameWhiteout(from.dir, from.name, to.dir, to.name) catch |e| return toVfs(v, e);
+    if (replaced) |r| markOrphan(v, r.ino);
+    noteChange(v);
+}
+
+/// `vfs.Fs.rmdir_whiteout`.
+fn rmdirWhiteout(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+    const v = volumeOf(ctx);
+    changeBegin(v);
+    defer changeEnd(v);
+    const at = try placeOf(v, path);
+    setNow(v);
+    v.vol.rmdirWhiteout(at.dir, at.name) catch |e| return toVfs(v, e);
+    noteChange(v);
+}
+
+/// `vfs.Fs.mkdir_opaque`: as `mkdir` makes one (0755, root's).
+fn mkdirOpaque(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+    const v = volumeOf(ctx);
+    changeBegin(v);
+    defer changeEnd(v);
+    const at = try placeOf(v, path);
+    setNow(v);
+    _ = v.vol.mkdirOpaque(at.dir, at.name, 0o755, 0, 0) catch |e| return toVfs(v, e);
+    noteChange(v);
+}
+
+/// `vfs.Fs.create_unnamed`: a file on myfs's orphan list from the start,
+/// its node an orphan's, so that the last holder frees it
+/// (`freeOrphan`) unless `linkUnnamed` named it first.
+fn createUnnamed(ctx: *anyopaque, mode: u16, uid: u32, gid: u32) vfs.Error!vfs.Node {
+    const v = volumeOf(ctx);
+    changeBegin(v);
+    defer changeEnd(v);
+    setNow(v);
+    const ino = v.vol.createUnnamed(mode, uid, gid) catch |e| return toVfs(v, e);
+    noteChange(v);
+    const node = nodeFor(v, ino, 0) orelse {
+        // Nobody to hold it: it goes at once.
+        v.vol.releaseOrphan(ino) catch |e| return toVfs(v, e);
+        return error.NoSpace;
+    };
+    // (`tree` exclusive: as `markOrphan` sets it.)
+    fileOf(&node).orphan = true;
+    return node;
+}
+
+/// `vfs.Fs.link_unnamed`: the file of `node` (made by `createUnnamed`)
+/// named, after the gate a rename waits at (`linkGate`), and no longer an
+/// orphan to any of its holders.
+fn linkUnnamed(ctx: *anyopaque, node: *const vfs.Node, path: []const u8, whiteout_at: ?[]const u8) vfs.Error!void {
+    const v = volumeOf(ctx);
+    if (node.ops != &ops) return error.Invalid;
+    const f = fileOf(node);
+    if (f.vol != v) return error.Invalid;
+    changeBegin(v);
+    defer changeEnd(v);
+    linkGate(v, f.ino);
+    const to = try placeOf(v, path);
+    var wh: ?myfs.volume.At = null;
+    var replaced: ?myfs.volume.Entry = null;
+    if (whiteout_at) |p| {
+        const w = try placeOf(v, p);
+        wh = .{ .dir = w.dir, .name = w.name };
+        replaced = v.vol.lookup(w.dir, w.name) catch |e| return toVfs(v, e);
+    }
+    setNow(v);
+    v.vol.linkUnnamed(f.ino, to.dir, to.name, .{ .whiteout_at = wh }) catch |e| return toVfs(v, e);
+    {
+        const g = fileGroup(v, f.ino);
+        const held = g.acquire();
+        defer g.release(held);
+        var it = fileChain(v, f.ino).*;
+        while (it) |other| : (it = other.next) {
+            if (other.ino == f.ino) other.orphan = false;
+        }
+    }
+    if (replaced) |r| markOrphan(v, r.ino);
     noteChange(v);
 }
 

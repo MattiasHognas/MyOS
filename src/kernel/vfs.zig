@@ -548,6 +548,33 @@ pub const Fs = struct {
     /// Names are found without regard to the case of ASCII letters (FAT32):
     /// the cache of names keeps one entry for every spelling.
     fold_case: bool = false,
+    /// What a filesystem that can be the writable layer under a filesystem
+    /// laid over others (an overlay) offers it: each call one operation,
+    /// whole or not there after a crash. Null for every other filesystem;
+    /// the VFS itself calls none of them.
+    ///
+    /// A whiteout at `path` (a name taken away from the layers below), in
+    /// place of what is there: a name of anything but a directory, or a
+    /// directory holding nothing but whiteouts (`error.NotEmpty` for one
+    /// with anything else).
+    whiteout: ?*const fn (ctx: *anyopaque, path: []const u8) Error!void = null,
+    /// `rename`, leaving a whiteout at `old`.
+    rename_whiteout: ?*const fn (ctx: *anyopaque, old: []const u8, new: []const u8) Error!void = null,
+    /// `rmdir` of a directory empty but for whiteouts (which go with it),
+    /// leaving a whiteout at `path`.
+    rmdir_whiteout: ?*const fn (ctx: *anyopaque, path: []const u8) Error!void = null,
+    /// `mkdir` over a whiteout (or where nothing is), the directory opaque
+    /// (`What.opaque_dir`): the layers below are not looked into under it.
+    mkdir_opaque: ?*const fn (ctx: *anyopaque, path: []const u8) Error!void = null,
+    /// A file with no name, of mode `mode`, owner `uid` and group `gid`:
+    /// its node (to be released), read and written as any file's. Freed
+    /// when it is let go of, or by a crash, unless `link_unnamed` names it
+    /// first.
+    create_unnamed: ?*const fn (ctx: *anyopaque, mode: u16, uid: u32, gid: u32) Error!Node = null,
+    /// The file of `node` (made by `create_unnamed`) named `path`, over a
+    /// whiteout there or where nothing is; with `whiteout_at`, a whiteout
+    /// put there too (as `whiteout` puts one), in the same operation.
+    link_unnamed: ?*const fn (ctx: *anyopaque, node: *const Node, path: []const u8, whiteout_at: ?[]const u8) Error!void = null,
 };
 
 /// What a name is, as a filesystem says it (`Fs.what`).
@@ -559,6 +586,16 @@ pub const What = struct {
     fifo: u64 = 0,
     /// A link's whole target length.
     target_len: usize = 0,
+    /// For a filesystem laid over others, which asks its layers: the name
+    /// is a whiteout, and the layers below are not asked about it; to
+    /// that filesystem, nothing is there. `kind` says what it is to a
+    /// program of a filesystem mounted alone, and is all the VFS goes by
+    /// (myfs: `.other`, a character device 0/0 as Linux shows overlayfs's
+    /// whiteouts in an upper directory, which the VFS has no node for).
+    whiteout: bool = false,
+    /// With `kind` `.directory`: the directory is opaque, and the layers
+    /// below are not looked into under it. To the VFS, a directory.
+    opaque_dir: bool = false,
 };
 
 /// `fs.what` of `path`, or what the other calls of `fs` say if it has

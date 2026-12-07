@@ -95,6 +95,7 @@ fn run(image: []const u8, offset: u64, length: ?u64, block_size: u32) u8 {
     if (r.slot) |slot| {
         file.out("{s}: generation {d} (superblock {d}), {d} blocks, {d} used, {d} inodes, {d} tree nodes", .{ image, r.generation, slot, r.blocks, r.used_blocks, r.inodes, r.nodes });
         if (!r.other_valid) file.out("{s}: note: the other superblock is not valid (a crash while it was written leaves it so)", .{image});
+        if (r.whiteouts != 0 or r.opaque_dirs != 0) file.out("{s}: {d} whiteouts, {d} opaque directories", .{ image, r.whiteouts, r.opaque_dirs });
     }
     var problems: usize = 0;
     for (r.counts, 0..) |c, n| {

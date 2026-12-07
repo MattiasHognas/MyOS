@@ -968,9 +968,12 @@ pub fn persistWrite() void {
     // (`tests/fixtures/src/dotnet-persist`): its writes are in the same
     // record, and its promises are checked with the others.
     const net: ?u64 = if (helpers.haveFixtures(&.{"dotnet-persist-static"})) helpers.runProgramArgs(NET_PROGRAM, &.{ "dotnet-persist", "write", "/mnt/n" }, &.{}) orelse 255 else null;
+    // And a layer's operations, as an overlay does them (in the same
+    // record: each one whole or not there in every crash state).
+    const layers = persistLayers();
     serial.puts("MYOS_MYFS_REC END\n");
     var line: [64]u8 = undefined;
-    serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_WROTE {d}\n", .{code}) catch unreachable);
+    serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_WROTE {d}\n", .{if (code == 0) layers else code}) catch unreachable);
     if (net) |n| serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_NET_WROTE {d}\n", .{n}) catch unreachable);
 }
 
@@ -981,10 +984,118 @@ pub fn persistRead() void {
     myfsfs.mount("nvme0n1p4", "/mnt", false) catch return serial.puts("MYOS_MYFS_PERSIST_READ nomount\n");
     const code = helpers.runProgramArgs("/test/myfs_persist", &.{ "/test/myfs_persist", "read" }, &.{}) orelse 255;
     const net: ?u64 = if (helpers.haveFixtures(&.{"dotnet-persist-static"})) helpers.runProgramArgs(NET_PROGRAM, &.{ "dotnet-persist", "read", "/mnt/n" }, &.{}) orelse 255 else null;
+    const layers = layersRead();
     myfsfs.unmount("/mnt") catch return serial.puts("MYOS_MYFS_PERSIST_READ nounmount\n");
     var line: [64]u8 = undefined;
-    serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_READ {d}\n", .{code}) catch unreachable);
+    serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_READ {d}\n", .{if (code == 0) layers else code}) catch unreachable);
     if (net) |n| serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_NET_READ {d}\n", .{n}) catch unreachable);
+}
+
+// ---------------------------------------------------------------------
+// A layer's operations on the persist volume (`myfs_persist.zig`'s
+// `LAYER_DIR`): the calls an overlay makes of its writable layer
+// (`vfs.Fs.whiteout` and the rest), made of the filesystem itself, as an
+// overlay makes them; nothing in the VFS looks at the names they change.
+
+const plan = @import("myfs_persist.zig");
+
+/// The bytes of the layer's files (not on the stack: 7000 of them).
+var layer_buf: [plan.layer_u.len]u8 = undefined;
+var layer_check_buf: [plan.BUF_LEN]u8 = undefined;
+
+/// The layer's steps on `/mnt`, a sync and a mark after each. 0, or 200
+/// and the step that failed (220 and it: its sync), or 230 if myfs does
+/// not have the calls.
+fn persistLayers() u32 {
+    const fs = vfs.fsMountedAt("/mnt") orelse return 230;
+    const whiteout = fs.whiteout orelse return 230;
+    const rename_whiteout = fs.rename_whiteout orelse return 230;
+    const rmdir_whiteout = fs.rmdir_whiteout orelse return 230;
+    const mkdir_opaque = fs.mkdir_opaque orelse return 230;
+    const create_unnamed = fs.create_unnamed orelse return 230;
+    const link_unnamed = fs.link_unnamed orelse return 230;
+    // 1: the names, by the ordinary calls.
+    vfs.mkdir("/mnt" ++ plan.LAYER_DIR) catch return 201;
+    vfs.mkdir("/mnt/l/d") catch return 201;
+    for ([_]plan.File{ plan.layer_a, plan.layer_m, plan.layer_x }) |f| {
+        var path: [32]u8 = undefined;
+        const node = vfs.create(std.fmt.bufPrint(&path, "/mnt{s}", .{f.path}) catch return 201) catch return 201;
+        defer vfs.release(&node);
+        plan.fill(f, &layer_buf);
+        if ((vfs.write(&node, 0, layer_buf[0..f.len]) catch return 201) != f.len) return 201;
+    }
+    if (!layerMark(1)) return 221;
+    // 2 to 6: one call each.
+    whiteout(fs.ctx, "/l/a") catch return 202;
+    if (!layerMark(2)) return 222;
+    rename_whiteout(fs.ctx, "/l/m", "/l/n") catch return 203;
+    if (!layerMark(3)) return 223;
+    whiteout(fs.ctx, "/l/d/x") catch return 204;
+    if (!layerMark(4)) return 224;
+    rmdir_whiteout(fs.ctx, "/l/d") catch return 205;
+    if (!layerMark(5)) return 225;
+    mkdir_opaque(fs.ctx, "/l/d") catch return 206;
+    if (!layerMark(6)) return 226;
+    // 7: a file with no name, half written and synced (on the orphan list
+    // in that commit), the rest written, then named over the whiteout at
+    // `/l/a` with one put at `/l/n` in the same call: a copy-up.
+    const node = create_unnamed(fs.ctx, 0o644, 0, 0) catch return 207;
+    defer vfs.release(&node);
+    plan.fill(plan.layer_u, &layer_buf);
+    const half = plan.layer_u.len / 2;
+    if ((vfs.write(&node, 0, layer_buf[0..half]) catch return 207) != half) return 207;
+    vfs.syncAt("/mnt") catch return 227;
+    if ((vfs.write(&node, half, layer_buf[half..plan.layer_u.len]) catch return 207) != plan.layer_u.len - half) return 207;
+    link_unnamed(fs.ctx, &node, "/l/a", "/l/n") catch return 207;
+    if (!layerMark(7)) return 227;
+    return 0;
+}
+
+/// Sync `/mnt`, then say the mark of step `step`.
+fn layerMark(step: u64) bool {
+    vfs.syncAt("/mnt") catch return false;
+    var line: [48]u8 = undefined;
+    serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_REC S layer{d}\n", .{step}) catch unreachable);
+    return true;
+}
+
+/// The volume through the mounted filesystem's calls, for
+/// `plan.checkLayers`.
+const LayerReader = struct {
+    fs: vfs.Fs,
+
+    pub fn entry(r: LayerReader, path: []const u8) plan.LayerKind {
+        var what: vfs.What = .{};
+        var target: [64]u8 = undefined;
+        vfs.whatIn(&r.fs, path, &what, &target);
+        if (what.whiteout) return .whiteout;
+        return switch (what.kind) {
+            .none => .none,
+            .file => .file,
+            .directory => if (what.opaque_dir) .opaque_dir else .directory,
+            else => .other,
+        };
+    }
+
+    pub fn contents(r: LayerReader, path: []const u8, buf: []u8) ?[]const u8 {
+        const node = r.fs.lookup(r.fs.ctx, path) orelse return null;
+        defer vfs.release(&node);
+        var n: usize = 0;
+        while (n < buf.len) {
+            const got = vfs.readChecked(&node, n, buf[n..]) catch return null;
+            if (got == 0) break;
+            n += got;
+        }
+        return buf[0..n];
+    }
+};
+
+/// The second boot: the layer as after its last step. 0, or 100 and the
+/// promise broken (`plan.checkLayers`), or 230 without the volume.
+fn layersRead() u32 {
+    const fs = vfs.fsMountedAt("/mnt") orelse return 230;
+    const broken = plan.checkLayers(LayerReader{ .fs = fs }, .{ .layers = plan.LAYER_STEPS }, &layer_check_buf);
+    return if (broken == 0) 0 else 100 + broken;
 }
 
 // ---------------------------------------------------------------------
