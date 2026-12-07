@@ -1,4 +1,5 @@
-//! `/sbin/init`: the first program, which the kernel starts and which
+//! MyOS's `init`: the first program, which the kernel starts (from
+//! `/usr/lib/myos/init`, which `/sbin/init` names in the image) and which
 //! starts everything else. It runs the shell on the terminal, starts it
 //! again whenever it ends, and collects the exit status of every orphan
 //! the kernel hands it, so none stays a zombie.
@@ -10,8 +11,9 @@ const std = @import("std");
 const u = @import("util");
 
 // The one user there is to programs (`/etc/passwd`): its name, home and
-// shell, and where temporary files go.
-const env = [_:null]?[*:0]const u8{ "PATH=/usr/bin:/bin", "HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin/sh", "TMPDIR=/tmp", "TERM=vt100" };
+// shell, and where temporary files go. The search path is Debian's for
+// root, without /usr/local: the programs of /usr/sbin too.
+const env = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin/sh", "TMPDIR=/tmp", "TERM=vt100" };
 
 fn startShell() usize {
     while (true) {

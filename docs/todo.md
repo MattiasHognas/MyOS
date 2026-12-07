@@ -17,7 +17,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - A path walked once a system call (FS-6)
-- The state over the whole tree (FS-33, PROG-13, FS-5, FS-34, FS-35)
+- The state over the whole tree (FS-33, FS-5, FS-34, FS-35)
 - Debian's first tree, and `dpkg` and `apt` on it (PROG-9, PROG-1)
 - The minimal ISO (PROG-10)
 - What a Debian userland makes dear: a library's pages shared, and installs as fast as on ext4 (IO-9, FS-7, FS-2)
@@ -335,11 +335,14 @@ Next free id: FS-36
     tree is there or where Debian has none; and a file of `/etc` the
     kernel makes up today (`/etc/resolv.conf`, NET-15) gives way to a
     real one. The other decisions of that day are in the design.
-  - *Needs* FS-33, PROG-13. *Done when*: under `/usr`, `/etc` and the
+  - *Needs* FS-33. *Done when*: under `/usr`, `/etc` and the
     rest a name of the image can be removed, made again, and renamed
     over, a directory of it removed and made again empty, a file made
     in a directory only the image has, and all of it is as it was left
-    after a restart; the image itself is not written;
+    after a restart; the image itself is not written; the system boots
+    with another program at `/usr/sbin/init` on the state volume, which
+    is not what the kernel starts (until then the "shell" scenario lays
+    it over `/usr/sbin` from `/tmp`: `image_cases.decoyInit`);
     `tests/host/overlay_test.zig` plays the same against a model of one
     tree; the `image` scenario does them on the disk; and
     `erofs_lookup`, `native_lookup` and `native_stat` are measured
@@ -865,20 +868,6 @@ Next free id: PROG-14
 
 *Planned*
 
-- [ ] **PROG-13 MyOS's `init` where no package of Debian's is**: the kernel
-  starts `/sbin/init` (`src/main.zig`), and the image has `/sbin` as a
-  link to `usr/bin`; Debian's tree has `/sbin` as a link to `usr/sbin`
-  and an `init` of its own, and the state's name is what is seen (FS-5),
-  so a package could change what the machine starts. The kernel starts
-  MyOS's `init` by a path of MyOS's own under `/usr/lib` (as
-  `/usr/lib/myos/init`), `/sbin/init` staying a name for it while
-  nothing hides it; and the image's links (`/bin`, `/sbin`, `/lib`,
-  `/lib64`) are made as Debian's are (`scripts/build.sh`).
-  - Decided 2026-12-07 (chosen over a list of paths the state may not
-    hide, and over leaving it).
-  - *Done when*: the system boots with a file put at `/usr/sbin/init`
-    and at `/sbin/init` on the state (a QEMU case), and the shell and
-    every scenario start as before.
 - [ ] **PROG-9 Debian's first tree, the seed**: the smallest tree `apt`
   runs in (`libc6`, `dpkg`, `apt` and the essential set), made on the
   build host from a list of packages (`mmdebstrap`, pinned through

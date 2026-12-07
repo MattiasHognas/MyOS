@@ -30,6 +30,16 @@ A decision that is changed is changed here too, with the date and why.
 - **Linux's filesystem layout** (2026-11-26): the Filesystem Hierarchy
   Standard with a merged `/usr`, because programs have those paths
   written into them ([architecture](architecture.md)).
+- **MyOS's `init` at a path of its own, the links as Debian 13's**
+  (2026-12-07): the kernel starts `/usr/lib/myos/init`, a path no
+  package of Debian's has, so Debian's tree laid over the image (an
+  `init` of its own at `/usr/sbin/init`, the state's names hiding the
+  image's) cannot change what the machine starts; `/sbin/init` and
+  `/usr/bin/init` stay names for it while nothing hides them. The
+  image's `/bin`, `/sbin`, `/lib` and `/lib64` are links to `usr/bin`,
+  `usr/sbin`, `usr/lib` and `usr/lib64`, with `/usr/sbin` a directory,
+  as Debian 13 has them (`/sbin` was a link to `usr/bin`). Chosen over a
+  list of paths the state may not hide, and over leaving it.
 - **Benchmarks run under KVM against Linux on the same machine**, not on
   real hardware (2026-11-28): `tools/bench`.
 - **Version 0.1** once .NET programs run, serve over the network and keep
