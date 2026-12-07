@@ -16,7 +16,6 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- A path walked once a system call (FS-6)
 - The state over the whole tree (FS-33, FS-5, FS-34, FS-35)
 - Debian's first tree, and `dpkg` and `apt` on it (PROG-9, PROG-1)
 - The minimal ISO (PROG-10)
@@ -49,7 +48,7 @@ machine's network card, then the first boot on it (HW-1, HW-2).
   it changes. The order of the work is [Next](#next) and nowhere else: a
   list of steps naming tasks by id, so a task is written in one place
   only. A finished item is taken out of its area and out of Next.
-- **Every task has an id**: its area's letters and a number (`FS-6`),
+- **Every task has an id**: its area's letters and a number (`FS-5`),
   at the head of its title. An id is a name and says nothing of order or
   weight. It is never changed and never given again: a new task takes
   its area's *Next free id*, written under the area's heading, and that
@@ -381,24 +380,6 @@ Next free id: FS-36
   - *Needs* FS-5. *Done when*: no two files anywhere have the same
     device and inode, `find`, `du` and `cp -a` from busybox walk a
     merged tree right, and `/proc/mounts` lists what is mounted.
-- [ ] **FS-6 A path walked once a system call.** With the cache of names
-  (2026-12-01) a `stat` on myfs is 4.1 times Linux's (815 ns),
-  `native_lookup` 4.1, `erofs_lookup` 3.1, and part of what is left is
-  the VFS's own (in the profile of `erofs_lookup`, `vfs.resolve` is the
-  largest part of the kernel's own time): `vfs.followLinksChecked` asks
-  `readLink` of every part's path, each walked from the mount's root
-  again (a path of k parts is k(k+1)/2 looks in the cache); every call
-  into the VFS finds its mount by pinning every mount there is
-  (`vfs.resolve`: an atomic on a line all CPUs share, for each). Walk a
-  path once, a name after another, keeping where the walk is (Linux's
-  `nameidata`), and find a mount without writing to it.
-  - After myfs's locks (2026-12-01) a `stat` on myfs takes no lock of the
-    volume's, and what is left with several copies is this: `native_stat`
-    2.43/4.49/11.7 times Linux with 1/2/4 copies (498 ns, 2.53 µs with 4),
-    `native_lookup` 2.70/4.11/12.2; in the profile of `native_stat` with
-    4 copies `vfs.resolve` leads (every mount pinned, an atomic each on a
-    line all CPUs share, for each of the paths a `stat` asks: `named`,
-    then `statFile`).
 
 *When needed*
 
@@ -479,6 +460,41 @@ Next free id: FS-36
   with 2 and 4 (2026-12-02), where myfs's, whose open file holds its
   object (`myfsfs.objectThrough`), is 1.2–1.9. The object held by the
   node once found, as myfs does.
+- [ ] **FS-29 A walk that goes on after a link, and `..` walked.** `vfs.walk`
+  puts a link's target into the path and starts again from the root, so
+  a path through k links looks the names before each of them up again
+  (each a hit in the cache of names), and `..` is taken out of the path
+  before the walk (`normalize`: `a/link/..` is `a`, not the parent of
+  what the link points to, which is what Linux says). Going on from the
+  link's directory needs the walk to keep its place across the splice;
+  `..` walked needs a directory's parent in the cache of names. When a
+  program depends on Linux's `..`, or paths with many links are measured
+  slow.
+- [ ] **FS-30 The other calls on the walk's answer.** `stat`, `open`, `access`
+  and `execve` use what the walk found (`vfs.Walked`); `unlink`, `mkdir`,
+  `rmdir`, `rename`, `link`, `symlink`, `readlink`, `chdir`, `chmod`,
+  `truncate`, `utimensat` and the rest still ask what the name is by its
+  path after the walk (`syscall.named`, `vfs.kindOf`, and the
+  filesystem's call by the path), a second walk through the cache. The
+  ones that change a name want the parent directory from the walk
+  (Linux's `LOOKUP_PARENT`), which `Walk` has at the last name and does
+  not hand out yet. When `native_create` or `native_unlink` is looked at
+  again.
+- [ ] **FS-31 A path walk's frames in Debug.** A `syscall.Path` carries what
+  its walk found, and `vfs.whatAt`, the walk of the calls that
+  take a plain path, has a frame of 480 bytes in Debug where it had 240
+  (`zig build check-frames` passes; the deepest path, `execve`'s lookup
+  of the interpreter, is a little shallower than it was, since it uses
+  the walk's answer). If the stack's peak in a Debug run comes near the
+  12 KiB warning again, `whatAt`'s `Walk` is the first place to look.
+- [ ] **FS-32 An unmount that fails hides the mount for a moment.** `unmount`
+  closes the slot before it looks whether the mount is held or busy, and
+  opens it again if it is: a walk in between does not see the mount and
+  finds what is under the mount point (as before this, for a shorter
+  moment: now the look at every CPU's count is in it). Linux's `umount`
+  of a busy mount hides nothing. A state of its own for "being
+  unmounted", which walks see as mounted and wait out or take as busy,
+  when a program is seen to meet it.
 
 ## Networking
 
@@ -726,8 +742,8 @@ Next free id: VIEW-12
     programs check it), and the MyOS call narrows for anyone; (3) a
     process in a view may mount into it only the devices the view was
     given (they are in `/dev` since 0.1).
-  - *Needs* FS-6 (the walk is where a view's root and its translation
-    go: `Walk.begin`, `mountAt`, `spliceTarget` in `vfs.zig`). *Done
+  - The walk is where a view's root and its translation go
+    (`Walk.begin`, `mountAt`, `spliceTarget` in `vfs.zig`). *Done
     when*: a process whose view shows a directory as `/` sees only it,
     by every call that takes or gives back a path (the list above), on
     the host against a model and in QEMU; `chroot` and `pivot_root`
@@ -790,7 +806,7 @@ Next free id: VIEW-12
     may do with no capabilities in the kernel (all of it, as
     `CAP_DAC_OVERRIDE`), the sticky bit of `/tmp`, set-group-ID
     directories, and what FAT32, which keeps no owners, says.
-  - *Needs* FS-6 (the walk checks each directory). *Done when*: the
+  - The walk checks each directory. *Done when*: the
     permission cases of a known suite for Linux (LTP's or xfstests'
     `generic` ones that fit) pass on myfs and the filesystem in memory,
     and every case of today still passes as user 0.
@@ -1082,7 +1098,7 @@ Next free id: HW-10
 
 ## Testing, CI and observability
 
-Next free id: TEST-7
+Next free id: TEST-9
 
 *When needed*
 
@@ -1111,6 +1127,21 @@ Next free id: TEST-7
 - [ ] **TEST-6 CPU and memory usage statistics, scheduler tracing and kernel
   profiling** beyond `/proc/syscalls`, `/proc/lockstat`, `schedstat` and
   the `-Dbench` profiler.
+- [ ] **TEST-7 `/test/fork`'s check of a child's CPU time goes by the machine's
+  load**: check 99 has a child spin for 30 ms of the clock and expects
+  20 ms of user time in `RUSAGE_CHILDREN`; with two copies at once on a
+  busy CI machine the child gets less, and its loop asks the clock by a
+  system call each round, so much of its time is system time (failed
+  once, `QEMU tests (ReleaseSafe)`, 2026-12-07, passed when run again).
+  Spin until the child's own CPU time (`CLOCK_PROCESS_CPUTIME_ID`) is
+  30 ms, and count user and system time together.
+- [ ] **TEST-8 The host tests under kcov near the job's 20 minutes**: the
+  coverage job took 18 minutes on one green run (2026-12-06) and was
+  stopped at 20 twice on 2026-12-07; here the same step takes 5 to 9
+  minutes, a threaded test (`walk_test.zig`'s unmount under walks) 3.7
+  of them before its rounds were cut to a tenth. Find what the time
+  goes to under kcov (threads, each stopped at every new line), and
+  bound the threaded tests by time there.
 
 ---
 

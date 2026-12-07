@@ -121,6 +121,7 @@ pub const kernel = struct {
     pub const uaccess = @import("kernel/uaccess.zig");
     pub const user_range = @import("kernel/user_range.zig");
     pub const vfs = @import("kernel/vfs.zig");
+    pub const view = @import("kernel/view.zig");
 
     /// Locks, wait queues and the timer queue.
     pub const sync = struct {
