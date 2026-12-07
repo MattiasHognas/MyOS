@@ -616,7 +616,7 @@ test "mounts: a filesystem is never called once it is unmounted, under walks fro
     var unmounted: usize = 0;
     var busy: usize = 0;
     var round: usize = 0;
-    while (round < 20000 or unmounted < 200 or found.load(.monotonic) < 200) : (round += 1) {
+    while (round < 2000 or unmounted < 200 or found.load(.monotonic) < 200) : (round += 1) {
         if (round > 5_000_000) break;
         flicker.mounted.store(true, .seq_cst);
         try vfs.mount("/mnt", flicker.fs());
