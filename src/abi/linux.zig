@@ -270,6 +270,11 @@ pub const Sys = struct {
     /// flags) -> 0` takes it away again.
     pub const mount = 165;
     pub const umount2 = 166;
+    /// `chroot(path) -> 0` and `pivot_root(new_root, put_old) -> 0`: the
+    /// caller's view shows a directory as `/` (`viewmoves.zig`), as a
+    /// mount namespace of its own.
+    pub const chroot = 161;
+    pub const pivot_root = 155;
     /// `reboot(magic1, magic2, cmd, arg)`: restart, halt or power off the
     /// machine. The magic numbers and the commands are Linux's, and only
     /// user 0 may call it (as Linux's `CAP_SYS_BOOT` is, until the
@@ -373,6 +378,10 @@ pub const Sys = struct {
     /// `rules`; the socket carries that to whoever holds it
     /// (`netgrant.zig`).
     pub const myos_socket_net = 1029;
+    /// `myos_view_move(moves, count)`: the caller's view shows its paths
+    /// at other places: `count` pairs (`ViewMove`) of a path shown and
+    /// the directory it is, one of them shown at `/` (`viewmoves.zig`).
+    pub const myos_view_move = 1030;
     /// `faccessat(dirfd, path, mode)` and `faccessat2(..., flags)`.
     pub const faccessat = 269;
     pub const faccessat2 = 439;
@@ -1466,6 +1475,13 @@ pub const NetRule = extern struct {
     _pad: [3]u8 = .{ 0, 0, 0 },
     port_min: u16,
     port_max: u16,
+};
+
+/// A pair of `myos_view_move`: the path shown, and the directory it is
+/// (as the caller names it now), each a NUL-terminated string.
+pub const ViewMove = extern struct {
+    shown: u64,
+    path: u64,
 };
 
 /// Who is at the other end of a Unix-domain socket (`SO_PEERCRED`,

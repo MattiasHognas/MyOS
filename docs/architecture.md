@@ -209,7 +209,8 @@ cache does not have (`Fs.what`), and for a file's node by the handle the
 cache kept (`Fs.node_of`). Lookups in it take no lock; every change of a
 name goes through the VFS, which removes the entries it changes. A
 process's view is asked of each path the walk reaches, before the cache
-is.
+is; in a view that moves, the path is made the path it is before each
+pass of the walk, and a link's target is read where the view shows it.
 Read: `src/kernel/vfs.zig`, and for each part:
 
 - the initrd: `src/kernel/fs/tarfs.zig`, its archive format `fs/tar.zig`;
@@ -287,9 +288,16 @@ protocol, tested on the host and with packetdrill scripts),
 **Views and rights.** What a process may name and do is narrowed, never
 widened: a view lists the paths and the abstract socket names it sees,
 each descriptor carries what may be done with it, and a socket carries
-its network grant. Denials are errors, never a signal. Read:
-`src/kernel/view.zig`, `process.zig` (`Rights`), [beyond Linux](design-beyond-linux.md)
-(decision 1).
+its network grant. Denials are errors, never a signal. A view can also
+move: show a directory as `/` and others at other places (pairs of a
+path shown and the path it is, as a mount namespace's mounts), made by
+`chroot`, `pivot_root` and `myos_view_move` on the caller's view only.
+Paths are made plain and links read where the view shows them, the walk
+goes by the paths they are, and what is shown back (`getcwd`,
+`/proc/self/exe`) is said in the view's terms; what a process reaches
+is still the view's paths, so a move never widens. Read:
+`src/kernel/view.zig`, `viewmoves.zig`, `process.zig` (`Rights`),
+[beyond Linux](design-beyond-linux.md) (decision 1).
 
 **Diagnostics.** Log levels, assertions per subsystem, symbolized
 backtraces, and fault reports. Read: [debugging](debugging.md),

@@ -6,10 +6,20 @@
 //! even to know it exists (`ENOENT`). A process with no view (`null`) sees
 //! everything. A child gets its parent's view, `execve` keeps it, and a
 //! process can only narrow its own (`narrow`): never see more than it did
-//! (`docs/design-beyond-linux.md`, decision 1; Plan 9's namespaces). Paths
-//! are the same inside a view as outside it: a view hides, it does not
-//! move (a directory shown as another, as `chroot` does, is a task in
-//! `docs/todo.md`: "Views that move as well as hide").
+//! (`docs/design-beyond-linux.md`, decision 1; Plan 9's namespaces).
+//!
+//! A view can also move: show a directory as `/`, and others at other
+//! places over it (`moves`, `viewmoves.zig`: pairs of a path shown and
+//! the path it is), as `chroot`, `pivot_root` and a container's root do,
+//! and a launcher's `myos_view_move`. A process in it names shown paths;
+//! the kernel keeps the paths they are (a working directory, an open
+//! directory's path, a view's paths) and shows them back as the view
+//! shows them (`shownOf`). The moves only say what a name means: what a
+//! process reaches is still the view's paths, made from the old view's
+//! (`viewmoves.kept`), so a view that moves never reaches more than the
+//! one it was made from. A view narrowed from one that moves has its
+//! moves, and its paths are given as shown ones (`syscall.zig` makes
+//! them the paths they are).
 //!
 //! Every path a process gives is looked at after `..` is resolved, at
 //! every symbolic link on the way and at its end (`syscall.Path`,
@@ -31,13 +41,23 @@ const std = @import("std");
 
 const heap = @import("heap.zig");
 const viewids = @import("viewids.zig");
+pub const viewmoves = @import("viewmoves.zig");
+
+pub const Move = viewmoves.Move;
 
 /// What a process may name: the paths it sees and the abstract socket
 /// names, narrowed from its parent's view.
 pub const View = struct {
     refs: std.atomic.Value(u32) = .init(1),
-    /// Normalized absolute paths, none ending in `/` (but `/` itself).
+    /// Normalized absolute paths, none ending in `/` (but `/` itself),
+    /// as the paths they are (not as a view that moves shows them).
     prefixes: []const []const u8,
+    /// Where it shows its paths (`viewmoves.zig`); none: each where it
+    /// is. A view narrowed from this one has these too, kept by `parent`
+    /// or its own (`moves_storage`, `moves_list`).
+    moves: []const Move = &.{},
+    moves_storage: []u8 = &.{},
+    moves_list: []Move = &.{},
     /// The view it narrowed, kept while this one is (see the top).
     parent: ?*View = null,
     /// What `prefixes` is kept in; empty for a view that has its
@@ -132,7 +152,7 @@ pub fn narrow(old: ?*View, paths: []const []const u8) Error!*View {
         at += p.len;
     }
     if (old) |o| retain(o);
-    v.* = .{ .prefixes = list, .parent = old, .storage = storage, .list = list, .ids = if (old) |o| o.ids else .{}, .names = if (old) |o| o.names else null };
+    v.* = .{ .prefixes = list, .parent = old, .storage = storage, .list = list, .ids = if (old) |o| o.ids else .{}, .names = if (old) |o| o.names else null, .moves = if (old) |o| o.moves else &.{} };
     return v;
 }
 
@@ -189,6 +209,7 @@ pub fn narrowNames(old: ?*View, prefixes: []const []const u8) Error!*View {
         .storage = &.{},
         .list = &.{},
         .ids = if (old) |o| o.ids else .{},
+        .moves = if (old) |o| o.moves else &.{},
         .names = list,
         .names_storage = storage,
         .names_list = list,
@@ -207,8 +228,84 @@ pub fn narrowIds(old: ?*View, users: []const u32, groups: []const u32, now: view
     const v = try heap.allocator.create(View);
     if (old) |o| retain(o);
     // The paths are `old`'s, kept by it while this view keeps it.
-    v.* = .{ .prefixes = if (old) |o| o.prefixes else &everything, .parent = old, .storage = &.{}, .list = &.{}, .ids = ids, .names = if (old) |o| o.names else null };
+    v.* = .{ .prefixes = if (old) |o| o.prefixes else &everything, .parent = old, .storage = &.{}, .list = &.{}, .ids = ids, .names = if (old) |o| o.names else null, .moves = if (old) |o| o.moves else &.{} };
     return v;
+}
+
+/// A view made from `old` (null: everything) that shows its paths by
+/// `moves` (`viewmoves.zig`; each with a path it is, links followed, and
+/// one of them at `/`), with the users, groups and abstract names of
+/// `old`. What it reaches is what `old` reached of what the moves show
+/// (`viewmoves.kept`); with `strict`, `error.Wider` if a move shows
+/// anything `old` does not reach all of (`myos_view_move`; `chroot` and
+/// `pivot_root` keep what they can). A view of its own, narrowed from
+/// `old` (for `reaches`), and keeps `old`.
+pub fn move(old: ?*View, moves: []const Move, strict: bool) Error!*View {
+    if (moves.len > viewmoves.MAX) return error.Wider;
+    const old_paths: ?[]const []const u8 = if (old) |o| o.prefixes else null;
+    var moves_bytes: usize = 0;
+    for (moves) |m| {
+        if (strict and !covers(old, m.real)) return error.Wider;
+        moves_bytes += m.shown.len + m.real.len;
+    }
+    // What it reaches, as slices of `old`'s paths and the moves' first.
+    const kept_buf = try heap.allocator.alloc([]const u8, (if (old_paths) |p| p.len else 0) + moves.len);
+    defer heap.allocator.free(kept_buf);
+    const kept = kept_buf[0..viewmoves.kept(old_paths, moves, kept_buf)];
+    var bytes: usize = 0;
+    for (kept) |p| bytes += p.len;
+    const storage = try heap.allocator.alloc(u8, bytes);
+    errdefer heap.allocator.free(storage);
+    const list = try heap.allocator.alloc([]const u8, kept.len);
+    errdefer heap.allocator.free(list);
+    const moves_storage = try heap.allocator.alloc(u8, moves_bytes);
+    errdefer heap.allocator.free(moves_storage);
+    const moves_list = try heap.allocator.alloc(Move, moves.len);
+    errdefer heap.allocator.free(moves_list);
+    const v = try heap.allocator.create(View);
+    var at: usize = 0;
+    for (kept, 0..) |p, i| {
+        @memcpy(storage[at..][0..p.len], p);
+        list[i] = storage[at..][0..p.len];
+        at += p.len;
+    }
+    at = 0;
+    for (moves, 0..) |m, i| {
+        @memcpy(moves_storage[at..][0..m.shown.len], m.shown);
+        moves_list[i].shown = moves_storage[at..][0..m.shown.len];
+        at += m.shown.len;
+        @memcpy(moves_storage[at..][0..m.real.len], m.real);
+        moves_list[i].real = moves_storage[at..][0..m.real.len];
+        at += m.real.len;
+    }
+    if (old) |o| retain(o);
+    v.* = .{
+        .prefixes = list,
+        .parent = old,
+        .storage = storage,
+        .list = list,
+        .ids = if (old) |o| o.ids else .{},
+        .names = if (old) |o| o.names else null,
+        .moves = moves_list,
+        .moves_storage = moves_storage,
+        .moves_list = moves_list,
+    };
+    return v;
+}
+
+/// Whether `v` shows its paths at other places (`move`).
+pub fn isMoving(v: ?*const View) bool {
+    const view = v orelse return false;
+    return view.moves.len != 0;
+}
+
+/// The path `real` (a path it is) as a process with view `v` names it,
+/// in `out`: itself in a view that does not move; null if the view shows
+/// nothing at or above it, or it does not fit.
+pub fn shownOf(v: ?*const View, real: []const u8, out: []u8) ?[]const u8 {
+    const view = v orelse return real;
+    if (view.moves.len == 0) return real;
+    return viewmoves.toShown(view.moves, real, out);
 }
 
 /// Whether a process with view `v` may take the IDs `h`.
@@ -232,6 +329,8 @@ pub fn release(v: *View) void {
         heap.allocator.free(one.list);
         heap.allocator.free(one.names_storage);
         heap.allocator.free(one.names_list);
+        heap.allocator.free(one.moves_storage);
+        heap.allocator.free(one.moves_list);
         heap.allocator.destroy(one);
     }
 }

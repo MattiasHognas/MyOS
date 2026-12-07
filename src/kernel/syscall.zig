@@ -149,7 +149,7 @@ const Path = struct {
     }
 
     const Plain = union(enum) {
-        plain: struct { text: []const u8, directory_wanted: bool, relative_to_dir: bool },
+        plain: struct { text: []const u8, directory_wanted: bool, relative_to_dir: bool, shown: bool },
         fail: u64,
     };
 
@@ -159,13 +159,24 @@ const Path = struct {
     /// function, not inlined: its temporaries stay out of the frame that
     /// is on the stack while links are followed (through a filesystem on
     /// a disk, the deepest the kernel's stack goes).
-    noinline fn plainFromUser(p: *proc.Process, dirfd: u64, ptr: u64, raw_buf: []u8, out: []u8) Plain {
+    ///
+    /// In a view that moves (`view.zig`) the path is made plain as it is
+    /// shown, so that `..` stays at the view's root: against the working
+    /// directory or the directory as the view shows it, in `base_buf`
+    /// (`shown`: the walk then makes it the path it is). A base the view
+    /// does not show (one from before the view, which an open directory
+    /// is a capability to) is taken as the path it is: what the path
+    /// comes to is then held to the view's paths alone, as in a view that
+    /// does not move.
+    noinline fn plainFromUser(p: *proc.Process, v: ?*const kview.View, dirfd: u64, ptr: u64, raw_buf: []u8, out: []u8, base_buf: []u8) Plain {
         const len = uaccess.copyStringFromUser(raw_buf, ptr) catch |e| return .{ .fail = switch (e) {
             error.Fault => err(.FAULT),
             error.TooLong => err(.NAMETOOLONG),
         } };
         const raw = raw_buf[0..len];
         if (len == 0) return .{ .fail = err(.NOENT) };
+        const moving = kview.isMoving(v);
+        var shown = moving;
         // The base is looked at only while it cannot change: the working
         // directory under its lock, a directory's path while this call
         // holds the open file.
@@ -174,7 +185,11 @@ const Path = struct {
         else if (dirfd == CWD) with_cwd: {
             const held = p.files_lock.acquire();
             defer p.files_lock.release(held);
-            break :with_cwd vfs.normalize(out, p.cwd, raw);
+            const base = if (moving) kview.shownOf(v, p.cwd, base_buf) orelse blk: {
+                shown = false;
+                break :blk p.cwd;
+            } else p.cwd;
+            break :with_cwd vfs.normalize(out, base, raw);
         } else with_dir: {
             const of = getFile(dirfd) orelse return .{ .fail = err(.BADF) };
             if (lacks(dirfd, "lookup")) {
@@ -183,13 +198,18 @@ const Path = struct {
             }
             defer putFile(of);
             if (of.kind != .directory) return .{ .fail = err(.NOTDIR) };
-            break :with_dir vfs.normalize(out, of.path, raw);
+            const base = if (moving) kview.shownOf(v, of.path, base_buf) orelse blk: {
+                shown = false;
+                break :blk of.path;
+            } else of.path;
+            break :with_dir vfs.normalize(out, base, raw);
         };
         const plain = result catch |e| return .{ .fail = vfsError(e) };
         return .{ .plain = .{
             .text = plain,
             .directory_wanted = raw[len - 1] == '/',
             .relative_to_dir = raw[0] != '/' and dirfd != CWD,
+            .shown = shown,
         } };
     }
 
@@ -201,8 +221,11 @@ const Path = struct {
         // One byte less than the buffer: a path is at most `PATH_MAX - 1`
         // bytes, so that it fits a buffer of `PATH_MAX` with its NUL.
         const out = storage[abi.PATH_MAX..][0 .. abi.PATH_MAX - 1];
+        // Where the path is walked to; before, where a base is shown.
+        const followed_buf = storage[2 * abi.PATH_MAX ..][0 .. abi.PATH_MAX - 1];
         const fail: u64 = blk: {
-            const given = switch (plainFromUser(p, dirfd, ptr, raw_buf, out)) {
+            const v = @atomicLoad(?*kview.View, &p.view, .acquire);
+            const given = switch (plainFromUser(p, v, dirfd, ptr, raw_buf, out, followed_buf)) {
                 .plain => |g| g,
                 .fail => |e| break :blk e,
             };
@@ -211,16 +234,17 @@ const Path = struct {
             const relative_to_dir = given.relative_to_dir;
             // Within the process's view, everywhere on the way (`view.zig`);
             // relative to an open directory, anywhere beneath it as well.
+            // A shown path is made the path it is by the walk, which asks
+            // the view of that.
             var reach: Reach = .{
-                .view = @atomicLoad(?*kview.View, &p.view, .acquire),
+                .view = v,
                 .beneath = if (relative_to_dir) dirPathOf(dirfd) else null,
+                .shown = given.shown,
             };
             defer reach.deinit();
-            if (!reach.allows(plain)) break :blk err(.NOENT);
+            if (!given.shown and !reach.allows(plain)) break :blk err(.NOENT);
             // What the program gave is no longer needed: its buffer is
-            // space to work in.
-            const followed_buf = storage[2 * abi.PATH_MAX ..][0 .. abi.PATH_MAX - 1];
-            // The one walk of the path this call makes: its links
+            // space to work in. The one walk of the path this call makes: its links
             // followed, and what it names found on the way.
             var walked: vfs.Walked = undefined;
             const text = vfs.walk(followed_buf, raw_buf, plain, follow_last or directory_wanted, reach.check(), &walked) catch |e| break :blk switch (e) {
@@ -284,7 +308,8 @@ pub fn dropPathBuffers() void {
 /// `myos_view(paths, count)` (MyOS's own): narrow the caller's view of the
 /// filesystem (`view.zig`) to the `count` absolute paths in the array at
 /// `paths`, and what is under them. Its threads and the children it makes
-/// from then on see that much; it can never see more again. `EPERM` for a
+/// from then on see that much; it can never see more again. In a view that
+/// moves the paths are shown ones, kept as the paths they are. `EPERM` for a
 /// path it does not see all of now; `EINVAL` for none, more than 64, or
 /// one that is not absolute; `EFAULT`, `ENOMEM`, `ENAMETOOLONG`.
 fn sysView(paths_ptr: u64, count: u64) u64 {
@@ -294,6 +319,7 @@ fn sysView(paths_ptr: u64, count: u64) u64 {
     defer heap.allocator.free(storage);
     var list: [64][]const u8 = undefined;
     const raw = storage[count * abi.PATH_MAX ..];
+    const v = viewNow();
     for (0..count) |i| {
         const ptr = fromUser(u64, paths_ptr + i * 8) orelse return err(.FAULT);
         const len = uaccess.copyStringFromUser(raw, ptr) catch |e| return switch (e) {
@@ -301,7 +327,17 @@ fn sysView(paths_ptr: u64, count: u64) u64 {
             error.TooLong => err(.NAMETOOLONG),
         };
         if (len == 0 or raw[0] != '/') return err(.INVAL);
-        list[i] = vfs.normalize(storage[i * abi.PATH_MAX ..][0 .. abi.PATH_MAX - 1], "/", raw[0..len]) catch |e| return vfsError(e);
+        const own = storage[i * abi.PATH_MAX ..][0 .. abi.PATH_MAX - 1];
+        const plain = vfs.normalize(own, "/", raw[0..len]) catch |e| return vfsError(e);
+        // (The shown path made the path it is in its own buffer, where
+        // `raw` is copied from first.)
+        list[i] = if (kview.isMoving(v)) blk: {
+            @memcpy(raw[0..plain.len], plain);
+            break :blk vfs.viewmoves.toReal(v.?.moves, raw[0..plain.len], own) catch |e| return switch (e) {
+                error.NameTooLong => err(.NAMETOOLONG),
+                else => err(.PERM),
+            };
+        } else plain;
     }
     proc.setView(p, list[0..count]) catch |e| return switch (e) {
         error.Wider => err(.PERM),
@@ -366,6 +402,230 @@ fn sysViewNames(names_ptr: u64, count: u64) u64 {
         error.OutOfMemory => err(.NOMEM),
     };
     return 0;
+}
+
+/// How the moves of the caller's view are to change (`changeMoves`).
+const MoveChange = union(enum) {
+    /// `myos_view_move`: these, each with the path it is.
+    given: []const kview.Move,
+    /// `chroot`: the directory that is the root from now on.
+    root: []const u8,
+    /// `pivot_root`: the new root, and where the old one is put (the
+    /// paths they are).
+    pivot: struct { new: []const u8, old: []const u8 },
+    /// `umount2` of a place the view shows by a move (a shown path).
+    without: struct { at: []const u8, detach: bool },
+};
+
+/// Change the moves of the calling process's view (`viewmoves.zig`) as
+/// `change` says: a view of its own made from the one it has, which its
+/// threads and the children it makes from then on have. With `strict`
+/// (`myos_view_move`), `EPERM` for a move that shows anything the view
+/// does not reach all of now; else what it reaches stays what it was, of
+/// what the moves show. `EINVAL`, `EBUSY` as `viewmoves` says; `ENOMEM`
+/// (more than `viewmoves.MAX` moves too), `ENAMETOOLONG`.
+fn changeMoves(p: *proc.Process, change: MoveChange, strict: bool) u64 {
+    const M = kview.viewmoves;
+    // The shown paths made from two (`pivot_root`), and those `toShown`
+    // gives here.
+    const bytes = heap.allocator.alloc(u8, 4 * abi.PATH_MAX) catch return err(.NOMEM);
+    defer heap.allocator.free(bytes);
+    const join = bytes[0 .. 2 * abi.PATH_MAX];
+    const new_shown_buf = bytes[2 * abi.PATH_MAX ..][0..abi.PATH_MAX];
+    const old_shown_buf = bytes[3 * abi.PATH_MAX ..][0..abi.PATH_MAX];
+    var list: [M.MAX]kview.Move = undefined;
+    while (true) {
+        const v = viewNow();
+        const moves: []const kview.Move = if (v) |view| view.moves else &.{};
+        var b: M.Builder = .{ .list = &list, .bytes = join };
+        const made: M.Error!void = switch (change) {
+            .given => |g| blk: {
+                @memcpy(list[0..g.len], g);
+                b.n = g.len;
+                break :blk {};
+            },
+            .root => |r| M.rooted(moves, kview.shownOf(v, r, new_shown_buf), r, &b),
+            .pivot => |pv| blk: {
+                const new_shown = kview.shownOf(v, pv.new, new_shown_buf) orelse break :blk error.Invalid;
+                const old_shown = kview.shownOf(v, pv.old, old_shown_buf) orelse break :blk error.Invalid;
+                // The root itself is no new root (Linux: `EBUSY`).
+                if (new_shown.len == 1) break :blk error.Busy;
+                break :blk M.pivoted(moves, new_shown, pv.new, old_shown, &b);
+            },
+            .without => |w| M.without(moves, w.at, w.detach, &b),
+        };
+        made catch |e| return switch (e) {
+            error.NameTooLong => err(.NAMETOOLONG),
+            error.TooMany => err(.NOMEM),
+            error.Busy => err(.BUSY),
+            error.NotFound, error.Invalid => err(.INVAL),
+        };
+        const new = kview.move(v, b.moves(), strict) catch |e| return switch (e) {
+            error.Wider => err(.PERM),
+            error.OutOfMemory => err(.NOMEM),
+        };
+        if (proc.swapView(p, v, new)) return 0;
+        // Another thread changed the view meanwhile: made again from it.
+    }
+}
+
+/// `EPERM` unless the caller's effective user is 0: Linux's
+/// `CAP_SYS_CHROOT` and `CAP_SYS_ADMIN`, which programs check for.
+fn mayNotMove(p: *proc.Process) ?u64 {
+    return if (proc.credOf(p).uid[proc.Cred.EFFECTIVE] != 0) err(.PERM) else null;
+}
+
+/// `chroot(path)`: the directory at `path` is the calling process's `/`
+/// from now on (its view moves: `viewmoves.rooted`), and its threads' and
+/// the children's it makes; what was shown below it stays, the rest is
+/// gone. As Linux's: `..` at the new root stays there, links are read
+/// from it, the working directory is left where it is (a path relative
+/// to it, if it is outside, reaches only what the view does);
+/// `EPERM` without an effective user 0; `ENOTDIR`, and the path errors.
+/// It acts on the caller's view only, as in a mount namespace of its own.
+fn sysChroot(path_ptr: u64) u64 {
+    const p = thread.current().process orelse return err(.NOSYS);
+    var given = switch (Path.from(CWD, path_ptr)) {
+        .path => |g| g,
+        .fail => |e| return e,
+    };
+    defer given.deinit();
+    switch (named(given.text)) {
+        .directory => {},
+        .none => return missing(given.text),
+        else => return err(.NOTDIR),
+    }
+    if (mayNotMove(p)) |e| return e;
+    return changeMoves(p, .{ .root = given.text }, false);
+}
+
+/// `pivot_root(new_root, put_old)`: the directory `new_root` is the
+/// calling process's `/` from now on, and the old root is shown at
+/// `put_old` (at or below `new_root`), over what is there, until an
+/// `umount2` of it takes it away (`viewmoves.pivoted`); the working
+/// directory, if it was the old root, is the new one. On the caller's view
+/// only, as in a mount namespace of its own. Unlike Linux's, `new_root`
+/// need not be a mount point (a view can show any directory as `/`).
+/// `EPERM` without an effective user 0; `EINVAL` for a `put_old` not at
+/// or below `new_root`, or either not shown by the view; `EBUSY` for
+/// `new_root` the root already; `ENOTDIR`, and the path errors.
+fn sysPivotRoot(new_ptr: u64, old_ptr: u64) u64 {
+    const p = thread.current().process orelse return err(.NOSYS);
+    var new = switch (Path.from(CWD, new_ptr)) {
+        .path => |g| g,
+        .fail => |e| return e,
+    };
+    defer new.deinit();
+    var old = switch (Path.from(CWD, old_ptr)) {
+        .path => |g| g,
+        .fail => |e| return e,
+    };
+    defer old.deinit();
+    for ([_][]const u8{ new.text, old.text }) |t| switch (named(t)) {
+        .directory => {},
+        .none => return missing(t),
+        else => return err(.NOTDIR),
+    };
+    if (mayNotMove(p)) |e| return e;
+    // The old root, as the path it is: the working directory there moves.
+    // (In the buffer the walk of `put_old` worked in, free now.)
+    const v = viewNow();
+    const root_was = if (kview.isMoving(v)) kview.viewmoves.toReal(v.?.moves, "/", old.storage[0..abi.PATH_MAX]) catch "" else "/";
+    const was_there = blk: {
+        const held = p.files_lock.acquire();
+        defer p.files_lock.release(held);
+        break :blk std.mem.eql(u8, p.cwd, root_was);
+    };
+    const r = changeMoves(p, .{ .pivot = .{ .new = new.text, .old = old.text } }, false);
+    if (r == 0 and was_there) return setCwd(new.text);
+    return r;
+}
+
+/// `myos_view_move(moves, count)` (MyOS's own): the caller's view shows
+/// its paths at other places from now on: the `count` pairs at `moves`
+/// (`abi.ViewMove`: a path shown, absolute, and the directory it is,
+/// named as the caller names it now, links followed), one of them shown
+/// at `/`; a path goes by the pair whose shown path is the longest at or
+/// above it, of those the last (`viewmoves.zig`). Its threads and the
+/// children it makes from then on see that, and only what it reached of
+/// it before. For a launcher, and anyone: `EPERM` for a directory it does
+/// not see all of now (nothing is widened); `EINVAL` for none, more than
+/// 16, a shown path that is not absolute, or none at `/`; `ENOTDIR`, and
+/// the path errors for a directory; `EFAULT`, `ENOMEM`.
+fn sysViewMove(moves_ptr: u64, count: u64) u64 {
+    const p = thread.current().process orelse return err(.NOSYS);
+    if (count == 0 or count > kview.viewmoves.MAX / 2) return err(.INVAL);
+    var list: [kview.viewmoves.MAX / 2]kview.Move = undefined;
+    var n: usize = 0;
+    defer for (list[0..n]) |m| {
+        heap.allocator.free(m.shown);
+        heap.allocator.free(m.real);
+    };
+    var has_root = false;
+    const text = heap.allocator.alloc(u8, 2 * abi.PATH_MAX) catch return err(.NOMEM);
+    defer heap.allocator.free(text);
+    for (0..count) |i| {
+        if (movePair(moves_ptr + i * @sizeOf(abi.ViewMove), text, &list[n])) |e| return e;
+        if (list[n].shown.len == 1) has_root = true;
+        n += 1;
+    }
+    if (!has_root) return err(.INVAL);
+    return changeMoves(p, .{ .given = list[0..n] }, true);
+}
+
+/// One pair of `myos_view_move`, at the user address `at`, read into
+/// `out` (its two paths on the heap); `text` is room to work in, two
+/// `PATH_MAX`. Null, or the error. Not inlined: the walk of its path is
+/// a frame of its own.
+noinline fn movePair(at: u64, text: []u8, out: *kview.Move) ?u64 {
+    const raw = text[0..abi.PATH_MAX];
+    const plain_buf = text[abi.PATH_MAX..];
+    const pair = fromUser(abi.ViewMove, at) orelse return err(.FAULT);
+    const len = uaccess.copyStringFromUser(raw, pair.shown) catch |e| return switch (e) {
+        error.Fault => err(.FAULT),
+        error.TooLong => err(.NAMETOOLONG),
+    };
+    if (len == 0 or raw[0] != '/') return err(.INVAL);
+    const shown = vfs.normalize(plain_buf[0 .. abi.PATH_MAX - 1], "/", raw[0..len]) catch |e| return vfsError(e);
+    var dir = switch (Path.from(CWD, pair.path)) {
+        .path => |g| g,
+        .fail => |e| return e,
+    };
+    defer dir.deinit();
+    switch (named(dir.text)) {
+        .directory => {},
+        .none => return missing(dir.text),
+        else => return err(.NOTDIR),
+    }
+    const shown_copy = heap.allocator.dupe(u8, shown) catch return err(.NOMEM);
+    const real_copy = heap.allocator.dupe(u8, dir.text) catch {
+        heap.allocator.free(shown_copy);
+        return err(.NOMEM);
+    };
+    out.* = .{ .shown = shown_copy, .real = real_copy };
+    return null;
+}
+
+/// `umount2` of a place the calling process's view shows by a move
+/// (`viewmoves.without`): the move taken away, and with `MNT_DETACH` the
+/// moves over it below it too. Null if `target` is no such place (the
+/// call goes on as for a mount).
+fn unmountMoved(p: *proc.Process, target_ptr: u64, flags: u64) ?u64 {
+    const v = viewNow();
+    if (!kview.isMoving(v)) return null;
+    const storage = getPathBuffer() orelse return err(.NOMEM);
+    defer putPathBuffer(storage);
+    const plain = switch (Path.plainFromUser(p, v, CWD, target_ptr, storage[0..abi.PATH_MAX], storage[abi.PATH_MAX..][0 .. abi.PATH_MAX - 1], storage[2 * abi.PATH_MAX ..][0 .. abi.PATH_MAX - 1])) {
+        .plain => |g| g,
+        .fail => |e| return e,
+    };
+    if (!plain.shown) return null;
+    for (v.?.moves) |m| {
+        if (std.mem.eql(u8, m.shown, plain.text)) break;
+    } else return null;
+    if (mayNotMove(p)) |e| return e;
+    if (flags & ~@as(u64, abi.UMOUNT.NOFOLLOW | abi.UMOUNT.DETACH) != 0) return err(.INVAL);
+    return changeMoves(p, .{ .without = .{ .at = plain.text, .detach = flags & abi.UMOUNT.DETACH != 0 } }, false);
 }
 
 /// `myos_net(rules, count)` (MyOS's own): narrow what of the network the
@@ -469,6 +729,9 @@ fn sysRights(fd: u64, mask: u64) u64 {
 const Reach = struct {
     view: ?*kview.View,
     beneath: ?*OpenFile,
+    /// The path is a shown one, of a view that moves: the walk makes it
+    /// the path it is by the view's moves.
+    shown: bool = false,
 
     fn deinit(self: *Reach) void {
         if (self.beneath) |of| putFile(of);
@@ -482,8 +745,8 @@ const Reach = struct {
 
     /// For the walk: also the directories on the way to `beneath`.
     fn check(self: *const Reach) ?vfs.Allowed {
-        if (self.view == null) return null;
-        return .{ .ctx = self, .allows = struct {
+        const view = self.view orelse return null;
+        return .{ .ctx = self, .moves = if (self.shown) view.moves else &.{}, .allows = struct {
             fn f(ctx: *const anyopaque, path: []const u8) bool {
                 const r: *const Reach = @ptrCast(@alignCast(ctx));
                 if (r.allows(path)) return true;
@@ -608,7 +871,12 @@ fn sysExecve(f: *arch.Frame, dirfd: u64, ptr: u64, argv: u64, envp: u64) u64 {
         .fail => |e| return e,
     };
     defer env.deinit();
-    proc.execve(f, given.text, given.plain_name, args.items(), env.items()) catch |e| return switch (e) {
+    // The path the program is given (a script's interpreter, `AT_EXECFN`)
+    // as the view shows it; the path walked is the one it is. One the view
+    // does not show (a program in a directory open before a `chroot`) is
+    // given by its name only.
+    const shown = kview.shownOf(viewNow(), given.text, given.storage[0 .. abi.PATH_MAX - 1]) orelse given.plain_name;
+    proc.execve(f, given.text, shown, given.plain_name, args.items(), env.items()) catch |e| return switch (e) {
         error.FileNotFound => err(.NOENT),
         error.OutOfMemory, error.TooLarge => err(.NOMEM),
         error.ArgumentsTooLong => err(.@"2BIG"),
@@ -2965,28 +3233,39 @@ fn sysReadlink(dirfd: u64, path_ptr: u64, buf: u64, size: u64) u64 {
             break :blk big[0..@min(again, big.len)];
         },
         // The name can change under another thread's feet only by the
-        // process ending, and then this thread ends too.
-        .exe_link => thread.current().process.?.name,
+        // process ending, and then this thread ends too. As the view
+        // shows it; a program the view does not show is not told
+        // (`ENOENT`: Linux gives its path outside).
+        .exe_link => kview.shownOf(viewNow(), thread.current().process.?.name, &target_buf) orelse blk: {
+            const big = heap.allocator.alloc(u8, abi.PATH_MAX) catch return err(.NOMEM);
+            heap_buf = big;
+            break :blk kview.shownOf(viewNow(), thread.current().process.?.name, big) orelse return err(.NOENT);
+        },
     };
     const n = @min(target.len, size);
     uaccess.copyToUser(buf, target[0..n]) catch return err(.FAULT);
     return n;
 }
 
-/// `getcwd`: the working directory is always "/". Returns the length
-/// with the NUL, as the system call does; `ERANGE` if the buffer is
-/// shorter, `EFAULT`.
+/// `getcwd`: the working directory, as the process's view shows it.
+/// Returns the length with the NUL, as the system call does; `ERANGE` if
+/// the buffer is shorter, `EFAULT`. `ENOENT` for one the view does not
+/// show (it was the working directory before a `chroot`): Linux gives
+/// the path outside, after "(unreachable)", which C libraries turn into
+/// `ENOENT`; it is not told here.
 fn sysGetcwd(buf: u64, size: u64) u64 {
     const p = thread.current().process orelse return err(.NOSYS);
     // A copy, so that the program's memory is not touched under the lock.
-    const copy = heap.allocator.alloc(u8, abi.PATH_MAX) catch return err(.NOMEM);
+    const copy = heap.allocator.alloc(u8, 2 * abi.PATH_MAX) catch return err(.NOMEM);
     defer heap.allocator.free(copy);
+    const v = viewNow();
     const len = blk: {
         const held = p.files_lock.acquire();
         defer p.files_lock.release(held);
-        @memcpy(copy[0..p.cwd.len], p.cwd); // normalized paths are shorter than PATH_MAX
-        break :blk p.cwd.len;
-    };
+        const shown = kview.shownOf(v, p.cwd, copy[abi.PATH_MAX..][0 .. abi.PATH_MAX - 1]) orelse break :blk null;
+        @memcpy(copy[0..shown.len], shown); // normalized paths are shorter than PATH_MAX
+        break :blk shown.len;
+    } orelse return err(.NOENT);
     copy[len] = 0;
     if (size < len + 1) return err(.RANGE);
     uaccess.copyToUser(buf, copy[0 .. len + 1]) catch return err(.FAULT);
@@ -6978,6 +7257,9 @@ noinline fn mountAs(kind: MountType, device: []const u8, target: []const u8, rea
 /// `/tmp`, stay) and for flags other than `UMOUNT_NOFOLLOW` (no forcing,
 /// detaching or expiring); `EPERM` as for `mount`.
 fn sysUmount2(target_ptr: u64, flags: u64) u64 {
+    // A place the caller's view shows by a move (`chroot`, `pivot_root`):
+    // the view's, not the machine's.
+    if (thread.current().process) |p| if (unmountMoved(p, target_ptr, flags)) |r| return r;
     if (mayNotPrivileged()) |e| return e;
     if (flags & ~@as(u64, abi.UMOUNT.NOFOLLOW) != 0) return err(.INVAL);
     var target = switch (if (flags & abi.UMOUNT.NOFOLLOW != 0) Path.fromNoFollow(CWD, target_ptr) else Path.from(CWD, target_ptr)) {
@@ -7308,6 +7590,9 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.myos_names => sysViewNames(f.rdi, f.rsi),
         Sys.myos_socket_net => sysSocketNet(f.rdi, f.rsi, f.rdx),
         Sys.myos_view => sysView(f.rdi, f.rsi),
+        Sys.myos_view_move => sysViewMove(f.rdi, f.rsi),
+        Sys.chroot => sysChroot(f.rdi),
+        Sys.pivot_root => sysPivotRoot(f.rdi, f.rsi),
         Sys.clone3 => sysClone3(f),
         Sys.close_range => sysCloseRange(f.rdi, f.rsi, f.rdx),
         Sys.sched_setaffinity => sysSchedSetAffinity(f.rdi, f.rsi, f.rdx),

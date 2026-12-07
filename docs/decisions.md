@@ -460,5 +460,27 @@ A decision that is changed is changed here too, with the date and why.
   the same reason.
 - **Views that move, and mounts into one view, come with the profiles**
   (2026-11-30), which are what will use them.
+- **A view that moves is pairs of a path shown and the path it is, and
+  the paths stay the ones they are inside the kernel** (2026-12-07): a
+  shown path goes by the pair whose shown path is the longest at or above
+  it (of pairs at one place, the last: what is mounted on top), as a mount
+  namespace's mounts (`viewmoves.zig`). It is made plain where it is
+  shown, so `..` stays at the view's root, and the walk makes it the path
+  it is before each pass, reading a link's target where the view shows
+  it (`vfs.walk`, `Allowed.moves`). A working directory, an open
+  directory's path and a view's paths are kept as the paths they are, and
+  shown back by the pair whose path is the longest above them, whatever
+  is shown over them since (as Linux's `d_path`). So what a process
+  reaches is decided as before, by the view's paths, which a move only
+  narrows (`viewmoves.kept`): a move says what a name means, never what
+  may be reached. Chosen over a walk that starts at the view's root's
+  entry (`Walk.begin`) because the calls after the walk take paths, and
+  would all have had to learn the view's root; the cost is the names of
+  the moved place, walked on each pass. `chroot` and `pivot_root` keep
+  Linux's `EPERM` without an effective user 0 and act on the caller's view
+  only (an unshared mount namespace); `myos_view_move` narrows for
+  anyone. Where Linux tells a path outside the root (`getcwd`'s
+  "(unreachable)", `/proc/self/exe`), MyOS says `ENOENT`; `pivot_root`'s
+  new root need not be a mount point.
 - **A research session comes before any graphics work** (2026-11-27):
   whose programs run there, what a terminal is, what drives the screen.
