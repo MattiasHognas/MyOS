@@ -18,22 +18,26 @@ needed*.
 
 - A path walked once a system call (FS-6)
 - The state over the whole tree (FS-5)
-- `dpkg` and `apt` on a running MyOS, to the minimal ISO (PROG-1)
+- Debian's first tree, and `dpkg` and `apt` on it (PROG-9, PROG-1)
+- The minimal ISO (PROG-10)
+- What a Debian userland makes dear: a library's pages shared, and installs as fast as on ext4 (IO-9, FS-7, FS-2)
 - Views that move, and mounts into them (VIEW-4, VIEW-5)
-- Profiles, and the rules they settle (VIEW-1, VIEW-8, VIEW-6, VIEW-7)
+- Permissions enforced (VIEW-9, VIEW-7)
+- Profiles, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
 - Rights taken back from a running process (VIEW-2)
 - Linux's self-sandboxing calls (VIEW-3)
 - The desktop's groundwork (DESK-1, DESK-2, DESK-3)
 - **Stop: the owner is asked before the first desktop is begun.**
 - A first desktop, without a GPU (DESK-4, DESK-5, DESK-6, DESK-7, DESK-8)
 - The session and sound (DESK-9, DESK-10, DESK-11, DESK-12, DESK-13)
-- The desktop ISO (PROG-1's second seed, FS-4)
+- Disks, and MyOS installed onto one (HW-8, PROG-12)
+- The desktop ISO (PROG-11, FS-4)
 - Wi-Fi (HW-3)
 - The GPU (DESK-14, DESK-15, DESK-16, DESK-17, DESK-18, DESK-19)
 - MyOS's own compositor (DESK-20, DESK-21, DESK-22)
 - A and B partitions for the system image (FS-3)
-- Hardening (HARD-1, HARD-2, HARD-3)
-- myfs and the page cache as fast as ext4 at writing (FS-2, FS-1)
+- Hardening (HARD-6, HARD-1, HARD-2, HARD-3)
+- Writing a large file as fast as ext4 (FS-1)
 - Per-core connection tables (NET-1)
 
 Beside these, whenever the owner is at the test machine: the test
@@ -62,6 +66,10 @@ machine's network card, then the first boot on it (HW-1, HW-2).
 - **One task, one entry**: a bold title, then what and why, and where in
   the code. Sub-points only for what was decided or measured, with its
   date. A long design discussion goes into a document and is linked.
+  Another task is named by its id, never by where it stands ("below").
+  A planned task ends with what it *Needs* (ids) where it needs
+  something, and with *Done when*: what can be seen or tested once it
+  is finished.
 - **Done means removed.** The commit that finishes a task takes it out and
   says what was done; what is worth keeping goes into the documents (a
   decision into [decisions](decisions.md), a measurement into
@@ -82,6 +90,23 @@ machine's network card, then the first boot on it (HW-1, HW-2).
 ## I/O core and the page cache
 
 Next free id: IO-18
+
+*Planned*
+
+- [ ] **IO-9 Private mappings of a file on a disk share the cache's pages
+  until written** (copy-on-write from the cache, as Linux): one copy of a
+  library's pages for every process mapping it, and a page past a cut
+  taken away (`SIGBUS`). Today each touched page is read into a page of
+  the process's own, which stays readable after the file is cut short.
+  - Decided 2026-12-07: planned. With Debian's userland every process
+    maps the same `libc6` and more, and Mesa later, so the memory a
+    library takes is multiplied by the processes that use it.
+  - *Needs* PROG-1 (a userland to measure with). *Done when*: the
+    memory of N processes of one Debian program grows by their own
+    pages only (measured before and after, in
+    [development](development.md)), a write to such a page leaves the
+    file's and the other processes' as they were, and a read past a cut
+    gives `SIGBUS`.
 
 *When needed*
 
@@ -141,11 +166,6 @@ Next free id: IO-18
   it, so it can fail with `EAGAIN` while `poll` says writable (Linux's
   pipe has room in pages). For that, every read is an edge for an
   edge-triggered writer; Linux has one only for a read from a full pipe.
-- [ ] **IO-9 Private mappings of a file on a disk share the cache's pages
-  until written** (copy-on-write from the cache, as Linux): one copy of a
-  library's pages for every process mapping it, and a page past a cut
-  taken away (`SIGBUS`). Today each touched page is read into a page of
-  the process's own, which stays readable after the file is cut short.
 - [ ] **IO-10 Faults in a mapped file read ahead by file**, as `read` is: today
   a fault fills one page, and only the device's own look for sequences
   reads ahead (`pagecache_core.lookAhead`).
@@ -181,7 +201,7 @@ Next free id: IO-18
 
 ## Storage and filesystems
 
-Next free id: FS-28
+Next free id: FS-29
 
 *Planned*
 
@@ -207,6 +227,8 @@ Next free id: FS-28
   straight into the pages as a read's does (`uaccess.copyToUserNoFault`
   the other way, a page that faults moved through a buffer at the system
   call), once the lock is not what it costs.
+  - *Done when*: `native_seq_write` is within twice Linux's with one
+    copy and with four, measured before and after.
 - [ ] **FS-2 myfs: many small files written at once; changes in parallel**:
   `native_create` 1.53/10.3/14.1 times Linux with 1/2/4 copies (2026-12-01,
   after myfs's locks; 1.34/9.8/18.9 before them, and 5.5 and 11.8 with
@@ -227,30 +249,81 @@ Next free id: FS-28
   one directory joins). Each file also has an object from its first
   `write`, the volume letting one of its 1024 go for each new one past
   that (written back by a syncer).
+  - Placed 2026-12-07 with FS-7, after `apt` runs: `dpkg` unpacking a
+    package is this, many small files made at once.
+  - *Needs* PROG-1 (an install to measure). *Done when*:
+    `native_create` and `native_unlink` are within twice Linux's with
+    1, 2 and 4 copies, and the install measured for FS-7 is too.
+- [ ] **FS-7 myfs's `fsync` as fast as ext4's**: `native_fsync_append` (512
+  bytes appended and synced) 1.46–1.49 ms against ext4's 0.85–0.87 ms
+  (1.7 times), and 2.9 ms against 1.9 ms with 4 threads (1.5 times;
+  2026-12-01; on 2026-11-30 2.0–2.2 and 2.4–2.8 times). The time was the
+  disk's on 2026-11-30 (not profiled again): a commit writes the data
+  and the changed tree, flushes, writes the superblock and flushes
+  again, and several threads' commits go one after another. To do: the
+  commit's writes in flight together, the superblock with FUA instead of
+  a second flush where the device has it, and commits of several
+  threads joined (group commit). (myfs commits the whole volume and
+  copies data on write; ext4 journals metadata only.)
+  - Decided 2026-12-07: planned. `dpkg` syncs what it unpacks, so an
+    install of thousands of files is as slow as an `fsync` is. Measure
+    first: the same packages installed on MyOS and on Debian over ext4
+    in the same QEMU, and where the time goes.
+  - *Needs* PROG-1. *Done when*: that install takes at most twice
+    Debian's time, and `native_fsync_append` is within 1.5 times ext4's.
 
 - [ ] **FS-3 A and B partitions for the system image**: boot from the one
   marked active; an update writes the other with `tools/mkerofs`'s image
   (checked: the superblock checksum and a digest of the whole image) and
   switches only when it is whole; the previous one kept to go back to.
   How the active one is marked, when a boot counts as good and who may
-  update are decided here.
+  update are decided here; and, since Debian's packages come through
+  `apt` (PROG-1), whether a new image comes the same way (a package of
+  MyOS's own whose install writes the other partition) or by an updater
+  of its own.
+  - *Needs* PROG-12 (the partitions made on a person's disk). *Done
+    when*: a QEMU case updates a running system, restarts into the new
+    image, and after an update cut short or an image that does not boot
+    comes up in the old one.
 - [ ] **FS-4 EROFS: compressed files** (LZ4 first; the layouts
   `compressed_full` and `compressed_compact`, compressed tails and
   fragments), tested against `mkfs.erofs -z` images. Today a compressed
   inode is refused (`error.Compressed`, `ENOENT` through the VFS).
   Planned since 2026-12-07: the desktop ISO's seed is such an image in a
-  live session ([programs](#programs-and-compatibility)).
+  live session (PROG-11).
+  - *Done when*: every file of a `mkfs.erofs -zlz4` and `-zlz4hc` image
+    of the test tree reads back as its source, by `read` and through a
+    mapping, and a damaged compressed block gives `EIO`.
 - [ ] **FS-5 The state over the image as overlayfs has it**: a file of the
   image opened to be written copied to the state volume first (copy-up),
   and a name of the image taken away with a mark on the volume (a
   whiteout), so `unlink`, `rmdir` and `rename` of the image's names under
   `/etc` work (`fs/subtree.zig` refuses them with `EROFS` today; replacing
-  a file by rename works). And partitions named by UUID as well as by
-  label (`root=UUID=`).
+  a file by rename works).
   - Decided 2026-12-07: over the whole tree, `/usr` too, not `/etc`
     alone, so that a package manager on the running system writes its
     files to the state volume and the image stays read-only (chosen over
     a root on myfs and over a new image written to the other partition).
+  - Decided 2026-12-07: where the image and the state both have a name,
+    the state's is what is seen. So Debian's `/usr/bin/sh` hides the
+    image's own, MyOS's tools being what there is before a tree is
+    there or where Debian has none; and a file of `/etc` the kernel
+    makes up today (`/etc/resolv.conf`, NET-15) gives way to a real one.
+  - To work out before it is built, into
+    [filesystem](filesystem.md), with overlayfs's rules read first: a
+    directory copied up, renamed, and made to hide the image's entries
+    (overlayfs's opaque directories and `redirect_dir`); a file with
+    several names (hard links) copied up; a file mapped or open while
+    it is copied up; how a whiteout is kept on myfs; what `stat` says
+    of a file before and after (its inode number, its device); and more
+    than two layers, the top one in memory (the image, a seed and
+    changes in memory: PROG-11's live session).
+  - *Needs* FS-6. *Done when*: under `/usr`, `/etc` and the rest a
+    file of the image can be opened for writing, changed, removed,
+    renamed and made again, a directory of it removed and renamed, and
+    all of it is as it was left after a restart; the image itself is
+    not written; a host test plays the same changes against a model of
+    two layers, and a QEMU case does them on the disk.
 - [ ] **FS-6 A path walked once a system call.** With the cache of names
   (2026-12-01) a `stat` on myfs is 4.1 times Linux's (815 ns),
   `native_lookup` 4.1, `erofs_lookup` 3.1, and part of what is left is
@@ -272,16 +345,9 @@ Next free id: FS-28
 
 *When needed*
 
-- [ ] **FS-7 myfs's `fsync` as fast as ext4's**: `native_fsync_append` (512
-  bytes appended and synced) 1.46–1.49 ms against ext4's 0.85–0.87 ms
-  (1.7 times), and 2.9 ms against 1.9 ms with 4 threads (1.5 times;
-  2026-12-01; on 2026-11-30 2.0–2.2 and 2.4–2.8 times). The time was the
-  disk's on 2026-11-30 (not profiled again): a commit writes the data
-  and the changed tree, flushes, writes the superblock and flushes
-  again, and several threads' commits go one after another. To do: the commit's writes in flight together, the
-  superblock with FUA instead of a second flush where the device has it,
-  and commits of several threads joined (group commit). (myfs commits the
-  whole volume and copies data on write; ext4 journals metadata only.)
+- [ ] **FS-28 Partitions named by UUID** as well as by label
+  (`root=UUID=`, `state=UUID=`: `fs/sysdisk.zig`), when two disks carry
+  the same labels (taken out of FS-5, 2026-12-07).
 - [ ] **FS-8 Where the tail of myfs's `create` comes from**: 97 µs on average
   with a 99th percentile of 22 µs, so a few take milliseconds (a commit
   every 8 MiB, or write-back, under the volume's lock; 2026-11-30).
@@ -371,6 +437,10 @@ Next free id: NET-19
   `SO_REUSEPORT` group chosen by the CPU a connection comes in on (Linux's
   `SO_INCOMING_CPU`), and the table split by CPU. Over loopback a
   connection's segments are already taken in on the CPU that sent them.
+  - *Done when*: a connection's segments from the card are taken in on
+    the CPU its program runs on (counted in a QEMU case with several
+    queues), and the HTTP benchmarks with 4 and 8 CPUs are measured
+    before and after.
 
 *When needed*
 
@@ -425,7 +495,9 @@ Next free id: NET-19
   made when opened); `/etc/gai.conf` in the image; a name looked up
   through QEMU's name server and the host's (needs the network outside);
   Go's own resolver and .NET's `Dns` class tried; `search` and `domain`
-  lines from DHCP's options.
+  lines from DHCP's options. With Debian's tree the files of `/etc` are
+  its packages' (FS-5, decided 2026-12-07): the kernel's
+  `/etc/resolv.conf` is only what there is where no real one is.
 - [ ] **NET-16 Interfaces through `ioctl`, what is left**: `SIOCGIFCONF`,
   `SIOCETHTOOL` (.NET asks the speed; `ENOTTY` now), and the setting ones
   (`SIOCSIFADDR`, `SIOCSIFNETMASK`, `SIOCSIFFLAGS`, `SIOCADDRT`,
@@ -528,14 +600,51 @@ Next free id: VIEW-12
     tagged by the launcher through `security-context-v1`; a render node
     only if the GPU is granted; no input devices) and a "compositor"
     profile (the primary DRM node and the input devices; no network).
+  - Decided 2026-12-07: a program with no profile of its own runs with
+    its session's view (the person's home, the system's tree read-only,
+    the session's sockets), which everything started in the session
+    inherits. So a program installed with `apt` works as on Debian and
+    cannot change the system, and a narrower profile is added where one
+    is written. This must not hang on who starts the program: under an
+    unmodified compositor it is the compositor or a shell, not a
+    launcher of MyOS's.
+  - To decide here, into [beyond Linux](design-beyond-linux.md): how a
+    profile is written and where it is kept (a file a package may
+    bring, a directory of them); how it finds its program when anyone
+    may start it (by the program's path at `execve`, the kernel or a
+    small loader applying it, or a command put in front); who makes the
+    session's view, and when (DESK-9's login step).
+  - *Needs* VIEW-4, VIEW-5, VIEW-9. *Done when*: a program started
+    from a shell with no profile cannot write under `/usr` or read
+    another person's home; the same program with a profile that takes
+    the network away cannot connect, started by anyone; the ready
+    profiles run the .NET, Go and command cases as they run today.
 - [ ] **VIEW-2 Rights taken back from a running process**: a right on a
   descriptor that the one who gave it can revoke, so a compositor's
   display and input devices can be taken away at a seat switch (Linux:
   DRM master dropped, `EVIOCREVOKE`), and a grant withdrawn generally.
+  How is to be worked out here (a right checked through a handle the
+  giver can empty, so every copy of the descriptor loses it at once,
+  across `dup`, `fork` and a descriptor passed over a socket; what a
+  call under way and a mapping already made do then).
+  - *Needs* VIEW-1. *Done when*: a descriptor given with a right and
+    then revoked fails with a clean error in the process it was given
+    to, in its children and where it was passed on, and a mapping made
+    through it is gone or refused as decided; `EVIOCREVOKE` and the
+    drop of DRM master (DESK-2, DESK-3) are built on it.
 - [ ] **VIEW-3 Linux's self-sandboxing calls onto views and rights**, for
   programs that confine themselves: Landlock (`landlock_create_ruleset`
   and the rest) onto views, seccomp filters onto rights. Denials are clean
-  errors, never `SIGSYS` unless the filter asks for it.
+  errors, never `SIGSYS` unless the filter asks for it. A seccomp filter
+  is a small program (classic BPF) run on every system call's number
+  and arguments, so this is an interpreter for those in the kernel, or
+  a filter read once into the set of calls it lets through where it is
+  simple enough: decide which, from the filters real programs install
+  (Chromium's, Firefox's, `systemd`'s, OpenSSH's). Which of Landlock's
+  versions (its ABI number) is said to programs is decided here too.
+  - *Needs* VIEW-1, VIEW-4. *Done when*: Landlock's own sandboxer
+    sample and a program with a seccomp filter (OpenSSH's, or a test of
+    MyOS's with the same filter) run confined as on Linux, in QEMU.
 - [ ] **VIEW-4 Views that move as well as hide**: a directory shown at another
   path, or as `/` (`chroot`, `pivot_root`, a container's root), and a
   filesystem mounted into one view only; paths shown back to the process
@@ -560,9 +669,22 @@ Next free id: VIEW-12
     programs check it), and the MyOS call narrows for anyone; (3) a
     process in a view may mount into it only the devices the view was
     given (they are in `/dev` since 0.1).
+  - *Needs* FS-6 (the walk is where a view's root and its translation
+    go: `Walk.begin`, `mountAt`, `spliceTarget` in `vfs.zig`). *Done
+    when*: a process whose view shows a directory as `/` sees only it,
+    by every call that takes or gives back a path (the list above), on
+    the host against a model and in QEMU; `chroot` and `pivot_root`
+    behave as Linux's for a program that calls them; `dpkg --root`
+    installs into such a tree.
 - [ ] **VIEW-5 Mounts into per-process views**: mounts are global today, so
   `mount` is only for processes without a view. Decided 2026-11-30: with
-  the views that move.
+  the views that move. This task is the mount table's side of VIEW-4 (a
+  mount that one view has and others do not, `mount` and `umount2`
+  acting on the caller's view, `/proc/self/mountinfo` saying the
+  view's); what paths look like is VIEW-4's.
+  - *Needs* VIEW-4. *Done when*: a volume mounted by a process in a
+    view is seen there and nowhere else, and is unmounted when the last
+    process of the view ends.
 - [ ] **VIEW-6 Who may change the machine's network**: now Linux's effective user
   0 on both the socket's opener and the sender, and the network grant's
   `CONFIGURE` rule for a process that has a grant. Options: keep both
@@ -572,23 +694,52 @@ Next free id: VIEW-12
   grant. And whether a confined process sees every interface and address
   in the dumps, or only those its grant reaches. Decided 2026-11-30: the
   rule stays until the profiles, which settle it.
+  - *Needs* VIEW-1. *Done when*: the rule chosen is written in
+    [decisions](decisions.md) and the network cases test it both ways.
 - [ ] **VIEW-7 `chown` to a user or group a view does not list**: allowed today
   (giving a file away takes no identity, and permissions are not
-  enforced). Decide with the enforcement of permissions below:
-  recommended `EPERM` then, so a bound server cannot make files that look
-  like another user's.
+  enforced). Decided 2026-12-07 with VIEW-9: `EPERM` once permissions
+  are enforced, so a bound server cannot make files that look like
+  another user's.
+  - *Needs* VIEW-9. *Done when*: a case shows the `EPERM`.
 - [ ] **VIEW-8 Who may install**: `apt` and `dpkg` change the whole system, the
   person at the desktop is not user 0, and MyOS has no setuid programs,
   so `sudo`, `su` and polkit's `pkexec` as Debian ships them do nothing.
   Decide and build the way in: a right of a profile ("installer") that a
   stand-in for `sudo` asks for, with a prompt the compositor draws; or
   setuid after all. With the profiles.
+  - Decided 2026-12-07: the system's tree is kept from a person's
+    programs twice over: their session's view has it read-only
+    (VIEW-1), and permissions are enforced (VIEW-9). What this task
+    adds is the way to widen it for one install. Before a compositor
+    of MyOS's own can draw the prompt (DESK-20) the asking is done on
+    the terminal the command runs in.
+  - *Needs* VIEW-1, VIEW-9, PROG-1. *Done when*: a person who is not
+    user 0 cannot run `apt install` as they are, can through the way
+    in after being asked, and a program they run cannot use that way
+    without them.
+- [ ] **VIEW-9 Permissions enforced between processes**: a file's owner,
+  group and mode decide who may open, change, list and run it, and who
+  may signal whom, as on Linux, on top of the identities, never in
+  place of views and rights.
+  - Decided 2026-12-07: planned (it waited for a reason). Debian's
+    tools take it for granted (`apt` downloads as `_apt`, services have
+    users of their own), and without it a person who is not user 0 can
+    write under `/usr`. Views stay the boundary; permissions are
+    enforced as well.
+  - To work out first: every place a check goes (the walk's search
+    permission on each directory, `open`, `execve`, `chmod` and
+    `chown`, `kill`, `ptrace`-like reads of `/proc/<pid>`), what user 0
+    may do with no capabilities in the kernel (all of it, as
+    `CAP_DAC_OVERRIDE`), the sticky bit of `/tmp`, set-group-ID
+    directories, and what FAT32, which keeps no owners, says.
+  - *Needs* FS-6 (the walk checks each directory). *Done when*: the
+    permission cases of a known suite for Linux (LTP's or xfstests'
+    `generic` ones that fit) pass on myfs and the filesystem in memory,
+    and every case of today still passes as user 0.
 
 *When needed*
 
-- [ ] **VIEW-9 Permissions enforced between processes**, once there is a reason
-  (several people or services on one machine): on top of the identities,
-  never in place of views and rights.
 - [ ] **VIEW-10 Memory divided between unrelated programs**: accounting per view or
   profile (there are no users in the kernel) or per group of processes,
   with a share each cannot exceed. The per-process limits bound one
@@ -610,15 +761,33 @@ Next free id: HARD-7
   as for Meltdown. First step, cheap: enhanced IBRS (Intel) or AutoIBRS
   (AMD) at boot where the CPU has it; check the details first (the note in
   [research](research.md) was written from memory).
+  - *Done when*: the boot log says, for the CPU it runs on, which of
+    them it is open to and what was turned on for each, a host test
+    covers the choice for a table of CPUs, and the cost is measured.
 - [ ] **HARD-2 LASS where the CPU has it** (linear address space separation): one
   CR4 bit that makes ring 3 accesses to kernel addresses fault before the
   page walk, closing timing probes of the kernel's layout that KASLR alone
   does not. It reuses `user_copy`'s `stac`/`clac` section. Needs a CPU
   model in QEMU that has it to test ([research](research.md#linear-address-space-separation-lass)).
+  - *Done when*: on such a CPU model a program's read of a kernel
+    address faults before the page walk (a crash scenario), and the
+    whole suite passes with the bit set.
 - [ ] **HARD-3 The kernel's fixed regions at random addresses** as well as its
   image: the direct map of physical memory, the heap, the kernel stacks
   and the device window. A leaked pointer into one of them is as good as
   before KASLR.
+  - *Done when*: two boots put each region at different addresses (a
+    scenario compares them), and the suite passes.
+- [ ] **HARD-6 Kernel page-table isolation after all?** So that CPUs affected by
+  Meltdown can run untrusted programs (they are refused at boot today:
+  [decisions](decisions.md)).
+  - Decided 2026-12-07: planned. An ISO given out to people would not
+    start on Intel's machines from before about 2018; on a CPU not
+    affected nothing changes and nothing is paid.
+  - *Done when*: on a CPU model that is affected MyOS boots with the
+    kernel's pages out of a program's page tables, the Meltdown
+    scenario reads nothing, the suite passes there, and what a system
+    call costs with it is measured.
 
 *When needed, or waiting for something*
 
@@ -635,62 +804,106 @@ Next free id: HARD-7
   emulate FRED in CI: entry and return that cannot be caught half-done,
   replacing `swapgs`, the emergency stacks and `sysretq`
   ([research](research.md)).
-- [ ] **HARD-6 Kernel page-table isolation after all?** So that CPUs affected by
-  Meltdown can run untrusted programs (they are refused at boot today:
-  [decisions](decisions.md)).
 
 ## Programs and compatibility
 
-Next free id: PROG-9
+Next free id: PROG-13
 
 *Planned*
 
+- [ ] **PROG-9 Debian's first tree, the seed**: the smallest tree `apt`
+  runs in (`libc6`, `dpkg`, `apt` and the essential set), made on the
+  build host from a list of packages (`mmdebstrap`, pinned through
+  `snapshot.debian.org`, the archive's checksum kept in the
+  repository), one archive beside the image; and the first boot, which
+  unpacks it onto an empty state volume before anything of Debian's is
+  run, by a program of the image's own (it cannot need the C library).
+  - Decided 2026-12-07: the image holds nothing from Debian (the
+    kernel, the drivers and MyOS's static programs only), so an image
+    updated through A and B never leaves installed packages on a C
+    library it replaced; `apt` owns every file of the seed once it is
+    unpacked, `libc6` too.
+  - To decide here: how the seed reaches the kernel from the ISO
+    (recommended first as a module the boot loader puts in memory, as
+    the image is; read from the medium once HW-8 is there); the
+    archive's form (what the image's own program can unpack); and
+    where the build makes it, since `mmdebstrap` is Debian's (CI's
+    runner has it, a host that is not Debian needs it or a container).
+  - *Needs* FS-5. *Done when*: a QEMU case boots with an empty state
+    volume, finds Debian's tree in place after it, starts `dash` and
+    `dpkg --version` from it, and a second boot unpacks nothing; the
+    seed's size, packed and unpacked, is written in
+    [development](development.md).
 - [ ] **PROG-1 `dpkg` and `apt` on a running MyOS**: Debian's own package
   manager, unmodified, installing onto the state volume through the
-  state laid over the whole tree
-  ([storage](#storage-and-filesystems)), so a program is installed as on
-  Debian (`apt install`) and a vendor's `.deb` repository can be added.
-  The first tree made on the build host (`mmdebstrap`, pinned through
-  `snapshot.debian.org`) and put on the state volume; `apt` runs on MyOS
-  from then on. What it asks of the kernel is fixed as it shows: the
-  essential set its scripts assume (`dash`, `coreutils`, `perl-base`,
-  `tar`), the helpers it forks and their pipes, its locks (`fcntl`), the
-  user `_apt` it downloads as, its HTTPS method and signature check; a
-  `policy-rc.d` that starts no service. Needs the state over the whole
-  tree; not `chroot`, which `dpkg` calls only when given another root.
-  `tools/add-glibc`'s list goes when the tree replaces it.
+  state laid over the whole tree (FS-5), so a program is installed as
+  on Debian (`apt install`) and a vendor's `.deb` repository can be
+  added. What it asks of the kernel is fixed as it shows: the essential
+  set its scripts assume (`dash`, `coreutils`, `perl-base`, `tar`), the
+  helpers it forks and their pipes, its locks (`fcntl`), the user
+  `_apt` it downloads as, its HTTPS method and signature check; a
+  `policy-rc.d` that starts no service. Not `chroot`, which `dpkg`
+  calls only when given another root. `tools/add-glibc`'s list goes
+  when the tree replaces it, and the cases that use it (.NET, `script`,
+  tmux) run on the seed's C library.
   - Its first case is the real `curl` (decided 2026-12-07, in place of
     a task of its own that fetched it by hand): `apt install curl`,
     then tested against the host's server, over TLS too, with the CA
     certificates the package brings; then `app/bin/curl.zig` (HTTP/1.0
     GETs, no TLS) goes. Decide then whether `ping` and `nc` go the same
-    way (`iputils-ping`, `netcat-openbsd`) or stay as tools an image
-    without a C library still has.
+    way (`iputils-ping`, `netcat-openbsd`; PROG-3) or stay as tools an
+    image without a C library still has.
   - Decided 2026-12-07: as early as it can be, so that fetching,
-    installing and running real packages is what tests the system: the
-    state over the whole tree first, then this as user 0 (who may
-    install comes with the profiles), then the minimal ISO.
+    installing and running real packages is what tests the system, and
+    as user 0 at first (who may install is VIEW-8).
   - Decided 2026-12-07: Debian is the one source of packages, for the
     desktop too (weighed against Arch with the AUR, which needs a
     toolchain, `fakeroot` and `sudo` on MyOS and follows no release, and
     against a tree for each of several sources). The base is the tree
     on the state volume, so another can take its place later.
-  - Decided 2026-12-07: the image holds nothing from Debian (the
-    kernel, the drivers and MyOS's static programs only), so an image
-    updated through A and B never leaves installed packages on a C
-    library it replaced. Debian's first tree comes as a seed beside the
-    image on the ISO: a list of packages made into one archive at build
-    time, unpacked onto the state volume at the first boot, `apt` owning
-    every file of it from then on, `libc6` too.
+  - *Needs* PROG-9. *Done when*: in QEMU, against a pinned snapshot of
+    the archive served by the host, `apt update`, `apt install` of a
+    list of packages (curl first; then ones with install scripts,
+    with many files and with a service), `apt remove` and
+    `apt upgrade` of `libc6` itself all end well, each installed
+    program is run and does its work, `dpkg --audit` finds nothing, and
+    all of it is there after a restart.
+- [ ] **PROG-10 The minimal ISO**: the image and the seed (PROG-9) as one ISO
+  the release makes, nothing else on it, and the person brings in the
+  rest with `apt`.
   - Decided 2026-12-07: two ISOs from one build, differing in the seed
-    alone. *Minimal*: the smallest tree `apt` runs in, and the person
-    brings in the rest. *Desktop*: the compositor, a terminal, fonts,
-    Mesa and the session's parts as well, booting into a window (and
-    what CI's desktop cases run on); made once sway or labwc runs.
-  - Without a disk, and for the desktop's seed in a live session: the
-    seed mounted read-only as a compressed EROFS layer with the changes
-    in memory, copied to the state volume only when installed (needs
-    EROFS's compressed files). Measure both seeds' sizes here.
+    alone; this is the first, PROG-11 the other.
+  - *Needs* PROG-9, PROG-1. *Done when*: CI builds it with each
+    release, a QEMU case boots that very file with an empty disk and
+    the network, installs a package and runs it; its size is written
+    down. Without a disk it runs from memory and says so.
+- [ ] **PROG-11 The desktop ISO, and a session from it without installing**:
+  a second seed with the compositor, a terminal, fonts, Mesa and the
+  session's parts, booting into a window; it is also what CI's desktop
+  cases run on. In a live session the seed is mounted read-only as a
+  compressed EROFS image (FS-4) under the changes, which are kept in
+  memory (FS-5's layers), and is copied to the state volume only when
+  MyOS is installed (PROG-12).
+  - *Needs* DESK-6, DESK-9, FS-4, FS-5, PROG-12. *Done when*: the ISO
+    boots in QEMU to the compositor with a terminal in it with no disk
+    at all, a program is installed with `apt` in that session, and
+    installed to a disk it comes up the same after a restart; its size
+    and the memory a live session takes are written down.
+- [ ] **PROG-12 MyOS installed onto a disk from the ISO**: a program of the
+  image's that makes the partitions on a person's disk (the boot
+  loader's, the image's twice for A and B, the state's), writes the
+  image and the boot loader, makes the state volume and unpacks or
+  copies the seed, and leaves a machine that starts without the ISO.
+  Nothing does this today: the disk the tests boot is made on the build
+  host.
+  - Decided 2026-12-07: planned, with HW-8.
+  - To decide here: what it asks the person (which disk, and that it
+    is emptied) and how it is kept from the wrong disk; whether it can
+    leave another system's partitions alone.
+  - *Needs* PROG-9, HW-8 (for the disks people have). *Done when*: a
+    QEMU case boots the ISO with an empty disk, installs, restarts
+    without the ISO into the installed system under UEFI and under
+    BIOS, and a second disk in the machine is untouched.
 
 *When needed*
 
@@ -726,7 +939,7 @@ Next free id: PROG-9
 - [ ] **PROG-8 Windows programs**: Windows's stable interface is its DLLs
   (`ntdll`, `kernel32`), not its syscall numbers, so this is a PE loader
   plus user-space implementations of those DLLs on the native ABI (what
-  Wine does). Not needed for .NET, which runs as a linux-musl build.
+  Wine does). Not needed for .NET, which runs as its Linux build.
 
 ## Hardware and platform
 
@@ -738,12 +951,18 @@ Next free id: HW-10
   `r8169` drives it), under the same interface as virtio-net and the
   e1000e (`netdev`), as a binary of its own through the driver
   interface; QEMU does not emulate it, so it is tried on the machine
-  itself. Its Wi-Fi is the task below.
+  itself. The machine's Wi-Fi is HW-3.
+  - *Done when*: on the test machine MyOS gets an address by DHCP
+    through it and the network cases that need no second machine pass
+    there; in CI its code is built and its host tests (the registers'
+    order against a model of the card) pass.
 - [ ] **HW-2 A first boot on a real machine**: the system from Limine's
   entry in memory (no partition of its own, no disk written), on a CPU not
   affected by Meltdown; what it finds, what fails, written down, and a
-  task for each. Needs the tasks above. Then CPU feature discovery
-  checked on it.
+  task for each. Then CPU feature discovery checked on it.
+  - *Needs* HW-1 (for the network there; the boot itself does not).
+    *Done when*: the machine reaches the shell from the ISO, the suite's
+    cases that can run there have run, and every failure is a task.
 - [ ] **HW-3 Wi-Fi**: a machine with no cable must reach the network, or it
   can install nothing. Decided 2026-12-07: planned (it was not). Three
   parts, a stack of their own: the 802.11 layer (stations first:
@@ -761,6 +980,20 @@ Next free id: HW-10
   - Decided 2026-12-07: after the first compositor runs (the minimal
     ISO and the first desktop come first, in QEMU and on machines with
     a cable), and before the desktop ISO is given out for laptops.
+  - *Needs* HW-2, NET-18 (netlink families beyond route's). *Done
+    when*: the research is written and its tasks stand here in this
+    one's place; at the end of them the test machine joins a WPA2 and
+    a WPA3 network with `iwd` unmodified and `apt` works over it.
+- [ ] **HW-8 SATA disks (AHCI)** and USB storage (the xHCI driver's bulk
+  transfers and the mass-storage class, SCSI's few commands over it):
+  NVMe is the only storage driver. Both under the block interface NVMe
+  is under, each a binary of its own through the driver interface.
+  - Decided 2026-12-07: planned. People's machines have SATA disks,
+    and an ISO is started from a USB stick, which MyOS must read to
+    install from it (PROG-12).
+  - *Done when*: the storage cases pass on QEMU's AHCI disk and on its
+    USB stick as they do on NVMe, MyOS installs onto the one from the
+    other, and a disk pulled out while in use gives `EIO`, not a hang.
 
 *When needed*
 
@@ -784,8 +1017,6 @@ Next free id: HW-10
   without it, with a marker file written before the restart and read
   after, would show the machine come back -- and prove the sync the
   reboot path makes.
-- [ ] **HW-8 SATA disks (AHCI)** and USB storage: NVMe is the only storage
-  driver.
 - [ ] **HW-9 NUMA**: nodes told apart (ACPI's SRAT), memory given from the
   CPU's own node, and `/sys/devices/system/node` saying so (today one
   node with everything: `procfs.zig`). When a machine with several nodes
@@ -846,6 +1077,9 @@ them, and a graphical terminal runs.
 - [ ] **DESK-1 The framebuffer mapped write-combining** (through the PAT), not
   with ordinary caching: the usual setting, and much faster for drawing
   ([research](research.md)).
+  - *Done when*: the time to fill and to scroll the screen is measured
+    before and after (in [development](development.md)), and the
+    screen cases still match their reference images.
 - [ ] **DESK-2 A KMS core with Linux's uAPI**: `/dev/dri/card0` with DRM master,
   atomic commits and the legacy calls libdrm still uses, dumb buffers,
   `dma-buf` export, `/sys/class/drm`. Its first device the firmware's
@@ -853,25 +1087,68 @@ them, and a graphical terminal runs.
   over whatever the compositor showed. Tested by a program that sets a
   mode and draws, the screen (QEMU's `screendump`) compared with
   reference images.
+  - *Needs* DESK-1. *Done when*: that program, and libdrm's own
+    `modetest`, set a mode and show a pattern that matches the
+    reference, and a panic is still drawn over it.
 - [ ] **DESK-3 Input devices as evdev**: `/dev/input/event*` with the `EVIOC*`
   calls libinput uses, `/sys/class/input`; virtio-input first (a
   keyboard and a tablet), a PS/2 mouse beside the keyboard. Tested with
   events injected through QEMU's monitor.
+  - *Done when*: `libinput debug-events` and `evtest`, unmodified, show
+    the injected keys and movements, and the USB keyboard and mouse
+    (xHCI) are seen the same way.
 
 *A first desktop, without a GPU*
 
 - [ ] **DESK-4 The seat and the devices found**: `seatd` and `libudev-zero`,
   unmodified, the devices given to the compositor through its profile,
   and devices coming and going announced as Linux does (a
-  `NETLINK_KOBJECT_UEVENT` socket, the `uevent` files).
-- [ ] **DESK-5 Debian's graphical packages installed** as the C library is
-  (`tools/add-glibc/`: pinned by checksum, outside the repository):
-  wlroots, sway or labwc, River, foot, fontconfig and fonts.
+  `NETLINK_KOBJECT_UEVENT` socket, the `uevent` files; this takes that
+  family out of NET-18).
+  - To research again (2026-12-07): `libudev-zero` was chosen before
+    `apt` owned the tree. Debian's wlroots and libinput bring systemd's
+    own `libudev1` as a dependency, a library put in its place is a
+    file of nobody's in a tree `dpkg` keeps, and libinput reads
+    properties that `udevd` writes. Find out whether Debian has
+    `libudev-zero` at all, whether its `udevd` runs with no systemd
+    beside it, and what each asks of the kernel; then decide.
+  - *Needs* DESK-2, DESK-3, VIEW-1. *Done when*: `seatd` runs, a
+    program using libseat and libinput opens the display and the input
+    devices through it and through no other way, and a device plugged
+    in while it runs is seen.
+- [ ] **DESK-5 Debian's graphical packages**: the list the desktop needs
+  (wlroots, sway or labwc, River, foot, fontconfig and fonts, and what
+  they depend on), installed with `apt` (PROG-1) on a running MyOS and
+  pinned for CI as the seed is (PROG-9); it becomes the desktop ISO's
+  seed (PROG-11). What any of their install scripts needs of the kernel
+  is fixed here.
+  - Changed 2026-12-07: it was to be fetched by hand as the C library
+    was (`tools/add-glibc/`), before Debian's tree came through `apt`.
+  - *Needs* PROG-1. *Done when*: `apt install` of the list ends well
+    in QEMU, `dpkg --audit` finds nothing, and `foot --version` and
+    `sway --version` run.
 - [ ] **DESK-6 sway or labwc running** with foot in it, on the KMS core and
   evdev, rendering with pixman. Tested by a scripted Wayland client and
   `screendump`.
+  - *Needs* DESK-4, DESK-5. *Done when*: in QEMU the compositor comes
+    up, foot opens in it, text typed through the injected keyboard
+    shows in the screen dump as the reference has it, and a second
+    window can be opened, moved to and closed.
 - [ ] **DESK-7 Xwayland** for X11 programs, under Debian's compositors.
-- [ ] **DESK-8 D-Bus**, unmodified, when the first program asks for it.
+  - *Needs* DESK-6. *Done when*: `xterm` and one toolkit program
+    (GTK3 on X11) show and take keys under the compositor, in a screen
+    dump; what X11 asks that Wayland's programs did not (System V
+    shared memory for `MIT-SHM`, abstract sockets) is built or is a
+    task.
+- [ ] **DESK-8 D-Bus**, unmodified: the system bus and a session's bus
+  (`dbus-daemon` or `dbus-broker`, whichever Debian's packages bring).
+  DESK-9, DESK-11 and DESK-13 are spoken over it. It knows who is at the
+  other end of a Unix socket by `SO_PEERCRED` and `SCM_CREDENTIALS`,
+  which takes those out of NET-14.
+  - *Needs* PROG-1. *Done when*: both buses start, `busctl` or
+    `dbus-send` lists and calls a service on each, a service is
+    started by a call to its name (activation), and a peer's user is
+    told right.
 
 *The session and sound*
 
@@ -880,46 +1157,93 @@ them, and a graphical terminal runs.
   environment a compositor and its programs expect, and the `logind`
   interface on D-Bus that programs ask (`org.freedesktop.login1`):
   Debian's `elogind` unmodified if it runs, with `seatd` beside it or in
-  its place.
+  its place. The login step is also where a session's view is made
+  (VIEW-1).
+  - *Needs* DESK-8, VIEW-1, VIEW-9. *Done when*: a person logs in on
+    the console and lands in the compositor with `XDG_RUNTIME_DIR` set
+    and theirs alone, `loginctl` shows the session, logging out ends
+    its programs and removes the directory, and a second person's
+    session cannot read the first's.
 - [ ] **DESK-10 A session's services started**: Debian's packages ship systemd
   user units (PipeWire, the portals) and nothing on MyOS reads them.
   Decide what starts them (init reading the units' few keys, a list in
   the session's profile, or D-Bus activation alone) and build it.
+  - *Needs* DESK-9. *Done when*: after a login PipeWire and the
+    portal are running without anyone having started them by hand,
+    one that ends is started again, and all end with the session.
 - [ ] **DESK-11 xdg-desktop-portal** with a backend: the D-Bus interface
   programs call for a file chooser, settings, screenshots and screen
-  sharing; the chooser behind it is the powerbox below.
+  sharing. First with a backend Debian has for wlroots' compositors
+  (`xdg-desktop-portal-wlr`, `-gtk`); the chooser behind it becomes the
+  powerbox (DESK-21) once that is there.
+  - *Needs* DESK-8, DESK-10. *Done when*: a GTK program's "open file"
+    goes through the portal and opens the file chosen, and a program
+    reads the dark or light setting through it.
 - [ ] **DESK-12 Sound**: a sound device behind ALSA's uAPI (`/dev/snd`, the PCM
   and control calls PipeWire uses), virtio-snd first, then Intel HDA and
   USB audio for a real machine; PipeWire and WirePlumber unmodified on
-  it. Tested by a program that plays and QEMU's recording of it.
+  it. Tested by a program that plays and QEMU's recording of it. The
+  interface and virtio-snd are this task; each real card's driver
+  becomes a task of its own when this one is begun.
+  - *Needs* DESK-10. *Done when*: `aplay` straight to the device and
+    `pw-play` through PipeWire both give the tone that was played in
+    QEMU's recording, with no gap in ten seconds of it, and a
+    recording through virtio-snd's input gives back what QEMU fed it.
 - [ ] **DESK-13 The network set from the desktop**: what a panel and programs ask
   about the network over D-Bus (NetworkManager's interface, or a
-  smaller service that answers it), over the stack's own netlink.
+  smaller service that answers it), over the stack's own netlink. Find
+  out first which it is to be: whether Debian's NetworkManager runs on
+  what route netlink has (NET-17 lists what it lacks), or `iwd` and
+  `systemd-networkd`-free tools (`ifupdown`, `dhcpcd`) with a small
+  answerer for the few calls programs make (is there a network, is it
+  metered).
+  - *Needs* DESK-8. *Done when*: a browser or `nmcli`-like program
+    learns over D-Bus that the network is up or down as the cable is
+    put in and pulled (QEMU's `set_link`), and an address can be set
+    from the desktop.
 
 *The GPU*
 
 - [ ] **DESK-14 virtio-gpu, the display**: its 2D side under the KMS core, with
   several outputs, a size that follows QEMU's window, EDID and hotplug.
+  - *Needs* DESK-2. *Done when*: the compositor runs on it with two
+    outputs, and follows a window of QEMU's that is resized.
 - [ ] **DESK-15 Mesa's CPU renderers for clients** (llvmpipe, lavapipe): GTK4
   programs and Ghostty. Find out whether Ghostty's `dma-buf`s need a
   kernel device (Linux's `udmabuf`).
+  - *Needs* DESK-6. *Done when*: a GTK4 program and Ghostty draw
+    under the compositor as their reference screens show, and
+    `vkcube` and `glmark2` run on the CPU's renderers.
 - [ ] **DESK-16 virtio-gpu, the 3D side**: Linux's `virtgpu` uAPI (about a dozen
   ioctls), GEM handles, `dma-buf`, sync objects and `sync_file`s
   (explicit sync first; the implicit side only as far as Mesa needs it),
   so Mesa's virgl, Venus (and Zink on it) and DRM native contexts run
   unmodified. Find out whether CI can test it without a GPU
   (virglrenderer on the host's lavapipe).
+  - *Needs* DESK-14, DESK-15. *Done when*: `glmark2` and `vkcube` say
+    they render through virgl and Venus, not the CPU, and the
+    compositor itself renders with the GPU.
 - [ ] **DESK-17 Devices served by processes**: a process given a device's MMIO
   and interrupts, its DMA confined by the IOMMU (VT-d first, which QEMU
   emulates; AMD-Vi), and the ioctls on its device node forwarded to it,
   so programs still see Linux's uAPI. For real GPUs first, and any driver
   after.
+  - *Needs* VIEW-1, VIEW-2. *Done when*: a driver for one of QEMU's
+    devices runs as a process under QEMU's VT-d, programs use its
+    device node as before, a write of its DMA outside what it was
+    given is stopped, and killing it leaves the kernel whole.
 - [ ] **DESK-18 NVIDIA's GPUs from Turing (RTX 20) on**, as such a process: a thin
   driver over the GSP firmware (as Linux's Nova; Haiku's port of NVIDIA's
   open kernel module is the other reference), Mesa's NVK on top. Needs a
   machine with such a card to test on.
+  - *Needs* DESK-17, HW-2. *Done when*: on that machine the
+    compositor shows on the card's output and `vkcube` renders through
+    NVK.
 - [ ] **DESK-19 GPU memory charged to the process** that made it, and a GPU hang
   reset for the context that caused it.
+  - *Needs* DESK-16. *Done when*: a program that takes GPU memory
+    past its limit is refused and no other is, and one that hangs the
+    GPU loses its context while the others go on drawing.
 
 *MyOS's own compositor*
 
@@ -929,11 +1253,22 @@ them, and a graphical terminal runs.
   host against reference images. It refuses what a program's profile does
   not allow (screen capture, global grabs, virtual input, surfaces over
   everything) and draws a mark no client can on prompts and the chooser.
+  - *Needs* DESK-6 (to compare with), VIEW-1, VIEW-2. *Done when*:
+    the cases DESK-6, DESK-7 and DESK-15 pass on it in place of
+    Debian's, one of River's window managers runs on it, and a program
+    whose profile does not allow a screen capture is refused one.
 - [ ] **DESK-21 The file chooser as a powerbox**: a trusted chooser that adds the
   chosen file to the program's view, through a right only it holds ("add
   to another process's view").
+  - *Needs* DESK-11, DESK-20, VIEW-1. *Done when*: a program whose
+    view has none of the person's files opens the one they chose
+    through the portal and no other.
 - [ ] **DESK-22 A launcher, and a simple editor or file viewer**, as the desktop's
   first programs of MyOS's own.
+  - *Needs* DESK-20, DESK-21. *Done when*: the launcher lists what
+    `apt` installed (their `.desktop` files) and starts each with its
+    profile, and the editor opens and saves a file through the
+    chooser.
 ---
 
 ## Development rules
