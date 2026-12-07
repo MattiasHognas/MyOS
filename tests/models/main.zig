@@ -1,6 +1,6 @@
 //! Model checks of the kernel's blocking protocols for several CPUs.
 //!
-//! Each model (`sleep_wake.zig`, `timeout.zig`, `mutex.zig`, `rwlock.zig`, `request.zig`, `names_grace.zig`) describes a
+//! Each model (`sleep_wake.zig`, `timeout.zig`, `mutex.zig`, `rwlock.zig`, `request.zig`, `names_grace.zig`, `mount_pin.zig`) describes a
 //! protocol as `docs/locking.md` says it works, and is checked here in
 //! every order its steps can happen (`tools/modelcheck`). Each rule the
 //! protocol depends on can be switched off, and for each there is a test
@@ -19,6 +19,7 @@ const mutex = @import("mutex.zig");
 const request = @import("request.zig");
 const rwlock = @import("rwlock.zig");
 const names_grace = @import("names_grace.zig");
+const mount_pin = @import("mount_pin.zig");
 
 /// More than any model here needs; reaching it means a model grew by mistake.
 const max_states = 2_000_000;
@@ -138,4 +139,22 @@ test "names' grace period: a release store taking an entry out lets synchronize 
 
 test "names' grace period: a read section begun with a plain store is not seen by synchronize" {
     try expectViolation(names_grace.Model(.{ .begin_rmw = false }), "a lookup read an entry after it was freed");
+}
+
+test "mount hold: a filesystem is never used after its unmount took it apart" {
+    try expectOutcome(mount_pin.Model(.{}), null);
+}
+
+test "mount hold: a count put up with a plain store is not seen by the unmount" {
+    // The count waits in the walker's store buffer while it finds the slot
+    // live again and the unmount reads 0.
+    try expectViolation(mount_pin.Model(.{ .count_locked = false }), "a walk used the filesystem after it was taken apart");
+}
+
+test "mount hold: a slot closed with a plain store is still live to a walk that counted itself" {
+    try expectViolation(mount_pin.Model(.{ .close_locked = false }), "a walk used the filesystem after it was taken apart");
+}
+
+test "mount hold: a walk that does not look again after counting itself is unmounted under" {
+    try expectViolation(mount_pin.Model(.{ .look_again = false }), "a walk used the filesystem after it was taken apart");
 }

@@ -1,0 +1,643 @@
+//! Host tests for the VFS's path walk (`src/kernel/vfs.zig`, `walk`) and
+//! its mount table: a path walked once, a name after another; what the
+//! walk found used by the calls after it; the same paths and errors as
+//! following links a part at a time, which it replaced; mounts found by
+//! reading, held on a count of the walker's own, and unmounted under
+//! walks from several threads.
+
+const std = @import("std");
+const vfs = @import("vfs");
+const names = vfs.names_core;
+const fixtures = @import("names_test.zig");
+
+const CountFs = fixtures.CountFs;
+const Using = fixtures.Using;
+
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+const expectEqualStrings = std.testing.expectEqualStrings;
+const expectError = std.testing.expectError;
+
+/// The cache a test uses, with its lookups counted.
+const Counted = struct {
+    var inner: names.Interface = undefined;
+    var finds: usize = 0;
+
+    fn find(ctx: *anyopaque, parent: u64, name: []const u8, fold: bool, target: []u8) ?names.Info {
+        finds += 1;
+        return inner.find(ctx, parent, name, fold, target);
+    }
+
+    /// Walk through `u`'s cache from now on, counting.
+    fn use(u: *Using) void {
+        inner = u.cache.interface();
+        finds = 0;
+        vfs.useNames(.{ .ctx = inner.ctx, .find = find, .insert = inner.insert, .remove = inner.remove });
+    }
+};
+
+var out_buf: [256]u8 = undefined;
+var scratch_buf: [256]u8 = undefined;
+
+fn walkOf(path: []const u8, follow_last: bool, walked: ?*vfs.Walked) ![]const u8 {
+    return vfs.walk(&out_buf, &scratch_buf, path, follow_last, null, walked);
+}
+
+test "path walk: one look in the cache a name, and nothing walked again by what follows" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    Counted.use(&u);
+    var root = CountFs.init();
+    defer root.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/a");
+    try vfs.mkdir("/a/b");
+    try vfs.mkdir("/a/b/c");
+    _ = try vfs.create("/a/b/c/f");
+
+    var w: vfs.Walked = undefined;
+    _ = try walkOf("/a/b/c/f", true, &w); // cold: the filesystem is asked
+    const asked = root.whats;
+    Counted.finds = 0;
+    const text = try walkOf("/a/b/c/f", true, &w);
+    try expectEqualStrings("/a/b/c/f", text);
+    // Four names, four looks (a part at a time it was ten), and the
+    // filesystem not asked.
+    try expectEqual(@as(usize, 4), Counted.finds);
+    try expectEqual(asked, root.whats);
+    try expect(w.kind == .file and w.handle != 0);
+
+    // What the path names, its node and what `stat` needs: by what the
+    // walk found, with no look in the cache and no path given to the
+    // filesystem.
+    try expect(vfs.kindOfWalked(text, &w).kind == .file);
+    const node = vfs.lookupWalked(text, &w) orelse return error.TestUnexpectedResult;
+    vfs.release(&node);
+    var fm: vfs.FileMeta = undefined;
+    switch (vfs.statFile(text, &w, &fm)) {
+        .node => |n| vfs.release(&n),
+        else => return error.TestUnexpectedResult,
+    }
+    try expectEqual(@as(usize, 4), Counted.finds);
+    try expectEqual(asked, root.whats);
+    try expectEqual(@as(usize, 0), root.lookups);
+    try expectEqual(@as(usize, 2), root.node_ofs);
+
+    // A directory, nothing, and what is below nothing.
+    Counted.finds = 0;
+    _ = try walkOf("/a/b", true, &w);
+    try expect(w.kind == .directory and vfs.kindOfWalked("/a/b", &w).kind == .directory);
+    try expectEqual(@as(usize, 2), Counted.finds);
+    _ = try walkOf("/a/none/deeper/still", true, &w);
+    try expect(w.kind == .none);
+    try expect(vfs.lookupWalked("/a/none/deeper/still", &w) == null);
+    // A file on the way: nothing below it.
+    _ = try walkOf("/a/b/c/f/x", true, &w);
+    try expect(vfs.kindOfWalked("/a/b/c/f/x", &w).kind == .none);
+    // The root.
+    try expectEqualStrings("/", try walkOf("/", true, &w));
+    try expect(w.kind == .directory);
+    // Without `walked`, a last part not followed is not looked at.
+    Counted.finds = 0;
+    _ = try walkOf("/a/b/c/f", false, null);
+    try expectEqual(@as(usize, 3), Counted.finds);
+}
+
+test "path walk: what a walk found is not used once a name changed or the mount went" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root = CountFs.init();
+    defer root.deinit();
+    var first = CountFs.init();
+    defer first.deinit();
+    var second = CountFs.init();
+    defer second.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/d");
+    _ = try vfs.create("/d/f");
+    try vfs.mkdir("/mnt");
+
+    // The file removed after the walk: its handle is not used.
+    var w: vfs.Walked = undefined;
+    _ = try walkOf("/d/f", true, &w);
+    try expect(w.kind == .file);
+    try vfs.unlink("/d/f");
+    try expect(vfs.lookupWalked("/d/f", &w) == null);
+    // Another file by that name: found by the path, not by the old handle.
+    _ = try vfs.create("/d/f");
+    const made = vfs.lookup("/d/f").?;
+    const found = vfs.lookupWalked("/d/f", &w) orelse return error.TestUnexpectedResult;
+    try expectEqual(made.ctx, found.ctx);
+
+    // The mount gone after the walk, and another in its slot: the path is
+    // walked, in the mount that is there now.
+    first.ram.release(try first.ram.create("/x"));
+    second.ram.release(try second.ram.create("/y"));
+    try vfs.mount("/mnt", first.fs(true));
+    _ = try walkOf("/mnt/x", true, &w);
+    try expect(w.kind == .file);
+    _ = try vfs.unmount("/mnt");
+    try expect(vfs.lookupWalked("/mnt/x", &w) == null); // the root's /mnt has no x
+    try vfs.mount("/mnt", second.fs(true));
+    try expect(vfs.lookupWalked("/mnt/x", &w) == null);
+    var fm: vfs.FileMeta = undefined;
+    try expect(vfs.statFile("/mnt/x", &w, &fm) == .none);
+    _ = try walkOf("/mnt/y", true, &w);
+    const y = vfs.lookupWalked("/mnt/y", &w) orelse return error.TestUnexpectedResult;
+    vfs.release(&y);
+    // A walk's answer given with another path than the one walked: the
+    // path is walked.
+    try expect(vfs.lookupWalked("/d/f", &w) != null);
+}
+
+test "path walk: links through mounts, loops, and a last part left alone" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    Counted.use(&u);
+    var root = CountFs.init();
+    defer root.deinit();
+    var other = CountFs.init();
+    defer other.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/etc");
+    _ = try vfs.create("/etc/motd");
+    try vfs.mkdir("/mnt");
+    try vfs.symlink("/l1", "mnt/in");
+    try vfs.symlink("/loop", "loop");
+    try vfs.symlink("/a", "b");
+    try vfs.symlink("/b", "a");
+    try other.ram.mkdir("/in");
+    try other.ram.symlink("/in/up", "../../etc");
+    try other.ram.symlink("/in/abs", "/etc/motd");
+    try other.ram.symlink("/in/again", "/l1/abs");
+    other.ram.release(try other.ram.create("/in/file"));
+    try vfs.mount("/mnt", other.fs(true));
+
+    var w: vfs.Walked = undefined;
+    // Cold and warm alike.
+    for (0..2) |_| {
+        // A link into a mount, and a link there back out of it.
+        try expectEqualStrings("/etc/motd", try walkOf("/l1/abs", true, &w));
+        try expect(w.kind == .file);
+        const node = vfs.lookupWalked("/etc/motd", &w) orelse return error.TestUnexpectedResult;
+        vfs.release(&node);
+        try expectEqualStrings("/etc/motd", try walkOf("/l1/up/motd", true, &w));
+        try expectEqualStrings("/etc/motd", try walkOf("/mnt/in/again", true, &w)); // three links
+        try expectEqualStrings("/mnt/in/file", try walkOf("/l1/file", true, &w));
+        try expect(w.kind == .file);
+        const inside = vfs.lookupWalked("/mnt/in/file", &w) orelse return error.TestUnexpectedResult;
+        vfs.release(&inside);
+        // The last part left alone: the link itself.
+        try expectEqualStrings("/mnt/in/abs", try walkOf("/l1/abs", false, &w));
+        try expect(w.kind == .symlink and vfs.kindOfWalked("/mnt/in/abs", &w).kind == .symlink);
+        try expectEqualStrings("/l1", try walkOf("/l1", false, &w));
+        try expect(w.kind == .symlink);
+        // The mount point is its filesystem's root: a directory.
+        try expectEqualStrings("/mnt", try walkOf("/mnt", true, &w));
+        try expect(w.kind == .directory);
+        // Loops end, in the middle too.
+        try expectError(error.Loop, walkOf("/loop", true, &w));
+        try expectError(error.Loop, walkOf("/a", true, &w));
+        try expectError(error.Loop, walkOf("/a/x", false, &w));
+        try expectEqualStrings("/a", try walkOf("/a", false, &w));
+        // `..` is taken out of a path before it is walked (`normalize`):
+        // from inside the mount back to the root's names.
+        var plain: [64]u8 = undefined;
+        const up = try vfs.normalize(&plain, "/mnt/in", "../../etc/motd");
+        try expectEqualStrings("/etc/motd", try walkOf(up, true, &w));
+        try expect(w.kind == .file);
+        const top = try vfs.normalize(&plain, "/mnt/in", "../../../../mnt/in/file");
+        try expectEqualStrings("/mnt/in/file", try walkOf(top, true, &w));
+        try expect(w.kind == .file);
+    }
+    // Warm, a path with a link in it is two walks: the names up to the
+    // link, then the names of the path the link made.
+    Counted.finds = 0;
+    _ = try walkOf("/l1/file", true, &w);
+    try expectEqual(@as(usize, 1 + 2), Counted.finds); // l1; in, file (mnt is a mount point)
+}
+
+test "path walk: a view is asked of every part, the parts a link leads to included" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root = CountFs.init();
+    defer root.deinit();
+    var other = CountFs.init();
+    defer other.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/open");
+    try vfs.mkdir("/hidden");
+    try vfs.mkdir("/mnt");
+    _ = try vfs.create("/hidden/secret");
+    _ = try vfs.create("/open/file");
+    try vfs.symlink("/open/way", "../hidden");
+    try vfs.symlink("/open/in", "/mnt/shown/file");
+    try vfs.symlink("/open/out", "/mnt/kept/file");
+    try other.ram.mkdir("/shown");
+    try other.ram.mkdir("/kept");
+    other.ram.release(try other.ram.create("/shown/file"));
+    other.ram.release(try other.ram.create("/kept/file"));
+    try vfs.mount("/mnt", other.fs(true));
+
+    const View = struct {
+        var asked: usize = 0;
+        fn allows(_: *const anyopaque, path: []const u8) bool {
+            asked += 1;
+            for ([_][]const u8{ "/open", "/mnt/shown" }) |p| {
+                if (std.mem.startsWith(u8, path, p) or std.mem.startsWith(u8, p, path)) return true;
+            }
+            return false;
+        }
+    };
+    const view: vfs.Allowed = .{ .ctx = &u, .allows = View.allows };
+    var w: vfs.Walked = undefined;
+    for (0..2) |_| {
+        try expectError(error.NotFound, vfs.walk(&out_buf, &scratch_buf, "/open/way/secret", true, view, &w));
+        try expectError(error.NotFound, vfs.walk(&out_buf, &scratch_buf, "/hidden", true, view, &w));
+        try expectError(error.NotFound, vfs.walk(&out_buf, &scratch_buf, "/open/out", true, view, &w));
+        // Nothing is told of what was refused.
+        try expectEqual(@as(u64, 0), w.instance);
+        try expectEqualStrings("/mnt/shown/file", try vfs.walk(&out_buf, &scratch_buf, "/open/in", true, view, &w));
+        try expect(w.kind == .file);
+        try expectEqualStrings("/open/out", try vfs.walk(&out_buf, &scratch_buf, "/open/out", false, view, &w));
+        try expect(w.kind == .symlink);
+        // Each part once: two of the path, three of the link's.
+        View.asked = 0;
+        _ = try vfs.walk(&out_buf, &scratch_buf, "/open/in", true, view, &w);
+        try expectEqual(@as(usize, 2 + 3), View.asked);
+    }
+}
+
+// ---------------------------------------------------------------------
+// The same answers as following links a part at a time
+
+/// What `vfs.followLinksChecked` did before a path was walked once:
+/// each part's path asked whether it is a link (`vfs.readLink`, a walk
+/// from its mount's root each), and the path gone through again from its
+/// start after each link.
+fn followByParts(out: []u8, scratch: []u8, path: []const u8, follow_last: bool) ![]const u8 {
+    @memcpy(out[0..path.len], path);
+    var len = path.len;
+    var hops: usize = 0;
+    outer: while (true) {
+        var end: usize = 1;
+        while (end < len) {
+            end = std.mem.indexOfScalarPos(u8, out[0..len], end, '/') orelse len;
+            if (end == len and !follow_last) break;
+            const target_len = vfs.readLink(out[0..end], scratch) orelse {
+                end += 1;
+                continue;
+            };
+            hops += 1;
+            if (hops > vfs.MAX_LINKS) return error.Loop;
+            // The link replaced by its target, the rest after it.
+            var joined: [512]u8 = undefined;
+            var base_buf: [256]u8 = undefined;
+            const dir_end = std.mem.lastIndexOfScalar(u8, out[0..end], '/').?;
+            const base = if (dir_end == 0) "/" else out[0..dir_end];
+            @memcpy(base_buf[0..base.len], base);
+            const rest = out[end..len];
+            if (target_len + rest.len > scratch.len) return error.NameTooLong;
+            @memcpy(joined[0..target_len], scratch[0..target_len]);
+            @memcpy(joined[target_len..][0..rest.len], rest);
+            const all = joined[0 .. target_len + rest.len];
+            if (all.len + base.len > scratch.len) return error.NameTooLong;
+            len = (try vfs.normalize(out, base_buf[0..base.len], if (all.len == 0) "." else all)).len;
+            continue :outer;
+        }
+        return out[0..len];
+    }
+}
+
+const vocabulary = [_][]const u8{ "a", "b", "c", "l", "m", "f", "k" };
+
+/// A path of up to `most` names of the vocabulary; absolute, or relative
+/// with `..` among its names (a link's target).
+fn randomPath(r: std.Random, buf: []u8, most: usize, target: bool) []const u8 {
+    var len: usize = 0;
+    const absolute = !target or r.uintLessThan(u8, 4) == 0;
+    const parts = 1 + r.uintLessThan(usize, most);
+    for (0..parts) |i| {
+        if (i != 0 or absolute) {
+            buf[len] = '/';
+            len += 1;
+        }
+        const name = if (target and r.uintLessThan(u8, 4) == 0) ".." else vocabulary[r.uintLessThan(usize, vocabulary.len)];
+        @memcpy(buf[len..][0..name.len], name);
+        len += name.len;
+    }
+    return buf[0..len];
+}
+
+/// Fill the filesystems mounted with directories, files and links at
+/// random paths; what cannot be made (its directory is not there) is
+/// left out.
+fn populate(r: std.Random) void {
+    var path_buf: [64]u8 = undefined;
+    var target_buf: [64]u8 = undefined;
+    for (0..160) |_| {
+        const path = randomPath(r, &path_buf, 4, false);
+        switch (r.uintLessThan(u8, 8)) {
+            0...3 => vfs.mkdir(path) catch {},
+            4, 5 => if (vfs.create(path)) |node| vfs.release(&node) else |_| {},
+            else => vfs.symlink(path, randomPath(r, &target_buf, 3, true)) catch {},
+        }
+    }
+}
+
+/// Every random path walked both ways: the same path or the same error,
+/// and what the walk says the path names is what the VFS says of it.
+fn compareWalks(r: std.Random) !void {
+    var path_buf: [64]u8 = undefined;
+    var old_out: [256]u8 = undefined;
+    var old_scratch: [256]u8 = undefined;
+    for (0..1500) |_| {
+        const path = randomPath(r, &path_buf, 6, false);
+        for ([_]bool{ true, false }) |follow_last| {
+            var w: vfs.Walked = undefined;
+            const new = walkOf(path, follow_last, &w);
+            const old = followByParts(&old_out, &old_scratch, path, follow_last);
+            if (old) |old_text| {
+                const new_text = new catch |e| {
+                    std.debug.print("{s}: {s} by parts, {} walked once\n", .{ path, old_text, e });
+                    return error.TestUnexpectedResult;
+                };
+                try expectEqualStrings(old_text, new_text);
+                // Without `walked`: the same path.
+                try expectEqualStrings(old_text, try walkOf(path, follow_last, null));
+                const by_path = vfs.kindOf(old_text);
+                const by_walk = vfs.kindOfWalked(old_text, &w);
+                if (by_path.kind != by_walk.kind or by_path.fifo != by_walk.fifo or by_path.mount_below != by_walk.mount_below) {
+                    std.debug.print("{s} -> {s}: {} by its path, {} by its walk\n", .{ path, old_text, by_path.kind, by_walk.kind });
+                    return error.TestUnexpectedResult;
+                }
+                const a = vfs.lookup(old_text);
+                const b = vfs.lookupWalked(old_text, &w);
+                try expectEqual(a == null, b == null);
+                if (a) |node| try expectEqual(node.ctx, b.?.ctx);
+            } else |old_err| {
+                try expectError(old_err, new);
+            }
+        }
+    }
+}
+
+test "path walk: the same paths, errors and answers as following links a part at a time" {
+    // With a cache and without; filesystems that say what a name is in
+    // one call, and ones asked by their other calls.
+    for ([_]bool{ true, false }) |cached| {
+        for ([_]bool{ true, false }) |with_what| {
+            for (0..6) |seed| {
+                var u: Using = undefined;
+                try u.start();
+                defer u.done();
+                if (!cached) vfs.useNames(null);
+                var root = CountFs.init();
+                defer root.deinit();
+                var one = CountFs.init();
+                defer one.deinit();
+                var two = CountFs.init();
+                defer two.deinit();
+                var prng = std.Random.DefaultPrng.init(seed * 4 + @as(u64, @intFromBool(cached)) * 2 + @intFromBool(with_what));
+                const r = prng.random();
+                vfs.mountRoot(root.fs(with_what));
+                // A mount at a name of the root, one deeper (whose way
+                // the root may not have), one inside the first.
+                try vfs.mount("/m", one.fs(with_what));
+                try vfs.mount("/a/m", two.fs(with_what));
+                try vfs.mount("/m/k/m", two.fs(with_what));
+                populate(r);
+                try compareWalks(r);
+                // Again, with every name the first round asked kept.
+                try compareWalks(r);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// The mount table
+
+/// A filesystem with one file, `/x`, that says which it is.
+const OneFile = struct {
+    id: usize,
+
+    const ops: vfs.Ops = .{ .read = read };
+
+    fn read(_: *const vfs.Node, _: u64, _: []u8) usize {
+        return 0;
+    }
+
+    fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
+        const self: *OneFile = @ptrCast(@alignCast(ctx));
+        if (!std.mem.eql(u8, path, "/x")) return null;
+        return .{ .size = 0, .ctx = self.id, .ops = &ops };
+    }
+
+    fn fs(self: *OneFile) vfs.Fs {
+        return .{ .ctx = self, .lookup = lookup };
+    }
+};
+
+fn fileId(path: []const u8) ?usize {
+    const node = vfs.lookup(path) orelse return null;
+    return node.ctx;
+}
+
+test "mounts: paths longer than a slot keeps are told apart" {
+    vfs.unmountAll();
+    defer vfs.unmountAll();
+    var root: OneFile = .{ .id = 1 };
+    var first: OneFile = .{ .id = 2 };
+    var second: OneFile = .{ .id = 3 };
+    var short: OneFile = .{ .id = 4 };
+    // The two differ only after the bytes a slot keeps of a path.
+    const stem = "/srv/" ++ &@as([60]u8, @splat('n'));
+    vfs.mountRoot(root.fs());
+    try vfs.mount(stem ++ "/first", first.fs());
+    try vfs.mount(stem ++ "/second", second.fs());
+    try vfs.mount("/srv/short", short.fs());
+
+    try expectEqual(@as(?usize, 1), fileId("/x"));
+    try expectEqual(@as(?usize, 2), fileId(stem ++ "/first/x"));
+    try expectEqual(@as(?usize, 3), fileId(stem ++ "/second/x"));
+    try expectEqual(@as(?usize, 4), fileId("/srv/short/x"));
+    try expectEqual(@as(?usize, null), fileId(stem ++ "/third/x"));
+    try expectEqual(@as(?usize, null), fileId(stem ++ "/firs/x"));
+    try expectEqual(@as(?usize, null), fileId(stem ++ "/firstly/x"));
+    try expectEqual(@as(?usize, null), fileId(stem ++ "/x"));
+    try expect(vfs.isMountPoint(stem ++ "/first") and vfs.isMountPoint(stem ++ "/second"));
+    try expect(!vfs.isMountPoint(stem) and !vfs.isMountPoint(stem ++ "/third") and !vfs.isMountPoint(stem ++ "/firs"));
+    // The way to them is directories, as far as it is the way.
+    try expect(vfs.isDirectory(stem) and vfs.isDirectory("/srv") and vfs.isDirectory(stem ++ "/first"));
+    try expect(!vfs.isDirectory(stem ++ "x") and !vfs.isDirectory(stem[0 .. stem.len - 1]));
+    try expect(vfs.kindOf(stem).mount_below and !vfs.kindOf(stem ++ "/first").mount_below);
+    // The walk goes into them.
+    var w: vfs.Walked = undefined;
+    try expectEqualStrings(stem ++ "/second/x", try walkOf(stem ++ "/second/x", true, &w));
+    const node = vfs.lookupWalked(stem ++ "/second/x", &w) orelse return error.TestUnexpectedResult;
+    try expectEqual(@as(usize, 3), node.ctx);
+    // Unmounting: each by its own path, none while one is below.
+    try expectError(error.Busy, vfs.unmount(stem)); // mounts are below it
+    try expectError(error.NotMounted, vfs.unmount(stem ++ "/third"));
+    try expectEqual(@as(*anyopaque, &second), (try vfs.unmount(stem ++ "/second")).ctx);
+    try expectEqual(@as(?usize, null), fileId(stem ++ "/second/x"));
+    try expectEqual(@as(?usize, 2), fileId(stem ++ "/first/x"));
+    try expectEqual(@as(*anyopaque, &first), (try vfs.unmount(stem ++ "/first")).ctx);
+    try expect(!vfs.isDirectory(stem));
+}
+
+/// A filesystem that comes and goes under walks: it knows whether it is
+/// mounted, and counts the calls that are in it.
+const Flicker = struct {
+    mounted: std.atomic.Value(bool) = .init(false),
+    inside: std.atomic.Value(i32) = .init(0),
+    /// Calls that came while it was not mounted.
+    wrong: std.atomic.Value(usize) = .init(0),
+    calls: std.atomic.Value(usize) = .init(0),
+
+    const ops: vfs.Ops = .{ .read = read };
+
+    fn read(_: *const vfs.Node, _: u64, _: []u8) usize {
+        return 0;
+    }
+
+    fn enter(self: *Flicker) void {
+        _ = self.inside.fetchAdd(1, .seq_cst);
+        if (!self.mounted.load(.seq_cst)) _ = self.wrong.fetchAdd(1, .monotonic);
+        _ = self.calls.fetchAdd(1, .monotonic);
+    }
+
+    fn leave(self: *Flicker) void {
+        if (!self.mounted.load(.seq_cst)) _ = self.wrong.fetchAdd(1, .monotonic);
+        _ = self.inside.fetchSub(1, .seq_cst);
+    }
+
+    fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, _: []u8) void {
+        const self: *Flicker = @ptrCast(@alignCast(ctx));
+        self.enter();
+        defer self.leave();
+        out.* = .{ .kind = .none };
+        if (std.mem.eql(u8, path, "/d")) out.kind = .directory;
+        if (std.mem.eql(u8, path, "/d/f")) out.* = .{ .kind = .file, .handle = 7 };
+    }
+
+    fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
+        const self: *Flicker = @ptrCast(@alignCast(ctx));
+        self.enter();
+        defer self.leave();
+        if (!std.mem.eql(u8, path, "/d/f")) return null;
+        return .{ .size = 0, .ctx = 7, .ops = &ops };
+    }
+
+    fn nodeOf(ctx: *anyopaque, handle: u64, _: []const u8) ?vfs.Node {
+        const self: *Flicker = @ptrCast(@alignCast(ctx));
+        self.enter();
+        defer self.leave();
+        if (handle != 7) return null;
+        return .{ .size = 0, .ctx = 7, .ops = &ops };
+    }
+
+    fn fs(self: *Flicker) vfs.Fs {
+        return .{ .ctx = self, .lookup = lookup, .what = what, .node_of = nodeOf };
+    }
+};
+
+/// A root with the directory `/mnt` and nothing else, for several threads.
+const Bare = struct {
+    fn what(_: *anyopaque, path: []const u8, out: *vfs.What, _: []u8) void {
+        out.* = .{ .kind = if (std.mem.eql(u8, path, "/mnt")) .directory else .none };
+    }
+
+    fn lookup(_: *anyopaque, _: []const u8) ?vfs.Node {
+        return null;
+    }
+
+    var it: u8 = 0;
+
+    fn fs() vfs.Fs {
+        return .{ .ctx = &it, .lookup = lookup, .what = what };
+    }
+};
+
+threadlocal var stripe: usize = 0;
+
+fn stripeOfThread() usize {
+    return stripe;
+}
+
+test "mounts: a filesystem is never called once it is unmounted, under walks from several threads" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    vfs.useStripes(stripeOfThread);
+    defer vfs.useStripes(null);
+    var flicker: Flicker = .{};
+    vfs.mountRoot(Bare.fs());
+
+    const Walker = struct {
+        fn run(id: usize, stop: *std.atomic.Value(bool), found: *std.atomic.Value(usize), bad: *std.atomic.Value(usize)) void {
+            stripe = id;
+            var out: [64]u8 = undefined;
+            var scratch: [64]u8 = undefined;
+            var w: vfs.Walked = undefined;
+            while (!stop.load(.acquire)) {
+                const text = vfs.walk(&out, &scratch, "/mnt/d/f", true, null, &w) catch {
+                    _ = bad.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                // What the walk says is one of the two things the path
+                // can be: the mount's file, or nothing (the root's /mnt
+                // is empty).
+                if (w.kind != .file and w.kind != .none) _ = bad.fetchAdd(1, .monotonic);
+                if (vfs.lookupWalked(text, &w)) |node| {
+                    if (node.ctx != 7) _ = bad.fetchAdd(1, .monotonic);
+                    _ = found.fetchAdd(1, .monotonic);
+                }
+                // The calls that take a path, too.
+                if (vfs.lookup("/mnt/d/f")) |node| {
+                    if (node.ctx != 7) _ = bad.fetchAdd(1, .monotonic);
+                }
+                _ = vfs.isDirectory("/mnt/d");
+                _ = vfs.kindOf("/mnt");
+            }
+        }
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var found: std.atomic.Value(usize) = .init(0);
+    var bad: std.atomic.Value(usize) = .init(0);
+    var walkers: [4]std.Thread = undefined;
+    for (&walkers, 1..) |*t, i| t.* = try std.Thread.spawn(.{}, Walker.run, .{ i, &stop, &found, &bad });
+
+    var unmounted: usize = 0;
+    var busy: usize = 0;
+    var round: usize = 0;
+    while (round < 20000 or unmounted < 200 or found.load(.monotonic) < 200) : (round += 1) {
+        if (round > 5_000_000) break;
+        flicker.mounted.store(true, .seq_cst);
+        try vfs.mount("/mnt", flicker.fs());
+        if (round % 8 == 0) std.Thread.yield() catch {};
+        while (true) {
+            if (vfs.unmount("/mnt")) |_| break else |e| {
+                try expectEqual(error.Busy, e);
+                busy += 1;
+            }
+        }
+        // Out of the table: no call is in it, and none comes.
+        if (flicker.inside.load(.seq_cst) != 0) _ = flicker.wrong.fetchAdd(1, .monotonic);
+        flicker.mounted.store(false, .seq_cst);
+        unmounted += 1;
+    }
+    stop.store(true, .release);
+    for (walkers) |t| t.join();
+    try expectEqual(@as(usize, 0), flicker.wrong.load(.acquire));
+    try expectEqual(@as(usize, 0), bad.load(.acquire));
+    // The walks did reach the filesystem while it was mounted.
+    try expect(flicker.calls.load(.acquire) > 0 and found.load(.acquire) > 0);
+    // Every hold was let go: the root can be replaced, which waits for that.
+    vfs.mountRoot(Bare.fs());
+}
