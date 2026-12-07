@@ -612,8 +612,12 @@ and its notes, is this file at the tag `v0.1.0`
   `tar`), the helpers it forks and their pipes, its locks (`fcntl`), the
   user `_apt` it downloads as, its HTTPS method and signature check; a
   `policy-rc.d` that starts no service. Needs the state over the whole
-  tree and `chroot` (the views that move). `tools/add-glibc`'s list goes
-  when the tree replaces it.
+  tree; not `chroot`, which `dpkg` calls only when given another root.
+  `tools/add-glibc`'s list goes when the tree replaces it.
+  - Decided 2026-12-07: as early as it can be, so that fetching,
+    installing and running real packages is what tests the system: the
+    state over the whole tree first, then this as user 0 (who may
+    install comes with the profiles), then the minimal ISO.
   - Decided 2026-12-07: Debian is the one source of packages, for the
     desktop too (weighed against Arch with the AUR, which needs a
     toolchain, `fakeroot` and `sudo` on MyOS and follows no release, and
