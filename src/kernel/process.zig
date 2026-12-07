@@ -2227,9 +2227,9 @@ pub fn growFiles(p: *Process, slots: usize) bool {
 }
 
 /// The file at the absolute path `path`, symbolic links followed: what
-/// `/bin/sh` or `/lib64/ld-linux-x86-64.so.2` is. Released with
-/// `vfs.release`. `error.FileNotFound`, `error.NameTooLong`,
-/// `error.OutOfMemory`.
+/// `/bin/sh` or `/lib64/ld-linux-x86-64.so.2` is, as the calling
+/// process's view shows it (`view.zig`). Released with `vfs.release`.
+/// `error.FileNotFound`, `error.NameTooLong`, `error.OutOfMemory`.
 pub fn lookupFollowing(path: []const u8) !vfs.Node {
     const storage = try heap.allocator.alloc(u8, 3 * abi.PATH_MAX);
     defer heap.allocator.free(storage);
@@ -2245,10 +2245,11 @@ pub fn lookupFollowing(path: []const u8) !vfs.Node {
     return vfs.lookupWalked(followed, &walked) orelse error.FileNotFound;
 }
 
-/// What `vfs.walk` asks of the view `v` (null: nothing).
+/// What `vfs.walk` asks of the view `v` (null: nothing), and where it
+/// shows its paths.
 pub fn viewCheck(v: ?*const kview.View) ?vfs.Allowed {
     const view = v orelse return null;
-    return .{ .ctx = view, .allows = struct {
+    return .{ .ctx = view, .moves = view.moves, .allows = struct {
         fn f(ctx: *const anyopaque, path: []const u8) bool {
             return kview.sees(@ptrCast(@alignCast(ctx)), path);
         }
@@ -2315,6 +2316,27 @@ pub fn setView(p: *Process, paths: []const []const u8) kview.Error!void {
     // at it now is safe; the process's own reference is the new one's.
     @atomicStore(?*kview.View, &p.view, new, .release);
     if (old) |o| kview.release(o);
+}
+
+/// Give `p` the view `new`, made from `old` (`view.move`: one that moves),
+/// if `old` is still its view; false, and `new` let go of, if another
+/// thread changed it meanwhile (the caller makes it again from the one
+/// there now).
+pub fn swapView(p: *Process, old: ?*kview.View, new: *kview.View) bool {
+    const swapped = blk: {
+        const held = p.files_lock.acquire();
+        defer p.files_lock.release(held);
+        if (p.view != old) break :blk false;
+        // As `setView`: the old one stays, kept by the new.
+        @atomicStore(?*kview.View, &p.view, new, .release);
+        break :blk true;
+    };
+    if (!swapped) {
+        kview.release(new);
+        return false;
+    }
+    if (old) |o| kview.release(o);
+    return true;
 }
 
 /// Narrow `p`'s network grant to `rules`: `error.Wider` if that would
@@ -2589,22 +2611,27 @@ fn checkExecutable(node: *const vfs.Node) error{AccessDenied}!void {
 /// handlers go back to the default (ignored signals stay ignored), the
 /// alternate stack, FS and GS base and extended state are cleared, and a
 /// parent waiting in `vfork` goes on.
-pub fn execve(frame: *arch_syscall.Frame, path: []const u8, name: []const u8, argv: []const []const u8, envp: []const []const u8) ExecError!void {
+///
+/// `path` is the path walked (where the file is, links followed);
+/// `shown` is it as the process's view shows it (`view.zig`), which is
+/// what the program is told (a script's argument, `AT_EXECFN`). The
+/// paths an interpreter is named by are read in the view.
+pub fn execve(frame: *arch_syscall.Frame, path: []const u8, shown: []const u8, name: []const u8, argv: []const []const u8, envp: []const []const u8) ExecError!void {
     const me = thread.current();
     const p = me.process.?;
-    const file = readProgram(path, argv) catch |e| return e;
+    const file = readProgram(path, shown, argv) catch |e| return e;
     defer heap.allocator.free(file.image);
     defer if (file.argv_storage) |a| heap.allocator.free(a);
     defer if (file.argv) |a| heap.allocator.free(a);
-    return loadAndRun(frame, p, me, &file, path, name, argv, envp);
+    return loadAndRun(frame, p, me, &file, path, shown, name, argv, envp);
 }
 
 /// `execve` once the program is read: built into an image and run. Not
 /// inlined: the image is large, and `execve`'s frame is on the stack while
 /// the program is looked up (deep, through links and the image's tar).
-noinline fn loadAndRun(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread, file: *const ProgramFile, path: []const u8, name: []const u8, argv: []const []const u8, envp: []const []const u8) ExecError!void {
+noinline fn loadAndRun(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread, file: *const ProgramFile, path: []const u8, shown: []const u8, name: []const u8, argv: []const []const u8, envp: []const []const u8) ExecError!void {
     const run_argv = if (file.argv) |a| a else argv;
-    const run_path = file.run_path orelse path;
+    const run_path = file.run_path orelse shown;
 
     // The interpreter read now, in this frame, not under `buildImage`'s.
     const interp_image = readInterpreterOf(file.image, p.limits) catch |e| return switch (e) {
@@ -2797,11 +2824,12 @@ const ProgramFile = struct {
 /// Read the program at `path`. A script (`#!interpreter [argument]` on
 /// its first line, at most 256 bytes) is read as its interpreter, whose
 /// arguments are the interpreter, the argument if there is one, the
-/// script's path, and then `argv` from its second on, as on Linux.
-fn readProgram(path: []const u8, argv: []const []const u8) ExecError!ProgramFile {
-    const first = readWhole(path) catch |e| return e;
+/// script's path as the view shows it (`shown`), and then `argv` from its
+/// second on, as on Linux. `path` is walked already (`execve`).
+fn readProgram(path: []const u8, shown: []const u8, argv: []const []const u8) ExecError!ProgramFile {
+    const first = readFile(vfs.lookup(path) orelse return error.FileNotFound) catch |e| return e;
     if (first.len < 2 or first[0] != '#' or first[1] != '!') return .{ .image = first };
-    return readScript(first, path, argv);
+    return readScript(first, shown, argv);
 }
 
 /// `readProgram` for a script (`first` starts with `#!`), which it frees.
@@ -2859,12 +2887,18 @@ noinline fn scriptArgs(image: []u8, storage: []u8, interp_len: usize, arg_len: u
     return .{ .image = image, .run_path = storage[0..interp_len], .argv = list, .argv_storage = storage };
 }
 
-/// The whole file at `path`, symbolic links followed, on the heap.
+/// The whole file at `path` (as the calling process's view shows it),
+/// symbolic links followed, on the heap.
 fn readWhole(path: []const u8) ExecError![]u8 {
-    const node = lookupFollowing(path) catch |e| return switch (e) {
+    return readFile(lookupFollowing(path) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.FileNotFound,
-    };
+    });
+}
+
+/// The whole file of `node`, which it releases, on the heap, if it may
+/// be run.
+fn readFile(node: vfs.Node) ExecError![]u8 {
     defer vfs.release(&node);
     try checkExecutable(&node);
     const size = vfs.sizeOf(&node);

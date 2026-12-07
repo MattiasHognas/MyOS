@@ -419,10 +419,12 @@ the harness says what a switch costs.
 The "Where MyOS stands" paragraphs above describe 2026-11-27. Since then:
 
 1. **Built:** per-process views (paths, and the abstract socket names a
-   view may bind), rights on descriptors, the network grant (per process
+   view may bind; views that move too: a directory shown as `/`, others
+   at other places, by `chroot`, `pivot_root` and `myos_view_move`),
+   rights on descriptors, the network grant (per process
    and carried by a socket), user identities as a compatibility layer
    bound to views. **Open:** profiles applied by the launcher, Landlock
-   and seccomp onto views and rights, views that move (the roadmap's
+   and seccomp onto views and rights, mounts into one view (the roadmap's
    Views, rights and profiles).
 2. **Built:** per-object wait lists with `epoll` on them, virtio-net, a TCP
    of MyOS's own tested with packetdrill-language scripts and fuzzing

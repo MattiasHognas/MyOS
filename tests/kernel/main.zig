@@ -1534,6 +1534,18 @@ fn views() TestError!void {
     try expectFootprint(memory);
 }
 
+/// Views that move from ring 3 (`chroot`, `pivot_root`, `myos_view_move`),
+/// two copies at once; nothing left behind.
+fn viewMoves() TestError!void {
+    _ = helpers.runProgram("/test/moves"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/moves") orelse return error.Failed;
+    if (code != 0) report("/test/moves failed check", code);
+    try check(code == 0);
+    try check(helpers.runPair("/test/moves"));
+    try expectFootprint(memory);
+}
+
 /// Views and abstract Unix-domain names from ring 3, two copies at once;
 /// nothing left behind (a socket lets go of the view it was bound in).
 fn viewAbstractNames() TestError!void {
@@ -4556,6 +4568,7 @@ fn runCases() noreturn {
         .{ .name = "path walk: chains of links and the limit of them, loops, links and .. across a mount point, a view asked of every part", .func = pathWalks },
         .{ .name = "path walk: a filesystem mounted and unmounted under walks on several CPUs is never called once it is unmounted", .func = pathWalkMounts },
         .{ .name = "views: what is outside not there in any call that names a path, no way out by .. or links, only narrowed, inherited (ring 3)", .func = views },
+        .{ .name = "views that move: chroot, pivot_root and myos_view_move show a directory as /, in every call that takes or gives back a path; only narrowed (ring 3)", .func = viewMoves },
         .{ .name = "views and abstract Unix-domain names: reached only if bound in the same view or a narrower one, bound only if the view lists them, across threads, fork and execve (ring 3)", .func = viewAbstractNames },
         .{ .name = "rights on descriptors: each one stops what it is for, only narrowed, kept by dup, fork, execve and SCM_RIGHTS (ring 3)", .func = rights },
         .{ .name = "users and groups: dropped as a server does, reported, owners of what they make, chown's rules (ring 3)", .func = identities },

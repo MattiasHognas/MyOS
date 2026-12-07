@@ -20,7 +20,7 @@ needed*.
 - Debian's first tree, and `dpkg` and `apt` on it (PROG-9, PROG-1)
 - The minimal ISO (PROG-10)
 - What a Debian userland makes dear: a library's pages shared, and installs as fast as on ext4 (IO-9, FS-7, FS-2)
-- Views that move, and mounts into them (VIEW-4, VIEW-5)
+- Mounts into views, and what views that move still lack (VIEW-5, VIEW-?, VIEW-?)
 - Permissions enforced (VIEW-9, VIEW-7)
 - Profiles, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
 - Rights taken back from a running process (VIEW-2)
@@ -684,7 +684,7 @@ Next free id: VIEW-12
     may start it (by the program's path at `execve`, the kernel or a
     small loader applying it, or a command put in front); who makes the
     session's view, and when (DESK-9's login step).
-  - *Needs* VIEW-4, VIEW-5, VIEW-9. *Done when*: a program started
+  - *Needs* VIEW-5, VIEW-9. *Done when*: a program started
     from a shell with no profile cannot write under `/usr` or read
     another person's home; the same program with a profile that takes
     the network away cannot connect, started by anyone; the ready
@@ -712,49 +712,41 @@ Next free id: VIEW-12
   simple enough: decide which, from the filters real programs install
   (Chromium's, Firefox's, `systemd`'s, OpenSSH's). Which of Landlock's
   versions (its ABI number) is said to programs is decided here too.
-  - *Needs* VIEW-1, VIEW-4. *Done when*: Landlock's own sandboxer
+  - *Needs* VIEW-1. *Done when*: Landlock's own sandboxer
     sample and a program with a seccomp filter (OpenSSH's, or a test of
     MyOS's with the same filter) run confined as on Linux, in QEMU.
-- [ ] **VIEW-4 Views that move as well as hide**: a directory shown at another
-  path, or as `/` (`chroot`, `pivot_root`, a container's root), and a
-  filesystem mounted into one view only; paths shown back to the process
-  (`getcwd`, `/proc/self/exe`, `/proc/self/maps`) in its view's terms; with
-  them `chroot` itself.
-  - Decided 2026-11-30: all of it, built together with the profiles,
-    which are what will use it.
-  - Looked at 2026-11-30, not built: what Linux programs call (`chroot`,
-    `pivot_root`, `mount` with `MS_BIND`) and what they then see (`..` at
-    the root stays there, symbolic links read from the new root, `getcwd`
-    and `/proc` links of what lies outside said as Linux says them) are
-    Linux's ABI and settled. Every place that shows a path
-    back (`getcwd`, `/proc/<pid>/{cwd,exe,root,fd,maps,mountinfo}`,
-    `readlink`, inotify, a socket's name) changes with it; one translation
-    in `view.zig` both ways, tested on the host, keeps them agreeing.
-  - Decided 2026-12-07, what programs and launchers see: (1) a launcher
-    composes a view that moves both ways, each only narrowing: a MyOS
-    call taking pairs (path shown, path it is), for launchers and
-    profiles, and Linux's calls acting on the caller's view only (as an
-    unshared mount namespace); (2) the Linux calls keep Linux's `EPERM`
-    without an effective user 0 (`CAP_SYS_CHROOT`, `CAP_SYS_ADMIN`:
-    programs check it), and the MyOS call narrows for anyone; (3) a
-    process in a view may mount into it only the devices the view was
-    given (they are in `/dev` since 0.1).
-  - The walk is where a view's root and its translation go
-    (`Walk.begin`, `mountAt`, `spliceTarget` in `vfs.zig`). *Done
-    when*: a process whose view shows a directory as `/` sees only it,
-    by every call that takes or gives back a path (the list above), on
-    the host against a model and in QEMU; `chroot` and `pivot_root`
-    behave as Linux's for a program that calls them; `dpkg --root`
-    installs into such a tree.
 - [ ] **VIEW-5 Mounts into per-process views**: mounts are global today, so
   `mount` is only for processes without a view. Decided 2026-11-30: with
-  the views that move. This task is the mount table's side of VIEW-4 (a
-  mount that one view has and others do not, `mount` and `umount2`
-  acting on the caller's view, `/proc/self/mountinfo` saying the
-  view's); what paths look like is VIEW-4's.
-  - *Needs* VIEW-4. *Done when*: a volume mounted by a process in a
+  the views that move. This task is the mount table's side of the views
+  that move (`viewmoves.zig`: a mount that one view has and others do
+  not, `mount` and `umount2` acting on the caller's view,
+  `/proc/self/mountinfo` saying the view's: it is one text for all
+  today, and says the paths where they are).
+  - Decided 2026-12-07: a process in a view may mount into it only the
+    devices the view was given (they are in `/dev` since 0.1).
+  - *Done when*: a volume mounted by a process in a
     view is seen there and nowhere else, and is unmounted when the last
     process of the view ends.
+- [ ] **VIEW-? `mount` with `MS_BIND` and `MS_MOVE` onto the caller's
+  view**: what container runtimes and `unshare -m` do before
+  `pivot_root` (a bind of the new root onto itself, `MS_PRIVATE` on `/`)
+  is `EINVAL` today (and `EPERM` in a view). A bind is a move of the
+  caller's view (`viewmoves.zig`: one more pair, on top), so it needs no
+  mount of the machine's; `unshare(CLONE_NEWNS)` then only says yes,
+  since every view is a namespace of its own already. With VIEW-5,
+  which has the rest of `mount` in a view.
+  - *Done when*: `unshare -m` from util-linux and a container
+    runtime's root setup (bind, `pivot_root(".", ".")`, `umount2(".",
+    MNT_DETACH)`) run in QEMU, and the binds are seen in the caller's
+    view only.
+- [ ] **VIEW-? `dpkg --root` into a tree shown as `/`**: `dpkg` runs a
+  package's maintainer scripts in the tree it installs into by `chroot`,
+  which is there (views that move); what is left is to see it work, with
+  what the scripts need of `/dev` and `/proc` in such a tree (see the task
+  under *When needed* below).
+  - *Needs* PROG-1. *Done when*: `dpkg --root` installs a package with
+    maintainer scripts into a tree of its own in QEMU, and the scripts
+    ran inside it.
 - [ ] **VIEW-6 Who may change the machine's network**: now Linux's effective user
   0 on both the socket's opener and the sender, and the network grant's
   `CONFIGURE` rule for a process that has a grant. Options: keep both
@@ -818,6 +810,24 @@ Next free id: VIEW-12
 - [ ] **VIEW-11 A process charged for the kernel memory it causes** beyond its
   pages: its process and thread structures, saved x87/SSE/AVX state,
   open-file records, pipe and socket buffers.
+- [ ] **VIEW-? `/dev` and `/proc` under a `chroot` alone**: the kernel
+  knows `/dev/null`, `/proc` and the rest by their paths where they are,
+  and filesystems keep no device nodes, so a tree shown as `/` by
+  `chroot` has none of them unless a launcher shows them there too
+  (`myos_view_move` with `/dev` and `/proc`, as the QEMU case does).
+  Linux has the nodes in the tree (`debootstrap` makes them) and mounts
+  `/proc` into it. Decide: device nodes in myfs (`mknod`), or the
+  kernel's names found under a view's root as well.
+  - *Done when*: a program in a Debian tree entered with `chroot`
+    alone opens `/dev/null` and reads `/proc/self/maps`.
+- [ ] **VIEW-? The names of a moved place walked once**: in a view that
+  moves, every walk goes through the names of the place a move shows
+  (`/srv/c` for a `chroot` there) before the path's own, one look in the
+  cache each. Measure (the walk's benchmarks with a `chroot`); if it
+  shows, keep the place's entry in the cache with the view and start
+  the walk there (`Walk.begin`).
+  - *Done when*: `stat` in a `chroot` five names deep costs what it
+    costs outside, within the run's noise.
 
 ## Hardening
 

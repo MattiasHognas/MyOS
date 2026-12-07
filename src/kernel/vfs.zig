@@ -17,7 +17,10 @@
 //! points (the walk goes into the mount there), then in the cache, in
 //! the directory the walk stands in: one look a name. A symbolic link is
 //! replaced by its target in the path, and the walk starts again from the
-//! root (at most `MAX_LINKS` times). What the walk came to (the path with
+//! root (at most `MAX_LINKS` times). In a view that moves, the path given
+//! is a shown one, made the path it is before each pass, and a link's
+//! target is read where the view shows it (`viewmoves.zig`,
+//! `Allowed.moves`). What the walk came to (the path with
 //! no link left in it, and what its last name is: `Walked`) is the
 //! caller's for the rest of the call: `kindOfWalked`, `statFile` and
 //! `lookupWalked` take it and walk nothing. The other calls here take a
@@ -61,6 +64,7 @@
 
 const std = @import("std");
 pub const names_core = @import("names_core.zig");
+pub const viewmoves = @import("viewmoves.zig");
 
 /// What can go wrong with a path or a file. `syscall.zig` gives each its
 /// Linux error number.
@@ -954,11 +958,11 @@ const Answer = struct {
 /// be here in three places only: `begin` (where a walk starts, and starts
 /// again after a link: the root), `enter` (into the mount at the path
 /// walked so far, `crossed`) and `stepIn` (a name further in the mount). A view
-/// that shows its paths at another place, or has mounts of its own
-/// (`docs/todo.md`, "Views that move as well as hide"), changes those:
-/// `begin` starts at the view's root (a mount, a directory's entry and
-/// the path inside the mount: what `slot`, `parent` and `skipped` hold),
-/// and `mountAt` looks in the view's mounts.
+/// that shows its paths at other places (`viewmoves.zig`) does not
+/// change those: `walk` makes the shown path the path it is before each
+/// pass (`moveIn`), so the walk goes through the names of the place a
+/// move shows as through any. Mounts of a view's own (`docs/todo.md`,
+/// "Mounts into per-process views") would change `mountAt`.
 const Walk = struct {
     /// The mount the walk is in, held (`leave`); null: in none.
     slot: ?*Slot = null,
@@ -1576,6 +1580,11 @@ pub fn followLinks(out: []u8, scratch: []u8, path: []const u8, follow_last: bool
 pub const Allowed = struct {
     ctx: *const anyopaque,
     allows: *const fn (ctx: *const anyopaque, path: []const u8) bool,
+    /// Where the view shows its paths (`viewmoves.zig`): the path given
+    /// is a shown one, made the path it is before each pass of the walk,
+    /// and a link's target is read as a shown path. None: every path
+    /// where it is. `allows` is asked of the paths they are.
+    moves: []const viewmoves.Move = &.{},
 };
 
 /// `followLinks`, asking `allowed` (if given) about every part of the path
@@ -1611,6 +1620,10 @@ pub const Walked = struct {
 /// directory the walk stands in, and the mount is held once for as long
 /// as the walk is in it. A link replaced by its target starts the walk
 /// again, from the root.
+///
+/// In a view that moves (`Allowed.moves`) `path` is a shown one: each
+/// pass makes it the path it is first, and walks that; a link's target
+/// is read in the shown tree, and what comes back is the path it is.
 pub fn walk(out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allowed: ?Allowed, walked: ?*Walked) (Error || error{Loop})![]const u8 {
     if (walked) |w| w.* = .{};
     if (out.len < path.len) return error.NameTooLong;
@@ -1619,9 +1632,12 @@ pub fn walk(out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allow
     var hops: usize = 0;
     var st: Walk = .{};
     defer st.leave();
+    const moves: []const viewmoves.Move = if (allowed) |a| a.moves else &.{};
+    var moved: viewmoves.Moved = .{};
     // Each pass looks at the parts of the path from the first on, and
     // starts again after replacing a link with its target.
     outer: while (true) {
+        if (moves.len != 0) len = try moveIn(moves, out, len, &moved);
         st.begin(out[0..len]);
         var end: usize = 1;
         while (end < len) {
@@ -1645,7 +1661,7 @@ pub fn walk(out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allow
             if (!follow) break;
             hops += 1;
             if (hops > MAX_LINKS) return error.Loop;
-            len = try spliceTarget(out, scratch, end, len, target_len);
+            len = try spliceTarget(out, scratch, end, len, target_len, if (moves.len != 0) &moved else null);
             continue :outer;
         }
         if (walked) |w| st.tell(w);
@@ -1659,20 +1675,48 @@ pub fn walk(out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allow
 /// the new length. Its own function, not inlined: its temporaries stay
 /// out of the frame that is on the stack while a link is read, which for
 /// a filesystem on a disk is the deepest the kernel's stack goes.
-noinline fn spliceTarget(out: []u8, scratch: []u8, end: usize, len: usize, target_len: usize) Error!usize {
+///
+/// In a view that moves (`moved`: where the pass's path went by), the
+/// directory the link is in is taken as it is shown, and so is what
+/// comes out: the next pass makes it the path it is (`moveIn`).
+noinline fn spliceTarget(out: []u8, scratch: []u8, end: usize, len: usize, target_len: usize, moved: ?*const viewmoves.Moved) Error!usize {
     const dir_end = std.mem.lastIndexOfScalar(u8, out[0..end], '/').?;
-    const base = if (dir_end == 0) "/" else out[0..dir_end];
+    // The directory the link is in: its shown place, if it has one, and
+    // what follows that place in the path.
+    var head: []const u8 = "";
+    var from: usize = 0;
+    if (moved) |m| {
+        // A link in the path a move shows (made since the view was):
+        // what it points to has no meaning in the view.
+        if (end <= m.real_skip) return error.NotFound;
+        head = m.shown;
+        from = m.real_skip;
+    }
+    const tail = out[from..dir_end];
     const rest = out[end..len];
     if (target_len + rest.len > scratch.len) return error.NameTooLong;
     const target = scratch[0..target_len];
     @memcpy(scratch[target.len..][0..rest.len], rest);
     const joined = scratch[0 .. target.len + rest.len];
-    // `normalize` writes `out` while reading `base` from it: the base is
+    // `normalize` writes `out` while reading the base from it: the base is
     // copied first, behind the joined path.
-    if (joined.len + base.len > scratch.len) return error.NameTooLong;
-    @memcpy(scratch[joined.len..][0..base.len], base);
-    const plain = try normalize(out, scratch[joined.len..][0..base.len], if (joined.len == 0) "." else joined);
+    const base_len = head.len + tail.len;
+    if (joined.len + base_len > scratch.len) return error.NameTooLong;
+    const base = scratch[joined.len..][0..base_len];
+    @memcpy(base[0..head.len], head);
+    @memcpy(base[head.len..], tail);
+    const plain = try normalize(out, if (base_len == 0) "/" else base, if (joined.len == 0) "." else joined);
     return plain.len;
+}
+
+/// For `walk` in a view that moves: the shown path in `out[0..len]` made
+/// the path it is (`viewmoves.inPlace`), its new length. A function of
+/// its own, out of the walk's frame.
+noinline fn moveIn(moves: []const viewmoves.Move, out: []u8, len: usize, moved: *viewmoves.Moved) Error!usize {
+    return viewmoves.inPlace(moves, out, len, moved) catch |e| switch (e) {
+        error.NameTooLong => error.NameTooLong,
+        else => error.NotFound,
+    };
 }
 
 /// Make an absolute, normalized path of `path` in `out`: relative to the

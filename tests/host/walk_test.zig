@@ -641,3 +641,137 @@ test "mounts: a filesystem is never called once it is unmounted, under walks fro
     // Every hold was let go: the root can be replaced, which waits for that.
     vfs.mountRoot(Bare.fs());
 }
+
+/// The tree of the test of a view that moves, made under `at` ("" for the
+/// root): a file, links absolute and relative, out and round, one that
+/// loops, and a mount (`other`) with links out of it.
+fn movesTree(at: []const u8, other: *CountFs) !void {
+    var buf: [64]u8 = undefined;
+    const P = struct {
+        fn in(b: []u8, prefix: []const u8, rest: []const u8) []const u8 {
+            return std.fmt.bufPrint(b, "{s}{s}", .{ prefix, rest }) catch unreachable;
+        }
+    };
+    if (at.len != 0) try vfs.mkdir(at);
+    try vfs.mkdir(P.in(&buf, at, "/etc"));
+    _ = try vfs.create(P.in(&buf, at, "/etc/motd"));
+    try vfs.mkdir(P.in(&buf, at, "/d"));
+    try vfs.mkdir(P.in(&buf, at, "/mnt"));
+    try vfs.symlink(P.in(&buf, at, "/abs"), "/etc/motd");
+    try vfs.symlink(P.in(&buf, at, "/d/rel"), "../etc/motd");
+    try vfs.symlink(P.in(&buf, at, "/d/up"), "../../../../outside");
+    try vfs.symlink(P.in(&buf, at, "/d/dotdot"), "..");
+    try vfs.symlink(P.in(&buf, at, "/loop"), "/loop");
+    try other.ram.mkdir("/in");
+    other.ram.release(try other.ram.create("/in/file"));
+    try other.ram.symlink("/in/back", "/etc/motd");
+    try other.ram.symlink("/in/top", "../../..");
+    try vfs.mount(P.in(&buf, at, "/mnt"), other.fs(true));
+}
+
+/// What a walk came to: its path and what it names, or its error.
+const Came = struct {
+    text: [64]u8 = undefined,
+    len: usize = 0,
+    kind: names.Kind = .unknown,
+    failed: ?anyerror = null,
+};
+
+const moves_paths = [_]struct { []const u8, bool }{
+    .{ "/", true },
+    .{ "/etc/motd", true },
+    .{ "/abs", true },
+    .{ "/abs", false },
+    .{ "/d/rel", true },
+    .{ "/d/up", true },
+    .{ "/d/dotdot/etc/motd", true },
+    .{ "/loop", true },
+    .{ "/mnt/in/file", true },
+    .{ "/mnt/in/back", true },
+    .{ "/mnt/in/top/etc/motd", true },
+    .{ "/outside", true },
+    .{ "/nothing/here", true },
+};
+
+fn walkCame(path: []const u8, follow_last: bool, allowed: ?vfs.Allowed) Came {
+    var c: Came = .{};
+    var w: vfs.Walked = undefined;
+    const text = vfs.walk(&out_buf, &scratch_buf, path, follow_last, allowed, &w) catch |e| {
+        c.failed = e;
+        return c;
+    };
+    @memcpy(c.text[0..text.len], text);
+    c.len = text.len;
+    c.kind = w.kind;
+    return c;
+}
+
+test "path walk in a view that moves: as the same tree mounted at the root" {
+    // The model: the tree is the root.
+    var model: [moves_paths.len]Came = undefined;
+    {
+        var u: Using = undefined;
+        try u.start();
+        defer u.done();
+        var root = CountFs.init();
+        defer root.deinit();
+        var other = CountFs.init();
+        defer other.deinit();
+        vfs.mountRoot(root.fs(true));
+        try movesTree("", &other);
+        for (moves_paths, &model) |p, *c| c.* = walkCame(p[0], p[1], null);
+    }
+    // The same tree at `/j`, shown as `/`, with what lies outside it there
+    // to be found if anything led out.
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root = CountFs.init();
+    defer root.deinit();
+    var other = CountFs.init();
+    defer other.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/etc");
+    _ = try vfs.create("/etc/motd");
+    _ = try vfs.create("/outside");
+    try movesTree("/j", &other);
+    const View = struct {
+        fn allows(_: *const anyopaque, path: []const u8) bool {
+            return vfs.viewmoves.within(path, "/j") or vfs.viewmoves.within("/j", path);
+        }
+    };
+    const moves = [_]vfs.viewmoves.Move{.{ .shown = "/", .real = "/j" }};
+    const view: vfs.Allowed = .{ .ctx = &u, .allows = View.allows, .moves = &moves };
+    // Cold and warm alike.
+    for (0..2) |_| {
+        for (moves_paths, model) |p, want| {
+            const got = walkCame(p[0], p[1], view);
+            if (want.failed) |e| {
+                try expectEqual(e, got.failed.?);
+                continue;
+            }
+            try expect(got.failed == null);
+            var expected: [80]u8 = undefined;
+            const shown = want.text[0..want.len];
+            const path = if (shown.len == 1) "/j" else try std.fmt.bufPrint(&expected, "/j{s}", .{shown});
+            try expectEqualStrings(path, got.text[0..got.len]);
+            try expectEqual(want.kind, got.kind);
+        }
+    }
+    // The model saw the file the links lead to, and nothing outside.
+    try expect(model[2].kind == .file and model[11].kind == .none);
+    // A link in the path a move shows (made after the view was): not
+    // followed.
+    const through = [_]vfs.viewmoves.Move{.{ .shown = "/", .real = "/j/d/dotdot" }};
+    const linked: vfs.Allowed = .{ .ctx = &u, .allows = View.allows, .moves = &through };
+    try expectError(error.NotFound, vfs.walk(&out_buf, &scratch_buf, "/etc", true, linked, null));
+    // A move elsewhere, over the root: a path goes by the longest.
+    const over = [_]vfs.viewmoves.Move{ .{ .shown = "/", .real = "/j" }, .{ .shown = "/host", .real = "/" } };
+    const both: vfs.Allowed = .{ .ctx = &u, .allows = struct {
+        fn f(_: *const anyopaque, _: []const u8) bool {
+            return true;
+        }
+    }.f, .moves = &over };
+    try expectEqualStrings("/outside", try vfs.walk(&out_buf, &scratch_buf, "/host/outside", true, both, null));
+    try expectEqualStrings("/j/etc/motd", try vfs.walk(&out_buf, &scratch_buf, "/host/j/abs", true, both, null));
+}
