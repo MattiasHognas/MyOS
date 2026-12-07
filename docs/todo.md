@@ -8,12 +8,33 @@ and its notes, is this file at the tag `v0.1.0`
 (`git show v0.1.0:docs/todo.md`), which is where the old milestone numbers
 (2.9, 11.4, 12.0, ...) in commits and code comments point.
 
+## Next
+
+The order of the work that has one, first at the top. A line is a task's
+title as it stands in its area, and nothing more: the task itself is
+there. A task not named here has no place yet.
+
+- A path walked once a system call ([storage](#storage-and-filesystems))
+- The state over the image as overlayfs has it ([storage](#storage-and-filesystems))
+- `dpkg` and `apt` on a running MyOS, to the minimal ISO ([programs](#programs-and-compatibility))
+- Views that move as well as hide, with Mounts into per-process views ([views](#views-rights-and-profiles))
+- Profiles applied from outside, with Who may install ([views](#views-rights-and-profiles))
+- Rights taken back from a running process ([views](#views-rights-and-profiles))
+- The groundwork: The framebuffer mapped write-combining, A KMS core with Linux's uAPI, Input devices as evdev ([desktop](#desktop))
+- **Stop: the owner is asked before the first desktop is begun.**
+- A first desktop, without a GPU, to the desktop ISO ([desktop](#desktop); EROFS: compressed files with it, [storage](#storage-and-filesystems))
+- Wi-Fi ([hardware](#hardware-and-platform))
+
+Beside these, whenever the owner is at the test machine: A Realtek
+RTL8125, then A first boot on a real machine
+([hardware](#hardware-and-platform)).
+
 ## How this file is kept
 
 - **By area, not by milestone.** A task sits under the part of the system
-  it changes. Nothing fixes the order the work comes; tasks are taken as
-  they seem most important, and nothing elsewhere points at an item by its
-  place. A finished item is taken out of its area.
+  it changes. The order of the work is [Next](#next) and nowhere else: a
+  list of titles, so a task is written in one place only. A finished item
+  is taken out of its area and out of Next.
 - **Two kinds of task in each area.** *Planned*: decided, to be done.
   *When needed*: known and written down, but done only
   when a program, a benchmark or a bug asks for it (corners of exactness
