@@ -592,14 +592,6 @@ and its notes, is this file at the tag `v0.1.0`
 
 *Planned*
 
-- [ ] **The real `curl`** in place of `app/bin/curl.zig` (HTTP/1.0 GETs, no
-  TLS), installed as the C library is (`tools/add-glibc/fetch.sh`:
-  Debian's packages pinned by checksum, outside the repository), with the
-  libraries it names and the CA certificates. Tested against the host's
-  server, over TLS too; what the kernel lacks for it is fixed; then
-  `app/bin/curl.zig` goes. Decide then whether `ping` and `nc` go the same
-  way (`iputils-ping`, `netcat-openbsd`) or stay as tools an image without
-  a C library still has.
 - [ ] **`dpkg` and `apt` on a running MyOS**: Debian's own package
   manager, unmodified, installing onto the state volume through the
   state laid over the whole tree
@@ -614,6 +606,13 @@ and its notes, is this file at the tag `v0.1.0`
   `policy-rc.d` that starts no service. Needs the state over the whole
   tree; not `chroot`, which `dpkg` calls only when given another root.
   `tools/add-glibc`'s list goes when the tree replaces it.
+  - Its first case is the real `curl` (decided 2026-12-07, in place of
+    a task of its own that fetched it by hand): `apt install curl`,
+    then tested against the host's server, over TLS too, with the CA
+    certificates the package brings; then `app/bin/curl.zig` (HTTP/1.0
+    GETs, no TLS) goes. Decide then whether `ping` and `nc` go the same
+    way (`iputils-ping`, `netcat-openbsd`) or stay as tools an image
+    without a C library still has.
   - Decided 2026-12-07: as early as it can be, so that fetching,
     installing and running real packages is what tests the system: the
     state over the whole tree first, then this as user 0 (who may
@@ -704,6 +703,9 @@ and its notes, is this file at the tag `v0.1.0`
   it in CI (Linux has `mac80211_hwsim`; a virtual radio of MyOS's own
   under the same layer), the regulatory domain, and whether the driver
   is in the kernel or a process as the GPU's will be.
+  - Decided 2026-12-07: after the first compositor runs (the minimal
+    ISO and the first desktop come first, in QEMU and on machines with
+    a cable), and before the desktop ISO is given out for laptops.
 
 *When needed*
 
