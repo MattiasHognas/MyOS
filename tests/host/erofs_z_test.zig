@@ -403,7 +403,7 @@ fn ran(dir: std.Io.Dir, argv: []const []const u8, required: bool) !?bool {
     defer gpa.free(r.stderr);
     if (!r.term.success()) {
         if (required)
-            std.debug.print("{s} {s}: failed: {s}\n", .{ argv[0], argv[1], r.stderr });
+            std.debug.print("{s} {s}: failed ({any}): {s}{s}\n", .{ argv[0], argv[1], r.term, r.stdout, r.stderr });
         return false;
     }
     return true;
@@ -473,7 +473,10 @@ test "Linux's mkfs.erofs -zlz4 and -zlz4hc: every file reads back as its source"
             const got = img.contents(path, 4096) catch |e| {
                 // Fragments are refused, and only they.
                 if (e == error.Unsupported and fragments) continue;
-                std.debug.print("{s} {s}: {s}: {s}\n", .{ argv[1], argv[2], path, @errorName(e) });
+                {
+                    const hd_at = std.mem.alignForward(u64, ino.data_at, 8);
+                    std.debug.print("{s} {s}: {s}: {s} (layout {s}, size {d}, map header {x})\n", .{ argv[1], argv[2], path, @errorName(e), @tagName(ino.layout), ino.size, img.bytes[@intCast(hd_at)..][0..8] });
+                }
                 return e;
             };
             defer gpa.free(got);

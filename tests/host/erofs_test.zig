@@ -842,7 +842,7 @@ fn ran(dir: std.Io.Dir, argv: []const []const u8) !bool {
     defer gpa.free(r.stdout);
     defer gpa.free(r.stderr);
     if (!r.term.success()) {
-        std.debug.print("{s} failed:\n{s}{s}\n", .{ argv[0], r.stdout, r.stderr });
+        std.debug.print("{s} failed ({any}):\n{s}{s}\n", .{ argv[0], r.term, r.stdout, r.stderr });
         return error.ToolFailed;
     }
     return true;

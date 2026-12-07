@@ -3641,14 +3641,16 @@ fn erofsCompressed() TestError!void {
     if (index0 % 512 + 8 > 512) return error.Failed; // mkerofs keeps it in one sector here
     const blkaddr = std.mem.readInt(u32, sector[@intCast(index0 % 512 + 4)..][0..4], .little);
     const at = @as(u64, blkaddr) * vol.block_size;
-    const saved = fat_buf[0..4096];
-    dev.read(at / 512, 8, saved) catch return error.Failed;
-    try checkAt(@src(), !std.mem.allEqual(u8, saved, 0));
-    const ff = fat_buf[4096..8192];
+    // (Not in `fat_buf`: `compressedMatches` reads into that.)
+    const saved = root.kernel.heap.allocator.alloc(u8, 8192) catch return error.Failed;
+    defer root.kernel.heap.allocator.free(saved);
+    dev.read(at / 512, 8, saved[0..4096]) catch return error.Failed;
+    try checkAt(@src(), !std.mem.allEqual(u8, saved[0..4096], 0));
+    const ff = saved[4096..8192];
     @memset(ff, 0xFF);
     dev.write(at / 512, 8, ff) catch return error.Failed;
     var restored = false;
-    defer if (!restored) dev.write(at / 512, 8, saved) catch {};
+    defer if (!restored) dev.write(at / 512, 8, saved[0..4096]) catch {};
 
     erofsfs.mount("nvme0n1p3", "/mnt") catch return error.Failed;
     mounted = true;
@@ -3663,7 +3665,7 @@ fn erofsCompressed() TestError!void {
     fatfs.unmount("/mnt") catch return error.Failed;
     mounted = false;
     _ = helpers.page_cache.dropAll();
-    dev.write(at / 512, 8, saved) catch return error.Failed;
+    dev.write(at / 512, 8, saved[0..4096]) catch return error.Failed;
     restored = true;
 
     // Put back: it reads again.
