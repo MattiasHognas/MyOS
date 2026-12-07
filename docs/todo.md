@@ -10,31 +10,43 @@ and its notes, is this file at the tag `v0.1.0`
 
 ## Next
 
-The order of the work that has one, first at the top. A line is a task's
-title as it stands in its area, and nothing more: the task itself is
-there. A task not named here has no place yet.
+The order of the work that has one, first at the top. A line names a
+step and, in parentheses, the tasks it is made of by their ids; the tasks
+themselves are in their areas. A planned task not named here has no
+place yet.
 
-- A path walked once a system call ([storage](#storage-and-filesystems))
-- The state over the image as overlayfs has it ([storage](#storage-and-filesystems))
-- `dpkg` and `apt` on a running MyOS, to the minimal ISO ([programs](#programs-and-compatibility))
-- Views that move as well as hide, with Mounts into per-process views ([views](#views-rights-and-profiles))
-- Profiles applied from outside, with Who may install ([views](#views-rights-and-profiles))
-- Rights taken back from a running process ([views](#views-rights-and-profiles))
-- The groundwork: The framebuffer mapped write-combining, A KMS core with Linux's uAPI, Input devices as evdev ([desktop](#desktop))
+- A path walked once a system call (FS-6)
+- The state over the whole tree (FS-5)
+- `dpkg` and `apt` on a running MyOS, to the minimal ISO (PROG-1)
+- Views that move, and mounts into them (VIEW-4, VIEW-5)
+- Profiles, and the rules they settle (VIEW-1, VIEW-8, VIEW-6, VIEW-7)
+- Rights taken back from a running process (VIEW-2)
+- Linux's self-sandboxing calls (VIEW-3)
+- The desktop's groundwork (DESK-1, DESK-2, DESK-3)
 - **Stop: the owner is asked before the first desktop is begun.**
-- A first desktop, without a GPU, to the desktop ISO ([desktop](#desktop); EROFS: compressed files with it, [storage](#storage-and-filesystems))
-- Wi-Fi ([hardware](#hardware-and-platform))
+- A first desktop, without a GPU (DESK-4, DESK-5, DESK-6, DESK-7, DESK-8)
+- The session and sound (DESK-9, DESK-10, DESK-11, DESK-12, DESK-13)
+- The desktop ISO (PROG-1's second seed, FS-4)
+- Wi-Fi (HW-3)
+- The GPU (DESK-14, DESK-15, DESK-16, DESK-17, DESK-18, DESK-19)
+- MyOS's own compositor (DESK-20, DESK-21, DESK-22)
 
-Beside these, whenever the owner is at the test machine: A Realtek
-RTL8125, then A first boot on a real machine
-([hardware](#hardware-and-platform)).
+Beside these, whenever the owner is at the test machine: the test
+machine's network card, then the first boot on it (HW-1, HW-2).
 
 ## How this file is kept
 
 - **By area, not by milestone.** A task sits under the part of the system
   it changes. The order of the work is [Next](#next) and nowhere else: a
-  list of titles, so a task is written in one place only. A finished item
-  is taken out of its area and out of Next.
+  list of steps naming tasks by id, so a task is written in one place
+  only. A finished item is taken out of its area and out of Next.
+- **Every task has an id**: its area's letters and a number (`FS-6`),
+  at the head of its title. An id is a name and says nothing of order or
+  weight. It is never changed and never given again: a new task takes
+  its area's *Next free id*, written under the area's heading, and that
+  line goes up by one. A task that moves between Planned and When needed
+  keeps its id; one that moves to another area keeps it too. Commits,
+  pull requests and comments may name a task by its id.
 - **Two kinds of task in each area.** *Planned*: decided, to be done.
   *When needed*: known and written down, but done only
   when a program, a benchmark or a bug asks for it (corners of exactness
@@ -63,9 +75,11 @@ RTL8125, then A first boot on a real machine
 
 ## I/O core and the page cache
 
+Next free id: IO-18
+
 *When needed*
 
-- [ ] **A file's pages physically contiguous, as Linux's large folios**:
+- [ ] **IO-1 A file's pages physically contiguous, as Linux's large folios**:
   a cached sequential read is 1.3–1.6 times Linux with one copy (2.2–2.4
   µs a 64 KiB call against 1.4–1.7, 2026-12-02), and 85% of it is the
   copy instruction itself; the same 64 KiB read over and over is as
@@ -79,7 +93,7 @@ RTL8125, then A first boot on a real machine
   spends 28% finding its page (the chain's entry not in the CPU's
   cache), which an entry a run would make rarer.
 
-- [ ] **Reads from the disk by several threads, and FAT32's in
+- [ ] **IO-2 Reads from the disk by several threads, and FAT32's in
   sequence.** Measured 2026-12-01, not looked at yet: two threads reading
   in sequence are slower than four (`native_seq_read_cold` 374–379 µs a
   64 KiB call with 2 copies against 192–206 µs with 4, Linux 70 µs and
@@ -91,79 +105,81 @@ RTL8125, then A first boot on a real machine
   volume's lock. The read-ahead of several sequences, or the I/O threads
   (since 2026-12-01 they wait for no request they could start: measure
   again first).
-- [ ] **Sockets' receives as requests that carry the bytes**: a TCP or
+- [ ] **IO-3 Sockets' receives as requests that carry the bytes**: a TCP or
   Unix-domain `recv` that waits is ended with "something changed" and
   copies itself (`io.waitKillable`), as the terminal's and inotify's do;
   a pipe's and an eventfd's are ended with their bytes. Once a benchmark
   shows the second look, the segment's data handed to the request
   (`MSG_PEEK`, `MSG_WAITALL`, `SO_RCVLOWAT` and the window a read opens
   are what make it more than a copy).
-- [ ] **A page cache's waiter woken only by what it waits for**: a
+- [ ] **IO-4 A page cache's waiter woken only by what it waits for**: a
   thread waiting for a busy page, a request or a page's pins sleeps on
   one queue of the cache's, which every such change wakes
   (`pagecache.Env.busy`); a request's own queue (`io.Queue`) for each.
-- [ ] **NVMe commands a thread waits for on the completion core too**:
+- [ ] **IO-5 NVMe commands a thread waits for on the completion core too**:
   the driver's waiting calls (`nvme.read`, `write`, `flush`, the admin
   commands, the requests the page cache cannot start) still sleep on a
   queue per command ID and watch their own time (`waitFor`, `stalled`);
   a request of their own ended by the interrupt, with the watchdog's
   timeouts, would leave one way.
-- [ ] **Threads of one epoll instance woken one at a time**: a change
+- [ ] **IO-6 Threads of one epoll instance woken one at a time**: a change
   wakes every thread waiting in `epoll_wait` on it; Linux's waits are
   exclusive, and it wakes the next only if events are left.
-- [ ] **Edges as Linux reports them**: MyOS reports a few Linux does not
+- [ ] **IO-7 Edges as Linux reports them**: MyOS reports a few Linux does not
   (an edge-triggered watch on an epoll instance for a change below a
   level-triggered watch already on the ready list; an `EPOLLOUT`-only
   edge-triggered watch on a UDP socket for each datagram that comes).
   Harmless, not exact.
-- [ ] **Pipes writable to `poll` as Linux's are**: writable while one byte
+- [ ] **IO-8 Pipes writable to `poll` as Linux's are**: writable while one byte
   is free, but a write of up to a page (`PIPE_BUF`) needs room for all of
   it, so it can fail with `EAGAIN` while `poll` says writable (Linux's
   pipe has room in pages). For that, every read is an edge for an
   edge-triggered writer; Linux has one only for a read from a full pipe.
-- [ ] **Private mappings of a file on a disk share the cache's pages
+- [ ] **IO-9 Private mappings of a file on a disk share the cache's pages
   until written** (copy-on-write from the cache, as Linux): one copy of a
   library's pages for every process mapping it, and a page past a cut
   taken away (`SIGBUS`). Today each touched page is read into a page of
   the process's own, which stays readable after the file is cut short.
-- [ ] **Faults in a mapped file read ahead by file**, as `read` is: today
+- [ ] **IO-10 Faults in a mapped file read ahead by file**, as `read` is: today
   a fault fills one page, and only the device's own look for sequences
   reads ahead (`pagecache_core.lookAhead`).
-- [ ] **A finer way to find a page's mappings** for write-back and
+- [ ] **IO-11 A finer way to find a page's mappings** for write-back and
   reclaim than visiting every region of every mapper under one mutex
   (`filemap.zig`'s `mappers_lock`): a reverse map or an interval tree per
   object, once a benchmark of many mappers or large mappings shows it.
-- [ ] **Room kept for a page written through a mapping**, and its
+- [ ] **IO-12 Room kept for a page written through a mapping**, and its
   modification time set at that first write (Linux's `page_mkwrite`,
   which gives `SIGBUS` on a full volume): `write` keeps room since the
   writing side (2026-12-01), a mapping's write does not, so a full
   volume is found at its write-back (`ENOSPC` from `msync`, `fsync` and
   `close` then), and its time is that of the write-back.
-- [ ] **Room kept without the volume's mutex**: every `write` to a file
+- [ ] **IO-13 Room kept without the volume's mutex**: every `write` to a file
   on a disk takes it a moment to keep room (`myfsfs.keepRoom`,
   `fatfs.keepRoom`); a count of the volume's, as the finer locking of
   myfs comes ([locking](locking.md), the table of calls).
-- [ ] **The room a myfs page keeps, measured**: two blocks for each page
+- [ ] **IO-14 The room a myfs page keeps, measured**: two blocks for each page
   written and not yet in the volume (`ROOM_PER_PAGE`), which is the
   worst case of the tree; on a volume nearly full each `write` then
   waits for a commit round before `ENOSPC` is sure. Count what the tree
   takes, if a program on a nearly full volume shows it.
-- [ ] **A write through a mapping wakes the committer**, as a `write`
+- [ ] **IO-15 A write through a mapping wakes the committer**, as a `write`
   does: today the commit after it comes once the write-back thread has
   written the page (up to 35 seconds; `persistence.md`, "Mappings").
-- [ ] **An error of a FAT32 file told once to each open file**: FAT32's
+- [ ] **IO-16 An error of a FAT32 file told once to each open file**: FAT32's
   nodes of a file share one `fatfs.File`, so a failed write-back is told
   to every `close` after it, not once to each (as myfs's are).
-- [ ] **A ring interface for I/O**, if one is ever offered (the completion
+- [ ] **IO-17 A ring interface for I/O**, if one is ever offered (the completion
   core is underneath): a few operations, no hidden worker threads, the
   same checks as the ordinary calls (io_uring's record: [beyond
   Linux](design-beyond-linux.md), section 3).
 
 ## Storage and filesystems
 
+Next free id: FS-28
+
 *Planned*
 
-- [ ] **Writing a large file as fast as Linux's ext4**: `native_seq_write`
+- [ ] **FS-1 Writing a large file as fast as Linux's ext4**: `native_seq_write`
   3.7 times Linux with one copy (72.8 µs a 64 KiB call against 19.7 µs)
   and 3.6 with four (235 µs against 65 µs), measured 2026-12-01 after the
   writing side ([development](development.md#storage-against-linux)).
@@ -185,7 +201,7 @@ RTL8125, then A first boot on a real machine
   straight into the pages as a read's does (`uaccess.copyToUserNoFault`
   the other way, a page that faults moved through a buffer at the system
   call), once the lock is not what it costs.
-- [ ] **myfs: many small files written at once; changes in parallel**:
+- [ ] **FS-2 myfs: many small files written at once; changes in parallel**:
   `native_create` 1.53/10.3/14.1 times Linux with 1/2/4 copies (2026-12-01,
   after myfs's locks; 1.34/9.8/18.9 before them, and 5.5 and 11.8 with
   2 and 4 before the writing side), `native_unlink` 1.05/1.85/3.28. A
@@ -206,19 +222,19 @@ RTL8125, then A first boot on a real machine
   `write`, the volume letting one of its 1024 go for each new one past
   that (written back by a syncer).
 
-- [ ] **A and B partitions for the system image**: boot from the one
+- [ ] **FS-3 A and B partitions for the system image**: boot from the one
   marked active; an update writes the other with `tools/mkerofs`'s image
   (checked: the superblock checksum and a digest of the whole image) and
   switches only when it is whole; the previous one kept to go back to.
   How the active one is marked, when a boot counts as good and who may
   update are decided here.
-- [ ] **EROFS: compressed files** (LZ4 first; the layouts
+- [ ] **FS-4 EROFS: compressed files** (LZ4 first; the layouts
   `compressed_full` and `compressed_compact`, compressed tails and
   fragments), tested against `mkfs.erofs -z` images. Today a compressed
   inode is refused (`error.Compressed`, `ENOENT` through the VFS).
   Planned since 2026-12-07: the desktop ISO's seed is such an image in a
   live session ([programs](#programs-and-compatibility)).
-- [ ] **The state over the image as overlayfs has it**: a file of the
+- [ ] **FS-5 The state over the image as overlayfs has it**: a file of the
   image opened to be written copied to the state volume first (copy-up),
   and a name of the image taken away with a mark on the volume (a
   whiteout), so `unlink`, `rmdir` and `rename` of the image's names under
@@ -229,7 +245,7 @@ RTL8125, then A first boot on a real machine
     alone, so that a package manager on the running system writes its
     files to the state volume and the image stays read-only (chosen over
     a root on myfs and over a new image written to the other partition).
-- [ ] **A path walked once a system call.** With the cache of names
+- [ ] **FS-6 A path walked once a system call.** With the cache of names
   (2026-12-01) a `stat` on myfs is 4.1 times Linux's (815 ns),
   `native_lookup` 4.1, `erofs_lookup` 3.1, and part of what is left is
   the VFS's own (in the profile of `erofs_lookup`, `vfs.resolve` is the
@@ -250,7 +266,7 @@ RTL8125, then A first boot on a real machine
 
 *When needed*
 
-- [ ] **myfs's `fsync` as fast as ext4's**: `native_fsync_append` (512
+- [ ] **FS-7 myfs's `fsync` as fast as ext4's**: `native_fsync_append` (512
   bytes appended and synced) 1.46–1.49 ms against ext4's 0.85–0.87 ms
   (1.7 times), and 2.9 ms against 1.9 ms with 4 threads (1.5 times;
   2026-12-01; on 2026-11-30 2.0–2.2 and 2.4–2.8 times). The time was the
@@ -260,67 +276,67 @@ RTL8125, then A first boot on a real machine
   superblock with FUA instead of a second flush where the device has it,
   and commits of several threads joined (group commit). (myfs commits the
   whole volume and copies data on write; ext4 journals metadata only.)
-- [ ] **Where the tail of myfs's `create` comes from**: 97 µs on average
+- [ ] **FS-8 Where the tail of myfs's `create` comes from**: 97 µs on average
   with a 99th percentile of 22 µs, so a few take milliseconds (a commit
   every 8 MiB, or write-back, under the volume's lock; 2026-11-30).
   Smaller on 2026-12-01: 10.2–10.7 µs on average, 9.9–10.0 µs at the 99th
   percentile; `native_create` is 3.2–3.6 times ext4's with one copy.
-- [ ] **myfs's free-space bitmaps read as needed**, through the page
+- [ ] **FS-9 myfs's free-space bitmaps read as needed**, through the page
   cache, not whole into memory at mount (two bitmaps of a bit per block:
   2 × 3.2 MiB for 100 GiB).
-- [ ] **myfs: a block written merged with the extent after it too**, not
+- [ ] **FS-10 myfs: a block written merged with the extent after it too**, not
   only the one before (a file written backwards gets an extent per block).
-- [ ] **myfs: `fallocate` that reserves blocks** (today it makes the file
+- [ ] **FS-11 myfs: `fallocate` that reserves blocks** (today it makes the file
   longer, sparse), and `FALLOC_FL_PUNCH_HOLE`.
-- [ ] **`syncfs` of one filesystem**, returning its error (it is `sync`
+- [ ] **FS-12 `syncfs` of one filesystem**, returning its error (it is `sync`
   today, and returns 0).
-- [ ] **Access times on myfs** (`relatime`): reads do not change them.
-- [ ] **myfs, later, once it is right**: snapshots (nearly free with
+- [ ] **FS-13 Access times on myfs** (`relatime`): reads do not change them.
+- [ ] **FS-14 myfs, later, once it is right**: snapshots (nearly free with
   copy-on-write, through an interface of MyOS's own), clones (`FICLONE`,
   which .NET's `File.Copy` tries first), compression.
-- [ ] **EROFS: lookups without the volume's mutex.** The volume never
+- [ ] **FS-15 EROFS: lookups without the volume's mutex.** The volume never
   changes, yet each call into it takes turns at one mutex: `erofs_lookup`
   is 6.6–7.5 times Linux with one copy and 73–84 times with 4
   (2026-12-01); 3.7 and 9.1 since the VFS's cache of names, which
   leaves one turn a lookup (`erofsfs.nodeOf`, reading the inode). Readers
   of an image need no lock against each other beyond the caches they
   share (`erofsfs.zig`).
-- [ ] **The filesystem in memory: a file found without a scan.**
+- [ ] **FS-16 The filesystem in memory: a file found without a scan.**
   `ramfs` keeps its entries in one list by path and looks through it for
   every lookup; under the VFS's cache of names only a file's node is
   asked of it (`tmpfs.lookup`: no handle for `vfs.Fs.node_of`, as a
   file's place in memory may be freed). A table by name, or a handle
   that stays good (a number the file keeps), when a program has many
   files in `/tmp`.
-- [ ] **EROFS: read-ahead by file** (`filemap.Fs.ahead`, as myfs and
+- [ ] **FS-17 EROFS: read-ahead by file** (`filemap.Fs.ahead`, as myfs and
   FAT32 have): `erofs_seq_read_cold` is 4.1–4.3 times Linux (63 µs a
   64 KiB call against 15 µs; myfs's is 1.33) with only the device's own
   look for sequences (2026-12-01).
-- [ ] **EROFS: devices, FIFOs and sockets of an image through the VFS**
+- [ ] **FS-18 EROFS: devices, FIFOs and sockets of an image through the VFS**
   (the reader reads them; the VFS has no nodes for them outside `/dev`),
   and `EIO` rather than `ENOENT` for a file of a damaged or compressed
   image.
-- [ ] **Mounted volumes in `/proc/mounts` and `/proc/self/mountinfo`**
+- [ ] **FS-19 Mounted volumes in `/proc/mounts` and `/proc/self/mountinfo`**
   (FAT32's are missing; `statfs` reports them).
-- [ ] **`umount2` as Linux's**: `EBUSY` for a working directory or an open
+- [ ] **FS-20 `umount2` as Linux's**: `EBUSY` for a working directory or an open
   directory on the volume (only open files make it busy today), and
   `MNT_DETACH`.
-- [ ] **FAT32: `EIO` for read errors** through `sendfile`,
+- [ ] **FS-21 FAT32: `EIO` for read errors** through `sendfile`,
   `copy_file_range` and `execve`, and for a damaged directory (a lookup
   says `ENOENT`, a listing ends).
-- [ ] **FAT32: `MAP_SHARED` that may write** (`EACCES` today), through the
+- [ ] **FS-22 FAT32: `MAP_SHARED` that may write** (`EACCES` today), through the
   page cache as myfs's (`filemap.zig`: an object per file in `fatfs.zig`'s
   `File`; its dirty pages written back before a FAT commit).
-- [ ] **FAT32: times**: a directory's change time kept when entries in it
+- [ ] **FS-23 FAT32: times**: a directory's change time kept when entries in it
   change, access dates on reads, directory times in `stat` (today as with
   `noatime`, and a directory keeps the time it was made).
-- [ ] **FAT32: names ending in a dot or a space** taken as Linux's `vfat`
+- [ ] **FS-24 FAT32: names ending in a dot or a space** taken as Linux's `vfat`
   takes them (the dots and spaces dropped); refused with `EINVAL` today.
-- [ ] **FAT32's `fsync`**: `vfat_fsync_append` 1.33 ms against Linux's
+- [ ] **FS-25 FAT32's `fsync`**: `vfat_fsync_append` 1.33 ms against Linux's
   0.76 ms, 1.75 times, and 1.4–1.5 times with 4 threads (2026-12-01;
   1.5–1.6 on 2026-11-30, when the time was the disk's and write-back went
   a page at a time). Not profiled again.
-- [ ] **FAT32: a page not yet cached filled without the volume's lock
+- [ ] **FS-26 FAT32: a page not yet cached filled without the volume's lock
   held across the read from the disk** (`fatfs.objectRead`): random reads
   from the disk with 4 copies are 4.9–5.0 times Linux (1.1–1.3 with one;
   2026-12-01), each thread's miss waiting for the others'. With 4 copies
@@ -328,7 +344,7 @@ RTL8125, then A first boot on a real machine
   change taking the same lock. myfs's way (2026-12-01: its readers
   share a reader-writer lock, `sync/rwlock.zig`, and fill pages in
   parallel; 4 copies 1.65 times Linux from 5.0) would fit here.
-- [ ] **FAT32: a cached read without the volume's mutex**: every `read`
+- [ ] **FS-27 FAT32: a cached read without the volume's mutex**: every `read`
   takes it to find the file's object (`fatfs.readUser`, `objectFor`),
   so `vfat_rand_read` is 1.26 times Linux with one copy but 2.1–2.4
   with 2 and 4 (2026-12-02), where myfs's, whose open file holds its
@@ -337,9 +353,11 @@ RTL8125, then A first boot on a real machine
 
 ## Networking
 
+Next free id: NET-19
+
 *Planned*
 
-- [ ] **Per-core connection tables**: a connection's work on the CPU its
+- [ ] **NET-1 Per-core connection tables**: a connection's work on the CPU its
   program runs on, from the card's interrupt to the woken thread
   ([beyond Linux](design-beyond-linux.md), decision 2). Needs a virtio-net
   queue pair per CPU (`VIRTIO_NET_F_MQ`, the device's hash steering, an
@@ -350,82 +368,84 @@ RTL8125, then A first boot on a real machine
 
 *When needed*
 
-- [ ] **Segments found without the stack's lock**: `tcp_connect` still
+- [ ] **NET-2 Segments found without the stack's lock**: `tcp_connect` still
   waits for it (5 million times in a run, 6.8 s), as every segment finds
   its connection under it. Locks per bucket of the hash (Linux's
   `ehash_locks`), or lookups without a lock, and the slots and TIME-WAIT
   list per CPU.
-- [ ] **A lock per UDP socket and per listener**, as per TCP connection:
+- [ ] **NET-3 A lock per UDP socket and per listener**, as per TCP connection:
   a datagram is queued, and a listener's queue changed, under the stack's
   lock today.
-- [ ] **TCP: `bind` to port 0 chooses a port at once** (it chooses at
+- [ ] **NET-4 TCP: `bind` to port 0 chooses a port at once** (it chooses at
   `listen` or `connect`; `getsockname` says 0 until then; Linux chooses at
   `bind`).
-- [ ] **TCP: challenge acknowledgments limited in rate** (RFC 5961,
+- [ ] **NET-5 TCP: challenge acknowledgments limited in rate** (RFC 5961,
   section 7; Linux's `tcp_challenge_ack_limit`); every unacceptable
   segment, reset or SYN on an open connection is answered now.
-- [ ] **TCP: a segment with a malformed option** (a length of nothing, an
+- [ ] **NET-6 TCP: a segment with a malformed option** (a length of nothing, an
   MSS of three bytes) is dropped whole; Linux stops reading the options
   there, or passes over the one option. Decide which, with what peers send.
-- [ ] **DHCP: the network told apart when the link comes back**: the
+- [ ] **NET-7 DHCP: the network told apart when the link comes back**: the
   renewal goes to the server of the lease, and on another network nobody
   answers and the old address stays until T1. Detect it as RFC 4436 does
   (an ARP probe of the old gateway) or ask with an INIT-REBOOT broadcast.
-- [ ] **A gateway set by hand outlives a renewal?** Today it is set back
+- [ ] **NET-8 A gateway set by hand outlives a renewal?** Today it is set back
   to the server's router at the next renewal (the lease is kept when only
   the gateway changes). Decide, as on Linux, where the DHCP client's
   routes are its own.
-- [ ] **virtio's `VIRTIO_F_EVENT_IDX` for the receive queue**: the
+- [ ] **NET-9 virtio's `VIRTIO_F_EVENT_IDX` for the receive queue**: the
   no-interrupt flag is a hint a device may ignore; an event index says
   from which buffer on it wants to be told (Linux's driver negotiates it).
-- [ ] **ICMP "time exceeded"** when a datagram whose first fragment came is
+- [ ] **NET-10 ICMP "time exceeded"** when a datagram whose first fragment came is
   given up (RFC 1122, 3.3.2), as Linux does; and an echo request longer
   than a frame answered (the reply would be fragmented; dropped now).
-- [ ] **UDP: multicast, `SO_BROADCAST` that is checked, `connect(AF_UNSPEC)`**
+- [ ] **NET-11 UDP: multicast, `SO_BROADCAST` that is checked, `connect(AF_UNSPEC)`**
   to give a datagram socket's peer up.
-- [ ] **Control messages on a datagram socket**: `IP_PKTINFO`'s
+- [ ] **NET-12 Control messages on a datagram socket**: `IP_PKTINFO`'s
   `ipi_ifindex` on a `sendmsg` is checked, not followed (one card, one
   route); `IP_TTL`, `IP_TOS`, `SO_MARK`, `SCM_TXTIME` are `EINVAL`.
-- [ ] **`SO_LINGER` with a time everywhere Linux waits**: only `close`
+- [ ] **NET-13 `SO_LINGER` with a time everywhere Linux waits**: only `close`
   waits today; not `dup2`/`dup3` over the last descriptor, nor `execve`
   closing it (`O_CLOEXEC`), nor a thread whose call on the socket ends
   after the `close` (Linux: whoever lets go of it last).
-- [ ] **Unix-domain sockets, what is left**: the backlog of a listener
+- [ ] **NET-14 Unix-domain sockets, what is left**: the backlog of a listener
   (a fixed 16), credentials passed (`SCM_CREDENTIALS`, `SO_PASSCRED`),
   `SOCK_SEQPACKET`, a socket's `d_type` in a listing (checked for `stat`
   only); more than 32 descriptors in one message (Linux: 253), descriptors
   with more than 64 KiB of a stream in one call, and given to a read that
   only looks (`MSG_PEEK`); a socket passed into its own queue and then
   closed is never freed (Linux collects such rings: `unix_gc`).
-- [ ] **Names**: `/etc/resolv.conf` is not in a listing of `/etc` (it is
+- [ ] **NET-15 Names**: `/etc/resolv.conf` is not in a listing of `/etc` (it is
   made when opened); `/etc/gai.conf` in the image; a name looked up
   through QEMU's name server and the host's (needs the network outside);
   Go's own resolver and .NET's `Dns` class tried; `search` and `domain`
   lines from DHCP's options.
-- [ ] **Interfaces through `ioctl`, what is left**: `SIOCGIFCONF`,
+- [ ] **NET-16 Interfaces through `ioctl`, what is left**: `SIOCGIFCONF`,
   `SIOCETHTOOL` (.NET asks the speed; `ENOTTY` now), and the setting ones
   (`SIOCSIFADDR`, `SIOCSIFNETMASK`, `SIOCSIFFLAGS`, `SIOCADDRT`,
   `SIOCDELRT`) with route netlink's rule.
-- [ ] **Route netlink, what the stack cannot hold yet**: a second address
+- [ ] **NET-17 Route netlink, what the stack cannot hold yet**: a second address
   on the card (`EBUSY`), routes to other networks and a table of them
   (`EOPNOTSUPP`), a route's metric (`RTA_PRIORITY` taken, not kept),
   changing a link (`RTM_NEWLINK`/`RTM_SETLINK`: `ip link set up`, the
   MTU), neighbours (`RTM_GETNEIGH`), IPv6, counters per interface
   (`IFLA_STATS64`: glibc's `ifa_data` is null).
-- [ ] **Netlink between programs** (a message to another socket's port, to
+- [ ] **NET-18 Netlink between programs** (a message to another socket's port, to
   a group) and other netlink families (`NETLINK_KOBJECT_UEVENT`,
   `NETLINK_AUDIT`, ...): `ECONNREFUSED`, `EPERM` and `EPROTONOSUPPORT` now.
 
 ## Memory and scheduling
 
+Next free id: MEM-9
+
 *When needed*
 
-- [ ] **TSC-deadline mode's errata and a way to refuse it**: Linux turns
+- [ ] **MEM-1 TSC-deadline mode's errata and a way to refuse it**: Linux turns
   the mode off on some Intel server CPUs with old microcode (Haswell-X,
   Broadwell-X, Skylake-X: `apic_check_deadline_errata`) and has
   `lapic=notscdeadline`; MyOS trusts CPUID. A list of the same, and a
   kernel option to force count mode, once MyOS runs on such hardware.
-- [ ] **The clock watched after bring-up**: the TSCs are checked as each
+- [ ] **MEM-2 The clock watched after bring-up**: the TSCs are checked as each
   CPU comes up, and KVM's word that it keeps them in step
   (`PVCLOCK_TSC_STABLE_BIT`) is read then (2026-12-01); nothing looks
   again. Linux's clocksource watchdog compares the TSC with the HPET
@@ -435,30 +455,30 @@ RTL8125, then A first boot on a real machine
   TSCs drift: such a watch, and a way to leave the TSC while programs
   read it through the vDSO (`clock.disableTsc` is safe only before any
   has).
-- [ ] **Faults, `mmap` and `munmap` of one process under finer locks**
+- [ ] **MEM-3 Faults, `mmap` and `munmap` of one process under finer locks**
   than one per address space (a lock per region, or per page table as
   CortenMM has: [research](research.md)). After 2026-11-30 the lock's
   waits at 8 CPUs are 1.8 s in a whole run, most in `mmap_churn`, where
   every call of every thread takes it (0.45 of Linux's time anyway).
   `mprotect`, `mremap`, `MAP_FIXED` over a mapping and a shrinking `brk`
   still flush under it.
-- [ ] **Fewer TLB flushes for `madvise(MADV_DONTNEED)`**: 1.3–1.6 times
+- [ ] **MEM-4 Fewer TLB flushes for `madvise(MADV_DONTNEED)`**: 1.3–1.6 times
   Linux's time with 8 threads (2026-11-30; the address-space lock no
   longer in it), and `mmap_churn` with 2 threads at 4 CPUs. Each call
   interrupts the other CPUs that run the process, and a range of 2 MiB
   pages is flushed whole (more than 32 pages: CR3 loaded again) where an
   `invlpg` per 2 MiB page would do. Candidates: flushes by 2 MiB stride,
   AMD's INVLPGB where the CPU has it ([research](research.md)).
-- [ ] **2 MiB pages shared copy-on-write by `fork`** (copied as 512 small
+- [ ] **MEM-5 2 MiB pages shared copy-on-write by `fork`** (copied as 512 small
   pages now).
-- [ ] **The scheduler lock split per CPU** if a benchmark with more than
+- [ ] **MEM-6 The scheduler lock split per CPU** if a benchmark with more than
   8 CPUs shows it (measured 2026-11-28 on 8: 0.03 % of the CPU time
   waited).
-- [ ] **Profile and remove the hot spots the benchmarks show.** A sampling
+- [ ] **MEM-7 Profile and remove the hot spots the benchmarks show.** A sampling
   profiler is in kernels built with `-Dbench` (`profile.zig`,
   `/proc/profile`; `tools/bench/run.sh --only NAME --myos-only` profiles
   one benchmark).
-- [ ] **Known slow paths**, to measure first and fix where a benchmark says
+- [ ] **MEM-8 Known slow paths**, to measure first and fix where a benchmark says
   so:
   - `read`/`write` of files in memory bounce every 256 bytes through a
     kernel stack buffer, and `write` goes through the formatter as well.
@@ -487,9 +507,11 @@ RTL8125, then A first boot on a real machine
 
 ## Views, rights and profiles
 
+Next free id: VIEW-12
+
 *Planned* (with the desktop's groundwork; [beyond Linux](design-beyond-linux.md), decision 1)
 
-- [ ] **Profiles applied from outside**: a short declaration of a view,
+- [ ] **VIEW-1 Profiles applied from outside**: a short declaration of a view,
   rights, limits, the network grant (`myos_net`: set by the process itself
   until then) and the abstract names it may bind (`myos_names`), which the
   launcher applies at `execve` (pledge's vocabulary), with ready ones for
@@ -500,15 +522,15 @@ RTL8125, then A first boot on a real machine
     tagged by the launcher through `security-context-v1`; a render node
     only if the GPU is granted; no input devices) and a "compositor"
     profile (the primary DRM node and the input devices; no network).
-- [ ] **Rights taken back from a running process**: a right on a
+- [ ] **VIEW-2 Rights taken back from a running process**: a right on a
   descriptor that the one who gave it can revoke, so a compositor's
   display and input devices can be taken away at a seat switch (Linux:
   DRM master dropped, `EVIOCREVOKE`), and a grant withdrawn generally.
-- [ ] **Linux's self-sandboxing calls onto views and rights**, for
+- [ ] **VIEW-3 Linux's self-sandboxing calls onto views and rights**, for
   programs that confine themselves: Landlock (`landlock_create_ruleset`
   and the rest) onto views, seccomp filters onto rights. Denials are clean
   errors, never `SIGSYS` unless the filter asks for it.
-- [ ] **Views that move as well as hide**: a directory shown at another
+- [ ] **VIEW-4 Views that move as well as hide**: a directory shown at another
   path, or as `/` (`chroot`, `pivot_root`, a container's root), and a
   filesystem mounted into one view only; paths shown back to the process
   (`getcwd`, `/proc/self/exe`, `/proc/self/maps`) in its view's terms; with
@@ -532,10 +554,10 @@ RTL8125, then A first boot on a real machine
     programs check it), and the MyOS call narrows for anyone; (3) a
     process in a view may mount into it only the devices the view was
     given (they are in `/dev` since 0.1).
-- [ ] **Mounts into per-process views**: mounts are global today, so
+- [ ] **VIEW-5 Mounts into per-process views**: mounts are global today, so
   `mount` is only for processes without a view. Decided 2026-11-30: with
   the views that move.
-- [ ] **Who may change the machine's network**: now Linux's effective user
+- [ ] **VIEW-6 Who may change the machine's network**: now Linux's effective user
   0 on both the socket's opener and the sender, and the network grant's
   `CONFIGURE` rule for a process that has a grant. Options: keep both
   (Linux's rule for programs that check for root, the grant to confine);
@@ -544,12 +566,12 @@ RTL8125, then A first boot on a real machine
   grant. And whether a confined process sees every interface and address
   in the dumps, or only those its grant reaches. Decided 2026-11-30: the
   rule stays until the profiles, which settle it.
-- [ ] **`chown` to a user or group a view does not list**: allowed today
+- [ ] **VIEW-7 `chown` to a user or group a view does not list**: allowed today
   (giving a file away takes no identity, and permissions are not
   enforced). Decide with the enforcement of permissions below:
   recommended `EPERM` then, so a bound server cannot make files that look
   like another user's.
-- [ ] **Who may install**: `apt` and `dpkg` change the whole system, the
+- [ ] **VIEW-8 Who may install**: `apt` and `dpkg` change the whole system, the
   person at the desktop is not user 0, and MyOS has no setuid programs,
   so `sudo`, `su` and polkit's `pkexec` as Debian ships them do nothing.
   Decide and build the way in: a right of a profile ("installer") that a
@@ -558,41 +580,43 @@ RTL8125, then A first boot on a real machine
 
 *When needed*
 
-- [ ] **Permissions enforced between processes**, once there is a reason
+- [ ] **VIEW-9 Permissions enforced between processes**, once there is a reason
   (several people or services on one machine): on top of the identities,
   never in place of views and rights.
-- [ ] **Memory divided between unrelated programs**: accounting per view or
+- [ ] **VIEW-10 Memory divided between unrelated programs**: accounting per view or
   profile (there are no users in the kernel) or per group of processes,
   with a share each cannot exceed. The per-process limits bound one
   program and what it starts; they do not stop it from using up memory
   other programs need.
-- [ ] **A process charged for the kernel memory it causes** beyond its
+- [ ] **VIEW-11 A process charged for the kernel memory it causes** beyond its
   pages: its process and thread structures, saved x87/SSE/AVX state,
   open-file records, pipe and socket buffers.
 
 ## Hardening
 
+Next free id: HARD-7
+
 *Planned*
 
-- [ ] **Spectre beyond bounds-check bypass**: branch target injection
+- [ ] **HARD-1 Spectre beyond bounds-check bypass**: branch target injection
   (retpolines or IBRS, IBPB on process switch, STIBP), return stack
   underflow and the newer ones, decided per CPU from its capability bits
   as for Meltdown. First step, cheap: enhanced IBRS (Intel) or AutoIBRS
   (AMD) at boot where the CPU has it; check the details first (the note in
   [research](research.md) was written from memory).
-- [ ] **LASS where the CPU has it** (linear address space separation): one
+- [ ] **HARD-2 LASS where the CPU has it** (linear address space separation): one
   CR4 bit that makes ring 3 accesses to kernel addresses fault before the
   page walk, closing timing probes of the kernel's layout that KASLR alone
   does not. It reuses `user_copy`'s `stac`/`clac` section. Needs a CPU
   model in QEMU that has it to test ([research](research.md#linear-address-space-separation-lass)).
-- [ ] **The kernel's fixed regions at random addresses** as well as its
+- [ ] **HARD-3 The kernel's fixed regions at random addresses** as well as its
   image: the direct map of physical memory, the heap, the kernel stacks
   and the device window. A leaked pointer into one of them is as good as
   before KASLR.
 
 *When needed, or waiting for something*
 
-- [ ] **Stack protectors in the kernel**, and a crash scenario showing a
+- [ ] **HARD-4 Stack protectors in the kernel**, and a crash scenario showing a
   smashed kernel stack detected. The compiler puts a canary between a
   function's locals and its return address and checks it on return.
   - Waiting for Zig: 0.17 refuses `-fstack-protector` for a target without
@@ -601,19 +625,21 @@ RTL8125, then A first boot on a real machine
   - Ready: the canary from `src/kernel/random.zig`; the compiler's runtime
     provides `__stack_chk_guard` and `__stack_chk_fail`. So it is the
     build option, setting the canary early in boot, and one scenario.
-- [ ] **A FRED entry path** beside the IDT and `syscall` one, once QEMU can
+- [ ] **HARD-5 A FRED entry path** beside the IDT and `syscall` one, once QEMU can
   emulate FRED in CI: entry and return that cannot be caught half-done,
   replacing `swapgs`, the emergency stacks and `sysretq`
   ([research](research.md)).
-- [ ] **Kernel page-table isolation after all?** So that CPUs affected by
+- [ ] **HARD-6 Kernel page-table isolation after all?** So that CPUs affected by
   Meltdown can run untrusted programs (they are refused at boot today:
   [decisions](decisions.md)).
 
 ## Programs and compatibility
 
+Next free id: PROG-9
+
 *Planned*
 
-- [ ] **`dpkg` and `apt` on a running MyOS**: Debian's own package
+- [ ] **PROG-1 `dpkg` and `apt` on a running MyOS**: Debian's own package
   manager, unmodified, installing onto the state volume through the
   state laid over the whole tree
   ([storage](#storage-and-filesystems)), so a program is installed as on
@@ -662,7 +688,7 @@ RTL8125, then A first boot on a real machine
 
 *When needed*
 
-- [ ] **Pseudo-terminals, what is left**: packet mode (`TIOCPKT`, which
+- [ ] **PROG-2 Pseudo-terminals, what is left**: packet mode (`TIOCPKT`, which
   some terminal multiplexers and `ssh` servers use), flow control by
   Ctrl+S and Ctrl+Q (`IXON`), `VMIN` and `VTIME` other than one character
   and no timeout, the other control characters (`VWERASE`, `VLNEXT`,
@@ -671,46 +697,48 @@ RTL8125, then A first boot on a real machine
   the kernel's buffer: `syscall.ptyRead`). And `/proc/self/fd/<n>` as
   links, which glibc's `ttyname` reads first (it finds a pseudo-terminal
   by looking through `/dev/pts` meanwhile).
-- [ ] **`ping` as the real one** (if it stays MyOS's own): goes on until
+- [ ] **PROG-3 `ping` as the real one** (if it stays MyOS's own): goes on until
   interrupted when no count is given (now four), errors that come back
   for a request (ICMP unreachable, time exceeded) shown, `connect` and
   `bind` on the echo socket. And `nc -u` for UDP.
-- [ ] **Other processes' threads**: `tgkill`, `rt_tgsigqueueinfo` and the
+- [ ] **PROG-4 Other processes' threads**: `tgkill`, `rt_tgsigqueueinfo` and the
   `sched_*` calls on a thread of another process, as Linux allows (today
   `ESRCH`: `syscall.zig`, `schedTarget`, `sysTgkill`), within what the
   caller's view lets it see.
-- [ ] **pidfds**: `pidfd_open`, `pidfd_send_signal`, `waitid(P_PIDFD)`
+- [ ] **PROG-5 pidfds**: `pidfd_open`, `pidfd_send_signal`, `waitid(P_PIDFD)`
   and `CLONE_PIDFD`, when a runtime asks (systemd-style supervisors,
   newer glibc's `posix_spawn`).
-- [ ] **Unix-domain autobind**: `bind` with only the family gives an
+- [ ] **PROG-6 Unix-domain autobind**: `bind` with only the family gives an
   abstract name of the kernel's choosing, as Linux does (today `EINVAL`).
 
 *Ideas, not plans* (the native ABI is Linux's, and there is one of it)
 
-- [ ] **A second syscall ABI**: each process carries an ABI tag and the
+- [ ] **PROG-7 A second syscall ABI**: each process carries an ABI tag and the
   dispatcher (`src/kernel/syscall.zig`) picks the table from it, with the
   numbers in a sibling of `src/abi/linux.zig`; the entry path is already
   independent of the ABI. FreeBSD's Linux emulation and WSL1 work so.
-- [ ] **Windows programs**: Windows's stable interface is its DLLs
+- [ ] **PROG-8 Windows programs**: Windows's stable interface is its DLLs
   (`ntdll`, `kernel32`), not its syscall numbers, so this is a PE loader
   plus user-space implementations of those DLLs on the native ABI (what
   Wine does). Not needed for .NET, which runs as a linux-musl build.
 
 ## Hardware and platform
 
+Next free id: HW-10
+
 *Planned* (the first boot on a real machine; decided 2026-12-01)
 
-- [ ] **A Realtek RTL8125**: the test machine's own 2.5 GbE card (Linux's
+- [ ] **HW-1 A Realtek RTL8125**: the test machine's own 2.5 GbE card (Linux's
   `r8169` drives it), under the same interface as virtio-net and the
   e1000e (`netdev`), as a binary of its own through the driver
   interface; QEMU does not emulate it, so it is tried on the machine
   itself. Its Wi-Fi is the task below.
-- [ ] **A first boot on a real machine**: the system from Limine's
+- [ ] **HW-2 A first boot on a real machine**: the system from Limine's
   entry in memory (no partition of its own, no disk written), on a CPU not
   affected by Meltdown; what it finds, what fails, written down, and a
   task for each. Needs the tasks above. Then CPU feature discovery
   checked on it.
-- [ ] **Wi-Fi**: a machine with no cable must reach the network, or it
+- [ ] **HW-3 Wi-Fi**: a machine with no cable must reach the network, or it
   can install nothing. Decided 2026-12-07: planned (it was not). Three
   parts, a stack of their own: the 802.11 layer (stations first:
   scanning, authentication and association, the 4-way handshake's keys,
@@ -730,66 +758,70 @@ RTL8125, then A first boot on a real machine
 
 *When needed*
 
-- [ ] **virtio-net and NVMe as binaries of their own**: both are read
+- [ ] **HW-4 virtio-net and NVMe as binaries of their own**: both are read
   by the in-kernel tests (`tests/kernel/helpers.zig`: statistics, the
   receive thread, the held doorbell), so the driver interface needs a
   way to ask a driver for those first; NVMe also its per-CPU queues
   and block completions.
-- [ ] **The loader picks up every driver in the initrd**: rather than
+- [ ] **HW-5 The loader picks up every driver in the initrd**: rather than
   `main.zig` naming each driver image, the loader enumerates the driver
   images in the initrd (`drivers/*.elf`) and loads each one -- checking
   its descriptor, the interface version and the W^X rules, and refusing
   what does not fit -- so adding a driver is putting its image in the
   folder and nothing more. The e1000e is the first; virtio-net, NVMe
   and the RTL8125 join it as binaries of their own.
-- [ ] **Driver frames named in backtraces**: a loaded driver's symbols
+- [ ] **HW-6 Driver frames named in backtraces**: a loaded driver's symbols
   beside the kernel's (`src/kernel/debug/symbols.zig`), and the stack
   frame check over driver binaries.
-- [ ] **A restart seen coming back**: the `reboot` scenario ends the
+- [ ] **HW-7 A restart seen coming back**: the `reboot` scenario ends the
   machine on the reset request (QEMU runs with `-no-reboot`); a scenario
   without it, with a marker file written before the restart and read
   after, would show the machine come back -- and prove the sync the
   reboot path makes.
-- [ ] **SATA disks (AHCI)** and USB storage: NVMe is the only storage
+- [ ] **HW-8 SATA disks (AHCI)** and USB storage: NVMe is the only storage
   driver.
-- [ ] **NUMA**: nodes told apart (ACPI's SRAT), memory given from the
+- [ ] **HW-9 NUMA**: nodes told apart (ACPI's SRAT), memory given from the
   CPU's own node, and `/sys/devices/system/node` saying so (today one
   node with everything: `procfs.zig`). When a machine with several nodes
   is a target.
 
 ## Testing, CI and observability
 
+Next free id: TEST-7
+
 *When needed*
 
-- [ ] **Kernel cases that count every timer of the kernel**: `kernelStress`
+- [ ] **TEST-1 Kernel cases that count every timer of the kernel**: `kernelStress`
   (check 7) and `timerChecks` (checks 1, 7, 13, 15, 17) compare
   `timer.pending()` with an earlier count, so another part's timer that
   comes or goes meanwhile fails them, as it failed the wait-queue case
   (fixed 2026-12-01 with `timer.pendingOf`). Count only their own timers
   the same way.
-- [ ] **What `check-frames` cannot see**: a function reached only through a
+- [ ] **TEST-2 What `check-frames` cannot see**: a function reached only through a
   pointer in a data table, and assembly that moves RSP by a computed
   amount. Or build with stack probes (`stack_check`), the fallback if a
   function ever needs a larger frame.
-- [ ] **A syscall fuzzer steered by kernel coverage** (the fixed-sequence
+- [ ] **TEST-3 A syscall fuzzer steered by kernel coverage** (the fixed-sequence
   fuzzer stays in CI). Needs coverage instrumentation in the kernel and a
   way to get it out to the fuzzer.
-- [ ] **Linux's own packetdrill scripts** (`tools/testing/selftests/net/packetdrill`,
+- [ ] **TEST-4 Linux's own packetdrill scripts** (`tools/testing/selftests/net/packetdrill`,
   and packetdrill's `gtests`; GPLv2, fetched by hand and kept outside the
   repository) played once through `tests/host/tcp_script.zig`: which pass,
   which need the runner extended (blocking calls on threads, Python in
   `%{ }%`, sysctls, more than one connection), and where MyOS differs;
   what is worth keeping becomes scripts of MyOS's own.
-- [ ] **The ASP.NET Core case run twice and its memory compared**, as the
+- [ ] **TEST-5 The ASP.NET Core case run twice and its memory compared**, as the
   other server cases are, once the .NET runtime starts faster under
   emulation or the watchdog is per case.
-- [ ] **CPU and memory usage statistics, scheduler tracing and kernel
+- [ ] **TEST-6 CPU and memory usage statistics, scheduler tracing and kernel
   profiling** beyond `/proc/syscalls`, `/proc/lockstat`, `schedstat` and
   the `-Dbench` profiler.
 
 ---
 
 ## Desktop
+
+Next free id: DESK-23
 
 As decided on 2026-12-01 ([research](research.md#graphics-and-the-desktop)):
 Wayland is the only display protocol, MyOS's own programs included;
@@ -805,96 +837,96 @@ them, and a graphical terminal runs.
 
 *Groundwork* (with the profiles)
 
-- [ ] **The framebuffer mapped write-combining** (through the PAT), not
+- [ ] **DESK-1 The framebuffer mapped write-combining** (through the PAT), not
   with ordinary caching: the usual setting, and much faster for drawing
   ([research](research.md)).
-- [ ] **A KMS core with Linux's uAPI**: `/dev/dri/card0` with DRM master,
+- [ ] **DESK-2 A KMS core with Linux's uAPI**: `/dev/dri/card0` with DRM master,
   atomic commits and the legacy calls libdrm still uses, dumb buffers,
   `dma-buf` export, `/sys/class/drm`. Its first device the firmware's
   framebuffer (as Linux's `simpledrm`); the kernel still draws a panic
   over whatever the compositor showed. Tested by a program that sets a
   mode and draws, the screen (QEMU's `screendump`) compared with
   reference images.
-- [ ] **Input devices as evdev**: `/dev/input/event*` with the `EVIOC*`
+- [ ] **DESK-3 Input devices as evdev**: `/dev/input/event*` with the `EVIOC*`
   calls libinput uses, `/sys/class/input`; virtio-input first (a
   keyboard and a tablet), a PS/2 mouse beside the keyboard. Tested with
   events injected through QEMU's monitor.
 
 *A first desktop, without a GPU*
 
-- [ ] **The seat and the devices found**: `seatd` and `libudev-zero`,
+- [ ] **DESK-4 The seat and the devices found**: `seatd` and `libudev-zero`,
   unmodified, the devices given to the compositor through its profile,
   and devices coming and going announced as Linux does (a
   `NETLINK_KOBJECT_UEVENT` socket, the `uevent` files).
-- [ ] **Debian's graphical packages installed** as the C library is
+- [ ] **DESK-5 Debian's graphical packages installed** as the C library is
   (`tools/add-glibc/`: pinned by checksum, outside the repository):
   wlroots, sway or labwc, River, foot, fontconfig and fonts.
-- [ ] **sway or labwc running** with foot in it, on the KMS core and
+- [ ] **DESK-6 sway or labwc running** with foot in it, on the KMS core and
   evdev, rendering with pixman. Tested by a scripted Wayland client and
   `screendump`.
-- [ ] **Xwayland** for X11 programs, under Debian's compositors.
-- [ ] **D-Bus**, unmodified, when the first program asks for it.
+- [ ] **DESK-7 Xwayland** for X11 programs, under Debian's compositors.
+- [ ] **DESK-8 D-Bus**, unmodified, when the first program asks for it.
 
 *The session and sound*
 
-- [ ] **A session set up at login**: a login step, `XDG_RUNTIME_DIR`
+- [ ] **DESK-9 A session set up at login**: a login step, `XDG_RUNTIME_DIR`
   (`/run/user/<uid>`, made and removed with the session), the
   environment a compositor and its programs expect, and the `logind`
   interface on D-Bus that programs ask (`org.freedesktop.login1`):
   Debian's `elogind` unmodified if it runs, with `seatd` beside it or in
   its place.
-- [ ] **A session's services started**: Debian's packages ship systemd
+- [ ] **DESK-10 A session's services started**: Debian's packages ship systemd
   user units (PipeWire, the portals) and nothing on MyOS reads them.
   Decide what starts them (init reading the units' few keys, a list in
   the session's profile, or D-Bus activation alone) and build it.
-- [ ] **xdg-desktop-portal** with a backend: the D-Bus interface
+- [ ] **DESK-11 xdg-desktop-portal** with a backend: the D-Bus interface
   programs call for a file chooser, settings, screenshots and screen
   sharing; the chooser behind it is the powerbox below.
-- [ ] **Sound**: a sound device behind ALSA's uAPI (`/dev/snd`, the PCM
+- [ ] **DESK-12 Sound**: a sound device behind ALSA's uAPI (`/dev/snd`, the PCM
   and control calls PipeWire uses), virtio-snd first, then Intel HDA and
   USB audio for a real machine; PipeWire and WirePlumber unmodified on
   it. Tested by a program that plays and QEMU's recording of it.
-- [ ] **The network set from the desktop**: what a panel and programs ask
+- [ ] **DESK-13 The network set from the desktop**: what a panel and programs ask
   about the network over D-Bus (NetworkManager's interface, or a
   smaller service that answers it), over the stack's own netlink.
 
 *The GPU*
 
-- [ ] **virtio-gpu, the display**: its 2D side under the KMS core, with
+- [ ] **DESK-14 virtio-gpu, the display**: its 2D side under the KMS core, with
   several outputs, a size that follows QEMU's window, EDID and hotplug.
-- [ ] **Mesa's CPU renderers for clients** (llvmpipe, lavapipe): GTK4
+- [ ] **DESK-15 Mesa's CPU renderers for clients** (llvmpipe, lavapipe): GTK4
   programs and Ghostty. Find out whether Ghostty's `dma-buf`s need a
   kernel device (Linux's `udmabuf`).
-- [ ] **virtio-gpu, the 3D side**: Linux's `virtgpu` uAPI (about a dozen
+- [ ] **DESK-16 virtio-gpu, the 3D side**: Linux's `virtgpu` uAPI (about a dozen
   ioctls), GEM handles, `dma-buf`, sync objects and `sync_file`s
   (explicit sync first; the implicit side only as far as Mesa needs it),
   so Mesa's virgl, Venus (and Zink on it) and DRM native contexts run
   unmodified. Find out whether CI can test it without a GPU
   (virglrenderer on the host's lavapipe).
-- [ ] **Devices served by processes**: a process given a device's MMIO
+- [ ] **DESK-17 Devices served by processes**: a process given a device's MMIO
   and interrupts, its DMA confined by the IOMMU (VT-d first, which QEMU
   emulates; AMD-Vi), and the ioctls on its device node forwarded to it,
   so programs still see Linux's uAPI. For real GPUs first, and any driver
   after.
-- [ ] **NVIDIA's GPUs from Turing (RTX 20) on**, as such a process: a thin
+- [ ] **DESK-18 NVIDIA's GPUs from Turing (RTX 20) on**, as such a process: a thin
   driver over the GSP firmware (as Linux's Nova; Haiku's port of NVIDIA's
   open kernel module is the other reference), Mesa's NVK on top. Needs a
   machine with such a card to test on.
-- [ ] **GPU memory charged to the process** that made it, and a GPU hang
+- [ ] **DESK-19 GPU memory charged to the process** that made it, and a GPU hang
   reset for the context that caused it.
 
 *MyOS's own compositor*
 
-- [ ] **A compositor of MyOS's own in Zig**, the default once it is
+- [ ] **DESK-20 A compositor of MyOS's own in Zig**, the default once it is
   ready: Wayland to programs, `river-window-management-v1` to window
   managers (River's run on it), Xwayland, its rendering tested on the
   host against reference images. It refuses what a program's profile does
   not allow (screen capture, global grabs, virtual input, surfaces over
   everything) and draws a mark no client can on prompts and the chooser.
-- [ ] **The file chooser as a powerbox**: a trusted chooser that adds the
+- [ ] **DESK-21 The file chooser as a powerbox**: a trusted chooser that adds the
   chosen file to the program's view, through a right only it holds ("add
   to another process's view").
-- [ ] **A launcher, and a simple editor or file viewer**, as the desktop's
+- [ ] **DESK-22 A launcher, and a simple editor or file viewer**, as the desktop's
   first programs of MyOS's own.
 ---
 
