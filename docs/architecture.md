@@ -71,13 +71,17 @@ Limine loads the kernel and the initrd, answers the requests declared in
 
 The normal kernel then puts the system's image and state from the disk in
 place when the command line names them (`root=`, `state=`:
-`src/kernel/fs/sysdisk.zig`), starts `/sbin/init`, which starts the shell,
-and its boot thread retires (`thread.retire`): there is no idle thread.
+`src/kernel/fs/sysdisk.zig`), starts MyOS's `init` from
+`/usr/lib/myos/init` (`init_path` in `src/main.zig`: a path no package of
+Debian's has, so a tree laid over the image cannot change it; `/sbin/init`
+is a name for it), which starts the shell, and its boot thread retires
+(`thread.retire`): there is no idle thread.
 The test kernel runs the test scenario QEMU asked for instead
 ([testing](testing.md)).
 
 The initrd is a tar archive built by `scripts/build.sh`: MyOS's programs in
-`/usr/bin` (`/bin` and `/sbin` are links to it), `/etc/motd`, and `/test/*`
+`/usr/bin` (`/bin` is a link to it) and `init` in `/usr/lib/myos`,
+`/etc/motd`, and `/test/*`
 and `/fixtures/*` in the test image. The programs are ordinary Linux
 programs: `init`, the shell and the commands are built with Zig's standard
 library for `x86_64-linux` (`app/bin/`, sharing `app/util.zig` and
@@ -294,16 +298,20 @@ backtraces, and fault reports. Read: [debugging](debugging.md),
 ## The filesystem layout
 
 Linux's, as the Filesystem Hierarchy Standard has it, in the "merged
-`/usr`" form of Debian, Fedora and Arch: programs built for Linux have
+`/usr`" form of Debian 13: programs built for Linux have
 paths written into them (`/bin/sh`, the loader in `/lib64`, `/etc/...`),
-so MyOS uses those names rather than names of its own.
+so MyOS uses those names rather than names of its own, and Debian's tree
+laid over the image ([filesystem](filesystem.md#the-state-over-the-whole-tree-the-design))
+finds the layout it has.
 
 | Path | Holds |
 | --- | --- |
-| `/usr/bin` | Programs: MyOS's own (`init`, `sh`, `ls`, `cat`, `ps`, ...: `app/bin/`) and installed ones |
+| `/usr/bin` | Programs: MyOS's own (`sh`, `ls`, `cat`, `ps`, ...: `app/bin/`) and installed ones |
+| `/usr/sbin` | The system's programs, as Debian puts them; in the image only `init`, a link to MyOS's |
+| `/usr/lib/myos/init` | MyOS's `init`, which the kernel starts by this path (no package of Debian's has it); `/sbin/init` and `/usr/bin/init` are links to it |
 | `/usr/lib`, `/usr/lib/x86_64-linux-gnu` | Libraries; glibc's in the second, where Debian puts them, with its loader |
 | `/usr/lib64` | The loader's name programs ask for (`ld-linux-x86-64.so.2`), a link into `/usr/lib/x86_64-linux-gnu` |
-| `/bin`, `/sbin`, `/lib`, `/lib64` | Links into `/usr` |
+| `/bin`, `/sbin`, `/lib`, `/lib64` | Links to `usr/bin`, `usr/sbin`, `usr/lib` and `usr/lib64` |
 | `/etc` | Settings |
 | `/home`, `/root` | Users' files |
 | `/opt/<app>` | Self-contained applications, such as a `dotnet publish` folder |

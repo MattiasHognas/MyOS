@@ -16,7 +16,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- The state over the whole tree (FS-33, PROG-13, FS-5, FS-34, FS-35)
+- The state over the whole tree (FS-33, FS-5, FS-34, FS-35)
 - Debian's first tree, and `dpkg` and `apt` on it (PROG-9, PROG-1)
 - The minimal ISO (PROG-10)
 - What a Debian userland makes dear: a library's pages shared, and installs as fast as on ext4 (IO-9, FS-7, FS-2)
@@ -325,11 +325,14 @@ Next free id: FS-40
     tree is there or where Debian has none; and a file of `/etc` the
     kernel makes up today (`/etc/resolv.conf`, NET-15) gives way to a
     real one. The other decisions of that day are in the design.
-  - *Needs* FS-33, PROG-13. *Done when*: under `/usr`, `/etc` and the
+  - *Needs* FS-33. *Done when*: under `/usr`, `/etc` and the
     rest a name of the image can be removed, made again, and renamed
     over, a directory of it removed and made again empty, a file made
     in a directory only the image has, and all of it is as it was left
-    after a restart; the image itself is not written;
+    after a restart; the image itself is not written; the system boots
+    with another program at `/usr/sbin/init` on the state volume, which
+    is not what the kernel starts (until then the "shell" scenario lays
+    it over `/usr/sbin` from `/tmp`: `image_cases.decoyInit`);
     `tests/host/overlay_test.zig` plays the same against a model of one
     tree; the `image` scenario does them on the disk; and
     `erofs_lookup`, `native_lookup` and `native_stat` are measured
@@ -891,24 +894,10 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-14
+Next free id: PROG-15
 
 *Planned*
 
-- [ ] **PROG-13 MyOS's `init` where no package of Debian's is**: the kernel
-  starts `/sbin/init` (`src/main.zig`), and the image has `/sbin` as a
-  link to `usr/bin`; Debian's tree has `/sbin` as a link to `usr/sbin`
-  and an `init` of its own, and the state's name is what is seen (FS-5),
-  so a package could change what the machine starts. The kernel starts
-  MyOS's `init` by a path of MyOS's own under `/usr/lib` (as
-  `/usr/lib/myos/init`), `/sbin/init` staying a name for it while
-  nothing hides it; and the image's links (`/bin`, `/sbin`, `/lib`,
-  `/lib64`) are made as Debian's are (`scripts/build.sh`).
-  - Decided 2026-12-07 (chosen over a list of paths the state may not
-    hide, and over leaving it).
-  - *Done when*: the system boots with a file put at `/usr/sbin/init`
-    and at `/sbin/init` on the state (a QEMU case), and the shell and
-    every scenario start as before.
 - [ ] **PROG-9 Debian's first tree, the seed**: the smallest tree `apt`
   runs in (`libc6`, `dpkg`, `apt` and the essential set), made on the
   build host from a list of packages (`mmdebstrap`, pinned through
@@ -1006,6 +995,14 @@ Next free id: PROG-14
 
 *When needed*
 
+- [ ] **PROG-14 The CPU-time clocks tell CPU time**:
+  `CLOCK_PROCESS_CPUTIME_ID` and `CLOCK_THREAD_CPUTIME_ID` answer with
+  the monotonic clock (`syscall.zig`), though the kernel counts what a
+  process has run (`proc.usage`, what `getrusage` tells); and
+  `getrusage` tells all of it as user time, none as system time. Found
+  when `/test/fork`'s check of a child's CPU time was made to go by the
+  kernel's count (2026-12-07): a program that measures itself with
+  these clocks measures the time that passed.
 - [ ] **PROG-2 Pseudo-terminals, what is left**: packet mode (`TIOCPKT`, which
   some terminal multiplexers and `ssh` servers use), flow control by
   Ctrl+S and Ctrl+Q (`IXON`), `VMIN` and `VTIME` other than one character
@@ -1152,14 +1149,6 @@ Next free id: TEST-9
 - [ ] **TEST-6 CPU and memory usage statistics, scheduler tracing and kernel
   profiling** beyond `/proc/syscalls`, `/proc/lockstat`, `schedstat` and
   the `-Dbench` profiler.
-- [ ] **TEST-7 `/test/fork`'s check of a child's CPU time goes by the machine's
-  load**: check 99 has a child spin for 30 ms of the clock and expects
-  20 ms of user time in `RUSAGE_CHILDREN`; with two copies at once on a
-  busy CI machine the child gets less, and its loop asks the clock by a
-  system call each round, so much of its time is system time (failed
-  once, `QEMU tests (ReleaseSafe)`, 2026-12-07, passed when run again).
-  Spin until the child's own CPU time (`CLOCK_PROCESS_CPUTIME_ID`) is
-  30 ms, and count user and system time together.
 - [ ] **TEST-8 The host tests under kcov near the job's 20 minutes**: the
   coverage job took 18 minutes on one green run (2026-12-06) and was
   stopped at 20 twice on 2026-12-07; here the same step takes 5 to 9

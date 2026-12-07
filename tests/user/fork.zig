@@ -317,16 +317,19 @@ pub fn main() noreturn {
     // --- getrusage: CPU time and memory, its own and its children's.
     {
         var ru: abi.RUsage = .{};
+        // Until the process has run for `n` ms more by the kernel's own
+        // count, which is what the checks below go by: by the clock, a
+        // process that shares its CPU (two copies at once, a busy host)
+        // has run for less than the time that passed.
         const burn = struct {
-            fn ms(n: u64) void {
-                var t0: abi.TimeSpec = undefined;
-                _ = lib.syscall(Sys.clock_gettime, 1, @intFromPtr(&t0), 0);
-                while (true) {
-                    var t: abi.TimeSpec = undefined;
-                    _ = lib.syscall(Sys.clock_gettime, 1, @intFromPtr(&t), 0);
-                    const el = (t.sec - t0.sec) * 1000 + @divTrunc(t.nsec - t0.nsec, 1_000_000);
-                    if (el >= n) return;
-                }
+            fn micros() i64 {
+                var u: abi.RUsage = .{};
+                _ = lib.syscall(Sys.getrusage, 0, @intFromPtr(&u), 0);
+                return u.utime.sec * 1_000_000 + u.utime.usec;
+            }
+            fn ms(n: i64) void {
+                const from = micros();
+                while (micros() - from < n * 1000) {}
             }
         };
         burn.ms(30);

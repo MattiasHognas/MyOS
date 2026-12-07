@@ -4065,11 +4065,20 @@ fn missingFile() TestError!void {
 /// `init` and the shell, with every CPU taking threads; the host types a
 /// session over the serial line (`scripts/test-qemu.sh`). `init` restarts
 /// the shell once, then ends with the second shell's status, which ends
-/// the run.
+/// the run. Another program is put at `/usr/sbin/init` and `/sbin/init`
+/// first (`image_cases.decoyInit`), as Debian's tree laid over the image
+/// would: `init` is started by its own path, as the kernel starts it,
+/// and the decoy, which would end at once with status 1, is not.
 fn scenarioShell() noreturn {
     _ = helpers.setOthersParked(false);
-    const init = process.spawnPath("/sbin/init", .{ .argv = &.{ "init", "--restarts", "1" } }) catch |e|
-        panicFmt("shell scenario: cannot start /sbin/init: {s}", .{@errorName(e)});
+    {
+        const irq = helpers.enableInterrupts();
+        defer helpers.restoreInterrupts(irq);
+        var note: [32]u8 = undefined;
+        serial.puts(std.fmt.bufPrint(&note, "MYOS_INIT_DECOY {d}\n", .{image_cases.decoyInit()}) catch unreachable);
+    }
+    const init = process.spawnPath(root.init_path, .{ .argv = &.{ "init", "--restarts", "1" } }) catch |e|
+        panicFmt("shell scenario: cannot start {s}: {s}", .{ root.init_path, @errorName(e) });
     process.setInit(init);
     const code = process.wait(init);
     var line: [64]u8 = undefined;
