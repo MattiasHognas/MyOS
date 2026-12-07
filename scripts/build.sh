@@ -171,12 +171,22 @@ fi
 cp "$LIMINE"/limine-{bios.sys,bios-cd.bin,uefi-cd.bin} "$iso_root/boot/limine/"
 cp "$LIMINE/BOOTX64.EFI" "$iso_root/EFI/BOOT/"
 
+# The state is laid over the whole tree (src/kernel/fs/overlay.zig), and
+# /var, /home and /root are the machine's own: the image has them empty,
+# so that nothing of the image shows among what the machine wrote there.
+for d in var home root; do
+    if [[ -n "$(ls -A "$initrd/$d")" ]]; then
+        echo "build.sh: the image's /$d must be empty: it holds $(ls -A "$initrd/$d" | tr '\n' ' ')" >&2
+        exit 1
+    fi
+done
+
 # The NVMe disk scripts/run-qemu.sh starts the machine with: a partition
 # "root" (128 MiB) holding the system's image, the same tree as the initrd,
 # as an EROFS volume, and a partition "state" (126 MiB) holding a myfs
 # volume, the machine's own files. The kernel's command line (limine.conf)
-# names both: the image becomes the root and the state goes over it at
-# /var, /home, /root and /etc (src/kernel/fs/sysdisk.zig). The disk and its
+# names both: the image becomes the root and the state is laid over the
+# whole of it (src/kernel/fs/sysdisk.zig). The disk and its
 # state are made once and kept; the image is written again by every build.
 # A disk.img without that partition table (an older one, or the user's
 # own) is left alone, and the system runs from the initrd.

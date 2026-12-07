@@ -462,8 +462,9 @@ pub fn mount(device: []const u8, path: []const u8, read_only: bool) MountError!v
 }
 
 /// The myfs volume on `dev` opened read-write and kept, in no place of the
-/// VFS (`blockfs.attach`): its `vfs.Fs` in `out`, of which directories are
-/// put here and there (`subtree.zig`): the system's writable state.
+/// VFS (`blockfs.attach`): its `vfs.Fs` in `out`, laid over the image as
+/// the top layer of an overlay (`overlay.zig`): the system's writable
+/// state.
 pub fn attach(dev: *const blk.Device, out: *vfs.Fs) MountError!void {
     return blockfs.attach(dev, dev.name, false, open, fsOf, out);
 }
@@ -649,6 +650,8 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         fs.mkdir_opaque = mkdirOpaque;
         fs.create_unnamed = createUnnamed;
         fs.link_unnamed = linkUnnamed;
+        fs.mkdir_as = mkdirAs;
+        fs.symlink_as = symlinkAs;
     }
     return fs;
 }
@@ -1461,6 +1464,52 @@ fn mkdirOpaque(ctx: *anyopaque, path: []const u8) vfs.Error!void {
     setNow(v);
     _ = v.vol.mkdirOpaque(at.dir, at.name, 0o755, 0, 0) catch |e| return toVfs(v, e);
     noteChange(v);
+}
+
+/// `vfs.Fs.mkdir_as`: a copy of a lower layer's directory, its mode,
+/// owner and times set in the same change (so in the same commit), and
+/// the times of the directory it is made in put back as they were.
+fn mkdirAs(ctx: *anyopaque, path: []const u8, copy: *const vfs.CopyOf) vfs.Error!void {
+    const v = volumeOf(ctx);
+    changeBegin(v);
+    defer changeEnd(v);
+    const at = try placeOf(v, path);
+    const was = try timesOf(v, at.dir);
+    setNow(v);
+    const ino = v.vol.mkdir(at.dir, at.name, copy.mode, copy.uid, copy.gid) catch |e| return toVfs(v, e);
+    return madeAs(v, ino, at.dir, was, copy);
+}
+
+/// `vfs.Fs.symlink_as`: as `mkdirAs`, for a link.
+fn symlinkAs(ctx: *anyopaque, path: []const u8, target: []const u8, copy: *const vfs.CopyOf) vfs.Error!void {
+    const v = volumeOf(ctx);
+    changeBegin(v);
+    defer changeEnd(v);
+    const at = try placeOf(v, path);
+    const was = try timesOf(v, at.dir);
+    setNow(v);
+    const ino = v.vol.symlink(at.dir, at.name, target, copy.uid, copy.gid) catch |e| return toVfs(v, e);
+    return madeAs(v, ino, at.dir, was, copy);
+}
+
+/// The times of directory `dir` (in a change), to be put back. In a frame
+/// of its own: the inode is large.
+noinline fn timesOf(v: *Volume, dir: u64) vfs.Error!myfs.volume.Attr {
+    var i: myfs.Inode = undefined;
+    v.vol.statInto(dir, &i) catch |e| return toVfs(v, e);
+    return .{ .atime = i.atime, .mtime = i.mtime };
+}
+
+/// The copy `ino` made in `dir` given the times `copy` says, and `dir`
+/// its times `was` again (in a change).
+fn madeAs(v: *Volume, ino: u64, dir: u64, was: myfs.volume.Attr, copy: *const vfs.CopyOf) vfs.Error!void {
+    noteChange(v);
+    const a: myfs.volume.Attr = .{
+        .atime = if (copy.atime) |t| timeOf(t) else null,
+        .mtime = if (copy.mtime) |t| timeOf(t) else null,
+    };
+    if (a.atime != null or a.mtime != null) v.vol.setAttr(ino, a) catch |e| return toVfs(v, e);
+    v.vol.setAttr(dir, was) catch |e| return toVfs(v, e);
 }
 
 /// `vfs.Fs.create_unnamed`: a file on myfs's orphan list from the start,

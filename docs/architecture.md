@@ -183,11 +183,11 @@ user thread to another. Read: `src/arch/x86_64/fpu.zig`.
 
 **Files.** A small virtual filesystem layer with filesystems mounted at
 paths: the read-only initrd at the root (or, when the command line names
-them, the system's EROFS image from the disk as the root and the
-directories of its myfs state volume at `/var`, `/home`, `/root` and over
-the image's `/etc`), the filesystem in memory at `/tmp`, and FAT32, EROFS
-and myfs volumes that `mount(2)` puts at a directory. The mount table has
-eight slots and no lock: a walk finds a path's mount by reading the slots
+them, the system's myfs state volume laid over its EROFS image from the
+disk as the root, by `fs/overlay.zig`), the filesystem in memory at
+`/tmp`, and FAT32, EROFS and myfs volumes that `mount(2)` puts at a
+directory. The mount table has eight slots and no lock: a walk finds a
+path's mount by reading the slots
 (each has its mount's path and id on a cache line nothing else writes),
 and a call holds the mount it uses with a count of its own CPU's while it
 is in the filesystem, so walks on different CPUs write no memory they
@@ -228,7 +228,8 @@ Read: `src/kernel/vfs.zig`, and for each part:
   [persistence](persistence.md));
 - what volumes on disks share (the table of mounted volumes, the page cache
   as a partition's blocks): `fs/blockfs.zig`;
-- the system on the disk: `fs/sysdisk.zig`, `fs/subtree.zig`;
+- the system on the disk: `fs/sysdisk.zig`, and the state laid over the
+  image: `fs/overlay.zig`;
 - what a descriptor can refer to besides a file (the console, a pipe, a
   device): `src/kernel/open_file.zig`, `pipe.zig`;
 - the text files of `/proc`: `procfs.zig`;
@@ -309,7 +310,7 @@ Linux's, as the Filesystem Hierarchy Standard has it, in the "merged
 `/usr`" form of Debian 13: programs built for Linux have
 paths written into them (`/bin/sh`, the loader in `/lib64`, `/etc/...`),
 so MyOS uses those names rather than names of its own, and Debian's tree
-laid over the image ([filesystem](filesystem.md#the-state-over-the-whole-tree-the-design))
+laid over the image ([filesystem](filesystem.md#the-state-over-the-whole-tree))
 finds the layout it has.
 
 | Path | Holds |

@@ -253,9 +253,10 @@ other is damage), and it names nothing (below).
 
 ### Whiteouts, opaque directories and files with no name
 
-For a filesystem laid over others (the design at the end), myfs keeps
-what Linux's overlayfs keeps in extended attributes and character devices
-0/0, which myfs does not have, in its own format:
+For a filesystem laid over others (`fs/overlay.zig`, "The state over the
+whole tree" at the end), myfs keeps what Linux's overlayfs keeps in
+extended attributes and character devices 0/0, which myfs does not
+have, in its own format:
 
 - A **whiteout** is a directory entry of the type `DT_WHT` with inode 0:
   the name is taken away from the layers below. It is an entry like any
@@ -296,7 +297,9 @@ renamed. A `mkdir` over one is not opaque: the overlay asks for that with
 In the kernel, `myfsfs.zig` offers them as `vfs.Fs`'s `whiteout`,
 `rename_whiteout`, `rmdir_whiteout`, `mkdir_opaque`, `create_unnamed`
 and `link_unnamed` (null for every other filesystem), for the overlay to
-call; nothing in the VFS calls them. Its `what` says a whiteout is a
+call, and `mkdir_as` and `symlink_as`: a directory or link made with a
+mode, owner and times given, its directory's times left as they were
+(what the overlay copies up); nothing in the VFS calls them. Its `what` says a whiteout is a
 `.other` (a device: no node, not listed by the VFS) with `whiteout` set,
 and an opaque directory a directory with `opaque_dir` set. The file of
 `create_unnamed` is an orphan's node, freed by its last release unless
@@ -679,98 +682,126 @@ Specification, and OpenZFS `include/sys/spa.h`, `txg.h`,
 `module/zfs/metaslab.c`, `vdev_label.c`; the Apple File System Reference
 (2020); the ext4 superblock documentation (docs.kernel.org/filesystems/ext4/super.html).
 
-## The state over the whole tree: the design
+## The state over the whole tree
 
-Not built yet: what FS-5, FS-34 and FS-35 in the [roadmap](todo.md)
-build, worked out and decided on 2026-12-07. Each of them moves its part
-of this section to where it belongs once it is built. myfs's part (its
-whiteouts, opaque directories and files with no name, each one
-operation) is built: "Whiteouts, opaque directories and files with no
-name" above.
-
-Today `fs/subtree.zig` lays the state's `/etc` over the image's and puts
-the state's `/var`, `/home` and `/root` in place; a file of the image
-cannot be written or removed. The state is to lie over the whole tree, as
-Linux's overlayfs lays an upper directory over lower ones, so that
-`dpkg` and `apt` write Debian's tree to the state volume and the image
-stays read-only.
+The state volume lies over the whole tree, as Linux's overlayfs lays an
+upper directory over lower ones, so that `dpkg` and `apt` write Debian's
+tree to the state volume and the image stays read-only. Worked out and
+decided on 2026-12-07; built since FS-5, but for a file's data copied up
+(FS-34) and what `stat` says across the layers (FS-35), each under its
+own heading below.
 
 **Where.** A filesystem type of its own, `fs/overlay.zig`: a `vfs.Fs`
-over an ordered list of layers, the top one writable (myfs; a filesystem
-in memory later), the rest read-only (EROFS). Mounted once, at `/`; the
-four `subtree` mounts go, and `/var`, `/home`, `/root`, `/etc` and `/usr`
-are parts of one union. The VFS's walk and its cache of names stay as
-they are: the overlay answers `Fs.what` with the merged result, so a name
-only the image has is asked of two layers once and is one look in the
-cache after. The list of layers is a list (not "the lower one"), and a
+over an ordered list of layers (up to 4), the top one writable (myfs; a
+filesystem in memory later), the rest read-only (EROFS, or the initrd's
+tar). `fs/sysdisk.zig` mounts one, at `/`, over the state volume and the
+image; `/var`, `/home`, `/root`, `/etc` and `/usr` are parts of one
+union. The VFS's walk and its cache of names are as they were: the
+overlay answers `Fs.what` with the merged result, so a name only the
+image has is asked of two layers once and is one look in the cache
+after. The list of layers is a list (not "the lower one"), and a
 read-only layer may hold whiteouts too, so that a third layer with the
-top one in memory (PROG-11) is an addition, not a change.
+top one in memory (PROG-11) is an addition, not a change. The overlay's
+changes take turns at a lock of its own (the kernel's `Mutex`), as a
+change reads several layers before it writes the top.
 
 **A path's meaning.** A path is walked a name at a time over the layers
 that still apply: a layer stops applying where a layer above has a
 whiteout or something that is no directory at that name, and every layer
-below stops applying under an opaque directory. Asking a lower layer by
-the whole path, as `subtree` does, is wrong once there are whiteouts.
+below stops applying under an opaque directory. The top layer is asked
+first: what it has is the answer, and a whiteout there is nothing, with
+no layer below asked. A handle of the overlay's is the layer's own with
+the layer's index in its top byte, so the cache keeps it and a file is
+found again by it on the layer that has it.
 
 **Whiteouts and opaque directories.** A name of the image taken away is
-a whiteout of the state's, and a directory made where one of the image's
-was removed is opaque (myfs's, above). The overlay goes by `Fs.what`'s
-`whiteout` and `opaque_dir`; the walk of the VFS sees a whiteout as a
-device it has no node for, so the overlay must answer it as nothing
-there.
+a whiteout of the state's (`unlink`, `rmdir`, and `rename` from it), and
+a directory made where one of the image's was removed is opaque (myfs's,
+above). A name only the state has goes as on myfs, with no whiteout. The
+overlay goes by `Fs.what`'s `whiteout` and `opaque_dir`; to the VFS a
+whiteout is nothing there. A directory is empty, for `rmdir`, when no
+layer that applies has a name in it that is not taken away.
 
-**Copy-up** (FS-34). A file of the image is copied to the state when it
-is opened for writing, truncated, has its mode, owner or times set, is
-linked to, or is renamed: its data, mode, owner and times, into a file
-with no name (myfs's `create_unnamed`: on the orphan list, so a crash
-frees it), which one operation of myfs (`link_unnamed`) then links into
-place, over a whiteout if one is there. The directories above it are
-made with the image's mode, owner and times. With `O_TRUNC` only the
-metadata is copied. The VFS calls the overlay for it between
-`beginChange` and `endChange`, so the cache of names lets go of the
-name's handle.
+**Directories copied up.** Something made, removed or renamed in a
+directory only the image has first makes that directory, and those above
+it the state lacks, on the state, with the image's mode, owner and times
+(`Fs.mkdir_as`: one operation of myfs's, which leaves the times of the
+directory it is made in as they were, as overlayfs's copy-up does). A
+directory or symbolic link of the image given a mode or an owner is
+copied up so (`Fs.symlink_as` for a link, with its target), and a link
+of the image renamed too. A file of the image is not yet: opened for
+writing, given a mode or an owner, linked to or renamed, it gives
+`EROFS` (FS-34).
 
 **One operation each.** Whatever touches both layers is one operation of
-myfs's, whole or not there after a crash (built, above): unlink with a
-whiteout (`whiteout`), rename with a whiteout at the old name, rmdir
-with a whiteout, mkdir over a whiteout with the opaque flag, a copied
-file linked into place.
+myfs's, whole or not there after a crash: unlink with a whiteout
+(`whiteout`), rename with a whiteout at the old name, rmdir with a
+whiteout, mkdir over a whiteout with the opaque flag, a directory or
+link made with what it copies. A chain of directories copied up is one
+operation a directory, each whole.
 
 **Listings.** The state's entries first, without whiteouts; then each
-lower layer's, without the names a layer above has. The position
-(`telldir`) says which layer and where in it, so nothing is kept in
-memory and a position stays good.
+lower layer's, without the names a layer above has (each asked of the
+layers above by name). The position (`telldir`) says which layer and
+where in it, so nothing is kept in memory and a position stays good. A
+lower layer's own position must fit in 56 bits: EROFS's (a byte offset)
+does, myfs's (62 bits) does not, so a myfs below the top is not yet a
+layer the system can have (a task under *When needed*).
+
+**`rename`.** A directory the image has, or has a part of, fails with
+`EXDEV`, as overlayfs's does by default (`mv` copies and removes), and
+so does a directory of the state's alone renamed over a name the image
+has (shown or taken away), which would have to become opaque. Nothing
+kept on the state points into the image, so a new image cannot break
+it. `dpkg` renames no directory in an ordinary unpack.
 
 Decided 2026-12-07:
 
 - Where both have a name, the state's is seen, for ever: a new image
   (FS-3) does not bring back what was removed or changed. A way to give
   one path back to the image can come with FS-3.
-- `rename` of a directory the image has, or has a part of, fails with
-  `EXDEV`, as overlayfs's does by default (`mv` copies and removes).
-  Nothing kept on the state points into the image, so a new image
-  cannot break it. `dpkg` renames no directory in an ordinary unpack.
-- A file of the image open when it is copied up: the descriptor follows
-  the copy (reads see the new contents; `fchmod`, `fchown`, `futimens`
-  and `ftruncate` through it work), as Linux since 4.19. A mapping stays
-  on the file it was made on, as on Linux.
-- A file's inode number changes when it is copied up; a directory keeps
-  the image's. The overlay has a device number of its own, and a lower
-  layer's inode numbers are told apart from the state's by their top
-  bits (FS-35).
 - `/var`, `/home` and `/root` are ordinary merged directories; the
-  build checks that the image's are empty.
+  build (`scripts/build.sh`) fails if the image's are not empty.
 - MyOS's `init` is started from a path no package of Debian's has
   (`/usr/lib/myos/init`; `/sbin/init` is a link to it in the image), and
   the image's links (`/bin`, `/sbin`, `/lib`, `/lib64` to `usr/bin`,
   `usr/sbin`, `usr/lib`, `usr/lib64`) are as Debian 13's, so that
-  Debian's tree over them changes nothing that boots. Done: the "shell"
-  scenario lays another program over `/usr/sbin/init` before `init` is
-  started, and the session runs as before.
+  Debian's tree over them changes nothing that boots. The `image`
+  scenario puts another program at `/usr/sbin/init` on the state and
+  boots again.
 
-Tested by a host test that plays random operations on an overlay of an
-EROFS image made in memory and a myfs volume against a model of one
-plain tree (as `tests/host/myfs_test.zig` does for myfs), the volume
-closed and opened again in between, the image's bytes never changing;
-and the `image` scenario in QEMU across a restart.
+**Not yet: a file's data copied up** (FS-34). A file of the image is to
+be copied to the state when it is opened for writing, truncated, has its
+mode, owner or times set, is linked to, or is renamed: its data, mode,
+owner and times, into a file with no name (myfs's `create_unnamed`: on
+the orphan list, so a crash frees it), which one operation of myfs
+(`link_unnamed`) then links into place, over a whiteout if one is there.
+With `O_TRUNC` only the metadata is copied. The VFS calls the overlay
+for it between `beginChange` and `endChange`, so the cache of names lets
+go of the name's handle. Decided: a file of the image open when it is
+copied up is followed by its descriptor (reads see the new contents;
+`fchmod`, `fchown`, `futimens` and `ftruncate` through it work), as
+Linux since 4.19; a mapping stays on the file it was made on, as on
+Linux.
 
+**Not yet: what `stat` says** (FS-35). A file's inode number changes
+when it is copied up; a directory keeps the image's. The overlay is to
+have a device number of its own, and a lower layer's inode numbers told
+apart from the state's by their top bits. Today a file of the image and
+one of the state can have the same device and inode.
+
+**Tested** on the host (`tests/host/overlay_test.zig`) with an EROFS
+image made in memory under a myfs volume on a disk in memory: seeded
+random operations (files made, written and removed, directories made
+and removed, renames over what is there, both kinds of link, modes,
+owners), on names the image has among others, are applied to the
+overlay and to a model of one plain tree with the overlay's rules, and
+agree error for error; every 25 operations the two are compared whole,
+and the volume is committed, checked and opened again; the image's
+bytes never change; seeds 1 to 4, 300 operations each. Cases besides:
+names taken away, made again and renamed over; directories copied up
+with the image's metadata, removed and made again, and refused a rename;
+a listing's positions; handles; and three layers, with a whiteout and an
+opaque directory in the middle one. In QEMU, `image_cases.overlayCase`
+lays a myfs in memory over the initrd, and the `image` scenario does the
+same on the disk across a restart (`testing.md`).

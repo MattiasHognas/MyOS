@@ -49,11 +49,11 @@
 #          (tools/crash-replay)
 #   image  boot twice with the same copy of the NVMe disk, its EROFS
 #          partition as the root and its myfs partition as the system's
-#          state (/var, /home, /root, /etc over the image's): the second
-#          boot must find what the first wrote
-#   shell  the system as a user boots it, with another program laid over
-#          /usr/sbin/init (and so /sbin/init), which must not be what is
-#          started: init starts the shell, and a
+#          state laid over the whole tree: the first changes names and
+#          directories of the image (and puts another program at
+#          /usr/sbin/init), the second must find all of it as the first
+#          left it, and the image is never written
+#   shell  the system as a user boots it: init starts the shell, and a
 #          session is typed over the serial line (tests/shell/session.txt):
 #          commands, pipelines with Zig and C programs, redirection, line
 #          editing, Ctrl+C, Ctrl+Z with jobs, fg and bg, &, a shell that
@@ -910,9 +910,6 @@ run_scenario() {
             ;;
         shell)
             expect_status 1
-            # Another program at /usr/sbin/init and /sbin/init, over the
-            # image's, before init is started: it is not what runs.
-            expect_line '^MYOS_INIT_DECOY 0$'
             expect_line '^MYOS_SHELL_DONE status=0$'
             expect_line '^hello world$'
             expect_line '^ +[1-9][0-9]*$' # ls /bin | wc -l

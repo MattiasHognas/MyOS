@@ -286,11 +286,10 @@ A decision that is changed is changed here too, with the date and why.
 - **The system on a disk** (2026-11-30, done 2026-12-01): the kernel's
   command line names an EROFS partition as the root and a myfs partition
   as the state (`root=LABEL=root state=LABEL=state` in `limine.conf`;
-  `src/kernel/fs/sysdisk.zig`). `/var`, `/home` and `/root` are the
-  state's; `/etc` is the state's laid over the image's. The archive in
-  memory stays for a machine without the disk and for the tests. The
-  overlay is not overlayfs: a file of the image cannot be opened for
-  writing or removed, only replaced by a rename.
+  `src/kernel/fs/sysdisk.zig`). The archive in memory stays for a
+  machine without the disk and for the tests. Until 2026-12-07 `/var`,
+  `/home` and `/root` were the state's and its `/etc` lay over the
+  image's; since then the state lies over the whole tree (below).
 - **A and B partitions for the image after 0.1.0** (2026-11-30).
 - **The VFS keeps names, not inodes** (2026-12-01): its cache of names
   (`names_core.zig`) says what each name in each directory is, missing
@@ -349,6 +348,19 @@ A decision that is changed is changed here too, with the date and why.
   read section cannot be; and over a count in the slot, which every path
   walk on every CPU wrote (the largest part of the kernel's own time in
   `stat` with four copies). 16 KiB of counts (256 CPUs, 8 mounts).
+- **The state over the whole tree, as overlayfs lays an upper directory
+  over lower ones** (2026-12-07): `fs/overlay.zig`, one `vfs.Fs` over a
+  list of layers mounted at `/`, so that `dpkg` and `apt` write to the
+  state and the image stays read-only; chosen over a root on myfs and
+  over a new image written to the other partition. The state's name is
+  seen where both have one, for ever. A directory the image has, or has
+  a part of, is not renamed (`EXDEV`, overlayfs's default), so nothing
+  on the state points into the image. Directories copied up are made by
+  one operation of myfs's each, with the image's mode, owner and times
+  (`Fs.mkdir_as`), the times of the directory they are made in left as
+  they were, as overlayfs does. A file's data is not copied up yet
+  (FS-34): such a file is `EROFS` to a write
+  ([filesystem](filesystem.md#the-state-over-the-whole-tree)).
 
 ## Network
 
