@@ -285,7 +285,7 @@ const Hit = struct { instance: u64, len: usize };
 /// What is read is one mount's: `fill` writes the path's bytes and
 /// length before the id and the id before `LIVE`, a slot is filled again
 /// only after its mount went (not `LIVE`), and ids are never used twice;
-/// so the id read first and found again last, with the slot `LIVE`, means
+/// so the id read first, and after the bytes the slot `LIVE` and then the id again, means
 /// the bytes read between were that mount's, whole. A path longer than
 /// `HEAD` is compared in the mounter's memory, with the mount held.
 fn sees(s: *Slot, rel: Rel, path: []const u8) ?Hit {
@@ -306,7 +306,12 @@ fn sees(s: *Slot, rel: Rel, path: []const u8) ?Hit {
         const common = @min(HEAD, path.len);
         if (!std.mem.eql(u8, s.head[0..common], path[0..common])) return null;
     }
-    if (s.instance.load(.acquire) != instance or s.state.load(.acquire) != LIVE) return null;
+    // The state first, the id after: a slot being filled again has its
+    // new bytes before its new id, and is not `LIVE` until both are in,
+    // so `LIVE` and then the same id means no filling touched the bytes
+    // read. (The id first would let a filling end between the two looks:
+    // the old id, then `LIVE`, with the new mount's bytes read.)
+    if (s.state.load(.acquire) != LIVE or s.instance.load(.acquire) != instance) return null;
     if (len > HEAD) {
         const p = pinAs(s, instance) orelse return null;
         defer p.done();
