@@ -16,8 +16,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- A path walked once a system call (FS-6)
-- The state over the whole tree (PROG-13, FS-5, FS-34, FS-35)
+- The state over the whole tree (FS-5, FS-34, FS-35)
 - Debian's first tree, and `dpkg` and `apt` on it (PROG-9, PROG-1)
 - The minimal ISO (PROG-10)
 - What a Debian userland makes dear: a library's pages shared, and installs as fast as on ext4 (IO-9, FS-7, FS-2)
@@ -31,7 +30,7 @@ needed*.
 - A first desktop, without a GPU (DESK-4, DESK-5, DESK-6, DESK-7, DESK-8)
 - The session and sound (DESK-9, DESK-10, DESK-11, DESK-12, DESK-13)
 - Disks, and MyOS installed onto one (HW-8, PROG-12)
-- The desktop ISO (PROG-11, FS-4)
+- The desktop ISO (PROG-11)
 - Wi-Fi (HW-3)
 - The GPU (DESK-14, DESK-15, DESK-16, DESK-17, DESK-18, DESK-19)
 - MyOS's own compositor (DESK-20, DESK-21, DESK-22)
@@ -49,7 +48,7 @@ machine's network card, then the first boot on it (HW-1, HW-2).
   it changes. The order of the work is [Next](#next) and nowhere else: a
   list of steps naming tasks by id, so a task is written in one place
   only. A finished item is taken out of its area and out of Next.
-- **Every task has an id**: its area's letters and a number (`FS-6`),
+- **Every task has an id**: its area's letters and a number (`FS-5`),
   at the head of its title. An id is a name and says nothing of order or
   weight. It is never changed and never given again: a new task takes
   its area's *Next free id*, written under the area's heading, and that
@@ -201,7 +200,7 @@ Next free id: IO-18
 
 ## Storage and filesystems
 
-Next free id: FS-36
+Next free id: FS-41
 
 *Planned*
 
@@ -285,15 +284,6 @@ Next free id: FS-36
     when*: a QEMU case updates a running system, restarts into the new
     image, and after an update cut short or an image that does not boot
     comes up in the old one.
-- [ ] **FS-4 EROFS: compressed files** (LZ4 first; the layouts
-  `compressed_full` and `compressed_compact`, compressed tails and
-  fragments), tested against `mkfs.erofs -z` images. Today a compressed
-  inode is refused (`error.Compressed`, `ENOENT` through the VFS).
-  Planned since 2026-12-07: the desktop ISO's seed is such an image in a
-  live session (PROG-11).
-  - *Done when*: every file of a `mkfs.erofs -zlz4` and `-zlz4hc` image
-    of the test tree reads back as its source, by `read` and through a
-    mapping, and a damaged compressed block gives `EIO`.
 - [ ] **FS-5 The state over the image as overlayfs has it**: `fs/overlay.zig`,
   a filesystem over a list of layers, mounted once at `/` in place of
   `fs/subtree.zig`'s four mounts
@@ -315,11 +305,14 @@ Next free id: FS-36
     tree is there or where Debian has none; and a file of `/etc` the
     kernel makes up today (`/etc/resolv.conf`, NET-15) gives way to a
     real one. The other decisions of that day are in the design.
-  - *Needs* PROG-13. *Done when*: under `/usr`, `/etc` and the
+  - *Done when*: under `/usr`, `/etc` and the
     rest a name of the image can be removed, made again, and renamed
     over, a directory of it removed and made again empty, a file made
     in a directory only the image has, and all of it is as it was left
-    after a restart; the image itself is not written;
+    after a restart; the image itself is not written; the system boots
+    with another program at `/usr/sbin/init` on the state volume, which
+    is not what the kernel starts (until then the "shell" scenario lays
+    it over `/usr/sbin` from `/tmp`: `image_cases.decoyInit`);
     `tests/host/overlay_test.zig` plays the same against a model of one
     tree; the `image` scenario does them on the disk; and
     `erofs_lookup`, `native_lookup` and `native_stat` are measured
@@ -358,28 +351,10 @@ Next free id: FS-36
   - *Needs* FS-5. *Done when*: no two files anywhere have the same
     device and inode, `find`, `du` and `cp -a` from busybox walk a
     merged tree right, and `/proc/mounts` lists what is mounted.
-- [ ] **FS-6 A path walked once a system call.** With the cache of names
-  (2026-12-01) a `stat` on myfs is 4.1 times Linux's (815 ns),
-  `native_lookup` 4.1, `erofs_lookup` 3.1, and part of what is left is
-  the VFS's own (in the profile of `erofs_lookup`, `vfs.resolve` is the
-  largest part of the kernel's own time): `vfs.followLinksChecked` asks
-  `readLink` of every part's path, each walked from the mount's root
-  again (a path of k parts is k(k+1)/2 looks in the cache); every call
-  into the VFS finds its mount by pinning every mount there is
-  (`vfs.resolve`: an atomic on a line all CPUs share, for each). Walk a
-  path once, a name after another, keeping where the walk is (Linux's
-  `nameidata`), and find a mount without writing to it.
-  - After myfs's locks (2026-12-01) a `stat` on myfs takes no lock of the
-    volume's, and what is left with several copies is this: `native_stat`
-    2.43/4.49/11.7 times Linux with 1/2/4 copies (498 ns, 2.53 µs with 4),
-    `native_lookup` 2.70/4.11/12.2; in the profile of `native_stat` with
-    4 copies `vfs.resolve` leads (every mount pinned, an atomic each on a
-    line all CPUs share, for each of the paths a `stat` asks: `named`,
-    then `statFile`).
 
 *When needed*
 
-- [ ] **FS-? Devices on a myfs volume through the VFS, whiteouts among
+- [ ] **FS-40 Devices on a myfs volume through the VFS, whiteouts among
   them**: `myfsfs.zig` answers a character or block device with
   `What.kind` `.other` (a whiteout too, with `whiteout` set), for which
   the VFS has no node, and its listings skip them: a program sees no
@@ -418,6 +393,29 @@ Next free id: FS-36
   leaves one turn a lookup (`erofsfs.nodeOf`, reading the inode). Readers
   of an image need no lock against each other beyond the caches they
   share (`erofsfs.zig`).
+- [ ] **FS-36 EROFS: fragments** (`-Efragments`, `-Eall-fragments`): the
+  tails of compressed files, or whole files, kept in one packed inode
+  the superblock names. Refused today (`error.Unsupported`, `EIO` to a
+  read; the reason in the file's top comment); `mkfs.erofs` does not
+  make them unless asked. Needs a decoded extent of the packed inode
+  kept for the files that share it (taken out of FS-4, 2026-12-07).
+  - *Done when*: every file of a `mkfs.erofs -zlz4hc -Efragments` and
+    `-Eall-fragments` image of the test tree reads back as its source.
+- [ ] **FS-37 EROFS: the other compression algorithms** (LZMA, DEFLATE,
+  zstd: `-zlzma`, `-zdeflate`, `-zzstd`), each a decoder of our own in
+  Zig with the bounds of the LZ4 one; refused today
+  (`error.Unsupported`). When an image we must read uses one (taken out
+  of FS-4, 2026-12-07).
+- [ ] **FS-38 EROFS: lclusters of more than one block** (`h_clusterbits`
+  not 0, made by no `mkfs.erofs` today) **and the 48-bit layout's extent
+  records** (`Z_EROFS_ADVISE_EXTENTS`); both refused today
+  (`error.Unsupported`) (taken out of FS-4, 2026-12-07).
+- [ ] **FS-39 EROFS: a pcluster decoded into all of its pages at once**,
+  as Linux does, instead of each page from the extent's start or from
+  where the last read of the volume stopped (`erofs.Decoding`): a read
+  that goes backwards, or two files read in turn, decodes again what it
+  had (taken out of FS-4, 2026-12-07). Measured first (development.md):
+  the read of a compressed file against Linux's.
 - [ ] **FS-16 The filesystem in memory: a file found without a scan.**
   `ramfs` keeps its entries in one list by path and looks through it for
   every lookup; under the VFS's cache of names only a file's node is
@@ -467,6 +465,41 @@ Next free id: FS-36
   with 2 and 4 (2026-12-02), where myfs's, whose open file holds its
   object (`myfsfs.objectThrough`), is 1.2–1.9. The object held by the
   node once found, as myfs does.
+- [ ] **FS-29 A walk that goes on after a link, and `..` walked.** `vfs.walk`
+  puts a link's target into the path and starts again from the root, so
+  a path through k links looks the names before each of them up again
+  (each a hit in the cache of names), and `..` is taken out of the path
+  before the walk (`normalize`: `a/link/..` is `a`, not the parent of
+  what the link points to, which is what Linux says). Going on from the
+  link's directory needs the walk to keep its place across the splice;
+  `..` walked needs a directory's parent in the cache of names. When a
+  program depends on Linux's `..`, or paths with many links are measured
+  slow.
+- [ ] **FS-30 The other calls on the walk's answer.** `stat`, `open`, `access`
+  and `execve` use what the walk found (`vfs.Walked`); `unlink`, `mkdir`,
+  `rmdir`, `rename`, `link`, `symlink`, `readlink`, `chdir`, `chmod`,
+  `truncate`, `utimensat` and the rest still ask what the name is by its
+  path after the walk (`syscall.named`, `vfs.kindOf`, and the
+  filesystem's call by the path), a second walk through the cache. The
+  ones that change a name want the parent directory from the walk
+  (Linux's `LOOKUP_PARENT`), which `Walk` has at the last name and does
+  not hand out yet. When `native_create` or `native_unlink` is looked at
+  again.
+- [ ] **FS-31 A path walk's frames in Debug.** A `syscall.Path` carries what
+  its walk found, and `vfs.whatAt`, the walk of the calls that
+  take a plain path, has a frame of 480 bytes in Debug where it had 240
+  (`zig build check-frames` passes; the deepest path, `execve`'s lookup
+  of the interpreter, is a little shallower than it was, since it uses
+  the walk's answer). If the stack's peak in a Debug run comes near the
+  12 KiB warning again, `whatAt`'s `Walk` is the first place to look.
+- [ ] **FS-32 An unmount that fails hides the mount for a moment.** `unmount`
+  closes the slot before it looks whether the mount is held or busy, and
+  opens it again if it is: a walk in between does not see the mount and
+  finds what is under the mount point (as before this, for a shorter
+  moment: now the look at every CPU's count is in it). Linux's `umount`
+  of a busy mount hides nothing. A state of its own for "being
+  unmounted", which walks see as mounted and wait out or take as busy,
+  when a program is seen to meet it.
 
 ## Networking
 
@@ -714,8 +747,8 @@ Next free id: VIEW-12
     programs check it), and the MyOS call narrows for anyone; (3) a
     process in a view may mount into it only the devices the view was
     given (they are in `/dev` since 0.1).
-  - *Needs* FS-6 (the walk is where a view's root and its translation
-    go: `Walk.begin`, `mountAt`, `spliceTarget` in `vfs.zig`). *Done
+  - The walk is where a view's root and its translation go
+    (`Walk.begin`, `mountAt`, `spliceTarget` in `vfs.zig`). *Done
     when*: a process whose view shows a directory as `/` sees only it,
     by every call that takes or gives back a path (the list above), on
     the host against a model and in QEMU; `chroot` and `pivot_root`
@@ -778,7 +811,7 @@ Next free id: VIEW-12
     may do with no capabilities in the kernel (all of it, as
     `CAP_DAC_OVERRIDE`), the sticky bit of `/tmp`, set-group-ID
     directories, and what FAT32, which keeps no owners, says.
-  - *Needs* FS-6 (the walk checks each directory). *Done when*: the
+  - The walk checks each directory. *Done when*: the
     permission cases of a known suite for Linux (LTP's or xfstests'
     `generic` ones that fit) pass on myfs and the filesystem in memory,
     and every case of today still passes as user 0.
@@ -852,24 +885,10 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-14
+Next free id: PROG-15
 
 *Planned*
 
-- [ ] **PROG-13 MyOS's `init` where no package of Debian's is**: the kernel
-  starts `/sbin/init` (`src/main.zig`), and the image has `/sbin` as a
-  link to `usr/bin`; Debian's tree has `/sbin` as a link to `usr/sbin`
-  and an `init` of its own, and the state's name is what is seen (FS-5),
-  so a package could change what the machine starts. The kernel starts
-  MyOS's `init` by a path of MyOS's own under `/usr/lib` (as
-  `/usr/lib/myos/init`), `/sbin/init` staying a name for it while
-  nothing hides it; and the image's links (`/bin`, `/sbin`, `/lib`,
-  `/lib64`) are made as Debian's are (`scripts/build.sh`).
-  - Decided 2026-12-07 (chosen over a list of paths the state may not
-    hide, and over leaving it).
-  - *Done when*: the system boots with a file put at `/usr/sbin/init`
-    and at `/sbin/init` on the state (a QEMU case), and the shell and
-    every scenario start as before.
 - [ ] **PROG-9 Debian's first tree, the seed**: the smallest tree `apt`
   runs in (`libc6`, `dpkg`, `apt` and the essential set), made on the
   build host from a list of packages (`mmdebstrap`, pinned through
@@ -940,11 +959,11 @@ Next free id: PROG-14
 - [ ] **PROG-11 The desktop ISO, and a session from it without installing**:
   a second seed with the compositor, a terminal, fonts, Mesa and the
   session's parts, booting into a window; it is also what CI's desktop
-  cases run on. In a live session the seed is mounted read-only as a
-  compressed EROFS image (FS-4) under the changes, which are kept in
+  cases run on. In a live session the seed is mounted read-only as an
+  EROFS image compressed with LZ4 under the changes, which are kept in
   memory (FS-5's layers), and is copied to the state volume only when
   MyOS is installed (PROG-12).
-  - *Needs* DESK-6, DESK-9, FS-4, FS-5, PROG-12. *Done when*: the ISO
+  - *Needs* DESK-6, DESK-9, FS-5, PROG-12. *Done when*: the ISO
     boots in QEMU to the compositor with a terminal in it with no disk
     at all, a program is installed with `apt` in that session, and
     installed to a disk it comes up the same after a restart; its size
@@ -967,6 +986,14 @@ Next free id: PROG-14
 
 *When needed*
 
+- [ ] **PROG-14 The CPU-time clocks tell CPU time**:
+  `CLOCK_PROCESS_CPUTIME_ID` and `CLOCK_THREAD_CPUTIME_ID` answer with
+  the monotonic clock (`syscall.zig`), though the kernel counts what a
+  process has run (`proc.usage`, what `getrusage` tells); and
+  `getrusage` tells all of it as user time, none as system time. Found
+  when `/test/fork`'s check of a child's CPU time was made to go by the
+  kernel's count (2026-12-07): a program that measures itself with
+  these clocks measures the time that passed.
 - [ ] **PROG-2 Pseudo-terminals, what is left**: packet mode (`TIOCPKT`, which
   some terminal multiplexers and `ssh` servers use), flow control by
   Ctrl+S and Ctrl+Q (`IXON`), `VMIN` and `VTIME` other than one character
@@ -1084,7 +1111,7 @@ Next free id: HW-10
 
 ## Testing, CI and observability
 
-Next free id: TEST-7
+Next free id: TEST-9
 
 *When needed*
 

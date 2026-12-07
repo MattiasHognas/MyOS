@@ -30,6 +30,16 @@ A decision that is changed is changed here too, with the date and why.
 - **Linux's filesystem layout** (2026-11-26): the Filesystem Hierarchy
   Standard with a merged `/usr`, because programs have those paths
   written into them ([architecture](architecture.md)).
+- **MyOS's `init` at a path of its own, the links as Debian 13's**
+  (2026-12-07): the kernel starts `/usr/lib/myos/init`, a path no
+  package of Debian's has, so Debian's tree laid over the image (an
+  `init` of its own at `/usr/sbin/init`, the state's names hiding the
+  image's) cannot change what the machine starts; `/sbin/init` and
+  `/usr/bin/init` stay names for it while nothing hides them. The
+  image's `/bin`, `/sbin`, `/lib` and `/lib64` are links to `usr/bin`,
+  `usr/sbin`, `usr/lib` and `usr/lib64`, with `/usr/sbin` a directory,
+  as Debian 13 has them (`/sbin` was a link to `usr/bin`). Chosen over a
+  list of paths the state may not hide, and over leaving it.
 - **Benchmarks run under KVM against Linux on the same machine**, not on
   real hardware (2026-11-28): `tools/bench`.
 - **Version 0.1** once .NET programs run, serve over the network and keep
@@ -255,6 +265,24 @@ A decision that is changed is changed here too, with the date and why.
   once no entry on the disk points at it) waits for the next flush
   anything makes instead of making one a file: Linux's `vfat` orders
   nothing there at all ([persistence](persistence.md#fat32)).
+- **EROFS: files compressed with LZ4 read through the page cache, a
+  decoder of our own** (2026-12-07). The image is untrusted input, so
+  the LZ4 decoder is MyOS's own Zig, every length and distance checked
+  against what it was given (`src/kernel/fs/lz4.zig`), and nothing of
+  Linux's GPL code is taken: the layouts are from the format's
+  documentation (`erofs.zig`'s top comment). A page is decoded when the
+  page cache fills it, into a 64 KiB window each volume has from its
+  mount (LZ4's distance is at most 64 KiB), never on the kernel's stack,
+  with no buffer the size of a pcluster's output; the decode stays where
+  it stopped, so a file read in order is decoded once (Linux decodes a
+  pcluster into all of its pages at once: a task, measured first). Both
+  index forms, big pclusters, compressed tails inline (ztailpacking) and
+  extents stored as they are are read. Refused (`EIO` to a read):
+  fragments (a packed inode `mkfs.erofs` makes only when asked), the
+  other algorithms, lclusters of more than a block and the 48-bit
+  layout's extent records; each is a task. LZ4 has no checksum: damage that still decodes gives other bytes,
+  as on Linux; what does not decode, or a damaged index, is `EIO`.
+  `tools/mkerofs` compresses too (`--compress`), for the tests' disk.
 - **The system on a disk** (2026-11-30, done 2026-12-01): the kernel's
   command line names an EROFS partition as the root and a myfs partition
   as the state (`root=LABEL=root state=LABEL=state` in `limine.conf`;
@@ -295,6 +323,32 @@ A decision that is changed is changed here too, with the date and why.
   needs a work directory and renames to get there, myfs a transaction.
   The VFS's `What` carries `whiteout` and `opaque_dir` for the overlay;
   the VFS itself goes by `kind` alone (`.other` for a whiteout).
+- **A path is walked once a system call, and the walk's state is the one
+  place that knows where it is** (2026-12-07): `vfs.walk` goes through a
+  path a name after another with a `Walk` (the mount, held; the
+  directory, as the cache of names knows it; what the last name is), as
+  Linux's `nameidata` does, and hands what it came to to the call
+  (`vfs.Walked`), which asks nothing again. Paths stay strings, made
+  plain before the walk, and a link followed starts the walk again from
+  the root: `..` and the limit of 40 links are as they were. What a walk
+  found holds nothing: the mount is found again by its id, and a handle
+  is used only if no name changed since; it is for the first look at the
+  path in a call. A view's root, a path shown at another place and
+  mounts of a view's own come to the walk in `Walk.begin` and `mountAt`
+  ([todo](todo.md#views-rights-and-profiles)), not to the calls.
+- **Mounts are found by reading and held on a count of the CPU's own**
+  (2026-12-07): a slot keeps its mount's path (the first 40 bytes and the
+  length; a longer one is compared with the mount held) and id beside its
+  state, on a cache line only `mount` and `unmount` write, and a hold is
+  an increment on the holder's CPU's line, let go on the same count
+  wherever the thread is by then. The count goes up before the state is
+  looked at again and `unmount` closes the slot before it looks at the
+  counts, both with locked instructions (`tests/models/mount_pin.zig`,
+  with x86's store buffers). Chosen over a grace period as the cache of
+  names has: a call is in a filesystem across waits for the disk, which a
+  read section cannot be; and over a count in the slot, which every path
+  walk on every CPU wrote (the largest part of the kernel's own time in
+  `stat` with four copies). 16 KiB of counts (256 CPUs, 8 mounts).
 
 ## Network
 

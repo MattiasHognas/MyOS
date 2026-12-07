@@ -7,10 +7,43 @@
 //! paths here are absolute and normalized (`normalize`): no "." or "..",
 //! no doubled or trailing slashes.
 //!
-//! A path inside a filesystem is walked a name at a time through the
-//! cache of names (`names_core.zig`, whose top says what is kept and
-//! when it goes; the kernel's cache is `names.zig`'s, given here with
-//! `useNames`): `whatAt` asks the cache about each name in turn, and the
+//! **A path is walked once a system call** (`walk`; Linux's `path_walk`
+//! with its `nameidata`). The path a program gave, made plain, is gone
+//! through a name after another from the root, with where the walk is
+//! kept in a `Walk`: the mount it is in (held once, for as long as the
+//! walk is in it), the directory it stands in (its entry in the cache of
+//! names) and what the name it last looked at is. Each name is asked of
+//! the caller's view first (`Allowed`), then looked for among the mount
+//! points (the walk goes into the mount there), then in the cache, in
+//! the directory the walk stands in: one look a name. A symbolic link is
+//! replaced by its target in the path, and the walk starts again from the
+//! root (at most `MAX_LINKS` times). What the walk came to (the path with
+//! no link left in it, and what its last name is: `Walked`) is the
+//! caller's for the rest of the call: `kindOfWalked`, `statFile` and
+//! `lookupWalked` take it and walk nothing. The other calls here take a
+//! path that was walked (no links left in it) and find its mount
+//! (`resolve`) and what it names (`whatAt`, a walk inside the one mount)
+//! by it.
+//!
+//! **Mounts** are a table of `MAX_MOUNTS` slots, and come and go while
+//! paths are walked on other CPUs, with no lock. A walk finds a mount by
+//! reading only (`sees`): each slot has its mount's path (its length and
+//! first bytes) and id beside its state, on a cache line nothing writes
+//! but `mount` and `unmount`, and what a reader read is known to be one
+//! mount's by the id, read first and found again last. A call that uses
+//! a mount (asks its filesystem, reads its path) holds it meanwhile
+//! (`pin`): a count up, on a line of the CPU's own (`Pins`), so that
+//! walks on different CPUs write nothing they share; the count goes up
+//! before the slot's state is looked at again, and `unmount` closes the
+//! slot before it looks at every CPU's count, each in an order all CPUs
+//! agree on (sequentially consistent), so either the walk sees the slot
+//! closed and lets go, or `unmount` sees the hold and says `Busy`: a
+//! mount held, its path and its filesystem stay as they are
+//! (`tests/models/mount_pin.zig`).
+//!
+//! **The cache of names** (`names_core.zig`, whose top says what is kept
+//! and when it goes; the kernel's cache is `names.zig`'s, given here with
+//! `useNames`) is asked about each name in turn (`Walk.stepIn`), and the
 //! filesystem (`Fs.what`, by the path up to that name) only about a name
 //! the cache does not have. What a path names, whether it is a link (and
 //! where to), a directory or a FIFO, and that it names nothing, are
@@ -80,25 +113,35 @@ const Mount = struct {
 /// for every path.
 pub const MAX_MOUNTS = 8;
 
+/// The bytes of a mount's path kept in its slot (`Slot.head`).
+const HEAD = 40;
+
 /// A place in the mount table. Mounts come and go while other CPUs walk
-/// paths through the table, without a lock: each slot has a word that
-/// says whether it holds a mount, and counts the calls using it. A call
-/// pins a slot (the count up, only while it holds a mount) before it reads
-/// it, and unpins it when it is done with the mount and its filesystem;
-/// `unmount` empties a slot only when the count is 0, in the same atomic
-/// step, so a pinned mount, its path and its filesystem stay as they are.
-/// `mount` fills an empty slot before it says it holds a mount.
+/// paths through the table, without a lock (see the top, "Mounts"): a
+/// walk finds its mount by reading (`sees`), and holds it with a count of
+/// its own CPU's (`pin`).
 const Slot = struct {
-    state: std.atomic.Value(u32) = .init(0),
+    /// `EMPTY`, `FILLING` or `LIVE`. On a line that is written only when
+    /// a mount comes or goes: every path walk on every CPU reads it.
+    state: std.atomic.Value(u32) align(64) = .init(EMPTY),
+    /// The length of the mount's path, and its first `HEAD` bytes: what a
+    /// walk compares a path with, with nothing held. The path itself
+    /// (`mount.path`) is the mounter's memory, which may go once the
+    /// mount is gone, so it is read only by a caller that holds the mount.
+    len: std.atomic.Value(u32) = .init(0),
+    /// The mount's id: in the cache of names the parent of its root's
+    /// names, a new one for every mount, so nothing kept of another
+    /// filesystem is found under it; and what tells a reader that what it
+    /// read of the slot was one mount's (written last when the slot is
+    /// filled, read first and again last by a reader: `sees`).
+    instance: std.atomic.Value(u64) = .init(0),
+    head: [HEAD]u8 = @splat(0),
     mount: Mount = undefined,
-    /// The mount's id in the cache of names, the parent of its root's
-    /// names: a new one for every mount, so nothing kept of another
-    /// filesystem is found under it.
-    instance: u64 = 0,
     /// Changes of names begun in the mount, and those not yet ended
     /// (`beginChange`): a walk keeps what it found only if the first has
-    /// not moved, and keeps nothing while the second is not 0.
-    gen: std.atomic.Value(u64) = .init(0),
+    /// not moved, and keeps nothing while the second is not 0. On a line
+    /// of their own: every change of a name writes them.
+    gen: std.atomic.Value(u64) align(64) = .init(0),
     changing: std.atomic.Value(u32) = .init(0),
 };
 
@@ -118,24 +161,172 @@ pub fn useNames(cache: ?names_core.Interface) void {
     names = cache;
 }
 
-/// The slot holds a mount (and the low bits count its users).
-const LIVE: u32 = 1 << 31;
-/// The slot is being filled.
-const FILLING: u32 = 1 << 30;
+/// The slot holds no mount.
+const EMPTY: u32 = 0;
+/// The slot is being filled, or emptied: it holds no mount to a reader.
+const FILLING: u32 = 1;
+/// The slot holds a mount.
+const LIVE: u32 = 2;
 
 var slots: [MAX_MOUNTS]Slot = @splat(.{});
 
-/// The mount in `s`, with one more user, or null if it holds none.
-fn pin(s: *Slot) ?*const Mount {
-    var st = s.state.load(.acquire);
-    while (st & LIVE != 0) {
-        st = s.state.cmpxchgWeak(st, st + 1, .acquire, .acquire) orelse return &s.mount;
+/// The most CPUs that count their holds of mounts apart (as many as the
+/// kernel has CPUs at most, `percpu.MAX_CPUS`); a CPU beyond shares a
+/// count with another.
+pub const MAX_STRIPES = 256;
+
+/// One CPU's counts of the holds it took of each mount, on a line of its
+/// own: a hold is a write to the holder's line, not to one all CPUs
+/// share. A count is never below 0: a hold is let go on the count it was
+/// taken on (`Pinned.stripe`), whichever CPU its thread is on by then.
+const Pins = struct {
+    n: [MAX_MOUNTS]std.atomic.Value(u32) align(64) = @splat(.init(0)),
+};
+
+var pins: [MAX_STRIPES]Pins = @splat(.{});
+
+/// Which count the caller's holds go on: its CPU's number (`useStripes`).
+var stripe_of: ?*const fn () usize = null;
+
+/// Count holds of mounts on the count `f` says (the number of the CPU the
+/// caller is on, which may be another by the time it is used: any count
+/// is right). Set once at boot, and by tests; null: one count for all.
+pub fn useStripes(f: ?*const fn () usize) void {
+    stripe_of = f;
+}
+
+fn slotIndex(s: *const Slot) usize {
+    return (@intFromPtr(s) - @intFromPtr(&slots)) / @sizeOf(Slot);
+}
+
+/// A mount held: it, its path and its filesystem stay until `done`.
+const Pinned = struct {
+    slot: *Slot,
+    stripe: u32,
+
+    fn mount(p: *const Pinned) *const Mount {
+        return &p.slot.mount;
     }
+
+    fn done(p: *const Pinned) void {
+        unpin(p.slot, p.stripe);
+    }
+};
+
+/// The mount in `s`, held, or null if it holds none. The count goes up
+/// first and the slot's state is looked at after, both sequentially
+/// consistent (a `lock xadd`, then the load), and `unmount` closes the
+/// slot first and looks at the counts after: one of the two sees the
+/// other, so a mount is never taken apart under a hold
+/// (`tests/models/mount_pin.zig`).
+fn pin(s: *Slot) ?Pinned {
+    if (s.state.load(.acquire) != LIVE) return null;
+    const stripe: u32 = if (stripe_of) |f| @intCast(f() % MAX_STRIPES) else 0;
+    const n = &pins[stripe].n[slotIndex(s)];
+    _ = n.fetchAdd(1, .seq_cst);
+    if (s.state.load(.seq_cst) == LIVE) return .{ .slot = s, .stripe = stripe };
+    _ = n.fetchSub(1, .seq_cst);
     return null;
 }
 
-fn unpin(s: *Slot) void {
-    _ = s.state.fetchSub(1, .release);
+/// `pin`, if the mount in `s` is the one with the id `instance` (the one
+/// a reader saw, `sees`).
+fn pinAs(s: *Slot, instance: u64) ?Pinned {
+    const p = pin(s) orelse return null;
+    if (s.instance.load(.acquire) == instance) return p;
+    p.done();
+    return null;
+}
+
+fn unpin(s: *Slot, stripe: u32) void {
+    _ = pins[stripe].n[slotIndex(s)].fetchSub(1, .release);
+}
+
+/// Whether any hold of `s` is out: for `unmount`, after it closed the
+/// slot (no new hold succeeds from then on).
+fn pinned(s: *const Slot) bool {
+    const i = slotIndex(s);
+    for (&pins) |*p| {
+        if (p.n[i].load(.seq_cst) != 0) return true;
+    }
+    return false;
+}
+
+/// How a mount's path stands to a path asked about.
+const Rel = enum {
+    /// The mount is at the path.
+    at,
+    /// The path is at the mount or below it (the mount is above).
+    above,
+    /// The mount is below the path, not at it.
+    below,
+    /// The mount is at the path or below it, and is not the root.
+    at_or_below,
+};
+
+fn holds(rel: Rel, mount_path: []const u8, path: []const u8) bool {
+    return switch (rel) {
+        .at => std.mem.eql(u8, mount_path, path),
+        .above => within(path, mount_path),
+        .below => mount_path.len > path.len and within(mount_path, path),
+        .at_or_below => mount_path.len > 1 and within(mount_path, path),
+    };
+}
+
+/// What `sees` saw: the mount's id and its path's length.
+const Hit = struct { instance: u64, len: usize };
+
+/// Whether `s` holds a mount whose path stands to `path` as `rel` says,
+/// found out by reading only: nothing is written, nothing is held. The
+/// answer was true of the mount with the id returned at some moment
+/// during the call; to use the mount, hold it by that id (`pinAs`), which
+/// fails if it has gone since.
+///
+/// What is read is one mount's: `fill` writes the path's bytes and
+/// length before the id and the id before `LIVE`, a slot is filled again
+/// only after its mount went (not `LIVE`), and ids are never used twice;
+/// so the id read first, and after the bytes the slot `LIVE` and then the id again, means
+/// the bytes read between were that mount's, whole. A path longer than
+/// `HEAD` is compared in the mounter's memory, with the mount held.
+fn sees(s: *Slot, rel: Rel, path: []const u8) ?Hit {
+    if (s.state.load(.acquire) != LIVE) return null;
+    const instance = s.instance.load(.acquire);
+    const len: usize = s.len.load(.acquire);
+    // By the lengths first: most slots are told apart by them alone.
+    switch (rel) {
+        .at => if (len != path.len) return null,
+        .above => if (len > path.len) return null,
+        .below => if (len <= path.len) return null,
+        .at_or_below => if (len < path.len) return null,
+    }
+    if (len <= HEAD) {
+        if (!holds(rel, s.head[0..len], path)) return null;
+    } else {
+        // The two share what the shorter has, whichever way they stand.
+        const common = @min(HEAD, path.len);
+        if (!std.mem.eql(u8, s.head[0..common], path[0..common])) return null;
+    }
+    // The state first, the id after: a slot being filled again has its
+    // new bytes before its new id, and is not `LIVE` until both are in,
+    // so `LIVE` and then the same id means no filling touched the bytes
+    // read. (The id first would let a filling end between the two looks:
+    // the old id, then `LIVE`, with the new mount's bytes read.)
+    if (s.state.load(.acquire) != LIVE or s.instance.load(.acquire) != instance) return null;
+    if (len > HEAD) {
+        const p = pinAs(s, instance) orelse return null;
+        defer p.done();
+        if (!holds(rel, p.mount().path, path)) return null;
+    }
+    return .{ .instance = instance, .len = len };
+}
+
+/// The mount at `path` itself, held; null if there is none.
+fn mountAt(path: []const u8) ?Pinned {
+    for (&slots) |*s| {
+        const hit = sees(s, .at, path) orelse continue;
+        if (pinAs(s, hit.instance)) |p| return p;
+    }
+    return null;
 }
 
 /// What is in a directory, one entry at a time.
@@ -467,8 +658,9 @@ pub fn syncAt(path: []const u8) Error!void {
 pub fn syncAll() bool {
     var ok = true;
     for (&slots) |*s| {
-        const m = pin(s) orelse continue;
-        defer unpin(s);
+        const p = pin(s) orelse continue;
+        defer p.done();
+        const m = p.mount();
         const f = m.fs.sync orelse continue;
         f(m.fs.ctx) catch {
             ok = false;
@@ -597,17 +789,25 @@ pub fn makeFifo(path: []const u8, id: u64) Error!void {
 /// the root meanwhile (it waits until nothing does).
 pub fn mountRoot(fs: Fs) void {
     for (&slots) |*s| {
-        const m = pin(s) orelse continue;
-        const is_root = m.path.len == 1;
-        unpin(s);
-        if (!is_root) continue;
-        while (s.state.cmpxchgWeak(LIVE, FILLING, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
-        s.mount = .{ .path = "/", .fs = fs };
-        s.instance = newInstance();
-        s.state.store(LIVE, .release);
+        if (sees(s, .at, "/") == null) continue;
+        while (s.state.cmpxchgWeak(LIVE, FILLING, .seq_cst, .seq_cst) != null) std.atomic.spinLoopHint();
+        while (pinned(s)) std.atomic.spinLoopHint();
+        fill(s, "/", fs);
         return;
     }
     mount("/", fs) catch unreachable; // the first mount
+}
+
+/// The mount of `fs` at `path` put in `s`, which is `FILLING`: in the
+/// order `sees` relies on, the id after what it vouches for, and `LIVE`
+/// last.
+fn fill(s: *Slot, path: []const u8, fs: Fs) void {
+    const n = @min(path.len, HEAD);
+    @memcpy(s.head[0..n], path[0..n]);
+    s.len.store(@intCast(path.len), .release);
+    s.mount = .{ .path = path, .fs = fs };
+    s.instance.store(newInstance(), .release);
+    s.state.store(LIVE, .seq_cst);
 }
 
 /// Mount `fs` at `path`, which must be normalized and stay valid until it
@@ -615,10 +815,8 @@ pub fn mountRoot(fs: Fs) void {
 /// was there before.
 pub fn mount(path: []const u8, fs: Fs) error{TooManyMounts}!void {
     for (&slots) |*s| {
-        if (s.state.cmpxchgStrong(0, FILLING, .acquire, .monotonic) != null) continue;
-        s.mount = .{ .path = path, .fs = fs };
-        s.instance = newInstance();
-        s.state.store(LIVE, .release);
+        if (s.state.cmpxchgStrong(EMPTY, FILLING, .seq_cst, .seq_cst) != null) continue;
+        fill(s, path, fs);
         return;
     }
     return error.TooManyMounts;
@@ -637,35 +835,39 @@ pub const UnmountError = error{
 /// the caller to take apart: nothing reaches it through the table any
 /// more. Calls to `mount` and `unmount` must not be made at once (the
 /// kernel's mount call holds a lock); calls walking paths may be. While
-/// an unmount that turns out to be `Busy` asks the filesystem, paths below
-/// the mount point go to the filesystem it is on, for that moment.
+/// an unmount that turns out to be `Busy` looks for holds of the mount
+/// and asks the filesystem, paths below the mount point go to the
+/// filesystem it is on, for that moment.
 pub fn unmount(path: []const u8) UnmountError!Fs {
     var found: ?*Slot = null;
     for (&slots) |*s| {
-        const m = pin(s) orelse continue;
-        defer unpin(s);
-        if (std.mem.eql(u8, m.path, path)) {
+        if (sees(s, .at, path) != null) {
             found = s;
-        } else if (m.path.len > path.len and within(m.path, path)) return error.Busy;
+        } else if (sees(s, .below, path) != null) return error.Busy;
     }
     const s = found orelse return error.NotMounted;
-    // No users, in the same step: no call is inside the filesystem, and
-    // none can start.
-    if (s.state.cmpxchgStrong(LIVE, FILLING, .acquire, .monotonic) != null) return error.Busy;
+    // Closed first, the holds looked for after (`pin`): no call is inside
+    // the filesystem, and none can start.
+    if (s.state.cmpxchgStrong(LIVE, FILLING, .seq_cst, .seq_cst) != null) return error.Busy;
+    if (pinned(s)) {
+        s.state.store(LIVE, .seq_cst);
+        return error.Busy;
+    }
     const fs = s.mount.fs;
     if (fs.busy) |busy| {
         if (busy(fs.ctx)) {
-            s.state.store(LIVE, .release);
+            s.state.store(LIVE, .seq_cst);
             return error.Busy;
         }
     }
-    s.state.store(0, .release);
+    s.state.store(EMPTY, .seq_cst);
     return fs;
 }
 
 /// Remove every mount: for tests.
 pub fn unmountAll() void {
     slots = @splat(.{});
+    pins = @splat(.{});
 }
 
 /// Remove every mount for a reboot or a power-off, after the syncs: each
@@ -678,10 +880,10 @@ pub fn unmountForShutdown() usize {
     var paths: [MAX_MOUNTS][]const u8 = undefined;
     var n: usize = 0;
     for (&slots) |*s| {
-        if (pin(s)) |m| {
-            paths[n] = m.path;
+        if (pin(s)) |p| {
+            paths[n] = p.mount().path;
             n += 1;
-            unpin(s);
+            p.done();
         }
     }
     // The deepest first: a parent is never unmounted below a child.
@@ -718,11 +920,13 @@ fn within(path: []const u8, dir: []const u8) bool {
     return std.mem.startsWith(u8, path, dir) and (path.len == dir.len or path[dir.len] == '/');
 }
 
-/// Where a path is: the mount (pinned until `done`) and the path inside
+/// Where a path is: the mount (held until `done`) and the path inside
 /// its filesystem (which starts with a slash; the mount point itself is
 /// "/"). Small, since every call that takes a path keeps one in its frame.
 const At = struct {
     slot: *Slot,
+    /// The count the hold is on (`Pinned.stripe`).
+    stripe: u32,
     rest: []const u8,
 
     fn fs(at: *const At) *const Fs {
@@ -736,30 +940,36 @@ const At = struct {
     }
 
     fn done(at: *const At) void {
-        unpin(at.slot);
+        unpin(at.slot, at.stripe);
+    }
+
+    /// `path`, which is at the mount `p` or below it, inside it.
+    fn of(p: Pinned, path: []const u8) At {
+        const mount_path = p.mount().path;
+        const rest = path[if (mount_path.len == 1) 0 else mount_path.len..];
+        return .{ .slot = p.slot, .stripe = p.stripe, .rest = if (rest.len == 0) "/" else rest };
     }
 };
 
 /// The filesystem `path` belongs to: the one mounted at its longest
-/// matching prefix.
+/// matching prefix, found by reading the table (`sees`) and then held.
 fn resolve(path: []const u8) ?At {
     if (path.len == 0 or path[0] != '/') return null;
-    var best: ?*Slot = null;
-    var best_len: usize = 0;
-    for (&slots) |*s| {
-        const m = pin(s) orelse continue;
-        if (within(path, m.path) and (best == null or m.path.len > best_len)) {
-            if (best) |b| unpin(b);
-            best = s;
-            best_len = m.path.len;
-        } else unpin(s);
+    while (true) {
+        var best: ?*Slot = null;
+        var best_hit: Hit = undefined;
+        for (&slots) |*s| {
+            const hit = sees(s, .above, path) orelse continue;
+            if (best == null or hit.len > best_hit.len) {
+                best = s;
+                best_hit = hit;
+            }
+        }
+        const s = best orelse return null;
+        // (Gone since it was seen: the table is looked at again.)
+        const p = pinAs(s, best_hit.instance) orelse continue;
+        return At.of(p, path);
     }
-    const s = best orelse return null;
-    // By pointer: a mount is large (all of a filesystem's functions), and
-    // copies of the table would fill a kernel stack frame.
-    const m = &s.mount;
-    const rest = path[if (m.path.len == 1) 0 else m.path.len..];
-    return .{ .slot = s, .rest = if (rest.len == 0) "/" else rest };
 }
 
 /// What `whatAt` found.
@@ -771,107 +981,210 @@ const Answer = struct {
     seen: ?u64 = null,
 };
 
+/// Where a walk of a path is, a name after another (Linux's `nameidata`):
+/// the mount it is in, the directory it stands in as the cache of names
+/// knows it, and what the name it last looked at is. One of these is all
+/// a path walk keeps, whatever the path's length; the path itself is the
+/// caller's.
+///
+/// Everything a walk needs to know where it is, is here, and it comes to
+/// be here in three places only: `begin` (where a walk starts, and starts
+/// again after a link: the root), `enter` (into the mount at the path
+/// walked so far, `crossed`) and `stepIn` (a name further in the mount). A view
+/// that shows its paths at another place, or has mounts of its own
+/// (`docs/todo.md`, "Views that move as well as hide"), changes those:
+/// `begin` starts at the view's root (a mount, a directory's entry and
+/// the path inside the mount: what `slot`, `parent` and `skipped` hold),
+/// and `mountAt` looks in the view's mounts.
+const Walk = struct {
+    /// The mount the walk is in, held (`leave`); null: in none.
+    slot: ?*Slot = null,
+    stripe: u32 = 0,
+    /// How the next name in the mount is found: in the cache, under
+    /// `parent`; from the filesystem, by the path, since the cache cannot
+    /// say (there is none, a change of a name is in progress, or what led
+    /// here is not kept in it); or not at all, since a name before it is
+    /// nothing, and so is everything below.
+    mode: enum(u8) { cached, asked, nothing } = .nothing,
+    /// How much of the path the mount point takes (`At.skipped`).
+    skipped: usize = 0,
+    /// The directory the walk stands in: its entry's id in the cache.
+    parent: u64 = 0,
+    /// The mount's change count when the walk went into it, if no change
+    /// was in progress then (`Answer.seen`).
+    seen: ?u64 = null,
+    /// What the name last looked at is.
+    w: What = .{ .kind = .none },
+
+    /// Where a walk of `path` starts, and starts again once a link was
+    /// replaced by its target: at the root.
+    fn begin(st: *Walk, path: []const u8) void {
+        st.leave();
+        st.mode = .nothing;
+        st.skipped = 0;
+        st.w = .{ .kind = .none };
+        if (path.len == 0 or path[0] != '/') return;
+        if (mountAt("/")) |p| st.enter(p.slot, p.stripe, 0);
+    }
+
+    /// Out of the mount the walk is in: its hold let go.
+    fn leave(st: *Walk) void {
+        if (st.slot) |s| unpin(s, st.stripe);
+        st.slot = null;
+    }
+
+    /// The walk stands at the root of the mount in `s`, held on the count
+    /// `stripe`, whose mount point takes `skipped` bytes of the path.
+    noinline fn enter(st: *Walk, s: *Slot, stripe: u32, skipped: usize) void {
+        st.slot = s;
+        st.stripe = stripe;
+        st.skipped = skipped;
+        const seen = s.gen.load(.acquire);
+        const cached = names != null and s.changing.load(.acquire) == 0;
+        st.seen = if (cached) seen else null;
+        st.mode = if (cached) .cached else .asked;
+        st.parent = s.instance.load(.monotonic);
+        st.w = .{ .kind = .directory };
+    }
+
+    /// Whether a filesystem is mounted at `path`, the path walked so far:
+    /// the walk goes into it then, and stands at its root. (A path's
+    /// mount is the one at its longest prefix: a path a name longer has
+    /// another mount only if one is mounted at it.)
+    noinline fn crossed(st: *Walk, path: []const u8) bool {
+        const p = mountAt(path) orelse return false;
+        st.leave();
+        st.enter(p.slot, p.stripe, path.len);
+        return true;
+    }
+
+    /// A name further in the mount the walk is in: `name`, and `rest`, the
+    /// path inside the mount up to and with it. What it is,
+    /// is in `st.w` after (`whole`: and is wanted whatever it costs; else
+    /// only whether it is a link has to be right). A link's target is
+    /// copied into `target` as far as it fits, and its whole length
+    /// returned; null for what is no link.
+    ///
+    /// (Its frame is under the filesystem's when it is asked, the deepest
+    /// place a path walk goes: it is kept small, the looking in the cache
+    /// and the keeping in functions of their own.)
+    noinline fn stepIn(st: *Walk, rest: []const u8, name: []const u8, target: []u8, whole: bool) ?usize {
+        const s = st.slot orelse return null;
+        const fs = &s.mount.fs;
+        switch (st.mode) {
+            .nothing => return null,
+            .cached => switch (st.kept(s, name, target)) {
+                .link => return st.w.target_len,
+                .other => return null,
+                .miss => {},
+            },
+            .asked => if (!whole and (names == null or fs.what == null)) {
+                // Only whether it is a link, in the one call that says so.
+                const f = fs.readlink orelse return null;
+                return f(fs.ctx, rest, target);
+            },
+        }
+        whatIn(fs, rest, &st.w, target);
+        if (st.mode == .asked) return if (st.w.kind == .symlink) st.w.target_len else null;
+        // Not in the cache: what the filesystem says of the path up to
+        // the name is kept.
+        return st.took(st.keep(s, name, target));
+    }
+
+    /// `stepIn` from the cache: `name` in the directory the walk stands
+    /// in, if the cache has it. Then `st.w` says what it is, and the walk
+    /// stands past it.
+    noinline fn kept(st: *Walk, s: *const Slot, name: []const u8, target: []u8) enum { miss, link, other } {
+        const nc = names.?;
+        const info = nc.find(nc.ctx, st.parent, name, s.mount.fs.fold_case, target) orelse return .miss;
+        // A link kept without its target, which is wanted now: asked
+        // again, and kept with it.
+        if (info.kind == .symlink and info.target_len == null and target.len != 0) return .miss;
+        st.w = .{ .kind = info.kind, .handle = info.handle, .fifo = info.fifo, .target_len = info.target_len orelse 0 };
+        return if (st.took(info.id) != null) .link else .other;
+    }
+
+    /// The name looked at is what `st.w` says, and its entry in the cache
+    /// has the id `id` (null: it has none): where the walk stands now.
+    fn took(st: *Walk, id: ?u64) ?usize {
+        switch (st.w.kind) {
+            .symlink => return st.w.target_len,
+            .directory => if (id) |i| {
+                st.parent = i;
+            } else {
+                st.mode = .asked;
+            },
+            // Nothing on the way: nothing at the end.
+            .none => st.mode = .nothing,
+            // A file on the way, or what could not be read: the
+            // filesystem says what is below (`ENOTDIR` is the caller's).
+            else => st.mode = .asked,
+        }
+        return null;
+    }
+
+    /// What the filesystem said of `name` in the directory the walk
+    /// stands in (`st.w`), kept in the cache; its entry's id, or null.
+    noinline fn keep(st: *const Walk, s: *Slot, name: []const u8, target: []u8) ?u64 {
+        const nc = names.?;
+        const w = &st.w;
+        const whole = w.kind == .symlink and target.len != 0 and w.target_len <= target.len;
+        const found: names_core.Found = .{ .kind = w.kind, .handle = w.handle, .fifo = w.fifo, .target = if (whole) target[0..w.target_len] else null };
+        return nc.insert(nc.ctx, st.parent, name, s.mount.fs.fold_case, &found, &s.gen, st.seen.?);
+    }
+
+    /// What the walk came to, for the calls after it (`Walked`).
+    noinline fn tell(st: *const Walk, out: *Walked) void {
+        const s = st.slot orelse return;
+        out.* = .{ .instance = s.instance.load(.monotonic), .slot = @intCast(slotIndex(s)), .kind = st.w.kind, .handle = st.w.handle, .fifo = st.w.fifo, .seen = st.seen };
+    }
+};
+
+/// Where the name that starts at `start` in `path` ends: at the next
+/// slash, or at the path's end. (A function of its own, and a plain loop:
+/// names are short, and a walk's frames are under a filesystem's.)
+noinline fn nameEnd(path: []const u8, start: usize) usize {
+    var end = start;
+    while (end < path.len and path[end] != '/') end += 1;
+    return end;
+}
+
 /// What `at.rest` names: from the cache of names as far as it has the
 /// path, a name at a time, and from the filesystem for the rest (what it
 /// says is kept, unless a change of a name began meanwhile). A link's
 /// target is copied into `target` as far as it fits (its whole length in
-/// `out.w.target_len`).
-///
-/// (Its frame, and `missed`'s, are under the filesystem's when it is
-/// asked, the deepest place a path walk goes: both are kept small, the
-/// walk's state in a `Walk`, the looking in the cache in `walkCached`.)
+/// `out.w.target_len`). Links on the way are not followed, and the walk
+/// stays in the mount of `at`: for a path whose links were followed
+/// already (`walk`).
 fn whatAt(at: *const At, target: []u8, out: *Answer) void {
     out.* = .{};
     if (at.rest.len == 1) {
         out.w.kind = .directory; // the filesystem's root
         return;
     }
-    var walk: Walk = .{ .parent = at.slot.instance, .start = 1, .seen = at.slot.gen.load(.acquire) };
-    if (names == null or at.slot.changing.load(.acquire) != 0) return whatIn(at.fs(), at.rest, &out.w, target);
-    out.seen = walk.seen;
-    while (true) switch (walkCached(at, target, &walk, out)) {
-        .done => return,
-        .miss => if (!missed(at, target, &walk, out)) return,
-        .whole => return whatIn(at.fs(), at.rest, &out.w, target),
-    };
-}
-
-/// Where a walk through the cache is: the directory's entry, where the
-/// next name starts in the path, and the mount's change count it began
-/// with.
-const Walk = struct { parent: u64, start: usize, seen: u64 };
-
-/// What `walkCached` came to: the answer is in `out`; the next name is
-/// not in the cache (`missed`); or the whole path is the filesystem's to
-/// say.
-const Step = enum { done, miss, whole };
-
-/// The names of `at.rest` from `walk.start` on, as far as the cache has
-/// them.
-noinline fn walkCached(at: *const At, target: []u8, walk: *Walk, out: *Answer) Step {
-    const nc = names.?;
+    // (The hold is the caller's: the walk does not `leave`.)
+    var st: Walk = .{};
+    st.enter(at.slot, at.stripe, 0);
+    out.seen = st.seen;
     const rest = at.rest;
-    while (true) {
-        const end = std.mem.indexOfScalarPos(u8, rest, walk.start, '/') orelse rest.len;
+    var start: usize = 1;
+    while (st.mode == .cached) {
+        const end = nameEnd(rest, start);
         const last = end == rest.len;
-        const info = nc.find(nc.ctx, walk.parent, rest[walk.start..end], at.fs().fold_case, if (last) target else &.{}) orelse return .miss;
+        const is_link = st.stepIn(rest[0..end], rest[start..end], if (last) target else target[0..0], last);
         if (last) {
-            // A link kept without its target, which is wanted now: asked
-            // again, and kept with it.
-            if (info.kind == .symlink and info.target_len == null and target.len != 0) return .miss;
-            out.w = .{ .kind = info.kind, .handle = info.handle, .fifo = info.fifo, .target_len = info.target_len orelse 0 };
-            return .done;
+            out.w = st.w;
+            return;
         }
-        switch (info.kind) {
-            .directory => {
-                walk.parent = info.id;
-                walk.start = end + 1;
-            },
-            // Nothing on the way: nothing at the end.
-            .none => {
-                out.w = .{ .kind = .none };
-                return .done;
-            },
-            // A file on the way: the filesystem says what the whole path
-            // is (`ENOTDIR` is the caller's).
-            else => return .whole,
-        }
+        // A link on the way: the filesystem says what the whole path is.
+        if (is_link != null) break;
+        start = end + 1;
     }
-}
-
-/// For `whatAt`: the name at `walk.start` of `at.rest` was not in the
-/// cache (or not all of it). What its filesystem says of the path up to
-/// it is kept, and the walk goes on past it (true), or the answer is in
-/// `out` (false).
-noinline fn missed(at: *const At, target: []u8, walk: *Walk, out: *Answer) bool {
-    const end = std.mem.indexOfScalarPos(u8, at.rest, walk.start, '/') orelse at.rest.len;
-    const last = end == at.rest.len;
-    const t = if (last) target else target[0..0];
-    whatIn(at.fs(), at.rest[0..end], &out.w, t);
-    const id = keep(at, walk, end, t, &out.w);
-    if (last) return false;
-    switch (out.w.kind) {
-        .directory => if (id) |i| {
-            walk.parent = i;
-            walk.start = end + 1;
-            return true;
-        },
-        .none => return false,
-        else => {},
+    if (st.mode == .nothing) {
+        out.w = .{ .kind = .none };
+        return;
     }
-    // A file on the way, what could not be read, or a directory not kept.
-    whatIn(at.fs(), at.rest, &out.w, target);
-    return false;
-}
-
-/// What `missed` found of the name ending at `end`, kept in the cache;
-/// its entry's id, or null.
-noinline fn keep(at: *const At, walk: *const Walk, end: usize, target: []u8, w: *const What) ?u64 {
-    const nc = names.?;
-    const name = at.rest[walk.start..end];
-    const whole = w.kind == .symlink and target.len != 0 and w.target_len <= target.len;
-    const found: names_core.Found = .{ .kind = w.kind, .handle = w.handle, .fifo = w.fifo, .target = if (whole) target[0..w.target_len] else null };
-    return nc.insert(nc.ctx, walk.parent, name, at.fs().fold_case, &found, &at.slot.gen, walk.seen);
+    whatIn(at.fs(), rest, &out.w, target);
 }
 
 /// What `path` names, for a caller that would otherwise ask whether it is
@@ -893,11 +1206,26 @@ pub fn kindOf(path: []const u8) Kind {
     return .{ .kind = a.w.kind, .fifo = a.w.fifo, .mount_below = mountBelow(path) };
 }
 
+/// `kindOf` of the path `walked` is of (`walk`), by what the walk found:
+/// nothing is walked again.
+pub fn kindOfWalked(path: []const u8, walked: *const Walked) Kind {
+    if (walked.instance == 0) return kindOf(path);
+    return .{ .kind = walked.kind, .fifo = walked.fifo, .mount_below = mountBelow(path) };
+}
+
 /// Look up the file at `path`. Returns null if there is none (or it is a
 /// directory, or nothing is mounted). The node holds the file until it is
 /// given to `release`.
 pub fn lookup(path: []const u8) ?Node {
-    return switch (lookupFile(path, null)) {
+    return switch (lookupFile(path, null, null)) {
+        .node => |n| n,
+        else => null,
+    };
+}
+
+/// `lookup` of the path `walked` is of (`walk`), by what the walk found.
+pub fn lookupWalked(path: []const u8, walked: *const Walked) ?Node {
+    return switch (lookupFile(path, null, walked)) {
         .node => |n| n,
         else => null,
     };
@@ -913,20 +1241,49 @@ pub const FileFound = union(enum) {
     node: Node,
 };
 
-/// What `stat` needs of the file at `path`, in one walk: its metadata by
-/// the handle the cache of names kept, from its filesystem with no node
-/// made (`Fs.file_meta`), into `out`; else its node, as `lookup` gives it.
-pub fn statFile(path: []const u8, out: *FileMeta) FileFound {
-    return lookupFile(path, out);
+/// What `stat` needs of the file at `path`: its metadata by the handle
+/// the cache of names kept, from its filesystem with no node made
+/// (`Fs.file_meta`), into `out`; else its node, as `lookup` gives it.
+/// With `walked` (the path's, from `walk`) nothing is walked: the handle
+/// is the one the walk found; without, in one walk.
+pub fn statFile(path: []const u8, walked: ?*const Walked, out: *FileMeta) FileFound {
+    return lookupFile(path, out, walked);
 }
 
-/// `lookup`, or with `meta` `statFile`.
-fn lookupFile(path: []const u8, meta: ?*FileMeta) FileFound {
-    const at = resolve(path) orelse return .none;
+/// The mount the walk of `path` ended in, held, if it is still there; null
+/// if it has gone (and for a path that is not in it: not the path walked).
+fn atWalked(path: []const u8, walked: *const Walked) ?At {
+    if (walked.instance == 0) return null;
+    const p = pinAs(&slots[walked.slot], walked.instance) orelse return null;
+    if (!within(path, p.mount().path)) {
+        p.done();
+        return null;
+    }
+    return At.of(p, path);
+}
+
+/// For `lookupFile`: where `path` is, and what it names if `walked` says
+/// (then `a` is filled in and `answered` set). A function of its own: its
+/// temporaries are not in `lookupFile`'s frame, which is under the
+/// filesystem's.
+noinline fn heldFor(path: []const u8, walked: ?*const Walked, a: *Answer, answered: *bool) ?At {
+    if (walked) |w| if (atWalked(path, w)) |at| {
+        a.* = .{ .w = .{ .kind = w.kind, .handle = w.handle, .fifo = w.fifo }, .seen = w.seen };
+        answered.* = true;
+        return at;
+    };
+    return resolve(path);
+}
+
+/// `lookup`, or with `meta` `statFile`; with `walked`, by what the walk
+/// of `path` found, as long as its mount is there.
+fn lookupFile(path: []const u8, meta: ?*FileMeta, walked: ?*const Walked) FileFound {
+    var a: Answer = undefined;
+    var answered = false;
+    const at = heldFor(path, walked, &a, &answered) orelse return .none;
     defer at.done();
     if (names == null) return nodeFound(at.fs().lookup(at.fs().ctx, at.rest));
-    var a: Answer = undefined;
-    whatAt(&at, &.{}, &a);
+    if (!answered) whatAt(&at, &.{}, &a);
     switch (a.w.kind) {
         .file => {},
         .unknown => return nodeFound(at.fs().lookup(at.fs().ctx, at.rest)),
@@ -947,7 +1304,6 @@ fn nodeFound(n: ?Node) FileFound {
     return if (n) |node| .{ .node = node } else .none;
 }
 
-
 /// The node of the file `a` found, by its handle; null if it is not a file
 /// any more, or a change of a name began since the walk did (the handle
 /// may be another file's after one).
@@ -961,9 +1317,7 @@ noinline fn nodeByHandle(at: *const At, a: *const Answer) ?Node {
 /// Whether a mount lies below `path` (not at it).
 fn mountBelow(path: []const u8) bool {
     for (&slots) |*s| {
-        const m = pin(s) orelse continue;
-        defer unpin(s);
-        if (m.path.len > path.len and within(m.path, path)) return true;
+        if (sees(s, .below, path) != null) return true;
     }
     return false;
 }
@@ -989,7 +1343,7 @@ fn endChange(at: *const At) void {
 fn forget(at: *const At, rest: []const u8) void {
     const nc = names orelse return;
     if (rest.len <= 1) return;
-    var parent = at.slot.instance;
+    var parent = at.slot.instance.load(.monotonic);
     var start: usize = 1;
     while (true) {
         const end = std.mem.indexOfScalarPos(u8, rest, start, '/') orelse rest.len;
@@ -1049,9 +1403,7 @@ pub fn truncate(node: *const Node, size: u64) Error!void {
 /// stays where and what it is.
 fn holdsMount(path: []const u8) bool {
     for (&slots) |*s| {
-        const m = pin(s) orelse continue;
-        defer unpin(s);
-        if (m.path.len > 1 and within(m.path, path)) return true;
+        if (sees(s, .at_or_below, path) != null) return true;
     }
     return false;
 }
@@ -1059,9 +1411,7 @@ fn holdsMount(path: []const u8) bool {
 /// Whether a filesystem is mounted at `path` itself.
 pub fn isMountPoint(path: []const u8) bool {
     for (&slots) |*s| {
-        const m = pin(s) orelse continue;
-        defer unpin(s);
-        if (std.mem.eql(u8, m.path, path)) return true;
+        if (sees(s, .at, path) != null) return true;
     }
     return false;
 }
@@ -1192,8 +1542,9 @@ noinline fn nextMount(at: *const At, dir: []const u8, cookie: *u64, name_buf: []
     var index: usize = @intCast(cookie.* & ~MOUNTS_PHASE);
     while (index < slots.len) : (index += 1) {
         const s = &slots[index];
-        const m = pin(s) orelse continue;
-        defer unpin(s);
+        const held = pin(s) orelse continue;
+        defer held.done();
+        const m = held.mount();
         const name = mountNameIn(m, dir) orelse continue;
         if (name.len > name_buf.len) continue;
         // Once only: not if a mount earlier in the table gives the same
@@ -1201,8 +1552,8 @@ noinline fn nextMount(at: *const At, dir: []const u8, cookie: *u64, name_buf: []
         var seen = false;
         for (slots[0..index]) |*e| {
             const other = pin(e) orelse continue;
-            defer unpin(e);
-            if (mountNameIn(other, dir)) |n| seen = seen or std.mem.eql(u8, n, name);
+            defer other.done();
+            if (mountNameIn(other.mount(), dir)) |n| seen = seen or std.mem.eql(u8, n, name);
         }
         if (seen) continue;
         if (at.fs().is_dir) |is_dir| {
@@ -1267,35 +1618,79 @@ pub const Allowed = struct {
 /// `followLinks`, asking `allowed` (if given) about every part of the path
 /// before it looks at it, the parts a link leads to included.
 pub fn followLinksChecked(out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allowed: ?Allowed) (Error || error{Loop})![]const u8 {
+    return walk(out, scratch, path, follow_last, allowed, null);
+}
+
+/// What a walk found the path it came to to be (`walk`), for the calls
+/// that come next in the same system call (`kindOfWalked`, `statFile`,
+/// `lookupWalked`), which then walk nothing. It is what the walk saw: to
+/// be used at once, before the caller changes a name itself. It holds
+/// nothing: the mount is found again by its id, and if it has gone, the
+/// path is walked.
+pub const Walked = struct {
+    /// The id of the mount the path is in; 0: none, nothing is known.
+    instance: u64 = 0,
+    /// The mount's place in the table.
+    slot: u8 = 0,
+    /// What the path names (`What`).
+    kind: names_core.Kind = .unknown,
+    handle: u64 = 0,
+    fifo: u64 = 0,
+    /// As `Answer.seen`: whether, and until when, `handle` may be used.
+    seen: ?u64 = null,
+};
+
+/// `followLinksChecked`, and what the path it comes to names, in
+/// `walked` (if given): the one walk of a path a system call makes.
+///
+/// The path is walked once, a name after another, with where the walk is
+/// kept in a `Walk`: each name is one look in the cache of names, in the
+/// directory the walk stands in, and the mount is held once for as long
+/// as the walk is in it. A link replaced by its target starts the walk
+/// again, from the root.
+pub fn walk(out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allowed: ?Allowed, walked: ?*Walked) (Error || error{Loop})![]const u8 {
+    if (walked) |w| w.* = .{};
     if (out.len < path.len) return error.NameTooLong;
     @memcpy(out[0..path.len], path);
     var len = path.len;
     var hops: usize = 0;
+    var st: Walk = .{};
+    defer st.leave();
     // Each pass looks at the parts of the path from the first on, and
     // starts again after replacing a link with its target.
     outer: while (true) {
+        st.begin(out[0..len]);
         var end: usize = 1;
         while (end < len) {
             // The next part ends at the next slash or at the end.
-            end = (std.mem.indexOfScalarPos(u8, out[0..len], end, '/') orelse len);
+            const start = end;
+            end = nameEnd(out[0..len], end);
             const last = end == len;
             if (allowed) |a| if (!a.allows(a.ctx, out[0..end])) return error.NotFound;
-            if (last and !follow_last) break;
-            // The target, read into the start of `scratch`.
-            const target_len = readLink(out[0..end], scratch) orelse {
+            // The last part, if a link is not followed there: looked at
+            // only for a caller that wants to know what it is.
+            const follow = !last or follow_last;
+            if (!follow and walked == null) break;
+            // Into the mount at the path so far, if there is one (the
+            // name is its root); else the name is looked for in the
+            // mount the walk is in, and if it is a link, its target read
+            // into the start of `scratch`.
+            const target_len = (if (st.crossed(out[0..end])) null else st.stepIn(out[st.skipped..end], out[start..end], if (follow) scratch else scratch[0..0], last and walked != null)) orelse {
                 end += 1;
                 continue;
             };
+            if (!follow) break;
             hops += 1;
             if (hops > MAX_LINKS) return error.Loop;
             len = try spliceTarget(out, scratch, end, len, target_len);
             continue :outer;
         }
+        if (walked) |w| st.tell(w);
         return out[0..len];
     }
 }
 
-/// For `followLinksChecked`: the link that is `out[0..end]` of the path
+/// For `walk`: the link that is `out[0..end]` of the path
 /// `out[0..len]` replaced by its target (the first `target_len` bytes of
 /// `scratch`), the rest of the path after it, made plain again in `out`;
 /// the new length. Its own function, not inlined: its temporaries stay
@@ -1381,21 +1776,13 @@ pub fn readUser(node: *const Node, offset: u64, addr: u64, len: usize) Error!Use
 /// a directory of it (`fs/subtree.zig`) and knows it stays: the kernel's
 /// own, at boot. Null before there is one.
 pub fn rootFs() ?Fs {
-    for (&slots) |*s| {
-        const m = pin(s) orelse continue;
-        defer unpin(s);
-        if (m.path.len == 1) return m.fs;
-    }
-    return null;
+    return fsMountedAt("/");
 }
 
 /// The filesystem mounted at `path` itself, for a caller that knows it
 /// stays (`rootFs`).
 pub fn fsMountedAt(path: []const u8) ?Fs {
-    for (&slots) |*s| {
-        const m = pin(s) orelse continue;
-        defer unpin(s);
-        if (std.mem.eql(u8, m.path, path)) return m.fs;
-    }
-    return null;
+    const p = mountAt(path) orelse return null;
+    defer p.done();
+    return p.mount().fs;
 }

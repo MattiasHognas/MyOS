@@ -2,7 +2,8 @@
 //! the ordinary calls. The volume is the third partition of the test disk,
 //! which `zig build` makes with `tools/mkerofs` (from
 //! `tests/fixtures/erofs`, a generated file `data/pattern.bin`, and
-//! `/test/hello` as `bin/hello`): names long and not ASCII, sizes,
+//! `/test/hello` as `bin/hello`, and files compressed with LZ4 under
+//! `data/z`): names long and not ASCII, sizes,
 //! contents at offsets, modes, owners and times in `stat`, symbolic links
 //! read and followed (one out of the volume, to `/etc/motd`),
 //! `getdents64` with types, `openat` below one of its directories, a
@@ -67,6 +68,28 @@ fn pread(fd: u64, out: []u8, offset: u64) u64 {
 fn patternByte(offset: u64) u8 {
     const x = offset *% 0x9E37_79B1;
     return @truncate((x >> 24) ^ (offset >> 9));
+}
+
+/// The byte at `offset` of a file `--text` makes (`textByte` there).
+fn textByte(offset: u64) u8 {
+    const words = "the quick brown fox jumps over the lazy dog; ";
+    const line = offset / 64;
+    const col = offset % 64;
+    if (col == 63) return '\n';
+    if (col == 7) return ' ';
+    if (col < 7) {
+        var d = line;
+        for (0..6 - col) |_| d /= 10;
+        return '0' + @as(u8, @intCast(d % 10));
+    }
+    return words[@intCast((col + line) % words.len)];
+}
+
+fn isText(data: []const u8, offset: u64) bool {
+    for (data, 0..) |b, i| {
+        if (b != textByte(offset + i)) return false;
+    }
+    return true;
 }
 
 fn isPattern(data: []const u8, offset: u64) bool {
@@ -325,6 +348,50 @@ pub fn main() noreturn {
         expect(lib.syscall6(Sys.wait4, child, @intFromPtr(&status), 0, 0, 0, 0) == child and status == 0, 156);
         expect(std.mem.allEqual(u8, both[0 .. 2 * PAGE], 0x5A), 157);
         expect(lib.syscall(Sys.munmap, shared, 2 * PAGE, 0) == 0, 158);
+    }
+
+    // Files compressed with LZ4 (`data/z/full`, `data/z/compact`): read
+    // with `pread` and `read`, and mapped privately, filled as each page
+    // is touched, out of order.
+    for ([_][*:0]const u8{ "/mnt/data/z/full/text.txt", "/mnt/data/z/compact/text.txt" }) |path| {
+        const TEXT_SIZE = 1 << 20;
+        const zfd = open(path, O.RDONLY);
+        expect(!lib.isError(zfd), 170);
+        var zst: abi.Stat = undefined;
+        expect(lib.syscall(Sys.fstat, zfd, @intFromPtr(&zst), 0) == 0 and zst.size == TEXT_SIZE, 171);
+        for ([_]u64{ 700_001, 0, 4095, 65_536 * 3 + 5, TEXT_SIZE - 4096 }) |off| {
+            expect(pread(zfd, buf[0..4096], off) == 4096 and isText(buf[0..4096], off), 172);
+        }
+        var zat: u64 = 0;
+        while (zat < TEXT_SIZE) {
+            const n = lib.read(zfd, buf[0..7000]);
+            expect(!lib.isError(n) and n > 0 and isText(buf[0..n], zat), 173);
+            zat += n;
+        }
+        const mapped = lib.syscall6(Sys.mmap, 0, TEXT_SIZE, abi.PROT.READ, abi.MAP.PRIVATE, zfd, 0);
+        expect(!lib.isError(mapped), 174);
+        const bytes: [*]const u8 = @ptrFromInt(mapped);
+        // Every seventh page first, from the end, then all of them.
+        var page_at: u64 = TEXT_SIZE;
+        while (page_at >= 7 * 4096) {
+            page_at -= 7 * 4096;
+            expect(isText(bytes[page_at..][0..4096], page_at), 175);
+        }
+        expect(isText(bytes[0..TEXT_SIZE], 0), 176);
+        expect(lib.syscall(Sys.munmap, mapped, TEXT_SIZE, 0) == 0, 177);
+        _ = lib.close(zfd);
+    }
+    {
+        // Zeros: about a megabyte in each pcluster.
+        const zfd = open("/mnt/data/z/compact/zeros.bin", O.RDONLY);
+        expect(!lib.isError(zfd), 178);
+        const mapped = lib.syscall6(Sys.mmap, 0, 2 << 20, abi.PROT.READ, abi.MAP.PRIVATE, zfd, 0);
+        expect(!lib.isError(mapped), 179);
+        const bytes: [*]const u8 = @ptrFromInt(mapped);
+        expect(std.mem.allEqual(u8, bytes[0 .. 2 << 20], 0), 180);
+        expect(lib.syscall(Sys.munmap, mapped, 2 << 20, 0) == 0, 181);
+        expect(pread(zfd, buf[0..100], (2 << 20) - 50) == 50 and std.mem.allEqual(u8, buf[0..50], 0), 182);
+        _ = lib.close(zfd);
     }
 
     // Directories: getdents64 with types, and openat below one.

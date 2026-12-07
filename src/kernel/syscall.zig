@@ -117,6 +117,11 @@ const Path = struct {
     plain_name: []const u8 = &.{},
     /// The program ended it with a slash: it has to name a directory.
     directory_wanted: bool,
+    /// What the walk of the path found it to name in its filesystem
+    /// (`vfs.walk`): `namedWalked` and the calls it is given to walk
+    /// nothing again. What it was when the path was made: for the first
+    /// look at the path, not after the call has changed a name.
+    walked: vfs.Walked = .{},
 
     fn deinit(self: *Path) void {
         putPathBuffer(self.storage);
@@ -215,13 +220,16 @@ const Path = struct {
             // What the program gave is no longer needed: its buffer is
             // space to work in.
             const followed_buf = storage[2 * abi.PATH_MAX ..][0 .. abi.PATH_MAX - 1];
-            const text = vfs.followLinksChecked(followed_buf, raw_buf, plain, follow_last or directory_wanted, reach.check()) catch |e| break :blk switch (e) {
+            // The one walk of the path this call makes: its links
+            // followed, and what it names found on the way.
+            var walked: vfs.Walked = undefined;
+            const text = vfs.walk(followed_buf, raw_buf, plain, follow_last or directory_wanted, reach.check(), &walked) catch |e| break :blk switch (e) {
                 error.Loop => err(.LOOP),
                 else => |other| vfsError(other),
             };
             if (!reach.allows(text)) break :blk err(.NOENT);
             const plain_name = if (std.mem.lastIndexOfScalar(u8, plain, '/')) |i| plain[i + 1 ..] else plain;
-            return .{ .path = .{ .storage = storage, .text = text, .plain_name = plain_name, .directory_wanted = directory_wanted } };
+            return .{ .path = .{ .storage = storage, .text = text, .plain_name = plain_name, .directory_wanted = directory_wanted, .walked = walked } };
         };
         putPathBuffer(storage);
         return .{ .fail = fail };
@@ -1663,7 +1671,7 @@ fn sysOpenAt(dirfd: u64, ptr: u64, flags: u64, mode: u64) u64 {
 noinline fn openNamed(given: *const Path, flags: u64, mode: u64) u64 {
     const path = given.text;
     const p = thread.current().process orelse return err(.BADF);
-    const what = named(path);
+    const what = namedWalked(given);
     const directory_wanted = given.directory_wanted or flags & abi.O.DIRECTORY != 0;
     var opened: OpenFile = .{};
     const access = flags & abi.O.ACCMODE;
@@ -1691,7 +1699,8 @@ noinline fn openNamed(given: *const Path, flags: u64, mode: u64) u64 {
         .controlling_tty => if (directory_wanted) err(.NOTDIR) else openControlling(&opened),
         .fifo => |id| if (directory_wanted) err(.NOTDIR) else openFifo(id, flags, &opened),
         .generated => if (directory_wanted) err(.NOTDIR) else openGenerated(p, &what, access, &opened),
-        .file, .exe_link => if (directory_wanted) err(.NOTDIR) else openFile(path, flags, &opened),
+        .file => if (directory_wanted) err(.NOTDIR) else openFile(path, &given.walked, flags, &opened),
+        .exe_link => if (directory_wanted) err(.NOTDIR) else openFile(path, null, flags, &opened),
     };
     if (failed) |e| return e;
     return installOpened(p, path, flags, &opened);
@@ -1829,9 +1838,13 @@ noinline fn openGenerated(p: *proc.Process, what: *const Named, access: u64, ope
 
 /// `openNamed` of a file of the filesystem (or the program's own, for
 /// `/proc/self/exe`).
-noinline fn openFile(path: []const u8, flags: u64, opened: *OpenFile) ?u64 {
+///
+/// `walked`: the path was found to name a file of its filesystem by its
+/// walk, whose node is asked for by what the walk found (null if it was
+/// removed just now); null: what it names is asked (`fileAt`).
+noinline fn openFile(path: []const u8, walked: ?*const vfs.Walked, flags: u64, opened: *OpenFile) ?u64 {
     const access = flags & abi.O.ACCMODE;
-    opened.node = fileAt(path) orelse return err(.NOENT);
+    opened.node = (if (walked) |w| vfs.lookupWalked(path, w) else fileAt(path)) orelse return err(.NOENT);
     if (access != abi.O.RDONLY and !vfs.isWritable(&opened.node)) {
         vfs.release(&opened.node);
         return err(.ROFS);
@@ -2146,6 +2159,17 @@ const SOCKET_ENTRY: u64 = 1 << 63;
 /// program finds itself by: `/proc`, `/proc/self` and `/proc/<its pid>`
 /// are directories, and `exe` in the last two is a link to its program.
 fn named(path: []const u8) Named {
+    return namedBy(path, null);
+}
+
+/// `named` of a path a program gave, by what its walk found
+/// (`Path.walked`): the filesystem is not asked again. For the first look
+/// at the path in a call.
+fn namedWalked(given: *const Path) Named {
+    return namedBy(given.text, &given.walked);
+}
+
+fn namedBy(path: []const u8, walked: ?*const vfs.Walked) Named {
     if (procEntry(path)) |entry| return entry;
     if (procfs.findSys(std.mem.trimEnd(u8, path, "/"))) |entry| return switch (entry) {
         .none => .none,
@@ -2155,7 +2179,7 @@ fn named(path: []const u8) Named {
     // What the filesystem has there, asked once (through the cache of
     // names): a link, a FIFO, a file or a directory, in that order of
     // asking, with the devices before all but the link.
-    const fs_kind = vfs.kindOf(path);
+    const fs_kind = if (walked) |w| vfs.kindOfWalked(path, w) else vfs.kindOf(path);
     if (fs_kind.kind == .symlink) return .symlink;
     if (std.mem.eql(u8, path, "/dev/null")) return .{ .device = .null_device };
     if (std.mem.eql(u8, path, "/dev/zero")) return .{ .device = .zero_device };
@@ -2738,26 +2762,26 @@ fn statPath(dirfd: u64, path_ptr: u64, flags: u64, out: *abi.Stat) ?u64 {
 /// 2026-11-30: 2160 bytes in a Debug build, under the deepest path the
 /// kernel has, a `stat` through a filesystem on a disk).
 noinline fn statNamed(given: *const Path, flags: u64, out: *abi.Stat) ?u64 {
-    const path = given.text;
-    const what = named(path);
+    const what = namedWalked(given);
     if (given.directory_wanted and what != .directory and what != .none) return err(.NOTDIR);
-    return statInto(&what, path, flags, out);
+    return statInto(&what, given, flags, out);
 }
 
-/// `out` filled in for the thing `what` at `path`; an error number, or
-/// null.
-noinline fn statInto(what: *const Named, path: []const u8, flags: u64, out: *abi.Stat) ?u64 {
+/// `out` filled in for the thing `what` at the path `given`; an error
+/// number, or null.
+noinline fn statInto(what: *const Named, given: *const Path, flags: u64, out: *abi.Stat) ?u64 {
+    const path = given.text;
     switch (what.*) {
         .none => return missing(path),
         .directory => statDirectoryInto(path, out),
-        .file => return statFileInto(path, true, out),
+        .file => return statNamedFile(path, &given.walked, out),
         .generated, .device, .block, .ptmx, .controlling_tty => statOtherInto(what, out),
         .pts => |n| return statPtsInto(n, out),
         .fifo, .socket => |id| statFifoInto(path, id, out),
         // Only seen with AT_SYMLINK_NOFOLLOW: the link itself.
         .symlink => statLinkInto(path, out),
         .exe_link => {
-            if (flags & abi.AT_SYMLINK_NOFOLLOW == 0) return statFileInto(path, false, out);
+            if (flags & abi.AT_SYMLINK_NOFOLLOW == 0) return statExeInto(path, out);
             statOtherInto(what, out);
         },
     }
@@ -2767,7 +2791,7 @@ noinline fn statInto(what: *const Named, path: []const u8, flags: u64, out: *abi
 /// `statInto` for what is not a file of a filesystem: a generated text,
 /// a device, a terminal, `/proc/self/exe` itself. Each `Stat` built here
 /// is a temporary of this frame, not of `statInto`'s, which is under the
-/// deepest path (`statFileInto` through a filesystem on a disk): kept
+/// deepest path (`statNamedFile` through a filesystem on a disk): kept
 /// there, they made it 848 bytes in a Debug build (2026-12-01).
 noinline fn statOtherInto(what: *const Named, out: *abi.Stat) void {
     switch (what.*) {
@@ -2800,24 +2824,21 @@ noinline fn statDirectoryInto(path: []const u8, out: *abi.Stat) void {
     out.* = directoryStat(path);
 }
 
-/// `is_file`: `path` was found to name a file (`named`), which is not
-/// asked again; else it is (`/proc/self/exe`).
-noinline fn statFileInto(path: []const u8, is_file: bool, out: *abi.Stat) ?u64 {
-    if (!is_file) {
-        const node = fileAt(path) orelse return err(.NOENT);
-        defer vfs.release(&node);
-        fileStat(&node, out);
-        return null;
-    }
-    return statNamedFile(path, out);
+/// `statInto` for the program `/proc/self/exe` leads to.
+noinline fn statExeInto(path: []const u8, out: *abi.Stat) ?u64 {
+    const node = fileAt(path) orelse return err(.NOENT);
+    defer vfs.release(&node);
+    fileStat(&node, out);
+    return null;
 }
 
-/// `stat` of the file at `path`: by the handle the cache of names kept,
-/// with no node made where its filesystem can (`vfs.statFile`: on myfs,
-/// no lock of the volume's), else by its node; one walk either way.
-noinline fn statNamedFile(path: []const u8, out: *abi.Stat) ?u64 {
+/// `stat` of the file at `path`, which `walked` is of: by the handle the
+/// cache of names kept, with no node made where its filesystem can
+/// (`vfs.statFile`: on myfs, no lock of the volume's), else by its node;
+/// nothing is walked again either way.
+noinline fn statNamedFile(path: []const u8, walked: *const vfs.Walked, out: *abi.Stat) ?u64 {
     var fm: vfs.FileMeta = undefined;
-    switch (vfs.statFile(path, &fm)) {
+    switch (vfs.statFile(path, walked, &fm)) {
         .none => return err(.NOENT),
         .meta => statOfMeta(fm.size, &fm.meta, out),
         .node => |node| {
@@ -2903,10 +2924,10 @@ fn sysAccess(dirfd: u64, path_ptr: u64, mode: u64) u64 {
     };
     defer given.deinit();
     const path = given.text;
-    const what = named(path);
+    const what = namedWalked(&given);
     if (what == .none) return missing(path);
     if (mode & abi.ACCESS.X_OK != 0 and what == .file) {
-        if (vfs.lookup(path)) |node| {
+        if (vfs.lookupWalked(path, &given.walked)) |node| {
             defer vfs.release(&node);
             if (vfs.modeOfNode(&node)) |m| if (m & 0o111 == 0) return err(.ACCES);
         }

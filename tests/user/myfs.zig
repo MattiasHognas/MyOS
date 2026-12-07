@@ -206,7 +206,9 @@ pub fn main() noreturn {
         var piece: [16]u8 = undefined;
         expect(pread(fd, &piece, 1 << 29) == 16 and std.mem.allEqual(u8, &piece, 0), 52);
         expect(pread(fd, piece[0..3], 1 << 30) == 3 and std.mem.eql(u8, piece[0..3], "end"), 53);
-        expect(free - statfs("/mnt").bfree < 16, 54); // a block and the tree's, not a gigabyte
+        // (Less than was free is the question: what was removed above comes
+        // free at a commit, which may be now, and the count then goes up.)
+        expect(free -| statfs("/mnt").bfree < 16, 54); // a block and the tree's, not a gigabyte
         _ = lib.close(fd);
         expect(call1(Sys.unlink, "sparse") == 0, 55);
     }

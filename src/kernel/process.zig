@@ -1557,25 +1557,38 @@ pub fn exitThread(code: u64) noreturn {
     const me = thread.current();
     const p = me.process.?;
     @import("robust.zig").release(p); // the mutexes it dies holding
+    // Announced while it is still one of the process's threads: the
+    // process cannot end, and its memory cannot go, before the thread has
+    // left the list below, so its memory is there to write to. (Announced
+    // after leaving, with the lock released, the thread could lose its
+    // CPU here while another ended the process and freed the address
+    // space: it then wrote to memory that was gone, or was given a CPU
+    // again in a process without one.) Announced also when it turns out
+    // to be the last, or the process to be ending: as on Linux.
+    if (me.clear_child_tid != 0) {
+        const zero: u32 = 0;
+        uaccess.copyToUser(me.clear_child_tid, std.mem.asBytes(&zero)) catch {};
+        // Both kinds: a C library may wait on it either way.
+        const own = futex.privateKey(p, me.clear_child_tid);
+        _ = futex.wake(own, 1, futex.ANY);
+        const shared = user_memory.futexKey(p, me.clear_child_tid, false);
+        if (!std.meta.eql(shared, own)) _ = futex.wake(shared, 1, futex.ANY);
+    }
     {
-        const held = tree_lock.acquire();
+        // Interrupts off from before it leaves the list until it is gone
+        // (as in `die`): once it is not counted, the thread that ends the
+        // process waits for it no longer, so it must not be taken off its
+        // CPU and put back on one.
+        const flags = cpu.saveAndDisableInterrupts();
+        tree_lock.take();
         const last = p.thread_count == 1;
         if (!last and !p.killed.load(.acquire)) {
             unlinkThread(p, me);
-            tree_lock.release(held);
-            // The process lives on: its memory is there to write to.
-            if (me.clear_child_tid != 0) {
-                const zero: u32 = 0;
-                uaccess.copyToUser(me.clear_child_tid, std.mem.asBytes(&zero)) catch {};
-                // Both kinds: a C library may wait on it either way.
-                const own = futex.privateKey(p, me.clear_child_tid);
-                _ = futex.wake(own, 1, futex.ANY);
-                const shared = user_memory.futexKey(p, me.clear_child_tid, false);
-                if (!std.meta.eql(shared, own)) _ = futex.wake(shared, 1, futex.ANY);
-            }
+            tree_lock.drop();
             thread.exit();
         }
-        tree_lock.release(held);
+        tree_lock.drop();
+        cpu.restoreInterrupts(flags);
     }
     exit(code); // the last thread, or the process is ending anyway
 }
@@ -2224,12 +2237,15 @@ pub fn lookupFollowing(path: []const u8) !vfs.Node {
     // Within the calling process's view: a program, its script's
     // interpreter, its dynamic loader.
     const v: ?*kview.View = if (thread.current().process) |p| @atomicLoad(?*kview.View, &p.view, .acquire) else null;
-    const followed = vfs.followLinksChecked(storage[abi.PATH_MAX..][0..abi.PATH_MAX], storage[2 * abi.PATH_MAX ..], plain, true, viewCheck(v)) catch return error.FileNotFound;
+    // One walk: the links followed, and the file found by what the walk
+    // came to.
+    var walked: vfs.Walked = undefined;
+    const followed = vfs.walk(storage[abi.PATH_MAX..][0..abi.PATH_MAX], storage[2 * abi.PATH_MAX ..], plain, true, viewCheck(v), &walked) catch return error.FileNotFound;
     if (!kview.sees(v, followed)) return error.FileNotFound;
-    return vfs.lookup(followed) orelse error.FileNotFound;
+    return vfs.lookupWalked(followed, &walked) orelse error.FileNotFound;
 }
 
-/// What `vfs.followLinksChecked` asks of the view `v` (null: nothing).
+/// What `vfs.walk` asks of the view `v` (null: nothing).
 pub fn viewCheck(v: ?*const kview.View) ?vfs.Allowed {
     const view = v orelse return null;
     return .{ .ctx = view, .allows = struct {

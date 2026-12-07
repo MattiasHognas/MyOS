@@ -444,6 +444,20 @@ pub fn build(b: *std.Build) void {
         "--offset", "57671680",                  "--length",  "9420288",                 "--label", "MYOS TEST",
         "--mode",   "etc/secret:0600:1000:1000", "--pattern", "data/pattern.bin:307200",
     });
+    // Compressed files, with LZ4, in both index forms: text, zeros (an
+    // extent of about a megabyte a block), the pattern (that does not get
+    // smaller: stored as it is), and a small text whose one extent is
+    // inline.
+    for ([_][]const u8{ "full", "compact" }) |form| {
+        make_disk.addArgs(&.{
+            "--text",     b.fmt("data/z/{s}/text.txt:1048576", .{form}),
+            "--zeros",    b.fmt("data/z/{s}/zeros.bin:2097152", .{form}),
+            "--pattern",  b.fmt("data/z/{s}/pattern.bin:307200", .{form}),
+            "--text",     b.fmt("data/z/{s}/small.txt:3000", .{form}),
+            "--compress", b.fmt("data/z/{s}:{s}", .{ form, form }),
+        });
+    }
+    make_disk.addArg("--ztailpacking");
     make_disk.addArg("--add");
     make_disk.addPrefixedFileArg("bin/hello:", hello_program.?.getEmittedBin());
     const erofs_disk = make_disk.addOutputFileArg("nvme-erofs.img");
@@ -575,6 +589,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "myfs_persist", "tests/kernel/myfs_persist.zig" },
         .{ "erofs", "src/kernel/fs/erofs.zig" },
         .{ "mkerofs", "tools/mkerofs/image.zig" },
+        .{ "lz4_fixtures", "tests/fixtures/lz4/fixtures.zig" },
     }) |m| {
         tests.root_module.addImport(m[0], b.createModule(.{
             .root_source_file = b.path(m[1]),

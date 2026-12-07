@@ -12,6 +12,7 @@ const disks = kernel_root.kernel.block.disks;
 const subtree = kernel_root.kernel.fs.subtree;
 const sysdisk = kernel_root.kernel.fs.sysdisk;
 const serial = kernel_root.drivers.serial;
+const heap = kernel_root.kernel.heap;
 
 /// The file at `path`, made if it is not there, holding `text` from its
 /// start.
@@ -189,5 +190,46 @@ noinline fn secondChecks() u32 {
     vfs.unlink("/etc/os-release") catch return 7;
     if (!holds("/etc/os-release", "NAME=MyOS\n")) return 8;
     _ = vfs.syncAll();
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// The "shell" scenario's decoy `init`
+
+/// What `decoyInit` lays over the image's `/usr/sbin`: for as long as
+/// the scenario runs, so here rather than on a stack.
+var decoy_upper: vfs.Fs = undefined;
+var decoy_lower: vfs.Fs = undefined;
+var decoy_fs: vfs.Fs = undefined;
+
+/// Another program at `/usr/sbin/init`, and so at `/sbin/init` (`/sbin`
+/// is `usr/sbin`), hiding the image's link to MyOS's `init`: a copy of
+/// `/usr/bin/false`, in a directory of `/tmp` laid over the image's
+/// `/usr/sbin`, as the state laid over the whole tree will hide the
+/// image's names (`fs/subtree.zig`). Started, it would end at once with
+/// status 1 and no shell; the kernel starts `init_path` instead. For the
+/// "shell" scenario, before it starts `init`: 0, or the check that
+/// failed.
+pub fn decoyInit() u32 {
+    // The image as it is built: /sbin/init is MyOS's `init`, by a link.
+    const init_size = helpers.fileSize(kernel_root.init_path) orelse return 1;
+    if (helpers.fileSize("/sbin/init") != init_size or helpers.fileSize("/usr/sbin/init") != init_size) return 2;
+    // The decoy, made where it is to be seen from.
+    const size = helpers.fileSize("/usr/bin/false") orelse return 3;
+    if (size == init_size) return 4; // (the checks below could not tell them apart)
+    const program = heap.allocator.alloc(u8, size) catch return 5;
+    defer heap.allocator.free(program);
+    if (helpers.readFileAt("/usr/bin/false", 0, program) != size) return 6;
+    vfs.mkdir("/tmp/init-decoy") catch return 7;
+    if (!put("/tmp/init-decoy/init", program)) return 8;
+    vfs.setMode("/tmp/init-decoy/init", 0o755) catch return 9;
+    // Laid over the image's /usr/sbin.
+    decoy_upper = vfs.fsMountedAt("/tmp") orelse return 10;
+    decoy_lower = vfs.rootFs() orelse return 11;
+    if (!subtree.make(&decoy_upper, "/init-decoy", &decoy_lower, "/usr/sbin", &decoy_fs)) return 12;
+    vfs.mount("/usr/sbin", decoy_fs) catch return 13;
+    // Both names lead to the decoy; MyOS's `init` is where it was.
+    if (helpers.fileSize("/usr/sbin/init") != size or helpers.fileSize("/sbin/init") != size) return 14;
+    if (helpers.fileSize(kernel_root.init_path) != init_size) return 15;
     return 0;
 }

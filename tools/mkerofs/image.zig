@@ -1,6 +1,6 @@
-//! What `tools/mkerofs` writes: an uncompressed EROFS image of a tree of
-//! directories, files, symbolic links, devices, FIFOs and sockets, in
-//! memory. Kept apart from `main.zig` (the command line and the host's
+//! What `tools/mkerofs` writes: an EROFS image of a tree of directories,
+//! files, symbolic links, devices, FIFOs and sockets, in memory, its
+//! files uncompressed or compressed with LZ4. Kept apart from `main.zig` (the command line and the host's
 //! files) so that the host tests (`tests/host/erofs_test.zig`) make images
 //! with it and read them back with the kernel's reader
 //! (`src/kernel/fs/erofs.zig`), whose constants it writes with.
@@ -20,12 +20,31 @@
 //! made chunk-based on request, with a block map or chunk indexes, and
 //! a chunk of zeros becomes a hole.
 //!
+//! Compressed on request (`Options.compress`, or a node's own), as
+//! `mkfs.erofs -zlz4` lays them out: a regular file is cut into extents,
+//! each the longest piece whose LZ4 block fits a pcluster
+//! (`Options.pcluster_blocks` blocks, more than one: "big pclusters"),
+//! the block at the pcluster's end behind zero padding; a piece that does
+//! not get smaller is stored as it is in one block (PLAIN), and so is the
+//! last piece if it is a block or less. The indexes, one an lcluster (a
+//! block of the file), after the inode and its attributes, in the
+//! `compressed_full` or the `compressed_compact` form (packs of 2 and 16,
+//! as `mkfs.erofs` makes by default), the lcluster the file ends in a
+//! HEAD of its own if no extent starts there, as `mkfs.erofs` does. With
+//! `Options.ztailpacking` the last extent goes inline after the indexes
+//! when it is under a block and all of it fits in the inode's block. The
+//! pclusters are in blocks after the inodes, in the order of their
+//! extents. What is written is the format as `src/kernel/fs/erofs.zig`
+//! describes it; the host tests read these images and Linux's own.
+//!
 //! Nothing comes from the clock or chance: the time of everything is
 //! `Options.time` (or a node's own), the UUID is worked out from the
 //! image's bytes, so the same tree and options make the same bytes.
 
 const std = @import("std");
 const erofs = @import("erofs");
+/// The LZ4 compressor compressed files are written with.
+pub const lz4 = @import("lz4.zig");
 
 /// 2026-01-01 00:00 UTC, the time on an image when no other is given (as
 /// `tools/mkfat`'s).
@@ -62,7 +81,12 @@ pub const Node = struct {
     xattrs: []const Xattr = &.{},
     /// An extended inode even if a compact one would do.
     extended: bool = false,
+    /// A regular file's compression; null: `Options.compress`.
+    compress: ?Compress = null,
 };
+
+/// Whether a regular file is compressed, and the form of its indexes.
+pub const Compress = enum { none, full, compact };
 
 /// How a file's data is laid out.
 pub const Layout = enum {
@@ -94,6 +118,15 @@ pub const Options = struct {
     chunk_bits: u5 = 0,
     /// Every inode extended.
     extended: bool = false,
+    /// Regular files compressed with LZ4 (and not empty ones), with
+    /// indexes in this form; a node may say otherwise.
+    compress: Compress = .none,
+    /// Blocks a compressed extent's pcluster may take: 1, or more for big
+    /// pclusters (at most 1 MiB, as Linux reads).
+    pcluster_blocks: u32 = 1,
+    /// A compressed file's last extent inline after its indexes when it
+    /// fits ("ztailpacking").
+    ztailpacking: bool = false,
 };
 
 pub const MakeError = std.mem.Allocator.Error || error{
@@ -138,6 +171,35 @@ const Item = struct {
     chunks: []u32 = &.{},
     /// The item of a hard link's file.
     target: u32 = 0,
+    /// A compressed file's extents and what follows its inode.
+    z: ?*Zfile = null,
+};
+
+/// An extent of a compressed file.
+const Zextent = struct {
+    /// Where it starts in the file, and how long it is.
+    la: u64,
+    len: u64,
+    /// Stored as it is (a PLAIN lcluster), or LZ4.
+    plain: bool,
+    /// A PLAIN extent's bytes, or the LZ4 block.
+    bytes: []const u8,
+    /// Its pcluster's blocks (0: inline), and the first.
+    blocks: u32,
+    pblk: u64 = 0,
+};
+
+/// A compressed file, laid out.
+const Zfile = struct {
+    form: Compress,
+    extents: []Zextent,
+    /// Lclusters (blocks of the file).
+    count: u64,
+    /// The bytes of the map header and the indexes.
+    meta: u64,
+    /// The last extent's bytes inline after them, or empty.
+    tail: []const u8 = &.{},
+    advise: u16,
 };
 
 /// An entry of a directory, as its blocks list it.
@@ -149,6 +211,7 @@ pub fn make(gpa: std.mem.Allocator, tree: []const Node, o: Options) MakeError![]
     const bs = o.block_size;
     if (bs < erofs.MIN_BLOCK or bs > erofs.MAX_BLOCK or !std.math.isPowerOfTwo(bs)) return error.BadBlockSize;
     if (o.label) |l| if (l.len > 16) return error.BadValue;
+    if (o.pcluster_blocks == 0 or @as(u64, o.pcluster_blocks) * bs > erofs.z.PCLUSTER_MAX) return error.BadValue;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -206,8 +269,22 @@ pub fn make(gpa: std.mem.Allocator, tree: []const Node, o: Options) MakeError![]
         if (it.kind == .directory) it.size = try dirSize(arena, all, it, bs);
     }
 
-    // 3. Inodes in the metadata area, from the block after the superblock.
-    const meta_blkaddr: u64 = std.math.divCeil(u64, erofs.SUPER_OFFSET + erofs.SB_SIZE, bs) catch unreachable;
+    // Compressed files: their extents, and what follows their inodes.
+    var big = false;
+    for (all) |*it| {
+        if (it.kind != .file or it.size == 0) continue;
+        const form = it.node.compress orelse o.compress;
+        if (form == .none) continue;
+        it.extended = o.extended or it.node.extended or needsExtended(it, o.time);
+        const head = @as(u64, if (it.extended) erofs.EXTENDED_SIZE else erofs.COMPACT_SIZE) + try xattrSize(it.node.xattrs);
+        it.z = try compressFile(arena, it.node.data, head, form, o);
+        big = big or o.pcluster_blocks > 1;
+    }
+
+    // 3. Inodes in the metadata area, from the block after the superblock
+    //    (and, with big pclusters, LZ4's settings after it).
+    const sb_end: u64 = erofs.SUPER_OFFSET + erofs.SB_SIZE + @as(u64, if (big) LZ4_CFGS_SIZE else 0);
+    const meta_blkaddr: u64 = std.math.divCeil(u64, sb_end, bs) catch unreachable;
     const meta_start = meta_blkaddr * bs;
     var pos: u64 = meta_start;
     var inode_count: u64 = 0;
@@ -222,6 +299,19 @@ pub fn make(gpa: std.mem.Allocator, tree: []const Node, o: Options) MakeError![]
         var tail: u64 = 0;
         const has_data = it.kind == .file or it.kind == .directory or it.kind == .symlink;
         const chunked = it.kind == .file and (o.layout == .chunk_map or o.layout == .chunk_indexes);
+        if (it.z) |zf| {
+            it.layout = if (zf.form == .full) .compressed_full else .compressed_compact;
+            // The inode and its attributes in one block; with an inline
+            // extent, all of it up to that extent's end (the indexes may
+            // go on into the blocks after, each whole in one).
+            const all_of_it = std.mem.alignForward(u64, head, 8) + zf.meta + zf.tail.len;
+            pos = std.mem.alignForward(u64, pos, erofs.SLOT);
+            const in_one = if (zf.tail.len != 0) all_of_it else head;
+            if (pos % bs + in_one > bs) pos = std.mem.alignForward(u64, pos, bs);
+            it.nid = (pos - meta_start) / erofs.SLOT;
+            pos += all_of_it;
+            continue;
+        }
         if (has_data and !chunked) {
             it.layout = if (o.layout == .plain and it.kind == .file) .flat_plain else .flat_inline;
             if (it.layout == .flat_inline) {
@@ -258,7 +348,16 @@ pub fn make(gpa: std.mem.Allocator, tree: []const Node, o: Options) MakeError![]
     // 4. Data blocks after the inodes.
     var next: u64 = std.math.divCeil(u64, pos, bs) catch unreachable;
     for (all) |*it| {
+        if (it.kind == .hardlink) continue;
         switch (it.layout) {
+            .compressed_full, .compressed_compact => {
+                it.start = next;
+                for (it.z.?.extents) |*e| {
+                    e.pblk = next;
+                    next += e.blocks;
+                }
+                it.data_blocks = next - it.start;
+            },
             .flat_plain, .flat_inline => {
                 if (it.kind != .file and it.kind != .directory and it.kind != .symlink) continue;
                 const nblocks = std.math.divCeil(u64, it.size, bs) catch unreachable;
@@ -453,7 +552,9 @@ fn writeInode(arena: std.mem.Allocator, out: []u8, all: []const Item, it: *const
             iu = o.chunk_bits;
             if (o.layout == .chunk_indexes) iu |= erofs.chunk.INDEXES;
         },
-        else => unreachable,
+        // Its count of compressed blocks.
+        .compressed_full, .compressed_compact => iu = @intCast(it.data_blocks),
+        _ => unreachable,
     }
     if (it.kind == .char_device or it.kind == .block_device) iu = erofs.encodeDev(n.major, n.minor);
     put(u16, i, 0, fmt);
@@ -516,14 +617,261 @@ fn writeInode(arena: std.mem.Allocator, out: []u8, all: []const Item, it: *const
                 }
             }
         },
+        .compressed_full, .compressed_compact => try writeCompressed(arena, out, it.z.?, std.mem.alignForward(usize, x, 8), it.node.data.len, bs),
         else => unreachable,
     }
 }
 
+/// Bytes after the superblock with big pclusters: LZ4's settings (a
+/// 2-byte size, then 14 bytes: the longest distance, the most blocks a
+/// pcluster has, ten reserved), which Linux reads.
+const LZ4_CFGS_SIZE = 16;
+
+/// Cut the regular file `data` into extents, compress them, and lay out
+/// its indexes. `head` is the size of its inode and attributes.
+fn compressFile(arena: std.mem.Allocator, data: []const u8, head: u64, form: Compress, o: Options) MakeError!*Zfile {
+    const bs: usize = o.block_size;
+    const pcluster = bs * o.pcluster_blocks;
+    var list: std.ArrayList(Zextent) = .empty;
+    const scratch = try arena.alloc(u8, pcluster);
+    var pos: usize = 0;
+    while (pos < data.len) {
+        const rest = data[pos..];
+        if (rest.len > bs) {
+            // The longest piece whose block fits a pcluster (each byte
+            // of a block stands for at most about 255), if that is more
+            // than the pcluster holds as it is.
+            const most = @min(rest.len, pcluster * 255, 4 << 20);
+            if (lz4.fit(rest[0..most], pcluster, 1, scratch)) |f| {
+                const blocks = std.math.divCeil(usize, f.size, bs) catch unreachable;
+                if (f.taken > blocks * bs) {
+                    try list.append(arena, .{ .la = pos, .len = f.taken, .plain = false, .bytes = try arena.dupe(u8, scratch[0..f.size]), .blocks = @intCast(blocks) });
+                    pos += f.taken;
+                    continue;
+                }
+            }
+        }
+        // Stored as it is: a block of it, or the last piece.
+        const n = @min(rest.len, bs);
+        try list.append(arena, .{ .la = pos, .len = n, .plain = true, .bytes = rest[0..n], .blocks = 1 });
+        pos += n;
+    }
+    const zf = try arena.create(Zfile);
+    const count = std.math.divCeil(u64, data.len, bs) catch unreachable;
+    zf.* = .{
+        .form = form,
+        .extents = list.items,
+        .count = count,
+        .meta = indexBytes(form, count, head),
+        .advise = if (form == .compact) erofs.z.advise.COMPACTED_2B else 0,
+    };
+    if (o.pcluster_blocks > 1) zf.advise |= erofs.z.advise.BIG_PCLUSTER_1 | @as(u16, if (form == .compact) erofs.z.advise.BIG_PCLUSTER_2 else 0);
+    // The last extent inline, as LZ4 or as it is, if it is under a block
+    // (compressed: its block too) and all of it fits the inode's block.
+    if (o.ztailpacking) {
+        const last = &zf.extents[zf.extents.len - 1];
+        const fits = if (last.plain) last.len < bs else last.bytes.len < bs;
+        if (fits and std.mem.alignForward(u64, head, 8) + zf.meta + last.bytes.len <= bs) {
+            zf.tail = last.bytes;
+            last.blocks = 0;
+            zf.advise |= erofs.z.advise.INLINE_PCLUSTER;
+        }
+    }
+    return zf;
+}
+
+/// The size of a compressed file's map header and indexes, for `count`
+/// lclusters after an inode and attributes of `head` bytes (an inode's
+/// place is a multiple of 32, which is what the packs are aligned to).
+fn indexBytes(form: Compress, count: u64, head: u64) u64 {
+    const header = std.mem.alignForward(u64, head, 8);
+    if (form == .full) return erofs.z.HEADER_SIZE + 8 + count * erofs.z.INDEX_SIZE;
+    const p = packing(header + erofs.z.HEADER_SIZE, count);
+    return erofs.z.HEADER_SIZE + p.first4 * 4 + p.packs2 * 2 + std.mem.alignForward(u64, p.last4, 2) * 4;
+}
+
+/// How the compact indexes of `count` lclusters are packed when they
+/// start `ebase` bytes into a 32-byte unit: 4-byte ones up to the next
+/// multiple of 32, 2-byte ones in whole packs of 16, then 4-byte ones.
+fn packing(ebase: u64, count: u64) struct { first4: u64, packs2: u64, last4: u64 } {
+    const first4 = ((32 - ebase % 32) / 4) & 7;
+    if (first4 >= count) return .{ .first4 = 0, .packs2 = 0, .last4 = count };
+    const packs2 = (count - first4) / 16 * 16;
+    return .{ .first4 = first4, .packs2 = packs2, .last4 = count - first4 - packs2 };
+}
+
+/// An lcluster's index before it is encoded.
+const Lindex = struct {
+    kind: u2,
+    /// A HEAD's: where its extent starts, its first block.
+    clusterofs: u16 = 0,
+    blkaddr: u64 = 0,
+    /// A HEAD's pcluster is real (not inline, not the end's).
+    real: bool = false,
+    /// A NONHEAD's: distance back to its HEAD and on to the next one;
+    /// the pcluster's blocks if it is the first after a HEAD with big
+    /// pclusters.
+    d0: u64 = 0,
+    d1: u64 = 0,
+    cblks: u32 = 0,
+};
+
+/// Each lcluster's index: a HEAD where an extent starts, NONHEAD
+/// elsewhere, and a PLAIN HEAD at the file's end when it ends inside an
+/// lcluster no extent starts in.
+fn lindexes(arena: std.mem.Allocator, zf: *const Zfile, size: u64, bs: u32, big: bool) MakeError![]Lindex {
+    const list = try arena.alloc(Lindex, @intCast(zf.count));
+    var have = try arena.alloc(bool, @intCast(zf.count));
+    @memset(have, false);
+    for (zf.extents) |e| {
+        const h: usize = @intCast(e.la / bs);
+        list[h] = .{
+            .kind = if (e.plain) erofs.z.PLAIN else erofs.z.HEAD1,
+            .clusterofs = @intCast(e.la % bs),
+            .blkaddr = if (e.blocks != 0) e.pblk else 0,
+            .real = e.blocks != 0,
+        };
+        have[h] = true;
+        const end = e.la + e.len;
+        var k: u64 = h + 1;
+        while (k < zf.count and (k + 1) * bs <= end) : (k += 1) {
+            list[@intCast(k)] = .{ .kind = erofs.z.NONHEAD, .d0 = k - h, .d1 = end / bs - k, .cblks = if (big and k == h + 1) @max(e.blocks, 1) else 0 };
+            have[@intCast(k)] = true;
+        }
+    }
+    const last: usize = @intCast(zf.count - 1);
+    if (!have[last]) {
+        list[last] = .{ .kind = erofs.z.PLAIN, .clusterofs = @intCast(size % bs) };
+        have[last] = true;
+    }
+    for (have) |h| std.debug.assert(h);
+    return list;
+}
+
+/// Write the map header, the indexes and an inline extent of `zf` at
+/// `at`, and its pclusters into their blocks.
+fn writeCompressed(arena: std.mem.Allocator, out: []u8, zf: *const Zfile, at: usize, size: usize, bs: u32) MakeError!void {
+    const big = zf.advise & erofs.z.advise.BIG_PCLUSTER_1 != 0;
+    const idx = try lindexes(arena, zf, size, bs, big);
+    const hd = out[at..][0..erofs.z.HEADER_SIZE];
+    @memset(hd, 0);
+    put(u16, hd, erofs.z.h.idata_size, @intCast(zf.tail.len));
+    put(u16, hd, erofs.z.h.advise, zf.advise);
+    // LZ4 for both HEAD1 and HEAD2, and lclusters of a block.
+    var t = at + erofs.z.HEADER_SIZE;
+    switch (zf.form) {
+        .full => {
+            @memset(out[t..][0..8], 0);
+            t += 8;
+            for (idx) |l| {
+                const e = out[t..][0..erofs.z.INDEX_SIZE];
+                put(u16, e, 0, l.kind);
+                if (l.kind == erofs.z.NONHEAD) {
+                    put(u16, e, 2, 0);
+                    const d0: u16 = if (l.cblks != 0) @intCast(l.cblks | erofs.z.D0_CBLKCNT) else @intCast(@min(l.d0, erofs.z.D0_CBLKCNT - 1));
+                    put(u16, e, 4, d0);
+                    put(u16, e, 6, @intCast(@min(l.d1, 0xFFFF)));
+                } else {
+                    put(u16, e, 2, l.clusterofs);
+                    put(u32, e, 4, @intCast(l.blkaddr));
+                }
+                t += erofs.z.INDEX_SIZE;
+            }
+        },
+        .compact => {
+            const p = packing(t, idx.len);
+            var i: usize = 0;
+            while (i < idx.len) {
+                const in_first = i < p.first4;
+                const in2 = !in_first and i - p.first4 < p.packs2;
+                const n: usize = if (in2) 16 else 2;
+                const unit: usize = if (in2) 2 else 4;
+                const pack = out[t..][0 .. n * unit];
+                writePack(pack, idx[i..@min(idx.len, i + n)], n, @max(@as(u5, @intCast(std.math.log2_int(u32, bs))), 12), big);
+                t += n * unit;
+                i += n;
+            }
+        },
+        .none => unreachable,
+    }
+    if (zf.tail.len != 0) @memcpy(out[t..][0..zf.tail.len], zf.tail);
+    // The pclusters: LZ4 at the end of its blocks, behind zeros; a PLAIN
+    // one at the start of its block.
+    for (zf.extents) |e| {
+        if (e.blocks == 0) continue;
+        const p = out[@intCast(e.pblk * bs)..][0 .. @as(usize, e.blocks) * bs];
+        @memset(p, 0);
+        if (e.plain) @memcpy(p[0..e.bytes.len], e.bytes) else @memcpy(p[p.len - e.bytes.len ..], e.bytes);
+    }
+}
+
+/// A pack of `n` compact indexes (`idx`, fewer at the file's end: the
+/// rest is padding), each `lobits` of value and two of type from bit 0
+/// on, the block number its HEADs count from in its last four bytes
+/// (`erofs.zig`, `compactIndex`, reads it so).
+fn writePack(pack: []u8, idx: []const Lindex, n: usize, lobits: u5, big: bool) void {
+    @memset(pack, 0);
+    const bits = (pack.len * 8 - 32) / n;
+    var nblk_of: [16]u64 = undefined;
+    // What the reader counts before each index: one a HEAD (with big
+    // pclusters, a CBLKCNT's count for its HEAD instead).
+    var nblk: u64 = if (big) 0 else 1;
+    for (idx, 0..) |l, i| {
+        nblk_of[i] = nblk;
+        if (l.kind != erofs.z.NONHEAD) {
+            const counted_by_next = big and i + 1 < idx.len and idx[i + 1].cblks != 0;
+            if (!counted_by_next) nblk += 1;
+        } else if (l.cblks != 0) {
+            nblk += l.cblks;
+        }
+        const lo: u64 = if (l.kind != erofs.z.NONHEAD)
+            l.clusterofs
+        else if (l.cblks != 0)
+            l.cblks | erofs.z.D0_CBLKCNT
+        else if (i + 1 == n)
+            @min(l.d1, erofs.z.D0_CBLKCNT - 1)
+        else
+            @min(l.d0, erofs.z.D0_CBLKCNT - 1);
+        const v: u32 = (@as(u32, l.kind) << lobits) | @as(u32, @intCast(lo));
+        const at = i * bits;
+        const word = std.mem.readInt(u32, pack[at / 8 ..][0..4], .little) | (v << @intCast(at % 8));
+        std.mem.writeInt(u32, pack[at / 8 ..][0..4], word, .little);
+    }
+    // The base: from the first HEAD with a pcluster of its own.
+    var base: u64 = 0;
+    for (idx, 0..) |l, i| {
+        if (l.kind != erofs.z.NONHEAD and l.real) {
+            base = l.blkaddr - nblk_of[i];
+            break;
+        }
+    }
+    for (idx, 0..) |l, i| {
+        if (l.kind != erofs.z.NONHEAD and l.real) std.debug.assert(base + nblk_of[i] == l.blkaddr);
+    }
+    put(u32, pack, pack.len - 4, @intCast(base));
+}
+
 fn writeSuperblock(out: []u8, all: []const Item, total: u64, meta_blkaddr: u64, inode_count: u64, o: Options) void {
     const s = out[erofs.SUPER_OFFSET..][0..erofs.SB_SIZE];
-    var chunked = false;
-    for (all) |it| chunked = chunked or it.layout == .chunk_based;
+    var incompat: u32 = 0;
+    for (all) |it| {
+        if (it.kind == .hardlink) continue;
+        if (it.layout == .chunk_based) incompat |= erofs.incompat.CHUNKED_FILE;
+        if (it.z) |zf| {
+            incompat |= erofs.incompat.LZ4_0PADDING;
+            if (zf.tail.len != 0) incompat |= erofs.incompat.ZTAILPACKING;
+            if (o.pcluster_blocks > 1) incompat |= erofs.incompat.COMPR_CFGS;
+        }
+    }
+    if (incompat & erofs.incompat.COMPR_CFGS != 0) {
+        // The algorithms used (LZ4), and LZ4's settings after the
+        // superblock: no longest distance of its own, the largest pcluster.
+        put(u16, s, erofs.sb.compr, 1 << erofs.z.ALG_LZ4);
+        const c = out[erofs.SUPER_OFFSET + erofs.SB_SIZE ..][0..LZ4_CFGS_SIZE];
+        @memset(c, 0);
+        put(u16, c, 0, LZ4_CFGS_SIZE - 2);
+        put(u16, c, 4, @intCast(o.pcluster_blocks));
+    }
     put(u32, s, erofs.sb.magic, erofs.MAGIC);
     put(u32, s, erofs.sb.feature_compat, erofs.compat.MTIME | @as(u32, if (o.checksum) erofs.compat.SB_CHKSUM else 0));
     s[erofs.sb.blkszbits] = @intCast(std.math.log2_int(u32, o.block_size));
@@ -533,7 +881,7 @@ fn writeSuperblock(out: []u8, all: []const Item, total: u64, meta_blkaddr: u64, 
     put(u32, s, erofs.sb.blocks, @intCast(total));
     put(u32, s, erofs.sb.meta_blkaddr, @intCast(meta_blkaddr));
     if (o.label) |l| @memcpy(s[erofs.sb.volume_name..][0..l.len], l);
-    put(u32, s, erofs.sb.feature_incompat, if (chunked) erofs.incompat.CHUNKED_FILE else 0);
+    put(u32, s, erofs.sb.feature_incompat, incompat);
     // A UUID from what is on the image, so that it is the same for the
     // same tree: of version 4's form.
     var h = std.crypto.hash.sha2.Sha256.init(.{});
@@ -560,6 +908,24 @@ pub fn setChecksum(image: []u8, block_size: u32) void {
 pub fn patternByte(offset: u64) u8 {
     const x = offset *% 0x9E37_79B1;
     return @truncate((x >> 24) ^ (offset >> 9));
+}
+
+/// The byte at `offset` of a generated text (`--text`): lines of 64
+/// bytes, each its number in seven digits, a space, and words, so that
+/// LZ4 finds matches near and far. The QEMU tests check compressed
+/// files with it.
+pub fn textByte(offset: u64) u8 {
+    const words = "the quick brown fox jumps over the lazy dog; ";
+    const line = offset / 64;
+    const col = offset % 64;
+    if (col == 63) return '\n';
+    if (col == 7) return ' ';
+    if (col < 7) {
+        var d = line;
+        for (0..6 - col) |_| d /= 10;
+        return '0' + @as(u8, @intCast(d % 10));
+    }
+    return words[@intCast((col + line) % words.len)];
 }
 
 fn put(comptime T: type, b: []u8, at: usize, v: T) void {

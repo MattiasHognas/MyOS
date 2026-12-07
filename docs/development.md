@@ -595,6 +595,48 @@ pinned under one lock, the descriptor's table locked once a call:
   µs alone, 12.2 before), `vfat_fsync_append` with 2 1.85 → 2.03, and
   `mmap_churn` 0.72 → 0.75.
 
+**After the path walked once** (2026-12-07, commit 19e5378, one full
+run: `tools/bench/results/19e5378.csv`; the baseline is a full run of
+the tree before it, a9de99f, `path-walk-before-a9de99f.csv`; a path
+walked a name after another with where the walk is kept, its answer
+used by `stat`, `open`, `access` and `execve`, a mount found by reading
+and held on a count of the CPU's own, `vfs.zig`). The machine was in use
+during both runs (a load of 8–10 before, 15–27 after): Linux's own
+times moved by up to twice between them, so MyOS's times are given, not
+the ratios, and the names' benchmarks were run again alone on both
+trees one after the other (`--only`, `--myos-only`, twice each).
+- myfs, where a `stat` takes no lock of the volume's, no longer slows
+  with copies: `native_stat` 520/941/2605 ns → 530/1015/652 ns with
+  1/2/4 copies in the full runs, and alone 538–556/962–1550/4599–4819 →
+  518–816/545–577/634–772; `native_lookup` 743/1009/2520 →
+  725/773/742 (697/572/574 alone). Against Linux in the runs alone
+  (`--only stat`, `--only lookup`): `native_stat` 2.45/2.27/1.96,
+  `native_lookup` 1.77/1.51/1.72.
+- With one copy nothing is faster: `native_stat` 520 → 530 ns,
+  `native_lookup` 743 → 725, `erofs_lookup` 1183 → 1157, `vfat_stat` 660
+  → 621, `native_tree_walk` 1656 → 1588 (1483 alone), `erofs_tree_walk`
+  1442 → 1409. The walk does one look in the cache a name where there
+  were k(k+1)/2 for k names, but the benchmarks' paths are three or four
+  names long and a look is a few tens of nanoseconds; what a `stat` of
+  one copy pays is elsewhere (the system call's path buffers,
+  `normalize`, the filesystem's `file_meta`).
+- EROFS and FAT32, where every call takes the volume's mutex, are not
+  measurably different with several copies; the spread on the busy
+  machine is wider than any change: `erofs_lookup` with 2 and 4 copies
+  1147/2412 → 853/1970 in the full runs, 1017–1664/2480–4999 →
+  1076–8422/2520–4830 alone; `vfat_lookup` 3565/9518 → 6556/10867 in the
+  full runs and 3080–5462/16899–19325 → 2212–3371/7513–14779 alone;
+  `vfat_stat` 1576/6240 → 4665/9397 in the full runs and
+  1583–2272/12863–28815 → 2259–4597/14729–54046 alone. Their mutexes are
+  tasks (EROFS's lookups, FAT32's page filled under its lock).
+- More than 10% slower in the full run, none of which a path walk is
+  most of: `native_create` 5.2 → 10.2 µs and `native_unlink` 3.0 → 4.5
+  µs (alone, with Linux: 5.5 µs and 3.7 µs, 1.50 and 1.08 times Linux,
+  as before), and the reads, writes, .NET and HTTP rows the run lists
+  (`native_seq_read`, `erofs_rand_read`, `dotnet_threadpool` and others:
+  Linux's times in the same run moved as much). To be measured again on
+  an idle machine before anything is concluded from them.
+
 **What is left** (every gap above 1.5 times is a task in the roadmap;
 the profiles are in `storage-ea27d6a-profile.txt`):
 - **A cached read took the page cache's one lock twice a page** (done

@@ -30,10 +30,11 @@
 //! by its id, which nothing finds again (a directory looked up again is a
 //! new entry with a new id), so `rename` and `rmdir` of a directory are
 //! one removal each, and the orphans below it are evicted as any other
-//! entry is. A mount and an unmount change nothing here: a path goes to
-//! the filesystem mounted at its longest prefix before the cache is asked
-//! (so a path never crosses a mount point inside a walk), and a new mount
-//! has a new id. A change of a file's data or metadata is not a change of
+//! entry is. A mount and an unmount change nothing here: a walk looks for
+//! a mount at each path it reaches before it asks the cache (so a mount
+//! point's name is never looked for in the filesystem it lies on: the
+//! walk goes on under the mount's id), and a new mount has a new id. A
+//! change of a file's data or metadata is not a change of
 //! a name: the cache keeps neither (`stat` asks the node, and a
 //! directory's metadata its filesystem).
 //!
@@ -51,7 +52,7 @@
 //!
 //! **Views** are not the cache's business: a process's view is checked on
 //! every path a walk reaches, the parts a symbolic link leads to included
-//! (`vfs.followLinksChecked`, `syscall.zig`'s `Path`), before the VFS is
+//! (`vfs.walk`, `syscall.zig`'s `Path`), before the VFS is
 //! asked what is there; the cache only answers what is at a path, for
 //! every process alike, as the filesystem would. A view hides names; it
 //! never changes what exists, so an entry is right in every view.

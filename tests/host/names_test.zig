@@ -47,7 +47,7 @@ pub const HostEnv = struct {
     }
 };
 
-const Cache = names.Cache(HostEnv);
+pub const Cache = names.Cache(HostEnv);
 
 /// A change count that never moves.
 var still: std.atomic.Value(u64) = .init(7);
@@ -294,7 +294,7 @@ const Ram = ramfs.RamFs(HostBlocks);
 /// A filesystem in memory behind a `vfs.Fs` that counts how often it is
 /// asked what a path is (`what` and the calls it stands for) and for a
 /// node (`lookup`, `node_of`).
-const CountFs = struct {
+pub const CountFs = struct {
     ram: Ram,
     whats: usize = 0,
     lookups: usize = 0,
@@ -444,7 +444,7 @@ const CountFs = struct {
         _ = of(ctx).ram.link(old, new) catch |e| return toVfs(e);
     }
 
-    fn fs(self: *CountFs, with_what: bool) vfs.Fs {
+    pub fn fs(self: *CountFs, with_what: bool) vfs.Fs {
         return .{
             .ctx = self,
             .lookup = lookup,
@@ -464,26 +464,26 @@ const CountFs = struct {
         };
     }
 
-    fn init() CountFs {
+    pub fn init() CountFs {
         return .{ .ram = .{ .gpa = std.testing.allocator, .blocks_max = 64 } };
     }
 
-    fn deinit(self: *CountFs) void {
+    pub fn deinit(self: *CountFs) void {
         self.ram.deinit();
     }
 };
 
 /// A cache for the VFS, for one test: `done` when it ends.
-const Using = struct {
+pub const Using = struct {
     cache: Cache,
 
-    fn start(u: *Using) !void {
+    pub fn start(u: *Using) !void {
         try u.cache.init(4096);
         vfs.unmountAll();
         vfs.useNames(u.cache.interface());
     }
 
-    fn done(u: *Using) void {
+    pub fn done(u: *Using) void {
         vfs.useNames(null);
         vfs.unmountAll();
         u.cache.deinit();

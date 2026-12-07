@@ -24,7 +24,10 @@
 //! `erofs.Volume.plainBlock`) straight from the device's cache without
 //! the volume's mutex, so threads that read at once do not wait for each
 //! other across the disk (they took turns: N threads, N times as long a
-//! read); else by the reader, with it. The device's page a file's block
+//! read); else by the reader, with it: a compressed file's page is
+//! decoded there, into the volume's window (`erofs.zig`, "Compressed
+//! files"), and a pcluster that does not decode is `EIO` to the read.
+//! The device's page a file's block
 //! came through is not kept as well (`pagecache.forget`).
 //!
 //! What the image keeps, `stat` shows: modes (set-user-ID and the others
