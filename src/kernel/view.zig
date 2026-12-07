@@ -13,7 +13,7 @@
 //!
 //! Every path a process gives is looked at after `..` is resolved, at
 //! every symbolic link on the way and at its end (`syscall.Path`,
-//! `vfs.followLinks`), so neither `..` nor a link leads out. A directory
+//! `vfs.walk`), so neither `..` nor a link leads out. A directory
 //! open already is a capability, as in Capsicum: what is beneath it can be
 //! opened relative to it, wherever it is.
 //!

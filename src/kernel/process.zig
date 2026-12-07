@@ -2237,12 +2237,15 @@ pub fn lookupFollowing(path: []const u8) !vfs.Node {
     // Within the calling process's view: a program, its script's
     // interpreter, its dynamic loader.
     const v: ?*kview.View = if (thread.current().process) |p| @atomicLoad(?*kview.View, &p.view, .acquire) else null;
-    const followed = vfs.followLinksChecked(storage[abi.PATH_MAX..][0..abi.PATH_MAX], storage[2 * abi.PATH_MAX ..], plain, true, viewCheck(v)) catch return error.FileNotFound;
+    // One walk: the links followed, and the file found by what the walk
+    // came to.
+    var walked: vfs.Walked = undefined;
+    const followed = vfs.walk(storage[abi.PATH_MAX..][0..abi.PATH_MAX], storage[2 * abi.PATH_MAX ..], plain, true, viewCheck(v), &walked) catch return error.FileNotFound;
     if (!kview.sees(v, followed)) return error.FileNotFound;
-    return vfs.lookup(followed) orelse error.FileNotFound;
+    return vfs.lookupWalked(followed, &walked) orelse error.FileNotFound;
 }
 
-/// What `vfs.followLinksChecked` asks of the view `v` (null: nothing).
+/// What `vfs.walk` asks of the view `v` (null: nothing).
 pub fn viewCheck(v: ?*const kview.View) ?vfs.Allowed {
     const view = v orelse return null;
     return .{ .ctx = view, .allows = struct {

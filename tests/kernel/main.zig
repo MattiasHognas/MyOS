@@ -22,6 +22,7 @@ const qemu_exit = @import("qemu_exit");
 const fw_cfg = @import("fw_cfg.zig");
 const helpers = @import("helpers.zig");
 const myfs_cases = @import("myfs_cases.zig");
+const walk_cases = @import("walk_cases.zig");
 const image_cases = @import("image_cases.zig");
 const fat_cases = @import("fat_cases.zig");
 const crash_record = @import("crash_record.zig");
@@ -3634,6 +3635,22 @@ fn myfsParallel() TestError!void {
     try expectChecks("myfs from several threads", myfs_cases.onThread(myfs_cases.parallel));
 }
 
+/// Paths walked once, through links and mounts and under a view
+/// (`walk_cases.walks`).
+fn pathWalks() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("path walk", myfs_cases.onThread(walk_cases.walks));
+}
+
+/// A filesystem mounted and unmounted while other CPUs walk into it
+/// (`walk_cases.mountsUnderWalks`).
+fn pathWalkMounts() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("mounts under walks", myfs_cases.onThread(walk_cases.mountsUnderWalks));
+}
+
 /// Readers and changes of one volume at once, on several CPUs
 /// (`myfs_cases.readersAndChanges`).
 fn myfsReadersAndChanges() TestError!void {
@@ -4536,6 +4553,8 @@ fn runCases() noreturn {
         .{ .name = "every system call's documented errors (ring 3)", .func = documentedErrors },
         .{ .name = "real-time signals, rt_sigtimedwait, signalfd (ring 3)", .func = queuedSignals },
         .{ .name = "flock: shared, exclusive, waiting, given up on close (ring 3)", .func = fileLocks },
+        .{ .name = "path walk: chains of links and the limit of them, loops, links and .. across a mount point, a view asked of every part", .func = pathWalks },
+        .{ .name = "path walk: a filesystem mounted and unmounted under walks on several CPUs is never called once it is unmounted", .func = pathWalkMounts },
         .{ .name = "views: what is outside not there in any call that names a path, no way out by .. or links, only narrowed, inherited (ring 3)", .func = views },
         .{ .name = "views and abstract Unix-domain names: reached only if bound in the same view or a narrower one, bound only if the view lists them, across threads, fork and execve (ring 3)", .func = viewAbstractNames },
         .{ .name = "rights on descriptors: each one stops what it is for, only narrowed, kept by dup, fork, execve and SCM_RIGHTS (ring 3)", .func = rights },
