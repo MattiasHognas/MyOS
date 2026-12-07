@@ -575,7 +575,22 @@ pub const Fs = struct {
     /// whiteout there or where nothing is; with `whiteout_at`, a whiteout
     /// put there too (as `whiteout` puts one), in the same operation.
     link_unnamed: ?*const fn (ctx: *anyopaque, node: *const Node, path: []const u8, whiteout_at: ?[]const u8) Error!void = null,
+    /// A copy of a lower layer's directory at `path`, or of its symbolic
+    /// link to `target`: made with the mode (a directory's), owner and
+    /// times `copy` gives, where nothing is; the directory it is made in
+    /// keeps its times (what is seen there did not change).
+    mkdir_as: ?*const fn (ctx: *anyopaque, path: []const u8, copy: *const CopyOf) Error!void = null,
+    symlink_as: ?*const fn (ctx: *anyopaque, path: []const u8, target: []const u8, copy: *const CopyOf) Error!void = null,
 };
+
+/// What a copy of a lower layer's directory or link is made with
+/// (`Fs.mkdir_as`, `Fs.symlink_as`): the lower one's mode, owner and
+/// times (null: now).
+pub const CopyOf = struct { mode: u16 = 0o755, uid: u32 = 0, gid: u32 = 0, atime: ?i64 = null, mtime: ?i64 = null };
+
+/// The filesystem laid over others (`fs/overlay.zig`), reached through
+/// here by the host's tests, whose `vfs` module is this file.
+pub const overlay = @import("fs/overlay.zig");
 
 /// What a name is, as a filesystem says it (`Fs.what`).
 pub const What = struct {
@@ -599,7 +614,7 @@ pub const What = struct {
 };
 
 /// `fs.what` of `path`, or what the other calls of `fs` say if it has
-/// none. For a filesystem made of others (`fs/subtree.zig`) too.
+/// none. For a filesystem made of others (`fs/overlay.zig`) too.
 pub fn whatIn(fs: *const Fs, path: []const u8, out: *What, target: []u8) void {
     if (fs.what) |f| return f(fs.ctx, path, out, target);
     whatByCalls(fs, path, out, target);
@@ -1773,8 +1788,8 @@ pub fn readUser(node: *const Node, offset: u64, addr: u64, len: usize) Error!Use
 }
 
 /// The root filesystem as it is now, for a caller that lays another over
-/// a directory of it (`fs/subtree.zig`) and knows it stays: the kernel's
-/// own, at boot. Null before there is one.
+/// it (`fs/overlay.zig`) and knows it stays: the kernel's own, at boot.
+/// Null before there is one.
 pub fn rootFs() ?Fs {
     return fsMountedAt("/");
 }

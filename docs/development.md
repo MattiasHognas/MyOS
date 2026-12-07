@@ -876,7 +876,7 @@ a binary of its own (`driver_load`), the system calls (`syscall`, `uaccess`), th
 | `src/kernel/block/` | The block layer: devices and their registry, GPT partitions, nodes in `/dev`, a disk in memory, the recorder of writes for the crash replay |
 | `src/kernel/net/` | The network stack (`stack`), TCP (`tcp`), packets, DHCP, fragment reassembly, route netlink's messages |
 | `src/kernel/sync/` | Spinlocks, wait queues, mutexes and the timer queue; `src/kernel/timer.zig` drives the timers and provides sleep |
-| `src/kernel/fs/` | Filesystems: `tarfs` (the initrd), `tmpfs` on `ramfs` (`/tmp`), FAT32 (`fat32`, mounted by `fatfs`), EROFS (`erofs`, `erofsfs`), myfs (`myfs/`, mounted by `myfsfs`), what volumes on disks share (`blockfs`), the system on a disk (`sysdisk`, `subtree`) |
+| `src/kernel/fs/` | Filesystems: `tarfs` (the initrd), `tmpfs` on `ramfs` (`/tmp`), FAT32 (`fat32`, mounted by `fatfs`), EROFS (`erofs`, `erofsfs`), myfs (`myfs/`, mounted by `myfsfs`), what volumes on disks share (`blockfs`), the system on a disk (`sysdisk`), the state laid over it (`overlay`) |
 | `src/vdso/` | The vDSO image every process maps |
 | `src/kernel/debug/` | Assertions, small-buffer panic formatting, backtraces, ELF symbol lookup, log formatting |
 | `src/assets/` | Console font (fetched, not committed) |

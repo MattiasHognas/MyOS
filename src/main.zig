@@ -146,9 +146,9 @@ pub const kernel = struct {
     pub const fs = struct {
         pub const tarfs = @import("kernel/fs/tarfs.zig");
         pub const tmpfs = @import("kernel/fs/tmpfs.zig");
-        /// A directory of a filesystem as one of its own, over another's
-        /// (`subtree.zig`): the system's writable state over its image.
-        pub const subtree = @import("kernel/fs/subtree.zig");
+        /// A filesystem laid over others (`overlay.zig`): the system's
+        /// writable state over its image.
+        pub const overlay = @import("kernel/fs/overlay.zig");
         /// The image and the state on a disk, by the command line.
         pub const sysdisk = @import("kernel/fs/sysdisk.zig");
         /// FAT32 volumes, read (`fat32.zig`) and mounted (`fatfs.zig`).

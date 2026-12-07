@@ -3495,7 +3495,7 @@ fn erofsVolume() TestError!void {
     const tail = vfs.readChecked(&hello, hello.size - 100, small) catch 0;
     vfs.release(&hello);
     try checkAt(@src(), hello.size > 1000 and head == 512 and elf and tail == 100);
-    try checkAt(@src(), std.mem.eql(u8, helpers.vfsListing("/mnt", &fat_names), "README.txt|a file with a rather long name that goes on and on.txt|bin|data|docs|empty.dat|etc|link-to-readme|motd|Ünïcödé ñame.txt"));
+    try checkAt(@src(), std.mem.eql(u8, helpers.vfsListing("/mnt", &fat_names), "README.txt|a file with a rather long name that goes on and on.txt|bin|data|docs|empty.dat|etc|link-to-readme|motd|usr|Ünïcödé ñame.txt"));
     try checkAt(@src(), std.mem.eql(u8, helpers.vfsListing("/mnt/docs", &fat_names), "guide|up"));
     // Symbolic links, as they are stored.
     var target: [64]u8 = undefined;
@@ -3506,7 +3506,7 @@ fn erofsVolume() TestError!void {
     var m: vfs.Meta = undefined;
     try checkAt(@src(), vfs.metaAt("/mnt/docs", &m) and m.mode == 0o755 and m.nlink == 3 and m.mtime == MKEROFS_TIME_NS and m.ino != 0);
     try checkAt(@src(), vfs.modeOf("/mnt/etc") == 0o755);
-    try checkAt(@src(), vfs.metaAt("/mnt", &m) and m.nlink == 6);
+    try checkAt(@src(), vfs.metaAt("/mnt", &m) and m.nlink == 7);
     const secret = vfs.lookup("/mnt/etc/secret") orelse return error.Failed;
     // Let go of on a failure too, so that the volume can be unmounted.
     var holding_secret = true;
@@ -3748,14 +3748,14 @@ fn myfsMemory() TestError!void {
     try expectChecks("myfs in memory", myfs_cases.onThread(myfs_cases.memory));
 }
 
-/// A directory of one filesystem laid over a read-only one of another
-/// (`image_cases.overlay`), and the partitions the command line names
+/// A myfs volume laid over the root as an overlay
+/// (`image_cases.overlayCase`), and the partitions the command line names
 /// (`image_cases.labels`). The first twice: the heap's caches.
 fn systemImage() TestError!void {
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
-    _ = myfs_cases.onThread(image_cases.overlay);
-    try expectChecks("a directory over an image's", myfs_cases.onThread(image_cases.overlay));
+    _ = myfs_cases.onThread(image_cases.overlayCase);
+    try expectChecks("a state laid over the root", myfs_cases.onThread(image_cases.overlayCase));
     try expectChecks("partitions by label", myfs_cases.onThread(image_cases.labels));
 }
 
@@ -4089,18 +4089,11 @@ fn missingFile() TestError!void {
 /// `init` and the shell, with every CPU taking threads; the host types a
 /// session over the serial line (`scripts/test-qemu.sh`). `init` restarts
 /// the shell once, then ends with the second shell's status, which ends
-/// the run. Another program is put at `/usr/sbin/init` and `/sbin/init`
-/// first (`image_cases.decoyInit`), as Debian's tree laid over the image
-/// would: `init` is started by its own path, as the kernel starts it,
-/// and the decoy, which would end at once with status 1, is not.
+/// the run. (`init` is started by its own path, as the kernel starts it:
+/// the "image" scenario boots with another program at `/usr/sbin/init`
+/// on the state, `image_cases.zig`.)
 fn scenarioShell() noreturn {
     _ = helpers.setOthersParked(false);
-    {
-        const irq = helpers.enableInterrupts();
-        defer helpers.restoreInterrupts(irq);
-        var note: [32]u8 = undefined;
-        serial.puts(std.fmt.bufPrint(&note, "MYOS_INIT_DECOY {d}\n", .{image_cases.decoyInit()}) catch unreachable);
-    }
     const init = process.spawnPath(root.init_path, .{ .argv = &.{ "init", "--restarts", "1" } }) catch |e|
         panicFmt("shell scenario: cannot start {s}: {s}", .{ root.init_path, @errorName(e) });
     process.setInit(init);

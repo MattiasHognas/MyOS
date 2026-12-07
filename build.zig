@@ -419,7 +419,7 @@ pub fn build(b: *std.Build) void {
     // the kernel tests mount (its first block becomes the boot sector;
     // its last is in a cluster no file uses, and keeps its mark). The
     // third (9 MiB) is made an EROFS volume holding tests/fixtures/erofs,
-    // the same generated file and a program; EROFS leaves its first 1024
+    // the same generated file and a program (at three paths); EROFS leaves its first 1024
     // bytes alone, and the image stops short of its last block, so both
     // keep their marks. The fourth (32 MiB, from 64 MiB to the end of the
     // usable blocks) is made a myfs volume holding tests/fixtures/myfs,
@@ -460,6 +460,13 @@ pub fn build(b: *std.Build) void {
     make_disk.addArg("--ztailpacking");
     make_disk.addArg("--add");
     make_disk.addPrefixedFileArg("bin/hello:", hello_program.?.getEmittedBin());
+    // The same program where the system's `init` is (`init_path`) and at
+    // Debian's place for it, for the "image" scenario, which lays another
+    // over the second on the state.
+    make_disk.addArg("--add");
+    make_disk.addPrefixedFileArg("usr/lib/myos/init:", hello_program.?.getEmittedBin());
+    make_disk.addArg("--add");
+    make_disk.addPrefixedFileArg("usr/sbin/init:", hello_program.?.getEmittedBin());
     const erofs_disk = make_disk.addOutputFileArg("nvme-erofs.img");
     make_disk.addDirectoryArg(b.path("tests/fixtures/erofs"));
     const make_myfs = b.addRunArtifact(mkfs_myfs.?);

@@ -240,7 +240,7 @@ pub fn main() noreturn {
     const docs = stat("/mnt/docs") orelse lib.exit(48);
     expect(docs.mode == S.IFDIR | 0o755 and docs.nlink == 3 and docs.mtime.sec == MKEROFS_TIME and docs.ino != 0 and docs.ino != readme.ino, 49);
     const mnt = stat("/mnt") orelse lib.exit(50);
-    expect(mnt.mode == S.IFDIR | 0o755 and mnt.nlink == 6 and mnt.ino != docs.ino, 51); // ., .., and 4 directories
+    expect(mnt.mode == S.IFDIR | 0o755 and mnt.nlink == 7 and mnt.ino != docs.ino, 51); // ., .., and 5 directories
     const hello = stat("/mnt/bin/hello") orelse lib.exit(52);
     expect(hello.mode == S.IFREG | 0o755 and hello.size > 1000, 53);
 
@@ -398,7 +398,7 @@ pub fn main() noreturn {
     const root = open("/mnt", O.RDONLY | O.DIRECTORY);
     expect(!lib.isError(root), 90);
     const list = listing(root);
-    const want = ".:d|..:d|README.txt:f|a file with a rather long name that goes on and on.txt:f|bin:d|data:d|docs:d|empty.dat:f|etc:d|link-to-readme:l|motd:l|Ünïcödé ñame.txt:f";
+    const want = ".:d|..:d|README.txt:f|a file with a rather long name that goes on and on.txt:f|bin:d|data:d|docs:d|empty.dat:f|etc:d|link-to-readme:l|motd:l|usr:d|Ünïcödé ñame.txt:f";
     if (!std.mem.eql(u8, list, want)) {
         lib.print("erofs: /mnt lists {s}\n", .{list});
         lib.exit(91);

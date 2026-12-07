@@ -50,11 +50,12 @@ const MyfsDisk = struct {
 };
 
 var disk: MyfsDisk = .{};
-var dev: BlockDevice = undefined;
+/// (Also `image_cases.zig`'s, for the top layer of an overlay.)
+pub var dev: BlockDevice = undefined;
 
 /// A disk in memory of `mib` MiB with a new myfs volume on it; false if
 /// there is no memory.
-fn openDisk(mib: usize) bool {
+pub fn openDisk(mib: usize) bool {
     const bytes = heap.allocator.alloc(u8, mib << 20) catch return false;
     @memset(bytes, 0);
     disk = .{ .bytes = bytes };
@@ -66,7 +67,7 @@ fn openDisk(mib: usize) bool {
     return true;
 }
 
-fn closeDisk() void {
+pub fn closeDisk() void {
     heap.allocator.free(disk.bytes);
     disk.bytes = &.{};
 }

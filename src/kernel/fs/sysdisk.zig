@@ -6,12 +6,12 @@
 //!
 //!   root=<partition>    an EROFS volume: the system's image, read-only,
 //!                       which becomes the root in place of the archive;
-//!   state=<partition>   a myfs volume: what the machine itself wrote.
-//!                       Its directories `var`, `home` and `root` are
-//!                       put at `/var`, `/home` and `/root`, and its
-//!                       `etc` over the image's `/etc` (`subtree.zig`:
-//!                       the image's files are there until one is
-//!                       written over).
+//!   state=<partition>   a myfs volume: what the machine itself wrote,
+//!                       laid over the whole tree (`overlay.zig`, as
+//!                       Linux's overlayfs): what it has is seen in place
+//!                       of the image's, what is made or changed goes to
+//!                       it, and a name of the image taken away is a
+//!                       whiteout on it. The image is never written.
 //!
 //! A partition is named by its label in the partition table
 //! (`LABEL=root`) or as the block layer names it (`nvme0n1p2`,
@@ -26,7 +26,9 @@ const vfs = @import("../vfs.zig");
 const disks = @import("../block/disks.zig");
 const erofsfs = @import("erofsfs.zig");
 const myfsfs = @import("myfsfs.zig");
-const subtree = @import("subtree.zig");
+const overlay = @import("overlay.zig");
+const heap = @import("../heap.zig");
+const Mutex = @import("../sync/mutex.zig").Mutex;
 
 const log = std.log.scoped(.boot);
 
@@ -42,15 +44,6 @@ pub fn option(line: []const u8, comptime key: []const u8) ?[]const u8 {
 
 /// What `use` did.
 pub const Used = struct { root: bool = false, state: bool = false };
-
-/// The directories of the state volume and where they go; the last is
-/// laid over the root's.
-const places = [_]struct { dir: []const u8, over: bool }{
-    .{ .dir = "/var", .over = false },
-    .{ .dir = "/home", .over = false },
-    .{ .dir = "/root", .over = false },
-    .{ .dir = "/etc", .over = true },
-};
 
 /// Use the partitions the command line `line` names. Once, at boot,
 /// before the first program.
@@ -73,15 +66,14 @@ noinline fn useRoot(what: []const u8) bool {
     return true;
 }
 
-/// The state volume's filesystem, once it is attached (for good). Not a
-/// local: the volume is opened under the frames here, deep.
+/// The state volume's filesystem, once it is attached (for good), the
+/// root it is laid over, and the overlay of the two. Not locals: the
+/// volume is opened under the frames here, deep.
 var state_fs: vfs.Fs = undefined;
-/// The root as it is when the state is laid over it, and the state's
-/// filesystems as they are mounted.
 var root_fs: vfs.Fs = undefined;
-var have_root = false;
-var placed: [places.len]vfs.Fs = undefined;
-var placed_count: usize = 0;
+var over_fs: vfs.Fs = undefined;
+/// What the overlay's changes take turns at.
+var over_lock: Mutex = .{};
 
 fn useState(what: []const u8) bool {
     const dev = disks.find(what) orelse {
@@ -92,23 +84,36 @@ fn useState(what: []const u8) bool {
         log.warn("state={s}: {s}; nothing written is kept", .{ what, @errorName(e) });
         return false;
     };
-    noteRoot();
-    for (&places) |*p| putState(what, p.dir, p.over);
-    log.info("{s}: the system's state (/var, /home, /root, /etc over the image's)", .{dev.name});
+    if (!layOver()) {
+        log.warn("state={s}: no memory to lay it over the root; nothing written is kept", .{what});
+        return false;
+    }
+    log.info("{s}: the system's state, over the whole tree", .{dev.name});
     return true;
 }
 
-/// The state's directory `dir` at `dir`, over the root's if `over`.
-noinline fn putState(what: []const u8, dir: []const u8, over: bool) void {
-    const fs = &placed[placed_count];
-    if (!subtree.make(&state_fs, dir, if (over and have_root) &root_fs else null, dir, fs))
-        return log.warn("state={s}: {s} could not be made on it", .{ what, dir });
-    placed_count += 1;
-    mountState(what, dir, fs);
+/// The state laid over the root as it is now: the overlay of the two
+/// mounted at `/` in its place.
+noinline fn layOver() bool {
+    root_fs = vfs.rootFs() orelse return false;
+    if (!overlay.make(heap.allocator, &.{ &state_fs, &root_fs }, mutexLock(&over_lock), &over_fs)) return false;
+    vfs.mountRoot(over_fs);
+    return true;
 }
 
-noinline fn mountState(what: []const u8, dir: []const u8, fs: *const vfs.Fs) void {
-    vfs.mount(dir, fs.*) catch log.warn("state={s}: no room to mount {s}", .{ what, dir });
+/// `m` as the lock of an overlay's changes (`overlay.Lock`).
+pub fn mutexLock(m: *Mutex) overlay.Lock {
+    return .{ .ctx = m, .lock = lockMutex, .unlock = unlockMutex };
+}
+
+fn lockMutex(ctx: *anyopaque) void {
+    const m: *Mutex = @ptrCast(@alignCast(ctx));
+    m.lock();
+}
+
+fn unlockMutex(ctx: *anyopaque) void {
+    const m: *Mutex = @ptrCast(@alignCast(ctx));
+    m.unlock();
 }
 
 // `use` at boot, on a thread of its own: the volumes are opened deep
@@ -136,9 +141,4 @@ pub fn useAtBoot(line: []const u8) void {
         return;
     };
     while (!boot_done.load(.acquire)) timer.sleepTicks(1);
-}
-
-noinline fn noteRoot() void {
-    root_fs = vfs.rootFs() orelse return;
-    have_root = true;
 }

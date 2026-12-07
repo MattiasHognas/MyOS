@@ -16,7 +16,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- The state over the whole tree (FS-5, FS-34, FS-35)
+- The state over the whole tree (FS-41, FS-34, FS-35)
 - Debian's first tree, and `dpkg` and `apt` on it (PROG-9, PROG-1)
 - The minimal ISO (PROG-10)
 - What a Debian userland makes dear: a library's pages shared, and installs as fast as on ext4 (IO-9, FS-7, FS-2)
@@ -200,7 +200,7 @@ Next free id: IO-18
 
 ## Storage and filesystems
 
-Next free id: FS-41
+Next free id: FS-44
 
 *Planned*
 
@@ -284,56 +284,34 @@ Next free id: FS-41
     when*: a QEMU case updates a running system, restarts into the new
     image, and after an update cut short or an image that does not boot
     comes up in the old one.
-- [ ] **FS-5 The state over the image as overlayfs has it**: `fs/overlay.zig`,
-  a filesystem over a list of layers, mounted once at `/` in place of
-  `fs/subtree.zig`'s four mounts
-  ([the design](filesystem.md#the-state-over-the-whole-tree-the-design)):
-  a path walked a name at a time over the layers that still apply,
-  merged listings, a directory chain made on the state with the image's
-  mode, owner and times, whiteouts on `unlink`, `rmdir` and `rename`,
-  `mkdir` over a removed directory (opaque), `EXDEV` for a directory the
-  image has a part of, and symbolic links and metadata copied up. Not yet
-  a file's data (FS-34). `fs/sysdisk.zig` mounts the one overlay; the
-  build checks that the image's `/var`, `/home` and `/root` are empty.
-  - Decided 2026-12-07: over the whole tree, `/usr` too, not `/etc`
-    alone, so that a package manager on the running system writes its
-    files to the state volume and the image stays read-only (chosen over
-    a root on myfs and over a new image written to the other partition).
-  - Decided 2026-12-07: where the image and the state both have a name,
-    the state's is what is seen, for ever. So Debian's `/usr/bin/sh`
-    hides the image's own, MyOS's tools being what there is before a
-    tree is there or where Debian has none; and a file of `/etc` the
-    kernel makes up today (`/etc/resolv.conf`, NET-15) gives way to a
-    real one. The other decisions of that day are in the design.
-  - *Done when*: under `/usr`, `/etc` and the
-    rest a name of the image can be removed, made again, and renamed
-    over, a directory of it removed and made again empty, a file made
-    in a directory only the image has, and all of it is as it was left
-    after a restart; the image itself is not written; the system boots
-    with another program at `/usr/sbin/init` on the state volume, which
-    is not what the kernel starts (until then the "shell" scenario lays
-    it over `/usr/sbin` from `/tmp`: `image_cases.decoyInit`);
-    `tests/host/overlay_test.zig` plays the same against a model of one
-    tree; the `image` scenario does them on the disk; and
-    `erofs_lookup`, `native_lookup` and `native_stat` are measured
-    before and after.
+- [ ] **FS-41 The overlay measured**: `erofs_lookup`, `native_lookup` and
+  `native_stat` (`tools/bench`) before the overlay at `/` and after it
+  (it was laid there without the runs, 2026-12-07); and a listing of a large
+  directory of the image (`/usr/bin` once Debian's tree is there), since
+  each entry of a lower layer is asked of the layers above by name and
+  each `getdents64` call finds the directory over the layers again.
+  - *Done when*: the numbers before and after are in
+    [development](development.md), and whatever the overlay costs past
+    a look in the cache of names is a task or is gone.
 - [ ] **FS-34 A file of the image written: its data copied up**: the overlay's
   copy of a file's data into a file with no name, linked into place in
   one operation
-  ([the design](filesystem.md#the-state-over-the-whole-tree-the-design)),
+  ([the design](filesystem.md#the-state-over-the-whole-tree)),
   and the VFS's side of it: `Fs.copy_up`, a mark on what a walk found
   that says it is on a read-only layer, and `vfs.prepareWrite` between
   `beginChange` and `endChange`, called by `open` for writing or with
   `O_TRUNC`, `truncate`, `chmod`, `chown`, `utimensat`, and `link` (which
-  forgets the old name too). Times set by path on symbolic links and
+  forgets the old name too). A symbolic link of the image linked to
+  as well (`EROFS` today; its mode and owner set and its renames already
+  copy it up). Times set by path on symbolic links and
   directories as well (`sysUtimensat` says `EROFS` for them today, and
   `dpkg` sets a link's times).
   - Decided 2026-12-07: a descriptor open on the image's file follows
     the copy, as Linux since 4.19 (a record per open file of the image
     that holds the node there is now; a mapping stays on the file it was
     made on).
-  - *Needs* FS-5. *Done when*: FS-5's host test and QEMU case also
-    write, truncate, `chmod`, `chown`, set the times of, link to and
+  - *Done when*: the overlay's host test (`tests/host/overlay_test.zig`)
+    and QEMU cases (`image_cases.zig`) also write, truncate, `chmod`, `chown`, set the times of, link to and
     rename files of the image, with a descriptor open before the
     change reading what was written after it; a crash at any point
     (`tools/crash-replay`) leaves the image's file or the whole copy.
@@ -348,7 +326,7 @@ Next free id: FS-41
   this takes FS-19's part of it).
   - Decided 2026-12-07: a file's inode number changes when it is copied
     up, as Linux's across two filesystems; a directory's does not.
-  - *Needs* FS-5. *Done when*: no two files anywhere have the same
+  - *Done when*: no two files anywhere have the same
     device and inode, `find`, `du` and `cp -a` from busybox walk a
     merged tree right, and `/proc/mounts` lists what is mounted.
 
@@ -361,13 +339,29 @@ Next free id: FS-41
   device there, where Linux shows a whiteout of an upper directory as a
   character device 0/0 (`stat`, `readdir` with `DT_CHR`, `unlink`). myfs
   itself gives them so (`Volume.lookup`, `readDir`); nothing needs them
-  through the VFS while the overlay (FS-5) is what reads a layer. And
-  `fs/subtree.zig` takes `.other` in its upper filesystem for "ask the
-  lower one": once nothing but the overlay lays the state over the
-  image, that goes with it (2026-12-07).
+  through the VFS while the overlay (`fs/overlay.zig`) is what reads a
+  layer.
+- [ ] **FS-42 A myfs below the overlay's top**: a listing's position
+  holds a lower layer's own in 56 bits (`LOWER` in `fs/overlay.zig`),
+  which EROFS's byte offsets fit and myfs's 62-bit ones do not: a myfs
+  layer below the top ends its listing at the first entry past that
+  (`rmdir`'s check that a directory is empty does not go by positions,
+  and is right). Wanted once a writable layer lies over another, as the
+  live session's changes in memory over a state (PROG-11) may.
+  - *Done when*: the overlay's host test lists a middle myfs layer's
+    names whole, resuming from every position.
+- [ ] **FS-43 A directory of the state renamed over a name the image
+  has**: `EXDEV` today (`fs/overlay.zig`, `roomForRename`), where
+  overlayfs makes the moved directory opaque (a directory renamed onto
+  a whiteout, or over an empty directory of the image's). One operation
+  of myfs's that renames and sets the opaque flag together, so a crash
+  leaves neither the image's names showing through nor the rename half
+  done.
+  - *Done when*: the host test's model renames such directories, and
+    `myfs_persist` crash states keep the rename and the flag together.
 - [ ] **FS-28 Partitions named by UUID** as well as by label
   (`root=UUID=`, `state=UUID=`: `fs/sysdisk.zig`), when two disks carry
-  the same labels (taken out of FS-5, 2026-12-07).
+  the same labels (left out of the overlay, 2026-12-07).
 - [ ] **FS-8 Where the tail of myfs's `create` comes from**: 97 µs on average
   with a 99th percentile of 22 µs, so a few take milliseconds (a commit
   every 8 MiB, or write-back, under the volume's lock; 2026-11-30).
@@ -574,7 +568,7 @@ Next free id: NET-19
   through QEMU's name server and the host's (needs the network outside);
   Go's own resolver and .NET's `Dns` class tried; `search` and `domain`
   lines from DHCP's options. With Debian's tree the files of `/etc` are
-  its packages' (FS-5, decided 2026-12-07): the kernel's
+  its packages' (the state over the whole tree, decided 2026-12-07): the kernel's
   `/etc/resolv.conf` is only what there is where no real one is.
 - [ ] **NET-16 Interfaces through `ioctl`, what is left**: `SIOCGIFCONF`,
   `SIOCETHTOOL` (.NET asks the speed; `ENOTTY` now), and the setting ones
@@ -907,14 +901,14 @@ Next free id: PROG-15
     archive's form (what the image's own program can unpack); and
     where the build makes it, since `mmdebstrap` is Debian's (CI's
     runner has it, a host that is not Debian needs it or a container).
-  - *Needs* FS-5. *Done when*: a QEMU case boots with an empty state
+  - *Done when*: a QEMU case boots with an empty state
     volume, finds Debian's tree in place after it, starts `dash` and
     `dpkg --version` from it, and a second boot unpacks nothing; the
     seed's size, packed and unpacked, is written in
     [development](development.md).
 - [ ] **PROG-1 `dpkg` and `apt` on a running MyOS**: Debian's own package
   manager, unmodified, installing onto the state volume through the
-  state laid over the whole tree (FS-5), so a program is installed as
+  state laid over the whole tree (`fs/overlay.zig`), so a program is installed as
   on Debian (`apt install`) and a vendor's `.deb` repository can be
   added. What it asks of the kernel is fixed as it shows: the essential
   set its scripts assume (`dash`, `coreutils`, `perl-base`, `tar`), the
@@ -961,9 +955,9 @@ Next free id: PROG-15
   session's parts, booting into a window; it is also what CI's desktop
   cases run on. In a live session the seed is mounted read-only as an
   EROFS image compressed with LZ4 under the changes, which are kept in
-  memory (FS-5's layers), and is copied to the state volume only when
+  memory (one more of the overlay's layers), and is copied to the state volume only when
   MyOS is installed (PROG-12).
-  - *Needs* DESK-6, DESK-9, FS-5, PROG-12. *Done when*: the ISO
+  - *Needs* DESK-6, DESK-9, PROG-12. *Done when*: the ISO
     boots in QEMU to the compositor with a terminal in it with no disk
     at all, a program is installed with `apt` in that session, and
     installed to a disk it comes up the same after a restart; its size

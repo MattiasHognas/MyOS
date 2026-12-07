@@ -115,8 +115,8 @@ pub fn mountRoot(dev: *const blk.Device, device: []const u8, read_only: bool, op
 }
 
 /// The volume on `dev` opened and kept, in no place of the VFS: its
-/// `vfs.Fs` in `out`, for the caller to put where it wants (directories
-/// of it here and there: `subtree.zig`). It stays for good.
+/// `vfs.Fs` in `out`, for the caller to put where it wants (a layer of an
+/// overlay: `overlay.zig`). It stays for good.
 pub fn attach(dev: *const blk.Device, device: []const u8, read_only: bool, open: Open, fsOf: *const fn (m: *Mounted) vfs.Fs, out: *vfs.Fs) MountError!void {
     startReleaser();
     table_lock.lock();
