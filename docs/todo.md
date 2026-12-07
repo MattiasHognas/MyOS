@@ -17,6 +17,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - The state over the whole tree (FS-5, FS-34, FS-35)
+- Environment variables that last (PROG-15)
 - Debian's first tree, and `dpkg` and `apt` on it (PROG-9, PROG-1)
 - The minimal ISO (PROG-10)
 - What a Debian userland makes dear: a library's pages shared, and installs as fast as on ext4 (IO-9, FS-7, FS-2)
@@ -885,10 +886,27 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-15
+Next free id: PROG-16
 
 *Planned*
 
+- [ ] **PROG-15 Environment variables that last**: a variable can be set
+  in a running shell (`export`, `env`), but nothing keeps one: the
+  environment every program starts from is compiled into `init`
+  (`app/bin/init.zig`), and MyOS's shell reads no file when it starts.
+  As Linux has it, in files under `/etc`, which are on the state volume:
+  `init` reads `/etc/environment` (`NAME=value` lines, the form
+  `pam_env` reads) over its own defaults, for everything it starts; and
+  MyOS's shell, started as a login shell, reads `/etc/profile` and then
+  `$HOME/.profile`, as a POSIX shell does (Debian's `sh` and `bash` read
+  theirs themselves, once they are there). A line that cannot be read
+  is passed over and said in the log, never a reason not to start.
+  Asked for by the owner 2026-12-08.
+  - *Done when*: a QEMU case writes a variable to `/etc/environment`
+    and another to `/root/.profile`, restarts, and finds the first in
+    the environment of a program `init` starts and both in the shell's;
+    a host test reads the files' forms (comments, quotes, `export`,
+    lines that are wrong); and `docs/` says where a variable is put.
 - [ ] **PROG-9 Debian's first tree, the seed**: the smallest tree `apt`
   runs in (`libc6`, `dpkg`, `apt` and the essential set), made on the
   build host from a list of packages (`mmdebstrap`, pinned through
