@@ -48,6 +48,8 @@ test {
     std.testing.refAllDecls(@import("fat32_test.zig"));
     std.testing.refAllDecls(@import("fat32_write_test.zig"));
     std.testing.refAllDecls(@import("erofs_test.zig"));
+    std.testing.refAllDecls(@import("lz4_test.zig"));
+    std.testing.refAllDecls(@import("erofs_z_test.zig"));
     std.testing.refAllDecls(@import("myfs_test.zig"));
     std.testing.refAllDecls(@import("myfs_damage_test.zig"));
     std.testing.refAllDecls(@import("pagecache_test.zig"));

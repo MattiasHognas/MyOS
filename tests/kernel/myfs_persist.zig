@@ -75,9 +75,11 @@ pub const Marks = struct {
     /// the disk, and the lines of its log that are (0: none).
     net_state: u64 = 0,
     net_log: u64 = 0,
+    /// The last step of the layer's operations synced (0: none).
+    layers: u64 = 0,
 
     /// All of them: what the second boot knows.
-    pub const all: Marks = .{ .synced = true, .deep = true, .state = STATE_SYNCED, .gone = true, .mapped = true };
+    pub const all: Marks = .{ .synced = true, .deep = true, .state = STATE_SYNCED, .gone = true, .mapped = true, .layers = LAYER_STEPS };
 
     /// Take the mark named `name` (`MYOS_MYFS_REC S <name>`); false for
     /// one that is not.
@@ -96,6 +98,9 @@ pub const Marks = struct {
             m.net_state = std.fmt.parseInt(u64, name["nstate".len..], 10) catch return false;
         } else if (std.mem.startsWith(u8, name, "nlog")) {
             m.net_log = std.fmt.parseInt(u64, name["nlog".len..], 10) catch return false;
+        } else if (std.mem.startsWith(u8, name, "layer")) {
+            m.layers = std.fmt.parseInt(u64, name["layer".len..], 10) catch return false;
+            if (m.layers == 0 or m.layers > LAYER_STEPS) return false;
         } else return false;
         return true;
     }
@@ -216,4 +221,95 @@ pub fn checkNet(reader: anytype, marks: Marks, buf: []u8) u32 {
 fn whole(reader: anytype, f: File, buf: []u8) bool {
     const data = reader.contents(f.path, buf) orelse return false;
     return data.len == f.len and isPrefix(f, data);
+}
+
+// ---------------------------------------------------------------------
+// A layer's operations (`tests/kernel/myfs_cases.zig`'s `persistLayers`)
+//
+// After the programs, the kernel does in `LAYER_DIR` what an overlay
+// does to its writable layer, through the calls it makes (`vfs.Fs`'s
+// `whiteout`, `rename_whiteout`, `rmdir_whiteout`, `mkdir_opaque`,
+// `create_unnamed` and `link_unnamed`), each one of myfs's operations:
+// step 1 makes the names with ordinary calls; each later step is one of
+// those calls. After each step it syncs and prints the mark `layer<n>`;
+// in step 7 it also syncs between writing the file with no name and
+// linking it (the file then on the orphan list).
+//
+// The promise: once a mark is printed, the names under `LAYER_DIR` are
+// exactly as after that step or a later one, never between two steps
+// (each call is whole or not there), and a file named is whole (the
+// file with no name linked with all of its data). Before the first mark,
+// nothing is promised.
+
+pub const LAYER_DIR = "/l";
+pub const LAYER_STEPS = 7;
+
+/// What a name is, as the check sees it.
+pub const LayerKind = enum { none, file, directory, opaque_dir, whiteout, other };
+
+/// What a name must be after a step: for a file, which file's bytes.
+pub const LayerWant = struct { kind: LayerKind, seed: u64 = 0, len: usize = 0 };
+
+/// The files of the layer's steps.
+pub const layer_a: File = .{ .path = "/l/a", .seed = 20, .len = 3000 };
+pub const layer_m: File = .{ .path = "/l/m", .seed = 21, .len = 2000 };
+pub const layer_x: File = .{ .path = "/l/d/x", .seed = 22, .len = 1000 };
+/// The file made with no name and linked at `/l/a` (written in two
+/// halves, a sync between them).
+pub const layer_u: File = .{ .path = "/l/a", .seed = 23, .len = 7000 };
+
+/// The names the check looks at.
+pub const LAYER_PATHS = [_][]const u8{ "/l", "/l/a", "/l/m", "/l/n", "/l/d", "/l/d/x" };
+
+fn wantFile(f: File) LayerWant {
+    return .{ .kind = .file, .seed = f.seed, .len = f.len };
+}
+
+const L_NONE: LayerWant = .{ .kind = .none };
+const L_WHITEOUT: LayerWant = .{ .kind = .whiteout };
+const L_DIR: LayerWant = .{ .kind = .directory };
+const L_OPAQUE: LayerWant = .{ .kind = .opaque_dir };
+
+/// What each of `LAYER_PATHS` is after each step (0: before the first).
+pub const layer_states = [LAYER_STEPS + 1][LAYER_PATHS.len]LayerWant{
+    // Before.
+    .{ L_NONE, L_NONE, L_NONE, L_NONE, L_NONE, L_NONE },
+    // 1: `/l`, `/l/a`, `/l/m`, `/l/d` and `/l/d/x` made.
+    .{ L_DIR, wantFile(layer_a), wantFile(layer_m), L_NONE, L_DIR, wantFile(layer_x) },
+    // 2: a whiteout over `/l/a`.
+    .{ L_DIR, L_WHITEOUT, wantFile(layer_m), L_NONE, L_DIR, wantFile(layer_x) },
+    // 3: `/l/m` renamed to `/l/n`, a whiteout left.
+    .{ L_DIR, L_WHITEOUT, L_WHITEOUT, wantFile(layer_m), L_DIR, wantFile(layer_x) },
+    // 4: a whiteout over `/l/d/x`.
+    .{ L_DIR, L_WHITEOUT, L_WHITEOUT, wantFile(layer_m), L_DIR, L_WHITEOUT },
+    // 5: `/l/d`, empty but for the whiteout, removed, a whiteout left.
+    .{ L_DIR, L_WHITEOUT, L_WHITEOUT, wantFile(layer_m), L_WHITEOUT, L_NONE },
+    // 6: `/l/d` made again, opaque.
+    .{ L_DIR, L_WHITEOUT, L_WHITEOUT, wantFile(layer_m), L_OPAQUE, L_NONE },
+    // 7: the file with no name linked at `/l/a`, a whiteout put at `/l/n`.
+    .{ L_DIR, wantFile(layer_u), L_WHITEOUT, L_WHITEOUT, L_OPAQUE, L_NONE },
+};
+
+/// Check the layer's promise (see above) on a volume read through
+/// `reader`, which has `contents` (as `check` wants it) and `fn
+/// entry(reader, path: []const u8) LayerKind`. Returns 0, or the number
+/// of the promise broken: 30 and the last mark taken.
+pub fn checkLayers(reader: anytype, marks: Marks, buf: []u8) u32 {
+    if (marks.layers == 0) return 0;
+    var step = marks.layers;
+    while (step <= LAYER_STEPS) : (step += 1) {
+        if (layerIs(reader, step, buf)) return 0;
+    }
+    return 30 + @as(u32, @intCast(marks.layers));
+}
+
+/// Whether the volume is as after step `step`.
+pub fn layerIs(reader: anytype, step: u64, buf: []u8) bool {
+    for (LAYER_PATHS, layer_states[@intCast(step)]) |path, want| {
+        if (reader.entry(path) != want.kind) return false;
+        if (want.kind != .file) continue;
+        const data = reader.contents(path, buf) orelse return false;
+        if (data.len != want.len or !isPrefix(.{ .path = path, .seed = want.seed, .len = want.len }, data)) return false;
+    }
+    return true;
 }

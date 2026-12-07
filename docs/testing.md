@@ -6,7 +6,7 @@ layer that fits whenever you change or add a subsystem.
 
 | Layer | Command | Where | What it is for |
 | --- | --- | --- | --- |
-| Host unit tests | `zig build test-host` | `tests/host/` | Hardware-independent kernel code (VFS, ELF image validation with a fixed-seed mutation fuzzer, ELF symbol lookup, log formatting, user address-range checks, the ABI's numbers and struct layouts against Linux's, the `sysretq`/`iretq` decision, extended-state feature selection, the physical allocator's page bookkeeping against a model and at every position in a 64-bit word, the timer queue against a model, the regions of an address space against a page-by-page model, the initial stack of a program read back as a C library reads it, how the shell splits a line, the console's escape sequences, the spinlock under real multi-threaded contention, the lock order and the record of locks held, the random generator's core, the Meltdown rule, the network's packets and TCP (exchanges step by step, a lossy wire, damaged and recorded segments, and [scripts in packetdrill's language](#tcp-scripts)), the myfs filesystem against a model and in every crash state of its commits ([how](filesystem.md#how-it-is-tested)); two coverage-guided fuzz tests, see [fuzzing](#fuzzing)), compiled natively with fakes. Fast; covered by `zig build coverage`. |
+| Host unit tests | `zig build test-host` | `tests/host/` | Hardware-independent kernel code (VFS, ELF image validation with a fixed-seed mutation fuzzer, ELF symbol lookup, log formatting, user address-range checks, the ABI's numbers and struct layouts against Linux's, the `sysretq`/`iretq` decision, extended-state feature selection, the physical allocator's page bookkeeping against a model and at every position in a 64-bit word, the timer queue against a model, the regions of an address space against a page-by-page model, the initial stack of a program read back as a C library reads it, how the shell splits a line, the console's escape sequences, the spinlock under real multi-threaded contention, the lock order and the record of locks held, the random generator's core, the Meltdown rule, the network's packets and TCP (exchanges step by step, a lossy wire, damaged and recorded segments, and [scripts in packetdrill's language](#tcp-scripts)), the myfs filesystem against a model and in every crash state of its commits ([how](filesystem.md#how-it-is-tested)), the EROFS reader and `tools/mkerofs` (files compressed with LZ4 in every layout, the LZ4 decoder against the `lz4` tool's blocks and fuzzed with a fixed seed, damaged images, and Linux's `mkfs.erofs` and `fsck.erofs` where the host has them); two coverage-guided fuzz tests, see [fuzzing](#fuzzing)), compiled natively with fakes. Fast; covered by `zig build coverage`. |
 | In-kernel tests | `zig build test-qemu` (scenarios `tests`, `tests_fxsave`, `tests_smp`, `tests_kvm`, `hpet_off`) | `tests/kernel/` (the cases, `helpers.zig`, and a file each for the filesystems, the system image and the crash record), `tests/user/` | Code that needs the real kernel, each case on one and on four CPUs: memory (physical, virtual, the heap, kernel stacks, running out, address randomization, poisoning), threads, scheduling, locks, timers and the clocks, the lock order and the locking model; every system call from ring 3 through the programs of `tests/user/` (errors, bad pointers, register preservation, a fuzzer); signals, threads and futexes, processes and the terminal; the programs built for Linux in `tests/fixtures/` (C, Rust, Go and .NET, static and dynamic); the NVMe driver with injected faults; the page cache and the filesystems (tarfs, `/tmp`, FAT32, EROFS, myfs) on the test disk; the network, with a peer on the host. The case list in `tests/kernel/main.zig` names each case. |
 | QEMU scenarios | `zig build test-qemu` | `scripts/test-qemu.sh` | Whole-system behaviour checked from the serial log, including runs that are meant to crash. |
 
@@ -43,7 +43,7 @@ scenario. The scenario name reaches the kernel through QEMU's fw_cfg device
 | `sleep_with_lock` | Sleeps while holding a spinlock | Exit code 1, a panic saying a spinlock was held when the thread blocked, a backtrace through `sleepHoldingSpinlock` |
 | `persist` | Two boots on one copy of the disk. The first writes blocks made from a random token and flushes, writes through the page cache (synced and not), and runs a ring-3 program and a .NET program that save on the myfs volume, with every block write and flush recorded (`tests/kernel/myfs_persist.zig`); then the boot ends without an unmount, as a power cut would | The second boot reads the token and the synced data back and the programs find what they were promised; `fsck-myfs` is clean after each boot; and `tools/crash-replay` replays the first boot's writes at every point a crash could cut them, each state checked whole and for the programs' promises ([persistence](persistence.md)) |
 | `image` | Two boots on one copy of the disk, with its EROFS partition as the root and its myfs partition as the system's state, named as a command line names them (`LABEL=three`, `LABEL=four`; `tests/kernel/image_cases.zig`): the image's files are there and none of the initrd's, the root is not written, files are written under `/home`, `/root`, `/var` and `/etc` (one new, one of the image's replaced by a rename), and the image's program runs and reads a file the state holds; the second boot finds all of it, and a name removed from the state shows the image's again | Exit code 1 from both boots, `MYOS_IMAGE_FIRST 0` and `MYOS_IMAGE_SECOND 0`, and `fsck-myfs` clean on the disk they leave |
-| `shell` | The system as a user boots it, with two CPUs: `init` starts the shell, and the script types `tests/shell/session.txt` over the serial line, each line when the shell's prompt is there (it reads the serial log; a `#wait N` line in the session pauses, for a program to be running before it is sent a key): commands, pipelines mixing the Zig and C programs, redirection, `;`, `&&`, `||`, quotes and variables, errors, backspace, Ctrl+U, Ctrl+C on a running program, a shell that ends and is started again, Ctrl+D | Exit code 1 (`init --restarts 1` ends after the second shell, with its status 0), and the output of every command in the log |
+| `shell` | The system as a user boots it, with two CPUs, and another program laid over `/usr/sbin/init` (so `/sbin/init`) first, from a directory of `/tmp` as the state will hide the image's names, which is not what the kernel starts (`image_cases.decoyInit`, `MYOS_INIT_DECOY 0`): `init` starts the shell, and the script types `tests/shell/session.txt` over the serial line, each line when the shell's prompt is there (it reads the serial log; a `#wait N` line in the session pauses, for a program to be running before it is sent a key): commands, pipelines mixing the Zig and C programs, redirection, `;`, `&&`, `||`, quotes and variables, errors, backspace, Ctrl+U, Ctrl+C on a running program, a shell that ends and is started again, Ctrl+D | Exit code 1 (`init --restarts 1` ends after the second shell, with its status 0), and the output of every command in the log |
 | `reboot` | The reboot command asks the kernel to restart, after every filesystem is synced and unmounted and the network's lease given back | QEMU ends itself on the reset request (it runs with `-no-reboot`, so a reset becomes a shutdown): status 0, after the kernel's `ending the machine` line |
 | `poweroff` | The poweroff command ends the machine through ACPI's S5, after the same sequence | QEMU ends itself on the power-off: status 0, after the kernel's `ending the machine` line |
 | `halt` | The HALT command stops the CPU after the same sequence (the scenario reaches it as the reboot command's syscall does; HALT has no command of its own) | Exit code 1 (`MYOS_HALT`, as the panic scenarios end), after the kernel's `ending the machine` line |
@@ -64,8 +64,9 @@ Every boot has an NVMe disk: a copy of `zig-out/disk/nvme-test.img`
 (96 MiB, sparse), which `zig build` makes with the tools: a GPT of four
 partitions whose first and last blocks are marked (`tools/mkgpt`), the
 second made a FAT32 volume (`tools/mkfat`, from `tests/fixtures/fat`),
-the third an EROFS volume (`tools/mkerofs`, from `tests/fixtures/erofs`
-and a program) and the fourth a myfs volume (`tools/mkfs-myfs`, from
+the third an EROFS volume (`tools/mkerofs`, from `tests/fixtures/erofs`,
+a program and generated files, some compressed with LZ4 under
+`data/z`) and the fourth a myfs volume (`tools/mkfs-myfs`, from
 `tests/fixtures/myfs`). The suites use it as the block device `nvme0n1`,
 as its partitions `nvme0n1p1` to `nvme0n1p4`, which the kernel found at
 boot, and through the filesystems on them; the comment above `make_gpt`
@@ -594,6 +595,19 @@ Coverage uses its own build of the host tests with the LLVM backend: kcov
 cannot read the debug info of Zig's self-hosted x86 backend (used by
 `zig build test-host`) and would report 0 lines.
 
+That build is slower at some things than the other one, and it runs on
+whatever machine CI gives the job. A test that compares many bytes many
+times compares them by `memcmp` (compiler-rt's, built optimized), not by
+`std.mem.eql`, which a Debug build by LLVM runs a byte at a time: the page
+cache's three random tests (`pagecache_test.zig`, every page of every
+object against the model after each of 120 000 steps) took 3 minutes 22
+seconds of this build's 4 minutes 12 that way, 13 seconds by `memcmp`;
+all the host tests in this build, 252 seconds before and 62 after (4
+CPUs, 2026-12-07; kcov itself adds a few seconds). To see where such time
+goes: `zig build debug-test-host -Dtest-filter=...`, then `perf record
+zig-out/bin/debug-unit-tests`. (The runner's progress lines reach a pipe
+in blocks, so the time between two lines is not the time of a test.)
+
 ## CI
 
 Changes to code reach `main` through pull requests; a change of
@@ -749,7 +763,8 @@ fake tools.
 The console font comes from `scripts/fetch-font.sh`. `objdump`, for the
 stack frame check, is the one tool taken from the runner's distribution as
 the runner has it. The packages from Ubuntu the jobs run with (`fsck.fat`,
-`mdir` and `mtype`, and the shared libraries of the cached QEMU and kcov)
+`mdir` and `mtype`, `mkfs.erofs` and `fsck.erofs`, and the shared
+libraries of the cached QEMU and kcov)
 are fetched by the tools job and installed from its cache
 (`scripts/ci-debs.sh`), so a run whose caches are there fetches nothing
 from Ubuntu's mirror; if they do not install, the script takes them from

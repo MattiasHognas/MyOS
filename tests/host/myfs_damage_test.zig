@@ -1118,6 +1118,65 @@ test "myfs: an orphan list that is wrong is found" {
     try expectProblem(d, .orphan_bad);
 }
 
+// ---------------------------------------------------------------------------
+// Whiteouts and opaque directories
+
+test "myfs: whiteouts and opaque directories: a volume with them checks clean, and each kind of damage to them is found" {
+    const base = try Disk.init(1 << 20, 512);
+    defer base.deinit();
+    const D = 2; // a directory holding one whiteout
+    const O = 3; // an opaque directory
+    const F = 4; // a file
+    {
+        const v = try t.makeOn(base);
+        defer v.close();
+        try expectEqual(D, try v.mkdir(ROOT, "d", 0o755, 0, 0));
+        try v.whiteout(D, "w");
+        try expectEqual(O, try v.mkdirOpaque(ROOT, "o", 0o755, 0, 0));
+        try expectEqual(F, try v.create(ROOT, "f", .{}));
+        try v.commit();
+    }
+    try t.expectClean(base);
+    const r = try t.report(base);
+    try expectEqual(1, r.whiteouts);
+    try expectEqual(1, r.opaque_dirs);
+    // A whiteout that names an inode; one whose type is another's.
+    try damageItem(base, .dirent, D, 0, 0x05, .dirent_bad, true);
+    try damageItem(base, .dirent, D, 8, fmt.DT_WHT ^ 2, .dirent_bad, true);
+    // The directory's size not its entries, the whiteout among them.
+    try damageItem(base, .inode, D, 16, 1, .directory_size, false);
+    // The opaque flag on a file; an inode flag nobody knows.
+    try damageItem(base, .inode, F, 96, 1, .inode_bad, true);
+    try damageItem(base, .inode, O, 96, 2, .inode_bad, true);
+    // The feature not set: both the whiteout and the opaque directory
+    // are found.
+    const d = try base.copy();
+    defer d.deinit();
+    const sb = try newest(d);
+    const sbb = blockOf(d, fmt.SB_BLOCK[sb.slot]);
+    fmt.put(u64, sbb, fmt.Superblock.fields.incompat, 0);
+    resealSuper(d, sb.slot);
+    const found = try t.report(d);
+    try expectEqual(2, found.count(.whiteout_feature));
+}
+
+test "myfs: the whiteouts' feature is known, and an unknown one beside it is refused" {
+    const d = try Disk.init(1 << 20, 512);
+    defer d.deinit();
+    {
+        const v = try t.makeOn(d);
+        defer v.close();
+        try v.whiteout(ROOT, "w");
+        try v.commit();
+    }
+    const sb = try newest(d);
+    try expectEqual(fmt.INCOMPAT_WHITEOUTS, sb.incompat);
+    const b = blockOf(d, fmt.SB_BLOCK[sb.slot]);
+    fmt.put(u64, b, fmt.Superblock.fields.incompat, fmt.INCOMPAT_WHITEOUTS | 1 << 1);
+    resealSuper(d, sb.slot);
+    try expectError(error.Unsupported, fmt.Superblock.decode(b, sb.slot, d.bytes.len / BS));
+}
+
 test "myfs: a volume of 8187 blocks filled in pieces of 64 KiB, committed, emptied" {
     const d = try Disk.init(8187 * BS, 512);
     defer d.deinit();

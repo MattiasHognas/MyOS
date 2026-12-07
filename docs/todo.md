@@ -16,11 +16,11 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- The state over the whole tree (FS-33, PROG-13, FS-5, FS-34, FS-35)
+- The state over the whole tree (FS-5, FS-34, FS-35)
 - Debian's first tree, and `dpkg` and `apt` on it (PROG-9, PROG-1)
 - The minimal ISO (PROG-10)
 - What a Debian userland makes dear: a library's pages shared, and installs as fast as on ext4 (IO-9, FS-7, FS-2)
-- Mounts into views, and what views that move still lack (VIEW-5, VIEW-?, VIEW-?)
+- Mounts into views, and what views that move still lack (VIEW-5, VIEW-12, VIEW-13)
 - Permissions enforced (VIEW-9, VIEW-7)
 - Profiles, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
 - Rights taken back from a running process (VIEW-2)
@@ -30,7 +30,7 @@ needed*.
 - A first desktop, without a GPU (DESK-4, DESK-5, DESK-6, DESK-7, DESK-8)
 - The session and sound (DESK-9, DESK-10, DESK-11, DESK-12, DESK-13)
 - Disks, and MyOS installed onto one (HW-8, PROG-12)
-- The desktop ISO (PROG-11, FS-4)
+- The desktop ISO (PROG-11)
 - Wi-Fi (HW-3)
 - The GPU (DESK-14, DESK-15, DESK-16, DESK-17, DESK-18, DESK-19)
 - MyOS's own compositor (DESK-20, DESK-21, DESK-22)
@@ -200,7 +200,7 @@ Next free id: IO-18
 
 ## Storage and filesystems
 
-Next free id: FS-36
+Next free id: FS-41
 
 *Planned*
 
@@ -284,35 +284,6 @@ Next free id: FS-36
     when*: a QEMU case updates a running system, restarts into the new
     image, and after an update cut short or an image that does not boot
     comes up in the old one.
-- [ ] **FS-4 EROFS: compressed files** (LZ4 first; the layouts
-  `compressed_full` and `compressed_compact`, compressed tails and
-  fragments), tested against `mkfs.erofs -z` images. Today a compressed
-  inode is refused (`error.Compressed`, `ENOENT` through the VFS).
-  Planned since 2026-12-07: the desktop ISO's seed is such an image in a
-  live session (PROG-11).
-  - *Done when*: every file of a `mkfs.erofs -zlz4` and `-zlz4hc` image
-    of the test tree reads back as its source, by `read` and through a
-    mapping, and a damaged compressed block gives `EIO`.
-- [ ] **FS-33 myfs: whiteouts, opaque directories and files with no name**:
-  what the state needs to lie over the image
-  ([the design](filesystem.md#the-state-over-the-whole-tree-the-design)),
-  in myfs alone and with nothing else changed. A directory entry of the
-  type `DT_WHT` with no inode; an inode flag for an opaque directory;
-  both under one incompatible feature set when the first is written
-  (`format.zig`). In `volume.zig`, each one operation: a file made with
-  no name (on the orphan list) and linked into place later, also over a
-  whiteout and leaving one at another name; a whiteout put where a name
-  is, a directory of nothing but whiteouts included; rename leaving a
-  whiteout; rmdir leaving one; mkdir over one, opaque. `check.zig`
-  (`fsck-myfs`) knows them; `myfsfs.zig` offers them as optional calls of
-  `vfs.Fs`; a volume mounted alone shows a whiteout as a character
-  device 0/0.
-  - *Done when*: `tests/host/myfs_test.zig` plays them against its
-    model with the volume closed and opened in between, `fsck-myfs`
-    passes such volumes and catches a broken one, `tools/crash-replay
-    --myfs` finds each operation whole or not there, a volume without
-    them still mounts where the feature is not known (it is not set),
-    and every case of today passes unchanged.
 - [ ] **FS-5 The state over the image as overlayfs has it**: `fs/overlay.zig`,
   a filesystem over a list of layers, mounted once at `/` in place of
   `fs/subtree.zig`'s four mounts
@@ -334,11 +305,14 @@ Next free id: FS-36
     tree is there or where Debian has none; and a file of `/etc` the
     kernel makes up today (`/etc/resolv.conf`, NET-15) gives way to a
     real one. The other decisions of that day are in the design.
-  - *Needs* FS-33, PROG-13. *Done when*: under `/usr`, `/etc` and the
+  - *Done when*: under `/usr`, `/etc` and the
     rest a name of the image can be removed, made again, and renamed
     over, a directory of it removed and made again empty, a file made
     in a directory only the image has, and all of it is as it was left
-    after a restart; the image itself is not written;
+    after a restart; the image itself is not written; the system boots
+    with another program at `/usr/sbin/init` on the state volume, which
+    is not what the kernel starts (until then the "shell" scenario lays
+    it over `/usr/sbin` from `/tmp`: `image_cases.decoyInit`);
     `tests/host/overlay_test.zig` plays the same against a model of one
     tree; the `image` scenario does them on the disk; and
     `erofs_lookup`, `native_lookup` and `native_stat` are measured
@@ -380,6 +354,17 @@ Next free id: FS-36
 
 *When needed*
 
+- [ ] **FS-40 Devices on a myfs volume through the VFS, whiteouts among
+  them**: `myfsfs.zig` answers a character or block device with
+  `What.kind` `.other` (a whiteout too, with `whiteout` set), for which
+  the VFS has no node, and its listings skip them: a program sees no
+  device there, where Linux shows a whiteout of an upper directory as a
+  character device 0/0 (`stat`, `readdir` with `DT_CHR`, `unlink`). myfs
+  itself gives them so (`Volume.lookup`, `readDir`); nothing needs them
+  through the VFS while the overlay (FS-5) is what reads a layer. And
+  `fs/subtree.zig` takes `.other` in its upper filesystem for "ask the
+  lower one": once nothing but the overlay lays the state over the
+  image, that goes with it (2026-12-07).
 - [ ] **FS-28 Partitions named by UUID** as well as by label
   (`root=UUID=`, `state=UUID=`: `fs/sysdisk.zig`), when two disks carry
   the same labels (taken out of FS-5, 2026-12-07).
@@ -408,6 +393,29 @@ Next free id: FS-36
   leaves one turn a lookup (`erofsfs.nodeOf`, reading the inode). Readers
   of an image need no lock against each other beyond the caches they
   share (`erofsfs.zig`).
+- [ ] **FS-36 EROFS: fragments** (`-Efragments`, `-Eall-fragments`): the
+  tails of compressed files, or whole files, kept in one packed inode
+  the superblock names. Refused today (`error.Unsupported`, `EIO` to a
+  read; the reason in the file's top comment); `mkfs.erofs` does not
+  make them unless asked. Needs a decoded extent of the packed inode
+  kept for the files that share it (taken out of FS-4, 2026-12-07).
+  - *Done when*: every file of a `mkfs.erofs -zlz4hc -Efragments` and
+    `-Eall-fragments` image of the test tree reads back as its source.
+- [ ] **FS-37 EROFS: the other compression algorithms** (LZMA, DEFLATE,
+  zstd: `-zlzma`, `-zdeflate`, `-zzstd`), each a decoder of our own in
+  Zig with the bounds of the LZ4 one; refused today
+  (`error.Unsupported`). When an image we must read uses one (taken out
+  of FS-4, 2026-12-07).
+- [ ] **FS-38 EROFS: lclusters of more than one block** (`h_clusterbits`
+  not 0, made by no `mkfs.erofs` today) **and the 48-bit layout's extent
+  records** (`Z_EROFS_ADVISE_EXTENTS`); both refused today
+  (`error.Unsupported`) (taken out of FS-4, 2026-12-07).
+- [ ] **FS-39 EROFS: a pcluster decoded into all of its pages at once**,
+  as Linux does, instead of each page from the extent's start or from
+  where the last read of the volume stopped (`erofs.Decoding`): a read
+  that goes backwards, or two files read in turn, decodes again what it
+  had (taken out of FS-4, 2026-12-07). Measured first (development.md):
+  the read of a compressed file against Linux's.
 - [ ] **FS-16 The filesystem in memory: a file found without a scan.**
   `ramfs` keeps its entries in one list by path and looks through it for
   every lookup; under the VFS's cache of names only a file's node is
@@ -655,7 +663,7 @@ Next free id: MEM-9
 
 ## Views, rights and profiles
 
-Next free id: VIEW-12
+Next free id: VIEW-16
 
 *Planned* (with the desktop's groundwork; [beyond Linux](design-beyond-linux.md), decision 1)
 
@@ -727,7 +735,7 @@ Next free id: VIEW-12
   - *Done when*: a volume mounted by a process in a
     view is seen there and nowhere else, and is unmounted when the last
     process of the view ends.
-- [ ] **VIEW-? `mount` with `MS_BIND` and `MS_MOVE` onto the caller's
+- [ ] **VIEW-12 `mount` with `MS_BIND` and `MS_MOVE` onto the caller's
   view**: what container runtimes and `unshare -m` do before
   `pivot_root` (a bind of the new root onto itself, `MS_PRIVATE` on `/`)
   is `EINVAL` today (and `EPERM` in a view). A bind is a move of the
@@ -739,7 +747,7 @@ Next free id: VIEW-12
     runtime's root setup (bind, `pivot_root(".", ".")`, `umount2(".",
     MNT_DETACH)`) run in QEMU, and the binds are seen in the caller's
     view only.
-- [ ] **VIEW-? `dpkg --root` into a tree shown as `/`**: `dpkg` runs a
+- [ ] **VIEW-13 `dpkg --root` into a tree shown as `/`**: `dpkg` runs a
   package's maintainer scripts in the tree it installs into by `chroot`,
   which is there (views that move); what is left is to see it work, with
   what the scripts need of `/dev` and `/proc` in such a tree (see the task
@@ -810,7 +818,7 @@ Next free id: VIEW-12
 - [ ] **VIEW-11 A process charged for the kernel memory it causes** beyond its
   pages: its process and thread structures, saved x87/SSE/AVX state,
   open-file records, pipe and socket buffers.
-- [ ] **VIEW-? `/dev` and `/proc` under a `chroot` alone**: the kernel
+- [ ] **VIEW-14 `/dev` and `/proc` under a `chroot` alone**: the kernel
   knows `/dev/null`, `/proc` and the rest by their paths where they are,
   and filesystems keep no device nodes, so a tree shown as `/` by
   `chroot` has none of them unless a launcher shows them there too
@@ -820,7 +828,7 @@ Next free id: VIEW-12
   kernel's names found under a view's root as well.
   - *Done when*: a program in a Debian tree entered with `chroot`
     alone opens `/dev/null` and reads `/proc/self/maps`.
-- [ ] **VIEW-? The names of a moved place walked once**: in a view that
+- [ ] **VIEW-15 The names of a moved place walked once**: in a view that
   moves, every walk goes through the names of the place a move shows
   (`/srv/c` for a `chroot` there) before the path's own, one look in the
   cache each. Measure (the walk's benchmarks with a `chroot`); if it
@@ -887,24 +895,10 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-14
+Next free id: PROG-15
 
 *Planned*
 
-- [ ] **PROG-13 MyOS's `init` where no package of Debian's is**: the kernel
-  starts `/sbin/init` (`src/main.zig`), and the image has `/sbin` as a
-  link to `usr/bin`; Debian's tree has `/sbin` as a link to `usr/sbin`
-  and an `init` of its own, and the state's name is what is seen (FS-5),
-  so a package could change what the machine starts. The kernel starts
-  MyOS's `init` by a path of MyOS's own under `/usr/lib` (as
-  `/usr/lib/myos/init`), `/sbin/init` staying a name for it while
-  nothing hides it; and the image's links (`/bin`, `/sbin`, `/lib`,
-  `/lib64`) are made as Debian's are (`scripts/build.sh`).
-  - Decided 2026-12-07 (chosen over a list of paths the state may not
-    hide, and over leaving it).
-  - *Done when*: the system boots with a file put at `/usr/sbin/init`
-    and at `/sbin/init` on the state (a QEMU case), and the shell and
-    every scenario start as before.
 - [ ] **PROG-9 Debian's first tree, the seed**: the smallest tree `apt`
   runs in (`libc6`, `dpkg`, `apt` and the essential set), made on the
   build host from a list of packages (`mmdebstrap`, pinned through
@@ -975,11 +969,11 @@ Next free id: PROG-14
 - [ ] **PROG-11 The desktop ISO, and a session from it without installing**:
   a second seed with the compositor, a terminal, fonts, Mesa and the
   session's parts, booting into a window; it is also what CI's desktop
-  cases run on. In a live session the seed is mounted read-only as a
-  compressed EROFS image (FS-4) under the changes, which are kept in
+  cases run on. In a live session the seed is mounted read-only as an
+  EROFS image compressed with LZ4 under the changes, which are kept in
   memory (FS-5's layers), and is copied to the state volume only when
   MyOS is installed (PROG-12).
-  - *Needs* DESK-6, DESK-9, FS-4, FS-5, PROG-12. *Done when*: the ISO
+  - *Needs* DESK-6, DESK-9, FS-5, PROG-12. *Done when*: the ISO
     boots in QEMU to the compositor with a terminal in it with no disk
     at all, a program is installed with `apt` in that session, and
     installed to a disk it comes up the same after a restart; its size
@@ -1002,6 +996,14 @@ Next free id: PROG-14
 
 *When needed*
 
+- [ ] **PROG-14 The CPU-time clocks tell CPU time**:
+  `CLOCK_PROCESS_CPUTIME_ID` and `CLOCK_THREAD_CPUTIME_ID` answer with
+  the monotonic clock (`syscall.zig`), though the kernel counts what a
+  process has run (`proc.usage`, what `getrusage` tells); and
+  `getrusage` tells all of it as user time, none as system time. Found
+  when `/test/fork`'s check of a child's CPU time was made to go by the
+  kernel's count (2026-12-07): a program that measures itself with
+  these clocks measures the time that passed.
 - [ ] **PROG-2 Pseudo-terminals, what is left**: packet mode (`TIOCPKT`, which
   some terminal multiplexers and `ssh` servers use), flow control by
   Ctrl+S and Ctrl+Q (`IXON`), `VMIN` and `VTIME` other than one character
@@ -1148,21 +1150,6 @@ Next free id: TEST-9
 - [ ] **TEST-6 CPU and memory usage statistics, scheduler tracing and kernel
   profiling** beyond `/proc/syscalls`, `/proc/lockstat`, `schedstat` and
   the `-Dbench` profiler.
-- [ ] **TEST-7 `/test/fork`'s check of a child's CPU time goes by the machine's
-  load**: check 99 has a child spin for 30 ms of the clock and expects
-  20 ms of user time in `RUSAGE_CHILDREN`; with two copies at once on a
-  busy CI machine the child gets less, and its loop asks the clock by a
-  system call each round, so much of its time is system time (failed
-  once, `QEMU tests (ReleaseSafe)`, 2026-12-07, passed when run again).
-  Spin until the child's own CPU time (`CLOCK_PROCESS_CPUTIME_ID`) is
-  30 ms, and count user and system time together.
-- [ ] **TEST-8 The host tests under kcov near the job's 20 minutes**: the
-  coverage job took 18 minutes on one green run (2026-12-06) and was
-  stopped at 20 twice on 2026-12-07; here the same step takes 5 to 9
-  minutes, a threaded test (`walk_test.zig`'s unmount under walks) 3.7
-  of them before its rounds were cut to a tenth. Find what the time
-  goes to under kcov (threads, each stopped at every new line), and
-  bound the threaded tests by time there.
 
 ---
 

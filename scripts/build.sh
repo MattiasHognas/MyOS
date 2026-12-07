@@ -43,14 +43,16 @@ rm -rf "$iso_root" "$initrd"
 mkdir -p "$iso_root/boot/limine" "$iso_root/EFI/BOOT"
 
 # The layout is Linux's (the Filesystem Hierarchy Standard), with /usr
-# merged as Debian, Fedora and Arch have it: programs in /usr/bin,
-# libraries in /usr/lib, and /bin, /sbin, /lib, /lib64 links into /usr,
-# so that paths programs have written into them (/bin/sh, the loader in
-# /lib64) lead there. docs/architecture.md says what goes where.
-mkdir -p "$initrd/usr/bin" "$initrd/usr/lib" "$initrd/usr/lib64" "$initrd/etc" \
+# merged as Debian 13 has it: programs in /usr/bin and /usr/sbin,
+# libraries in /usr/lib, and /bin, /sbin, /lib, /lib64 links to
+# usr/bin, usr/sbin, usr/lib and usr/lib64, so that paths programs have
+# written into them (/bin/sh, the loader in /lib64) lead there, and
+# Debian's tree laid over the image (docs/filesystem.md) finds its own
+# layout. docs/architecture.md says what goes where.
+mkdir -p "$initrd/usr/bin" "$initrd/usr/sbin" "$initrd/usr/lib" "$initrd/usr/lib64" "$initrd/etc" \
     "$initrd/home" "$initrd/root" "$initrd/opt" "$initrd/var" "$initrd/mnt" "$initrd/media" "$initrd/run"
 ln -s usr/bin "$initrd/bin"
-ln -s usr/bin "$initrd/sbin"
+ln -s usr/sbin "$initrd/sbin"
 ln -s usr/lib "$initrd/lib"
 ln -s usr/lib64 "$initrd/lib64"
 
@@ -59,6 +61,15 @@ for f in zig-out/bin/bin-*; do
     name=$(basename "$f")
     cp "$f" "$initrd/usr/bin/${name#bin-}"
 done
+# `init`, which the kernel starts, at a path of MyOS's own that no
+# package of Debian's has (src/main.zig, `init_path`): a package that
+# brings an `init` of its own, or a state that hides /sbin/init, does
+# not change what the machine starts. /sbin/init (Debian's place for
+# it) and /usr/bin/init stay names for it, for anything that names it.
+mkdir -p "$initrd/usr/lib/myos"
+mv "$initrd/usr/bin/init" "$initrd/usr/lib/myos/init"
+ln -s ../lib/myos/init "$initrd/usr/sbin/init"
+ln -s ../lib/myos/init "$initrd/usr/bin/init"
 
 # The e1000e driver, as a binary of its own: a position-independent ELF with
 # the single entry point `driver_entry`, which the kernel loads from the

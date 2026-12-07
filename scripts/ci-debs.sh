@@ -11,6 +11,9 @@
 #                       shared libraries of the QEMU build CI caches
 #   libdw1t64, libelf1t64
 #                       shared libraries of the kcov build CI caches
+#   erofs-utils         mkfs.erofs, fsck.erofs and dump.erofs: the host tests
+#                       read the compressed images Linux's tool makes and
+#                       check those tools/mkerofs makes (tests/host/erofs_z_test.zig)
 #
 # Usage: ci-debs.sh fetch <dir>     download the packages into <dir>
 #        ci-debs.sh install <dir>   install those of them that are not
@@ -20,7 +23,7 @@
 # them again.
 set -euo pipefail
 
-packages=(dosfstools mtools libslirp0 libpixman-1-0 libglib2.0-0t64 libdw1t64 libelf1t64)
+packages=(dosfstools mtools libslirp0 libpixman-1-0 libglib2.0-0t64 libdw1t64 libelf1t64 erofs-utils)
 apt_opts=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30)
 
 from_mirror() {

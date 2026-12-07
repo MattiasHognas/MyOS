@@ -324,6 +324,17 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.getcwd, bufp, buf.len, 0) == "/usr/bin".len + 1 and std.mem.eql(u8, buf[0..8], "/usr/bin"), 193);
     expect(kind("sh") == S.IFREG and kind("../lib64") == S.IFDIR, 194);
     expect(lib.syscall(Sys.chdir, @intFromPtr("/"), 0, 0) == 0, 195);
+    // As Debian 13 has them: /sbin is usr/sbin, a directory of its own,
+    // and /lib, /lib64 lead to theirs.
+    expect(lib.syscall(Sys.readlink, @intFromPtr("/sbin"), bufp, buf.len) == 8 and std.mem.eql(u8, buf[0..8], "usr/sbin"), 197);
+    expect(lib.syscall(Sys.readlink, @intFromPtr("/lib"), bufp, buf.len) == 7 and std.mem.eql(u8, buf[0..7], "usr/lib"), 198);
+    expect(lib.syscall(Sys.readlink, @intFromPtr("/lib64"), bufp, buf.len) == 9 and std.mem.eql(u8, buf[0..9], "usr/lib64"), 199);
+    expect(lib.syscall(Sys.lstat, @intFromPtr("/usr/sbin"), @intFromPtr(&st), 0) == 0 and st.mode & S.IFMT == S.IFDIR, 175);
+    // MyOS's `init` at a path of its own, which the kernel starts; the
+    // names /sbin/init and /usr/bin/init lead to it.
+    expect(kind("/usr/lib/myos/init") == S.IFREG and statOf("/sbin/init").?.ino == statOf("/usr/lib/myos/init").?.ino, 176);
+    expect(statOf("/usr/bin/init").?.ino == statOf("/usr/lib/myos/init").?.ino, 177);
+    expect(lib.syscall(Sys.lstat, @intFromPtr("/usr/sbin/init"), @intFromPtr(&st), 0) == 0 and st.mode & S.IFMT == S.IFLNK, 178);
     // The standard directories are there, empty.
     for ([_][*:0]const u8{ "/home", "/root", "/opt", "/var", "/mnt", "/media", "/run", "/usr/lib", "/usr/lib64" }) |d| expect(kind(d) == S.IFDIR, 196);
 

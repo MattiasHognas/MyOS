@@ -218,15 +218,16 @@ halves that fit.
 | 64 | 4 × 4 | Their nanoseconds (below 10^9) |
 | 80 | 8 | Device number, for a character or block device |
 | 88 | 8 | A directory's parent (the root's is itself); 0 for anything else |
-| 96 | 4 | Flags: none in version 1, must be 0 |
+| 96 | 4 | Flags: bit 0 *opaque*, for a directory only (below); any other bit set is damage |
 | 100 | 4 | Zero |
 
 Types: file, directory, symbolic link, FIFO, character and block device,
 socket. Inode numbers start at 1 (the root) and are given out in order
 from the superblock's counter; one is never given out twice, so 64 bits
 never run out. A directory's link count is 2 and its subdirectories (what
-`find` relies on), its size is its number of entries (so `rmdir` knows it
-is empty without looking). A file has at most 65000 links.
+`find` relies on), its size is its number of entries, whiteouts among them
+(so `rmdir` knows it is empty without looking). A file has at most 65000
+links.
 
 ### Directories
 
@@ -246,6 +247,62 @@ So:
 - whoever picks names cannot pick ones that collide, because the key is the
   volume's (bcachefs's default name hash is SipHash too), and the 47
   bits make collisions rare without picking.
+
+An entry of the type `DT_WHT` (14) is a *whiteout*: its inode is 0 (any
+other is damage), and it names nothing (below).
+
+### Whiteouts, opaque directories and files with no name
+
+For a filesystem laid over others (the design at the end), myfs keeps
+what Linux's overlayfs keeps in extended attributes and character devices
+0/0, which myfs does not have, in its own format:
+
+- A **whiteout** is a directory entry of the type `DT_WHT` with inode 0:
+  the name is taken away from the layers below. It is an entry like any
+  other (it counts in its directory's size, and has its position), so a
+  directory that holds whiteouts is not empty to `rmdir`.
+- An **opaque** directory has bit 0 of its inode's flags: the layers below
+  are not looked into under it.
+- A **file with no name** is made on the orphan list (its link count 0),
+  written, and linked into place later; a crash before then frees it, as
+  it frees any orphan.
+
+The first two are under the incompatible feature `INCOMPAT_WHITEOUTS`,
+set in the commit that writes the first of either (not on a volume made,
+so that a volume without them opens with code that does not know the
+feature).
+
+`Volume`'s operations for them, each one of myfs's operations (it checks
+everything and reserves room for the most it can need first, then changes
+the transaction; whole or not there after a crash):
+
+| Operation | What |
+| --- | --- |
+| `whiteout(dir, name)` | A whiteout at the name, in place of what was there: a file or a link (its last name gone, it goes onto the orphan list if open), an empty directory, or a directory that holds whiteouts only (they go with it). Over a whiteout, nothing changes. |
+| `rmdirWhiteout(dir, name)` | `rmdir`, a whiteout left in its place; a directory that holds whiteouts only counts as empty. |
+| `renameWhiteout(old_dir, old, new_dir, new)` | `rename` (over what is at `new`, as `rename` replaces), a whiteout left at `old`: Linux's `RENAME_WHITEOUT`. |
+| `mkdirOpaque(dir, name, ...)` | A directory with the opaque flag, where nothing is or over a whiteout. |
+| `createUnnamed(mode, uid, gid)` | A file with no name, on the orphan list. |
+| `linkUnnamed(ino, dir, name, .{ .whiteout_at })` | That file named (where nothing is, or over a whiteout) and off the orphan list, and with `whiteout_at` a whiteout put at a second name in the same operation (by `whiteout`'s rules; not the same name, nor the directory linked into). Only a file made by `createUnnamed` can be: `link` refuses a file with no name. |
+
+The ordinary operations and a whiteout: `lookup` and listings give it as
+a character device with inode 0 (`whiteout` set in what they return), and
+`stat` of inode 0 is `NotFound`; a path through it is `NotDirectory`.
+`unlink` removes it; `create`, `mkdir`, `symlink`, `link` and `rename`
+onto it replace it (the directory's size unchanged), and a whiteout can be
+renamed. A `mkdir` over one is not opaque: the overlay asks for that with
+`mkdirOpaque`.
+
+In the kernel, `myfsfs.zig` offers them as `vfs.Fs`'s `whiteout`,
+`rename_whiteout`, `rmdir_whiteout`, `mkdir_opaque`, `create_unnamed`
+and `link_unnamed` (null for every other filesystem), for the overlay to
+call; nothing in the VFS calls them. Its `what` says a whiteout is a
+`.other` (a device: no node, not listed by the VFS) with `whiteout` set,
+and an opaque directory a directory with `opaque_dir` set. The file of
+`create_unnamed` is an orphan's node, freed by its last release unless
+`link_unnamed` named it, which waits at the same gate as a rename (the
+file's pages written back into the volume first, so a crash never leaves
+the name on a file without its data).
 
 ### File data
 
@@ -453,11 +510,12 @@ The version is 1, and a different one is refused. Changes come as feature
 flags, three 64-bit words, as ext4 has them: an unknown bit in
 **incompatible** makes the volume one this code must not open; in
 **read-only compatible**, one it may open only to read; in **compatible**,
-one it may ignore. Version 1 defines one:
+one it may ignore. Version 1 defines two:
 
 | Kind | Bit | Name | What |
 | --- | --- | --- | --- |
 | Read-only compatible | 0 | `RO_COMPAT_ORPHANS` | The volume may have an orphan list (above). Code that does not know it can read the volume (an orphan is an inode nothing names) but must not write it: it would neither free the orphans nor keep the list right. Set on every volume made, and on an older one when its first orphan is listed. |
+| Incompatible | 0 | `INCOMPAT_WHITEOUTS` | The volume may have whiteouts (entries of the type `DT_WHT`, inode 0) and opaque directories (inode flag bit 0). Code that does not know them would take a whiteout's entry for damage, or show the layers below an opaque directory, so it must not open the volume. Set in the commit that writes the first of either, never on a volume made. |
 
 What the format leaves room for:
 
@@ -490,10 +548,15 @@ never be freed); every block reached
 exactly once and the map marking exactly the blocks reached; inodes
 (numbers below the next one, the count, link counts against the entries
 naming them, directories named once, their parents, reachable from the
-root, their link counts and sizes); entries (hash, target there and of the
-type said, no name twice); extents (valid, in order, not overlapping,
+root, their link counts and sizes, whiteouts counted in the sizes; the
+flags known, the opaque one on directories only); entries (hash, target
+there and of the type said, no name twice; a whiteout's inode 0); the
+feature `INCOMPAT_WHITEOUTS` set if there is a whiteout or an opaque
+directory; extents (valid, in order, not overlapping,
 within the size, the block count, every data block's checksum, zeroes past
-the end). Each kind of damage has a message of its own.
+the end). Each kind of damage has a message of its own. `fsck-myfs`
+says how many whiteouts and opaque directories a volume has, when it has
+any.
 
 ```
 zig build                                    # zig-out/bin/mkfs-myfs, fsck-myfs
@@ -522,7 +585,12 @@ On the host (`tests/host/myfs_test.zig`, `myfs_damage_test.zig`, in
   commit and every reopen the volume is compared with the model (names,
   types, metadata, contents, hard links as one inode) and checked whole.
   Seeds 1 to 6 with 400 operations each, and seed 99 on a volume often
-  full.
+  full. With the operations for a layer among them too (whiteouts over
+  what is there, `rmdir` and `rename` leaving one, opaque directories,
+  files with no name made, written and linked over a whiteout with one
+  put at a second name, the model holding whiteouts as entries): seeds 31
+  to 34, and seed 98 on a volume often full; a file with no name left at
+  a reopen must be gone.
 - **The crash property.** Every write and flush is recorded. At each flush
   of each commit, the disk is rebuilt as a crash there can leave it: the
   state of the last flush with each prefix of the writes since (each also
@@ -531,7 +599,9 @@ On the host (`tests/host/myfs_test.zig`, `myfs_damage_test.zig`, in
   above), since a device may persist any of its unflushed writes. Each
   state is checked whole, opened, and must be the last commit, or the one
   being made exactly when its superblock got there whole. Seeds 11 to 13,
-  120 operations each: about 2300 crash states over about 60 commits.
+  120 operations each: about 2300 crash states over about 60 commits; and
+  seeds 21 and 22 with the operations for a layer, each of them in a
+  commit swept.
 - **Damage**, field by field, with the checksums made right again where
   the point is that the field's own check finds it: each superblock field,
   the free-space map, each node header field, layout, key order and range,
@@ -552,6 +622,14 @@ On the host (`tests/host/myfs_test.zig`, `myfs_damage_test.zig`, in
   a nameless file not listed, is found. And the names' hash, written out
   for the kernel's stack, is the standard library's SipHash-2-4 for every
   length of name.
+- **Whiteouts, opaque directories, files with no name**: each operation,
+  what the ordinary ones do with a whiteout, what they refuse, the
+  feature not set before the first and set after it, and a file never
+  named freed by a reopen; and the check: a volume with them clean and
+  counted, and a whiteout with an inode or of another type, a directory's
+  size wrong with a whiteout in it, the opaque flag on a file, an unknown
+  inode flag and the feature missing each found, an unknown incompatible
+  feature beside it refused.
 - **Readers in parallel**: three threads look up names, read inodes,
   file blocks and listings of a directory of 1500 files, with the tree
   read in from nothing, while a fourth makes and removes files beside
@@ -567,8 +645,9 @@ On the host (`tests/host/myfs_test.zig`, `myfs_damage_test.zig`, in
   once, and with readers (`stat` by handle and by node, reads) on two
   CPUs while two others make and remove files, move directories in
   opposite directions and commit; across a reboot, with every crash state of the first boot's
-  writes replayed and checked (`persistence.md`); and `fsck-myfs` on the
-  disk every scenario leaves behind.
+  writes replayed and checked (`persistence.md`), the layer's operations
+  among them (`tests/kernel/myfs_persist.zig`: each step whole or not
+  there); and `fsck-myfs` on the disk every scenario leaves behind.
 
 ## Not yet
 
@@ -602,9 +681,12 @@ Specification, and OpenZFS `include/sys/spa.h`, `txg.h`,
 
 ## The state over the whole tree: the design
 
-Not built yet: what FS-33, FS-5, FS-34 and FS-35 in the
-[roadmap](todo.md) build, worked out and decided on 2026-12-07. Each of
-them moves its part of this section to where it belongs once it is built.
+Not built yet: what FS-5, FS-34 and FS-35 in the [roadmap](todo.md)
+build, worked out and decided on 2026-12-07. Each of them moves its part
+of this section to where it belongs once it is built. myfs's part (its
+whiteouts, opaque directories and files with no name, each one
+operation) is built: "Whiteouts, opaque directories and files with no
+name" above.
 
 Today `fs/subtree.zig` lays the state's `/etc` over the image's and puts
 the state's `/var`, `/home` and `/root` in place; a file of the image
@@ -630,29 +712,29 @@ whiteout or something that is no directory at that name, and every layer
 below stops applying under an opaque directory. Asking a lower layer by
 the whole path, as `subtree` does, is wrong once there are whiteouts.
 
-**Whiteouts and opaque directories** (FS-33). A name of the image taken
-away is a directory entry of the state's with the type `DT_WHT` (14) and
-no inode; a directory made where one of the image's was removed carries
-a flag in its inode that hides the image's entries (opaque). Both under
-one incompatible feature of myfs's format, set when the first is
-written. myfs mounted alone shows a whiteout as a character device 0/0,
-as Linux shows overlayfs's. myfs has no extended attributes, which is
-why these are not overlayfs's.
+**Whiteouts and opaque directories.** A name of the image taken away is
+a whiteout of the state's, and a directory made where one of the image's
+was removed is opaque (myfs's, above). The overlay goes by `Fs.what`'s
+`whiteout` and `opaque_dir`; the walk of the VFS sees a whiteout as a
+device it has no node for, so the overlay must answer it as nothing
+there.
 
 **Copy-up** (FS-34). A file of the image is copied to the state when it
 is opened for writing, truncated, has its mode, owner or times set, is
 linked to, or is renamed: its data, mode, owner and times, into a file
-with no name (on myfs's orphan list, so a crash frees it), which one
-operation of myfs then links into place. The directories above it are
+with no name (myfs's `create_unnamed`: on the orphan list, so a crash
+frees it), which one operation of myfs (`link_unnamed`) then links into
+place, over a whiteout if one is there. The directories above it are
 made with the image's mode, owner and times. With `O_TRUNC` only the
 metadata is copied. The VFS calls the overlay for it between
 `beginChange` and `endChange`, so the cache of names lets go of the
 name's handle.
 
 **One operation each.** Whatever touches both layers is one operation of
-myfs's, whole or not there after a crash: unlink with a whiteout, rename
-with a whiteout at the old name, rmdir with a whiteout, mkdir over a
-whiteout with the opaque flag, a copied file linked into place.
+myfs's, whole or not there after a crash (built, above): unlink with a
+whiteout (`whiteout`), rename with a whiteout at the old name, rmdir
+with a whiteout, mkdir over a whiteout with the opaque flag, a copied
+file linked into place.
 
 **Listings.** The state's entries first, without whiteouts; then each
 lower layer's, without the names a layer above has. The position
@@ -679,12 +761,16 @@ Decided 2026-12-07:
 - `/var`, `/home` and `/root` are ordinary merged directories; the
   build checks that the image's are empty.
 - MyOS's `init` is started from a path no package of Debian's has
-  (PROG-13), and the image's links (`/sbin`, `/bin`, `/lib`) are as
-  Debian's, so that Debian's tree over them changes nothing that boots.
+  (`/usr/lib/myos/init`; `/sbin/init` is a link to it in the image), and
+  the image's links (`/bin`, `/sbin`, `/lib`, `/lib64` to `usr/bin`,
+  `usr/sbin`, `usr/lib`, `usr/lib64`) are as Debian 13's, so that
+  Debian's tree over them changes nothing that boots. Done: the "shell"
+  scenario lays another program over `/usr/sbin/init` before `init` is
+  started, and the session runs as before.
 
 Tested by a host test that plays random operations on an overlay of an
 EROFS image made in memory and a myfs volume against a model of one
 plain tree (as `tests/host/myfs_test.zig` does for myfs), the volume
 closed and opened again in between, the image's bytes never changing;
-the new operations of myfs's in `tools/crash-replay`; and the `image`
-scenario in QEMU across a restart.
+and the `image` scenario in QEMU across a restart.
+

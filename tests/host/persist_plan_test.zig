@@ -143,3 +143,96 @@ test "the marks of both programs are taken by their names, and nothing else is" 
     try expectEqual(@as(u64, 1), m.state);
     try std.testing.expect(!m.take("nstate") and !m.take("nlogx") and !m.take("other"));
 }
+
+/// A volume as names of the layer's kinds, and files' bytes, for
+/// `plan.checkLayers`.
+const Layer = struct {
+    kinds: [plan.LAYER_PATHS.len]plan.LayerKind = @splat(.none),
+    files: Files = .{},
+
+    /// The volume as after `step`, as the kernel leaves it.
+    fn at(step: u64) Layer {
+        var l: Layer = .{};
+        for (plan.LAYER_PATHS, plan.layer_states[@intCast(step)], 0..) |path, want, i| {
+            l.kinds[i] = want.kind;
+            if (want.kind == .file) l.files.put(path, bytesOf(want.seed, want.len));
+        }
+        return l;
+    }
+
+    pub fn entry(l: *const Layer, path: []const u8) plan.LayerKind {
+        for (plan.LAYER_PATHS, 0..) |p, i| if (std.mem.eql(u8, p, path)) return l.kinds[i];
+        return .none;
+    }
+
+    pub fn contents(l: *const Layer, path: []const u8, buf: []u8) ?[]const u8 {
+        return l.files.contents(path, buf);
+    }
+
+    fn set(l: *Layer, path: []const u8, kind: plan.LayerKind) void {
+        for (plan.LAYER_PATHS, 0..) |p, i| if (std.mem.eql(u8, p, path)) {
+            l.kinds[i] = kind;
+        };
+    }
+};
+
+var layer_bytes: [4][8192]u8 = undefined;
+
+/// A file of the layer's steps: its bytes, by its seed.
+fn bytesOf(seed: u64, len: usize) []const u8 {
+    const out = layer_bytes[@intCast(seed - 20)][0..len];
+    for (out, 0..) |*b, i| b.* = plan.byte(seed, i);
+    return out;
+}
+
+test "a layer's operations: the volume as after each step passes from that step's mark on, and not before it" {
+    var step: u64 = 0;
+    while (step <= plan.LAYER_STEPS) : (step += 1) {
+        const l = Layer.at(step);
+        // Nothing marked: nothing promised.
+        try expectEqual(@as(u32, 0), plan.checkLayers(&l, .{}, &check_buf));
+        var mark: u64 = 1;
+        while (mark <= plan.LAYER_STEPS) : (mark += 1) {
+            const want: u32 = if (step >= mark) 0 else 30 + @as(u32, @intCast(mark));
+            try expectEqual(want, plan.checkLayers(&l, .{ .layers = mark }, &check_buf));
+        }
+    }
+}
+
+test "a layer's operations: a volume between two steps, or with a file named not whole, is told so" {
+    // Step 3 half done: the file at its new name, the old name not yet a
+    // whiteout (a rename and its whiteout are one operation).
+    var l = Layer.at(2);
+    l.set("/l/n", .file);
+    l.files.put("/l/n", bytesOf(21, 2000));
+    try expectEqual(@as(u32, 32), plan.checkLayers(&l, .{ .layers = 2 }, &check_buf));
+    // Step 5 half done: the directory gone, no whiteout in its place.
+    l = Layer.at(4);
+    l.set("/l/d", .none);
+    l.set("/l/d/x", .none);
+    try expectEqual(@as(u32, 34), plan.checkLayers(&l, .{ .layers = 4 }, &check_buf));
+    // Step 6 made a plain directory, not an opaque one.
+    l = Layer.at(6);
+    l.set("/l/d", .directory);
+    try expectEqual(@as(u32, 36), plan.checkLayers(&l, .{ .layers = 6 }, &check_buf));
+    // Step 7: linked, but without the whiteout put with it; or linked
+    // with the first half of its data only.
+    l = Layer.at(7);
+    l.set("/l/n", .file);
+    try expectEqual(@as(u32, 37), plan.checkLayers(&l, .{ .layers = 7 }, &check_buf));
+    l = Layer.at(7);
+    l.files.put("/l/a", bytesOf(23, 3500));
+    try expectEqual(@as(u32, 37), plan.checkLayers(&l, .{ .layers = 7 }, &check_buf));
+    // A whiteout where a file is to be (and the file not moved).
+    l = Layer.at(1);
+    l.set("/l/m", .whiteout);
+
+    try expectEqual(@as(u32, 31), plan.checkLayers(&l, .{ .layers = 1 }, &check_buf));
+}
+
+test "the layer's marks are taken by their numbers, within the steps" {
+    var m: plan.Marks = .{};
+    try std.testing.expect(m.take("layer3"));
+    try expectEqual(@as(u64, 3), m.layers);
+    try std.testing.expect(!m.take("layer0") and !m.take("layer8") and !m.take("layerx"));
+}

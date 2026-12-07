@@ -128,7 +128,7 @@ pub const VERSION: u32 = 1;
 /// kinds are ext4's (and btrfs's, and APFS's).
 pub const KNOWN_COMPAT: u64 = 0;
 pub const KNOWN_RO_COMPAT: u64 = RO_COMPAT_ORPHANS;
-pub const KNOWN_INCOMPAT: u64 = 0;
+pub const KNOWN_INCOMPAT: u64 = INCOMPAT_WHITEOUTS;
 
 /// The volume may have an orphan list (items of kind `orphan`): files whose
 /// last name went while they were open. Code that does not know it may
@@ -136,6 +136,15 @@ pub const KNOWN_INCOMPAT: u64 = 0;
 /// write it: it would neither free orphans nor keep the list right. Set on
 /// every volume made, and on an older one when its first orphan is listed.
 pub const RO_COMPAT_ORPHANS: u64 = 1 << 0;
+
+/// The volume may have whiteouts (directory entries of type `DT_WHT` that
+/// name no inode) and opaque directories (`INODE_OPAQUE`): what a layer
+/// laid over others keeps of a name taken away, or of a directory made
+/// where one was removed. Code that does not know it must not open the
+/// volume at all: it would take a whiteout for damage, and show names the
+/// layer hides. Set when the first whiteout or opaque flag is written, so
+/// a volume that never has one still opens where the feature is unknown.
+pub const INCOMPAT_WHITEOUTS: u64 = 1 << 0;
 
 /// Bits of the free-space map in one of its blocks.
 pub const BITS_PER_BITMAP: u64 = BLOCK * 8;
@@ -573,6 +582,14 @@ pub const NAME_MAX = 255;
 /// Longest target of a symbolic link (Linux's `PATH_MAX` less the NUL).
 pub const SYMLINK_MAX = 4095;
 
+/// An inode flag: the directory is opaque, so that a layer below the one
+/// it is in is not looked into under it (a directory made where one of a
+/// lower layer was removed). Only on a directory; under
+/// `INCOMPAT_WHITEOUTS`.
+pub const INODE_OPAQUE: u32 = 1 << 0;
+/// The inode flags this code knows; any other bit is damage.
+pub const KNOWN_INODE_FLAGS: u32 = INODE_OPAQUE;
+
 /// An inode as it is stored in the tree's inode item: mode, owner,
 /// links, size, times and flags.
 pub const Inode = struct {
@@ -599,6 +616,11 @@ pub const Inode = struct {
     /// What the inode is (its mode was checked when it was made or read).
     pub fn fileType(i: Inode) FileType {
         return FileType.ofMode(i.mode).?; // checked when decoded or made
+    }
+
+    /// Whether it is an opaque directory (`INODE_OPAQUE`).
+    pub fn isOpaque(i: *const Inode) bool {
+        return i.flags & INODE_OPAQUE != 0;
     }
 
     /// The inode as its item holds it: `SIZE` bytes.
@@ -646,9 +668,11 @@ pub const Inode = struct {
             @field(i, f) = .{ .sec = get(i64, in, 32 + 8 * n), .nsec = get(u32, in, 64 + 4 * n) };
             if (@field(i, f).nsec >= std.time.ns_per_s) return error.Corrupt;
         }
-        if (get(u32, in, 100) != 0 or i.flags != 0) return error.Corrupt;
+        if (get(u32, in, 100) != 0 or i.flags & ~KNOWN_INODE_FLAGS != 0) return error.Corrupt;
         if (i.mode & ~(S_IFMT | PERM_MASK) != 0) return error.Corrupt;
         const t = FileType.ofMode(i.mode) orelse return error.Corrupt;
+        // Opaque: a directory's flag alone.
+        if (i.flags & INODE_OPAQUE != 0 and t != .directory) return error.Corrupt;
         // No names: only a file on the orphan list (a directory never is).
         if (i.nlink == 0 and t == .directory) return error.Corrupt;
         if (i.size > MAX_FILE_SIZE) return error.Corrupt;
@@ -736,14 +760,25 @@ fn sipRound(s: *[4]u64) void {
     s[2] = std.math.rotl(u64, s[2], 32);
 }
 
-/// A directory entry: the inode it names, its type and its name.
+/// The `d_type` of a whiteout (BSD's and Linux's `DT_WHT`): an entry that
+/// names no inode, under `INCOMPAT_WHITEOUTS`.
+pub const DT_WHT: u8 = 14;
+
+/// A directory entry: the inode it names, its type and its name; or a
+/// whiteout, which names no inode (`ino` 0) and is stored with the type
+/// `DT_WHT`. Decoded, a whiteout's `type` is what it shows as where
+/// whiteouts mean nothing (myfs mounted alone): a character device, as
+/// Linux shows overlayfs's whiteouts (device 0/0) in an upper directory.
 pub const Dirent = struct {
     ino: u64,
     type: FileType,
     /// Within the value it was decoded from.
     name: []const u8,
+    whiteout: bool = false,
 
     pub const HEADER = 10;
+    /// What a whiteout shows as.
+    pub const WHITEOUT_TYPE: FileType = .char_device;
 
     /// The bytes an entry with a name of `name_len` bytes takes.
     pub fn size(name_len: usize) usize {
@@ -752,25 +787,31 @@ pub const Dirent = struct {
 
     /// The entry as its item holds it: `size(name.len)` bytes of `out`.
     pub fn encode(d: Dirent, out: []u8) void {
-        put(u64, out, 0, d.ino);
-        out[8] = d.type.dtype();
+        put(u64, out, 0, if (d.whiteout) 0 else d.ino);
+        out[8] = if (d.whiteout) DT_WHT else d.type.dtype();
         out[9] = @intCast(d.name.len);
         @memcpy(out[HEADER..][0..d.name.len], d.name);
     }
 
     /// Decode the value of the entry at position `pos`, checking that the
-    /// name is valid and that its hash under `key` is the position's.
+    /// name is valid and that its hash under `key` is the position's. A
+    /// whiteout must name inode 0 (whether the volume may have one at all
+    /// is the superblock's, checked by `check`).
     pub fn decode(in: []const u8, key: *const [16]u8, pos: u64) Corrupt!Dirent {
         if (in.len < HEADER) return error.Corrupt;
         const len = in[9];
         if (in.len != HEADER + @as(usize, len)) return error.Corrupt;
+        const whiteout = in[8] == DT_WHT;
         const d: Dirent = .{
             .ino = get(u64, in, 0),
-            .type = FileType.ofDtype(in[8]) orelse return error.Corrupt,
+            .type = if (whiteout) WHITEOUT_TYPE else FileType.ofDtype(in[8]) orelse return error.Corrupt,
             .name = in[HEADER..],
+            .whiteout = whiteout,
         };
         if (!validName(d.name)) return error.Corrupt;
-        if (d.ino <= ROOT_INO or d.ino > MAX_INO) return error.Corrupt;
+        if (whiteout) {
+            if (d.ino != 0) return error.Corrupt;
+        } else if (d.ino <= ROOT_INO or d.ino > MAX_INO) return error.Corrupt;
         if (pos >> 62 != 0 or pos & ~(POS_SLOTS - 1) != direntHash(key, d.name)) return error.Corrupt;
         return d;
     }

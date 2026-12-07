@@ -3554,6 +3554,169 @@ fn erofsVolume() TestError!void {
     try expectFootprint(memory);
 }
 
+/// The byte at `offset` of `mkerofs --text` (`textByte` of
+/// `tools/mkerofs/image.zig`).
+fn textByte(offset: u64) u8 {
+    const words = "the quick brown fox jumps over the lazy dog; ";
+    const line = offset / 64;
+    const col = offset % 64;
+    if (col == 63) return '\n';
+    if (col == 7) return ' ';
+    if (col < 7) {
+        var d = line;
+        for (0..6 - col) |_| d /= 10;
+        return '0' + @as(u8, @intCast(d % 10));
+    }
+    return words[@intCast((col + line) % words.len)];
+}
+
+/// Whether the file at `path` is `size` bytes of what `want` gives, read
+/// through the VFS in pieces of `piece` bytes (from `start` on).
+fn compressedMatches(path: []const u8, size: u64, piece: usize, start: u64, want: *const fn (u64) u8) TestError!bool {
+    const vfs = helpers.Vfs;
+    const node = vfs.lookup(path) orelse return false;
+    defer vfs.release(&node);
+    if (node.size != size) return false;
+    var at: u64 = start;
+    while (at < size) {
+        const len: usize = @intCast(@min(size - at, piece));
+        const n = vfs.readChecked(&node, at, fat_buf[0..len]) catch return false;
+        if (n != len) return false;
+        for (fat_buf[0..n], 0..) |b, i| if (b != want(at + i)) return false;
+        at += n;
+    }
+    return true;
+}
+
+fn zeroByte(_: u64) u8 {
+    return 0;
+}
+
+fn patternByteAt(offset: u64) u8 {
+    return patternByte(offset);
+}
+
+/// Compressed files of the test disk's EROFS volume (`data/z/full` and
+/// `data/z/compact`, made by `tools/mkerofs` with LZ4: text, zeros, the
+/// pattern stored as it is, a small text inline) read through the VFS and
+/// the page cache, in pieces of several sizes, from the start and from
+/// the middle; a pcluster made damaged on the disk is `error.Io` to a
+/// read, and with it put back the file reads again; the kernel's memory
+/// is as it was.
+fn erofsCompressed() TestError!void {
+    const erofsfs = helpers.erofsfs;
+    const fatfs = helpers.fatfs;
+    erofsfs.mount("nvme0n1p3", "/mnt") catch return error.Failed;
+    fatfs.unmount("/mnt") catch return error.Failed;
+    _ = helpers.page_cache.dropAll();
+    const memory = helpers.footprint();
+
+    erofsfs.mount("nvme0n1p3", "/mnt") catch return error.Failed;
+    var mounted = true;
+    errdefer if (mounted) fatfs.unmount("/mnt") catch {};
+    for ([_][]const u8{ "full", "compact" }) |form| {
+        var p: [64]u8 = undefined;
+        const files = [_]struct { name: []const u8, size: u64, want: *const fn (u64) u8 }{
+            .{ .name = "text.txt", .size = 1 << 20, .want = textByte },
+            .{ .name = "zeros.bin", .size = 2 << 20, .want = zeroByte },
+            .{ .name = "pattern.bin", .size = 307200, .want = patternByteAt },
+            .{ .name = "small.txt", .size = 3000, .want = textByte },
+        };
+        for (files) |f| {
+            const path = std.fmt.bufPrint(&p, "/mnt/data/z/{s}/{s}", .{ form, f.name }) catch return error.Failed;
+            // From the middle first (the extent decoded from its start),
+            // then whole in pages, then in odd pieces from the cache.
+            try checkAt(@src(), try compressedMatches(path, f.size, 4093, f.size / 2 + 17, f.want));
+            try checkAt(@src(), try compressedMatches(path, f.size, 4096, 0, f.want));
+            try checkAt(@src(), try compressedMatches(path, f.size, 100_000, 0, f.want));
+        }
+    }
+    fatfs.unmount("/mnt") catch return error.Failed;
+    mounted = false;
+    _ = helpers.page_cache.dropAll();
+
+    try erofsDamaged();
+
+    // Put back: it reads again.
+    erofsfs.mount("nvme0n1p3", "/mnt") catch return error.Failed;
+    mounted = true;
+    try checkAt(@src(), try compressedMatches("/mnt/data/z/full/text.txt", 1 << 20, 4096, 0, textByte));
+    fatfs.unmount("/mnt") catch return error.Failed;
+    mounted = false;
+    _ = helpers.page_cache.dropAll();
+    try expectFootprint(memory);
+}
+
+/// `erofsCompressed`'s damage: the first pcluster of
+/// `data/z/full/text.txt` filled with 0xFF on the disk is `error.Io` to a
+/// read, the other form's file reads as ever, and the pcluster is put
+/// back. A function of its own: what it holds (a volume opened beside
+/// the mount, the bytes kept) is let go before the caller looks at the
+/// kernel's memory, and is not on the stack under the caller's reads.
+noinline fn erofsDamaged() TestError!void {
+    const erofsfs = helpers.erofsfs;
+    const fatfs = helpers.fatfs;
+    const vfs = helpers.Vfs;
+    var mounted = false;
+    errdefer if (mounted) fatfs.unmount("/mnt") catch {};
+    // Damage: the first pcluster of data/z/full/text.txt (where lcluster
+    // 0's index, in the full form, says) filled with 0xFF on the disk.
+    const dev = helpers.blockDevice("nvme0n1p3") orelse return error.Failed;
+    try checkAt(@src(), dev.block_size == 512); // the test disk's NVMe namespace
+    const at = try firstPcluster(dev);
+    // (Not in `fat_buf`: `compressedMatches` reads into that.)
+    const saved = root.kernel.heap.allocator.alloc(u8, 8192) catch return error.Failed;
+    defer root.kernel.heap.allocator.free(saved);
+    dev.read(at / 512, 8, saved[0..4096]) catch return error.Failed;
+    try checkAt(@src(), !std.mem.allEqual(u8, saved[0..4096], 0));
+    const ff = saved[4096..8192];
+    @memset(ff, 0xFF);
+    dev.write(at / 512, 8, ff) catch return error.Failed;
+    var restored = false;
+    defer if (!restored) dev.write(at / 512, 8, saved[0..4096]) catch {};
+
+    erofsfs.mount("nvme0n1p3", "/mnt") catch return error.Failed;
+    mounted = true;
+    {
+        const node = vfs.lookup("/mnt/data/z/full/text.txt") orelse return error.Failed;
+        defer vfs.release(&node);
+        var piece: [100]u8 = undefined;
+        try checkAt(@src(), vfs.readChecked(&node, 10, &piece) == error.Io);
+        // The other form's file is not touched.
+        try checkAt(@src(), try compressedMatches("/mnt/data/z/compact/text.txt", 1 << 20, 65536, 0, textByte));
+    }
+    fatfs.unmount("/mnt") catch return error.Failed;
+    mounted = false;
+    _ = helpers.page_cache.dropAll();
+    dev.write(at / 512, 8, saved[0..4096]) catch return error.Failed;
+    restored = true;
+}
+
+/// Where on the test disk's EROFS volume the first pcluster of
+/// `data/z/full/text.txt` is (what lcluster 0's index, in the full form,
+/// says), in bytes. A function of its own: the volume opened to find it
+/// and the inode are let go before anything is read through the mount.
+noinline fn firstPcluster(dev: *const helpers.BlockDevice) TestError!u64 {
+    const erofs = helpers.erofs;
+    const vol = root.kernel.heap.allocator.create(erofs.Volume) catch return error.Failed;
+    defer root.kernel.heap.allocator.destroy(vol);
+    vol.open(.{ .ctx = dev, .block_size = dev.block_size, .blocks = dev.blocks, .read = diskReadFn }) catch return error.Failed;
+    var ino: erofs.Inode = undefined;
+    vol.lookupInto("/data/z/full/text.txt", &ino) catch return error.Failed;
+    try checkAt(@src(), ino.layout == .compressed_full);
+    const index0 = std.mem.alignForward(u64, ino.data_at, 8) + 16;
+    var sector: [512]u8 = undefined;
+    dev.read(index0 / 512, 1, &sector) catch return error.Failed;
+    if (index0 % 512 + 8 > 512) return error.Failed; // mkerofs keeps it in one sector here
+    const blkaddr = std.mem.readInt(u32, sector[@intCast(index0 % 512 + 4)..][0..4], .little);
+    return @as(u64, blkaddr) * vol.block_size;
+}
+
+fn diskReadFn(ctx: *const anyopaque, lba: u64, count: u32, buf: []u8) error{Io}!void {
+    const dev: *const helpers.BlockDevice = @ptrCast(@alignCast(ctx));
+    dev.read(lba, count, buf) catch return error.Io;
+}
+
 /// `/test/erofs` mounts the volume with `mount(2)`, walks it with the
 /// ordinary calls, runs a program from it and unmounts it; the kernel's
 /// memory is as it was.
@@ -3938,11 +4101,20 @@ fn missingFile() TestError!void {
 /// `init` and the shell, with every CPU taking threads; the host types a
 /// session over the serial line (`scripts/test-qemu.sh`). `init` restarts
 /// the shell once, then ends with the second shell's status, which ends
-/// the run.
+/// the run. Another program is put at `/usr/sbin/init` and `/sbin/init`
+/// first (`image_cases.decoyInit`), as Debian's tree laid over the image
+/// would: `init` is started by its own path, as the kernel starts it,
+/// and the decoy, which would end at once with status 1, is not.
 fn scenarioShell() noreturn {
     _ = helpers.setOthersParked(false);
-    const init = process.spawnPath("/sbin/init", .{ .argv = &.{ "init", "--restarts", "1" } }) catch |e|
-        panicFmt("shell scenario: cannot start /sbin/init: {s}", .{@errorName(e)});
+    {
+        const irq = helpers.enableInterrupts();
+        defer helpers.restoreInterrupts(irq);
+        var note: [32]u8 = undefined;
+        serial.puts(std.fmt.bufPrint(&note, "MYOS_INIT_DECOY {d}\n", .{image_cases.decoyInit()}) catch unreachable);
+    }
+    const init = process.spawnPath(root.init_path, .{ .argv = &.{ "init", "--restarts", "1" } }) catch |e|
+        panicFmt("shell scenario: cannot start {s}: {s}", .{ root.init_path, @errorName(e) });
     process.setInit(init);
     const code = process.wait(init);
     var line: [64]u8 = undefined;
@@ -4493,6 +4665,7 @@ fn runCases() noreturn {
         .{ .name = "FAT32 written: the test disk's volume through NVMe, written, unmounted, read again, removed", .func = fatWriteNvme },
         .{ .name = "FAT32 written: mount(2) read-write, files and directories made, written, truncated, renamed, removed, fsync, statfs (ring 3)", .func = fatWriteProgram },
         .{ .name = "EROFS: the test disk's volume mounted at /mnt and read through the VFS", .func = erofsVolume },
+        .{ .name = "EROFS: files compressed with LZ4 (full and compact indexes) read through the page cache; a damaged pcluster is an I/O error", .func = erofsCompressed },
         .{ .name = "EROFS: mount(2), the ordinary calls on the volume, a program run from it, umount2 (ring 3)", .func = erofsProgram },
         .{ .name = "EROFS: two processes reading 4 KiB blocks at once ask the disk for one read a block (ring 3)", .func = erofsReaders },
         .{ .name = "myfs: a volume on a disk in memory mounted at /mnt, used through the VFS, an orphan, unmounted and mounted read-only", .func = myfsMemory },

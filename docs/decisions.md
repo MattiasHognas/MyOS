@@ -30,6 +30,16 @@ A decision that is changed is changed here too, with the date and why.
 - **Linux's filesystem layout** (2026-11-26): the Filesystem Hierarchy
   Standard with a merged `/usr`, because programs have those paths
   written into them ([architecture](architecture.md)).
+- **MyOS's `init` at a path of its own, the links as Debian 13's**
+  (2026-12-07): the kernel starts `/usr/lib/myos/init`, a path no
+  package of Debian's has, so Debian's tree laid over the image (an
+  `init` of its own at `/usr/sbin/init`, the state's names hiding the
+  image's) cannot change what the machine starts; `/sbin/init` and
+  `/usr/bin/init` stay names for it while nothing hides them. The
+  image's `/bin`, `/sbin`, `/lib` and `/lib64` are links to `usr/bin`,
+  `usr/sbin`, `usr/lib` and `usr/lib64`, with `/usr/sbin` a directory,
+  as Debian 13 has them (`/sbin` was a link to `usr/bin`). Chosen over a
+  list of paths the state may not hide, and over leaving it.
 - **Benchmarks run under KVM against Linux on the same machine**, not on
   real hardware (2026-11-28): `tools/bench`.
 - **Version 0.1** once .NET programs run, serve over the network and keep
@@ -255,6 +265,24 @@ A decision that is changed is changed here too, with the date and why.
   once no entry on the disk points at it) waits for the next flush
   anything makes instead of making one a file: Linux's `vfat` orders
   nothing there at all ([persistence](persistence.md#fat32)).
+- **EROFS: files compressed with LZ4 read through the page cache, a
+  decoder of our own** (2026-12-07). The image is untrusted input, so
+  the LZ4 decoder is MyOS's own Zig, every length and distance checked
+  against what it was given (`src/kernel/fs/lz4.zig`), and nothing of
+  Linux's GPL code is taken: the layouts are from the format's
+  documentation (`erofs.zig`'s top comment). A page is decoded when the
+  page cache fills it, into a 64 KiB window each volume has from its
+  mount (LZ4's distance is at most 64 KiB), never on the kernel's stack,
+  with no buffer the size of a pcluster's output; the decode stays where
+  it stopped, so a file read in order is decoded once (Linux decodes a
+  pcluster into all of its pages at once: a task, measured first). Both
+  index forms, big pclusters, compressed tails inline (ztailpacking) and
+  extents stored as they are are read. Refused (`EIO` to a read):
+  fragments (a packed inode `mkfs.erofs` makes only when asked), the
+  other algorithms, lclusters of more than a block and the 48-bit
+  layout's extent records; each is a task. LZ4 has no checksum: damage that still decodes gives other bytes,
+  as on Linux; what does not decode, or a damaged index, is `EIO`.
+  `tools/mkerofs` compresses too (`--compress`), for the tests' disk.
 - **The system on a disk** (2026-11-30, done 2026-12-01): the kernel's
   command line names an EROFS partition as the root and a myfs partition
   as the state (`root=LABEL=root state=LABEL=state` in `limine.conf`;
@@ -276,6 +304,25 @@ A decision that is changed is changed here too, with the date and why.
   before the cache is asked. What `stat` says beyond the kind (size,
   times) stays the filesystem's, from its node: an inode cache is the
   filesystems' own task.
+- **myfs's whiteouts and opaque directories are its own format, not
+  overlayfs's** (2026-12-07): myfs has no extended attributes, so a
+  whiteout is a directory entry of the type `DT_WHT` with inode 0 (as
+  BSD's UFS keeps whiteouts for its union mounts, there with inode 1), and
+  an opaque directory a flag in its inode; both under one incompatible
+  feature, set lazily by the first one written, so that a volume without
+  them still opens where the feature is not known. A whiteout counts in
+  its directory's size like any entry (so the check's rule, the size is
+  the entries, stays one rule, and `rmdir` of a directory holding
+  whiteouts is `ENOTEMPTY`, as overlayfs's upper directory is); the
+  operations for a layer take a directory of whiteouts only as empty.
+  Mounted alone, myfs gives a whiteout as a character device 0/0, as
+  Linux shows overlayfs's. Each operation a layer needs (a whiteout put,
+  `rename` and `rmdir` leaving one, `mkdir` opaque, a file made with no
+  name and linked into place, with a whiteout at a second name) is one
+  of myfs's operations, so whole or not there after a crash: overlayfs
+  needs a work directory and renames to get there, myfs a transaction.
+  The VFS's `What` carries `whiteout` and `opaque_dir` for the overlay;
+  the VFS itself goes by `kind` alone (`.other` for a whiteout).
 - **A path is walked once a system call, and the walk's state is the one
   place that knows where it is** (2026-12-07): `vfs.walk` goes through a
   path a name after another with a `Walk` (the mount, held; the
