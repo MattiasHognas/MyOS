@@ -526,6 +526,12 @@ and its notes, is this file at the tag `v0.1.0`
   enforced). Decide with the enforcement of permissions below:
   recommended `EPERM` then, so a bound server cannot make files that look
   like another user's.
+- [ ] **Who may install**: `apt` and `dpkg` change the whole system, the
+  person at the desktop is not user 0, and MyOS has no setuid programs,
+  so `sudo`, `su` and polkit's `pkexec` as Debian ships them do nothing.
+  Decide and build the way in: a right of a profile ("installer") that a
+  stand-in for `sudo` asks for, with a prompt the compositor draws; or
+  setuid after all. With the profiles.
 
 *When needed*
 
@@ -592,8 +598,29 @@ and its notes, is this file at the tag `v0.1.0`
   `app/bin/curl.zig` goes. Decide then whether `ping` and `nc` go the same
   way (`iputils-ping`, `netcat-openbsd`) or stay as tools an image without
   a C library still has.
-- [ ] **Install the C library on a running MyOS**: a command that fetches
-  Debian's packages over the network to the disk.
+- [ ] **`dpkg` and `apt` on a running MyOS**: Debian's own package
+  manager, unmodified, installing onto the state volume through the
+  state laid over the whole tree
+  ([storage](#storage-and-filesystems)), so a program is installed as on
+  Debian (`apt install`) and a vendor's `.deb` repository can be added.
+  The first tree made on the build host (`mmdebstrap`, pinned through
+  `snapshot.debian.org`) and put on the state volume; `apt` runs on MyOS
+  from then on. What it asks of the kernel is fixed as it shows: the
+  essential set its scripts assume (`dash`, `coreutils`, `perl-base`,
+  `tar`), the helpers it forks and their pipes, its locks (`fcntl`), the
+  user `_apt` it downloads as, its HTTPS method and signature check; a
+  `policy-rc.d` that starts no service. Needs the state over the whole
+  tree and `chroot` (the views that move). `tools/add-glibc`'s list goes
+  when the tree replaces it.
+  - Decided 2026-12-07: Debian is the one source of packages, for the
+    desktop too (weighed against Arch with the AUR, which needs a
+    toolchain, `fakeroot` and `sudo` on MyOS and follows no release, and
+    against a tree for each of several sources). The base is the tree
+    on the state volume, so another can take its place later.
+  - To decide here: whether the image keeps anything that depends on the
+    C library (recommended nothing: the kernel, the drivers and MyOS's
+    static programs only, so an image updated through A and B never
+    leaves installed packages on a C library it replaced).
 
 *When needed*
 
@@ -753,6 +780,29 @@ them, and a graphical terminal runs.
   `screendump`.
 - [ ] **Xwayland** for X11 programs, under Debian's compositors.
 - [ ] **D-Bus**, unmodified, when the first program asks for it.
+
+*The session and sound*
+
+- [ ] **A session set up at login**: a login step, `XDG_RUNTIME_DIR`
+  (`/run/user/<uid>`, made and removed with the session), the
+  environment a compositor and its programs expect, and the `logind`
+  interface on D-Bus that programs ask (`org.freedesktop.login1`):
+  Debian's `elogind` unmodified if it runs, with `seatd` beside it or in
+  its place.
+- [ ] **A session's services started**: Debian's packages ship systemd
+  user units (PipeWire, the portals) and nothing on MyOS reads them.
+  Decide what starts them (init reading the units' few keys, a list in
+  the session's profile, or D-Bus activation alone) and build it.
+- [ ] **xdg-desktop-portal** with a backend: the D-Bus interface
+  programs call for a file chooser, settings, screenshots and screen
+  sharing; the chooser behind it is the powerbox below.
+- [ ] **Sound**: a sound device behind ALSA's uAPI (`/dev/snd`, the PCM
+  and control calls PipeWire uses), virtio-snd first, then Intel HDA and
+  USB audio for a real machine; PipeWire and WirePlumber unmodified on
+  it. Tested by a program that plays and QEMU's recording of it.
+- [ ] **The network set from the desktop**: what a panel and programs ask
+  about the network over D-Bus (NetworkManager's interface, or a
+  smaller service that answers it), over the stack's own netlink.
 
 *The GPU*
 
