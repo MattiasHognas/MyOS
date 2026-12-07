@@ -595,6 +595,19 @@ Coverage uses its own build of the host tests with the LLVM backend: kcov
 cannot read the debug info of Zig's self-hosted x86 backend (used by
 `zig build test-host`) and would report 0 lines.
 
+That build is slower at some things than the other one, and it runs on
+whatever machine CI gives the job. A test that compares many bytes many
+times compares them by `memcmp` (compiler-rt's, built optimized), not by
+`std.mem.eql`, which a Debug build by LLVM runs a byte at a time: the page
+cache's three random tests (`pagecache_test.zig`, every page of every
+object against the model after each of 120 000 steps) took 3 minutes 22
+seconds of this build's 4 minutes 12 that way, 13 seconds by `memcmp`;
+all the host tests in this build, 252 seconds before and 62 after (4
+CPUs, 2026-12-07; kcov itself adds a few seconds). To see where such time
+goes: `zig build debug-test-host -Dtest-filter=...`, then `perf record
+zig-out/bin/debug-unit-tests`. (The runner's progress lines reach a pipe
+in blocks, so the time between two lines is not the time of a test.)
+
 ## CI
 
 Changes to code reach `main` through pull requests; a change of

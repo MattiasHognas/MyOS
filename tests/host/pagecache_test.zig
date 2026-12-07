@@ -11,7 +11,28 @@ const block = @import("block");
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectError = std.testing.expectError;
-const expectEqualSlices = std.testing.expectEqualSlices;
+
+/// The C library's, from compiler-rt here: built optimized whatever the
+/// tests are built as.
+extern fn memcmp(a: [*]const u8, b: [*]const u8, n: usize) c_int;
+
+/// Whether `a` and `b` are the same bytes. By `memcmp`, not
+/// `std.mem.eql`: the random runs compare every page of every object with
+/// the model after each of their 120 000 steps, and in a Debug build made
+/// by LLVM (the one coverage runs) `std.mem.eql` took 90 % of the three
+/// runs' 3 minutes 22 seconds; 62 seconds in the other Debug build
+/// (measured 2026-12-07, and on CI's machines the coverage job went from
+/// 4 minutes to over 20 by the machine it got).
+fn sameBytes(a: []const u8, b: []const u8) bool {
+    return a.len == b.len and memcmp(a.ptr, b.ptr, a.len) == 0;
+}
+
+/// `std.testing.expectEqualSlices`, asked only when the bytes differ
+/// (`sameBytes`): it is the one that says where.
+fn expectEqualSlices(comptime T: type, want: []const T, got: []const T) !void {
+    if (T == u8 and sameBytes(want, got)) return;
+    return std.testing.expectEqualSlices(T, want, got);
+}
 
 const PAGE = pc.PAGE_SIZE;
 
@@ -856,7 +877,7 @@ fn checkAll(c: *Cache, fakes: []Fake, objs: []pc.Object, models: []Model, vols: 
             const state = c.stateOf(o, p);
             // What is written and not on the medium is in the cache and
             // not clean: never dropped, never made clean by a failure.
-            if (!std.mem.eql(u8, f.medium[at..][0..n], m.content[at..][0..n])) {
+            if (!sameBytes(f.medium[at..][0..n], m.content[at..][0..n])) {
                 const s = state orelse return error.WrittenDataLost;
                 try expect(s == .dirty or s == .failed);
             }
