@@ -492,21 +492,19 @@ and its notes, is this file at the tag `v0.1.0`
     `pivot_root`, `mount` with `MS_BIND`) and what they then see (`..` at
     the root stays there, symbolic links read from the new root, `getcwd`
     and `/proc` links of what lies outside said as Linux says them) are
-    Linux's ABI and settled. Left for the owner, since programs and
-    launchers see it: (1) how a launcher composes a view that moves: a
-    MyOS call taking pairs (path shown, path it is), Linux's calls acting
-    on the caller's view only (as an unshared mount namespace), or both;
-    recommended both, each only narrowing, the MyOS call for launchers and
-    profiles; (2) who may move: Linux asks for an effective user 0
-    (`CAP_SYS_CHROOT`, `CAP_SYS_ADMIN`) because of setuid programs, which
-    MyOS does not have; recommended to keep Linux's `EPERM` for the Linux
-    calls (programs check it) and let the MyOS call narrow for anyone;
-    (3) whether a process in a view may mount a filesystem into it (today
-    `mount` is for user 0 with no view): recommended only devices the view
-    was given (they are in `/dev` since 0.1). Every place that shows a path
+    Linux's ABI and settled. Every place that shows a path
     back (`getcwd`, `/proc/<pid>/{cwd,exe,root,fd,maps,mountinfo}`,
     `readlink`, inotify, a socket's name) changes with it; one translation
     in `view.zig` both ways, tested on the host, keeps them agreeing.
+  - Decided 2026-12-07, what programs and launchers see: (1) a launcher
+    composes a view that moves both ways, each only narrowing: a MyOS
+    call taking pairs (path shown, path it is), for launchers and
+    profiles, and Linux's calls acting on the caller's view only (as an
+    unshared mount namespace); (2) the Linux calls keep Linux's `EPERM`
+    without an effective user 0 (`CAP_SYS_CHROOT`, `CAP_SYS_ADMIN`:
+    programs check it), and the MyOS call narrows for anyone; (3) a
+    process in a view may mount into it only the devices the view was
+    given (they are in `/dev` since 0.1).
 - [ ] **Mounts into per-process views**: mounts are global today, so
   `mount` is only for processes without a view. Decided 2026-11-30: with
   the views that move.
