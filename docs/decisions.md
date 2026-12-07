@@ -276,6 +276,32 @@ A decision that is changed is changed here too, with the date and why.
   before the cache is asked. What `stat` says beyond the kind (size,
   times) stays the filesystem's, from its node: an inode cache is the
   filesystems' own task.
+- **A path is walked once a system call, and the walk's state is the one
+  place that knows where it is** (2026-12-07): `vfs.walk` goes through a
+  path a name after another with a `Walk` (the mount, held; the
+  directory, as the cache of names knows it; what the last name is), as
+  Linux's `nameidata` does, and hands what it came to to the call
+  (`vfs.Walked`), which asks nothing again. Paths stay strings, made
+  plain before the walk, and a link followed starts the walk again from
+  the root: `..` and the limit of 40 links are as they were. What a walk
+  found holds nothing: the mount is found again by its id, and a handle
+  is used only if no name changed since; it is for the first look at the
+  path in a call. A view's root, a path shown at another place and
+  mounts of a view's own come to the walk in `Walk.begin` and `mountAt`
+  ([todo](todo.md#views-rights-and-profiles)), not to the calls.
+- **Mounts are found by reading and held on a count of the CPU's own**
+  (2026-12-07): a slot keeps its mount's path (the first 40 bytes and the
+  length; a longer one is compared with the mount held) and id beside its
+  state, on a cache line only `mount` and `unmount` write, and a hold is
+  an increment on the holder's CPU's line, let go on the same count
+  wherever the thread is by then. The count goes up before the state is
+  looked at again and `unmount` closes the slot before it looks at the
+  counts, both with locked instructions (`tests/models/mount_pin.zig`,
+  with x86's store buffers). Chosen over a grace period as the cache of
+  names has: a call is in a filesystem across waits for the disk, which a
+  read section cannot be; and over a count in the slot, which every path
+  walk on every CPU wrote (the largest part of the kernel's own time in
+  `stat` with four copies). 16 KiB of counts (256 CPUs, 8 mounts).
 
 ## Network
 
