@@ -76,8 +76,9 @@ pub const MAX_NAME = 155 + 1 + 100;
 /// in `archive`, starting at the header at `offset.*`, which is moved past
 /// the member that gave it. Each name is given once, where it first
 /// appears: as a file, as a directory with an entry of its own, or as a
-/// directory that exists only because something is inside it.
-pub fn nextInDirectory(archive: []const u8, dir: []const u8, offset: *usize, name_buf: []u8) ?struct { name: []const u8, directory: bool, link: bool = false } {
+/// directory that exists only because something is inside it. A file's
+/// has where its data is (what tells it from every other file).
+pub fn nextInDirectory(archive: []const u8, dir: []const u8, offset: *usize, name_buf: []u8) ?struct { name: []const u8, directory: bool, link: bool = false, data: ?[*]const u8 = null } {
     var full_buf: [MAX_NAME]u8 = undefined;
     var earlier_buf: [MAX_NAME]u8 = undefined;
     while (true) {
@@ -113,7 +114,8 @@ pub fn nextInDirectory(archive: []const u8, dir: []const u8, offset: *usize, nam
         }
         @memcpy(name_buf[0..child.name.len], child.name);
         const link = child.exact and isLink(e);
-        return .{ .name = name_buf[0..child.name.len], .directory = directory and !link, .link = link };
+        const file = !directory and !link;
+        return .{ .name = name_buf[0..child.name.len], .directory = directory and !link, .link = link, .data = if (file) e.data.ptr else null };
     }
 }
 

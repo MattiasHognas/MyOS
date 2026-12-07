@@ -408,13 +408,14 @@ pub fn RamFs(comptime Blocks: type) type {
         /// The entry of the directory `dir` after the place `cookie` stands
         /// for (0: the first), which is moved past it; null at the end.
         /// The name is in `name_buf`; a name that does not fit is left out.
+        /// A file's entry has the file (whose place is its inode number).
         ///
         /// The cookie is the `seq` of the last entry passed, not a place in
         /// the table, so a listing that others change between its calls
         /// (as `getdents` is) lists every entry that is there throughout
         /// exactly once, as POSIX asks; one made or removed meanwhile may
         /// be listed or not (Linux's tmpfs keeps a cursor for the same).
-        pub fn next(self: *const Self, dir: []const u8, cookie: *u64, name_buf: []u8) ?struct { name: []const u8, kind: Kind } {
+        pub fn next(self: *const Self, dir: []const u8, cookie: *u64, name_buf: []u8) ?struct { name: []const u8, kind: Kind, file: ?*const File = null } {
             const items = self.entries.items;
             // The first entry made after the cookie: the table is in the
             // order of `seq`.
@@ -430,7 +431,7 @@ pub fn RamFs(comptime Blocks: type) type {
                 const name = e.path[(if (dir.len == 1) 1 else dir.len + 1)..];
                 if (std.mem.indexOfScalar(u8, name, '/') != null or name.len > name_buf.len) continue;
                 @memcpy(name_buf[0..name.len], name);
-                return .{ .name = name_buf[0..name.len], .kind = e.kind() };
+                return .{ .name = name_buf[0..name.len], .kind = e.kind(), .file = e.file };
             }
             return null;
         }

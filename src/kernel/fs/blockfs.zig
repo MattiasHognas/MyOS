@@ -159,20 +159,28 @@ noinline fn undo(m: *Mounted) void {
 /// `vfs.Fs` and its log line would be in `mountDevice`'s frame, under
 /// which the volume is read (deep, on a kernel stack).
 noinline fn install(slot: *?*Mounted, m: *Mounted, fsOf: *const fn (m: *Mounted) vfs.Fs, device: []const u8, read_only: bool) MountError!void {
-    try vfs.mount(m.path, fsOf(m));
+    try vfs.mount(m.path, onDevice(m, fsOf));
     slot.* = m;
     log.info("{s}: mounted {s} at {s}", .{ device, if (read_only) "read-only" else "read-write", m.path });
 }
 
 noinline fn installRoot(slot: *?*Mounted, m: *Mounted, fsOf: *const fn (m: *Mounted) vfs.Fs, device: []const u8, read_only: bool) void {
-    vfs.mountRoot(fsOf(m));
+    vfs.mountRoot(onDevice(m, fsOf));
     slot.* = m;
     log.info("{s}: the root, {s}", .{ device, if (read_only) "read-only" else "read-write" });
 }
 
 noinline fn installNowhere(slot: *?*Mounted, m: *Mounted, fsOf: *const fn (m: *Mounted) vfs.Fs, out: *vfs.Fs) void {
-    out.* = fsOf(m);
+    out.* = onDevice(m, fsOf);
     slot.* = m;
+}
+
+/// The filesystem `fsOf` makes of the volume `m`, with the device it is on
+/// (`vfs.Fs.device`, for `/proc/mounts`).
+fn onDevice(m: *Mounted, fsOf: *const fn (m: *Mounted) vfs.Fs) vfs.Fs {
+    var fs = fsOf(m);
+    fs.device = m.dev.name;
+    return fs;
 }
 
 pub const UnmountError = error{ NotMounted, Busy };

@@ -2563,31 +2563,57 @@ fn fileAt(path: []const u8) ?vfs.Node {
     };
 }
 
-/// What `stat` says about a directory.
+/// What `stat` says about a directory: its mount's device, or that of
+/// the kernel's own filesystem it is in (`/proc`, `/sys`, `/dev`:
+/// `procfs.pseudo_mounts`); its filesystem's inode number, or one made
+/// of its path (`pathIno`).
 fn directoryStat(path: []const u8) abi.Stat {
     var st: abi.Stat = .{};
     st.nlink = 2;
-    st.dev = 1;
-    st.ino = 2;
     // All of it where the filesystem keeps it for directories (one on a
     // disk), asked once.
     var m: vfs.Meta = undefined;
     if (vfs.metaAt(path, &m)) {
         st.mode = abi.S.IFDIR;
         metaStat(&st, &m);
-        return st;
+    } else directoryStatKept(path, &st);
+    if (st.ino == 0) st.ino = pathIno(path, "");
+    if (procfs.pseudoDev(path)) |dev| {
+        st.dev = dev;
+        st.ino = pathIno(path, "");
     }
-    // Else its own bits where they are kept (`/tmp`), else those of what
-    // cannot be changed.
+    return st;
+}
+
+/// `directoryStat` of a directory whose filesystem keeps no metadata for
+/// it: its own bits where they are kept (`/tmp`), else those of what
+/// cannot be changed.
+noinline fn directoryStatKept(path: []const u8, st: *abi.Stat) void {
     st.mode = abi.S.IFDIR | @as(u32, vfs.modeOf(path) orelse 0o555);
     if (vfs.ownerOf(path)) |o| {
         st.uid = o[0];
         st.gid = o[1];
     }
-    return st;
+    st.dev = vfs.devAt(path);
 }
 
-/// Fill in `st` what `m` says: owner, times, links, an inode number.
+/// An inode number for what its filesystem numbers not (a directory,
+/// link or FIFO of a filesystem in memory, a file of `/proc`): a hash of
+/// its path, `dir` and `name` joined (`name` empty: `dir` alone), so that
+/// `stat` and a listing (`getdents64`) give the same; never 0. (FNV-1a:
+/// the standard library's hashes take kilobytes of stack unoptimized.)
+fn pathIno(dir: []const u8, name: []const u8) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for (dir) |c| h = (h ^ c) *% 0x100000001b3;
+    if (name.len != 0) {
+        if (dir.len != 1) h = (h ^ '/') *% 0x100000001b3;
+        for (name) |c| h = (h ^ c) *% 0x100000001b3;
+    }
+    return h | 1;
+}
+
+/// Fill in `st` what `m` says: owner, times, links, an inode number, the
+/// mount's device.
 fn metaStat(st: *abi.Stat, m: *const vfs.Meta) void {
     st.mode = (st.mode & abi.S.IFMT) | m.mode;
     st.uid = m.uid;
@@ -2597,16 +2623,31 @@ fn metaStat(st: *abi.Stat, m: *const vfs.Meta) void {
     st.ctime = timeSpecOf(m.ctime);
     st.nlink = m.nlink;
     if (m.ino != 0) st.ino = m.ino;
+    if (m.dev != 0) st.dev = m.dev;
 }
 
-/// What `stat` says about a text file of `/proc`: a file of no length,
-/// as on Linux, since its text does not exist until it is opened.
-fn generatedStat() abi.Stat {
+/// What `stat` says about a text file of `/proc` at `path`: a file of no
+/// length, as on Linux, since its text does not exist until it is
+/// opened; numbered by its path. (`/etc/resolv.conf`, made so too, is on
+/// the mount it is in.)
+fn generatedStat(path: []const u8) abi.Stat {
     var st: abi.Stat = .{};
     st.mode = abi.S.IFREG | 0o444;
-    st.dev = 2;
-    st.ino = 4;
+    st.dev = procfs.pseudoDev(path) orelse vfs.devAt(path);
+    st.ino = pathIno(path, "");
+    st.nlink = 1;
     return st;
+}
+
+/// The devices of `/dev` (devtmpfs's), which its devices are on, and of
+/// `/proc`.
+const DEV_DEV = (procfs.pseudoMountOf("/dev") orelse unreachable).dev;
+const PROC_DEV = (procfs.pseudoMountOf("/proc") orelse unreachable).dev;
+
+/// The inode number of a block device in `/dev`: its device number, over
+/// those of `/dev`'s other devices.
+fn blockIno(d: *const blk_device.Device) u64 {
+    return 0x10000 | devnode.number(d);
 }
 
 /// What `stat` says about a block device (`/dev/nvme0n1p2`): a block
@@ -2617,8 +2658,8 @@ noinline fn blockStat(d: *const blk_device.Device) abi.Stat {
     var st: abi.Stat = .{};
     st.mode = abi.S.IFBLK | 0o660;
     st.rdev = devnode.number(d);
-    st.dev = 3;
-    st.ino = 16 + (st.rdev & 0xFF);
+    st.dev = DEV_DEV;
+    st.ino = blockIno(d);
     st.nlink = 1;
     st.blksize = 4096;
     return st;
@@ -2630,7 +2671,7 @@ fn ptmxStat() abi.Stat {
     var st: abi.Stat = .{};
     st.mode = abi.S.IFCHR | 0o666;
     st.rdev = (5 << 8) | 2;
-    st.dev = 3;
+    st.dev = DEV_DEV;
     st.ino = 6;
     st.blksize = 1024;
     return st;
@@ -2639,7 +2680,7 @@ fn ptmxStat() abi.Stat {
 /// The device `devpts` says its files are on, for `stat` of
 /// `/dev/pts/<n>` and `fstat` of a slave to agree (glibc's `ttyname`
 /// compares them).
-const DEVPTS_DEV = 0x18;
+const DEVPTS_DEV = procfs.DEVPTS_DEV;
 
 /// `/dev/pts/<index>`, and a slave end of it: major 136, its number as
 /// the minor, as on Linux; its maker's, mode 0620.
@@ -2655,13 +2696,21 @@ fn ptsStat(index: u32, uid: u32, gid: u32) abi.Stat {
     st.blksize = 1024;
     return st;
 }
-/// What `stat` says about `/dev/null` and the random devices.
-fn deviceStat() abi.Stat {
+/// What `stat` says about `/dev/null`, `/dev/zero` and the random
+/// devices (`kind`; `path` tells `/dev/random` from `/dev/urandom`):
+/// Linux's numbers (1, 3; 1, 5; 1, 8; 1, 9), and an inode number each.
+fn deviceStat(kind: open_file.Kind, path: []const u8) abi.Stat {
     var st: abi.Stat = .{};
     st.mode = abi.S.IFCHR | 0o666;
-    st.rdev = 0x0103; // 1, 3: /dev/null's number; programs only look at the type
-    st.dev = 3;
-    st.ino = 5;
+    const minor: u64 = switch (kind) {
+        .null_device => 3,
+        .zero_device => 5,
+        else => if (std.mem.endsWith(u8, path, "/random")) 8 else 9,
+    };
+    st.rdev = 0x0100 | minor;
+    st.dev = DEV_DEV;
+    st.ino = 0x100 | minor; // past `/dev/tty`'s and `/dev/ptmx`'s
+    st.nlink = 1;
     return st;
 }
 
@@ -2672,6 +2721,7 @@ fn fileStat(node: *const vfs.Node, st: *abi.Stat) void {
         statOfMeta(size, &m, st);
         // Two files are the same file if these two are equal: a dynamic
         // loader tells by them whether it has a library already.
+        st.dev = devOfNode(node);
         st.ino = vfs.inoOf(node);
         return;
     }
@@ -2685,7 +2735,7 @@ fn fileStat(node: *const vfs.Node, st: *abi.Stat) void {
     st.nlink = 1;
     // Two files are the same file if these two are equal: a dynamic
     // loader tells by them whether it has a library already.
-    st.dev = 1;
+    st.dev = devOfNode(node);
     st.ino = vfs.inoOf(node);
     // The times of the image are when the system started.
     const boot: i64 = @intCast(kclock.wallNanos() -| kclock.nanos());
@@ -2694,15 +2744,23 @@ fn fileStat(node: *const vfs.Node, st: *abi.Stat) void {
     st.ctime = st.atime;
 }
 
+/// The device a file's node is on: its mount's (`vfs.Node.dev`), or for
+/// a file of no mount (a memory file's) an anonymous device of its own,
+/// 0:1, which no mount is.
+fn devOfNode(node: *const vfs.Node) u64 {
+    return if (node.dev != 0) node.dev else 1;
+}
+
 /// `stat` of a file whose filesystem keeps its metadata (`m`, with its
-/// permission bits and inode number) and is `size` bytes.
+/// permission bits, inode number and the mount's device) and is `size`
+/// bytes.
 fn statOfMeta(size: u64, m: *const vfs.Meta, st: *abi.Stat) void {
     st.* = .{};
     st.mode = abi.S.IFREG | @as(u32, m.mode);
     st.size = @intCast(size);
     st.blocks = @intCast(if (size == 0) 0 else (size + 4095) / 4096 * 8); // as `fileStat`
     st.blksize = 4096;
-    st.dev = 1;
+    st.dev = m.dev;
     st.ino = m.ino;
     st.uid = m.uid;
     st.gid = m.gid;
@@ -3064,14 +3122,14 @@ noinline fn statInto(what: *const Named, given: *const Path, flags: u64, out: *a
         .none => return missing(path),
         .directory => statDirectoryInto(path, out),
         .file => return statNamedFile(path, &given.walked, out),
-        .generated, .device, .block, .ptmx, .controlling_tty => statOtherInto(what, out),
+        .generated, .device, .block, .ptmx, .controlling_tty => statOtherInto(what, path, out),
         .pts => |n| return statPtsInto(n, out),
         .fifo, .socket => |id| statFifoInto(path, id, out),
         // Only seen with AT_SYMLINK_NOFOLLOW: the link itself.
         .symlink => statLinkInto(path, out),
         .exe_link => {
             if (flags & abi.AT_SYMLINK_NOFOLLOW == 0) return statExeInto(path, out);
-            statOtherInto(what, out);
+            statOtherInto(what, path, out);
         },
     }
     return null;
@@ -3082,10 +3140,10 @@ noinline fn statInto(what: *const Named, given: *const Path, flags: u64, out: *a
 /// is a temporary of this frame, not of `statInto`'s, which is under the
 /// deepest path (`statNamedFile` through a filesystem on a disk): kept
 /// there, they made it 848 bytes in a Debug build (2026-12-01).
-noinline fn statOtherInto(what: *const Named, out: *abi.Stat) void {
+noinline fn statOtherInto(what: *const Named, path: []const u8, out: *abi.Stat) void {
     switch (what.*) {
-        .generated => out.* = generatedStat(),
-        .device => out.* = deviceStat(),
+        .generated => out.* = generatedStat(path),
+        .device => |kind| out.* = deviceStat(kind, path),
         .block => |d| out.* = blockStat(d),
         .ptmx => out.* = ptmxStat(),
         .controlling_tty => {
@@ -3096,8 +3154,9 @@ noinline fn statOtherInto(what: *const Named, out: *abi.Stat) void {
         else => {
             out.* = .{};
             out.mode = abi.S.IFLNK | 0o777;
-            out.dev = 1;
-            out.ino = 3;
+            out.dev = procfs.pseudoDev(path) orelse 1;
+            out.ino = pathIno(path, "");
+            out.nlink = 1;
         },
     }
 }
@@ -3138,6 +3197,9 @@ noinline fn statNamedFile(path: []const u8, walked: *const vfs.Walked, out: *abi
     return null;
 }
 
+/// `statInto` for a FIFO or a socket's name: on its mount's device, with
+/// what its filesystem keeps of it (myfs: its inode), else numbered by
+/// its path.
 noinline fn statFifoInto(path: []const u8, id: u64, out: *abi.Stat) void {
     out.* = .{};
     const kind: u32 = if (id & SOCKET_ENTRY != 0) abi.S.IFSOCK else abi.S.IFIFO;
@@ -3146,18 +3208,22 @@ noinline fn statFifoInto(path: []const u8, id: u64, out: *abi.Stat) void {
         out.uid = o[0];
         out.gid = o[1];
     }
-    out.dev = 3;
-    out.ino = id;
+    out.dev = vfs.devAt(path);
+    out.ino = pathIno(path, "");
+    out.nlink = 1;
     out.blksize = 4096;
+    var m: vfs.Meta = undefined;
+    if (vfs.metaAt(path, &m)) metaStat(out, &m);
 }
 
 noinline fn statLinkInto(path: []const u8, out: *abi.Stat) void {
     out.* = .{};
     out.mode = abi.S.IFLNK | 0o777;
     out.size = @intCast(vfs.readLink(path, &.{}) orelse 0);
-    out.dev = 1;
-    out.ino = std.hash.Wyhash.hash(0, path) | 1; // the same link, the same number
-    // Its owner and time where they are kept (an image on a disk).
+    out.dev = vfs.devAt(path);
+    out.ino = pathIno(path, ""); // the same link, the same number
+    out.nlink = 1;
+    // Its owner, time and number where they are kept (an image on a disk).
     var m: vfs.Meta = undefined;
     if (vfs.metaAt(path, &m)) metaStat(out, &m);
 }
@@ -3375,13 +3441,11 @@ fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
             break;
         }
         @memset(record[0..size], 0);
-        // An inode number, which is never 0: the filesystem's own where it
-        // has numbers that stay (one on a disk), else a hash of the name
-        // (FNV-1a; the standard library's hashes take kilobytes of stack
-        // unoptimized).
-        var ino: u64 = 0xcbf29ce484222325;
-        for (entry.name) |c| ino = (ino ^ c) *% 0x100000001b3;
-        std.mem.writeInt(u64, record[0..8], if (entry.ino != 0) entry.ino else ino | 1, .little);
+        // An inode number, which is never 0 and is what `stat` gives: the
+        // filesystem's own where it has numbers (one on a disk, a file's
+        // place in memory), else one made of the path (`pathIno`); "." and
+        // ".." the directories' own.
+        std.mem.writeInt(u64, record[0..8], if (entry.ino != 0) entry.ino else entryIno(of.path, entry.name), .little);
         std.mem.writeInt(u64, record[8..16], position, .little);
         std.mem.writeInt(u16, record[16..18], @intCast(size), .little);
         record[18] = entry.type;
@@ -3391,6 +3455,19 @@ fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
     }
     open_file.setOffset(of, position);
     return done;
+}
+
+/// The inode number of the entry `name` of the directory `dir` that its
+/// filesystem numbers not: as `stat` gives it (`pathIno`; for "." and
+/// "..", the directory's and its parent's, `directoryStat`). A function of
+/// its own: `directoryStat`'s `Stat` is not in `sysGetdents64`'s frame.
+noinline fn entryIno(dir: []const u8, name: []const u8) u64 {
+    if (std.mem.eql(u8, name, ".")) return directoryStat(dir).ino;
+    if (std.mem.eql(u8, name, "..")) {
+        const cut = std.mem.lastIndexOfScalar(u8, dir, '/') orelse 0;
+        return directoryStat(if (cut == 0) "/" else dir[0..cut]).ino;
+    }
+    return pathIno(dir, name);
 }
 
 /// One entry of a listing, for `getdents64`.
@@ -3425,12 +3502,12 @@ fn extraEntries(dir: []const u8) []const ListEntry {
         if (e.file == null and std.mem.eql(u8, dir, e.path)) return comptime sysChildren(e.path);
     }
     if (std.mem.eql(u8, dir, "/dev")) return &.{
-        .{ .name = "null", .type = abi.DT.CHR },
-        .{ .name = "zero", .type = abi.DT.CHR },
-        .{ .name = "urandom", .type = abi.DT.CHR },
-        .{ .name = "random", .type = abi.DT.CHR },
-        .{ .name = "ptmx", .type = abi.DT.CHR },
-        .{ .name = "tty", .type = abi.DT.CHR },
+        .{ .name = "null", .type = abi.DT.CHR, .ino = 0x103 }, // the numbers `stat` gives (`deviceStat`, `ptmxStat`)
+        .{ .name = "zero", .type = abi.DT.CHR, .ino = 0x105 },
+        .{ .name = "urandom", .type = abi.DT.CHR, .ino = 0x109 },
+        .{ .name = "random", .type = abi.DT.CHR, .ino = 0x108 },
+        .{ .name = "ptmx", .type = abi.DT.CHR, .ino = 6 },
+        .{ .name = "tty", .type = abi.DT.CHR, .ino = 7 },
         .{ .name = "pts", .type = DIR },
     };
     if (std.mem.eql(u8, dir, "/proc")) return &.{ .{ .name = "self", .type = DIR }, .{ .name = "stat", .type = REG }, .{ .name = "meminfo", .type = REG }, .{ .name = "cpuinfo", .type = REG }, .{ .name = "syscalls", .type = REG }, .{ .name = "lockstat", .type = REG }, .{ .name = "mounts", .type = REG }, .{ .name = "sys", .type = DIR }, .{ .name = "net", .type = DIR } };
@@ -3542,7 +3619,7 @@ noinline fn ownEntry(dir: []const u8, extra: []const ListEntry, position: *u64, 
                 position.* += 1;
                 const name = d.name[0..@min(d.name.len, name_buf.len)];
                 @memcpy(name_buf[0..name.len], name);
-                out.* = .{ .name = name_buf[0..name.len], .type = abi.DT.BLK, .ino = 16 + i };
+                out.* = .{ .name = name_buf[0..name.len], .type = abi.DT.BLK, .ino = blockIno(d) };
                 return .entry;
             }
             position.* = fs_base.*;
@@ -3644,7 +3721,7 @@ fn statFd(fd: u64, st: *abi.Stat) ?u64 {
             st.mode = abi.S.IFIFO | 0o600;
             st.blksize = kpipe.SIZE;
         },
-        .null_device, .zero_device, .random_device => st.* = deviceStat(),
+        .null_device, .zero_device, .random_device => st.* = deviceStat(of.kind, of.path),
         .directory => st.* = directoryStat(of.path),
         // No file of any kind: what Linux says of its anonymous files.
         .eventfd, .epoll, .signalfd, .inotify => st.mode = 0o600,
@@ -3653,7 +3730,12 @@ fn statFd(fd: u64, st: *abi.Stat) ?u64 {
         .pty_slave => st.* = ptsStat(of.pty.index, of.pty.uid, of.pty.gid),
         .file => if (devnode.of(&of.node)) |d| {
             st.* = blockStat(d);
-        } else fileStat(&of.node, st),
+        } else {
+            fileStat(&of.node, st);
+            // A text of `/proc`'s (its path is not kept): on `/proc`'s
+            // device, with its text's length and its own number.
+            if (of.generated != null) st.dev = PROC_DEV;
+        },
     }
     return null;
 }
@@ -7306,8 +7388,10 @@ noinline fn mayNotPrivileged() ?u64 {
 
 /// What `statfs` says of the filesystem `path` is on: a filesystem on a
 /// disk says how large and how full it is (`vfs.spaceAt`); the rest are
-/// in memory, and say what `procfs.fsMagic` gives.
+/// in memory, and say what `procfs.fsMagic` gives, as do the kernel's
+/// own (`/proc`, `/sys`, `/dev`), whatever the filesystem below them is.
 fn statFsOf(path: []const u8) abi.StatFs {
+    if (procfs.pseudoMountOf(path) != null) return .{ .type = procfs.fsMagic(path) };
     var sp: vfs.Space = undefined;
     if (!vfs.spaceAt(path, &sp)) return .{ .type = procfs.fsMagic(path) };
     return .{

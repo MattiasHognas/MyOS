@@ -60,6 +60,13 @@
 //! filesystem mounted at its longest prefix first, and each mount has
 //! names of its own (`Slot.instance`).
 //!
+//! **Device numbers.** Each mount is a device of its own to `stat`: the
+//! anonymous number (major 0, as Linux gives a filesystem with no device
+//! of its own) of its slot (`devOfSlot`), which the VFS writes into what it
+//! hands out (`Node.dev`, `Meta.dev`), so that a file of one mount and one
+//! of another never have the same device and inode number, and a mount
+//! point's device differs from its parent's (`find -xdev`, `mountpoint`).
+//!
 //! This module has no kernel dependencies, so it is also tested natively
 //! on the host.
 
@@ -355,11 +362,35 @@ pub const Node = struct {
     /// Its inode number, for a filesystem that has numbers that stay the
     /// same each time a file is looked up (one on a disk); 0: `ctx` is it.
     ino: u64 = 0,
+    /// The device number of the mount it was found in (`devOfSlot`),
+    /// written by the VFS as it hands the node out; 0: a file of no mount
+    /// (a memory file's).
+    dev: u32 = 0,
 };
 
 /// The file's inode number: what tells it from every other file.
 pub fn inoOf(node: *const Node) u64 {
     return if (node.ino != 0) node.ino else node.ctx;
+}
+
+/// The first minor of the anonymous device numbers the mounts are, a slot
+/// each (`devOfSlot`); those below are the kernel's own filesystems that
+/// are no mounts here (`/proc`, `/sys`, `/dev`: `procfs.zig`).
+pub const FIRST_MOUNT_MINOR = 32;
+
+/// The device number `stat` gives every file of the mount in slot `i`: an
+/// anonymous one (major 0), as Linux's for a filesystem on no device of
+/// its own. Encoded as Linux's `new_encode_dev`, which for major 0 and a
+/// minor below 256 is the minor.
+pub fn devOfSlot(i: usize) u32 {
+    return @intCast(FIRST_MOUNT_MINOR + i);
+}
+
+/// The device number of the mount `path` is in; 0 if it is in none.
+pub fn devAt(path: []const u8) u32 {
+    const at = resolve(path) orelse return 0;
+    defer at.done();
+    return at.dev();
 }
 
 /// Operations a filesystem implements for its nodes.
@@ -465,7 +496,9 @@ pub fn canMapShared(node: *const Node) bool {
 
 /// What `stat` tells about a file besides its size.
 /// `ino`: an inode number that stays the same (as `Node.ino`), or 0.
-pub const Meta = struct { atime: i64, mtime: i64, ctime: i64, nlink: u32, mode: u16, uid: u32 = 0, gid: u32 = 0, ino: u64 = 0 };
+/// `dev`: the mount's device number, written by the VFS (`metaAt`,
+/// `statFile`), not by the filesystem.
+pub const Meta = struct { atime: i64, mtime: i64, ctime: i64, nlink: u32, mode: u16, uid: u32 = 0, gid: u32 = 0, ino: u64 = 0, dev: u32 = 0 };
 
 /// What `stat` tells about a file, by its handle (`Fs.file_meta`).
 pub const FileMeta = struct { size: u64, meta: Meta };
@@ -567,6 +600,14 @@ pub const Fs = struct {
     /// Names are found without regard to the case of ASCII letters (FAT32):
     /// the cache of names keeps one entry for every spelling.
     fold_case: bool = false,
+    /// Its type, as `/proc/mounts` names it (Linux's name for it where
+    /// Linux has one: "erofs", "vfat", "tmpfs", "overlay"); and the block
+    /// device it is on (`blk.Device.name`; "": none, the type is its
+    /// source). Set by the filesystem, and the device by whatever mounts
+    /// a volume (`blockfs.zig`).
+    kind: []const u8 = "none",
+    device: []const u8 = "",
+
     /// What a filesystem that can be the writable layer under a filesystem
     /// laid over others (an overlay) offers it: each call one operation,
     /// whole or not there after a crash. Null for every other filesystem;
@@ -755,7 +796,9 @@ pub fn metaAt(path: []const u8, out: *Meta) bool {
     const at = resolve(path) orelse return false;
     defer at.done();
     const f = at.fs().meta_of orelse return false;
-    return f(at.fs().ctx, at.rest, out);
+    if (!f(at.fs().ctx, at.rest, out)) return false;
+    out.dev = at.dev();
+    return true;
 }
 
 /// The owner and group of what `path` names, where its filesystem keeps
@@ -1072,6 +1115,11 @@ const At = struct {
 
     fn done(at: *const At) void {
         unpin(at.slot, at.stripe);
+    }
+
+    /// The mount's device number (`devOfSlot`).
+    fn dev(at: *const At) u32 {
+        return devOfSlot(slotIndex(at.slot));
     }
 
     /// `path`, which is at the mount `p` or below it, inside it.
@@ -1413,33 +1461,40 @@ fn lookupFile(path: []const u8, meta: ?*FileMeta, walked: ?*const Walked) FileFo
     var answered = false;
     const at = heldFor(path, walked, &a, &answered) orelse return .none;
     defer at.done();
-    if (names == null) return nodeFound(at.fs().lookup(at.fs().ctx, at.rest));
+    if (names == null) return nodeFound(&at, at.fs().lookup(at.fs().ctx, at.rest));
     if (!answered) whatAt(&at, &.{}, &a);
     switch (a.w.kind) {
         .file => {},
-        .unknown => return nodeFound(at.fs().lookup(at.fs().ctx, at.rest)),
+        .unknown => return nodeFound(&at, at.fs().lookup(at.fs().ctx, at.rest)),
         else => return .none,
     }
     if (a.w.handle != 0 and a.seen != null) {
         if (meta) |out| if (at.fs().file_meta) |f| {
             // (As `nodeByHandle`: the handle may be another file's after
             // a change.)
-            if (f(at.fs().ctx, a.w.handle, out) and at.slot.changing.load(.acquire) == 0 and at.slot.gen.load(.acquire) == a.seen.?) return .meta;
+            if (f(at.fs().ctx, a.w.handle, out) and at.slot.changing.load(.acquire) == 0 and at.slot.gen.load(.acquire) == a.seen.?) {
+                out.meta.dev = at.dev();
+                return .meta;
+            }
         };
         if (at.fs().node_of != null) if (nodeByHandle(&at, &a)) |node| return .{ .node = node };
     }
-    return nodeFound(at.fs().lookup(at.fs().ctx, at.rest));
+    return nodeFound(&at, at.fs().lookup(at.fs().ctx, at.rest));
 }
 
-fn nodeFound(n: ?Node) FileFound {
-    return if (n) |node| .{ .node = node } else .none;
+/// A node the mount of `at` gave, with the mount's device number.
+fn nodeFound(at: *const At, n: ?Node) FileFound {
+    var node = n orelse return .none;
+    node.dev = at.dev();
+    return .{ .node = node };
 }
 
 /// The node of the file `a` found, by its handle; null if it is not a file
 /// any more, or a change of a name began since the walk did (the handle
 /// may be another file's after one).
 noinline fn nodeByHandle(at: *const At, a: *const Answer) ?Node {
-    const node = at.fs().node_of.?(at.fs().ctx, a.w.handle, at.rest) orelse return null;
+    var node = at.fs().node_of.?(at.fs().ctx, a.w.handle, at.rest) orelse return null;
+    node.dev = at.dev();
     if (at.slot.changing.load(.acquire) == 0 and at.slot.gen.load(.acquire) == a.seen.?) return node;
     release(&node);
     return null;
@@ -1563,7 +1618,9 @@ pub fn create(path: []const u8) Error!Node {
     if (at.rest.len == 1) return error.Exists; // a mount point is a directory
     beginChange(&at);
     defer endChange(&at);
-    return f(at.fs().ctx, at.rest);
+    var node = try f(at.fs().ctx, at.rest);
+    node.dev = at.dev();
+    return node;
 }
 
 /// Make the directory `path`, in the filesystem it falls in.
@@ -1950,6 +2007,58 @@ pub fn readUser(node: *const Node, offset: u64, addr: u64, len: usize) Error!Use
 /// Null before there is one.
 pub fn rootFs() ?Fs {
     return fsMountedAt("/");
+}
+
+/// What `/proc/mounts` and `/proc/self/mountinfo` say of a mount
+/// (`eachMount`).
+pub const MountLine = struct {
+    /// Its id: its slot's place in the table, from 1.
+    id: u32,
+    /// The id of the mount its mount point is in; 0 for the root's.
+    parent: u32,
+    /// Its device number (`devOfSlot`).
+    dev: u32,
+    /// Where it is mounted, and its filesystem's type and device
+    /// (`Fs.kind`, `Fs.device`): good for the call only.
+    path: []const u8,
+    kind: []const u8,
+    device: []const u8,
+    read_only: bool,
+};
+
+/// `f(ctx, line)` for every mount in the table, a mount before those
+/// mounted in it (the root first), each held meanwhile.
+pub fn eachMount(ctx: anytype, f: fn (@TypeOf(ctx), *const MountLine) error{OutOfMemory}!void) error{OutOfMemory}!void {
+    var held: [MAX_MOUNTS]?Pinned = @splat(null);
+    defer for (held) |h| if (h) |p| p.done();
+    var order: [MAX_MOUNTS]usize = undefined;
+    var n: usize = 0;
+    for (&slots, 0..) |*s, i| {
+        held[i] = pin(s) orelse continue;
+        // In order of depth: a mount point is deeper than the one it is in
+        // (the root's, "/", the least deep).
+        const d = if (s.mount.path.len == 1) 0 else depth(s.mount.path);
+        var j = n;
+        while (j > 0 and depth(held[order[j - 1]].?.mount().path) > d) : (j -= 1) order[j] = order[j - 1];
+        order[j] = i;
+        n += 1;
+    }
+    for (order[0..n]) |i| {
+        const m = held[i].?.mount();
+        // The mount it is in: the one at the longest path it is within.
+        var parent: u32 = 0;
+        var parent_len: usize = 0;
+        for (held, 0..) |h, k| {
+            const other = (h orelse continue).mount();
+            if (k == i or !within(m.path, other.path) or other.path.len > m.path.len) continue;
+            if (std.mem.eql(u8, other.path, m.path)) continue;
+            if (parent == 0 or other.path.len > parent_len) {
+                parent = @intCast(k + 1);
+                parent_len = other.path.len;
+            }
+        }
+        try f(ctx, &.{ .id = @intCast(i + 1), .parent = parent, .dev = devOfSlot(i), .path = m.path, .kind = m.fs.kind, .device = m.fs.device, .read_only = m.fs.create == null and m.fs.mkdir == null });
+    }
 }
 
 /// The filesystem mounted at `path` itself, for a caller that knows it

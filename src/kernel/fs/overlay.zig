@@ -64,6 +64,15 @@
 //! says which layer and where in it (`LOWER`), so nothing is kept in
 //! memory and a position stays good.
 //!
+//! **Inode numbers** (`inoIn`), as Linux's overlayfs's with `xino`: the
+//! top layer's as they are, a lower layer's with the layer's index in
+//! their top byte, so that a file of the image and one of the state never
+//! have the same number on the overlay's one device (the mount's,
+//! `vfs.devOfSlot`). A file copied up is the top's, with the top's number;
+//! a directory keeps the image's (`dirMeta`: a merged directory has the
+//! topmost lower layer's number, and a link count of 1). A listing's
+//! entries (`numberEntry`) have the numbers `stat` gives.
+//!
 //! Every function here is called with a layer's own calls under it, which
 //! are deep on a kernel stack: frames are kept small (paths are slices of
 //! the caller's, or the heap's), and what is done after a layer answered
@@ -145,6 +154,7 @@ pub fn make(gpa: std.mem.Allocator, layers: []const *const vfs.Fs, locks: Locks,
 noinline fn fill(out: *vfs.Fs, o: *Overlay) void {
     out.* = .{
         .ctx = o,
+        .kind = "overlay",
         .lookup = lookup,
         .is_dir = isDir,
         .next = next,
@@ -342,6 +352,24 @@ fn handleOf(layer: usize, inner: u64) u64 {
     return inner | @as(u64, layer) << HANDLE_SHIFT;
 }
 
+/// The inode number `stat` gives what layer `layer` numbers `ino`: the top
+/// layer's as it is, a lower layer's with the layer's index in its top
+/// byte (as a handle's, `HANDLE_SHIFT`), so that no file of one layer has
+/// another's number. A lower layer's own numbers stay below 2^56 (EROFS's,
+/// a node's place; a node's address in memory, the initrd's, has the bits
+/// above the same for all). 0, no number, stays 0.
+pub fn inoIn(layer: usize, ino: u64) u64 {
+    if (layer == 0 or ino == 0) return ino;
+    return (ino & INNER) | @as(u64, layer) << HANDLE_SHIFT;
+}
+
+/// A node of layer `layer`, numbered as `inoIn` says.
+fn numbered(layer: usize, node: vfs.Node) vfs.Node {
+    var n = node;
+    if (layer != 0) n.ino = inoIn(layer, vfs.inoOf(&node));
+    return n;
+}
+
 /// `vfs.Fs.what`: the merged result, with the layer's handle marked as
 /// its (`handleOf`), and a file of a lower layer marked as one
 /// (`vfs.What.lower`: the VFS asks for its copy before it changes it).
@@ -378,7 +406,9 @@ fn nodeOf(ctx: *anyopaque, handle: u64, path: []const u8) ?vfs.Node {
 fn fileMeta(ctx: *anyopaque, handle: u64, out: *vfs.FileMeta) bool {
     const l = layerOf(of(ctx), handle) orelse return false;
     const f = l.file_meta orelse return false;
-    return f(l.ctx, handle & INNER, out);
+    if (!f(l.ctx, handle & INNER, out)) return false;
+    out.meta.ino = inoIn(@intCast(handle >> HANDLE_SHIFT), out.meta.ino);
+    return true;
 }
 
 /// The layer whose `path` is what is seen, or null if nothing is there;
@@ -430,11 +460,42 @@ fn ownerOf(ctx: *anyopaque, path: []const u8) ?[2]u32 {
     return m(l.ctx, path);
 }
 
+/// `vfs.Fs.meta_of`: the topmost layer's, its inode number as `inoIn`
+/// says; a directory's as `dirMeta` says.
 fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
+    const o = of(ctx);
     var f: Found = undefined;
-    const l = topOf(of(ctx), path, &f) orelse return false;
+    find(o, path, &.{}, false, &f);
+    const t = f.top orelse return false;
+    if (f.w.kind == .directory and o.count > 1) return dirMeta(o, path, out);
+    return metaIn(o, t, path, out);
+}
+
+/// What layer `i` keeps of `path`, numbered as `inoIn` says.
+fn metaIn(o: *const Overlay, i: usize, path: []const u8, out: *vfs.Meta) bool {
+    const l = o.layers[i];
     const m = l.meta_of orelse return false;
-    return m(l.ctx, path, out);
+    if (!m(l.ctx, path, out)) return false;
+    out.ino = inoIn(i, out.ino);
+    return true;
+}
+
+/// `metaOf` of the directory `path`, over all the layers, as overlayfs
+/// says it: the topmost layer's, but for a directory merged with a lower
+/// layer's, a link count of 1 (its subdirectories are not counted over
+/// the layers) and the inode number of the topmost lower layer's (the
+/// image's), so that a directory keeps its number when it is copied up.
+noinline fn dirMeta(o: *const Overlay, path: []const u8, out: *vfs.Meta) bool {
+    var f: Found = undefined;
+    find(o, path, &.{}, true, &f);
+    const t = f.top orelse return false;
+    if (!metaIn(o, t, path, out)) return false;
+    if (f.merged == 0) return true;
+    out.nlink = 1;
+    if (t != 0) return true;
+    var below: vfs.Meta = undefined;
+    out.ino = if (metaIn(o, @ctz(f.merged), path, &below)) below.ino else 0;
+    return true;
 }
 
 /// `vfs.Fs.next`: the top layer's entries, then each lower one's that no
@@ -448,7 +509,29 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
     const path = o.gpa.alloc(u8, PATH_MAX) catch return null;
     defer o.gpa.free(path);
     var e: vfs.DirEntry = undefined;
-    return if (nextIn(o, dir, bit(f.top.?) | f.merged, cookie, name_buf, path, &e)) e else null;
+    const layers = bit(f.top.?) | f.merged;
+    if (!nextIn(o, dir, layers, cookie, name_buf, path, &e)) return null;
+    numberEntry(o, dir, layers, cookie.*, path, &e);
+    return e;
+}
+
+/// The inode number of the entry `e` of `dir` that `next` found (at the
+/// position `cookie`, which says the layer), as `stat` gives it: a
+/// lower layer's as `inoIn` says; in a directory merged over several
+/// layers, a subdirectory's as `dirMeta` says (it may be merged too).
+/// `path` is room for a path.
+noinline fn numberEntry(o: *const Overlay, dir: []const u8, layers: u8, cookie: u64, path: []u8, e: *vfs.DirEntry) void {
+    const i: usize = if (cookie & LOWER == 0) 0 else @intCast((cookie >> HANDLE_SHIFT) & 0x3f);
+    if (e.kind != .directory or @popCount(layers) == 1) {
+        e.ino = inoIn(i, e.ino);
+        return;
+    }
+    var m: vfs.Meta = undefined;
+    const p = childPath(path, dir, e.name) orelse {
+        e.ino = inoIn(i, e.ino);
+        return;
+    };
+    e.ino = if (dirMeta(o, p, &m)) m.ino else 0;
 }
 
 /// `next` over the layers in `layers` (a bit each), into `out`; false at
@@ -1076,7 +1159,7 @@ noinline fn follow(o: *Overlay, layer: u8, path: []const u8, node: vfs.Node) ?vf
 
 fn nodeOfFollow(f: *Follow) vfs.Node {
     const ops = if (f.lower.ops.meta != null) &follow_ops else &follow_bare_ops;
-    return .{ .size = vfs.sizeOf(f.now()), .ctx = @intFromPtr(f), .ops = ops, .ino = vfs.inoOf(&f.lower) };
+    return .{ .size = vfs.sizeOf(f.now()), .ctx = @intFromPtr(f), .ops = ops, .ino = inoIn(f.layer, vfs.inoOf(&f.lower)) };
 }
 
 /// The descriptors open on the file `ino` of lower layer `layer`, which
@@ -1255,7 +1338,14 @@ fn sync(ctx: *anyopaque) vfs.Error!void {
     return f(top.ctx);
 }
 
+/// Linux's overlayfs's `f_type`.
+pub const MAGIC: i64 = 0x794c7630;
+
+/// `vfs.Fs.statfs`: the top layer's numbers (what can still be written,
+/// none for a top in memory), with overlayfs's type, as Linux's says.
 fn statfs(ctx: *anyopaque, out: *vfs.Space) void {
     const top = topFs(of(ctx));
+    out.* = .{ .magic = MAGIC, .block_size = 4096, .blocks = 0, .free = 0, .available = 0, .files = 0, .free_files = 0, .read_only = top.create == null };
     if (top.statfs) |f| f(top.ctx, out);
+    out.magic = MAGIC;
 }

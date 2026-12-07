@@ -689,8 +689,8 @@ Specification, and OpenZFS `include/sys/spa.h`, `txg.h`,
 The state volume lies over the whole tree, as Linux's overlayfs lays an
 upper directory over lower ones, so that `dpkg` and `apt` write Debian's
 tree to the state volume and the image stays read-only. Worked out and
-decided on 2026-12-07; built since FS-5 and FS-34, but for what `stat`
-says across the layers (FS-35), under its own heading below.
+decided on 2026-12-07; built since FS-5, FS-34 and FS-35, under its own
+heading below.
 
 **Where.** A filesystem type of its own, `fs/overlay.zig`: a `vfs.Fs`
 over an ordered list of layers (up to 4), the top one writable (myfs; a
@@ -812,11 +812,40 @@ Linux. Two names the image gives one file are one record: a descriptor
 opened by either follows the first copy-up of either (Linux breaks such
 links on copy-up as well, without its `index` feature).
 
-**Not yet: what `stat` says** (FS-35). A file's inode number changes
-when it is copied up; a directory keeps the image's. The overlay is to
-have a device number of its own, and a lower layer's inode numbers told
-apart from the state's by their top bits. Today a file of the image and
-one of the state can have the same device and inode.
+**What `stat` says.** The overlay is one device, as every mount is (a
+device number to each, below), and its numbers are Linux's overlayfs's
+with `xino`: the state's inode numbers as they are, a lower layer's with
+the layer's index in their top byte (`overlay.inoIn`; a layer's own
+numbers stay below 2^56: EROFS's are a node's place), so that a file of
+the image and one of the state never have the same device and inode,
+which `tar`, `cp -a`, `du` and the dynamic loader would take for one
+file. Decided 2026-12-07: a file's inode number changes when it is copied
+up, as Linux's does across two filesystems (the copy is the state's
+file); a directory keeps the image's: a directory merged over the layers
+has the topmost lower layer's number (the one it was copied from) and a
+link count of 1, as overlayfs gives one, whose subdirectories are not
+counted over the layers. A listing's entries have the numbers `stat`
+gives (`d_ino`; a subdirectory of a merged directory is asked of the
+layers for its own, one look more an entry that is a directory).
+`statfs` gives the state's numbers (what can still be written) with
+overlayfs's type, `0x794c7630`.
+
+**A device for each mount.** Every mount of the VFS is an anonymous
+device (major 0, as Linux gives a filesystem with no device of its own),
+minor 32 and up by its place in the mount table (`vfs.devOfSlot`); the
+VFS writes it into the nodes and metadata it hands out (`Node.dev`,
+`Meta.dev`), so that `fstat` of an open file says its mount's too. The
+kernel's own filesystems, which are no mounts of the VFS's, have fixed
+ones below (`procfs.pseudo_mounts`: `/proc` 0:20, `/sys` 0:21,
+`/sys/fs/cgroup` 0:22, `/dev` 0:23, `/dev/pts` 0:24, devpts's usual
+one). A mount point's device is not its parent's, which is what `find
+-xdev` and `mountpoint` go by. What a filesystem numbers not (a
+directory, link or FIFO in memory, a file of `/proc`) is numbered by a
+hash of its path, the same in `stat` and in a listing. `/proc/mounts`
+and `/proc/self/mountinfo` are made from the mount table
+(`vfs.eachMount`: each mount's type, device and parent) and the
+kernel's own filesystems.
+
 
 **Tested** on the host (`tests/host/overlay_test.zig`) with an EROFS
 image made in memory under a myfs volume on a disk in memory: seeded
@@ -841,9 +870,18 @@ named) opened under an overlay of its own, which shows the image's file
 or the whole copy; the VFS's walk and cache of names keeping the mark;
 names taken away, made again and renamed over; directories copied up
 with the image's metadata, removed and made again, and refused a rename;
-a listing's positions; handles; and three layers, with a whiteout and an
-opaque directory in the middle one. In QEMU, `image_cases.overlayCase`
-lays a myfs in memory over the initrd (a file of it written under an open
-node and a mapping's, one given a mode), and the `image` scenario does
-the same on the disk across a restart, with copies of every kind
-(`testing.md`).
+a listing's positions; handles; three layers, with a whiteout and an
+opaque directory in the middle one, and each layer's inode numbers told
+apart; and the whole tree walked, each name listed with the number
+`stat` gives it and none twice, a directory's number kept when it is
+copied up. In QEMU, `image_cases.overlayCase` lays a myfs in memory over
+the initrd (a file of it written under an open node and a mapping's, one
+given a mode; its device and its layers' numbers checked too), and the
+`image` scenario does the same on the disk across a restart, with copies
+of every kind (`testing.md`). `/test/inodes` walks the whole tree from `/` (`/proc`,
+`/sys` and `/dev` with it): no two names of files with one name each, or
+of directories, with one device and inode; every listed number the one
+`lstat` gives (`.` and `..` too); each mount point a device of its own,
+as `/proc/self/mountinfo` says. And busybox's `tar`, `cp -a` and `du`
+take two names of one file for one, and its `find -xdev` stays on its
+device (`tests/compat/busybox.sh`).

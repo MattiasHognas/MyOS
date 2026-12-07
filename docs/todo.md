@@ -16,7 +16,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- The state over the whole tree (FS-41, FS-35)
+- The state over the whole tree (FS-41)
 - Environment variables that last (PROG-15)
 - Debian's first tree, and `dpkg` and `apt` on it (PROG-9, PROG-1)
 - The minimal ISO (PROG-10)
@@ -201,7 +201,7 @@ Next free id: IO-18
 
 ## Storage and filesystems
 
-Next free id: FS-48
+Next free id: FS-51
 
 *Planned*
 
@@ -294,23 +294,25 @@ Next free id: FS-48
   - *Done when*: the numbers before and after are in
     [development](development.md), and whatever the overlay costs past
     a look in the cache of names is a task or is gone.
-- [ ] **FS-35 What `stat` says across the layers**: a device number for each
-  mount (every file says `st_dev` 1 today, so a file of the image and
-  one of the state can have the same device and inode, which `tar`,
-  `cp -a`, `du` and the dynamic loader take for one file); a lower
-  layer's inode numbers told apart by their top bits; a merged directory
-  with a link count of 1 and the image's inode number; `statfs` with the
-  state's numbers and overlayfs's type; `/proc/mounts` and
-  `/proc/self/mountinfo` made from the mount table (a fixed text today;
-  this takes FS-19's part of it).
-  - Decided 2026-12-07: a file's inode number changes when it is copied
-    up, as Linux's across two filesystems; a directory's does not.
-  - *Done when*: no two files anywhere have the same
-    device and inode, `find`, `du` and `cp -a` from busybox walk a
-    merged tree right, and `/proc/mounts` lists what is mounted.
 
 *When needed*
 
+- [ ] **FS-48 Inode numbers that are no kernel addresses**: a file of the
+  initrd (`tarfs.zig`: where its data is), of `/tmp` (`tmpfs.zig`: its
+  `File`) and a memory file are numbered by their place in the kernel's
+  memory (`vfs.inoOf`: `Node.ctx`), which `stat` and `getdents64` show to
+  every program, and which tells where the kernel is (its address is
+  randomized). Numbers given out in order instead (as Linux's tmpfs
+  does, `get_next_ino`), the same for every name of a file.
+  - *Done when*: no number `stat` or a listing gives is an address of
+    the kernel's, and two names of one file of `/tmp` still have one.
+- [ ] **FS-49 What `stat` says, the rest**: `/proc/<pid>/maps` gives
+  `00:00 0` for a mapped file's device and inode where Linux gives them;
+  `fstat` of an open `/dev/random` says `/dev/urandom`'s numbers, and of
+  an open file of `/proc` a number of its own, not the one `stat` of its
+  path gives (neither keeps its path); a mount point with a space or a
+  tab in its path is not written as Linux writes it in `/proc/mounts`
+  (`\040`).
 - [ ] **FS-40 Devices on a myfs volume through the VFS, whiteouts among
   them**: `myfsfs.zig` answers a character or block device with
   `What.kind` `.other` (a whiteout too, with `whiteout` set), for which
@@ -320,6 +322,14 @@ Next free id: FS-48
   itself gives them so (`Volume.lookup`, `readDir`); nothing needs them
   through the VFS while the overlay (`fs/overlay.zig`) is what reads a
   layer.
+- [ ] **FS-50 A disk's own device number for what is mounted from it**:
+  every mount is an anonymous device (major 0), a volume on a disk too,
+  where Linux gives a file of one its block device's number (`st_dev`
+  the `st_rdev` of `/dev/<name>`, and the same in
+  `/proc/self/mountinfo`), which is how `df`, `findmnt` and `lsblk` find
+  a file's disk. `dpkg` and `apt` only compare two files' devices
+  (looked up in their sources, 2026-12-08). Wanted when a program that
+  goes from a file to its disk is.
 - [ ] **FS-42 A myfs below the overlay's top**: a listing's position
   holds a lower layer's own in 56 bits (`LOWER` in `fs/overlay.zig`),
   which EROFS's byte offsets fit and myfs's 62-bit ones do not: a myfs
@@ -435,8 +445,6 @@ Next free id: FS-48
   (the reader reads them; the VFS has no nodes for them outside `/dev`),
   and `EIO` rather than `ENOENT` for a file of a damaged or compressed
   image.
-- [ ] **FS-19 Mounted volumes in `/proc/mounts` and `/proc/self/mountinfo`**
-  (FAT32's are missing; `statfs` reports them).
 - [ ] **FS-20 `umount2` as Linux's**: `EBUSY` for a working directory or an open
   directory on the volume (only open files make it busy today), and
   `MNT_DETACH`.

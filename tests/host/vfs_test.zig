@@ -547,3 +547,44 @@ fn exists(path: []const u8) bool {
     vfs.release(&node);
     return true;
 }
+
+/// A filesystem in a mount listing, for `eachMount`.
+const Lines = struct {
+    text: std.ArrayList(u8) = .empty,
+
+    fn add(l: *Lines, m: *const vfs.MountLine) error{OutOfMemory}!void {
+        try l.text.print(std.testing.allocator, "{d}<{d} {s} {s} {d}{s};", .{ m.id, m.parent, m.path, m.kind, m.dev, if (m.read_only) " ro" else "" });
+    }
+};
+
+test "VFS: a device number for each mount, on what it hands out, and the mounts listed" {
+    vfs.unmountAll();
+    defer vfs.unmountAll();
+    var root: ListFs = .{ .files = &.{ "/etc/motd", "/tmp/shadowed" } };
+    var tmp: ListFs = .{ .files = &.{"/note"} };
+    var deep: ListFs = .{ .files = &.{"/note"} };
+    var root_fs = root.fs();
+    root_fs.kind = "tarfs";
+    var tmp_fs = tmp.fs();
+    tmp_fs.kind = "tmpfs";
+    vfs.mountRoot(root_fs);
+    try vfs.mount("/tmp/deep", deep.fs());
+    try vfs.mount("/tmp", tmp_fs);
+    const motd = vfs.lookup("/etc/motd").?;
+    const note = vfs.lookup("/tmp/note").?;
+    const deep_note = vfs.lookup("/tmp/deep/note").?;
+    // Each mount's own, none 0, and what a path is in says the same.
+    try std.testing.expect(motd.dev != 0 and note.dev != 0 and deep_note.dev != 0);
+    try std.testing.expect(motd.dev != note.dev and note.dev != deep_note.dev and motd.dev != deep_note.dev);
+    try std.testing.expectEqual(motd.dev, vfs.devAt("/etc"));
+    try std.testing.expectEqual(note.dev, vfs.devAt("/tmp"));
+    try std.testing.expectEqual(deep_note.dev, vfs.devAt("/tmp/deep/x"));
+    try std.testing.expectEqual(vfs.devOfSlot(0), motd.dev);
+    // Anonymous numbers (major 0) above the kernel's own filesystems'.
+    try std.testing.expect(motd.dev >= vfs.FIRST_MOUNT_MINOR and motd.dev < 256);
+    // The table, a mount before those in it, each with the one it is in.
+    var lines: Lines = .{};
+    defer lines.text.deinit(std.testing.allocator);
+    try vfs.eachMount(&lines, Lines.add);
+    try std.testing.expectEqualStrings("1<0 / tarfs 32 ro;3<1 /tmp tmpfs 34 ro;2<3 /tmp/deep none 33 ro;", lines.text.items);
+}

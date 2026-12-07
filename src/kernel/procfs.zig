@@ -16,7 +16,9 @@
 //!   /proc/syscalls, /proc/lockstat, /proc/<pid>/schedstat
 //!                        the always-on counters (`stats.zig`)
 //!
-//!   /proc/<pid>/mountinfo  the filesystems, as Linux lists them
+//!   /proc/<pid>/mountinfo, /proc/mounts
+//!                          the filesystems, as Linux lists them: the
+//!                          VFS's mounts and the kernel's own (`mountsText`)
 //!   /proc/<pid>/cgroup     "0::/": the one control group, at the root
 //!
 //!   /proc/stat               the machine's counters and what the CPUs did
@@ -56,6 +58,7 @@ const stats = @import("stats.zig");
 const clock = @import("clock.zig");
 const cpu = @import("../arch/x86_64/cpu.zig");
 const percpu = @import("../arch/x86_64/percpu.zig");
+const vfs = @import("vfs.zig");
 
 /// The files of `/proc` (and the few of `/sys` and `/etc`) the kernel makes.
 pub const File = enum {
@@ -232,15 +235,97 @@ pub fn findProc(path: []const u8) ?union(enum) { none, directory, file: File } {
 /// magic number: Linux's for `/proc`, `/sys` and the control groups; the
 /// one in memory for everything else.
 pub fn fsMagic(path: []const u8) i64 {
-    const under = struct {
-        fn f(p: []const u8, dir: []const u8) bool {
-            return std.mem.eql(u8, p, dir) or (std.mem.startsWith(u8, p, dir) and p.len > dir.len and p[dir.len] == '/');
+    const m = pseudoMountOf(path) orelse return 0x01021994; // TMPFS_MAGIC
+    return m.magic;
+}
+
+/// A filesystem of the kernel's own, which is no mount of the VFS's
+/// (`syscall.named` makes what is in it), as `/proc/mounts` lists it and
+/// `stat` gives its device.
+pub const PseudoMount = struct {
+    path: []const u8,
+    kind: []const u8,
+    /// Its device number: an anonymous one (major 0), below those of the
+    /// VFS's mounts (`vfs.FIRST_MOUNT_MINOR`).
+    dev: u32,
+    magic: i64,
+    read_only: bool,
+    /// Its place in `pseudo_mounts` of the mount its mount point is in;
+    /// null: the root's.
+    parent: ?u8 = null,
+};
+
+/// Devpts's device, Linux's usual one: glibc's `ttyname` compares a
+/// slave's (`fstat`) with its `/dev/pts/<n>`'s (`stat`).
+pub const DEVPTS_DEV = 0x18;
+
+/// The kernel's own filesystems, a mount point before what is mounted in
+/// it. Their ids in `/proc/self/mountinfo` are `PSEUDO_ID` and up.
+pub const pseudo_mounts = [_]PseudoMount{
+    .{ .path = "/proc", .kind = "proc", .dev = 20, .magic = 0x9fa0, .read_only = false }, // PROC_SUPER_MAGIC
+    .{ .path = "/sys", .kind = "sysfs", .dev = 21, .magic = 0x62656572, .read_only = true }, // SYSFS_MAGIC
+    .{ .path = "/sys/fs/cgroup", .kind = "cgroup2", .dev = 22, .magic = 0x63677270, .read_only = true, .parent = 1 }, // CGROUP2_SUPER_MAGIC
+    .{ .path = "/dev", .kind = "devtmpfs", .dev = 23, .magic = 0x01021994, .read_only = false }, // TMPFS_MAGIC
+    .{ .path = "/dev/pts", .kind = "devpts", .dev = DEVPTS_DEV, .magic = 0x1cd1, .read_only = false, .parent = 3 }, // DEVPTS_SUPER_MAGIC
+};
+
+/// The id of `pseudo_mounts[0]` in `/proc/self/mountinfo`: past those of
+/// the VFS's mounts (`vfs.MountLine.id`).
+const PSEUDO_ID = 20;
+
+/// The kernel's own filesystem `path` (absolute, normalized) is in, if
+/// it is in one: the deepest whose mount point it is at or below.
+pub fn pseudoMountOf(path: []const u8) ?*const PseudoMount {
+    var found: ?*const PseudoMount = null;
+    for (&pseudo_mounts) |*m| {
+        const under = std.mem.startsWith(u8, path, m.path) and (path.len == m.path.len or path[m.path.len] == '/');
+        if (under and (found == null or m.path.len > found.?.path.len)) found = m;
+    }
+    return found;
+}
+
+/// The device `stat` gives what `path` names, if it is in one of the
+/// kernel's own filesystems (`pseudo_mounts`).
+pub fn pseudoDev(path: []const u8) ?u32 {
+    const m = pseudoMountOf(path) orelse return null;
+    return m.dev;
+}
+
+/// `/proc/mounts` (`info` false) or `/proc/self/mountinfo` (true): the
+/// VFS's mounts (`vfs.eachMount`), then the kernel's own filesystems, in
+/// Linux's formats.
+noinline fn mountsText(info: bool) error{OutOfMemory}![]u8 {
+    const Out = struct {
+        list: std.ArrayList(u8) = .empty,
+        info: bool,
+        /// The root's id, which the kernel's own are mounted in.
+        root: u32 = 0,
+
+        fn line(o: *@This(), id: u32, parent: u32, dev: u32, path: []const u8, kind: []const u8, device: []const u8, read_only: bool) error{OutOfMemory}!void {
+            const mode = if (read_only) "ro" else "rw";
+            var source_buf: [64]u8 = undefined;
+            const source = if (device.len == 0) kind else std.fmt.bufPrint(&source_buf, "/dev/{s}", .{device}) catch kind;
+            if (o.info) {
+                // id parent major:minor root mount-point options - type source super-options
+                try o.list.print(heap.allocator, "{d} {d} {d}:{d} / {s} {s},relatime - {s} {s} {s}\n", .{ id, parent, dev >> 8, dev & 0xff, path, mode, kind, source, mode });
+            } else {
+                try o.list.print(heap.allocator, "{s} {s} {s} {s},relatime 0 0\n", .{ source, path, kind, mode });
+            }
         }
-    }.f;
-    if (under(path, "/sys/fs/cgroup")) return 0x63677270; // CGROUP2_SUPER_MAGIC
-    if (under(path, "/sys")) return 0x62656572; // SYSFS_MAGIC
-    if (under(path, "/proc")) return 0x9fa0; // PROC_SUPER_MAGIC
-    return 0x01021994; // TMPFS_MAGIC
+
+        fn mount(o: *@This(), m: *const vfs.MountLine) error{OutOfMemory}!void {
+            if (m.path.len == 1) o.root = m.id;
+            return o.line(m.id, m.parent, m.dev, m.path, m.kind, m.device, m.read_only);
+        }
+    };
+    var out: Out = .{ .info = info };
+    errdefer out.list.deinit(heap.allocator);
+    try vfs.eachMount(&out, Out.mount);
+    for (pseudo_mounts, 0..) |m, i| {
+        const parent = if (m.parent) |p| PSEUDO_ID + p else out.root;
+        try out.line(@intCast(PSEUDO_ID + i), parent, m.dev, m.path, m.kind, "", m.read_only);
+    }
+    return out.list.toOwnedSlice(heap.allocator);
 }
 
 /// The text of `file` for the process `p`, in memory the caller frees with
@@ -467,7 +552,7 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
             };
             return std.fmt.allocPrint(heap.allocator, "{d} {d} 0 0 0 {d} 0\n", .{ size_pages, p.pages, p.pages });
         },
-        .mounts => return heap.allocator.dupe(u8, "initrd / tarfs ro,relatime 0 0\ntmpfs /tmp tmpfs rw,relatime 0 0\nproc /proc proc rw,relatime 0 0\nsysfs /sys sysfs ro,relatime 0 0\ncgroup2 /sys/fs/cgroup cgroup2 ro,relatime 0 0\ndevtmpfs /dev devtmpfs rw,relatime 0 0\n"),
+        .mounts => return mountsText(false),
         .system_stat => return statText(),
         .sys_ostype => return heap.allocator.dupe(u8, "Linux\n"),
         .sys_osrelease => return heap.allocator.dupe(u8, "6.1.0-myos\n"),
@@ -488,15 +573,7 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
             var buf: [24]u8 = undefined;
             return heap.allocator.dupe(u8, cpuinfo.rangeList(&buf, percpu.count()));
         },
-        .mountinfo => return heap.allocator.dupe(u8,
-            \\1 0 0:1 / / ro,relatime - tarfs initrd ro
-            \\2 1 0:2 / /tmp rw,relatime - tmpfs tmpfs rw
-            \\3 1 0:3 / /proc rw,relatime - proc proc rw
-            \\4 1 0:4 / /sys ro,relatime - sysfs sysfs ro
-            \\5 4 0:5 / /sys/fs/cgroup ro,relatime - cgroup2 cgroup2 ro
-            \\6 1 0:6 / /dev rw,relatime - devtmpfs devtmpfs rw
-            \\
-        ),
+        .mountinfo => return mountsText(true),
         .cgroup => return heap.allocator.dupe(u8, "0::/\n"),
         .schedstat => {
             const t = proc.schedTotals(p);

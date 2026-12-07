@@ -143,6 +143,7 @@ pub fn init() vfs.Fs {
     fs = .{ .gpa = heap.allocator, .blocks_max = pmm.totalPages() / 2 };
     return .{
         .ctx = undefined,
+        .kind = "tmpfs",
         .lookup = lookup,
         .is_dir = isDirectory,
         .next = next,
@@ -235,7 +236,7 @@ fn next(_: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.DirEn
         .file => .file,
         .fifo => .fifo,
         .symlink => .symlink,
-    } };
+    }, .ino = if (entry.file) |f| @intFromPtr(f) else 0 }; // a file's, as `stat` gives it (`vfs.inoOf`)
 }
 
 fn create(_: *anyopaque, path: []const u8) vfs.Error!vfs.Node {
