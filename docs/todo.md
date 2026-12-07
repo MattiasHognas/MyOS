@@ -17,7 +17,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - A path walked once a system call (FS-6)
-- The state over the whole tree (FS-33, PROG-13, FS-5, FS-34, FS-35)
+- The state over the whole tree (PROG-13, FS-5, FS-34, FS-35)
 - Debian's first tree, and `dpkg` and `apt` on it (PROG-9, PROG-1)
 - The minimal ISO (PROG-10)
 - What a Debian userland makes dear: a library's pages shared, and installs as fast as on ext4 (IO-9, FS-7, FS-2)
@@ -294,26 +294,6 @@ Next free id: FS-36
   - *Done when*: every file of a `mkfs.erofs -zlz4` and `-zlz4hc` image
     of the test tree reads back as its source, by `read` and through a
     mapping, and a damaged compressed block gives `EIO`.
-- [ ] **FS-33 myfs: whiteouts, opaque directories and files with no name**:
-  what the state needs to lie over the image
-  ([the design](filesystem.md#the-state-over-the-whole-tree-the-design)),
-  in myfs alone and with nothing else changed. A directory entry of the
-  type `DT_WHT` with no inode; an inode flag for an opaque directory;
-  both under one incompatible feature set when the first is written
-  (`format.zig`). In `volume.zig`, each one operation: a file made with
-  no name (on the orphan list) and linked into place later, also over a
-  whiteout and leaving one at another name; a whiteout put where a name
-  is, a directory of nothing but whiteouts included; rename leaving a
-  whiteout; rmdir leaving one; mkdir over one, opaque. `check.zig`
-  (`fsck-myfs`) knows them; `myfsfs.zig` offers them as optional calls of
-  `vfs.Fs`; a volume mounted alone shows a whiteout as a character
-  device 0/0.
-  - *Done when*: `tests/host/myfs_test.zig` plays them against its
-    model with the volume closed and opened in between, `fsck-myfs`
-    passes such volumes and catches a broken one, `tools/crash-replay
-    --myfs` finds each operation whole or not there, a volume without
-    them still mounts where the feature is not known (it is not set),
-    and every case of today passes unchanged.
 - [ ] **FS-5 The state over the image as overlayfs has it**: `fs/overlay.zig`,
   a filesystem over a list of layers, mounted once at `/` in place of
   `fs/subtree.zig`'s four mounts
@@ -335,7 +315,7 @@ Next free id: FS-36
     tree is there or where Debian has none; and a file of `/etc` the
     kernel makes up today (`/etc/resolv.conf`, NET-15) gives way to a
     real one. The other decisions of that day are in the design.
-  - *Needs* FS-33, PROG-13. *Done when*: under `/usr`, `/etc` and the
+  - *Needs* PROG-13. *Done when*: under `/usr`, `/etc` and the
     rest a name of the image can be removed, made again, and renamed
     over, a directory of it removed and made again empty, a file made
     in a directory only the image has, and all of it is as it was left
@@ -399,6 +379,17 @@ Next free id: FS-36
 
 *When needed*
 
+- [ ] **FS-? Devices on a myfs volume through the VFS, whiteouts among
+  them**: `myfsfs.zig` answers a character or block device with
+  `What.kind` `.other` (a whiteout too, with `whiteout` set), for which
+  the VFS has no node, and its listings skip them: a program sees no
+  device there, where Linux shows a whiteout of an upper directory as a
+  character device 0/0 (`stat`, `readdir` with `DT_CHR`, `unlink`). myfs
+  itself gives them so (`Volume.lookup`, `readDir`); nothing needs them
+  through the VFS while the overlay (FS-5) is what reads a layer. And
+  `fs/subtree.zig` takes `.other` in its upper filesystem for "ask the
+  lower one": once nothing but the overlay lays the state over the
+  image, that goes with it (2026-12-07).
 - [ ] **FS-28 Partitions named by UUID** as well as by label
   (`root=UUID=`, `state=UUID=`: `fs/sysdisk.zig`), when two disks carry
   the same labels (taken out of FS-5, 2026-12-07).

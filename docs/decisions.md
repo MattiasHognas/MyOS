@@ -276,6 +276,25 @@ A decision that is changed is changed here too, with the date and why.
   before the cache is asked. What `stat` says beyond the kind (size,
   times) stays the filesystem's, from its node: an inode cache is the
   filesystems' own task.
+- **myfs's whiteouts and opaque directories are its own format, not
+  overlayfs's** (2026-12-07): myfs has no extended attributes, so a
+  whiteout is a directory entry of the type `DT_WHT` with inode 0 (as
+  BSD's UFS keeps whiteouts for its union mounts, there with inode 1), and
+  an opaque directory a flag in its inode; both under one incompatible
+  feature, set lazily by the first one written, so that a volume without
+  them still opens where the feature is not known. A whiteout counts in
+  its directory's size like any entry (so the check's rule, the size is
+  the entries, stays one rule, and `rmdir` of a directory holding
+  whiteouts is `ENOTEMPTY`, as overlayfs's upper directory is); the
+  operations for a layer take a directory of whiteouts only as empty.
+  Mounted alone, myfs gives a whiteout as a character device 0/0, as
+  Linux shows overlayfs's. Each operation a layer needs (a whiteout put,
+  `rename` and `rmdir` leaving one, `mkdir` opaque, a file made with no
+  name and linked into place, with a whiteout at a second name) is one
+  of myfs's operations, so whole or not there after a crash: overlayfs
+  needs a work directory and renames to get there, myfs a transaction.
+  The VFS's `What` carries `whiteout` and `opaque_dir` for the overlay;
+  the VFS itself goes by `kind` alone (`.other` for a whiteout).
 
 ## Network
 

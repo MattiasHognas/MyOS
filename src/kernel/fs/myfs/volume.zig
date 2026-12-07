@@ -118,19 +118,28 @@ pub const FormatOptions = struct {
     blocks: ?u64 = null,
 };
 
-/// A name looked up: the inode it names and its type.
+/// A name looked up: the inode it names and its type. A whiteout
+/// (`whiteout`) names no inode (`ino` 0) and has the type it shows as,
+/// a character device (`format.Dirent.WHITEOUT_TYPE`); a call given inode
+/// 0 finds nothing there.
 pub const Entry = struct {
     ino: u64,
     type: FileType,
+    whiteout: bool = false,
 };
 
-/// A directory entry listed.
+/// A directory entry listed (a whiteout as in `Entry`).
 pub const DirEntry = struct {
     /// In the buffer given.
     name: []const u8,
     ino: u64,
     type: FileType,
+    whiteout: bool = false,
 };
+
+/// A name in a directory, for the operations that take two
+/// (`linkUnnamed`'s whiteout).
+pub const At = struct { dir: u64, name: []const u8 };
 
 /// What `setAttr` changes; null fields stay.
 pub const Attr = struct {
@@ -643,6 +652,8 @@ pub const Volume = struct {
     }
 
     noinline fn dirInode(v: *Volume, dir: u64, out: *Inode) Error!void {
+        // 0: what a whiteout names, which shows as a device.
+        if (dir == 0) return error.NotDirectory;
         try v.getInode(dir, out);
         if (out.fileType() != .directory) return error.NotDirectory;
     }
@@ -658,7 +669,7 @@ pub const Volume = struct {
         if (!format.validName(name)) return error.InvalidName;
     }
 
-    const Found = struct { pos: u64, ino: u64, type: FileType };
+    const Found = struct { pos: u64, ino: u64, type: FileType, whiteout: bool = false };
 
     /// The entry `name` of directory `dir`, by walking the positions its
     /// hash allows (at most `POS_SLOTS` entries, in practice one).
@@ -669,9 +680,28 @@ pub const Volume = struct {
             const f = (try v.tree.findGE(key)) orelse return null;
             if (f.key.ino != dir or f.key.kind != @backingInt(Kind.dirent) or f.key.off >= base + format.POS_SLOTS) return null;
             const d = try format.Dirent.decode(f.value, &v.sb.hash_key, f.key.off);
-            if (std.mem.eql(u8, d.name, name)) return .{ .pos = f.key.off, .ino = d.ino, .type = d.type };
+            if (std.mem.eql(u8, d.name, name)) return .{ .pos = f.key.off, .ino = d.ino, .type = d.type, .whiteout = d.whiteout };
             key = f.key.next() orelse return null;
         }
+    }
+
+    /// Whether directory `dir` holds nothing but whiteouts (or nothing).
+    noinline fn onlyWhiteouts(v: *Volume, dir: u64, size: u64) Error!bool {
+        if (size == 0) return true;
+        var key: Key = .{ .ino = dir, .kind = @backingInt(Kind.dirent), .off = 0 };
+        while (true) {
+            const f = (try v.tree.findGE(key)) orelse return true;
+            if (f.key.ino != dir or f.key.kind != @backingInt(Kind.dirent)) return true;
+            const d = try format.Dirent.decode(f.value, &v.sb.hash_key, f.key.off);
+            if (!d.whiteout) return false;
+            key = f.key.next() orelse return true;
+        }
+    }
+
+    /// The keys of directory `dir`'s inode and entries, for what removing
+    /// them costs (`Tree.removalCost`).
+    fn dirKeys(dir: u64) [2]Key {
+        return .{ inodeKey(dir), .{ .ino = dir, .kind = @backingInt(Kind.dirent), .off = std.math.maxInt(u64) } };
     }
 
     /// The first free position for `name` in `dir`.
@@ -692,6 +722,23 @@ pub const Volume = struct {
         d.encode(&b);
         try v.tree.put(.{ .ino = dir, .kind = @backingInt(Kind.dirent), .off = pos }, b[0..format.Dirent.size(name.len)]);
         v.changed = true;
+    }
+
+    /// A whiteout `name` at position `pos` of `dir` (in place of what is
+    /// there, if anything), and the feature for it.
+    noinline fn putWhiteout(v: *Volume, dir: u64, pos: u64, name: []const u8) Error!void {
+        var b: [format.Dirent.HEADER + format.NAME_MAX]u8 = undefined;
+        const d: format.Dirent = .{ .ino = 0, .type = format.Dirent.WHITEOUT_TYPE, .name = name, .whiteout = true };
+        d.encode(&b);
+        v.sb.incompat |= format.INCOMPAT_WHITEOUTS;
+        try v.tree.put(.{ .ino = dir, .kind = @backingInt(Kind.dirent), .off = pos }, b[0..format.Dirent.size(name.len)]);
+        v.changed = true;
+    }
+
+    /// The entry `f` (as found) put at `pos` of `dir` under `name`.
+    fn putFound(v: *Volume, dir: u64, pos: u64, f: Found, name: []const u8) Error!void {
+        if (f.whiteout) return v.putWhiteout(dir, pos, name);
+        return v.putEntry(dir, pos, f.ino, f.type, name);
     }
 
     noinline fn deleteItem(v: *Volume, key: Key) Error!void {
@@ -721,7 +768,7 @@ pub const Volume = struct {
         try v.mustBeDir(dir);
         try checkName(name);
         const f = (try v.findEntry(dir, name)) orelse return null;
-        return .{ .ino = f.ino, .type = f.type };
+        return .{ .ino = f.ino, .type = f.type, .whiteout = f.whiteout };
     }
 
     /// The entry of directory `dir` after the place `cookie` stands for
@@ -738,7 +785,7 @@ pub const Volume = struct {
         const d = try format.Dirent.decode(f.value, &v.sb.hash_key, f.key.off);
         @memcpy(name_buf[0..d.name.len], d.name);
         cookie.* = f.key.off + 1;
-        return .{ .name = name_buf[0..d.name.len], .ino = d.ino, .type = d.type };
+        return .{ .name = name_buf[0..d.name.len], .ino = d.ino, .type = d.type, .whiteout = d.whiteout };
     }
 
     /// The target of the symbolic link `ino`, copied into `buf` as far as
@@ -754,7 +801,8 @@ pub const Volume = struct {
     }
 
     /// The inode `path` names (absolute, normalized, within the volume:
-    /// "/" is the root), walking directories; links are not followed.
+    /// "/" is the root), walking directories; links are not followed. 0
+    /// for a whiteout, which shows as a device: `NotDirectory` under it.
     pub fn resolve(v: *Volume, path: []const u8) Error!u64 {
         if (path.len == 0 or path[0] != '/') return error.NotFound;
         var ino = format.ROOT_INO;
@@ -788,12 +836,22 @@ pub const Volume = struct {
         rdev: u64 = 0,
     };
 
-    /// Checks for adding `name` to `dir`, which must not have it.
-    noinline fn checkNew(v: *Volume, dir: u64, name: []const u8, d: *Inode) Error!void {
+    /// Checks for adding `name` to `dir`, which must not have it, or have
+    /// a whiteout there (which the new name replaces): the whiteout's
+    /// position, if so.
+    noinline fn checkNew(v: *Volume, dir: u64, name: []const u8, d: *Inode) Error!?u64 {
         try v.writable();
         try v.dirInode(dir, d);
         try checkName(name);
-        if (try v.findEntry(dir, name) != null) return error.Exists;
+        const e = (try v.findEntry(dir, name)) orelse return null;
+        if (!e.whiteout) return error.Exists;
+        return e.pos;
+    }
+
+    /// Where a new name goes: a whiteout's place (`over`), or the first
+    /// free position for it.
+    fn newPos(v: *Volume, dir: u64, name: []const u8, over: ?u64) Error!u64 {
+        return over orelse v.freePos(dir, name);
     }
 
     /// Make a file of any type but a directory or a link (`New.type`) named
@@ -801,15 +859,15 @@ pub const Volume = struct {
     pub fn create(v: *Volume, dir: u64, name: []const u8, new: New) Error!u64 {
         if (new.type == .directory or new.type == .symlink) return error.Invalid;
         var d: Inode = undefined;
-        try v.checkNew(dir, name, &d);
+        const over = try v.checkNew(dir, name, &d);
         if (v.next_ino > format.MAX_INO) return error.NoSpace;
         try v.reserve(3, 0, false);
-        const pos = try v.freePos(dir, name);
+        const pos = try v.newPos(dir, name, over);
         const ino = v.next_ino;
         const i = v.newInode(new.type, new.mode, new.uid, new.gid);
         var node = i;
         if (new.type == .char_device or new.type == .block_device) node.rdev = new.rdev;
-        v.addNew(dir, &d, pos, ino, node, name) catch |e| return v.fail(e);
+        v.addNew(dir, &d, pos, over != null, ino, node, name) catch |e| return v.fail(e);
         return ino;
     }
 
@@ -826,32 +884,48 @@ pub const Volume = struct {
         };
     }
 
-    /// Put a new inode and its entry in `dir`, and count it in `dir`.
-    fn addNew(v: *Volume, dir: u64, d: *Inode, pos: u64, ino: u64, i: Inode, name: []const u8) Error!void {
+    /// Put a new inode and its entry in `dir`, and count it in `dir`
+    /// unless it takes a whiteout's place (`over`).
+    fn addNew(v: *Volume, dir: u64, d: *Inode, pos: u64, over: bool, ino: u64, i: Inode, name: []const u8) Error!void {
         v.next_ino += 1;
         v.inodes += 1;
+        if (i.isOpaque()) v.sb.incompat |= format.INCOMPAT_WHITEOUTS;
         try v.putInode(ino, &i);
         try v.putEntry(dir, pos, ino, i.fileType(), name);
-        d.size += 1;
+        if (!over) d.size += 1;
         d.mtime = v.now;
         d.ctime = v.now;
         try v.putInode(dir, d);
     }
 
-    /// Make directory `name` in `dir`; its inode number.
+    /// Make directory `name` in `dir` (over a whiteout there, if there is
+    /// one); its inode number.
     pub fn mkdir(v: *Volume, dir: u64, name: []const u8, mode: u32, uid: u32, gid: u32) Error!u64 {
+        return v.mkdirFlags(dir, name, mode, uid, gid, 0);
+    }
+
+    /// Make directory `name` in `dir` opaque (`format.INODE_OPAQUE`): where
+    /// a layer below has a directory of that name, its entries are not seen
+    /// under this one. Over a whiteout there (the directory removed) or
+    /// where nothing is, in one operation; `Exists` over anything else.
+    pub fn mkdirOpaque(v: *Volume, dir: u64, name: []const u8, mode: u32, uid: u32, gid: u32) Error!u64 {
+        return v.mkdirFlags(dir, name, mode, uid, gid, format.INODE_OPAQUE);
+    }
+
+    fn mkdirFlags(v: *Volume, dir: u64, name: []const u8, mode: u32, uid: u32, gid: u32, flags: u32) Error!u64 {
         var d: Inode = undefined;
-        try v.checkNew(dir, name, &d);
+        const over = try v.checkNew(dir, name, &d);
         if (d.nlink == std.math.maxInt(u32)) return error.TooManyLinks;
         if (v.next_ino > format.MAX_INO) return error.NoSpace;
         try v.reserve(3, 0, false);
-        const pos = try v.freePos(dir, name);
+        const pos = try v.newPos(dir, name, over);
         const ino = v.next_ino;
         var i = v.newInode(.directory, mode, uid, gid);
         i.nlink = 2;
         i.parent = dir;
+        i.flags = flags;
         d.nlink += 1;
-        v.addNew(dir, &d, pos, ino, i, name) catch |e| return v.fail(e);
+        v.addNew(dir, &d, pos, over != null, ino, i, name) catch |e| return v.fail(e);
         return ino;
     }
 
@@ -861,14 +935,14 @@ pub const Volume = struct {
         if (target.len > format.SYMLINK_MAX) return error.NameTooLong;
         if (target.len == 0 or std.mem.indexOfScalar(u8, target, 0) != null) return error.InvalidName;
         var d: Inode = undefined;
-        try v.checkNew(dir, name, &d);
+        const over = try v.checkNew(dir, name, &d);
         if (v.next_ino > format.MAX_INO) return error.NoSpace;
         const nblocks = format.blocksFor(target.len);
         try v.reserve(3 + 4 * nblocks, nblocks, false);
-        const pos = try v.freePos(dir, name);
+        const pos = try v.newPos(dir, name, over);
         const ino = v.next_ino;
         var i = v.newInode(.symlink, 0o777, uid, gid);
-        v.addNew(dir, &d, pos, ino, i, name) catch |e| return v.fail(e);
+        v.addNew(dir, &d, pos, over != null, ino, i, name) catch |e| return v.fail(e);
         var off: u64 = 0;
         while (off < target.len) {
             const n = @min(target.len - off, BLOCK);
@@ -880,19 +954,23 @@ pub const Volume = struct {
         return ino;
     }
 
-    /// A second name `name` in `dir` for `ino`, which is not a directory.
+    /// A second name `name` in `dir` for `ino`, which is not a directory
+    /// (over a whiteout there, if there is one).
     pub fn link(v: *Volume, ino: u64, dir: u64, name: []const u8) Error!void {
         var d: Inode = undefined;
-        try v.checkNew(dir, name, &d);
+        const over = try v.checkNew(dir, name, &d);
         var i: Inode = undefined;
         try v.getInode(ino, &i);
         if (i.fileType() == .directory) return error.Invalid;
+        // A file with no name is linked by `linkUnnamed`, which takes it
+        // off the orphan list.
+        if (i.nlink == 0) return error.Invalid;
         if (i.nlink >= format.LINK_MAX) return error.TooManyLinks;
         try v.reserve(3, 0, false);
-        const pos = try v.freePos(dir, name);
+        const pos = try v.newPos(dir, name, over);
         i.nlink += 1;
         i.ctime = v.now;
-        d.size += 1;
+        if (over == null) d.size += 1;
         d.mtime = v.now;
         d.ctime = v.now;
         v.linkInner(ino, &i, dir, &d, pos, name) catch |e| return v.fail(e);
@@ -924,8 +1002,9 @@ pub const Volume = struct {
         const e = (try v.findEntry(dir, name)) orelse return error.NotFound;
         if (e.type == .directory) return error.IsDirectory;
         var i: Inode = undefined;
-        try v.getInode(e.ino, &i);
-        try v.reserve(4, try v.removalBlocks(e.ino, &i), true);
+        // A whiteout is only its entry.
+        if (!e.whiteout) try v.getInode(e.ino, &i);
+        try v.reserve(4, if (e.whiteout) 0 else try v.removalBlocks(e.ino, &i), true);
         v.unlinkInner(dir, &d, e, &i) catch |err| return v.fail(err);
     }
 
@@ -935,7 +1014,7 @@ pub const Volume = struct {
         d.mtime = v.now;
         d.ctime = v.now;
         try v.putInode(dir, d);
-        try v.dropLink(e.ino, i);
+        if (!e.whiteout) try v.dropLink(e.ino, i);
     }
 
     /// One name less for `ino`: the file goes when it was the last.
@@ -1034,6 +1113,187 @@ pub const Volume = struct {
         try v.putInode(dir, d);
     }
 
+    // -----------------------------------------------------------------
+    // For a layer laid over others: whiteouts, opaque directories
+    // (`mkdirOpaque`), and files made with no name and linked later. Each
+    // call is one operation, so whole or not there after a crash
+    // (`docs/filesystem.md`, "Whiteouts, opaque directories and files with no name").
+
+    /// What is at a name a whiteout is to be put at, and where it goes.
+    const Cover = struct {
+        /// What is there now (null: nothing).
+        e: ?Found,
+        /// The position of the whiteout.
+        pos: u64,
+        /// Blocks removing what is there can cost.
+        extra: u64 = 0,
+    };
+
+    /// Checks for a whiteout at `name` of `dir` in place of what is there:
+    /// nothing, a whiteout (nothing changes), one name of anything but a
+    /// directory, or a directory that holds nothing but whiteouts (they go
+    /// with it). `keep`: a directory that must not be the one replaced (a
+    /// name is linked into it in the same operation).
+    noinline fn checkCover(v: *Volume, dir: u64, name: []const u8, keep: u64) Error!Cover {
+        try v.mustBeDir(dir);
+        try checkName(name);
+        const e = (try v.findEntry(dir, name)) orelse return .{ .e = null, .pos = try v.freePos(dir, name) };
+        if (e.whiteout) return .{ .e = e, .pos = e.pos };
+        var i: Inode = undefined;
+        try v.getInode(e.ino, &i);
+        if (e.type == .directory) {
+            if (i.fileType() != .directory or i.parent != dir) return error.Corrupt;
+            if (e.ino == keep) return error.Invalid;
+            if (!try v.onlyWhiteouts(e.ino, i.size)) return error.NotEmpty;
+            const k = dirKeys(e.ino);
+            return .{ .e = e, .pos = e.pos, .extra = try v.tree.removalCost(k[0], k[1]) };
+        }
+        return .{ .e = e, .pos = e.pos, .extra = try v.removalBlocks(e.ino, &i) };
+    }
+
+    /// The whiteout `c` was checked for (`checkCover`) put in place: what
+    /// was there goes (a file with its last name, unless it is open: then
+    /// on the orphan list), and `dir` is changed now.
+    fn coverInner(v: *Volume, dir: u64, name: []const u8, c: Cover) Error!void {
+        var links: i2 = 0;
+        if (c.e) |e| {
+            if (e.whiteout) return;
+            if (e.type == .directory) {
+                try v.dropEntries(e.ino);
+                try v.deleteInode(e.ino);
+                v.inodes -= 1;
+                links = -1;
+            } else try v.dropName(e.ino);
+        }
+        try v.putWhiteout(dir, c.pos, name);
+        try v.dirChanged(dir, if (c.e == null) 1 else 0, links);
+    }
+
+    /// One name less for `ino` (not a directory), read here: its own
+    /// frame, so that the inode is not in the caller's.
+    noinline fn dropName(v: *Volume, ino: u64) Error!void {
+        var i: Inode = undefined;
+        try v.getInode(ino, &i);
+        try v.dropLink(ino, &i);
+    }
+
+    /// Every entry of directory `dir` removed (whiteouts: `checkCover`
+    /// found nothing else).
+    noinline fn dropEntries(v: *Volume, dir: u64) Error!void {
+        while (true) {
+            const f = (try v.tree.findGE(.{ .ino = dir, .kind = @backingInt(Kind.dirent), .off = 0 })) orelse return;
+            if (f.key.ino != dir or f.key.kind != @backingInt(Kind.dirent)) return;
+            const key = f.key;
+            try v.deleteItem(key);
+        }
+    }
+
+    /// Put a whiteout at `name` in `dir`, in place of what is there: one
+    /// name of a file, a link or anything else but a directory (the file
+    /// goes with its last name, or, open, onto the orphan list), or a
+    /// directory holding nothing but whiteouts (which go with it); or
+    /// where nothing is. Over a whiteout nothing changes. `NotEmpty` for a
+    /// directory with anything else in it. One operation: what a layer
+    /// above others does for `unlink` or `rmdir` of a name a layer below
+    /// has too.
+    pub fn whiteout(v: *Volume, dir: u64, name: []const u8) Error!void {
+        try v.writable();
+        const c = try v.checkCover(dir, name, 0);
+        if (c.e) |e| {
+            if (e.whiteout) return;
+        }
+        try v.reserve(6, c.extra, c.e != null);
+        v.coverInner(dir, name, c) catch |err| return v.fail(err);
+    }
+
+    /// `rmdir` leaving a whiteout at the name, in one operation: `name` in
+    /// `dir` must be a directory, and empty but for whiteouts, which go
+    /// with it.
+    pub fn rmdirWhiteout(v: *Volume, dir: u64, name: []const u8) Error!void {
+        try v.writable();
+        try v.mustBeDir(dir);
+        try checkName(name);
+        const e = (try v.findEntry(dir, name)) orelse return error.NotFound;
+        if (e.type != .directory) return error.NotDirectory;
+        const c = try v.checkCover(dir, name, 0);
+        try v.reserve(6, c.extra, true);
+        v.coverInner(dir, name, c) catch |err| return v.fail(err);
+    }
+
+    /// A file (mode `mode`'s permission bits, owner `uid`, group `gid`)
+    /// with no name: link count 0, on the orphan list from the start, so
+    /// that it goes when it is let go of (`releaseOrphan`) or after a
+    /// crash, unless `linkUnnamed` gives it a name first. Read and written
+    /// as any file meanwhile. Its inode number is returned. (Linux's
+    /// `O_TMPFILE`; what a layer's copy of a file of a layer below is made
+    /// in, so that only a whole copy is ever named.)
+    pub fn createUnnamed(v: *Volume, mode: u32, uid: u32, gid: u32) Error!u64 {
+        try v.writable();
+        if (v.next_ino > format.MAX_INO) return error.NoSpace;
+        try v.reserve(2, 0, false);
+        const ino = v.next_ino;
+        var i = v.newInode(.file, mode, uid, gid);
+        i.nlink = 0;
+        v.unnamedInner(ino, &i) catch |e| return v.fail(e);
+        return ino;
+    }
+
+    fn unnamedInner(v: *Volume, ino: u64, i: *const Inode) Error!void {
+        v.next_ino += 1;
+        v.inodes += 1;
+        try v.putInode(ino, i);
+        v.sb.ro_compat |= format.RO_COMPAT_ORPHANS;
+        try v.tree.put(orphanKey(ino), &.{});
+    }
+
+    /// What `linkUnnamed` does besides the link.
+    pub const LinkUnnamed = struct {
+        /// A whiteout put at this name too, in the same operation, in
+        /// place of what is there (as `whiteout` puts one): for a file of
+        /// a layer below copied and renamed at once.
+        whiteout_at: ?At = null,
+    };
+
+    /// Give the file `ino`, which has no name and is on the orphan list
+    /// (`createUnnamed`, or a file whose last name went while it was
+    /// open), the name `name` in `dir`: off the list, link count 1. Over a
+    /// whiteout there, or where nothing is; `Exists` over anything else.
+    /// With `opts.whiteout_at`, a whiteout is put there too. All of it one
+    /// operation: on the medium the file is nameless (and freed at the
+    /// next open) or named, with the whiteout, never between.
+    pub fn linkUnnamed(v: *Volume, ino: u64, dir: u64, name: []const u8, opts: LinkUnnamed) Error!void {
+        try v.writable();
+        if (!try v.isOrphan(ino)) return error.Invalid;
+        var i: Inode = undefined;
+        try v.getInode(ino, &i);
+        if (i.nlink != 0 or i.fileType() == .directory) return error.Corrupt;
+        var d: Inode = undefined;
+        const over = try v.checkNew(dir, name, &d);
+        var cover: ?Cover = null;
+        if (opts.whiteout_at) |w| {
+            if (w.dir == dir and std.mem.eql(u8, w.name, name)) return error.Invalid;
+            cover = try v.checkCover(w.dir, w.name, dir);
+        }
+        try v.reserve(12, if (cover) |c| c.extra else 0, false);
+        const pos = try v.newPos(dir, name, over);
+        i.nlink = 1;
+        i.ctime = v.now;
+        v.linkUnnamedInner(ino, &i, dir, pos, over != null, name, opts.whiteout_at, cover) catch |e| return v.fail(e);
+    }
+
+    fn linkUnnamedInner(v: *Volume, ino: u64, i: *const Inode, dir: u64, pos: u64, over: bool, name: []const u8, w: ?At, cover: ?Cover) Error!void {
+        try v.deleteItem(orphanKey(ino));
+        try v.putInode(ino, i);
+        try v.putEntry(dir, pos, ino, i.fileType(), name);
+        try v.dirChanged(dir, if (over) 0 else 1, 0);
+        const at = w orelse return;
+        var c = cover.?;
+        // Two new names of one directory whose hashes found the same free
+        // position: the whiteout takes the next one free now.
+        if (c.e == null and at.dir == dir and c.pos == pos) c.pos = try v.freePos(dir, at.name);
+        try v.coverInner(at.dir, at.name, c);
+    }
+
     /// Whether `dir` is `ino` or below it, by its parents (bounded: a cycle
     /// in a damaged volume is found, not followed for ever).
     noinline fn isWithin(v: *Volume, dir: u64, ino: u64) Error!bool {
@@ -1055,6 +1315,18 @@ pub const Volume = struct {
     /// happens. The whole change is in one transaction, so it is atomic on
     /// the medium, and after everything done before it.
     pub fn rename(v: *Volume, old_dir: u64, old_name: []const u8, new_dir: u64, new_name: []const u8) Error!void {
+        return v.renameFlags(old_dir, old_name, new_dir, new_name, false);
+    }
+
+    /// `rename`, with a whiteout left at the old name in the same operation
+    /// (Linux's `RENAME_WHITEOUT`): what a layer above others does when a
+    /// name of its own is moved that a layer below has too. Where `rename`
+    /// does nothing (both names of one file), so does this.
+    pub fn renameWhiteout(v: *Volume, old_dir: u64, old_name: []const u8, new_dir: u64, new_name: []const u8) Error!void {
+        return v.renameFlags(old_dir, old_name, new_dir, new_name, true);
+    }
+
+    fn renameFlags(v: *Volume, old_dir: u64, old_name: []const u8, new_dir: u64, new_name: []const u8, leave: bool) Error!void {
         try v.writable();
         try v.mustBeDir(old_dir);
         try v.mustBeDir(new_dir);
@@ -1066,17 +1338,24 @@ pub const Volume = struct {
         if (is_dir and old_dir != new_dir and try v.isWithin(new_dir, src.ino)) return error.Invalid;
         var extra: u64 = 0;
         if (dst) |t| {
-            if (t.ino == src.ino) return;
+            // The same name, or two names of one file: nothing to do.
+            if (old_dir == new_dir and t.pos == src.pos) return;
+            if (!t.whiteout and t.ino == src.ino) return;
             extra = try v.replaceable(t, is_dir);
-        } else if (is_dir and old_dir != new_dir) try v.mayGainLink(new_dir);
-        try v.reserve(9, extra, dst != null);
+        }
+        // A directory moved in where nothing (or only a whiteout) was is a
+        // link more for its new parent.
+        if (is_dir and old_dir != new_dir and (dst == null or dst.?.whiteout)) try v.mayGainLink(new_dir);
+        try v.reserve(10, extra, dst != null);
         const pos = if (dst) |t| t.pos else try v.freePos(new_dir, new_name);
-        v.renameInner(old_dir, src, new_dir, new_name, pos, dst) catch |e| return v.fail(e);
+        v.renameInner(old_dir, src, old_name, new_dir, new_name, pos, dst, leave) catch |e| return v.fail(e);
     }
 
     /// Whether what `t` names may be replaced by a rename of a directory
     /// (`is_dir`) or of something else; the blocks removing it can cost.
+    /// A whiteout may be replaced by anything, at no cost.
     noinline fn replaceable(v: *Volume, t: Found, is_dir: bool) Error!u64 {
+        if (t.whiteout) return 0;
         var ti: Inode = undefined;
         try v.getInode(t.ino, &ti);
         if (is_dir) {
@@ -1096,22 +1375,28 @@ pub const Volume = struct {
     /// The rename's changes, each step a function of its own so that
     /// their inodes are not all in one frame (a kernel stack has little
     /// room under a system call).
-    fn renameInner(v: *Volume, old_dir: u64, src: Found, new_dir: u64, new_name: []const u8, pos: u64, dst: ?Found) Error!void {
+    fn renameInner(v: *Volume, old_dir: u64, src: Found, old_name: []const u8, new_dir: u64, new_name: []const u8, pos: u64, dst: ?Found, leave: bool) Error!void {
         const is_dir = src.type == .directory;
         // What was at the new name goes.
         if (dst) |t| try v.dropReplaced(t, new_dir);
-        try v.deleteItem(.{ .ino = old_dir, .kind = @backingInt(Kind.dirent), .off = src.pos });
-        try v.putEntry(new_dir, pos, src.ino, src.type, new_name);
-        try v.movedInode(src.ino, if (is_dir) new_dir else null);
+        // The old name goes, or becomes a whiteout in its place.
+        if (leave)
+            try v.putWhiteout(old_dir, src.pos, old_name)
+        else
+            try v.deleteItem(.{ .ino = old_dir, .kind = @backingInt(Kind.dirent), .off = src.pos });
+        try v.putFound(new_dir, pos, src, new_name);
+        if (!src.whiteout) try v.movedInode(src.ino, if (is_dir) new_dir else null);
         const moves_dir = is_dir and old_dir != new_dir;
-        try v.dirChanged(old_dir, -1, if (moves_dir) -1 else 0);
+        try v.dirChanged(old_dir, if (leave) 0 else -1, if (moves_dir) -1 else 0);
         try v.dirChanged(new_dir, if (dst == null) 1 else 0, if (moves_dir) 1 else 0);
     }
 
-    /// What a rename replaces goes: an empty directory, or one name of a
+    /// What a rename replaces goes: a whiteout (only its entry, which the
+    /// new one takes the place of), an empty directory, or one name of a
     /// file (the file with it if it was the last).
     noinline fn dropReplaced(v: *Volume, t: Found, new_dir: u64) Error!void {
         var ti: Inode = undefined;
+        if (t.whiteout) return;
         if (t.type == .directory) {
             try v.deleteInode(t.ino);
             v.inodes -= 1;

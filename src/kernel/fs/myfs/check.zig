@@ -10,7 +10,9 @@
 //! and the map marking exactly the blocks reached; inodes (numbers, count,
 //! link counts against the entries naming them, directories named once
 //! and reachable from the root, their parents, sizes and link counts);
-//! entries (their hash, their targets' existence and type, no name twice);
+//! entries (their hash, their targets' existence and type, no name twice;
+//! a whiteout naming no inode, and only under its feature, as an opaque
+//! directory is);
 //! extents (ordered, not overlapping, within the size, the inode's block
 //! count, each data block's checksum, zeroes past the end of the last).
 //! Each kind of damage is a `Problem` with a message of its own.
@@ -77,6 +79,7 @@ pub const Problem = enum {
     orphan_bad,
     orphan_missing,
     orphan_feature,
+    whiteout_feature,
 
     /// What the damage is, in words.
     pub fn message(p: Problem) []const u8 {
@@ -129,6 +132,7 @@ pub const Problem = enum {
             .orphan_bad => "an orphan list entry names no file, or one that has names",
             .orphan_missing => "a file with no names is not on the orphan list (its blocks would never be freed)",
             .orphan_feature => "the volume has an orphan list but not the feature flag for one",
+            .whiteout_feature => "the volume has a whiteout or an opaque directory but not the feature flag for them",
         };
     }
 };
@@ -150,9 +154,12 @@ pub const Report = struct {
     used_blocks: u64 = 0,
     blocks: u64 = 0,
     nodes: u64 = 0,
-    /// Files on the orphan list: open when their last name went (not
-    /// damage: the next read-write open frees them).
+    /// Files on the orphan list: open when their last name went, or made
+    /// with no name (not damage: the next read-write open frees them).
     orphans: u64 = 0,
+    /// Whiteouts, and opaque directories.
+    whiteouts: u64 = 0,
+    opaque_dirs: u64 = 0,
 
     /// Whether nothing was found.
     pub fn ok(r: *const Report) bool {
@@ -410,6 +417,10 @@ const Checker = struct {
         if (key.ino == 0 or key.ino >= c.sb.next_ino) c.r.add(.inode_number, "inode {d}", .{key.ino});
         if (key.ino == format.ROOT_INO and (i.fileType() != .directory or i.parent != format.ROOT_INO))
             c.r.add(.root_bad, "inode 1", .{});
+        if (i.isOpaque()) {
+            c.r.opaque_dirs += 1;
+            if (c.sb.incompat & format.INCOMPAT_WHITEOUTS == 0) c.r.add(.whiteout_feature, "opaque directory {d}", .{key.ino});
+        }
         const info: Info = .{ .type = i.fileType(), .nlink = i.nlink, .size = i.size, .parent = i.parent };
         c.cur_info = info;
         c.cur_blocks = 0;
@@ -428,8 +439,13 @@ const Checker = struct {
             c.r.add(.dirent_bad, "directory {d}, position {d}", .{ key.ino, key.off });
             return;
         };
+        // A whiteout is an entry (the directory's size counts it), but
+        // names no inode.
         c.cur_info.?.entries += 1;
-        if (d.type == .directory) c.cur_info.?.subdirs += 1;
+        if (d.whiteout) {
+            c.r.whiteouts += 1;
+            if (c.sb.incompat & format.INCOMPAT_WHITEOUTS == 0) c.r.add(.whiteout_feature, "directory {d}: {s}", .{ key.ino, d.name });
+        } else if (d.type == .directory) c.cur_info.?.subdirs += 1;
         // Names with the same hash are next to each other: compare within
         // a hash's slots.
         const base = key.off & ~(format.POS_SLOTS - 1);
@@ -443,7 +459,7 @@ const Checker = struct {
         if (c.gpa.dupe(u8, d.name)) |copy| {
             c.names.append(c.gpa, copy) catch c.gpa.free(copy);
         } else |_| {}
-        c.refs.append(c.gpa, .{ .dir = key.ino, .child = d.ino, .type = d.type }) catch {};
+        if (!d.whiteout) c.refs.append(c.gpa, .{ .dir = key.ino, .child = d.ino, .type = d.type }) catch {};
     }
 
     fn clearNames(c: *Checker, base: u64) void {

@@ -167,7 +167,7 @@ pub fn digest(v: *Volume) !u64 {
 
 fn digestInode(v: *Volume, ino: u64, h: *std.hash.Wyhash) !void {
     const i = try v.stat(ino);
-    h.update(std.mem.asBytes(&[_]u64{ i.mode, i.uid, i.gid, i.nlink, i.size, i.blocks, i.rdev }));
+    h.update(std.mem.asBytes(&[_]u64{ i.mode, i.uid, i.gid, i.nlink, i.size, i.blocks, i.rdev, i.flags }));
     for ([_]Time{ i.atime, i.mtime, i.ctime }) |t| h.update(std.mem.asBytes(&[_]i64{ t.sec, t.nsec }));
 }
 
@@ -181,6 +181,11 @@ fn digestDir(v: *Volume, dir: u64, h: *std.hash.Wyhash, depth: usize, budget: *u
     while (try v.readDir(dir, &cookie, &name)) |e| {
         h.update(e.name);
         h.update(&.{@backingInt(e.type)});
+        // A whiteout names no inode.
+        if (e.whiteout) {
+            h.update("whiteout");
+            continue;
+        }
         try digestInode(v, e.ino, h);
         switch (e.type) {
             .directory => try digestDir(v, e.ino, h, depth + 1, budget),
@@ -224,6 +229,9 @@ const Model = struct {
         /// A directory's entries, by name (owned), and its parent.
         entries: std.StringArrayHashMapUnmanaged(usize) = .empty,
         parent: usize = 0,
+        /// A whiteout (an entry with no inode), and an opaque directory.
+        whiteout: bool = false,
+        opaque_dir: bool = false,
     };
 
     fn init(now: Time) !Model {
@@ -295,32 +303,139 @@ const Model = struct {
     }
 
     fn add(m: *Model, path: []const u8, t: FileType, mode: u32, target: []const u8, now: Time) E!usize {
+        return m.addNode(path, .{ .type = t, .mode = mode, .nlink = if (t == .directory) 2 else 1, .atime = now, .mtime = now, .ctime = now }, target, now);
+    }
+
+    /// `n` (its parent set here) named `path`, where nothing or a
+    /// whiteout is.
+    fn addNode(m: *Model, path: []const u8, n_in: MNode, data: []const u8, now: Time) E!usize {
         const p = try m.parentOf(path);
-        if (m.node(p.dir).entries.contains(p.name)) return error.Exists;
-        var n: MNode = .{ .type = t, .mode = mode, .nlink = if (t == .directory) 2 else 1, .atime = now, .mtime = now, .ctime = now, .parent = p.dir };
-        try n.data.appendSlice(gpa, target);
+        try m.mayName(p);
+        var n = n_in;
+        n.parent = p.dir;
+        try n.data.appendSlice(gpa, data);
         try m.nodes.append(gpa, n);
         const id = m.nodes.items.len - 1;
-        try m.node(p.dir).entries.put(gpa, try gpa.dupe(u8, p.name), id);
-        if (t == .directory) m.node(p.dir).nlink += 1;
+        try m.putEntry(p.dir, p.name, id);
+        if (n.type == .directory) m.node(p.dir).nlink += 1;
         m.touchDir(p.dir, now);
         return id;
+    }
+
+    /// A new name may go at `p`: nothing is there, or a whiteout.
+    fn mayName(m: *Model, p: Parent) E!void {
+        const id = m.node(p.dir).entries.get(p.name) orelse return;
+        if (!m.node(id).whiteout) return error.Exists;
+    }
+
+    /// `name` in `dir` names `id`, in place of a whiteout if one is there.
+    fn putEntry(m: *Model, dir: usize, name: []const u8, id: usize) !void {
+        if (m.node(dir).entries.getPtr(name)) |at| {
+            const old = at.*;
+            std.debug.assert(m.node(old).whiteout);
+            at.* = id;
+            freeNode(m.node(old));
+            m.nodes.items[old] = null;
+            return;
+        }
+        try m.node(dir).entries.put(gpa, try gpa.dupe(u8, name), id);
     }
 
     fn link(m: *Model, old: []const u8, new: []const u8, now: Time) E!void {
         const p = try m.parentOf(new);
         const id = try m.resolve(old);
-        if (m.node(p.dir).entries.contains(p.name)) return error.Exists;
+        try m.mayName(p);
+        // A whiteout has no inode to link.
+        if (m.node(id).whiteout) return error.NotFound;
         if (m.node(id).type == .directory) return error.Invalid;
         m.node(id).nlink += 1;
         m.node(id).ctime = now;
-        try m.node(p.dir).entries.put(gpa, try gpa.dupe(u8, p.name), id);
+        try m.putEntry(p.dir, p.name, id);
         m.touchDir(p.dir, now);
     }
 
     fn removeEntry(m: *Model, dir: usize, name: []const u8) void {
         const kv = m.node(dir).entries.fetchOrderedRemove(name).?;
         gpa.free(kv.key);
+    }
+
+    /// Whether directory `id` holds nothing but whiteouts.
+    fn onlyWhiteouts(m: *Model, id: usize) bool {
+        for (m.node(id).entries.values()) |c| if (!m.node(c).whiteout) return false;
+        return true;
+    }
+
+    /// What a whiteout at `p` would replace: nothing (null), a whiteout,
+    /// a name of anything but a directory, or a directory of whiteouts
+    /// only (not `keep`).
+    fn mayCover(m: *Model, p: Parent, keep: ?usize) E!?usize {
+        const id = m.node(p.dir).entries.get(p.name) orelse return null;
+        if (m.node(id).type == .directory) {
+            if (keep != null and keep.? == id) return error.Invalid;
+            if (!m.onlyWhiteouts(id)) return error.NotEmpty;
+        }
+        return id;
+    }
+
+    /// The whiteout `mayCover` allowed put at `p`.
+    fn cover(m: *Model, p: Parent, there: ?usize, now: Time) !void {
+        if (there) |id| {
+            const n = m.node(id);
+            if (n.whiteout) return;
+            m.removeEntry(p.dir, p.name);
+            if (n.type == .directory) {
+                for (n.entries.values()) |c| {
+                    freeNode(m.node(c));
+                    m.nodes.items[c] = null;
+                }
+                m.node(p.dir).nlink -= 1;
+                freeNode(n);
+                m.nodes.items[id] = null;
+            } else m.dropLink(id, now);
+        }
+        try m.putWhiteout(p.dir, p.name);
+        m.touchDir(p.dir, now);
+    }
+
+    fn putWhiteout(m: *Model, dir: usize, name: []const u8) !void {
+        try m.nodes.append(gpa, .{ .type = fmt.Dirent.WHITEOUT_TYPE, .mode = 0, .nlink = 1, .atime = .{}, .mtime = .{}, .ctime = .{}, .whiteout = true, .parent = dir });
+        try m.node(dir).entries.put(gpa, try gpa.dupe(u8, name), m.nodes.items.len - 1);
+    }
+
+    fn whiteout(m: *Model, path: []const u8, now: Time) E!void {
+        const p = try m.parentOf(path);
+        const there = try m.mayCover(p, null);
+        try m.cover(p, there, now);
+    }
+
+    fn rmdirWhiteout(m: *Model, path: []const u8, now: Time) E!void {
+        const p = try m.parentOf(path);
+        const id = m.node(p.dir).entries.get(p.name) orelse return error.NotFound;
+        if (m.node(id).type != .directory) return error.NotDirectory;
+        const there = try m.mayCover(p, null);
+        try m.cover(p, there, now);
+    }
+
+    fn mkdirOpaque(m: *Model, path: []const u8, now: Time) E!void {
+        _ = try m.addNode(path, .{ .type = .directory, .mode = 0o755, .nlink = 2, .atime = now, .mtime = now, .ctime = now, .opaque_dir = true }, "", now);
+    }
+
+    /// The file with no name `n` (its mode and times, its data `data`)
+    /// named `path`, and a whiteout put at `wh` with it.
+    fn linkUnnamed(m: *Model, path: []const u8, wh: ?[]const u8, n: MNode, data: []const u8, now: Time) E!void {
+        const p = try m.parentOf(path);
+        try m.mayName(p);
+        var q: Parent = undefined;
+        var there: ?usize = null;
+        if (wh) |w| {
+            q = try m.parentOf(w);
+            if (q.dir == p.dir and std.mem.eql(u8, q.name, p.name)) return error.Invalid;
+            there = try m.mayCover(q, p.dir);
+        }
+        var file = n;
+        file.ctime = now;
+        _ = try m.addNode(path, file, data, now);
+        if (wh != null) try m.cover(q, there, now);
     }
 
     fn dropLink(m: *Model, id: usize, now: Time) void {
@@ -364,6 +479,11 @@ const Model = struct {
     }
 
     fn rename(m: *Model, old: []const u8, new: []const u8, now: Time) E!void {
+        return m.renameLeaving(old, new, false, now);
+    }
+
+    /// `rename`, with a whiteout left at `old` if `leave`.
+    fn renameLeaving(m: *Model, old: []const u8, new: []const u8, leave: bool, now: Time) E!void {
         const op = try m.parentOf(old);
         const np = try m.parentOf(new);
         const id = m.node(op.dir).entries.get(op.name) orelse return error.NotFound;
@@ -373,15 +493,19 @@ const Model = struct {
         if (dst) |t| {
             if (t == id) return;
             const tn = m.node(t);
-            if (is_dir) {
-                if (tn.type != .directory) return error.NotDirectory;
-                if (tn.entries.count() != 0) return error.NotEmpty;
-            } else if (tn.type == .directory) return error.IsDirectory;
+            // A whiteout is replaced by anything.
+            if (!tn.whiteout) {
+                if (is_dir) {
+                    if (tn.type != .directory) return error.NotDirectory;
+                    if (tn.entries.count() != 0) return error.NotEmpty;
+                } else if (tn.type == .directory) return error.IsDirectory;
+            }
             m.removeEntry(np.dir, np.name);
             if (tn.type == .directory) m.node(np.dir).nlink -= 1;
             m.dropLink(t, now);
         }
         m.removeEntry(op.dir, op.name);
+        if (leave) try m.putWhiteout(op.dir, op.name);
         try m.node(np.dir).entries.put(gpa, try gpa.dupe(u8, np.name), id);
         m.node(id).ctime = now;
         if (is_dir and op.dir != np.dir) {
@@ -396,6 +520,8 @@ const Model = struct {
     fn fileAt(m: *Model, path: []const u8) E!*MNode {
         const id = try m.resolve(path);
         const n = m.node(id);
+        // A whiteout has no inode: a call by its number (0) finds none.
+        if (n.whiteout) return error.NotFound;
         return switch (n.type) {
             .file => n,
             .directory => error.IsDirectory,
@@ -428,6 +554,7 @@ const Model = struct {
 
     fn setAttr(m: *Model, path: []const u8, a: myfs.volume.Attr, now: Time) E!void {
         const n = m.node(try m.resolve(path));
+        if (n.whiteout) return error.NotFound;
         if (a.mode) |x| n.mode = x & 0o7777;
         if (a.uid) |x| n.uid = x;
         if (a.gid) |x| n.gid = x;
@@ -477,6 +604,7 @@ fn compareNode(v: *Volume, n: *const Model.MNode, ino: u64) !void {
     try expect(n.atime.eql(i.atime));
     try expect(n.mtime.eql(i.mtime));
     try expect(n.ctime.eql(i.ctime));
+    try expectEqual(n.opaque_dir, i.isOpaque());
     switch (n.type) {
         .directory => try expectEqual(n.entries.count(), i.size),
         .file => {
@@ -510,6 +638,13 @@ fn compareDir(v: *Volume, m: *Model, id: usize, ino: u64, ids: *std.AutoHashMapU
         };
         const c = m.node(cid);
         try expectEqual(c.type, e.type);
+        try expectEqual(c.whiteout, e.whiteout);
+        if (c.whiteout) {
+            // No inode; `lookup` finds the whiteout too.
+            try expectEqual(@as(u64, 0), e.ino);
+            try expect((try v.lookup(ino, e.name)).?.whiteout);
+            continue;
+        }
         // The same model node is always the same inode, and back.
         const got = try ids.getOrPut(gpa, cid);
         if (got.found_existing) try expectEqual(got.value_ptr.*, e.ino) else got.value_ptr.* = e.ino;
@@ -533,6 +668,24 @@ const Run = struct {
     data: []u8,
     ops: usize = 0,
     no_space: usize = 0,
+    /// The operations for a layer laid over others too: whiteouts, opaque
+    /// directories, files made with no name and linked later.
+    layers: bool = false,
+    /// A file made with no name and not yet linked: what the model will
+    /// have of it once it is.
+    unnamed: ?Unnamed = null,
+    /// The layer's operations that succeeded, by kind: whiteouts, rmdir
+    /// and rename leaving one, opaque directories, files with no name
+    /// linked.
+    done: [5]usize = @splat(0),
+
+    const Unnamed = struct {
+        ino: u64,
+        mode: u32,
+        atime: Time,
+        mtime: Time,
+        data: std.ArrayList(u8) = .empty,
+    };
 
     fn time(r: *Run) Time {
         return .{ .sec = r.clock, .nsec = @intCast(@mod(r.clock * 7919, 1_000_000_000)) };
@@ -543,6 +696,24 @@ const Run = struct {
         r.paths.deinit(gpa);
         r.m.deinit();
         gpa.free(r.data);
+        r.dropUnnamed();
+    }
+
+    fn count(r: *Run, kind: usize, got: myfs.Error!void) void {
+        if (got) |_| r.done[kind] += 1 else |_| {}
+    }
+
+    fn dropUnnamed(r: *Run) void {
+        if (r.unnamed) |*u| u.data.deinit(gpa);
+        r.unnamed = null;
+    }
+
+    /// The volume was opened again: a file with no name it had is gone
+    /// (freed as a crash would leave it).
+    fn reopened(r: *Run) !void {
+        const u = r.unnamed orelse return;
+        try expectError(error.NotFound, r.v.stat(u.ino));
+        r.dropUnnamed();
     }
 
     fn pick(r: *Run) []const u8 {
@@ -602,7 +773,8 @@ const Run = struct {
         var pb: [1024]u8 = undefined;
         var pb2: [1024]u8 = undefined;
         try r.m.paths(&r.paths);
-        const op = rand.uintLessThan(u8, 100);
+        const op = rand.uintLessThan(u8, if (r.layers) 130 else 100);
+        if (op >= 100) return r.layerStep(op, now);
         switch (op) {
             0...14 => { // a file
                 const path = r.fresh(&pb);
@@ -740,6 +912,127 @@ const Run = struct {
         }
     }
 
+    /// One of the operations for a layer (`layers`), on both sides.
+    fn layerStep(r: *Run, op: u8, now: Time) !void {
+        const rand = r.rng.random();
+        var pb: [1024]u8 = undefined;
+        var pb2: [1024]u8 = undefined;
+        switch (op) {
+            100...104 => { // a whiteout, over what is there or where nothing is
+                const path = if (rand.boolean()) r.pick() else r.fresh(&pb);
+                if (path.len == 1) return;
+                const got = blk: {
+                    const at = r.vAt(path) catch |e| break :blk e;
+                    r.v.whiteout(at.dir, at.name) catch |e| break :blk e;
+                };
+                if (got == error.NoSpace) return r.noSpace();
+                try same(r.m.whiteout(path, now), got);
+                r.count(0, got);
+            },
+            105...108 => { // rmdir leaving a whiteout (of a directory it can take, mostly)
+                var path = r.pick();
+                for (0..8) |_| {
+                    const id = r.m.resolve(path) catch break;
+                    if (path.len != 1 and r.m.node(id).type == .directory and r.m.onlyWhiteouts(id)) break;
+                    path = r.pick();
+                }
+                if (path.len == 1) return;
+                const got = blk: {
+                    const at = r.vAt(path) catch |e| break :blk e;
+                    r.v.rmdirWhiteout(at.dir, at.name) catch |e| break :blk e;
+                };
+                if (got == error.NoSpace) return r.noSpace();
+                try same(r.m.rmdirWhiteout(path, now), got);
+                r.count(1, got);
+            },
+            109...113 => { // rename leaving a whiteout
+                const old = r.pick();
+                if (old.len == 1) return;
+                const new = if (rand.boolean()) r.pick() else r.fresh(&pb2);
+                if (new.len == 1) return;
+                const got = blk: {
+                    const a = r.vAt(old) catch |e| break :blk e;
+                    const b = r.vAt(new) catch |e| break :blk e;
+                    r.v.renameWhiteout(a.dir, a.name, b.dir, b.name) catch |e| break :blk e;
+                };
+                if (got == error.NoSpace) return r.noSpace();
+                try same(r.m.renameLeaving(old, new, true, now), got);
+                r.count(2, got);
+            },
+            114...117 => { // an opaque directory, over a whiteout or where nothing is
+                const path = if (rand.boolean()) r.pick() else r.fresh(&pb);
+                if (path.len == 1) return;
+                const got = blk: {
+                    const at = r.vAt(path) catch |e| break :blk e;
+                    _ = r.v.mkdirOpaque(at.dir, at.name, 0o755, 0, 0) catch |e| break :blk e;
+                };
+                if (got == error.NoSpace) return r.noSpace();
+                try same(r.m.mkdirOpaque(path, now), got);
+                r.count(3, got);
+            },
+            118...122 => { // a file with no name made, or written
+                if (r.unnamed == null) {
+                    const mode: u32 = 0o600 | rand.uintLessThan(u32, 0o200);
+                    const ino = r.v.createUnnamed(mode, 7, 8) catch |e| {
+                        if (e == error.NoSpace) return r.noSpace();
+                        return e;
+                    };
+                    try expect(try r.v.isOrphan(ino));
+                    try expectEqual(@as(u32, 0), (try r.v.stat(ino)).nlink);
+                    r.unnamed = .{ .ino = ino, .mode = mode, .atime = now, .mtime = now };
+                    return;
+                }
+                const u = &r.unnamed.?;
+                const len = rand.uintLessThan(usize, r.data.len);
+                const off = rand.uintLessThan(u64, 3 * BS);
+                const data = r.data[0..len];
+                rand.bytes(data);
+                const n = r.v.write(u.ino, off, data) catch |e| {
+                    if (e == error.NoSpace) return r.noSpace();
+                    return e;
+                };
+                if (n == 0) return;
+                const end: usize = @intCast(off + n);
+                if (u.data.items.len < end) {
+                    const was = u.data.items.len;
+                    try u.data.resize(gpa, end);
+                    @memset(u.data.items[was..], 0);
+                }
+                @memcpy(u.data.items[@intCast(off)..end], data[0..n]);
+                u.mtime = now;
+            },
+            else => { // the file with no name linked, a whiteout put with it or not
+                const u = r.unnamed orelse return;
+                const path = if (rand.uintLessThan(u8, 4) == 0) r.pick() else r.fresh(&pb);
+
+                if (path.len == 1) return;
+                const wh: ?[]const u8 = switch (rand.uintLessThan(u8, 3)) {
+                    0 => null,
+                    1 => r.pick(),
+                    else => r.fresh(&pb2),
+                };
+                if (wh != null and wh.?.len == 1) return;
+                const got = blk: {
+                    const at = r.vAt(path) catch |e| break :blk e;
+                    var w: ?myfs.volume.At = null;
+                    if (wh) |p| {
+                        const b = r.vAt(p) catch |e| break :blk e;
+                        w = .{ .dir = b.dir, .name = b.name };
+                    }
+                    r.v.linkUnnamed(u.ino, at.dir, at.name, .{ .whiteout_at = w }) catch |e| break :blk e;
+                };
+                if (got == error.NoSpace) return r.noSpace();
+                const node: Model.MNode = .{ .type = .file, .mode = u.mode, .uid = 7, .gid = 8, .nlink = 1, .atime = u.atime, .mtime = u.mtime, .ctime = now };
+                try same(r.m.linkUnnamed(path, wh, node, u.data.items, now), got);
+                r.count(4, got);
+                if (got) |_| {
+                    try expect(!try r.v.isOrphan(u.ino));
+                    r.dropUnnamed();
+                } else |_| {}
+            },
+        }
+    }
+
     fn noSpace(r: *Run) !void {
         r.no_space += 1;
         try expect(!r.v.failed);
@@ -848,8 +1141,15 @@ const Crash = struct {
 /// Run `ops` random operations on a volume of `size` bytes from `seed`,
 /// committing every few, comparing with the model after each commit and
 /// each reopen, and checking the volume whole. With `crash`, every flush
-/// of every commit is swept for crash states.
+/// of every commit is swept for crash states. With `layers`, the
+/// operations for a layer are among them (`Run.layerStep`).
 fn randomRun(seed: u64, size: usize, sector: u32, ops: usize, crash: bool) !void {
+    _ = try randomRunWith(seed, size, sector, ops, crash, false);
+}
+
+/// `randomRun`; returns how many of each of the layer's operations
+/// succeeded (`Run.done`).
+fn randomRunWith(seed: u64, size: usize, sector: u32, ops: usize, crash: bool, layers: bool) ![5]usize {
     const d = try Disk.init(size, sector);
     defer d.deinit();
     var r: Run = .{
@@ -858,6 +1158,7 @@ fn randomRun(seed: u64, size: usize, sector: u32, ops: usize, crash: bool) !void
         .d = d,
         .m = try Model.init(.{}),
         .data = try gpa.alloc(u8, 3 * BS),
+        .layers = layers,
     };
     defer r.deinit();
     defer r.v.close();
@@ -879,6 +1180,7 @@ fn randomRun(seed: u64, size: usize, sector: u32, ops: usize, crash: bool) !void
             if (rand.uintLessThan(u8, 4) == 0) {
                 r.v.close();
                 r.v = try openOn(d);
+                try r.reopened();
                 try compare(r.v, &r.m);
             }
         }
@@ -889,6 +1191,7 @@ fn randomRun(seed: u64, size: usize, sector: u32, ops: usize, crash: bool) !void
         try expect(cr.states > 0);
         try expect(cr.newer > 0);
     }
+    return r.done;
 }
 
 /// Commit, sweeping the crash states of the commit's flushes with
@@ -962,6 +1265,184 @@ test "myfs: random operations on a small volume, often full (seed 99, 600 operat
 
 test "myfs: every crash state of every commit is the last commit or the new one (seeds 11 to 13, 120 operations each)" {
     for (11..14) |seed| try randomRun(seed, 1 << 20, 512, 120, true);
+}
+
+test "myfs: whiteouts, opaque directories and files with no name among random operations match the model, across commits and reopens (seeds 31 to 34, 400 operations each)" {
+    var done: [5]usize = @splat(0);
+    for (31..35) |seed| {
+        const d = try randomRunWith(seed, 4 << 20, if (seed % 2 == 0) 4096 else 512, 400, false, true);
+        for (&done, d) |*t, n| t.* += n;
+    }
+    // Each of them, done whole, more than once.
+    for (done) |n| try expect(n >= 3);
+}
+
+test "myfs: the same on a small volume, often full (seed 98, 600 operations)" {
+    _ = try randomRunWith(98, 256 * BS, 512, 600, false, true);
+}
+
+test "myfs: the same, every crash state of every commit the last commit or the new one (seeds 21 and 22, 120 operations each)" {
+    var done: [5]usize = @splat(0);
+    for (21..23) |seed| {
+        const d = try randomRunWith(seed, 1 << 20, 512, 120, true, true);
+        for (&done, d) |*t, n| t.* += n;
+    }
+    // Each of them in a commit swept for crash states.
+    for (done) |n| try expect(n >= 1);
+}
+
+/// The incompatible features of the newest superblock on `d`.
+fn incompatOf(d: *Disk) !u64 {
+    const dev = d.device();
+    var buf: [BS]u8 = undefined;
+    return (try Volume.newestSuperblock(&dev, &buf)).incompat;
+}
+
+test "myfs: whiteouts, opaque directories and files with no name, each one operation; the feature set by the first, and not before" {
+    const d = try Disk.init(2 << 20, 512);
+    defer d.deinit();
+    var v = try makeOn(d);
+    var open = true;
+    defer if (open) v.close();
+    const a = try v.create(ROOT, "a", .{});
+    _ = try v.write(a, 0, "the image's a");
+    const dir = try v.mkdir(ROOT, "d", 0o755, 0, 0);
+    _ = try v.create(dir, "x", .{});
+    try v.commit();
+    // Nothing of a layer yet: the feature is not set, and code that does
+    // not know it opens the volume.
+    try expectEqual(@as(u64, 0), try incompatOf(d));
+
+    // A whiteout over a file: the file goes; the name shows as a character
+    // device with no inode, and nothing is under it.
+    try v.whiteout(ROOT, "a");
+    const w = (try v.lookup(ROOT, "a")).?;
+    try expect(w.whiteout);
+    try expectEqual(FileType.char_device, w.type);
+    try expectEqual(@as(u64, 0), w.ino);
+    try expectError(error.NotFound, v.stat(a));
+    try expectEqual(@as(u64, 0), try v.resolve("/a"));
+    try expectError(error.NotDirectory, v.resolve("/a/b"));
+    try expectError(error.NotDirectory, v.create(0, "b", .{}));
+    try v.whiteout(ROOT, "a"); // over a whiteout: nothing changes
+    try v.commit();
+    try expectEqual(fmt.INCOMPAT_WHITEOUTS, try incompatOf(d));
+    try expectClean(d);
+
+    // A directory of whiteouts only: `rmdir` finds it not empty (they are
+    // entries, devices to a program); `rmdirWhiteout` takes it with them.
+    try v.whiteout(dir, "x");
+    try v.whiteout(dir, "y");
+    try expectEqual(@as(u64, 2), (try v.stat(dir)).size);
+    try expectError(error.NotEmpty, v.rmdir(ROOT, "d"));
+    try expectError(error.NotDirectory, v.rmdirWhiteout(ROOT, "a"));
+    try v.rmdirWhiteout(ROOT, "d");
+    try expect((try v.lookup(ROOT, "d")).?.whiteout);
+    try expectError(error.NotFound, v.stat(dir));
+
+    // An opaque directory over the whiteout; a plain one is not opaque.
+    const od = try v.mkdirOpaque(ROOT, "d", 0o700, 1, 2);
+    try expect((try v.stat(od)).isOpaque());
+    try expectError(error.Exists, v.mkdirOpaque(ROOT, "d", 0o700, 1, 2));
+    const plain = try v.mkdir(od, "plain", 0o755, 0, 0);
+    try expect(!(try v.stat(plain)).isOpaque());
+
+    // A rename leaving a whiteout at the old name.
+    const b = try v.create(ROOT, "b", .{});
+    const root_size = (try v.stat(ROOT)).size;
+    try v.renameWhiteout(ROOT, "b", od, "b");
+    try expect((try v.lookup(ROOT, "b")).?.whiteout);
+    try expectEqual(b, (try v.lookup(od, "b")).?.ino);
+    try expectEqual(root_size, (try v.stat(ROOT)).size);
+
+    // A file with no name, written, committed (on the orphan list, as
+    // the check says), then linked over a whiteout with a whiteout put at
+    // another name in the same operation.
+    const u = try v.createUnnamed(0o640, 5, 6);
+    try expect(try v.isOrphan(u));
+    _ = try v.write(u, 0, "copied up");
+    try v.commit();
+    try expectClean(d);
+    try expectEqual(@as(u64, 1), (try report(d)).orphans);
+    try v.linkUnnamed(u, ROOT, "a", .{ .whiteout_at = .{ .dir = od, .name = "b" } });
+    try expectEqual(u, (try v.lookup(ROOT, "a")).?.ino);
+    try expect((try v.lookup(od, "b")).?.whiteout);
+    try expectError(error.NotFound, v.stat(b));
+    try expect(!try v.isOrphan(u));
+    const ui = try v.stat(u);
+    try expectEqual(@as(u32, 1), ui.nlink);
+    try expectEqual(@as(u32, 0o100640), ui.mode);
+    try expectEqual(@as(u32, 5), ui.uid);
+    var buf: [16]u8 = undefined;
+    try expectEqualStrings("copied up", buf[0..try v.read(u, 0, &buf)]);
+    // Named: not again; and never over a name that is not a whiteout, nor
+    // with the whiteout at the same name, nor over the directory linked into.
+    try expectError(error.Invalid, v.linkUnnamed(u, ROOT, "c", .{}));
+    const other = try v.createUnnamed(0o600, 0, 0);
+    try expectError(error.Exists, v.linkUnnamed(other, ROOT, "a", .{}));
+    try expectError(error.Invalid, v.linkUnnamed(other, ROOT, "n", .{ .whiteout_at = .{ .dir = ROOT, .name = "n" } }));
+    const e = try v.mkdir(ROOT, "e", 0o755, 0, 0);
+    try expectError(error.Invalid, v.linkUnnamed(other, e, "n", .{ .whiteout_at = .{ .dir = ROOT, .name = "e" } }));
+    try expectError(error.NotEmpty, v.whiteout(ROOT, "d"));
+    // A hard link is not how a nameless file gets its name.
+    try expectError(error.Invalid, v.link(other, ROOT, "n"));
+
+    // What the ordinary operations do with a whiteout: listed as a
+    // character device, removed by `unlink`, replaced by what is made or
+    // renamed over it.
+    var cookie: u64 = 0;
+    var name: [fmt.NAME_MAX]u8 = undefined;
+    var whiteouts: usize = 0;
+    while (try v.readDir(ROOT, &cookie, &name)) |x| {
+        if (!x.whiteout) continue;
+        whiteouts += 1;
+        try expectEqual(FileType.char_device, x.type);
+        try expectEqual(@as(u64, 0), x.ino);
+    }
+    try expectEqual(@as(usize, 1), whiteouts); // "b"
+    const size = (try v.stat(ROOT)).size;
+    try v.unlink(ROOT, "b");
+    try expectEqual(size - 1, (try v.stat(ROOT)).size);
+    try v.whiteout(ROOT, "f");
+    try v.whiteout(ROOT, "g");
+    try v.whiteout(ROOT, "h");
+    try v.whiteout(ROOT, "s");
+    try v.whiteout(ROOT, "m");
+    const size2 = (try v.stat(ROOT)).size;
+    _ = try v.create(ROOT, "f", .{});
+    _ = try v.mkdir(ROOT, "g", 0o755, 0, 0);
+    try v.link(u, ROOT, "h");
+    _ = try v.symlink(ROOT, "s", "a", 0, 0);
+    try v.rename(ROOT, "f", ROOT, "m");
+    try expectEqual(size2 - 1, (try v.stat(ROOT)).size); // "f" moved onto "m"
+    try expect(!(try v.lookup(ROOT, "g")).?.whiteout);
+    try expect(!(try v.stat((try v.lookup(ROOT, "g")).?.ino)).isOpaque());
+    try expectEqual(u, (try v.lookup(ROOT, "h")).?.ino);
+    try expectError(error.NotFound, v.link(0, ROOT, "z"));
+    // A directory renamed onto a whiteout, and a whiteout renamed.
+    try v.whiteout(ROOT, "k");
+    try v.rename(ROOT, "g", ROOT, "k");
+    try v.whiteout(ROOT, "q");
+    try v.rename(ROOT, "q", ROOT, "q2");
+    try expect((try v.lookup(ROOT, "q2")).?.whiteout);
+    try expectEqual(@as(?myfs.volume.Entry, null), try v.lookup(ROOT, "q"));
+    try v.commit();
+    try expectClean(d);
+    const r = try report(d);
+    try expectEqual(@as(u64, 1), r.opaque_dirs);
+    try expectEqual(@as(u64, 2), r.whiteouts); // "d/b", "q2"
+    try expectEqual(@as(u64, 1), r.orphans); // other
+
+    // Opened again: all of it as it was, and the file never named freed.
+    v.close();
+    open = false;
+    v = try openOn(d);
+    open = true;
+    try expectError(error.NotFound, v.stat(other));
+    try expect((try v.stat(od)).isOpaque());
+    try expect((try v.lookup(od, "b")).?.whiteout);
+    try expectEqual(u, (try v.lookup(ROOT, "h")).?.ino);
+    try expectClean(d);
 }
 
 test "myfs: where a file's blocks lie: one piece for a file written in one go, a piece a block for one written in turns with another" {

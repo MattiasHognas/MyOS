@@ -118,6 +118,18 @@ const VolumeReader = struct {
         const n = r.v.read(ino, 0, buf) catch return null;
         return buf[0..n];
     }
+
+    /// What is at `path`, for the layer's promises (`plan.checkLayers`).
+    pub fn entry(r: VolumeReader, path: []const u8) plan.LayerKind {
+        const ino = r.v.resolve(path) catch return .none;
+        if (ino == 0) return .whiteout;
+        const i = r.v.stat(ino) catch return .other;
+        return switch (i.fileType()) {
+            .file => .file,
+            .directory => if (i.isOpaque()) .opaque_dir else .directory,
+            else => .other,
+        };
+    }
 };
 
 fn takeMark(ctx: *anyopaque, name: []const u8) void {
@@ -148,7 +160,9 @@ fn checkMyfs(ctx: *anyopaque, state: []const u8, _: []const u8) bool {
     }
     const v = myfs.Volume.open(gpa, &dev, .{ .read_only = true }) catch return false;
     defer v.close();
-    const broken = plan.check(VolumeReader{ .v = v }, c.marks, &c.buf);
+    var broken = plan.check(VolumeReader{ .v = v }, c.marks, &c.buf);
+    if (broken == 0) broken = plan.checkLayers(VolumeReader{ .v = v }, c.marks, &c.buf);
+
     if (broken != 0 and !c.said) {
         say("first refused: promise {d} of tests/kernel/myfs_persist.zig broken", .{broken});
         c.said = true;
