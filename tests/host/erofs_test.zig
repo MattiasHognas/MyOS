@@ -560,12 +560,13 @@ test "damaged inodes" {
     const readme = try img.inodeOffset("/README");
     const big_at = try img.inodeOffset("/data/big.bin");
     const sh = try img.inodeOffset("/bin/sh");
+    const data_dir = try img.inodeOffset("/data");
     const blocks = img.vol.blocks;
     const Case = struct { at: usize, size: u8, value: u64, path: []const u8, want: anyerror };
     const cases = [_]Case{
         .{ .at = readme, .size = 2, .value = 0x20, .path = "/README", .want = error.Unsupported }, // an i_format bit nobody has
-        .{ .at = readme, .size = 2, .value = 1 << 1, .path = "/README", .want = error.Compressed },
-        .{ .at = readme, .size = 2, .value = 3 << 1, .path = "/README", .want = error.Compressed },
+        // A directory compressed: never read here.
+        .{ .at = data_dir, .size = 2, .value = 3 << 1, .path = "/data", .want = error.Unsupported },
         .{ .at = readme, .size = 2, .value = 5 << 1, .path = "/README", .want = error.Unsupported },
         .{ .at = readme + 4, .size = 2, .value = 0o170644, .path = "/README", .want = error.Damaged }, // no such type
         .{ .at = readme + 4, .size = 2, .value = 0o000644, .path = "/README", .want = error.Damaged },
@@ -593,6 +594,18 @@ test "damaged inodes" {
             std.debug.print("inode of {s}, byte {d} set to {x}: read\n", .{ c.path, c.at, c.value });
             return error.TestUnexpectedResult;
         } else |e| try expectEqual(c.want, e);
+        try expect(!img.probe.outside);
+    }
+    // A file marked compressed whose inline tail is no map header: the
+    // inode is there, its data is an error (its "header" asks for
+    // lclusters of more than a block: "Hello fr", 'r' = 0x72).
+    for ([_]u16{ 1 << 1, 3 << 1 }) |fmt| {
+        @memcpy(img.bytes, original);
+        img.putInt(u16, readme, fmt);
+        _ = try img.open();
+        const ino = try img.inode("/README");
+        var b: [64]u8 = undefined;
+        try expectError(error.Unsupported, img.vol.read(&ino, 0, &b));
         try expect(!img.probe.outside);
     }
     // A file of more than the device has, through its extended size.
@@ -829,8 +842,9 @@ fn ran(dir: std.Io.Dir, argv: []const []const u8) !bool {
     defer gpa.free(r.stdout);
     defer gpa.free(r.stderr);
     if (!r.term.success()) {
-        std.debug.print("{s} failed:\n{s}{s}\n", .{ argv[0], r.stdout, r.stderr });
-        return error.ToolFailed;
+        std.debug.print("{s} failed ({any}):\n{s}{s}\n", .{ argv[0], r.term, r.stdout, r.stderr });
+        // (A tool that crashed has said nothing about the image.)
+        return if (r.term == .signal) error.ToolCrashed else error.ToolFailed;
     }
     return true;
 }
@@ -926,7 +940,13 @@ test "Linux's tools: fsck.erofs accepts what mkerofs makes and extracts it as it
         defer gpa.free(bytes);
         try tmp.dir.writeFile(io, .{ .sub_path = "mkerofs.img", .data = bytes });
         _ = tmp.dir.deleteTree(io, "out") catch {};
-        if (!try ran(tmp.dir, &.{ "fsck.erofs", "--extract=out", "mkerofs.img" })) return error.SkipZigTest;
+        const there = ran(tmp.dir, &.{ "fsck.erofs", "--extract=out", "mkerofs.img" }) catch |e| {
+            // erofs-utils 1.7.1's fsck.erofs ends with SIGSEGV on blocks
+            // smaller than a page; 1.9.4 takes the same images.
+            if (e == error.ToolCrashed and o.block_size != 4096) continue;
+            return e;
+        };
+        if (!there) return error.SkipZigTest;
         const readme = try tmp.dir.readFileAlloc(io, "out/README", gpa, .unlimited);
         defer gpa.free(readme);
         try expectEqualStrings("Hello from an EROFS image.\n", readme);

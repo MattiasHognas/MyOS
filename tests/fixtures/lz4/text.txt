@@ -1,0 +1,360 @@
+line 1: the quick brown fox jumps over the lazy dog, 7 times
+line 2: the quick brown fox jumps over the lazy dog, 1 times
+line 3: the quick brown fox jumps over the lazy dog, 8 times
+line 4: the quick brown fox jumps over the lazy dog, 2 times
+line 5: the quick brown fox jumps over the lazy dog, 9 times
+line 6: the quick brown fox jumps over the lazy dog, 3 times
+line 7: the quick brown fox jumps over the lazy dog, 10 times
+line 8: the quick brown fox jumps over the lazy dog, 4 times
+line 9: the quick brown fox jumps over the lazy dog, 11 times
+line 10: the quick brown fox jumps over the lazy dog, 5 times
+line 11: the quick brown fox jumps over the lazy dog, 12 times
+line 12: the quick brown fox jumps over the lazy dog, 6 times
+line 13: the quick brown fox jumps over the lazy dog, 0 times
+line 14: the quick brown fox jumps over the lazy dog, 7 times
+line 15: the quick brown fox jumps over the lazy dog, 1 times
+line 16: the quick brown fox jumps over the lazy dog, 8 times
+line 17: the quick brown fox jumps over the lazy dog, 2 times
+line 18: the quick brown fox jumps over the lazy dog, 9 times
+line 19: the quick brown fox jumps over the lazy dog, 3 times
+line 20: the quick brown fox jumps over the lazy dog, 10 times
+line 21: the quick brown fox jumps over the lazy dog, 4 times
+line 22: the quick brown fox jumps over the lazy dog, 11 times
+line 23: the quick brown fox jumps over the lazy dog, 5 times
+line 24: the quick brown fox jumps over the lazy dog, 12 times
+line 25: the quick brown fox jumps over the lazy dog, 6 times
+line 26: the quick brown fox jumps over the lazy dog, 0 times
+line 27: the quick brown fox jumps over the lazy dog, 7 times
+line 28: the quick brown fox jumps over the lazy dog, 1 times
+line 29: the quick brown fox jumps over the lazy dog, 8 times
+line 30: the quick brown fox jumps over the lazy dog, 2 times
+line 31: the quick brown fox jumps over the lazy dog, 9 times
+line 32: the quick brown fox jumps over the lazy dog, 3 times
+line 33: the quick brown fox jumps over the lazy dog, 10 times
+line 34: the quick brown fox jumps over the lazy dog, 4 times
+line 35: the quick brown fox jumps over the lazy dog, 11 times
+line 36: the quick brown fox jumps over the lazy dog, 5 times
+line 37: the quick brown fox jumps over the lazy dog, 12 times
+line 38: the quick brown fox jumps over the lazy dog, 6 times
+line 39: the quick brown fox jumps over the lazy dog, 0 times
+line 40: the quick brown fox jumps over the lazy dog, 7 times
+line 41: the quick brown fox jumps over the lazy dog, 1 times
+line 42: the quick brown fox jumps over the lazy dog, 8 times
+line 43: the quick brown fox jumps over the lazy dog, 2 times
+line 44: the quick brown fox jumps over the lazy dog, 9 times
+line 45: the quick brown fox jumps over the lazy dog, 3 times
+line 46: the quick brown fox jumps over the lazy dog, 10 times
+line 47: the quick brown fox jumps over the lazy dog, 4 times
+line 48: the quick brown fox jumps over the lazy dog, 11 times
+line 49: the quick brown fox jumps over the lazy dog, 5 times
+line 50: the quick brown fox jumps over the lazy dog, 12 times
+line 51: the quick brown fox jumps over the lazy dog, 6 times
+line 52: the quick brown fox jumps over the lazy dog, 0 times
+line 53: the quick brown fox jumps over the lazy dog, 7 times
+line 54: the quick brown fox jumps over the lazy dog, 1 times
+line 55: the quick brown fox jumps over the lazy dog, 8 times
+line 56: the quick brown fox jumps over the lazy dog, 2 times
+line 57: the quick brown fox jumps over the lazy dog, 9 times
+line 58: the quick brown fox jumps over the lazy dog, 3 times
+line 59: the quick brown fox jumps over the lazy dog, 10 times
+line 60: the quick brown fox jumps over the lazy dog, 4 times
+line 61: the quick brown fox jumps over the lazy dog, 11 times
+line 62: the quick brown fox jumps over the lazy dog, 5 times
+line 63: the quick brown fox jumps over the lazy dog, 12 times
+line 64: the quick brown fox jumps over the lazy dog, 6 times
+line 65: the quick brown fox jumps over the lazy dog, 0 times
+line 66: the quick brown fox jumps over the lazy dog, 7 times
+line 67: the quick brown fox jumps over the lazy dog, 1 times
+line 68: the quick brown fox jumps over the lazy dog, 8 times
+line 69: the quick brown fox jumps over the lazy dog, 2 times
+line 70: the quick brown fox jumps over the lazy dog, 9 times
+line 71: the quick brown fox jumps over the lazy dog, 3 times
+line 72: the quick brown fox jumps over the lazy dog, 10 times
+line 73: the quick brown fox jumps over the lazy dog, 4 times
+line 74: the quick brown fox jumps over the lazy dog, 11 times
+line 75: the quick brown fox jumps over the lazy dog, 5 times
+line 76: the quick brown fox jumps over the lazy dog, 12 times
+line 77: the quick brown fox jumps over the lazy dog, 6 times
+line 78: the quick brown fox jumps over the lazy dog, 0 times
+line 79: the quick brown fox jumps over the lazy dog, 7 times
+line 80: the quick brown fox jumps over the lazy dog, 1 times
+line 81: the quick brown fox jumps over the lazy dog, 8 times
+line 82: the quick brown fox jumps over the lazy dog, 2 times
+line 83: the quick brown fox jumps over the lazy dog, 9 times
+line 84: the quick brown fox jumps over the lazy dog, 3 times
+line 85: the quick brown fox jumps over the lazy dog, 10 times
+line 86: the quick brown fox jumps over the lazy dog, 4 times
+line 87: the quick brown fox jumps over the lazy dog, 11 times
+line 88: the quick brown fox jumps over the lazy dog, 5 times
+line 89: the quick brown fox jumps over the lazy dog, 12 times
+line 90: the quick brown fox jumps over the lazy dog, 6 times
+line 91: the quick brown fox jumps over the lazy dog, 0 times
+line 92: the quick brown fox jumps over the lazy dog, 7 times
+line 93: the quick brown fox jumps over the lazy dog, 1 times
+line 94: the quick brown fox jumps over the lazy dog, 8 times
+line 95: the quick brown fox jumps over the lazy dog, 2 times
+line 96: the quick brown fox jumps over the lazy dog, 9 times
+line 97: the quick brown fox jumps over the lazy dog, 3 times
+line 98: the quick brown fox jumps over the lazy dog, 10 times
+line 99: the quick brown fox jumps over the lazy dog, 4 times
+line 100: the quick brown fox jumps over the lazy dog, 11 times
+line 101: the quick brown fox jumps over the lazy dog, 5 times
+line 102: the quick brown fox jumps over the lazy dog, 12 times
+line 103: the quick brown fox jumps over the lazy dog, 6 times
+line 104: the quick brown fox jumps over the lazy dog, 0 times
+line 105: the quick brown fox jumps over the lazy dog, 7 times
+line 106: the quick brown fox jumps over the lazy dog, 1 times
+line 107: the quick brown fox jumps over the lazy dog, 8 times
+line 108: the quick brown fox jumps over the lazy dog, 2 times
+line 109: the quick brown fox jumps over the lazy dog, 9 times
+line 110: the quick brown fox jumps over the lazy dog, 3 times
+line 111: the quick brown fox jumps over the lazy dog, 10 times
+line 112: the quick brown fox jumps over the lazy dog, 4 times
+line 113: the quick brown fox jumps over the lazy dog, 11 times
+line 114: the quick brown fox jumps over the lazy dog, 5 times
+line 115: the quick brown fox jumps over the lazy dog, 12 times
+line 116: the quick brown fox jumps over the lazy dog, 6 times
+line 117: the quick brown fox jumps over the lazy dog, 0 times
+line 118: the quick brown fox jumps over the lazy dog, 7 times
+line 119: the quick brown fox jumps over the lazy dog, 1 times
+line 120: the quick brown fox jumps over the lazy dog, 8 times
+line 121: the quick brown fox jumps over the lazy dog, 2 times
+line 122: the quick brown fox jumps over the lazy dog, 9 times
+line 123: the quick brown fox jumps over the lazy dog, 3 times
+line 124: the quick brown fox jumps over the lazy dog, 10 times
+line 125: the quick brown fox jumps over the lazy dog, 4 times
+line 126: the quick brown fox jumps over the lazy dog, 11 times
+line 127: the quick brown fox jumps over the lazy dog, 5 times
+line 128: the quick brown fox jumps over the lazy dog, 12 times
+line 129: the quick brown fox jumps over the lazy dog, 6 times
+line 130: the quick brown fox jumps over the lazy dog, 0 times
+line 131: the quick brown fox jumps over the lazy dog, 7 times
+line 132: the quick brown fox jumps over the lazy dog, 1 times
+line 133: the quick brown fox jumps over the lazy dog, 8 times
+line 134: the quick brown fox jumps over the lazy dog, 2 times
+line 135: the quick brown fox jumps over the lazy dog, 9 times
+line 136: the quick brown fox jumps over the lazy dog, 3 times
+line 137: the quick brown fox jumps over the lazy dog, 10 times
+line 138: the quick brown fox jumps over the lazy dog, 4 times
+line 139: the quick brown fox jumps over the lazy dog, 11 times
+line 140: the quick brown fox jumps over the lazy dog, 5 times
+line 141: the quick brown fox jumps over the lazy dog, 12 times
+line 142: the quick brown fox jumps over the lazy dog, 6 times
+line 143: the quick brown fox jumps over the lazy dog, 0 times
+line 144: the quick brown fox jumps over the lazy dog, 7 times
+line 145: the quick brown fox jumps over the lazy dog, 1 times
+line 146: the quick brown fox jumps over the lazy dog, 8 times
+line 147: the quick brown fox jumps over the lazy dog, 2 times
+line 148: the quick brown fox jumps over the lazy dog, 9 times
+line 149: the quick brown fox jumps over the lazy dog, 3 times
+line 150: the quick brown fox jumps over the lazy dog, 10 times
+line 151: the quick brown fox jumps over the lazy dog, 4 times
+line 152: the quick brown fox jumps over the lazy dog, 11 times
+line 153: the quick brown fox jumps over the lazy dog, 5 times
+line 154: the quick brown fox jumps over the lazy dog, 12 times
+line 155: the quick brown fox jumps over the lazy dog, 6 times
+line 156: the quick brown fox jumps over the lazy dog, 0 times
+line 157: the quick brown fox jumps over the lazy dog, 7 times
+line 158: the quick brown fox jumps over the lazy dog, 1 times
+line 159: the quick brown fox jumps over the lazy dog, 8 times
+line 160: the quick brown fox jumps over the lazy dog, 2 times
+line 161: the quick brown fox jumps over the lazy dog, 9 times
+line 162: the quick brown fox jumps over the lazy dog, 3 times
+line 163: the quick brown fox jumps over the lazy dog, 10 times
+line 164: the quick brown fox jumps over the lazy dog, 4 times
+line 165: the quick brown fox jumps over the lazy dog, 11 times
+line 166: the quick brown fox jumps over the lazy dog, 5 times
+line 167: the quick brown fox jumps over the lazy dog, 12 times
+line 168: the quick brown fox jumps over the lazy dog, 6 times
+line 169: the quick brown fox jumps over the lazy dog, 0 times
+line 170: the quick brown fox jumps over the lazy dog, 7 times
+line 171: the quick brown fox jumps over the lazy dog, 1 times
+line 172: the quick brown fox jumps over the lazy dog, 8 times
+line 173: the quick brown fox jumps over the lazy dog, 2 times
+line 174: the quick brown fox jumps over the lazy dog, 9 times
+line 175: the quick brown fox jumps over the lazy dog, 3 times
+line 176: the quick brown fox jumps over the lazy dog, 10 times
+line 177: the quick brown fox jumps over the lazy dog, 4 times
+line 178: the quick brown fox jumps over the lazy dog, 11 times
+line 179: the quick brown fox jumps over the lazy dog, 5 times
+line 180: the quick brown fox jumps over the lazy dog, 12 times
+line 181: the quick brown fox jumps over the lazy dog, 6 times
+line 182: the quick brown fox jumps over the lazy dog, 0 times
+line 183: the quick brown fox jumps over the lazy dog, 7 times
+line 184: the quick brown fox jumps over the lazy dog, 1 times
+line 185: the quick brown fox jumps over the lazy dog, 8 times
+line 186: the quick brown fox jumps over the lazy dog, 2 times
+line 187: the quick brown fox jumps over the lazy dog, 9 times
+line 188: the quick brown fox jumps over the lazy dog, 3 times
+line 189: the quick brown fox jumps over the lazy dog, 10 times
+line 190: the quick brown fox jumps over the lazy dog, 4 times
+line 191: the quick brown fox jumps over the lazy dog, 11 times
+line 192: the quick brown fox jumps over the lazy dog, 5 times
+line 193: the quick brown fox jumps over the lazy dog, 12 times
+line 194: the quick brown fox jumps over the lazy dog, 6 times
+line 195: the quick brown fox jumps over the lazy dog, 0 times
+line 196: the quick brown fox jumps over the lazy dog, 7 times
+line 197: the quick brown fox jumps over the lazy dog, 1 times
+line 198: the quick brown fox jumps over the lazy dog, 8 times
+line 199: the quick brown fox jumps over the lazy dog, 2 times
+line 200: the quick brown fox jumps over the lazy dog, 9 times
+line 201: the quick brown fox jumps over the lazy dog, 3 times
+line 202: the quick brown fox jumps over the lazy dog, 10 times
+line 203: the quick brown fox jumps over the lazy dog, 4 times
+line 204: the quick brown fox jumps over the lazy dog, 11 times
+line 205: the quick brown fox jumps over the lazy dog, 5 times
+line 206: the quick brown fox jumps over the lazy dog, 12 times
+line 207: the quick brown fox jumps over the lazy dog, 6 times
+line 208: the quick brown fox jumps over the lazy dog, 0 times
+line 209: the quick brown fox jumps over the lazy dog, 7 times
+line 210: the quick brown fox jumps over the lazy dog, 1 times
+line 211: the quick brown fox jumps over the lazy dog, 8 times
+line 212: the quick brown fox jumps over the lazy dog, 2 times
+line 213: the quick brown fox jumps over the lazy dog, 9 times
+line 214: the quick brown fox jumps over the lazy dog, 3 times
+line 215: the quick brown fox jumps over the lazy dog, 10 times
+line 216: the quick brown fox jumps over the lazy dog, 4 times
+line 217: the quick brown fox jumps over the lazy dog, 11 times
+line 218: the quick brown fox jumps over the lazy dog, 5 times
+line 219: the quick brown fox jumps over the lazy dog, 12 times
+line 220: the quick brown fox jumps over the lazy dog, 6 times
+line 221: the quick brown fox jumps over the lazy dog, 0 times
+line 222: the quick brown fox jumps over the lazy dog, 7 times
+line 223: the quick brown fox jumps over the lazy dog, 1 times
+line 224: the quick brown fox jumps over the lazy dog, 8 times
+line 225: the quick brown fox jumps over the lazy dog, 2 times
+line 226: the quick brown fox jumps over the lazy dog, 9 times
+line 227: the quick brown fox jumps over the lazy dog, 3 times
+line 228: the quick brown fox jumps over the lazy dog, 10 times
+line 229: the quick brown fox jumps over the lazy dog, 4 times
+line 230: the quick brown fox jumps over the lazy dog, 11 times
+line 231: the quick brown fox jumps over the lazy dog, 5 times
+line 232: the quick brown fox jumps over the lazy dog, 12 times
+line 233: the quick brown fox jumps over the lazy dog, 6 times
+line 234: the quick brown fox jumps over the lazy dog, 0 times
+line 235: the quick brown fox jumps over the lazy dog, 7 times
+line 236: the quick brown fox jumps over the lazy dog, 1 times
+line 237: the quick brown fox jumps over the lazy dog, 8 times
+line 238: the quick brown fox jumps over the lazy dog, 2 times
+line 239: the quick brown fox jumps over the lazy dog, 9 times
+line 240: the quick brown fox jumps over the lazy dog, 3 times
+line 241: the quick brown fox jumps over the lazy dog, 10 times
+line 242: the quick brown fox jumps over the lazy dog, 4 times
+line 243: the quick brown fox jumps over the lazy dog, 11 times
+line 244: the quick brown fox jumps over the lazy dog, 5 times
+line 245: the quick brown fox jumps over the lazy dog, 12 times
+line 246: the quick brown fox jumps over the lazy dog, 6 times
+line 247: the quick brown fox jumps over the lazy dog, 0 times
+line 248: the quick brown fox jumps over the lazy dog, 7 times
+line 249: the quick brown fox jumps over the lazy dog, 1 times
+line 250: the quick brown fox jumps over the lazy dog, 8 times
+line 251: the quick brown fox jumps over the lazy dog, 2 times
+line 252: the quick brown fox jumps over the lazy dog, 9 times
+line 253: the quick brown fox jumps over the lazy dog, 3 times
+line 254: the quick brown fox jumps over the lazy dog, 10 times
+line 255: the quick brown fox jumps over the lazy dog, 4 times
+line 256: the quick brown fox jumps over the lazy dog, 11 times
+line 257: the quick brown fox jumps over the lazy dog, 5 times
+line 258: the quick brown fox jumps over the lazy dog, 12 times
+line 259: the quick brown fox jumps over the lazy dog, 6 times
+line 260: the quick brown fox jumps over the lazy dog, 0 times
+line 261: the quick brown fox jumps over the lazy dog, 7 times
+line 262: the quick brown fox jumps over the lazy dog, 1 times
+line 263: the quick brown fox jumps over the lazy dog, 8 times
+line 264: the quick brown fox jumps over the lazy dog, 2 times
+line 265: the quick brown fox jumps over the lazy dog, 9 times
+line 266: the quick brown fox jumps over the lazy dog, 3 times
+line 267: the quick brown fox jumps over the lazy dog, 10 times
+line 268: the quick brown fox jumps over the lazy dog, 4 times
+line 269: the quick brown fox jumps over the lazy dog, 11 times
+line 270: the quick brown fox jumps over the lazy dog, 5 times
+line 271: the quick brown fox jumps over the lazy dog, 12 times
+line 272: the quick brown fox jumps over the lazy dog, 6 times
+line 273: the quick brown fox jumps over the lazy dog, 0 times
+line 274: the quick brown fox jumps over the lazy dog, 7 times
+line 275: the quick brown fox jumps over the lazy dog, 1 times
+line 276: the quick brown fox jumps over the lazy dog, 8 times
+line 277: the quick brown fox jumps over the lazy dog, 2 times
+line 278: the quick brown fox jumps over the lazy dog, 9 times
+line 279: the quick brown fox jumps over the lazy dog, 3 times
+line 280: the quick brown fox jumps over the lazy dog, 10 times
+line 281: the quick brown fox jumps over the lazy dog, 4 times
+line 282: the quick brown fox jumps over the lazy dog, 11 times
+line 283: the quick brown fox jumps over the lazy dog, 5 times
+line 284: the quick brown fox jumps over the lazy dog, 12 times
+line 285: the quick brown fox jumps over the lazy dog, 6 times
+line 286: the quick brown fox jumps over the lazy dog, 0 times
+line 287: the quick brown fox jumps over the lazy dog, 7 times
+line 288: the quick brown fox jumps over the lazy dog, 1 times
+line 289: the quick brown fox jumps over the lazy dog, 8 times
+line 290: the quick brown fox jumps over the lazy dog, 2 times
+line 291: the quick brown fox jumps over the lazy dog, 9 times
+line 292: the quick brown fox jumps over the lazy dog, 3 times
+line 293: the quick brown fox jumps over the lazy dog, 10 times
+line 294: the quick brown fox jumps over the lazy dog, 4 times
+line 295: the quick brown fox jumps over the lazy dog, 11 times
+line 296: the quick brown fox jumps over the lazy dog, 5 times
+line 297: the quick brown fox jumps over the lazy dog, 12 times
+line 298: the quick brown fox jumps over the lazy dog, 6 times
+line 299: the quick brown fox jumps over the lazy dog, 0 times
+line 300: the quick brown fox jumps over the lazy dog, 7 times
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        31 6 abcdefghijklmnopqrstuvwxyz
+124 5 abcdefghijklmnopqrstuvwxyz
+279 4 abcdefghijklmnopqrstuvwxyz
+496 3 abcdefghijklmnopqrstuvwxyz
+775 2 abcdefghijklmnopqrstuvwxyz
+139 1 abcdefghijklmnopqrstuvwxyz
+542 0 abcdefghijklmnopqrstuvwxyz
+30 6 abcdefghijklmnopqrstuvwxyz
+557 5 abcdefghijklmnopqrstuvwxyz
+169 4 abcdefghijklmnopqrstuvwxyz
+820 3 abcdefghijklmnopqrstuvwxyz
+556 2 abcdefghijklmnopqrstuvwxyz
+354 1 abcdefghijklmnopqrstuvwxyz
+214 0 abcdefghijklmnopqrstuvwxyz
+136 6 abcdefghijklmnopqrstuvwxyz
+120 5 abcdefghijklmnopqrstuvwxyz
+166 4 abcdefghijklmnopqrstuvwxyz
+274 3 abcdefghijklmnopqrstuvwxyz
+444 2 abcdefghijklmnopqrstuvwxyz
+676 1 abcdefghijklmnopqrstuvwxyz
+970 0 abcdefghijklmnopqrstuvwxyz
+349 6 abcdefghijklmnopqrstuvwxyz
+767 5 abcdefghijklmnopqrstuvwxyz
+270 4 abcdefghijklmnopqrstuvwxyz
+812 3 abcdefghijklmnopqrstuvwxyz
+439 2 abcdefghijklmnopqrstuvwxyz
+128 1 abcdefghijklmnopqrstuvwxyz
+856 0 abcdefghijklmnopqrstuvwxyz
+669 6 abcdefghijklmnopqrstuvwxyz
+544 5 abcdefghijklmnopqrstuvwxyz
+481 4 abcdefghijklmnopqrstuvwxyz
+480 3 abcdefghijklmnopqrstuvwxyz
+541 2 abcdefghijklmnopqrstuvwxyz
+664 1 abcdefghijklmnopqrstuvwxyz
+849 0 abcdefghijklmnopqrstuvwxyz
+119 6 abcdefghijklmnopqrstuvwxyz
+428 5 abcdefghijklmnopqrstuvwxyz
+799 4 abcdefghijklmnopqrstuvwxyz
+255 3 abcdefghijklmnopqrstuvwxyz
+750 2 abcdefghijklmnopqrstuvwxyz
+330 1 abcdefghijklmnopqrstuvwxyz
+949 0 abcdefghijklmnopqrstuvwxyz
+653 6 abcdefghijklmnopqrstuvwxyz
+419 5 abcdefghijklmnopqrstuvwxyz
+247 4 abcdefghijklmnopqrstuvwxyz
+137 3 abcdefghijklmnopqrstuvwxyz
+89 2 abcdefghijklmnopqrstuvwxyz
+103 1 abcdefghijklmnopqrstuvwxyz
+179 0 abcdefghijklmnopqrstuvwxyz
+317 6 abcdefghijklmnopqrstuvwxyz
+517 5 abcdefghijklmnopqrstuvwxyz
+779 4 abcdefghijklmnopqrstuvwxyz
+126 3 abcdefghijklmnopqrstuvwxyz
+512 2 abcdefghijklmnopqrstuvwxyz
+960 1 abcdefghijklmnopqrstuvwxyz
+493 0 abcdefghijklmnopqrstuvwxyz
+88 6 abcdefghijklmnopqrstuvwxyz
+722 5 abcdefghijklmnopqrstuvwxyz
+441 4 abcdefghijklmnopqrstuvwxyz
+222 3 abcdefghijklmnopqrstuvwxyz
