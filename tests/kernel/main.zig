@@ -3593,9 +3593,7 @@ fn patternByteAt(offset: u64) u8 {
 /// is as it was.
 fn erofsCompressed() TestError!void {
     const erofsfs = helpers.erofsfs;
-    const erofs = helpers.erofs;
     const fatfs = helpers.fatfs;
-    const vfs = helpers.Vfs;
     erofsfs.mount("nvme0n1p3", "/mnt") catch return error.Failed;
     fatfs.unmount("/mnt") catch return error.Failed;
     _ = helpers.page_cache.dropAll();
@@ -3625,22 +3623,35 @@ fn erofsCompressed() TestError!void {
     mounted = false;
     _ = helpers.page_cache.dropAll();
 
+    try erofsDamaged();
+
+    // Put back: it reads again.
+    erofsfs.mount("nvme0n1p3", "/mnt") catch return error.Failed;
+    mounted = true;
+    try checkAt(@src(), try compressedMatches("/mnt/data/z/full/text.txt", 1 << 20, 4096, 0, textByte));
+    fatfs.unmount("/mnt") catch return error.Failed;
+    mounted = false;
+    _ = helpers.page_cache.dropAll();
+    try expectFootprint(memory);
+}
+
+/// `erofsCompressed`'s damage: the first pcluster of
+/// `data/z/full/text.txt` filled with 0xFF on the disk is `error.Io` to a
+/// read, the other form's file reads as ever, and the pcluster is put
+/// back. A function of its own: what it holds (a volume opened beside
+/// the mount, the bytes kept) is let go before the caller looks at the
+/// kernel's memory, and is not on the stack under the caller's reads.
+noinline fn erofsDamaged() TestError!void {
+    const erofsfs = helpers.erofsfs;
+    const fatfs = helpers.fatfs;
+    const vfs = helpers.Vfs;
+    var mounted = false;
+    errdefer if (mounted) fatfs.unmount("/mnt") catch {};
     // Damage: the first pcluster of data/z/full/text.txt (where lcluster
     // 0's index, in the full form, says) filled with 0xFF on the disk.
     const dev = helpers.blockDevice("nvme0n1p3") orelse return error.Failed;
     try checkAt(@src(), dev.block_size == 512); // the test disk's NVMe namespace
-    const vol = root.kernel.heap.allocator.create(erofs.Volume) catch return error.Failed;
-    defer root.kernel.heap.allocator.destroy(vol);
-    vol.open(.{ .ctx = dev, .block_size = dev.block_size, .blocks = dev.blocks, .read = diskReadFn }) catch return error.Failed;
-    var ino: erofs.Inode = undefined;
-    vol.lookupInto("/data/z/full/text.txt", &ino) catch return error.Failed;
-    try checkAt(@src(), ino.layout == .compressed_full);
-    const index0 = std.mem.alignForward(u64, ino.data_at, 8) + 16;
-    var sector: [512]u8 = undefined;
-    dev.read(index0 / 512, 1, &sector) catch return error.Failed;
-    if (index0 % 512 + 8 > 512) return error.Failed; // mkerofs keeps it in one sector here
-    const blkaddr = std.mem.readInt(u32, sector[@intCast(index0 % 512 + 4)..][0..4], .little);
-    const at = @as(u64, blkaddr) * vol.block_size;
+    const at = try firstPcluster(dev);
     // (Not in `fat_buf`: `compressedMatches` reads into that.)
     const saved = root.kernel.heap.allocator.alloc(u8, 8192) catch return error.Failed;
     defer root.kernel.heap.allocator.free(saved);
@@ -3667,15 +3678,26 @@ fn erofsCompressed() TestError!void {
     _ = helpers.page_cache.dropAll();
     dev.write(at / 512, 8, saved[0..4096]) catch return error.Failed;
     restored = true;
+}
 
-    // Put back: it reads again.
-    erofsfs.mount("nvme0n1p3", "/mnt") catch return error.Failed;
-    mounted = true;
-    try checkAt(@src(), try compressedMatches("/mnt/data/z/full/text.txt", 1 << 20, 4096, 0, textByte));
-    fatfs.unmount("/mnt") catch return error.Failed;
-    mounted = false;
-    _ = helpers.page_cache.dropAll();
-    try expectFootprint(memory);
+/// Where on the test disk's EROFS volume the first pcluster of
+/// `data/z/full/text.txt` is (what lcluster 0's index, in the full form,
+/// says), in bytes. A function of its own: the volume opened to find it
+/// and the inode are let go before anything is read through the mount.
+noinline fn firstPcluster(dev: *const helpers.BlockDevice) TestError!u64 {
+    const erofs = helpers.erofs;
+    const vol = root.kernel.heap.allocator.create(erofs.Volume) catch return error.Failed;
+    defer root.kernel.heap.allocator.destroy(vol);
+    vol.open(.{ .ctx = dev, .block_size = dev.block_size, .blocks = dev.blocks, .read = diskReadFn }) catch return error.Failed;
+    var ino: erofs.Inode = undefined;
+    vol.lookupInto("/data/z/full/text.txt", &ino) catch return error.Failed;
+    try checkAt(@src(), ino.layout == .compressed_full);
+    const index0 = std.mem.alignForward(u64, ino.data_at, 8) + 16;
+    var sector: [512]u8 = undefined;
+    dev.read(index0 / 512, 1, &sector) catch return error.Failed;
+    if (index0 % 512 + 8 > 512) return error.Failed; // mkerofs keeps it in one sector here
+    const blkaddr = std.mem.readInt(u32, sector[@intCast(index0 % 512 + 4)..][0..4], .little);
+    return @as(u64, blkaddr) * vol.block_size;
 }
 
 fn diskReadFn(ctx: *const anyopaque, lba: u64, count: u32, buf: []u8) error{Io}!void {
