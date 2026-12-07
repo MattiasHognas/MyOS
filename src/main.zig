@@ -2,8 +2,8 @@
 //!
 //! Declares the Limine boot requests, brings up every subsystem in order in
 //! `kmain` (CPU tables, memory, ACPI/APIC/timers, PCI, syscalls, the initrd)
-//! and finally starts `/sbin/init` as the first user process, which starts
-//! the shell. Also provides the
+//! and finally starts MyOS's `init` (`init_path`) as the first user
+//! process, which starts the shell. Also provides the
 //! kernel-wide `print`, `halt` and panic handler that other modules reach via
 //! `@import("root")`. The test kernel (`kernel-test.elf`) hands control to
 //! `tests/kernel/` after boot instead of starting the shell.
@@ -320,6 +320,14 @@ fn response(req: anytype) @typeInfo(@TypeOf(req.response)).optional.child {
     const v: *volatile @TypeOf(req.*) = req;
     return v.response orelse @panic("Limine request not answered");
 }
+
+/// The first program, MyOS's `init`: at a path of MyOS's own that no
+/// package of Debian's has, so that a tree laid over the image (an `init`
+/// of Debian's at `/usr/sbin/init`, which `/sbin/init` is) cannot change
+/// what the machine starts. `/sbin/init` is a name for it in the image
+/// (`scripts/build.sh`), for anything that names it; the kernel does not
+/// go through it.
+pub const init_path = "/usr/lib/myos/init";
 
 /// The initrd image. Public so tests can mount other archives and restore it.
 pub var initrd_image: []const u8 = &.{};
@@ -644,9 +652,9 @@ fn startUserSpace() noreturn {
     kernel.fs.sysdisk.useAtBoot(commandLine());
     // The first program, which starts the shell and adopts orphans. It
     // keeps its reference for as long as the kernel runs.
-    if (process.spawnPath("/sbin/init", .{ .argv = &.{"init"} })) |init| {
+    if (process.spawnPath(init_path, .{ .argv = &.{"init"} })) |init| {
         process.setInit(init);
-    } else |e| log.err("failed to start /sbin/init: {s}", .{@errorName(e)});
+    } else |e| log.err("failed to start " ++ init_path ++ ": {s}", .{@errorName(e)});
     print("Boot complete.\n", .{});
     if (thread.recordStackUsage()) |bytes| log.debug("boot used {d} of {d} bytes of kernel stack", .{ bytes, kstack.STACK_SIZE });
     // The boot thread has nothing left to do. It does not become an idle

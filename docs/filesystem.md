@@ -679,8 +679,12 @@ Decided 2026-12-07:
 - `/var`, `/home` and `/root` are ordinary merged directories; the
   build checks that the image's are empty.
 - MyOS's `init` is started from a path no package of Debian's has
-  (PROG-13), and the image's links (`/sbin`, `/bin`, `/lib`) are as
-  Debian's, so that Debian's tree over them changes nothing that boots.
+  (`/usr/lib/myos/init`; `/sbin/init` is a link to it in the image), and
+  the image's links (`/bin`, `/sbin`, `/lib`, `/lib64` to `usr/bin`,
+  `usr/sbin`, `usr/lib`, `usr/lib64`) are as Debian 13's, so that
+  Debian's tree over them changes nothing that boots. Done: the "shell"
+  scenario lays another program over `/usr/sbin/init` before `init` is
+  started, and the session runs as before.
 
 Tested by a host test that plays random operations on an overlay of an
 EROFS image made in memory and a myfs volume against a model of one
