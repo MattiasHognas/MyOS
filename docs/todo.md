@@ -191,6 +191,12 @@ and its notes, is this file at the tag `v0.1.0`
   switches only when it is whole; the previous one kept to go back to.
   How the active one is marked, when a boot counts as good and who may
   update are decided here.
+- [ ] **EROFS: compressed files** (LZ4 first; the layouts
+  `compressed_full` and `compressed_compact`, compressed tails and
+  fragments), tested against `mkfs.erofs -z` images. Today a compressed
+  inode is refused (`error.Compressed`, `ENOENT` through the VFS).
+  Planned since 2026-12-07: the desktop ISO's seed is such an image in a
+  live session ([programs](#programs-and-compatibility)).
 - [ ] **The state over the image as overlayfs has it**: a file of the
   image opened to be written copied to the state volume first (copy-up),
   and a name of the image taken away with a mark on the volume (a
@@ -251,10 +257,6 @@ and its notes, is this file at the tag `v0.1.0`
 - [ ] **myfs, later, once it is right**: snapshots (nearly free with
   copy-on-write, through an interface of MyOS's own), clones (`FICLONE`,
   which .NET's `File.Copy` tries first), compression.
-- [ ] **EROFS: compressed files** (LZ4 first; the layouts
-  `compressed_full` and `compressed_compact`, compressed tails and
-  fragments), tested against `mkfs.erofs -z` images. Today a compressed
-  inode is refused (`error.Compressed`, `ENOENT` through the VFS).
 - [ ] **EROFS: lookups without the volume's mutex.** The volume never
   changes, yet each call into it takes turns at one mutex: `erofs_lookup`
   is 6.6–7.5 times Linux with one copy and 73–84 times with 4
@@ -617,10 +619,22 @@ and its notes, is this file at the tag `v0.1.0`
     toolchain, `fakeroot` and `sudo` on MyOS and follows no release, and
     against a tree for each of several sources). The base is the tree
     on the state volume, so another can take its place later.
-  - To decide here: whether the image keeps anything that depends on the
-    C library (recommended nothing: the kernel, the drivers and MyOS's
-    static programs only, so an image updated through A and B never
-    leaves installed packages on a C library it replaced).
+  - Decided 2026-12-07: the image holds nothing from Debian (the
+    kernel, the drivers and MyOS's static programs only), so an image
+    updated through A and B never leaves installed packages on a C
+    library it replaced. Debian's first tree comes as a seed beside the
+    image on the ISO: a list of packages made into one archive at build
+    time, unpacked onto the state volume at the first boot, `apt` owning
+    every file of it from then on, `libc6` too.
+  - Decided 2026-12-07: two ISOs from one build, differing in the seed
+    alone. *Minimal*: the smallest tree `apt` runs in, and the person
+    brings in the rest. *Desktop*: the compositor, a terminal, fonts,
+    Mesa and the session's parts as well, booting into a window (and
+    what CI's desktop cases run on); made once sway or labwc runs.
+  - Without a disk, and for the desktop's seed in a live session: the
+    seed mounted read-only as a compressed EROFS layer with the changes
+    in memory, copied to the state volume only when installed (needs
+    EROFS's compressed files). Measure both seeds' sizes here.
 
 *When needed*
 
@@ -666,13 +680,26 @@ and its notes, is this file at the tag `v0.1.0`
   `r8169` drives it), under the same interface as virtio-net and the
   e1000e (`netdev`), as a binary of its own through the driver
   interface; QEMU does not emulate it, so it is tried on the machine
-  itself. Its Wi-Fi (Realtek RTL8922AE, Wi-Fi 7) is not planned:
-  firmware, 802.11 and WPA are a stack of their own.
+  itself. Its Wi-Fi is the task below.
 - [ ] **A first boot on a real machine**: the system from Limine's
   entry in memory (no partition of its own, no disk written), on a CPU not
   affected by Meltdown; what it finds, what fails, written down, and a
   task for each. Needs the tasks above. Then CPU feature discovery
   checked on it.
+- [ ] **Wi-Fi**: a machine with no cable must reach the network, or it
+  can install nothing. Decided 2026-12-07: planned (it was not). Three
+  parts, a stack of their own: the 802.11 layer (stations first:
+  scanning, authentication and association, the 4-way handshake's keys,
+  CCMP and GCMP, rate control, power save); Linux's `nl80211` over
+  netlink, so `iwd` or `wpa_supplicant` run unmodified and do WPA2 and
+  WPA3; and a first driver with its firmware loaded from the tree, the
+  test machine's Realtek RTL8922AE (Wi-Fi 7; Linux's `rtw89`), under the
+  driver interface as a binary of its own. Research first, into
+  [research](research.md): how much of 802.11 the card's firmware does
+  itself, what of `nl80211` `iwd` needs, whether QEMU can test any of
+  it in CI (Linux has `mac80211_hwsim`; a virtual radio of MyOS's own
+  under the same layer), the regulatory domain, and whether the driver
+  is in the kernel or a process as the GPU's will be.
 
 *When needed*
 
