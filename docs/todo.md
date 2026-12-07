@@ -1109,7 +1109,7 @@ Next free id: HW-10
 
 ## Testing, CI and observability
 
-Next free id: TEST-7
+Next free id: TEST-9
 
 *When needed*
 
@@ -1138,6 +1138,21 @@ Next free id: TEST-7
 - [ ] **TEST-6 CPU and memory usage statistics, scheduler tracing and kernel
   profiling** beyond `/proc/syscalls`, `/proc/lockstat`, `schedstat` and
   the `-Dbench` profiler.
+- [ ] **TEST-7 `/test/fork`'s check of a child's CPU time goes by the machine's
+  load**: check 99 has a child spin for 30 ms of the clock and expects
+  20 ms of user time in `RUSAGE_CHILDREN`; with two copies at once on a
+  busy CI machine the child gets less, and its loop asks the clock by a
+  system call each round, so much of its time is system time (failed
+  once, `QEMU tests (ReleaseSafe)`, 2026-12-07, passed when run again).
+  Spin until the child's own CPU time (`CLOCK_PROCESS_CPUTIME_ID`) is
+  30 ms, and count user and system time together.
+- [ ] **TEST-8 The host tests under kcov near the job's 20 minutes**: the
+  coverage job took 18 minutes on one green run (2026-12-06) and was
+  stopped at 20 twice on 2026-12-07; here the same step takes 5 to 9
+  minutes, a threaded test (`walk_test.zig`'s unmount under walks) 3.7
+  of them before its rounds were cut to a tenth. Find what the time
+  goes to under kcov (threads, each stopped at every new line), and
+  bound the threaded tests by time there.
 
 ---
 
