@@ -16,8 +16,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- A path walked once a system call (FS-6)
-- The state over the whole tree (FS-5)
+- The state over the whole tree (FS-33, PROG-13, FS-5, FS-34, FS-35)
 - Debian's first tree, and `dpkg` and `apt` on it (PROG-9, PROG-1)
 - The minimal ISO (PROG-10)
 - What a Debian userland makes dear: a library's pages shared, and installs as fast as on ext4 (IO-9, FS-7, FS-2)
@@ -49,7 +48,7 @@ machine's network card, then the first boot on it (HW-1, HW-2).
   it changes. The order of the work is [Next](#next) and nowhere else: a
   list of steps naming tasks by id, so a task is written in one place
   only. A finished item is taken out of its area and out of Next.
-- **Every task has an id**: its area's letters and a number (`FS-6`),
+- **Every task has an id**: its area's letters and a number (`FS-5`),
   at the head of its title. An id is a name and says nothing of order or
   weight. It is never changed and never given again: a new task takes
   its area's *Next free id*, written under the area's heading, and that
@@ -201,7 +200,7 @@ Next free id: IO-18
 
 ## Storage and filesystems
 
-Next free id: FS-29
+Next free id: FS-40
 
 *Planned*
 
@@ -285,54 +284,90 @@ Next free id: FS-29
     when*: a QEMU case updates a running system, restarts into the new
     image, and after an update cut short or an image that does not boot
     comes up in the old one.
-- [ ] **FS-5 The state over the image as overlayfs has it**: a file of the
-  image opened to be written copied to the state volume first (copy-up),
-  and a name of the image taken away with a mark on the volume (a
-  whiteout), so `unlink`, `rmdir` and `rename` of the image's names under
-  `/etc` work (`fs/subtree.zig` refuses them with `EROFS` today; replacing
-  a file by rename works).
+- [ ] **FS-33 myfs: whiteouts, opaque directories and files with no name**:
+  what the state needs to lie over the image
+  ([the design](filesystem.md#the-state-over-the-whole-tree-the-design)),
+  in myfs alone and with nothing else changed. A directory entry of the
+  type `DT_WHT` with no inode; an inode flag for an opaque directory;
+  both under one incompatible feature set when the first is written
+  (`format.zig`). In `volume.zig`, each one operation: a file made with
+  no name (on the orphan list) and linked into place later, also over a
+  whiteout and leaving one at another name; a whiteout put where a name
+  is, a directory of nothing but whiteouts included; rename leaving a
+  whiteout; rmdir leaving one; mkdir over one, opaque. `check.zig`
+  (`fsck-myfs`) knows them; `myfsfs.zig` offers them as optional calls of
+  `vfs.Fs`; a volume mounted alone shows a whiteout as a character
+  device 0/0.
+  - *Done when*: `tests/host/myfs_test.zig` plays them against its
+    model with the volume closed and opened in between, `fsck-myfs`
+    passes such volumes and catches a broken one, `tools/crash-replay
+    --myfs` finds each operation whole or not there, a volume without
+    them still mounts where the feature is not known (it is not set),
+    and every case of today passes unchanged.
+- [ ] **FS-5 The state over the image as overlayfs has it**: `fs/overlay.zig`,
+  a filesystem over a list of layers, mounted once at `/` in place of
+  `fs/subtree.zig`'s four mounts
+  ([the design](filesystem.md#the-state-over-the-whole-tree-the-design)):
+  a path walked a name at a time over the layers that still apply,
+  merged listings, a directory chain made on the state with the image's
+  mode, owner and times, whiteouts on `unlink`, `rmdir` and `rename`,
+  `mkdir` over a removed directory (opaque), `EXDEV` for a directory the
+  image has a part of, and symbolic links and metadata copied up. Not yet
+  a file's data (FS-34). `fs/sysdisk.zig` mounts the one overlay; the
+  build checks that the image's `/var`, `/home` and `/root` are empty.
   - Decided 2026-12-07: over the whole tree, `/usr` too, not `/etc`
     alone, so that a package manager on the running system writes its
     files to the state volume and the image stays read-only (chosen over
     a root on myfs and over a new image written to the other partition).
   - Decided 2026-12-07: where the image and the state both have a name,
-    the state's is what is seen. So Debian's `/usr/bin/sh` hides the
-    image's own, MyOS's tools being what there is before a tree is
-    there or where Debian has none; and a file of `/etc` the kernel
-    makes up today (`/etc/resolv.conf`, NET-15) gives way to a real one.
-  - To work out before it is built, into
-    [filesystem](filesystem.md), with overlayfs's rules read first: a
-    directory copied up, renamed, and made to hide the image's entries
-    (overlayfs's opaque directories and `redirect_dir`); a file with
-    several names (hard links) copied up; a file mapped or open while
-    it is copied up; how a whiteout is kept on myfs; what `stat` says
-    of a file before and after (its inode number, its device); and more
-    than two layers, the top one in memory (the image, a seed and
-    changes in memory: PROG-11's live session).
-  - *Needs* FS-6. *Done when*: under `/usr`, `/etc` and the rest a
-    file of the image can be opened for writing, changed, removed,
-    renamed and made again, a directory of it removed and renamed, and
-    all of it is as it was left after a restart; the image itself is
-    not written; a host test plays the same changes against a model of
-    two layers, and a QEMU case does them on the disk.
-- [ ] **FS-6 A path walked once a system call.** With the cache of names
-  (2026-12-01) a `stat` on myfs is 4.1 times Linux's (815 ns),
-  `native_lookup` 4.1, `erofs_lookup` 3.1, and part of what is left is
-  the VFS's own (in the profile of `erofs_lookup`, `vfs.resolve` is the
-  largest part of the kernel's own time): `vfs.followLinksChecked` asks
-  `readLink` of every part's path, each walked from the mount's root
-  again (a path of k parts is k(k+1)/2 looks in the cache); every call
-  into the VFS finds its mount by pinning every mount there is
-  (`vfs.resolve`: an atomic on a line all CPUs share, for each). Walk a
-  path once, a name after another, keeping where the walk is (Linux's
-  `nameidata`), and find a mount without writing to it.
-  - After myfs's locks (2026-12-01) a `stat` on myfs takes no lock of the
-    volume's, and what is left with several copies is this: `native_stat`
-    2.43/4.49/11.7 times Linux with 1/2/4 copies (498 ns, 2.53 µs with 4),
-    `native_lookup` 2.70/4.11/12.2; in the profile of `native_stat` with
-    4 copies `vfs.resolve` leads (every mount pinned, an atomic each on a
-    line all CPUs share, for each of the paths a `stat` asks: `named`,
-    then `statFile`).
+    the state's is what is seen, for ever. So Debian's `/usr/bin/sh`
+    hides the image's own, MyOS's tools being what there is before a
+    tree is there or where Debian has none; and a file of `/etc` the
+    kernel makes up today (`/etc/resolv.conf`, NET-15) gives way to a
+    real one. The other decisions of that day are in the design.
+  - *Needs* FS-33, PROG-13. *Done when*: under `/usr`, `/etc` and the
+    rest a name of the image can be removed, made again, and renamed
+    over, a directory of it removed and made again empty, a file made
+    in a directory only the image has, and all of it is as it was left
+    after a restart; the image itself is not written;
+    `tests/host/overlay_test.zig` plays the same against a model of one
+    tree; the `image` scenario does them on the disk; and
+    `erofs_lookup`, `native_lookup` and `native_stat` are measured
+    before and after.
+- [ ] **FS-34 A file of the image written: its data copied up**: the overlay's
+  copy of a file's data into a file with no name, linked into place in
+  one operation
+  ([the design](filesystem.md#the-state-over-the-whole-tree-the-design)),
+  and the VFS's side of it: `Fs.copy_up`, a mark on what a walk found
+  that says it is on a read-only layer, and `vfs.prepareWrite` between
+  `beginChange` and `endChange`, called by `open` for writing or with
+  `O_TRUNC`, `truncate`, `chmod`, `chown`, `utimensat`, and `link` (which
+  forgets the old name too). Times set by path on symbolic links and
+  directories as well (`sysUtimensat` says `EROFS` for them today, and
+  `dpkg` sets a link's times).
+  - Decided 2026-12-07: a descriptor open on the image's file follows
+    the copy, as Linux since 4.19 (a record per open file of the image
+    that holds the node there is now; a mapping stays on the file it was
+    made on).
+  - *Needs* FS-5. *Done when*: FS-5's host test and QEMU case also
+    write, truncate, `chmod`, `chown`, set the times of, link to and
+    rename files of the image, with a descriptor open before the
+    change reading what was written after it; a crash at any point
+    (`tools/crash-replay`) leaves the image's file or the whole copy.
+- [ ] **FS-35 What `stat` says across the layers**: a device number for each
+  mount (every file says `st_dev` 1 today, so a file of the image and
+  one of the state can have the same device and inode, which `tar`,
+  `cp -a`, `du` and the dynamic loader take for one file); a lower
+  layer's inode numbers told apart by their top bits; a merged directory
+  with a link count of 1 and the image's inode number; `statfs` with the
+  state's numbers and overlayfs's type; `/proc/mounts` and
+  `/proc/self/mountinfo` made from the mount table (a fixed text today;
+  this takes FS-19's part of it).
+  - Decided 2026-12-07: a file's inode number changes when it is copied
+    up, as Linux's across two filesystems; a directory's does not.
+  - *Needs* FS-5. *Done when*: no two files anywhere have the same
+    device and inode, `find`, `du` and `cp -a` from busybox walk a
+    merged tree right, and `/proc/mounts` lists what is mounted.
 
 *When needed*
 
@@ -364,7 +399,7 @@ Next free id: FS-29
   leaves one turn a lookup (`erofsfs.nodeOf`, reading the inode). Readers
   of an image need no lock against each other beyond the caches they
   share (`erofsfs.zig`).
-- [ ] **FS-? EROFS: fragments** (`-Efragments`, `-Eall-fragments`): the
+- [ ] **FS-36 EROFS: fragments** (`-Efragments`, `-Eall-fragments`): the
   tails of compressed files, or whole files, kept in one packed inode
   the superblock names. Refused today (`error.Unsupported`, `EIO` to a
   read; the reason in the file's top comment); `mkfs.erofs` does not
@@ -372,16 +407,16 @@ Next free id: FS-29
   kept for the files that share it (taken out of FS-4, 2026-12-07).
   - *Done when*: every file of a `mkfs.erofs -zlz4hc -Efragments` and
     `-Eall-fragments` image of the test tree reads back as its source.
-- [ ] **FS-? EROFS: the other compression algorithms** (LZMA, DEFLATE,
+- [ ] **FS-37 EROFS: the other compression algorithms** (LZMA, DEFLATE,
   zstd: `-zlzma`, `-zdeflate`, `-zzstd`), each a decoder of our own in
   Zig with the bounds of the LZ4 one; refused today
   (`error.Unsupported`). When an image we must read uses one (taken out
   of FS-4, 2026-12-07).
-- [ ] **FS-? EROFS: lclusters of more than one block** (`h_clusterbits`
+- [ ] **FS-38 EROFS: lclusters of more than one block** (`h_clusterbits`
   not 0, made by no `mkfs.erofs` today) **and the 48-bit layout's extent
   records** (`Z_EROFS_ADVISE_EXTENTS`); both refused today
   (`error.Unsupported`) (taken out of FS-4, 2026-12-07).
-- [ ] **FS-? EROFS: a pcluster decoded into all of its pages at once**,
+- [ ] **FS-39 EROFS: a pcluster decoded into all of its pages at once**,
   as Linux does, instead of each page from the extent's start or from
   where the last read of the volume stopped (`erofs.Decoding`): a read
   that goes backwards, or two files read in turn, decodes again what it
@@ -436,6 +471,41 @@ Next free id: FS-29
   with 2 and 4 (2026-12-02), where myfs's, whose open file holds its
   object (`myfsfs.objectThrough`), is 1.2–1.9. The object held by the
   node once found, as myfs does.
+- [ ] **FS-29 A walk that goes on after a link, and `..` walked.** `vfs.walk`
+  puts a link's target into the path and starts again from the root, so
+  a path through k links looks the names before each of them up again
+  (each a hit in the cache of names), and `..` is taken out of the path
+  before the walk (`normalize`: `a/link/..` is `a`, not the parent of
+  what the link points to, which is what Linux says). Going on from the
+  link's directory needs the walk to keep its place across the splice;
+  `..` walked needs a directory's parent in the cache of names. When a
+  program depends on Linux's `..`, or paths with many links are measured
+  slow.
+- [ ] **FS-30 The other calls on the walk's answer.** `stat`, `open`, `access`
+  and `execve` use what the walk found (`vfs.Walked`); `unlink`, `mkdir`,
+  `rmdir`, `rename`, `link`, `symlink`, `readlink`, `chdir`, `chmod`,
+  `truncate`, `utimensat` and the rest still ask what the name is by its
+  path after the walk (`syscall.named`, `vfs.kindOf`, and the
+  filesystem's call by the path), a second walk through the cache. The
+  ones that change a name want the parent directory from the walk
+  (Linux's `LOOKUP_PARENT`), which `Walk` has at the last name and does
+  not hand out yet. When `native_create` or `native_unlink` is looked at
+  again.
+- [ ] **FS-31 A path walk's frames in Debug.** A `syscall.Path` carries what
+  its walk found, and `vfs.whatAt`, the walk of the calls that
+  take a plain path, has a frame of 480 bytes in Debug where it had 240
+  (`zig build check-frames` passes; the deepest path, `execve`'s lookup
+  of the interpreter, is a little shallower than it was, since it uses
+  the walk's answer). If the stack's peak in a Debug run comes near the
+  12 KiB warning again, `whatAt`'s `Walk` is the first place to look.
+- [ ] **FS-32 An unmount that fails hides the mount for a moment.** `unmount`
+  closes the slot before it looks whether the mount is held or busy, and
+  opens it again if it is: a walk in between does not see the mount and
+  finds what is under the mount point (as before this, for a shorter
+  moment: now the look at every CPU's count is in it). Linux's `umount`
+  of a busy mount hides nothing. A state of its own for "being
+  unmounted", which walks see as mounted and wait out or take as busy,
+  when a program is seen to meet it.
 
 ## Networking
 
@@ -683,8 +753,8 @@ Next free id: VIEW-12
     programs check it), and the MyOS call narrows for anyone; (3) a
     process in a view may mount into it only the devices the view was
     given (they are in `/dev` since 0.1).
-  - *Needs* FS-6 (the walk is where a view's root and its translation
-    go: `Walk.begin`, `mountAt`, `spliceTarget` in `vfs.zig`). *Done
+  - The walk is where a view's root and its translation go
+    (`Walk.begin`, `mountAt`, `spliceTarget` in `vfs.zig`). *Done
     when*: a process whose view shows a directory as `/` sees only it,
     by every call that takes or gives back a path (the list above), on
     the host against a model and in QEMU; `chroot` and `pivot_root`
@@ -747,7 +817,7 @@ Next free id: VIEW-12
     may do with no capabilities in the kernel (all of it, as
     `CAP_DAC_OVERRIDE`), the sticky bit of `/tmp`, set-group-ID
     directories, and what FAT32, which keeps no owners, says.
-  - *Needs* FS-6 (the walk checks each directory). *Done when*: the
+  - The walk checks each directory. *Done when*: the
     permission cases of a known suite for Linux (LTP's or xfstests'
     `generic` ones that fit) pass on myfs and the filesystem in memory,
     and every case of today still passes as user 0.
@@ -821,10 +891,24 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-13
+Next free id: PROG-14
 
 *Planned*
 
+- [ ] **PROG-13 MyOS's `init` where no package of Debian's is**: the kernel
+  starts `/sbin/init` (`src/main.zig`), and the image has `/sbin` as a
+  link to `usr/bin`; Debian's tree has `/sbin` as a link to `usr/sbin`
+  and an `init` of its own, and the state's name is what is seen (FS-5),
+  so a package could change what the machine starts. The kernel starts
+  MyOS's `init` by a path of MyOS's own under `/usr/lib` (as
+  `/usr/lib/myos/init`), `/sbin/init` staying a name for it while
+  nothing hides it; and the image's links (`/bin`, `/sbin`, `/lib`,
+  `/lib64`) are made as Debian's are (`scripts/build.sh`).
+  - Decided 2026-12-07 (chosen over a list of paths the state may not
+    hide, and over leaving it).
+  - *Done when*: the system boots with a file put at `/usr/sbin/init`
+    and at `/sbin/init` on the state (a QEMU case), and the shell and
+    every scenario start as before.
 - [ ] **PROG-9 Debian's first tree, the seed**: the smallest tree `apt`
   runs in (`libc6`, `dpkg`, `apt` and the essential set), made on the
   build host from a list of packages (`mmdebstrap`, pinned through
@@ -856,7 +940,8 @@ Next free id: PROG-13
   set its scripts assume (`dash`, `coreutils`, `perl-base`, `tar`), the
   helpers it forks and their pipes, its locks (`fcntl`), the user
   `_apt` it downloads as, its HTTPS method and signature check; a
-  `policy-rc.d` that starts no service. Not `chroot`, which `dpkg`
+  `policy-rc.d` that starts no service; `sync_file_range`, which it
+  calls on what it unpacks (no such call today). Not `chroot`, which `dpkg`
   calls only when given another root. `tools/add-glibc`'s list goes
   when the tree replaces it, and the cases that use it (.NET, `script`,
   tmux) run on the seed's C library.
@@ -1038,7 +1123,7 @@ Next free id: HW-10
 
 ## Testing, CI and observability
 
-Next free id: TEST-7
+Next free id: TEST-9
 
 *When needed*
 
@@ -1067,6 +1152,21 @@ Next free id: TEST-7
 - [ ] **TEST-6 CPU and memory usage statistics, scheduler tracing and kernel
   profiling** beyond `/proc/syscalls`, `/proc/lockstat`, `schedstat` and
   the `-Dbench` profiler.
+- [ ] **TEST-7 `/test/fork`'s check of a child's CPU time goes by the machine's
+  load**: check 99 has a child spin for 30 ms of the clock and expects
+  20 ms of user time in `RUSAGE_CHILDREN`; with two copies at once on a
+  busy CI machine the child gets less, and its loop asks the clock by a
+  system call each round, so much of its time is system time (failed
+  once, `QEMU tests (ReleaseSafe)`, 2026-12-07, passed when run again).
+  Spin until the child's own CPU time (`CLOCK_PROCESS_CPUTIME_ID`) is
+  30 ms, and count user and system time together.
+- [ ] **TEST-8 The host tests under kcov near the job's 20 minutes**: the
+  coverage job took 18 minutes on one green run (2026-12-06) and was
+  stopped at 20 twice on 2026-12-07; here the same step takes 5 to 9
+  minutes, a threaded test (`walk_test.zig`'s unmount under walks) 3.7
+  of them before its rounds were cut to a tenth. Find what the time
+  goes to under kcov (threads, each stopped at every new line), and
+  bound the threaded tests by time there.
 
 ---
 

@@ -599,3 +599,92 @@ the btrfs on-disk format and checksumming documentation
 Specification, and OpenZFS `include/sys/spa.h`, `txg.h`,
 `module/zfs/metaslab.c`, `vdev_label.c`; the Apple File System Reference
 (2020); the ext4 superblock documentation (docs.kernel.org/filesystems/ext4/super.html).
+
+## The state over the whole tree: the design
+
+Not built yet: what FS-33, FS-5, FS-34 and FS-35 in the
+[roadmap](todo.md) build, worked out and decided on 2026-12-07. Each of
+them moves its part of this section to where it belongs once it is built.
+
+Today `fs/subtree.zig` lays the state's `/etc` over the image's and puts
+the state's `/var`, `/home` and `/root` in place; a file of the image
+cannot be written or removed. The state is to lie over the whole tree, as
+Linux's overlayfs lays an upper directory over lower ones, so that
+`dpkg` and `apt` write Debian's tree to the state volume and the image
+stays read-only.
+
+**Where.** A filesystem type of its own, `fs/overlay.zig`: a `vfs.Fs`
+over an ordered list of layers, the top one writable (myfs; a filesystem
+in memory later), the rest read-only (EROFS). Mounted once, at `/`; the
+four `subtree` mounts go, and `/var`, `/home`, `/root`, `/etc` and `/usr`
+are parts of one union. The VFS's walk and its cache of names stay as
+they are: the overlay answers `Fs.what` with the merged result, so a name
+only the image has is asked of two layers once and is one look in the
+cache after. The list of layers is a list (not "the lower one"), and a
+read-only layer may hold whiteouts too, so that a third layer with the
+top one in memory (PROG-11) is an addition, not a change.
+
+**A path's meaning.** A path is walked a name at a time over the layers
+that still apply: a layer stops applying where a layer above has a
+whiteout or something that is no directory at that name, and every layer
+below stops applying under an opaque directory. Asking a lower layer by
+the whole path, as `subtree` does, is wrong once there are whiteouts.
+
+**Whiteouts and opaque directories** (FS-33). A name of the image taken
+away is a directory entry of the state's with the type `DT_WHT` (14) and
+no inode; a directory made where one of the image's was removed carries
+a flag in its inode that hides the image's entries (opaque). Both under
+one incompatible feature of myfs's format, set when the first is
+written. myfs mounted alone shows a whiteout as a character device 0/0,
+as Linux shows overlayfs's. myfs has no extended attributes, which is
+why these are not overlayfs's.
+
+**Copy-up** (FS-34). A file of the image is copied to the state when it
+is opened for writing, truncated, has its mode, owner or times set, is
+linked to, or is renamed: its data, mode, owner and times, into a file
+with no name (on myfs's orphan list, so a crash frees it), which one
+operation of myfs then links into place. The directories above it are
+made with the image's mode, owner and times. With `O_TRUNC` only the
+metadata is copied. The VFS calls the overlay for it between
+`beginChange` and `endChange`, so the cache of names lets go of the
+name's handle.
+
+**One operation each.** Whatever touches both layers is one operation of
+myfs's, whole or not there after a crash: unlink with a whiteout, rename
+with a whiteout at the old name, rmdir with a whiteout, mkdir over a
+whiteout with the opaque flag, a copied file linked into place.
+
+**Listings.** The state's entries first, without whiteouts; then each
+lower layer's, without the names a layer above has. The position
+(`telldir`) says which layer and where in it, so nothing is kept in
+memory and a position stays good.
+
+Decided 2026-12-07:
+
+- Where both have a name, the state's is seen, for ever: a new image
+  (FS-3) does not bring back what was removed or changed. A way to give
+  one path back to the image can come with FS-3.
+- `rename` of a directory the image has, or has a part of, fails with
+  `EXDEV`, as overlayfs's does by default (`mv` copies and removes).
+  Nothing kept on the state points into the image, so a new image
+  cannot break it. `dpkg` renames no directory in an ordinary unpack.
+- A file of the image open when it is copied up: the descriptor follows
+  the copy (reads see the new contents; `fchmod`, `fchown`, `futimens`
+  and `ftruncate` through it work), as Linux since 4.19. A mapping stays
+  on the file it was made on, as on Linux.
+- A file's inode number changes when it is copied up; a directory keeps
+  the image's. The overlay has a device number of its own, and a lower
+  layer's inode numbers are told apart from the state's by their top
+  bits (FS-35).
+- `/var`, `/home` and `/root` are ordinary merged directories; the
+  build checks that the image's are empty.
+- MyOS's `init` is started from a path no package of Debian's has
+  (PROG-13), and the image's links (`/sbin`, `/bin`, `/lib`) are as
+  Debian's, so that Debian's tree over them changes nothing that boots.
+
+Tested by a host test that plays random operations on an overlay of an
+EROFS image made in memory and a myfs volume against a model of one
+plain tree (as `tests/host/myfs_test.zig` does for myfs), the volume
+closed and opened again in between, the image's bytes never changing;
+the new operations of myfs's in `tools/crash-replay`; and the `image`
+scenario in QEMU across a restart.

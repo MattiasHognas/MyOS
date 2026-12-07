@@ -88,10 +88,23 @@ var ready = false;
 /// Bytes of memory for each entry the cache may hold.
 const BYTES_PER_ENTRY = 8192;
 
-/// Make the cache and have the VFS walk paths through it. Once, at boot,
-/// before the first filesystem is mounted. Without memory for it, paths
-/// are walked by the filesystems, as without a cache.
+/// The number of the CPU the caller is on, for the VFS's counts of the
+/// holds of mounts, a CPU's each (`vfs.useStripes`). The caller may be
+/// moved after: the VFS needs it only to spread the counts.
+fn cpuNumber() usize {
+    return if (percpu.currentIfReady()) |c| c.id else 0;
+}
+
+comptime {
+    std.debug.assert(vfs.MAX_STRIPES >= percpu.MAX_CPUS);
+}
+
+/// Make the cache and have the VFS walk paths through it, its holds of
+/// mounts counted a CPU each. Once, at boot, before the first filesystem
+/// is mounted. Without memory for the cache, paths are walked by the
+/// filesystems, as without a cache.
 pub fn init() void {
+    vfs.useStripes(cpuNumber);
     const total = pmm.totalPages();
     low_free = pagecache.defaultLimits().low_free;
     const limit = total * pmm.PAGE_SIZE / BYTES_PER_ENTRY;

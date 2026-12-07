@@ -300,7 +300,8 @@ disassembly. The limits can be changed with `MYOS_FRAME_HARD_LIMIT`,
 
 The kernel's blocking protocols (sleeping and waking, the context switch
 and idling, timeouts, the mutex, a request ended while its submitter
-cancels it) and the cache of names' grace period are checked as models
+cancels it), the cache of names' grace period and the hold a path walk
+takes of a mount against its unmount are checked as models
 before they are relied on with several CPUs. A model
 describes a protocol as a handful of variables and steps;
 `tools/modelcheck/modelcheck.zig` tries the steps in every order they can
@@ -318,7 +319,8 @@ that leads there.
   cannot fail proves nothing.
 - A model is not the code. When the code it names changes, change the model.
 - The models take one step at a time in one order of all of them, as if
-  every store were seen at once, except `names_grace.zig`, which models
+  every store were seen at once, except `names_grace.zig` and
+  `mount_pin.zig`, which model
   x86's store buffers: a plain store waits in its CPU's buffer while the
   CPU's later loads go first, until the buffer empties (a step of its
   own) or a locked instruction empties it. A protocol whose safety rests

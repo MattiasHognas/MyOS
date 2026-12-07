@@ -463,6 +463,22 @@ pub fn main() noreturn {
     }
     expect(lib.munmap(storm_area - 4096, STORM_PAGES * 4096 + 4096) == 0, 165);
 
+    // --- Threads that end while the process ends: each announces its end
+    // (the kernel writes where `CLONE_CHILD_CLEARTID` said, in the
+    // process's memory) at the moment the first thread ends the process
+    // and its memory goes. In a child each time, which ends at once.
+    for (0..40) |round| {
+        const child = lib.syscall(Sys.fork, 0, 0, 0);
+        if (child == 0) {
+            for (&handles) |*h| _ = start(h, marks, round);
+            // Some rounds the threads get a turn first, some not.
+            if (round % 4 == 1) _ = lib.syscall(Sys.sched_yield, 0, 0, 0);
+            _ = lib.syscall(Sys.exit_group, 0, 0, 0);
+        }
+        var status: i32 = -1;
+        expect(lib.syscall6(Sys.wait4, child, @intFromPtr(&status), 0, 0, 0, 0) == child and status == 0, 166);
+    }
+
     // --- clone3: the same thread, asked for with a structure.
     const all_flags = THREAD_FLAGS | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
     const tid3 = start3(&handles[0], marks, 77, @sizeOf(abi.CloneArgs), all_flags);
