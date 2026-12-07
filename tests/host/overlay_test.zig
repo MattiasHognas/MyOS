@@ -30,6 +30,7 @@ const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectError = std.testing.expectError;
 const expectEqualStrings = std.testing.expectEqualStrings;
+const expectEqualSlices = std.testing.expectEqualSlices;
 const gpa = std.testing.allocator;
 
 const Disk = myfs_test.Disk;
@@ -87,9 +88,9 @@ const Image = struct {
         return true;
     }
 
-    /// A file's node holds a copy of its inode.
-    const File = struct { img: *Image, ino: erofs.Inode };
-    const ops: vfs.Ops = .{ .read = read, .release = release };
+    /// A file's node holds a copy of its inode, counted.
+    const File = struct { img: *Image, ino: erofs.Inode, refs: u32 = 1 };
+    const ops: vfs.Ops = .{ .read = read, .retain = retain, .release = release };
 
     fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
         const img = of(ctx);
@@ -105,8 +106,14 @@ const Image = struct {
         return f.img.vol.read(&f.ino, offset, buf) catch 0;
     }
 
+    fn retain(node: *const vfs.Node) void {
+        @as(*File, @ptrFromInt(node.ctx)).refs += 1;
+    }
+
     fn release(node: *const vfs.Node) void {
-        gpa.destroy(@as(*File, @ptrFromInt(node.ctx)));
+        const f: *File = @ptrFromInt(node.ctx);
+        f.refs -= 1;
+        if (f.refs == 0) gpa.destroy(f);
     }
 
     fn isDir(ctx: *anyopaque, path: []const u8) bool {
@@ -184,6 +191,17 @@ const State = struct {
     fs: vfs.Fs,
     /// The time each change is stamped with (advanced by `tick`).
     now: i64 = 1_800_000_000 * std.time.ns_per_s,
+    /// Files made with no name and named, counted.
+    steps: u32 = 0,
+    /// With a list: after each change a copy-up makes (a file made with
+    /// no name, a piece of its data written, its times set, it named),
+    /// the volume committed and the disk copied into the list, as a crash
+    /// right then would leave it (`point`).
+    crashes: ?*std.ArrayList(*Disk) = null,
+    /// How many nodes each inode has out: a file whose last name goes
+    /// while it is open stays, on the orphan list, as myfsfs keeps it
+    /// (`KeepOpen`), until its last node goes.
+    open: std.AutoHashMapUnmanaged(u64, u32) = .empty,
 
     fn make() !*State {
         const s = try gpa.create(State);
@@ -191,8 +209,35 @@ const State = struct {
         s.* = .{ .disk = try Disk.init(8 << 20, 512), .vol = undefined, .fs = undefined };
         errdefer s.disk.deinit();
         s.vol = try myfs_test.makeOn(s.disk);
+        s.keep();
         s.fill();
         return s;
+    }
+
+    /// A crash state now, if they are collected (`crashes`).
+    fn point(s: *State) void {
+        const list = s.crashes orelse return;
+        s.vol.commit() catch @panic("commit");
+        const d = s.disk.copy() catch @panic("out of memory");
+        list.append(gpa, d) catch @panic("out of memory");
+    }
+
+    /// A state on `disk` (taken over), as a boot after a crash opens it.
+    fn adopt(disk: *Disk) !*State {
+        const s = try gpa.create(State);
+        errdefer gpa.destroy(s);
+        s.* = .{ .disk = disk, .vol = try myfs_test.openOn(disk), .fs = undefined };
+        s.keep();
+        s.fill();
+        return s;
+    }
+
+    fn keep(s: *State) void {
+        s.vol.keep_open = .{ .ctx = s, .is_open = isOpen };
+    }
+
+    fn isOpen(ctx: *anyopaque, ino: u64) bool {
+        return of(ctx).open.contains(ino);
     }
 
     fn fill(s: *State) void {
@@ -222,6 +267,9 @@ const State = struct {
             .mkdir_opaque = mkdirOpaque,
             .mkdir_as = mkdirAs,
             .symlink_as = symlinkAs,
+            .create_unnamed = createUnnamed,
+            .link_unnamed = linkUnnamed,
+            .set_times = setTimesAt,
         };
     }
 
@@ -231,11 +279,13 @@ const State = struct {
         s.vol.close();
         try myfs_test.expectClean(s.disk);
         s.vol = try myfs_test.openOn(s.disk);
+        s.keep();
     }
 
     fn deinit(s: *State) void {
         s.vol.close();
         s.disk.deinit();
+        s.open.deinit(gpa);
         gpa.destroy(s);
     }
 
@@ -287,13 +337,30 @@ const State = struct {
         return .{ .ino = ino, .i = i };
     }
 
-    const File = struct { s: *State, ino: u64 };
-    const ops: vfs.Ops = .{ .read = read, .write = write, .truncate = truncate, .size = size, .release = release };
+    /// A file's node, counted.
+    const File = struct { s: *State, ino: u64, refs: u32 = 1 };
+    const ops: vfs.Ops = .{
+        .read = read,
+        .write = write,
+        .truncate = truncate,
+        .size = size,
+        .meta = meta,
+        .set_times = setTimes,
+        .set_mode = setNodeMode,
+        .set_owner = setNodeOwner,
+        .retain = retain,
+        .release = release,
+    };
 
     fn nodeFor(s: *State, ino: u64) ?vfs.Node {
         const i = s.vol.stat(ino) catch return null;
         if (i.fileType() != .file) return null;
         const f = gpa.create(File) catch return null;
+        const n = s.open.getOrPut(gpa, ino) catch {
+            gpa.destroy(f);
+            return null;
+        };
+        n.value_ptr.* = if (n.found_existing) n.value_ptr.* + 1 else 1;
         f.* = .{ .s = s, .ino = ino };
         return .{ .size = i.size, .ctx = @intFromPtr(f), .ops = &ops, .ino = ino };
     }
@@ -310,7 +377,9 @@ const State = struct {
     fn write(node: *const vfs.Node, offset: u64, data: []const u8) vfs.Error!usize {
         const f = fileOf(node);
         f.s.stamp();
-        return f.s.vol.write(f.ino, offset, data) catch |e| err(e);
+        const n = f.s.vol.write(f.ino, offset, data) catch |e| return err(e);
+        f.s.point();
+        return n;
     }
 
     fn truncate(node: *const vfs.Node, to: u64) vfs.Error!void {
@@ -325,8 +394,49 @@ const State = struct {
         return i.size;
     }
 
+    fn meta(node: *const vfs.Node) vfs.Meta {
+        const f = fileOf(node);
+        const i = f.s.vol.stat(f.ino) catch return .{ .atime = 0, .mtime = 0, .ctime = 0, .nlink = 0, .mode = 0 };
+        return .{ .atime = nanos(i.atime), .mtime = nanos(i.mtime), .ctime = nanos(i.ctime), .nlink = i.nlink, .mode = @intCast(i.mode & 0o7777), .uid = i.uid, .gid = i.gid, .ino = f.ino };
+    }
+
+    fn nodeAttr(node: *const vfs.Node, a: myfs.volume.Attr) vfs.Error!void {
+        const f = fileOf(node);
+        f.s.stamp();
+        f.s.vol.setAttr(f.ino, a) catch |e| return err(e);
+    }
+
+    fn setTimes(node: *const vfs.Node, atime: ?i64, mtime: ?i64) vfs.Error!void {
+        try nodeAttr(node, .{ .atime = if (atime) |t| timeOf(t) else null, .mtime = if (mtime) |t| timeOf(t) else null });
+        fileOf(node).s.point();
+    }
+
+    fn setNodeMode(node: *const vfs.Node, mode: u16) vfs.Error!void {
+        return nodeAttr(node, .{ .mode = mode });
+    }
+
+    fn setNodeOwner(node: *const vfs.Node, uid: ?u32, gid: ?u32) vfs.Error!void {
+        return nodeAttr(node, .{ .uid = uid, .gid = gid });
+    }
+
+    fn retain(node: *const vfs.Node) void {
+        fileOf(node).refs += 1;
+    }
+
     fn release(node: *const vfs.Node) void {
-        gpa.destroy(fileOf(node));
+        const f = fileOf(node);
+        f.refs -= 1;
+        if (f.refs != 0) return;
+        const s = f.s;
+        const n = s.open.getPtr(f.ino).?;
+        n.* -= 1;
+        if (n.* == 0) {
+            _ = s.open.remove(f.ino);
+            // Its last name gone, or never given (a copy not named): it
+            // goes, as myfsfs's last release frees it.
+            if (s.vol.isOrphan(f.ino) catch false) s.vol.releaseOrphan(f.ino) catch {};
+        }
+        gpa.destroy(f);
     }
 
     fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
@@ -538,6 +648,38 @@ const State = struct {
         const ino = s.vol.symlink(at.dir, at.name, target, copy.uid, copy.gid) catch |e| return err(e);
         return s.madeAs(ino, at.dir, was, copy);
     }
+
+    fn createUnnamed(ctx: *anyopaque, mode: u16, uid: u32, gid: u32) vfs.Error!vfs.Node {
+        const s = of(ctx);
+        s.stamp();
+        const ino = s.vol.createUnnamed(mode, uid, gid) catch |e| return err(e);
+        s.steps += 1;
+        s.point();
+        return s.nodeFor(ino) orelse {
+            s.vol.releaseOrphan(ino) catch {};
+            return error.NoSpace;
+        };
+    }
+
+    fn linkUnnamed(ctx: *anyopaque, node: *const vfs.Node, path: []const u8, whiteout_at: ?[]const u8) vfs.Error!void {
+        const s = of(ctx);
+        if (node.ops != &ops) return error.Invalid;
+        const f = fileOf(node);
+        const to = try s.place(path);
+        var wh: ?myfs.volume.At = null;
+        if (whiteout_at) |p| {
+            const w = try s.place(p);
+            wh = .{ .dir = w.dir, .name = w.name };
+        }
+        s.stamp();
+        s.vol.linkUnnamed(f.ino, to.dir, to.name, .{ .whiteout_at = wh }) catch |e| return err(e);
+        s.steps += 1;
+        s.point();
+    }
+
+    fn setTimesAt(ctx: *anyopaque, path: []const u8, atime: ?i64, mtime: ?i64) vfs.Error!void {
+        return of(ctx).attr(path, .{ .atime = if (atime) |t| timeOf(t) else null, .mtime = if (mtime) |t| timeOf(t) else null });
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -594,9 +736,13 @@ const Stack = struct {
     sum: u64,
 
     fn make() !*Stack {
+        return makeWith(&image_tree);
+    }
+
+    fn makeWith(tree: []const mkerofs.Node) !*Stack {
         const k = try gpa.create(Stack);
         errdefer gpa.destroy(k);
-        const image = try Image.make(&image_tree);
+        const image = try Image.make(tree);
         errdefer image.deinit();
         k.* = .{ .image = image, .state = try State.make(), .sum = std.hash.Wyhash.hash(0, image.bytes) };
         try k.lay();
@@ -604,7 +750,7 @@ const Stack = struct {
     }
 
     fn lay(k: *Stack) !void {
-        if (!overlay.make(gpa, &.{ &k.state.fs, &k.image.fs }, null, &k.fs)) return error.OutOfMemory;
+        if (!overlay.make(gpa, &.{ &k.state.fs, &k.image.fs }, .{}, &k.fs)) return error.OutOfMemory;
     }
 
     /// The state committed, checked and opened again, and the overlay
@@ -647,12 +793,37 @@ const Stack = struct {
         _ = try vfs.write(&node, 0, data);
     }
 
-    /// The file at `path` written over: emptied, then `data`.
+    /// The file at `path` written over: emptied, then `data`. As the VFS
+    /// opens it with `O_TRUNC`: copied up first if it is the image's,
+    /// without its data (`vfs.prepareWrite`).
     fn rewrite(k: *Stack, path: []const u8, data: []const u8) vfs.Error!void {
+        try k.prepare(path, false);
         const node = k.fs.lookup(k.fs.ctx, path) orelse return error.NotFound;
         defer vfs.release(&node);
         try vfs.truncate(&node, 0);
         _ = try vfs.write(&node, 0, data);
+    }
+
+    /// What `vfs.prepareWrite` does before a file is changed: a file the
+    /// overlay says is the image's (`What.lower`) copied up.
+    fn prepare(k: *Stack, path: []const u8, keep_data: bool) vfs.Error!void {
+        var w: vfs.What = undefined;
+        k.fs.what.?(k.fs.ctx, path, &w, &.{});
+        if (w.lower) try k.fs.copy_up.?(k.fs.ctx, path, keep_data);
+    }
+
+    /// The file at `path` made `size` bytes long (`truncate`).
+    fn truncateTo(k: *Stack, path: []const u8, size: u64) vfs.Error!void {
+        try k.prepare(path, size != 0);
+        const node = k.fs.lookup(k.fs.ctx, path) orelse return error.NotFound;
+        defer vfs.release(&node);
+        try vfs.truncate(&node, size);
+    }
+
+    /// The modification time `stat` gives for what `path` names.
+    fn mtimeOf(k: *Stack, path: []const u8) ?i64 {
+        var m: vfs.Meta = undefined;
+        return if (k.fs.meta_of.?(k.fs.ctx, path, &m)) m.mtime else null;
     }
 
     fn linkTarget(k: *Stack, path: []const u8, buf: []u8) ?[]const u8 {
@@ -720,12 +891,6 @@ test "a name of the image taken away, made again, renamed over" {
     defer k.deinit();
     var buf: [64]u8 = undefined;
     const ov = &k.fs;
-    // Not written, not given a mode, not linked to (its data is not
-    // copied up yet).
-    try expectError(error.ReadOnly, k.rewrite("/etc/motd", "x"));
-    try expectError(error.ReadOnly, ov.set_mode.?(ov.ctx, "/etc/motd", 0o600));
-    try expectError(error.ReadOnly, ov.link.?(ov.ctx, "/etc/motd", "/etc/motd2"));
-    try expectError(error.ReadOnly, ov.rename.?(ov.ctx, "/etc/motd", "/etc/motd2"));
     try expectError(error.Exists, k.put("/etc/motd", "x"));
     // Taken away: a whiteout on the state, which the state's listing does
     // not show, nor the overlay's.
@@ -896,7 +1061,7 @@ test "three layers: a whiteout and an opaque directory of a middle one" {
     _ = try vfs.write(&ls, 0, "middle ls");
     vfs.release(&ls);
     var fs: vfs.Fs = undefined;
-    try expect(overlay.make(gpa, &.{ &top.fs, &middle.fs, &image.fs }, null, &fs));
+    try expect(overlay.make(gpa, &.{ &top.fs, &middle.fs, &image.fs }, .{}, &fs));
     defer overlay.destroy(fs);
     var w: vfs.What = undefined;
     fs.what.?(fs.ctx, "/etc/motd", &w, &.{});
@@ -978,11 +1143,275 @@ test "busy while mounted for good; loosened, not for what a layer holds" {
     var top = k.state.fs;
     top.busy = alwaysBusy;
     var fs: vfs.Fs = undefined;
-    try expect(overlay.make(gpa, &.{ &top, &k.image.fs }, null, &fs));
+    try expect(overlay.make(gpa, &.{ &top, &k.image.fs }, .{}, &fs));
     defer overlay.destroy(fs);
     try expect(fs.busy.?(fs.ctx));
     overlay.loosen(fs);
     try expect(!fs.busy.?(fs.ctx));
+}
+
+/// The image with a file of `BIG` bytes besides (several pieces of a
+/// copy: `COPY_CHUNK` in overlay.zig is 64 KiB), at `/big`.
+const BIG = 200_003;
+
+fn bigData() ![]u8 {
+    const data = try gpa.alloc(u8, BIG);
+    for (data, 0..) |*b, i| b.* = @truncate(i *% 131 +% i / 251);
+    return data;
+}
+
+fn bigTree(data: []const u8) [image_tree.len + 1]mkerofs.Node {
+    var tree: [image_tree.len + 1]mkerofs.Node = undefined;
+    @memcpy(tree[0..image_tree.len], &image_tree);
+    tree[image_tree.len] = .{ .name = "big", .data = data, .mode = 0o640, .uid = 2, .gid = 3 };
+    return tree;
+}
+
+/// The whole of the file at `path`, on the heap.
+fn wholeOf(k: *Stack, path: []const u8) ![]u8 {
+    const node = k.fs.lookup(k.fs.ctx, path) orelse return error.NotFound;
+    defer vfs.release(&node);
+    const buf = try gpa.alloc(u8, @intCast(vfs.sizeOf(&node)));
+    errdefer gpa.free(buf);
+    if (vfs.read(&node, 0, buf) != buf.len) return error.ShortRead;
+    return buf;
+}
+
+test "a file of the image copied up: its data, mode, owner and times, written, truncated, linked to and renamed" {
+    const data = try bigData();
+    defer gpa.free(data);
+    const tree = bigTree(data);
+    const k = try Stack.makeWith(&tree);
+    defer k.deinit();
+    const ov = &k.fs;
+    var buf: [64]u8 = undefined;
+    const image_ns: i64 = IMAGE_TIME * std.time.ns_per_s;
+    // Given a mode: copied, its owner and times the image's.
+    try ov.set_mode.?(ov.ctx, "/etc/secret", 0o640);
+    var m: vfs.Meta = undefined;
+    try expect(k.state.fs.meta_of.?(k.state.fs.ctx, "/etc/secret", &m));
+    try expectEqual(@as(u16, 0o640), m.mode);
+    try expectEqual(@as(u32, 1000), m.uid);
+    try expectEqual(@as(u32, 1000), m.gid);
+    try expectEqual(image_ns, m.mtime);
+    try expectEqualStrings("s\n", k.contents("/etc/secret", &buf).?);
+    // The overlay says it is not the image's any more.
+    var w: vfs.What = undefined;
+    ov.what.?(ov.ctx, "/etc/secret", &w, &.{});
+    try expect(w.kind == .file and !w.lower and w.handle >> 56 == 0);
+    ov.what.?(ov.ctx, "/etc/motd", &w, &.{});
+    try expect(w.kind == .file and w.lower);
+    // A file of several pieces, written in its middle: copied whole first.
+    try k.prepare("/big", true);
+    {
+        const node = ov.lookup(ov.ctx, "/big").?;
+        defer vfs.release(&node);
+        _ = try vfs.write(&node, 100_000, "XYZ");
+    }
+    const big = try wholeOf(k, "/big");
+    defer gpa.free(big);
+    try expectEqual(@as(usize, BIG), big.len);
+    try expectEqualSlices(u8, data[0..100_000], big[0..100_000]);
+    try expectEqualStrings("XYZ", big[100_000..100_003]);
+    try expectEqualSlices(u8, data[100_003..], big[100_003..]);
+    try expectEqual([2]u32{ 2, 3 }, ov.owner_of.?(ov.ctx, "/big").?);
+    try expectEqual(@as(u16, 0o640), ov.mode_of.?(ov.ctx, "/big").?);
+    // Opened to be emptied (`O_TRUNC`): copied without its data.
+    try k.rewrite("/etc/motd", "new motd\n");
+    try expectEqualStrings("new motd\n", k.contents("/etc/motd", &buf).?);
+    // Truncated by path, to a part of it.
+    try k.truncateTo("/etc/passwd", 4);
+    try expectEqualStrings("root", k.contents("/etc/passwd", &buf).?);
+    // Linked to: copied, and both names the copy.
+    try ov.link.?(ov.ctx, "/usr/bin/ls", "/usr/bin/ls2");
+    try ov.set_owner.?(ov.ctx, "/usr/bin/ls2", 9, 9);
+    try expectEqual([2]u32{ 9, 9 }, ov.owner_of.?(ov.ctx, "/usr/bin/ls").?);
+    try expectEqualStrings("ls program", k.contents("/usr/bin/ls2", &buf).?);
+    // Renamed where the state has nothing: copied and renamed in one (a
+    // whiteout at the old name), its times the image's.
+    try ov.rename.?(ov.ctx, "/usr/lib/libc.so", "/usr/lib/libc.so.6");
+    try expectEqualStrings("libc", k.contents("/usr/lib/libc.so.6", &buf).?);
+    try expect(k.kind("/usr/lib/libc.so") == .none);
+    k.state.fs.what.?(k.state.fs.ctx, "/usr/lib/libc.so", &w, &.{});
+    try expect(w.whiteout);
+    try expectEqual(image_ns, k.mtimeOf("/usr/lib/libc.so.6").?);
+    // Renamed over a file of the state's: copied in place first.
+    try k.put("/etc/hostname", "myos\n");
+    try ov.rename.?(ov.ctx, "/usr/lib/myos/init", "/etc/hostname");
+    try expectEqualStrings("init program", k.contents("/etc/hostname", &buf).?);
+    try expect(k.kind("/usr/lib/myos/init") == .none);
+    // Times set by path: a file's, a link's and a directory's of the
+    // image, each copied up.
+    const t: i64 = 1_600_000_000 * std.time.ns_per_s;
+    try ov.set_times.?(ov.ctx, "/usr/share/doc/deep/file", t, t);
+    try ov.set_times.?(ov.ctx, "/usr/sbin/init", t, t);
+    try ov.set_times.?(ov.ctx, "/usr/share", t, t);
+    try expectEqual(t, k.mtimeOf("/usr/share/doc/deep/file").?);
+    try expectEqual(t, k.mtimeOf("/usr/sbin/init").?);
+    try expectEqual(t, k.mtimeOf("/usr/share").?);
+    try expectEqualStrings("../lib/myos/init", k.linkTarget("/usr/sbin/init", &buf).?);
+    try expectEqualStrings("deep down\n", k.contents("/usr/share/doc/deep/file", &buf).?);
+    // Every copy named, none left on the orphan list; all of it kept.
+    try k.reopen();
+    const big2 = try wholeOf(k, "/big");
+    defer gpa.free(big2);
+    try expectEqualSlices(u8, big, big2);
+    try expectEqualStrings("new motd\n", k.contents("/etc/motd", &buf).?);
+    try expectEqualStrings("root", k.contents("/etc/passwd", &buf).?);
+    try expectEqualStrings("init program", k.contents("/etc/hostname", &buf).?);
+    try expectEqual(t, k.mtimeOf("/usr/share/doc/deep/file").?);
+    try expectListing(k, "/usr/lib", "libc.so.6|myos");
+    try expect(k.untouched());
+}
+
+test "a file of the image open before its copy-up reads what was written after; a mapping stays on the image's" {
+    const k = try Stack.make();
+    defer k.deinit();
+    const ov = &k.fs;
+    var buf: [64]u8 = undefined;
+    // Opened (read-only, as a descriptor would be), and mapped.
+    const open = ov.lookup(ov.ctx, "/etc/motd").?;
+    defer vfs.release(&open);
+    const mapped = vfs.nodeNow(&open);
+    defer vfs.release(&mapped);
+    // A second open of it is the same record's.
+    const again = ov.lookup(ov.ctx, "/etc/motd").?;
+    try expectEqual(open.ctx, again.ctx);
+    vfs.release(&again);
+    // Written through another descriptor: copied up, and the open one
+    // reads what was written; the mapping the image's.
+    try k.rewrite("/etc/motd", "changed\n");
+    try expectEqual(@as(u64, 8), vfs.sizeOf(&open));
+    try expectEqualStrings("changed\n", buf[0..vfs.read(&open, 0, &buf)]);
+    try expectEqualStrings("Welcome!\n", buf[0..vfs.read(&mapped, 0, &buf)]);
+    // Opened again now: the state's file itself, not a record.
+    const after = ov.lookup(ov.ctx, "/etc/motd").?;
+    try expect(after.ops != open.ops);
+    vfs.release(&after);
+    // Its mode, owner and times changed through a descriptor open on it
+    // (`fchmod`, `fchown`, `futimens`): copied up first.
+    const passwd = ov.lookup(ov.ctx, "/etc/passwd").?;
+    defer vfs.release(&passwd);
+    try vfs.setNodeMode(&passwd, 0o600);
+    try vfs.setNodeOwner(&passwd, 4, 5);
+    try vfs.setTimes(&passwd, 7, 7);
+    try expectEqual(@as(u16, 0o600), ov.mode_of.?(ov.ctx, "/etc/passwd").?);
+    try expectEqual([2]u32{ 4, 5 }, ov.owner_of.?(ov.ctx, "/etc/passwd").?);
+    try expectEqual(@as(i64, 7), k.mtimeOf("/etc/passwd").?);
+    try expectEqual(@as(u16, 0o600), vfs.modeOfNode(&passwd).?);
+    try expectEqualStrings("root:x:0:0::/root:/bin/sh\n", buf[0..vfs.read(&passwd, 0, &buf)]);
+    // One whose name was taken away is not copied (`EROFS`), and reads
+    // the image's still.
+    const busybox = ov.lookup(ov.ctx, "/usr/bin/busybox").?;
+    defer vfs.release(&busybox);
+    try ov.unlink.?(ov.ctx, "/usr/bin/busybox");
+    try expectError(error.ReadOnly, vfs.setNodeMode(&busybox, 0o700));
+    try expectEqualStrings("busybox program", buf[0..vfs.read(&busybox, 0, &buf)]);
+    // Copied up, then its name taken away: the open one reads the copy.
+    const ls = ov.lookup(ov.ctx, "/usr/bin/ls").?;
+    defer vfs.release(&ls);
+    try k.prepare("/usr/bin/ls", true);
+    {
+        const node = ov.lookup(ov.ctx, "/usr/bin/ls").?;
+        defer vfs.release(&node);
+        _ = try vfs.write(&node, 0, "LS");
+    }
+    try ov.unlink.?(ov.ctx, "/usr/bin/ls");
+    try expectEqualStrings("LS program", buf[0..vfs.read(&ls, 0, &buf)]);
+    try expect(k.untouched());
+}
+
+test "a crash at any point of a copy-up leaves the image's file or the whole copy" {
+    const data = try bigData();
+    defer gpa.free(data);
+    const tree = bigTree(data);
+    const k = try Stack.makeWith(&tree);
+    defer k.deinit();
+    var crashes: std.ArrayList(*Disk) = .empty;
+    defer {
+        for (crashes.items) |d| d.deinit();
+        crashes.deinit(gpa);
+    }
+    // A crash state after each change the copy makes: the file made,
+    // each piece of its data, its times, its name; and the mode after.
+    k.state.crashes = &crashes;
+    try k.fs.set_mode.?(k.fs.ctx, "/big", 0o600);
+    k.state.crashes = null;
+    try expect(crashes.items.len >= 6);
+    var whole: usize = 0;
+    for (crashes.items) |d| {
+        // Taken over by a state of its own, opened as after a crash, under
+        // an overlay of its own.
+        try myfs_test.expectClean(d);
+        const disk = try d.copy();
+        const state = try State.adopt(disk);
+        defer state.deinit();
+        var fs: vfs.Fs = undefined;
+        try expect(overlay.make(gpa, &.{ &state.fs, &k.image.fs }, .{}, &fs));
+        defer overlay.destroy(fs);
+        var w: vfs.What = undefined;
+        state.fs.what.?(state.fs.ctx, "/big", &w, &.{});
+        if (w.kind == .file) whole += 1 else try expect(w.kind == .none);
+        // Either way, what is seen there is the whole file, with the
+        // image's times.
+        const node = fs.lookup(fs.ctx, "/big").?;
+        defer vfs.release(&node);
+        const got = try gpa.alloc(u8, @intCast(vfs.sizeOf(&node)));
+        defer gpa.free(got);
+        try expectEqual(@as(usize, BIG), vfs.read(&node, 0, got));
+        try expectEqualSlices(u8, data, got);
+        var m: vfs.Meta = undefined;
+        try expect(fs.meta_of.?(fs.ctx, "/big", &m));
+        try expectEqual(@as(i64, IMAGE_TIME * std.time.ns_per_s), m.mtime);
+    }
+    // The states after the copy was named have it; those before, not.
+    try expect(whole >= 1 and whole < crashes.items.len);
+}
+
+test "the VFS copies a file of the image up before it is changed, by the mark the cache of names keeps" {
+    var u: @import("names_test.zig").Using = undefined;
+    try u.start();
+    defer u.done();
+    const k = try Stack.make();
+    defer k.deinit();
+    vfs.mountRoot(k.fs);
+    var buf: [64]u8 = undefined;
+    // Asked twice: the second time from the cache, marked still.
+    var walked: vfs.Walked = undefined;
+    var out: [256]u8 = undefined;
+    var scratch: [256]u8 = undefined;
+    for (0..2) |_| {
+        _ = try vfs.walk(&out, &scratch, "/etc/motd", true, null, &walked);
+        try expect(walked.kind == .file and walked.lower);
+    }
+    const open = vfs.lookupWalked("/etc/motd", &walked).?;
+    defer vfs.release(&open);
+    // Opened for writing: copied up, and what the cache kept forgotten.
+    try vfs.prepareWrite("/etc/motd", &walked, true);
+    _ = try vfs.walk(&out, &scratch, "/etc/motd", true, null, &walked);
+    try expect(walked.kind == .file and !walked.lower);
+    {
+        const node = vfs.lookupWalked("/etc/motd", &walked).?;
+        defer vfs.release(&node);
+        try expect(vfs.isWritable(&node));
+        _ = try vfs.write(&node, 0, "X");
+    }
+    // The descriptor open before reads it.
+    try expectEqualStrings("Xelcome!\n", buf[0..vfs.read(&open, 0, &buf)]);
+    // A file of the state: nothing to do.
+    try vfs.prepareWrite("/etc/motd", null, true);
+    // `chmod`, `chown`, `link` and times by path through the VFS.
+    try vfs.setMode("/etc/passwd", 0o600);
+    try expectEqual(@as(u16, 0o600), vfs.modeOf("/etc/passwd").?);
+    try vfs.link("/usr/bin/ls", "/usr/bin/ls.again");
+    _ = try vfs.walk(&out, &scratch, "/usr/bin/ls", true, null, &walked);
+    try expect(!walked.lower);
+    try vfs.setTimesAt("/usr/lib", 5, 5);
+    var m: vfs.Meta = undefined;
+    try expect(vfs.metaAt("/usr/lib", &m));
+    try expectEqual(@as(i64, 5), m.mtime);
+    vfs.unmountAll();
+    try expect(k.untouched());
 }
 
 // ---------------------------------------------------------------------------
@@ -1000,6 +1429,9 @@ const MNode = struct {
     /// A file or link: still the image's. A directory: the image has it
     /// (and so it is merged, or the image's alone).
     image: bool,
+    /// A file's modification time, where it is known: the image's, kept
+    /// by a copy-up, or one set; null once it is written.
+    mtime: ?i64 = null,
     children: std.StringArrayHashMapUnmanaged(*MNode) = .empty,
 };
 
@@ -1042,7 +1474,7 @@ const Model = struct {
                 .directory => .dir,
                 .symlink => .link,
                 else => unreachable,
-            }, .mode = ino.permissions(), .uid = ino.uid, .gid = ino.gid, .image = true };
+            }, .mode = ino.permissions(), .uid = ino.uid, .gid = ino.gid, .image = true, .mtime = if (e.kind == .file) ino.mtime else null };
             switch (c.kind) {
                 .file => {
                     try c.data.resize(a, @intCast(ino.size));
@@ -1116,12 +1548,32 @@ const Model = struct {
         m.add(dir, path, .link, target);
     }
 
+    /// A file of the image changed: copied up (it is the state's now).
     fn rewrite(m: *Model, path: []const u8, data: []const u8) vfs.Error!void {
         const n = m.get(path) orelse return error.NotFound;
         if (n.kind != .file) return error.NotFound; // (no node for it)
-        if (n.image) return error.ReadOnly;
+        n.image = false;
+        n.mtime = null;
         n.data.clearRetainingCapacity();
         n.data.appendSlice(m.arena.allocator(), data) catch @panic("out of memory");
+    }
+
+    fn truncate(m: *Model, path: []const u8, size: usize) vfs.Error!void {
+        const n = m.get(path) orelse return error.NotFound;
+        if (n.kind != .file) return error.NotFound;
+        n.image = false;
+        n.mtime = null;
+        const was = n.data.items.len;
+        n.data.resize(m.arena.allocator(), size) catch @panic("out of memory");
+        if (size > was) @memset(n.data.items[was..], 0);
+    }
+
+    /// Times set (by path, a link not followed): a link of the image is
+    /// copied up for it, a file keeps the time.
+    fn setTimes(m: *Model, path: []const u8, t: i64) vfs.Error!void {
+        const n = m.get(path) orelse return error.NotFound;
+        if (n.kind == .file) n.mtime = t;
+        if (n.kind != .dir) n.image = false;
     }
 
     fn unlink(m: *Model, path: []const u8) vfs.Error!void {
@@ -1143,7 +1595,7 @@ const Model = struct {
         if (o.kind == .dir) {
             if (within(new, old)) return error.Invalid;
             if (o.image) return error.CrossDevice;
-        } else if (o.image and o.kind != .link) return error.ReadOnly;
+        }
         const n = m.get(new);
         if (n) |t| {
             if (t.kind == .dir and o.kind != .dir) return error.IsDirectory;
@@ -1155,31 +1607,29 @@ const Model = struct {
         if (dir.kind != .dir) return error.NotDirectory;
         if (n) |t| if (t.kind == .dir and t.children.count() != 0) return error.NotEmpty;
         _ = m.get(parentOf(old)).?.children.orderedRemove(baseName(old));
-        o.image = false; // (a link of the image: copied up)
+        o.image = false; // (a file or link of the image: copied up)
         m.put(dir, new, o);
     }
 
     fn link(m: *Model, old: []const u8, new: []const u8) vfs.Error!void {
         const o = m.get(old) orelse return error.NotFound;
         if (o.kind == .dir) return error.Invalid;
-        if (o.image) return error.ReadOnly;
         const dir = try m.room(new);
+        o.image = false;
         m.put(dir, new, o);
     }
 
     fn setMode(m: *Model, path: []const u8, mode: u16) vfs.Error!void {
         const n = m.get(path) orelse return error.NotFound;
-        if (n.kind == .file and n.image) return error.ReadOnly;
         n.mode = mode;
-        if (n.kind == .link) n.image = false;
+        if (n.kind != .dir) n.image = false;
     }
 
     fn setOwner(m: *Model, path: []const u8, uid: u32, gid: u32) vfs.Error!void {
         const n = m.get(path) orelse return error.NotFound;
-        if (n.kind == .file and n.image) return error.ReadOnly;
         n.uid = uid;
         n.gid = gid;
-        if (n.kind == .link) n.image = false;
+        if (n.kind != .dir) n.image = false;
     }
 
     /// Every path of the tree, directories with a slash at the end of
@@ -1253,6 +1703,7 @@ fn compare(k: *Stack, m: *Model, path: []const u8, node: *MNode) !void {
             .file => {
                 try expectEqual(c.mode, k.fs.mode_of.?(k.fs.ctx, p).?);
                 try expectEqualStrings(c.data.items, k.contents(p, &buf).?);
+                if (c.mtime) |t| try expectEqual(t, k.mtimeOf(p).?);
             },
             .link => try expectEqualStrings(c.data.items, k.linkTarget(p, &buf).?),
             .dir => {
@@ -1290,6 +1741,15 @@ fn randomRun(seed: u64, ops: usize, reopen_every: usize) !void {
     var it = m.image_paths.keyIterator();
     while (it.next()) |p| try image_paths.append(gpa, p.*);
     std.mem.sort([]const u8, image_paths.items, {}, lessConst);
+    // Files of the image open meanwhile, as a descriptor holds them: what
+    // they read must be what the model says their file holds, wherever
+    // its name went and whether it was copied up.
+    var held: std.ArrayList(Held) = .empty;
+    defer {
+        for (held.items) |h| vfs.release(&h.node);
+        held.deinit(gpa);
+    }
+    try holdSome(k, m, r, image_paths.items, &held);
     for (0..ops) |i| {
         _ = scratch.reset(.retain_capacity);
         const a = scratch.allocator();
@@ -1312,7 +1772,9 @@ fn randomRun(seed: u64, ops: usize, reopen_every: usize) !void {
         if (!k.untouched()) return error.ImageWritten;
         if ((i + 1) % reopen_every == 0) {
             try compare(k, m, "/", m.root);
+            try checkHeld(&held);
             try k.reopen();
+            try holdSome(k, m, r, image_paths.items, &held);
             try compare(k, m, "/", m.root);
             const rep = try myfs_test.report(k.state.disk);
             tally.whiteouts = @max(tally.whiteouts, rep.whiteouts);
@@ -1320,6 +1782,36 @@ fn randomRun(seed: u64, ops: usize, reopen_every: usize) !void {
         }
     }
     try compare(k, m, "/", m.root);
+    try checkHeld(&held);
+}
+
+/// A file of the image open (its node from the overlay, which follows its
+/// copy), and the model's node of it.
+const Held = struct { node: vfs.Node, model: *MNode };
+
+/// Up to eight files of the image, as the model has them still, opened.
+fn holdSome(k: *Stack, m: *Model, r: std.Random, image_paths: []const []const u8, held: *std.ArrayList(Held)) !void {
+    for (0..8) |_| {
+        const p = pick(r, []const u8, image_paths);
+        const n = m.get(p) orelse continue;
+        if (n.kind != .file or !n.image) continue;
+        const node = k.fs.lookup(k.fs.ctx, p) orelse return error.TestUnexpectedResult;
+        try held.append(gpa, .{ .node = node, .model = n });
+    }
+}
+
+/// Each open file reads what the model's node holds; then let go of (the
+/// state is to be opened again, which no file may be open across).
+fn checkHeld(held: *std.ArrayList(Held)) !void {
+    var buf: [256]u8 = undefined;
+    for (held.items) |h| {
+        const n = vfs.read(&h.node, 0, &buf);
+        try expectEqual(h.model.data.items.len, vfs.sizeOf(&h.node));
+        try expectEqualStrings(h.model.data.items, buf[0..n]);
+        if (!h.model.image) tally.followed += 1;
+    }
+    for (held.items) |h| vfs.release(&h.node);
+    held.clearRetainingCapacity();
 }
 
 /// One random operation on `one` (and `other`), applied to both; their
@@ -1327,8 +1819,13 @@ fn randomRun(seed: u64, ops: usize, reopen_every: usize) !void {
 fn step(k: *Stack, m: *Model, r: std.Random, one: []const u8, other: []const u8, data: []const u8) !void {
     const ov = &k.fs;
     if (std.mem.eql(u8, one, "/")) return;
-    const op = r.uintLessThan(u8, 10);
+    const op = r.uintLessThan(u8, OPS);
     errdefer std.debug.print("operation {d} on {s} ({s})\n", .{ op, one, other });
+    // A file of the image this operation copies up, if it does.
+    const image_file = if (m.get(one)) |n| n.kind == .file and n.image else false;
+    defer if (image_file) if (m.get(one)) |n| {
+        if (!n.image) tally.copied += 1;
+    };
     switch (op) {
         0 => try agreeAs(op, m.create(one, data), k.put(one, data)),
         1 => try agreeAs(op, m.mkdir(one), ov.mkdir.?(ov.ctx, one)),
@@ -1361,9 +1858,22 @@ fn step(k: *Stack, m: *Model, r: std.Random, one: []const u8, other: []const u8,
             const gid = r.uintLessThan(u32, 3);
             try agreeAs(op, m.setOwner(one, uid, gid), ov.set_owner.?(ov.ctx, one, uid, gid));
         },
+        10 => {
+            const n = m.get(one) orelse return;
+            if (n.kind != .file) return;
+            const size = r.uintLessThan(usize, 48);
+            try agreeAs(op, m.truncate(one, size), k.truncateTo(one, size));
+        },
+        11 => {
+            const t: i64 = (1_700_000_000 + @as(i64, r.uintLessThan(u32, 1000))) * std.time.ns_per_s;
+            try agreeAs(op, m.setTimes(one, t), ov.set_times.?(ov.ctx, one, t, t));
+        },
         else => unreachable,
     }
 }
+
+/// How many kinds of operation `step` makes.
+const OPS = 12;
 
 fn agree(want: vfs.Error!void, got: vfs.Error!void) !void {
     if (want) |_| {
@@ -1386,9 +1896,13 @@ fn agree(want: vfs.Error!void, got: vfs.Error!void) !void {
 /// each operation done, refused for the overlay's own reasons, and
 /// whiteouts and opaque directories left on the volume.
 const Tally = struct {
-    done: [10]u32 = @splat(0),
+    done: [OPS]u32 = @splat(0),
     cross_device: u32 = 0,
     read_only: u32 = 0,
+    /// Files of the image copied up, and descriptors open on one that
+    /// read what was written after their file was copied.
+    copied: u32 = 0,
+    followed: u32 = 0,
     whiteouts: u64 = 0,
     opaque_dirs: u64 = 0,
 };
@@ -1410,8 +1924,10 @@ fn agreeAs(op: u8, want: vfs.Error!void, got: vfs.Error!void) !void {
 test "random operations agree with a model of one tree, across reopens (seeds 1 to 4, 300 each)" {
     tally = .{};
     for (1..5) |seed| try randomRun(seed, 300, 25);
-    // Every operation was done, and refused for the overlay's reasons.
+    // Every operation was done, and refused for the overlay's reasons;
+    // files of the image were copied up, under descriptors open on them.
     for (tally.done) |n| try expect(n > 0);
-    try expect(tally.cross_device > 0 and tally.read_only > 0);
+    try expect(tally.cross_device > 0);
     try expect(tally.whiteouts > 0 and tally.opaque_dirs > 0);
+    try expect(tally.copied > 0 and tally.followed > 0);
 }

@@ -1153,6 +1153,8 @@ fn sysTruncate(path_ptr: u64, length: u64) u64 {
         .file => {},
         else => return err(.INVAL),
     }
+    // (A file of the image: copied to the state first.)
+    vfs.prepareWrite(given.text, null, length != 0) catch |e| return vfsError(e);
     const node = fileAt(given.text) orelse return err(.NOENT);
     defer vfs.release(&node);
     vfs.truncate(&node, length) catch |e| return vfsError(e);
@@ -1316,7 +1318,7 @@ fn sysFchown(fd: u64, uid: u64, gid: u64) u64 {
     defer putFile(of);
     switch (of.kind) {
         .file => {
-            if (of.generated != null or !vfs.isWritable(&of.node)) return err(.ROFS);
+            if (of.generated != null or of.node.ops.set_owner == null) return err(.ROFS);
             const m = vfs.metaOf(&of.node) orelse return err(.ROFS);
             const change = ownerChange(.{ m.uid, m.gid }, uid, gid) orelse return err(.PERM);
             vfs.setNodeOwner(&of.node, change[0], change[1]) catch |e| return vfsError(e);
@@ -1981,7 +1983,10 @@ noinline fn openCreated(p: *proc.Process, path: []const u8, flags: u64, mode: u6
     const access = flags & abi.O.ACCMODE;
     opened.node = vfs.create(path) catch |e| switch (e) {
         // Another thread made it between the look and now.
-        error.Exists => if (flags & abi.O.EXCL != 0) return err(.EXIST) else vfs.lookup(path) orelse return err(.NOENT),
+        error.Exists => if (flags & abi.O.EXCL != 0) return err(.EXIST) else blk: {
+            if (access != abi.O.RDONLY) vfs.prepareWrite(path, null, flags & abi.O.TRUNC == 0) catch |e2| return vfsError(e2);
+            break :blk vfs.lookup(path) orelse return err(.NOENT);
+        },
         else => return vfsError(e),
     };
     opened.readable = access != abi.O.WRONLY;
@@ -2112,7 +2117,17 @@ noinline fn openGenerated(p: *proc.Process, what: *const Named, access: u64, ope
 /// removed just now); null: what it names is asked (`fileAt`).
 noinline fn openFile(path: []const u8, walked: ?*const vfs.Walked, flags: u64, opened: *OpenFile) ?u64 {
     const access = flags & abi.O.ACCMODE;
-    opened.node = (if (walked) |w| vfs.lookupWalked(path, w) else fileAt(path)) orelse return err(.NOENT);
+    // A file of the image, under the state laid over it, is copied to the
+    // state first (its data too, unless it is to be emptied); after that,
+    // what the walk found is not what the path names.
+    var w = walked;
+    if (access != abi.O.RDONLY) {
+        vfs.prepareWrite(path, walked, flags & abi.O.TRUNC == 0) catch |e| return vfsError(e);
+        if (walked) |found| if (found.lower) {
+            w = null;
+        };
+    }
+    opened.node = (if (w) |found| vfs.lookupWalked(path, found) else fileAt(path)) orelse return err(.NOENT);
     if (access != abi.O.RDONLY and !vfs.isWritable(&opened.node)) {
         vfs.release(&opened.node);
         return err(.ROFS);
@@ -2939,8 +2954,10 @@ fn sysLink(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u6
 /// `utimensat` (and `futimens`, which is it with a null path): set a
 /// file's access and modification times, to now if `times` is null, or
 /// as the two `timespec`s say (`UTIME_NOW`, `UTIME_OMIT` for one of them).
-/// `AT_SYMLINK_NOFOLLOW` is accepted (links have no times of their own
-/// here). `EROFS` for a file whose times are not kept (the image's),
+/// A directory's too, and with `AT_SYMLINK_NOFOLLOW` a link's own, where
+/// the filesystem keeps them by path (`vfs.setTimesAt`: myfs, and the
+/// state over the image, which copies the image's up first). `EROFS` for
+/// what has no times kept (the image's alone, `/tmp`'s directories),
 /// `EINVAL` for a bad nanosecond value or flag, `ENOENT`, `EFAULT`.
 fn sysUtimensat(dirfd: u64, path_ptr: u64, times_ptr: u64, flags: u64) u64 {
     if (flags & ~@as(u64, abi.AT_SYMLINK_NOFOLLOW | abi.AT_EMPTY_PATH) != 0) return err(.INVAL);
@@ -2970,19 +2987,23 @@ fn sysUtimensat(dirfd: u64, path_ptr: u64, times_ptr: u64, flags: u64) u64 {
         if (of.path.len != 0) kinotify.notify(of.path, kinotify.IN.ATTRIB, 0, false);
         return 0;
     }
-    var given = switch (Path.from(dirfd, path_ptr)) {
+    var given = switch (if (flags & abi.AT_SYMLINK_NOFOLLOW != 0) Path.fromNoFollow(dirfd, path_ptr) else Path.from(dirfd, path_ptr)) {
         .path => |p| p,
         .fail => |e| return e,
     };
     defer given.deinit();
-    const node = switch (named(given.text)) {
+    const what = named(given.text);
+    switch (what) {
         .none => return missing(given.text),
-        .file, .exe_link => fileAt(given.text) orelse return err(.NOENT),
-        else => return err(.ROFS), // directories, devices, /proc: no times kept
-    };
-    defer vfs.release(&node);
-    vfs.setTimes(&node, atime, mtime) catch |e| return vfsError(e);
-    kinotify.notify(given.text, kinotify.IN.ATTRIB, 0, false);
+        .file, .directory, .symlink => vfs.setTimesAt(given.text, atime, mtime) catch |e| return vfsError(e),
+        .exe_link => {
+            const node = fileAt(given.text) orelse return err(.NOENT);
+            defer vfs.release(&node);
+            vfs.setTimes(&node, atime, mtime) catch |e| return vfsError(e);
+        },
+        else => return err(.ROFS), // devices, /proc: no times kept
+    }
+    kinotify.notify(given.text, kinotify.IN.ATTRIB, 0, what == .directory);
     return 0;
 }
 
@@ -7362,7 +7383,11 @@ fn memory(comptime call: enum { mmap, mprotect, munmap, mremap, brk, madvise }, 
             // `vfs.Ops.on_disk`.)
             if (vfs.isCounted(&of.node) and of.node.ops.hold_map == null and !of.node.ops.on_disk) break :blk err(.NODEV);
             if (!of.readable) break :blk err(.ACCES);
-            break :blk user_memory.mmap(p, f.rdi, f.rsi, f.rdx, f.r10, .{ .node = of.node, .offset = f.r9, .writable = of.writable });
+            // The file the node stands for now (one of the image that
+            // follows its copy: `vfs.Ops.now`), which the mapping stays on.
+            const node = vfs.nodeNow(&of.node);
+            defer vfs.release(&node);
+            break :blk user_memory.mmap(p, f.rdi, f.rsi, f.rdx, f.r10, .{ .node = node, .offset = f.r9, .writable = of.writable });
         },
         .mprotect => user_memory.mprotect(p, f.rdi, f.rsi, f.rdx),
         .munmap => user_memory.munmap(p, f.rdi, f.rsi),

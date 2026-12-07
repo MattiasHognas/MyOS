@@ -358,8 +358,12 @@ A decision that is changed is changed here too, with the date and why.
   on the state points into the image. Directories copied up are made by
   one operation of myfs's each, with the image's mode, owner and times
   (`Fs.mkdir_as`), the times of the directory they are made in left as
-  they were, as overlayfs does. A file's data is not copied up yet
-  (FS-34): such a file is `EROFS` to a write
+  they were, as overlayfs does. A file is copied up (FS-34) into a file
+  with no name, named in one operation of myfs's (with the whiteout of a
+  rename), so only a whole copy is ever named; the VFS asks for it before
+  a change, by a mark the cache of names keeps (`What.lower`). A
+  descriptor open on the image's file follows the copy, as on Linux
+  since 4.19; a mapping stays on the file it was made on
   ([filesystem](filesystem.md#the-state-over-the-whole-tree)).
 
 ## Network

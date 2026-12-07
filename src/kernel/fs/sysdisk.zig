@@ -72,8 +72,10 @@ noinline fn useRoot(what: []const u8) bool {
 var state_fs: vfs.Fs = undefined;
 var root_fs: vfs.Fs = undefined;
 var over_fs: vfs.Fs = undefined;
-/// What the overlay's changes take turns at.
+/// What the overlay's changes take turns at, and what its list of open
+/// files of the image is kept under.
 var over_lock: Mutex = .{};
+var over_files_lock: Mutex = .{};
 
 fn useState(what: []const u8) bool {
     const dev = disks.find(what) orelse {
@@ -96,12 +98,12 @@ fn useState(what: []const u8) bool {
 /// mounted at `/` in its place.
 noinline fn layOver() bool {
     root_fs = vfs.rootFs() orelse return false;
-    if (!overlay.make(heap.allocator, &.{ &state_fs, &root_fs }, mutexLock(&over_lock), &over_fs)) return false;
+    if (!overlay.make(heap.allocator, &.{ &state_fs, &root_fs }, .{ .changes = mutexLock(&over_lock), .files = mutexLock(&over_files_lock) }, &over_fs)) return false;
     vfs.mountRoot(over_fs);
     return true;
 }
 
-/// `m` as the lock of an overlay's changes (`overlay.Lock`).
+/// `m` as one of an overlay's locks (`overlay.Lock`).
 pub fn mutexLock(m: *Mutex) overlay.Lock {
     return .{ .ctx = m, .lock = lockMutex, .unlock = unlockMutex };
 }

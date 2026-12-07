@@ -299,7 +299,9 @@ In the kernel, `myfsfs.zig` offers them as `vfs.Fs`'s `whiteout`,
 and `link_unnamed` (null for every other filesystem), for the overlay to
 call, and `mkdir_as` and `symlink_as`: a directory or link made with a
 mode, owner and times given, its directory's times left as they were
-(what the overlay copies up); nothing in the VFS calls them. Its `what` says a whiteout is a
+(what the overlay copies up), and `set_times`, a file's, directory's or
+link's times by path (`utimensat`, which the VFS calls too); nothing in
+the VFS calls the others. Its `what` says a whiteout is a
 `.other` (a device: no node, not listed by the VFS) with `whiteout` set,
 and an opaque directory a directory with `opaque_dir` set. The file of
 `create_unnamed` is an orphan's node, freed by its last release unless
@@ -687,9 +689,8 @@ Specification, and OpenZFS `include/sys/spa.h`, `txg.h`,
 The state volume lies over the whole tree, as Linux's overlayfs lays an
 upper directory over lower ones, so that `dpkg` and `apt` write Debian's
 tree to the state volume and the image stays read-only. Worked out and
-decided on 2026-12-07; built since FS-5, but for a file's data copied up
-(FS-34) and what `stat` says across the layers (FS-35), each under its
-own heading below.
+decided on 2026-12-07; built since FS-5 and FS-34, but for what `stat`
+says across the layers (FS-35), under its own heading below.
 
 **Where.** A filesystem type of its own, `fs/overlay.zig`: a `vfs.Fs`
 over an ordered list of layers (up to 4), the top one writable (myfs; a
@@ -729,9 +730,7 @@ it the state lacks, on the state, with the image's mode, owner and times
 directory it is made in as they were, as overlayfs's copy-up does). A
 directory or symbolic link of the image given a mode or an owner is
 copied up so (`Fs.symlink_as` for a link, with its target), and a link
-of the image renamed too. A file of the image is not yet: opened for
-writing, given a mode or an owner, linked to or renamed, it gives
-`EROFS` (FS-34).
+of the image renamed or given times too. Files: below.
 
 **One operation each.** Whatever touches both layers is one operation of
 myfs's, whole or not there after a crash: unlink with a whiteout
@@ -770,19 +769,48 @@ Decided 2026-12-07:
   scenario puts another program at `/usr/sbin/init` on the state and
   boots again.
 
-**Not yet: a file's data copied up** (FS-34). A file of the image is to
-be copied to the state when it is opened for writing, truncated, has its
-mode, owner or times set, is linked to, or is renamed: its data, mode,
-owner and times, into a file with no name (myfs's `create_unnamed`: on
-the orphan list, so a crash frees it), which one operation of myfs
-(`link_unnamed`) then links into place, over a whiteout if one is there.
-With `O_TRUNC` only the metadata is copied. The VFS calls the overlay
-for it between `beginChange` and `endChange`, so the cache of names lets
-go of the name's handle. Decided: a file of the image open when it is
-copied up is followed by its descriptor (reads see the new contents;
-`fchmod`, `fchown`, `futimens` and `ftruncate` through it work), as
-Linux since 4.19; a mapping stays on the file it was made on, as on
-Linux.
+**Files copied up.** A file of the image is copied to the state when it
+is opened for writing (`O_WRONLY`, `O_RDWR`), truncated, given a mode,
+an owner or times, linked to, or renamed: its data, mode, owner and
+times, into a file with no name (myfs's `create_unnamed`: on the orphan
+list, so a crash frees it), a chunk of 64 KiB at a time through the
+heap, its times set after the data; then one operation of myfs's
+(`link_unnamed`) names it, over a whiteout if one is there. Opened with
+`O_TRUNC`, or truncated to 0, only the metadata is copied. A rename to a
+name the state has nothing at (or a whiteout) is the copy and the rename
+in one: `link_unnamed` names the copy at the new name and puts a
+whiteout at the old; over a file of the state's, the copy is named in
+place first and renamed after (`rename_whiteout`), two operations, the
+first of which leaves the file where it was. So only a whole copy is
+ever named, after a crash at any point too.
+
+The VFS's side: the overlay's `what` marks a file of a lower layer
+(`What.lower`), and the cache of names keeps the mark, so a walk says
+whether a file is the image's at no cost (a file of the state opened
+for writing costs nothing more). `vfs.prepareWrite` copies a file so
+marked (`Fs.copy_up`) as a change of the name, between `beginChange`
+and `endChange`, so that the cache lets go of the image's handle; `open`
+for writing, `truncate`, `chmod`, `chown`, `utimensat` and `link` (of
+the old name) call it. `rename` and the overlay's own `set_mode`,
+`set_owner` and `set_times` copy too, for a caller that is not the VFS.
+`utimensat` sets times by path (`Fs.set_times`: myfs's, and the
+overlay's), so a directory's and, with `AT_SYMLINK_NOFOLLOW`, a link's
+own are set too (`dpkg` sets a link's).
+
+Decided 2026-12-07: a file of the image open when it is copied up is
+followed by its descriptor, as on Linux since 4.19. Every node the
+overlay hands out for a file of a lower layer is of a record of its own
+(`Follow`: one a file open, found by the layer and the inode number,
+under a lock of its own beside the one the changes take turns at),
+which holds the image's node and, once the file is copied, the copy's:
+reads, `stat`, `fsync` go to the copy from then on, and `fchmod`,
+`fchown` and `futimens` through it copy the file first (by the path it
+was opened by; one whose name was taken away meanwhile is not copied,
+`EROFS`). A mapping is made on the node the record holds when it is
+made (`vfs.Ops.now`, `vfs.nodeNow`), and stays on that file, as on
+Linux. Two names the image gives one file are one record: a descriptor
+opened by either follows the first copy-up of either (Linux breaks such
+links on copy-up as well, without its `index` feature).
 
 **Not yet: what `stat` says** (FS-35). A file's inode number changes
 when it is copied up; a directory keeps the image's. The overlay is to
@@ -798,10 +826,24 @@ owners), on names the image has among others, are applied to the
 overlay and to a model of one plain tree with the overlay's rules, and
 agree error for error; every 25 operations the two are compared whole,
 and the volume is committed, checked and opened again; the image's
-bytes never change; seeds 1 to 4, 300 operations each. Cases besides:
+bytes never change; seeds 1 to 4, 300 operations each. Files of the
+image are written, truncated, given modes, owners and times, linked to
+and renamed among the operations (each a copy-up the first time), and a
+few are held open over 25 operations and read what the model says their
+file holds, wherever its name went; a file's modification time is
+compared where the model knows it (the image's, kept by a copy). Cases
+besides: a file of the image copied up with its data in several pieces,
+mode, owner and times, by each change that copies; a node open before
+the copy reading what was written after, a mapping's node the image's,
+and `fchmod`, `fchown` and `futimens` through an open node; a crash
+state after each step of a copy-up (made, each piece written, its times,
+named) opened under an overlay of its own, which shows the image's file
+or the whole copy; the VFS's walk and cache of names keeping the mark;
 names taken away, made again and renamed over; directories copied up
 with the image's metadata, removed and made again, and refused a rename;
 a listing's positions; handles; and three layers, with a whiteout and an
 opaque directory in the middle one. In QEMU, `image_cases.overlayCase`
-lays a myfs in memory over the initrd, and the `image` scenario does the
-same on the disk across a restart (`testing.md`).
+lays a myfs in memory over the initrd (a file of it written under an open
+node and a mapping's, one given a mode), and the `image` scenario does
+the same on the disk across a restart, with copies of every kind
+(`testing.md`).

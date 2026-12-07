@@ -34,20 +34,29 @@
 //!   lower one's mode, owner and times (`vfs.Fs.mkdir_as`: its parent's
 //!   times are not changed by it);
 //! - a symbolic link of a lower layer is copied up (`vfs.Fs.symlink_as`)
-//!   when it is renamed or given an owner, and a directory when it is
-//!   given a mode or an owner;
+//!   when it is renamed or given an owner or times, and a directory when
+//!   it is given a mode, an owner or times;
+//! - a file of a lower layer is copied up (`copyFile`) before it is
+//!   written or truncated (`vfs.Fs.copy_up`, which the VFS calls:
+//!   `vfs.prepareWrite`), given a mode, an owner or times, linked to, or
+//!   renamed: its data, mode, owner and times into a file of the top with
+//!   no name (`vfs.Fs.create_unnamed`), which one operation then names
+//!   (`vfs.Fs.link_unnamed`, with a whiteout at the old name for a
+//!   rename), so that only a whole copy is ever named, after a crash too;
 //! - `rename` of a directory a lower layer has, or has a part of, fails
 //!   with `error.CrossDevice` (`EXDEV`), as overlayfs's does by default:
 //!   `mv` copies and removes. So does a directory renamed over a name a
 //!   lower layer has (it would need to be made opaque in the same step,
 //!   which myfs's `rename` does not do).
 //!
-//! **Not yet** (`docs/todo.md`, FS-34): a file of a lower layer is not
-//! copied up. Its node is the lower layer's, which cannot be written
-//! (`EROFS` to `open` for writing); and its mode, owner, a second name for
-//! it and a rename of it are `error.ReadOnly`. A file is replaced by
-//! writing a new one and renaming it over the old name, as most programs
-//! do; or removed and made again.
+//! **Open files of a lower layer follow their copy** (as Linux's since
+//! 4.19): the node handed out for one (`lookup`, `nodeOf`) is the
+//! overlay's own, of a record (`Follow`) that holds the lower layer's node
+//! and, once the file is copied up, the copy's, which its reads, `stat`
+//! and changes go to from then on (`fchmod`, `fchown` and `futimens`
+//! through it copy the file up first). One record a file open, found by
+//! the layer and the inode number. A mapping is made on the node the
+//! record holds then (`vfs.Ops.now`), and stays on the old file.
 //!
 //! **Listings** (`next`): the top's entries first (myfs's leave out its
 //! whiteouts), then each lower layer's, without the names a layer above
@@ -59,7 +68,7 @@
 //! are deep on a kernel stack: frames are kept small (paths are slices of
 //! the caller's, or the heap's), and what is done after a layer answered
 //! is in a function of its own. This module has no kernel dependencies (the
-//! memory and the lock are the caller's), so it is also tested on the host
+//! memory and the locks are the caller's), so it is also tested on the host
 //! (`tests/host/overlay_test.zig`).
 
 const std = @import("std");
@@ -94,25 +103,40 @@ pub const Lock = struct {
     unlock: *const fn (ctx: *anyopaque) void,
 };
 
+/// The overlay's locks: the one its changes take turns at (held while a
+/// file is copied), and the one around its list of open files of lower
+/// layers (held for a look in it, by every `lookup` of such a file).
+pub const Locks = struct {
+    changes: ?Lock = null,
+    files: ?Lock = null,
+};
+
+/// How many chains the open files of lower layers are kept in (`Follow`).
+const FILE_CHAINS = 64;
+
 /// The overlay: its layers (the caller's, which stay where they are), the
-/// memory it takes paths from, and its lock.
+/// memory it takes paths from, and its locks.
 pub const Overlay = struct {
     layers: [MAX_LAYERS]*const vfs.Fs = undefined,
     count: u8 = 0,
     gpa: std.mem.Allocator,
     lock: ?Lock = null,
+    files_lock: ?Lock = null,
+    /// The open files of lower layers not copied up, by layer and inode
+    /// number (`files_lock`).
+    files: [FILE_CHAINS]?*Follow = @splat(null),
     /// Mounted for good (`busy`).
     fixed: bool = true,
 };
 
 /// A filesystem of `layers` (the top first, at least one), into `out`.
-/// The layers, and the lock, must stay where they are for as long as it
+/// The layers, and the locks, must stay where they are for as long as it
 /// does. For good: `loosen` and `destroy` are for tests. False without
 /// memory, or with no layer or more than `MAX_LAYERS`.
-pub fn make(gpa: std.mem.Allocator, layers: []const *const vfs.Fs, lock: ?Lock, out: *vfs.Fs) bool {
+pub fn make(gpa: std.mem.Allocator, layers: []const *const vfs.Fs, locks: Locks, out: *vfs.Fs) bool {
     if (layers.len == 0 or layers.len > MAX_LAYERS) return false;
     const o = gpa.create(Overlay) catch return false;
-    o.* = .{ .gpa = gpa, .lock = lock, .count = @intCast(layers.len) };
+    o.* = .{ .gpa = gpa, .lock = locks.changes, .files_lock = locks.files, .count = @intCast(layers.len) };
     for (layers, 0..) |l, i| o.layers[i] = l;
     fill(out, o);
     return true;
@@ -148,6 +172,8 @@ noinline fn fill(out: *vfs.Fs, o: *Overlay) void {
     out.set_mode = setMode;
     out.set_owner = setOwner;
     out.link = link;
+    out.copy_up = copyUp;
+    out.set_times = setTimes;
 }
 
 fn of(ctx: *anyopaque) *Overlay {
@@ -317,14 +343,18 @@ fn handleOf(layer: usize, inner: u64) u64 {
 }
 
 /// `vfs.Fs.what`: the merged result, with the layer's handle marked as
-/// its (`handleOf`).
+/// its (`handleOf`), and a file of a lower layer marked as one
+/// (`vfs.What.lower`: the VFS asks for its copy before it changes it).
 fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
     const o = of(ctx);
     var f: Found = undefined;
     find(o, path, target, false, &f);
     out.* = f.w;
     out.whiteout = false;
-    if (f.top) |t| out.handle = handleOf(t, f.w.handle);
+    if (f.top) |t| {
+        out.handle = handleOf(t, f.w.handle);
+        out.lower = t != 0 and f.w.kind == .file;
+    }
 }
 
 /// The layer a handle of `what`'s is of, or null.
@@ -333,11 +363,15 @@ fn layerOf(o: *const Overlay, handle: u64) ?*const vfs.Fs {
     return if (i < o.count) o.layers[@intCast(i)] else null;
 }
 
-/// `vfs.Fs.node_of`: given to the layer the handle is of.
+/// `vfs.Fs.node_of`: given to the layer the handle is of; a lower
+/// layer's file in a node that follows its copy (`follow`).
 fn nodeOf(ctx: *anyopaque, handle: u64, path: []const u8) ?vfs.Node {
-    const l = layerOf(of(ctx), handle) orelse return null;
+    const o = of(ctx);
+    const l = layerOf(o, handle) orelse return null;
     const f = l.node_of orelse return null;
-    return f(l.ctx, handle & INNER, path);
+    const node = f(l.ctx, handle & INNER, path) orelse return null;
+    const i: u8 = @intCast(handle >> HANDLE_SHIFT);
+    return if (i == 0) node else follow(o, i, path, node);
 }
 
 /// `vfs.Fs.file_meta`, as `nodeOf`.
@@ -356,10 +390,12 @@ fn topOf(o: *const Overlay, path: []const u8, f: *Found) ?*const vfs.Fs {
 }
 
 fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
+    const o = of(ctx);
     var f: Found = undefined;
-    const l = topOf(of(ctx), path, &f) orelse return null;
+    const l = topOf(o, path, &f) orelse return null;
     if (f.w.kind != .file) return null;
-    return l.lookup(l.ctx, path);
+    const node = l.lookup(l.ctx, path) orelse return null;
+    return if (f.top.? == 0) node else follow(o, f.top.?, path, node);
 }
 
 fn isDir(ctx: *anyopaque, path: []const u8) bool {
@@ -574,6 +610,59 @@ noinline fn copyLink(o: *const Overlay, i: usize, path: []const u8) vfs.Error!vo
     if (top.set_owner) |f| try f(top.ctx, path, c.uid, c.gid);
 }
 
+/// How much of a file is copied at a time: through the heap, not the
+/// stack.
+const COPY_CHUNK = 64 * 1024;
+
+/// The file at `path`, which lower layer `i` has, copied to the top: its
+/// data (unless `keep_data` is false), mode, owner and times, into a file
+/// with no name (`vfs.Fs.create_unnamed`: freed by a crash before it is
+/// named), which one operation then names (`vfs.Fs.link_unnamed`): at
+/// `path`, or with `rename_to` at that name, a whiteout put at `path` in
+/// the same operation. Its directory (and `rename_to`'s, which the caller
+/// made) is made on the top first. The descriptors open on the lower file
+/// follow the copy (`moveFollowers`).
+noinline fn copyFile(o: *Overlay, i: u8, path: []const u8, keep_data: bool, rename_to: ?[]const u8) vfs.Error!void {
+    try topDir(o, parentOf(path));
+    const top = topFs(o);
+    const make_fn = top.create_unnamed orelse return error.ReadOnly;
+    const link_fn = top.link_unnamed orelse return error.ReadOnly;
+    const l = o.layers[i];
+    const lower = l.lookup(l.ctx, path) orelse return error.Io;
+    defer vfs.release(&lower);
+    const c = copyOf(o, i, path, false);
+    const copy = try make_fn(top.ctx, c.mode, c.uid, c.gid);
+    defer vfs.release(&copy);
+    if (keep_data) try copyData(o, &lower, &copy);
+    if (copy.ops.set_times) |f| if (c.atime != null or c.mtime != null) try f(&copy, c.atime, c.mtime);
+    if (rename_to) |to| {
+        try link_fn(top.ctx, &copy, to, path);
+    } else try link_fn(top.ctx, &copy, path, null);
+    moveFollowers(o, i, vfs.inoOf(&lower), &copy);
+}
+
+/// The bytes of `from` written to `to`, a chunk at a time through the
+/// heap.
+fn copyData(o: *const Overlay, from: *const vfs.Node, to: *const vfs.Node) vfs.Error!void {
+    const size = vfs.sizeOf(from);
+    if (size == 0) return;
+    const buf = o.gpa.alloc(u8, @intCast(@min(size, COPY_CHUNK))) catch return error.NoSpace;
+    defer o.gpa.free(buf);
+    var at: u64 = 0;
+    while (at < size) {
+        const want: usize = @intCast(@min(buf.len, size - at));
+        const n = try vfs.readChecked(from, at, buf[0..want]);
+        if (n == 0) return error.Io; // (shorter than it said)
+        var put: usize = 0;
+        while (put < n) {
+            const w = try vfs.write(to, at + put, buf[put..n]);
+            if (w == 0) return error.NoSpace;
+            put += w;
+        }
+        at += n;
+    }
+}
+
 /// Before something new is made at `path`: nothing is there, and its
 /// directory is a directory, on the top too.
 noinline fn roomFor(o: *const Overlay, path: []const u8) vfs.Error!void {
@@ -646,9 +735,9 @@ fn link(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
     if (f.w.kind == .unknown) return error.Io;
     const t = f.top orelse return error.NotFound;
     if (f.w.kind == .directory) return error.Invalid;
-    // A second name for a file of a lower layer is a copy of it (FS-34).
-    if (t != 0) return error.ReadOnly;
     try roomFor(o, new);
+    // A second name for a file of a lower layer: for its copy.
+    if (t != 0) try copyFile(o, t, old, true, null);
     const top = topFs(o);
     const l = top.link orelse return error.ReadOnly;
     return l(top.ctx, old, new);
@@ -723,7 +812,15 @@ fn rename(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
     const from = try renameFrom(o, old, new);
     if (std.mem.eql(u8, old, new)) return;
     try roomForRename(o, new, from.dir);
-    if (from.copy) |t| try copyLink(o, t, old);
+    if (from.copy) |t| {
+        if (!from.file) {
+            try copyLink(o, t, old);
+        } else if (nothingOnTop(o, new)) {
+            // Copied and renamed in one: the copy named `new`, a
+            // whiteout at `old`.
+            return copyFile(o, t, old, true, new);
+        } else try copyFile(o, t, old, true, null);
+    }
     const top = topFs(o);
     if (from.leave) {
         const f = top.rename_whiteout orelse return error.ReadOnly;
@@ -739,8 +836,10 @@ const From = struct {
     dir: bool = false,
     /// A whiteout is to be left at the old name.
     leave: bool = false,
-    /// A link of this lower layer, to be copied to the top first.
+    /// A link or a file (`file`) of this lower layer, to be copied to the
+    /// top first.
     copy: ?u8 = null,
+    file: bool = false,
 };
 
 /// For `rename`: what is at `old` may be renamed to `new`.
@@ -757,9 +856,17 @@ noinline fn renameFrom(o: *const Overlay, old: []const u8, new: []const u8) vfs.
         return .{ .dir = true, .leave = f.under != 0 };
     }
     if (t == 0) return .{ .leave = f.under != 0 };
-    // A file of a lower layer is a copy of it (FS-34); a link is copied.
-    if (f.w.kind != .symlink) return error.ReadOnly;
-    return .{ .leave = true, .copy = t };
+    // A file or link of a lower layer: copied.
+    if (f.w.kind != .symlink and f.w.kind != .file) return error.ReadOnly;
+    return .{ .leave = true, .copy = t, .file = f.w.kind == .file };
+}
+
+/// Whether the top has nothing at `path`, or a whiteout: where a copy can
+/// be named (`vfs.Fs.link_unnamed`).
+fn nothingOnTop(o: *const Overlay, path: []const u8) bool {
+    var w: vfs.What = undefined;
+    whatIn(o, 0, path, &w, &.{});
+    return w.whiteout or w.kind == .none;
 }
 
 /// For `rename`: what is at `new` may be replaced by what is at the old
@@ -812,10 +919,35 @@ fn setOwner(ctx: *anyopaque, path: []const u8, uid: ?u32, gid: ?u32) vfs.Error!v
     return f(top.ctx, path, uid, gid);
 }
 
+/// `vfs.Fs.set_times`: by path, a link's and a directory's too, copied
+/// up first.
+fn setTimes(ctx: *anyopaque, path: []const u8, atime: ?i64, mtime: ?i64) vfs.Error!void {
+    const o = of(ctx);
+    lockChanges(o);
+    defer unlockChanges(o);
+    try onTop(o, path);
+    const top = topFs(o);
+    const f = top.set_times orelse return error.ReadOnly;
+    return f(top.ctx, path, atime, mtime);
+}
+
+/// `vfs.Fs.copy_up`: what `path` names on the top layer.
+fn copyUp(ctx: *anyopaque, path: []const u8, keep_data: bool) vfs.Error!void {
+    const o = of(ctx);
+    lockChanges(o);
+    defer unlockChanges(o);
+    return copied(o, path, keep_data);
+}
+
 /// What is at `path` on the top layer, for its metadata to change there:
-/// a directory or a link of a lower layer copied up. A file of a lower
-/// layer is a copy of it (FS-34): `error.ReadOnly`.
-noinline fn onTop(o: *const Overlay, path: []const u8) vfs.Error!void {
+/// a directory, a link or a file of a lower layer copied up.
+fn onTop(o: *Overlay, path: []const u8) vfs.Error!void {
+    return copied(o, path, true);
+}
+
+/// What is at `path` copied to the top layer, if a lower layer's is what
+/// is seen there; a file without its data unless `keep_data`.
+noinline fn copied(o: *Overlay, path: []const u8, keep_data: bool) vfs.Error!void {
     var f: Found = undefined;
     find(o, path, &.{}, false, &f);
     if (f.w.kind == .unknown) return error.Io;
@@ -824,8 +956,283 @@ noinline fn onTop(o: *const Overlay, path: []const u8) vfs.Error!void {
     return switch (f.w.kind) {
         .directory => topDir(o, path),
         .symlink => copyLink(o, t, path),
+        .file => copyFile(o, t, path, keep_data, null),
         else => error.ReadOnly,
     };
+}
+
+// ---------------------------------------------------------------------
+// Open files of lower layers, which follow their copy
+
+/// A file of a lower layer, open: what every node `lookup` and `nodeOf`
+/// hand out for it stands for (`follow_ops`), until the last is released.
+/// Its reads go to the lower layer's node until the file is copied up
+/// (`moveFollowers`), and to the copy's from then on; a change of its
+/// mode, owner or times through it copies it up first (`upFor`).
+const Follow = struct {
+    o: *Overlay,
+    /// The next in its chain (`Overlay.files`), while `listed`.
+    next: ?*Follow = null,
+    /// In the overlay's list (under `files_lock`): until its file is
+    /// copied up, or it goes.
+    listed: bool = true,
+    /// A count for each node handed out; it goes with the last.
+    refs: std.atomic.Value(u32) = .init(1),
+    /// The lower layer and the file's inode number there: how a copy-up
+    /// finds it.
+    layer: u8,
+    ino: u64,
+    /// The lower layer's node, held; and once `up` is set (once, under the
+    /// overlay's change lock), the copy's, held too.
+    lower: vfs.Node,
+    upper: vfs.Node = undefined,
+    up: std.atomic.Value(bool) = .init(false),
+    /// Where it was opened (the overlay's own), in memory of its own: what
+    /// a change through it copies up.
+    path: []u8,
+
+    /// The node its reads go to now.
+    fn now(f: *const Follow) *const vfs.Node {
+        return if (f.up.load(.acquire)) &f.upper else &f.lower;
+    }
+};
+
+fn lockFiles(o: *const Overlay) void {
+    if (o.files_lock) |l| l.lock(l.ctx);
+}
+
+fn unlockFiles(o: *const Overlay) void {
+    if (o.files_lock) |l| l.unlock(l.ctx);
+}
+
+fn chainOf(layer: u8, ino: u64) usize {
+    return @intCast((ino ^ (@as(u64, layer) << 7)) % FILE_CHAINS);
+}
+
+/// The record listed for the file `ino` of `layer` that is still held,
+/// held once more; null if none is (one whose last node is being let go
+/// is not taken). Under `files_lock`.
+fn heldListed(o: *Overlay, layer: u8, ino: u64) ?*Follow {
+    var it = o.files[chainOf(layer, ino)];
+    while (it) |f| : (it = f.next) {
+        if (f.layer != layer or f.ino != ino) continue;
+        var n = f.refs.load(.monotonic);
+        while (n != 0) n = f.refs.cmpxchgWeak(n, n + 1, .acquire, .monotonic) orelse return f;
+    }
+    return null;
+}
+
+/// `f` out of the overlay's list. Under `files_lock`.
+fn unlistLocked(o: *Overlay, f: *Follow) void {
+    if (!f.listed) return;
+    f.listed = false;
+    var at = &o.files[chainOf(f.layer, f.ino)];
+    while (at.*) |e| : (at = &e.next) {
+        if (e == f) {
+            at.* = e.next;
+            return;
+        }
+    }
+}
+
+/// The node handed out for a file of the lower layer `layer` at `path`,
+/// whose own node is `node` (given over: held by the record, or let go):
+/// one of the record already there for it, or of a new one. Null without
+/// memory.
+noinline fn follow(o: *Overlay, layer: u8, path: []const u8, node: vfs.Node) ?vfs.Node {
+    const ino = vfs.inoOf(&node);
+    lockFiles(o);
+    const had = heldListed(o, layer, ino);
+    unlockFiles(o);
+    if (had) |f| {
+        vfs.release(&node);
+        return nodeOfFollow(f);
+    }
+    const f = o.gpa.create(Follow) catch {
+        vfs.release(&node);
+        return null;
+    };
+    const p = o.gpa.dupe(u8, path) catch {
+        o.gpa.destroy(f);
+        vfs.release(&node);
+        return null;
+    };
+    f.* = .{ .o = o, .layer = layer, .ino = ino, .lower = node, .path = p };
+    lockFiles(o);
+    // (Another made one meanwhile: that one.)
+    if (heldListed(o, layer, ino)) |g| {
+        unlockFiles(o);
+        o.gpa.free(p);
+        o.gpa.destroy(f);
+        vfs.release(&node);
+        return nodeOfFollow(g);
+    }
+    const chain = &o.files[chainOf(layer, ino)];
+    f.next = chain.*;
+    chain.* = f;
+    unlockFiles(o);
+    return nodeOfFollow(f);
+}
+
+fn nodeOfFollow(f: *Follow) vfs.Node {
+    const ops = if (f.lower.ops.meta != null) &follow_ops else &follow_bare_ops;
+    return .{ .size = vfs.sizeOf(f.now()), .ctx = @intFromPtr(f), .ops = ops, .ino = vfs.inoOf(&f.lower) };
+}
+
+/// The descriptors open on the file `ino` of lower layer `layer`, which
+/// is copied up now as `copy`: their reads and changes go to it from now
+/// on. Under the change lock.
+fn moveFollowers(o: *Overlay, layer: u8, ino: u64, copy: *const vfs.Node) void {
+    lockFiles(o);
+    const f = heldListed(o, layer, ino);
+    if (f) |g| unlistLocked(o, g);
+    unlockFiles(o);
+    const g = f orelse return;
+    vfs.retain(copy);
+    g.upper = copy.*;
+    g.up.store(true, .release);
+    releaseFollow(g);
+}
+
+fn followOf(node: *const vfs.Node) *Follow {
+    return @ptrFromInt(node.ctx);
+}
+
+fn releaseFollow(f: *Follow) void {
+    if (f.refs.fetchSub(1, .acq_rel) != 1) return;
+    const o = f.o;
+    lockFiles(o);
+    unlistLocked(o, f);
+    unlockFiles(o);
+    vfs.release(&f.lower);
+    if (f.up.load(.acquire)) vfs.release(&f.upper);
+    o.gpa.free(f.path);
+    o.gpa.destroy(f);
+}
+
+/// The file of `f` copied up, if it is not yet: for a change through a
+/// descriptor open on it. Only if its path still names it; else
+/// `error.ReadOnly` (it was taken away, and is not copied).
+noinline fn upFor(f: *Follow) vfs.Error!void {
+    if (f.up.load(.acquire)) return;
+    const o = f.o;
+    lockChanges(o);
+    defer unlockChanges(o);
+    if (f.up.load(.acquire)) return;
+    // As the VFS counts a change of a name it makes: what the cache of
+    // names keeps of the path goes.
+    const changing = vfs.changeBy(o, f.path);
+    defer changing.end();
+    if (!stillThere(o, f)) return error.ReadOnly;
+    return copyFile(o, f.layer, f.path, true, null);
+}
+
+/// Whether the path `f` was opened by names its file still.
+noinline fn stillThere(o: *const Overlay, f: *const Follow) bool {
+    var found: Found = undefined;
+    find(o, f.path, &.{}, false, &found);
+    if (found.top != f.layer or found.w.kind != .file) return false;
+    const l = o.layers[f.layer];
+    const node = l.lookup(l.ctx, f.path) orelse return false;
+    defer vfs.release(&node);
+    return vfs.inoOf(&node) == f.ino;
+}
+
+const follow_ops: vfs.Ops = .{
+    .read = followRead,
+    .read_checked = followReadChecked,
+    .read_user = followReadUser,
+    .truncate = followTruncate,
+    .size = followSize,
+    .on_disk = true,
+    .meta = followMeta,
+    .set_times = followSetTimes,
+    .set_mode = followSetMode,
+    .set_owner = followSetOwner,
+    .retain = followRetain,
+    .release = followRelease,
+    .sync = followSync,
+    .flush = followFlush,
+    .now = followNow,
+};
+
+/// `follow_ops` for a lower layer that keeps no metadata but a mode (the
+/// initrd's tar headers).
+const follow_bare_ops: vfs.Ops = blk: {
+    var ops = follow_ops;
+    ops.meta = null;
+    ops.mode = followMode;
+    break :blk ops;
+};
+
+fn followRead(node: *const vfs.Node, offset: u64, buf: []u8) usize {
+    return vfs.read(followOf(node).now(), offset, buf);
+}
+
+fn followReadChecked(node: *const vfs.Node, offset: u64, buf: []u8) vfs.Error!usize {
+    return vfs.readChecked(followOf(node).now(), offset, buf);
+}
+
+fn followReadUser(node: *const vfs.Node, offset: u64, addr: u64, len: usize) vfs.Error!vfs.UserRead {
+    return vfs.readUser(followOf(node).now(), offset, addr, len);
+}
+
+fn followTruncate(node: *const vfs.Node, size: u64) vfs.Error!void {
+    const f = followOf(node);
+    if (!f.up.load(.acquire)) return error.ReadOnly;
+    return vfs.truncate(&f.upper, size);
+}
+
+fn followSize(node: *const vfs.Node) u64 {
+    return vfs.sizeOf(followOf(node).now());
+}
+
+fn followMeta(node: *const vfs.Node) vfs.Meta {
+    const n = followOf(node).now();
+    if (vfs.metaOf(n)) |m| return m;
+    return .{ .atime = 0, .mtime = 0, .ctime = 0, .nlink = 1, .mode = vfs.modeOfNode(n) orelse 0o444 };
+}
+
+fn followMode(node: *const vfs.Node) u16 {
+    return vfs.modeOfNode(followOf(node).now()) orelse 0o444;
+}
+
+fn followSetTimes(node: *const vfs.Node, atime: ?i64, mtime: ?i64) vfs.Error!void {
+    const f = followOf(node);
+    try upFor(f);
+    return vfs.setTimes(&f.upper, atime, mtime);
+}
+
+fn followSetMode(node: *const vfs.Node, mode: u16) vfs.Error!void {
+    const f = followOf(node);
+    try upFor(f);
+    return vfs.setNodeMode(&f.upper, mode);
+}
+
+fn followSetOwner(node: *const vfs.Node, uid: ?u32, gid: ?u32) vfs.Error!void {
+    const f = followOf(node);
+    try upFor(f);
+    return vfs.setNodeOwner(&f.upper, uid, gid);
+}
+
+fn followRetain(node: *const vfs.Node) void {
+    _ = followOf(node).refs.fetchAdd(1, .monotonic);
+}
+
+fn followRelease(node: *const vfs.Node) void {
+    releaseFollow(followOf(node));
+}
+
+fn followSync(node: *const vfs.Node, data_only: bool) vfs.Error!void {
+    return vfs.sync(followOf(node).now(), data_only);
+}
+
+fn followFlush(node: *const vfs.Node) vfs.Error!void {
+    return vfs.flush(followOf(node).now());
+}
+
+fn followNow(node: *const vfs.Node) vfs.Node {
+    return vfs.nodeNow(followOf(node).now());
 }
 
 // ---------------------------------------------------------------------

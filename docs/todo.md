@@ -16,7 +16,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- The state over the whole tree (FS-41, FS-34, FS-35)
+- The state over the whole tree (FS-41, FS-35)
 - Environment variables that last (PROG-15)
 - Debian's first tree, and `dpkg` and `apt` on it (PROG-9, PROG-1)
 - The minimal ISO (PROG-10)
@@ -201,7 +201,7 @@ Next free id: IO-18
 
 ## Storage and filesystems
 
-Next free id: FS-44
+Next free id: FS-48
 
 *Planned*
 
@@ -294,28 +294,6 @@ Next free id: FS-44
   - *Done when*: the numbers before and after are in
     [development](development.md), and whatever the overlay costs past
     a look in the cache of names is a task or is gone.
-- [ ] **FS-34 A file of the image written: its data copied up**: the overlay's
-  copy of a file's data into a file with no name, linked into place in
-  one operation
-  ([the design](filesystem.md#the-state-over-the-whole-tree)),
-  and the VFS's side of it: `Fs.copy_up`, a mark on what a walk found
-  that says it is on a read-only layer, and `vfs.prepareWrite` between
-  `beginChange` and `endChange`, called by `open` for writing or with
-  `O_TRUNC`, `truncate`, `chmod`, `chown`, `utimensat`, and `link` (which
-  forgets the old name too). A symbolic link of the image linked to
-  as well (`EROFS` today; its mode and owner set and its renames already
-  copy it up). Times set by path on symbolic links and
-  directories as well (`sysUtimensat` says `EROFS` for them today, and
-  `dpkg` sets a link's times).
-  - Decided 2026-12-07: a descriptor open on the image's file follows
-    the copy, as Linux since 4.19 (a record per open file of the image
-    that holds the node there is now; a mapping stays on the file it was
-    made on).
-  - *Done when*: the overlay's host test (`tests/host/overlay_test.zig`)
-    and QEMU cases (`image_cases.zig`) also write, truncate, `chmod`, `chown`, set the times of, link to and
-    rename files of the image, with a descriptor open before the
-    change reading what was written after it; a crash at any point
-    (`tools/crash-replay`) leaves the image's file or the whole copy.
 - [ ] **FS-35 What `stat` says across the layers**: a device number for each
   mount (every file says `st_dev` 1 today, so a file of the image and
   one of the state can have the same device and inode, which `tar`,
@@ -360,6 +338,37 @@ Next free id: FS-44
   done.
   - *Done when*: the host test's model renames such directories, and
     `myfs_persist` crash states keep the rename and the flag together.
+- [ ] **FS-44 A copy-up that keeps the image's holes**: the overlay's
+  copy of a file of the image (`copyData` in `fs/overlay.zig`) reads and
+  writes every byte, so a sparse file of the image takes its whole size
+  on the state once it is written to; Linux's copy-up skips holes
+  (`SEEK_DATA`). Wanted once the image has large sparse files.
+  - *Done when*: a sparse file of an EROFS image copied up takes the
+    blocks of its data only, and reads back the same.
+- [ ] **FS-45 Hard links of the image across a copy-up**: a file the
+  image has under two names is copied up by one of them, and the other
+  shows the image's file still (overlayfs's behaviour without its
+  `index` feature); the overlay's record of an open file (`Follow`) is
+  found by the inode, so a descriptor opened by the other name follows
+  the copy. Wanted if a package's hard links are changed in place.
+  - *Done when*: both names show the copy after one is changed, and
+    `st_nlink` agrees, in the overlay's host test.
+- [ ] **FS-46 A change through a descriptor of an image file whose name
+  is gone**: `fchmod`, `fchown` and `futimens` through a descriptor open
+  on a file of the image whose name was taken away (or now names
+  another file) give `EROFS`; Linux copies such a file up too, with no
+  name. Wanted if a program is found to do it.
+- [ ] **FS-47 An open of the image's file without a record of its own**:
+  each node the overlay hands out for a file of a lower layer is of a
+  record on the heap (`Follow`, with its path), made at the open and
+  looked for under a lock, so that the open file follows a copy-up; an
+  `execve` of the image's program or a library opened by the dynamic
+  loader pays it. Measured with the overlay (*The overlay measured*,
+  under *Planned*); made cheaper if it shows (a record made only for a
+  descriptor, or kept with the cache of names).
+  - *Done when*: the cost of an open of the image's file over the overlay
+    and without it is in [development](development.md), and the record's
+    part of it is a task or is gone.
 - [ ] **FS-28 Partitions named by UUID** as well as by label
   (`root=UUID=`, `state=UUID=`: `fs/sysdisk.zig`), when two disks carry
   the same labels (left out of the overlay, 2026-12-07).

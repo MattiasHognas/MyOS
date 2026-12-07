@@ -53,9 +53,10 @@
 //! answered from the cache; a file's node is asked of its filesystem by
 //! the handle kept (`Fs.node_of`), or by the path. Every change of a
 //! name (`create`, `mkdir`, `unlink`, `rmdir`, `rename`, `link`,
-//! `symlink`, `makeFifo`) is counted in its mount while it is made
-//! (`beginChange`) and removes the entries of the names it changed
-//! (`endChange`). Mounts come before the cache: a path goes to the
+//! `symlink`, `makeFifo`, and a file of a read-only layer copied up
+//! before it is changed: `prepareWrite`) is counted in its mount while it
+//! is made (`beginChange`) and removes the entries of the names it
+//! changed (`endChange`). Mounts come before the cache: a path goes to the
 //! filesystem mounted at its longest prefix first, and each mount has
 //! names of its own (`Slot.instance`).
 //!
@@ -434,7 +435,21 @@ pub const Ops = struct {
     /// last told one, is told now, once (Linux's `errseq`; the file's
     /// writes are in its pages only until write-back). Null: none can be.
     flush: ?*const fn (node: *const Node) Error!void = null,
+    /// For a node that stands for a file which can be replaced under it (a
+    /// file of a read-only layer of a filesystem laid over others, which
+    /// follows its copy: `fs/overlay.zig`): the node of the file it stands
+    /// for now, held once for the caller. What a mapping maps
+    /// (`nodeNow`), so that it stays on the file it was made on.
+    now: ?*const fn (node: *const Node) Node = null,
 };
+
+/// The node of the file `node` stands for now (`Ops.now`), or `node`
+/// itself, held once more either way: what a mapping of it is made on.
+pub fn nodeNow(node: *const Node) Node {
+    if (node.ops.now) |f| return f(node);
+    retain(node);
+    return node.*;
+}
 
 /// `Ops.flush` of `node`, if it has one.
 pub fn flush(node: *const Node) Error!void {
@@ -585,6 +600,18 @@ pub const Fs = struct {
     /// keeps its times (what is seen there did not change).
     mkdir_as: ?*const fn (ctx: *anyopaque, path: []const u8, copy: *const CopyOf) Error!void = null,
     symlink_as: ?*const fn (ctx: *anyopaque, path: []const u8, target: []const u8, copy: *const CopyOf) Error!void = null,
+    /// For a filesystem laid over others: what `path` names copied from
+    /// the read-only layer that has it to the writable one, before it is
+    /// changed (`prepareWrite`): a file with its data (without, if
+    /// `keep_data` is false: it is to be emptied), mode, owner and times.
+    /// Nothing if it is on the writable layer already. The VFS calls it for
+    /// a file its walk found marked `What.lower`, as a change of the name.
+    copy_up: ?*const fn (ctx: *anyopaque, path: []const u8, keep_data: bool) Error!void = null,
+    /// Set the access and modification times (null: leave it; nanoseconds
+    /// since 1970) of what `path` names, without following a link there:
+    /// a directory's and a link's too (`utimensat`). Null: by a file's
+    /// node only (`Ops.set_times`).
+    set_times: ?*const fn (ctx: *anyopaque, path: []const u8, atime: ?i64, mtime: ?i64) Error!void = null,
 };
 
 /// What a copy of a lower layer's directory or link is made with
@@ -615,6 +642,11 @@ pub const What = struct {
     /// With `kind` `.directory`: the directory is opaque, and the layers
     /// below are not looked into under it. To the VFS, a directory.
     opaque_dir: bool = false,
+    /// With `kind` `.file`, from a filesystem laid over others: the file
+    /// is a read-only layer's, which a change copies first
+    /// (`Fs.copy_up`, `prepareWrite`). Kept in the cache of names, so that
+    /// a file of the writable layer opened for writing costs no more.
+    lower: bool = false,
 };
 
 /// `fs.what` of `path`, or what the other calls of `fs` say if it has
@@ -710,6 +742,7 @@ pub fn modeOf(path: []const u8) ?u16 {
 /// Give what `path` names the permission bits `mode`. `error.ReadOnly`
 /// where they are not kept.
 pub fn setMode(path: []const u8, mode: u16) Error!void {
+    try prepareWrite(path, null, true);
     const at = resolve(path) orelse return error.NotFound;
     defer at.done();
     const f = at.fs().set_mode orelse return error.ReadOnly;
@@ -737,6 +770,7 @@ pub fn ownerOf(path: []const u8) ?[2]u32 {
 /// Give what `path` names an owner and group. `error.ReadOnly` where they
 /// are not kept.
 pub fn setOwner(path: []const u8, uid: ?u32, gid: ?u32) Error!void {
+    try prepareWrite(path, null, true);
     const at = resolve(path) orelse return error.NotFound;
     defer at.done();
     const f = at.fs().set_owner orelse return error.ReadOnly;
@@ -766,7 +800,10 @@ pub fn symlink(path: []const u8, target: []const u8) Error!void {
 }
 
 /// Give the file at `old` the second name `new`, in the same filesystem.
+/// A file of a read-only layer is copied first (`prepareWrite`), which
+/// changes what `old` names too.
 pub fn link(old: []const u8, new: []const u8) Error!void {
+    try prepareWrite(old, null, true);
     const from = resolve(old) orelse return error.NotFound;
     defer from.done();
     const to = resolve(new) orelse return error.NotFound;
@@ -776,6 +813,81 @@ pub fn link(old: []const u8, new: []const u8) Error!void {
     beginChange(&to);
     defer endChange(&to);
     return f(from.fs().ctx, from.rest, to.rest);
+}
+
+/// Before what `path` names is changed (written, truncated, given a mode,
+/// an owner or times, linked to): a file of a read-only layer of a
+/// filesystem laid over others copied to its writable layer
+/// (`Fs.copy_up`; without its data unless `keep_data`), as a change of
+/// the name, so that the cache of names lets go of the old file's handle.
+/// Nothing for any other file, and only a look in the cache: by what the
+/// walk of `path` found, if `walked` is given and still its mount's.
+pub fn prepareWrite(path: []const u8, walked: ?*const Walked, keep_data: bool) Error!void {
+    var a: Answer = undefined;
+    var answered = false;
+    const at = heldFor(path, walked, &a, &answered) orelse return;
+    defer at.done();
+    const f = at.fs().copy_up orelse return;
+    if (!answered) whatAt(&at, &.{}, &a);
+    // (A file not in the cache, or with no cache, is asked of the
+    // filesystem by `whatAt`; one it could not say is copied if it is to
+    // be: `copy_up` finds out again.)
+    if (!a.w.lower and a.w.kind != .unknown) return;
+    beginChange(&at);
+    defer endChange(&at);
+    return f(at.fs().ctx, at.rest, keep_data);
+}
+
+/// A change of the name `rest` that the filesystem whose context is `ctx`
+/// makes of itself (the overlay copying a file up for a descriptor open
+/// on it, `fs/overlay.zig`): counted in every mount of it, as a change
+/// the VFS makes is, from `changeBy` until `Changing.end`.
+pub const Changing = struct {
+    /// The mounts held, a bit each (their places in the table).
+    held: u8 = 0,
+    stripes: [MAX_MOUNTS]u32 = undefined,
+    rest: []const u8 = "/",
+
+    pub fn end(c: *const Changing) void {
+        for (&slots, 0..) |*s, i| {
+            if (c.held & (@as(u8, 1) << @intCast(i)) == 0) continue;
+            const at: At = .{ .slot = s, .stripe = c.stripes[i], .rest = c.rest };
+            endChange(&at);
+            at.done();
+        }
+    }
+};
+
+/// `Changing` begun: the mounts of the filesystem whose context is `ctx`
+/// held, each counted as changing `rest` (a path in it, which must stay
+/// until the end).
+pub fn changeBy(ctx: *const anyopaque, rest: []const u8) Changing {
+    var c: Changing = .{ .rest = rest };
+    for (&slots, 0..) |*s, i| {
+        const p = pin(s) orelse continue;
+        if (p.mount().fs.ctx != ctx) {
+            p.done();
+            continue;
+        }
+        c.held |= @as(u8, 1) << @intCast(i);
+        c.stripes[i] = p.stripe;
+        beginChange(&.{ .slot = s, .stripe = p.stripe, .rest = rest });
+    }
+    return c;
+}
+
+/// Set the access and modification times of what `path` names (links in
+/// it followed already; one at its end is not): by the filesystem's
+/// `set_times` where it has one (a directory's and a link's too), else by
+/// a file's node. `error.ReadOnly` where they are not kept.
+pub fn setTimesAt(path: []const u8, atime: ?i64, mtime: ?i64) Error!void {
+    try prepareWrite(path, null, true);
+    const at = resolve(path) orelse return error.NotFound;
+    defer at.done();
+    if (at.fs().set_times) |f| return f(at.fs().ctx, at.rest, atime, mtime);
+    const node = lookup(path) orelse return error.ReadOnly;
+    defer release(&node);
+    return setTimes(&node, atime, mtime);
 }
 
 /// The number of the FIFO at `path` (normalized, absolute), or null if
@@ -1119,7 +1231,7 @@ const Walk = struct {
         // A link kept without its target, which is wanted now: asked
         // again, and kept with it.
         if (info.kind == .symlink and info.target_len == null and target.len != 0) return .miss;
-        st.w = .{ .kind = info.kind, .handle = info.handle, .fifo = info.fifo, .target_len = info.target_len orelse 0 };
+        st.w = .{ .kind = info.kind, .handle = info.handle, .fifo = info.fifo, .lower = info.lower, .target_len = info.target_len orelse 0 };
         return if (st.took(info.id) != null) .link else .other;
     }
 
@@ -1148,14 +1260,14 @@ const Walk = struct {
         const nc = names.?;
         const w = &st.w;
         const whole = w.kind == .symlink and target.len != 0 and w.target_len <= target.len;
-        const found: names_core.Found = .{ .kind = w.kind, .handle = w.handle, .fifo = w.fifo, .target = if (whole) target[0..w.target_len] else null };
+        const found: names_core.Found = .{ .kind = w.kind, .handle = w.handle, .fifo = w.fifo, .lower = w.lower, .target = if (whole) target[0..w.target_len] else null };
         return nc.insert(nc.ctx, st.parent, name, s.mount.fs.fold_case, &found, &s.gen, st.seen.?);
     }
 
     /// What the walk came to, for the calls after it (`Walked`).
     noinline fn tell(st: *const Walk, out: *Walked) void {
         const s = st.slot orelse return;
-        out.* = .{ .instance = s.instance.load(.monotonic), .slot = @intCast(slotIndex(s)), .kind = st.w.kind, .handle = st.w.handle, .fifo = st.w.fifo, .seen = st.seen };
+        out.* = .{ .instance = s.instance.load(.monotonic), .slot = @intCast(slotIndex(s)), .kind = st.w.kind, .handle = st.w.handle, .fifo = st.w.fifo, .lower = st.w.lower, .seen = st.seen };
     }
 };
 
@@ -1287,7 +1399,7 @@ fn atWalked(path: []const u8, walked: *const Walked) ?At {
 /// filesystem's.
 noinline fn heldFor(path: []const u8, walked: ?*const Walked, a: *Answer, answered: *bool) ?At {
     if (walked) |w| if (atWalked(path, w)) |at| {
-        a.* = .{ .w = .{ .kind = w.kind, .handle = w.handle, .fifo = w.fifo }, .seen = w.seen };
+        a.* = .{ .w = .{ .kind = w.kind, .handle = w.handle, .fifo = w.fifo, .lower = w.lower }, .seen = w.seen };
         answered.* = true;
         return at;
     };
@@ -1660,6 +1772,8 @@ pub const Walked = struct {
     kind: names_core.Kind = .unknown,
     handle: u64 = 0,
     fifo: u64 = 0,
+    /// As `What.lower`.
+    lower: bool = false,
     /// As `Answer.seen`: whether, and until when, `handle` may be used.
     seen: ?u64 = null,
 };

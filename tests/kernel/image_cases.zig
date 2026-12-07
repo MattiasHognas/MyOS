@@ -80,6 +80,7 @@ var top_fs: vfs.Fs = undefined;
 var lower_fs: vfs.Fs = undefined;
 var case_fs: vfs.Fs = undefined;
 var case_lock: Mutex = .{};
+var case_files_lock: Mutex = .{};
 
 /// A myfs volume on a disk in memory (mounted at /media) laid over the
 /// root as an overlay, at /mnt. For `onThread`: 0, or the check that
@@ -105,7 +106,7 @@ noinline fn overlayMounted() u32 {
 noinline fn caseMount() bool {
     top_fs = vfs.fsMountedAt("/media") orelse return false;
     lower_fs = vfs.rootFs() orelse return false;
-    if (!overlay.make(heap.allocator, &.{ &top_fs, &lower_fs }, sysdisk.mutexLock(&case_lock), &case_fs)) return false;
+    if (!overlay.make(heap.allocator, &.{ &top_fs, &lower_fs }, .{ .changes = sysdisk.mutexLock(&case_lock), .files = sysdisk.mutexLock(&case_files_lock) }, &case_fs)) return false;
     vfs.mount("/mnt", case_fs) catch {
         overlay.destroy(case_fs);
         return false;
@@ -136,13 +137,7 @@ noinline fn overlayNames() ?u32 {
     if (!holds("/mnt/etc/motd", MOTD)) return 10;
     if (!vfs.isDirectory("/mnt/etc") or vfs.isDirectory("/mnt/etc/motd")) return 11;
     if (listed("/mnt/etc", "motd") != 1 or listed("/mnt/etc", "passwd") != 1) return 12;
-    // A file of it is not written (its data is not copied up yet).
-    {
-        const node = vfs.lookup("/mnt/etc/motd") orelse return 13;
-        defer vfs.release(&node);
-        if (vfs.write(&node, 0, "x") != error.ReadOnly) return 14;
-    }
-    if (vfs.setMode("/mnt/etc/motd", 0o600) != error.ReadOnly) return 15;
+    if (overlayCopies()) |code| return code;
     if (vfs.mkdir("/mnt/etc/motd") != error.Exists) return 16;
     if (vfs.unlink("/mnt/etc/nothing") != error.NotFound) return 17;
     // Taken away: gone from the overlay, a whiteout on the top, the
@@ -163,6 +158,37 @@ noinline fn overlayNames() ?u32 {
     vfs.rename("/mnt/sbin", "/mnt/sbin.old") catch return 28;
     if (!linksTo("/mnt/sbin.old", "usr/sbin") or !gone("/mnt/sbin") or listed("/mnt", "sbin") != 0) return 29;
     if (!linksTo("/sbin", "usr/sbin")) return 30;
+    return null;
+}
+
+/// Files of the lower layer copied up: written (what `open` for writing
+/// does first, `vfs.prepareWrite`), with a node open on it before, which
+/// reads what was written, and a mapping's node, which stays on the lower
+/// layer's file; given a mode by path.
+noinline fn overlayCopies() ?u32 {
+    const held = vfs.lookup("/mnt/etc/passwd") orelse return 13;
+    defer vfs.release(&held);
+    const mapped = vfs.nodeNow(&held);
+    defer vfs.release(&mapped);
+    const size = vfs.sizeOf(&held);
+    // The node itself is not written: the VFS copies the file first.
+    if (vfs.write(&held, 0, "x") != error.ReadOnly) return 14;
+    vfs.prepareWrite("/mnt/etc/passwd", null, true) catch return 15;
+    {
+        const node = vfs.lookup("/mnt/etc/passwd") orelse return 70;
+        defer vfs.release(&node);
+        if ((vfs.write(&node, 0, "X") catch return 71) != 1) return 71;
+    }
+    var buf: [2]u8 = undefined;
+    if (vfs.read(&held, 0, &buf) != 2 or buf[0] != 'X' or vfs.sizeOf(&held) != size) return 72;
+    if (vfs.read(&mapped, 0, &buf) != 2 or buf[0] != 'r') return 73;
+    // On the top, whole; the lower layer's own as it was.
+    if (helpers.fileSize("/media/etc/passwd") != size) return 74;
+    if (vfs.read(&held, 1, &buf) != 2 or buf[0] != 'o' or buf[1] != 'o') return 75;
+    if (helpers.readFileAt("/etc/passwd", 0, &buf) != 2 or buf[0] != 'r') return 76;
+    // Given a mode by path: copied, its data with it.
+    vfs.setMode("/mnt/etc/group", 0o600) catch return 77;
+    if (vfs.modeOf("/mnt/etc/group") != 0o600 or helpers.fileSize("/media/etc/group") != helpers.fileSize("/etc/group")) return 78;
     return null;
 }
 
@@ -267,13 +293,8 @@ noinline fn firstChecks() u32 {
     if (!gone("/test/hello")) return 4;
     // Nothing of an earlier boot (the disk is a fresh copy).
     if (!gone("/home")) return 5;
-    // A file of the image is not written (its data is not copied up yet).
-    {
-        const node = vfs.lookup("/empty.dat") orelse return 6;
-        defer vfs.release(&node);
-        if (vfs.write(&node, 0, "x") != error.ReadOnly) return 7;
-    }
     if (firstNames()) |code| return code;
+    if (firstCopies()) |code| return code;
     if (firstDirs()) |code| return code;
     if (firstInit()) |code| return code;
     // The image's program, which reads /etc/motd: the state's.
@@ -309,6 +330,96 @@ noinline fn firstNames() ?u32 {
     const owner = vfs.ownerOf("/link-to-readme") orelse return 24;
     if (owner[0] != 5 or owner[1] != 6 or !linksTo("/link-to-readme", "README.txt")) return 25;
     return null;
+}
+
+/// Where `firstCopies` writes into the image's file of 300 KiB.
+const PATTERN = "/data/pattern.bin";
+const WRITTEN_AT = 5000;
+const WRITTEN = "COPIED";
+/// The times `firstCopies` sets: 2025-01-01 00:00 UTC.
+const SET_TIME: i64 = 1_735_689_600 * std.time.ns_per_s;
+
+/// Files of the image copied to the state, for the first boot: one of
+/// several pieces written in its middle, with a node open on it from
+/// before (what a descriptor holds), which reads what was written, and a
+/// mapping's node, which stays on the image's; one emptied as `O_TRUNC`
+/// empties it; one linked to and truncated; one given a mode and an
+/// owner; one given times and renamed; and times set on a directory and
+/// a link of the image.
+noinline fn firstCopies() ?u32 {
+    const held = vfs.lookup(PATTERN) orelse return 6;
+    defer vfs.release(&held);
+    const mapped = vfs.nodeNow(&held);
+    defer vfs.release(&mapped);
+    const size = vfs.sizeOf(&held);
+    // The node itself is not written: the VFS copies the file first.
+    if (vfs.write(&held, 0, "x") != error.ReadOnly) return 7;
+    vfs.prepareWrite(PATTERN, null, true) catch return 70;
+    {
+        const node = vfs.lookup(PATTERN) orelse return 71;
+        defer vfs.release(&node);
+        if ((vfs.write(&node, WRITTEN_AT, WRITTEN) catch return 72) != WRITTEN.len) return 72;
+    }
+    var buf: [WRITTEN.len]u8 = undefined;
+    if (vfs.read(&held, WRITTEN_AT, &buf) != buf.len or !std.mem.eql(u8, &buf, WRITTEN) or vfs.sizeOf(&held) != size) return 73;
+    if (vfs.read(&mapped, WRITTEN_AT, &buf) != buf.len or std.mem.eql(u8, &buf, WRITTEN)) return 74;
+    if (!sameBut(&held, &mapped, size)) return 75;
+    // Emptied as it is opened (`O_TRUNC`): copied without its data.
+    vfs.prepareWrite("/README.txt", null, false) catch return 76;
+    {
+        const node = vfs.lookup("/README.txt") orelse return 77;
+        defer vfs.release(&node);
+        vfs.truncate(&node, 0) catch return 77;
+        _ = vfs.write(&node, 0, "rewritten\n") catch return 77;
+    }
+    if (!holds("/README.txt", "rewritten\n")) return 78;
+    // Linked to, then truncated by the new name: the one file.
+    vfs.link(LONG, "/long.txt") catch return 79;
+    vfs.prepareWrite("/long.txt", null, true) catch return 80;
+    {
+        const node = vfs.lookup("/long.txt") orelse return 81;
+        defer vfs.release(&node);
+        vfs.truncate(&node, 4) catch return 81;
+    }
+    if (!holds(LONG, "long") or !holds("/long.txt", "long")) return 82;
+    // A mode and an owner: copied, its data and times the image's.
+    vfs.setMode(UNICODE, 0o600) catch return 83;
+    vfs.setOwner(UNICODE, 7, 8) catch return 83;
+    var m: vfs.Meta = undefined;
+    if (!vfs.metaAt(UNICODE, &m) or m.mode != 0o600 or m.uid != 7 or m.mtime != IMAGE_TIME) return 84;
+    if (!holds(UNICODE, "non-ASCII names work\n")) return 85;
+    // Times by path: a file's, a directory's and a link's own.
+    vfs.setTimesAt("/empty.dat", SET_TIME, SET_TIME) catch return 86;
+    vfs.setTimesAt("/docs", SET_TIME, SET_TIME) catch return 86;
+    vfs.setTimesAt("/docs/up", SET_TIME, SET_TIME) catch return 86;
+    if (!vfs.metaAt("/docs", &m) or m.mtime != SET_TIME or !vfs.metaAt("/docs/up", &m) or m.mtime != SET_TIME) return 87;
+    if (!linksTo("/docs/up", "../README.txt")) return 87;
+    // Renamed, into a directory only the image has: copied and renamed
+    // in one, a whiteout at the old name.
+    vfs.rename("/empty.dat", "/data/empty.moved") catch return 88;
+    if (!gone("/empty.dat") or listed("/", "empty.dat") != 0 or !holds("/data/empty.moved", "")) return 89;
+    if (!vfs.metaAt("/data/empty.moved", &m) or m.mtime != SET_TIME) return 89;
+    return null;
+}
+
+const LONG = "/a file with a rather long name that goes on and on.txt";
+const UNICODE = "/Ünïcödé ñame.txt";
+
+/// Whether `a` and `b` hold the same `size` bytes but at `WRITTEN_AT`.
+noinline fn sameBut(a: *const vfs.Node, b: *const vfs.Node, size: u64) bool {
+    const buf = heap.allocator.alloc(u8, 2 * 4096) catch return false;
+    defer heap.allocator.free(buf);
+    var at: u64 = 0;
+    while (at < size) : (at += 4096) {
+        const n = vfs.read(a, at, buf[0..4096]);
+        if (n != @min(4096, size - at) or vfs.read(b, at, buf[4096..][0..n]) != n) return false;
+        for (0..n) |i| {
+            const off = at + i;
+            if (off >= WRITTEN_AT and off < WRITTEN_AT + WRITTEN.len) continue;
+            if (buf[i] != buf[4096 + i]) return false;
+        }
+    }
+    return true;
 }
 
 /// Directories of the image, for the first boot.
@@ -350,6 +461,20 @@ noinline fn firstInit() ?u32 {
     return null;
 }
 
+/// What `firstCopies` did, kept: the copies, whole.
+noinline fn secondCopies() ?u32 {
+    var buf: [WRITTEN.len]u8 = undefined;
+    const size = helpers.fileSize(PATTERN) orelse return 18;
+    if (size != 307200 or helpers.readFileAt(PATTERN, WRITTEN_AT, &buf) != buf.len or !std.mem.eql(u8, &buf, WRITTEN)) return 19;
+    if (!holds("/README.txt", "rewritten\n")) return 20;
+    if (!holds(LONG, "long") or !holds("/long.txt", "long")) return 21;
+    var m: vfs.Meta = undefined;
+    if (!vfs.metaAt(UNICODE, &m) or m.mode != 0o600 or m.uid != 7 or m.mtime != IMAGE_TIME or !holds(UNICODE, "non-ASCII names work\n")) return 22;
+    if (!gone("/empty.dat") or !holds("/data/empty.moved", "") or !vfs.metaAt("/data/empty.moved", &m) or m.mtime != SET_TIME) return 23;
+    if (!vfs.metaAt("/docs", &m) or m.mtime != SET_TIME) return 24;
+    return null;
+}
+
 /// The second boot, on the disk the first left: everything as the first
 /// left it, the image's `init` what the kernel's path leads to, and the
 /// image still not written. Prints `MYOS_IMAGE_SECOND 0`, or the check
@@ -383,6 +508,7 @@ noinline fn secondKept() ?u32 {
     if (vfs.modeOf("/docs/guide") != 0o700) return 11;
     const owner = vfs.ownerOf("/link-to-readme") orelse return 12;
     if (owner[0] != 5 or !linksTo("/link-to-readme", "README.txt")) return 13;
+    if (secondCopies()) |code| return code;
     var m: vfs.Meta = undefined;
     if (!holds("/usr/lib/myos/note", NOTE) or !vfs.metaAt("/usr/lib", &m) or m.mtime != IMAGE_TIME) return 14;
     // Another program at /usr/sbin/init; the kernel's path leads to the
