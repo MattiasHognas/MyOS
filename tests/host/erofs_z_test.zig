@@ -455,6 +455,21 @@ test "Linux's mkfs.erofs -zlz4 and -zlz4hc: every file reads back as its source"
             if (i < 2) return error.ToolFailed;
             continue;
         }
+        // Beyond the defaults, an image is Linux's word only if Linux's
+        // own fsck.erofs reads it back: erofs-utils 1.7.1 writes
+        // compressed files on blocks smaller than a page with no map
+        // header or indexes after their inodes (seen 2026-12-07, `-b
+        // 1024`: the next inode stands where the header should), and its
+        // fsck.erofs ends with SIGSEGV on such an image; 1.9.4 writes
+        // them whole.
+        if (i >= 2) {
+            _ = tmp.dir.deleteTree(io, "chk") catch {};
+            const taken = (ran(tmp.dir, &.{ "fsck.erofs", "--extract=chk", "z.img" }, false) catch false) orelse false;
+            if (!taken) {
+                std.debug.print("erofs_z_test: {s} {s}: this host's fsck.erofs does not take its mkfs.erofs's image: not read\n", .{ argv[1], argv[2] });
+                continue;
+            }
+        }
         images += 1;
         const bytes = try tmp.dir.readFileAlloc(io, "z.img", gpa, .unlimited);
         const img = try Image.fromBytes(bytes);
