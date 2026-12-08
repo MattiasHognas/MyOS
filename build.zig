@@ -131,12 +131,26 @@ pub fn build(b: *std.Build) void {
         .target = linux_target,
         .optimize = app_optimize,
     });
+    // What `userland` (app/bin/userland.zig) reads Debian's packages with,
+    // and fetches them with; tested on the host.
+    const deb = b.createModule(.{
+        .root_source_file = b.path("app/deb.zig"),
+        .target = linux_target,
+        .optimize = app_optimize,
+    });
+    const http_get = b.createModule(.{
+        .root_source_file = b.path("app/http_get.zig"),
+        .target = linux_target,
+        .optimize = app_optimize,
+    });
+    http_get.addImport("util", util);
+    http_get.addImport("net_text", net_text);
     util.addImport("dns_text", dns_text);
     inline for (.{
         "sh", "init",  "echo", "cat",   "ls",    "pwd", "mkdir", "rmdir",
         "rm", "clear", "true", "false", "sleep", "env", "kill",  "ps",
         "wc", "head",  "nc",   "curl",  "ping",
-        "reboot", "poweroff", "seed",
+        "reboot", "poweroff", "seed", "userland",
     }) |name| {
         const exe = b.addExecutable(.{
             .name = "bin-" ++ name,
@@ -153,6 +167,10 @@ pub fn build(b: *std.Build) void {
         exe.root_module.addImport("dns_text", dns_text);
         exe.root_module.addImport("env_file", env_file);
         exe.root_module.addImport("untar", untar);
+        exe.root_module.addImport("deb", deb);
+        exe.root_module.addImport("http_get", http_get);
+        // The list of the packages `userland install debian` fetches.
+        if (comptime std.mem.eql(u8, name, "userland")) exe.root_module.addAnonymousImport("debian_list", .{ .root_source_file = b.path("app/userlands/debian.list") });
         b.installArtifact(exe); // scripts/build.sh puts zig-out/bin/bin-<name> at /usr/bin/<name>
     }
     // The benchmark of tools/bench, as /usr/bin/bench: always optimized,
@@ -308,6 +326,18 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(net_peer);
+
+    // The list `userland install debian` fetches by, made from the
+    // archive's `Packages` index (`tools/userland-list`).
+    const userland_list = b.addExecutable(.{
+        .name = "userland-list",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/userland-list/main.zig"),
+            .target = tool_target,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    b.installArtifact(userland_list);
 
     // Writes a GPT onto a disk image (`tools/mkgpt`), with the kernel's
     // own GPT code. It makes the QEMU tests' NVMe disk, below.
@@ -585,6 +615,10 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "dns_text", "app/dns_text.zig" },
         .{ "env_file", "app/env_file.zig" },
         .{ "untar", "app/untar.zig" },
+        .{ "deb", "app/deb.zig" },
+        .{ "http_get", "app/http_get.zig" },
+        .{ "userland_list", "tools/userland-list/list.zig" },
+        .{ "util", "app/util.zig" },
         .{ "vm_regions", "src/kernel/vm_regions.zig" },
         .{ "tar", "src/kernel/fs/tar.zig" },
         .{ "ramfs", "src/kernel/fs/ramfs.zig" },
@@ -623,6 +657,11 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     // Modules that use the ABI definitions import the same module the tests do.
     const imports = tests.root_module.import_table;
     imports.get("startup_stack").?.addImport("abi", imports.get("abi").?);
+    // `userland`'s HTTP client, with the system calls and the URLs of
+    // the programs' own modules.
+    imports.get("util").?.addImport("dns_text", imports.get("dns_text").?);
+    imports.get("http_get").?.addImport("util", imports.get("util").?);
+    imports.get("http_get").?.addImport("net_text", imports.get("net_text").?);
     // And `tools/mkgpt` the same block layer, so its devices are the tests'.
     imports.get("mkgpt").?.addImport("block", imports.get("block").?);
     // `tools/mkfat` too, and the FAT32 reader the tests read its images with.

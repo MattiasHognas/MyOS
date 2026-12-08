@@ -73,6 +73,11 @@ mv "$initrd/usr/bin/init" "$initrd/usr/lib/myos/init"
 mv "$initrd/usr/bin/seed" "$initrd/usr/lib/myos/seed"
 ln -s ../lib/myos/init "$initrd/usr/sbin/init"
 ln -s ../lib/myos/init "$initrd/usr/bin/init"
+# `userland`, which brings Debian's tree from Debian's archive, there too
+# (under Debian's tree it is still found, and no package of Debian's has
+# that name), with /usr/bin/userland the name it is called by.
+mv "$initrd/usr/bin/userland" "$initrd/usr/lib/myos/userland"
+ln -s ../lib/myos/userland "$initrd/usr/bin/userland"
 
 # The e1000e driver, as a binary of its own: a position-independent ELF with
 # the single entry point `driver_entry`, which the kernel loads from the

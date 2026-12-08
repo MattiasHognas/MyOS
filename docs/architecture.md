@@ -117,6 +117,19 @@ unpacks it all again, over what is there. Either way `seed` then gives the
 module's memory back (`BLKFLSBUF` on `/dev/seed`, user 0 only, as Linux's
 `freeramdisk` asks it; `pmm.giveBack`, as Linux frees its initrd's), and
 the device reads nothing more.
+
+Without a seed, Debian's tree is made from MyOS's prompt, where the
+volume's root is seen: `userland install debian` (`/usr/lib/myos/userland`,
+`app/bin/userland.zig`, static as `seed`) fetches the packages of the
+list built into the image from Debian's archive over HTTP, checks each
+against its SHA-256, keeps them in the tree's `var/cache/apt/archives`,
+and unpacks them into `/var/lib/myos/userlands/debian` as `debootstrap`'s
+first stage does: the links of merged `/usr` first, then each package's
+files (`app/deb.zig`, `app/untar.zig`), then `dpkg`'s empty database
+([development](development.md#debian-from-the-prompt)). It does not make
+the link `/var/lib/myos/userland`: a tree whose packages `dpkg` has not
+installed is not booted into (PROG-19 in [todo](todo.md) has what is
+left).
 The test kernel runs the test scenario QEMU asked for instead
 ([testing](testing.md)).
 
@@ -434,6 +447,7 @@ finds the layout it has.
 | `/usr/sbin` | The system's programs, as Debian puts them; in the image only `init`, a link to MyOS's |
 | `/usr/lib/myos/init` | MyOS's `init`, which the kernel starts by this path (no package of Debian's has it); `/sbin/init` and `/usr/bin/init` are links to it |
 | `/usr/lib/myos/seed` | MyOS's `seed`, which `init` runs to unpack Debian's first tree at the first boot ([boot](#boot)) |
+| `/usr/lib/myos/userland` | MyOS's `userland`, which brings Debian's tree from Debian's archive at the prompt (`userland install debian`); `/usr/bin/userland` is a link to it ([boot](#boot)) |
 | `/var/lib/myos/seeded` | In Debian's tree: written once the seed is unpacked and on the disk; a boot that finds it unpacks nothing |
 | `/var/lib/myos/userlands/<name>` | On the state volume, seen with no userland laid over the root: a userland's tree ([boot](#boot)) |
 | `/var/lib/myos/userland` | On the state volume, the same: a link to `userlands/<name>`, the userland laid over the root at boot |

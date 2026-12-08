@@ -1,7 +1,8 @@
 //! A tar archive unpacked onto a directory tree, with what the files are
 //! as well as what they hold: owners, modes (the setuid, setgid and
 //! sticky bits too), hard links, symbolic links and times. What `seed`
-//! (`app/bin/seed.zig`) unpacks Debian's first tree with.
+//! (`app/bin/seed.zig`) unpacks Debian's first tree with, and `userland`
+//! (`app/bin/userland.zig`) each of Debian's packages.
 //!
 //! The reader mirrors the kernel's (`src/kernel/fs/tar.zig`, which walks
 //! an archive in memory for a filesystem) and reads what that one does
@@ -370,6 +371,8 @@ pub const Options = struct {
     owners: bool = true,
     /// Where each thing not made, and each problem, is said; -1: nowhere.
     log_fd: i32 = 2,
+    /// The program that says it, at the head of each line.
+    prefix: []const u8 = "seed",
 };
 
 /// Unpacks members onto the tree whose root is `root` (a descriptor of
@@ -621,7 +624,7 @@ pub const Unpacker = struct {
     fn say(u: *Unpacker, comptime fmt: []const u8, args: anytype) void {
         if (u.options.log_fd < 0) return;
         var line: [PATH_MAX + 256]u8 = undefined;
-        const text = std.fmt.bufPrint(&line, "seed: " ++ fmt ++ "\n", args) catch return;
+        const text = std.fmt.bufPrint(&line, "{s}: " ++ fmt ++ "\n", .{u.options.prefix} ++ args) catch return;
         _ = linux.write(u.options.log_fd, text.ptr, text.len);
     }
 };

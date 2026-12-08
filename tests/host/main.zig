@@ -24,6 +24,8 @@ test {
     std.testing.refAllDecls(@import("vm_regions_test.zig"));
     std.testing.refAllDecls(@import("tar_test.zig"));
     std.testing.refAllDecls(@import("untar_test.zig"));
+    std.testing.refAllDecls(@import("deb_test.zig"));
+    std.testing.refAllDecls(@import("http_get_test.zig"));
     std.testing.refAllDecls(@import("ramfs_test.zig"));
     std.testing.refAllDecls(@import("devices_test.zig"));
     std.testing.refAllDecls(@import("tty_test.zig"));
