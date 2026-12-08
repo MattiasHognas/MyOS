@@ -4305,6 +4305,8 @@ pub fn waitQueueChecks() u32 {
 // State of the timer test.
 var tm_order: [8]u8 = undefined;
 var tm_ticks: [8]u64 = undefined;
+/// The tick each was armed for (`Timer.deadline`).
+var tm_due: [8]u64 = undefined;
 var tm_len: usize = 0;
 
 /// Timer callback: note which timer fired, and when.
@@ -4312,6 +4314,7 @@ fn tmFired(t: *timer.Timer) void {
     if (tm_len < tm_order.len) {
         tm_order[tm_len] = @intCast(t.context);
         tm_ticks[tm_len] = timer.now();
+        tm_due[tm_len] = t.deadline;
     }
     tm_len += 1;
 }
@@ -4362,8 +4365,12 @@ pub fn timerChecks() u32 {
     timer.sleepTicks(10); // nothing else is ready: the CPU idles meanwhile
     if (tm_len != 4) return 3; // the cancelled one never fired
     if (!std.mem.eql(u8, tm_order[0..4], &.{ 1, 3, 2, 0 })) return 4; // 2, 2 (arming order), 4, 6
-    for (tm_order[0..4], tm_ticks[0..4]) |index, tick| {
-        if (tick != start + delays[index]) return 5; // exactly on its tick
+    // Each for its own tick, and never before it. Not "on" it by the
+    // clock: the ticks are the clock's (`timer.now`), and an interrupt
+    // that comes late (a guest the host held up for more than a tick)
+    // finds a later one.
+    for (tm_order[0..4], tm_due[0..4], tm_ticks[0..4]) |index, due, tick| {
+        if (due != start + delays[index] or tick < due) return 5;
     }
     if (timer.cancel(&timers[0])) return 6; // it has fired: nothing to cancel
     if (timer.pending() != pending_before) return 7;
@@ -4404,7 +4411,7 @@ pub fn timerChecks() u32 {
     cpu.restoreInterrupts(irq);
     if (!once) return 15;
     timer.sleepTicks(10);
-    if (tm_len != 1 or tm_order[0] != 0 or tm_ticks[0] != from + 4) return 16;
+    if (tm_len != 1 or tm_order[0] != 0 or tm_due[0] != from + 4 or tm_ticks[0] < from + 4) return 16;
     if (timer.pending() != pending_before) return 17;
     quiesce();
     return if (footprint().eql(before)) 0 else 14;
