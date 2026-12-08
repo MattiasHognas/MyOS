@@ -303,7 +303,13 @@ frame is on the stack under a walk calls the walk from a frame that holds
 nothing else, its preparation and what it does with the answer in
 functions of their own (`vfs.walk` and `Walker.next`, `Walk.stepIn`,
 `Path.fromFollowing` and `Path.Walking`, `process.lookupFollowing` and
-`Following`); `execve` reads the program and its interpreter from frames
+`Following`). The steps of a walk taken per name or per call (`Walker`,
+`Walk.beforeAsking` and `afterAsking`, `Path.Walking`) are not
+`noinline`: a Debug build inlines nothing, so they are frames of their
+own there, and a release build, whose frames are small, inlines them (as
+`noinline` they made a tree walk 14% slower; `@call(.never_inline, ...)`
+is no way to say "only in Debug": a Debug build keeps the arguments'
+tuple as one more copy in the caller's frame). `execve` reads the program and its interpreter from frames
 near the top of the system call, and builds the image after, in frames
 that are not on the stack while a file is looked up or read
 (`ExecFiles`); what it is asked comes by pointer (`process.Exec`), not as

@@ -217,7 +217,8 @@ const Path = struct {
     /// (Its frame, and `Walking.walk`'s, are on the stack under the walk,
     /// which goes deep, through links, an overlay and a filesystem on a
     /// disk: what comes before and after the walk is done in functions of
-    /// their own.)
+    /// their own in a Debug build, which inlines nothing; a release build
+    /// inlines them, `Walk.stepIn`.)
     fn fromFollowing(dirfd_arg: u64, ptr: u64, follow_last: bool) Result {
         const p = thread.current().process orelse return .{ .fail = err(.NOSYS) };
         const storage = getPathBuffer() orelse return .{ .fail = err(.NOMEM) };
@@ -264,7 +265,7 @@ const Path = struct {
 
         /// The path at the user address `ptr` made plain, and what may be
         /// reached set up; 0, or the system call's error.
-        noinline fn prepare(w: *Walking, p: *proc.Process, ptr: u64) u64 {
+        fn prepare(w: *Walking, p: *proc.Process, ptr: u64) u64 {
             const out = w.storage[abi.PATH_MAX..][0 .. abi.PATH_MAX - 1];
             const v = @atomicLoad(?*kview.View, &p.view, .acquire);
             const given = switch (plainFromUser(p, v, w.dirfd, ptr, w.rawBuf(), out, w.followedBuf())) {
@@ -290,12 +291,12 @@ const Path = struct {
         /// and what it names found on the way. What the program gave is
         /// no longer needed: its buffer is space to work in. From a frame
         /// that holds nothing else.
-        noinline fn walk(w: *Walking) u64 {
+        fn walk(w: *Walking) u64 {
             w.text = vfs.walk(w.followedBuf(), w.rawBuf(), w.plain, w.follow, w.allowed, &w.walked) catch |e| return walkErrno(e);
             return 0;
         }
 
-        noinline fn finish(w: *Walking) u64 {
+        fn finish(w: *Walking) u64 {
             if (!w.reach.allows(w.text)) return err(.NOENT);
             w.plain_name = if (std.mem.lastIndexOfScalar(u8, w.plain, '/')) |i| w.plain[i + 1 ..] else w.plain;
             return 0;
