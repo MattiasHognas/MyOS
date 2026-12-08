@@ -451,6 +451,28 @@ pub fn free(phys: u64) void {
     tryFree(phys) catch |e| panicFmt("PMM: bad free of 0x{x}: {s}", .{ phys, @errorName(e) });
 }
 
+/// Memory the boot loader gave the kernel outside what it marks usable (a
+/// boot module: the seed, `block/seed.zig`), handed to the allocator once
+/// what it holds is of no more use, as Linux's `free_reserved_area` frees
+/// the initrd. The whole pages in [`phys`, `phys + len`) only; pages the
+/// bitmaps do not cover, or that are the allocator's already, are left
+/// out. Returns the pages given.
+pub fn giveBack(phys: u64, len: u64) usize {
+    // (Never page 0, which keeps 0 meaning "none".)
+    const first: usize = @intCast(@max(1, std.math.divCeil(u64, phys, PAGE_SIZE) catch unreachable));
+    const end: usize = @intCast((phys + len) / PAGE_SIZE);
+    if (end <= first) return 0;
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    lock.take();
+    const before = pages.free_count;
+    pages.addRegion(first, end - first);
+    const given = pages.free_count - before;
+    lock.drop();
+    addFree(@intCast(given));
+    return given;
+}
+
 /// True if the page at `phys` is currently allocated.
 pub fn isAllocated(phys: u64) bool {
     const held = lock.acquire();

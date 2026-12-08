@@ -1,0 +1,118 @@
+name: Seed
+
+# The seed: Debian's first tree, which MyOS unpacks onto an empty state
+# volume at its first boot (tools/seed/make.sh; docs/development.md, "The
+# seed"). This workflow is the one place it is made, with mmdebstrap on
+# the runner. Every build takes the archive it published, by the checksum
+# in tools/seed/seed.sha256 (scripts/fetch-seed.sh), so a seed that comes
+# out a byte different another time changes nothing until that checksum is
+# changed by a commit.
+#
+# It runs when tools/seed/make.sh changes (on a pull request: made and
+# shown, not published), and when started by hand. Started by hand on
+# main, and only then, it publishes what it
+# made as the release seed-<the first 12 digits of its SHA-256>, a
+# pre-release that is never marked latest, with seed.tar.zst (the archive,
+# compressed for the download; the checksum is the archive's own),
+# packages.txt (each package and its version) and SHA256SUMS. A release of
+# that name that is there already is left as it is. The job's summary
+# says the checksum and the packages, to put in tools/seed/seed.sha256 and
+# tools/seed/packages.txt.
+on:
+  pull_request:
+    paths: [tools/seed/make.sh]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  make:
+    name: Make the seed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      # mmdebstrap, from
+      # Ubuntu. apt tries a fetch again before giving up.
+      - name: Install mmdebstrap
+        run: |
+          apt_opts=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30)
+          sudo apt-get "${apt_opts[@]}" update
+          sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends mmdebstrap zstd
+
+      # As root: mmdebstrap's "root" mode (Ubuntu keeps users from making
+      # namespaces of their own, which its other modes need).
+      - name: Make the seed
+        run: |
+          sudo tools/seed/make.sh "$RUNNER_TEMP/seed"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/seed"
+          zstd -q -19 -T0 "$RUNNER_TEMP/seed/seed.tar" -o "$RUNNER_TEMP/seed/seed.tar.zst"
+          sum="$(cut -d' ' -f1 "$RUNNER_TEMP/seed/SHA256SUMS")"
+          {
+            echo "## The seed"
+            echo
+            echo "SHA-256 of seed.tar, for tools/seed/seed.sha256: \`$sum\`"
+            echo
+            echo "Packed: $(stat -c %s "$RUNNER_TEMP/seed/seed.tar") bytes; compressed for the download: $(stat -c %s "$RUNNER_TEMP/seed/seed.tar.zst") bytes; in its files: $(tar -tvf "$RUNNER_TEMP/seed/seed.tar" | awk '{s+=$3} END{print s}') bytes."
+            echo
+            echo "packages.txt, for tools/seed/packages.txt:"
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/seed/packages.txt"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the seed
+        uses: actions/upload-artifact@v7
+        with:
+          name: seed
+          path: |
+            ${{ runner.temp }}/seed/seed.tar.zst
+            ${{ runner.temp }}/seed/packages.txt
+            ${{ runner.temp }}/seed/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0 # compressed already
+          retention-days: 7
+
+  # What `make` made, as a release, from main only: the one job here that
+  # may write to the repository (it creates the tag and the release).
+  publish:
+    name: Publish the seed
+    needs: make
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Take the seed
+        uses: actions/download-artifact@v8
+        with:
+          name: seed
+          path: ${{ runner.temp }}/seed
+
+      - name: Publish it as a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd "$RUNNER_TEMP/seed"
+          sum="$(cut -d' ' -f1 SHA256SUMS)"
+          tag="seed-${sum:0:12}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag is published already; left as it is."
+            exit 0
+          fi
+          {
+            echo "Debian's first tree for MyOS (Debian 13 \"trixie\", amd64, mmdebstrap's \"apt\" variant from snapshot.debian.org), made by tools/seed/make.sh at ${GITHUB_SHA::7}."
+            echo
+            echo "SHA-256 of seed.tar (the archive inside seed.tar.zst): \`$sum\`. scripts/fetch-seed.sh fetches it when tools/seed/seed.sha256 names it."
+          } >notes.md
+          gh release create "$tag" seed.tar.zst packages.txt SHA256SUMS \
+            --target "$GITHUB_SHA" \
+            --title "Seed ${sum:0:12}" \
+            --notes-file notes.md \
+            --prerelease \
+            --latest=false

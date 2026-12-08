@@ -74,6 +74,7 @@ pub const kernel = struct {
         pub const memory = @import("kernel/block/memory.zig");
         pub const table = @import("kernel/block/table.zig");
         pub const recorder = @import("kernel/block/recorder.zig");
+        pub const seed = @import("kernel/block/seed.zig");
     };
     /// The page cache, and its core.
     pub const pagecache = @import("kernel/pagecache.zig");
@@ -618,6 +619,9 @@ noinline fn initRest() void {
     arch.x86_64.smp.init(mp.response);
     // Each of the disk's queues interrupts its own CPU, now that they are up.
     nvme.spreadInterrupts();
+    // Debian's first tree, if the boot loader brought it (`block/seed.zig`):
+    // after the disks, so their numbers are what they are without it.
+    if (findModule("seed.tar")) |s| kernel.block.seed.register(s);
 
     kernel.names.init(); // paths walked through the cache of names, from the first mount on
     vfs.mountRoot(tarfs.init(initrd_image));

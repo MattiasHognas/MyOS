@@ -62,7 +62,7 @@ jobs:
         id: cached
         uses: ./.github/actions/tools
         with:
-          tools: zig limine qemu xorriso kcov sysroot fixtures debs
+          tools: zig limine qemu xorriso kcov sysroot fixtures debs seed
           lookup-only: "true"
 
       # What building QEMU and kcov needs, only when one of them is to be
@@ -199,6 +199,20 @@ jobs:
           path: ${{ runner.temp }}/debs
           key: ${{ steps.cached.outputs.debs-key }}
 
+      # The seed is fetched from the release the "Seed" workflow published
+      # (.github/workflows/seed.yml), by the checksum tools/seed/seed.sha256
+      # pins, never made here. With none pinned there is nothing to keep.
+      - name: Fetch the seed
+        if: steps.cached.outputs.seed-hit != 'true'
+        run: scripts/fetch-seed.sh
+
+      - name: Save the seed
+        if: steps.cached.outputs.seed-hit != 'true' && hashFiles('zig-out/seed/seed.tar') != ''
+        uses: actions/cache/save@v6
+        with:
+          path: zig-out/seed
+          key: ${{ steps.cached.outputs.seed-key }}
+
   # The host's unit tests and the other checks that do not depend on the
   # kernel's build mode, once (until 2026-12-01 the unit tests ran in every
   # build job). The coverage job does not stand in for this one: it runs
@@ -318,7 +332,12 @@ jobs:
       - name: Restore tools
         uses: ./.github/actions/tools
         with:
-          tools: zig limine xorriso sysroot fixtures
+          tools: zig limine xorriso sysroot fixtures seed
+
+      # (Restored above where one is pinned; this only checks it, or says
+      # there is none.)
+      - name: Fetch the seed
+        run: scripts/fetch-seed.sh
 
       # The builds check this themselves; as a step of its own, a wrong
       # version is the first thing the log shows.
@@ -355,10 +374,14 @@ jobs:
         if: matrix.optimize == 'Debug'
         run: zig build docs
 
+      # (With the image that has the seed beside it, for the scenario
+      # `seed`, where there is one.)
       - name: Pack the build
         run: |
+          seed_iso=()
+          [[ -f zig-out/test/os-seed.iso ]] && seed_iso=(zig-out/test/os-seed.iso)
           tar -c --zstd --sparse -f "$RUNNER_TEMP/build.tar.zst" \
-            zig-out/bin zig-out/disk zig-out/test/os.iso zig-out/test/initrd src/assets/font.psf
+            zig-out/bin zig-out/disk zig-out/test/os.iso "${seed_iso[@]}" zig-out/test/initrd src/assets/font.psf
           ls -l "$RUNNER_TEMP/build.tar.zst"
 
       - name: Upload the build

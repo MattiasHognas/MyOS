@@ -1,0 +1,5 @@
+# Typed in the "seed" scenario's second boot (scripts/test-qemu.sh), on
+# the disk the first boot left: nothing is unpacked again, and Debian's
+# tree is there.
+dpkg --version
+exit

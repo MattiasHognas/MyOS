@@ -118,6 +118,7 @@ scripts/run-qemu.sh   # boots into the shell; try "ls /usr/bin", or "exit"
 | `zig build test-qemu` | Package a test ISO and run the QEMU scenarios (listed in [testing](testing.md#qemu-integration-test-scenarios)). |
 | `zig build test` | Host tests, the model checks, the stack frame and syscall dispatch checks and QEMU scenarios. |
 | `zig build coverage` | Host tests under kcov; report in `zig-out/coverage/`. |
+| `scripts/fetch-seed.sh` | Fetch the seed (Debian's first tree, [below](#the-seed-debians-first-tree)) into `zig-out/seed/seed.tar` from its release and check it against `tools/seed/seed.sha256`; does nothing when it is there, or when none is pinned. `scripts/build.sh --package-test` then also makes `zig-out/test/os-seed.iso`, which the QEMU scenario `seed` boots. |
 | `tools/add-glibc/test.sh` | Build a release image, add the C library to it with `tools/add-glibc/add-glibc.sh` and boot both: a dynamically linked program must run in the second only. |
 | `tools/bench/run.sh [--cpus N] [--save]` | The benchmark (`tools/bench/bench.zig`) in a Linux guest (the host's kernel, with and without mitigations) and a MyOS guest under the same QEMU and KVM; prints the medians side by side. `--save` keeps them in `tools/bench/results/<commit>.csv`; every run is compared with the newest kept results for the same CPU count and names what is more than 10% worse, as MyOS / Linux (a commit that changes speed keeps its results, so the next one is compared with it). The results say what MyOS ran with (ReleaseSafe, UMIP, SMEP, SMAP, guard pages, user-copy checks, KASLR). It also measures storage on an NVMe disk both guests get alike ([below](#storage-against-linux)). Needs KVM. |
 
@@ -151,7 +152,8 @@ whatever is in `zig-out/bin`.
 | `zig-out/disk/nvme-test.img` | The QEMU tests' NVMe disk, 96 MiB with a GPT of four partitions (FAT32, EROFS and myfs volumes on three of them: [testing](testing.md#qemu-integration-test-scenarios)); `scripts/test-qemu.sh` boots each scenario with a copy of it |
 | `os.iso`, `iso_root/`, `initrd/` | Bootable image and the files packed into it (from `scripts/build.sh`) |
 | `disk.img` | The NVMe disk for `scripts/run-qemu.sh` (256 MiB, sparse): a partition `root` holding the system's image (EROFS, the same tree as the initrd; written again by every build) and a partition `state` holding what the machine wrote (myfs; made once and kept: delete `disk.img` to start afresh). The command line in `limine.conf` names both (`root=LABEL=root state=LABEL=state`): the image is the root, and the state's directories are `/var`, `/home`, `/root` and, over the image's, `/etc` (`src/kernel/fs/sysdisk.zig`). Without the disk, or with one that has no such partitions, the system runs from the initrd and keeps nothing. |
-| `zig-out/test/` | Test ISO and per-scenario serial logs (`<scenario>/serial.log`) |
+| `zig-out/seed/seed.tar` | The seed, as `scripts/fetch-seed.sh` fetched and checked it |
+| `zig-out/test/` | Test ISO (`os.iso`; `os-seed.iso`, the same with the seed beside it, where there is a seed) and per-scenario serial logs (`<scenario>/serial.log`) |
 | `zig-out/docs/` | Generated API docs (serve over HTTP: `python3 -m http.server -d zig-out/docs`) |
 | `zig-out/coverage/` | kcov report |
 
@@ -912,17 +914,18 @@ a binary of its own (`driver_load`), the system calls (`syscall`, `uaccess`), th
 | `src/vdso/` | The vDSO image every process maps |
 | `src/kernel/debug/` | Assertions, small-buffer panic formatting, backtraces, ELF symbol lookup, log formatting |
 | `src/assets/` | Console font (fetched, not committed) |
-| `app/` | The system's programs, in Zig with the standard library: `bin/<name>.zig` (the shell, `init`, the commands), `util.zig` (system calls and helpers they share), `sh_words.zig` (the shell's parsing) and `env_file.zig` (`/etc/environment` as `init` reads it), both tested on the host |
+| `app/` | The system's programs, in Zig with the standard library: `bin/<name>.zig` (the shell, `init`, the commands), `util.zig` (system calls and helpers they share), `sh_words.zig` (the shell's parsing), `env_file.zig` (`/etc/environment` as `init` reads it) and `untar.zig` (the tar archive `seed` unpacks), tested on the host |
 | `tests/host/` | Host unit tests |
 | `tests/kernel/` | In-kernel test suite, its kernel-side helpers, the crash scenarios and the QEMU fw_cfg reader |
 | `tests/user/` | Ring 3 test programs, packaged as `/test/<name>` in the test initrd; their small runtime `lib.zig` (system calls, no standard library) and `linker.ld` |
 | `tests/support/` | QEMU exit device helper for the test kernel |
 | `tests/models/` | Models of the blocking protocols, checked in every order of their steps (see [testing](testing.md#model-checks)) |
-| `tools/` | Tools that are not part of the OS. `tools/modelcheck/` is the model checker; `tools/syscall-survey/` measures which system calls a Linux program needs (`docs/linux-programs.md`); `tools/add-glibc/` adds the C library to a release image; `tools/bench/` compares speed with Linux; `tools/mkgpt/` writes a GPT; `tools/mkfat/` and `tools/mkerofs/` make FAT32 and EROFS volumes; `tools/mkfs-myfs/` and `tools/fsck-myfs/` make and check [myfs](filesystem.md) volumes; `tools/crash-replay/` replays a recorded run at every crash point; `tools/net-peer/` is the host's end of the network tests |
+| `tools/` | Tools that are not part of the OS. `tools/modelcheck/` is the model checker; `tools/syscall-survey/` measures which system calls a Linux program needs (`docs/linux-programs.md`); `tools/add-glibc/` adds the C library to a release image; `tools/bench/` compares speed with Linux; `tools/mkgpt/` writes a GPT; `tools/mkfat/` and `tools/mkerofs/` make FAT32 and EROFS volumes; `tools/mkfs-myfs/` and `tools/fsck-myfs/` make and check [myfs](filesystem.md) volumes; `tools/crash-replay/` replays a recorded run at every crash point; `tools/net-peer/` is the host's end of the network tests; `tools/seed/` makes the seed (CI only) and pins it |
 | `scripts/` | Build, run, test, release, CI install scripts and the GDB setup |
 | `VERSION` | `<major>.<minor>` of the next release (see [releases](#releases)) |
 | `linker.ld`, `limine.conf` | Kernel link layout (a position-independent executable linked at 0xffffffff80000000) and boot menu, which turns on KASLR |
 | `.github/workflows/ci.yml`, `.github/actions/tools/` | CI, and the keys of its tool caches (see [testing](testing.md#ci)) |
+| `.github/workflows/seed.yml` | The workflow that makes and publishes the seed ([below](#the-seed-debians-first-tree)) |
 
 How the parts work together, the boot order and the layout of the address
 space are in [architecture](architecture.md).
@@ -1068,6 +1071,53 @@ Nothing is tagged by hand.
   ancestor of it. One that finishes after a newer commit was released is
   skipped: versions always go up along the history, and the release for
   the newer commit contains its changes too.
+
+### The seed, Debian's first tree
+
+The image holds nothing of Debian's. Debian's tree comes from the seed:
+the smallest tree `apt` runs in (`mmdebstrap`'s `apt` variant: the
+packages marked Essential, what they need, and `apt`) of Debian 13
+"trixie" for amd64, as a plain tar archive, which the boot loader puts in
+memory beside the image (a module, `seed.tar`, as the initrd is) and
+MyOS's `seed` unpacks onto an empty state volume at the first boot
+([architecture](architecture.md#boot)). From then on the tree is dpkg's
+and apt's.
+
+- **Made** by `tools/seed/make.sh` with `mmdebstrap`, from the archive as
+  `snapshot.debian.org` kept it at one moment (20261120T000000Z, as
+  `tools/add-glibc`'s packages), with the times in it clamped to that
+  moment, without device nodes (MyOS's `/dev` is the kernel's), and
+  without manuals, documentation other than the copyright files and
+  translations (dpkg's `path-exclude`, kept in the tree, so later
+  installs leave them out too). Only the "Seed" workflow
+  (`.github/workflows/seed.yml`) runs it: on a pull request that changes
+  the script it makes the seed and shows its checksum and packages; on
+  `main`, started by hand, it also
+  publishes it, as the pre-release `seed-<the first 12 digits of its
+  SHA-256>` with `seed.tar.zst` (compressed for the download),
+  `packages.txt` and `SHA256SUMS`.
+- **Pinned** by its SHA-256 in `tools/seed/seed.sha256`, with its
+  packages and their versions in `tools/seed/packages.txt`: both are
+  copied from the workflow's summary by a commit. A seed made again that
+  differs by a byte changes nothing until that commit.
+- **Fetched** by `scripts/fetch-seed.sh` into `zig-out/seed/seed.tar` and
+  checked against the pinned checksum, on any host (no `mmdebstrap`, no
+  container), CI's build jobs too (they keep it in a cache keyed on the
+  checksum). `scripts/build.sh --package-test` then makes
+  `zig-out/test/os-seed.iso` beside the test image, which the QEMU
+  scenario `seed` boots ([testing](testing.md)); without a seed there is
+  no such image and the scenario is skipped. `MYOS_SEED=<archive>` makes
+  it with another tar archive, a stand-in to try the scenario with.
+- **Its size**: not measured yet, as no seed has been published.
+  Written here, packed and unpacked, from the workflow's summary when it
+  is pinned. A stand-in of 17 of its packages (`dash`, `dpkg`,
+  `coreutils`, `libc6` and their libraries, `base-files`; 2026-12-08)
+  was 49 MiB packed, 1,176 members; MyOS unpacked it in 32 to 40 s in
+  the `seed` scenario (QEMU without KVM, two CPUs), about 1.3 MiB/s.
+
+`seed ARCHIVE ROOT` (`zig-out/bin/bin-seed`, a static Linux program)
+unpacks an archive onto a directory the way the first boot does, on MyOS
+or on the host, for trying a seed.
 
 ### Conventions
 

@@ -61,6 +61,12 @@
 #          /etc/environment and /root/.profile (the test disk's myfs
 #          partition is the state over the whole tree); then the machine
 #          is booted again with that disk, and the variables are there
+#   seed   the first boot with Debian's first tree beside the image (the
+#          seed, zig-out/test/os-seed.iso) and an empty state volume: init
+#          unpacks it before the shell, and a session in Debian's shell
+#          runs dpkg (tests/shell/session-seed.txt); the second boot, with
+#          that disk, unpacks nothing. Skipped where there is no seed
+#          (MYOS_SEED_REQUIRED=1: a failure instead)
 #   reboot  the reboot command ends the machine: the filesystems are
 #          synced and unmounted and the network's lease given back before
 #          the firmware ends it (QEMU runs with -no-reboot, so a reset
@@ -110,7 +116,18 @@ if [[ ! -f "$test_disk" ]]; then
 fi
 
 out="zig-out/test"
+# The image a scenario boots, and the machine's memory (`boot_scenario`
+# sets them for each: the seed scenario has an image and more memory of
+# its own).
 iso="$out/os.iso"
+mem=384M
+
+# The seed scenario's disk (1 GiB): one partition "state", blocks 2048
+# to 2095103 of 512 bytes, an empty myfs volume.
+seed_first_block=2048
+seed_last_block=2095103
+seed_myfs_offset=$((seed_first_block * 512))
+seed_myfs_length=$(((seed_last_block - seed_first_block + 1) * 512))
 
 # The myfs volume of the test disk's fourth partition (build.zig: blocks
 # 131072 to 196574 of 512 bytes), which `tools/fsck-myfs` checks on every
@@ -323,7 +340,7 @@ wait_for_prompt() {
     local raw="$1" typed_at="$2" tries=$((${MYOS_PROMPT_TIMEOUT:-60} * 20))
     while ((tries-- > 0)); do
         if (($(stat -c %s "$raw" 2>/dev/null || echo 0) > typed_at)) &&
-            [[ "$(tail -c 2 "$raw")" == '$ ' ]]; then
+            [[ "$(tail -c 2 "$raw")" == '$ ' || "$(tail -c 2 "$raw")" == '# ' ]]; then
             return 0
         fi
         sleep 0.05
@@ -367,7 +384,7 @@ type_session() {
 # router advertisements nobody asked for into tests that time things.)
 run_qemu() {
     timeout --foreground "${timeout_s}s" qemu-system-x86_64 \
-        -machine q35${machine_opts:+,$machine_opts} "${accel[@]}" -cpu "$cpu" -smp "$cpus" -m 384M \
+        -machine q35${machine_opts:+,$machine_opts} "${accel[@]}" -cpu "$cpu" -smp "$cpus" -m "$mem" \
         -cdrom "$iso" -boot d \
         -display none -monitor none -serial stdio \
         -no-reboot \
@@ -666,7 +683,25 @@ boot_scenario() {
     scenario_args=()
     usb_qmp_port=""
     nic_device=("-device" "virtio-net-pci,netdev=net0")
+    iso="$out/os.iso"
+    mem=384M
     case "$1" in
+        # The image with the seed beside it, a disk of its own with an
+        # empty state volume (1 GiB: Debian's tree does not fit the test
+        # disk's), and memory for the seed besides the system (1 GiB:
+        # the seed is in memory until it is unpacked). Twice, the second
+        # time with the disk the first left.
+        seed)
+            iso="$out/os-seed.iso"
+            mem=1G
+            mkdir -p "$out/seed"
+            rm -f "$out/seed/state.img" "$out/seed/disk.img"
+            zig-out/bin/mkgpt --size 1G "$out/seed/state.img" "state:$seed_first_block:$seed_last_block" >/dev/null
+            zig-out/bin/mkfs-myfs --offset "$seed_myfs_offset" --length "$seed_myfs_length" --time "$(date +%s)" "$out/seed/state.img" >/dev/null
+            boot seed max 2 seed tests/shell/session-seed.txt "$out/seed/state.img"
+            echo "$status" >"$out/seed/first-status"
+            boot seed_reboot max 2 seed tests/shell/session-seed-reboot.txt "$out/seed/state.img"
+            ;;
         # With the host's invariant TSC passed through: the clock's TSC path.
         tests_kvm) boot "$1" host,+invtsc 4 tests_smp ;;
         # Without XSAVE there is no AVX either (and nothing that builds on it).
@@ -728,7 +763,7 @@ boot_scenario() {
 # time things, and a busy host would show in them.
 is_short() {
     case "$1" in
-        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | shell) return 1 ;;
+        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | shell | seed) return 1 ;;
         *) return 0 ;;
     esac
 }
@@ -760,6 +795,17 @@ run_scenario() {
     echo "=== QEMU scenario: $scenario"
     if [[ "$scenario" == tests_kvm && ! -w /dev/kvm ]]; then
         skip "/dev/kvm cannot be used here"
+        return
+    fi
+    # The image with the seed is made only where there is a seed
+    # (scripts/fetch-seed.sh, or MYOS_SEED): skipped without one, unless
+    # MYOS_SEED_REQUIRED=1 says it must be there.
+    if [[ "$scenario" == seed && ! -f "$out/os-seed.iso" ]]; then
+        if [[ "${MYOS_SEED_REQUIRED:-}" == 1 ]]; then
+            fail "there is no image with the seed ($out/os-seed.iso): run scripts/fetch-seed.sh before packaging"
+        else
+            skip "no seed (scripts/fetch-seed.sh fetches it; MYOS_SEED names a stand-in)"
+        fi
         return
     fi
     if [[ -f "$out/$scenario/status" ]]; then
@@ -1004,6 +1050,43 @@ run_scenario() {
             expect_line '^FROM_PROFILE=set-in-profile$'
             expect_line '^rebooted again set in /etc/environment set-in-profile$'
             ;;
+        seed)
+            # The first boot: the empty state volume gets Debian's tree,
+            # before the shell, which is Debian's then; the seed's memory
+            # is given back.
+            expect_status 1 # (the second boot's; the first's below)
+            log="$out/seed/serial-clean.log"
+            expect_line '^MYOS_SEED_HELD before=1$'
+            expect_line "^seed: unpacking Debian's tree \([0-9]+ MiB\) onto /$"
+            expect_line "^seed: Debian's tree is unpacked: [0-9]+ files \([0-9]+ MiB\), [0-9]+ directories, [0-9]+ symbolic links, [0-9]+ hard links, in [0-9.]+ s$"
+            expect_line "^seed: the seed's [0-9]+ MiB of memory given back$"
+            expect_line '^info\(seed\): seed\.tar: [0-9]+ KiB of memory given back$'
+            if grep -q '^seed: .*not whole\|^init: .*seed.*not whole' "$log"; then fail "the seed was not all unpacked: $(grep '^seed: ' "$log" | head -20 | tr '\n' ' ')"; fi
+            expect_line '^dash$' # /bin/sh is Debian's
+            expect_line "^Debian 'dpkg' package management program version "
+            expect_line '^dash-runs 42$'
+            expect_line '^-rwsr-xr-x root root$' # setuid and the owner kept
+            expect_line "^Debian's first tree, unpacked from a seed of [0-9]+ bytes$"
+            expect_line '^init: the shell ended \(status 0\); done$'
+            expect_line '^MYOS_SEED_DONE status=0 held=0$'
+            # The kernel stacks held to the suites' limit, in each boot.
+            expect_line '^\[PASS\] kernel stack usage below the warning level$'
+            # The second boot, on the disk the first left: nothing unpacked.
+            local first_status
+            first_status=$(cat "$out/seed/first-status" 2>/dev/null || echo none)
+            [[ "$first_status" == 1 ]] || fail "the first boot ended with QEMU exit status $first_status, expected 1"
+            log="$out/seed_reboot/serial-clean.log"
+            expect_line "^seed: Debian's tree is unpacked already; nothing to do$"
+            if grep -q "^seed: unpacking" "$log"; then fail "the second boot unpacked the seed again"; fi
+            expect_line "^seed: the seed's [0-9]+ MiB of memory given back$"
+            expect_line "^Debian 'dpkg' package management program version "
+            expect_line '^MYOS_SEED_DONE status=0 held=0$'
+            expect_line '^\[PASS\] kernel stack usage below the warning level$'
+            # The state volume both left, checked whole.
+            if ! zig-out/bin/fsck-myfs --offset "$seed_myfs_offset" --length "$seed_myfs_length" "$out/seed/state.img" >"$out/seed/fsck.txt" 2>&1; then
+                fail "fsck-myfs found the seed's state volume damaged: $(head -5 "$out/seed/fsck.txt" | tr '\n' ' ')"
+            fi
+            ;;
         use_after_free)
             expect_status 3
             expect_line '^PANIC: heap: freed memory at 0x[0-9a-f]+ was written to \(0x42 at offset 64 of a 128-byte block\)$'
@@ -1123,7 +1206,7 @@ run_scenario() {
     fi
 }
 
-all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e usb panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell reboot poweroff halt)
+all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e usb panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed reboot poweroff halt)
 if [[ "${1:-}" == --except ]]; then
     # All but the ones named: CI runs the long suites in jobs of their own
     # and the rest with this, so a scenario added above is not missed.

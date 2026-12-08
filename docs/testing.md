@@ -44,6 +44,7 @@ scenario. The scenario name reaches the kernel through QEMU's fw_cfg device
 | `persist` | Two boots on one copy of the disk. The first writes blocks made from a random token and flushes, writes through the page cache (synced and not), and runs a ring-3 program and a .NET program that save on the myfs volume, with every block write and flush recorded (`tests/kernel/myfs_persist.zig`); then the boot ends without an unmount, as a power cut would | The second boot reads the token and the synced data back and the programs find what they were promised; `fsck-myfs` is clean after each boot; and `tools/crash-replay` replays the first boot's writes at every point a crash could cut them, each state checked whole and for the programs' promises ([persistence](persistence.md)) |
 | `image` | Two boots on one copy of the disk, with its myfs partition as the system's state laid over its EROFS partition at `/` (`fs/overlay.zig`), named as a command line names them (`LABEL=three`, `LABEL=four`; `tests/kernel/image_cases.zig`): the image's files are there and none of the initrd's; files of the image are copied up: one of 300 KiB written in its middle (a node open on it from before reads what was written, a mapping's node the image's, and the rest of the copy is the image's), one emptied as `O_TRUNC` empties it, one linked to and truncated by its new name, one given a mode and an owner (its data and times the image's), one given times and renamed into a directory only the image has, and times set on a directory and a link of the image; `/home`, `/root` and `/var` are made on the state, and in `/etc` a file is made, one of the image's replaced by a rename and one removed and made again; a link of the image is given an owner (copied up); a file is made in a directory only the image has (`/usr/lib/myos`), which is copied up with the image's mode, owner and times; a directory of the image is emptied, removed and made again empty, a directory of it refused a rename (`EXDEV`) and one given a mode; another program is put at `/usr/sbin/init`; the image's program runs and reads a file the state holds; the second boot finds all of it as the first left it (the copies whole), still runs the program at `/usr/lib/myos/init` (what the kernel starts, which the other one does not hide), and a digest of the image's partition read raw is the same in both boots | Exit code 1 from both boots, `MYOS_IMAGE_FIRST 0` and `MYOS_IMAGE_SECOND 0`, and `fsck-myfs` clean on the disk they leave |
 | `shell` | The system as a user boots it, with two CPUs: the test disk's myfs partition laid over the whole tree as its state, `init` starts the shell, and the script types `tests/shell/session.txt` over the serial line, each line when the shell's prompt is there (it reads the serial log; a `#wait N` line in the session pauses, for a program to be running before it is sent a key): commands, pipelines mixing the Zig and C programs, redirection, `;`, `&&`, `||`, quotes and variables, errors, backspace, Ctrl+U, Ctrl+C on a running program, a shell that ends and is started again with the variables the first put in `/etc/environment` and `/root/.profile` (a wrong line in each said and passed over), Ctrl+D; then the machine booted again with the disk the first boot left, and a second session (`tests/shell/session-reboot.txt`) that finds the variables there | Exit code 1 in both boots (`init --restarts 1` ends after the second shell, with its status 0), and the output of every command in the logs |
+| `seed` | The first boot of a machine with Debian's first tree beside the image and an empty state volume ([development](development.md#the-seed-debians-first-tree)), with two CPUs and 1 GiB of memory (the seed is in it until it is unpacked): the image with the seed (`zig-out/test/os-seed.iso`) and a disk of its own of 1 GiB with one empty myfs partition `state`, laid over the whole tree; `init` runs `seed`, which unpacks the archive before the shell and gives its memory back, and the script types `tests/shell/session-seed.txt` in Debian's shell (`dash`, a login shell, prompt `# `): `readlink /bin/sh`, `dpkg --version`, `dash -c`, `stat` of a setuid program, the marker; then the machine booted again with that disk (`tests/shell/session-seed-reboot.txt`). Skipped, saying so, where there is no seed (`MYOS_SEED_REQUIRED=1` makes that a failure) | Exit code 1 in both boots, the unpacking said and summed up in the first and `nothing to do` in the second, the seed's memory given back in both (`held=0`), the commands' output (`dash`, dpkg's version line, `dash-runs 42`, `-rwsr-xr-x root root`), the deepest kernel stack under the suites' warning level in each boot, and `fsck-myfs` clean on the disk they leave |
 | `reboot` | The reboot command asks the kernel to restart, after every filesystem is synced and unmounted and the network's lease given back | QEMU ends itself on the reset request (it runs with `-no-reboot`, so a reset becomes a shutdown): status 0, after the kernel's `ending the machine` line |
 | `poweroff` | The poweroff command ends the machine through ACPI's S5, after the same sequence | QEMU ends itself on the power-off: status 0, after the kernel's `ending the machine` line |
 | `halt` | The HALT command stops the CPU after the same sequence (the scenario reaches it as the reboot command's syscall does; HALT has no command of its own) | Exit code 1 (`MYOS_HALT`, as the panic scenarios end), after the kernel's `ending the machine` line |
@@ -648,7 +649,9 @@ Tools ──┬── Host tests
   QEMU, xorriso, kcov), of the C library for test images (`sysroot/`), of
   the test fixtures (`tests/fixtures/bin`, the one job with Go, .NET and
   Rust) and of the Ubuntu packages the jobs run with
-  (`scripts/ci-debs.sh`), and builds and saves what is missing. The other
+  (`scripts/ci-debs.sh`), and of the seed (fetched from its release by
+  `scripts/fetch-seed.sh`, never made here), and builds and saves what is
+  missing. The other
   jobs only restore (`.github/actions/tools`, where the keys are); a
   cache missing there fails the job, saying which, instead of building
   the tool again in every job at once (run the failed jobs again). It
@@ -670,7 +673,8 @@ Tools ──┬── Host tests
   `MYOS_FIXTURES_PREBUILT=1`), builds the docs (Debug only), and uploads
   what the QEMU jobs need as the artifact `build-<mode>` (a tar of the
   test image, its initrd tree, the NVMe test disk, `zig-out/bin` and the
-  console font: about 135 MB, kept 7 days). The host's programs in it
+  console font: about 135 MB, kept 7 days; with a seed pinned, also the
+  image with the seed, `os-seed.iso`). The host's programs in it
   (`net-peer`, `fsck-myfs`, `crash-replay`, ...) are built for any x86-64
   CPU, not the build runner's: the QEMU jobs may get another CPU.
 - **QEMU** (each mode × `tests`, `tests_smp`, `tests_kvm`, `others`; pull
@@ -682,9 +686,10 @@ Tools ──┬── Host tests
   `hpet_off` (the suite on a machine without an HPET, its own boot, not
   booted next to the short ones), `e1000e` (the network cases through the
   real card's driver, its own boot), the short scenarios (booted at once,
-  as locally), `persist`, `image`
-  and `shell`, and the KASLR check, which compares the boots of the run it
-  is in (21 of them here); in Debug also the add-glibc test
+  as locally), `persist`, `image`,
+  `shell` and `seed` (skipped while no seed is pinned), and the KASLR
+  check, which compares the boots of the run it is in (21 of them here,
+  23 with the seed); in Debug also the add-glibc test
   (`tools/add-glibc/test.sh`). `tests_kvm` enables `/dev/kvm` and is
   skipped, saying so, on a runner without it. In the `tests` part, after
   the suite, the `/tmp` cases are run once more with the cases before
@@ -692,6 +697,12 @@ Tools ──┬── Host tests
   to hold when the cases it follows do not run (the /tmp case failed its
   footprint check that way, 2026-12-02). A failed job uploads its
   serial logs as `serial-logs-<mode>-<part>`.
+- **Seed** (`.github/workflows/seed.yml`, a workflow of its own): makes
+  the seed with `mmdebstrap` (`tools/seed/make.sh`) when that script
+  changes in a pull request, and when started by hand; started by hand on `main` it publishes it as a
+  release ([development](development.md#the-seed-debians-first-tree)).
+  The other jobs only fetch what it published, by the checksum the
+  repository pins.
 - **QEMU uefi** (Debug only, pull requests): a job of its own -- a job's
   conditions cannot read the matrix -- and split into parts that run at
   the same time, as the BIOS job's are: `tests`, `tests_smp`, `hpet_off`
@@ -704,7 +715,7 @@ Tools ──┬── Host tests
   `scripts/test-qemu.sh --except tests tests_smp tests_kvm hpet_off`:
   `tests_fxsave`, `e1000e` (the network cases through the real card's
   driver), the short scenarios (booted at once, as locally), `persist`,
-  `image` and `shell`, and the KASLR check, which compares the boots of
+  `image`, `shell` and `seed`, and the KASLR check, which compares the boots of
   the run it is in (21 of them here). Debug only: the firmware's boot
   path is one whatever the optimize mode is, and Debug is where the
   kernel's own checks are strongest. The job installs OVMF if the

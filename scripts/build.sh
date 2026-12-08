@@ -68,6 +68,9 @@ done
 # it) and /usr/bin/init stay names for it, for anything that names it.
 mkdir -p "$initrd/usr/lib/myos"
 mv "$initrd/usr/bin/init" "$initrd/usr/lib/myos/init"
+# `seed`, which unpacks Debian's first tree at the first boot (init runs
+# it), beside it: a program for init alone.
+mv "$initrd/usr/bin/seed" "$initrd/usr/lib/myos/seed"
 ln -s ../lib/myos/init "$initrd/usr/sbin/init"
 ln -s ../lib/myos/init "$initrd/usr/bin/init"
 
@@ -202,13 +205,35 @@ if [[ "$mode" == normal ]]; then
     fi
 fi
 
-xorriso -as mkisofs -R -r -J \
-    -b boot/limine/limine-bios-cd.bin \
-    -no-emul-boot -boot-load-size 4 -boot-info-table -hfsplus \
-    -apm-block-size 2048 --efi-boot boot/limine/limine-uefi-cd.bin \
-    -efi-boot-part --efi-boot-image --protective-msdos-label \
-    "$iso_root" -o "$out_dir/$iso_name"
-limine bios-install "$out_dir/$iso_name"
+# The ISO of $iso_root as it is, at $1, bootable through the BIOS and UEFI.
+make_iso() {
+    xorriso -as mkisofs -R -r -J \
+        -b boot/limine/limine-bios-cd.bin \
+        -no-emul-boot -boot-load-size 4 -boot-info-table -hfsplus \
+        -apm-block-size 2048 --efi-boot boot/limine/limine-uefi-cd.bin \
+        -efi-boot-part --efi-boot-image --protective-msdos-label \
+        "$iso_root" -o "$1"
+    limine bios-install "$1"
+}
+make_iso "$out_dir/$iso_name"
+
+# The test image a second time, with Debian's first tree beside it (the
+# seed: a module the boot loader puts in memory, as the initrd is;
+# docs/development.md), for the QEMU scenario `seed`:
+# zig-out/test/os-seed.iso. The seed is the one scripts/fetch-seed.sh
+# fetched and checked, or the tar archive MYOS_SEED names (a stand-in, to
+# try the scenario with). With neither there is no such image, and the
+# scenario is skipped.
+if [[ "$mode" == --package-test ]]; then
+    seed="${MYOS_SEED:-zig-out/seed/seed.tar}"
+    rm -f "$out_dir/os-seed.iso"
+    if [[ -f "$seed" ]]; then
+        cp "$seed" "$iso_root/boot/seed.tar"
+        printf '    module_path: boot():/boot/seed.tar\n' >>"$iso_root/boot/limine/limine.conf"
+        make_iso "$out_dir/os-seed.iso"
+        rm "$iso_root/boot/seed.tar"
+    fi
+fi
 
 if [[ "$mode" == --release ]]; then
     cp "$kernel" "$out_dir/myos-$version-kernel.elf"

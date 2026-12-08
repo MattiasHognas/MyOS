@@ -14,6 +14,7 @@ const knetlink = @import("netlink.zig");
 const blk_device = @import("block/device.zig");
 const blk_registry = @import("block/registry.zig");
 const devnode = @import("block/devnode.zig");
+const seed_dev = @import("block/seed.zig");
 const knetgrant = @import("netgrant.zig");
 const knet = @import("net/stack.zig");
 const reclock = @import("reclock.zig");
@@ -517,6 +518,12 @@ fn changeMoves(p: *proc.Process, change: MoveChange, strict: bool) u64 {
         if (proc.swapView(p, v, new)) return 0;
         // Another thread changed the view meanwhile: made again from it.
     }
+}
+
+/// `EPERM` unless the calling process's effective user is 0 (`BLKFLSBUF`).
+fn seedMayNotFree() ?u64 {
+    const p = thread.current().process orelse return err(.PERM);
+    return mayNotMove(p);
 }
 
 /// `EPERM` unless the caller's effective user is 0: Linux's
@@ -1686,6 +1693,13 @@ fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
         0x8008_1272 => return if (toUser(arg, devnode.bytes(d))) 0 else err(.FAULT),
         0x1260 => return if (toUser(arg, @as(u64, devnode.bytes(d) / 512))) 0 else err(.FAULT),
         0x1268 => return if (toUser(arg, @as(u32, d.block_size))) 0 else err(.FAULT),
+        // `BLKFLSBUF`: the seed's memory given back (`block/seed.zig`), by
+        // user 0 only, as Linux asks `CAP_SYS_ADMIN`; nothing is cached
+        // for another device.
+        0x1261 => return if (seedMayNotFree()) |e| e else blk: {
+            _ = seed_dev.giveBack(d);
+            break :blk 0;
+        },
         else => return err(.NOTTY),
     };
     if (kind == .socket and request == abi.TIOC.FIONREAD) {

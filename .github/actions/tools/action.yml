@@ -14,7 +14,7 @@ inputs:
   tools:
     description: >-
       The caches, separated by spaces: zig limine qemu xorriso kcov sysroot
-      fixtures debs.
+      fixtures debs seed.
     required: true
   lookup-only:
     description: >-
@@ -40,6 +40,8 @@ outputs:
   fixtures-key: { description: "its key", value: "${{ steps.fixtures.outputs.cache-primary-key }}" }
   debs-hit: { description: "Ubuntu packages cached", value: "${{ steps.debs.outputs.cache-hit }}" }
   debs-key: { description: "its key", value: "${{ steps.debs.outputs.cache-primary-key }}" }
+  seed-hit: { description: "the seed cached", value: "${{ steps.seed.outputs.cache-hit }}" }
+  seed-key: { description: "its key", value: "${{ steps.seed.outputs.cache-primary-key }}" }
 runs:
   using: composite
   steps:
@@ -127,6 +129,20 @@ runs:
         lookup-only: ${{ inputs.lookup-only }}
         fail-on-cache-miss: ${{ inputs.lookup-only != 'true' }}
 
+    # The seed (Debian's first tree), as scripts/fetch-seed.sh fetched it
+    # from its release and checked it: kept until the checksum the
+    # repository pins changes. Nothing to restore while none is pinned
+    # (the setup job then saves nothing), so a miss is no failure here: a
+    # job that wants the seed runs scripts/fetch-seed.sh after this, which
+    # does nothing on a hit and says why there is none otherwise.
+    - id: seed
+      if: contains(format(' {0} ', inputs.tools), ' seed ')
+      uses: actions/cache/restore@v6
+      with:
+        path: zig-out/seed
+        key: seed-${{ hashFiles('tools/seed/seed.sha256') }}
+        lookup-only: ${{ inputs.lookup-only }}
+
     - name: Put the tools on PATH
       if: inputs.lookup-only != 'true'
       shell: bash
@@ -144,7 +160,7 @@ runs:
             xorriso) echo "$RUNNER_TEMP/xorriso/bin" >>"$GITHUB_PATH" ;;
             kcov) echo "$RUNNER_TEMP/kcov/bin" >>"$GITHUB_PATH" ;;
             debs) bash scripts/ci-debs.sh install "$RUNNER_TEMP/debs" ;;
-            sysroot | fixtures) ;;
+            sysroot | fixtures | seed) ;;
             *) echo "unknown tool cache: $tool" >&2; exit 1 ;;
           esac
         done

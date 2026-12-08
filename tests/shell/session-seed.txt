@@ -1,0 +1,11 @@
+# Typed in the "seed" scenario's first boot (scripts/test-qemu.sh), after
+# init has unpacked the seed onto the empty state volume: the shell is
+# Debian's (dash, a login shell, with Debian's /etc/profile), and Debian's
+# programs run from the tree: dpkg, and a file's mode and owner as the
+# archive had them. Each line is typed when the prompt is there.
+readlink /bin/sh
+dpkg --version
+dash -c 'echo dash-runs $((6*7))'
+stat -c '%A %U %G' /usr/bin/su
+cat /var/lib/myos/seeded
+exit
