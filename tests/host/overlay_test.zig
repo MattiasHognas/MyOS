@@ -270,6 +270,7 @@ const State = struct {
             .create_unnamed = createUnnamed,
             .link_unnamed = linkUnnamed,
             .set_times = setTimesAt,
+            .root = myfs.format.ROOT_INO,
         };
     }
 
@@ -325,9 +326,29 @@ const State = struct {
 
     const Place = struct { dir: u64, name: []const u8 };
 
-    fn place(s: *State, path: []const u8) vfs.Error!Place {
-        const p = s.vol.parentOf(path) catch |e| return err(e);
-        return .{ .dir = p.dir, .name = p.name };
+    /// As `myfsfs.zig`: a name is its directory's inode number and the
+    /// name there, and is what the caller found, if it found something
+    /// (`error.Stale` else).
+    fn place(s: *State, at: *const vfs.Name) vfs.ChangeError!Place {
+        if (at.was != 0) _ = try s.named(at);
+        return .{ .dir = try s.dirOf(at), .name = at.name };
+    }
+
+    /// The directory of `at`; for a test that calls the layer with a
+    /// path alone (`vfs.Name.of`), found by the path.
+    fn dirOf(s: *State, at: *const vfs.Name) vfs.ChangeError!u64 {
+        if (at.dir != 0 or at.path.len == 1) return at.dir;
+        const p = s.vol.parentOf(at.path) catch |e| return err(e);
+        return p.dir;
+    }
+
+    /// The inode `at` names: the one its caller found, if it is still
+    /// the name's.
+    fn named(s: *State, at: *const vfs.Name) vfs.ChangeError!u64 {
+        if (at.name.len == 0) return at.was; // the volume's own directory
+        const e = s.vol.lookup(try s.dirOf(at), at.name) catch |e| return err(e);
+        if (e) |found| if (at.was == 0 or found.ino == at.was) return found.ino;
+        return if (at.was != 0) error.Stale else error.NotFound;
     }
 
     fn inodeAt(s: *State, path: []const u8) ?struct { ino: u64, i: myfs.Inode } {
@@ -508,7 +529,7 @@ const State = struct {
         return s.vol.readlink(at.ino, buf) catch null;
     }
 
-    fn create(ctx: *anyopaque, path: []const u8) vfs.Error!vfs.Node {
+    fn create(ctx: *anyopaque, path: *const vfs.Name) vfs.ChangeError!vfs.Node {
         const s = of(ctx);
         const at = try s.place(path);
         s.stamp();
@@ -516,28 +537,28 @@ const State = struct {
         return s.nodeFor(ino) orelse error.NoSpace;
     }
 
-    fn mkdir(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+    fn mkdir(ctx: *anyopaque, path: *const vfs.Name) vfs.ChangeError!void {
         const s = of(ctx);
         const at = try s.place(path);
         s.stamp();
         _ = s.vol.mkdir(at.dir, at.name, 0o755, 0, 0) catch |e| return err(e);
     }
 
-    fn unlink(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+    fn unlink(ctx: *anyopaque, path: *const vfs.Name) vfs.ChangeError!void {
         const s = of(ctx);
         const at = try s.place(path);
         s.stamp();
         s.vol.unlink(at.dir, at.name) catch |e| return err(e);
     }
 
-    fn rmdir(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+    fn rmdir(ctx: *anyopaque, path: *const vfs.Name) vfs.ChangeError!void {
         const s = of(ctx);
         const at = try s.place(path);
         s.stamp();
         s.vol.rmdir(at.dir, at.name) catch |e| return err(e);
     }
 
-    fn rename(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
+    fn rename(ctx: *anyopaque, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeError!void {
         const s = of(ctx);
         const from = try s.place(old);
         const to = try s.place(new);
@@ -545,15 +566,15 @@ const State = struct {
         s.vol.rename(from.dir, from.name, to.dir, to.name) catch |e| return err(e);
     }
 
-    fn link(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
+    fn link(ctx: *anyopaque, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeError!void {
         const s = of(ctx);
-        const ino = s.vol.resolve(old) catch |e| return err(e);
+        const ino = try s.named(old);
         const to = try s.place(new);
         s.stamp();
         s.vol.link(ino, to.dir, to.name) catch |e| return err(e);
     }
 
-    fn symlink(ctx: *anyopaque, path: []const u8, target: []const u8) vfs.Error!void {
+    fn symlink(ctx: *anyopaque, path: *const vfs.Name, target: []const u8) vfs.ChangeError!void {
         const s = of(ctx);
         const at = try s.place(path);
         s.stamp();
@@ -577,28 +598,28 @@ const State = struct {
         return true;
     }
 
-    fn attr(s: *State, path: []const u8, a: myfs.volume.Attr) vfs.Error!void {
-        const ino = s.vol.resolve(path) catch |e| return err(e);
+    fn attr(s: *State, path: *const vfs.Name, a: myfs.volume.Attr) vfs.ChangeError!void {
+        const ino = try s.named(path);
         s.stamp();
         s.vol.setAttr(ino, a) catch |e| return err(e);
     }
 
-    fn setMode(ctx: *anyopaque, path: []const u8, mode: u16) vfs.Error!void {
+    fn setMode(ctx: *anyopaque, path: *const vfs.Name, mode: u16) vfs.ChangeError!void {
         return of(ctx).attr(path, .{ .mode = mode });
     }
 
-    fn setOwner(ctx: *anyopaque, path: []const u8, uid: ?u32, gid: ?u32) vfs.Error!void {
+    fn setOwner(ctx: *anyopaque, path: *const vfs.Name, uid: ?u32, gid: ?u32) vfs.ChangeError!void {
         return of(ctx).attr(path, .{ .uid = uid, .gid = gid });
     }
 
-    fn whiteout(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+    fn whiteout(ctx: *anyopaque, path: *const vfs.Name) vfs.ChangeError!void {
         const s = of(ctx);
         const at = try s.place(path);
         s.stamp();
         s.vol.whiteout(at.dir, at.name) catch |e| return err(e);
     }
 
-    fn renameWhiteout(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
+    fn renameWhiteout(ctx: *anyopaque, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeError!void {
         const s = of(ctx);
         const from = try s.place(old);
         const to = try s.place(new);
@@ -606,14 +627,14 @@ const State = struct {
         s.vol.renameWhiteout(from.dir, from.name, to.dir, to.name) catch |e| return err(e);
     }
 
-    fn rmdirWhiteout(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+    fn rmdirWhiteout(ctx: *anyopaque, path: *const vfs.Name) vfs.ChangeError!void {
         const s = of(ctx);
         const at = try s.place(path);
         s.stamp();
         s.vol.rmdirWhiteout(at.dir, at.name) catch |e| return err(e);
     }
 
-    fn mkdirOpaque(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+    fn mkdirOpaque(ctx: *anyopaque, path: *const vfs.Name) vfs.ChangeError!void {
         const s = of(ctx);
         const at = try s.place(path);
         s.stamp();
@@ -631,7 +652,7 @@ const State = struct {
         s.vol.setAttr(dir, .{ .atime = was.atime, .mtime = was.mtime }) catch |e| return err(e);
     }
 
-    fn mkdirAs(ctx: *anyopaque, path: []const u8, copy: *const vfs.CopyOf) vfs.Error!void {
+    fn mkdirAs(ctx: *anyopaque, path: *const vfs.Name, copy: *const vfs.CopyOf) vfs.ChangeError!void {
         const s = of(ctx);
         const at = try s.place(path);
         const was = s.vol.stat(at.dir) catch |e| return err(e);
@@ -640,7 +661,7 @@ const State = struct {
         return s.madeAs(ino, at.dir, was, copy);
     }
 
-    fn symlinkAs(ctx: *anyopaque, path: []const u8, target: []const u8, copy: *const vfs.CopyOf) vfs.Error!void {
+    fn symlinkAs(ctx: *anyopaque, path: *const vfs.Name, target: []const u8, copy: *const vfs.CopyOf) vfs.ChangeError!void {
         const s = of(ctx);
         const at = try s.place(path);
         const was = s.vol.stat(at.dir) catch |e| return err(e);
@@ -661,7 +682,7 @@ const State = struct {
         };
     }
 
-    fn linkUnnamed(ctx: *anyopaque, node: *const vfs.Node, path: []const u8, whiteout_at: ?[]const u8) vfs.Error!void {
+    fn linkUnnamed(ctx: *anyopaque, node: *const vfs.Node, path: *const vfs.Name, whiteout_at: ?*const vfs.Name) vfs.ChangeError!void {
         const s = of(ctx);
         if (node.ops != &ops) return error.Invalid;
         const f = fileOf(node);
@@ -677,7 +698,7 @@ const State = struct {
         s.point();
     }
 
-    fn setTimesAt(ctx: *anyopaque, path: []const u8, atime: ?i64, mtime: ?i64) vfs.Error!void {
+    fn setTimesAt(ctx: *anyopaque, path: *const vfs.Name, atime: ?i64, mtime: ?i64) vfs.ChangeError!void {
         return of(ctx).attr(path, .{ .atime = if (atime) |t| timeOf(t) else null, .mtime = if (mtime) |t| timeOf(t) else null });
     }
 };
@@ -787,8 +808,8 @@ const Stack = struct {
         return buf[0..n];
     }
 
-    fn put(k: *Stack, path: []const u8, data: []const u8) vfs.Error!void {
-        const node = try k.fs.create.?(k.fs.ctx, path);
+    fn put(k: *Stack, path: []const u8, data: []const u8) vfs.ChangeError!void {
+        const node = try k.fs.create.?(k.fs.ctx, &vfs.Name.of(path));
         defer vfs.release(&node);
         _ = try vfs.write(&node, 0, data);
     }
@@ -796,7 +817,7 @@ const Stack = struct {
     /// The file at `path` written over: emptied, then `data`. As the VFS
     /// opens it with `O_TRUNC`: copied up first if it is the image's,
     /// without its data (`vfs.prepareWrite`).
-    fn rewrite(k: *Stack, path: []const u8, data: []const u8) vfs.Error!void {
+    fn rewrite(k: *Stack, path: []const u8, data: []const u8) vfs.ChangeError!void {
         try k.prepare(path, false);
         const node = k.fs.lookup(k.fs.ctx, path) orelse return error.NotFound;
         defer vfs.release(&node);
@@ -806,14 +827,14 @@ const Stack = struct {
 
     /// What `vfs.prepareWrite` does before a file is changed: a file the
     /// overlay says is the image's (`What.lower`) copied up.
-    fn prepare(k: *Stack, path: []const u8, keep_data: bool) vfs.Error!void {
+    fn prepare(k: *Stack, path: []const u8, keep_data: bool) vfs.ChangeError!void {
         var w: vfs.What = undefined;
         k.fs.what.?(k.fs.ctx, path, &w, &.{});
-        if (w.lower) try k.fs.copy_up.?(k.fs.ctx, path, keep_data);
+        if (w.lower) try k.fs.copy_up.?(k.fs.ctx, &vfs.Name.of(path), keep_data);
     }
 
     /// The file at `path` made `size` bytes long (`truncate`).
-    fn truncateTo(k: *Stack, path: []const u8, size: u64) vfs.Error!void {
+    fn truncateTo(k: *Stack, path: []const u8, size: u64) vfs.ChangeError!void {
         try k.prepare(path, size != 0);
         const node = k.fs.lookup(k.fs.ctx, path) orelse return error.NotFound;
         defer vfs.release(&node);
@@ -923,9 +944,9 @@ test "a name of the image taken away, made again, renamed over" {
     try expectError(error.Exists, k.put("/etc/motd", "x"));
     // Taken away: a whiteout on the state, which the state's listing does
     // not show, nor the overlay's.
-    try ov.unlink.?(ov.ctx, "/etc/motd");
+    try ov.unlink.?(ov.ctx, &vfs.Name.of("/etc/motd"));
     try expect(k.kind("/etc/motd") == .none);
-    try expectError(error.NotFound, ov.unlink.?(ov.ctx, "/etc/motd"));
+    try expectError(error.NotFound, ov.unlink.?(ov.ctx, &vfs.Name.of("/etc/motd")));
     try expectListing(k, "/etc", "conf.d|passwd|secret");
     var w: vfs.What = undefined;
     k.state.fs.what.?(k.state.fs.ctx, "/etc/motd", &w, &.{});
@@ -935,19 +956,19 @@ test "a name of the image taken away, made again, renamed over" {
     try expectEqualStrings("again\n", k.contents("/etc/motd", &buf).?);
     try expectListing(k, "/etc", "conf.d|motd|passwd|secret");
     // Taken away again: the state's file goes, and the whiteout is back.
-    try ov.unlink.?(ov.ctx, "/etc/motd");
+    try ov.unlink.?(ov.ctx, &vfs.Name.of("/etc/motd"));
     try expect(k.kind("/etc/motd") == .none);
     // A new file renamed over a name of the image; then renamed away,
     // which leaves a whiteout: the image's does not come back.
     try k.put("/etc/passwd.new", "new\n");
-    try ov.rename.?(ov.ctx, "/etc/passwd.new", "/etc/passwd");
+    try ov.rename.?(ov.ctx, &vfs.Name.of("/etc/passwd.new"), &vfs.Name.of("/etc/passwd"));
     try expectEqualStrings("new\n", k.contents("/etc/passwd", &buf).?);
     try expectListing(k, "/etc", "conf.d|passwd|secret");
-    try ov.rename.?(ov.ctx, "/etc/passwd", "/etc/passwd.old");
+    try ov.rename.?(ov.ctx, &vfs.Name.of("/etc/passwd"), &vfs.Name.of("/etc/passwd.old"));
     try expect(k.kind("/etc/passwd") == .none);
     try expectListing(k, "/etc", "conf.d|passwd.old|secret");
     // A link of the image renamed: copied up, with its target.
-    try ov.rename.?(ov.ctx, "/usr/sbin/init", "/usr/sbin/init.old");
+    try ov.rename.?(ov.ctx, &vfs.Name.of("/usr/sbin/init"), &vfs.Name.of("/usr/sbin/init.old"));
     try expectEqualStrings("../lib/myos/init", k.linkTarget("/usr/sbin/init.old", &buf).?);
     try expect(k.kind("/usr/sbin/init") == .none);
     try k.put("/usr/sbin/init", "another init");
@@ -983,54 +1004,54 @@ test "directories: copied up with the image's metadata, removed and made again, 
     try expectListing(k, "/usr/lib/myos", "init|note");
     // Not empty: not removed; emptied: removed, a whiteout in its place;
     // made again: opaque, and empty.
-    try expectError(error.NotEmpty, ov.rmdir.?(ov.ctx, "/usr/lib/myos"));
-    try ov.unlink.?(ov.ctx, "/usr/lib/myos/init");
-    try expectError(error.NotEmpty, ov.rmdir.?(ov.ctx, "/usr/lib/myos"));
-    try ov.unlink.?(ov.ctx, "/usr/lib/myos/note");
-    try ov.rmdir.?(ov.ctx, "/usr/lib/myos");
+    try expectError(error.NotEmpty, ov.rmdir.?(ov.ctx, &vfs.Name.of("/usr/lib/myos")));
+    try ov.unlink.?(ov.ctx, &vfs.Name.of("/usr/lib/myos/init"));
+    try expectError(error.NotEmpty, ov.rmdir.?(ov.ctx, &vfs.Name.of("/usr/lib/myos")));
+    try ov.unlink.?(ov.ctx, &vfs.Name.of("/usr/lib/myos/note"));
+    try ov.rmdir.?(ov.ctx, &vfs.Name.of("/usr/lib/myos"));
     try expect(k.kind("/usr/lib/myos") == .none);
     try expect(k.kind("/usr/lib/myos/init") == .none);
     try expectListing(k, "/usr/lib", "libc.so");
-    try ov.mkdir.?(ov.ctx, "/usr/lib/myos");
+    try ov.mkdir.?(ov.ctx, &vfs.Name.of("/usr/lib/myos"));
     try expectListing(k, "/usr/lib/myos", "");
     try expect(k.kind("/usr/lib/myos/init") == .none);
     var w: vfs.What = undefined;
     k.state.fs.what.?(k.state.fs.ctx, "/usr/lib/myos", &w, &.{});
     try expect(w.opaque_dir);
     // A directory only the image has removed whole (no copy of it made).
-    try ov.unlink.?(ov.ctx, "/usr/share/doc/deep/file");
-    try ov.rmdir.?(ov.ctx, "/usr/share/doc/deep");
-    try ov.rmdir.?(ov.ctx, "/usr/share/doc");
+    try ov.unlink.?(ov.ctx, &vfs.Name.of("/usr/share/doc/deep/file"));
+    try ov.rmdir.?(ov.ctx, &vfs.Name.of("/usr/share/doc/deep"));
+    try ov.rmdir.?(ov.ctx, &vfs.Name.of("/usr/share/doc"));
     try expectListing(k, "/usr/share", "");
     // Renamed: not a directory the image has, or has a part of
     // (`EXDEV`), nor one over a name it has; one of the state's alone is.
-    try expectError(error.CrossDevice, ov.rename.?(ov.ctx, "/usr/bin", "/usr/bin2"));
-    try expectError(error.CrossDevice, ov.rename.?(ov.ctx, "/etc", "/etc2"));
-    try expectError(error.CrossDevice, ov.rename.?(ov.ctx, "/usr/lib", "/lib2"));
-    try ov.mkdir.?(ov.ctx, "/d");
+    try expectError(error.CrossDevice, ov.rename.?(ov.ctx, &vfs.Name.of("/usr/bin"), &vfs.Name.of("/usr/bin2")));
+    try expectError(error.CrossDevice, ov.rename.?(ov.ctx, &vfs.Name.of("/etc"), &vfs.Name.of("/etc2")));
+    try expectError(error.CrossDevice, ov.rename.?(ov.ctx, &vfs.Name.of("/usr/lib"), &vfs.Name.of("/lib2")));
+    try ov.mkdir.?(ov.ctx, &vfs.Name.of("/d"));
     try k.put("/d/f", "f\n");
-    try expectError(error.CrossDevice, ov.rename.?(ov.ctx, "/d", "/usr/share/doc"));
-    try expectError(error.CrossDevice, ov.rename.?(ov.ctx, "/d", "/var"));
+    try expectError(error.CrossDevice, ov.rename.?(ov.ctx, &vfs.Name.of("/d"), &vfs.Name.of("/usr/share/doc")));
+    try expectError(error.CrossDevice, ov.rename.?(ov.ctx, &vfs.Name.of("/d"), &vfs.Name.of("/var")));
     // (Over the opaque directory made where the image's was: it would
     // have to be opaque too.)
-    try expectError(error.CrossDevice, ov.rename.?(ov.ctx, "/d", "/usr/lib/myos"));
-    try ov.rename.?(ov.ctx, "/d", "/usr/lib/mine");
+    try expectError(error.CrossDevice, ov.rename.?(ov.ctx, &vfs.Name.of("/d"), &vfs.Name.of("/usr/lib/myos")));
+    try ov.rename.?(ov.ctx, &vfs.Name.of("/d"), &vfs.Name.of("/usr/lib/mine"));
     try expectEqualStrings("f\n", k.contents("/usr/lib/mine/f", &buf).?);
-    try ov.rename.?(ov.ctx, "/usr/lib/mine", "/e");
+    try ov.rename.?(ov.ctx, &vfs.Name.of("/usr/lib/mine"), &vfs.Name.of("/e"));
     try expectEqualStrings("f\n", k.contents("/e/f", &buf).?);
     // The opaque directory renamed away: the image's does not come back.
-    try ov.rename.?(ov.ctx, "/usr/lib/myos", "/g");
+    try ov.rename.?(ov.ctx, &vfs.Name.of("/usr/lib/myos"), &vfs.Name.of("/g"));
     try expect(k.kind("/usr/lib/myos") == .none);
     try expect(k.kind("/usr/lib/myos/init") == .none);
     try expectListing(k, "/g", "");
     // A directory of the image given a mode and an owner: copied up.
-    try ov.set_mode.?(ov.ctx, "/usr/bin", 0o700);
-    try ov.set_owner.?(ov.ctx, "/usr/bin", 7, null);
+    try ov.set_mode.?(ov.ctx, &vfs.Name.of("/usr/bin"), 0o700);
+    try ov.set_owner.?(ov.ctx, &vfs.Name.of("/usr/bin"), 7, null);
     try expectEqual(@as(u16, 0o700), ov.mode_of.?(ov.ctx, "/usr/bin").?);
     try expectEqual([2]u32{ 7, 0 }, ov.owner_of.?(ov.ctx, "/usr/bin").?);
     try expectListing(k, "/usr/bin", "busybox|ls|sh");
     // A link of the image given an owner: copied up.
-    try ov.set_owner.?(ov.ctx, "/bin", 5, 6);
+    try ov.set_owner.?(ov.ctx, &vfs.Name.of("/bin"), 5, 6);
     try expectEqual([2]u32{ 5, 6 }, ov.owner_of.?(ov.ctx, "/bin").?);
     try expectEqualStrings("usr/bin", k.linkTarget("/bin", &buf).?);
     try k.reopen();
@@ -1078,15 +1099,15 @@ test "three layers: a whiteout and an opaque directory of a middle one" {
     // the image's, `/usr/lib/myos` made again empty, `/usr/bin/ls` over
     // the image's.
     const mf = &middle.fs;
-    try mf.mkdir.?(middle, "/etc");
-    try mf.whiteout.?(middle, "/etc/motd");
-    const n = try mf.create.?(middle, "/etc/middle");
+    try mf.mkdir.?(middle, &vfs.Name.of("/etc"));
+    try mf.whiteout.?(middle, &vfs.Name.of("/etc/motd"));
+    const n = try mf.create.?(middle, &vfs.Name.of("/etc/middle"));
     vfs.release(&n);
-    try mf.mkdir.?(middle, "/usr");
-    try mf.mkdir.?(middle, "/usr/lib");
-    try mf.mkdir_opaque.?(middle, "/usr/lib/myos");
-    try mf.mkdir.?(middle, "/usr/bin");
-    const ls = try mf.create.?(middle, "/usr/bin/ls");
+    try mf.mkdir.?(middle, &vfs.Name.of("/usr"));
+    try mf.mkdir.?(middle, &vfs.Name.of("/usr/lib"));
+    try mf.mkdir_opaque.?(middle, &vfs.Name.of("/usr/lib/myos"));
+    try mf.mkdir.?(middle, &vfs.Name.of("/usr/bin"));
+    const ls = try mf.create.?(middle, &vfs.Name.of("/usr/bin/ls"));
     _ = try vfs.write(&ls, 0, "middle ls");
     vfs.release(&ls);
     var fs: vfs.Fs = undefined;
@@ -1109,7 +1130,7 @@ test "three layers: a whiteout and an opaque directory of a middle one" {
     const middle_ls = fs.lookup(fs.ctx, "/usr/bin/ls").?;
     defer vfs.release(&middle_ls);
     try expect(vfs.inoOf(&middle_ls) >> 56 == 1);
-    const top_ls = try top.fs.create.?(top, "/ls");
+    const top_ls = try top.fs.create.?(top, &vfs.Name.of("/ls"));
     defer vfs.release(&top_ls);
     var lm: vfs.Meta = undefined;
     try expect(fs.meta_of.?(fs.ctx, "/ls", &lm) and lm.ino >> 56 == 0 and lm.ino != vfs.inoOf(&middle_ls));
@@ -1128,23 +1149,23 @@ test "three layers: a whiteout and an opaque directory of a middle one" {
     cookie = 0;
     try expect(fs.next.?(fs.ctx, "/usr/lib/myos", &cookie, &buf) == null);
     // Something of the middle's in a directory: it is not empty.
-    const m = try mf.create.?(middle, "/usr/lib/myos/m");
+    const m = try mf.create.?(middle, &vfs.Name.of("/usr/lib/myos/m"));
     vfs.release(&m);
-    try expectError(error.NotEmpty, fs.rmdir.?(fs.ctx, "/usr/lib/myos"));
-    try mf.unlink.?(middle, "/usr/lib/myos/m");
+    try expectError(error.NotEmpty, fs.rmdir.?(fs.ctx, &vfs.Name.of("/usr/lib/myos")));
+    try mf.unlink.?(middle, &vfs.Name.of("/usr/lib/myos/m"));
     // Made on the top over the middle's whiteout; taken away again, with
     // no whiteout of the top's (the middle's still hides the image's).
-    const made = try fs.create.?(fs.ctx, "/etc/motd");
+    const made = try fs.create.?(fs.ctx, &vfs.Name.of("/etc/motd"));
     vfs.release(&made);
     fs.what.?(fs.ctx, "/etc/motd", &w, &.{});
     try expect(w.kind == .file and w.handle >> 56 == 0);
-    try fs.unlink.?(fs.ctx, "/etc/motd");
+    try fs.unlink.?(fs.ctx, &vfs.Name.of("/etc/motd"));
     fs.what.?(fs.ctx, "/etc/motd", &w, &.{});
     try expect(w.kind == .none);
     top.fs.what.?(top, "/etc/motd", &w, &.{});
     try expect(w.kind == .none and !w.whiteout);
     // The middle's file taken away on the top: a whiteout there.
-    try fs.unlink.?(fs.ctx, "/usr/bin/ls");
+    try fs.unlink.?(fs.ctx, &vfs.Name.of("/usr/bin/ls"));
     top.fs.what.?(top, "/usr/bin/ls", &w, &.{});
     try expect(w.whiteout);
     fs.what.?(fs.ctx, "/usr/bin/ls", &w, &.{});
@@ -1166,7 +1187,7 @@ test "handles are the layers', marked with the layer" {
     // The image's layer has no `node_of`: the VFS then looks the path up.
     try expect(k.fs.node_of.?(k.fs.ctx, w.handle, "/etc/motd") == null);
     // A whiteout is nothing to the VFS.
-    try k.fs.unlink.?(k.fs.ctx, "/etc/motd");
+    try k.fs.unlink.?(k.fs.ctx, &vfs.Name.of("/etc/motd"));
     k.fs.what.?(k.fs.ctx, "/etc/motd", &w, &.{});
     try expect(w.kind == .none);
     try expect(!w.whiteout);
@@ -1228,7 +1249,7 @@ test "a file of the image copied up: its data, mode, owner and times, written, t
     var buf: [64]u8 = undefined;
     const image_ns: i64 = IMAGE_TIME * std.time.ns_per_s;
     // Given a mode: copied, its owner and times the image's.
-    try ov.set_mode.?(ov.ctx, "/etc/secret", 0o640);
+    try ov.set_mode.?(ov.ctx, &vfs.Name.of("/etc/secret"), 0o640);
     var m: vfs.Meta = undefined;
     try expect(k.state.fs.meta_of.?(k.state.fs.ctx, "/etc/secret", &m));
     try expectEqual(@as(u16, 0o640), m.mode);
@@ -1264,13 +1285,13 @@ test "a file of the image copied up: its data, mode, owner and times, written, t
     try k.truncateTo("/etc/passwd", 4);
     try expectEqualStrings("root", k.contents("/etc/passwd", &buf).?);
     // Linked to: copied, and both names the copy.
-    try ov.link.?(ov.ctx, "/usr/bin/ls", "/usr/bin/ls2");
-    try ov.set_owner.?(ov.ctx, "/usr/bin/ls2", 9, 9);
+    try ov.link.?(ov.ctx, &vfs.Name.of("/usr/bin/ls"), &vfs.Name.of("/usr/bin/ls2"));
+    try ov.set_owner.?(ov.ctx, &vfs.Name.of("/usr/bin/ls2"), 9, 9);
     try expectEqual([2]u32{ 9, 9 }, ov.owner_of.?(ov.ctx, "/usr/bin/ls").?);
     try expectEqualStrings("ls program", k.contents("/usr/bin/ls2", &buf).?);
     // Renamed where the state has nothing: copied and renamed in one (a
     // whiteout at the old name), its times the image's.
-    try ov.rename.?(ov.ctx, "/usr/lib/libc.so", "/usr/lib/libc.so.6");
+    try ov.rename.?(ov.ctx, &vfs.Name.of("/usr/lib/libc.so"), &vfs.Name.of("/usr/lib/libc.so.6"));
     try expectEqualStrings("libc", k.contents("/usr/lib/libc.so.6", &buf).?);
     try expect(k.kind("/usr/lib/libc.so") == .none);
     k.state.fs.what.?(k.state.fs.ctx, "/usr/lib/libc.so", &w, &.{});
@@ -1278,15 +1299,15 @@ test "a file of the image copied up: its data, mode, owner and times, written, t
     try expectEqual(image_ns, k.mtimeOf("/usr/lib/libc.so.6").?);
     // Renamed over a file of the state's: copied in place first.
     try k.put("/etc/hostname", "myos\n");
-    try ov.rename.?(ov.ctx, "/usr/lib/myos/init", "/etc/hostname");
+    try ov.rename.?(ov.ctx, &vfs.Name.of("/usr/lib/myos/init"), &vfs.Name.of("/etc/hostname"));
     try expectEqualStrings("init program", k.contents("/etc/hostname", &buf).?);
     try expect(k.kind("/usr/lib/myos/init") == .none);
     // Times set by path: a file's, a link's and a directory's of the
     // image, each copied up.
     const t: i64 = 1_600_000_000 * std.time.ns_per_s;
-    try ov.set_times.?(ov.ctx, "/usr/share/doc/deep/file", t, t);
-    try ov.set_times.?(ov.ctx, "/usr/sbin/init", t, t);
-    try ov.set_times.?(ov.ctx, "/usr/share", t, t);
+    try ov.set_times.?(ov.ctx, &vfs.Name.of("/usr/share/doc/deep/file"), t, t);
+    try ov.set_times.?(ov.ctx, &vfs.Name.of("/usr/sbin/init"), t, t);
+    try ov.set_times.?(ov.ctx, &vfs.Name.of("/usr/share"), t, t);
     try expectEqual(t, k.mtimeOf("/usr/share/doc/deep/file").?);
     try expectEqual(t, k.mtimeOf("/usr/sbin/init").?);
     try expectEqual(t, k.mtimeOf("/usr/share").?);
@@ -1345,7 +1366,7 @@ test "a file of the image open before its copy-up reads what was written after; 
     // the image's still.
     const busybox = ov.lookup(ov.ctx, "/usr/bin/busybox").?;
     defer vfs.release(&busybox);
-    try ov.unlink.?(ov.ctx, "/usr/bin/busybox");
+    try ov.unlink.?(ov.ctx, &vfs.Name.of("/usr/bin/busybox"));
     try expectError(error.ReadOnly, vfs.setNodeMode(&busybox, 0o700));
     try expectEqualStrings("busybox program", buf[0..vfs.read(&busybox, 0, &buf)]);
     // Copied up, then its name taken away: the open one reads the copy.
@@ -1357,7 +1378,7 @@ test "a file of the image open before its copy-up reads what was written after; 
         defer vfs.release(&node);
         _ = try vfs.write(&node, 0, "LS");
     }
-    try ov.unlink.?(ov.ctx, "/usr/bin/ls");
+    try ov.unlink.?(ov.ctx, &vfs.Name.of("/usr/bin/ls"));
     try expectEqualStrings("LS program", buf[0..vfs.read(&ls, 0, &buf)]);
     try expect(k.untouched());
 }
@@ -1376,7 +1397,7 @@ test "a crash at any point of a copy-up leaves the image's file or the whole cop
     // A crash state after each change the copy makes: the file made,
     // each piece of its data, its times, its name; and the mode after.
     k.state.crashes = &crashes;
-    try k.fs.set_mode.?(k.fs.ctx, "/big", 0o600);
+    try k.fs.set_mode.?(k.fs.ctx, &vfs.Name.of("/big"), 0o600);
     k.state.crashes = null;
     try expect(crashes.items.len >= 6);
     var whole: usize = 0;
@@ -1455,6 +1476,95 @@ test "the VFS copies a file of the image up before it is changed, by the mark th
     try expect(k.untouched());
 }
 
+/// `path` as the VFS gives it to the overlay after a walk: the handle of
+/// the directory the name is in and of what the name names (0: nothing),
+/// both as the overlay says them now.
+fn nameFound(k: *Stack, path: []const u8) vfs.Name {
+    return nameFoundIn(&k.fs, path);
+}
+
+/// The same of any filesystem.
+fn nameFoundIn(fs: *const vfs.Fs, path: []const u8) vfs.Name {
+    var at: vfs.Name = .of(path);
+    var w: vfs.What = undefined;
+    const cut = std.mem.lastIndexOfScalar(u8, path, '/').?;
+    if (cut == 0) {
+        at.dir = fs.root;
+    } else {
+        fs.what.?(fs.ctx, path[0..cut], &w, &.{});
+        at.dir = w.handle;
+    }
+    fs.what.?(fs.ctx, path, &w, &.{});
+    at.was = if (w.kind == .none) 0 else w.handle;
+    return at;
+}
+
+test "a change is given the directory and the name its caller found: looked at under the overlay's lock, and refused if the layers have another there" {
+    const k = try Stack.make();
+    defer k.deinit();
+    const ov = &k.fs;
+    var buf: [64]u8 = undefined;
+    try expect(ov.root != 0);
+
+    // A file of the image given a mode, by what was found: one call,
+    // which copies it up. Its directory is the image's by its handle and
+    // the top's after; a caller that still has the image's handle of it
+    // (found before the copy) is not refused, the directory being the
+    // same one.
+    const before = nameFound(k, "/etc/new");
+    var at = nameFound(k, "/etc/secret");
+    try expect(at.dir != 0 and at.was != 0);
+    try ov.set_mode.?(ov.ctx, &at, 0o640);
+    var m: vfs.Meta = undefined;
+    try expect(k.state.fs.meta_of.?(k.state.fs.ctx, "/etc/secret", &m));
+    try expectEqual(@as(u16, 0o640), m.mode);
+    try expect(nameFound(k, "/etc/new").dir != before.dir);
+    const made = try ov.create.?(ov.ctx, &before);
+    vfs.release(&made);
+    try expect(k.kind("/etc/new") == .file);
+    // The file found before its copy is another by its handle now: a
+    // caller with the old one walks again.
+    try expectError(error.Stale, ov.set_mode.?(ov.ctx, &at, 0o600));
+    at = nameFound(k, "/etc/secret");
+    try ov.set_mode.?(ov.ctx, &at, 0o600);
+
+    // A name taken away and made again between: refused, and the new
+    // file stays. So for the image's file and for one of the top.
+    for ([_][]const u8{ "/etc/motd", "/etc/new" }) |path| {
+        at = nameFound(k, path);
+        try ov.unlink.?(ov.ctx, &vfs.Name.of(path));
+        try k.put(path, "another\n");
+        try expectError(error.Stale, ov.unlink.?(ov.ctx, &at));
+        try expectError(error.Stale, ov.rename.?(ov.ctx, &at, &nameFound(k, "/etc/moved")));
+        try expectEqualStrings("another\n", k.contents(path, &buf).?);
+        try ov.unlink.?(ov.ctx, &nameFound(k, path));
+        try expect(k.kind(path) == .none);
+    }
+
+    // A directory moved away and another made at its path between: what
+    // was to be made in the first is not made in the second.
+    try ov.mkdir.?(ov.ctx, &nameFound(k, "/srv"));
+    try ov.mkdir.?(ov.ctx, &nameFound(k, "/srv/d"));
+    at = nameFound(k, "/srv/d/x");
+    try expect(at.was == 0);
+    try ov.rename.?(ov.ctx, &nameFound(k, "/srv"), &nameFound(k, "/gone"));
+    try ov.mkdir.?(ov.ctx, &nameFound(k, "/srv"));
+    try ov.mkdir.?(ov.ctx, &nameFound(k, "/srv/d"));
+    try expectError(error.Stale, ov.mkdir.?(ov.ctx, &at));
+    try expect(k.kind("/srv/d/x") == .none and k.kind("/gone/d/x") == .none);
+    // And with no directory there at all.
+    try ov.rmdir.?(ov.ctx, &nameFound(k, "/srv/d"));
+    try expectError(error.Stale, ov.mkdir.?(ov.ctx, &at));
+    // The image's directory the same way: taken away, another made.
+    at = nameFound(k, "/etc/conf.d/b.conf");
+    try ov.unlink.?(ov.ctx, &nameFound(k, "/etc/conf.d/a.conf"));
+    try ov.rmdir.?(ov.ctx, &nameFound(k, "/etc/conf.d"));
+    try ov.mkdir.?(ov.ctx, &nameFound(k, "/etc/conf.d"));
+    try expectError(error.Stale, ov.mkdir.?(ov.ctx, &at));
+    try expect(k.kind("/etc/conf.d/b.conf") == .none);
+    try expect(k.untouched());
+}
+
 test "inode numbers: none twice over the layers, a listing's as stat's, a directory's kept when copied up" {
     const k = try Stack.make();
     defer k.deinit();
@@ -1477,7 +1587,7 @@ test "inode numbers: none twice over the layers, a listing's as stat's, a direct
     try expectEqual(lib.ino, k.statIno("/usr/lib").?.ino);
     try expectEqual(@as(u32, 1), k.statIno("/usr/lib").?.nlink);
     // A directory of the state's alone has its own number and count.
-    try ov.mkdir.?(ov.ctx, "/srv");
+    try ov.mkdir.?(ov.ctx, &vfs.Name.of("/srv"));
     const srv = k.statIno("/srv").?;
     try expect(srv.ino >> 56 == 0 and srv.nlink == 2);
     // A file replaced on the state has a number of the state's: a file's
@@ -1485,7 +1595,7 @@ test "inode numbers: none twice over the layers, a listing's as stat's, a direct
     // filesystems.
     const motd = k.statIno("/etc/motd").?.ino;
     try k.put("/etc/motd.new", "new\n");
-    try ov.rename.?(ov.ctx, "/etc/motd.new", "/etc/motd");
+    try ov.rename.?(ov.ctx, &vfs.Name.of("/etc/motd.new"), &vfs.Name.of("/etc/motd"));
     const replaced = k.statIno("/etc/motd").?.ino;
     try expect(replaced != motd and replaced >> 56 == 0);
     // By the handle the cache of names keeps, as by the path.
@@ -1606,7 +1716,7 @@ const Model = struct {
     }
 
     /// Where something new goes: its directory, or why not.
-    fn room(m: *Model, path: []const u8) vfs.Error!*MNode {
+    fn room(m: *Model, path: []const u8) vfs.ChangeError!*MNode {
         if (m.get(path) != null) return error.Exists;
         const dir = m.get(parentOf(path)) orelse return error.NotFound;
         if (dir.kind != .dir) return error.NotDirectory;
@@ -1631,23 +1741,23 @@ const Model = struct {
         dir.children.put(a, a.dupe(u8, baseName(path)) catch @panic("out of memory"), node) catch @panic("out of memory");
     }
 
-    fn create(m: *Model, path: []const u8, data: []const u8) vfs.Error!void {
+    fn create(m: *Model, path: []const u8, data: []const u8) vfs.ChangeError!void {
         const dir = try m.room(path);
         m.add(dir, path, .file, data);
     }
 
-    fn mkdir(m: *Model, path: []const u8) vfs.Error!void {
+    fn mkdir(m: *Model, path: []const u8) vfs.ChangeError!void {
         const dir = try m.room(path);
         m.add(dir, path, .dir, "");
     }
 
-    fn symlink(m: *Model, path: []const u8, target: []const u8) vfs.Error!void {
+    fn symlink(m: *Model, path: []const u8, target: []const u8) vfs.ChangeError!void {
         const dir = try m.room(path);
         m.add(dir, path, .link, target);
     }
 
     /// A file of the image changed: copied up (it is the state's now).
-    fn rewrite(m: *Model, path: []const u8, data: []const u8) vfs.Error!void {
+    fn rewrite(m: *Model, path: []const u8, data: []const u8) vfs.ChangeError!void {
         const n = m.get(path) orelse return error.NotFound;
         if (n.kind != .file) return error.NotFound; // (no node for it)
         n.image = false;
@@ -1656,7 +1766,7 @@ const Model = struct {
         n.data.appendSlice(m.arena.allocator(), data) catch @panic("out of memory");
     }
 
-    fn truncate(m: *Model, path: []const u8, size: usize) vfs.Error!void {
+    fn truncate(m: *Model, path: []const u8, size: usize) vfs.ChangeError!void {
         const n = m.get(path) orelse return error.NotFound;
         if (n.kind != .file) return error.NotFound;
         n.image = false;
@@ -1668,26 +1778,26 @@ const Model = struct {
 
     /// Times set (by path, a link not followed): a link of the image is
     /// copied up for it, a file keeps the time.
-    fn setTimes(m: *Model, path: []const u8, t: i64) vfs.Error!void {
+    fn setTimes(m: *Model, path: []const u8, t: i64) vfs.ChangeError!void {
         const n = m.get(path) orelse return error.NotFound;
         if (n.kind == .file) n.mtime = t;
         if (n.kind != .dir) n.image = false;
     }
 
-    fn unlink(m: *Model, path: []const u8) vfs.Error!void {
+    fn unlink(m: *Model, path: []const u8) vfs.ChangeError!void {
         const n = m.get(path) orelse return error.NotFound;
         if (n.kind == .dir) return error.IsDirectory;
         _ = m.get(parentOf(path)).?.children.orderedRemove(baseName(path));
     }
 
-    fn rmdir(m: *Model, path: []const u8) vfs.Error!void {
+    fn rmdir(m: *Model, path: []const u8) vfs.ChangeError!void {
         const n = m.get(path) orelse return error.NotFound;
         if (n.kind != .dir) return error.NotDirectory;
         if (n.children.count() != 0) return error.NotEmpty;
         _ = m.get(parentOf(path)).?.children.orderedRemove(baseName(path));
     }
 
-    fn rename(m: *Model, old: []const u8, new: []const u8) vfs.Error!void {
+    fn rename(m: *Model, old: []const u8, new: []const u8) vfs.ChangeError!void {
         const o = m.get(old) orelse return error.NotFound;
         if (std.mem.eql(u8, old, new)) return;
         if (o.kind == .dir) {
@@ -1709,7 +1819,7 @@ const Model = struct {
         m.put(dir, new, o);
     }
 
-    fn link(m: *Model, old: []const u8, new: []const u8) vfs.Error!void {
+    fn link(m: *Model, old: []const u8, new: []const u8) vfs.ChangeError!void {
         const o = m.get(old) orelse return error.NotFound;
         if (o.kind == .dir) return error.Invalid;
         const dir = try m.room(new);
@@ -1717,13 +1827,13 @@ const Model = struct {
         m.put(dir, new, o);
     }
 
-    fn setMode(m: *Model, path: []const u8, mode: u16) vfs.Error!void {
+    fn setMode(m: *Model, path: []const u8, mode: u16) vfs.ChangeError!void {
         const n = m.get(path) orelse return error.NotFound;
         n.mode = mode;
         if (n.kind != .dir) n.image = false;
     }
 
-    fn setOwner(m: *Model, path: []const u8, uid: u32, gid: u32) vfs.Error!void {
+    fn setOwner(m: *Model, path: []const u8, uid: u32, gid: u32) vfs.ChangeError!void {
         const n = m.get(path) orelse return error.NotFound;
         n.uid = uid;
         n.gid = gid;
@@ -1926,35 +2036,35 @@ fn step(k: *Stack, m: *Model, r: std.Random, one: []const u8, other: []const u8,
     };
     switch (op) {
         0 => try agreeAs(op, m.create(one, data), k.put(one, data)),
-        1 => try agreeAs(op, m.mkdir(one), ov.mkdir.?(ov.ctx, one)),
-        2 => try agreeAs(op, m.symlink(one, other), ov.symlink.?(ov.ctx, one, other)),
+        1 => try agreeAs(op, m.mkdir(one), ov.mkdir.?(ov.ctx, &vfs.Name.of(one))),
+        2 => try agreeAs(op, m.symlink(one, other), ov.symlink.?(ov.ctx, &vfs.Name.of(one), other)),
         3 => {
             const n = m.get(one) orelse return;
             if (n.kind != .file) return;
             try agreeAs(op, m.rewrite(one, data), k.rewrite(one, data));
         },
-        4 => try agreeAs(op, m.unlink(one), ov.unlink.?(ov.ctx, one)),
-        5 => try agreeAs(op, m.rmdir(one), ov.rmdir.?(ov.ctx, one)),
+        4 => try agreeAs(op, m.unlink(one), ov.unlink.?(ov.ctx, &vfs.Name.of(one))),
+        5 => try agreeAs(op, m.rmdir(one), ov.rmdir.?(ov.ctx, &vfs.Name.of(one))),
         6 => {
             if (std.mem.eql(u8, other, "/") or within(one, other)) return; // (over a directory it is in: myfs's own rule)
             if (m.get(one)) |a| if (m.get(other)) |b| if (a == b) return; // (two names of one file)
-            try agreeAs(op, m.rename(one, other), ov.rename.?(ov.ctx, one, other));
+            try agreeAs(op, m.rename(one, other), ov.rename.?(ov.ctx, &vfs.Name.of(one), &vfs.Name.of(other)));
         },
         7 => {
             const n = m.get(one) orelse return;
             if (n.kind != .file) return;
-            try agreeAs(op, m.link(one, other), ov.link.?(ov.ctx, one, other));
+            try agreeAs(op, m.link(one, other), ov.link.?(ov.ctx, &vfs.Name.of(one), &vfs.Name.of(other)));
         },
         8 => {
             const n = m.get(one) orelse return;
             if (n.kind == .link) return; // (`chmod` follows links)
             const mode: u16 = pick(r, u16, &.{ 0o700, 0o755, 0o640, 0o600 });
-            try agreeAs(op, m.setMode(one, mode), ov.set_mode.?(ov.ctx, one, mode));
+            try agreeAs(op, m.setMode(one, mode), ov.set_mode.?(ov.ctx, &vfs.Name.of(one), mode));
         },
         9 => {
             const uid = r.uintLessThan(u32, 3);
             const gid = r.uintLessThan(u32, 3);
-            try agreeAs(op, m.setOwner(one, uid, gid), ov.set_owner.?(ov.ctx, one, uid, gid));
+            try agreeAs(op, m.setOwner(one, uid, gid), ov.set_owner.?(ov.ctx, &vfs.Name.of(one), uid, gid));
         },
         10 => {
             const n = m.get(one) orelse return;
@@ -1964,7 +2074,7 @@ fn step(k: *Stack, m: *Model, r: std.Random, one: []const u8, other: []const u8,
         },
         11 => {
             const t: i64 = (1_700_000_000 + @as(i64, r.uintLessThan(u32, 1000))) * std.time.ns_per_s;
-            try agreeAs(op, m.setTimes(one, t), ov.set_times.?(ov.ctx, one, t, t));
+            try agreeAs(op, m.setTimes(one, t), ov.set_times.?(ov.ctx, &vfs.Name.of(one), t, t));
         },
         else => unreachable,
     }
@@ -1973,7 +2083,7 @@ fn step(k: *Stack, m: *Model, r: std.Random, one: []const u8, other: []const u8,
 /// How many kinds of operation `step` makes.
 const OPS = 12;
 
-fn agree(want: vfs.Error!void, got: vfs.Error!void) !void {
+fn agree(want: vfs.ChangeError!void, got: vfs.ChangeError!void) !void {
     if (want) |_| {
         got catch |e| {
             std.debug.print("the model did it; the overlay said {s}\n", .{@errorName(e)});
@@ -2008,7 +2118,7 @@ const Tally = struct {
 var tally: Tally = .{};
 
 /// `agree`, counted in `tally` as operation `op`.
-fn agreeAs(op: u8, want: vfs.Error!void, got: vfs.Error!void) !void {
+fn agreeAs(op: u8, want: vfs.ChangeError!void, got: vfs.ChangeError!void) !void {
     try agree(want, got);
     if (want) |_| {
         tally.done[op] += 1;
@@ -2042,8 +2152,8 @@ fn kindIn(fs: *const vfs.Fs, path: []const u8) vfs.names_core.Kind {
     return w.kind;
 }
 
-fn putIn(fs: *const vfs.Fs, path: []const u8, data: []const u8) vfs.Error!void {
-    const node = try fs.create.?(fs.ctx, path);
+fn putIn(fs: *const vfs.Fs, path: []const u8, data: []const u8) vfs.ChangeError!void {
+    const node = try fs.create.?(fs.ctx, &vfs.Name.of(path));
     defer vfs.release(&node);
     _ = try vfs.write(&node, 0, data);
 }
@@ -2062,7 +2172,7 @@ const Userland = struct {
         errdefer gpa.destroy(u);
         u.* = .{ .image = try Image.make(&image_tree), .state = try State.make() };
         const st = &u.state.fs;
-        for ([_][]const u8{ "/var", "/var/lib", "/var/lib/myos", "/var/lib/myos/userlands", TREE, "/root" }) |d| try st.mkdir.?(st.ctx, d);
+        for ([_][]const u8{ "/var", "/var/lib", "/var/lib/myos", "/var/lib/myos/userlands", TREE, "/root" }) |d| try st.mkdir.?(st.ctx, &vfs.Name.of(d));
         try putIn(st, "/var/lib/myos/outside", "the volume's own\n");
         try putIn(st, "/root/.profile", "home\n");
         try expect(vfs.subtree.make(gpa, st, TREE, &u.tree));
@@ -2093,15 +2203,15 @@ test "a userland tree over the image: what is written goes into the tree on the 
     try expect(kindIn(st, TREE ++ "/etc/hostname") == .file);
     try expect(kindIn(st, "/etc/hostname") == .none);
     // A name of the image taken away: the whiteout is the tree's.
-    try u.fs.unlink.?(u.fs.ctx, "/etc/motd");
+    try u.fs.unlink.?(u.fs.ctx, &vfs.Name.of("/etc/motd"));
     try expect(kindIn(&u.fs, "/etc/motd") == .none);
     var w: vfs.What = undefined;
     st.what.?(st.ctx, TREE ++ "/etc/motd", &w, &.{});
     try expect(w.whiteout);
     // A directory made, a file renamed and linked: all in the tree.
-    try u.fs.mkdir.?(u.fs.ctx, "/srv");
-    try u.fs.rename.?(u.fs.ctx, "/etc/hostname", "/srv/hostname");
-    try u.fs.link.?(u.fs.ctx, "/srv/hostname", "/srv/again");
+    try u.fs.mkdir.?(u.fs.ctx, &vfs.Name.of("/srv"));
+    try u.fs.rename.?(u.fs.ctx, &vfs.Name.of("/etc/hostname"), &vfs.Name.of("/srv/hostname"));
+    try u.fs.link.?(u.fs.ctx, &vfs.Name.of("/srv/hostname"), &vfs.Name.of("/srv/again"));
     try expect(kindIn(st, TREE ++ "/srv/again") == .file);
     try expect(kindIn(st, "/srv") == .none);
     // The volume's own file is as it was.
@@ -2109,6 +2219,65 @@ test "a userland tree over the image: what is written goes into the tree on the 
     const node = st.lookup(st.ctx, "/var/lib/myos/outside").?;
     defer vfs.release(&node);
     try expectEqualStrings("the volume's own\n", buf[0..vfs.read(&node, 0, &buf)]);
+}
+
+test "a userland tree over the image, by directories: the tree's root is the volume's handle of its directory, and a change is made by the handles found" {
+    const u = try Userland.make();
+    defer u.deinit();
+    const st = &u.state.fs;
+    const ov = &u.fs;
+    // The volume goes by directories; the tree's root is the volume's
+    // handle of the tree's directory, not the volume's own root, and the
+    // overlay's is its top's.
+    var w: vfs.What = undefined;
+    st.what.?(st.ctx, TREE, &w, &.{});
+    try expect(st.root != 0 and w.handle != 0 and w.handle != st.root);
+    try expectEqual(w.handle, u.tree.root);
+    try expectEqual(u.tree.root, ov.root);
+    // A name at the top, by the overlay's root: in the tree's directory.
+    var at = nameFoundIn(ov, "/srv");
+    try expectEqual(ov.root, at.dir);
+    try ov.mkdir.?(ov.ctx, &at);
+    try expect(kindIn(st, TREE ++ "/srv") == .directory and kindIn(st, "/srv") == .none);
+    // Below a directory only the image has, and below one of the tree.
+    const made = try ov.create.?(ov.ctx, &nameFoundIn(ov, "/etc/hostname"));
+    vfs.release(&made);
+    try expect(kindIn(st, TREE ++ "/etc/hostname") == .file and kindIn(st, "/etc") == .none);
+    const other = try ov.create.?(ov.ctx, &nameFoundIn(ov, "/srv/a"));
+    vfs.release(&other);
+    // The image's file given a mode (copied up into the tree), renamed
+    // and linked, each by what was found.
+    try ov.set_mode.?(ov.ctx, &nameFoundIn(ov, "/etc/secret"), 0o640);
+    var m: vfs.Meta = undefined;
+    try expect(st.meta_of.?(st.ctx, TREE ++ "/etc/secret", &m) and m.mode == 0o640);
+    try ov.rename.?(ov.ctx, &nameFoundIn(ov, "/etc/hostname"), &nameFoundIn(ov, "/srv/hostname"));
+    try ov.link.?(ov.ctx, &nameFoundIn(ov, "/srv/hostname"), &nameFoundIn(ov, "/srv/again"));
+    try expect(kindIn(st, TREE ++ "/srv/again") == .file and kindIn(ov, "/etc/hostname") == .none);
+    // A name that is another's by the time of the change: refused.
+    at = nameFoundIn(ov, "/srv/a");
+    try ov.unlink.?(ov.ctx, &nameFoundIn(ov, "/srv/a"));
+    try putIn(ov, "/srv/a", "another\n");
+    try expectError(error.Stale, ov.unlink.?(ov.ctx, &at));
+    try expect(kindIn(st, TREE ++ "/srv/a") == .file);
+    // A name of the image taken away: the whiteout is the tree's.
+    try ov.unlink.?(ov.ctx, &nameFoundIn(ov, "/etc/motd"));
+    st.what.?(st.ctx, TREE ++ "/etc/motd", &w, &.{});
+    try expect(w.whiteout and kindIn(ov, "/etc/motd") == .none);
+    // The tree by itself: its own directory is given by its handle, and
+    // a name in it by the directory's.
+    const t = &u.tree;
+    try t.set_mode.?(t.ctx, &.{ .was = t.root }, 0o700);
+    try expect(st.meta_of.?(st.ctx, TREE, &m) and m.mode == 0o700);
+    try expectError(error.NotFound, t.rmdir.?(t.ctx, &nameFoundIn(t, "/srv/none")));
+    at = nameFoundIn(t, "/srv/again");
+    try expectEqual(nameFoundIn(st, TREE ++ "/srv/again").dir, at.dir);
+    try t.unlink.?(t.ctx, &at);
+    try expect(kindIn(st, TREE ++ "/srv/again") == .none);
+    // A name that is not its path's last part is refused.
+    at = nameFoundIn(t, "/srv/hostname");
+    at.name = "..";
+    try expectError(error.NotFound, t.unlink.?(t.ctx, &at));
+    try expect(kindIn(st, "/var/lib/myos/outside") == .file and kindIn(t, "/srv/hostname") == .file);
 }
 
 test "a path given to a subtree does not reach above it" {
@@ -2119,17 +2288,17 @@ test "a path given to a subtree does not reach above it" {
     for ([_][]const u8{ "/..", "/../outside", "/../../../../var/lib/myos/outside", "/./x", "//x", "/etc/..", "", "relative" }) |p| {
         try expect(t.lookup(t.ctx, p) == null);
         try expect(kindIn(t, p) == .none);
-        try expectError(error.NotFound, t.mkdir.?(t.ctx, p));
+        try expectError(error.NotFound, t.mkdir.?(t.ctx, &vfs.Name.of(p)));
         try expectError(error.NotFound, putIn(t, p, "x"));
     }
-    try expectError(error.NotFound, t.rename.?(t.ctx, "/../outside", "/stolen"));
-    try expectError(error.NotFound, t.link.?(t.ctx, "/../outside", "/stolen"));
+    try expectError(error.NotFound, t.rename.?(t.ctx, &vfs.Name.of("/../outside"), &vfs.Name.of("/stolen")));
+    try expectError(error.NotFound, t.link.?(t.ctx, &vfs.Name.of("/../outside"), &vfs.Name.of("/stolen")));
     try expect(kindIn(t, "/stolen") == .none);
     try expect(kindIn(&u.state.fs, "/var/lib/myos/outside") == .file);
     // A link out of the tree is kept as it was written: the VFS walks
     // it from the root it sees, and the filesystem follows no link.
-    try t.symlink.?(t.ctx, "/up", "../../../../..");
-    try t.symlink.?(t.ctx, "/abs", "/var/lib/myos/outside");
+    try t.symlink.?(t.ctx, &vfs.Name.of("/up"), "../../../../..");
+    try t.symlink.?(t.ctx, &vfs.Name.of("/abs"), "/var/lib/myos/outside");
     var buf: [64]u8 = undefined;
     try expectEqualStrings("../../../../..", buf[0..t.readlink.?(t.ctx, "/up", &buf).?]);
     try expectEqualStrings("/var/lib/myos/outside", buf[0..t.readlink.?(t.ctx, "/abs", &buf).?]);

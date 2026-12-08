@@ -236,29 +236,48 @@ Next free id: FS-60
     looked at again when it is done.
   - In steps, each a pull request of its own that leaves every test
     passing (2026-12-08), the names' benchmarks run after each. Done:
-    the calls that change a name act on the walk's answer (its mount,
-    what it found, and the directory the last name is in: `vfs.Walked`,
-    `unlinkWalked` and the rest), a change refused and walked again if
-    its name changed between ([decisions](decisions.md)). Left:
-    (2) the filesystem given the directory and the last name, not the
-    path inside its mount (`At.rest`, which it walks itself: `vfs.Fs`'s
-    `unlink`, `mkdir`, `rmdir`, `rename`, `link`, `symlink`, `mkfifo`,
-    `create`, `set_mode`, `set_owner`, `set_times`, `readlink`), which
-    also closes what the first step leaves open (a directory above the
-    name renamed between the walk and the filesystem's own walk of the
-    path; a change of the same name in progress when the call's began);
-    the mode and owner of what `mkdir`, `mknod` and `bind` make given
-    with it, not by its path after (`ownCreated`); what `stat` says of a
-    directory, a link and a FIFO (`metaAt`, `modeOf`, `ownerOf`,
-    `devAt`) and `statfs` by the walk's answer; the error of a missing
-    path (`syscall.missing`, which looks at each directory above) from
-    where the walk stopped; and an open directory and a working
-    directory hold their object: a directory's parent in the cache of
-    names, a path made from it when one is asked for, and the calls
-    through a descriptor (`openat` and its like, `fchmod`, `fchown`,
-    `futimens`, `getdents64`, `fchdir`) go by the object; (3) the
-    overlay's record of an open file and inotify's watches go by the
-    object.
+    the calls that change a name act on the walk's answer, and a
+    filesystem is given the directory and the last name for them, by
+    handles never used again (`vfs.Name`, `Fs.root`: myfs, the
+    filesystem in memory, the overlay's top), which closed the two
+    races of a change against a rename above it and against another
+    change of its name ([decisions](decisions.md)). Left:
+    - (2, the rest) An open directory and a working directory hold
+      their object: a directory's parent in the cache of names (myfs
+      keeps it in the inode), a path made from it when one is asked
+      for, and the calls through a descriptor (`openat` and its like,
+      `fchmod`, `fchown`, `futimens`, `getdents64`, `fchdir`) go by the
+      object.
+    - The calls that only read are still asked by the path inside the
+      mount: `Fs.what` and `lookup` (a walk asks them a name at a time
+      by the whole path so far), `next`, `meta_of`, `mode_of`,
+      `owner_of`, `fifo_at`, `is_dir`, and `readlink` where the
+      filesystem has no `link_of` (the filesystem in memory, FAT32 has
+      no links). So: what `stat` says of a directory, a link and a FIFO
+      (`metaAt`, `modeOf`, `ownerOf`, `devAt`) and `statfs` by the
+      walk's answer, a lookup by the directory's handle and the name,
+      and the error of a missing path (`syscall.missing`, which looks
+      at each directory above) from where the walk stopped.
+    - A file opened for writing or cut short (`open` with `O_TRUNC`,
+      `truncate`) is found by the path after the walk
+      (`vfs.prepareWrite`, `actOn`): the name is looked at again by the
+      VFS first, as in the first step, not by the filesystem under its
+      lock.
+    - `vfs.Name.path` goes: FAT32 is given it and walks it (a FAT
+      directory's handle is a place on the disk, used again; it needs
+      numbers of its own for its open directories), and the overlay
+      reads its lower layers and looks a name up in its top by it
+      (`overlay.zig` `sameDir`, `vfs.nameIn`: one more lookup in the
+      top a change, and for a directory still known by a lower layer's
+      handle after its copy-up a second pass over the layers), until
+      the overlay keeps its merged directories as objects of its own.
+      With it goes the VFS's own look by the path at the directory of a
+      name when a change began in the mount since the walk (`dirNow`).
+    - The mode and owner of what `mkdir`, `mknod` and `bind` make given
+      with the call, not by its path after (`syscall.zig`,
+      `ownCreated`).
+    - (3) The overlay's record of an open file and inotify's watches go
+      by the object.
   - *Done when*: a descriptor of a directory and a working directory
     follow a `rename` of it and of a directory above it (`openat`,
     `fchmod`, `getcwd` and a listing through them), no call asks a

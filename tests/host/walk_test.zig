@@ -967,21 +967,21 @@ const LockedFs = struct {
         return self.inner.node_of.?(self.inner.ctx, handle, path);
     }
 
-    fn create(ctx: *anyopaque, path: []const u8) vfs.Error!vfs.Node {
+    fn create(ctx: *anyopaque, path: *const vfs.Name) vfs.ChangeError!vfs.Node {
         const self = of(ctx);
         const held = self.mu.acquire();
         defer self.mu.release(held);
         return self.inner.create.?(self.inner.ctx, path);
     }
 
-    fn mkdir(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+    fn mkdir(ctx: *anyopaque, path: *const vfs.Name) vfs.ChangeError!void {
         const self = of(ctx);
         const held = self.mu.acquire();
         defer self.mu.release(held);
         return self.inner.mkdir.?(self.inner.ctx, path);
     }
 
-    fn unlink(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+    fn unlink(ctx: *anyopaque, path: *const vfs.Name) vfs.ChangeError!void {
         const self = of(ctx);
         const held = self.mu.acquire();
         defer self.mu.release(held);
@@ -1051,4 +1051,326 @@ test "a change by a walk's answer: changes of other directories of the mount do 
         var buf: [16]u8 = undefined;
         try expect(!exists(try std.fmt.bufPrint(&buf, "/t{d}/f{d}", .{ i, n })));
     };
+}
+
+// ---------------------------------------------------------------------
+// A filesystem that goes by directories (`vfs.Fs.root` not 0): a change
+// is given the directory's handle and the last name (`vfs.Name`)
+
+const ramfs = @import("ramfs");
+
+/// `CountFs`'s filesystem in memory, its changes by the directory's
+/// handle and the name, as `tmpfs.zig` gives them: every entry has a
+/// handle of its own that a rename keeps (`ramfs` `handleAt`), and a name
+/// that is not the entry its caller found is refused (`error.Stale`).
+const DirFs = struct {
+    count: CountFs,
+    /// `count`'s calls, by the path.
+    by_path: vfs.Fs = undefined,
+    /// Called once inside the next change, before the filesystem looks at
+    /// anything: a change by another that began after this one did and
+    /// took the filesystem's turn first.
+    first: ?*const fn () void = null,
+    /// The directory and name the last change was given.
+    last_dir: u64 = 0,
+    last_name: [32]u8 = undefined,
+    last_len: usize = 0,
+
+    fn init(self: *DirFs) void {
+        self.* = .{ .count = CountFs.init() };
+        self.by_path = self.count.fs(false);
+    }
+
+    fn deinit(self: *DirFs) void {
+        self.count.deinit();
+    }
+
+    fn of(ctx: *anyopaque) *DirFs {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    /// The path of `at` now, after whoever was first (`first`); freed by
+    /// `done`.
+    fn pathOf(self: *DirFs, at: *const vfs.Name) vfs.ChangeError![]u8 {
+        if (self.first) |f| {
+            self.first = null;
+            f();
+        }
+        self.last_dir = at.dir;
+        self.last_len = @min(at.name.len, self.last_name.len);
+        @memcpy(self.last_name[0..self.last_len], at.name[0..self.last_len]);
+        return self.count.ram.pathIn(at.dir, at.name, at.was) catch |e| switch (e) {
+            error.Stale => error.Stale,
+            error.NotFound => error.NotFound,
+            error.NotDirectory => error.NotDirectory,
+            else => error.NoSpace,
+        };
+    }
+
+    fn done(path: []u8) void {
+        std.testing.allocator.free(path);
+    }
+
+    fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
+        const self = of(ctx);
+        out.* = .{ .kind = .none };
+        const info = self.count.ram.info(path) orelse return;
+        defer out.handle = self.count.ram.handleAt(path);
+        switch (info.kind) {
+            .file => out.kind = .file,
+            .directory => out.kind = .directory,
+            .fifo => out.* = .{ .kind = .fifo, .fifo = self.count.ram.fifoAt(path).? },
+            .symlink => {
+                const t = self.count.ram.readlink(path).?;
+                const n = @min(t.len, target.len);
+                @memcpy(target[0..n], t[0..n]);
+                out.* = .{ .kind = .symlink, .target_len = t.len };
+            },
+        }
+    }
+
+    fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
+        const self = of(ctx);
+        return self.by_path.lookup(self.by_path.ctx, path);
+    }
+
+    fn create(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
+        const self = of(ctx);
+        const path = try self.pathOf(at);
+        defer done(path);
+        return self.by_path.create.?(self.by_path.ctx, &vfs.Name.of(path));
+    }
+
+    fn mkdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
+        const self = of(ctx);
+        const path = try self.pathOf(at);
+        defer done(path);
+        return self.by_path.mkdir.?(self.by_path.ctx, &vfs.Name.of(path));
+    }
+
+    fn unlink(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
+        const self = of(ctx);
+        const path = try self.pathOf(at);
+        defer done(path);
+        return self.by_path.unlink.?(self.by_path.ctx, &vfs.Name.of(path));
+    }
+
+    fn rmdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
+        const self = of(ctx);
+        const path = try self.pathOf(at);
+        defer done(path);
+        return self.by_path.rmdir.?(self.by_path.ctx, &vfs.Name.of(path));
+    }
+
+    fn rename(ctx: *anyopaque, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeError!void {
+        const self = of(ctx);
+        const from = try self.pathOf(old);
+        defer done(from);
+        const to = try self.pathOf(new);
+        defer done(to);
+        return self.by_path.rename.?(self.by_path.ctx, &vfs.Name.of(from), &vfs.Name.of(to));
+    }
+
+    fn link(ctx: *anyopaque, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeError!void {
+        const self = of(ctx);
+        const from = try self.pathOf(old);
+        defer done(from);
+        const to = try self.pathOf(new);
+        defer done(to);
+        return self.by_path.link.?(self.by_path.ctx, &vfs.Name.of(from), &vfs.Name.of(to));
+    }
+
+    fn setMode(ctx: *anyopaque, at: *const vfs.Name, mode: u16) vfs.ChangeError!void {
+        const self = of(ctx);
+        const path = try self.pathOf(at);
+        defer done(path);
+        self.count.ram.setMode(path, mode) catch return error.Invalid;
+    }
+
+    fn modeOf(ctx: *anyopaque, path: []const u8) ?u16 {
+        return of(ctx).count.ram.modeOf(path);
+    }
+
+    fn fs(self: *DirFs) vfs.Fs {
+        return .{
+            .ctx = self,
+            .root = ramfs.ROOT,
+            .lookup = lookup,
+            .what = what,
+            .create = create,
+            .mkdir = mkdir,
+            .unlink = unlink,
+            .rmdir = rmdir,
+            .rename = rename,
+            .link = link,
+            .set_mode = setMode,
+            .mode_of = modeOf,
+        };
+    }
+
+    fn handle(self: *DirFs, path: []const u8) u64 {
+        return self.count.ram.handleAt(path);
+    }
+
+    fn lastName(self: *const DirFs) []const u8 {
+        return self.last_name[0..self.last_len];
+    }
+};
+
+/// What another does in the middle of a test's change (`DirFs.first`).
+const Meanwhile = struct {
+    fn moveAbove() void {
+        vfs.rename("/b", "/c") catch @panic("rename");
+    }
+    fn renameOver() void {
+        vfs.rename("/d/g", "/d/f") catch @panic("rename");
+    }
+    fn madeAgain() void {
+        vfs.unlink("/d/a") catch @panic("unlink");
+        _ = vfs.create("/d/a") catch @panic("create");
+    }
+    fn makeIt() void {
+        vfs.mkdir("/d/n") catch @panic("mkdir");
+    }
+};
+
+test "a filesystem is given the directory and the last name: a directory above renamed between the walk and the change" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root: DirFs = undefined;
+    root.init();
+    defer root.deinit();
+    vfs.mountRoot(root.fs());
+    try vfs.mkdir("/a");
+    try vfs.mkdir("/a/d");
+    _ = try vfs.create("/a/d/f");
+    const stale_before = vfs.stale_count.load(.monotonic);
+
+    // What the filesystem is given: the handle of the directory the walk
+    // found the name in and the name, at any depth; its own root's for a
+    // name at the top.
+    var w: vfs.Walked = undefined;
+    _ = try walkOf("/a/d/f", false, &w);
+    try expectEqual(root.handle("/a/d"), w.dir);
+    try vfs.setModeWalked("/a/d/f", &w, 0o640);
+    try expectEqual(root.handle("/a/d"), root.last_dir);
+    try expectEqualStrings("f", root.lastName());
+    try vfs.mkdir("/top");
+    try expectEqual(ramfs.ROOT, root.last_dir);
+    try expectEqualStrings("top", root.lastName());
+    try vfs.rmdir("/top");
+    // By the path alone (no walk's answer): the directory the path names.
+    try vfs.setMode("/a/d/f", 0o600);
+    try expectEqual(root.handle("/a/d"), root.last_dir);
+    try expectEqual(@as(?u16, 0o600), vfs.modeOf("/a/d/f"));
+
+    // The directory above renamed after the walk, before the change
+    // began: the path names nothing now, and the change is not made of
+    // the file where it went. Walked again, there is no such file.
+    _ = try walkOf("/a/d/f", false, &w);
+    try vfs.rename("/a", "/b");
+    try expectError(error.Stale, vfs.unlinkWalked("/a/d/f", &w));
+    try expect(exists("/b/d/f"));
+    try expectEqual(stale_before + 1, vfs.stale_count.load(.monotonic));
+    _ = try walkOf("/a/d/f", false, &w);
+    try expectError(error.NotFound, vfs.unlinkWalked("/a/d/f", &w));
+
+    // Another tree put where the old one was, with a file of the same
+    // name: the walk's answer is of the file that moved, and the one the
+    // path names now is not taken for it.
+    _ = try walkOf("/b/d/f", false, &w);
+    try vfs.rename("/b", "/c");
+    try vfs.mkdir("/b");
+    try vfs.mkdir("/b/d");
+    _ = try vfs.create("/b/d/f");
+    try expectError(error.Stale, vfs.unlinkWalked("/b/d/f", &w));
+    try expect(exists("/b/d/f") and exists("/c/d/f"));
+    try vfs.unlink("/c/d/f");
+    try vfs.rmdir("/c/d");
+    try vfs.rmdir("/c");
+
+    // The directory above renamed once the change began (its filesystem
+    // not yet looking): the change is made in the directory the walk
+    // found, where it is now, as Linux makes it in the directory it
+    // holds; nothing is made or taken away under the old path.
+    _ = try walkOf("/b/d/f", false, &w);
+    root.first = Meanwhile.moveAbove;
+    try vfs.unlinkWalked("/b/d/f", &w);
+    try expect(!exists("/c/d/f") and !exists("/b/d/f"));
+    try expect(vfs.isDirectory("/c/d") and !vfs.isDirectory("/b"));
+    try vfs.rename("/c", "/b");
+    _ = try walkOf("/b/d/n", false, &w);
+    try expect(w.kind == .none);
+    root.first = Meanwhile.moveAbove;
+    try vfs.mkdirWalked("/b/d/n", &w);
+    try expect(vfs.isDirectory("/c/d/n") and !vfs.isDirectory("/b"));
+    // A directory that went altogether: nothing is made in it.
+    _ = try walkOf("/c/d/n/x", false, &w);
+    try vfs.rmdir("/c/d/n");
+    try expectError(error.NotFound, vfs.mkdirWalked("/c/d/n/x", &w));
+    try expect(!exists("/c/d/n") and !vfs.isDirectory("/c/d/n"));
+}
+
+test "a filesystem is given the directory and the last name: two changes of one name, the second refused by the filesystem itself" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root: DirFs = undefined;
+    root.init();
+    defer root.deinit();
+    vfs.mountRoot(root.fs());
+    try vfs.mkdir("/d");
+    _ = try vfs.create("/d/f");
+    _ = try vfs.create("/d/g");
+    _ = try vfs.create("/d/a");
+    const stale_before = vfs.stale_count.load(.monotonic);
+
+    // An unlink whose name is renamed over by another that began after
+    // it and reached the filesystem first: nothing in the VFS can see it
+    // (no change had begun when the unlink's did), and the filesystem
+    // refuses, the name being another file's. The file that took the
+    // name stays.
+    var w: vfs.Walked = undefined;
+    _ = try walkOf("/d/f", false, &w);
+    const taken = root.handle("/d/g");
+    root.first = Meanwhile.renameOver;
+    try expectError(error.Stale, vfs.unlinkWalked("/d/f", &w));
+    try expectEqual(taken, root.handle("/d/f"));
+    try expect(!exists("/d/g"));
+    // Walked again, it goes.
+    _ = try walkOf("/d/f", false, &w);
+    try vfs.unlinkWalked("/d/f", &w);
+    try expect(!exists("/d/f"));
+
+    // A rename whose old name was taken away and made again meanwhile:
+    // refused, and nothing moved.
+    var nw: vfs.Walked = undefined;
+    _ = try walkOf("/d/a", false, &w);
+    _ = try walkOf("/d/z", false, &nw);
+    root.first = Meanwhile.madeAgain;
+    try expectError(error.Stale, vfs.renameWalked("/d/a", &w, "/d/z", &nw));
+    try expect(exists("/d/a") and !exists("/d/z"));
+    // The same of a change of what a name names (`chmod`).
+    _ = try walkOf("/d/a", false, &w);
+    root.first = Meanwhile.madeAgain;
+    try expectError(error.Stale, vfs.setModeWalked("/d/a", &w, 0o600));
+    try expect(vfs.modeOf("/d/a") != @as(?u16, 0o600));
+    try expectEqual(stale_before + 3, vfs.stale_count.load(.monotonic));
+
+    // A name made where another made it first: the filesystem's own
+    // answer.
+    _ = try walkOf("/d/n", false, &w);
+    root.first = Meanwhile.makeIt;
+    try expectError(error.Exists, vfs.mkdirWalked("/d/n", &w));
+    try vfs.rmdir("/d/n");
+
+    // A call by the path alone is never refused so: it is made of what
+    // the name names when the filesystem looks.
+    _ = try vfs.create("/d/f");
+    _ = try vfs.create("/d/g");
+    root.first = Meanwhile.renameOver;
+    try vfs.unlink("/d/f");
+    try expect(!exists("/d/f") and !exists("/d/g"));
+    try expectEqual(stale_before + 3, vfs.stale_count.load(.monotonic));
 }

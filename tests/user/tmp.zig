@@ -435,6 +435,26 @@ pub fn main() noreturn {
         expect(lib.syscall(Sys.stat, @intFromPtr("hello/x"), @intFromPtr(&st), 0) == lib.err(.NOTDIR), 215);
     }
 
+    // --- Names changed below a directory that was renamed (a change is
+    // made in the directory its name is in, not by a path kept from
+    // before): each under the new path only, and a tree made at the old
+    // path is another.
+    {
+        expect(call1(Sys.mkdir, "up") == 0 and call1(Sys.mkdir, "up/in") == 0, 220);
+        put("up/in/f", "1");
+        expect(stat("up/in/f").?.size == 1 and rename("up", "up2") == 0, 221);
+        expect(lib.syscall(Sys.chmod, @intFromPtr("up2/in/f"), 0o600, 0) == 0 and stat("up2/in/f").?.mode & 0o777 == 0o600, 222);
+        expect(lib.syscall(Sys.chmod, @intFromPtr("up/in/f"), 0o644, 0) == lib.err(.NOENT), 223);
+        expect(call1(Sys.unlink, "up/in/f") == lib.err(.NOENT) and call1(Sys.mkdir, "up/in/g") == lib.err(.NOENT), 224);
+        expect(call1(Sys.mkdir, "up") == 0 and call1(Sys.mkdir, "up/in") == 0, 225);
+        put("up/in/f", "22");
+        expect(stat("up2/in/f").?.size == 1 and stat("up2/in/f").?.mode & 0o777 == 0o600, 226);
+        expect(call1(Sys.unlink, "up2/in/f") == 0 and stat("up2/in/f") == null and stat("up/in/f").?.size == 2, 227);
+        expect(rename("up/in/f", "up2/in/f") == 0 and stat("up/in/f") == null and stat("up2/in/f").?.size == 2, 228);
+        expect(call1(Sys.rmdir, "up/in") == 0 and call1(Sys.rmdir, "up") == 0, 229);
+        expect(call1(Sys.unlink, "up2/in/f") == 0 and call1(Sys.rmdir, "up2/in") == 0 and call1(Sys.rmdir, "up2") == 0, 230);
+    }
+
     // --- And away with all of it.
     expect(call1(Sys.unlink, "hello") == 0 and call1(Sys.unlink, "moved/a") == 0, 110);
     expect(call1(Sys.unlink, "moved/deeper/b") == 0 and call1(Sys.unlink, "moved/deeper/other") == 0, 111);

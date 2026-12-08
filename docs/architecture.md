@@ -85,7 +85,8 @@ and the volume names the one laid over the root with the symbolic link
 on the command line names one in its place (made, empty, where it is
 not there). With one named, the kernel lays that tree over the image
 instead of the volume's root (`fs/subtree.zig`: a directory of a
-filesystem as one of its own), so everything written goes into the tree,
+filesystem as one of its own, its root the volume's handle of that
+directory, the handles in a change passed on), so everything written goes into the tree,
 and a userland is taken away by deleting its directory, or another put
 beside it, with nothing else on the volume moved. The volume's `/root`
 and `/home` are mounted over the tree's, so the homes are the same files
@@ -272,8 +273,22 @@ acts in the walk's mount on what the walk found: once its change has
 begun it looks whether the name still names that (only a change of that
 name says no), and if not, the call is walked and looked at again
 (`vfs.ChangeError.Stale`, at most four times); the name's entry in the
-cache goes by that directory. The filesystem itself is still given the
-path inside its mount. Each name is one look in the VFS's cache of names
+cache goes by that directory. The filesystem is given the name as the
+directory and the last name in it (`vfs.Name`: the directory's handle,
+the name, and the handle of what the walk found there), not a path to
+walk: myfs (a directory is its inode number), the filesystem in memory
+(an entry's number) and the overlay (its top layer's handles) say so
+with `Fs.root`, the handle of their own root, and promise that a handle
+is never another thing's while they are mounted. The filesystem acts in
+that directory wherever it is by then, and under its own lock refuses
+(`Stale`) a name that is not what the walk found. The directory is the
+one the walk found if no change of a name began in the mount since,
+else the one the path names once the call's change has begun. The
+overlay looks at what it is given against its layers under its lock and
+changes its top layer by the top's own directory and name. FAT32 and a
+read-only layer under an overlay still go by the path inside the mount
+(`Name.path`), and so do the calls that only read (`Fs.what`, `lookup`,
+`next`, `meta_of`). Each name is one look in the VFS's cache of names
 (Linux's dentry cache: `names_core.zig`, `names.zig`): what each name in
 each directory was when its filesystem was last asked, missing names
 too, with links' targets; a filesystem is asked only about a name the

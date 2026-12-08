@@ -215,13 +215,21 @@ fn madeDirs(path: []const u8) bool {
     while (at <= path.len) {
         const end = std.mem.indexOfScalarPos(u8, path, at, '/') orelse path.len;
         const dir = path[0..end];
-        if (!isDirOnState(dir)) mk(state_fs.ctx, dir) catch |e| {
+        if (!isDirOnState(dir)) onState(mk, dir) catch |e| {
             log.warn("{s} on the state volume: {s}; the volume's root is laid over the image", .{ dir, @errorName(e) });
             return false;
         };
         at = end + 1;
     }
     return true;
+}
+
+/// `mk` (the state volume's `mkdir`) of `path` there, the name given as
+/// the volume takes it (`vfs.nameIn`).
+fn onState(mk: *const fn (ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void, path: []const u8) vfs.ChangeError!void {
+    var n: vfs.Name = undefined;
+    try vfs.nameIn(&state_fs, path, 0, &n);
+    return mk(state_fs.ctx, &n);
 }
 
 fn isDirOnState(path: []const u8) bool {
@@ -235,11 +243,14 @@ noinline fn mountHomes() void {
     for (HOMES, &home_fs) |h, *fs| {
         if (!isDirOnState(h.path)) {
             const mk = state_fs.mkdir orelse return;
-            mk(state_fs.ctx, h.path) catch |e| {
+            onState(mk, h.path) catch |e| {
                 log.warn("{s} on the state volume: {s}; the userland's own is seen", .{ h.path, @errorName(e) });
                 continue;
             };
-            if (state_fs.set_mode) |set| set(state_fs.ctx, h.path, h.mode) catch {};
+            if (state_fs.set_mode) |set| {
+                var n: vfs.Name = undefined;
+                if (vfs.nameIn(&state_fs, h.path, 0, &n)) |_| set(state_fs.ctx, &n, h.mode) catch {} else |_| {}
+            }
         }
         if (!subtree.make(heap.allocator, &state_fs, h.path, fs)) {
             log.warn("{s}: no memory; the userland's own is seen", .{h.path});
