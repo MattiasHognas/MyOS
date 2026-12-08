@@ -970,13 +970,13 @@ a binary of its own (`driver_load`), the system calls (`syscall`, `uaccess`), th
 | `src/vdso/` | The vDSO image every process maps |
 | `src/kernel/debug/` | Assertions, small-buffer panic formatting, backtraces, ELF symbol lookup, log formatting |
 | `src/assets/` | Console font (fetched, not committed) |
-| `app/` | The system's programs, in Zig with the standard library: `bin/<name>.zig` (the shell, `init`, the commands), `util.zig` (system calls and helpers they share), `sh_words.zig` (the shell's parsing), `env_file.zig` (`/etc/environment` as `init` reads it) and `untar.zig` (the tar archive `seed` unpacks), tested on the host |
+| `app/` | The system's programs, in Zig with the standard library: `bin/<name>.zig` (the shell, `init`, the commands), `util.zig` (system calls and helpers they share), `sh_words.zig` (the shell's parsing), `env_file.zig` (`/etc/environment` as `init` reads it), `untar.zig` (the tar archive `seed` unpacks), `deb.zig` (Debian's packages and the list of them `userland` fetches) and `http_get.zig` (its HTTP client), tested on the host; `userlands/debian.list`, that list |
 | `tests/host/` | Host unit tests |
 | `tests/kernel/` | In-kernel test suite, its kernel-side helpers, the crash scenarios and the QEMU fw_cfg reader |
 | `tests/user/` | Ring 3 test programs, packaged as `/test/<name>` in the test initrd; their small runtime `lib.zig` (system calls, no standard library) and `linker.ld` |
 | `tests/support/` | QEMU exit device helper for the test kernel |
 | `tests/models/` | Models of the blocking protocols, checked in every order of their steps (see [testing](testing.md#model-checks)) |
-| `tools/` | Tools that are not part of the OS. `tools/modelcheck/` is the model checker; `tools/syscall-survey/` measures which system calls a Linux program needs (`docs/linux-programs.md`); `tools/add-glibc/` adds the C library to a release image; `tools/bench/` compares speed with Linux; `tools/mkgpt/` writes a GPT; `tools/mkfat/` and `tools/mkerofs/` make FAT32 and EROFS volumes; `tools/mkfs-myfs/` and `tools/fsck-myfs/` make and check [myfs](filesystem.md) volumes; `tools/crash-replay/` replays a recorded run at every crash point; `tools/net-peer/` is the host's end of the network tests; `tools/seed/` makes the seed (CI only) and pins it |
+| `tools/` | Tools that are not part of the OS. `tools/modelcheck/` is the model checker; `tools/syscall-survey/` measures which system calls a Linux program needs (`docs/linux-programs.md`); `tools/add-glibc/` adds the C library to a release image; `tools/bench/` compares speed with Linux; `tools/mkgpt/` writes a GPT; `tools/mkfat/` and `tools/mkerofs/` make FAT32 and EROFS volumes; `tools/mkfs-myfs/` and `tools/fsck-myfs/` make and check [myfs](filesystem.md) volumes; `tools/crash-replay/` replays a recorded run at every crash point; `tools/net-peer/` is the host's end of the network tests (and, with `--serve`, the "userland" scenario's copy of an archive); `tools/seed/` makes the seed (CI only) and pins it; `tools/userland-list/` makes the list of packages `userland install debian` fetches |
 | `scripts/` | Build, run, test, release, CI install scripts and the GDB setup |
 | `VERSION` | `<major>.<minor>` of the next release (see [releases](#releases)) |
 | `linker.ld`, `limine.conf` | Kernel link layout (a position-independent executable linked at 0xffffffff80000000) and boot menu, which turns on KASLR |
@@ -1198,6 +1198,86 @@ unpacks nothing, whatever the boot loader brought.
 `seed ARCHIVE ROOT` (`zig-out/bin/bin-seed`, a static Linux program)
 unpacks an archive onto a directory the way the first boot does, on MyOS
 or on the host, for trying a seed.
+
+### Debian from the prompt
+
+Outside CI, Debian comes from Debian's own archive, fetched at MyOS's
+prompt by `userland install debian` (`app/bin/userland.zig`, at
+`/usr/lib/myos/userland` with `/usr/bin/userland` naming it; Debian has
+no program of that name, so it is found under Debian's tree too). It
+fetches the packages of a list built into the image, at the snapshot
+the seed is pinned to, from `snapshot.debian.org` over plain HTTP, and
+checks each against the SHA-256 the list has; it unpacks them into the
+userland tree `/var/lib/myos/userlands/debian` as `debootstrap`'s first
+stage does. Debian's own `dpkg` installing them in the tree, and the
+link that makes the tree the userland, are not built yet (PROG-19 in
+[todo](todo.md)): until then the tree is not booted into.
+
+- **The list**, `app/userlands/debian.list`: comment lines, one
+  `archive <URL>` line, then a line for each package, in the order they
+  are unpacked: `<name> <version> <size> <sha256> <path below the
+  archive>`. Made, never edited, by `tools/userland-list` from the
+  archive's `Packages` index and a file of `<name> <version>` lines (the
+  form of `tools/seed/packages.txt`):
+
+  ```bash
+  snap=http://snapshot.debian.org/archive/debian/20261120T000000Z
+  curl -fsSLO "$snap/dists/trixie/main/binary-amd64/Packages.xz"
+  curl -fsSLO "$snap/dists/trixie/InRelease"
+  gpgv --keyring /usr/share/keyrings/debian-archive-keyring.gpg InRelease
+  grep -A99999 '^SHA256:' InRelease | grep 'main/binary-amd64/Packages.xz$'
+  sha256sum Packages.xz     # the same as the line InRelease has
+  zig build && zig-out/bin/userland-list --comment "..." "$snap" Packages.xz \
+      tools/seed/packages.txt >app/userlands/debian.list
+  ```
+
+  It names each package missing at its version and writes nothing then.
+  The index's checksum is what ties the list to Debian's signature: the
+  list's checksums are only as good as the index they came from. The
+  list committed now is a **stand-in** of six packages (`base-files`,
+  `base-passwd`, `gcc-14-base`, `libgcc-s1`, `libc6`, `dash`; 3 MiB),
+  since `tools/seed/packages.txt` is empty until a seed is pinned: it is
+  made again from that file, with the snapshot of `tools/seed/make.sh`,
+  in the commit that pins the seed.
+- **Fetched** into the tree's `var/cache/apt/archives/` (where `apt`
+  keeps what it fetched and `dpkg` will take it from), through
+  `partial/` under the same name until its size and checksum are right,
+  then renamed. The client (`app/http_get.zig`) asks with HTTP/1.0 and
+  no `User-Agent`, reads a body by its `Content-Length` or to the close,
+  refuses one in chunks, and follows up to five redirects: the archive
+  answers a path below `pool/` with `302 FOUND` and a `location:` of
+  `/file/<sha1>/<name>` on the same server, which answers `200` with a
+  `Content-Length`. A read that waits 30 s fails. Each package is tried
+  three times. A package whose length or checksum differs is removed,
+  and nothing is unpacked; a network that stays down leaves what was
+  fetched, and a second run checks what is there and fetches the rest.
+  All of it is fetched before any of it is unpacked.
+- **Unpacked**: first the links of merged `/usr` (`bin`, `sbin`, `lib`,
+  `lib32`, `lib64`, `libx32` -> `usr/...`, as `debootstrap` makes them
+  for amd64; trixie's `base-files` does not ship them), then each
+  package's `data.tar` (`ar`, then xz, zstd or gzip by the standard
+  library's decoders, `app/deb.zig`; then `app/untar.zig`, which keeps
+  owners, modes, links and times and never writes through a link: names
+  below those six are given below `usr/` instead, as `dpkg` would reach
+  them through the links), then `dpkg`'s empty database
+  (`var/lib/dpkg/status`, `available`, `arch`, `info/`), what
+  `debootstrap`'s first stage leaves for its second.
+- **Trying it** on the host (the program is a static Linux program):
+
+  ```bash
+  zig build
+  zig-out/bin/bin-userland install debian --root /tmp/debian
+  ```
+
+  `--archive URL` fetches from another copy of the archive, `--list
+  FILE` by another list. With the stand-in list, from this host
+  (2026-12-08): 3,134 KiB fetched in 0.5 s, 363 files (13 MiB) unpacked
+  in 0.17 s; the tree is the one GNU tar makes of the same packages
+  with `--keep-directory-symlink` over the same links, but for `/dev`,
+  `/proc` and `/sys` (not made, as `seed` does not) and the times of
+  directories. On MyOS, the QEMU scenario `userland` runs it against
+  three tiny packages the host serves (`net-peer --serve`,
+  [testing](testing.md)): both boots in 7 s here, with 384 MiB.
 
 ### Conventions
 

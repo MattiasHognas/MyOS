@@ -1318,43 +1318,66 @@ Next free id: PROG-22
     `apt upgrade` of `libc6` itself all end well, each installed
     program is run and does its work, `dpkg --audit` finds nothing, and
     all of it is there after a restart.
-- [ ] **PROG-19 Debian installed from MyOS's prompt**: `install debian`,
-  a program of the image's own, brings Debian's smallest tree (the
+- [ ] **PROG-19 Debian installed from MyOS's prompt**: `userland install
+  debian` (`app/bin/userland.zig`) brings Debian's smallest tree (the
   seed's packages, PROG-9) from Debian's own archive and makes it the
-  userland. It fetches each package of the pinned list from
-  `snapshot.debian.org` over HTTP (the image's own programs have no
-  TLS, and need none for this: the list has each package's SHA-256,
-  and a package that does not match is refused), unpacks them into a
-  tree of their own on the state volume, `/var/lib/myos/userlands/debian`
-  as MyOS's prompt sees it (`ar`, and `tar` under `xz` or
-  `zstd`: Zig's library has both decoders), and then has Debian's own
-  `dpkg` in that tree install every one of them again and configure
-  it, as `debootstrap` does, so the database and every maintainer
-  script are `dpkg`'s own work and nothing is taken on trust from our
-  unpacking. That tree is then what is laid over the root, at every
-  boot after, by the volume's link `/var/lib/myos/userland` ->
-  `userlands/debian`, made last (PROG-9 built how the kernel lays a
-  named tree over the root: `src/kernel/fs/sysdisk.zig`).
+  userland. What it does now: it fetches each package of the list built
+  into the image (`app/userlands/debian.list`, made by
+  `tools/userland-list` from the archive's `Packages` index) from
+  `snapshot.debian.org` over HTTP, checks its size and SHA-256 (a
+  package that differs is refused, and nothing is unpacked), keeps it in
+  the tree's `var/cache/apt/archives`, and unpacks every one into
+  `/var/lib/myos/userlands/debian` as `debootstrap`'s first stage does:
+  the links of merged `/usr`, the packages' files, `dpkg`'s empty
+  database ([development](development.md#debian-from-the-prompt)). A
+  network that fails halfway leaves what was fetched, checked, and a
+  second run fetches the rest; nothing is ever under its final name
+  half-written. The QEMU scenario `userland` runs it on MyOS against
+  tiny packages the host serves ([testing](testing.md)). Left:
+  - **`dpkg` in the tree** (`installWithDpkg`, a stub that says what is
+    left): Debian's own `dpkg` installs every package from the cache
+    again and configures it, as `debootstrap`'s second stage, so the
+    database and every maintainer script are `dpkg`'s own work and
+    nothing is taken on trust from the unpacking: `dpkg` marked
+    installed in `var/lib/dpkg/status` (its `x_feign_install`), then
+    `base-passwd`, `base-files`, `dpkg` and `libc6` with `dpkg
+    --force-depends --install`, then the rest `--unpack`ed and all of
+    it `--configure --pending --force-configure-any --force-depends`,
+    with a `policy-rc.d` that starts no service; then the tree's apt
+    sources (the snapshot, or Debian's mirror, to decide), and last the
+    volume's link `/var/lib/myos/userland` -> `userlands/debian`, made
+    under another name and renamed, so the next boot lays the tree over
+    the root (`src/kernel/fs/sysdisk.zig`). Needs `dpkg` to run on MyOS
+    (PROG-1) and a way to run it in the tree.
+  - To decide here: whether the tree is also laid over the root at
+    once, while the prompt that asked is still running from the image
+    (the kernel lays it at boot only; the link makes it the next
+    boot's), and how `dpkg` runs in the tree before then (`chroot`
+    into it, which needs `/proc` and `/sys` there: FS-60;
+    the unpacking makes none of the three, as `seed` does not).
+  - The list made again from `tools/seed/packages.txt` when a seed is
+    pinned: the one committed is a stand-in of six packages
+    (`base-files`, `base-passwd`, `gcc-14-base`, `libgcc-s1`, `libc6`,
+    `dash`).
+  - Not tested on MyOS yet: a name looked up (the `userland` scenario
+    gives the host by its address, 10.0.2.2, so DNS is not asked), and
+    the real packages' sizes (its packages are 10 KiB each; on the host
+    the stand-in list of 3 MiB was fetched and unpacked). The scenario
+    of *Done when* grows from `userland` once `dpkg` runs in the tree.
   - Decided 2026-12-08 ([decisions](decisions.md)): from Debian's
     archive, not from a release of mine (which would need TLS in the
     image, and would make me the one who distributes Debian's
     programs, with their sources owed beside them); one userland
     laid over the root at a time for now, each in a tree of its own,
     so a second beside it is VIEW-5's work and no change on the disk.
-  - To decide here: whether the tree is also laid over the root at
-    once, while the prompt that asked is still running from the image
-    (the kernel lays it at boot only; the link makes it the next
-    boot's), and how `dpkg` runs in the tree before then (`chroot`
-    into it, which needs `/dev` and `/proc` there: FS-60); what is
-    said and left behind when the network fails halfway.
   - *Needs* PROG-9 (the list, the named tree), PROG-1 (`dpkg` runs).
     *Done when*: a QEMU case boots the image with an empty state
     volume and the network, a served copy of the pinned packages
-    standing in for the archive, runs `install debian`, and has
+    standing in for the archive, runs `userland install debian`, and has
     `dpkg -l` list every package as installed and `apt install` bring
     one more in, after a restart too; a package with a wrong checksum
     stops it with nothing laid over the root.
-- [ ] **PROG-20 A userland taken away**: `install --remove debian` (or the
+- [ ] **PROG-20 A userland taken away**: `userland remove debian` (or the
   like) takes the named tree off the root and deletes it, and the next
   prompt is MyOS's own again, with the state's other files (a home
   directory, what is not the userland's) as they were. Says what it

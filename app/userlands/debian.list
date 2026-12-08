@@ -1,0 +1,11 @@
+# The packages userland install debian fetches: made by tools/userland-list
+# from the archive's Packages index at the seed's snapshot; not edited by hand.
+# A STAND-IN of six packages until the seed is pinned: to be made again from
+# tools/seed/packages.txt then (docs/development.md, "Debian from the prompt").
+archive http://snapshot.debian.org/archive/debian/20261120T000000Z/
+base-files 13.8+deb13u7 88296 fcd42bb5cb63f7bfc4326a92541247872206d60a192fdff65ca14eb83ed408b9 pool/main/b/base-files/base-files_13.8+deb13u7_amd64.deb
+base-passwd 3.6.7 53712 cf31c6956ab5f65815d9d9ea1615c4f78ecd2893c31119658248a4756cee83e7 pool/main/b/base-passwd/base-passwd_3.6.7_amd64.deb
+gcc-14-base 14.2.0-19 49432 5b6825de4263824b78c4c51f6476414f3b4e89c2ab63e81dc8b9b5501e867cf6 pool/main/g/gcc-14/gcc-14-base_14.2.0-19_amd64.deb
+libgcc-s1 14.2.0-19 72772 3c71917b490d1a17aed43196a2787a256ecf060526cdb20216a74bedc061b150 pool/main/g/gcc-14/libgcc-s1_14.2.0-19_amd64.deb
+libc6 2.41-12+deb13u4 2846580 967aa62605721081c3eb2a17650611a792aa802d76a6511d1840242623d204c9 pool/main/g/glibc/libc6_2.41-12+deb13u4_amd64.deb
+dash 0.5.12-12 98504 a8902cb6d8650134764a25fb80aec8589d858ef71ece1680a62e84816c37bb04 pool/main/d/dash/dash_0.5.12-12_amd64.deb

@@ -49,7 +49,7 @@ A decision that is changed is changed here too, with the date and why.
   prompt** (decided 2026-12-08, in place of 2026-12-07's two ISOs
   that differ in the seed alone): the release's ISO is the image
   alone, which boots to MyOS's prompt and installs MyOS onto a disk.
-  `install debian` there brings Debian's smallest tree from Debian's
+  `userland install debian` there brings Debian's smallest tree from Debian's
   own archive (the pinned snapshot, each package checked against a
   SHA-256 the image carries, then installed and configured by Debian's
   own `dpkg`), into a tree of its own on the state volume, which is
@@ -84,7 +84,7 @@ A decision that is changed is changed here too, with the date and why.
 - **Version 0.2 once MyOS installs onto a disk and Debian's packages
   install and run** (decided 2026-12-08, the install onto a disk and
   from the prompt added the same day): the ISO (PROG-10) boots with an
-  empty disk, installs MyOS onto it, `install debian` brings Debian
+  empty disk, installs MyOS onto it, `userland install debian` brings Debian
   in, `apt install` brings a program in, it runs, and it is there
   after a restart. Like 0.1 it is one sentence anyone can check, it is where
   the release first has an ISO that is of use by itself, and it ends
