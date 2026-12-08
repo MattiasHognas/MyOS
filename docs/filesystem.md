@@ -841,10 +841,30 @@ ones below (`procfs.pseudo_mounts`: `/proc` 0:20, `/sys` 0:21,
 one). A mount point's device is not its parent's, which is what `find
 -xdev` and `mountpoint` go by. What a filesystem numbers not (a
 directory, link or FIFO in memory, a file of `/proc`) is numbered by a
-hash of its path, the same in `stat` and in a listing. `/proc/mounts`
-and `/proc/self/mountinfo` are made from the mount table
+hash of its path, the same in `stat` and in a listing, kept below 2^56.
+`/proc/mounts` and `/proc/self/mountinfo` are made from the mount table
 (`vfs.eachMount`: each mount's type, device and parent) and the
 kernel's own filesystems.
+
+**Inode numbers that are no addresses.** No inode number is where a
+file is in the kernel's memory: `stat` and `getdents64` show it to every
+program, and an address of the kernel's would undo its randomization
+(KASLR). A filesystem on a disk has its own numbers. A file of `/tmp` is
+numbered when it is made, in order from 2 per mount, as Linux's tmpfs
+(`ramfs.File.ino`; every name of it has the one number, kept for its
+life and not given again). A file of the image (`tarfs.zig`) is
+numbered by the 512-byte block of the archive its data starts at
+(`tar.inoOf`): it needs no memory, is the same however the file is
+found, and stays far below 2^56, as a lower layer's numbers must. A
+memory file (`memfd_create`, a shared anonymous mapping's) takes the
+next of a counter for files of no mount (`vfs.nextIno`, one atomic add
+when it is made, as Linux's `get_next_ino`); an open text of `/proc`
+has the number `stat` of its path gives. `vfs.inoOf` is `Node.ino` and
+nothing else, so that a node made without a number says 0, which
+`/test/inodes` looks for, instead of an address; `stat` and open pay
+nothing for any of this (a field read). Pipes, sockets and the
+anonymous files (`eventfd`, `epoll`, `signalfd`, `inotify`) say 0, as
+they did.
 
 
 **Tested** on the host (`tests/host/overlay_test.zig`) with an EROFS

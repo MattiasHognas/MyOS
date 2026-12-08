@@ -173,7 +173,7 @@ pub fn blocksUsed() usize {
 }
 
 fn nodeOf(file: *Fs.File) vfs.Node {
-    return .{ .size = file.size, .ctx = @intFromPtr(file), .ops = &ops };
+    return .{ .size = file.size, .ctx = @intFromPtr(file), .ops = &ops, .ino = file.ino };
 }
 
 fn fileOf(node: *const vfs.Node) *Fs.File {
@@ -236,7 +236,7 @@ fn next(_: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.DirEn
         .file => .file,
         .fifo => .fifo,
         .symlink => .symlink,
-    }, .ino = if (entry.file) |f| @intFromPtr(f) else 0 }; // a file's, as `stat` gives it (`vfs.inoOf`)
+    }, .ino = if (entry.file) |f| f.ino else 0 }; // a file's, as `stat` gives it (`nodeOf`)
 }
 
 fn create(_: *anyopaque, path: []const u8) vfs.Error!vfs.Node {
@@ -276,7 +276,7 @@ fn meta(node: *const vfs.Node) vfs.Meta {
     const held = lock.acquire();
     defer lock.release(held);
     const f = fileOf(node);
-    return .{ .atime = f.atime, .mtime = f.mtime, .ctime = f.ctime, .nlink = f.nlink, .mode = f.mode, .uid = f.uid, .gid = f.gid };
+    return .{ .atime = f.atime, .mtime = f.mtime, .ctime = f.ctime, .nlink = f.nlink, .mode = f.mode, .uid = f.uid, .gid = f.gid, .ino = f.ino };
 }
 
 fn setTimes(node: *const vfs.Node, atime: ?i64, mtime: ?i64) vfs.Error!void {

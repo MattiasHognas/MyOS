@@ -142,9 +142,10 @@ pub const Kind = enum {
     pty_slave,
 };
 
-/// A node for a file that is `text` in memory.
-pub fn memoryNode(text: []const u8) vfs.Node {
-    return .{ .size = text.len, .ctx = @intFromPtr(text.ptr), .ops = &memory_ops };
+/// A node for a file that is `text` in memory, numbered `ino` (not where
+/// the text is: that would tell `fstat`'s caller where the kernel is).
+pub fn memoryNode(text: []const u8, ino: u64) vfs.Node {
+    return .{ .size = text.len, .ctx = @intFromPtr(text.ptr), .ops = &memory_ops, .ino = ino };
 }
 
 const memory_ops = vfs.Ops{ .read = readMemory };

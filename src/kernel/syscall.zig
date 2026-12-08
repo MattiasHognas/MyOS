@@ -1968,7 +1968,7 @@ noinline fn openNamed(given: *const Path, flags: u64, mode: u64) u64 {
         .pts => |n| if (directory_wanted) err(.NOTDIR) else openPts(n, flags, &opened),
         .controlling_tty => if (directory_wanted) err(.NOTDIR) else openControlling(&opened),
         .fifo => |id| if (directory_wanted) err(.NOTDIR) else openFifo(id, flags, &opened),
-        .generated => if (directory_wanted) err(.NOTDIR) else openGenerated(p, &what, access, &opened),
+        .generated => if (directory_wanted) err(.NOTDIR) else openGenerated(p, &what, path, access, &opened),
         .file => if (directory_wanted) err(.NOTDIR) else openFile(path, &given.walked, flags, &opened),
         .exe_link => if (directory_wanted) err(.NOTDIR) else openFile(path, null, flags, &opened),
     };
@@ -2082,8 +2082,9 @@ noinline fn openFifo(id: u64, flags: u64, opened: *OpenFile) ?u64 {
     return null;
 }
 
-/// `openNamed` of a text made when it is opened (`procfs.zig`).
-noinline fn openGenerated(p: *proc.Process, what: *const Named, access: u64, opened: *OpenFile) ?u64 {
+/// `openNamed` of a text made when it is opened (`procfs.zig`), at
+/// `path`: numbered as `stat` of the path numbers it (`generatedStat`).
+noinline fn openGenerated(p: *proc.Process, what: *const Named, path: []const u8, access: u64, opened: *OpenFile) ?u64 {
     const g = what.generated;
     // A thread's name can be written (`pthread_setname_np` does it so):
     // the caller's own threads only.
@@ -2105,7 +2106,7 @@ noinline fn openGenerated(p: *proc.Process, what: *const Named, access: u64, ope
         break :blk procfs.generate(g.file, other) catch return err(.NOMEM);
     };
     opened.generated = text;
-    opened.node = open_file.memoryNode(text);
+    opened.node = open_file.memoryNode(text, pathIno(path, ""));
     return null;
 }
 
@@ -2600,7 +2601,10 @@ noinline fn directoryStatKept(path: []const u8, st: *abi.Stat) void {
 /// An inode number for what its filesystem numbers not (a directory,
 /// link or FIFO of a filesystem in memory, a file of `/proc`): a hash of
 /// its path, `dir` and `name` joined (`name` empty: `dir` alone), so that
-/// `stat` and a listing (`getdents64`) give the same; never 0. (FNV-1a:
+/// `stat` and a listing (`getdents64`) give the same; never 0. Below
+/// 2^56, as every inode number here is (a lower layer's, `overlay.inoIn`,
+/// then has the layer above): far from the kernel's addresses, so that no
+/// number of a path can be taken for one (`/test/inodes` looks). (FNV-1a:
 /// the standard library's hashes take kilobytes of stack unoptimized.)
 fn pathIno(dir: []const u8, name: []const u8) u64 {
     var h: u64 = 0xcbf29ce484222325;
@@ -2609,7 +2613,7 @@ fn pathIno(dir: []const u8, name: []const u8) u64 {
         if (dir.len != 1) h = (h ^ '/') *% 0x100000001b3;
         for (name) |c| h = (h ^ c) *% 0x100000001b3;
     }
-    return h | 1;
+    return h >> 8 | 1;
 }
 
 /// Fill in `st` what `m` says: owner, times, links, an inode number, the
@@ -2644,10 +2648,9 @@ fn generatedStat(path: []const u8) abi.Stat {
 const DEV_DEV = (procfs.pseudoMountOf("/dev") orelse unreachable).dev;
 const PROC_DEV = (procfs.pseudoMountOf("/proc") orelse unreachable).dev;
 
-/// The inode number of a block device in `/dev`: its device number, over
-/// those of `/dev`'s other devices.
+/// The inode number of a block device in `/dev` (`devnode.ino`).
 fn blockIno(d: *const blk_device.Device) u64 {
-    return 0x10000 | devnode.number(d);
+    return devnode.ino(d);
 }
 
 /// What `stat` says about a block device (`/dev/nvme0n1p2`): a block
@@ -3442,8 +3445,8 @@ fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
         }
         @memset(record[0..size], 0);
         // An inode number, which is never 0 and is what `stat` gives: the
-        // filesystem's own where it has numbers (one on a disk, a file's
-        // place in memory), else one made of the path (`pathIno`); "." and
+        // filesystem's own where it has numbers (one on a disk, a file of
+        // `/tmp` or the image), else one made of the path (`pathIno`); "." and
         // ".." the directories' own.
         std.mem.writeInt(u64, record[0..8], if (entry.ino != 0) entry.ino else entryIno(of.path, entry.name), .little);
         std.mem.writeInt(u64, record[8..16], position, .little);

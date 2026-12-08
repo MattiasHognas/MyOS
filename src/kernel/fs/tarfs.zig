@@ -32,7 +32,7 @@ fn lookup(_: *anyopaque, path: []const u8) ?vfs.Node {
     var off: usize = 0;
     while (tar.next(archive, &off)) |e| {
         if (tar.isFile(e) and e.named(want)) {
-            return .{ .size = e.data.len, .ctx = @intFromPtr(e.data.ptr), .ops = &ops };
+            return .{ .size = e.data.len, .ctx = @intFromPtr(e.data.ptr), .ops = &ops, .ino = tar.inoOf(archive, e) };
         }
     }
     return null;
@@ -57,9 +57,9 @@ fn nextEntry(_: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.
     var offset: usize = @intCast(cookie.*);
     defer cookie.* = offset;
     const entry = tar.nextInDirectory(archive, tar.normalize(dir), &offset, name_buf) orelse return null;
-    // A file's inode number is where its data is, as `stat` gives it
-    // (`vfs.inoOf` of its node).
-    return .{ .name = entry.name, .kind = if (entry.link) .symlink else if (entry.directory) .directory else .file, .ino = if (entry.data) |d| @intFromPtr(d) else 0 };
+    // A file's inode number is the one `stat` gives (`tar.inoOf`, as
+    // `lookup`'s node has it).
+    return .{ .name = entry.name, .kind = if (entry.link) .symlink else if (entry.directory) .directory else .file, .ino = entry.ino };
 }
 
 /// `vfs.Fs.readlink` implementation.

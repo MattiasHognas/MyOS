@@ -80,6 +80,9 @@ pub const Object = struct {
     /// For `/proc/self/maps`: "memfd:" and the name it was given.
     name: [64]u8 = @splat(0),
     name_len: u8 = 0,
+    /// Its inode number, given when it is made (`vfs.nextIno`): what
+    /// `fstat` says, not where it is in memory.
+    ino: u64 = 0,
 };
 
 pub const CreateError = error{OutOfMemory};
@@ -87,7 +90,7 @@ pub const CreateError = error{OutOfMemory};
 /// A new empty object named `name` (cut to what fits), sealable or not.
 pub fn create(label: []const u8, sealable: bool) CreateError!*Object {
     const o = try heap.allocator.create(Object);
-    o.* = .{ .seals = if (sealable) 0 else SEAL.SEAL };
+    o.* = .{ .seals = if (sealable) 0 else SEAL.SEAL, .ino = vfs.nextIno() };
     const prefix = "memfd:";
     const n = @min(label.len, o.name.len - prefix.len);
     @memcpy(o.name[0..prefix.len], prefix);
@@ -152,7 +155,7 @@ fn nodeHoldMap(n: *const vfs.Node, take: bool, may_write: bool) void {
 
 /// The node for `o`; the caller's hold becomes the node's.
 pub fn node(o: *Object) vfs.Node {
-    return .{ .size = 0, .ctx = @intFromPtr(o), .ops = &ops };
+    return .{ .size = 0, .ctx = @intFromPtr(o), .ops = &ops, .ino = o.ino };
 }
 
 /// The object behind `n`, if it is one.

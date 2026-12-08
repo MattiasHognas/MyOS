@@ -26,7 +26,13 @@ pub const ops: vfs.Ops = .{
 
 /// A node for `d` (which the registry keeps for good: nothing is held).
 pub fn node(d: *const blk.Device) vfs.Node {
-    return .{ .size = bytes(d), .ctx = @intFromPtr(d), .ops = &ops };
+    return .{ .size = bytes(d), .ctx = @intFromPtr(d), .ops = &ops, .ino = ino(d) };
+}
+
+/// The inode number of `d` in `/dev`: its device number, over those of
+/// `/dev`'s other devices (what `stat` and a listing of `/dev` give).
+pub fn ino(d: *const blk.Device) u64 {
+    return 0x10000 | number(d);
 }
 
 /// The device behind `n`, if it is one of these nodes.

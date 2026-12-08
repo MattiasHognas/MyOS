@@ -12,7 +12,13 @@
 //!   as on Linux), "." and ".." too;
 //! - a mount point's device is not its parent's, and
 //!   `/proc/self/mountinfo` says it;
-//! - `fstat` of what is open says what `stat` of its path does.
+//! - `fstat` of what is open says what `stat` of its path does;
+//! - no inode number, of a name in the tree or of a file of none (a
+//!   memory file, a pipe, a socket, an `eventfd`), is or looks like an
+//!   address of the kernel's: each is below `MOST`, and a file's of `/tmp`
+//!   or of the image is small (numbers given out in order, or a block of
+//!   the archive), the same by `stat`, `fstat` and a listing, and one for
+//!   both names of a file of `/tmp`.
 //!
 //! Exits with 0, or with the number of the first failing check.
 
@@ -39,6 +45,40 @@ fn lstatOf(path: [*:0]const u8) ?abi.Stat {
 fn statOf(path: [*:0]const u8) ?abi.Stat {
     var st: abi.Stat = undefined;
     return if (lib.syscall(Sys.stat, @intFromPtr(path), @intFromPtr(&st), 0) == 0) st else null;
+}
+
+/// Above every inode number: a lower layer's of the tree has the layer in
+/// its top byte (`overlay.inoIn`, at most 4 layers), every other is below
+/// 2^56. The kernel's addresses start at 0xffff_8000_0000_0000, far above.
+const MOST: u64 = 1 << 60;
+
+/// Smaller than this: a number given out in order, or a block of the
+/// image's archive (`tar.inoOf`), not an address.
+const SMALL: u64 = 1 << 32;
+
+fn fstatOf(fd: u64) abi.Stat {
+    var st: abi.Stat = undefined;
+    expect(lib.syscall(Sys.fstat, fd, @intFromPtr(&st), 0) == 0, 70);
+    return st;
+}
+
+/// The inode number a listing of `dir` gives `name`, or null.
+fn listedIno(dir: [*:0]const u8, name: []const u8) ?u64 {
+    const fd = lib.syscall(Sys.open, @intFromPtr(dir), abi.O.DIRECTORY, 0);
+    if (lib.isError(fd)) return null;
+    defer _ = lib.close(fd);
+    var dents: [1024]u8 align(8) = undefined;
+    while (true) {
+        const n = lib.syscall(Sys.getdents64, fd, @intFromPtr(&dents), dents.len);
+        if (lib.isError(n) or n == 0) return null;
+        var at: usize = 0;
+        while (at < n) {
+            const ino = std.mem.readInt(u64, dents[at..][0..8], .little);
+            const reclen = std.mem.readInt(u16, dents[at + 16 ..][0..2], .little);
+            if (std.mem.eql(u8, std.mem.sliceTo(dents[at + 19 .. at + reclen], 0), name)) return ino;
+            at += reclen;
+        }
+    }
 }
 
 /// A file or directory seen: its device and inode number.
@@ -76,6 +116,7 @@ fn walk(len: usize, depth: usize) void {
             const name = std.mem.sliceTo(dents[at + 19 .. at + reclen], 0);
             at += reclen;
             expect(ino != 0, 3);
+            expect(ino < MOST, 10);
             if (std.mem.eql(u8, name, ".")) {
                 expect(ino == dir_st.ino, 4);
                 continue;
@@ -97,6 +138,7 @@ fn walk(len: usize, depth: usize) void {
                 continue; // gone meanwhile (a process's)
             };
             const kind = st.mode & S.IFMT;
+            expect(st.ino != 0 and st.ino < MOST, 11);
             const mount_point = kind == S.IFDIR and st.dev != dir_st.dev;
             if (!mount_point) expect(ino == st.ino, 7);
             // A file with several names is one file under each.
@@ -198,7 +240,7 @@ pub fn main() noreturn {
     expect(std.mem.indexOf(u8, mounts, " / ") != null and std.mem.indexOf(u8, mounts, " /tmp tmpfs rw") != null, 46);
 
     // `fstat` of what is open, as `stat` of its path.
-    inline for (.{ "/test/inodes", "/dev/null", "/tmp", "/" }, 50..) |p, check| {
+    inline for (.{ "/test/inodes", "/dev/null", "/tmp", "/", "/proc/self/status" }, 50..) |p, check| {
         const by_path = statOf(p) orelse lib.exit(check);
         const fd = lib.open(p);
         expect(!lib.isError(fd), check);
@@ -207,6 +249,11 @@ pub fn main() noreturn {
         expect(st.dev == by_path.dev and st.ino == by_path.ino, check);
         _ = lib.close(fd);
     }
+    // A file of the image: small (but the layer, under a state laid over
+    // it: `overlay.inoIn`), and the listing's number.
+    const image_file = statOf("/test/inodes") orelse lib.exit(56);
+    expect(image_file.ino != 0 and image_file.ino % (1 << 56) < SMALL, 57);
+    expect(listedIno("/test", "inodes") == image_file.ino, 58);
     // A file made in `/tmp` and a second name for it: one file.
     const made = lib.syscall(Sys.open, @intFromPtr("/tmp/inodes-a"), abi.O.CREAT | abi.O.WRONLY | abi.O.TRUNC, 0o644);
     expect(!lib.isError(made), 60);
@@ -217,7 +264,50 @@ pub fn main() noreturn {
     expect(a.dev == b.dev and a.ino == b.ino and a.nlink == 2, 64);
     const other = statOf("/proc/self/stat") orelse lib.exit(65);
     expect(other.dev != a.dev or other.ino != a.ino, 66);
+    // Numbered in order, not by where the file is in memory: small; the
+    // same by `fstat` and a listing (both names).
+    expect(a.ino != 0 and a.ino < SMALL, 67);
+    expect(listedIno("/tmp", "inodes-a") == a.ino and listedIno("/tmp", "inodes-b") == a.ino, 68);
+    const opened = lib.open("/tmp/inodes-b");
+    expect(!lib.isError(opened), 69);
+    const by_fd = fstatOf(opened);
+    expect(by_fd.dev == a.dev and by_fd.ino == a.ino, 71);
+    _ = lib.close(opened);
     _ = lib.syscall(Sys.unlink, @intFromPtr("/tmp/inodes-a"), 0, 0);
     _ = lib.syscall(Sys.unlink, @intFromPtr("/tmp/inodes-b"), 0, 0);
+    // A file made after it has a number of its own.
+    const later = lib.syscall(Sys.open, @intFromPtr("/tmp/inodes-c"), abi.O.CREAT | abi.O.WRONLY | abi.O.TRUNC, 0o644);
+    expect(!lib.isError(later), 72);
+    const c = fstatOf(later);
+    expect(c.ino != a.ino and c.ino != 0 and c.ino < SMALL, 73);
+    _ = lib.close(later);
+    _ = lib.syscall(Sys.unlink, @intFromPtr("/tmp/inodes-c"), 0, 0);
+
+    // Files of no name: two memory files, numbered each, small, kept.
+    const m1 = lib.syscall(Sys.memfd_create, @intFromPtr("inodes"), 0, 0);
+    const m2 = lib.syscall(Sys.memfd_create, @intFromPtr("inodes"), 0, 0);
+    expect(!lib.isError(m1) and !lib.isError(m2), 80);
+    const s1 = fstatOf(m1);
+    const s2 = fstatOf(m2);
+    expect(s1.ino != 0 and s1.ino < SMALL and s2.ino != 0 and s2.ino < SMALL, 81);
+    expect(s1.dev != s2.dev or s1.ino != s2.ino, 82);
+    expect(fstatOf(m1).ino == s1.ino, 83);
+    _ = lib.close(m1);
+    _ = lib.close(m2);
+    // A pipe, a socket, an `eventfd`: no address either.
+    var pfd: [2]i32 = undefined;
+    expect(lib.syscall(Sys.pipe2, @intFromPtr(&pfd), 0, 0) == 0, 84);
+    for (pfd) |fd| {
+        expect(fstatOf(@intCast(fd)).ino < MOST, 85);
+        _ = lib.close(@intCast(fd));
+    }
+    const sock = lib.syscall(Sys.socket, abi.AF.UNIX, abi.SOCK.STREAM, 0);
+    expect(!lib.isError(sock), 86);
+    expect(fstatOf(sock).ino < MOST, 87);
+    _ = lib.close(sock);
+    const efd = lib.syscall(Sys.eventfd2, 0, 0, 0);
+    expect(!lib.isError(efd), 88);
+    expect(fstatOf(efd).ino < MOST, 89);
+    _ = lib.close(efd);
     lib.exit(0);
 }
