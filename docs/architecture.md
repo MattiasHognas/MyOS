@@ -225,7 +225,15 @@ A path is walked once a system call, a name after another from the root
 the mount, the directory, what the last name is): into the mount at each
 mount point, a link replaced by its target and the walk begun again, and
 what the path came to handed to the call (`vfs.Walked`), which asks
-nothing twice. Each name is one look in the VFS's cache of names
+nothing twice. A call that changes a name (`unlink`, `rename`, `mkdir`,
+`link`, `symlink`, `chmod`, `truncate` and the rest) gets from the walk
+the directory the last name is in as well (Linux's `LOOKUP_PARENT`), and
+acts in the walk's mount on what the walk found: once its change has
+begun it looks whether the name still names that (only a change of that
+name says no), and if not, the call is walked and looked at again
+(`vfs.ChangeError.Stale`, at most four times); the name's entry in the
+cache goes by that directory. The filesystem itself is still given the
+path inside its mount. Each name is one look in the VFS's cache of names
 (Linux's dentry cache: `names_core.zig`, `names.zig`): what each name in
 each directory was when its filesystem was last asked, missing names
 too, with links' targets; a filesystem is asked only about a name the

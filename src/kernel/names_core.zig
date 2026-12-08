@@ -38,6 +38,13 @@
 //! a name: the cache keeps neither (`stat` asks the node, and a
 //! directory's metadata its filesystem).
 //!
+//! A change by a walk's answer removes the name's entry by the id of the
+//! directory the walk found it in (`vfs.Walked.parent`), not by its path;
+//! that id is the one walks find only while the directory's entry is
+//! there, so the entries of directories that go other than by `remove`
+//! (evicted, or replaced by an insert) are counted (`Interface.dropped`),
+//! and an id noted before the count moved is not used.
+//!
 //! **Changes racing walks.** Each mount has a change count and a number of
 //! changes in progress (`vfs.zig`'s slot). A change counts itself in, and
 //! the change count up, before it asks the filesystem, and itself out
@@ -153,6 +160,11 @@ pub const Interface = struct {
     find: *const fn (ctx: *anyopaque, parent: u64, name: []const u8, fold: bool, target: []u8) ?Info,
     insert: *const fn (ctx: *anyopaque, parent: u64, name: []const u8, fold: bool, found: *const Found, gen: *const std.atomic.Value(u64), seen: u64) ?u64,
     remove: *const fn (ctx: *anyopaque, parent: u64, name: []const u8, fold: bool) void,
+    /// How many entries of directories have gone other than by `remove`
+    /// (evicted, or replaced by an insert): a walk notes it, and an id of
+    /// a directory it found is used after it (`vfs.Walked.parent`) only
+    /// if it has not moved. Null: not counted, such an id never used.
+    dropped: ?*const fn (ctx: *anyopaque) u64 = null,
 };
 
 const NO_TARGET = std.math.maxInt(u16);
@@ -265,6 +277,10 @@ pub fn Cache(comptime Env: type) type {
         /// Most entries a group holds.
         group_limit: usize,
         next_id: std.atomic.Value(u64) = .init(1),
+        /// Entries of directories gone other than by `remove`
+        /// (`Interface.dropped`): written under a group's lock, read by
+        /// anyone.
+        dropped_dirs: std.atomic.Value(u64) = .init(0),
 
         /// A cache of at most about `limit` entries (at least one a
         /// group), with a chain for every two.
@@ -284,7 +300,26 @@ pub fn Cache(comptime Env: type) type {
 
         /// The calls the VFS makes (`vfs.useNames`).
         pub fn interface(self: *Self) Interface {
-            return .{ .ctx = self, .find = findOpaque, .insert = insertOpaque, .remove = removeOpaque };
+            return .{ .ctx = self, .find = findOpaque, .insert = insertOpaque, .remove = removeOpaque, .dropped = droppedOpaque };
+        }
+
+        fn droppedOpaque(ctx: *anyopaque) u64 {
+            return of(ctx).dropped();
+        }
+
+        /// `Interface.dropped`: entries of directories gone other than by
+        /// `remove`. The count goes up before the entry is out, and is
+        /// read sequentially consistent: a reader that reads it as it was
+        /// read before reads it before the entry went.
+        pub fn dropped(self: *Self) u64 {
+            return self.dropped_dirs.load(.seq_cst);
+        }
+
+        /// `e`, which `at` points to, out (`unlinkRetire`) other than by
+        /// `remove`: counted if it is a directory's.
+        fn dropLocked(self: *Self, g: *Group, at: *std.atomic.Value(?*Entry), e: *Entry) void {
+            if (e.kind == .directory) _ = self.dropped_dirs.fetchAdd(1, .seq_cst);
+            unlinkRetire(g, at, e);
         }
 
         fn of(ctx: *anyopaque) *Self {
@@ -411,7 +446,7 @@ pub fn Cache(comptime Env: type) type {
                 if (!e.same(new.hash, new.parent, new.name(), fold)) continue;
                 if (e.kind == new.kind and e.handle == new.handle and e.fifo == new.fifo and e.lower == new.lower and
                     (e.target_len != NO_TARGET or new.target_len == NO_TARGET)) return e.id;
-                unlinkRetire(g, at, e);
+                self.dropLocked(g, at, e);
                 return null;
             }
             return null;
@@ -497,7 +532,7 @@ pub fn Cache(comptime Env: type) type {
                         at = &e.next;
                         continue;
                     }
-                    unlinkRetire(g, at, e);
+                    self.dropLocked(g, at, e);
                     evicted += 1;
                     if (evicted >= want) return;
                 }
@@ -529,7 +564,7 @@ pub fn Cache(comptime Env: type) type {
                     var chain = gi;
                     while (chain < self.chains.len) : (chain += GROUPS) {
                         while (self.chains[chain].load(.monotonic)) |e| {
-                            unlinkRetire(g, &self.chains[chain], e);
+                            self.dropLocked(g, &self.chains[chain], e);
                         }
                     }
                     batch = takeBatch(g, true);

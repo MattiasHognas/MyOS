@@ -233,19 +233,31 @@ Next free id: FS-59
   - It takes in what stood here as FS-30 (the other calls on the walk's
     answer). FS-29 (`..` walked) and FS-47 (the overlay's record) are
     looked at again when it is done.
-  - In three steps, each a pull request of its own that leaves every
-    test passing (2026-12-08): (1) the calls that change a name act on
-    the walk's answer: the walk hands out the parent directory and the
-    last name, `vfs.unlink`, `mkdir`, `rmdir`, `rename`, `link`,
-    `symlink` and the rest take them, and nothing is asked of a
-    filesystem by a whole path after a walk (what FS-30 was); (2) an
-    open directory and a working directory hold their object: a
-    directory's parent in the cache of names, a path made from it when
-    one is asked for, and the calls through a descriptor (`openat` and
-    its like, `fchmod`, `fchown`, `futimens`, `getdents64`, `fchdir`)
-    go by the object; (3) the overlay's record of an open file and
-    inotify's watches go by the object. The names' benchmarks are run
-    before the first and after each.
+  - In steps, each a pull request of its own that leaves every test
+    passing (2026-12-08), the names' benchmarks run after each. Done:
+    the calls that change a name act on the walk's answer (its mount,
+    what it found, and the directory the last name is in: `vfs.Walked`,
+    `unlinkWalked` and the rest), a change refused and walked again if
+    its name changed between ([decisions](decisions.md)). Left:
+    (2) the filesystem given the directory and the last name, not the
+    path inside its mount (`At.rest`, which it walks itself: `vfs.Fs`'s
+    `unlink`, `mkdir`, `rmdir`, `rename`, `link`, `symlink`, `mkfifo`,
+    `create`, `set_mode`, `set_owner`, `set_times`, `readlink`), which
+    also closes what the first step leaves open (a directory above the
+    name renamed between the walk and the filesystem's own walk of the
+    path; a change of the same name in progress when the call's began);
+    the mode and owner of what `mkdir`, `mknod` and `bind` make given
+    with it, not by its path after (`ownCreated`); what `stat` says of a
+    directory, a link and a FIFO (`metaAt`, `modeOf`, `ownerOf`,
+    `devAt`) and `statfs` by the walk's answer; the error of a missing
+    path (`syscall.missing`, which looks at each directory above) from
+    where the walk stopped; and an open directory and a working
+    directory hold their object: a directory's parent in the cache of
+    names, a path made from it when one is asked for, and the calls
+    through a descriptor (`openat` and its like, `fchmod`, `fchown`,
+    `futimens`, `getdents64`, `fchdir`) go by the object; (3) the
+    overlay's record of an open file and inotify's watches go by the
+    object.
   - *Done when*: a descriptor of a directory and a working directory
     follow a `rename` of it and of a directory above it (`openat`,
     `fchmod`, `getcwd` and a listing through them), no call asks a

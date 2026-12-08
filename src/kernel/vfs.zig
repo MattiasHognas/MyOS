@@ -23,7 +23,28 @@
 //! `Allowed.moves`). What the walk came to (the path with
 //! no link left in it, and what its last name is: `Walked`) is the
 //! caller's for the rest of the call: `kindOfWalked`, `statFile` and
-//! `lookupWalked` take it and walk nothing. The other calls here take a
+//! `lookupWalked` take it and walk nothing.
+//!
+//! **A change acts on what the walk found** (Linux's `LOOKUP_PARENT`).
+//! The walk also hands out the directory the last name is in, as the
+//! cache of names knows it (`Walked.parent`), and the calls that change
+//! or read a name by a walk's answer (`unlinkWalked`, `rmdirWalked`,
+//! `renameWalked`, `linkWalked`, `mkdirWalked`, `symlinkWalked`,
+//! `makeFifoWalked`, `createWalked`, `setModeWalked`, `setOwnerWalked`,
+//! `setTimesWalked`, `truncateWalked`, `readLinkWalked`) take the mount
+//! by its id and what the path names from it: no mount is found again
+//! and no name looked up again. A call that acts on what is there
+//! (removes, renames, links, changes the metadata of it) looks, once its
+//! change has begun, whether the last name still names what the walk
+//! found (`stillFound`: nothing to look at if no change of a name began in
+//! the mount since; else the name's entry in the directory the walk
+//! found, or the filesystem), and is refused (`error.Stale`) if it does
+//! not: the system call walks again and looks again. A change of another
+//! name refuses nothing. The entry the change makes wrong goes by that
+//! directory too, one removal (`forgetOf`). The filesystem is still
+//! given the path inside its mount (`At.rest`), which it walks itself:
+//! FS-52's second step gives it the directory. The calls with no walk's
+//! answer (`unlink`, `mkdir`, ...: the kernel's own, and tests) take a
 //! path that was walked (no links left in it) and find its mount
 //! (`resolve`) and what it names (`whatAt`, a walk inside the one mount)
 //! by it.
@@ -801,9 +822,17 @@ pub fn modeOf(path: []const u8) ?u16 {
 /// Give what `path` names the permission bits `mode`. `error.ReadOnly`
 /// where they are not kept.
 pub fn setMode(path: []const u8, mode: u16) Error!void {
-    try prepareWrite(path, null, true);
-    const at = resolve(path) orelse return error.NotFound;
+    return byPath(setModeWalked(path, null, mode));
+}
+
+/// `setMode` of what the walk of `path` found (`walked`; null: by the
+/// path alone): `error.Stale` if the path names something else now
+/// (`actOn`).
+pub fn setModeWalked(path: []const u8, walked: ?*const Walked, mode: u16) ChangeError!void {
+    var w = walked;
+    const at = try actOn(path, &w);
     defer at.done();
+    try prepareWrite(path, w, true);
     const f = at.fs().set_mode orelse return error.ReadOnly;
     return f(at.fs().ctx, at.rest, mode);
 }
@@ -822,7 +851,14 @@ pub fn metaAt(path: []const u8, out: *Meta) bool {
 /// The owner and group of what `path` names, where its filesystem keeps
 /// them (null elsewhere: the image's files are root's).
 pub fn ownerOf(path: []const u8) ?[2]u32 {
-    const at = resolve(path) orelse return null;
+    return ownerOfWalked(path, null);
+}
+
+/// `ownerOf` in the mount the walk of `path` ended in (`walked`), found
+/// again by its id.
+pub fn ownerOfWalked(path: []const u8, walked: ?*const Walked) ?[2]u32 {
+    var w = walked;
+    const at = atFor(path, &w) orelse return null;
     defer at.done();
     const f = at.fs().owner_of orelse return null;
     return f(at.fs().ctx, at.rest);
@@ -831,9 +867,16 @@ pub fn ownerOf(path: []const u8) ?[2]u32 {
 /// Give what `path` names an owner and group. `error.ReadOnly` where they
 /// are not kept.
 pub fn setOwner(path: []const u8, uid: ?u32, gid: ?u32) Error!void {
-    try prepareWrite(path, null, true);
-    const at = resolve(path) orelse return error.NotFound;
+    return byPath(setOwnerWalked(path, null, uid, gid));
+}
+
+/// `setOwner` of what the walk of `path` found (`walked`), as
+/// `setModeWalked`.
+pub fn setOwnerWalked(path: []const u8, walked: ?*const Walked, uid: ?u32, gid: ?u32) ChangeError!void {
+    var w = walked;
+    const at = try actOn(path, &w);
     defer at.done();
+    try prepareWrite(path, w, true);
     const f = at.fs().set_owner orelse return error.ReadOnly;
     return f(at.fs().ctx, at.rest, uid, gid);
 }
@@ -852,11 +895,20 @@ pub fn setNodeMode(node: *const Node, mode: u16) Error!void {
 
 /// Make a symbolic link at `path` to `target` (stored as given).
 pub fn symlink(path: []const u8, target: []const u8) Error!void {
-    const at = resolve(path) orelse return error.NotFound;
+    return symlinkWalked(path, null, target);
+}
+
+/// `symlink` where the walk of `path` found nothing (`walked`): in its
+/// mount, and its entry in the cache of names removed by the directory
+/// the walk found it in (`endChangeOf`). What is there now is the
+/// filesystem's to say (`error.Exists`): nothing is looked at again.
+pub fn symlinkWalked(path: []const u8, walked: ?*const Walked, target: []const u8) Error!void {
+    var w = walked;
+    const at = atFor(path, &w) orelse return error.NotFound;
     defer at.done();
     const f = at.fs().symlink orelse return error.ReadOnly;
-    beginChange(&at);
-    defer endChange(&at);
+    const gen = beginChange(&at);
+    defer endChangeOf(&at, w, gen);
     return f(at.fs().ctx, at.rest, target);
 }
 
@@ -864,15 +916,29 @@ pub fn symlink(path: []const u8, target: []const u8) Error!void {
 /// A file of a read-only layer is copied first (`prepareWrite`), which
 /// changes what `old` names too.
 pub fn link(old: []const u8, new: []const u8) Error!void {
-    try prepareWrite(old, null, true);
-    const from = resolve(old) orelse return error.NotFound;
+    return byPath(linkWalked(old, null, new, null));
+}
+
+/// `link` by what the walks of `old` and `new` found: `error.Stale` if
+/// either names something else now (`stillFound`).
+pub fn linkWalked(old: []const u8, old_walked: ?*const Walked, new: []const u8, new_walked: ?*const Walked) ChangeError!void {
+    var ow = old_walked;
+    var nw = new_walked;
+    const from = atFor(old, &ow) orelse return error.NotFound;
     defer from.done();
-    const to = resolve(new) orelse return error.NotFound;
+    const to = atFor(new, &nw) orelse return error.NotFound;
     defer to.done();
+    if (ow == null and old_walked != null or nw == null and new_walked != null) return stale();
     if (from.fs().ctx != to.fs().ctx or from.skipped() != to.skipped()) return error.CrossDevice;
     const f = from.fs().link orelse return error.ReadOnly;
-    beginChange(&to);
-    defer endChange(&to);
+    const gen = beginChange(&to);
+    const gen_from = if (from.slot == to.slot) gen else from.slot.gen.load(.seq_cst);
+    if (!stillFoundBy(&from, ow, gen_from) or !stillFoundBy(&to, nw, gen)) {
+        abandon(&to);
+        return stale();
+    }
+    defer endChangeOf(&to, nw, gen);
+    try prepareWrite(old, ow, true);
     return f(from.fs().ctx, from.rest, to.rest);
 }
 
@@ -894,7 +960,7 @@ pub fn prepareWrite(path: []const u8, walked: ?*const Walked, keep_data: bool) E
     // filesystem by `whatAt`; one it could not say is copied if it is to
     // be: `copy_up` finds out again.)
     if (!a.w.lower and a.w.kind != .unknown) return;
-    beginChange(&at);
+    _ = beginChange(&at);
     defer endChange(&at);
     return f(at.fs().ctx, at.rest, keep_data);
 }
@@ -932,7 +998,7 @@ pub fn changeBy(ctx: *const anyopaque, rest: []const u8) Changing {
         }
         c.held |= @as(u8, 1) << @intCast(i);
         c.stripes[i] = p.stripe;
-        beginChange(&.{ .slot = s, .stripe = p.stripe, .rest = rest });
+        _ = beginChange(&.{ .slot = s, .stripe = p.stripe, .rest = rest });
     }
     return c;
 }
@@ -942,13 +1008,45 @@ pub fn changeBy(ctx: *const anyopaque, rest: []const u8) Changing {
 /// `set_times` where it has one (a directory's and a link's too), else by
 /// a file's node. `error.ReadOnly` where they are not kept.
 pub fn setTimesAt(path: []const u8, atime: ?i64, mtime: ?i64) Error!void {
-    try prepareWrite(path, null, true);
-    const at = resolve(path) orelse return error.NotFound;
+    return byPath(setTimesWalked(path, null, atime, mtime));
+}
+
+/// `setTimesAt` of what the walk of `path` found (`walked`), as
+/// `setModeWalked`; a file's node by what the walk found too.
+pub fn setTimesWalked(path: []const u8, walked: ?*const Walked, atime: ?i64, mtime: ?i64) ChangeError!void {
+    var w = walked;
+    const at = try actOn(path, &w);
     defer at.done();
+    try prepareWrite(path, w, true);
     if (at.fs().set_times) |f| return f(at.fs().ctx, at.rest, atime, mtime);
-    const node = lookup(path) orelse return error.ReadOnly;
+    const node = (if (w) |found| lookupWalked(path, found) else lookup(path)) orelse return error.ReadOnly;
     defer release(&node);
     return setTimes(&node, atime, mtime);
+}
+
+/// Make the file `path` names, which its walk found (`walked`), exactly
+/// `size` bytes (`truncate`): a file of a read-only layer copied first
+/// (without its data if it is to be emptied), and `error.Stale` as
+/// `setModeWalked`. `error.NotFound` if it is no file.
+pub fn truncateWalked(path: []const u8, walked: ?*const Walked, size: u64) ChangeError!void {
+    var w = walked;
+    {
+        const at = try actOn(path, &w);
+        at.done();
+    }
+    try prepareWrite(path, w, size != 0);
+    const node = (if (w) |found| lookupWalked(path, found) else lookup(path)) orelse return error.NotFound;
+    defer release(&node);
+    return truncate(&node, size);
+}
+
+/// Whether the filesystem the walk of `path` ended in can be changed
+/// (`isWritablePath`), in the mount found again by its id.
+pub fn isWritableWalked(path: []const u8, walked: ?*const Walked) bool {
+    var w = walked;
+    const at = atFor(path, &w) orelse return false;
+    defer at.done();
+    return at.fs().create != null;
 }
 
 /// The number of the FIFO at `path` (normalized, absolute), or null if
@@ -968,11 +1066,17 @@ pub fn fifoAt(path: []const u8) ?u64 {
 /// Make a FIFO at `path`, known as `id`. `error.ReadOnly` on a filesystem
 /// that cannot have one.
 pub fn makeFifo(path: []const u8, id: u64) Error!void {
-    const at = resolve(path) orelse return error.NotFound;
+    return makeFifoWalked(path, null, id);
+}
+
+/// `makeFifo` where the walk of `path` found nothing, as `symlinkWalked`.
+pub fn makeFifoWalked(path: []const u8, walked: ?*const Walked, id: u64) Error!void {
+    var w = walked;
+    const at = atFor(path, &w) orelse return error.NotFound;
     defer at.done();
     const f = at.fs().mkfifo orelse return error.ReadOnly;
-    beginChange(&at);
-    defer endChange(&at);
+    const gen = beginChange(&at);
+    defer endChangeOf(&at, w, gen);
     return f(at.fs().ctx, at.rest, id);
 }
 
@@ -1212,6 +1316,12 @@ const Walk = struct {
     seen: ?u64 = null,
     /// What the name last looked at is.
     w: What = .{ .kind = .none },
+    /// The directory the last name of the path was looked for in, as
+    /// `parent` was then (`Walked.parent`); 0: not known.
+    last_parent: u64 = 0,
+    /// The cache's count of directories' entries gone other than by a
+    /// change, when the pass began (`Walked.dropped`).
+    dropped: u64 = 0,
 
     /// Where a walk of `path` starts, and starts again once a link was
     /// replaced by its target: at the root.
@@ -1220,6 +1330,8 @@ const Walk = struct {
         st.mode = .nothing;
         st.skipped = 0;
         st.w = .{ .kind = .none };
+        st.last_parent = 0;
+        st.dropped = droppedNow() orelse 0;
         if (path.len == 0 or path[0] != '/') return;
         if (mountAt("/")) |p| st.enter(p.slot, p.stripe, 0);
     }
@@ -1333,7 +1445,7 @@ const Walk = struct {
     /// What the walk came to, for the calls after it (`Walked`).
     noinline fn tell(st: *const Walk, out: *Walked) void {
         const s = st.slot orelse return;
-        out.* = .{ .instance = s.instance.load(.monotonic), .slot = @intCast(slotIndex(s)), .kind = st.w.kind, .handle = st.w.handle, .fifo = st.w.fifo, .lower = st.w.lower, .seen = st.seen };
+        out.* = .{ .instance = s.instance.load(.monotonic), .slot = @intCast(slotIndex(s)), .kind = st.w.kind, .handle = st.w.handle, .fifo = st.w.fifo, .lower = st.w.lower, .seen = st.seen, .parent = st.last_parent, .dropped = st.dropped };
     }
 };
 
@@ -1528,10 +1640,10 @@ fn mountBelow(path: []const u8) bool {
 
 /// A change of names in the mount of `at` begins: walks keep nothing
 /// they find from now until it ends, and what they found before is not
-/// kept either.
-fn beginChange(at: *const At) void {
+/// kept either. The mount's change count before it (for `endChangeOf`).
+fn beginChange(at: *const At) u64 {
     _ = at.slot.changing.fetchAdd(1, .seq_cst);
-    _ = at.slot.gen.fetchAdd(1, .seq_cst);
+    return at.slot.gen.fetchAdd(1, .seq_cst);
 }
 
 /// The change ends: the entry of `at.rest`, whose name it changed, is
@@ -1539,6 +1651,160 @@ fn beginChange(at: *const At) void {
 fn endChange(at: *const At) void {
     forget(at, at.rest);
     _ = at.slot.changing.fetchSub(1, .seq_cst);
+}
+
+/// `endChange` of a change by what the walk `w` found (null: by the
+/// path), begun when the mount's change count was `gen`: the entry goes
+/// by the directory the walk found the name in (`forgetOf`).
+fn endChangeOf(at: *const At, w: ?*const Walked, gen: u64) void {
+    forgetOf(at, w, gen);
+    _ = at.slot.changing.fetchSub(1, .seq_cst);
+}
+
+/// A change begun and given up before the filesystem was asked (what the
+/// walk found is not there any more: `error.Stale`): nothing changed, so
+/// nothing is removed.
+fn abandon(at: *const At) void {
+    _ = at.slot.changing.fetchSub(1, .seq_cst);
+}
+
+/// The entry kept for `at.rest`, which a change begun when the mount's
+/// change count was `gen` changed, removed: by the directory the walk
+/// `w` found the name in, one removal, if that directory's id is still
+/// the one walks find (`parentKept`); else found by its path (`forget`).
+fn forgetOf(at: *const At, w: ?*const Walked, gen: u64) void {
+    if (w) |found| if (parentKept(found, gen)) {
+        const nc = names.?;
+        return nc.remove(nc.ctx, found.parent, lastName(at.rest), at.fs().fold_case);
+    };
+    forget(at, at.rest);
+}
+
+/// The last name of `rest` (a path with at least one name).
+fn lastName(rest: []const u8) []const u8 {
+    return rest[(std.mem.lastIndexOfScalar(u8, rest, '/') orelse 0) + 1 ..];
+}
+
+/// `names_core.Interface.dropped` now; null without a cache that counts.
+fn droppedNow() ?u64 {
+    const nc = names orelse return null;
+    const f = nc.dropped orelse return null;
+    return f(nc.ctx);
+}
+
+/// Whether the directory the walk `w` found its last name in
+/// (`Walked.parent`) is still the entry walks find by its names, so that
+/// the name's entry can be found and removed by it: no change of a name
+/// began in the mount between the walk and `gen` (the change count
+/// before the caller's own change, or now), and no directory's entry went
+/// other than by a change (`names_core.Interface.dropped`). With a change
+/// of the caller's own begun, nothing can be kept in the mount until it
+/// ends, so what is true at its beginning stays true.
+fn parentKept(w: *const Walked, gen: u64) bool {
+    const seen = w.seen orelse return false;
+    return gen == seen and parentFound(w);
+}
+
+/// Whether the entry of the directory the walk `w` found its last name in
+/// is still the cache's (not evicted or replaced since: the names below
+/// it are found by its id), so that the name can be looked for in it.
+/// It may have been taken out by a change since (a rename of a directory
+/// above), which only `parentKept` says.
+fn parentFound(w: *const Walked) bool {
+    if (w.parent == 0) return false;
+    const now = droppedNow() orelse return false;
+    return now == w.dropped;
+}
+
+/// How often a call by a walk's answer was refused (`error.Stale`), and
+/// how often a system call refused so was made by the path at last
+/// (`noteByPath`): what tells that what a walk found is rarely changed
+/// before the call acts on it. Read by tests.
+pub var stale_count: std.atomic.Value(u64) = .init(0);
+pub var by_path_count: std.atomic.Value(u64) = .init(0);
+
+fn stale() error{Stale} {
+    _ = stale_count.fetchAdd(1, .monotonic);
+    return error.Stale;
+}
+
+/// A system call refused (`error.Stale`) as many times as it tries is
+/// made by the path, as before it had a walk's answer: counted.
+pub fn noteByPath() void {
+    _ = by_path_count.fetchAdd(1, .monotonic);
+}
+
+/// What can go wrong with a call by a walk's answer: `Error`, or
+/// `Stale`: the path names something else now than the walk found (a
+/// change of that name came between), and the caller walks it again and
+/// looks again (Linux's `ESTALE` and `LOOKUP_REVAL` within the kernel).
+pub const ChangeError = Error || error{Stale};
+
+/// A call by the path alone, which is never `Stale`.
+fn byPath(r: ChangeError!void) Error!void {
+    r catch |e| switch (e) {
+        error.Stale => unreachable,
+        else => |other| return other,
+    };
+}
+
+/// The mount the walk of `path` ended in, held, found again by its id;
+/// or, without a walk's answer (`walked` null) or if that mount has gone
+/// (then `walked` is made null), the mount `path` is in now (`resolve`).
+fn atFor(path: []const u8, walked: *?*const Walked) ?At {
+    if (walked.*) |w| if (atWalked(path, w)) |at| return at;
+    walked.* = null;
+    return resolve(path);
+}
+
+/// `atFor` for a call that acts on what the walk found: `error.Stale` if
+/// that mount has gone, or the path names something else now
+/// (`stillFound`, as of now).
+fn actOn(path: []const u8, walked: *?*const Walked) ChangeError!At {
+    const given = walked.* != null;
+    const at = atFor(path, walked) orelse return error.NotFound;
+    if (given and walked.* == null or !stillFoundBy(&at, walked.*, at.slot.gen.load(.seq_cst))) {
+        at.done();
+        return stale();
+    }
+    return at;
+}
+
+/// `stillFound`, and true without a walk's answer.
+fn stillFoundBy(at: *const At, w: ?*const Walked, gen: u64) bool {
+    const found = w orelse return true;
+    return stillFound(at, found, gen);
+}
+
+/// Whether the last name of `at.rest` names what the walk `w` found: the
+/// same kind, handle and FIFO number. The mount's change count was `gen`
+/// (before the caller's own change, if it began one, which keeps anything
+/// from being kept meanwhile). Nothing is looked at if no change of a name
+/// began in the mount since the walk (`parentKept`); else the entry of the
+/// name in the directory the walk found it in, if the cache has it, and
+/// the filesystem (by `rest`) if not. Only a change of that name makes it
+/// false: changes of other names in the mount do not.
+///
+/// What it does not see, while the filesystem is given `rest` (FS-52's
+/// second step gives it the directory): a directory above the name
+/// renamed between the walk and the filesystem's own walk of `rest` (the
+/// name's entry moved with it, and says the same), and a change of the
+/// name already in progress when the caller's began (its entry is
+/// removed when it ends).
+noinline fn stillFound(at: *const At, w: *const Walked, gen: u64) bool {
+    const nc = names orelse return true;
+    if (w.kind == .unknown or parentKept(w, gen)) return true;
+    var now: What = .{};
+    if (parentFound(w)) {
+        if (nc.find(nc.ctx, w.parent, lastName(at.rest), at.fs().fold_case, &.{})) |info| {
+            now = .{ .kind = info.kind, .handle = info.handle, .fifo = info.fifo };
+        }
+    }
+    if (now.kind == .unknown) {
+        if (at.rest.len == 1) return w.kind == .directory;
+        whatIn(at.fs(), at.rest, &now, &.{});
+    }
+    return now.kind == w.kind and now.handle == w.handle and now.fifo == w.fifo;
 }
 
 /// The entry kept for `rest` (a path in the filesystem of `at`), if the
@@ -1630,12 +1896,18 @@ pub fn isWritablePath(path: []const u8) bool {
 /// Make an empty file at `path`; `error.Exists` if anything is there.
 /// The node is to be released like one from `lookup`.
 pub fn create(path: []const u8) Error!Node {
-    const at = resolve(path) orelse return error.NotFound;
+    return createWalked(path, null);
+}
+
+/// `create` where the walk of `path` found nothing, as `symlinkWalked`.
+pub fn createWalked(path: []const u8, walked: ?*const Walked) Error!Node {
+    var w = walked;
+    const at = atFor(path, &w) orelse return error.NotFound;
     defer at.done();
     const f = at.fs().create orelse return error.ReadOnly;
     if (at.rest.len == 1) return error.Exists; // a mount point is a directory
-    beginChange(&at);
-    defer endChange(&at);
+    const gen = beginChange(&at);
+    defer endChangeOf(&at, w, gen);
     var node = try f(at.fs().ctx, at.rest);
     node.dev = at.dev();
     return node;
@@ -1643,51 +1915,127 @@ pub fn create(path: []const u8) Error!Node {
 
 /// Make the directory `path`, in the filesystem it falls in.
 pub fn mkdir(path: []const u8) Error!void {
-    const at = resolve(path) orelse return error.NotFound;
+    return mkdirWalked(path, null);
+}
+
+/// `mkdir` where the walk of `path` found nothing, as `symlinkWalked`.
+pub fn mkdirWalked(path: []const u8, walked: ?*const Walked) Error!void {
+    var w = walked;
+    const at = atFor(path, &w) orelse return error.NotFound;
     defer at.done();
-    if (at.rest.len == 1 or isDirectory(path)) return error.Exists;
+    const is_dir = if (w != null and w.?.kind != .unknown) kindBy(path, w) == .directory else isDirectory(path);
+    if (at.rest.len == 1 or is_dir) return error.Exists;
     const f = at.fs().mkdir orelse return error.ReadOnly;
-    beginChange(&at);
-    defer endChange(&at);
+    const gen = beginChange(&at);
+    defer endChangeOf(&at, w, gen);
     return f(at.fs().ctx, at.rest);
 }
 
 /// Remove the file at `path`.
 pub fn unlink(path: []const u8) Error!void {
-    const at = resolve(path) orelse return error.NotFound;
+    return byPath(unlinkWalked(path, null));
+}
+
+/// `unlink` of what the walk of `path` found (`walked`; null: by the
+/// path): in its mount, and refused (`error.Stale`) if the name names
+/// something else once the change has begun (`stillFound`). Its entry in
+/// the cache of names goes by the directory the walk found it in.
+pub fn unlinkWalked(path: []const u8, walked: ?*const Walked) ChangeError!void {
+    var w = walked;
+    const at = atFor(path, &w) orelse return error.NotFound;
     defer at.done();
+    if (w == null and walked != null) return stale();
     if (holdsMount(path)) return error.IsDirectory;
-    const f = at.fs().unlink orelse return if (lookupExists(path) or isLink(path)) error.ReadOnly else if (isDirectory(path)) error.IsDirectory else error.NotFound;
-    beginChange(&at);
-    defer endChange(&at);
+    const f = at.fs().unlink orelse return switch (kindBy(path, w)) {
+        .file, .symlink => error.ReadOnly,
+        .directory => error.IsDirectory,
+        else => error.NotFound,
+    };
+    const gen = beginChange(&at);
+    if (!stillFoundBy(&at, w, gen)) {
+        abandon(&at);
+        return stale();
+    }
+    defer endChangeOf(&at, w, gen);
     return f(at.fs().ctx, at.rest);
 }
 
 /// Remove the empty directory at `path`.
 pub fn rmdir(path: []const u8) Error!void {
-    const at = resolve(path) orelse return error.NotFound;
+    return byPath(rmdirWalked(path, null));
+}
+
+/// `rmdir` of what the walk of `path` found, as `unlinkWalked`.
+pub fn rmdirWalked(path: []const u8, walked: ?*const Walked) ChangeError!void {
+    var w = walked;
+    const at = atFor(path, &w) orelse return error.NotFound;
     defer at.done();
+    if (w == null and walked != null) return stale();
     if (holdsMount(path)) return error.Busy;
-    const f = at.fs().rmdir orelse return if (isDirectory(path)) error.ReadOnly else if (lookupExists(path)) error.NotDirectory else error.NotFound;
-    beginChange(&at);
-    defer endChange(&at);
+    const f = at.fs().rmdir orelse return switch (kindBy(path, w)) {
+        .directory => error.ReadOnly,
+        .file => error.NotDirectory,
+        else => error.NotFound,
+    };
+    const gen = beginChange(&at);
+    if (!stillFoundBy(&at, w, gen)) {
+        abandon(&at);
+        return stale();
+    }
+    defer endChangeOf(&at, w, gen);
     return f(at.fs().ctx, at.rest);
 }
 
 /// Give what is at `old` the name `new`, within one filesystem.
 pub fn rename(old: []const u8, new: []const u8) Error!void {
-    const from = resolve(old) orelse return error.NotFound;
+    return byPath(renameWalked(old, null, new, null));
+}
+
+/// `rename` by what the walks of `old` and `new` found, as
+/// `unlinkWalked`: `error.Stale` if either names something else once the
+/// change has begun.
+pub fn renameWalked(old: []const u8, old_walked: ?*const Walked, new: []const u8, new_walked: ?*const Walked) ChangeError!void {
+    var ow = old_walked;
+    var nw = new_walked;
+    const from = atFor(old, &ow) orelse return error.NotFound;
     defer from.done();
-    const to = resolve(new) orelse return error.NotFound;
+    const to = atFor(new, &nw) orelse return error.NotFound;
     defer to.done();
+    if (ow == null and old_walked != null or nw == null and new_walked != null) return stale();
     if (holdsMount(old) or holdsMount(new)) return error.Busy;
     if (from.fs().ctx != to.fs().ctx or from.skipped() != to.skipped()) return error.CrossDevice;
-    const f = from.fs().rename orelse return if (lookupExists(old) or isDirectory(old) or isLink(old)) error.ReadOnly else error.NotFound;
-    beginChange(&from);
-    defer endChange(&from);
-    if (to.slot != from.slot) beginChange(&to);
-    defer if (to.slot != from.slot) endChange(&to) else forget(&to, to.rest);
+    const f = from.fs().rename orelse return switch (kindBy(old, ow)) {
+        .file, .directory, .symlink => error.ReadOnly,
+        else => error.NotFound,
+    };
+    const two = to.slot != from.slot;
+    const gen = beginChange(&from);
+    const gen_to = if (two) beginChange(&to) else gen;
+    if (!stillFoundBy(&from, ow, gen) or !stillFoundBy(&to, nw, gen_to)) {
+        abandon(&from);
+        if (two) abandon(&to);
+        return stale();
+    }
+    defer endChangeOf(&from, ow, gen);
+    defer if (two) endChangeOf(&to, nw, gen_to) else forgetOf(&to, nw, gen_to);
     return f(from.fs().ctx, from.rest, to.rest);
+}
+
+/// What `path` names, as a change by the walk `w` checks it before it
+/// asks its filesystem: what the walk found, if it could say; else asked
+/// (by the path: `lookupExists`, `isLink`, `isDirectory`, as these calls
+/// asked before there was a walk's answer). Only for the choice of an
+/// error and for `mkdir`'s `error.Exists`: a mount point, and what leads
+/// to one, are directories.
+fn kindBy(path: []const u8, w: ?*const Walked) names_core.Kind {
+    if (w) |found| if (found.kind != .unknown) {
+        if (found.kind == .none and mountBelow(path)) return .directory;
+        return found.kind;
+    };
+    if (lookupExists(path)) return .file;
+    if (isLink(path)) return .symlink;
+    if (isDirectory(path)) return .directory;
+    return .none;
 }
 
 fn lookupExists(path: []const u8) bool {
@@ -1784,9 +2132,62 @@ pub fn readLink(path: []const u8, buf: []u8) ?usize {
         const f = at.fs().readlink orelse return null;
         return f(at.fs().ctx, at.rest, buf);
     }
+    // With no room for the target, still room for a byte: the cache may
+    // keep a link without its target (a walk that did not follow it put
+    // it so), and its length is known only with the target
+    // (`Walk.kept`): asked of the filesystem then.
+    var one: [1]u8 = undefined;
     var a: Answer = undefined;
-    whatAt(&at, buf, &a);
+    whatAt(&at, if (buf.len == 0) &one else buf, &a);
     return if (a.w.kind == .symlink) a.w.target_len else null;
+}
+
+/// `readLink` of the link the walk of `path` found (`walked`): its target
+/// from its entry in the directory the walk found it in, if the cache
+/// keeps it there and that directory is still the one walks find; else
+/// from the filesystem, by the path in the mount the walk ended in.
+/// Nothing is walked again.
+pub fn readLinkWalked(path: []const u8, walked: ?*const Walked, buf: []u8) ?usize {
+    const found = walked orelse return readLink(path, buf);
+    var w = walked;
+    const at = atFor(path, &w) orelse return null;
+    defer at.done();
+    if (at.rest.len == 1) return null; // a mount point is a directory
+    if (w != null and parentFound(found)) {
+        const nc = names.?;
+        if (nc.find(nc.ctx, found.parent, lastName(at.rest), at.fs().fold_case, buf)) |info| {
+            if (info.kind != .symlink) return null;
+            if (info.target_len) |n| return n;
+        }
+    }
+    const n = linkTarget(&at, buf) orelse return null;
+    if (w != null) keepTarget(&at, found, buf[0..@min(n, buf.len)], n);
+    return n;
+}
+
+/// The link `at.rest`, which the walk `w` found, kept in the cache with its
+/// target (`target`, of the whole length `len`), as a walk that follows it
+/// keeps it: by the directory the walk found it in, and only if no change
+/// of a name began in the mount since the walk (`names_core` `insert`).
+noinline fn keepTarget(at: *const At, w: *const Walked, target: []const u8, len: usize) void {
+    const seen = w.seen orelse return;
+    if (!parentFound(w) or target.len != len) return;
+    const nc = names.?;
+    const found: names_core.Found = .{ .kind = .symlink, .handle = w.handle, .fifo = w.fifo, .lower = w.lower, .target = target };
+    _ = nc.insert(nc.ctx, w.parent, lastName(at.rest), at.fs().fold_case, &found, &at.slot.gen, seen);
+}
+
+/// The target of the link `at.rest`, asked of its filesystem; null if it
+/// is no link.
+noinline fn linkTarget(at: *const At, buf: []u8) ?usize {
+    const fs = at.fs();
+    if (fs.what) |f| {
+        var w: What = .{};
+        f(fs.ctx, at.rest, &w, buf);
+        return if (w.kind == .symlink) w.target_len else null;
+    }
+    const f = fs.readlink orelse return null;
+    return f(fs.ctx, at.rest, buf);
 }
 
 /// Whether `path` is a symbolic link.
@@ -1834,10 +2235,11 @@ pub fn followLinksChecked(out: []u8, scratch: []u8, path: []const u8, follow_las
 
 /// What a walk found the path it came to to be (`walk`), for the calls
 /// that come next in the same system call (`kindOfWalked`, `statFile`,
-/// `lookupWalked`), which then walk nothing. It is what the walk saw: to
-/// be used at once, before the caller changes a name itself. It holds
-/// nothing: the mount is found again by its id, and if it has gone, the
-/// path is walked.
+/// `lookupWalked`, and the changes by it: `unlinkWalked` and the rest),
+/// which then walk nothing. It is what the walk saw: to be used at once,
+/// before the caller changes a name itself. It holds nothing: the mount
+/// is found again by its id, and if it has gone, the path is walked (or,
+/// for a change, the call is `error.Stale`).
 pub const Walked = struct {
     /// The id of the mount the path is in; 0: none, nothing is known.
     instance: u64 = 0,
@@ -1851,6 +2253,18 @@ pub const Walked = struct {
     lower: bool = false,
     /// As `Answer.seen`: whether, and until when, `handle` may be used.
     seen: ?u64 = null,
+    /// The directory the last name is in, as the cache of names knows it
+    /// (its entry's id; the mount's id for a name at the mount's root),
+    /// for a call that changes the name (Linux's `LOOKUP_PARENT`): the
+    /// name's entry is looked at and removed by it, with no walk of the
+    /// cache again (`stillFound`, `forgetOf`). 0: not known (no cache,
+    /// the walk asked the filesystem there, or the last name is a mount
+    /// point).
+    parent: u64 = 0,
+    /// The cache's count of directories' entries gone other than by a
+    /// change when the walk began (`names_core.Interface.dropped`):
+    /// `parent` is used only while it has not moved.
+    dropped: u64 = 0,
 };
 
 /// `followLinksChecked`, and what the path it comes to names, in
@@ -1894,8 +2308,12 @@ pub fn walk(out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allow
             // Into the mount at the path so far, if there is one (the
             // name is its root); else the name is looked for in the
             // mount the walk is in, and if it is a link, its target read
-            // into the start of `scratch`.
-            const target_len = (if (st.crossed(out[0..end])) null else st.stepIn(out[st.skipped..end], out[start..end], if (follow) scratch else scratch[0..0], last and walked != null)) orelse {
+            // into the start of `scratch`. At the last name, the
+            // directory it is looked for in is noted (`Walked.parent`),
+            // if the cache knows it and the name is no mount point.
+            const crossed = st.crossed(out[0..end]);
+            if (last) st.last_parent = if (!crossed and st.mode == .cached) st.parent else 0;
+            const target_len = (if (crossed) null else st.stepIn(out[st.skipped..end], out[start..end], if (follow) scratch else scratch[0..0], last and walked != null)) orelse {
                 end += 1;
                 continue;
             };
