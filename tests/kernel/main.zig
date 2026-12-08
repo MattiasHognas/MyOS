@@ -2161,6 +2161,21 @@ fn procMounts() TestError!void {
     try check(code == 0);
 }
 
+/// `select`, `pselect6` and `ppoll` from ring 3: the sets and what is
+/// written back, the waits, their signal masks. Two copies at once;
+/// nothing left behind.
+fn selectProgram() TestError!void {
+    _ = helpers.runProgram("/test/select"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const processes = helpers.processCount();
+    const code = helpers.runProgram("/test/select") orelse return error.Failed;
+    if (code != 0) report("/test/select failed check", code);
+    try check(code == 0);
+    try check(helpers.runPair("/test/select"));
+    try check(helpers.processCount() == processes);
+    try expectFootprint(memory);
+}
+
 /// What `poll` and `epoll` report, as Linux does: hang-ups, `POLLRDHUP` and
 /// errors of pipes and sockets, edges, one-shot watches, taking fewer than
 /// are ready, instances watching instances; two copies at once; nothing
@@ -4196,13 +4211,23 @@ fn scenarioShell() noreturn {
 /// host: `userland install debian` against a copy of an archive the host
 /// serves (`scripts/test-qemu.sh`).
 fn scenarioUserland() noreturn {
-    {
-        const irq = helpers.enableInterrupts();
-        defer helpers.restoreInterrupts(irq);
-        if (!root.kernel.net.stack.configure(3000))
-            panicFmt("userland scenario: no address from QEMU's DHCP server", .{});
-    }
+    if (!addressFromDhcp(1, 3000))
+        panicFmt("userland scenario: no address from QEMU's DHCP server", .{});
     scenarioShell();
+}
+
+/// An address asked of QEMU's DHCP server, as the kernel asks for one at
+/// boot (`netConfigure` in src/main.zig; the test kernel leaves that to
+/// its cases and to the scenarios that need the network): up to `tries`
+/// times, each waited for `ms` milliseconds. Whether one was given.
+fn addressFromDhcp(tries: usize, ms: u64) bool {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    var tried: usize = 0;
+    while (tried < tries) : (tried += 1) {
+        if (root.kernel.net.stack.configure(ms)) return true;
+    }
+    return false;
 }
 
 /// Integration-test scenario "seed": the first boot of a machine with an
@@ -4223,15 +4248,19 @@ fn scenarioUserland() noreturn {
 /// tree with the volume's link (`sysdisk.USERLAND_LINK`), as an install
 /// does. "seed_linked" then has no `userland=` but `-- seed`: the tree
 /// the link names is laid over the root, and `seed` finds it unpacked
-/// and does nothing. `init` starts the shell once, and its status ends
+/// and does nothing. "apt" is the first boot's command line again, on a
+/// disk a first boot left (`seed` finds the tree unpacked), with the
+/// network asked for an address as the kernel does at boot, for
+/// Debian's `apt` to fetch with (the scenario `apt`). `init` starts the
+/// shell once, and its status ends
 /// the run.
-const SeedBoot = enum { first, plain, linked };
+const SeedBoot = enum { first, plain, linked, apt };
 
 fn scenarioSeed(boot: SeedBoot) noreturn {
     const seed = root.kernel.block.seed;
     const sysdisk = root.kernel.fs.sysdisk;
     const cmdline = switch (boot) {
-        .first => root.commandLine(),
+        .first, .apt => root.commandLine(),
         .plain => "state=LABEL=state",
         .linked => "state=LABEL=state -- seed",
     };
@@ -4248,6 +4277,23 @@ fn scenarioSeed(boot: SeedBoot) noreturn {
     serial.puts(std.fmt.bufPrint(&line, "MYOS_SEED_HELD before={d}\n", .{@intFromBool(seed.held())}) catch unreachable);
     root.kernel.stack_probe.arm(); // `-Dstack-probe` only
     _ = helpers.setOthersParked(false);
+    if (boot == .apt) {
+        // The network: apt fetches from the archive. What it came to is
+        // said, and the host's checks say what is wrong without one.
+        _ = addressFromDhcp(5, 4000);
+        var text: [112]u8 = undefined;
+        serial.puts("MYOS_APT_NET ");
+        serial.puts(root.kernel.net.stack.describe(&text));
+        serial.puts("\n");
+        // What a program asked for and did not get, when the host asks
+        // for it (`opt/myos/trace`: "unknown", "errors"): how to find
+        // what a new program still needs.
+        var trace_buf: [32]u8 = undefined;
+        if (fw_cfg.readFile("opt/myos/trace", &trace_buf)) |what| {
+            if (std.mem.indexOf(u8, what, "unknown") != null) helpers.traceUnknownSyscalls(true);
+            if (std.mem.indexOf(u8, what, "errors") != null) helpers.traceFailingSyscalls(true);
+        }
+    }
     // init's arguments as the kernel gives them (`initArgs`), with
     // `--restarts 0` after its name.
     var words: [root.INIT_ARGS_MAX][]const u8 = undefined;
@@ -4599,6 +4645,7 @@ noinline fn pickScenario() void {
     if (std.mem.eql(u8, scenario, "seed")) scenarioSeed(.first);
     if (std.mem.eql(u8, scenario, "seed_plain")) scenarioSeed(.plain);
     if (std.mem.eql(u8, scenario, "seed_linked")) scenarioSeed(.linked);
+    if (std.mem.eql(u8, scenario, "apt")) scenarioSeed(.apt);
     if (std.mem.eql(u8, scenario, "reboot")) scenarioReboot();
     if (std.mem.eql(u8, scenario, "poweroff")) scenarioPowerOff();
     if (std.mem.eql(u8, scenario, "halt")) scenarioHalt();
@@ -4982,6 +5029,7 @@ fn runCases() noreturn {
         .{ .name = "a spurious kernel page fault (stale TLB entry) is retried", .func = spuriousKernelFault },
         .{ .name = "eventfd and epoll: counters, waiting on several descriptors (ring 3)", .func = eventLoop },
         .{ .name = "poll and epoll report hang-ups, edges, one-shot and nested instances as Linux (ring 3)", .func = readinessReports },
+        .{ .name = "select, pselect6 and ppoll: sets, waits, signal masks (ring 3)", .func = selectProgram },
         .{ .name = "EPOLLEXCLUSIVE wakes one worker per connection and loses none; a change wakes only its waiters (ring 3)", .func = wakeups },
         .{ .name = "signals: handlers, masks, faults, alternate stack, EINTR and SA_RESTART (ring 3)", .func = signals, .fxsave = true },
         .{ .name = "interval timers: alarm, setitimer, getitimer, SIGALRM, kept by execve (ring 3)", .func = itimers },

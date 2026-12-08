@@ -121,6 +121,11 @@ const Path = struct {
     /// links were followed: the name `execve` gives a process, as Linux's
     /// `comm` does.
     plain_name: []const u8 = &.{},
+    /// The whole path as the program named it: absolute and plain, no
+    /// link followed, and in a view that moves as the view shows it.
+    /// What a script is told it was run by (`execve`). Empty where it was
+    /// named from a base the view does not show.
+    named: []const u8 = &.{},
     /// The program ended it with a slash: it has to name a directory.
     directory_wanted: bool,
     /// What the walk of the path found it to name in its filesystem
@@ -236,7 +241,7 @@ const Path = struct {
             putPathBuffer(storage);
             return .{ .fail = fail };
         }
-        return .{ .path = .{ .storage = storage, .text = w.text, .plain_name = w.plain_name, .directory_wanted = w.directory_wanted, .walked = w.walked } };
+        return .{ .path = .{ .storage = storage, .text = w.text, .plain_name = w.plain_name, .named = w.named, .directory_wanted = w.directory_wanted, .walked = w.walked } };
     }
 
     /// `fromFollowing`'s walk of a path, in the steps it is made in.
@@ -256,6 +261,7 @@ const Path = struct {
         allowed: ?vfs.Allowed = null,
         text: []const u8 = &.{},
         plain_name: []const u8 = &.{},
+        named: []const u8 = &.{},
         walked: vfs.Walked = .{},
 
         fn rawBuf(w: *const Walking) []u8 {
@@ -278,6 +284,7 @@ const Path = struct {
                 .fail => |e| return e,
             };
             w.plain = given.text;
+            if (given.shown or !kview.isMoving(v)) w.named = given.text;
             w.directory_wanted = given.directory_wanted;
             // A shown path is made the path it is by the walk, which asks
             // the view of that.
@@ -983,7 +990,10 @@ const ExecArgs = struct {
             path = exec.program.?;
         }
         const shown = kview.shownOf(viewNow(), path, given.storage[0 .. abi.PATH_MAX - 1]) orelse given.plain_name;
-        exec.req = .{ .path = path, .shown = shown, .name = given.plain_name, .argv = exec.args.items(), .envp = exec.env.items() };
+        // A script is told the path it was run by, not where its links
+        // led (Debian's `addgroup` is a link to `adduser`, which looks at
+        // the name it is given to know which it is).
+        exec.req = .{ .path = path, .shown = shown, .script = if (given.named.len != 0) given.named else shown, .name = given.plain_name, .argv = exec.args.items(), .envp = exec.env.items() };
         return 0;
     }
 
@@ -1370,6 +1380,10 @@ fn unlinkTry(dirfd: u64, path_ptr: u64, flags: u64, by_path: bool) u64 {
         // A FIFO's name goes, its pipe staying with whoever has it open;
         // a device's node, the device staying.
         .fifo, .socket, .node => if (directory or given.directory_wanted) return err(.NOTDIR),
+        // The resolver's configuration the kernel stands in with: the
+        // filesystem has no file there to take away (`rm -f` before a
+        // real one is written).
+        .generated => |g| return if (g.file == .resolv_conf) err(.NOENT) else err(.PERM),
         // What this kernel itself puts into /proc stays.
         else => return err(.PERM),
     }
@@ -1445,21 +1459,32 @@ fn sysFchmod(fd: u64, mode: u64) u64 {
     }
 }
 
-/// `chmod` and `fchmodat`: the same by path (links followed; a link's own
-/// bits cannot change). `ENOENT`, `EROFS`, `EINVAL` for flags.
+/// `chmod`, `fchmodat` and `fchmodat2`: the same by path (links followed;
+/// a link's own bits cannot change). `fchmodat2` has flags, which is how
+/// the C library's `fchmodat` gets its own: `AT_SYMLINK_NOFOLLOW` (what
+/// is named is not followed if it is a link, and a link is refused,
+/// `EOPNOTSUPP`, as on Linux) and `AT_EMPTY_PATH` (an empty path: the
+/// descriptor itself, as `fchmod`). `ENOENT`, `EROFS`, `EINVAL` for
+/// other flags.
 fn sysChmod(dirfd: u64, path_ptr: u64, mode: u64, flags: u64) u64 {
-    return walkedTries(chmodTry, .{ dirfd, path_ptr, mode, flags });
+    if (flags & ~@as(u64, abi.AT_SYMLINK_NOFOLLOW | abi.AT_EMPTY_PATH) != 0) return err(.INVAL);
+    if (flags & abi.AT_EMPTY_PATH != 0) {
+        var first: [1]u8 = undefined;
+        uaccess.copyFromUser(&first, path_ptr) catch return err(.FAULT);
+        if (first[0] == 0) return sysFchmod(dirfd, mode);
+    }
+    return walkedTries(chmodTry, .{ dirfd, path_ptr, mode, flags & abi.AT_SYMLINK_NOFOLLOW != 0 });
 }
 
-fn chmodTry(dirfd: u64, path_ptr: u64, mode: u64, flags: u64, by_path: bool) u64 {
-    if (flags != 0) return err(.INVAL);
-    var given = switch (Path.from(dirfd, path_ptr)) {
+fn chmodTry(dirfd: u64, path_ptr: u64, mode: u64, no_follow: bool, by_path: bool) u64 {
+    var given = switch (Path.fromFollowing(dirfd, path_ptr, !no_follow)) {
         .path => |p| p,
         .fail => |e| return e,
     };
     defer given.deinit();
     const what = namedTry(&given, by_path);
     if (what == .none) return missing(given.text);
+    if (what == .symlink) return err(.OPNOTSUPP);
     vfs.setModeWalked(given.text, answerOf(&given, by_path), @truncate(mode & 0o7777)) catch |e| return changeError(e);
     kinotify.notify(given.text, kinotify.IN.ATTRIB, 0, what == .directory);
     return 0;
@@ -2135,7 +2160,11 @@ fn sysOpenAt(dirfd: u64, ptr: u64, flags: u64, mode: u64) u64 {
 noinline fn openNamed(given: *const Path, flags: u64, mode: u64) u64 {
     const path = given.text;
     const p = thread.current().process orelse return err(.BADF);
-    const what = namedWalked(given);
+    var what = namedWalked(given);
+    // The resolver's configuration the kernel stands in with where the
+    // filesystem has none (`named`) gives way to a real one: `O_CREAT`
+    // makes the file, as if nothing were there.
+    if (flags & abi.O.CREAT != 0 and what == .generated and what.generated.file == .resolv_conf) what = .none;
     const directory_wanted = given.directory_wanted or flags & abi.O.DIRECTORY != 0;
     var opened: OpenFile = .{};
     const access = flags & abi.O.ACCMODE;
@@ -2709,6 +2738,18 @@ fn namedBy(path: []const u8, walked: ?*const vfs.Walked) Named {
     return if (fs_kind.kind == .directory or fs_kind.mount_below) .directory else .none;
 }
 
+/// Whether a name that is to be made is taken: by anything but the
+/// resolver's configuration the kernel stands in with where the
+/// filesystem has none, which gives way to a real file or a link
+/// (`open` with `O_CREAT`, `symlink`, `link`, `rename` onto it).
+fn nameTaken(what: Named) bool {
+    return switch (what) {
+        .none => false,
+        .generated => |g| g.file != .resolv_conf,
+        else => true,
+    };
+}
+
 /// The error for `path` (absolute), which names nothing: `ENOTDIR` if a
 /// directory it goes through is a file (`/etc/motd/x`), `ENOENT`
 /// otherwise, as on Linux.
@@ -2976,6 +3017,88 @@ fn sysFadvise(fd: u64, advice: u64) u64 {
     return if (advice <= 5) 0 else err(.INVAL); // NORMAL, RANDOM, SEQUENTIAL, WILLNEED, DONTNEED, NOREUSE
 }
 
+/// `sync_file_range`: the pages of a part of a file sent on their way to
+/// the medium, which `dpkg` asks for every file it unpacks, before the
+/// `fsync` that makes them safe. `SYNC_FILE_RANGE_WRITE` with
+/// `SYNC_FILE_RANGE_WAIT_AFTER` writes what the file has in the cache
+/// and waits for it (the whole file, not the range alone: more than was
+/// asked, never less). `SYNC_FILE_RANGE_WRITE` alone starts nothing
+/// here: the cache writes back by its own clock and thresholds
+/// (`docs/persistence.md`), and the call promises nothing a program
+/// could see. As on Linux it says nothing of the file's length or where
+/// its blocks are: only `fsync` does. `EINVAL` for other flags, a
+/// negative offset or length or a range past what an offset can be,
+/// `ESPIPE` for what is no file, directory or disk, `EBADF`.
+fn sysSyncFileRange(fd: u64, offset: u64, nbytes: u64, flags: u64) u64 {
+    if (flags & ~@as(u64, abi.SYNC_FILE_RANGE.WAIT_BEFORE | abi.SYNC_FILE_RANGE.WRITE | abi.SYNC_FILE_RANGE.WAIT_AFTER) != 0) return err(.INVAL);
+    const from: i64 = @bitCast(offset);
+    const len: i64 = @bitCast(nbytes);
+    if (from < 0 or len < 0 or from > std.math.maxInt(i64) - len) return err(.INVAL);
+    const of = getFile(fd) orelse return err(.BADF);
+    defer putFile(of);
+    switch (of.kind) {
+        .file => {},
+        .directory => return 0,
+        else => return err(.SPIPE),
+    }
+    const both = abi.SYNC_FILE_RANGE.WRITE | abi.SYNC_FILE_RANGE.WAIT_AFTER;
+    if (flags & both == both) vfs.sync(&of.node, true) catch |e| return vfsError(e);
+    return 0;
+}
+
+/// The extended-attribute calls (`setxattr`, `getxattr`, `listxattr`,
+/// `removexattr`, and their `l` and `f` forms): no filesystem here keeps
+/// extended attributes, and each answers as Linux does for such a one
+/// (FAT, say): a list is empty (0), and an attribute can be neither
+/// read, set nor removed (`EOPNOTSUPP`), which `ls -l`, `cp -a`, `tar`
+/// and `dpkg` take as "none here". What is named is looked up first:
+/// `ENOENT`, `ENOTDIR`, `EBADF`; an attribute's name must be 1 to 255
+/// bytes (`ERANGE`), `EFAULT`; `EINVAL` for flags of `setxattr` other
+/// than `XATTR_CREATE` and `XATTR_REPLACE`.
+fn sysXattr(number: u64, f: *const arch.Frame) u64 {
+    const Op = enum { set, get, list, remove };
+    const op: Op, const target: enum { path, link, fd } = switch (number) {
+        Sys.setxattr => .{ .set, .path },
+        Sys.lsetxattr => .{ .set, .link },
+        Sys.fsetxattr => .{ .set, .fd },
+        Sys.getxattr => .{ .get, .path },
+        Sys.lgetxattr => .{ .get, .link },
+        Sys.fgetxattr => .{ .get, .fd },
+        Sys.listxattr => .{ .list, .path },
+        Sys.llistxattr => .{ .list, .link },
+        Sys.flistxattr => .{ .list, .fd },
+        Sys.removexattr => .{ .remove, .path },
+        Sys.lremovexattr => .{ .remove, .link },
+        Sys.fremovexattr => .{ .remove, .fd },
+        else => unreachable,
+    };
+    if (target == .fd) {
+        const of = getFile(f.rdi) orelse return err(.BADF);
+        putFile(of);
+    } else {
+        const e = xattrNamed(f.rdi, target == .path);
+        if (e != 0) return e;
+    }
+    if (op == .list) return 0;
+    // The attribute's name: 1 to 255 bytes (`XATTR_NAME_MAX`).
+    var name: [abi.XATTR.NAME_MAX + 1]u8 = undefined;
+    const len = uaccess.copyStringFromUser(&name, f.rsi) catch |e| return err(if (e == error.Fault) .FAULT else .RANGE);
+    if (len == 0) return err(.RANGE);
+    if (op == .set and f.r8 & ~@as(u64, abi.XATTR.CREATE | abi.XATTR.REPLACE) != 0) return err(.INVAL);
+    return err(.OPNOTSUPP);
+}
+
+/// Whether the path at `path_ptr` names something (links followed if
+/// `follow`): 0, or the error.
+noinline fn xattrNamed(path_ptr: u64, follow: bool) u64 {
+    var given = switch (Path.fromFollowing(CWD, path_ptr, follow)) {
+        .path => |p| p,
+        .fail => |e| return e,
+    };
+    defer given.deinit();
+    return if (namedTry(&given, true) == .none) missing(given.text) else 0;
+}
+
 /// Write `data` from the kernel to `of` (a file at `at`, or its offset; a
 /// pipe; the console; /dev/null): what `sendfile` and `copy_file_range`
 /// write with. Returns the bytes written or an error value.
@@ -3142,7 +3265,7 @@ fn sysSymlink(target_ptr: u64, dirfd: u64, path_ptr: u64) u64 {
         .fail => |e| return e,
     };
     defer given.deinit();
-    if (namedWalked(&given) != .none) return err(.EXIST);
+    if (nameTaken(namedWalked(&given))) return err(.EXIST);
     vfs.symlinkWalked(given.text, &given.walked, target) catch |e| return vfsError(e);
     kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
     return 0;
@@ -3176,7 +3299,7 @@ fn linkTry(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u6
         .directory, .fifo, .socket, .node, .symlink => return err(.PERM),
         else => return err(.XDEV), // what the kernel itself provides
     }
-    if (namedTry(&new, by_path) != .none) return err(.EXIST);
+    if (nameTaken(namedTry(&new, by_path))) return err(.EXIST);
     vfs.linkWalked(old.text, answerOf(&old, by_path), new.text, answerOf(&new, by_path)) catch |e| return switch (e) {
         error.Invalid => err(.PERM),
         else => changeError(e),
@@ -4196,9 +4319,197 @@ fn sysSigAltStack(new_ptr: u64, old_ptr: u64) u64 {
 /// 0: nothing here becomes ready later. `EINVAL` for more descriptors than
 /// a process can have open, `EFAULT`.
 fn sysPoll(fds: u64, count: u64, timeout_ms: u64) u64 {
-    if (count > proc.MAX_FILES) return err(.INVAL);
     const timeout: i32 = @truncate(@as(i64, @bitCast(timeout_ms)));
-    const deadline: ?u64 = if (timeout < 0) null else deadlineAfter(timer.msToTicks(@intCast(timeout)));
+    return pollUntil(fds, count, if (timeout < 0) null else deadlineAfter(timer.msToTicks(@intCast(timeout))));
+}
+
+/// The tick a wait given as a `timespec` or a `timeval` ends at (`sec`
+/// and `frac`, with `unit` fractions in a second); null for a time that
+/// is none (negative, or a fraction of a second or more: `EINVAL`).
+fn deadlineIn(sec: i64, frac: i64, unit: i64) ?u64 {
+    if (sec < 0 or frac < 0 or frac >= unit) return null;
+    const hz: i64 = timer.HZ;
+    const ticks = @min(sec, 1 << 40) * hz + @divTrunc(frac * hz + unit - 1, unit);
+    return deadlineAfter(@intCast(ticks));
+}
+
+/// What is left until the tick `deadline`, as a `timespec` or a
+/// `timeval` (`unit` fractions in a second): what `select`, `pselect6`
+/// and `ppoll` write back over the time they were given, as Linux does.
+fn leftUntil(deadline: u64, unit: i64) abi.TimeSpec {
+    const now = timer.now();
+    const ticks: i64 = if (deadline > now) @intCast(deadline - now) else 0;
+    const hz: i64 = timer.HZ;
+    return .{ .sec = @divTrunc(ticks, hz), .nsec = @rem(ticks, hz) * @divExact(unit, hz) };
+}
+
+/// The signals `ppoll` and `pselect6` have blocked while they wait,
+/// instead of the thread's own (`epoll_pwait`'s way): `begin` puts the
+/// mask at `ptr` in place (nothing for a null one), `end` the thread's
+/// own back, unless a handler is about to run, whose frame takes it
+/// (`signal.zig`).
+const WaitMask = struct {
+    set: bool = false,
+
+    fn begin(ptr: u64, size: u64) error{ Invalid, Fault }!WaitMask {
+        if (ptr == 0) return .{};
+        if (size != abi.SIGSET_SIZE) return error.Invalid;
+        const mask = fromUser(u64, ptr) orelse return error.Fault;
+        const t = thread.current();
+        t.signal_saved_mask = t.signal_mask;
+        t.signal_mask = mask & ~signal.UNBLOCKABLE;
+        return .{ .set = true };
+    }
+
+    fn end(self: WaitMask) void {
+        if (!self.set) return;
+        const t = thread.current();
+        if (!signal.pending(t)) {
+            if (t.signal_saved_mask) |m| t.signal_mask = m;
+            t.signal_saved_mask = null;
+        }
+    }
+};
+
+/// `ppoll`: `poll` with its wait as a `timespec` (null: for ever), which
+/// is written back as what was left of it, and with the signals of
+/// `sigmask` blocked while it waits instead of the thread's own.
+/// `EINVAL` for a time that is none or a mask of another size, `EFAULT`.
+fn sysPpoll(f: *const arch.Frame) u64 {
+    var deadline: ?u64 = null;
+    if (f.rdx != 0) {
+        const ts = fromUser(abi.TimeSpec, f.rdx) orelse return err(.FAULT);
+        deadline = deadlineIn(ts.sec, ts.nsec, 1_000_000_000) orelse return err(.INVAL);
+    }
+    const mask = WaitMask.begin(f.r10, f.r8) catch |e| return err(if (e == error.Fault) .FAULT else .INVAL);
+    defer mask.end();
+    const result = pollUntil(f.rdi, f.rsi, deadline);
+    // What was left of the wait (a time that cannot be written is left
+    // as it was, as on Linux).
+    if (deadline) |d| _ = toUser(f.rdx, leftUntil(d, 1_000_000_000));
+    return result;
+}
+
+/// `select`: its wait is a `timeval` (null: for ever), written back as
+/// what was left of it.
+fn sysSelect(f: *const arch.Frame) u64 {
+    var deadline: ?u64 = null;
+    if (f.r8 != 0) {
+        const tv = fromUser(abi.TimeVal, f.r8) orelse return err(.FAULT);
+        deadline = deadlineIn(tv.sec, tv.usec, 1_000_000) orelse return err(.INVAL);
+    }
+    const result = selectUntil(f.rdi, .{ f.rsi, f.rdx, f.r10 }, deadline);
+    if (deadline) |d| {
+        const left = leftUntil(d, 1_000_000);
+        _ = toUser(f.r8, abi.TimeVal{ .sec = left.sec, .usec = left.nsec });
+    }
+    return result;
+}
+
+/// `pselect6`: `select` with its wait as a `timespec`, and with the
+/// signals of a mask blocked while it waits instead of the thread's
+/// own; the sixth argument points at the mask's address and its size
+/// (null: no mask).
+fn sysPselect6(f: *const arch.Frame) u64 {
+    var deadline: ?u64 = null;
+    if (f.r8 != 0) {
+        const ts = fromUser(abi.TimeSpec, f.r8) orelse return err(.FAULT);
+        deadline = deadlineIn(ts.sec, ts.nsec, 1_000_000_000) orelse return err(.INVAL);
+    }
+    var sig: [2]u64 = .{ 0, 0 };
+    if (f.r9 != 0) sig = fromUser([2]u64, f.r9) orelse return err(.FAULT);
+    const mask = WaitMask.begin(sig[0], sig[1]) catch |e| return err(if (e == error.Fault) .FAULT else .INVAL);
+    defer mask.end();
+    const result = selectUntil(f.rdi, .{ f.rsi, f.rdx, f.r10 }, deadline);
+    if (deadline) |d| _ = toUser(f.r8, leftUntil(d, 1_000_000_000));
+    return result;
+}
+
+/// `select` and `pselect6` until the tick `deadline` (null: for ever):
+/// which of the descriptors below `nfds` named in the three sets at
+/// `sets` (to read, to write, with something exceptional; each a null
+/// address or a bitmap of `nfds` bits in 64-bit words) are ready, as
+/// `poll` has it: readable with data, an end of file, a hang-up or an
+/// error; writable with room or an error; nothing here is exceptional.
+/// The sets are written back with only the ready ones, and their number
+/// (a descriptor counted in each set it is ready in) returned; 0, and
+/// empty sets, when the time ran out. A wait that a signal ends leaves
+/// the sets as they were. `EBADF` for a descriptor in a set that is not
+/// open, `EINVAL` for a negative `nfds` (more than a process can have
+/// open is as many as it can), `ENOMEM`, `EFAULT`.
+fn selectUntil(nfds: u64, sets: [3]u64, deadline: ?u64) u64 {
+    const asked: i32 = @truncate(@as(i64, @bitCast(nfds)));
+    if (asked < 0) return err(.INVAL);
+    const n: usize = @min(@as(usize, @intCast(asked)), proc.MAX_FILES);
+    const words = (n + 63) / 64;
+    // What was asked and what is ready, three sets each: in place for a
+    // word (the first 64 descriptors: nearly every caller), else from
+    // the heap.
+    var small: [6]u64 = undefined;
+    const bits: []u64 = if (words <= 1) &small else heap.allocator.alloc(u64, 6 * words) catch return err(.NOMEM);
+    defer if (words > 1) heap.allocator.free(bits);
+    const want = bits[0 .. 3 * words];
+    const got = bits[3 * words ..][0 .. 3 * words];
+    var watched: usize = 0;
+    for (sets, 0..) |at, s| {
+        const set = want[s * words ..][0..words];
+        @memset(set, 0);
+        if (at == 0 or words == 0) continue;
+        uaccess.copyFromUser(std.mem.sliceAsBytes(set), at) catch return err(.FAULT);
+        // (Bits from `nfds` up in the last word are not looked at.)
+        if (n % 64 != 0) set[words - 1] &= (@as(u64, 1) << @intCast(n % 64)) - 1;
+        for (set) |w| watched += @popCount(w);
+    }
+    // What makes a descriptor ready in each set (Linux's POLLIN_SET,
+    // POLLOUT_SET and POLLEX_SET).
+    const in_bits: i16 = abi.POLL.IN | abi.POLL.RDNORM;
+    const out_bits: i16 = abi.POLL.OUT | abi.POLL.WRNORM;
+    const ready_for = [3]i16{ in_bits | abi.POLL.HUP | abi.POLL.ERR, out_bits | abi.POLL.ERR, abi.POLL.PRI };
+    var waiter = readiness.Waiter.init();
+    var hooks: Hooks = .{};
+    defer hooks.release();
+    hooks.reserve(watched) catch return err(.NOMEM);
+    var first = true;
+    while (true) {
+        waiter.arm(); // before looking: a change after it ends the wait
+        @memset(got, 0);
+        var ready: u64 = 0;
+        for (0..n) |fd| {
+            const word = fd / 64;
+            const bit = @as(u64, 1) << @intCast(fd % 64);
+            var events: i16 = 0;
+            if (want[word] & bit != 0) events |= in_bits;
+            if (want[words + word] & bit != 0) events |= out_bits;
+            if (want[2 * words + word] & bit != 0) events |= abi.POLL.PRI;
+            if (events == 0) continue;
+            const of = getFile(fd) orelse return err(.BADF);
+            defer putFile(of);
+            if (lacks(fd, "poll")) return err(.BADF); // as if not open: nothing to wait for through it
+            if (first) hooks.add(of, &waiter); // before its state is looked at
+            const state = pollState(of, events);
+            for (ready_for, 0..) |mask, s| {
+                if (want[s * words + word] & bit != 0 and state & mask != 0) {
+                    got[s * words + word] |= bit;
+                    ready += 1;
+                }
+            }
+        }
+        first = false;
+        const outcome: readiness.Outcome = if (ready != 0) .changed else readiness.wait(&waiter, deadline);
+        if (ready == 0 and outcome == .changed) continue;
+        if (outcome == .interrupted) return err(.INTR);
+        // Ready, or out of time: the sets with the ready ones only.
+        for (sets, 0..) |at, s| {
+            if (at == 0 or words == 0) continue;
+            uaccess.copyToUser(at, std.mem.sliceAsBytes(got[s * words ..][0..words])) catch return err(.FAULT);
+        }
+        return ready;
+    }
+}
+
+/// `poll` and `ppoll` until the tick `deadline` (null: for ever).
+fn pollUntil(fds: u64, count: u64, deadline: ?u64) u64 {
+    if (count > proc.MAX_FILES) return err(.INVAL);
     // Hooked to each object it watches (`readiness.zig`), on the first
     // look, as Linux's poll: only their changes wake it.
     var waiter = readiness.Waiter.init();
@@ -7733,6 +8044,7 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.fchmod => sysFchmod(f.rdi, f.rsi),
         Sys.chmod => sysChmod(CWD, f.rdi, f.rsi, 0),
         Sys.fchmodat => sysChmod(f.rdi, f.rsi, f.rdx, 0),
+        Sys.fchmodat2 => sysChmod(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.umask => sysUmask(f.rdi),
         Sys.chown => sysChown(CWD, f.rdi, f.rsi, f.rdx, 0, true),
         Sys.lchown => sysChown(CWD, f.rdi, f.rsi, f.rdx, 0, false),
@@ -7833,6 +8145,8 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.utimensat => sysUtimensat(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.fallocate => sysFallocate(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.fadvise64 => sysFadvise(f.rdi, f.r10),
+        Sys.sync_file_range => sysSyncFileRange(f.rdi, f.rsi, f.rdx, f.r10),
+        Sys.setxattr, Sys.lsetxattr, Sys.fsetxattr, Sys.getxattr, Sys.lgetxattr, Sys.fgetxattr, Sys.listxattr, Sys.llistxattr, Sys.flistxattr, Sys.removexattr, Sys.lremovexattr, Sys.fremovexattr => sysXattr(f.rax, f),
         Sys.sendfile => sysSendfile(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.copy_file_range => sysCopyFileRange(f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9),
         Sys.getrusage => sysGetrusage(f.rdi, f.rsi),
@@ -7908,6 +8222,9 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.rt_sigsuspend => sysSigSuspend(f.rdi, f.rsi),
         Sys.pause => sysSigSuspend(0, abi.SIGSET_SIZE),
         Sys.poll => sysPoll(f.rdi, f.rsi, f.rdx),
+        Sys.ppoll => sysPpoll(f),
+        Sys.select => sysSelect(f),
+        Sys.pselect6 => sysPselect6(f),
         Sys.rt_sigaction => sysSigAction(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.rt_sigprocmask => sysSigProcMask(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.sigaltstack => sysSigAltStack(f.rdi, f.rsi),

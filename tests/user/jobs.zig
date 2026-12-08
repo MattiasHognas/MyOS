@@ -314,6 +314,40 @@ pub fn main() noreturn {
     }
     expect(wait4(j, &status, 0) == j and status == 0, 66);
 
+    // --- A group lasts until its last process is waited for: the first
+    // program of a pipeline may have ended when the shell puts the second
+    // in its group and gives that group the terminal (`echo x | less`).
+    {
+        const leader = lib.syscall(Sys.fork, 0, 0, 0);
+        if (leader == 0) {
+            _ = lib.syscall(Sys.setpgid, 0, 0, 0);
+            lib.exit(0);
+        }
+        var tries: usize = 0;
+        while (state(leader) != 'Z' and tries < 2000) : (tries += 1) sleepMs(1);
+        expect(state(leader) == 'Z', 67);
+        // The shell's own `setpgid` of the child that has ended: no error.
+        expect(lib.syscall(Sys.setpgid, leader, leader, 0) == 0, 68);
+        const second = lib.syscall(Sys.fork, 0, 0, 0);
+        if (second == 0) {
+            if (sigaction(SIGTTOU, SIG_IGN, 0) != 0) lib.exit(1);
+            if (lib.syscall(Sys.setpgid, 0, leader, 0) != 0) lib.exit(2);
+            if (lib.syscall(Sys.getpgid, 0, 0, 0) != leader) lib.exit(3);
+            const group: i32 = @intCast(leader);
+            if (lib.syscall(Sys.ioctl, 0, TIOCSPGRP, @intFromPtr(&group)) != 0) lib.exit(4);
+            var now: i32 = 0;
+            if (lib.syscall(Sys.ioctl, 0, abi.TIOC.TIOCGPGRP, @intFromPtr(&now)) != 0 or now != group) lib.exit(5);
+            // And back to the parent's, as a shell does when its job ends.
+            lib.exit(if (lib.syscall(Sys.ioctl, 0, TIOCSPGRP, @intFromPtr(&my_group)) == 0) 0 else 6);
+        }
+        expect(wait4(second, &status, 0) == second and status == 0, 69);
+        expect(wait4(leader, &status, 0) == leader and status == 0, 79);
+        // Waited for, both: the group is gone.
+        const late = lib.syscall(Sys.fork, 0, 0, 0);
+        if (late == 0) lib.exit(if (lib.syscall(Sys.setpgid, 0, leader, 0) == lib.err(.PERM)) 0 else 1);
+        expect(wait4(late, &status, 0) == late and status == 0, 80);
+    }
+
     // --- SIGWINCH: a new window size is told to the foreground (this
     // group, as no shell has set one), the same size again is not.
     {

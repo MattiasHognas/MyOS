@@ -1127,9 +1127,23 @@ var foreground_group: u64 = 0;
 pub fn setForegroundGroup(pgid: u64) enum { ok, no_such } {
     const held = tree_lock.acquire();
     defer tree_lock.release(held);
-    if (pgid != 0 and !groupExistsLocked(pgid)) return .no_such;
+    if (pgid != 0 and !groupNamedLocked(pgid, null)) return .no_such;
     foreground_group = pgid;
     return .ok;
+}
+
+/// Whether `pgid` names a process group (of the session `sid`, if
+/// given): one with a process that has not been waited for, ended or
+/// not. A group lasts as long as that, as on Linux, so a shell can put
+/// the second program of a pipeline in the group of the first, and give
+/// that group the terminal, when the first has ended already (`echo x |
+/// less`).
+fn groupNamedLocked(pgid: u64, sid: ?u64) bool {
+    var q = all_processes;
+    while (q) |p| : (q = p.all_next) {
+        if (p.pgid == pgid and (sid == null or p.sid == sid.?)) return true;
+    }
+    return false;
 }
 
 /// The terminal's foreground group (0: none).
@@ -1139,6 +1153,7 @@ pub fn foregroundGroup() u64 {
     return foreground_group;
 }
 
+/// Whether the group `pgid` has a process that has not ended.
 fn groupExistsLocked(pgid: u64) bool {
     var q = all_processes;
     while (q) |p| : (q = p.all_next) {
@@ -1188,7 +1203,9 @@ pub fn setGroup(pid: u64, pgid: u64) GroupError!void {
     const target = if (pid == 0 or pid == me.pid) me else blk: {
         var c = me.first_child;
         while (c) |child| : (c = child.next_sibling) {
-            if (child.pid == pid and child.exit_code == null) break :blk child;
+            // (One that has ended and is not waited for is still a
+            // child with a group: as on Linux, no error.)
+            if (child.pid == pid) break :blk child;
         }
         return error.NoSuchProcess;
     };
@@ -1196,13 +1213,9 @@ pub fn setGroup(pid: u64, pgid: u64) GroupError!void {
     if (target.pid == target.sid) return error.NotPermitted; // a session leader
     const want = if (pgid == 0) target.pid else pgid;
     if (want != target.pid) {
-        // An existing group of the same session.
-        var found = false;
-        var q = all_processes;
-        while (q) |p| : (q = p.all_next) {
-            if (p.pgid == want and p.sid == me.sid and p.exit_code == null) found = true;
-        }
-        if (!found) return error.NotPermitted;
+        // An existing group of the same session (one whose only
+        // processes have ended and are not waited for yet is one).
+        if (!groupNamedLocked(want, me.sid)) return error.NotPermitted;
     }
     target.pgid = want;
 }
@@ -1339,14 +1352,9 @@ pub fn setPtyForeground(t: *pty.Pty, pgid: u64) enum { ok, not_controlling, no_s
     const held = tree_lock.acquire();
     defer tree_lock.release(held);
     if (me.ctty != t or t.session != me.sid) return .not_controlling;
-    var q = all_processes;
-    while (q) |p| : (q = p.all_next) {
-        if (p.pgid == pgid and p.sid == me.sid and p.exit_code == null) {
-            t.foreground = pgid;
-            return .ok;
-        }
-    }
-    return .no_such;
+    if (!groupNamedLocked(pgid, me.sid)) return .no_such;
+    t.foreground = pgid;
+    return .ok;
 }
 
 /// The caller's controlling pseudo-terminal, with a reference for an open
@@ -2640,6 +2648,10 @@ pub const Exec = struct {
     path: []const u8,
     /// `path` as the process's view shows it (`view.zig`).
     shown: []const u8,
+    /// The path a script is told it is: as the program named it, before
+    /// its links were followed, absolute (Linux gives the program's own
+    /// string, relative or not); `shown` where that cannot be said.
+    script: []const u8,
     /// The last part of the path as the program gave it (Linux's `comm`).
     name: []const u8,
     argv: []const []const u8,
@@ -2674,7 +2686,7 @@ pub const Exec = struct {
 pub fn execve(frame: *arch_syscall.Frame, req: *const Exec) ExecError!void {
     var files: ExecFiles = .{};
     defer files.deinit();
-    try files.readProgramAt(req.path, req.shown, req.argv);
+    try files.readProgramAt(req.path, req.script, req.argv);
     try files.readInterpreter();
     return loadAndRun(frame, &files, req);
 }
@@ -2688,7 +2700,7 @@ const ExecFiles = struct {
     /// Read the program at `path`. A script (`#!interpreter [argument]`
     /// on its first line, at most 256 bytes) is read as its interpreter,
     /// whose arguments are the interpreter, the argument if there is one,
-    /// the script's path as the view shows it (`shown`), and then `argv`
+    /// the script's path as it was named (`shown`: `Exec.script`), and then `argv`
     /// from its second on, as on Linux. `path` is walked already
     /// (`execve`).
     noinline fn readProgramAt(files: *ExecFiles, path: []const u8, shown: []const u8, argv: []const []const u8) ExecError!void {

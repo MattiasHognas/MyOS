@@ -201,6 +201,12 @@ pub fn main() noreturn {
         var conf_st: abi.Stat = undefined;
         expect(lib.syscall(Sys.stat, @intFromPtr("/etc/resolv.conf"), @intFromPtr(&conf_st), 0) == 0 and conf_st.mode & S.IFMT == S.IFREG, 127);
         expect(lib.close(conf) == 0, 128);
+        // It stands in for a file, and is none: a file or a link is made
+        // in its place where the tree can be written (here the image
+        // cannot: `EROFS`, not `EEXIST`), and there is nothing to remove.
+        expect(lib.syscall(Sys.open, @intFromPtr("/etc/resolv.conf"), abi.O.WRONLY | abi.O.CREAT | abi.O.EXCL, 0o644) == lib.err(.ROFS), 258);
+        expect(lib.syscall(Sys.symlink, @intFromPtr("/run/resolv.conf"), @intFromPtr("/etc/resolv.conf"), 0) == lib.err(.ROFS), 259);
+        expect(lib.syscall(Sys.unlink, @intFromPtr("/etc/resolv.conf"), 0, 0) == lib.err(.NOENT), 260);
     }
     expect(lib.syscall(Sys.getdents64, etc, 8, 4096) == lib.err(.INVAL) or lib.syscall(Sys.getdents64, etc, 8, 4096) == 0, 122);
     expect(lib.syscall(Sys.getdents64, 99, bufp, 64) == lib.err(.BADF), 123);

@@ -1,0 +1,36 @@
+# Typed in the "apt" scenario's second boot (scripts/test-qemu.sh), in
+# Debian's shell, on the disk a first boot unpacked the seed onto, with
+# the network up: Debian's own dpkg and apt, as they are. The packages
+# the seed brought are configured and nothing is amiss; the package lists
+# come from the pinned snapshot over HTTP; packages are fetched, checked
+# against the archive's signature, unpacked and configured (their
+# libraries, ca-certificates' and adduser's scripts); the programs they
+# brought run (a pipeline into a pager, a listing, a fetch over HTTP and
+# one over TLS with the certificates just installed, a group made by
+`addgroup`, which is `adduser` under another name); a package with a
+# service and what it brings (`openssh-server`: systemd and dbus, whose
+# scripts make users with systemd's own tools) and one with many files
+# (`git`) are installed and run; the C library
+# itself is installed again under the programs that use it; a package is
+# removed; and dpkg finds nothing half done. Each line is typed when the
+# prompt is there; what a command says goes to a file where it is long.
+dpkg --configure -a; echo configure=$?
+dpkg --audit; echo audit=$?
+apt-get update -qq; echo update=$?
+apt-cache policy less | grep Candidate
+apt-get install -y -qq less tree curl adduser >/tmp/install.log 2>&1; echo install=$?
+echo a line through the pager | less -FX
+tree --noreport /etc/apt/apt.conf.d
+curl -sSL -o /dev/null -w 'curl-http=%{http_code}' $(cut -d' ' -f2 /etc/apt/sources.list)/dists/trixie/Release; echo
+curl -sS -o /dev/null -w 'curl-tls=%{http_code}' https://deb.debian.org/debian/dists/trixie/Release; echo
+addgroup --system --quiet aptcase; getent group aptcase | cut -d: -f1
+apt-get install -y -qq openssh-server git >/tmp/service.log 2>&1; echo install-service=$?
+getent passwd sshd | cut -d: -f1; getent group systemd-journal | cut -d: -f1
+ssh -V 2>&1 | cut -d_ -f1; git --version | cut -d' ' -f1-2
+apt-get install -y -qq --reinstall libc6 >/tmp/libc6.log 2>&1; echo reinstall-libc6=$?
+dpkg -r tree >/tmp/remove.log 2>&1; echo remove=$?
+ls /usr/bin/tree
+dpkg --audit; echo audit-after=$?
+echo installed-packages $(dpkg -l | grep -c '^ii')
+sync
+exit

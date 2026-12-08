@@ -1,0 +1,4 @@
+# Typed in the "apt" scenario's first boot (scripts/test-qemu.sh): the
+# seed is unpacked onto the empty state volume before the shell, as in
+# the "seed" scenario's first boot, and nothing else is done.
+exit

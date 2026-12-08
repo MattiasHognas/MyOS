@@ -101,7 +101,12 @@ fn child(args: []const [*:0]const u8) noreturn {
     if (eql(mode, "scriptarg")) {
         // From `#!/test/exec scriptarg`: the interpreter, its argument,
         // the script, then the caller's arguments from the second.
-        if (args.len != 4 or !eql(args[0], "/test/exec") or !std.mem.startsWith(u8, std.mem.span(args[2]), "/tmp/exec-script-") or !eql(args[3], "more")) lib.exit(70);
+        // The script is named as it was run: through a link to it, by
+        // the link's path, not the file's ("linked").
+        if (args.len != 4 or !eql(args[0], "/test/exec")) lib.exit(70);
+        const by_link = eql(args[3], "linked");
+        if (!by_link and !eql(args[3], "more")) lib.exit(71);
+        if (!std.mem.startsWith(u8, std.mem.span(args[2]), if (by_link) "/tmp/exec-link-" else "/tmp/exec-script-")) lib.exit(72);
         lib.exit(44);
     }
     if (eql(mode, "threads")) lib.exit(45);
@@ -193,6 +198,25 @@ pub fn main() noreturn {
         lib.exit(102);
     }
     expect(wait4(spid, &status) == spid and exitCode(status) == 44, 11);
+    // Run through a symbolic link, it is told the link's path (a program
+    // that is several by its name: Debian's `addgroup`, a link to
+    // `adduser`), also when named from the working directory.
+    var link_name: [48]u8 = undefined;
+    const link_prefix = "/tmp/exec-link-";
+    @memcpy(link_name[0..link_prefix.len], link_prefix);
+    _ = decimal(link_name[link_prefix.len..], lib.syscall(Sys.getpid, 0, 0, 0));
+    const link_path: [*:0]const u8 = @ptrCast(&link_name);
+    expect(lib.syscall(Sys.symlink, @intFromPtr(script_path), @intFromPtr(link_path), 0) == 0, 120);
+    for ([_]bool{ false, true }) |relative| {
+        const lpid = lib.syscall(Sys.fork, 0, 0, 0);
+        if (lpid == 0) {
+            if (relative and lib.syscall(Sys.chdir, @intFromPtr("/tmp"), 0, 0) != 0) lib.exit(103);
+            _ = execve(if (relative) @ptrCast(link_name[5..]) else link_path, &.{ "exec-script", "linked", null }, &.{null});
+            lib.exit(102);
+        }
+        expect(wait4(lpid, &status) == lpid and exitCode(status) == 44, 121);
+    }
+    _ = lib.syscall(Sys.unlink, @intFromPtr(link_path), 0, 0);
     _ = lib.syscall(Sys.unlink, @intFromPtr(script_path), 0, 0);
 
     // --- execve from a process with another thread: that one ends.

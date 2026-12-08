@@ -1174,7 +1174,11 @@ unpacks nothing, whatever the boot loader brought.
 - **Made** by `tools/seed/make.sh` with `mmdebstrap`, from the archive as
   `snapshot.debian.org` kept it at one moment (20261120T000000Z, as
   `tools/add-glibc`'s packages), with the times in it clamped to that
-  moment, without device nodes (MyOS's `/dev` is the kernel's), and
+  moment, without device nodes (MyOS's `/dev` is the kernel's), without
+  `/etc/resolv.conf` and `/etc/hostname` (`mmdebstrap` copies them from
+  the machine it runs on: the name server of where the seed was made
+  is not the one of where it runs, and the kernel stands in with the
+  one the network was told until a real file is made), and
   without manuals, documentation other than the copyright files and
   translations (dpkg's `path-exclude`, kept in the tree, so later
   installs leave them out too). Only the "Seed" workflow

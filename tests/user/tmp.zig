@@ -417,6 +417,28 @@ pub fn main() noreturn {
         expect(call1(Sys.unlink, "src") == 0 and call1(Sys.unlink, "dst") == 0, 162);
     }
 
+    // --- fchmodat2: fchmodat with flags (the C library's `fchmodat` with
+    // `AT_SYMLINK_NOFOLLOW` is this call).
+    {
+        const cwd: u64 = @bitCast(@as(i64, abi.AT_FDCWD));
+        const NOFOLLOW = abi.AT_SYMLINK_NOFOLLOW;
+        put("moded", "x");
+        expect(lib.syscall(Sys.symlink, @intFromPtr("moded"), @intFromPtr("moded-link"), 0) == 0, 163);
+        expect(lib.syscall6(Sys.fchmodat2, cwd, @intFromPtr("moded"), 0o640, 0, 0, 0) == 0 and stat("moded").?.mode & 0o777 == 0o640, 164);
+        // Through a link: followed, unless told not to, and then a link is refused.
+        expect(lib.syscall6(Sys.fchmodat2, cwd, @intFromPtr("moded-link"), 0o600, 0, 0, 0) == 0 and stat("moded").?.mode & 0o777 == 0o600, 165);
+        expect(lib.syscall6(Sys.fchmodat2, cwd, @intFromPtr("moded-link"), 0o644, NOFOLLOW, 0, 0) == lib.err(.OPNOTSUPP) and stat("moded").?.mode & 0o777 == 0o600, 166);
+        expect(lib.syscall6(Sys.fchmodat2, cwd, @intFromPtr("moded"), 0o604, NOFOLLOW, 0, 0) == 0 and stat("moded").?.mode & 0o777 == 0o604, 167);
+        // The descriptor itself, with an empty path.
+        const mfd = open("moded", O.RDONLY);
+        expect(lib.syscall6(Sys.fchmodat2, mfd, @intFromPtr(""), 0o611, abi.AT_EMPTY_PATH, 0, 0) == 0 and stat("moded").?.mode & 0o777 == 0o611, 168);
+        expect(lib.syscall6(Sys.fchmodat2, mfd, @intFromPtr(""), 0o611, 0, 0, 0) == lib.err(.NOENT), 169);
+        _ = lib.syscall(Sys.close, mfd, 0, 0);
+        expect(lib.syscall6(Sys.fchmodat2, cwd, @intFromPtr("moded"), 0o600, 0x4000, 0, 0) == lib.err(.INVAL), 191);
+        expect(lib.syscall6(Sys.fchmodat2, cwd, @intFromPtr("no-such"), 0o600, NOFOLLOW, 0, 0) == lib.err(.NOENT), 192);
+        expect(call1(Sys.unlink, "moded") == 0 and call1(Sys.unlink, "moded-link") == 0, 193);
+    }
+
     // --- Names asked again after each change (the kernel keeps what it
     // was told of each name, missing ones too: every change is seen).
     {

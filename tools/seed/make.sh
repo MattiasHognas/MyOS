@@ -19,7 +19,12 @@
 # the manuals, documentation other than the copyright files, and
 # translations, through dpkg's path-exclude, which stays in the tree
 # (/etc/dpkg/dpkg.cfg.d/99mmdebstrap), so packages installed later leave
-# them out too, as Debian's own container images do.
+# them out too, as Debian's own container images do. And the two files
+# mmdebstrap copies from the host it runs on: /etc/resolv.conf (the
+# runner's resolver, at an address MyOS has nothing at; without the file
+# the kernel's own is seen there, with the name server DHCP gave) and
+# /etc/hostname (the runner's name). Both differ from one runner to the
+# next, so the archive's checksum would too.
 #
 # Usage: tools/seed/make.sh <dir>   writes <dir>/seed.tar, <dir>/packages.txt
 #        and <dir>/SHA256SUMS, and prints the checksum to put in
@@ -78,6 +83,7 @@ mmdebstrap \
     --keyring="$keyring" \
     --aptopt='Acquire::Check-Valid-Until "false"' \
     --aptopt='Acquire::Retries "5"' \
+    --customize-hook='rm -f "$1/etc/resolv.conf" "$1/etc/hostname"' \
     "${excludes[@]}" \
     "$SUITE" "$tar" "deb $mirror $SUITE main"
 
