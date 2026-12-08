@@ -89,7 +89,9 @@
 //!
 //! **FIFOs and sockets' names** are inodes of those types; the number the
 //! kernel knows a FIFO's pipe (or a socket) by is kept in memory beside
-//! them (`fifos`), and one is given again after a mount.
+//! them (`fifos`), and one is given again after a mount. **Device nodes**
+//! are character and block device inodes with their number (`rdev`), on
+//! the medium; to the VFS their word is made of it (`devices.Special`).
 //!
 //! **Mappings.** A private mapping of a file is filled page by page as it
 //! is touched (`user_memory.handleFault`), its region holding the file
@@ -126,9 +128,9 @@ const log = std.log.scoped(.myfs);
 /// `statfs`'s `f_type` for myfs: "myfs" in ASCII.
 pub const MAGIC: i64 = 0x6d79_6673;
 
-/// The bit of a name's number that says it is a socket's (`syscall.zig`'s
-/// `SOCKET_ENTRY`): such a name is kept as a socket inode.
-const SOCKET_ENTRY: u64 = 1 << 63;
+/// A special file's word (a FIFO's, a socket's name's, a device node's).
+const devices = @import("../devices.zig");
+const Special = devices.Special;
 
 const OBJECT_CHAINS = 256;
 const FILE_CHAINS = 256;
@@ -1280,7 +1282,10 @@ noinline fn whatOf(v: *Volume, ino: u64, out: *vfs.What, target: []u8) void {
             out.fifo = fifoOf(v, ino) orelse return;
             out.kind = .fifo;
         },
-        .char_device, .block_device => out.kind = .other,
+        .char_device, .block_device => {
+            out.fifo = nodeWord(&i);
+            out.kind = .fifo;
+        },
     }
 }
 
@@ -1318,8 +1323,8 @@ fn isDir(ctx: *anyopaque, path: []const u8) bool {
 }
 
 /// `vfs.Fs.next`: the cookie is myfs's (an entry's position, plus one:
-/// stable while others come and go). Devices are passed over: the VFS
-/// has no nodes for them yet.
+/// stable while others come and go). Device nodes are special files, as
+/// FIFOs are; whiteouts are passed over.
 fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.DirEntry {
     if (name_buf.len < myfs.format.NAME_MAX) return null;
     const v = volumeOf(ctx);
@@ -1333,7 +1338,9 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
             .directory => .directory,
             .symlink => .symlink,
             .fifo, .socket => .fifo,
-            .char_device, .block_device => continue,
+            // A device node as a special file (its word says which); a
+            // whiteout is not listed.
+            .char_device, .block_device => if (e.whiteout) continue else .fifo,
         };
         return .{ .name = e.name, .kind = kind, .ino = e.ino };
     }
@@ -1622,26 +1629,42 @@ noinline fn fifoOf(v: *Volume, ino: u64) ?u64 {
     var i: myfs.Inode = undefined;
     inodeOf(v, ino, &i) catch return null;
     const t = i.fileType();
+    if (t == .char_device or t == .block_device) return nodeWord(&i);
     if (t != .fifo and t != .socket) return null;
     v.fifo_lock.lock();
     defer v.fifo_lock.unlock();
     if (fifoId(v, ino)) |id| return id;
     // A name from before this mount: its socket is gone (connecting is
     // refused), a FIFO's pipe starts empty.
-    const id = if (t == .socket) kunix.newId() | SOCKET_ENTRY else kfifo.newId();
+    const id = if (t == .socket) Special.socket(kunix.newId()).word else Special.fifo(kfifo.newId()).word;
     v.fifos.append(heap.allocator, .{ .ino = ino, .id = id }) catch return null;
     return id;
 }
 
+/// The word of the device node `i` (a character or block device inode).
+fn nodeWord(i: *const myfs.Inode) u64 {
+    const t: devices.Type = if (i.fileType() == .block_device) .block else .char;
+    return Special.node(.{ .type = t, .rdev = @truncate(i.rdev) }).word;
+}
+
+/// `vfs.Fs.mkfifo`: a FIFO or a socket's name, whose number is kept in
+/// memory (`fifos`), or a device node, whose number is its inode's.
 fn mkfifo(ctx: *anyopaque, at: *const vfs.Name, id: u64) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
+    const special = Special.of(id);
+    if (special.asNode()) |n| {
+        setNow(v);
+        _ = v.vol.create(at.dir, at.name, .{ .type = if (n.type == .block) .block_device else .char_device, .rdev = n.rdev }) catch |e| return toVfs(v, e);
+        noteChange(v);
+        return;
+    }
     v.fifo_lock.lock();
     defer v.fifo_lock.unlock();
     v.fifos.ensureUnusedCapacity(heap.allocator, 1) catch return error.NoSpace;
     setNow(v);
-    const ino = v.vol.create(at.dir, at.name, .{ .type = if (id & SOCKET_ENTRY != 0) .socket else .fifo }) catch |e| return toVfs(v, e);
+    const ino = v.vol.create(at.dir, at.name, .{ .type = if (special.kind() == .socket) .socket else .fifo }) catch |e| return toVfs(v, e);
     v.fifos.appendAssumeCapacity(.{ .ino = ino, .id = id });
     noteChange(v);
 }

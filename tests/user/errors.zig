@@ -153,7 +153,8 @@ pub fn main() noreturn {
         row(Sys.renameat, .{ BAD_FD, @intFromPtr("x"), AT_FDCWD, @intFromPtr("/tmp/y") }, .{ .e = .BADF }),
         row(Sys.renameat2, .{ AT_FDCWD, @intFromPtr("/tmp/x"), AT_FDCWD, @intFromPtr("/tmp/y"), 0x9999 }, .{ .e = .INVAL }),
         row(Sys.truncate, .{ @intFromPtr("/tmp/nonexistent"), 0 }, .{ .e = .NOENT }),
-        row(Sys.mknodat, .{ AT_FDCWD, @intFromPtr("/tmp/dev"), abi.S.IFCHR | 0o600, 0 }, .{ .e = .PERM }),
+        row(Sys.mknodat, .{ AT_FDCWD, @intFromPtr("/tmp/dev"), 0o070000 | 0o600, 0 }, .{ .e = .INVAL }), // no such type
+        row(Sys.mknodat, .{ AT_FDCWD, @intFromPtr("/tmp"), abi.S.IFCHR | 0o600, 0x103 }, .{ .e = .EXIST }),
         // The calls that change a name, by what the walk of the path found
         // (FS-52): the errors of what is there, and of what is on the way.
         row(Sys.unlink, .{@intFromPtr("/etc")}, .{ .e = .ISDIR }),

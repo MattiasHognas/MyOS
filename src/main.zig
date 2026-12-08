@@ -75,7 +75,10 @@ pub const kernel = struct {
         pub const table = @import("kernel/block/table.zig");
         pub const recorder = @import("kernel/block/recorder.zig");
         pub const seed = @import("kernel/block/seed.zig");
+        pub const devnode = @import("kernel/block/devnode.zig");
     };
+    /// Device numbers, and the table from them to the drivers.
+    pub const devices = @import("kernel/devices.zig");
     /// The page cache, and its core.
     pub const pagecache = @import("kernel/pagecache.zig");
     pub const pagecache_core = @import("kernel/pagecache_core.zig");
@@ -147,6 +150,9 @@ pub const kernel = struct {
     pub const fs = struct {
         pub const tarfs = @import("kernel/fs/tarfs.zig");
         pub const tmpfs = @import("kernel/fs/tmpfs.zig");
+        /// `/dev` and `/dev/pts`: device nodes (`devices.zig`).
+        pub const devtmpfs = @import("kernel/fs/devtmpfs.zig");
+        pub const devpts = @import("kernel/fs/devpts.zig");
         /// A filesystem laid over others (`overlay.zig`): the system's
         /// writable state over its image.
         pub const overlay = @import("kernel/fs/overlay.zig");
@@ -626,7 +632,11 @@ noinline fn initRest() void {
     kernel.names.init(); // paths walked through the cache of names, from the first mount on
     vfs.mountRoot(tarfs.init(initrd_image));
     // The image cannot be written to; /tmp can, and forgets at power-off.
-    vfs.mount("/tmp", tmpfs.init()) catch unreachable; // the second of eight mounts
+    vfs.mount("/tmp", tmpfs.init()) catch unreachable; // the second of twelve mounts
+    // The device nodes (after the disks and the seed, which have theirs
+    // there), and the pseudo-terminals' in them.
+    vfs.mount("/dev", kernel.fs.devtmpfs.get()) catch unreachable;
+    vfs.mount("/dev/pts", kernel.fs.devpts.get()) catch unreachable;
 
     // The terminal: keys from the keyboard and the serial line, what is
     // shown for them on the console.

@@ -2140,6 +2140,15 @@ fn inodeNumbers() TestError!void {
     try check(code == 0);
 }
 
+/// Devices as nodes of the tree (`/test/devnodes`): `/dev`'s nodes, a
+/// node opening the device of its number wherever it is made and
+/// whatever it is named, `mknod`'s rules, `/dev` mounted again.
+fn deviceNodes() TestError!void {
+    const code = helpers.runProgram("/test/devnodes") orelse return error.Failed;
+    if (code != 0) report("/test/devnodes failed check", code);
+    try check(code == 0);
+}
+
 /// What `poll` and `epoll` report, as Linux does: hang-ups, `POLLRDHUP` and
 /// errors of pipes and sockets, edges, one-shot watches, taking fewer than
 /// are ready, instances watching instances; two copies at once; nothing
@@ -4000,18 +4009,24 @@ fn filemapProgram() TestError!void {
 }
 
 fn blockDeviceMemory() TestError!void {
-    // The disk is made (and its table read) after the footprint is taken:
-    // the registry's entries and the disk's bytes are static, so the
-    // kernel holds what it held before once the disk is there.
+    // The disk is made (and its table read) before the footprint is
+    // taken: a device stays registered for good (the registry never
+    // removes one), and with it its node and its partitions' in `/dev`,
+    // as Linux's devtmpfs keeps one while its device is there; their
+    // names are on the heap. What is done with the disk after holds
+    // nothing more.
+    const disk = helpers.memoryDisk() orelse return error.Failed;
     const memory = helpers.footprint();
     {
-        const disk = helpers.memoryDisk() orelse return error.Failed;
         const a = helpers.blockDevice("ram0p1") orelse return error.Failed;
         const b = helpers.blockDevice("ram0p2") orelse return error.Failed;
         try check(helpers.blockDevice("ram0p3") == null);
         try check(disk.blocks == 256 and a.blocks == 60 and b.blocks == 123);
         var names: [256]u8 = undefined;
         try check(std.mem.indexOf(u8, helpers.blockDeviceNames(&names), "ram0 ram0p1 ram0p2") != null);
+        // Each has its node, of its own number.
+        try check(helpers.isNodeOf("/dev/ram0", disk) and helpers.isNodeOf("/dev/ram0p1", a) and helpers.isNodeOf("/dev/ram0p2", b));
+        try check(!helpers.isNodeOf("/dev/ram0p1", b) and !helpers.hasFile("/dev/ram0p3"));
 
         // A write to the last block of "a" lands in disk block 99; one
         // across its end is refused and changes nothing.
@@ -4919,6 +4934,7 @@ fn runCases() noreturn {
         .{ .name = "descriptors: standard streams, dup, pipes that wait, closed ends (ring 3)", .func = descriptorsAndPipes },
         .{ .name = "directories, /proc/self, /dev/null, a growing descriptor table, scheduling calls (ring 3)", .func = filesAndProc },
         .{ .name = "every name of the tree: no two with one device and inode, a listing's numbers as stat's, a device a mount (ring 3)", .func = inodeNumbers },
+        .{ .name = "devices as nodes: /dev's, mknod anywhere, renamed, ENXIO, EPERM, /dev mounted again (ring 3)", .func = deviceNodes },
         .{ .name = "a woken thread preempts a busy CPU", .func = wakeLatency },
         .{ .name = "a thread woken after a third took the CPU for a moment does not wait a slice", .func = wokenAfterThird },
         .{ .name = "a spurious kernel page fault (stale TLB entry) is retried", .func = spuriousKernelFault },

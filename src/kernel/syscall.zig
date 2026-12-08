@@ -12,8 +12,11 @@ const ksocket = @import("socket.zig");
 const kunix = @import("unix.zig");
 const knetlink = @import("netlink.zig");
 const blk_device = @import("block/device.zig");
-const blk_registry = @import("block/registry.zig");
 const devnode = @import("block/devnode.zig");
+const devices = @import("devices.zig");
+const Special = devices.Special;
+const devtmpfs = @import("fs/devtmpfs.zig");
+const devpts = @import("fs/devpts.zig");
 const seed_dev = @import("block/seed.zig");
 const knetgrant = @import("netgrant.zig");
 const knet = @import("net/stack.zig");
@@ -1347,9 +1350,10 @@ fn unlinkTry(dirfd: u64, path_ptr: u64, flags: u64, by_path: bool) u64 {
         .file => if (directory or given.directory_wanted) return err(.NOTDIR),
         .directory => if (!directory) return err(.ISDIR),
         .symlink => if (directory) return err(.NOTDIR), // the link goes, not what it points to
-        // A FIFO's name goes; its pipe stays with whoever has it open.
-        .fifo, .socket => if (directory or given.directory_wanted) return err(.NOTDIR),
-        // What this kernel itself puts into /proc and /dev stays.
+        // A FIFO's name goes, its pipe staying with whoever has it open;
+        // a device's node, the device staying.
+        .fifo, .socket, .node => if (directory or given.directory_wanted) return err(.NOTDIR),
+        // What this kernel itself puts into /proc stays.
         else => return err(.PERM),
     }
     const w = answerOf(&given, by_path);
@@ -1382,7 +1386,7 @@ fn renameTry(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: 
     const is_dir = switch (namedTry(&old, by_path)) {
         .none => return missing(old.text),
         .directory => true,
-        .file, .symlink, .fifo, .socket => false,
+        .file, .symlink, .fifo, .socket, .node => false,
         else => return err(.PERM),
     };
     vfs.renameWalked(old.text, answerOf(&old, by_path), new.text, answerOf(&new, by_path)) catch |e| return changeError(e);
@@ -1563,6 +1567,7 @@ fn sysWrite(fd: u64, ptr: u64, count: u64) u64 {
             .console => {},
             .pty_master, .pty_slave => return ptyWrite(of, ptr, @min(count, abi.MAX_RW_COUNT)),
             .pipe_write, .pipe_both => return pipeWrite(of, ptr, @min(count, abi.MAX_RW_COUNT)),
+            .full_device => return err(.NOSPC), // `/dev/full`: no room, ever
             .null_device, .zero_device, .random_device => {
                 // Thrown away unread; only an address outside user space is refused.
                 const len = @min(count, abi.MAX_RW_COUNT);
@@ -1712,7 +1717,7 @@ fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
         var r: [knetlink.IFREQ]u8 = undefined;
         uaccess.copyFromUser(&r, arg) catch return err(.FAULT);
         const e = knetlink.interfaceIoctl(request, &r);
-        if (e != 0) return err(@enumFromInt(e));
+        if (e != 0) return err(@fromBackingInt(@intCast(e)));
         uaccess.copyToUser(arg, &r) catch return err(.FAULT);
         return 0;
     }
@@ -1767,7 +1772,6 @@ fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
         else => return err(.INVAL),
     }
 }
-
 
 /// `ioctl` on either end of a pseudo-terminal: the terminal's requests
 /// (settings, window size, foreground group, session, what waits), and
@@ -1899,7 +1903,6 @@ fn consoleRead(of: *OpenFile, ptr: u64, len: u64) u64 {
         .killed => return err(.INTR),
     }
 }
-
 
 /// A pseudo-terminal's end as the `pty.zig` calls take it.
 fn ptyEnd(of: *OpenFile) struct { t: *kpty.Pty, master: bool } {
@@ -2088,8 +2091,9 @@ fn isOpen(fd: u64) bool {
 /// written (`/tmp`), `O_CREAT` makes a file that is not there (`EEXIST`
 /// with `O_EXCL` if it is), `O_TRUNC` empties one opened for writing and
 /// `O_APPEND` sends every write to its end; elsewhere opening for
-/// writing or creating is `EROFS`. The devices in `/dev` may be opened
-/// for writing. A directory can be opened for
+/// writing or creating is `EROFS`. A device's node opens the device of
+/// its number (`openNode`), which may be opened for writing (a block
+/// device: `EACCES`). A directory can be opened for
 /// reading only (`EISDIR`), to be listed (`getdents64`) or to open what
 /// is in it. `ENOTDIR` for `O_DIRECTORY` or a path ending in a slash that
 /// names something else. `ENOENT`, `EMFILE`, `ENOMEM`, and what `Path.from`
@@ -2124,22 +2128,9 @@ noinline fn openNamed(given: *const Path, flags: u64, mode: u64) u64 {
         .symlink => err(.LOOP),
         .none => openCreated(p, path, &given.walked, flags, mode, directory_wanted, &opened),
         .directory => openDirectory(path, access, &opened),
-        .device => |kind| if (directory_wanted) err(.NOTDIR) else blk: {
-            opened.kind = kind; // may be opened for writing: what is written is thrown away
-            break :blk null;
-        },
-        // A block device: its bytes, to read (`devnode.zig`). Not to
-        // write: nothing here writes a device a filesystem may be on.
-        .block => |d| if (directory_wanted) err(.NOTDIR) else if (access != abi.O.RDONLY) err(.ACCES) else blk: {
-            opened.node = devnode.node(d);
-            opened.readable = true;
-            break :blk null;
-        },
+        .node => |n| if (directory_wanted) err(.NOTDIR) else openNode(path, n, flags, &opened),
         // A socket's name is not opened: it is connected to (Linux's error).
         .socket => err(.NXIO),
-        .ptmx => if (directory_wanted) err(.NOTDIR) else openPtmx(&opened),
-        .pts => |n| if (directory_wanted) err(.NOTDIR) else openPts(n, flags, &opened),
-        .controlling_tty => if (directory_wanted) err(.NOTDIR) else openControlling(&opened),
         .fifo => |id| if (directory_wanted) err(.NOTDIR) else openFifo(id, flags, &opened),
         .generated => if (directory_wanted) err(.NOTDIR) else openGenerated(p, &what, path, access, &opened),
         .file => if (directory_wanted) err(.NOTDIR) else openFile(path, &given.walked, flags, &opened),
@@ -2179,6 +2170,52 @@ noinline fn openDirectory(path: []const u8, access: u64, opened: *OpenFile) ?u64
     return null;
 }
 
+/// `openNamed` of a device node at `path`: the device of its number,
+/// whatever the node's name and filesystem (`devices.zig`); what `stat`
+/// says of the node is kept for `fstat`. `ENXIO` for a number no device
+/// has, as on Linux.
+noinline fn openNode(path: []const u8, node: devices.Node, flags: u64, opened: *OpenFile) ?u64 {
+    const failed: ?u64 = switch (node.type) {
+        .block => openBlock(node.rdev, flags, opened),
+        .char => openChar(node.rdev, flags, opened),
+    };
+    if (failed) |e| return e;
+    var st: abi.Stat = undefined;
+    statNodeInto(path, node, &st);
+    opened.device = .{ .ino = st.ino, .dev = @intCast(st.dev), .rdev = node.rdev, .mode = st.mode, .uid = st.uid, .gid = st.gid };
+    return null;
+}
+
+/// `openNode` of a block device: its bytes, to read (`devnode.zig`). Not
+/// to write: nothing here writes a device a filesystem may be on.
+fn openBlock(rdev: u32, flags: u64, opened: *OpenFile) ?u64 {
+    const d = devnode.byNumber(rdev) orelse return err(.NXIO);
+    if (flags & abi.O.ACCMODE != abi.O.RDONLY) return err(.ACCES);
+    opened.node = devnode.node(d);
+    opened.readable = true;
+    return null;
+}
+
+/// `openNode` of a character device, by its driver.
+fn openChar(rdev: u32, flags: u64, opened: *OpenFile) ?u64 {
+    const c = devices.charOf(rdev) orelse return err(.NXIO);
+    // (These may be opened for writing: what is written is thrown away,
+    // or, for `/dev/full`, refused.)
+    opened.kind = switch (c.driver) {
+        .null => .null_device,
+        .zero => .zero_device,
+        .full => .full_device,
+        .random, .urandom => .random_device,
+        .console => blk: {
+            opened.writable = true;
+            break :blk .console;
+        },
+        .tty => return openControlling(opened),
+        .ptmx => return openPtmx(opened),
+        .pts => return openPts(c.index, flags, opened),
+    };
+    return null;
+}
 
 /// `openNamed` of `/dev/ptmx`: a new pseudo-terminal, its master end;
 /// the slave is locked until `unlockpt`. `ENOSPC` when there are as many
@@ -2195,12 +2232,12 @@ noinline fn openPtmx(opened: *OpenFile) ?u64 {
     return null;
 }
 
-/// `openNamed` of `/dev/pts/<n>`: the slave of pseudo-terminal `n`.
+/// `openNode` of a slave of a pseudo-terminal (`/dev/pts/<n>`): of `n`.
 /// `EIO` while it is locked. A session leader without a controlling
 /// terminal takes it as its own unless `O_NOCTTY`.
 noinline fn openPts(n: u32, flags: u64, opened: *OpenFile) ?u64 {
     const t = kpty.openSlave(n) catch |e| return switch (e) {
-        error.NotFound => err(.NOENT),
+        error.NotFound => err(.NXIO), // gone since its node was looked at, or a node made for none
         error.Locked => err(.IO),
     };
     opened.kind = .pty_slave;
@@ -2508,7 +2545,7 @@ fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
         .file => if (!of.readable) return err(.BADF),
         .pipe_read, .pipe_both => return pipeRead(of, ptr, @min(count, abi.MAX_RW_COUNT)),
         .null_device => return 0,
-        .zero_device => return zeroRead(ptr, count),
+        .zero_device, .full_device => return zeroRead(ptr, count),
         .random_device => return sysGetRandom(ptr, count),
         .directory => return err(.ISDIR),
         .eventfd => return eventFdRead(of, ptr, count),
@@ -2590,26 +2627,15 @@ const Named = union(enum) {
     /// A text file made when it is opened (`procfs.zig`), about the
     /// process with the ID `pid` (0: none, the machine).
     generated: struct { file: procfs.File, pid: u64, arg: u8 = 0, tid: u64 = 0 },
-    /// `/dev/null`, `/dev/urandom`, `/dev/random`.
-    device: open_file.Kind,
-    /// `/dev/ptmx`: opening it makes a pseudo-terminal (`pty.zig`).
-    ptmx,
-    /// `/dev/pts/<n>`, a pseudo-terminal's slave, by its number.
-    pts: u32,
-    /// `/dev/tty`: the caller's controlling terminal.
-    controlling_tty,
-    /// A block device, `/dev/<its name in the registry>` (`devnode.zig`).
-    block: *const blk_device.Device,
-    /// A FIFO (named pipe), by its number (`fifo.zig`).
+    /// A device node, by its type and number (`devices.zig`), whatever
+    /// its name and filesystem: what opens is the device of the number.
+    node: devices.Node,
+    /// A FIFO (named pipe), by its word (`fifo.zig`, `devices.Special`).
     fifo: u64,
-    /// A Unix-domain socket's name (`unix.zig`), by its number. The
-    /// filesystem keeps it as it keeps a FIFO's, a name and a number;
-    /// the number's highest bit says which of the two it is.
+    /// A Unix-domain socket's name (`unix.zig`), by its word. The
+    /// filesystem keeps it as it keeps a FIFO's, a name and a word.
     socket: u64,
 };
-
-/// The bit that marks a socket's number among the FIFOs' (`Named.socket`).
-const SOCKET_ENTRY: u64 = 1 << 63;
 
 /// What `path` (absolute) names, without following a link at its end. The
 /// filesystem's files and directories, and the few entries of `/proc` a
@@ -2634,27 +2660,19 @@ fn namedBy(path: []const u8, walked: ?*const vfs.Walked) Named {
         .file => |f| .{ .generated = .{ .file = f.file, .pid = 0, .arg = f.arg } },
     };
     // What the filesystem has there, asked once (through the cache of
-    // names): a link, a FIFO, a file or a directory, in that order of
-    // asking, with the devices before all but the link.
+    // names): a link, a special file (a FIFO, a socket's name, a device
+    // node), a file or a directory.
     const fs_kind = if (walked) |w| vfs.kindOfWalked(path, w) else vfs.kindOf(path);
-    if (fs_kind.kind == .symlink) return .symlink;
-    if (std.mem.eql(u8, path, "/dev/null")) return .{ .device = .null_device };
-    if (std.mem.eql(u8, path, "/dev/zero")) return .{ .device = .zero_device };
-    if (std.mem.eql(u8, path, "/dev/urandom") or std.mem.eql(u8, path, "/dev/random")) return .{ .device = .random_device };
-    if (std.mem.eql(u8, std.mem.trimEnd(u8, path, "/"), "/dev")) return .directory;
-    if (std.mem.eql(u8, path, "/dev/ptmx")) return .ptmx;
-    if (std.mem.eql(u8, path, "/dev/tty")) return .controlling_tty;
-    if (std.mem.eql(u8, std.mem.trimEnd(u8, path, "/"), "/dev/pts")) return .directory;
-    if (std.mem.startsWith(u8, path, "/dev/pts/")) {
-        const n = std.fmt.parseInt(u32, path["/dev/pts/".len..], 10) catch return .none;
-        return if (kpty.find(n) != null) .{ .pts = n } else .none;
-    }
-    // A block device, by the name the block layer gave it.
-    if (std.mem.startsWith(u8, path, "/dev/")) {
-        if (blk_registry.find(path["/dev/".len..])) |d| return .{ .block = d };
-    }
     switch (fs_kind.kind) {
-        .fifo => return if (fs_kind.fifo & SOCKET_ENTRY != 0) .{ .socket = fs_kind.fifo } else .{ .fifo = fs_kind.fifo },
+        .symlink => return .symlink,
+        .fifo => {
+            const s = Special.of(fs_kind.fifo);
+            return switch (s.kind()) {
+                .fifo => .{ .fifo = s.word },
+                .socket => .{ .socket = s.word },
+                .char, .block => .{ .node = s.asNode().? },
+            };
+        },
         .file => return .file,
         else => {},
     }
@@ -2732,13 +2750,12 @@ fn fileAt(path: []const u8) ?vfs.Node {
     return switch (named(path)) {
         .file => vfs.lookup(path), // null if it was removed just now
         .exe_link => vfs.lookup(thread.current().process.?.name),
-        .block => |d| devnode.node(d),
-        .none, .directory, .generated, .device, .symlink, .fifo, .socket, .ptmx, .pts, .controlling_tty => null,
+        .none, .directory, .generated, .node, .symlink, .fifo, .socket => null,
     };
 }
 
 /// What `stat` says about a directory: its mount's device, or that of
-/// the kernel's own filesystem it is in (`/proc`, `/sys`, `/dev`:
+/// the kernel's own filesystem it is in (`/proc`, `/sys`:
 /// `procfs.pseudo_mounts`); its filesystem's inode number, or one made
 /// of its path (`pathIno`).
 fn directoryStat(path: []const u8) abi.Stat {
@@ -2816,77 +2833,84 @@ fn generatedStat(path: []const u8) abi.Stat {
     return st;
 }
 
-/// The devices of `/dev` (devtmpfs's), which its devices are on, and of
-/// `/proc`.
-const DEV_DEV = (procfs.pseudoMountOf("/dev") orelse unreachable).dev;
+/// The device of `/proc`, which its texts are on.
 const PROC_DEV = (procfs.pseudoMountOf("/proc") orelse unreachable).dev;
 
-/// The inode number of a block device in `/dev` (`devnode.ino`).
-fn blockIno(d: *const blk_device.Device) u64 {
-    return devnode.ino(d);
+/// What `stat` says about the device node `node` at `path`: its type and
+/// number, and what its filesystem keeps of it (mode, owner, and an
+/// inode number where it keeps one: devpts's, myfs's), else numbered by
+/// its path; on its mount's device.
+noinline fn statNodeInto(path: []const u8, node: devices.Node, out: *abi.Stat) void {
+    out.* = .{};
+    const kind: u32 = if (node.type == .block) abi.S.IFBLK else abi.S.IFCHR;
+    out.mode = kind | @as(u32, vfs.modeOf(path) orelse 0o600);
+    if (vfs.ownerOf(path)) |o| {
+        out.uid = o[0];
+        out.gid = o[1];
+    }
+    out.rdev = node.rdev;
+    out.dev = vfs.devAt(path);
+    out.ino = pathIno(path, "");
+    out.nlink = 1;
+    out.blksize = 4096;
+    var m: vfs.Meta = undefined;
+    if (vfs.metaAt(path, &m)) metaStat(out, &m);
 }
 
-/// What `stat` says about a block device (`/dev/nvme0n1p2`): a block
-/// device of its number, readable by its owner and group, with the size
-/// Linux gives one (none: its size is asked with `BLKGETSIZE64`) and its
-/// preferred block.
-noinline fn blockStat(d: *const blk_device.Device) abi.Stat {
+/// What `fstat` says of a device opened by its node (`openNode`): what
+/// `stat` said of the node then (`OpenFile.device`).
+fn deviceStat(d: *const open_file.DeviceNode) abi.Stat {
     var st: abi.Stat = .{};
-    st.mode = abi.S.IFBLK | 0o660;
-    st.rdev = devnode.number(d);
-    st.dev = DEV_DEV;
-    st.ino = blockIno(d);
+    st.mode = d.mode;
+    st.rdev = d.rdev;
+    st.dev = d.dev;
+    st.ino = d.ino;
+    st.uid = d.uid;
+    st.gid = d.gid;
     st.nlink = 1;
     st.blksize = 4096;
     return st;
 }
 
+/// What `fstat` says about a block device opened otherwise than by a
+/// node: a block device of its number, with the size Linux gives one
+/// (none: its size is asked with `BLKGETSIZE64`) and its preferred block.
+noinline fn blockStat(d: *const blk_device.Device) abi.Stat {
+    var st: abi.Stat = .{};
+    st.mode = abi.S.IFBLK | devices.BLOCK_MODE;
+    st.rdev = devnode.number(d);
+    st.dev = devtmpfs.DEV;
+    st.ino = devnode.ino(d);
+    st.nlink = 1;
+    st.blksize = 4096;
+    return st;
+}
 
-/// `/dev/ptmx`, and its master ends: Linux's 5, 2.
+/// A master end of a pseudo-terminal opened otherwise than by a node:
+/// `/dev/ptmx`'s number, Linux's 5, 2.
 fn ptmxStat() abi.Stat {
     var st: abi.Stat = .{};
     st.mode = abi.S.IFCHR | 0o666;
-    st.rdev = (5 << 8) | 2;
-    st.dev = DEV_DEV;
-    st.ino = 6;
+    st.rdev = devices.standardOf(.ptmx).rdev();
+    st.dev = devtmpfs.DEV;
     st.blksize = 1024;
     return st;
 }
 
-/// The device `devpts` says its files are on, for `stat` of
-/// `/dev/pts/<n>` and `fstat` of a slave to agree (glibc's `ttyname`
-/// compares them).
-const DEVPTS_DEV = procfs.DEVPTS_DEV;
-
-/// `/dev/pts/<index>`, and a slave end of it: major 136, its number as
-/// the minor, as on Linux; its maker's, mode 0620.
+/// A slave end of pseudo-terminal `index`, as `stat` of its node in
+/// `/dev/pts` says (`fs/devpts.zig`; glibc's `ttyname` compares the two):
+/// major 136, its number as the minor, as on Linux; its maker's, mode
+/// 0620; devpts's device and inode number.
 fn ptsStat(index: u32, uid: u32, gid: u32) abi.Stat {
     var st: abi.Stat = .{};
     st.mode = abi.S.IFCHR | 0o620;
-    st.rdev = (@as(u64, kpty.MAJOR + index / 256) << 8) | (index % 256);
-    st.dev = DEVPTS_DEV;
+    st.rdev = devices.makedev(devices.PTS_MAJOR, index);
+    st.dev = devpts.DEV;
     st.ino = index + 3; // devpts's numbering: 1 is the root, 2 ptmx
     st.uid = uid;
     st.gid = gid;
     st.nlink = 1;
     st.blksize = 1024;
-    return st;
-}
-/// What `stat` says about `/dev/null`, `/dev/zero` and the random
-/// devices (`kind`; `path` tells `/dev/random` from `/dev/urandom`):
-/// Linux's numbers (1, 3; 1, 5; 1, 8; 1, 9), and an inode number each.
-fn deviceStat(kind: open_file.Kind, path: []const u8) abi.Stat {
-    var st: abi.Stat = .{};
-    st.mode = abi.S.IFCHR | 0o666;
-    const minor: u64 = switch (kind) {
-        .null_device => 3,
-        .zero_device => 5,
-        else => if (std.mem.endsWith(u8, path, "/random")) 8 else 9,
-    };
-    st.rdev = 0x0100 | minor;
-    st.dev = DEV_DEV;
-    st.ino = 0x100 | minor; // past `/dev/tty`'s and `/dev/ptmx`'s
-    st.nlink = 1;
     return st;
 }
 
@@ -3153,9 +3177,10 @@ fn sysSymlink(target_ptr: u64, dirfd: u64, path_ptr: u64) u64 {
 }
 
 /// `link` and `linkat`: a second name `new` for the file `old` (a hard
-/// link), in the same filesystem (`EXDEV`). `EPERM` for a directory or a
-/// FIFO; `AT_SYMLINK_FOLLOW` makes a link to what a symbolic link points
-/// to (without it, Linux links the link itself: refused here, `EPERM`).
+/// link), in the same filesystem (`EXDEV`). `EPERM` for a directory, a
+/// FIFO or a device's node; `AT_SYMLINK_FOLLOW` makes a link to what a
+/// symbolic link points to (without it, Linux links the link itself:
+/// refused here, `EPERM`).
 /// `EEXIST`, `ENOENT`, `EROFS`, `EINVAL` for other flags.
 fn sysLink(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u64) u64 {
     return walkedTries(linkTry, .{ old_dirfd, old_ptr, new_dirfd, new_ptr, flags });
@@ -3176,7 +3201,7 @@ fn linkTry(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u6
     switch (namedTry(&old, by_path)) {
         .none => return missing(old.text),
         .file => {},
-        .directory, .fifo, .socket, .symlink => return err(.PERM),
+        .directory, .fifo, .socket, .node, .symlink => return err(.PERM),
         else => return err(.XDEV), // what the kernel itself provides
     }
     if (namedTry(&new, by_path) != .none) return err(.EXIST);
@@ -3306,8 +3331,8 @@ noinline fn statInto(what: *const Named, given: *const Path, flags: u64, out: *a
         .none => return missing(path),
         .directory => statDirectoryInto(path, out),
         .file => return statNamedFile(path, &given.walked, out),
-        .generated, .device, .block, .ptmx, .controlling_tty => statOtherInto(what, path, out),
-        .pts => |n| return statPtsInto(n, out),
+        .generated => statOtherInto(what, path, out),
+        .node => |n| statNodeInto(path, n, out),
         .fifo, .socket => |id| statFifoInto(path, id, out),
         // Only seen with AT_SYMLINK_NOFOLLOW: the link itself.
         .symlink => statLinkInto(path, out),
@@ -3320,21 +3345,13 @@ noinline fn statInto(what: *const Named, given: *const Path, flags: u64, out: *a
 }
 
 /// `statInto` for what is not a file of a filesystem: a generated text,
-/// a device, a terminal, `/proc/self/exe` itself. Each `Stat` built here
-/// is a temporary of this frame, not of `statInto`'s, which is under the
-/// deepest path (`statNamedFile` through a filesystem on a disk): kept
-/// there, they made it 848 bytes in a Debug build (2026-12-01).
+/// `/proc/self/exe` itself. Each `Stat` built here is a temporary of this
+/// frame, not of `statInto`'s, which is under the deepest path
+/// (`statNamedFile` through a filesystem on a disk): kept there, they
+/// made it 848 bytes in a Debug build (2026-12-01).
 noinline fn statOtherInto(what: *const Named, path: []const u8, out: *abi.Stat) void {
     switch (what.*) {
         .generated => out.* = generatedStat(path),
-        .device => |kind| out.* = deviceStat(kind, path),
-        .block => |d| out.* = blockStat(d),
-        .ptmx => out.* = ptmxStat(),
-        .controlling_tty => {
-            out.* = ptmxStat();
-            out.rdev = 5 << 8; // 5, 0
-            out.ino = 7;
-        },
         else => {
             out.* = .{};
             out.mode = abi.S.IFLNK | 0o777;
@@ -3343,13 +3360,6 @@ noinline fn statOtherInto(what: *const Named, path: []const u8, out: *abi.Stat) 
             out.nlink = 1;
         },
     }
-}
-
-/// `statInto` for `/dev/pts/<n>`: an error number, or null.
-noinline fn statPtsInto(n: u32, out: *abi.Stat) ?u64 {
-    const owner = kpty.find(n) orelse return err(.NOENT);
-    out.* = ptsStat(n, owner.uid, owner.gid);
-    return null;
 }
 
 noinline fn statDirectoryInto(path: []const u8, out: *abi.Stat) void {
@@ -3386,7 +3396,7 @@ noinline fn statNamedFile(path: []const u8, walked: *const vfs.Walked, out: *abi
 /// its path.
 noinline fn statFifoInto(path: []const u8, id: u64, out: *abi.Stat) void {
     out.* = .{};
-    const kind: u32 = if (id & SOCKET_ENTRY != 0) abi.S.IFSOCK else abi.S.IFIFO;
+    const kind: u32 = if (Special.of(id).kind() == .socket) abi.S.IFSOCK else abi.S.IFIFO;
     out.mode = kind | @as(u32, vfs.modeOf(path) orelse 0o644);
     if (vfs.ownerOf(path)) |o| {
         out.uid = o[0];
@@ -3412,10 +3422,16 @@ noinline fn statLinkInto(path: []const u8, out: *abi.Stat) void {
     if (vfs.metaAt(path, &m)) metaStat(out, &m);
 }
 
-/// `mknodat`: devices and FIFOs cannot be made anywhere: `EROFS` where
-/// nothing can be made at all, `EPERM` otherwise (after the errors of
-/// the path, and `EEXIST`).
-fn sysMknod(dirfd: u64, path_ptr: u64, mode: u64) u64 {
+/// `mknod` and `mknodat`: a special file at the path (`devices.Special`),
+/// on a filesystem that can hold one (FAT cannot: `EPERM`, as on Linux):
+/// a FIFO, a socket's name (bound by nobody: connecting is refused), a
+/// character or block device's node of number `dev` (Linux's encoding,
+/// as `stat` gives it), or a regular file. A node opens the device of its
+/// number wherever it is (`openNode`), so making one needs an effective
+/// user 0 and no view (`EPERM`, Linux's `CAP_MKNOD`): one made inside a
+/// view would reach what the view hides. `EEXIST`, `EROFS` where nothing
+/// can be made, `EINVAL` for another type.
+fn sysMknod(dirfd: u64, path_ptr: u64, mode: u64, dev: u64) u64 {
     var given = switch (Path.fromNoFollow(dirfd, path_ptr)) {
         .path => |p| p,
         .fail => |e| return e,
@@ -3424,29 +3440,31 @@ fn sysMknod(dirfd: u64, path_ptr: u64, mode: u64) u64 {
     if (namedWalked(&given) != .none) return err(.EXIST);
     if (!vfs.isWritableWalked(given.text, &given.walked)) return err(.ROFS);
     const S_IFMT = 0o170000;
-    return switch (mode & S_IFMT) {
-        // A FIFO (`mkfifo`): a name whose pipe is the kernel's.
-        0o010000 => blk: {
-            vfs.makeFifoWalked(given.text, &given.walked, kfifo.newId()) catch |e| break :blk vfsError(e);
-            if (thread.current().process) |p| vfs.setMode(given.text, createMode(p, mode)) catch {};
-            ownCreated(given.text);
-            kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
-            break :blk 0;
-        },
+    const special: Special = switch (mode & S_IFMT) {
         // A regular file, as `open` with `O_CREAT | O_EXCL` makes one.
-        0, 0o100000 => blk: {
-            const node = vfs.createWalked(given.text, &given.walked) catch |e| break :blk vfsError(e);
+        0, 0o100000 => {
+            const node = vfs.createWalked(given.text, &given.walked) catch |e| return vfsError(e);
             if (thread.current().process) |p| vfs.setNodeMode(&node, createMode(p, mode)) catch {};
             ownCreated(given.text);
             vfs.release(&node);
             kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
-            break :blk 0;
+            return 0;
         },
-        // Devices cannot be made; sockets come with networking.
-        0o020000, 0o060000 => err(.PERM),
-        0o140000 => err(.OPNOTSUPP),
-        else => err(.INVAL),
+        // A FIFO (`mkfifo`): a name whose pipe is the kernel's.
+        0o010000 => Special.fifo(kfifo.newId()),
+        0o140000 => Special.socket(kunix.newId()),
+        0o020000, 0o060000 => blk: {
+            if (mayNotPrivileged()) |e| return e;
+            const t: devices.Type = if (mode & S_IFMT == 0o060000) .block else .char;
+            break :blk Special.node(.{ .type = t, .rdev = @truncate(dev) });
+        },
+        else => return err(.INVAL),
     };
+    vfs.makeFifoWalked(given.text, &given.walked, special.word) catch |e| return vfsError(e);
+    if (thread.current().process) |p| vfs.setMode(given.text, createMode(p, mode)) catch {};
+    ownCreated(given.text);
+    kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
+    return 0;
 }
 
 /// `access`, `faccessat` and `faccessat2`: files can be read; written
@@ -3494,7 +3512,7 @@ fn sysReadlink(dirfd: u64, path_ptr: u64, buf: u64, size: u64) u64 {
     defer if (heap_buf) |h| heap.allocator.free(h);
     const target = switch (namedWalked(&given)) {
         .none => return missing(path),
-        .file, .directory, .generated, .device, .block, .fifo, .socket, .ptmx, .pts, .controlling_tty => return err(.INVAL),
+        .file, .directory, .generated, .node, .fifo, .socket => return err(.INVAL),
         .symlink => blk: {
             const len = vfs.readLinkWalked(path, &given.walked, &target_buf) orelse return err(.NOENT);
             if (len <= target_buf.len) break :blk target_buf[0..len];
@@ -3677,23 +3695,14 @@ fn sysChildren(comptime dir: []const u8) []const ListEntry {
     }
 }
 
-/// The entries of `/proc`, `/dev` and `/` that no filesystem holds.
-fn extraEntries(dir: []const u8) []const ListEntry {
+/// The entries of `/proc` and `/` that no filesystem holds.
+noinline fn extraEntries(dir: []const u8) []const ListEntry {
     const DIR = abi.DT.DIR;
     const REG = abi.DT.REG;
     if (std.mem.eql(u8, dir, "/")) return &.{ .{ .name = "proc", .type = DIR }, .{ .name = "dev", .type = DIR }, .{ .name = "sys", .type = DIR } };
     inline for (procfs.sys_tree) |e| {
         if (e.file == null and std.mem.eql(u8, dir, e.path)) return comptime sysChildren(e.path);
     }
-    if (std.mem.eql(u8, dir, "/dev")) return &.{
-        .{ .name = "null", .type = abi.DT.CHR, .ino = 0x103 }, // the numbers `stat` gives (`deviceStat`, `ptmxStat`)
-        .{ .name = "zero", .type = abi.DT.CHR, .ino = 0x105 },
-        .{ .name = "urandom", .type = abi.DT.CHR, .ino = 0x109 },
-        .{ .name = "random", .type = abi.DT.CHR, .ino = 0x108 },
-        .{ .name = "ptmx", .type = abi.DT.CHR, .ino = 6 },
-        .{ .name = "tty", .type = abi.DT.CHR, .ino = 7 },
-        .{ .name = "pts", .type = DIR },
-    };
     if (std.mem.eql(u8, dir, "/proc")) return &.{ .{ .name = "self", .type = DIR }, .{ .name = "stat", .type = REG }, .{ .name = "meminfo", .type = REG }, .{ .name = "cpuinfo", .type = REG }, .{ .name = "syscalls", .type = REG }, .{ .name = "lockstat", .type = REG }, .{ .name = "mounts", .type = REG }, .{ .name = "sys", .type = DIR }, .{ .name = "net", .type = DIR } };
     // A thread's directory, `/proc/<pid>/task/<tid>`.
     if (named(dir) == .directory and std.mem.indexOf(u8, dir, "/task/") != null) return &.{ .{ .name = "comm", .type = REG }, .{ .name = "stat", .type = REG } };
@@ -3725,24 +3734,23 @@ fn extraEntries(dir: []const u8) []const ListEntry {
 
 /// The entry of the directory `dir` at `position`, which is moved past it;
 /// null at the end. Position 0 is the start.
-fn nextEntry(dir: []const u8, position: *u64, name_buf: []u8) ?ListEntry {
+noinline fn nextEntry(dir: []const u8, position: *u64, name_buf: []u8) ?ListEntry {
     // (A small frame: the filesystem is asked from here, and goes deep.)
     const extra = extraEntries(dir);
     var out: ListEntry = undefined;
-    var fs_base: u64 = LIST_BASE;
-    switch (ownEntry(dir, extra, position, name_buf, &out, &fs_base)) {
+    switch (ownEntry(dir, extra, position, name_buf, &out)) {
         .entry => return out,
         .end => return null,
         .filesystem => {},
     }
-    return if (fsEntry(dir, extra, position, fs_base, name_buf, &out)) out else null;
+    return if (fsEntry(dir, extra, position, LIST_BASE, name_buf, &out)) out else null;
 }
 
 /// What this file lists of `dir` itself, before the filesystem's entries:
-/// "." and "..", `extra`, the threads and processes of `/proc`, the block
-/// devices of `/dev`. `.filesystem`: the filesystem's turn, its positions
-/// moved up by `fs_base`.
-noinline fn ownEntry(dir: []const u8, extra: []const ListEntry, position: *u64, name_buf: []u8, out: *ListEntry, fs_base: *u64) enum { entry, end, filesystem } {
+/// "." and "..", `extra`, the threads and processes of `/proc`.
+/// `.filesystem`: the filesystem's turn, its positions moved up by
+/// `LIST_BASE`.
+noinline fn ownEntry(dir: []const u8, extra: []const ListEntry, position: *u64, name_buf: []u8, out: *ListEntry) enum { entry, end, filesystem } {
     if (position.* < LIST_BASE) {
         const index: usize = @intCast(position.*);
         position.* += 1;
@@ -3770,15 +3778,6 @@ noinline fn ownEntry(dir: []const u8, extra: []const ListEntry, position: *u64, 
         out.* = .{ .name = name, .type = abi.DT.DIR };
         return .entry;
     }
-    if (std.mem.eql(u8, std.mem.trimEnd(u8, dir, "/"), "/dev/pts")) {
-        // A device for each pseudo-terminal whose master is open, by
-        // number: the position is LIST_BASE + the next number to look at.
-        const next = kpty.nextListed(position.* - LIST_BASE) orelse return .end;
-        position.* = LIST_BASE + next + 1;
-        const name = std.fmt.bufPrint(name_buf, "{d}", .{next}) catch return .end;
-        out.* = .{ .name = name, .type = abi.DT.CHR, .ino = next + 3 };
-        return .entry;
-    }
     if (std.mem.eql(u8, dir, "/proc")) {
         // Then a directory for each process, lowest ID first: the position
         // is LIST_BASE + the last ID listed, so processes that come and go
@@ -3788,26 +3787,6 @@ noinline fn ownEntry(dir: []const u8, extra: []const ListEntry, position: *u64, 
         const name = std.fmt.bufPrint(name_buf, "{d}", .{next}) catch return .end;
         out.* = .{ .name = name, .type = abi.DT.DIR };
         return .entry;
-    }
-    // In `/dev`: the block devices first, in the order they were found
-    // (the position is `LIST_BASE` and how many were listed), then what
-    // a filesystem holds there, from `DEV_FS_BASE` on.
-    const DEV_FS_BASE: u64 = 1 << 32;
-    if (std.mem.eql(u8, dir, "/dev")) {
-        fs_base.* = LIST_BASE + DEV_FS_BASE;
-        if (position.* < fs_base.*) {
-            var it = blk_registry.iterator();
-            var i: u64 = 0;
-            while (it.next()) |d| : (i += 1) {
-                if (i < position.* - LIST_BASE) continue;
-                position.* += 1;
-                const name = d.name[0..@min(d.name.len, name_buf.len)];
-                @memcpy(name_buf[0..name.len], name);
-                out.* = .{ .name = name_buf[0..name.len], .type = abi.DT.BLK, .ino = blockIno(d) };
-                return .entry;
-            }
-            position.* = fs_base.*;
-        }
     }
     return .filesystem;
 }
@@ -3825,11 +3804,26 @@ noinline fn fsEntry(dir: []const u8, extra: []const ListEntry, position: *u64, f
             .directory => abi.DT.DIR,
             .file => abi.DT.REG,
             .symlink => abi.DT.LNK,
-            .fifo => abi.DT.FIFO,
+            .fifo => specialType(dir, entry.name),
         }, .ino = entry.ino };
         return true;
     }
     return false;
+}
+
+/// The type a listing gives the special file `name` in `dir`, by its word
+/// (`devices.Special`): a FIFO, a socket's name, a character or block
+/// device's node; `DT_UNKNOWN` if that cannot be found out now.
+noinline fn specialType(dir: []const u8, name: []const u8) u8 {
+    const path = std.mem.concat(heap.allocator, u8, &.{ dir, if (dir.len == 1) "" else "/", name }) catch return abi.DT.UNKNOWN;
+    defer heap.allocator.free(path);
+    const word = vfs.fifoAt(path) orelse return abi.DT.UNKNOWN;
+    return switch (Special.of(word).kind()) {
+        .fifo => abi.DT.FIFO,
+        .socket => abi.DT.SOCK,
+        .char => abi.DT.CHR,
+        .block => abi.DT.BLK,
+    };
 }
 
 /// `rseq`: register the calling thread's restartable-sequence area, or
@@ -3895,6 +3889,12 @@ fn statFd(fd: u64, st: *abi.Stat) ?u64 {
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
     st.* = .{};
+    // A device opened by a node: what `stat` said of the node (a slave
+    // of a pseudo-terminal as its node in `/dev/pts` is, below).
+    if (of.device.rdev != 0 and of.kind != .pty_slave) {
+        st.* = deviceStat(&of.device);
+        return null;
+    }
     switch (of.kind) {
         .console => {
             st.mode = abi.S.IFCHR | 0o620;
@@ -3905,7 +3905,8 @@ fn statFd(fd: u64, st: *abi.Stat) ?u64 {
             st.mode = abi.S.IFIFO | 0o600;
             st.blksize = kpipe.SIZE;
         },
-        .null_device, .zero_device, .random_device => st.* = deviceStat(of.kind, of.path),
+        // (Opened by a node always: above.)
+        .null_device, .zero_device, .random_device, .full_device => st.mode = abi.S.IFCHR | 0o666,
         .directory => st.* = directoryStat(of.path),
         // No file of any kind: what Linux says of its anonymous files.
         .eventfd, .epoll, .signalfd, .inotify => st.mode = 0o600,
@@ -4011,7 +4012,7 @@ fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
         },
         3 => { // F_GETFL
             const access: u64 = switch (of.kind) {
-                .console, .null_device, .zero_device, .random_device, .eventfd, .socket, .pty_master, .pty_slave => abi.O.RDWR,
+                .console, .null_device, .zero_device, .random_device, .full_device, .eventfd, .socket, .pty_master, .pty_slave => abi.O.RDWR,
                 .epoll, .signalfd, .inotify => abi.O.RDONLY,
                 .file => (if (!of.readable) @as(u64, abi.O.WRONLY) else if (of.writable) @as(u64, abi.O.RDWR) else abi.O.RDONLY) |
                     (if (of.append) @as(u64, abi.O.APPEND) else 0),
@@ -4405,7 +4406,7 @@ fn pollState(of: *OpenFile, events: i16) i16 {
             if (st.hung_up) r |= abi.POLL.HUP;
             return r;
         },
-        .null_device, .zero_device, .random_device => return events & (abi.POLL.IN | abi.POLL.OUT),
+        .null_device, .zero_device, .random_device, .full_device => return events & (abi.POLL.IN | abi.POLL.OUT),
         .directory => return events & abi.POLL.IN,
         // A file can always be read.
         .file => return events & (abi.POLL.IN | abi.POLL.OUT),
@@ -4927,7 +4928,7 @@ fn unixBind(u: *kunix.Unix, addr: u64, len: u64) u64 {
             const parent = if (slash == 0) "/" else given.text[0..slash];
             if (named(parent) != .directory) return err(.NOENT);
             if (!vfs.isWritableWalked(given.text, &given.walked)) return err(.ROFS);
-            const id = kunix.newId() | SOCKET_ENTRY;
+            const id = Special.socket(kunix.newId()).word;
             vfs.makeFifoWalked(given.text, &given.walked, id) catch |e| return vfsError(e);
             if (thread.current().process) |p| vfs.setMode(given.text, createMode(p, 0o777)) catch {};
             ownCreated(given.text);
@@ -7466,17 +7467,19 @@ fn sysSetgroups(size: u64, list: u64) u64 {
 /// `target`, read-only, or the myfs ("myfs", `fs/myfsfs.zig`) or FAT32
 /// ("vfat", `fs/fatfs.zig`) one, read-write unless `MS_RDONLY` asks for
 /// read-only (`EROFS` for read-write on a device that cannot be written).
-/// The source is "/dev/" and the name the block layer gave the device
-/// (`/dev/nvme0n1p2`), as `mount(8)` passes it; the name is taken as the
-/// device's, not looked up as a path (so a link to the node is not
-/// followed). Another type is `ENODEV`;
+/// The source is a path to a block device's node (`/dev/nvme0n1p2`, or
+/// one `mknod` made anywhere), as on Linux: the device of its number.
+/// "devtmpfs" and "devpts" mount the kernel's `/dev` (`fs/devtmpfs.zig`)
+/// and `/dev/pts` (`fs/devpts.zig`) there too, their source not looked
+/// at. Another type is `ENODEV`;
 /// `MS_RDONLY` is needed for EROFS (`EROFS` without it: it cannot be
 /// written), and a flag beyond those that ask for no more than that is
 /// `EINVAL` (no remount, bind or move); `data` (the options) is not
 /// looked at. Only for user 0 seeing the whole filesystem (`EPERM`; Linux
 /// needs `CAP_SYS_ADMIN`): mounts are seen by every process, so one in a
 /// view (`view.zig`) could change what others see. `ENOTBLK` for a source
-/// not in /dev, `ENOENT` for no such device, `EBUSY` for a device or
+/// that is no block device's node, `ENOENT` for none there, `ENXIO` for
+/// a node of a number no device has, `EBUSY` for a device or
 /// directory that has a filesystem mounted, `EINVAL` for a device that
 /// holds no volume of that type (the log says why), `EIO`, `ENOMEM`,
 /// `ENOSPC` when the mount table is full; `ENOTDIR` and the path errors
@@ -7495,12 +7498,13 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
     if (bits & ~@as(u64, abi.MS.ACCEPTED) != 0) return err(.INVAL);
     const read_only = bits & abi.MS.RDONLY != 0;
     if (!read_only and kind == .erofs) return err(.ROFS);
-    const source_len = uaccess.copyStringFromUser(&text, source_ptr) catch |e| return switch (e) {
-        error.Fault => err(.FAULT),
-        error.TooLong => err(.NOENT),
-    };
-    const source = text[0..source_len];
-    if (!std.mem.startsWith(u8, source, "/dev/")) return err(.NOTBLK);
+    // The device, by the block device node the source names (the kernel's
+    // own filesystems have none: their source is not looked at).
+    var device: ?*const blk_device.Device = null;
+    switch (kind) {
+        .devtmpfs, .devpts => {},
+        .vfat, .erofs, .myfs => if (mountSource(source_ptr, &device)) |e| return e,
+    }
     var target = switch (Path.from(CWD, target_ptr)) {
         .path => |p| p,
         .fail => |e| return e,
@@ -7511,10 +7515,36 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
         .none => return missing(target.text),
         else => return err(.NOTDIR),
     }
-    return mountAs(kind, source["/dev/".len..], target.text, read_only);
+    if (device) |d| return mountAs(kind, d.name, target.text, read_only);
+    devtmpfs.mountAt(target.text, if (kind == .devpts) devpts.get() else devtmpfs.get()) catch |e| return switch (e) {
+        error.OutOfMemory => err(.NOMEM),
+        error.TooManyMounts => err(.NOSPC),
+        error.Busy => err(.BUSY),
+    };
+    return 0;
 }
 
-const MountType = enum { vfat, erofs, myfs };
+const MountType = enum { vfat, erofs, myfs, devtmpfs, devpts };
+
+/// The block device whose node `mount`'s source names, into `out`: an
+/// error number, or null. In a frame of its own: its path is not in
+/// `sysMount`'s beside the target's.
+noinline fn mountSource(source_ptr: u64, out: *?*const blk_device.Device) ?u64 {
+    var source = switch (Path.from(CWD, source_ptr)) {
+        .path => |p| p,
+        .fail => |e| return e,
+    };
+    defer source.deinit();
+    switch (namedWalked(&source)) {
+        .none => return missing(source.text),
+        .node => |n| {
+            if (n.type != .block) return err(.NOTBLK);
+            out.* = devnode.byNumber(n.rdev) orelse return err(.NXIO);
+            return null;
+        },
+        else => return err(.NOTBLK),
+    }
+}
 
 /// The rest of `mount`: the filesystem's own. Not inlined: the volume is
 /// read below it, deep on the kernel stack, and `sysMount`'s frame holds
@@ -7524,6 +7554,7 @@ noinline fn mountAs(kind: MountType, device: []const u8, target: []const u8, rea
         .vfat => fatfs.mount(device, target, read_only),
         .erofs => erofsfs.mount(device, target),
         .myfs => myfsfs.mount(device, target, read_only),
+        .devtmpfs, .devpts => unreachable, // (`devtmpfs.mountAt`)
     };
     mounted catch |e| return switch (e) {
         error.NoDevice => err(.NOENT),
@@ -7554,9 +7585,13 @@ fn sysUmount2(target_ptr: u64, flags: u64) u64 {
         .fail => |e| return e,
     };
     defer target.deinit();
-    fatfs.unmount(target.text) catch |e| return switch (e) {
-        error.Busy => err(.BUSY),
-        error.NotMounted => if (named(target.text) == .none) missing(target.text) else err(.INVAL),
+    fatfs.unmount(target.text) catch |e| switch (e) {
+        error.Busy => return err(.BUSY),
+        // Not a volume's: the kernel's own filesystem mounted there?
+        error.NotMounted => devtmpfs.unmountAt(target.text) catch |e2| return switch (e2) {
+            error.Busy => err(.BUSY),
+            error.NotMounted => if (named(target.text) == .none) missing(target.text) else err(.INVAL),
+        },
     };
     return 0;
 }
@@ -7573,7 +7608,7 @@ noinline fn mayNotPrivileged() ?u64 {
 /// What `statfs` says of the filesystem `path` is on: a filesystem on a
 /// disk says how large and how full it is (`vfs.spaceAt`); the rest are
 /// in memory, and say what `procfs.fsMagic` gives, as do the kernel's
-/// own (`/proc`, `/sys`, `/dev`), whatever the filesystem below them is.
+/// own (`/proc`, `/sys`), whatever the filesystem below them is.
 fn statFsOf(path: []const u8) abi.StatFs {
     if (procfs.pseudoMountOf(path) != null) return .{ .type = procfs.fsMagic(path) };
     var sp: vfs.Space = undefined;
@@ -7772,7 +7807,8 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.rename => sysRename(CWD, f.rdi, CWD, f.rsi, 0),
         Sys.renameat => sysRename(f.rdi, f.rsi, f.rdx, f.r10, 0),
         Sys.renameat2 => sysRename(f.rdi, f.rsi, f.rdx, f.r10, f.r8),
-        Sys.mknodat => sysMknod(f.rdi, f.rsi, f.rdx),
+        Sys.mknod => sysMknod(CWD, f.rdi, f.rsi, f.rdx),
+        Sys.mknodat => sysMknod(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.fchmod => sysFchmod(f.rdi, f.rsi),
         Sys.chmod => sysChmod(CWD, f.rdi, f.rsi, 0),
         Sys.fchmodat => sysChmod(f.rdi, f.rsi, f.rdx, 0),

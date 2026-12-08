@@ -16,7 +16,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- A file is an object, not its path (FS-52, FS-53), with Debian's first tree made beside it (PROG-9)
+- A file is an object, not its path (FS-52, FS-60), with Debian's first tree made beside it (PROG-9)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt, and taken away again (PROG-19, PROG-20)
 - MyOS installed onto a disk (PROG-12)
@@ -203,7 +203,7 @@ Next free id: IO-18
 
 ## Storage and filesystems
 
-Next free id: FS-60
+Next free id: FS-63
 
 *Planned*
 
@@ -289,27 +289,18 @@ Next free id: FS-60
     the root today, every name above it looked up again, and a relative
     path takes the process's `files_lock` to read the working
     directory: `syscall.zig`, `plainFromUser`).
-- [ ] **FS-53 Devices as nodes of the tree**: `/dev/null`, `/dev/zero`,
-  `/dev/urandom`, `/dev/ptmx`, `/dev/tty` and the rest are comparisons
-  of the path's text in `syscall.zig` (`namedBy`), and no filesystem
-  keeps a device node, so a tree shown as `/` by `chroot` has none of
-  them unless a launcher shows `/dev` there too, and `mknod` makes
-  none. A filesystem of the kernel's for `/dev` (Linux's devtmpfs) that
-  can be mounted anywhere, device nodes in myfs and the filesystem in
-  memory (`mknod`, owner and mode kept), and `open` going by the node's
-  numbers. `/proc` mounted the same way.
-  - Decided 2026-12-08: as Linux's devtmpfs, with
-    nodes and `mknod`, which `udev`, `debootstrap` and `bwrap` expect;
-    chosen over the kernel's names found under any view's root with no
-    nodes.
-  - Decided 2026-12-08: planned, with FS-52. It takes in what stood
-    under Views as VIEW-14; FS-40 and FS-18 (a layer's and an image's
-    devices through the VFS) follow from it.
-  - *Needs* FS-52. *Done when*: a program in a Debian tree entered
-    with `chroot` alone, after `mount` of the two there, opens
-    `/dev/null` and reads `/proc/self/maps`; `mknod` of a character
-    device on myfs gives a node that opens the device; and no path of
-    `/dev` is compared as text in `syscall.zig`.
+- [ ] **FS-60 `/proc` and `/sys` as filesystems that can be mounted
+  anywhere**: `/dev` and `/dev/pts` are (`fs/devtmpfs.zig`,
+  `fs/devpts.zig`), but `/proc`, `/sys` and `/sys/fs/cgroup` are still
+  the kernel's names, compared as text before a filesystem is asked
+  (`procfs.pseudo_mounts`, `syscall.namedBy`), so a tree shown as `/`
+  by `chroot` has no `/proc` and `mount -t proc` is `ENODEV`.
+  - Decided 2026-12-08: planned, with FS-52; what was left of FS-53
+    (devices as nodes, done).
+  - *Needs* FS-52. *Done when*: a program in a Debian tree entered with
+    `chroot` alone, after `mount -t devtmpfs` and `mount -t proc` there,
+    opens `/dev/null` and reads `/proc/self/maps`; and no path of
+    `/proc` or `/sys` is compared as text in `syscall.zig`.
 
 - [ ] **FS-1 Writing a large file as fast as Linux's ext4**: `native_seq_write`
   3.7 times Linux with one copy (72.8 µs a 64 KiB call against 19.7 µs)
@@ -423,8 +414,8 @@ Next free id: FS-60
   - What reading the code found (2026-12-08; not a profile): a path
     walked from the root whatever it is relative to, and the
     `files_lock` (FS-52's second step); every path compared with the
-    kernel's own names of `/proc`, `/sys` and `/dev` before a
-    filesystem is asked (`syscall.namedBy`; FS-53); and FS-56, FS-57
+    kernel's own names of `/proc` and `/sys` before a
+    filesystem is asked (`syscall.namedBy`; FS-60; `/dev`'s are gone); and FS-56, FS-57
     and FS-58, which are candidates: this task's profile says which of
     them are done, and in what order, and one it does not bear out is
     taken out again.
@@ -474,12 +465,21 @@ Next free id: FS-60
 
 - [ ] **FS-49 What `stat` says, the rest**: `/proc/<pid>/maps` gives
   `00:00 0` for a mapped file's device and inode where Linux gives them;
-  `fstat` of an open `/dev/random` says `/dev/urandom`'s numbers (its
-  path is not kept); an open file of `/proc` has the number `stat` of
+  an open file of `/proc` has the number `stat` of
   the path it was opened by gives, which for `/proc/self/stat` and
   `/proc/<pid>/stat` of one process are two; a mount point with a space
   or a tab in its path is not written as Linux writes it in
   `/proc/mounts` (`\040`).
+- [ ] **FS-61 Hard links of FIFOs, sockets' names and device nodes**:
+  `link` of one is `EPERM` on every filesystem (`syscall.linkTry`;
+  `ramfs.link` and myfs's take regular files only), where Linux makes a
+  second name for it. Wanted when a program links one (`cp -al` of a
+  tree with nodes, `debootstrap`'s copies).
+- [ ] **FS-62 A file of `/dev` mapped shared**: a regular file made in
+  `/dev` reads and writes as one in `/tmp`, but `fs/devtmpfs.zig` gives
+  no `map_page`, so `mmap` of it with `MAP_SHARED` fails where Linux
+  maps it. Wanted when a program keeps such a file in `/dev` (`/dev/shm`
+  is usually its own mount).
 - [ ] **FS-51 Inode numbers for pipes, sockets and anonymous files**:
   `fstat` of a pipe, a socket, an `eventfd`, `epoll`, `signalfd` or
   `inotify` descriptor says inode 0 on device 0, where Linux gives each
@@ -488,15 +488,14 @@ Next free id: FS-60
   `pipe:[n]` and programs compare to tell two pipes apart.
   - *Done when*: each says a number of its own, made once when it is
     made, and `/test/inodes` checks two pipes differ.
-- [ ] **FS-40 Devices on a myfs volume through the VFS, whiteouts among
-  them**: `myfsfs.zig` answers a character or block device with
-  `What.kind` `.other` (a whiteout too, with `whiteout` set), for which
-  the VFS has no node, and its listings skip them: a program sees no
-  device there, where Linux shows a whiteout of an upper directory as a
-  character device 0/0 (`stat`, `readdir` with `DT_CHR`, `unlink`). myfs
-  itself gives them so (`Volume.lookup`, `readDir`); nothing needs them
-  through the VFS while the overlay (`fs/overlay.zig`) is what reads a
-  layer.
+- [ ] **FS-40 Whiteouts on a myfs volume through the VFS**: a device's
+  node on myfs is one through the VFS (FS-53), but a whiteout is
+  `What.kind` `.other` with `whiteout` set, and listings skip it: a
+  program sees nothing there, where Linux shows a whiteout of an upper
+  directory as a character device 0/0 (`stat`, `readdir` with
+  `DT_CHR`, `unlink`). myfs itself gives them so (`Volume.lookup`,
+  `readDir`); nothing needs them through the VFS while the overlay
+  (`fs/overlay.zig`) is what reads a layer.
 - [ ] **FS-50 A disk's own device number for what is mounted from it**:
   every mount is an anonymous device (major 0), a volume on a disk too,
   where Linux gives a file of one its block device's number (`st_dev`
@@ -931,7 +930,7 @@ Linux) or the view's (said in one place).
   directory of one, for a bind), the place it is shown, and its flags
   (`MS_RDONLY`, `MS_NOSUID`, `MS_NODEV`, `MS_NOEXEC`, looked at by the
   walk, `execve` and `open`); as many entries as memory allows; the
-  filesystem in memory, `/proc` and `/dev` (FS-53) mounted into it by
+  filesystem in memory, `/proc` and `/dev` (FS-60) mounted into it by
   `mount`; `mount` and `umount2` on the caller's table;
   `/proc/self/mountinfo` and `/proc/mounts` saying it. A view made from
   another has a copy of its table. `chroot` and `pivot_root` act on the
@@ -946,7 +945,7 @@ Linux) or the view's (said in one place).
     and `/dev`, and makes the root its own; each is an entry with
     flags, which a pair of paths cannot say. The view's paths stay the
     outer limit of what any entry may show.
-  - *Needs* FS-52, FS-53. *Done when*: a volume mounted by a process in
+  - *Needs* FS-52, FS-60. *Done when*: a volume mounted by a process in
     a view is seen there and nowhere else, and is unmounted when the
     last process of the view ends; twenty mounts in one view work; a
     write under a mount made read-only is `EROFS` there and goes
@@ -970,8 +969,8 @@ Linux) or the view's (said in one place).
 - [ ] **VIEW-13 `dpkg --root` into a tree shown as `/`**: `dpkg` runs a
   package's maintainer scripts in the tree it installs into by `chroot`,
   which is there (views that move); what is left is to see it work, with
-  what the scripts need of `/dev` and `/proc` in such a tree (FS-53).
-  - *Needs* PROG-1, FS-53. *Done when*: `dpkg --root` installs a package with
+  what the scripts need of `/dev` and `/proc` in such a tree (FS-60).
+  - *Needs* PROG-1, FS-60. *Done when*: `dpkg --root` installs a package with
     maintainer scripts into a tree of its own in QEMU, and the scripts
     ran inside it.
 - [ ] **VIEW-6 Who may change the machine's network**: now Linux's effective user
@@ -1276,8 +1275,8 @@ Next free id: PROG-22
     QEMU jobs, the scenario passing on it, and its size, packed and
     unpacked, written down (the first one made on a pull request: 69
     packages, 71 MiB packed). Device nodes in the archive are not made
-    (`app/untar.zig` counts them); making them once myfs keeps them is
-    FS-53's.
+    (`app/untar.zig` counts them); making them, now that myfs keeps them,
+    is left.
   - *Done when*: a QEMU case boots with an empty state
     volume, finds Debian's tree in place after it, in its own named
     tree laid over the root, starts `dash` and `dpkg --version` from
@@ -1346,7 +1345,7 @@ Next free id: PROG-22
     once, while the prompt that asked is still running from the image
     (the kernel lays it at boot only; the link makes it the next
     boot's), and how `dpkg` runs in the tree before then (`chroot`
-    into it, which needs `/dev` and `/proc` there: FS-53); what is
+    into it, which needs `/dev` and `/proc` there: FS-60); what is
     said and left behind when the network fails halfway.
   - *Needs* PROG-9 (the list, the named tree), PROG-1 (`dpkg` runs).
     *Done when*: a QEMU case boots the image with an empty state
@@ -1450,7 +1449,9 @@ Next free id: PROG-22
   a line longer than 256 bytes in one call (it is given in pieces of 256,
   the kernel's buffer: `syscall.ptyRead`). And `/proc/self/fd/<n>` as
   links, which glibc's `ttyname` reads first (it finds a pseudo-terminal
-  by looking through `/dev/pts` meanwhile).
+  by looking through `/dev/pts` meanwhile), and which `/dev/fd`,
+  `/dev/stdin`, `/dev/stdout` and `/dev/stderr` point into (they lead
+  nowhere until then).
 - [ ] **PROG-3 `ping` as the real one** (if it stays MyOS's own): goes on until
   interrupted when no count is given (now four), errors that come back
   for a request (ICMP unreachable, time exceeded) shown, `connect` and
@@ -1676,7 +1677,7 @@ them, and a graphical terminal runs.
     comes after the first desktop): the compositor is started as user 0
     with no profile, and is given its devices through one when there
     are profiles.
-  - *Needs* DESK-2, DESK-3, FS-53. *Done when*: `seatd` runs, a
+  - *Needs* DESK-2, DESK-3. *Done when*: `seatd` runs, a
     program using libseat and libinput opens the display and the input
     devices through it and through no other way, and a device plugged
     in while it runs is seen.

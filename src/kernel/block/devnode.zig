@@ -7,9 +7,10 @@
 //! which a mounted filesystem would not survive; a tool that makes a
 //! filesystem writes its image on the host (`tools/`).
 //!
-//! `syscall.zig` gives the names (`/dev/<the registry's name>`), `stat`
-//! (a block device, with its number) and the two `ioctl`s tools ask a
-//! disk its size with.
+//! Its node in `/dev` (`fs/devtmpfs.zig`), by the registry's name, or
+//! one `mknod` made anywhere, opens it by its number (`byNumber`);
+//! `syscall.zig` gives `stat` of what is open (a block device, with its
+//! number) and the two `ioctl`s tools ask a disk its size with.
 
 const std = @import("std");
 const vfs = @import("../vfs.zig");
@@ -54,6 +55,15 @@ pub fn number(d: *const blk.Device) u64 {
         if (one == d) break;
     }
     return (259 << 8) | (minor & 0xFF);
+}
+
+/// The device of number `rdev` (a block device node's), if there is one.
+pub fn byNumber(rdev: u64) ?*const blk.Device {
+    var it = registry.iterator();
+    while (it.next()) |d| {
+        if (number(d) == rdev) return d;
+    }
+    return null;
 }
 
 fn size(n: *const vfs.Node) u64 {

@@ -24,10 +24,18 @@ var devices: table.Table(CAPACITY) = .{};
 /// Fails if the name is taken or not a valid name, the geometry is not
 /// one the layer accepts, or the table is full.
 pub fn register(d: blk.Device) AddError!*const blk.Device {
-    const held = lock.acquire();
-    defer lock.release(held);
-    return devices.add(d);
+    const added = blk: {
+        const held = lock.acquire();
+        defer lock.release(held);
+        break :blk try devices.add(d);
+    };
+    if (on_added) |f| f(added);
+    return added;
 }
+
+/// Told of each device added from when it is set (`/dev`'s node for it:
+/// `fs/devtmpfs.zig`), without the lock. Set once.
+pub var on_added: ?*const fn (d: *const blk.Device) void = null;
 
 /// The device named `name`, or null.
 pub fn find(name: []const u8) ?*const blk.Device {

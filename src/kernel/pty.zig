@@ -42,6 +42,7 @@ const abi = @import("abi");
 const heap = @import("heap.zig");
 const proc = @import("process.zig");
 const readiness = @import("readiness.zig");
+const devpts = @import("fs/devpts.zig");
 const signal = @import("signal.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
 const tty = @import("tty.zig");
@@ -120,16 +121,23 @@ var table: [MAX]?*Pty = @splat(null);
 pub fn create(uid: u32, gid: u32) error{ NoSpace, OutOfMemory }!*Pty {
     const t = try heap.allocator.create(Pty);
     t.* = .{ .index = 0, .uid = uid, .gid = gid };
-    const held = table_lock.acquire();
-    defer table_lock.release(held);
-    for (&table, 0..) |*slot, i| {
-        if (slot.* != null) continue;
-        t.index = @intCast(i);
-        slot.* = t;
-        return t;
+    const placed = blk: {
+        const held = table_lock.acquire();
+        defer table_lock.release(held);
+        for (&table, 0..) |*slot, i| {
+            if (slot.* != null) continue;
+            t.index = @intCast(i);
+            slot.* = t;
+            break :blk true;
+        }
+        break :blk false;
+    };
+    if (!placed) {
+        heap.allocator.destroy(t);
+        return error.NoSpace;
     }
-    heap.allocator.destroy(t);
-    return error.NoSpace;
+    devpts.changed(t.index); // its name in `/dev/pts`
+    return t;
 }
 
 fn free(s: *readiness.Source) void {
@@ -175,6 +183,7 @@ pub fn closeMaster(t: *Pty) void {
         @atomicStore(bool, &t.master_open, false, .monotonic); // (`find` looks without the lock)
         t.changedLocked(true, true);
     }
+    devpts.changed(t.index); // its name gone from `/dev/pts`
     unref(t);
 }
 

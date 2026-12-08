@@ -349,6 +349,33 @@ commands retried and the controller reset as Linux does, a watchdog for
 the commands nobody waits for). Read: `src/drivers/`,
 `src/arch/x86_64/apic.zig`, `src/firmware/acpi.zig`.
 
+**Device nodes.** A device is reached through a node of the tree, as on
+Linux: a name with a type (character or block) and a device number
+(Linux's major and minor, `src/kernel/devices.zig`). A filesystem keeps a
+node as it keeps a FIFO, a name and a word (`devices.Special`: a FIFO's,
+a socket's name's or a node's, which the cache of names keeps too), and
+an `open` goes by the word, never by the name: the table from number to
+driver is `devices.charOf` (`null` 1:3, `zero` 1:5, `full` 1:7, `random`
+1:8, `urandom` 1:9, `tty` 5:0, `console` 5:1, `ptmx` 5:2, a
+pseudo-terminal's slave 136:n) and, for the disks, their partitions and
+the seed, `block/devnode.zig` (259:n, n their place in the registry); a
+number nothing has is `ENXIO`. So a node made with `mknod` anywhere opens
+the same device, one renamed still does, and `stat` gives its type,
+`st_rdev`, mode and owner. `/dev` is a filesystem in memory of its own
+(`fs/devtmpfs.zig`, Linux's devtmpfs), filled at boot with a node for each
+of these devices (Linux's modes; all root's), `pts`, the links `fd`,
+`stdin`, `stdout` and `stderr`, and a node for every block device the
+registry has or adds; programs change it as any filesystem in memory.
+`/dev/pts` is devpts (`fs/devpts.zig`): a node for each pseudo-terminal
+whose master is open, which the cache of names is told of when one comes
+or goes. Both can be mounted elsewhere too (`mount -t devtmpfs`, `-t
+devpts`), one filesystem wherever they are, with the device numbers
+`stat` has always given them (0:23, 0:24). Nodes can be made in `/tmp`,
+`/dev` and on myfs (an inode of the type, its number on the medium);
+FAT32 and devpts answer `EPERM`, as Linux's do, and the image and EROFS
+`EROFS`. Making a device's node needs user 0 with no view
+([decisions](decisions.md#after-010)).
+
 **Hardening.** What limits a bug or an attacker: SMEP, SMAP and UMIP
 where the CPU has them; the kernel is never writable and executable at
 once under any address, its relocated constants are read-only once it
@@ -419,7 +446,8 @@ finds the layout it has.
 | `/var`, `/run` | State the system keeps (on the state partition, when the system boots from its disk); what is only there while it runs |
 | `/tmp` | Temporary files, in memory (`fs/tmpfs.zig`) |
 | `/mnt`, `/media` | Other disks |
-| `/proc`, `/dev` | Made by the kernel (`procfs.zig`; `syscall.zig` and, for the disks and their partitions, `block/devnode.zig`) |
+| `/proc` | Made by the kernel (`procfs.zig`, `syscall.zig`) |
+| `/dev`, `/dev/pts` | Device nodes, filesystems of the kernel's in memory (`fs/devtmpfs.zig`, `fs/devpts.zig`; [device nodes](#subsystems)) |
 | `/boot` | The kernel and the boot loader, on the ISO |
 | `/test`, `/fixtures` | Test images only: MyOS's test programs, and programs built for Linux by `tests/fixtures/build.sh` |
 

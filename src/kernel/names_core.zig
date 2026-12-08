@@ -119,9 +119,10 @@ pub const Kind = enum(u8) {
     file,
     directory,
     symlink,
-    /// A FIFO, or a socket's name: `fifo` is its number.
+    /// A special file (a FIFO, a socket's name, a device node): `fifo` is
+    /// its word (`devices.Special`).
     fifo,
-    /// Something the VFS has no node for (a device on a disk's volume).
+    /// Something the VFS has no node for (a whiteout on a disk's volume).
     other,
 };
 

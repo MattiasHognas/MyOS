@@ -25,6 +25,7 @@ test {
     std.testing.refAllDecls(@import("tar_test.zig"));
     std.testing.refAllDecls(@import("untar_test.zig"));
     std.testing.refAllDecls(@import("ramfs_test.zig"));
+    std.testing.refAllDecls(@import("devices_test.zig"));
     std.testing.refAllDecls(@import("tty_test.zig"));
     std.testing.refAllDecls(@import("signal_frame_test.zig"));
     std.testing.refAllDecls(@import("ansi_test.zig"));
