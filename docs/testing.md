@@ -264,17 +264,22 @@ The frame check bounds one function; total stack depth is measured at run
 time. The test kernel records the high-water mark of every kernel stack
 (`-Dstack-usage`, see [debugging](debugging.md)) and the test scenarios
 fail if any thread used more than 12 of its 16 KiB (`MYOS_STACK_PEAK ...
-limit=12288`; the interrupt stacks the same). The Debug runs reach about
-10 KiB (2026-12-06; `-Dstack-probe` puts the deepest there in the `execve`
-of a program with an interpreter: the lookup of the interpreter's path and
-the name cache's insert of it under a spinlock); an interrupt that preempts
-a thread at its deepest adds about a kilobyte on the thread's stack. (So it
-went once before the limit moved: 10336 bytes in the I/O stress case under
-KVM, a `stat` through myfs on the disk reading a tree node through the page
-cache, preempted. `statInto` and myfs's `fifoAt` gave about a kilobyte of
-their frames back for it.) Where the depth of a path comes from: build the
-test kernel with `-Dstack-probe` ([debugging](debugging.md)), which lists
-the deepest path of each system call with every frame's size.
+limit=12288`; the interrupt stacks the same). The deepest paths are calls
+into a filesystem on a disk through the overlay, read cold: the case
+"system image: execve of a program with an interpreter, statx, statfs and
+openat through the overlay into a myfs volume read cold" makes them (a
+myfs volume whose tree has two levels, mounted again with the page cache
+emptied before each call, `image_cases.coldCase`). In a Debug build it
+reaches 10.5 to 10.7 KiB (2026-12-08; before the frames below were made
+smaller, 14320 bytes, as a Debian tree on the state measured): the lookup
+of the interpreter's path, down through the overlay, myfs's tree and the
+page cache to the heap. With `-Dstack-probe` (frames a little larger)
+`execve` 11384, `statx` 11144, `statfs` and `openat` 10616 (15416, 12696,
+12184 and 12168 before). An interrupt that preempts a thread at its deepest adds
+about a kilobyte on the thread's stack. Where the depth of a path comes
+from: build the test kernel with `-Dstack-probe`
+([debugging](debugging.md)), which lists the deepest path of each system
+call with every frame's size.
 
 What makes a Debug frame large, and what was done about it (2026-11-30):
 every value of every statement gets a slot of its own, and every arm of a
@@ -291,6 +296,21 @@ during it, goes into a callee that has returned by then (`Head.fill` in
 `cpuinfo.format`, `tcp.writeHeader`). Error return traces are off in the
 kernel (`error_tracing = false`): nothing prints them, and every entry point
 kept a buffer of 32 addresses for one.
+
+The same for the path walk and `execve` (2026-12-08): a function whose
+frame is on the stack under a walk calls the walk from a frame that holds
+nothing else, its preparation and what it does with the answer in
+functions of their own (`vfs.walk` and `Walker.next`, `Walk.stepIn`,
+`Path.fromFollowing` and `Path.Walking`, `process.lookupFollowing` and
+`Following`); `execve` reads the program and its interpreter from frames
+near the top of the system call, and builds the image after, in frames
+that are not on the stack while a file is looked up or read
+(`ExecFiles`); what it is asked comes by pointer (`process.Exec`), not as
+six slices; a system call that may or may not follow a link calls
+`Path.fromFollowing` once, not one of two inlined calls (each kept its own
+result in the frame); myfs's `Tree.load` makes and hangs the node it read
+in functions of their own, and `Volume.findEntry` looks at what it found
+in one.
 
 `scripts/test-check-frames.sh` tests the script itself against hand-written
 disassembly. The limits can be changed with `MYOS_FRAME_HARD_LIMIT`,

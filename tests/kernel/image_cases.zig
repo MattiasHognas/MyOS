@@ -247,6 +247,102 @@ noinline fn overlayNumbers() ?u32 {
     return null;
 }
 
+// ---------------------------------------------------------------------
+// Deep paths: a program and its interpreter on the state, read cold
+
+/// A program whose interpreter (`PT_INTERP`) is `COLD_INTERP`, made by the
+/// caller (`main.zig`'s `buildElf`) before `coldCase` runs.
+pub var cold_program: []const u8 = &.{};
+const COLD_DIR = "/mnt/cold/a/b/c";
+pub const COLD_INTERP = COLD_DIR ++ "/interp";
+const COLD_PROGRAM = COLD_DIR ++ "/program";
+/// The program again, where nothing of the volume is on the way to it:
+/// only the interpreter is looked up and read through the overlay.
+const TMP_PROGRAM = "/tmp/cold-program";
+/// Empty files beside the program, enough that the volume's tree has
+/// more than a level (the root is read when the volume is mounted, what
+/// is below it only when a path leads there).
+const FILLERS = 200;
+
+/// The calls that go deepest into a filesystem (Linux's own, as
+/// programs make them): an `execve` of a program with an interpreter,
+/// and `statx`, `statfs` and `openat`, through the overlay into a myfs
+/// volume whose tree and data are read from the disk, with nothing of it
+/// in a cache. The suite's check of the kernel stack's peak
+/// (`MYOS_STACK_PEAK`) is what fails if they go too deep. For `onThread`:
+/// 0, or the check that failed.
+pub fn coldCase() u32 {
+    if (!myfs_cases.openDisk(8)) return 1;
+    defer myfs_cases.closeDisk();
+    defer vfs.unlink(TMP_PROGRAM) catch {};
+    if (coldMounted(coldFiles)) |code| return code;
+    const calls = [_][2][]const u8{
+        .{ "run", COLD_PROGRAM },
+        .{ "run", TMP_PROGRAM },
+        .{ "statx", COLD_INTERP },
+        .{ "statfs", COLD_INTERP },
+        .{ "open", COLD_INTERP },
+    };
+    for (calls, 0..) |call, i| {
+        cold_call = call;
+        if (coldMounted(coldCall)) |code| return code + 30 * @as(u32, @intCast(i));
+    }
+    return 0;
+}
+
+/// What `coldCall` asks `/test/exec` to do, and of which path.
+var cold_call: [2][]const u8 = .{ "", "" };
+
+/// `f` run with the volume mounted at /media and the overlay at /mnt,
+/// nothing of the volume in the page cache before; null, or the check
+/// that failed.
+noinline fn coldMounted(f: *const fn () u32) ?u32 {
+    _ = kernel_root.kernel.pagecache.dropAll();
+    myfs_cases.myfsfs.mountDevice(&myfs_cases.dev, "/media", false) catch return 2;
+    const failed = if (caseMount()) blk: {
+        const code = f();
+        break :blk if (!caseUnmount()) 60 else code;
+    } else 3;
+    myfs_cases.myfsfs.unmount("/media") catch return 62;
+    return if (failed == 0) null else failed;
+}
+
+/// `/test/exec` asked to do `cold_call`: a program run (the
+/// interpreter's exit status is its argument count), or the interpreter
+/// asked about.
+noinline fn coldCall() u32 {
+    const run = std.mem.eql(u8, cold_call[0], "run");
+    return coldRun(&.{ "/test/exec", cold_call[0], cold_call[1] }, if (run) 1 else 0);
+}
+
+/// The interpreter (a copy of `/fixtures/musl-hello-static-pie`) and the
+/// program on the state, a few directories down, with the fillers; the
+/// program in /tmp as well.
+noinline fn coldFiles() u32 {
+    const size = helpers.fileSize("/fixtures/musl-hello-static-pie") orelse return 10;
+    const interp = heap.allocator.alloc(u8, @intCast(size)) catch return 11;
+    defer heap.allocator.free(interp);
+    if (helpers.readFileAt("/fixtures/musl-hello-static-pie", 0, interp) != size) return 12;
+    for ([_][]const u8{ "/mnt/cold", "/mnt/cold/a", "/mnt/cold/a/b", COLD_DIR }) |dir| vfs.mkdir(dir) catch return 13;
+    for (0..FILLERS) |i| {
+        var name: [32]u8 = undefined;
+        if (!put(std.fmt.bufPrint(&name, COLD_DIR ++ "/f{d}", .{i}) catch unreachable, "")) return 16;
+    }
+    if (!put(COLD_INTERP, interp) or !put(COLD_PROGRAM, cold_program) or !put(TMP_PROGRAM, cold_program)) return 14;
+    for ([_][]const u8{ COLD_INTERP, COLD_PROGRAM, TMP_PROGRAM }) |path| vfs.setMode(path, 0o755) catch return 15;
+    return 0;
+}
+
+/// `/test/exec` run with `argv`; 0 if it exits with `want`.
+noinline fn coldRun(argv: []const []const u8, want: u64) u32 {
+    const code = helpers.runProgramArgs("/test/exec", argv, &.{}) orelse return 25;
+    if (code != want) {
+        say("  cold case: /test/exec exit", @intCast(code));
+        return 26;
+    }
+    return 0;
+}
+
 /// A partition is found by its label and by its names; what there is
 /// none of is not.
 pub fn labels() u32 {

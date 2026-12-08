@@ -2230,19 +2230,64 @@ pub fn growFiles(p: *Process, slots: usize) bool {
 /// `/bin/sh` or `/lib64/ld-linux-x86-64.so.2` is, as the calling
 /// process's view shows it (`view.zig`). Released with `vfs.release`.
 /// `error.FileNotFound`, `error.NameTooLong`, `error.OutOfMemory`.
-pub fn lookupFollowing(path: []const u8) !vfs.Node {
-    const storage = try heap.allocator.alloc(u8, 3 * abi.PATH_MAX);
-    defer heap.allocator.free(storage);
-    const plain = vfs.normalize(storage[0..abi.PATH_MAX], "/", path) catch return error.FileNotFound;
-    // Within the calling process's view: a program, its script's
-    // interpreter, its dynamic loader.
-    const v: ?*kview.View = if (thread.current().process) |p| @atomicLoad(?*kview.View, &p.view, .acquire) else null;
+///
+/// (Its frame is on the stack under the walk, deep in an `execve`: what
+/// comes before and after the walk is done in functions of their own.)
+pub fn lookupFollowing(path: []const u8) error{ FileNotFound, OutOfMemory }!vfs.Node {
+    var at: Following = .{};
+    defer at.deinit();
+    try at.prepare(path);
     // One walk: the links followed, and the file found by what the walk
     // came to.
-    var walked: vfs.Walked = undefined;
-    const followed = vfs.walk(storage[abi.PATH_MAX..][0..abi.PATH_MAX], storage[2 * abi.PATH_MAX ..], plain, true, viewCheck(v), &walked) catch return error.FileNotFound;
-    if (!kview.sees(v, followed)) return error.FileNotFound;
-    return vfs.lookupWalked(followed, &walked) orelse error.FileNotFound;
+    if (!at.walk()) return error.FileNotFound;
+    return at.node() orelse error.FileNotFound;
+}
+
+/// A lookup by `lookupFollowing`, in the steps it is made in.
+const Following = struct {
+    /// The path made plain, where the walk takes it, and space for the
+    /// walk to work in: three buffers of `PATH_MAX` bytes.
+    storage: []u8 = &.{},
+    plain: []const u8 = &.{},
+    /// Within the calling process's view: a program, its script's
+    /// interpreter, its dynamic loader. What the walk asks of it.
+    view: ?*const kview.View = null,
+    allowed: ?vfs.Allowed = null,
+    /// What the walk came to.
+    followed: []const u8 = &.{},
+    walked: vfs.Walked = .{},
+
+    /// The buffers taken, `path` made plain in them, and the view
+    /// looked at.
+    noinline fn prepare(at: *Following, path: []const u8) error{ FileNotFound, OutOfMemory }!void {
+        at.storage = try heap.allocator.alloc(u8, 3 * abi.PATH_MAX);
+        at.plain = vfs.normalize(at.storage[0..abi.PATH_MAX], "/", path) catch return error.FileNotFound;
+        at.view = callerView();
+        at.allowed = viewCheck(at.view);
+    }
+
+    /// The walk, from a frame that holds nothing else (what it calls goes
+    /// deep); false if it found nothing.
+    noinline fn walk(at: *Following) bool {
+        at.followed = vfs.walk(at.storage[abi.PATH_MAX..][0..abi.PATH_MAX], at.storage[2 * abi.PATH_MAX ..], at.plain, true, at.allowed, &at.walked) catch return false;
+        return true;
+    }
+
+    /// The file the walk came to, if the view shows it.
+    noinline fn node(at: *const Following) ?vfs.Node {
+        if (!kview.sees(at.view, at.followed)) return null;
+        return vfs.lookupWalked(at.followed, &at.walked);
+    }
+
+    fn deinit(at: *const Following) void {
+        if (at.storage.len != 0) heap.allocator.free(at.storage);
+    }
+};
+
+/// The calling process's view (null: a kernel thread's, or all of it).
+fn callerView() ?*kview.View {
+    const p = thread.current().process orelse return null;
+    return @atomicLoad(?*kview.View, &p.view, .acquire);
 }
 
 /// What `vfs.walk` asks of the view `v` (null: nothing), and where it
@@ -2501,15 +2546,6 @@ noinline fn loadInterpreter(root: u64, path: []const u8, limits: elf_image.Limit
     return loadInterpreterImage(root, image, limits, regions, mmap_top, loaded);
 }
 
-/// The interpreter the program `image` names (`PT_INTERP`), read; null if
-/// it names none. Not inlined: the parsed headers stay out of the frames
-/// around it.
-noinline fn readInterpreterOf(image: []const u8, limits: Limits) !?[]u8 {
-    const img = try elf_image.parse(image, imageLimits(limits));
-    const path = img.interp orelse return null;
-    return try readWhole(path);
-}
-
 noinline fn loadInterpreterImage(root: u64, image: []const u8, limits: elf_image.Limits, regions: *vm_regions.Regions, mmap_top: u64, loaded: *elf.Loaded) !void {
     const img = try elf_image.parse(image, limits);
     if (img.interp != null) return error.Unsupported;
@@ -2597,10 +2633,23 @@ fn checkExecutable(node: *const vfs.Node) error{AccessDenied}!void {
     if (vfs.modeOfNode(node)) |m| if (m & 0o111 == 0) return error.AccessDenied;
 }
 
+/// What `execve` is asked to run.
+pub const Exec = struct {
+    /// The path walked: where the file is (absolute and normalized),
+    /// links followed.
+    path: []const u8,
+    /// `path` as the process's view shows it (`view.zig`).
+    shown: []const u8,
+    /// The last part of the path as the program gave it (Linux's `comm`).
+    name: []const u8,
+    argv: []const []const u8,
+    envp: []const []const u8,
+};
+
 /// `execve`: replace the calling process's program with the one in the
-/// file at `path` (absolute and normalized), with arguments `argv` and
-/// environment `envp`, and set `frame` so that the system call returns
-/// to its first instruction. A file that starts with `#!` names its
+/// file at `req.path`, with arguments `req.argv` and environment
+/// `req.envp`, and set `frame` so that the system call returns to its
+/// first instruction. A file that starts with `#!` names its
 /// interpreter, which is run instead with the file as an argument, as on
 /// Linux (one level).
 ///
@@ -2614,38 +2663,97 @@ fn checkExecutable(node: *const vfs.Node) error{AccessDenied}!void {
 ///
 /// `path` is the path walked (where the file is, links followed);
 /// `shown` is it as the process's view shows it (`view.zig`), which is
-/// what the program is told (a script's argument, `AT_EXECFN`). The
+/// what the program is told (a script's argument, `AT_EXECFN`) (`Exec`). The
 /// paths an interpreter is named by are read in the view.
-pub fn execve(frame: *arch_syscall.Frame, path: []const u8, shown: []const u8, name: []const u8, argv: []const []const u8, envp: []const []const u8) ExecError!void {
-    const me = thread.current();
-    const p = me.process.?;
-    const file = readProgram(path, shown, argv) catch |e| return e;
-    defer heap.allocator.free(file.image);
-    defer if (file.argv_storage) |a| heap.allocator.free(a);
-    defer if (file.argv) |a| heap.allocator.free(a);
-    return loadAndRun(frame, p, me, &file, path, shown, name, argv, envp);
+///
+/// The files are read first, from small frames near the top of the
+/// system call (the lookups and reads go deep, through links, an overlay
+/// and a filesystem on a disk); the image is built and run after, in
+/// frames that are not on the stack then. (What it is asked comes by
+/// pointer: a frame of many slices is a large one in a Debug build.)
+pub fn execve(frame: *arch_syscall.Frame, req: *const Exec) ExecError!void {
+    var files: ExecFiles = .{};
+    defer files.deinit();
+    try files.readProgramAt(req.path, req.shown, req.argv);
+    try files.readInterpreter();
+    return loadAndRun(frame, &files, req);
 }
 
-/// `execve` once the program is read: built into an image and run. Not
-/// inlined: the image is large, and `execve`'s frame is on the stack while
-/// the program is looked up (deep, through links and the image's tar).
-noinline fn loadAndRun(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread, file: *const ProgramFile, path: []const u8, shown: []const u8, name: []const u8, argv: []const []const u8, envp: []const []const u8) ExecError!void {
-    const run_argv = if (file.argv) |a| a else argv;
-    const run_path = file.run_path orelse shown;
+/// What `execve` reads before it builds the new program: the program
+/// file, and the interpreter it names (its dynamic loader), if any.
+const ExecFiles = struct {
+    program: ?ProgramFile = null,
+    interp_image: ?[]u8 = null,
 
-    // The interpreter read now, in this frame, not under `buildImage`'s.
-    const interp_image = readInterpreterOf(file.image, p.limits) catch |e| return switch (e) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.FileNotFound => error.FileNotFound,
-        else => error.NotExecutable,
-    };
-    defer if (interp_image) |i| heap.allocator.free(i);
+    /// Read the program at `path`. A script (`#!interpreter [argument]`
+    /// on its first line, at most 256 bytes) is read as its interpreter,
+    /// whose arguments are the interpreter, the argument if there is one,
+    /// the script's path as the view shows it (`shown`), and then `argv`
+    /// from its second on, as on Linux. `path` is walked already
+    /// (`execve`).
+    noinline fn readProgramAt(files: *ExecFiles, path: []const u8, shown: []const u8, argv: []const []const u8) ExecError!void {
+        const first = try readFile(vfs.lookup(path) orelse return error.FileNotFound);
+        try files.programOf(first, shown, argv);
+    }
+
+    /// The program whose file holds `first`: itself, or the interpreter
+    /// a script names (`readScript`, which frees `first`). Not inlined:
+    /// its temporaries stay out of the frame the program is read under.
+    noinline fn programOf(files: *ExecFiles, first: []u8, shown: []const u8, argv: []const []const u8) ExecError!void {
+        if (first.len < 2 or first[0] != '#' or first[1] != '!') {
+            files.program = .{ .image = first };
+            return;
+        }
+        files.program = try readScript(first, shown, argv);
+    }
+
+    /// The interpreter the program names, read whole as `readWhole` reads
+    /// it; a file that is there but cannot be run or read is
+    /// `error.NotExecutable`.
+    noinline fn readInterpreter(files: *ExecFiles) ExecError!void {
+        const path = try interpreterOf(files.program.?.image) orelse return;
+        const node = lookupFollowing(path) catch |e| return e;
+        files.interp_image = readFile(node) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.NotExecutable,
+        };
+    }
+
+    fn deinit(files: *const ExecFiles) void {
+        if (files.program) |file| {
+            heap.allocator.free(file.image);
+            if (file.argv_storage) |a| heap.allocator.free(a);
+            if (file.argv) |a| heap.allocator.free(a);
+        }
+        if (files.interp_image) |i| heap.allocator.free(i);
+    }
+};
+
+/// The path of the interpreter the program `image` names (`PT_INTERP`,
+/// inside `image`); null if it names none, `error.NotExecutable` if its
+/// headers are not a program's. Not inlined: the parsed headers stay out
+/// of the frames around it.
+noinline fn interpreterOf(image: []const u8) error{NotExecutable}!?[]const u8 {
+    const limits = thread.current().process.?.limits;
+    const img = elf_image.parse(image, imageLimits(limits)) catch return error.NotExecutable;
+    return img.interp;
+}
+
+/// `execve` once the files are read: the program built into an image
+/// and run. Not inlined: the image is large.
+noinline fn loadAndRun(frame: *arch_syscall.Frame, files: *const ExecFiles, req: *const Exec) ExecError!void {
+    const me = thread.current();
+    const p = me.process.?;
+    const file = &files.program.?;
+    const run_argv = if (file.argv) |a| a else req.argv;
+    const run_path = file.run_path orelse req.shown;
+    const envp = req.envp;
     // (The working directory does not matter: `path` is absolute.)
     var img: Image = undefined;
     // The program's users and groups go on its stack as they are: an
     // `execve` keeps them (`AT_UID` and the rest, and `AT_SECURE`).
     const cred = credOf(p);
-    buildImage(run_path, file.image, &.{ .argv = run_argv, .envp = envp, .interp_image = interp_image }, &p.limits, cred.uid, cred.gid, &img) catch |e| return switch (e) {
+    buildImage(run_path, file.image, &.{ .argv = run_argv, .envp = envp, .interp_image = files.interp_image }, &p.limits, cred.uid, cred.gid, &img) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.TooLarge => error.TooLarge,
         error.ArgumentsTooLong => error.ArgumentsTooLong,
@@ -2653,7 +2761,7 @@ noinline fn loadAndRun(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thre
         else => error.NotExecutable,
     };
     errdefer img.destroy();
-    return execWith(frame, p, me, &img, path, name, run_argv, run_path);
+    return execWith(frame, p, me, &img, req.path, req.name, run_argv, run_path);
 }
 
 /// The rest of `execve`, once the new program is loaded into `img`: the
@@ -2821,20 +2929,9 @@ const ProgramFile = struct {
     argv_storage: ?[]u8 = null,
 };
 
-/// Read the program at `path`. A script (`#!interpreter [argument]` on
-/// its first line, at most 256 bytes) is read as its interpreter, whose
-/// arguments are the interpreter, the argument if there is one, the
-/// script's path as the view shows it (`shown`), and then `argv` from its
-/// second on, as on Linux. `path` is walked already (`execve`).
-fn readProgram(path: []const u8, shown: []const u8, argv: []const []const u8) ExecError!ProgramFile {
-    const first = readFile(vfs.lookup(path) orelse return error.FileNotFound) catch |e| return e;
-    if (first.len < 2 or first[0] != '#' or first[1] != '!') return .{ .image = first };
-    return readScript(first, shown, argv);
-}
-
-/// `readProgram` for a script (`first` starts with `#!`), which it frees.
-/// Not inlined: its temporaries stay out of `readProgram`'s frame, which
-/// is on the stack while the program's path is looked up.
+/// `ExecFiles.readProgramAt` for a script (`first` starts with `#!`),
+/// which it frees. Not inlined: its temporaries stay out of the frame
+/// that is on the stack while the program is read.
 noinline fn readScript(first: []u8, path: []const u8, argv: []const []const u8) ExecError!ProgramFile {
     // The `#!` line, parsed in a frame of its own; the interpreter read
     // from this small one (the lookup goes deep).

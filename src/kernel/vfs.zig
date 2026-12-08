@@ -1375,29 +1375,45 @@ const Walk = struct {
     /// returned; null for what is no link.
     ///
     /// (Its frame is under the filesystem's when it is asked, the deepest
-    /// place a path walk goes: it is kept small, the looking in the cache
-    /// and the keeping in functions of their own.)
+    /// place a path walk goes: it is kept small, what comes before and
+    /// after the asking in functions of their own.)
     noinline fn stepIn(st: *Walk, rest: []const u8, name: []const u8, target: []u8, whole: bool) ?usize {
-        const s = st.slot orelse return null;
+        const fs = &(st.slot orelse return null).mount.fs;
+        switch (st.beforeAsking(name, target, whole)) {
+            .answer => |a| return a,
+            // Only whether it is a link, in the one call that says so.
+            .link_only => return fs.readlink.?(fs.ctx, rest, target),
+            .what => {},
+        }
+        whatIn(fs, rest, &st.w, target);
+        return st.afterAsking(name, target);
+    }
+
+    /// `stepIn` before it asks the filesystem about the name: the answer
+    /// from the cache, if it has the name; else what to ask.
+    noinline fn beforeAsking(st: *Walk, name: []const u8, target: []u8, whole: bool) union(enum) { what, link_only, answer: ?usize } {
+        const s = st.slot.?;
         const fs = &s.mount.fs;
         switch (st.mode) {
-            .nothing => return null,
+            .nothing => return .{ .answer = null },
             .cached => switch (st.kept(s, name, target)) {
-                .link => return st.w.target_len,
-                .other => return null,
+                .link => return .{ .answer = st.w.target_len },
+                .other => return .{ .answer = null },
                 .miss => {},
             },
             .asked => if (!whole and (names == null or fs.what == null)) {
-                // Only whether it is a link, in the one call that says so.
-                const f = fs.readlink orelse return null;
-                return f(fs.ctx, rest, target);
+                return if (fs.readlink == null) .{ .answer = null } else .link_only;
             },
         }
-        whatIn(fs, rest, &st.w, target);
+        return .what;
+    }
+
+    /// `stepIn` once the filesystem said what the name is (`st.w`).
+    noinline fn afterAsking(st: *Walk, name: []const u8, target: []u8) ?usize {
         if (st.mode == .asked) return if (st.w.kind == .symlink) st.w.target_len else null;
         // Not in the cache: what the filesystem says of the path up to
         // the name is kept.
-        return st.took(st.keep(s, name, target));
+        return st.took(st.keep(st.slot.?, name, target));
     }
 
     /// `stepIn` from the cache: `name` in the directory the walk stands
@@ -2279,54 +2295,125 @@ pub const Walked = struct {
 /// In a view that moves (`Allowed.moves`) `path` is a shown one: each
 /// pass makes it the path it is first, and walks that; a link's target
 /// is read in the shown tree, and what comes back is the path it is.
+///
+/// (Its frame is on the stack under every call into a filesystem a path
+/// walk makes, the deepest the kernel's stack goes: what a walk keeps is
+/// in a `Walker`, and what it does between two names in `Walker.next`,
+/// which has returned by then.)
 pub fn walk(out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allowed: ?Allowed, walked: ?*Walked) (Error || error{Loop})![]const u8 {
-    if (walked) |w| w.* = .{};
-    if (out.len < path.len) return error.NameTooLong;
-    @memcpy(out[0..path.len], path);
-    var len = path.len;
-    var hops: usize = 0;
-    var st: Walk = .{};
-    defer st.leave();
-    const moves: []const viewmoves.Move = if (allowed) |a| a.moves else &.{};
-    var moved: viewmoves.Moved = .{};
-    // Each pass looks at the parts of the path from the first on, and
-    // starts again after replacing a link with its target.
-    outer: while (true) {
-        if (moves.len != 0) len = try moveIn(moves, out, len, &moved);
-        st.begin(out[0..len]);
-        var end: usize = 1;
-        while (end < len) {
+    var wk: Walker = undefined;
+    try wk.begin(out, scratch, path, follow_last, allowed, walked);
+    defer wk.st.leave();
+    while (try wk.next()) wk.found = wk.st.stepIn(wk.rest, wk.name, wk.target, wk.whole);
+    return wk.done();
+}
+
+/// Where a walk (`walk`) is in the path, and what it found last.
+const Walker = struct {
+    /// The path, in `out[0..len]`; a link's target is read into `scratch`.
+    out: []u8,
+    scratch: []u8,
+    len: usize,
+    follow_last: bool,
+    allowed: ?Allowed,
+    walked: ?*Walked,
+    /// Where the walk stands in its mount.
+    st: Walk = .{},
+    /// Where the pass's path went by, in a view that moves (`moveIn`).
+    moved: viewmoves.Moved = .{},
+    /// A pass begins: at the path's first part.
+    fresh: bool = true,
+    /// The name looked at ends at `end`, a link there followed or not.
+    end: usize = 1,
+    follow: bool = false,
+    hops: usize = 0,
+    /// What `next` made ready for `Walk.stepIn`: the path in the mount up
+    /// to and with the name, the name, where a link's target goes, and
+    /// whether what it is is wanted whole (`stepIn`).
+    rest: []const u8 = &.{},
+    name: []const u8 = &.{},
+    target: []u8 = &.{},
+    whole: bool = false,
+    /// The name was looked at, and a link of this length found there
+    /// (null: no link).
+    stepped: bool = false,
+    found: ?usize = null,
+
+    /// A walk of `path` set up (`walk`'s arguments), the path copied into
+    /// `out`. (Not inlined: the walker is made here, not in `walk`'s
+    /// frame and copied.)
+    noinline fn begin(wk: *Walker, out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allowed: ?Allowed, walked: ?*Walked) Error!void {
+        if (walked) |w| w.* = .{};
+        if (out.len < path.len) return error.NameTooLong;
+        @memcpy(out[0..path.len], path);
+        wk.* = .{ .out = out, .scratch = scratch, .len = path.len, .follow_last = follow_last, .allowed = allowed, .walked = walked };
+    }
+
+    fn moves(wk: *const Walker) []const viewmoves.Move {
+        return if (wk.allowed) |a| a.moves else &.{};
+    }
+
+    /// Everything a walk does between two looks into a filesystem: what
+    /// the last look found taken (a link replaced by its target, which
+    /// starts a pass again from the root), and the next name made ready
+    /// for `Walk.stepIn`, which looks for it in the mount the walk is in
+    /// and reads a link's target into the start of `scratch`. False once
+    /// the walk is done (`done`).
+    noinline fn next(wk: *Walker) (Error || error{Loop})!bool {
+        if (wk.stepped) {
+            wk.stepped = false;
+            if (wk.found) |target_len| {
+                if (!wk.follow) return false;
+                wk.hops += 1;
+                if (wk.hops > MAX_LINKS) return error.Loop;
+                wk.len = try spliceTarget(wk.out, wk.scratch, wk.end, wk.len, target_len, if (wk.moves().len != 0) &wk.moved else null);
+                wk.fresh = true;
+            } else wk.end += 1;
+        }
+        // Each pass looks at the parts of the path from the first on, and
+        // starts again after replacing a link with its target.
+        while (true) {
+            if (wk.fresh) {
+                wk.fresh = false;
+                if (wk.moves().len != 0) wk.len = try moveIn(wk.moves(), wk.out, wk.len, &wk.moved);
+                wk.st.begin(wk.out[0..wk.len]);
+                wk.end = 1;
+            }
+            if (wk.end >= wk.len) return false;
             // The next part ends at the next slash or at the end.
-            const start = end;
-            end = nameEnd(out[0..len], end);
-            const last = end == len;
-            if (allowed) |a| if (!a.allows(a.ctx, out[0..end])) return error.NotFound;
+            const start = wk.end;
+            wk.end = nameEnd(wk.out[0..wk.len], start);
+            const last = wk.end == wk.len;
+            if (wk.allowed) |a| if (!a.allows(a.ctx, wk.out[0..wk.end])) return error.NotFound;
             // The last part, if a link is not followed there: looked at
             // only for a caller that wants to know what it is.
-            const follow = !last or follow_last;
-            if (!follow and walked == null) break;
+            wk.follow = !last or wk.follow_last;
+            if (!wk.follow and wk.walked == null) return false;
             // Into the mount at the path so far, if there is one (the
             // name is its root); else the name is looked for in the
-            // mount the walk is in, and if it is a link, its target read
-            // into the start of `scratch`. At the last name, the
-            // directory it is looked for in is noted (`Walked.parent`),
-            // if the cache knows it and the name is no mount point.
-            const crossed = st.crossed(out[0..end]);
-            if (last) st.last_parent = if (!crossed and st.mode == .cached) st.parent else 0;
-            const target_len = (if (crossed) null else st.stepIn(out[st.skipped..end], out[start..end], if (follow) scratch else scratch[0..0], last and walked != null)) orelse {
-                end += 1;
-                continue;
-            };
-            if (!follow) break;
-            hops += 1;
-            if (hops > MAX_LINKS) return error.Loop;
-            len = try spliceTarget(out, scratch, end, len, target_len, if (moves.len != 0) &moved else null);
-            continue :outer;
+            // mount the walk is in. At the last name, the directory it
+            // is looked for in is noted (`Walked.parent`), if the cache
+            // knows it and the name is no mount point.
+            const crossed = wk.st.crossed(wk.out[0..wk.end]);
+            if (last) wk.st.last_parent = if (!crossed and wk.st.mode == .cached) wk.st.parent else 0;
+            if (!crossed) {
+                wk.rest = wk.out[wk.st.skipped..wk.end];
+                wk.name = wk.out[start..wk.end];
+                wk.target = if (wk.follow) wk.scratch else wk.scratch[0..0];
+                wk.whole = last and wk.walked != null;
+                wk.stepped = true;
+                return true;
+            }
+            wk.end += 1;
         }
-        if (walked) |w| st.tell(w);
-        return out[0..len];
     }
-}
+
+    /// The path the walk came to, and what it names in `walked`.
+    fn done(wk: *Walker) []const u8 {
+        if (wk.walked) |w| wk.st.tell(w);
+        return wk.out[0..wk.len];
+    }
+};
 
 /// For `walk`: the link that is `out[0..end]` of the path
 /// `out[0..len]` replaced by its target (the first `target_len` bytes of

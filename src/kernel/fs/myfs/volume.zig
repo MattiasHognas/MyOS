@@ -673,16 +673,35 @@ pub const Volume = struct {
 
     /// The entry `name` of directory `dir`, by walking the positions its
     /// hash allows (at most `POS_SLOTS` entries, in practice one).
+    ///
+    /// (Its frame is on the stack while the tree is read, deep under a
+    /// path walk: what is done with an item found is in `entryIn`.)
     noinline fn findEntry(v: *Volume, dir: u64, name: []const u8) Error!?Found {
         const base = format.direntHash(&v.sb.hash_key, name);
         var key: Key = .{ .ino = dir, .kind = @backingInt(Kind.dirent), .off = base };
+        var out: Found = undefined;
         while (true) {
             const f = (try v.tree.findGE(key)) orelse return null;
-            if (f.key.ino != dir or f.key.kind != @backingInt(Kind.dirent) or f.key.off >= base + format.POS_SLOTS) return null;
-            const d = try format.Dirent.decode(f.value, &v.sb.hash_key, f.key.off);
-            if (std.mem.eql(u8, d.name, name)) return .{ .pos = f.key.off, .ino = d.ino, .type = d.type, .whiteout = d.whiteout };
-            key = f.key.next() orelse return null;
+            switch (try v.entryIn(&f, dir, base, name, &key, &out)) {
+                .found => return out,
+                .absent => return null,
+                .next => {},
+            }
         }
+    }
+
+    /// For `findEntry`: the item `f` looked at as the entry `name` of
+    /// `dir`, whose hash is `base`: it is (put in `out`), there is none,
+    /// or the next is to be looked at (`key` set to it).
+    noinline fn entryIn(v: *Volume, f: *const tree_mod.Found, dir: u64, base: u64, name: []const u8, key: *Key, out: *Found) Error!enum { found, absent, next } {
+        if (f.key.ino != dir or f.key.kind != @backingInt(Kind.dirent) or f.key.off >= base + format.POS_SLOTS) return .absent;
+        const d = try format.Dirent.decode(f.value, &v.sb.hash_key, f.key.off);
+        if (std.mem.eql(u8, d.name, name)) {
+            out.* = .{ .pos = f.key.off, .ino = d.ino, .type = d.type, .whiteout = d.whiteout };
+            return .found;
+        }
+        key.* = f.key.next() orelse return .absent;
+        return .next;
     }
 
     /// Whether directory `dir` holds nothing but whiteouts (or nothing).
