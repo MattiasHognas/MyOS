@@ -645,6 +645,7 @@ what was tested is not built and tested again.
 ```
 Tools ──┬── Host tests
         ├── Host test coverage
+        ├── add-glibc
         └── Build (Debug | ReleaseSafe | ReleaseFast)
               ├── QEMU tests | tests_smp | tests_kvm | others   (per mode)
               └── QEMU uefi tests | tests_smp | hpet_off | others
@@ -696,14 +697,22 @@ Tools ──┬── Host tests
   as locally), `persist`, `image`,
   `shell` and `seed` (skipped while no seed is pinned), and the KASLR
   check, which compares the boots of the run it is in (21 of them here,
-  24 with the seed); in Debug also the add-glibc test
-  (`tools/add-glibc/test.sh`). `tests_kvm` enables `/dev/kvm` and is
+  24 with the seed). In Debug `others` leaves `hpet_off` out: the UEFI
+  job runs it on the same kernel and the same machine without an HPET,
+  and it was half of the longest job. `tests_kvm` enables `/dev/kvm` and is
   skipped, saying so, on a runner without it. In the `tests` part, after
   the suite, the `/tmp` cases are run once more with the cases before
   them filtered out (`MYOS_TEST_CASES="/tmp"`): a case's memory check has
   to hold when the cases it follows do not run (the /tmp case failed its
   footprint check that way, 2026-12-02). A failed job uploads its
   serial logs as `serial-logs-<mode>-<part>`.
+- **add-glibc** (pull requests): `tools/add-glibc/test.sh`, a release
+  image, the C library added to it as a user adds it, and a dynamically
+  linked program run in both. It builds its own image and takes nothing
+  from the build jobs, so it runs beside them (it was a step of Debug's
+  `others`, where its build from an empty cache was 4 to 5 of that job's
+  11 to 15 minutes). Its logs are uploaded as `serial-logs-add-glibc` on
+  failure.
 - **Seed** (`.github/workflows/seed.yml`, a workflow of its own): makes
   the seed with `mmdebstrap` (`tools/seed/make.sh`) when that script
   changes in a pull request, and when started by hand, and keeps it as
@@ -743,7 +752,7 @@ add-glibc 0.6; ReleaseSafe and ReleaseFast 14 each (QEMU 7.5); coverage 7
 and every job installed its tools itself. Now the longest path is the
 tools lookup, the Debug build (about 4 minutes with packing and upload)
 and the Debug `tests` job (about 6 with the download): about 11 minutes,
-if runners are free (a pull request takes 22 jobs, the 16 QEMU jobs at
+if runners are free (a pull request takes 23 jobs, the 16 QEMU jobs at
 once).
 
 To run one part again, open the run on GitHub and use **Re-run failed
@@ -817,8 +826,8 @@ kcov builds (keyed on `tools.versions` and the install script, so a version
 change rebuilds each once; QEMU takes several minutes to build when its
 cache is empty), the C library, the fixtures (keyed on their sources, their
 script and `tools.versions`) and the Ubuntu packages. The jobs that
-compile (host tests, coverage, the builds, and Debug's QEMU `others` for
-its add-glibc test) each cache the Zig build cache `.zig-cache`. The build cache is keyed on job, build mode,
+compile (host tests, coverage, the builds and add-glibc)
+each cache the Zig build cache `.zig-cache`. The build cache is keyed on job, build mode,
 `tools.versions` and `build.zig` only, not on the sources: what it saves is compiler-rt,
 the build runner and unchanged programs (about 80 s from nothing), while the
 kernel is recompiled on every change anyway. A commit that changes `build.zig`
