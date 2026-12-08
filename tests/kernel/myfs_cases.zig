@@ -1027,15 +1027,22 @@ fn persistLayers() u32 {
     }
     if (!layerMark(1)) return 221;
     // 2 to 6: one call each.
-    whiteout(fs.ctx, "/l/a") catch return 202;
+    var at: vfs.Name = undefined;
+    var to: vfs.Name = undefined;
+    vfs.nameIn(&fs, "/l/a", 0, &at) catch return 202;
+    whiteout(fs.ctx, &at) catch return 202;
     if (!layerMark(2)) return 222;
-    rename_whiteout(fs.ctx, "/l/m", "/l/n") catch return 203;
+    vfs.nameIn(&fs, "/l/m", 0, &at) catch return 203;
+    vfs.nameIn(&fs, "/l/n", 0, &to) catch return 203;
+    rename_whiteout(fs.ctx, &at, &to) catch return 203;
     if (!layerMark(3)) return 223;
-    whiteout(fs.ctx, "/l/d/x") catch return 204;
+    vfs.nameIn(&fs, "/l/d/x", 0, &at) catch return 204;
+    whiteout(fs.ctx, &at) catch return 204;
     if (!layerMark(4)) return 224;
-    rmdir_whiteout(fs.ctx, "/l/d") catch return 205;
+    vfs.nameIn(&fs, "/l/d", 0, &at) catch return 205;
+    rmdir_whiteout(fs.ctx, &at) catch return 205;
     if (!layerMark(5)) return 225;
-    mkdir_opaque(fs.ctx, "/l/d") catch return 206;
+    mkdir_opaque(fs.ctx, &at) catch return 206;
     if (!layerMark(6)) return 226;
     // 7: a file with no name, half written and synced (on the orphan list
     // in that commit), the rest written, then named over the whiteout at
@@ -1047,7 +1054,9 @@ fn persistLayers() u32 {
     if ((vfs.write(&node, 0, layer_buf[0..half]) catch return 207) != half) return 207;
     vfs.syncAt("/mnt") catch return 227;
     if ((vfs.write(&node, half, layer_buf[half..plan.layer_u.len]) catch return 207) != plan.layer_u.len - half) return 207;
-    link_unnamed(fs.ctx, &node, "/l/a", "/l/n") catch return 207;
+    vfs.nameIn(&fs, "/l/a", 0, &at) catch return 207;
+    vfs.nameIn(&fs, "/l/n", 0, &to) catch return 207;
+    link_unnamed(fs.ctx, &node, &at, &to) catch return 207;
     if (!layerMark(7)) return 227;
     return 0;
 }

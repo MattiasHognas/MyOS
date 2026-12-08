@@ -17,7 +17,12 @@
 //! of `PATH_MAX` on a stack that is deep under a walk already), and given
 //! back once the inner call has returned. A call with no path (`busy`,
 //! `sync`, `statfs`, `file_meta`, `create_unnamed`) is passed on as it
-//! is, and so are handles: they are the inner filesystem's own.
+//! is, and so are handles: they are the inner filesystem's own. A call
+//! that changes a name is given the directory's handle and the name
+//! (`vfs.Name`): both are passed on, with the path joined for an inner
+//! filesystem that needs it, and this filesystem's root (`vfs.Fs.root`)
+//! is the inner one's handle of the directory, taken when it is made (0
+//! if the inner one goes by the path).
 //!
 //! What is forwarded is every field of `vfs.Fs`; a field added to it
 //! fails the build here (`forwarded`) until it is forwarded too. This
@@ -36,7 +41,7 @@ const forwarded = [_][]const u8{
     "sync",           "statfs",       "what",           "node_of",      "file_meta",
     "fold_case",      "kind",         "device",         "whiteout",     "rename_whiteout",
     "rmdir_whiteout", "mkdir_opaque", "create_unnamed", "link_unnamed", "mkdir_as",
-    "symlink_as",     "copy_up",      "set_times",
+    "symlink_as",     "copy_up",      "set_times",      "root",         "link_of",
 };
 
 // Every field of `vfs.Fs` is in `forwarded`: one added to it fails the
@@ -64,11 +69,22 @@ pub const Subtree = struct {
 /// memory, or for a `dir` that is not absolute and plain.
 pub fn make(gpa: std.mem.Allocator, inner: *const vfs.Fs, dir: []const u8, out: *vfs.Fs) bool {
     if (!plain(dir)) return false;
+    // Its root, for an inner filesystem that goes by directories: the
+    // inner one's handle of the directory, which names it for as long as
+    // the inner one is mounted, wherever it is renamed to.
+    var root = inner.root;
+    if (root != 0 and dir.len != 1) {
+        var w: vfs.What = .{};
+        vfs.whatIn(inner, dir, &w, &.{});
+        if (w.kind != .directory or w.handle == 0) return false;
+        root = w.handle;
+    }
     const s = gpa.create(Subtree) catch return false;
     s.* = .{ .inner = inner, .dir = if (dir.len == 1) "" else dir, .gpa = gpa };
     const i = inner;
     out.* = .{
         .ctx = s,
+        .root = root,
         .lookup = lookup,
         .fold_case = i.fold_case,
         .kind = i.kind,
@@ -107,6 +123,7 @@ pub fn make(gpa: std.mem.Allocator, inner: *const vfs.Fs, dir: []const u8, out: 
     if (i.symlink_as != null) out.symlink_as = symlinkAs;
     if (i.copy_up != null) out.copy_up = copyUp;
     if (i.set_times != null) out.set_times = setTimes;
+    if (i.link_of != null) out.link_of = linkOf;
     return true;
 }
 
@@ -153,6 +170,30 @@ fn failed(path: []const u8) vfs.Error {
     return if (plain(path)) error.NoSpace else error.NotFound;
 }
 
+/// The name `at` as the inner filesystem is given it, into `out`: the
+/// directory's handle and what was found there as they are (they are the
+/// inner filesystem's own; this tree's own directory is given by its
+/// handle, `Name.was`), and the path joined, which is returned to be
+/// given back with `drop`. For an inner filesystem that goes by the path,
+/// the name is the joined path's. A name that is not the last part of
+/// its path is refused as a path that is not plain is.
+fn inside(s: *Subtree, at: *const vfs.Name, out: *vfs.Name) vfs.ChangeError![]u8 {
+    const p = join(s, at.path) orelse return failed(at.path);
+    if (s.inner.root == 0) {
+        out.* = .of(p);
+        out.was = at.was;
+        return p;
+    }
+    const last = if (at.path.len == 1) "" else at.path[std.mem.lastIndexOfScalar(u8, at.path, '/').? + 1 ..];
+    if (!std.mem.eql(u8, at.name, last)) {
+        drop(s, p);
+        return error.NotFound;
+    }
+    out.* = at.*;
+    out.path = p;
+    return p;
+}
+
 // ---------------------------------------------------------------------
 // Each call: the path joined, the inner call, the path given back.
 
@@ -184,41 +225,46 @@ fn readLink(ctx: *anyopaque, path: []const u8, buf: []u8) ?usize {
     return s.inner.readlink.?(s.inner.ctx, p, buf);
 }
 
-fn create(ctx: *anyopaque, path: []const u8) vfs.Error!vfs.Node {
+fn create(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
     const s = of(ctx);
-    const p = join(s, path) orelse return failed(path);
+    var in: vfs.Name = undefined;
+    const p = try inside(s, at, &in);
     defer drop(s, p);
-    return s.inner.create.?(s.inner.ctx, p);
+    return s.inner.create.?(s.inner.ctx, &in);
 }
 
-fn mkdir(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+fn mkdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const s = of(ctx);
-    const p = join(s, path) orelse return failed(path);
+    var in: vfs.Name = undefined;
+    const p = try inside(s, at, &in);
     defer drop(s, p);
-    return s.inner.mkdir.?(s.inner.ctx, p);
+    return s.inner.mkdir.?(s.inner.ctx, &in);
 }
 
-fn unlink(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+fn unlink(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const s = of(ctx);
-    const p = join(s, path) orelse return failed(path);
+    var in: vfs.Name = undefined;
+    const p = try inside(s, at, &in);
     defer drop(s, p);
-    return s.inner.unlink.?(s.inner.ctx, p);
+    return s.inner.unlink.?(s.inner.ctx, &in);
 }
 
-fn rmdir(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+fn rmdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const s = of(ctx);
-    const p = join(s, path) orelse return failed(path);
+    var in: vfs.Name = undefined;
+    const p = try inside(s, at, &in);
     defer drop(s, p);
-    return s.inner.rmdir.?(s.inner.ctx, p);
+    return s.inner.rmdir.?(s.inner.ctx, &in);
 }
 
-fn rename(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
+fn rename(ctx: *anyopaque, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeError!void {
     const s = of(ctx);
-    const o = join(s, old) orelse return failed(old);
+    var in: [2]vfs.Name = undefined;
+    const o = try inside(s, old, &in[0]);
     defer drop(s, o);
-    const n = join(s, new) orelse return failed(new);
+    const n = try inside(s, new, &in[1]);
     defer drop(s, n);
-    return s.inner.rename.?(s.inner.ctx, o, n);
+    return s.inner.rename.?(s.inner.ctx, &in[0], &in[1]);
 }
 
 fn fifoAt(ctx: *anyopaque, path: []const u8) ?u64 {
@@ -228,18 +274,20 @@ fn fifoAt(ctx: *anyopaque, path: []const u8) ?u64 {
     return s.inner.fifo_at.?(s.inner.ctx, p);
 }
 
-fn mkfifo(ctx: *anyopaque, path: []const u8, id: u64) vfs.Error!void {
+fn mkfifo(ctx: *anyopaque, at: *const vfs.Name, id: u64) vfs.ChangeError!void {
     const s = of(ctx);
-    const p = join(s, path) orelse return failed(path);
+    var in: vfs.Name = undefined;
+    const p = try inside(s, at, &in);
     defer drop(s, p);
-    return s.inner.mkfifo.?(s.inner.ctx, p, id);
+    return s.inner.mkfifo.?(s.inner.ctx, &in, id);
 }
 
-fn symlink(ctx: *anyopaque, path: []const u8, target: []const u8) vfs.Error!void {
+fn symlink(ctx: *anyopaque, at: *const vfs.Name, target: []const u8) vfs.ChangeError!void {
     const s = of(ctx);
-    const p = join(s, path) orelse return failed(path);
+    var in: vfs.Name = undefined;
+    const p = try inside(s, at, &in);
     defer drop(s, p);
-    return s.inner.symlink.?(s.inner.ctx, p, target);
+    return s.inner.symlink.?(s.inner.ctx, &in, target);
 }
 
 fn modeOf(ctx: *anyopaque, path: []const u8) ?u16 {
@@ -249,11 +297,12 @@ fn modeOf(ctx: *anyopaque, path: []const u8) ?u16 {
     return s.inner.mode_of.?(s.inner.ctx, p);
 }
 
-fn setMode(ctx: *anyopaque, path: []const u8, mode: u16) vfs.Error!void {
+fn setMode(ctx: *anyopaque, at: *const vfs.Name, mode: u16) vfs.ChangeError!void {
     const s = of(ctx);
-    const p = join(s, path) orelse return failed(path);
+    var in: vfs.Name = undefined;
+    const p = try inside(s, at, &in);
     defer drop(s, p);
-    return s.inner.set_mode.?(s.inner.ctx, p, mode);
+    return s.inner.set_mode.?(s.inner.ctx, &in, mode);
 }
 
 fn ownerOf(ctx: *anyopaque, path: []const u8) ?[2]u32 {
@@ -270,20 +319,22 @@ fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
     return s.inner.meta_of.?(s.inner.ctx, p, out);
 }
 
-fn setOwner(ctx: *anyopaque, path: []const u8, uid: ?u32, gid: ?u32) vfs.Error!void {
+fn setOwner(ctx: *anyopaque, at: *const vfs.Name, uid: ?u32, gid: ?u32) vfs.ChangeError!void {
     const s = of(ctx);
-    const p = join(s, path) orelse return failed(path);
+    var in: vfs.Name = undefined;
+    const p = try inside(s, at, &in);
     defer drop(s, p);
-    return s.inner.set_owner.?(s.inner.ctx, p, uid, gid);
+    return s.inner.set_owner.?(s.inner.ctx, &in, uid, gid);
 }
 
-fn link(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
+fn link(ctx: *anyopaque, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeError!void {
     const s = of(ctx);
-    const o = join(s, old) orelse return failed(old);
+    var in: [2]vfs.Name = undefined;
+    const o = try inside(s, old, &in[0]);
     defer drop(s, o);
-    const n = join(s, new) orelse return failed(new);
+    const n = try inside(s, new, &in[1]);
     defer drop(s, n);
-    return s.inner.link.?(s.inner.ctx, o, n);
+    return s.inner.link.?(s.inner.ctx, &in[0], &in[1]);
 }
 
 fn busy(ctx: *anyopaque) bool {
@@ -323,34 +374,38 @@ fn fileMeta(ctx: *anyopaque, handle: u64, out: *vfs.FileMeta) bool {
     return s.inner.file_meta.?(s.inner.ctx, handle, out);
 }
 
-fn whiteout(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+fn whiteout(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const s = of(ctx);
-    const p = join(s, path) orelse return failed(path);
+    var in: vfs.Name = undefined;
+    const p = try inside(s, at, &in);
     defer drop(s, p);
-    return s.inner.whiteout.?(s.inner.ctx, p);
+    return s.inner.whiteout.?(s.inner.ctx, &in);
 }
 
-fn renameWhiteout(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
+fn renameWhiteout(ctx: *anyopaque, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeError!void {
     const s = of(ctx);
-    const o = join(s, old) orelse return failed(old);
+    var in: [2]vfs.Name = undefined;
+    const o = try inside(s, old, &in[0]);
     defer drop(s, o);
-    const n = join(s, new) orelse return failed(new);
+    const n = try inside(s, new, &in[1]);
     defer drop(s, n);
-    return s.inner.rename_whiteout.?(s.inner.ctx, o, n);
+    return s.inner.rename_whiteout.?(s.inner.ctx, &in[0], &in[1]);
 }
 
-fn rmdirWhiteout(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+fn rmdirWhiteout(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const s = of(ctx);
-    const p = join(s, path) orelse return failed(path);
+    var in: vfs.Name = undefined;
+    const p = try inside(s, at, &in);
     defer drop(s, p);
-    return s.inner.rmdir_whiteout.?(s.inner.ctx, p);
+    return s.inner.rmdir_whiteout.?(s.inner.ctx, &in);
 }
 
-fn mkdirOpaque(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+fn mkdirOpaque(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const s = of(ctx);
-    const p = join(s, path) orelse return failed(path);
+    var in: vfs.Name = undefined;
+    const p = try inside(s, at, &in);
     defer drop(s, p);
-    return s.inner.mkdir_opaque.?(s.inner.ctx, p);
+    return s.inner.mkdir_opaque.?(s.inner.ctx, &in);
 }
 
 fn createUnnamed(ctx: *anyopaque, mode: u16, uid: u32, gid: u32) vfs.Error!vfs.Node {
@@ -358,39 +413,49 @@ fn createUnnamed(ctx: *anyopaque, mode: u16, uid: u32, gid: u32) vfs.Error!vfs.N
     return s.inner.create_unnamed.?(s.inner.ctx, mode, uid, gid);
 }
 
-fn linkUnnamed(ctx: *anyopaque, node: *const vfs.Node, path: []const u8, whiteout_at: ?[]const u8) vfs.Error!void {
+fn linkUnnamed(ctx: *anyopaque, node: *const vfs.Node, at: *const vfs.Name, whiteout_at: ?*const vfs.Name) vfs.ChangeError!void {
     const s = of(ctx);
-    const p = join(s, path) orelse return failed(path);
+    var in: [2]vfs.Name = undefined;
+    const p = try inside(s, at, &in[0]);
     defer drop(s, p);
-    const w = if (whiteout_at) |at| join(s, at) orelse return failed(at) else null;
+    const w = if (whiteout_at) |other| try inside(s, other, &in[1]) else null;
     defer if (w) |joined| drop(s, joined);
-    return s.inner.link_unnamed.?(s.inner.ctx, node, p, w);
+    return s.inner.link_unnamed.?(s.inner.ctx, node, &in[0], if (w != null) &in[1] else null);
 }
 
-fn mkdirAs(ctx: *anyopaque, path: []const u8, copy: *const vfs.CopyOf) vfs.Error!void {
+fn linkOf(ctx: *anyopaque, handle: u64, buf: []u8) ?usize {
     const s = of(ctx);
-    const p = join(s, path) orelse return failed(path);
-    defer drop(s, p);
-    return s.inner.mkdir_as.?(s.inner.ctx, p, copy);
+    return s.inner.link_of.?(s.inner.ctx, handle, buf);
 }
 
-fn symlinkAs(ctx: *anyopaque, path: []const u8, target: []const u8, copy: *const vfs.CopyOf) vfs.Error!void {
+fn mkdirAs(ctx: *anyopaque, at: *const vfs.Name, copy: *const vfs.CopyOf) vfs.ChangeError!void {
     const s = of(ctx);
-    const p = join(s, path) orelse return failed(path);
+    var in: vfs.Name = undefined;
+    const p = try inside(s, at, &in);
     defer drop(s, p);
-    return s.inner.symlink_as.?(s.inner.ctx, p, target, copy);
+    return s.inner.mkdir_as.?(s.inner.ctx, &in, copy);
 }
 
-fn copyUp(ctx: *anyopaque, path: []const u8, keep_data: bool) vfs.Error!void {
+fn symlinkAs(ctx: *anyopaque, at: *const vfs.Name, target: []const u8, copy: *const vfs.CopyOf) vfs.ChangeError!void {
     const s = of(ctx);
-    const p = join(s, path) orelse return failed(path);
+    var in: vfs.Name = undefined;
+    const p = try inside(s, at, &in);
     defer drop(s, p);
-    return s.inner.copy_up.?(s.inner.ctx, p, keep_data);
+    return s.inner.symlink_as.?(s.inner.ctx, &in, target, copy);
 }
 
-fn setTimes(ctx: *anyopaque, path: []const u8, atime: ?i64, mtime: ?i64) vfs.Error!void {
+fn copyUp(ctx: *anyopaque, at: *const vfs.Name, keep_data: bool) vfs.ChangeError!void {
     const s = of(ctx);
-    const p = join(s, path) orelse return failed(path);
+    var in: vfs.Name = undefined;
+    const p = try inside(s, at, &in);
     defer drop(s, p);
-    return s.inner.set_times.?(s.inner.ctx, p, atime, mtime);
+    return s.inner.copy_up.?(s.inner.ctx, &in, keep_data);
+}
+
+fn setTimes(ctx: *anyopaque, at: *const vfs.Name, atime: ?i64, mtime: ?i64) vfs.ChangeError!void {
+    const s = of(ctx);
+    var in: vfs.Name = undefined;
+    const p = try inside(s, at, &in);
+    defer drop(s, p);
+    return s.inner.set_times.?(s.inner.ctx, &in, atime, mtime);
 }

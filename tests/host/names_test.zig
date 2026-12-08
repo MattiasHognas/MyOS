@@ -394,21 +394,25 @@ pub const CountFs = struct {
             error.NoSpace => error.NoSpace,
             error.Invalid => error.Invalid,
             error.TooLarge => error.TooLarge,
+            error.Stale => error.NotFound, // (`pathIn`'s, not used here)
         };
     }
 
-    fn create(ctx: *anyopaque, path: []const u8) vfs.Error!vfs.Node {
+    fn create(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
+        const path = at.path; // (by the path: `vfs.Fs.root` is 0)
         const self = of(ctx);
         const f = self.ram.create(path) catch |e| return toVfs(e);
         self.ram.release(f); // (its name holds it)
         return nodeOf(f);
     }
 
-    fn mkdir(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+    fn mkdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
+        const path = at.path; // (by the path: `vfs.Fs.root` is 0)
         of(ctx).ram.mkdir(path) catch |e| return toVfs(e);
     }
 
-    fn unlink(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+    fn unlink(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
+        const path = at.path; // (by the path: `vfs.Fs.root` is 0)
         const self = of(ctx);
         if (self.ram.fileAt(path)) |f| {
             for (self.handles, 0..) |h, i| if (h == f) {
@@ -418,11 +422,14 @@ pub const CountFs = struct {
         self.ram.unlink(path) catch |e| return toVfs(e);
     }
 
-    fn rmdir(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+    fn rmdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
+        const path = at.path; // (by the path: `vfs.Fs.root` is 0)
         of(ctx).ram.rmdir(path) catch |e| return toVfs(e);
     }
 
-    fn rename(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
+    fn rename(ctx: *anyopaque, old_at: *const vfs.Name, new_at: *const vfs.Name) vfs.ChangeError!void {
+        const old = old_at.path;
+        const new = new_at.path;
         const self = of(ctx);
         if (self.ram.fileAt(new)) |f| {
             for (self.handles, 0..) |h, i| if (h == f) {
@@ -432,15 +439,19 @@ pub const CountFs = struct {
         self.ram.rename(old, new) catch |e| return toVfs(e);
     }
 
-    fn symlink(ctx: *anyopaque, path: []const u8, target: []const u8) vfs.Error!void {
+    fn symlink(ctx: *anyopaque, at: *const vfs.Name, target: []const u8) vfs.ChangeError!void {
+        const path = at.path;
         of(ctx).ram.symlink(path, target) catch |e| return toVfs(e);
     }
 
-    fn mkfifo(ctx: *anyopaque, path: []const u8, id: u64) vfs.Error!void {
+    fn mkfifo(ctx: *anyopaque, at: *const vfs.Name, id: u64) vfs.ChangeError!void {
+        const path = at.path;
         of(ctx).ram.mkfifo(path, id) catch |e| return toVfs(e);
     }
 
-    fn link(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
+    fn link(ctx: *anyopaque, old_at: *const vfs.Name, new_at: *const vfs.Name) vfs.ChangeError!void {
+        const old = old_at.path;
+        const new = new_at.path;
         _ = of(ctx).ram.link(old, new) catch |e| return toVfs(e);
     }
 

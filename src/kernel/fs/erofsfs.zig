@@ -178,6 +178,7 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         .busy = blockfs.busy,
         .what = what,
         .node_of = nodeOf,
+        .link_of = linkOf,
     };
 }
 
@@ -451,6 +452,17 @@ fn nodeOf(ctx: *anyopaque, handle: u64, _: []const u8) ?vfs.Node {
         return null;
     }
     return .{ .size = f.inode.size, .ctx = @intFromPtr(f), .ops = &ops, .ino = handle };
+}
+
+/// `vfs.Fs.link_of`: the target of the link whose nid is `handle - 1`.
+fn linkOf(ctx: *anyopaque, handle: u64, buf: []u8) ?usize {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    var ino: erofs.Inode = undefined;
+    v.vol.inode(handle - 1, &ino) catch return null;
+    if (ino.kind != .symlink) return null;
+    return v.vol.readLink(&ino, buf) catch null;
 }
 
 fn isDir(ctx: *anyopaque, path: []const u8) bool {

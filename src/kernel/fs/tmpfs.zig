@@ -80,9 +80,11 @@ fn ownerOf(_: *anyopaque, path: []const u8) ?[2]u32 {
     return fs.ownerOf(path);
 }
 
-fn setOwner(_: *anyopaque, path: []const u8, uid: ?u32, gid: ?u32) vfs.Error!void {
+fn setOwner(_: *anyopaque, at: *const vfs.Name, uid: ?u32, gid: ?u32) vfs.ChangeError!void {
     const held = lock.acquire();
     defer lock.release(held);
+    const path = try pathOf(at);
+    defer done(path);
     fs.setOwner(path, uid, gid) catch |e| return toVfs(e);
     if (fs.fileAt(path)) |f| f.ctime = now();
 }
@@ -112,9 +114,11 @@ fn modeOf(_: *anyopaque, path: []const u8) ?u16 {
     return fs.modeOf(path);
 }
 
-fn setMode(_: *anyopaque, path: []const u8, mode: u16) vfs.Error!void {
+fn setMode(_: *anyopaque, at: *const vfs.Name, mode: u16) vfs.ChangeError!void {
     const held = lock.acquire();
     defer lock.release(held);
+    const path = try pathOf(at);
+    defer done(path);
     fs.setMode(path, mode) catch |e| return toVfs(e);
     if (fs.fileAt(path)) |f| f.ctime = now();
 }
@@ -162,6 +166,7 @@ pub fn init() vfs.Fs {
         .owner_of = ownerOf,
         .set_owner = setOwner,
         .what = what,
+        .root = ramfs.ROOT,
     };
 }
 
@@ -190,7 +195,14 @@ fn toVfs(e: ramfs.Error) vfs.Error {
         error.NoSpace => error.NoSpace,
         error.Invalid => error.Invalid,
         error.TooLarge => error.TooLarge,
+        // (Only `pathIn` says it, which `toChange` is for.)
+        error.Stale => error.NotFound,
     };
+}
+
+/// `toVfs` of what `pathIn` says: `error.Stale` stays.
+fn toChange(e: ramfs.Error) vfs.ChangeError {
+    return if (e == error.Stale) error.Stale else toVfs(e);
 }
 
 fn lookup(_: *anyopaque, path: []const u8) ?vfs.Node {
@@ -207,6 +219,8 @@ fn what(_: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
     defer lock.release(held);
     out.* = .{ .kind = .none };
     const info = fs.info(path) orelse return;
+    // Its entry's number: never another's, and a rename keeps it.
+    defer out.handle = fs.handleAt(path);
     switch (info.kind) {
         .file => out.kind = .file,
         .directory => out.kind = .directory,
@@ -239,9 +253,22 @@ fn next(_: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.DirEn
     }, .ino = if (entry.file) |f| f.ino else 0 }; // a file's, as `stat` gives it (`nodeOf`)
 }
 
-fn create(_: *anyopaque, path: []const u8) vfs.Error!vfs.Node {
+/// The path of the name `at` (`ramfs`'s `pathIn`: the filesystem keeps
+/// its entries by path), in memory of its own, to be given to `done`;
+/// the lock held. `error.Stale` if the name is not what the caller found.
+fn pathOf(at: *const vfs.Name) vfs.ChangeError![]u8 {
+    return fs.pathIn(at.dir, at.name, at.was) catch |e| toChange(e);
+}
+
+fn done(path: []u8) void {
+    heap.allocator.free(path);
+}
+
+fn create(_: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
     const held = lock.acquire();
     defer lock.release(held);
+    const path = try pathOf(at);
+    defer done(path);
     const f = fs.create(path) catch |e| return toVfs(e);
     const t = now();
     f.atime = t;
@@ -259,15 +286,21 @@ fn readLink(_: *anyopaque, path: []const u8, buf: []u8) ?usize {
     return target.len;
 }
 
-fn symlink(_: *anyopaque, path: []const u8, target: []const u8) vfs.Error!void {
+fn symlink(_: *anyopaque, at: *const vfs.Name, target: []const u8) vfs.ChangeError!void {
     const held = lock.acquire();
     defer lock.release(held);
+    const path = try pathOf(at);
+    defer done(path);
     return fs.symlink(path, target) catch |e| toVfs(e);
 }
 
-fn link(_: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
+fn link(_: *anyopaque, old_at: *const vfs.Name, new_at: *const vfs.Name) vfs.ChangeError!void {
     const held = lock.acquire();
     defer lock.release(held);
+    const old = try pathOf(old_at);
+    defer done(old);
+    const new = try pathOf(new_at);
+    defer done(new);
     const f = fs.link(old, new) catch |e| return toVfs(e);
     f.ctime = now();
 }
@@ -294,37 +327,48 @@ fn fifoAt(_: *anyopaque, path: []const u8) ?u64 {
     return fs.fifoAt(path);
 }
 
-fn mkfifo(_: *anyopaque, path: []const u8, id: u64) vfs.Error!void {
+fn mkfifo(_: *anyopaque, at: *const vfs.Name, id: u64) vfs.ChangeError!void {
     const held = lock.acquire();
     defer lock.release(held);
+    const path = try pathOf(at);
+    defer done(path);
     return fs.mkfifo(path, id) catch |e| toVfs(e);
 }
 
-fn mkdir(_: *anyopaque, path: []const u8) vfs.Error!void {
+fn mkdir(_: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const held = lock.acquire();
     defer lock.release(held);
+    const path = try pathOf(at);
+    defer done(path);
     return fs.mkdir(path) catch |e| toVfs(e);
 }
 
-fn unlink(_: *anyopaque, path: []const u8) vfs.Error!void {
+fn unlink(_: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const held = lock.acquire();
     defer lock.release(held);
+    const path = try pathOf(at);
+    defer done(path);
     if (fs.fileAt(path)) |f| f.ctime = now(); // one name fewer
     return fs.unlink(path) catch |e| toVfs(e);
 }
 
-fn rmdir(_: *anyopaque, path: []const u8) vfs.Error!void {
+fn rmdir(_: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const held = lock.acquire();
     defer lock.release(held);
+    const path = try pathOf(at);
+    defer done(path);
     return fs.rmdir(path) catch |e| toVfs(e);
 }
 
-fn rename(_: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
+fn rename(_: *anyopaque, old_at: *const vfs.Name, new_at: *const vfs.Name) vfs.ChangeError!void {
     const held = lock.acquire();
     defer lock.release(held);
+    const old = try pathOf(old_at);
+    defer done(old);
+    const new = try pathOf(new_at);
+    defer done(new);
     return fs.rename(old, new) catch |e| toVfs(e);
 }
-
 fn read(node: *const vfs.Node, offset: u64, buf: []u8) usize {
     const held = lock.acquire();
     defer lock.release(held);

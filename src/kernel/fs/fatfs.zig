@@ -698,7 +698,8 @@ fn make(ctx: *anyopaque, path: []const u8, kind: fat32.Kind, out: *fat32.Entry) 
     return v;
 }
 
-fn create(ctx: *anyopaque, path: []const u8) vfs.Error!vfs.Node {
+fn create(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
+    const path = at.path;
     const m = blockfs.mountedOf(ctx);
     m.lock.lock();
     defer m.lock.unlock();
@@ -707,7 +708,8 @@ fn create(ctx: *anyopaque, path: []const u8) vfs.Error!vfs.Node {
     return nodeFor(v, &e) orelse error.NoSpace;
 }
 
-fn mkdir(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+fn mkdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
+    const path = at.path;
     const m = blockfs.mountedOf(ctx);
     m.lock.lock();
     defer m.lock.unlock();
@@ -758,7 +760,8 @@ fn nameGone(v: *Volume, location: u64, first_cluster: u32) vfs.Error!void {
     v.vol.freeChain(first_cluster) catch |e| return toVfs(v, e);
 }
 
-fn unlink(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+fn unlink(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
+    const path = at.path;
     const v = volumeOf(ctx);
     v.common.lock.lock();
     defer v.common.lock.unlock();
@@ -770,7 +773,8 @@ fn unlink(ctx: *anyopaque, path: []const u8) vfs.Error!void {
     return nameGone(v, e.location, e.first_cluster);
 }
 
-fn rmdir(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+fn rmdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
+    const path = at.path;
     const v = volumeOf(ctx);
     v.common.lock.lock();
     defer v.common.lock.unlock();
@@ -783,7 +787,9 @@ fn rmdir(ctx: *anyopaque, path: []const u8) vfs.Error!void {
 
 /// Not atomic on FAT: the new name is written before the old one goes
 /// (`fat32.zig`, rule 5).
-fn rename(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
+fn rename(ctx: *anyopaque, old_at: *const vfs.Name, new_at: *const vfs.Name) vfs.ChangeError!void {
+    const old = old_at.path;
+    const new = new_at.path;
     const v = volumeOf(ctx);
     writeBackNamed(v, old);
     v.common.lock.lock();
@@ -822,23 +828,24 @@ fn rename(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
 }
 
 /// What FAT cannot hold: links, FIFOs and sockets, owners.
-fn mkfifo(_: *anyopaque, _: []const u8, _: u64) vfs.Error!void {
+fn mkfifo(_: *anyopaque, _: *const vfs.Name, _: u64) vfs.ChangeError!void {
     return error.NotPermitted;
 }
 
-fn symlink(_: *anyopaque, _: []const u8, _: []const u8) vfs.Error!void {
+fn symlink(_: *anyopaque, _: *const vfs.Name, _: []const u8) vfs.ChangeError!void {
     return error.NotPermitted;
 }
 
-fn link(_: *anyopaque, _: []const u8, _: []const u8) vfs.Error!void {
+fn link(_: *anyopaque, _: *const vfs.Name, _: *const vfs.Name) vfs.ChangeError!void {
     return error.NotPermitted;
 }
 
-fn setOwner(_: *anyopaque, _: []const u8, uid: ?u32, gid: ?u32) vfs.Error!void {
+fn setOwner(_: *anyopaque, _: *const vfs.Name, uid: ?u32, gid: ?u32) vfs.ChangeError!void {
     return if ((uid orelse 0) == 0 and (gid orelse 0) == 0) {} else error.NotPermitted;
 }
 
-fn setMode(ctx: *anyopaque, path: []const u8, mode: u16) vfs.Error!void {
+fn setMode(ctx: *anyopaque, at: *const vfs.Name, mode: u16) vfs.ChangeError!void {
+    const path = at.path;
     const v = volumeOf(ctx);
     v.common.lock.lock();
     defer v.common.lock.unlock();

@@ -632,6 +632,8 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         .what = what,
         .node_of = nodeOf,
         .file_meta = fileMeta,
+        .link_of = linkOf,
+        .root = myfs.format.ROOT_INO,
     };
     if (!v.read_only) {
         fs.create = create;
@@ -900,10 +902,10 @@ fn commitWhole(v: *Volume, only_changed: bool) vfs.Error!bool {
 /// `rename` waits here (in a change, and so on return) while a commit
 /// writes back (`commitWhole`), if the file it renames has pages written
 /// and not yet in the volume.
-fn renameGate(v: *Volume, path: []const u8) void {
+fn renameGate(v: *Volume, old: *const vfs.Name) void {
     while (@atomicLoad(u32, &v.gate, .acquire) != 0) {
-        const ino = resolveCached(v, path) orelse return;
-        if (unwrittenOf(v, ino) == 0) return;
+        const e = (v.vol.lookup(old.dir, old.name) catch return) orelse return;
+        if (unwrittenOf(v, e.ino) == 0) return;
         gateWait(v);
     }
 }
@@ -992,13 +994,45 @@ fn failedImpl(v: *Volume, e: myfs.Error) vfs.Error {
     return error.Io;
 }
 
-/// The directory `path` is in and its last part.
-const Place = struct { dir: u64, name: []const u8 };
+// A name is given as its directory's inode number and the name there
+// (`vfs.Name`): no path is walked for a change. Inode numbers are given
+// out in order and never again (`myfs.Volume.next_ino` only goes up, and
+// is kept by each commit), so a number names the same inode for as long
+// as the volume is mounted, or nothing; a directory that has gone since
+// the caller found it is `error.NotFound`, as Linux says of a name in a
+// directory removed. What the caller found the name to be (`Name.was`)
+// is looked at in the change itself, where no other change is.
 
-fn placeOf(v: *Volume, path: []const u8) vfs.Error!Place {
-    if (path.len <= 1) return error.Invalid; // the root has no parent here
-    const p = v.vol.parentOf(path) catch |e| return toVfs(v, e);
-    return .{ .dir = p.dir, .name = p.name };
+/// The entry `at.name` of directory `at.dir` (in a change), which is
+/// what the caller found there, if it found something (`at.was`):
+/// `error.Stale` if it is another's or nobody's now. With nothing
+/// expected, `error.NotFound` for no entry.
+fn entryOf(v: *Volume, at: *const vfs.Name) vfs.ChangeError!myfs.volume.Entry {
+    const e = v.vol.lookup(at.dir, at.name) catch |err| return toVfs(v, err);
+    if (e) |found| if (at.was == 0 or found.ino == at.was) return found;
+    return if (at.was != 0) error.Stale else error.NotFound;
+}
+
+/// `entryOf`, only if the caller expects something at the name.
+fn stillNamed(v: *Volume, at: *const vfs.Name) vfs.ChangeError!void {
+    if (at.was != 0) _ = try entryOf(v, at);
+}
+
+/// What a change that puts something at `at` takes the place of (in a
+/// change), null for nothing: `error.Stale` if the caller found something
+/// there (`at.was`) and it is not that.
+fn replacedBy(v: *Volume, at: *const vfs.Name) vfs.ChangeError!?myfs.volume.Entry {
+    const e = v.vol.lookup(at.dir, at.name) catch |err| return toVfs(v, err);
+    if (at.was != 0 and (e == null or e.?.ino != at.was)) return error.Stale;
+    return e;
+}
+
+/// The inode `at` names (in a change), for a change of what it is: the
+/// one the caller found (`at.was`; the volume's own directory is given
+/// so), else the name's now.
+fn inodeNamed(v: *Volume, at: *const vfs.Name) vfs.ChangeError!u64 {
+    if (at.was != 0) return at.was;
+    return (try entryOf(v, at)).ino;
 }
 
 /// The inode `path` names into `out` (its number returned), or null;
@@ -1324,44 +1358,49 @@ noinline fn linkTargetOf(v: *Volume, ino: u64, buf: []u8) ?usize {
     return v.vol.readlink(ino, buf) catch null;
 }
 
-fn create(ctx: *anyopaque, path: []const u8) vfs.Error!vfs.Node {
+/// `vfs.Fs.link_of`: the target of the link inode `ino`, without a walk.
+fn linkOf(ctx: *anyopaque, ino: u64, buf: []u8) ?usize {
+    const v = volumeOf(ctx);
+    readBegin(v);
+    defer readEnd(v);
+    return linkTargetOf(v, ino, buf);
+}
+
+fn create(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
-    const at = try placeOf(v, path);
     setNow(v);
     const ino = v.vol.create(at.dir, at.name, .{}) catch |e| return toVfs(v, e);
     noteChange(v);
     return nodeFor(v, ino, 0) orelse error.NoSpace;
 }
 
-fn mkdir(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+fn mkdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
-    const at = try placeOf(v, path);
     setNow(v);
     _ = v.vol.mkdir(at.dir, at.name, 0o755, 0, 0) catch |e| return toVfs(v, e);
     noteChange(v);
 }
 
-fn unlink(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+fn unlink(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
-    const at = try placeOf(v, path);
-    const e = (v.vol.lookup(at.dir, at.name) catch |err| return toVfs(v, err)) orelse return error.NotFound;
+    const e = try entryOf(v, at);
     setNow(v);
     v.vol.unlink(at.dir, at.name) catch |err| return toVfs(v, err);
     markOrphan(v, e.ino);
     noteChange(v);
 }
 
-fn rmdir(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+fn rmdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
-    const at = try placeOf(v, path);
+    try stillNamed(v, at);
     setNow(v);
     v.vol.rmdir(at.dir, at.name) catch |e| return toVfs(v, e);
     noteChange(v);
@@ -1375,36 +1414,36 @@ fn rmdir(ctx: *anyopaque, path: []const u8) vfs.Error!void {
 /// new name on a file without its data, which ext4 keeps with
 /// `auto_da_alloc`). One change at a time: two renames of directories
 /// in opposite directions take the same two locks in the same order.
-fn rename(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
+fn rename(ctx: *anyopaque, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
     renameGate(v, old);
-    const from = try placeOf(v, old);
-    const to = try placeOf(v, new);
-    const replaced = v.vol.lookup(to.dir, to.name) catch |e| return toVfs(v, e);
+    const from = old;
+    const to = new;
+    try stillNamed(v, from);
+    const replaced = try replacedBy(v, to);
     setNow(v);
     v.vol.rename(from.dir, from.name, to.dir, to.name) catch |e| return toVfs(v, e);
     if (replaced) |r| markOrphan(v, r.ino);
     noteChange(v);
 }
 
-fn link(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
+fn link(ctx: *anyopaque, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
-    const ino = v.vol.resolve(old) catch |e| return toVfs(v, e);
-    const to = try placeOf(v, new);
+    const ino = (try entryOf(v, old)).ino;
+    const to = new;
     setNow(v);
     v.vol.link(ino, to.dir, to.name) catch |e| return toVfs(v, e);
     noteChange(v);
 }
 
-fn symlink(ctx: *anyopaque, path: []const u8, target: []const u8) vfs.Error!void {
+fn symlink(ctx: *anyopaque, at: *const vfs.Name, target: []const u8) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
-    const at = try placeOf(v, path);
     setNow(v);
     _ = v.vol.symlink(at.dir, at.name, target, 0, 0) catch |e| return toVfs(v, e);
     noteChange(v);
@@ -1417,12 +1456,11 @@ fn symlink(ctx: *anyopaque, path: []const u8, target: []const u8) vfs.Error!void
 
 /// `vfs.Fs.whiteout`: what was at `path` goes (a file with its last name,
 /// or onto the orphan list if it is open), a whiteout in its place.
-fn whiteoutAt(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+fn whiteoutAt(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
-    const at = try placeOf(v, path);
-    const old = v.vol.lookup(at.dir, at.name) catch |e| return toVfs(v, e);
+    const old = try replacedBy(v, at);
     setNow(v);
     v.vol.whiteout(at.dir, at.name) catch |e| return toVfs(v, e);
     if (old) |o| markOrphan(v, o.ino);
@@ -1432,14 +1470,15 @@ fn whiteoutAt(ctx: *anyopaque, path: []const u8) vfs.Error!void {
 /// `vfs.Fs.rename_whiteout`: `rename` (with its gate: the data written
 /// before it is in the commit that has the new name), a whiteout left at
 /// `old`.
-fn renameWhiteout(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!void {
+fn renameWhiteout(ctx: *anyopaque, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
     renameGate(v, old);
-    const from = try placeOf(v, old);
-    const to = try placeOf(v, new);
-    const replaced = v.vol.lookup(to.dir, to.name) catch |e| return toVfs(v, e);
+    const from = old;
+    const to = new;
+    try stillNamed(v, from);
+    const replaced = try replacedBy(v, to);
     setNow(v);
     v.vol.renameWhiteout(from.dir, from.name, to.dir, to.name) catch |e| return toVfs(v, e);
     if (replaced) |r| markOrphan(v, r.ino);
@@ -1447,22 +1486,21 @@ fn renameWhiteout(ctx: *anyopaque, old: []const u8, new: []const u8) vfs.Error!v
 }
 
 /// `vfs.Fs.rmdir_whiteout`.
-fn rmdirWhiteout(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+fn rmdirWhiteout(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
-    const at = try placeOf(v, path);
+    try stillNamed(v, at);
     setNow(v);
     v.vol.rmdirWhiteout(at.dir, at.name) catch |e| return toVfs(v, e);
     noteChange(v);
 }
 
 /// `vfs.Fs.mkdir_opaque`: as `mkdir` makes one (0755, root's).
-fn mkdirOpaque(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+fn mkdirOpaque(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
-    const at = try placeOf(v, path);
     setNow(v);
     _ = v.vol.mkdirOpaque(at.dir, at.name, 0o755, 0, 0) catch |e| return toVfs(v, e);
     noteChange(v);
@@ -1471,11 +1509,10 @@ fn mkdirOpaque(ctx: *anyopaque, path: []const u8) vfs.Error!void {
 /// `vfs.Fs.mkdir_as`: a copy of a lower layer's directory, its mode,
 /// owner and times set in the same change (so in the same commit), and
 /// the times of the directory it is made in put back as they were.
-fn mkdirAs(ctx: *anyopaque, path: []const u8, copy: *const vfs.CopyOf) vfs.Error!void {
+fn mkdirAs(ctx: *anyopaque, at: *const vfs.Name, copy: *const vfs.CopyOf) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
-    const at = try placeOf(v, path);
     const was = try timesOf(v, at.dir);
     setNow(v);
     const ino = v.vol.mkdir(at.dir, at.name, copy.mode, copy.uid, copy.gid) catch |e| return toVfs(v, e);
@@ -1483,11 +1520,10 @@ fn mkdirAs(ctx: *anyopaque, path: []const u8, copy: *const vfs.CopyOf) vfs.Error
 }
 
 /// `vfs.Fs.symlink_as`: as `mkdirAs`, for a link.
-fn symlinkAs(ctx: *anyopaque, path: []const u8, target: []const u8, copy: *const vfs.CopyOf) vfs.Error!void {
+fn symlinkAs(ctx: *anyopaque, at: *const vfs.Name, target: []const u8, copy: *const vfs.CopyOf) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
-    const at = try placeOf(v, path);
     const was = try timesOf(v, at.dir);
     setNow(v);
     const ino = v.vol.symlink(at.dir, at.name, target, copy.uid, copy.gid) catch |e| return toVfs(v, e);
@@ -1537,7 +1573,7 @@ fn createUnnamed(ctx: *anyopaque, mode: u16, uid: u32, gid: u32) vfs.Error!vfs.N
 /// `vfs.Fs.link_unnamed`: the file of `node` (made by `createUnnamed`)
 /// named, after the gate a rename waits at (`linkGate`), and no longer an
 /// orphan to any of its holders.
-fn linkUnnamed(ctx: *anyopaque, node: *const vfs.Node, path: []const u8, whiteout_at: ?[]const u8) vfs.Error!void {
+fn linkUnnamed(ctx: *anyopaque, node: *const vfs.Node, to: *const vfs.Name, whiteout_at: ?*const vfs.Name) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     if (node.ops != &ops) return error.Invalid;
     const f = fileOf(node);
@@ -1545,13 +1581,12 @@ fn linkUnnamed(ctx: *anyopaque, node: *const vfs.Node, path: []const u8, whiteou
     changeBegin(v);
     defer changeEnd(v);
     linkGate(v, f.ino);
-    const to = try placeOf(v, path);
     var wh: ?myfs.volume.At = null;
     var replaced: ?myfs.volume.Entry = null;
     if (whiteout_at) |p| {
-        const w = try placeOf(v, p);
+        const w = p;
         wh = .{ .dir = w.dir, .name = w.name };
-        replaced = v.vol.lookup(w.dir, w.name) catch |e| return toVfs(v, e);
+        replaced = try replacedBy(v, w);
     }
     setNow(v);
     v.vol.linkUnnamed(f.ino, to.dir, to.name, .{ .whiteout_at = wh }) catch |e| return toVfs(v, e);
@@ -1598,11 +1633,10 @@ noinline fn fifoOf(v: *Volume, ino: u64) ?u64 {
     return id;
 }
 
-fn mkfifo(ctx: *anyopaque, path: []const u8, id: u64) vfs.Error!void {
+fn mkfifo(ctx: *anyopaque, at: *const vfs.Name, id: u64) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
-    const at = try placeOf(v, path);
     v.fifo_lock.lock();
     defer v.fifo_lock.unlock();
     v.fifos.ensureUnusedCapacity(heap.allocator, 1) catch return error.NoSpace;
@@ -1643,39 +1677,38 @@ fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
     return true;
 }
 
-/// A change of inode `path` names (in a change).
-fn changeAt(v: *Volume, path: []const u8, a: myfs.volume.Attr) vfs.Error!void {
-    const ino = v.vol.resolve(path) catch |e| return toVfs(v, e);
+/// A change of the inode `at` names (in a change). An inode the caller
+/// found that has gone since is `error.Stale`.
+fn changeAt(v: *Volume, at: *const vfs.Name, a: myfs.volume.Attr) vfs.ChangeError!u64 {
+    const ino = try inodeNamed(v, at);
     setNow(v);
-    v.vol.setAttr(ino, a) catch |e| return toVfs(v, e);
+    v.vol.setAttr(ino, a) catch |e| return if (e == error.NotFound and at.was != 0) error.Stale else toVfs(v, e);
     noteChange(v);
+    return ino;
 }
 
-fn setMode(ctx: *anyopaque, path: []const u8, mode: u16) vfs.Error!void {
+fn setMode(ctx: *anyopaque, at: *const vfs.Name, mode: u16) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
-    return changeAt(v, path, .{ .mode = mode });
+    _ = try changeAt(v, at, .{ .mode = mode });
 }
 
-fn setOwner(ctx: *anyopaque, path: []const u8, uid: ?u32, gid: ?u32) vfs.Error!void {
+fn setOwner(ctx: *anyopaque, at: *const vfs.Name, uid: ?u32, gid: ?u32) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
-    return changeAt(v, path, .{ .uid = uid, .gid = gid });
+    _ = try changeAt(v, at, .{ .uid = uid, .gid = gid });
 }
 
-/// `vfs.Fs.set_times`: by path, a link at its end not followed (a
+/// `vfs.Fs.set_times`: of what the name is, a link not followed (a
 /// directory's and a link's times too, as `utimensat` sets them).
-fn setTimesAt(ctx: *anyopaque, path: []const u8, atime: ?i64, mtime: ?i64) vfs.Error!void {
+fn setTimesAt(ctx: *anyopaque, at: *const vfs.Name, atime: ?i64, mtime: ?i64) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
-    const ino = v.vol.resolve(path) catch |e| return toVfs(v, e);
-    setNow(v);
-    v.vol.setAttr(ino, .{ .atime = if (atime) |t| timeOf(t) else null, .mtime = if (mtime) |t| timeOf(t) else null }) catch |e| return toVfs(v, e);
+    const ino = try changeAt(v, at, .{ .atime = if (atime) |t| timeOf(t) else null, .mtime = if (mtime) |t| timeOf(t) else null });
     if (mtime != null) mtimeSet(v, ino);
-    noteChange(v);
 }
 
 /// `vfs.Fs.sync`: a commit, with what was written to every file before it

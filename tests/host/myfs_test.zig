@@ -1255,6 +1255,44 @@ test "myfs: of a tree larger than is kept in memory, the nodes used lately stay:
     try expect(v.tree.loads - before <= strangers * 4);
 }
 
+test "myfs: an inode number is never given again: not one freed by rmdir or unlink, not after a commit and a reopen" {
+    // What `vfs.Fs.root` promises of a handle (myfsfs's are inode
+    // numbers): for as long as the volume is mounted it names the same
+    // thing, or nothing.
+    const d = try Disk.init(4 << 20, 512);
+    defer d.deinit();
+    var highest: u64 = 0;
+    {
+        const v = try makeOn(d);
+        defer v.close();
+        var name: [16]u8 = undefined;
+        for (0..200) |i| {
+            // A directory, a file and a link made and taken away: every
+            // number given is above every number given before.
+            const dir = try v.mkdir(ROOT, try std.fmt.bufPrint(&name, "d{d}", .{i % 3}), 0o755, 0, 0);
+            try expect(dir > highest);
+            const file = try v.create(dir, "f", .{});
+            try expect(file > dir);
+            const link = try v.symlink(dir, "l", "f", 0, 0);
+            try expect(link > file);
+            highest = link;
+            try v.unlink(dir, "l");
+            try v.unlink(dir, "f");
+            try v.rmdir(ROOT, name[0..2]);
+            // A directory that went is nothing by its number: nothing is
+            // found or made in it.
+            try expectError(error.NotFound, v.lookup(dir, "f"));
+            try expectError(error.NotFound, v.create(dir, "g", .{}));
+            if (i % 50 == 49) try v.commit();
+        }
+        try v.commit();
+    }
+    // Mounted again, the numbers go on from where they were.
+    const v = try openOn(d);
+    defer v.close();
+    try expect(try v.mkdir(ROOT, "again", 0o755, 0, 0) > highest);
+}
+
 test "myfs: random operations match the model, across commits and reopens (seeds 1 to 6, 400 operations each)" {
     for (1..7) |seed| try randomRun(seed, 4 << 20, if (seed % 2 == 0) 4096 else 512, 400, false);
 }

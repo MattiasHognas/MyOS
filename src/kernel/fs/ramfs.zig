@@ -32,7 +32,14 @@ pub const Error = error{
     Invalid,
     /// Larger than a file can be.
     TooLarge,
+    /// A name in a directory (`pathIn`) is not what its caller found it
+    /// to be.
+    Stale,
 };
+
+/// The handle of the filesystem's own directory (`handleAt`); every
+/// entry's is its `seq`, counted from the next.
+pub const ROOT: u64 = 1;
 
 /// What an entry is.
 pub const Kind = enum { file, directory, fifo, symlink };
@@ -50,8 +57,8 @@ pub fn RamFs(comptime Blocks: type) type {
         /// (`next`) can go on from where it was while others change the
         /// directory.
         entries: std.ArrayListUnmanaged(Entry) = .empty,
-        /// The `seq` the next entry gets.
-        next_seq: u64 = 1,
+        /// The `seq` the next entry gets (`ROOT` is the root's handle).
+        next_seq: u64 = ROOT + 1,
         /// The inode number the next file gets (`File.ino`): given out in
         /// order, as Linux's tmpfs does; 1 would be the root's, as there.
         next_ino: u64 = 2,
@@ -134,6 +141,52 @@ pub fn RamFs(comptime Blocks: type) type {
                 if (std.mem.eql(u8, e.path, path)) return i;
             }
             return null;
+        }
+
+        /// The handle of what `path` names: a number of its own, never
+        /// given again, which a rename keeps (its entry's `seq`; `ROOT`
+        /// for the root). 0: nothing is there. Each name of a file has
+        /// its own.
+        pub fn handleAt(self: *const Self, path: []const u8) u64 {
+            if (path.len == 1) return ROOT;
+            return self.entries.items[self.find(path) orelse return 0].seq;
+        }
+
+        /// The entry with the handle `handle`: the table is in the order
+        /// of `seq`.
+        fn byHandle(self: *const Self, handle: u64) ?*const Entry {
+            const items = self.entries.items;
+            var lo: usize = 0;
+            var hi: usize = items.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (items[mid].seq < handle) lo = mid + 1 else hi = mid;
+            }
+            return if (lo < items.len and items[lo].seq == handle) &items[lo] else null;
+        }
+
+        /// The path of `name` in the directory whose handle is `dir`, for
+        /// the calls here, which go by paths: in memory of its own (the
+        /// caller frees it, `self.gpa`). An empty `name` is the directory
+        /// itself. `error.NotFound` if the directory has gone. With `was`
+        /// not 0, the name must be the entry with that handle:
+        /// `error.Stale` if it is another's or nobody's.
+        pub fn pathIn(self: *const Self, dir: u64, name: []const u8, was: u64) Error![]u8 {
+            const base: []const u8 = if (dir == ROOT) "" else blk: {
+                const e = self.byHandle(dir) orelse return error.NotFound;
+                if (!e.isDir()) return error.NotDirectory;
+                break :blk e.path;
+            };
+            if (name.len == 0) return self.gpa.dupe(u8, if (base.len == 0) "/" else base) catch error.NoSpace;
+            const path = self.gpa.alloc(u8, base.len + 1 + name.len) catch return error.NoSpace;
+            @memcpy(path[0..base.len], base);
+            path[base.len] = '/';
+            @memcpy(path[base.len + 1 ..], name);
+            if (was != 0 and self.handleAt(path) != was) {
+                self.gpa.free(path);
+                return error.Stale;
+            }
+            return path;
         }
 
         fn parentOf(path: []const u8) []const u8 {

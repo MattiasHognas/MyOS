@@ -405,10 +405,58 @@ A decision that is changed is changed here too, with the date and why.
   before. Chosen over a refusal for any change in the mount since the
   walk, which four threads changing their own directories of one volume
   would meet nearly every time (a host test runs that and is refused
-  none). Left to the second step, while the filesystem still walks the
-  path inside its mount itself: a directory above the name renamed
-  between the walk and the filesystem's own walk, and a change of the
-  same name already in progress when the call's began.
+  none). Two races were left while the filesystem still walked the path
+  inside its mount itself, and the next decision closes them: a
+  directory above the name renamed between the walk and the
+  filesystem's own walk, and a change of the same name already in
+  progress when the call's began.
+- **A filesystem is given the directory and the last name, by handles
+  that are never used again** (2026-12-08, FS-52's second step, first
+  half): `unlink`, `mkdir`, `rmdir`, `rename`, `link`, `symlink`,
+  `mkfifo`, `create`, `set_mode`, `set_owner` and `set_times` of
+  `vfs.Fs` take a `vfs.Name`: the handle of the directory, the name in
+  it, the handle of what the walk found there (`was`, 0 for nothing
+  expected), and the path inside the mount for a filesystem that cannot
+  go without. A filesystem that goes by directories says so with
+  `Fs.root` (its own root's handle) and promises that a handle names
+  the same thing for as long as it is mounted, or nothing: myfs's inode
+  numbers (counted up, the count written with every commit, a number
+  never given twice; a host test holds it to that), the filesystem in
+  memory's entry numbers, and the overlay's (its top layer's). Chosen
+  over a held object with a count (Linux's dentry and inode), which the
+  open directory and the working directory need and get in the next
+  half: for a change, a number that cannot be another's is enough, and
+  nothing has to be let go of on any path.
+  - The first race: the directory is the one the walk found if no
+    change of a name began in the mount between the walk and the call's
+    own change (the counts step 1 added say so), and the filesystem
+    acts in it wherever it has been moved to since, as Linux acts in
+    the directory it holds. Otherwise the directory is asked of the
+    filesystem by the path after the call's change began, so a
+    directory that moved before is never acted in under its old path
+    (the cache of names would be wrong about it after), and the name
+    there must be what the walk found, else `Stale` and the call is
+    walked again.
+  - The second: whether the name is still what the walk found is looked
+    at by the filesystem itself, under what makes its changes take
+    turns (myfs's change lock, the overlay's, the spinlock of the
+    filesystem in memory), not by the VFS before the call. A change
+    that began after and got there first is seen there.
+  - The overlay goes through its layers by the path still: a read-only
+    layer never changes, and the top is changed by nobody else under
+    the overlay's lock. So it looks under that lock whether the
+    directory at the path is the one it was given (the top's, or a
+    lower layer's that is merged with it: a directory copied up is the
+    same one, known by either handle) and the name what was found, and
+    then changes the top by the top's own directory and name
+    (`vfs.nameIn`). `chmod`, `chown` and `utimensat` of a lower layer's
+    file are one such call, which copies it up; the copy before data is
+    written (`prepareWrite`) is as it was.
+  - FAT32 keeps `Fs.root` 0 and is given the path (`Name.path`): its
+    handles are places on the disk, used again. For it the VFS looks at
+    the name before the call as in the first step, and the two races
+    stay open there. A call with no walk's answer that a filesystem
+    refuses (`Stale`) is made again by the VFS, eight times at most.
 - **Mounts are found by reading and held on a count of the CPU's own**
   (2026-12-07): a slot keeps its mount's path (the first 40 bytes and the
   length; a longer one is compared with the mount held) and id beside its
