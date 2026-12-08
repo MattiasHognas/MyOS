@@ -3,7 +3,8 @@
 //! device and `statfs` magic; `/proc/self` is a link to the caller's
 //! directory; `/proc`, a process's directory and its `fd` are listed;
 //! `/proc` and `/sys` mounted a second time in `/tmp` say the same;
-//! a tree entered with `chroot`, with `/proc` and `/dev` mounted in it,
+//! a tree entered with `chroot`, with `/proc`, `/sys`, `/dev` and
+//! `/dev/pts` mounted in it beside the boot's own,
 //! opens `/dev/null` and reads `/proc/self/maps`; `/proc/self/exe` opens
 //! and runs the program from inside a view that hides its path.
 //!
@@ -244,10 +245,23 @@ pub fn main() noreturn {
     expect(umount(again_sys) == 0 and umount(again_proc) == 0, 47);
     expect(stat(maps_again.ptr) == null, 48);
 
-    // --- A tree entered with `chroot`, `/proc` and `/dev` mounted in it.
+    // --- A tree entered with `chroot`, with what a Debian tree's `dpkg`
+    // wants mounted in it (`/proc`, `/sys`, `/dev`, `/dev/pts`) while the
+    // boot's own mounts are there: four more than the boot's in the table.
     const dev_in = own(4, "/dev");
+    const pts_in = own(5, "/dev/pts");
     expect(mkdir(dev_in) == 0, 50);
+    const boot_mounts = std.mem.count(u8, slurp("/proc/mounts"), "\n");
     expect(mount("proc", again_proc, "proc") == 0 and mount("devtmpfs", dev_in, "devtmpfs") == 0, 51);
+    expect(mount("sysfs", again_sys, "sysfs") == 0 and mount("devpts", pts_in, "devpts") == 0, 51);
+    const with_tree = slurp("/proc/mounts");
+    expect(std.mem.count(u8, with_tree, "\n") == boot_mounts + 4, 55);
+    for ([_][*:0]const u8{ again_proc, again_sys, dev_in, pts_in }) |point| {
+        expect(std.mem.indexOf(u8, with_tree, std.mem.span(point)) != null, 55);
+    }
+    inline for (.{ " /proc proc ", " /sys sysfs ", " /dev devtmpfs ", " /dev/pts devpts ", " /tmp " }) |line| {
+        expect(std.mem.indexOf(u8, with_tree, line) != null, 56);
+    }
     const child = lib.syscall(Sys.fork, 0, 0, 0);
     if (child == 0) {
         if (lib.syscall(Sys.chroot, @intFromPtr(top), 0, 0) != 0) lib.exit(1);
@@ -256,10 +270,21 @@ pub fn main() noreturn {
         if (slurp("/proc/self/maps").len == 0) lib.exit(3);
         if (std.mem.indexOf(u8, slurp("/proc/self/status"), "Name:") == null) lib.exit(4);
         if (magic("/proc") != PROC_MAGIC) lib.exit(5);
+        if (magic("/sys") != SYSFS_MAGIC or slurp("/sys/devices/system/cpu/online").len == 0) lib.exit(6);
+        const pts = stat("/dev/pts") orelse lib.exit(7);
+        const dev = stat("/dev") orelse lib.exit(7);
+        if (pts.mode & S.IFMT != S.IFDIR or pts.dev == dev.dev) lib.exit(7); // a mount of its own
+        if (lib.isError(lib.syscall(Sys.open, @intFromPtr("/dev/ptmx"), O.RDWR, 0))) lib.exit(8);
         lib.exit(0);
     }
     expect(waitFor(child) == 0, 52);
+    // The boot's are as they were, beside the tree's.
+    expect(slurp("/proc/self/maps").len > 0 and stat("/dev/pts") != null and magic("/sys") == SYSFS_MAGIC, 57);
+    // A mount with another mounted in it stays.
+    expect(umount(dev_in) == lib.err(.BUSY), 58);
+    expect(umount(again_sys) == 0 and umount(pts_in) == 0, 53);
     expect(umount(dev_in) == 0 and umount(again_proc) == 0, 53);
+    expect(std.mem.count(u8, slurp("/proc/mounts"), "\n") == boot_mounts, 59);
     expect(rmdir(dev_in) == 0 and rmdir(again_proc) == 0 and rmdir(again_sys) == 0 and rmdir(top) == 0, 54);
 
     // --- `/proc/self/exe` from a view that hides the program's path:

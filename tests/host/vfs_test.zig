@@ -588,3 +588,43 @@ test "VFS: a device number for each mount, on what it hands out, and the mounts 
     try vfs.eachMount(&lines, Lines.add);
     try std.testing.expectEqualStrings("1<0 / tarfs 32 ro;3<1 /tmp tmpfs 34 ro;2<3 /tmp/deep none 33 ro;", lines.text.items);
 }
+
+test "VFS: mount points with one key in the table's index are told apart, in a table filled to its last slot" {
+    vfs.unmountAll();
+    defer vfs.unmountAll();
+    var root: ListFs = .{ .files = &.{"/etc/motd"} };
+    var a: ListFs = .{ .files = &.{"/in-a"} };
+    var b: ListFs = .{ .files = &.{"/in-b"} };
+    var rest: ListFs = .{ .files = &.{"/in-rest"} };
+    vfs.mountRoot(root.fs());
+    // The key is of a path's length and last eight bytes: these share one.
+    try std.testing.expectEqual(vfs.mountpoints.keyOf("/a/12345678"), vfs.mountpoints.keyOf("/b/12345678"));
+    try vfs.mount("/a/12345678", a.fs());
+    try vfs.mount("/b/12345678", b.fs());
+    try std.testing.expectEqual(@as(*anyopaque, &a), vfs.fsMountedAt("/a/12345678").?.ctx);
+    try std.testing.expectEqual(@as(*anyopaque, &b), vfs.fsMountedAt("/b/12345678").?.ctx);
+    try std.testing.expect(vfs.fsMountedAt("/c/12345678") == null);
+    try std.testing.expect(exists("/a/12345678/in-a") and exists("/b/12345678/in-b") and !exists("/c/12345678/in-a"));
+    // The rest of the table, all at one path with that key too.
+    var mounted: usize = 3;
+    while (vfs.mount("/c/12345678", rest.fs())) |_| mounted += 1 else |e| try std.testing.expectEqual(error.TooManyMounts, e);
+    try std.testing.expectEqual(vfs.MAX_MOUNTS, mounted);
+    try std.testing.expectEqual(24, vfs.MAX_MOUNTS);
+    try std.testing.expectEqual(@as(*anyopaque, &a), vfs.fsMountedAt("/a/12345678").?.ctx);
+    try std.testing.expectEqual(@as(*anyopaque, &b), vfs.fsMountedAt("/b/12345678").?.ctx);
+    try std.testing.expectEqual(@as(*anyopaque, &rest), vfs.fsMountedAt("/c/12345678").?.ctx);
+    try std.testing.expectEqual(@as(*anyopaque, &root), vfs.fsMountedAt("/").?.ctx);
+    // One goes: the others with its key stay, and its slot is taken again.
+    _ = try vfs.unmount("/a/12345678");
+    try std.testing.expect(vfs.fsMountedAt("/a/12345678") == null and !vfs.isMountPoint("/a/12345678"));
+    try std.testing.expectEqual(@as(*anyopaque, &b), vfs.fsMountedAt("/b/12345678").?.ctx);
+    try vfs.mount("/d/12345678", a.fs());
+    try std.testing.expectError(error.TooManyMounts, vfs.mount("/e/12345678", a.fs()));
+    try std.testing.expect(exists("/d/12345678/in-a") and exists("/b/12345678/in-b") and exists("/c/12345678/in-rest"));
+    // All go, the last mounted first; the root alone is left.
+    _ = try vfs.unmount("/d/12345678");
+    _ = try vfs.unmount("/b/12345678");
+    for (3..vfs.MAX_MOUNTS) |_| _ = try vfs.unmount("/c/12345678");
+    try std.testing.expectError(error.NotMounted, vfs.unmount("/c/12345678"));
+    try std.testing.expect(vfs.fsMountedAt("/c/12345678") == null and !exists("/b/12345678/in-b") and exists("/etc/motd"));
+}

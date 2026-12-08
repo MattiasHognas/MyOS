@@ -310,19 +310,22 @@ Next free id: FS-63
   files' names back. *Done when*: `ls -l /proc/self/fd` shows the path of
   a file opened for reading, without a copy of the path for each `open`
   (`native_lookup` measured before and after).
-- [ ] **FS-82 A mount table a Debian tree fits in**: the boot takes 7
-  of the 12 slots (`/`, `/tmp`, `/dev`, `/dev/pts`, `/proc`, `/sys`,
-  `/sys/fs/cgroup`) and 9 at a boot from the disk (`/root`, `/home`);
-  a Debian install's `dpkg` step wants `/proc`, `/sys`, `/dev` and
-  `/dev/pts` in the tree too: 13. Every name a walk looks at scans the
-  whole table (`vfs.mountAt` from `Walk.crossed`: one load of a slot's
-  own cache line each, and a compare of its length for a live one), so
-  the size is paid on every path; `Changing.held` holds a bit for each
-  slot (16 at most). Proposed: 24 slots, with the scan made cheaper
-  first (the live slots' lengths in one cache line, or a bitmap of the
-  live ones), measured before and after.
-  - *Done when*: 24 mounts work, and `native_stat`, `native_lookup` and
-    `native_tree_walk` are no slower than with 12, measured.
+- [ ] **FS-95 The walk measured with the mount points' index**: the
+  table has 24 slots, and a walk asks one cache line whether a name is a
+  mount point instead of every slot (`mountpoints.zig`, `vfs.mountAt`);
+  the benchmarks were not run when it was built (the machine was busy).
+  *Done when*: `native_stat`, `native_lookup` and `native_tree_walk`
+  are measured on an idle machine before the change (87ba143) and
+  after, the numbers are in `docs/development.md`, and none is slower.
+- [ ] **FS-96 The counts of holds, no larger for a larger table**: each
+  of the 256 counts' lines (`vfs.Pins`, one for each CPU the kernel may
+  have) has a 4-byte count for every slot, so 24 slots made a line two
+  (32 KiB together, 16 KiB with 12 slots). Half as wide counts would fit
+  one line again, if a count can be shown never to pass 65535 holds of
+  one mount taken on one CPU at once (a hold lasts a call, and a call
+  may sleep in a filesystem); or lines only for the CPUs there are.
+  *Done when*: the counts take 16 KiB or less with 24 slots, and the
+  model (`tests/models/mount_pin.zig`) holds.
 - [ ] **FS-83 Process and thread IDs as Linux gives them**: MyOS's count
   up and are never used again (`thread.next_id`); `/proc` shows only IDs
   below 2^22 (Linux's `PID_MAX_LIMIT`, `procfs_core.MAX_ID`), so after
