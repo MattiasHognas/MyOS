@@ -153,6 +153,9 @@ pub const kernel = struct {
         /// `/dev` and `/dev/pts`: device nodes (`devices.zig`).
         pub const devtmpfs = @import("kernel/fs/devtmpfs.zig");
         pub const devpts = @import("kernel/fs/devpts.zig");
+        /// `/proc`, `/sys` and `/sys/fs/cgroup` (`procfs.zig`).
+        pub const proc = @import("kernel/fs/proc.zig");
+        pub const sysfs = @import("kernel/fs/sysfs.zig");
         /// A filesystem laid over others (`overlay.zig`): the system's
         /// writable state over its image.
         pub const overlay = @import("kernel/fs/overlay.zig");
@@ -637,6 +640,7 @@ noinline fn initRest() void {
     // there), and the pseudo-terminals' in them.
     vfs.mount("/dev", kernel.fs.devtmpfs.get()) catch unreachable;
     vfs.mount("/dev/pts", kernel.fs.devpts.get()) catch unreachable;
+    mountProcAndSys();
 
     // The terminal: keys from the keyboard and the serial line, what is
     // shown for them on the console.
@@ -648,6 +652,16 @@ noinline fn initRest() void {
     // and the boot-protocol HID devices on it. The keyboard's characters
     // go to the terminal like the PS/2 keyboard's.
     if (drivers.xhci.isPresent()) drivers.hid.start();
+}
+
+/// What the kernel tells of the processes and the machine, mounted:
+/// Linux's proc, sysfs and the one control group's cgroup2 (the fifth to
+/// seventh of twelve mounts). Not inlined: each filesystem is a value of
+/// some hundred bytes, which would be in `initRest`'s frame.
+noinline fn mountProcAndSys() void {
+    vfs.mount("/proc", kernel.fs.proc.get()) catch unreachable;
+    vfs.mount("/sys", kernel.fs.sysfs.get()) catch unreachable;
+    vfs.mount("/sys/fs/cgroup", kernel.fs.sysfs.getCgroup()) catch unreachable;
 }
 
 /// The kernel's command line, as the bootloader's configuration gives it

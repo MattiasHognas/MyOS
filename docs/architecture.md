@@ -261,7 +261,7 @@ paths: the read-only initrd at the root (or, when the command line names
 them, the system's myfs state volume laid over its EROFS image from the
 disk as the root, by `fs/overlay.zig`), the filesystem in memory at
 `/tmp`, and FAT32, EROFS and myfs volumes that `mount(2)` puts at a
-directory. The mount table has eight slots and no lock: a walk finds a
+directory. The mount table has twelve slots and no lock: a walk finds a
 path's mount by reading the slots
 (each has its mount's path and id on a cache line nothing else writes),
 and a call holds the mount it uses with a count of its own CPU's while it
@@ -333,7 +333,9 @@ Read: `src/kernel/vfs.zig`, and for each part:
   own: `fs/subtree.zig`;
 - what a descriptor can refer to besides a file (the console, a pipe, a
   device): `src/kernel/open_file.zig`, `pipe.zig`;
-- the text files of `/proc`: `procfs.zig`;
+- `/proc`, `/sys` and `/sys/fs/cgroup`: `fs/proc.zig`, `fs/sysfs.zig`,
+  what their files say `procfs.zig`, the shape of their paths and their
+  handles `procfs_core.zig`;
 - the terminal: `tty_core.zig` (line editing), `tty.zig`; pseudo-terminals:
   `pty.zig`;
 - signals: `signal.zig`, `signal_frame.zig`;
@@ -388,6 +390,29 @@ devpts`), one filesystem wherever they are, with the device numbers
 FAT32 and devpts answer `EPERM`, as Linux's do, and the image and EROFS
 `EROFS`. Making a device's node needs user 0 with no view
 ([decisions](decisions.md#after-010)).
+
+**`/proc` and `/sys`.** What the kernel tells of the processes and the
+machine is three filesystems of its own, mounted at boot like `/dev`:
+proc at `/proc` (`fs/proc.zig`), sysfs at `/sys` and cgroup2 at
+`/sys/fs/cgroup` (`fs/sysfs.zig`, one implementation over the tree
+`procfs.sys_tree` describes), each with the device and `statfs` magic
+Linux's has (0:20 and 0x9fa0, 0:21 and 0x62656572, 0:22 and 0x63677270)
+wherever it is mounted, so `mount -t proc` puts `/proc` into a tree a
+process enters with `chroot`. Nothing of them is kept in the cache of
+names (`Fs.uncached`): processes come and go, and `/proc/self` is a link
+to the caller's directory, so every walk asks `what` a name at a time,
+which parses the name (`procfs_core.parse`) and looks a process up at
+most once. A name's handle says what it is (`procfs_core.Handle`: a
+kind, a generated file, a process's and a thread's ID or a descriptor)
+and is its inode number too, so `stat`, a listing and `fstat` agree;
+IDs of 2^22 and up (past Linux's `PID_MAX_LIMIT`) are not shown. Their
+files are texts made when one is opened (`Fs.generated`): the walk says
+a file and its handle, and the system call layer makes the text from the
+handle (`procfs.zig`); no path of `/proc` or `/sys` is compared as text.
+`/proc/<pid>/exe` is a file to the walk, not a link it follows by a text:
+it opens, runs and `stat`s as the program the process runs, view or
+not, and `readlink` gives the program's path as the view shows it, as
+Linux's link leads to the file itself.
 
 **Hardening.** What limits a bug or an attacker: SMEP, SMAP and UMIP
 where the CPU has them; the kernel is never writable and executable at
@@ -460,7 +485,7 @@ finds the layout it has.
 | `/var`, `/run` | State the system keeps (on the state partition, when the system boots from its disk); what is only there while it runs |
 | `/tmp` | Temporary files, in memory (`fs/tmpfs.zig`) |
 | `/mnt`, `/media` | Other disks |
-| `/proc` | Made by the kernel (`procfs.zig`, `syscall.zig`) |
+| `/proc`, `/sys`, `/sys/fs/cgroup` | Made by the kernel: filesystems of its own, mountable anywhere (`fs/proc.zig`, `fs/sysfs.zig`, `procfs.zig`; [the kernel's own filesystems](#subsystems)) |
 | `/dev`, `/dev/pts` | Device nodes, filesystems of the kernel's in memory (`fs/devtmpfs.zig`, `fs/devpts.zig`; [device nodes](#subsystems)) |
 | `/boot` | The kernel and the boot loader, on the ISO |
 | `/test`, `/fixtures` | Test images only: MyOS's test programs, and programs built for Linux by `tests/fixtures/build.sh` |

@@ -428,8 +428,8 @@ pub fn nextIno() u64 {
 var next_ino: std.atomic.Value(u64) = .init(1);
 
 /// The first minor of the anonymous device numbers the mounts are, a slot
-/// each (`devOfSlot`); those below are the kernel's own filesystems that
-/// are no mounts here (`/proc`, `/sys`, `/dev`: `procfs.zig`).
+/// each (`devOfSlot`); those below are the kernel's own filesystems',
+/// the same wherever they are mounted (`Fs.dev`: `/proc`, `/sys`, `/dev`).
 pub const FIRST_MOUNT_MINOR = 32;
 
 /// The device number `stat` gives every file of the mount in slot `i`: an
@@ -686,6 +686,16 @@ pub const Fs = struct {
     /// Names are found without regard to the case of ASCII letters (FAT32):
     /// the cache of names keeps one entry for every spelling.
     fold_case: bool = false,
+    /// Nothing of it is kept in the cache of names: what its names are
+    /// changes without a change through the VFS, and with who asks
+    /// (`/proc`: processes come and go, `self` is the caller's). Every
+    /// walk in it asks `what`, a name at a time.
+    uncached: bool = false,
+    /// Its files are texts the kernel makes when one is opened, by the
+    /// handle `what` gave (`fs/proc.zig`, `fs/sysfs.zig`): the system
+    /// call layer makes and opens them (`Kind.generated`); `lookup` has
+    /// none.
+    generated: bool = false,
     /// Its type, as `/proc/mounts` names it (Linux's name for it where
     /// Linux has one: "erofs", "vfat", "tmpfs", "overlay"); and the block
     /// device it is on (`blk.Device.name`; "": none, the type is its
@@ -1661,7 +1671,7 @@ const Walk = struct {
         st.stripe = stripe;
         st.skipped = skipped;
         const seen = s.gen.load(.acquire);
-        const cached = names != null and s.changing.load(.acquire) == 0;
+        const cached = names != null and !s.mount.fs.uncached and s.changing.load(.acquire) == 0;
         st.seen = if (cached) seen else null;
         st.mode = if (cached) .cached else .asked;
         st.parent = s.instance.load(.monotonic);
@@ -1781,7 +1791,7 @@ const Walk = struct {
     /// What the walk came to, for the calls after it (`Walked`).
     noinline fn tell(st: *const Walk, out: *Walked) void {
         const s = st.slot orelse return;
-        out.* = .{ .instance = s.instance.load(.monotonic), .slot = @intCast(slotIndex(s)), .kind = st.w.kind, .handle = st.w.handle, .fifo = st.w.fifo, .lower = st.w.lower, .seen = st.seen, .parent = st.last_parent, .dir = st.last_dir, .dropped = st.dropped };
+        out.* = .{ .instance = s.instance.load(.monotonic), .slot = @intCast(slotIndex(s)), .kind = st.w.kind, .handle = st.w.handle, .fifo = st.w.fifo, .lower = st.w.lower, .generated = st.w.kind == .file and s.mount.fs.generated, .seen = st.seen, .parent = st.last_parent, .dir = st.last_dir, .dropped = st.dropped };
     }
 };
 
@@ -1841,6 +1851,10 @@ pub const Kind = struct {
     fifo: u64 = 0,
     /// A mount lies below it: it is a directory if it is nothing else.
     mount_below: bool = false,
+    /// A file of a filesystem whose files the kernel makes when one is
+    /// opened (`Fs.generated`), and its handle there, which says which.
+    generated: bool = false,
+    handle: u64 = 0,
 };
 
 pub fn kindOf(path: []const u8) Kind {
@@ -1848,14 +1862,15 @@ pub fn kindOf(path: []const u8) Kind {
     defer at.done();
     var a: Answer = undefined;
     whatAt(&at, &.{}, &a);
-    return .{ .kind = a.w.kind, .fifo = a.w.fifo, .mount_below = mountBelow(path) };
+    const made = a.w.kind == .file and at.fs().generated;
+    return .{ .kind = a.w.kind, .fifo = a.w.fifo, .mount_below = mountBelow(path), .generated = made, .handle = if (made) a.w.handle else 0 };
 }
 
 /// `kindOf` of the path `walked` is of (`walk`), by what the walk found:
 /// nothing is walked again.
 pub fn kindOfWalked(path: []const u8, walked: *const Walked) Kind {
     if (walked.instance == 0) return kindOf(path);
-    return .{ .kind = walked.kind, .fifo = walked.fifo, .mount_below = mountBelow(path) };
+    return .{ .kind = walked.kind, .fifo = walked.fifo, .mount_below = mountBelow(path), .generated = walked.generated, .handle = if (walked.generated) walked.handle else 0 };
 }
 
 /// Look up the file at `path`. Returns null if there is none (or it is a
@@ -2638,6 +2653,9 @@ pub const Walked = struct {
     fifo: u64 = 0,
     /// As `What.lower`.
     lower: bool = false,
+    /// A file the kernel makes when it is opened (`Fs.generated`), which
+    /// `handle` says.
+    generated: bool = false,
     /// As `Answer.seen`: whether, and until when, `handle` may be used.
     seen: ?u64 = null,
     /// The directory the last name is in, as the cache of names knows it

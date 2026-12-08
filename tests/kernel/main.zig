@@ -2149,6 +2149,16 @@ fn deviceNodes() TestError!void {
     try check(code == 0);
 }
 
+/// `/proc` and `/sys` as filesystems (`/test/procmount`): mounted at boot
+/// with Linux's types, devices and magic, `/proc/self` a link, listings,
+/// mounted again in `/tmp`, a `chroot` with `/proc` and `/dev` mounted in
+/// it, `/proc/self/exe` opened and run from a view that hides it.
+fn procMounts() TestError!void {
+    const code = helpers.runProgram("/test/procmount") orelse return error.Failed;
+    if (code != 0) report("/test/procmount failed check", code);
+    try check(code == 0);
+}
+
 /// What `poll` and `epoll` report, as Linux does: hang-ups, `POLLRDHUP` and
 /// errors of pipes and sockets, edges, one-shot watches, taking fewer than
 /// are ready, instances watching instances; two copies at once; nothing
@@ -4951,6 +4961,7 @@ fn runCases() noreturn {
         .{ .name = "directories, /proc/self, /dev/null, a growing descriptor table, scheduling calls (ring 3)", .func = filesAndProc },
         .{ .name = "every name of the tree: no two with one device and inode, a listing's numbers as stat's, a device a mount (ring 3)", .func = inodeNumbers },
         .{ .name = "devices as nodes: /dev's, mknod anywhere, renamed, ENXIO, EPERM, /dev mounted again (ring 3)", .func = deviceNodes },
+        .{ .name = "/proc and /sys as filesystems: types, devices, magic, listings, mounted again, in a chroot, exe from a view (ring 3)", .func = procMounts },
         .{ .name = "a woken thread preempts a busy CPU", .func = wakeLatency },
         .{ .name = "a thread woken after a third took the CPU for a moment does not wait a slice", .func = wokenAfterThird },
         .{ .name = "a spurious kernel page fault (stale TLB entry) is retried", .func = spuriousKernelFault },
