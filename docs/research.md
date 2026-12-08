@@ -549,6 +549,8 @@ The owner's answers, one question at a time:
 8. **The order** ([Next](todo.md#next)): pseudo-terminals, the I/O
    completions, then the profiles together with the display and input
    groundwork (write-combining, the KMS core, evdev), then the desktop.
+   Changed 2026-12-08: the profiles come after a first desktop has run
+   ([decisions](decisions.md#after-010)).
 
 ## Not looked at
 

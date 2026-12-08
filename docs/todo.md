@@ -20,7 +20,7 @@ needed*.
 - A file is an object, not its path (FS-52, FS-53), with Debian's first tree made beside it (PROG-9)
 - `dpkg` and `apt` on that tree (PROG-1)
 - The minimal ISO (PROG-10)
-- What a Debian userland makes dear: a library's pages shared, and installs as fast as on ext4 (IO-9, FS-7, FS-2)
+- What a Debian userland makes dear: a library's pages shared, installs as fast as on ext4, and names and listings as fast (IO-9, FS-7, FS-2, FS-54, FS-55)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-17, NET-19)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
 - The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17, PROG-5)
@@ -200,7 +200,7 @@ Next free id: IO-18
 
 ## Storage and filesystems
 
-Next free id: FS-54
+Next free id: FS-56
 
 *Planned*
 
@@ -231,6 +231,19 @@ Next free id: FS-54
   - It takes in what stood here as FS-30 (the other calls on the walk's
     answer). FS-29 (`..` walked) and FS-47 (the overlay's record) are
     looked at again when it is done.
+  - In three steps, each a pull request of its own that leaves every
+    test passing (2026-12-08): (1) the calls that change a name act on
+    the walk's answer: the walk hands out the parent directory and the
+    last name, `vfs.unlink`, `mkdir`, `rmdir`, `rename`, `link`,
+    `symlink` and the rest take them, and nothing is asked of a
+    filesystem by a whole path after a walk (what FS-30 was); (2) an
+    open directory and a working directory hold their object: a
+    directory's parent in the cache of names, a path made from it when
+    one is asked for, and the calls through a descriptor (`openat` and
+    its like, `fchmod`, `fchown`, `futimens`, `getdents64`, `fchdir`)
+    go by the object; (3) the overlay's record of an open file and
+    inotify's watches go by the object. The names' benchmarks are run
+    before the first and after each.
   - *Done when*: a descriptor of a directory and a working directory
     follow a `rename` of it and of a directory above it (`openat`,
     `fchmod`, `getcwd` and a listing through them), no call asks a
@@ -337,13 +350,44 @@ Next free id: FS-54
     comes up in the old one.
 - [ ] **FS-41 The overlay measured**: `erofs_lookup`, `native_lookup` and
   `native_stat` (`tools/bench`) before the overlay at `/` and after it
-  (it was laid there without the runs, 2026-12-07); and a listing of a large
-  directory of the image (`/usr/bin` once Debian's tree is there), since
-  each entry of a lower layer is asked of the layers above by name and
-  each `getdents64` call finds the directory over the layers again.
+  (it was laid there without the runs, 2026-12-07), on an idle machine:
+  the full runs of 2026-12-07 were made on a busy one, so this is also
+  the run the tasks after it are measured from. The listing of a large
+  directory is FS-54 (taken out 2026-12-08: it needs Debian's tree).
   - *Done when*: the numbers before and after are in
-    [development](development.md), and whatever the overlay costs past
-    a look in the cache of names is a task or is gone.
+    [development](development.md), with a table of where every
+    benchmark stands at the head of its storage section, and whatever
+    the overlay costs past a look in the cache of names is a task or
+    is gone.
+- [ ] **FS-54 A large directory listed through the overlay**: each entry
+  of a lower layer is asked of the layers above by name, and each
+  `getdents64` call finds the directory over the layers again
+  (`fs/overlay.zig`). Measured on `/usr/bin` and
+  `/usr/lib/x86_64-linux-gnu` of Debian's tree, against the same tree
+  on overlayfs over EROFS and ext4 in the Linux guest (taken out of
+  FS-41, 2026-12-08).
+  - *Needs* PROG-9. *Done when*: `ls -l` of both, cached and from the
+    disk, is within twice Linux's, with the numbers in
+    [development](development.md).
+- [ ] **FS-55 A `stat` and a walk of a tree as fast as ext4's**: with one
+  copy `native_stat` is 2.3 times Linux (530 ns against 228 ns; alone
+  2.45, 2.27 and 1.96 times with 1, 2 and 4 copies), `native_tree_walk`
+  (`getdents64` and a `stat` of each entry) 4.3 times (1.59 µs an entry
+  against 0.37 µs) and `erofs_tree_walk` 4.5 (2026-12-07, on a busy
+  machine: [development](development.md#storage-against-linux), "After
+  the path walked once"). The walk is one look in the cache of names a
+  name now; what one `stat` pays is elsewhere and has not been
+  profiled: the system call's path buffers, `normalize`, the
+  filesystem's `file_meta` (an inode read for what the cache of names
+  does not keep: size, times, owner), and for a listing what
+  `getdents64` does an entry. `dpkg`, `apt` and `ls -l` do little else.
+  Profile first (`tools/bench/run.sh --only stat --myos-only`, and
+  `--only tree_walk`).
+  - Decided 2026-12-08: planned (no task covered it).
+  - *Needs* FS-52 (it changes the path a `stat` takes), FS-41 (the run
+    to measure from). *Done when*: `native_stat`, `native_lookup` and
+    `native_tree_walk` are within twice Linux's with 1, 2 and 4 copies
+    on an idle machine, measured before and after.
 
 *When needed*
 
@@ -1283,7 +1327,8 @@ Next free id: HW-12
     MyOS's own is, and what the other ways cost (a card whose firmware
     does more, a USB adapter, Linux's driver run behind a layer of its
     kernel's interfaces as FreeBSD's LinuxKPI does).
-  - *Needs* HW-2, NET-18 (netlink families beyond route's). *Done
+  - *Needs* HW-2. Generic netlink and its `nl80211` family are this
+    task's own (NET-18 has the families nothing plans yet). *Done
     when*: the research is written and its tasks stand here in this
     one's place; at the end of them the test machine joins a WPA2 and
     a WPA3 network with `iwd` unmodified and `apt` works over it.

@@ -487,7 +487,10 @@ A decision that is changed is changed here too, with the date and why.
   Linux has `smp_mb()` in `synchronize_rcu`'s grace-period machinery for
   the same reason.
 - **Views that move, and mounts into one view, come with the profiles**
-  (2026-11-30), which are what will use them.
+  (2026-11-30), which are what will use them. Changed 2026-12-08: the
+  views that move were built on 2026-12-07, a mount table for each view
+  takes their place and comes before the profiles, which come after a
+  first desktop (below).
 - **A view that moves is pairs of a path shown and the path it is, and
   the paths stay the ones they are inside the kernel** (2026-12-07): a
   shown path goes by the pair whose shown path is the longest at or above
