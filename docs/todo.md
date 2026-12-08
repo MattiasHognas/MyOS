@@ -17,6 +17,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - The state over the whole tree (FS-41)
+- The walk as fast as it was before its frames were made small (FS-59)
 - A file is an object, not its path (FS-52, FS-53), with Debian's first tree made beside it (PROG-9)
 - `dpkg` and `apt` on that tree (PROG-1)
 - The minimal ISO (PROG-10)
@@ -202,7 +203,7 @@ Next free id: IO-18
 
 ## Storage and filesystems
 
-Next free id: FS-59
+Next free id: FS-60
 
 *Planned*
 
@@ -667,6 +668,23 @@ Next free id: FS-59
   (400) are under every read of a tree block; `vfs.walk` keeps a
   `Walker` (616) and `vfs.whatAt`, the walk of the calls that take a
   plain path, 496.
+- [ ] **FS-59 The walk as fast as before its frames were made small.**
+  The split of `vfs.walk`, `Path.fromFollowing` and `lookupFollowing`
+  into functions that are not inlined (2026-12-08, for the kernel stack's
+  depth in Debug) is paid for in the release build: a preview run on a
+  quiet machine has `native_tree_walk` at 1551 ns where it was 1358
+  (14% more, the same on EROFS and FAT32), `native_lookup` 764 where it
+  was 647, `native_stat` 523 where it was 479; the walk's answer by the
+  directory (FS-52's first step) is about 3% of the `stat` and 5% of the
+  lookup in that. First to try: the splits kept for Debug, where the
+  frames are large, and inlined again in a release build (a call with
+  its modifier chosen by the build mode); then the walk profiled
+  (`tools/bench/run.sh --only`).
+  - *Needs* FS-41's run, for the numbers to go by.
+  - *Done when* `native_stat`, `native_lookup` and the three tree walks
+    are within the run's noise of what they were at `790d7d9`, the suite's
+    stack peak of the case that reads myfs cold is still under 11 KiB in
+    Debug, and both are in [development](development.md).
 - [ ] **FS-32 An unmount that fails hides the mount for a moment.** `unmount`
   closes the slot before it looks whether the mount is held or busy, and
   opens it again if it is: a walk in between does not see the mount and
@@ -1245,10 +1263,14 @@ Next free id: PROG-19
     first seed published by the workflow and its checksum and packages
     committed (`tools/seed/seed.sha256`, `tools/seed/packages.txt`),
     `MYOS_SEED_REQUIRED=1` set in CI's QEMU jobs then, the scenario
-    passing on it, and its size written down. The scenario holds the
-    kernel stack to the suites' limit, which the second boot's `execve`
-    passed (14 to 15 KiB: the walk to the interpreter on the state, with
-    myfs's tree read from the disk), fixed in a change of its own.
+    passing on it, and its size written down (the first one made, not
+    published: 69 packages, 71 MiB packed). The scenario holds the
+    kernel stack to the suites' limit; its second boot reaches 11.4 KiB
+    of the 12 with a stand-in seed (FS-31 has what is left to take).
+    Also left: the unpacker's host test leaves directories without
+    write and search permission under `.zig-cache/tmp` (`root/d`,
+    `root/e`), which `rm -r` and `git worktree remove` then refuse: it
+    gives them their modes back before it ends.
   - *Done when*: a QEMU case boots with an empty state
     volume, finds Debian's tree in place after it, starts `dash` and
     `dpkg --version` from it, and a second boot unpacks nothing; the
