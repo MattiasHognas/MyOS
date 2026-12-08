@@ -72,6 +72,11 @@ const REGION_END = REGION_START + MAX_STACKS * SLOT_SIZE;
 // One bit per slot; a set bit is a free slot. Guarded by `lock`.
 var free_slots: [MAX_STACKS / 64]u64 = @splat(~@as(u64, 0));
 
+/// One bit per slot; a set bit is a slot whose stack is smaller than
+/// `STACK_SIZE` (`allocSized`: only its top pages are mapped). Guarded by
+/// `lock`; means nothing for a free slot.
+var small_slots: [MAX_STACKS / 64]u64 = @splat(0);
+
 /// Full-size stacks that were freed and kept, still mapped, for the next
 /// `alloc`: a thread that exits and one that starts then cost no mapping
 /// and no unmapping, which would flush every CPU's TLB (Linux keeps two
@@ -196,6 +201,8 @@ pub noinline fn allocSized(pages: usize) ?[]u8 {
         };
     }
     setSlotFree(slot, false);
+    const small_bit = @as(u64, 1) << @intCast(slot % 64);
+    if (pages == STACK_PAGES) small_slots[slot / 64] &= ~small_bit else small_slots[slot / 64] |= small_bit;
     const stack = @as([*]u8, @ptrFromInt(low))[0 .. pages * pmm.PAGE_SIZE];
     markUnused(stack);
     return stack;
@@ -230,6 +237,31 @@ pub fn record(thread_id: usize, bytes: usize) void {
     defer lock.release(held);
     peak_bytes = @max(peak_bytes, bytes);
     if (bytes > WARN_BYTES) log.warn("thread {d} used {d} of {d} bytes of its kernel stack", .{ thread_id, bytes, STACK_SIZE });
+}
+
+/// `record` for every full-size stack there is now, whoever runs on it:
+/// the threads that never exit (the page cache's, a filesystem's
+/// committer, the boot thread, each CPU's idle thread) are measured only
+/// so, since a thread's own use is recorded when it is reaped. Named by its
+/// slot: who runs on it is not known here. Does nothing if usage is not
+/// measured.
+pub noinline fn recordAll() void {
+    if (!track_usage) return;
+    for (0..MAX_STACKS) |slot| {
+        const held = lock.acquire();
+        defer lock.release(held);
+        if (slotFree(slot) or small_slots[slot / 64] & (@as(u64, 1) << @intCast(slot % 64)) != 0) continue;
+        const low = REGION_START + slot * SLOT_SIZE + pmm.PAGE_SIZE;
+        // (One kept for reuse is nobody's: what its last thread left
+        // was recorded when that was reaped.)
+        const kept = for (cached[0..cached_len]) |c| {
+            if (@intFromPtr(c) == low) break true;
+        } else false;
+        if (kept) continue;
+        const bytes = used(@as([*]const u8, @ptrFromInt(low))[0..STACK_SIZE]) orelse return;
+        peak_bytes = @max(peak_bytes, bytes);
+        if (bytes > WARN_BYTES) log.warn("the stack in slot {d} was used to {d} of {d} bytes", .{ slot, bytes, STACK_SIZE });
+    }
 }
 
 /// The largest stack usage `record` has seen since boot.

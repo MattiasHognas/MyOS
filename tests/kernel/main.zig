@@ -2531,6 +2531,23 @@ fn kernelStacks() TestError!void {
     try check(failed == 0);
 }
 
+/// How deep an allocation goes that has to grow the heap, against one
+/// that does not (`helpers.allocDepth`): `reportStackPeaks` adds the
+/// difference to the suite's peak, as the worst case of it. Nothing is
+/// checked where stack use is not measured.
+fn allocGrowthDepth() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    if (!root.kernel.kstack.track_usage) return;
+    const plain = myfs_cases.onThread(helpers.allocDepth);
+    var growing = myfs_cases.onThread(helpers.allocDepthGrowing);
+    // (Another CPU may have taken the growth asked for: once more.)
+    if (growing == 0) growing = myfs_cases.onThread(helpers.allocDepthGrowing);
+    var buf: [96]u8 = undefined;
+    serial.puts(std.fmt.bufPrint(&buf, "MYOS_ALLOC_DEPTH ordinary={d} growing={d}\n", .{ plain, growing }) catch "");
+    try check(plain != 0 and growing > plain and growing < helpers.STACK_WARN_BYTES);
+}
+
 /// The stack high-water mark measures what threads really use.
 fn stackUsage() TestError!void {
     const failed = helpers.stackUsage();
@@ -3824,6 +3841,7 @@ fn systemImageCold() TestError!void {
     defer helpers.restoreInterrupts(irq);
     image_cases.cold_program = buildElf(.{ .offset = 0, .filesz = 0x1000, .phnum = 2, .interp = image_cases.COLD_INTERP });
     try expectChecks("calls through the overlay, read cold", myfs_cases.onThread(image_cases.coldCase));
+    try expectChecks("the same, the overlay's top a directory of the volume", myfs_cases.onThread(image_cases.coldTreeCase));
 }
 
 /// A file that is read keeps its pages in the cache
@@ -3840,6 +3858,14 @@ fn myfsCommitter() TestError!void {
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
     try expectChecks("myfs committer", myfs_cases.onThread(myfs_cases.committer));
+}
+
+/// What a crash left on the orphan list is freed by the next mount, by
+/// the committer (`myfs_cases.crashOrphans`).
+fn myfsCrashOrphans() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("myfs orphans of a crash", myfs_cases.onThread(myfs_cases.crashOrphans));
 }
 
 /// A disk that fails: the error sticks, to every `fsync`, and the last
@@ -4682,6 +4708,13 @@ noinline fn runCase(func: *const fn () TestError!void, alone: bool) bool {
     return ok;
 }
 
+/// For `reportStackPeaks` (in a frame of its own).
+noinline fn sayPeakGrowing(peak: usize) void {
+    if (helpers.alloc_depth == 0 or helpers.alloc_depth_growing <= helpers.alloc_depth) return;
+    var line: [96]u8 = undefined;
+    serial.puts(std.fmt.bufPrint(&line, "MYOS_STACK_PEAK_GROWING bytes={d} of={d}\n", .{ peak + helpers.alloc_depth_growing - helpers.alloc_depth, helpers.STACK_SIZE }) catch unreachable);
+}
+
 /// Print the deepest use of any kernel stack and of any emergency stack in
 /// this run, and return how many of them were past their warning level
 /// (each counts as a failed check). Not part of `runCases`, whose stack
@@ -4695,6 +4728,11 @@ noinline fn reportStackPeaks() usize {
     const peak = helpers.stackPeak();
     var peak_line: [96]u8 = undefined;
     serial.puts(std.fmt.bufPrint(&peak_line, "MYOS_STACK_PEAK bytes={d} of={d} limit={d}\n", .{ peak, helpers.STACK_SIZE, helpers.STACK_WARN_BYTES }) catch unreachable);
+    // What it would have been had the allocation at the deepest point
+    // been one that grows the heap (`allocGrowthDepth`; not every deepest
+    // point is an allocation, so at most this). Said, not checked: the
+    // growth is to leave the caller's stack (docs/todo.md, FS-91).
+    sayPeakGrowing(peak);
     // Why: the chain of calls where a stack was found deepest at an
     // allocation or a wait (a little above the peak itself, which is
     // somewhere below such a place).
@@ -4878,9 +4916,10 @@ fn runCases() noreturn {
         .{ .name = "EROFS: two processes reading 4 KiB blocks at once ask the disk for one read a block (ring 3)", .func = erofsReaders },
         .{ .name = "myfs: a volume on a disk in memory mounted at /mnt, used through the VFS, an orphan, unmounted and mounted read-only", .func = myfsMemory },
         .{ .name = "system image: a directory laid over a read-only one, partitions by label, the command line's words", .func = systemImage },
-        .{ .name = "system image: execve of a program with an interpreter, statx, statfs and openat through the overlay into a myfs volume read cold (ring 3)", .func = systemImageCold },
+        .{ .name = "system image: execve of a program with an interpreter and of a script, statx, statfs, openat and an openat that makes a file, through the overlay into a myfs volume and into a directory of one, read cold (ring 3)", .func = systemImageCold },
         .{ .name = "myfs: a file that is read has its pages in the cache: read once, not kept twice, written through, cut, removed", .func = myfsCachedReads },
         .{ .name = "myfs: the committer commits after its time and when much is waiting", .func = myfsCommitter },
+        .{ .name = "myfs: files left open and nameless by a crash are freed by the next mount, read cold, on the committer's stack", .func = myfsCrashOrphans },
         .{ .name = "myfs: a failing disk: the error sticks to every fsync, and the last commit mounts again", .func = myfsFailing },
         .{ .name = "myfs: a write goes into the file's pages only: size and time before write-back, ENOSPC to the write that fills the volume, errors told at close", .func = myfsDelayed },
         .{ .name = "myfs: four threads on several CPUs, in directories of their own and one they share", .func = myfsParallel },
@@ -4984,6 +5023,7 @@ fn runCases() noreturn {
         .{ .name = "double-fault, NMI, debug and machine-check emergency stacks", .func = emergencyStacks },
         .{ .name = "guarded kernel stacks (alloc, guard page, free, reuse)", .func = kernelStacks },
         .{ .name = "kernel stack high-water mark", .func = stackUsage },
+        .{ .name = "how deep an allocation that grows the heap goes", .func = allocGrowthDepth },
         .{ .name = "process lifecycle and cleanup", .func = processLifecycle },
         .{ .name = "random-number generator (seeding, balance, bounds)", .func = randomNumbers },
         .{ .name = "freed memory is poisoned, user pages are zeroed", .func = poisonAndZero },

@@ -251,10 +251,22 @@ fn grow(min_bytes: usize) bool {
     return got >= min_bytes;
 }
 
+/// For tests: the next search for a chunk (a new slab's, a large block's)
+/// grows the heap first, as it does when nothing free fits, and clears
+/// this: how deep an allocation that has to grow the heap goes is
+/// measured so (`tests/kernel/helpers.zig`, `allocDepthOf`). Looked at
+/// only there, not where a block is taken from a CPU's own or from a
+/// slab.
+pub var grow_next: bool = false;
+
 /// Take `n` bytes, aligned to `alignment`, from the first free chunk with
 /// room for them, growing the heap if none has. Null when out of memory.
 /// The heap lock must be held.
 fn takeChunk(n: usize, alignment: usize) ?usize {
+    if (grow_next) {
+        grow_next = false;
+        _ = grow(n + alignment);
+    }
     while (true) {
         var prev: ?*Chunk = null;
         var cur = free_list;
@@ -293,6 +305,17 @@ fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]
     addInUse(blockSize(n));
     if (build_options.alloc_debug) log.debug("alloc {d} bytes -> 0x{x}", .{ len, a });
     return @ptrFromInt(a);
+}
+
+/// One `T` from the heap, not set to anything; null when out of memory.
+/// What `allocator.create(T)` gives, without the two frames of
+/// `std.mem.Allocator` between the caller and the heap in a build that
+/// inlines nothing: for an allocation made at the bottom of a deep path
+/// (the page cache's entry for a page it reads, under every filesystem
+/// call). Freed as any other (`allocator.destroy`).
+pub inline fn create(comptime T: type) ?*T {
+    comptime std.debug.assert(@alignOf(T) <= MIN and @sizeOf(T) != 0);
+    return @ptrCast(@alignCast(alloc(undefined, @sizeOf(T), .of(T), 0) orelse return null));
 }
 
 /// What a block of `n` rounded bytes really takes.

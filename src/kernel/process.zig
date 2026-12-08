@@ -2242,9 +2242,10 @@ pub fn growFiles(p: *Process, slots: usize) bool {
 /// (Its frame is on the stack under the walk, deep in an `execve`: what
 /// comes before and after the walk is done in functions of their own.)
 pub fn lookupFollowing(path: []const u8) error{ FileNotFound, OutOfMemory }!vfs.Node {
-    var at: Following = .{};
+    // (What the lookup keeps is on the heap with its buffers, not in this
+    // frame: `Following.make`.)
+    const at = try Following.make(path);
     defer at.deinit();
-    try at.prepare(path);
     // One walk: the links followed, and the file found by what the walk
     // came to.
     if (!at.walk()) return error.FileNotFound;
@@ -2253,9 +2254,6 @@ pub fn lookupFollowing(path: []const u8) error{ FileNotFound, OutOfMemory }!vfs.
 
 /// A lookup by `lookupFollowing`, in the steps it is made in.
 const Following = struct {
-    /// The path made plain, where the walk takes it, and space for the
-    /// walk to work in: three buffers of `PATH_MAX` bytes.
-    storage: []u8 = &.{},
     plain: []const u8 = &.{},
     /// Within the calling process's view: a program, its script's
     /// interpreter, its dynamic loader. What the walk asks of it.
@@ -2264,14 +2262,22 @@ const Following = struct {
     /// What the walk came to.
     followed: []const u8 = &.{},
     walked: vfs.Walked = .{},
+    /// The path made plain, where the walk takes it, and space for the
+    /// walk to work in: three buffers of `PATH_MAX` bytes.
+    storage: [3 * abi.PATH_MAX]u8,
 
-    /// The buffers taken, `path` made plain in them, and the view
-    /// looked at.
-    noinline fn prepare(at: *Following, path: []const u8) error{ FileNotFound, OutOfMemory }!void {
-        at.storage = try heap.allocator.alloc(u8, 3 * abi.PATH_MAX);
+    /// A lookup on the heap, with its buffers (one block, as the buffers
+    /// alone were): `path` made plain in them, and the view looked at.
+    /// Given back with `deinit`.
+    noinline fn make(path: []const u8) error{ FileNotFound, OutOfMemory }!*Following {
+        const at = try heap.allocator.create(Following);
+        errdefer heap.allocator.destroy(at);
+        at.followed = &.{};
+        at.walked = .{};
         at.plain = vfs.normalize(at.storage[0..abi.PATH_MAX], "/", path) catch return error.FileNotFound;
         at.view = callerView();
         at.allowed = viewCheck(at.view);
+        return at;
     }
 
     /// The walk, from a frame that holds nothing else (what it calls goes
@@ -2287,8 +2293,8 @@ const Following = struct {
         return vfs.lookupWalked(at.followed, &at.walked);
     }
 
-    fn deinit(at: *const Following) void {
-        if (at.storage.len != 0) heap.allocator.free(at.storage);
+    fn deinit(at: *Following) void {
+        heap.allocator.destroy(at);
     }
 };
 
@@ -2705,18 +2711,20 @@ const ExecFiles = struct {
     /// (`execve`).
     noinline fn readProgramAt(files: *ExecFiles, path: []const u8, shown: []const u8, argv: []const []const u8) ExecError!void {
         const first = try readFile(vfs.lookup(path) orelse return error.FileNotFound);
-        try files.programOf(first, shown, argv);
+        // (A script's interpreter is read from here, not from under
+        // `programOf`: one frame less above its lookup, which goes deep.)
+        if (files.programOf(first)) return;
+        return readScript(files, first, shown, argv);
     }
 
-    /// The program whose file holds `first`: itself, or the interpreter
-    /// a script names (`readScript`, which frees `first`). Not inlined:
-    /// its temporaries stay out of the frame the program is read under.
-    noinline fn programOf(files: *ExecFiles, first: []u8, shown: []const u8, argv: []const []const u8) ExecError!void {
-        if (first.len < 2 or first[0] != '#' or first[1] != '!') {
-            files.program = .{ .image = first };
-            return;
-        }
-        files.program = try readScript(first, shown, argv);
+    /// The program whose file holds `first` is itself, kept: true; false
+    /// for a script, whose interpreter is the program (`readScript`).
+    /// Not inlined: its temporaries stay out of the frame the program
+    /// is read under.
+    noinline fn programOf(files: *ExecFiles, first: []u8) bool {
+        if (first.len >= 2 and first[0] == '#' and first[1] == '!') return false;
+        files.program = .{ .image = first };
+        return true;
     }
 
     /// The interpreter the program names, read whole as `readWhole` reads
@@ -2944,27 +2952,36 @@ const ProgramFile = struct {
 /// `ExecFiles.readProgramAt` for a script (`first` starts with `#!`),
 /// which it frees. Not inlined: its temporaries stay out of the frame
 /// that is on the stack while the program is read.
-noinline fn readScript(first: []u8, path: []const u8, argv: []const []const u8) ExecError!ProgramFile {
-    // The `#!` line, parsed in a frame of its own; the interpreter read
-    // from this small one (the lookup goes deep).
-    const parsed = parseScript(first, path) catch |e| {
-        heap.allocator.free(first);
+noinline fn readScript(files: *ExecFiles, first: []u8, path: []const u8, argv: []const []const u8) ExecError!void {
+    // The `#!` line parsed and the interpreter's arguments made in
+    // frames of their own; the interpreter read from this small one (the
+    // lookup goes deep): it holds what was parsed and the image, no more.
+    var parsed: Script = undefined;
+    try parseScript(first, path, &parsed);
+    const image = readWhole(parsed.storage[0..parsed.interp_len]) catch |e| {
+        heap.allocator.free(parsed.storage);
         return e;
     };
-    heap.allocator.free(first);
+    return scriptProgram(files, image, &parsed, argv);
+}
+
+/// What `parseScript` makes of a script's first line.
+const Script = struct { storage: []u8, interp_len: usize, arg_len: usize };
+
+/// For `readScript`: the interpreter's `image` and arguments as the
+/// program of `files`; both freed if it cannot be.
+noinline fn scriptProgram(files: *ExecFiles, image: []u8, parsed: *const Script, argv: []const []const u8) ExecError!void {
     errdefer heap.allocator.free(parsed.storage);
-    const image = readWhole(parsed.storage[0..parsed.interp_len]) catch |e| return e;
-    if (image.len >= 2 and image[0] == '#' and image[1] == '!') {
-        heap.allocator.free(image);
-        return error.NotExecutable; // one level, as on Linux
-    }
     errdefer heap.allocator.free(image);
-    return scriptArgs(image, parsed.storage, parsed.interp_len, parsed.arg_len, argv);
+    if (image.len >= 2 and image[0] == '#' and image[1] == '!') return error.NotExecutable; // one level, as on Linux
+    files.program = try scriptArgs(image, parsed.storage, parsed.interp_len, parsed.arg_len, argv);
 }
 
 /// The interpreter path and its argument of the script `first`, and the
-/// script's `path` behind them, copied (they outlive `first`).
-noinline fn parseScript(first: []const u8, path: []const u8) ExecError!struct { storage: []u8, interp_len: usize, arg_len: usize } {
+/// script's `path` behind them, copied into `out` (they outlive `first`,
+/// which is freed here, whatever comes of it).
+noinline fn parseScript(first: []u8, path: []const u8, out: *Script) ExecError!void {
+    defer heap.allocator.free(first);
     const line_end = std.mem.indexOfScalar(u8, first[0..@min(first.len, 256)], '\n') orelse return error.NotExecutable;
     const line = std.mem.trim(u8, first[2..line_end], " \t");
     const sep = std.mem.indexOfAny(u8, line, " \t");
@@ -2975,7 +2992,7 @@ noinline fn parseScript(first: []const u8, path: []const u8) ExecError!struct { 
     @memcpy(storage[0..interp.len], interp);
     @memcpy(storage[interp.len..][0..arg.len], arg);
     @memcpy(storage[interp.len + arg.len ..], path);
-    return .{ .storage = storage, .interp_len = interp.len, .arg_len = arg.len };
+    out.* = .{ .storage = storage, .interp_len = interp.len, .arg_len = arg.len };
 }
 
 /// The interpreter's arguments: itself, its argument if there is one,

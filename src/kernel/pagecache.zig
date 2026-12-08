@@ -187,7 +187,7 @@ const Env = struct {
     }
     /// An entry for one cached page, from the heap.
     pub fn allocEntry(_: *Env) ?*core.Entry {
-        return heap.allocator.create(core.Entry) catch null;
+        return heap.create(core.Entry);
     }
     /// Give an entry back to the heap.
     pub fn freeEntry(_: *Env, e: *core.Entry) void {
@@ -449,7 +449,7 @@ pub fn volumeOf(o: *const Object) core.Volume {
 }
 
 /// Read `buf.len` bytes of `o` from `offset` through the cache.
-pub fn read(o: *Object, offset: u64, buf: []u8) Error!usize {
+pub inline fn read(o: *Object, offset: u64, buf: []u8) Error!usize {
     return cache.read(o, offset, buf);
 }
 
@@ -460,9 +460,14 @@ pub fn readUser(o: *Object, offset: u64, addr: u64, len: usize) Error!core.UserR
     return cache.readUser(o, offset, addr, len);
 }
 
+/// The read-ahead of `read`, without the read (`Cache.ahead`).
+pub inline fn ahead(o: *Object, offset: u64, len: usize) void {
+    cache.ahead(o, offset, len);
+}
+
 /// `read` that says nothing about what is read next, and reads nothing
 /// ahead (`Cache.readPlain`).
-pub fn readPlain(o: *Object, offset: u64, buf: []u8) Error!usize {
+pub inline fn readPlain(o: *Object, offset: u64, buf: []u8) Error!usize {
     return cache.readPlain(o, offset, buf);
 }
 

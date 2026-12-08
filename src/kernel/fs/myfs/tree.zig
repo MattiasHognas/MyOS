@@ -128,6 +128,12 @@ pub const Tree = struct {
     trim_at: usize = KEEP_NODES,
     trim_age: u32 = 64,
     scratch: *[BLOCK]u8,
+    /// The way down to the leaf a change is made in (`walkDirty`), for
+    /// what the change does on the way back up (`splitUp`, `mergeUp`).
+    /// Here, not in the frame of `put` or `delete` (a third of each): one
+    /// change is made at a time, and the frames are deep below a system
+    /// call.
+    path: *[format.MAX_LEVEL + 1]Step,
     /// Readers walk the tree in parallel (`Volume.shared_readers`): `load`
     /// and `touch` change only what they share atomically, and `trim`
     /// is left to the caller (`wantsTrim`).
@@ -137,7 +143,10 @@ pub const Tree = struct {
     /// of `generation` wrote it.
     pub fn init(gpa: std.mem.Allocator, store: Store, root: Ptr, level: u8, generation: u64) Error!Tree {
         const scratch = try gpa.create([BLOCK]u8);
+        errdefer gpa.destroy(scratch);
+        const path = try gpa.create([format.MAX_LEVEL + 1]Step);
         return .{
+            .path = path,
             .gpa = gpa,
             .store = store,
             .root = .{ .key = Key.min, .ptr = root },
@@ -161,6 +170,7 @@ pub const Tree = struct {
         if (t.root.node) |n| t.freeSubtree(n);
         t.root.node = null;
         t.gpa.destroy(t.scratch);
+        t.gpa.destroy(t.path);
     }
 
     fn newNode(t: *Tree, level: u8) Error!*Node {
@@ -277,7 +287,7 @@ pub const Tree = struct {
     /// bound above). With readers in parallel (`shared`) it is read into
     /// a buffer of the caller's own, and hung on `c` only if no other
     /// reader did first (else the other's is taken, and this one freed).
-    fn load(t: *Tree, c: *Child, level: u8, lo: Key, hi: ?Key, is_root: bool) Error!*Node {
+    fn load(t: *Tree, c: *Child, level: u8, hi: ?*const Key, is_root: bool) Error!*Node {
         if (@atomicLoad(?*Node, &c.node, .acquire)) |n| {
             t.touch(n);
             return n;
@@ -289,7 +299,7 @@ pub const Tree = struct {
         try t.store.read(t.store.ctx, ptr.block, buf);
         const n = try t.readNode(buf, ptr, level);
         errdefer t.freeNode(n);
-        try t.decodeNode(n, buf, ptr.block, lo, hi, is_root);
+        try t.decodeNode(n, buf, ptr.block, &c.key, hi, is_root);
         return t.hang(c, n);
     }
 
@@ -325,45 +335,70 @@ pub const Tree = struct {
         return n;
     }
 
-    fn decodeNode(t: *Tree, n: *Node, b: *const [BLOCK]u8, block: u64, lo: Key, hi: ?Key, is_root: bool) Error!void {
+    fn decodeNode(t: *Tree, n: *Node, b: *const [BLOCK]u8, block: u64, lo: *const Key, hi: ?*const Key, is_root: bool) Error!void {
         const h = try format.NodeHeader.decode(b, block, n.level, @atomicLoad(u64, &t.generation, .acquire));
         const count: usize = h.count;
         // Each kind in a function of its own: a node is read deep below a
         // system call, and the two together made one large frame.
-        if (n.level == 0) return t.decodeLeaf(n, b, count, lo, hi, is_root);
-        return t.decodeInternal(n, b, count, lo, hi, is_root);
+        // The memory for what it holds is taken here, not in them: the
+        // allocator goes as deep under this frame as the block's read
+        // went under `load`'s, and theirs are the larger.
+        if (n.level == 0) {
+            if (count == 0 and !is_root) return error.Corrupt;
+            try n.items.ensureTotalCapacity(t.gpa, count);
+            return t.decodeLeaf(n, b, count, lo, hi);
+        }
+        if (count == 0 or (is_root and count < 2)) return error.Corrupt;
+        try n.children.ensureTotalCapacity(t.gpa, count);
+        return t.decodeInternal(n, b, count, lo, hi);
     }
 
-    noinline fn decodeLeaf(t: *Tree, n: *Node, b: *const [BLOCK]u8, count: usize, lo: Key, hi: ?Key, is_root: bool) Error!void {
-        var prev: ?Key = null;
-        {
-            if (count == 0 and !is_root) return error.Corrupt;
-            const headers_end = format.NODE_HEADER + count * format.ITEM_SIZE;
-            var end: usize = BLOCK;
-            try n.items.ensureTotalCapacity(t.gpa, count);
-            for (0..count) |i| {
-                const at = format.NODE_HEADER + i * format.ITEM_SIZE;
-                const key = Key.decode(b[at..][0..Key.SIZE]);
-                const voff: usize = format.get(u16, b, at + Key.SIZE);
-                const vsize: usize = format.get(u16, b, at + Key.SIZE + 2);
-                // Values are packed from the end of the block down, in the
-                // order of the items, with nothing between them.
-                if (voff + vsize != end or voff < headers_end) return error.Corrupt;
-                end = voff;
-                try checkKey(key, prev, lo, hi);
-                prev = key;
-                const v = try t.gpa.dupe(u8, b[voff..][0..vsize]);
-                n.items.appendAssumeCapacity(.{ .key = key, .value = v });
-                n.bytes += format.ITEM_SIZE + vsize;
-            }
+    /// Where `decodeLeaf` is in a block: the end of the values not yet
+    /// seen, and the last key.
+    const LeafAt = struct { end: usize = BLOCK, prev: ?Key = null };
+
+    noinline fn decodeLeaf(t: *Tree, n: *Node, b: *const [BLOCK]u8, count: usize, lo: *const Key, hi: ?*const Key) Error!void {
+        var at: LeafAt = .{};
+        for (0..count) |i| {
+            // (The item looked at in a function of its own: the copy of
+            // its value is made under this frame, which so holds no more
+            // than the loop.)
+            const item = n.items.addOneAssumeCapacity();
+            const value = leafItem(b, i, count, &at, lo, hi, &item.key) catch |e| {
+                n.items.items.len -= 1;
+                return e;
+            };
+            const v = t.gpa.alloc(u8, value.len) catch |e| {
+                n.items.items.len -= 1;
+                return e;
+            };
+            @memcpy(v, value);
+            item.value = v;
+            n.bytes += format.ITEM_SIZE + value.len;
         }
     }
 
-    noinline fn decodeInternal(t: *Tree, n: *Node, b: *const [BLOCK]u8, count: usize, lo: Key, hi: ?Key, is_root: bool) Error!void {
+    /// For `decodeLeaf`: item `i` of the `count` in block `b`, checked:
+    /// its key into `key`, its value (in `b`) returned, `at` moved on.
+    fn leafItem(b: *const [BLOCK]u8, i: usize, count: usize, at: *LeafAt, lo: *const Key, hi: ?*const Key, key: *Key) Error![]const u8 {
+        const headers_end = format.NODE_HEADER + count * format.ITEM_SIZE;
+        const head = format.NODE_HEADER + i * format.ITEM_SIZE;
+        const k = Key.decode(b[head..][0..Key.SIZE]);
+        const voff: usize = format.get(u16, b, head + Key.SIZE);
+        const vsize: usize = format.get(u16, b, head + Key.SIZE + 2);
+        // Values are packed from the end of the block down, in the
+        // order of the items, with nothing between them.
+        if (voff + vsize != at.end or voff < headers_end) return error.Corrupt;
+        at.end = voff;
+        try checkKey(k, at.prev, lo, hi);
+        at.prev = k;
+        key.* = k;
+        return b[voff..][0..vsize];
+    }
+
+    noinline fn decodeInternal(t: *Tree, n: *Node, b: *const [BLOCK]u8, count: usize, lo: *const Key, hi: ?*const Key) Error!void {
         var prev: ?Key = null;
         {
-            if (count == 0 or (is_root and count < 2)) return error.Corrupt;
-            try n.children.ensureTotalCapacity(t.gpa, count);
             for (0..count) |i| {
                 const at = format.NODE_HEADER + i * format.CHILD_SIZE;
                 const key = Key.decode(b[at..][0..Key.SIZE]);
@@ -379,14 +414,14 @@ pub const Tree = struct {
         }
     }
 
-    fn checkKey(key: Key, prev: ?Key, lo: Key, hi: ?Key) Error!void {
-        if (key.lt(lo)) return error.Corrupt;
-        if (hi) |h| if (!key.lt(h)) return error.Corrupt;
+    fn checkKey(key: Key, prev: ?Key, lo: *const Key, hi: ?*const Key) Error!void {
+        if (key.lt(lo.*)) return error.Corrupt;
+        if (hi) |h| if (!key.lt(h.*)) return error.Corrupt;
         if (prev) |p| if (!p.lt(key)) return error.Corrupt;
     }
 
     fn rootNode(t: *Tree) Error!*Node {
-        return t.load(&t.root, t.root_level, Key.min, null, true);
+        return t.load(&t.root, t.root_level, null, true);
     }
 
     /// The index of the child of `n` whose range holds `key`.
@@ -432,25 +467,52 @@ pub const Tree = struct {
         }
     }
 
+    /// `findGE` into `out`: true if there is one. For the lookups deep
+    /// under a path walk: the key comes by pointer, and the answer is not
+    /// carried back through optionals and error unions, each a copy in a
+    /// frame.
+    pub fn findInto(t: *Tree, key_in: *const Key, out: *Found) Error!bool {
+        var key = key_in.*;
+        var hi: ?Key = null;
+        while (true) {
+            const n = try t.leafFor(&key, &hi);
+            if (leafItemFrom(n, &key, out)) return true;
+            key = hi orelse return false;
+        }
+    }
+
+    /// For `findInto`: the first item of leaf `n` not below `key`, if it
+    /// has one.
+    fn leafItemFrom(n: *const Node, key: *const Key, out: *Found) bool {
+        const i = itemIndex(n, key.*);
+        if (i >= n.items.items.len) return false;
+        const it = &n.items.items[i];
+        out.* = .{ .key = it.key, .value = it.value };
+        return true;
+    }
+
     /// The leaf whose range holds `key.*`, read as needed; its upper bound
     /// into `hi` (null: none). By pointer and on its own: `findGE` is in
     /// every lookup, deep below a system call.
     noinline fn leafFor(t: *Tree, key: *const Key, hi: *?Key) Error!*Node {
         var n = try t.rootNode();
-        hi.* = null;
+        // The bound above, where it is kept: a key of a node on the way
+        // down (nothing changes them while a reader walks).
+        var above: ?*const Key = null;
         while (n.level > 0) {
             const i = childIndex(n, key.*);
             const ch = n.children.items;
-            const chi = if (i + 1 < ch.len) ch[i + 1].key else hi.*;
-            n = try t.load(&ch[i], n.level - 1, ch[i].key, chi, false);
-            hi.* = chi;
+            if (i + 1 < ch.len) above = &ch[i + 1].key;
+            n = try t.load(&ch[i], n.level - 1, above, false);
         }
+        hi.* = if (above) |k| k.* else null;
         return n;
     }
 
     /// The value of the item with key `key`, or null.
     pub fn get(t: *Tree, key: Key) Error!?[]const u8 {
-        const f = (try t.findGE(key)) orelse return null;
+        var f: Found = undefined;
+        if (!try t.findInto(&key, &f)) return null;
         return if (f.key.eql(key)) f.value else null;
     }
 
@@ -470,27 +532,37 @@ pub const Tree = struct {
     /// dirty. `path[l]` is the node at level `l`, the index of the child
     /// taken (for the leaf: unused) and the node's upper bound. Returns
     /// the root's level.
-    fn walkDirty(t: *Tree, key: Key, path: *[format.MAX_LEVEL + 1]Step) Error!u8 {
+    fn walkDirty(t: *Tree, key: *const Key) Error!u8 {
+        // (What is noted of each step is noted in `stepDown`, not here:
+        // this frame is on the stack while a node is read, deep through
+        // the page cache.)
         var n = try t.rootNode();
         try t.makeDirty(n);
         const top = n.level;
-        var hi: ?Key = null;
+        var hi: ?*const Key = null;
         while (n.level > 0) {
-            const i = childIndex(n, key);
-            path[n.level] = .{ .node = n, .index = i, .hi = hi };
-            const ch = n.children.items;
-            const chi = if (i + 1 < ch.len) ch[i + 1].key else hi;
-            const c = try t.load(&ch[i], n.level - 1, ch[i].key, chi, false);
-            try t.makeDirty(c);
+            const c = t.stepDown(n, key, &hi);
+            const below = try t.load(c, n.level - 1, hi, false);
+            try t.makeDirty(below);
             // A key below every key of the node: the first entry's key
             // comes down to it, so that no child holds a key below its
             // entry's.
-            if (key.lt(ch[i].key)) ch[i].key = key;
-            n = c;
-            hi = chi;
+            if (key.lt(c.key)) c.key = key.*;
+            n = below;
         }
-        path[0] = .{ .node = n, .index = 0, .hi = hi };
+        t.path[0] = .{ .node = n, .index = 0, .hi = if (hi) |k| k.* else null };
         return top;
+    }
+
+    /// For `walkDirty`: the child of `n` that `key` is under, with `n`'s
+    /// step noted in the path (its upper bound is `hi.*`), and `hi` moved
+    /// to the child's.
+    fn stepDown(t: *Tree, n: *Node, key: *const Key, hi: *?*const Key) *Child {
+        const i = childIndex(n, key.*);
+        t.path[n.level] = .{ .node = n, .index = i, .hi = if (hi.*) |k| k.* else null };
+        const ch = n.children.items;
+        if (i + 1 < ch.len) hi.* = &ch[i + 1].key;
+        return &ch[i];
     }
 
     /// Insert `value` at `key`, or replace the value there.
@@ -499,9 +571,16 @@ pub const Tree = struct {
         t.changes +%= 1; // (also if it fails halfway: nothing found before is trusted)
         const v = try t.gpa.dupe(u8, value);
         errdefer t.gpa.free(v);
-        var path: [format.MAX_LEVEL + 1]Step = undefined;
-        const top = try t.walkDirty(key, &path);
-        const leaf = path[0].node;
+        const top = try t.walkDirty(&key);
+        // (The item put in a function of its own, as `stepDown`.)
+        return t.putIn(&key, v, top);
+    }
+
+    /// For `put`: `v` (the tree's now) at `key` in the leaf the walk came
+    /// to, and what no longer fits split.
+    fn putIn(t: *Tree, key_in: *const Key, v: []u8, top: u8) Error!void {
+        const key = key_in.*;
+        const leaf = t.path[0].node;
         const i = itemIndex(leaf, key);
         if (i < leaf.items.items.len and leaf.items.items[i].key.eql(key)) {
             const old = leaf.items.items[i].value;
@@ -512,7 +591,7 @@ pub const Tree = struct {
             try leaf.items.insert(t.gpa, i, .{ .key = key, .value = v });
             leaf.bytes += format.ITEM_SIZE + v.len;
         }
-        try t.splitUp(&path, top);
+        try t.splitUp(t.path, top);
     }
 
     /// Split every node on the path that no longer fits, from the leaf up;
@@ -570,15 +649,14 @@ pub const Tree = struct {
     pub fn delete(t: *Tree, key: Key) Error!bool {
         if ((try t.get(key)) == null) return false;
         t.changes +%= 1;
-        var path: [format.MAX_LEVEL + 1]Step = undefined;
-        const top = try t.walkDirty(key, &path);
-        const leaf = path[0].node;
+        const top = try t.walkDirty(&key);
+        const leaf = t.path[0].node;
         const i = itemIndex(leaf, key);
         std.debug.assert(i < leaf.items.items.len and leaf.items.items[i].key.eql(key));
         const it = leaf.items.orderedRemove(i);
         leaf.bytes -= format.ITEM_SIZE + it.value.len;
         t.gpa.free(it.value);
-        try t.mergeUp(&path, top);
+        try t.mergeUp(t.path, top);
         return true;
     }
 
@@ -643,7 +721,7 @@ pub const Tree = struct {
         const ch = p.children.items;
         if (ch[i].node) |n| return n;
         const hi: ?Key = if (i + 1 < ch.len) ch[i + 1].key else p_hi;
-        return t.load(&ch[i], p.level - 1, ch[i].key, hi, false);
+        return t.load(&ch[i], p.level - 1, if (hi) |*k| k else null, false);
     }
 
     // -----------------------------------------------------------------
@@ -727,7 +805,7 @@ pub const Tree = struct {
             // The child holds keys in [c.key, c_hi): does that meet [lo, hi]?
             if (hi.lt(c.key)) break;
             if (c_hi) |h| if (!lo.lt(h)) continue;
-            const child = try t.load(c, n.level - 1, c.key, c_hi, false);
+            const child = try t.load(c, n.level - 1, if (c_hi) |*k| k else null, false);
             count += try t.countRange(child, c_hi, lo, hi);
         }
         return count;

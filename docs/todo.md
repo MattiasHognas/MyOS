@@ -686,20 +686,6 @@ Next free id: FS-97
   `..` walked needs a directory's parent in the cache of names. When a
   program depends on Linux's `..`, or paths with many links are measured
   slow.
-- [ ] **FS-31 A path walk's frames in Debug.** The frames above a walk
-  were made small (2026-12-08, [testing](testing.md#stack-frame-check)):
-  the deepest path, `execve`'s lookup of its interpreter through the
-  overlay into myfs read cold, reaches 10.5 KiB of the 12 KiB the suite
-  allows. What is left, where the next kilobyte is if the peak comes
-  near the limit again: each system call that takes a path keeps the
-  `Path.Result` and a copy of the `Path` (which carries a `vfs.Walked`)
-  in its frame, 450 to 500 bytes (`sysExecve`, `sysStatfs`, `statPath`;
-  an out-pointer instead of the result, in the 28 callers); myfs's tree
-  passes `Key`s by value down a lookup (`findGE` 432, `leafFor` 464,
-  `load` 432 bytes); the page cache's `readPlain` (608) and `getPage`
-  (400) are under every read of a tree block; `vfs.walk` keeps its
-  `Walk`, `Moved` and `Walker` (648) and `vfs.whatAt`, the walk of the
-  calls that take a plain path, 496.
 - [ ] **FS-70 Debian's tree at work within the stack's limit in Debug**:
   with the seed's tree on myfs under the overlay and `apt` at work
   (PROG-1, 2026-12-08), four paths come to the 12 KiB the suites allow
@@ -751,6 +737,50 @@ Next free id: FS-97
   `security.capability` for a program given a capability instead of
   setuid (`ping` on Debian, with VIEW-9), `user.*` for a desktop's
   file manager.
+- [ ] **FS-90 A tree node not in memory is read from the top of the
+  call, not under it.** The deepest paths of the kernel stack all end the
+  same way: a call into myfs through the overlay finds a node of the
+  tree not in memory, and `Tree.load` reads it there, about 3 KiB below
+  itself in a Debug build whichever way the read ends (the page cache's
+  claim of the pages allocating; the wait for the device, into the
+  scheduler; the decoded node's allocations; read-ahead's page). The
+  frames above it were made small (2026-12-09,
+  [testing](testing.md#stack-frame-check)): the suite's deepest is
+  10.3 KiB of the 12 allowed, and cutting one of those tails alone gives
+  nothing, since the others are within 200 bytes of it. The design that
+  takes all of them, about 3 KiB off every such path: a lookup in the
+  tree that meets a node not in memory returns "not loaded" with the
+  node's place, the volume's operation unwinds to its top (it has
+  changed nothing yet: the walk down comes before any change, as
+  `walkDirty` does for `put`), reads and decodes the node there, and
+  starts again. The same for EROFS's inode and directory blocks under a
+  lookup. When the peak comes near the limit again, or the stack is to
+  be made smaller.
+- [ ] **FS-91 An allocation at the deepest point does not grow the heap
+  on the caller's stack.** `heap.alloc` that finds its CPU's magazine
+  with a block is 0.65 KiB deep in a Debug build; one that has to take a
+  new slab or grow the heap (map pages, at times a page table) is 2.1 to
+  2.7 KiB deep. Which of the two an allocation at the end of the deepest
+  path is depends on what ran before, so the suite's peak is at most
+  2064 bytes too low: the case "how deep an allocation that grows the
+  heap goes" measures both (`MYOS_ALLOC_DEPTH`), and the suite says what
+  the peak would have been (`MYOS_STACK_PEAK_GROWING`: 12408 bytes in
+  Debug, 5880 in ReleaseFast, of 16384) without failing on it. The fix:
+  the heap kept ahead of need (the magazines and the free list topped
+  up from a shallow place: on the way out of a system call, or a
+  worker's round), the growth under the caller left as what happens
+  when that was not enough; the allocation's own path the same as now
+  (a magazine hit takes no lock and looks at nothing new). Done when
+  `MYOS_STACK_PEAK_GROWING` is checked against the limit as the peak is.
+- [ ] **FS-92 The frames of the system calls that take a path.** What is
+  left above a walk in a Debug build, where the next kilobyte is after
+  FS-90: each system call that takes a path keeps the `Path.Result` and
+  a copy of the `Path` (which carries a `vfs.Walked`) in its frame
+  (`sysExecve` 560, `sysOpenAt` and `openCreated` 512, `sysStatfs`,
+  `statPath`; an out-pointer instead of the result, in the 28 callers);
+  `openNamed` 816 and `createOnce` 640; `vfs.walk` keeps its `Walk`,
+  `Moved` and `Walker` (704) and `vfs.whatAt`, the walk of the calls
+  that take a plain path, 512. When the peak comes near the limit again.
 - [ ] **FS-32 An unmount that fails hides the mount for a moment.** `unmount`
   closes the slot before it looks whether the mount is held or busy, and
   opens it again if it is: a walk in between does not see the mount and
@@ -1344,7 +1374,7 @@ Next free id: PROG-32
     words, MyOS's prompt and nothing unpacked; the volume's link), which
     passed with a stand-in of 35 of its packages. Its boots hold the
     kernel stack to the suites' limit: 11.3 KiB of the 12 at most with
-    the stand-in (FS-31 has what is left to take). Left: the "Seed"
+    the stand-in (FS-90 has what is left to take). Left: the "Seed"
     workflow started by hand on `main` once this is there, its
     checksum and packages committed (`tools/seed/seed.sha256`,
     `tools/seed/packages.txt`) with `MYOS_SEED_REQUIRED=1` set in CI's

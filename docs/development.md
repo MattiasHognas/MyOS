@@ -350,6 +350,52 @@ through `names_core.Interface` at each pass, `Walked` 16 bytes larger).
 The profile (`--only`) was no help here: a timer tick at 100 Hz gives
 about a dozen samples in a benchmark this short.
 
+FS-31 (2026-12-09) made the deepest paths of the kernel stack shallower
+in Debug ([testing](testing.md#stack-frame-check)) and changed the shape
+of functions on the hot paths; no function was taken out of line
+(`noinline`) for it, and the benchmarks were not run: to be measured
+before and after on an idle machine (`lookup`, `stat`, `create`,
+`unlink`, the tree walks, the file reads and writes on myfs and EROFS).
+What a release build does per call, as read from the code:
+
+- The page cache: `getPage` returns the entry alone (whether it was made
+  by this call is its state, read under the lock where it was returned
+  beside it: less). `readPlain` is the same loop with the page found
+  (`pinCached`), the page missing (`pinMissing`) and the copy
+  (`copyOut`) as functions a release build inlines: the same. `read` is
+  `ahead` and `readPlain`, as before in one body. `allocEntry` calls the
+  heap directly, not through `std.mem.Allocator`'s table: one indirect
+  call less on a miss.
+- `blockfs.Cached.devRead` computes the offset once and calls the cache
+  in one place; `block.Device.read` is inlined into it: the same or one
+  call less.
+- myfs's tree: `load` takes its upper bound and the child's key by
+  pointer, `walkDirty` and `findInto` the key by pointer, `findEntryInto`
+  and `Volume.lookup` their result in place: fewer copies of 24-byte
+  keys and of entries. `decodeLeaf` reserves the items once and copies
+  each value with one allocation, as `dupe` did: the same. `put` and
+  `delete` keep the path of steps in a block the tree owns (one
+  allocation more per tree opened, none per call: the same).
+- `Volume.create` builds the new inode in place and passes it by
+  pointer: two copies of an inode less.
+- `execve` of a script: the first block is parsed by `parseScript` into
+  a struct, the interpreter opened by `scriptProgram`: the same work.
+  `lookupFollowing` keeps its three path buffers and its state in one
+  heap block, where it had the buffers in one: the same allocation.
+- `vfs.lookupFile` asks the filesystem by the path in one place, with
+  what the walk's answer gives decided in `foundBy`: the same.
+- EROFS: an lcluster's index, the extent's head and the extent go
+  through out-pointers (`fullIndex`, `compactIndex`, `lcluster`,
+  `zHead`, `mapAt`): copies of 56- and 72-byte structs less per
+  extent mapped. `read` of a file that is not compressed is
+  `readStored`, inlined back.
+- The heap: `alloc`'s own path is untouched. The test's hook
+  (`grow_next`) is read in `takeChunk` only, which runs when the
+  magazine and the slab's list had nothing.
+- A myfs mount with files on the orphan list waits for one round of the
+  committer in place of freeing them itself; a mount with none looks the
+  list up once, as before.
+
 Measured 2026-11-30 (commit 338eac8), and again 2026-12-01 (commit
 ea27d6a) after the files' pages in the page cache, the caches of paths,
 FAT32's runs and the read-ahead by file of that day; the table below has

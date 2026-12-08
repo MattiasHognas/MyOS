@@ -379,6 +379,19 @@ there: none of them can be open now) and commits that, so a crash while a
 nameless file is open leaks nothing. A volume opened read-only keeps the
 list as it is. A directory is never an orphan.
 
+In the kernel the mount does not free them under itself: `myfsfs` opens
+the volume with `keep_orphans`, and if the list has anything it asks the
+committer, which frees them one at a time on its own stack
+(`Volume.nextOrphan`, `releaseOrphan`, each under `change` as any other
+change) while the mount waits for it, and commits. Freeing a file merges
+nodes of the tree, which reads their neighbours: under `mount` that was
+the deepest path of the kernel stack there was. The mount returns when
+the list has been gone through, as before; an orphan that cannot be
+freed is logged and left on the list for the next mount, where it was a
+mount refused. Without a committer (a volume mounted before the threads
+run) they are freed in place. The host's tools open without the option
+and free them in `Volume.open`.
+
 An operation first checks everything that can make it fail: the names,
 what exists, and room for the most blocks it can need. Changing one item
 can dirty a path from the root and split a node at each level, so it needs

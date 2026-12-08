@@ -314,7 +314,12 @@ pub const Cached = struct {
     /// rest read (and read ahead) by the I/O threads.
     fn devRead(ctx: *anyopaque, lba: u64, _: u32, buf: []u8) blk.Error!void {
         const c = of(ctx);
-        const n = (if (c.quiet) pagecache.readPlain(c.obj, lba * c.inner.block_size, buf) else pagecache.read(c.obj, lba * c.inner.block_size, buf)) catch return error.Io;
+        // (One read, the read-ahead before it where it is wanted: `read`
+        // and `readPlain` side by side were two reads' temporaries in a
+        // frame that is under every block a filesystem reads.)
+        const offset = lba * c.inner.block_size;
+        if (!c.quiet) pagecache.ahead(c.obj, offset, buf.len);
+        const n = pagecache.readPlain(c.obj, offset, buf) catch return error.Io;
         if (n != buf.len) return error.Io;
     }
 

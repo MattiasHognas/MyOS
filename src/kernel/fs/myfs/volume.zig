@@ -100,6 +100,12 @@ pub const OpenError = error{
 /// the orphan list holds).
 pub const OpenOptions = struct {
     read_only: bool = false,
+    /// Leave the files a crash left on the orphan list where they are:
+    /// the caller frees them itself once the volume is open (`nextOrphan`
+    /// and `releaseOrphan`, one at a time), from where it chooses. The
+    /// kernel does: freeing one goes deep (its blocks dropped, nodes of
+    /// the tree merged and read), and a volume is opened deep in a mount.
+    keep_orphans: bool = false,
 };
 
 /// What `format` makes a new volume with.
@@ -284,7 +290,7 @@ pub const Volume = struct {
         return v.space.freeBlock(b);
     }
 
-    fn readBlock(v: *Volume, b: u64, buf: *[BLOCK]u8) error{ Io, Corrupt }!void {
+    inline fn readBlock(v: *Volume, b: u64, buf: *[BLOCK]u8) error{ Io, Corrupt }!void {
         if (b >= v.sb.layout.blocks) return error.Corrupt;
         v.dev.read(b * v.per_block, v.per_block, buf) catch return error.Io;
     }
@@ -440,7 +446,7 @@ pub const Volume = struct {
         v.quiet_dev = null;
         v.buf = bufs[0];
         v.buf2 = bufs[1];
-        try v.openInner(gpa);
+        try v.openInner(gpa, opts.keep_orphans);
         return v;
     }
 
@@ -452,7 +458,7 @@ pub const Volume = struct {
     }
 
     /// The rest of `open`, once `v` holds its superblock.
-    noinline fn openInner(v: *Volume, gpa: std.mem.Allocator) OpenError!void {
+    noinline fn openInner(v: *Volume, gpa: std.mem.Allocator, keep_orphans: bool) OpenError!void {
         v.space.load(gpa, &v.sb, v.io(), v.buf) catch |e| return switch (e) {
             error.Io => error.Io,
             error.OutOfMemory => error.OutOfMemory,
@@ -463,8 +469,9 @@ pub const Volume = struct {
         errdefer v.tree.deinit();
         try v.checkRoot();
         // Recovery: files left on the orphan list by a crash (open when their
-        // last name went) are freed, and that is committed.
-        if (!v.read_only) {
+        // last name went) are freed, and that is committed (unless the
+        // caller does it: `OpenOptions.keep_orphans`).
+        if (!v.read_only and !keep_orphans) {
             const freed = v.reclaimOrphans() catch |e| return openErr(e);
             if (freed != 0) v.commit() catch |e| return openErr(e);
         }
@@ -677,14 +684,22 @@ pub const Volume = struct {
     /// (Its frame is on the stack while the tree is read, deep under a
     /// path walk: what is done with an item found is in `entryIn`.)
     noinline fn findEntry(v: *Volume, dir: u64, name: []const u8) Error!?Found {
+        var out: Found = undefined;
+        return if (try v.findEntryInto(dir, name, &out)) out else null;
+    }
+
+    /// `findEntry` into `out`: whether there is one. What a lookup uses
+    /// (`lookup`): the answer is not carried back through an optional in
+    /// an error union, a copy in each frame on the way.
+    noinline fn findEntryInto(v: *Volume, dir: u64, name: []const u8, out: *Found) Error!bool {
         const base = format.direntHash(&v.sb.hash_key, name);
         var key: Key = .{ .ino = dir, .kind = @backingInt(Kind.dirent), .off = base };
-        var out: Found = undefined;
+        var f: tree_mod.Found = undefined;
         while (true) {
-            const f = (try v.tree.findGE(key)) orelse return null;
-            switch (try v.entryIn(&f, dir, base, name, &key, &out)) {
-                .found => return out,
-                .absent => return null,
+            if (!try v.tree.findInto(&key, &f)) return false;
+            switch (try v.entryIn(&f, dir, base, name, &key, out)) {
+                .found => return true,
+                .absent => return false,
                 .next => {},
             }
         }
@@ -786,7 +801,8 @@ pub const Volume = struct {
         try v.readable();
         try v.mustBeDir(dir);
         try checkName(name);
-        const f = (try v.findEntry(dir, name)) orelse return null;
+        var f: Found = undefined;
+        if (!try v.findEntryInto(dir, name, &f)) return null;
         return .{ .ino = f.ino, .type = f.type, .whiteout = f.whiteout };
     }
 
@@ -883,15 +899,25 @@ pub const Volume = struct {
         try v.reserve(3, 0, false);
         const pos = try v.newPos(dir, name, over);
         const ino = v.next_ino;
-        const i = v.newInode(new.type, new.mode, new.uid, new.gid);
-        var node = i;
+        // (The new inode made once, in place, and handed on by pointer:
+        // each copy of one is in this frame, which is on the stack while
+        // the tree is changed and read.)
+        var node: Inode = undefined;
+        v.newInodeInto(&node, new.type, new.mode, new.uid, new.gid);
         if (new.type == .char_device or new.type == .block_device) node.rdev = new.rdev;
-        v.addNew(dir, &d, pos, over != null, ino, node, name) catch |e| return v.fail(e);
+        v.addNew(dir, &d, pos, over != null, ino, &node, name) catch |e| return v.fail(e);
         return ino;
     }
 
     fn newInode(v: *Volume, t: FileType, mode: u32, uid: u32, gid: u32) Inode {
-        return .{
+        var i: Inode = undefined;
+        v.newInodeInto(&i, t, mode, uid, gid);
+        return i;
+    }
+
+    /// `newInode`, made where `out` is.
+    fn newInodeInto(v: *Volume, out: *Inode, t: FileType, mode: u32, uid: u32, gid: u32) void {
+        out.* = .{
             .mode = t.modeBits() | (mode & format.PERM_MASK),
             .uid = uid,
             .gid = gid,
@@ -905,11 +931,11 @@ pub const Volume = struct {
 
     /// Put a new inode and its entry in `dir`, and count it in `dir`
     /// unless it takes a whiteout's place (`over`).
-    fn addNew(v: *Volume, dir: u64, d: *Inode, pos: u64, over: bool, ino: u64, i: Inode, name: []const u8) Error!void {
+    fn addNew(v: *Volume, dir: u64, d: *Inode, pos: u64, over: bool, ino: u64, i: *const Inode, name: []const u8) Error!void {
         v.next_ino += 1;
         v.inodes += 1;
         if (i.isOpaque()) v.sb.incompat |= format.INCOMPAT_WHITEOUTS;
-        try v.putInode(ino, &i);
+        try v.putInode(ino, i);
         try v.putEntry(dir, pos, ino, i.fileType(), name);
         if (!over) d.size += 1;
         d.mtime = v.now;
@@ -944,7 +970,7 @@ pub const Volume = struct {
         i.parent = dir;
         i.flags = flags;
         d.nlink += 1;
-        v.addNew(dir, &d, pos, over != null, ino, i, name) catch |e| return v.fail(e);
+        v.addNew(dir, &d, pos, over != null, ino, &i, name) catch |e| return v.fail(e);
         return ino;
     }
 
@@ -961,7 +987,7 @@ pub const Volume = struct {
         const pos = try v.newPos(dir, name, over);
         const ino = v.next_ino;
         var i = v.newInode(.symlink, 0o777, uid, gid);
-        v.addNew(dir, &d, pos, over != null, ino, i, name) catch |e| return v.fail(e);
+        v.addNew(dir, &d, pos, over != null, ino, &i, name) catch |e| return v.fail(e);
         var off: u64 = 0;
         while (off < target.len) {
             const n = @min(target.len - off, BLOCK);
@@ -1090,6 +1116,18 @@ pub const Volume = struct {
     fn releaseInner(v: *Volume, ino: u64, i: *Inode) Error!void {
         try v.deleteItem(orphanKey(ino));
         try v.removeInode(ino, i);
+    }
+
+    /// The first file on the orphan list whose inode number is above
+    /// `after` (0: the first of all), or null: for a caller that frees
+    /// what a crash left there itself, one at a time (`releaseOrphan`;
+    /// `OpenOptions.keep_orphans`).
+    pub fn nextOrphan(v: *Volume, after: u64) Error!?u64 {
+        try v.readable();
+        if (after == std.math.maxInt(u64)) return null;
+        const f = (try v.tree.findGE(orphanKey(after + 1))) orelse return null;
+        if (f.key.ino != format.ORPHAN_LIST_INO or f.key.kind != @backingInt(Kind.orphan)) return null;
+        return f.key.off;
     }
 
     /// Free every file on the orphan list (what a crash left there: none

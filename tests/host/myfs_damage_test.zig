@@ -1080,6 +1080,20 @@ test "myfs: a file open when its last name goes is an orphan until closed, and a
     const ro = try Volume.open(gpa, &dev, .{ .read_only = true });
     try expect(try ro.isOrphan(a));
     ro.close();
+    // Read-write with `keep_orphans` leaves it too, for the caller to
+    // free one at a time (the kernel: its committer, after the mount):
+    // `nextOrphan` goes through the list in order.
+    const kept = try Volume.open(gpa, &dev, .{ .keep_orphans = true });
+    try expect(try kept.isOrphan(a));
+    try expectEqual(a, (try kept.nextOrphan(0)).?);
+    try expectEqual(null, try kept.nextOrphan(a));
+    try expectEqual(null, try kept.nextOrphan(std.math.maxInt(u64)));
+    const z = try kept.createUnnamed(0o600, 0, 0);
+    try expectEqual(a, (try kept.nextOrphan(0)).?);
+    try expectEqual(z, (try kept.nextOrphan(a)).?);
+    try kept.releaseOrphan(z);
+    try expectEqual(null, try kept.nextOrphan(a));
+    kept.close(); // not committed: `a` is on the list still
     v = try t.openOn(d);
     defer v.close();
     try expectError(error.NotFound, v.stat(a));

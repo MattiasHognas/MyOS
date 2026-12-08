@@ -267,18 +267,59 @@ The frame check bounds one function; total stack depth is measured at run
 time. The test kernel records the high-water mark of every kernel stack
 (`-Dstack-usage`, see [debugging](debugging.md)) and the test scenarios
 fail if any thread used more than 12 of its 16 KiB (`MYOS_STACK_PEAK ...
-limit=12288`; the interrupt stacks the same). The deepest paths are calls
-into a filesystem on a disk through the overlay, read cold: the case
-"system image: execve of a program with an interpreter, statx, statfs and
-openat through the overlay into a myfs volume read cold" makes them (a
-myfs volume whose tree has two levels, mounted again with the page cache
-emptied before each call, `image_cases.coldCase`). In a Debug build it
-reaches 10.5 to 10.7 KiB (2026-12-08; before the frames below were made
-smaller, 14320 bytes, as a Debian tree on the state measured): the lookup
-of the interpreter's path, down through the overlay, myfs's tree and the
-page cache to the heap. With `-Dstack-probe` (frames a little larger)
-`execve` 11384, `statx` 11144, `statfs` and `openat` 10616 (15416, 12696,
-12184 and 12168 before). An interrupt that preempts a thread at its deepest adds
+limit=12288`; the interrupt stacks the same).
+
+The peak covers every kernel stack, not only those of threads that
+exited: before it is printed, `kstack.recordAll` looks at each stack in
+use (the page cache's syncer, myfs's committer, the boot thread and the
+others that never exit were not measured before 2026-12-09). The deepest
+paths are calls into a filesystem on a disk through the overlay, read
+cold. Two cases make them (a myfs volume whose tree has two levels,
+mounted again with the page cache emptied before each call):
+
+- "system image: execve of a program with an interpreter and of a
+  script, statx, statfs, openat and an openat that makes a file, through
+  the overlay into a myfs volume and into a directory of one, read cold"
+  (`image_cases.coldCase` with the volume as the overlay's top, and
+  `coldTreeCase` with a directory of it as the top, as a Debian tree
+  on the state has it).
+- "myfs: files left open and nameless by a crash are freed by the next
+  mount, read cold, on the committer's stack" (`myfs_cases.crashOrphans`:
+  240 files opened and unlinked, the power cut, the mount; freeing them
+  merges nodes of the tree, which reads their neighbours).
+
+In a Debug build the two reach 9928 bytes (2026-12-09; 11824 before, and
+on a Debian tree 11872 for the `openat` that makes a file, 11552 for the
+script and 13.0 to 13.3 KiB for the orphans freed under `mount`), and
+the whole suite 10344 (a lookup in EROFS read cold on the test's own
+thread); in ReleaseFast 5272 both. With `-Dstack-probe` (frames a little
+larger) `execve` 10232, `openat` 10280, `statx` 10184, `statfs` 9672
+(12488, 12280, 11432 and 10920 before), and the deepest kernel thread,
+the page cache's syncer writing a file's pages into myfs, 9480 (10168).
+What was done (2026-12-09), none of it a function taken out of line in a
+release build: results through out-pointers down myfs's tree, the volume
+and EROFS's map of a compressed file (`findInto`, `findEntryInto`,
+`newInodeInto`, `zHead`, `lcluster`, `mapAt`); keys by pointer
+(`walkDirty`, `load`'s bounds); what is done before or after the deep
+call in a function that has returned by then or starts after it
+(`Tree.put` and `putIn`, the page cache's `pinFound`, `makePage`,
+`copyOut` and `aheadWindow`, `process.readScript` and `parseScript`,
+`vfs.foundBy`, EROFS's `readStored`); the tree's path of steps and
+`lookupFollowing`'s names on the heap; one read of the page cache per
+block read (`blockfs.Cached.devRead`); and the orphans freed by the
+committer on its own stack while the mount waits
+([filesystem](filesystem.md#the-orphan-list)).
+
+How deep an allocation goes depends on the heap's state: the case "how
+deep an allocation that grows the heap goes" measures one served by the
+CPU's magazine and one that grows the heap (`MYOS_ALLOC_DEPTH
+ordinary=1552 growing=3616` in Debug, 232 and 840 in ReleaseFast,
+counted from the test's frame), and `MYOS_STACK_PEAK_GROWING` is the
+peak with the difference added: what it would have been had the
+allocation at the deepest point grown the heap (12408 in Debug). It is
+printed and not checked ([todo](todo.md), FS-91).
+
+An interrupt that preempts a thread at its deepest adds
 about a kilobyte on the thread's stack. Where the depth of a path comes
 from: build the test kernel with `-Dstack-probe`
 ([debugging](debugging.md)), which lists the deepest path of each system

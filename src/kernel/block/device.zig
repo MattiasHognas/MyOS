@@ -146,7 +146,7 @@ pub const Device = struct {
 
     /// Read `count` blocks starting at block `lba` into `buf`, which must be
     /// exactly `count * block_size` bytes.
-    pub fn read(d: *const Device, lba: u64, count: u32, buf: []u8) Error!void {
+    pub inline fn read(d: *const Device, lba: u64, count: u32, buf: []u8) Error!void {
         try d.check(lba, count, buf.len);
         return d.ops.read(d.ctx, lba, count, buf);
     }

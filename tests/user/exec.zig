@@ -130,6 +130,12 @@ fn child(args: []const [*:0]const u8) noreturn {
             var sf: abi.StatFs = undefined;
             lib.exit(if (lib.syscall(Sys.statfs, @intFromPtr(path), @intFromPtr(&sf), 0) == 0) 0 else 82);
         }
+        if (eql(mode, "create")) {
+            const fd = lib.syscall6(Sys.openat, cwd, @intFromPtr(path), abi.O.WRONLY | abi.O.CREAT | abi.O.EXCL, 0o644, 0, 0);
+            if (fd > std.math.maxInt(i64)) lib.exit(82);
+            _ = lib.close(fd);
+            lib.exit(0);
+        }
         if (eql(mode, "open")) {
             const fd = lib.syscall6(Sys.openat, cwd, @intFromPtr(path), abi.O.RDONLY, 0, 0, 0);
             if (fd > std.math.maxInt(i64)) lib.exit(82);

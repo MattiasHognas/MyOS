@@ -1132,7 +1132,76 @@ pub fn stackUsage() u32 {
 /// usage any thread has had in this run, for the end-of-run report.
 pub fn stackPeak() usize {
     _ = thread.recordStackUsage();
+    // And every other stack there is: the threads that never exit.
+    kstack.recordAll();
     return kstack.peak();
+}
+
+/// How much deeper than an ordinary allocation one goes that has to
+/// grow the heap (a new slab from a chunk the free list does not have:
+/// pages mapped, a page of the physical allocator's taken for each);
+/// 0 until `allocDepth` and `allocDepthGrowing` have both run, each on a
+/// thread of its own.
+pub var alloc_depth: usize = 0;
+pub var alloc_depth_growing: usize = 0;
+
+/// For `onThread`: blocks of 1 KiB taken from the heap with interrupts
+/// off (nothing else is on this stack meanwhile), and how far below the
+/// frame that takes them the stack was used; 0 if that is not measured
+/// or it failed.
+pub fn allocDepth() u32 {
+    alloc_depth = allocDepthOf(false);
+    return @intCast(alloc_depth);
+}
+
+/// The same with the heap made to grow for one of them (`heap.grow_next`).
+pub fn allocDepthGrowing() u32 {
+    alloc_depth_growing = allocDepthOf(true);
+    return @intCast(alloc_depth_growing);
+}
+
+const DepthBlock = struct { next: ?*DepthBlock, pad: [1000]u8 };
+
+noinline fn allocDepthOf(grow: bool) usize {
+    var list: ?*DepthBlock = null;
+    var ok = !grow;
+    var used: usize = 0;
+    {
+        const flags = cpu.saveAndDisableInterrupts();
+        defer cpu.restoreInterrupts(flags);
+        // What is below this frame counts from here: the stack under it
+        // marked unused again (nothing is there with interrupts off),
+        // and looked at before they are on again.
+        // (The ordinary one is a block this CPU keeps: one it was just
+        // given back.)
+        if (!grow) heap.allocator.destroy(heap.allocator.create(DepthBlock) catch return 0);
+        const stack = thread.current().stack orelse return 0;
+        const here = @frameAddress() - @intFromPtr(stack.ptr);
+        if (here < 4096 or here > stack.len) return 0;
+        kstack.markUnused(stack[0 .. (here - 1024) & ~@as(usize, 7)]);
+        defer used = (kstack.used(stack) orelse stack.len) -| (stack.len - here);
+        if (grow) heap.grow_next = true;
+        // Until a block needed a new slab, which then grew the heap (the
+        // CPU's own blocks and the slabs with free ones are used up
+        // first); one without.
+        var n: usize = 0;
+        while (n < 16384) : (n += 1) {
+            const b = heap.allocator.create(DepthBlock) catch break;
+            b.next = list;
+            list = b;
+            if (grow and !heap.grow_next) {
+                ok = true;
+                break;
+            }
+            if (!grow) break;
+        }
+        heap.grow_next = false;
+    }
+    while (list) |b| {
+        list = b.next;
+        heap.allocator.destroy(b);
+    }
+    return if (ok) used else 0;
 }
 
 /// Recurse without end, using some stack in every call. `noinline` and the

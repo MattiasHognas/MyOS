@@ -849,6 +849,13 @@ pub const Volume = struct {
             try v.readCompressed(ino, offset, buf[0..want]);
             return want;
         }
+        return v.readStored(ino, offset, buf, want);
+    }
+
+    /// `read` of a file that is not compressed: `want` bytes. On its own:
+    /// what it keeps is not in the frame a compressed file is read under,
+    /// whose way to a block of the volume is the longest there is.
+    fn readStored(v: *Volume, ino: *const Inode, offset: u64, buf: []u8, want: usize) Error!usize {
         const bs = v.block_size;
         // Whole blocks one after another on the volume, read at once.
         var run_first: u64 = 0;
@@ -923,7 +930,8 @@ pub const Volume = struct {
         const stop = offset + out.len;
         var pos = offset;
         while (pos < stop) {
-            const e = try v.mapAt(ino, &zf, pos);
+            var e: Extent = undefined;
+            try v.mapAt(ino, &zf, pos, &e);
             const to = @min(stop, e.end);
             const dst = out[@intCast(pos - offset)..@intCast(to - offset)];
             const rel = pos - e.la;
@@ -991,27 +999,29 @@ pub const Volume = struct {
             // The inline pcluster is the last extent's: the one the file's
             // last byte is in, and it is right after the index of that
             // byte's lcluster (after its pack).
-            const last = try v.zHead(ino, out, ino.size - 1);
+            var last: Found = undefined;
+            try v.zHead(ino, out, ino.size - 1, &last);
             out.tail_lcn = last.head.lcn;
             out.tail_at = last.next_index;
         }
     }
 
     /// The extent byte `pos` of the compressed file `ino` is in.
-    noinline fn mapAt(v: *Volume, ino: *const Inode, zf: *const ZFile, pos: u64) Error!Extent {
+    noinline fn mapAt(v: *Volume, ino: *const Inode, zf: *const ZFile, pos: u64, e: *Extent) Error!void {
         const bs = v.block_size;
-        const found = try v.zHead(ino, zf, pos);
-        const hd = found.head;
+        var found: Found = undefined;
+        try v.zHead(ino, zf, pos, &found);
+        const hd = &found.head;
         const la = (hd.lcn << v.block_bits) | hd.clusterofs;
         if (la > pos or found.end <= pos) return error.Damaged;
-        var e: Extent = .{ .la = la, .end = found.end, .pa = 0, .plen = 0, .form = .lz4 };
+        e.* = .{ .la = la, .end = found.end, .pa = 0, .plen = 0, .form = .lz4 };
         const inline_tail = if (zf.tail_lcn) |t| t == hd.lcn else false;
         if (inline_tail) {
             e.pa = zf.tail_at;
             e.plen = zf.idata;
             if ((e.pa & (bs - 1)) + e.plen > bs) return error.Damaged;
         } else {
-            const blocks = try v.pclusterBlocks(ino, zf, &hd);
+            const blocks = try v.pclusterBlocks(ino, zf, hd);
             e.pa = std.math.mul(u64, hd.pblk, bs) catch return error.Damaged;
             e.plen = blocks * bs; // below 2^24 blocks: no overflow
             if (e.plen > z.PCLUSTER_MAX) return error.Damaged;
@@ -1032,25 +1042,28 @@ pub const Volume = struct {
             else => unreachable,
         }
         if (e.end - e.la > z.DECODED_MAX) return error.Unsupported;
-        return e;
     }
 
     /// The HEAD lcluster of the extent byte `pos` is in, where what is
     /// known of that extent ends (the end of `pos`'s lcluster, or where
     /// the next extent starts in it), and where the index after `pos`'s
     /// lcluster's (its pack's) is.
-    fn zHead(v: *Volume, ino: *const Inode, zf: *const ZFile, pos: u64) Error!Found {
+    fn zHead(v: *Volume, ino: *const Inode, zf: *const ZFile, pos: u64, out: *Found) Error!void {
+        const l = &out.head;
         const bits = v.block_bits;
         const lcn = pos >> bits;
         const endoff = pos & (v.block_size - 1);
-        var l = try v.lcluster(ino, zf, lcn);
-        const next_index = l.next_index;
+        try v.lcluster(ino, zf, lcn, l);
+        out.next_index = l.next_index;
         // (Without overflow for any size: the last lcluster ends at the
         // file's end.)
         var end: u64 = if (lcn + 1 >= zf.count) ino.size else (lcn + 1) << bits;
         var back: u64 = undefined;
         if (l.kind != z.NONHEAD) {
-            if (endoff >= l.clusterofs) return .{ .head = l, .end = end, .next_index = next_index };
+            if (endoff >= l.clusterofs) {
+                out.end = end;
+                return;
+            }
             // Before the extent that starts here: the one before it, which
             // ends here.
             if (lcn == 0) return error.Damaged;
@@ -1064,8 +1077,11 @@ pub const Volume = struct {
         while (true) {
             if (back == 0 or back > at) return error.Damaged;
             at -= back;
-            l = try v.lcluster(ino, zf, at);
-            if (l.kind != z.NONHEAD) return .{ .head = l, .end = end, .next_index = next_index };
+            try v.lcluster(ino, zf, at, l);
+            if (l.kind != z.NONHEAD) {
+                out.end = end;
+                return;
+            }
             back = l.delta0;
         }
     }
@@ -1076,7 +1092,8 @@ pub const Volume = struct {
     fn pclusterBlocks(v: *Volume, ino: *const Inode, zf: *const ZFile, hd: *const Lcluster) Error!u64 {
         const big = zf.advise & (if (hd.kind == z.HEAD1) z.advise.BIG_PCLUSTER_1 else z.advise.BIG_PCLUSTER_2) != 0;
         if (!big or hd.lcn + 1 >= zf.count) return 1;
-        const next = try v.lcluster(ino, zf, hd.lcn + 1);
+        var next: Lcluster = undefined;
+        try v.lcluster(ino, zf, hd.lcn + 1, &next);
         if (next.kind != z.NONHEAD) return 1;
         // A NONHEAD right after a HEAD has to hold the count.
         if (next.cblks == 0) return error.Damaged;
@@ -1084,21 +1101,23 @@ pub const Volume = struct {
     }
 
     /// The index of lcluster `lcn` of the compressed file `ino`.
-    fn lcluster(v: *Volume, ino: *const Inode, zf: *const ZFile, lcn: u64) Error!Lcluster {
+    /// (Into `l`, as what it calls and what calls it: an index carried
+    /// back by value through error unions was a copy or two in each
+    /// frame of a chain that a block of the volume is read under.)
+    fn lcluster(v: *Volume, ino: *const Inode, zf: *const ZFile, lcn: u64, l: *Lcluster) Error!void {
         if (lcn >= zf.count) return error.Damaged;
-        const l = if (ino.layout == .compressed_full) try v.fullIndex(zf, lcn) else try v.compactIndex(zf, lcn);
+        if (ino.layout == .compressed_full) try v.fullIndex(zf, lcn, l) else try v.compactIndex(zf, lcn, l);
         if (l.kind != z.NONHEAD and l.clusterofs >= v.block_size) return error.Damaged;
-        return l;
     }
 
     /// A `compressed_full` index: 8 bytes, after the map header and 8
     /// bytes more.
-    fn fullIndex(v: *Volume, zf: *const ZFile, lcn: u64) Error!Lcluster {
+    fn fullIndex(v: *Volume, zf: *const ZFile, lcn: u64, l: *Lcluster) Error!void {
         // (`lcn` is below the file's block count, so below 2^55.)
         const at = zf.header + z.HEADER_SIZE + 8 + lcn * z.INDEX_SIZE;
         const e = try v.bytesAt(at, z.INDEX_SIZE);
         const adv = get(u16, e, 0);
-        var l: Lcluster = .{ .lcn = lcn, .kind = @truncate(adv), .clusterofs = 0, .next_index = at + z.INDEX_SIZE };
+        l.* = .{ .lcn = lcn, .kind = @truncate(adv), .clusterofs = 0, .next_index = at + z.INDEX_SIZE };
         if (l.kind == z.NONHEAD) {
             l.clusterofs = v.block_size;
             const d0 = get(u16, e, 4);
@@ -1113,7 +1132,6 @@ pub const Volume = struct {
             l.clusterofs = get(u16, e, 2);
             l.pblk = get(u32, e, 4);
         }
-        return l;
     }
 
     /// A `compressed_compact` index, out of its pack: after the map
@@ -1125,7 +1143,7 @@ pub const Volume = struct {
     /// block number its HEADs count from. Its last index, if a NONHEAD,
     /// keeps its delta1 instead of its delta0 (which is the one before
     /// it's plus one).
-    fn compactIndex(v: *Volume, zf: *const ZFile, lcn: u64) Error!Lcluster {
+    fn compactIndex(v: *Volume, zf: *const ZFile, lcn: u64, l: *Lcluster) Error!void {
         const ebase = zf.header + z.HEADER_SIZE;
         const first4: u64 = ((32 - ebase % 32) / 4) & 7;
         const packs2: u64 = if (zf.advise & z.advise.COMPACTED_2B != 0 and first4 < zf.count) (zf.count - first4) / 16 * 16 else 0;
@@ -1155,7 +1173,7 @@ pub const Volume = struct {
         };
         const idx: u32 = @intCast((pos - pack_at) / unit);
         const me = p.entry(idx);
-        var l: Lcluster = .{ .lcn = lcn, .kind = me.kind, .clusterofs = 0, .next_index = pack_at + pack_size };
+        l.* = .{ .lcn = lcn, .kind = me.kind, .clusterofs = 0, .next_index = pack_at + pack_size };
         const big = zf.advise & z.advise.BIG_PCLUSTER_1 != 0;
         if (me.kind == z.NONHEAD) {
             l.clusterofs = v.block_size;
@@ -1169,7 +1187,7 @@ pub const Volume = struct {
                 const prev = p.entry(idx - 1);
                 l.delta0 = if (prev.kind != z.NONHEAD) 1 else if (prev.lo & z.D0_CBLKCNT != 0) 2 else @as(u64, prev.lo) + 1;
             }
-            return l;
+            return;
         }
         l.clusterofs = me.lo;
         // The HEAD's block: the pack's, counted on by the pclusters of
@@ -1196,7 +1214,6 @@ pub const Volume = struct {
             }
         }
         l.pblk = @as(u64, get(u32, pack, pack_size - 4)) + nblk;
-        return l;
     }
 
     /// Bytes `rel` on of the LZ4 extent `e` of `ino` into `out`: from the
