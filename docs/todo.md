@@ -201,7 +201,7 @@ Next free id: IO-18
 
 ## Storage and filesystems
 
-Next free id: FS-51
+Next free id: FS-52
 
 *Planned*
 
@@ -297,22 +297,22 @@ Next free id: FS-51
 
 *When needed*
 
-- [ ] **FS-48 Inode numbers that are no kernel addresses**: a file of the
-  initrd (`tarfs.zig`: where its data is), of `/tmp` (`tmpfs.zig`: its
-  `File`) and a memory file are numbered by their place in the kernel's
-  memory (`vfs.inoOf`: `Node.ctx`), which `stat` and `getdents64` show to
-  every program, and which tells where the kernel is (its address is
-  randomized). Numbers given out in order instead (as Linux's tmpfs
-  does, `get_next_ino`), the same for every name of a file.
-  - *Done when*: no number `stat` or a listing gives is an address of
-    the kernel's, and two names of one file of `/tmp` still have one.
 - [ ] **FS-49 What `stat` says, the rest**: `/proc/<pid>/maps` gives
   `00:00 0` for a mapped file's device and inode where Linux gives them;
-  `fstat` of an open `/dev/random` says `/dev/urandom`'s numbers, and of
-  an open file of `/proc` a number of its own, not the one `stat` of its
-  path gives (neither keeps its path); a mount point with a space or a
-  tab in its path is not written as Linux writes it in `/proc/mounts`
-  (`\040`).
+  `fstat` of an open `/dev/random` says `/dev/urandom`'s numbers (its
+  path is not kept); an open file of `/proc` has the number `stat` of
+  the path it was opened by gives, which for `/proc/self/stat` and
+  `/proc/<pid>/stat` of one process are two; a mount point with a space
+  or a tab in its path is not written as Linux writes it in
+  `/proc/mounts` (`\040`).
+- [ ] **FS-51 Inode numbers for pipes, sockets and anonymous files**:
+  `fstat` of a pipe, a socket, an `eventfd`, `epoll`, `signalfd` or
+  `inotify` descriptor says inode 0 on device 0, where Linux gives each
+  its own number (`get_next_ino`; `vfs.nextIno` here) on its pipefs,
+  sockfs or anon_inodefs device, which `/proc/<pid>/fd` shows as
+  `pipe:[n]` and programs compare to tell two pipes apart.
+  - *Done when*: each says a number of its own, made once when it is
+    made, and `/test/inodes` checks two pipes differ.
 - [ ] **FS-40 Devices on a myfs volume through the VFS, whiteouts among
   them**: `myfsfs.zig` answers a character or block device with
   `What.kind` `.other` (a whiteout too, with `whiteout` set), for which
