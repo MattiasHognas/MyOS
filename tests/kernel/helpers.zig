@@ -565,6 +565,15 @@ pub fn memoryDisk() ?*const BlockDevice {
     return block.disks.addDisk(dev) catch null;
 }
 
+/// Whether `path` is the node of the block device `d` (its type and
+/// number, as `/dev` has one for each).
+pub fn isNodeOf(path: []const u8, d: *const BlockDevice) bool {
+    const k = kernel_root.kernel;
+    const word = k.vfs.fifoAt(path) orelse return false;
+    const n = k.devices.Special.of(word).asNode() orelse return false;
+    return n.type == .block and n.rdev == k.block.devnode.number(d);
+}
+
 /// Register `d` with the kernel's registry (what the test checks is refused).
 pub fn registerBlockDevice(d: BlockDevice) kernel_root.kernel.block.registry.AddError!*const BlockDevice {
     return kernel_root.kernel.block.registry.register(d);

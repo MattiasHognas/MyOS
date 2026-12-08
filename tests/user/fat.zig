@@ -169,7 +169,11 @@ pub fn main() noreturn {
     expect(mount("/dev/nvme0n1p3", "/mnt", "erofs", 0) == lib.err(.ROFS), 2); // (a FAT32 volume can be written: /test/fatwrite)
     expect(mount("/dev/nvme0n1p2", "/mnt", "vfat", RO | 32) == lib.err(.INVAL), 3); // MS_REMOUNT
     expect(mount("/dev/nvme9n9", "/mnt", "vfat", RO) == lib.err(.NOENT), 4);
-    expect(mount("nvme0n1p2", "/mnt", "vfat", RO) == lib.err(.NOTBLK), 5);
+    // A source names a path, relative to the working directory, as on
+    // Linux: nothing there is `ENOENT`, what is no block device `ENOTBLK`.
+    expect(mount("nvme0n1p2", "/mnt", "vfat", RO) == lib.err(.NOENT), 5);
+    expect(mount("/etc/motd", "/mnt", "vfat", RO) == lib.err(.NOTBLK), 175);
+    expect(mount("/dev/null", "/mnt", "vfat", RO) == lib.err(.NOTBLK), 176);
     expect(mount("/dev/nvme0n1p2", "/mnt/nothing", "vfat", RO) == lib.err(.NOENT), 6);
     expect(mount("/dev/nvme0n1p2", "/etc/motd", "vfat", RO) == lib.err(.NOTDIR), 7);
     expect(mount("/dev/nvme0n1p1", "/mnt", "vfat", RO) == lib.err(.INVAL), 8); // no FAT32 there

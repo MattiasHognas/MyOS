@@ -75,7 +75,10 @@ pub const kernel = struct {
         pub const table = @import("kernel/block/table.zig");
         pub const recorder = @import("kernel/block/recorder.zig");
         pub const seed = @import("kernel/block/seed.zig");
+        pub const devnode = @import("kernel/block/devnode.zig");
     };
+    /// Device numbers, and the table from them to the drivers.
+    pub const devices = @import("kernel/devices.zig");
     /// The page cache, and its core.
     pub const pagecache = @import("kernel/pagecache.zig");
     pub const pagecache_core = @import("kernel/pagecache_core.zig");

@@ -76,7 +76,15 @@ pub fn main() noreturn {
     expect(mknod(path, S_IFIFO | 0o644) == 0, 1);
     expect(mknod(path, S_IFIFO | 0o644) == lib.err(.EXIST), 2);
     expect(mknod("/etc/fifo", S_IFIFO | 0o644) == lib.err(.ROFS), 3);
-    expect(mknod("/tmp/fifo-dev", S_IFCHR | 0o644) == lib.err(.PERM), 4);
+    // A device's node: user 0 with no view may make one, as on Linux
+    // (another user's `EPERM` is `/test/devnodes`'s). A name of its own
+    // too.
+    var dev_buf: [40:0]u8 = undefined;
+    const dev_name = std.fmt.bufPrint(dev_buf[0 .. dev_buf.len - 1], "/tmp/fifo-dev-{d}", .{pid}) catch unreachable;
+    dev_buf[dev_name.len] = 0;
+    const dev_path: [*:0]const u8 = @ptrCast(&dev_buf);
+    expect(mknod(dev_path, S_IFCHR | 0o644) == 0, 4);
+    expect(lib.syscall(Sys.unlink, @intFromPtr(dev_path), 0, 0) == 0, 28);
     var st: abi.Stat = .{};
     expect(lib.syscall6(Sys.newfstatat, AT_FDCWD, @intFromPtr(path), @intFromPtr(&st), 0, 0, 0) == 0, 5);
     expect(st.mode & 0o170000 == S_IFIFO, 6);
