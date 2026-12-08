@@ -131,6 +131,9 @@ A decision that is changed is changed here too, with the date and why.
   `set*id` calls follow POSIX and Linux. Security is views and rights;
   permissions between processes are not enforced until there is a reason
   (several people or services on one machine).
+  Changed 2026-12-08: the reason came with Debian's userland, and the
+  layer is to be Linux's model whole and enforced
+  ([after 0.1.0](#after-010), "Two layers").
 - **A reboot or power-off is the kernel's, with the syncing inside it**
   (2026-12-05): Linux's `reboot` leaves the syncing to the caller
   ("reboot doesn't sync: do that yourself before calling this"); MyOS
@@ -509,3 +512,74 @@ A decision that is changed is changed here too, with the date and why.
   new root need not be a mount point.
 - **A research session comes before any graphics work** (2026-11-27):
   whose programs run there, what a terminal is, what drives the screen.
+- **Two layers: Linux's access control as ABI, views around it**
+  (2026-12-08, after a review of the plan with the owner; the tasks are
+  in the [roadmap](todo.md#views-rights-and-profiles)). Decision 1 of
+  2026-11-27 said "no users in the kernel: the identity is the
+  profile", and identities were a picture programs could believe. With
+  Debian as the userland (2026-12-07) that no longer holds: who may do
+  what is something its programs see and act on (`apt` gives up user 0
+  for `_apt`; `sudo`, `su`, `pkexec`, D-Bus's launch helper and
+  `unix_chkpwd` are set-user-ID or set-group-ID programs; D-Bus, polkit
+  and `seatd` decide by a socket's peer; `bwrap` and browsers make
+  sandboxes of namespaces and seccomp), so by the first rule of this
+  file it is ABI. So:
+  - Linux's model is built whole, as Linux has it, and enforced: a
+    file's owner, group and mode, set-user-ID programs, capabilities,
+    peer credentials, a mount table a process can make its own, and,
+    when a package needs them, seccomp filters, Landlock and user and
+    process-ID namespaces. It is tested against Linux's own suites
+    (LTP, the kernel's selftests), so a refusal a program meets is one
+    it would meet on Linux.
+  - Views, rights on descriptors and the network grant stay MyOS's
+    own, as an outer layer that can only refuse more (as a security
+    module is to Linux's own checks, or a container's boundary to what
+    runs inside). Nothing of Linux's is built by means of them: not a
+    bind mount as a move of a view, not seccomp as rights, not Landlock
+    as a view. Each did not fit (a filter looks at arguments; a
+    Landlock rule is of a directory, not a name, and refuses with
+    `EACCES` where a view says `ENOENT`; a sandbox's mounts have flags
+    and are many), and a model of our own for them has nothing to be
+    tested against.
+  - This takes back "MyOS has no setuid programs" and "permissions are
+    not enforced", and `sudo` as Debian ships it is the way to install.
+    User 0 inside a view is user 0 of that view: the view is not
+    widened by an identity.
+  - Chosen over permissions enforced without set-user-ID programs (a
+    way of MyOS's own to gain rights, which Debian's `sudo`, `su`,
+    `pkexec` and the screen lockers' helper would not use), and over
+    leaving it (views the only boundary), which Debian's desktop
+    packages were expected to break on.
+  - What others met: Fuchsia's Starnix, the model decision 1 named,
+    keeps Linux's credentials as Linux does (the three user and group
+    IDs, the capability sets, changed by capabilities(7)'s rules) with
+    Fuchsia's own capabilities around the whole of it, not in their
+    place; Microsoft left WSL 1's translation of Linux's calls onto
+    NT's model for a real kernel, for "full system call compatibility".
+- **A file is an object inside the kernel; a view goes by names**
+  (2026-12-08, with the above; FS-52). Paths were what the kernel knew
+  a file by: an open directory and a working directory were the text
+  of a path, and the calls that change a name looked at the path on the
+  walk and gave the filesystem the path again. Linux's model is of
+  objects (a descriptor follows a `rename`, a permission is of the
+  directory and file reached, a Landlock rule of the directory a
+  descriptor is open on), and a check on one walk with the change on
+  another is the race Janus met (Garfinkel, "Traps and Pitfalls",
+  2003: the check belongs in the kernel's own operation, not before
+  it). So the walk hands out objects and every call acts on them, and
+  this is done before `apt`, which the owner chose over `apt` first:
+  `dpkg` and `tar` work through directory descriptors, and the longer
+  programs depend on today's behaviour the harder it is to change.
+  Views stay on names, which is what they were made for and what the
+  argument over AppArmor's pathnames (2006) left standing: a name is
+  how a program finds a file and a fair thing to confine by, but not
+  what a file is, and such a layer holds only while the confined
+  cannot rearrange the names, which is the view's paths as the outer
+  limit of every mount table.
+- **Profiles after a first desktop has run** (2026-12-08; it was
+  "profiles before graphics", 2026-11-27). What a profile has to say
+  (what a compositor, its programs, D-Bus and a portal open and whom
+  they start, who makes a session's view) is asked of a session that
+  runs as user 0 in QEMU, not worked out ahead of one. Chosen by the
+  owner over the order as it stood, in which nothing graphical ever
+  ran unconfined.

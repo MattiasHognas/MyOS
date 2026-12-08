@@ -439,6 +439,15 @@ The "Where MyOS stands" paragraphs above describe 2026-11-27. Since then:
    the EROFS image as the root with a myfs state volume over it. **Open:**
    A and B partitions for the image, snapshots.
 
+**Changed 2026-12-08.** Decision 1's "no users in the kernel" and its
+order (profiles before graphics; Landlock and seccomp onto views and
+rights) no longer stand: with Debian as the userland, Linux's users,
+permissions, set-user-ID programs, capabilities and namespaces are ABI
+and are built as Linux has them, with views, rights and the network
+grant as a layer around them that can only refuse more
+([decisions](decisions.md#after-010), "Two layers"). Sections 1 to 5
+above are the research as it was held.
+
 The smaller decisions taken while building are in
 [decisions](decisions.md).
 

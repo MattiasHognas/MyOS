@@ -17,17 +17,17 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - The state over the whole tree (FS-41)
-- Debian's first tree, and `dpkg` and `apt` on it (PROG-9, PROG-1)
+- A file is an object, not its path (FS-52, FS-53), with Debian's first tree made beside it (PROG-9)
+- `dpkg` and `apt` on that tree (PROG-1)
 - The minimal ISO (PROG-10)
 - What a Debian userland makes dear: a library's pages shared, and installs as fast as on ext4 (IO-9, FS-7, FS-2)
-- Mounts into views, and what views that move still lack (VIEW-5, VIEW-12, VIEW-13)
-- Permissions enforced (VIEW-9, VIEW-7)
-- Profiles, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
-- Rights taken back from a running process (VIEW-2)
-- Linux's self-sandboxing calls (VIEW-3)
-- The desktop's groundwork (DESK-1, DESK-2, DESK-3)
+- Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-17, NET-19)
+- A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
+- The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17, PROG-5)
 - **Stop: the owner is asked before the first desktop is begun.**
-- A first desktop, without a GPU (DESK-4, DESK-5, DESK-6, DESK-7, DESK-8)
+- A first desktop, without a GPU, as user 0 (DESK-4, DESK-5, DESK-6, DESK-7, DESK-8)
+- Profiles, made from what that session needs, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
+- Rights taken back from a running process (VIEW-2)
 - The session and sound (DESK-9, DESK-10, DESK-11, DESK-12, DESK-13)
 - Disks, and MyOS installed onto one (HW-8, PROG-12)
 - The desktop ISO (PROG-11)
@@ -200,9 +200,60 @@ Next free id: IO-18
 
 ## Storage and filesystems
 
-Next free id: FS-52
+Next free id: FS-54
 
 *Planned*
+
+- [ ] **FS-52 A file is an object, not its path**: inside the kernel a
+  file or directory is known by its path today. An open directory is the
+  text of its path (`open_file.zig`, `path`), a working directory too,
+  so neither follows a `rename` of the directory or of one above it,
+  where on Linux both do; `fchmod`, `fchown` and `futimens` of a
+  directory go by that text; and `unlink`, `mkdir`, `rmdir`, `rename`,
+  `link`, `symlink`, `readlink`, `chdir`, `chmod`, `truncate`,
+  `utimensat` and the rest look at the path on the walk and then hand
+  the filesystem the path again (`syscall.named`, `vfs.kindOf`,
+  `vfs.unlink` and its like), a second walk, so what was looked at and
+  what is changed can be two things. To do: the walk hands out what it
+  came to as an object (the mount and the filesystem's handle, as the
+  cache of names keeps them) and, for a call that changes a name, the
+  parent directory and the last name (Linux's `LOOKUP_PARENT`); every
+  call acts on that; an open directory and a working directory hold
+  their object, and their path is made from the cache of names when it
+  is asked for (`getcwd`, `/proc/self/fd`), which needs a directory's
+  parent in the cache; the overlay's record of an open file (`Follow`)
+  goes by the object. Views stay on names, looked at on the walk.
+  - Decided 2026-12-08: planned, and before `apt` (the owner's choice
+    over `apt` first): `dpkg`, `tar` and `rm -r` work through directory
+    descriptors, and permissions (VIEW-9) are of objects, so a check on
+    one walk and a change on another is a race. Reasons and what others
+    met: [decisions](decisions.md#after-010).
+  - It takes in what stood here as FS-30 (the other calls on the walk's
+    answer). FS-29 (`..` walked) and FS-47 (the overlay's record) are
+    looked at again when it is done.
+  - *Done when*: a descriptor of a directory and a working directory
+    follow a `rename` of it and of a directory above it (`openat`,
+    `fchmod`, `getcwd` and a listing through them), no call asks a
+    filesystem by a path after its walk, a host test races `rename`
+    against `unlinkat` and `openat` through a descriptor, and the names'
+    benchmarks are measured before and after.
+- [ ] **FS-53 Devices as nodes of the tree**: `/dev/null`, `/dev/zero`,
+  `/dev/urandom`, `/dev/ptmx`, `/dev/tty` and the rest are comparisons
+  of the path's text in `syscall.zig` (`namedBy`), and no filesystem
+  keeps a device node, so a tree shown as `/` by `chroot` has none of
+  them unless a launcher shows `/dev` there too, and `mknod` makes
+  none. A filesystem of the kernel's for `/dev` (Linux's devtmpfs) that
+  can be mounted anywhere, device nodes in myfs and the filesystem in
+  memory (`mknod`, owner and mode kept), and `open` going by the node's
+  numbers. `/proc` mounted the same way.
+  - Decided 2026-12-08: planned, with FS-52. It takes in what stood
+    under Views as VIEW-14; FS-40 and FS-18 (a layer's and an image's
+    devices through the VFS) follow from it.
+  - *Needs* FS-52. *Done when*: a program in a Debian tree entered
+    with `chroot` alone, after `mount` of the two there, opens
+    `/dev/null` and reads `/proc/self/maps`; `mknod` of a character
+    device on myfs gives a node that opens the device; and no path of
+    `/dev` is compared as text in `syscall.zig`.
 
 - [ ] **FS-1 Writing a large file as fast as Linux's ext4**: `native_seq_write`
   3.7 times Linux with one copy (72.8 µs a 64 KiB call against 19.7 µs)
@@ -486,16 +537,6 @@ Next free id: FS-52
   `..` walked needs a directory's parent in the cache of names. When a
   program depends on Linux's `..`, or paths with many links are measured
   slow.
-- [ ] **FS-30 The other calls on the walk's answer.** `stat`, `open`, `access`
-  and `execve` use what the walk found (`vfs.Walked`); `unlink`, `mkdir`,
-  `rmdir`, `rename`, `link`, `symlink`, `readlink`, `chdir`, `chmod`,
-  `truncate`, `utimensat` and the rest still ask what the name is by its
-  path after the walk (`syscall.named`, `vfs.kindOf`, and the
-  filesystem's call by the path), a second walk through the cache. The
-  ones that change a name want the parent directory from the walk
-  (Linux's `LOOKUP_PARENT`), which `Walk` has at the last name and does
-  not hand out yet. When `native_create` or `native_unlink` is looked at
-  again.
 - [ ] **FS-31 A path walk's frames in Debug.** A `syscall.Path` carries what
   its walk found, and `vfs.whatAt`, the walk of the calls that
   take a plain path, has a frame of 480 bytes in Debug where it had 240
@@ -514,9 +555,20 @@ Next free id: FS-52
 
 ## Networking
 
-Next free id: NET-19
+Next free id: NET-21
 
 *Planned*
+
+- [ ] **NET-19 Who is at the other end of a Unix-domain socket**:
+  `SO_PEERCRED` answered with the peer's process, user and group as
+  they were at `connect` or `socketpair`, `SO_PASSCRED` and
+  `SCM_CREDENTIALS` (a sender may say only its own, user 0 any, as
+  Linux), and `SO_PEERGROUPS`. D-Bus, polkit and `seatd` decide by them
+  (taken out of NET-14, 2026-12-08).
+  - *Needs* VIEW-9. *Done when*: a server reads a client's user and
+    group both ways and they are right after the client changed its own
+    since, a sender that says another's is refused, and D-Bus's own
+    test of its credentials passes.
 
 - [ ] **NET-1 Per-core connection tables**: a connection's work on the CPU its
   program runs on, from the card's interrupt to the woken thread
@@ -574,8 +626,7 @@ Next free id: NET-19
   closing it (`O_CLOEXEC`), nor a thread whose call on the socket ends
   after the `close` (Linux: whoever lets go of it last).
 - [ ] **NET-14 Unix-domain sockets, what is left**: the backlog of a listener
-  (a fixed 16), credentials passed (`SCM_CREDENTIALS`, `SO_PASSCRED`),
-  `SOCK_SEQPACKET`, a socket's `d_type` in a listing (checked for `stat`
+  (a fixed 16), `SOCK_SEQPACKET`, a socket's `d_type` in a listing (checked for `stat`
   only); more than 32 descriptors in one message (Linux: 253), descriptors
   with more than 64 KiB of a stream in one call, and given to a read that
   only looks (`MSG_PEEK`); a socket passed into its own queue and then
@@ -597,6 +648,9 @@ Next free id: NET-19
   changing a link (`RTM_NEWLINK`/`RTM_SETLINK`: `ip link set up`, the
   MTU), neighbours (`RTM_GETNEIGH`), IPv6, counters per interface
   (`IFLA_STATS64`: glibc's `ifa_data` is null).
+- [ ] **NET-20 IPv6**: addresses, neighbour discovery, ICMPv6, and TCP
+  and UDP over it, with what route netlink says of it (NET-17). When a
+  network without IPv4, or a program that will not do without, is met.
 - [ ] **NET-18 Netlink between programs** (a message to another socket's port, to
   a group) and other netlink families (`NETLINK_KOBJECT_UEVENT`,
   `NETLINK_AUDIT`, ...): `ECONNREFUSED`, `EPERM` and `EPROTONOSUPPORT` now.
@@ -674,9 +728,19 @@ Next free id: MEM-9
 
 ## Views, rights and profiles
 
-Next free id: VIEW-16
+Next free id: VIEW-20
 
-*Planned* (with the desktop's groundwork; [beyond Linux](design-beyond-linux.md), decision 1)
+Two layers, kept apart (decided 2026-12-08,
+[decisions](decisions.md#after-010)). What Linux's programs can see of
+who may do what (users and groups, a file's owner and mode, set-user-ID
+programs, capabilities, mount namespaces, seccomp, Landlock) is ABI, and
+is built as Linux has it, on objects, and tested against Linux's own
+suites. Views, rights on descriptors and the network grant are MyOS's
+own, around that: they can only refuse more, and nothing of Linux's is
+built by means of them, so a refusal is either Linux's (the same on
+Linux) or the view's (said in one place).
+
+*Planned* ([beyond Linux](design-beyond-linux.md), decision 1)
 
 - [ ] **VIEW-1 Profiles applied from outside**: a short declaration of a view,
   rights, limits, the network grant (`myos_net`: set by the process itself
@@ -703,7 +767,13 @@ Next free id: VIEW-16
     may start it (by the program's path at `execve`, the kernel or a
     small loader applying it, or a command put in front); who makes the
     session's view, and when (DESK-9's login step).
-  - *Needs* VIEW-5, VIEW-9. *Done when*: a program started
+  - Decided 2026-12-08: after the first desktop has run as user 0
+    (DESK-6), not before graphics as decided 2026-11-27: what is to be
+    decided here is asked of a session that runs (what a compositor,
+    its programs, D-Bus and a portal open and whom they start), not
+    worked out ahead of one. The first desktop runs with no profile
+    meanwhile, in QEMU.
+  - *Needs* VIEW-5, VIEW-9, DESK-6. *Done when*: a program started
     from a shell with no profile cannot write under `/usr` or read
     another person's home; the same program with a profile that takes
     the network away cannot connect, started by anyone; the ready
@@ -721,49 +791,55 @@ Next free id: VIEW-16
     to, in its children and where it was passed on, and a mapping made
     through it is gone or refused as decided; `EVIOCREVOKE` and the
     drop of DRM master (DESK-2, DESK-3) are built on it.
-- [ ] **VIEW-3 Linux's self-sandboxing calls onto views and rights**, for
-  programs that confine themselves: Landlock (`landlock_create_ruleset`
-  and the rest) onto views, seccomp filters onto rights. Denials are clean
-  errors, never `SIGSYS` unless the filter asks for it. A seccomp filter
-  is a small program (classic BPF) run on every system call's number
-  and arguments, so this is an interpreter for those in the kernel, or
-  a filter read once into the set of calls it lets through where it is
-  simple enough: decide which, from the filters real programs install
-  (Chromium's, Firefox's, `systemd`'s, OpenSSH's). Which of Landlock's
-  versions (its ABI number) is said to programs is decided here too.
-  - *Needs* VIEW-1. *Done when*: Landlock's own sandboxer
-    sample and a program with a seccomp filter (OpenSSH's, or a test of
-    MyOS's with the same filter) run confined as on Linux, in QEMU.
-- [ ] **VIEW-5 Mounts into per-process views**: mounts are global today, so
-  `mount` is only for processes without a view. Decided 2026-11-30: with
-  the views that move. This task is the mount table's side of the views
-  that move (`viewmoves.zig`: a mount that one view has and others do
-  not, `mount` and `umount2` acting on the caller's view,
-  `/proc/self/mountinfo` saying the view's: it is one text for all
-  today, and says the paths where they are).
-  - Decided 2026-12-07: a process in a view may mount into it only the
-    devices the view was given (they are in `/dev` since 0.1).
-  - *Done when*: a volume mounted by a process in a
-    view is seen there and nowhere else, and is unmounted when the last
-    process of the view ends.
-- [ ] **VIEW-12 `mount` with `MS_BIND` and `MS_MOVE` onto the caller's
-  view**: what container runtimes and `unshare -m` do before
-  `pivot_root` (a bind of the new root onto itself, `MS_PRIVATE` on `/`)
-  is `EINVAL` today (and `EPERM` in a view). A bind is a move of the
-  caller's view (`viewmoves.zig`: one more pair, on top), so it needs no
-  mount of the machine's; `unshare(CLONE_NEWNS)` then only says yes,
-  since every view is a namespace of its own already. With VIEW-5,
-  which has the rest of `mount` in a view.
-  - *Done when*: `unshare -m` from util-linux and a container
-    runtime's root setup (bind, `pivot_root(".", ".")`, `umount2(".",
-    MNT_DETACH)`) run in QEMU, and the binds are seen in the caller's
-    view only.
+- [ ] **VIEW-5 A mount table for each view**: mounts are global today,
+  eight of them for the machine (`vfs.zig`), so `mount` is only for
+  processes without a view, and what a view shows elsewhere is pairs of
+  paths (`viewmoves.zig`). To do: the table is the view's, as a mount
+  namespace is a process's on Linux: each entry a filesystem (or a
+  directory of one, for a bind), the place it is shown, and its flags
+  (`MS_RDONLY`, `MS_NOSUID`, `MS_NODEV`, `MS_NOEXEC`, looked at by the
+  walk, `execve` and `open`); as many entries as memory allows; the
+  filesystem in memory, `/proc` and `/dev` (FS-53) mounted into it by
+  `mount`; `mount` and `umount2` on the caller's table;
+  `/proc/self/mountinfo` and `/proc/mounts` saying it. A view made from
+  another has a copy of its table. `chroot` and `pivot_root` act on the
+  table, and `viewmoves.zig` goes with the commit that does this;
+  `myos_view_move` is kept as a call onto the table, or goes.
+  - Decided 2026-11-30: with the views that move. Decided 2026-12-07:
+    a process in a view may mount into it only the devices the view
+    was given (they are in `/dev` since 0.1).
+  - Decided 2026-12-08: a table of mounts, not more pairs of paths. A
+    sandbox as `bwrap` makes one mounts a filesystem in memory as its
+    root, binds a dozen directories into it read-only, mounts `/proc`
+    and `/dev`, and makes the root its own; each is an entry with
+    flags, which a pair of paths cannot say. The view's paths stay the
+    outer limit of what any entry may show.
+  - *Needs* FS-52, FS-53. *Done when*: a volume mounted by a process in
+    a view is seen there and nowhere else, and is unmounted when the
+    last process of the view ends; twenty mounts in one view work; a
+    write under a mount made read-only is `EROFS` there and goes
+    through where the same directory is shown writable.
+- [ ] **VIEW-12 `mount` with `MS_BIND`, `MS_MOVE` and `MS_REMOUNT` on the
+  caller's table, and `unshare(CLONE_NEWNS)`**: what container runtimes
+  and `unshare -m` do before `pivot_root` (a bind of the new root onto
+  itself, `MS_PRIVATE` on `/`, a bind made read-only by a second
+  `mount` with `MS_REMOUNT|MS_BIND|MS_RDONLY`) is `EINVAL` today (and
+  `EPERM` in a view). A bind is an entry of the caller's table (VIEW-5)
+  for a directory of a filesystem; `unshare(CLONE_NEWNS)` and
+  `clone` with it give the caller a table of its own, a copy; the
+  propagation flags (`MS_PRIVATE`, `MS_SLAVE`, `MS_SHARED`, `MS_REC`)
+  are taken, and every table is private.
+  - Changed 2026-12-08: it was a move of the caller's view, with an
+    `unshare` that only said yes.
+  - *Needs* VIEW-5. *Done when*: `unshare -m` from util-linux and a
+    container runtime's root setup (bind, `pivot_root(".", ".")`,
+    `umount2(".", MNT_DETACH)`) run in QEMU, the binds are seen in the
+    caller's table only, and a bind made read-only refuses a write.
 - [ ] **VIEW-13 `dpkg --root` into a tree shown as `/`**: `dpkg` runs a
   package's maintainer scripts in the tree it installs into by `chroot`,
   which is there (views that move); what is left is to see it work, with
-  what the scripts need of `/dev` and `/proc` in such a tree (see the task
-  under *When needed* below).
-  - *Needs* PROG-1. *Done when*: `dpkg --root` installs a package with
+  what the scripts need of `/dev` and `/proc` in such a tree (FS-53).
+  - *Needs* PROG-1, FS-53. *Done when*: `dpkg --root` installs a package with
     maintainer scripts into a tree of its own in QEMU, and the scripts
     ran inside it.
 - [ ] **VIEW-6 Who may change the machine's network**: now Linux's effective user
@@ -782,23 +858,30 @@ Next free id: VIEW-16
   enforced). Decided 2026-12-07 with VIEW-9: `EPERM` once permissions
   are enforced, so a bound server cannot make files that look like
   another user's.
-  - *Needs* VIEW-9. *Done when*: a case shows the `EPERM`.
-- [ ] **VIEW-8 Who may install**: `apt` and `dpkg` change the whole system, the
-  person at the desktop is not user 0, and MyOS has no setuid programs,
-  so `sudo`, `su` and polkit's `pkexec` as Debian ships them do nothing.
-  Decide and build the way in: a right of a profile ("installer") that a
-  stand-in for `sudo` asks for, with a prompt the compositor draws; or
-  setuid after all. With the profiles.
+  - Decided 2026-12-08: whether a view's list of users and groups
+    (`viewids.zig`) stays at all is decided with VIEW-9: Linux's own
+    rule then says who may take which identity and give a file to
+    whom, and the list is kept only if it refuses something a profile
+    needs refused.
+  - *Needs* VIEW-9. *Done when*: a case shows the `EPERM`, or the list
+    is gone and Linux's rule is what the case shows.
+- [ ] **VIEW-8 Who may install**: `apt` and `dpkg` change the whole
+  system and the person at the desktop is not user 0.
   - Decided 2026-12-07: the system's tree is kept from a person's
     programs twice over: their session's view has it read-only
-    (VIEW-1), and permissions are enforced (VIEW-9). What this task
-    adds is the way to widen it for one install. Before a compositor
-    of MyOS's own can draw the prompt (DESK-20) the asking is done on
-    the terminal the command runs in.
-  - *Needs* VIEW-1, VIEW-9, PROG-1. *Done when*: a person who is not
-    user 0 cannot run `apt install` as they are, can through the way
-    in after being asked, and a program they run cannot use that way
-    without them.
+    (VIEW-1), and permissions are enforced (VIEW-9).
+  - Changed 2026-12-08: the way in is Debian's own. Set-user-ID
+    programs run as Linux runs them (VIEW-16), so `sudo`, `su` and
+    polkit's `pkexec` work as shipped, and the stand-in for `sudo`
+    with a right of a profile is not built. What is left for this task
+    is the view's side: what a session's view lets a program that
+    became user 0 through `sudo` change (the system's tree, for that
+    command and what it starts, and nothing of another person's), and
+    how the person is asked where the view, not the password, is what
+    stands in the way.
+  - *Needs* VIEW-1, VIEW-9, VIEW-16, PROG-1. *Done when*: a person who
+    is not user 0 cannot run `apt install` as they are, can with
+    Debian's `sudo`, and a program they run cannot do so without them.
 - [ ] **VIEW-9 Permissions enforced between processes**: a file's owner,
   group and mode decide who may open, change, list and run it, and who
   may signal whom, as on Linux, on top of the identities, never in
@@ -811,15 +894,97 @@ Next free id: VIEW-16
   - To work out first: every place a check goes (the walk's search
     permission on each directory, `open`, `execve`, `chmod` and
     `chown`, `kill`, `ptrace`-like reads of `/proc/<pid>`), what user 0
-    may do with no capabilities in the kernel (all of it, as
-    `CAP_DAC_OVERRIDE`), the sticky bit of `/tmp`, set-group-ID
-    directories, and what FAT32, which keeps no owners, says.
-  - The walk checks each directory. *Done when*: the
+    may do (what its capabilities say: VIEW-17), the sticky bit of
+    `/tmp`, set-group-ID directories, and what FAT32, which keeps no
+    owners, says.
+  - Decided 2026-12-08: this is ABI, built and tested as Linux's, on
+    objects: a check is of the directory or file the walk came to, in
+    the same step as what is done to it (FS-52), never of a path looked
+    up again. The view is asked besides, and can only refuse more.
+  - The walk checks each directory. *Needs* FS-52. *Done when*: the
     permission cases of a known suite for Linux (LTP's or xfstests'
     `generic` ones that fit) pass on myfs and the filesystem in memory,
     and every case of today still passes as user 0.
+- [ ] **VIEW-16 Set-user-ID and set-group-ID programs**: `execve` of a
+  file with the bit takes the file's owner or group as the effective
+  and saved one, as Linux: not under a mount with `MS_NOSUID` (VIEW-5),
+  not with `no_new_privs` (VIEW-17), not for a script; `AT_SECURE` in
+  the auxiliary vector, so the C library drops `LD_PRELOAD` and its
+  like; the bits cleared by a write and by `chown` as Linux clears
+  them; a process that changed identity not signalled or read through
+  `/proc` by who it was.
+  - Decided 2026-12-08: built (it was "MyOS has no setuid programs").
+    Debian's `sudo`, `su`, `pkexec`, D-Bus's launch helper and
+    `unix_chkpwd`, which screen lockers ask for the password, are such
+    programs, and a tree `apt` keeps cannot have them replaced. The
+    view of the process is not widened by it: user 0 inside a view is
+    user 0 of that view.
+  - *Needs* VIEW-9. *Done when*: Debian's `su` and `sudo` change
+    identity for a person who may and refuse one who may not, a
+    set-user-ID program under a `nosuid` mount runs as its caller, and
+    LTP's cases for these bits that fit pass.
+- [ ] **VIEW-17 Capabilities**: the permitted, effective, inheritable,
+  bounding and ambient sets of a thread, changed across `execve` and
+  the `set*id` calls by the rules of capabilities(7); `capget` and
+  `capset`; `prctl` with `PR_CAPBSET_READ` and `PR_CAPBSET_DROP`,
+  `PR_SET_KEEPCAPS`, `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`,
+  `PR_CAP_AMBIENT`; and every place the kernel asks "effective user 0"
+  today asking for its capability (`CAP_DAC_OVERRIDE`, `CAP_CHOWN`,
+  `CAP_KILL`, `CAP_SETUID`, `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE`,
+  `CAP_NET_RAW`, `CAP_SYS_ADMIN`, `CAP_SYS_BOOT`, `CAP_SYS_CHROOT`).
+  Capabilities kept with a file (`security.capability`, which Debian's
+  `ping` has) wait for extended attributes on myfs: a task then.
+  - Decided 2026-12-08: planned, with VIEW-9. Programs that start as
+    user 0 drop what they do not need and look at what they have
+    (`apt`'s methods, `dbus-daemon`, `sudo`), and `no_new_privs` is
+    what a seccomp filter and Landlock are allowed by.
+  - *Needs* VIEW-9. *Done when*: `capsh --print` and a drop of the
+    bounding set say what Linux says, a process without
+    `CAP_NET_BIND_SERVICE` cannot bind port 80 though its user is 0,
+    and LTP's capability cases that fit pass.
 
 *When needed*
+
+- [ ] **VIEW-3 seccomp filters**: `seccomp(SECCOMP_SET_MODE_FILTER)` and
+  `prctl(PR_SET_SECCOMP)`, for programs that confine themselves. A
+  filter is a small program (classic BPF: loads, jumps forward only,
+  no loops) run on every system call's number and arguments; an
+  interpreter for those in the kernel, checked when a filter is
+  installed, with the actions Linux has (`ALLOW`, `ERRNO`, `KILL`,
+  `TRAP`, `LOG`; `USER_NOTIF` and `TRACE` when something asks).
+  - Changed 2026-12-08: it was "onto rights", perhaps read once into
+    the set of calls a filter lets through. Filters of real programs
+    (Chromium's, Firefox's, `systemd`'s) look at arguments, which a set
+    of calls cannot say; and it waited to be planned until a package
+    needs it (`bwrap`, which the portals and GTK's image loaders run,
+    or a browser: about DESK-11 or DESK-15).
+  - *Needs* VIEW-17 (`no_new_privs`). *Done when*: OpenSSH's filter and
+    `bwrap`'s run as on Linux in QEMU, and a host test runs filters
+    against a model of the interpreter.
+- [ ] **VIEW-18 Landlock**: `landlock_create_ruleset`,
+  `landlock_add_rule` and `landlock_restrict_self`, as Linux: a rule is
+  of the directory a descriptor was opened on (the object, FS-52), its
+  rights are Linux's (read, write, execute, make and remove by kind,
+  refer), a refusal is `EACCES`, and layers add up. Beside views, not
+  onto them: a view refuses with `ENOENT` and has no rights by kind.
+  Which of Landlock's versions (its ABI number) is said to programs is
+  decided here (taken out of VIEW-3, 2026-12-08).
+  - *Needs* FS-52, VIEW-17. *Done when*: Landlock's own sandboxer
+    sample and the kernel's selftests for the version said run as on
+    Linux.
+- [ ] **VIEW-19 User and process-ID namespaces**: `unshare` and `clone`
+  with `CLONE_NEWUSER` (the maps of `/proc/<pid>/uid_map` and
+  `gid_map`, capabilities that hold inside it only) and `CLONE_NEWPID`
+  (a first process numbered 1, `/proc` of the namespace), which
+  `bwrap`, Flatpak and browsers' sandboxes are made of; `CLONE_NEWNET`,
+  `CLONE_NEWIPC` and `CLONE_NEWUTS` as far as those ask. Linux's user
+  namespaces have been a steady source of privilege escalations
+  ([beyond Linux](design-beyond-linux.md), section 2): what a process
+  in one may reach stays inside its view, whatever its capabilities
+  there. When the first package needs them, with VIEW-3.
+  - *Needs* VIEW-12, VIEW-17. *Done when*: `bwrap --unshare-all` with a
+    root of its own runs a program in QEMU as on Linux, and that
+    program reaches nothing its starter's view does not have.
 
 - [ ] **VIEW-10 Memory divided between unrelated programs**: accounting per view or
   profile (there are no users in the kernel) or per group of processes,
@@ -829,16 +994,6 @@ Next free id: VIEW-16
 - [ ] **VIEW-11 A process charged for the kernel memory it causes** beyond its
   pages: its process and thread structures, saved x87/SSE/AVX state,
   open-file records, pipe and socket buffers.
-- [ ] **VIEW-14 `/dev` and `/proc` under a `chroot` alone**: the kernel
-  knows `/dev/null`, `/proc` and the rest by their paths where they are,
-  and filesystems keep no device nodes, so a tree shown as `/` by
-  `chroot` has none of them unless a launcher shows them there too
-  (`myos_view_move` with `/dev` and `/proc`, as the QEMU case does).
-  Linux has the nodes in the tree (`debootstrap` makes them) and mounts
-  `/proc` into it. Decide: device nodes in myfs (`mknod`), or the
-  kernel's names found under a view's root as well.
-  - *Done when*: a program in a Debian tree entered with `chroot`
-    alone opens `/dev/null` and reads `/proc/self/maps`.
 - [ ] **VIEW-15 The names of a moved place walked once**: in a view that
   moves, every walk goes through the names of the place a move shows
   (`/srv/c` for a `chroot` there) before the path's own, one look in the
@@ -906,9 +1061,31 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-17
+Next free id: PROG-19
 
 *Planned*
+
+- [ ] **PROG-17 `timerfd` and System V shared memory**: `timerfd_create`,
+  `timerfd_settime` and `timerfd_gettime` (a timer read and waited for
+  as a descriptor, which event loops of the desktop's libraries are
+  built on: libwayland's, libinput's, sd-event's), and `shmget`, `shmat`,
+  `shmdt` and `shmctl` (X11's `MIT-SHM`, which DESK-7 asked for).
+  Neither is there today.
+  - Decided 2026-12-08: planned, with the desktop's groundwork, so the
+    first compositor does not stop at them.
+  - *Done when*: a timer's descriptor becomes readable when it is due,
+    says how often it was (once and repeating, relative and absolute,
+    on each clock) and is woken through `epoll`; two processes share
+    a segment, which goes when it was removed and the last one let go;
+    and LTP's cases for both that fit pass.
+- [ ] **PROG-5 pidfds**: `pidfd_open`, `pidfd_send_signal`,
+  `waitid(P_PIDFD)` and `CLONE_PIDFD` (newer glibc's `posix_spawn`,
+  GLib's watch of a child).
+  - Decided 2026-12-08: planned, with PROG-17 (it was "when a runtime
+    asks").
+  - *Done when*: a child is waited for through its descriptor with
+    `poll` and `waitid`, a signal sent through one reaches that process
+    and no later one with its number, and GLib's child watch uses it.
 
 - [ ] **PROG-9 Debian's first tree, the seed**: the smallest tree `apt`
   runs in (`libc6`, `dpkg`, `apt` and the essential set), made on the
@@ -1041,9 +1218,12 @@ Next free id: PROG-17
   `sched_*` calls on a thread of another process, as Linux allows (today
   `ESRCH`: `syscall.zig`, `schedTarget`, `sysTgkill`), within what the
   caller's view lets it see.
-- [ ] **PROG-5 pidfds**: `pidfd_open`, `pidfd_send_signal`, `waitid(P_PIDFD)`
-  and `CLONE_PIDFD`, when a runtime asks (systemd-style supervisors,
-  newer glibc's `posix_spawn`).
+- [ ] **PROG-18 `ptrace`**: none today, so `strace` and `gdb` do not run
+  on MyOS. `PTRACE_TRACEME`, `PTRACE_SEIZE` and `PTRACE_ATTACH` (whom a
+  process may trace is VIEW-9's and the view's), stops at system calls
+  and signals, registers and memory read and written, the options that
+  follow `fork` and `clone`. When a program must be looked at on MyOS
+  itself and the kernel's own log is not enough.
 - [ ] **PROG-6 Unix-domain autobind**: `bind` with only the family gives an
   abstract name of the kernel's choosing, as Linux does (today `EINVAL`).
 
@@ -1060,7 +1240,7 @@ Next free id: PROG-17
 
 ## Hardware and platform
 
-Next free id: HW-10
+Next free id: HW-12
 
 *Planned* (the first boot on a real machine; decided 2026-12-01)
 
@@ -1097,6 +1277,12 @@ Next free id: HW-10
   - Decided 2026-12-07: after the first compositor runs (the minimal
     ISO and the first desktop come first, in QEMU and on machines with
     a cable), and before the desktop ISO is given out for laptops.
+  - Decided 2026-12-08: the research ends with a yes or a no from the
+    owner before any of it is built. Linux's `rtw89` is among its
+    largest wireless drivers; the research says how large a driver of
+    MyOS's own is, and what the other ways cost (a card whose firmware
+    does more, a USB adapter, Linux's driver run behind a layer of its
+    kernel's interfaces as FreeBSD's LinuxKPI does).
   - *Needs* HW-2, NET-18 (netlink families beyond route's). *Done
     when*: the research is written and its tasks stand here in this
     one's place; at the end of them the test machine joins a WPA2 and
@@ -1134,6 +1320,21 @@ Next free id: HW-10
   without it, with a marker file written before the restart and read
   after, would show the machine come back -- and prove the sync the
   reboot path makes.
+- [ ] **HW-10 ACPI's methods run, and a laptop's power**: the tables are
+  read without an AML interpreter (`firmware/acpi.zig`: the `_S5`
+  package alone), so nothing the firmware says through methods is
+  known: the battery and the charger, the lid and the power button,
+  temperatures and fans, a device's power states. An interpreter, then
+  suspend to memory (S3 or s2idle), the CPU's frequency (amd-pstate,
+  Intel's HWP) and deeper idle states than `hlt`. When MyOS is to run
+  on a laptop off its charger (after HW-2).
+- [ ] **HW-11 USB beyond keyboards and mice**: the xHCI driver does the
+  interrupt endpoints of boot-protocol HID devices (`xhci.zig`,
+  `hid.zig`); a USB stack would have hubs, devices that come and go
+  while it runs, control, bulk and isochronous transfers for any
+  driver, and HID report descriptors read. HW-8 brings bulk transfers
+  for storage; this is the rest, when a device that needs it is to
+  work (a hub, a headset, a webcam, a USB network or Wi-Fi adapter).
 - [ ] **HW-9 NUMA**: nodes told apart (ACPI's SRAT), memory given from the
   CPU's own node, and `/sys/devices/system/node` saying so (today one
   node with everything: `procfs.zig`). When a machine with several nodes
@@ -1229,7 +1430,11 @@ them, and a graphical terminal runs.
     properties that `udevd` writes. Find out whether Debian has
     `libudev-zero` at all, whether its `udevd` runs with no systemd
     beside it, and what each asks of the kernel; then decide.
-  - *Needs* DESK-2, DESK-3, VIEW-1. *Done when*: `seatd` runs, a
+  - Changed 2026-12-08: it no longer waits for the profiles (VIEW-1
+    comes after the first desktop): the compositor is started as user 0
+    with no profile, and is given its devices through one when there
+    are profiles.
+  - *Needs* DESK-2, DESK-3, FS-53. *Done when*: `seatd` runs, a
     program using libseat and libinput opens the display and the input
     devices through it and through no other way, and a device plugged
     in while it runs is seen.
@@ -1255,14 +1460,14 @@ them, and a graphical terminal runs.
   - *Needs* DESK-6. *Done when*: `xterm` and one toolkit program
     (GTK3 on X11) show and take keys under the compositor, in a screen
     dump; what X11 asks that Wayland's programs did not (System V
-    shared memory for `MIT-SHM`, abstract sockets) is built or is a
-    task.
+    shared memory for `MIT-SHM`: PROG-17; abstract sockets) is built
+    or is a task.
 - [ ] **DESK-8 D-Bus**, unmodified: the system bus and a session's bus
   (`dbus-daemon` or `dbus-broker`, whichever Debian's packages bring).
   DESK-9, DESK-11 and DESK-13 are spoken over it. It knows who is at the
-  other end of a Unix socket by `SO_PEERCRED` and `SCM_CREDENTIALS`,
-  which takes those out of NET-14.
-  - *Needs* PROG-1. *Done when*: both buses start, `busctl` or
+  other end of a Unix socket by `SO_PEERCRED` and `SCM_CREDENTIALS`
+  (NET-19).
+  - *Needs* PROG-1, NET-19. *Done when*: both buses start, `busctl` or
     `dbus-send` lists and calls a service on each, a service is
     started by a call to its name (activation), and a peer's user is
     told right.
@@ -1353,6 +1558,10 @@ them, and a graphical terminal runs.
   driver over the GSP firmware (as Linux's Nova; Haiku's port of NVIDIA's
   open kernel module is the other reference), Mesa's NVK on top. Needs a
   machine with such a card to test on.
+  - Decided 2026-12-08: research first, ending with a yes or a no from
+    the owner, as HW-3: how far Nova and NVK are by then, how large the
+    thin driver is, and what a GPU with open documentation and a
+    smaller driver (Intel's, AMD's) would cost in its place.
   - *Needs* DESK-17, HW-2. *Done when*: on that machine the
     compositor shows on the card's output and `vkcube` renders through
     NVK.
