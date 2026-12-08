@@ -259,6 +259,10 @@ Next free id: FS-56
   can be mounted anywhere, device nodes in myfs and the filesystem in
   memory (`mknod`, owner and mode kept), and `open` going by the node's
   numbers. `/proc` mounted the same way.
+  - Decided 2026-12-08 (the owner's answer): as Linux's devtmpfs, with
+    nodes and `mknod`, which `udev`, `debootstrap` and `bwrap` expect;
+    chosen over the kernel's names found under any view's root with no
+    nodes.
   - Decided 2026-12-08: planned, with FS-52. It takes in what stood
     under Views as VIEW-14; FS-40 and FS-18 (a layer's and an image's
     devices through the VFS) follow from it.
@@ -1143,12 +1147,20 @@ Next free id: PROG-19
     updated through A and B never leaves installed packages on a C
     library it replaced; `apt` owns every file of the seed once it is
     unpacked, `libc6` too.
-  - To decide here: how the seed reaches the kernel from the ISO
-    (recommended first as a module the boot loader puts in memory, as
-    the image is; read from the medium once HW-8 is there); the
-    archive's form (what the image's own program can unpack); and
-    where the build makes it, since `mmdebstrap` is Debian's (CI's
-    runner has it, a host that is not Debian needs it or a container).
+  - Decided 2026-12-08 (the owner's answers): the seed reaches the
+    kernel as a module the boot loader puts in memory, as the image
+    does (read from the medium once HW-8 is there: a task then); it is
+    a plain tar archive, not compressed, which the image's own program
+    unpacks with the reader the kernel's `fs/tar.zig` already is
+    (owners, modes, links and times kept); and CI makes it, on its
+    Debian runner with `mmdebstrap` from the pinned list, kept as an
+    artifact whose checksum is in the repository, which a build on
+    another host fetches and checks (no container, no `mmdebstrap`
+    needed there). Chosen over an EROFS image compressed with LZ4
+    (smaller, and the form PROG-11's live session wants: made then),
+    over a compressed tar (a decoder more), over a container on every
+    host, and over a tool of our own that unpacks `.deb` files (no
+    maintainer scripts run, so no database `dpkg` would trust).
   - *Done when*: a QEMU case boots with an empty state
     volume, finds Debian's tree in place after it, starts `dash` and
     `dpkg --version` from it, and a second boot unpacks nothing; the
