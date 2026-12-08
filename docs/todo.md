@@ -20,14 +20,16 @@ needed*.
 - A file is an object, not its path (FS-52, FS-53), with Debian's first tree made beside it (PROG-9)
 - `dpkg` and `apt` on that tree (PROG-1)
 - The minimal ISO (PROG-10)
+- **Version 0.2: Debian's packages install and run.** `VERSION` goes to `0.2` with the commit that finishes PROG-10.
 - What a Debian userland makes dear: a library's pages shared, installs as fast as on ext4, and names and listings as fast (IO-9, FS-7, FS-2, FS-54, FS-55, FS-56, FS-57, FS-58)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-17, NET-19)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
 - The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17, PROG-5)
-- **Stop: I decide before the first desktop is begun.**
+- **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-5, DESK-6, DESK-7, DESK-8)
 - Profiles, made from what that session needs, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
 - Rights taken back from a running process (VIEW-2)
+- **Version 0.4: a desktop with a terminal in it, and programs confined by profiles.**
 - The session and sound (DESK-9, DESK-10, DESK-11, DESK-12, DESK-13)
 - Disks, and MyOS installed onto one (HW-8, PROG-12)
 - The desktop ISO (PROG-11)

@@ -45,6 +45,22 @@ A decision that is changed is changed here too, with the date and why.
 - **Version 0.1** once .NET programs run, serve over the network and keep
   their data (decided 2026-11-28, released
   2026-12-01 as 0.1.0).
+- **Version 0.2 once Debian's packages install and run** (decided
+  2026-12-08): the minimal ISO (PROG-10) boots with an empty disk,
+  `apt install` brings a program in, it runs, and it is there after a
+  restart. Like 0.1 it is one sentence anyone can check, it is where
+  the release first has an ISO that is of use by itself, and it ends
+  one piece of work (the state over the whole tree, a file as an
+  object, the seed, `apt`). It says what it does not have: everything
+  runs as user 0 with permissions not enforced, and an install is
+  slower than Debian's. Chosen over waiting for the install's speed and
+  Linux's credentials as well, which is about twice as far, three
+  kinds of work in one release, and the first ISO that proves `apt`
+  from end to end that much later. Meant after it, in the order of the
+  [roadmap](todo.md#next): 0.3 with the install's speed, credentials
+  enforced, a mount table for each view and the desktop's groundwork,
+  ending at the stop before the first desktop; 0.4 with the first
+  desktop and the profiles.
 
 ## Kernel
 
