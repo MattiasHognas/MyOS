@@ -1,0 +1,10 @@
+# Typed in the "shell" scenario's second boot (scripts/test-qemu.sh), on
+# the disk the first boot left: the variables the first session put in
+# /etc/environment and /root/.profile are there after a restart of the
+# machine. As tests/shell/session.txt.
+echo rebooted $FROM_ETC $FROM_ETC_TOO $FROM_PROFILE
+env
+exit 5
+echo rebooted again $FROM_ETC $FROM_PROFILE
+#wait 1
+\x04

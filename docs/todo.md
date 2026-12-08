@@ -17,7 +17,6 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - The state over the whole tree (FS-41)
-- Environment variables that last (PROG-15)
 - Debian's first tree, and `dpkg` and `apt` on it (PROG-9, PROG-1)
 - The minimal ISO (PROG-10)
 - What a Debian userland makes dear: a library's pages shared, and installs as fast as on ext4 (IO-9, FS-7, FS-2)
@@ -907,27 +906,10 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-16
+Next free id: PROG-17
 
 *Planned*
 
-- [ ] **PROG-15 Environment variables that last**: a variable can be set
-  in a running shell (`export`, `env`), but nothing keeps one: the
-  environment every program starts from is compiled into `init`
-  (`app/bin/init.zig`), and MyOS's shell reads no file when it starts.
-  As Linux has it, in files under `/etc`, which are on the state volume:
-  `init` reads `/etc/environment` (`NAME=value` lines, the form
-  `pam_env` reads) over its own defaults, for everything it starts; and
-  MyOS's shell, started as a login shell, reads `/etc/profile` and then
-  `$HOME/.profile`, as a POSIX shell does (Debian's `sh` and `bash` read
-  theirs themselves, once they are there). A line that cannot be read
-  is passed over and said in the log, never a reason not to start.
-  Asked for by the owner 2026-12-08.
-  - *Done when*: a QEMU case writes a variable to `/etc/environment`
-    and another to `/root/.profile`, restarts, and finds the first in
-    the environment of a program `init` starts and both in the shell's;
-    a host test reads the files' forms (comments, quotes, `export`,
-    lines that are wrong); and `docs/` says where a variable is put.
 - [ ] **PROG-9 Debian's first tree, the seed**: the smallest tree `apt`
   runs in (`libc6`, `dpkg`, `apt` and the essential set), made on the
   build host from a list of packages (`mmdebstrap`, pinned through
@@ -1025,6 +1007,15 @@ Next free id: PROG-16
 
 *When needed*
 
+- [ ] **PROG-16 The shell runs other files in its own variables (`.`)**:
+  MyOS's shell runs `/etc/profile` and `~/.profile` as a login shell,
+  but has no `.` (or `source`), so a profile cannot run another file,
+  as Debian's `/etc/profile` does with `/etc/profile.d/*.sh`; nor
+  `${NAME:-default}`, `if` or `for`, which such files use. Left out when
+  the profiles were made read (2026-12-08): Debian's `sh` and `bash`
+  read theirs themselves once they are there.
+  - *Done when*: a profile that runs another file with `.` has that
+    file's variables in the shell, in a case of the `shell` scenario.
 - [ ] **PROG-14 The CPU-time clocks tell CPU time**:
   `CLOCK_PROCESS_CPUTIME_ID` and `CLOCK_THREAD_CPUTIME_ID` answer with
   the monotonic clock (`syscall.zig`), though the kernel counts what a

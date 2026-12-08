@@ -185,7 +185,10 @@ line (your terminal). `init` starts the shell (`/bin/sh`): pipelines,
 redirection, `;`, `&&`, `||`, quotes and `$VARIABLES`; `cd`, `pwd`,
 `export` and `exit` built in, and `ls`, `cat`, `echo`, `mkdir`, `rm`,
 `ps`, `wc`, `head`, `nc`, `curl`, `ping` and the rest in `/usr/bin` (`app/bin/`). When
-the shell ends, `init` starts a new one. Quit QEMU by closing the window,
+the shell ends, `init` starts a new one. Variables that last go in
+`/etc/environment` or `~/.profile`
+([where a variable is put](architecture.md#where-a-variable-is-put)).
+Quit QEMU by closing the window,
 or with Ctrl+A X on the serial line.
 
 ## Measured against Linux
@@ -880,7 +883,7 @@ a binary of its own (`driver_load`), the system calls (`syscall`, `uaccess`), th
 | `src/vdso/` | The vDSO image every process maps |
 | `src/kernel/debug/` | Assertions, small-buffer panic formatting, backtraces, ELF symbol lookup, log formatting |
 | `src/assets/` | Console font (fetched, not committed) |
-| `app/` | The system's programs, in Zig with the standard library: `bin/<name>.zig` (the shell, `init`, the commands), `util.zig` (system calls and helpers they share), `sh_words.zig` (the shell's parsing, tested on the host) |
+| `app/` | The system's programs, in Zig with the standard library: `bin/<name>.zig` (the shell, `init`, the commands), `util.zig` (system calls and helpers they share), `sh_words.zig` (the shell's parsing) and `env_file.zig` (`/etc/environment` as `init` reads it), both tested on the host |
 | `tests/host/` | Host unit tests |
 | `tests/kernel/` | In-kernel test suite, its kernel-side helpers, the crash scenarios and the QEMU fw_cfg reader |
 | `tests/user/` | Ring 3 test programs, packaged as `/test/<name>` in the test initrd; their small runtime `lib.zig` (system calls, no standard library) and `linker.ld` |

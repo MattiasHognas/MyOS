@@ -57,7 +57,10 @@
 #          session is typed over the serial line (tests/shell/session.txt):
 #          commands, pipelines with Zig and C programs, redirection, line
 #          editing, Ctrl+C, Ctrl+Z with jobs, fg and bg, &, a shell that
-#          ends and is started again
+#          ends and is started again, with the variables the first put in
+#          /etc/environment and /root/.profile (the test disk's myfs
+#          partition is the state over the whole tree); then the machine
+#          is booted again with that disk, and the variables are there
 #   reboot  the reboot command ends the machine: the filesystems are
 #          synced and unmounted and the network's lease given back before
 #          the firmware ends it (QEMU runs with -no-reboot, so a reset
@@ -690,7 +693,13 @@ boot_scenario() {
             boot usb
             ;;
         tests_smp | panic_smp) boot "$1" max 4 ;;
-        shell) boot "$1" max 2 shell tests/shell/session.txt ;;
+        # Twice, the second time with the disk the first left: what the
+        # first session put in /etc and /root is there after a restart.
+        shell)
+            boot shell max 2 shell tests/shell/session.txt
+            echo "$status" >"$out/shell/first-status"
+            boot shell_reboot max 2 shell tests/shell/session-reboot.txt "$out/shell/disk.img"
+            ;;
         # Twice, the second time with the disk the first left.
         persist)
             boot persist max 1 persist_write
@@ -910,6 +919,11 @@ run_scenario() {
             ;;
         shell)
             expect_status 1
+            # (The first boot's log first; the second's after.)
+            local shell_first_status
+            shell_first_status=$(cat "$out/shell/first-status" 2>/dev/null || echo none)
+            [[ "$shell_first_status" == 1 ]] || fail "the first boot ended with QEMU exit status $shell_first_status, expected 1"
+            log="$out/shell/serial-clean.log"
             expect_line '^MYOS_SHELL_DONE status=0$'
             expect_line '^hello world$'
             expect_line '^ +[1-9][0-9]*$' # ls /bin | wc -l
@@ -967,8 +981,28 @@ run_scenario() {
             expect_line '^argv\[1\]=from-shell$'
             expect_line '^init: the shell ended \(status 5\); starting a new one$'
             expect_line '^second shell$'
+            # Variables that last: /etc/environment, read by init for the
+            # second shell, and /root/.profile, run by that login shell;
+            # each with a wrong line, said and passed over.
+            expect_line "^init: /etc/environment: line 2: no '=' in it; passed over$"
+            expect_line '^profile-sees set in /etc/environment$' # init's, before the profile ran
+            expect_line '^sh: /root/.profile: line 2: a quote is not closed$'
+            expect_line '^second set in /etc/environment yes set-in-profile$'
+            expect_line '^FROM_ETC=set in /etc/environment$' # in env, a program the shell starts
+            expect_line '^FROM_PROFILE=set-in-profile$'
             expect_line '^init: the shell ended \(status 0\); done$'
             if grep -q 'garbage' "$log" && ! grep -q 'garbage.*echo after-kill' "$log"; then fail "Ctrl+U did not take the line back"; fi
+            # The second boot, on the disk the first left: the variables
+            # are there after a restart of the machine, in init's
+            # environment and the login shell's.
+            log="$out/shell_reboot/serial-clean.log"
+            expect_line '^MYOS_SHELL_DONE status=0$'
+            expect_line "^init: /etc/environment: line 2: no '=' in it; passed over$"
+            expect_line '^profile-sees set in /etc/environment$'
+            expect_line '^rebooted set in /etc/environment yes set-in-profile$'
+            expect_line '^FROM_ETC=set in /etc/environment$'
+            expect_line '^FROM_PROFILE=set-in-profile$'
+            expect_line '^rebooted again set in /etc/environment set-in-profile$'
             ;;
         use_after_free)
             expect_status 3

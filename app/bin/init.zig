@@ -4,18 +4,77 @@
 //! again whenever it ends, and collects the exit status of every orphan
 //! the kernel hands it, so none stays a zombie.
 //!
+//! The environment it starts the shell with is its own defaults with
+//! `/etc/environment` over them (`env_file.zig`), read again each time
+//! the shell is started: a variable put there counts from the next shell
+//! on, as from the next login on Linux. The shell is started as a login
+//! shell (`-sh`), so it reads `/etc/profile` and `~/.profile` itself.
+//!
 //! `init --restarts N` (for tests) starts the shell again only N times,
 //! and then ends with the last shell's status.
 
 const std = @import("std");
 const u = @import("util");
+const env_file = @import("env_file");
 
 // The one user there is to programs (`/etc/passwd`): its name, home and
 // shell, and where temporary files go. The search path is Debian's for
 // root, without /usr/local: the programs of /usr/sbin too.
-const env = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin/sh", "TMPDIR=/tmp", "TERM=vt100" };
+const defaults = [_][]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin/sh", "TMPDIR=/tmp", "TERM=vt100" };
+
+const ENVIRONMENT = "/etc/environment";
+
+// The file is read whole into this: 16 KiB, as much as the shell keeps
+// for all its variables. What is past it is not read (and said so).
+var file_buf: [16384]u8 = undefined;
+// The defaults and the file's variables, as the shell is given them.
+var env: env_file.Env(16384 + 512, 256) = .{};
+
+/// The defaults with `/etc/environment` over them, in `env`. A file that
+/// is not there is no file; a line that is wrong is said on the console
+/// and passed over.
+fn loadEnvironment() void {
+    env = .{};
+    for (defaults) |d| _ = env.setEntry(d);
+    const fd = u.open(ENVIRONMENT, u.O.RDONLY | u.O.CLOEXEC, 0);
+    if (u.isErr(fd)) {
+        if (u.errnoOf(fd) != 2) u.complain("init", ENVIRONMENT, fd);
+        return;
+    }
+    defer u.close(fd);
+    var len: usize = 0;
+    while (len < file_buf.len) {
+        const n = u.read(fd, file_buf[len..]);
+        if (u.isErr(n)) {
+            if (u.errnoOf(n) == 4) continue;
+            u.complain("init", ENVIRONMENT, n);
+            break;
+        }
+        if (n == 0) break;
+        len += n;
+    }
+    var text = file_buf[0..len];
+    if (len == file_buf.len) {
+        var probe: [1]u8 = undefined;
+        const more = u.read(fd, &probe);
+        if (!u.isErr(more) and more > 0) {
+            // A line cut in two is not half read: up to the last whole one.
+            text = text[0..(std.mem.lastIndexOfScalar(u8, text, '\n') orelse 0)];
+            u.print(2, "init: {s}: longer than {d} bytes; the rest is not read\n", .{ ENVIRONMENT, file_buf.len });
+        }
+    }
+    var lines: env_file.Lines = .{ .text = text };
+    while (lines.next()) |l| switch (l.line) {
+        .nothing => {},
+        .wrong => |p| u.print(2, "init: {s}: line {d}: {s}; passed over\n", .{ ENVIRONMENT, l.number, p.text() }),
+        .set => |s| if (!env.set(s.name, s.value)) {
+            u.print(2, "init: {s}: line {d}: no room for {s}; passed over\n", .{ ENVIRONMENT, l.number, s.name });
+        },
+    };
+}
 
 fn startShell() usize {
+    loadEnvironment();
     while (true) {
         const pid = u.sys0(.fork);
         if (u.isErr(pid)) {
@@ -28,8 +87,9 @@ fn startShell() usize {
             // terminal to.
             _ = u.sys2(.setpgid, 0, 0);
             _ = u.sys1(.chdir, @intFromPtr("/root"));
+            // `-sh`: a login shell, as `login` starts one.
             const argv = [_:null]?[*:0]const u8{"-sh"};
-            const rc = u.sys3(.execve, @intFromPtr("/bin/sh"), @intFromPtr(&argv), @intFromPtr(&env));
+            const rc = u.sys3(.execve, @intFromPtr("/bin/sh"), @intFromPtr(&argv), @intFromPtr(&env.list));
             u.print(2, "init: /bin/sh: {s}\n", .{u.message(u.errnoOf(rc))});
             _ = u.sys1(.exit_group, 127);
         }
