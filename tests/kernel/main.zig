@@ -4154,31 +4154,68 @@ fn scenarioShell() noreturn {
 /// Integration-test scenario "seed": the first boot of a machine with an
 /// empty state volume and Debian's first tree beside the image (the boot
 /// module `seed.tar`, `/dev/seed`; `scripts/test-qemu.sh` boots an image
-/// made with one and a disk of its own). The state is laid over the
-/// whole tree, `init` unpacks the seed before the shell (`app/bin/seed.zig`)
-/// and gives its memory back, and the host types a session in Debian's
-/// shell (`dash`); then the second boot, with the disk the first left,
-/// finds the tree there and unpacks nothing. `init` starts the shell
-/// once, and its status ends the run.
-fn scenarioSeed() noreturn {
+/// made with one and a disk of its own). The image's own command line
+/// (`scripts/build.sh`: `userland=debian -- seed`) is what is used (its
+/// image partition is not on that disk, and is left out): the userland
+/// tree `debian` is made on the state volume and laid over the whole
+/// tree, `init` is given `seed` and unpacks the seed into it before the
+/// shell (`app/bin/seed.zig`) and gives its memory back, and the host
+/// types a session in Debian's shell (`dash`). The boots after it, with
+/// the disk the first left, are the same image with command lines of
+/// their own (`SeedBoot`): "seed_plain" without the image's words, so
+/// the volume, which names no userland yet, has its root laid over the
+/// image, `init` unpacks nothing, and the shell is MyOS's own, with
+/// Debian's tree seen where it is on the volume; it ends by naming the
+/// tree with the volume's link (`sysdisk.USERLAND_LINK`), as an install
+/// does. "seed_linked" then has no `userland=` but `-- seed`: the tree
+/// the link names is laid over the root, and `seed` finds it unpacked
+/// and does nothing. `init` starts the shell once, and its status ends
+/// the run.
+const SeedBoot = enum { first, plain, linked };
+
+fn scenarioSeed(boot: SeedBoot) noreturn {
     const seed = root.kernel.block.seed;
+    const sysdisk = root.kernel.fs.sysdisk;
+    const cmdline = switch (boot) {
+        .first => root.commandLine(),
+        .plain => "state=LABEL=state",
+        .linked => "state=LABEL=state -- seed",
+    };
     {
         const irq = helpers.enableInterrupts();
         defer helpers.restoreInterrupts(irq);
-        if (!root.kernel.fs.sysdisk.use("state=LABEL=state").state)
-            panicFmt("seed scenario: the disk's state partition cannot be laid over the root", .{});
+        const used = sysdisk.use(cmdline);
+        if (!used.state)
+            panicFmt("seed scenario: the disk's state partition cannot be laid over the root ({s})", .{cmdline});
+        if (used.userland == (boot == .plain))
+            panicFmt("seed scenario: a userland {s} laid over the root ({s})", .{ if (boot == .plain) "was" else "was not", cmdline });
     }
     var line: [96]u8 = undefined;
     serial.puts(std.fmt.bufPrint(&line, "MYOS_SEED_HELD before={d}\n", .{@intFromBool(seed.held())}) catch unreachable);
     root.kernel.stack_probe.arm(); // `-Dstack-probe` only
     _ = helpers.setOthersParked(false);
-    const init = process.spawnPath(root.init_path, .{ .argv = &.{ "init", "--restarts", "0" } }) catch |e|
+    // init's arguments as the kernel gives them (`initArgs`), with
+    // `--restarts 0` after its name.
+    var words: [root.INIT_ARGS_MAX][]const u8 = undefined;
+    const given = root.initArgs(cmdline, &words);
+    var argv: [root.INIT_ARGS_MAX + 2][]const u8 = undefined;
+    argv[0] = "init";
+    argv[1] = "--restarts";
+    argv[2] = "0";
+    for (given[1..], 3..) |w, i| argv[i] = w;
+    const init = process.spawnPath(root.init_path, .{ .argv = argv[0 .. given.len + 2] }) catch |e|
         panicFmt("seed scenario: cannot start {s}: {s}", .{ root.init_path, @errorName(e) });
     process.setInit(init);
     const code = process.wait(init);
     {
         const irq = helpers.enableInterrupts();
         defer helpers.restoreInterrupts(irq);
+        if (boot == .plain) {
+            // The volume's root is the top layer now: the link is made on it.
+            if (root.kernel.vfs.symlink(sysdisk.USERLAND_LINK, "userlands/debian")) |_| {
+                serial.puts("MYOS_SEED_LINKED\n");
+            } else |e| panicFmt("seed scenario: {s}: {s}", .{ sysdisk.USERLAND_LINK, @errorName(e) });
+        }
         _ = root.kernel.vfs.syncAll();
         _ = root.kernel.pagecache.syncAll();
     }
@@ -4504,7 +4541,9 @@ noinline fn pickScenario() void {
     if (std.mem.eql(u8, scenario, "lock_order")) scenarioLockOrder();
     if (std.mem.eql(u8, scenario, "sleep_with_lock")) scenarioSleepWithLock();
     if (std.mem.eql(u8, scenario, "shell")) scenarioShell();
-    if (std.mem.eql(u8, scenario, "seed")) scenarioSeed();
+    if (std.mem.eql(u8, scenario, "seed")) scenarioSeed(.first);
+    if (std.mem.eql(u8, scenario, "seed_plain")) scenarioSeed(.plain);
+    if (std.mem.eql(u8, scenario, "seed_linked")) scenarioSeed(.linked);
     if (std.mem.eql(u8, scenario, "reboot")) scenarioReboot();
     if (std.mem.eql(u8, scenario, "poweroff")) scenarioPowerOff();
     if (std.mem.eql(u8, scenario, "halt")) scenarioHalt();

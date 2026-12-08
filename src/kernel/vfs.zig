@@ -702,6 +702,9 @@ pub const CopyOf = struct { mode: u16 = 0o755, uid: u32 = 0, gid: u32 = 0, atime
 /// The filesystem laid over others (`fs/overlay.zig`), reached through
 /// here by the host's tests, whose `vfs` module is this file.
 pub const overlay = @import("fs/overlay.zig");
+/// A directory of a filesystem as one of its own (`fs/subtree.zig`), for
+/// the same tests.
+pub const subtree = @import("fs/subtree.zig");
 
 /// What a name is, as a filesystem says it (`Fs.what`).
 pub const What = struct {

@@ -62,11 +62,20 @@
 #          partition is the state over the whole tree); then the machine
 #          is booted again with that disk, and the variables are there
 #   seed   the first boot with Debian's first tree beside the image (the
-#          seed, zig-out/test/os-seed.iso) and an empty state volume: init
-#          unpacks it before the shell, and a session in Debian's shell
-#          runs dpkg (tests/shell/session-seed.txt); the second boot, with
-#          that disk, unpacks nothing. Skipped where there is no seed
-#          (MYOS_SEED_REQUIRED=1: a failure instead)
+#          seed, zig-out/test/os-seed.iso, whose command line names the
+#          userland `debian` and asks init to unpack it) and an empty
+#          state volume: the tree is made at
+#          /var/lib/myos/userlands/debian on the volume and laid over the
+#          root, init unpacks the seed into it before the shell, and a
+#          session in Debian's shell runs dpkg
+#          (tests/shell/session-seed.txt); the second boot, with that disk
+#          and without the command line's words, unpacks nothing and
+#          comes to MyOS's own prompt, with the tree seen on the volume
+#          (session-seed-plain.txt), and names the tree with the volume's
+#          link; the third, with `-- seed` alone, lays the linked tree
+#          over the root and unpacks nothing (session-seed-reboot.txt).
+#          Skipped where there is no seed (MYOS_SEED_REQUIRED=1: a
+#          failure instead)
 #   reboot  the reboot command ends the machine: the filesystems are
 #          synced and unmounted and the network's lease given back before
 #          the firmware ends it (QEMU runs with -no-reboot, so a reset
@@ -689,8 +698,10 @@ boot_scenario() {
         # The image with the seed beside it, a disk of its own with an
         # empty state volume (1 GiB: Debian's tree does not fit the test
         # disk's), and memory for the seed besides the system (1 GiB:
-        # the seed is in memory until it is unpacked). Twice, the second
-        # time with the disk the first left.
+        # the seed is in memory until it is unpacked). Three times, the
+        # second and third with the disk the one before left, and command
+        # lines of their own (the test kernel's: tests/kernel/main.zig,
+        # scenarioSeed).
         seed)
             iso="$out/os-seed.iso"
             mem=1G
@@ -700,7 +711,9 @@ boot_scenario() {
             zig-out/bin/mkfs-myfs --offset "$seed_myfs_offset" --length "$seed_myfs_length" --time "$(date +%s)" "$out/seed/state.img" >/dev/null
             boot seed max 2 seed tests/shell/session-seed.txt "$out/seed/state.img"
             echo "$status" >"$out/seed/first-status"
-            boot seed_reboot max 2 seed tests/shell/session-seed-reboot.txt "$out/seed/state.img"
+            boot seed_plain max 2 seed_plain tests/shell/session-seed-plain.txt "$out/seed/state.img"
+            echo "$status" >"$out/seed/plain-status"
+            boot seed_reboot max 2 seed_linked tests/shell/session-seed-reboot.txt "$out/seed/state.img"
             ;;
         # With the host's invariant TSC passed through: the clock's TSC path.
         tests_kvm) boot "$1" host,+invtsc 4 tests_smp ;;
@@ -1052,11 +1065,12 @@ run_scenario() {
             ;;
         seed)
             # The first boot: the empty state volume gets Debian's tree,
-            # before the shell, which is Debian's then; the seed's memory
-            # is given back.
-            expect_status 1 # (the second boot's; the first's below)
+            # in a tree of its own laid over the root, before the shell,
+            # which is Debian's then; the seed's memory is given back.
+            expect_status 1 # (the third boot's; the others' below)
             log="$out/seed/serial-clean.log"
             expect_line '^MYOS_SEED_HELD before=1$'
+            expect_line '^info\(boot\): [a-z0-9]+: the userland debian \(/var/lib/myos/userlands/debian\), over the whole tree$'
             expect_line "^seed: unpacking Debian's tree \([0-9]+ MiB\) onto /$"
             expect_line "^seed: Debian's tree is unpacked: [0-9]+ files \([0-9]+ MiB\), [0-9]+ directories, [0-9]+ symbolic links, [0-9]+ hard links, in [0-9.]+ s$"
             expect_line "^seed: the seed's [0-9]+ MiB of memory given back$"
@@ -1067,19 +1081,46 @@ run_scenario() {
             expect_line '^dash-runs 42$'
             expect_line '^-rwsr-xr-x root root$' # setuid and the owner kept
             expect_line "^Debian's first tree, unpacked from a seed of [0-9]+ bytes$"
+            # The volume's /root and /home over the tree's.
+            expect_line '^/dev/[a-z0-9]+ /root myfs rw,relatime 0 0$'
+            expect_line '^/dev/[a-z0-9]+ /home myfs rw,relatime 0 0$'
             expect_line '^init: the shell ended \(status 0\); done$'
             expect_line '^MYOS_SEED_DONE status=0 held=0$'
             # The kernel stacks held to the suites' limit, in each boot.
             expect_line '^\[PASS\] kernel stack usage below the warning level$'
-            # The second boot, on the disk the first left: nothing unpacked.
-            local first_status
+            local first_status plain_status
             first_status=$(cat "$out/seed/first-status" 2>/dev/null || echo none)
             [[ "$first_status" == 1 ]] || fail "the first boot ended with QEMU exit status $first_status, expected 1"
+            # The second boot, without the command line's words: no
+            # userland named, MyOS's own prompt over the image, nothing
+            # unpacked (the seed is not even read), and Debian's tree on
+            # the volume where userland trees are.
+            plain_status=$(cat "$out/seed/plain-status" 2>/dev/null || echo none)
+            [[ "$plain_status" == 1 ]] || fail "the boot without the command line's words ended with QEMU exit status $plain_status, expected 1"
+            log="$out/seed_plain/serial-clean.log"
+            expect_line '^info\(boot\): [a-z0-9]+: the system.s state, over the whole tree$'
+            if grep -q '^seed: ' "$log"; then fail "the image without the command line's words ran seed: $(grep '^seed: ' "$log" | head -3 | tr '\n' ' ')"; fi
+            expect_line '^MYOS_SEED_HELD before=1$'
+            expect_line '^dpkg-at-the-root [1-9][0-9]*$'
+            expect_line '^debian$'
+            expect_line '^/var/lib/myos/userlands/debian/usr/bin/dpkg$'
+            expect_line "^Debian's first tree, unpacked from a seed of [0-9]+ bytes$"
+            expect_line '^home-on-the-volume$'
+            expect_line '^MYOS_SEED_LINKED$'
+            expect_line '^MYOS_SEED_DONE status=0 held=1$'
+            expect_line '^\[PASS\] kernel stack usage below the warning level$'
+            # The third, with `-- seed` and no userland named on the
+            # command line: the volume's link names the tree, which is
+            # laid over the root; nothing unpacked.
             log="$out/seed_reboot/serial-clean.log"
+            expect_line '^info\(boot\): [a-z0-9]+: the userland debian \(/var/lib/myos/userlands/debian\), over the whole tree$'
             expect_line "^seed: Debian's tree is unpacked already; nothing to do$"
-            if grep -q "^seed: unpacking" "$log"; then fail "the second boot unpacked the seed again"; fi
+            if grep -q "^seed: unpacking" "$log"; then fail "a boot after the first unpacked the seed again"; fi
             expect_line "^seed: the seed's [0-9]+ MiB of memory given back$"
+            expect_line "^ls: cannot access '/var/lib/myos/userland': No such file or directory$"
+            expect_line '^dash$'
             expect_line "^Debian 'dpkg' package management program version "
+            expect_line '^home-on-the-volume$'
             expect_line '^MYOS_SEED_DONE status=0 held=0$'
             expect_line '^\[PASS\] kernel stack usage below the warning level$'
             # The state volume both left, checked whole.

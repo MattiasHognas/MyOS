@@ -126,6 +126,14 @@ fn contents(dir: std.Io.Dir, path: []const u8, buf: []u8) ![]const u8 {
     return dir.readFile(std.testing.io, path, buf);
 }
 
+/// The directories `names` below `dir` given write and search permission
+/// back (0755), where they are, for the test's directory to be removed
+/// when it ends, by `tmp.cleanup` and by anything else. Deferred before
+/// the unpacking, so a check that fails does not leave them behind.
+fn searchable(dir: i32, names: []const [*:0]const u8) void {
+    for (names) |name| _ = linux.fchmodat(dir, name, 0o755);
+}
+
 fn linkTarget(dir: i32, path: [*:0]const u8, buf: []u8) ![]const u8 {
     const rc = linux.readlinkat(dir, path, buf.ptr, buf.len);
     if (linux.errno(rc) != .SUCCESS) return error.NotALink;
@@ -173,6 +181,7 @@ test "every kind of member, with modes, links, long names and times" {
     const root_rc = linux.openat(fd(tmp.dir), "root", .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
     const root: i32 = @intCast(root_rc);
     defer _ = linux.close(root);
+    defer searchable(root, &.{"old-dir"}); // 0644, as its header has it
     const c = try unpack(src, root);
 
     try expectEqual(@as(u64, 0), c.problems);
@@ -259,6 +268,9 @@ test "nothing is made through a symbolic link, the archive's or the tree's" {
     defer _ = linux.close(src);
     const root: i32 = @intCast(linux.openat(fd(tmp.dir), "root", .{ .DIRECTORY = true, .CLOEXEC = true }, 0));
     defer _ = linux.close(root);
+    // `d` and `e` are made with the archive's mode, 0644: no search
+    // permission, so nothing in them could be removed after.
+    defer searchable(root, &.{ "d", "e" });
     const c = try unpack(src, root);
 
     try expectEqual(@as(u64, 7), c.problems); // (g twice: in the second pass it is no directory)

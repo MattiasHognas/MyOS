@@ -697,7 +697,11 @@ over an ordered list of layers (up to 4), the top one writable (myfs; a
 filesystem in memory later), the rest read-only (EROFS, or the initrd's
 tar). `fs/sysdisk.zig` mounts one, at `/`, over the state volume and the
 image; `/var`, `/home`, `/root`, `/etc` and `/usr` are parts of one
-union. The VFS's walk and its cache of names are as they were: the
+union. Where the volume names a userland (Debian's), its top layer is
+that userland's tree on the volume, `/var/lib/myos/userlands/<name>`, a
+directory as a filesystem of its own (`fs/subtree.zig`), and the
+volume's `/root` and `/home` are mounted over it
+([architecture](architecture.md#boot)). The VFS's walk and its cache of names are as they were: the
 overlay answers `Fs.what` with the merged result, so a name only the
 image has is asked of two layers once and is one look in the cache
 after. The list of layers is a list (not "the lower one"), and a

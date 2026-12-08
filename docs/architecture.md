@@ -75,15 +75,37 @@ place when the command line names them (`root=`, `state=`:
 `/usr/lib/myos/init` (`init_path` in `src/main.zig`: a path no package of
 Debian's has, so a tree laid over the image cannot change it; `/sbin/init`
 is a name for it), which starts the shell, and its boot thread retires
-(`thread.retire`): there is no idle thread.
+(`thread.retire`): there is no idle thread. `init`'s arguments are the
+words after `--` on the command line, as Linux gives init them.
+
+**A userland laid over the root.** A distribution on the machine is a
+tree of its own on the state volume, `/var/lib/myos/userlands/<name>`,
+and the volume names the one laid over the root with the symbolic link
+`/var/lib/myos/userland` (target `userlands/<name>`); `userland=<name>`
+on the command line names one in its place (made, empty, where it is
+not there). With one named, the kernel lays that tree over the image
+instead of the volume's root (`fs/subtree.zig`: a directory of a
+filesystem as one of its own), so everything written goes into the tree,
+and a userland is taken away by deleting its directory, or another put
+beside it, with nothing else on the volume moved. The volume's `/root`
+and `/home` are mounted over the tree's, so the homes are the same files
+with or without a userland. The rest of the volume's root, MyOS's own
+state when no userland is named (what was written to `/etc`, `/var` and
+the rest, the link itself), is not seen while one is: nothing the kernel
+or `init` writes is expected in both (the seed's marker is the tree's
+own). With no userland named, the volume's root is laid over the image,
+and the prompt is MyOS's own.
 
 When the boot loader brought a second module, `seed.tar` (Debian's first
 tree: [development](development.md#the-seed-debians-first-tree)), the
 kernel offers it, after the disks, as the read-only block device
-`/dev/seed` (`src/kernel/block/seed.zig`), and `init`, before the first
-shell, runs MyOS's `seed` (`/usr/lib/myos/seed`, `app/bin/seed.zig`, a
-static program that needs no C library). It unpacks the archive onto
-`/`, which is the state volume over the image, with owners, modes (the
+`/dev/seed` (`src/kernel/block/seed.zig`). Only when its command line
+asks for it (`-- seed`: CI's image with the seed, which also names the
+userland, `userland=debian`) does `init`, before the first shell, run
+MyOS's `seed` (`/usr/lib/myos/seed`, `app/bin/seed.zig`, a static
+program that needs no C library); a release's image has no seed and no
+such word, and comes to MyOS's prompt. `seed` unpacks the archive onto
+`/`, which is the userland tree over the image, with owners, modes (the
 setuid, setgid and sticky bits too), hard and symbolic links and times
 (`app/untar.zig`: ustar, GNU's long names and pax's headers; nothing made
 through a symbolic link, no name with `..`, no device nodes, nothing
@@ -279,7 +301,8 @@ Read: `src/kernel/vfs.zig`, and for each part:
 - what volumes on disks share (the table of mounted volumes, the page cache
   as a partition's blocks): `fs/blockfs.zig`;
 - the system on the disk: `fs/sysdisk.zig`, and the state laid over the
-  image: `fs/overlay.zig`;
+  image: `fs/overlay.zig`, with a userland's tree as a filesystem of its
+  own: `fs/subtree.zig`;
 - what a descriptor can refer to besides a file (the console, a pipe, a
   device): `src/kernel/open_file.zig`, `pipe.zig`;
 - the text files of `/proc`: `procfs.zig`;
@@ -369,7 +392,9 @@ finds the layout it has.
 | `/usr/sbin` | The system's programs, as Debian puts them; in the image only `init`, a link to MyOS's |
 | `/usr/lib/myos/init` | MyOS's `init`, which the kernel starts by this path (no package of Debian's has it); `/sbin/init` and `/usr/bin/init` are links to it |
 | `/usr/lib/myos/seed` | MyOS's `seed`, which `init` runs to unpack Debian's first tree at the first boot ([boot](#boot)) |
-| `/var/lib/myos/seeded` | Written once the seed is unpacked and on the disk: a boot that finds it unpacks nothing |
+| `/var/lib/myos/seeded` | In Debian's tree: written once the seed is unpacked and on the disk; a boot that finds it unpacks nothing |
+| `/var/lib/myos/userlands/<name>` | On the state volume, seen with no userland laid over the root: a userland's tree ([boot](#boot)) |
+| `/var/lib/myos/userland` | On the state volume, the same: a link to `userlands/<name>`, the userland laid over the root at boot |
 | `/usr/lib`, `/usr/lib/x86_64-linux-gnu` | Libraries; glibc's in the second, where Debian puts them, with its loader |
 | `/usr/lib64` | The loader's name programs ask for (`ld-linux-x86-64.so.2`), a link into `/usr/lib/x86_64-linux-gnu` |
 | `/bin`, `/sbin`, `/lib`, `/lib64` | Links to `usr/bin`, `usr/sbin`, `usr/lib` and `usr/lib64` |

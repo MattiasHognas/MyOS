@@ -66,6 +66,21 @@ A decision that is changed is changed here too, with the date and why.
   Debian's repository it has to run Debian's maintainer scripts, which
   need nearly the same essential set) and over a smaller base such as
   Alpine's (musl, where much that is prebuilt expects glibc).
+  - Where the tree is (decided 2026-12-08, with PROG-9): at
+    `/var/lib/myos/userlands/<name>` on the state volume (a place of
+    FHS's, so no top-level directory of MyOS's own is seen at `/`;
+    reached from MyOS's own prompt, where an install unpacks into it
+    and a removal deletes it), named for laying over the root by the
+    volume's link `/var/lib/myos/userland` -> `userlands/<name>`, or
+    by `userland=<name>` on the command line (CI's image). The tree is
+    the overlay's writable layer in place of the volume's root, so all
+    a userland writes is in it; the volume's `/root` and `/home` are
+    mounted over it, so the homes outlive it. Chosen over the volume's
+    root with the tree as a layer below it (what `apt` writes would
+    land outside the tree, and it could not be taken away whole), and
+    over the tree at the volume's top (seen as a directory at `/` with
+    no userland). `init` unpacks the seed only when the command line
+    asks (`-- seed`).
 - **Version 0.2 once MyOS installs onto a disk and Debian's packages
   install and run** (decided 2026-12-08, the install onto a disk and
   from the prompt added the same day): the ISO (PROG-10) boots with an

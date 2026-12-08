@@ -12,6 +12,24 @@
 //!                       of the image's, what is made or changed goes to
 //!                       it, and a name of the image taken away is a
 //!                       whiteout on it. The image is never written.
+//!   userland=<name>     the userland tree of the state volume laid over
+//!                       the image in its place (below), whatever the
+//!                       volume names; made, empty, if it is not there.
+//!
+//! **Userlands.** A distribution installed on the machine (Debian's tree,
+//! `app/bin/seed.zig`) is a tree of its own on the state volume, at
+//! `/var/lib/myos/userlands/<name>`, and the volume names the one laid
+//! over the root with the symbolic link `/var/lib/myos/userland`, whose
+//! target is `userlands/<name>`. With one named, what is laid over the
+//! image is that tree (`subtree.zig`), not the volume's root: what is
+//! made or changed goes into the tree, so a userland is taken away by
+//! deleting its directory, and another is put beside it, with nothing
+//! else moved. The volume's own `/root` and `/home` are mounted over
+//! the tree's (made if they are not there), so the homes are the same
+//! files whichever userland is laid over, or none. The rest of the
+//! volume's root (MyOS's own state when no userland is named) is not
+//! seen while one is. With none named, or a link of another shape, the
+//! volume's root is laid over the image, as it always was.
 //!
 //! A partition is named by its label in the partition table
 //! (`LABEL=root`) or as the block layer names it (`nvme0n1p2`,
@@ -27,30 +45,36 @@ const disks = @import("../block/disks.zig");
 const erofsfs = @import("erofsfs.zig");
 const myfsfs = @import("myfsfs.zig");
 const overlay = @import("overlay.zig");
+const subtree = @import("subtree.zig");
 const heap = @import("../heap.zig");
 const Mutex = @import("../sync/mutex.zig").Mutex;
 
 const log = std.log.scoped(.boot);
 
 /// The value of `key=` in the command line `line` (words apart by
-/// spaces), or null.
+/// spaces, up to a `--`: the words after it are init's), or null.
 pub fn option(line: []const u8, comptime key: []const u8) ?[]const u8 {
     var words = std.mem.tokenizeScalar(u8, line, ' ');
     while (words.next()) |w| {
+        if (std.mem.eql(u8, w, "--")) return null;
         if (std.mem.startsWith(u8, w, key ++ "=") and w.len > key.len + 1) return w[key.len + 1 ..];
     }
     return null;
 }
 
-/// What `use` did.
-pub const Used = struct { root: bool = false, state: bool = false };
+/// What `use` did: the image as the root, the state over it, and the
+/// userland tree of the state laid over in the volume's root's place.
+pub const Used = struct { root: bool = false, state: bool = false, userland: bool = false };
 
 /// Use the partitions the command line `line` names. Once, at boot,
 /// before the first program.
 pub fn use(line: []const u8) Used {
     var used: Used = .{};
     if (option(line, "root")) |what| used.root = useRoot(what);
-    if (option(line, "state")) |what| used.state = useState(what);
+    if (option(line, "state")) |what| {
+        used.state = useState(what, option(line, "userland"));
+        used.userland = used.state and userland_laid;
+    }
     return used;
 }
 
@@ -77,7 +101,7 @@ var over_fs: vfs.Fs = undefined;
 var over_lock: Mutex = .{};
 var over_files_lock: Mutex = .{};
 
-fn useState(what: []const u8) bool {
+fn useState(what: []const u8, userland_word: ?[]const u8) bool {
     const dev = disks.find(what) orelse {
         log.info("state={s}: no such partition; nothing written is kept", .{what});
         return false;
@@ -86,21 +110,146 @@ fn useState(what: []const u8) bool {
         log.warn("state={s}: {s}; nothing written is kept", .{ what, @errorName(e) });
         return false;
     };
-    if (!layOver()) {
+    const top = userlandOf(userland_word);
+    if (!layOver(top)) {
         log.warn("state={s}: no memory to lay it over the root; nothing written is kept", .{what});
         return false;
     }
-    log.info("{s}: the system's state, over the whole tree", .{dev.name});
+    if (userland_laid) {
+        log.info("{s}: the userland {s} ({s}), over the whole tree", .{ dev.name, userland_name[0..userland_name_len], userland_path[0..userland_path_len] });
+        mountHomes();
+    } else log.info("{s}: the system's state, over the whole tree", .{dev.name});
     return true;
 }
 
-/// The state laid over the root as it is now: the overlay of the two
-/// mounted at `/` in its place.
-noinline fn layOver() bool {
+/// The state laid over the root as it is now: the overlay of `top` (the
+/// state volume, or its userland tree) and the root mounted at `/` in
+/// its place.
+noinline fn layOver(top: *const vfs.Fs) bool {
     root_fs = vfs.rootFs() orelse return false;
-    if (!overlay.make(heap.allocator, &.{ &state_fs, &root_fs }, .{ .changes = mutexLock(&over_lock), .files = mutexLock(&over_files_lock) }, &over_fs)) return false;
+    if (!overlay.make(heap.allocator, &.{ top, &root_fs }, .{ .changes = mutexLock(&over_lock), .files = mutexLock(&over_files_lock) }, &over_fs)) return false;
     vfs.mountRoot(over_fs);
     return true;
+}
+
+// ---------------------------------------------------------------------
+// The userland laid over the root
+
+/// Where the userland trees are on the state volume, and the link that
+/// names the one laid over the root.
+pub const USERLANDS = "/var/lib/myos/userlands";
+pub const USERLAND_LINK = "/var/lib/myos/userland";
+/// The longest name of a userland.
+pub const NAME_MAX = 64;
+
+/// The userland laid over the root (`userland_laid`): its name, its
+/// tree's path on the volume (which the subtree keeps), and the tree as a
+/// filesystem. Not locals, for the same reason as the volume's.
+var userland_laid = false;
+var userland_name: [NAME_MAX]u8 = undefined;
+var userland_name_len: usize = 0;
+var userland_path: [USERLANDS.len + 1 + NAME_MAX]u8 = undefined;
+var userland_path_len: usize = 0;
+var tree_fs: vfs.Fs = undefined;
+/// The volume's `/root` and `/home`, mounted over the tree's.
+var home_fs: [2]vfs.Fs = undefined;
+const HOMES = [_]struct { path: []const u8, mode: u16 }{ .{ .path = "/root", .mode = 0o700 }, .{ .path = "/home", .mode = 0o755 } };
+
+/// A userland's name: a directory's name, no more (no `/`, not `.` or
+/// `..`), of `NAME_MAX` bytes at most.
+pub fn isUserlandName(name: []const u8) bool {
+    if (name.len == 0 or name.len > NAME_MAX) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    return std.mem.indexOfAny(u8, name, "/\x00") == null;
+}
+
+/// The name of the userland the link's target `target` names
+/// (`userlands/<name>`), or null.
+pub fn userlandOfLink(target: []const u8) ?[]const u8 {
+    const head = "userlands/";
+    if (!std.mem.startsWith(u8, target, head)) return null;
+    const name = target[head.len..];
+    return if (isUserlandName(name)) name else null;
+}
+
+/// What is laid over the image: the userland tree the command line
+/// (`word`) or else the volume's link names, made if it is not there;
+/// the volume's root if none is named, or it cannot be had.
+noinline fn userlandOf(word: ?[]const u8) *const vfs.Fs {
+    var target: [USERLANDS.len + NAME_MAX]u8 = undefined;
+    const name = if (word) |w| w else blk: {
+        const read = state_fs.readlink orelse return &state_fs;
+        const n = read(state_fs.ctx, USERLAND_LINK, &target) orelse return &state_fs;
+        if (n > target.len) {
+            log.warn("{s}: its target is too long; the volume's root is laid over the image", .{USERLAND_LINK});
+            return &state_fs;
+        }
+        break :blk userlandOfLink(target[0..n]) orelse {
+            log.warn("{s} -> {s}: not userlands/<name>; the volume's root is laid over the image", .{ USERLAND_LINK, target[0..n] });
+            return &state_fs;
+        };
+    };
+    if (!isUserlandName(name)) {
+        log.warn("userland={s}: not a name; the volume's root is laid over the image", .{name});
+        return &state_fs;
+    }
+    @memcpy(userland_name[0..name.len], name);
+    userland_name_len = name.len;
+    const path = std.fmt.bufPrint(&userland_path, USERLANDS ++ "/{s}", .{name}) catch unreachable;
+    userland_path_len = path.len;
+    if (!madeDirs(path)) return &state_fs;
+    if (!subtree.make(heap.allocator, &state_fs, path, &tree_fs)) {
+        log.warn("userland {s}: no memory; the volume's root is laid over the image", .{name});
+        return &state_fs;
+    }
+    userland_laid = true;
+    return &tree_fs;
+}
+
+/// Every directory of `path` (absolute, plain) on the state volume, made
+/// where it is not there yet (mode 0755, user 0's); false, said in the
+/// log, if one cannot be.
+fn madeDirs(path: []const u8) bool {
+    const mk = state_fs.mkdir orelse return false;
+    var at: usize = 1;
+    while (at <= path.len) {
+        const end = std.mem.indexOfScalarPos(u8, path, at, '/') orelse path.len;
+        const dir = path[0..end];
+        if (!isDirOnState(dir)) mk(state_fs.ctx, dir) catch |e| {
+            log.warn("{s} on the state volume: {s}; the volume's root is laid over the image", .{ dir, @errorName(e) });
+            return false;
+        };
+        at = end + 1;
+    }
+    return true;
+}
+
+fn isDirOnState(path: []const u8) bool {
+    const f = state_fs.is_dir orelse return false;
+    return f(state_fs.ctx, path);
+}
+
+/// The volume's `/root` and `/home` mounted over the userland's (made on
+/// the volume, with Debian's modes, where they are not there yet).
+noinline fn mountHomes() void {
+    for (HOMES, &home_fs) |h, *fs| {
+        if (!isDirOnState(h.path)) {
+            const mk = state_fs.mkdir orelse return;
+            mk(state_fs.ctx, h.path) catch |e| {
+                log.warn("{s} on the state volume: {s}; the userland's own is seen", .{ h.path, @errorName(e) });
+                continue;
+            };
+            if (state_fs.set_mode) |set| set(state_fs.ctx, h.path, h.mode) catch {};
+        }
+        if (!subtree.make(heap.allocator, &state_fs, h.path, fs)) {
+            log.warn("{s}: no memory; the userland's own is seen", .{h.path});
+            continue;
+        }
+        vfs.mount(h.path, fs.*) catch {
+            log.warn("{s}: no room for one more mount; the userland's own is seen", .{h.path});
+            subtree.destroy(fs.*);
+        };
+    }
 }
 
 /// `m` as one of an overlay's locks (`overlay.Lock`).

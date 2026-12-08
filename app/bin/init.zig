@@ -4,10 +4,16 @@
 //! again whenever it ends, and collects the exit status of every orphan
 //! the kernel hands it, so none stays a zombie.
 //!
-//! Before the first shell, when the kernel has a seed (`/dev/seed`), it
-//! runs MyOS's `seed` (`/usr/lib/myos/seed`), which unpacks Debian's
-//! first tree onto the state volume at the first boot and finds it there
-//! at the others, and waits for it.
+//! Its arguments are the words after `--` on the kernel's command line
+//! (`src/main.zig`, as Linux gives init the words it does not know). With
+//! `seed` among them (CI's image with Debian's first tree beside it,
+//! whose command line also names the userland `debian`), and the kernel
+//! having a seed (`/dev/seed`), it runs MyOS's `seed`
+//! (`/usr/lib/myos/seed`) before the first shell and waits for it: that
+//! unpacks Debian's first tree into the userland tree laid over the root
+//! at the first boot, and finds it there at the others. Without the word
+//! nothing is unpacked, whatever the kernel has, and the shell is MyOS's
+//! own (a release's image has neither).
 //!
 //! The environment it starts the shell with is its own defaults with
 //! `/etc/environment` over them (`env_file.zig`), read again each time
@@ -16,7 +22,8 @@
 //! shell (`-sh`), so it reads `/etc/profile` and `~/.profile` itself.
 //!
 //! `init --restarts N` (for tests) starts the shell again only N times,
-//! and then ends with the last shell's status.
+//! and then ends with the last shell's status. Another word is said on
+//! the console and passed over.
 
 const std = @import("std");
 const u = @import("util");
@@ -105,10 +112,11 @@ fn startShell() usize {
 
 const SEED = "/usr/lib/myos/seed";
 
-/// Debian's first tree, when the kernel has a seed (`/dev/seed`): MyOS's
-/// `seed` unpacks it onto the state volume, or finds it there from an
-/// earlier boot, and gives its memory back. Before the shell, and before
-/// anything of Debian's runs; waited for.
+/// Debian's first tree, when asked for (`seed`) and the kernel has a seed
+/// (`/dev/seed`): MyOS's `seed` unpacks it onto the root (the userland
+/// tree laid over it), or finds it there from an earlier boot, and gives
+/// its memory back. Before the shell, and before anything of Debian's
+/// runs; waited for.
 fn unpackSeed() void {
     var st: u.Stat = undefined;
     if (u.isErr(u.stat("/dev/seed", &st))) return;
@@ -137,8 +145,18 @@ fn pause(seconds: u64) void {
 pub fn main(init: std.process.Init.Minimal) u8 {
     const args = init.args.vector;
     var restarts_left: ?u64 = null;
-    if (args.len == 3 and u.eql(u.span(args[1]), "--restarts")) restarts_left = std.fmt.parseInt(u64, u.span(args[2]), 10) catch null;
-    unpackSeed();
+    var seed = false;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = u.span(args[i]);
+        if (u.eql(arg, "--restarts") and i + 1 < args.len) {
+            i += 1;
+            restarts_left = std.fmt.parseInt(u64, u.span(args[i]), 10) catch null;
+        } else if (u.eql(arg, "seed")) {
+            seed = true;
+        } else u.print(2, "init: {s}: not a word init knows; passed over\n", .{arg});
+    }
+    if (seed) unpackSeed();
     var shell = startShell();
     var quick_ends: u32 = 0;
     var started = now();

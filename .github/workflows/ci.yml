@@ -55,6 +55,9 @@ jobs:
     # (Warm, a few seconds of lookups. Cold, QEMU takes several minutes to
     # build, and kcov and the fixtures a few each.)
     timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read # the seed: an artifact of the "Seed" workflow's run
     steps:
       - uses: actions/checkout@v7
 
@@ -199,11 +202,14 @@ jobs:
           path: ${{ runner.temp }}/debs
           key: ${{ steps.cached.outputs.debs-key }}
 
-      # The seed is fetched from the release the "Seed" workflow published
-      # (.github/workflows/seed.yml), by the checksum tools/seed/seed.sha256
-      # pins, never made here. With none pinned there is nothing to keep.
+      # The seed is fetched from the newest artifact the "Seed" workflow
+      # kept from a run on main (.github/workflows/seed.yml), by the
+      # checksum tools/seed/seed.sha256 pins, never made here; then kept
+      # in the cache below. With none pinned there is nothing to keep.
       - name: Fetch the seed
         if: steps.cached.outputs.seed-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: scripts/fetch-seed.sh
 
       - name: Save the seed

@@ -1237,27 +1237,28 @@ Next free id: PROG-22
     over the root: not into the top of the volume, where a second
     userland, or this one taken away, would have no place.
   - Built 2026-12-08 ([architecture](architecture.md#boot),
-    [development](development.md#the-seed-debians-first-tree)): `/dev/seed`
-    and the memory given back, `seed` run by `init`, the "Seed" workflow
-    that makes and publishes it, `scripts/fetch-seed.sh`, and the QEMU
-    scenario `seed`, which passed with a stand-in of 17 of its packages
-    (`dash` and `dpkg --version` ran from the unpacked tree). Left: the
-    seed kept by the workflow where CI's jobs alone fetch it (not a
-    release: the publish job goes, and `scripts/fetch-seed.sh` with a
-    host's own build takes it from the workflow's run), its checksum
-    and packages committed (`tools/seed/seed.sha256`,
-    `tools/seed/packages.txt`), `MYOS_SEED_REQUIRED=1` set in CI's QEMU
-    jobs then, the scenario passing on it, and its size written down
-    (the first one made: 69 packages, 71 MiB packed); the tree it is
-    unpacked into named, and that tree laid over the root; `init`
-    unpacking by itself only where the image says so (CI's), a
-    release's coming to the prompt. The scenario holds the
-    kernel stack to the suites' limit; its second boot reaches 11.4 KiB
-    of the 12 with a stand-in seed (FS-31 has what is left to take).
-    Also left: the unpacker's host test leaves directories without
-    write and search permission under `.zig-cache/tmp` (`root/d`,
-    `root/e`), which `rm -r` and `git worktree remove` then refuse: it
-    gives them their modes back before it ends.
+    [development](development.md#the-seed-debians-first-tree),
+    [decisions](decisions.md)): `/dev/seed` and the memory given back;
+    the userland tree `/var/lib/myos/userlands/debian` on the state
+    volume laid over the root (named by the volume's link
+    `/var/lib/myos/userland` or by `userland=debian`), with the volume's
+    `/root` and `/home` mounted over it; `seed` run by `init` only when
+    the command line asks (`-- seed`, CI's image); the "Seed" workflow,
+    which keeps the seed as an artifact and publishes nothing;
+    `scripts/fetch-seed.sh`, which takes it from there with `gh`; and
+    the QEMU scenario `seed` in three boots (unpacked; without the
+    words, MyOS's prompt and nothing unpacked; the volume's link), which
+    passed with a stand-in of 35 of its packages. Its boots hold the
+    kernel stack to the suites' limit: 11.3 KiB of the 12 at most with
+    the stand-in (FS-31 has what is left to take). Left: the "Seed"
+    workflow started by hand on `main` once this is there, its
+    checksum and packages committed (`tools/seed/seed.sha256`,
+    `tools/seed/packages.txt`) with `MYOS_SEED_REQUIRED=1` set in CI's
+    QEMU jobs, the scenario passing on it, and its size, packed and
+    unpacked, written down (the first one made on a pull request: 69
+    packages, 71 MiB packed). Device nodes in the archive are not made
+    (`app/untar.zig` counts them); making them once myfs keeps them is
+    FS-53's.
   - *Done when*: a QEMU case boots with an empty state
     volume, finds Debian's tree in place after it, in its own named
     tree laid over the root, starts `dash` and `dpkg --version` from
@@ -1306,23 +1307,28 @@ Next free id: PROG-22
   `snapshot.debian.org` over HTTP (the image's own programs have no
   TLS, and need none for this: the list has each package's SHA-256,
   and a package that does not match is refused), unpacks them into a
-  tree of their own on the state volume (`ar`, and `tar` under `xz` or
+  tree of their own on the state volume, `/var/lib/myos/userlands/debian`
+  as MyOS's prompt sees it (`ar`, and `tar` under `xz` or
   `zstd`: Zig's library has both decoders), and then has Debian's own
   `dpkg` in that tree install every one of them again and configure
   it, as `debootstrap` does, so the database and every maintainer
   script are `dpkg`'s own work and nothing is taken on trust from our
-  unpacking. That tree is then what is laid over the root, at once and
-  at every boot after.
+  unpacking. That tree is then what is laid over the root, at every
+  boot after, by the volume's link `/var/lib/myos/userland` ->
+  `userlands/debian`, made last (PROG-9 built how the kernel lays a
+  named tree over the root: `src/kernel/fs/sysdisk.zig`).
   - Decided 2026-12-08 ([decisions](decisions.md)): from Debian's
     archive, not from a release of mine (which would need TLS in the
     image, and would make me the one who distributes Debian's
     programs, with their sources owed beside them); one userland
     laid over the root at a time for now, each in a tree of its own,
     so a second beside it is VIEW-5's work and no change on the disk.
-  - To decide here: how the tree is laid over the root while the
-    prompt that asked is still running from the image (at once, or at
-    the next boot); what is said and left behind when the network
-    fails halfway.
+  - To decide here: whether the tree is also laid over the root at
+    once, while the prompt that asked is still running from the image
+    (the kernel lays it at boot only; the link makes it the next
+    boot's), and how `dpkg` runs in the tree before then (`chroot`
+    into it, which needs `/dev` and `/proc` there: FS-53); what is
+    said and left behind when the network fails halfway.
   - *Needs* PROG-9 (the list, the named tree), PROG-1 (`dpkg` runs).
     *Done when*: a QEMU case boots the image with an empty state
     volume and the network, a served copy of the pinned packages
@@ -1334,7 +1340,13 @@ Next free id: PROG-22
   like) takes the named tree off the root and deletes it, and the next
   prompt is MyOS's own again, with the state's other files (a home
   directory, what is not the userland's) as they were. Says what it
-  will delete and asks before it does.
+  will delete and asks before it does. With the layout PROG-9 built:
+  the volume's link `/var/lib/myos/userland` removed, and
+  `/var/lib/myos/userlands/debian` deleted, both from MyOS's own
+  prompt, which sees the volume's root (under Debian the link is not
+  seen: so either from the next boot, or a way to reach the volume's
+  root from under the tree, to decide here); `/root` and `/home` are
+  the volume's and stay.
   - *Needs* PROG-19. *Done when*: a QEMU case installs, removes,
     comes to MyOS's prompt with the volume's free space back, and
     installs again.

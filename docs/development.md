@@ -118,7 +118,7 @@ scripts/run-qemu.sh   # boots into the shell; try "ls /usr/bin", or "exit"
 | `zig build test-qemu` | Package a test ISO and run the QEMU scenarios (listed in [testing](testing.md#qemu-integration-test-scenarios)). |
 | `zig build test` | Host tests, the model checks, the stack frame and syscall dispatch checks and QEMU scenarios. |
 | `zig build coverage` | Host tests under kcov; report in `zig-out/coverage/`. |
-| `scripts/fetch-seed.sh` | Fetch the seed (Debian's first tree, [below](#the-seed-debians-first-tree)) into `zig-out/seed/seed.tar` from its release and check it against `tools/seed/seed.sha256`; does nothing when it is there, or when none is pinned. `scripts/build.sh --package-test` then also makes `zig-out/test/os-seed.iso`, which the QEMU scenario `seed` boots. |
+| `scripts/fetch-seed.sh` | Fetch the seed (Debian's first tree, [below](#the-seed-debians-first-tree)) into `zig-out/seed/seed.tar` from the "Seed" workflow's artifact (with `gh`) and check it against `tools/seed/seed.sha256`; does nothing when it is there, or when none is pinned; says what to do when there is none to fetch. `scripts/build.sh --package-test` then also makes `zig-out/test/os-seed.iso`, which the QEMU scenario `seed` boots. |
 | `tools/add-glibc/test.sh` | Build a release image, add the C library to it with `tools/add-glibc/add-glibc.sh` and boot both: a dynamically linked program must run in the second only. |
 | `tools/bench/run.sh [--cpus N] [--save]` | The benchmark (`tools/bench/bench.zig`) in a Linux guest (the host's kernel, with and without mitigations) and a MyOS guest under the same QEMU and KVM; prints the medians side by side. `--save` keeps them in `tools/bench/results/<commit>.csv`; every run is compared with the newest kept results for the same CPU count and names what is more than 10% worse, as MyOS / Linux (a commit that changes speed keeps its results, so the next one is compared with it). The results say what MyOS ran with (ReleaseSafe, UMIP, SMEP, SMAP, guard pages, user-copy checks, KASLR). It also measures storage on an NVMe disk both guests get alike ([below](#storage-against-linux)). Needs KVM. |
 
@@ -981,7 +981,7 @@ a binary of its own (`driver_load`), the system calls (`syscall`, `uaccess`), th
 | `VERSION` | `<major>.<minor>` of the next release (see [releases](#releases)) |
 | `linker.ld`, `limine.conf` | Kernel link layout (a position-independent executable linked at 0xffffffff80000000) and boot menu, which turns on KASLR |
 | `.github/workflows/ci.yml`, `.github/actions/tools/` | CI, and the keys of its tool caches (see [testing](testing.md#ci)) |
-| `.github/workflows/seed.yml` | The workflow that makes and publishes the seed ([below](#the-seed-debians-first-tree)) |
+| `.github/workflows/seed.yml` | The workflow that makes the seed and keeps it as an artifact for CI ([below](#the-seed-debians-first-tree)) |
 
 How the parts work together, the boot order and the layout of the address
 space are in [architecture](architecture.md).
@@ -1130,14 +1130,19 @@ Nothing is tagged by hand.
 
 ### The seed, Debian's first tree
 
-The image holds nothing of Debian's. Debian's tree comes from the seed:
-the smallest tree `apt` runs in (`mmdebstrap`'s `apt` variant: the
-packages marked Essential, what they need, and `apt`) of Debian 13
-"trixie" for amd64, as a plain tar archive, which the boot loader puts in
-memory beside the image (a module, `seed.tar`, as the initrd is) and
-MyOS's `seed` unpacks onto an empty state volume at the first boot
+The image holds nothing of Debian's, and neither does a release. The
+seed is what CI's cases run Debian on: the smallest tree `apt` runs in
+(`mmdebstrap`'s `apt` variant: the packages marked Essential, what they
+need, and `apt`) of Debian 13 "trixie" for amd64, as a plain tar
+archive, which the boot loader puts in memory beside the test image (a
+module, `seed.tar`, as the initrd is). That image's command line names
+the userland (`userland=debian`) and asks `init` to unpack it
+(`-- seed`); MyOS's `seed` then unpacks it at the first boot into the
+userland tree `/var/lib/myos/userlands/debian` of an empty state volume,
+which the kernel has laid over the root
 ([architecture](architecture.md#boot)). From then on the tree is dpkg's
-and apt's.
+and apt's. An image without those words comes to MyOS's own prompt and
+unpacks nothing, whatever the boot loader brought.
 
 - **Made** by `tools/seed/make.sh` with `mmdebstrap`, from the archive as
   `snapshot.debian.org` kept it at one moment (20261120T000000Z, as
@@ -1146,30 +1151,49 @@ and apt's.
   without manuals, documentation other than the copyright files and
   translations (dpkg's `path-exclude`, kept in the tree, so later
   installs leave them out too). Only the "Seed" workflow
-  (`.github/workflows/seed.yml`) runs it: on a pull request that changes
-  the script it makes the seed and shows its checksum and packages; on
-  `main`, started by hand, it also
-  publishes it, as the pre-release `seed-<the first 12 digits of its
-  SHA-256>` with `seed.tar.zst` (compressed for the download),
-  `packages.txt` and `SHA256SUMS`.
+  (`.github/workflows/seed.yml`) runs it, on a pull request that changes
+  the script and when started by hand. It is not published: the
+  workflow keeps what it made as its run's artifact `seed-<the first 12
+  digits of its SHA-256>` (`seed.tar.zst`, compressed for the download,
+  `packages.txt` and `SHA256SUMS`) for 90 days, the most GitHub keeps
+  one for a public repository, and its summary shows the checksum and
+  the packages. The workflow needs no permission but to read the
+  repository.
 - **Pinned** by its SHA-256 in `tools/seed/seed.sha256`, with its
   packages and their versions in `tools/seed/packages.txt`: both are
-  copied from the workflow's summary by a commit. A seed made again that
-  differs by a byte changes nothing until that commit.
+  copied from the summary of a run on `main` by a commit. A seed made
+  again that differs by a byte changes nothing until that commit.
 - **Fetched** by `scripts/fetch-seed.sh` into `zig-out/seed/seed.tar` and
-  checked against the pinned checksum, on any host (no `mmdebstrap`, no
-  container), CI's build jobs too (they keep it in a cache keyed on the
-  checksum). `scripts/build.sh --package-test` then makes
+  checked against the pinned checksum: from the newest artifact of that
+  name made on `main` that is not expired, with GitHub's `gh` (logged
+  in, or `GH_TOKEN` set). In CI the setup job does it (with the job's
+  token and `actions: read`) when its cache, keyed on the checksum, does
+  not have the seed, and saves it there; the other jobs restore it from
+  the cache. `scripts/build.sh --package-test` then makes
   `zig-out/test/os-seed.iso` beside the test image, which the QEMU
   scenario `seed` boots ([testing](testing.md)); without a seed there is
-  no such image and the scenario is skipped. `MYOS_SEED=<archive>` makes
-  it with another tar archive, a stand-in to try the scenario with.
-- **Its size**: not measured yet, as no seed has been published.
+  no such image and the scenario is skipped (a failure with
+  `MYOS_SEED_REQUIRED=1`). `MYOS_SEED=<archive>` makes it with another
+  tar archive, a stand-in to try the scenario with; on a host without
+  `gh`, `tools/seed/make.sh` (which needs `mmdebstrap`) makes the real
+  one.
+- **When it is gone.** The artifact lasts 90 days and the cache is
+  dropped after a week without use, so both can be gone; `fetch-seed.sh`
+  then fails (with `MYOS_SEED_REQUIRED=1`) and says what to do: start
+  "Seed" by hand on `main` (Actions, Seed, Run workflow), which makes it
+  again from the pinned snapshot; if the checksum in its summary is the
+  pinned one, nothing else is to be done, and if it differs, the new
+  checksum and `packages.txt` are pinned by a commit.
+- **Its size**: not measured yet, as no seed has been made on `main`.
   Written here, packed and unpacked, from the workflow's summary when it
   is pinned. A stand-in of 17 of its packages (`dash`, `dpkg`,
   `coreutils`, `libc6` and their libraries, `base-files`; 2026-12-08)
   was 49 MiB packed, 1,176 members; MyOS unpacked it in 32 to 40 s in
-  the `seed` scenario (QEMU without KVM, two CPUs), about 1.3 MiB/s.
+  the `seed` scenario (QEMU without KVM, two CPUs), about 1.3 MiB/s. A
+  second stand-in of 35 packages (those, with `util-linux`, `login`,
+  `tar`, `grep`, `sed` and their libraries; 67 MiB packed, 2,137
+  members), unpacked into the userland tree laid over the root: 1,631
+  files (63 MiB) in 31.8 s (2026-12-08).
 
 `seed ARCHIVE ROOT` (`zig-out/bin/bin-seed`, a static Linux program)
 unpacks an archive onto a directory the way the first boot does, on MyOS
