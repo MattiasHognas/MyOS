@@ -177,6 +177,44 @@ test "tar: a listing goes on where it stopped" {
     try testing.expectEqualStrings("x", tar.nextInDirectory(long, "", &off, &tiny).?.name);
 }
 
+test "tar: a file's inode number is where its data is in the archive, not in memory" {
+    const motd: [600]u8 = @splat('x');
+    const archive = build(&.{
+        .{ .name = "./etc/", .typ = '5' },
+        .{ .name = "./etc/motd", .data = &motd }, // two blocks of data
+        .{ .name = "./etc/empty" },
+        .{ .name = "./etc/link", .typ = '2', .link = "motd" },
+        .{ .name = "./etc/issue", .data = "hi" },
+    });
+    // Headers at blocks 0, 1, 4, 5, 6: the data after each.
+    var off: usize = 0;
+    var want = [_]u64{ 0, 0, 0, 0 };
+    var i: usize = 0;
+    while (tar.next(archive, &off)) |e| : (i += 1) {
+        if (!tar.isFile(e)) continue;
+        want[i - 1] = tar.inoOf(archive, e);
+    }
+    try expectEqual(@as(u64, 2), want[0]);
+    try expectEqual(@as(u64, 5), want[1]);
+    try expectEqual(@as(u64, 7), want[3]);
+    // A listing gives each file the number of the member it was found by;
+    // a link and a directory none (theirs are made of their paths).
+    var name_buf: [16]u8 = undefined;
+    off = 0;
+    const got = [_]u64{ want[0], want[1], 0, want[3] };
+    for (got) |ino| {
+        const e = tar.nextInDirectory(archive, "etc", &off, &name_buf) orelse return error.TestUnexpectedResult;
+        try expectEqual(ino, e.ino);
+    }
+    off = 0;
+    try expectEqual(@as(u64, 0), tar.nextInDirectory(archive, "", &off, &name_buf).?.ino);
+    // The same archive elsewhere in memory: the same numbers.
+    var moved: [archive_buf.len]u8 = undefined;
+    @memcpy(moved[0..archive.len], archive);
+    off = 0;
+    for (got) |ino| try expectEqual(ino, tar.nextInDirectory(moved[0..archive.len], "etc", &off, &name_buf).?.ino);
+}
+
 test "tar: the entry of a directory a name belongs to" {
     try testing.expectEqualStrings("bin", tar.childOf("bin/hello", "").?.name);
     try expect(!tar.childOf("bin/hello", "").?.exact and tar.childOf("bin", "").?.exact);

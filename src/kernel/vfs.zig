@@ -359,8 +359,13 @@ pub const Node = struct {
     ctx: usize,
     /// Operations implemented by the node's filesystem.
     ops: *const Ops,
-    /// Its inode number, for a filesystem that has numbers that stay the
-    /// same each time a file is looked up (one on a disk); 0: `ctx` is it.
+    /// Its inode number: the same each time the file is looked up and for
+    /// every name of it, for as long as it is. Given by its filesystem: one
+    /// on a disk has its own; one in memory gives them out in order
+    /// (`tmpfs.zig`, `nextIno`) or makes one of where the file is in its
+    /// medium (the image's: `tar.inoOf`), never of where it is in the
+    /// kernel's memory, which `stat` would tell every program. 0 only for
+    /// a node `stat` never sees (one the kernel makes for itself).
     ino: u64 = 0,
     /// The device number of the mount it was found in (`devOfSlot`),
     /// written by the VFS as it hands the node out; 0: a file of no mount
@@ -368,10 +373,23 @@ pub const Node = struct {
     dev: u32 = 0,
 };
 
-/// The file's inode number: what tells it from every other file.
+/// The file's inode number: what tells it from every other file of its
+/// mount (`Node.ino`). Never `Node.ctx`, which may be an address of the
+/// kernel's: a node without a number says 0, which `/test/inodes` looks
+/// for, not where the kernel is.
 pub fn inoOf(node: *const Node) u64 {
-    return if (node.ino != 0) node.ino else node.ctx;
+    return node.ino;
 }
+
+/// The next inode number for a file of no mount (a memory file's, on the
+/// anonymous device 0:1 `stat` gives them): given out in order, as
+/// Linux's `get_next_ino`, once when the file is made; never 0. One
+/// atomic add, on any CPU.
+pub fn nextIno() u64 {
+    return next_ino.fetchAdd(1, .monotonic);
+}
+
+var next_ino: std.atomic.Value(u64) = .init(1);
 
 /// The first minor of the anonymous device numbers the mounts are, a slot
 /// each (`devOfSlot`); those below are the kernel's own filesystems that

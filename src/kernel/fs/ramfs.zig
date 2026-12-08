@@ -52,6 +52,9 @@ pub fn RamFs(comptime Blocks: type) type {
         entries: std.ArrayListUnmanaged(Entry) = .empty,
         /// The `seq` the next entry gets.
         next_seq: u64 = 1,
+        /// The inode number the next file gets (`File.ino`): given out in
+        /// order, as Linux's tmpfs does; 1 would be the root's, as there.
+        next_ino: u64 = 2,
         /// Blocks all files hold together, and how many they may.
         blocks_used: usize = 0,
         blocks_max: usize,
@@ -81,6 +84,11 @@ pub fn RamFs(comptime Blocks: type) type {
             /// Its owner and group (`chown`), shared by its names.
             uid: u32 = 0,
             gid: u32 = 0,
+            /// Its inode number, shared by its names and kept for its
+            /// life: what `stat` and a listing give (not where it is in
+            /// memory, which would tell every program where the kernel
+            /// is). Never 0 for a file `create` made.
+            ino: u64 = 0,
         };
 
         const Entry = struct {
@@ -171,11 +179,12 @@ pub fn RamFs(comptime Blocks: type) type {
             if (path.len == 1 or self.find(path) != null) return error.Exists;
             try self.checkParent(path);
             const f = self.gpa.create(File) catch return error.NoSpace;
-            f.* = .{};
+            f.* = .{ .ino = self.next_ino };
             self.addEntry(path, f) catch |e| {
                 self.gpa.destroy(f);
                 return e;
             };
+            self.next_ino += 1;
             f.refs += 1;
             return f;
         }

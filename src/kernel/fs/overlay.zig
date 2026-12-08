@@ -356,8 +356,8 @@ fn handleOf(layer: usize, inner: u64) u64 {
 /// layer's as it is, a lower layer's with the layer's index in its top
 /// byte (as a handle's, `HANDLE_SHIFT`), so that no file of one layer has
 /// another's number. A lower layer's own numbers stay below 2^56 (EROFS's,
-/// a node's place; a node's address in memory, the initrd's, has the bits
-/// above the same for all). 0, no number, stays 0.
+/// a node's place; the initrd's, a block of its archive: `tar.inoOf`).
+/// 0, no number, stays 0.
 pub fn inoIn(layer: usize, ino: u64) u64 {
     if (layer == 0 or ino == 0) return ino;
     return (ino & INNER) | @as(u64, layer) << HANDLE_SHIFT;

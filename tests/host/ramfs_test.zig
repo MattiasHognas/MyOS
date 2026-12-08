@@ -360,3 +360,37 @@ test "ramfs: symbolic links and hard links" {
     try fs.unlink("/t");
     try fs.unlink("/h");
 }
+
+test "ramfs: inode numbers given in order, one for every name of a file, never reused" {
+    var fs = newFs();
+    defer fs.deinit();
+    try put(&fs, "/a", "");
+    try fs.mkdir("/d");
+    try put(&fs, "/d/b", "");
+    const a = fs.fileAt("/a").?.ino;
+    const b = fs.fileAt("/d/b").?.ino;
+    // Small, in order: no address of the files' memory.
+    try expectEqual(@as(u64, 2), a);
+    try expectEqual(@as(u64, 3), b);
+    // A second name: the same number, which a listing gives too.
+    const f = try fs.link("/a", "/d/c");
+    try expectEqual(a, f.ino);
+    var cookie: u64 = 0;
+    var name_buf: [8]u8 = undefined;
+    while (fs.next("/d", &cookie, &name_buf)) |e| {
+        const want = if (std.mem.eql(u8, e.name, "c")) a else b;
+        try expectEqual(want, e.file.?.ino);
+    }
+    // A rename keeps it; the first name gone, the second keeps it.
+    try fs.rename("/d/c", "/c");
+    try fs.unlink("/a");
+    try expectEqual(a, fs.fileAt("/c").?.ino);
+    // A file made after one is gone has a number of its own.
+    try fs.unlink("/c");
+    try put(&fs, "/a", "");
+    try expectEqual(@as(u64, 4), fs.fileAt("/a").?.ino);
+    // A file that could not be made takes no number.
+    try expectError(error.NotFound, fs.create("/nothing/x"));
+    try put(&fs, "/e", "");
+    try expectEqual(@as(u64, 5), fs.fileAt("/e").?.ino);
+}
