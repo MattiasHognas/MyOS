@@ -3696,7 +3696,7 @@ fn sysChildren(comptime dir: []const u8) []const ListEntry {
 }
 
 /// The entries of `/proc` and `/` that no filesystem holds.
-fn extraEntries(dir: []const u8) []const ListEntry {
+noinline fn extraEntries(dir: []const u8) []const ListEntry {
     const DIR = abi.DT.DIR;
     const REG = abi.DT.REG;
     if (std.mem.eql(u8, dir, "/")) return &.{ .{ .name = "proc", .type = DIR }, .{ .name = "dev", .type = DIR }, .{ .name = "sys", .type = DIR } };
@@ -3734,7 +3734,7 @@ fn extraEntries(dir: []const u8) []const ListEntry {
 
 /// The entry of the directory `dir` at `position`, which is moved past it;
 /// null at the end. Position 0 is the start.
-fn nextEntry(dir: []const u8, position: *u64, name_buf: []u8) ?ListEntry {
+noinline fn nextEntry(dir: []const u8, position: *u64, name_buf: []u8) ?ListEntry {
     // (A small frame: the filesystem is asked from here, and goes deep.)
     const extra = extraEntries(dir);
     var out: ListEntry = undefined;
