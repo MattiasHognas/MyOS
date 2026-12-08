@@ -34,13 +34,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # mmdebstrap, and the keys Debian's archive is signed with, from
+      # mmdebstrap, from
       # Ubuntu. apt tries a fetch again before giving up.
       - name: Install mmdebstrap
         run: |
           apt_opts=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30)
           sudo apt-get "${apt_opts[@]}" update
-          sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends mmdebstrap debian-archive-keyring zstd
+          sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends mmdebstrap zstd
 
       # As root: mmdebstrap's "root" mode (Ubuntu keeps users from making
       # namespaces of their own, which its other modes need).

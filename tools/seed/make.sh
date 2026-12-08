@@ -43,6 +43,20 @@ SOURCE_DATE_EPOCH="$(date -u -d "${SNAPSHOT:0:4}-${SNAPSHOT:4:2}-${SNAPSHOT:6:2}
 export SOURCE_DATE_EPOCH
 
 mirror="http://snapshot.debian.org/archive/debian/$SNAPSHOT"
+
+# The keys trixie is signed with, from Debian's own package of them at
+# that moment (the runner's Ubuntu has an older one, without them): the
+# package fetched, checked against the checksum here, and its keys
+# unpacked for apt to verify the archive with.
+KEYRING_DEB=pool/main/d/debian-archive-keyring/debian-archive-keyring_2025.1_all.deb
+KEYRING_SHA256=9ea7778e443144ca490668737a8ab22dd3e748bb99e805e22ec055abeb3c7fac
+keys="$(mktemp -d)"
+trap 'rm -rf "$keys"' EXIT
+curl -fsSL --retry 5 --retry-all-errors -o "$keys/keyring.deb" "$mirror/$KEYRING_DEB"
+echo "$KEYRING_SHA256  $keys/keyring.deb" | sha256sum -c --quiet -
+dpkg-deb -x "$keys/keyring.deb" "$keys/root"
+keyring="$keys/root/etc/apt/trusted.gpg.d"
+chmod -R a+rX "$keys"
 excludes=(
     --dpkgopt='path-exclude=/usr/share/man/*'
     --dpkgopt='path-exclude=/usr/share/info/*'
@@ -60,6 +74,7 @@ mmdebstrap \
     --architectures="$ARCH" \
     --format=tar \
     --skip=output/dev \
+    --keyring="$keyring" \
     --aptopt='Acquire::Check-Valid-Until "false"' \
     --aptopt='Acquire::Retries "5"' \
     "${excludes[@]}" \
