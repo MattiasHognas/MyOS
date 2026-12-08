@@ -238,34 +238,57 @@ reached is in the commit that moved it.
 
 ## Storage against Linux
 
-**Where it stands** (the newest full run: 2026-12-07, commit 19e5378,
-`tools/bench/results/19e5378.csv`; MyOS's time ÷ Linux's with one copy
-and with four). The machine was in use during that run and Linux's own
-times moved by up to twice between runs of that day, so these say where
-to look, not how far: a run on an idle machine is a task
-([roadmap](todo.md), FS-41), and this table is replaced by it. The
-sections after it are the history, oldest first within each part.
+**Where it stands** (the newest full run: 2026-12-08, commit 4e3db0f,
+`tools/bench/results/4e3db0f.csv`; MyOS's time ÷ Linux's with one copy
+and with four; Linux 7.3.8). Made on an idle machine, six runs one after
+another that day, between which Linux's own times moved by 1 to 3% (the
+cached `lookup`s by up to 10%). `seq_write` alone is not to be compared
+at this precision: one run of it on myfs gave 40 to 117 µs. The sections
+after the tables are the history, oldest first within each part.
 
 | Benchmark | myfs ÷ ext4, 1 copy | 4 copies | Task |
 | --- | --- | --- | --- |
-| `stat` | 2.3 | 0.4 | FS-55 |
-| `lookup` in a directory of 10 000 | 0.9 | 1.6 | FS-55 |
-| `tree_walk` (`getdents64` and `stat`) | 4.3 | – | FS-55 |
-| `rand_read`, cached | 1.4 | 2.5 | IO-1 |
-| `seq_read`, cached | 2.9 | 2.7 | IO-1 |
-| `seq_read_cold` | 1.3 | 2.4 | IO-2 |
-| `rand_read_cold` | 1.3 | 2.1 | IO-2 |
-| `seq_write` | 3.7 | 3.3 | FS-1 |
-| `rand_write` | 0.95 | 1.5 | – |
-| `create` | 2.4 | 9.6 | FS-2 |
-| `unlink` | 0.95 | 2.7 | FS-2 |
-| `fsync_append` | 1.65 | 0.85 | FS-7 |
+| `stat` | 2.6 | 3.0 | FS-59, FS-55 |
+| `lookup` in a directory of 10 000 | 2.9 | 2.8 | FS-59, FS-55 |
+| `tree_walk` (`getdents64` and `stat`) | 6.2 | – | FS-59, FS-55 |
+| `rand_read`, cached | 1.3 | 1.4 | IO-1 |
+| `seq_read`, cached | 1.6 | 1.5 | IO-1 |
+| `seq_read_cold` | 2.4 | 2.6 | IO-2 |
+| `rand_read_cold` | 1.15 | 1.4 | IO-2 |
+| `seq_write` | 5.2 | 4.3 | FS-1 |
+| `rand_write` | 0.97 | 1.4 | – |
+| `create` | 1.5 | 12.7 | FS-2 |
+| `unlink` | 1.05 | 4.0 | FS-2 |
+| `fsync_append` | 1.65 | 0.86 | FS-7 |
 
-EROFS on both: `erofs_lookup` 2.2 and 6.7 (FS-15), `erofs_seq_read_cold`
-2.4 and 4.6 (FS-17, FS-39), `erofs_tree_walk` 4.5 (FS-55). FAT32 on
-both, with four copies: `vfat_lookup` 10.7, `vfat_stat` 12.9,
+EROFS on both: `erofs_lookup` 3.2 and 8.7 (FS-15), `erofs_seq_read_cold`
+2.6 and 2.5 (FS-17, FS-39), `erofs_tree_walk` 7.5 (FS-59, FS-55). FAT32
+on both, with four copies: `vfat_lookup` 11.8, `vfat_stat` 15.0,
 `vfat_rand_read_cold` 4.8 (FS-26, FS-27); with one it is at or ahead of
-Linux's but for `vfat_lookup` (2.8) and `vfat_unlink` (1.7).
+Linux's but for `vfat_lookup` (2.6), `vfat_stat` (1.9) and `vfat_unlink`
+(1.7).
+
+**The state laid over `/`, and what came after it** (the same day's
+runs; ns for one call, one copy; Linux's stayed at 205, 250 and 260).
+The benchmarks work in volumes mounted at `/mnt`, so what they pay of
+the overlay is the walk's steps through `/` to the mount: nothing that
+is seen. What a name found *through* the overlay costs they do not say;
+a large directory listed through it is FS-54.
+
+| Commit | `native_stat` | `native_lookup` | `native_tree_walk` | `erofs_tree_walk` |
+| --- | --- | --- | --- | --- |
+| b627468, before the overlay at `/` | 474 | 674 | 1329 | 1275 |
+| cd14511, the overlay at `/` | 473 | 661 | 1366 | 1280 |
+| 790d7d9 | 475 | 657 | 1354 | 1315 |
+| 902cd32, a change acts on the walk's answer (FS-52's first step) | 504 | 733 | 1363 | 1321 |
+| 19ff9e6, the frames above a walk made small | 523 | 776 | 1549 | 1508 |
+| 4e3db0f | 535 | 707 | 1598 | 1504 |
+
+The walk's answer by the directory is about 6% of a `stat` and up to a
+tenth of a `lookup`; the walk split into functions that are not inlined,
+for the kernel stack's depth, is 14% of a tree walk on each of the three
+filesystems. Both are FS-59's to take back. `create`, `unlink`,
+`fork_wait`, `pipe_pingpong` and `futex_pingpong` did not move.
 
 Measured 2026-11-30 (commit 338eac8), and again 2026-12-01 (commit
 ea27d6a) after the files' pages in the page cache, the caches of paths,

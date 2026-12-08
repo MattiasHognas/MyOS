@@ -16,7 +16,6 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- The state over the whole tree (FS-41)
 - The walk as fast as it was before its frames were made small (FS-59)
 - A file is an object, not its path (FS-52, FS-53), with Debian's first tree made beside it (PROG-9)
 - `dpkg` and `apt` on that tree (PROG-1)
@@ -374,24 +373,13 @@ Next free id: FS-60
     when*: a QEMU case updates a running system, restarts into the new
     image, and after an update cut short or an image that does not boot
     comes up in the old one.
-- [ ] **FS-41 The overlay measured**: `erofs_lookup`, `native_lookup` and
-  `native_stat` (`tools/bench`) before the overlay at `/` and after it
-  (it was laid there without the runs, 2026-12-07), on an idle machine:
-  the full runs of 2026-12-07 were made on a busy one, so this is also
-  the run the tasks after it are measured from. The listing of a large
-  directory is FS-54 (taken out 2026-12-08: it needs Debian's tree).
-  - *Done when*: the numbers before and after are in
-    [development](development.md), with a table of where every
-    benchmark stands at the head of its storage section, and whatever
-    the overlay costs past a look in the cache of names is a task or
-    is gone.
 - [ ] **FS-54 A large directory listed through the overlay**: each entry
   of a lower layer is asked of the layers above by name, and each
   `getdents64` call finds the directory over the layers again
   (`fs/overlay.zig`). Measured on `/usr/bin` and
   `/usr/lib/x86_64-linux-gnu` of Debian's tree, against the same tree
   on overlayfs over EROFS and ext4 in the Linux guest (taken out of
-  FS-41, 2026-12-08).
+  the overlay's measurement, 2026-12-08).
   - *Needs* PROG-9. *Done when*: `ls -l` of both, cached and from the
     disk, is within twice Linux's, with the numbers in
     [development](development.md).
@@ -410,8 +398,8 @@ Next free id: FS-60
   Profile first (`tools/bench/run.sh --only stat --myos-only`, and
   `--only tree_walk`).
   - Decided 2026-12-08: planned (no task covered it).
-  - *Needs* FS-52 (it changes the path a `stat` takes), FS-41 (the run
-    to measure from). *Done when*: `native_stat`, `native_lookup` and
+  - *Needs* FS-52 (it changes the path a `stat` takes); measured from
+    the run of 2026-12-08 ([development](development.md#storage-against-linux)). *Done when*: `native_stat`, `native_lookup` and
     `native_tree_walk` are within twice Linux's with 1, 2 and 4 copies
     on an idle machine, measured before and after.
   - What reading the code found (2026-12-08; not a profile): a path
@@ -673,16 +661,17 @@ Next free id: FS-60
 - [ ] **FS-59 The walk as fast as before its frames were made small.**
   The split of `vfs.walk`, `Path.fromFollowing` and `lookupFollowing`
   into functions that are not inlined (2026-12-08, for the kernel stack's
-  depth in Debug) is paid for in the release build: a preview run on a
-  quiet machine has `native_tree_walk` at 1551 ns where it was 1358
-  (14% more, the same on EROFS and FAT32), `native_lookup` 764 where it
-  was 647, `native_stat` 523 where it was 479; the walk's answer by the
-  directory (FS-52's first step) is about 3% of the `stat` and 5% of the
-  lookup in that. First to try: the splits kept for Debug, where the
+  depth in Debug) is paid for in the release build: the run of
+  2026-12-08 has `native_tree_walk` at 1549 ns where it was 1354 (14%
+  more, the same on EROFS and FAT32), `native_lookup` 707 to 776 where
+  it was 657, `native_stat` 523 to 535 where it was 475; the walk's
+  answer by the directory (FS-52's first step) is about 6% of the `stat`
+  and up to a tenth of the lookup in that. First to try: the splits kept for Debug, where the
   frames are large, and inlined again in a release build (a call with
   its modifier chosen by the build mode); then the walk profiled
   (`tools/bench/run.sh --only`).
-  - *Needs* FS-41's run, for the numbers to go by.
+  - Measured from the run of 2026-12-08
+    ([development](development.md#storage-against-linux)).
   - *Done when* `native_stat`, `native_lookup` and the three tree walks
     are within the run's noise of what they were at `790d7d9`, the suite's
     stack peak of the case that reads myfs cold is still under 11 KiB in
