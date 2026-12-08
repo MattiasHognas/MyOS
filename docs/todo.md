@@ -310,13 +310,6 @@ Next free id: FS-63
   files' names back. *Done when*: `ls -l /proc/self/fd` shows the path of
   a file opened for reading, without a copy of the path for each `open`
   (`native_lookup` measured before and after).
-- [ ] **FS-95 The walk measured with the mount points' index**: the
-  table has 24 slots, and a walk asks one cache line whether a name is a
-  mount point instead of every slot (`mountpoints.zig`, `vfs.mountAt`);
-  the benchmarks were not run when it was built (the machine was busy).
-  *Done when*: `native_stat`, `native_lookup` and `native_tree_walk`
-  are measured on an idle machine before the change (87ba143) and
-  after, the numbers are in `docs/development.md`, and none is slower.
 - [ ] **FS-96 The counts of holds, no larger for a larger table**: each
   of the 256 counts' lines (`vfs.Pins`, one for each CPU the kernel may
   have) has a 4-byte count for every slot, so 24 slots made a line two
