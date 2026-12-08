@@ -45,13 +45,36 @@ A decision that is changed is changed here too, with the date and why.
 - **Version 0.1** once .NET programs run, serve over the network and keep
   their data (decided 2026-11-28, released
   2026-12-01 as 0.1.0).
-- **Version 0.2 once Debian's packages install and run** (decided
-  2026-12-08): the minimal ISO (PROG-10) boots with an empty disk,
-  `apt install` brings a program in, it runs, and it is there after a
-  restart. Like 0.1 it is one sentence anyone can check, it is where
+- **MyOS ships as itself; a distribution is installed from its
+  prompt** (decided 2026-12-08, in place of 2026-12-07's two ISOs
+  that differ in the seed alone): the release's ISO is the image
+  alone, which boots to MyOS's prompt and installs MyOS onto a disk.
+  `install debian` there brings Debian's smallest tree from Debian's
+  own archive (the pinned snapshot, each package checked against a
+  SHA-256 the image carries, then installed and configured by Debian's
+  own `dpkg`), into a tree of its own on the state volume, which is
+  laid over the root. So nothing of Debian's is distributed by me (no
+  sources owed beside a release, no TLS needed in the image to fetch
+  from one), the choice can be undone (the tree deleted, MyOS's prompt
+  again), and another distribution, or two side by side once a view
+  has its own mount table, needs no change to the ISO or the disk.
+  Debian stays the only one supported. What it costs: the first
+  install needs a network card MyOS has a driver for. The seed with
+  `/dev/seed` and its unpacker stays, for CI's cases, which must not
+  need the network; it is not published. Chosen over a package tool of
+  our own (its own repository is a distribution to maintain; on
+  Debian's repository it has to run Debian's maintainer scripts, which
+  need nearly the same essential set) and over a smaller base such as
+  Alpine's (musl, where much that is prebuilt expects glibc).
+- **Version 0.2 once MyOS installs onto a disk and Debian's packages
+  install and run** (decided 2026-12-08, the install onto a disk and
+  from the prompt added the same day): the ISO (PROG-10) boots with an
+  empty disk, installs MyOS onto it, `install debian` brings Debian
+  in, `apt install` brings a program in, it runs, and it is there
+  after a restart. Like 0.1 it is one sentence anyone can check, it is where
   the release first has an ISO that is of use by itself, and it ends
   one piece of work (the state over the whole tree, a file as an
-  object, the seed, `apt`). It says what it does not have: everything
+  object, the seed, `apt`, the two installs). It says what it does not have: everything
   runs as user 0 with permissions not enforced, and an install is
   slower than Debian's. Chosen over waiting for the install's speed and
   Linux's credentials as well, which is about twice as far, three

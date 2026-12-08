@@ -77,8 +77,9 @@ measured and where it is not a fair comparison is in
 
 ## Where it is going
 
-1. Debian's own `dpkg` and `apt`, unmodified, installing onto a running
-   MyOS: a minimal ISO that brings in the rest from Debian's archive.
+1. An ISO of MyOS alone that installs it onto a disk, and Debian
+   installed from its prompt: Debian's own `dpkg` and `apt`, unmodified,
+   bringing in the rest from Debian's archive.
 2. Linux's users, permissions and capabilities enforced as Linux has
    them, with MyOS's views as a boundary around them.
 3. A Wayland desktop: Debian's compositors first (sway, labwc), then a

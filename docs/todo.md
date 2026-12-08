@@ -20,8 +20,10 @@ needed*.
 - The walk as fast as it was before its frames were made small (FS-59)
 - A file is an object, not its path (FS-52, FS-53), with Debian's first tree made beside it (PROG-9)
 - `dpkg` and `apt` on that tree (PROG-1)
-- The minimal ISO (PROG-10)
-- **Version 0.2: Debian's packages install and run.** `VERSION` goes to `0.2` with the commit that finishes PROG-10.
+- Debian installed from MyOS's prompt, and taken away again (PROG-19, PROG-20)
+- MyOS installed onto a disk (PROG-12)
+- The ISO: MyOS alone (PROG-10)
+- **Version 0.2: MyOS installs onto a disk, Debian installs from its prompt, and Debian's packages install and run.** `VERSION` goes to `0.2` with the commit that finishes PROG-10.
 - What a Debian userland makes dear: a library's pages shared, installs as fast as on ext4, and names and listings as fast (IO-9, FS-7, FS-2, FS-54, FS-55, FS-56, FS-57, FS-58)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-17, NET-19)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
@@ -32,7 +34,7 @@ needed*.
 - Rights taken back from a running process (VIEW-2)
 - **Version 0.4: a desktop with a terminal in it, and programs confined by profiles.**
 - The session and sound (DESK-9, DESK-10, DESK-11, DESK-12, DESK-13)
-- Disks, and MyOS installed onto one (HW-8, PROG-12)
+- The disks people have (HW-8)
 - The desktop ISO (PROG-11)
 - Wi-Fi (HW-3)
 - The GPU (DESK-14, DESK-15, DESK-16, DESK-17, DESK-18, DESK-19)
@@ -1202,7 +1204,7 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-19
+Next free id: PROG-22
 
 *Planned*
 
@@ -1254,17 +1256,32 @@ Next free id: PROG-19
     over a compressed tar (a decoder more), over a container on every
     host, and over a tool of our own that unpacks `.deb` files (no
     maintainer scripts run, so no database `dpkg` would trust).
+  - Changed 2026-12-08 ([decisions](decisions.md)): the seed is what
+    CI's cases run on, not what a release carries. A release's ISO has
+    nothing of Debian's on it (PROG-10); Debian comes from its own
+    archive when it is asked for at the prompt (PROG-19). So the seed
+    is not published: the workflow keeps it for CI's jobs alone, and
+    its pinned snapshot and list of packages are also the list PROG-19
+    fetches by. And it is unpacked into a tree of its own on the state
+    volume, named for the userland (`debian`), which is what is laid
+    over the root: not into the top of the volume, where a second
+    userland, or this one taken away, would have no place.
   - Built 2026-12-08 ([architecture](architecture.md#boot),
     [development](development.md#the-seed-debians-first-tree)): `/dev/seed`
     and the memory given back, `seed` run by `init`, the "Seed" workflow
     that makes and publishes it, `scripts/fetch-seed.sh`, and the QEMU
     scenario `seed`, which passed with a stand-in of 17 of its packages
     (`dash` and `dpkg --version` ran from the unpacked tree). Left: the
-    first seed published by the workflow and its checksum and packages
-    committed (`tools/seed/seed.sha256`, `tools/seed/packages.txt`),
-    `MYOS_SEED_REQUIRED=1` set in CI's QEMU jobs then, the scenario
-    passing on it, and its size written down (the first one made, not
-    published: 69 packages, 71 MiB packed). The scenario holds the
+    seed kept by the workflow where CI's jobs alone fetch it (not a
+    release: the publish job goes, and `scripts/fetch-seed.sh` with a
+    host's own build takes it from the workflow's run), its checksum
+    and packages committed (`tools/seed/seed.sha256`,
+    `tools/seed/packages.txt`), `MYOS_SEED_REQUIRED=1` set in CI's QEMU
+    jobs then, the scenario passing on it, and its size written down
+    (the first one made: 69 packages, 71 MiB packed); the tree it is
+    unpacked into named, and that tree laid over the root; `init`
+    unpacking by itself only where the image says so (CI's), a
+    release's coming to the prompt. The scenario holds the
     kernel stack to the suites' limit; its second boot reaches 11.4 KiB
     of the 12 with a stand-in seed (FS-31 has what is left to take).
     Also left: the unpacker's host test leaves directories without
@@ -1272,9 +1289,10 @@ Next free id: PROG-19
     `root/e`), which `rm -r` and `git worktree remove` then refuse: it
     gives them their modes back before it ends.
   - *Done when*: a QEMU case boots with an empty state
-    volume, finds Debian's tree in place after it, starts `dash` and
-    `dpkg --version` from it, and a second boot unpacks nothing; the
-    seed's size, packed and unpacked, is written in
+    volume, finds Debian's tree in place after it, in its own named
+    tree laid over the root, starts `dash` and `dpkg --version` from
+    it, and a second boot unpacks nothing; nothing of Debian's is in a
+    release; the seed's size, packed and unpacked, is written in
     [development](development.md).
 - [ ] **PROG-1 `dpkg` and `apt` on a running MyOS**: Debian's own package
   manager, unmodified, installing onto the state volume through the
@@ -1311,19 +1329,64 @@ Next free id: PROG-19
     `apt upgrade` of `libc6` itself all end well, each installed
     program is run and does its work, `dpkg --audit` finds nothing, and
     all of it is there after a restart.
-- [ ] **PROG-10 The minimal ISO**: the image and the seed (PROG-9) as one ISO
-  the release makes, nothing else on it, and the person brings in the
-  rest with `apt`.
-  - Decided 2026-12-07: two ISOs from one build, differing in the seed
-    alone; this is the first, PROG-11 the other.
-  - *Needs* PROG-9, PROG-1. *Done when*: CI builds it with each
+- [ ] **PROG-19 Debian installed from MyOS's prompt**: `install debian`,
+  a program of the image's own, brings Debian's smallest tree (the
+  seed's packages, PROG-9) from Debian's own archive and makes it the
+  userland. It fetches each package of the pinned list from
+  `snapshot.debian.org` over HTTP (the image's own programs have no
+  TLS, and need none for this: the list has each package's SHA-256,
+  and a package that does not match is refused), unpacks them into a
+  tree of their own on the state volume (`ar`, and `tar` under `xz` or
+  `zstd`: Zig's library has both decoders), and then has Debian's own
+  `dpkg` in that tree install every one of them again and configure
+  it, as `debootstrap` does, so the database and every maintainer
+  script are `dpkg`'s own work and nothing is taken on trust from our
+  unpacking. That tree is then what is laid over the root, at once and
+  at every boot after.
+  - Decided 2026-12-08 ([decisions](decisions.md)): from Debian's
+    archive, not from a release of mine (which would need TLS in the
+    image, and would make me the one who distributes Debian's
+    programs, with their sources owed beside them); one userland
+    laid over the root at a time for now, each in a tree of its own,
+    so a second beside it is VIEW-5's work and no change on the disk.
+  - To decide here: how the tree is laid over the root while the
+    prompt that asked is still running from the image (at once, or at
+    the next boot); what is said and left behind when the network
+    fails halfway.
+  - *Needs* PROG-9 (the list, the named tree), PROG-1 (`dpkg` runs).
+    *Done when*: a QEMU case boots the image with an empty state
+    volume and the network, a served copy of the pinned packages
+    standing in for the archive, runs `install debian`, and has
+    `dpkg -l` list every package as installed and `apt install` bring
+    one more in, after a restart too; a package with a wrong checksum
+    stops it with nothing laid over the root.
+- [ ] **PROG-20 A userland taken away**: `install --remove debian` (or the
+  like) takes the named tree off the root and deletes it, and the next
+  prompt is MyOS's own again, with the state's other files (a home
+  directory, what is not the userland's) as they were. Says what it
+  will delete and asks before it does.
+  - *Needs* PROG-19. *Done when*: a QEMU case installs, removes,
+    comes to MyOS's prompt with the volume's free space back, and
+    installs again.
+- [ ] **PROG-10 The ISO: MyOS alone**: the image by itself as the ISO the
+  release makes, nothing of Debian's on it. It boots to MyOS's prompt,
+  from where MyOS is installed onto a disk (PROG-12) and Debian is
+  brought in (PROG-19), and the rest with `apt`.
+  - Decided 2026-12-08, in place of 2026-12-07's two ISOs that differ
+    in the seed alone ([decisions](decisions.md)).
+  - *Needs* PROG-19, PROG-12. *Done when*: CI builds it with each
     release, a QEMU case boots that very file with an empty disk and
-    the network, installs a package and runs it; its size is written
-    down. Without a disk it runs from memory and says so.
+    the network, installs MyOS onto the disk, restarts without the
+    ISO, installs Debian from the prompt, installs a package with
+    `apt` and runs it; its size is written down. Without a disk it
+    runs from memory and says so.
 - [ ] **PROG-11 The desktop ISO, and a session from it without installing**:
   a second seed with the compositor, a terminal, fonts, Mesa and the
   session's parts, booting into a window; it is also what CI's desktop
-  cases run on. In a live session the seed is mounted read-only as an
+  cases run on. (To look at again before it is begun, 2026-12-08: with
+  PROG-10 an ISO of MyOS alone, this is either the one ISO that does
+  carry a userland, for a session without a network, or it goes and
+  the desktop is `apt install` after PROG-19.) In a live session the seed is mounted read-only as an
   EROFS image compressed with LZ4 under the changes, which are kept in
   memory (one more of the overlay's layers), and is copied to the state volume only when
   MyOS is installed (PROG-12).
@@ -1335,21 +1398,32 @@ Next free id: PROG-19
 - [ ] **PROG-12 MyOS installed onto a disk from the ISO**: a program of the
   image's that makes the partitions on a person's disk (the boot
   loader's, the image's twice for A and B, the state's), writes the
-  image and the boot loader, makes the state volume and unpacks or
-  copies the seed, and leaves a machine that starts without the ISO.
+  image and the boot loader, makes the state volume, and leaves a
+  machine that starts without the ISO, at MyOS's prompt (a userland
+  is PROG-19's, after).
   Nothing does this today: the disk the tests boot is made on the build
   host.
-  - Decided 2026-12-07: planned, with HW-8.
+  - Decided 2026-12-07: planned, with HW-8. Changed 2026-12-08: before
+    the ISO (PROG-10), which is an installer first, onto the disks
+    MyOS has drivers for (NVMe, virtio); HW-8 widens it after.
   - To decide here: what it asks the person (which disk, and that it
     is emptied) and how it is kept from the wrong disk; whether it can
     leave another system's partitions alone.
-  - *Needs* PROG-9, HW-8 (for the disks people have). *Done when*: a
+  - *Done when*: a
     QEMU case boots the ISO with an empty disk, installs, restarts
     without the ISO into the installed system under UEFI and under
     BIOS, and a second disk in the machine is untouched.
 
 *When needed*
 
+- [ ] **PROG-21 A second userland to install**: another distribution's
+  smallest tree beside Debian's as something `install` knows (Arch's
+  through `pacman`, Alpine's through `apk` on musl), each its own
+  pinned list and its own way of making its database. Nothing in the
+  ISO or on the disk stands in its way after PROG-19; what it costs is
+  that every one is its own run through what its programs ask of the
+  kernel. Two at once, each the root of its own sessions, is VIEW-5's.
+  When there is a program that Debian does not have.
 - [ ] **PROG-16 The shell runs other files in its own variables (`.`)**:
   MyOS's shell runs `/etc/profile` and `~/.profile` as a login shell,
   but has no `.` (or `source`), so a profile cannot run another file,
