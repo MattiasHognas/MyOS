@@ -191,8 +191,7 @@ pub fn build(b: *std.Build) void {
         "erofs",      "myfs",        "myfs_persist", "fatwrite",       "reuseport",
         "linger",     "vmrace",      "abstract",     "viewids",        "filemap",
         "netlink",    "iostress",    "mapreclaim",   "noecho",         "pty",
-        "compat_abi", "itimer",      "moves",
-        "inodes",
+        "compat_abi", "itimer",      "moves",        "inodes",         "devnodes",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);
@@ -589,6 +588,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "vm_regions", "src/kernel/vm_regions.zig" },
         .{ "tar", "src/kernel/fs/tar.zig" },
         .{ "ramfs", "src/kernel/fs/ramfs.zig" },
+        .{ "devices", "src/kernel/devices.zig" },
         .{ "tty_core", "src/kernel/tty_core.zig" },
         .{ "signal_frame", "src/kernel/signal_frame.zig" },
         .{ "ansi_core", "src/kernel/ansi_core.zig" },

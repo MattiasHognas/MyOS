@@ -226,7 +226,9 @@ pub const Sys = struct {
     /// `fchmod(fd, mode)`: there are no permissions to change; accepted
     /// for a file that can be written, `EROFS` otherwise.
     pub const fchmod = 91;
-    /// `mknodat(dirfd, path, mode, dev)`: no devices or FIFOs can be made.
+    /// `mknod(path, mode, dev)` and `mknodat(dirfd, path, mode, dev)`:
+    /// device nodes, FIFOs, files, sockets' names.
+    pub const mknod = 133;
     pub const mknodat = 259;
     /// `memfd_create(name, flags)`: a file that exists only in memory.
     pub const memfd_create = 319;
@@ -584,12 +586,14 @@ pub const PATH_MAX = 4096;
 pub const DIRENT_HEADER = 19;
 /// Directory entry types (`d_type`).
 pub const DT = struct {
+    pub const UNKNOWN = 0;
     pub const FIFO = 1;
     pub const CHR = 2;
     pub const BLK = 6;
     pub const DIR = 4;
     pub const REG = 8;
     pub const LNK = 10;
+    pub const SOCK = 12;
 };
 
 /// `open` flags (Linux's values). Only read-only opens are supported.

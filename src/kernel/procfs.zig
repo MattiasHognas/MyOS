@@ -255,18 +255,14 @@ pub const PseudoMount = struct {
     parent: ?u8 = null,
 };
 
-/// Devpts's device, Linux's usual one: glibc's `ttyname` compares a
-/// slave's (`fstat`) with its `/dev/pts/<n>`'s (`stat`).
-pub const DEVPTS_DEV = 0x18;
-
 /// The kernel's own filesystems, a mount point before what is mounted in
 /// it. Their ids in `/proc/self/mountinfo` are `PSEUDO_ID` and up.
+/// (`/dev` and `/dev/pts` are mounts of the VFS's: `fs/devtmpfs.zig`,
+/// `fs/devpts.zig`, with the devices 23 and 0x18 they had here.)
 pub const pseudo_mounts = [_]PseudoMount{
     .{ .path = "/proc", .kind = "proc", .dev = 20, .magic = 0x9fa0, .read_only = false }, // PROC_SUPER_MAGIC
     .{ .path = "/sys", .kind = "sysfs", .dev = 21, .magic = 0x62656572, .read_only = true }, // SYSFS_MAGIC
     .{ .path = "/sys/fs/cgroup", .kind = "cgroup2", .dev = 22, .magic = 0x63677270, .read_only = true, .parent = 1 }, // CGROUP2_SUPER_MAGIC
-    .{ .path = "/dev", .kind = "devtmpfs", .dev = 23, .magic = 0x01021994, .read_only = false }, // TMPFS_MAGIC
-    .{ .path = "/dev/pts", .kind = "devpts", .dev = DEVPTS_DEV, .magic = 0x1cd1, .read_only = false, .parent = 3 }, // DEVPTS_SUPER_MAGIC
 };
 
 /// The id of `pseudo_mounts[0]` in `/proc/self/mountinfo`: past those of
@@ -478,7 +474,7 @@ noinline fn statText() error{OutOfMemory}![]u8 {
         \\procs_blocked 0
         \\softirq 0 0 0 0 0 0 0 0 0 0
         \\
-        , .{btime}) catch unreachable;
+    , .{btime}) catch unreachable;
     try out.appendSlice(heap.allocator, text);
     return out.toOwnedSlice(heap.allocator);
 }

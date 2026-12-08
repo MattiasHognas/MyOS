@@ -155,7 +155,11 @@ const Mount = struct {
 
 /// More mounts than a small system has; the table is searched in full
 /// for every path.
-pub const MAX_MOUNTS = 8;
+pub const MAX_MOUNTS = 12;
+
+comptime {
+    std.debug.assert(MAX_MOUNTS <= 16); // a bit each in `Changing.held`
+}
 
 /// The bytes of a mount's path kept in its slot (`Slot.head`).
 const HEAD = 40;
@@ -436,6 +440,12 @@ pub fn devOfSlot(i: usize) u32 {
     return @intCast(FIRST_MOUNT_MINOR + i);
 }
 
+/// The device number of the mount `m` in slot `i`: its filesystem's own
+/// where it has one (`Fs.dev`), else its slot's.
+fn devOfMount(m: *const Mount, i: usize) u32 {
+    return if (m.fs.dev != 0) m.fs.dev else devOfSlot(i);
+}
+
 /// The device number of the mount `path` is in; 0 if it is in none.
 pub fn devAt(path: []const u8) u32 {
     const at = resolve(path) orelse return 0;
@@ -615,9 +625,13 @@ pub const Fs = struct {
     unlink: ?*const fn (ctx: *anyopaque, at: *const Name) ChangeError!void = null,
     rmdir: ?*const fn (ctx: *anyopaque, at: *const Name) ChangeError!void = null,
     rename: ?*const fn (ctx: *anyopaque, old: *const Name, new: *const Name) ChangeError!void = null,
-    /// FIFOs (named pipes): the number of the one at `path`, null if that
-    /// is not one; and making one known by `id`. Their pipes are the
-    /// kernel's (`fifo.zig`).
+    /// Special files: FIFOs (named pipes), sockets' names and device nodes,
+    /// a name and a word each (`devices.Special`): the word of the one at
+    /// `path`, null if that is none; and making one of word `id` at `at`.
+    /// A FIFO's pipe and a socket are the kernel's (`fifo.zig`,
+    /// `unix.zig`), a node opens the device of its number (`devices.zig`).
+    /// A filesystem that cannot hold one answers `error.NotPermitted`
+    /// (FAT, as Linux's).
     fifo_at: ?*const fn (ctx: *anyopaque, path: []const u8) ?u64 = null,
     mkfifo: ?*const fn (ctx: *anyopaque, at: *const Name, id: u64) ChangeError!void = null,
     /// A symbolic link at `at` to `target`; a second name `new` for the
@@ -679,6 +693,11 @@ pub const Fs = struct {
     /// a volume (`blockfs.zig`).
     kind: []const u8 = "none",
     device: []const u8 = "",
+    /// The device number `stat` gives everything of it, wherever it is
+    /// mounted, for a filesystem that has one of its own (the kernel's
+    /// `/dev` and `/dev/pts`: `fs/devtmpfs.zig`, `fs/devpts.zig`); 0:
+    /// its mount's (`devOfSlot`).
+    dev: u32 = 0,
 
     /// What a filesystem that can be the writable layer under a filesystem
     /// laid over others (an overlay) offers it: each call one operation,
@@ -807,7 +826,7 @@ pub const What = struct {
     kind: names_core.Kind = .unknown,
     /// The filesystem's own for it, for `Fs.node_of` (0: none).
     handle: u64 = 0,
-    /// A FIFO's or a socket's number (`Fs.fifo_at`).
+    /// A special file's word (`Fs.fifo_at`, `devices.Special`).
     fifo: u64 = 0,
     /// A link's whole target length.
     target_len: usize = 0,
@@ -1251,13 +1270,13 @@ pub fn prepareWrite(path: []const u8, walked: ?*const Walked, keep_data: bool) E
 /// the VFS makes is, from `changeBy` until `Changing.end`.
 pub const Changing = struct {
     /// The mounts held, a bit each (their places in the table).
-    held: u8 = 0,
+    held: u16 = 0,
     stripes: [MAX_MOUNTS]u32 = undefined,
     rest: []const u8 = "/",
 
     pub fn end(c: *const Changing) void {
         for (&slots, 0..) |*s, i| {
-            if (c.held & (@as(u8, 1) << @intCast(i)) == 0) continue;
+            if (c.held & (@as(@TypeOf(c.held), 1) << @intCast(i)) == 0) continue;
             const at: At = .{ .slot = s, .stripe = c.stripes[i], .rest = c.rest };
             endChange(&at);
             at.done();
@@ -1276,7 +1295,7 @@ pub fn changeBy(ctx: *const anyopaque, rest: []const u8) Changing {
             p.done();
             continue;
         }
-        c.held |= @as(u8, 1) << @intCast(i);
+        c.held |= @as(@TypeOf(c.held), 1) << @intCast(i);
         c.stripes[i] = p.stripe;
         _ = beginChange(&.{ .slot = s, .stripe = p.stripe, .rest = rest });
     }
@@ -1528,9 +1547,10 @@ const At = struct {
         unpin(at.slot, at.stripe);
     }
 
-    /// The mount's device number (`devOfSlot`).
+    /// The mount's device number: its filesystem's own (`Fs.dev`), or its
+    /// slot's (`devOfSlot`).
     fn dev(at: *const At) u32 {
-        return devOfSlot(slotIndex(at.slot));
+        return devOfMount(&at.slot.mount, slotIndex(at.slot));
     }
 
     /// `path`, which is at the mount `p` or below it, inside it.
@@ -2948,7 +2968,7 @@ pub fn eachMount(ctx: anytype, f: fn (@TypeOf(ctx), *const MountLine) error{OutO
                 parent_len = other.path.len;
             }
         }
-        try f(ctx, &.{ .id = @intCast(i + 1), .parent = parent, .dev = devOfSlot(i), .path = m.path, .kind = m.fs.kind, .device = m.fs.device, .read_only = m.fs.create == null and m.fs.mkdir == null });
+        try f(ctx, &.{ .id = @intCast(i + 1), .parent = parent, .dev = devOfMount(m, i), .path = m.path, .kind = m.fs.kind, .device = m.fs.device, .read_only = m.fs.create == null and m.fs.mkdir == null });
     }
 }
 

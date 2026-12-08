@@ -221,6 +221,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.link, @intFromPtr("other"), @intFromPtr("hard"), 0) == lib.err(.PERM), 70);
     expect(lib.syscall(Sys.symlink, @intFromPtr("other"), @intFromPtr("soft"), 0) == lib.err(.PERM), 71);
     expect(lib.syscall6(Sys.mknodat, CWD, @intFromPtr("fifo"), S.IFIFO | 0o600, 0, 0, 0) == lib.err(.PERM), 72);
+    expect(lib.syscall6(Sys.mknodat, CWD, @intFromPtr("null"), S.IFCHR | 0o600, 0x103, 0, 0) == lib.err(.PERM), 72);
     expect(lib.syscall(Sys.chown, @intFromPtr("other"), 1000, 1000) == lib.err(.PERM), 73);
     expect(lib.syscall(Sys.chown, @intFromPtr("other"), 0, 0) == 0, 74); // what it is already
     expect(lib.syscall(Sys.chmod, @intFromPtr("other"), 0o644, 0) == lib.err(.PERM), 75);

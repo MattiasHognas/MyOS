@@ -90,6 +90,20 @@ pub const OpenFile = struct {
     /// For a thread's `comm` in `/proc` opened for writing: whose name a
     /// write sets.
     comm_target: ?struct { pid: u64, tid: u64 } = null,
+    /// For a device opened by its node (`syscall.openNode`): what `stat`
+    /// said of the node, which `fstat` says too. `rdev` 0: not opened so.
+    device: DeviceNode = .{},
+};
+
+/// What `stat` said of a device's node when it was opened by it.
+pub const DeviceNode = struct {
+    ino: u64 = 0,
+    dev: u32 = 0,
+    rdev: u32 = 0,
+    /// Its type and permission bits (`st_mode`).
+    mode: u32 = 0,
+    uid: u32 = 0,
+    gid: u32 = 0,
 };
 
 var next_serial: std.atomic.Value(u64) = .init(1);
@@ -126,6 +140,8 @@ pub const Kind = enum {
     /// `/dev/urandom` and `/dev/random`: reads give random bytes, writes
     /// are thrown away.
     random_device,
+    /// `/dev/full`: reads give zero bytes, writes find no room (`ENOSPC`).
+    full_device,
     /// A counter to wait on (`eventfd`), and a set of descriptors to wait
     /// on together (`epoll_create1`): `epoll.zig`.
     eventfd,
@@ -184,7 +200,7 @@ pub fn destroy(of: *OpenFile) void {
         .pty_master => @import("pty.zig").closeMaster(of.pty),
         .pty_slave => @import("pty.zig").closeSlave(of.pty),
         .epoll => epoll.destroyEpoll(of.epoll),
-        .console, .null_device, .zero_device, .random_device, .directory, .signalfd => {},
+        .console, .null_device, .zero_device, .random_device, .full_device, .directory, .signalfd => {},
     }
     freeContents(of);
     heap.allocator.destroy(of);

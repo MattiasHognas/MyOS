@@ -698,6 +698,22 @@ A decision that is changed is changed here too, with the date and why.
   what a file is, and such a layer holds only while the confined
   cannot rearrange the names, which is the view's paths as the outer
   limit of every mount table.
+- **Devices are nodes, opened by their number** (2026-12-08; FS-53).
+  `/dev` was the text of paths compared in the system calls, so a tree
+  shown as `/` by `chroot` had no devices, and `mknod` made none. Now
+  `/dev` is a filesystem in memory as Linux's devtmpfs (the kernel's
+  nodes, changed by programs as any directory, mountable again), a
+  filesystem keeps a node as it keeps a FIFO (a name and a word, no new
+  operation of the VFS's), and an `open` goes by the node's type and
+  number: `udev`, `debootstrap` and `bwrap` make and expect nodes.
+  Chosen over the kernel's names found under any view's root with no
+  nodes. A node opens by its number wherever it is, so one made inside
+  a view would reach a device the view hides: making a character or
+  block device's node needs an effective user 0 and no view (as
+  `mount`; Linux's `CAP_MKNOD`), while a FIFO, a socket's name or a
+  file may be made by anyone, as on Linux. A node made before stays a
+  node: a view that shows it shows its device, as a descriptor passed
+  in would.
 - **Profiles after a first desktop has run** (2026-12-08; it was
   "profiles before graphics", 2026-11-27). What a profile has to say
   (what a compositor, its programs, D-Bus and a portal open and whom

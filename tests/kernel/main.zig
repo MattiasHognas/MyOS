@@ -2140,6 +2140,15 @@ fn inodeNumbers() TestError!void {
     try check(code == 0);
 }
 
+/// Devices as nodes of the tree (`/test/devnodes`): `/dev`'s nodes, a
+/// node opening the device of its number wherever it is made and
+/// whatever it is named, `mknod`'s rules, `/dev` mounted again.
+fn deviceNodes() TestError!void {
+    const code = helpers.runProgram("/test/devnodes") orelse return error.Failed;
+    if (code != 0) report("/test/devnodes failed check", code);
+    try check(code == 0);
+}
+
 /// What `poll` and `epoll` report, as Linux does: hang-ups, `POLLRDHUP` and
 /// errors of pipes and sockets, edges, one-shot watches, taking fewer than
 /// are ready, instances watching instances; two copies at once; nothing
@@ -4919,6 +4928,7 @@ fn runCases() noreturn {
         .{ .name = "descriptors: standard streams, dup, pipes that wait, closed ends (ring 3)", .func = descriptorsAndPipes },
         .{ .name = "directories, /proc/self, /dev/null, a growing descriptor table, scheduling calls (ring 3)", .func = filesAndProc },
         .{ .name = "every name of the tree: no two with one device and inode, a listing's numbers as stat's, a device a mount (ring 3)", .func = inodeNumbers },
+        .{ .name = "devices as nodes: /dev's, mknod anywhere, renamed, ENXIO, EPERM, /dev mounted again (ring 3)", .func = deviceNodes },
         .{ .name = "a woken thread preempts a busy CPU", .func = wakeLatency },
         .{ .name = "a thread woken after a third took the CPU for a moment does not wait a slice", .func = wokenAfterThird },
         .{ .name = "a spurious kernel page fault (stale TLB entry) is retried", .func = spuriousKernelFault },

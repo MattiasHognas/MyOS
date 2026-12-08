@@ -284,6 +284,16 @@ pub fn main() noreturn {
     expect(rename(root, root2) == lib.err(.BUSY) and call1(Sys.mkdir, root) == lib.err(.EXIST), 94);
     // A FIFO can be made here (`/test/fifo` uses one), and removed again.
     expect(lib.syscall6(Sys.mknodat, CWD, @intFromPtr("fifo"), S.IFIFO | 0o600, 0, 0, 0) == 0 and call1(Sys.unlink, "fifo") == 0, 95);
+    // So can a device's node, which opens the device of its number
+    // (`/dev/null`'s, 1, 3), renamed too; and is kept with its number.
+    expect(lib.syscall6(Sys.mknodat, CWD, @intFromPtr("null"), S.IFCHR | 0o640, 0x103, 0, 0) == 0, 97);
+    const node = stat("null") orelse lib.exit(98);
+    expect(node.mode == S.IFCHR | 0o640 and node.rdev == 0x103, 98);
+    expect(rename("null", "nothing") == 0, 99);
+    const nothing = open("nothing", O.RDWR);
+    expect(!lib.isError(nothing) and write(nothing, "gone") == 4 and lib.read(nothing, &buf) == 0, 99);
+    _ = lib.close(nothing);
+    expect(call1(Sys.unlink, "nothing") == 0, 99);
 
     // --- A program copied here runs from here.
     const src = open("/test/hello", O.RDONLY);
