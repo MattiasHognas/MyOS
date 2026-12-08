@@ -3780,6 +3780,16 @@ fn systemImage() TestError!void {
     try expectChecks("partitions by label", myfs_cases.onThread(image_cases.labels));
 }
 
+/// The deepest calls into a filesystem, on a volume read cold through the
+/// overlay (`image_cases.coldCase`): the suite's stack peak covers them.
+fn systemImageCold() TestError!void {
+    if (!helpers.haveFixtures(&.{"musl-hello-static-pie"})) return;
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    image_cases.cold_program = buildElf(.{ .offset = 0, .filesz = 0x1000, .phnum = 2, .interp = image_cases.COLD_INTERP });
+    try expectChecks("calls through the overlay, read cold", myfs_cases.onThread(image_cases.coldCase));
+}
+
 /// A file that is read keeps its pages in the cache
 /// (`myfs_cases.cachedReads`). Twice, as `myfsMemory`.
 fn myfsCachedReads() TestError!void {
@@ -4689,6 +4699,7 @@ fn runCases() noreturn {
         .{ .name = "EROFS: two processes reading 4 KiB blocks at once ask the disk for one read a block (ring 3)", .func = erofsReaders },
         .{ .name = "myfs: a volume on a disk in memory mounted at /mnt, used through the VFS, an orphan, unmounted and mounted read-only", .func = myfsMemory },
         .{ .name = "system image: a directory laid over a read-only one, partitions by label, the command line's words", .func = systemImage },
+        .{ .name = "system image: execve of a program with an interpreter, statx, statfs and openat through the overlay into a myfs volume read cold (ring 3)", .func = systemImageCold },
         .{ .name = "myfs: a file that is read has its pages in the cache: read once, not kept twice, written through, cut, removed", .func = myfsCachedReads },
         .{ .name = "myfs: the committer commits after its time and when much is waiting", .func = myfsCommitter },
         .{ .name = "myfs: a failing disk: the error sticks to every fsync, and the last commit mounts again", .func = myfsFailing },

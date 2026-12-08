@@ -67,7 +67,7 @@ A decision that is changed is changed here too, with the date and why.
 - **Kernel stacks are 16 KiB, as Linux's**: not larger, and smaller
   is not a goal. A deep path is made shallower instead (a frame of the
   kernel's own may not exceed 2048 bytes, `scripts/check-frames.sh`; the
-  test runs fail above 10 240 bytes in use).
+  test runs fail above 12 288 bytes in use).
 - **No kernel page-table isolation**: a CPU that Meltdown affects is
   refused at boot (`src/arch/x86_64/meltdown.zig`; `-Dallow-meltdown`
   makes it a warning). CPUs made since about 2019, and all AMD ones, are

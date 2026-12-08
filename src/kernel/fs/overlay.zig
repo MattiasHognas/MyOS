@@ -216,8 +216,9 @@ fn parentOf(path: []const u8) []const u8 {
     return if (cut == 0) "/" else path[0..cut];
 }
 
-/// What layer `i` has at `path`.
-fn whatIn(o: *const Overlay, i: usize, path: []const u8, out: *vfs.What, target: []u8) void {
+/// What layer `i` has at `path`. (Inlined: no frame of its own between
+/// the overlay and its layer, on the deepest paths a walk goes.)
+inline fn whatIn(o: *const Overlay, i: usize, path: []const u8, out: *vfs.What, target: []u8) void {
     vfs.whatIn(o.layers[i], path, out, target);
 }
 

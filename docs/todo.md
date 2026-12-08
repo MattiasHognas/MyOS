@@ -653,13 +653,20 @@ Next free id: FS-59
   `..` walked needs a directory's parent in the cache of names. When a
   program depends on Linux's `..`, or paths with many links are measured
   slow.
-- [ ] **FS-31 A path walk's frames in Debug.** A `syscall.Path` carries what
-  its walk found, and `vfs.whatAt`, the walk of the calls that
-  take a plain path, has a frame of 480 bytes in Debug where it had 240
-  (`zig build check-frames` passes; the deepest path, `execve`'s lookup
-  of the interpreter, is a little shallower than it was, since it uses
-  the walk's answer). If the stack's peak in a Debug run comes near the
-  12 KiB warning again, `whatAt`'s `Walk` is the first place to look.
+- [ ] **FS-31 A path walk's frames in Debug.** The frames above a walk
+  were made small (2026-12-08, [testing](testing.md#stack-frame-check)):
+  the deepest path, `execve`'s lookup of its interpreter through the
+  overlay into myfs read cold, reaches 10.5 KiB of the 12 KiB the suite
+  allows. What is left, where the next kilobyte is if the peak comes
+  near the limit again: each system call that takes a path keeps the
+  `Path.Result` and a copy of the `Path` (which carries a `vfs.Walked`)
+  in its frame, 450 to 500 bytes (`sysExecve`, `sysStatfs`, `statPath`;
+  an out-pointer instead of the result, in the 28 callers); myfs's tree
+  passes `Key`s by value down a lookup (`findGE` 432, `leafFor` 464,
+  `load` 432 bytes); the page cache's `readPlain` (608) and `getPage`
+  (400) are under every read of a tree block; `vfs.walk` keeps a
+  `Walker` (616) and `vfs.whatAt`, the walk of the calls that take a
+  plain path, 496.
 - [ ] **FS-32 An unmount that fails hides the mount for a moment.** `unmount`
   closes the slot before it looks whether the mount is held or busy, and
   opens it again if it is: a walk in between does not see the mount and

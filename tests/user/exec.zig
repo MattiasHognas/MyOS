@@ -105,6 +105,33 @@ fn child(args: []const [*:0]const u8) noreturn {
         lib.exit(44);
     }
     if (eql(mode, "threads")) lib.exit(45);
+    // For the kernel's tests of how deep a call into a filesystem goes:
+    // `exec run <path>` runs the program at `path` with no other
+    // arguments (its exit status, or 80 if it could not be run); `exec
+    // statx <path>`, `exec statfs <path>` and `exec open <path>` ask that
+    // of `path` (0, or 82 if it failed).
+    if (args.len == 3) {
+        const path = args[2];
+        const cwd: u64 = @bitCast(@as(i64, abi.AT_FDCWD));
+        if (eql(mode, "run")) {
+            _ = execve(path, &.{ path, null }, &.{null});
+            lib.exit(80);
+        }
+        if (eql(mode, "statx")) {
+            var sx: abi.Statx = .{};
+            lib.exit(if (lib.syscall6(Sys.statx, cwd, @intFromPtr(path), 0, 0x7FF, @intFromPtr(&sx), 0) == 0) 0 else 82);
+        }
+        if (eql(mode, "statfs")) {
+            var sf: abi.StatFs = undefined;
+            lib.exit(if (lib.syscall(Sys.statfs, @intFromPtr(path), @intFromPtr(&sf), 0) == 0) 0 else 82);
+        }
+        if (eql(mode, "open")) {
+            const fd = lib.syscall6(Sys.openat, cwd, @intFromPtr(path), abi.O.RDONLY, 0, 0, 0);
+            if (fd > std.math.maxInt(i64)) lib.exit(82);
+            _ = lib.close(fd);
+            lib.exit(0);
+        }
+    }
     lib.exit(99);
 }
 

@@ -213,52 +213,102 @@ const Path = struct {
         } };
     }
 
+    /// (Its frame, and `Walking.walk`'s, are on the stack under the walk,
+    /// which goes deep, through links, an overlay and a filesystem on a
+    /// disk: what comes before and after the walk is done in functions of
+    /// their own.)
     fn fromFollowing(dirfd_arg: u64, ptr: u64, follow_last: bool) Result {
-        const dirfd = fdArg(dirfd_arg);
         const p = thread.current().process orelse return .{ .fail = err(.NOSYS) };
         const storage = getPathBuffer() orelse return .{ .fail = err(.NOMEM) };
-        const raw_buf = storage[0..abi.PATH_MAX];
-        // One byte less than the buffer: a path is at most `PATH_MAX - 1`
-        // bytes, so that it fits a buffer of `PATH_MAX` with its NUL.
-        const out = storage[abi.PATH_MAX..][0 .. abi.PATH_MAX - 1];
-        // Where the path is walked to; before, where a base is shown.
-        const followed_buf = storage[2 * abi.PATH_MAX ..][0 .. abi.PATH_MAX - 1];
-        const fail: u64 = blk: {
+        var w: Walking = .{ .storage = storage, .dirfd = fdArg(dirfd_arg), .follow = follow_last };
+        var fail = w.prepare(p, ptr);
+        if (fail == 0) fail = w.walk();
+        if (fail == 0) fail = w.finish();
+        w.reach.deinit();
+        if (fail != 0) {
+            putPathBuffer(storage);
+            return .{ .fail = fail };
+        }
+        return .{ .path = .{ .storage = storage, .text = w.text, .plain_name = w.plain_name, .directory_wanted = w.directory_wanted, .walked = w.walked } };
+    }
+
+    /// `fromFollowing`'s walk of a path, in the steps it is made in.
+    const Walking = struct {
+        /// The `Path`'s buffers: what the program gave, the path made
+        /// plain, and the path walked to (before, where a base is shown).
+        storage: []u8,
+        dirfd: u64,
+        /// The last part's link is followed.
+        follow: bool,
+        plain: []const u8 = &.{},
+        directory_wanted: bool = false,
+        /// Within the process's view, everywhere on the way
+        /// (`view.zig`); relative to an open directory, anywhere beneath
+        /// it as well.
+        reach: Reach = .{ .view = null, .beneath = null },
+        allowed: ?vfs.Allowed = null,
+        text: []const u8 = &.{},
+        plain_name: []const u8 = &.{},
+        walked: vfs.Walked = .{},
+
+        fn rawBuf(w: *const Walking) []u8 {
+            return w.storage[0..abi.PATH_MAX];
+        }
+
+        /// One byte less than the buffer: a path is at most `PATH_MAX - 1`
+        /// bytes, so that it fits a buffer of `PATH_MAX` with its NUL.
+        fn followedBuf(w: *const Walking) []u8 {
+            return w.storage[2 * abi.PATH_MAX ..][0 .. abi.PATH_MAX - 1];
+        }
+
+        /// The path at the user address `ptr` made plain, and what may be
+        /// reached set up; 0, or the system call's error.
+        noinline fn prepare(w: *Walking, p: *proc.Process, ptr: u64) u64 {
+            const out = w.storage[abi.PATH_MAX..][0 .. abi.PATH_MAX - 1];
             const v = @atomicLoad(?*kview.View, &p.view, .acquire);
-            const given = switch (plainFromUser(p, v, dirfd, ptr, raw_buf, out, followed_buf)) {
+            const given = switch (plainFromUser(p, v, w.dirfd, ptr, w.rawBuf(), out, w.followedBuf())) {
                 .plain => |g| g,
-                .fail => |e| break :blk e,
+                .fail => |e| return e,
             };
-            const plain = given.text;
-            const directory_wanted = given.directory_wanted;
-            const relative_to_dir = given.relative_to_dir;
-            // Within the process's view, everywhere on the way (`view.zig`);
-            // relative to an open directory, anywhere beneath it as well.
+            w.plain = given.text;
+            w.directory_wanted = given.directory_wanted;
             // A shown path is made the path it is by the walk, which asks
             // the view of that.
-            var reach: Reach = .{
+            w.reach = .{
                 .view = v,
-                .beneath = if (relative_to_dir) dirPathOf(dirfd) else null,
+                .beneath = if (given.relative_to_dir) dirPathOf(w.dirfd) else null,
                 .shown = given.shown,
             };
-            defer reach.deinit();
-            if (!given.shown and !reach.allows(plain)) break :blk err(.NOENT);
-            // What the program gave is no longer needed: its buffer is
-            // space to work in. The one walk of the path this call makes: its links
-            // followed, and what it names found on the way.
-            var walked: vfs.Walked = undefined;
-            const text = vfs.walk(followed_buf, raw_buf, plain, follow_last or directory_wanted, reach.check(), &walked) catch |e| break :blk switch (e) {
-                error.Loop => err(.LOOP),
-                else => |other| vfsError(other),
-            };
-            if (!reach.allows(text)) break :blk err(.NOENT);
-            const plain_name = if (std.mem.lastIndexOfScalar(u8, plain, '/')) |i| plain[i + 1 ..] else plain;
-            return .{ .path = .{ .storage = storage, .text = text, .plain_name = plain_name, .directory_wanted = directory_wanted, .walked = walked } };
-        };
-        putPathBuffer(storage);
-        return .{ .fail = fail };
-    }
+            if (!given.shown and !w.reach.allows(w.plain)) return err(.NOENT);
+            w.allowed = w.reach.check();
+            w.follow = w.follow or w.directory_wanted;
+            return 0;
+        }
+
+        /// The one walk of the path this call makes: its links followed,
+        /// and what it names found on the way. What the program gave is
+        /// no longer needed: its buffer is space to work in. From a frame
+        /// that holds nothing else.
+        noinline fn walk(w: *Walking) u64 {
+            w.text = vfs.walk(w.followedBuf(), w.rawBuf(), w.plain, w.follow, w.allowed, &w.walked) catch |e| return walkErrno(e);
+            return 0;
+        }
+
+        noinline fn finish(w: *Walking) u64 {
+            if (!w.reach.allows(w.text)) return err(.NOENT);
+            w.plain_name = if (std.mem.lastIndexOfScalar(u8, w.plain, '/')) |i| w.plain[i + 1 ..] else w.plain;
+            return 0;
+        }
+    };
 };
+
+/// The system call's error for what a walk of a path said.
+noinline fn walkErrno(e: (vfs.Error || error{Loop})) u64 {
+    return switch (e) {
+        error.Loop => err(.LOOP),
+        else => |other| vfsError(other),
+    };
+}
 
 /// The bytes of a `Path`'s buffers: three of `PATH_MAX`.
 const PATH_BUFFER = 3 * abi.PATH_MAX;
@@ -853,30 +903,72 @@ fn copyStringList(ptr: u64, bytes_left: *usize, count_left: *usize) union(enum) 
 /// program as it was: those of `Path.from`, `ENOENT`, `ENOEXEC`, `E2BIG`,
 /// `EFAULT`, `ENOMEM`, `EINTR` (another thread replaced or ended the
 /// process first).
+///
+/// (The files are looked up and read deep under this frame and the next,
+/// through links, an overlay and a filesystem on a disk: they are kept
+/// small, what is done before and after in functions of their own.)
 fn sysExecve(f: *arch.Frame, dirfd: u64, ptr: u64, argv: u64, envp: u64) u64 {
     var given = switch (Path.from(dirfd, ptr)) {
         .path => |p| p,
         .fail => |e| return e,
     };
     defer given.deinit();
-    var bytes_left: usize = abi.ARG_MAX;
-    var count_left: usize = abi.ARG_COUNT_MAX;
-    const args = switch (copyStringList(argv, &bytes_left, &count_left)) {
-        .list => |l| l,
-        .fail => |e| return e,
-    };
-    defer args.deinit();
-    const env = switch (copyStringList(envp, &bytes_left, &count_left)) {
-        .list => |l| l,
-        .fail => |e| return e,
-    };
-    defer env.deinit();
-    // The path the program is given (a script's interpreter, `AT_EXECFN`)
-    // as the view shows it; the path walked is the one it is. One the view
-    // does not show (a program in a directory open before a `chroot`) is
-    // given by its name only.
-    const shown = kview.shownOf(viewNow(), given.text, given.storage[0 .. abi.PATH_MAX - 1]) orelse given.plain_name;
-    proc.execve(f, given.text, shown, given.plain_name, args.items(), env.items()) catch |e| return switch (e) {
+    return execGiven(f, &given, argv, envp);
+}
+
+/// `sysExecve` once the path is walked: the arguments and the
+/// environment copied, and the program run.
+noinline fn execGiven(f: *arch.Frame, given: *const Path, argv: u64, envp: u64) u64 {
+    var exec: ExecArgs = undefined;
+    const fail = exec.copy(given, argv, envp);
+    if (fail != 0) return fail;
+    defer exec.deinit();
+    proc.execve(f, &exec.req) catch |e| return execErrno(e);
+    return 0; // the new program's RAX, which `proc.execve` cleared too
+}
+
+/// What `execve` is given beside its path, copied from the program.
+const ExecArgs = struct {
+    args: StringList,
+    env: StringList,
+    /// What `proc.execve` is asked: the path as walked and as the view
+    /// shows it (what the program is given: a script's interpreter,
+    /// `AT_EXECFN`), and the lists.
+    req: proc.Exec,
+
+    /// The lists at `argv` and `envp` copied; 0, or the system call's
+    /// error (then nothing is held).
+    noinline fn copy(exec: *ExecArgs, given: *const Path, argv: u64, envp: u64) u64 {
+        var bytes_left: usize = abi.ARG_MAX;
+        var count_left: usize = abi.ARG_COUNT_MAX;
+        exec.args = switch (copyStringList(argv, &bytes_left, &count_left)) {
+            .list => |l| l,
+            .fail => |e| return e,
+        };
+        exec.env = switch (copyStringList(envp, &bytes_left, &count_left)) {
+            .list => |l| l,
+            .fail => |e| {
+                exec.args.deinit();
+                return e;
+            },
+        };
+        // The path as the view shows it; the path walked is the one it
+        // is. One the view does not show (a program in a directory open
+        // before a `chroot`) is given by its name only.
+        const shown = kview.shownOf(viewNow(), given.text, given.storage[0 .. abi.PATH_MAX - 1]) orelse given.plain_name;
+        exec.req = .{ .path = given.text, .shown = shown, .name = given.plain_name, .argv = exec.args.items(), .envp = exec.env.items() };
+        return 0;
+    }
+
+    fn deinit(exec: *const ExecArgs) void {
+        exec.env.deinit();
+        exec.args.deinit();
+    }
+};
+
+/// The system call's error for what `proc.execve` said.
+noinline fn execErrno(e: proc.ExecError) u64 {
+    return switch (e) {
         error.FileNotFound => err(.NOENT),
         error.OutOfMemory, error.TooLarge => err(.NOMEM),
         error.ArgumentsTooLong => err(.@"2BIG"),
@@ -884,7 +976,6 @@ fn sysExecve(f: *arch.Frame, dirfd: u64, ptr: u64, argv: u64, envp: u64) u64 {
         error.ReadFailed, error.NotExecutable => err(.NOEXEC),
         error.AccessDenied => err(.ACCES),
     };
-    return 0; // the new program's RAX, which `proc.execve` cleared too
 }
 
 /// `write`: print `count` bytes at the user address `ptr` to the console.
@@ -1363,7 +1454,7 @@ fn sysChown(dirfd: u64, path_ptr: u64, uid: u64, gid: u64, flags: u64, follow: b
 }
 
 fn chownTry(dirfd: u64, path_ptr: u64, uid: u64, gid: u64, no_follow: bool, by_path: bool) u64 {
-    var given = switch (if (no_follow) Path.fromNoFollow(dirfd, path_ptr) else Path.from(dirfd, path_ptr)) {
+    var given = switch (Path.fromFollowing(dirfd, path_ptr, !no_follow)) {
         .path => |p| p,
         .fail => |e| return e,
     };
@@ -1991,7 +2082,7 @@ fn isOpen(fd: u64) bool {
 fn sysOpenAt(dirfd: u64, ptr: u64, flags: u64, mode: u64) u64 {
     // O_NOFOLLOW: a link as the last part is refused (ELOOP) instead of
     // followed.
-    var given = switch (if (flags & abi.O.NOFOLLOW != 0) Path.fromNoFollow(dirfd, ptr) else Path.from(dirfd, ptr)) {
+    var given = switch (Path.fromFollowing(dirfd, ptr, flags & abi.O.NOFOLLOW == 0)) {
         .path => |p| p,
         .fail => |e| return e,
     };
@@ -3057,7 +3148,7 @@ fn sysLink(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u6
 
 fn linkTry(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u64, by_path: bool) u64 {
     if (flags & ~@as(u64, abi.AT_SYMLINK_FOLLOW | abi.AT_EMPTY_PATH) != 0) return err(.INVAL);
-    var old = switch (if (flags & abi.AT_SYMLINK_FOLLOW != 0) Path.from(old_dirfd, old_ptr) else Path.fromNoFollow(old_dirfd, old_ptr)) {
+    var old = switch (Path.fromFollowing(old_dirfd, old_ptr, flags & abi.AT_SYMLINK_FOLLOW != 0)) {
         .path => |p| p,
         .fail => |e| return e,
     };
@@ -3123,7 +3214,7 @@ fn sysUtimensat(dirfd: u64, path_ptr: u64, times_ptr: u64, flags: u64) u64 {
 }
 
 fn utimensTry(dirfd: u64, path_ptr: u64, atime: ?i64, mtime: ?i64, flags: u64, by_path: bool) u64 {
-    var given = switch (if (flags & abi.AT_SYMLINK_NOFOLLOW != 0) Path.fromNoFollow(dirfd, path_ptr) else Path.from(dirfd, path_ptr)) {
+    var given = switch (Path.fromFollowing(dirfd, path_ptr, flags & abi.AT_SYMLINK_NOFOLLOW == 0)) {
         .path => |p| p,
         .fail => |e| return e,
     };
@@ -3171,7 +3262,7 @@ fn statAt(dirfd: u64, path_ptr: u64, flags: u64, out: *abi.Stat) ?u64 {
 }
 
 fn statPath(dirfd: u64, path_ptr: u64, flags: u64, out: *abi.Stat) ?u64 {
-    var given = switch ((if (flags & abi.AT_SYMLINK_NOFOLLOW != 0) Path.fromNoFollow(dirfd, path_ptr) else Path.from(dirfd, path_ptr))) {
+    var given = switch (Path.fromFollowing(dirfd, path_ptr, flags & abi.AT_SYMLINK_NOFOLLOW == 0)) {
         .path => |p| p,
         .fail => |e| return e,
     };
@@ -4607,7 +4698,7 @@ fn sysInotifyAddWatch(fd: u64, path_ptr: u64, mask_arg: u64) u64 {
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
     if (of.kind != .inotify) return err(.INVAL);
-    var given = switch (if (mask & kinotify.IN.DONT_FOLLOW != 0) Path.fromNoFollow(CWD, path_ptr) else Path.from(CWD, path_ptr)) {
+    var given = switch (Path.fromFollowing(CWD, path_ptr, mask & kinotify.IN.DONT_FOLLOW == 0)) {
         .path => |p| p,
         .fail => |e| return e,
     };
@@ -7443,7 +7534,7 @@ fn sysUmount2(target_ptr: u64, flags: u64) u64 {
     if (thread.current().process) |p| if (unmountMoved(p, target_ptr, flags)) |r| return r;
     if (mayNotPrivileged()) |e| return e;
     if (flags & ~@as(u64, abi.UMOUNT.NOFOLLOW) != 0) return err(.INVAL);
-    var target = switch (if (flags & abi.UMOUNT.NOFOLLOW != 0) Path.fromNoFollow(CWD, target_ptr) else Path.from(CWD, target_ptr)) {
+    var target = switch (Path.fromFollowing(CWD, target_ptr, flags & abi.UMOUNT.NOFOLLOW == 0)) {
         .path => |p| p,
         .fail => |e| return e,
     };
@@ -7491,8 +7582,15 @@ fn sysStatfs(path_ptr: u64, ptr: u64) u64 {
         .fail => |e| return e,
     };
     defer given.deinit();
+    return statFsGiven(&given, ptr);
+}
+
+/// The rest of `sysStatfs` once the path is walked, in a frame of its
+/// own: the `StatFs` is not in the frame that is on the stack under the
+/// walk.
+noinline fn statFsGiven(given: *const Path, ptr: u64) u64 {
     const path = given.text;
-    if (namedWalked(&given) == .none) return missing(path);
+    if (namedWalked(given) == .none) return missing(path);
     const st = statFsOf(path);
     return if (toUser(ptr, st)) 0 else err(.FAULT);
 }

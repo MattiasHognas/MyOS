@@ -287,13 +287,28 @@ pub const Tree = struct {
         const buf = if (t.shared) try t.gpa.create([BLOCK]u8) else t.scratch;
         defer if (t.shared) t.gpa.destroy(buf);
         try t.store.read(t.store.ctx, ptr.block, buf);
+        const n = try t.readNode(buf, ptr, level);
+        errdefer t.freeNode(n);
+        try t.decodeNode(n, buf, ptr.block, lo, hi, is_root);
+        return t.hang(c, n);
+    }
+
+    /// For `load`: an empty node of `level` for the block `ptr` points
+    /// to, read into `buf`, if its checksum is right. (The node's making
+    /// and its hanging are functions of their own: `load`'s frame is on
+    /// the stack while the block is read, deep through the page cache.)
+    noinline fn readNode(t: *Tree, buf: *const [BLOCK]u8, ptr: Ptr, level: u8) Error!*Node {
         if (format.crc(buf) != ptr.csum) return error.Corrupt;
         const n = try t.gpa.create(Node);
         n.* = .{ .level = level, .dirty = false, .block = ptr.block, .used = @atomicLoad(u32, &t.clock, .monotonic) };
         _ = @atomicRmw(u64, &t.loads, .Add, 1, .monotonic);
         _ = @atomicRmw(usize, &t.loaded, .Add, 1, .monotonic);
-        errdefer t.freeNode(n);
-        try t.decodeNode(n, buf, ptr.block, lo, hi, is_root);
+        return n;
+    }
+
+    /// For `load`: the node `n`, decoded, hung on `c`; or the one another
+    /// reader hung there first.
+    noinline fn hang(t: *Tree, c: *Child, n: *Node) *Node {
         if (!t.shared) {
             c.node = n;
             return n;
