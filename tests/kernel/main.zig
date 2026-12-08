@@ -2151,8 +2151,10 @@ fn deviceNodes() TestError!void {
 
 /// `/proc` and `/sys` as filesystems (`/test/procmount`): mounted at boot
 /// with Linux's types, devices and magic, `/proc/self` a link, listings,
-/// mounted again in `/tmp`, a `chroot` with `/proc` and `/dev` mounted in
-/// it, `/proc/self/exe` opened and run from a view that hides it.
+/// mounted again in `/tmp`, a `chroot` with `/proc`, `/sys`, `/dev` and
+/// `/dev/pts` mounted in it beside the boot's (what a Debian tree's
+/// `dpkg` wants), `/proc/self/exe` opened and run from a view that hides
+/// it.
 fn procMounts() TestError!void {
     const code = helpers.runProgram("/test/procmount") orelse return error.Failed;
     if (code != 0) report("/test/procmount failed check", code);
@@ -3864,6 +3866,18 @@ fn pathWalkMounts() TestError!void {
     try expectChecks("mounts under walks", myfs_cases.onThread(walk_cases.mountsUnderWalks));
 }
 
+/// The mount table filled beside the boot's mounts, walked and emptied
+/// again (`walk_cases.fullTable`); the kernel's memory is as it was.
+fn mountTableFull() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    // Once first: the heap's caches grow to what the walks take.
+    try expectChecks("the mount table full", myfs_cases.onThread(walk_cases.fullTable));
+    const memory = helpers.footprint();
+    try expectChecks("the mount table full, again", myfs_cases.onThread(walk_cases.fullTable));
+    try expectFootprint(memory);
+}
+
 /// Readers and changes of one volume at once, on several CPUs
 /// (`myfs_cases.readersAndChanges`).
 fn myfsReadersAndChanges() TestError!void {
@@ -4888,6 +4902,7 @@ fn runCases() noreturn {
         .{ .name = "flock: shared, exclusive, waiting, given up on close (ring 3)", .func = fileLocks },
         .{ .name = "path walk: chains of links and the limit of them, loops, links and .. across a mount point, a view asked of every part", .func = pathWalks },
         .{ .name = "path walk: a filesystem mounted and unmounted under walks on several CPUs is never called once it is unmounted", .func = pathWalkMounts },
+        .{ .name = "mounts: the table full beside the boot's, one more refused, each walked into, unmounted in another order, memory as before", .func = mountTableFull },
         .{ .name = "views: what is outside not there in any call that names a path, no way out by .. or links, only narrowed, inherited (ring 3)", .func = views },
         .{ .name = "views that move: chroot, pivot_root and myos_view_move show a directory as /, in every call that takes or gives back a path; only narrowed (ring 3)", .func = viewMoves },
         .{ .name = "views and abstract Unix-domain names: reached only if bound in the same view or a narrower one, bound only if the view lists them, across threads, fork and execve (ring 3)", .func = viewAbstractNames },

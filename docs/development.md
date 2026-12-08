@@ -292,6 +292,33 @@ for the kernel stack's depth, is 14% of a tree walk on each of the three
 filesystems. `create`, `unlink`, `fork_wait`, `pipe_pingpong` and
 `futex_pingpong` did not move.
 
+**The mounts of 2026-12-08, and the mount point found without a scan**
+(runs of 2026-12-09 on an idle machine, one after another; ns for one
+call, one copy; Linux's 205, 245 and 258). Every name of a walk asked
+every slot of the mount table whether it is a mount point, a cache line
+for each, so each filesystem the kernel mounts for itself made every
+walk slower: `/dev` and `/dev/pts` (FS-53, with the table's slots from 8
+to 12), then `/proc`, `/sys` and `/sys/fs/cgroup` (FS-60). FS-82 asks
+one line that mount and unmount keep (`mountpoints.zig`), and the table
+holds 24.
+
+| Commit | `native_stat` | `native_lookup` | `native_tree_walk` | `erofs_tree_walk` |
+| --- | --- | --- | --- | --- |
+| 3768f20, FS-59 (as above, run again) | 463 | 675 | 1358 | 1303 |
+| 53b2cdd: the seed's tree, a filesystem given the directory (FS-52), `/dev` a filesystem (FS-53) | 557 | 774 | 1538 | 1486 |
+| `/proc` and `/sys` filesystems (FS-60) | 646 | 881 | 1077 | 1036 |
+| the mount point found without a scan (FS-82) | 400 | 583 | 730 | 681 |
+
+With four copies `stat` is 687, 636, 709 and 474, `lookup` 545, 615, 695
+and 458. The tree walks fell with FS-60 because a listing and a `stat`
+no longer compare the path's text for `/proc` and `/sys`. Compared to
+Linux `stat` is now 2.0 times, `lookup` 2.4 and the tree walk 2.8 (2.3,
+2.7 and 5.3 at 3768f20). `create`, `unlink`, `fork_wait` and the pipe
+and futex pairs did not move; the cold EROFS reads came out 10% to 30%
+slower in two of the five runs and as before in the three others, the
+run with FS-82 among them, which holds the commit of one of the slow
+runs: the disk's, not the code's.
+
 FS-59 took the split back in the release build (`--myos-only` runs, two
 each, on an idle machine; `vfat_tree_walk` 1703 – 1718 before, 1512 –
 1513 after, 1491 at 790d7d9). Three things, measured one at a time

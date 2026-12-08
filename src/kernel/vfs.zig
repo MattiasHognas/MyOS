@@ -61,7 +61,11 @@
 //! by it.
 //!
 //! **Mounts** are a table of `MAX_MOUNTS` slots, and come and go while
-//! paths are walked on other CPUs, with no lock. A walk finds a mount by
+//! paths are walked on other CPUs, with no lock. Whether a path is a
+//! mount point is said by one cache line for the whole table (`points`,
+//! `mountpoints.zig`: a filter of the mount points' keys, and a tag for
+//! each slot), so a walk reads no slot for a name nothing is mounted at,
+//! and one slot for a name something is. A walk finds a mount by
 //! reading only (`sees`): each slot has its mount's path (its length and
 //! first bytes) and id beside its state, on a cache line nothing writes
 //! but `mount` and `unmount`, and what a reader read is known to be one
@@ -105,6 +109,7 @@
 const std = @import("std");
 pub const names_core = @import("names_core.zig");
 pub const viewmoves = @import("viewmoves.zig");
+pub const mountpoints = @import("mountpoints.zig");
 
 /// What can go wrong with a path or a file. `syscall.zig` gives each its
 /// Linux error number.
@@ -153,12 +158,15 @@ const Mount = struct {
     fs: Fs,
 };
 
-/// More mounts than a small system has; the table is searched in full
-/// for every path.
-pub const MAX_MOUNTS = 12;
+/// What a boot from the disk mounts (9), a Debian tree with `/proc`,
+/// `/sys`, `/dev` and `/dev/pts` mounted in it for its `dpkg` (4), and
+/// room for volumes. A walk does not pay for the size: it reads a slot
+/// only where `points` says a mount may be.
+pub const MAX_MOUNTS = 24;
 
 comptime {
-    std.debug.assert(MAX_MOUNTS <= 16); // a bit each in `Changing.held`
+    std.debug.assert(MAX_MOUNTS <= 32); // a bit each in `Changing.held`
+    std.debug.assert(MAX_STRIPES <= 256); // a byte each in `Changing.stripes`
 }
 
 /// The bytes of a mount's path kept in its slot (`Slot.head`).
@@ -217,6 +225,29 @@ const FILLING: u32 = 1;
 const LIVE: u32 = 2;
 
 var slots: [MAX_MOUNTS]Slot = @splat(.{});
+
+/// Which paths are mount points, and which slots are in use, on one
+/// cache line (`mountpoints.zig`). A slot is in it from before it is
+/// `LIVE` (`mount`) until after it stopped being (`unmount`, while the
+/// slot is `FILLING`), so it never says less than the table holds.
+var points: mountpoints.Index(MAX_MOUNTS) = .{};
+
+/// The slots that may hold a mount, one at a time: for going over the
+/// table without reading its empty slots.
+const LiveSlots = struct {
+    left: u32,
+
+    fn next(it: *LiveSlots) ?*Slot {
+        if (it.left == 0) return null;
+        const s = &slots[@ctz(it.left)];
+        it.left &= it.left - 1;
+        return s;
+    }
+};
+
+fn liveSlots() LiveSlots {
+    return .{ .left = points.live() };
+}
 
 /// The most CPUs that count their holds of mounts apart (as many as the
 /// kernel has CPUs at most, `percpu.MAX_CPUS`); a CPU beyond shares a
@@ -368,13 +399,29 @@ fn sees(s: *Slot, rel: Rel, path: []const u8) ?Hit {
     return .{ .instance = instance, .len = len };
 }
 
-/// The mount at `path` itself, held; null if there is none.
+/// The mount at `path` itself, held; null if there is none. Asked of
+/// every name a walk comes to (`Walk.crossed`), and nearly always
+/// answered by one word of `points`: no slot is read unless the path's
+/// key is a mount point's, and then only a slot with the key's tag.
 fn mountAt(path: []const u8) ?Pinned {
-    for (&slots) |*s| {
+    const key = mountpoints.keyOf(path);
+    if (!points.mayHold(key)) return null;
+    var at = points.next(key, 0);
+    while (at) |i| : (at = points.next(key, i + 1)) {
+        const s = &slots[i];
         const hit = sees(s, .at, path) orelse continue;
         if (pinAs(s, hit.instance)) |p| return p;
     }
     return null;
+}
+
+/// The root's mount, held: `mountAt("/")`, looked for first where the
+/// first mount of a boot is (the first slot).
+fn rootMount() ?Pinned {
+    if (sees(&slots[0], .at, "/")) |hit| {
+        if (pinAs(&slots[0], hit.instance)) |p| return p;
+    }
+    return mountAt("/");
 }
 
 /// What is in a directory, one entry at a time.
@@ -1280,14 +1327,16 @@ pub fn prepareWrite(path: []const u8, walked: ?*const Walked, keep_data: bool) E
 /// the VFS makes is, from `changeBy` until `Changing.end`.
 pub const Changing = struct {
     /// The mounts held, a bit each (their places in the table).
-    held: u16 = 0,
-    stripes: [MAX_MOUNTS]u32 = undefined,
+    held: u32 = 0,
+    /// The count each hold is on (`Pinned.stripe`), a byte each.
+    stripes: [MAX_MOUNTS]u8 = undefined,
     rest: []const u8 = "/",
 
     pub fn end(c: *const Changing) void {
-        for (&slots, 0..) |*s, i| {
-            if (c.held & (@as(@TypeOf(c.held), 1) << @intCast(i)) == 0) continue;
-            const at: At = .{ .slot = s, .stripe = c.stripes[i], .rest = c.rest };
+        var left = c.held;
+        while (left != 0) : (left &= left - 1) {
+            const i = @ctz(left);
+            const at: At = .{ .slot = &slots[i], .stripe = c.stripes[i], .rest = c.rest };
             endChange(&at);
             at.done();
         }
@@ -1299,14 +1348,16 @@ pub const Changing = struct {
 /// until the end).
 pub fn changeBy(ctx: *const anyopaque, rest: []const u8) Changing {
     var c: Changing = .{ .rest = rest };
-    for (&slots, 0..) |*s, i| {
+    var live = liveSlots();
+    while (live.next()) |s| {
         const p = pin(s) orelse continue;
         if (p.mount().fs.ctx != ctx) {
             p.done();
             continue;
         }
+        const i = slotIndex(s);
         c.held |= @as(@TypeOf(c.held), 1) << @intCast(i);
-        c.stripes[i] = p.stripe;
+        c.stripes[i] = @intCast(p.stripe);
         _ = beginChange(&.{ .slot = s, .stripe = p.stripe, .rest = rest });
     }
     return c;
@@ -1428,8 +1479,11 @@ fn fill(s: *Slot, path: []const u8, fs: Fs) void {
 /// is unmounted. Paths at and below it go to `fs` from now on, whatever
 /// was there before.
 pub fn mount(path: []const u8, fs: Fs) error{TooManyMounts}!void {
-    for (&slots) |*s| {
+    for (&slots, 0..) |*s, i| {
         if (s.state.cmpxchgStrong(EMPTY, FILLING, .seq_cst, .seq_cst) != null) continue;
+        // Known as a mount point before the slot says it holds one: a
+        // walk that begins once this has returned finds it.
+        points.add(i, mountpoints.keyOf(path));
         fill(s, path, fs);
         return;
     }
@@ -1454,7 +1508,8 @@ pub const UnmountError = error{
 /// filesystem it is on, for that moment.
 pub fn unmount(path: []const u8) UnmountError!Fs {
     var found: ?*Slot = null;
-    for (&slots) |*s| {
+    var live = liveSlots();
+    while (live.next()) |s| {
         if (sees(s, .at, path) != null) {
             found = s;
         } else if (sees(s, .below, path) != null) return error.Busy;
@@ -1474,6 +1529,9 @@ pub fn unmount(path: []const u8) UnmountError!Fs {
             return error.Busy;
         }
     }
+    // Out of the mount points while the slot is closed: once it is
+    // empty, a new mount may take it and put its own key there.
+    points.remove(slotIndex(s));
     s.state.store(EMPTY, .seq_cst);
     return fs;
 }
@@ -1481,6 +1539,7 @@ pub fn unmount(path: []const u8) UnmountError!Fs {
 /// Remove every mount: for tests.
 pub fn unmountAll() void {
     slots = @splat(.{});
+    points = .{};
     pins = @splat(.{});
 }
 
@@ -1578,7 +1637,8 @@ fn resolve(path: []const u8) ?At {
     while (true) {
         var best: ?*Slot = null;
         var best_hit: Hit = undefined;
-        for (&slots) |*s| {
+        var live = liveSlots();
+        while (live.next()) |s| {
             const hit = sees(s, .above, path) orelse continue;
             if (best == null or hit.len > best_hit.len) {
                 best = s;
@@ -1615,7 +1675,8 @@ const Answer = struct {
 /// change those: `walk` makes the shown path the path it is before each
 /// pass (`moveIn`), so the walk goes through the names of the place a
 /// move shows as through any. Mounts of a view's own (`docs/todo.md`,
-/// "Mounts into per-process views") would change `mountAt`.
+/// "Mounts into per-process views") would change `mountAt`. Whether a
+/// path is a mount point does not depend on the table's size (`points`).
 const Walk = struct {
     /// The mount the walk is in, held (`leave`); null: in none.
     slot: ?*Slot = null,
@@ -1655,7 +1716,7 @@ const Walk = struct {
         st.last_dir = 0;
         st.dropped = droppedNow() orelse 0;
         if (path.len == 0 or path[0] != '/') return;
-        if (mountAt("/")) |p| st.enter(p.slot, p.stripe, 0);
+        if (rootMount()) |p| st.enter(p.slot, p.stripe, 0);
     }
 
     /// Out of the mount the walk is in: its hold let go.
@@ -1983,7 +2044,8 @@ noinline fn nodeByHandle(at: *const At, a: *const Answer) ?Node {
 
 /// Whether a mount lies below `path` (not at it).
 fn mountBelow(path: []const u8) bool {
-    for (&slots) |*s| {
+    var live = liveSlots();
+    while (live.next()) |s| {
         if (sees(s, .below, path) != null) return true;
     }
     return false;
@@ -2230,7 +2292,8 @@ pub fn truncate(node: *const Node, size: u64) Error!void {
 /// Whether `path` is a mount point or has one below it: such a directory
 /// stays where and what it is.
 fn holdsMount(path: []const u8) bool {
-    for (&slots) |*s| {
+    var live = liveSlots();
+    while (live.next()) |s| {
         if (sees(s, .at_or_below, path) != null) return true;
     }
     return false;
@@ -2238,7 +2301,8 @@ fn holdsMount(path: []const u8) bool {
 
 /// Whether a filesystem is mounted at `path` itself.
 pub fn isMountPoint(path: []const u8) bool {
-    for (&slots) |*s| {
+    var live = liveSlots();
+    while (live.next()) |s| {
         if (sees(s, .at, path) != null) return true;
     }
     return false;
@@ -2484,6 +2548,7 @@ noinline fn nextMount(at: *const At, dir: []const u8, cookie: *u64, name_buf: []
     var index: usize = @intCast(cookie.* & ~MOUNTS_PHASE);
     while (index < slots.len) : (index += 1) {
         const s = &slots[index];
+        if (points.live() >> @intCast(index) & 1 == 0) continue; // not its line
         const held = pin(s) orelse continue;
         defer held.done();
         const m = held.mount();
@@ -2958,27 +3023,40 @@ pub const MountLine = struct {
 /// `f(ctx, line)` for every mount in the table, a mount before those
 /// mounted in it (the root first), each held meanwhile.
 pub fn eachMount(ctx: anytype, f: fn (@TypeOf(ctx), *const MountLine) error{OutOfMemory}!void) error{OutOfMemory}!void {
-    var held: [MAX_MOUNTS]?Pinned = @splat(null);
-    defer for (held) |h| if (h) |p| p.done();
-    var order: [MAX_MOUNTS]usize = undefined;
+    // The mounts held: a bit each, and the count each hold is on (small:
+    // the frame is the same whatever the table's size brings).
+    var held: u32 = 0;
+    var stripes: [MAX_MOUNTS]u8 = undefined;
+    defer {
+        var left = held;
+        while (left != 0) : (left &= left - 1) unpin(&slots[@ctz(left)], stripes[@ctz(left)]);
+    }
+    var order: [MAX_MOUNTS]u8 = undefined;
     var n: usize = 0;
-    for (&slots, 0..) |*s, i| {
-        held[i] = pin(s) orelse continue;
+    var live = liveSlots();
+    while (live.next()) |s| {
+        const p = pin(s) orelse continue;
+        const i = slotIndex(s);
+        held |= @as(u32, 1) << @intCast(i);
+        stripes[i] = @intCast(p.stripe);
         // In order of depth: a mount point is deeper than the one it is in
         // (the root's, "/", the least deep).
         const d = if (s.mount.path.len == 1) 0 else depth(s.mount.path);
         var j = n;
-        while (j > 0 and depth(held[order[j - 1]].?.mount().path) > d) : (j -= 1) order[j] = order[j - 1];
-        order[j] = i;
+        while (j > 0 and depth(slots[order[j - 1]].mount.path) > d) : (j -= 1) order[j] = order[j - 1];
+        order[j] = @intCast(i);
         n += 1;
     }
-    for (order[0..n]) |i| {
-        const m = held[i].?.mount();
+    for (order[0..n]) |at| {
+        const i: usize = at;
+        const m = &slots[i].mount;
         // The mount it is in: the one at the longest path it is within.
         var parent: u32 = 0;
         var parent_len: usize = 0;
-        for (held, 0..) |h, k| {
-            const other = (h orelse continue).mount();
+        var others = held;
+        while (others != 0) : (others &= others - 1) {
+            const k: usize = @ctz(others);
+            const other = &slots[k].mount;
             if (k == i or !within(m.path, other.path) or other.path.len > m.path.len) continue;
             if (std.mem.eql(u8, other.path, m.path)) continue;
             if (parent == 0 or other.path.len > parent_len) {

@@ -261,8 +261,22 @@ paths: the read-only initrd at the root (or, when the command line names
 them, the system's myfs state volume laid over its EROFS image from the
 disk as the root, by `fs/overlay.zig`), the filesystem in memory at
 `/tmp`, and FAT32, EROFS and myfs volumes that `mount(2)` puts at a
-directory. The mount table has twelve slots and no lock: a walk finds a
-path's mount by reading the slots
+directory. The mount table has 24 slots (a boot from the disk takes 9,
+a Debian tree with `/proc`, `/sys`, `/dev` and `/dev/pts` mounted in it
+4 more; one more than fit is `ENOSPC`, as Linux's limit gives) and no
+lock. Whether a path is a mount point, which a walk asks of every name
+it comes to, is said by one cache line for the whole table
+(`mountpoints.zig`): a filter of 256 bits, in which each mount point
+sets the bit a hash of its path's length and last eight bytes chooses,
+and a byte of the same hash for each slot. A name whose bit is clear is
+no mount point, and that is all the walk reads for it; one whose bit is
+set is compared with the slots' bytes, eight at a time, and only a slot
+with its byte is read itself, so a walk reads no slot for a name nothing
+is mounted at, whatever the table's size. The line may say more than
+there is, never less: a mount is in it before its slot shows it and out
+of it after the slot stopped, and `mount` and `unmount` write it one at
+a time. A walk finds a path's mount by reading the slots the line
+points to
 (each has its mount's path and id on a cache line nothing else writes),
 and a call holds the mount it uses with a count of its own CPU's while it
 is in the filesystem, so walks on different CPUs write no memory they

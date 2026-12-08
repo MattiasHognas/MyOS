@@ -294,3 +294,212 @@ pub fn mountsUnderWalks() u32 {
     if (vfs.isMountPoint(POINT) or vfs.isDirectory(POINT)) return 9;
     return 0;
 }
+
+// ---------------------------------------------------------------------
+// The mount table full
+
+/// A filesystem of the full table: the directory `/sub` and the file
+/// `/f`, which says which of them it is (`100` and its number).
+const Station = struct {
+    var numbers: [vfs.MAX_MOUNTS]u8 = undefined;
+    var paths: [vfs.MAX_MOUNTS][64]u8 = undefined;
+    var lens: [vfs.MAX_MOUNTS]usize = undefined;
+
+    const BASE = "/fulltable";
+    /// How many are mounted each in the one before; the others are
+    /// beside each other in the root.
+    const NESTED = 5;
+
+    const ops: vfs.Ops = .{ .read = read };
+
+    fn read(_: *const vfs.Node, _: u64, _: []u8) usize {
+        return 0;
+    }
+
+    fn file(ctx: *anyopaque) u64 {
+        return 100 + @as(u64, @as(*const u8, @ptrCast(ctx)).*);
+    }
+
+    fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, _: []u8) void {
+        out.* = .{ .kind = .none };
+        if (std.mem.eql(u8, path, "/sub")) out.kind = .directory;
+        if (std.mem.eql(u8, path, "/f")) out.* = .{ .kind = .file, .handle = file(ctx) };
+    }
+
+    fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
+        if (!std.mem.eql(u8, path, "/f")) return null;
+        return .{ .size = 0, .ctx = file(ctx), .ops = &ops };
+    }
+
+    fn nodeOf(ctx: *anyopaque, handle: u64, _: []const u8) ?vfs.Node {
+        if (handle != file(ctx)) return null;
+        return .{ .size = 0, .ctx = handle, .ops = &ops };
+    }
+
+    fn fs(i: usize) vfs.Fs {
+        numbers[i] = @intCast(i);
+        return .{ .ctx = &numbers[i], .lookup = lookup, .what = what, .node_of = nodeOf };
+    }
+
+    /// Where the mount `i` is (`name`).
+    fn point(i: usize) []const u8 {
+        return paths[i][0..lens[i]];
+    }
+
+    /// The mount `i`'s place: the `/sub` of the one before for the first
+    /// `NESTED`, a name of its own in the root for the others.
+    fn name(i: usize) void {
+        if (i >= NESTED) {
+            lens[i] = (std.fmt.bufPrint(&paths[i], BASE ++ "-{d}", .{i}) catch unreachable).len;
+            return;
+        }
+        var len: usize = BASE.len;
+        @memcpy(paths[i][0..len], BASE);
+        for (0..i) |_| {
+            @memcpy(paths[i][len..][0..4], "/sub");
+            len += 4;
+        }
+        lens[i] = len;
+    }
+
+    fn mount(i: usize) bool {
+        vfs.mount(point(i), fs(i)) catch return false;
+        return true;
+    }
+
+    fn unmount(i: usize) bool {
+        _ = vfs.unmount(point(i)) catch return false;
+        return true;
+    }
+
+    /// The walk of the mount's `/f` comes to its file, by the walk's
+    /// answer and by the path; with `mounted` false, to nothing (the
+    /// root has no such name, and the mount one further out no `/sub/f`).
+    fn found(i: usize, mounted: bool) bool {
+        const path = std.fmt.bufPrint(&name_buf, "{s}/f", .{point(i)}) catch return false;
+        var w: vfs.Walked = undefined;
+        const text = walkOf(path, true, null, &w) catch return false;
+        if (!std.mem.eql(u8, text, path)) return false;
+        if (vfs.isMountPoint(point(i)) != mounted) return false;
+        const by_walk = vfs.lookupWalked(text, &w);
+        const by_path = vfs.lookup(path);
+        defer if (by_walk) |n| vfs.release(&n);
+        defer if (by_path) |n| vfs.release(&n);
+        if (!mounted) return w.kind == .none and by_walk == null and by_path == null;
+        if (w.kind != .file or by_walk == null or by_path == null) return false;
+        return by_walk.?.ctx == 100 + i and by_path.?.ctx == 100 + i;
+    }
+};
+
+fn countMount(n: *usize, _: *const vfs.MountLine) error{OutOfMemory}!void {
+    n.* += 1;
+}
+
+fn mountCount() usize {
+    var n: usize = 0;
+    vfs.eachMount(&n, countMount) catch return 0;
+    return n;
+}
+
+/// The mount table filled to its last slot beside the boot's mounts: one
+/// more is refused (`TooManyMounts`, `ENOSPC` to `mount`), every mount is
+/// walked into (the deepest through four others), the boot's are as they
+/// were; then some are unmounted and mounted again in other slots, and
+/// all unmounted in another order than they came.
+pub fn fullTable() u32 {
+    const before = mountCount();
+    if (before == 0 or before + Station.NESTED + 4 > vfs.MAX_MOUNTS) return 1;
+    const n = vfs.MAX_MOUNTS - before;
+    for (0..n) |i| Station.name(i);
+    // (Whatever is left on a failure: the deepest first.)
+    defer for (0..n) |k| {
+        _ = Station.unmount(n - 1 - k);
+    };
+    for (0..n) |i| if (!Station.mount(i)) return 2;
+    if (mountCount() != vfs.MAX_MOUNTS) return 3;
+
+    // The table is full: by the VFS, and by what `mount` (the system
+    // call) mounts the kernel's own filesystems with, which gives back
+    // what it took.
+    const devtmpfs = kernel_root.kernel.fs.devtmpfs;
+    if (vfs.mount(Station.BASE ++ "-over", Station.fs(0))) |_| return 4 else |e| if (e != error.TooManyMounts) return 4;
+    if (devtmpfs.mountAt(Station.BASE ++ "-over", devtmpfs.get())) |_| return 5 else |e| if (e != error.TooManyMounts) return 5;
+    if (vfs.isMountPoint(Station.BASE ++ "-over")) return 5;
+
+    const walked = fullTableWalked(n);
+    if (walked != 0) return walked;
+    const again = fullTableAgain(n);
+    if (again != 0) return again;
+    return fullTableEmptied(n, before);
+}
+
+/// `fullTable`, its parts (frames of their own: a Debug build's are
+/// large). The `n` mounts of the full table each walked into, cold and
+/// with its names kept; the deepest is through the ones before it, and
+/// what lies beyond it is its own.
+fn fullTableWalked(n: usize) u32 {
+    for (0..2) |_| {
+        for (0..n) |i| if (!Station.found(i, true)) return 10 + @as(u32, @intCast(i));
+        const deepest = Station.point(Station.NESTED - 1);
+        const beyond = std.fmt.bufPrint(&target_buf, "{s}/sub", .{deepest}) catch return 40;
+        if (!comesTo(beyond, true, beyond, .directory) or vfs.isMountPoint(beyond)) return 40;
+        const nothing = std.fmt.bufPrint(&target_buf, "{s}/sub/f", .{deepest}) catch return 41;
+        if (!comesTo(nothing, true, nothing, .none)) return 41;
+        // The boot's mounts, beside them.
+        if (!comesTo("/tmp", true, "/tmp", .directory) or !comesTo("/", true, "/", .directory)) return 42;
+        if (!comesTo("/test/view", true, "/test/view", .file)) return 43;
+        if (!vfs.isDirectory("/proc") or !vfs.isDirectory("/sys/fs/cgroup") or !vfs.isDirectory("/dev/pts")) return 44;
+        if (!vfs.isMountPoint("/proc") or !vfs.isMountPoint("/dev/pts") or vfs.isMountPoint("/test")) return 45;
+    }
+    return 0;
+}
+
+/// A mount with another in it stays. Every second of those beside each
+/// other goes: gone, the others there. Mounted again from the last, each
+/// is in another slot than it was, and the table is full again.
+fn fullTableAgain(n: usize) u32 {
+    if (vfs.unmount(Station.point(0))) |_| return 50 else |e| if (e != error.Busy) return 50;
+    var i: usize = Station.NESTED;
+    while (i < n) : (i += 2) if (!Station.unmount(i)) return 51;
+    for (Station.NESTED..n) |k| {
+        if (!Station.found(k, (k - Station.NESTED) % 2 == 1)) return 52;
+    }
+    for (0..Station.NESTED) |k| if (!Station.found(k, true)) return 53;
+    i = n;
+    while (i > Station.NESTED) {
+        i -= 1;
+        if ((i - Station.NESTED) % 2 == 0 and !Station.mount(i)) return 54;
+    }
+    if (mountCount() != vfs.MAX_MOUNTS) return 55;
+    if (vfs.mount(Station.BASE ++ "-over", Station.fs(0))) |_| return 56 else |e| if (e != error.TooManyMounts) return 56;
+    for (0..n) |k| if (!Station.found(k, true)) return 57;
+    return 0;
+}
+
+/// All unmounted, in another order than they were mounted in: from the
+/// middle outwards those beside each other, the deepest first those in
+/// each other, in turn; `before` mounts are left, the boot's.
+fn fullTableEmptied(n: usize, before: usize) u32 {
+    var nested_left: usize = Station.NESTED;
+    const beside = n - Station.NESTED;
+    for (0..beside) |k| {
+        const from_middle = if (k % 2 == 0) beside / 2 + k / 2 else beside / 2 - 1 - k / 2;
+        if (!Station.unmount(Station.NESTED + from_middle)) return 60;
+        if (!Station.found(Station.NESTED + from_middle, false)) return 61;
+        if (nested_left != 0) {
+            nested_left -= 1;
+            if (!Station.unmount(nested_left)) return 62;
+            if (!Station.found(nested_left, false)) return 63;
+            if (nested_left != 0 and !Station.found(nested_left - 1, true)) return 64;
+        }
+    }
+    while (nested_left != 0) {
+        nested_left -= 1;
+        if (!Station.unmount(nested_left)) return 65;
+    }
+    // Nothing of them is left, and the boot's mounts are all there.
+    for (0..n) |k| if (!Station.found(k, false)) return 70;
+    if (mountCount() != before) return 71;
+    if (!comesTo("/tmp", true, "/tmp", .directory) or !vfs.isMountPoint("/proc") or !vfs.isMountPoint("/")) return 72;
+    return 0;
+}

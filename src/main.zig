@@ -635,7 +635,7 @@ noinline fn initRest() void {
     kernel.names.init(); // paths walked through the cache of names, from the first mount on
     vfs.mountRoot(tarfs.init(initrd_image));
     // The image cannot be written to; /tmp can, and forgets at power-off.
-    vfs.mount("/tmp", tmpfs.init()) catch unreachable; // the second of twelve mounts
+    vfs.mount("/tmp", tmpfs.init()) catch unreachable; // the second mount
     // The device nodes (after the disks and the seed, which have theirs
     // there), and the pseudo-terminals' in them.
     vfs.mount("/dev", kernel.fs.devtmpfs.get()) catch unreachable;
