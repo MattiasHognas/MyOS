@@ -320,8 +320,8 @@ jobs:
   # for its QEMU jobs: the test image (os.iso, and the initrd tree it was
   # made from, in which the checks look for the fixtures), the NVMe test
   # disk, the programs the tests run on the host (net-peer, fsck-myfs,
-  # crash-replay) and the console font (for the add-glibc test's own
-  # builds). Tar keeps the file modes and the sparse disk.
+  # crash-replay) and the console font. Tar keeps the file modes and the
+  # sparse disk.
   build:
     name: Build (${{ matrix.optimize }})
     needs: tools
@@ -402,7 +402,7 @@ jobs:
   # The QEMU scenarios of one build mode, booted from its build job's test
   # image without building anything (MYOS_TEST_PREBUILT): the long suites
   # one to a job, and the rest in "others", with the KASLR check (which
-  # compares their boots) and, in Debug, the add-glibc test.
+  # compares their boots).
   qemu:
     name: QEMU ${{ matrix.part }} (${{ matrix.optimize }})
     needs: build
@@ -416,20 +416,17 @@ jobs:
       matrix:
         optimize: [Debug, ReleaseSafe, ReleaseFast]
         part: [tests, tests_smp, tests_kvm, others]
-    env:
-      ADD_GLIBC: ${{ matrix.optimize == 'Debug' && matrix.part == 'others' }}
     steps:
       - uses: actions/checkout@v7
 
-      # The add-glibc test builds a release image, so it needs what the
-      # build jobs need; the scenarios only QEMU and the host's packages.
+      # (The scenarios need only QEMU and the host's packages.)
       - name: Restore tools
         uses: ./.github/actions/tools
         with:
-          tools: ${{ env.ADD_GLIBC == 'true' && 'qemu debs zig limine xorriso sysroot fixtures' || 'qemu debs' }}
+          tools: qemu debs
 
       - name: Check tool versions
-        run: scripts/check-tools.sh ${{ env.ADD_GLIBC == 'true' && 'qemu zig limine xorriso' || 'qemu' }}
+        run: scripts/check-tools.sh qemu
 
       - name: Download the build
         uses: actions/download-artifact@v8
@@ -462,9 +459,15 @@ jobs:
           MYOS_TEST_PREBUILT: "1"
           MYOS_SIMULATE_FAILURE: ${{ inputs.simulate_failure }}
           PART: ${{ matrix.part }}
+          OPTIMIZE: ${{ matrix.optimize }}
         run: |
           if [[ "$PART" == others ]]; then
-            scripts/test-qemu.sh --except tests tests_smp tests_kvm
+            # (hpet_off in Debug is the UEFI job's: the same kernel on
+            # the same machine without an HPET, and the longest of the
+            # scenarios here.)
+            hpet_off=()
+            [[ "$OPTIMIZE" == Debug ]] && hpet_off=(hpet_off)
+            scripts/test-qemu.sh --except tests tests_smp tests_kvm "${hpet_off[@]}"
           else
             scripts/test-qemu.sh "$PART"
           fi
@@ -480,28 +483,54 @@ jobs:
           MYOS_SIMULATE_FAILURE: ${{ inputs.simulate_failure }}
         run: scripts/test-qemu.sh tests
 
+      - name: Upload serial logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: serial-logs-${{ matrix.optimize }}-${{ matrix.part }}
+          path: zig-out/test/*/serial*.log
+          if-no-files-found: ignore
+
+  # The add-glibc test: a release image, the C library added to it as a
+  # user adds it, and a dynamically linked program run in both. It builds
+  # its own image and takes nothing from the build jobs, so it runs
+  # beside them.
+  add-glibc:
+    name: add-glibc
+    needs: tools
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Restore tools
+        uses: ./.github/actions/tools
+        with:
+          tools: qemu debs zig limine xorriso sysroot fixtures
+
+      - name: Check tool versions
+        run: scripts/check-tools.sh qemu zig limine xorriso
+
+      - name: Fetch console font
+        run: scripts/fetch-font.sh
+
       # Keyed like the build cache of the host-tests job (see there).
       - name: Cache Zig build cache
-        if: env.ADD_GLIBC == 'true'
         uses: actions/cache@v6
         with:
           path: .zig-cache
           key: zig-build-${{ runner.os }}-add-glibc-${{ hashFiles('tools.versions', 'build.zig') }}
 
-      # A release image, the C library added to it as a user adds it, and
-      # a dynamically linked program run in both.
       - name: add-glibc on a release image
-        if: env.ADD_GLIBC == 'true'
         run: tools/add-glibc/test.sh
 
       - name: Upload serial logs
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: serial-logs-${{ matrix.optimize }}-${{ matrix.part }}
-          path: |
-            zig-out/test/*/serial*.log
-            zig-out/test/add-glibc/*.log
+          name: serial-logs-add-glibc
+          path: zig-out/test/add-glibc/*.log
           if-no-files-found: ignore
 
   # Every scenario but the KVM one, booted through OVMF's UEFI firmware
