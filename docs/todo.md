@@ -16,7 +16,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- A file is an object, not its path (FS-52, FS-60), with Debian's first tree made beside it (PROG-9)
+- A file is an object, not its path (FS-52, FS-80), with Debian's first tree made beside it (PROG-9)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt, and taken away again (PROG-19, PROG-20)
 - MyOS installed onto a disk (PROG-12)
@@ -289,18 +289,47 @@ Next free id: FS-63
     the root today, every name above it looked up again, and a relative
     path takes the process's `files_lock` to read the working
     directory: `syscall.zig`, `plainFromUser`).
-- [ ] **FS-60 `/proc` and `/sys` as filesystems that can be mounted
-  anywhere**: `/dev` and `/dev/pts` are (`fs/devtmpfs.zig`,
-  `fs/devpts.zig`), but `/proc`, `/sys` and `/sys/fs/cgroup` are still
-  the kernel's names, compared as text before a filesystem is asked
-  (`procfs.pseudo_mounts`, `syscall.namedBy`), so a tree shown as `/`
-  by `chroot` has no `/proc` and `mount -t proc` is `ENODEV`.
-  - Decided 2026-12-08: planned, with FS-52; what was left of FS-53
-    (devices as nodes, done).
-  - *Needs* FS-52. *Done when*: a program in a Debian tree entered with
-    `chroot` alone, after `mount -t devtmpfs` and `mount -t proc` there,
-    opens `/dev/null` and reads `/proc/self/maps`; and no path of
-    `/proc` or `/sys` is compared as text in `syscall.zig`.
+- [ ] **FS-80 Links of `/proc` that lead to an object**: `/proc/<pid>/fd/<n>`
+  is a link whose target is a text (`fs/proc.zig`, `fdTarget`), which a
+  walk follows by its text: opening `/proc/self/fd/3` of a pipe, a
+  socket or a file removed since is `ENOENT`, where Linux opens the open
+  file itself (bash's `<(...)` gives programs `/dev/fd/63`, a pipe's).
+  `/proc/<pid>/exe` is answered so by the system call layer alone
+  (`syscall.Named.exe_link`, a file to the walk). The walk following a
+  link to an object (Linux's "magic links"), for both.
+  - Decided 2026-12-08: with FS-52's next part, where open files and
+    directories become objects. *Done when*: `cat <(echo x)` in bash
+    prints `x`, and a file opened, removed and opened again through
+    `/proc/self/fd/<n>` reads as before.
+- [ ] **FS-81 Every descriptor's path in `/proc/<pid>/fd`**: an open file
+  keeps its path only when it is a directory or open for writing
+  (`syscall.installOpened`), so the link of a file opened for reading
+  says `anon_inode:[file]` where Linux says its path; and only the
+  caller's own `fd` is there (Linux shows another process's of the same
+  user). Wanted when a program reads another's (`lsof`) or its own
+  files' names back. *Done when*: `ls -l /proc/self/fd` shows the path of
+  a file opened for reading, without a copy of the path for each `open`
+  (`native_lookup` measured before and after).
+- [ ] **FS-82 A mount table a Debian tree fits in**: the boot takes 7
+  of the 12 slots (`/`, `/tmp`, `/dev`, `/dev/pts`, `/proc`, `/sys`,
+  `/sys/fs/cgroup`) and 9 at a boot from the disk (`/root`, `/home`);
+  a Debian install's `dpkg` step wants `/proc`, `/sys`, `/dev` and
+  `/dev/pts` in the tree too: 13. Every name a walk looks at scans the
+  whole table (`vfs.mountAt` from `Walk.crossed`: one load of a slot's
+  own cache line each, and a compare of its length for a live one), so
+  the size is paid on every path; `Changing.held` holds a bit for each
+  slot (16 at most). Proposed: 24 slots, with the scan made cheaper
+  first (the live slots' lengths in one cache line, or a bitmap of the
+  live ones), measured before and after.
+  - *Done when*: 24 mounts work, and `native_stat`, `native_lookup` and
+    `native_tree_walk` are no slower than with 12, measured.
+- [ ] **FS-83 Process and thread IDs as Linux gives them**: MyOS's count
+  up and are never used again (`thread.next_id`); `/proc` shows only IDs
+  below 2^22 (Linux's `PID_MAX_LIMIT`, `procfs_core.MAX_ID`), so after
+  four million threads a process has no directory there. Linux reuses
+  IDs below `pid_max` (`/proc/sys/kernel/pid_max`). *Done when*: IDs
+  wrap below `pid_max`, never giving one that is in use, and a host test
+  shows it.
 
 - [ ] **FS-1 Writing a large file as fast as Linux's ext4**: `native_seq_write`
   3.7 times Linux with one copy (72.8 µs a 64 KiB call against 19.7 µs)
@@ -413,9 +442,9 @@ Next free id: FS-63
     on an idle machine, measured before and after.
   - What reading the code found (2026-12-08; not a profile): a path
     walked from the root whatever it is relative to, and the
-    `files_lock` (FS-52's second step); every path compared with the
-    kernel's own names of `/proc` and `/sys` before a
-    filesystem is asked (`syscall.namedBy`; FS-60; `/dev`'s are gone); and FS-56, FS-57
+    `files_lock` (FS-52's second step); (no longer: every path compared
+    with the kernel's own names of `/proc` and `/sys` before a
+    filesystem was asked, gone 2026-12-08 with FS-60); and FS-56, FS-57
     and FS-58, which are candidates: this task's profile says which of
     them are done, and in what order, and one it does not bear out is
     taken out again.
@@ -930,7 +959,7 @@ Linux) or the view's (said in one place).
   directory of one, for a bind), the place it is shown, and its flags
   (`MS_RDONLY`, `MS_NOSUID`, `MS_NODEV`, `MS_NOEXEC`, looked at by the
   walk, `execve` and `open`); as many entries as memory allows; the
-  filesystem in memory, `/proc` and `/dev` (FS-60) mounted into it by
+  filesystem in memory, `/proc` and `/dev` mounted into it by
   `mount`; `mount` and `umount2` on the caller's table;
   `/proc/self/mountinfo` and `/proc/mounts` saying it. A view made from
   another has a copy of its table. `chroot` and `pivot_root` act on the
@@ -945,7 +974,7 @@ Linux) or the view's (said in one place).
     and `/dev`, and makes the root its own; each is an entry with
     flags, which a pair of paths cannot say. The view's paths stay the
     outer limit of what any entry may show.
-  - *Needs* FS-52, FS-60. *Done when*: a volume mounted by a process in
+  - *Needs* FS-52. *Done when*: a volume mounted by a process in
     a view is seen there and nowhere else, and is unmounted when the
     last process of the view ends; twenty mounts in one view work; a
     write under a mount made read-only is `EROFS` there and goes
@@ -969,8 +998,8 @@ Linux) or the view's (said in one place).
 - [ ] **VIEW-13 `dpkg --root` into a tree shown as `/`**: `dpkg` runs a
   package's maintainer scripts in the tree it installs into by `chroot`,
   which is there (views that move); what is left is to see it work, with
-  what the scripts need of `/dev` and `/proc` in such a tree (FS-60).
-  - *Needs* PROG-1, FS-60. *Done when*: `dpkg --root` installs a package with
+  what the scripts need of `/dev` and `/proc` in such a tree (mountable there since 2026-12-08: `mount -t proc`, `-t devtmpfs`).
+  - *Needs* PROG-1. *Done when*: `dpkg --root` installs a package with
     maintainer scripts into a tree of its own in QEMU, and the scripts
     ran inside it.
 - [ ] **VIEW-6 Who may change the machine's network**: now Linux's effective user
@@ -1353,7 +1382,8 @@ Next free id: PROG-22
     once, while the prompt that asked is still running from the image
     (the kernel lays it at boot only; the link makes it the next
     boot's), and how `dpkg` runs in the tree before then (`chroot`
-    into it, which needs `/proc` and `/sys` there: FS-60;
+    into it, with `/proc`, `/sys` and `/dev` mounted there, which needs
+    room in the mount table: FS-82;
     the unpacking makes none of the three, as `seed` does not).
   - The list made again from `tools/seed/packages.txt` when a seed is
     pinned: the one committed is a stand-in of six packages

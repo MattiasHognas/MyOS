@@ -1,0 +1,414 @@
+//! `/proc` as a filesystem (Linux's proc), mounted at boot at `/proc` and
+//! wherever `mount -t proc` puts it again: one filesystem with nothing of
+//! its own, whose names say what the kernel knows now.
+//!
+//! Its root lists `self`, the machine's files (`procfs.find`), `sys` and
+//! `net` (`procfs.findProc`), then a directory for every process by its
+//! ID. `self` is a link to the caller's (`<pid>`), as on Linux. A
+//! process's directory has its files (`procfs.find`), `task` with a
+//! directory for each thread (`comm`, `stat`), and in the caller's own
+//! also `maps`, `exe` and `fd` (a link for each open descriptor: its path
+//! as the caller's view shows it, where one is kept, else Linux's
+//! `pipe:[0]`, `socket:[0]` or `anon_inode:[...]`).
+//!
+//! `exe` is a link to `stat` without a symbolic link (`lstat`) and to
+//! `getdents`, but the walk does not follow it by a text: it says a file
+//! there, which the system call layer opens, runs and `stat`s as the
+//! program the process runs, view or not, and `readlink` gives as the
+//! view shows it (`syscall.Named.exe_link`), as Linux's link goes to the
+//! file itself. (The general form, links that lead to an object, waits
+//! for open files as objects: `docs/todo.md`.)
+//!
+//! Its files are texts the kernel makes when one is opened, from their
+//! handles (`Fs.generated`, `procfs_core.Handle`), which are their inode
+//! numbers too. Nothing of it is kept in the cache of names
+//! (`Fs.uncached`): every name is asked here. Nothing can be made in it
+//! (`EPERM`); it is listed as read-write in `/proc/mounts`, as Linux's.
+
+const std = @import("std");
+
+const vfs = @import("../vfs.zig");
+const core = @import("../procfs_core.zig");
+const procfs = @import("../procfs.zig");
+const proc = @import("../process.zig");
+const thread = @import("../thread.zig");
+const kview = @import("../view.zig");
+const sysfs = @import("sysfs.zig");
+
+/// The device number `stat` gives everything of it, wherever it is
+/// mounted: the one `/proc` always had here.
+pub const DEV = 20;
+/// `statfs`'s `f_type` (`PROC_SUPER_MAGIC`).
+pub const MAGIC = 0x9fa0;
+
+var instance: u8 = 0;
+
+/// The filesystem, to be mounted.
+pub fn get() vfs.Fs {
+    return .{
+        .ctx = @ptrCast(&instance),
+        .kind = "proc",
+        .dev = DEV,
+        .uncached = true,
+        .generated = true,
+        .lookup = lookup,
+        .is_dir = isDir,
+        .next = next,
+        .readlink = readlink,
+        .what = what,
+        .meta_of = metaOf,
+        .statfs = statfs,
+        .create = create,
+        .mkdir = refused,
+        .unlink = refused,
+        .rmdir = refused,
+    };
+}
+
+fn lookup(_: *anyopaque, _: []const u8) ?vfs.Node {
+    return null; // its files are opened from their handles (`Fs.generated`)
+}
+
+fn create(_: *anyopaque, _: *const vfs.Name) vfs.ChangeError!vfs.Node {
+    return error.NotPermitted;
+}
+
+fn refused(_: *anyopaque, _: *const vfs.Name) vfs.ChangeError!void {
+    return error.NotPermitted;
+}
+
+fn statfs(_: *anyopaque, out: *vfs.Space) void {
+    out.* = .{ .magic = MAGIC, .block_size = 4096, .blocks = 0, .free = 0, .available = 0, .files = 0, .free_files = 0, .read_only = false };
+}
+
+/// The calling process, if the caller is one.
+fn caller() ?*proc.Process {
+    return thread.current().process;
+}
+
+/// Whether the process `pid` is there (the caller's own always is).
+fn exists(me: *proc.Process, pid: u64) bool {
+    if (pid == me.pid) return true;
+    const other = proc.findRetained(pid) orelse return false;
+    proc.release(other);
+    return true;
+}
+
+/// Copy `text` into `buf` as far as it fits; its whole length.
+fn copyTarget(text: []const u8, buf: []u8) usize {
+    const n = @min(text.len, buf.len);
+    @memcpy(buf[0..n], text[0..n]);
+    return text.len;
+}
+
+/// What `path` (inside the mount) is, into `out`; a link's target copied
+/// into `target` as far as it fits. Asked for every name of every walk in
+/// the mount: it parses, and looks a process up at most once.
+fn what(_: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
+    out.* = .{ .kind = .none };
+    const me = caller() orelse {
+        if (path.len == 1) out.* = .{ .kind = .directory, .handle = rootHandle() };
+        return;
+    };
+    switch (core.parse(path)) {
+        .none => {},
+        .root => out.* = .{ .kind = .directory, .handle = rootHandle() },
+        .self => {
+            var buf: [24]u8 = undefined;
+            const text = std.fmt.bufPrint(&buf, "{d}", .{me.pid}) catch unreachable;
+            out.* = .{ .kind = .symlink, .handle = (core.Handle{ .kind = .self_link }).encode().?, .target_len = copyTarget(text, target) };
+        },
+        .top => |whole| topWhat(whole, out),
+        .pid => |p| {
+            if (!exists(me, p.pid)) return;
+            pidWhat(me, p.pid, p.in, out, target);
+        },
+    }
+}
+
+fn rootHandle() u64 {
+    return (core.Handle{ .kind = .root }).encode().?;
+}
+
+/// `what` of a path not in a process's directory: a file of `/proc`
+/// itself, or what is in `/proc/sys` and `/proc/net` (`procfs.findProc`,
+/// by the path as `/proc` has it).
+fn topWhat(path: []const u8, out: *vfs.What) void {
+    if (std.mem.indexOfScalarPos(u8, path, 1, '/') == null) {
+        if (procfs.find(path[1..], false)) |f| {
+            out.* = .{ .kind = .file, .handle = (core.Handle{ .kind = .top_file, .file = @intCast(@backingInt(f)) }).encode().? };
+            return;
+        }
+    }
+    var buf: [96]u8 = undefined;
+    if (path.len + 5 > buf.len) return;
+    const full = std.fmt.bufPrint(&buf, "/proc{s}", .{path}) catch return;
+    const found = procfs.findProc(full) orelse return;
+    switch (found) {
+        .none => {},
+        .directory => out.* = .{ .kind = .directory, .handle = core.fixedHandle(.top_dir, 0, 0, path) },
+        .file => |f| out.* = .{ .kind = .file, .handle = (core.Handle{ .kind = .top_file, .file = @intCast(@backingInt(f)) }).encode().? },
+    }
+}
+
+/// `what` of a path in the directory of the process `pid`, which is there.
+fn pidWhat(me: *proc.Process, pid: u64, in: core.Shape.In, out: *vfs.What, target: []u8) void {
+    const own = pid == me.pid;
+    switch (in) {
+        .dir => out.* = .{ .kind = .directory, .handle = (core.Handle{ .kind = .pid_dir, .pid = pid }).encode().? },
+        .name => |name| {
+            // `exe`: a file to the walk, a link to the rest (above).
+            if (std.mem.eql(u8, name, "exe")) {
+                if (own) out.* = .{ .kind = .file, .handle = (core.Handle{ .kind = .exe, .pid = pid }).encode().? };
+                return;
+            }
+            const f = procfs.find(name, true) orelse return;
+            if (f == .maps and !own) return;
+            out.* = .{ .kind = .file, .handle = (core.Handle{ .kind = .pid_file, .file = @intCast(@backingInt(f)), .pid = pid }).encode().? };
+        },
+        .task => out.* = .{ .kind = .directory, .handle = (core.Handle{ .kind = .task_dir, .pid = pid }).encode().? },
+        .tid => |tid| if (hasThread(me, pid, tid)) {
+            out.* = .{ .kind = .directory, .handle = (core.Handle{ .kind = .tid_dir, .pid = pid, .sub = tid }).encode().? };
+        },
+        .tid_name => |t| {
+            const f: procfs.File = if (std.mem.eql(u8, t.name, "comm")) .task_comm else if (std.mem.eql(u8, t.name, "stat")) .task_stat else return;
+            if (!hasThread(me, pid, t.tid)) return;
+            out.* = .{ .kind = .file, .handle = (core.Handle{ .kind = .tid_file, .file = @intCast(@backingInt(f)), .pid = pid, .sub = t.tid }).encode().? };
+        },
+        .fd => if (own) {
+            out.* = .{ .kind = .directory, .handle = (core.Handle{ .kind = .fd_dir, .pid = pid }).encode().? };
+        },
+        .fd_n => |fd| if (own) {
+            const len = fdTarget(me, fd, target) orelse return;
+            out.* = .{ .kind = .symlink, .handle = (core.Handle{ .kind = .fd_link, .pid = pid, .sub = fd }).encode().?, .target_len = len };
+        },
+    }
+}
+
+/// Whether the process `pid` has the thread `tid`.
+fn hasThread(me: *proc.Process, pid: u64, tid: u64) bool {
+    const p = if (pid == me.pid) me else proc.findRetained(pid) orelse return false;
+    defer if (p != me) proc.release(p);
+    return proc.hasThread(p, tid);
+}
+
+/// What the link of descriptor `fd` of `me` says, copied into `buf` as far
+/// as it fits; its whole length, or null if `fd` is not open. A path kept
+/// with the open file (a directory's, a file's open for writing) as the
+/// caller's view shows it; else what Linux says of a pipe, a socket or an
+/// anonymous file.
+fn fdTarget(me: *proc.Process, fd: u64, buf: []u8) ?usize {
+    const v = @atomicLoad(?*kview.View, &me.view, .acquire);
+    const held = me.files_lock.acquire();
+    defer me.files_lock.release(held);
+    if (fd >= me.files.len) return null;
+    const of = me.files[@intCast(fd)] orelse return null;
+    if (of.path.len != 0) {
+        var shown_buf: [512]u8 = undefined;
+        if (kview.shownOf(v, of.path, &shown_buf)) |shown| return copyTarget(shown, buf);
+    }
+    var text_buf: [48]u8 = undefined;
+    const text = switch (of.kind) {
+        .pipe_read, .pipe_write, .pipe_both => "pipe:[0]",
+        .socket => "socket:[0]",
+        .console, .pty_slave, .pty_master => "/dev/console",
+        else => std.fmt.bufPrint(&text_buf, "anon_inode:[{s}]", .{@tagName(of.kind)}) catch "anon_inode:[file]",
+    };
+    return copyTarget(text, buf);
+}
+
+fn isDir(ctx: *anyopaque, path: []const u8) bool {
+    var w: vfs.What = .{};
+    what(ctx, path, &w, &.{});
+    return w.kind == .directory;
+}
+
+fn readlink(ctx: *anyopaque, path: []const u8, buf: []u8) ?usize {
+    var w: vfs.What = .{};
+    what(ctx, path, &w, buf);
+    return if (w.kind == .symlink) w.target_len else null;
+}
+
+/// What `stat` says besides the type: the handle as the inode number;
+/// a process's things owned by its user, the rest by root's; files 0444
+/// (`comm` 0644), directories 0555, links 0777.
+fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
+    var w: vfs.What = .{};
+    var none: [0]u8 = .{};
+    what(ctx, path, &w, &none);
+    const h = core.Handle.decode(w.handle) orelse return false;
+    out.* = .{ .atime = 0, .mtime = 0, .ctime = 0, .nlink = 1, .mode = 0o444, .ino = w.handle };
+    switch (w.kind) {
+        .directory => {
+            out.mode = 0o555;
+            out.nlink = 2;
+        },
+        .symlink => out.mode = 0o777,
+        .file => if (h.kind == .exe) {
+            out.mode = 0o777;
+        } else if (h.kind == .pid_file and h.file == @backingInt(procfs.File.comm) or h.kind == .tid_file and h.file == @backingInt(procfs.File.task_comm)) {
+            out.mode = 0o644;
+        },
+        else => return false,
+    }
+    if (h.kind != .root and h.kind != .top_file and h.kind != .top_dir and h.kind != .self_link) owner(h.pid, out);
+    return true;
+}
+
+/// The owner of the process `pid`'s things: its effective user and group.
+fn owner(pid: u64, out: *vfs.Meta) void {
+    const me = caller() orelse return;
+    const p = if (pid == me.pid) me else proc.findRetained(pid) orelse return;
+    defer if (p != me) proc.release(p);
+    const cred = proc.credOf(p);
+    out.uid = cred.uid[proc.Cred.EFFECTIVE];
+    out.gid = cred.gid[proc.Cred.EFFECTIVE];
+}
+
+/// The next entry of the directory `dir`. The root: `root_entries`, then
+/// the processes (the cookie past `PIDS_COOKIE` the last ID listed, so
+/// processes that come and go meanwhile move nothing); a process's
+/// directory: `pid_entries`; `task` and `fd`: by ID and number.
+fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.DirEntry {
+    const me = caller() orelse return null;
+    switch (core.parse(dir)) {
+        .root => {
+            while (cookie.* < core.root_entries.len) {
+                const name = core.root_entries[@intCast(cookie.*)];
+                cookie.* += 1;
+                if (entry(ctx, "", name, name_buf)) |e| return e;
+            }
+            const after = if (cookie.* < core.PIDS_COOKIE) 0 else cookie.* - core.PIDS_COOKIE;
+            const pid = proc.pidAfter(after) orelse return null;
+            if (pid > core.MAX_ID) return null;
+            cookie.* = core.PIDS_COOKIE + pid;
+            const name = std.fmt.bufPrint(name_buf, "{d}", .{pid}) catch return null;
+            return .{ .name = name, .kind = .directory, .ino = (core.Handle{ .kind = .pid_dir, .pid = pid }).encode().? };
+        },
+        .top => |whole| return topNext(whole, cookie, name_buf),
+        .pid => |p| {
+            if (!exists(me, p.pid)) return null;
+            switch (p.in) {
+                .dir => {
+                    const count = if (p.pid == me.pid) core.pid_entries.len else core.OTHERS_ENTRIES;
+                    if (cookie.* >= count) return null;
+                    const name = core.pid_entries[@intCast(cookie.*)].name;
+                    cookie.* += 1;
+                    return entry(ctx, dir, name, name_buf);
+                },
+                .task => {
+                    const t = if (p.pid == me.pid) me else proc.findRetained(p.pid) orelse return null;
+                    defer if (t != me) proc.release(t);
+                    const tid = proc.tidAfter(t, cookie.*) orelse return null;
+                    if (tid > core.MAX_ID) return null;
+                    cookie.* = tid;
+                    const name = std.fmt.bufPrint(name_buf, "{d}", .{tid}) catch return null;
+                    return .{ .name = name, .kind = .directory, .ino = (core.Handle{ .kind = .tid_dir, .pid = p.pid, .sub = tid }).encode().? };
+                },
+                .tid => {
+                    const names = [_][]const u8{ "comm", "stat" };
+                    if (cookie.* >= names.len) return null;
+                    const name = names[@intCast(cookie.*)];
+                    cookie.* += 1;
+                    return entry(ctx, dir, name, name_buf);
+                },
+                .fd => {
+                    if (p.pid != me.pid) return null;
+                    const fd = nextFd(me, cookie.*) orelse return null;
+                    cookie.* = fd + 1;
+                    const name = std.fmt.bufPrint(name_buf, "{d}", .{fd}) catch return null;
+                    return .{ .name = name, .kind = .symlink, .ino = (core.Handle{ .kind = .fd_link, .pid = p.pid, .sub = fd }).encode().? };
+                },
+                else => return null,
+            }
+        },
+        else => return null,
+    }
+}
+
+/// The lowest open descriptor of `me` at or above `from`.
+fn nextFd(me: *proc.Process, from: u64) ?u64 {
+    const held = me.files_lock.acquire();
+    defer me.files_lock.release(held);
+    var fd = from;
+    while (fd < me.files.len) : (fd += 1) {
+        if (me.files[@intCast(fd)] != null) return fd;
+    }
+    return null;
+}
+
+/// The entry `name` of the directory `dir` (inside the mount; "" for its
+/// root), as `what` says it is; null if it is nothing (a process's `maps`
+/// of another's). The name is copied into `name_buf`.
+fn entry(ctx: *anyopaque, dir: []const u8, name: []const u8, name_buf: []u8) ?vfs.DirEntry {
+    var path_buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir, name }) catch return null;
+    var w: vfs.What = .{};
+    var none: [0]u8 = .{};
+    what(ctx, path, &w, &none);
+    const h = core.Handle.decode(w.handle);
+    const kind: @FieldType(vfs.DirEntry, "kind") = switch (w.kind) {
+        .directory => .directory,
+        .symlink => .symlink,
+        // `exe`: a link to a listing (`ls -l`), as on Linux.
+        .file => if (h != null and h.?.kind == .exe) .symlink else .file,
+        else => return null,
+    };
+    if (name.len > name_buf.len) return null;
+    @memcpy(name_buf[0..name.len], name);
+    return .{ .name = name_buf[0..name.len], .kind = kind, .ino = w.handle };
+}
+
+/// The next entry of a directory of `/proc/sys` or `/proc/net`
+/// (`procfs.proc_dirs`).
+fn topNext(dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.DirEntry {
+    var buf: [96]u8 = undefined;
+    const full = std.fmt.bufPrint(&buf, "/proc{s}", .{dir}) catch return null;
+    while (procfs.procEntryAt(@intCast(@min(cookie.*, std.math.maxInt(u32))))) |e| {
+        cookie.* += 1;
+        const slash = std.mem.lastIndexOfScalar(u8, e.path, '/').?;
+        if (!std.mem.eql(u8, e.path[0..slash], full)) continue;
+        const name = e.path[slash + 1 ..];
+        if (name.len > name_buf.len) return null;
+        @memcpy(name_buf[0..name.len], name);
+        const ino = if (e.file) |f| (core.Handle{ .kind = .top_file, .file = @intCast(@backingInt(f)) }).encode().? else core.fixedHandle(.top_dir, 0, 0, e.path["/proc".len..]);
+        return .{ .name = name_buf[0..name.len], .kind = if (e.file == null) .directory else .file, .ino = ino };
+    }
+    return null;
+}
+
+/// What the system call layer opens for a generated file (`Fs.generated`)
+/// of this filesystem or of sysfs (`fs/sysfs.zig`), by its handle: the
+/// text of `file`, about the process `pid` (0: the caller, for the
+/// machine's) and its thread `tid`, with the argument `arg`, numbered
+/// `ino` on the device `dev`; or the process's program (`exe`). Null for
+/// a handle of no such file.
+pub const Opened = union(enum) {
+    text: struct { file: procfs.File, pid: u64 = 0, tid: u64 = 0, arg: u8 = 0, ino: u64, dev: u32 },
+    exe,
+};
+
+pub fn openedOf(handle: u64) ?Opened {
+    const h = core.Handle.decode(handle) orelse return null;
+    const file = std.enums.fromInt(procfs.File, h.file) orelse return null;
+    return switch (h.kind) {
+        .exe => .exe,
+        .top_file => .{ .text = .{ .file = file, .ino = handle, .dev = DEV } },
+        .pid_file => .{ .text = .{ .file = file, .pid = h.pid, .ino = handle, .dev = DEV } },
+        .tid_file => .{ .text = .{ .file = file, .pid = h.pid, .tid = h.sub, .ino = handle, .dev = DEV } },
+        .sys_file => .{ .text = .{ .file = file, .arg = @truncate(h.pid), .ino = handle, .dev = sysfs.SYS_DEV } },
+        .cg_file => .{ .text = .{ .file = file, .arg = @truncate(h.pid), .ino = handle, .dev = sysfs.CGROUP_DEV } },
+        else => null,
+    };
+}
+
+/// `statfs`'s `f_type` of the filesystem of the device `dev`, if it is
+/// one of these (what `fstatfs` of a generated file says).
+pub fn magicOfDev(dev: u32) ?i64 {
+    return switch (dev) {
+        DEV => MAGIC,
+        sysfs.SYS_DEV => sysfs.SYS_MAGIC,
+        sysfs.CGROUP_DEV => sysfs.CGROUP_MAGIC,
+        else => null,
+    };
+}

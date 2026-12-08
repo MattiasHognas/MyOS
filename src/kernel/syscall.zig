@@ -17,6 +17,8 @@ const devices = @import("devices.zig");
 const Special = devices.Special;
 const devtmpfs = @import("fs/devtmpfs.zig");
 const devpts = @import("fs/devpts.zig");
+const proc_fs = @import("fs/proc.zig");
+const sysfs = @import("fs/sysfs.zig");
 const seed_dev = @import("block/seed.zig");
 const knetgrant = @import("netgrant.zig");
 const knet = @import("net/stack.zig");
@@ -946,6 +948,9 @@ const ExecArgs = struct {
     /// shows it (what the program is given: a script's interpreter,
     /// `AT_EXECFN`), and the lists.
     req: proc.Exec,
+    /// The program's own path, copied, for an `execve` of
+    /// `/proc/self/exe` (null: none).
+    program: ?[]u8 = null,
 
     /// The lists at `argv` and `envp` copied; 0, or the system call's
     /// error (then nothing is held).
@@ -966,12 +971,24 @@ const ExecArgs = struct {
         // The path as the view shows it; the path walked is the one it
         // is. One the view does not show (a program in a directory open
         // before a `chroot`) is given by its name only.
-        const shown = kview.shownOf(viewNow(), given.text, given.storage[0 .. abi.PATH_MAX - 1]) orelse given.plain_name;
-        exec.req = .{ .path = given.text, .shown = shown, .name = given.plain_name, .argv = exec.args.items(), .envp = exec.env.items() };
+        // `/proc/self/exe`: the program the process runs, by its own path,
+        // view or not (as Linux's link leads to the file itself).
+        exec.program = null;
+        var path = given.text;
+        if (namedWalked(given) == .exe_link) {
+            exec.program = heap.allocator.dupe(u8, thread.current().process.?.name) catch {
+                exec.deinit();
+                return err(.NOMEM);
+            };
+            path = exec.program.?;
+        }
+        const shown = kview.shownOf(viewNow(), path, given.storage[0 .. abi.PATH_MAX - 1]) orelse given.plain_name;
+        exec.req = .{ .path = path, .shown = shown, .name = given.plain_name, .argv = exec.args.items(), .envp = exec.env.items() };
         return 0;
     }
 
     fn deinit(exec: *const ExecArgs) void {
+        if (exec.program) |p| heap.allocator.free(p);
         exec.env.deinit();
         exec.args.deinit();
     }
@@ -2293,7 +2310,8 @@ noinline fn openFifo(id: u64, flags: u64, opened: *OpenFile) ?u64 {
 }
 
 /// `openNamed` of a text made when it is opened (`procfs.zig`), at
-/// `path`: numbered as `stat` of the path numbers it (`generatedStat`).
+/// `path`: numbered, and on the device, as `stat` gives it
+/// (`generatedStat`).
 noinline fn openGenerated(p: *proc.Process, what: *const Named, path: []const u8, access: u64, opened: *OpenFile) ?u64 {
     const g = what.generated;
     // A thread's name can be written (`pthread_setname_np` does it so):
@@ -2316,7 +2334,8 @@ noinline fn openGenerated(p: *proc.Process, what: *const Named, path: []const u8
         break :blk procfs.generate(g.file, other) catch return err(.NOMEM);
     };
     opened.generated = text;
-    opened.node = open_file.memoryNode(text, pathIno(path, ""));
+    opened.node = open_file.memoryNode(text, if (g.ino != 0) g.ino else pathIno(path, ""));
+    opened.node.dev = if (g.dev != 0) g.dev else vfs.devAt(path);
     return null;
 }
 
@@ -2619,14 +2638,17 @@ const Named = union(enum) {
     file,
     directory,
     /// A symbolic link to the program the calling process runs
-    /// (`/proc/self/exe`).
+    /// (`/proc/<pid>/exe` of its own: `fs/proc.zig`), which opens, runs
+    /// and is `stat`ed as that program, view or not, and is read
+    /// (`readlink`) as the view shows it.
     exe_link,
     /// A symbolic link of a filesystem, not followed (the path came from
     /// `Path.fromNoFollow`): what it points to is `vfs.readLink`'s.
     symlink,
-    /// A text file made when it is opened (`procfs.zig`), about the
-    /// process with the ID `pid` (0: none, the machine).
-    generated: struct { file: procfs.File, pid: u64, arg: u8 = 0, tid: u64 = 0 },
+    /// A text file made when it is opened (`procfs.zig`): a file of
+    /// `/proc` or `/sys` by its handle there (`proc_fs.openedOf`), or
+    /// `/etc/resolv.conf` (numbered by its path: `ino` and `dev` 0).
+    generated: Generated,
     /// A device node, by its type and number (`devices.zig`), whatever
     /// its name and filesystem: what opens is the device of the number.
     node: devices.Node,
@@ -2637,10 +2659,14 @@ const Named = union(enum) {
     socket: u64,
 };
 
-/// What `path` (absolute) names, without following a link at its end. The
-/// filesystem's files and directories, and the few entries of `/proc` a
-/// program finds itself by: `/proc`, `/proc/self` and `/proc/<its pid>`
-/// are directories, and `exe` in the last two is a link to its program.
+/// What a generated file is (`proc_fs.Opened`): the text, about which
+/// process (0: the caller, for the machine's), its inode number and
+/// device.
+const Generated = @FieldType(proc_fs.Opened, "text");
+
+/// What `path` (absolute) names, without following a link at its end: by
+/// what its filesystem says (the files of `/proc` and `/sys` by their
+/// handles there: `fs/proc.zig`, `fs/sysfs.zig`).
 fn named(path: []const u8) Named {
     return namedBy(path, null);
 }
@@ -2653,15 +2679,10 @@ fn namedWalked(given: *const Path) Named {
 }
 
 fn namedBy(path: []const u8, walked: ?*const vfs.Walked) Named {
-    if (procEntry(path)) |entry| return entry;
-    if (procfs.findSys(std.mem.trimEnd(u8, path, "/"))) |entry| return switch (entry) {
-        .none => .none,
-        .directory => .directory,
-        .file => |f| .{ .generated = .{ .file = f.file, .pid = 0, .arg = f.arg } },
-    };
     // What the filesystem has there, asked once (through the cache of
     // names): a link, a special file (a FIFO, a socket's name, a device
-    // node), a file or a directory.
+    // node), a file (one the kernel makes when it is opened: by its
+    // handle) or a directory.
     const fs_kind = if (walked) |w| vfs.kindOfWalked(path, w) else vfs.kindOf(path);
     switch (fs_kind.kind) {
         .symlink => return .symlink,
@@ -2673,12 +2694,18 @@ fn namedBy(path: []const u8, walked: ?*const vfs.Walked) Named {
                 .char, .block => .{ .node = s.asNode().? },
             };
         },
-        .file => return .file,
+        .file => {
+            if (!fs_kind.generated) return .file;
+            return switch (proc_fs.openedOf(fs_kind.handle) orelse return .none) {
+                .exe => .exe_link,
+                .text => |t| .{ .generated = t },
+            };
+        },
         else => {},
     }
     // The resolver's configuration, unless the filesystem has a file of
     // its own there: made from what the network was told (`procfs.zig`).
-    if (std.mem.eql(u8, path, "/etc/resolv.conf")) return .{ .generated = .{ .file = .resolv_conf, .pid = 0 } };
+    if (std.mem.eql(u8, path, "/etc/resolv.conf")) return .{ .generated = .{ .file = .resolv_conf, .ino = 0, .dev = 0 } };
     return if (fs_kind.kind == .directory or fs_kind.mount_below) .directory else .none;
 }
 
@@ -2698,52 +2725,6 @@ fn missing(path: []const u8) u64 {
     return err(.NOENT);
 }
 
-fn procEntry(path: []const u8) ?Named {
-    const p = thread.current().process orelse return null;
-    var rest = std.mem.trimEnd(u8, path, "/");
-    if (!std.mem.startsWith(u8, rest, "/proc")) return null;
-    rest = rest["/proc".len..];
-    if (rest.len == 0) return .directory;
-    if (rest[0] != '/') return null; // "/process", say
-    rest = rest[1..];
-    // "/proc/<name>", or "/proc/<self or the caller's ID>[/<name>]".
-    const slash = std.mem.indexOfScalar(u8, rest, '/');
-    const first = rest[0 .. slash orelse rest.len];
-    const pid: u64 = if (std.mem.eql(u8, first, "self")) p.pid else std.fmt.parseInt(u64, first, 10) catch {
-        if (slash == null) if (procfs.find(first, false)) |file| return .{ .generated = .{ .file = file, .pid = 0 } };
-        // "/proc/sys/..." and "/proc/net/..." (`procfs.findProc`).
-        if (procfs.findProc(std.mem.trimEnd(u8, path, "/"))) |entry| return switch (entry) {
-            .none => .none,
-            .directory => .directory,
-            .file => |f| .{ .generated = .{ .file = f, .pid = 0 } },
-        };
-        return .none;
-    };
-    if (pid != p.pid) {
-        const other = proc.findRetained(pid) orelse return .none;
-        proc.release(other);
-    }
-    const name = rest[(slash orelse return .directory) + 1 ..];
-    // Its threads: `task/<tid>`, with each one's `comm` and `stat`.
-    if (std.mem.eql(u8, name, "task")) return .directory;
-    if (std.mem.startsWith(u8, name, "task/")) {
-        const in_task = name["task/".len..];
-        const slash2 = std.mem.indexOfScalar(u8, in_task, '/');
-        const tid = std.fmt.parseInt(u64, in_task[0 .. slash2 orelse in_task.len], 10) catch return .none;
-        const target = if (pid == p.pid) p else proc.findRetained(pid) orelse return .none;
-        defer if (target != p) proc.release(target);
-        if (!proc.hasThread(target, tid)) return .none;
-        const leaf = in_task[(slash2 orelse return .directory) + 1 ..];
-        const file: procfs.File = if (std.mem.eql(u8, leaf, "comm")) .task_comm else if (std.mem.eql(u8, leaf, "stat")) .task_stat else return .none;
-        return .{ .generated = .{ .file = file, .pid = pid, .tid = tid } };
-    }
-    // Only a process's own directory has `exe` and `maps`.
-    if (std.mem.eql(u8, name, "exe")) return if (pid == p.pid) .exe_link else .none;
-    const file = procfs.find(name, true) orelse return .none;
-    if (file == .maps and pid != p.pid) return .none;
-    return .{ .generated = .{ .file = file, .pid = pid } };
-}
-
 /// The file `path` names, following the link if it is one. Null if it
 /// names nothing or a directory. The node holds the file: `vfs.release`.
 fn fileAt(path: []const u8) ?vfs.Node {
@@ -2754,25 +2735,19 @@ fn fileAt(path: []const u8) ?vfs.Node {
     };
 }
 
-/// What `stat` says about a directory: its mount's device, or that of
-/// the kernel's own filesystem it is in (`/proc`, `/sys`:
-/// `procfs.pseudo_mounts`); its filesystem's inode number, or one made
-/// of its path (`pathIno`).
+/// What `stat` says about a directory: its mount's device; its
+/// filesystem's inode number, or one made of its path (`pathIno`).
 fn directoryStat(path: []const u8) abi.Stat {
     var st: abi.Stat = .{};
     st.nlink = 2;
     // All of it where the filesystem keeps it for directories (one on a
-    // disk), asked once.
+    // disk, `/proc`), asked once.
     var m: vfs.Meta = undefined;
     if (vfs.metaAt(path, &m)) {
         st.mode = abi.S.IFDIR;
         metaStat(&st, &m);
     } else directoryStatKept(path, &st);
     if (st.ino == 0) st.ino = pathIno(path, "");
-    if (procfs.pseudoDev(path)) |dev| {
-        st.dev = dev;
-        st.ino = pathIno(path, "");
-    }
     return st;
 }
 
@@ -2820,21 +2795,18 @@ fn metaStat(st: *abi.Stat, m: *const vfs.Meta) void {
     if (m.dev != 0) st.dev = m.dev;
 }
 
-/// What `stat` says about a text file of `/proc` at `path`: a file of no
-/// length, as on Linux, since its text does not exist until it is
-/// opened; numbered by its path. (`/etc/resolv.conf`, made so too, is on
-/// the mount it is in.)
-fn generatedStat(path: []const u8) abi.Stat {
+/// What `stat` says about the text file `g` at `path` (`/proc`, `/sys`):
+/// a file of no length, as on Linux, since its text does not exist until
+/// it is opened; numbered by its handle, on its filesystem's device.
+/// (`/etc/resolv.conf`, made so too, by its path, on the mount it is in.)
+fn generatedStat(g: *const Generated, path: []const u8) abi.Stat {
     var st: abi.Stat = .{};
     st.mode = abi.S.IFREG | 0o444;
-    st.dev = procfs.pseudoDev(path) orelse vfs.devAt(path);
-    st.ino = pathIno(path, "");
+    st.dev = if (g.dev != 0) g.dev else vfs.devAt(path);
+    st.ino = if (g.ino != 0) g.ino else pathIno(path, "");
     st.nlink = 1;
     return st;
 }
-
-/// The device of `/proc`, which its texts are on.
-const PROC_DEV = (procfs.pseudoMountOf("/proc") orelse unreachable).dev;
 
 /// What `stat` says about the device node `node` at `path`: its type and
 /// number, and what its filesystem keeps of it (mode, owner, and an
@@ -3351,13 +3323,18 @@ noinline fn statInto(what: *const Named, given: *const Path, flags: u64, out: *a
 /// made it 848 bytes in a Debug build (2026-12-01).
 noinline fn statOtherInto(what: *const Named, path: []const u8, out: *abi.Stat) void {
     switch (what.*) {
-        .generated => out.* = generatedStat(path),
+        .generated => |*g| out.* = generatedStat(g, path),
         else => {
             out.* = .{};
-            out.mode = abi.S.IFLNK | 0o777;
-            out.dev = procfs.pseudoDev(path) orelse 1;
+            out.mode = abi.S.IFLNK;
             out.ino = pathIno(path, "");
             out.nlink = 1;
+            // Its number, owner and device as `/proc` gives them.
+            var m: vfs.Meta = undefined;
+            if (vfs.metaAt(path, &m)) metaStat(out, &m) else {
+                out.mode |= 0o777;
+                out.dev = vfs.devAt(path);
+            }
         },
     }
 }
@@ -3680,55 +3657,12 @@ const ListEntry = struct { name: []const u8, type: u8, ino: u64 = 0 };
 /// The filesystem layer's own positions follow, moved up by `LIST_BASE`.
 const LIST_BASE = 16;
 
-/// The entries of the directory `dir` of `procfs.sys_tree`.
-fn sysChildren(comptime dir: []const u8) []const ListEntry {
-    comptime {
-        @setEvalBranchQuota(20_000);
-        var list: []const ListEntry = &.{};
-        for (procfs.sys_tree) |c| {
-            const slash = std.mem.lastIndexOfScalar(u8, c.path, '/').?;
-            if (!std.mem.eql(u8, c.path[0..slash], dir)) continue;
-            list = list ++ &[_]ListEntry{.{ .name = c.path[slash + 1 ..], .type = if (c.file == null) abi.DT.DIR else abi.DT.REG }};
-        }
-        const final = list[0..list.len].*;
-        return &final;
-    }
-}
-
-/// The entries of `/proc` and `/` that no filesystem holds.
+/// The entries of `/` that its filesystem may not have: the places the
+/// kernel mounts its own filesystems at (the initrd has no directories
+/// for them). Every other directory lists only what its filesystem has.
 noinline fn extraEntries(dir: []const u8) []const ListEntry {
     const DIR = abi.DT.DIR;
-    const REG = abi.DT.REG;
-    if (std.mem.eql(u8, dir, "/")) return &.{ .{ .name = "proc", .type = DIR }, .{ .name = "dev", .type = DIR }, .{ .name = "sys", .type = DIR } };
-    inline for (procfs.sys_tree) |e| {
-        if (e.file == null and std.mem.eql(u8, dir, e.path)) return comptime sysChildren(e.path);
-    }
-    if (std.mem.eql(u8, dir, "/proc")) return &.{ .{ .name = "self", .type = DIR }, .{ .name = "stat", .type = REG }, .{ .name = "meminfo", .type = REG }, .{ .name = "cpuinfo", .type = REG }, .{ .name = "syscalls", .type = REG }, .{ .name = "lockstat", .type = REG }, .{ .name = "mounts", .type = REG }, .{ .name = "sys", .type = DIR }, .{ .name = "net", .type = DIR } };
-    // A thread's directory, `/proc/<pid>/task/<tid>`.
-    if (named(dir) == .directory and std.mem.indexOf(u8, dir, "/task/") != null) return &.{ .{ .name = "comm", .type = REG }, .{ .name = "stat", .type = REG } };
-    if (named(dir) == .directory and std.mem.endsWith(u8, dir, "/task")) return &.{};
-    if (named(dir) == .directory and std.mem.startsWith(u8, dir, "/proc/")) {
-        const own = std.mem.eql(u8, dir, "/proc/self") or blk: {
-            var id_buf: [24]u8 = undefined;
-            const me = thread.current().process orelse break :blk false;
-            break :blk std.mem.eql(u8, dir, std.fmt.bufPrint(&id_buf, "/proc/{d}", .{me.pid}) catch break :blk false);
-        };
-        const all = &[_]ListEntry{
-            .{ .name = "stat", .type = REG },
-            .{ .name = "cmdline", .type = REG },
-            .{ .name = "comm", .type = REG },
-            .{ .name = "mountinfo", .type = REG },
-            .{ .name = "cgroup", .type = REG },
-            .{ .name = "schedstat", .type = REG },
-            .{ .name = "status", .type = REG },
-            .{ .name = "statm", .type = REG },
-            .{ .name = "mounts", .type = REG },
-            .{ .name = "task", .type = DIR },
-            .{ .name = "exe", .type = abi.DT.LNK },
-            .{ .name = "maps", .type = REG },
-        };
-        return if (own) all else all[0..10];
-    }
+    if (dir.len == 1) return &.{ .{ .name = "proc", .type = DIR }, .{ .name = "dev", .type = DIR }, .{ .name = "sys", .type = DIR } };
     return &.{};
 }
 
@@ -3738,7 +3672,7 @@ noinline fn nextEntry(dir: []const u8, position: *u64, name_buf: []u8) ?ListEntr
     // (A small frame: the filesystem is asked from here, and goes deep.)
     const extra = extraEntries(dir);
     var out: ListEntry = undefined;
-    switch (ownEntry(dir, extra, position, name_buf, &out)) {
+    switch (ownEntry(extra, position, &out)) {
         .entry => return out,
         .end => return null,
         .filesystem => {},
@@ -3747,10 +3681,10 @@ noinline fn nextEntry(dir: []const u8, position: *u64, name_buf: []u8) ?ListEntr
 }
 
 /// What this file lists of `dir` itself, before the filesystem's entries:
-/// "." and "..", `extra`, the threads and processes of `/proc`.
+/// "." and "..", then `extra`.
 /// `.filesystem`: the filesystem's turn, its positions moved up by
 /// `LIST_BASE`.
-noinline fn ownEntry(dir: []const u8, extra: []const ListEntry, position: *u64, name_buf: []u8, out: *ListEntry) enum { entry, end, filesystem } {
+noinline fn ownEntry(extra: []const ListEntry, position: *u64, out: *ListEntry) enum { entry, end, filesystem } {
     if (position.* < LIST_BASE) {
         const index: usize = @intCast(position.*);
         position.* += 1;
@@ -3763,30 +3697,6 @@ noinline fn ownEntry(dir: []const u8, extra: []const ListEntry, position: *u64, 
             return .entry;
         }
         position.* = LIST_BASE;
-    }
-    if (std.mem.startsWith(u8, dir, "/proc/") and std.mem.endsWith(u8, dir, "/task") and named(dir) == .directory) {
-        // A directory for each thread of the process, lowest ID first, as
-        // for the processes in `/proc` below.
-        const pid_text = dir["/proc/".len .. dir.len - "/task".len];
-        const me = thread.current().process orelse return .end;
-        const pid = if (std.mem.eql(u8, pid_text, "self")) me.pid else std.fmt.parseInt(u64, pid_text, 10) catch return .end;
-        const target = if (pid == me.pid) me else proc.findRetained(pid) orelse return .end;
-        defer if (target != me) proc.release(target);
-        const next = proc.tidAfter(target, position.* - LIST_BASE) orelse return .end;
-        position.* = LIST_BASE + next;
-        const name = std.fmt.bufPrint(name_buf, "{d}", .{next}) catch return .end;
-        out.* = .{ .name = name, .type = abi.DT.DIR };
-        return .entry;
-    }
-    if (std.mem.eql(u8, dir, "/proc")) {
-        // Then a directory for each process, lowest ID first: the position
-        // is LIST_BASE + the last ID listed, so processes that come and go
-        // meanwhile move nothing.
-        const next = proc.pidAfter(position.* - LIST_BASE) orelse return .end;
-        position.* = LIST_BASE + next;
-        const name = std.fmt.bufPrint(name_buf, "{d}", .{next}) catch return .end;
-        out.* = .{ .name = name, .type = abi.DT.DIR };
-        return .entry;
     }
     return .filesystem;
 }
@@ -3916,10 +3826,9 @@ fn statFd(fd: u64, st: *abi.Stat) ?u64 {
         .file => if (devnode.of(&of.node)) |d| {
             st.* = blockStat(d);
         } else {
+            // (A text of `/proc`'s or `/sys`'s: its node has the number and
+            // device `stat` gives, and its text's length.)
             fileStat(&of.node, st);
-            // A text of `/proc`'s (its path is not kept): on `/proc`'s
-            // device, with its text's length and its own number.
-            if (of.generated != null) st.dev = PROC_DEV;
         },
     }
     return null;
@@ -7322,16 +7231,17 @@ fn sysSysinfo(ptr: u64) u64 {
 
 /// `statfs`: a filesystem on a disk says how large and full it is
 /// (`statFsOf`); the rest are in memory; `/proc`, `/sys` and
-/// `/sys/fs/cgroup` say they are what Linux's are (`procfs.fsMagic`),
-/// which is how a runtime finds control groups (v2) to read its limits
-/// from. `ENOENT` for a path that does not exist.
+/// `/sys/fs/cgroup` say they are what Linux's are (`fs/proc.zig`,
+/// `fs/sysfs.zig`), which is how a runtime finds control groups (v2) to
+/// read its limits from. `ENOENT` for a path that does not exist.
 /// `fstatfs`: `statfs` of the filesystem the descriptor's file is on: a
 /// directory or a file opened for writing by its path, a file of `/proc`
-/// as such, anything else as in memory.
+/// or `/sys` by its device, anything else as in memory.
 fn sysFstatfs(fd: u64, ptr: u64) u64 {
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
-    const st: abi.StatFs = if (of.generated != null) .{ .type = 0x9fa0 } else statFsOf(if (of.path.len != 0) of.path else "/");
+    const generated_magic: ?i64 = if (of.generated != null) proc_fs.magicOfDev(of.node.dev) else null;
+    const st: abi.StatFs = if (generated_magic) |m| .{ .type = m, .bsize = 4096, .frsize = 4096 } else statFsOf(if (of.path.len != 0) of.path else "/");
     return if (toUser(ptr, st)) 0 else err(.FAULT);
 }
 
@@ -7469,9 +7379,10 @@ fn sysSetgroups(size: u64, list: u64) u64 {
 /// read-only (`EROFS` for read-write on a device that cannot be written).
 /// The source is a path to a block device's node (`/dev/nvme0n1p2`, or
 /// one `mknod` made anywhere), as on Linux: the device of its number.
-/// "devtmpfs" and "devpts" mount the kernel's `/dev` (`fs/devtmpfs.zig`)
-/// and `/dev/pts` (`fs/devpts.zig`) there too, their source not looked
-/// at. Another type is `ENODEV`;
+/// "devtmpfs", "devpts", "proc", "sysfs" and "cgroup2" mount the kernel's
+/// `/dev` (`fs/devtmpfs.zig`), `/dev/pts` (`fs/devpts.zig`), `/proc`
+/// (`fs/proc.zig`), `/sys` and `/sys/fs/cgroup` (`fs/sysfs.zig`) there
+/// too, their source not looked at. Another type is `ENODEV`;
 /// `MS_RDONLY` is needed for EROFS (`EROFS` without it: it cannot be
 /// written), and a flag beyond those that ask for no more than that is
 /// `EINVAL` (no remount, bind or move); `data` (the options) is not
@@ -7502,7 +7413,7 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
     // own filesystems have none: their source is not looked at).
     var device: ?*const blk_device.Device = null;
     switch (kind) {
-        .devtmpfs, .devpts => {},
+        .devtmpfs, .devpts, .proc, .sysfs, .cgroup2 => {},
         .vfat, .erofs, .myfs => if (mountSource(source_ptr, &device)) |e| return e,
     }
     var target = switch (Path.from(CWD, target_ptr)) {
@@ -7516,7 +7427,7 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
         else => return err(.NOTDIR),
     }
     if (device) |d| return mountAs(kind, d.name, target.text, read_only);
-    devtmpfs.mountAt(target.text, if (kind == .devpts) devpts.get() else devtmpfs.get()) catch |e| return switch (e) {
+    devtmpfs.mountAt(target.text, kernelFs(kind)) catch |e| return switch (e) {
         error.OutOfMemory => err(.NOMEM),
         error.TooManyMounts => err(.NOSPC),
         error.Busy => err(.BUSY),
@@ -7524,7 +7435,18 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
     return 0;
 }
 
-const MountType = enum { vfat, erofs, myfs, devtmpfs, devpts };
+const MountType = enum { vfat, erofs, myfs, devtmpfs, devpts, proc, sysfs, cgroup2 };
+
+/// The kernel's own filesystem of type `kind`, which has no device.
+fn kernelFs(kind: MountType) vfs.Fs {
+    return switch (kind) {
+        .devpts => devpts.get(),
+        .proc => proc_fs.get(),
+        .sysfs => sysfs.get(),
+        .cgroup2 => sysfs.getCgroup(),
+        else => devtmpfs.get(),
+    };
+}
 
 /// The block device whose node `mount`'s source names, into `out`: an
 /// error number, or null. In a frame of its own: its path is not in
@@ -7554,7 +7476,7 @@ noinline fn mountAs(kind: MountType, device: []const u8, target: []const u8, rea
         .vfat => fatfs.mount(device, target, read_only),
         .erofs => erofsfs.mount(device, target),
         .myfs => myfsfs.mount(device, target, read_only),
-        .devtmpfs, .devpts => unreachable, // (`devtmpfs.mountAt`)
+        .devtmpfs, .devpts, .proc, .sysfs, .cgroup2 => unreachable, // (`devtmpfs.mountAt`)
     };
     mounted catch |e| return switch (e) {
         error.NoDevice => err(.NOENT),
@@ -7606,13 +7528,12 @@ noinline fn mayNotPrivileged() ?u64 {
 }
 
 /// What `statfs` says of the filesystem `path` is on: a filesystem on a
-/// disk says how large and how full it is (`vfs.spaceAt`); the rest are
-/// in memory, and say what `procfs.fsMagic` gives, as do the kernel's
-/// own (`/proc`, `/sys`), whatever the filesystem below them is.
+/// disk says how large and how full it is, and the kernel's own (`/proc`,
+/// `/sys`, `/dev/pts`) their magic numbers (`vfs.spaceAt`); the rest are
+/// in memory (`TMPFS_MAGIC`).
 fn statFsOf(path: []const u8) abi.StatFs {
-    if (procfs.pseudoMountOf(path) != null) return .{ .type = procfs.fsMagic(path) };
     var sp: vfs.Space = undefined;
-    if (!vfs.spaceAt(path, &sp)) return .{ .type = procfs.fsMagic(path) };
+    if (!vfs.spaceAt(path, &sp)) return .{ .type = 0x01021994 }; // TMPFS_MAGIC
     return .{
         .type = sp.magic,
         .bsize = sp.block_size,

@@ -44,7 +44,13 @@
 //! is the reader's memory limit, `memory.current` what it uses.
 //!
 //! `/proc/self` is the calling process's directory, and there is one for
-//! every process by its ID; only the caller's own has `exe` and `maps`.
+//! every process by its ID; only the caller's own has `exe`, `maps` and
+//! `fd`.
+//!
+//! What is here is what the files say, and which names there are; the
+//! filesystems that show them, mounted at `/proc`, `/sys` and
+//! `/sys/fs/cgroup` and wherever `mount` puts them, are `fs/proc.zig` and
+//! `fs/sysfs.zig`.
 
 const std = @import("std");
 
@@ -208,119 +214,63 @@ pub fn findSys(path: []const u8) ?union(enum) { none, directory, file: struct { 
 
 /// The files of `/proc/sys` and `/proc/net` below their directories: what
 /// `sysctl` reads of the kernel's settings and `ifconfig` and `netstat`
-/// of the network. Null if the path (its trailing slashes taken off) is
-/// none of them.
+/// of the network. A directory lists the entries whose parent it is
+/// (`fs/proc.zig`).
+pub const ProcEntry = struct { path: []const u8, file: ?File };
+pub const proc_tree = [_]ProcEntry{
+    .{ .path = "/proc/sys", .file = null },
+    .{ .path = "/proc/sys/kernel", .file = null },
+    .{ .path = "/proc/sys/kernel/ostype", .file = .sys_ostype },
+    .{ .path = "/proc/sys/kernel/osrelease", .file = .sys_osrelease },
+    .{ .path = "/proc/sys/kernel/version", .file = .sys_version },
+    .{ .path = "/proc/sys/kernel/hostname", .file = .sys_hostname },
+    .{ .path = "/proc/sys/kernel/domainname", .file = .sys_domainname },
+    .{ .path = "/proc/net", .file = null },
+    .{ .path = "/proc/net/dev", .file = .net_dev },
+    .{ .path = "/proc/net/tcp", .file = .net_tcp },
+    .{ .path = "/proc/net/tcp6", .file = .net_tcp6 },
+};
+
+/// The entry `i` of `proc_tree`, null past its end (`fs/proc.zig` lists
+/// them by it).
+pub fn procEntryAt(i: u32) ?ProcEntry {
+    return if (i < proc_tree.len) proc_tree[i] else null;
+}
+
+/// What the path (as `/proc` has it, no trailing slash) names in
+/// `/proc/sys` and `/proc/net`: a directory, one of the generated files;
+/// null if it is none of them.
 pub fn findProc(path: []const u8) ?union(enum) { none, directory, file: File } {
-    const table = [_]struct { path: []const u8, file: ?File }{
-        .{ .path = "/proc/sys", .file = null },
-        .{ .path = "/proc/sys/kernel", .file = null },
-        .{ .path = "/proc/sys/kernel/ostype", .file = .sys_ostype },
-        .{ .path = "/proc/sys/kernel/osrelease", .file = .sys_osrelease },
-        .{ .path = "/proc/sys/kernel/version", .file = .sys_version },
-        .{ .path = "/proc/sys/kernel/hostname", .file = .sys_hostname },
-        .{ .path = "/proc/sys/kernel/domainname", .file = .sys_domainname },
-        .{ .path = "/proc/net", .file = null },
-        .{ .path = "/proc/net/dev", .file = .net_dev },
-        .{ .path = "/proc/net/tcp", .file = .net_tcp },
-        .{ .path = "/proc/net/tcp6", .file = .net_tcp6 },
-    };
-    for (table) |e| {
+    for (proc_tree) |e| {
         if (!std.mem.eql(u8, path, e.path)) continue;
         return if (e.file) |f| .{ .file = f } else .directory;
     }
     return null;
 }
 
-/// The filesystem `statfs` reports `path` (absolute) to be on, by its
-/// magic number: Linux's for `/proc`, `/sys` and the control groups; the
-/// one in memory for everything else.
-pub fn fsMagic(path: []const u8) i64 {
-    const m = pseudoMountOf(path) orelse return 0x01021994; // TMPFS_MAGIC
-    return m.magic;
-}
-
-/// A filesystem of the kernel's own, which is no mount of the VFS's
-/// (`syscall.named` makes what is in it), as `/proc/mounts` lists it and
-/// `stat` gives its device.
-pub const PseudoMount = struct {
-    path: []const u8,
-    kind: []const u8,
-    /// Its device number: an anonymous one (major 0), below those of the
-    /// VFS's mounts (`vfs.FIRST_MOUNT_MINOR`).
-    dev: u32,
-    magic: i64,
-    read_only: bool,
-    /// Its place in `pseudo_mounts` of the mount its mount point is in;
-    /// null: the root's.
-    parent: ?u8 = null,
-};
-
-/// The kernel's own filesystems, a mount point before what is mounted in
-/// it. Their ids in `/proc/self/mountinfo` are `PSEUDO_ID` and up.
-/// (`/dev` and `/dev/pts` are mounts of the VFS's: `fs/devtmpfs.zig`,
-/// `fs/devpts.zig`, with the devices 23 and 0x18 they had here.)
-pub const pseudo_mounts = [_]PseudoMount{
-    .{ .path = "/proc", .kind = "proc", .dev = 20, .magic = 0x9fa0, .read_only = false }, // PROC_SUPER_MAGIC
-    .{ .path = "/sys", .kind = "sysfs", .dev = 21, .magic = 0x62656572, .read_only = true }, // SYSFS_MAGIC
-    .{ .path = "/sys/fs/cgroup", .kind = "cgroup2", .dev = 22, .magic = 0x63677270, .read_only = true, .parent = 1 }, // CGROUP2_SUPER_MAGIC
-};
-
-/// The id of `pseudo_mounts[0]` in `/proc/self/mountinfo`: past those of
-/// the VFS's mounts (`vfs.MountLine.id`).
-const PSEUDO_ID = 20;
-
-/// The kernel's own filesystem `path` (absolute, normalized) is in, if
-/// it is in one: the deepest whose mount point it is at or below.
-pub fn pseudoMountOf(path: []const u8) ?*const PseudoMount {
-    var found: ?*const PseudoMount = null;
-    for (&pseudo_mounts) |*m| {
-        const under = std.mem.startsWith(u8, path, m.path) and (path.len == m.path.len or path[m.path.len] == '/');
-        if (under and (found == null or m.path.len > found.?.path.len)) found = m;
-    }
-    return found;
-}
-
-/// The device `stat` gives what `path` names, if it is in one of the
-/// kernel's own filesystems (`pseudo_mounts`).
-pub fn pseudoDev(path: []const u8) ?u32 {
-    const m = pseudoMountOf(path) orelse return null;
-    return m.dev;
-}
-
 /// `/proc/mounts` (`info` false) or `/proc/self/mountinfo` (true): the
-/// VFS's mounts (`vfs.eachMount`), then the kernel's own filesystems, in
-/// Linux's formats.
+/// VFS's mounts (`vfs.eachMount`), the kernel's own (`/proc`, `/sys`,
+/// `/dev`) among them, in Linux's formats.
 noinline fn mountsText(info: bool) error{OutOfMemory}![]u8 {
     const Out = struct {
         list: std.ArrayList(u8) = .empty,
         info: bool,
-        /// The root's id, which the kernel's own are mounted in.
-        root: u32 = 0,
-
-        fn line(o: *@This(), id: u32, parent: u32, dev: u32, path: []const u8, kind: []const u8, device: []const u8, read_only: bool) error{OutOfMemory}!void {
-            const mode = if (read_only) "ro" else "rw";
-            var source_buf: [64]u8 = undefined;
-            const source = if (device.len == 0) kind else std.fmt.bufPrint(&source_buf, "/dev/{s}", .{device}) catch kind;
-            if (o.info) {
-                // id parent major:minor root mount-point options - type source super-options
-                try o.list.print(heap.allocator, "{d} {d} {d}:{d} / {s} {s},relatime - {s} {s} {s}\n", .{ id, parent, dev >> 8, dev & 0xff, path, mode, kind, source, mode });
-            } else {
-                try o.list.print(heap.allocator, "{s} {s} {s} {s},relatime 0 0\n", .{ source, path, kind, mode });
-            }
-        }
 
         fn mount(o: *@This(), m: *const vfs.MountLine) error{OutOfMemory}!void {
-            if (m.path.len == 1) o.root = m.id;
-            return o.line(m.id, m.parent, m.dev, m.path, m.kind, m.device, m.read_only);
+            const mode = if (m.read_only) "ro" else "rw";
+            var source_buf: [64]u8 = undefined;
+            const source = if (m.device.len == 0) m.kind else std.fmt.bufPrint(&source_buf, "/dev/{s}", .{m.device}) catch m.kind;
+            if (o.info) {
+                // id parent major:minor root mount-point options - type source super-options
+                try o.list.print(heap.allocator, "{d} {d} {d}:{d} / {s} {s},relatime - {s} {s} {s}\n", .{ m.id, m.parent, m.dev >> 8, m.dev & 0xff, m.path, mode, m.kind, source, mode });
+            } else {
+                try o.list.print(heap.allocator, "{s} {s} {s} {s},relatime 0 0\n", .{ source, m.path, m.kind, mode });
+            }
         }
     };
     var out: Out = .{ .info = info };
     errdefer out.list.deinit(heap.allocator);
     try vfs.eachMount(&out, Out.mount);
-    for (pseudo_mounts, 0..) |m, i| {
-        const parent = if (m.parent) |p| PSEUDO_ID + p else out.root;
-        try out.line(@intCast(PSEUDO_ID + i), parent, m.dev, m.path, m.kind, "", m.read_only);
-    }
     return out.list.toOwnedSlice(heap.allocator);
 }
 
@@ -427,10 +377,11 @@ noinline fn statusText(p: *proc.Process) error{OutOfMemory}![]u8 {
         groups_len += one.len;
     }
     const groups_text = groups_buf[0..groups_len];
+    var name_buf: [16]u8 = undefined;
     const n_cpus = percpu.count();
     const mask: u64 = if (n_cpus >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n_cpus)) - 1;
     return std.fmt.allocPrint(heap.allocator, "Name:\t{s}\nUmask:\t0022\nState:\t{c} ({s})\nTgid:\t{d}\nNgid:\t0\nPid:\t{d}\nPPid:\t{d}\nTracerPid:\t0\nUid:\t{d}\t{d}\t{d}\t{d}\nGid:\t{d}\t{d}\t{d}\t{d}\nFDSize:\t{d}\nGroups:\t{s}\nVmPeak:\t{d} kB\nVmSize:\t{d} kB\nVmLck:\t0 kB\nVmHWM:\t{d} kB\nVmRSS:\t{d} kB\nRssAnon:\t{d} kB\nRssFile:\t0 kB\nRssShmem:\t0 kB\nVmData:\t{d} kB\nVmStk:\t0 kB\nVmExe:\t0 kB\nVmLib:\t0 kB\nVmPTE:\t0 kB\nVmSwap:\t0 kB\nThreads:\t{d}\nSigQ:\t{d}/{d}\nSigPnd:\t0000000000000000\nShdPnd:\t{x:0>16}\nSigBlk:\t0000000000000000\nSigIgn:\t{x:0>16}\nSigCgt:\t{x:0>16}\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\nCpus_allowed:\t{x}\nCpus_allowed_list:\t{s}\nvoluntary_ctxt_switches:\t{d}\nnonvoluntary_ctxt_switches:\t0\n", .{
-        comm(p),   info.state,
+        threadComm(p, p.pid, &name_buf), info.state,
         switch (info.state) {
             'R' => "running",
             'T' => "stopped",
@@ -517,9 +468,11 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
             // fault counts, utime stime cutime cstime, priority nice
             // threads 0, starttime in clock ticks, vsize, rss in pages.
             const info = proc.describe(p);
+            // (The name is its first thread's: what `prctl(PR_SET_NAME)` set.)
+            var name_buf: [16]u8 = undefined;
             return std.fmt.allocPrint(heap.allocator, "{d} ({s}) {c} {d} {d} {d} 0 -1 0 0 0 0 0 0 0 0 0 20 0 {d} 0 {d} 0 {d}\n", .{
                 p.pid,
-                comm(p),
+                threadComm(p, p.pid, &name_buf),
                 info.state,
                 info.ppid,
                 info.pgid,

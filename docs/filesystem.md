@@ -839,16 +839,16 @@ device (major 0, as Linux gives a filesystem with no device of its own),
 minor 32 and up by its place in the mount table (`vfs.devOfSlot`); the
 VFS writes it into the nodes and metadata it hands out (`Node.dev`,
 `Meta.dev`), so that `fstat` of an open file says its mount's too. The
-kernel's own filesystems, which are no mounts of the VFS's, have fixed
-ones below (`procfs.pseudo_mounts`: `/proc` 0:20, `/sys` 0:21,
-`/sys/fs/cgroup` 0:22, `/dev` 0:23, `/dev/pts` 0:24, devpts's usual
-one). A mount point's device is not its parent's, which is what `find
+kernel's own filesystems have fixed ones below, wherever they are
+mounted (`Fs.dev`: `/proc` 0:20, `/sys` 0:21, `/sys/fs/cgroup` 0:22,
+`/dev` 0:23, `/dev/pts` 0:24, devpts's usual one). A mount point's device is not its parent's, which is what `find
 -xdev` and `mountpoint` go by. What a filesystem numbers not (a
-directory, link or FIFO in memory, a file of `/proc`) is numbered by a
+directory, link or FIFO in memory) is numbered by a
 hash of its path, the same in `stat` and in a listing, kept below 2^56.
 `/proc/mounts` and `/proc/self/mountinfo` are made from the mount table
-(`vfs.eachMount`: each mount's type, device and parent) and the
-kernel's own filesystems.
+(`vfs.eachMount`: each mount's type, device and parent), the kernel's
+own among them; `/proc`'s files and directories are numbered by their
+handles (`procfs_core.Handle`).
 
 **Inode numbers that are no addresses.** No inode number is where a
 file is in the kernel's memory: `stat` and `getdents64` show it to every
