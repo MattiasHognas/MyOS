@@ -2029,3 +2029,132 @@ test "random operations agree with a model of one tree, across reopens (seeds 1 
     try expect(tally.whiteouts > 0 and tally.opaque_dirs > 0);
     try expect(tally.copied > 0 and tally.followed > 0);
 }
+
+// ---------------------------------------------------------------------------
+// A directory of the state as the top layer (`fs/subtree.zig`), as a
+// userland tree is laid over the image (`sysdisk.zig`)
+
+const TREE = "/var/lib/myos/userlands/debian";
+
+fn kindIn(fs: *const vfs.Fs, path: []const u8) vfs.names_core.Kind {
+    var w: vfs.What = undefined;
+    fs.what.?(fs.ctx, path, &w, &.{});
+    return w.kind;
+}
+
+fn putIn(fs: *const vfs.Fs, path: []const u8, data: []const u8) vfs.Error!void {
+    const node = try fs.create.?(fs.ctx, path);
+    defer vfs.release(&node);
+    _ = try vfs.write(&node, 0, data);
+}
+
+/// The state with the tree's directories, a file outside the tree and one
+/// in `/root`; the tree as a filesystem of its own, and the overlay of it
+/// over the image.
+const Userland = struct {
+    image: *Image,
+    state: *State,
+    tree: vfs.Fs = undefined,
+    fs: vfs.Fs = undefined,
+
+    fn make() !*Userland {
+        const u = try gpa.create(Userland);
+        errdefer gpa.destroy(u);
+        u.* = .{ .image = try Image.make(&image_tree), .state = try State.make() };
+        const st = &u.state.fs;
+        for ([_][]const u8{ "/var", "/var/lib", "/var/lib/myos", "/var/lib/myos/userlands", TREE, "/root" }) |d| try st.mkdir.?(st.ctx, d);
+        try putIn(st, "/var/lib/myos/outside", "the volume's own\n");
+        try putIn(st, "/root/.profile", "home\n");
+        try expect(vfs.subtree.make(gpa, st, TREE, &u.tree));
+        try expect(overlay.make(gpa, &.{ &u.tree, &u.image.fs }, .{}, &u.fs));
+        return u;
+    }
+
+    fn deinit(u: *Userland) void {
+        overlay.destroy(u.fs);
+        vfs.subtree.destroy(u.tree);
+        u.state.deinit();
+        u.image.deinit();
+        gpa.destroy(u);
+    }
+};
+
+test "a userland tree over the image: what is written goes into the tree on the volume" {
+    const u = try Userland.make();
+    defer u.deinit();
+    const st = &u.state.fs;
+    // The image is seen through it, the volume's other files are not.
+    try expect(kindIn(&u.fs, "/etc/motd") == .file);
+    try expect(kindIn(&u.fs, "/var/lib/myos/outside") == .none);
+    try expect(kindIn(&u.fs, "/root/.profile") == .none);
+    try expect(kindIn(&u.tree, "/") == .directory);
+    // Made through the overlay: in the tree, and in the tree alone.
+    try putIn(&u.fs, "/etc/hostname", "debian\n");
+    try expect(kindIn(st, TREE ++ "/etc/hostname") == .file);
+    try expect(kindIn(st, "/etc/hostname") == .none);
+    // A name of the image taken away: the whiteout is the tree's.
+    try u.fs.unlink.?(u.fs.ctx, "/etc/motd");
+    try expect(kindIn(&u.fs, "/etc/motd") == .none);
+    var w: vfs.What = undefined;
+    st.what.?(st.ctx, TREE ++ "/etc/motd", &w, &.{});
+    try expect(w.whiteout);
+    // A directory made, a file renamed and linked: all in the tree.
+    try u.fs.mkdir.?(u.fs.ctx, "/srv");
+    try u.fs.rename.?(u.fs.ctx, "/etc/hostname", "/srv/hostname");
+    try u.fs.link.?(u.fs.ctx, "/srv/hostname", "/srv/again");
+    try expect(kindIn(st, TREE ++ "/srv/again") == .file);
+    try expect(kindIn(st, "/srv") == .none);
+    // The volume's own file is as it was.
+    var buf: [32]u8 = undefined;
+    const node = st.lookup(st.ctx, "/var/lib/myos/outside").?;
+    defer vfs.release(&node);
+    try expectEqualStrings("the volume's own\n", buf[0..vfs.read(&node, 0, &buf)]);
+}
+
+test "a path given to a subtree does not reach above it" {
+    const u = try Userland.make();
+    defer u.deinit();
+    const t = &u.tree;
+    // Not plain: refused, whatever is there on the volume above.
+    for ([_][]const u8{ "/..", "/../outside", "/../../../../var/lib/myos/outside", "/./x", "//x", "/etc/..", "", "relative" }) |p| {
+        try expect(t.lookup(t.ctx, p) == null);
+        try expect(kindIn(t, p) == .none);
+        try expectError(error.NotFound, t.mkdir.?(t.ctx, p));
+        try expectError(error.NotFound, putIn(t, p, "x"));
+    }
+    try expectError(error.NotFound, t.rename.?(t.ctx, "/../outside", "/stolen"));
+    try expectError(error.NotFound, t.link.?(t.ctx, "/../outside", "/stolen"));
+    try expect(kindIn(t, "/stolen") == .none);
+    try expect(kindIn(&u.state.fs, "/var/lib/myos/outside") == .file);
+    // A link out of the tree is kept as it was written: the VFS walks
+    // it from the root it sees, and the filesystem follows no link.
+    try t.symlink.?(t.ctx, "/up", "../../../../..");
+    try t.symlink.?(t.ctx, "/abs", "/var/lib/myos/outside");
+    var buf: [64]u8 = undefined;
+    try expectEqualStrings("../../../../..", buf[0..t.readlink.?(t.ctx, "/up", &buf).?]);
+    try expectEqualStrings("/var/lib/myos/outside", buf[0..t.readlink.?(t.ctx, "/abs", &buf).?]);
+    try expect(t.lookup(t.ctx, "/up/var/lib/myos/outside") == null);
+    try expect(kindIn(t, "/up/var/lib/myos/outside") == .none);
+    // The volume's root as a subtree is the whole volume.
+    var whole: vfs.Fs = undefined;
+    try expect(vfs.subtree.make(gpa, &u.state.fs, "/", &whole));
+    defer vfs.subtree.destroy(whole);
+    try expect(kindIn(&whole, "/var/lib/myos/outside") == .file);
+    try expect(kindIn(&whole, TREE ++ "/up") == .symlink);
+    // A directory that is not plain is no subtree.
+    var bad: vfs.Fs = undefined;
+    try expect(!vfs.subtree.make(gpa, &u.state.fs, "/var/../etc", &bad));
+    try expect(!vfs.subtree.make(gpa, &u.state.fs, "var", &bad));
+}
+
+test "the homes: the volume's /root as a subtree of its own" {
+    const u = try Userland.make();
+    defer u.deinit();
+    var home: vfs.Fs = undefined;
+    try expect(vfs.subtree.make(gpa, &u.state.fs, "/root", &home));
+    defer vfs.subtree.destroy(home);
+    try expect(kindIn(&home, "/.profile") == .file);
+    try putIn(&home, "/notes", "kept\n");
+    try expect(kindIn(&u.state.fs, "/root/notes") == .file);
+    try expect(kindIn(&u.state.fs, TREE ++ "/root/notes") == .none);
+}

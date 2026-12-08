@@ -1,18 +1,22 @@
-//! `seed`: Debian's first tree, unpacked onto the state volume at the
-//! first boot. `init` runs it (from `/usr/lib/myos/seed`, a path no
-//! package of Debian's has) before anything else when the kernel has a
-//! seed: an archive the boot loader put in memory beside the image,
-//! which the kernel offers as the read-only block device `/dev/seed`
-//! (`src/kernel/block/seed.zig`). It needs no C library: nothing of
-//! Debian's is there to run before it is done.
+//! `seed`: Debian's first tree, unpacked at the first boot. `init` runs
+//! it (from `/usr/lib/myos/seed`, a path no package of Debian's has)
+//! before anything else when its command line asks for it (`seed`) and
+//! the kernel has a seed: an archive the boot loader put in memory
+//! beside the image, which the kernel offers as the read-only block
+//! device `/dev/seed` (`src/kernel/block/seed.zig`). It needs no C
+//! library: nothing of Debian's is there to run before it is done.
 //!
 //! The archive is a plain tar (`tools/seed/`), unpacked onto `/` with
-//! owners, modes, links and times (`app/untar.zig`). Once all of it is
-//! there and synced, `/var/lib/myos/seeded` is written, synced too: a
-//! boot that finds it unpacks nothing, and a boot that ended halfway
-//! (no such file) unpacks it all again, over what is there. Either way the
-//! seed's memory is then given back to the kernel (`BLKFLSBUF` on
-//! `/dev/seed`, as `freeramdisk` asks it of Linux's RAM disk).
+//! owners, modes, links and times (`app/untar.zig`). What is written to
+//! `/` goes to the userland tree the kernel laid over the root
+//! (`/var/lib/myos/userlands/debian` on the state volume, named by the
+//! image's command line, `userland=debian`: `src/kernel/fs/sysdisk.zig`),
+//! so the tree is Debian's alone. Once all of it is there and synced,
+//! `/var/lib/myos/seeded` (in the tree) is written, synced too: a boot
+//! that finds it unpacks nothing, and a boot that ended halfway (no such
+//! file) unpacks it all again, over what is there. Either way the seed's
+//! memory is then given back to the kernel (`BLKFLSBUF` on `/dev/seed`,
+//! as `freeramdisk` asks it of Linux's RAM disk).
 //!
 //! `seed ARCHIVE ROOT` unpacks the tar file ARCHIVE onto the directory
 //! ROOT the same way, marker and all: for trying a seed, on MyOS or on

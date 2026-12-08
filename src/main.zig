@@ -648,6 +648,26 @@ pub fn commandLine() []const u8 {
     return std.mem.span(r.executable_file.string);
 }
 
+/// The most arguments init is given, its name included.
+pub const INIT_ARGS_MAX = 16;
+
+/// init's arguments: its name, then the words of the command line `line`
+/// after `--` (as many as fit in `out`), each a slice of `line`.
+pub fn initArgs(line: []const u8, out: *[INIT_ARGS_MAX][]const u8) []const []const u8 {
+    out[0] = "init";
+    var n: usize = 1;
+    var words = std.mem.tokenizeScalar(u8, line, ' ');
+    var after = false;
+    while (words.next()) |w| {
+        if (after) {
+            if (n == out.len) break;
+            out[n] = w;
+            n += 1;
+        } else if (std.mem.eql(u8, w, "--")) after = true;
+    }
+    return out[0..n];
+}
+
 /// The end of boot in a kernel that is not the test kernel: the first
 /// program, then nothing more for the boot thread.
 fn startUserSpace() noreturn {
@@ -655,8 +675,12 @@ fn startUserSpace() noreturn {
     // The system's image and state, if the command line names them.
     kernel.fs.sysdisk.useAtBoot(commandLine());
     // The first program, which starts the shell and adopts orphans. It
-    // keeps its reference for as long as the kernel runs.
-    if (process.spawnPath(init_path, .{ .argv = &.{"init"} })) |init| {
+    // keeps its reference for as long as the kernel runs. Its arguments
+    // are the words after `--` on the command line, as Linux gives init
+    // them (`seed`, on an image that asks for Debian's tree to be
+    // unpacked: `app/bin/init.zig`).
+    var argv: [INIT_ARGS_MAX][]const u8 = undefined;
+    if (process.spawnPath(init_path, .{ .argv = initArgs(commandLine(), &argv) })) |init| {
         process.setInit(init);
     } else |e| log.err("failed to start " ++ init_path ++ ": {s}", .{@errorName(e)});
     print("Boot complete.\n", .{});

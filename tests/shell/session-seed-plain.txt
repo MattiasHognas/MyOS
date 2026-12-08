@@ -1,0 +1,13 @@
+# Typed in the "seed" scenario's second boot (scripts/test-qemu.sh): the
+# image with the seed beside it, without the words that ask for it to be
+# unpacked and name a userland, on the disk the first boot left. The
+# volume names no userland yet, so it is MyOS's own prompt over the
+# image, and nothing is unpacked; Debian's tree is on the volume, where
+# userland trees are, and /root is the same as under Debian.
+ls /usr/bin/dpkg
+echo dpkg-at-the-root $?
+ls /var/lib/myos/userlands
+ls /var/lib/myos/userlands/debian/usr/bin/dpkg
+cat /var/lib/myos/userlands/debian/var/lib/myos/seeded
+cat /root/kept
+exit

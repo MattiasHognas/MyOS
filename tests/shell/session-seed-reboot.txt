@@ -1,5 +1,10 @@
-# Typed in the "seed" scenario's second boot (scripts/test-qemu.sh), on
-# the disk the first boot left: nothing is unpacked again, and Debian's
-# tree is there.
+# Typed in the "seed" scenario's third boot (scripts/test-qemu.sh), on
+# the disk the others left, with no userland on the command line: the
+# volume's link names Debian's tree, which is laid over the root again
+# (the link itself is on the volume's root, not seen under the tree),
+# nothing is unpacked again, and Debian's programs run.
+ls /var/lib/myos/userland
+readlink /bin/sh
 dpkg --version
+cat /root/kept
 exit

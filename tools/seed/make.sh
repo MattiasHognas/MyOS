@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Make the seed: Debian's first tree, the smallest one `apt` runs in, as
-# the plain tar archive MyOS unpacks onto an empty state volume at its
-# first boot (app/bin/seed.zig; docs/development.md, "The seed").
+# the plain tar archive CI's QEMU scenario `seed` has MyOS unpack into a
+# userland tree of an empty state volume (app/bin/seed.zig;
+# docs/development.md, "The seed").
 #
 # It is `mmdebstrap`'s "apt" variant (the packages marked Essential, with
 # what they need, and apt) of Debian 13 "trixie" for amd64, from the
@@ -11,8 +12,8 @@
 # this (the "Seed" workflow, .github/workflows/seed.yml), on its Ubuntu
 # runner, as root (mmdebstrap's "root" mode: Ubuntu does not let a user
 # make namespaces of their own): every other build fetches the archive
-# it published (scripts/fetch-seed.sh), by the checksum in
-# tools/seed/seed.sha256.
+# it kept as its run's artifact (scripts/fetch-seed.sh), by the checksum
+# in tools/seed/seed.sha256. It is not published.
 #
 # Kept out of the tree: device nodes (MyOS's /dev is the kernel's), and
 # the manuals, documentation other than the copyright files, and

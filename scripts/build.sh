@@ -223,14 +223,21 @@ make_iso "$out_dir/$iso_name"
 # zig-out/test/os-seed.iso. The seed is the one scripts/fetch-seed.sh
 # fetched and checked, or the tar archive MYOS_SEED names (a stand-in, to
 # try the scenario with). With neither there is no such image, and the
-# scenario is skipped.
+# scenario is skipped. Its command line names the userland the seed is
+# unpacked into and laid over the root (`userland=debian`:
+# src/kernel/fs/sysdisk.zig) and asks init to unpack it (`-- seed`:
+# app/bin/init.zig); a release's image has neither, nor a seed.
 if [[ "$mode" == --package-test ]]; then
     seed="${MYOS_SEED:-zig-out/seed/seed.tar}"
     rm -f "$out_dir/os-seed.iso"
     if [[ -f "$seed" ]]; then
         cp "$seed" "$iso_root/boot/seed.tar"
-        printf '    module_path: boot():/boot/seed.tar\n' >>"$iso_root/boot/limine/limine.conf"
+        conf="$iso_root/boot/limine/limine.conf"
+        cp "$conf" "$conf.plain"
+        sed -i -E 's/^(    cmdline: .*)$/\1 userland=debian -- seed/' "$conf"
+        printf '    module_path: boot():/boot/seed.tar\n' >>"$conf"
         make_iso "$out_dir/os-seed.iso"
+        mv "$conf.plain" "$conf"
         rm "$iso_root/boot/seed.tar"
     fi
 fi
