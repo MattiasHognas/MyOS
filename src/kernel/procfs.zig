@@ -377,10 +377,11 @@ noinline fn statusText(p: *proc.Process) error{OutOfMemory}![]u8 {
         groups_len += one.len;
     }
     const groups_text = groups_buf[0..groups_len];
+    var name_buf: [16]u8 = undefined;
     const n_cpus = percpu.count();
     const mask: u64 = if (n_cpus >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n_cpus)) - 1;
     return std.fmt.allocPrint(heap.allocator, "Name:\t{s}\nUmask:\t0022\nState:\t{c} ({s})\nTgid:\t{d}\nNgid:\t0\nPid:\t{d}\nPPid:\t{d}\nTracerPid:\t0\nUid:\t{d}\t{d}\t{d}\t{d}\nGid:\t{d}\t{d}\t{d}\t{d}\nFDSize:\t{d}\nGroups:\t{s}\nVmPeak:\t{d} kB\nVmSize:\t{d} kB\nVmLck:\t0 kB\nVmHWM:\t{d} kB\nVmRSS:\t{d} kB\nRssAnon:\t{d} kB\nRssFile:\t0 kB\nRssShmem:\t0 kB\nVmData:\t{d} kB\nVmStk:\t0 kB\nVmExe:\t0 kB\nVmLib:\t0 kB\nVmPTE:\t0 kB\nVmSwap:\t0 kB\nThreads:\t{d}\nSigQ:\t{d}/{d}\nSigPnd:\t0000000000000000\nShdPnd:\t{x:0>16}\nSigBlk:\t0000000000000000\nSigIgn:\t{x:0>16}\nSigCgt:\t{x:0>16}\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\nCpus_allowed:\t{x}\nCpus_allowed_list:\t{s}\nvoluntary_ctxt_switches:\t{d}\nnonvoluntary_ctxt_switches:\t0\n", .{
-        comm(p),   info.state,
+        threadComm(p, p.pid, &name_buf), info.state,
         switch (info.state) {
             'R' => "running",
             'T' => "stopped",
@@ -467,9 +468,11 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
             // fault counts, utime stime cutime cstime, priority nice
             // threads 0, starttime in clock ticks, vsize, rss in pages.
             const info = proc.describe(p);
+            // (The name is its first thread's: what `prctl(PR_SET_NAME)` set.)
+            var name_buf: [16]u8 = undefined;
             return std.fmt.allocPrint(heap.allocator, "{d} ({s}) {c} {d} {d} {d} 0 -1 0 0 0 0 0 0 0 0 0 20 0 {d} 0 {d} 0 {d}\n", .{
                 p.pid,
-                comm(p),
+                threadComm(p, p.pid, &name_buf),
                 info.state,
                 info.ppid,
                 info.pgid,

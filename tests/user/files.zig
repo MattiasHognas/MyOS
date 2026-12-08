@@ -667,6 +667,10 @@ pub fn main() noreturn {
         const stat_path = zpath(&stat_buf, "/proc/self/task/{d}/stat", my_tid);
         var stat_start: [32]u8 = undefined;
         expect(std.mem.startsWith(u8, slurp(stat_path), std.fmt.bufPrint(&stat_start, "{d} (renamed) ", .{my_tid}) catch unreachable), 253);
+        // The process's own stat and status give its first thread's name too
+        // (busybox's ps reads the name from stat).
+        expect(std.mem.startsWith(u8, slurp("/proc/self/stat"), std.fmt.bufPrint(&stat_start, "{d} (renamed) ", .{self_pid}) catch unreachable), 258);
+        expect(std.mem.startsWith(u8, slurp("/proc/self/status"), "Name:\trenamed\n"), 258);
         expect(lib.syscall(Sys.open, @intFromPtr("/proc/self/task/999999/comm"), 0, 0) == lib.err(.NOENT), 254);
         expect(lib.syscall(Sys.open, @intFromPtr("/proc/self/status"), abi.O.WRONLY, 0) == lib.err(.ROFS), 255);
         // The task directory lists the thread.
