@@ -89,6 +89,27 @@ library for `x86_64-linux` (`app/bin/`, sharing `app/util.zig` and
 programs (`tests/user/`, `/test/*` in the test image) use MyOS's own small
 runtime (`tests/user/lib.zig`), which calls the kernel without a standard library.
 
+### Where a variable is put
+
+As on Linux, in files under `/etc` and in the home directory, which the
+state keeps:
+
+- `/etc/environment`, for everything `init` starts: `NAME=value` lines,
+  in the form Linux's `pam_env` reads (`#` comments, an optional
+  `export `, a value in single or double quotes or none, nothing
+  expanded; `app/env_file.zig`). `init` reads it over its own defaults
+  (`PATH`, `HOME=/root`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `TERM`)
+  each time it starts the shell, so a change counts from the next shell
+  on. At most 16 KiB of it and 4 KiB a line are read.
+- `/etc/profile`, then `$HOME/.profile` (`/root/.profile`), for the
+  shell: `init` starts it as a login shell (`-sh`), which runs them as
+  shell lines before its first prompt (`export NAME=value`). Debian's
+  `sh` and `bash` read the same files themselves.
+
+A line that is wrong is said on the console (`init: /etc/environment:
+line N: ...`, `sh: /root/.profile: line N: ...`) and passed over; a file
+that is not there is no file. Neither stops the shell from starting.
+
 ## Address-space layout
 
 | Addresses | What | Notes |
@@ -324,7 +345,7 @@ finds the layout it has.
 | `/usr/lib`, `/usr/lib/x86_64-linux-gnu` | Libraries; glibc's in the second, where Debian puts them, with its loader |
 | `/usr/lib64` | The loader's name programs ask for (`ld-linux-x86-64.so.2`), a link into `/usr/lib/x86_64-linux-gnu` |
 | `/bin`, `/sbin`, `/lib`, `/lib64` | Links to `usr/bin`, `usr/sbin`, `usr/lib` and `usr/lib64` |
-| `/etc` | Settings |
+| `/etc` | Settings; the variables every program starts with in `/etc/environment`, the shell's in `/etc/profile` ([where a variable is put](#where-a-variable-is-put)) |
 | `/home`, `/root` | Users' files |
 | `/opt/<app>` | Self-contained applications, such as a `dotnet publish` folder |
 | `/var`, `/run` | State the system keeps (on the state partition, when the system boots from its disk); what is only there while it runs |

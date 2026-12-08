@@ -75,7 +75,18 @@ ping -c 2 localhost
 echo ping-status $?
 ping a..b
 /fixtures/musl-hello-static from-shell
+# Variables that last: one in /etc/environment, which init gives the
+# next shell, and one in ~/.profile, which that shell runs as a login
+# shell. A wrong line in each is said and passed over.
+echo 'FROM_ETC="set in /etc/environment"' > /etc/environment
+echo 'not a line' >> /etc/environment
+echo 'export FROM_ETC_TOO=yes' >> /etc/environment
+echo 'echo profile-sees $FROM_ETC' > /root/.profile
+echo 'echo "unclosed' >> /root/.profile
+echo 'export FROM_PROFILE=set-in-profile' >> /root/.profile
 exit 5
 echo second shell
+echo second $FROM_ETC $FROM_ETC_TOO $FROM_PROFILE
+env
 #wait 1
 \x04

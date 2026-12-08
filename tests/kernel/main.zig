@@ -4112,13 +4112,30 @@ fn missingFile() TestError!void {
 /// the shell once, then ends with the second shell's status, which ends
 /// the run. (`init` is started by its own path, as the kernel starts it:
 /// the "image" scenario boots with another program at `/usr/sbin/init`
-/// on the state, `image_cases.zig`.)
+/// on the state, `image_cases.zig`.) The test disk's myfs partition is
+/// the state over the whole tree, as on a machine with a disk: `/etc` and
+/// `/root` can be written, and the session puts variables in
+/// `/etc/environment` and `/root/.profile` for the second shell to have.
 fn scenarioShell() noreturn {
+    {
+        const irq = helpers.enableInterrupts();
+        defer helpers.restoreInterrupts(irq);
+        if (!root.kernel.fs.sysdisk.use("state=LABEL=four").state)
+            panicFmt("shell scenario: the test disk's state partition cannot be laid over the root", .{});
+    }
     _ = helpers.setOthersParked(false);
     const init = process.spawnPath(root.init_path, .{ .argv = &.{ "init", "--restarts", "1" } }) catch |e|
         panicFmt("shell scenario: cannot start {s}: {s}", .{ root.init_path, @errorName(e) });
     process.setInit(init);
     const code = process.wait(init);
+    // What the session wrote is on the disk before the machine ends, as
+    // after a `reboot`: the scenario's second boot finds it.
+    {
+        const irq = helpers.enableInterrupts();
+        defer helpers.restoreInterrupts(irq);
+        _ = root.kernel.vfs.syncAll();
+        _ = root.kernel.pagecache.syncAll();
+    }
     var line: [64]u8 = undefined;
     serial.puts(std.fmt.bufPrint(&line, "MYOS_SHELL_DONE status={d}\n", .{code}) catch unreachable);
     qemu_exit.exit(if (code == 0) 0 else 1);

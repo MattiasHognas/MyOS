@@ -31,7 +31,14 @@
 //! `sh -c "line"` runs one line; `sh file` runs the lines of a file;
 //! without arguments the shell reads the terminal with a prompt (`$ `, or
 //! `[status] $ ` after a command that failed) until `exit` or the end of
-//! input.
+//! input. A line longer than 4 KiB is passed over, and said so.
+//!
+//! A login shell (its name begins with `-`, as `init` starts it, or it is
+//! given `-l` first) runs `/etc/profile` and then `$HOME/.profile` before
+//! anything else, as a POSIX shell does: the place for variables of the
+//! shell and of what it starts (`export NAME=value`). A file that is not
+//! there is passed over without a word; what goes wrong in one is said
+//! with the file and line, and the shell starts all the same.
 
 const std = @import("std");
 const u = @import("util");
@@ -111,8 +118,15 @@ const Command = struct {
     err_to_out: bool = false,
 };
 
+/// The profile file being run, and its line, for what is said about it.
+var source_name: ?[]const u8 = null;
+var source_line: usize = 0;
+
 fn say(comptime fmt: []const u8, args: anytype) void {
-    u.print(2, "sh: " ++ fmt ++ "\n", args);
+    if (source_name) |name| {
+        u.print(2, "sh: {s}: line {d}: ", .{ name, source_line });
+    } else _ = u.writeAll(2, "sh: ");
+    u.print(2, fmt ++ "\n", args);
 }
 
 /// Parse the commands of one pipeline from `toks` into `cmds`; returns how
@@ -627,10 +641,14 @@ fn runLine(line: []const u8) void {
 fn onInterrupt(_: linux.SIG) callconv(.c) void {}
 
 var line_buf: [4096]u8 = undefined;
+/// Whether the line `readLine` returned last was longer than `line_buf`:
+/// only its start is there, and it is not to be run.
+var line_cut = false;
 
 /// Read one line from `fd` (without its newline); null at the end.
 fn readLine(fd: usize) ?[]const u8 {
     var len: usize = 0;
+    line_cut = false;
     while (len < line_buf.len) {
         const n = u.read(fd, line_buf[len .. len + 1]);
         if (u.isErr(n)) {
@@ -644,15 +662,70 @@ fn readLine(fd: usize) ?[]const u8 {
         if (line_buf[len] == '\n') return line_buf[0..len];
         len += 1;
     }
+    // Too long: the rest of it is read and dropped, so it does not run as
+    // a line of its own either.
+    line_cut = true;
+    var c: [1]u8 = undefined;
+    while (true) {
+        const n = u.read(fd, &c);
+        if (u.isErr(n) and u.errnoOf(n) == 4) continue;
+        if (u.isErr(n) or n == 0 or c[0] == '\n') break;
+    }
     return line_buf[0..len];
+}
+
+/// Run `line` as `readLine` read it: not at all if it was cut.
+fn runReadLine(line: []const u8) void {
+    if (line_cut) {
+        say("line too long; passed over", .{});
+        last_status = 2;
+        return;
+    }
+    runLine(line);
+}
+
+/// Run the lines of the file at `path`, as a login shell does its
+/// profiles. One that is not there is passed over without a word.
+fn runProfile(path: [*:0]const u8) void {
+    const fd = u.open(path, u.O.RDONLY | u.O.CLOEXEC, 0);
+    if (u.isErr(fd)) {
+        if (u.errnoOf(fd) != 2) say("{s}: {s}", .{ u.span(path), u.message(u.errnoOf(fd)) });
+        return;
+    }
+    defer u.close(fd);
+    source_name = u.span(path);
+    source_line = 0;
+    defer source_name = null;
+    while (readLine(fd)) |line| {
+        source_line += 1;
+        runReadLine(line);
+    }
+}
+
+/// `/etc/profile`, then `$HOME/.profile` (with `HOME` as the first left it).
+fn runProfiles() void {
+    runProfile("/etc/profile");
+    const home = getVar("HOME") orelse return;
+    if (home.len == 0) return;
+    var buf: [4096:0]u8 = undefined;
+    const path = u.bufZ(&buf, "{s}{s}.profile", .{ home, if (home[home.len - 1] == '/') "" else "/" }) catch return;
+    runProfile(path.ptr);
 }
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     for (init.environ.block.slice) |e| _ = setVar(u.span(e.?));
-    const args = init.args.vector;
+    var args = init.args.vector;
     shell_pgid = u.sys1(.getpgid, 0);
 
+    // A login shell: `-sh`, as `init` (and `login`) start one, or `sh -l`.
+    var login = args.len > 0 and u.span(args[0]).len > 0 and args[0][0] == '-';
+    if (args.len >= 2 and u.eql(u.span(args[1]), "-l")) {
+        login = true;
+        args = args[1..]; // `-l` taken out; args[0] is not looked at below
+    }
+
     if (args.len >= 3 and u.eql(u.span(args[1]), "-c")) {
+        if (login) runProfiles();
         runLine(u.span(args[2]));
         return last_status;
     }
@@ -662,7 +735,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             say("{s}: {s}", .{ u.span(args[1]), u.message(u.errnoOf(fd)) });
             return 127;
         }
-        while (readLine(fd)) |line| runLine(line);
+        if (login) runProfiles();
+        while (readLine(fd)) |line| runReadLine(line);
         return last_status;
     }
 
@@ -679,13 +753,16 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         giveTerminal(shell_pgid);
         has_shell_tty = getTty(&shell_tty);
     }
+    // (With the terminal set up: what the profiles start runs in the
+    // foreground as any command does.)
+    if (login) runProfiles();
     while (true) {
         if (interactive) {
             reapJobs();
             if (last_status == 0) _ = u.writeAll(1, "$ ") else u.print(1, "[{d}] $ ", .{last_status});
         }
         const line = readLine(0) orelse break;
-        runLine(line);
+        runReadLine(line);
     }
     if (interactive) _ = u.writeAll(1, "exit\n");
     return last_status;
