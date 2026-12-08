@@ -125,12 +125,18 @@ pub fn build(b: *std.Build) void {
         .target = linux_target,
         .optimize = app_optimize,
     });
+    // The tar unpacker of `seed` (app/bin/seed.zig), tested on the host.
+    const untar = b.createModule(.{
+        .root_source_file = b.path("app/untar.zig"),
+        .target = linux_target,
+        .optimize = app_optimize,
+    });
     util.addImport("dns_text", dns_text);
     inline for (.{
         "sh", "init",  "echo", "cat",   "ls",    "pwd", "mkdir", "rmdir",
         "rm", "clear", "true", "false", "sleep", "env", "kill",  "ps",
         "wc", "head",  "nc",   "curl",  "ping",
-        "reboot", "poweroff",
+        "reboot", "poweroff", "seed",
     }) |name| {
         const exe = b.addExecutable(.{
             .name = "bin-" ++ name,
@@ -146,6 +152,7 @@ pub fn build(b: *std.Build) void {
         exe.root_module.addImport("net_text", net_text);
         exe.root_module.addImport("dns_text", dns_text);
         exe.root_module.addImport("env_file", env_file);
+        exe.root_module.addImport("untar", untar);
         b.installArtifact(exe); // scripts/build.sh puts zig-out/bin/bin-<name> at /usr/bin/<name>
     }
     // The benchmark of tools/bench, as /usr/bin/bench: always optimized,
@@ -578,6 +585,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "net_text", "app/net_text.zig" },
         .{ "dns_text", "app/dns_text.zig" },
         .{ "env_file", "app/env_file.zig" },
+        .{ "untar", "app/untar.zig" },
         .{ "vm_regions", "src/kernel/vm_regions.zig" },
         .{ "tar", "src/kernel/fs/tar.zig" },
         .{ "ramfs", "src/kernel/fs/ramfs.zig" },

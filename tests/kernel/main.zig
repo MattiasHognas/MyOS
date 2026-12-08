@@ -4151,6 +4151,43 @@ fn scenarioShell() noreturn {
     qemu_exit.exit(if (code == 0) 0 else 1);
 }
 
+/// Integration-test scenario "seed": the first boot of a machine with an
+/// empty state volume and Debian's first tree beside the image (the boot
+/// module `seed.tar`, `/dev/seed`; `scripts/test-qemu.sh` boots an image
+/// made with one and a disk of its own). The state is laid over the
+/// whole tree, `init` unpacks the seed before the shell (`app/bin/seed.zig`)
+/// and gives its memory back, and the host types a session in Debian's
+/// shell (`dash`); then the second boot, with the disk the first left,
+/// finds the tree there and unpacks nothing. `init` starts the shell
+/// once, and its status ends the run.
+fn scenarioSeed() noreturn {
+    const seed = root.kernel.block.seed;
+    {
+        const irq = helpers.enableInterrupts();
+        defer helpers.restoreInterrupts(irq);
+        if (!root.kernel.fs.sysdisk.use("state=LABEL=state").state)
+            panicFmt("seed scenario: the disk's state partition cannot be laid over the root", .{});
+    }
+    var line: [96]u8 = undefined;
+    serial.puts(std.fmt.bufPrint(&line, "MYOS_SEED_HELD before={d}\n", .{@intFromBool(seed.held())}) catch unreachable);
+    root.kernel.stack_probe.arm(); // `-Dstack-probe` only
+    _ = helpers.setOthersParked(false);
+    const init = process.spawnPath(root.init_path, .{ .argv = &.{ "init", "--restarts", "0" } }) catch |e|
+        panicFmt("seed scenario: cannot start {s}: {s}", .{ root.init_path, @errorName(e) });
+    process.setInit(init);
+    const code = process.wait(init);
+    {
+        const irq = helpers.enableInterrupts();
+        defer helpers.restoreInterrupts(irq);
+        _ = root.kernel.vfs.syncAll();
+        _ = root.kernel.pagecache.syncAll();
+    }
+    serial.puts(std.fmt.bufPrint(&line, "MYOS_SEED_DONE status={d} held={d}\n", .{ code, @intFromBool(seed.held()) }) catch unreachable);
+    // The deepest any kernel stack got, held to the suites' limit.
+    const too_deep = reportStackPeaks();
+    qemu_exit.exit(if (code == 0 and too_deep == 0) 0 else 1);
+}
+
 /// The scenarios that end the machine with a command: the command asks
 /// the kernel to end it, and the machine ends at the syscall -- QEMU ends
 /// it too (with -no-reboot a reset request ends the machine instead of
@@ -4467,6 +4504,7 @@ noinline fn pickScenario() void {
     if (std.mem.eql(u8, scenario, "lock_order")) scenarioLockOrder();
     if (std.mem.eql(u8, scenario, "sleep_with_lock")) scenarioSleepWithLock();
     if (std.mem.eql(u8, scenario, "shell")) scenarioShell();
+    if (std.mem.eql(u8, scenario, "seed")) scenarioSeed();
     if (std.mem.eql(u8, scenario, "reboot")) scenarioReboot();
     if (std.mem.eql(u8, scenario, "poweroff")) scenarioPowerOff();
     if (std.mem.eql(u8, scenario, "halt")) scenarioHalt();

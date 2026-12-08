@@ -1236,6 +1236,19 @@ Next free id: PROG-19
     over a compressed tar (a decoder more), over a container on every
     host, and over a tool of our own that unpacks `.deb` files (no
     maintainer scripts run, so no database `dpkg` would trust).
+  - Built 2026-12-08 ([architecture](architecture.md#boot),
+    [development](development.md#the-seed-debians-first-tree)): `/dev/seed`
+    and the memory given back, `seed` run by `init`, the "Seed" workflow
+    that makes and publishes it, `scripts/fetch-seed.sh`, and the QEMU
+    scenario `seed`, which passed with a stand-in of 17 of its packages
+    (`dash` and `dpkg --version` ran from the unpacked tree). Left: the
+    first seed published by the workflow and its checksum and packages
+    committed (`tools/seed/seed.sha256`, `tools/seed/packages.txt`),
+    `MYOS_SEED_REQUIRED=1` set in CI's QEMU jobs then, the scenario
+    passing on it, and its size written down. The scenario holds the
+    kernel stack to the suites' limit, which the second boot's `execve`
+    passed (14 to 15 KiB: the walk to the interpreter on the state, with
+    myfs's tree read from the disk), fixed in a change of its own.
   - *Done when*: a QEMU case boots with an empty state
     volume, finds Debian's tree in place after it, starts `dash` and
     `dpkg --version` from it, and a second boot unpacks nothing; the

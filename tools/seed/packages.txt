@@ -1,0 +1,4 @@
+# The packages of the seed tools/seed/seed.sha256 names, and their
+# versions: the packages.txt the "Seed" workflow made with it (and
+# published beside it), put here when the checksum is. Empty while no
+# seed is pinned.

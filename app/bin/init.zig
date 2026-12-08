@@ -4,6 +4,11 @@
 //! again whenever it ends, and collects the exit status of every orphan
 //! the kernel hands it, so none stays a zombie.
 //!
+//! Before the first shell, when the kernel has a seed (`/dev/seed`), it
+//! runs MyOS's `seed` (`/usr/lib/myos/seed`), which unpacks Debian's
+//! first tree onto the state volume at the first boot and finds it there
+//! at the others, and waits for it.
+//!
 //! The environment it starts the shell with is its own defaults with
 //! `/etc/environment` over them (`env_file.zig`), read again each time
 //! the shell is started: a variable put there counts from the next shell
@@ -98,6 +103,32 @@ fn startShell() usize {
     }
 }
 
+const SEED = "/usr/lib/myos/seed";
+
+/// Debian's first tree, when the kernel has a seed (`/dev/seed`): MyOS's
+/// `seed` unpacks it onto the state volume, or finds it there from an
+/// earlier boot, and gives its memory back. Before the shell, and before
+/// anything of Debian's runs; waited for.
+fn unpackSeed() void {
+    var st: u.Stat = undefined;
+    if (u.isErr(u.stat("/dev/seed", &st))) return;
+    const pid = u.sys0(.fork);
+    if (u.isErr(pid)) return u.print(2, "init: cannot start {s}: {s}\n", .{ SEED, u.message(u.errnoOf(pid)) });
+    if (pid == 0) {
+        const argv = [_:null]?[*:0]const u8{"seed"};
+        const envp = [_:null]?[*:0]const u8{};
+        const rc = u.sys3(.execve, @intFromPtr(SEED), @intFromPtr(&argv), @intFromPtr(&envp));
+        u.print(2, "init: {s}: {s}\n", .{ SEED, u.message(u.errnoOf(rc)) });
+        _ = u.sys1(.exit_group, 127);
+    }
+    var raw: u32 = 0;
+    while (true) {
+        const rc = u.sys4(.wait4, pid, @intFromPtr(&raw), 0, 0);
+        if (!u.isErr(rc) or u.errnoOf(rc) != 4) break;
+    }
+    if (raw != 0) u.print(2, "init: {s} ended with status {d}: Debian's tree is not whole\n", .{ SEED, if (raw & 0x7F != 0) raw & 0x7F else (raw >> 8) & 0xFF });
+}
+
 fn pause(seconds: u64) void {
     const ts = std.os.linux.timespec{ .sec = @intCast(seconds), .nsec = 0 };
     _ = u.sys2(.nanosleep, @intFromPtr(&ts), 0);
@@ -107,6 +138,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const args = init.args.vector;
     var restarts_left: ?u64 = null;
     if (args.len == 3 and u.eql(u.span(args[1]), "--restarts")) restarts_left = std.fmt.parseInt(u64, u.span(args[2]), 10) catch null;
+    unpackSeed();
     var shell = startShell();
     var quick_ends: u32 = 0;
     var started = now();

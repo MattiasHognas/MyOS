@@ -76,6 +76,24 @@ place when the command line names them (`root=`, `state=`:
 Debian's has, so a tree laid over the image cannot change it; `/sbin/init`
 is a name for it), which starts the shell, and its boot thread retires
 (`thread.retire`): there is no idle thread.
+
+When the boot loader brought a second module, `seed.tar` (Debian's first
+tree: [development](development.md#the-seed-debians-first-tree)), the
+kernel offers it, after the disks, as the read-only block device
+`/dev/seed` (`src/kernel/block/seed.zig`), and `init`, before the first
+shell, runs MyOS's `seed` (`/usr/lib/myos/seed`, `app/bin/seed.zig`, a
+static program that needs no C library). It unpacks the archive onto
+`/`, which is the state volume over the image, with owners, modes (the
+setuid, setgid and sticky bits too), hard and symbolic links and times
+(`app/untar.zig`: ustar, GNU's long names and pax's headers; nothing made
+through a symbolic link, no name with `..`, no device nodes, nothing
+below `/dev`, `/proc` and `/sys`, and a directory something is mounted on
+left as it is), syncs, and writes `/var/lib/myos/seeded` last. A boot that
+finds that file unpacks nothing; one that ended before it was written
+unpacks it all again, over what is there. Either way `seed` then gives the
+module's memory back (`BLKFLSBUF` on `/dev/seed`, user 0 only, as Linux's
+`freeramdisk` asks it; `pmm.giveBack`, as Linux frees its initrd's), and
+the device reads nothing more.
 The test kernel runs the test scenario QEMU asked for instead
 ([testing](testing.md)).
 
@@ -350,6 +368,8 @@ finds the layout it has.
 | `/usr/bin` | Programs: MyOS's own (`sh`, `ls`, `cat`, `ps`, ...: `app/bin/`) and installed ones |
 | `/usr/sbin` | The system's programs, as Debian puts them; in the image only `init`, a link to MyOS's |
 | `/usr/lib/myos/init` | MyOS's `init`, which the kernel starts by this path (no package of Debian's has it); `/sbin/init` and `/usr/bin/init` are links to it |
+| `/usr/lib/myos/seed` | MyOS's `seed`, which `init` runs to unpack Debian's first tree at the first boot ([boot](#boot)) |
+| `/var/lib/myos/seeded` | Written once the seed is unpacked and on the disk: a boot that finds it unpacks nothing |
 | `/usr/lib`, `/usr/lib/x86_64-linux-gnu` | Libraries; glibc's in the second, where Debian puts them, with its loader |
 | `/usr/lib64` | The loader's name programs ask for (`ld-linux-x86-64.so.2`), a link into `/usr/lib/x86_64-linux-gnu` |
 | `/bin`, `/sbin`, `/lib`, `/lib64` | Links to `usr/bin`, `usr/sbin`, `usr/lib` and `usr/lib64` |
