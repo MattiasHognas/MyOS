@@ -1,0 +1,7 @@
+# Typed in the "userland" scenario's second boot (scripts/test-qemu.sh),
+# on the disk the first boot left: the tree `userland install debian`
+# unpacked is still there, through its link of merged /usr too.
+cat /var/lib/myos/userlands/debian/usr/share/userland-test/beta
+cat /var/lib/myos/userlands/debian/bin/alpha-tool
+exit 0
+exit 0

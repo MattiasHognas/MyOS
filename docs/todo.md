@@ -1332,7 +1332,8 @@ Next free id: PROG-22
   database ([development](development.md#debian-from-the-prompt)). A
   network that fails halfway leaves what was fetched, checked, and a
   second run fetches the rest; nothing is ever under its final name
-  half-written. Left:
+  half-written. The QEMU scenario `userland` runs it on MyOS against
+  tiny packages the host serves ([testing](testing.md)). Left:
   - **`dpkg` in the tree** (`installWithDpkg`, a stub that says what is
     left): Debian's own `dpkg` installs every package from the cache
     again and configures it, as `debootstrap`'s second stage, so the
@@ -1352,19 +1353,17 @@ Next free id: PROG-22
     once, while the prompt that asked is still running from the image
     (the kernel lays it at boot only; the link makes it the next
     boot's), and how `dpkg` runs in the tree before then (`chroot`
-    into it, which needs `/dev`, `/proc` and `/sys` there: FS-53;
+    into it, which needs `/proc` and `/sys` there: FS-60;
     the unpacking makes none of the three, as `seed` does not).
   - The list made again from `tools/seed/packages.txt` when a seed is
     pinned: the one committed is a stand-in of six packages
     (`base-files`, `base-passwd`, `gcc-14-base`, `libgcc-s1`, `libc6`,
     `dash`).
-  - The QEMU case of *Done when*, which needs a host's server of
-    static files for the guest (`tools/net-peer` serves none, and runs
-    for the suites alone) serving a few `.deb`s and a list for them
-    (`--archive`, `--list`), a disk with an empty state volume, and a
-    session; until then the fetching, checking and unpacking are tested
-    on the host (`tests/host/deb_test.zig`, `http_get_test.zig`) and
-    were tried on the host against the archive.
+  - Not tested on MyOS yet: a name looked up (the `userland` scenario
+    gives the host by its address, 10.0.2.2, so DNS is not asked), and
+    the real packages' sizes (its packages are 10 KiB each; on the host
+    the stand-in list of 3 MiB was fetched and unpacked). The scenario
+    of *Done when* grows from `userland` once `dpkg` runs in the tree.
   - Decided 2026-12-08 ([decisions](decisions.md)): from Debian's
     archive, not from a release of mine (which would need TLS in the
     image, and would make me the one who distributes Debian's

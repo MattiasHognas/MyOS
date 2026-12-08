@@ -4166,6 +4166,21 @@ fn scenarioShell() noreturn {
     qemu_exit.exit(if (code == 0) 0 else 1);
 }
 
+/// Integration-test scenario "userland": "shell" with an address from
+/// QEMU's DHCP server first, as a machine booted for a user has one (the
+/// test kernel asks for none by itself), so the session can reach the
+/// host: `userland install debian` against a copy of an archive the host
+/// serves (`scripts/test-qemu.sh`).
+fn scenarioUserland() noreturn {
+    {
+        const irq = helpers.enableInterrupts();
+        defer helpers.restoreInterrupts(irq);
+        if (!root.kernel.net.stack.configure(3000))
+            panicFmt("userland scenario: no address from QEMU's DHCP server", .{});
+    }
+    scenarioShell();
+}
+
 /// Integration-test scenario "seed": the first boot of a machine with an
 /// empty state volume and Debian's first tree beside the image (the boot
 /// module `seed.tar`, `/dev/seed`; `scripts/test-qemu.sh` boots an image
@@ -4556,6 +4571,7 @@ noinline fn pickScenario() void {
     if (std.mem.eql(u8, scenario, "lock_order")) scenarioLockOrder();
     if (std.mem.eql(u8, scenario, "sleep_with_lock")) scenarioSleepWithLock();
     if (std.mem.eql(u8, scenario, "shell")) scenarioShell();
+    if (std.mem.eql(u8, scenario, "userland")) scenarioUserland();
     if (std.mem.eql(u8, scenario, "seed")) scenarioSeed(.first);
     if (std.mem.eql(u8, scenario, "seed_plain")) scenarioSeed(.plain);
     if (std.mem.eql(u8, scenario, "seed_linked")) scenarioSeed(.linked);

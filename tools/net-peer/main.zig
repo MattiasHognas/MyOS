@@ -38,6 +38,10 @@
 //! "http: ok <kind>: <page>", "source: N bytes", "udp flood: N
 //! datagrams", "link: down for MS ms, up again". Runs until it is killed.
 //!
+//! `net-peer --serve <dir> <port-file> <log-file>` is a web server of the
+//! files of one directory instead, as Debian's archive answers (`serve`),
+//! on a port of its choosing written to the port file.
+//!
 //! Linux only, with the system calls themselves: it is a test tool for a
 //! Linux host, and needs nothing of a network library.
 
@@ -355,8 +359,79 @@ fn spawn(comptime f: anytype, args: anytype) void {
     t.detach();
 }
 
+/// `--serve DIR`: the files of DIR to whoever asks, over HTTP, as Debian's
+/// snapshot archive answers (for the "userland" scenario's
+/// `userland install debian`): `GET /file/<name>` is the file with its
+/// `Content-Length`; `GET /pool/<name>` is a `302 FOUND` to
+/// `/file/<name>`; anything else is a 404. One connection at a time,
+/// closed after its answer. Logs "serve: <status> <path> <bytes>".
+fn serve(dir_path: [*:0]const u8, server: i32) u8 {
+    const dir: i32 = @intCast(ok(linux.open(dir_path, .{ .DIRECTORY = true, .CLOEXEC = true }, 0)) orelse return 3);
+    while (true) {
+        const conn: i32 = @intCast(ok(linux.accept4(server, null, null, linux.SOCK.CLOEXEC)) orelse continue);
+        defer _ = linux.close(conn);
+        var req: [4096]u8 = undefined;
+        var have: usize = 0;
+        while (std.mem.indexOf(u8, req[0..have], "\r\n\r\n") == null and have < req.len) {
+            const n = ok(linux.read(conn, req[have..].ptr, req.len - have)) orelse break;
+            if (n == 0) break;
+            have += n;
+        }
+        const line_end = std.mem.indexOfScalar(u8, req[0..have], '\r') orelse continue;
+        var words = std.mem.tokenizeScalar(u8, req[0..line_end], ' ');
+        _ = words.next(); // GET
+        const path = words.next() orelse continue;
+        var head: [512]u8 = undefined;
+        const name = if (std.mem.startsWith(u8, path, "/pool/")) path["/pool/".len..] else if (std.mem.startsWith(u8, path, "/file/")) path["/file/".len..] else "";
+        if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null or name[0] == '.') {
+            const text = "HTTP/1.1 404 NOT FOUND\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+            _ = writeAll(conn, text);
+            log("serve: 404 {s} 0", .{path});
+            continue;
+        }
+        if (path[1] == 'p') {
+            const body = "<html>moved</html>\n";
+            const text = std.fmt.bufPrint(&head, "HTTP/1.1 302 FOUND\r\nConnection: close\r\nContent-Length: {d}\r\nlocation: /file/{s}\r\ncontent-type: text/html; charset=utf-8\r\n\r\n" ++ body, .{ body.len, name }) catch continue;
+            _ = writeAll(conn, text);
+            log("serve: 302 {s} 0", .{path});
+            continue;
+        }
+        var zname: [256]u8 = undefined;
+        const z = std.fmt.bufPrintSentinel(&zname, "{s}", .{name}, 0) catch continue;
+        const fd: i32 = @intCast(ok(linux.openat(dir, z, .{ .CLOEXEC = true }, 0)) orelse {
+            _ = writeAll(conn, "HTTP/1.1 404 NOT FOUND\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+            log("serve: 404 {s} 0", .{path});
+            continue;
+        });
+        defer _ = linux.close(fd);
+        var st: linux.Statx = undefined;
+        _ = ok(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &st)) orelse continue;
+        const text = std.fmt.bufPrint(&head, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n", .{st.size}) catch continue;
+        if (!writeAll(conn, text)) continue;
+        var buf: [65536]u8 = undefined;
+        var sent: u64 = 0;
+        while (true) {
+            const n = ok(linux.read(fd, &buf, buf.len)) orelse break;
+            if (n == 0 or !writeAll(conn, buf[0..n])) break;
+            sent += n;
+        }
+        log("serve: 200 {s} {d}", .{ path, sent });
+    }
+}
+
 pub fn main(init: std.process.Init.Minimal) u8 {
     const args = init.args.vector;
+    if (args.len == 5 and std.mem.eql(u8, std.mem.span(args[1]), "--serve")) {
+        log_fd = @intCast(ok(linux.open(args[4], .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, 0o644)) orelse return 3);
+        const server = bound(linux.SOCK.STREAM, 0) orelse return 4;
+        if (ok(linux.listen(server.fd, 8)) == null) return 4;
+        var line_buf: [16]u8 = undefined;
+        const line = std.fmt.bufPrint(&line_buf, "{d}\n", .{server.port}) catch return 7;
+        const ports_fd: i32 = @intCast(ok(linux.open(args[3], .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644)) orelse return 7);
+        _ = writeAll(ports_fd, line);
+        _ = linux.close(ports_fd);
+        return serve(args[2], server.fd);
+    }
     if (args.len != 3) {
         _ = linux.write(2, "usage: net-peer <ports-file> <log-file>\n", 40);
         return 2;

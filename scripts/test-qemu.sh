@@ -150,6 +150,44 @@ fsck_myfs() {
     zig-out/bin/fsck-myfs --offset "$myfs_offset" --length "$myfs_length" "$1" >"$2" 2>&1
 }
 
+# The "userland" scenario's copy of Debian's archive, in $1: three tiny
+# packages (alpha, beta, gamma), their data.tar under xz, zstd and gzip,
+# each with a file below /usr and one below /bin (merged /usr), made with
+# the host's ar, tar and compressors; and two lists for them (`app/deb.zig`
+# reads them), good.list and wrong.list, whose last checksum is wrong.
+# False if the host lacks one of the tools.
+make_userland_archive() {
+    local a="$1" w="$1.work" spec name comp p file sum
+    for t in ar tar xz zstd gzip sha256sum; do command -v "$t" >/dev/null || return 1; done
+    rm -rf "$a" "$w"
+    mkdir -p "$a" "$w"
+    a="$(cd "$a" && pwd)" w="$(cd "$w" && pwd)"
+    printf '# The "userland" scenario'\''s packages (scripts/test-qemu.sh)\narchive http://archive.invalid/\n' >"$a/good.list"
+    for spec in alpha:xz beta:zst gamma:gz; do
+        name=${spec%%:*} comp=${spec#*:} p="$w/$name"
+        mkdir -p "$p/root/usr/share/userland-test" "$p/root/bin" "$p/control"
+        echo "$name from the archive" >"$p/root/usr/share/userland-test/$name"
+        printf '#!/bin/sh\necho %s\n' "$name" >"$p/root/bin/$name-tool"
+        chmod 755 "$p/root/bin/$name-tool"
+        printf 'Package: %s\nVersion: 1.0\nArchitecture: amd64\n' "$name" >"$p/control/control"
+        echo 2.0 >"$p/debian-binary"
+        tar --format=gnu --numeric-owner --owner=0 --group=0 -cf "$p/data.tar" -C "$p/root" . || return 1
+        tar --format=gnu --numeric-owner --owner=0 --group=0 -cf "$p/control.tar" -C "$p/control" . || return 1
+        case "$comp" in
+            xz) xz -6 "$p/data.tar" ;;
+            zst) zstd -q -19 --rm "$p/data.tar" ;;
+            gz) gzip -9n "$p/data.tar" ;;
+        esac || return 1
+        file="${name}_1.0_amd64.deb"
+        (cd "$p" && ar rc "$a/$file" debian-binary control.tar "data.tar.$comp") || return 1
+        sum=$(sha256sum "$a/$file" | cut -d' ' -f1)
+        echo "$name 1.0 $(stat -c %s "$a/$file") $sum pool/$file" >>"$a/good.list"
+    done
+    # gamma's checksum with its first digit changed.
+    sed -E '$ s/ ([0-9a-f])([0-9a-f]{63}) / \2\1 /' "$a/good.list" >"$a/wrong.list"
+    rm -rf "$w"
+}
+
 # The FAT32 volume of the test disk's second partition (build.zig: blocks
 # 6144 to 112639 of 512 bytes), which the tests write and Linux's
 # `fsck.fat` checks on every disk a scenario leaves behind, where the host
@@ -748,6 +786,27 @@ boot_scenario() {
             echo "$status" >"$out/shell/first-status"
             boot shell_reboot max 2 shell tests/shell/session-reboot.txt "$out/shell/disk.img"
             ;;
+        # `userland install debian` at MyOS's prompt, as the shell
+        # scenario boots (the test disk's state partition over the root)
+        # with an address from QEMU's DHCP server, against the host's
+        # copy of an archive (`make_userland_archive`, served by `net-peer
+        # --serve`, whose port is put into the session); then a second
+        # boot, as "shell", on the disk the first left.
+        userland)
+            local served="$out/userland/archive" serve_pid port_file="$out/userland/serve.port"
+            mkdir -p "$out/userland"
+            rm -f "$port_file" "$out/userland/serve.log"
+            zig-out/bin/net-peer --serve "$served" "$port_file" "$out/userland/serve.log" &
+            serve_pid=$!
+            local waited=0
+            while [[ ! -s "$port_file" ]] && ((waited++ < 100)); do sleep 0.05; done
+            sed "s/@PORT@/$(tr -d '\n' <"$port_file")/g" tests/shell/session-userland.txt >"$out/userland/session.txt"
+            boot userland max 2 userland "$out/userland/session.txt"
+            echo "$status" >"$out/userland/first-status"
+            boot userland_reboot max 2 shell tests/shell/session-userland-reboot.txt "$out/userland/disk.img"
+            kill "$serve_pid" 2>/dev/null || true
+            wait "$serve_pid" 2>/dev/null || true
+            ;;
         # Twice, the second time with the disk the first left.
         persist)
             boot persist max 1 persist_write
@@ -776,7 +835,7 @@ boot_scenario() {
 # time things, and a busy host would show in them.
 is_short() {
     case "$1" in
-        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | shell | seed) return 1 ;;
+        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | shell | seed | userland) return 1 ;;
         *) return 0 ;;
     esac
 }
@@ -819,6 +878,10 @@ run_scenario() {
         else
             skip "no seed (scripts/fetch-seed.sh fetches it; MYOS_SEED names a stand-in)"
         fi
+        return
+    fi
+    if [[ "$scenario" == userland ]] && ! make_userland_archive "$out/userland/archive"; then
+        skip "the host lacks ar, tar, xz, zstd or gzip to make the packages with"
         return
     fi
     if [[ -f "$out/$scenario/status" ]]; then
@@ -1128,6 +1191,53 @@ run_scenario() {
                 fail "fsck-myfs found the seed's state volume damaged: $(head -5 "$out/seed/fsck.txt" | tr '\n' ' ')"
             fi
             ;;
+        userland)
+            expect_status 1 # (the second boot's; the first's below)
+            local userland_first
+            userland_first=$(cat "$out/userland/first-status" 2>/dev/null || echo none)
+            [[ "$userland_first" == 1 ]] || fail "the first boot ended with QEMU exit status $userland_first, expected 1"
+            log="$out/userland/serial-clean.log"
+            # The wrong list: the two right packages fetched and kept,
+            # the third refused, nothing unpacked.
+            expect_line '^userland: fetched alpha_1\.0_amd64\.deb \([0-9]+ KiB\)$'
+            expect_line '^userland: fetched beta_1\.0_amd64\.deb \([0-9]+ KiB\)$'
+            expect_line '^userland: gamma_1\.0_amd64\.deb: its SHA-256 is [0-9a-f]{64}, the list says [0-9a-f]{64}$'
+            expect_line '^userland: gamma_1\.0_amd64\.deb is refused, and nothing is unpacked'
+            expect_line '^refused-status 1$'
+            expect_line "^ls: cannot access '/var/lib/myos/userlands/debian/usr': No such file or directory$"
+            expect_line '^alpha_1\.0_amd64\.deb$'
+            expect_line '^beta_1\.0_amd64\.deb$'
+            # The right list: the third fetched, the two in the cache
+            # checked and kept, all three unpacked.
+            expect_line '^userland: fetched gamma_1\.0_amd64\.deb \([0-9]+ KiB\)$'
+            expect_line '^userland: 1 packages fetched \([0-9]+ KiB\) in [0-9.]+ s, 2 in the cache already$'
+            expect_line '^userland: unpacked 3 packages: 6 files '
+            expect_line '^installed-status 0$'
+            expect_line '^alpha from the archive$'
+            expect_line '^beta from the archive$'
+            expect_line '^gamma from the archive$'
+            expect_line '^echo gamma$' # below /bin, through merged /usr's link
+            expect_line '^amd64$'
+            expect_line '^info$'
+            # Once more: nothing fetched.
+            expect_line '^userland: 0 packages fetched \(0 KiB\) in [0-9.]+ s, 3 in the cache already$'
+            expect_line '^again-status 0$'
+            if grep -q '^userland: .*: \(no connection\|nothing came\|the connection\)' "$log"; then fail "a fetch failed on the way: $(grep '^userland: ' "$log" | head -5 | tr '\n' ' ')"; fi
+            # What the host served, each through the redirect: the three
+            # packages, and gamma once more after it was refused; nothing
+            # in the third run.
+            local serve_log="$out/userland/serve.log"
+            (($(grep -c '^serve: 302 /pool/' "$serve_log" 2>/dev/null) == 4)) || fail "the host did not redirect four package fetches ($serve_log: $(tr '\n' ';' <"$serve_log" 2>/dev/null))"
+            (($(grep -c '^serve: 200 /file/[a-z]*_1.0_amd64.deb ' "$serve_log" 2>/dev/null) == 4)) || fail "the host did not serve four packages ($serve_log)"
+            # The second boot: the tree is still there.
+            log="$out/userland_reboot/serial-clean.log"
+            expect_line '^beta from the archive$'
+            expect_line '^echo alpha$'
+            expect_line '^MYOS_SHELL_DONE status=0$'
+            if ! fsck_myfs "$out/userland/disk.img" "$out/userland/fsck.txt"; then
+                fail "fsck-myfs found the state volume damaged: $(head -5 "$out/userland/fsck.txt" | tr '\n' ' ')"
+            fi
+            ;;
         use_after_free)
             expect_status 3
             expect_line '^PANIC: heap: freed memory at 0x[0-9a-f]+ was written to \(0x42 at offset 64 of a 128-byte block\)$'
@@ -1247,7 +1357,7 @@ run_scenario() {
     fi
 }
 
-all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e usb panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed reboot poweroff halt)
+all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e usb panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed userland reboot poweroff halt)
 if [[ "${1:-}" == --except ]]; then
     # All but the ones named: CI runs the long suites in jobs of their own
     # and the rest with this, so a scenario added above is not missed.
