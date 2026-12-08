@@ -652,6 +652,7 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         fs.link_unnamed = linkUnnamed;
         fs.mkdir_as = mkdirAs;
         fs.symlink_as = symlinkAs;
+        fs.set_times = setTimesAt;
     }
     return fs;
 }
@@ -1663,6 +1664,19 @@ fn setOwner(ctx: *anyopaque, path: []const u8, uid: ?u32, gid: ?u32) vfs.Error!v
     return changeAt(v, path, .{ .uid = uid, .gid = gid });
 }
 
+/// `vfs.Fs.set_times`: by path, a link at its end not followed (a
+/// directory's and a link's times too, as `utimensat` sets them).
+fn setTimesAt(ctx: *anyopaque, path: []const u8, atime: ?i64, mtime: ?i64) vfs.Error!void {
+    const v = volumeOf(ctx);
+    changeBegin(v);
+    defer changeEnd(v);
+    const ino = v.vol.resolve(path) catch |e| return toVfs(v, e);
+    setNow(v);
+    v.vol.setAttr(ino, .{ .atime = if (atime) |t| timeOf(t) else null, .mtime = if (mtime) |t| timeOf(t) else null }) catch |e| return toVfs(v, e);
+    if (mtime != null) mtimeSet(v, ino);
+    noteChange(v);
+}
+
 /// `vfs.Fs.sync`: a commit, with what was written to every file before it
 /// (`commitWhole`).
 fn syncFs(ctx: *anyopaque) vfs.Error!void {
@@ -2433,18 +2447,20 @@ fn changeNode(node: *const vfs.Node, a: myfs.volume.Attr) vfs.Error!void {
     defer changeEnd(v);
     setNow(v);
     v.vol.setAttr(f.ino, a) catch |e| return toVfs(v, e);
-    // A modification time set: what was written before it is written
-    // back without one of its own (`writeOut`).
-    if (a.mtime != null) {
-        const g = objectGroup(v, f.ino);
-        const held = g.acquire();
-        defer g.release(held);
-        var it = chainOf(v, f.ino).*;
-        while (it) |fo| : (it = fo.next) {
-            if (fo.key == f.ino) fo.mtime.store(0, .release);
-        }
-    }
+    if (a.mtime != null) mtimeSet(v, f.ino);
     noteChange(v);
+}
+
+/// A modification time set on `ino`: what was written before it is
+/// written back without one of its own (`writeOut`).
+fn mtimeSet(v: *Volume, ino: u64) void {
+    const g = objectGroup(v, ino);
+    const held = g.acquire();
+    defer g.release(held);
+    var it = chainOf(v, ino).*;
+    while (it) |fo| : (it = fo.next) {
+        if (fo.key == ino) fo.mtime.store(0, .release);
+    }
 }
 
 fn setTimes(node: *const vfs.Node, atime: ?i64, mtime: ?i64) vfs.Error!void {

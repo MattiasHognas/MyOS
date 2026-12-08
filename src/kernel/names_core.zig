@@ -124,6 +124,9 @@ pub const Found = struct {
     /// The filesystem's own for it (`vfs.Fs.node_of`); 0: none.
     handle: u64 = 0,
     fifo: u64 = 0,
+    /// A file of a read-only layer under a filesystem laid over others
+    /// (`vfs.What.lower`): changed, it is copied first.
+    lower: bool = false,
     /// A link's target, if it is to be kept (longer than `MAX_TARGET`:
     /// not kept).
     target: ?[]const u8 = null,
@@ -136,6 +139,8 @@ pub const Info = struct {
     id: u64,
     handle: u64,
     fifo: u64,
+    /// As `Found.lower`.
+    lower: bool,
     /// A link's whole target length, if its target is kept (and then
     /// copied into the caller's buffer as far as it fits); null if not.
     target_len: ?usize,
@@ -167,6 +172,8 @@ const Entry = struct {
     target_len: u16,
     name_len: u8,
     kind: Kind,
+    /// As `Found.lower`.
+    lower: bool,
     /// Used since the clock hand last went by.
     used: std.atomic.Value(bool) = .init(false),
 
@@ -329,7 +336,7 @@ pub fn Cache(comptime Env: type) type {
                     @memcpy(target[0..n], t[0..n]);
                     target_len = t.len;
                 }
-                return .{ .kind = e.kind, .id = e.id, .handle = e.handle, .fifo = e.fifo, .target_len = target_len };
+                return .{ .kind = e.kind, .id = e.id, .handle = e.handle, .fifo = e.fifo, .lower = e.lower, .target_len = target_len };
             }
             return null;
         }
@@ -388,6 +395,7 @@ pub fn Cache(comptime Env: type) type {
                 .target_len = if (target) |t| @intCast(t.len) else NO_TARGET,
                 .name_len = @intCast(name.len),
                 .kind = found.kind,
+                .lower = found.lower,
             };
             @memcpy(e.bytes()[0..name.len], name);
             if (target) |t| @memcpy(e.bytes()[name.len..][0..t.len], t);
@@ -401,7 +409,7 @@ pub fn Cache(comptime Env: type) type {
             var at = &self.chains[chain];
             while (at.load(.monotonic)) |e| : (at = &e.next) {
                 if (!e.same(new.hash, new.parent, new.name(), fold)) continue;
-                if (e.kind == new.kind and e.handle == new.handle and e.fifo == new.fifo and
+                if (e.kind == new.kind and e.handle == new.handle and e.fifo == new.fifo and e.lower == new.lower and
                     (e.target_len != NO_TARGET or new.target_len == NO_TARGET)) return e.id;
                 unlinkRetire(g, at, e);
                 return null;
