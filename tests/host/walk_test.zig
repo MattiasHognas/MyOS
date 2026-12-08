@@ -872,6 +872,48 @@ test "a change acts on what its walk found: the parent and the last name, and St
     try expectEqual(stale_before + 3, vfs.stale_count.load(.monotonic));
 }
 
+test "a link's length and target, by a walk that did not follow it: at the root, in a mount's root, below" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root = CountFs.init();
+    defer root.deinit();
+    var other = CountFs.init();
+    defer other.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/d");
+    try vfs.mkdir("/mnt");
+    try vfs.symlink("/bin", "usr/bin");
+    try vfs.symlink("/d/l", "../etc/motd");
+    try other.ram.symlink("/top", "x/y");
+    try vfs.mount("/mnt", other.fs(true));
+
+    for ([_]struct { []const u8, []const u8 }{ .{ "/bin", "usr/bin" }, .{ "/d/l", "../etc/motd" }, .{ "/mnt/top", "x/y" } }) |c| {
+        const path, const target = c;
+        var w: vfs.Walked = undefined;
+        var buf: [32]u8 = undefined;
+        // `lstat`: the walk leaves the link unfollowed, and the cache
+        // keeps it without its target; its length is still right.
+        _ = try walkOf(path, false, &w);
+        try expect(w.kind == .symlink and w.parent != 0);
+        try expectEqual(@as(?usize, target.len), vfs.readLink(path, &.{}));
+        // `readlink` by the walk's answer, then `lstat`'s length again,
+        // twice: from the cache now.
+        _ = try walkOf(path, false, &w);
+        const n = vfs.readLinkWalked(path, &w, &buf) orelse return error.TestUnexpectedResult;
+        try expectEqualStrings(target, buf[0..n]);
+        const asked = root.whats + other.whats;
+        try expectEqual(@as(?usize, target.len), vfs.readLink(path, &.{}));
+        _ = try walkOf(path, false, &w);
+        try expectEqual(@as(?usize, target.len), vfs.readLinkWalked(path, &w, &buf));
+        try expectEqual(asked, root.whats + other.whats);
+        // A buffer too short: the whole length, the part that fits.
+        _ = try walkOf(path, false, &w);
+        try expectEqual(@as(?usize, target.len), vfs.readLinkWalked(path, &w, buf[0..2]));
+        try expectEqualStrings(target[0..2], buf[0..2]);
+    }
+}
+
 test "a change by a walk's answer: a directory's entry evicted between is not trusted" {
     var u: Using = undefined;
     try u.start();

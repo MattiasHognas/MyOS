@@ -2132,8 +2132,13 @@ pub fn readLink(path: []const u8, buf: []u8) ?usize {
         const f = at.fs().readlink orelse return null;
         return f(at.fs().ctx, at.rest, buf);
     }
+    // With no room for the target, still room for a byte: the cache may
+    // keep a link without its target (a walk that did not follow it put
+    // it so), and its length is known only with the target
+    // (`Walk.kept`): asked of the filesystem then.
+    var one: [1]u8 = undefined;
     var a: Answer = undefined;
-    whatAt(&at, buf, &a);
+    whatAt(&at, if (buf.len == 0) &one else buf, &a);
     return if (a.w.kind == .symlink) a.w.target_len else null;
 }
 
@@ -2155,7 +2160,21 @@ pub fn readLinkWalked(path: []const u8, walked: ?*const Walked, buf: []u8) ?usiz
             if (info.target_len) |n| return n;
         }
     }
-    return linkTarget(&at, buf);
+    const n = linkTarget(&at, buf) orelse return null;
+    if (w != null) keepTarget(&at, found, buf[0..@min(n, buf.len)], n);
+    return n;
+}
+
+/// The link `at.rest`, which the walk `w` found, kept in the cache with its
+/// target (`target`, of the whole length `len`), as a walk that follows it
+/// keeps it: by the directory the walk found it in, and only if no change
+/// of a name began in the mount since the walk (`names_core` `insert`).
+noinline fn keepTarget(at: *const At, w: *const Walked, target: []const u8, len: usize) void {
+    const seen = w.seen orelse return;
+    if (!parentFound(w) or target.len != len) return;
+    const nc = names.?;
+    const found: names_core.Found = .{ .kind = .symlink, .handle = w.handle, .fifo = w.fifo, .lower = w.lower, .target = target };
+    _ = nc.insert(nc.ctx, w.parent, lastName(at.rest), at.fs().fold_case, &found, &at.slot.gen, seen);
 }
 
 /// The target of the link `at.rest`, asked of its filesystem; null if it
