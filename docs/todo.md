@@ -20,7 +20,7 @@ needed*.
 - A file is an object, not its path (FS-52, FS-53), with Debian's first tree made beside it (PROG-9)
 - `dpkg` and `apt` on that tree (PROG-1)
 - The minimal ISO (PROG-10)
-- What a Debian userland makes dear: a library's pages shared, installs as fast as on ext4, and names and listings as fast (IO-9, FS-7, FS-2, FS-54, FS-55)
+- What a Debian userland makes dear: a library's pages shared, installs as fast as on ext4, and names and listings as fast (IO-9, FS-7, FS-2, FS-54, FS-55, FS-56, FS-57, FS-58)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-17, NET-19)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
 - The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17, PROG-5)
@@ -200,7 +200,7 @@ Next free id: IO-18
 
 ## Storage and filesystems
 
-Next free id: FS-56
+Next free id: FS-59
 
 *Planned*
 
@@ -248,8 +248,13 @@ Next free id: FS-56
     follow a `rename` of it and of a directory above it (`openat`,
     `fchmod`, `getcwd` and a listing through them), no call asks a
     filesystem by a path after its walk, a host test races `rename`
-    against `unlinkat` and `openat` through a descriptor, and the names'
-    benchmarks are measured before and after.
+    against `unlinkat` and `openat` through a descriptor, the names'
+    benchmarks are measured before and after, and a `stat` of a name
+    in the working directory or through a directory's descriptor costs
+    the same one, four and eight directories deep (it is walked from
+    the root today, every name above it looked up again, and a relative
+    path takes the process's `files_lock` to read the working
+    directory: `syscall.zig`, `plainFromUser`).
 - [ ] **FS-53 Devices as nodes of the tree**: `/dev/null`, `/dev/zero`,
   `/dev/urandom`, `/dev/ptmx`, `/dev/tty` and the rest are comparisons
   of the path's text in `syscall.zig` (`namedBy`), and no filesystem
@@ -392,6 +397,55 @@ Next free id: FS-56
     to measure from). *Done when*: `native_stat`, `native_lookup` and
     `native_tree_walk` are within twice Linux's with 1, 2 and 4 copies
     on an idle machine, measured before and after.
+  - What reading the code found (2026-12-08; not a profile): a path
+    walked from the root whatever it is relative to, and the
+    `files_lock` (FS-52's second step); every path compared with the
+    kernel's own names of `/proc`, `/sys` and `/dev` before a
+    filesystem is asked (`syscall.namedBy`; FS-53); and FS-56, FS-57
+    and FS-58, which are candidates: this task's profile says which of
+    them are done, and in what order, and one it does not bear out is
+    taken out again.
+- [ ] **FS-56 A path copied once**: a path a program gives is copied
+  into the first of three buffers of `PATH_MAX` (`syscall.zig`,
+  `Path.fromFollowing`), made absolute and plain into the second
+  (`vfs.normalize`), and written again into the third as the walk
+  follows links. The walk taking each name from the program's text as
+  it goes (`.` passed over, `..` going up by the directory's parent, a
+  link's target walked from where the link is: FS-29), with one copy
+  and no pass before it.
+  - Candidate of FS-55 (2026-12-08). *Needs* FS-52. *Done when*: a
+    `stat` makes one copy of its path, the profile of `native_stat` no
+    longer shows `normalize`, and the benchmark is measured before and
+    after.
+- [ ] **FS-57 What `stat` says, kept with the name**: the cache of names
+  keeps what kind a name is; size, times, owner, mode and link count
+  are asked of the filesystem at every `stat` (`Fs.file_meta`), which
+  on EROFS takes the volume's mutex (FS-15) and through the overlay
+  asks a layer. Kept beside the entry of the cache, filled by the first
+  `stat` and taken away by whatever changes them (a write, `chmod`,
+  `chown`, `utimensat`, `truncate`, a link made or removed: all go
+  through the VFS), so a `stat` again asks no filesystem.
+  - It changes the decision of 2026-12-01 that what `stat` says beyond
+    the kind is the filesystems' own
+    ([decisions](decisions.md#storage), "The VFS keeps names, not
+    inodes"): written there when this is done. myfs's own cache of
+    inodes (read as a seqlock) goes or stays by what is measured.
+  - Candidate of FS-55 (2026-12-08). *Needs* FS-52. *Done when*: a
+    second `stat` of a file calls no filesystem (counted in a host
+    test), every call that changes an attribute is seen by the next
+    `stat` (a test for each), and `native_stat` and `erofs_lookup` are
+    measured before and after with 1, 2 and 4 copies.
+- [ ] **FS-58 A listing in batches**: `getdents64` takes memory from the
+  heap at every call, asks for one entry at a time by the directory's
+  path (`nextEntry(of.path, ...)`), and copies each record to the
+  program by itself (`syscall.zig`, `sysGetdents64`). The directory's
+  object held (FS-52), the filesystem asked for as many entries as fit
+  a buffer the open directory keeps, and one copy out a call.
+  - Candidate of FS-55 (2026-12-08). *Needs* FS-52. *Done when*: a
+    call takes nothing from the heap, a listing of 10 000 entries asks
+    the filesystem once a buffer, not once an entry, and
+    `native_tree_walk`, `erofs_tree_walk` and FS-54's listings are
+    measured before and after.
 
 *When needed*
 
