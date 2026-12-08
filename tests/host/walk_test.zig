@@ -32,7 +32,7 @@ const Counted = struct {
     fn use(u: *Using) void {
         inner = u.cache.interface();
         finds = 0;
-        vfs.useNames(.{ .ctx = inner.ctx, .find = find, .insert = inner.insert, .remove = inner.remove });
+        vfs.useNames(.{ .ctx = inner.ctx, .find = find, .insert = inner.insert, .remove = inner.remove, .dropped = inner.dropped });
     }
 };
 
@@ -774,4 +774,239 @@ test "path walk in a view that moves: as the same tree mounted at the root" {
     }.f, .moves = &over };
     try expectEqualStrings("/outside", try vfs.walk(&out_buf, &scratch_buf, "/host/outside", true, both, null));
     try expectEqualStrings("/j/etc/motd", try vfs.walk(&out_buf, &scratch_buf, "/host/j/abs", true, both, null));
+}
+
+fn exists(path: []const u8) bool {
+    const node = vfs.lookup(path) orelse return false;
+    vfs.release(&node);
+    return true;
+}
+
+test "a change acts on what its walk found: the parent and the last name, and Stale if the name changed" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root = CountFs.init();
+    defer root.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/d");
+    try vfs.mkdir("/e");
+    _ = try vfs.create("/d/f");
+    _ = try vfs.create("/d/g");
+    _ = try vfs.create("/d/a");
+    const stale_before = vfs.stale_count.load(.monotonic);
+
+    // The walk hands out the directory the last name is in; none for the
+    // root.
+    var w: vfs.Walked = undefined;
+    _ = try walkOf("/d/f", false, &w);
+    try expect(w.kind == .file and w.parent != 0);
+    _ = try walkOf("/", false, &w);
+    try expectEqual(@as(u64, 0), w.parent);
+
+    // A rename over the name between the walk and the unlink (`rename`
+    // racing `unlinkat`): the unlink is refused, and the file that took
+    // the name stays.
+    _ = try walkOf("/d/f", false, &w);
+    try vfs.rename("/d/g", "/d/f");
+    try expectError(error.Stale, vfs.unlinkWalked("/d/f", &w));
+    try expect(exists("/d/f"));
+    try expectEqual(stale_before + 1, vfs.stale_count.load(.monotonic));
+    // Walked again, it goes.
+    _ = try walkOf("/d/f", false, &w);
+    try vfs.unlinkWalked("/d/f", &w);
+    try expect(!exists("/d/f"));
+
+    // A change of another name in the mount between: not Stale, and the
+    // entry goes by the directory the walk found (the cache says the name
+    // is gone at once).
+    _ = try walkOf("/d/a", false, &w);
+    _ = try vfs.create("/e/x");
+    try vfs.unlinkWalked("/d/a", &w);
+    try expect(!exists("/d/a"));
+    try expectEqual(stale_before + 1, vfs.stale_count.load(.monotonic));
+
+    // Made by the walk's answer: the negative entry goes.
+    _ = try walkOf("/d/sub", false, &w);
+    try expect(w.kind == .none and w.parent != 0);
+    try vfs.mkdirWalked("/d/sub", &w);
+    try expect(vfs.isDirectory("/d/sub"));
+    _ = try walkOf("/d/sub", false, &w);
+    try expectError(error.Exists, vfs.mkdirWalked("/d/sub", &w));
+    _ = try walkOf("/d/l", false, &w);
+    try vfs.symlinkWalked("/d/l", &w, "sub");
+    var buf: [8]u8 = undefined;
+    _ = try walkOf("/d/l", false, &w);
+    try expectEqual(@as(?usize, 3), vfs.readLinkWalked("/d/l", &w, &buf));
+    try expectEqualStrings("sub", buf[0..3]);
+
+    // A rename: Stale if the old name was taken away and given to
+    // another file between, done otherwise.
+    _ = try vfs.create("/d/b");
+    var nw: vfs.Walked = undefined;
+    _ = try walkOf("/d/b", false, &w);
+    _ = try walkOf("/e/b", false, &nw);
+    try vfs.unlink("/d/b");
+    _ = try vfs.create("/d/b");
+    try expectError(error.Stale, vfs.renameWalked("/d/b", &w, "/e/b", &nw));
+    try expect(exists("/d/b") and !exists("/e/b"));
+    _ = try walkOf("/d/b", false, &w);
+    _ = try walkOf("/e/b", false, &nw);
+    try vfs.renameWalked("/d/b", &w, "/e/b", &nw);
+    try expect(!exists("/d/b") and exists("/e/b"));
+    // And the new name: Stale if something came to be there between.
+    _ = try walkOf("/e/b", false, &w);
+    _ = try walkOf("/e/c", false, &nw);
+    _ = try vfs.create("/e/c");
+    try expectError(error.Stale, vfs.renameWalked("/e/b", &w, "/e/c", &nw));
+    // A link: done by the walks' answers.
+    _ = try walkOf("/e/b", false, &w);
+    _ = try walkOf("/e/n", false, &nw);
+    try vfs.linkWalked("/e/b", &w, "/e/n", &nw);
+    try expect(exists("/e/n"));
+    // The filesystem's own answers are as they were.
+    _ = try walkOf("/d/sub", false, &w);
+    try expectError(error.IsDirectory, vfs.unlinkWalked("/d/sub", &w));
+    _ = try walkOf("/d/none", false, &w);
+    try expectError(error.NotFound, vfs.unlinkWalked("/d/none", &w));
+    try expectEqual(stale_before + 3, vfs.stale_count.load(.monotonic));
+}
+
+test "a change by a walk's answer: a directory's entry evicted between is not trusted" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root = CountFs.init();
+    defer root.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/d");
+    _ = try vfs.create("/d/f");
+    var w: vfs.Walked = undefined;
+    _ = try walkOf("/d/f", false, &w);
+    try expect(w.parent != 0);
+    // Everything let go of (as eviction does), and the path walked again
+    // by another: the directory's entry has another id, and the name an
+    // entry under it.
+    u.cache.clear();
+    try expect(exists("/d/f"));
+    try vfs.unlinkWalked("/d/f", &w);
+    // The entry walks find went, not only the one under the old id.
+    try expect(!exists("/d/f"));
+}
+
+/// A filesystem behind a lock: `CountFs`'s calls one at a time, for tests
+/// that change names from several threads.
+const LockedFs = struct {
+    inner: vfs.Fs,
+    mu: fixtures.HostEnv.Lock = .{},
+
+    fn of(ctx: *anyopaque) *LockedFs {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
+        const self = of(ctx);
+        const held = self.mu.acquire();
+        defer self.mu.release(held);
+        return self.inner.lookup(self.inner.ctx, path);
+    }
+
+    fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
+        const self = of(ctx);
+        const held = self.mu.acquire();
+        defer self.mu.release(held);
+        self.inner.what.?(self.inner.ctx, path, out, target);
+    }
+
+    fn nodeOf(ctx: *anyopaque, handle: u64, path: []const u8) ?vfs.Node {
+        const self = of(ctx);
+        const held = self.mu.acquire();
+        defer self.mu.release(held);
+        return self.inner.node_of.?(self.inner.ctx, handle, path);
+    }
+
+    fn create(ctx: *anyopaque, path: []const u8) vfs.Error!vfs.Node {
+        const self = of(ctx);
+        const held = self.mu.acquire();
+        defer self.mu.release(held);
+        return self.inner.create.?(self.inner.ctx, path);
+    }
+
+    fn mkdir(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+        const self = of(ctx);
+        const held = self.mu.acquire();
+        defer self.mu.release(held);
+        return self.inner.mkdir.?(self.inner.ctx, path);
+    }
+
+    fn unlink(ctx: *anyopaque, path: []const u8) vfs.Error!void {
+        const self = of(ctx);
+        const held = self.mu.acquire();
+        defer self.mu.release(held);
+        return self.inner.unlink.?(self.inner.ctx, path);
+    }
+
+    fn fs(self: *LockedFs) vfs.Fs {
+        return .{ .ctx = self, .lookup = lookup, .what = what, .node_of = nodeOf, .create = create, .mkdir = mkdir, .unlink = unlink };
+    }
+};
+
+test "a change by a walk's answer: changes of other directories of the mount do not make it Stale, from several threads" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root = CountFs.init();
+    defer root.deinit();
+    var locked: LockedFs = .{ .inner = root.fs(true) };
+    vfs.mountRoot(locked.fs());
+    const stale_before = vfs.stale_count.load(.monotonic);
+
+    const Changer = struct {
+        fn run(id: usize, rounds: usize, bad: *std.atomic.Value(usize)) void {
+            var out: [64]u8 = undefined;
+            var scratch: [64]u8 = undefined;
+            var name: [32]u8 = undefined;
+            var w: vfs.Walked = undefined;
+            for (0..rounds) |n| {
+                // A file made and taken away in the thread's own
+                // directory, each by its walk's answer, as `open` with
+                // `O_CREAT` and `unlink` do.
+                const path = std.fmt.bufPrint(&name, "/t{d}/f{d}", .{ id, n % 8 }) catch unreachable;
+                const made = vfs.walk(&out, &scratch, path, false, null, &w) catch {
+                    _ = bad.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                if (w.kind != .none) _ = bad.fetchAdd(1, .monotonic);
+                _ = vfs.createWalked(made, &w) catch {
+                    _ = bad.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                const gone = vfs.walk(&out, &scratch, path, false, null, &w) catch {
+                    _ = bad.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                if (w.kind != .file) _ = bad.fetchAdd(1, .monotonic);
+                vfs.unlinkWalked(gone, &w) catch {
+                    _ = bad.fetchAdd(1, .monotonic);
+                };
+            }
+        }
+    };
+    const threads = 4;
+    for (0..threads) |i| {
+        var buf: [8]u8 = undefined;
+        try vfs.mkdir(try std.fmt.bufPrint(&buf, "/t{d}", .{i}));
+    }
+    var bad: std.atomic.Value(usize) = .init(0);
+    var changers: [threads]std.Thread = undefined;
+    for (&changers, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, Changer.run, .{ i, 2000, &bad });
+    for (changers) |t| t.join();
+    try expectEqual(@as(usize, 0), bad.load(.acquire));
+    // 16000 changes, four threads at once in one mount, none refused: a
+    // change of another name does not make a walk's answer stale.
+    try expectEqual(stale_before, vfs.stale_count.load(.monotonic));
+    for (0..threads) |i| for (0..8) |n| {
+        var buf: [16]u8 = undefined;
+        try expect(!exists(try std.fmt.bufPrint(&buf, "/t{d}/f{d}", .{ i, n })));
+    };
 }

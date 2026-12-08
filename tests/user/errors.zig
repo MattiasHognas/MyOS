@@ -154,6 +154,22 @@ pub fn main() noreturn {
         row(Sys.renameat2, .{ AT_FDCWD, @intFromPtr("/tmp/x"), AT_FDCWD, @intFromPtr("/tmp/y"), 0x9999 }, .{ .e = .INVAL }),
         row(Sys.truncate, .{ @intFromPtr("/tmp/nonexistent"), 0 }, .{ .e = .NOENT }),
         row(Sys.mknodat, .{ AT_FDCWD, @intFromPtr("/tmp/dev"), abi.S.IFCHR | 0o600, 0 }, .{ .e = .PERM }),
+        // The calls that change a name, by what the walk of the path found
+        // (FS-52): the errors of what is there, and of what is on the way.
+        row(Sys.unlink, .{@intFromPtr("/etc")}, .{ .e = .ISDIR }),
+        row(Sys.unlink, .{@intFromPtr("/etc/motd/x")}, .{ .e = .NOTDIR }),
+        row(Sys.unlinkat, .{ AT_FDCWD, @intFromPtr("/etc/motd"), abi.AT_REMOVEDIR }, .{ .e = .NOTDIR }),
+        row(Sys.rmdir, .{@intFromPtr("/etc/motd")}, .{ .e = .NOTDIR }),
+        row(Sys.rename, .{ @intFromPtr("/etc/motd/x"), @intFromPtr("/tmp/y") }, .{ .e = .NOTDIR }),
+        row(Sys.link, .{ @intFromPtr("/etc"), @intFromPtr("/tmp/l") }, .{ .e = .PERM }),
+        row(Sys.link, .{ @intFromPtr("/etc/motd"), @intFromPtr("/etc") }, .{ .e = .EXIST }),
+        row(Sys.link, .{ @intFromPtr("/nonexistent"), @intFromPtr("/tmp/l") }, .{ .e = .NOENT }),
+        row(Sys.symlink, .{ @intFromPtr("x"), @intFromPtr("/etc") }, .{ .e = .EXIST }),
+        row(Sys.chmod, .{ @intFromPtr("/nonexistent"), 0o644 }, .{ .e = .NOENT }),
+        row(Sys.chown, .{ @intFromPtr("/nonexistent"), 0, 0 }, .{ .e = .NOENT }),
+        row(Sys.truncate, .{ @intFromPtr("/etc"), 0 }, .{ .e = .ISDIR }),
+        row(Sys.utimensat, .{ AT_FDCWD, @intFromPtr("/nonexistent"), 0, 0 }, .{ .e = .NOENT }),
+        row(Sys.mknodat, .{ AT_FDCWD, @intFromPtr("/etc"), abi.S.IFIFO | 0o600, 0 }, .{ .e = .EXIST }),
         row(Sys.statfs, .{ KERNEL, b }, .{ .e = .FAULT }),
         row(Sys.statfs, .{ @intFromPtr("/nonexistent"), b }, .{ .e = .NOENT }),
 

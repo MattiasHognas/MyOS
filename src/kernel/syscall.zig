@@ -490,7 +490,7 @@ fn sysChroot(path_ptr: u64) u64 {
         .fail => |e| return e,
     };
     defer given.deinit();
-    switch (named(given.text)) {
+    switch (namedWalked(&given)) {
         .directory => {},
         .none => return missing(given.text),
         else => return err(.NOTDIR),
@@ -521,9 +521,9 @@ fn sysPivotRoot(new_ptr: u64, old_ptr: u64) u64 {
         .fail => |e| return e,
     };
     defer old.deinit();
-    for ([_][]const u8{ new.text, old.text }) |t| switch (named(t)) {
+    for ([_]*const Path{ &new, &old }) |t| switch (namedWalked(t)) {
         .directory => {},
-        .none => return missing(t),
+        .none => return missing(t.text),
         else => return err(.NOTDIR),
     };
     if (mayNotMove(p)) |e| return e;
@@ -592,7 +592,7 @@ noinline fn movePair(at: u64, text: []u8, out: *kview.Move) ?u64 {
         .fail => |e| return e,
     };
     defer dir.deinit();
-    switch (named(dir.text)) {
+    switch (namedWalked(&dir)) {
         .directory => {},
         .none => return missing(dir.text),
         else => return err(.NOTDIR),
@@ -1140,38 +1140,86 @@ fn sysMsync(addr: u64, length: u64, flags: u64) u64 {
     return 0;
 }
 
+/// How many times a system call that acts on what the walk of its path
+/// found is made, when the VFS refuses it because the path names
+/// something else by the time it acts (`vfs.ChangeError.Stale`: a change
+/// of that name came between): the path is walked again and looked at
+/// again, as Linux's `retry_estale` walks again with `LOOKUP_REVAL`. The
+/// last time it goes by the path alone, as such a call did before it had
+/// the walk's answer (`vfs.noteByPath` counts that).
+const TRIES = 4;
+
+/// What a try of such a call gives when it is to be made again: no
+/// system call result (none of these gives one so large but an error).
+const STALE: u64 = 1 << 63;
+
+/// `vfsError`, with `STALE` for `error.Stale`.
+fn changeError(e: vfs.ChangeError) u64 {
+    return switch (e) {
+        error.Stale => STALE,
+        else => |other| vfsError(other),
+    };
+}
+
+/// `f(args, by_path)` made until it gives something else than `STALE`,
+/// at most `TRIES` times, the last with `by_path` (when it hands the VFS
+/// no walk's answer and cannot be refused).
+fn walkedTries(comptime f: anytype, args: anytype) u64 {
+    for (0..TRIES - 1) |_| {
+        const r = @call(.never_inline, f, args ++ .{false});
+        if (r != STALE) return r;
+    }
+    vfs.noteByPath();
+    return @call(.never_inline, f, args ++ .{true});
+}
+
+/// What the walk of `given` found, for the VFS; null on the last try of
+/// `walkedTries` (by the path).
+fn answerOf(given: *const Path, by_path: bool) ?*const vfs.Walked {
+    return if (by_path) null else &given.walked;
+}
+
+/// What `given` names, by its walk unless `by_path` (`namedWalked`).
+fn namedTry(given: *const Path, by_path: bool) Named {
+    return namedBy(given.text, answerOf(given, by_path));
+}
+
 fn sysTruncate(path_ptr: u64, length: u64) u64 {
+    return walkedTries(truncateTry, .{ path_ptr, length });
+}
+
+fn truncateTry(path_ptr: u64, length: u64, by_path: bool) u64 {
     var given = switch (Path.from(CWD, path_ptr)) {
         .path => |p| p,
         .fail => |e| return e,
     };
     defer given.deinit();
     if (length > std.math.maxInt(i64)) return err(.INVAL);
-    switch (named(given.text)) {
+    switch (namedTry(&given, by_path)) {
         .none => return missing(given.text),
         .directory => return err(.ISDIR),
         .file => {},
         else => return err(.INVAL),
     }
     // (A file of the image: copied to the state first.)
-    vfs.prepareWrite(given.text, null, length != 0) catch |e| return vfsError(e);
-    const node = fileAt(given.text) orelse return err(.NOENT);
-    defer vfs.release(&node);
-    vfs.truncate(&node, length) catch |e| return vfsError(e);
+    vfs.truncateWalked(given.text, answerOf(&given, by_path), length) catch |e| return changeError(e);
     kinotify.notify(given.text, kinotify.IN.MODIFY, 0, false);
     return 0;
 }
 
 /// `mkdir` and `mkdirat`: make an empty directory. `EEXIST`, `ENOENT` or
-/// `ENOTDIR` for the directory it is to go into, `EROFS`, `ENOSPC`.
+/// `ENOTDIR` for the directory it is to go into, `EROFS`, `ENOSPC`. In
+/// the mount the walk ended in, its entry in the cache of names removed by
+/// the directory the walk found (`vfs.mkdirWalked`); its mode and owner
+/// are given after, by its path (the filesystem's `mkdir` takes none).
 fn sysMkdir(dirfd: u64, path_ptr: u64, mode: u64) u64 {
     var given = switch (Path.fromNoFollow(dirfd, path_ptr)) {
         .path => |p| p,
         .fail => |e| return e,
     };
     defer given.deinit();
-    if (named(given.text) != .none) return err(.EXIST);
-    vfs.mkdir(given.text) catch |e| return vfsError(e);
+    if (namedWalked(&given) != .none) return err(.EXIST);
+    vfs.mkdirWalked(given.text, &given.walked) catch |e| return vfsError(e);
     if (thread.current().process) |p| vfs.setMode(given.text, createMode(p, mode)) catch {};
     ownCreated(given.text);
     kinotify.notify(given.text, kinotify.IN.CREATE, 0, true);
@@ -1181,8 +1229,13 @@ fn sysMkdir(dirfd: u64, path_ptr: u64, mode: u64) u64 {
 /// `unlink`, `rmdir` and `unlinkat`: take a file's name away (the file
 /// lives while it is open), or remove an empty directory. `ENOENT`,
 /// `EISDIR` and `ENOTDIR` for the wrong one of the two, `ENOTEMPTY`,
-/// `EROFS`, `EBUSY` for a mount point, `EINVAL` for unknown flags.
+/// `EROFS`, `EBUSY` for a mount point, `EINVAL` for unknown flags. What
+/// is removed is what the walk found and was looked at (`walkedTries`).
 fn sysUnlink(dirfd: u64, path_ptr: u64, flags: u64) u64 {
+    return walkedTries(unlinkTry, .{ dirfd, path_ptr, flags });
+}
+
+fn unlinkTry(dirfd: u64, path_ptr: u64, flags: u64, by_path: bool) u64 {
     if (flags & ~@as(u64, abi.AT_REMOVEDIR) != 0) return err(.INVAL);
     var given = switch (Path.fromNoFollow(dirfd, path_ptr)) {
         .path => |p| p,
@@ -1190,7 +1243,7 @@ fn sysUnlink(dirfd: u64, path_ptr: u64, flags: u64) u64 {
     };
     defer given.deinit();
     const directory = flags & abi.AT_REMOVEDIR != 0;
-    switch (named(given.text)) {
+    switch (namedTry(&given, by_path)) {
         .none => return missing(given.text),
         .file => if (directory or given.directory_wanted) return err(.NOTDIR),
         .directory => if (!directory) return err(.ISDIR),
@@ -1200,7 +1253,8 @@ fn sysUnlink(dirfd: u64, path_ptr: u64, flags: u64) u64 {
         // What this kernel itself puts into /proc and /dev stays.
         else => return err(.PERM),
     }
-    (if (directory) vfs.rmdir(given.text) else vfs.unlink(given.text)) catch |e| return vfsError(e);
+    const w = answerOf(&given, by_path);
+    (if (directory) vfs.rmdirWalked(given.text, w) else vfs.unlinkWalked(given.text, w)) catch |e| return changeError(e);
     kinotify.notify(given.text, kinotify.IN.DELETE, 0, directory);
     return 0;
 }
@@ -1211,6 +1265,10 @@ fn sysUnlink(dirfd: u64, path_ptr: u64, flags: u64) u64 {
 /// `EINVAL` for a directory moved into itself or for flags (none is
 /// supported), `EROFS`, `EBUSY`, `ENOSPC`.
 fn sysRename(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u64) u64 {
+    return walkedTries(renameTry, .{ old_dirfd, old_ptr, new_dirfd, new_ptr, flags });
+}
+
+fn renameTry(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u64, by_path: bool) u64 {
     if (flags != 0) return err(.INVAL);
     var old = switch (Path.fromNoFollow(old_dirfd, old_ptr)) {
         .path => |p| p,
@@ -1222,13 +1280,13 @@ fn sysRename(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: 
         .fail => |e| return e,
     };
     defer new.deinit();
-    const is_dir = switch (named(old.text)) {
+    const is_dir = switch (namedTry(&old, by_path)) {
         .none => return missing(old.text),
         .directory => true,
         .file, .symlink, .fifo, .socket => false,
         else => return err(.PERM),
     };
-    vfs.rename(old.text, new.text) catch |e| return vfsError(e);
+    vfs.renameWalked(old.text, answerOf(&old, by_path), new.text, answerOf(&new, by_path)) catch |e| return changeError(e);
     // The two halves of the move, one cookie for both.
     const cookie = kinotify.newCookie();
     kinotify.notify(old.text, kinotify.IN.MOVED_FROM, cookie, is_dir);
@@ -1270,15 +1328,19 @@ fn sysFchmod(fd: u64, mode: u64) u64 {
 /// `chmod` and `fchmodat`: the same by path (links followed; a link's own
 /// bits cannot change). `ENOENT`, `EROFS`, `EINVAL` for flags.
 fn sysChmod(dirfd: u64, path_ptr: u64, mode: u64, flags: u64) u64 {
+    return walkedTries(chmodTry, .{ dirfd, path_ptr, mode, flags });
+}
+
+fn chmodTry(dirfd: u64, path_ptr: u64, mode: u64, flags: u64, by_path: bool) u64 {
     if (flags != 0) return err(.INVAL);
     var given = switch (Path.from(dirfd, path_ptr)) {
         .path => |p| p,
         .fail => |e| return e,
     };
     defer given.deinit();
-    const what = named(given.text);
+    const what = namedTry(&given, by_path);
     if (what == .none) return missing(given.text);
-    vfs.setMode(given.text, @truncate(mode & 0o7777)) catch |e| return vfsError(e);
+    vfs.setModeWalked(given.text, answerOf(&given, by_path), @truncate(mode & 0o7777)) catch |e| return changeError(e);
     kinotify.notify(given.text, kinotify.IN.ATTRIB, 0, what == .directory);
     return 0;
 }
@@ -1297,17 +1359,22 @@ fn sysChown(dirfd: u64, path_ptr: u64, uid: u64, gid: u64, flags: u64, follow: b
         if (first[0] == 0) return sysFchown(dirfd, uid, gid);
     }
     const no_follow = !follow or flags & abi.AT_SYMLINK_NOFOLLOW != 0;
+    return walkedTries(chownTry, .{ dirfd, path_ptr, uid, gid, no_follow });
+}
+
+fn chownTry(dirfd: u64, path_ptr: u64, uid: u64, gid: u64, no_follow: bool, by_path: bool) u64 {
     var given = switch (if (no_follow) Path.fromNoFollow(dirfd, path_ptr) else Path.from(dirfd, path_ptr)) {
         .path => |p| p,
         .fail => |e| return e,
     };
     defer given.deinit();
-    const what = named(given.text);
+    const w = answerOf(&given, by_path);
+    const what = namedTry(&given, by_path);
     if (what == .none) return missing(given.text);
-    if (!vfs.isWritablePath(given.text)) return err(.ROFS);
-    const now = vfs.ownerOf(given.text) orelse return err(.ROFS);
+    if (!vfs.isWritableWalked(given.text, w)) return err(.ROFS);
+    const now = vfs.ownerOfWalked(given.text, w) orelse return err(.ROFS);
     const change = ownerChange(now, uid, gid) orelse return err(.PERM);
-    vfs.setOwner(given.text, change[0], change[1]) catch |e| return vfsError(e);
+    vfs.setOwnerWalked(given.text, w, change[0], change[1]) catch |e| return changeError(e);
     kinotify.notify(given.text, kinotify.IN.ATTRIB, 0, what == .directory);
     return 0;
 }
@@ -1949,7 +2016,7 @@ noinline fn openNamed(given: *const Path, flags: u64, mode: u64) u64 {
     if (what != .none and flags & (abi.O.CREAT | abi.O.EXCL) == abi.O.CREAT | abi.O.EXCL) return err(.EXIST);
     const failed: ?u64 = switch (what) {
         .symlink => err(.LOOP),
-        .none => openCreated(p, path, flags, mode, directory_wanted, &opened),
+        .none => openCreated(p, path, &given.walked, flags, mode, directory_wanted, &opened),
         .directory => openDirectory(path, access, &opened),
         .device => |kind| if (directory_wanted) err(.NOTDIR) else blk: {
             opened.kind = kind; // may be opened for writing: what is written is thrown away
@@ -1977,11 +2044,11 @@ noinline fn openNamed(given: *const Path, flags: u64, mode: u64) u64 {
 }
 
 /// `openNamed` of a path that names nothing: made with `O_CREAT`.
-noinline fn openCreated(p: *proc.Process, path: []const u8, flags: u64, mode: u64, directory_wanted: bool, opened: *OpenFile) ?u64 {
+noinline fn openCreated(p: *proc.Process, path: []const u8, walked: *const vfs.Walked, flags: u64, mode: u64, directory_wanted: bool, opened: *OpenFile) ?u64 {
     if (flags & abi.O.CREAT == 0) return missing(path);
     if (directory_wanted) return err(.ISDIR); // Linux's answer to creating "name/"
     const access = flags & abi.O.ACCMODE;
-    opened.node = vfs.create(path) catch |e| switch (e) {
+    opened.node = vfs.createWalked(path, walked) catch |e| switch (e) {
         // Another thread made it between the look and now.
         error.Exists => if (flags & abi.O.EXCL != 0) return err(.EXIST) else blk: {
             if (access != abi.O.RDONLY) vfs.prepareWrite(path, null, flags & abi.O.TRUNC == 0) catch |e2| return vfsError(e2);
@@ -2973,8 +3040,8 @@ fn sysSymlink(target_ptr: u64, dirfd: u64, path_ptr: u64) u64 {
         .fail => |e| return e,
     };
     defer given.deinit();
-    if (named(given.text) != .none) return err(.EXIST);
-    vfs.symlink(given.text, target) catch |e| return vfsError(e);
+    if (namedWalked(&given) != .none) return err(.EXIST);
+    vfs.symlinkWalked(given.text, &given.walked, target) catch |e| return vfsError(e);
     kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
     return 0;
 }
@@ -2985,6 +3052,10 @@ fn sysSymlink(target_ptr: u64, dirfd: u64, path_ptr: u64) u64 {
 /// to (without it, Linux links the link itself: refused here, `EPERM`).
 /// `EEXIST`, `ENOENT`, `EROFS`, `EINVAL` for other flags.
 fn sysLink(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u64) u64 {
+    return walkedTries(linkTry, .{ old_dirfd, old_ptr, new_dirfd, new_ptr, flags });
+}
+
+fn linkTry(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u64, by_path: bool) u64 {
     if (flags & ~@as(u64, abi.AT_SYMLINK_FOLLOW | abi.AT_EMPTY_PATH) != 0) return err(.INVAL);
     var old = switch (if (flags & abi.AT_SYMLINK_FOLLOW != 0) Path.from(old_dirfd, old_ptr) else Path.fromNoFollow(old_dirfd, old_ptr)) {
         .path => |p| p,
@@ -2996,16 +3067,16 @@ fn sysLink(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u6
         .fail => |e| return e,
     };
     defer new.deinit();
-    switch (named(old.text)) {
+    switch (namedTry(&old, by_path)) {
         .none => return missing(old.text),
         .file => {},
         .directory, .fifo, .socket, .symlink => return err(.PERM),
         else => return err(.XDEV), // what the kernel itself provides
     }
-    if (named(new.text) != .none) return err(.EXIST);
-    vfs.link(old.text, new.text) catch |e| return switch (e) {
+    if (namedTry(&new, by_path) != .none) return err(.EXIST);
+    vfs.linkWalked(old.text, answerOf(&old, by_path), new.text, answerOf(&new, by_path)) catch |e| return switch (e) {
         error.Invalid => err(.PERM),
-        else => vfsError(e),
+        else => changeError(e),
     };
     kinotify.notify(new.text, kinotify.IN.CREATE, 0, false);
     kinotify.notify(old.text, kinotify.IN.ATTRIB, 0, false); // one more name
@@ -3048,15 +3119,19 @@ fn sysUtimensat(dirfd: u64, path_ptr: u64, times_ptr: u64, flags: u64) u64 {
         if (of.path.len != 0) kinotify.notify(of.path, kinotify.IN.ATTRIB, 0, false);
         return 0;
     }
+    return walkedTries(utimensTry, .{ dirfd, path_ptr, atime, mtime, flags });
+}
+
+fn utimensTry(dirfd: u64, path_ptr: u64, atime: ?i64, mtime: ?i64, flags: u64, by_path: bool) u64 {
     var given = switch (if (flags & abi.AT_SYMLINK_NOFOLLOW != 0) Path.fromNoFollow(dirfd, path_ptr) else Path.from(dirfd, path_ptr)) {
         .path => |p| p,
         .fail => |e| return e,
     };
     defer given.deinit();
-    const what = named(given.text);
+    const what = namedTry(&given, by_path);
     switch (what) {
         .none => return missing(given.text),
-        .file, .directory, .symlink => vfs.setTimesAt(given.text, atime, mtime) catch |e| return vfsError(e),
+        .file, .directory, .symlink => vfs.setTimesWalked(given.text, answerOf(&given, by_path), atime, mtime) catch |e| return changeError(e),
         .exe_link => {
             const node = fileAt(given.text) orelse return err(.NOENT);
             defer vfs.release(&node);
@@ -3240,13 +3315,13 @@ fn sysMknod(dirfd: u64, path_ptr: u64, mode: u64) u64 {
         .fail => |e| return e,
     };
     defer given.deinit();
-    if (named(given.text) != .none) return err(.EXIST);
-    if (!vfs.isWritablePath(given.text)) return err(.ROFS);
+    if (namedWalked(&given) != .none) return err(.EXIST);
+    if (!vfs.isWritableWalked(given.text, &given.walked)) return err(.ROFS);
     const S_IFMT = 0o170000;
     return switch (mode & S_IFMT) {
         // A FIFO (`mkfifo`): a name whose pipe is the kernel's.
         0o010000 => blk: {
-            vfs.makeFifo(given.text, kfifo.newId()) catch |e| break :blk vfsError(e);
+            vfs.makeFifoWalked(given.text, &given.walked, kfifo.newId()) catch |e| break :blk vfsError(e);
             if (thread.current().process) |p| vfs.setMode(given.text, createMode(p, mode)) catch {};
             ownCreated(given.text);
             kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
@@ -3254,7 +3329,7 @@ fn sysMknod(dirfd: u64, path_ptr: u64, mode: u64) u64 {
         },
         // A regular file, as `open` with `O_CREAT | O_EXCL` makes one.
         0, 0o100000 => blk: {
-            const node = vfs.create(given.text) catch |e| break :blk vfsError(e);
+            const node = vfs.createWalked(given.text, &given.walked) catch |e| break :blk vfsError(e);
             if (thread.current().process) |p| vfs.setNodeMode(&node, createMode(p, mode)) catch {};
             ownCreated(given.text);
             vfs.release(&node);
@@ -3293,7 +3368,7 @@ fn sysAccess(dirfd: u64, path_ptr: u64, mode: u64) u64 {
     if (mode & abi.ACCESS.X_OK != 0 and what == .directory) {
         if (vfs.modeOf(path)) |m| if (m & 0o111 == 0) return err(.ACCES);
     }
-    return if (mode & abi.ACCESS.W_OK != 0 and !vfs.isWritablePath(path)) err(.ROFS) else 0;
+    return if (mode & abi.ACCESS.W_OK != 0 and !vfs.isWritableWalked(path, &given.walked)) err(.ROFS) else 0;
 }
 
 /// `readlink` and `readlinkat`: what a symbolic link points to, without
@@ -3311,15 +3386,15 @@ fn sysReadlink(dirfd: u64, path_ptr: u64, buf: u64, size: u64) u64 {
     var target_buf: [512]u8 = undefined; // most targets; longer ones on the heap
     var heap_buf: ?[]u8 = null;
     defer if (heap_buf) |h| heap.allocator.free(h);
-    const target = switch (named(path)) {
+    const target = switch (namedWalked(&given)) {
         .none => return missing(path),
         .file, .directory, .generated, .device, .block, .fifo, .socket, .ptmx, .pts, .controlling_tty => return err(.INVAL),
         .symlink => blk: {
-            const len = vfs.readLink(path, &target_buf) orelse return err(.NOENT);
+            const len = vfs.readLinkWalked(path, &given.walked, &target_buf) orelse return err(.NOENT);
             if (len <= target_buf.len) break :blk target_buf[0..len];
             const big = heap.allocator.alloc(u8, len) catch return err(.NOMEM);
             heap_buf = big;
-            const again = vfs.readLink(path, big) orelse return err(.NOENT);
+            const again = vfs.readLinkWalked(path, &given.walked, big) orelse return err(.NOENT);
             break :blk big[0..@min(again, big.len)];
         },
         // The name can change under another thread's feet only by the
@@ -3372,7 +3447,7 @@ fn sysChdir(path_ptr: u64) u64 {
         .fail => |e| return e,
     };
     defer given.deinit();
-    return switch (named(given.text)) {
+    return switch (namedWalked(&given)) {
         .none => missing(given.text),
         .directory => setCwd(given.text),
         else => err(.NOTDIR),
@@ -4537,7 +4612,7 @@ fn sysInotifyAddWatch(fd: u64, path_ptr: u64, mask_arg: u64) u64 {
         .fail => |e| return e,
     };
     defer given.deinit();
-    const what = named(given.text);
+    const what = namedWalked(&given);
     if (what == .none) return missing(given.text);
     if (mask & kinotify.IN.ONLYDIR != 0 and what != .directory) return err(.NOTDIR);
     const wd = kinotify.addWatch(of.inotify, given.text, mask) catch |e| return switch (e) {
@@ -4739,15 +4814,15 @@ fn unixBind(u: *kunix.Unix, addr: u64, len: u64) u64 {
                 .fail => |e| return e,
             };
             defer given.deinit();
-            if (named(given.text) != .none) return err(.ADDRINUSE);
+            if (namedWalked(&given) != .none) return err(.ADDRINUSE);
             // The directory it is to be in has to be there, whatever kind
             // of filesystem that would be.
             const slash = std.mem.lastIndexOfScalar(u8, given.text, '/') orelse 0;
             const parent = if (slash == 0) "/" else given.text[0..slash];
             if (named(parent) != .directory) return err(.NOENT);
-            if (!vfs.isWritablePath(given.text)) return err(.ROFS);
+            if (!vfs.isWritableWalked(given.text, &given.walked)) return err(.ROFS);
             const id = kunix.newId() | SOCKET_ENTRY;
-            vfs.makeFifo(given.text, id) catch |e| return vfsError(e);
+            vfs.makeFifoWalked(given.text, &given.walked, id) catch |e| return vfsError(e);
             if (thread.current().process) |p| vfs.setMode(given.text, createMode(p, 0o777)) catch {};
             ownCreated(given.text);
             kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
@@ -4776,7 +4851,7 @@ fn unixTarget(addr: u64, len: u64) union(enum) { target: kunix.Target, err: u64 
                 .fail => |e| return .{ .err = e },
             };
             defer given.deinit();
-            return switch (named(given.text)) {
+            return switch (namedWalked(&given)) {
                 .socket => |id| .{ .target = .{ .fs_id = id } },
                 .none => .{ .err = err(.NOENT) },
                 else => .{ .err = err(.CONNREFUSED) },
@@ -7325,7 +7400,7 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
         .fail => |e| return e,
     };
     defer target.deinit();
-    switch (named(target.text)) {
+    switch (namedWalked(&target)) {
         .directory => {},
         .none => return missing(target.text),
         else => return err(.NOTDIR),
@@ -7417,7 +7492,7 @@ fn sysStatfs(path_ptr: u64, ptr: u64) u64 {
     };
     defer given.deinit();
     const path = given.text;
-    if (named(path) == .none) return missing(path);
+    if (namedWalked(&given) == .none) return missing(path);
     const st = statFsOf(path);
     return if (toUser(ptr, st)) 0 else err(.FAULT);
 }

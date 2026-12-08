@@ -354,6 +354,23 @@ A decision that is changed is changed here too, with the date and why.
   path in a call. A view's root, a path shown at another place and
   mounts of a view's own come to the walk in `Walk.begin` and `mountAt`
   ([todo](todo.md#views-rights-and-profiles)), not to the calls.
+- **A change acts on the walk's answer, and is walked again if its name
+  changed between** (2026-12-08, FS-52's first step): the walk hands out
+  the directory the last name is in (`vfs.Walked.parent`, Linux's
+  `LOOKUP_PARENT`), and `unlink`, `rename`, `link`, `chmod`, `chown`,
+  `utimensat` and `truncate` act in the walk's mount on what it found.
+  Once the change has begun, the name is looked at again, only it: if no
+  change of a name began in the mount since the walk, nothing is looked
+  at; else its entry in that directory, or the filesystem. If it names
+  something else, the VFS says `Stale` and the system call walks and
+  looks again, as Linux's `retry_estale`, the fourth time by the path as
+  before. Chosen over a refusal for any change in the mount since the
+  walk, which four threads changing their own directories of one volume
+  would meet nearly every time (a host test runs that and is refused
+  none). Left to the second step, while the filesystem still walks the
+  path inside its mount itself: a directory above the name renamed
+  between the walk and the filesystem's own walk, and a change of the
+  same name already in progress when the call's began.
 - **Mounts are found by reading and held on a count of the CPU's own**
   (2026-12-07): a slot keeps its mount's path (the first 40 bytes and the
   length; a longer one is compared with the mount held) and id beside its
