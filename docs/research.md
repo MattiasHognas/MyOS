@@ -329,7 +329,7 @@ pseudo-terminals; but PCI with MSI-X, virtio, `memfd_create` and
 `MAP_SHARED`, descriptors passed over Unix-domain sockets, `epoll`, views
 and rights, and Debian's dynamically linked glibc programs running
 unchanged, which is what Debian's compositors, Mesa and terminals are.
-The owner answered its questions on the same day; what was decided is
+I answered its questions on the same day; what was decided is
 at the end of this section ([Decided](#decided-2026-12-01)), and the
 tasks are in the [Desktop](todo.md#desktop) and the areas they touch.
 
@@ -528,7 +528,7 @@ under llvmpipe needs a kernel DRM device for its `dma-buf`s (Linux has `udmabuf`
 
 ### Decided (2026-12-01)
 
-The owner's answers, one question at a time:
+My answers, one question at a time:
 
 1. **Wayland is the only display protocol**, MyOS's own programs
    included; what is MyOS's own goes into Wayland extensions.

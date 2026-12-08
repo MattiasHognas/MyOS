@@ -24,7 +24,7 @@ needed*.
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-17, NET-19)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
 - The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17, PROG-5)
-- **Stop: the owner is asked before the first desktop is begun.**
+- **Stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-5, DESK-6, DESK-7, DESK-8)
 - Profiles, made from what that session needs, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
 - Rights taken back from a running process (VIEW-2)
@@ -39,7 +39,7 @@ needed*.
 - Writing a large file as fast as ext4 (FS-1)
 - Per-core connection tables (NET-1)
 
-Beside these, whenever the owner is at the test machine: the test
+Beside these, whenever I am at the test machine: the test
 machine's network card, then the first boot on it (HW-1, HW-2).
 
 ## How this file is kept
@@ -223,7 +223,7 @@ Next free id: FS-59
   is asked for (`getcwd`, `/proc/self/fd`), which needs a directory's
   parent in the cache; the overlay's record of an open file (`Follow`)
   goes by the object. Views stay on names, looked at on the walk.
-  - Decided 2026-12-08: planned, and before `apt` (the owner's choice
+  - Decided 2026-12-08: planned, and before `apt` (chosen
     over `apt` first): `dpkg`, `tar` and `rm -r` work through directory
     descriptors, and permissions (VIEW-9) are of objects, so a check on
     one walk and a change on another is a race. Reasons and what others
@@ -264,7 +264,7 @@ Next free id: FS-59
   can be mounted anywhere, device nodes in myfs and the filesystem in
   memory (`mknod`, owner and mode kept), and `open` going by the node's
   numbers. `/proc` mounted the same way.
-  - Decided 2026-12-08 (the owner's answer): as Linux's devtmpfs, with
+  - Decided 2026-12-08: as Linux's devtmpfs, with
     nodes and `mknod`, which `udev`, `debootstrap` and `bwrap` expect;
     chosen over the kernel's names found under any view's root with no
     nodes.
@@ -1201,7 +1201,7 @@ Next free id: PROG-19
     updated through A and B never leaves installed packages on a C
     library it replaced; `apt` owns every file of the seed once it is
     unpacked, `libc6` too.
-  - Decided 2026-12-08 (the owner's answers): the seed reaches the
+  - Decided 2026-12-08: the seed reaches the
     kernel as a module the boot loader puts in memory, as the image
     does (read from the medium once HW-8 is there: a task then); it is
     a plain tar archive, not compressed, which the image's own program
@@ -1387,8 +1387,8 @@ Next free id: HW-12
   - Decided 2026-12-07: after the first compositor runs (the minimal
     ISO and the first desktop come first, in QEMU and on machines with
     a cable), and before the desktop ISO is given out for laptops.
-  - Decided 2026-12-08: the research ends with a yes or a no from the
-    owner before any of it is built. Linux's `rtw89` is among its
+  - Decided 2026-12-08: the research ends with my yes or no
+    before any of it is built. Linux's `rtw89` is among its
     largest wireless drivers; the research says how large a driver of
     MyOS's own is, and what the other ways cost (a card whose firmware
     does more, a USB adapter, Linux's driver run behind a layer of its
@@ -1669,8 +1669,8 @@ them, and a graphical terminal runs.
   driver over the GSP firmware (as Linux's Nova; Haiku's port of NVIDIA's
   open kernel module is the other reference), Mesa's NVK on top. Needs a
   machine with such a card to test on.
-  - Decided 2026-12-08: research first, ending with a yes or a no from
-    the owner, as HW-3: how far Nova and NVK are by then, how large the
+  - Decided 2026-12-08: research first, ending with my yes or no,
+    as HW-3: how far Nova and NVK are by then, how large the
     thin driver is, and what a GPU with open documentation and a
     smaller driver (Intel's, AMD's) would cost in its place.
   - *Needs* DESK-17, HW-2. *Done when*: on that machine the

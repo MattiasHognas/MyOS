@@ -516,7 +516,7 @@ A decision that is changed is changed here too, with the date and why.
 - **A research session comes before any graphics work** (2026-11-27):
   whose programs run there, what a terminal is, what drives the screen.
 - **Two layers: Linux's access control as ABI, views around it**
-  (2026-12-08, after a review of the plan with the owner; the tasks are
+  (2026-12-08, after a review of the plan; the tasks are
   in the [roadmap](todo.md#views-rights-and-profiles)). Decision 1 of
   2026-11-27 said "no users in the kernel: the identity is the
   profile", and identities were a picture programs could believe. With
@@ -570,7 +570,7 @@ A decision that is changed is changed here too, with the date and why.
   another is the race Janus met (Garfinkel, "Traps and Pitfalls",
   2003: the check belongs in the kernel's own operation, not before
   it). So the walk hands out objects and every call acts on them, and
-  this is done before `apt`, which the owner chose over `apt` first:
+  this is done before `apt`, chosen over `apt` first:
   `dpkg` and `tar` work through directory descriptors, and the longer
   programs depend on today's behaviour the harder it is to change.
   Views stay on names, which is what they were made for and what the
@@ -583,6 +583,6 @@ A decision that is changed is changed here too, with the date and why.
   "profiles before graphics", 2026-11-27). What a profile has to say
   (what a compositor, its programs, D-Bus and a portal open and whom
   they start, who makes a session's view) is asked of a session that
-  runs as user 0 in QEMU, not worked out ahead of one. Chosen by the
-  owner over the order as it stood, in which nothing graphical ever
+  runs as user 0 in QEMU, not worked out ahead of one. Chosen
+  over the order as it stood, in which nothing graphical ever
   ran unconfined.
