@@ -2131,6 +2131,15 @@ fn filesAndProc() TestError!void {
     try expectFootprint(memory); // generated files and grown tables are freed
 }
 
+/// What `stat` says of every name of the tree (`/test/inodes`): no two
+/// files with one device and inode number, a listing's numbers the ones
+/// `stat` gives, each mount a device of its own as `mountinfo` says.
+fn inodeNumbers() TestError!void {
+    const code = helpers.runProgram("/test/inodes") orelse return error.Failed;
+    if (code != 0) report("/test/inodes failed check", code);
+    try check(code == 0);
+}
+
 /// What `poll` and `epoll` report, as Linux does: hang-ups, `POLLRDHUP` and
 /// errors of pipes and sockets, edges, one-shot watches, taking fewer than
 /// are ready, instances watching instances; two copies at once; nothing
@@ -4804,6 +4813,7 @@ fn runCases() noreturn {
         .{ .name = "compat: Debian's script and tmux on the pseudo-terminals", .func = compatTerminals },
         .{ .name = "descriptors: standard streams, dup, pipes that wait, closed ends (ring 3)", .func = descriptorsAndPipes },
         .{ .name = "directories, /proc/self, /dev/null, a growing descriptor table, scheduling calls (ring 3)", .func = filesAndProc },
+        .{ .name = "every name of the tree: no two with one device and inode, a listing's numbers as stat's, a device a mount (ring 3)", .func = inodeNumbers },
         .{ .name = "a woken thread preempts a busy CPU", .func = wakeLatency },
         .{ .name = "a thread woken after a third took the CPU for a moment does not wait a slice", .func = wokenAfterThird },
         .{ .name = "a spurious kernel page fault (stale TLB entry) is retried", .func = spuriousKernelFault },

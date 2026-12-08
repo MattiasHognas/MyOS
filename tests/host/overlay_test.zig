@@ -132,7 +132,7 @@ const Image = struct {
                 erofs.ft.DIR => .directory,
                 erofs.ft.SYMLINK => .symlink,
                 else => continue,
-            } };
+            }, .ino = e.nid + 1 };
         }
         return null;
     }
@@ -826,6 +826,35 @@ const Stack = struct {
         return if (k.fs.meta_of.?(k.fs.ctx, path, &m)) m.mtime else null;
     }
 
+    /// The inode number and link count `stat` gives `path` (as the
+    /// kernel's `syscall.zig` makes them: a file's node's number, else
+    /// what `meta_of` says).
+    fn statIno(k: *Stack, path: []const u8) ?struct { ino: u64, nlink: u32 } {
+        if (k.fs.lookup(k.fs.ctx, path)) |node| {
+            defer vfs.release(&node);
+            return .{ .ino = vfs.inoOf(&node), .nlink = 1 };
+        }
+        var m: vfs.Meta = undefined;
+        if (!k.fs.meta_of.?(k.fs.ctx, path, &m)) return null;
+        return .{ .ino = m.ino, .nlink = m.nlink };
+    }
+
+    /// Every name below `dir` over the layers: each listed with the
+    /// number `stat` gives it, and none with another's (`seen`).
+    fn walkNumbers(k: *Stack, dir: []const u8, seen: *std.AutoHashMapUnmanaged(u64, void)) !void {
+        var cookie: u64 = 0;
+        var name_buf: [vfs.NAME_MAX]u8 = undefined;
+        var path_buf: [256]u8 = undefined;
+        while (k.fs.next.?(k.fs.ctx, dir, &cookie, &name_buf)) |e| {
+            const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ if (dir.len == 1) "" else dir, e.name });
+            const st = k.statIno(path) orelse return error.TestUnexpectedResult;
+            try expect(e.ino != 0);
+            try expectEqual(st.ino, e.ino);
+            try expect(!(try seen.getOrPut(gpa, e.ino)).found_existing);
+            if (e.kind == .directory) try k.walkNumbers(path, seen);
+        }
+    }
+
     fn linkTarget(k: *Stack, path: []const u8, buf: []u8) ?[]const u8 {
         const n = k.fs.readlink.?(k.fs.ctx, path, buf) orelse return null;
         return buf[0..n];
@@ -1072,6 +1101,18 @@ test "three layers: a whiteout and an opaque directory of a middle one" {
     try expect(w.kind == .file and w.handle >> 56 == 2);
     fs.what.?(fs.ctx, "/usr/bin/ls", &w, &.{});
     try expect(w.kind == .file and w.handle >> 56 == 1);
+    // Each layer's numbers marked with it: the middle's and the top's
+    // (both myfs, counting from 1) are never the same.
+    const libc = fs.lookup(fs.ctx, "/usr/lib/libc.so").?;
+    defer vfs.release(&libc);
+    try expect(vfs.inoOf(&libc) >> 56 == 2);
+    const middle_ls = fs.lookup(fs.ctx, "/usr/bin/ls").?;
+    defer vfs.release(&middle_ls);
+    try expect(vfs.inoOf(&middle_ls) >> 56 == 1);
+    const top_ls = try top.fs.create.?(top, "/ls");
+    defer vfs.release(&top_ls);
+    var lm: vfs.Meta = undefined;
+    try expect(fs.meta_of.?(fs.ctx, "/ls", &lm) and lm.ino >> 56 == 0 and lm.ino != vfs.inoOf(&middle_ls));
     var buf: [vfs.NAME_MAX]u8 = undefined;
     var names: std.ArrayList(u8) = .empty;
     defer names.deinit(gpa);
@@ -1411,6 +1452,63 @@ test "the VFS copies a file of the image up before it is changed, by the mark th
     try expect(vfs.metaAt("/usr/lib", &m));
     try expectEqual(@as(i64, 5), m.mtime);
     vfs.unmountAll();
+    try expect(k.untouched());
+}
+
+test "inode numbers: none twice over the layers, a listing's as stat's, a directory's kept when copied up" {
+    const k = try Stack.make();
+    defer k.deinit();
+    const ov = &k.fs;
+    try k.put("/etc/hostname", "myos\n");
+    // The state's numbers as they are, the image's with its layer in the
+    // top byte.
+    try expect(k.statIno("/etc/hostname").?.ino >> 56 == 0);
+    try expect(k.statIno("/etc/motd").?.ino >> 56 == 1);
+    try expect(k.statIno("/usr/sbin/init").?.ino >> 56 == 1); // a link
+    // A directory copied up keeps the image's number; merged over the
+    // layers, it has a link count of 1.
+    const lib = k.statIno("/usr/lib").?;
+    try expect(lib.ino >> 56 == 1);
+    try k.put("/usr/lib/myos/note", "n\n");
+    try expect(k.kind("/usr/lib") == .directory);
+    var w: vfs.What = undefined;
+    k.state.fs.what.?(k.state.fs.ctx, "/usr/lib", &w, &.{});
+    try expect(w.kind == .directory); // (on the state now)
+    try expectEqual(lib.ino, k.statIno("/usr/lib").?.ino);
+    try expectEqual(@as(u32, 1), k.statIno("/usr/lib").?.nlink);
+    // A directory of the state's alone has its own number and count.
+    try ov.mkdir.?(ov.ctx, "/srv");
+    const srv = k.statIno("/srv").?;
+    try expect(srv.ino >> 56 == 0 and srv.nlink == 2);
+    // A file replaced on the state has a number of the state's: a file's
+    // number changes when it is copied up, as Linux's across two
+    // filesystems.
+    const motd = k.statIno("/etc/motd").?.ino;
+    try k.put("/etc/motd.new", "new\n");
+    try ov.rename.?(ov.ctx, "/etc/motd.new", "/etc/motd");
+    const replaced = k.statIno("/etc/motd").?.ino;
+    try expect(replaced != motd and replaced >> 56 == 0);
+    // By the handle the cache of names keeps, as by the path.
+    ov.what.?(ov.ctx, "/etc/hostname", &w, &.{});
+    const by_handle = ov.node_of.?(ov.ctx, w.handle, "/etc/hostname").?;
+    defer vfs.release(&by_handle);
+    try expectEqual(k.statIno("/etc/hostname").?.ino, vfs.inoOf(&by_handle));
+    // The whole tree: each name listed with the number `stat` gives it,
+    // and no two with the same; again once the state is opened again.
+    var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer seen.deinit(gpa);
+    try k.walkNumbers("/", &seen);
+    try expect(seen.count() > 20);
+    try k.reopen();
+    seen.clearRetainingCapacity();
+    try k.walkNumbers("/", &seen);
+    try expectEqual(lib.ino, k.statIno("/usr/lib").?.ino);
+    // `statfs`: overlayfs's type, the top's numbers (none: this one keeps
+    // none).
+    var sp: vfs.Space = undefined;
+    ov.statfs.?(ov.ctx, &sp);
+    try expectEqual(overlay.MAGIC, sp.magic);
+    try expect(!sp.read_only);
     try expect(k.untouched());
 }
 

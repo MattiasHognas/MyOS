@@ -365,6 +365,15 @@ A decision that is changed is changed here too, with the date and why.
   descriptor open on the image's file follows the copy, as on Linux
   since 4.19; a mapping stays on the file it was made on
   ([filesystem](filesystem.md#the-state-over-the-whole-tree)).
+- **What `stat` says across the layers** (2026-12-07): the overlay's
+  inode numbers as overlayfs's with `xino`, a lower layer's with the
+  layer in the top byte; a file's number changes when it is copied up
+  (it is the state's file then, as across two filesystems on Linux), a
+  directory's does not (a merged one has the image's number, and a link
+  count of 1). Every mount is an anonymous device of its own (0:32 and
+  up, by its slot in the mount table), a volume on a disk too, where
+  Linux gives the disk's number: one rule for every filesystem, and
+  `/proc/mounts` names the disk.
 
 ## Network
 

@@ -618,6 +618,7 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
     const v: *Volume = @fieldParentPtr("common", m);
     var fs: vfs.Fs = .{
         .ctx = m,
+        .kind = "myfs",
         .lookup = lookup,
         .is_dir = isDir,
         .next = next,

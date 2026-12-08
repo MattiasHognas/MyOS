@@ -167,6 +167,7 @@ fn destroy(m: *blockfs.Mounted) void {
 fn fsOf(m: *blockfs.Mounted) vfs.Fs {
     return .{
         .ctx = m,
+        .kind = "erofs",
         .lookup = lookup,
         .is_dir = isDir,
         .next = next,
@@ -494,7 +495,7 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
             erofs.ft.DIR => .directory,
             erofs.ft.SYMLINK => .symlink,
             else => continue,
-        } };
+        }, .ino = e.nid + 1 }; // the number `stat` gives (`metaFor`)
     }
     return null;
 }

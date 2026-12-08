@@ -196,6 +196,9 @@ after, and empties it only when no call holds it and the filesystem is not
 busy (`Fs.busy`: a file of it open). Any filesystem can be unmounted that
 way, myfs too. A filesystem on a disk gives inode numbers that stay the
 same (`Node.ino`) and reads that can fail (`Ops.read_checked`, `EIO`).
+Each mount is a device of its own to `stat` (an anonymous number by its
+slot, `vfs.devOfSlot`, which the VFS writes into the nodes it hands
+out), and `/proc/mounts` is made from the table (`vfs.eachMount`).
 A path is walked once a system call, a name after another from the root
 (`vfs.walk`, with where the walk is kept as Linux's `nameidata` keeps it:
 the mount, the directory, what the last name is): into the mount at each

@@ -57,7 +57,9 @@ fn nextEntry(_: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.
     var offset: usize = @intCast(cookie.*);
     defer cookie.* = offset;
     const entry = tar.nextInDirectory(archive, tar.normalize(dir), &offset, name_buf) orelse return null;
-    return .{ .name = entry.name, .kind = if (entry.link) .symlink else if (entry.directory) .directory else .file };
+    // A file's inode number is where its data is, as `stat` gives it
+    // (`vfs.inoOf` of its node).
+    return .{ .name = entry.name, .kind = if (entry.link) .symlink else if (entry.directory) .directory else .file, .ino = if (entry.data) |d| @intFromPtr(d) else 0 };
 }
 
 /// `vfs.Fs.readlink` implementation.
@@ -97,5 +99,5 @@ pub fn init(image: []const u8) vfs.Fs {
 /// many times (the list is a line on the serial port for every file).
 pub fn use(image: []const u8) vfs.Fs {
     archive = image;
-    return .{ .ctx = undefined, .lookup = lookup, .is_dir = isDirectory, .next = nextEntry, .readlink = readLink };
+    return .{ .ctx = undefined, .lookup = lookup, .is_dir = isDirectory, .next = nextEntry, .readlink = readLink, .kind = "tarfs" };
 }

@@ -124,6 +124,7 @@ noinline fn caseUnmount() bool {
 noinline fn overlayChecks() u32 {
     if (overlayNames()) |code| return code;
     if (overlayDirs()) |code| return code;
+    if (overlayNumbers()) |code| return code;
     // The root itself, the lower layer, is as it was.
     if (!holds("/etc/motd", MOTD) or helpers.fileSize(kernel_root.init_path) == null) return 50;
     if (!vfs.isDirectory("/usr/lib/myos") or !vfs.isLink("/sbin")) return 51;
@@ -220,6 +221,29 @@ noinline fn overlayDirs() ?u32 {
     vfs.setMode("/mnt/usr/bin", 0o700) catch return 46;
     if (vfs.modeOf("/mnt/usr/bin") != 0o700 or vfs.modeOf("/usr/bin") == 0o700) return 47;
     if (helpers.fileSize("/mnt/usr/bin/false") == null) return 48;
+    return null;
+}
+
+/// What `stat` says over the layers: the overlay a device of its own, a
+/// file of the lower layer and one of the top never one number, and a
+/// listing's numbers the ones `stat` gives.
+noinline fn overlayNumbers() ?u32 {
+    if (vfs.devAt("/mnt") == vfs.devAt("/") or vfs.devAt("/mnt") == vfs.devAt("/media")) return 70;
+    const lower = vfs.lookup("/mnt/usr/bin/false") orelse return 71;
+    defer vfs.release(&lower);
+    const top = vfs.lookup("/mnt/etc/motd") orelse return 72; // made on the top above
+    defer vfs.release(&top);
+    if (lower.dev != vfs.devAt("/mnt") or top.dev != lower.dev) return 73;
+    if (vfs.inoOf(&lower) >> 56 != 1 or vfs.inoOf(&top) >> 56 != 0) return 74;
+    // A directory copied up keeps the lower layer's number.
+    var m: vfs.Meta = undefined;
+    if (!vfs.metaAt("/mnt/usr/lib", &m) or m.nlink != 1 or m.dev != vfs.devAt("/mnt")) return 75;
+    var cookie: u64 = 0;
+    var buf: [vfs.NAME_MAX]u8 = undefined;
+    while (vfs.next("/mnt/etc", &cookie, &buf)) |e| {
+        if (!std.mem.eql(u8, e.name, "motd")) continue;
+        if (e.ino != top.ino) return 76;
+    }
     return null;
 }
 
