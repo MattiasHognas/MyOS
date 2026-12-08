@@ -1376,11 +1376,16 @@ const Walk = struct {
     ///
     /// (Its frame is under the filesystem's when it is asked, the deepest
     /// place a path walk goes: it is kept small, what comes before and
-    /// after the asking in functions of their own.)
+    /// after the asking in functions of their own. Those are not
+    /// `noinline`: a Debug build inlines nothing, and a release build,
+    /// whose frames are small, inlines them, as it does `Walker.begin`
+    /// and `Walker.next`; not inlined, they made a tree walk 14% slower,
+    /// 2026-12-08.)
     noinline fn stepIn(st: *Walk, rest: []const u8, name: []const u8, target: []u8, whole: bool) ?usize {
         const fs = &(st.slot orelse return null).mount.fs;
         switch (st.beforeAsking(name, target, whole)) {
-            .answer => |a| return a,
+            .link => return st.w.target_len,
+            .other => return null,
             // Only whether it is a link, in the one call that says so.
             .link_only => return fs.readlink.?(fs.ctx, rest, target),
             .what => {},
@@ -1390,26 +1395,29 @@ const Walk = struct {
     }
 
     /// `stepIn` before it asks the filesystem about the name: the answer
-    /// from the cache, if it has the name; else what to ask.
-    noinline fn beforeAsking(st: *Walk, name: []const u8, target: []u8, whole: bool) union(enum) { what, link_only, answer: ?usize } {
+    /// from the cache, if it has the name (a link, `st.w`, or other); else
+    /// what to ask. (No answer carried in what it returns: a `?usize`
+    /// handed through made the release build copy its padding, with
+    /// stores that overlap, for each name.)
+    fn beforeAsking(st: *Walk, name: []const u8, target: []u8, whole: bool) enum { what, link_only, link, other } {
         const s = st.slot.?;
         const fs = &s.mount.fs;
         switch (st.mode) {
-            .nothing => return .{ .answer = null },
+            .nothing => return .other,
             .cached => switch (st.kept(s, name, target)) {
-                .link => return .{ .answer = st.w.target_len },
-                .other => return .{ .answer = null },
+                .link => return .link,
+                .other => return .other,
                 .miss => {},
             },
             .asked => if (!whole and (names == null or fs.what == null)) {
-                return if (fs.readlink == null) .{ .answer = null } else .link_only;
+                return if (fs.readlink == null) .other else .link_only;
             },
         }
         return .what;
     }
 
     /// `stepIn` once the filesystem said what the name is (`st.w`).
-    noinline fn afterAsking(st: *Walk, name: []const u8, target: []u8) ?usize {
+    fn afterAsking(st: *Walk, name: []const u8, target: []u8) ?usize {
         if (st.mode == .asked) return if (st.w.kind == .symlink) st.w.target_len else null;
         // Not in the cache: what the filesystem says of the path up to
         // the name is kept.
@@ -2299,12 +2307,18 @@ pub const Walked = struct {
 /// (Its frame is on the stack under every call into a filesystem a path
 /// walk makes, the deepest the kernel's stack goes: what a walk keeps is
 /// in a `Walker`, and what it does between two names in `Walker.next`,
-/// which has returned by then.)
+/// which has returned by then in a Debug build; a release build inlines
+/// it (`Walk.stepIn`). Where the walk stands and where the pass's path
+/// went by are locals of their own, which the walker points to: no
+/// pointer into the walker is handed out, so that a release build keeps
+/// the rest of it in registers.)
 pub fn walk(out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allowed: ?Allowed, walked: ?*Walked) (Error || error{Loop})![]const u8 {
+    var st: Walk = .{};
+    defer st.leave();
+    var moved: viewmoves.Moved = .{};
     var wk: Walker = undefined;
-    try wk.begin(out, scratch, path, follow_last, allowed, walked);
-    defer wk.st.leave();
-    while (try wk.next()) wk.found = wk.st.stepIn(wk.rest, wk.name, wk.target, wk.whole);
+    try wk.begin(&st, &moved, out, scratch, path, follow_last, allowed, walked);
+    while (try wk.next()) wk.found = st.stepIn(wk.rest, wk.name, wk.target, wk.whole);
     return wk.done();
 }
 
@@ -2318,9 +2332,9 @@ const Walker = struct {
     allowed: ?Allowed,
     walked: ?*Walked,
     /// Where the walk stands in its mount.
-    st: Walk = .{},
+    st: *Walk,
     /// Where the pass's path went by, in a view that moves (`moveIn`).
-    moved: viewmoves.Moved = .{},
+    moved: *viewmoves.Moved,
     /// A pass begins: at the path's first part.
     fresh: bool = true,
     /// The name looked at ends at `end`, a link there followed or not.
@@ -2339,14 +2353,15 @@ const Walker = struct {
     stepped: bool = false,
     found: ?usize = null,
 
-    /// A walk of `path` set up (`walk`'s arguments), the path copied into
-    /// `out`. (Not inlined: the walker is made here, not in `walk`'s
-    /// frame and copied.)
-    noinline fn begin(wk: *Walker, out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allowed: ?Allowed, walked: ?*Walked) Error!void {
+    /// A walk of `path` set up (`walk`'s arguments, and where it keeps
+    /// where it stands, `st`, and where its pass went by, `moved`), the
+    /// path copied into `out`. (In a Debug build, a function of its own:
+    /// the walker is made here, not in `walk`'s frame and copied.)
+    fn begin(wk: *Walker, st: *Walk, moved: *viewmoves.Moved, out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allowed: ?Allowed, walked: ?*Walked) Error!void {
         if (walked) |w| w.* = .{};
         if (out.len < path.len) return error.NameTooLong;
         @memcpy(out[0..path.len], path);
-        wk.* = .{ .out = out, .scratch = scratch, .len = path.len, .follow_last = follow_last, .allowed = allowed, .walked = walked };
+        wk.* = .{ .out = out, .scratch = scratch, .len = path.len, .follow_last = follow_last, .allowed = allowed, .walked = walked, .st = st, .moved = moved };
     }
 
     fn moves(wk: *const Walker) []const viewmoves.Move {
@@ -2359,14 +2374,14 @@ const Walker = struct {
     /// for `Walk.stepIn`, which looks for it in the mount the walk is in
     /// and reads a link's target into the start of `scratch`. False once
     /// the walk is done (`done`).
-    noinline fn next(wk: *Walker) (Error || error{Loop})!bool {
+    fn next(wk: *Walker) (Error || error{Loop})!bool {
         if (wk.stepped) {
             wk.stepped = false;
             if (wk.found) |target_len| {
                 if (!wk.follow) return false;
                 wk.hops += 1;
                 if (wk.hops > MAX_LINKS) return error.Loop;
-                wk.len = try spliceTarget(wk.out, wk.scratch, wk.end, wk.len, target_len, if (wk.moves().len != 0) &wk.moved else null);
+                wk.len = try spliceTarget(wk.out, wk.scratch, wk.end, wk.len, target_len, if (wk.moves().len != 0) wk.moved else null);
                 wk.fresh = true;
             } else wk.end += 1;
         }
@@ -2375,7 +2390,7 @@ const Walker = struct {
         while (true) {
             if (wk.fresh) {
                 wk.fresh = false;
-                if (wk.moves().len != 0) wk.len = try moveIn(wk.moves(), wk.out, wk.len, &wk.moved);
+                if (wk.moves().len != 0) wk.len = try moveIn(wk.moves(), wk.out, wk.len, wk.moved);
                 wk.st.begin(wk.out[0..wk.len]);
                 wk.end = 1;
             }

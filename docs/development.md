@@ -248,9 +248,9 @@ after the tables are the history, oldest first within each part.
 
 | Benchmark | myfs ÷ ext4, 1 copy | 4 copies | Task |
 | --- | --- | --- | --- |
-| `stat` | 2.6 | 3.0 | FS-59, FS-55 |
-| `lookup` in a directory of 10 000 | 2.9 | 2.8 | FS-59, FS-55 |
-| `tree_walk` (`getdents64` and `stat`) | 6.2 | – | FS-59, FS-55 |
+| `stat` | 2.6 | 3.0 | FS-55 |
+| `lookup` in a directory of 10 000 | 2.9 | 2.8 | FS-55 |
+| `tree_walk` (`getdents64` and `stat`) | 6.2 | – | FS-55 |
 | `rand_read`, cached | 1.3 | 1.4 | IO-1 |
 | `seq_read`, cached | 1.6 | 1.5 | IO-1 |
 | `seq_read_cold` | 2.4 | 2.6 | IO-2 |
@@ -262,7 +262,7 @@ after the tables are the history, oldest first within each part.
 | `fsync_append` | 1.65 | 0.86 | FS-7 |
 
 EROFS on both: `erofs_lookup` 3.2 and 8.7 (FS-15), `erofs_seq_read_cold`
-2.6 and 2.5 (FS-17, FS-39), `erofs_tree_walk` 7.5 (FS-59, FS-55). FAT32
+2.6 and 2.5 (FS-17, FS-39), `erofs_tree_walk` 7.5 (FS-55). FAT32
 on both, with four copies: `vfat_lookup` 11.8, `vfat_stat` 15.0,
 `vfat_rand_read_cold` 4.8 (FS-26, FS-27); with one it is at or ahead of
 Linux's but for `vfat_lookup` (2.6), `vfat_stat` (1.9) and `vfat_unlink`
@@ -283,12 +283,45 @@ a large directory listed through it is FS-54.
 | 902cd32, a change acts on the walk's answer (FS-52's first step) | 504 | 733 | 1363 | 1321 |
 | 19ff9e6, the frames above a walk made small | 523 | 776 | 1549 | 1508 |
 | 4e3db0f | 535 | 707 | 1598 | 1504 |
+| 25747cd, again (FS-59's runs, two) | 530 – 532 | 698 – 716 | 1552 – 1566 | 1501 – 1504 |
+| FS-59, the walk's steps inlined again in a release build | 483 – 486 | 656 – 668 | 1362 – 1364 | 1309 – 1323 |
 
 The walk's answer by the directory is about 6% of a `stat` and up to a
 tenth of a `lookup`; the walk split into functions that are not inlined,
 for the kernel stack's depth, is 14% of a tree walk on each of the three
-filesystems. Both are FS-59's to take back. `create`, `unlink`,
-`fork_wait`, `pipe_pingpong` and `futex_pingpong` did not move.
+filesystems. `create`, `unlink`, `fork_wait`, `pipe_pingpong` and
+`futex_pingpong` did not move.
+
+FS-59 took the split back in the release build (`--myos-only` runs, two
+each, on an idle machine; `vfat_tree_walk` 1703 – 1718 before, 1512 –
+1513 after, 1491 at 790d7d9). Three things, measured one at a time
+(tree walks on myfs, FAT32 and EROFS: 790d7d9 1339, 1463, 1308; the
+split 1435, 1567, 1397 with only `noinline` taken away):
+
+- The walk's steps are no longer `noinline`: a Debug build inlines
+  nothing, so they are functions of their own there and the frames are
+  as small as before (the cold case's peak 10720 bytes in Debug, 4712
+  in ReleaseSafe, both as before); a release build inlines them. That
+  alone gave `stat` 501 – 506 and the tree walk 1428 – 1444.
+- `Walker` held the walk's `Walk` and `Moved`, whose addresses go to
+  calls: the compiler kept the whole walker in memory, every field
+  loaded and stored around each name. They are `walk`'s own locals now,
+  the walker points to them, and the rest of it is in registers (the old
+  loop in place of the walker: 30 ns less a tree walk).
+- `Walk.beforeAsking` returned the cache's answer as a `?usize` in a
+  union, and `stepIn` copied its padding on with two four-byte stores
+  that overlap: a store the load after it cannot take its value from,
+  for each name. It returns a plain `enum` now (the old `stepIn` in
+  place of the split one: 55 ns less a tree walk).
+
+`@call(.never_inline, ...)` in Debug was tried for the first and
+dropped: a Debug build keeps the arguments' tuple as one more copy in
+the caller's frame (336 bytes more on the cold case's path). What is
+left of `stat` against 790d7d9, 2%, is the walk's answer by the
+directory (902cd32: the count of directories' entries dropped read
+through `names_core.Interface` at each pass, `Walked` 16 bytes larger).
+The profile (`--only`) was no help here: a timer tick at 100 Hz gives
+about a dozen samples in a benchmark this short.
 
 Measured 2026-11-30 (commit 338eac8), and again 2026-12-01 (commit
 ea27d6a) after the files' pages in the page cache, the caches of paths,

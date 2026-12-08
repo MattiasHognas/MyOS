@@ -16,7 +16,6 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- The walk as fast as it was before its frames were made small (FS-59)
 - A file is an object, not its path (FS-52, FS-53), with Debian's first tree made beside it (PROG-9)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt, and taken away again (PROG-19, PROG-20)
@@ -655,27 +654,9 @@ Next free id: FS-60
   an out-pointer instead of the result, in the 28 callers); myfs's tree
   passes `Key`s by value down a lookup (`findGE` 432, `leafFor` 464,
   `load` 432 bytes); the page cache's `readPlain` (608) and `getPage`
-  (400) are under every read of a tree block; `vfs.walk` keeps a
-  `Walker` (616) and `vfs.whatAt`, the walk of the calls that take a
-  plain path, 496.
-- [ ] **FS-59 The walk as fast as before its frames were made small.**
-  The split of `vfs.walk`, `Path.fromFollowing` and `lookupFollowing`
-  into functions that are not inlined (2026-12-08, for the kernel stack's
-  depth in Debug) is paid for in the release build: the run of
-  2026-12-08 has `native_tree_walk` at 1549 ns where it was 1354 (14%
-  more, the same on EROFS and FAT32), `native_lookup` 707 to 776 where
-  it was 657, `native_stat` 523 to 535 where it was 475; the walk's
-  answer by the directory (FS-52's first step) is about 6% of the `stat`
-  and up to a tenth of the lookup in that. First to try: the splits kept for Debug, where the
-  frames are large, and inlined again in a release build (a call with
-  its modifier chosen by the build mode); then the walk profiled
-  (`tools/bench/run.sh --only`).
-  - Measured from the run of 2026-12-08
-    ([development](development.md#storage-against-linux)).
-  - *Done when* `native_stat`, `native_lookup` and the three tree walks
-    are within the run's noise of what they were at `790d7d9`, the suite's
-    stack peak of the case that reads myfs cold is still under 11 KiB in
-    Debug, and both are in [development](development.md).
+  (400) are under every read of a tree block; `vfs.walk` keeps its
+  `Walk`, `Moved` and `Walker` (648) and `vfs.whatAt`, the walk of the
+  calls that take a plain path, 496.
 - [ ] **FS-32 An unmount that fails hides the mount for a moment.** `unmount`
   closes the slot before it looks whether the mount is held or busy, and
   opens it again if it is: a walk in between does not see the mount and
