@@ -4957,6 +4957,13 @@ fn usbInput() TestError!void {
 
 /// Run every test case, log the results and exit QEMU with 0 if all passed, 1 otherwise.
 fn runCases() noreturn {
+    // The heap fills what it keeps ahead of need when its thread first
+    // runs (`heap.startKeeper`), taking pages: the first cases count the
+    // free pages before and after, so that is let finish first.
+    {
+        var waited: u32 = 0;
+        while (root.kernel.heap.isShort() and waited < 200) : (waited += 1) root.kernel.timer.sleepTicks(1);
+    }
     serial.puts("MYOS_TEST_BEGIN\n");
     root.kernel.stack_probe.arm(); // `-Dstack-probe` only
 
