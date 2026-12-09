@@ -851,7 +851,7 @@ Next free id: FS-101
 
 ## Networking
 
-Next free id: NET-21
+Next free id: NET-22
 
 *Planned*
 
@@ -880,6 +880,25 @@ Next free id: NET-21
     before and after.
 
 *When needed*
+
+- [ ] **NET-21 The local port of `connect` chosen as Linux chooses it**:
+  `tcpOpen` (`src/kernel/net/stack.zig`) takes a random port of
+  49152-65535 for each connection, so the next connection to the same
+  peer may take the port of the one that just ended. Linux (RFC 6056's
+  fourth algorithm, `__inet_hash_connect`) starts from a keyed hash of
+  the two addresses and the peer's port and moves on from the last port
+  it gave, so ports to one peer come round again only after the whole
+  range. A port taken again matters where the peer still keeps the old
+  connection in TIME-WAIT: QEMU's user networking takes a SYN whose
+  number is within its window of the old connection's for an error and
+  answers it with a reset (`tcp_input.c`, "a SYN in the window"), which
+  `connect` reports as refused; MyOS's initial sequence numbers move on
+  by one every 64 ns, so that is a SYN of the same two ends less than
+  about 4 ms after the old one's. Seen in 28 runs of the
+  `userland` scenario's apt part (2026-12-09): a port taken again 32 and
+  42 ms later, twice, and answered well; one of the things TEST-11 may find to
+  be its cause. Ports as Linux gives them, from its range
+  (`ip_local_port_range`, 32768-60999).
 
 - [ ] **NET-2 Segments found without the stack's lock**: `tcp_connect` still
   waits for it (5 million times in a run, 6.8 s), as every segment finds
@@ -1823,9 +1842,35 @@ Next free id: HW-14
 
 ## Testing, CI and observability
 
-Next free id: TEST-11
+Next free id: TEST-12
 
 *When needed*
+
+- [ ] **TEST-11 The `userland` scenario's apt that could not connect**:
+  once (2026-12-09, Debug, KVM, two CPUs, the host under load) `apt-get
+  install` of the archive's 48 packages fetched 35 and failed every
+  other with "Unable to connect to 10.0.2.2:<port>". That message is a
+  follow-on: apt's http method puts an address whose connection failed
+  once (refused, timed out, or any error `SO_ERROR` told) in a set it
+  keeps for the rest of the run and never tries it again, retries too
+  (seen with a proxy nobody listens at: the first failure says
+  "Connection refused", every one after it "Unable to connect"); the
+  first failure's own message was not printed. The server's log had no
+  line for the 36th connection, so it never answered it. Not reproduced
+  in 28 more runs of that boot (KVM; QEMU on one host CPU with a busy
+  loop on it; three runs at once with seven busy loops) nor in two runs
+  of the whole scenario, one beside a `zig build`; the pcaps of those
+  runs were clean (no SYN sent again, no reset from QEMU's network, SYN
+  to SYN-ACK at most 7 ms, no port of the guest's used twice).
+  MyOS's `connect` sends a SYN nobody answers again after 1, 2, 4 s ...
+  and gives up after six, and takes a reset as refused, as Linux does
+  (`tests/host/tcp_test.zig`). The scenario now keeps what tells the
+  cause the next time it happens: apt's own word on the first failed
+  fetch (`Debug::pkgAcquire::Worker`), each boot's part of the server's
+  log (`served.log`, with a line for a connection that brought no
+  request or whose answer could not be sent), and the Debian boot's
+  frames (`net.pcap`) when that boot fails. Then find the cause there
+  (a port taken again into QEMU's TIME-WAIT, NET-21, is one candidate).
 
 - [ ] **TEST-1 Kernel cases that count every timer of the kernel**: `kernelStress`
   (check 7) and `timerChecks` (checks 1, 7, 13, 15, 17) compare

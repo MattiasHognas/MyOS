@@ -521,6 +521,17 @@ run_qemu() {
         >"$raw" 2>&1
 }
 
+# A boot of the userland scenario (`boot`'s arguments), with the lines
+# the host's server logged while it ran kept beside its serial log
+# ($out/<boot>/served.log): the server runs through all the scenario's
+# boots, and its log is the scenario's (`$out/userland/serve.log`).
+boot_served() {
+    local before
+    before=$(wc -l <"$out/userland/serve.log" 2>/dev/null || echo 0)
+    boot "$@"
+    tail -n +"$((before + 1))" "$out/userland/serve.log" >"$out/$1/served.log" 2>/dev/null || true
+}
+
 # The install scenario's disks: the empty one MyOS is installed onto
 # (4 GiB, sparse: `myos-install` wants 3.3 GiB at least), and another, of
 # marked bytes, on a second NVMe controller, which nothing may change.
@@ -1020,9 +1031,9 @@ boot_scenario() {
             local waited=0
             while [[ ! -s "$port_file" ]] && ((waited++ < 100)); do sleep 0.05; done
             sed "s/@PORT@/$(tr -d '\n' <"$port_file")/g" tests/shell/session-userland.txt >"$out/userland/session.txt"
-            boot userland max 2 userland "$out/userland/session.txt"
+            boot_served userland max 2 userland "$out/userland/session.txt"
             echo "$status" >"$out/userland/first-status"
-            boot userland_reboot max 2 userland_cut tests/shell/session-userland-reboot.txt "$out/userland/disk.img"
+            boot_served userland_reboot max 2 userland_cut tests/shell/session-userland-reboot.txt "$out/userland/disk.img"
             # With a seed: its packages, made into .deb files again
             # (`make_seed_archive`), on an empty state volume of 1 GiB as
             # the seed scenario's, the image without a seed: installed by
@@ -1046,7 +1057,7 @@ boot_scenario() {
                 zig-out/bin/mkgpt --size 1G "$out/userland/state.img" "state:$seed_first_block:$seed_last_block" >/dev/null
                 zig-out/bin/mkfs-myfs --offset "$seed_myfs_offset" --length "$seed_myfs_length" --time "$(date +%s)" "$out/userland/state.img" >/dev/null
                 sed "s/@PORT@/$(tr -d '\n' <"$port_file")/g" tests/shell/session-userland-dpkg.txt >"$out/userland/session-dpkg.txt"
-                boot userland_dpkg "$dpkg_cpu" 2 userland_install "$out/userland/session-dpkg.txt" "$out/userland/state.img"
+                boot_served userland_dpkg "$dpkg_cpu" 2 userland_install "$out/userland/session-dpkg.txt" "$out/userland/state.img"
                 echo "$status" >"$out/userland/dpkg-status"
                 # The fourth boot's session: with the archive
                 # (`make_debian_archive` unpacked it), the lines that have
@@ -1071,7 +1082,14 @@ boot_scenario() {
                     sed -e '/^#tls$/{' -e "r $tls_lines" -e 'd' -e '}' |
                     sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" -e "s/@TLSPORT@/$tls_port/g" \
                         -e "s/@NAMES@/$(grep -v '^#' tools/archive/names.txt | tr '\n' ' ' | sed 's/ *$//')/" >"$out/userland/session-debian.txt"
-                timeout_s="$debian_timeout" boot userland_debian "$dpkg_cpu" 2 userland_installed "$out/userland/session-debian.txt" "$out/userland/state.img"
+                # The network of this boot as QEMU's card saw it (a pcap of
+                # every frame, `filter-dump`), for what went wrong with a
+                # fetch: kept only when a check of this boot fails.
+                local args_before=("${scenario_args[@]}")
+                mkdir -p "$out/userland_debian"
+                scenario_args+=(-object "filter-dump,id=userland-net,netdev=net0,file=$out/userland_debian/net.pcap")
+                timeout_s="$debian_timeout" boot_served userland_debian "$dpkg_cpu" 2 userland_installed "$out/userland/session-debian.txt" "$out/userland/state.img"
+                scenario_args=("${args_before[@]}")
                 if [[ -n "$tls_pid" ]]; then
                     kill "$tls_pid" 2>/dev/null || true
                     wait "$tls_pid" 2>/dev/null || true
@@ -1094,10 +1112,10 @@ boot_scenario() {
                 local again_list=good.list
                 [[ "$again" == full ]] && again_list=seed.list
                 sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" -e "s/@LIST@/$again_list/g" tests/shell/session-userland-removed.txt >"$out/userland/session-removed.txt"
-                boot userland_removed "$dpkg_cpu" 2 userland_install "$out/userland/session-removed.txt" "$out/userland/state.img"
+                boot_served userland_removed "$dpkg_cpu" 2 userland_install "$out/userland/session-removed.txt" "$out/userland/state.img"
                 if [[ "$again" == full ]]; then
                     echo "$status" >"$out/userland/removed-status"
-                    boot userland_again "$dpkg_cpu" 2 userland_installed tests/shell/session-userland-again.txt "$out/userland/state.img"
+                    boot_served userland_again "$dpkg_cpu" 2 userland_installed tests/shell/session-userland-again.txt "$out/userland/state.img"
                 fi
             fi
             kill "$serve_pid" 2>/dev/null || true
@@ -1791,6 +1809,7 @@ run_scenario() {
             # The fourth: Debian laid over the root by the link alone,
             # every package installed, one more brought in by apt.
             log="$out/userland_debian/serial-clean.log"
+            local failed_before_debian=${#failures[@]}
             expect_line '^info\(boot\): [a-z0-9]+: the userland debian \(/var/lib/myos/userlands/debian\), over the whole tree$'
             expect_line '^dash$'
             expect_line '^audit=0$'
@@ -1893,6 +1912,13 @@ run_scenario() {
             local userland_debian again
             userland_debian=$(cat "$out/userland/debian-status" 2>/dev/null || echo none)
             [[ "$userland_debian" == 1 ]] || fail "the boot into the installed Debian ended with QEMU exit status $userland_debian, expected 1"
+            # Its network's frames: thrown away when all went well, kept
+            # (and named) when something of this boot failed.
+            if ((${#failures[@]} == failed_before_debian)); then
+                rm -f "$out/userland_debian/net.pcap"
+            elif [[ -f "$out/userland_debian/net.pcap" ]]; then
+                echo "note: the network of the boot into Debian is kept: $out/userland_debian/net.pcap, and what the server logged in it: $out/userland_debian/served.log" >&2
+            fi
             again=$(cat "$out/userland/again" 2>/dev/null || echo none)
             # The fifth: the marked tree not laid over the root, and
             # removed before the prompt, which is MyOS's own; the link

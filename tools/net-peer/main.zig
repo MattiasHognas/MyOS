@@ -370,7 +370,9 @@ fn spawn(comptime f: anytype, args: anytype) void {
 /// below DIR, as Debian's own archive is laid out (`deb
 /// http://host/file/debian trixie main`). `served.zig` has the rules.
 /// One connection at a time, closed after its answer. Logs
-/// "serve: <status> <path> <bytes>".
+/// "serve: <status> <path> <bytes>", "serve: failed <path> 0" for an
+/// answer that could not be sent, and "serve: no request (<n> bytes)"
+/// for a connection that ended without one.
 fn serve(dir_path: [*:0]const u8, server: i32) u8 {
     const dir: i32 = @intCast(ok(linux.open(dir_path, .{ .DIRECTORY = true, .CLOEXEC = true }, 0)) orelse return 3);
     while (true) {
@@ -383,7 +385,13 @@ fn serve(dir_path: [*:0]const u8, server: i32) u8 {
             if (n == 0) break;
             have += n;
         }
-        const line_end = std.mem.indexOfScalar(u8, req[0..have], '\r') orelse continue;
+        // (A connection that ends without a request, or whose answer
+        // cannot be sent, is logged too: a fetch that failed on the way
+        // shows here whether it ever reached the server.)
+        const line_end = std.mem.indexOfScalar(u8, req[0..have], '\r') orelse {
+            log("serve: no request ({d} bytes)", .{have});
+            continue;
+        };
         var words = std.mem.tokenizeScalar(u8, req[0..line_end], ' ');
         _ = words.next(); // GET
         const path = words.next() orelse continue;
@@ -422,7 +430,10 @@ fn serve(dir_path: [*:0]const u8, server: i32) u8 {
             continue;
         }
         const text = std.fmt.bufPrint(&head, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n", .{st.size}) catch continue;
-        if (!writeAll(conn, text)) continue;
+        if (!writeAll(conn, text)) {
+            log("serve: failed {s} 0", .{path});
+            continue;
+        }
         var buf: [65536]u8 = undefined;
         var sent: u64 = 0;
         while (true) {
