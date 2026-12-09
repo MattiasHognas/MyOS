@@ -1,0 +1,12 @@
+# Typed in the "install" scenario's first boot (scripts/test-qemu.sh):
+# the ISO MyOS is installed from, with an empty disk. The disks listed;
+# a disk that is not there, and a confirmation not typed, write nothing;
+# then the install, without a question. As tests/shell/session.txt.
+cat /proc/mounts
+myos-install --list
+echo nvme9n1 | myos-install
+echo nvme0n1 | myos-install
+echo status $?
+myos-install --disk nvme0n1 --yes-erase
+echo status $?
+exit

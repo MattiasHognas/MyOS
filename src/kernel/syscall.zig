@@ -1766,6 +1766,9 @@ fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
         0x8008_1272 => return if (toUser(arg, devnode.bytes(d))) 0 else err(.FAULT),
         0x1260 => return if (toUser(arg, @as(u64, devnode.bytes(d) / 512))) 0 else err(.FAULT),
         0x1268 => return if (toUser(arg, @as(u32, d.block_size))) 0 else err(.FAULT),
+        // `BLKROGET`: 1 for a device that cannot be written (the seed,
+        // the boot files), else 0.
+        0x125e => return if (toUser(arg, @as(i32, @intFromBool(d.ops.write == null)))) 0 else err(.FAULT),
         // `BLKFLSBUF`: the seed's memory given back (`block/seed.zig`), by
         // user 0 only, as Linux asks `CAP_SYS_ADMIN`; nothing is cached
         // for another device.
@@ -2257,13 +2260,22 @@ noinline fn openNode(path: []const u8, node: devices.Node, flags: u64, opened: *
     return null;
 }
 
-/// `openNode` of a block device: its bytes, to read (`devnode.zig`). Not
-/// to write: nothing here writes a device a filesystem may be on.
+/// `openNode` of a block device: its bytes (`devnode.zig`), by whichever
+/// node names its number, `/dev`'s or one `mknod` made anywhere. Written
+/// only by user 0 (`EACCES`), only a device that can be (`EROFS`), and
+/// only while no volume is open on it or on its disk or partitions
+/// (`EBUSY`, `devnode.busy`).
 fn openBlock(rdev: u32, flags: u64, opened: *OpenFile) ?u64 {
     const d = devnode.byNumber(rdev) orelse return err(.NXIO);
-    if (flags & abi.O.ACCMODE != abi.O.RDONLY) return err(.ACCES);
+    const access = flags & abi.O.ACCMODE;
+    if (access != abi.O.RDONLY) {
+        if (mayNotPrivileged() != null) return err(.ACCES);
+        if (d.ops.write == null) return err(.ROFS);
+        if (devnode.busy(d)) return err(.BUSY);
+        opened.writable = true;
+    }
     opened.node = devnode.node(d);
-    opened.readable = true;
+    opened.readable = access != abi.O.WRONLY;
     return null;
 }
 

@@ -201,6 +201,8 @@ const Queue = struct {
 /// True once the controller is up and its disk is on its way to being
 /// registered: what the boot code and the tests ask.
 pub var ready = false;
+/// A controller was given to `probe` already.
+var probed = false;
 
 var regs: usize = 0;
 var device: pci.Device = undefined;
@@ -264,6 +266,10 @@ pub var sector_size: u32 = 512;
 pub var sector_count: u64 = 0;
 /// The most blocks one command moves (MDTS, at most 2 MiB). Valid after `init`.
 pub var max_blocks: u32 = 1;
+/// The controller's model number, trimmed (`nvme_cmd.modelText`), for the
+/// block device. Valid after `init`.
+pub var model: []const u8 = "";
+var model_buf: [40]u8 = @splat(' ');
 /// How long an I/O command may take before it is aborted, and as long
 /// again before the controller is reset: Linux's default
 /// (`nvme_core.io_timeout`). Tests lower it.
@@ -932,6 +938,7 @@ pub fn init(dev: pci.Device, cpus: usize) !void {
     sector_size = ns.block_size;
     max_blocks = cmd.maxBlocks(ctrl.max_transfer, ns.block_size);
     volatile_cache = ctrl.volatile_cache;
+    model = cmd.modelText(&ctrl.model, &model_buf);
 
     io_count = try makeIoQueues(.admin, made);
     // The pages of queues not granted go back.
@@ -951,8 +958,13 @@ pub fn init(dev: pci.Device, cpus: usize) !void {
 /// What the PCI core calls when an NVMe controller turns up: initialize
 /// it with a queue pair for each CPU the bootloader found (they are
 /// started later), and the disk as a block device, with its partitions.
+/// The driver's state is one controller's: a second one found is left
+/// alone, said in the log (several controllers are a task in
+/// `docs/todo.md`), and the first goes on as it was.
 pub fn probe(api: *const driver.Api, d: pci.Device, boot: pci.Boot) void {
     _ = api;
+    if (probed) return log.warn("a second NVMe controller ({x:0>2}:{x:0>2}.{d}): not used, the driver has one", .{ d.bus, d.dev, d.func });
+    probed = true;
     if (init(d, boot.cpus)) |_| {
         ready = true;
         _ = disks.addDisk(nvme_block.device()) catch |e|

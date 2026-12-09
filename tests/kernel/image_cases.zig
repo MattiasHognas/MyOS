@@ -219,6 +219,8 @@ noinline fn overlayDirs() ?u32 {
     vfs.unlink("/mnt/usr/lib/myos/init") catch return 35;
     vfs.unlink("/mnt/usr/lib/myos/seed") catch return 35;
     vfs.unlink("/mnt/usr/lib/myos/userland") catch return 35;
+    inline for (.{ "BOOTX64.EFI", "limine-bios.sys", "limine-bios-hdd.bin" }) |f| vfs.unlink("/mnt/usr/lib/myos/boot/" ++ f) catch return 35;
+    vfs.rmdir("/mnt/usr/lib/myos/boot") catch return 35;
     vfs.unlink("/mnt/usr/lib/myos/note") catch return 36;
     vfs.rmdir("/mnt/usr/lib/myos") catch return 37;
     if (!gone("/mnt/usr/lib/myos") or listed("/mnt/usr/lib", "myos") != 0) return 38;

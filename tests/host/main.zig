@@ -51,6 +51,7 @@ test {
     std.testing.refAllDecls(@import("viewmoves_test.zig"));
     std.testing.refAllDecls(@import("block_test.zig"));
     std.testing.refAllDecls(@import("gpt_test.zig"));
+    std.testing.refAllDecls(@import("disk_layout_test.zig"));
     std.testing.refAllDecls(@import("nvme_test.zig"));
     std.testing.refAllDecls(@import("fat32_test.zig"));
     std.testing.refAllDecls(@import("fat32_write_test.zig"));

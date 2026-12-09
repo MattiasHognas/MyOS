@@ -2,6 +2,7 @@
 //! other. Each is a mount of its own type in `/proc/mounts`, with Linux's
 //! device and `statfs` magic; `/proc/self` is a link to the caller's
 //! directory; `/proc`, a process's directory and its `fd` are listed;
+//! `/sys/block` lists the disks, each with its size and model;
 //! `/proc` and `/sys` mounted a second time in `/tmp` say the same;
 //! a tree entered with `chroot`, with `/proc`, `/sys`, `/dev` and
 //! `/dev/pts` mounted in it beside the boot's own,
@@ -224,6 +225,24 @@ pub fn main() noreturn {
     expect(has(listing("/sys"), "devicesd") and has(listing("/sys/fs"), "cgroupd"), 38);
     const cg_list = listing("/sys/fs/cgroup");
     expect(has(cg_list, "memory.maxf") and has(cg_list, "cpu.maxf"), 39);
+    // `/sys/block`: the disks, which are not of the fixed tree, and no
+    // partitions; a disk's size in blocks of 512 bytes, as its device
+    // says it (`BLKGETSIZE64`), and its model.
+    const disks = listing("/sys/block");
+    expect(has(disks, "nvme0n1d") and !has(disks, "nvme0n1p1d") and !has(disks, "sized"), 60);
+    const disk_list = listing("/sys/block/nvme0n1");
+    expect(has(disk_list, "sizef") and has(disk_list, "deviced") and !has(disk_list, "modelf"), 61);
+    expect(has(listing("/sys/block/nvme0n1/device"), "modelf") and !has(listing("/sys/block/nvme0n1/device"), "sizef"), 62);
+    const sectors = std.fmt.parseInt(u64, std.mem.trimEnd(u8, slurp("/sys/block/nvme0n1/size"), "\n"), 10) catch 0;
+    const disk_fd = lib.open("/dev/nvme0n1");
+    var disk_bytes: u64 = 0;
+    expect(!lib.isError(disk_fd) and lib.syscall(Sys.ioctl, disk_fd, 0x8008_1272, @intFromPtr(&disk_bytes)) == 0, 63);
+    _ = lib.close(disk_fd);
+    expect(sectors != 0 and sectors == disk_bytes / 512, 63);
+    const model = slurp("/sys/block/nvme0n1/device/model");
+    expect(model.len > 1 and model[model.len - 1] == '\n', 64);
+    expect(magic("/sys/block/nvme0n1/size") == SYSFS_MAGIC and (stat("/sys/block/nvme0n1") orelse lib.exit(65)).mode & S.IFMT == S.IFDIR, 65);
+    expect(stat("/sys/block/nvme0n1p1") == null and stat("/sys/block/none") == null and stat("/sys/block/nvme0n1/model") == null and stat("/sys/block/nvme0n1/device/size") == null, 66);
 
     // --- Mounted again, in `/tmp`: the same filesystems.
     const top = own(0, "");
@@ -242,6 +261,8 @@ pub fn main() noreturn {
     const online_again = std.fmt.bufPrintSentinel(&s_buf, "{s}/devices/system/cpu/online", .{std.mem.span(again_sys)}, 0) catch unreachable;
     expect(std.mem.eql(u8, slurp(online_again.ptr), slurp("/sys/devices/system/cpu/online")), 46);
     expect(magic(online_again.ptr) == SYSFS_MAGIC, 46);
+    const block_again = std.fmt.bufPrintSentinel(&s_buf, "{s}/block", .{std.mem.span(again_sys)}, 0) catch unreachable;
+    expect(has(listing(block_again.ptr), "nvme0n1d"), 67);
     expect(umount(again_sys) == 0 and umount(again_proc) == 0, 47);
     expect(stat(maps_again.ptr) == null, 48);
 

@@ -65,6 +65,8 @@ const clock = @import("clock.zig");
 const cpu = @import("../arch/x86_64/cpu.zig");
 const percpu = @import("../arch/x86_64/percpu.zig");
 const vfs = @import("vfs.zig");
+const block_registry = @import("block/registry.zig");
+const Partition = @import("block/partition.zig").Partition;
 
 /// The files of `/proc` (and the few of `/sys` and `/etc`) the kernel makes.
 pub const File = enum {
@@ -122,6 +124,11 @@ pub const File = enum {
     /// A file of `/sys/devices/system/cpu/cpu0/cache/index<N>`; the
     /// argument says which index and which file (`cacheText`).
     cpu_cache,
+    /// `/sys/block/<disk>/size` (in blocks of 512 bytes) and
+    /// `/sys/block/<disk>/device/model`: the argument is the device's
+    /// place in the block registry (`blockText`).
+    block_size,
+    block_model,
 };
 
 /// The generated file `name` names below `/proc/self` (or `/proc/<pid>`),
@@ -191,6 +198,7 @@ pub const sys_tree = [_]SysEntry{
     .{ .path = "/sys/devices/system/node/node0/cpulist", .file = .cpus_online },
     .{ .path = "/sys/devices/system/node/node0/cpumap", .file = .node_cpumap },
 } ++ cacheEntries() ++ [_]SysEntry{
+    .{ .path = "/sys/block" },
     .{ .path = "/sys/fs" },
     .{ .path = "/sys/fs/cgroup" },
     .{ .path = "/sys/fs/cgroup/cgroup.controllers", .file = .cg_controllers },
@@ -209,7 +217,81 @@ pub fn findSys(path: []const u8) ?union(enum) { none, directory, file: struct { 
         if (!std.mem.eql(u8, path, e.path)) continue;
         return if (e.file) |f| .{ .file = .{ .file = f, .arg = e.arg } } else .directory;
     }
+    if (std.mem.startsWith(u8, path, "/sys/block/")) {
+        // `/sys/block/<a disk>`, its `size`, its `device` and that one's
+        // `model`: what a program choosing a disk reads. Not of
+        // `sys_tree`: the disks are the block registry's (`nextSysBlock`
+        // lists them).
+        var parts = std.mem.splitScalar(u8, path["/sys/block/".len..], '/');
+        const name = parts.first();
+        const index = blockIndex(name) orelse return .none;
+        const rest = parts.rest();
+        if (rest.len == 0 or std.mem.eql(u8, rest, "device")) return .directory;
+        if (std.mem.eql(u8, rest, "size")) return .{ .file = .{ .file = .block_size, .arg = index } };
+        if (std.mem.eql(u8, rest, "device/model")) return .{ .file = .{ .file = .block_model, .arg = index } };
+    }
     return .none;
+}
+
+/// An entry of a directory at or below `/sys/block`, which `sys_tree`
+/// does not hold.
+pub const SysBlockEntry = struct { name: []const u8, file: ?File = null, arg: u8 = 0 };
+
+/// The entry at `at.*` of the directory `dir` (`/sys/block`, a disk's
+/// directory in it, or that one's `device`), with `at` moved past it;
+/// null after the last, and for any other directory. `/sys/block` has
+/// the disks of the block registry in the order they were added, no
+/// partitions; a name is the registry's memory, which stays.
+pub fn nextSysBlock(dir: []const u8, at: *u64) ?SysBlockEntry {
+    if (std.mem.eql(u8, dir, "/sys/block")) {
+        var it = block_registry.iterator();
+        var i: u64 = 0;
+        while (it.next()) |d| : (i += 1) {
+            if (i < at.* or Partition.diskOf(d) != null) continue;
+            at.* = i + 1;
+            return .{ .name = d.name };
+        }
+        return null;
+    }
+    if (!std.mem.startsWith(u8, dir, "/sys/block/")) return null;
+    var parts = std.mem.splitScalar(u8, dir["/sys/block/".len..], '/');
+    const index = blockIndex(parts.first()) orelse return null;
+    const rest = parts.rest();
+    const entries: []const SysBlockEntry = if (rest.len == 0)
+        &.{ .{ .name = "device" }, .{ .name = "size", .file = .block_size, .arg = index } }
+    else if (std.mem.eql(u8, rest, "device"))
+        &.{.{ .name = "model", .file = .block_model, .arg = index }}
+    else
+        return null;
+    if (at.* >= entries.len) return null;
+    defer at.* += 1;
+    return entries[@intCast(at.*)];
+}
+
+/// The place in the block registry of the disk named `name` (a partition
+/// is no disk), or null.
+fn blockIndex(name: []const u8) ?u8 {
+    var it = block_registry.iterator();
+    var i: u8 = 0;
+    while (it.next()) |d| : (i += 1) {
+        if (!std.mem.eql(u8, d.name, name)) continue;
+        if (Partition.diskOf(d) != null) return null;
+        return i;
+    }
+    return null;
+}
+
+/// `/sys/block/<disk>/size` or `device/model` of the device at `index`
+/// of the block registry.
+fn blockText(file: File, index: u8) error{OutOfMemory}![]u8 {
+    var it = block_registry.iterator();
+    var i: u8 = 0;
+    while (it.next()) |d| : (i += 1) {
+        if (i != index) continue;
+        if (file == .block_model) return std.fmt.allocPrint(heap.allocator, "{s}\n", .{d.model});
+        return std.fmt.allocPrint(heap.allocator, "{d}\n", .{(d.bytes() orelse 0) / 512});
+    }
+    return heap.allocator.dupe(u8, "");
 }
 
 /// The files of `/proc/sys` and `/proc/net` below their directories: what
@@ -449,6 +531,7 @@ pub fn generateArg(file: File, p: *proc.Process, arg: u8) error{OutOfMemory}![]u
     // arguments of all of them (and is not under these).
     return switch (file) {
         .cpu_cache => cacheText(arg),
+        .block_size, .block_model => blockText(file, arg),
         .maps => user_memory.describe(p),
         .status => statusText(p),
         .cpuinfo => cpuinfoText(),
@@ -462,7 +545,7 @@ pub fn generateArg(file: File, p: *proc.Process, arg: u8) error{OutOfMemory}![]u
 /// `generateArg` of the short texts.
 noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
     switch (file) {
-        .cpu_cache, .maps, .status, .cpuinfo, .syscalls, .lockstat, .profile => unreachable, // `generateArg`'s
+        .cpu_cache, .block_size, .block_model, .maps, .status, .cpuinfo, .syscalls, .lockstat, .profile => unreachable, // `generateArg`'s
         .stat => {
             // pid (comm) state ppid pgrp session tty tpgid flags, four
             // fault counts, utime stime cutime cstime, priority nice

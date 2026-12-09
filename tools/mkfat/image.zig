@@ -29,8 +29,11 @@ pub const DEFAULT_TIME: i64 = 1_767_225_600;
 /// A file or a directory to put on the volume.
 pub const Node = struct {
     name: []const u8,
-    /// A file's bytes; null for a directory.
+    /// A file's bytes; null for a directory (or a file read from `source`).
     data: ?[]const u8 = null,
+    /// A file's bytes read as they are written, for a file too large to
+    /// hold in memory (what `myos-install` puts on a disk); null: `data`.
+    source: ?Source = null,
     /// A directory's contents.
     children: []const Node = &.{},
     /// Seconds since 1970; null: `Options.time`.
@@ -40,8 +43,22 @@ pub const Node = struct {
 
     /// Whether the node is a directory.
     pub fn isDir(n: *const Node) bool {
-        return n.data == null;
+        return n.data == null and n.source == null;
     }
+
+    /// A file's size in bytes (0 for a directory).
+    pub fn len(n: *const Node) u64 {
+        if (n.source) |s| return s.len;
+        return if (n.data) |d| d.len else 0;
+    }
+};
+
+/// A file's bytes, read a piece at a time: `read` fills `buf` with the
+/// bytes from `offset` (all of it: the file is `len` bytes).
+pub const Source = struct {
+    len: u64,
+    ctx: *anyopaque,
+    read: *const fn (ctx: *anyopaque, offset: u64, buf: []u8) error{Io}!void,
 };
 
 /// How the volume is laid out.
@@ -205,9 +222,10 @@ pub fn make(gpa: std.mem.Allocator, dev: *const block.Device, root: []const Node
         for (indexes) |x| {
             const p = &placed.items[x];
             p.parent_first = if (i == 0) 0 else placed.items[i].first;
-            const data = p.node.data orelse continue;
-            if (data.len > std.math.maxInt(u32)) return error.FileTooLarge;
-            const n = (data.len + g.clusterBytes() - 1) / g.clusterBytes();
+            if (p.node.isDir()) continue;
+            const size = p.node.len();
+            if (size > std.math.maxInt(u32)) return error.FileTooLarge;
+            const n = (size + g.clusterBytes() - 1) / g.clusterBytes();
             if (n == 0) continue;
             p.first = @intCast(next_free);
             p.count = @intCast(n);
@@ -229,6 +247,8 @@ pub fn make(gpa: std.mem.Allocator, dev: *const block.Device, root: []const Node
             @memset(bytes, 0);
             fillDirectory(bytes, placed.items, p, at == 0, o);
             try writeAt(dev, clusterOffset(g, o, p.first), bytes, dev_scratch);
+        } else if (p.node.source) |s| {
+            try writeSource(arena, dev, clusterOffset(g, o, p.first), s, g.clusterBytes(), dev_scratch);
         } else {
             const data = p.node.data.?;
             const whole = data.len - data.len % g.clusterBytes();
@@ -242,6 +262,22 @@ pub fn make(gpa: std.mem.Allocator, dev: *const block.Device, root: []const Node
     }
     try dev.flush();
     return .{ .sector_size = g.ss, .sectors_per_cluster = g.spc, .total_sectors = g.total, .fat_sectors = g.fat_sectors, .clusters = g.clusters, .used = used };
+}
+
+/// The file `s` at `offset`, through a buffer of up to 256 KiB (whole
+/// clusters of `cluster` bytes), its last cluster padded with zeros.
+fn writeSource(arena: std.mem.Allocator, dev: *const block.Device, offset: u64, s: Source, cluster: u32, scratch: []u8) MakeError!void {
+    const chunk: usize = @max(cluster, (256 * 1024 / cluster) * cluster);
+    const buf = try arena.alloc(u8, chunk);
+    var done: u64 = 0;
+    while (done < s.len) {
+        const n: usize = @intCast(@min(chunk, s.len - done));
+        s.read(s.ctx, done, buf[0..n]) catch return error.Io;
+        const whole = std.mem.alignForward(usize, n, cluster);
+        @memset(buf[n..whole], 0);
+        try writeAt(dev, offset + done, buf[0..whole], scratch);
+        done += n;
+    }
 }
 
 fn clusterOffset(g: Geometry, o: Options, c: u32) u64 {
@@ -378,7 +414,7 @@ fn fillDirectory(bytes: []u8, placed: []const Placed, p: *const Placed, is_root:
         const c = &placed[x];
         if (c.long) at += longEntriesInto(bytes[at..], c);
         const attr: u8 = (c.node.attributes & ~@as(u8, fat32.ATTR.DIRECTORY | fat32.ATTR.VOLUME_ID)) | @as(u8, if (c.node.isDir()) fat32.ATTR.DIRECTORY else 0);
-        const size: u32 = if (c.node.data) |d| @intCast(d.len) else 0;
+        const size: u32 = @intCast(c.node.len());
         shortEntry(bytes[at..][0..32], c.short, attr, c.case, c.first, size, c.node.mtime orelse t);
         at += 32;
     }

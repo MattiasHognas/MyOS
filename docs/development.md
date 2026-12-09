@@ -153,7 +153,8 @@ whatever is in `zig-out/bin`.
 | `os.iso`, `iso_root/`, `initrd/` | Bootable image and the files packed into it (from `scripts/build.sh`) |
 | `disk.img` | The NVMe disk for `scripts/run-qemu.sh` (256 MiB, sparse): a partition `root` holding the system's image (EROFS, the same tree as the initrd; written again by every build) and a partition `state` holding what the machine wrote (myfs; made once and kept: delete `disk.img` to start afresh). The command line in `limine.conf` names both (`root=LABEL=root state=LABEL=state`): the image is the root, and the state's directories are `/var`, `/home`, `/root` and, over the image's, `/etc` (`src/kernel/fs/sysdisk.zig`). Without the disk, or with one that has no such partitions, the system runs from the initrd and keeps nothing. |
 | `zig-out/seed/seed.tar` | The seed, as `scripts/fetch-seed.sh` fetched and checked it |
-| `zig-out/test/` | Test ISO (`os.iso`; `os-seed.iso`, the same with the seed beside it, where there is a seed) and per-scenario serial logs (`<scenario>/serial.log`) |
+| `zig-out/test/` | Test ISO (`os.iso`; `os-seed.iso`, the same with the seed beside it, where there is a seed; `os-install.iso`, the form MyOS is installed from) and per-scenario serial logs (`<scenario>/serial.log`) |
+| `os-install.iso` | The ISO MyOS is installed from, its root the system's image in memory (`root=boot-image`), the initrd only the drivers ([architecture](architecture.md#the-iso-myos-is-installed-from-and-the-installed-disk)). A release build writes it into `zig-out/release/` beside the release ISO and does not publish it; the release ISO itself boots from its initrd and cannot install yet (PROG-10) |
 | `zig-out/docs/` | Generated API docs (serve over HTTP: `python3 -m http.server -d zig-out/docs`) |
 | `zig-out/coverage/` | kcov report |
 
@@ -192,6 +193,39 @@ the shell ends, `init` starts a new one. Variables that last go in
 ([where a variable is put](architecture.md#where-a-variable-is-put)).
 Quit QEMU by closing the window,
 or with Ctrl+A X on the serial line.
+
+### Installing MyOS onto a disk
+
+`myos-install` puts MyOS onto a whole disk, so the machine starts
+without the ISO
+([architecture](architecture.md#the-iso-myos-is-installed-from-and-the-installed-disk)).
+It is run from `os-install.iso`, which a build makes. A release ISO boots
+from its initrd and cannot install yet (PROG-10 in [todo](todo.md)).
+Try it on an image file, never a disk of your own machine:
+
+```bash
+scripts/build.sh                      # makes os-install.iso
+truncate -s 8G target.img             # 3.3 GiB at least, sparse
+qemu-system-x86_64 -M q35 -m 1G -enable-kvm -cpu host -serial stdio \
+  -cdrom os-install.iso -boot d \
+  -drive file=target.img,if=none,id=t,format=raw -device nvme,serial=t1,drive=t
+```
+
+At the prompt, `myos-install` lists the disks (size and model). It asks
+which one, shows what is on it, and installs only when its name is
+typed again. `myos-install --list` lists them and stops.
+`myos-install --disk nvme0n1 --yes-erase` asks nothing, which is for
+tests. It refuses a disk that is read-only, too small, or in use by the
+running system. Then restart without the ISO, under UEFI or with
+`-bios` left out for SeaBIOS:
+
+```bash
+qemu-system-x86_64 -M q35 -m 1G -enable-kvm -cpu host -serial stdio \
+  -drive file=target.img,if=none,id=t,format=raw -device nvme,serial=t1,drive=t,bootindex=1
+```
+
+Only NVMe disks can be installed onto (HW-8 brings SATA and USB), and
+only the first NVMe controller is used (HW-12).
 
 ## Measured against Linux
 
@@ -1213,7 +1247,8 @@ Nothing is tagged by hand.
 - **Version in the kernel**: `-Dversion=<v>` sets the name in the boot banner
   (`MyOS <v> booting`); ordinary builds say `dev`.
 - **Locally**: `scripts/build.sh --release <version>` writes the same files to
-  `zig-out/release/`. It rebuilds `zig-out/bin` in ReleaseSafe mode, so run
+  `zig-out/release/`, and `os-install.iso` beside them (the form MyOS is installed from,
+  built in release mode so that it stays working; not published). It rebuilds `zig-out/bin` in ReleaseSafe mode, so run
   `zig build` afterwards to get the Debug binaries back.
 - Pushes to other branches and pull requests run the tests but never release.
   Re-running the workflow on a commit that already has a version tag does

@@ -387,7 +387,7 @@ jobs:
           seed_iso=()
           [[ -f zig-out/test/os-seed.iso ]] && seed_iso=(zig-out/test/os-seed.iso)
           tar -c --zstd --sparse -f "$RUNNER_TEMP/build.tar.zst" \
-            zig-out/bin zig-out/disk zig-out/test/os.iso "${seed_iso[@]}" zig-out/test/initrd src/assets/font.psf
+            zig-out/bin zig-out/disk zig-out/test/os.iso zig-out/test/os-install.iso "${seed_iso[@]}" zig-out/test/initrd src/assets/font.psf
           ls -l "$RUNNER_TEMP/build.tar.zst"
 
       - name: Upload the build

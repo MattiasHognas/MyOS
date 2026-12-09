@@ -4351,6 +4351,39 @@ fn scenarioSeed(boot: SeedBoot) noreturn {
     qemu_exit.exit(if (code == 0 and too_deep == 0) 0 else 1);
 }
 
+/// Integration-test scenario "system": the system as a kernel that is not
+/// the test kernel starts it: the root and the state its command line
+/// names (`fs/sysdisk.zig`), then `init`, which starts the shell once; the
+/// host types a session. What `scripts/test-qemu.sh`'s "install"
+/// scenario boots: the ISO MyOS is installed from (its root the image in
+/// memory, `root=boot-image`), then the disk it was installed onto
+/// (`root=LABEL=root-a state=LABEL=state`, from the disk's own
+/// `limine.conf`).
+fn scenarioSystem() noreturn {
+    const line = root.commandLine();
+    var text: [160]u8 = undefined;
+    serial.puts(std.fmt.bufPrint(&text, "MYOS_SYSTEM_CMDLINE {s}\n", .{line[0..@min(line.len, 120)]}) catch unreachable);
+    {
+        const irq = helpers.enableInterrupts();
+        defer helpers.restoreInterrupts(irq);
+        const used = root.kernel.fs.sysdisk.use(line);
+        serial.puts(std.fmt.bufPrint(&text, "MYOS_SYSTEM_USED root={d} state={d}\n", .{ @intFromBool(used.root), @intFromBool(used.state) }) catch unreachable);
+    }
+    _ = helpers.setOthersParked(false);
+    const init = process.spawnPath(root.init_path, .{ .argv = &.{ "init", "--restarts", "0" } }) catch |e|
+        panicFmt("system scenario: cannot start {s}: {s}", .{ root.init_path, @errorName(e) });
+    process.setInit(init);
+    const code = process.wait(init);
+    {
+        const irq = helpers.enableInterrupts();
+        defer helpers.restoreInterrupts(irq);
+        _ = root.kernel.vfs.syncAll();
+        _ = root.kernel.pagecache.syncAll();
+    }
+    serial.puts(std.fmt.bufPrint(&text, "MYOS_SYSTEM_DONE status={d}\n", .{code}) catch unreachable);
+    qemu_exit.exit(if (code == 0) 0 else 1);
+}
+
 /// The scenarios that end the machine with a command: the command asks
 /// the kernel to end it, and the machine ends at the syscall -- QEMU ends
 /// it too (with -no-reboot a reset request ends the machine instead of
@@ -4672,6 +4705,7 @@ noinline fn pickScenario() void {
     if (std.mem.eql(u8, scenario, "seed_plain")) scenarioSeed(.plain);
     if (std.mem.eql(u8, scenario, "seed_linked")) scenarioSeed(.linked);
     if (std.mem.eql(u8, scenario, "apt")) scenarioSeed(.apt);
+    if (std.mem.eql(u8, scenario, "system")) scenarioSystem();
     if (std.mem.eql(u8, scenario, "reboot")) scenarioReboot();
     if (std.mem.eql(u8, scenario, "poweroff")) scenarioPowerOff();
     if (std.mem.eql(u8, scenario, "halt")) scenarioHalt();
@@ -5062,8 +5096,8 @@ fn runCases() noreturn {
         .{ .name = "descriptors: standard streams, dup, pipes that wait, closed ends (ring 3)", .func = descriptorsAndPipes },
         .{ .name = "directories, /proc/self, /dev/null, a growing descriptor table, scheduling calls (ring 3)", .func = filesAndProc },
         .{ .name = "every name of the tree: no two with one device and inode, a listing's numbers as stat's, a device a mount (ring 3)", .func = inodeNumbers },
-        .{ .name = "devices as nodes: /dev's, mknod anywhere, renamed, ENXIO, EPERM, /dev mounted again (ring 3)", .func = deviceNodes },
-        .{ .name = "/proc and /sys as filesystems: types, devices, magic, listings, mounted again, in a chroot, exe from a view (ring 3)", .func = procMounts },
+        .{ .name = "devices as nodes: /dev's, mknod anywhere, renamed, ENXIO, EPERM, /dev mounted again, a disk written only when not in use (ring 3)", .func = deviceNodes },
+        .{ .name = "/proc and /sys as filesystems: types, devices, magic, listings, the disks of /sys/block, mounted again, in a chroot, exe from a view (ring 3)", .func = procMounts },
         .{ .name = "a woken thread preempts a busy CPU", .func = wakeLatency },
         .{ .name = "a thread woken after a third took the CPU for a moment does not wait a slice", .func = wokenAfterThird },
         .{ .name = "a spurious kernel page fault (stale TLB entry) is retried", .func = spuriousKernelFault },

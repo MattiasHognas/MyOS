@@ -39,6 +39,13 @@ pub const Partition = struct {
         };
     }
 
+    /// The disk `d` is a partition of, if it is a partition's device.
+    pub fn diskOf(d: *const blk.Device) ?*const blk.Device {
+        if (d.ops != &ops and d.ops != &read_only_ops) return null;
+        const p: *const Partition = @ptrCast(@alignCast(d.ctx));
+        return p.disk;
+    }
+
     const ops: blk.Ops = .{ .read = read, .write = write, .flush = flush, .read_pages = readPages, .write_pages = writePages, .start_pages = startPages };
     const read_only_ops: blk.Ops = .{ .read = read, .flush = flush, .read_pages = readPages, .start_pages = startPages };
 

@@ -173,6 +173,48 @@ pub fn build(b: *std.Build) void {
         if (comptime std.mem.eql(u8, name, "userland")) exe.root_module.addAnonymousImport("debian_list", .{ .root_source_file = b.path("app/userlands/debian.list") });
         b.installArtifact(exe); // scripts/build.sh puts zig-out/bin/bin-<name> at /usr/bin/<name>
     }
+    // `myos-install` (app/bin/myos-install.zig): MyOS onto a disk, with
+    // the kernel's own GPT, EROFS and myfs code and the host tools' FAT32
+    // and myfs makers, built for MyOS as the tools are for the host.
+    {
+        const mod = struct {
+            fn of(bb: *std.Build, path: []const u8, t: std.Build.ResolvedTarget, o: std.builtin.OptimizeMode) *std.Build.Module {
+                return bb.createModule(.{ .root_source_file = bb.path(path), .target = t, .optimize = o });
+            }
+        };
+        const app_block = mod.of(b, "src/kernel/block/core.zig", linux_target, app_optimize);
+        const app_myfs = mod.of(b, "src/kernel/fs/myfs/core.zig", linux_target, app_optimize);
+        app_myfs.addImport("block", app_block);
+        const app_fat32 = mod.of(b, "src/kernel/fs/fat32.zig", linux_target, app_optimize);
+        const app_mkfat = mod.of(b, "tools/mkfat/image.zig", linux_target, app_optimize);
+        app_mkfat.addImport("block", app_block);
+        app_mkfat.addImport("fat32", app_fat32);
+        const app_mkfs_myfs = mod.of(b, "tools/mkfs-myfs/image.zig", linux_target, app_optimize);
+        app_mkfs_myfs.addImport("block", app_block);
+        app_mkfs_myfs.addImport("myfs", app_myfs);
+        const app_image_file = mod.of(b, "tools/mkfs-myfs/file.zig", linux_target, app_optimize);
+        app_image_file.addImport("block", app_block);
+        const disk_layout = mod.of(b, "app/disk_layout.zig", linux_target, app_optimize);
+        disk_layout.addImport("block", app_block);
+        const exe = b.addExecutable(.{
+            .name = "bin-myos-install",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("app/bin/myos-install.zig"),
+                .target = linux_target,
+                .optimize = app_optimize,
+                .strip = true,
+            }),
+        });
+        exe.root_module.addImport("util", util);
+        exe.root_module.addImport("block", app_block);
+        exe.root_module.addImport("myfs", app_myfs);
+        exe.root_module.addImport("mkfat", app_mkfat);
+        exe.root_module.addImport("mkfs_myfs", app_mkfs_myfs);
+        exe.root_module.addImport("image_file", app_image_file);
+        exe.root_module.addImport("disk_layout", disk_layout);
+        exe.root_module.addImport("erofs", mod.of(b, "src/kernel/fs/erofs.zig", linux_target, app_optimize));
+        b.installArtifact(exe);
+    }
     // The benchmark of tools/bench, as /usr/bin/bench: always optimized,
     // since its numbers are compared with Linux's.
     const bench_exe = b.addExecutable(.{
@@ -621,6 +663,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "http_get", "app/http_get.zig" },
         .{ "userland_list", "tools/userland-list/list.zig" },
         .{ "util", "app/util.zig" },
+        .{ "disk_layout", "app/disk_layout.zig" },
         .{ "vm_regions", "src/kernel/vm_regions.zig" },
         .{ "tar", "src/kernel/fs/tar.zig" },
         .{ "ramfs", "src/kernel/fs/ramfs.zig" },
@@ -667,6 +710,8 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     imports.get("http_get").?.addImport("net_text", imports.get("net_text").?);
     // And `tools/mkgpt` the same block layer, so its devices are the tests'.
     imports.get("mkgpt").?.addImport("block", imports.get("block").?);
+    // `myos-install`'s layout, with the GPT code it writes the table with.
+    imports.get("disk_layout").?.addImport("block", imports.get("block").?);
     // `tools/mkfat` too, and the FAT32 reader the tests read its images with.
     imports.get("mkfat").?.addImport("block", imports.get("block").?);
     imports.get("mkfat").?.addImport("fat32", imports.get("fat32").?);

@@ -1,0 +1,13 @@
+# Typed in the "install" scenario's second boot (scripts/test-qemu.sh):
+# the disk MyOS was installed onto, without the ISO, under a BIOS. The
+# image is the root and the state is laid over it; something is written
+# for the third boot to find; and the installer refuses the disk the
+# system runs from.
+cat /proc/mounts
+cat /etc/motd
+echo installed-under-bios > /root/mark
+cat /root/mark
+myos-install --list
+myos-install --disk nvme0n1 --yes-erase
+echo status $?
+exit

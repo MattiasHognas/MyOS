@@ -125,6 +125,18 @@ pub fn attach(dev: *const blk.Device, device: []const u8, read_only: bool, open:
     installNowhere(o.slot, o.m, fsOf, out);
 }
 
+/// Whether a volume is open on `dev`: mounted, the root, or laid under
+/// it (`attach`). What keeps a device from being written as a whole
+/// (`block/devnode.zig`).
+pub fn holds(dev: *const blk.Device) bool {
+    table_lock.lock();
+    defer table_lock.unlock();
+    for (volumes) |slot| {
+        if (slot) |m| if (m.dev == dev) return true;
+    }
+    return false;
+}
+
 const Opened = struct { slot: *?*Mounted, m: *Mounted };
 
 /// The volume on `dev` opened, with a slot of the table for it (not yet

@@ -1,0 +1,5 @@
+# Typed in the "install" scenario's third boot (scripts/test-qemu.sh):
+# the same disk under UEFI. What the second boot wrote is there.
+cat /root/mark
+echo installed-under-uefi >> /root/mark
+exit

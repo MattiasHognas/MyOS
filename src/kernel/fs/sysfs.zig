@@ -3,7 +3,8 @@
 //! and wherever `mount -t sysfs` or `-t cgroup2` puts them again.
 //!
 //! One implementation, two filesystems: each shows the part of
-//! `procfs.sys_tree` below its place (`/sys`, `/sys/fs/cgroup`), looked up
+//! `procfs.sys_tree` below its place (`/sys`, `/sys/fs/cgroup`) and, in
+//! `/sys/block`, the disks of the block registry, looked up
 //! by the path as `/sys` has it (`procfs.findSys`), so what is added to
 //! the tree is in both. Sysfs leaves out what is below `/sys/fs/cgroup`:
 //! the control groups' own filesystem is mounted there, and is its own to
@@ -123,8 +124,10 @@ fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
     return true;
 }
 
-/// The entries of `procfs.sys_tree` whose directory is `dir`: the cookie
-/// is the place in the tree to look at next.
+/// The entries of `procfs.sys_tree` whose directory is `dir`, then what
+/// the block registry puts below `/sys/block` (`procfs.nextSysBlock`): the
+/// cookie is the place in the tree to look at next, and past the tree's
+/// end the place among those.
 fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.DirEntry {
     const i = instanceOf(ctx);
     var buf: [160]u8 = undefined;
@@ -141,5 +144,15 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
         const ino = if (e.file) |f| core.fixedHandle(i.file_kind, @intCast(@backingInt(f)), e.arg, e.path) else core.fixedHandle(i.dir_kind, 0, 0, e.path);
         return .{ .name = name_buf[0..name.len], .kind = if (e.file == null) .directory else .file, .ino = ino };
     }
-    return null;
+    if (i != &sys) return null;
+    var at = cookie.* - procfs.sys_tree.len;
+    const e = procfs.nextSysBlock(full, &at) orelse return null;
+    cookie.* = procfs.sys_tree.len + at;
+    // Its number is its handle's, as `what` makes it: from its whole path.
+    var path_buf: [160]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ full, e.name }) catch return null;
+    if (e.name.len > name_buf.len) return null;
+    @memcpy(name_buf[0..e.name.len], e.name);
+    const ino = if (e.file) |f| core.fixedHandle(i.file_kind, @intCast(@backingInt(f)), e.arg, path) else core.fixedHandle(i.dir_kind, 0, 0, path);
+    return .{ .name = name_buf[0..e.name.len], .kind = if (e.file == null) .directory else .file, .ino = ino };
 }

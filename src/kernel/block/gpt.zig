@@ -43,6 +43,9 @@ pub const UNUSED: Guid = @splat(0);
 pub const LINUX_DATA: Guid = guid("0FC63DAF-8483-4772-8E79-3D69D8477DE4");
 /// The EFI system partition.
 pub const EFI_SYSTEM: Guid = guid("C12A7328-F81F-11D2-BA4B-00A0C93EC93B");
+/// A BIOS boot partition: where a boot loader started by the BIOS keeps
+/// the code it loads after the MBR's (Limine's second stage).
+pub const BIOS_BOOT: Guid = guid("21686148-6449-6E6F-744E-656564454649");
 
 /// The most used entries (partitions) a table may have, and the number of
 /// entries `write` makes a table with (as every partitioning tool does).

@@ -7,6 +7,8 @@ cd "$(dirname "$0")/.."  # run from the repository root
 # Release: build an optimized kernel that reports <version> and write
 #   zig-out/release/myos-<version>.iso, myos-<version>-kernel.elf (with
 #   symbols, for symbolizing backtraces) and SHA256SUMS.
+#   Beside them os-install.iso, the form MyOS is installed from, which
+#   is not published.
 # What makes the ISO must be the pinned versions in CI; elsewhere a
 # difference is a warning (scripts/check-tools.sh).
 bash scripts/check-tools.sh zig limine xorriso
@@ -78,6 +80,31 @@ ln -s ../lib/myos/init "$initrd/usr/bin/init"
 # that name), with /usr/bin/userland the name it is called by.
 mv "$initrd/usr/bin/userland" "$initrd/usr/lib/myos/userland"
 ln -s ../lib/myos/userland "$initrd/usr/bin/userland"
+
+# Limine, as `myos-install` puts it on a disk: its UEFI program, its
+# BIOS stages (limine-bios-hdd.bin: the boot sector and the second stage,
+# as `limine bios-install` writes them) and the BIOS's third stage.
+# limine-bios-hdd.bin is not one of the files Limine ships beside its
+# tool (the tool carries it), so it is taken from what the pinned tool
+# writes: onto a disk image of a BIOS boot partition alone, whose block 0
+# is the boot sector and whose first 64 KiB the second stage (the rest
+# must be zeros; `myos-install` writes the whole partition, zeros after
+# the stage, as the tool leaves it).
+mkdir -p "$initrd/usr/lib/myos/boot"
+cp "$LIMINE/BOOTX64.EFI" "$LIMINE/limine-bios.sys" "$initrd/usr/lib/myos/boot/"
+bios_tmp="$(mktemp -d)"
+zig-out/bin/mkgpt --size 4M "$bios_tmp/disk.img" bios-boot:2048:4095:bios >/dev/null
+limine bios-install --quiet "$bios_tmp/disk.img"
+if [[ "$(dd if="$bios_tmp/disk.img" bs=512 skip=2176 count=1920 status=none | tr -d '\0' | wc -c)" != 0 ]]; then
+    echo "build.sh: Limine's second stage is larger than 64 KiB: limine-bios-hdd.bin would be cut short" >&2
+    rm -rf "$bios_tmp"
+    exit 1
+fi
+{
+    dd if="$bios_tmp/disk.img" bs=512 count=1 status=none
+    dd if="$bios_tmp/disk.img" bs=512 skip=2048 count=128 status=none
+} >"$initrd/usr/lib/myos/boot/limine-bios-hdd.bin"
+rm -rf "$bios_tmp"
 
 # The e1000e driver, as a binary of its own: a position-independent ELF with
 # the single entry point `driver_entry`, which the kernel loads from the
@@ -220,7 +247,39 @@ make_iso() {
         "$iso_root" -o "$1"
     limine bios-install "$1"
 }
+
+# The image a second way, the one MyOS is installed from
+# (`myos-install`): the system's image as an EROFS volume the boot loader
+# puts in memory (system.erofs, the kernel's /dev/boot-image) and the
+# root mounted from it (`root=boot-image`), beside an archive of only
+# what the kernel reads before it mounts its root (its drivers). So the
+# tree is on the ISO and in memory once. No state: a disk's partitions
+# are not named, so the disk MyOS is installed onto is not in use.
+# At $1, from $iso_root (whose kernel and Limine files it shares).
+make_install_iso() {
+    local root="$out_dir/install_root"
+    rm -rf "$root"
+    mkdir -p "$root"
+    cp -r "$iso_root/." "$root/"
+    rm -f "$root/boot/seed.tar"
+    tar --format=ustar --sort=name -cf "$root/boot/initrd.tar" -C "$initrd" ./drivers
+    zig-out/bin/mkerofs --size 4G --fit --label root --host-modes "$root/boot/system.erofs" "$initrd"
+    sed -e 's/^\( *cmdline:\).*/\1 root=boot-image/' -e '/seed\.tar/d' "$iso_root/boot/limine/limine.conf" >"$root/boot/limine/limine.conf"
+    printf '    module_path: boot():/boot/system.erofs\n' >>"$root/boot/limine/limine.conf"
+    local saved="$iso_root"
+    iso_root="$root"
+    make_iso "$1"
+    iso_root="$saved"
+    rm -rf "$root"
+}
+# The release's ISO is not this one yet: it boots from its initrd, the
+# whole tree in it, which tools/add-glibc adds the C library to. It
+# takes this form in the change that retires add-glibc (PROG-10). Until
+# then a release build writes this form beside it, as os-install.iso,
+# so that it is built in release mode too; that file is not published
+# (the release takes myos-* alone).
 make_iso "$out_dir/$iso_name"
+make_install_iso "$out_dir/os-install.iso"
 
 # The test image a second time, with Debian's first tree beside it (the
 # seed: a module the boot loader puts in memory, as the initrd is;
@@ -252,7 +311,7 @@ if [[ "$mode" == --release ]]; then
     # The tool a user adds the C library with (tools/add-glibc):
     # myos-<version>-add-glibc.tar.gz, unpacking to add-glibc/.
     tar -czf "$out_dir/myos-$version-add-glibc.tar.gz" -C tools add-glibc/add-glibc.sh add-glibc/fetch.sh add-glibc/packages.txt
-    rm -rf "$iso_root" "$initrd" # only the release files stay in $out_dir
+    rm -rf "$iso_root" "$initrd" # only the release files and os-install.iso stay in $out_dir
     (cd "$out_dir" && sha256sum myos-* >SHA256SUMS)
     echo "release files in $out_dir:"
     ls -l "$out_dir"
