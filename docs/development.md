@@ -1319,16 +1319,14 @@ unpacks nothing, whatever the boot loader brought.
   again from the pinned snapshot; if the checksum in its summary is the
   pinned one, nothing else is to be done, and if it differs, the new
   checksum and `packages.txt` are pinned by a commit.
-- **Its size**: not measured yet, as no seed has been made on `main`.
-  Written here, packed and unpacked, from the workflow's summary when it
-  is pinned. A stand-in of 17 of its packages (`dash`, `dpkg`,
-  `coreutils`, `libc6` and their libraries, `base-files`; 2026-12-08)
-  was 49 MiB packed, 1,176 members; MyOS unpacked it in 32 to 40 s in
-  the `seed` scenario (QEMU without KVM, two CPUs), about 1.3 MiB/s. A
-  second stand-in of 35 packages (those, with `util-linux`, `login`,
-  `tar`, `grep`, `sed` and their libraries; 67 MiB packed, 2,137
-  members), unpacked into the userland tree laid over the root: 1,631
-  files (63 MiB) in 31.8 s (2026-12-08).
+- **Its size** (the seed pinned 2026-12-09, `d508db8363ea`): 69
+  packages; `seed.tar` is 71.7 MiB (75,182,080 bytes), and 18.3 MiB as
+  the artifact's `seed.tar.zst`; 2,620 members: 2,118 files (69.8 MiB
+  in them) and one hard link, 392 directories, 109 symbolic links. It
+  has no `/etc/resolv.conf` and no `/etc/hostname`. MyOS unpacks it in
+  the `seed` scenario (QEMU without KVM, two CPUs) in 39.7 s in Debug,
+  1.8 MiB/s, and in 3.9 s in ReleaseFast; the scenario's three boots
+  take 51 s and 10 s here.
 
 `seed ARCHIVE ROOT` (`zig-out/bin/bin-seed`, a static Linux program)
 unpacks an archive onto a directory the way the first boot does, on MyOS
@@ -1368,12 +1366,15 @@ link that makes the tree the userland, are not built yet (PROG-19 in
 
   It names each package missing at its version and writes nothing then.
   The index's checksum is what ties the list to Debian's signature: the
-  list's checksums are only as good as the index they came from. The
-  list committed now is a **stand-in** of six packages (`base-files`,
-  `base-passwd`, `gcc-14-base`, `libgcc-s1`, `libc6`, `dash`; 3 MiB),
-  since `tools/seed/packages.txt` is empty until a seed is pinned: it is
-  made again from that file, with the snapshot of `tools/seed/make.sh`,
-  in the commit that pins the seed.
+  list's checksums are only as good as the index they came from. (On a
+  host without Debian's keyring, the pinned seed has it: `tar -xf
+  zig-out/seed/seed.tar ./usr/share/keyrings`.) The list committed is
+  the pinned seed's 69 packages at their versions, 28.9 MiB of `.deb`
+  files, in the order of `tools/seed/packages.txt` (by name: the order
+  does not matter while nothing is configured as it is unpacked); a host
+  test holds the two files against each other
+  (`tests/host/deb_test.zig`). It is made again, with the snapshot of
+  `tools/seed/make.sh`, in the commit that pins another seed.
 - **Fetched** into the tree's `var/cache/apt/archives/` (where `apt`
   keeps what it fetched and `dpkg` will take it from), through
   `partial/` under the same name until its size and checksum are right,
@@ -1405,12 +1406,17 @@ link that makes the tree the userland, are not built yet (PROG-19 in
   ```
 
   `--archive URL` fetches from another copy of the archive, `--list
-  FILE` by another list. With the stand-in list, from this host
-  (2026-12-08): 3,134 KiB fetched in 0.5 s, 363 files (13 MiB) unpacked
-  in 0.17 s; the tree is the one GNU tar makes of the same packages
-  with `--keep-directory-symlink` over the same links, but for `/dev`,
-  `/proc` and `/sys` (not made, as `seed` does not) and the times of
-  directories. On MyOS, the QEMU scenario `userland` runs it against
+  FILE` by another list. With the image's list, from this host
+  (2026-12-09): the 69 packages (29,549 KiB) fetched in 4.2 s, and
+  3,101 files (103 MiB), 2,036 directories and 156 symbolic links
+  unpacked in 1.4 s. That is more than the seed's tree, which was made
+  with `dpkg`'s `path-exclude` (no manuals, documentation or
+  translations): the unpacking leaves nothing out. With an earlier list
+  of six packages (2026-12-08) the tree was the one GNU tar makes of
+  the same packages with `--keep-directory-symlink` over the same
+  links, but for `/dev`, `/proc` and `/sys` (not made, as `seed` does
+  not) and the times of directories. On MyOS, the QEMU scenario
+  `userland` runs it against
   three tiny packages the host serves (`net-peer --serve`,
   [testing](testing.md)): both boots in 7 s here, with 512 MiB.
 

@@ -836,10 +836,13 @@ boot_scenario() {
         # the seed is in memory until it is unpacked). Three times, the
         # second and third with the disk the one before left, and command
         # lines of their own (the test kernel's: tests/kernel/main.zig,
-        # scenarioSeed).
+        # scenarioSeed). The first prompt comes when the seed is unpacked
+        # (40 s in Debug on a fast host, 2026-12-09; a CI runner is
+        # slower), so it is waited for longer than a command's 60 s.
         seed)
             iso="$out/os-seed.iso"
             mem=1G
+            local MYOS_PROMPT_TIMEOUT="${MYOS_PROMPT_TIMEOUT:-300}"
             mkdir -p "$out/seed"
             rm -f "$out/seed/state.img" "$out/seed/disk.img"
             zig-out/bin/mkgpt --size 1G "$out/seed/state.img" "state:$seed_first_block:$seed_last_block" >/dev/null

@@ -16,7 +16,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- A file is an object, not its path (FS-52, FS-80), with Debian's first tree made beside it (PROG-9)
+- A file is an object, not its path (FS-52, FS-80)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt, and taken away again (PROG-19, PROG-20)
 - The ISO: MyOS alone (PROG-10)
@@ -415,7 +415,7 @@ Next free id: FS-98
   `/usr/lib/x86_64-linux-gnu` of Debian's tree, against the same tree
   on overlayfs over EROFS and ext4 in the Linux guest (taken out of
   the overlay's measurement, 2026-12-08).
-  - *Needs* PROG-9. *Done when*: `ls -l` of both, cached and from the
+  - *Done when*: `ls -l` of both, cached and from the
     disk, is within twice Linux's, with the numbers in
     [development](development.md).
 - [ ] **FS-55 A `stat` and a walk of a tree as fast as ext4's**: with one
@@ -1315,7 +1315,7 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-32
+Next free id: PROG-33
 
 *Planned*
 
@@ -1341,71 +1341,6 @@ Next free id: PROG-32
     `poll` and `waitid`, a signal sent through one reaches that process
     and no later one with its number, and GLib's child watch uses it.
 
-- [ ] **PROG-9 Debian's first tree, the seed**: the smallest tree `apt`
-  runs in (`libc6`, `dpkg`, `apt` and the essential set), made on the
-  build host from a list of packages (`mmdebstrap`, pinned through
-  `snapshot.debian.org`, the archive's checksum kept in the
-  repository), one archive beside the image; and the first boot, which
-  unpacks it onto an empty state volume before anything of Debian's is
-  run, by a program of the image's own (it cannot need the C library).
-  - Decided 2026-12-07: the image holds nothing from Debian (the
-    kernel, the drivers and MyOS's static programs only), so an image
-    updated through A and B never leaves installed packages on a C
-    library it replaced; `apt` owns every file of the seed once it is
-    unpacked, `libc6` too.
-  - Decided 2026-12-08: the seed reaches the
-    kernel as a module the boot loader puts in memory, as the image
-    does (read from the medium once HW-8 is there: HW-13); it is
-    a plain tar archive, not compressed, which the image's own program
-    unpacks with the reader the kernel's `fs/tar.zig` already is
-    (owners, modes, links and times kept); and CI makes it, on its
-    Debian runner with `mmdebstrap` from the pinned list, kept as an
-    artifact whose checksum is in the repository, which a build on
-    another host fetches and checks (no container, no `mmdebstrap`
-    needed there). Chosen over an EROFS image compressed with LZ4
-    (smaller, and the form PROG-11's live session wants: made then),
-    over a compressed tar (a decoder more), over a container on every
-    host, and over a tool of our own that unpacks `.deb` files (no
-    maintainer scripts run, so no database `dpkg` would trust).
-  - Changed 2026-12-08 ([decisions](decisions.md)): the seed is what
-    CI's cases run on, not what a release carries. A release's ISO has
-    nothing of Debian's on it (PROG-10); Debian comes from its own
-    archive when it is asked for at the prompt (PROG-19). So the seed
-    is not published: the workflow keeps it for CI's jobs alone, and
-    its pinned snapshot and list of packages are also the list PROG-19
-    fetches by. And it is unpacked into a tree of its own on the state
-    volume, named for the userland (`debian`), which is what is laid
-    over the root: not into the top of the volume, where a second
-    userland, or this one taken away, would have no place.
-  - Built 2026-12-08 ([architecture](architecture.md#boot),
-    [development](development.md#the-seed-debians-first-tree),
-    [decisions](decisions.md)): `/dev/seed` and the memory given back;
-    the userland tree `/var/lib/myos/userlands/debian` on the state
-    volume laid over the root (named by the volume's link
-    `/var/lib/myos/userland` or by `userland=debian`), with the volume's
-    `/root` and `/home` mounted over it; `seed` run by `init` only when
-    the command line asks (`-- seed`, CI's image); the "Seed" workflow,
-    which keeps the seed as an artifact and publishes nothing;
-    `scripts/fetch-seed.sh`, which takes it from there with `gh`; and
-    the QEMU scenario `seed` in three boots (unpacked; without the
-    words, MyOS's prompt and nothing unpacked; the volume's link), which
-    passed with a stand-in of 35 of its packages. Its boots hold the
-    kernel stack to the suites' limit: 11.3 KiB of the 12 at most with
-    the stand-in (FS-90 has what is left to take). Left: the "Seed"
-    workflow started by hand on `main` once this is there, its
-    checksum and packages committed (`tools/seed/seed.sha256`,
-    `tools/seed/packages.txt`) with `MYOS_SEED_REQUIRED=1` set in CI's
-    QEMU jobs, the scenario passing on it, and its size, packed and
-    unpacked, written down (the first one made on a pull request: 69
-    packages, 71 MiB packed). Device nodes in the archive are not made
-    (`app/untar.zig` counts them); making them, now that myfs keeps them,
-    is left.
-  - *Done when*: a QEMU case boots with an empty state
-    volume, finds Debian's tree in place after it, in its own named
-    tree laid over the root, starts `dash` and `dpkg --version` from
-    it, and a second boot unpacks nothing; nothing of Debian's is in a
-    release; the seed's size, packed and unpacked, is written in
-    [development](development.md).
 - [ ] **PROG-1 `dpkg` and `apt` on a running MyOS, what is left**:
   Debian's own `dpkg` and `apt` run as they are on the seed's tree, as
   user 0, installing onto the state volume through the state laid over
@@ -1450,7 +1385,7 @@ Next free id: PROG-32
     toolchain, `fakeroot` and `sudo` on MyOS and follows no release, and
     against a tree for each of several sources). The base is the tree
     on the state volume, so another can take its place later.
-  - *Needs* PROG-9. *Done when*: in QEMU, against a
+  - *Done when*: in QEMU, against a
     pinned snapshot of the archive served by the host, `apt update`,
     `apt install` of a list of packages (curl first; then ones with
     install scripts, with many files and with a service), `apt remove`
@@ -1472,19 +1407,9 @@ Next free id: PROG-32
   netlink audit socket (`EPROTONOSUPPORT`, `useradd` goes on).
   `invoke-rc.d` finds no runlevel, which is right while no service is
   started. When a program is seen to do less for one of them.
-- [ ] **PROG-31 The seed made again without the maker's `/etc` files**:
-  `tools/seed/make.sh` now leaves out `/etc/resolv.conf` and
-  `/etc/hostname`, which `mmdebstrap` copied from the machine that made
-  the seed (its name server was then asked, not the network's). The
-  script was changed without being run (it needs `mmdebstrap` and
-  root): the "Seed" workflow shows whether the hook is right, and the
-  seed it makes is the one to pin (PROG-9's last step). A seed that
-  has those files brings them (the stand-in gives way to them).
-  - *Done when*: the pinned seed has neither file, and the `apt`
-    scenario resolves names with it.
 - [ ] **PROG-19 Debian installed from MyOS's prompt**: `userland install
   debian` (`app/bin/userland.zig`) brings Debian's smallest tree (the
-  seed's packages, PROG-9) from Debian's own archive and makes it the
+  seed's packages, `tools/seed/packages.txt`) from Debian's own archive and makes it the
   userland. What it does now: it fetches each package of the list built
   into the image (`app/userlands/debian.list`, made by
   `tools/userland-list` from the archive's `Packages` index) from
@@ -1520,14 +1445,11 @@ Next free id: PROG-32
     into it, with `/proc`, `/sys` and `/dev` mounted there, which needs
     room in the mount table: FS-82;
     the unpacking makes none of the three, as `seed` does not).
-  - The list made again from `tools/seed/packages.txt` when a seed is
-    pinned: the one committed is a stand-in of six packages
-    (`base-files`, `base-passwd`, `gcc-14-base`, `libgcc-s1`, `libc6`,
-    `dash`).
   - Not tested on MyOS yet: a name looked up (the `userland` scenario
     gives the host by its address, 10.0.2.2, so DNS is not asked), and
     the real packages' sizes (its packages are 10 KiB each; on the host
-    the stand-in list of 3 MiB was fetched and unpacked). The scenario
+    the image's list, the pinned seed's 69 packages, 29 MiB, was
+    fetched from the archive and unpacked, 2026-12-09). The scenario
     of *Done when* grows from `userland` once `dpkg` runs in the tree.
   - Decided 2026-12-08 ([decisions](decisions.md)): from Debian's
     archive, not from a release of mine (which would need TLS in the
@@ -1535,7 +1457,7 @@ Next free id: PROG-32
     programs, with their sources owed beside them); one userland
     laid over the root at a time for now, each in a tree of its own,
     so a second beside it is VIEW-5's work and no change on the disk.
-  - *Needs* PROG-9 (the list, the named tree), PROG-1 (`dpkg` runs).
+  - *Needs* PROG-1 (`dpkg` runs).
     *Done when*: a QEMU case boots the image with an empty state
     volume and the network, a served copy of the pinned packages
     standing in for the archive, runs `userland install debian`, and has
@@ -1546,7 +1468,8 @@ Next free id: PROG-32
   like) takes the named tree off the root and deletes it, and the next
   prompt is MyOS's own again, with the state's other files (a home
   directory, what is not the userland's) as they were. Says what it
-  will delete and asks before it does. With the layout PROG-9 built:
+  will delete and asks before it does. With the layout the userland
+  trees have ([architecture](architecture.md#boot)):
   the volume's link `/var/lib/myos/userland` removed, and
   `/var/lib/myos/userlands/debian` deleted, both from MyOS's own
   prompt, which sees the volume's root (under Debian the link is not
@@ -1629,6 +1552,12 @@ Next free id: PROG-32
   - *Needs* PROG-22 (where the fallback path is another system's).
     *Done when*: the installer adds an entry, OVMF boots it in a QEMU
     case, and `efibootmgr` from Debian lists it.
+- [ ] **PROG-32 Device nodes and FIFOs of an archive made**: `seed` and
+  `userland` unpack with `app/untar.zig`, which counts a device node or
+  a FIFO of the archive and does not make it (from when no filesystem
+  here kept them; myfs does now). The pinned seed has none (it is made
+  without `/dev`, and `seed` said `0 device nodes and FIFOs` of it,
+  2026-12-09). When a package unpacked this way has one.
 - [ ] **PROG-21 A second userland to install**: another distribution's
   smallest tree beside Debian's as something `install` knows (Arch's
   through `pacman`, Alpine's through `apk` on musl), each its own
@@ -1925,7 +1854,7 @@ them, and a graphical terminal runs.
 - [ ] **DESK-5 Debian's graphical packages**: the list the desktop needs
   (wlroots, sway or labwc, River, foot, fontconfig and fonts, and what
   they depend on), installed with `apt` (PROG-1) on a running MyOS and
-  pinned for CI as the seed is (PROG-9); it becomes the desktop ISO's
+  pinned for CI as the seed is (`tools/seed/`); it becomes the desktop ISO's
   seed (PROG-11). What any of their install scripts needs of the kernel
   is fixed here.
   - Changed 2026-12-07: it was to be fetched by hand as the C library
