@@ -378,10 +378,8 @@ pub fn kvmclockNanos() ?u64 {
 /// (`syncCpu`): 2 ms, Linux's `loop_timeout` for a CPU that shares its
 /// package with others.
 const SYNC_NS = 2_000_000;
-/// The steps of a run, in `sync_step`: 1 the new CPU is ready and asks
-/// for one; 2 both read; 3 the boot CPU is done reading; 0 the new CPU is
-/// done with the run.
-var sync_step = std.atomic.Value(u32).init(0);
+/// Where the two CPUs are in a run (`tsc_sync.Handshake`).
+var sync_step: tsc_sync.Handshake = .{};
 /// Taken around each reading of the TSC, so that the readings of both
 /// CPUs are in one order, the lock's; and what it guards: the last
 /// reading, whether the new CPU made it, and what the run saw so far.
@@ -404,9 +402,9 @@ fn warpLoop(new: bool) void {
         sync_last_new = new;
         sync_lock.store(0, .release);
         if (new) {
-            if (sync_step.load(.acquire) == 3) return;
+            if (sync_step.over()) return;
         } else if (now -% start > cycles) {
-            sync_step.store(3, .release);
+            sync_step.end();
             return;
         }
     }
@@ -415,11 +413,11 @@ fn warpLoop(new: bool) void {
 /// The boot CPU's half of `syncCpu`, called again and again while it
 /// waits for a CPU to come up.
 pub fn answerSync() void {
-    if (sync_step.load(.acquire) != 1) return;
+    if (!sync_step.pending()) return;
     sync_last = 0;
     sync_last_new = false;
     sync_run = .{};
-    sync_step.store(2, .release);
+    sync_step.begin();
     warpLoop(false);
 }
 
@@ -460,12 +458,15 @@ pub fn syncCpu(apic_id: u32) void {
     const can_move = hasTscAdjust() and !underHypervisor();
     var moved: i64 = 0;
     var runs: u32 = 0;
+    var run: tsc_sync.Run = .{};
     while (true) {
-        sync_step.store(1, .release);
-        while (sync_step.load(.acquire) != 2) std.atomic.spinLoopHint();
+        sync_step.ask();
+        // (Taken up, not necessarily still being read: this CPU may have
+        // been stopped by its host past the boot CPU's whole part.)
+        while (!sync_step.begun()) std.atomic.spinLoopHint();
         warpLoop(true);
-        const run = sync_run;
-        sync_step.store(0, .release);
+        run = sync_run;
+        sync_step.finish();
         runs += 1;
         if (run.warped()) log.warn("TSC: CPU with APIC ID {d} out of step with the boot CPU: {d} ns behind, {d} ns ahead", .{ apic_id, cyclesToNs(run.behind()), cyclesToNs(run.ahead()) });
         switch (tsc_sync.verdict(run, runs, moved != 0, can_move)) {
@@ -481,7 +482,10 @@ pub fn syncCpu(apic_id: u32) void {
             .give_up => break,
         }
     }
-    disableTsc("a CPU's TSC is out of step with the boot CPU's");
+    disableTsc(if (run.complete())
+        "a CPU's TSC is out of step with the boot CPU's"
+    else
+        "a CPU's TSC could not be checked against the boot CPU's (the lock never went both ways in a run)");
 }
 
 /// Whether the kernel runs under a hypervisor (CPUID.01H:ECX bit 31).

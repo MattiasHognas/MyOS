@@ -98,3 +98,72 @@ test "a gap across the TSC's wrap is a small one" {
     try expectEqual(@as(i64, 30), run.to_boot);
     try expect(!run.warped());
 }
+
+test "a run the new CPU missed all of is still taken up: it reads once and runs again" {
+    // The new CPU asks, then is stopped by its host while the boot CPU
+    // takes the run up and ends it: it must not wait for a step it never
+    // saw (CI, 2026-12-09: it waited forever).
+    var h: sync.Handshake = .{};
+    try expect(!h.pending());
+    h.ask();
+    try expect(h.pending());
+    try expect(!h.begun());
+    h.begin();
+    h.end(); // the boot CPU's whole part, before the new CPU looks
+    try expect(!h.pending());
+    try expect(h.begun());
+    try expect(h.over());
+    h.finish();
+    try expect(!h.pending());
+    // Its run met nothing of the boot CPU's: run again.
+    var run: sync.Run = .{};
+    run.note(0, false, 1000, true);
+    try expectEqual(sync.Verdict.again, sync.verdict(run, 1, false, false));
+    h.ask();
+    try expect(h.pending());
+}
+
+test "a run taken up while the new CPU waits: it sees it begun, then over" {
+    var h: sync.Handshake = .{};
+    h.ask();
+    h.begin();
+    try expect(h.begun());
+    try expect(!h.over());
+    h.end();
+    try expect(h.over());
+}
+
+const Pair = struct {
+    h: sync.Handshake = .{},
+    done: std.atomic.Value(bool) = .init(false),
+    answered: std.atomic.Value(usize) = .init(0),
+
+    /// The boot CPU: takes up each run asked for, reads a while, ends it.
+    fn boot(p: *Pair) void {
+        while (!p.done.load(.acquire)) {
+            if (!p.h.pending()) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            p.h.begin();
+            for (0..10_000) |_| std.atomic.spinLoopHint(); // its part of a run
+            p.h.end();
+            _ = p.answered.fetchAdd(1, .release);
+        }
+    }
+};
+
+test "runs on two threads, the new CPU stopped past the boot CPU's part each time, all end" {
+    var p: Pair = .{};
+    const t = try std.Thread.spawn(.{}, Pair.boot, .{&p});
+    defer t.join();
+    defer p.done.store(true, .release);
+    for (0..20) |i| {
+        p.h.ask();
+        // Stopped by its host until the boot CPU's part of the run is over.
+        while (p.answered.load(.acquire) == i) std.atomic.spinLoopHint();
+        try expect(p.h.begun()); // (waiting to see it read would wait forever)
+        try expect(p.h.over());
+        p.h.finish();
+    }
+}

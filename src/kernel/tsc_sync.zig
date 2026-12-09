@@ -83,3 +83,61 @@ pub fn verdict(run: Run, runs: u32, moved: bool, can_move: bool) Verdict {
     if (by == 0 or (run.to_new < 0 and run.to_boot < 0)) return .give_up;
     return .{ .move = by };
 }
+
+/// Who is where in a run, between the new CPU, which asks for each run,
+/// and the boot CPU, which answers it. Each step is stored by one side
+/// only: `ask` and `finish` by the new CPU, `begin` and `end` by the
+/// boot CPU.
+///
+/// The new CPU must not wait for the boot CPU to be reading: a virtual
+/// CPU its host stops for longer than the boot CPU's part of a run
+/// (2 ms) never sees that step, only the end of it. Waiting for that step
+/// held such a CPU forever, the boot CPU gave up on it, and the next CPU's
+/// run let it through after all: it then came up late, beside that one
+/// (seen in CI, 2026-12-09). So it waits for its run to be taken up at
+/// all, read or not; a run it took no part in is one in which the lock
+/// did not go both ways, which is run again (`verdict`).
+pub const Handshake = struct {
+    step: std.atomic.Value(u32) = .init(idle),
+
+    const idle = 0; // no run: the last one's results are read
+    const asked = 1; // the new CPU asks for one
+    const reading = 2; // the boot CPU reads
+    const ended = 3; // the boot CPU has stopped reading
+
+    /// New CPU: ask for a run.
+    pub fn ask(h: *Handshake) void {
+        h.step.store(asked, .release);
+    }
+
+    /// New CPU, after `ask`: whether the boot CPU has taken the run up,
+    /// whether it is still reading or has stopped already.
+    pub fn begun(h: *const Handshake) bool {
+        return h.step.load(.acquire) != asked;
+    }
+
+    /// New CPU, as it reads: whether the boot CPU has stopped reading.
+    pub fn over(h: *const Handshake) bool {
+        return h.step.load(.acquire) == ended;
+    }
+
+    /// New CPU: done with the run's results; the boot CPU may begin the next.
+    pub fn finish(h: *Handshake) void {
+        h.step.store(idle, .release);
+    }
+
+    /// Boot CPU: whether a run is asked for, which it must `begin`.
+    pub fn pending(h: *const Handshake) bool {
+        return h.step.load(.acquire) == asked;
+    }
+
+    /// Boot CPU: the run's state is reset; reading begins.
+    pub fn begin(h: *Handshake) void {
+        h.step.store(reading, .release);
+    }
+
+    /// Boot CPU: done reading.
+    pub fn end(h: *Handshake) void {
+        h.step.store(ended, .release);
+    }
+};

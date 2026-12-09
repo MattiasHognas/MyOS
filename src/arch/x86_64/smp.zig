@@ -36,6 +36,7 @@ const kstack = @import("../../kernel/kstack.zig");
 const thread = @import("../../kernel/thread.zig");
 const timer = @import("../../kernel/timer.zig");
 const panicFmt = @import("../../kernel/debug/panic.zig").panicFmt;
+const ap_start = @import("ap_start.zig");
 const apic = @import("apic.zig");
 const context = @import("context.zig");
 const cpu = @import("cpu.zig");
@@ -57,8 +58,20 @@ comptime {
     std.debug.assert(gdt.IST_STACK_SIZE % 4096 == 0 and IST_PAGES <= kstack.STACK_PAGES);
 }
 
-/// How long a CPU gets to come up before it is given up on.
-const START_TIMEOUT_NS = 1_000_000_000;
+/// How long a CPU gets to enter the kernel before it is given up on: 10 s,
+/// as long as Linux waits for a CPU's first sign of life
+/// (`cpuhp_bp_sync_alive`). A virtual CPU can be stopped by its host for
+/// a long time; this was 1 s, and in CI's nested virtual machines a CPU
+/// missed it.
+const START_TIMEOUT_NS = 10_000_000_000;
+/// How long a CPU that has entered the kernel gets to finish coming up.
+/// Past that the kernel stops: such a CPU runs kernel code with half its
+/// state made, and cannot be left out safely.
+const UP_TIMEOUT_NS = 10_000_000_000;
+
+/// Each CPU's start, by APIC ID (`ap_start`): one claim decides whether
+/// it comes up or is given up on.
+var starts: [256]ap_start.Start = @splat(.{});
 
 /// CPUs the bootloader reported, the boot CPU included. 1 until `init`.
 var detected: usize = 1;
@@ -95,8 +108,10 @@ pub fn sameSetup(a: percpu.Setup, b: percpu.Setup) bool {
 /// Start every CPU the bootloader found, one at a time, and report how
 /// many are up. `response` is the answer to the Limine MP request, or null
 /// if there was none (then there is the boot CPU only). A CPU that cannot
-/// be given its memory, or does not come up in time, is left out with an
-/// error message; the kernel runs on the rest.
+/// be given its memory, or does not enter the kernel in time, is left out
+/// with an error message, and halts if it enters it later; the kernel
+/// runs on the rest. One that entered the kernel is waited for until it
+/// is up.
 ///
 /// Requires the heap, `kstack`, the local APIC with its timer calibrated
 /// and the timer handler installed, and everything a CPU sets up for user
@@ -142,17 +157,29 @@ fn start(info: *limine.MpInfo) !void {
     c.* = .{ .self = c, .apic_id = info.lapic_id, .tables = tables };
     _ = try thread.adoptCpu(c, stack);
 
-    // From here on the CPU owns all of the above, also if it is slow.
+    // From here on the CPU owns all of the above, also if it is slow, and
+    // also if it is given up on: it may still run, if only to halt.
     const before = percpu.count();
+    const s = &starts[info.lapic_id];
+    s.* = .{};
     info.extra_argument = @intFromPtr(c);
     @atomicStore(@TypeOf(info.goto_address), &info.goto_address, &apEntry, .seq_cst);
 
-    const deadline = clock.nanos() + START_TIMEOUT_NS;
+    var deadline = clock.nanos() + START_TIMEOUT_NS;
+    var alive = false;
     while (percpu.count() == before) {
         clock.answerSync(); // the check that its TSC is in step (`clock.syncCpu`)
+        if (!alive and s.alive()) {
+            alive = true;
+            deadline = clock.nanos() + UP_TIMEOUT_NS;
+        }
         if (clock.nanos() > deadline) {
-            log.err("CPU with APIC ID {d} did not come up within {d} ms", .{ info.lapic_id, START_TIMEOUT_NS / 1_000_000 });
-            return;
+            if (alive) panicFmt("smp: CPU with APIC ID {d} entered the kernel but did not come up within {d} ms", .{ info.lapic_id, UP_TIMEOUT_NS / 1_000_000 });
+            if (s.abandon()) {
+                log.err("CPU with APIC ID {d} did not start within {d} ms: left out, halted if it ever does", .{ info.lapic_id, START_TIMEOUT_NS / 1_000_000 });
+                return;
+            }
+            continue; // it entered the kernel just now: waited for after all
         }
         std.atomic.spinLoopHint();
     }
@@ -161,8 +188,11 @@ fn start(info: *limine.MpInfo) !void {
 /// First kernel code of a CPU other than the boot CPU, jumped to by the
 /// bootloader's parking loop with interrupts off. Nothing here may take a
 /// lock, print or ask for the current thread until the GS base is set: all
-/// of those go through it.
+/// of those go through it. A CPU the boot CPU has given up on halts at
+/// once, on the bootloader's stack and tables, having touched nothing but
+/// its claim (`ap_start`).
 fn apEntry(info: *limine.MpInfo) callconv(.c) noreturn {
+    if (!starts[info.lapic_id].claim()) while (true) asm volatile ("cli; hlt");
     const address = info.extra_argument; // the bootloader's memory: read it first
     vmm.enterKernelTables(); // the `PerCpu` is on the kernel heap
     const c: *PerCpu = @ptrFromInt(address);

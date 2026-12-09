@@ -270,7 +270,25 @@ A decision that is changed is changed here too, with the date and why.
   the HPET the clock. Under a hypervisor it is not moved: out of step at
   all, and kvmclock (or the HPET) is the clock. The check before it
   compared one reading each way and let a TSC microseconds ahead through.
-  No watch after bring-up yet (a task).
+  No watch after bring-up yet (a task). The new CPU waits for its run to
+  be taken up, not for the boot CPU to be reading (2026-12-10): a virtual
+  CPU stopped by its host for longer than the boot CPU's 2 ms only ever
+  sees the run's end, and waited for the other step forever; such a run
+  met nothing and is made again, and four of them leave the TSC for
+  kvmclock (or the HPET), saying that it could not be checked.
+- **A CPU gets 10 s to enter the kernel, and is either taken in or halts**
+  (2026-12-10, `smp.zig`, `ap_start.zig`): 10 s is Linux's wait for a
+  CPU's first sign of life (`cpuhp_bp_sync_alive`). It was 1 s, and in
+  CI's nested virtual machines a CPU missed it (the TSC check above);
+  it then came up anyway during the next CPU's start, counted as that
+  one, both taking the same number. Now the CPU's first act is a claim,
+  and the boot CPU's giving up the same compare-and-swap on the same
+  word: one of them wins. A CPU given up on halts there, on the
+  bootloader's stack, before it touches anything shared; one that
+  claimed in time is waited for until it is up, and the kernel stops if
+  it is not within another 10 s (it runs kernel code half set up).
+  Reproduced with all four virtual CPUs on one host core: four boots of
+  four lost a CPU before, none after.
 - **An idle CPU polls for up to 50 µs before it halts**, as Linux's guest
   halt polling; a waker skips the interrupt to a CPU that polls. A spare
   idle CPU is told of a woken thread too (2026-11-30: kept deliberately).

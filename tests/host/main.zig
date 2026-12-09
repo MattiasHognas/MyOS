@@ -43,6 +43,7 @@ test {
     std.testing.refAllDecls(@import("random_core_test.zig"));
     std.testing.refAllDecls(@import("meltdown_rule_test.zig"));
     std.testing.refAllDecls(@import("tsc_sync_test.zig"));
+    std.testing.refAllDecls(@import("ap_start_test.zig"));
     std.testing.refAllDecls(@import("net_test.zig"));
     std.testing.refAllDecls(@import("reassembly_test.zig"));
     std.testing.refAllDecls(@import("tcp_test.zig"));

@@ -68,7 +68,10 @@ Limine loads the kernel and the initrd, answers the requests declared in
    cache, PCI and the disks (NVMe), the network (the stack, virtio-net,
    DHCP), the timer and system calls;
 6. the other CPUs, one at a time, each set up like the boot CPU and
-   checked against it (`src/arch/x86_64/smp.zig`);
+   checked against it (`src/arch/x86_64/smp.zig`); a CPU that has not
+   entered the kernel within 10 s (Linux's wait) is left out and halts
+   if it enters later, and one that has entered is waited for until it
+   is up (`ap_start.zig`);
 7. the initrd as the root filesystem, and `/tmp`.
 
 The normal kernel then puts the system's image and state from the disk in
