@@ -63,6 +63,15 @@
 //! installed, sources that are there are kept; with the link in place
 //! there is nothing to do.
 //!
+//! Cut off in step 3 (Ctrl+C, SIGTERM, the terminal gone), it does not
+//! end before everything it started in the tree has: `dpkg` and what
+//! that started run in a process group of their own, which is ended
+//! (SIGTERM, SIGKILL after a while) and waited for until no process is
+//! in it; then the mounts are taken away and the guards against
+//! services removed, as after any other end of the step (`inTree`). In
+//! steps 1 and 2 nothing else runs, and the signal ends the program.
+//! One `userland install` works in a tree at a time (`lockTree`).
+//!
 //! `--archive URL` fetches from another copy of the archive (the tests'
 //! server), `--list FILE` takes another list, `--root DIR` another tree
 //! (the program runs on the host too, for trying it there).
@@ -72,8 +81,9 @@
 //! not seen from there), it says so and does nothing.
 //!
 //! Exit status: 0 when every step there is was done (or was before), 1
-//! when one failed (said why, and what is left) and under Debian itself,
-//! 2 for wrong arguments.
+//! when one failed (said why, and what is left), when another works in
+//! the tree and under Debian itself, 2 for wrong arguments, 128 and the
+//! signal's number when step 3 was cut off (130 for Ctrl+C).
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -199,6 +209,8 @@ fn install(args: Args) u8 {
     const root: i32 = @intCast(root_rc);
     defer _ = linux.close(root);
     if (!makePath(root, PARTIAL)) return 1;
+    // One install in a tree at a time; held until this program ends.
+    if (!lockTree(root)) return 1;
 
     u.print(1, "userland: Debian's tree in {s}: {d} packages, {d} MiB, from {s}\n", .{ u.span(args.root), count, total >> 20, archive });
     if (!fetchAll(root, list_text, archive, count)) return 1;
@@ -214,6 +226,10 @@ fn install(args: Args) u8 {
     switch (installWithDpkg(root, args.root, list_text, count)) {
         .done => {},
         .left_out => return 0,
+        .cut => |sig| {
+            u.print(2, "userland: cut off (signal {d}). dpkg and everything it started in the tree were ended first, the mounts in the tree taken away and its start-stop-daemon put back. What was done stays, and dpkg's database knows how far it came: run `userland install debian` again to go on from it.{s}\n", .{ sig, if (own_place) " " ++ LINK ++ " is as it was." else "" });
+            return 128 + @as(u8, @intCast(sig & 0x7f));
+        },
         .failed => {
             u.print(2, "userland: stopped there. What was done stays: the packages in {s}, the unpacked tree, and what dpkg installed in it (its database knows). {s}Run `userland install debian` again to go on from it.\n", .{ ARCHIVES, if (own_place) "The tree is not the userland yet: " ++ LINK ++ " is as it was, and MyOS starts as before. " else "" });
             return 1;
@@ -625,7 +641,102 @@ fn dpkgDatabase(root: i32) bool {
 // ---------------------------------------------------------------------------
 // Step 3: install, by `dpkg`.
 
-const Installed = enum { done, left_out, failed };
+const Installed = union(enum) {
+    done,
+    left_out,
+    failed,
+    /// Cut off by this signal, and everything of the step ended.
+    cut: u32,
+};
+
+/// apt's own lock on its cache of packages, taken as apt takes it (a
+/// record lock on the whole file): a second `userland install` in the
+/// same tree, or an apt fetching there, finds it held.
+const TREE_LOCK = ARCHIVES ++ "/lock";
+
+/// Whether this program has the tree to itself. The lock goes when the
+/// program ends, however it ends; its descriptor stays open until then.
+fn lockTree(root: i32) bool {
+    const rc = linux.openat(root, TREE_LOCK, .{ .ACCMODE = .RDWR, .CREAT = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o640);
+    if (linux.errno(rc) != .SUCCESS) {
+        u.complain("userland", TREE_LOCK, rc);
+        return false;
+    }
+    const whole = linux.Flock{ .type = linux.F.WRLCK, .whence = 0, .start = 0, .len = 0, .pid = 0, ._unused = {} };
+    const locked = linux.fcntl(@intCast(rc), linux.F.SETLK, @intFromPtr(&whole));
+    switch (linux.errno(locked)) {
+        .SUCCESS => return true,
+        .AGAIN, .ACCES => u.print(2, "userland: another `userland install` (or an apt) works in this tree now: it holds {s}. Nothing was done here; run this again when that one has ended.\n", .{TREE_LOCK}),
+        else => u.complain("userland: lock", TREE_LOCK, locked),
+    }
+    _ = linux.close(@intCast(rc));
+    return false;
+}
+
+/// The signal that cut the step off (0: none), and the process group of
+/// what runs in the tree now (0: nothing). Both are the handler's too.
+var cut = std.atomic.Value(u32).init(0);
+var tree_group = std.atomic.Value(i32).init(0);
+
+/// The signals that end the step: Ctrl+C, `kill`, the terminal gone.
+const CUT_SIGNALS = [_]linux.SIG{ .INT, .TERM, .HUP };
+
+/// How long what runs in the tree has to end after SIGTERM before it
+/// is killed, and how long a killed one is waited for.
+const GRACE_NS = 5 * std.time.ns_per_s;
+const KILLED_NS = 30 * std.time.ns_per_s;
+
+fn signalGroup(group: i32, sig: u32) usize {
+    return u.sys2(.kill, @bitCast(-@as(isize, group)), sig);
+}
+
+/// A handler, not "ignore": what is started in the tree does not
+/// inherit it. It notes the signal and tells the tree's programs to
+/// end at once, so a wait for them that began meanwhile still returns.
+fn onCut(sig: linux.SIG) callconv(.c) void {
+    _ = cut.cmpxchgStrong(0, @backingInt(sig), .seq_cst, .seq_cst);
+    const group = tree_group.load(.seq_cst);
+    if (group != 0) {
+        _ = signalGroup(group, @backingInt(linux.SIG.TERM));
+        _ = signalGroup(group, @backingInt(linux.SIG.CONT));
+    }
+}
+
+fn onSignals(handler: ?linux.Sigaction.handler_fn) void {
+    const act = linux.Sigaction{ .handler = .{ .handler = handler }, .mask = std.mem.zeroes(linux.sigset_t), .flags = 0 };
+    for (CUT_SIGNALS) |sig| _ = linux.sigaction(sig, &act, null);
+}
+
+/// Whether no process is in the group any more: `kill` finds none. A
+/// process whose parent ended is still in its group (init's child
+/// now), so this covers those as well as dpkg's own children.
+fn groupGone(group: i32) bool {
+    return linux.errno(signalGroup(group, 0)) == .SRCH;
+}
+
+fn waitGone(group: i32, ns: u64) bool {
+    const from = u.nowNs();
+    while (!groupGone(group)) {
+        if (u.nowNs() - from > ns) return false;
+        u.sleepNs(20 * std.time.ns_per_ms);
+    }
+    return true;
+}
+
+/// Nothing of the group runs when this returns: what its first program
+/// left behind is told to end, killed if it has not after `GRACE_NS`,
+/// and waited for.
+fn endGroup(group: i32, name: []const u8) void {
+    // Ended, and its parent with it: a moment until it is collected.
+    if (waitGone(group, 500 * std.time.ns_per_ms)) return;
+    if (cut.load(.seq_cst) == 0) u.print(2, "userland: {s} in the tree ended and left something running there: it is ended too\n", .{name});
+    _ = signalGroup(group, @backingInt(linux.SIG.TERM));
+    _ = signalGroup(group, @backingInt(linux.SIG.CONT));
+    if (waitGone(group, GRACE_NS)) return;
+    _ = signalGroup(group, @backingInt(linux.SIG.KILL));
+    if (waitGone(group, KILLED_NS)) return;
+    u.print(2, "userland: something {s} started in the tree (process group {d}) still runs {d} s after it was killed\n", .{ name, group, KILLED_NS / std.time.ns_per_s });
+}
 
 /// What a program run in the tree is given: Debian's own places, and
 /// no questions asked of anyone (`debootstrap` sets the two `DEB*`).
@@ -688,7 +799,20 @@ const Argv = struct {
 /// Debian's own `dpkg`, run in the tree, installing every package from
 /// the cache again and configuring it, as `debootstrap`'s second stage
 /// (`second_stage_install`): what the head of this file says of step 3.
+///
+/// A signal that would end this program (`CUT_SIGNALS`) ends the step
+/// instead: what runs in the tree is ended and waited for, and the
+/// step's own way out takes the mounts away and puts the guards back,
+/// before anything is said and the program ends.
 fn installWithDpkg(root: i32, root_path: [*:0]const u8, list_text: []const u8, count: usize) Installed {
+    onSignals(onCut);
+    const result = dpkgStep(root, root_path, list_text, count);
+    onSignals(linux.SIG.DFL);
+    const sig = cut.load(.seq_cst);
+    return if (sig != 0) .{ .cut = sig } else result;
+}
+
+fn dpkgStep(root: i32, root_path: [*:0]const u8, list_text: []const u8, count: usize) Installed {
     if (linux.geteuid() != 0) {
         u.print(1, "userland: Debian's packages are unpacked in {s}; left out, as it needs user 0 (chroot, and the mounts in the tree): Debian's own dpkg installing and configuring each of them there\n", .{u.span(root_path)});
         return .left_out;
@@ -777,14 +901,29 @@ fn installWithDpkg(root: i32, root_path: [*:0]const u8, list_text: []const u8, c
 
 /// A program run in the tree: a child that enters it with `chroot`, its
 /// input empty. Whether it ended with status 0 (said, if not).
+///
+/// It is the first of a process group of its own, which everything it
+/// starts is in: the group is what a cut ends (`onCut`), and nothing of
+/// it runs when this returns (`endGroup`), a cut or not. So Ctrl+C at
+/// the terminal reaches this program alone, not dpkg, which would take
+/// it for one script's failure and go on with the next package. The
+/// group is not the terminal's foreground one: its programs write to
+/// the terminal as before, and with SIGTTIN and SIGTTOU ignored a read
+/// from it fails (their input is empty as it is) and a change of its
+/// settings is done, where either would stop them otherwise.
 fn inTree(root_path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) bool {
     const name = u.span(argv[0].?);
+    if (cut.load(.seq_cst) != 0) return false;
     const forked = linux.fork();
     if (linux.errno(forked) != .SUCCESS) {
         u.complain("userland: fork", name, forked);
         return false;
     }
     if (forked == 0) {
+        _ = linux.setpgid(0, 0);
+        onSignals(linux.SIG.DFL);
+        const ign = linux.Sigaction{ .handler = .{ .handler = linux.SIG.IGN }, .mask = std.mem.zeroes(linux.sigset_t), .flags = 0 };
+        for ([_]linux.SIG{ .TTIN, .TTOU }) |sig| _ = linux.sigaction(sig, &ign, null);
         var rc = linux.chroot(root_path);
         if (linux.errno(rc) == .SUCCESS) rc = linux.chdir("/");
         if (linux.errno(rc) != .SUCCESS) {
@@ -800,16 +939,41 @@ fn inTree(root_path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) bool {
         u.complain("userland: in the tree", name, rc);
         linux.exit(127);
     }
+    const pid: i32 = @intCast(forked);
+    // Here as well as in the child: whichever runs first, the group is
+    // there before anything is sent to it.
+    _ = linux.setpgid(pid, pid);
+    tree_group.store(pid, .seq_cst);
+    defer tree_group.store(0, .seq_cst);
     var status: i32 = 0;
+    var cut_at: u64 = 0;
+    var killed = false;
     while (true) {
-        const rc = linux.wait4(@intCast(forked), &status, 0, null);
+        // A cut before the group was known sent it nothing; one after
+        // did (`onCut`), and the wait below returns for either. Once
+        // cut, the wait only looks, so the grace period can run out.
+        const is_cut = cut.load(.seq_cst) != 0;
+        if (is_cut and cut_at == 0) {
+            cut_at = u.nowNs();
+            _ = signalGroup(pid, @backingInt(linux.SIG.TERM));
+            _ = signalGroup(pid, @backingInt(linux.SIG.CONT));
+        }
+        if (is_cut and !killed and u.nowNs() - cut_at > GRACE_NS) {
+            killed = true;
+            _ = signalGroup(pid, @backingInt(linux.SIG.KILL));
+        }
+        const rc = linux.wait4(pid, &status, if (is_cut) linux.W.NOHANG else 0, null);
         if (linux.errno(rc) == .INTR) continue;
         if (linux.errno(rc) != .SUCCESS) {
             u.complain("userland: wait", name, rc);
+            endGroup(pid, name);
             return false;
         }
-        break;
+        if (rc != 0) break;
+        u.sleepNs(20 * std.time.ns_per_ms);
     }
+    endGroup(pid, name);
+    if (cut.load(.seq_cst) != 0) return false;
     const bits: u32 = @bitCast(status);
     if (bits & 0x7f != 0) {
         u.print(2, "userland: {s} in the tree was ended by signal {d}\n", .{ name, bits & 0x7f });

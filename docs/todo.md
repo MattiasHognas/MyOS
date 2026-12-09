@@ -1445,6 +1445,18 @@ Next free id: PROG-33
     pinned snapshot served by the host (the packages kept beside the
     seed and pinned as it is), the scenario fetches the image's own
     list from it, and `tools/seed-debs` goes.
+  - A cut (Ctrl+C) ends `dpkg`'s process group and waits until it is
+    empty. A process a package's script started that left the group
+    (`setsid`) is not found: nothing of the 69 packages does that with
+    `policy-rc.d` in place. Following those too needs the kernel to
+    hand a dead parent's children to `userland`
+    (`PR_SET_CHILD_SUBREAPER`, which MyOS lacks) and a wait for every
+    one of them. Ctrl+Z stops `userland` only, and `dpkg` works on in
+    the background until `fg`.
+  - A ring-3 case for locks on a file opened through the overlay and
+    by its lower layer's name: `/test/flock` runs on tmpfs and on a
+    myfs volume (two opens, and from a `chroot`); through the overlay
+    only the `userland` scenario asks (the second install refused).
   - What `debootstrap` also leaves and this does not: `/etc/fstab` and
     `/etc/hostname` (the kernel stands in for `/etc/resolv.conf`), a
     time zone (`/etc/localtime`; `tzdata` is not among the packages).

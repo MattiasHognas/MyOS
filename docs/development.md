@@ -1491,9 +1491,34 @@ $ reboot
   |---|---|---|
   | the fetch (the network, a wrong package) | the packages fetched and checked, in the cache; nothing unpacked | checks those, fetches the rest |
   | the unpacking | a tree without `var/lib/dpkg/status` | unpacks all of it again, over what is there |
-  | a run of `dpkg` (a script that fails, Ctrl+C, the power) | the tree, with what `dpkg` installed in its database; perhaps the four mounts, `policy-rc.d` and the `start-stop-daemon` that does nothing | takes the mounts as they are, installs the first seven again, lets `dpkg` pass over what is installed and configure what is not, puts the two files back |
+  | a run of `dpkg`: a script that fails | the tree, with what `dpkg` installed in its database; nothing mounted in it, `policy-rc.d` gone and the real `start-stop-daemon` back | installs the first seven again, lets `dpkg` pass over what is installed and configure what is not |
+  | a run of `dpkg`: Ctrl+C, `kill`, the terminal gone (SIGINT, SIGTERM, SIGHUP) | the same, and no process of it: `dpkg` and what it started are ended and waited for before the prompt is back (status 130, 143, 129); the package `dpkg` was at is half done in its database | the same; `dpkg` does that package again |
+  | a run of `dpkg`: the power, SIGKILL to `userland` | the tree as above, perhaps with the four mounts, `policy-rc.d` and the `start-stop-daemon` that does nothing; after SIGKILL, `dpkg` still running until it is done | takes the mounts as they are, and puts the two files back at its end |
   | the sources, the link | Debian installed, not yet the userland | does those two |
   | nothing | the link | says there is nothing to do |
+
+  **Cut off.** `dpkg` ignores SIGINT while it waits for a package's
+  script, takes the script's end for that one package's failure and
+  goes on with the next, so a Ctrl+C that reached it would leave it
+  running after `userland` had ended. Each program run in the tree is
+  therefore the first of a process group of its own, which is not the
+  terminal's foreground group: Ctrl+C reaches `userland` alone. Its
+  handler (there for the `dpkg` step only) sends the group SIGTERM,
+  SIGKILL follows after 5 s, and `userland` waits until `kill` finds
+  no process in the group any more. That covers a process whose
+  parent has ended, which is still in its group; it does not cover
+  one that left the group (`setsid`), which `policy-rc.d` and the
+  `start-stop-daemon` that does nothing keep the scripts from
+  starting. Only then are the mounts taken away and the two files put
+  back. The tree's programs write to the terminal as before; their
+  input is empty, and SIGTTIN and SIGTTOU are ignored in them, so a
+  read from the terminal fails and a change of its settings is done
+  where either would stop a background group.
+
+  **Two at once.** `userland install` holds apt's own lock on the
+  tree's cache (`var/cache/apt/archives/lock`, a record lock) from its
+  start to its end. A second one in the same tree says that another
+  works there and ends with status 1, having done nothing.
 
   Under Debian itself (its `dpkg` at `/usr/bin/dpkg`) it says that
   Debian is the userland already, and does nothing: the volume's own
@@ -1533,10 +1558,11 @@ $ reboot
   `debian` (two
   boots: the install from `snapshot.debian.org`, then Debian with
   `apt-get update` and one package installed, after which 325 MiB are
-  used) takes 88 s; `userland`'s four boots take 50 s with KVM and
-  5 min 32 s under the emulator, where the run that is cut off and the
-  one that goes on are both paid for (in ReleaseFast with KVM: 23 s,
-  `dpkg` in 5.4 s). The first two of them, with three
+  used) takes 88 s; `userland`'s four boots, where the two runs that are cut
+  off and the one that goes on are all paid for, take 59 s with KVM
+  in Debug, and under the emulator 1 min 56 s in ReleaseSafe and
+  1 min 51 s in ReleaseFast (about 3 min with QEMU held to one of the
+  host's CPUs). The first two of them, with three
   tiny packages on the test disk, take 7 s.
 - **The seed's packages as `.deb` files** (`tools/seed-debs`, for the
   scenario `userland` only): CI does not reach Debian's archive, and

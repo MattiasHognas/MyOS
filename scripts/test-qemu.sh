@@ -1619,8 +1619,28 @@ run_scenario() {
             if ! grep -Eq '^MYOS_APT_NET .*[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "$log"; then fail "the network did not come up: $(grep -a -m1 '^MYOS_APT_NET' "$log")"; fi
             expect_line "^userland: [0-9]+ packages fetched \([0-9]+ KiB\) in [0-9.]+ s, [0-9]+ in the cache already$"
             expect_line "^userland: unpacked $seed_packages packages: "
-            # The cut: the command ended by the signal, the tree not the userland.
+            # The two cuts: the command ended with the signal's status,
+            # saying so; at the prompt after each (and at the end) no
+            # process of it is left (`ps` three times, with nothing of
+            # dpkg's and no userland), nothing is mounted in the tree,
+            # the guards against services are gone, the tree not the
+            # userland.
             expect_line '^cut-status 130$'
+            expect_line '^configure-cut-status 130$'
+            local cuts ps_runs
+            cuts=$(grep -c '^userland: cut off (signal 2)\. dpkg and everything it started in the tree were ended first' "$log" || true)
+            ((cuts == 2)) || fail "userland said $cuts times that it was cut off and had ended what it started, not twice"
+            ps_runs=$(grep -Ec '^ *PID +PPID S CMD$' "$log" || true)
+            ((ps_runs == 3)) || fail "ps ran $ps_runs times in the session, not 3"
+            if grep -Eq '^ *[0-9]+ +[0-9]+ [A-Z] .*(dpkg|userland|/var/lib/dpkg|preinst|postinst)' "$log"; then
+                fail "a process of the install was still there at a prompt after it: $(grep -aE -m1 '^ *[0-9]+ +[0-9]+ [A-Z] .*(dpkg|userland|/var/lib/dpkg|preinst|postinst)' "$log")"
+            fi
+            if grep -q 'still runs .* after it was killed' "$log"; then fail "something in the tree outlived SIGKILL: $(grep -a -m1 'still runs' "$log")"; fi
+            if grep -q 'subprocess was interrupted' "$log"; then fail "dpkg saw the Ctrl+C itself (a script of it was interrupted)"; fi
+            expect_line "^ls: cannot access '/var/lib/myos/userlands/debian/usr/sbin/start-stop-daemon.REAL': No such file or directory$"
+            # A second one beside one that runs: refused, nothing done.
+            expect_line '^userland: another `userland install` \(or an apt\) works in this tree now: '
+            expect_line '^beside-status 1$'
             expect_line '^userlands$'
             if grep -q '^userland$' "$log"; then fail "the link was there after the run that was cut off"; fi
             expect_line "^userland: 0 packages fetched \(0 KiB\) in [0-9.]+ s, $seed_packages in the cache already$"
@@ -1631,7 +1651,7 @@ run_scenario() {
             expect_line '^dpkg-status 0$'
             expect_line '^l +\+16 userland -> userlands/debian$'
             expect_line "^ls: cannot access '/usr/bin/dpkg': No such file or directory$"
-            expect_line "^ls: cannot access '/var/lib/myos/userlands/debian/usr/sbin/policy-rc.d': No such file or directory$"
+            (($(grep -c "^ls: cannot access '/var/lib/myos/userlands/debian/usr/sbin/policy-rc.d': No such file or directory$" "$log") == 2)) || fail "policy-rc.d was in the tree after the cut in the configure run, or after the install"
             if grep -q ' /var/lib/myos/userlands/' "$log" && grep -Eq '^[a-z0-9]+ /var/lib/myos/userlands/debian/(proc|sys|dev)' "$log"; then fail "a filesystem is still mounted in the tree after the install"; fi
             expect_line '^userland: Debian is installed in /var/lib/myos/userlands/debian, and /var/lib/myos/userland names it: nothing to do\.'
             expect_line '^again-status 0$'
