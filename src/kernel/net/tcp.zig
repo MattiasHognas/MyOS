@@ -352,6 +352,111 @@ pub fn pickAmong(hash: u64, n: u64) u64 {
     return hash % n;
 }
 
+/// The first and last of the ports given when nobody asked for one
+/// (Linux's `ip_local_port_range`, 32768-60999), to a connection, a
+/// listener and a UDP socket alike.
+pub const PORT_FIRST: u16 = 32768;
+pub const PORT_LAST: u16 = 60999;
+/// How many: 28232, an even number (the walks below go by two).
+pub const PORT_COUNT: u32 = PORT_LAST - PORT_FIRST + 1;
+
+comptime {
+    std.debug.assert(PORT_COUNT % 2 == 0 and PORT_FIRST % 2 == 0);
+}
+
+/// Local ports for connections nobody gave one, chosen as Linux chooses
+/// them (RFC 6056's fourth algorithm, `__inet_hash_connect`): a keyed
+/// hash of our address and the peer's address and port picks a counter
+/// of `moved` and where in the range to start from; the walk goes on from
+/// where the last connection to such a peer stopped. So ports to one peer
+/// come round again only after the whole range, and a four-tuple whose
+/// old connection may still sit out TIME-WAIT at either end is not taken
+/// again soon; and the ports to one peer tell nothing of those to another
+/// (another counter, another start, both behind the key).
+///
+/// Connections take even ports first, `bind` and `listen` odd ones
+/// (`listenPort`; Linux's `inet_csk_find_open_port`), so that the two
+/// seldom meet. Each counter moves on by at least two and by up to 16 at
+/// random (Linux's `get_random_u32_below(8) * 2`), so that a peer who
+/// sees its own ports cannot tell how many connections went elsewhere
+/// through the same counter.
+///
+/// Cost: `SLOTS` counters of two bytes, 32 KiB (Linux keeps 65536 of four
+/// bytes, 256 KiB: `INET_TABLE_PERTURB_SIZE`), and the key.
+pub const LocalPorts = struct {
+    pub const SLOTS = 1 << 14;
+    /// Kept secret: anybody who knows it can tell every peer's ports.
+    key: [16]u8 = @splat(0),
+    /// How far each counter has moved, within the range (`PORT_COUNT`).
+    moved: [SLOTS]u16 = @splat(0),
+
+    /// The keyed hash of the ends a connection's port is chosen for (our
+    /// port is not in it: that is what is chosen).
+    pub fn peerHash(self: *const LocalPorts, local_addr: u32, remote: Endpoint) u64 {
+        var ends: [10]u8 = undefined;
+        std.mem.writeInt(u32, ends[0..4], local_addr, .little);
+        std.mem.writeInt(u32, ends[4..8], remote.addr, .little);
+        std.mem.writeInt(u16, ends[8..10], remote.port, .little);
+        return std.hash.SipHash64(2, 4).toInt(&ends, &self.key);
+    }
+
+    /// A port of ours for a connection from `local_addr` to `remote`:
+    /// the first, from where the walk stopped last time, that `taken`
+    /// (called as `taken(ctx, port)`) does not refuse (a connection of
+    /// those four ends is there, TIME-WAIT too; somebody listens or is
+    /// bound there); even ports first, then odd ones. Null if every port
+    /// of the range is refused (`EADDRNOTAVAIL`). `rand` is any random
+    /// number.
+    pub fn connectPort(self: *LocalPorts, local_addr: u32, remote: Endpoint, ctx: anytype, comptime taken: fn (@TypeOf(ctx), u16) bool, rand: u32) ?u16 {
+        const hash = self.peerHash(local_addr, remote);
+        const slot: usize = @intCast(hash & (SLOTS - 1));
+        var offset: u32 = @intCast((@as(u64, self.moved[slot]) + (hash >> 32)) % PORT_COUNT);
+        offset &= ~@as(u32, 1);
+        for (0..2) |_| {
+            var i: u32 = 0;
+            while (i < PORT_COUNT) : (i += 2) {
+                const port: u16 = @intCast(PORT_FIRST + (offset + i) % PORT_COUNT);
+                if (taken(ctx, port)) continue;
+                const step = @max(i, (rand % 8) * 2) + 2;
+                self.moved[slot] = @intCast((@as(u32, self.moved[slot]) + step) % PORT_COUNT);
+                return port;
+            }
+            offset += 1; // the odd ones
+        }
+        return null;
+    }
+};
+
+/// A port for `bind` or `listen` to port 0 (Linux's
+/// `inet_csk_find_open_port`): from a random place in the range, odd
+/// ports first (connections take even ones first: `LocalPorts`), then
+/// even ones; null if `taken(ctx, port)` refuses them all.
+pub fn listenPort(ctx: anytype, comptime taken: fn (@TypeOf(ctx), u16) bool, rand: u32) ?u16 {
+    var offset: u32 = (rand % PORT_COUNT) | 1;
+    for (0..2) |_| {
+        var i: u32 = 0;
+        while (i < PORT_COUNT) : (i += 2) {
+            const port: u16 = @intCast(PORT_FIRST + (offset + i) % PORT_COUNT);
+            if (!taken(ctx, port)) return port;
+        }
+        offset -= 1; // the even ones
+    }
+    return null;
+}
+
+/// A port for a UDP socket nobody bound (Linux's `udp_lib_get_port`):
+/// from a random place in the range, every port in turn; null if
+/// `taken(ctx, port)` refuses them all.
+pub fn anyPort(ctx: anytype, comptime taken: fn (@TypeOf(ctx), u16) bool, rand: u32) ?u16 {
+    const start = rand % PORT_COUNT;
+    var i: u32 = 0;
+    while (i < PORT_COUNT) : (i += 1) {
+        const port: u16 = @intCast(PORT_FIRST + (start + i) % PORT_COUNT);
+        if (!taken(ctx, port)) return port;
+    }
+    return null;
+}
+
 /// The connection's state, as RFC 9293 names them.
 pub const State = enum {
     closed,

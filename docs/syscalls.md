@@ -337,7 +337,8 @@ Every other number returns `ENOSYS`.
   since boot; the idle time beside it is 0, not kept), `/proc/loadavg`
   (no average is kept: `0.00` three times, then `1/<processes>` and the
   newest process ID) and `/proc/version`, which `uptime`, `top` and
-  `pstree` read. `/proc`, `/sys` and
+  `pstree` read; `/proc/sys/net/ipv4/ip_local_port_range` (below, Local
+  ports). `/proc`, `/sys` and
   `/sys/fs/cgroup` are filesystems mounted at boot, listed in
   `/proc/mounts` as `proc`, `sysfs` and `cgroup2`, and can be mounted
   again anywhere (`mount -t proc`), as a tree entered with `chroot`
@@ -390,6 +391,18 @@ Every other number returns `ENOSYS`.
   `NETLINK_GET_STRICT_CHK` (a dump's filters looked at), `NETLINK_EXT_ACK`
   and `NETLINK_NO_ENOBUFS` are taken; `listen`, `accept` and `shutdown`
   are `EOPNOTSUPP`.
+- **Local ports.** A socket nobody gave a port gets one of 32768-60999
+  (`/proc/sys/net/ipv4/ip_local_port_range`, read only), chosen as Linux
+  chooses: `connect` walks on from where the last connection to the same
+  peer (our address, its address and port) stopped, by 2 to 16, even
+  ports first, from a start and a counter a secret key picks for that
+  peer, so a port comes round to the same peer again only after the
+  whole range, ports to one peer tell nothing of those to another, and
+  four ends that still have a connection (TIME-WAIT too) are passed over;
+  `bind` or `listen` to port 0 takes an odd port at random first; a UDP
+  socket any port at random. `EADDRNOTAVAIL` from `connect` when no port
+  is left for that peer, or when the port the socket was bound to already
+  has a connection to it, as on Linux.
 - **Counts** above `0x7ffff000` are shortened to that, as on Linux.
 - **Limits.** Every process has limits, inherited from the process that
   started it: memory (its program, stack, page tables and kernel stack;

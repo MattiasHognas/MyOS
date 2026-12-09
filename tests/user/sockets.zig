@@ -65,7 +65,13 @@ fn nameIsLoopback(fd: u64) bool {
     var a: abi.SockaddrIn = .{};
     var len: u32 = @sizeOf(abi.SockaddrIn);
     if (lib.syscall(Sys.getsockname, fd, @intFromPtr(&a), @intFromPtr(&len)) != 0) return false;
-    return std.mem.eql(u8, &a.addr, &LOOPBACK) and std.mem.readInt(u16, &a.port, .big) >= 49152;
+    return std.mem.eql(u8, &a.addr, &LOOPBACK) and inRange(std.mem.readInt(u16, &a.port, .big));
+}
+
+/// Whether `port` is one of those given when nobody asked for one
+/// (Linux's `ip_local_port_range`).
+fn inRange(port: u16) bool {
+    return port >= 32768 and port <= 60999;
 }
 
 fn portOf(fd: u64, call: u64) ?u16 {
@@ -191,7 +197,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.listen, listener, 16, 0) == 0, 16);
     expect(option(listener, abi.SOL.SOCKET, abi.SO.ACCEPTCONN) == 1 and option(listener, abi.SOL.SOCKET, abi.SO.TYPE) == SOCK.STREAM, 17);
     const port = portOf(listener, Sys.getsockname) orelse 0;
-    expect(port >= 49152, 18);
+    expect(inRange(port) and port % 2 == 1, 18); // odd: `listen` takes odd ones first, as Linux
     // The port is taken now.
     const second = socket(0);
     expect(bind(second, LOOPBACK, port) == lib.err(.ADDRINUSE), 19);
@@ -451,7 +457,7 @@ fn datagrams() void {
     expect(lib.syscall(Sys.listen, a, 1, 0) == lib.err(.OPNOTSUPP), 102);
     expect(bind(a, LOOPBACK, 0) == 0, 103);
     const port_a = portOf(a, Sys.getsockname) orelse 0;
-    expect(port_a >= 49152, 104);
+    expect(inRange(port_a), 104);
     const taken = datagramSocket(0);
     expect(bind(taken, LOOPBACK, port_a) == lib.err(.ADDRINUSE), 105);
     expect(lib.close(taken) == 0, 106);
@@ -463,7 +469,7 @@ fn datagrams() void {
     expect(sendTo(b, "one", LOOPBACK, port_a) == 3, 110);
     expect(sendTo(b, "second datagram", LOOPBACK, port_a) == 15, 111);
     const port_b = portOf(b, Sys.getsockname) orelse 0;
-    expect(port_b >= 49152 and port_b != port_a, 112);
+    expect(inRange(port_b) and port_b != port_a, 112);
     expect(poll(a, POLL.IN, 5000) == POLL.IN, 113);
     expect(recvFrom(a, &buf, abi.MSG.PEEK, &from) == 3 and from == port_b, 114); // looked at: still there
     expect(recvFrom(a, &buf, 0, &from) == 3 and std.mem.eql(u8, buf[0..3], "one") and from == port_b, 114);

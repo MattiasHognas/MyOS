@@ -1061,6 +1061,18 @@ trees one after the other (`--only`, `--myos-only`, twice each).
   Linux's times in the same run moved as much). To be measured again on
   an idle machine before anything is concluded from them.
 
+**After local ports chosen per peer** (2026-12-09, NET-21; MyOS alone,
+`--only tcp_connect` four times and `--only http_` three times before
+and after, medians in ns with 1, 2 and 4 copies; a keyed hash and the
+walk from the peer's counter in place of a random port):
+- `tcp_connect` 11779–11971 / 19106–19239 / 34217–34989 before,
+  11735–12015 / 19150–19560 / 34150–34947 after: the same.
+- `http_go` 2 and 4 copies 8372–9093 / 11599–12399 before, 8892–9340 /
+  11456–12512 after; with one copy 19096–22283 before and 11845–41990
+  after, the spread that benchmark always has (its fastest calls 7.8–15.4
+  µs before, 7.8–8.0 after). `http_aspnet` 8458–8873 / 10942–12082 /
+  13844–14290 before, 8096–8480 / 11434–11986 / 13496–14217 after.
+
 **What is left** (every gap above 1.5 times is a task in the roadmap;
 the profiles are in `storage-ea27d6a-profile.txt`):
 - **A cached read took the page cache's one lock twice a page** (done

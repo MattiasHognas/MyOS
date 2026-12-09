@@ -3252,3 +3252,157 @@ test "a connection its program let go of does not wait for the peer's end for ev
     var buf: [8]u8 = undefined;
     try expectEqual(@as(usize, 4), e.recv(&buf));
 }
+
+// ---- Local ports chosen for `connect`, `bind` and `listen` (NET-21) ----
+
+/// A set of ports, for `taken`: those refused.
+const PortSet = struct {
+    bits: std.StaticBitSet(65536) = .empty,
+
+    fn taken(self: *const PortSet, port: u16) bool {
+        return self.bits.isSet(port);
+    }
+};
+const no_ports: PortSet = .{};
+
+fn testPorts() tcp.LocalPorts {
+    var lp: tcp.LocalPorts = .{};
+    for (&lp.key, 0..) |*b, i| b.* = @intCast(i * 7 + 3);
+    return lp;
+}
+
+const PEER: tcp.Endpoint = .{ .addr = net.ip(10, 0, 2, 2), .port = 80 };
+const HERE = net.ip(10, 0, 2, 15);
+
+test "connections to one peer: no port again before the range has gone round" {
+    const lp = try testing.allocator.create(tcp.LocalPorts);
+    defer testing.allocator.destroy(lp);
+    lp.* = testPorts();
+    var rng = std.Random.DefaultPrng.init(1);
+    // When each port was last given, and how far the walk had gone.
+    var last: [65536]?u32 = @splat(null);
+    var walked: u64 = 0;
+    var prev: ?u16 = null;
+    for (0..10_000) |n| {
+        const port = lp.connectPort(HERE, PEER, &no_ports, PortSet.taken, rng.random().int(u32)).?;
+        try expect(port >= tcp.PORT_FIRST and port <= tcp.PORT_LAST);
+        try expect(port % 2 == 0); // connections take even ports
+        if (prev) |p| {
+            // On from the last one, by 2 to 16.
+            const step = (@as(u32, port) + tcp.PORT_COUNT - p) % tcp.PORT_COUNT;
+            try expect(step >= 2 and step <= 16 and step % 2 == 0);
+            walked += step;
+        }
+        if (last[port]) |w| try expect(walked - w >= tcp.PORT_COUNT);
+        // (A random port each time, as before, comes again within some
+        // 200 connections: one of 14116 even ones, as birthdays go.)
+        last[port] = @intCast(walked);
+        prev = port;
+        _ = n;
+    }
+    try expect(walked > tcp.PORT_COUNT); // the range went round
+}
+
+test "connections to one peer: at the least, two ports on each time" {
+    var lp = testPorts();
+    const first = lp.connectPort(HERE, PEER, &no_ports, PortSet.taken, 0).?;
+    for (1..20_000) |i| {
+        const port = lp.connectPort(HERE, PEER, &no_ports, PortSet.taken, 0).?;
+        try expectEqual(@as(u32, @intCast((first - tcp.PORT_FIRST + 2 * i) % tcp.PORT_COUNT + tcp.PORT_FIRST)), port);
+    }
+    // The most at random: sixteen.
+    var at = lp.connectPort(HERE, PEER, &no_ports, PortSet.taken, 7).?;
+    for (0..100) |_| {
+        const port = lp.connectPort(HERE, PEER, &no_ports, PortSet.taken, 7).?;
+        try expectEqual((at - tcp.PORT_FIRST + 16) % tcp.PORT_COUNT + tcp.PORT_FIRST, port);
+        at = port;
+    }
+}
+
+test "two peers: ports that tell nothing of each other" {
+    var lp = testPorts();
+    // A peer whose counter is another one.
+    var other: tcp.Endpoint = .{ .addr = PEER.addr, .port = 443 };
+    while (lp.peerHash(HERE, other) % tcp.LocalPorts.SLOTS == lp.peerHash(HERE, PEER) % tcp.LocalPorts.SLOTS) other.port += 1;
+    const a0 = lp.connectPort(HERE, PEER, &no_ports, PortSet.taken, 0).?;
+    const b0 = lp.connectPort(HERE, other, &no_ports, PortSet.taken, 0).?;
+    try expect(a0 != b0);
+    // A thousand to the other peer move the first one's walk not at all:
+    // its next port is the one after its last.
+    for (0..1000) |_| _ = lp.connectPort(HERE, other, &no_ports, PortSet.taken, 0).?;
+    try expectEqual(a0 + 2, lp.connectPort(HERE, PEER, &no_ports, PortSet.taken, 0).?);
+    // Another key (another boot): somewhere else for the same peer.
+    var lp2 = testPorts();
+    lp2.key[0] ^= 1;
+    var fresh = testPorts();
+    try expect(lp2.connectPort(HERE, PEER, &no_ports, PortSet.taken, 0).? != fresh.connectPort(HERE, PEER, &no_ports, PortSet.taken, 0).?);
+    // Another address of ours, or another port of the peer: another start.
+    var lp3 = testPorts();
+    var lp4 = testPorts();
+    try expect(lp3.connectPort(net.ip(127, 0, 0, 1), PEER, &no_ports, PortSet.taken, 0).? != lp4.connectPort(HERE, PEER, &no_ports, PortSet.taken, 0).?);
+}
+
+test "a port whose four ends are taken (TIME-WAIT too) is passed over" {
+    var lp = testPorts();
+    var probe = lp; // where the walk would go
+    const next = probe.connectPort(HERE, PEER, &no_ports, PortSet.taken, 0).?;
+    var set: PortSet = .{};
+    set.bits.set(next); // a connection of those ends sits out TIME-WAIT
+    set.bits.set(next + 2);
+    const got = lp.connectPort(HERE, PEER, &set, PortSet.taken, 0).?;
+    try expectEqual(next + 4, got);
+    // And the walk goes on after it, not back to the ones passed over.
+    try expectEqual(next + 6, lp.connectPort(HERE, PEER, &no_ports, PortSet.taken, 0).?);
+}
+
+test "the range's ends; odd ports when the even ones are gone; none: null (EADDRNOTAVAIL)" {
+    var lp = testPorts();
+    const set = try testing.allocator.create(PortSet);
+    defer testing.allocator.destroy(set);
+    set.* = .{};
+    // Every even port taken: an odd one.
+    var p: u32 = tcp.PORT_FIRST;
+    while (p <= tcp.PORT_LAST) : (p += 2) set.bits.set(p);
+    try expect(lp.connectPort(HERE, PEER, set, PortSet.taken, 0).? % 2 == 1);
+    // Everything but the last port: the last.
+    p = tcp.PORT_FIRST;
+    while (p <= tcp.PORT_LAST) : (p += 1) set.bits.set(p);
+    set.bits.unset(tcp.PORT_LAST);
+    try expectEqual(tcp.PORT_LAST, lp.connectPort(HERE, PEER, set, PortSet.taken, 3).?);
+    try expectEqual(tcp.PORT_LAST, tcp.listenPort(set, PortSet.taken, 12345).?);
+    try expectEqual(tcp.PORT_LAST, tcp.anyPort(set, PortSet.taken, 999).?);
+    // Everything but the first.
+    set.bits.set(tcp.PORT_LAST);
+    set.bits.unset(tcp.PORT_FIRST);
+    try expectEqual(tcp.PORT_FIRST, lp.connectPort(HERE, PEER, set, PortSet.taken, 3).?);
+    try expectEqual(tcp.PORT_FIRST, tcp.listenPort(set, PortSet.taken, 12345).?);
+    try expectEqual(tcp.PORT_FIRST, tcp.anyPort(set, PortSet.taken, 999).?);
+    // Nothing: none, and nothing outside the range was offered.
+    set.bits.set(tcp.PORT_FIRST);
+    try expectEqual(@as(?u16, null), lp.connectPort(HERE, PEER, set, PortSet.taken, 3));
+    try expectEqual(@as(?u16, null), tcp.listenPort(set, PortSet.taken, 12345));
+    try expectEqual(@as(?u16, null), tcp.anyPort(set, PortSet.taken, 999));
+    try expectEqual(@as(u32, 28232), tcp.PORT_COUNT); // Linux's 32768-60999
+}
+
+test "bind and listen to port 0: odd ports at random, even ones once those are gone" {
+    var seen: std.StaticBitSet(65536) = .empty;
+    var rng = std.Random.DefaultPrng.init(7);
+    var distinct: usize = 0;
+    for (0..1000) |_| {
+        const port = tcp.listenPort(&no_ports, PortSet.taken, rng.random().int(u32)).?;
+        try expect(port % 2 == 1 and port >= tcp.PORT_FIRST and port <= tcp.PORT_LAST);
+        if (!seen.isSet(port)) distinct += 1;
+        seen.set(port);
+    }
+    try expect(distinct > 900); // at random, not in order
+    const set = try testing.allocator.create(PortSet);
+    defer testing.allocator.destroy(set);
+    set.* = .{};
+    var p: u32 = tcp.PORT_FIRST + 1;
+    while (p <= tcp.PORT_LAST) : (p += 2) set.bits.set(p);
+    try expect(tcp.listenPort(set, PortSet.taken, 5).? % 2 == 0);
+    // UDP: anywhere in the range.
+    const u = tcp.anyPort(&no_ports, PortSet.taken, 0).?;
+    try expectEqual(tcp.PORT_FIRST, u);
+}

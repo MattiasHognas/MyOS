@@ -24,6 +24,8 @@
 //!   /proc/stat               the machine's counters and what the CPUs did
 //!                           (`top` reads it; nothing keeps CPU time
 //!                           system-wide yet, so the counts are zero)
+//!   /proc/sys/net/ipv4/ip_local_port_range
+//!                           the ports given when nobody asked for one
 //!   /proc/sys/kernel/*       what the kernel tells of itself, as `uname`
 //!                           says it (`sysctl` reads them)
 //!   /proc/net/dev, /proc/net/tcp, /proc/net/tcp6
@@ -108,6 +110,9 @@ pub const File = enum {
     sys_version,
     sys_hostname,
     sys_domainname,
+    /// `/proc/sys/net/ipv4/ip_local_port_range`: the ports given when
+    /// nobody asked for one (`net/tcp.zig`, `LocalPorts`); read only.
+    sys_port_range,
     /// `/proc/net/*`: the network as `ifconfig` and `netstat` read it.
     net_dev,
     net_tcp,
@@ -314,6 +319,9 @@ pub const proc_tree = [_]ProcEntry{
     .{ .path = "/proc/sys/kernel/version", .file = .sys_version },
     .{ .path = "/proc/sys/kernel/hostname", .file = .sys_hostname },
     .{ .path = "/proc/sys/kernel/domainname", .file = .sys_domainname },
+    .{ .path = "/proc/sys/net", .file = null },
+    .{ .path = "/proc/sys/net/ipv4", .file = null },
+    .{ .path = "/proc/sys/net/ipv4/ip_local_port_range", .file = .sys_port_range },
     .{ .path = "/proc/net", .file = null },
     .{ .path = "/proc/net/dev", .file = .net_dev },
     .{ .path = "/proc/net/tcp", .file = .net_tcp },
@@ -608,6 +616,10 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
         .sys_version => return heap.allocator.dupe(u8, "MyOS\n"),
         .sys_hostname => return heap.allocator.dupe(u8, "myos\n"),
         .sys_domainname => return heap.allocator.dupe(u8, "\n"),
+        .sys_port_range => {
+            const tcp = @import("net/packet.zig").tcp;
+            return std.fmt.allocPrint(heap.allocator, "{d}\t{d}\n", .{ tcp.PORT_FIRST, tcp.PORT_LAST });
+        },
         .net_dev => return @import("netlink.zig").procNetDev(heap.allocator),
         .net_tcp => return @import("net/stack.zig").procNetTcp(heap.allocator),
         .net_tcp6 => return heap.allocator.dupe(u8,

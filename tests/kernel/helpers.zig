@@ -7619,11 +7619,11 @@ fn hashChainCases(listener: *kernel_root.kernel.net.stack.Listener, port: u16, l
         alive[i] = true;
         if (stack.tcpEnds(servers[i]).remote.port != ports[i]) return 14;
     }
-    // The same ends again: taken.
+    // The same ends again: no port for them.
     if (stack.tcpOpen(loopback, port, ports[1])) |cn| {
         stack.tcpClose(cn);
         return 15;
-    } else |e| if (e != error.PortTaken) return 16;
+    } else |e| if (e != error.NoPorts) return 16; // (`EADDRNOTAVAIL`, as Linux)
     // Each gets what its own peer sent; then the one in the middle of
     // the chain goes, both its ends, and the others still find theirs.
     for (0..CHAIN) |i| if (!echoTag(clients[i], servers[i], @as(u64, ports[i]) << 8)) return 20;

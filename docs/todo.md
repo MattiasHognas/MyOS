@@ -878,7 +878,7 @@ Next free id: FS-102
 
 ## Networking
 
-Next free id: NET-22
+Next free id: NET-23
 
 *Planned*
 
@@ -908,24 +908,14 @@ Next free id: NET-22
 
 *When needed*
 
-- [ ] **NET-21 The local port of `connect` chosen as Linux chooses it**:
-  `tcpOpen` (`src/kernel/net/stack.zig`) takes a random port of
-  49152-65535 for each connection, so the next connection to the same
-  peer may take the port of the one that just ended. Linux (RFC 6056's
-  fourth algorithm, `__inet_hash_connect`) starts from a keyed hash of
-  the two addresses and the peer's port and moves on from the last port
-  it gave, so ports to one peer come round again only after the whole
-  range. A port taken again matters where the peer still keeps the old
-  connection in TIME-WAIT: QEMU's user networking takes a SYN whose
-  number is within its window of the old connection's for an error and
-  answers it with a reset (`tcp_input.c`, "a SYN in the window"), which
-  `connect` reports as refused; MyOS's initial sequence numbers move on
-  by one every 64 ns, so that is a SYN of the same two ends less than
-  about 4 ms after the old one's. Seen in 28 runs of the
-  `userland` scenario's apt part (2026-12-09): a port taken again 32 and
-  42 ms later, twice, and answered well; one of the things TEST-11 may find to
-  be its cause. Ports as Linux gives them, from its range
-  (`ip_local_port_range`, 32768-60999).
+- [ ] **NET-22 `ip_local_port_range` set, and UDP's error when no port is
+  left**: the range (32768-60999, `tcp.PORT_FIRST`/`PORT_LAST`) is fixed
+  and `/proc/sys/net/ipv4/ip_local_port_range` read only; Linux lets user
+  0 write it (and `ip_local_reserved_ports`, `IP_LOCAL_PORT_RANGE` per
+  socket). A UDP socket that finds no free port says `ENOMEM`; Linux
+  says `EADDRINUSE` to `bind` and `EAGAIN` to a send or `connect` that
+  chose one. *Done when*: a program that writes the range gets ports
+  from it, and the two errors are Linux's (a ring-3 case).
 
 - [ ] **NET-2 Segments found without the stack's lock**: `tcp_connect` still
   waits for it (5 million times in a run, 6.8 s), as every segment finds
@@ -1943,8 +1933,12 @@ Next free id: TEST-14
   fetch (`Debug::pkgAcquire::Worker`), each boot's part of the server's
   log (`served.log`, with a line for a connection that brought no
   request or whose answer could not be sent), and the Debian boot's
-  frames (`net.pcap`) when that boot fails. Then find the cause there
-  (a port taken again into QEMU's TIME-WAIT, NET-21, is one candidate).
+  frames (`net.pcap`) when that boot fails. Then find the cause there.
+  One candidate is closed (2026-12-09, NET-21): a local port taken again
+  to the same peer within its TIME-WAIT, which QEMU's user networking
+  may answer with a reset; `connect` now walks the range per peer as
+  Linux does, so a port comes back to the same peer only after the whole
+  range. If it fails again, that is not why.
 
 - [ ] **TEST-1 Kernel cases that count every timer of the kernel**: `kernelStress`
   (check 7) and `timerChecks` (checks 1, 7, 13, 15, 17) compare

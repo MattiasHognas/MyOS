@@ -779,12 +779,12 @@ pub fn udpClose(u: *Udp) void {
 fn udpBindLocked(u: *Udp, addr: Ip, port: u16) UdpError!void {
     var chosen = port;
     if (port == 0) {
-        var tries: usize = 0;
-        while (true) : (tries += 1) {
-            chosen = @intCast(49152 + (random.below(16384) + tries) % 16384);
-            if (!udpPortUsed(chosen)) break;
-            if (tries >= 16384) return error.NoPorts;
-        }
+        const Used = struct {
+            fn used(_: void, p: u16) bool {
+                return udpPortUsed(p);
+            }
+        };
+        chosen = tcp.anyPort({}, Used.used, random.int(u32)) orelse return error.NoPorts;
     } else if (udpPortUsed(port)) return error.PortTaken;
     u.addr = addr;
     u.port = chosen;
@@ -1636,6 +1636,10 @@ pub const TcpError = error{
     /// Every slot of the table is taken.
     TooMany,
     PortTaken,
+    /// No local port for those ends: every one of the range is taken, or
+    /// the one asked for already has a connection to that peer
+    /// (`EADDRNOTAVAIL`, as Linux).
+    NoPorts,
     /// Nobody listens there (a reset answered the SYN).
     Refused,
     /// The peer reset the connection.
@@ -1803,6 +1807,9 @@ var hash_secret: [16]u8 = @splat(0);
 var tcp_secret: [16]u8 = @splat(0);
 /// The key of the SYN cookies (`tcp.cookie`).
 var cookie_secret: tcp.cookie.Key = @splat(0);
+/// Where the local ports of connections to each peer have got to, and
+/// its key (`tcp.LocalPorts`: 32 KiB).
+var local_ports: tcp.LocalPorts = .{};
 /// Counted, for tests and `/proc` later: SYN cookies sent and taken;
 /// TIME-WAITs cut short for a new connection's slot (`allocConn`) and by
 /// a new SYN of the same two ends (`tcpIn`). Added to atomically.
@@ -1898,6 +1905,7 @@ fn tcpInit() void {
     random.bytes(&tcp_secret);
     random.bytes(&cookie_secret);
     random.bytes(&hash_secret);
+    random.bytes(&local_ports.key);
     tcp_thread = thread.spawn(tcpWorker, null) catch null;
 }
 
@@ -2687,15 +2695,21 @@ pub fn tcpOpen(dst: Ip, port: u16, local_port: u16) TcpError!*Conn {
         const remote: tcp.Endpoint = .{ .addr = dst, .port = port };
         var local: tcp.Endpoint = .{ .addr = if (isLoopback(dst)) packet.ip(127, 0, 0, 1) else address, .port = local_port };
         if (local_port != 0) {
-            if (connExists(local, remote)) return error.PortTaken;
+            // Those four ends have a connection (TIME-WAIT too): as Linux.
+            if (connExists(local, remote)) return error.NoPorts;
         } else {
-            // A port of ours no connection to that peer has: from the range
-            // for such ports, starting somewhere nobody can tell.
-            var tries: usize = 0;
-            while (tries < 16384) : (tries += 1) {
-                local.port = @intCast(49152 + (random.below(16384) + tries) % 16384);
-                if (!connExists(local, remote) and findListener(local.port) == null) break;
-            } else return error.TooMany;
+            // A port of ours no connection to that peer has, nobody
+            // listens on, and none of the last connections to that peer
+            // had (`tcp.LocalPorts`).
+            const Ends = struct {
+                local: tcp.Endpoint,
+                remote: tcp.Endpoint,
+                fn taken(e: *const @This(), p: u16) bool {
+                    return findListener(p) != null or connExists(.{ .addr = e.local.addr, .port = p }, e.remote);
+                }
+            };
+            const ends: Ends = .{ .local = local, .remote = remote };
+            local.port = local_ports.connectPort(local.addr, remote, &ends, Ends.taken, random.int(u32)) orelse return error.NoPorts;
         }
         const cn = try allocConn();
         cn.loopback = loopback;
@@ -3082,15 +3096,18 @@ pub fn tcpRead(cn: *Conn, buf: []u8, ms: u64) TcpError!usize {
     }
 }
 
-/// A port nothing listens on, from the range for ports nobody asked for.
+/// A port nothing listens on, from the range for ports nobody asked for,
+/// odd ones first (`tcp.listenPort`). If every one is taken, one of them
+/// anyway (`listen` then finds it taken).
 pub fn tcpFreePort() u16 {
     const held = lock.acquire();
     defer unlock(held);
-    var tries: usize = 0;
-    while (true) : (tries += 1) {
-        const port: u16 = @intCast(49152 + (random.below(16384) + tries) % 16384);
-        if (findListener(port) == null or tries >= 16384) return port;
-    }
+    const Listeners = struct {
+        fn taken(_: void, p: u16) bool {
+            return findListener(p) != null;
+        }
+    };
+    return tcp.listenPort({}, Listeners.taken, random.int(u32)) orelse tcp.PORT_FIRST + 1;
 }
 
 /// Wait until `cn` has room to write (`.room`) or something to read

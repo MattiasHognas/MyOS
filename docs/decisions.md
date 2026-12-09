@@ -645,6 +645,25 @@ A decision that is changed is changed here too, with the date and why.
   (`tcp_fin_timeout`); a datagram to a neighbour that does not answer ARP
   is reported sent and lost; a socket keeps the name a failed `connect`
   chose.
+- **Local ports as Linux chooses them, with a smaller table** (2026-12-09;
+  NET-21). A port chosen at random for each `connect` came back to the
+  same peer within a second now and then (32 and 42 ms apart, seen in
+  the `userland` scenario's apt), while the peer could still hold the old
+  four ends in TIME-WAIT: QEMU's user networking answers a SYN within the
+  old connection's window with a reset. Now Linux's way (RFC 6056's
+  fourth algorithm, `__inet_hash_connect`): Linux's range, 32768-60999,
+  a keyed hash of our address and the peer's address and port picking a
+  start and a counter, the walk on from the last port by 2 to 16, even
+  ports for `connect` and odd ones first for `bind` and `listen`, and four
+  ends that still have a connection passed over. Compared to Linux the
+  counters are 16384 of two bytes (32 KiB) instead of 65536 of four (256
+  KiB): two peers that share a counter see each other's connections move
+  it, which tells an observer of both only that they share one, and the
+  random part of each step keeps how many from it; a quarter as many
+  counters makes such pairs four times as likely, for an eighth of the
+  memory. A TIME-WAIT of our own is never taken over by `connect` (Linux
+  does so on loopback, `tcp_tw_reuse`, with timestamps a second old): the
+  walk reaches it again only after the whole range.
 
 ## After 0.1.0
 

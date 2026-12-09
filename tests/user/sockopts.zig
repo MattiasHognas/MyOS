@@ -5,7 +5,10 @@
 //!   listener's (with `SO_KEEPALIVE`);
 //! - `listen(fd, n)`: `n` connections wait to be accepted and no more;
 //!   one more comes through once one is accepted; asked for again, the
-//!   queue is longer.
+//!   queue is longer;
+//! - local ports: `ip_local_port_range`, odd ones for `listen`, even ones
+//!   for `connect`, none twice to one peer, and `EADDRNOTAVAIL` for a
+//!   bound port whose four ends are taken.
 //!
 //! (That a quiet connection is probed and a dead one given up is the
 //! kernel's own test, which can make a peer fall silent.)
@@ -129,6 +132,43 @@ pub fn main() noreturn {
     for (more) |fd| expect(lib.close(fd) == 0, 27);
     expect(lib.close(first) == 0 and lib.close(second) == 0 and lib.close(third) == 0 and lib.close(a1) == 0, 28);
     expect(lib.close(small) == 0, 29);
+
+    // --- Local ports (as Linux's `__inet_hash_connect`): the range
+    // `ip_local_port_range` tells; connections to one peer take even
+    // ports, each on from the last, none twice; a port bound to that
+    // already has a connection to the peer is `EADDRNOTAVAIL`.
+    var range: [32]u8 = undefined;
+    const rf = lib.open("/proc/sys/net/ipv4/ip_local_port_range");
+    expect(!lib.isError(rf), 30);
+    const rn = lib.read(rf, &range);
+    expect(rn == 12 and std.mem.eql(u8, range[0..12], "32768\t60999\n"), 31);
+    expect(lib.close(rf) == 0, 32);
+    const peer = listener(64);
+    const peer_port = portOf(peer);
+    expect(peer_port % 2 == 1 and peer_port >= 32768 and peer_port <= 60999, 33); // `listen`: odd
+    var conns: [32]u64 = undefined;
+    var ports: [32]u16 = undefined;
+    for (&conns, &ports, 0..) |*fd, *p, i| {
+        fd.* = connecting(peer_port);
+        expect(opened(fd.*, 5000), 34);
+        p.* = portOf(fd.*);
+        expect(p.* % 2 == 0 and p.* >= 32768 and p.* <= 60999, 35);
+        for (ports[0..i]) |q| expect(q != p.*, 36);
+        const accepted = lib.syscall6(Sys.accept4, peer, 0, 0, 0, 0, 0);
+        expect(!lib.isError(accepted) and lib.close(accepted) == 0, 37);
+    }
+    // Two sockets bound to one port, to the same peer: the second
+    // connection would have the first's four ends.
+    const one = lib.syscall(Sys.socket, AF.INET, SOCK.STREAM, 0);
+    const two = lib.syscall(Sys.socket, AF.INET, SOCK.STREAM, 0);
+    expect(setOption(one, abi.SOL.SOCKET, abi.SO.REUSEADDR, 1) == 0 and setOption(two, abi.SOL.SOCKET, abi.SO.REUSEADDR, 1) == 0, 38);
+    const from = sockaddr(61234); // (outside the range: nobody else has it)
+    expect(lib.syscall(Sys.bind, one, @intFromPtr(&from), @sizeOf(abi.SockaddrIn)) == 0 and lib.syscall(Sys.bind, two, @intFromPtr(&from), @sizeOf(abi.SockaddrIn)) == 0, 39);
+    const to = sockaddr(peer_port);
+    expect(lib.syscall(Sys.connect, one, @intFromPtr(&to), @sizeOf(abi.SockaddrIn)) == 0, 40);
+    expect(lib.syscall(Sys.connect, two, @intFromPtr(&to), @sizeOf(abi.SockaddrIn)) == lib.err(.ADDRNOTAVAIL), 41);
+    for (conns) |fd| expect(lib.close(fd) == 0, 42);
+    expect(lib.close(one) == 0 and lib.close(two) == 0 and lib.close(peer) == 0, 43);
 
     lib.exit(0);
 }

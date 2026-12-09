@@ -620,7 +620,8 @@ own with its interrupt off while there is work, as Linux's NAPI), ARP,
 IPv4 with fragments, ICMP, UDP, DHCP (the lease kept, renewed, and asked
 for again while nobody answers), and a TCP of MyOS's own: SACK with
 RACK and D-SACK, PRR, delayed acknowledgments and Nagle, SYN cookies,
-keepalive, a lock per connection, loopback taken in on the sending CPU.
+keepalive, a lock per connection, loopback taken in on the sending CPU,
+local ports chosen as Linux chooses them (RFC 6056, a walk per peer).
 Sockets: TCP, UDP, ICMP echo, Unix domain (with descriptors passed) and
 route netlink. A process reaches the network only within its grant
 (`myos_net`). Read: `src/kernel/net/stack.zig`, `net/tcp.zig` (the
