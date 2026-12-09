@@ -27,8 +27,34 @@ const MyfsDisk = struct {
     fail: Atomic(bool) = .init(false),
     writes: Atomic(u64) = .init(0),
     flushes: Atomic(u64) = .init(0),
+    /// Writes with Force Unit Access (`fua_ops`), and the number of the
+    /// last of them and of the last flush among all its writes and
+    /// flushes.
+    fua_writes: Atomic(u64) = .init(0),
+    calls: Atomic(u64) = .init(0),
+    last_fua: Atomic(u64) = .init(0),
+    last_flush: Atomic(u64) = .init(0),
 
     const ops: block_device.Ops = .{ .read = read, .write = write, .flush = flush };
+    /// The same disk, writing with Force Unit Access as NVMe does.
+    const fua_ops: block_device.Ops = .{ .read = read, .write = write, .flush = flush, .write_fua = writeFua, .write_pages_fua = writePagesFua };
+
+    fn writeFua(ctx: *anyopaque, lba: u64, count: u32, data: []const u8) block_device.Error!void {
+        const d: *MyfsDisk = @ptrCast(@alignCast(ctx));
+        try write(ctx, lba, count, data);
+        _ = d.fua_writes.fetchAdd(1, .monotonic);
+        d.last_fua.store(d.calls.fetchAdd(1, .monotonic) + 1, .monotonic);
+    }
+
+    fn writePagesFua(ctx: *anyopaque, lba: u64, count: u32, pages: []const *const block_device.Page) block_device.Error!void {
+        const d: *MyfsDisk = @ptrCast(@alignCast(ctx));
+        for (pages, 0..) |p, i| {
+            const k: u32 = @intCast(@min(8, @as(usize, count) - i * 8));
+            try write(ctx, lba + i * 8, k, p[0 .. @as(usize, k) * 512]);
+        }
+        _ = d.fua_writes.fetchAdd(1, .monotonic);
+        d.last_fua.store(d.calls.fetchAdd(1, .monotonic) + 1, .monotonic);
+    }
 
     fn read(ctx: *anyopaque, lba: u64, count: u32, buf: []u8) block_device.Error!void {
         const d: *MyfsDisk = @ptrCast(@alignCast(ctx));
@@ -46,6 +72,7 @@ const MyfsDisk = struct {
         const d: *MyfsDisk = @ptrCast(@alignCast(ctx));
         if (d.fail.load(.monotonic)) return error.Io;
         _ = d.flushes.fetchAdd(1, .monotonic);
+        d.last_flush.store(d.calls.fetchAdd(1, .monotonic) + 1, .monotonic);
     }
 };
 
@@ -572,6 +599,46 @@ pub fn committer() u32 {
     myfsfs.unmount("/mnt") catch {};
     if (r != 0) return r;
     return if (memoryBack(before)) 0 else 99;
+}
+
+/// `fsync` on a disk that writes with Force Unit Access: the file's data
+/// and the tree, one flush, and after it the superblock written with
+/// Force Unit Access, with no second flush (`Volume.commit`, through the
+/// page cache's `syncDurable`).
+pub fn fuaCommit() u32 {
+    const before = helpers.footprint();
+    if (!openDisk(8)) return 1;
+    defer closeDisk();
+    dev.ops = &MyfsDisk.fua_ops;
+    // No commit by the committer in the middle.
+    const ticks = myfsfs.commit_ticks;
+    defer myfsfs.commit_ticks = ticks;
+    myfsfs.setCommitTicks(100 * timer.HZ);
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return 2;
+    const r = fuaCommitMounted();
+    myfsfs.unmount("/mnt") catch {};
+    if (r != 0) return r;
+    return if (memoryBack(before)) 0 else 99;
+}
+
+fn fuaCommitMounted() u32 {
+    if (!put("/mnt/a", "synced")) return 3;
+    const node = vfs.lookup("/mnt/a") orelse return 4;
+    defer vfs.release(&node);
+    for (0..3) |round| {
+        const flushes = disk.flushes.load(.monotonic);
+        const fua = disk.fua_writes.load(.monotonic);
+        if ((vfs.write(&node, 6 + round, "x") catch return 5) != 1) return 5;
+        vfs.sync(&node, false) catch return 6;
+        if (disk.flushes.load(.monotonic) != flushes + 1) return 7;
+        if (disk.fua_writes.load(.monotonic) != fua + 1) return 8;
+        if (disk.last_fua.load(.monotonic) < disk.last_flush.load(.monotonic)) return 9;
+    }
+    // Nothing changed since: nothing written, nothing flushed.
+    const flushes = disk.flushes.load(.monotonic);
+    vfs.sync(&node, false) catch return 10;
+    if (disk.flushes.load(.monotonic) != flushes) return 11;
+    return 0;
 }
 
 fn committerMounted() u32 {

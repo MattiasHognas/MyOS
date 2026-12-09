@@ -2992,6 +2992,30 @@ fn nvmeWrites() TestError!void {
         d.read(scratch_first + most, 1, page_buf[0..512]) catch return error.Failed;
         try check(helpers.isDiskPattern(page_buf[0..512], scratch_first + most, 99));
 
+        // With Force Unit Access: a buffer, and a page, read back, and
+        // sent with the bit where the controller has a write cache (it
+        // also flushes then), with no flush.
+        {
+            try check(d.hasFua());
+            const fua0 = nvme.fua_writes.load(.monotonic);
+            const flush0 = nvme.flushes.load(.monotonic);
+            const w = wbuf[w_page..][0 .. 8 * 512];
+            helpers.diskPattern(w, scratch_first, 77);
+            d.writeFua(scratch_first, 8, w) catch return error.Failed;
+            const r = rbuf[r_page..][0 .. 8 * 512];
+            d.read(scratch_first, 8, r) catch return error.Failed;
+            try check(helpers.isDiskPattern(r, scratch_first, 77));
+            const pg: *[4096]u8 = wbuf[w_page + 4096 ..][0..4096];
+            helpers.diskPattern(pg, scratch_first + 8, 78);
+            d.writePagesFua(scratch_first + 8, 8, &.{pg}) catch return error.Failed;
+            d.read(scratch_first + 8, 8, r) catch return error.Failed;
+            try check(helpers.isDiskPattern(r, scratch_first + 8, 78));
+            try check(nvme.flushes.load(.monotonic) == flush0);
+            d.flush() catch return error.Failed;
+            const cached = nvme.flushes.load(.monotonic) != flush0;
+            try check(nvme.fua_writes.load(.monotonic) == fua0 + (if (cached) @as(u64, 2) else 0));
+        }
+
         // The ends of the disk and of the partitions; 17 blocks up to the
         // disk's last (the backup GPT), across pages, through a list.
         const saved = rbuf[r_page..][0 .. 17 * 512];
@@ -3901,6 +3925,14 @@ fn myfsCommitter() TestError!void {
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
     try expectChecks("myfs committer", myfs_cases.onThread(myfs_cases.committer));
+}
+
+/// `fsync` on a disk with Force Unit Access: one flush, then the
+/// superblock written with it (`myfs_cases.fuaCommit`).
+fn myfsFuaCommit() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("myfs fua commit", myfs_cases.onThread(myfs_cases.fuaCommit));
 }
 
 /// What a crash left on the orphan list is freed by the next mount, by
@@ -5125,6 +5157,7 @@ fn runCases() noreturn {
         .{ .name = "system image: execve of a program with an interpreter and of a script, statx, statfs, openat, an openat that makes a file and a faccessat of a path in a page of a file mapped private, faulted in, through the overlay into a myfs volume and into a directory of one, read cold (ring 3)", .func = systemImageCold },
         .{ .name = "myfs: a file that is read has its pages in the cache: read once, not kept twice, written through, cut, removed", .func = myfsCachedReads },
         .{ .name = "myfs: the committer commits after its time and when much is waiting", .func = myfsCommitter },
+        .{ .name = "myfs: fsync on a disk with Force Unit Access is one flush and the superblock written with it after the flush", .func = myfsFuaCommit },
         .{ .name = "myfs: files left open and nameless by a crash are freed by the next mount, read cold, on the committer's stack", .func = myfsCrashOrphans },
         .{ .name = "myfs: files unlinked while open give their room back at the last close, to statfs and to a write, whether the descriptor only looked the file up or read it", .func = myfsRoomAtClose },
         .{ .name = "myfs: a failing disk: the error sticks to every fsync, and the last commit mounts again", .func = myfsFailing },

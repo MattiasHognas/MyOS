@@ -34,7 +34,9 @@ page and that file differ, the file is right and this page is to be fixed.
   superblocks. A block freed by a commit is not handed out again until that
   commit is on the medium.
 - **A commit** writes the new tree and the free-space map, flushes,
-  writes the superblock, and flushes. **Recovery** is reading the two
+  writes the superblock, and flushes (or, where the device has it,
+  writes the superblock with Force Unit Access instead of the second
+  flush). **Recovery** is reading the two
   superblocks and taking the newer valid one (and freeing what a crash
   left on the orphan list): there is no log to replay and no repair.
 - **`fsync` is a commit** of everything changed. Every operation is part
@@ -345,6 +347,23 @@ The commit of generation `g`:
    index checksums, the counts, its own checksum;
 5. **flush**.
 
+Where the device writes with Force Unit Access (NVMe's FUA bit: a write
+that completes only once it is on the medium, past the device's write
+cache), steps 4 and 5 are one write: the superblock with FUA
+(`Device.writeFua`; through the page cache, `syncDurable`). The flush of
+step 5 had only the superblock to put on the medium, since nothing else
+is written after step 3, and FUA puts it there as the flush would; a
+crash before the write completes finds the superblock there, torn or
+not there, as before. A device without it gets the write and the flush.
+What this saves is one wait for the device's cache: an `fsync` of a
+little appended was a write of the data and the tree, a flush, the
+superblock, a flush (1.14 ms in QEMU over NVMe), and is now the same
+with the last two one request (0.72 ms, where ext4's is 0.67-0.74 ms:
+it journals, flushes and writes its commit block with FUA). It is what
+Linux's file systems do with their last block (`REQ_FUA`: jbd2's commit
+block, btrfs's superblock). The format is the same: a disk written
+either way is read by both.
+
 File data is written as it comes, before the commit, always to blocks
 that no commit on the medium uses. (In the kernel, "as it comes" is when
 a file's pages in the page cache are written back: a `write` goes into
@@ -409,7 +428,8 @@ commit. A failed commit does the same: the error sticks.
 ### `fsync`
 
 `fsync` of one file is a whole commit: the dirty tree nodes, the bitmap
-blocks changed and their index blocks, a superblock, and two flushes. For
+blocks changed and their index blocks, a superblock, and two flushes
+(one, and the superblock with Force Unit Access, on NVMe). For
 one small file written that is a handful of blocks; with much else dirty,
 it is all of it, and every file's pages written and not yet in the
 volume are written back into it first. A log (btrfs's log tree, ZFS's intent log) would make it
@@ -642,7 +662,11 @@ On the host (`tests/host/myfs_test.zig`, `myfs_damage_test.zig`, in
   being made exactly when its superblock got there whole. Seeds 11 to 13,
   120 operations each: about 2300 crash states over about 60 commits; and
   seeds 21 and 22 with the operations for a layer, each of them in a
-  commit swept.
+  commit swept. Seeds 41 to 43 the same on a disk that writes with Force
+  Unit Access: there the states are swept at each flush and at each
+  write with it too (the writes since the last flush there or not, and
+  it there, torn or not), and after it only that write is durable. A
+  commit that left out its first flush is caught there.
 - **Damage**, field by field, with the checksums made right again where
   the point is that the field's own check finds it: each superblock field,
   the free-space map, each node header field, layout, key order and range,

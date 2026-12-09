@@ -200,7 +200,7 @@ fn mainMyfs(args: []const [*:0]const u8) u8 {
     for (events) |e| switch (e) {
         .write => writes += 1,
         .mark => marks += 1,
-        .flush => {},
+        .flush, .durable => {},
     };
     const c = gpa.create(MyfsCheck) catch return 3;
     c.* = .{ .arena = std.heap.ArenaAllocator.init(gpa) };

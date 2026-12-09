@@ -11,7 +11,9 @@
 //! the medium in any order, or not at all, and so could the blocks of one
 //! write (a request of several blocks is not atomic: NVMe promises nothing
 //! across blocks). Each write is one event, so the replay knows which
-//! blocks were one request. Writes may be recorded from several threads
+//! blocks were one request. A write with Force Unit Access
+//! (`Device.writeFua`) is marked so: it is on the medium once recorded,
+//! though the writes before it that no flush followed are not. Writes may be recorded from several threads
 //! at once (the page cache has several requests in flight): the sink
 //! keeps their events apart. No kernel dependencies: the sink (the serial
 //! line in the test kernel) is the caller's.
@@ -33,6 +35,10 @@ pub const Write = struct {
     count: u32,
     data: []const u8 = &.{},
     pages: []const *const blk.Page = &.{},
+    /// Written with Force Unit Access (`Device.writeFua`): on the medium
+    /// once recorded, this write alone (the writes before it that no
+    /// flush followed may still be lost).
+    fua: bool = false,
 
     /// The bytes of block `i` of it (of `block_size` bytes).
     pub fn block(w: Write, i: usize, block_size: u32) []const u8 {
@@ -54,18 +60,20 @@ pub const Recorder = struct {
     events: u64 = 0,
 
     /// The recording device, named `name`, with the inner one's geometry.
-    /// `r` must stay where it is while the device is used.
+    /// `r` must stay where it is while the device is used. It writes with
+    /// Force Unit Access where the inner one does.
     pub fn device(r: *Recorder, name: []const u8) blk.Device {
         return .{
             .name = name,
             .block_size = r.inner.block_size,
             .blocks = r.inner.blocks,
             .ctx = r,
-            .ops = if (r.inner.ops.write != null) &ops else &read_only_ops,
+            .ops = if (r.inner.ops.write == null) &read_only_ops else if (r.inner.hasFua()) &fua_ops else &ops,
         };
     }
 
     const ops: blk.Ops = .{ .read = read, .write = write, .flush = flush, .read_pages = readPages, .write_pages = writePages };
+    const fua_ops: blk.Ops = .{ .read = read, .write = write, .flush = flush, .read_pages = readPages, .write_pages = writePages, .write_fua = writeFua, .write_pages_fua = writePagesFua };
     const read_only_ops: blk.Ops = .{ .read = read, .flush = flush, .read_pages = readPages };
 
     fn read(ctx: *anyopaque, lba: u64, count: u32, buf: []u8) blk.Error!void {
@@ -88,6 +96,18 @@ pub const Recorder = struct {
         const r: *Recorder = @ptrCast(@alignCast(ctx));
         try r.inner.writePages(lba, count, pages);
         r.record(.{ .write = .{ .lba = lba, .count = count, .pages = pages } });
+    }
+
+    fn writeFua(ctx: *anyopaque, lba: u64, count: u32, data: []const u8) blk.Error!void {
+        const r: *Recorder = @ptrCast(@alignCast(ctx));
+        try r.inner.writeFua(lba, count, data);
+        r.record(.{ .write = .{ .lba = lba, .count = count, .data = data, .fua = true } });
+    }
+
+    fn writePagesFua(ctx: *anyopaque, lba: u64, count: u32, pages: []const *const blk.Page) blk.Error!void {
+        const r: *Recorder = @ptrCast(@alignCast(ctx));
+        try r.inner.writePagesFua(lba, count, pages);
+        r.record(.{ .write = .{ .lba = lba, .count = count, .pages = pages, .fua = true } });
     }
 
     fn flush(ctx: *anyopaque) blk.Error!void {

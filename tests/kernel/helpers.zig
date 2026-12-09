@@ -7803,7 +7803,8 @@ var record_line: [64 + 2 * 512]u8 = undefined;
 
 /// Print `event` of a `block.recorder.Recorder` (blocks of 512 bytes) as
 /// lines tagged `tag`: a flush as `F`, a write as `R <blocks>` and a `W
-/// <lba> <hex>` line for each block (`tools/crash-replay/replay.zig`).
+/// <lba> <hex>` line for each block, and after a write with Force Unit
+/// Access a `D` line: it is on the medium (`tools/crash-replay/replay.zig`).
 pub fn printRecord(tag: []const u8, event: kernel_root.kernel.block.recorder.Event) void {
     const serial = kernel_root.drivers.serial;
     record_lock.lock();
@@ -7815,6 +7816,7 @@ pub fn printRecord(tag: []const u8, event: kernel_root.kernel.block.recorder.Eve
             for (0..w.count) |i| {
                 serial.puts(std.fmt.bufPrint(&record_line, "{s} W {d} {x}\n", .{ tag, w.lba + i, w.block(i, 512) }) catch unreachable);
             }
+            if (w.fua) serial.puts(std.fmt.bufPrint(&record_line, "{s} D\n", .{tag}) catch unreachable);
         },
     }
 }

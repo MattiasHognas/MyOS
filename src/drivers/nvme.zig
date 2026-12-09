@@ -290,6 +290,8 @@ var hold_ends_at_reset: bool = false;
 pub const max_io_queues = cmd.MAX_IO_QUEUES;
 /// Flush commands sent.
 pub var flushes: std.atomic.Value(u64) = .init(0);
+/// Writes sent with Force Unit Access (`writeFua`, `writePagesFua`).
+pub var fua_writes: std.atomic.Value(u64) = .init(0);
 /// Commands sent again (`nvme_cmd.decide`), Abort commands sent,
 /// controller resets, and requests failed (each counted once, with the
 /// error its caller got).
@@ -1069,7 +1071,8 @@ const KernelPages = struct {
     }
 };
 
-const Op = enum { read, write };
+/// A read, a write, or a write with Force Unit Access.
+const Op = enum { read, write, write_fua };
 
 /// Read `count` sectors starting at `lba` from namespace 1 into `buf`,
 /// which is exactly `count * sector_size` bytes of kernel memory; at most
@@ -1083,6 +1086,15 @@ pub fn read(lba: u64, count: u32, buf: []u8) Error!void {
 /// controller's write cache until `flush`.
 pub fn write(lba: u64, count: u32, data: []const u8) Error!void {
     return transfer(.write, lba, count, @intFromPtr(data.ptr), data.len);
+}
+
+/// `write`, on the medium when it returns: with Force Unit Access where
+/// the controller has a volatile write cache (without one, every write
+/// is). Only this write: what was written before and not flushed may
+/// still be in the cache.
+pub fn writeFua(lba: u64, count: u32, data: []const u8) Error!void {
+    if (volatile_cache) _ = fua_writes.fetchAdd(1, .monotonic);
+    return transfer(.write_fua, lba, count, @intFromPtr(data.ptr), data.len);
 }
 
 /// Return when everything written is on the medium: a Flush command, if
@@ -1112,7 +1124,9 @@ fn rw(op: Op, lba: u64, count: u32, prp1: u64, prp2: u64) cmd.Sqe {
         .prp2 = prp2,
         .cdw10 = @truncate(lba),
         .cdw11 = @truncate(lba >> 32),
-        .cdw12 = count - 1, // zero-based
+        // Zero-based; Force Unit Access only where there is a cache to
+        // pass (without one, every write is on the medium when it ends).
+        .cdw12 = (count - 1) | (if (op == .write_fua and volatile_cache) cmd.io.fua else 0),
     };
 }
 
@@ -1141,6 +1155,12 @@ pub fn readPages(lba: u64, count: u32, pages: []const *[cmd.PAGE]u8) Error!void 
 /// Write `count` sectors to `lba` from `pages`, as `readPages`.
 pub fn writePages(lba: u64, count: u32, pages: []const *const [cmd.PAGE]u8) Error!void {
     return transferPages(.write, lba, count, pages);
+}
+
+/// `writePages`, on the medium when it returns, as `writeFua`.
+pub fn writePagesFua(lba: u64, count: u32, pages: []const *const [cmd.PAGE]u8) Error!void {
+    if (volatile_cache) _ = fua_writes.fetchAdd(1, .monotonic);
+    return transferPages(.write_fua, lba, count, pages);
 }
 
 /// The pages of a `readPages` or `writePages`, as `nvme_cmd.buildPrps`
@@ -1528,7 +1548,7 @@ fn bounced(op: Op, lba: u64, count: u32, addr: usize, len: usize) Error!void {
         const n = @min(count - done, per);
         const bytes = @as(usize, n) * sector_size;
         const at: [*]u8 = @ptrFromInt(addr + @as(usize, done) * sector_size);
-        if (op == .write) @memcpy(bounce[0..bytes], at[0..bytes]);
+        if (op != .read) @memcpy(bounce[0..bytes], at[0..bytes]);
         _ = try execute(.io, rw(op, lba + done, n, page, 0));
         if (op == .read) @memcpy(at[0..bytes], bounce[0..bytes]);
         done += n;

@@ -35,18 +35,22 @@ pub const Partition = struct {
             .block_size = p.disk.block_size,
             .blocks = p.blocks,
             .ctx = p,
-            .ops = if (p.disk.ops.write != null) &ops else &read_only_ops,
+            .ops = if (p.disk.ops.write == null) &read_only_ops else if (p.disk.hasFua()) &fua_ops else &ops,
         };
     }
 
     /// The disk `d` is a partition of, if it is a partition's device.
     pub fn diskOf(d: *const blk.Device) ?*const blk.Device {
-        if (d.ops != &ops and d.ops != &read_only_ops) return null;
+        if (d.ops != &ops and d.ops != &fua_ops and d.ops != &read_only_ops) return null;
         const p: *const Partition = @ptrCast(@alignCast(d.ctx));
         return p.disk;
     }
 
     const ops: blk.Ops = .{ .read = read, .write = write, .flush = flush, .read_pages = readPages, .write_pages = writePages, .start_pages = startPages };
+    /// On a disk that writes with Force Unit Access itself, so does the
+    /// partition (on one that does not, `Device.writeFua` is its write
+    /// and flush).
+    const fua_ops: blk.Ops = .{ .read = read, .write = write, .flush = flush, .read_pages = readPages, .write_pages = writePages, .start_pages = startPages, .write_fua = writeFua, .write_pages_fua = writePagesFua };
     const read_only_ops: blk.Ops = .{ .read = read, .flush = flush, .read_pages = readPages, .start_pages = startPages };
 
     /// (The disk says if it cannot: `Device.startPages`.)
@@ -81,6 +85,16 @@ pub const Partition = struct {
     fn writePages(ctx: *anyopaque, lba: u64, count: u32, pages: []const *const blk.Page) blk.Error!void {
         const p: *const Partition = @ptrCast(@alignCast(ctx));
         return p.disk.writePages(try p.toDisk(lba, count), count, pages);
+    }
+
+    fn writeFua(ctx: *anyopaque, lba: u64, count: u32, data: []const u8) blk.Error!void {
+        const p: *const Partition = @ptrCast(@alignCast(ctx));
+        return p.disk.writeFua(try p.toDisk(lba, count), count, data);
+    }
+
+    fn writePagesFua(ctx: *anyopaque, lba: u64, count: u32, pages: []const *const blk.Page) blk.Error!void {
+        const p: *const Partition = @ptrCast(@alignCast(ctx));
+        return p.disk.writePagesFua(try p.toDisk(lba, count), count, pages);
     }
 
     /// A partition has no cache: flushing it flushes its disk.

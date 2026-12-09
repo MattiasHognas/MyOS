@@ -22,7 +22,7 @@ needed*.
 - A file is an object, not its path (FS-52)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
-- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-7, FS-2, FS-54, FS-55, FS-56, FS-57, FS-58)
+- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-102, FS-2, FS-54, FS-55, FS-56, FS-57, FS-58)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-17, NET-19)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
 - The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17, PROG-5)
@@ -211,7 +211,7 @@ Next free id: IO-20
 
 ## Storage and filesystems
 
-Next free id: FS-102
+Next free id: FS-103
 
 *Planned*
 
@@ -398,28 +398,39 @@ Next free id: FS-102
   one directory joins). Each file also has an object from its first
   `write`, the volume letting one of its 1024 go for each new one past
   that (written back by a syncer).
-  - Placed 2026-12-07 with FS-7, after `apt` runs: `dpkg` unpacking a
-    package is this, many small files made at once.
+  - Placed 2026-12-07 with FS-7 (done 2026-12-09), after `apt` runs:
+    `dpkg` unpacking a package is this, many small files made at once.
   - *Needs* PROG-1 (an install to measure). *Done when*:
     `native_create` and `native_unlink` are within twice Linux's with
-    1, 2 and 4 copies, and the install measured for FS-7 is too.
-- [ ] **FS-7 myfs's `fsync` as fast as ext4's**: `native_fsync_append` (512
-  bytes appended and synced) 1.46–1.49 ms against ext4's 0.85–0.87 ms
-  (1.7 times), and 2.9 ms against 1.9 ms with 4 threads (1.5 times;
-  2026-12-01; on 2026-11-30 2.0–2.2 and 2.4–2.8 times). The time was the
-  disk's on 2026-11-30 (not profiled again): a commit writes the data
-  and the changed tree, flushes, writes the superblock and flushes
-  again, and several threads' commits go one after another. To do: the
-  commit's writes in flight together, the superblock with FUA instead of
-  a second flush where the device has it, and commits of several
-  threads joined (group commit). (myfs commits the whole volume and
-  copies data on write; ext4 journals metadata only.)
-  - Decided 2026-12-07: planned. `dpkg` syncs what it unpacks, so an
-    install of thousands of files is as slow as an `fsync` is. Measure
-    first: the same packages installed on MyOS and on Debian over ext4
-    in the same QEMU, and where the time goes.
-  - *Needs* PROG-1. *Done when*: that install takes at most twice
-    Debian's time, and `native_fsync_append` is within 1.5 times ext4's.
+    1, 2 and 4 copies, and the install measured for FS-102 is too.
+- [ ] **FS-102 An install of Debian within twice Linux's time**: the 69
+  packages of `userland install debian` take dpkg 5.1–5.5 s on myfs
+  (ReleaseSafe, the userland scenario's install alone) and 2.50–2.54 s
+  on Linux 7.3.8 over ext4 in the same QEMU, the same `userland`
+  program installing them (2.0 to 2.2 times; 2.8 before FS-7's
+  superblock with FUA made an `fsync` as fast as ext4's: 2026-12-09,
+  `docs/development.md`). What is left is not the `fsync`s: of the 5.8 s,
+  2.1 s are dpkg's `fsync`s one after another (0.8 ms each, ext4's
+  about the same), and 2.7 s are gaps of 5 ms and more between flushes
+  (0.8 s on Linux), in processes started and run (1812 `execve`s, 0.22
+  ms each on average over 28 timed; 138 `vfork`s, dash's, of which
+  `/proc/syscalls` timed one, 11 ms: a `vfork` returns when the child
+  has run its `execve`, so that is one child's `execve` and not an
+  average; possibly the same ground as `execve` reading the whole file
+  to check it, IO-19) and in changes (`rename` 0.37 ms, `link` 0.23,
+  `unlink` 0.15, `rmdir` 0.11 on average, against a few µs in
+  `native_create`'s and `native_unlink`'s loops). First where the
+  install's `execve`s and `rename`s spend that (a profile of the run:
+  `/proc/profile` had too few samples of it, `/proc/syscalls` times one
+  call in 64), then what it says.
+  - The measuring: `scripts/test-qemu.sh userland` with the dpkg
+    session cut to the install, and the same tree on Linux: an ext4
+    image made with the cached `.deb` files, an initramfs with the
+    `userland` program and a static init that mounts it and runs the
+    install. Both images on the same host filesystem (on tmpfs Linux's
+    takes 1.6 s, not 2.5: its flushes are the host's too).
+  - *Needs* nothing. *Done when*: that install takes at most twice
+    Linux's time, measured as above.
 
 - [ ] **FS-3 A and B partitions for the system image**: boot from the one
   marked active; an update writes the other with `tools/mkerofs`'s image
@@ -804,7 +815,7 @@ Next free id: FS-102
   writes back on its own), and with `WAIT_AFTER` it is a data sync of
   the whole file, not of the range. Starting the write-back of one
   object without waiting, and a sync of a range, in the page cache;
-  with FS-7, when an install's time is measured.
+  with FS-102, when an install's time is looked into.
 - [ ] **FS-72 Extended attributes**: the twelve calls are there and say
   there are none (`listxattr` 0, the others `EOPNOTSUPP`), which is
   what `tar`, `cp -a`, `ls -l` and dpkg accept. Kept on myfs (an item
@@ -1672,7 +1683,7 @@ Next free id: PROG-37
     is the Debug run alone (in the release runs, under the emulator,
     the install after the removal is of three tiny packages): there
     too once an install under the emulator takes seconds, not minutes
-    (FS-7).
+    (FS-102).
   - Only `debian` is known to it, as to `install` (PROG-21).
   - When one of them is met.
 - [ ] **PROG-21 A second userland to install**: another distribution's

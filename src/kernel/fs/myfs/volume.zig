@@ -11,6 +11,9 @@
 //!   4. write superblock `g % 2`, which holds the new root and its
 //!      checksum, the map's index checksums and its own checksum;
 //!   5. flush.
+//! Steps 4 and 5 are one write with Force Unit Access where the device
+//! has it (`Device.writeFua`): on the medium when it returns, as the
+//! write and the flush would leave it.
 //! File data was written to new blocks as it came (before 3). Until step
 //! 4 is on the medium the newest valid superblock is that of `g - 1`, and
 //! nothing it reaches was written over; after it, `g`'s.
@@ -564,8 +567,12 @@ pub const Volume = struct {
         sb.used_blocks = v.space.used;
         @memcpy(sb.index_csums[0..csums.len], csums);
         sb.encode(v.buf);
-        try v.writeBlock(format.SB_BLOCK[slot], v.buf);
-        v.dev.flush() catch return error.Io;
+        // Steps 4 and 5 in one where the device can: the superblock
+        // written with Force Unit Access, on the medium when the write
+        // returns (`Device.writeFua`; else a write and a flush, as
+        // before). It is the only write after the flush above, so it is
+        // all that the second flush had to put on the medium.
+        v.dev.writeFua(format.SB_BLOCK[slot] * v.per_block, v.per_block, v.buf) catch return error.Io;
         // Field by field: readers may be reading the rest meanwhile.
         v.sb.generation = sb.generation;
         v.sb.slot = sb.slot;

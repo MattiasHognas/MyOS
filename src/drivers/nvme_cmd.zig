@@ -85,6 +85,10 @@ pub const io = struct {
     pub const flush: u8 = 0x00;
     pub const write: u8 = 0x01;
     pub const read: u8 = 0x02;
+    /// A read's or write's Force Unit Access (bit 30 of CDW12): a write
+    /// completes only once its data is on the medium, past any volatile
+    /// write cache (NVMe base specification, Write command).
+    pub const fua: u32 = 1 << 30;
 };
 
 // ---------------------------------------------------------------- status

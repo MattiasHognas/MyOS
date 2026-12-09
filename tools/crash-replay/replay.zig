@@ -19,7 +19,10 @@
 //! and each request of several blocks torn from the other end (every
 //! suffix of it, with the rest of the epoch there or not: the end of a
 //! request landed, its start not). Each state is given to a check with
-//! the durable image beside it.
+//! the durable image beside it. A write with Force Unit Access (`D` after
+//! its request) ends an epoch too, but makes only itself durable: the
+//! writes before it that no flush followed are carried into the next
+//! epoch, still there or not.
 //!
 //! No dependencies beyond the standard library; tested on the host
 //! (`tests/host/crash_replay_test.zig`).
@@ -32,10 +35,12 @@ pub const BLOCK = 512;
 /// same number, and are next to each other in the record).
 pub const Unit = struct { lba: u64, data: *const [BLOCK]u8, req: u32 = 0 };
 
-/// A run's events: a block written, a flush returned, and a mark the
-/// program printed (`S <name>`: that an `fsync` of its had returned, so
-/// that the check knows from where on its promise holds).
-pub const Event = union(enum) { write: Unit, flush, mark: []const u8 };
+/// A run's events: a block written, a flush returned, a write with Force
+/// Unit Access returned (`durable`: the request of the writes just before
+/// it is on the medium, and nothing else that was not already), and a
+/// mark the program printed (`S <name>`: that an `fsync` of its had
+/// returned, so that the check knows from where on its promise holds).
+pub const Event = union(enum) { write: Unit, flush, durable, mark: []const u8 };
 
 /// Epochs this long or shorter are tried in every subset: 2^12 states.
 pub const MAX_SUBSET = 12;
@@ -44,7 +49,8 @@ pub const ParseError = error{ BadLine, OutOfMemory, NoRecord };
 
 /// The events of the `MYOS_REC` lines in `log` between `MYOS_REC BEGIN`
 /// and `MYOS_REC END`: `MYOS_REC W <lba> <block in hex>`, `MYOS_REC F`,
-/// and `MYOS_REC R <blocks>`, which makes the next `<blocks>` `W` lines
+/// `MYOS_REC D` (after the lines of a request written with Force Unit
+/// Access), and `MYOS_REC R <blocks>`, which makes the next `<blocks>` `W` lines
 /// one request (a `W` line outside one is a request of its own). The data
 /// is kept in `arena`.
 pub fn parse(arena: std.mem.Allocator, log: []const u8) ParseError![]Event {
@@ -76,6 +82,12 @@ pub fn parseTagged(arena: std.mem.Allocator, log: []const u8, tag: []const u8) P
         if (std.mem.eql(u8, rest, "F")) {
             if (left != 0) return error.BadLine; // a request cut short
             try events.append(arena, .flush);
+            continue;
+        }
+        if (std.mem.eql(u8, rest, "D")) {
+            // After a request's lines, whole, and only after a write.
+            if (left != 0 or events.items.len == 0 or events.items[events.items.len - 1] != .write) return error.BadLine;
+            try events.append(arena, .durable);
             continue;
         }
         if (std.mem.startsWith(u8, rest, "R ")) {
@@ -143,25 +155,55 @@ pub fn exploreMarked(gpa: std.mem.Allocator, base: []u8, events: []const Event, 
     defer gpa.free(state);
     const durable = base;
     var r: Result = .{};
-    var start: usize = 0;
+    // The writes not yet known to be on the medium: since the last flush,
+    // less those written with Force Unit Access.
+    var units: std.ArrayList(Unit) = .empty;
+    defer units.deinit(gpa);
     var i: usize = 0;
     while (i <= events.len) : (i += 1) {
-        if (i < events.len and events[i] != .flush) continue;
-        // The writes of events[start..i]: one epoch.
-        var units: std.ArrayList(Unit) = .empty;
-        defer units.deinit(gpa);
-        for (events[start..i]) |e| switch (e) {
-            .write => |w| try units.append(gpa, w),
-            .mark => |name| if (on_mark) |f| f(ctx, name),
-            .flush => unreachable,
-        };
-        for (units.items) |u| if ((u.lba + 1) * BLOCK > base.len) return error.OutOfRange;
+        const e: Event = if (i < events.len) events[i] else .flush;
+        switch (e) {
+            .write => |w| {
+                if ((w.lba + 1) * BLOCK > base.len) return error.OutOfRange;
+                try units.append(gpa, w);
+                continue;
+            },
+            .mark => |name| {
+                if (on_mark) |f| f(ctx, name);
+                continue;
+            },
+            .flush, .durable => {},
+        }
+        // An epoch ends: every state up to here, with what is not yet on
+        // the medium there or not.
         try tryEpoch(gpa, &r, state, durable, units.items, ctx, check);
-        // The epoch is durable now.
-        for (units.items) |u| @memcpy(durable[@intCast(u.lba * BLOCK)..][0..BLOCK], u.data);
-        @memcpy(state, durable); // (only its blocks differ; small images in tests)
         r.epochs += 1;
-        start = i + 1;
+        if (e == .flush) {
+            // All of it is on the medium now.
+            for (units.items) |u| @memcpy(durable[@intCast(u.lba * BLOCK)..][0..BLOCK], u.data);
+            units.clearRetainingCapacity();
+        } else {
+            // Only the request just written: on the medium, and out of the
+            // writes still in question (with any earlier write of the same
+            // blocks, which it is over). The rest carry on into the next
+            // epoch, still there or not.
+            const req = units.items[units.items.len - 1].req;
+            var first = units.items.len - 1;
+            while (first > 0 and units.items[first - 1].req == req) first -= 1;
+            const done = units.items[first..];
+            for (done) |u| @memcpy(durable[@intCast(u.lba * BLOCK)..][0..BLOCK], u.data);
+            var keep: usize = 0;
+            for (units.items[0..first]) |u| {
+                const over = for (done) |d| {
+                    if (d.lba == u.lba) break true;
+                } else false;
+                if (over) continue;
+                units.items[keep] = u;
+                keep += 1;
+            }
+            units.shrinkRetainingCapacity(keep);
+        }
+        @memcpy(state, durable); // (only its blocks differ; small images in tests)
     }
     return r;
 }
