@@ -1059,15 +1059,19 @@ pub const Volume = struct {
         d.mtime = v.now;
         d.ctime = v.now;
         try v.putInode(dir, d);
-        if (!e.whiteout) try v.dropLink(e.ino, i);
+        if (!e.whiteout and try v.dropLink(e.ino, i)) try v.removeInode(e.ino, i);
     }
 
-    /// One name less for `ino`: the file goes when it was the last.
-    fn dropLink(v: *Volume, ino: u64, i: *Inode) Error!void {
+    /// One name less for `ino`. True if it was the last and the file is
+    /// not open: the caller removes it (`removeInode`), from its own
+    /// frame, since freeing a file's blocks goes deep (nodes of the tree
+    /// are merged, their neighbours read) and this has returned by then.
+    fn dropLink(v: *Volume, ino: u64, i: *Inode) Error!bool {
         if (i.nlink > 1) {
             i.nlink -= 1;
             i.ctime = v.now;
-            return v.putInode(ino, i);
+            try v.putInode(ino, i);
+            return false;
         }
         if (v.keep_open) |k| {
             if (k.is_open(k.ctx, ino)) {
@@ -1078,10 +1082,10 @@ pub const Volume = struct {
                 try v.putInode(ino, i);
                 v.sb.ro_compat |= format.RO_COMPAT_ORPHANS;
                 try v.tree.put(orphanKey(ino), &.{});
-                return;
+                return false;
             }
         }
-        try v.removeInode(ino, i);
+        return true;
     }
 
     /// Remove the inode `ino` (`i`) and its data.
@@ -1231,7 +1235,7 @@ pub const Volume = struct {
     noinline fn dropName(v: *Volume, ino: u64) Error!void {
         var i: Inode = undefined;
         try v.getInode(ino, &i);
-        try v.dropLink(ino, &i);
+        if (try v.dropLink(ino, &i)) try v.removeInode(ino, &i);
     }
 
     /// Every entry of directory `dir` removed (whiteouts: `checkCover`
@@ -1383,7 +1387,26 @@ pub const Volume = struct {
         return v.renameFlags(old_dir, old_name, new_dir, new_name, true);
     }
 
+    /// What a rename found: the entry moved, what is at the new name, and
+    /// the place the new entry goes to.
+    const RenamePlan = struct { src: Found, dst: ?Found, pos: u64 };
+
+    /// In three steps, each returned before the next: what there is to do
+    /// (`renamePlan`), the names changed (`renameInner`), and the file
+    /// that was at the new name removed if that was its last name
+    /// (`removeReplaced`). The last frees a file's blocks, which merges
+    /// nodes of the tree and reads their neighbours: the deepest a change
+    /// goes, so it starts from this frame and not from under the others.
     fn renameFlags(v: *Volume, old_dir: u64, old_name: []const u8, new_dir: u64, new_name: []const u8, leave: bool) Error!void {
+        var plan: RenamePlan = undefined;
+        if (!try v.renamePlan(old_dir, old_name, new_dir, new_name, &plan)) return;
+        const remove = v.renameInner(old_dir, &plan, old_name, new_dir, new_name, leave) catch |e| return v.fail(e);
+        if (remove) v.removeReplaced(plan.dst.?.ino) catch |e| return v.fail(e);
+    }
+
+    /// For `renameFlags`: the checks, the room reserved, and what was
+    /// found into `plan`. False if there is nothing to do.
+    fn renamePlan(v: *Volume, old_dir: u64, old_name: []const u8, new_dir: u64, new_name: []const u8, plan: *RenamePlan) Error!bool {
         try v.writable();
         try v.mustBeDir(old_dir);
         try v.mustBeDir(new_dir);
@@ -1396,16 +1419,16 @@ pub const Volume = struct {
         var extra: u64 = 0;
         if (dst) |t| {
             // The same name, or two names of one file: nothing to do.
-            if (old_dir == new_dir and t.pos == src.pos) return;
-            if (!t.whiteout and t.ino == src.ino) return;
+            if (old_dir == new_dir and t.pos == src.pos) return false;
+            if (!t.whiteout and t.ino == src.ino) return false;
             extra = try v.replaceable(t, is_dir);
         }
         // A directory moved in where nothing (or only a whiteout) was is a
         // link more for its new parent.
         if (is_dir and old_dir != new_dir and (dst == null or dst.?.whiteout)) try v.mayGainLink(new_dir);
         try v.reserve(10, extra, dst != null);
-        const pos = if (dst) |t| t.pos else try v.freePos(new_dir, new_name);
-        v.renameInner(old_dir, src, old_name, new_dir, new_name, pos, dst, leave) catch |e| return v.fail(e);
+        plan.* = .{ .src = src, .dst = dst, .pos = if (dst) |t| t.pos else try v.freePos(new_dir, new_name) };
+        return true;
     }
 
     /// Whether what `t` names may be replaced by a rename of a directory
@@ -1432,36 +1455,50 @@ pub const Volume = struct {
     /// The rename's changes, each step a function of its own so that
     /// their inodes are not all in one frame (a kernel stack has little
     /// room under a system call).
-    fn renameInner(v: *Volume, old_dir: u64, src: Found, old_name: []const u8, new_dir: u64, new_name: []const u8, pos: u64, dst: ?Found, leave: bool) Error!void {
+    /// True if the file that was at the new name is left for the caller
+    /// to remove (`dropReplaced`).
+    fn renameInner(v: *Volume, old_dir: u64, plan: *const RenamePlan, old_name: []const u8, new_dir: u64, new_name: []const u8, leave: bool) Error!bool {
+        const src = &plan.src;
         const is_dir = src.type == .directory;
         // What was at the new name goes.
-        if (dst) |t| try v.dropReplaced(t, new_dir);
+        const remove = if (plan.dst) |*t| try v.dropReplaced(t, new_dir) else false;
         // The old name goes, or becomes a whiteout in its place.
         if (leave)
             try v.putWhiteout(old_dir, src.pos, old_name)
         else
             try v.deleteItem(.{ .ino = old_dir, .kind = @backingInt(Kind.dirent), .off = src.pos });
-        try v.putFound(new_dir, pos, src, new_name);
+        try v.putFound(new_dir, plan.pos, src.*, new_name);
         if (!src.whiteout) try v.movedInode(src.ino, if (is_dir) new_dir else null);
         const moves_dir = is_dir and old_dir != new_dir;
         try v.dirChanged(old_dir, if (leave) 0 else -1, if (moves_dir) -1 else 0);
-        try v.dirChanged(new_dir, if (dst == null) 1 else 0, if (moves_dir) 1 else 0);
+        try v.dirChanged(new_dir, if (plan.dst == null) 1 else 0, if (moves_dir) 1 else 0);
+        return remove;
     }
 
     /// What a rename replaces goes: a whiteout (only its entry, which the
     /// new one takes the place of), an empty directory, or one name of a
     /// file (the file with it if it was the last).
-    noinline fn dropReplaced(v: *Volume, t: Found, new_dir: u64) Error!void {
+    /// True if the file is to be removed by the caller, as `dropLink`
+    /// says.
+    noinline fn dropReplaced(v: *Volume, t: *const Found, new_dir: u64) Error!bool {
         var ti: Inode = undefined;
-        if (t.whiteout) return;
+        if (t.whiteout) return false;
         if (t.type == .directory) {
             try v.deleteInode(t.ino);
             v.inodes -= 1;
             try v.dirChanged(new_dir, 0, -1);
-        } else {
-            try v.getInode(t.ino, &ti);
-            try v.dropLink(t.ino, &ti);
+            return false;
         }
+        try v.getInode(t.ino, &ti);
+        return v.dropLink(t.ino, &ti);
+    }
+
+    /// The file a rename replaced, which `dropReplaced` left to its
+    /// caller, removed with its data.
+    fn removeReplaced(v: *Volume, ino: u64) Error!void {
+        var ti: Inode = undefined;
+        try v.getInode(ino, &ti);
+        try v.removeInode(ino, &ti);
     }
 
     /// The inode renamed: changed now, and a directory's parent is
@@ -1721,24 +1758,44 @@ pub const Volume = struct {
     fn dropBlocksFrom(v: *Volume, ino: u64, i: *Inode, from: u64) Error!void {
         var key = extentKey(ino, from - @min(from, format.MAX_EXTENT - 1));
         var e: Extent = undefined;
+        var fstart: u64 = 0;
         while (true) {
-            const f = (try v.tree.findGE(key)) orelse return;
-            if (f.key.ino != ino or f.key.kind != @backingInt(Kind.extent)) return;
-            const fstart = f.key.off;
-            try Extent.decode(f.value, fstart, v.sb.layout.dataStart(), v.sb.layout.blocks, &e);
-            key = f.key.next() orelse return;
-            if (fstart + e.count <= from) continue;
-            const keep: u32 = if (fstart >= from) 0 else @intCast(from - fstart);
+            // (What is done with an extent found is `cutExtent`'s, which
+            // has returned before its item goes or is put again: taking
+            // an item out merges nodes of the tree and reads their
+            // neighbours, the deepest a change goes.)
+            switch (try v.cutExtent(ino, i, from, &key, &e, &fstart)) {
+                .done => return,
+                .next => {},
+                .gone => try v.deleteItem(extentKey(ino, fstart)),
+                .cut => try v.putExtent(ino, fstart, &e),
+            }
+        }
+    }
+
+    /// For `dropBlocksFrom`: the next extent of `ino` from `key` on (which
+    /// moves past it), its blocks from file block `from` on freed. `gone`:
+    /// the whole extent, at `fstart`, whose item the caller deletes;
+    /// `cut`: its head is kept, `e`, which the caller puts; `next`:
+    /// nothing of it was at or after `from`; `done`: there is none.
+    fn cutExtent(v: *Volume, ino: u64, i: *Inode, from: u64, key: *Key, e: *Extent, fstart: *u64) Error!enum { done, next, gone, cut } {
+        var f: tree_mod.Found = undefined;
+        if (!try v.tree.findInto(key, &f)) return .done;
+        if (f.key.ino != ino or f.key.kind != @backingInt(Kind.extent)) return .done;
+        fstart.* = f.key.off;
+        try Extent.decode(f.value, fstart.*, v.sb.layout.dataStart(), v.sb.layout.blocks, e);
+        const more = f.key.next();
+        if (more) |k| key.* = k;
+        if (fstart.* + e.count > from) {
+            const keep: u32 = if (fstart.* >= from) 0 else @intCast(from - fstart.*);
             var k = keep;
             while (k < e.count) : (k += 1) try v.space.freeBlock(e.start + k);
             i.blocks -= e.count - keep;
-            if (keep == 0) {
-                try v.deleteItem(extentKey(ino, fstart));
-            } else {
-                e.count = keep;
-                try v.putExtent(ino, fstart, &e);
-            }
+            if (keep == 0) return .gone;
+            e.count = keep;
+            return .cut;
         }
+        return if (more == null) .done else .next;
     }
 
     /// Write `data` to file `ino` at `offset`, growing it as needed; the

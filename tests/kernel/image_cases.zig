@@ -274,6 +274,13 @@ const COLD_PROGRAM = COLD_DIR ++ "/program";
 /// there before a call makes it.
 const COLD_SCRIPT = COLD_DIR ++ "/script";
 const COLD_NEW = COLD_DIR ++ "/new";
+/// Two files of `LARGE` blocks with a hole between each two (an extent
+/// a block, so that freeing them empties leaves of the tree, which are
+/// merged with their neighbours, read for it): one is unlinked, the
+/// other has `COLD_OVER.new` renamed over it.
+const COLD_LARGE = COLD_DIR ++ "/large";
+const COLD_OVER = COLD_DIR ++ "/over";
+const LARGE = 250;
 /// The program again, where nothing of the volume is on the way to it:
 /// only the interpreter is looked up and read through the overlay.
 const TMP_PROGRAM = "/tmp/cold-program";
@@ -314,6 +321,8 @@ noinline fn coldChecks() u32 {
         .{ "run", TMP_PROGRAM },
         .{ "run", COLD_SCRIPT },
         .{ "create", COLD_NEW },
+        .{ "unlink", COLD_LARGE },
+        .{ "replace", COLD_OVER },
         .{ "statx", COLD_INTERP },
         .{ "statfs", COLD_INTERP },
         .{ "open", COLD_INTERP },
@@ -366,8 +375,19 @@ noinline fn coldFiles() u32 {
     }
     if (!put(COLD_INTERP, interp) or !put(COLD_PROGRAM, cold_program) or !put(TMP_PROGRAM, cold_program)) return 14;
     if (!put(COLD_SCRIPT, "#!" ++ COLD_INTERP ++ "\n")) return 14;
+    if (!putLarge(COLD_LARGE) or !putLarge(COLD_OVER) or !put(COLD_OVER ++ ".new", "new")) return 17;
     for ([_][]const u8{ COLD_INTERP, COLD_PROGRAM, COLD_SCRIPT, TMP_PROGRAM }) |path| vfs.setMode(path, 0o755) catch return 15;
     return 0;
+}
+
+/// A file at `path` of `LARGE` blocks, every other block of it a hole.
+noinline fn putLarge(path: []const u8) bool {
+    const node = vfs.create(path) catch return false;
+    defer vfs.release(&node);
+    for (0..LARGE) |i| {
+        if ((vfs.write(&node, i * 2 * 4096, "block") catch return false) != 5) return false;
+    }
+    return true;
 }
 
 /// `/test/exec` run with `argv`; 0 if it exits with `want`.

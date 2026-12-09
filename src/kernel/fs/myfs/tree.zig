@@ -527,6 +527,7 @@ pub const Tree = struct {
     }
 
     const Step = struct { node: *Node, index: usize, hi: ?Key };
+    const no_key: ?Key = null;
 
     /// Walk down to the leaf for `key`, making every node on the way
     /// dirty. `path[l]` is the node at level `l`, the index of the child
@@ -666,48 +667,27 @@ pub const Tree = struct {
     fn mergeUp(t: *Tree, path: *[format.MAX_LEVEL + 1]Step, top: u8) Error!void {
         var l: u8 = 0;
         while (l < top) : (l += 1) {
-            const n = path[l].node;
-            const p = path[l + 1];
-            const siblings = &p.node.children;
-            if (n.empty()) {
-                _ = siblings.orderedRemove(p.index);
-                t.freeNode(n);
-                continue;
+            // (What is looked at before the neighbours are read, and
+            // what is done with them after, in `mergeWhich` and
+            // `mergeTwo`: a neighbour not in memory is read from this
+            // frame, the deepest a change of the tree goes.)
+            const p = &path[l + 1];
+            var left_i: usize = 0;
+            switch (t.mergeWhich(path[l].node, p, &left_i)) {
+                .emptied => continue,
+                .stop => break,
+                .merge => {},
             }
-            if (!n.underfull()) break;
-            // Merge with the right neighbour, else the left one.
-            const left_i, const right_i = if (p.index + 1 < siblings.items.len)
-                .{ p.index, p.index + 1 }
-            else if (p.index > 0)
-                .{ p.index - 1, p.index }
-            else
-                break;
-            const left = try t.loadSibling(p.node, left_i, p.hi);
-            const right = try t.loadSibling(p.node, right_i, p.hi);
-            const fits = if (n.level == 0)
-                left.bytes + right.bytes <= format.NODE_ROOM
-            else
-                left.children.items.len + right.children.items.len <= format.MAX_CHILDREN;
-            if (!fits) break;
-            try t.makeDirty(left);
-            try t.makeDirty(right);
-            if (n.level == 0) {
-                try left.items.appendSlice(t.gpa, right.items.items);
-                left.bytes += right.bytes;
-                right.items.clearRetainingCapacity();
-            } else {
-                try left.children.appendSlice(t.gpa, right.children.items);
-                right.children.clearRetainingCapacity();
-            }
-            _ = siblings.orderedRemove(right_i);
-            t.freeNode(right);
+            const left = try t.loadSibling(p.node, left_i, &p.hi);
+            const right = try t.loadSibling(p.node, left_i + 1, &p.hi);
+            if (!try t.mergeTwo(p.node, left, right, left_i + 1)) break;
         }
         // A root with one child: the child is the root.
         while (t.root_level > 0) {
             const root = t.root.node.?;
             if (root.children.items.len != 1) break;
             const c = root.children.items[0];
-            const child = c.node orelse try t.loadSibling(root, 0, null);
+            const child = c.node orelse try t.loadSibling(root, 0, &no_key);
             root.children.items[0].node = null;
             t.freeNode(root);
             t.root = .{ .key = Key.min, .ptr = c.ptr, .node = child };
@@ -715,13 +695,58 @@ pub const Tree = struct {
         }
     }
 
+    /// For `mergeUp`: node `n`, whose place in its parent is `p`. Empty,
+    /// it goes from the parent (`emptied`); small, with a neighbour, the
+    /// two to merge are children `left_i` and the next (`merge`); else
+    /// nothing is to be done here or above (`stop`).
+    fn mergeWhich(t: *Tree, n: *Node, p: *const Step, left_i: *usize) enum { emptied, stop, merge } {
+        const siblings = &p.node.children;
+        if (n.empty()) {
+            _ = siblings.orderedRemove(p.index);
+            t.freeNode(n);
+            return .emptied;
+        }
+        if (!n.underfull()) return .stop;
+        // Merge with the right neighbour, else the left one.
+        if (p.index + 1 < siblings.items.len) {
+            left_i.* = p.index;
+        } else if (p.index > 0) {
+            left_i.* = p.index - 1;
+        } else return .stop;
+        return .merge;
+    }
+
+    /// For `mergeUp`: `right`, child `right_i` of `parent`, emptied into
+    /// `left`, the child before it, and freed, if the two fit in one
+    /// node; false if they do not.
+    fn mergeTwo(t: *Tree, parent: *Node, left: *Node, right: *Node, right_i: usize) Error!bool {
+        const fits = if (left.level == 0)
+            left.bytes + right.bytes <= format.NODE_ROOM
+        else
+            left.children.items.len + right.children.items.len <= format.MAX_CHILDREN;
+        if (!fits) return false;
+        try t.makeDirty(left);
+        try t.makeDirty(right);
+        if (left.level == 0) {
+            try left.items.appendSlice(t.gpa, right.items.items);
+            left.bytes += right.bytes;
+            right.items.clearRetainingCapacity();
+        } else {
+            try left.children.appendSlice(t.gpa, right.children.items);
+            right.children.clearRetainingCapacity();
+        }
+        _ = parent.children.orderedRemove(right_i);
+        t.freeNode(right);
+        return true;
+    }
+
     /// Child `i` of `p`, read if it is not in memory, with the range `p`
     /// gives it; `p_hi` is `p`'s own upper bound.
-    fn loadSibling(t: *Tree, p: *Node, i: usize, p_hi: ?Key) Error!*Node {
+    fn loadSibling(t: *Tree, p: *Node, i: usize, p_hi: *const ?Key) Error!*Node {
         const ch = p.children.items;
         if (ch[i].node) |n| return n;
-        const hi: ?Key = if (i + 1 < ch.len) ch[i + 1].key else p_hi;
-        return t.load(&ch[i], p.level - 1, if (hi) |*k| k else null, false);
+        const hi: ?*const Key = if (i + 1 < ch.len) &ch[i + 1].key else if (p_hi.*) |*k| k else null;
+        return t.load(&ch[i], p.level - 1, hi, false);
     }
 
     // -----------------------------------------------------------------

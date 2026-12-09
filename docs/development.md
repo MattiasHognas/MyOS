@@ -353,10 +353,18 @@ about a dozen samples in a benchmark this short.
 FS-31 (2026-12-09) made the deepest paths of the kernel stack shallower
 in Debug ([testing](testing.md#stack-frame-check)) and changed the shape
 of functions on the hot paths; no function was taken out of line
-(`noinline`) for it, and the benchmarks were not run: to be measured
-before and after on an idle machine (`lookup`, `stat`, `create`,
-`unlink`, the tree walks, the file reads and writes on myfs and EROFS).
-What a release build does per call, as read from the code:
+(`noinline`) for it. Measured as neither faster nor slower (6be6e89
+against its base 53b2cdd, one copy, on an idle machine, ns, before →
+after; `tools/bench/results/53b2cdd.csv` and `6be6e89.csv`):
+`native_stat` 557 → 560, `native_lookup` 774 → 732, `native_tree_walk`
+1538 → 1542, `native_create` 4064 → 4148, `native_unlink` 2615 → 2534,
+`erofs_lookup` 1176 → 1170, `erofs_tree_walk` 1486 → 1470,
+`native_rand_read` 270 → 289, `native_seq_read` 2350 → 2301. The cold
+reads of EROFS were 10% to 30% slower in two of five runs of that
+night, this change's among them and one of its base's code: the disk,
+not the code. The rename and the unlink of a file whose blocks are
+freed, changed after that (below), were not measured. What a release
+build does per call, as read from the code:
 
 - The page cache: `getPage` returns the entry alone (whether it was made
   by this call is its state, read under the lock where it was returned
@@ -392,6 +400,14 @@ What a release build does per call, as read from the code:
 - The heap: `alloc`'s own path is untouched. The test's hook
   (`grow_next`) is read in `takeChunk` only, which runs when the
   magazine and the slab's list had nothing.
+- myfs's `rename` over a file and `unlink`: `dropLink` says whether the
+  file is to be removed and its caller does it (`removeReplaced` reads
+  the replaced file's inode once more, in memory by then: one lookup in
+  the tree more for a rename that removes a file, nothing for the
+  others); `renamePlan`, `cutExtent`, `mergeWhich` and `mergeTwo` are
+  the bodies of `renameFlags`, `dropBlocksFrom` and `mergeUp` as they
+  were, inlined back: the same. `renameTry` gets its two paths through
+  `pathInto`: the same.
 - A myfs mount with files on the orphan list waits for one round of the
   committer in place of freeing them itself; a mount with none looks the
   list up once, as before.

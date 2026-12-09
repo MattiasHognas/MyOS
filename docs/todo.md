@@ -754,7 +754,11 @@ Next free id: FS-97
   changed nothing yet: the walk down comes before any change, as
   `walkDirty` does for `put`), reads and decodes the node there, and
   starts again. The same for EROFS's inode and directory blocks under a
-  lookup. When the peak comes near the limit again, or the stack is to
+  lookup. (The other way for the removal of a file's blocks under
+  `rename` and `unlink`, the file made an orphan under the call and
+  freed by the committer, was not taken: the space would be free only
+  after the committer's round, so `statfs` after an `unlink` and a write
+  that meets a full volume would both have to wait for it.) When the peak comes near the limit again, or the stack is to
   be made smaller.
 - [ ] **FS-91 An allocation at the deepest point does not grow the heap
   on the caller's stack.** `heap.alloc` that finds its CPU's magazine
@@ -765,7 +769,7 @@ Next free id: FS-97
   2064 bytes too low: the case "how deep an allocation that grows the
   heap goes" measures both (`MYOS_ALLOC_DEPTH`), and the suite says what
   the peak would have been (`MYOS_STACK_PEAK_GROWING`: 12408 bytes in
-  Debug, 5880 in ReleaseFast, of 16384) without failing on it. The fix:
+  Debug, 6232 in ReleaseFast, of 16384) without failing on it. The fix:
   the heap kept ahead of need (the magazines and the free list topped
   up from a shallow place: on the way out of a system call, or a
   worker's round), the growth under the caller left as what happens
