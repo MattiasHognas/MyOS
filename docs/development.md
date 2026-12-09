@@ -384,6 +384,16 @@ through `names_core.Interface` at each pass, `Walked` 16 bytes larger).
 The profile (`--only`) was no help here: a timer tick at 100 Hz gives
 about a dozen samples in a benchmark this short.
 
+The last close of a removed file frees it itself (FS-97, 2026-12-09:
+the hand-over of a page object's last hold marked in the count's own
+word). Measured as neither faster nor slower, 101ba31 against main at
+eafe3fa, two runs of each in turn on an idle machine, one copy, ns
+(`eafe3fa.csv` and `101ba31.csv` hold the second), main → the change:
+`native_unlink` 2376, 2574 → 2602, 2414; `native_create` 3910, 4003 →
+3866, 4007; `native_stat` 415, 419 → 405, 409; `native_lookup` 592,
+632 → 589, 586; `native_rand_write` 5218, 5281 → 5154, 5490;
+`fork_wait` 9288, 9301 → 9695, 9394.
+
 FS-31 (2026-12-09) made the deepest paths of the kernel stack shallower
 in Debug ([testing](testing.md#stack-frame-check)) and changed the shape
 of functions on the hot paths; no function was taken out of line
