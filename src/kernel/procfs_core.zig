@@ -178,7 +178,7 @@ pub const OTHERS_ENTRIES = 10;
 
 /// The entries of `/proc` itself before the processes', in a listing's
 /// order (`self` a link, `sys` and `net` directories, the rest files).
-pub const root_entries = [_][]const u8{ "self", "stat", "meminfo", "cpuinfo", "syscalls", "lockstat", "mounts", "sys", "net" };
+pub const root_entries = [_][]const u8{ "self", "stat", "meminfo", "uptime", "loadavg", "version", "cpuinfo", "syscalls", "lockstat", "mounts", "sys", "net" };
 
 /// Where a listing of `/proc` starts on the processes: its cookies below
 /// are places in `root_entries`, those from here on a process's ID past it.

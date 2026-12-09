@@ -636,6 +636,21 @@ pub fn pidAfter(prev: u64) ?u64 {
     return best;
 }
 
+/// How many processes there are, and the highest process ID among them
+/// (`/proc/loadavg`'s last two numbers).
+pub fn counts() struct { alive: u64, newest: u64 } {
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    var alive: u64 = 0;
+    var newest: u64 = 0;
+    var q = all_processes;
+    while (q) |p| : (q = p.all_next) {
+        alive += 1;
+        newest = @max(newest, p.pid);
+    }
+    return .{ .alive = alive, .newest = newest };
+}
+
 /// The arguments as `/proc/<pid>/cmdline` gives them: each followed by a
 /// NUL, on the heap. The first `CMDLINE_MAX` bytes of them: the kernel
 /// keeps this copy for as long as the process lives and for each of its

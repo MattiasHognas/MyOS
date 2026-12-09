@@ -418,6 +418,31 @@ pub fn main() noreturn {
     const total_kb = std.fmt.parseInt(u64, std.mem.trim(u8, meminfo["MemTotal:".len..std.mem.indexOf(u8, meminfo, " kB").?], " "), 10) catch 0;
     expect(total_kb >= 16 * 1024, 57);
     expect(kind("/proc/meminfo") == S.IFREG and kind("/proc/self/meminfo") == 0, 58);
+    // /proc/uptime (`uptime`, `top`, `pstree`): seconds since boot with
+    // two decimals, twice; /proc/loadavg: three averages, running/all,
+    // the newest process ID; /proc/version: what kernel this says it is.
+    {
+        const up = slurp("/proc/uptime");
+        const dot = std.mem.indexOfScalar(u8, up, '.') orelse lib.exit(39);
+        const space = std.mem.indexOfScalar(u8, up, ' ') orelse lib.exit(39);
+        expect(dot > 0 and space == dot + 3 and up[up.len - 1] == '\n' and std.mem.count(u8, up, " ") == 1, 39);
+        _ = std.fmt.parseInt(u64, up[0..dot], 10) catch lib.exit(39);
+        var mono: abi.TimeSpec = undefined;
+        _ = lib.syscall(Sys.clock_gettime, abi.CLOCK.MONOTONIC, @intFromPtr(&mono), 0);
+        const secs = std.fmt.parseInt(i64, up[0..dot], 10) catch 0;
+        expect(secs <= mono.sec and secs + 2 >= mono.sec, 41);
+        const load = slurp("/proc/loadavg");
+        var fields = std.mem.tokenizeAny(u8, load, " \n");
+        var count: usize = 0;
+        while (fields.next()) |field| : (count += 1) {
+            if (count < 3) expect(field.len == 4 and field[1] == '.', 42);
+            if (count == 3) expect(std.mem.indexOfScalar(u8, field, '/') != null, 42);
+            if (count == 4) expect((std.fmt.parseInt(u64, field, 10) catch 0) >= pid, 42);
+        }
+        expect(count == 5, 42);
+        expect(std.mem.startsWith(u8, slurp("/proc/version"), "Linux version 6.1.0-myos "), 53);
+        expect(kind("/proc/uptime") == S.IFREG and kind("/proc/loadavg") == S.IFREG and kind("/proc/version") == S.IFREG, 54);
+    }
     // /proc/cpuinfo: a block for each CPU, with the flags line, and the
     // CPU lists of /sys agreeing with it.
     const cpuinfo = slurp("/proc/cpuinfo");
