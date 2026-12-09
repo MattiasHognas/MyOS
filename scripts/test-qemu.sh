@@ -101,7 +101,13 @@
 #          on with, to the volume's link (session-userland-dpkg.txt);
 #          then the boot the link makes Debian's, with dpkg's database
 #          whole and one more package installed by apt, where Debian is
-#          marked to be removed (session-userland-debian.txt); then the
+#          marked to be removed (session-userland-debian.txt; with the
+#          archive, zig-out/archive/archive.tar or MYOS_ARCHIVE, which
+#          `scripts/fetch-seed.sh archive` fetches once one is pinned,
+#          apt also updates from Debian's own signed index there and
+#          installs curl, python3 and others by name, which run:
+#          session-userland-apt.txt, and over TLS where the host has
+#          openssl: session-userland-tls.txt); then the
 #          boot that removes it, MyOS's own again with the volume's room
 #          back, and installs anew (session-userland-removed.txt): the
 #          three tiny packages, or with KVM all of Debian and a sixth
@@ -109,7 +115,7 @@
 #          MYOS_USERLAND_AGAIN=full or =tiny asks for either). With KVM
 #          for those where /dev/kvm can be used (MYOS_USERLAND_CPU=max:
 #          the emulator; MYOS_USERLAND_TIMEOUT: a boot's limit in
-#          seconds, 600)
+#          seconds, 600, and twice that for the boot with the archive)
 #   debian  Debian installed from the prompt as a person does it, from
 #          Debian's own archive: run only when named (CI does not run
 #          it). Two boots on one empty state volume, the image without
@@ -305,6 +311,55 @@ make_seed_archive() {
     local seed="${MYOS_SEED:-zig-out/seed/seed.tar}"
     [[ -f "$seed" && -x zig-out/bin/seed-debs ]] || return 1
     zig-out/bin/seed-debs "$seed" "$1" >"$1.seed-debs.log" 2>&1
+}
+
+# The archive (tools/archive/make.sh, fetched by `scripts/fetch-seed.sh
+# archive`): Debian's own InRelease and index of the seed's snapshot and
+# the packages of tools/archive/packages.list, byte for byte, unpacked
+# beside them in $1 as debian/, for the `apt` of the installed Debian
+# (`deb http://host/file/debian trixie main`). And debian-changed/ with
+# that InRelease alone, one letter of it another: what `apt` must refuse.
+# Nothing of it leaves this machine. False without the archive.
+make_debian_archive() {
+    local tar="${MYOS_ARCHIVE:-zig-out/archive/archive.tar}"
+    [[ -f "$tar" ]] || return 1
+    tar -xf "$tar" -C "$1" debian || return 1
+    mkdir -p "$1/debian-changed/dists/trixie"
+    sed '0,/^Suite: stable$/s//Suite: stabel/' "$1/debian/dists/trixie/InRelease" >"$1/debian-changed/dists/trixie/InRelease"
+    ! cmp -s "$1/debian/dists/trixie/InRelease" "$1/debian-changed/dists/trixie/InRelease"
+}
+
+# A web server with TLS for the same boot, of the directory $1, whose
+# certificate (made here, for the address the machine under test knows
+# the host by, good for two days) is put there as scenario-ca.crt for
+# the machine to fetch and trust: the host's `openssl s_server`, on a
+# port of its choosing. Leaves its process in $tls_pid and its port in
+# $tls_port; false, with both empty, where the host has no openssl or it
+# does not say its port.
+tls_pid="" tls_port=""
+serve_tls() {
+    local dir="$1" work="$1.tls" waited=0
+    tls_pid="" tls_port=""
+    command -v openssl >/dev/null || return 1
+    rm -rf "$work"
+    mkdir -p "$work"
+    work="$(cd "$work" && pwd)"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -keyout "$work/key.pem" -out "$dir/scenario-ca.crt" -days 2 \
+        -subj "/CN=the userland scenario" -addext "subjectAltName=IP:10.0.2.2" >"$work/req.log" 2>&1 || return 1
+    (cd "$dir" && exec openssl s_server -4 -accept 0 -cert scenario-ca.crt -key "$work/key.pem" -WWW </dev/null >"$work/server.log" 2>&1) &
+    tls_pid=$!
+    while ((waited++ < 100)); do
+        tls_port=$(sed -n 's/^ACCEPT .*:\([0-9]*\)$/\1/p' "$work/server.log" 2>/dev/null | head -1)
+        [[ -n "$tls_port" ]] && break
+        sleep 0.05
+    done
+    if [[ -z "$tls_port" || "$tls_port" == 0 ]]; then
+        kill "$tls_pid" 2>/dev/null || true
+        wait "$tls_pid" 2>/dev/null || true
+        tls_pid="" tls_port=""
+        return 1
+    fi
 }
 
 # The FAT32 volume of the test disk's second partition (build.zig: blocks
@@ -1090,7 +1145,8 @@ boot_scenario() {
                 # (The limits are well under the 30 minutes CI gives a job: a
                 # step that hangs then fails here, with its serial log, and is
                 # not cut off without one. A release build under the emulator
-                # takes two and a half minutes over both boots in CI.)
+                # takes two and a half minutes over both boots in CI, and
+                # here 2 min 17 s more with the archive, 2026-12-09.)
                 local MYOS_PROMPT_TIMEOUT="${MYOS_PROMPT_TIMEOUT:-420}"
                 local timeout_s="${MYOS_USERLAND_TIMEOUT:-600}"
                 # On the host's CPU where KVM can be used, as the apt scenario:
@@ -1104,8 +1160,34 @@ boot_scenario() {
                 sed "s/@PORT@/$(tr -d '\n' <"$port_file")/g" tests/shell/session-userland-dpkg.txt >"$out/userland/session-dpkg.txt"
                 boot userland_dpkg "$dpkg_cpu" 2 userland_install "$out/userland/session-dpkg.txt" "$out/userland/state.img"
                 echo "$status" >"$out/userland/dpkg-status"
-                sed "s/@PORT@/$(tr -d '\n' <"$port_file")/g" tests/shell/session-userland-debian.txt >"$out/userland/session-debian.txt"
-                boot userland_debian "$dpkg_cpu" 2 userland_installed "$out/userland/session-debian.txt" "$out/userland/state.img"
+                # The fourth boot's session: with the archive
+                # (`make_debian_archive` unpacked it), the lines that have
+                # `apt` install from it, and in them, where the host
+                # answers with TLS (`serve_tls`), the ones that fetch
+                # so. It has `apt` configure some fifty packages more,
+                # so its limit is twice the other boots'.
+                local apt_lines=/dev/null tls_lines=/dev/null debian_timeout="$timeout_s"
+                rm -f "$out/userland/debian-archive" "$out/userland/tls"
+                if [[ -d "$served/debian" ]]; then
+                    apt_lines=tests/shell/session-userland-apt.txt
+                    debian_timeout=$((timeout_s * 2))
+                    grep -c '\.deb$' tools/archive/packages.list >"$out/userland/debian-archive"
+                    if serve_tls "$served"; then
+                        tls_lines=tests/shell/session-userland-tls.txt
+                        echo "$tls_port" >"$out/userland/tls"
+                    else
+                        echo "note: the host has no openssl that serves: the userland scenario's fetch over TLS is left out"
+                    fi
+                fi
+                sed -e '/^#debian-archive$/{' -e "r $apt_lines" -e 'd' -e '}' tests/shell/session-userland-debian.txt |
+                    sed -e '/^#tls$/{' -e "r $tls_lines" -e 'd' -e '}' |
+                    sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" -e "s/@TLSPORT@/$tls_port/g" \
+                        -e "s/@NAMES@/$(grep -v '^#' tools/archive/names.txt | tr '\n' ' ' | sed 's/ *$//')/" >"$out/userland/session-debian.txt"
+                timeout_s="$debian_timeout" boot userland_debian "$dpkg_cpu" 2 userland_installed "$out/userland/session-debian.txt" "$out/userland/state.img"
+                if [[ -n "$tls_pid" ]]; then
+                    kill "$tls_pid" 2>/dev/null || true
+                    wait "$tls_pid" 2>/dev/null || true
+                fi
                 echo "$status" >"$out/userland/debian-status"
                 # The fifth: on the disk the fourth left, where Debian
                 # was marked to be removed: MyOS's own root, the tree
@@ -1232,6 +1314,20 @@ run_scenario() {
             return
         fi
         echo "note: no seed: the userland scenario's boots that install with Debian's dpkg are left out"
+    fi
+    # Where those boots run: the archive, for `apt` in the boot into the
+    # installed Debian. Without it that part is left out, saying so;
+    # with MYOS_SEED_REQUIRED=1 that is a failure, as the seed's absence
+    # is, once an archive is pinned (tools/archive/archive.sha256 says
+    # "none" until the "Seed" workflow has made the first).
+    if [[ "$scenario" == userland && -f "$out/userland/archive/seed.list" ]] && ! make_debian_archive "$out/userland/archive"; then
+        local pinned
+        pinned="$(grep -v '^#' tools/archive/archive.sha256 | awk 'NF{print $1; exit}')"
+        if [[ "${MYOS_SEED_REQUIRED:-}" == 1 && -n "$pinned" && "$pinned" != none ]]; then
+            fail "there is no archive of Debian's packages for apt (zig-out/archive/archive.tar: scripts/fetch-seed.sh archive fetches it)"
+            return
+        fi
+        echo "note: no archive of Debian's own packages (scripts/fetch-seed.sh archive fetches one once it is pinned; MYOS_ARCHIVE names one): what the userland scenario's apt installs from it is left out"
     fi
     if [[ "$scenario" == install && ! -f "$out/os-install.iso" ]]; then
         fail "there is no image to install from ($out/os-install.iso): run scripts/build.sh --package-test"
@@ -1846,6 +1942,48 @@ run_scenario() {
             for f in Release Packages delta_1.0_amd64.deb delta_2.0_amd64.deb epsilon_1.0_amd64.deb; do
                 grep -Eq "^serve: 200 /file/(\./)?${f//./\\.} " "$serve_log" 2>/dev/null || fail "apt did not fetch $f from the host ($serve_log)"
             done
+            # With the archive: apt against Debian's own packages. The
+            # archive with a letter of its InRelease changed is refused
+            # by the signature, and nothing more of it is asked for; from
+            # the real one, the update (the index is the one InRelease
+            # names: apt asks for it by its checksum), the packages by
+            # name and what they need, which is every package of the
+            # archive and no other (so the list the archive was made
+            # from is apt's own choice); each program runs; dpkg has
+            # nothing half done.
+            if [[ -f "$out/userland/debian-archive" ]]; then
+                local debian_debs
+                debian_debs=$(<"$out/userland/debian-archive")
+                expect_line '^changed-update=100$'
+                expect_line '^changed-refused=[1-9]'
+                expect_line '^debian-update=0$'
+                expect_line '^1$' # apt-cache policy: curl's candidate is the archive's
+                expect_line '^debian-install=0$'
+                expect_line "^debian-packages $((seed_packages + 1 + debian_debs))\$" # (and alpha)
+                expect_line '^curl 8\.[0-9.]+$'
+                expect_line '^# The "userland" scenario.s packages '
+                expect_line '^python says 42 True$'
+                expect_line '^OpenSSH$'
+                expect_line '^another line$'
+                expect_line '^man$'
+                expect_line '^certificates [1-9][0-9]+$'
+                expect_line '^debian-audit=0$'
+                grep -q '^serve: 200 /file/debian-changed/dists/trixie/InRelease ' "$serve_log" 2>/dev/null || fail "apt did not fetch the changed InRelease from the host ($serve_log)"
+                grep -q '^serve: 200 /file/debian/dists/trixie/InRelease ' "$serve_log" 2>/dev/null || fail "apt did not fetch Debian's InRelease from the host ($serve_log)"
+                grep -Eq '^serve: 200 /file/debian/dists/trixie/main/binary-amd64/by-hash/SHA256/[0-9a-f]{64} ' "$serve_log" 2>/dev/null || fail "apt did not fetch Debian's index by its checksum from the host ($serve_log)"
+                if grep -q '^serve: [0-9]* /file/debian-changed/dists/trixie/main/' "$serve_log" 2>/dev/null; then fail "apt went on to the index of the archive whose InRelease was changed ($serve_log)"; fi
+                (($(grep -c '^serve: 200 /file/debian/pool/.*\.deb ' "$serve_log" 2>/dev/null) == debian_debs)) || fail "apt did not fetch each of the archive's $debian_debs packages once, and no other: $(grep -c '^serve: 200 /file/debian/pool/' "$serve_log" 2>/dev/null) fetched, not there: $(grep '^serve: 404 /file/debian/pool/' "$serve_log" 2>/dev/null | cut -d' ' -f3 | tr '\n' ' ') ($serve_log, /tmp/debian-install.log in the machine)"
+                # Over TLS, where the host answers so: refused while the
+                # host's certificate is unknown (curl's status 60), and
+                # verified once update-ca-certificates has added it.
+                if [[ -f "$out/userland/tls" ]]; then
+                    expect_line '^tls-unknown=60$'
+                    expect_line '^ca-fetched=0$'
+                    expect_line '^ca-update=0 1$'
+                    expect_line '^tls=200 verify=0$'
+                    expect_line '^# The "userland" scenario.s$'
+                fi
+            fi
             expect_line '^userland: Debian is the userland here already '
             expect_line '^userland=1$'
             # `userland remove debian` under Debian: asked, and with "n"

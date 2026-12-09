@@ -299,6 +299,147 @@ test "the list made from a Packages index, in the order of the names" {
     try expectEqual(@as(usize, 0), out2.written().len);
 }
 
+test "what packages need beyond those installed: dependencies, alternatives, what is provided" {
+    const index =
+        \\Package: curl
+        \\Version: 8.14
+        \\Depends: libc6 (>= 2.34), libcurl4t64 (= 8.14), zlib1g (>= 1:1.1.4)
+        \\Recommends: bash-completion
+        \\
+        \\Package: libcurl4t64
+        \\Version: 8.14
+        \\Provides: libcurl4 (= 8.14)
+        \\Depends: libc6 (>= 2.38), libnghttp2-14
+        \\Description: a library
+        \\ Depends: not-a-field
+        \\
+        \\Package: libnghttp2-14
+        \\Version: 1.64
+        \\
+        \\Package: bash-completion
+        \\Version: 2
+        \\
+        \\Package: libc6
+        \\Version: 2.41
+        \\
+        \\Package: zlib1g
+        \\Version: 1.3
+        \\
+        \\Package: debconf
+        \\Version: 1.5
+        \\Provides: debconf-2.0
+        \\
+        \\Package: cdebconf
+        \\Version: 0.2
+        \\Provides: debconf-2.0
+        \\
+        \\Package: ca-certificates
+        \\Version: 2025
+        \\Depends: openssl (>= 1.1.1), debconf (>= 0.5) | debconf-2.0
+        \\
+        \\Package: openssl
+        \\Version: 3.5
+        \\Pre-Depends: openssl-provider-legacy
+        \\
+        \\Package: openssl-provider-legacy
+        \\Version: 3.5
+        \\
+        \\Package: man-db
+        \\Version: 2.13
+        \\Depends: bsdextrautils | bsdmainutils (<< 12.1.1~), pager-or-so, python3:any
+        \\
+        \\Package: bsdmainutils
+        \\Version: 12
+        \\
+        \\Package: bsdextrautils
+        \\Version: 2.41
+        \\
+        \\Package: less
+        \\Version: 668
+        \\Provides: pager-or-so
+        \\
+        \\Package: more
+        \\Version: 1
+        \\Provides: pager-or-so
+        \\
+        \\Package: python3
+        \\Version: 3.13
+        \\
+        \\Package: broken
+        \\Version: 1
+        \\Depends: nowhere (>= 2)
+    ;
+    var missing: std.ArrayList([]const u8) = .empty;
+    defer missing.deinit(gpa);
+    // Recommends is not followed; what is installed is not listed, nor
+    // asked for again through another package.
+    const a = try list_gen.needed(gpa, index, "# installed\nlibc6 2.41\nzlib1g 1.3\n", "curl", &missing);
+    defer gpa.free(a);
+    try expectEqualStrings("curl 8.14\nlibcurl4t64 8.14\nlibnghttp2-14 1.64\n", a);
+    // An alternative provided by what is installed settles it (debconf
+    // stands for debconf-2.0 here); Pre-Depends is followed.
+    const b = try list_gen.needed(gpa, index, "cdebconf 0.2\n", "ca-certificates", &missing);
+    defer gpa.free(b);
+    try expectEqualStrings("ca-certificates 2025\nopenssl 3.5\nopenssl-provider-legacy 3.5\n", b);
+    // With nothing there: the first alternative the index has by name;
+    // a name only provided, by the first package that provides it; an
+    // architecture after the name (`:any`) is not part of it. Several
+    // wanted, on lines or after blanks, each once.
+    const c = try list_gen.needed(gpa, index, "", "man-db\nca-certificates man-db", &missing);
+    defer gpa.free(c);
+    try expectEqualStrings("bsdextrautils 2.41\nca-certificates 2025\ndebconf 1.5\nless 668\nman-db 2.13\nopenssl 3.5\nopenssl-provider-legacy 3.5\npython3 3.13\n", c);
+    // A package wanted that is installed: nothing.
+    const d = try list_gen.needed(gpa, index, "curl 8.14\n", "curl", &missing);
+    defer gpa.free(d);
+    try expectEqualStrings("", d);
+    try expectEqual(@as(usize, 0), missing.items.len);
+    // What nothing has or provides is named, and nothing is returned.
+    try expectError(error.Missing, list_gen.needed(gpa, index, "", "broken unknown", &missing));
+    try expectEqual(@as(usize, 2), missing.items.len);
+    try expectEqualStrings("unknown", missing.items[0]);
+    try expectEqualStrings("nowhere", missing.items[1]);
+
+    // And the lines are what the list is written from.
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    missing.clearRetainingCapacity();
+    try expectError(error.BadStanza, list_gen.write(&out.writer, "http://a/", &.{}, index, a, &missing, gpa));
+}
+
+test "the archive apt is served in CI: its list holds what its names need beyond the seed" {
+    // tools/archive/packages.list is made from the snapshot's index by
+    // `userland-list --needed-by tools/archive/names.txt`; the index is
+    // not here to make it again, so this holds it to what can be seen:
+    // every name asked for is in it, nothing of the seed's is, it is in
+    // name order, and it comes from the seed's own snapshot.
+    var l = deb.List.init(@embedFile("archive_list"));
+    var listed: std.StringHashMapUnmanaged(void) = .empty;
+    defer listed.deinit(gpa);
+    var last: []const u8 = "";
+    var bytes: u64 = 0;
+    while (try l.next()) |p| {
+        try expect(std.mem.order(u8, last, p.name) == .lt);
+        last = p.name;
+        try listed.put(gpa, p.name, {});
+        try expect(std.mem.startsWith(u8, p.path, "pool/main/"));
+        bytes += p.size;
+    }
+    var image = deb.List.init(@embedFile("debian_list"));
+    while (try image.next()) |p| try expect(!listed.contains(p.name));
+    try expectEqualStrings(image.archive.?, l.archive.?);
+    var names = std.mem.splitScalar(u8, @embedFile("archive_names"), '\n');
+    var asked: usize = 0;
+    while (names.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        try expect(listed.contains(line));
+        asked += 1;
+    }
+    try expect(asked != 0 and listed.count() >= asked);
+    // (30 MiB when it was made, 2026-12-09: CI keeps and restores it.)
+    try expect(bytes < 64 << 20);
+}
+
 test "the list in the image: the pinned seed's packages, each at its version, in its order" {
     var names = std.mem.splitScalar(u8, @embedFile("seed_packages"), '\n');
     var l = deb.List.init(@embedFile("debian_list"));

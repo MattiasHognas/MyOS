@@ -14,7 +14,7 @@ inputs:
   tools:
     description: >-
       The caches, separated by spaces: zig limine qemu xorriso kcov sysroot
-      fixtures debs seed.
+      fixtures debs seed archive.
     required: true
   lookup-only:
     description: >-
@@ -42,6 +42,8 @@ outputs:
   debs-key: { description: "its key", value: "${{ steps.debs.outputs.cache-primary-key }}" }
   seed-hit: { description: "the seed cached", value: "${{ steps.seed.outputs.cache-hit }}" }
   seed-key: { description: "its key", value: "${{ steps.seed.outputs.cache-primary-key }}" }
+  archive-hit: { description: "the archive cached", value: "${{ steps.archive.outputs.cache-hit }}" }
+  archive-key: { description: "its key", value: "${{ steps.archive.outputs.cache-primary-key }}" }
 runs:
   using: composite
   steps:
@@ -144,6 +146,21 @@ runs:
         key: seed-${{ hashFiles('tools/seed/seed.sha256') }}
         lookup-only: ${{ inputs.lookup-only }}
 
+    # The archive (a part of Debian's own, for the `apt` of the QEMU
+    # scenario `userland`), as `scripts/fetch-seed.sh archive` fetched it
+    # from the "Seed" workflow's artifact and checked it: kept and
+    # dropped as the seed is, by the checksum of its own that the
+    # repository pins. A miss is no failure here either: while none is
+    # pinned there is nothing to restore, and the scenario says what it
+    # then leaves out (or fails, where one is pinned and not there).
+    - id: archive
+      if: contains(format(' {0} ', inputs.tools), ' archive ')
+      uses: actions/cache/restore@v6
+      with:
+        path: zig-out/archive
+        key: archive-${{ hashFiles('tools/archive/archive.sha256') }}
+        lookup-only: ${{ inputs.lookup-only }}
+
     - name: Put the tools on PATH
       if: inputs.lookup-only != 'true'
       shell: bash
@@ -161,7 +178,7 @@ runs:
             xorriso) echo "$RUNNER_TEMP/xorriso/bin" >>"$GITHUB_PATH" ;;
             kcov) echo "$RUNNER_TEMP/kcov/bin" >>"$GITHUB_PATH" ;;
             debs) bash scripts/ci-debs.sh install "$RUNNER_TEMP/debs" ;;
-            sysroot | fixtures | seed) ;;
+            sysroot | fixtures | seed | archive) ;;
             *) echo "unknown tool cache: $tool" >&2; exit 1 ;;
           esac
         done

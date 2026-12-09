@@ -1427,24 +1427,30 @@ Next free id: PROG-37
   `userland` has `apt` itself fetch from the host: an archive of three
   tiny packages with its `Release` and `Packages`, from which `apt-get`
   updates, installs by name with a dependency and a script, upgrades,
-  removes and purges ([testing](testing.md)). Left:
-  - The same against a pinned snapshot of Debian's own packages served
-    by the host (the packages the session installs, kept and pinned as
-    the seed is, and served by `tools/net-peer --serve` as `userland`'s
-    archive is), so that CI runs the scenario `apt` and it joins the
-    others. It changes CI, so it waits for a yes (asked 2026-12-09).
-    What it is: a second private artifact beside the seed, made by the
-    Seed workflow, pinned by checksum, fetched by
-    `scripts/fetch-seed.sh` and cached by CI's setup job: the `.deb`
-    files of what the session installs (`curl`, `ca-certificates`,
-    `man-db`, `python3-minimal`, `openssh-client`, `vim-tiny` and what
-    they need: about 70 files, 30 MiB) with the snapshot's own
-    `InRelease` and `Packages.xz` (10 MiB); with the seed's own 69
-    `.deb` files too (29 MiB more), `tools/seed-debs` goes (PROG-19).
-    What it costs, estimated and to be measured: `apt update` against
-    the whole index and some 70 packages installed under the emulator,
-    3 to 5 minutes more in each of the two release runs of `userland`
-    (2 minutes today); a Debug build without KVM leaves it out as now.
+  removes and purges; and, since 2026-12-09, from a part of Debian's
+  own archive at the seed's snapshot that the host serves (the archive,
+  [development](development.md#the-archive-debians-own-packages-for-cis-apt)):
+  `apt-get update` with Debian's signature checked (and refused where
+  the signed file was changed), `curl`, `ca-certificates`, `man-db`,
+  `python3-minimal`, `openssh-client` and `vim-tiny` installed by name
+  with the 42 packages they need, each run, `curl` over TLS with the
+  certificates the package brought and the host's own added to them,
+  and `dpkg --audit` ([testing](testing.md)). Left:
+  - The archive pinned: `tools/archive/archive.sha256` says `none`
+    until the "Seed" workflow has made the archive once on `main`; its
+    checksum from that run's summary is then put there by a commit
+    (made here it was `dbdd84c2406f…`, and the same bytes come every
+    time). Until then CI leaves that part of `userland` out, saying so.
+  - The scenario `apt`'s own packages in CI: a package with a service
+    and what it brings (`openssh-server`: `systemd` and `dbus`), one
+    with many files (`git`), `libc6` installed again under the running
+    programs, a removal, and all of it there after a restart. They are
+    not in the archive (the scenario `apt` fetches them from Debian's
+    snapshot, by hand), and `userland`'s boot after the one that
+    installs removes Debian. What it would be: those packages in
+    `tools/archive/names.txt` (the archive grows by what they need),
+    and the boot into Debian twice. It changes what CI's runs cost, so
+    it waits for a yes.
   - `apt upgrade` of `libc6` to a newer version (the snapshot has one
     version: the session installs the same one again).
   - The tests' own C library (`scripts/fetch-sysroot.sh`, its list in
@@ -1452,13 +1458,13 @@ Next free id: PROG-37
     retired 2026-12-09) goes when the cases that use it (the kernel
     suite's glibc, .NET and Rust programs, `script`, tmux) run on the
     seed's C library.
-  - Its first case is the real `curl` (decided 2026-12-07, in place of
-    a task of its own that fetched it by hand): `apt install curl`,
-    then tested against the host's server, over TLS too, with the CA
-    certificates the package brings; then `app/bin/curl.zig` (HTTP/1.0
-    GETs, no TLS) goes. Decide then whether `ping` and `nc` go the same
-    way (`iputils-ping`, `netcat-openbsd`; PROG-3) or stay as tools an
-    image without a C library still has.
+  - The real `curl` is installed by `apt` and tested against the host's
+    servers in CI, over TLS too (decided 2026-12-07 as the first case).
+    What that leaves: `app/bin/curl.zig` (HTTP/1.0 GETs, no TLS) goes,
+    once nothing at MyOS's own prompt, before Debian is there, needs it
+    (the scenarios fetch their lists with it). Decide then whether
+    `ping` and `nc` go the same way (`iputils-ping`, `netcat-openbsd`;
+    PROG-3) or stay as tools an image without a C library still has.
   - Decided 2026-12-07: as early as it can be, so that fetching,
     installing and running real packages is what tests the system, and
     as user 0 at first (who may install is VIEW-8).
@@ -1512,17 +1518,15 @@ Next free id: PROG-37
   packages made into `.deb` files again, with a run cut off and gone on
   with, and `debian`, run by hand, against Debian's archive itself
   ([testing](testing.md)). Left:
-  - Debian's own `.deb` files in CI, byte for byte, and `apt install`
-    from an archive there: CI's packages are made again from the seed's
-    tree (`tools/seed-debs`: the seed holds no `.deb`), and the one
-    more package `apt` installs is a file the host serves. With PROG-1's
-    pinned snapshot served by the host (the packages kept beside the
-    seed and pinned as it is), the scenario fetches the image's own
-    list from it, and `tools/seed-debs` goes: that is the artifact with
-    the seed's own `.deb` files in it (29 MiB more than without), which
-    waits for a yes with PROG-1's (asked 2026-12-09). Since 2026-12-09
-    `apt` does fetch from the host in CI, an archive of tiny packages
-    the scenario makes.
+  - The install itself from Debian's own `.deb` files in CI, byte for
+    byte: what `userland install debian` fetches there are the seed's
+    packages made again from its tree (`tools/seed-debs`: the seed
+    holds no `.deb`), and the image's own list is only fetched by in the
+    scenario `debian`, by hand. Decided 2026-12-09 that this stays so:
+    the archive CI keeps (PROG-1) is without the seed's 69 packages
+    (29 MiB more with them). What `apt` installs after the restart does
+    come from Debian's own files there since then. When a difference
+    between a package made again and Debian's own is seen to matter.
   - A cut (Ctrl+C) ends `dpkg`'s process group and waits until it is
     empty. A process a package's script started that left the group
     (`setsid`) is not found: nothing of the 69 packages does that with
@@ -1548,9 +1552,9 @@ Next free id: PROG-37
     warnings of the forced order (as `debootstrap` hides in a log).
     A line for each package and the rest in a file of the tree, when
     the prompt is used by more than me.
-  - *Done when*: CI's case installs from a served copy of the pinned
-    packages themselves and `apt install` brings one more in from it,
-    after a restart too.
+  - *Done when*: each point above is done or decided against. (CI's
+    case has `apt install` bring packages in from a served copy of
+    Debian's own after the restart, 2026-12-09.)
 - [ ] **PROG-34 The released ISO to `apt`, in one run**: one QEMU case
   that takes a release's ISO as `scripts/build.sh --release` makes it,
   with its release kernel, from an empty disk to a program `apt`

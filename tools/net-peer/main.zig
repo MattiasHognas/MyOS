@@ -47,6 +47,7 @@
 
 const std = @import("std");
 const linux = std.os.linux;
+const served = @import("served.zig");
 
 const PING = "ping from the host\n";
 const PONG = "pong from MyOS\n";
@@ -365,8 +366,11 @@ fn spawn(comptime f: anytype, args: anytype) void {
 /// `Content-Length`; `GET /pool/<name>` is a `302 FOUND` to
 /// `/file/<name>`; anything else is a 404. `/file/./<name>` is
 /// `/file/<name>`: what `apt` asks of an archive whose files are all in
-/// one directory (`deb http://host/file ./`). One connection at a time,
-/// closed after its answer. Logs "serve: <status> <path> <bytes>".
+/// one directory (`deb http://host/file ./`); and `<name>` may be a path
+/// below DIR, as Debian's own archive is laid out (`deb
+/// http://host/file/debian trixie main`). `served.zig` has the rules.
+/// One connection at a time, closed after its answer. Logs
+/// "serve: <status> <path> <bytes>".
 fn serve(dir_path: [*:0]const u8, server: i32) u8 {
     const dir: i32 = @intCast(ok(linux.open(dir_path, .{ .DIRECTORY = true, .CLOEXEC = true }, 0)) orelse return 3);
     while (true) {
@@ -384,31 +388,39 @@ fn serve(dir_path: [*:0]const u8, server: i32) u8 {
         _ = words.next(); // GET
         const path = words.next() orelse continue;
         var head: [512]u8 = undefined;
-        var name = if (std.mem.startsWith(u8, path, "/pool/")) path["/pool/".len..] else if (std.mem.startsWith(u8, path, "/file/")) path["/file/".len..] else "";
-        if (path[1] == 'f' and std.mem.startsWith(u8, name, "./")) name = name[2..];
-        if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null or name[0] == '.') {
-            const text = "HTTP/1.1 404 NOT FOUND\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-            _ = writeAll(conn, text);
-            log("serve: 404 {s} 0", .{path});
-            continue;
-        }
-        if (path[1] == 'p') {
-            const body = "<html>moved</html>\n";
-            const text = std.fmt.bufPrint(&head, "HTTP/1.1 302 FOUND\r\nConnection: close\r\nContent-Length: {d}\r\nlocation: /file/{s}\r\ncontent-type: text/html; charset=utf-8\r\n\r\n" ++ body, .{ body.len, name }) catch continue;
-            _ = writeAll(conn, text);
-            log("serve: 302 {s} 0", .{path});
-            continue;
-        }
-        var zname: [256]u8 = undefined;
+        const not_found = "HTTP/1.1 404 NOT FOUND\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        var name_buf: [256]u8 = undefined;
+        const name = switch (served.answer(path, &name_buf)) {
+            .none => {
+                _ = writeAll(conn, not_found);
+                log("serve: 404 {s} 0", .{path});
+                continue;
+            },
+            .moved => |to| {
+                const body = "<html>moved</html>\n";
+                const text = std.fmt.bufPrint(&head, "HTTP/1.1 302 FOUND\r\nConnection: close\r\nContent-Length: {d}\r\nlocation: /file/{s}\r\ncontent-type: text/html; charset=utf-8\r\n\r\n" ++ body, .{ body.len, to }) catch continue;
+                _ = writeAll(conn, text);
+                log("serve: 302 {s} 0", .{path});
+                continue;
+            },
+            .file => |file| file,
+        };
+        var zname: [257]u8 = undefined;
         const z = std.fmt.bufPrintSentinel(&zname, "{s}", .{name}, 0) catch continue;
         const fd: i32 = @intCast(ok(linux.openat(dir, z, .{ .CLOEXEC = true }, 0)) orelse {
-            _ = writeAll(conn, "HTTP/1.1 404 NOT FOUND\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+            _ = writeAll(conn, not_found);
             log("serve: 404 {s} 0", .{path});
             continue;
         });
         defer _ = linux.close(fd);
         var st: linux.Statx = undefined;
-        _ = ok(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &st)) orelse continue;
+        _ = ok(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true, .TYPE = true }, &st)) orelse continue;
+        // (A directory of the archive is no file to send.)
+        if (st.mode & linux.S.IFMT != linux.S.IFREG) {
+            _ = writeAll(conn, not_found);
+            log("serve: 404 {s} 0", .{path});
+            continue;
+        }
         const text = std.fmt.bufPrint(&head, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n", .{st.size}) catch continue;
         if (!writeAll(conn, text)) continue;
         var buf: [65536]u8 = undefined;

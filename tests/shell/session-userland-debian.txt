@@ -10,7 +10,9 @@
 # of delta and epsilon (`make_apt_archive`) named in a list of its own:
 # an update, delta 1.0 by name with epsilon it depends on (whose script
 # makes an alternative), the upgrade to 2.0, the removal, and epsilon
-# gone with its configuration file as no longer needed; and `userland`
+# gone with its configuration file as no longer needed; where there is an
+# archive of Debian's own packages, what session-userland-apt.txt does
+# with it, put in at the line #debian-archive; and `userland`
 # says there is nothing to install here.
 readlink /bin/sh
 dpkg --audit; echo audit=$?
@@ -36,6 +38,7 @@ apt-get -qq autoremove -y --purge >/tmp/purge.log 2>&1; echo purge=$?
 ls /etc/epsilon.conf /usr/bin/scenario-word /usr/bin/delta-tool
 echo known=$(dpkg-query -W delta epsilon 2>/dev/null | grep -c .)
 unset APT_CONFIG
+#debian-archive
 userland install debian; echo userland=$?
 echo written-under-debian > /root/from-debian
 echo the-trees > /etc/debian-own-file

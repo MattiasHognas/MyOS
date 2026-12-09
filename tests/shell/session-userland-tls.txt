@@ -1,0 +1,14 @@
+# Typed in the "userland" scenario's fourth boot after
+# session-userland-apt.txt's packages are installed, where the host has
+# `openssl` to answer with (scripts/test-qemu.sh, `serve_tls`: a web
+# server with TLS at the port put in for @TLSPORT@, its certificate made
+# for this run): Debian's curl over TLS. Refused while nothing vouches
+# for the host's certificate (curl's status 60); then the certificate
+# fetched and added to the ones ca-certificates brought, with that
+# package's own `update-ca-certificates`, and the same fetch again, which
+# is verified with them.
+curl -sS -o /dev/null https://10.0.2.2:@TLSPORT@/good.list 2>/dev/null; echo tls-unknown=$?
+curl -fsS -o /usr/local/share/ca-certificates/scenario.crt http://10.0.2.2:@PORT@/file/scenario-ca.crt; echo ca-fetched=$?
+update-ca-certificates >/tmp/ca.log 2>&1; echo ca-update=$? $(grep -c '^1 added' /tmp/ca.log)
+curl -sS -o /tmp/tls.txt -w 'tls=%{http_code} verify=%{ssl_verify_result}' https://10.0.2.2:@TLSPORT@/good.list; echo
+head -1 /tmp/tls.txt | cut -c1-27

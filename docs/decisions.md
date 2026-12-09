@@ -181,6 +181,23 @@ A decision that is changed is changed here too, with the date and why.
   `userland`, from a served copy of the pinned packages, and the
   scenario `debian`, run by hand, does it from Debian's own archive.
   One run from the released file to `apt` is a task (PROG-34).
+- **CI's `apt` installs from Debian's own files, kept beside the seed**
+  (2026-12-09; `tools/archive/`,
+  [development](development.md#the-archive-debians-own-packages-for-cis-apt)):
+  a second artifact of the "Seed" workflow, pinned and fetched as the
+  seed is and as little published: Debian's signed `InRelease` and its
+  index at the seed's snapshot, and the packages six names need beyond
+  the seed's. The index is Debian's whole one (9.7 MiB), not one cut
+  down to those packages: only the whole one is what the signature
+  covers, so only with it does `apt` check Debian's signature as it
+  does for a person, and a cut one would have to be marked as trusted.
+  What that costs is `apt` reading 70,000 packages under the emulator.
+  The seed's own 69 packages are not in it (29 MiB more):
+  `tools/seed-debs` stays, and the install from the prompt is tested
+  with packages made again from the seed's tree. Recommended packages
+  are not installed there (`--no-install-recommends`): what a name
+  needs is the list a tool can make from the index and `apt` can be
+  held to, package for package.
 
 ## Kernel
 

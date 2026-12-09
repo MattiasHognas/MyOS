@@ -57,7 +57,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-      actions: read # the seed: an artifact of the "Seed" workflow's run
+      actions: read # the seed and the archive: artifacts of the "Seed" workflow's run
     steps:
       - uses: actions/checkout@v7
 
@@ -65,7 +65,7 @@ jobs:
         id: cached
         uses: ./.github/actions/tools
         with:
-          tools: zig limine qemu xorriso kcov sysroot fixtures debs seed
+          tools: zig limine qemu xorriso kcov sysroot fixtures debs seed archive
           lookup-only: "true"
 
       # What building QEMU and kcov needs, only when one of them is to be
@@ -218,6 +218,22 @@ jobs:
         with:
           path: zig-out/seed
           key: ${{ steps.cached.outputs.seed-key }}
+
+      # The archive (a part of Debian's own, which the scenario `userland`
+      # serves to `apt`), from the same workflow's artifact in the same
+      # way, by the checksum tools/archive/archive.sha256 pins.
+      - name: Fetch the archive
+        if: steps.cached.outputs.archive-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/fetch-seed.sh archive
+
+      - name: Save the archive
+        if: steps.cached.outputs.archive-hit != 'true' && hashFiles('zig-out/archive/archive.tar') != ''
+        uses: actions/cache/save@v6
+        with:
+          path: zig-out/archive
+          key: ${{ steps.cached.outputs.archive-key }}
 
   # The host's unit tests and the other checks that do not depend on the
   # kernel's build mode, once (until 2026-12-01 the unit tests ran in every
@@ -420,11 +436,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # (The scenarios need only QEMU and the host's packages.)
+      # (The scenarios need only QEMU and the host's packages; and the
+      # scenario `userland`, where it boots into the Debian it installed,
+      # which is in "others" of the release builds, the archive `apt`
+      # installs from there.)
       - name: Restore tools
         uses: ./.github/actions/tools
         with:
-          tools: qemu debs
+          tools: qemu debs ${{ matrix.part == 'others' && matrix.optimize != 'Debug' && 'archive' || '' }}
 
       - name: Check tool versions
         run: scripts/check-tools.sh qemu
@@ -471,7 +490,7 @@ jobs:
         env:
           MYOS_TEST_PREBUILT: "1"
           MYOS_SIMULATE_FAILURE: ${{ inputs.simulate_failure }}
-          MYOS_SEED_REQUIRED: "1" # the scenario seed (in others) fails without a seed
+          MYOS_SEED_REQUIRED: "1" # the scenario seed (in others) fails without a seed, and userland without a pinned archive
           PART: ${{ matrix.part }}
           OPTIMIZE: ${{ matrix.optimize }}
           # The release runs install with Debian's dpkg under the emulator,

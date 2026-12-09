@@ -148,6 +148,7 @@ whatever is in `zig-out/bin`.
 | `os.iso`, `iso_root/`, `initrd/` | Bootable image and the files packed into it (from `scripts/build.sh`) |
 | `disk.img` | The NVMe disk for `scripts/run-qemu.sh` (256 MiB, sparse): a partition `root` holding the system's image (EROFS, the same tree as the initrd; written again by every build) and a partition `state` holding what the machine wrote (myfs; made once and kept: delete `disk.img` to start afresh). The command line in `limine.conf` names both (`root=LABEL=root state=LABEL=state`): the image is the root, and the state's directories are `/var`, `/home`, `/root` and, over the image's, `/etc` (`src/kernel/fs/sysdisk.zig`). Without the disk, or with one that has no such partitions, the system runs from the initrd and keeps nothing. |
 | `zig-out/seed/seed.tar` | The seed, as `scripts/fetch-seed.sh` fetched and checked it |
+| `zig-out/archive/archive.tar` | The archive (Debian's own packages for CI's `apt`), as `scripts/fetch-seed.sh archive` fetched and checked it, once one is pinned |
 | `zig-out/test/` | Test ISO (`os.iso`; `os-seed.iso`, the same with the seed beside it, where there is a seed; `os-install.iso`, the form MyOS is installed from) and per-scenario serial logs (`<scenario>/serial.log`) |
 | `os-install.iso` | The ISO MyOS is installed from, its root the system's image in memory (`root=boot-image`), the initrd only the drivers ([architecture](architecture.md#the-iso-myos-is-installed-from-and-the-installed-disk)). It is the form of a release's one ISO, `myos-<version>.iso`, which a release build makes in its place; `os.iso` beside it boots from its initrd, names a disk's partitions and is never released |
 | `zig-out/docs/` | Generated API docs (serve over HTTP: `python3 -m http.server -d zig-out/docs`) |
@@ -1269,7 +1270,7 @@ a binary of its own (`driver_load`), the system calls (`syscall`, `uaccess`), th
 | `tests/user/` | Ring 3 test programs, packaged as `/test/<name>` in the test initrd; their small runtime `lib.zig` (system calls, no standard library) and `linker.ld` |
 | `tests/support/` | QEMU exit device helper for the test kernel |
 | `tests/models/` | Models of the blocking protocols, checked in every order of their steps (see [testing](testing.md#model-checks)) |
-| `tools/` | Tools that are not part of the OS. `tools/modelcheck/` is the model checker; `tools/syscall-survey/` measures which system calls a Linux program needs (`docs/linux-programs.md`); `tools/bench/` compares speed with Linux; `tools/mkgpt/` writes a GPT; `tools/mkfat/` and `tools/mkerofs/` make FAT32 and EROFS volumes; `tools/mkfs-myfs/` and `tools/fsck-myfs/` make and check [myfs](filesystem.md) volumes; `tools/crash-replay/` replays a recorded run at every crash point; `tools/net-peer/` is the host's end of the network tests (and, with `--serve`, the "userland" scenario's copy of an archive); `tools/seed/` makes the seed (CI only) and pins it; `tools/userland-list/` makes the list of packages `userland install debian` fetches; `tools/seed-debs/` makes the seed's packages into `.deb` files again, for the "userland" scenario to serve |
+| `tools/` | Tools that are not part of the OS. `tools/modelcheck/` is the model checker; `tools/syscall-survey/` measures which system calls a Linux program needs (`docs/linux-programs.md`); `tools/bench/` compares speed with Linux; `tools/mkgpt/` writes a GPT; `tools/mkfat/` and `tools/mkerofs/` make FAT32 and EROFS volumes; `tools/mkfs-myfs/` and `tools/fsck-myfs/` make and check [myfs](filesystem.md) volumes; `tools/crash-replay/` replays a recorded run at every crash point; `tools/net-peer/` is the host's end of the network tests (and, with `--serve`, the "userland" scenario's copy of an archive); `tools/seed/` makes the seed (CI only) and pins it; `tools/archive/` makes the archive CI's `apt` installs from (CI only) and pins it; `tools/userland-list/` makes the list of packages `userland install debian` fetches, and the archive's; `tools/seed-debs/` makes the seed's packages into `.deb` files again, for the "userland" scenario to serve |
 | `scripts/` | Build, run, test, release, CI install scripts and the GDB setup |
 | `VERSION` | `<major>.<minor>` of the next release (see [releases](#releases)) |
 | `linker.ld`, `limine.conf` | Kernel link layout (a position-independent executable linked at 0xffffffff80000000) and boot menu, which turns on KASLR |
@@ -1415,7 +1416,7 @@ Nothing is tagged by hand.
   24 MiB (25 292 800 bytes, 2026-12-09): the kernel 10.9 MiB, the
   system's image 9.1 MiB, Limine and the drivers the rest. Nothing of
   Debian's is published: not on the ISO (no C library, no package, no
-  seed), and not beside it. The seed is an artifact of the "Seed"
+  seed), and not beside it. The seed and the archive are artifacts of the "Seed"
   workflow that only CI's jobs fetch, and the tests' C library
   (`sysroot/`) stays in CI's cache and its test images. The release
   notes say how the ISO is used and list the commits since the previous
@@ -1507,6 +1508,78 @@ unpacks nothing, whatever the boot loader brought.
 `seed ARCHIVE ROOT` (`zig-out/bin/bin-seed`, a static Linux program)
 unpacks an archive onto a directory the way the first boot does, on MyOS
 or on the host, for trying a seed.
+
+### The archive, Debian's own packages for CI's `apt`
+
+CI's cases must not need Debian's archive, and `apt` is only tested for
+real against Debian's own files. So a part of that archive is kept
+beside the seed, in the same way: the archive, one tar file that the
+QEMU scenario `userland` unpacks on the host and serves to the Debian
+it installed ([testing](testing.md)). It is not published, and no image
+holds it.
+
+- **What is in it**, below `debian/`, each file as
+  `snapshot.debian.org` has it at the seed's moment:
+  `dists/trixie/InRelease`, Debian's own with its signature (140 KiB);
+  `dists/trixie/main/binary-amd64/Packages.xz`, Debian's own index, all
+  of it (9.7 MiB, some 70,000 packages), also under the name `apt` asks
+  for (`by-hash/SHA256/<its checksum>`, a hard link); and in `pool/` the
+  `.deb` files of `tools/archive/packages.list`, byte for byte: 48
+  packages, 16.5 MiB. The seed's own 69 packages are not in it: the
+  scenario installs those from `.deb` files `tools/seed-debs` makes
+  again ([below](#debian-from-the-prompt)).
+- **The whole index, not a part of it.** `InRelease` is signed and names
+  the index by its checksum, and that is the chain `apt` checks with
+  the keys the seed's `debian-archive-keyring` brought: the scenario's
+  sources line has no `trusted=yes`. An index cut down to the 48
+  packages would be a tenth of the size and quicker for `apt` to read
+  under the emulator, but it would be an index of my own, which no
+  signature of Debian's covers.
+- **Which packages**: `tools/archive/names.txt` names what `apt` is
+  asked for (`curl`, `ca-certificates`, `man-db`, `python3-minimal`,
+  `openssh-client`, `vim-tiny`), and `tools/archive/packages.list` is
+  what those need beyond the seed's packages, themselves included: made,
+  never edited, by `tools/userland-list --needed-by`, which follows
+  `Depends` and `Pre-Depends` through the index (not `Recommends`: the
+  scenario installs with `--no-install-recommends`):
+
+  ```bash
+  snap=http://snapshot.debian.org/archive/debian/20261120T000000Z
+  curl -fsSLO "$snap/dists/trixie/main/binary-amd64/Packages.xz"   # checked as for the image's list
+  zig build && zig-out/bin/userland-list --comment "..." --needed-by tools/archive/names.txt \
+      "$snap" Packages.xz tools/seed/packages.txt >tools/archive/packages.list
+  ```
+
+  Where a dependency leaves a choice (`a | b`, or a name several
+  packages provide) the tool takes what is installed, else the first,
+  which is a guess at what `apt` does. The scenario settles it: `apt`
+  there must fetch every package of the archive once and ask for no
+  other, so a list that is not `apt`'s own choice fails the case.
+- **Made** by `tools/archive/make.sh`: `InRelease` fetched and held to
+  the checksum the script has for it, the index to the checksum
+  `InRelease` has for it, each package to its size and checksum in the
+  list; then packed in name order with one time and no owner, so the
+  same bytes come every time (4 s here; it needs `curl`, `sha256sum`
+  and GNU `tar`, and asks the snapshot archive for nothing but those
+  files, as plain `curl`). The "Seed" workflow runs it after the seed
+  and keeps `archive.tar` as its run's artifact `archive-<the first 12
+  digits of its SHA-256>` for 90 days.
+- **Pinned** by its SHA-256 in `tools/archive/archive.sha256`, copied
+  from the summary of a run on `main` by a commit. While that file says
+  `none` no archive is pinned: nothing is fetched and the scenario
+  leaves out what it does with it, saying so, which is no failure
+  anywhere.
+- **Fetched** by `scripts/fetch-seed.sh archive` into
+  `zig-out/archive/archive.tar`, as the seed is: by CI's setup job into a
+  cache of its own (keyed on the checksum), which the two QEMU jobs that
+  boot into the installed Debian restore (`others` of the release
+  builds). Once one is pinned, its absence there is a failure
+  (`MYOS_SEED_REQUIRED=1`), and what to do is what the seed's absence
+  asks for: start "Seed" by hand on `main`. `MYOS_ARCHIVE=<tar>` names
+  another, and `tools/archive/make.sh zig-out/archive` makes the real
+  one on any host.
+- **Its size** (2026-12-09): `archive.tar` is 25.9 MiB (27,176,960
+  bytes), 48 packages.
 
 ### Debian from the prompt
 
@@ -1713,7 +1786,14 @@ $ reboot
   under the emulator in ReleaseSafe: its fifth boot, which removes
   Debian and installs the three tiny packages, is 5 s of that. With
   KVM, where that boot installs all of Debian again and a sixth goes
-  into it, it takes 1 min 30 s in Debug.
+  into it, it takes 1 min 30 s in Debug. With the archive
+  ([above](#the-archive-debians-own-packages-for-cis-apt)), where the
+  fourth boot has `apt` update from Debian's signed index and install
+  48 of Debian's own packages, the scenario takes 4 min 34 s under the
+  emulator in ReleaseSafe (270, 274 and 276 s; 134, 136 and 142 s
+  without, the same day: 2 min 17 s more, all of it in that boot, 20 s
+  before and 2 min 35 s now), and 2 min 9 s with KVM in Debug
+  (2026-12-09).
 - **The seed's packages as `.deb` files** (`tools/seed-debs`, for the
   scenario `userland` only): CI does not reach Debian's archive, and
   the seed is an installed tree with no `.deb` in it. `seed-debs SEED
