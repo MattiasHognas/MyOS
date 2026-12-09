@@ -186,8 +186,13 @@ pub const FileObject = struct {
     /// failed ones: `pagecache.errorCount`), for the error a holder is
     /// told (`ENOSPC`, not `EIO`).
     no_space: std.atomic.Value(u64) = .init(0),
-    /// Holds: regions of mappings, and calls using it for a moment. Made
-    /// more from nothing only under the filesystem's lock, as it is found.
+    /// Holds: regions of mappings, and calls using it for a moment
+    /// (`holds`). Made more from nothing only under the filesystem's lock,
+    /// as it is found. With `LEAVING` set, one of them is the releaser's:
+    /// the last hold, handed over by `put` and not yet given up
+    /// (`nodeRelease`). The mark is in the count's own word, so whoever
+    /// asks who uses the object (`users`) sees the count and the mark as
+    /// they were at one moment.
     refs: std.atomic.Value(u32) = .init(1),
     /// How often it was held again from nothing (found while it was being
     /// let go of), for `isIdle`.
@@ -242,7 +247,26 @@ pub fn of(n: *const vfs.Node) ?*FileObject {
 /// One more hold on `fo`, by a holder that has one or with the
 /// filesystem's lock held (found in its list).
 pub fn get(fo: *FileObject) void {
-    if (fo.refs.fetchAdd(1, .acq_rel) == 0) _ = fo.revivals.fetchAdd(1, .acq_rel);
+    if (fo.refs.fetchAdd(1, .acq_rel) & HOLDS == 0) _ = fo.revivals.fetchAdd(1, .acq_rel);
+}
+
+/// In `FileObject.refs`: one of the holds counted is the releaser's (the
+/// object is on its way out, unless it is found and held again).
+const LEAVING: u32 = 1 << 31;
+/// In `FileObject.refs`: the holds.
+const HOLDS: u32 = LEAVING - 1;
+
+/// The holds on `fo` now, the releaser's too.
+pub fn holds(fo: *const FileObject) u32 {
+    return fo.refs.load(.acquire) & HOLDS;
+}
+
+/// The holds on `fo` now that somebody uses it by: not the one the
+/// releaser has yet to give up, which is nobody's any more. (The
+/// filesystem's own, `cached`, is among them.)
+pub fn users(fo: *const FileObject) u32 {
+    const refs = fo.refs.load(.acquire);
+    return (refs & HOLDS) -| (refs >> 31);
 }
 
 /// For `Fs.forget`, with the filesystem's lock held: nobody holds `fo`,
@@ -250,20 +274,28 @@ pub fn get(fo: *FileObject) void {
 /// `seen` was taken), so nothing was written to it since it was written
 /// back.
 pub fn isIdle(fo: *FileObject, seen: u64) bool {
-    return fo.refs.load(.acquire) == 0 and fo.revivals.load(.acquire) == seen;
+    return holds(fo) == 0 and fo.revivals.load(.acquire) == seen;
 }
 
 /// Give up a hold on `fo`, from anywhere. Any hold but the last is
 /// counted down here; the last goes through the releaser, which writes
-/// the object back and lets it go (`nodeRelease`). An object its
+/// the object back and lets it go (`nodeRelease`): it stays counted until
+/// then (the object is not freed under whoever finds it meanwhile), and
+/// is marked as nobody's (`LEAVING`) in the same step, so the object does
+/// not look used for it (`users`). Only one hold is ever the releaser's:
+/// a holder that finds the count at one has the only hold, and while the
+/// releaser has one, no other holder finds it so. An object its
 /// filesystem caches (`cached`) is never at its last hold in a call, so a
 /// `read` wakes no thread.
 pub fn put(fo: *FileObject) void {
     var have = fo.refs.load(.acquire);
-    while (have > 1) {
-        have = fo.refs.cmpxchgWeak(have, have - 1, .acq_rel, .acquire) orelse return;
+    while (true) {
+        const next = if (have & HOLDS > 1) have - 1 else have | LEAVING;
+        have = fo.refs.cmpxchgWeak(have, next, .acq_rel, .acquire) orelse {
+            if (next & HOLDS == have & HOLDS) blockfs.releaseLater(&fo.later, node(fo));
+            return;
+        };
     }
-    blockfs.releaseLater(&fo.later, node(fo));
 }
 
 const ops: vfs.Ops = .{
@@ -292,7 +324,13 @@ fn nodeRetain(n: *const vfs.Node) void {
 /// Only from the releaser (or `blockfs.drainLater`), one at a time.
 fn nodeRelease(n: *const vfs.Node) void {
     const fo = of(n).?;
-    if (fo.refs.fetchSub(1, .acq_rel) != 1) return;
+    // The hold handed over is given up: counted down, and the mark of it
+    // gone, in one step.
+    var have = fo.refs.load(.acquire);
+    while (true) {
+        have = fo.refs.cmpxchgWeak(have, (have & HOLDS) - 1, .acq_rel, .acquire) orelse break;
+    }
+    if (have & HOLDS != 1) return;
     // Held again after this (and let go of again: the releaser comes back
     // for it), it is not to be freed by this call.
     const seen = fo.revivals.load(.acquire);

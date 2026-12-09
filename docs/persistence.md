@@ -189,7 +189,14 @@ it is open stays, nameless, until its last descriptor is closed, as
 POSIX has it. On myfs it is put on
 the volume's **orphan list** on the medium, so a crash while it is open
 does not leak its blocks: the next read-write mount frees what the list
-holds. Its room comes back when it is closed.
+holds. Its room comes back when it is closed: the last `close` frees its
+blocks before it returns, so a `statfs` after it shows them and a write
+can use them, as on Linux. A shared mapping that outlives the last
+descriptor keeps the file; its room is back a moment after the mapping
+is gone (a mapping's hold on a file is given up by a kernel thread, not
+inside `munmap`; on Linux inside it). Pages written and not yet written
+into the volume when the file goes are counted as taken a moment longer
+(`docs/todo.md`, FS-98).
 
 ## What happens when the disk fails
 

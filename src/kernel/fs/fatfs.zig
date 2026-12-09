@@ -728,7 +728,7 @@ fn nameGone(v: *Volume, location: u64, first_cluster: u32) vfs.Error!void {
             // file nobody holds: the room is there when `unlink` returns,
             // not when the releaser gets to the object. The file stays
             // listed, with no name and no chain, until that hold goes.
-            const idle = fo.cached and fo.refs.load(.acquire) == 1 and f.refs.load(.acquire) == 1;
+            const idle = fo.cached and filemap.holds(fo) == 1 and f.refs.load(.acquire) == 1;
             if (f.refs.load(.acquire) == 1) {
                 // No node holds it (only its object does): nobody reads
                 // it again, and what was written to it and not yet
@@ -1271,7 +1271,7 @@ fn letOneGo(v: *Volume) void {
         var it = slot.*;
         while (it) |f| : (it = f.hnext) {
             const fo = f.object orelse continue;
-            if (fo.cached and fo.refs.load(.acquire) == 1) return uncache(f);
+            if (fo.cached and filemap.holds(fo) == 1) return uncache(f);
         }
     }
 }

@@ -277,7 +277,7 @@ fn letOneGo(v: *Volume) void {
         v.object_hand = (v.object_hand + 1) % OBJECT_CHAINS;
         var it = v.objects[chain];
         while (it) |fo| : (it = fo.next) {
-            if (fo.cached and fo.refs.load(.acquire) == 1) {
+            if (fo.cached and filemap.holds(fo) == 1) {
                 uncache(fo);
                 return;
             }

@@ -202,7 +202,7 @@ Next free id: IO-18
 
 ## Storage and filesystems
 
-Next free id: FS-98
+Next free id: FS-99
 
 *Planned*
 
@@ -774,21 +774,23 @@ Next free id: FS-98
   when that was not enough; the allocation's own path the same as now
   (a magazine hit takes no lock and looks at nothing new). Done when
   `MYOS_STACK_PEAK_GROWING` is checked against the limit as the peak is.
-- [ ] **FS-97 A file unlinked while open and never read or written
-  through is freed at its last close.** The unlink lets the volume's
-  hold on the file's pages' object go (`markOrphan`, `uncache`); with no
-  other hold that is the object's last, which goes by the releaser, some
-  time later, and until then the object's own hold on the file makes it
-  open to `isOpen` (`onlyKept`: one hold, not kept), so the last close
-  frees nothing and the room is back when the releaser has come. A
-  descriptor that read or wrote keeps the object again in `release`,
-  for this reason; one that did not has no object to keep. On one CPU
-  the releaser is behind by as many files as were closed in a row (the
-  case of the orphans a crash leaves drains it first). An object on its
-  way out counted as kept only (a mark set where `filemap.put` hands
-  the last hold over, taken back by a `get`), so that the close frees
-  the file and `unchainObjects` takes the object out. When a program is
-  seen to meet a full volume after closing such files.
+- [ ] **FS-98 The pages of a removed file that were not yet written
+  back give their room back with the file.** A myfs file written and
+  removed before its pages were written into the volume (its last name
+  gone with nobody holding it, or the last close of one removed while
+  open) has its inode freed at once, but its pages stay in its object
+  until the releaser has discarded it, and each is counted in
+  `Volume.unwritten` until then: `statfs` shows them as taken (`free -
+  unwritten`) and `keepRoom` counts them, for a few ticks (seen
+  2026-12-09 on one CPU under TCG: 100 pages written, the file removed,
+  100 blocks short until the releaser had run). A commit does not take
+  them off either: `writeBackObjects` goes by the chains, which the
+  object has left (`unchainObjects`). The fix: the object's pages
+  counted out of the volume's group in the change that frees the inode
+  (`pagecache_core.Object.group` taken from the object under the
+  cache's lock, with what it counts), or the pages dropped by whoever
+  freed the file, once its change is over. When a program is seen to
+  meet it.
 - [ ] **FS-92 The frames of the system calls that take a path.** What is
   left above a walk in a Debug build, where the next kilobyte is after
   FS-90: each system call that takes a path keeps the `Path.Result` and

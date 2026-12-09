@@ -502,6 +502,29 @@ last holder that finds its file an orphan frees it under `change` and
 `tree` exclusive, if the volume still has it on its orphan list and
 no other `File` of it is open.
 
+A file's page-cache object (`filemap.FileObject`) has a `File` of its
+own, the hold it has on its file, and that one is an open of the file
+only for a mapping (`keepsFile`). An object that was never mapped keeps
+nothing: whoever reads or writes through it has a `File` of their own,
+and its other holders (the volume, which keeps the pages; a commit
+writing them back; the releaser, which the last hold goes through) only
+write, and a write to a freed inode goes nowhere (`FileObject.gone`,
+set in the change that frees it). So the last close of a file removed
+while open frees its blocks itself, whatever the releaser has still to
+do, and `statfs` shows the room when `close` returns. An object that was
+mapped keeps its file while a region of a mapping or a call holds it
+(a page fault reads the file by the object's inode). The hold handed to
+the releaser is not one of those: `filemap.put` marks it in the same
+word as the count (`LEAVING`), the releaser takes mark and hold away in
+one step, and `filemap.users` reads both at once, so on several CPUs a
+region that goes during the question is seen as there or as gone, and
+the releaser's hold never as a user. A file a mapping outlives its
+descriptors on is freed when the mapping's hold has gone through the
+releaser: the object's `File` is then the last, and frees the orphan
+as any last holder does. An orphan's pages are not kept by the volume
+(`unkeep`, at the unlink and at every close that finds it still open),
+so that last hold always comes.
+
 **Room for writes.** The room the volume has for pages written and not
 yet written back is published after every change and commit
 (`Volume.room_now`), so a `write` keeps room for its pages without a

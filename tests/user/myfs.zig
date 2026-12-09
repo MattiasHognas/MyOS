@@ -260,6 +260,52 @@ pub fn main() noreturn {
         expect(umount("/mnt") == lib.err(.BUSY), 68);
         _ = lib.close(big);
         expect(statfs("/mnt").bfree >= before + 100, 69);
+
+        // Opened and neither read nor written, removed while open: their
+        // room comes back at the close as well, with nothing waited for
+        // (their pages are the volume's alone, let go of at the unlink
+        // and still on their way out when the close comes).
+        {
+            var fds: [16]u64 = undefined;
+            for (&fds, 0..) |*fd, i| {
+                const w = open(pathf("unread {d}", .{i}), O.WRONLY | O.CREAT);
+                for (0..10) |_| expect(write(w, &buf) == buf.len, 71);
+                _ = lib.close(w);
+                fd.* = open(pathf("unread {d}", .{i}), O.RDONLY);
+                expect(!lib.isError(fd.*), 72);
+            }
+            expect(lib.syscall(Sys.sync, 0, 0, 0) == 0, 73);
+            const free_held = statfs("/mnt").bfree;
+            for (0..fds.len) |i| expect(call1(Sys.unlink, pathf("unread {d}", .{i})) == 0, 74);
+            expect(statfs("/mnt").bfree <= free_held + 8, 75);
+            for (fds) |fd| _ = lib.close(fd);
+            expect(statfs("/mnt").bfree + 8 >= free_held + fds.len * 20, 76);
+        }
+
+        // Mapped shared once it has no name, the mapping outliving the
+        // descriptor: the file is the mapping's then, and its room is
+        // back when that is gone (a mapping's hold is given up by the
+        // releaser, a moment after the `munmap`).
+        {
+            const w = open("mapped", O.WRONLY | O.CREAT);
+            for (0..10) |_| expect(write(w, &buf) == buf.len, 77);
+            _ = lib.close(w);
+            const fd = open("mapped", O.RDONLY);
+            expect(!lib.isError(fd) and lib.syscall(Sys.sync, 0, 0, 0) == 0, 78);
+            const free_held = statfs("/mnt").bfree;
+            expect(call1(Sys.unlink, "mapped") == 0, 79);
+            const m = lib.syscall6(Sys.mmap, 0, 10 * buf.len, 1, 1, fd, 0); // PROT_READ, MAP_SHARED
+            expect(!lib.isError(m), 107);
+            _ = lib.close(fd);
+            const bytes: [*]const u8 = @ptrFromInt(m);
+            expect(bytes[5 * buf.len + 1] == buf[1] and statfs("/mnt").bfree <= free_held + 8, 108);
+            expect(lib.munmap(m, 10 * buf.len) == 0, 109);
+            var tries: usize = 0;
+            while (statfs("/mnt").bfree + 8 < free_held + 20) : (tries += 1) {
+                expect(tries < 10_000, 110);
+                lib.yield();
+            }
+        }
         expect(call1(Sys.unlink, "x") == 0, 70);
     }
 
