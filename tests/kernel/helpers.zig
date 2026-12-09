@@ -4558,8 +4558,17 @@ pub fn timerChecks() u32 {
     tm_len = 0;
 
     const flags = cpu.saveAndDisableInterrupts();
-    const start = timer.now();
-    for (&timers, delays) |*t, d| timer.add(t, d);
+    // All five armed within one tick, so that each is due at `start`
+    // plus its delay: the tick is the clock's and goes on with
+    // interrupts off, so the arming is done again where a tick's edge
+    // fell inside it.
+    var start = timer.now();
+    while (true) {
+        for (&timers, delays) |*t, d| timer.add(t, d);
+        if (timer.now() == start) break;
+        for (&timers) |*t| _ = timer.cancel(t);
+        start = timer.now();
+    }
     if (timer.pending() != pending_before + 5) return 1;
     // Timer 4 is cancelled before it is due.
     if (!timer.cancel(&timers[4]) or timer.cancel(&timers[4])) return 2;
@@ -4606,10 +4615,15 @@ pub fn timerChecks() u32 {
     // on the tick it was last set for.
     tm_len = 0;
     const irq = cpu.saveAndDisableInterrupts();
-    const from = timer.now();
-    timer.set(&timers[0], 2);
-    timer.set(&timers[0], 8);
-    timer.set(&timers[0], 4);
+    // Within one tick, as the arming above.
+    var from = timer.now();
+    while (true) {
+        timer.set(&timers[0], 2);
+        timer.set(&timers[0], 8);
+        timer.set(&timers[0], 4);
+        if (timer.now() == from) break;
+        from = timer.now();
+    }
     const once = timer.pending() == pending_before + 1;
     cpu.restoreInterrupts(irq);
     if (!once) return 15;
