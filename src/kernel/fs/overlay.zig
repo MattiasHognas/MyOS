@@ -19,7 +19,16 @@
 //! VFS's cache of names keeps it as it keeps any filesystem's: a name only
 //! the image has is asked of the layers once, and is one look in the
 //! cache after. The handles kept are the layers' own, with the layer's
-//! index in their top byte (`HANDLE_SHIFT`).
+//! index above them (`HANDLE_SHIFT`).
+//!
+//! **A directory has one handle for as long as it is there**
+//! (`vfs.Fs.dirs_last`, `lasting`), so a walk from a directory a process
+//! holds starts at it (`vfs.From`): the topmost lower layer's handle of
+//! it, if a lower layer has it, whether the top has a copy of it or not
+//! (a copy-up changes nothing a program sees, and not the handle); the
+//! top's own, if the top alone has it. A directory a lower layer has a
+//! part of is never renamed, and one made where such a one was taken
+//! away is another directory, the top's alone.
 //!
 //! **Changes** go to the top layer, one at a time (`Overlay.lock`): each
 //! decides from what the layers hold, then makes one operation of the
@@ -86,14 +95,20 @@ const vfs = @import("../vfs.zig");
 /// The most layers an overlay has (Linux's has up to 500 lower ones).
 pub const MAX_LAYERS = 4;
 
-/// Where a layer's index is in a handle of the overlay's: the top byte.
-/// The top layer's handles are its own; a lower layer's handle that does
-/// not fit below is not kept (0).
-const HANDLE_SHIFT = 56;
+/// Where a layer's index is in a handle of the overlay's: above the
+/// layer's own handle, the two in the 40 bits the VFS makes the cache's
+/// id of a directory from (`vfs.dirId`). The top layer's handles are its
+/// own; a handle that does not fit below is not kept (0).
+pub const HANDLE_SHIFT = 38;
 const INNER: u64 = (1 << HANDLE_SHIFT) - 1;
 
+/// Where a layer's index is in an inode number (`inoIn`) and in a
+/// listing's position (`LOWER`): the top byte.
+pub const NUMBER_SHIFT = 56;
+const NUMBER_INNER: u64 = (1 << NUMBER_SHIFT) - 1;
+
 /// A listing's position in a lower layer: this bit, the layer's index
-/// from `HANDLE_SHIFT` up, and the layer's own position below (which must
+/// from `NUMBER_SHIFT` up, and the layer's own position below (which must
 /// stay below 2^56: EROFS's, a byte offset in the directory, does). The
 /// top layer's positions are its own (myfs's stay below 2^62). A myfs
 /// below the top does not fit: its listing there ends at the first
@@ -136,6 +151,9 @@ pub const Overlay = struct {
     files: [FILE_CHAINS]?*Follow = @splat(null),
     /// Mounted for good (`busy`).
     fixed: bool = true,
+    /// Every layer's handle of a directory lasts, and so the overlay's
+    /// (`vfs.Fs.dirs_last`, `lasting`).
+    lasts: bool = false,
 };
 
 /// A filesystem of `layers` (the top first, at least one), into `out`.
@@ -147,6 +165,7 @@ pub fn make(gpa: std.mem.Allocator, layers: []const *const vfs.Fs, locks: Locks,
     const o = gpa.create(Overlay) catch return false;
     o.* = .{ .gpa = gpa, .lock = locks.changes, .files_lock = locks.files, .count = @intCast(layers.len) };
     for (layers, 0..) |l, i| o.layers[i] = l;
+    o.lasts = dirsLast(o);
     fill(out, o);
     return true;
 }
@@ -173,6 +192,7 @@ noinline fn fill(out: *vfs.Fs, o: *Overlay) void {
         // By directories if the top goes by them: the handle of the
         // overlay's own directory is the top's of its own.
         .root = handleOf(0, o.layers[0].root),
+        .dirs_last = o.lasts,
     };
     // Changed only if the top can be.
     if (o.layers[0].create == null) return;
@@ -188,6 +208,13 @@ noinline fn fill(out: *vfs.Fs, o: *Overlay) void {
     out.link = link;
     out.copy_up = copyUp;
     out.set_times = setTimes;
+}
+
+/// Whether a directory's handle lasts (`vfs.Fs.dirs_last`, `lasting`):
+/// if every layer's does.
+fn dirsLast(o: *const Overlay) bool {
+    for (o.layers[0..o.count]) |l| if (!l.dirs_last) return false;
+    return true;
 }
 
 fn of(ctx: *anyopaque) *Overlay {
@@ -359,13 +386,13 @@ fn handleOf(layer: usize, inner: u64) u64 {
 
 /// The inode number `stat` gives what layer `layer` numbers `ino`: the top
 /// layer's as it is, a lower layer's with the layer's index in its top
-/// byte (as a handle's, `HANDLE_SHIFT`), so that no file of one layer has
+/// byte (`NUMBER_SHIFT`), so that no file of one layer has
 /// another's number. A lower layer's own numbers stay below 2^56 (EROFS's,
 /// a node's place; the initrd's, a block of its archive: `tar.inoOf`).
 /// 0, no number, stays 0.
 pub fn inoIn(layer: usize, ino: u64) u64 {
     if (layer == 0 or ino == 0) return ino;
-    return (ino & INNER) | @as(u64, layer) << HANDLE_SHIFT;
+    return (ino & NUMBER_INNER) | @as(u64, layer) << NUMBER_SHIFT;
 }
 
 /// A node of layer `layer`, numbered as `inoIn` says.
@@ -382,12 +409,113 @@ fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
     const o = of(ctx);
     var f: Found = undefined;
     find(o, path, target, false, &f);
+    told(o, path, &f, out);
+}
+
+/// `what` once the layers said what is at `path` (`f`, which is written
+/// over): into `out`. A function of its own, as each of those it calls:
+/// `what`'s frame is under every call into a layer a walk makes, and
+/// what is done after a layer answered is not in it.
+noinline fn told(o: *const Overlay, path: []const u8, f: *Found, out: *vfs.What) void {
     out.* = f.w;
     out.whiteout = false;
-    if (f.top) |t| {
-        out.handle = handleOf(t, f.w.handle);
-        out.lower = t != 0 and f.w.kind == .file;
+    const t = f.top orelse return;
+    out.handle = handleOf(t, f.w.handle);
+    out.lower = t != 0 and f.w.kind == .file;
+    if (!mayMerge(o, path, f)) return;
+    const handle = lasting(o, path, &f.w);
+    if (handle == UNKNOWN) out.* = .{ .kind = .unknown } else out.handle = handle;
+}
+
+/// What `lasting` says where a layer could not say.
+const UNKNOWN: u64 = std.math.maxInt(u64);
+
+/// Whether what `f` found at `path` is a directory of the top layer that
+/// a lower layer's may be merged with, whose handle is then that one's
+/// (`lasting`): any directory of the top but an opaque one and the
+/// overlay's own. Not over a layer whose handles of directories do not
+/// last (an archive in memory, read by the path, has none): there a
+/// directory is known by the topmost layer's handle of it, which is
+/// another once it is copied up, and nothing starts a walk at it.
+fn mayMerge(o: *const Overlay, path: []const u8, f: *const Found) bool {
+    return o.lasts and f.top == 0 and f.w.kind == .directory and !f.w.opaque_dir and o.count > 1 and path.len > 1;
+}
+
+/// The handle of the directory `path`, which the top layer has, not
+/// opaque (`w`: what the top said of it, which is written over): the
+/// one it has for as long as it is there. A directory a lower layer has
+/// is known by the topmost such layer's handle of it, before it is
+/// copied up (`find` says that layer then) and after, when the top has a
+/// directory merged with it: so here that layer is looked for, and only
+/// a directory no lower layer has a part of is known by the top's
+/// handle. `UNKNOWN`: a layer could not say.
+///
+/// A lasting handle it is (`vfs.Fs.dirs_last`): the lower layers never
+/// change, a directory one of them has a part of is never renamed
+/// (`rename`, `error.CrossDevice`), nor is one above it, and one made
+/// where it was taken away is opaque, the top's alone; a directory of
+/// the top alone is renamed only to where no lower layer has a name, and
+/// keeps the top's handle.
+///
+/// Each lower layer is asked by the path alone first: most directories
+/// of the top are in none of them (a userland's tree over the image),
+/// and that is one look that ends at the first name the layer has not.
+/// Only where one has a directory there is it found out whether it
+/// applies (`reach`: no whiteout and no opaque directory above hides
+/// it).
+///
+/// (Each step a function of its own that has returned before the next:
+/// a layer is asked under them, deep on a walk's stack.)
+noinline fn lasting(o: *const Overlay, path: []const u8, w: *vfs.What) u64 {
+    const own = handleOf(0, w.handle);
+    const first = lowerDir(o, path, w);
+    if (first == 0) return own;
+    if (first == 0xff) return UNKNOWN;
+    const first_handle = handleOf(first, w.handle);
+    const applies = reach(o, path);
+    if (applies == 0xff) return UNKNOWN;
+    return mergedWith(o, path, applies, .{ first, first_handle, own }, w);
+}
+
+/// For `lasting`: the topmost lower layer that has a directory at
+/// `path`, asked by the path alone (what it says in `w`); 0: none has,
+/// 0xff: one could not say.
+noinline fn lowerDir(o: *const Overlay, path: []const u8, w: *vfs.What) u8 {
+    for (1..o.count) |i| {
+        whatIn(o, i, path, w, &.{});
+        if (w.kind == .unknown) return 0xff;
+        if (w.kind == .directory) return @intCast(i);
     }
+    return 0;
+}
+
+/// For `lasting`: the handle of the top's directory `path`, where the
+/// lower layers in `applies` (a bit each) apply. As `gather` goes down
+/// the layers under the top's directory: the first that applies and has
+/// something there is merged with it if that is a directory, and hides
+/// the rest if not. `known`: the layer `lowerDir` found, the handle of
+/// its directory, and the top's own.
+noinline fn mergedWith(o: *const Overlay, path: []const u8, applies: u8, known: [3]u64, w: *vfs.What) u64 {
+    const own = known[2];
+    for (1..o.count) |i| {
+        if (applies & bit(i) == 0) continue;
+        if (i == known[0]) return known[1];
+        whatIn(o, i, path, w, &.{});
+        if (w.kind == .unknown) return UNKNOWN;
+        if (w.whiteout) return own;
+        if (w.kind == .none) continue;
+        return if (w.kind == .directory) handleOf(i, w.handle) else own;
+    }
+    return own;
+}
+
+/// The handle `what` gives for what `f` found at `path` (0: none).
+noinline fn handleAt(o: *const Overlay, path: []const u8, f: *const Found) u64 {
+    const t = f.top orelse return 0;
+    if (!mayMerge(o, path, f)) return handleOf(t, f.w.handle);
+    var w = f.w;
+    const handle = lasting(o, path, &w);
+    return if (handle == UNKNOWN) 0 else handle;
 }
 
 /// The layer a handle of `what`'s is of, or null.
@@ -512,7 +640,7 @@ noinline fn dirMeta(o: *const Overlay, path: []const u8, out: *vfs.Meta) bool {
 
 /// `vfs.Fs.next`: the top layer's entries, then each lower one's that no
 /// layer above has (the file's top comment). The position: the top's
-/// own, or `LOWER` with the layer and its own (`HANDLE_SHIFT`).
+/// own, or `LOWER` with the layer and its own (`NUMBER_SHIFT`).
 fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.DirEntry {
     const o = of(ctx);
     var f: Found = undefined;
@@ -533,7 +661,7 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
 /// layers, a subdirectory's as `dirMeta` says (it may be merged too).
 /// `path` is room for a path.
 noinline fn numberEntry(o: *const Overlay, dir: []const u8, layers: u8, cookie: u64, path: []u8, e: *vfs.DirEntry) void {
-    const i: usize = if (cookie & LOWER == 0) 0 else @intCast((cookie >> HANDLE_SHIFT) & 0x3f);
+    const i: usize = if (cookie & LOWER == 0) 0 else @intCast((cookie >> NUMBER_SHIFT) & 0x3f);
     if (e.kind != .directory or @popCount(layers) == 1) {
         e.ino = inoIn(i, e.ino);
         return;
@@ -549,8 +677,8 @@ noinline fn numberEntry(o: *const Overlay, dir: []const u8, layers: u8, cookie: 
 /// `next` over the layers in `layers` (a bit each), into `out`; false at
 /// the end. `path` is room for a directory's path and a name.
 noinline fn nextIn(o: *const Overlay, dir: []const u8, layers: u8, cookie: *u64, name_buf: []u8, path: []u8, out: *vfs.DirEntry) bool {
-    var i: usize = if (cookie.* & LOWER == 0) 0 else @intCast((cookie.* >> HANDLE_SHIFT) & 0x3f);
-    var at: u64 = if (cookie.* & LOWER == 0) cookie.* else cookie.* & INNER;
+    var i: usize = if (cookie.* & LOWER == 0) 0 else @intCast((cookie.* >> NUMBER_SHIFT) & 0x3f);
+    var at: u64 = if (cookie.* & LOWER == 0) cookie.* else cookie.* & NUMBER_INNER;
     while (i < o.count) : ({
         i += 1;
         at = 0;
@@ -559,14 +687,14 @@ noinline fn nextIn(o: *const Overlay, dir: []const u8, layers: u8, cookie: *u64,
         const l = o.layers[i];
         const f = l.next orelse continue;
         while (f(l.ctx, dir, &at, name_buf)) |e| {
-            if (i != 0 and at > INNER) break; // (past what a position here holds)
-            cookie.* = if (i == 0) at else LOWER | @as(u64, i) << HANDLE_SHIFT | at;
+            if (i != 0 and at > NUMBER_INNER) break; // (past what a position here holds)
+            cookie.* = if (i == 0) at else LOWER | @as(u64, i) << NUMBER_SHIFT | at;
             if (i != 0 and hiddenAbove(o, dir, e.name, layers & above(i), path)) continue;
             out.* = e;
             return true;
         }
     }
-    cookie.* = LOWER | @as(u64, MAX_LAYERS) << HANDLE_SHIFT;
+    cookie.* = LOWER | @as(u64, MAX_LAYERS) << NUMBER_SHIFT;
     return false;
 }
 
@@ -642,10 +770,23 @@ fn unlockChanges(o: *const Overlay) void {
 
 /// Whether what the layers have at the name of `at` (`f`, from `find`) is
 /// what the caller found there, if it found something.
-fn isWas(at: *const vfs.Name, f: *const Found) bool {
+fn isWas(o: *const Overlay, at: *const vfs.Name, f: *const Found) bool {
     if (at.was == 0 or at.path.len == 1) return true;
+    if (f.top == null) return false;
+    return isHandle(o, at.path, f, at.was);
+}
+
+/// Whether `want` is the handle `what` gives for what `f` found at
+/// `path` (`handleAt`), with the layers below asked only if it may be
+/// one of theirs: the top's own handle of a directory was given for a
+/// directory of the top alone, which never comes to be merged with a
+/// lower layer's (`lasting`), so it is that directory's still.
+fn isHandle(o: *const Overlay, path: []const u8, f: *const Found, want: u64) bool {
     const t = f.top orelse return false;
-    return handleOf(t, f.w.handle) == at.was;
+    const own = handleOf(t, f.w.handle);
+    if (own == want) return want != 0;
+    if (want >> HANDLE_SHIFT == 0 or !mayMerge(o, path, f)) return false;
+    return handleAt(o, path, f) == want;
 }
 
 /// The top layer's handle of what `f` found, for the top to find there
@@ -655,11 +796,10 @@ fn topWas(f: *const Found) u64 {
 }
 
 /// The directory the caller found the name of `at` in (`at.dir`) is the
-/// one at its path now: the topmost layer's there, or a lower layer's
-/// that is merged with the top's (a directory is the same one after it
-/// is copied up, and the cache of names may still know it by the lower
-/// layer's handle). `error.Stale` if it is another, or none. Nothing is
-/// looked at for a caller that found none (`at.dir` 0: by the path).
+/// one at its path now, by its handle (`isHandle`: a directory has one
+/// handle, before it is copied up and after). `error.Stale` if it is
+/// another, or none. Nothing is looked at for a caller that found none
+/// (`at.dir` 0: by the path).
 noinline fn sameDir(o: *const Overlay, at: *const vfs.Name) vfs.ChangeError!void {
     if (at.dir == 0) return;
     const dir = parentOf(at.path);
@@ -667,23 +807,14 @@ noinline fn sameDir(o: *const Overlay, at: *const vfs.Name) vfs.ChangeError!void
     var f: Found = undefined;
     find(o, dir, &.{}, false, &f);
     if (f.w.kind == .unknown) return error.Io;
-    const t = f.top orelse return error.Stale;
-    if (f.w.kind != .directory) return error.Stale;
-    if (handleOf(t, f.w.handle) == at.dir) return;
-    // A lower layer's handle, and the top has a directory there now:
-    // merged with that one, or another made in its place.
-    const i = at.dir >> HANDLE_SHIFT;
-    if (i == 0 or i >= o.count or t != 0) return error.Stale;
-    find(o, dir, &.{}, true, &f);
-    if (f.top != 0 or f.merged & bit(@intCast(i)) == 0) return error.Stale;
-    whatIn(o, @intCast(i), dir, &f.w, &.{});
-    if (handleOf(@intCast(i), f.w.handle) != at.dir) return error.Stale;
+    if (f.top == null or f.w.kind != .directory) return error.Stale;
+    if (!isHandle(o, dir, &f, at.dir)) return error.Stale;
 }
 
 /// What the caller found (`at`) is what the layers have (`f`, the name's):
 /// the name, if it found something there; else the directory.
 fn asFound(o: *const Overlay, at: *const vfs.Name, f: *const Found) vfs.ChangeError!void {
-    if (at.was != 0) return if (isWas(at, f)) {} else error.Stale;
+    if (at.was != 0) return if (isWas(o, at, f)) {} else error.Stale;
     return sameDir(o, at);
 }
 

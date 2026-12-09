@@ -3947,7 +3947,9 @@ fn heldDirectories() TestError!void {
 
 /// An open directory and a working directory as objects, and the links
 /// of `/proc` that lead to one (`/test/dirobj`): on `/tmp`, then on a
-/// myfs volume and on an overlay over it (`image_cases.dirObjects`).
+/// myfs volume and on an overlay over it (`image_cases.dirObjects`); and
+/// the directories of an overlay over an EROFS volume, whose handles
+/// last, walked from by the object (`image_cases.overlayHeld`).
 fn directoryObjects() TestError!void {
     const code = helpers.runProgram("/test/dirobj") orelse return error.Failed;
     if (code != 0) report("/test/dirobj failed check", code);
@@ -3955,6 +3957,7 @@ fn directoryObjects() TestError!void {
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
     try expectChecks("directories as objects on myfs and an overlay", myfs_cases.onThread(image_cases.dirObjects));
+    try expectChecks("directories held in an overlay over an EROFS volume", myfs_cases.onThread(image_cases.overlayHeld));
 }
 
 /// The mount table filled beside the boot's mounts, walked and emptied
@@ -4527,7 +4530,15 @@ fn scenarioBench(only: []const u8) noreturn {
     if (port.len != 0) helpers.useQemuAddress();
     const p = process.spawnPath("/usr/bin/bench", .{ .argv = &.{ "bench", only, port } }) catch |e|
         panicFmt("bench scenario: cannot start /usr/bin/bench: {s}", .{@errorName(e)});
-    const code = process.wait(p);
+    var code = process.wait(p);
+    // The overlay's benchmarks (`overlay_*`): the disk's volumes are free
+    // again, and `mount` makes no overlay, so it is laid here and the
+    // program run once more for them alone.
+    if (code == 0 and image_cases.benchOverlay()) {
+        const again = process.spawnPath("/usr/bin/bench", .{ .argv = &.{ "bench", only, "", "overlay" } }) catch |e|
+            panicFmt("bench scenario: cannot start /usr/bin/bench again: {s}", .{@errorName(e)});
+        code = process.wait(again);
+    }
     const card = root.drivers.virtio_net.stats;
     var line: [200]u8 = undefined;
     if (port.len != 0) serial.puts(std.fmt.bufPrint(&line, "bench,note,virtio-net: {d} frames received, {d} interrupts, {d} rounds, {d} with the budget used, interrupt off {d} times\n", .{ card.frames, card.interrupts, card.rounds, card.budget_spent, card.irq_off }) catch unreachable);

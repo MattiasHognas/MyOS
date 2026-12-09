@@ -213,10 +213,11 @@ Next free id: FS-101
   act on the walk's answer now, and an open directory and a working
   directory are objects that follow a `rename` and know a removal
   (`dirs.zig`), which a walk from them starts at where the filesystem's
-  handle of a directory lasts; but a filesystem is still asked by a path
-  in the calls that only read, and the path of a held directory is a
-  text the VFS rewrites, which those calls go by. To do: the walk
-  hands out what it came to as an object (the mount and the
+  handle of a directory lasts (the system's root, an overlay, too); but
+  a filesystem is still asked by a path in the calls that only read,
+  and the path of a held directory is a text the VFS rewrites, which
+  those calls go by. To do: the walk hands out what it came to as an
+  object (the mount and the
   filesystem's handle, as the cache of names keeps them); every call
   acts on that; a walk from an open directory or the working directory
   starts at its object; the overlay's record of an open file (`Follow`)
@@ -241,7 +242,9 @@ Next free id: FS-101
     (`vfs.Dir`), told of every `rename` and `rmdir`, whose present path
     the calls through them go by; and a walk from one starts at the
     object (its mount and the filesystem's handle of it: myfs, the
-    filesystems in memory, EROFS), a move of a directory is waited for
+    filesystems in memory, EROFS, and the overlay, whose directory has
+    one handle before its copy-up and after: the topmost read-only
+    layer's, or the top's own), a move of a directory is waited for
     by whoever reads a held directory's path, an object is made only of
     the directory its walk found, a removed directory answers
     `stat(".")`, `fstat` and `openat(fd, ".")` as Linux's, and `umount`
@@ -249,14 +252,11 @@ Next free id: FS-101
     ([architecture](architecture.md#subsystems),
     [decisions](decisions.md)). Left:
     - What a walk from a held directory still goes by its text for:
-      the overlay (a merged directory has its lower layer's handle
-      until it is copied up and its top's after, so its handle does not
-      last; it needs merged directories as objects of its own, as the
-      last point below does), FAT32 (a directory's handle is a place on
-      the disk, used again), `/proc`, `/sys` and `/dev/pts` (nothing is
-      kept of them): there a relative path costs more the deeper its
-      directory is. And in every filesystem: the text is still the
-      walk's output (views are asked about each path, mount points are
+      FAT32 (a directory's handle is a place on the disk, used again),
+      `/proc`, `/sys` and `/dev/pts` (nothing is kept of them), and an
+      overlay over the archive in memory (which has no handles): there
+      a relative path costs more the deeper its directory is. And in
+      every filesystem: the text is still the walk's output (views are asked about each path, mount points are
       found by it, and the calls after the walk ask by it), so it is
       copied for every relative path; `..` from a held directory is
       taken from the text, not from the directory's parent (FS-29); a
@@ -299,10 +299,13 @@ Next free id: FS-101
       numbers of its own for its open directories), and the overlay
       reads its lower layers and looks a name up in its top by it
       (`overlay.zig` `sameDir`, `vfs.nameIn`: one more lookup in the
-      top a change, and for a directory still known by a lower layer's
-      handle after its copy-up a second pass over the layers), until
-      the overlay keeps its merged directories as objects of its own.
-      With it goes the VFS's own look by the path at the directory of a
+      top a change; and the handle of a directory of the top is found
+      by asking the layers below by the path, `lasting`: one look that
+      fails at the first name for a directory the top alone has, a
+      walk over the layers for one merged with a lower layer's), until
+      the overlay is asked by a directory's handle and a name, and
+      keeps for a directory of its top which layers are merged with
+      it. With it goes the VFS's own look by the path at the directory of a
       name when a change began in the mount since the walk (`dirNow`).
     - The mode and owner of what `mkdir`, `mknod` and `bind` make given
       with the call, not by its path after (`syscall.zig`,
@@ -432,10 +435,13 @@ Next free id: FS-101
   (`fs/overlay.zig`). Measured on `/usr/bin` and
   `/usr/lib/x86_64-linux-gnu` of Debian's tree, against the same tree
   on overlayfs over EROFS and ext4 in the Linux guest (taken out of
-  the overlay's measurement, 2026-12-08).
+  the overlay's measurement, 2026-12-08). The benchmark has it since
+  2026-12-09: `overlay_tree_walk` (the image's tree of 16 by 16 by 16
+  listed and each name looked at through the overlay) is 1.69 µs an
+  entry against Linux's 0.28 µs, where `erofs_tree_walk` is 0.59 µs.
   - *Done when*: `ls -l` of both, cached and from the
-    disk, is within twice Linux's, with the numbers in
-    [development](development.md).
+    disk, is within twice Linux's, and so is `overlay_tree_walk`, with
+    the numbers in [development](development.md).
 - [ ] **FS-55 A `stat` and a walk of a tree as fast as ext4's**: with one
   copy `native_stat` is 2.3 times Linux (530 ns against 228 ns; alone
   2.45, 2.27 and 1.96 times with 1, 2 and 4 copies), `native_tree_walk`
@@ -613,7 +619,9 @@ Next free id: FS-101
   a whiteout, or over an empty directory of the image's). One operation
   of myfs's that renames and sets the opaque flag together, so a crash
   leaves neither the image's names showing through nor the rename half
-  done.
+  done. (Opaque, the moved directory is still the state's alone, so it
+  keeps its handle: what a walk from a held directory goes by,
+  `lasting` in `fs/overlay.zig`.)
   - *Done when*: the host test's model renames such directories, and
     `myfs_persist` crash states keep the rename and the flag together.
 - [ ] **FS-44 A copy-up that keeps the image's holes**: the overlay's

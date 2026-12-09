@@ -39,7 +39,8 @@
 //! random, cached and cold, small appends each made durable with `fsync`,
 //! small files made, looked at and removed, names looked up in a large
 //! directory, and a tree walked; on the system's own filesystem (myfs on
-//! MyOS, ext4 on Linux), FAT32 and EROFS. Nanoseconds per call (see the
+//! MyOS, ext4 on Linux), FAT32 and EROFS; then through an overlay of the
+//! first over the last (`overlay_*`). Nanoseconds per call (see the
 //! section for what a call is in each).
 //!
 //! Then, where the machine has a network card and the host a peer
@@ -453,6 +454,17 @@ pub fn main(init: std.process.Init.Minimal) void {
     const args = init.args.vector;
     if (args.len > 1 and std.mem.span(args[1]).len > 0) only = std.mem.span(args[1]);
     if (args.len > 2) host_port = std.fmt.parseInt(u16, std.mem.span(args[2]), 10) catch 0;
+    // A fourth argument "overlay": the kernel has an overlay at `FS_MNT`,
+    // and only its benchmarks are run (`runOverlay`).
+    if (args.len > 3 and std.mem.eql(u8, std.mem.span(args[3]), "overlay")) {
+        overlay_given = true;
+        runOverlay(cpuCount());
+        dumpFile("/proc/lockstat");
+        dumpFile("/proc/syscalls");
+        dumpFile("/proc/profile");
+        print("BENCH_DONE\n", .{});
+        exit(0);
+    }
     var uts: linux.utsname = undefined;
     _ = linux.uname(&uts);
     const cpus = cpuCount();
@@ -482,6 +494,7 @@ pub fn main(init: std.process.Init.Minimal) void {
     runHttp(cpus);
     runConnections(cpus);
     runStorage(cpus);
+    runOverlay(cpus);
     runHostReceive();
     if (selected("dotnet")) runDotnet();
     // MyOS's counters, where there are any (Linux has no such files): where
@@ -1413,23 +1426,32 @@ fn fsCopies(cpus: usize, i: usize) ?usize {
     return if (c <= @min(cpus, FS_MAX_COPIES)) c else null;
 }
 
+/// Before the first storage benchmark, once: the disk there (Linux's
+/// modules), the buffers filled, the mount point, and the TSC's rate for
+/// the deadline (`fs_limit_cycles`).
+var storage_ready = false;
+fn storageReady() void {
+    if (storage_ready) return;
+    storage_ready = true;
+    if (linux.getpid() == 1) linuxStorage();
+    for (&fs_bufs) |*b| {
+        for (b, 0..) |*x, i| x.* = @truncate(i *% 131 +% 7);
+    }
+    _ = linux.mkdir(FS_MNT, 0o755);
+    const n0 = now();
+    const c0 = rdtsc();
+    const pause: linux.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+    _ = linux.nanosleep(&pause, null);
+    fs_limit_cycles = @intFromFloat(@as(f64, FS_LIMIT_NS) * @as(f64, @floatFromInt(rdtsc() - c0)) / @as(f64, @floatFromInt(now() - n0)));
+}
+
 /// Mount each volume this kernel has a filesystem for, measure it, and
 /// unmount it.
 fn runStorage(cpus: usize) void {
     var any = false;
     for (fs_volumes) |v| any = any or fsSelected(v.label);
     if (!any) return;
-    if (linux.getpid() == 1) linuxStorage();
-    for (&fs_bufs) |*b| {
-        for (b, 0..) |*x, i| x.* = @truncate(i *% 131 +% 7);
-    }
-    _ = linux.mkdir(FS_MNT, 0o755);
-    // The TSC's rate, for the deadline.
-    const n0 = now();
-    const c0 = rdtsc();
-    const pause: linux.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
-    _ = linux.nanosleep(&pause, null);
-    fs_limit_cycles = @intFromFloat(@as(f64, FS_LIMIT_NS) * @as(f64, @floatFromInt(rdtsc() - c0)) / @as(f64, @floatFromInt(now() - n0)));
+    storageReady();
     for (&fs_volumes) |*v| {
         if (!fsSelected(v.label)) continue;
         const rc = linux.mount(v.device, FS_MNT, v.fstype, if (v.writable) 0 else linux.MS.RDONLY, 0);
@@ -1476,6 +1498,62 @@ fn storageSet(cpus: usize) void {
     fsBench("lookup_cold", 1, prepBigCold, opLookupCold);
     fsBench("tree_walk_cold", 1, prepTreeCold, opWalk);
     fsBench("tree_walk", 1, prepTree, opWalk);
+}
+
+// --- An overlay: a writable filesystem laid over a read-only one.
+
+/// What `overlay_*` measures: the EROFS volume's tree with a directory of
+/// the system's own filesystem laid over it, empty at first, as an
+/// installed system's root is (MyOS: its state volume's tree over the
+/// image; Linux: overlayfs with an ext4 upper directory). Names of the
+/// lower layer looked up by absolute paths and by paths from open
+/// directories (`lookup`, `tree_walk`: the 10,000 names and the tree the
+/// EROFS volume holds), and files made, looked at and removed on the
+/// upper one through it (`create`, `stat`, `unlink`).
+const overlay_volume: Volume = .{ .label = "overlay", .device = "overlay", .fstype = "overlay", .writable = true };
+const OVERLAY_LOWER = "/lower";
+const OVERLAY_UPPER = "/upper";
+/// The kernel laid the overlay at `FS_MNT` before this run (MyOS's
+/// `mount` makes none: the test kernel's "bench" scenario does, and runs
+/// the program a second time for it).
+var overlay_given = false;
+
+/// Linux's overlayfs at `FS_MNT`: the EROFS volume below, a new directory
+/// of the ext4 volume above.
+fn overlayMount() bool {
+    _ = linux.mkdir(OVERLAY_LOWER, 0o755);
+    _ = linux.mkdir(OVERLAY_UPPER, 0o755);
+    const e = linux.errno(loadModule("/modules/overlay.ko.zst", ""));
+    if (e != .SUCCESS and e != .EXIST and e != .NOENT) print("bench,note,overlay.ko not loaded (errno {d})\n", .{@backingInt(e)});
+    if (!ok(linux.mount("/dev/nvme0n1p4", OVERLAY_LOWER, "erofs", linux.MS.RDONLY, 0))) return false;
+    if (!ok(linux.mount("/dev/nvme0n1p2", OVERLAY_UPPER, "ext4", 0, 0))) return false;
+    _ = linux.mkdir(OVERLAY_UPPER ++ "/up", 0o755);
+    _ = linux.mkdir(OVERLAY_UPPER ++ "/work", 0o755);
+    const options = "lowerdir=" ++ OVERLAY_LOWER ++ ",upperdir=" ++ OVERLAY_UPPER ++ "/up,workdir=" ++ OVERLAY_UPPER ++ "/work";
+    return ok(linux.mount("overlay", FS_MNT, "overlay", 0, @intFromPtr(options)));
+}
+
+fn runOverlay(cpus: usize) void {
+    if (!fsSelected(overlay_volume.label)) return;
+    const mine = linux.getpid() == 1;
+    if (!mine and !overlay_given) return;
+    storageReady();
+    if (mine and !overlayMount()) return print("bench,note,overlay not mounted\n", .{});
+    print("bench,note,storage: overlay is a directory of the native filesystem over erofs\n", .{});
+    fs_volume = &overlay_volume;
+    var i: usize = 0;
+    while (fsCopies(cpus, i)) |c| : (i += 1) {
+        fsBench("create", c, prepCreate, opCreate);
+        fsBench("stat", c, prepCreated, opStat);
+        fsBench("unlink", c, prepCreated, opUnlink);
+    }
+    i = 0;
+    while (fsCopies(cpus, i)) |c| : (i += 1) fsBench("lookup", c, prepBig, opLookup);
+    fsBench("tree_walk", 1, prepTree, opWalk);
+    if (!mine) return;
+    _ = linux.umount2(FS_MNT, 0);
+    _ = linux.umount2(OVERLAY_UPPER, 0);
+    _ = linux.umount2(OVERLAY_LOWER, 0);
 }
 
 /// As process 1 of a Linux guest: the NVMe driver and the filesystems

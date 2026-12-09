@@ -752,8 +752,13 @@ whiteout or something that is no directory at that name, and every layer
 below stops applying under an opaque directory. The top layer is asked
 first: what it has is the answer, and a whiteout there is nothing, with
 no layer below asked. A handle of the overlay's is the layer's own with
-the layer's index in its top byte, so the cache keeps it and a file is
-found again by it on the layer that has it.
+the layer's index above it (from bit 38: the two fit the 40 bits the
+cache's id of a directory is made from), so the cache keeps it and a
+file is found again by it on the layer that has it. A directory has one
+handle for as long as it is there, so that a walk from a directory a
+process holds starts at it: the topmost read-only layer's of it, if
+such a layer has it, whether the state has a copy or not, and the
+state's own for a directory the state alone has (`lasting`).
 
 **Whiteouts and opaque directories.** A name of the image taken away is
 a whiteout of the state's (`unlink`, `rmdir`, and `rename` from it), and

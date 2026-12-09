@@ -288,6 +288,203 @@ noinline fn overlayNumbers() ?u32 {
 }
 
 // ---------------------------------------------------------------------
+// Directories of an overlay held: a walk starts at the object
+
+/// Where the case's overlay of the myfs volume (at /media) over the test
+/// disk's EROFS volume (at /mnt) is mounted: a lower layer whose
+/// directory handles last, as the system's image, which the suite's own
+/// root (an archive in memory, read by the path) is not.
+const OVER = "/tmp/over";
+/// A directory only the EROFS volume has, three deep, and a file in it
+/// (`tests/fixtures/erofs`).
+const OVER_DEEP = OVER ++ "/docs/guide/deep";
+const OVER_FILE = "nested file.md";
+
+/// A directory of the overlay a process holds is walked from by the
+/// object, as one of myfs is (`vfs.From`, `overlay.zig`'s `lasting`): a
+/// directory of the image before it is copied up and after, one of the
+/// volume's alone where it is renamed to, and one made where the image's
+/// was taken away, which is another; then `/test/dirobj` in the overlay,
+/// with the image's directory to hold. For `onThread`: 0, or the check
+/// that failed (3000 and the program's).
+pub fn overlayHeld() u32 {
+    if (!myfs_cases.openDisk(8)) return 1;
+    defer myfs_cases.closeDisk();
+    myfs_cases.myfsfs.mountDevice(&myfs_cases.dev, "/media", false) catch return 2;
+    var failed: u32 = 3;
+    if (helpers.erofsfs.mount("nvme0n1p3", "/mnt")) |_| {
+        failed = heldMounted();
+        helpers.erofsfs.unmount("/mnt") catch {
+            if (failed == 0) failed = 61;
+        };
+    } else |_| {}
+    myfs_cases.myfsfs.unmount("/media") catch return 62;
+    return failed;
+}
+
+noinline fn heldMounted() u32 {
+    if (!heldMount()) return 4;
+    var failed = heldChecks();
+    if (failed == 0) failed = heldProgram();
+    if (!heldUnmount()) return 60;
+    return failed;
+}
+
+/// (Frames of their own, as `caseMount`'s: a `vfs.Fs` is not small.)
+noinline fn heldMount() bool {
+    top_fs = vfs.fsMountedAt("/media") orelse return false;
+    lower_fs = vfs.fsMountedAt("/mnt") orelse return false;
+    if (!overlay.make(heap.allocator, &.{ &top_fs, &lower_fs }, .{ .changes = sysdisk.mutexLock(&case_lock), .files = sysdisk.mutexLock(&case_files_lock) }, &case_fs)) return false;
+    vfs.mount(OVER, case_fs) catch {
+        overlay.destroy(case_fs);
+        return false;
+    };
+    return true;
+}
+
+noinline fn heldUnmount() bool {
+    overlay.loosen(case_fs);
+    _ = vfs.unmount(OVER) catch return false;
+    overlay.destroy(case_fs);
+    return true;
+}
+
+noinline fn heldProgram() u32 {
+    const code = helpers.runProgramArgs("/test/dirobj", &.{ "/test/dirobj", OVER, OVER ++ "/etc", "os-release" }, &.{}) orelse 255;
+    return if (code != 0) 3000 + @as(u32, @truncate(code)) else 0;
+}
+
+/// For the "bench" scenario (`tools/bench`, `overlay_*`): the benchmark
+/// disk's myfs volume at /media, its EROFS volume at `BENCH_LOWER`, and
+/// at /mnt an overlay of a new directory of the first (`/up`, as a
+/// userland's tree is a directory of the state volume) over the second.
+/// They stay until the machine is turned off. False if the disk is not
+/// the benchmark's, or something is still mounted.
+pub fn benchOverlay() bool {
+    myfs_cases.myfsfs.mount("nvme0n1p1", "/media", false) catch return false;
+    helpers.erofsfs.mount("nvme0n1p4", BENCH_LOWER) catch return false;
+    return benchLaid();
+}
+
+const BENCH_LOWER = "/tmp/lower";
+
+noinline fn benchLaid() bool {
+    top_fs = vfs.fsMountedAt("/media") orelse return false;
+    lower_fs = vfs.fsMountedAt(BENCH_LOWER) orelse return false;
+    if (!vfs.isDirectory("/media/up")) vfs.mkdir("/media/up") catch return false;
+    if (!vfs.subtree.make(heap.allocator, &top_fs, "/up", &tree_fs)) return false;
+    if (!overlay.make(heap.allocator, &.{ &tree_fs, &lower_fs }, .{ .changes = sysdisk.mutexLock(&case_lock), .files = sysdisk.mutexLock(&case_files_lock) }, &case_fs)) return false;
+    vfs.mount("/mnt", case_fs) catch return false;
+    return true;
+}
+
+/// What `name` is in the held directory `d`, walked to from the object,
+/// with `dir` as the text of the directory's path (`buf`: room for three
+/// paths); null if the walk failed.
+noinline fn kindFrom(d: *const vfs.Dir, buf: []u8, dir: []const u8, name: []const u8) ?vfs.names_core.Kind {
+    const third = buf.len / 3;
+    const len = dir.len + 1 + name.len;
+    if (len > third) return null;
+    @memcpy(buf[0..dir.len], dir);
+    buf[dir.len] = '/';
+    @memcpy(buf[dir.len + 1 ..][0..name.len], name);
+    const from: vfs.From = .of(d, dir.len);
+    var w: vfs.Walked = undefined;
+    _ = vfs.walk(buf[third .. 2 * third], buf[2 * third ..], buf[0..len], true, null, &w, false, &from) catch return null;
+    return w.kind;
+}
+
+noinline fn heldChecks() u32 {
+    if (!case_fs.dirs_last) return 10;
+    const buf = heap.allocator.alloc(u8, 3 * 256) catch return 11;
+    defer heap.allocator.free(buf);
+    if (heldImage(buf)) |code| return code;
+    if (heldOwn(buf)) |code| return code;
+    return 0;
+}
+
+/// A text as long as `OVER_DEEP` that names nothing: a walk given it as
+/// the held directory's path finds a name only by the object.
+const OVER_WRONG = OVER ++ "/docs/guide/none";
+
+/// The image's directory, held before anything of the volume's is there.
+noinline fn heldImage(buf: []u8) ?u32 {
+    const deep = vfs.holdDir(OVER_DEEP, null, true) catch return 12;
+    defer vfs.dirs.release(deep);
+    // It has a place a walk starts at: the image's handle of it.
+    if (deep.place.id == 0 or deep.place.handle >> overlay.HANDLE_SHIFT != 1) return 13;
+    if (kindFrom(deep, buf, OVER_DEEP, OVER_FILE) != .file) return 14;
+    if (kindFrom(deep, buf, OVER_DEEP, "new") != .none) return 15;
+    // From the object, not by the text: the name is found in the
+    // directory held whatever the text says (the cache of names has it
+    // under the directory's id, and nothing above it is looked at).
+    comptime std.debug.assert(OVER_WRONG.len == OVER_DEEP.len);
+    if (kindFrom(deep, buf, OVER_WRONG, OVER_FILE) != .file) return 16;
+    // Something made in it: it is copied to the volume, with those above
+    // it, and is the same directory, by the same handle: what was held
+    // before finds the new name and the image's, and what is held now
+    // is at the same place.
+    if (!put(OVER_DEEP ++ "/new", "n\n")) return 17;
+    if (!vfs.isDirectory("/media/docs/guide/deep")) return 18;
+    if (kindFrom(deep, buf, OVER_DEEP, "new") != .file or kindFrom(deep, buf, OVER_DEEP, OVER_FILE) != .file) return 19;
+    if (kindFrom(deep, buf, OVER_WRONG, "new") != .file) return 20;
+    {
+        const again = vfs.holdDir(OVER_DEEP, null, true) catch return 21;
+        defer vfs.dirs.release(again);
+        if (again.place.id != deep.place.id or again.place.handle != deep.place.handle) return 22;
+    }
+    // And the one above it, copied up with it.
+    {
+        const guide = vfs.holdDir(OVER ++ "/docs/guide", null, true) catch return 23;
+        defer vfs.dirs.release(guide);
+        if (guide.place.id == 0 or guide.place.id == deep.place.id or guide.place.handle >> overlay.HANDLE_SHIFT != 1) return 24;
+        if (kindFrom(guide, buf, OVER ++ "/docs/guide", "deep") != .directory) return 25;
+    }
+    // Emptied and removed while it is held: the object says so. One made
+    // in its place is another, the volume's alone, by another handle,
+    // with nothing of the image's in it.
+    vfs.unlink(OVER_DEEP ++ "/new") catch return 26;
+    vfs.unlink(OVER_DEEP ++ "/" ++ OVER_FILE) catch return 26;
+    vfs.rmdir(OVER_DEEP) catch return 27;
+    if (!vfs.dirs.isGone(deep)) return 28;
+    vfs.mkdir(OVER_DEEP) catch return 29;
+    const made = vfs.holdDir(OVER_DEEP, null, true) catch return 30;
+    defer vfs.dirs.release(made);
+    if (made.place.id == 0 or made.place.id == deep.place.id or made.place.handle >> overlay.HANDLE_SHIFT != 0) return 31;
+    if (kindFrom(made, buf, OVER_DEEP, OVER_FILE) != .none) return 32;
+    if (!put(OVER_DEEP ++ "/second", "s\n") or kindFrom(made, buf, OVER_DEEP, "second") != .file) return 33;
+    return null;
+}
+
+/// A directory of the volume's alone, held while it and the one above it
+/// are renamed: the same place wherever it is, and a name in it found
+/// from the object.
+noinline fn heldOwn(buf: []u8) ?u32 {
+    vfs.mkdir(OVER ++ "/own") catch return 40;
+    vfs.mkdir(OVER ++ "/own/in") catch return 40;
+    if (!put(OVER ++ "/own/in/f", "f\n")) return 40;
+    const in = vfs.holdDir(OVER ++ "/own/in", null, true) catch return 41;
+    defer vfs.dirs.release(in);
+    if (in.place.id == 0 or in.place.handle >> overlay.HANDLE_SHIFT != 0) return 42;
+    if (kindFrom(in, buf, OVER ++ "/own/in", "f") != .file) return 43;
+    // Renamed to below a directory the image has too, and the one above
+    // it renamed: the held object's path follows, and its place stays.
+    vfs.rename(OVER ++ "/own/in", OVER ++ "/docs/in") catch return 44;
+    var text: [64]u8 = undefined;
+    const now = vfs.dirs.copy(in, &text) orelse return 45;
+    if (now.gone or !std.mem.eql(u8, now.text, OVER ++ "/docs/in")) return 45;
+    if (kindFrom(in, buf, OVER ++ "/docs/in", "f") != .file) return 46;
+    const again = vfs.holdDir(OVER ++ "/docs/in", null, true) catch return 47;
+    defer vfs.dirs.release(again);
+    if (again.place.id != in.place.id) return 48;
+    vfs.rename(OVER ++ "/docs/in", OVER ++ "/own/in") catch return 49;
+    vfs.rename(OVER ++ "/own", OVER ++ "/other") catch return 49;
+    if (kindFrom(in, buf, OVER ++ "/other/in", "f") != .file or kindFrom(in, buf, OVER ++ "/other/in", "g") != .none) return 50;
+    if (!put(OVER ++ "/other/in/g", "g\n") or kindFrom(in, buf, OVER ++ "/other/in", "g") != .file) return 51;
+    return null;
+}
+
+// ---------------------------------------------------------------------
 // Deep paths: a program and its interpreter on the state, read cold
 
 /// A program whose interpreter (`PT_INTERP`) is `COLD_INTERP`, made by the

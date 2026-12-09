@@ -62,6 +62,8 @@ const Image = struct {
             .owner_of = ownerOf,
             .meta_of = metaOf,
             .what = what,
+            // (A directory's place on a volume that does not change.)
+            .dirs_last = true,
         };
         return img;
     }
@@ -271,6 +273,8 @@ const State = struct {
             .link_unnamed = linkUnnamed,
             .set_times = setTimesAt,
             .root = myfs.format.ROOT_INO,
+            // (A directory's inode number.)
+            .dirs_last = true,
         };
     }
 
@@ -1119,9 +1123,9 @@ test "three layers: a whiteout and an opaque directory of a middle one" {
     fs.what.?(fs.ctx, "/usr/lib/myos/init", &w, &.{});
     try expect(w.kind == .none);
     fs.what.?(fs.ctx, "/usr/lib/libc.so", &w, &.{});
-    try expect(w.kind == .file and w.handle >> 56 == 2);
+    try expect(w.kind == .file and w.handle >> overlay.HANDLE_SHIFT == 2);
     fs.what.?(fs.ctx, "/usr/bin/ls", &w, &.{});
-    try expect(w.kind == .file and w.handle >> 56 == 1);
+    try expect(w.kind == .file and w.handle >> overlay.HANDLE_SHIFT == 1);
     // Each layer's numbers marked with it: the middle's and the top's
     // (both myfs, counting from 1) are never the same.
     const libc = fs.lookup(fs.ctx, "/usr/lib/libc.so").?;
@@ -1158,7 +1162,7 @@ test "three layers: a whiteout and an opaque directory of a middle one" {
     const made = try fs.create.?(fs.ctx, &vfs.Name.of("/etc/motd"));
     vfs.release(&made);
     fs.what.?(fs.ctx, "/etc/motd", &w, &.{});
-    try expect(w.kind == .file and w.handle >> 56 == 0);
+    try expect(w.kind == .file and w.handle >> overlay.HANDLE_SHIFT == 0);
     try fs.unlink.?(fs.ctx, &vfs.Name.of("/etc/motd"));
     fs.what.?(fs.ctx, "/etc/motd", &w, &.{});
     try expect(w.kind == .none);
@@ -1183,7 +1187,7 @@ test "handles are the layers', marked with the layer" {
     defer vfs.release(&up);
     try expectEqual(@as(u64, 5), up.size);
     k.fs.what.?(k.fs.ctx, "/etc/motd", &w, &.{});
-    try expect(w.handle >> 56 == 1);
+    try expect(w.handle >> overlay.HANDLE_SHIFT == 1);
     // The image's layer has no `node_of`: the VFS then looks the path up.
     try expect(k.fs.node_of.?(k.fs.ctx, w.handle, "/etc/motd") == null);
     // A whiteout is nothing to the VFS.
@@ -1191,6 +1195,178 @@ test "handles are the layers', marked with the layer" {
     k.fs.what.?(k.fs.ctx, "/etc/motd", &w, &.{});
     try expect(w.kind == .none);
     try expect(!w.whiteout);
+}
+
+/// The handle the overlay gives the directory `path`.
+fn dirHandle(fs: *const vfs.Fs, path: []const u8) !u64 {
+    var w: vfs.What = undefined;
+    fs.what.?(fs.ctx, path, &w, &.{});
+    try expect(w.kind == .directory);
+    return w.handle;
+}
+
+test "a directory has one handle for as long as it is there: the image's before its copy-up and after, the state's if the state alone has it, another once it is made again" {
+    const k = try Stack.make();
+    defer k.deinit();
+    const ov = &k.fs;
+    try expect(ov.dirs_last);
+    const layer = overlay.HANDLE_SHIFT;
+
+    // Directories only the image has: its handles, which fit what the
+    // VFS makes the cache's id of a directory from (40 bits).
+    const etc = try dirHandle(ov, "/etc");
+    const conf = try dirHandle(ov, "/etc/conf.d");
+    const lib = try dirHandle(ov, "/usr/lib");
+    const myos = try dirHandle(ov, "/usr/lib/myos");
+    for ([_]u64{ etc, conf, lib, myos }) |h| try expect(h >> layer == 1 and h >> 40 == 0);
+    try expect(etc != conf and lib != myos);
+
+    // Copied up (a file made in one, a mode given to another): the top
+    // has each now, and the handle is what it was.
+    try k.put("/usr/lib/myos/note", "n\n");
+    try ov.set_mode.?(ov.ctx, &nameFound(k, "/etc/conf.d"), 0o700);
+    var w: vfs.What = undefined;
+    for ([_][]const u8{ "/etc", "/etc/conf.d", "/usr/lib", "/usr/lib/myos" }) |path| {
+        k.state.fs.what.?(k.state.fs.ctx, path, &w, &.{});
+        try expect(w.kind == .directory and !w.opaque_dir);
+    }
+    try expectEqual(etc, try dirHandle(ov, "/etc"));
+    try expectEqual(conf, try dirHandle(ov, "/etc/conf.d"));
+    try expectEqual(lib, try dirHandle(ov, "/usr/lib"));
+    try expectEqual(myos, try dirHandle(ov, "/usr/lib/myos"));
+    // And over the volume opened again.
+    try k.reopen();
+    try expectEqual(conf, try dirHandle(ov, "/etc/conf.d"));
+    try expectEqual(myos, try dirHandle(ov, "/usr/lib/myos"));
+
+    // A change by what was found before the copy-up is of the same
+    // directory: made, not refused.
+    var at = nameFound(k, "/usr/lib/myos/second");
+    try expectEqual(myos, at.dir);
+    const made = try ov.create.?(ov.ctx, &at);
+    vfs.release(&made);
+
+    // A directory of the state alone: the state's handle, which it keeps
+    // where it is renamed to, below a directory the image has too.
+    try ov.mkdir.?(ov.ctx, &nameFound(k, "/srv"));
+    try ov.mkdir.?(ov.ctx, &nameFound(k, "/srv/d"));
+    const d = try dirHandle(ov, "/srv/d");
+    try expect(d >> layer == 0);
+    k.state.fs.what.?(k.state.fs.ctx, "/srv/d", &w, &.{});
+    try expectEqual(w.handle, d);
+    try ov.rename.?(ov.ctx, &nameFound(k, "/srv/d"), &nameFound(k, "/etc/d"));
+    try expectEqual(d, try dirHandle(ov, "/etc/d"));
+    try ov.rename.?(ov.ctx, &nameFound(k, "/srv"), &nameFound(k, "/usr/lib/srv"));
+    try ov.rename.?(ov.ctx, &nameFound(k, "/etc/d"), &nameFound(k, "/usr/lib/srv/d"));
+    try expectEqual(d, try dirHandle(ov, "/usr/lib/srv/d"));
+
+    // The image's directory taken away and one made in its place:
+    // another directory, the state's alone (opaque), by another handle;
+    // and what is made below it is the state's, though the image has a
+    // directory of that path.
+    try ov.unlink.?(ov.ctx, &nameFound(k, "/usr/share/doc/deep/file"));
+    try ov.rmdir.?(ov.ctx, &nameFound(k, "/usr/share/doc/deep"));
+    const doc = try dirHandle(ov, "/usr/share/doc");
+    try expect(doc >> layer == 1);
+    try ov.rmdir.?(ov.ctx, &nameFound(k, "/usr/share/doc"));
+    try ov.mkdir.?(ov.ctx, &nameFound(k, "/usr/share/doc"));
+    const doc2 = try dirHandle(ov, "/usr/share/doc");
+    try expect(doc2 != doc and doc2 >> layer == 0);
+    try ov.mkdir.?(ov.ctx, &nameFound(k, "/usr/share/doc/deep"));
+    const deep2 = try dirHandle(ov, "/usr/share/doc/deep");
+    try expect(deep2 >> layer == 0);
+    k.state.fs.what.?(k.state.fs.ctx, "/usr/share/doc/deep", &w, &.{});
+    try expect(!w.opaque_dir and w.handle == deep2);
+    // A change by the handle of the directory that is no more: refused.
+    at = .{ .dir = doc, .name = "x", .path = "/usr/share/doc/x" };
+    try expectError(error.Stale, ov.mkdir.?(ov.ctx, &at));
+    // The directory made again, renamed away (it is the state's alone):
+    // the same handle wherever it is, and so the one below it.
+    try ov.rename.?(ov.ctx, &nameFound(k, "/usr/share/doc"), &nameFound(k, "/moved"));
+    try expectEqual(doc2, try dirHandle(ov, "/moved"));
+    try expectEqual(deep2, try dirHandle(ov, "/moved/deep"));
+    try expect(k.untouched());
+}
+
+test "three layers: a directory's handle is the topmost lower layer's that applies, and the top's under what hides the layers below" {
+    const image = try Image.make(&image_tree);
+    defer image.deinit();
+    const middle = try State.make();
+    defer middle.deinit();
+    const top = try State.make();
+    defer top.deinit();
+    // The middle has /usr and /usr/lib (merged with the image's), an
+    // opaque /usr/lib/myos, a whiteout at /etc/conf.d, and a file where
+    // the image has the directory /usr/share.
+    const mf = &middle.fs;
+    try mf.mkdir.?(middle, &vfs.Name.of("/usr"));
+    try mf.mkdir.?(middle, &vfs.Name.of("/usr/lib"));
+    try mf.mkdir_opaque.?(middle, &vfs.Name.of("/usr/lib/myos"));
+    try mf.mkdir.?(middle, &vfs.Name.of("/etc"));
+    try mf.whiteout.?(middle, &vfs.Name.of("/etc/conf.d"));
+    const file = try mf.create.?(middle, &vfs.Name.of("/usr/share"));
+    vfs.release(&file);
+    var fs: vfs.Fs = undefined;
+    try expect(overlay.make(gpa, &.{ &top.fs, &middle.fs, &image.fs }, .{}, &fs));
+    defer overlay.destroy(fs);
+    const layer = overlay.HANDLE_SHIFT;
+    var w: vfs.What = undefined;
+
+    // The middle's and the image's: the middle's handle. The image's
+    // alone: the image's.
+    const lib = try dirHandle(&fs, "/usr/lib");
+    const myos = try dirHandle(&fs, "/usr/lib/myos");
+    const bin = try dirHandle(&fs, "/usr/bin");
+    try expect(lib >> layer == 1 and myos >> layer == 1 and bin >> layer == 2);
+    // Copied up to the top: as they were.
+    for ([_][]const u8{ "/usr/lib/myos/a", "/usr/bin/a" }) |path| {
+        const n = try fs.create.?(fs.ctx, &nameFoundIn(&fs, path));
+        vfs.release(&n);
+    }
+    top.fs.what.?(top, "/usr/lib/myos", &w, &.{});
+    try expect(w.kind == .directory);
+    top.fs.what.?(top, "/usr/bin", &w, &.{});
+    try expect(w.kind == .directory);
+    try expectEqual(lib, try dirHandle(&fs, "/usr/lib"));
+    try expectEqual(myos, try dirHandle(&fs, "/usr/lib/myos"));
+    try expectEqual(bin, try dirHandle(&fs, "/usr/bin"));
+
+    // Made on the top where the middle's whiteout hides the image's
+    // directory: the top's alone, though the image has a directory at
+    // that path, and nothing of the image's is under it.
+    try fs.mkdir.?(fs.ctx, &nameFoundIn(&fs, "/etc/conf.d"));
+    const conf = try dirHandle(&fs, "/etc/conf.d");
+    try expect(conf >> layer == 0);
+    fs.what.?(fs.ctx, "/etc/conf.d/a.conf", &w, &.{});
+    try expect(w.kind == .none);
+    // (Renamed, a directory below it keeps its handle.)
+    try fs.mkdir.?(fs.ctx, &nameFoundIn(&fs, "/etc/conf.d/sub"));
+    const sub = try dirHandle(&fs, "/etc/conf.d/sub");
+    try fs.rename.?(fs.ctx, &nameFoundIn(&fs, "/etc/conf.d/sub"), &nameFoundIn(&fs, "/sub"));
+    try expectEqual(sub, try dirHandle(&fs, "/sub"));
+}
+
+test "an overlay's directory handles last only if every layer's do" {
+    const k = try Stack.make();
+    defer k.deinit();
+    try expect(k.fs.dirs_last);
+    var image_fs = k.image.fs;
+    image_fs.dirs_last = false;
+    var fs: vfs.Fs = undefined;
+    try expect(overlay.make(gpa, &.{ &k.state.fs, &image_fs }, .{}, &fs));
+    defer overlay.destroy(fs);
+    try expect(!fs.dirs_last);
+    // Then a directory is known by the topmost layer's handle of it, as
+    // it was: the image's, and the state's once it is copied up; a
+    // caller with the first is turned back and walks again.
+    const before = nameFoundIn(&fs, "/etc/new");
+    try expect(before.dir >> overlay.HANDLE_SHIFT == 1);
+    try fs.set_mode.?(fs.ctx, &nameFoundIn(&fs, "/etc"), 0o700);
+    const after = nameFoundIn(&fs, "/etc/new");
+    try expect(after.dir != 0 and after.dir >> overlay.HANDLE_SHIFT == 0);
+    try expectError(error.Stale, fs.create.?(fs.ctx, &before));
+    const made = try fs.create.?(fs.ctx, &after);
+    vfs.release(&made);
 }
 
 fn alwaysBusy(_: *anyopaque) bool {
@@ -1507,10 +1683,9 @@ test "a change is given the directory and the name its caller found: looked at u
     try expect(ov.root != 0);
 
     // A file of the image given a mode, by what was found: one call,
-    // which copies it up. Its directory is the image's by its handle and
-    // the top's after; a caller that still has the image's handle of it
-    // (found before the copy) is not refused, the directory being the
-    // same one.
+    // which copies it up, and its directory with it: the directory is
+    // the same one after, by the same handle (the image's of it), so a
+    // caller that found it before the copy is not refused.
     const before = nameFound(k, "/etc/new");
     var at = nameFound(k, "/etc/secret");
     try expect(at.dir != 0 and at.was != 0);
@@ -1518,7 +1693,7 @@ test "a change is given the directory and the name its caller found: looked at u
     var m: vfs.Meta = undefined;
     try expect(k.state.fs.meta_of.?(k.state.fs.ctx, "/etc/secret", &m));
     try expectEqual(@as(u16, 0o640), m.mode);
-    try expect(nameFound(k, "/etc/new").dir != before.dir);
+    try expect(before.dir != 0 and nameFound(k, "/etc/new").dir == before.dir);
     const made = try ov.create.?(ov.ctx, &before);
     vfs.release(&made);
     try expect(k.kind("/etc/new") == .file);

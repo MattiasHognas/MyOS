@@ -425,7 +425,7 @@ cache goes by that directory. The filesystem is given the name as the
 directory and the last name in it (`vfs.Name`: the directory's handle,
 the name, and the handle of what the walk found there), not a path to
 walk: myfs (a directory is its inode number), the filesystem in memory
-(an entry's number) and the overlay (its top layer's handles) say so
+(an entry's number) and the overlay (its layers' handles) say so
 with `Fs.root`, the handle of their own root, and promise that a handle
 is never another thing's while they are mounted. The filesystem acts in
 that directory wherever it is by then, and under its own lock refuses
@@ -467,8 +467,14 @@ names keeps the names in a directory under a number made of those two
 the directory itself and none of the names above it is looked at: it
 costs the same however deep the directory is. That is so where a
 directory's handle lasts (`Fs.dirs_last`: myfs, the filesystems in
-memory, EROFS); the overlay, FAT32 and `/proc` are walked from the
-root by the text. A `rename` of a directory and an `rmdir` are
+memory, EROFS, and an overlay of such layers); FAT32 and `/proc` are
+walked from the root by the text. An overlay's directory has one
+handle for as long as it is there (`fs/overlay.zig`, `lasting`): the
+topmost read-only layer's handle of it if such a layer has it, before
+it is copied up and after (the read-only layers never change, and a
+directory one of them has a part of is never renamed: `EXDEV`), and
+the top layer's own if the top alone has it; a directory made where a
+read-only layer's was taken away is another, the top's alone. A `rename` of a directory and an `rmdir` are
 announced before the filesystem is asked and until the paths are
 rewritten (`dirs.moveBegin`): whoever reads a held directory's path to
 ask a filesystem by it waits for that, and asks again if one began
