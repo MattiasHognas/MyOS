@@ -443,7 +443,7 @@ jobs:
       - name: Restore tools
         uses: ./.github/actions/tools
         with:
-          tools: qemu debs ${{ matrix.part == 'others' && matrix.optimize != 'Debug' && 'archive' || '' }}
+          tools: qemu debs ${{ matrix.part == 'others' && 'archive' || '' }}
 
       - name: Check tool versions
         run: scripts/check-tools.sh qemu
