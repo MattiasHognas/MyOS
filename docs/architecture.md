@@ -493,9 +493,11 @@ the top layer's own if the top alone has it; a directory made where a
 read-only layer's was taken away is another, the top's alone. A
 listing is asked of a filesystem a batch at a time (`Fs.list`,
 `vfs.list`): `getdents64` fills a batch of records in kernel memory
-(2 KiB, from the heap once a call) and copies it out once the
-filesystem has returned; the overlay finds the directory over its
-layers once a batch ([filesystem](filesystem.md), "Listings"). A `rename` of a directory and an `rmdir` are
+(in the buffer its CPU keeps for a path, so nothing from the heap) and
+copies it out once the filesystem has returned; the overlay finds the
+directory over its layers once a batch, and myfs and EROFS once a
+stage of entries they read under their lock and hand over after it
+(`vfs.Gathered`) ([filesystem](filesystem.md), "Listings"). A `rename` of a directory and an `rmdir` are
 announced before the filesystem is asked and until the paths are
 rewritten (`dirs.moveBegin`): whoever reads a held directory's path to
 ask a filesystem by it waits for that, and asks again if one began

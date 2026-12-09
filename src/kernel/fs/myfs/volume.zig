@@ -144,6 +144,8 @@ pub const DirEntry = struct {
     ino: u64,
     type: FileType,
     whiteout: bool = false,
+    /// The cookie past it (`readDirEach`'s; `readDir` moves its own).
+    after: u64 = 0,
 };
 
 /// A name in a directory, for the operations that take two
@@ -828,6 +830,36 @@ pub const Volume = struct {
         @memcpy(name_buf[0..d.name.len], d.name);
         cookie.* = f.key.off + 1;
         return .{ .name = name_buf[0..d.name.len], .ino = d.ino, .type = d.type, .whiteout = d.whiteout };
+    }
+
+    /// The entries `readDir` gives from `cookie` on, each handed to
+    /// `sink.entry(e)` (a pointer to something with that function; the
+    /// name is the tree's, good while it runs) until it says no more
+    /// (false: that entry is not taken, and `cookie` stays before it) or
+    /// the directory ends; `cookie` is moved past each entry taken, as
+    /// `readDir` moves it. One walk down the tree a leaf of entries, where
+    /// `readDir` walks down once an entry.
+    pub fn readDirEach(v: *Volume, dir: u64, cookie: *u64, sink: anytype) Error!void {
+        try v.readable();
+        try v.mustBeDir(dir);
+        if (cookie.* >> 62 != 0) return;
+        const Each = struct {
+            v: *Volume,
+            dir: u64,
+            cookie: *u64,
+            sink: @TypeOf(sink),
+
+            fn one(c: *const @This(), f: *const tree_mod.Found) Error!bool {
+                if (f.key.ino != c.dir or f.key.kind != @backingInt(Kind.dirent)) return false;
+                const d = try format.Dirent.decode(f.value, &c.v.sb.hash_key, f.key.off);
+                const e: DirEntry = .{ .name = d.name, .ino = d.ino, .type = d.type, .whiteout = d.whiteout, .after = f.key.off + 1 };
+                if (!c.sink.entry(&e)) return false;
+                c.cookie.* = f.key.off + 1;
+                return true;
+            }
+        };
+        const each: Each = .{ .v = v, .dir = dir, .cookie = cookie, .sink = sink };
+        try v.tree.scan(.{ .ino = dir, .kind = @backingInt(Kind.dirent), .off = cookie.* }, &each, Each.one);
     }
 
     /// The target of the symbolic link `ino`, copied into `buf` as far as

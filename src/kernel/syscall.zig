@@ -4313,28 +4313,34 @@ fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
     const len = @min(count, abi.MAX_RW_COUNT);
     if (!user_range.valid(buf, len)) return err(.FAULT);
 
-    // A name and a batch of records, from the heap (one small block: a
-    // listing goes deep into a filesystem from here).
-    const scratch = heap.allocator.alloc(u8, LIST_SCRATCH) catch return err(.NOMEM);
-    defer heap.allocator.free(scratch);
+    // A name, the records of a batch, a filesystem's stage, the
+    // directory's path and room for an entry's path in a view: in the
+    // buffer this CPU keeps for a path (`getPathBuffer`), so a call
+    // takes nothing from the heap (a listing goes deep into a filesystem
+    // from here: none of it is on the stack).
+    const storage = getPathBuffer() orelse return err(.NOMEM);
+    defer putPathBuffer(storage);
+    const room = ListRoom.of(storage);
     // In a view: what it hides is not listed (`view.zig`).
     const v: ?*kview.View = if (thread.current().process) |p| @atomicLoad(?*kview.View, &p.view, .acquire) else null;
-    const child_buf: []u8 = if (v != null) (heap.allocator.alloc(u8, abi.PATH_MAX + vfs.NAME_MAX + 1) catch return err(.NOMEM)) else &.{};
-    defer heap.allocator.free(child_buf);
     // The directory as it is named now (the listing goes by its path,
     // and a call takes one path for all it lists); a removed one has
-    // nothing, not "." either (Linux's `ENOENT`).
-    const now = DirText.of(of.dir.?) orelse return err(.NOMEM);
+    // nothing, not "." either (Linux's `ENOENT`). A path longer than
+    // `PATH_MAX` (a directory renamed into a deep tree) from the heap.
+    const now: DirText = if (vfs.dirs.copy(of.dir.?, room.text)) |c|
+        .{ .storage = &.{}, .text = c.text, .gone = c.gone, .seen = c.seen }
+    else
+        DirText.of(of.dir.?) orelse return err(.NOMEM);
     defer now.deinit();
     if (now.gone) return err(.NOENT);
-    var r: Records = .{ .buf = scratch[vfs.NAME_MAX + 1 ..], .room = len, .dir = now.text, .extra = extraEntries(now.text), .view = v, .child = child_buf };
+    var r: Records = .{ .buf = room.records, .stage = room.stage, .room = len, .dir = now.text, .extra = extraEntries(now.text), .view = v, .child = room.child };
     var position = open_file.getOffset(of);
     var done: u64 = 0;
-    // A batch at a time (`Records`): the filesystem fills the scratch
-    // with what fits, which is then copied out at once.
+    // A batch at a time (`Records`): the filesystem fills the records
+    // with what fits, which are then copied out at once.
     while (true) {
         r.used = 0;
-        const more = r.batch(&position, scratch[0 .. vfs.NAME_MAX + 1]);
+        const more = r.batch(&position, room.name);
         if (r.used == 0) {
             if (more and done == 0) return err(.INVAL); // not one entry fits
             break;
@@ -4349,10 +4355,40 @@ fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
     return done;
 }
 
-/// What `getdents64` takes from the heap for a call: room for a name
-/// (`vfs.NAME_MAX` and one), and for the records of a batch (one of the
-/// longest name at least). A small block of the heap's (`heap.SMALL_MAX`).
-const LIST_SCRATCH = 2048;
+/// What `getdents64` cuts a path's buffer (`PATH_BUFFER`) into: room for
+/// a name (`vfs.NAME_MAX` and one), the records of a batch (one of the
+/// longest name at least), a filesystem's stage (`vfs.List.stage`), the
+/// directory's path, and an entry's path to ask a view about.
+const ListRoom = struct {
+    name: []u8,
+    records: []u8,
+    stage: []u8,
+    text: []u8,
+    child: []u8,
+
+    const NAME = vfs.NAME_MAX + 1;
+    const CHILD = abi.PATH_MAX + vfs.NAME_MAX + 1;
+    const TEXT = abi.PATH_MAX;
+    /// What is left, halved between the records and the stage.
+    const RECORDS = (PATH_BUFFER - NAME - CHILD - TEXT) / 2;
+    const STAGE = PATH_BUFFER - NAME - CHILD - TEXT - RECORDS;
+
+    comptime {
+        std.debug.assert(RECORDS >= abi.DIRENT_HEADER + vfs.NAME_MAX + 1 + 8);
+        std.debug.assert(STAGE >= vfs.Gathered.MIN);
+    }
+
+    fn of(b: []u8) ListRoom {
+        var at: usize = 0;
+        const parts = [_]usize{ NAME, RECORDS, STAGE, TEXT, CHILD };
+        var out: [parts.len][]u8 = undefined;
+        for (parts, 0..) |n, i| {
+            out[i] = b[at..][0..n];
+            at += n;
+        }
+        return .{ .name = out[0], .records = out[1], .stage = out[2], .text = out[3], .child = out[4] };
+    }
+};
 
 /// A type a record is given while its filesystem is listing it, for a
 /// special file whose type is asked of the filesystem after
@@ -4365,6 +4401,8 @@ const DT_LATER: u8 = 0xff;
 const Records = struct {
     buf: []u8,
     used: usize = 0,
+    /// A filesystem's stage (`vfs.List.stage`).
+    stage: []u8,
     /// What is left of the program's buffer.
     room: u64,
     /// The directory, as it is named now.
@@ -4396,7 +4434,7 @@ const Records = struct {
             position.* += 1;
         }
         var cookie = position.* - LIST_BASE;
-        var l: vfs.List = .{ .ctx = r, .take = take, .name_buf = name_buf };
+        var l: vfs.List = .{ .ctx = r, .take = take, .name_buf = name_buf, .stage = r.stage };
         vfs.list(r.dir, &cookie, &l);
         position.* = cookie + LIST_BASE;
         return l.full;

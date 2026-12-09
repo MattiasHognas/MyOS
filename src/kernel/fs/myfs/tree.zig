@@ -467,6 +467,25 @@ pub const Tree = struct {
         }
     }
 
+    /// The items from `key_in` on, in order, each handed to `each` until
+    /// it says no more (false) or the tree ends: `findGE` for each, with
+    /// one walk down the tree a leaf, not one an item. `each` changes
+    /// nothing of the tree; an item's value is good while it runs.
+    pub fn scan(t: *Tree, key_in: Key, ctx: anytype, comptime each: anytype) !void {
+        var key = key_in;
+        var hi: ?Key = null;
+        while (true) {
+            const n = try t.leafFor(&key, &hi);
+            var i = itemIndex(n, key);
+            while (i < n.items.items.len) : (i += 1) {
+                const it = &n.items.items[i];
+                const f: Found = .{ .key = it.key, .value = it.value };
+                if (!try each(ctx, &f)) return;
+            }
+            key = hi orelse return;
+        }
+    }
+
     /// `findGE` into `out`: true if there is one. For the lookups deep
     /// under a path walk: the key comes by pointer, and the answer is not
     /// carried back through optionals and error unions, each a copy in a

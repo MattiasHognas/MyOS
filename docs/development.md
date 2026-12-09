@@ -573,6 +573,20 @@ one `resolve`); `erofs_lookup` 1034 → 975; `erofs_tree_walk` 594 → 511
 as it is mounted, and a `getdents64` call 2 KiB from the heap (it took
 768 bytes, and the overlay 4 KiB an entry).
 
+A listing from the filesystem down (FS-58, 2026-12-09). The walk made
+200 times a run in a local build of `bench.zig` for the profile (650
+samples of `native_tree_walk`): of the listing's part, myfs's `next`
+found the directory by its path, took `tree` shared and walked the
+tree from its root down for each entry (`findGE`: `itemIndex`,
+`childIndex`, `leafFor` some 12% together), and a call took two blocks
+of the heap. One change at a time, in that looped build, one copy, ns
+an entry, `native`, `erofs`, `overlay`, `vfat` (`_tree_walk`): at
+first 602, 514, 585, 838 (the stock benchmark: 604, 515, 585, 839);
+`getdents64` cutting its room out of the buffer the CPU keeps for a
+path instead of the heap, 584, 494, 563, 821; myfs's and EROFS's own
+`list` (a stage of entries read under the volume's lock, myfs's in one
+pass over its leaves), 465, 477, 538, 822 (FAT32 has no `list`).
+
 The heap is kept ahead of need (FS-91, 2026-12-09: a look at one flag
 on the way back to user mode and after an interrupt's handler; an
 allocation that finds its magazine with a block does nothing new).

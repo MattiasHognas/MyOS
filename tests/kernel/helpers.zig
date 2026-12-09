@@ -668,6 +668,66 @@ pub fn vfsListing(dir: []const u8, out: []u8) []const u8 {
     return out[0..len];
 }
 
+/// What a listing gave, summed up: its entries (name, kind, number, the
+/// position after each) hashed in order, and counted; as a `vfs.List`
+/// that takes `left` more at most.
+const ListSum = struct {
+    hash: u64 = 0xcbf29ce484222325,
+    n: usize = 0,
+    left: usize = std.math.maxInt(usize),
+
+    fn add(s: *ListSum, e: *const vfs.DirEntry, after: u64) void {
+        for (e.name) |c| s.mix(c);
+        s.mix(@intFromEnum(e.kind));
+        for (std.mem.asBytes(&e.ino)) |c| s.mix(c);
+        for (std.mem.asBytes(&after)) |c| s.mix(c);
+        s.n += 1;
+    }
+
+    fn mix(s: *ListSum, c: u8) void {
+        s.hash = (s.hash ^ c) *% 0x100000001b3;
+    }
+
+    fn take(ctx: *anyopaque, e: *const vfs.DirEntry, after: u64) bool {
+        const s: *ListSum = @ptrCast(@alignCast(ctx));
+        if (s.left == 0) return false;
+        s.left -= 1;
+        s.add(e, after);
+        return true;
+    }
+};
+
+/// A stage for `listsInBatches`, as large as `getdents64`'s.
+var listing_stage: [1792]u8 = undefined;
+
+/// Whether `dir` listed by `vfs.list` in batches of 1, 2, 3 and all, with
+/// no stage and with stages of a few sizes (`vfs.List.stage`), gives
+/// what `vfs.next` gives an entry at a time: 0, else which differed. The
+/// number of entries into `count`.
+pub fn listsInBatches(dir: []const u8, count: *usize) u32 {
+    var want: ListSum = .{};
+    var cookie: u64 = 0;
+    while (vfs.next(dir, &cookie, &listing_name)) |e| want.add(&e, cookie);
+    count.* = want.n;
+    const stages = [_]usize{ 0, vfs.Gathered.MIN, vfs.Gathered.MIN + 40, listing_stage.len };
+    for (stages, 0..) |stage, si| {
+        for ([_]usize{ 1, 2, 3, std.math.maxInt(usize) }, 0..) |per, pi| {
+            var got: ListSum = .{};
+            var c: u64 = 0;
+            var calls: usize = 0;
+            while (true) : (calls += 1) {
+                if (calls > 1_000_000) return @intCast(1 + si * 10 + pi);
+                got.left = per;
+                var l: vfs.List = .{ .ctx = &got, .take = ListSum.take, .name_buf = &listing_name, .stage = listing_stage[0..stage] };
+                vfs.list(dir, &c, &l);
+                if (!l.full) break;
+            }
+            if (got.hash != want.hash or got.n != want.n) return @intCast(50 + si * 10 + pi);
+        }
+    }
+    return 0;
+}
+
 /// Return the name of the function containing code address
 /// `addr`, or null if it can't be symbolized.
 pub fn symbolize(addr: u64) ?[]const u8 {

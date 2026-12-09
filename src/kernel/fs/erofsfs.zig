@@ -200,6 +200,7 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         .link_of = linkOf,
         // A directory's place on the volume, which never changes.
         .dirs_last = true,
+        .list = list,
     };
 }
 
@@ -511,8 +512,14 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
     const v = volumeOf(ctx);
     v.common.lock.lock();
     defer v.common.lock.unlock();
-    // The directory listed last is not looked up again (the volume never
-    // changes: its inode is what it was).
+    const ino = listedDir(v, dir) orelse return null;
+    return nextLocked(v, ino, cookie, name_buf);
+}
+
+/// The inode of the directory `dir`, with the volume locked; null if it
+/// is not one. The directory listed last is not looked up again (the
+/// volume never changes: its inode is what it was).
+fn listedDir(v: *Volume, dir: []const u8) ?*const erofs.Inode {
     if (v.dir_len == 0 or !std.mem.eql(u8, v.dir_path[0..v.dir_len], dir)) {
         v.dir_len = 0;
         if (!findLocked(v, dir, &v.dir_inode)) return null;
@@ -521,8 +528,35 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
             v.dir_len = dir.len;
         }
     }
-    const ino = &v.dir_inode;
-    if (ino.kind != .directory) return null;
+    return if (v.dir_inode.kind == .directory) &v.dir_inode else null;
+}
+
+/// `vfs.Fs.list`: what `next` gives, a stage at a time
+/// (`vfs.listGathered`): the directory found once a stage, under the
+/// volume's lock, and its entries handed over with the lock let go of.
+fn list(ctx: *anyopaque, dir: []const u8, cookie: *u64, to: *vfs.List) void {
+    vfs.listGathered(ctx, gather, next, dir, cookie, to);
+}
+
+/// `vfs.listGathered`'s `gather` (`list`).
+fn gather(ctx: *anyopaque, dir: []const u8, at: *u64, g: *vfs.Gathered, name_buf: []u8) vfs.Gather {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    const ino = listedDir(v, dir) orelse return .failed;
+    while (true) {
+        var past = at.*;
+        const e = nextLocked(v, ino, &past, name_buf) orelse {
+            at.* = past;
+            return .end;
+        };
+        if (!g.add(&e, past)) return .more;
+        at.* = past;
+    }
+}
+
+/// `next` of the directory `ino`, with the volume locked.
+fn nextLocked(v: *Volume, ino: *const erofs.Inode, cookie: *u64, name_buf: []u8) ?vfs.DirEntry {
     var e: erofs.DirEntry = undefined;
     while (v.vol.nextEntry(ino, cookie, name_buf, &e) catch return null) {
         var t = e.file_type;

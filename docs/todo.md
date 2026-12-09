@@ -22,7 +22,7 @@ needed*.
 - A file is an object, not its path (FS-52)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
-- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-102, FS-2, FS-54, FS-55, FS-56, FS-57, FS-58)
+- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-102, FS-2, FS-54, FS-55, FS-56, FS-57)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-17, NET-19)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
 - The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17, PROG-5)
@@ -487,14 +487,17 @@ Next free id: FS-103
     walked from the root whatever it is relative to, and the
     `files_lock` (FS-52's second step); (no longer: every path compared
     with the kernel's own names of `/proc` and `/sys` before a
-    filesystem was asked, gone 2026-12-08 with FS-60); and FS-56, FS-57
-    and FS-58, which are candidates: this task's profile says which of
+    filesystem was asked, gone 2026-12-08 with FS-60); and FS-56 and
+    FS-57, which are candidates: this task's profile says which of
     them are done, and in what order, and one it does not bear out is
     taken out again.
   - 2026-12-09 (FS-54): EROFS has a `file_meta` now (a `stat` of an
     image's file made a node from the heap and gave it back), and
     `getdents64` resolves its mount once a batch: `erofs_tree_walk` 594
     → 511 ns, `native_tree_walk` 640 → 599.
+  - 2026-12-09 (FS-58): myfs and EROFS list a stage of entries at a
+    time, and `getdents64` takes nothing from the heap
+    ([development](development.md#storage-against-linux)).
 - [ ] **FS-56 A path copied once**: a path a program gives is copied
   into the first of three buffers of `PATH_MAX` (`syscall.zig`,
   `Path.fromFollowing`), made absolute and plain into the second
@@ -525,22 +528,6 @@ Next free id: FS-103
     test), every call that changes an attribute is seen by the next
     `stat` (a test for each), and `native_stat` and `erofs_lookup` are
     measured before and after with 1, 2 and 4 copies.
-- [ ] **FS-58 A listing in batches, from the filesystem down**: since
-  2026-12-09 (FS-54) `getdents64` asks for a batch (`vfs.Fs.list`):
-  the mount found once a batch, the records written into a block of
-  2 KiB and copied out once, the overlay and a userland's tree each
-  finding the directory once a batch. What is left: myfs and EROFS
-  have no `list` of their own, so `vfs.listIn` asks their `next` an
-  entry at a time, each finding the directory by its path again
-  (EROFS keeps the last one listed; myfs walks it) under the volume's
-  lock; and a call still takes its batch and the directory's text from
-  the heap. The directory's object held (FS-52), each filesystem's
-  `list` finding it once, and a buffer the open directory keeps.
-  - Candidate of FS-55 (2026-12-08). *Needs* FS-52. *Done when*: a
-    call takes nothing from the heap, a listing of 10 000 entries asks
-    myfs and EROFS for the directory once a batch, not once an entry,
-    and `native_tree_walk`, `erofs_tree_walk` and `overlay_tree_walk`
-    are measured before and after.
 - [ ] **FS-101 `seekdir` to a listing's position**: `lseek` of a
   directory takes only 0 (`syscall.zig`, `sysLseek`), so `seekdir` to a
   position `telldir` or `getdents64`'s `d_off` gave fails with

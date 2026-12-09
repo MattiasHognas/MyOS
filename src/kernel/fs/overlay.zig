@@ -854,7 +854,7 @@ noinline fn listLayers(o: *const Overlay, dir: []const u8, layers: u8, cookie: *
         if (layers & bit(i) == 0) continue;
         b.i = i;
         b.past = false;
-        var inner: vfs.List = .{ .ctx = &b, .take = Batch.take, .name_buf = to.name_buf };
+        var inner: vfs.List = .{ .ctx = &b, .take = Batch.take, .name_buf = to.name_buf, .stage = to.stage };
         vfs.listIn(o.layers[i], dir, &at, &inner);
         if (inner.full and !b.past) {
             cookie.* = b.cookie;
