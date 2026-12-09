@@ -100,7 +100,7 @@
 #          package installed by apt (session-userland-debian.txt). With
 #          KVM for those two where /dev/kvm can be used
 #          (MYOS_USERLAND_CPU=max: the emulator; MYOS_USERLAND_TIMEOUT:
-#          a boot's limit in seconds, 1800)
+#          a boot's limit in seconds, 600)
 #   debian  Debian installed from the prompt as a person does it, from
 #          Debian's own archive: run only when named (CI does not run
 #          it). Two boots on one empty state volume, the image without
@@ -1026,8 +1026,12 @@ boot_scenario() {
             rm -rf "$out/userland/dpkg-status" "$out/userland_dpkg" "$out/userland_debian"
             if [[ -f "$served/seed.list" ]]; then
                 mem=1G
-                local MYOS_PROMPT_TIMEOUT="${MYOS_PROMPT_TIMEOUT:-1200}"
-                local timeout_s="${MYOS_USERLAND_TIMEOUT:-1800}"
+                # (The limits are well under the 30 minutes CI gives a job: a
+                # step that hangs then fails here, with its serial log, and is
+                # not cut off without one. A release build under the emulator
+                # takes two and a half minutes over both boots in CI.)
+                local MYOS_PROMPT_TIMEOUT="${MYOS_PROMPT_TIMEOUT:-420}"
+                local timeout_s="${MYOS_USERLAND_TIMEOUT:-600}"
                 # On the host's CPU where KVM can be used, as the apt scenario:
                 # dpkg's work is minutes under the emulator (MYOS_USERLAND_CPU=max
                 # asks for that all the same).
