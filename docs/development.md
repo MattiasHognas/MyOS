@@ -384,6 +384,20 @@ through `names_core.Interface` at each pass, `Walked` 16 bytes larger).
 The profile (`--only`) was no help here: a timer tick at 100 Hz gives
 about a dozen samples in a benchmark this short.
 
+An open directory and a working directory are objects (FS-52,
+2026-12-09: a relative walk reads the object's present path, an
+absolute one nothing new by the code). Measured, 81e86d1 against main
+at 0cbf591, two runs of each in turn on an idle machine, one copy, ns
+(`0cbf591.csv` and `81e86d1.csv` hold the second), main → the change:
+`native_stat` 408, 406 → 415, 420; `native_lookup` 584, 588 → 592,
+597; `native_tree_walk` 727, 726 → 743, 743; `erofs_lookup` 1024, 1027
+→ 1035, 1042; `erofs_tree_walk` 693, 700 → 701, 710; `native_create`
+3952, 4002 → 3891, 3996; `native_unlink` 2327, 2396 → 2384, 2415;
+`fork_wait` 9400, 9359 → 9579, 9676. The names are 1% to 3% slower in
+both runs (some 10 ns a call), which is more than two runs of one build
+differ by: FS-52's walk from the object's handle is where that is to be
+won back, and its done-when holds these numbers.
+
 The heap is kept ahead of need (FS-91, 2026-12-09: a look at one flag
 on the way back to user mode and after an interrupt's handler; an
 allocation that finds its magazine with a block does nothing new).

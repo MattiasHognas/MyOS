@@ -107,6 +107,30 @@ noinline fn overlayMounted() u32 {
     return failed;
 }
 
+/// `/test/dirobj` (directories held while they are renamed and removed,
+/// and the links that lead to them) in a directory of a myfs volume, and
+/// then of an overlay with that volume as its top. 0, or 1000 and the
+/// program's failing check on the volume, 2000 and it on the overlay.
+pub fn dirObjects() u32 {
+    if (!myfs_cases.openDisk(8)) return 1;
+    defer myfs_cases.closeDisk();
+    myfs_cases.myfsfs.mountDevice(&myfs_cases.dev, "/media", false) catch return 2;
+    var failed: u32 = 0;
+    const on_volume = helpers.runProgramArgs("/test/dirobj", &.{ "/test/dirobj", "/media" }, &.{}) orelse 255;
+    if (on_volume != 0) failed = 1000 + @as(u32, @truncate(on_volume));
+    if (failed == 0) {
+        if (!caseMount()) {
+            failed = 3;
+        } else {
+            const on_overlay = helpers.runProgramArgs("/test/dirobj", &.{ "/test/dirobj", "/mnt" }, &.{}) orelse 255;
+            if (on_overlay != 0) failed = 2000 + @as(u32, @truncate(on_overlay));
+            if (!caseUnmount()) failed = 60;
+        }
+    }
+    myfs_cases.myfsfs.unmount("/media") catch return 62;
+    return failed;
+}
+
 /// The case's overlay made and mounted at /mnt. (Its own frame, and the
 /// next's: a `vfs.Fs` is not small.)
 noinline fn caseMount() bool {

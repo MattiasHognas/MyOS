@@ -16,7 +16,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- A file is an object, not its path (FS-52, FS-80)
+- A file is an object, not its path (FS-52)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt, and taken away again (PROG-19, PROG-20)
 - The ISO: MyOS alone (PROG-10)
@@ -202,28 +202,21 @@ Next free id: IO-18
 
 ## Storage and filesystems
 
-Next free id: FS-100
+Next free id: FS-101
 
 *Planned*
 
 - [ ] **FS-52 A file is an object, not its path**: inside the kernel a
-  file or directory is known by its path today. An open directory is the
-  text of its path (`open_file.zig`, `path`), a working directory too,
-  so neither follows a `rename` of the directory or of one above it,
-  where on Linux both do; `fchmod`, `fchown` and `futimens` of a
-  directory go by that text; and `unlink`, `mkdir`, `rmdir`, `rename`,
-  `link`, `symlink`, `readlink`, `chdir`, `chmod`, `truncate`,
-  `utimensat` and the rest look at the path on the walk and then hand
-  the filesystem the path again (`syscall.named`, `vfs.kindOf`,
-  `vfs.unlink` and its like), a second walk, so what was looked at and
-  what is changed can be two things. To do: the walk hands out what it
-  came to as an object (the mount and the filesystem's handle, as the
-  cache of names keeps them) and, for a call that changes a name, the
-  parent directory and the last name (Linux's `LOOKUP_PARENT`); every
-  call acts on that; an open directory and a working directory hold
-  their object, and their path is made from the cache of names when it
-  is asked for (`getcwd`, `/proc/self/fd`), which needs a directory's
-  parent in the cache; the overlay's record of an open file (`Follow`)
+  file or directory was known by its path. The calls that change a name
+  act on the walk's answer now, and an open directory and a working
+  directory are objects that follow a `rename` and know a removal
+  (`dirs.zig`); but a filesystem is still asked by a path in the calls
+  that only read, and the path of a held directory is a text the VFS
+  rewrites, which the walk starts from at the root. To do: the walk
+  hands out what it came to as an object (the mount and the
+  filesystem's handle, as the cache of names keeps them); every call
+  acts on that; a walk from an open directory or the working directory
+  starts at its object; the overlay's record of an open file (`Follow`)
   goes by the object. Views stay on names, looked at on the walk.
   - Decided 2026-12-08: planned, and before `apt` (chosen
     over `apt` first): `dpkg`, `tar` and `rm -r` work through directory
@@ -240,13 +233,32 @@ Next free id: FS-100
     handles never used again (`vfs.Name`, `Fs.root`: myfs, the
     filesystem in memory, the overlay's top), which closed the two
     races of a change against a rename above it and against another
-    change of its name ([decisions](decisions.md)). Left:
-    - (2, the rest) An open directory and a working directory hold
-      their object: a directory's parent in the cache of names (myfs
-      keeps it in the inode), a path made from it when one is asked
-      for, and the calls through a descriptor (`openat` and its like,
-      `fchmod`, `fchown`, `futimens`, `getdents64`, `fchdir`) go by the
-      object.
+    change of its name ([decisions](decisions.md)); and an open
+    directory and a working directory are objects of the VFS's
+    (`vfs.Dir`), told of every `rename` and `rmdir`, whose present path
+    the calls through them go by
+    ([architecture](architecture.md#subsystems)). Left:
+    - A walk from a held directory starts at its object: the
+      filesystem's handle of the directory beside the text (myfs keeps
+      a directory's parent in the inode; the cache of names needs it),
+      the walk begun there and not at the root, and `..` from it by the
+      parent. Today the text is read (with no lock) and walked from the
+      root, so a relative path costs more the deeper its directory is,
+      and a lookup that reads the text between a filesystem's `rename`
+      and the VFS's rewriting of it misses once (`ENOENT`; a walk that
+      a rename ran beside is made again, `syscall.Path.fromWalk`); and
+      the object of a directory just opened or changed to is made from
+      the path its walk came to, so a rename of a directory above it
+      between the walk and that leaves it with the path it had. With
+      it: `stat(".")`, `openat(fd, ".")` and a listing in a removed
+      directory answer as Linux's (empty, the directory's own
+      metadata) where they are `ENOENT` now and `fstat` of one is made
+      up (a directory, mode 755, no links); a directory seen through
+      two mounts (a userland's tree and the volume it is on) follows a
+      rename made through the other; FAT32's names are compared as it
+      compares them (a rename through a name written in another case
+      is not seen by a held directory below it); `umount` is refused
+      (`EBUSY`) while a directory of the mount is held.
     - The calls that only read are still asked by the path inside the
       mount: `Fs.what` and `lookup` (a walk asks them a name at a time
       by the whole path so far), `next`, `meta_of`, `mode_of`,
@@ -277,29 +289,15 @@ Next free id: FS-100
       `ownCreated`).
     - (3) The overlay's record of an open file and inotify's watches go
       by the object.
-  - *Done when*: a descriptor of a directory and a working directory
-    follow a `rename` of it and of a directory above it (`openat`,
-    `fchmod`, `getcwd` and a listing through them), no call asks a
-    filesystem by a path after its walk, a host test races `rename`
-    against `unlinkat` and `openat` through a descriptor, the names'
-    benchmarks are measured before and after, and a `stat` of a name
-    in the working directory or through a directory's descriptor costs
-    the same one, four and eight directories deep (it is walked from
-    the root today, every name above it looked up again, and a relative
-    path takes the process's `files_lock` to read the working
-    directory: `syscall.zig`, `plainFromUser`).
-- [ ] **FS-80 Links of `/proc` that lead to an object**: `/proc/<pid>/fd/<n>`
-  is a link whose target is a text (`fs/proc.zig`, `fdTarget`), which a
-  walk follows by its text: opening `/proc/self/fd/3` of a pipe, a
-  socket or a file removed since is `ENOENT`, where Linux opens the open
-  file itself (bash's `<(...)` gives programs `/dev/fd/63`, a pipe's).
-  `/proc/<pid>/exe` is answered so by the system call layer alone
-  (`syscall.Named.exe_link`, a file to the walk). The walk following a
-  link to an object (Linux's "magic links"), for both.
-  - Decided 2026-12-08: with FS-52's next part, where open files and
-    directories become objects. *Done when*: `cat <(echo x)` in bash
-    prints `x`, and a file opened, removed and opened again through
-    `/proc/self/fd/<n>` reads as before.
+  - *Done when*: no call asks a filesystem by a path after its walk, a
+    host test races `rename` against `unlinkat` and `openat` through a
+    descriptor, the names' benchmarks are measured before and after,
+    and a `stat` of a name in the working directory or through a
+    directory's descriptor costs the same one, four and eight
+    directories deep (it is walked from the root today, every name
+    above it looked up again, and a path relative to the working
+    directory takes the process's `files_lock` to read which it is:
+    `syscall.zig`, `plainFromUser`).
 - [ ] **FS-81 Every descriptor's path in `/proc/<pid>/fd`**: an open file
   keeps its path only when it is a directory or open for writing
   (`syscall.installOpened`), so the link of a file opened for reading
@@ -489,6 +487,23 @@ Next free id: FS-100
 
 *When needed*
 
+- [ ] **FS-100 The other calls through a link that leads to an object**:
+  `open`, `stat` and `access` of `/proc/self/fd/<n>` and `/proc/self/cwd`
+  act on the open file or directory itself (`vfs.walk`'s `objects`,
+  `syscall.openObject`); every other call follows the link by its text,
+  so `execve`, `chmod`, `chown`, `truncate`, `utimensat` and `chdir`
+  through the link of a file with no name left (or of a pipe) are
+  `ENOENT` where Linux acts on the object (`fexecve` of a file removed
+  since is glibc's use of it), and so is a path that goes on below the
+  link of a directory removed since. A file under an overlay that is
+  still its lower layer's, opened again for writing through its link,
+  is `EROFS` (the copy-up goes by a path). `/proc/<pid>/exe` leads to
+  its object by a way of its own (`syscall.Named.exe_link`) and could
+  go by this one; `/proc/<pid>/root` is the text `/`; another process's
+  links are not shown (with FS-81). Wanted when a program fails for
+  one of them. *Done when*: `fexecve` of a file opened and removed runs
+  it, and `chmod` and `truncate` through `/proc/self/fd/<n>` of a file
+  removed since change it.
 - [ ] **FS-63 A disk's partitions read again while it runs (`BLKRRPART`)**:
   the kernel reads a disk's table once, at boot. After `myos-install`
   writes a new one, `/dev/nvme0n1p1` and the rest are those of the old

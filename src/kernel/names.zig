@@ -22,6 +22,7 @@ const heap = @import("heap.zig");
 const pmm = @import("pmm.zig");
 const pagecache = @import("pagecache.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
+const Mutex = @import("sync/mutex.zig").Mutex;
 const cpu = @import("../arch/x86_64/cpu.zig");
 const percpu = @import("../arch/x86_64/percpu.zig");
 
@@ -99,12 +100,28 @@ comptime {
     std.debug.assert(vfs.MAX_STRIPES >= percpu.MAX_CPUS);
 }
 
+/// What the list of held directories and their paths are changed under
+/// (`dirs.zig`): a mutex, since memory is taken under it.
+var dirs_lock: Mutex = .{};
+
+fn lockDirs(ctx: *anyopaque) void {
+    const m: *Mutex = @ptrCast(@alignCast(ctx));
+    m.lock();
+}
+
+fn unlockDirs(ctx: *anyopaque) void {
+    const m: *Mutex = @ptrCast(@alignCast(ctx));
+    m.unlock();
+}
+
 /// Make the cache and have the VFS walk paths through it, its holds of
-/// mounts counted a CPU each. Once, at boot, before the first filesystem
+/// mounts counted a CPU each, and its held directories kept with the
+/// kernel's heap and locks. Once, at boot, before the first filesystem
 /// is mounted. Without memory for the cache, paths are walked by the
 /// filesystems, as without a cache.
 pub fn init() void {
     vfs.useStripes(cpuNumber);
+    vfs.dirs.use(.{ .gpa = heap.allocator, .ctx = &dirs_lock, .lock = lockDirs, .unlock = unlockDirs, .quiet = cpu.saveAndDisableInterrupts, .wake = cpu.restoreInterrupts });
     const total = pmm.totalPages();
     low_free = pagecache.defaultLimits().low_free;
     const limit = total * pmm.PAGE_SIZE / BYTES_PER_ENTRY;

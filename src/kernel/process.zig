@@ -268,10 +268,11 @@ pub const Process = struct {
     /// File descriptor table, indexed by fd. A process starts with 0, 1
     /// and 2 open on the console. Several descriptors can refer to one
     /// open file (`dup`), which is counted (`OpenFile.refs`).
-    /// The working directory: what relative paths start from. Absolute and
-    /// normalized, in memory of its own that is replaced when it changes,
-    /// under `files_lock`.
-    cwd: []u8 = &.{},
+    /// The working directory: what relative paths start from. An object
+    /// (`vfs.Dir`: the directory itself, wherever it is by now), held
+    /// once; which one it is is read and changed under `files_lock`.
+    /// Null only before the process has one and once it gave it up.
+    cwd: ?*vfs.Dir = null,
     /// The table is replaced by a longer one when it has to grow, so its
     /// address and length are read under `files_lock` too.
     files: []?*open_file.OpenFile = &.{},
@@ -1856,7 +1857,7 @@ pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signa
     const files = fds.files;
     const cloexec = fds.cloexec;
     const cwd = fds.cwd;
-    errdefer heap.allocator.free(cwd);
+    errdefer vfs.dirs.release(cwd);
     errdefer heap.allocator.free(cloexec);
     errdefer heap.allocator.free(files);
     var files_given = false;
@@ -2045,39 +2046,31 @@ noinline fn copyMemory(parent: *Process, root: u64, mem: *user_memory.UserMemory
 }
 
 /// `forkProcess`'s copy of the descriptor table and working directory of
-/// `parent`: the same open files, each with a reference more. Not inlined,
-/// as `copyMemory`.
-noinline fn copyDescriptors(parent: *Process) error{OutOfMemory}!struct { files: []?*open_file.OpenFile, cloexec: []Fd, cwd: []u8 } {
+/// `parent`: the same open files, each with a reference more, and the
+/// same working directory (the object, held once more: nothing of it is
+/// copied). Not inlined, as `copyMemory`.
+noinline fn copyDescriptors(parent: *Process) error{OutOfMemory}!struct { files: []?*open_file.OpenFile, cloexec: []Fd, cwd: *vfs.Dir } {
     var files: []?*open_file.OpenFile = &.{};
     var cloexec: []Fd = &.{};
-    var cwd: []u8 = &.{};
     while (true) {
         const want = blk: {
             const held = parent.files_lock.acquire();
             defer parent.files_lock.release(held);
-            if (files.len == parent.files.len and cwd.len == parent.cwd.len) {
+            if (files.len == parent.files.len) {
                 @memcpy(files, parent.files);
                 @memcpy(cloexec, parent.fd_info);
-                @memcpy(cwd, parent.cwd);
                 for (files) |slot| if (slot) |of| open_file.retain(of);
-                return .{ .files = files, .cloexec = cloexec, .cwd = cwd };
+                return .{ .files = files, .cloexec = cloexec, .cwd = vfs.dirs.retain(parent.cwd.?) };
             }
-            break :blk .{ parent.files.len, parent.cwd.len };
+            break :blk parent.files.len;
         };
         heap.allocator.free(files);
         heap.allocator.free(cloexec);
-        heap.allocator.free(cwd);
         files = &.{};
         cloexec = &.{};
-        cwd = &.{};
-        files = try heap.allocator.alloc(?*open_file.OpenFile, want[0]);
-        cloexec = heap.allocator.alloc(Fd, want[0]) catch |e| {
+        files = try heap.allocator.alloc(?*open_file.OpenFile, want);
+        cloexec = heap.allocator.alloc(Fd, want) catch |e| {
             heap.allocator.free(files);
-            return e;
-        };
-        cwd = heap.allocator.alloc(u8, want[1]) catch |e| {
-            heap.allocator.free(files);
-            heap.allocator.free(cloexec);
             return e;
         };
     }
@@ -2198,8 +2191,8 @@ fn closeFiles(p: *Process) void {
     p.files = &.{};
     heap.allocator.free(p.fd_info);
     p.fd_info = &.{};
-    heap.allocator.free(p.cwd);
-    p.cwd = &.{};
+    if (p.cwd) |d| vfs.dirs.release(d);
+    p.cwd = null;
 }
 
 /// Make the descriptor table of `p` at least `slots` long (at most
@@ -2283,7 +2276,7 @@ const Following = struct {
     /// The walk, from a frame that holds nothing else (what it calls goes
     /// deep); false if it found nothing.
     noinline fn walk(at: *Following) bool {
-        at.followed = vfs.walk(at.storage[abi.PATH_MAX..][0..abi.PATH_MAX], at.storage[2 * abi.PATH_MAX ..], at.plain, true, at.allowed, &at.walked) catch return false;
+        at.followed = vfs.walk(at.storage[abi.PATH_MAX..][0..abi.PATH_MAX], at.storage[2 * abi.PATH_MAX ..], at.plain, true, at.allowed, &at.walked, false) catch return false;
         return true;
     }
 
@@ -3216,7 +3209,7 @@ noinline fn spawnWith(name: []const u8, img: *const Image, options: SpawnOptions
     errdefer heap.allocator.destroy(console);
     errdefer heap.allocator.free(files);
     errdefer heap.allocator.free(fd_info);
-    errdefer heap.allocator.free(cwd);
+    errdefer vfs.dirs.release(cwd);
     initNew(p, img, name_copy, limits, pages, options.parent, regions, loaded_end, mmap_top);
     p.files = files;
     p.fd_info = fd_info;
@@ -3283,7 +3276,7 @@ noinline fn initNew(p: *Process, img: *const Image, name: []u8, limits: Limits, 
 /// A new process's descriptor table, with the standard streams: three
 /// descriptors for one open console; and its working directory. Not
 /// inlined: it keeps `spawn`'s frame small.
-noinline fn newDescriptors(cwd_path: []const u8) error{OutOfMemory}!struct { files: []?*open_file.OpenFile, cloexec: []Fd, cwd: []u8 } {
+noinline fn newDescriptors(cwd_path: []const u8) error{OutOfMemory}!struct { files: []?*open_file.OpenFile, cloexec: []Fd, cwd: *vfs.Dir } {
     const console = try heap.allocator.create(open_file.OpenFile);
     errdefer heap.allocator.destroy(console);
     console.* = .{ .kind = .console, .refs = 3 };
@@ -3291,7 +3284,7 @@ noinline fn newDescriptors(cwd_path: []const u8) error{OutOfMemory}!struct { fil
     errdefer heap.allocator.free(files);
     const cloexec = try heap.allocator.alloc(Fd, FILES_INITIAL);
     errdefer heap.allocator.free(cloexec);
-    const cwd = try heap.allocator.dupe(u8, cwd_path);
+    const cwd = vfs.dirs.hold(cwd_path) orelse return error.OutOfMemory;
     @memset(cloexec, .{});
     @memset(files, null);
     @memset(files[0..3], console);

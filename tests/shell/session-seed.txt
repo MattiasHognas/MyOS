@@ -10,6 +10,8 @@
 readlink /bin/sh
 dpkg --version
 dash -c 'echo dash-runs $((6*7))'
+bash -c 'cat <(echo an-object-is-opened)'
+bash -c 'mkdir -p /tmp/mv1/in; cd /tmp/mv1/in; mv /tmp/mv1 /tmp/mv2; pwd -P; touch here; ls /proc/self/cwd/; cd /; rm -r /tmp/mv2'
 stat -c '%A %U %G' /usr/bin/su
 cat /var/lib/myos/seeded
 cat /proc/mounts

@@ -3937,6 +3937,26 @@ fn pathWalkMounts() TestError!void {
     try expectChecks("mounts under walks", myfs_cases.onThread(walk_cases.mountsUnderWalks));
 }
 
+/// Directories held while they are renamed and removed, read from other
+/// CPUs meanwhile (`walk_cases.heldDirs`).
+fn heldDirectories() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("held directories", myfs_cases.onThread(walk_cases.heldDirs));
+}
+
+/// An open directory and a working directory as objects, and the links
+/// of `/proc` that lead to one (`/test/dirobj`): on `/tmp`, then on a
+/// myfs volume and on an overlay over it (`image_cases.dirObjects`).
+fn directoryObjects() TestError!void {
+    const code = helpers.runProgram("/test/dirobj") orelse return error.Failed;
+    if (code != 0) report("/test/dirobj failed check", code);
+    try check(code == 0);
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("directories as objects on myfs and an overlay", myfs_cases.onThread(image_cases.dirObjects));
+}
+
 /// The mount table filled beside the boot's mounts, walked and emptied
 /// again (`walk_cases.fullTable`); the kernel's memory is as it was.
 fn mountTableFull() TestError!void {
@@ -5061,6 +5081,8 @@ fn runCases() noreturn {
         .{ .name = "flock: shared, exclusive, waiting, given up on close (ring 3)", .func = fileLocks },
         .{ .name = "path walk: chains of links and the limit of them, loops, links and .. across a mount point, a view asked of every part", .func = pathWalks },
         .{ .name = "path walk: a filesystem mounted and unmounted under walks on several CPUs is never called once it is unmounted", .func = pathWalkMounts },
+        .{ .name = "held directories: renamed and removed under readers on several CPUs, each reads a path it had", .func = heldDirectories },
+        .{ .name = "a directory is an object: a descriptor and a working directory follow renames, a removed one is ENOENT, .. is right; /proc/self/fd and cwd open the object (ring 3)", .func = directoryObjects },
         .{ .name = "mounts: the table full beside the boot's, one more refused, each walked into, unmounted in another order, memory as before", .func = mountTableFull },
         .{ .name = "views: what is outside not there in any call that names a path, no way out by .. or links, only narrowed, inherited (ring 3)", .func = views },
         .{ .name = "views that move: chroot, pivot_root and myos_view_move show a directory as /, in every call that takes or gives back a path; only narrowed (ring 3)", .func = viewMoves },

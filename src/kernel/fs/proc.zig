@@ -7,17 +7,26 @@
 //! ID. `self` is a link to the caller's (`<pid>`), as on Linux. A
 //! process's directory has its files (`procfs.find`), `task` with a
 //! directory for each thread (`comm`, `stat`), and in the caller's own
-//! also `maps`, `exe` and `fd` (a link for each open descriptor: its path
-//! as the caller's view shows it, where one is kept, else Linux's
-//! `pipe:[0]`, `socket:[0]` or `anon_inode:[...]`).
+//! also `maps`, `exe`, `fd` (a link for each open descriptor: its path
+//! as the caller's view shows it, where one is kept, with ` (deleted)`
+//! after a removed directory's; else Linux's `pipe:[0]`, `socket:[0]` or
+//! `anon_inode:[...]`), `cwd` (the working directory, said the same way)
+//! and `root` (`/`: the view's root is what the caller calls so).
+//!
+//! The links of `fd` and `cwd` lead to an object (Linux's "magic links":
+//! `What.magic`): `readlink` gives the text, and a walk that asks for
+//! objects (`vfs.walk`, `objects`) stops at one as its last name, so that
+//! `open`, `stat` and `access` act on the open file or directory itself
+//! (`linkedOf` says which; `syscall.openObject`), whatever its name is
+//! now and whether it has one. A walk that does not ask, and one that
+//! goes on below the link, follows the text.
 //!
 //! `exe` is a link to `stat` without a symbolic link (`lstat`) and to
 //! `getdents`, but the walk does not follow it by a text: it says a file
 //! there, which the system call layer opens, runs and `stat`s as the
 //! program the process runs, view or not, and `readlink` gives as the
 //! view shows it (`syscall.Named.exe_link`), as Linux's link goes to the
-//! file itself. (The general form, links that lead to an object, waits
-//! for open files as objects: `docs/todo.md`.)
+//! file itself.
 //!
 //! Its files are texts the kernel makes when one is opened, from their
 //! handles (`Fs.generated`, `procfs_core.Handle`), which are their inode
@@ -33,6 +42,7 @@ const procfs = @import("../procfs.zig");
 const proc = @import("../process.zig");
 const thread = @import("../thread.zig");
 const kview = @import("../view.zig");
+const open_file = @import("../open_file.zig");
 const sysfs = @import("sysfs.zig");
 
 /// The device number `stat` gives everything of it, wherever it is
@@ -162,6 +172,16 @@ fn pidWhat(me: *proc.Process, pid: u64, in: core.Shape.In, out: *vfs.What, targe
                 if (own) out.* = .{ .kind = .file, .handle = (core.Handle{ .kind = .exe, .pid = pid }).encode().? };
                 return;
             }
+            // `cwd`: the working directory, itself (a link to an object);
+            // `root`: the root, which a process's own view shows at `/`.
+            if (std.mem.eql(u8, name, "cwd")) {
+                if (own) out.* = .{ .kind = .symlink, .handle = (core.Handle{ .kind = .cwd_link, .pid = pid }).encode().?, .target_len = cwdTarget(me, target), .magic = true };
+                return;
+            }
+            if (std.mem.eql(u8, name, "root")) {
+                if (own) out.* = .{ .kind = .symlink, .handle = (core.Handle{ .kind = .root_link, .pid = pid }).encode().?, .target_len = copyTarget("/", target) };
+                return;
+            }
             const f = procfs.find(name, true) orelse return;
             if (f == .maps and !own) return;
             out.* = .{ .kind = .file, .handle = (core.Handle{ .kind = .pid_file, .file = @intCast(@backingInt(f)), .pid = pid }).encode().? };
@@ -180,7 +200,7 @@ fn pidWhat(me: *proc.Process, pid: u64, in: core.Shape.In, out: *vfs.What, targe
         },
         .fd_n => |fd| if (own) {
             const len = fdTarget(me, fd, target) orelse return;
-            out.* = .{ .kind = .symlink, .handle = (core.Handle{ .kind = .fd_link, .pid = pid, .sub = fd }).encode().?, .target_len = len };
+            out.* = .{ .kind = .symlink, .handle = (core.Handle{ .kind = .fd_link, .pid = pid, .sub = fd }).encode().?, .target_len = len, .magic = true };
         },
     }
 }
@@ -193,20 +213,68 @@ fn hasThread(me: *proc.Process, pid: u64, tid: u64) bool {
 }
 
 /// What the link of descriptor `fd` of `me` says, copied into `buf` as far
-/// as it fits; its whole length, or null if `fd` is not open. A path kept
-/// with the open file (a directory's, a file's open for writing) as the
-/// caller's view shows it; else what Linux says of a pipe, a socket or an
-/// anonymous file.
+/// as it fits; its whole length, or null if `fd` is not open. A
+/// directory's path as it is now (`dirTarget`), and the path kept with a
+/// file open for writing, as the caller's view shows them; else what
+/// Linux says of a pipe, a socket or an anonymous file. A text for
+/// `readlink` and for a path that goes on through it: what the link
+/// leads to is the open file itself (`linkedOf`).
 fn fdTarget(me: *proc.Process, fd: u64, buf: []u8) ?usize {
     const v = @atomicLoad(?*kview.View, &me.view, .acquire);
-    const held = me.files_lock.acquire();
-    defer me.files_lock.release(held);
-    if (fd >= me.files.len) return null;
-    const of = me.files[@intCast(fd)] orelse return null;
+    // Held past the table's lock: the open file may be closed meanwhile.
+    const of = blk: {
+        const held = me.files_lock.acquire();
+        defer me.files_lock.release(held);
+        if (fd >= me.files.len) return null;
+        const of = me.files[@intCast(fd)] orelse return null;
+        open_file.retain(of);
+        break :blk of;
+    };
+    defer open_file.unref(of);
+    if (of.dir) |d| return dirTarget(v, d, buf);
     if (of.path.len != 0) {
         var shown_buf: [512]u8 = undefined;
         if (kview.shownOf(v, of.path, &shown_buf)) |shown| return copyTarget(shown, buf);
     }
+    return otherTarget(of, buf);
+}
+
+/// What the link `cwd` of `me` says: its working directory's path now.
+fn cwdTarget(me: *proc.Process, buf: []u8) usize {
+    const v = @atomicLoad(?*kview.View, &me.view, .acquire);
+    const d = blk: {
+        const held = me.files_lock.acquire();
+        defer me.files_lock.release(held);
+        break :blk vfs.dirs.retain(me.cwd.?);
+    };
+    defer vfs.dirs.release(d);
+    return dirTarget(v, d, buf);
+}
+
+/// The path the held directory `d` has now, as the view `v` shows it,
+/// copied into `buf` as far as it fits (its whole length): after a
+/// `rename` of it or of a directory above it, its new one; with
+/// " (deleted)" after it, as Linux's, once it was removed. A directory
+/// the view does not show, or one of a path longer than this has room
+/// for, is not told.
+noinline fn dirTarget(v: ?*kview.View, d: *const vfs.Dir, buf: []u8) usize {
+    var text_buf: [512]u8 = undefined;
+    var shown_buf: [512]u8 = undefined;
+    const hidden = "anon_inode:[directory]";
+    const now = vfs.dirs.copy(d, &text_buf) orelse return copyTarget(hidden, buf);
+    const shown = kview.shownOf(v, now.text, &shown_buf) orelse return copyTarget(hidden, buf);
+    const n = copyTarget(shown, buf);
+    if (!now.gone) return n;
+    const mark = " (deleted)";
+    if (buf.len > n) {
+        const room = @min(mark.len, buf.len - n);
+        @memcpy(buf[n..][0..room], mark[0..room]);
+    }
+    return n + mark.len;
+}
+
+/// `fdTarget` of an open file with no path.
+noinline fn otherTarget(of: *const open_file.OpenFile, buf: []u8) usize {
     var text_buf: [48]u8 = undefined;
     const text = switch (of.kind) {
         .pipe_read, .pipe_write, .pipe_both => "pipe:[0]",
@@ -398,6 +466,23 @@ pub fn openedOf(handle: u64) ?Opened {
         .tid_file => .{ .text = .{ .file = file, .pid = h.pid, .tid = h.sub, .ino = handle, .dev = DEV } },
         .sys_file => .{ .text = .{ .file = file, .arg = @truncate(h.pid), .ino = handle, .dev = sysfs.SYS_DEV } },
         .cg_file => .{ .text = .{ .file = file, .arg = @truncate(h.pid), .ino = handle, .dev = sysfs.CGROUP_DEV } },
+        else => null,
+    };
+}
+
+/// What a link of this filesystem that leads to an object (`vfs.What.magic`)
+/// leads to, by the link's handle: a descriptor of the caller's, or its
+/// working directory. Null for any other handle, and for a link of
+/// another process's.
+pub const Linked = union(enum) { fd: u64, cwd };
+
+pub fn linkedOf(handle: u64) ?Linked {
+    const h = core.Handle.decode(handle) orelse return null;
+    const me = caller() orelse return null;
+    if (h.pid != me.pid) return null;
+    return switch (h.kind) {
+        .fd_link => .{ .fd = h.sub },
+        .cwd_link => .cwd,
         else => null,
     };
 }

@@ -1355,6 +1355,11 @@ run_scenario() {
             expect_line '^dash$' # /bin/sh is Debian's
             expect_line "^Debian 'dpkg' package management program version "
             expect_line '^dash-runs 42$'
+            # bash's `<(...)` names a pipe `/dev/fd/<n>`, which is opened as the pipe; and
+            # a working directory follows a rename of the directory above it.
+            expect_line '^an-object-is-opened$'
+            expect_line '^/tmp/mv2/in$'
+            expect_line '^here$'
             expect_line '^-rwsr-xr-x root root$' # setuid and the owner kept
             expect_line "^Debian's first tree, unpacked from a seed of [0-9]+ bytes$"
             # The volume's /root and /home over the tree's.

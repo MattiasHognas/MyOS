@@ -50,8 +50,14 @@ pub const OpenFile = struct {
     /// open file. Such a file cannot be mapped, since a mapping would
     /// outlive it.
     generated: ?[]u8 = null,
-    /// For a directory: its path, absolute and normalized, in memory of
-    /// the open file's own. `offset` is then the place in its listing.
+    /// For a directory: the directory itself (`vfs.Dir`: the same one
+    /// after a `rename` of it or of a directory above it, and known to be
+    /// gone once it is removed), held once. `offset` is then the place in
+    /// its listing.
+    dir: ?*vfs.Dir = null,
+    /// For a file open for writing: the path it was opened by, absolute
+    /// and normalized, in memory of the open file's own (what watchers
+    /// are told changes by: `inotify.zig`).
     path: []u8 = &.{},
     /// The counter, for an eventfd; the watch list, for an epoll instance.
     eventfd: *epoll.EventFd = undefined,
@@ -210,8 +216,10 @@ pub fn destroy(of: *OpenFile) void {
 pub fn freeContents(of: *OpenFile) void {
     if (of.generated) |text| heap.allocator.free(text);
     if (of.path.len != 0) heap.allocator.free(of.path);
+    if (of.dir) |d| vfs.dirs.release(d);
     of.generated = null;
     of.path = &.{};
+    of.dir = null;
 }
 
 /// Take another reference to `of`; the caller holds one already.

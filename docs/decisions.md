@@ -698,6 +698,27 @@ A decision that is changed is changed here too, with the date and why.
   what a file is, and such a layer holds only while the confined
   cannot rearrange the names, which is the view's paths as the outer
   limit of every mount table.
+- **A held directory is an object the VFS tells of renames**
+  (2026-12-09; FS-52). An open directory and a working directory had to
+  follow a `rename` and know a removal before every filesystem could be
+  asked by a handle (FAT32's handle of a directory is a place on the
+  disk, used again; the calls that only read still take a path). So the
+  object is the VFS's own (`dirs.zig`): it keeps the directory's present
+  path, and since every change of a name goes through the VFS, a
+  `rename` of a directory and an `rmdir` rewrite the paths of the held
+  directories below it, as Linux's `d_move` moves the pinned dentries.
+  It works the same on every filesystem and asks none of them anything.
+  Chosen over the path made from the cache of names when asked for (the
+  cache holds nothing and may have evicted a parent) and over waiting
+  for walks that start at a handle, which this does not stand in the
+  way of: the object gets the handle beside its text then. What it
+  costs: a `rename` of a directory or an `rmdir` goes through the list
+  of held directories once, under a mutex (as many as there are open
+  directories and processes; a file's rename does not), and a relative path reads a
+  count before and after its base's text, with no lock and no store, so
+  lookups on different CPUs still share no written memory. What it
+  leaves open is in FS-52: the moment between the filesystem's change
+  and the rewriting.
 - **Devices are nodes, opened by their number** (2026-12-08; FS-53).
   `/dev` was the text of paths compared in the system calls, so a tree
   shown as `/` by `chroot` had no devices, and `mknod` made none. Now
