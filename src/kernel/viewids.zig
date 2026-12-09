@@ -10,7 +10,7 @@
 //! A list is the IDs allowed, or any (a view that says nothing of
 //! identities). It is only narrowed, as the view's paths are; and a
 //! process never holds an ID its view does not allow: a narrowing must
-//! keep every ID it has now (real, effective, saved, and its
+//! keep every ID it has now (real, effective, saved, filesystem, and its
 //! supplementary groups).
 //!
 //! Only the logic is here, with no kernel dependencies (tested on the
@@ -57,11 +57,11 @@ pub const Error = error{
     Held,
 };
 
-/// The IDs a process holds: real, effective and saved user and group,
-/// and its supplementary groups.
+/// The IDs a process holds: real, effective, saved and filesystem user
+/// and group (`cred.zig`), and its supplementary groups.
 pub const Held = struct {
-    uid: [3]u32,
-    gid: [3]u32,
+    uid: [4]u32,
+    gid: [4]u32,
     groups: []const u32,
 };
 

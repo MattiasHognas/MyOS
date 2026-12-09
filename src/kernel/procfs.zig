@@ -452,6 +452,18 @@ noinline fn cpuinfoText() error{OutOfMemory}![]u8 {
     return cpuinfo.format(heap.allocator, &leaves, cpus, clock.tscHz());
 }
 
+/// `p`'s supplementary groups as `status` shows them: each followed by a
+/// space, in order (up to 65536 of them, as on Linux).
+fn groupsText(p: *proc.Process) error{OutOfMemory}![]u8 {
+    const groups = proc.groupsOf(p) orelse return heap.allocator.alloc(u8, 0);
+    defer groups.release(heap.allocator);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(heap.allocator);
+    try out.ensureTotalCapacity(heap.allocator, groups.ids.len * 4);
+    for (groups.ids) |g| try out.print(heap.allocator, "{d} ", .{g});
+    return out.toOwnedSlice(heap.allocator);
+}
+
 /// `/proc/<pid>/status`. Not inlined: its formatting of some thirty
 /// values makes a frame that every other generated file would carry.
 noinline fn statusText(p: *proc.Process) error{OutOfMemory}![]u8 {
@@ -465,15 +477,10 @@ noinline fn statusText(p: *proc.Process) error{OutOfMemory}![]u8 {
     };
     var cpus_buf: [24]u8 = undefined;
     const cpu_list = std.mem.trimEnd(u8, cpuinfo.rangeList(&cpus_buf, percpu.count()), "\n");
+    // Its main thread's, as Linux shows its leader's.
     const cred = proc.credOf(p);
-    // Each supplementary group followed by a space, as Linux prints them.
-    var groups_buf: [proc.Cred.MAX_GROUPS * 11]u8 = undefined;
-    var groups_len: usize = 0;
-    for (cred.groups[0..cred.ngroups]) |g| {
-        const one = std.fmt.bufPrint(groups_buf[groups_len..], "{d} ", .{g}) catch break;
-        groups_len += one.len;
-    }
-    const groups_text = groups_buf[0..groups_len];
+    const groups_text = try groupsText(p);
+    defer heap.allocator.free(groups_text);
     var name_buf: [16]u8 = undefined;
     const n_cpus = percpu.count();
     const mask: u64 = if (n_cpus >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n_cpus)) - 1;
@@ -487,8 +494,8 @@ noinline fn statusText(p: *proc.Process) error{OutOfMemory}![]u8 {
         },
         p.pid,     p.pid,
         info.ppid,
-        cred.uid[0],     cred.uid[1],      cred.uid[2],                                          cred.uid[1], // the filesystem's: the effective one
-        cred.gid[0],     cred.gid[1],      cred.gid[2],                                          cred.gid[1],
+        cred.uid[0],     cred.uid[1],      cred.uid[2],                                          cred.uid[3], // the filesystem's last
+        cred.gid[0],     cred.gid[1],      cred.gid[2],                                          cred.gid[3],
         p.files.len,     groups_text,      size_pages * 4,                                       size_pages * 4,
         u.max_pages * 4, p.pages * 4,      p.pages * 4,                                          p.pages * 4,
         info.threads,    p.signals_queued, p.other_limits[@import("abi").RLIMIT.SIGPENDING].cur, p.signal_pending.load(.monotonic),

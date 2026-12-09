@@ -310,8 +310,9 @@ pub const Sys = struct {
     /// network's lease given back before the firmware ends the machine;
     /// Linux leaves that to the caller, MyOS does it here.
     pub const reboot = 169;
-    /// The identity calls: each process has real, effective and saved user
-    /// and group IDs (`process.Cred`), a compatibility layer, not security.
+    /// The identity calls: each thread has a real, effective, saved and
+    /// filesystem user and group, and supplementary groups (`cred.zig`),
+    /// Linux's credentials.
     pub const getuid = 102;
     pub const getgid = 104;
     pub const geteuid = 107;
@@ -332,7 +333,8 @@ pub const Sys = struct {
     /// `mlock(addr, length) -> 0` and `munlock`: memory is never paged out.
     pub const mlock = 149;
     pub const munlock = 150;
-    /// `prctl(option, ...)`: `PR_SET_NAME` and `PR_GET_NAME`; others `EINVAL`.
+    /// `prctl(option, ...)`: `PR_SET_NAME`, `PR_GET_NAME`, `PR_GET_DUMPABLE`
+    /// and `PR_SET_DUMPABLE`; others `EINVAL`.
     pub const prctl = 157;
     /// `arch_prctl(code, addr)`: get or set the thread's FS or GS base (`ARCH`).
     pub const arch_prctl = 158;

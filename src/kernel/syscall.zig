@@ -64,6 +64,7 @@ const vfs = @import("vfs.zig");
 const pagecache = @import("pagecache.zig");
 const kview = @import("view.zig");
 const kviewids = @import("viewids.zig");
+const kcred = @import("cred.zig");
 const fatfs = @import("fs/fatfs.zig");
 const power = @import("../firmware/power.zig");
 const erofsfs = @import("fs/erofsfs.zig");
@@ -734,7 +735,8 @@ fn seedMayNotFree() ?u64 {
 /// `EPERM` unless the caller's effective user is 0: Linux's
 /// `CAP_SYS_CHROOT` and `CAP_SYS_ADMIN`, which programs check for.
 fn mayNotMove(p: *proc.Process) ?u64 {
-    return if (proc.credOf(p).uid[proc.Cred.EFFECTIVE] != 0) err(.PERM) else null;
+    _ = p; // the caller, whose thread's users decide
+    return if (credNow().uid[proc.Cred.EFFECTIVE] != 0) err(.PERM) else null;
 }
 
 /// `chroot(path)`: the directory at `path` is the calling process's `/`
@@ -1846,32 +1848,21 @@ fn sysFchown(fd: u64, uid: u64, gid: u64) u64 {
 }
 
 /// What a `chown` of something owned by `now` (user, group) to `uid` and
-/// `gid` (`-1`: as it is) sets, or null if the caller may not.
+/// `gid` (`-1`: as it is) sets, or null if the caller may not: Linux's
+/// rule (`cred.chown`), by the calling thread's filesystem user and its
+/// groups.
 fn ownerChange(now: [2]u32, uid: u64, gid: u64) ?[2]?u32 {
-    const u: ?u32 = if (@as(u32, @truncate(uid)) == 0xFFFF_FFFF) null else @truncate(uid);
-    const g: ?u32 = if (@as(u32, @truncate(gid)) == 0xFFFF_FFFF) null else @truncate(gid);
-    const cred = credNow();
-    const me = cred.uid[proc.Cred.EFFECTIVE];
-    if (me == 0) return .{ u, g };
-    // Not privileged: the owner stays, and only the owner may move its
-    // file to one of its own groups.
-    if (u) |id| if (id != now[0]) return null;
-    if (g) |id| {
-        if (me != now[0]) return null;
-        const mine = id == cred.gid[proc.Cred.EFFECTIVE] or for (cred.groups[0..cred.ngroups]) |one| {
-            if (one == id) break true;
-        } else false;
-        if (!mine) return null;
-    }
-    return .{ u, g };
+    const me = thread.current();
+    const groups: []const u32 = if (me.groups) |g| g.ids else &.{};
+    return kcred.chown(&me.cred, groups, now, @truncate(uid), @truncate(gid)) catch null;
 }
 
-/// Give what `path` (just made) the caller's effective user and group,
-/// as its owner.
+/// Give what `path` (just made) the calling thread's filesystem user and
+/// group, as its owner.
 fn ownCreated(path: []const u8) void {
     const cred = credNow();
-    const u = cred.uid[proc.Cred.EFFECTIVE];
-    const g = cred.gid[proc.Cred.EFFECTIVE];
+    const u = cred.uid[proc.Cred.FS];
+    const g = cred.gid[proc.Cred.FS];
     if (u != 0 or g != 0) vfs.setOwner(path, u, g) catch {};
 }
 
@@ -2322,11 +2313,15 @@ fn backgroundStopsOn(sig: u32) ?u64 {
 }
 /// `prctl`: `PR_SET_NAME` and `PR_GET_NAME`, the calling thread's name
 /// (at most 15 bytes; what `pthread_setname_np` and `pthread_getname_np`
-/// use for the caller). Other options are not offered (`EINVAL`):
+/// use for the caller); `PR_GET_DUMPABLE` and `PR_SET_DUMPABLE`, whether
+/// the process is dumpable (`Process.dumpable`). Other options are not
+/// offered (`EINVAL`):
 /// runtimes try a few (naming their mappings, for one) and go on.
 fn sysPrctl(option: u64, arg: u64) u64 {
     const PR_SET_NAME = 15;
     const PR_GET_NAME = 16;
+    const PR_GET_DUMPABLE = 3;
+    const PR_SET_DUMPABLE = 4;
     const me = thread.current();
     const p = me.process orelse return err(.INVAL);
     switch (option) {
@@ -2349,6 +2344,14 @@ fn sysPrctl(option: u64, arg: u64) u64 {
             const name = if (own.len != 0) own else procfs.commOf(p);
             @memcpy(out[0..name.len], name);
             uaccess.copyToUser(arg, &out) catch return err(.FAULT);
+            return 0;
+        },
+        // Whether the process is dumpable (`Process.dumpable`): 0 or 1 may
+        // be set, as on Linux (2, "only by user 0", is not settable).
+        PR_GET_DUMPABLE => return p.dumpable.load(.acquire),
+        PR_SET_DUMPABLE => {
+            if (arg > 1) return err(.INVAL);
+            p.dumpable.store(@intCast(arg), .release);
             return 0;
         },
         else => return err(.INVAL),
@@ -5433,7 +5436,8 @@ fn sysFlock(fd: u64, op: u64) u64 {
 /// the process `tgid` (or its thread `tid`) with the caller's `siginfo`,
 /// whose value the receiver gets (`sigqueue`). A program may not claim
 /// the kernel or `tgkill` sent it (`si_code` 0 or above, or `SI_TKILL`)
-/// except to itself: `EPERM`, as on Linux. `EAGAIN` when the receiver has
+/// except to itself: `EPERM`, as on Linux; nor send to one it may not
+/// signal (`EPERM`, as `kill`). `EAGAIN` when the receiver has
 /// as many signals queued as it may; `EINVAL`, `ESRCH`, `EFAULT`.
 fn sysSigQueueInfo(tgid: u64, tid: ?u64, sig_arg: u64, info_ptr: u64) u64 {
     const me = thread.current().process orelse return err(.NOSYS);
@@ -5448,12 +5452,14 @@ fn sysSigQueueInfo(tgid: u64, tid: ?u64, sig_arg: u64, info_ptr: u64) u64 {
             .sent => 0,
             .no_such, .zombie => err(.SRCH),
             .full => err(.AGAIN),
+            .not_permitted => err(.PERM),
         };
     }
     return switch (proc.signalPidInfo(tgid, sig, info)) {
         .sent, .zombie => 0,
         .no_such => err(.SRCH),
         .full => err(.AGAIN),
+        .not_permitted => err(.PERM),
     };
 }
 
@@ -5780,7 +5786,7 @@ fn unixKind(kind: u64) ?kunix.Kind {
 /// Who the calling process is, for the peer of a socket it makes.
 fn unixCred() kunix.Cred {
     const p = thread.current().process orelse return .{};
-    const cred = proc.credOf(p);
+    const cred = credNow();
     return .{ .pid = @intCast(p.pid), .uid = cred.uid[proc.Cred.EFFECTIVE], .gid = cred.gid[proc.Cred.EFFECTIVE] };
 }
 
@@ -5938,8 +5944,8 @@ fn unixRecvFrom(of: *OpenFile, u: *kunix.Unix, ptr: u64, count: u64, flags: u64,
 /// rule goes: its effective user is 0 (`CAP_NET_ADMIN`). A kernel thread
 /// may.
 fn netAdmin() bool {
-    const p = thread.current().process orelse return true;
-    return proc.credOf(p).uid[proc.Cred.EFFECTIVE] == 0;
+    if (thread.current().process == null) return true;
+    return credNow().uid[proc.Cred.EFFECTIVE] == 0;
 }
 
 fn netlinkWho() knetlink.Who {
@@ -8160,46 +8166,53 @@ fn sysPrlimit(pid: u64, resource_arg: u64, new: u64, old: u64) u64 {
 
 /// `kill`: send `sig` to the process `pid`; to a process group for 0 (the
 /// caller's) or a negative `pid`; to every process but init for -1, the
-/// caller last. Signal 0 only checks that it exists. `EINVAL` for a
-/// number above 64, `ESRCH`, `EAGAIN` when a real-time signal cannot be
-/// queued.
+/// caller last. Only to a process the calling thread may signal
+/// (`proc.maySignalLocked`: Linux's rule of users, `SIGCONT` within the
+/// session): `EPERM` for one it may not, and for a group of which it may
+/// signal none; for -1 those are left out. Signal 0 only checks that it
+/// exists and may be signalled. `EINVAL` for a number above 64, `ESRCH`,
+/// `EAGAIN` when a real-time signal cannot be queued.
 fn sysKill(pid_arg: u64, sig: u64) u64 {
     const p = thread.current().process orelse return err(.NOSYS);
     if (sig > abi.NSIG) return err(.INVAL);
     const pid: i64 = @as(i32, @truncate(@as(i64, @bitCast(pid_arg))));
     if (pid == -1) {
-        // Everyone but init and the caller; then the caller too, as Linux.
-        const n = proc.signalAll(@intCast(sig), p);
+        // Everyone but init and the caller; then the caller too.
+        _ = proc.signalAll(@intCast(sig), p);
         if (sig != 0) proc.signalProcess(p, @intCast(sig));
-        return if (n == 0 and sig != 0) 0 else 0;
+        return 0;
     }
     // A process group: the caller's for 0.
     if (pid <= 0) {
         const g: u64 = if (pid == 0) proc.groupOf(0, .group).? else @intCast(-pid);
-        return if (proc.signalGroup(g, @intCast(sig)) == 0) err(.SRCH) else 0;
+        const r = proc.killGroup(g, @intCast(sig));
+        return if (r.sent != 0) 0 else if (r.refused != 0) err(.PERM) else err(.SRCH);
     }
     return switch (proc.signalPid(@intCast(pid), @intCast(sig))) {
         .sent, .zombie => 0,
         .no_such => err(.SRCH),
         .full => err(.AGAIN),
+        .not_permitted => err(.PERM),
     };
-}
-
-/// `tgkill`'s sending, from the caller (`SI_TKILL`). A real-time signal
-/// that cannot be queued is lost (Linux: `EAGAIN`).
-fn sendTkillLocked(p: *proc.Process, t: *thread.Thread, sig: u32) void {
-    signal.sendFromCallerLocked(p, t, sig) catch {};
 }
 
 /// `tgkill` and `tkill`: send `sig` to the thread `tid` of the process
 /// `tgid`, which must be the caller's own (Linux reaches any: a task in
-/// `docs/todo.md`). `ESRCH` for a thread that is not one of it.
+/// `docs/todo.md`), if the calling thread may signal that one (its
+/// users, `proc.maySignalLocked`; `EPERM`). `ESRCH` for a thread that is
+/// not one of it; `EAGAIN` when a real-time signal cannot be queued.
 fn sysTgkill(tgid: u64, tid: u64, sig: u64) u64 {
     const p = thread.current().process orelse return err(.NOSYS);
     if (sig > abi.NSIG) return err(.INVAL);
     if (tgid != p.pid) return err(.SRCH);
-    if (sig == 0) return if (proc.hasThread(p, tid)) 0 else err(.SRCH);
-    return if (proc.withThread(p, tid, sendTkillLocked, @intCast(sig))) 0 else err(.SRCH);
+    if (sig == 0 and !proc.hasThread(p, tid)) return err(.SRCH);
+    const s: u32 = @intCast(sig);
+    return switch (proc.signalThreadInfo(p, tid, s, signal.fromCaller(s, signal.SI.TKILL))) {
+        .sent => 0,
+        .no_such, .zombie => err(.SRCH),
+        .full => err(.AGAIN),
+        .not_permitted => err(.PERM),
+    };
 }
 
 /// `rt_sigpending`: the signals waiting for the calling thread that it
@@ -8280,14 +8293,13 @@ fn sysFstatfs(fd: u64, ptr: u64) u64 {
     return if (toUser(ptr, st)) 0 else err(.FAULT);
 }
 
-/// `getresuid` and `getresgid`: real, effective and saved IDs, all 0.
-/// The calling process's users and groups (all 0 for a kernel thread).
+/// The calling thread's users and groups (user 0's for a kernel thread):
+/// its own, read without a lock, as only it changes them.
 fn credNow() proc.Cred {
-    const p = thread.current().process orelse return .{};
-    return proc.credOf(p);
+    return thread.current().cred;
 }
 
-/// One of the calling process's IDs. Not inlined: a `Cred` copied into
+/// One of the calling thread's IDs. Not inlined: a `Cred` copied into
 /// `dispatchCall` for each of the calls that ask would be in every system
 /// call's frame.
 noinline fn idNow(which: enum { uid, gid }, index: usize) u64 {
@@ -8299,111 +8311,103 @@ noinline fn idNow(which: enum { uid, gid }, index: usize) u64 {
 fn sysGetres(a: u64, b: u64, c: u64, which: enum { uid, gid }) u64 {
     const cred = credNow();
     const ids = if (which == .uid) cred.uid else cred.gid;
-    for ([_]u64{ a, b, c }, ids) |ptr, id| {
+    for ([_]u64{ a, b, c }, ids[0..3]) |ptr, id| {
         if (!toUser(ptr, id)) return err(.FAULT);
     }
     return 0;
 }
 
-/// `getgroups(size, list)`: the supplementary groups; with `size` 0 only
-/// how many. `EINVAL` if `size` is less than that.
+/// `getgroups(size, list)`: the calling thread's supplementary groups,
+/// sorted; with `size` 0 only how many. `EINVAL` if `size` (an `int`) is
+/// negative or less than that; `EFAULT`.
 fn sysGetgroups(size: u64, list: u64) u64 {
-    const cred = credNow();
-    const n: u64 = cred.ngroups;
-    if (size == 0) return n;
-    if (size < n) return err(.INVAL);
-    for (cred.groups[0..cred.ngroups], 0..) |g, i| {
-        if (!toUser(list + i * 4, g)) return err(.FAULT);
-    }
-    return n;
+    const want: i32 = @bitCast(@as(u32, @truncate(size)));
+    if (want < 0) return err(.INVAL);
+    // Its own list, which only it replaces: no lock.
+    const me = thread.current();
+    const ids: []const u32 = if (me.groups) |g| g.ids else &.{};
+    if (want == 0) return ids.len;
+    if (want < ids.len) return err(.INVAL);
+    if (ids.len != 0) uaccess.copyToUser(list, std.mem.sliceAsBytes(ids)) catch return err(.FAULT);
+    return ids.len;
 }
 
 /// -1 as an ID: unchanged.
-const NONE: u64 = 0xFFFF_FFFF;
+const NONE: u64 = kcred.NONE;
 
-/// `setuid`, `setreuid`, `setresuid` and their group forms, as POSIX and
-/// Linux have them, with an effective user 0 for the privilege Linux
-/// calls `CAP_SETUID` (and `CAP_SETGID`): it may set any IDs (`setuid`
-/// sets all three); others only ones they hold (the real, effective or
-/// saved one), else `EPERM`. `setreuid` sets the saved one to the new
-/// effective one when the real one is given or the effective one changes
-/// to other than the old real one.
+/// `setuid`, `setreuid`, `setresuid` and their group forms, as Linux has
+/// them (`cred.zig`: `set`, `setRe`, `setRes`), for the calling thread
+/// alone (glibc and musl make the call on each thread of a process),
+/// with Linux's `CAP_SETUID` (`CAP_SETGID`) for the privilege
+/// (`cred.capable`). `EINVAL` for `setuid(-1)`; `EPERM` for a change the
+/// privilege does not allow, or that the view does not (`viewids.zig`).
+/// A change of the effective or filesystem ID makes the process not
+/// dumpable (`proc.changeOwnCred`).
 fn sysSetid(which: enum { uid, gid }, form: enum { set, re, res }, a: u64, b: u64, c: u64) u64 {
-    const p = thread.current().process orelse return err(.NOSYS);
-    const Change = struct {
-        which: @TypeOf(which),
-        form: @TypeOf(form),
-        args: [3]?u32,
-        /// Apply the change to `cred`, if it is allowed.
-        pub fn change(self: @This(), cred: *proc.Cred) error{NotPermitted}!void {
-            const privileged = cred.uid[proc.Cred.EFFECTIVE] == 0;
-            const ids = if (self.which == .uid) &cred.uid else &cred.gid;
-            const old = ids.*;
-            const held = struct {
-                fn f(o: [3]u32, id: u32) bool {
-                    return id == o[0] or id == o[1] or id == o[2];
-                }
-            }.f;
-            switch (self.form) {
-                .set => {
-                    const id = self.args[0].?;
-                    if (privileged) {
-                        ids.* = .{ id, id, id };
-                    } else if (id == old[0] or id == old[2]) {
-                        ids[proc.Cred.EFFECTIVE] = id;
-                    } else return error.NotPermitted;
-                },
-                .re => {
-                    const r = self.args[0];
-                    const e = self.args[1];
-                    if (!privileged) {
-                        if (r) |id| if (id != old[0] and id != old[1]) return error.NotPermitted;
-                        if (e) |id| if (!held(old, id)) return error.NotPermitted;
-                    }
-                    if (r) |id| ids[proc.Cred.REAL] = id;
-                    if (e) |id| ids[proc.Cred.EFFECTIVE] = id;
-                    if (r != null or (e != null and e.? != old[0])) ids[proc.Cred.SAVED] = ids[proc.Cred.EFFECTIVE];
-                },
-                .res => {
-                    if (!privileged) {
-                        for (self.args) |arg| if (arg) |id| if (!held(old, id)) return error.NotPermitted;
-                    }
-                    for (self.args, 0..) |arg, k| if (arg) |id| {
-                        ids[k] = id;
-                    };
-                },
-            }
-        }
+    const me = thread.current();
+    if (me.process == null) return err(.NOSYS);
+    var new = me.cred;
+    const ids = if (which == .uid) &new.uid else &new.gid;
+    const privileged = kcred.capable(&me.cred, if (which == .uid) .setuid else .setgid);
+    const x: u32 = @truncate(a);
+    const y: u32 = @truncate(b);
+    const z: u32 = @truncate(c);
+    ids.* = (switch (form) {
+        .set => kcred.set(ids.*, privileged, x),
+        .re => kcred.setRe(ids.*, privileged, x, y),
+        .res => kcred.setRes(ids.*, privileged, x, y, z),
+    }) catch |e| return switch (e) {
+        error.Invalid => err(.INVAL),
+        error.NotPermitted => err(.PERM),
     };
-    const arg = struct {
-        fn f(v: u64) ?u32 {
-            const id: u32 = @truncate(v);
-            return if (id == 0xFFFF_FFFF) null else id;
-        }
-    }.f;
-    if (form == .set and arg(a) == null) return err(.INVAL);
-    proc.changeCred(p, Change{ .which = which, .form = form, .args = .{ arg(a), arg(b), arg(c) } }) catch return err(.PERM);
+    if (std.meta.eql(new, me.cred)) return 0; // nothing changes
+    proc.changeOwnCred(new, null) catch return err(.PERM);
     return 0;
 }
 
-/// `setgroups(size, list)`: the supplementary groups, for an effective
-/// user 0 only (`EPERM`); at most `Cred.MAX_GROUPS` (`EINVAL`).
-fn sysSetgroups(size: u64, list: u64) u64 {
-    const p = thread.current().process orelse return err(.NOSYS);
-    if (size > proc.Cred.MAX_GROUPS) return err(.INVAL);
-    var groups: [proc.Cred.MAX_GROUPS]u32 = undefined;
-    for (0..size) |i| groups[i] = fromUser(u32, list + i * 4) orelse return err(.FAULT);
-    const Change = struct {
-        groups: [proc.Cred.MAX_GROUPS]u32,
-        n: u8,
-        /// Set the groups, if the caller's effective user is 0.
-        pub fn change(self: @This(), cred: *proc.Cred) error{NotPermitted}!void {
-            if (cred.uid[proc.Cred.EFFECTIVE] != 0) return error.NotPermitted;
-            cred.groups = self.groups;
-            cred.ngroups = self.n;
-        }
+/// `setfsuid(id)` and `setfsgid`: the calling thread's filesystem user
+/// (group), what its files are made with and checked by, to `id` if it
+/// is its real, effective, saved or filesystem one, or with the
+/// privilege (`cred.setFs`); else, and for -1, unchanged. Returns the old
+/// one either way, as Linux does: never an error.
+fn sysSetfs(which: enum { uid, gid }, id: u64) u64 {
+    const me = thread.current();
+    var new = me.cred;
+    const ids = if (which == .uid) &new.uid else &new.gid;
+    const old = ids[proc.Cred.FS];
+    if (me.process == null) return old;
+    const privileged = kcred.capable(&me.cred, if (which == .uid) .setuid else .setgid);
+    ids.* = kcred.setFs(ids.*, privileged, @truncate(id));
+    if (ids[proc.Cred.FS] != old) proc.changeOwnCred(new, null) catch {};
+    return old;
+}
+
+/// `setgroups(size, list)`: the calling thread's supplementary groups
+/// (glibc and musl make the call on each thread), `size` (an `int`) of
+/// them at `list`, with `CAP_SETGID`. `EINVAL` for more than
+/// `NGROUPS_MAX` (65536) or a -1 among them; `EPERM` without the
+/// privilege, or for a group the view does not allow; `EFAULT`,
+/// `ENOMEM`. The list is kept sorted and shared with the children and
+/// threads it makes, so a process costs no more than on Linux.
+fn sysSetgroups(size_arg: u64, list: u64) u64 {
+    const me = thread.current();
+    if (me.process == null) return err(.NOSYS);
+    const size: u32 = @truncate(size_arg);
+    if (size > kcred.NGROUPS_MAX) return err(.INVAL);
+    if (!kcred.capable(&me.cred, .setgid)) return err(.PERM);
+    const ids = heap.allocator.alloc(u32, size) catch return err(.NOMEM);
+    var owned = true;
+    defer if (owned) heap.allocator.free(ids);
+    if (size != 0) uaccess.copyFromUser(std.mem.sliceAsBytes(ids), list) catch return err(.FAULT);
+    const groups = kcred.Groups.make(heap.allocator, ids) catch |e| return switch (e) {
+        error.OutOfMemory => err(.NOMEM),
+        error.Invalid, error.NotPermitted => err(.INVAL),
     };
-    proc.changeCred(p, Change{ .groups = groups, .n = @intCast(size) }) catch return err(.PERM);
+    owned = false; // the list's now
+    proc.changeOwnCred(me.cred, groups) catch {
+        groups.release(heap.allocator);
+        return err(.PERM);
+    };
     return 0;
 }
 
@@ -8558,7 +8562,7 @@ fn sysUmount2(target_ptr: u64, flags: u64) u64 {
 noinline fn mayNotPrivileged() ?u64 {
     const p = thread.current().process orelse return err(.NOSYS);
     if (@atomicLoad(?*kview.View, &p.view, .acquire) != null) return err(.PERM);
-    if (proc.credOf(p).uid[proc.Cred.EFFECTIVE] != 0) return err(.PERM);
+    if (credNow().uid[proc.Cred.EFFECTIVE] != 0) return err(.PERM);
     return null;
 }
 
@@ -8917,10 +8921,9 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.mount => sysMount(f.rdi, f.rsi, f.rdx, f.r10, f.r8),
         Sys.umount2 => sysUmount2(f.rdi, f.rsi),
         Sys.reboot => sysReboot(f.rdi, f.rsi, f.rdx, f.r10),
-        // User identities as a compatibility layer (`proc.Cred`): real,
-        // effective and saved IDs and supplementary groups, changed as
-        // POSIX has it, within what the view allows (`viewids.zig`).
-        // Security comes from what a process is given, not from who it is.
+        // Who the calling thread is (`cred.zig`): Linux's credentials,
+        // each thread's own, changed by Linux's rules and enforced; and
+        // within what the view allows besides (`viewids.zig`).
         Sys.getuid => idNow(.uid, proc.Cred.REAL),
         Sys.geteuid => idNow(.uid, proc.Cred.EFFECTIVE),
         Sys.getgid => idNow(.gid, proc.Cred.REAL),
@@ -8935,10 +8938,8 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.setresuid => sysSetid(.uid, .res, f.rdi, f.rsi, f.rdx),
         Sys.setresgid => sysSetid(.gid, .res, f.rdi, f.rsi, f.rdx),
         Sys.setgroups => sysSetgroups(f.rdi, f.rsi),
-        // The filesystem's identity is the effective one here: the old one
-        // is returned, as Linux does, and nothing else changes.
-        Sys.setfsuid => idNow(.uid, proc.Cred.EFFECTIVE),
-        Sys.setfsgid => idNow(.gid, proc.Cred.EFFECTIVE),
+        Sys.setfsuid => sysSetfs(.uid, f.rdi),
+        Sys.setfsgid => sysSetfs(.gid, f.rdi),
         Sys.mlock, Sys.munlock => sysMlock(f.rdi, f.rsi),
         Sys.kill => sysKill(f.rdi, f.rsi),
         Sys.tgkill => sysTgkill(f.rdi, f.rsi, f.rdx),

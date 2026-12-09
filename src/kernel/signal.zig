@@ -394,10 +394,12 @@ pub fn sendThreadLocked(p: *Process, t: *Thread, sig: u32) void {
 }
 
 /// What `siginfo` says of a signal the calling thread's process sends
-/// with `kill` (`SI_USER`) or `tgkill` (`SI_TKILL`).
+/// with `kill` (`SI_USER`) or `tgkill` (`SI_TKILL`): its process ID and
+/// the calling thread's real user, as on Linux.
 pub fn fromCaller(sig: u32, code: i32) sf.SigInfo {
-    const pid: u32 = if (thread.current().process) |me| @intCast(me.pid) else 0;
-    return sf.SigInfo.fromProcess(sig, code, pid, 0);
+    const me = thread.current();
+    const pid: u32 = if (me.process) |p| @intCast(p.pid) else 0;
+    return sf.SigInfo.fromProcess(sig, code, pid, me.cred.uid[0]);
 }
 
 /// `sendLocked` for `kill` and `tgkill`: from the calling process, with

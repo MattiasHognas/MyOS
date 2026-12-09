@@ -1272,6 +1272,26 @@ Linux) or the view's (said in one place).
     permission cases of a known suite for Linux (LTP's or xfstests'
     `generic` ones that fit) pass on myfs and the filesystem in memory,
     and every case of today still passes as user 0.
+  - Built 2026-12-09, the part the checks rest on: Linux's credentials
+    whole (`cred.zig`; [decisions](decisions.md#after-010),
+    "Credentials are each thread's"), and who may signal whom. What is
+    left, in this order, each a change with its tests:
+    1. The check itself, pure and tested on the host against a table
+       from the man pages: Linux's `generic_permission` (owner, group,
+       other; `CAP_DAC_OVERRIDE` and `CAP_DAC_READ_SEARCH` by
+       `cred.capable`; the filesystem user and groups).
+    2. The walk's search permission on each directory, `open`'s read
+       and write, making and removing in a directory (write and search;
+       the sticky bit of `/tmp`), `rename`, `truncate`, `utimensat`.
+    3. `execve`'s execute bit; `chmod` (the owner or `CAP_FOWNER`;
+       set-group-ID cleared for a group the caller is not in);
+       set-group-ID directories (the group and the bit passed on).
+    4. `/proc/<pid>`: its generated files owned by the process's
+       effective user (today user 0's: only its directories follow
+       it), and what Linux reads only with `ptrace`'s permission
+       (`mem`, `environ`, `maps`, `fd`) by it and `dumpable`.
+    5. FAT32's owner and modes from the mount's `uid=`, `gid=` and
+       `umask=`, as Linux's `vfat`.
 - [ ] **VIEW-16 Set-user-ID and set-group-ID programs**: `execve` of a
   file with the bit takes the file's owner or group as the effective
   and saved one, as Linux: not under a mount with `MS_NOSUID` (VIEW-5),
@@ -1435,7 +1455,7 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-37
+Next free id: PROG-38
 
 *Planned*
 
@@ -1639,6 +1659,13 @@ Next free id: PROG-37
 
 *When needed*
 
+- [ ] **PROG-37 `kill(-1)` without the caller, and its `ESRCH`**: MyOS
+  sends the signal to the caller too, last, and returns 0 when there
+  was no other process; Linux leaves the caller out and says `ESRCH`
+  when there was none to try (seen while VIEW-9 gave `kill` Linux's
+  permission rule, 2026-12-09).
+  - *Done when*: a ring-3 case sends `kill(-1, SIGUSR1)` and the caller
+    does not get it, and gets `ESRCH` where it is alone with `init`.
 - [ ] **PROG-22 MyOS installed beside another system**: `myos-install`
   takes a whole disk and erases it. Beside Windows or Linux it would
   have to find free space (or shrink nothing, and refuse), add its

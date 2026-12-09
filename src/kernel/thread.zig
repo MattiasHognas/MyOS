@@ -129,6 +129,7 @@ const heap = @import("heap.zig");
 const kstack = @import("kstack.zig");
 const backtrace = @import("debug/backtrace.zig");
 const build_options = @import("build_options");
+const cred = @import("cred.zig");
 const proc = @import("process.zig");
 const Process = proc.Process;
 const spinlock = @import("sync/spinlock.zig");
@@ -431,6 +432,7 @@ fn reap(list: ?*Thread) void {
         if (kstack.used(z.stack.?)) |bytes| kstack.record(z.id, bytes); // -Dstack-usage
         kstack.free(z.stack.?);
         if (z.fpu_alloc) |a| heap.allocator.free(a);
+        if (z.groups) |g| g.release(heap.allocator);
         heap.allocator.destroy(z);
         // After the thread's own memory: when its reference to its
         // process is gone, nothing of the thread is left either.
@@ -567,6 +569,15 @@ pub const Thread = struct {
     /// process tree lock.
     comm: [16]u8 = @splat(0),
     comm_len: u8 = 0,
+    /// Who it is (`cred.zig`): its users and groups, and its
+    /// supplementary groups (a reference to a list it may share). Each
+    /// thread's own, as on Linux: a thread starts with its creator's, and
+    /// the `set*id` calls and `setgroups` change the caller's alone (the C
+    /// libraries make them on every thread). Changed by the thread itself
+    /// only, under its process's `files_lock`; read by it without a lock,
+    /// by others under that lock. A kernel thread's are user 0's.
+    cred: cred.Cred = .{},
+    groups: ?*cred.Groups = null,
     /// The head of its list of robust mutexes in its program's memory
     /// (`set_robust_list`), 0 for none: walked when it ends (`robust.zig`).
     robust_head: u64 = 0,
@@ -939,6 +950,7 @@ pub fn destroy(t: *Thread) void {
     assert.check(.thread, t.id == 0 and t.link == .none, "destroying thread {d}, which was started", .{t.id});
     kstack.free(t.stack.?);
     if (t.fpu_alloc) |a| heap.allocator.free(a);
+    if (t.groups) |g| g.release(heap.allocator);
     heap.allocator.destroy(t);
 }
 
@@ -967,6 +979,7 @@ pub fn discard(t: *Thread) void {
     }
     kstack.free(t.stack.?);
     if (t.fpu_alloc) |a| heap.allocator.free(a);
+    if (t.groups) |g| g.release(heap.allocator);
     heap.allocator.destroy(t);
     _ = reaped.fetchAdd(1, .release);
 }

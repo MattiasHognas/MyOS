@@ -323,11 +323,18 @@ fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
     return true;
 }
 
-/// The owner of the process `pid`'s things: its effective user and group.
+/// The owner of the process `pid`'s things: its effective user and group,
+/// or user 0's while it is not dumpable (`Process.dumpable`), as Linux's
+/// `task_dump_owner` has it.
 fn owner(pid: u64, out: *vfs.Meta) void {
     const me = caller() orelse return;
     const p = if (pid == me.pid) me else proc.findRetained(pid) orelse return;
     defer if (p != me) proc.release(p);
+    if (p.dumpable.load(.acquire) != 1) {
+        out.uid = 0;
+        out.gid = 0;
+        return;
+    }
     const cred = proc.credOf(p);
     out.uid = cred.uid[proc.Cred.EFFECTIVE];
     out.gid = cred.gid[proc.Cred.EFFECTIVE];
