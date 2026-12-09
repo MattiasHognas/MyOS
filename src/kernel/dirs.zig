@@ -9,8 +9,18 @@
 //! `rmdir` after the filesystem made it (`moved`, `removed`), and the
 //! object's path is rewritten then. So its path is always its present
 //! one, for any filesystem, with nothing asked of the filesystem: what
-//! `getcwd`, `/proc/self/cwd` and `/proc/self/fd` say, and what a path
-//! relative to it starts from.
+//! `getcwd`, `/proc/self/cwd` and `/proc/self/fd` say, what a view is
+//! asked about, and what the calls after a walk still ask a filesystem
+//! by.
+//!
+//! **Where it is in its filesystem** (`Place`): the mount, and what the
+//! walk that came to it found there, fixed when it is held: the id the
+//! cache of names keeps the names in it under, and the filesystem's
+//! handle of it. A filesystem whose handle of a directory lasts
+//! (`vfs.Fs.dirs_last`) gives it both, and a walk of a path below it
+//! starts there, not at the root (`vfs.From`), so it costs the same
+//! however deep the directory is; a directory of a filesystem with no
+//! such handle (`id` 0) is walked to by its text.
 //!
 //! **Reading without locks.** A path relative to a held directory is the
 //! most common path there is, so its base is read with no lock and
@@ -24,25 +34,41 @@
 //! they are less than twice the last one together), so a reader that
 //! reads a block just replaced reads memory that is still the object's.
 //!
+//! **A directory's move, announced** (`moveBegin`, `moveEnd`). The text
+//! is rewritten after the filesystem made the change, so between the two
+//! it is behind. Whoever renames what may be a directory, or removes
+//! one, says so before it asks the filesystem and until the text is
+//! rewritten: one at a time, under a lock of the environment's that may
+//! be slept on (`Env.moves_lock`), with a flag up meanwhile. A reader
+//! that is going to ask a filesystem by the text waits while the flag is
+//! up (`awaitMoves`) and uses what it found only if no move began or
+//! ended meanwhile (`steady`), else reads and asks again; one that was
+//! turned back often enough takes the lock itself for its walk
+//! (`movesLock`), and no move runs beside it. So no lookup goes by a
+//! text its filesystem has already left.
+//!
+//! **Held by what a walk found** (`holdAt`). The object of a directory
+//! just walked to is put on the list only if no change of a name began
+//! in its mount since the walk (`Check`, looked at under the list's
+//! lock; `error.Stale` else, and the caller walks again): a rename that
+//! began before is seen by the count, and one that begins after finds
+//! the object on the list and rewrites it. So an object never has the
+//! path its directory had before a rename.
+//!
 //! **Writing.** The list of held directories, and every change of a
 //! text, is under one lock of the environment's (the kernel's: a mutex;
-//! memory is taken under it). The rewriting itself, while the count is
-//! odd, is done with nothing that could put the writer aside
-//! (`Env.quiet`: the kernel's interrupts off), since readers spin on an
-//! odd count, some with interrupts off themselves.
+//! memory is taken under it), taken under the lock of the moves if both
+//! are. The rewriting itself, while the count is odd, is done with
+//! nothing that could put the writer aside (`Env.quiet`: the kernel's
+//! interrupts off), since readers spin on an odd count, some with
+//! interrupts off themselves.
 //!
 //! **A removed directory** keeps the path it had (and follows a rename
 //! of a directory above that), so that `..` from it is right; it says it
-//! is gone (`isGone`), and whoever uses it answers as Linux does for a
-//! directory that is no more.
-//!
-//! What this does not give: the filesystem is still asked by the path
-//! made from the object, so a walk from a held directory costs as much as
-//! one from the root, and a lookup that reads the path just before a
-//! `rename` and walks just after it can miss (the system call layer walks
-//! again when the count moved meanwhile, which leaves the moment between
-//! the filesystem's change and the rewriting). Walks that start at the
-//! object's handle close both (`docs/todo.md`, FS-52).
+//! is gone (`isGone`), and keeps what `stat` said of it just before it
+//! went (`Dir.last`, which whoever removes it has filled in:
+//! `noteLast`), so that `fstat` of it and `stat(".")` in it answer as
+//! Linux's: the directory's own metadata, with no link left.
 //!
 //! No kernel dependencies: tested on the host.
 
@@ -60,6 +86,13 @@ pub const Env = struct {
     /// between `quiet` and `wake`, which is given what `quiet` returned.
     quiet: ?*const fn () u64 = null,
     wake: ?*const fn (token: u64) void = null,
+    /// What a move of a directory is announced under (`moveBegin`), and
+    /// a reader turned back too often walks under (`movesLock`): may be
+    /// slept on, and is held while a filesystem is asked. Taken before
+    /// `lock`, never under it. Null: one thread only.
+    moves_ctx: *anyopaque = undefined,
+    moves_lock: ?*const fn (ctx: *anyopaque) void = null,
+    moves_unlock: ?*const fn (ctx: *anyopaque) void = null,
 };
 
 var env: ?Env = null;
@@ -95,6 +128,33 @@ const Text = struct {
     }
 };
 
+/// The bytes of `Dir.last`: Linux's `struct stat` on x86-64.
+pub const LAST = 144;
+
+/// Where a held directory is in its filesystem (the top of the file).
+pub const Place = struct {
+    /// The mount's place in the VFS's table, and its id (0: no mount is
+    /// known for it).
+    slot: u8 = 0,
+    instance: u64 = 0,
+    /// What the cache of names keeps the names in it under; 0: nothing a
+    /// walk can start from, and it is walked to by its text.
+    id: u64 = 0,
+    /// The filesystem's handle of it (0: none).
+    handle: u64 = 0,
+};
+
+/// What `holdAt` looks at under the list's lock: no change of a name is
+/// in progress in the mount (`changing`), and none began since the walk
+/// (`gen` is still `seen`).
+pub const Check = struct {
+    gen: *const std.atomic.Value(u64),
+    changing: *const std.atomic.Value(u32),
+    seen: u64,
+};
+
+pub const HoldError = error{ Stale, OutOfMemory };
+
 /// A directory held.
 pub const Dir = struct {
     /// One for each holder (an open file, a process's working directory).
@@ -110,12 +170,32 @@ pub const Dir = struct {
     /// The list of all, under the lock.
     next: ?*Dir = null,
     prev: ?*Dir = null,
+    /// Where it is in its filesystem: never changed.
+    place: Place = .{},
+    /// Its filesystem finds names without regard to the case of ASCII
+    /// letters (`vfs.Fs.fold_case`): a rename or a removal through a name
+    /// spelled otherwise is of it all the same.
+    fold: bool = false,
+    /// `last` was filled in (`noteLast`): read once it is gone.
+    has_last: bool = false,
+    /// What `stat` said of it just before it was removed, as the holder
+    /// keeps it (the system calls': Linux's `struct stat`).
+    last: [LAST]u8 align(8) = undefined,
 };
+
+/// Called with the place of a directory nobody holds any more, if it has
+/// a mount (the VFS's count of the directories held in each); set by the
+/// VFS.
+pub var on_last: ?*const fn (place: *const Place) void = null;
 
 /// Odd while paths are rewritten; on by two with every `moved` and
 /// `removed`. On a line of its own: every relative path reads it, and
 /// only a rename of a directory and an `rmdir` write it.
 var seq: std.atomic.Value(u64) align(64) = .init(0);
+
+/// Not 0 while a directory is being renamed or removed (`moveBegin`): on
+/// the count's line, read with it.
+var moving: std.atomic.Value(u32) = .init(0);
 
 var first: ?*Dir align(64) = null;
 
@@ -128,23 +208,41 @@ fn unlock() void {
 }
 
 /// A new object for the directory at `path` (absolute and plain), held
-/// once; null without memory.
+/// once, with no place in a filesystem (it is walked to by its text);
+/// null without memory.
 pub fn hold(path: []const u8) ?*Dir {
-    const e = env orelse return null;
-    if (path.len > std.math.maxInt(u32) / 2) return null;
-    const t = Text.make(e.gpa, path.len) orelse return null;
+    return holdAt(path, .{}, false, null) catch null;
+}
+
+/// A new object for the directory at `path` (absolute and plain), which
+/// is at `place` in its filesystem (`fold`: as `Dir.fold`), held once.
+/// With `check`, only if no change of a name began in its mount since
+/// the walk that found it there (`error.Stale` else: the path may be
+/// another's by now, and the caller walks again).
+pub fn holdAt(path: []const u8, place: Place, fold: bool, check: ?*const Check) HoldError!*Dir {
+    const e = env orelse return error.OutOfMemory;
+    if (path.len > std.math.maxInt(u32) / 2) return error.OutOfMemory;
+    const t = Text.make(e.gpa, path.len) orelse return error.OutOfMemory;
     const d = e.gpa.create(Dir) catch {
         t.free(e.gpa);
-        return null;
+        return error.OutOfMemory;
     };
     @memcpy(t.bytes()[0..path.len], path);
-    d.* = .{ .len = .init(@intCast(path.len)), .text = .init(t) };
-    lock();
-    defer unlock();
-    d.next = first;
-    if (first) |f| f.prev = d;
-    first = d;
-    return d;
+    d.* = .{ .len = .init(@intCast(path.len)), .text = .init(t), .place = place, .fold = fold };
+    {
+        lock();
+        defer unlock();
+        const fresh = if (check) |c| c.changing.load(.seq_cst) == 0 and c.gen.load(.seq_cst) == c.seen else true;
+        if (fresh) {
+            d.next = first;
+            if (first) |f| f.prev = d;
+            first = d;
+            return d;
+        }
+    }
+    t.free(e.gpa);
+    e.gpa.destroy(d);
+    return error.Stale;
 }
 
 /// One more holder of `d`.
@@ -163,6 +261,7 @@ pub fn release(d: *Dir) void {
         if (d.prev) |p| p.next = d.next else first = d.next;
         if (d.next) |n| n.prev = d.prev;
     }
+    if (d.place.instance != 0) if (on_last) |f| f(&d.place);
     var t: ?*Text = d.text.load(.monotonic);
     while (t) |block| {
         t = block.older;
@@ -186,6 +285,54 @@ pub fn still(s: u64) bool {
     return seq.load(.seq_cst) == s;
 }
 
+/// Whether a directory is being renamed or removed right now: its
+/// filesystem may have made the change, and the texts are not rewritten
+/// yet. A reader that is going to ask a filesystem by a text waits
+/// (`awaitMoves`).
+pub fn isMoving() bool {
+    return moving.load(.seq_cst) != 0;
+}
+
+/// `still`, and no move is in progress: what a filesystem was asked by a
+/// text read at `s` was asked by the path the directory had all the
+/// while. (A move that began after `s` either is still in progress, or
+/// has ended and moved the count, or was refused and changed nothing.)
+pub fn steady(s: u64) bool {
+    return seq.load(.seq_cst) == s and moving.load(.seq_cst) == 0;
+}
+
+/// A move of a directory (a `rename` of what may be one, an `rmdir`)
+/// begins: before its filesystem is asked. One at a time; may sleep.
+/// `moveEnd` once the texts are rewritten (`moved`, `removed`), or the
+/// filesystem refused.
+pub fn moveBegin() void {
+    movesLock();
+    moving.store(1, .seq_cst);
+}
+
+pub fn moveEnd() void {
+    moving.store(0, .seq_cst);
+    movesUnlock();
+}
+
+/// No move of a directory begins until `movesUnlock`: for a reader that
+/// was turned back too often, around its walk. May sleep.
+pub fn movesLock() void {
+    if (env) |e| if (e.moves_lock) |f| f(e.moves_ctx);
+}
+
+pub fn movesUnlock() void {
+    if (env) |e| if (e.moves_unlock) |f| f(e.moves_ctx);
+}
+
+/// Wait until the move in progress, if any, has ended. May sleep: with
+/// nothing held that a move waits for.
+pub fn awaitMoves() void {
+    if (!isMoving()) return;
+    movesLock();
+    movesUnlock();
+}
+
 /// The path of `d`, as it is read with nothing held: memory of the
 /// object's that stays while the caller holds `d`, whose bytes are the
 /// path only if `still` says so once they have been used (copied, made a
@@ -202,11 +349,20 @@ pub fn isGone(d: *const Dir) bool {
     return d.gone.load(.seq_cst);
 }
 
+/// What `stat` said of `d` just before it was removed, into `out`; false
+/// if nobody noted it (the caller makes it up then). For a directory
+/// that is gone: nothing writes its `last` any more.
+pub fn lastOf(d: *const Dir, out: *[LAST]u8) bool {
+    if (!d.has_last) return false;
+    out.* = d.last;
+    return true;
+}
+
 /// What `copy` gives.
 pub const Copy = struct {
     text: []const u8,
     gone: bool,
-    /// The count it was read at (`still`).
+    /// The count it was read at (`still`, `steady`).
     seen: u64,
 };
 
@@ -227,18 +383,29 @@ pub fn copy(d: *const Dir, buf: []u8) ?Copy {
     }
 }
 
+/// Whether `a` and `b` are the same bytes; with `fold`, ASCII letters in
+/// either case are the same.
+fn same(a: []const u8, b: []const u8, fold: bool) bool {
+    return if (fold) std.ascii.eqlIgnoreCase(a, b) else std.mem.eql(u8, a, b);
+}
+
 /// Whether `path` is `dir` or below it.
-fn within(path: []const u8, dir: []const u8) bool {
+fn within(path: []const u8, dir: []const u8, fold: bool) bool {
     if (dir.len == 1) return true;
-    return std.mem.startsWith(u8, path, dir) and (path.len == dir.len or path[dir.len] == '/');
+    return path.len >= dir.len and same(path[0..dir.len], dir, fold) and (path.len == dir.len or path[dir.len] == '/');
+}
+
+/// The text of `d`, under the lock.
+fn textNow(d: *const Dir) []const u8 {
+    return d.text.load(.monotonic).bytes()[0..d.len.load(.monotonic)];
 }
 
 /// Whether a `rename` of the directory `old` moves `d`: a held directory
 /// at it or below it; a removed one only below it (the one at `old` is
 /// then another, made since).
-fn moves(d: *const Dir, old: []const u8) bool {
-    const text = d.text.load(.monotonic).bytes()[0..d.len.load(.monotonic)];
-    if (!within(text, old)) return false;
+fn moves(d: *const Dir, old: []const u8, fold: bool) bool {
+    const text = textNow(d);
+    if (!within(text, old, fold and d.fold)) return false;
     return !d.gone.load(.monotonic) or text.len > old.len;
 }
 
@@ -250,6 +417,13 @@ fn moves(d: *const Dir, old: []const u8) bool {
 /// file). A held directory whose longer path there is no memory for is
 /// lost: it says it is gone.
 pub fn moved(old: []const u8, new: []const u8) void {
+    movedAs(old, new, false);
+}
+
+/// `moved` in a filesystem that finds names without regard to the case
+/// of ASCII letters, if `fold` (`Dir.fold`): its held directories are
+/// found by `old` and `new` however those are spelled.
+pub fn movedAs(old: []const u8, new: []const u8, fold: bool) void {
     if (std.mem.eql(u8, old, new)) return;
     const e = env orelse return;
     lock();
@@ -259,12 +433,11 @@ pub fn moved(old: []const u8, new: []const u8) void {
     var any = false;
     var it = first;
     while (it) |d| : (it = d.next) {
-        const len = d.len.load(.monotonic);
-        const text = d.text.load(.monotonic).bytes()[0..len];
-        if (!d.gone.load(.monotonic) and std.mem.eql(u8, text, new)) any = true;
-        if (!moves(d, old)) continue;
+        const text = textNow(d);
+        if (!d.gone.load(.monotonic) and same(text, new, fold and d.fold)) any = true;
+        if (!moves(d, old, fold)) continue;
         any = true;
-        const new_len = new.len + (len - old.len);
+        const new_len = new.len + (text.len - old.len);
         if (new_len > d.text.load(.monotonic).cap) d.larger = Text.make(e.gpa, new_len);
     }
     if (!any) {
@@ -273,15 +446,16 @@ pub fn moved(old: []const u8, new: []const u8) void {
     }
     const token = if (e.quiet) |f| f() else 0;
     _ = seq.fetchAdd(1, .seq_cst);
-    // What was at `new` first: a directory moved there is not it.
+    // What was at `new` first: a directory moved there is not it. (One
+    // at `old` itself that only differs in its spelling is the one
+    // moved.)
     it = first;
     while (it) |d| : (it = d.next) {
-        const text = d.text.load(.monotonic).bytes()[0..d.len.load(.monotonic)];
-        if (std.mem.eql(u8, text, new)) d.gone.store(true, .seq_cst);
+        if (same(textNow(d), new, fold and d.fold) and !moves(d, old, fold)) d.gone.store(true, .seq_cst);
     }
     it = first;
     while (it) |d| : (it = d.next) {
-        if (!moves(d, old)) continue;
+        if (!moves(d, old, fold)) continue;
         const len = d.len.load(.monotonic);
         const new_len = new.len + (len - old.len);
         var t = d.text.load(.monotonic);
@@ -312,16 +486,46 @@ pub fn moved(old: []const u8, new: []const u8) void {
 /// The directory at `path` was removed (`rmdir`): a held one at it says
 /// so from now on. Called by the VFS once the filesystem removed it.
 pub fn removed(path: []const u8) void {
+    removedAs(path, false);
+}
+
+/// `removed`, with `fold` as `movedAs`'s.
+pub fn removedAs(path: []const u8, fold: bool) void {
     if (env == null) return;
     lock();
     defer unlock();
     var it = first;
     while (it) |d| : (it = d.next) {
         if (d.gone.load(.monotonic)) continue;
-        const text = d.text.load(.monotonic).bytes()[0..d.len.load(.monotonic)];
-        if (std.mem.eql(u8, text, path)) d.gone.store(true, .seq_cst);
+        if (same(textNow(d), path, fold and d.fold)) d.gone.store(true, .seq_cst);
     }
     _ = seq.fetchAdd(2, .seq_cst);
+}
+
+/// The directory at `path` is about to be removed, or to have another
+/// put in its place: what `stat` says of it now is kept in each object
+/// held of it (`Dir.last`), asked of `fill` once, if there is such an
+/// object (under the list's lock, which may be slept under). Called by
+/// whoever removes it, with the move announced (`moveBegin`) and the
+/// change counted in its mount, so that nobody comes to hold it between
+/// this and `removed`.
+pub fn noteLast(path: []const u8, fold: bool, fill: *const fn (path: []const u8, out: *[LAST]u8) bool) void {
+    if (env == null) return;
+    lock();
+    defer unlock();
+    var got: ?*Dir = null;
+    var it = first;
+    while (it) |d| : (it = d.next) {
+        if (d.gone.load(.monotonic)) continue;
+        if (!same(textNow(d), path, fold and d.fold)) continue;
+        if (got) |g| {
+            d.last = g.last;
+        } else {
+            if (!fill(path, &d.last)) return;
+            got = d;
+        }
+        d.has_last = true;
+    }
 }
 
 /// How many directories are held: for tests.

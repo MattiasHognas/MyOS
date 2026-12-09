@@ -492,9 +492,11 @@ pub fn main() noreturn {
     expect(call1(Sys.unlink, "moved/deeper/b") == 0 and call1(Sys.unlink, "moved/deeper/other") == 0, 111);
     expect(call1(Sys.rmdir, "moved/deeper") == 0 and call1(Sys.rmdir, "moved") == 0, 112);
     expect(std.mem.eql(u8, listing("."), ""), 113);
-    // The directory a process is in can be removed under it; it is then nowhere.
+    // The directory a process is in can be removed under it; it is then
+    // nowhere: nothing is made in it, and it is a directory with no link.
     expect(call1(Sys.rmdir, dir_z) == 0 and stat(dir_z) == null, 114);
-    expect(open("again", O.WRONLY | O.CREAT) == lib.err(.NOENT) and stat(".") == null, 115);
+    expect(open("again", O.WRONLY | O.CREAT) == lib.err(.NOENT), 115);
+    expect((stat(".") orelse lib.exit(115)).nlink == 0 and stat(".").?.mode & S.IFMT == S.IFDIR, 115);
     expect(lib.syscall(Sys.chdir, @intFromPtr("/"), 0, 0) == 0, 116);
 
     lib.exit(0);

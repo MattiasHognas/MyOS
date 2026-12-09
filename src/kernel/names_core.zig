@@ -138,6 +138,13 @@ pub const Found = struct {
     /// A link's target, if it is to be kept (longer than `MAX_TARGET`:
     /// not kept).
     target: ?[]const u8 = null,
+    /// The id the entry is to have, for a directory whose filesystem
+    /// knows it by a handle that lasts (`vfs.Fs.dirs_last`): the same one
+    /// every time it is kept, so the names below it are found again
+    /// after its own entry went and came back, and from a directory held
+    /// with no walk to it (`vfs.dirId`). Apart from the ids given here
+    /// (the caller's business). 0: a new one.
+    id: u64 = 0,
 };
 
 /// What `find` says of a name kept.
@@ -384,7 +391,7 @@ pub fn Cache(comptime Env: type) type {
         /// a name too long, nothing known).
         pub fn insert(self: *Self, parent: u64, name: []const u8, fold: bool, found: *const Found, gen: *const std.atomic.Value(u64), seen: u64) ?u64 {
             if (found.kind == .unknown or name.len == 0 or name.len > std.math.maxInt(u8)) return null;
-            const e = makeEntry(self.newId(), parent, name, fold, found) orelse return null;
+            const e = makeEntry(if (found.id != 0) found.id else self.newId(), parent, name, fold, found) orelse return null;
             const chain = self.chainOf(e.hash);
             const g = self.groupOf(chain);
             var kept: ?u64 = null;

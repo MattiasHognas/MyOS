@@ -167,6 +167,8 @@ pub fn init() vfs.Fs {
         .set_owner = setOwner,
         .what = what,
         .root = ramfs.ROOT,
+        // An entry's number is its own for good, and a rename keeps it.
+        .dirs_last = true,
     };
 }
 

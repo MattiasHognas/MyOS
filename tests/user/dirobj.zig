@@ -7,9 +7,15 @@
 //! `newfstatat`, `getdents64`, `fchdir`, `getcwd`, `fstat`,
 //! `/proc/self/fd/<n>`, `/proc/self/cwd`), in a child made by `fork`
 //! before the rename too; `..` from them is the directory they are in
-//! now. A removed working directory says `ENOENT` (`getcwd`, a name in
-//! it, its listing), is shown with " (deleted)", and is left by `..`; a
-//! directory made at its old path is another. `/proc/self/fd/<n>` opens
+//! now. Processes that look names up from them and open them, on other
+//! CPUs, while the directory above is renamed back and forth, miss
+//! nothing, and what they open is the directory, wherever it is after.
+//! A removed working directory says `ENOENT` (`getcwd`, a name in
+//! it, its listing), is shown with " (deleted)", and is left by `..`;
+//! `stat(".")`, `fstat` and `openat(fd, ".")` are the directory itself,
+//! with no link left; a directory made at its old path is another. A
+//! filesystem with a directory of it open, or worked in, is not
+//! unmounted (`EBUSY`). `/proc/self/fd/<n>` opens
 //! the open file: a pipe (either end), a file removed since, a file
 //! opened for reading, a directory, with no more than the descriptor's
 //! rights; `/dev/fd/<n>` is the same; `/proc/self/cwd` is the working
@@ -198,6 +204,58 @@ fn fdPath(slot: usize, comptime dir: []const u8, fd: u64, rest: []const u8) [*:0
     return (std.fmt.bufPrintSentinel(&fd_paths[slot], dir ++ "/{d}{s}", .{ fd, rest }, 0) catch unreachable).ptr;
 }
 
+fn mount(source: [*:0]const u8, target: [*:0]const u8, kind: [*:0]const u8) u64 {
+    return lib.syscall6(Sys.mount, @intFromPtr(source), @intFromPtr(target), @intFromPtr(kind), 0, 0, 0);
+}
+
+fn umount(target: [*:0]const u8) u64 {
+    return lib.syscall(Sys.umount2, @intFromPtr(target), 0, 0);
+}
+
+const RACERS = 3;
+const RACE_ROUNDS = 200;
+
+/// A process whose working directory, and the directory `dfd`, is
+/// `<base>/b/e`, while `<base>/b` is renamed to `<base>/b-longer-name`
+/// and back, until `<base>/stop` is there: every name looked up from the
+/// two is found, every time; a directory opened by a path from the root
+/// may not be there right now, but one that was opened is that
+/// directory. When the renames are over, what it holds says where the
+/// directory is. Exits with 0, or with what failed.
+fn racer(dfd: u64, ready: u64) noreturn {
+    _ = lib.syscall(Sys.write, ready, @intFromPtr("r"), 1);
+    var kept: ?u64 = null;
+    var kept_abs: ?u64 = null;
+    var round: usize = 0;
+    while (true) : (round += 1) {
+        if (round % 16 == 0 and stat(at(3, "/stop")) != null) break;
+        if (statAt(CWD, "f", 0) == null) lib.exit(1);
+        if (statAt(dfd, "sub/inner", 0) == null) lib.exit(2);
+        const file = openAt(CWD, "f", O.RDONLY);
+        if (lib.isError(file)) lib.exit(3);
+        _ = lib.close(file);
+        const sub = openAt(dfd, "sub", O.RDONLY | O.DIRECTORY);
+        if (lib.isError(sub)) lib.exit(4);
+        if (statAt(sub, "inner", 0) == null) lib.exit(5);
+        if (kept) |old| _ = lib.close(old);
+        kept = sub;
+        if (chdir("sub") != 0) lib.exit(6);
+        if (statAt(CWD, "inner", 0) == null) lib.exit(7);
+        if (chdir("..") != 0) lib.exit(8);
+        const abs = openDir(at(3, if (round % 2 == 0) "/b/e/sub" else "/b-longer-name/e/sub"));
+        if (!lib.isError(abs)) {
+            if (statAt(abs, "inner", 0) == null) lib.exit(9);
+            if (kept_abs) |old| _ = lib.close(old);
+            kept_abs = abs;
+        }
+    }
+    if (!std.mem.eql(u8, getcwd(), text(3, "/b/e"))) lib.exit(10);
+    if (kept) |fd| if (!std.mem.eql(u8, readlink(fdPath(1, "/proc/self/fd", fd, "")), text(3, "/b/e/sub"))) lib.exit(11);
+    if (kept_abs) |fd| if (!std.mem.eql(u8, readlink(fdPath(1, "/proc/self/fd", fd, "")), text(3, "/b/e/sub"))) lib.exit(12);
+    if (!std.mem.eql(u8, contents(CWD, "f"), "data")) lib.exit(13);
+    lib.exit(0);
+}
+
 fn waitFor(pid: u64) u64 {
     var status: i32 = 0;
     _ = lib.syscall6(Sys.wait4, pid, @intFromPtr(&status), 0, 0, 0, 0);
@@ -267,6 +325,39 @@ pub fn main() noreturn {
     expect(chdir("/") == 0 and lib.syscall(Sys.fchdir, dfd, 0, 0) == 0, 38);
     expect(std.mem.eql(u8, getcwd(), text(0, "/b/e")), 38);
 
+    // --- Others look names up from it while the directory above is
+    // renamed back and forth: nothing is missed.
+    writeFile(at(0, "/b/e/sub/inner"), "in");
+    var ready: [2]i32 = undefined;
+    expect(lib.syscall(Sys.pipe, @intFromPtr(&ready), 0, 0) == 0, 200);
+    var racers: [RACERS]u64 = undefined;
+    for (&racers) |*r| {
+        r.* = lib.syscall(Sys.fork, 0, 0, 0);
+        if (r.* == 0) racer(dfd, @intCast(ready[1]));
+        expect(!lib.isError(r.*), 200);
+    }
+    var up: usize = 0;
+    while (up < RACERS) {
+        var bytes: [RACERS]u8 = undefined;
+        const n = lib.read(@intCast(ready[0]), &bytes);
+        expect(!lib.isError(n) and n != 0, 201);
+        up += n;
+    }
+    for (0..RACE_ROUNDS) |round| {
+        const there = round % 2 == 0;
+        expect(rename(at(0, if (there) "/b" else "/b-longer-name"), at(1, if (there) "/b-longer-name" else "/b")) == 0, 202);
+        if (round % 8 == 0) _ = lib.syscall(Sys.sched_yield, 0, 0, 0);
+    }
+    writeFile(at(0, "/stop"), "");
+    for (racers) |r| {
+        const code = waitFor(r);
+        expect(code == 0, 210 + code);
+    }
+    _ = lib.close(@intCast(ready[0]));
+    _ = lib.close(@intCast(ready[1]));
+    expect(unlink(at(0, "/stop")) == 0 and unlink(at(0, "/b/e/sub/inner")) == 0, 203);
+    expect(std.mem.eql(u8, getcwd(), text(0, "/b/e")) and std.mem.eql(u8, listing(dfd), "f sub "), 204);
+
     // --- `..` after a move to another directory: where it is now.
     expect(mkdir(at(0, "/other")) == 0, 40);
     expect(rename(at(0, "/b/e"), at(1, "/other/e")) == 0, 41);
@@ -281,6 +372,8 @@ pub fn main() noreturn {
     expect(mkdir(at(0, "/gone")) == 0 and chdir(at(0, "/gone")) == 0, 50);
     const gfd = openDir(".");
     expect(!lib.isError(gfd), 50);
+    const was = stat(".") orelse lib.exit(50);
+    expect(was.nlink != 0, 50);
     expect(rmdir(at(0, "/gone")) == 0, 51);
     expect(getcwd().len == 0 and cwd_err == lib.err(.NOENT), 52);
     expect(statErr("x") == lib.err(.NOENT), 53);
@@ -289,11 +382,29 @@ pub fn main() noreturn {
     expect(std.mem.eql(u8, listing(gfd), "<E>") and list_err == lib.err(.NOENT), 56);
     expect(std.mem.endsWith(u8, readlink("/proc/self/cwd"), "/gone (deleted)"), 57);
     expect((fstat(gfd) orelse lib.exit(58)).mode & S.IFMT == S.IFDIR and (fstat(gfd) orelse lib.exit(58)).nlink == 0, 58);
+    // The directory itself, by ".", by the descriptor and from it: what
+    // it was, with no link left, as on Linux.
+    const here = stat(".") orelse lib.exit(64);
+    expect(here.mode == was.mode and here.nlink == 0 and here.ino == was.ino and here.dev == was.dev, 64);
+    const by_fd = fstat(gfd) orelse lib.exit(65);
+    expect(by_fd.ino == was.ino and by_fd.dev == was.dev and by_fd.mode == was.mode, 65);
+    expect((statAt(gfd, ".", 0) orelse lib.exit(66)).nlink == 0 and statAt(gfd, ".", 0).?.ino == was.ino, 66);
+    expect(lib.syscall(Sys.access, @intFromPtr("."), 0, 0) == 0, 67);
+    const dot = openAt(CWD, ".", O.RDONLY | O.DIRECTORY);
+    const dot_fd = openAt(gfd, ".", O.RDONLY);
+    expect(!lib.isError(dot) and !lib.isError(dot_fd), 68);
+    expect((fstat(dot) orelse lib.exit(69)).nlink == 0 and fstat(dot).?.ino == was.ino and (fstat(dot_fd) orelse lib.exit(69)).ino == was.ino, 69);
+    expect(std.mem.eql(u8, listing(dot), "<E>") and list_err == lib.err(.NOENT), 69);
+    expect(std.mem.endsWith(u8, readlink(fdPath(0, "/proc/self/fd", dot, "")), "/gone (deleted)"), 69);
+    expect(openAt(CWD, ".", O.WRONLY) == lib.err(.ISDIR) and openAt(dot, "x", O.WRONLY | O.CREAT) == lib.err(.NOENT), 69);
+    _ = lib.close(dot);
+    _ = lib.close(dot_fd);
     // A directory made where it was is another: nothing is made in it
     // through the removed one.
     expect(mkdir(at(0, "/gone")) == 0, 59);
     expect(openAt(gfd, "x", O.WRONLY | O.CREAT) == lib.err(.NOENT) and stat(at(0, "/gone/x")) == null, 59);
     expect(getcwd().len == 0 and std.mem.eql(u8, listing(gfd), "<E>"), 60);
+    expect((stat(".") orelse lib.exit(60)).nlink == 0 and (stat(at(0, "/gone")) orelse lib.exit(60)).nlink != 0, 60);
     // `..` leaves it; `fchdir` goes back to it, as on Linux.
     expect(chdir("..") == 0 and std.mem.eql(u8, getcwd(), base), 61);
     expect(lib.syscall(Sys.fchdir, gfd, 0, 0) == 0 and getcwd().len == 0, 62);
@@ -307,6 +418,7 @@ pub fn main() noreturn {
     expect(!lib.isError(t1) and !lib.isError(t2), 70);
     expect(rename(at(0, "/t1"), at(1, "/t2")) == 0, 71);
     expect(std.mem.eql(u8, listing(t2), "<E>") and list_err == lib.err(.NOENT), 72);
+    expect((fstat(t2) orelse lib.exit(72)).nlink == 0 and (fstat(t1) orelse lib.exit(72)).nlink != 0, 72);
     expect(std.mem.eql(u8, listing(t1), "") and std.mem.eql(u8, readlink(fdPath(0, "/proc/self/fd", t1, "")), text(0, "/t2")), 73);
     _ = lib.close(t1);
     _ = lib.close(t2);
@@ -391,6 +503,22 @@ pub fn main() noreturn {
     const out = openAt(CWD, "/dev/stdout", O.WRONLY);
     expect(!lib.isError(out), 119);
     _ = lib.close(out);
+
+    // --- A filesystem with a directory of it open, or worked in, is not
+    // unmounted; one of the filesystem it is mounted on holds nothing.
+    expect(mkdir(at(0, "/mp")) == 0, 130);
+    const under = openDir(at(0, "/mp"));
+    expect(!lib.isError(under), 130);
+    expect(mount("devtmpfs", at(0, "/mp"), "devtmpfs") == 0, 131);
+    const in_mount = openDir(at(0, "/mp"));
+    expect(!lib.isError(in_mount), 132);
+    expect(umount(at(0, "/mp")) == lib.err(.BUSY), 133);
+    _ = lib.close(in_mount);
+    expect(chdir(at(0, "/mp")) == 0 and umount(at(0, "/mp")) == lib.err(.BUSY), 134);
+    expect(lib.syscall(Sys.fchdir, dfd, 0, 0) == 0, 135);
+    expect(umount(at(0, "/mp")) == 0, 136);
+    _ = lib.close(under);
+    expect(rmdir(at(0, "/mp")) == 0, 137);
 
     // --- Away again.
     expect(chdir("/") == 0, 120);
