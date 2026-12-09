@@ -1,6 +1,6 @@
 # The seed (tools/seed/make.sh) CI's scenario `seed` runs on: the SHA-256
 # of seed.tar, as the "Seed" workflow (.github/workflows/seed.yml) printed
 # it when it kept the seed as its run's artifact seed-<the first 12
-# digits>, which scripts/fetch-seed.sh fetches and checks. "none": no seed
-# is pinned yet, and the QEMU scenario `seed` is skipped.
-none
+# digits>, which scripts/fetch-seed.sh fetches and checks. ("none" here
+# would say no seed is pinned, and the QEMU scenario `seed` is skipped.)
+d508db8363eaf66e391a6b708f562028a5fa1baf476dc94c133edf58147a7e4a

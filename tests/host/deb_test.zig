@@ -297,3 +297,35 @@ test "the list made from a Packages index, in the order of the names" {
     try expectEqualStrings("none", missing.items[1]);
     try expectEqual(@as(usize, 0), out2.written().len);
 }
+
+test "the list in the image: the pinned seed's packages, each at its version, in its order" {
+    var names = std.mem.splitScalar(u8, @embedFile("seed_packages"), '\n');
+    var l = deb.List.init(@embedFile("debian_list"));
+    var packages: usize = 0;
+    var bytes: u64 = 0;
+    while (names.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        const name = words.next().?;
+        const version = words.next().?;
+        const p = (try l.next()) orelse return error.TestExpectedEqual;
+        try expectEqualStrings(name, p.name);
+        try expectEqualStrings(version, p.version);
+        // The file is the package's own: `<name>_<version without its
+        // epoch>_<architecture>.deb`, in the archive's `main`.
+        try expect(std.mem.startsWith(u8, p.fileName(), name));
+        try expectEqual(@as(u8, '_'), p.fileName()[name.len]);
+        try expect(std.mem.startsWith(u8, p.path, "pool/main/"));
+        try expect(p.size != 0);
+        packages += 1;
+        bytes += p.size;
+    }
+    try expectEqual(@as(?deb.Package, null), try l.next());
+    try expect(std.mem.startsWith(u8, l.archive.?, "http://snapshot.debian.org/archive/debian/"));
+    // A seed is pinned (apt and what it needs: 69 packages, 29 MiB of
+    // them, 2026-12-09), and the whole is what a prompt can be asked
+    // to fetch.
+    try expect(packages >= 60);
+    try expect(bytes < 64 << 20);
+}
