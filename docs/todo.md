@@ -202,7 +202,7 @@ Next free id: IO-18
 
 ## Storage and filesystems
 
-Next free id: FS-99
+Next free id: FS-100
 
 *Planned*
 
@@ -758,22 +758,6 @@ Next free id: FS-99
   after the committer's round, so `statfs` after an `unlink` and a write
   that meets a full volume would both have to wait for it.) When the peak comes near the limit again, or the stack is to
   be made smaller.
-- [ ] **FS-91 An allocation at the deepest point does not grow the heap
-  on the caller's stack.** `heap.alloc` that finds its CPU's magazine
-  with a block is 0.65 KiB deep in a Debug build; one that has to take a
-  new slab or grow the heap (map pages, at times a page table) is 2.1 to
-  2.7 KiB deep. Which of the two an allocation at the end of the deepest
-  path is depends on what ran before, so the suite's peak is at most
-  2064 bytes too low: the case "how deep an allocation that grows the
-  heap goes" measures both (`MYOS_ALLOC_DEPTH`), and the suite says what
-  the peak would have been (`MYOS_STACK_PEAK_GROWING`: 12408 bytes in
-  Debug, 6232 in ReleaseFast, of 16384) without failing on it. The fix:
-  the heap kept ahead of need (the magazines and the free list topped
-  up from a shallow place: on the way out of a system call, or a
-  worker's round), the growth under the caller left as what happens
-  when that was not enough; the allocation's own path the same as now
-  (a magazine hit takes no lock and looks at nothing new). Done when
-  `MYOS_STACK_PEAK_GROWING` is checked against the limit as the peak is.
 - [ ] **FS-98 The pages of a removed file that were not yet written
   back give their room back with the file.** A myfs file written and
   removed before its pages were written into the volume (its last name
@@ -791,6 +775,20 @@ Next free id: FS-99
   cache's lock, with what it counts), or the pages dropped by whoever
   freed the file, once its change is over. When a program is seen to
   meet it.
+- [ ] **FS-99 A free at the deepest point, measured as an allocation
+  is.** `heap.free` of a small block that finds its CPU's magazine full
+  gives half of it back to the slabs under the heap lock
+  (`halveMagazine`, `release`), and a slab all free goes back to the
+  free list there (`insertFree`); a large block always goes to the free
+  list. Which of these a free at the end of the deepest path is depends
+  on what ran before, as it did for an allocation
+  ([testing](testing.md#stack-frame-check), `MYOS_ALLOC_DEPTH`), and it
+  is not measured: a case that measures a free into a magazine with
+  room and one into a full one whose slab then goes back, the
+  difference added to `MYOS_STACK_PEAK_GROWING` beside the allocation's;
+  if it is the larger of the two, the halving on the CPU's interrupt
+  stack as the search for a new slab is (`heap.zig`, `takeChunkAway`).
+  When the peak comes near the limit again.
 - [ ] **FS-92 The frames of the system calls that take a path.** What is
   left above a walk in a Debug build, where the next kilobyte is after
   FS-90: each system call that takes a path keeps the `Path.Result` and

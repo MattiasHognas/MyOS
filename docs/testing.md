@@ -23,7 +23,7 @@ scenario. The scenario name reaches the kernel through QEMU's fw_cfg device
 
 | Scenario | What the kernel does | What the script checks (kernel exit code; QEMU reports `code*2+1`) |
 | --- | --- | --- |
-| `tests` | Runs the in-kernel test suite | Exit code 0, `MYOS_TEST_PASS`, `failed=0`, no `[FAIL]` lines, the peak kernel stack usage (`MYOS_STACK_PEAK`) and the peak use of an emergency stack (`MYOS_IST_PEAK`) under their warning levels, the diagnostics of the user faults the suite provokes (program name, vector, error code, RIP/RSP, CR2), the reports of syscall returns to invalid states, and the fuzzer finishing |
+| `tests` | Runs the in-kernel test suite | Exit code 0, `MYOS_TEST_PASS`, `failed=0`, no `[FAIL]` lines, the peak kernel stack usage (`MYOS_STACK_PEAK`), what it would have been had the deepest allocation grown the heap (`MYOS_STACK_PEAK_GROWING`) and the peak use of an emergency stack (`MYOS_IST_PEAK`) under their warning levels, the diagnostics of the user faults the suite provokes (program name, vector, error code, RIP/RSP, CR2), the reports of syscall returns to invalid states, and the fuzzer finishing |
 | `tests_fxsave` | Runs a part of the suite on a CPU without XSAVE and AVX, and without TSC-deadline mode (`-cpu max,xsave=off,-tsc-deadline`), so extended state is saved with FXSAVE: the cases marked `.fxsave = true` in `tests/kernel/main.zig`, where it matters how a thread's x87 and SSE registers are saved (switches, fork, clone, execve, signal frames, threads), one program of each runtime (they choose other code without AVX), and the clocks and timers in the APIC timer's count mode. The rest would repeat `tests` | Exit code 0, every case run passed, and the boot log names FXSAVE (`tests` requires XSAVE with AVX); the lines single cases print are not checked here |
 | `tests_smp` | Runs the same suite on a machine with four CPUs (`-smp 4`), all taking threads, except during the tests that must be alone (see [below](#tests-and-several-cpus)) | As `tests`, and the boot log says `4 of 4 CPUs online` (`tests` and `tests_fxsave` require `1 of 1`) |
 | `tests_kvm` | The same as `tests_smp`, on the host's own CPU with KVM (`-enable-kvm -cpu host`): real hardware and real parallelism instead of the emulator | As `tests_smp`, with whatever extended state the host has. Skipped, with a notice, if `/dev/kvm` cannot be used or the kernel refuses the host's CPU (Meltdown) |
@@ -321,14 +321,27 @@ block read (`blockfs.Cached.devRead`); and the orphans freed by the
 committer on its own stack while the mount waits
 ([filesystem](filesystem.md#the-orphan-list)).
 
-How deep an allocation goes depends on the heap's state: the case "how
-deep an allocation that grows the heap goes" measures one served by the
-CPU's magazine and one that grows the heap (`MYOS_ALLOC_DEPTH
-ordinary=1552 growing=3616` in Debug, 264 and 840 in ReleaseFast,
-counted from the test's frame), and `MYOS_STACK_PEAK_GROWING` is the
-peak with the difference added: what it would have been had the
-allocation at the deepest point grown the heap (12408 in Debug). It is
-printed and not checked ([todo](todo.md), FS-91).
+How deep an allocation goes depends on the heap's state, which depends
+on what ran before: the case "how deep an allocation that grows the heap
+goes" measures a small block served by the CPU's magazine and one that
+needs a new slab and grows the heap, and a large block that fits what is
+free and one the heap grows for (`MYOS_ALLOC_DEPTH ordinary=1552
+growing=2032 large=1848 large_growing=1848` in Debug, 232, 416, 320 and
+384 in ReleaseFast, counted from the test's frame).
+`MYOS_STACK_PEAK_GROWING` is the peak with the larger difference added:
+what it would have been had the allocation at the deepest point been the
+other kind (10824 in Debug, 6176 in ReleaseFast). It is held against the
+same 12 KiB as the peak, in the suite and in `scripts/test-qemu.sh`.
+Before 2026-12-09 the one that grows went 3616 deep in Debug (840 in
+ReleaseFast) and the number was 12408 (6600), over the limit and only
+printed. Two things changed ([architecture](architecture.md), the kernel
+heap): the heap is kept ahead of need, so that a new slab is taken
+ready, and what is left when it is not (the search of the free list, the
+pages mapped) runs on the CPU's interrupt stack. The case "the heap is
+kept ahead of need" drives the stock of slabs under its low mark and
+sees it filled again by the heap's thread and by the call the way back
+to user mode makes, with nothing grown under an allocation. A free is
+not measured so ([todo](todo.md), FS-99).
 
 An interrupt that preempts a thread at its deepest adds
 about a kilobyte on the thread's stack. Where the depth of a path comes

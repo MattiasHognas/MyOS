@@ -506,6 +506,11 @@ interrupts off, which may be the very thing being reported.
   has returned and the CPU is back on the interrupted thread's stack
   (`thread.afterInterrupt`); handlers of interrupts that came in ring 0
   run on the CPU's interrupt stack, not the thread's.
+- The interrupt stack has one other user: the heap, for the search of
+  the free list and the growth an allocation needs when nothing is ready
+  (`heap.zig`, `takeChunkAway` and `growAway`), with interrupts off and
+  the heap lock held, so never while a handler is on it (`on_irq_stack`
+  says so to both).
 
 ## Checks in the code
 

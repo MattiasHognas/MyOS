@@ -1204,6 +1204,136 @@ noinline fn allocDepthOf(grow: bool) usize {
     return if (ok) used else 0;
 }
 
+/// The same for a large block (64 KiB, from the free list): one that fits
+/// what is free, and one the heap grows for first.
+pub var alloc_depth_large: usize = 0;
+pub var alloc_depth_large_growing: usize = 0;
+
+pub fn allocDepthLarge() u32 {
+    alloc_depth_large = largeDepthOf(false);
+    return @intCast(alloc_depth_large);
+}
+
+pub fn allocDepthLargeGrowing() u32 {
+    alloc_depth_large_growing = largeDepthOf(true);
+    return @intCast(alloc_depth_large_growing);
+}
+
+/// How much deeper the allocation at the deepest point of a run could
+/// have gone than it did, by the state the heap was in: the most of a
+/// small block's and a large one's. 0 until all four were measured.
+pub fn allocDepthExtra() usize {
+    if (alloc_depth == 0 or alloc_depth_growing == 0 or alloc_depth_large == 0 or alloc_depth_large_growing == 0) return 0;
+    return @max(alloc_depth_growing -| alloc_depth, alloc_depth_large_growing -| alloc_depth_large);
+}
+
+const LARGE_DEPTH_BYTES = 64 * 1024;
+
+noinline fn largeDepthOf(grow: bool) usize {
+    var block: ?[]u8 = null;
+    var ok = !grow;
+    var used: usize = 0;
+    {
+        const flags = cpu.saveAndDisableInterrupts();
+        defer cpu.restoreInterrupts(flags);
+        // (The ordinary one fits what is free: one of its size was just
+        // given back.)
+        if (!grow) heap.allocator.free(heap.allocator.alloc(u8, LARGE_DEPTH_BYTES) catch return 0);
+        const stack = thread.current().stack orelse return 0;
+        const here = @frameAddress() - @intFromPtr(stack.ptr);
+        if (here < 4096 or here > stack.len) return 0;
+        kstack.markUnused(stack[0 .. (here - 1024) & ~@as(usize, 7)]);
+        defer used = (kstack.used(stack) orelse stack.len) -| (stack.len - here);
+        if (grow) heap.grow_next = true;
+        block = heap.allocator.alloc(u8, LARGE_DEPTH_BYTES) catch null;
+        if (grow and !heap.grow_next) ok = true;
+        heap.grow_next = false;
+    }
+    heap.allocator.free(block orelse return 0);
+    return if (ok) used else 0;
+}
+
+/// Blocks of 1 KiB taken, with interrupts off (nobody refills meanwhile),
+/// until the heap's stock of ready slabs is under its low mark; null if
+/// it never got there or memory ran out. The blocks are added to `list`.
+fn driveHeapShort(list: *?*DepthBlock) ?heap.Ahead {
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    var n: usize = 0;
+    while (n < 4096) : (n += 1) {
+        const b = heap.allocator.create(DepthBlock) catch return null;
+        b.next = list.*;
+        list.* = b;
+        const now = heap.aheadState();
+        if (now.spare < heap.marks.SPARE_LOW) return now;
+    }
+    return null;
+}
+
+/// Wait, asleep, until the heap is at its levels again: for its thread,
+/// which an interrupt wakes. False if it has not got there in 5 s.
+fn heapRefilled() bool {
+    var waited: usize = 0;
+    while (waited < 5 * timer.HZ) : (waited += 1) {
+        const now = heap.aheadState();
+        if (!now.short and now.spare == heap.marks.SPARE_SLABS and now.tail >= heap.marks.TAIL_LOW) return true;
+        timer.sleepTicks(1);
+    }
+    return false;
+}
+
+/// The heap is kept ahead of need (`heap.keepAhead`): the stock of ready
+/// slabs driven under its low mark is filled again by the heap's thread
+/// while this one sleeps, and by `keepAhead` called as the way back to
+/// user mode calls it; the allocations that take from the stock grow
+/// nothing under themselves, and a refill does not count as growth under
+/// an allocation. Interrupts must be on. Returns 0, or the number of the
+/// first failing check.
+pub fn heapKeptAhead() u32 {
+    var list: ?*DepthBlock = null;
+    defer while (list) |b| {
+        list = b.next;
+        heap.allocator.destroy(b);
+    };
+    // Full to begin with: the first fill is the thread's too.
+    if (!heapRefilled()) return 1;
+    const start = heap.aheadState();
+    const mapped = heap.stats().bytes_mapped;
+
+    // Under the mark: every new slab on the way came from the stock, and
+    // nothing was mapped for it under the allocation.
+    const low = driveHeapShort(&list) orelse return 2;
+    if (!low.short or !heap.isShort()) return 3;
+    if (low.grown_under != start.grown_under or low.grown_ahead != start.grown_ahead) return 4;
+    if (heap.stats().bytes_mapped != mapped) return 5;
+
+    // Filled again by the heap's thread, which an interrupt woke: this
+    // thread only slept.
+    if (!heapRefilled()) return 6;
+    const again = heap.aheadState();
+    if (again.refills <= low.refills) return 7;
+    if (again.grown_under != start.grown_under) return 8;
+
+    // And what was filled is what the next allocations take: under the
+    // mark again without a growth under any of them.
+    const mapped_again = heap.stats().bytes_mapped;
+    {
+        // (With interrupts off from the last allocation to the refill
+        // below: the thread does not get in between.)
+        const flags = cpu.saveAndDisableInterrupts();
+        defer cpu.restoreInterrupts(flags);
+        const low_again = driveHeapShort(&list) orelse return 9;
+        if (low_again.grown_under != start.grown_under or heap.stats().bytes_mapped != mapped_again) return 10;
+        // As the way back to user mode does it: on this stack, at once.
+        if (!heap.isShort()) return 11;
+        heap.keepAhead();
+        const direct = heap.aheadState();
+        if (direct.short or direct.spare != heap.marks.SPARE_SLABS or direct.tail < heap.marks.TAIL_LOW) return 12;
+        if (direct.refills != low_again.refills + 1 or direct.grown_under != start.grown_under) return 13;
+    }
+    return 0;
+}
+
 /// Recurse without end, using some stack in every call. `noinline` and the
 /// volatile buffer keep the optimizer from turning it into a loop.
 noinline fn recurseForever(depth: usize) usize {

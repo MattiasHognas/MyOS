@@ -42,6 +42,7 @@ const root = @import("root");
 const apic = @import("../../arch/x86_64/apic.zig");
 const backtrace = @import("../../kernel/debug/backtrace.zig");
 const kstack = @import("../../kernel/kstack.zig");
+const heap = @import("../../kernel/heap.zig");
 const stack_probe = @import("../../kernel/stack_probe.zig");
 const percpu = @import("percpu.zig");
 const context = @import("context.zig");
@@ -389,7 +390,10 @@ fn runHandler(f: *Frame) void {
         c.on_irq_stack = true;
         context.callOnStack(c.irq_stack_top, &handlerOnStack, @intFromPtr(f));
         c.on_irq_stack = false;
-    } else handlers[f.vector].?(f);
+    } else {
+        handlers[f.vector].?(f);
+        heap.kickIfShort();
+    }
 }
 
 fn handlerOnStack(frame: usize) callconv(.c) void {
@@ -399,6 +403,11 @@ fn handlerOnStack(frame: usize) callconv(.c) void {
     // the deepest paths it is there to find.
     if (comptime kstack.track_usage) noteDepth(f);
     handlers[f.vector].?(f);
+    // The heap's thread woken, if the heap is short of what it keeps
+    // ahead of need: from here, where the waking costs the interrupted
+    // thread's stack nothing, since an allocation cannot do it itself
+    // (`heap.kickIfShort`).
+    heap.kickIfShort();
 }
 
 /// (The entry from `isr_common`: a frame of its own for hardware
@@ -473,6 +482,11 @@ fn userPageFault(f: *Frame, cr2: u64) UserFault {
     // the kernel again).
     if (f.cs & 3 == 3) {
         process.dieIfKilled();
+        // On the way back to the program, as from a system call: what the
+        // fault took of the heap's stock is put back from here, where the
+        // stack is shallow (a program may fault in a file's pages for
+        // long without making a call).
+        if (heap.isShort()) heap.keepAhead();
         signal.atInterruptReturn(f);
     }
     return .handled;

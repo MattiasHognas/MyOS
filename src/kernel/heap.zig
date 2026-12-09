@@ -18,6 +18,19 @@
 //! sorted by address and merged with their neighbours when freed, under
 //! the heap lock.
 //!
+//! **Kept ahead of need** (`heap_ahead.zig` has the marks): a few whole
+//! slabs stay cut and ready beside the free list, and some memory stays
+//! free at the end of the heap, so that a class that has run out, or a
+//! large block nothing fits, is served without mapping pages under its
+//! caller. `keepAhead` fills both again, from the way back to user mode
+//! and from a thread of the heap's own (`startKeeper`), when either fell
+//! under its low mark. An allocation that still finds nothing ready is
+//! served as it always was, by searching the free list and growing the
+//! heap, but that part runs on the CPU's interrupt stack
+//! (`takeChunkAway`, `growAway`): an allocation is made at the bottom of
+//! the deepest paths there are, and what state the heap is in must not
+//! decide how deep they go.
+//!
 //! Usage counters are always kept (see `stats`). Building with
 //! `-Dalloc-debug=true` additionally logs every allocation and free at debug
 //! level in the `heap` scope.
@@ -32,6 +45,11 @@ const assert = @import("debug/assert.zig");
 const panicFmt = @import("debug/panic.zig").panicFmt;
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
 const percpu = @import("../arch/x86_64/percpu.zig");
+const context = @import("../arch/x86_64/context.zig");
+const ahead = @import("heap_ahead.zig");
+/// The marks and levels of what is kept ahead of need.
+pub const marks = ahead;
+const thread = @import("thread.zig");
 
 const log = std.log.scoped(.heap);
 // Below this: HHDM (covers up to 16 TiB of RAM). Above: kernel image.
@@ -229,11 +247,14 @@ noinline fn checkFreeRange(addr: usize, size: usize, prev: ?*Chunk, cur: ?*Chunk
     if (prev) |p| assert.check(.heap, @intFromPtr(p) + p.size <= addr, "free range 0x{x}+{d} overlaps a free chunk (double free?)", .{ addr, size });
 }
 
+/// The least the heap grows by at a time.
+const GROW_MIN = 16 * pmm.PAGE_SIZE;
+
 /// Map at least `min_bytes` more (minimum 64 KiB) at the end of the heap and
 /// add it to the free list. Returns false if the heap region is exhausted or
 /// fewer than `min_bytes` could be mapped. Callers must have interrupts disabled.
 fn grow(min_bytes: usize) bool {
-    const want = std.mem.alignForward(usize, @max(min_bytes, 16 * pmm.PAGE_SIZE), pmm.PAGE_SIZE);
+    const want = std.mem.alignForward(usize, @max(min_bytes, GROW_MIN), pmm.PAGE_SIZE);
     if (heap_end + want > HEAP_START + HEAP_MAX) return false;
 
     var got: usize = 0;
@@ -245,6 +266,7 @@ fn grow(min_bytes: usize) bool {
         };
     }
     if (got == 0) return false;
+    if (keeping) grown_ahead += 1 else grown_under += 1;
     heap_end += got;
     counters.bytes_mapped += got;
     insertFree(heap_end - got, got);
@@ -263,9 +285,9 @@ pub var grow_next: bool = false;
 /// room for them, growing the heap if none has. Null when out of memory.
 /// The heap lock must be held.
 fn takeChunk(n: usize, alignment: usize) ?usize {
-    if (grow_next) {
+    if (grow_next and !keeping) {
         grow_next = false;
-        _ = grow(n + alignment);
+        _ = growAway(n + alignment);
     }
     while (true) {
         var prev: ?*Chunk = null;
@@ -285,10 +307,223 @@ fn takeChunk(n: usize, alignment: usize) ?usize {
             if (prev) |p| p.next = next else free_list = next;
             if (start > at) insertFree(at, start - at);
             if (end > start + n) insertFree(start + n, end - start - n);
+            // Cut from the end of the heap, and little is left of it.
+            if (end == heap_end and end - start - n < ahead.TAIL_LOW) noteShort();
             return start;
         }
-        if (!grow(n + alignment)) return null;
+        if (!growAway(n + alignment)) return null;
     }
+}
+
+/// The CPU whose interrupt stack the caller can do its work on: null
+/// before CPUs have numbers or this one has such a stack, and when it is
+/// on that stack already (an allocation in an interrupt's handler, or
+/// `takeChunk` under `takeChunkAway`). Interrupts must be off, as they
+/// are under the heap's locks: nothing else comes onto that stack then.
+fn awayStack() ?*percpu.PerCpu {
+    const c = percpu.currentIfReady() orelse return null;
+    if (c.irq_stack_top == 0 or c.on_irq_stack) return null;
+    return c;
+}
+
+const Away = struct { n: usize, alignment: usize = 0, at: ?usize = null, ok: bool = false };
+
+fn growOnStack(arg: usize) callconv(.c) void {
+    const a: *Away = @ptrFromInt(arg);
+    a.ok = grow(a.n);
+}
+
+fn takeChunkOnStack(arg: usize) callconv(.c) void {
+    const a: *Away = @ptrFromInt(arg);
+    a.at = takeChunk(a.n, a.alignment);
+}
+
+/// `grow`, on the CPU's interrupt stack where there is one to go to: the
+/// pages mapped, a page table made for them at times, a page taken for
+/// each, none of it on the stack of whoever allocates. The heap lock is
+/// held, as for `grow`.
+noinline fn growAway(min_bytes: usize) bool {
+    const c = awayStack() orelse return grow(min_bytes);
+    var a: Away = .{ .n = min_bytes };
+    c.on_irq_stack = true;
+    context.callOnStack(c.irq_stack_top, &growOnStack, @intFromPtr(&a));
+    c.on_irq_stack = false;
+    return a.ok;
+}
+
+/// `takeChunk`, all of it on the CPU's interrupt stack where there is one
+/// to go to: for a new slab when none is ready (`newSlab`), under an
+/// allocation of a small block, which is on top of every deep path.
+noinline fn takeChunkAway(n: usize, alignment: usize) ?usize {
+    const c = awayStack() orelse return takeChunk(n, alignment);
+    var a: Away = .{ .n = n, .alignment = alignment };
+    c.on_irq_stack = true;
+    context.callOnStack(c.irq_stack_top, &takeChunkOnStack, @intFromPtr(&a));
+    c.on_irq_stack = false;
+    return a.at;
+}
+
+/// Whole free slabs, cut and aligned, out of the free list and linked
+/// through their first word: at most `ahead.SPARE_SLABS`. With poisoning
+/// on they hold the poison byte after that word, as a free chunk does.
+/// Under the heap lock.
+var spare: ?*FreeBlock = null;
+var spare_count: usize = 0;
+
+/// What is kept ahead fell under a low mark: `keepAhead` has work. Set
+/// under the heap lock, read without it (`isShort`).
+var is_short: bool = false;
+/// `keepAhead` is at work under the heap lock: a growth is its own, not
+/// one under an allocation.
+var keeping: bool = false;
+/// Times the heap grew for `keepAhead`, and under an allocation. Under
+/// the heap lock.
+var grown_ahead: usize = 0;
+var grown_under: usize = 0;
+/// Times `keepAhead` found work and did it. Under the heap lock.
+var refills: usize = 0;
+
+/// The heap's own thread (`startKeeper`), and whether it has been woken
+/// for the shortage there is now.
+var keeper: ?*thread.Thread = null;
+var keeper_kicked: bool = false;
+
+fn noteShort() void {
+    @atomicStore(bool, &is_short, true, .release);
+}
+
+/// Whether `keepAhead` has anything to do: one look at a flag, for the
+/// places that call it on every pass (the way back to user mode).
+pub inline fn isShort() bool {
+    return @atomicLoad(bool, &is_short, .monotonic);
+}
+
+fn popSpare() ?usize {
+    const b = spare orelse return null;
+    spare = b.next;
+    spare_count -= 1;
+    checkPoison(@intFromPtr(b), SLAB_SIZE);
+    return @intFromPtr(b);
+}
+
+fn pushSpare(at: usize) void {
+    if (poison) poisonRange(at, SLAB_SIZE);
+    const b: *FreeBlock = @ptrFromInt(at);
+    b.* = .{ .next = spare };
+    spare = b;
+    spare_count += 1;
+}
+
+/// The free bytes that end where the heap ends: what a large block is cut
+/// from when nothing lower fits. The heap lock must be held.
+fn tailFree() usize {
+    var last = free_list orelse return 0;
+    while (last.next) |n| last = n;
+    return if (@intFromPtr(last) + last.size == heap_end) last.size else 0;
+}
+
+/// Fill what is kept ahead of need up to its levels again: slabs cut for
+/// the stock, the end of the heap grown. Called where the stack is
+/// shallow and no lock is held, when `isShort`: on the way back to user
+/// mode, and by the heap's own thread. One step at a time under the heap
+/// lock, so that interrupts get in between; several callers at once each
+/// do steps until none is left. Without memory for it, it stops: the next
+/// allocation that finds something short asks again.
+pub noinline fn keepAhead() void {
+    var worked = false;
+    while (true) {
+        const held = lock.acquire();
+        defer lock.release(held);
+        keeping = true;
+        defer keeping = false;
+        const done = switch (ahead.next(spare_count, tailFree())) {
+            .slab => if (takeChunk(SLAB_SIZE, SLAB_SIZE)) |at| done: {
+                pushSpare(at);
+                break :done false;
+            } else true,
+            .grow => |n| !grow(n),
+            .done => true,
+        };
+        if (!done) {
+            worked = true;
+            continue;
+        }
+        @atomicStore(bool, &is_short, false, .release);
+        if (worked) refills += 1;
+        return;
+    }
+}
+
+/// Start the heap's own thread, which keeps it ahead of need for the
+/// threads that never go back to user mode (the kernel's own, at the
+/// bottom of a filesystem call as often as any program), and ask for the
+/// first fill. Once, when threads can be made. Without it the way back to
+/// user mode still refills.
+pub fn startKeeper() void {
+    keeper = thread.spawn(keeperMain, null) catch {
+        log.warn("no thread to keep the heap ahead of need: it is refilled on the way back to user mode only", .{});
+        return;
+    };
+    noteShort();
+    wakeKeeper();
+}
+
+fn keeperMain() void {
+    var flags = cpu.saveAndDisableInterrupts(); // `block` wants them off
+    while (true) {
+        // Cleared before the look: one who sets the flag after it finds
+        // this cleared and wakes, and the wake is kept for the `block`.
+        @atomicStore(bool, &keeper_kicked, false, .seq_cst);
+        if (!@atomicLoad(bool, &is_short, .seq_cst)) {
+            thread.block();
+            continue;
+        }
+        cpu.restoreInterrupts(flags | (1 << 9));
+        keepAhead();
+        flags = cpu.saveAndDisableInterrupts();
+    }
+}
+
+/// Wake the heap's thread if there is a shortage it has not been woken
+/// for. Called from an interrupt's handler (`idt.zig`), on the interrupt
+/// stack: an allocation cannot wake it itself, since it may be made under
+/// the scheduler's lock, and comes from where the stack is deepest.
+pub inline fn kickIfShort() void {
+    if (isShort()) wakeKeeper();
+}
+
+noinline fn wakeKeeper() void {
+    const t = keeper orelse return;
+    if (@atomicRmw(bool, &keeper_kicked, .Xchg, true, .seq_cst)) return;
+    thread.wake(t);
+}
+
+/// What is kept ahead of need and what it has cost, for tests and
+/// reports.
+pub const Ahead = struct {
+    /// Whole slabs ready, and free bytes at the end of the heap.
+    spare: usize,
+    tail: usize,
+    /// A refill has been asked for and not finished.
+    short: bool,
+    /// Refills that did something.
+    refills: usize,
+    /// Times the heap grew in a refill, and under an allocation.
+    grown_ahead: usize,
+    grown_under: usize,
+};
+
+pub fn aheadState() Ahead {
+    const held = lock.acquire();
+    defer lock.release(held);
+    return .{
+        .spare = spare_count,
+        .tail = tailFree(),
+        .short = isShort(),
+        .refills = refills,
+        .grown_ahead = grown_ahead,
+        .grown_under = grown_under,
+    };
 }
 
 /// `Allocator.alloc` implementation. Returns null when out of memory.
@@ -386,7 +621,10 @@ fn refill(class: usize, out: []usize, want: usize) usize {
 /// A new slab for `class`, in the list of slabs with free blocks; null when
 /// out of memory. The heap lock must be held.
 fn newSlab(class: usize) ?*Slab {
-    const at = takeChunk(SLAB_SIZE, SLAB_SIZE) orelse return null;
+    // One that is ready; with none, the free list searched and the heap
+    // grown as before there was a stock, off this stack.
+    const at = popSpare() orelse takeChunkAway(SLAB_SIZE, SLAB_SIZE) orelse return null;
+    if (spare_count < ahead.SPARE_LOW) noteShort();
     if (poison) poisonRange(at, SLAB_SIZE);
     const size = CLASS_SIZES[class];
     const slab: *Slab = @ptrFromInt(at);
@@ -454,6 +692,12 @@ fn reclaim() void {
             c.len[class] = 0;
         }
     }
+    // And the slabs kept ready: memory has run out, and a large block may
+    // fit where they are.
+    const held = lock.acquire();
+    defer lock.release(held);
+    while (popSpare()) |at| insertFree(at, SLAB_SIZE);
+    noteShort();
 }
 
 /// This CPU's cache, made if it has none yet; null this early in boot
