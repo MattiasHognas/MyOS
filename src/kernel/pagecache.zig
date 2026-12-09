@@ -567,6 +567,14 @@ pub fn hasError(o: *const Object) bool {
     return o.hasError();
 }
 
+/// How many pages of `o` have been asked of its backing, ever
+/// (`Object.asked`: counted when each read starts).
+pub fn askedOf(o: *const Object) u64 {
+    const held = cache.env.lock();
+    defer cache.env.unlock(held);
+    return o.asked;
+}
+
 /// How many write-backs of `o` have failed, ever: a sequence a holder
 /// samples, to tell an error that came after it looked (`Object.errors`).
 pub fn errorCount(o: *const Object) u64 {

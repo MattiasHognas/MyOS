@@ -155,6 +155,24 @@ fn open(dev: *const blk.Device, name: []const u8, _: bool) MountError!*blockfs.M
     return &v.common;
 }
 
+/// The pages that the volume `node` (a node of an EROFS volume) is on has
+/// asked of the cache to read, ever: of its device's object and of the
+/// objects of its files that it keeps (`pagecache.askedOf`). What a test
+/// that reads again what is cached counts, rather than the cache's reads
+/// of every object, which grow as requests started earlier end.
+pub fn pagesAsked(node: *const vfs.Node) u64 {
+    std.debug.assert(node.ops == &ops);
+    const v: *Volume = @fieldParentPtr("common", Files.of(node).mounted);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    var n = pagecache.askedOf(v.cached.obj);
+    for (v.objects) |head| {
+        var it = head;
+        while (it) |fo| : (it = fo.next) n += pagecache.askedOf(&fo.obj);
+    }
+    return n;
+}
+
 fn destroy(m: *blockfs.Mounted) void {
     const v: *Volume = @fieldParentPtr("common", m);
     // (No object is left: each holds a file, and the volume was not busy.)

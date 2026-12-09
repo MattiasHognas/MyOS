@@ -534,6 +534,13 @@ pub const Object = struct {
     /// Where such pages are counted for a group of objects as well (a
     /// filesystem's: the room its volume keeps for them), or null.
     group: ?*std.atomic.Value(usize) = null,
+    /// Pages of it asked of its backing: counted when the read is
+    /// started (a reader's, read-ahead's), not when it ends, under the
+    /// cache's lock. Unlike `Counts.reads`, which counts a read when it
+    /// ends, whoever started it and on whatever object, this tells what
+    /// a stretch of work asked of this object, even while requests
+    /// started before it are still in flight (tests).
+    asked: u64 = 0,
 
     /// The object's size in bytes, as its backing says.
     pub fn size(o: *const Object) u64 {
@@ -1213,6 +1220,7 @@ pub fn Cache(comptime Env: type) type {
             e.* = .{ .object = o, .index = index, .page = page, .state = .filling, .pins = 1 };
             c.link(e);
             if (whole) return e;
+            o.asked += 1;
             c.env.unlock(held);
             const r = o.backing.ops.read_page(o.backing.ctx, index, c.env.bytes(page));
             _ = c.env.lock();
@@ -1574,6 +1582,7 @@ pub fn Cache(comptime Env: type) type {
                 e.* = .{ .object = o, .index = index, .page = page, .state = .filling };
                 c.link(e);
             }
+            o.asked += n;
             return n;
         }
 
