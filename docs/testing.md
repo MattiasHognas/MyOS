@@ -529,7 +529,12 @@ and show that no other thread gets in.
 Compare `helpers.footprint()` before and after to check that nothing was
 lost. It counts free pages together with the pages the heap holds, because
 the heap keeps memory it has grown by; free pages alone go down the first
-time something large is allocated.
+time something large is allocated, and whenever the heap's keeper thread
+grows it on another CPU, which it may do inside any case. A case that
+counts pages itself (with interrupts off, say) counts
+`heap.freeWithHeapPages()`: the free pages, the heap's and the kernel's
+page tables, read together under the heap's lock, so a growth is in all
+of them or in none.
 
 ## Adding host tests
 

@@ -1419,18 +1419,43 @@ fn pmmStressWorker() void {
 
 /// Run two preemptible kernel threads that allocate and free pages at the
 /// same time. Returns true if no page was ever handed out twice and the free
-/// count is back where it started.
+/// count is back where it started: counted with the pages the heap and the
+/// kernel stacks kept for the next thread hold (`pagesBesidePools`). The
+/// free pages alone were 8 fewer after a first run (the suite's first cases
+/// alone, 2026-12-09): the workers' two stacks, kept for reuse
+/// (`kstack.free`), which the whole suite had filled with others' before.
 pub fn pmmConcurrentStress() bool {
     settle(); // nothing from an earlier test still being freed
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
-    const before = pmm.free_pages;
+    const before = pagesBesidePools();
+    const reaped = thread.reapedCount();
     pmm_stress_done = 0;
     pmm_stress_errors = 0;
     _ = thread.spawn(pmmStressWorker, null) catch return false;
     _ = thread.spawn(pmmStressWorker, null) catch return false;
     waitForDone(&pmm_stress_done, 2, &done_queue);
-    return pmm_stress_errors == 0 and pmm.free_pages == before and pmm.consistent();
+    // Both workers freed, their stacks back (or kept), before the count.
+    var tries: usize = 0;
+    const deadline = timer.now() + 10 * timer.HZ;
+    while (thread.reapedCount() < reaped + 2) : (tries += 1) {
+        if (tries >= 100_000 and timer.now() >= deadline) break;
+        answerOtherCpus();
+        thread.yield();
+    }
+    settle();
+    const after = pagesBesidePools();
+    if (after != before) kernel_root.print("  pages free with the heap's and kept stacks': {d} -> {d}\n", .{ before, after });
+    return pmm_stress_errors == 0 and after == before and pmm.consistent();
+}
+
+/// The free pages with those the kernel keeps in pools of its own, which
+/// grow on demand and are not given back: the heap's, its and the
+/// kernel's page tables (`heap.freeWithHeapPages`, exact while the heap
+/// grows on another CPU) and the kernel stacks kept for the next thread.
+/// What `footprint` counts as pages.
+fn pagesBesidePools() usize {
+    return heap.freeWithHeapPages() + kstack.cachedPages();
 }
 
 /// For the `smap` and `smep` scenarios: switch to a new address space with
@@ -2012,7 +2037,9 @@ fn footprintNow() Footprint {
         // Free pages, plus what the heap holds and the page tables the
         // kernel has added to map its own memory: the heap grows on demand
         // and keeps what it got, tables included, so neither is a leak.
-        .pages = pmm.free_pages + h.bytes_mapped / pmm.PAGE_SIZE + vmm.kernelTablePages() + kstack.cachedPages(),
+        // (Read together under the heap's lock: its keeper may be growing
+        // it on another CPU.)
+        .pages = pagesBesidePools(),
         .heap_bytes = h.bytes_in_use,
         .stacks = kstack.inUse(),
     };
@@ -6237,25 +6264,15 @@ pub fn globalMappings() u32 {
 /// after loading another address space in between (which keeps global
 /// entries). Returns 0, or the number of the first failing check.
 ///
-/// Its last check counts free pages, and the kernel's heap may grow by
-/// some while this runs (it did, by 24 pages, once the directories of
-/// /tmp kept times and the heap was fuller at this point: the check then
-/// failed in every run of the whole suite). So a count that is off is
-/// taken again in a second and a third run: pages this lost would be
-/// lost each time.
+/// Its last check counts pages, with those of the kernel's own pools
+/// (`pagesBesidePools`): the heap's keeper may grow it on another CPU
+/// while this runs (it did, by 24 pages, once the directories of /tmp
+/// kept times and the heap was fuller at this point: free pages alone
+/// then failed the check in every run of the whole suite).
 pub fn kernelTlbFlush() u32 {
-    var result: u32 = 0;
-    for (0..3) |_| {
-        result = kernelTlbFlushOnce();
-        if (result != 13) break;
-    }
-    return result;
-}
-
-fn kernelTlbFlushOnce() u32 {
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
-    const start = pmm.free_pages;
+    const start = pagesBesidePools();
     const p1 = pmm.alloc() orelse return 1;
     const p2 = pmm.alloc() orelse return 2;
     const root = vmm.createAddressSpace() catch return 3;
@@ -6288,7 +6305,9 @@ fn kernelTlbFlushOnce() u32 {
     pmm.free(p2);
     if (failed != 0) return failed;
     if (kernelLeaf(SPARE_KERNEL_PAGE) != 0) return 14;
-    return if (pmm.free_pages == start) 0 else 13;
+    const end = pagesBesidePools();
+    if (end != start) kernel_root.print("  pages free with the kernel's pools': {d} -> {d}\n", .{ start, end });
+    return if (end == start) 0 else 13;
 }
 
 /// Check which address space a kernel thread runs on. This thread (a kernel
