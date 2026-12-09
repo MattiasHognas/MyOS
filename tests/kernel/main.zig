@@ -322,6 +322,12 @@ fn tcpConcurrency() TestError!void {
     try expectChecks("TCP from every CPU", helpers.tcpConcurrency());
 }
 
+/// A connection to a port nobody listens on any more, from a port chosen
+/// for it: refused, not connected to itself.
+fn tcpNoSelfConnect() TestError!void {
+    try expectChecks("TCP self-connect", helpers.tcpNoSelfConnect());
+}
+
 /// The connection table's hash: connections that share a bucket.
 fn tcpHashChains() TestError!void {
     try expectChecks("TCP hash chains", helpers.tcpHashChains());
@@ -5262,6 +5268,7 @@ fn runCases() noreturn {
         .{ .name = "TCP with the host: 300 KiB out and back, a refusal, a connection from the host answered", .func = networkTcp },
         .{ .name = "TCP SYN cookies: a flood past the half-open limit keeps nothing; a connection opens through a cookie", .func = tcpSynCookies },
         .{ .name = "TCP TIME-WAIT: ended by a new SYN of the same two ends, not an old one; a full table gives up the oldest", .func = tcpTimeWait },
+        .{ .name = "TCP to a listener's port just closed, from a port chosen for it: refused, never connected to itself (from that port asked for: to itself)", .func = tcpNoSelfConnect },
         .{ .name = "TCP connections found by a hash of their ends: five in one bucket each get their own, also with one gone from the middle", .func = tcpHashChains },
         .{ .name = "listeners that share a port: which one a connection goes to (a key and ends that are always the same)", .func = tcpSharedPortPick },
         .{ .name = "TCP and UDP from every CPU at once: connections made, used, reset and closed while others carry data; cookies, a timeout, a listener closed with a queue, keepalive, TIME-WAIT; datagrams to sockets coming and going", .func = tcpConcurrency },

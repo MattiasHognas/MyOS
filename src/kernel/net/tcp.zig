@@ -416,6 +416,11 @@ pub const LocalPorts = struct {
             var i: u32 = 0;
             while (i < PORT_COUNT) : (i += 2) {
                 const port: u16 = @intCast(PORT_FIRST + (offset + i) % PORT_COUNT);
+                // Never the peer's own end: a connection to one of our
+                // ports from that same port takes its own SYN and opens
+                // onto itself (both ends "opened at once"). Linux can do
+                // that once the even ports are gone; this cannot.
+                if (port == remote.port and local_addr == remote.addr) continue;
                 if (taken(ctx, port)) continue;
                 const step = @max(i, (rand % 8) * 2) + 2;
                 self.moved[slot] = @intCast((@as(u32, self.moved[slot]) + step) % PORT_COUNT);

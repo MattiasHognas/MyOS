@@ -7201,6 +7201,47 @@ pub fn tcpTimeWait() u32 {
     return 0;
 }
 
+/// A connection to the port of a listener that has just closed, from a
+/// port chosen for it: refused, never connected to itself. Shown first:
+/// a connection from that very port (asked for) takes its own SYN and is
+/// open at once, as on Linux (`/test/sockets` check 83 got that, CI
+/// 2026-12-09, from a port chosen for it). Then 2000 connections from
+/// ports chosen for them to listeners' ports chosen for them: none from
+/// the listener's port, each refused (`tcp.ephemeralPort`).
+pub fn tcpNoSelfConnect() u32 {
+    const stack = kernel_root.kernel.net.stack;
+    const loopback = kernel_root.kernel.net.packet.ip(127, 0, 0, 1);
+    if (!networkTcpSettled()) return 1;
+    // From the port to itself: open.
+    {
+        const port = stack.tcpFreePort();
+        const cn = stack.tcpOpen(loopback, port, port) catch return 2;
+        defer stack.tcpRelease(cn, .reset);
+        stack.tcpAwaitOpen(cn, 5000) catch return 3;
+        const ends = stack.tcpEnds(cn);
+        if (ends.local.port != ends.remote.port) return 4;
+    }
+    if (!networkTcpSettled()) return 5;
+    for (0..2000) |_| {
+        const port = stack.tcpFreePort();
+        const l = stack.tcpListen(port, 0) catch return 6;
+        stack.tcpUnlisten(l);
+        const cn = stack.tcpOpen(loopback, port, 0) catch return 7;
+        defer stack.tcpClose(cn);
+        const ends = stack.tcpEnds(cn);
+        if (ends.local.port == port) {
+            kernel_root.print("  a connection to port {d} was made from that port\n", .{port});
+            return 8;
+        }
+        // (Each half of the range its own: a listener's odd, a
+        // connection's even, while there are free ones.)
+        if (port % 2 != 1 or ends.local.port % 2 != 0) return 12;
+        if (stack.tcpAwaitOpen(cn, 5000)) |_| return 9 else |e| if (e != error.Refused) return 10;
+    }
+    if (!networkTcpSettled()) return 11;
+    return 0;
+}
+
 /// The connection table's hash: connections whose ends fall in one
 /// bucket each find their own segments, also when one of them in the
 /// middle of the bucket's chain is gone.

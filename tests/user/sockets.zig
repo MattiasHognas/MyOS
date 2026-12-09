@@ -354,6 +354,9 @@ pub fn main() noreturn {
     expect(lib.close(refused) == 0, 82);
     const late = socket(SOCK.NONBLOCK);
     const begun = connect(late, LOOPBACK, port);
+    if (begun != lib.err(.INPROGRESS) and begun != lib.err(.CONNREFUSED)) {
+        lib.print("sockets: a connect to the closed port {d} gave {d}, from port {d}\n", .{ port, @as(i64, @bitCast(begun)), portOf(late, Sys.getsockname) orelse 0 });
+    }
     expect(begun == lib.err(.INPROGRESS) or begun == lib.err(.CONNREFUSED), 83);
     if (begun == lib.err(.INPROGRESS)) {
         const revents = poll(late, POLL.OUT, 5000);

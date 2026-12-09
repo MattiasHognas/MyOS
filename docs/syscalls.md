@@ -402,7 +402,10 @@ Every other number returns `ENOSYS`.
   `bind` or `listen` to port 0 takes an odd port at random first; a UDP
   socket any port at random. `EADDRNOTAVAIL` from `connect` when no port
   is left for that peer, or when the port the socket was bound to already
-  has a connection to it, as on Linux.
+  has a connection to it, as on Linux. Compared to Linux, a connection to
+  one of our own ports is never given that same port (Linux can, once the
+  even ports are gone: the SYN meets its own end and the connection opens
+  onto itself); a socket bound to it by hand still can, as on Linux.
 - **Counts** above `0x7ffff000` are shortened to that, as on Linux.
 - **Limits.** Every process has limits, inherited from the process that
   started it: memory (its program, stack, page tables and kernel stack;

@@ -3385,6 +3385,34 @@ test "the range's ends; odd ports when the even ones are gone; none: null (EADDR
     try expectEqual(@as(u32, 28232), tcp.PORT_COUNT); // Linux's 32768-60999
 }
 
+test "a connection to one of our own ports is never given that port: it would open onto itself" {
+    const lp = try testing.allocator.create(tcp.LocalPorts);
+    defer testing.allocator.destroy(lp);
+    const set = try testing.allocator.create(PortSet);
+    defer testing.allocator.destroy(set);
+    const loopback = net.ip(127, 0, 0, 1);
+    // Every even port taken: the walk is among the odd ones, where a
+    // listener's port (`listenPort`, closed now) is. Every odd port but
+    // that one taken too: none is left (EADDRNOTAVAIL), not that one.
+    for ([_]u16{ tcp.PORT_FIRST + 1, 40_001, tcp.PORT_LAST }) |closed| {
+        lp.* = testPorts();
+        set.* = .{};
+        var p: u32 = tcp.PORT_FIRST;
+        while (p <= tcp.PORT_LAST) : (p += 1) {
+            if (p != closed) set.bits.set(p);
+        }
+        const self: tcp.Endpoint = .{ .addr = loopback, .port = closed };
+        try expectEqual(@as(?u16, null), lp.connectPort(loopback, self, set, PortSet.taken, 0));
+        // The same port of another machine: that one is ours to take.
+        try expectEqual(@as(?u16, closed), lp.connectPort(loopback, .{ .addr = net.ip(10, 0, 2, 2), .port = closed }, set, PortSet.taken, 0));
+        // Odd ports free: one of them, never the peer's.
+        set.* = .{};
+        p = tcp.PORT_FIRST;
+        while (p <= tcp.PORT_LAST) : (p += 2) set.bits.set(p);
+        for (0..tcp.PORT_COUNT) |_| try expect(lp.connectPort(loopback, self, set, PortSet.taken, 0).? != closed);
+    }
+}
+
 test "bind and listen to port 0: odd ports at random, even ones once those are gone" {
     var seen: std.StaticBitSet(65536) = .empty;
     var rng = std.Random.DefaultPrng.init(7);
