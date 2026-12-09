@@ -202,7 +202,7 @@ Next free id: IO-18
 
 ## Storage and filesystems
 
-Next free id: FS-102
+Next free id: FS-101
 
 *Planned*
 
@@ -504,23 +504,6 @@ Next free id: FS-102
     measured before and after.
 
 *When needed*
-
-- [ ] **FS-101 A name asked of the filesystem and kept costs 3% more
-  since held directories are walked from**: `native_lookup` (a `stat`
-  of names not in the cache of names yet) is 600 to 619 ns where main
-  at 45106d5, built beside it, is 580 to 590, and
-  `native_tree_walk_cold` 2015 to 2028 against 1953 to 1962, while a
-  name found in the cache costs what it did (`native_stat`) and a walk
-  from an open directory a fifth less (`native_tree_walk`)
-  ([development](development.md)). The code is the same by reading;
-  what differs is `Walk.keep` (the id of a directory's names made of
-  its handle), the size of `vfs.Fs` and `Slot`, and where the code
-  lies.
-  - *Done when*: found by a measurement that tells them apart (the
-    two kernels' `Walk.keep`, `names_core` `insert` and `vfs.walk`
-    disassembled side by side, or the counters of the CPU), and
-    `native_lookup` is at main's number or the reason is written
-    down.
 
 - [ ] **FS-100 The other calls through a link that leads to an object**:
   `open`, `stat` and `access` of `/proc/self/fd/<n>` and `/proc/self/cwd`

@@ -202,13 +202,23 @@ const Slot = struct {
     /// of their own: every change of a name writes them.
     gen: std.atomic.Value(u64) align(64) = .init(0),
     changing: std.atomic.Value(u32) = .init(0),
-    /// The directories of the mount that are held (`holdDir`: an open
-    /// one, a working directory): it is not unmounted while there is one
-    /// (`unmount`, `error.Busy`), as on Linux. Written when a directory
-    /// is opened or let go of, read by `unmount`: on a line of its own,
-    /// away from what every walk reads (`gen`, `changing`).
-    held: std.atomic.Value(u32) align(64) = .init(0),
 };
+
+/// For each slot, the directories of its mount that are held (`holdDir`:
+/// an open one, a working directory): it is not unmounted while there is
+/// one (`unmount`, `error.Busy`), as on Linux. Written when a directory
+/// is opened or let go of, read by `unmount`. Not a field of `Slot`,
+/// whose fields the compiler lays out by their alignment: a field there
+/// with a line of its own was put between `gen` and what follows it, so
+/// every walk read a line more of the slot (`native_stat` 12 ns slower,
+/// 2026-12-09), and without one it shares a line with `changing`, which
+/// every walk reads.
+const Held = struct { n: std.atomic.Value(u32) align(64) = .init(0) };
+var held_dirs: [MAX_MOUNTS]Held = @splat(.{});
+
+fn heldOf(s: *const Slot) *std.atomic.Value(u32) {
+    return &held_dirs[slotIndex(s)].n;
+}
 
 /// The cache's id of the names in the directory with the handle `handle`
 /// in the mount in `s`, whose id is `instance`, for a filesystem whose
@@ -1522,7 +1532,7 @@ fn fill(s: *Slot, path: []const u8, fs: Fs) void {
     @memcpy(s.head[0..n], path[0..n]);
     s.len.store(@intCast(path.len), .release);
     s.mount = .{ .path = path, .fs = fs };
-    s.held.store(0, .release);
+    heldOf(s).store(0, .release);
     s.instance.store(newInstance(), .release);
     s.state.store(LIVE, .seq_cst);
 }
@@ -1573,7 +1583,7 @@ pub fn unmount(path: []const u8) UnmountError!Fs {
     // A directory of it held (an open one, a working directory): counted
     // with the mount held, so one being opened now is seen by one of the
     // two looks.
-    if (pinned(s) or s.held.load(.seq_cst) != 0) {
+    if (pinned(s) or heldOf(s).load(.seq_cst) != 0) {
         s.state.store(LIVE, .seq_cst);
         return error.Busy;
     }
@@ -1594,6 +1604,7 @@ pub fn unmount(path: []const u8) UnmountError!Fs {
 /// Remove every mount: for tests.
 pub fn unmountAll() void {
     slots = @splat(.{});
+    held_dirs = @splat(.{});
     points = .{};
     pins = @splat(.{});
 }
@@ -2967,9 +2978,9 @@ pub fn holdDir(path: []const u8, walked: ?*const Walked, sure: bool) HoldError!*
     const check: dirs.Check = .{ .gen = &s.gen, .changing = &s.changing, .seen = seen orelse 0 };
     // Counted before it is on the list, with the mount held: `unmount`
     // sees the hold or the count.
-    _ = s.held.fetchAdd(1, .seq_cst);
+    _ = heldOf(s).fetchAdd(1, .seq_cst);
     return dirs.holdAt(path, place, s.mount.fs.fold_case, if (sure or fixed) null else &check) catch |e| {
-        _ = s.held.fetchSub(1, .seq_cst);
+        _ = heldOf(s).fetchSub(1, .seq_cst);
         return e;
     };
 }
@@ -2998,14 +3009,14 @@ pub fn holdDirAt(path: []const u8) ?*Dir {
 fn dirLeft(place: *const dirs.Place) void {
     const s = &slots[place.slot];
     if (s.instance.load(.acquire) != place.instance) return;
-    _ = s.held.fetchSub(1, .seq_cst);
+    _ = heldOf(s).fetchSub(1, .seq_cst);
 }
 
 /// How many directories of the mount `path` is in are held: for tests.
 pub fn heldIn(path: []const u8) usize {
     const at = resolve(path) orelse return 0;
     defer at.done();
-    return at.slot.held.load(.seq_cst);
+    return heldOf(at.slot).load(.seq_cst);
 }
 
 /// `followLinksChecked`, and what the path it comes to names, in

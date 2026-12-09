@@ -400,33 +400,51 @@ won back, and its done-when holds these numbers.
 
 A walk from a held directory starts at the object (FS-52, 2026-12-09).
 Where the 10 ns of an absolute path had gone, found by the sizes of
-the functions in the benchmark's kernel against main's (`nm -S`), not
-by the profile: the steps of a path's walk (`Path.Walking.prepare`,
-`walk`, `finish`) and `statPath` had been one function with their
-caller, and were functions of their own once the walk made again
-called them from a second place (three calls more, the walk's state
-through memory, a `Plain` union copied out of `plainFromUser`). Now
-the path made again is a function of its own, never inlined
-(`Path.again`, `statPathAgain`, `openAtAgain`), and the first try
-makes the steps part of its caller in a release build
-(`syscall.hot_call`); `plainFromUser` writes into the walk's state;
-and no pointer to `vfs.Walker` is handed out (one given to the helper
-that starts a walk at a held directory kept the whole walker in
-memory, `vfs.walk` 600 bytes larger). An absolute path reads no word
-more than on main: no lock, no allocation, no count; a relative one
-reads the count of moves twice and the flag of a move in progress
-twice, writes nothing, and starts at the directory. Measured against
-main at 45106d5 built beside it, one benchmark at a time on an idle
-machine, one copy, ns, main → the change: `native_stat` 406.5 → 407.8,
-406.2, 400.2; `native_tree_walk` (relative paths from open
-directories) 757.0 → 620.4; `native_lookup` 590.1, 585.7, 580.0 →
-600.4, 608.6, 619.4; `native_tree_walk_cold` 1962.1, 1953.5 → 2015.8,
-2028.1; `native_lookup_cold` 63718, 62993, 64087 → 64442, 63917,
-63224. `native_lookup` is not held: it is `stat` of 4096 names taken at
-random from 10000, most of them not in the cache of names yet, so it
-measures a name asked of the filesystem and kept, where `native_stat`
-measures a name found; the code an absolute path goes through there
-is the same as main's by reading, and the 3% are not found yet (FS-101).
+the functions in the benchmark's kernel against main's (`nm -S`) and
+by one change at a time measured against main built beside it, not by
+the profile:
+
+- The steps of a path's walk (`Path.Walking.prepare`, `walk`,
+  `finish`) and `statPath` had been one function with their caller,
+  and were functions of their own once the walk made again called them
+  from a second place (three calls more, the walk's state through
+  memory, a `Plain` union copied out of `plainFromUser`). Now the path
+  made again is a function of its own, never inlined (`Path.again`,
+  `statPathAgain`, `openAtAgain`), the first try makes the steps part
+  of its caller in a release build (`syscall.hot_call`), and
+  `plainFromUser` writes into the walk's state.
+- No pointer to `vfs.Walker` is handed out: one given to the helper
+  that starts a walk at a held directory kept the whole walker in
+  memory (`vfs.walk` 600 bytes larger).
+- The count of held directories of a mount is not a field of the
+  mount's slot. The compiler lays a struct's fields out by their
+  alignment, so a field given a cache line of its own (to keep the
+  stores of `open` and `close` of a directory off the line every walk
+  reads) was put right after `gen`, and what had followed `gen` on its
+  line (the mount's id, the start of its filesystem's calls) moved a
+  line on: 12 ns a `stat` (415.5, 425.1 with it; 410.0, 407.6 without).
+  The counts are an array beside the slots (`vfs.held_dirs`), a line
+  each.
+- `stat` and `open` take their path as a `Path.Result` in a release
+  build and through a pointer in a Debug build (`syscall.small_frames`).
+  Through a pointer in both, a `stat` was 12 ns slower (419.0, 423.2,
+  416.0 against main's 406.0, 408.2, 407.4 in turn); as a result in
+  both, the Debug frame of `openat` held the path twice, and the
+  suite's deepest stack was 176 bytes more (10520, an `openat` that
+  makes a file in place of the lookup in EROFS; 10344 again now).
+
+An absolute path reads no word more than on main: no lock, no
+allocation, no count; a relative one reads the count of moves twice
+and the flag of a move in progress twice, writes nothing, and starts
+at the directory. Measured against main at 45106d5 built beside it,
+one benchmark at a time in turn on an idle machine, one copy, ns, main
+→ the change: `native_stat` 412.5 (406.0 to 408.2 a few minutes
+before) → 406.6, 407.1, 412.6; `native_lookup` 567.9, 612.7 → 590.5,
+591.9; `native_tree_walk` (relative paths from open directories) 757.0
+→ 613.2. The same build differs by some 10 ns from one run to another
+on this machine as it warms, which is why each number has its
+neighbour: an earlier reading of `native_lookup` as 3% slower did not
+repeat.
 
 The heap is kept ahead of need (FS-91, 2026-12-09: a look at one flag
 on the way back to user mode and after an interrupt's handler; an

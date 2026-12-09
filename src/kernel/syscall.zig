@@ -331,6 +331,29 @@ const Path = struct {
         return .{ .path = .{ .storage = storage, .text = w.text, .plain_name = w.plain_name, .named = w.named, .directory_wanted = w.directory_wanted, .walked = w.walked, .relative = w.relative, .seen = w.seen, .object = w.object } };
     }
 
+    /// `fromObjects`, the path made in `out` and the system call's error
+    /// returned (0: none; `out` is not to be used after another). For
+    /// `stat`, whose frame is on the stack under a filesystem read cold
+    /// (the deepest the test suite goes): a `Result` taken apart there
+    /// is the path twice in that frame. The same steps as `fromWalk`.
+    fn fromObjectsInto(out: *Path, dirfd_arg: u64, ptr: u64, follow_last: bool) u64 {
+        const p = thread.current().process orelse return err(.NOSYS);
+        const storage = getPathBuffer() orelse return err(.NOMEM);
+        var w: Walking = .{ .storage = storage, .dirfd = fdArg(dirfd_arg), .follow = follow_last, .objects = true };
+        var fail = @call(hot_call, Walking.prepare, .{ &w, p, ptr });
+        if (fail == 0) fail = @call(hot_call, Walking.walk, .{&w});
+        if (fail == 0) fail = @call(hot_call, Walking.finish, .{&w});
+        w.reach.deinit();
+        if (fail == AGAIN or w.relative and !vfs.dirs.steady(w.seen)) fail = again(&w, p, ptr, follow_last);
+        if (fail != 0) {
+            if (w.object) |d| vfs.dirs.release(d);
+            putPathBuffer(storage);
+            return fail;
+        }
+        out.* = .{ .storage = storage, .text = w.text, .plain_name = w.plain_name, .named = w.named, .directory_wanted = w.directory_wanted, .walked = w.walked, .relative = w.relative, .seen = w.seen, .object = w.object };
+        return 0;
+    }
+
     /// How often a path from a held directory is walked again because a
     /// directory was renamed or removed beside its walk, before it is
     /// walked with no such change beside it (`vfs.dirs.movesLock`).
@@ -471,7 +494,14 @@ const Path = struct {
 /// made part of its caller in a release build, which would leave it a
 /// function of its own for having two callers; in a Debug build a call,
 /// which keeps frames apart (the stack is measured there).
-const hot_call: std.builtin.CallModifier = if (@import("builtin").mode == .debug) .auto else .always_inline;
+const hot_call: std.builtin.CallModifier = if (small_frames) .auto else .always_inline;
+
+/// A Debug build, whose frames hold every temporary and are what the
+/// stack is measured by: `stat` and `open` have their path made through
+/// a pointer there (`Path.fromObjectsInto`: a `Result` taken apart is
+/// the path twice in a frame that is under a filesystem). A release
+/// build keeps its values in registers and has small frames either way.
+const small_frames = @import("builtin").mode == .debug;
 
 /// What a step of a system call says when it is to be made again from
 /// its walk (a directory was renamed or removed beside it): no error
@@ -2403,10 +2433,15 @@ fn openAtOnce(dirfd: u64, ptr: u64, flags: u64, mode: u64, comptime sure: bool) 
     defer if (locked) vfs.dirs.movesUnlock();
     // O_NOFOLLOW: a link as the last part is refused (ELOOP) instead of
     // followed.
-    var given = switch (Path.fromObjects(dirfd, ptr, flags & abi.O.NOFOLLOW == 0)) {
-        .path => |p| p,
+    // (As `statPath`: the frame is under a filesystem that makes a file.)
+    var given: Path = undefined;
+    if (small_frames) {
+        const failed = Path.fromObjectsInto(&given, dirfd, ptr, flags & abi.O.NOFOLLOW == 0);
+        if (failed != 0) return failed;
+    } else switch (Path.fromObjects(dirfd, ptr, flags & abi.O.NOFOLLOW == 0)) {
+        .path => |p| given = p,
         .fail => |e| return e,
-    };
+    }
     defer given.deinit();
     // A link to an object (`/proc/self/fd/<n>`), or a removed directory
     // itself: the object is opened.
@@ -3853,10 +3888,14 @@ fn statAt(dirfd: u64, path_ptr: u64, flags: u64, out: *abi.Stat) ?u64 {
 fn statPath(dirfd: u64, path_ptr: u64, flags: u64, out: *abi.Stat, comptime sure: bool) ?u64 {
     if (sure) vfs.dirs.movesLock();
     defer if (sure) vfs.dirs.movesUnlock();
-    var given = switch (Path.fromObjects(dirfd, path_ptr, flags & abi.AT_SYMLINK_NOFOLLOW == 0)) {
-        .path => |p| p,
+    var given: Path = undefined;
+    if (small_frames) {
+        const failed = Path.fromObjectsInto(&given, dirfd, path_ptr, flags & abi.AT_SYMLINK_NOFOLLOW == 0);
+        if (failed != 0) return failed;
+    } else switch (Path.fromObjects(dirfd, path_ptr, flags & abi.AT_SYMLINK_NOFOLLOW == 0)) {
+        .path => |p| given = p,
         .fail => |e| return e,
-    };
+    }
     defer given.deinit();
     if (given.walked.object) return statObject(&given, out);
     const r = statNamed(&given, flags, out);
