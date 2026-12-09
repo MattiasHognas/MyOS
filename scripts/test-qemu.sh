@@ -1023,7 +1023,7 @@ boot_scenario() {
             # (`make_seed_archive`), on an empty state volume of 1 GiB as
             # the seed scenario's, the image without a seed: installed by
             # Debian's own dpkg in the tree; then a boot into it.
-            rm -f "$out/userland/dpkg-status"
+            rm -rf "$out/userland/dpkg-status" "$out/userland_dpkg" "$out/userland_debian"
             if [[ -f "$served/seed.list" ]]; then
                 mem=1G
                 local MYOS_PROMPT_TIMEOUT="${MYOS_PROMPT_TIMEOUT:-1200}"
@@ -1584,7 +1584,10 @@ run_scenario() {
             # in the third run.
             local serve_log="$out/userland/serve.log"
             (($(grep -c '^serve: 302 /pool/[a-z]*_1\.0_amd64\.deb ' "$serve_log" 2>/dev/null) == 4)) || fail "the host did not redirect four fetches of the three packages ($serve_log: $(grep -a '_1\.0_amd64' "$serve_log" 2>/dev/null | tr '\n' ';'))"
-            (($(grep -c '^serve: 200 /file/[a-z]*_1\.0_amd64\.deb ' "$serve_log" 2>/dev/null) - $(grep -c '^fetched=0$' "$out/userland_debian/serial-clean.log" 2>/dev/null) == 4)) || fail "the host did not serve the three packages four times ($serve_log)"
+            # (alpha is served once more, without a redirect, where the
+            # fourth boot fetches it for apt.)
+            (($(grep -c '^serve: 200 /file/\(beta\|gamma\)_1\.0_amd64\.deb ' "$serve_log" 2>/dev/null) == 3)) || fail "the host did not serve beta once and gamma twice ($serve_log)"
+            grep -q '^serve: 200 /file/alpha_1\.0_amd64\.deb ' "$serve_log" 2>/dev/null || fail "the host did not serve alpha ($serve_log)"
             # The second boot: the tree is still there.
             log="$out/userland_reboot/serial-clean.log"
             expect_line '^beta from the archive$'
