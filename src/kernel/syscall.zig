@@ -4538,8 +4538,10 @@ fn statOpen(of: *OpenFile, st: *abi.Stat) ?u64 {
     }
     switch (of.kind) {
         .console => {
-            st.mode = abi.S.IFCHR | 0o620;
-            st.rdev = 0x8800; // a pseudo-terminal's device number
+            // What `stat` says of `/dev/console`, the name
+            // `/proc/<pid>/fd` gives it: glibc's `ttyname` takes the two
+            // for one by their device, inode and number.
+            statNodeInto("/dev/console", .{ .type = .char, .rdev = devices.standardOf(.console).rdev() }, st);
             st.blksize = 1024;
         },
         .pipe_read, .pipe_write, .pipe_both => {
