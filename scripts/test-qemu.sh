@@ -1766,7 +1766,9 @@ run_scenario() {
             expect_line '^cut-status 130$'
             expect_line '^configure-cut-status 130$'
             local cuts ps_runs
-            cuts=$(grep -c '^userland: cut off (signal 2)\. dpkg and everything it started in the tree were ended first' "$log" || true)
+            # (Counted wherever it stands on a line: userland begins it on a
+            # new one, and this does not depend on that.)
+            cuts=$(grep -ao 'userland: cut off (signal 2)\. dpkg and everything it started in the tree were ended first' "$log" | wc -l)
             ((cuts == 2)) || fail "userland said $cuts times that it was cut off and had ended what it started, not twice"
             ps_runs=$(grep -Ec '^ *PID +PPID S CMD$' "$log" || true)
             ((ps_runs == 3)) || fail "ps ran $ps_runs times in the session, not 3"

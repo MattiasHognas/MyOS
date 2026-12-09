@@ -308,7 +308,9 @@ fn install(args: Args) u8 {
         .done => {},
         .left_out => return 0,
         .cut => |sig| {
-            u.print(2, "userland: cut off (signal {d}). dpkg and everything it started in the tree were ended first, the mounts in the tree taken away and its start-stop-daemon put back. What was done stays, and dpkg's database knows how far it came: run `userland install debian` again to go on from it.{s}\n", .{ sig, if (own_place) " " ++ LINK ++ " is as it was." else "" });
+            // (On a line of its own: the cut may have come in the middle
+            // of a line a program of the tree was writing.)
+            u.print(2, "\nuserland: cut off (signal {d}). dpkg and everything it started in the tree were ended first, the mounts in the tree taken away and its start-stop-daemon put back. What was done stays, and dpkg's database knows how far it came: run `userland install debian` again to go on from it.{s}\n", .{ sig, if (own_place) " " ++ LINK ++ " is as it was." else "" });
             return 128 + @as(u8, @intCast(sig & 0x7f));
         },
         .failed => {
