@@ -131,6 +131,7 @@ pub fn main() noreturn {
         if (nr == Sys.mmap) args[3] &= ~@as(u64, lib.abi.MAP.FIXED | lib.abi.MAP.FIXED_NOREPLACE);
         if (nr == Sys.brk and args[0] != 0) args[0] = 0; // only ask where the heap ends
         if (nr == Sys.poll) args[2] = 0; // do not wait
+        if (nr == Sys.select or nr == Sys.pselect6 or nr == Sys.ppoll) continue; // (their waits are times in memory)
         // Nor in a futex or a sleep; and a new thread started with random
         // registers would be this program's end, as would a signal to itself.
         if (nr == Sys.nanosleep or nr == Sys.clock_nanosleep or nr == Sys.clone or nr == Sys.clone3) continue;

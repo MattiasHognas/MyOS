@@ -150,5 +150,53 @@ export fn userPointersMain(entry_rsp: u64) callconv(.c) noreturn {
         expect(v.value.sec == 0 and v.value.usec == 0 and v.interval.sec == 0 and v.interval.usec == 0); // 42
     }
 
+    // select, pselect6 and ppoll: their sets, times and masks.
+    {
+        const sets = @intFromPtr(&big);
+        @memset(big[0..64], 0);
+        var now: lib.abi.TimeSpec = .{ .sec = 0, .nsec = 0 };
+        const t = @intFromPtr(&now);
+        expect(lib.syscall6(Sys.select, 64, UNMAPPED, 0, 0, t, 0) == EFAULT); // 43
+        expect(lib.syscall6(Sys.select, 64, 0, UNMAPPED, 0, t, 0) == EFAULT); // 44
+        expect(lib.syscall6(Sys.select, 64, 0, 0, UNMAPPED, t, 0) == EFAULT); // 45
+        expect(lib.syscall6(Sys.select, 64, sets, 0, 0, UNMAPPED, 0) == EFAULT); // 46
+        expect(lib.syscall6(Sys.select, 64, STACK_TOP - 4, 0, 0, t, 0) == EFAULT); // 47: a set partly mapped
+        expect(lib.syscall6(Sys.select, 64, sets, 0, 0, STACK_TOP - 8, 0) == EFAULT); // 48: a time partly mapped
+        @memset(@as([*]u8, @ptrFromInt(STACK_TOP - 8))[0..8], 0);
+        expect(lib.syscall6(Sys.select, 64, STACK_TOP - 8, 0, 0, t, 0) == 0); // 49: a set that ends where the memory does
+        // A set that cannot be written (the program's text): read, and
+        // then no place for the answer.
+        expect(lib.syscall6(Sys.select, 1, @intFromPtr(&_start), 0, 0, t, 0) == EFAULT); // 50
+        expect(lib.syscall6(Sys.pselect6, 64, sets, 0, 0, t, UNMAPPED) == EFAULT); // 51: no mask's address and size there
+        expect(lib.syscall6(Sys.pselect6, 64, sets, 0, 0, t, STACK_TOP - 8) == EFAULT); // 52: partly mapped
+        const sig = [2]u64{ UNMAPPED, 8 };
+        expect(lib.syscall6(Sys.pselect6, 64, sets, 0, 0, t, @intFromPtr(&sig)) == EFAULT); // 53: no mask there
+        expect(lib.syscall6(Sys.pselect6, 64, sets, 0, 0, UNMAPPED, 0) == EFAULT); // 54
+        var one = lib.abi.PollFd{ .fd = 1, .events = 0, .revents = 0 };
+        const fds = @intFromPtr(&one);
+        expect(lib.syscall6(Sys.ppoll, UNMAPPED, 1, t, 0, 0, 0) == EFAULT); // 55
+        expect(lib.syscall6(Sys.ppoll, STACK_TOP - 4, 1, t, 0, 0, 0) == EFAULT); // 56
+        expect(lib.syscall6(Sys.ppoll, fds, 1, UNMAPPED, 0, 0, 0) == EFAULT); // 57
+        expect(lib.syscall6(Sys.ppoll, fds, 1, STACK_TOP - 8, 0, 0, 0) == EFAULT); // 58
+        expect(lib.syscall6(Sys.ppoll, fds, 1, t, UNMAPPED, 8, 0) == EFAULT); // 59
+        expect(lib.syscall6(Sys.ppoll, fds, 1, t, 0, 0, 0) == 0); // 60
+    }
+
+    // The extended-attribute calls: the path and the attribute's name.
+    {
+        const named = @intFromPtr(path);
+        expect(lib.syscall6(Sys.getxattr, UNMAPPED, @intFromPtr("user.x"), 0, 0, 0, 0) == EFAULT); // 61
+        expect(lib.syscall6(Sys.getxattr, named, UNMAPPED, 0, 0, 0, 0) == EFAULT); // 62
+        expect(lib.syscall6(Sys.setxattr, named, UNMAPPED, 0, 0, 0, 0) == EFAULT); // 63
+        expect(lib.syscall6(Sys.removexattr, named, UNMAPPED, 0, 0, 0, 0) == EFAULT); // 64
+        expect(lib.syscall6(Sys.listxattr, UNMAPPED, 0, 0, 0, 0, 0) == EFAULT); // 65
+        // A name that ends where the memory does.
+        const name_end: [*]u8 = @ptrFromInt(STACK_TOP - 7);
+        @memcpy(name_end[0..7], "user.x\x00");
+        expect(lib.syscall6(Sys.getxattr, named, STACK_TOP - 7, 0, 0, 0, 0) == lib.err(.OPNOTSUPP)); // 66
+        name_end[6] = 'y'; // and one that does not end there
+        expect(lib.syscall6(Sys.getxattr, named, STACK_TOP - 7, 0, 0, 0, 0) == EFAULT); // 67
+    }
+
     lib.exit(0);
 }

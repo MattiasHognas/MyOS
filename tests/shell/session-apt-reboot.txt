@@ -1,0 +1,11 @@
+# Typed in the "apt" scenario's third boot (scripts/test-qemu.sh), on the
+# disk the second left: what apt installed is there after a restart and
+# runs, what was removed is gone, the group made is known, and dpkg's
+# database is whole.
+dpkg -s less | grep '^Status'
+echo after a restart | less -FX
+ls /usr/bin/tree
+getent group aptcase | cut -d: -f1
+ssh -V 2>&1 | cut -d_ -f1
+dpkg --audit; echo audit=$?
+exit

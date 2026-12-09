@@ -20,6 +20,12 @@ pub const Sys = struct {
     pub const fstat = 5;
     /// `poll(fds, nfds, timeout_ms) -> number of descriptors with events`.
     pub const poll = 7;
+    /// `select(nfds, readfds, writefds, exceptfds, timeout) -> number of ready descriptors`.
+    pub const select = 23;
+    /// `pselect6(nfds, readfds, writefds, exceptfds, timeout, sigmask) -> number of ready descriptors`.
+    pub const pselect6 = 270;
+    /// `ppoll(fds, nfds, timeout, sigmask, sigsetsize) -> number of descriptors with events`.
+    pub const ppoll = 271;
     /// `lseek(fd, offset, whence) -> new offset`.
     pub const lseek = 8;
     /// `mmap(addr, length, prot, flags, fd, offset) -> address`: anonymous
@@ -123,6 +129,24 @@ pub const Sys = struct {
     /// `copy_file_range(in, off_in, out, off_out, len, flags)`.
     pub const fallocate = 285;
     pub const fadvise64 = 221;
+    /// `sync_file_range(fd, offset, nbytes, flags) -> 0`.
+    pub const sync_file_range = 277;
+    /// The extended-attribute calls: `setxattr(path, name, value, size,
+    /// flags)`, `getxattr(path, name, value, size)`, `listxattr(path, list,
+    /// size)`, `removexattr(path, name)`; `l`: a link itself; `f`: a
+    /// descriptor.
+    pub const setxattr = 188;
+    pub const lsetxattr = 189;
+    pub const fsetxattr = 190;
+    pub const getxattr = 191;
+    pub const lgetxattr = 192;
+    pub const fgetxattr = 193;
+    pub const listxattr = 194;
+    pub const llistxattr = 195;
+    pub const flistxattr = 196;
+    pub const removexattr = 197;
+    pub const lremovexattr = 198;
+    pub const fremovexattr = 199;
     pub const sendfile = 40;
     pub const copy_file_range = 326;
     /// `getrusage(who, usage)`: CPU time and memory used.
@@ -212,6 +236,8 @@ pub const Sys = struct {
     pub const umask = 95;
     pub const chmod = 90;
     pub const fchmodat = 268;
+    /// `fchmodat2(dirfd, path, mode, flags)`: `fchmodat` with flags.
+    pub const fchmodat2 = 452;
     /// `chown(path, uid, gid)` and the others of its family.
     pub const chown = 92;
     pub const fchown = 93;
@@ -800,6 +826,9 @@ pub const PollFd = extern struct {
 /// `poll` events.
 pub const POLL = struct {
     pub const IN = 0x001;
+    /// Something exceptional to read (`POLLPRI`): what `select`'s third
+    /// set asks for. Nothing here reports it.
+    pub const PRI = 0x002;
     pub const OUT = 0x004;
     pub const ERR = 0x008;
     pub const HUP = 0x010;
@@ -915,6 +944,20 @@ pub const RLIMIT = struct {
     pub const SIGPENDING = 11;
     /// The number of resources (`RLIM_NLIMITS`).
     pub const COUNT = 16;
+};
+
+/// `sync_file_range` flags.
+pub const SYNC_FILE_RANGE = struct {
+    pub const WAIT_BEFORE = 1;
+    pub const WRITE = 2;
+    pub const WAIT_AFTER = 4;
+};
+
+/// Extended attributes: `setxattr` flags, and the longest name.
+pub const XATTR = struct {
+    pub const CREATE = 1;
+    pub const REPLACE = 2;
+    pub const NAME_MAX = 255;
 };
 
 /// `membarrier` commands.

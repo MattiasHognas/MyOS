@@ -156,8 +156,20 @@ pub fn main() noreturn {
         _ = lib.close(fd);
         const d = open(".", O.RDONLY | O.DIRECTORY);
         expect(lib.syscall(Sys.fsync, d, 0, 0) == 0, 22);
+        // `sync_file_range`, as dpkg calls it for what it unpacks: asked
+        // to start (nothing to see), asked to write and wait, asked of a
+        // directory; the file is as it was written.
+        put("ranged", "0123456789");
+        const r = open("ranged", O.RDWR);
+        expect(lib.syscall6(Sys.sync_file_range, r, 0, 0, 2, 0, 0) == 0, 24); // WRITE
+        expect(lib.syscall6(Sys.sync_file_range, r, 0, 0, 1, 0, 0) == 0, 25); // WAIT_BEFORE
+        expect(lib.syscall6(Sys.sync_file_range, r, 2, 4, 2 | 4, 0, 0) == 0, 26); // WRITE and WAIT_AFTER
+        expect(lib.syscall6(Sys.sync_file_range, r, 0, 0, 1 | 2 | 4, 0, 0) == 0, 27);
+        expect(lib.syscall6(Sys.sync_file_range, d, 0, 0, 2, 0, 0) == 0, 28);
+        _ = lib.close(r);
+        expect(std.mem.eql(u8, contents("ranged"), "0123456789"), 29);
         _ = lib.close(d);
-        expect(call1(Sys.unlink, "synced") == 0, 23);
+        expect(call1(Sys.unlink, "synced") == 0 and call1(Sys.unlink, "ranged") == 0, 23);
     }
 
     // --- Many files in one directory: listed once each, with their inode

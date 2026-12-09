@@ -75,6 +75,16 @@ ping -c 2 localhost
 echo ping-status $?
 ping a..b
 /fixtures/musl-hello-static from-shell
+# The resolver's file, which the kernel stands in for where the tree has
+# none: a real one is made in its place (a package manager unpacks its
+# own, a DHCP client writes one), read, and removed again; the stand-in
+# itself is not a file to remove.
+echo nameserver 192.0.2.53 > /etc/resolv.conf
+cat /etc/resolv.conf
+rm /etc/resolv.conf
+echo resolv-removed $?
+rm /etc/resolv.conf
+echo resolv-stand-in $?
 # Variables that last: one in /etc/environment, which init gives the
 # next shell, and one in ~/.profile, which that shell runs as a login
 # shell. A wrong line in each is said and passed over.

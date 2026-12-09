@@ -17,7 +17,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - A file is an object, not its path (FS-52, FS-80), with Debian's first tree made beside it (PROG-9)
-- `dpkg` and `apt` on that tree (PROG-1)
+- `dpkg` and `apt` on that tree (PROG-1, FS-70)
 - Debian installed from MyOS's prompt, and taken away again (PROG-19, PROG-20)
 - MyOS installed onto a disk (PROG-12)
 - The ISO: MyOS alone (PROG-10)
@@ -203,7 +203,7 @@ Next free id: IO-18
 
 ## Storage and filesystems
 
-Next free id: FS-63
+Next free id: FS-97
 
 *Planned*
 
@@ -700,6 +700,57 @@ Next free id: FS-63
   (400) are under every read of a tree block; `vfs.walk` keeps its
   `Walk`, `Moved` and `Walker` (648) and `vfs.whatAt`, the walk of the
   calls that take a plain path, 496.
+- [ ] **FS-70 Debian's tree at work within the stack's limit in Debug**:
+  with the seed's tree on myfs under the overlay and `apt` at work
+  (PROG-1, 2026-12-08), four paths come to the 12 KiB the suites allow
+  or past it in the Debug build, each with a tree block of myfs read
+  cold at its end (`Tree.load`, `Volume.storeRead`, `readBlock`,
+  `block.Device.read`, `blockfs.Cached.devRead`, `pagecache.read`,
+  `readPlain`, `getPage`, `readRun`, `claimRead`, `allocEntry`: the
+  frames FS-31 names). (1) 13.0 KiB, over the limit: a mount that
+  frees what was removed while open at the last shutdown
+  (`sysdisk.use`, `myfsfs.attach`, `blockfs.openInto`, `myfsfs.open`,
+  `Volume.open`, `openInner`, `reclaimOrphans`, `releaseOrphan`,
+  `releaseInner`, `removeInode`, `dropBlocksFrom`, `deleteItem`,
+  `Tree.delete`, `mergeUp`, `loadSibling`, `Tree.load`), on the boot
+  thread; the `apt` scenario's third boot fails its stack check for it
+  (the C library was installed again under running programs, and the
+  machine ended without an unmount). (2) 11.9 KiB: a file made
+  (`sysOpenAt`, `openNamed`, `openCreated`, `vfs.createWalked`,
+  `createOnce`, `overlay.create`, `subtree.create`, `myfsfs.create`,
+  `Volume.create`, `addNew`, `putInode`, `Tree.put`, `walkDirty`,
+  `Tree.load`). (3) 11.6 KiB: a script's interpreter looked up
+  (`sysExecve`, `process.execve`, `readProgramAt`, `programOf`,
+  `readScript`, `readWhole`, `lookupFollowing`, `vfs.walk`,
+  `overlay.what`, `overlay.find`, `subtree.what`, `myfsfs.what`,
+  `inodeOf`, `Volume.statInto`, `getInode`, `Tree.get`, `findGE`,
+  `leafFor`, `Tree.load`). (4) 12.6 KiB, over the limit, with the
+  session's larger install (`openssh-server` and `git`), in the second
+  boot: a file renamed over another whose blocks are freed
+  (`sysRename`, `renameTry`, `vfs.renameWalked`, `renameOnce`,
+  `overlay.rename`, `renameTop`, `subtree.rename`, `myfsfs.rename`,
+  `Volume.rename`, `renameFlags`, `renameInner`, `dropReplaced`,
+  `dropLink`, `removeInode`, `dropBlocksFrom`, `deleteItem`,
+  `Tree.delete`, `mergeUp`, `loadSibling`, `Tree.load`). The limit
+  stays where it is: until this is done the `apt` scenario fails its
+  stack check in Debug in its second and third boots, and says so.
+  - *Needs* FS-31's findings. *Done when*: the `apt` scenario's three
+    boots pass their stack check in Debug, with a kilobyte to spare.
+- [ ] **FS-71 `sync_file_range` on the range, and write-back started**:
+  the call is there for dpkg, which asks for write-back to start on
+  each file it unpacks (`SYNC_FILE_RANGE_WRITE`) and later waits
+  (`WAIT_BEFORE`): started alone it does nothing here (the page cache
+  writes back on its own), and with `WAIT_AFTER` it is a data sync of
+  the whole file, not of the range. Starting the write-back of one
+  object without waiting, and a sync of a range, in the page cache;
+  with FS-7, when an install's time is measured.
+- [ ] **FS-72 Extended attributes**: the twelve calls are there and say
+  there are none (`listxattr` 0, the others `EOPNOTSUPP`), which is
+  what `tar`, `cp -a`, `ls -l` and dpkg accept. Kept on myfs (an item
+  of its own beside the inode) when a program needs one:
+  `security.capability` for a program given a capability instead of
+  setuid (`ping` on Debian, with VIEW-9), `user.*` for a desktop's
+  file manager.
 - [ ] **FS-32 An unmount that fails hides the mount for a moment.** `unmount`
   closes the slot before it looks whether the mount is held or busy, and
   opens it again if it is: a walk in between does not see the mount and
@@ -1217,7 +1268,7 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-22
+Next free id: PROG-32
 
 *Planned*
 
@@ -1308,19 +1359,37 @@ Next free id: PROG-22
     it, and a second boot unpacks nothing; nothing of Debian's is in a
     release; the seed's size, packed and unpacked, is written in
     [development](development.md).
-- [ ] **PROG-1 `dpkg` and `apt` on a running MyOS**: Debian's own package
-  manager, unmodified, installing onto the state volume through the
-  state laid over the whole tree (`fs/overlay.zig`), so a program is installed as
-  on Debian (`apt install`) and a vendor's `.deb` repository can be
-  added. What it asks of the kernel is fixed as it shows: the essential
-  set its scripts assume (`dash`, `coreutils`, `perl-base`, `tar`), the
-  helpers it forks and their pipes, its locks (`fcntl`), the user
-  `_apt` it downloads as, its HTTPS method and signature check; a
-  `policy-rc.d` that starts no service; `sync_file_range`, which it
-  calls on what it unpacks (no such call today). Not `chroot`, which `dpkg`
-  calls only when given another root. `tools/add-glibc`'s list goes
-  when the tree replaces it, and the cases that use it (.NET, `script`,
-  tmux) run on the seed's C library.
+- [ ] **PROG-1 `dpkg` and `apt` on a running MyOS, what is left**:
+  Debian's own `dpkg` and `apt` run as they are on the seed's tree, as
+  user 0, installing onto the state volume through the state laid over
+  the whole tree (2026-12-08). What they asked of the kernel and got:
+  `select`, `pselect6` and `ppoll` (apt's methods), `sync_file_range`
+  (dpkg, on what it unpacks), the extended-attribute calls (answered:
+  none), `fchmodat2`, a script told the name it was run by and not
+  where its link led (`addgroup`, a link to `adduser`), a process
+  group whose leader has ended and is not yet waited for (dash, for a
+  pipeline), and `/etc/resolv.conf` giving way to a real file
+  ([syscalls](syscalls.md)). The QEMU scenario `apt`
+  ([testing](testing.md)) shows it against Debian's own archive, so it
+  is run by hand and not by CI: `dpkg --configure -a`, `apt-get
+  update`, an install of packages with scripts (`ca-certificates`,
+  `adduser`), each run (`curl` over TLS with those certificates), a
+  package with a service and one with many files (`openssh-server`,
+  which brings `systemd` and `dbus`, and `git`: systemd's tools make
+  their users through the links of `/proc/self/fd`), `libc6` installed
+  again under the running programs, a removal, `dpkg --audit`, and all
+  of it there after a restart. Left:
+  - The same against a pinned snapshot served by the host (the
+    packages the session installs, kept and pinned as the seed is, and
+    served by `tools/net-peer --serve` as `userland`'s archive is), so
+    that CI runs it and the scenario joins the others.
+  - `apt upgrade` of `libc6` to a newer version (the snapshot has one
+    version: the session installs the same one again).
+  - The scenario's second and third boots within the stack's limit in Debug
+    (FS-70).
+  - `tools/add-glibc`'s list goes when the tree replaces it, and the
+    cases that use it (.NET, `script`, tmux) run on the seed's C
+    library.
   - Its first case is the real `curl` (decided 2026-12-07, in place of
     a task of its own that fetched it by hand): `apt install curl`,
     then tested against the host's server, over TLS too, with the CA
@@ -1336,13 +1405,38 @@ Next free id: PROG-22
     toolchain, `fakeroot` and `sudo` on MyOS and follows no release, and
     against a tree for each of several sources). The base is the tree
     on the state volume, so another can take its place later.
-  - *Needs* PROG-9. *Done when*: in QEMU, against a pinned snapshot of
-    the archive served by the host, `apt update`, `apt install` of a
-    list of packages (curl first; then ones with install scripts,
-    with many files and with a service), `apt remove` and
-    `apt upgrade` of `libc6` itself all end well, each installed
-    program is run and does its work, `dpkg --audit` finds nothing, and
-    all of it is there after a restart.
+  - *Needs* PROG-9, FS-70. *Done when*: in QEMU, against a
+    pinned snapshot of the archive served by the host, `apt update`,
+    `apt install` of a list of packages (curl first; then ones with
+    install scripts, with many files and with a service), `apt remove`
+    and `apt upgrade` of `libc6` itself all end well, each installed
+    program is run and does its work, `dpkg --audit` finds nothing,
+    all of it is there after a restart, and CI runs it.
+- [ ] **PROG-30 What systemd's tools ask for and go without**: seen
+  when `systemd`'s and `dbus`'s packages were configured (PROG-1,
+  2026-12-08), none of it fatal. `/proc/sys/kernel/random/boot_id`
+  (`systemd-tmpfiles` cannot fill in `%b` and passes over the lines of
+  `systemd-tmp.conf` that have it); `/proc/sys/kernel/cap_last_cap`,
+  `/proc/filesystems`, `/proc/1/root` and `/proc/sys/kernel/ngroups_max`
+  (`useradd`); `name_to_handle_at` (`ENOSYS`: `systemctl`,
+  `systemd-sysusers`, `systemd-tmpfiles` and `journalctl` fall back to
+  comparing mount IDs); `prctl` with `PR_CAPBSET_READ`,
+  `PR_GET_SECUREBITS`, `PR_GET_NO_NEW_PRIVS` and `PR_CAP_AMBIENT`
+  (`EINVAL`; with
+  the credentials, VIEW-9); `splice` (`grep` copies instead); a
+  netlink audit socket (`EPROTONOSUPPORT`, `useradd` goes on).
+  `invoke-rc.d` finds no runlevel, which is right while no service is
+  started. When a program is seen to do less for one of them.
+- [ ] **PROG-31 The seed made again without the maker's `/etc` files**:
+  `tools/seed/make.sh` now leaves out `/etc/resolv.conf` and
+  `/etc/hostname`, which `mmdebstrap` copied from the machine that made
+  the seed (its name server was then asked, not the network's). The
+  script was changed without being run (it needs `mmdebstrap` and
+  root): the "Seed" workflow shows whether the hook is right, and the
+  seed it makes is the one to pin (PROG-9's last step). A seed that
+  has those files brings them (the stand-in gives way to them).
+  - *Done when*: the pinned seed has neither file, and the `apt`
+    scenario resolves names with it.
 - [ ] **PROG-19 Debian installed from MyOS's prompt**: `userland install
   debian` (`app/bin/userland.zig`) brings Debian's smallest tree (the
   seed's packages, PROG-9) from Debian's own archive and makes it the

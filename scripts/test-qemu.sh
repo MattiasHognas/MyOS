@@ -76,6 +76,16 @@
 #          over the root and unpacks nothing (session-seed-reboot.txt).
 #          Skipped where there is no seed (MYOS_SEED_REQUIRED=1: a
 #          failure instead)
+#   apt    Debian's own dpkg and apt on the seed's tree, with the network
+#          outside: run only when named (it is not among the scenarios a
+#          run without arguments boots, and CI does not run it), since it
+#          fetches from Debian's snapshot archive. Three boots on one
+#          state volume: the seed unpacked (session-apt-seed.txt); then
+#          `dpkg --configure -a`, `apt-get update`, packages installed,
+#          run, installed again and removed (session-apt.txt); then a
+#          restart, with what was installed there (session-apt-reboot.txt).
+#          With KVM where /dev/kvm can be used. MYOS_APT_TIMEOUT is a
+#          boot's limit in seconds (1800). Skipped where there is no seed
 #   reboot  the reboot command ends the machine: the filesystems are
 #          synced and unmounted and the network's lease given back before
 #          the firmware ends it (QEMU runs with -no-reboot, so a reset
@@ -753,6 +763,30 @@ boot_scenario() {
             echo "$status" >"$out/seed/plain-status"
             boot seed_reboot max 2 seed_linked tests/shell/session-seed-reboot.txt "$out/seed/state.img"
             ;;
+        # The image with the seed, a state volume of its own, and the
+        # network outside: the seed unpacked, then Debian's dpkg and apt
+        # at work (the test kernel's `apt`: the network configured before
+        # init), then a restart. On the host's CPU where KVM can be used:
+        # apt's work is long without it. A command may take minutes (the
+        # prompt is waited for that long), and a boot longer than the
+        # others' limit.
+        apt)
+            iso="$out/os-seed.iso"
+            mem=1G
+            local apt_cpu=max
+            [[ -w /dev/kvm ]] && apt_cpu=host
+            local MYOS_PROMPT_TIMEOUT="${MYOS_PROMPT_TIMEOUT:-900}"
+            local timeout_s="${MYOS_APT_TIMEOUT:-1800}"
+            mkdir -p "$out/apt"
+            rm -f "$out/apt/state.img"
+            zig-out/bin/mkgpt --size 1G "$out/apt/state.img" "state:$seed_first_block:$seed_last_block" >/dev/null
+            zig-out/bin/mkfs-myfs --offset "$seed_myfs_offset" --length "$seed_myfs_length" --time "$(date +%s)" "$out/apt/state.img" >/dev/null
+            boot apt_seed "$apt_cpu" 2 seed tests/shell/session-apt-seed.txt "$out/apt/state.img"
+            echo "$status" >"$out/apt/seed-status"
+            boot apt "$apt_cpu" 2 apt tests/shell/session-apt.txt "$out/apt/state.img"
+            echo "$status" >"$out/apt/first-status"
+            boot apt_reboot "$apt_cpu" 2 apt tests/shell/session-apt-reboot.txt "$out/apt/state.img"
+            ;;
         # With the host's invariant TSC passed through: the clock's TSC path.
         tests_kvm) boot "$1" host,+invtsc 4 tests_smp ;;
         # Without XSAVE there is no AVX either (and nothing that builds on it).
@@ -835,7 +869,7 @@ boot_scenario() {
 # time things, and a busy host would show in them.
 is_short() {
     case "$1" in
-        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | shell | seed | userland) return 1 ;;
+        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | shell | seed | userland | apt) return 1 ;;
         *) return 0 ;;
     esac
 }
@@ -872,7 +906,7 @@ run_scenario() {
     # The image with the seed is made only where there is a seed
     # (scripts/fetch-seed.sh, or MYOS_SEED): skipped without one, unless
     # MYOS_SEED_REQUIRED=1 says it must be there.
-    if [[ "$scenario" == seed && ! -f "$out/os-seed.iso" ]]; then
+    if [[ ("$scenario" == seed || "$scenario" == apt) && ! -f "$out/os-seed.iso" ]]; then
         if [[ "${MYOS_SEED_REQUIRED:-}" == 1 ]]; then
             fail "there is no image with the seed ($out/os-seed.iso): run scripts/fetch-seed.sh before packaging"
         else
@@ -1081,6 +1115,11 @@ run_scenario() {
             expect_line '^64 bytes from 127\.0\.0\.1: icmp_seq=2 time=[0-9]+\.[0-9]{3} ms$'
             expect_line '^2 packets transmitted, 2 received, 0% packet loss, time [0-9]+ms$'
             expect_line '^ping-status 0$'
+            # /etc/resolv.conf: the kernel's stand-in gives way to a real
+            # file, and is not one to remove.
+            expect_line '^nameserver 192\.0\.2\.53$'
+            expect_line '^resolv-removed 0$'
+            expect_line '^resolv-stand-in [1-9][0-9]*$'
             expect_line '^PING localhost \(127\.0\.0\.1\) 56 bytes of data\.$'
             expect_line '^ping: a\.\.b: Name or service not known$'
             expect_line '^user root root /bin/sh /tmp$' # what init gives every program
@@ -1236,6 +1275,67 @@ run_scenario() {
             expect_line '^MYOS_SHELL_DONE status=0$'
             if ! fsck_myfs "$out/userland/disk.img" "$out/userland/fsck.txt"; then
                 fail "fsck-myfs found the state volume damaged: $(head -5 "$out/userland/fsck.txt" | tr '\n' ' ')"
+            fi
+            ;;
+        apt)
+            # The second boot's session: Debian's dpkg and apt, each
+            # step's exit status as the shell printed it.
+            expect_status 1 # (the third boot's; the others' below)
+            local seed_status first_status
+            seed_status=$(cat "$out/apt/seed-status" 2>/dev/null || echo none)
+            [[ "$seed_status" == 1 ]] || fail "the boot that unpacks the seed ended with QEMU exit status $seed_status, expected 1"
+            first_status=$(cat "$out/apt/first-status" 2>/dev/null || echo none)
+            [[ "$first_status" == 1 ]] || fail "the boot with apt's session ended with QEMU exit status $first_status, expected 1"
+            log="$out/apt_seed/serial-clean.log"
+            expect_line "^seed: Debian's tree is unpacked: [0-9]+ files "
+            expect_line '^\[PASS\] kernel stack usage below the warning level$'
+            log="$out/apt/serial-clean.log"
+            # Without an address there is no archive to reach: said as
+            # what it is, before the steps that fail for it.
+            if ! grep -Eq '^MYOS_APT_NET .*[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "$log"; then fail "the network did not come up: $(grep -a -m1 '^MYOS_APT_NET' "$log")"; fi
+            expect_line "^seed: Debian's tree is unpacked already; nothing to do$"
+            expect_line '^configure=0$'
+            expect_line '^audit=0$'
+            expect_line '^update=0$'
+            expect_line '^ +Candidate: [0-9]'
+            expect_line '^install=0$'
+            # (after ESC and "=": the keypad sequence less sends first)
+            expect_line '=a line through the pager$'
+            expect_line '^/etc/apt/apt\.conf\.d$'
+            expect_line '^curl-http=200$'
+            expect_line '^curl-tls=200$'
+            expect_line '^aptcase$'
+            expect_line '^install-service=0$'
+            expect_line '^sshd$'
+            expect_line '^systemd-journal$'
+            expect_line '^OpenSSH$'
+            expect_line '^git version$'
+            expect_line '^reinstall-libc6=0$'
+            expect_line '^remove=0$'
+            expect_line "^ls: cannot access '/usr/bin/tree': No such file or directory$"
+            expect_line '^audit-after=0$'
+            expect_line '^installed-packages [1-9][0-9]+$'
+            expect_line '^init: the shell ended \(status 0\); done$'
+            expect_line '^MYOS_SEED_DONE status=0 held=0$'
+            # The kernel stacks held to the suites' limit under apt's
+            # work too: a failure here is said as that, not passed over.
+            if ! grep -q '^\[PASS\] kernel stack usage below the warning level$' "$log"; then
+                fail "the kernel stack went over the warning level under apt: $(grep -a -m1 '^MYOS_STACK_PEAK' "$log")"
+            fi
+            # The third boot: what was installed is there and runs.
+            log="$out/apt_reboot/serial-clean.log"
+            expect_line '^Status: install ok installed$'
+            expect_line '=after a restart$'
+            expect_line '^OpenSSH$'
+            expect_line "^ls: cannot access '/usr/bin/tree': No such file or directory$"
+            expect_line '^aptcase$'
+            expect_line '^audit=0$'
+            expect_line '^MYOS_SEED_DONE status=0 held=0$'
+            if ! grep -q '^\[PASS\] kernel stack usage below the warning level$' "$log"; then
+                fail "the kernel stack went over the warning level in the boot after apt: $(grep -a -m1 '^MYOS_STACK_PEAK' "$log")"
+            fi
+            if ! zig-out/bin/fsck-myfs --offset "$seed_myfs_offset" --length "$seed_myfs_length" "$out/apt/state.img" >"$out/apt/fsck.txt" 2>&1; then
+                fail "fsck-myfs found the state volume damaged after apt: $(head -5 "$out/apt/fsck.txt" | tr '\n' ' ')"
             fi
             ;;
         use_after_free)
