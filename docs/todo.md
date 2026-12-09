@@ -1369,7 +1369,7 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-36
+Next free id: PROG-37
 
 *Planned*
 
@@ -1694,6 +1694,20 @@ Next free id: PROG-36
   and signals, registers and memory read and written, the options that
   follow `fork` and `clone`. When a program must be looked at on MyOS
   itself and the kernel's own log is not enough.
+- [ ] **PROG-36 A dump of a .NET process**: `createdump` (what
+  `dotnet-dump collect` and a crash with `DOTNET_DbgEnableMiniDump=1`
+  start) ends with `open(/proc/<pid>/mem) FAILED No such file or
+  directory` and writes nothing, where Linux writes the dump
+  (166 MiB for the ASP.NET Core fixture). It reads another process:
+  `/proc/<pid>/mem`, `maps`, `auxv` and `task` (another process's
+  directory has `stat`, `status`, `cmdline` and the like only:
+  `procfs_core.zig`, `OTHERS_ENTRIES`), after `PTRACE_ATTACH` to each
+  thread and `prctl(PR_SET_PTRACER)` in the one that asks for it. The
+  program that was to be dumped goes on as on Linux. Found 2026-12-09,
+  the one thing .NET asked for on the installed Debian and did not get
+  ([development](development.md#net-on-the-installed-debian)). When a
+  .NET program must be looked at after it crashed on MyOS.
+  - *Needs*: PROG-18.
 - [ ] **PROG-6 Unix-domain autobind**: `bind` with only the family gives an
   abstract name of the kernel's choosing, as Linux does (today `EINVAL`).
 

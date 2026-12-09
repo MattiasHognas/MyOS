@@ -1811,6 +1811,87 @@ userland: Debian is removed. /root, /home and MyOS's own files are as they were;
   it (what is left are the directories the volume keeps and the three
   small files of the test).
 
+### .NET on the installed Debian
+
+The .NET programs of the tests run in the test image, against the
+tests' own copy of Debian's C library (`sysroot/`, libc6
+2.41-12+deb13u5). Tried 2026-12-09 on the Debian that `userland install
+debian` installs from Debian's archive (the scenario `debian`'s disk,
+booted again and typed at over the serial line; KVM, 4 CPUs, 1 GiB), as
+a person would: the self-contained linux-x64 programs fetched from the
+host with `curl`, unpacked with Debian's `tar` into `/root`, and run
+under Debian's own libc6 (2.41-12+deb13u4), libstdc++6 and libgcc-s1.
+
+- **As they are, with nothing installed for them**: the fixtures
+  `dotnet-hello-app` (threads, collections around a spinning thread,
+  the faults; 0.1 s), `dotnet-realapp` (all correct, 1.0 s) and
+  `dotnet-webapi` (ASP.NET Core, asked by the host through a forwarded
+  port and by Debian's `curl` over loopback, ended by `/quit` with
+  status 0), and `tools/bench/dotnet` published the same way (CoreCLR
+  with its JIT, 21 s). The 69 packages have what the runtime loads:
+  libstdc++6, libgcc-s1, zlib1g, libssl3t64. Two hellos at once, ten
+  times over: all end with 0. With every failing call traced
+  (`opt/myos/trace`, `unknown+errors`) no call was answered `ENOSYS`.
+- **With real ICU**: a program published without
+  `InvariantGlobalization` (the fixtures have it, so they never load
+  ICU) ends as on Linux while there is no ICU (`Couldn't find a valid
+  ICU package`, status 134). After `apt-get install libicu76 tzdata
+  ca-certificates curl` (32 packages; `tzdata` asks for the time zone
+  at the terminal, as on Debian) it gives what it gives on Linux:
+  Swedish and German dates, numbers and sort orders, Turkish casing,
+  normalization, IDN, the time zone's rules, gzip, SHA-256 and an RSA
+  key through OpenSSL, and `HttpClient` over HTTP and over TLS to
+  Debian's archive.
+- **The C library replaced under running programs**: `apt-get install
+  --reinstall libc6 libc-bin libstdc++6 libgcc-s1` (3.5 s) with the
+  ASP.NET Core server running: it answers after it as before and ends
+  with 0, and every program starts again. Then, on a copy of the disk,
+  the sources changed as the comment in `/etc/apt/sources.list` says
+  and `apt-get upgrade`: 23 packages, libc6 to 2.41-12+deb13u6,
+  libssl3t64, zlib1g and `apt` itself among them (20 s), the server
+  running through it; and on a copy of that, libc6 2.43-8 from
+  Debian's testing suite. After each: the server answers, all the
+  programs run, also after a restart, `dpkg --audit` and `apt-get
+  check` are clean, and `fsck-myfs` finds the volume clean.
+- **What does not work**: a dump of a process (`createdump`; PROG-36).
+  A .NET server that is sent SIGABRT or SIGSEGV from outside does not
+  end: nor does it on Linux.
+- **The time**, Debug kernel: ten starts of the hello take 1.03 s here
+  and 1.02 to 1.04 s in the test image.
+
+Against Linux, the same files on both: MyOS ReleaseSafe (the test
+kernel built with `-Dbench`, as `tools/bench/run.sh` builds it) booted
+into the installed Debian, and the host's Linux (7.3.8, its default
+mitigations, `cpuidle-haltpoll` loaded) with the same 69 packages,
+unpacked by `bin-userland install debian --root`, as its root in
+memory. KVM, 4 CPUs, 1 GiB, three boots each: the median of the three,
+and the lowest and highest of them. The server is measured by
+`bin-bench http_aspnet` (a request over loopback on a connection that
+stays open).
+
+| | Linux | MyOS | MyOS ÷ Linux |
+| --- | --- | --- | --- |
+| The hello, ten starts | 758 ms (748 – 769) | 809 ms (798 – 838) | 1.07 |
+| `dotnet-realapp` | 985 ms (979 – 992) | 1009 ms (999 – 1010) | 1.02 |
+| Allocation, 1 thread | 3.8 ns (3.8 – 3.9) | 3.7 ns (3.7 – 3.7) | 0.97 |
+| Allocation, 2 threads | 4.5 ns (4.4 – 4.5) | 4.3 ns (4.3 – 4.4) | 0.96 |
+| Allocation, 4 threads | 4.5 ns (4.5 – 4.7) | 4.5 ns (4.5 – 4.5) | 1.00 |
+| Arithmetic, 1, 2 and 4 threads | 1.1 ns | 1.1 ns | 1.00 |
+| A thread-pool work item, 1 thread | 74.7 ns (71.0 – 81.0) | 61.9 ns (59.7 – 64.4) | 0.83 |
+| The same, 2 threads | 97.0 ns (87.7 – 104.7) | 101.7 ns (100.2 – 104.5) | 1.05 |
+| The same, 4 threads | 214.7 ns (211.2 – 245.8) | 193.6 ns (185.5 – 213.3) | 0.90 |
+| ASP.NET Core, a request, 1 connection | 10.4 µs (10.3 – 10.8) | 8.6 µs (8.5 – 8.8) | 0.83 |
+| The same, 2 connections | 26.0 µs (25.5 – 26.5) | 11.9 µs (11.2 – 12.0) | 0.46 |
+| The same, 4 connections | 30.9 µs (26.5 – 32.4) | 14.8 µs (14.2 – 15.1) | 0.48 |
+
+Another benchmark ran on the machine's other cores meanwhile. Of
+`tools/bench`'s own rows, `dotnet_alloc`, `dotnet_cpu` and
+`dotnet_threadpool` are of a program compiled ahead of time and linked
+statically against musl, so no C library of Debian's is in them (their
+ratios are the same as above; an allocation is 2.2 ns there, on both);
+`http_aspnet` is the fixture above with the JIT, against the libc6 of
+`sysroot/`, which is Debian's package one patch level on.
+
 ### Conventions
 
 - **Tests with every change.** A task is done when its tests are. Where
