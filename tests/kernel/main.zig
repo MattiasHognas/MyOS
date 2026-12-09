@@ -3995,6 +3995,22 @@ fn myfsNvme() TestError!void {
     try marksIntact();
 }
 
+/// `/test/flock` on the myfs partition mounted at /mnt, where every open
+/// of a file has a node of its own: two opens of one file, by one name
+/// and from inside a chroot, are still one file to `flock` and to
+/// record locks; none left behind.
+fn myfsLockProgram() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try check(myfs_cases.onThread(myfs_cases.mountNvme) == 0);
+    const code = helpers.runProgramArgs("/test/flock", &.{ "/test/flock", "/mnt" }, &.{}) orelse 255;
+    try check(myfs_cases.onThread(myfs_cases.unmountMnt) == 0);
+    if (code != 0) report("/test/flock /mnt failed check", code);
+    try check(code == 0);
+    try check(root.kernel.flock.count() == 0);
+    try check(root.kernel.reclock.count() == 0);
+}
+
 /// `/test/tmp`, the body every writable filesystem runs, on the myfs
 /// partition mounted at /mnt: what `/tmp` does, a myfs volume does the
 /// same; the kernel's memory as it was after.
@@ -5035,6 +5051,7 @@ fn runCases() noreturn {
         .{ .name = "myfs: the test disk's volume through NVMe, written, unmounted, read again", .func = myfsNvme },
         .{ .name = "myfs, FAT32: a file in pieces is read ahead by its extents or its chain, as far as the file goes", .func = myfsReadAhead },
         .{ .name = "myfs: /test/tmp, the body every writable filesystem runs, on the volume at /mnt (ring 3)", .func = myfsTmpProgram },
+        .{ .name = "myfs: flock and record locks know a file by two opens of it, from a chroot too (ring 3)", .func = myfsLockProgram },
         .{ .name = "file mappings: a mapped file larger than the page cache may be, its pages taken back out of the mapping (ring 3)", .func = mappedReclaim },
         .{ .name = "I/O stress: eight processes on every CPU writing, reading, renaming, mapping and removing files on /tmp, myfs and FAT32 (ring 3)", .func = ioStress },
         .{ .name = "myfs: mount(2), fsync, many files, deep paths, a sparse file, open files renamed over and removed, ENOSPC, read-only (ring 3)", .func = myfsProgram },

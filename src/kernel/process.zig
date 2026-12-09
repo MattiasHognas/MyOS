@@ -2929,7 +2929,7 @@ fn closeOnExec(p: *Process) void {
 /// it, whatever other descriptors of it it still has.
 pub fn descriptorClosed(p: *Process, of: *open_file.OpenFile) void {
     if (!p.record_locks.load(.acquire) or of.kind != .file) return;
-    @import("reclock.zig").releaseOwner(.{ .process = p.pid }, .{ .a = @intFromPtr(of.node.ops), .b = of.node.ctx });
+    @import("reclock.zig").releaseOwner(.{ .process = p.pid }, open_file.lockKey(of));
 }
 
 /// A program file `execve` is to run: its contents, and for a script the
