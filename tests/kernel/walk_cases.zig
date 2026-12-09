@@ -303,6 +303,17 @@ const HELD_ROUNDS = 2000;
 
 var held_dir: ?*vfs.Dir = null;
 
+/// What the threads of `heldDirs` found wrong, a bit each (its check
+/// 7xx says which): 1 a walk from the held directory failed, 2 it found
+/// no file, 4 a held object's path was neither of the two, 8 the object
+/// was another directory's, 16 a reader read a wrong path, 32 no memory.
+var held_why: Atomic(u32) = .init(0);
+
+fn heldBad(why: u32) void {
+    _ = bad.fetchAdd(1, .monotonic);
+    _ = held_why.fetchOr(why, .monotonic);
+}
+
 /// Reads the held directory's path as a relative path's base is read
 /// (noted, read, used only if still): it is one of the two it has, whole.
 fn heldReader() void {
@@ -318,7 +329,7 @@ fn heldReader() void {
         const gone = vfs.dirs.isGone(d);
         if (!vfs.dirs.still(s)) continue;
         const got = buf[0..len];
-        if (gone or (!std.mem.eql(u8, got, HELD ++ "/a/leaf") and !std.mem.eql(u8, got, HELD ++ "/a-longer-name-of-it/leaf"))) _ = bad.fetchAdd(1, .monotonic);
+        if (gone or (!std.mem.eql(u8, got, HELD ++ "/a/leaf") and !std.mem.eql(u8, got, HELD ++ "/a-longer-name-of-it/leaf"))) heldBad(16);
         _ = found.fetchAdd(1, .monotonic);
         if (round % 256 == 0) thread.yield();
     }
@@ -337,7 +348,7 @@ fn heldWalker() void {
     const d = held_dir.?;
     const heap = kernel_root.kernel.heap;
     const buf = heap.allocator.alloc(u8, 3 * 128) catch {
-        _ = bad.fetchAdd(1, .monotonic);
+        heldBad(32);
         return;
     };
     defer heap.allocator.free(buf);
@@ -354,11 +365,11 @@ fn heldWalker() void {
         @memcpy(buf[len..][0..2], "/f");
         const from: vfs.From = .of(d, len);
         _ = vfs.walk(buf[128..256], buf[256..], buf[0 .. len + 2], true, null, &w, false, &from) catch {
-            _ = bad.fetchAdd(1, .monotonic);
+            heldBad(1);
             continue;
         };
         if (!vfs.dirs.steady(s)) continue;
-        if (w.kind != .file) _ = bad.fetchAdd(1, .monotonic);
+        if (w.kind != .file) heldBad(2);
         _ = found.fetchAdd(1, .monotonic);
     }
 }
@@ -378,7 +389,7 @@ fn heldHolder() void {
     const mine = &held_last[held_turn.fetchAdd(1, .monotonic) % WALKERS];
     const heap = kernel_root.kernel.heap;
     const buf = heap.allocator.alloc(u8, 3 * 128) catch {
-        _ = bad.fetchAdd(1, .monotonic);
+        heldBad(32);
         return;
     };
     defer heap.allocator.free(buf);
@@ -394,8 +405,8 @@ fn heldHolder() void {
             vfs.dirs.release(d);
             continue;
         };
-        if (now.gone or (!std.mem.eql(u8, now.text, HELD_A) and !std.mem.eql(u8, now.text, HELD_B))) _ = bad.fetchAdd(1, .monotonic);
-        if (d.place.id != held_dir.?.place.id) _ = bad.fetchAdd(1, .monotonic);
+        if (now.gone or (!std.mem.eql(u8, now.text, HELD_A) and !std.mem.eql(u8, now.text, HELD_B))) heldBad(4);
+        if (d.place.id != held_dir.?.place.id) heldBad(8);
         if (mine.swap(d, .acq_rel)) |old| vfs.dirs.release(old);
     }
 }
@@ -496,6 +507,7 @@ pub fn heldDirs() u32 {
     done.store(0, .monotonic);
     found.store(0, .monotonic);
     bad.store(0, .monotonic);
+    held_why.store(0, .monotonic);
     held_dir = leaf;
     held_made.store(0, .monotonic);
     held_turn.store(0, .monotonic);
@@ -533,7 +545,7 @@ pub fn heldDirs() u32 {
     }
     if (result != 0) return result;
     if (started != WALKERS) return 6;
-    if (bad.load(.acquire) != 0) return 7;
+    if (bad.load(.acquire) != 0) return 700 + held_why.load(.acquire);
     if (found.load(.acquire) == 0) return 8;
     if (vfs.heldIn(HELD) != held_before + 2) return 22;
     vfs.unlink(HELD_A ++ "/f") catch return 23;
