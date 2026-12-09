@@ -443,16 +443,28 @@ jobs:
       # The hosted Linux runners have KVM; only the device's permissions
       # keep the runner's user from it. The scenario tests_kvm then runs
       # on the runner's own CPU, whatever it is (and is skipped, saying so,
-      # where there is no KVM).
+      # where there is no KVM). The Debug "others" has it too, for the
+      # scenario userland's boots that install with Debian's dpkg: under
+      # the emulator a Debug build took 25 minutes over them and left
+      # them out, and with KVM the install after the removal is all of
+      # Debian again, with a boot into it. Every other scenario of that
+      # job asks for the emulator's CPU whatever /dev/kvm is, and the
+      # release "others" stay under the emulator throughout (they are
+      # where slow boots and other interleavings showed timing bugs).
+      # A runner without KVM, or one where this fails, goes on without:
+      # scripts/test-qemu.sh then skips or leaves out, saying so.
       - name: Enable KVM
-        if: matrix.part == 'tests_kvm'
+        if: matrix.part == 'tests_kvm' || (matrix.part == 'others' && matrix.optimize == 'Debug')
         run: |
           if [ -e /dev/kvm ]; then
-            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-            sudo udevadm control --reload-rules
-            sudo udevadm trigger --name-match=kvm
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules || true
+            sudo udevadm control --reload-rules || true
+            sudo udevadm trigger --name-match=kvm || true
+          fi
+          if [ -w /dev/kvm ]; then
+            echo "/dev/kvm can be used"
           else
-            echo "no /dev/kvm on this runner: tests_kvm is skipped"
+            echo "::warning::no KVM on this runner: tests_kvm is skipped, and the Debug userland scenario leaves out its boots with Debian's dpkg"
           fi
 
       - name: QEMU integration tests
@@ -462,6 +474,10 @@ jobs:
           MYOS_SEED_REQUIRED: "1" # the scenario seed (in others) fails without a seed
           PART: ${{ matrix.part }}
           OPTIMIZE: ${{ matrix.optimize }}
+          # The release runs install with Debian's dpkg under the emulator,
+          # whatever the runner's /dev/kvm is; the Debug run (empty: the
+          # script chooses) with KVM where the step above enabled it.
+          MYOS_USERLAND_CPU: ${{ matrix.optimize != 'Debug' && 'max' || '' }}
         run: |
           if [[ "$PART" == others ]]; then
             # (hpet_off in Debug is the UEFI job's: the same kernel on

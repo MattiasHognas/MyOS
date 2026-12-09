@@ -1220,8 +1220,11 @@ run_scenario() {
         echo "note: under UEFI the userland scenario's boots that install with Debian's dpkg are left out (the BIOS run has them)"
     elif [[ "$scenario" == userland && "${OPTIMIZE:-}" == Debug && ! -w /dev/kvm ]]; then
         # Under the emulator a Debug build takes 25 minutes over them (CI,
-        # 2026-12-09; its job has 30), a release build two: CI names the
-        # build in OPTIMIZE, and its release runs have them.
+        # 2026-12-09; its job has 30), a release build a few: CI names
+        # the build in OPTIMIZE and enables KVM for its Debug run, which
+        # has them on the runner's own CPU; this is that run on a runner
+        # without KVM. The release runs have them under the emulator
+        # (MYOS_USERLAND_CPU=max there).
         echo "note: a Debug build without KVM: the userland scenario's boots that install with Debian's dpkg are left out (the release runs have them)"
     elif [[ "$scenario" == userland ]] && ! make_seed_archive "$out/userland/archive"; then
         if [[ "${MYOS_SEED_REQUIRED:-}" == 1 ]]; then
