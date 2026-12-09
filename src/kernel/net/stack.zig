@@ -3226,6 +3226,39 @@ pub fn tcpCount() usize {
     return n;
 }
 
+/// For a panic report: the connections by state, the loopback queues and
+/// TCP's thread's timer, printed with `print`. Takes no lock (the other
+/// CPUs are stopped) and reads what it finds: a table changed in the
+/// middle of the report shows here as it was.
+pub fn dumpForPanic(comptime print: fn (comptime []const u8, anytype) void) void {
+    const states = comptime std.enums.values(tcp.State);
+    var by_state: [states.len]usize = @splat(0);
+    var used: usize = 0;
+    var orphans: usize = 0;
+    var dead: usize = 0;
+    var timed_wait: usize = 0;
+    for (conns[0..conns_top]) |*cn| {
+        if (!cn.used) continue;
+        used += 1;
+        by_state[@intFromEnum(cn.c.state)] += 1;
+        orphans += @intFromBool(cn.orphan);
+        dead += @intFromBool(cn.dead);
+        timed_wait += @intFromBool(cn.in_tw);
+    }
+    print("tcp: {d} connections in {d} slots ({d} nobody holds, {d} dead, {d} in the TIME-WAIT list)\n", .{ used, conns_top, orphans, dead, timed_wait });
+    for (states, 0..) |s, i| {
+        if (by_state[i] != 0) print("  {s}: {d}\n", .{ @tagName(s), by_state[i] });
+    }
+    print("  cookies sent {d} taken {d}; TIME-WAIT recycled {d} reopened {d}; due {}, timer at {d} ms (now {d})\n", .{
+        tcp_stats.cookies_sent,      tcp_stats.cookies_taken, tcp_stats.time_wait_recycled, tcp_stats.time_wait_reopened,
+        tcp_due.load(.monotonic), tcp_armed_at,             nowMs(),
+    });
+    for (&net_cpus, 0..) |*slot, i| {
+        const q = @atomicLoad(?*NetCpu, slot, .acquire) orelse continue;
+        print("  loopback queue of CPU {d}: {d} waiting, {s}taken in by CPU {d}, {d} takings-in\n", .{ i, q.count, if (q.draining) "being " else "last ", q.drainer, q.drains });
+    }
+}
+
 /// One connection of the table, as a report shows it.
 pub const ConnReport = struct {
     state: tcp.State,

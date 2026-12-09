@@ -127,6 +127,8 @@ const vmm = @import("../arch/x86_64/vmm.zig");
 const assert = @import("debug/assert.zig");
 const heap = @import("heap.zig");
 const kstack = @import("kstack.zig");
+const backtrace = @import("debug/backtrace.zig");
+const build_options = @import("build_options");
 const proc = @import("process.zig");
 const Process = proc.Process;
 const spinlock = @import("sync/spinlock.zig");
@@ -166,6 +168,11 @@ fn allowed(t: *const Thread, i: usize) bool {
 }
 
 var zombies: ?*Thread = null;
+/// In the test kernel: the kernel threads (of no process) that were
+/// started and are not reaped yet, newest first, for the report of a
+/// test case that hangs (`dumpForPanic`); processes' threads are in
+/// their processes' lists. Empty in the real kernel.
+var kernel_threads: ?*Thread = null;
 /// The thread a CPU is switching away from, from just before the switch
 /// until `finishSwitch` on the other side. The lock is held all that time,
 /// so one variable does for every CPU.
@@ -337,8 +344,78 @@ fn takeZombies() ?*Thread {
     while (z) |t| : (z = t.next) {
         assert.check(.thread, t.state == .dead and t.link == .zombie_list and !t.on_cpu, "reaping thread {d} in state {t} ({t})", .{ t.id, t.state, t.link });
         t.link = .none;
+        if (comptime build_options.is_test) forgetKernelThread(t);
     }
     return list;
+}
+
+/// `t` into `kernel_threads` if it is a kernel thread (test kernel). With
+/// the scheduler lock held.
+fn noteKernelThread(t: *Thread) void {
+    if (t.process != null or t.kernel_prev != null or kernel_threads == t) return;
+    t.kernel_next = kernel_threads;
+    t.kernel_prev = null;
+    if (kernel_threads) |first| first.kernel_prev = t;
+    kernel_threads = t;
+}
+
+/// `t` out of `kernel_threads`, if it is there. With the scheduler lock
+/// held.
+fn forgetKernelThread(t: *Thread) void {
+    if (t.kernel_prev) |p| {
+        p.kernel_next = t.kernel_next;
+    } else if (kernel_threads == t) {
+        kernel_threads = t.kernel_next;
+    } else return;
+    if (t.kernel_next) |n| n.kernel_prev = t.kernel_prev;
+    t.kernel_next = null;
+    t.kernel_prev = null;
+}
+
+/// How many kernel threads a report shows, and how many frames of each.
+const REPORT_THREADS = 24;
+const REPORT_FRAMES = 12;
+
+/// For the report of a test case that hangs: every kernel thread (the
+/// boot thread, which runs the cases, first), its state, whether a CPU is
+/// on it, the wait queue it sleeps on, and where it is: for one no CPU is
+/// on, the frames its saved registers lead to (`switch_context` keeps
+/// RBP and the return address at fixed places); one a CPU is on shows in
+/// that CPU's part of the report. Takes no lock: the other CPUs are
+/// stopped. Bounded: `REPORT_THREADS` threads of `REPORT_FRAMES` frames.
+pub fn dumpForPanic(comptime print: fn (comptime []const u8, anytype) void) void {
+    print("kernel threads (the boot thread first):\n", .{});
+    dumpThread(print, &boot_thread);
+    var t = kernel_threads;
+    var shown: usize = 0;
+    while (t) |one| : (t = one.kernel_next) {
+        shown += 1;
+        if (shown > REPORT_THREADS) return print("  (more kernel threads)\n", .{});
+        dumpThread(print, one);
+    }
+}
+
+fn dumpThread(comptime print: fn (comptime []const u8, anytype) void, t: *const Thread) void {
+    print("  thread {d}: {t}{s}, cpu {d}{s}{s}\n", .{
+        t.id,
+        t.state,
+        if (t.on_cpu) " on" else "",
+        if (t.cpu) |c| c.id else 99,
+        if (t.wait_queue != null) ", on a wait queue" else "",
+        if (t.wake_pending) ", a wake pending" else "",
+    });
+    if (t.on_cpu or t.state == .dead) return;
+    // The saved stack: r15 r14 r13 r12 rbp rbx, then the return address
+    // into `switchTo`'s caller (`context.zig`).
+    const s = t.stack orelse return;
+    const lo = @intFromPtr(s.ptr);
+    const hi = lo + s.len;
+    if (t.rsp < lo or t.rsp % 8 != 0 or t.rsp + 7 * 8 > hi) return print("    (its saved stack pointer 0x{x} is not on its stack)\n", .{t.rsp});
+    const saved: [*]const usize = @ptrFromInt(t.rsp);
+    var frames: [REPORT_FRAMES]u64 = undefined;
+    frames[0] = saved[6];
+    const n = 1 + backtrace.capture(saved[4], frames[1..]);
+    for (frames[0..n], 0..) |ret, i| backtrace.printFrame(i, ret, true);
 }
 
 /// Free every thread on `list` (from `takeZombies`), together with its
@@ -450,6 +527,11 @@ pub const Thread = struct {
     /// Link in its process's list of threads (`Process.thread_list`,
     /// under the process-tree lock).
     proc_next: ?*Thread = null,
+    /// Links in the list of kernel threads (`kernel_threads`), in the
+    /// test kernel only: what its hang report shows. Under the scheduler
+    /// lock.
+    kernel_next: ?*Thread = null,
+    kernel_prev: ?*Thread = null,
     /// For a thread made by `clone`: the user registers it starts with, a
     /// heap block it frees when it has taken them. Null otherwise.
     user_frame: ?*anyopaque = null,
@@ -898,6 +980,7 @@ pub fn start(t: *Thread) void {
         t.id = next_id;
         next_id += 1;
     }
+    if (comptime build_options.is_test) noteKernelThread(t);
     // As in `wake`, but for the switch asked of a busy CPU: a new thread
     // waits its turn.
     tellOthers(t, enqueue(t), false);

@@ -1869,9 +1869,27 @@ Next free id: HW-14
 
 ## Testing, CI and observability
 
-Next free id: TEST-13
+Next free id: TEST-14
 
 *When needed*
+
+- [ ] **TEST-13 TCP TIME-WAIT that hung in CI**: twice in two runs of
+  one build (2026-12-09, CI, "QEMU tests (ReleaseSafe)", the whole
+  suite, TCG, one CPU) the case "TCP TIME-WAIT: ended by a new SYN of
+  the same two ends, not an old one; a full table gives up the oldest"
+  did not end in 90 seconds, and the watchdog stopped the run. The case
+  is otherwise done in under a second (850 ms here, 1100 connections
+  over loopback, each wait of 5 seconds at most, a failure returned at
+  once). Here it did not hang in 9 runs of the whole suite with the
+  same source, nor in several of CI's own image (QEMU 11.1.4, and
+  11.1.3 built as CI builds it; on one core shared with a busy loop it
+  took 12.8 s and ended), nor in 40 runs of it alone. Only one timer was pending when it hung, so the
+  thread running the case was not in a wait with a time limit: it was
+  running, or waiting with none. The watchdog's report now shows where
+  the CPU was when the timer came, every kernel thread and the frames
+  it waits in, the timers by whose they are, and TCP's connections by
+  state with the loopback queues (`hangReport` in `src/main.zig`). The
+  next hang says where to look.
 
 - [ ] **TEST-12 `held directories` that counted something wrong**: once
   (2026-12-09, CI, "QEMU uefi tests_smp (Debug)", the whole suite, TCG,

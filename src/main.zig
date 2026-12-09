@@ -304,7 +304,7 @@ fn netConfigure() void {
 /// used up.
 fn onTick(f: *idt.Frame) void {
     kernel.profile.sample(f.rip, f.cs & 3 == 3);
-    if (comptime build_options.is_test) watchdog();
+    if (comptime build_options.is_test) watchdog(f);
     kernel.timer.tick(); // first: a thread a timer wakes can run right away
     kernel.timer.arm(.running); // one-shot: the next one (before a switch, which may idle)
     thread.tick();
@@ -316,12 +316,33 @@ pub var test_deadline: std.atomic.Value(u64) = .init(0);
 
 /// A test case that hangs is reported as a panic, from whichever CPU's
 /// timer sees it first, so that the report shows where every CPU was
-/// (`otherCpusReport`) instead of the run just timing out.
-fn watchdog() void {
+/// (`otherCpusReport`) instead of the run just timing out; and where this
+/// CPU was when its timer came, every kernel thread, and TCP's table
+/// (`hangReport`).
+fn watchdog(f: *const idt.Frame) void {
     const deadline = test_deadline.load(.monotonic);
     if (deadline == 0 or kernel.clock.nanos() < deadline) return;
     if (test_deadline.cmpxchgStrong(deadline, 0, .acq_rel, .monotonic) != null) return; // another CPU saw it
+    watchdog_at = .{ .rip = f.rip, .rbp = f.rbp, .user = f.cs & 3 == 3 };
     @panic("test watchdog: the test case has not finished in time (it hangs)");
+}
+
+/// Where the CPU whose timer saw a hang was (`watchdog`), for the report.
+var watchdog_at: ?struct { rip: u64, rbp: u64, user: bool } = null;
+
+/// The rest of the report of a test case that hangs: what the timer
+/// interrupted on this CPU (a thread that loops is caught in its loop),
+/// every kernel thread and where it waits, and TCP's table.
+fn hangReport() void {
+    const at = watchdog_at orelse return;
+    if (at.user) {
+        print("this CPU was running a program (at 0x{x})\n", .{at.rip});
+    } else {
+        print("this CPU was at:\n", .{});
+        backtrace.print(.{ .pc = at.rip }, at.rbp);
+    }
+    kernel.thread.dumpForPanic(print);
+    kernel.net.stack.dumpForPanic(print);
 }
 
 /// Return the response pointer of the Limine request `req`, panicking if the
@@ -439,6 +460,7 @@ fn panicReport() noreturn {
     kernel.timer.dumpForPanic(print);
     print("processes:\n", .{});
     kernel.process.dumpForPanic(print);
+    if (comptime build_options.is_test) hangReport();
     if (comptime build_options.is_test) serial.puts("MYOS_TEST_FAIL\n");
     halt();
 }

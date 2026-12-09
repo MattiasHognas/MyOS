@@ -42,6 +42,7 @@ const clock = @import("clock.zig");
 const percpu = @import("../arch/x86_64/percpu.zig");
 const apic = @import("../arch/x86_64/apic.zig");
 const profile = @import("profile.zig");
+const backtrace = @import("debug/backtrace.zig");
 
 pub const Timer = timer_queue.Timer;
 
@@ -214,13 +215,43 @@ pub fn dumpForPanic(comptime print: fn (comptime []const u8, anytype) void) void
     // than it, in no order among themselves).
     const first = queue.first() orelse return;
     print("  earliest due at tick {d} (in {d})\n", .{ first.deadline, @as(i64, @intCast(first.deadline)) - @as(i64, @intCast(ticks)) });
-    var t = first.child;
+    // Every one, in the heap's order (a parent before its children), up
+    // to `REPORT_TIMERS`: whose it is, by its callback, and the thread a
+    // `WakeTimer` wakes.
+    var at: ?*Timer = first;
     var n: usize = 0;
-    while (t) |one| : (t = one.next) {
+    while (at) |one| {
         n += 1;
-        if (n > 7) return print("  ...\n", .{});
-        print("  due at tick {d} (in {d})\n", .{ one.deadline, @as(i64, @intCast(one.deadline)) - @as(i64, @intCast(ticks)) });
+        if (n > REPORT_TIMERS) return print("  ...\n", .{});
+        const name = if (backtrace.symbolize(@intFromPtr(one.callback))) |s| s.name else "?";
+        if (one.callback == WakeTimer.fire) {
+            const t: *const thread.Thread = @ptrFromInt(one.context);
+            print("  due at tick {d} (in {d}): wakes thread {d}\n", .{ one.deadline, @as(i64, @intCast(one.deadline)) - @as(i64, @intCast(ticks)), t.id });
+        } else print("  due at tick {d} (in {d}): {s}, 0x{x}\n", .{ one.deadline, @as(i64, @intCast(one.deadline)) - @as(i64, @intCast(ticks)), name, one.context });
+        at = heapNext(first, one);
     }
+}
+
+/// How many timers a panic report shows.
+const REPORT_TIMERS = 24;
+
+/// The timer after `t` in a walk of the heap under `root` (a timer's
+/// children before its later siblings), or null at the end. A first
+/// child's `prev` is its parent; any other's, the sibling before it.
+fn heapNext(root: *const Timer, t: *Timer) ?*Timer {
+    if (t.child) |c| return c;
+    var x = t;
+    while (x != root) {
+        if (x.next) |s| return s;
+        // Up to the parent: back over the siblings before it.
+        var y = x;
+        while (y.prev) |p| {
+            if (p.child == y) break;
+            y = p;
+        }
+        x = y.prev orelse return null;
+    }
+    return null;
 }
 
 /// Number of timers pending.
