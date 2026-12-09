@@ -28,6 +28,7 @@ pub fn device() blk.Device {
         .blocks = nvme.sector_count,
         .ctx = &ctx,
         .ops = &ops,
+        .model = nvme.model,
     };
 }
 

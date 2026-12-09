@@ -861,7 +861,13 @@ test "tools/mkgpt: its command line, and what it writes reads back with the kern
     try expectError(error.BadSize, mkgpt.parseArgs(&.{ "--size", "99999999999G", "x.img" }, &plan));
     try expectError(error.BadBlockSize, mkgpt.parseArgs(&.{ "--block-size", "1024", "x.img" }, &plan));
     try expectError(error.BadPartition, mkgpt.parseArgs(&.{ "x.img", "a:1" }, &plan));
-    try expectError(error.BadPartition, mkgpt.parseArgs(&.{ "x.img", "a:1:2:3" }, &plan));
+    try expectError(error.BadPartition, mkgpt.parseArgs(&.{ "x.img", "a:1:2:3" }, &plan)); // no such type
+    try expectError(error.BadPartition, mkgpt.parseArgs(&.{ "x.img", "a:1:2:esp:4" }, &plan));
+    try mkgpt.parseArgs(&.{ "x.img", "a:1:2:bios", "b:3:4:esp", "c:5:6:linux", "d:7:8:0FC63DAF-8483-4772-8E79-3D69D8477DE4" }, &plan);
+    try expect(std.mem.eql(u8, &plan.parts[0].type_guid, &gpt.BIOS_BOOT));
+    try expect(std.mem.eql(u8, &plan.parts[1].type_guid, &gpt.EFI_SYSTEM));
+    try expect(std.mem.eql(u8, &plan.parts[2].type_guid, &gpt.LINUX_DATA));
+    try expect(std.mem.eql(u8, &plan.parts[3].type_guid, &gpt.LINUX_DATA));
     try expectError(error.BadPartition, mkgpt.parseArgs(&.{ "x.img", "a:-1:2" }, &plan));
     var many: [130][]const u8 = @splat("p:100:100");
     many[0] = "x.img";

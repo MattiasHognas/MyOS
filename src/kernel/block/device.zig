@@ -119,6 +119,10 @@ pub const Device = struct {
     blocks: u64,
     ctx: *anyopaque,
     ops: *const Ops,
+    /// What the disk says it is (its model, printable ASCII), for a
+    /// person choosing among disks; empty when the driver does not know.
+    /// The driver's memory, kept for as long as the device is.
+    model: []const u8 = "",
 
     /// True if the geometry is one this layer accepts: a block size that is
     /// a power of two of at least 512 bytes. A device is checked once, when

@@ -3,9 +3,13 @@
 //! A node of the VFS whose bytes are the device's, read straight from the
 //! device (not through the page cache: a filesystem mounted on it has the
 //! cache's pages of it, and a second view of them here could show them
-//! as they were before a write). Read-only: nothing here writes a device,
-//! which a mounted filesystem would not survive; a tool that makes a
-//! filesystem writes its image on the host (`tools/`).
+//! as they were before a write). Written the same way, straight to the
+//! device, by user 0 only and only while no volume is open on it, on the
+//! disk it is a partition of, or on a partition of it (`busy`): a mounted
+//! filesystem, or the system's own image and state, would not survive a
+//! write under it, and no page of the cache is of a device that is not
+//! mounted. What `myos-install` writes a disk with; `fsync` flushes the
+//! device's cache.
 //!
 //! Its node in `/dev` (`fs/devtmpfs.zig`), by the registry's name, or
 //! one `mknod` made anywhere, opens it by its number (`byNumber`);
@@ -17,11 +21,15 @@ const vfs = @import("../vfs.zig");
 const blk = @import("device.zig");
 const registry = @import("registry.zig");
 const heap = @import("../heap.zig");
+const Partition = @import("partition.zig").Partition;
+const blockfs = @import("../fs/blockfs.zig");
 
 pub const ops: vfs.Ops = .{
     .read = read,
     .read_checked = readChecked,
     .size = size,
+    .write = write,
+    .sync = sync,
     .on_disk = true,
 };
 
@@ -103,4 +111,58 @@ fn readChecked(n: *const vfs.Node, offset: u64, buf: []u8) vfs.Error!usize {
         done += k;
     }
     return done;
+}
+
+/// Whether `d` may not be written as a whole now: a volume is open on it
+/// (mounted, the root, or laid under the root), on the disk it is a
+/// partition of, or on a partition of it. Asked when it is opened for
+/// writing (`EBUSY`), as Linux's exclusive open of a block device asks.
+pub fn busy(d: *const blk.Device) bool {
+    if (blockfs.holds(d)) return true;
+    if (Partition.diskOf(d)) |disk| return blockfs.holds(disk);
+    var it = registry.iterator();
+    while (it.next()) |one| {
+        if (Partition.diskOf(one) == d and blockfs.holds(one)) return true;
+    }
+    return false;
+}
+
+/// Any bytes of the device: whole blocks straight from `data`, the parts
+/// of blocks at either end read, changed and written back through a block
+/// of the heap. `ReadOnly` for a device that cannot be written; short at
+/// the device's end.
+fn write(n: *const vfs.Node, offset: u64, data: []const u8) vfs.Error!usize {
+    const d = of(n).?;
+    if (d.ops.write == null) return error.ReadOnly;
+    const total = bytes(d);
+    if (offset >= total or data.len == 0) return 0;
+    const want: usize = @intCast(@min(data.len, total - offset));
+    const bs: usize = d.block_size;
+    var part: ?[]u8 = null;
+    defer if (part) |p| heap.allocator.free(p);
+    var done: usize = 0;
+    while (done < want) {
+        const pos = offset + done;
+        const in: usize = @intCast(pos % bs);
+        const lba = pos / bs;
+        if (in == 0 and want - done >= bs) {
+            const count: u32 = @intCast(@min((want - done) / bs, 128));
+            d.write(lba, count, data[done..][0 .. count * bs]) catch return if (done != 0) done else error.Io;
+            done += count * bs;
+            continue;
+        }
+        if (part == null) part = heap.allocator.alloc(u8, bs) catch return if (done != 0) done else error.NoSpace;
+        d.read(lba, 1, part.?) catch return if (done != 0) done else error.Io;
+        const k = @min(want - done, bs - in);
+        @memcpy(part.?[in..][0..k], data[done..][0..k]);
+        d.write(lba, 1, part.?) catch return if (done != 0) done else error.Io;
+        done += k;
+    }
+    return done;
+}
+
+/// `fsync`: what was written is on the medium (the device's cache flushed).
+fn sync(n: *const vfs.Node, data_only: bool) vfs.Error!void {
+    _ = data_only;
+    of(n).?.flush() catch return error.Io;
 }

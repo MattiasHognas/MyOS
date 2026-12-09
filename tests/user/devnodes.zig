@@ -5,7 +5,10 @@
 //! renamed, through a link); nodes removed and made again in `/dev`,
 //! with their modes and owners changed; a node of a number no device has
 //! (`ENXIO`); who may make a node (`EPERM` for another user), and where
-//! (`EPERM` in `/dev/pts`); `/dev` mounted a second time.
+//! (`EPERM` in `/dev/pts`); `/dev` mounted a second time; a disk opened
+//! for writing through a node made outside `/dev`, refused while a
+//! partition of it or that partition is mounted (`EBUSY`; another
+//! partition may be), and to another user (`EACCES`).
 //!
 //! Its names are its process's, and are removed again. Exits with 0, or
 //! with the number of the first failing check.
@@ -88,7 +91,7 @@ fn listedType(dir: [*:0]const u8, name: []const u8) u8 {
     }
 }
 
-var names: [6][64:0]u8 = undefined;
+var names: [9][64:0]u8 = undefined;
 
 /// A name of this process's under `dir`: `<dir>/devnodes-<pid>-<what>`.
 fn own(slot: usize, dir: []const u8, what: []const u8) [*:0]const u8 {
@@ -188,6 +191,41 @@ pub fn main() noreturn {
     const seen_there = (std.fmt.bufPrintSentinel(&path_buf, "{s}/{s}", .{ std.mem.span(again), std.mem.span(seen)["/dev/".len..] }, 0) catch unreachable).ptr;
     expect(stat(seen_there) != null and lib.syscall(Sys.unlink, @intFromPtr(seen_there), 0, 0) == 0 and stat(seen) == null, 55);
     expect(lib.syscall(Sys.umount2, @intFromPtr(again), 0, 0) == 0 and lib.syscall(Sys.rmdir, @intFromPtr(again), 0, 0) == 0, 56);
+
+    // --- A disk opened for writing by a node of its own, made outside
+    // `/dev`: refused (`EBUSY`) while a partition of it is mounted, as
+    // through `/dev`'s; allowed once it is not. Nothing is written.
+    const disk = stat("/dev/nvme0n1") orelse lib.exit(70);
+    const part = stat("/dev/nvme0n1p3") orelse lib.exit(70);
+    const disk_node = own(6, "/tmp", "disk");
+    const part_node = own(7, "/tmp", "part");
+    expect(mknod(disk_node, S.IFBLK | 0o600, disk.rdev) == 0 and mknod(part_node, S.IFBLK | 0o600, part.rdev) == 0, 71);
+    const at = own(8, "/tmp", "mounted");
+    expect(lib.syscall(Sys.mkdir, @intFromPtr(at), 0o755, 0) == 0, 72);
+    const RDONLY_MOUNT = 1; // MS_RDONLY
+    expect(lib.syscall6(Sys.mount, @intFromPtr("/dev/nvme0n1p3"), @intFromPtr(at), @intFromPtr("erofs"), RDONLY_MOUNT, 0, 0) == 0, 73);
+    expect(open(disk_node, O.RDWR) == lib.err(.BUSY), 74);
+    expect(open(part_node, O.WRONLY) == lib.err(.BUSY), 75); // the mounted partition itself
+    fd = open("/dev/nvme0n1p1", O.WRONLY); // another partition: its blocks are not the volume's
+    expect(!lib.isError(fd), 82);
+    _ = lib.close(fd);
+    expect(open("/dev/nvme0n1", O.RDWR) == lib.err(.BUSY), 76);
+    fd = open(disk_node, O.RDONLY); // reading is always allowed
+    expect(!lib.isError(fd), 77);
+    _ = lib.close(fd);
+    expect(lib.syscall(Sys.umount2, @intFromPtr(at), 0, 0) == 0 and lib.syscall(Sys.rmdir, @intFromPtr(at), 0, 0) == 0, 78);
+    fd = open(disk_node, O.RDWR);
+    expect(!lib.isError(fd), 79);
+    _ = lib.close(fd);
+    const grandchild = lib.syscall(Sys.fork, 0, 0, 0);
+    if (grandchild == 0) {
+        if (lib.syscall(Sys.setuid, 1000, 0, 0) != 0) lib.exit(1);
+        lib.exit(if (open(disk_node, O.RDWR) == lib.err(.ACCES)) 0 else 2);
+    }
+    var gstatus: i32 = -1;
+    _ = lib.syscall6(Sys.wait4, grandchild, @intFromPtr(&gstatus), 0, 0, 0, 0);
+    expect(gstatus == 0, 80); // another user: `EACCES`
+    expect(lib.syscall(Sys.unlink, @intFromPtr(disk_node), 0, 0) == 0 and lib.syscall(Sys.unlink, @intFromPtr(part_node), 0, 0) == 0, 81);
 
     // --- Another user may make a FIFO, not a device's node.
     const child = lib.syscall(Sys.fork, 0, 0, 0);

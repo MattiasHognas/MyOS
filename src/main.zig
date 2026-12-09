@@ -76,6 +76,7 @@ pub const kernel = struct {
         pub const recorder = @import("kernel/block/recorder.zig");
         pub const seed = @import("kernel/block/seed.zig");
         pub const devnode = @import("kernel/block/devnode.zig");
+        pub const bootfiles = @import("kernel/block/bootfiles.zig");
     };
     /// Device numbers, and the table from them to the drivers.
     pub const devices = @import("kernel/devices.zig");
@@ -634,6 +635,11 @@ noinline fn initRest() void {
     // Debian's first tree, if the boot loader brought it (`block/seed.zig`):
     // after the disks, so their numbers are what they are without it.
     if (findModule("seed.tar")) |s| kernel.block.seed.register(s);
+    // What the machine was started with, for the installer, and the
+    // system's image when the boot loader brought it (`block/bootfiles.zig`).
+    if (exec_file.response) |r| kernel.block.bootfiles.register("boot-kernel", @as([*]const u8, @ptrFromInt(r.executable_file.address))[0..r.executable_file.size]);
+    kernel.block.bootfiles.register("boot-initrd", initrd_image);
+    if (findModule("system.erofs")) |s| kernel.block.bootfiles.register("boot-image", s);
 
     kernel.names.init(); // paths walked through the cache of names, from the first mount on
     vfs.mountRoot(tarfs.init(initrd_image));

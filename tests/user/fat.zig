@@ -126,7 +126,8 @@ fn listing(fd: u64) []const u8 {
 /// `stat` and `fstat` say so, with a number each of its own; a listing of
 /// `/dev` has them; one opens to be read, at any offset (the FAT32
 /// partition's boot sector ends in 55 AA, and says "FAT32" where FAT32
-/// says it), and says how large it is; none opens to be written; a name
+/// says it), and says how large it is; a descriptor opened to be read is
+/// not written through; a name
 /// no device has is not there.
 fn blockDevices() void {
     const disk = stat("/dev/nvme0n1") orelse lib.exit(90);
@@ -139,7 +140,11 @@ fn blockDevices() void {
     const all = listing(dev);
     _ = lib.close(dev);
     expect(std.mem.indexOf(u8, all, "nvme0n1:b") != null and std.mem.indexOf(u8, all, "nvme0n1p2:b") != null and std.mem.indexOf(u8, all, "null:c") != null, 96);
-    expect(open("/dev/nvme0n1p2", abi.O.RDWR) == lib.err(.ACCES) and open("/dev/nvme0n1p2", abi.O.WRONLY) == lib.err(.ACCES), 97);
+    // User 0 may open it to be written while nothing is mounted on it or
+    // its disk (`/test/devnodes` has the refusals); nothing is written.
+    const to_write = open("/dev/nvme0n1p2", abi.O.RDWR);
+    expect(!lib.isError(to_write), 97);
+    _ = lib.close(to_write);
     const fd = open("/dev/nvme0n1p2", abi.O.RDONLY);
     expect(!lib.isError(fd), 98);
     var st: abi.Stat = undefined;

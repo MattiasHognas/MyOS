@@ -133,6 +133,59 @@ left).
 The test kernel runs the test scenario QEMU asked for instead
 ([testing](testing.md)).
 
+### The ISO MyOS is installed from, and the installed disk
+
+`os-install.iso`, which every build makes beside its ISO, carries one copy
+of the system. Limine loads three things into memory: the kernel, an initrd
+that holds only the drivers (`/drivers/*.elf`, which the kernel loads
+before any disk is mounted), and the system's image itself
+(`system.erofs`, the EROFS image `tools/mkerofs` makes of the tree).
+The kernel offers each as a read-only block device
+(`src/kernel/block/bootfiles.zig`): `/dev/boot-kernel`,
+`/dev/boot-initrd` and `/dev/boot-image`. The command line is
+`root=boot-image`, so the root is the image in memory, with `/tmp` in
+memory beside it. No `state=` and no disk is named, so nothing on a disk
+of the machine is mounted or written unless asked.
+
+A release ISO does not have this form yet: it boots from its initrd, the
+whole tree in it, and cannot install (`myos-install` finds no
+`/dev/boot-image` to copy). It takes this form when `tools/add-glibc`,
+which adds the C library to that initrd, is retired (PROG-10 in
+[todo](todo.md)). A release build writes `os-install.iso` beside the
+release ISO, so the form is built in release mode too; it is not
+published.
+
+From its prompt, `myos-install` (`app/bin/myos-install.zig`, its layout
+in `app/disk_layout.zig`) installs MyOS onto a whole NVMe disk:
+
+| Partition | Label | Size | Holds |
+| --- | --- | --- | --- |
+| 1 | `bios-boot` | 1 MiB | Limine's second stage for a BIOS (GPT's BIOS boot partition type) |
+| 2 | `esp` | 256 MiB | FAT32, the EFI system partition: `EFI/BOOT/BOOTX64.EFI`, `boot/kernel.elf`, `boot/initrd.tar` (the drivers), `boot/limine/limine-bios.sys` and `boot/limine/limine.conf` |
+| 3 | `root-a` | 1 GiB | The system's image (EROFS), copied byte for byte from `/dev/boot-image` |
+| 4 | `root-b` | 1 GiB | Empty: the next image's place (FS-3) |
+| 5 | `state` | the rest | myfs, laid over the whole tree ([filesystem](filesystem.md#the-state-over-the-whole-tree)) |
+
+Each partition starts on a whole MiB. Block 0 holds Limine's first stage
+for a BIOS over the protective MBR. Its bytes, and the second stage's, come from
+the pinned `limine bios-install` at build time
+(`/usr/lib/myos/boot/limine-bios-hdd.bin`). `limine.conf` boots with
+`root=LABEL=root-a state=LABEL=state`, so the disk's name does not
+matter. The installer makes the table with the kernel's own GPT writer
+(`src/kernel/block/gpt.zig`), the ESP with `tools/mkfat`'s module and the
+state with `tools/mkfs-myfs`'s, and reads back what it wrote before it
+says it is done.
+
+A block device opened for writing is the kernel's to refuse: only user 0
+may, and never while the device, its disk or any partition of it is
+mounted, the root, or a layer of it (`EBUSY`, `devnode.busy` in
+`src/kernel/block/devnode.zig`). So the installer run from an installed
+system refuses the disk it runs from. It also lists disks only, never
+picks one by default, shows what is on the chosen one, and asks for the
+disk's name typed back (`--disk NAME --yes-erase` for scripts and tests).
+The disks' sizes and models come from `BLKGETSIZE64`, `BLKSSZGET` and
+`/sys/block/<disk>/device/model`.
+
 The initrd is a tar archive built by `scripts/build.sh`: MyOS's programs in
 `/usr/bin` (`/bin` is a link to it) and `init` in `/usr/lib/myos`,
 `/etc/motd`, and `/test/*`
@@ -409,7 +462,9 @@ FAT32 and devpts answer `EPERM`, as Linux's do, and the image and EROFS
 machine is three filesystems of its own, mounted at boot like `/dev`:
 proc at `/proc` (`fs/proc.zig`), sysfs at `/sys` and cgroup2 at
 `/sys/fs/cgroup` (`fs/sysfs.zig`, one implementation over the tree
-`procfs.sys_tree` describes), each with the device and `statfs` magic
+`procfs.sys_tree` describes, with the disks of the block registry in
+`/sys/block`: each a directory with its `size` and `device/model`, no
+partitions), each with the device and `statfs` magic
 Linux's has (0:20 and 0x9fa0, 0:21 and 0x62656572, 0:22 and 0x63677270)
 wherever it is mounted, so `mount -t proc` puts `/proc` into a tree a
 process enters with `chroot`. Nothing of them is kept in the cache of
@@ -487,6 +542,7 @@ finds the layout it has.
 | `/usr/lib/myos/init` | MyOS's `init`, which the kernel starts by this path (no package of Debian's has it); `/sbin/init` and `/usr/bin/init` are links to it |
 | `/usr/lib/myos/seed` | MyOS's `seed`, which `init` runs to unpack Debian's first tree at the first boot ([boot](#boot)) |
 | `/usr/lib/myos/userland` | MyOS's `userland`, which brings Debian's tree from Debian's archive at the prompt (`userland install debian`); `/usr/bin/userland` is a link to it ([boot](#boot)) |
+| `/usr/lib/myos/boot` | Limine's files that `myos-install` puts on a disk (`BOOTX64.EFI`, `limine-bios.sys`, `limine-bios-hdd.bin`) |
 | `/var/lib/myos/seeded` | In Debian's tree: written once the seed is unpacked and on the disk; a boot that finds it unpacks nothing |
 | `/var/lib/myos/userlands/<name>` | On the state volume, seen with no userland laid over the root: a userland's tree ([boot](#boot)) |
 | `/var/lib/myos/userland` | On the state volume, the same: a link to `userlands/<name>`, the userland laid over the root at boot |
@@ -501,7 +557,7 @@ finds the layout it has.
 | `/mnt`, `/media` | Other disks |
 | `/proc`, `/sys`, `/sys/fs/cgroup` | Made by the kernel: filesystems of its own, mountable anywhere (`fs/proc.zig`, `fs/sysfs.zig`, `procfs.zig`; [the kernel's own filesystems](#subsystems)) |
 | `/dev`, `/dev/pts` | Device nodes, filesystems of the kernel's in memory (`fs/devtmpfs.zig`, `fs/devpts.zig`; [device nodes](#subsystems)) |
-| `/boot` | The kernel and the boot loader, on the ISO |
+| `/boot` | The kernel and the boot loader, on the ISO; on an installed disk they are on the EFI system partition, which is not mounted |
 | `/test`, `/fixtures` | Test images only: MyOS's test programs, and programs built for Linux by `tests/fixtures/build.sh` |
 
 glibc is in development and test images (`scripts/fetch-sysroot.sh`), not

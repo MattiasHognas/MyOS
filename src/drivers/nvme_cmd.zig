@@ -261,7 +261,17 @@ pub const Controller = struct {
     volatile_cache: bool,
     /// Number of namespaces (NN).
     namespaces: u32,
+    /// The model number (MN), ASCII padded with spaces, as the
+    /// controller gives it (`modelText` trims it).
+    model: [40]u8,
 };
+
+/// The model number `mn` without the spaces it is padded with, every byte
+/// that is not printable ASCII made a '?' in `buf`: what is shown of it.
+pub fn modelText(mn: *const [40]u8, buf: *[40]u8) []const u8 {
+    for (mn, buf) |c, *o| o.* = if (c >= 0x20 and c < 0x7F) c else '?';
+    return std.mem.trim(u8, buf, " ");
+}
 
 /// The largest transfer the driver makes in one command: what one page
 /// of PRP list can describe (512 entries, after the page PRP1 points at)
@@ -309,6 +319,7 @@ pub fn parseController(id: *const [4096]u8) IdentifyError!Controller {
         .max_transfer = maxTransfer(id[77]),
         .volatile_cache = id[525] & 1 != 0,
         .namespaces = nn,
+        .model = id[24..64].*,
     };
 }
 

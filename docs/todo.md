@@ -19,7 +19,6 @@ needed*.
 - A file is an object, not its path (FS-52, FS-80), with Debian's first tree made beside it (PROG-9)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt, and taken away again (PROG-19, PROG-20)
-- MyOS installed onto a disk (PROG-12)
 - The ISO: MyOS alone (PROG-10)
 - **Version 0.2: MyOS installs onto a disk, Debian installs from its prompt, and Debian's packages install and run.** `VERSION` goes to `0.2` with the commit that finishes PROG-10.
 - What a Debian userland makes dear: a library's pages shared, installs as fast as on ext4, and names and listings as fast (IO-9, FS-7, FS-2, FS-54, FS-55, FS-56, FS-57, FS-58)
@@ -403,7 +402,9 @@ Next free id: FS-98
   `apt` (PROG-1), whether a new image comes the same way (a package of
   MyOS's own whose install writes the other partition) or by an updater
   of its own.
-  - *Needs* PROG-12 (the partitions made on a person's disk). *Done
+  - The partitions are there: `myos-install` makes `root-a` (written)
+    and `root-b` (empty, its first MiB zeroed), and the installed
+    command line names `root-a` by label. *Done
     when*: a QEMU case updates a running system, restarts into the new
     image, and after an update cut short or an image that does not boot
     comes up in the old one.
@@ -488,6 +489,39 @@ Next free id: FS-98
 
 *When needed*
 
+- [ ] **FS-63 A disk's partitions read again while it runs (`BLKRRPART`)**:
+  the kernel reads a disk's table once, at boot. After `myos-install`
+  writes a new one, `/dev/nvme0n1p1` and the rest are those of the old
+  table (or none) until a restart, which is all the installer needs.
+  `fdisk` and `parted` ask for `BLKRRPART` and get `ENOTTY`. The
+  registry never takes a device away, so this needs partition devices
+  that can go, refused while open or mounted (`EBUSY`, as Linux).
+  - *Done when*: a table written from MyOS's prompt shows its
+    partitions in `/dev` without a restart, and a mounted partition's
+    disk refuses it.
+- [ ] **FS-64 `lsblk` shows the disks and their partitions**:
+  `/sys/block` lists the disks, each with its `size` and
+  `device/model`, which is what `myos-install` reads. `lsblk` wants
+  more of Linux's layout: a disk's `dev` (its number), its partitions
+  as directories of its own (`nvme0n1/nvme0n1p1` with `dev`, `size`,
+  `start`, `partition`), `ro` and `removable`, and `/sys/dev/block`
+  with a link for each number. What else it reads is found by running
+  it.
+  - *Done when*: `lsblk` from Debian shows the disks and their
+    partitions, with their sizes.
+- [ ] **FS-65 A block device held by its writer**: the check runs one
+  way only. A device opened for writing is refused while it, its disk
+  or one of its partitions is mounted (`EBUSY`, `devnode.busy`), but
+  once `myos-install` has a disk open for writing, nothing stops a
+  mount of one of its partitions under it. Linux's answer is
+  `O_EXCL` on a block device: held exclusively, refused to `mount` and
+  to another `O_EXCL` open while held. Here: a count of writers on
+  the device (and through it on its disk and partitions) that `mount`
+  and `sysdisk` check, given back at the last close; `myos-install`
+  opens with `O_EXCL`.
+  - *Done when*: a kernel case opens a disk for writing, a mount of
+    its partition is `EBUSY` until it is closed, and a second
+    `O_EXCL` open is `EBUSY`.
 - [ ] **FS-49 What `stat` says, the rest**: `/proc/<pid>/maps` gives
   `00:00 0` for a mapped file's device and inode where Linux gives them;
   an open file of `/proc` has the number `stat` of
@@ -1321,7 +1355,7 @@ Next free id: PROG-32
     unpacked, `libc6` too.
   - Decided 2026-12-08: the seed reaches the
     kernel as a module the boot loader puts in memory, as the image
-    does (read from the medium once HW-8 is there: a task then); it is
+    does (read from the medium once HW-8 is there: HW-13); it is
     a plain tar archive, not compressed, which the image's own program
     unpacks with the reader the kernel's `fs/tar.zig` already is
     (owners, modes, links and times kept); and CI makes it, on its
@@ -1524,11 +1558,35 @@ Next free id: PROG-32
     installs again.
 - [ ] **PROG-10 The ISO: MyOS alone**: the image by itself as the ISO the
   release makes, nothing of Debian's on it. It boots to MyOS's prompt,
-  from where MyOS is installed onto a disk (PROG-12) and Debian is
+  from where MyOS is installed onto a disk (`myos-install`) and Debian is
   brought in (PROG-19), and the rest with `apt`.
   - Decided 2026-12-08, in place of 2026-12-07's two ISOs that differ
     in the seed alone ([decisions](decisions.md)).
-  - *Needs* PROG-19, PROG-12. *Done when*: CI builds it with each
+  - Where it stands: the form MyOS is installed from exists and is
+    tested as `os-install.iso`, which every build makes (a release
+    build too, beside the release ISO, unpublished) and the `install`
+    scenario boots: its root is the image itself, a boot module in
+    memory (`root=boot-image`), the initrd only the drivers, and no
+    `root=` or `state=` of a disk on its command line, so it never
+    takes a disk's partitions as its own. The release ISO is not that
+    form yet: it boots from its initrd, the whole tree in it, because
+    `tools/add-glibc` adds the C library to that initrd, and it cannot
+    install.
+  - The release ISO takes the install form, with no `root=` or
+    `state=` of a disk on its command line, in the change that retires
+    add-glibc: its script and `fetch.sh`, `packages.txt`, `test.sh`,
+    the CI job `add-glibc`, the release's
+    `myos-<version>-add-glibc.tar.gz` and what the release notes and
+    the docs say of it; a release build's second file `os-install.iso`
+    goes then.
+    That change waits for PROG-19's `dpkg` step and a dynamically
+    linked program running on the installed Debian, which is where
+    the C library then comes from. Until then add-glibc stays as it
+    is and nothing new is built for it.
+  - What is left after that is the rest of *Done when*: Debian from
+    its prompt and `apt` on the installed disk, in one case on that
+    very file, and saying that it runs from memory.
+  - *Needs* PROG-19. *Done when*: CI builds it with each
     release, a QEMU case boots that very file with an empty disk and
     the network, installs MyOS onto the disk, restarts without the
     ISO, installs Debian from the prompt, installs a package with
@@ -1543,33 +1601,34 @@ Next free id: PROG-32
   the desktop is `apt install` after PROG-19.) In a live session the seed is mounted read-only as an
   EROFS image compressed with LZ4 under the changes, which are kept in
   memory (one more of the overlay's layers), and is copied to the state volume only when
-  MyOS is installed (PROG-12).
-  - *Needs* DESK-6, DESK-9, PROG-12. *Done when*: the ISO
+  MyOS is installed (`myos-install`).
+  - *Needs* DESK-6, DESK-9. *Done when*: the ISO
     boots in QEMU to the compositor with a terminal in it with no disk
     at all, a program is installed with `apt` in that session, and
     installed to a disk it comes up the same after a restart; its size
     and the memory a live session takes are written down.
-- [ ] **PROG-12 MyOS installed onto a disk from the ISO**: a program of the
-  image's that makes the partitions on a person's disk (the boot
-  loader's, the image's twice for A and B, the state's), writes the
-  image and the boot loader, makes the state volume, and leaves a
-  machine that starts without the ISO, at MyOS's prompt (a userland
-  is PROG-19's, after).
-  Nothing does this today: the disk the tests boot is made on the build
-  host.
-  - Decided 2026-12-07: planned, with HW-8. Changed 2026-12-08: before
-    the ISO (PROG-10), which is an installer first, onto the disks
-    MyOS has drivers for (NVMe, virtio); HW-8 widens it after.
-  - To decide here: what it asks the person (which disk, and that it
-    is emptied) and how it is kept from the wrong disk; whether it can
-    leave another system's partitions alone.
-  - *Done when*: a
-    QEMU case boots the ISO with an empty disk, installs, restarts
-    without the ISO into the installed system under UEFI and under
-    BIOS, and a second disk in the machine is untouched.
 
 *When needed*
 
+- [ ] **PROG-22 MyOS installed beside another system**: `myos-install`
+  takes a whole disk and erases it. Beside Windows or Linux it would
+  have to find free space (or shrink nothing, and refuse), add its
+  partitions to the table that is there, use the EFI system partition
+  that is there (Limine in a directory of its own, the other system's
+  files left alone) and have the firmware's boot menu offer both.
+  - *Done when*: a QEMU case installs onto a disk with another
+    system's partitions and free space, both still boot, and nothing
+    outside MyOS's partitions and its directory on the ESP changed (bytes
+    compared).
+- [ ] **PROG-23 A boot entry in the firmware (`efibootmgr`)**: the
+  installed disk starts under UEFI through the fallback path
+  (`EFI/BOOT/BOOTX64.EFI`), which every firmware tries for a disk with
+  no entry of its own. A machine with several systems wants its own
+  entry, named MyOS: EFI variables, read and written through
+  `efivarfs`, which the kernel does not have.
+  - *Needs* PROG-22 (where the fallback path is another system's).
+    *Done when*: the installer adds an entry, OVMF boots it in a QEMU
+    case, and `efibootmgr` from Debian lists it.
 - [ ] **PROG-21 A second userland to install**: another distribution's
   smallest tree beside Debian's as something `install` knows (Arch's
   through `pacman`, Alpine's through `apk` on musl), each its own
@@ -1636,7 +1695,7 @@ Next free id: PROG-32
 
 ## Hardware and platform
 
-Next free id: HW-12
+Next free id: HW-14
 
 *Planned* (the first boot on a real machine; decided 2026-12-01)
 
@@ -1689,14 +1748,35 @@ Next free id: HW-12
   NVMe is the only storage driver. Both under the block interface NVMe
   is under, each a binary of its own through the driver interface.
   - Decided 2026-12-07: planned. People's machines have SATA disks,
-    and an ISO is started from a USB stick, which MyOS must read to
-    install from it (PROG-12).
+    and an ISO is written to a USB stick; `myos-install` writes NVMe
+    disks only until this is there. (It does not read the stick: the
+    image comes from the boot loader's modules in memory, HW-13.)
   - *Done when*: the storage cases pass on QEMU's AHCI disk and on its
     USB stick as they do on NVMe, MyOS installs onto the one from the
     other, and a disk pulled out while in use gives `EIO`, not a hang.
 
 *When needed*
 
+- [ ] **HW-12 Several NVMe controllers, and namespaces past the first**:
+  the driver takes the first controller it finds and its namespace 1.
+  A second controller is left unused, with a warning (it would have
+  started the same driver state again). A machine with two NVMe
+  disks sees one, and `myos-install` can only use that one. Each
+  controller its own state, its disks `nvme1n1` and on, and each
+  active namespace a disk of its own (`nvme0n2`).
+  - *Done when*: a QEMU case with two controllers, one of them with
+    two namespaces, shows three disks, each read and written alone,
+    and `myos-install` installs onto the second controller's disk
+    while the first's bytes stay as they were.
+- [ ] **HW-13 The ISO read from its medium**: there is no driver for a
+  CD (AHCI's ATAPI) or a USB stick, so the ISO's own files are not seen
+  once MyOS is up. Nothing needs them: Limine puts the kernel, the
+  drivers and the system's image in memory as modules (`/dev/boot-*`),
+  which `myos-install` copies from, at the cost of the image's size in
+  memory (200 MiB now). Needed when an image is too large for that,
+  or a live session keeps much more on the medium (PROG-11).
+  - *Needs* HW-8. *Done when*: the ISO's image is mounted from the CD
+    or stick it was started from, and `myos-install` copies from there.
 - [ ] **HW-4 virtio-net and NVMe as binaries of their own**: both are read
   by the in-kernel tests (`tests/kernel/helpers.zig`: statistics, the
   receive thread, the held doorbell), so the driver interface needs a
@@ -1739,7 +1819,7 @@ Next free id: HW-12
 
 ## Testing, CI and observability
 
-Next free id: TEST-9
+Next free id: TEST-10
 
 *When needed*
 
@@ -1765,6 +1845,13 @@ Next free id: TEST-9
 - [ ] **TEST-5 The ASP.NET Core case run twice and its memory compared**, as the
   other server cases are, once the .NET runtime starts faster under
   emulation or the watchdog is per case.
+- [ ] **TEST-9 The test image not held whole in memory**: the test
+  kernel's image, with its fixtures (the .NET programs most of it), is
+  208 MiB that the boot loader puts in memory, so the test machine has
+  512 MiB (384 until 2026-12-09, 256 before that) and each fixture
+  added takes from every case's room. The fixtures on the test disk, or
+  the image as an EROFS volume read from the ISO, so that the machine's
+  memory is what the cases need.
 - [ ] **TEST-6 CPU and memory usage statistics, scheduler tracing and kernel
   profiling** beyond `/proc/syscalls`, `/proc/lockstat`, `schedstat` and
   the `-Dbench` profiler.

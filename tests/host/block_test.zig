@@ -261,6 +261,15 @@ test "a device of 4096-byte blocks" {
     try expectError(error.BadBuffer, d.read(0, 1, scratch[0..512]));
 }
 
+test "a partition's device knows its disk; a disk is no partition" {
+    var f = Fake.init(&disk_bytes, 512);
+    const disk = f.device();
+    var p = try Partition.init(&disk, 10, 20);
+    const d = p.device("fake0p1");
+    try expect(Partition.diskOf(&d) == &disk);
+    try expect(Partition.diskOf(&disk) == null);
+}
+
 test "a partition is a window of its disk, refused past its end" {
     var f = Fake.init(&disk_bytes, 512);
     const disk = f.device();

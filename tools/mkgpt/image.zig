@@ -15,10 +15,12 @@ const gpt = block.gpt;
 
 /// The usage line, for a command line that is not one.
 pub const usage =
-    \\usage: mkgpt [--size <bytes>[K|M|G]] [--block-size 512|4096] [--mark] <image> <name>:<first>:<last>...
+    \\usage: mkgpt [--size <bytes>[K|M|G]] [--block-size 512|4096] [--mark] <image> <name>:<first>:<last>[:<type>]...
     \\  Writes a GPT onto <image>: a protective MBR, both headers and both entry
-    \\  arrays, with a partition of type "Linux filesystem data" for each
-    \\  <name>:<first>:<last> (blocks, inclusive; the first is partition 1).
+    \\  arrays, with a partition for each <name>:<first>:<last> (blocks,
+    \\  inclusive; the first is partition 1) of the type <type>: linux ("Linux
+    \\  filesystem data", the default), esp, bios (a BIOS boot partition) or
+    \\  a GUID.
     \\  --size        make the image, of that many bytes (else it must exist)
     \\  --block-size  the disk's block size (default 512)
     \\  --mark        write a line into the first and the last block of each
@@ -33,6 +35,7 @@ pub const Spec = struct {
     name: []const u8,
     first: u64,
     last: u64,
+    type_guid: gpt.Guid = gpt.LINUX_DATA,
 };
 
 /// A command line, read.
@@ -110,14 +113,23 @@ pub fn parseSize(text: []const u8) ?u64 {
     return bytes;
 }
 
-/// `<name>:<first>:<last>`, or null.
+/// `<name>:<first>:<last>[:<type>]`, or null. The type is `linux` (the
+/// default), `esp`, `bios` or a GUID.
 pub fn parseSpec(arg: []const u8) ?Spec {
     var it = std.mem.splitScalar(u8, arg, ':');
     const name = it.next().?;
     const first = std.fmt.parseInt(u64, it.next() orelse return null, 0) catch return null;
     const last = std.fmt.parseInt(u64, it.next() orelse return null, 0) catch return null;
+    const type_guid: gpt.Guid = if (it.next()) |t| typeOf(t) orelse return null else gpt.LINUX_DATA;
     if (it.next() != null) return null;
-    return .{ .name = name, .first = first, .last = last };
+    return .{ .name = name, .first = first, .last = last, .type_guid = type_guid };
+}
+
+fn typeOf(text: []const u8) ?gpt.Guid {
+    if (std.mem.eql(u8, text, "linux")) return gpt.LINUX_DATA;
+    if (std.mem.eql(u8, text, "esp")) return gpt.EFI_SYSTEM;
+    if (std.mem.eql(u8, text, "bios")) return gpt.BIOS_BOOT;
+    return gpt.parseGuid(text);
 }
 
 /// A GUID from `seed` and `what`, marked as a random (version 4) one.
@@ -152,7 +164,7 @@ pub fn make(disk: *const block.Device, scratch: []u8, table: *gpt.Table, specs: 
     for (specs, 0..) |s, i| {
         var what: [64]u8 = undefined;
         const key = std.fmt.bufPrint(&what, "{d}:{d}:{d}", .{ i, s.first, s.last }) catch unreachable;
-        parts[i] = .{ .unique_guid = madeGuid(seed, key), .first_lba = s.first, .last_lba = s.last, .name = s.name };
+        parts[i] = .{ .type_guid = s.type_guid, .unique_guid = madeGuid(seed, key), .first_lba = s.first, .last_lba = s.last, .name = s.name };
     }
     try gpt.write(disk, scratch, madeGuid(seed, "disk"), parts[0..specs.len]);
     if (mark) {

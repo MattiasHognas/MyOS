@@ -166,6 +166,18 @@ test "Identify Controller" {
     try expectError(error.NoNamespace, nc.parseController(&id));
 }
 
+test "Identify Controller: the model number, trimmed and printable" {
+    var id = controllerData();
+    @memset(id[24..64], ' ');
+    @memcpy(id[24..][0..14], "QEMU NVMe Ctrl");
+    const c = try nc.parseController(&id);
+    var buf: [40]u8 = undefined;
+    try std.testing.expectEqualStrings("QEMU NVMe Ctrl", nc.modelText(&c.model, &buf));
+    id[24] = 0x1B; // an escape sequence's first byte
+    const d = try nc.parseController(&id);
+    try std.testing.expectEqualStrings("?EMU NVMe Ctrl", nc.modelText(&d.model, &buf));
+}
+
 /// Identify Namespace data: `blocks` blocks, formats `formats` (each
 /// metadata size and LBADS), the one in use `index`.
 fn namespaceData(blocks: u64, formats: []const [2]u16, index: u8) [4096]u8 {

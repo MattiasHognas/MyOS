@@ -1171,6 +1171,48 @@ fn walk(v: *fat32.Volume, dir: u32, depth: usize, budget: *usize) fat32.Error!vo
     }
 }
 
+/// A file's bytes made as they are asked for (`mkfat.Source`): the
+/// pattern byte of each offset, and how often they were asked for.
+const Streamed = struct {
+    calls: usize = 0,
+
+    fn read(ctx: *anyopaque, offset: u64, buf: []u8) error{Io}!void {
+        const s: *Streamed = @ptrCast(@alignCast(ctx));
+        s.calls += 1;
+        for (buf, 0..) |*b, i| b.* = mkfat.patternByte(offset + i);
+    }
+
+    fn fail(_: *anyopaque, _: u64, _: []u8) error{Io}!void {
+        return error.Io;
+    }
+};
+
+test "mkfat: a file read from a source as it is written, of sizes on and off a cluster" {
+    for ([_]u64{ 0, 1, 4096, 300 * 1024 + 7, 1024 * 1024 }) |size| {
+        var s: Streamed = .{};
+        const files = [_]Node{
+            .{ .name = "big.bin", .source = .{ .len = size, .ctx = &s, .read = Streamed.read } },
+            .{ .name = "small.txt", .data = "beside it\n" },
+        };
+        const tree = [_]Node{.{ .name = "boot", .children = &files }};
+        const img = try Image.make(40 * MIB, 512, &tree, .{});
+        defer img.deinit();
+        _ = try img.open();
+        const got = try img.contents("/boot/big.bin", 5000);
+        defer gpa.free(got);
+        try expectEqual(size, got.len);
+        for (got, 0..) |b, i| try expectEqual(mkfat.patternByte(i), b);
+        if (size > 256 * 1024) try expect(s.calls > 1); // read in pieces
+        const small = try img.contents("/boot/small.txt", 64);
+        defer gpa.free(small);
+        try expectEqualSlices(u8, "beside it\n", small);
+    }
+    // A source that fails: an error, not a volume that lies.
+    var x: Streamed = .{};
+    const bad = [_]Node{.{ .name = "x", .source = .{ .len = 10, .ctx = &x, .read = Streamed.fail } }};
+    try expectError(error.Io, Image.make(40 * MIB, 512, &bad, .{}));
+}
+
 test "mkfat: the same tree and options make the same bytes; its command line" {
     var a = Sparse.init(40 * MIB, 512);
     defer a.deinit();

@@ -86,6 +86,18 @@
 #          restart, with what was installed there (session-apt-reboot.txt).
 #          With KVM where /dev/kvm can be used. MYOS_APT_TIMEOUT is a
 #          boot's limit in seconds (1800). Skipped where there is no seed
+#   install  MyOS installed onto a disk: the ISO it is installed from
+#          (zig-out/test/os-install.iso: its root the image in memory)
+#          booted with an empty disk and another on a second NVMe
+#          controller; `myos-install` onto the empty one
+#          (tests/shell/session-install.txt); then that disk alone,
+#          without the ISO, under a BIOS (session-installed.txt: the image
+#          is the root, the state over it, and the installer refuses the
+#          disk it runs from) and under UEFI where OVMF's firmware is found
+#          (session-installed-uefi.txt: what the BIOS boot wrote is
+#          there). The table is checked with sfdisk, the EFI system
+#          partition with fsck.fat and the state with fsck-myfs where the
+#          host has them, and the other disk must not have changed a byte
 #   reboot  the reboot command ends the machine: the filesystems are
 #          synced and unmounted and the network's lease given back before
 #          the firmware ends it (QEMU runs with -no-reboot, so a reset
@@ -139,7 +151,7 @@ out="zig-out/test"
 # sets them for each: the seed scenario has an image and more memory of
 # its own).
 iso="$out/os.iso"
-mem=384M
+mem=512M
 
 # The seed scenario's disk (1 GiB): one partition "state", blocks 2048
 # to 2095103 of 512 bytes, an empty myfs volume.
@@ -261,8 +273,9 @@ fi
 uefi="${MYOS_UEFI:-0}"
 ovmf_code=""
 ovmf_vars=""
-if [[ "$uefi" == 1 || "$uefi" == true ]]; then
-    uefi=1
+# Set ovmf_code and ovmf_vars to OVMF's two images, where they are found;
+# true if both are.
+find_ovmf() {
     ovmf_code="${MYOS_OVMF_CODE:-}"
     ovmf_vars="${MYOS_OVMF_VARS:-}"
     if [[ -z "$ovmf_code" ]]; then
@@ -282,7 +295,11 @@ if [[ "$uefi" == 1 || "$uefi" == true ]]; then
         esac
         [[ -n "$ovmf_vars" && -f "$ovmf_vars" ]] || ovmf_vars=""
     fi
-    if [[ -z "$ovmf_code" || -z "$ovmf_vars" ]]; then
+    [[ -n "$ovmf_code" && -n "$ovmf_vars" ]]
+}
+if [[ "$uefi" == 1 || "$uefi" == true ]]; then
+    uefi=1
+    if ! find_ovmf; then
         echo "MYOS_UEFI is set, but no OVMF firmware was found: install the ovmf package, or name the two images with MYOS_OVMF_CODE and MYOS_OVMF_VARS" >&2
         exit 1
     fi
@@ -433,10 +450,12 @@ type_session() {
 }
 
 # The QEMU of `boot`, with its variables.
-# (384 MiB: the test image with its fixtures leaves about 87 MiB free of
+# (384 MiB first: the test image with its fixtures leaves about 87 MiB free of
 # 256, and the largest program of the tests, the ASP.NET Core API,
 # brought that down to 9 or 10: one job in CI ran out. The kernel test
-# of that program prints how low it got.)
+# of that program prints how low it got. 512 MiB since 2026-12-09: the
+# image had grown to 208 MiB, which left 108 free of 384 at boot and 2
+# or 3 at the lowest, and the SMP suite under UEFI ran out.)
 # (The network is IPv4 only: MyOS has no IPv6 yet, and QEMU's would send
 # router advertisements nobody asked for into tests that time things.)
 run_qemu() {
@@ -453,6 +472,74 @@ run_qemu() {
         -fw_cfg name=opt/myos/scenario,string="$told" \
         "${peer_args[@]}" "${scenario_args[@]}" "${extra[@]}" \
         >"$raw" 2>&1
+}
+
+# The install scenario's disks: the empty one MyOS is installed onto
+# (4 GiB, sparse: `myos-install` wants 3.3 GiB at least), and another, of
+# marked bytes, on a second NVMe controller, which nothing may change.
+install_disk="$out/install/target.img"
+install_other="$out/install/other.img"
+
+# One boot of the install scenario, named $1 (its log in $out/$1), under
+# the firmware $2 (bios or uefi), the session $3 typed, from the ISO $4
+# (none: from the install disk, first in the boot order). Leaves the
+# QEMU exit status in $status and the log in $log.
+install_boot() {
+    local name="$1" firmware="$2" session="$3" from="${4:-}"
+    local dir="$out/$name"
+    mkdir -p "$dir"
+    local raw="$dir/serial.log"
+    log="$dir/serial-clean.log"
+    local -a fw=() media=()
+    local boot_index=",bootindex=1"
+    if [[ "$firmware" == uefi ]]; then
+        cp "$ovmf_vars" "$dir/ovmf-vars.fd"
+        fw=(-drive "if=pflash,format=raw,readonly=on,file=$ovmf_code"
+            -drive "if=pflash,format=raw,file=$dir/ovmf-vars.fd")
+    fi
+    if [[ -n "$from" ]]; then
+        media=(-cdrom "$from" -boot d)
+        boot_index=""
+    fi
+    set +e
+    type_session "$session" "$raw" |
+        timeout --foreground "${timeout_s}s" qemu-system-x86_64 \
+            -machine q35 -cpu max -smp 2 -m 1G \
+            "${media[@]}" "${fw[@]}" \
+            -display none -monitor none -serial stdio -no-reboot \
+            -drive file="$install_disk",if=none,id=target,format=raw \
+            -device "nvme,serial=myos-target,drive=target$boot_index" \
+            -drive file="$install_other",if=none,id=other,format=raw \
+            -device nvme,serial=myos-other,drive=other \
+            -netdev "user,id=net0,ipv6=off" -device virtio-net-pci,netdev=net0 \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+            -fw_cfg name=opt/myos/scenario,string=system \
+            "${extra[@]}" >"$raw" 2>&1
+    local codes=("${PIPESTATUS[@]}")
+    status=${codes[1]}
+    set -e
+    tr -d '\r' <"$raw" | sed -E 's/\x1b\[[0-9;?]*[a-zA-Z]//g' >"$log"
+}
+
+# The install scenario: the ISO MyOS is installed from, booted with an
+# empty disk and another; `myos-install` onto the empty one; then that
+# disk alone booted, without the ISO, under a BIOS and under UEFI.
+boot_install() {
+    mkdir -p "$out/install"
+    rm -f "$install_disk" "$install_other" "$out/install/"*.status
+    truncate -s 4G "$install_disk"
+    zig-out/bin/mkgpt --size 64M --mark "$install_other" other:2048:131038 >/dev/null
+    sha256sum "$install_other" | cut -d' ' -f1 >"$out/install/other.sum"
+    local first=bios
+    ((uefi)) && first=uefi
+    install_boot install "$first" tests/shell/session-install.txt "$out/os-install.iso"
+    echo "$status" >"$out/install/install.status"
+    install_boot install_bios bios tests/shell/session-installed.txt
+    echo "$status" >"$out/install/install_bios.status"
+    if [[ -n "$ovmf_code" ]] || find_ovmf; then
+        install_boot install_uefi uefi tests/shell/session-installed-uefi.txt
+        echo "$status" >"$out/install/install_uefi.status"
+    fi
 }
 
 failures=()
@@ -741,7 +828,7 @@ boot_scenario() {
     usb_qmp_port=""
     nic_device=("-device" "virtio-net-pci,netdev=net0")
     iso="$out/os.iso"
-    mem=384M
+    mem=512M
     case "$1" in
         # The image with the seed beside it, a disk of its own with an
         # empty state volume (1 GiB: Debian's tree does not fit the test
@@ -854,6 +941,7 @@ boot_scenario() {
             fi
             boot persist_reboot max 1 persist_read "" "$out/persist/disk.img"
             ;;
+        install) boot_install ;;
         image)
             boot image max 1 image_first
             echo "$status" >"$out/image/first-status"
@@ -869,7 +957,7 @@ boot_scenario() {
 # time things, and a busy host would show in them.
 is_short() {
     case "$1" in
-        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | shell | seed | userland | apt) return 1 ;;
+        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | shell | seed | userland | apt | install) return 1 ;;
         *) return 0 ;;
     esac
 }
@@ -916,6 +1004,10 @@ run_scenario() {
     fi
     if [[ "$scenario" == userland ]] && ! make_userland_archive "$out/userland/archive"; then
         skip "the host lacks ar, tar, xz, zstd or gzip to make the packages with"
+        return
+    fi
+    if [[ "$scenario" == install && ! -f "$out/os-install.iso" ]]; then
+        fail "there is no image to install from ($out/os-install.iso): run scripts/build.sh --package-test"
         return
     fi
     if [[ -f "$out/$scenario/status" ]]; then
@@ -1164,6 +1256,76 @@ run_scenario() {
             expect_line '^FROM_ETC=set in /etc/environment$'
             expect_line '^FROM_PROFILE=set-in-profile$'
             expect_line '^rebooted again set in /etc/environment set-in-profile$'
+            ;;
+        install)
+            # The first boot: the ISO, its root the image in memory.
+            local s
+            s=$(cat "$out/install/install.status" 2>/dev/null || echo none)
+            [[ "$s" == 1 ]] || fail "the ISO's boot ended with QEMU exit status $s, expected 1"
+            log="$out/install/serial-clean.log"
+            expect_line '^MYOS_SYSTEM_USED root=1 state=0$'
+            expect_line '^info\(block\): boot-image: [0-9]+ KiB in memory, read-only$'
+            expect_line 'a second NVMe controller .*: not used, the driver has one$'
+            expect_line '^  nvme0n1  4 GiB  QEMU NVMe Ctrl$'
+            expect_line 'myos-install: nvme9n1: no such disk$' # after the question
+            expect_line 'Stopped: nothing was written\.$'
+            expect_line '^status 3$'
+            expect_line '^  nvme0n1p5  state  blocks [0-9]+\.\.[0-9]+  '
+            expect_line '^  read back: the table, the image \(SHA-256, its superblock.s checksum\) and the state$'
+            expect_line '^MyOS is installed on nvme0n1\. '
+            expect_line '^status 0$'
+            expect_line '^MYOS_SYSTEM_DONE status=0$'
+            # What is on the disk, checked on the host: the table by
+            # Linux's own tool where there is one, the EFI system
+            # partition by fsck.fat, the state by fsck-myfs.
+            if command -v sfdisk >/dev/null 2>&1; then
+                sfdisk --verify "$install_disk" >"$out/install/sfdisk.txt" 2>&1 ||
+                    fail "sfdisk finds the installed disk's table wrong: $(head -5 "$out/install/sfdisk.txt" | tr '\n' ' ')"
+            fi
+            local esp_first esp_last state_first state_last
+            read -r esp_first esp_last < <(sed -nE 's/^  nvme0n1p2  esp  blocks ([0-9]+)\.\.([0-9]+) .*/\1 \2/p' "$log")
+            read -r state_first state_last < <(sed -nE 's/^  nvme0n1p5  state  blocks ([0-9]+)\.\.([0-9]+) .*/\1 \2/p' "$log")
+            if [[ -n "$esp_first" && "$have_fsck_fat" == true ]]; then
+                dd if="$install_disk" of="$out/install/esp.img" bs=512 skip="$esp_first" count=$((esp_last - esp_first + 1)) conv=sparse status=none
+                fsck.fat -n "$out/install/esp.img" >"$out/install/fsck-fat.txt" 2>&1 ||
+                    fail "fsck.fat finds the EFI system partition damaged: $(head -5 "$out/install/fsck-fat.txt" | tr '\n' ' ')"
+                rm -f "$out/install/esp.img"
+            fi
+            # The second boot: the disk alone, under a BIOS.
+            s=$(cat "$out/install/install_bios.status" 2>/dev/null || echo none)
+            [[ "$s" == 1 ]] || fail "the installed disk's boot under a BIOS ended with QEMU exit status $s, expected 1"
+            log="$out/install_bios/serial-clean.log"
+            expect_line '^MYOS_SYSTEM_CMDLINE root=LABEL=root-a state=LABEL=state$'
+            expect_line '^MYOS_SYSTEM_USED root=1 state=1$'
+            expect_line 'nvme0n1p5: the system.s state, over the whole tree$'
+            expect_line '^Welcome to MyOS!$'
+            expect_line '^installed-under-bios$'
+            expect_line '^  nvme0n1  4 GiB  QEMU NVMe Ctrl  -- in use by the running system$'
+            expect_line '^myos-install: nvme0n1: in use by the running system$'
+            expect_line '^status 3$'
+            expect_line '^MYOS_SYSTEM_DONE status=0$'
+            # The third: under UEFI, finding what the second wrote.
+            if [[ -f "$out/install/install_uefi.status" ]]; then
+                s=$(cat "$out/install/install_uefi.status")
+                [[ "$s" == 1 ]] || fail "the installed disk's boot under UEFI ended with QEMU exit status $s, expected 1"
+                log="$out/install_uefi/serial-clean.log"
+                expect_line '^MYOS_SYSTEM_USED root=1 state=1$'
+                expect_line '^installed-under-bios$'
+                expect_line '^MYOS_SYSTEM_DONE status=0$'
+            else
+                echo "note: no OVMF firmware: the installed disk is booted under UEFI by the run with MYOS_UEFI=1"
+            fi
+            if [[ -n "$state_first" ]]; then
+                zig-out/bin/fsck-myfs --offset $((state_first * 512)) --length $(((state_last - state_first + 1) * 512)) "$install_disk" >"$out/install/fsck.txt" 2>&1 ||
+                    fail "fsck-myfs finds the installed state damaged: $(head -5 "$out/install/fsck.txt" | tr '\n' ' ')"
+            else
+                fail "the installer did not say where the state is"
+            fi
+            # The other disk: not a byte changed.
+            [[ "$(sha256sum "$install_other" | cut -d' ' -f1)" == "$(cat "$out/install/other.sum")" ]] ||
+                fail "the second disk was changed"
+            log="$out/install/serial-clean.log"
+            status=1
             ;;
         seed)
             # The first boot: the empty state volume gets Debian's tree,
@@ -1457,7 +1619,7 @@ run_scenario() {
     fi
 }
 
-all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e usb panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed userland reboot poweroff halt)
+all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e usb panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed userland install reboot poweroff halt)
 if [[ "${1:-}" == --except ]]; then
     # All but the ones named: CI runs the long suites in jobs of their own
     # and the rest with this, so a scenario added above is not missed.
