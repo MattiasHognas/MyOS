@@ -14,17 +14,29 @@ name: Seed
 # in a cache after that; so a seed that comes out a byte different
 # another time changes nothing until that checksum is changed by a commit.
 #
-# It runs when tools/seed/make.sh changes (on a pull request: made and
-# shown, and kept as that run's artifact, which CI does not take), and
-# when started by hand. The job's summary says the checksum and the
-# packages, to put in tools/seed/seed.sha256 and tools/seed/packages.txt.
+# It makes a second thing the same way, kept and pinned the same way and
+# not published either: the archive, a part of Debian's own archive at
+# the seed's snapshot (its signed InRelease, its index, and the packages
+# of tools/archive/packages.list), which the QEMU scenario `userland`
+# serves to the `apt` of the Debian it installed (tools/archive/make.sh;
+# docs/development.md, "The archive"). It is the artifact archive-<the
+# first 12 digits of its SHA-256>, with archive.tar and SHA256SUMS, taken
+# by the checksum in tools/archive/archive.sha256 (`scripts/fetch-seed.sh
+# archive`). Its bytes are the same every time it is made.
+#
+# It runs when tools/seed/make.sh or what the archive is made from
+# changes (on a pull request: made and shown, and kept as that run's
+# artifact, which CI does not take), and when started by hand. The job's
+# summary says the checksums and the packages, to put in
+# tools/seed/seed.sha256 and tools/seed/packages.txt, and in
+# tools/archive/archive.sha256.
 # When both the artifact and CI's cache of it are gone (an artifact lasts
 # 90 days, a cache a week without use): started by hand on main, it makes
-# the seed again; if the checksum is the pinned one nothing else is to
+# both again; if the checksum is the pinned one nothing else is to
 # be done, and if it differs it is pinned by a commit.
 on:
   pull_request:
-    paths: [tools/seed/make.sh]
+    paths: [tools/seed/make.sh, tools/archive/make.sh, tools/archive/packages.list]
   workflow_dispatch:
 
 permissions:
@@ -84,4 +96,37 @@ jobs:
             ${{ runner.temp }}/seed/SHA256SUMS
           if-no-files-found: error
           compression-level: 0 # compressed already
+          retention-days: 90
+
+      # The archive: the part of Debian's own archive that CI's `apt`
+      # installs from (tools/archive/make.sh: plain fetches from the
+      # seed's snapshot, each file checked against the checksum the
+      # repository has for it).
+      - name: Make the archive
+        id: archive
+        run: |
+          tools/archive/make.sh "$RUNNER_TEMP/archive"
+          sum="$(cut -d' ' -f1 "$RUNNER_TEMP/archive/SHA256SUMS")"
+          echo "name=archive-${sum:0:12}" >>"$GITHUB_OUTPUT"
+          {
+            echo "## The archive"
+            echo
+            echo "SHA-256 of archive.tar, for tools/archive/archive.sha256: \`$sum\`"
+            echo
+            echo "Kept as the artifact \`archive-${sum:0:12}\` of this run, for 90 days."
+            echo
+            echo "Packed: $(stat -c %s "$RUNNER_TEMP/archive/archive.tar") bytes, with $(tar -tf "$RUNNER_TEMP/archive/archive.tar" | grep -c '\.deb$') packages."
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      # Named by the checksum, as the seed is (`scripts/fetch-seed.sh
+      # archive`).
+      - name: Keep the archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.archive.outputs.name }}
+          path: |
+            ${{ runner.temp }}/archive/archive.tar
+            ${{ runner.temp }}/archive/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0 # what is in it is compressed already
           retention-days: 90

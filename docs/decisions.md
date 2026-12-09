@@ -173,14 +173,35 @@ A decision that is changed is changed here too, with the date and why.
   desktop and the profiles. Reached 2026-12-09, with PROG-10: the
   release has one ISO, MyOS alone in the form MyOS is installed from
   (the image itself in memory as the root, no disk named), and
-  `VERSION` is `0.2`. CI shows the sentence in parts, not in one run on
-  the released file: the release's own ISO boots with its release
-  kernel, installs onto an empty disk and the disk boots
-  (`scripts/test-release.sh`); Debian from the prompt with Debian's
-  `dpkg`, the boot into it and `apt install` there are the scenario
-  `userland`, from a served copy of the pinned packages, and the
-  scenario `debian`, run by hand, does it from Debian's own archive.
-  One run from the released file to `apt` is a task (PROG-34).
+  `VERSION` is `0.2`. CI shows the sentence in one run on the released
+  file since 2026-12-09 (`scripts/test-release.sh`, the job `Release
+  ISO`): the release's own ISO boots with its release kernel and
+  installs onto an empty disk, the disk boots, `userland install
+  debian` installs Debian there with Debian's `dpkg`, the disk boots
+  into it, and `apt` installs a package that runs. The packages come
+  from the host, not from Debian's archive, which CI's cases must not
+  need: the seed's, made into `.deb` files again, and a small one made
+  for the test. The same from Debian's own archive is the scenario
+  `debian`, run by hand; the scenario `userland` does it with the test
+  kernel and more cases (a run cut off, a removal, `apt` against
+  Debian's own signed files).
+- **CI's `apt` installs from Debian's own files, kept beside the seed**
+  (2026-12-09; `tools/archive/`,
+  [development](development.md#the-archive-debians-own-packages-for-cis-apt)):
+  a second artifact of the "Seed" workflow, pinned and fetched as the
+  seed is and as little published: Debian's signed `InRelease` and its
+  index at the seed's snapshot, and the packages six names need beyond
+  the seed's. The index is Debian's whole one (9.7 MiB), not one cut
+  down to those packages: only the whole one is what the signature
+  covers, so only with it does `apt` check Debian's signature as it
+  does for a person, and a cut one would have to be marked as trusted.
+  What that costs is `apt` reading 70,000 packages under the emulator.
+  The seed's own 69 packages are not in it (29 MiB more):
+  `tools/seed-debs` stays, and the install from the prompt is tested
+  with packages made again from the seed's tree. Recommended packages
+  are not installed there (`--no-install-recommends`): what a name
+  needs is the list a tool can make from the index and `apt` can be
+  held to, package for package.
 
 ## Kernel
 

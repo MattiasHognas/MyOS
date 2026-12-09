@@ -1,0 +1,36 @@
+# Typed in the "userland" scenario's fourth boot where there is an
+# archive (scripts/test-qemu.sh puts these lines into
+# session-userland-debian.txt, with the host's port for @PORT@ and the
+# names of tools/archive/names.txt for @NAMES@): `apt` against Debian's
+# own archive of the seed's snapshot, as the host serves it
+# (`make_debian_archive`), with no word that it is to be trusted. First
+# the same archive with one letter of its InRelease another, which `apt`
+# must refuse by the signature; then the update from the real one, the
+# packages installed by name with what they need (not what they only
+# recommend), and each run: Debian's curl against the host, python3, ssh,
+# vi changing a file, man, the certificates; and dpkg finds nothing half
+# done. If the install fails, what its http method said of the first
+# fetches that failed is printed (`Debug::pkgAcquire::Worker`): apt
+# tries an address that failed once never again in that run, so its
+# own errors after the first say only "Unable to connect".
+echo 'deb http://10.0.2.2:@PORT@/file/debian-changed trixie main' >/tmp/changed.list
+echo 'Dir::Etc::sourcelist "/tmp/changed.list"; Dir::Etc::sourceparts "-"; Acquire::Languages "none";' >/tmp/apt-changed.conf
+APT_CONFIG=/tmp/apt-changed.conf apt-get update >/tmp/changed.log 2>&1; echo changed-update=$?
+echo changed-refused=$(grep -c "is not signed" /tmp/changed.log); grep -m3 "^[EW]:" /tmp/changed.log
+echo 'deb http://10.0.2.2:@PORT@/file/debian trixie main' >/tmp/debian.list
+echo 'Dir::Etc::sourcelist "/tmp/debian.list"; Dir::Etc::sourceparts "-"; Acquire::Languages "none";' >/tmp/apt-debian.conf
+export APT_CONFIG=/tmp/apt-debian.conf
+apt-get update >/tmp/debian-update.log 2>&1; s=$?; [ $s = 0 ] || tail -20 /tmp/debian-update.log; echo debian-update=$s
+apt-cache policy curl | grep -c 'file/debian trixie/main amd64 Packages'
+apt-get install -y -qq --no-install-recommends -o Debug::pkgAcquire::Worker=true @NAMES@ >/tmp/debian-install.log 2>&1; s=$?; [ $s = 0 ] || { grep -m3 '400%20URI%20Failure' /tmp/debian-install.log | sed 's/%20/ /g; s/%0a/ | /g'; grep -m20 '^[EW]:' /tmp/debian-install.log; }; echo debian-install=$s
+echo debian-packages $(dpkg -l | grep -c '^ii')
+curl --version | head -1 | cut -d' ' -f1,2
+curl -fsS http://10.0.2.2:@PORT@/file/good.list | head -1
+python3 -c 'print("python says", 6 * 7, open("/etc/debian_version").read().strip() != "")'
+ssh -V 2>&1 | cut -d_ -f1
+echo one line > /tmp/vi.txt; vi -es -c 's/one/another/' -c 'wq' /tmp/vi.txt; cat /tmp/vi.txt
+man --version | cut -d' ' -f1
+echo certificates $(grep -c 'BEGIN CERTIFICATE' /etc/ssl/certs/ca-certificates.crt)
+#tls
+dpkg --audit; echo debian-audit=$?
+unset APT_CONFIG

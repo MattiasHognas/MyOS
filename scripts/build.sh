@@ -144,9 +144,12 @@ printf 'myos\n' > "$initrd/etc/hostname"
 # licence terms of its own, see that script). On a released MyOS the C
 # library is Debian's own, brought by `userland install debian`.
 if [[ "$mode" != --release ]]; then
-    if [[ ! -f sysroot/.complete ]]; then
-        bash scripts/fetch-sysroot.sh >/dev/null || echo "warning: could not fetch the C library (scripts/fetch-sysroot.sh): dynamically linked programs will not start" >&2
-    fi
+    # Every build asks the script, which does nothing when the stamp in
+    # sysroot/.complete is the pinned list's, and fetches again when it
+    # is not: a sysroot of an older list (one without libresolv.so.2,
+    # copied from another checkout) was taken as it was while any stamp
+    # was there. Without a network an older one stays, with the warning.
+    bash scripts/fetch-sysroot.sh >/dev/null || echo "warning: could not fetch the C library (scripts/fetch-sysroot.sh): dynamically linked programs will not start, or find an older library" >&2
     if [[ -f sysroot/.complete ]]; then
         # Where Debian has them: the libraries and the loader in
         # /usr/lib/x86_64-linux-gnu, and the loader's name in /usr/lib64

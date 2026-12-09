@@ -1,0 +1,11 @@
+# The packages CI's `apt` installs by name from Debian's own archive, as
+# the host serves it (the QEMU scenario `userland`, its boot into the
+# installed Debian; tests/shell/session-userland-apt.txt names the same).
+# tools/archive/packages.list is made from these: what they need beyond
+# the seed's packages, themselves included.
+curl
+ca-certificates
+man-db
+python3-minimal
+openssh-client
+vim-tiny

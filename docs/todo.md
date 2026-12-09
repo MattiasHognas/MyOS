@@ -22,7 +22,6 @@ needed*.
 - A file is an object, not its path (FS-52)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
-- The released ISO to `apt`, in one run (PROG-34)
 - What a Debian userland makes dear: a library's pages shared, installs as fast as on ext4, and names and listings as fast (IO-9, FS-7, FS-2, FS-54, FS-55, FS-56, FS-57, FS-58)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-17, NET-19)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
@@ -852,7 +851,7 @@ Next free id: FS-101
 
 ## Networking
 
-Next free id: NET-21
+Next free id: NET-22
 
 *Planned*
 
@@ -881,6 +880,25 @@ Next free id: NET-21
     before and after.
 
 *When needed*
+
+- [ ] **NET-21 The local port of `connect` chosen as Linux chooses it**:
+  `tcpOpen` (`src/kernel/net/stack.zig`) takes a random port of
+  49152-65535 for each connection, so the next connection to the same
+  peer may take the port of the one that just ended. Linux (RFC 6056's
+  fourth algorithm, `__inet_hash_connect`) starts from a keyed hash of
+  the two addresses and the peer's port and moves on from the last port
+  it gave, so ports to one peer come round again only after the whole
+  range. A port taken again matters where the peer still keeps the old
+  connection in TIME-WAIT: QEMU's user networking takes a SYN whose
+  number is within its window of the old connection's for an error and
+  answers it with a reset (`tcp_input.c`, "a SYN in the window"), which
+  `connect` reports as refused; MyOS's initial sequence numbers move on
+  by one every 64 ns, so that is a SYN of the same two ends less than
+  about 4 ms after the old one's. Seen in 28 runs of the
+  `userland` scenario's apt part (2026-12-09): a port taken again 32 and
+  42 ms later, twice, and answered well; one of the things TEST-11 may find to
+  be its cause. Ports as Linux gives them, from its range
+  (`ip_local_port_range`, 32768-60999).
 
 - [ ] **NET-2 Segments found without the stack's lock**: `tcp_connect` still
   waits for it (5 million times in a run, 6.8 s), as every segment finds
@@ -1427,24 +1445,30 @@ Next free id: PROG-37
   `userland` has `apt` itself fetch from the host: an archive of three
   tiny packages with its `Release` and `Packages`, from which `apt-get`
   updates, installs by name with a dependency and a script, upgrades,
-  removes and purges ([testing](testing.md)). Left:
-  - The same against a pinned snapshot of Debian's own packages served
-    by the host (the packages the session installs, kept and pinned as
-    the seed is, and served by `tools/net-peer --serve` as `userland`'s
-    archive is), so that CI runs the scenario `apt` and it joins the
-    others. It changes CI, so it waits for a yes (asked 2026-12-09).
-    What it is: a second private artifact beside the seed, made by the
-    Seed workflow, pinned by checksum, fetched by
-    `scripts/fetch-seed.sh` and cached by CI's setup job: the `.deb`
-    files of what the session installs (`curl`, `ca-certificates`,
-    `man-db`, `python3-minimal`, `openssh-client`, `vim-tiny` and what
-    they need: about 70 files, 30 MiB) with the snapshot's own
-    `InRelease` and `Packages.xz` (10 MiB); with the seed's own 69
-    `.deb` files too (29 MiB more), `tools/seed-debs` goes (PROG-19).
-    What it costs, estimated and to be measured: `apt update` against
-    the whole index and some 70 packages installed under the emulator,
-    3 to 5 minutes more in each of the two release runs of `userland`
-    (2 minutes today); a Debug build without KVM leaves it out as now.
+  removes and purges; and, since 2026-12-09, from a part of Debian's
+  own archive at the seed's snapshot that the host serves (the archive,
+  [development](development.md#the-archive-debians-own-packages-for-cis-apt)):
+  `apt-get update` with Debian's signature checked (and refused where
+  the signed file was changed), `curl`, `ca-certificates`, `man-db`,
+  `python3-minimal`, `openssh-client` and `vim-tiny` installed by name
+  with the 42 packages they need, each run, `curl` over TLS with the
+  certificates the package brought and the host's own added to them,
+  and `dpkg --audit` ([testing](testing.md)). Left:
+  - The archive pinned: `tools/archive/archive.sha256` says `none`
+    until the "Seed" workflow has made the archive once on `main`; its
+    checksum from that run's summary is then put there by a commit
+    (made here it was `dbdd84c2406f…`, and the same bytes come every
+    time). Until then CI leaves that part of `userland` out, saying so.
+  - The scenario `apt`'s own packages in CI: a package with a service
+    and what it brings (`openssh-server`: `systemd` and `dbus`), one
+    with many files (`git`), `libc6` installed again under the running
+    programs, a removal, and all of it there after a restart. They are
+    not in the archive (the scenario `apt` fetches them from Debian's
+    snapshot, by hand), and `userland`'s boot after the one that
+    installs removes Debian. What it would be: those packages in
+    `tools/archive/names.txt` (the archive grows by what they need),
+    and the boot into Debian twice. It changes what CI's runs cost, so
+    it waits for a yes.
   - `apt upgrade` of `libc6` to a newer version (the snapshot has one
     version: the session installs the same one again).
   - The tests' own C library (`scripts/fetch-sysroot.sh`, its list in
@@ -1452,13 +1476,13 @@ Next free id: PROG-37
     retired 2026-12-09) goes when the cases that use it (the kernel
     suite's glibc, .NET and Rust programs, `script`, tmux) run on the
     seed's C library.
-  - Its first case is the real `curl` (decided 2026-12-07, in place of
-    a task of its own that fetched it by hand): `apt install curl`,
-    then tested against the host's server, over TLS too, with the CA
-    certificates the package brings; then `app/bin/curl.zig` (HTTP/1.0
-    GETs, no TLS) goes. Decide then whether `ping` and `nc` go the same
-    way (`iputils-ping`, `netcat-openbsd`; PROG-3) or stay as tools an
-    image without a C library still has.
+  - The real `curl` is installed by `apt` and tested against the host's
+    servers in CI, over TLS too (decided 2026-12-07 as the first case).
+    What that leaves: `app/bin/curl.zig` (HTTP/1.0 GETs, no TLS) goes,
+    once nothing at MyOS's own prompt, before Debian is there, needs it
+    (the scenarios fetch their lists with it). Decide then whether
+    `ping` and `nc` go the same way (`iputils-ping`, `netcat-openbsd`;
+    PROG-3) or stay as tools an image without a C library still has.
   - Decided 2026-12-07: as early as it can be, so that fetching,
     installing and running real packages is what tests the system, and
     as user 0 at first (who may install is VIEW-8).
@@ -1512,17 +1536,15 @@ Next free id: PROG-37
   packages made into `.deb` files again, with a run cut off and gone on
   with, and `debian`, run by hand, against Debian's archive itself
   ([testing](testing.md)). Left:
-  - Debian's own `.deb` files in CI, byte for byte, and `apt install`
-    from an archive there: CI's packages are made again from the seed's
-    tree (`tools/seed-debs`: the seed holds no `.deb`), and the one
-    more package `apt` installs is a file the host serves. With PROG-1's
-    pinned snapshot served by the host (the packages kept beside the
-    seed and pinned as it is), the scenario fetches the image's own
-    list from it, and `tools/seed-debs` goes: that is the artifact with
-    the seed's own `.deb` files in it (29 MiB more than without), which
-    waits for a yes with PROG-1's (asked 2026-12-09). Since 2026-12-09
-    `apt` does fetch from the host in CI, an archive of tiny packages
-    the scenario makes.
+  - The install itself from Debian's own `.deb` files in CI, byte for
+    byte: what `userland install debian` fetches there are the seed's
+    packages made again from its tree (`tools/seed-debs`: the seed
+    holds no `.deb`), and the image's own list is only fetched by in the
+    scenario `debian`, by hand. Decided 2026-12-09 that this stays so:
+    the archive CI keeps (PROG-1) is without the seed's 69 packages
+    (29 MiB more with them). What `apt` installs after the restart does
+    come from Debian's own files there since then. When a difference
+    between a package made again and Debian's own is seen to matter.
   - A cut (Ctrl+C) ends `dpkg`'s process group and waits until it is
     empty. A process a package's script started that left the group
     (`setsid`) is not found: nothing of the 69 packages does that with
@@ -1548,37 +1570,9 @@ Next free id: PROG-37
     warnings of the forced order (as `debootstrap` hides in a log).
     A line for each package and the rest in a file of the tree, when
     the prompt is used by more than me.
-  - *Done when*: CI's case installs from a served copy of the pinned
-    packages themselves and `apt install` brings one more in from it,
-    after a restart too.
-- [ ] **PROG-34 The released ISO to `apt`, in one run**: one QEMU case
-  that takes a release's ISO as `scripts/build.sh --release` makes it,
-  with its release kernel, from an empty disk to a program `apt`
-  installed. It is shown in parts today: `scripts/test-release.sh`
-  boots that file, installs MyOS onto an empty disk and boots the disk
-  (CI's job `Release ISO`); the scenario `userland` installs Debian
-  from the prompt with Debian's `dpkg`, boots into it and installs a
-  package with `apt`, with the test kernel, the test image and a state
-  volume made on the host; the scenario `debian` does that from
-  Debian's own archive and is run by hand.
-  - The archive is the question: the release's `userland` fetches from
-    `snapshot.debian.org`, which CI's cases must not need. Served by
-    the host as the scenario `userland` does it (`tools/net-peer
-    --serve`, the seed's packages made into `.deb` files by
-    `tools/seed-debs`, named with `--archive` and `--list`), the run
-    needs the seed in that job and takes the three boots with `dpkg`
-    under the emulator, minutes where the job takes seconds now.
-  - It changes CI, so it waits for a yes (asked 2026-12-09). What it
-    is: in the job `Release ISO` (`scripts/test-release.sh`), the seed
-    restored from the cache (one more step) and three more boots of the
-    release kernel under the emulator: Debian installed with `dpkg` (70
-    to 100 s in ReleaseSafe), the boot into it, `apt install`. Estimated
-    and to be measured: 2.5 to 3.5 minutes added to a job that takes
-    under a minute; no new job, and its limit of 20 minutes stays.
-  - *Done when*: one case boots a release's ISO with an empty disk and
-    the network, installs MyOS onto the disk, restarts without the
-    ISO, installs Debian from the prompt, restarts into it, installs a
-    package with `apt` and runs it.
+  - *Done when*: each point above is done or decided against. (CI's
+    case has `apt install` bring packages in from a served copy of
+    Debian's own after the restart, 2026-12-09.)
 - [ ] **PROG-11 The desktop ISO, and a session from it without installing**:
   a second seed with the compositor, a terminal, fonts, Mesa and the
   session's parts, booting into a window; it is also what CI's desktop
@@ -1848,9 +1842,35 @@ Next free id: HW-14
 
 ## Testing, CI and observability
 
-Next free id: TEST-11
+Next free id: TEST-12
 
 *When needed*
+
+- [ ] **TEST-11 The `userland` scenario's apt that could not connect**:
+  once (2026-12-09, Debug, KVM, two CPUs, the host under load) `apt-get
+  install` of the archive's 48 packages fetched 35 and failed every
+  other with "Unable to connect to 10.0.2.2:<port>". That message is a
+  follow-on: apt's http method puts an address whose connection failed
+  once (refused, timed out, or any error `SO_ERROR` told) in a set it
+  keeps for the rest of the run and never tries it again, retries too
+  (seen with a proxy nobody listens at: the first failure says
+  "Connection refused", every one after it "Unable to connect"); the
+  first failure's own message was not printed. The server's log had no
+  line for the 36th connection, so it never answered it. Not reproduced
+  in 28 more runs of that boot (KVM; QEMU on one host CPU with a busy
+  loop on it; three runs at once with seven busy loops) nor in two runs
+  of the whole scenario, one beside a `zig build`; the pcaps of those
+  runs were clean (no SYN sent again, no reset from QEMU's network, SYN
+  to SYN-ACK at most 7 ms, no port of the guest's used twice).
+  MyOS's `connect` sends a SYN nobody answers again after 1, 2, 4 s ...
+  and gives up after six, and takes a reset as refused, as Linux does
+  (`tests/host/tcp_test.zig`). The scenario now keeps what tells the
+  cause the next time it happens: apt's own word on the first failed
+  fetch (`Debug::pkgAcquire::Worker`), each boot's part of the server's
+  log (`served.log`, with a line for a connection that brought no
+  request or whose answer could not be sent), and the Debian boot's
+  frames (`net.pcap`) when that boot fails. Then find the cause there
+  (a port taken again into QEMU's TIME-WAIT, NET-21, is one candidate).
 
 - [ ] **TEST-1 Kernel cases that count every timer of the kernel**: `kernelStress`
   (check 7) and `timerChecks` (checks 1, 7, 13, 15, 17) compare

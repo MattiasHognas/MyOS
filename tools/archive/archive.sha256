@@ -1,0 +1,8 @@
+# The archive (tools/archive/make.sh) CI's scenario `userland` has `apt`
+# install from: the SHA-256 of archive.tar, as the "Seed" workflow
+# (.github/workflows/seed.yml) printed it when it kept the archive as its
+# run's artifact archive-<the first 12 digits>, which
+# `scripts/fetch-seed.sh archive` fetches and checks. "none" here says no
+# archive is pinned: nothing is fetched, and the scenario leaves out what
+# it does with `apt` against Debian's own packages, saying so.
+none

@@ -676,6 +676,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "http_get", "app/http_get.zig" },
         .{ "userland_list", "tools/userland-list/list.zig" },
         .{ "seed_debs", "tools/seed-debs/debs.zig" },
+        .{ "net_peer_served", "tools/net-peer/served.zig" },
         .{ "util", "app/util.zig" },
         .{ "disk_layout", "app/disk_layout.zig" },
         .{ "vm_regions", "src/kernel/vm_regions.zig" },
@@ -718,6 +719,10 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     // the tests hold against each other.
     tests.root_module.addAnonymousImport("debian_list", .{ .root_source_file = b.path("app/userlands/debian.list") });
     tests.root_module.addAnonymousImport("seed_packages", .{ .root_source_file = b.path("tools/seed/packages.txt") });
+    // And the list of the archive CI's `apt` is served, with the names it
+    // was made for.
+    tests.root_module.addAnonymousImport("archive_list", .{ .root_source_file = b.path("tools/archive/packages.list") });
+    tests.root_module.addAnonymousImport("archive_names", .{ .root_source_file = b.path("tools/archive/names.txt") });
     // Modules that use the ABI definitions import the same module the tests do.
     const imports = tests.root_module.import_table;
     imports.get("startup_stack").?.addImport("abi", imports.get("abi").?);

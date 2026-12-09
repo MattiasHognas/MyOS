@@ -1,0 +1,54 @@
+# The packages of the archive CI's apt is served (tools/archive/make.sh): what
+# the names of tools/archive/names.txt need beyond the seed's packages
+# (tools/seed/packages.txt), themselves included. Made by tools/userland-list
+# --needed-by from the archive's Packages index at the seed's snapshot; not
+# edited by hand.
+archive http://snapshot.debian.org/archive/debian/20261120T000000Z/
+adduser 3.152 190932 e50984d2e1ef6300e3fd51303839842189a077b10cb5cadff1923df10c61c493 pool/main/a/adduser/adduser_3.152_all.deb
+bsdextrautils 2.41.5-0+deb13u1 94796 bf9888552d2f5dac61a3d434252af30a7619bfad1152d2a3c73bcf4b3be74526 pool/main/u/util-linux/bsdextrautils_2.41.5-0+deb13u1_amd64.deb
+ca-certificates 20250419 161704 ef590f89563aa4b46c8260d49d1cea0fc1b181d19e8df3782694706adf05c184 pool/main/c/ca-certificates/ca-certificates_20250419_all.deb
+curl 8.14.1-2+deb13u5 270064 ebb7e0cbe30ad23bce0d28a848ccfeb9b73b82817eb4fe12fa20d2845f62dc73 pool/main/c/curl/curl_8.14.1-2+deb13u5_amd64.deb
+groff-base 1.23.0-9 1187176 cb13bd856be0837d683377d618f2c0cc9b56b4abb2a821aafe33baf2b8ac215c pool/main/g/groff/groff-base_1.23.0-9_amd64.deb
+libbrotli1 1.1.0-2+b7 306624 0fb79f88db210afbd69282ab9649e525f393ec6950ca34da1a6b359250b8d7db pool/main/b/brotli/libbrotli1_1.1.0-2+b7_amd64.deb
+libbsd0 0.12.2-2 130968 e5a85986fa6bec3307ab1bc860736b478b331882bc45e17675a7bdf88eecb43a pool/main/libb/libbsd/libbsd0_0.12.2-2_amd64.deb
+libcbor0.10 0.10.2-2 28296 2457686e375dcb7567ba01da6638a0711e2a55725d084d65de44dd11bb1f52e2 pool/main/libc/libcbor/libcbor0.10_0.10.2-2_amd64.deb
+libcom-err2 1.47.2-3+b12 25036 bd43e020b8fed399db3eebf098111f10fba4c436fff99ccad72cc7e27c9764ec pool/main/e/e2fsprogs/libcom-err2_1.47.2-3+b12_amd64.deb
+libcurl4t64 8.14.1-2+deb13u5 391492 0dedddfe614fc4a4335c9167b73c64a50136edd76b7991aa851408d0795163eb pool/main/c/curl/libcurl4t64_8.14.1-2+deb13u5_amd64.deb
+libedit2 3.1-20250104-1 93832 b002ea172b9c1e34a67bc497c523c67bb74c3f0a4e98113cb083990a1f1d3bfe pool/main/libe/libedit/libedit2_3.1-20250104-1_amd64.deb
+libexpat1 2.8.3-1~deb13u1 122672 38abe0e710a07688e9c149d74536e67cfee0364bdb64dd6d644c32a1cfad389f pool/main/e/expat/libexpat1_2.8.3-1~deb13u1_amd64.deb
+libffi8 3.4.8-2 24144 0ebdc340de33333639c3c63874cd4b15ac2e83dfa1ef3053b7eefaf4919f4f68 pool/main/libf/libffi/libffi8_3.4.8-2_amd64.deb
+libfido2-1 1.15.0-1+b1 78728 094fc0fe20c652be848ab2a8b3793eb03bc4327140ebd232145356352004e6c0 pool/main/libf/libfido2/libfido2-1_1.15.0-1+b1_amd64.deb
+libgdbm6t64 1.24-2 75176 e7b42c68c391e278733adb3c1efdacd24d660862bd7bac0efbc10a91e5696dfc pool/main/g/gdbm/libgdbm6t64_1.24-2_amd64.deb
+libgnutls30t64 3.8.9-3+deb13u4 1469024 18a8bdfd91c7e3bcb01719d55a2b56849c7160b34f1f52b1c4fdfdd41bf1352b pool/main/g/gnutls28/libgnutls30t64_3.8.9-3+deb13u4_amd64.deb
+libgssapi-krb5-2 1.21.3-5+deb13u1 138356 30847c1fde4240567d7ed3aeab4f655dd591203758b857e85e824045aae70299 pool/main/k/krb5/libgssapi-krb5-2_1.21.3-5+deb13u1_amd64.deb
+libidn2-0 2.3.8-2 109096 90b039bcdc4578f8e1c4935adf8dbb525e36a164deefdbbb8c45bac347d48278 pool/main/libi/libidn2/libidn2-0_2.3.8-2_amd64.deb
+libk5crypto3 1.21.3-5+deb13u1 81152 7da07ee674b47f1f0be7cc89317c25310086a1f1761217d0f72e6ae2c5a69b84 pool/main/k/krb5/libk5crypto3_1.21.3-5+deb13u1_amd64.deb
+libkeyutils1 1.6.3-6 9456 0b11ad17be0300b63ad4eeb4c6450fed24d34b7b740f23e5363dcb29ee6d5eba pool/main/k/keyutils/libkeyutils1_1.6.3-6_amd64.deb
+libkrb5-3 1.21.3-5+deb13u1 326056 47d71d6a7f2e59b9bae5f89602397594805113b95889ad18fa703cd53abafc97 pool/main/k/krb5/libkrb5-3_1.21.3-5+deb13u1_amd64.deb
+libkrb5support0 1.21.3-5+deb13u1 33124 3a0acd8b37955c0e102c756b52c97df2a31f67b96453c35dab70df218d309117 pool/main/k/krb5/libkrb5support0_1.21.3-5+deb13u1_amd64.deb
+libldap2 2.6.10+dfsg-1 193576 60069e4a550ca890113fa89d3001417781b18e146ec5d637d31e368dec9909bd pool/main/o/openldap/libldap2_2.6.10+dfsg-1_amd64.deb
+libnghttp2-14 1.64.0-1.1+deb13u1 76188 896cb217537c09251fb909b8541349010ac279d802d871e98c06a62a2c67ce2c pool/main/n/nghttp2/libnghttp2-14_1.64.0-1.1+deb13u1_amd64.deb
+libnghttp3-9 1.8.0-1 67656 388e4c33b72829cbf0d098afdc8539fa5ba7458eddb077f5538fdb4d5538716b pool/main/n/nghttp3/libnghttp3-9_1.8.0-1_amd64.deb
+libp11-kit0 0.25.5-3 425240 784bf2063e166c8bc851a32623b74ebd85c499043a9d57c5bbd64fa63447f45a pool/main/p/p11-kit/libp11-kit0_0.25.5-3_amd64.deb
+libpipeline1 1.5.8-1 41992 edf2aadc18f204a3ebbda0ca2797bf0d1fe8f6534ac1b2c23195561eec87a796 pool/main/libp/libpipeline/libpipeline1_1.5.8-1_amd64.deb
+libpsl5t64 0.21.2-1.1+b1 57188 59d42bb1f9ebc0d1776fe616efb08a7a8568b05982e00f70b03c63863db768ab pool/main/libp/libpsl/libpsl5t64_0.21.2-1.1+b1_amd64.deb
+libpython3.13-minimal 3.13.5-2+deb13u5 863168 a4aa6a9a8c77f87bfe545e1d14ec42c001d189ace90e3aa75deec882b39dee49 pool/main/p/python3.13/libpython3.13-minimal_3.13.5-2+deb13u5_amd64.deb
+librtmp1 2.4+20151223.gitfa8646d.1-2+b5 58840 93baa2004cbe6c8721b9e81beed078612540aef120970b4751305c51c6697368 pool/main/r/rtmpdump/librtmp1_2.4+20151223.gitfa8646d.1-2+b5_amd64.deb
+libsasl2-2 2.1.28+dfsg1-9 57512 66e49d7ae026811b49a0050f18b0325960a2625ffd1ff60d91b7844a815fa9d2 pool/main/c/cyrus-sasl2/libsasl2-2_2.1.28+dfsg1-9_amd64.deb
+libsasl2-modules-db 2.1.28+dfsg1-9 19768 a5c38659fbd62c33c6d9bfa2be43e75a572d1818531aad32dd74d0a58cc4bd19 pool/main/c/cyrus-sasl2/libsasl2-modules-db_2.1.28+dfsg1-9_amd64.deb
+libsemanage-common 3.8.1-1 7812 65375d886749c236bd1da4d9990b7c2469d2fe66019a28e5614f6814376d3dcb pool/main/libs/libsemanage/libsemanage-common_3.8.1-1_all.deb
+libsemanage2 3.8.1-1 95284 f97da7505d17ad3bdd8fc56302256df7e158e5e0d8b02cb766654199cbc406a9 pool/main/libs/libsemanage/libsemanage2_3.8.1-1_amd64.deb
+libsepol2 3.8.1-1 295588 3595d2d3a6d24695e7953f4f00cdfe6974c9242d9a8dfee8998e77fbf7b2ba09 pool/main/libs/libsepol/libsepol2_3.8.1-1_amd64.deb
+libssh2-1t64 1.11.1-1+deb13u2 245240 dbb1024c192d4d292b7cfa902b96076cfe81b56a5eed4fb28da36e8bf543e49a pool/main/libs/libssh2/libssh2-1t64_1.11.1-1+deb13u2_amd64.deb
+libtasn1-6 4.20.0-2+deb13u1 50112 23fec6e06583ce2bad9b2c04c9b485e90440e259b1abf8677cd80d3ce60831ad pool/main/libt/libtasn1-6/libtasn1-6_4.20.0-2+deb13u1_amd64.deb
+libuchardet0 0.0.8-1+b2 68928 eb772a1649d900ac46ffeab61a8b911e81d571f88ef5dcd0eed9aad5b45b003e pool/main/u/uchardet/libuchardet0_0.0.8-1+b2_amd64.deb
+libunistring5 1.3-2 476768 6dd3490bef06ea1096f32d10766b7e016cf579bfae8451d1b7df15ce05b8aa46 pool/main/libu/libunistring/libunistring5_1.3-2_amd64.deb
+login.defs 1:4.17.4-2 186124 b4bbb8242cbf5588de7aafeb9d578a3dee1db2891f444ab454fd30bd80ccf2b4 pool/main/s/shadow/login.defs_4.17.4-2_all.deb
+man-db 2.13.1-1 1469060 d5a407221a0d59845484b5343a37ec6374102e949353e4b158eaa2cbaf27aa5a pool/main/m/man-db/man-db_2.13.1-1_amd64.deb
+openssh-client 1:10.0p1-7+deb13u4 989904 8fff343654f86c3b3266f94cd338c7b4da2e386da029327815118ea00bce03b9 pool/main/o/openssh/openssh-client_10.0p1-7+deb13u4_amd64.deb
+openssl 3.5.7-1~deb13u2 1507300 4ff006f431d8c2e69fa736885a3b6e779f2448535f69dbde821d9f0ff87ad8ea pool/main/o/openssl/openssl_3.5.7-1~deb13u2_amd64.deb
+passwd 1:4.17.4-2 1228860 c5eaef41c6947d2888fa3462f787a7e02158b997bd0119154283f425ba57b8b8 pool/main/s/shadow/passwd_4.17.4-2_amd64.deb
+python3-minimal 3.13.5-1 27248 a5d2371bebf3689f676e3f3bae800371bcc4392a8a51269e23d528249b399615 pool/main/p/python3-defaults/python3-minimal_3.13.5-1_amd64.deb
+python3.13-minimal 3.13.5-2+deb13u5 2224552 c1fda9e7b1bf15b2fa75a238d8a8710e142fe14c722fc650c5fc614f078c9073 pool/main/p/python3.13/python3.13-minimal_3.13.5-2+deb13u5_amd64.deb
+vim-common 2:9.1.1230-2 420760 bcf7e3e675cbc4eed1f444ea3a6dfbf420eae141615b0d35cee24cf23e18aa18 pool/main/v/vim/vim-common_9.1.1230-2_all.deb
+vim-tiny 2:9.1.1230-2 775840 675534b5adc7b92603287feac3cbfd5cbb4f5f0dc301878e40e1d90a73556f64 pool/main/v/vim/vim-tiny_9.1.1230-2_amd64.deb
