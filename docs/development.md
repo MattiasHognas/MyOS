@@ -363,7 +363,14 @@ after; `tools/bench/results/53b2cdd.csv` and `6be6e89.csv`):
 reads of EROFS were 10% to 30% slower in two of five runs of that
 night, this change's among them and one of its base's code: the disk,
 not the code. The rename and the unlink of a file whose blocks are
-freed, changed after that (below), were not measured. What a release
+freed changed after that (below): the whole, 1160aae against main at
+d885d72, two runs of each in turn (`d885d72.csv` and `1160aae.csv`
+hold the second), main → the change: `native_stat` 400, 414 → 406,
+404; `native_lookup` 590, 581 → 584, 585; `native_tree_walk` 733, 725
+→ 730, 724; `native_create` 3950, 4021 → 4253, 4012; `native_unlink`
+2305, 2324 → 2371, 2330; `native_rand_write` 5508, 5228 → 5361, 5360.
+One run's creates differ by 8% and the next by none: two runs of one
+build are that far apart. What a release
 build does per call, as read from the code:
 
 - The page cache: `getPage` returns the entry alone (whether it was made
