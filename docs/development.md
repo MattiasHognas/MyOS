@@ -294,9 +294,9 @@ after the tables are the history, oldest first within each part.
 
 | Benchmark | myfs ÷ ext4, 1 copy | 4 copies | Task |
 | --- | --- | --- | --- |
-| `stat` | 2.6 | 3.0 | FS-55 |
-| `lookup` in a directory of 10 000 | 2.9 | 2.8 | FS-55 |
-| `tree_walk` (`getdents64` and `stat`) | 6.2 | – | FS-55 |
+| `stat` | 2.6 | 3.0 | – (FS-55, 2026-12-09: within twice) |
+| `lookup` in a directory of 10 000 | 2.9 | 2.8 | FS-103 |
+| `tree_walk` (`getdents64` and `stat`) | 6.2 | – | – (FS-58, FS-55, 2026-12-09: within twice) |
 | `rand_read`, cached | 1.3 | 1.4 | IO-1 |
 | `seq_read`, cached | 1.6 | 1.5 | IO-1 |
 | `seq_read_cold` | 2.4 | 2.6 | IO-2 |
@@ -308,7 +308,7 @@ after the tables are the history, oldest first within each part.
 | `fsync_append` (2026-12-09, c2719cf and FS-7) | 1.05 | 0.59 | – |
 
 EROFS on both: `erofs_lookup` 3.2 and 8.7 (FS-15), `erofs_seq_read_cold`
-2.6 and 2.5 (FS-17, FS-39), `erofs_tree_walk` 7.5 (FS-55). FAT32
+2.6 and 2.5 (FS-17, FS-39), `erofs_tree_walk` 7.5 (2.5 since FS-58, 2026-12-09). FAT32
 on both, with four copies: `vfat_lookup` 11.8, `vfat_stat` 15.0,
 `vfat_rand_read_cold` 4.8 (FS-26, FS-27); with one it is at or ahead of
 Linux's but for `vfat_lookup` (2.6), `vfat_stat` (1.9) and `vfat_unlink`
@@ -586,6 +586,34 @@ first 602, 514, 585, 838 (the stock benchmark: 604, 515, 585, 839);
 path instead of the heap, 584, 494, 563, 821; myfs's and EROFS's own
 `list` (a stage of entries read under the volume's lock, myfs's in one
 pass over its leaves), 465, 477, 538, 822 (FAT32 has no `list`).
+
+A `stat` and a lookup (FS-55, 2026-12-09). Profiled from the stock
+benchmark and from local builds that loop the walk and the lookup (the
+profile with each sample's two callers): of a `stat` of a file, the
+table of mounts read for whether one lay below it (`mountBelow`,
+`sees`), the path copied from the program a page at a time (up to 4 KiB
+for a path of 30 bytes), the descriptor's table locked twice for a path
+relative to it (`getFile`, then `lacks`); of a lookup that the cache of
+names did not have, the directory walked to from the volume's root by
+its path for each name. One change at a time, the stock benchmark
+(`native_tree_walk` from the looped build), ns, `native_stat` with 1, 2
+and 4 copies, `native_lookup` with 1, 2 and 4, `native_tree_walk`: at
+first (aa82169) 415, 426, 472; 657, 479, 486; 465. The table of mounts
+read only for what the filesystem has nothing at (`vfs.mountsCount`):
+364, 371, 418; 613, 421, 433; 430. The path copied in pieces of 128
+bytes, then twice the last: 368, 381, 426; 570, 425, 436; 419. The
+descriptor and its rights taken under one lock: 359, 375, 425; 580,
+437, 432; 410. The end of a read of the cache of names a plain store,
+not a locked add (only its CPU writes its count, with interrupts off):
+356, 372, 420; 558, 411, 428; 418. A name asked of its directory by the
+directory's handle (`Fs.what_in`, myfs and EROFS): 368, 364, 418; 515,
+422, 436; 418 (`native_lookup` with 1 copy 472–705 among a run's
+rounds before, 449–580 after). Tried and left out: myfs's cache of
+inodes with two slots for each hash (a quarter of 10 000 inodes pushed
+out of a slot of one): 360, 383, 432; 595, 470, 641; 443, and again
+346, 375, 453; 583, 450, 514; 426. Linux in the run of 6be6e89: 205,
+210, 235; 240, 209, 207; 260. `native_stat` and `native_tree_walk` are
+within twice Linux's; `native_lookup` is not (FS-103).
 
 The heap is kept ahead of need (FS-91, 2026-12-09: a look at one flag
 on the way back to user mode and after an interrupt's handler; an

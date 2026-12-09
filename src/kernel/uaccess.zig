@@ -67,18 +67,25 @@ const PAGE_SIZE = 4096;
 /// Copy the NUL-terminated string at the user address `src` into `dst`,
 /// including the NUL, and return its length without it.
 ///
-/// The string is read up to the end of one page at a time, so a string that
-/// ends just before an unmapped page is not a fault. `error.TooLong` means
-/// `dst` filled up before a NUL was found.
+/// The string is read in pieces that never cross the end of a page, so a
+/// string that ends just before an unmapped page is not a fault: the
+/// first of `FIRST_PIECE` bytes (a path is mostly shorter), each after
+/// twice the last, so a short string is not copied with the rest of its
+/// page behind it. `error.TooLong` means `dst` filled up before a NUL was
+/// found.
 pub fn copyStringFromUser(dst: []u8, src: u64) StringError!usize {
     var done: usize = 0;
-    while (done < dst.len) {
+    var piece: usize = FIRST_PIECE;
+    while (done < dst.len) : (piece *|= 2) {
         const addr = std.math.add(u64, src, done) catch return error.Fault;
         const in_page: usize = @intCast(PAGE_SIZE - addr % PAGE_SIZE);
-        const part = dst[done..][0..@min(in_page, dst.len - done)];
+        const part = dst[done..][0..@min(in_page, dst.len - done, piece)];
         copyFromUser(part, addr) catch return error.Fault;
         if (std.mem.indexOfScalar(u8, part, 0)) |i| return done + i;
         done += part.len;
     }
     return error.TooLong;
 }
+
+/// The first piece `copyStringFromUser` reads.
+const FIRST_PIECE = 128;

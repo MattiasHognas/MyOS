@@ -201,6 +201,7 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         // A directory's place on the volume, which never changes.
         .dirs_last = true,
         .list = list,
+        .what_in = whatIn,
     };
 }
 
@@ -445,12 +446,40 @@ noinline fn whatLocked(v: *Volume, path: []const u8, out: *vfs.What, target: []u
             v.names.put(path, &ino);
         },
     }
+    whatOfInode(v, &ino, out, target);
+}
+
+/// `vfs.Fs.what_in`: `what` of `name` in the directory whose nid is
+/// `dir - 1`, found in it by name, not by the path from the root.
+fn whatIn(ctx: *anyopaque, dir: u64, name: []const u8, out: *vfs.What, target: []u8) void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    whatInLocked(v, dir, name, out, target);
+}
+
+/// `whatIn` with the volume locked, in a frame of its own (two inodes).
+noinline fn whatInLocked(v: *Volume, dir: u64, name: []const u8, out: *vfs.What, target: []u8) void {
+    out.* = .{};
+    var d: erofs.Inode = undefined;
+    v.vol.inode(dir - 1, &d) catch return;
+    var ino: erofs.Inode = undefined;
+    v.vol.find(&d, name, &ino) catch |e| {
+        if (e == error.NotFound or e == error.NotDirectory) out.kind = .none;
+        return;
+    };
+    whatOfInode(v, &ino, out, target);
+}
+
+/// The rest of `what` once the inode is found: its kind, its handle, a
+/// link's target.
+fn whatOfInode(v: *Volume, ino: *const erofs.Inode, out: *vfs.What, target: []u8) void {
     out.handle = ino.nid + 1;
     switch (ino.kind) {
         .file => out.kind = .file,
         .directory => out.kind = .directory,
         .symlink => {
-            out.target_len = v.vol.readLink(&ino, target) catch return;
+            out.target_len = v.vol.readLink(ino, target) catch return;
             out.kind = .symlink;
         },
         else => out.kind = .other,

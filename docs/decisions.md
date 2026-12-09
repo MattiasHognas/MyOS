@@ -533,6 +533,24 @@ A decision that is changed is changed here too, with the date and why.
   takes one from the heap, as a path does). A directory's path longer
   than `PATH_MAX` (one moved deep after it was opened) is copied into
   the heap as before. Measured: [development](development.md#storage-against-linux).
+- **A walk asks a name of the directory it stands in, by the
+  directory's handle** (2026-12-09, FS-55): a filesystem whose
+  directories' handles last (`Fs.dirs_last`: myfs's inode numbers,
+  never given again; EROFS's nids) has `Fs.what_in`, the name looked up
+  in the directory the walk found, where it was asked `what` of the
+  path from its root. Reasons: a name the cache of names did not have
+  cost a walk of the volume from its root, a lookup in each directory
+  on the way, where Linux's `->lookup` is asked of the parent's inode;
+  the handle is what the walk already holds. The overlay has none (a
+  directory of the overlay is a merge of the layers' found by its
+  path), and a filesystem below a file is asked by the path as before
+  (it says what is below: `ENOTDIR` is the caller's). Also: whether a
+  mount lies below a name is read from the table of mounts only for
+  what the filesystem has nothing at (a mount below a file does not
+  make it a directory, as on Linux, where one cannot mount below a
+  file); and a string is copied from a program in pieces that grow
+  (128 bytes first) and never cross a page, not a page's rest at once.
+  Measured: [development](development.md#storage-against-linux).
 - **myfs's whiteouts and opaque directories are its own format, not
   overlayfs's** (2026-12-07): myfs has no extended attributes, so a
   whiteout is a directory entry of the type `DT_WHT` with inode 0 (as

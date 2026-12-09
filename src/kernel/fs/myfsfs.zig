@@ -706,6 +706,7 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         .link_of = linkOf,
         .root = myfs.format.ROOT_INO,
         .list = list,
+        .what_in = whatInDir,
     };
     if (!v.read_only) {
         fs.create = create;
@@ -1364,6 +1365,26 @@ fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
     };
     namesPut(v, path, ino);
     whatOf(v, ino, out, target);
+}
+
+/// `vfs.Fs.what_in`: `what` of `name` in the directory inode `dir`, one
+/// entry looked up, not the path walked from the root (nor kept by its
+/// path: the VFS's cache of names keeps it).
+fn whatInDir(ctx: *anyopaque, dir: u64, name: []const u8, out: *vfs.What, target: []u8) void {
+    const v = volumeOf(ctx);
+    readBegin(v);
+    defer readDone(v);
+    out.* = .{};
+    const e = v.vol.lookup(dir, name) catch |err| {
+        // (Only what the volume says is not there, as `what`.)
+        if (err == error.NotFound or err == error.NotDirectory) out.kind = .none;
+        return;
+    } orelse {
+        out.kind = .none;
+        return;
+    };
+    // A whiteout as `resolve` gives it: inode 0.
+    whatOf(v, if (e.whiteout) 0 else e.ino, out, target);
 }
 
 /// The rest of `what` once the path is resolved, in a frame of its own

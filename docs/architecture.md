@@ -490,7 +490,10 @@ topmost read-only layer's handle of it if such a layer has it, before
 it is copied up and after (the read-only layers never change, and a
 directory one of them has a part of is never renamed: `EXDEV`), and
 the top layer's own if the top alone has it; a directory made where a
-read-only layer's was taken away is another, the top's alone. A
+read-only layer's was taken away is another, the top's alone. A name
+the cache of names does not have is asked of the directory the walk
+stands in, by its handle, where the filesystem can (`Fs.what_in`: myfs
+and EROFS), not by the path from the filesystem's root. A
 listing is asked of a filesystem a batch at a time (`Fs.list`,
 `vfs.list`): `getdents64` fills a batch of records in kernel memory
 (in the buffer its CPU keeps for a path, so nothing from the heap) and

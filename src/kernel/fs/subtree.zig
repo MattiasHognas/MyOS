@@ -43,6 +43,7 @@ const forwarded = [_][]const u8{
     "rmdir_whiteout", "mkdir_opaque", "create_unnamed", "link_unnamed", "mkdir_as",
     "symlink_as",     "copy_up",      "set_times",      "root",         "link_of",
     "dev",            "uncached",     "generated",      "dirs_last",      "list",
+    "what_in",
 };
 
 // Every field of `vfs.Fs` is in `forwarded`: one added to it fails the
@@ -117,6 +118,7 @@ pub fn make(gpa: std.mem.Allocator, inner: *const vfs.Fs, dir: []const u8, out: 
     if (i.sync != null) out.sync = sync;
     if (i.statfs != null) out.statfs = statfs;
     if (i.what != null) out.what = what;
+    if (i.what_in != null) out.what_in = whatIn;
     if (i.node_of != null) out.node_of = nodeOf;
     if (i.file_meta != null) out.file_meta = fileMeta;
     if (i.whiteout != null) out.whiteout = whiteout;
@@ -374,6 +376,18 @@ fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
     };
     defer drop(s, p);
     s.inner.what.?(s.inner.ctx, p, out, target);
+}
+
+/// `vfs.Fs.what_in`: the inner filesystem's, whose handles these are; a
+/// name that is not one (empty, `.`, `..`, with a slash) is nothing
+/// here, so nothing above the directory is reached by it.
+fn whatIn(ctx: *anyopaque, dir: u64, name: []const u8, out: *vfs.What, target: []u8) void {
+    const s = of(ctx);
+    if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) {
+        out.* = .{ .kind = .none };
+        return;
+    }
+    s.inner.what_in.?(s.inner.ctx, dir, name, out, target);
 }
 
 fn nodeOf(ctx: *anyopaque, handle: u64, path: []const u8) ?vfs.Node {

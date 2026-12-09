@@ -890,8 +890,47 @@ fn userCopyChecksIn(p0: ?u64, p1: ?u64, ro: ?u64) u32 {
     uaccess.copyFromUser(buf[0..0], 0x40_2000) catch return 22;
     uaccess.copyToUser(end, buf[0..0]) catch return 23;
 
+    const strings = stringChecks(first, second);
+    if (strings != 0) return 30 + strings;
+
     // The user-access window is closed again after successful and failed copies.
     if (cpu.readFlags() & (1 << 18) != 0) return 24; // RFLAGS.AC
+    return 0;
+}
+
+/// `copyStringFromUser`, which reads in pieces (128 bytes, then twice
+/// the last) that stop at a page's end: strings of every length around
+/// the pieces' ends, one across the two pages, one that ends at the last
+/// byte before the hole, one that runs into it, and one longer than the
+/// buffer. `first` and `second` are the pages at 0x400000 and 0x401000;
+/// 0x402000 is unmapped.
+fn stringChecks(first: [*]u8, second: [*]u8) u32 {
+    var dst: [1024]u8 = undefined;
+    const lengths = [_]usize{ 0, 1, 126, 127, 128, 129, 383, 384, 385, 895, 896, 897, 1022 };
+    for (lengths) |len| {
+        for ([_]usize{ 0, 0x10, 0xF00 }) |start| {
+            // The string at `start` in the first page, a NUL after it, and
+            // bytes that are no NUL behind.
+            for (0..0x2000 - start) |k| {
+                const b: u8 = if (k == len) 0 else 'a' + @as(u8, @intCast(k % 26));
+                if (start + k < 0x1000) first[start + k] = b else second[start + k - 0x1000] = b;
+            }
+            const got = uaccess.copyStringFromUser(&dst, 0x40_0000 + start) catch return 1;
+            if (got != len or dst[len] != 0) return 2;
+            for (0..len) |k| if (dst[k] != 'a' + @as(u8, @intCast(k % 26))) return 3;
+        }
+    }
+    // Ends at the last byte before the hole: no fault.
+    @memset(second[0xF00..0xFFF], 'x');
+    second[0xFFF] = 0;
+    const got = uaccess.copyStringFromUser(&dst, 0x40_1F00) catch return 4;
+    if (got != 0xFF) return 5;
+    // Runs into the hole: a fault.
+    second[0xFFF] = 'x';
+    if (uaccess.copyStringFromUser(&dst, 0x40_1F00)) |_| return 6 else |e| if (e != error.Fault) return 7;
+    // Longer than the buffer: too long, before the hole is reached.
+    @memset(second[0..0x1000], 'y');
+    if (uaccess.copyStringFromUser(dst[0..300], 0x40_1000)) |_| return 8 else |e| if (e != error.TooLong) return 9;
     return 0;
 }
 

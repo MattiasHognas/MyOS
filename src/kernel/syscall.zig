@@ -276,12 +276,10 @@ const Path = struct {
                 break :held fromHeld(p.cwd.?, v, raw, out, base_buf, w);
             }
             w.relative_to_dir = true;
-            const of = getFile(w.dirfd) orelse return err(.BADF);
-            if (lacks(w.dirfd, "lookup")) {
-                putFile(of);
-                return err(.PERM);
-            }
+            var rights: proc.Rights = undefined;
+            const of = getFileRights(w.dirfd, &rights) orelse return err(.BADF);
             defer putFile(of);
+            if (!rights.lookup) return err(.PERM);
             if (of.kind != .directory) return err(.NOTDIR);
             break :held fromHeld(of.dir.?, v, raw, out, base_buf, w);
         };
@@ -2416,6 +2414,22 @@ fn getFileWith(fd_arg: u64, comptime right: []const u8) ?*OpenFile {
     const at = nospec.index(fd, p.files.len);
     const of = p.files[at] orelse return null;
     if (!@field(p.fd_info[at].rights, right)) return null;
+    open_file.retain(of);
+    return of;
+}
+
+/// `getFile`, and the descriptor's rights into `rights`: the table's lock
+/// taken once for both (a path relative to a descriptor took it twice,
+/// `getFile` and `lacks`).
+fn getFileRights(fd_arg: u64, rights: *proc.Rights) ?*OpenFile {
+    const fd = fdArg(fd_arg);
+    const p = thread.current().process orelse return null;
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    if (fd >= p.files.len) return null;
+    const at = nospec.index(fd, p.files.len);
+    const of = p.files[at] orelse return null;
+    rights.* = p.fd_info[at].rights;
     open_file.retain(of);
     return of;
 }

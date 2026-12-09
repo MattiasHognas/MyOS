@@ -992,6 +992,12 @@ pub const Fs = struct {
     /// `next` leaves it). A filesystem without it is asked by `next`, an
     /// entry at a time (`listIn`).
     list: ?*const fn (ctx: *anyopaque, dir: []const u8, cookie: *u64, to: *List) void = null,
+    /// `what` of the name `name` in the directory whose handle is `dir`
+    /// (as `what` gave it): the directory found by its handle, not walked
+    /// to by its path (Linux's `->lookup` of a directory's inode). Only
+    /// for a filesystem whose directories' handles last (`dirs_last`).
+    /// Null: `what` of the path.
+    what_in: ?*const fn (ctx: *anyopaque, dir: u64, name: []const u8, out: *What, target: []u8) void = null,
 };
 
 /// A name in a directory of a filesystem: what a call that changes the
@@ -2022,7 +2028,12 @@ const Walk = struct {
             .link_only => return fs.readlink.?(fs.ctx, rest, target),
             .what => {},
         }
-        whatIn(fs, rest, &st.w, target);
+        // Asked of the directory the walk stands in, by its handle, where
+        // the filesystem can (`Fs.what_in`): not walked to from its root.
+        const dir = st.w.handle;
+        if (fs.what_in != null and fs.dirs_last and st.w.kind == .directory and dir != 0) {
+            fs.what_in.?(fs.ctx, dir, name, &st.w, target);
+        } else whatIn(fs, rest, &st.w, target);
         return st.afterAsking(name, target);
     }
 
@@ -2164,6 +2175,9 @@ pub const Kind = struct {
     kind: names_core.Kind,
     fifo: u64 = 0,
     /// A mount lies below it: it is a directory if it is nothing else.
+    /// Asked only of what the filesystem has as nothing else
+    /// (`mountsCount`); false for a file, a directory, a link or a
+    /// special file.
     mount_below: bool = false,
     /// A file of a filesystem whose files the kernel makes when one is
     /// opened (`Fs.generated`), and its handle there, which says which.
@@ -2177,14 +2191,25 @@ pub fn kindOf(path: []const u8) Kind {
     var a: Answer = undefined;
     whatAt(&at, &.{}, &a);
     const made = a.w.kind == .file and at.fs().generated;
-    return .{ .kind = a.w.kind, .fifo = a.w.fifo, .mount_below = mountBelow(path), .generated = made, .handle = if (made) a.w.handle else 0 };
+    return .{ .kind = a.w.kind, .fifo = a.w.fifo, .mount_below = mountsCount(a.w.kind) and mountBelow(path), .generated = made, .handle = if (made) a.w.handle else 0 };
 }
 
 /// `kindOf` of the path `walked` is of (`walk`), by what the walk found:
 /// nothing is walked again.
 pub fn kindOfWalked(path: []const u8, walked: *const Walked) Kind {
     if (walked.instance == 0) return kindOf(path);
-    return .{ .kind = walked.kind, .fifo = walked.fifo, .mount_below = mountBelow(path), .generated = walked.generated, .handle = if (walked.generated) walked.handle else 0 };
+    return .{ .kind = walked.kind, .fifo = walked.fifo, .mount_below = mountsCount(walked.kind) and mountBelow(path), .generated = walked.generated, .handle = if (walked.generated) walked.handle else 0 };
+}
+
+/// Whether a mount below a name of the kind `k` makes it a directory
+/// (`Kind.mount_below`): only where the filesystem has nothing there (or
+/// what it cannot say); what it has is what the name is. The table of
+/// mounts is not read for every `stat` of a file.
+fn mountsCount(k: names_core.Kind) bool {
+    return switch (k) {
+        .file, .directory, .symlink, .fifo => false,
+        else => true,
+    };
 }
 
 /// Look up the file at `path`. Returns null if there is none (or it is a
