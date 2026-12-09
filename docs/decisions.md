@@ -463,6 +463,22 @@ A decision that is changed is changed here too, with the date and why.
   before the cache is asked. What `stat` says beyond the kind (size,
   times) stays the filesystem's, from its node: an inode cache is the
   filesystems' own task.
+- **A listing goes in batches, and the overlay keeps which layers apply
+  under a directory** (2026-12-09, FS-54): `getdents64` hands the
+  filesystem a batch to fill (`vfs.Fs.list`, optional: a filesystem
+  without it is asked `next` an entry at a time), so a directory is
+  found once a batch, not once an entry; the batch is written into
+  kernel memory and copied out after the filesystem returned (no copy to
+  a program, which can fault, under a filesystem's lock; nothing that
+  asks a filesystem, a special file's type, while it lists). The
+  overlay keeps, for a few directories, which layers apply under them,
+  good while its count of changes stands still. Reasons: through the
+  overlay a listing cost six times Linux's, most of it the directory
+  found over the layers again for each entry and a path's buffer taken
+  from the heap for each; a walk from the root over the layers is what
+  overlayfs keeps with each dentry. The memo assumes what the VFS's
+  cache of names of the overlay already does: the top layer is changed
+  only through the overlay. Measured: [development](development.md#storage-against-linux).
 - **myfs's whiteouts and opaque directories are its own format, not
   overlayfs's** (2026-12-07): myfs has no extended attributes, so a
   whiteout is a directory entry of the type `DT_WHT` with inode 0 (as

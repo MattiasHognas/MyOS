@@ -273,6 +273,40 @@ fn waitFor(pid: u64) u64 {
 /// names in it are found from both, the new one and the layer's, and
 /// its number is what it was. A directory made in it and renamed there
 /// is followed. What was made is removed again.
+var whole: [8192]u8 align(8) = undefined;
+var parts: [8192]u8 align(8) = undefined;
+
+/// The records the directory `fd` lists from its start, `size` bytes a
+/// call at most, one after another into `out`; their length.
+fn records(fd: u64, size: usize, out: []u8) usize {
+    expect(lib.syscall(Sys.lseek, fd, 0, 0) == 0, 160);
+    var len: usize = 0;
+    while (true) {
+        const n = lib.syscall(Sys.getdents64, fd, @intFromPtr(&dents), size);
+        expect(!lib.isError(n) and n <= size, 161);
+        if (n == 0) return len;
+        expect(len + n <= out.len, 161);
+        @memcpy(out[len..][0..n], dents[0..n]);
+        len += n;
+    }
+}
+
+/// `getdents64` of the directory `fd` (a few entries, through an
+/// overlay's layers) gives the same records, positions too, with a
+/// buffer of room for one or two as with a large one (each call goes on
+/// from the position the last record of the one before says); and with
+/// a buffer too small for the first, `EINVAL`.
+fn sameInBatches(fd: u64) void {
+    const all = records(fd, dents.len, &whole);
+    expect(all > 0, 162);
+    for ([_]usize{ 280, 64 }) |size| {
+        const got = records(fd, size, &parts);
+        expect(got == all and std.mem.eql(u8, whole[0..all], parts[0..got]), 163);
+    }
+    expect(lib.syscall(Sys.lseek, fd, 0, 0) == 0, 166);
+    expect(lib.syscall(Sys.getdents64, fd, @intFromPtr(&dents), 8) == lib.err(.INVAL), 166);
+}
+
 fn layered(dir: [*:0]const u8, name: [*:0]const u8) void {
     const fd = openDir(dir);
     expect(!lib.isError(fd), 140);
@@ -291,6 +325,9 @@ fn layered(dir: [*:0]const u8, name: [*:0]const u8) void {
     expect((stat(".") orelse lib.exit(147)).ino == before.ino, 147);
     expect(std.mem.indexOf(u8, listing(fd), "dirobj-new ") != null, 148);
     expect(std.mem.indexOf(u8, listing(fd), std.mem.span(name)) != null, 148);
+    // Its listing, over both layers now, the same record for record
+    // however small the buffer; a buffer too small for one is refused.
+    sameInBatches(fd);
     // A directory made in it, held, and renamed there.
     expect(mkdir("dirobj-sub") == 0, 149);
     const sub = openAt(fd, "dirobj-sub", O.RDONLY | O.DIRECTORY);

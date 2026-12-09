@@ -42,7 +42,7 @@ const forwarded = [_][]const u8{
     "fold_case",      "kind",         "device",         "whiteout",     "rename_whiteout",
     "rmdir_whiteout", "mkdir_opaque", "create_unnamed", "link_unnamed", "mkdir_as",
     "symlink_as",     "copy_up",      "set_times",      "root",         "link_of",
-    "dev",            "uncached",     "generated",      "dirs_last",
+    "dev",            "uncached",     "generated",      "dirs_last",      "list",
 };
 
 // Every field of `vfs.Fs` is in `forwarded`: one added to it fails the
@@ -97,6 +97,7 @@ pub fn make(gpa: std.mem.Allocator, inner: *const vfs.Fs, dir: []const u8, out: 
     };
     if (i.is_dir != null) out.is_dir = isDir;
     if (i.next != null) out.next = next;
+    if (i.next != null or i.list != null) out.list = list;
     if (i.readlink != null) out.readlink = readLink;
     if (i.create != null) out.create = create;
     if (i.mkdir != null) out.mkdir = mkdir;
@@ -221,6 +222,14 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
     const p = join(s, dir) orelse return null;
     defer drop(s, p);
     return s.inner.next.?(s.inner.ctx, p, cookie, name_buf);
+}
+
+/// `vfs.Fs.list`: the path joined once for the whole batch.
+fn list(ctx: *anyopaque, dir: []const u8, cookie: *u64, to: *vfs.List) void {
+    const s = of(ctx);
+    const p = join(s, dir) orelse return;
+    defer drop(s, p);
+    vfs.listIn(s.inner, p, cookie, to);
 }
 
 fn readLink(ctx: *anyopaque, path: []const u8, buf: []u8) ?usize {

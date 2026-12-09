@@ -4310,15 +4310,10 @@ fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
     const len = @min(count, abi.MAX_RW_COUNT);
     if (!user_range.valid(buf, len)) return err(.FAULT);
 
-    var position = open_file.getOffset(of);
-    var done: u64 = 0;
-    // A name and a record, from the heap: a listing goes deep into a
-    // filesystem from here.
-    const RECORD = abi.DIRENT_HEADER + vfs.NAME_MAX + 8;
-    const scratch = heap.allocator.alloc(u8, vfs.NAME_MAX + RECORD) catch return err(.NOMEM);
+    // A name and a batch of records, from the heap (one small block: a
+    // listing goes deep into a filesystem from here).
+    const scratch = heap.allocator.alloc(u8, LIST_SCRATCH) catch return err(.NOMEM);
     defer heap.allocator.free(scratch);
-    const name_buf = scratch[0..vfs.NAME_MAX];
-    const record = scratch[vfs.NAME_MAX..];
     // In a view: what it hides is not listed (`view.zig`).
     const v: ?*kview.View = if (thread.current().process) |p| @atomicLoad(?*kview.View, &p.view, .acquire) else null;
     const child_buf: []u8 = if (v != null) (heap.allocator.alloc(u8, abi.PATH_MAX + vfs.NAME_MAX + 1) catch return err(.NOMEM)) else &.{};
@@ -4329,42 +4324,144 @@ fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
     const now = DirText.of(of.dir.?) orelse return err(.NOMEM);
     defer now.deinit();
     if (now.gone) return err(.NOENT);
-    const path = now.text;
+    var r: Records = .{ .buf = scratch[vfs.NAME_MAX + 1 ..], .room = len, .dir = now.text, .extra = extraEntries(now.text), .view = v, .child = child_buf };
+    var position = open_file.getOffset(of);
+    var done: u64 = 0;
+    // A batch at a time (`Records`): the filesystem fills the scratch
+    // with what fits, which is then copied out at once.
     while (true) {
-        const before = position;
-        const entry = nextEntry(path, &position, name_buf) orelse break;
-        if (v != null and !std.mem.eql(u8, entry.name, ".") and !std.mem.eql(u8, entry.name, "..")) {
-            const dir = if (path.len == 1) "" else path;
-            const child = std.fmt.bufPrint(child_buf, "{s}/{s}", .{ dir, entry.name }) catch continue;
-            if (!kview.sees(v, child)) continue;
-        }
-        const size = std.mem.alignForward(usize, abi.DIRENT_HEADER + entry.name.len + 1, 8);
-        if (size > len - done) {
-            position = before; // it comes with the next call
-            if (done == 0) return err(.INVAL);
+        r.used = 0;
+        const more = r.batch(&position, scratch[0 .. vfs.NAME_MAX + 1]);
+        if (r.used == 0) {
+            if (more and done == 0) return err(.INVAL); // not one entry fits
             break;
         }
-        @memset(record[0..size], 0);
-        // An inode number, which is never 0 and is what `stat` gives: the
-        // filesystem's own where it has numbers (one on a disk, a file of
-        // `/tmp` or the image), else one made of the path (`pathIno`); "." and
-        // ".." the directories' own.
-        std.mem.writeInt(u64, record[0..8], if (entry.ino != 0) entry.ino else entryIno(path, entry.name), .little);
-        std.mem.writeInt(u64, record[8..16], position, .little);
-        std.mem.writeInt(u16, record[16..18], @intCast(size), .little);
-        record[18] = entry.type;
-        @memcpy(record[abi.DIRENT_HEADER..][0..entry.name.len], entry.name);
-        uaccess.copyToUser(buf + done, record[0..size]) catch return err(.FAULT);
-        done += size;
+        r.typeSpecials();
+        uaccess.copyToUser(buf + done, r.buf[0..r.used]) catch return err(.FAULT);
+        done += r.used;
+        r.room -= r.used;
+        if (!more) break;
     }
     open_file.setOffset(of, position);
     return done;
 }
 
+/// What `getdents64` takes from the heap for a call: room for a name
+/// (`vfs.NAME_MAX` and one), and for the records of a batch (one of the
+/// longest name at least). A small block of the heap's (`heap.SMALL_MAX`).
+const LIST_SCRATCH = 2048;
+
+/// A type a record is given while its filesystem is listing it, for a
+/// special file whose type is asked of the filesystem after
+/// (`Records.typeSpecials`); never copied out.
+const DT_LATER: u8 = 0xff;
+
+/// The records of a `getdents64` call, a batch at a time: written into
+/// `buf` as a filesystem hands its entries over (`vfs.List`), with
+/// nothing asked of any filesystem meanwhile.
+const Records = struct {
+    buf: []u8,
+    used: usize = 0,
+    /// What is left of the program's buffer.
+    room: u64,
+    /// The directory, as it is named now.
+    dir: []const u8,
+    /// What this file lists of `dir` itself (`extraEntries`).
+    extra: []const ListEntry,
+    /// The caller's view, and room for an entry's path to ask it with.
+    view: ?*kview.View,
+    child: []u8,
+    /// A record of the batch waits for its type (`DT_LATER`).
+    special: bool = false,
+
+    /// The entries from `position` on, as many as fit: "." and "..",
+    /// then `extra`, then the filesystem's (`vfs.list`, their positions
+    /// moved up by `LIST_BASE`). `position` is moved past the last one
+    /// taken. True: stopped short of the end, for want of room.
+    fn batch(r: *Records, position: *u64, name_buf: []u8) bool {
+        while (position.* < LIST_BASE) {
+            const index: usize = @intCast(position.*);
+            const e: ListEntry = if (index < 2)
+                .{ .name = if (index == 0) "." else "..", .type = abi.DT.DIR }
+            else if (index - 2 < r.extra.len)
+                r.extra[index - 2]
+            else {
+                position.* = LIST_BASE;
+                break;
+            };
+            if (!r.add(e.name, e.type, entryIno(r.dir, e.name), position.* + 1)) return true;
+            position.* += 1;
+        }
+        var cookie = position.* - LIST_BASE;
+        var l: vfs.List = .{ .ctx = r, .take = take, .name_buf = name_buf };
+        vfs.list(r.dir, &cookie, &l);
+        position.* = cookie + LIST_BASE;
+        return l.full;
+    }
+
+    /// `vfs.List.take`: a filesystem's entry, which `after` is past.
+    fn take(ctx: *anyopaque, e: *const vfs.DirEntry, after: u64) bool {
+        const r: *Records = @ptrCast(@alignCast(ctx));
+        // Not twice, if the filesystem has a directory of that name too.
+        for (r.extra) |x| {
+            if (std.mem.eql(u8, x.name, e.name)) return true;
+        }
+        const t: u8 = switch (e.kind) {
+            .directory => abi.DT.DIR,
+            .file => abi.DT.REG,
+            .symlink => abi.DT.LNK,
+            .fifo => DT_LATER,
+        };
+        // An inode number, which is never 0 and is what `stat` gives:
+        // the filesystem's own where it has numbers (one on a disk, a
+        // file of `/tmp` or the image), else one made of the path.
+        return r.add(e.name, t, if (e.ino != 0) e.ino else pathIno(r.dir, e.name), after + LIST_BASE);
+    }
+
+    /// The record of `name` into the batch (`after`: the position past
+    /// it); false if it does not fit. One the caller's view hides is
+    /// passed over.
+    fn add(r: *Records, name: []const u8, t: u8, ino: u64, after: u64) bool {
+        if (r.view != null and !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..")) {
+            const dir = if (r.dir.len == 1) "" else r.dir;
+            const child = std.fmt.bufPrint(r.child, "{s}/{s}", .{ dir, name }) catch return true;
+            if (!kview.sees(r.view, child)) return true;
+        }
+        const size = std.mem.alignForward(usize, abi.DIRENT_HEADER + name.len + 1, 8);
+        if (size > r.room - r.used or size > r.buf.len - r.used) return false;
+        const record = r.buf[r.used..][0..size];
+        @memset(record, 0);
+        std.mem.writeInt(u64, record[0..8], ino, .little);
+        std.mem.writeInt(u64, record[8..16], after, .little);
+        std.mem.writeInt(u16, record[16..18], @intCast(size), .little);
+        record[18] = t;
+        @memcpy(record[abi.DIRENT_HEADER..][0..name.len], name);
+        r.used += size;
+        if (t == DT_LATER) r.special = true;
+        return true;
+    }
+
+    /// The types of the batch's special files, asked of the filesystem
+    /// now that it is done listing (`specialType`).
+    noinline fn typeSpecials(r: *Records) void {
+        if (!r.special) return;
+        r.special = false;
+        var at: usize = 0;
+        while (at < r.used) {
+            const size = std.mem.readInt(u16, r.buf[at + 16 ..][0..2], .little);
+            if (r.buf[at + 18] == DT_LATER) {
+                const name = std.mem.sliceTo(r.buf[at + abi.DIRENT_HEADER .. at + size], 0);
+                r.buf[at + 18] = specialType(r.dir, name);
+            }
+            at += size;
+        }
+    }
+};
+
 /// The inode number of the entry `name` of the directory `dir` that its
 /// filesystem numbers not: as `stat` gives it (`pathIno`; for "." and
-/// "..", the directory's and its parent's, `directoryStat`). A function of
-/// its own: `directoryStat`'s `Stat` is not in `sysGetdents64`'s frame.
+/// "..", the directories' own, `directoryStat`). A function of its own:
+/// `directoryStat`'s `Stat` is not in `sysGetdents64`'s frame.
 noinline fn entryIno(dir: []const u8, name: []const u8) u64 {
     if (std.mem.eql(u8, name, ".")) return directoryStat(dir).ino;
     if (std.mem.eql(u8, name, "..")) {
@@ -4374,8 +4471,8 @@ noinline fn entryIno(dir: []const u8, name: []const u8) u64 {
     return pathIno(dir, name);
 }
 
-/// One entry of a listing, for `getdents64`.
-const ListEntry = struct { name: []const u8, type: u8, ino: u64 = 0 };
+/// One entry this file lists of a directory itself (`extraEntries`).
+const ListEntry = struct { name: []const u8, type: u8 };
 
 /// Positions of a listing before what the filesystem layer gives: "."
 /// and "..", then what this file adds to a directory (`extraEntries`).
@@ -4389,61 +4486,6 @@ noinline fn extraEntries(dir: []const u8) []const ListEntry {
     const DIR = abi.DT.DIR;
     if (dir.len == 1) return &.{ .{ .name = "proc", .type = DIR }, .{ .name = "dev", .type = DIR }, .{ .name = "sys", .type = DIR } };
     return &.{};
-}
-
-/// The entry of the directory `dir` at `position`, which is moved past it;
-/// null at the end. Position 0 is the start.
-noinline fn nextEntry(dir: []const u8, position: *u64, name_buf: []u8) ?ListEntry {
-    // (A small frame: the filesystem is asked from here, and goes deep.)
-    const extra = extraEntries(dir);
-    var out: ListEntry = undefined;
-    switch (ownEntry(extra, position, &out)) {
-        .entry => return out,
-        .end => return null,
-        .filesystem => {},
-    }
-    return if (fsEntry(dir, extra, position, LIST_BASE, name_buf, &out)) out else null;
-}
-
-/// What this file lists of `dir` itself, before the filesystem's entries:
-/// "." and "..", then `extra`.
-/// `.filesystem`: the filesystem's turn, its positions moved up by
-/// `LIST_BASE`.
-noinline fn ownEntry(extra: []const ListEntry, position: *u64, out: *ListEntry) enum { entry, end, filesystem } {
-    if (position.* < LIST_BASE) {
-        const index: usize = @intCast(position.*);
-        position.* += 1;
-        if (index < 2) {
-            out.* = .{ .name = if (index == 0) "." else "..", .type = abi.DT.DIR };
-            return .entry;
-        }
-        if (index - 2 < extra.len) {
-            out.* = extra[index - 2];
-            return .entry;
-        }
-        position.* = LIST_BASE;
-    }
-    return .filesystem;
-}
-
-/// The filesystem's next entry of `dir` that `extra` has not listed.
-noinline fn fsEntry(dir: []const u8, extra: []const ListEntry, position: *u64, fs_base: u64, name_buf: []u8, out: *ListEntry) bool {
-    var cookie = position.* - fs_base;
-    defer position.* = cookie + fs_base;
-    while (vfs.next(dir, &cookie, name_buf)) |entry| {
-        // Not twice, if the filesystem has a directory of that name too.
-        var listed = false;
-        for (extra) |e| listed = listed or std.mem.eql(u8, e.name, entry.name);
-        if (listed) continue;
-        out.* = .{ .name = entry.name, .type = switch (entry.kind) {
-            .directory => abi.DT.DIR,
-            .file => abi.DT.REG,
-            .symlink => abi.DT.LNK,
-            .fifo => specialType(dir, entry.name),
-        }, .ino = entry.ino };
-        return true;
-    }
-    return false;
 }
 
 /// The type a listing gives the special file `name` in `dir`, by its word

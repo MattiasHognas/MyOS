@@ -471,6 +471,28 @@ pub const DirEntry = struct {
     ino: u64 = 0,
 };
 
+/// What a listing's entries are handed to, as many as it takes at a time
+/// (`Fs.list`, `list`): `getdents64`'s records for one call.
+pub const List = struct {
+    ctx: *anyopaque,
+    /// Take `e` (its name is copied before this returns), the cookie past
+    /// which is `after`; false: no room for it, and it is not taken.
+    /// Called with none of the filesystem's locks held; it calls no
+    /// filesystem itself.
+    take: *const fn (ctx: *anyopaque, e: *const DirEntry, after: u64) bool,
+    /// Room for an entry's name (`NAME_MAX` at least), the filesystem's.
+    name_buf: []u8,
+    /// `take` said no: the listing stopped short of its end.
+    full: bool = false,
+
+    /// `take`, noting a no.
+    pub fn put(l: *List, e: *const DirEntry, after: u64) bool {
+        if (l.take(l.ctx, e, after)) return true;
+        l.full = true;
+        return false;
+    }
+};
+
 /// A file as the rest of the kernel sees it.
 pub const Node = struct {
     /// File size in bytes.
@@ -854,6 +876,13 @@ pub const Fs = struct {
     /// a directory's and a link's too (`utimensat`). Null: by a file's
     /// node only (`Ops.set_times`).
     set_times: ?*const fn (ctx: *anyopaque, at: *const Name, atime: ?i64, mtime: ?i64) ChangeError!void = null,
+    /// The entries of `dir` from `cookie` on, each handed to `to`
+    /// (`List.put`) until it takes no more or the directory ends: `next`
+    /// for as many entries as are taken, with the directory found once.
+    /// `cookie` is moved past the last entry taken (at the end, where
+    /// `next` leaves it). A filesystem without it is asked by `next`, an
+    /// entry at a time (`listIn`).
+    list: ?*const fn (ctx: *anyopaque, dir: []const u8, cookie: *u64, to: *List) void = null,
 };
 
 /// A name in a directory of a filesystem: what a call that changes the
@@ -970,6 +999,19 @@ pub const What = struct {
 pub fn whatIn(fs: *const Fs, path: []const u8, out: *What, target: []u8) void {
     if (fs.what) |f| return f(fs.ctx, path, out, target);
     whatByCalls(fs, path, out, target);
+}
+
+/// `fs.list` of `dir`, or `fs.next` an entry at a time if it has none
+/// (`Fs.list`). For a filesystem made of others (`fs/overlay.zig`) too.
+pub fn listIn(fs: *const Fs, dir: []const u8, cookie: *u64, to: *List) void {
+    if (fs.list) |f| return f(fs.ctx, dir, cookie, to);
+    const n = fs.next orelse return;
+    var at = cookie.*;
+    while (n(fs.ctx, dir, &at, to.name_buf)) |e| {
+        if (!to.put(&e, at)) return;
+        cookie.* = at;
+    }
+    cookie.* = at;
 }
 
 /// `whatIn` of a filesystem without `what`, in a frame of its own (under
@@ -2695,6 +2737,32 @@ pub fn next(dir: []const u8, cookie: *u64, name_buf: []u8) ?DirEntry {
         cookie.* = MOUNTS_PHASE;
     }
     return nextMount(&at, dir, cookie, name_buf);
+}
+
+/// The entries of the directory `dir` that `next` gives, from `cookie`
+/// on, handed to `to` until it takes no more (`List`): the directory
+/// found once, and its filesystem asked for a batch (`listIn`). `cookie`
+/// is moved past the last entry taken.
+pub fn list(dir: []const u8, cookie: *u64, to: *List) void {
+    const at = resolve(dir) orelse return;
+    defer at.done();
+    if (cookie.* & MOUNTS_PHASE == 0) {
+        listIn(at.fs(), at.rest, cookie, to);
+        if (to.full) return;
+        cookie.* = MOUNTS_PHASE;
+    }
+    listMounts(&at, dir, cookie, to);
+}
+
+/// `list` once the filesystem's own entries are done: the mount points
+/// (`nextMount`).
+noinline fn listMounts(at: *const At, dir: []const u8, cookie: *u64, to: *List) void {
+    var c = cookie.*;
+    while (nextMount(at, dir, &c, to.name_buf)) |e| {
+        if (!to.put(&e, c)) return;
+        cookie.* = c;
+    }
+    cookie.* = c;
 }
 
 /// `next` once the filesystem's own entries are done: the mount points.

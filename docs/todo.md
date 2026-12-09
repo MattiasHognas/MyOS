@@ -203,7 +203,7 @@ Next free id: IO-18
 
 ## Storage and filesystems
 
-Next free id: FS-101
+Next free id: FS-102
 
 *Planned*
 
@@ -428,19 +428,23 @@ Next free id: FS-101
     when*: a QEMU case updates a running system, restarts into the new
     image, and after an update cut short or an image that does not boot
     comes up in the old one.
-- [ ] **FS-54 A large directory listed through the overlay**: each entry
-  of a lower layer is asked of the layers above by name, and each
-  `getdents64` call finds the directory over the layers again
-  (`fs/overlay.zig`). Measured on `/usr/bin` and
-  `/usr/lib/x86_64-linux-gnu` of Debian's tree, against the same tree
-  on overlayfs over EROFS and ext4 in the Linux guest (taken out of
-  the overlay's measurement, 2026-12-08). The benchmark has it since
-  2026-12-09: `overlay_tree_walk` (the image's tree of 16 by 16 by 16
-  listed and each name looked at through the overlay) is 1.69 µs an
-  entry against Linux's 0.28 µs, where `erofs_tree_walk` is 0.59 µs.
+- [ ] **FS-54 A large directory listed through the overlay, measured on
+  Debian's tree**: `overlay_tree_walk` is 588 ns an entry against
+  1743 ns (2026-12-09: a listing in batches, which layers apply under a
+  directory kept, EROFS's `file_meta`; [development](development.md#storage-against-linux)),
+  2.0 times Linux's 291. What is left is the measurement this task
+  was opened for: `ls -l` of `/usr/bin` and `/usr/lib/x86_64-linux-gnu`
+  of Debian's tree as a userland over the image, against the same tree
+  on overlayfs over EROFS and ext4 in the Linux guest (taken out of the
+  overlay's measurement, 2026-12-08), which the benchmark cannot do yet
+  (its overlay is the image's tree of 16 by 16 by 16 under an empty
+  top). There every directory is the top's, merged with the image's
+  where the image has one: an entry of the image's is asked of the top
+  by name (`hiddenAbove`), and a subdirectory's number found over the
+  layers (`numberEntry`).
   - *Done when*: `ls -l` of both, cached and from the
-    disk, is within twice Linux's, and so is `overlay_tree_walk`, with
-    the numbers in [development](development.md).
+    disk, is within twice Linux's, with the numbers in
+    [development](development.md).
 - [ ] **FS-55 A `stat` and a walk of a tree as fast as ext4's**: with one
   copy `native_stat` is 2.3 times Linux (530 ns against 228 ns; alone
   2.45, 2.27 and 1.96 times with 1, 2 and 4 copies), `native_tree_walk`
@@ -468,6 +472,10 @@ Next free id: FS-101
     and FS-58, which are candidates: this task's profile says which of
     them are done, and in what order, and one it does not bear out is
     taken out again.
+  - 2026-12-09 (FS-54): EROFS has a `file_meta` now (a `stat` of an
+    image's file made a node from the heap and gave it back), and
+    `getdents64` resolves its mount once a batch: `erofs_tree_walk` 594
+    → 511 ns, `native_tree_walk` 640 → 599.
 - [ ] **FS-56 A path copied once**: a path a program gives is copied
   into the first of three buffers of `PATH_MAX` (`syscall.zig`,
   `Path.fromFollowing`), made absolute and plain into the second
@@ -498,17 +506,36 @@ Next free id: FS-101
     test), every call that changes an attribute is seen by the next
     `stat` (a test for each), and `native_stat` and `erofs_lookup` are
     measured before and after with 1, 2 and 4 copies.
-- [ ] **FS-58 A listing in batches**: `getdents64` takes memory from the
-  heap at every call, asks for one entry at a time by the directory's
-  path (`nextEntry(of.path, ...)`), and copies each record to the
-  program by itself (`syscall.zig`, `sysGetdents64`). The directory's
-  object held (FS-52), the filesystem asked for as many entries as fit
-  a buffer the open directory keeps, and one copy out a call.
+- [ ] **FS-58 A listing in batches, from the filesystem down**: since
+  2026-12-09 (FS-54) `getdents64` asks for a batch (`vfs.Fs.list`):
+  the mount found once a batch, the records written into a block of
+  2 KiB and copied out once, the overlay and a userland's tree each
+  finding the directory once a batch. What is left: myfs and EROFS
+  have no `list` of their own, so `vfs.listIn` asks their `next` an
+  entry at a time, each finding the directory by its path again
+  (EROFS keeps the last one listed; myfs walks it) under the volume's
+  lock; and a call still takes its batch and the directory's text from
+  the heap. The directory's object held (FS-52), each filesystem's
+  `list` finding it once, and a buffer the open directory keeps.
   - Candidate of FS-55 (2026-12-08). *Needs* FS-52. *Done when*: a
     call takes nothing from the heap, a listing of 10 000 entries asks
-    the filesystem once a buffer, not once an entry, and
-    `native_tree_walk`, `erofs_tree_walk` and FS-54's listings are
-    measured before and after.
+    myfs and EROFS for the directory once a batch, not once an entry,
+    and `native_tree_walk`, `erofs_tree_walk` and `overlay_tree_walk`
+    are measured before and after.
+- [ ] **FS-101 `seekdir` to a listing's position**: `lseek` of a
+  directory takes only 0 (`syscall.zig`, `sysLseek`), so `seekdir` to a
+  position `telldir` or `getdents64`'s `d_off` gave fails with
+  `EINVAL`, where Linux goes on from there. Every filesystem's
+  position (myfs's, EROFS's, the overlay's with its layer, FAT32's,
+  the ones in memory) taken from a program as it is, so each must be
+  checked to refuse or end at one it never gave, not only to go on
+  from one it did.
+  - Found 2026-12-09 (FS-54's ring-3 case, which could not seek).
+    *Done when*: a ring-3 case lists a directory of each filesystem,
+    goes back to each record's `d_off` and gets the records after it,
+    and positions made up (past the end, between entries, the
+    overlay's with a layer it has not) end the listing or go on
+    without a fault.
 
 *When needed*
 

@@ -70,8 +70,13 @@
 //! **Listings** (`next`): the top's entries first (myfs's leave out its
 //! whiteouts), then each lower layer's, without the names a layer above
 //! has (asked of that layer's `what`, a whiteout included). The position
-//! says which layer and where in it (`LOWER`), so nothing is kept in
-//! memory and a position stays good.
+//! says which layer and where in it (`LOWER`), so a listing keeps nothing
+//! between calls and a position stays good. `list` does the same a batch
+//! at a time, the directory found over the layers once a batch.
+//!
+//! **What is kept** (`Memo`): which layers apply under the directories
+//! asked about lately (`reach`, `Reached`), good while the count of
+//! changes (odd while one is under way) stands where it was.
 //!
 //! **Inode numbers** (`inoIn`), as Linux's overlayfs's with `xino`: the
 //! top layer's as they are, a lower layer's with the layer's index in
@@ -154,6 +159,98 @@ pub const Overlay = struct {
     /// Every layer's handle of a directory lasts, and so the overlay's
     /// (`vfs.Fs.dirs_last`, `lasting`).
     lasts: bool = false,
+    /// What is kept of what the layers said (`memoOf`).
+    memo: Memo = .{},
+};
+
+/// What the overlay keeps of what its layers said, written by readers
+/// that hold no lock: which layers apply under a directory (`Reached`),
+/// good while `changes` is what it was when it was found.
+const Memo = struct {
+    /// Counted up as a change of the overlay's begins and as it ends
+    /// (`lockChanges`): odd while one is under way, when nothing kept is
+    /// used and nothing is kept. Every change of the layers goes through
+    /// the overlay (the lower ones never change, and the top is the
+    /// overlay's alone, as the VFS's cache of names of it assumes too).
+    changes: std.atomic.Value(u64) = .init(0),
+    reached: Reached = .{},
+};
+
+/// The overlay's memo, which readers write without a lock (its fields are
+/// atomic): the one part of the overlay a `*const` caller changes.
+fn memoOf(o: *const Overlay) *Memo {
+    return @constCast(&o.memo);
+}
+
+/// How many directories `Reached` keeps, and the longest path of one it
+/// keeps (in words of 8 bytes).
+const REACHED = 32;
+const REACHED_WORDS = 16;
+const REACHED_SHIFT: u6 = 64 - @ctz(@as(u64, REACHED)); // (REACHED a power of two)
+
+/// Which layers apply under a directory (`reach`), for the directories
+/// asked about lately: a slot for each hash of a path, which a new one
+/// takes. As myfs's cache of inodes (Linux's seqlock): a count that is odd
+/// while the slot is written, and a reader takes what it read if the count
+/// was even and did not move. 32 slots of 152 bytes (4.75 KiB), in the
+/// overlay, for as long as it is there: no memory taken or given back.
+/// Linux's overlayfs keeps the same with each directory's dentry (its
+/// stack of layers).
+const Reached = struct {
+    slots: [REACHED]Slot = @splat(.{}),
+
+    const Slot = struct {
+        seq: std.atomic.Value(u32) = .init(0),
+        /// The count of changes it was found at.
+        gen: std.atomic.Value(u64) = .init(0),
+        /// The path's length above the layers that apply (a bit each, the
+        /// low byte); 0: nothing kept.
+        key: std.atomic.Value(u64) = .init(0),
+        words: [REACHED_WORDS]std.atomic.Value(u64) = @splat(.init(0)),
+    };
+
+    fn slotOf(r: *Reached, dir: []const u8) *Slot {
+        var h: u64 = 0xcbf29ce484222325;
+        for (dir) |c| h = (h ^ c) *% 0x100000001b3;
+        return &r.slots[@intCast((h *% 0x9E37_79B9_7F4A_7C15) >> REACHED_SHIFT)];
+    }
+
+    /// Word `k` of `dir`, with zeros past its end.
+    fn wordOf(dir: []const u8, k: usize) u64 {
+        var b: [8]u8 = @splat(0);
+        const n = @min(8, dir.len - k * 8);
+        @memcpy(b[0..n], dir[k * 8 ..][0..n]);
+        return std.mem.readInt(u64, &b, .little);
+    }
+
+    /// The layers kept for `dir` at the count `gen`, if they are.
+    fn get(r: *Reached, dir: []const u8, gen: u64) ?u8 {
+        if (dir.len > REACHED_WORDS * 8) return null;
+        const s = r.slotOf(dir);
+        const before = s.seq.load(.acquire);
+        if (before & 1 != 0 or s.gen.load(.acquire) != gen) return null;
+        const key = s.key.load(.acquire);
+        if (key >> 8 != dir.len) return null;
+        for (0..(dir.len + 7) / 8) |k| {
+            if (s.words[k].load(.acquire) != wordOf(dir, k)) return null;
+        }
+        if (s.seq.load(.acquire) != before) return null;
+        return @truncate(key);
+    }
+
+    /// Keep `applies` for `dir`, found at the count `gen`; not if another
+    /// reader is writing the slot.
+    fn put(r: *Reached, dir: []const u8, gen: u64, applies: u8) void {
+        if (dir.len > REACHED_WORDS * 8) return;
+        const s = r.slotOf(dir);
+        const seq = s.seq.load(.monotonic);
+        if (seq & 1 != 0) return;
+        if (s.seq.cmpxchgStrong(seq, seq + 1, .acquire, .monotonic) != null) return;
+        s.gen.store(gen, .release);
+        s.key.store(@as(u64, dir.len) << 8 | applies, .release);
+        for (0..(dir.len + 7) / 8) |k| s.words[k].store(wordOf(dir, k), .release);
+        s.seq.store(seq + 2, .release);
+    }
 };
 
 /// A filesystem of `layers` (the top first, at least one), into `out`.
@@ -177,6 +274,7 @@ noinline fn fill(out: *vfs.Fs, o: *Overlay) void {
         .lookup = lookup,
         .is_dir = isDir,
         .next = next,
+        .list = list,
         .readlink = readLink,
         .fifo_at = fifoAt,
         .mode_of = modeOf,
@@ -285,6 +383,13 @@ const Found = struct {
 fn find(o: *const Overlay, path: []const u8, target: []u8, whole: bool, out: *Found) void {
     out.* = .{};
     var w: vfs.What = undefined;
+    // Where the top is known not to apply (`reach` kept it: the
+    // directory is not on it, or a whiteout or something else hides it),
+    // it is not asked.
+    if (o.count > 1) if (reachKept(o, path)) |applies| if (applies & 1 == 0) {
+        gather(o, path, target, whole, applies, &w, out);
+        return;
+    };
     whatIn(o, 0, path, &w, target);
     if (!whole and !w.whiteout and w.kind != .none) {
         out.top = 0;
@@ -340,7 +445,36 @@ noinline fn gather(o: *const Overlay, path: []const u8, target: []u8, whole: boo
 /// a name at a time from the root, each layer that still applies asked
 /// about each directory on the way (all but the lowest that applies: no
 /// layer below it is for it to hide). 0xff: a layer could not say.
+/// Kept for the directory `path` is in, for as long as nothing changes
+/// (`Reached`): asked of the layers once for all the names in it.
 noinline fn reach(o: *const Overlay, path: []const u8) u8 {
+    const dir = dirOf(path) orelse return reachWalk(o, path);
+    const m = memoOf(o);
+    const gen = m.changes.load(.acquire);
+    if (gen & 1 == 0) if (m.reached.get(dir, gen)) |applies| return applies;
+    const applies = reachWalk(o, path);
+    if (gen & 1 == 0 and applies != 0xff) m.reached.put(dir, gen, applies);
+    return applies;
+}
+
+/// What `reach` keeps for the directory `path` is in, if it is kept.
+fn reachKept(o: *const Overlay, path: []const u8) ?u8 {
+    const dir = dirOf(path) orelse return null;
+    const m = memoOf(o);
+    const gen = m.changes.load(.acquire);
+    if (gen & 1 != 0) return null;
+    return m.reached.get(dir, gen);
+}
+
+/// The directory `path` is in, but for the root (where every layer
+/// applies, nothing asked).
+fn dirOf(path: []const u8) ?[]const u8 {
+    const cut = std.mem.lastIndexOfScalar(u8, path, '/') orelse return null;
+    return if (cut == 0) null else path[0..cut];
+}
+
+/// `reach` asked of the layers.
+noinline fn reachWalk(o: *const Overlay, path: []const u8) u8 {
     var applies: u8 = bit(o.count) - 1;
     var w: vfs.What = undefined;
     var end: usize = 1;
@@ -607,7 +741,9 @@ fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
     var f: Found = undefined;
     find(o, path, &.{}, false, &f);
     const t = f.top orelse return false;
-    if (f.w.kind == .directory and o.count > 1) return dirMeta(o, path, out);
+    // (Of the lowest layer: nothing below it to be merged with, and the
+    // layers are not asked again.)
+    if (f.w.kind == .directory and t + 1 < o.count) return dirMeta(o, path, out);
     return metaIn(o, t, path, out);
 }
 
@@ -646,13 +782,86 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
     var f: Found = undefined;
     find(o, dir, &.{}, true, &f);
     if (!f.isDir()) return null;
-    const path = o.gpa.alloc(u8, PATH_MAX) catch return null;
-    defer o.gpa.free(path);
-    var e: vfs.DirEntry = undefined;
     const layers = bit(f.top.?) | f.merged;
+    const path: []u8 = if (@popCount(layers) > 1) (o.gpa.alloc(u8, PATH_MAX) catch return null) else &.{};
+    defer if (path.len != 0) o.gpa.free(path);
+    var e: vfs.DirEntry = undefined;
     if (!nextIn(o, dir, layers, cookie, name_buf, path, &e)) return null;
     numberEntry(o, dir, layers, cookie.*, path, &e);
     return e;
+}
+
+/// `vfs.Fs.list`: what `next` gives, a batch at a time: the directory
+/// found over the layers once, and room for a path taken once (only for
+/// a directory merged over several layers: no layer above is asked
+/// otherwise), for all the entries `to` takes. Each layer is listed as a
+/// batch too (`vfs.listIn`).
+fn list(ctx: *anyopaque, dir: []const u8, cookie: *u64, to: *vfs.List) void {
+    const o = of(ctx);
+    // At the end already (the call after the last batch): no layer asked.
+    if (cookie.* & LOWER != 0 and (cookie.* >> NUMBER_SHIFT) & 0x3f >= o.count) return;
+    var f: Found = undefined;
+    find(o, dir, &.{}, true, &f);
+    if (!f.isDir()) return;
+    const layers = bit(f.top.?) | f.merged;
+    const path: []u8 = if (@popCount(layers) > 1) (o.gpa.alloc(u8, PATH_MAX) catch return) else &.{};
+    defer if (path.len != 0) o.gpa.free(path);
+    listLayers(o, dir, layers, cookie, to, path);
+}
+
+/// What a layer's entries go through on their way to a listing (`list`):
+/// the names a layer above has left out, the position made the
+/// overlay's, the inode number `stat`'s (`numberEntry`).
+const Batch = struct {
+    o: *const Overlay,
+    dir: []const u8,
+    layers: u8,
+    /// The layer listed.
+    i: usize,
+    path: []u8,
+    to: *vfs.List,
+    /// Past the last entry `to` took.
+    cookie: u64,
+    /// The layer's positions went past what a position here holds.
+    past: bool = false,
+
+    fn take(ctx: *anyopaque, e: *const vfs.DirEntry, after: u64) bool {
+        const b: *Batch = @ptrCast(@alignCast(ctx));
+        if (b.i != 0 and after > NUMBER_INNER) {
+            b.past = true;
+            return false;
+        }
+        const c = if (b.i == 0) after else LOWER | @as(u64, b.i) << NUMBER_SHIFT | after;
+        // Taken, not listed: the next batch starts after it all the same.
+        if (b.i != 0 and hiddenAbove(b.o, b.dir, e.name, b.layers & above(b.i), b.path)) return true;
+        var out = e.*;
+        numberEntry(b.o, b.dir, b.layers, c, b.path, &out);
+        if (!b.to.put(&out, c)) return false;
+        b.cookie = c;
+        return true;
+    }
+};
+
+/// `list` over the layers in `layers` (a bit each), from `cookie` on.
+noinline fn listLayers(o: *const Overlay, dir: []const u8, layers: u8, cookie: *u64, to: *vfs.List, path: []u8) void {
+    var i: usize = if (cookie.* & LOWER == 0) 0 else @intCast((cookie.* >> NUMBER_SHIFT) & 0x3f);
+    var at: u64 = if (cookie.* & LOWER == 0) cookie.* else cookie.* & NUMBER_INNER;
+    var b: Batch = .{ .o = o, .dir = dir, .layers = layers, .i = i, .path = path, .to = to, .cookie = cookie.* };
+    while (i < o.count) : ({
+        i += 1;
+        at = 0;
+    }) {
+        if (layers & bit(i) == 0) continue;
+        b.i = i;
+        b.past = false;
+        var inner: vfs.List = .{ .ctx = &b, .take = Batch.take, .name_buf = to.name_buf };
+        vfs.listIn(o.layers[i], dir, &at, &inner);
+        if (inner.full and !b.past) {
+            cookie.* = b.cookie;
+            return;
+        }
+    }
+    cookie.* = LOWER | @as(u64, MAX_LAYERS) << NUMBER_SHIFT;
 }
 
 /// The inode number of the entry `e` of `dir` that `next` found (at the
@@ -749,11 +958,16 @@ fn topFs(o: *const Overlay) *const vfs.Fs {
     return o.layers[0];
 }
 
+/// A change begins: its turn taken, and what is kept of the layers not
+/// used from now until it ends (`Memo.changes`, odd).
 fn lockChanges(o: *const Overlay) void {
     if (o.lock) |l| l.lock(l.ctx);
+    _ = memoOf(o).changes.fetchAdd(1, .acq_rel);
 }
 
+/// The change ends: nothing kept before it is used again.
 fn unlockChanges(o: *const Overlay) void {
+    _ = memoOf(o).changes.fetchAdd(1, .acq_rel);
     if (o.lock) |l| l.unlock(l.ctx);
 }
 
