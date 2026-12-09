@@ -3265,7 +3265,16 @@ pub fn networkLinkChange() u32 {
     // IFF_LOWER_UP changed.
     for ([_]bool{ false, true }) |running| {
         var message: [128]u8 = undefined;
-        const got_told = knetlink.recv(listener, &message, true, false) catch return 30;
+        // Told on the card's thread after the change is counted, which
+        // on another CPU may be a moment after this one saw the count.
+        const told_by = clock.nanos() + std.time.ns_per_s;
+        const got_told = while (true) {
+            break knetlink.recv(listener, &message, true, false) catch |e| {
+                if (e != error.Again or clock.nanos() > told_by) return 30;
+                timer.sleepTicks(1);
+                continue;
+            };
+        };
         if (got_told.n < 32 or std.mem.readInt(u16, message[4..6], .little) != 16) return 31;
         if (std.mem.readInt(i32, message[20..24], .little) != 2) return 32;
         const flags = std.mem.readInt(u32, message[24..28], .little);
