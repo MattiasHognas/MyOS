@@ -465,7 +465,16 @@ filesystem's handle of the directory (`dirs.Place`), and the cache of
 names keeps the names in a directory under a number made of those two
 (`vfs.dirId`), so the first name of a relative path is looked up in
 the directory itself and none of the names above it is looked at: it
-costs the same however deep the directory is. That is so where a
+costs the same however deep the directory is. A name it does not find
+in the cache it asks the filesystem for by the text, and keeps the
+answer under the directory's number, which a rename does not change: so
+it starts at the object only if the count still stands where it stood
+when the text was read, looked at once the walk has noted its mount's
+change count (`Walk.beginFrom`); a rename that ended between the two
+would otherwise have the directory's names taken from the path it had
+before. With the count moved it walks from the root by the
+text, whose answers are kept by the names they were found under, and
+is made again. That is so where a
 directory's handle lasts (`Fs.dirs_last`: myfs, the filesystems in
 memory, EROFS, and an overlay of such layers); FAT32 and `/proc` are
 walked from the root by the text. An overlay's directory has one

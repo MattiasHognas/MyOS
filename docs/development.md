@@ -518,6 +518,21 @@ the overlay are where they were. The overlay's own in that run:
 `overlay_tree_walk` 1746, 1772; `overlay_create` 6692, 6436;
 `overlay_unlink` 4499, 4201.
 
+A walk from a held directory starts at it only if no directory was
+renamed or removed since its path was read (2026-12-09; the case "held
+directories" that once counted a missing file on four CPUs in CI). What
+it adds to a relative path: one load of the count of moves in
+`Walk.beginFrom`, after the mount's change count, and a compare (the
+count is on a line every relative path reads already), and 8 bytes in
+`vfs.From`; an absolute path runs the code it ran. Main at 2bfdacd
+against the change, three rounds in turn, the benchmark on eight cores
+of its own (`run.sh --only <name> --myos-only`), one copy, median ns,
+main → the change: `native_tree_walk` (relative paths from open
+directories) 606, 612, 611 → 618, 603, 615; `native_lookup` (absolute)
+605, 617, 608 → 618, 620, 647 (min 524, 533, 525 → 538, 520, 545);
+`overlay_lookup` 1002, 1005, 1006 → 1007, 1013, 1018; `native_stat`
+410, 432, 420 → 417, 426, 427.
+
 A listing through the overlay (FS-54, 2026-12-09). The profile of
 `overlay_tree_walk` run alone has a dozen samples (a walk is some 7 ms,
 the tick 100 Hz), so for the profile only the walk was made 250 times

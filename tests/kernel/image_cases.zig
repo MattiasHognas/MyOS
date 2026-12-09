@@ -388,7 +388,7 @@ noinline fn kindFrom(d: *const vfs.Dir, buf: []u8, dir: []const u8, name: []cons
     @memcpy(buf[0..dir.len], dir);
     buf[dir.len] = '/';
     @memcpy(buf[dir.len + 1 ..][0..name.len], name);
-    const from: vfs.From = .of(d, dir.len);
+    const from: vfs.From = .of(d, dir.len, vfs.dirs.seen());
     var w: vfs.Walked = undefined;
     _ = vfs.walk(buf[third .. 2 * third], buf[2 * third ..], buf[0..len], true, null, &w, false, &from) catch return null;
     return w.kind;

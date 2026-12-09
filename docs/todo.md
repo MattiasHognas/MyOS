@@ -1967,35 +1967,6 @@ Next free id: TEST-15
   `tcp-hang-repro`: the case 60 times in the whole suite, a connection
   over 300 ms says where its time went).
 
-- [ ] **TEST-12 `held directories` that counted something wrong**: once
-  (2026-12-09, CI, "QEMU uefi tests_smp (Debug)", the whole suite, TCG,
-  four CPUs) the case "held directories: renamed and removed under
-  readers on several CPUs" failed its check 7: one of its threads
-  (`tests/kernel/walk_cases.zig`: a walker that walks to `f` from the
-  held directory, a holder that walks to the directory and holds it, a
-  reader of its path) counted a wrong answer while `/tmp/helddirs/a`
-  was renamed back and forth. The job passed when run again; not
-  reproduced in 1540 runs of the case alone on that machine type (UEFI,
-  TCG, four CPUs; 1500 with four host cores kept busy), four of the
-  whole UEFI `tests_smp`, nor 3000 alone under KVM. The check now says
-  which thread saw what (check 7xx, the bits in `held_why`): a walk
-  that failed (1), a walk that found no file (2), a held object with
-  neither path (4) or another directory's place (8), a reader with a
-  wrong path (16). One window read in the code, for 2: a walker reads
-  the object's old text (`still` holds), the rename is made and the
-  text rewritten and the change ended (`endChange`) before the walker
-  enters the mount; the walk then starts at the object with the
-  change's count new, misses `f` in the cache (evicted: the whole suite
-  fills the cache; alone it never misses) and asks tmpfs by the old
-  text, which has nothing there, and keeps that as a missing name under
-  the directory's id (`Walk.keep`), which the next walks find. The
-  walker itself drops its answer (`steady` fails), but what was kept
-  stays. If that is it, a walk that asks a filesystem by a held
-  directory's text keeps nothing unless `dirs.still` holds after the
-  answer (FS-52). For 1: none read (the walker counts an error before
-  it looks at `steady`, but the walk's errors are of length and links
-  only).
-
 - [ ] **TEST-11 The `userland` scenario's apt that could not connect**:
   once (2026-12-09, Debug, KVM, two CPUs, the host under load) `apt-get
   install` of the archive's 48 packages fetched 35 and failed every

@@ -879,7 +879,14 @@ A decision that is changed is changed here too, with the date and why.
   `/proc`, `/sys` and `/dev/pts`, of which nothing is kept. Chosen
   over a pinned entry of the cache for each held directory (Linux's
   way: it makes the cache hold what it may not drop, and a rename move
-  entries) and over a table from handles to entries.
+  entries) and over a table from handles to entries. What such a walk
+  asks a filesystem by the text and keeps under the directory's number
+  is right only if the text is the directory's path: the walk starts at
+  the object only if no directory was renamed or removed since the
+  text was read, looked at once it has noted its mount's change count
+  (2026-12-09, after a walker on another CPU kept "no such file" in a
+  held directory, asked by the path the directory had before a rename
+  that ended between the two).
 - **An overlay's directory is known by the read-only layer's handle of
   it, copied up or not** (2026-12-09; FS-52, after the above). The
   overlay gave a directory the handle of the topmost layer that has
