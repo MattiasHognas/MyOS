@@ -446,6 +446,16 @@ on this machine as it warms, which is why each number has its
 neighbour: an earlier reading of `native_lookup` as 3% slower did not
 repeat.
 
+The whole set once more after the rebase, main at 3cc76d3 against the
+change (`tools/bench/results/3cc76d3.csv`, `0af4941.csv`), two rounds
+each in turn on an idle machine, one copy, ns, main → the change:
+`native_tree_walk` 735, 727 → 621, 622 (−15%); `erofs_tree_walk` 698,
+692 → 592, 591 (−15%); `erofs_tree_walk_cold` 1865, 1812 → 1716, 1781;
+`native_stat` 423, 397 → 424, 422; `native_lookup` 585, 622 → 597,
+614; `vfat_tree_walk` 881, 867 → 877, 886 (FAT32 still walks by
+path). Nothing else moved by more than it moves between two rounds of
+one build.
+
 The heap is kept ahead of need (FS-91, 2026-12-09: a look at one flag
 on the way back to user mode and after an interrupt's handler; an
 allocation that finds its magazine with a block does nothing new).
