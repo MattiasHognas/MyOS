@@ -86,6 +86,30 @@
 #          restart, with what was installed there (session-apt-reboot.txt).
 #          With KVM where /dev/kvm can be used. MYOS_APT_TIMEOUT is a
 #          boot's limit in seconds (1800). Skipped where there is no seed
+#   userland  `userland install debian` at MyOS's own prompt, against a
+#          copy of an archive the host serves (net-peer --serve). Two
+#          boots on the test disk with three tiny packages: a wrong
+#          checksum refused, the right list fetched and unpacked, and
+#          the step that needs Debian's dpkg failing as it must without
+#          one (session-userland.txt, session-userland-reboot.txt). With
+#          a seed, two more on an empty state volume of 1 GiB, with the
+#          seed's packages made into .deb files again (tools/seed-debs):
+#          the install cut off inside dpkg and gone on with, to the
+#          volume's link (session-userland-dpkg.txt); then the boot the
+#          link makes Debian's, with dpkg's database whole and one more
+#          package installed by apt (session-userland-debian.txt). With
+#          KVM for those two where /dev/kvm can be used
+#          (MYOS_USERLAND_CPU=max: the emulator; MYOS_USERLAND_TIMEOUT:
+#          a boot's limit in seconds, 1800)
+#   debian  Debian installed from the prompt as a person does it, from
+#          Debian's own archive: run only when named (CI does not run
+#          it). Two boots on one empty state volume, the image without
+#          a seed: `userland install debian` and nothing else
+#          (session-debian-install.txt); then a restart into the Debian
+#          it installed: `dpkg --audit`, a name looked up, `apt-get
+#          update`, a package installed and run (session-debian.txt).
+#          With KVM where /dev/kvm can be used. MYOS_DEBIAN_TIMEOUT is a
+#          boot's limit in seconds (3600)
 #   install  MyOS installed onto a disk: the ISO it is installed from
 #          (zig-out/test/os-install.iso: its root the image in memory)
 #          booted with an empty disk and another on a second NVMe
@@ -191,7 +215,7 @@ make_userland_archive() {
         echo "$name from the archive" >"$p/root/usr/share/userland-test/$name"
         printf '#!/bin/sh\necho %s\n' "$name" >"$p/root/bin/$name-tool"
         chmod 755 "$p/root/bin/$name-tool"
-        printf 'Package: %s\nVersion: 1.0\nArchitecture: amd64\n' "$name" >"$p/control/control"
+        printf 'Package: %s\nVersion: 1.0\nArchitecture: amd64\nMaintainer: nobody <nobody@localhost>\nDescription: a package of the userland scenario\n' "$name" >"$p/control/control"
         echo 2.0 >"$p/debian-binary"
         tar --format=gnu --numeric-owner --owner=0 --group=0 -cf "$p/data.tar" -C "$p/root" . || return 1
         tar --format=gnu --numeric-owner --owner=0 --group=0 -cf "$p/control.tar" -C "$p/control" . || return 1
@@ -208,6 +232,18 @@ make_userland_archive() {
     # gamma's checksum with its first digit changed.
     sed -E '$ s/ ([0-9a-f])([0-9a-f]{63}) / \2\1 /' "$a/good.list" >"$a/wrong.list"
     rm -rf "$w"
+}
+
+# The seed's packages beside them in $1, for the scenario's boots that
+# install with Debian's own dpkg: the seed holds no .deb (it is a tree,
+# installed), so `tools/seed-debs` makes each package again from the
+# tree and dpkg's database in it, with their list, seed.list. Nothing of
+# it leaves this machine. False without a seed, or with one that is no
+# installed Debian tree (a stand-in).
+make_seed_archive() {
+    local seed="${MYOS_SEED:-zig-out/seed/seed.tar}"
+    [[ -f "$seed" && -x zig-out/bin/seed-debs ]] || return 1
+    zig-out/bin/seed-debs "$seed" "$1" >"$1.seed-debs.log" 2>&1
 }
 
 # The FAT32 volume of the test disk's second partition (build.zig: blocks
@@ -427,13 +463,20 @@ wait_for_prompt() {
 # terminal sends it). A line that is only a control character (\xNN) is
 # sent at once and alone: it is for a program that runs, and no prompt
 # comes before it. "#wait N" pauses N seconds (for a program to be
-# running, or to end), "# " lines are comments; \xNN in a line is a
-# control character.
+# running, or to end), "#until TEXT" until the program that runs has said
+# TEXT; "# " lines are comments; \xNN in a line is a control character.
 type_session() {
     local line raw="$2" typed_at=0
     while IFS= read -r line; do
         case "$line" in
             "#wait "*) sleep "${line#\#wait }" ;;
+            "#until "*)
+                # Until the program that runs has said that (a fixed
+                # text, in what came since the last line was typed), or
+                # the time a prompt is waited for is over.
+                local tries=$((${MYOS_PROMPT_TIMEOUT:-60} * 20))
+                while ((tries-- > 0)) && ! tail -c "+$((typed_at + 1))" "$raw" 2>/dev/null | grep -aqF -- "${line#\#until }"; do sleep 0.05; done
+                ;;
             "# "* | "#") ;;
             *)
                 if [[ "$line" =~ ^\\x[0-9a-fA-F]{2}$ ]]; then
@@ -597,6 +640,36 @@ frame_re='^  #[0-9]+ 0x[0-9a-f]{16} [^?].*\+0x[0-9a-f]+$'
 
 skipped=()
 
+# `userland install debian`'s step with Debian's own dpkg, in $log: the
+# runs in debootstrap's order, each of the $1 packages set up, and the
+# step's own end. With "cut" as $2 the log is of a run that was cut off
+# and one that went on: some packages are set up twice, and a program
+# the cut ended may be said.
+expect_userland_dpkg() {
+    local name
+    expect_line "^userland: Debian's own dpkg installs the $1 packages in the tree$"
+    for name in base-passwd base-files dpkg libc6 perl-base mawk debconf; do
+        expect_line "^userland: dpkg --force-depends --install $name$"
+    done
+    expect_line '^userland: dpkg --force-depends --skip-same-version --unpack, every package$'
+    expect_line '^userland: dpkg --configure --pending --force-configure-any --force-depends$'
+    expect_line "^userland: dpkg installed and configured $1 packages in [0-9.]+ s$"
+    local set_up
+    set_up=$(grep -c "^Setting up " "$log")
+    if [[ "${2:-}" == cut ]]; then
+        ((set_up >= $1)) || fail "dpkg set up $set_up packages, fewer than $1"
+        return 0
+    fi
+    ((set_up == $1)) || fail "dpkg set up $set_up packages, not $1"
+    if grep -q '^userland: .* in the tree \(ended with status\|was ended by signal\)' "$log"; then fail "a program in the tree failed: $(grep -a -m1 '^userland: .* in the tree ' "$log")"; fi
+}
+# The kernel stacks held to the suites' limit in the boot whose log is
+# $log ($1 says which): a failure here is said as that.
+expect_stack_held() {
+    if ! grep -q '^\[PASS\] kernel stack usage below the warning level$' "$log"; then
+        fail "the kernel stack went over the warning level $1: $(grep -a -m1 '^MYOS_STACK_PEAK' "$log")"
+    fi
+}
 # Leave the current scenario out, saying why.
 skip() {
     echo "SKIP [$scenario]: $*"
@@ -877,6 +950,24 @@ boot_scenario() {
             echo "$status" >"$out/apt/first-status"
             boot apt_reboot "$apt_cpu" 2 apt tests/shell/session-apt-reboot.txt "$out/apt/state.img"
             ;;
+        # The image alone (no seed), an empty state volume of 1 GiB and
+        # the network outside: `userland install debian` as a person
+        # types it, from Debian's own archive; then a restart, into the
+        # Debian it installed. On the host's CPU where KVM can be used.
+        debian)
+            mem=1G
+            local debian_cpu=max
+            [[ -w /dev/kvm ]] && debian_cpu=host
+            local MYOS_PROMPT_TIMEOUT="${MYOS_PROMPT_TIMEOUT:-1800}"
+            local timeout_s="${MYOS_DEBIAN_TIMEOUT:-3600}"
+            mkdir -p "$out/debian"
+            rm -f "$out/debian/state.img"
+            zig-out/bin/mkgpt --size 1G "$out/debian/state.img" "state:$seed_first_block:$seed_last_block" >/dev/null
+            zig-out/bin/mkfs-myfs --offset "$seed_myfs_offset" --length "$seed_myfs_length" --time "$(date +%s)" "$out/debian/state.img" >/dev/null
+            boot debian_install "$debian_cpu" 2 userland_install tests/shell/session-debian-install.txt "$out/debian/state.img"
+            echo "$status" >"$out/debian/install-status"
+            boot debian "$debian_cpu" 2 userland_installed tests/shell/session-debian.txt "$out/debian/state.img"
+            ;;
         # With the host's invariant TSC passed through: the clock's TSC path.
         tests_kvm) boot "$1" host,+invtsc 4 tests_smp ;;
         # Without XSAVE there is no AVX either (and nothing that builds on it).
@@ -928,6 +1019,29 @@ boot_scenario() {
             boot userland max 2 userland "$out/userland/session.txt"
             echo "$status" >"$out/userland/first-status"
             boot userland_reboot max 2 shell tests/shell/session-userland-reboot.txt "$out/userland/disk.img"
+            # With a seed: its packages, made into .deb files again
+            # (`make_seed_archive`), on an empty state volume of 1 GiB as
+            # the seed scenario's, the image without a seed: installed by
+            # Debian's own dpkg in the tree; then a boot into it.
+            rm -f "$out/userland/dpkg-status"
+            if [[ -f "$served/seed.list" ]]; then
+                mem=1G
+                local MYOS_PROMPT_TIMEOUT="${MYOS_PROMPT_TIMEOUT:-1200}"
+                local timeout_s="${MYOS_USERLAND_TIMEOUT:-1800}"
+                # On the host's CPU where KVM can be used, as the apt scenario:
+                # dpkg's work is minutes under the emulator (MYOS_USERLAND_CPU=max
+                # asks for that all the same).
+                local dpkg_cpu="${MYOS_USERLAND_CPU:-max}"
+                [[ -z "${MYOS_USERLAND_CPU:-}" && -w /dev/kvm ]] && dpkg_cpu=host
+                rm -f "$out/userland/state.img"
+                zig-out/bin/mkgpt --size 1G "$out/userland/state.img" "state:$seed_first_block:$seed_last_block" >/dev/null
+                zig-out/bin/mkfs-myfs --offset "$seed_myfs_offset" --length "$seed_myfs_length" --time "$(date +%s)" "$out/userland/state.img" >/dev/null
+                sed "s/@PORT@/$(tr -d '\n' <"$port_file")/g" tests/shell/session-userland-dpkg.txt >"$out/userland/session-dpkg.txt"
+                boot userland_dpkg "$dpkg_cpu" 2 userland_install "$out/userland/session-dpkg.txt" "$out/userland/state.img"
+                echo "$status" >"$out/userland/dpkg-status"
+                sed "s/@PORT@/$(tr -d '\n' <"$port_file")/g" tests/shell/session-userland-debian.txt >"$out/userland/session-debian.txt"
+                boot userland_debian "$dpkg_cpu" 2 userland_installed "$out/userland/session-debian.txt" "$out/userland/state.img"
+            fi
             kill "$serve_pid" 2>/dev/null || true
             wait "$serve_pid" 2>/dev/null || true
             ;;
@@ -960,7 +1074,7 @@ boot_scenario() {
 # time things, and a busy host would show in them.
 is_short() {
     case "$1" in
-        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | shell | seed | userland | apt | install) return 1 ;;
+        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | shell | seed | userland | apt | debian | install) return 1 ;;
         *) return 0 ;;
     esac
 }
@@ -1008,6 +1122,20 @@ run_scenario() {
     if [[ "$scenario" == userland ]] && ! make_userland_archive "$out/userland/archive"; then
         skip "the host lacks ar, tar, xz, zstd or gzip to make the packages with"
         return
+    fi
+    # The boots that install with Debian's own dpkg need the seed, as
+    # the seed scenario does: left out without one, saying so, unless
+    # MYOS_SEED_REQUIRED=1 says it must be there. Under UEFI they are
+    # left out: the firmware has no part in them once the kernel runs,
+    # they are minutes under the emulator, and the BIOS run has them.
+    if [[ "$scenario" == userland ]] && ((uefi)); then
+        echo "note: under UEFI the userland scenario's boots that install with Debian's dpkg are left out (the BIOS run has them)"
+    elif [[ "$scenario" == userland ]] && ! make_seed_archive "$out/userland/archive"; then
+        if [[ "${MYOS_SEED_REQUIRED:-}" == 1 ]]; then
+            fail "the seed's packages could not be made into .deb files (scripts/fetch-seed.sh fetches the seed): $(tail -1 "$out/userland/archive.seed-debs.log" 2>/dev/null)"
+            return
+        fi
+        echo "note: no seed: the userland scenario's boots that install with Debian's dpkg are left out"
     fi
     if [[ "$scenario" == install && ! -f "$out/os-install.iso" ]]; then
         fail "there is no image to install from ($out/os-install.iso): run scripts/build.sh --package-test"
@@ -1430,23 +1558,33 @@ run_scenario() {
             expect_line '^userland: fetched gamma_1\.0_amd64\.deb \([0-9]+ KiB\)$'
             expect_line '^userland: 1 packages fetched \([0-9]+ KiB\) in [0-9.]+ s, 2 in the cache already$'
             expect_line '^userland: unpacked 3 packages: 6 files '
-            expect_line '^installed-status 0$'
+            # These three are no Debian: there is no dpkg in the tree to
+            # install them with, so the step that needs it fails, with
+            # what was done kept and the tree not made the userland.
+            expect_line '^userland: the tree has no usr/bin/dpkg to install its packages with'
+            expect_line '^userland: stopped there\. What was done stays: .* The tree is not the userland yet: /var/lib/myos/userland is as it was, and MyOS starts as before\. '
+            expect_line '^installed-status 1$'
             expect_line '^alpha from the archive$'
             expect_line '^beta from the archive$'
             expect_line '^gamma from the archive$'
             expect_line '^echo gamma$' # below /bin, through merged /usr's link
             expect_line '^amd64$'
             expect_line '^info$'
-            # Once more: nothing fetched.
+            expect_line '^d +\+0 userlands$'
+            if grep -q ' userland -> ' "$log"; then fail "the tree was made the userland though dpkg installed nothing in it"; fi
+            # Once more: nothing fetched, and a tree unpacked whole is
+            # not unpacked again.
             expect_line '^userland: 0 packages fetched \(0 KiB\) in [0-9.]+ s, 3 in the cache already$'
-            expect_line '^again-status 0$'
+            expect_line '^userland: the tree was unpacked before \(it has var/lib/dpkg/status\), and is dpkg.s since: not unpacked again$'
+            expect_line '^again-status 1$'
+            if (($(grep -c '^userland: unpacked 3 packages' "$log") != 1)); then fail "the tree was unpacked a second time"; fi
             if grep -q '^userland: .*: \(no connection\|nothing came\|the connection\)' "$log"; then fail "a fetch failed on the way: $(grep '^userland: ' "$log" | head -5 | tr '\n' ' ')"; fi
             # What the host served, each through the redirect: the three
             # packages, and gamma once more after it was refused; nothing
             # in the third run.
             local serve_log="$out/userland/serve.log"
-            (($(grep -c '^serve: 302 /pool/' "$serve_log" 2>/dev/null) == 4)) || fail "the host did not redirect four package fetches ($serve_log: $(tr '\n' ';' <"$serve_log" 2>/dev/null))"
-            (($(grep -c '^serve: 200 /file/[a-z]*_1.0_amd64.deb ' "$serve_log" 2>/dev/null) == 4)) || fail "the host did not serve four packages ($serve_log)"
+            (($(grep -c '^serve: 302 /pool/[a-z]*_1\.0_amd64\.deb ' "$serve_log" 2>/dev/null) == 4)) || fail "the host did not redirect four fetches of the three packages ($serve_log: $(grep -a '_1\.0_amd64' "$serve_log" 2>/dev/null | tr '\n' ';'))"
+            (($(grep -c '^serve: 200 /file/[a-z]*_1\.0_amd64\.deb ' "$serve_log" 2>/dev/null) - $(grep -c '^fetched=0$' "$out/userland_debian/serial-clean.log" 2>/dev/null) == 4)) || fail "the host did not serve the three packages four times ($serve_log)"
             # The second boot: the tree is still there.
             log="$out/userland_reboot/serial-clean.log"
             expect_line '^beta from the archive$'
@@ -1454,6 +1592,62 @@ run_scenario() {
             expect_line '^MYOS_SHELL_DONE status=0$'
             if ! fsck_myfs "$out/userland/disk.img" "$out/userland/fsck.txt"; then
                 fail "fsck-myfs found the state volume damaged: $(head -5 "$out/userland/fsck.txt" | tr '\n' ' ')"
+            fi
+            # The boots with the seed's packages, where there is a seed.
+            if [[ -f "$out/userland/archive/seed.list" ]]; then
+            local userland_dpkg seed_packages
+            userland_dpkg=$(cat "$out/userland/dpkg-status" 2>/dev/null || echo none)
+            [[ "$userland_dpkg" == 1 ]] || fail "the boot that installs with dpkg ended with QEMU exit status $userland_dpkg, expected 1"
+            seed_packages=$(grep -c '\.deb$' "$out/userland/archive/seed.list")
+            # The third: every package fetched from the host and unpacked,
+            # then installed and configured by Debian's own dpkg in the
+            # tree, in debootstrap's order; apt's sources; the link; and
+            # nothing left of what the step needed for itself.
+            log="$out/userland_dpkg/serial-clean.log"
+            if ! grep -Eq '^MYOS_APT_NET .*[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "$log"; then fail "the network did not come up: $(grep -a -m1 '^MYOS_APT_NET' "$log")"; fi
+            expect_line "^userland: [0-9]+ packages fetched \([0-9]+ KiB\) in [0-9.]+ s, [0-9]+ in the cache already$"
+            expect_line "^userland: unpacked $seed_packages packages: "
+            # The cut: the command ended by the signal, the tree not the userland.
+            expect_line '^cut-status 130$'
+            expect_line '^userlands$'
+            if grep -q '^userland$' "$log"; then fail "the link was there after the run that was cut off"; fi
+            expect_line "^userland: 0 packages fetched \(0 KiB\) in [0-9.]+ s, $seed_packages in the cache already$"
+            expect_line '^userland: the tree was unpacked before '
+            expect_userland_dpkg "$seed_packages" cut
+            expect_line '^userland: apt fetches from http://archive\.invalid \(etc/apt/sources\.list\)$'
+            expect_line "^userland: Debian is installed: $seed_packages packages, by its own dpkg, in /var/lib/myos/userlands/debian\. It is the userland from the next boot on "
+            expect_line '^dpkg-status 0$'
+            expect_line '^l +\+16 userland -> userlands/debian$'
+            expect_line "^ls: cannot access '/usr/bin/dpkg': No such file or directory$"
+            expect_line "^ls: cannot access '/var/lib/myos/userlands/debian/usr/sbin/policy-rc.d': No such file or directory$"
+            if grep -q ' /var/lib/myos/userlands/' "$log" && grep -Eq '^[a-z0-9]+ /var/lib/myos/userlands/debian/(proc|sys|dev)' "$log"; then fail "a filesystem is still mounted in the tree after the install"; fi
+            expect_line '^userland: Debian is installed in /var/lib/myos/userlands/debian, and /var/lib/myos/userland names it: nothing to do\.'
+            expect_line '^again-status 0$'
+            expect_line '^MYOS_SEED_DONE status=0 held=0$'
+            expect_stack_held "in the boot that installs with dpkg"
+            # The fourth: Debian laid over the root by the link alone,
+            # every package installed, one more brought in by apt.
+            log="$out/userland_debian/serial-clean.log"
+            expect_line '^info\(boot\): [a-z0-9]+: the userland debian \(/var/lib/myos/userlands/debian\), over the whole tree$'
+            expect_line '^dash$'
+            expect_line '^audit=0$'
+            expect_line "^installed-packages $seed_packages of $seed_packages$"
+            expect_line '^deb http://archive\.invalid trixie main$'
+            expect_line "^ls: cannot access '/usr/sbin/policy-rc.d': No such file or directory$"
+            expect_line "^ls: cannot access '/usr/sbin/start-stop-daemon.REAL': No such file or directory$"
+            expect_line '^-rwxr-xr-x$'
+            expect_line '^fetched=0$'
+            expect_line '^install=0$'
+            expect_line '^alpha$'
+            expect_line '^Status: install ok installed$'
+            expect_line '^userland: Debian is the userland here already '
+            expect_line '^userland=1$'
+            expect_line '^audit-after=0$'
+            expect_line '^MYOS_SEED_DONE status=0 held=0$'
+            expect_stack_held "in the boot into the installed Debian"
+            if ! zig-out/bin/fsck-myfs --offset "$seed_myfs_offset" --length "$seed_myfs_length" "$out/userland/state.img" >"$out/userland/fsck-state.txt" 2>&1; then
+                fail "fsck-myfs found the state volume damaged after the install: $(head -5 "$out/userland/fsck-state.txt" | tr '\n' ' ')"
+            fi
             fi
             ;;
         apt)
@@ -1515,6 +1709,55 @@ run_scenario() {
             fi
             if ! zig-out/bin/fsck-myfs --offset "$seed_myfs_offset" --length "$seed_myfs_length" "$out/apt/state.img" >"$out/apt/fsck.txt" 2>&1; then
                 fail "fsck-myfs found the state volume damaged after apt: $(head -5 "$out/apt/fsck.txt" | tr '\n' ' ')"
+            fi
+            ;;
+        debian)
+            expect_status 1 # (the second boot's; the first's below)
+            local install_status debian_packages
+            install_status=$(cat "$out/debian/install-status" 2>/dev/null || echo none)
+            [[ "$install_status" == 1 ]] || fail "the boot that installs Debian ended with QEMU exit status $install_status, expected 1"
+            debian_packages=$(grep -c '\.deb$' app/userlands/debian.list)
+            # The first boot: the image's list, from Debian's archive.
+            log="$out/debian_install/serial-clean.log"
+            if ! grep -Eq '^MYOS_APT_NET .*[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "$log"; then fail "the network did not come up: $(grep -a -m1 '^MYOS_APT_NET' "$log")"; fi
+            expect_line "^userland: Debian's tree in /var/lib/myos/userlands/debian: $debian_packages packages, [0-9]+ MiB, from http://snapshot\.debian\.org/archive/debian/[0-9TZ]+/$"
+            expect_line "^userland: $debian_packages packages fetched \([0-9]+ KiB\) in [0-9.]+ s, 0 in the cache already$"
+            expect_line "^userland: unpacked $debian_packages packages: "
+            expect_userland_dpkg "$debian_packages"
+            expect_line '^userland: apt fetches from http://snapshot\.debian\.org/archive/debian/[0-9TZ]+ \(etc/apt/sources\.list\)$'
+            expect_line "^userland: Debian is installed: $debian_packages packages, by its own dpkg, in /var/lib/myos/userlands/debian\. It is the userland from the next boot on "
+            expect_line '^install-status 0$'
+            expect_line '^l +\+16 userland -> userlands/debian$'
+            expect_line "^ls: cannot access '/usr/bin/dpkg': No such file or directory$"
+            expect_line '^deb http://snapshot\.debian\.org/archive/debian/[0-9TZ]+ trixie main$'
+            expect_line '^# deb http://deb\.debian\.org/debian trixie main$'
+            expect_line "^ls: cannot access '/var/lib/myos/userlands/debian/usr/sbin/policy-rc.d': No such file or directory$"
+            if grep -Eq '^[a-z0-9]+ /var/lib/myos/userlands/debian/(proc|sys|dev)' "$log"; then fail "a filesystem is still mounted in the tree after the install"; fi
+            expect_line '^userland: Debian is installed in /var/lib/myos/userlands/debian, and /var/lib/myos/userland names it: nothing to do\.'
+            expect_line '^again-status 0$'
+            expect_line '^MYOS_SEED_DONE status=0 held=0$'
+            expect_stack_held "in the boot that installs Debian"
+            # The second: Debian, by the link alone; dpkg's database
+            # whole, apt at work against the archive the sources name.
+            log="$out/debian/serial-clean.log"
+            expect_line '^info\(boot\): [a-z0-9]+: the userland debian \(/var/lib/myos/userlands/debian\), over the whole tree$'
+            expect_line '^dash$'
+            expect_line '^audit=0$'
+            expect_line "^installed-packages $debian_packages of $debian_packages$"
+            expect_line '^deb http://snapshot\.debian\.org/archive/debian/[0-9TZ]+ trixie main$'
+            expect_line '^dns=0 [1-9]'
+            expect_line '^update=0$'
+            expect_line '^install=0$'
+            # (after ESC and "=": the keypad sequence less sends first)
+            expect_line '=a line through the pager$'
+            expect_line '^userland: Debian is the userland here already '
+            expect_line '^userland=1$'
+            expect_line "^ls: cannot access '/usr/sbin/policy-rc.d': No such file or directory$"
+            expect_line '^audit-after=0$'
+            expect_line '^MYOS_SEED_DONE status=0 held=0$'
+            expect_stack_held "in the boot into the installed Debian"
+            if ! zig-out/bin/fsck-myfs --offset "$seed_myfs_offset" --length "$seed_myfs_length" "$out/debian/state.img" >"$out/debian/fsck.txt" 2>&1; then
+                fail "fsck-myfs found the state volume damaged after the install: $(head -5 "$out/debian/fsck.txt" | tr '\n' ' ')"
             fi
             ;;
         use_after_free)

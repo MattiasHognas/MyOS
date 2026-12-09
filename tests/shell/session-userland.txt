@@ -4,8 +4,12 @@
 # (`net-peer --serve`, at the port put in for @PORT@), with three tiny
 # packages made by the script, one for each compression. First a list
 # whose last checksum is wrong: refused, nothing unpacked, the two right
-# ones kept; then the right list, which fetches only the third; then the
-# same again, which fetches nothing. As tests/shell/session.txt.
+# ones kept; then the right list, which fetches only the third and
+# unpacks all three, and then fails as it must: these three are no
+# Debian, so the tree has no dpkg to install them with, what was done is
+# kept, and the tree is not made the userland (no link); then the same
+# again, which fetches nothing and does not unpack again. As
+# tests/shell/session.txt.
 curl -f http://10.0.2.2:@PORT@/file/wrong.list > /tmp/wrong.list
 curl -f http://10.0.2.2:@PORT@/file/good.list > /tmp/good.list
 userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/wrong.list
@@ -14,6 +18,7 @@ ls /var/lib/myos/userlands/debian/usr
 ls /var/lib/myos/userlands/debian/var/cache/apt/archives
 userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/good.list
 echo installed-status $?
+ls -l /var/lib/myos
 cat /var/lib/myos/userlands/debian/usr/share/userland-test/alpha
 cat /var/lib/myos/userlands/debian/usr/share/userland-test/beta
 cat /var/lib/myos/userlands/debian/usr/share/userland-test/gamma

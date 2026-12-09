@@ -1,0 +1,32 @@
+# Typed in the "userland" scenario's third boot (scripts/test-qemu.sh), at
+# MyOS's own prompt, an empty state volume of 1 GiB laid over the root:
+# `userland install debian` against the seed's packages, which the host
+# made into .deb files again and serves (`tools/seed-debs`, `net-peer
+# --serve` at the port put in for @PORT@). First cut off with Ctrl+C
+# a second into the run of dpkg that unpacks every package (waited
+# for by what the command says, so on a machine of any speed): the tree
+# is not the userland. Then again, which goes on from what is there
+# (the cache checked, the tree not unpacked again, the mounts the cut
+# left in the tree taken as they are, dpkg passing over what it has
+# installed) and does all
+# of it: fetched, checked, unpacked, installed and configured by Debian's
+# own dpkg in the tree, apt's sources written, and the volume's link
+# made; MyOS's own root still (no dpkg there, nothing mounted in the tree
+# any more); then once more, which has nothing to do.
+curl -f http://10.0.2.2:@PORT@/file/seed.list > /tmp/seed.list
+userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/seed.list
+#until userland: dpkg --force-depends --skip-same-version --unpack
+#wait 1
+\x03
+echo cut-status $?
+ls /var/lib/myos
+userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/seed.list
+echo dpkg-status $?
+ls -l /var/lib/myos
+ls /usr/bin/dpkg
+ls /var/lib/myos/userlands/debian/usr/sbin/policy-rc.d
+ls /var/lib/myos/userlands/debian/proc
+cat /proc/mounts
+userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/seed.list
+echo again-status $?
+exit 0

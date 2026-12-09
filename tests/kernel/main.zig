@@ -4327,17 +4327,22 @@ fn addressFromDhcp(tries: usize, ms: u64) bool {
 /// and does nothing. "apt" is the first boot's command line again, on a
 /// disk a first boot left (`seed` finds the tree unpacked), with the
 /// network asked for an address as the kernel does at boot, for
-/// Debian's `apt` to fetch with (the scenario `apt`). `init` starts the
-/// shell once, and its status ends
-/// the run.
-const SeedBoot = enum { first, plain, linked, apt };
+/// Debian's `apt` to fetch with (the scenario `apt`). "userland_install"
+/// and "userland_installed" are the two boots of a Debian installed from
+/// the prompt (the scenarios `userland` and `debian`), on the image
+/// without a seed, both with the network: the first as "seed_plain" but
+/// for the link, which `userland install debian` makes itself; the
+/// second with the same command line, where the link it made has the
+/// tree laid over the root. `init` starts the shell once, and its status
+/// ends the run.
+const SeedBoot = enum { first, plain, linked, apt, install, installed };
 
 fn scenarioSeed(boot: SeedBoot) noreturn {
     const seed = root.kernel.block.seed;
     const sysdisk = root.kernel.fs.sysdisk;
     const cmdline = switch (boot) {
         .first, .apt => root.commandLine(),
-        .plain => "state=LABEL=state",
+        .plain, .install, .installed => "state=LABEL=state",
         .linked => "state=LABEL=state -- seed",
     };
     {
@@ -4346,14 +4351,15 @@ fn scenarioSeed(boot: SeedBoot) noreturn {
         const used = sysdisk.use(cmdline);
         if (!used.state)
             panicFmt("seed scenario: the disk's state partition cannot be laid over the root ({s})", .{cmdline});
-        if (used.userland == (boot == .plain))
-            panicFmt("seed scenario: a userland {s} laid over the root ({s})", .{ if (boot == .plain) "was" else "was not", cmdline });
+        const none = boot == .plain or boot == .install;
+        if (used.userland == none)
+            panicFmt("seed scenario: a userland {s} laid over the root ({s})", .{ if (none) "was" else "was not", cmdline });
     }
     var line: [96]u8 = undefined;
     serial.puts(std.fmt.bufPrint(&line, "MYOS_SEED_HELD before={d}\n", .{@intFromBool(seed.held())}) catch unreachable);
     root.kernel.stack_probe.arm(); // `-Dstack-probe` only
     _ = helpers.setOthersParked(false);
-    if (boot == .apt) {
+    if (boot == .apt or boot == .install or boot == .installed) {
         // The network: apt fetches from the archive. What it came to is
         // said, and the host's checks say what is wrong without one.
         _ = addressFromDhcp(5, 4000);
@@ -4755,6 +4761,8 @@ noinline fn pickScenario() void {
     if (std.mem.eql(u8, scenario, "seed_plain")) scenarioSeed(.plain);
     if (std.mem.eql(u8, scenario, "seed_linked")) scenarioSeed(.linked);
     if (std.mem.eql(u8, scenario, "apt")) scenarioSeed(.apt);
+    if (std.mem.eql(u8, scenario, "userland_install")) scenarioSeed(.install);
+    if (std.mem.eql(u8, scenario, "userland_installed")) scenarioSeed(.installed);
     if (std.mem.eql(u8, scenario, "system")) scenarioSystem();
     if (std.mem.eql(u8, scenario, "reboot")) scenarioReboot();
     if (std.mem.eql(u8, scenario, "poweroff")) scenarioPowerOff();

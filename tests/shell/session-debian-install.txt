@@ -1,0 +1,16 @@
+# Typed in the "debian" scenario's first boot (scripts/test-qemu.sh), at
+# MyOS's own prompt, an empty state volume laid over the root and the
+# network outside: Debian installed from the prompt as a person does it,
+# from Debian's own archive (snapshot.debian.org, found by DNS), with
+# nothing given but the command. Then the link it made, MyOS's own root
+# still (no dpkg there), and the command again, which has nothing to do.
+userland install debian
+echo install-status $?
+ls -l /var/lib/myos
+ls /usr/bin/dpkg
+cat /var/lib/myos/userlands/debian/etc/apt/sources.list
+ls /var/lib/myos/userlands/debian/usr/sbin/policy-rc.d
+cat /proc/mounts
+userland install debian
+echo again-status $?
+exit 0

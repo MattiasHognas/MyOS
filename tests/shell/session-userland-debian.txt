@@ -1,0 +1,23 @@
+# Typed in the "userland" scenario's fourth boot (scripts/test-qemu.sh),
+# on the disk `userland install debian` left, with nothing on the command
+# line but the state volume: the link it made has Debian's tree laid over
+# the root, and the shell is Debian's (`dash`). dpkg finds every package
+# installed and nothing half done; the sources name the list's archive;
+# one more package (the scenario's tiny `alpha`, fetched from the host at
+# the port put in for @PORT@ with MyOS's own curl, which Debian's tree
+# does not hide) is installed by apt and runs; and `userland` says there
+# is nothing to install here.
+readlink /bin/sh
+dpkg --audit; echo audit=$?
+echo installed-packages $(dpkg -l | grep -c '^ii') of $(dpkg -l | grep -c '^[a-z][a-zA-Z] ')
+grep '^deb' /etc/apt/sources.list
+ls /usr/sbin/policy-rc.d /usr/sbin/start-stop-daemon.REAL
+ls -l /usr/sbin/start-stop-daemon | cut -d' ' -f1
+curl -f http://10.0.2.2:@PORT@/file/alpha_1.0_amd64.deb >/tmp/alpha_1.0_amd64.deb; echo fetched=$?
+apt-get install -y -qq /tmp/alpha_1.0_amd64.deb >/tmp/alpha.log 2>&1; echo install=$?
+alpha-tool
+dpkg -s alpha | grep '^Status'
+userland install debian; echo userland=$?
+dpkg --audit; echo audit-after=$?
+sync
+exit
