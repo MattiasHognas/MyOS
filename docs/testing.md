@@ -770,8 +770,8 @@ Tools ──┬── Host tests
   `shell`, `seed` (with `MYOS_SEED_REQUIRED=1` in the QEMU jobs, here
   and under UEFI: a build that came without the seed's image fails the
   scenario instead of skipping it) and `userland` (whose boots with
-  Debian's `dpkg` and its removal need the seed too; in the release
-  builds this job also restores the archive, from which `apt` installs
+  Debian's `dpkg` and its removal need the seed too;
+  this job also restores the archive, from which `apt` installs
   in the boot into that Debian), and the KASLR
   check, which compares the boots of the run it is in (23 of them here,
   26 with the seed). In Debug `others` leaves `hpet_off` out: the UEFI
