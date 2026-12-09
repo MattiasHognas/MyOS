@@ -265,6 +265,17 @@ pub fn main() noreturn {
     }
     expect(wait4(tpid, &status) == tpid and exitCode(status) == 45, 12);
 
+    // --- A memory limit raised to "unlimited" (as `sudo` raises it before
+    // it runs a command): the next program is loaded all the same.
+    const upid = lib.syscall(Sys.fork, 0, 0, 0);
+    if (upid == 0) {
+        const unlimited: abi.RLimit = .{ .cur = abi.RLIM_INFINITY, .max = abi.RLIM_INFINITY };
+        if (lib.syscall6(Sys.prlimit64, 0, abi.RLIMIT.DATA, @intFromPtr(&unlimited), 0, 0, 0) != 0) lib.exit(105);
+        _ = execve("/test/exec", &.{ "exec", "plain", null }, &.{null});
+        lib.exit(106);
+    }
+    expect(wait4(upid, &status) == upid and exitCode(status) == 43, 13);
+
     _ = lib.close(@intCast(pfd[0]));
     _ = lib.close(@intCast(pfd[1]));
     lib.exit(0);

@@ -230,7 +230,8 @@ pub fn imageLimits(limits: Limits) elf_image.Limits {
     return .{
         .min_addr = IMAGE_MIN,
         .max_addr = STACK_TOP_MAX - STACK_RANDOM_PAGES * pmm.PAGE_SIZE - STACK_RESERVE,
-        .max_bytes = (limits.max_pages -| (STACK_PAGES + kstack.STACK_PAGES)) * pmm.PAGE_SIZE,
+        // (Saturating: a limit raised to "unlimited" is no number of bytes.)
+        .max_bytes = (limits.max_pages -| (STACK_PAGES + kstack.STACK_PAGES)) *| pmm.PAGE_SIZE,
     };
 }
 
