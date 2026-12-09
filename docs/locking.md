@@ -31,6 +31,14 @@ protocols have also been model-checked (see
   ([filesystem](filesystem.md#locking-in-the-kernel)). They
   are taken after the table of mounted volumes' mutex and, for myfs, the
   list of its volumes' (`fs/myfsfs.zig`), never the other way round.
+  The list of held directories (open ones and working directories,
+  `dirs.zig`) and their paths are changed under a mutex too
+  (`names.zig`, `dirs_lock`): taken by `open` and `close` of a
+  directory, `chdir`, and by the VFS after a filesystem made a `rename`
+  of a directory or an `rmdir`, with no other lock held and none taken
+  under it but the heap's; while a path is rewritten, interrupts are
+  off and a count is odd, which readers of a path spin on and take no
+  lock for (a seqlock: `dirs.seq`).
   A `write` to a file on a disk copies into the file's pages with no
   volume's mutex held (myfs keeps room for it with no lock), and its
   pages' write-back takes the volume's lock (myfs: a change, `filemap.Fs.write`): so a writer

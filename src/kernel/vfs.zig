@@ -110,6 +110,9 @@ const std = @import("std");
 pub const names_core = @import("names_core.zig");
 pub const viewmoves = @import("viewmoves.zig");
 pub const mountpoints = @import("mountpoints.zig");
+/// The directories held (an open one, a working directory): `dirs.zig`.
+pub const dirs = @import("dirs.zig");
+pub const Dir = dirs.Dir;
 
 /// What can go wrong with a path or a file. `syscall.zig` gives each its
 /// Linux error number.
@@ -902,6 +905,14 @@ pub const What = struct {
     /// (`Fs.copy_up`, `prepareWrite`). Kept in the cache of names, so that
     /// a file of the writable layer opened for writing costs no more.
     lower: bool = false,
+    /// With `kind` `.symlink`: the link leads to an object, not to a path
+    /// (Linux's "magic links": `/proc/<pid>/fd/<n>`, `cwd`): its target
+    /// is a text for `readlink`, and for a walk that goes on through it;
+    /// a walk that ends at it, for a caller that acts on the object
+    /// (`walk`'s `objects`), stops there, and the caller finds the object
+    /// by `handle`. Only of a filesystem nothing is kept of
+    /// (`Fs.uncached`).
+    magic: bool = false,
 };
 
 /// `fs.what` of `path`, or what the other calls of `fs` say if it has
@@ -2448,7 +2459,10 @@ fn rmdirOnce(path: []const u8, walked: ?*const Walked) ChangeError!void {
         return e;
     };
     defer endChangeOf(&at, w, gen);
-    return f(at.fs().ctx, &n) catch |e| refused(e);
+    f(at.fs().ctx, &n) catch |e| return refused(e);
+    // A descriptor of it, and a working directory there, are of a
+    // directory that is no more (`dirs.zig`).
+    dirs.removed(path);
 }
 
 /// Give what is at `old` the name `new`, within one filesystem.
@@ -2488,7 +2502,10 @@ fn renameOnce(old: []const u8, old_walked: ?*const Walked, new: []const u8, new_
     };
     defer endChangeOf(&from, ow, gen);
     defer if (two) endChangeOf(&to, nw, gen_to) else forgetOf(&to, nw, gen_to);
-    return f(from.fs().ctx, &pair[0], &pair[1]) catch |e| refused(e);
+    f(from.fs().ctx, &pair[0], &pair[1]) catch |e| return refused(e);
+    // The directories held at `old` and below it are at `new` from now
+    // on (`dirs.zig`); nothing is held at or below a file.
+    if (ow == null or ow.?.kind == .directory or ow.?.kind == .unknown) dirs.moved(old, new);
 }
 
 /// What `path` names, as a change by the walk `w` checks it before it
@@ -2715,7 +2732,7 @@ pub const Allowed = struct {
 /// `followLinks`, asking `allowed` (if given) about every part of the path
 /// before it looks at it, the parts a link leads to included.
 pub fn followLinksChecked(out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allowed: ?Allowed) (Error || error{Loop})![]const u8 {
-    return walk(out, scratch, path, follow_last, allowed, null);
+    return walk(out, scratch, path, follow_last, allowed, null, false);
 }
 
 /// What a walk found the path it came to to be (`walk`), for the calls
@@ -2759,6 +2776,11 @@ pub const Walked = struct {
     /// no change of a name began in the mount since the walk. 0: not
     /// known; the directory is asked for by the path then (`named`).
     dir: u64 = 0,
+    /// The walk was asked to stop at a link that leads to an object
+    /// (`walk`'s `objects`, `What.magic`), and did: the path it came to
+    /// is the link's, `kind` is `.symlink`, and `handle` says which
+    /// object (its filesystem's business: `fs/proc.zig`).
+    object: bool = false,
 };
 
 /// `followLinksChecked`, and what the path it comes to names, in
@@ -2782,12 +2804,17 @@ pub const Walked = struct {
 /// went by are locals of their own, which the walker points to: no
 /// pointer into the walker is handed out, so that a release build keeps
 /// the rest of it in registers.)
-pub fn walk(out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allowed: ?Allowed, walked: ?*Walked) (Error || error{Loop})![]const u8 {
+///
+/// `objects`: the caller acts on the object a link leads to
+/// (`What.magic`) where the path ends at such a link and the link is to
+/// be followed: the walk stops at it (`Walked.object`). Without, such a
+/// link is followed by its text, as any.
+pub fn walk(out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allowed: ?Allowed, walked: ?*Walked, objects: bool) (Error || error{Loop})![]const u8 {
     var st: Walk = .{};
     defer st.leave();
     var moved: viewmoves.Moved = .{};
     var wk: Walker = undefined;
-    try wk.begin(&st, &moved, out, scratch, path, follow_last, allowed, walked);
+    try wk.begin(&st, &moved, out, scratch, path, follow_last, allowed, walked, objects);
     while (try wk.next()) wk.found = st.stepIn(wk.rest, wk.name, wk.target, wk.whole);
     return wk.done();
 }
@@ -2822,16 +2849,19 @@ const Walker = struct {
     /// (null: no link).
     stepped: bool = false,
     found: ?usize = null,
+    /// As `walk`'s `objects`, and `Walked.object`.
+    objects: bool = false,
+    at_object: bool = false,
 
     /// A walk of `path` set up (`walk`'s arguments, and where it keeps
     /// where it stands, `st`, and where its pass went by, `moved`), the
     /// path copied into `out`. (In a Debug build, a function of its own:
     /// the walker is made here, not in `walk`'s frame and copied.)
-    fn begin(wk: *Walker, st: *Walk, moved: *viewmoves.Moved, out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allowed: ?Allowed, walked: ?*Walked) Error!void {
+    fn begin(wk: *Walker, st: *Walk, moved: *viewmoves.Moved, out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allowed: ?Allowed, walked: ?*Walked, objects: bool) Error!void {
         if (walked) |w| w.* = .{};
         if (out.len < path.len) return error.NameTooLong;
         @memcpy(out[0..path.len], path);
-        wk.* = .{ .out = out, .scratch = scratch, .len = path.len, .follow_last = follow_last, .allowed = allowed, .walked = walked, .st = st, .moved = moved };
+        wk.* = .{ .out = out, .scratch = scratch, .len = path.len, .follow_last = follow_last, .allowed = allowed, .walked = walked, .st = st, .moved = moved, .objects = objects };
     }
 
     fn moves(wk: *const Walker) []const viewmoves.Move {
@@ -2849,6 +2879,12 @@ const Walker = struct {
             wk.stepped = false;
             if (wk.found) |target_len| {
                 if (!wk.follow) return false;
+                // A link to an object, at the path's end, for a caller
+                // that acts on the object: not followed by its text.
+                if (wk.objects and wk.end == wk.len and wk.st.w.magic) {
+                    wk.at_object = true;
+                    return false;
+                }
                 wk.hops += 1;
                 if (wk.hops > MAX_LINKS) return error.Loop;
                 wk.len = try spliceTarget(wk.out, wk.scratch, wk.end, wk.len, target_len, if (wk.moves().len != 0) wk.moved else null);
@@ -2899,7 +2935,10 @@ const Walker = struct {
 
     /// The path the walk came to, and what it names in `walked`.
     fn done(wk: *Walker) []const u8 {
-        if (wk.walked) |w| wk.st.tell(w);
+        if (wk.walked) |w| {
+            wk.st.tell(w);
+            w.object = wk.at_object;
+        }
         return wk.out[0..wk.len];
     }
 };

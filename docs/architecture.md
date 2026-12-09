@@ -421,7 +421,28 @@ name goes through the VFS, which removes the entries it changes. A
 process's view is asked of each path the walk reaches, before the cache
 is; in a view that moves, the path is made the path it is before each
 pass of the walk, and a link's target is read where the view shows it.
-Read: `src/kernel/vfs.zig`, and for each part:
+A directory a process holds (a descriptor of it, its working directory)
+is an object of the VFS's, not the text it was opened by (`dirs.zig`,
+`vfs.Dir`; Linux's pinned dentry): the VFS, which every change of a name
+goes through, tells the held directories of each `rename` of a
+directory and each `rmdir` once the filesystem has made it, and their
+paths are rewritten then, so `openat`, `fstatat`, `getdents64`,
+`fchdir`, `fchmod` and `getcwd` go by where the directory is now, on
+any filesystem, and a removed one says so (`ENOENT`, `getcwd` too,
+and ` (deleted)` after its path in `/proc/self/fd` and
+`/proc/self/cwd`). A relative path reads its base with no lock more and
+writes nothing: one count for all held directories is odd while paths
+are rewritten and moves with every such change; the base is used only
+if the count stood still while it was read, and a walk the count moved
+under is made again. The filesystem is still asked by the path made
+from the object ([todo](todo.md), FS-52). The links `/proc/self/fd/<n>`
+and `/proc/self/cwd` lead to an object (Linux's "magic links"): a walk
+that asks for objects stops at one as its last name (`vfs.walk`,
+`Walked.object`), and `open`, `stat` and `access` act on the open
+file, pipe or directory itself, whatever its name is now and whether
+it has one (`syscall.openObject`): a pipe is opened as a new end of
+it, which is what bash's `<(...)` hands a program as `/dev/fd/63`.
+Read: `src/kernel/vfs.zig`, `dirs.zig`, and for each part:
 
 - the initrd: `src/kernel/fs/tarfs.zig`, its archive format `fs/tar.zig`;
 - `/tmp`: `fs/ramfs.zig`, `fs/tmpfs.zig`;

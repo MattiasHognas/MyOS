@@ -41,6 +41,10 @@ pub const Kind = enum(u5) {
     sys_dir,
     cg_file,
     cg_dir,
+    /// `/proc/<pid>/cwd` and `root`: links to the process's working
+    /// directory and to its root.
+    cwd_link,
+    root_link,
 };
 
 /// The highest process or thread ID a handle holds.
@@ -149,7 +153,8 @@ pub fn parse(path: []const u8) Shape {
 }
 
 /// The entries of a process's directory, in the order a listing gives
-/// them; `fd`, `exe` and `maps` only in the caller's own (`own`).
+/// them; `fd`, `exe`, `maps`, `cwd` and `root` only in the caller's own
+/// (`own`).
 pub const pid_entries = [_]struct { name: []const u8, kind: enum { file, dir, link } }{
     .{ .name = "stat", .kind = .file },
     .{ .name = "cmdline", .kind = .file },
@@ -164,6 +169,8 @@ pub const pid_entries = [_]struct { name: []const u8, kind: enum { file, dir, li
     .{ .name = "exe", .kind = .link },
     .{ .name = "maps", .kind = .file },
     .{ .name = "fd", .kind = .dir },
+    .{ .name = "cwd", .kind = .link },
+    .{ .name = "root", .kind = .link },
 };
 
 /// How many of `pid_entries` another process's directory has.

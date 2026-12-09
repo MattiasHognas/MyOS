@@ -28,7 +28,7 @@ const DIR = "/tmp/pathwalk";
 const CHAIN = vfs.MAX_LINKS + 1;
 
 fn walkOf(path: []const u8, follow_last: bool, allowed: ?vfs.Allowed, w: *vfs.Walked) ![]const u8 {
-    return vfs.walk(&out_buf, &scratch_buf, path, follow_last, allowed, w);
+    return vfs.walk(&out_buf, &scratch_buf, path, follow_last, allowed, w, false);
 }
 
 /// `path` walked comes to `want`, which is of the kind `kind`; and what
@@ -221,7 +221,7 @@ fn walker() void {
     var w: vfs.Walked = undefined;
     var round: usize = 0;
     while (!stop.load(.acquire)) : (round += 1) {
-        const text = vfs.walk(buf[0..128], buf[128..], POINT ++ "/d/f", true, null, &w) catch {
+        const text = vfs.walk(buf[0..128], buf[128..], POINT ++ "/d/f", true, null, &w, false) catch {
             _ = bad.fetchAdd(1, .monotonic);
             continue;
         };
@@ -292,6 +292,106 @@ pub fn mountsUnderWalks() u32 {
     // CPU they run only when this thread yields: then at least called.)
     if (Flicker.calls.load(.acquire) == 0) return 8;
     if (vfs.isMountPoint(POINT) or vfs.isDirectory(POINT)) return 9;
+    return 0;
+}
+
+// ---------------------------------------------------------------------
+// Held directories
+
+const HELD = "/tmp/helddirs";
+const HELD_ROUNDS = 2000;
+
+var held_dir: ?*vfs.Dir = null;
+
+/// Reads the held directory's path as a relative path's base is read
+/// (noted, read, used only if still): it is one of the two it has, whole.
+fn heldReader() void {
+    defer _ = done.fetchAdd(1, .release);
+    const d = held_dir.?;
+    var buf: [64]u8 = undefined;
+    var round: usize = 0;
+    while (!stop.load(.acquire)) : (round += 1) {
+        const s = vfs.dirs.seen();
+        const text = vfs.dirs.textOf(d);
+        const len = @min(text.len, buf.len);
+        @memcpy(buf[0..len], text[0..len]);
+        const gone = vfs.dirs.isGone(d);
+        if (!vfs.dirs.still(s)) continue;
+        const got = buf[0..len];
+        if (gone or (!std.mem.eql(u8, got, HELD ++ "/a/leaf") and !std.mem.eql(u8, got, HELD ++ "/a-longer-name-of-it/leaf"))) _ = bad.fetchAdd(1, .monotonic);
+        _ = found.fetchAdd(1, .monotonic);
+        if (round % 256 == 0) thread.yield();
+    }
+}
+
+fn heldRemove() void {
+    inline for ([_][]const u8{ "/a/leaf", "/a-longer-name-of-it/leaf", "/a", "/a-longer-name-of-it", "/b/in", "/b", "/c" }) |n| vfs.rmdir(HELD ++ n) catch {};
+    vfs.rmdir(HELD) catch {};
+}
+
+/// Directories held while the VFS renames and removes them, with the
+/// kernel's own lock and CPUs (`dirs.zig`): the object's path follows a
+/// rename of it and of the one above it, a removed one says so, and
+/// threads on other CPUs that read a path meanwhile read one it had.
+pub fn heldDirs() u32 {
+    heldRemove();
+    defer heldRemove();
+    const before = vfs.dirs.count();
+    vfs.mkdir(HELD) catch return 1;
+    vfs.mkdir(HELD ++ "/a") catch return 1;
+    vfs.mkdir(HELD ++ "/a/leaf") catch return 1;
+    vfs.mkdir(HELD ++ "/b") catch return 1;
+    vfs.mkdir(HELD ++ "/b/in") catch return 1;
+    const leaf = vfs.dirs.hold(HELD ++ "/a/leaf") orelse return 2;
+    defer vfs.dirs.release(leaf);
+    const in = vfs.dirs.hold(HELD ++ "/b/in") orelse return 2;
+    defer vfs.dirs.release(in);
+    if (vfs.dirs.count() != before + 2) return 3;
+
+    stop.store(false, .monotonic);
+    done.store(0, .monotonic);
+    found.store(0, .monotonic);
+    bad.store(0, .monotonic);
+    held_dir = leaf;
+    var started: u32 = 0;
+    while (started < WALKERS) : (started += 1) {
+        _ = thread.spawn(heldReader, null) catch break;
+    }
+    var result: u32 = 0;
+    for (0..HELD_ROUNDS) |round| {
+        const there = round % 2 == 0;
+        vfs.rename(if (there) HELD ++ "/a" else HELD ++ "/a-longer-name-of-it", if (there) HELD ++ "/a-longer-name-of-it" else HELD ++ "/a") catch {
+            result = 4;
+            break;
+        };
+        if (round % 16 == 0) thread.yield();
+    }
+    stop.store(true, .release);
+    var waited: usize = 0;
+    while (done.load(.acquire) < started) : (waited += 1) {
+        if (waited > 60 * timer.HZ) return 5;
+        timer.sleepTicks(1);
+    }
+    helpers.quiesce();
+    if (result != 0) return result;
+    if (started != WALKERS) return 6;
+    if (bad.load(.acquire) != 0) return 7;
+    if (found.load(.acquire) == 0) return 8;
+
+    // Where they are now, as the filesystem has them.
+    var text: [64]u8 = undefined;
+    const now = vfs.dirs.copy(leaf, &text) orelse return 9;
+    if (now.gone or !std.mem.eql(u8, now.text, HELD ++ "/a/leaf") or !vfs.isDirectory(now.text)) return 9;
+    // The one above renamed; then removed, and one made where it was.
+    vfs.rename(HELD ++ "/b", HELD ++ "/c") catch return 10;
+    const moved = vfs.dirs.copy(in, &text) orelse return 11;
+    if (moved.gone or !std.mem.eql(u8, moved.text, HELD ++ "/c/in")) return 11;
+    vfs.rmdir(HELD ++ "/c/in") catch return 12;
+    if (!(vfs.dirs.copy(in, &text) orelse return 13).gone) return 13;
+    vfs.mkdir(HELD ++ "/c/in") catch return 14;
+    if (!(vfs.dirs.copy(in, &text) orelse return 15).gone) return 15;
+    vfs.rmdir(HELD ++ "/c/in") catch return 16;
+    vfs.rmdir(HELD ++ "/c") catch return 16;
     return 0;
 }
 

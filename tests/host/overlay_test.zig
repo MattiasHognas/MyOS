@@ -1443,14 +1443,14 @@ test "the VFS copies a file of the image up before it is changed, by the mark th
     var out: [256]u8 = undefined;
     var scratch: [256]u8 = undefined;
     for (0..2) |_| {
-        _ = try vfs.walk(&out, &scratch, "/etc/motd", true, null, &walked);
+        _ = try vfs.walk(&out, &scratch, "/etc/motd", true, null, &walked, false);
         try expect(walked.kind == .file and walked.lower);
     }
     const open = vfs.lookupWalked("/etc/motd", &walked).?;
     defer vfs.release(&open);
     // Opened for writing: copied up, and what the cache kept forgotten.
     try vfs.prepareWrite("/etc/motd", &walked, true);
-    _ = try vfs.walk(&out, &scratch, "/etc/motd", true, null, &walked);
+    _ = try vfs.walk(&out, &scratch, "/etc/motd", true, null, &walked, false);
     try expect(walked.kind == .file and !walked.lower);
     {
         const node = vfs.lookupWalked("/etc/motd", &walked).?;
@@ -1466,7 +1466,7 @@ test "the VFS copies a file of the image up before it is changed, by the mark th
     try vfs.setMode("/etc/passwd", 0o600);
     try expectEqual(@as(u16, 0o600), vfs.modeOf("/etc/passwd").?);
     try vfs.link("/usr/bin/ls", "/usr/bin/ls.again");
-    _ = try vfs.walk(&out, &scratch, "/usr/bin/ls", true, null, &walked);
+    _ = try vfs.walk(&out, &scratch, "/usr/bin/ls", true, null, &walked, false);
     try expect(!walked.lower);
     try vfs.setTimesAt("/usr/lib", 5, 5);
     var m: vfs.Meta = undefined;

@@ -160,9 +160,48 @@ const Path = struct {
     }
 
     const Plain = union(enum) {
-        plain: struct { text: []const u8, directory_wanted: bool, relative_to_dir: bool, shown: bool },
+        plain: struct {
+            text: []const u8,
+            directory_wanted: bool,
+            relative_to_dir: bool,
+            shown: bool,
+            /// The path started from a held directory (the working
+            /// directory, a descriptor's), whose path was read at the
+            /// count `seen` (`vfs.dirs.seen`).
+            relative: bool = false,
+            seen: u64 = 0,
+        },
         fail: u64,
     };
+
+    /// `raw`, a relative path, made absolute and plain in `out` from the
+    /// held directory `d`, as it is now: its path is read with nothing
+    /// held and nothing written, and what was made of it used only if no
+    /// directory was renamed or removed meanwhile (`vfs.dirs`), else
+    /// made again. `shown`: as `plainFromUser`. A path that stays in a
+    /// directory that was removed names nothing (`error.NotFound`, as
+    /// Linux's `ENOENT` there); one that leaves it by `..` is taken from
+    /// where it was.
+    fn fromHeld(d: *const vfs.Dir, v: ?*const kview.View, raw: []const u8, out: []u8, base_buf: []u8, shown: *bool, seen: *u64) vfs.Error![]const u8 {
+        const moving = kview.isMoving(v);
+        while (true) {
+            const s = vfs.dirs.seen();
+            const text = vfs.dirs.textOf(d);
+            var is_shown = moving;
+            const base = if (moving) kview.shownOf(v, text, base_buf) orelse blk: {
+                is_shown = false;
+                break :blk text;
+            } else text;
+            const result = vfs.normalize(out, base, raw);
+            const inside = if (result) |plain| kview.within(plain, base) else |_| false;
+            const gone = vfs.dirs.isGone(d);
+            if (!vfs.dirs.still(s)) continue;
+            shown.* = is_shown;
+            seen.* = s;
+            if (gone and inside) return error.NotFound;
+            return result;
+        }
+    }
 
     /// The first half of `fromFollowing`: the path at the user address
     /// `ptr` copied into `raw_buf` and made absolute and plain in `out`,
@@ -186,21 +225,17 @@ const Path = struct {
         } };
         const raw = raw_buf[0..len];
         if (len == 0) return .{ .fail = err(.NOENT) };
-        const moving = kview.isMoving(v);
-        var shown = moving;
-        // The base is looked at only while it cannot change: the working
-        // directory under its lock, a directory's path while this call
-        // holds the open file.
+        var shown = kview.isMoving(v);
+        var seen: u64 = 0;
+        // The base is a held directory, read as it is now (`fromHeld`):
+        // the working directory is the process's while its lock is held,
+        // a descriptor's while this call holds the open file.
         const result = if (raw[0] == '/')
             vfs.normalize(out, "/", raw)
         else if (dirfd == CWD) with_cwd: {
             const held = p.files_lock.acquire();
             defer p.files_lock.release(held);
-            const base = if (moving) kview.shownOf(v, p.cwd, base_buf) orelse blk: {
-                shown = false;
-                break :blk p.cwd;
-            } else p.cwd;
-            break :with_cwd vfs.normalize(out, base, raw);
+            break :with_cwd fromHeld(p.cwd.?, v, raw, out, base_buf, &shown, &seen);
         } else with_dir: {
             const of = getFile(dirfd) orelse return .{ .fail = err(.BADF) };
             if (lacks(dirfd, "lookup")) {
@@ -209,11 +244,7 @@ const Path = struct {
             }
             defer putFile(of);
             if (of.kind != .directory) return .{ .fail = err(.NOTDIR) };
-            const base = if (moving) kview.shownOf(v, of.path, base_buf) orelse blk: {
-                shown = false;
-                break :blk of.path;
-            } else of.path;
-            break :with_dir vfs.normalize(out, base, raw);
+            break :with_dir fromHeld(of.dir.?, v, raw, out, base_buf, &shown, &seen);
         };
         const plain = result catch |e| return .{ .fail = vfsError(e) };
         return .{ .plain = .{
@@ -221,6 +252,8 @@ const Path = struct {
             .directory_wanted = raw[len - 1] == '/',
             .relative_to_dir = raw[0] != '/' and dirfd != CWD,
             .shown = shown,
+            .relative = raw[0] != '/',
+            .seen = seen,
         } };
     }
 
@@ -229,14 +262,39 @@ const Path = struct {
     /// disk: what comes before and after the walk is done in functions of
     /// their own in a Debug build, which inlines nothing; a release build
     /// inlines them, `Walk.stepIn`.)
-    fn fromFollowing(dirfd_arg: u64, ptr: u64, follow_last: bool) Result {
+    inline fn fromFollowing(dirfd_arg: u64, ptr: u64, follow_last: bool) Result {
+        return fromWalk(dirfd_arg, ptr, follow_last, false);
+    }
+
+    /// `fromFollowing` for a caller that acts on the object where the
+    /// path ends at a link that leads to one and the link is followed
+    /// (`/proc/self/fd/<n>`, `/proc/self/cwd`: `objectOf`): the walk
+    /// stops at that link (`Path.walked.object`), and the caller has to
+    /// look. Other callers follow such a link by its text, as any.
+    inline fn fromObjects(dirfd_arg: u64, ptr: u64, follow_last: bool) Result {
+        return fromWalk(dirfd_arg, ptr, follow_last, true);
+    }
+
+    fn fromWalk(dirfd_arg: u64, ptr: u64, follow_last: bool, objects: bool) Result {
         const p = thread.current().process orelse return .{ .fail = err(.NOSYS) };
         const storage = getPathBuffer() orelse return .{ .fail = err(.NOMEM) };
-        var w: Walking = .{ .storage = storage, .dirfd = fdArg(dirfd_arg), .follow = follow_last };
-        var fail = w.prepare(p, ptr);
-        if (fail == 0) fail = w.walk();
-        if (fail == 0) fail = w.finish();
-        w.reach.deinit();
+        var w: Walking = undefined;
+        var fail: u64 = 0;
+        // A path from a held directory is walked by the path that
+        // directory had when the walk began: if a directory was renamed
+        // or removed meanwhile (which may have been that one, or one
+        // above it), what the walk found, or did not find, is of the old
+        // path, and the path is made and walked again (a few times: a
+        // program that renames directories without end starves nobody).
+        var tries: u8 = 0;
+        while (true) : (tries += 1) {
+            w = .{ .storage = storage, .dirfd = fdArg(dirfd_arg), .follow = follow_last, .objects = objects };
+            fail = w.prepare(p, ptr);
+            if (fail == 0) fail = w.walk();
+            if (fail == 0) fail = w.finish();
+            w.reach.deinit();
+            if (!w.relative or tries == 8 or vfs.dirs.still(w.seen)) break;
+        }
         if (fail != 0) {
             putPathBuffer(storage);
             return .{ .fail = fail };
@@ -263,6 +321,12 @@ const Path = struct {
         plain_name: []const u8 = &.{},
         named: []const u8 = &.{},
         walked: vfs.Walked = .{},
+        /// As `Plain`'s: the path began at a held directory, read at the
+        /// count `seen`.
+        relative: bool = false,
+        seen: u64 = 0,
+        /// The walk stops at a link that leads to an object (`vfs.walk`).
+        objects: bool = false,
 
         fn rawBuf(w: *const Walking) []u8 {
             return w.storage[0..abi.PATH_MAX];
@@ -284,13 +348,17 @@ const Path = struct {
                 .fail => |e| return e,
             };
             w.plain = given.text;
+            w.relative = given.relative;
+            w.seen = given.seen;
             if (given.shown or !kview.isMoving(v)) w.named = given.text;
             w.directory_wanted = given.directory_wanted;
             // A shown path is made the path it is by the walk, which asks
             // the view of that.
             w.reach = .{
                 .view = v,
-                .beneath = if (given.relative_to_dir) dirPathOf(w.dirfd) else null,
+                // (Only a view asks what is beneath: without one, all is
+                // reached.)
+                .beneath = if (given.relative_to_dir and v != null) dirTextOf(w.dirfd) else null,
                 .shown = given.shown,
             };
             if (!given.shown and !w.reach.allows(w.plain)) return err(.NOENT);
@@ -304,7 +372,7 @@ const Path = struct {
         /// no longer needed: its buffer is space to work in. From a frame
         /// that holds nothing else.
         fn walk(w: *Walking) u64 {
-            w.text = vfs.walk(w.followedBuf(), w.rawBuf(), w.plain, w.follow, w.allowed, &w.walked) catch |e| return walkErrno(e);
+            w.text = vfs.walk(w.followedBuf(), w.rawBuf(), w.plain, w.follow, w.allowed, &w.walked, w.objects) catch |e| return walkErrno(e);
             return 0;
         }
 
@@ -602,9 +670,11 @@ fn sysPivotRoot(new_ptr: u64, old_ptr: u64) u64 {
     const v = viewNow();
     const root_was = if (kview.isMoving(v)) kview.viewmoves.toReal(v.?.moves, "/", old.storage[0..abi.PATH_MAX]) catch "" else "/";
     const was_there = blk: {
-        const held = p.files_lock.acquire();
-        defer p.files_lock.release(held);
-        break :blk std.mem.eql(u8, p.cwd, root_was);
+        const cwd = cwdHeld(p);
+        defer vfs.dirs.release(cwd);
+        const now = DirText.of(cwd) orelse return err(.NOMEM);
+        defer now.deinit();
+        break :blk !now.gone and std.mem.eql(u8, now.text, root_was);
     };
     const r = changeMoves(p, .{ .pivot = .{ .new = new.text, .old = old.text } }, false);
     if (r == 0 and was_there) return setCwd(new.text);
@@ -798,19 +868,22 @@ fn sysRights(fd: u64, mask: u64) u64 {
 /// Capsicum) what is under that directory too. With no view, everything.
 const Reach = struct {
     view: ?*kview.View,
-    beneath: ?*OpenFile,
+    /// The path of the open directory the path is relative to, as it was
+    /// when the call began.
+    beneath: ?DirText,
     /// The path is a shown one, of a view that moves: the walk makes it
     /// the path it is by the view's moves.
     shown: bool = false,
 
     fn deinit(self: *Reach) void {
-        if (self.beneath) |of| putFile(of);
+        if (self.beneath) |t| t.deinit();
+        self.beneath = null;
     }
 
     fn allows(self: *const Reach, path: []const u8) bool {
         if (kview.sees(self.view, path)) return true;
-        const of = self.beneath orelse return false;
-        return kview.within(path, of.path);
+        const dir = self.beneath orelse return false;
+        return kview.within(path, dir.text);
     }
 
     /// For the walk: also the directories on the way to `beneath`.
@@ -820,21 +893,52 @@ const Reach = struct {
             fn f(ctx: *const anyopaque, path: []const u8) bool {
                 const r: *const Reach = @ptrCast(@alignCast(ctx));
                 if (r.allows(path)) return true;
-                const of = r.beneath orelse return false;
-                return kview.within(of.path, path);
+                const dir = r.beneath orelse return false;
+                return kview.within(dir.text, path);
             }
         }.f };
     }
 };
 
-/// The open directory `dirfd`, held, for `Reach`; null if it is not one.
-fn dirPathOf(dirfd: u64) ?*OpenFile {
-    const of = getFile(dirfd) orelse return null;
-    if (of.kind != .directory) {
-        putFile(of);
-        return null;
+/// The path a held directory has now, copied to memory of the heap's:
+/// for a caller that uses it for longer than a copy takes (the object's
+/// own text is rewritten by a `rename`, `vfs.dirs`). `deinit` when done.
+const DirText = struct {
+    storage: []u8,
+    text: []const u8,
+    /// The directory was removed: `text` is where it was.
+    gone: bool,
+
+    /// Null without memory.
+    fn of(d: *const vfs.Dir) ?DirText {
+        while (true) {
+            // (As long as it is now: longer by the time it is copied,
+            // and it is asked again.)
+            const storage = heap.allocator.alloc(u8, @max(vfs.dirs.textOf(d).len, 1)) catch return null;
+            if (vfs.dirs.copy(d, storage)) |c| return .{ .storage = storage, .text = c.text, .gone = c.gone };
+            heap.allocator.free(storage);
+        }
     }
-    return of;
+
+    fn deinit(t: DirText) void {
+        heap.allocator.free(t.storage);
+    }
+};
+
+/// The path now of the directory `dirfd` is open on (`DirText`); null if
+/// it is not an open directory, or without memory.
+fn dirTextOf(dirfd: u64) ?DirText {
+    const of = getFile(dirfd) orelse return null;
+    defer putFile(of);
+    if (of.kind != .directory) return null;
+    return DirText.of(of.dir.?);
+}
+
+/// The calling process's working directory, held once more: `release`.
+fn cwdHeld(p: *proc.Process) *vfs.Dir {
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    return vfs.dirs.retain(p.cwd.?);
 }
 
 /// The Linux error number for what the filesystem layer said.
@@ -1187,7 +1291,10 @@ fn sysFsync(fd: u64, data_only: bool) u64 {
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
     if (of.kind == .directory) {
-        vfs.syncAt(of.path) catch |e| return vfsError(e);
+        const dir = DirText.of(of.dir.?) orelse return err(.NOMEM);
+        defer dir.deinit();
+        // (A removed directory has nothing left to put anywhere.)
+        if (!dir.gone) vfs.syncAt(dir.text) catch |e| return vfsError(e);
         return 0;
     }
     if (of.kind != .file) return 0;
@@ -1471,8 +1578,11 @@ fn sysFchmod(fd: u64, mode: u64) u64 {
             return 0;
         },
         .directory => {
-            vfs.setMode(of.path, bits) catch |e| return vfsError(e);
-            kinotify.notify(of.path, kinotify.IN.ATTRIB, 0, true);
+            const dir = DirText.of(of.dir.?) orelse return err(.NOMEM);
+            defer dir.deinit();
+            if (dir.gone) return err(.NOENT);
+            vfs.setMode(dir.text, bits) catch |e| return vfsError(e);
+            kinotify.notify(dir.text, kinotify.IN.ATTRIB, 0, true);
             return 0;
         },
         // A socket: taken and not kept. (The .NET runtime sets the bits of
@@ -1562,10 +1672,13 @@ fn sysFchown(fd: u64, uid: u64, gid: u64) u64 {
             return 0;
         },
         .directory => {
-            if (!vfs.isWritablePath(of.path)) return err(.ROFS);
-            const now = vfs.ownerOf(of.path) orelse return err(.ROFS);
+            const dir = DirText.of(of.dir.?) orelse return err(.NOMEM);
+            defer dir.deinit();
+            if (dir.gone) return err(.NOENT);
+            if (!vfs.isWritablePath(dir.text)) return err(.ROFS);
+            const now = vfs.ownerOf(dir.text) orelse return err(.ROFS);
             const change = ownerChange(now, uid, gid) orelse return err(.PERM);
-            vfs.setOwner(of.path, change[0], change[1]) catch |e| return vfsError(e);
+            vfs.setOwner(dir.text, change[0], change[1]) catch |e| return vfsError(e);
             return 0;
         },
         else => return 0, // a pipe's or a socket's: an inode of their own, as on Linux
@@ -2171,12 +2284,150 @@ fn isOpen(fd: u64) bool {
 fn sysOpenAt(dirfd: u64, ptr: u64, flags: u64, mode: u64) u64 {
     // O_NOFOLLOW: a link as the last part is refused (ELOOP) instead of
     // followed.
-    var given = switch (Path.fromFollowing(dirfd, ptr, flags & abi.O.NOFOLLOW == 0)) {
+    var given = switch (Path.fromObjects(dirfd, ptr, flags & abi.O.NOFOLLOW == 0)) {
         .path => |p| p,
         .fail => |e| return e,
     };
     defer given.deinit();
+    // A link to an object (`/proc/self/fd/<n>`): the object is opened.
+    if (given.walked.object) return openObject(&given, flags);
     return openNamed(&given, flags, mode);
+}
+
+/// What a link that leads to an object led to (`vfs.What.magic`,
+/// `proc_fs.linkedOf`), held for the caller: `deinit`.
+const Object = union(enum) {
+    /// An open file of the caller's, and the descriptor it is in.
+    file: struct { of: *OpenFile, fd: u64 },
+    /// Its working directory.
+    dir: *vfs.Dir,
+
+    fn deinit(o: Object) void {
+        switch (o) {
+            .file => |f| putFile(f.of),
+            .dir => |d| vfs.dirs.release(d),
+        }
+    }
+};
+
+/// The object the walk of `given` stopped at a link to
+/// (`given.walked.object`); null if it is no more (the descriptor was
+/// closed since).
+fn objectOf(given: *const Path) ?Object {
+    const p = thread.current().process orelse return null;
+    switch (proc_fs.linkedOf(given.walked.handle) orelse return null) {
+        .fd => |fd| return .{ .file = .{ .of = getFile(fd) orelse return null, .fd = fd } },
+        .cwd => return .{ .dir = cwdHeld(p) },
+    }
+}
+
+/// `open` of a path that ends at a link to an object: a new open file on
+/// the object itself, whatever its name is by now and whether it has one
+/// (a pipe, a file removed since, a directory renamed). As Linux's: a
+/// pipe's is a new end of it, for reading or writing as asked; a
+/// directory's a new listing of the same directory; a file's has an
+/// offset of its own. No more than the descriptor's rights allow
+/// (`EPERM`). `ENXIO` for what has nothing to open (a socket, an
+/// eventfd), `ENOENT` if the descriptor was closed meanwhile.
+noinline fn openObject(given: *const Path, flags: u64) u64 {
+    const p = thread.current().process orelse return err(.BADF);
+    const access = flags & abi.O.ACCMODE;
+    if (access == abi.O.ACCMODE) return err(.INVAL);
+    if (flags & (abi.O.CREAT | abi.O.EXCL) == abi.O.CREAT | abi.O.EXCL) return err(.EXIST);
+    const directory_wanted = given.directory_wanted or flags & abi.O.DIRECTORY != 0;
+    const obj = objectOf(given) orelse return err(.NOENT);
+    defer obj.deinit();
+    var opened: OpenFile = .{};
+    var path: []const u8 = "";
+    const failed: ?u64 = switch (obj) {
+        .dir => |d| openHeldDir(d, access, &opened),
+        .file => |f| if (f.of.kind == .directory)
+            (if (lacks(f.fd, "lookup")) err(.PERM) else openHeldDir(f.of.dir.?, access, &opened))
+        else if (directory_wanted) err(.NOTDIR) else blk: {
+            path = f.of.path;
+            break :blk reopen(f.of, f.fd, flags, &opened);
+        },
+    };
+    if (failed) |e| return e;
+    return installOpened(p, path, flags, &opened);
+}
+
+/// `openObject` of a held directory: an open file of its own on the same
+/// directory.
+fn openHeldDir(d: *vfs.Dir, access: u64, opened: *OpenFile) ?u64 {
+    if (access != abi.O.RDONLY) return err(.ISDIR);
+    opened.kind = .directory;
+    opened.dir = vfs.dirs.retain(d);
+    return null;
+}
+
+/// `openObject` of the open file `of`, which is the caller's descriptor
+/// `fd` and no directory: what it is open on, opened again into `opened`.
+noinline fn reopen(of: *OpenFile, fd: u64, flags: u64, opened: *OpenFile) ?u64 {
+    const access = flags & abi.O.ACCMODE;
+    const reads = access != abi.O.WRONLY;
+    const writes = access != abi.O.RDONLY;
+    if (reads and lacks(fd, "read") or writes and lacks(fd, "write")) return err(.PERM);
+    // A device opened by its node: the device of its number again, with
+    // what its driver asks of whoever opens it.
+    if (of.device.rdev != 0) {
+        const failed: ?u64 = if (of.device.mode & abi.S.IFMT == abi.S.IFBLK) openBlock(of.device.rdev, flags, opened) else openChar(of.device.rdev, flags, opened);
+        if (failed) |e| return e;
+        opened.device = of.device;
+        return null;
+    }
+    switch (of.kind) {
+        .file => {
+            // A text made when it was opened: the same text, a copy.
+            if (of.generated) |text| {
+                if (writes) return err(.ACCES);
+                const copy = heap.allocator.dupe(u8, text) catch return err(.NOMEM);
+                opened.generated = copy;
+                opened.node = open_file.memoryNode(copy, of.node.ino);
+                opened.node.dev = of.node.dev;
+                return null;
+            }
+            if (writes and !vfs.isWritable(&of.node)) return err(.ROFS);
+            vfs.retain(&of.node);
+            opened.node = of.node;
+            opened.readable = reads;
+            opened.writable = writes;
+            opened.append = flags & abi.O.APPEND != 0;
+            if (flags & abi.O.TRUNC != 0 and writes) {
+                vfs.truncate(&opened.node, 0) catch |e| {
+                    vfs.release(&opened.node);
+                    return vfsError(e);
+                };
+            }
+        },
+        .console => {
+            opened.kind = .console;
+            opened.writable = true;
+        },
+        // A pipe: a new end of it, the one asked for whichever the
+        // descriptor is; it does not wait for the other end, as Linux's
+        // does not for a pipe with no name.
+        .pipe_read, .pipe_write, .pipe_both => {
+            opened.pipe = of.pipe;
+            if (reads) kpipe.openEnd(of.pipe, .read);
+            if (writes) kpipe.openEnd(of.pipe, .write);
+            opened.kind = if (reads and writes) .pipe_both else if (reads) .pipe_read else .pipe_write;
+            opened.readable = reads;
+            opened.writable = writes;
+        },
+        .pty_slave => {
+            opened.pty = kpty.openSlave(of.pty.index) catch |e| return switch (e) {
+                error.NotFound => err(.NXIO),
+                error.Locked => err(.IO),
+            };
+            opened.kind = .pty_slave;
+            opened.writable = true;
+        },
+        .null_device, .zero_device, .random_device, .full_device => opened.kind = of.kind,
+        // (A directory is the caller's to open: `openObject`.)
+        .directory, .socket, .eventfd, .epoll, .signalfd, .inotify, .pty_master => return err(.NXIO),
+    }
+    return null;
 }
 
 /// The rest of `open` once the path is resolved. Not inlined: its
@@ -2240,7 +2491,7 @@ noinline fn openCreated(p: *proc.Process, path: []const u8, walked: *const vfs.W
 noinline fn openDirectory(path: []const u8, access: u64, opened: *OpenFile) ?u64 {
     if (access != abi.O.RDONLY) return err(.ISDIR);
     opened.kind = .directory;
-    opened.path = heap.allocator.dupe(u8, path) catch return err(.NOMEM);
+    opened.dir = vfs.dirs.hold(path) orelse return err(.NOMEM);
     return null;
 }
 
@@ -3434,12 +3685,27 @@ fn statAt(dirfd: u64, path_ptr: u64, flags: u64, out: *abi.Stat) ?u64 {
 }
 
 fn statPath(dirfd: u64, path_ptr: u64, flags: u64, out: *abi.Stat) ?u64 {
-    var given = switch (Path.fromFollowing(dirfd, path_ptr, flags & abi.AT_SYMLINK_NOFOLLOW == 0)) {
+    var given = switch (Path.fromObjects(dirfd, path_ptr, flags & abi.AT_SYMLINK_NOFOLLOW == 0)) {
         .path => |p| p,
         .fail => |e| return e,
     };
     defer given.deinit();
+    if (given.walked.object) return statObject(&given, out);
     return statNamed(&given, flags, out);
+}
+
+/// `statPath` of a path that ends at a link to an object, followed
+/// (`/proc/self/fd/<n>`): what `fstat` says of the object.
+noinline fn statObject(given: *const Path, out: *abi.Stat) ?u64 {
+    const obj = objectOf(given) orelse return err(.NOENT);
+    defer obj.deinit();
+    const failed = switch (obj) {
+        .dir => |d| statHeldDir(d, out),
+        .file => |f| if (lacks(f.fd, "stat")) err(.PERM) else statOpen(f.of, out),
+    };
+    if (failed) |e| return e;
+    if (given.directory_wanted and out.mode & abi.S.IFMT != abi.S.IFDIR) return err(.NOTDIR);
+    return null;
 }
 
 /// The rest of `statPath` once the path is resolved. What kind of thing
@@ -3612,12 +3878,13 @@ fn sysMknod(dirfd: u64, path_ptr: u64, mode: u64, dev: u64) u64 {
 /// for an unknown mode.
 fn sysAccess(dirfd: u64, path_ptr: u64, mode: u64) u64 {
     if (mode & ~@as(u64, abi.ACCESS.R_OK | abi.ACCESS.W_OK | abi.ACCESS.X_OK) != 0) return err(.INVAL);
-    var given = switch (Path.from(dirfd, path_ptr)) {
+    var given = switch (Path.fromObjects(dirfd, path_ptr, true)) {
         .path => |p| p,
         .fail => |e| return e,
     };
     defer given.deinit();
     const path = given.text;
+    if (given.walked.object) return accessObject(&given, mode);
     const what = namedWalked(&given);
     if (what == .none) return missing(path);
     if (mode & abi.ACCESS.X_OK != 0 and what == .file) {
@@ -3630,6 +3897,22 @@ fn sysAccess(dirfd: u64, path_ptr: u64, mode: u64) u64 {
         if (vfs.modeOf(path)) |m| if (m & 0o111 == 0) return err(.ACCES);
     }
     return if (mode & abi.ACCESS.W_OK != 0 and !vfs.isWritableWalked(path, &given.walked)) err(.ROFS) else 0;
+}
+
+/// `sysAccess` of a path that ends at a link to an object: the object is
+/// there (an open file, a held directory); run only with an execute bit,
+/// as any (`fstat`'s).
+noinline fn accessObject(given: *const Path, mode: u64) u64 {
+    const obj = objectOf(given) orelse return err(.NOENT);
+    defer obj.deinit();
+    if (mode & abi.ACCESS.X_OK == 0) return 0;
+    var st: abi.Stat = undefined;
+    const failed = switch (obj) {
+        .dir => |d| statHeldDir(d, &st),
+        .file => |f| statOpen(f.of, &st),
+    };
+    if (failed) |e| return e;
+    return if (st.mode & 0o111 == 0) err(.ACCES) else 0;
 }
 
 /// `readlink` and `readlinkat`: what a symbolic link points to, without
@@ -3673,25 +3956,28 @@ fn sysReadlink(dirfd: u64, path_ptr: u64, buf: u64, size: u64) u64 {
     return n;
 }
 
-/// `getcwd`: the working directory, as the process's view shows it.
+/// `getcwd`: the working directory's path now (after a `rename` of it or
+/// of a directory above it, its new one), as the process's view shows it.
 /// Returns the length with the NUL, as the system call does; `ERANGE` if
-/// the buffer is shorter, `EFAULT`. `ENOENT` for one the view does not
-/// show (it was the working directory before a `chroot`): Linux gives
-/// the path outside, after "(unreachable)", which C libraries turn into
-/// `ENOENT`; it is not told here.
+/// the buffer is shorter, `EFAULT`. `ENOENT` for one that was removed,
+/// as Linux's; and for one the view does not show (it was the working
+/// directory before a `chroot`): Linux gives the path outside, after
+/// "(unreachable)", which C libraries turn into `ENOENT`; it is not told
+/// here. `ENAMETOOLONG` for a path of `PATH_MAX` bytes or more.
 fn sysGetcwd(buf: u64, size: u64) u64 {
     const p = thread.current().process orelse return err(.NOSYS);
-    // A copy, so that the program's memory is not touched under the lock.
+    const cwd = cwdHeld(p);
+    defer vfs.dirs.release(cwd);
+    const now = DirText.of(cwd) orelse return err(.NOMEM);
+    defer now.deinit();
+    if (now.gone) return err(.NOENT);
+    // A copy with its NUL (and where a view that moves makes its path).
     const copy = heap.allocator.alloc(u8, 2 * abi.PATH_MAX) catch return err(.NOMEM);
     defer heap.allocator.free(copy);
-    const v = viewNow();
-    const len = blk: {
-        const held = p.files_lock.acquire();
-        defer p.files_lock.release(held);
-        const shown = kview.shownOf(v, p.cwd, copy[abi.PATH_MAX..][0 .. abi.PATH_MAX - 1]) orelse break :blk null;
-        @memcpy(copy[0..shown.len], shown); // normalized paths are shorter than PATH_MAX
-        break :blk shown.len;
-    } orelse return err(.NOENT);
+    const shown = kview.shownOf(viewNow(), now.text, copy[abi.PATH_MAX..][0 .. abi.PATH_MAX - 1]) orelse return err(.NOENT);
+    const len = shown.len;
+    if (len >= abi.PATH_MAX) return err(.NAMETOOLONG);
+    @memcpy(copy[0..len], shown);
     copy[len] = 0;
     if (size < len + 1) return err(.RANGE);
     uaccess.copyToUser(buf, copy[0 .. len + 1]) catch return err(.FAULT);
@@ -3719,21 +4005,31 @@ fn sysFchdir(fd: u64) u64 {
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
     if (of.kind != .directory) return err(.NOTDIR);
-    return setCwd(of.path);
+    // The directory the descriptor is of, itself: wherever it is by now,
+    // and a removed one too, as Linux's.
+    setCwdTo(vfs.dirs.retain(of.dir.?));
+    return 0;
 }
 
+/// The directory at `path` (walked: absolute, no links) is the calling
+/// process's working directory from now on.
 fn setCwd(path: []const u8) u64 {
+    setCwdTo(vfs.dirs.hold(path) orelse return err(.NOMEM));
+    return 0;
+}
+
+/// `d`, held once for this, is the calling process's working directory
+/// from now on; the one before is let go.
+fn setCwdTo(d: *vfs.Dir) void {
     const p = thread.current().process.?;
-    const new = heap.allocator.dupe(u8, path) catch return err(.NOMEM);
     const old = blk: {
         const held = p.files_lock.acquire();
         defer p.files_lock.release(held);
         const before = p.cwd;
-        p.cwd = new;
+        p.cwd = d;
         break :blk before;
     };
-    heap.allocator.free(old);
-    return 0;
+    if (old) |o| vfs.dirs.release(o);
 }
 
 /// `getdents64`: the next entries of the directory `fd` is open on, as
@@ -3765,11 +4061,18 @@ fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
     const v: ?*kview.View = if (thread.current().process) |p| @atomicLoad(?*kview.View, &p.view, .acquire) else null;
     const child_buf: []u8 = if (v != null) (heap.allocator.alloc(u8, abi.PATH_MAX + vfs.NAME_MAX + 1) catch return err(.NOMEM)) else &.{};
     defer heap.allocator.free(child_buf);
+    // The directory as it is named now (the listing goes by its path,
+    // and a call takes one path for all it lists); a removed one has
+    // nothing, not "." either (Linux's `ENOENT`).
+    const now = DirText.of(of.dir.?) orelse return err(.NOMEM);
+    defer now.deinit();
+    if (now.gone) return err(.NOENT);
+    const path = now.text;
     while (true) {
         const before = position;
-        const entry = nextEntry(of.path, &position, name_buf) orelse break;
+        const entry = nextEntry(path, &position, name_buf) orelse break;
         if (v != null and !std.mem.eql(u8, entry.name, ".") and !std.mem.eql(u8, entry.name, "..")) {
-            const dir = if (of.path.len == 1) "" else of.path;
+            const dir = if (path.len == 1) "" else path;
             const child = std.fmt.bufPrint(child_buf, "{s}/{s}", .{ dir, entry.name }) catch continue;
             if (!kview.sees(v, child)) continue;
         }
@@ -3784,7 +4087,7 @@ fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
         // filesystem's own where it has numbers (one on a disk, a file of
         // `/tmp` or the image), else one made of the path (`pathIno`); "." and
         // ".." the directories' own.
-        std.mem.writeInt(u64, record[0..8], if (entry.ino != 0) entry.ino else entryIno(of.path, entry.name), .little);
+        std.mem.writeInt(u64, record[0..8], if (entry.ino != 0) entry.ino else entryIno(path, entry.name), .little);
         std.mem.writeInt(u64, record[8..16], position, .little);
         std.mem.writeInt(u16, record[16..18], @intCast(size), .little);
         record[18] = entry.type;
@@ -3958,6 +4261,12 @@ fn sysFstat(fd: u64, ptr: u64) u64 {
 fn statFd(fd: u64, st: *abi.Stat) ?u64 {
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
+    return statOpen(of, st);
+}
+
+/// What `fstat` says about the open file `of`, in `st`; an error number,
+/// or null.
+fn statOpen(of: *OpenFile, st: *abi.Stat) ?u64 {
     st.* = .{};
     // A device opened by a node: what `stat` said of the node (a slave
     // of a pseudo-terminal as its node in `/dev/pts` is, below).
@@ -3977,7 +4286,7 @@ fn statFd(fd: u64, st: *abi.Stat) ?u64 {
         },
         // (Opened by a node always: above.)
         .null_device, .zero_device, .random_device, .full_device => st.mode = abi.S.IFCHR | 0o666,
-        .directory => st.* = directoryStat(of.path),
+        .directory => return statHeldDir(of.dir.?, st),
         // No file of any kind: what Linux says of its anonymous files.
         .eventfd, .epoll, .signalfd, .inotify => st.mode = 0o600,
         .socket => st.mode = abi.S.IFSOCK | 0o777,
@@ -3991,6 +4300,25 @@ fn statFd(fd: u64, st: *abi.Stat) ?u64 {
             fileStat(&of.node, st);
         },
     }
+    return null;
+}
+
+/// `statOpen` of an open directory: what `stat` says of it where it is
+/// now. One that was removed is a directory with no name left (no links,
+/// as Linux's), on the device and with the number its last path gives:
+/// its filesystem is not asked by a path that may be another's by now.
+noinline fn statHeldDir(d: *const vfs.Dir, st: *abi.Stat) ?u64 {
+    const now = DirText.of(d) orelse return err(.NOMEM);
+    defer now.deinit();
+    if (!now.gone) {
+        st.* = directoryStat(now.text);
+        return null;
+    }
+    st.* = .{};
+    st.nlink = 0;
+    st.mode = abi.S.IFDIR | 0o755;
+    st.dev = vfs.devAt(now.text);
+    st.ino = pathIno(now.text, "");
     return null;
 }
 
@@ -7589,7 +7917,10 @@ fn sysFstatfs(fd: u64, ptr: u64) u64 {
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
     const generated_magic: ?i64 = if (of.generated != null) proc_fs.magicOfDev(of.node.dev) else null;
-    const st: abi.StatFs = if (generated_magic) |m| .{ .type = m, .bsize = 4096, .frsize = 4096 } else statFsOf(if (of.path.len != 0) of.path else "/");
+    const dir: ?DirText = if (of.dir) |d| (DirText.of(d) orelse return err(.NOMEM)) else null;
+    defer if (dir) |t| t.deinit();
+    const path = if (dir) |t| t.text else if (of.path.len != 0) of.path else "/";
+    const st: abi.StatFs = if (generated_magic) |m| .{ .type = m, .bsize = 4096, .frsize = 4096 } else statFsOf(path);
     return if (toUser(ptr, st)) 0 else err(.FAULT);
 }
 

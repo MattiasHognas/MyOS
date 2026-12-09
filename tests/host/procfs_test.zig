@@ -96,7 +96,7 @@ test "a fixed handle holds its file and argument, and tells paths apart" {
 test "a process's directory lists its own things only to itself" {
     try expectEqualStrings("task", core.pid_entries[core.OTHERS_ENTRIES - 1].name);
     for (core.pid_entries[core.OTHERS_ENTRIES..]) |e| {
-        try expect(std.mem.eql(u8, e.name, "exe") or std.mem.eql(u8, e.name, "maps") or std.mem.eql(u8, e.name, "fd"));
+        try expect(std.mem.eql(u8, e.name, "exe") or std.mem.eql(u8, e.name, "maps") or std.mem.eql(u8, e.name, "fd") or std.mem.eql(u8, e.name, "cwd") or std.mem.eql(u8, e.name, "root"));
     }
     try expect(core.root_entries.len < core.PIDS_COOKIE);
 }
