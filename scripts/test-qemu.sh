@@ -1130,6 +1130,11 @@ run_scenario() {
     # they are minutes under the emulator, and the BIOS run has them.
     if [[ "$scenario" == userland ]] && ((uefi)); then
         echo "note: under UEFI the userland scenario's boots that install with Debian's dpkg are left out (the BIOS run has them)"
+    elif [[ "$scenario" == userland && "${OPTIMIZE:-}" == Debug && ! -w /dev/kvm ]]; then
+        # Under the emulator a Debug build takes 25 minutes over them (CI,
+        # 2026-12-09; its job has 30), a release build two: CI names the
+        # build in OPTIMIZE, and its release runs have them.
+        echo "note: a Debug build without KVM: the userland scenario's boots that install with Debian's dpkg are left out (the release runs have them)"
     elif [[ "$scenario" == userland ]] && ! make_seed_archive "$out/userland/archive"; then
         if [[ "${MYOS_SEED_REQUIRED:-}" == 1 ]]; then
             fail "the seed's packages could not be made into .deb files (scripts/fetch-seed.sh fetches the seed): $(tail -1 "$out/userland/archive.seed-debs.log" 2>/dev/null)"
