@@ -12,8 +12,9 @@
 //!   asks for nothing new.
 //! - Each thread's own: a thread that drops (by the system call itself,
 //!   as no C library would) leaves its process's other threads, and what
-//!   `/proc/<pid>/status` says, as they were; it may not signal them, and
-//!   a child it forks is its user.
+//!   `/proc/<pid>/status` says, as they were (`/proc/<pid>/task/<tid>/
+//!   status` shows each thread's own); it may not signal them, and a
+//!   child it forks is its user.
 //! - Who may signal whom: a process of user 1000 signals another of
 //!   user 1000 (which reads 1000 as the sender's user), not one of user
 //!   2000, by `kill`, by group or by `rt_sigqueueinfo`, but may continue
@@ -72,7 +73,18 @@ var status_buf: [4096]u8 = undefined;
 
 /// Whether `/proc/self/status` has the line `line` (with its newlines).
 fn statusHas(line: []const u8) bool {
-    const fd = lib.open("/proc/self/status");
+    return fileHas("/proc/self/status", line);
+}
+
+/// `/proc/self/task/<tid>/status`, in `buf`.
+fn taskStatus(buf: *[64]u8, tid: u64) [*:0]const u8 {
+    const s = std.fmt.bufPrint(buf, "/proc/self/task/{d}/status\x00", .{tid}) catch unreachable;
+    return @ptrCast(s.ptr);
+}
+
+/// Whether the file `path` holds `line`.
+fn fileHas(path: [*:0]const u8, line: []const u8) bool {
+    const fd = lib.open(path);
     if (lib.isError(fd)) return false;
     defer _ = lib.close(fd);
     const n = lib.read(fd, &status_buf);
@@ -263,6 +275,12 @@ fn droppingThread(_: usize) callconv(.c) u32 {
     if (wait(child) != 0) bad |= 32;
     // It may not take user 0 back, though the process's other thread is.
     if (lib.syscall(Sys.setuid, 0, 0, 0) != EPERM) bad |= 64;
+    // Each thread's own in `/proc/<pid>/task/<tid>/status`.
+    var path: [64]u8 = undefined;
+    const own = taskStatus(&path, lib.gettid());
+    if (!fileHas(own, "\nUid:\t1000\t1000\t1000\t1000\n")) bad |= 128;
+    const main_path = taskStatus(&path, main_tid);
+    if (!fileHas(main_path, "\nUid:\t0\t0\t0\t0\n")) bad |= 256;
     thread_checks.store(bad, .release);
     return 0;
 }
@@ -287,6 +305,7 @@ fn eachThread() noreturn {
     expect(bad & 16 == 0, 75);
     expect(bad & 32 == 0, 76);
     expect(bad & 64 == 0, 77);
+    expect(bad & 384 == 0, 115);
     // This thread is as it was, and so is what the process shows.
     expect(idsAre(Sys.getresuid, .{ 0, 0, 0 }) and statusHas("\nUid:\t0\t0\t0\t0\n"), 78);
     // But a thread changed its identity: no longer dumpable.

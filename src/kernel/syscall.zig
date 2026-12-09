@@ -2864,7 +2864,7 @@ noinline fn openGenerated(p: *proc.Process, what: *const Named, path: []const u8
         opened.writable = true;
         opened.readable = access == abi.O.RDWR;
     }
-    const text = if (g.file == .task_comm or g.file == .task_stat) blk: {
+    const text = if (g.file == .task_comm or g.file == .task_stat or g.file == .task_status) blk: {
         const target = if (g.pid == 0 or g.pid == p.pid) p else proc.findRetained(g.pid) orelse return err(.NOENT);
         defer if (target != p) proc.release(target);
         break :blk (procfs.generateThread(g.file, target, g.tid) catch return err(.NOMEM)) orelse return err(.NOENT);

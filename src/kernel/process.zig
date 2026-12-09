@@ -2430,6 +2430,26 @@ pub fn groupsOf(p: *Process) ?*cred_mod.Groups {
     return p.groups;
 }
 
+/// A thread's users and groups, the groups with a reference.
+pub const Who = struct { cred: Cred, groups: ?*cred_mod.Groups };
+
+/// The users and groups of `p`'s thread `tid` (`/proc/<pid>/task/<tid>/
+/// status`), the groups with a reference the caller gives up; null if
+/// `p` has no such thread (any more).
+pub fn threadCredOf(p: *Process, tid: u64) ?Who {
+    const tree = tree_lock.acquire();
+    defer tree_lock.release(tree);
+    var t = p.thread_list;
+    while (t) |one| : (t = one.proc_next) {
+        if (one.id != tid) continue;
+        const held = p.files_lock.acquire();
+        defer p.files_lock.release(held);
+        if (one.groups) |g| g.retain();
+        return .{ .cred = one.cred, .groups = one.groups };
+    }
+    return null;
+}
+
 /// Give the new thread `t` the users and groups of `me`, which made it:
 /// its own reference to the groups. (`me`'s are its own, which only it
 /// changes: no lock.)

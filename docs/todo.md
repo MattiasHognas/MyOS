@@ -1091,7 +1091,7 @@ Next free id: MEM-9
 
 ## Views, rights and profiles
 
-Next free id: VIEW-20
+Next free id: VIEW-21
 
 Two layers, kept apart (decided 2026-12-08,
 [decisions](decisions.md#after-010)). What Linux's programs can see of
@@ -1310,6 +1310,17 @@ Linux) or the view's (said in one place).
     identity for a person who may and refuse one who may not, a
     set-user-ID program under a `nosuid` mount runs as its caller, and
     LTP's cases for these bits that fit pass.
+- [ ] **VIEW-20 `su` and `sudo` back to user 0 in the `userland`
+  scenario**: the scenario's boot into the installed Debian has user 0
+  become `nobody` through Debian's `su` (session-userland-debian.txt),
+  and checks that `nobody` cannot get user 0 back with `setpriv` or
+  `su`. What it does not do yet: `sudo` is not in the packages the
+  scenario installs (tools/archive/names.txt), and no one goes back to
+  user 0 the way a person does, through a set-user-ID `su` or `sudo`
+  with a password or a `sudoers` line.
+  - *Needs* VIEW-16. *Done when*: the scenario installs `sudo`, makes a
+    user who may use it and one who may not, and shows the first get
+    user 0 through `sudo` and `su` and the second refused by both.
 - [ ] **VIEW-17 Capabilities**: the permitted, effective, inheritable,
   bounding and ambient sets of a thread, changed across `execve` and
   the `set*id` calls by the rules of capabilities(7); `capget` and

@@ -1824,6 +1824,13 @@ run_scenario() {
             expect_line '^Status: install ok installed$'
             # The machine's own name, as `sudo` and others look it up.
             expect_line '^127\.0\.1\.1 +myos$'
+            # Debian's `su` from user 0 to `nobody` (PAM, `initgroups`, the
+            # `set*id` calls), and `nobody` not getting user 0 back.
+            expect_line '^su-ids 65534 65534 65534 65534$'
+            expect_line '^regain=[1-9][0-9]*$'
+            expect_line '^su-back=[1-9][0-9]*$'
+            expect_line '^su=0$'
+            expect_line '^after-su 0$'
             # apt against the host's archive, through its own http
             # method: the index fetched and checked against Release,
             # delta 1.0 by name with epsilon it depends on (marked as
