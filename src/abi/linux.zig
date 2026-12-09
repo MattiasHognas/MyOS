@@ -1206,6 +1206,9 @@ pub const HWCAP2 = struct {
 pub const WNOHANG = 1;
 pub const WUNTRACED = 2;
 pub const WCONTINUED = 8;
+/// `__WALL`: children of every kind, those made by `clone` with another
+/// signal than `SIGCHLD` too (`sudo` and `strace` wait so).
+pub const WALL = 0x4000_0000;
 /// `waitid`'s options: what to report (`WSTOPPED` is `WUNTRACED`), and
 /// to leave the child to be waited for again.
 pub const WSTOPPED = 2;

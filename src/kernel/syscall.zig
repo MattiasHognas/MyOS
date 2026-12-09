@@ -7851,7 +7851,8 @@ fn newProcess(f: *const arch.Frame, args: proc.CloneArgs, exit_signal: u32) u64 
 /// child that stopped or went on as well. `ECHILD` if no child
 /// matches, `EINTR`, `EINVAL`, `EFAULT`.
 fn sysWait4(pid_arg: u64, status_ptr: u64, options: u64, rusage_ptr: u64) u64 {
-    if (options & ~@as(u64, abi.WNOHANG | abi.WUNTRACED | abi.WCONTINUED) != 0) return err(.INVAL);
+    // (`__WALL` asks for children of every kind: there is one kind here.)
+    if (options & ~@as(u64, abi.WNOHANG | abi.WUNTRACED | abi.WCONTINUED | abi.WALL) != 0) return err(.INVAL);
     if (thread.current().process == null) return err(.CHILD);
     const pid: i64 = @as(i32, @truncate(@as(i64, @bitCast(pid_arg))));
     return switch (proc.waitChild(pid, .{
@@ -7891,7 +7892,7 @@ fn rusageOf(cycles: u64, slices: u64, pages: u64) abi.RUsage {
 /// for again). `EINVAL` for other flags or `P_PIDFD` (MyOS has no pidfds:
 /// a task in `docs/todo.md`).
 fn sysWaitid(idtype: u64, id: u64, info_ptr: u64, options: u64, rusage_ptr: u64) u64 {
-    const known = abi.WNOHANG | abi.WSTOPPED | abi.WEXITED | abi.WCONTINUED | abi.WNOWAIT;
+    const known = abi.WNOHANG | abi.WSTOPPED | abi.WEXITED | abi.WCONTINUED | abi.WNOWAIT | abi.WALL;
     if (options & ~@as(u64, known) != 0) return err(.INVAL);
     if (options & (abi.WEXITED | abi.WSTOPPED | abi.WCONTINUED) == 0) return err(.INVAL);
     if (thread.current().process == null) return err(.CHILD);
