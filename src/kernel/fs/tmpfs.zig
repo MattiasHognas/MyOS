@@ -144,7 +144,8 @@ fn holdMap(node: *const vfs.Node, take: bool, _: bool) void {
 
 /// The filesystem, empty, to be mounted. Call once.
 pub fn init() vfs.Fs {
-    fs = .{ .gpa = heap.allocator, .blocks_max = pmm.totalPages() / 2 };
+    const t = now();
+    fs = .{ .gpa = heap.allocator, .blocks_max = pmm.totalPages() / 2, .root_times = .{ .atime = t, .mtime = t, .ctime = t } };
     return .{
         .ctx = undefined,
         .kind = "tmpfs",
@@ -165,6 +166,8 @@ pub fn init() vfs.Fs {
         .set_mode = setMode,
         .owner_of = ownerOf,
         .set_owner = setOwner,
+        .meta_of = metaOf,
+        .set_times = setTimesAt,
         .what = what,
         .root = ramfs.ROOT,
         // An entry's number is its own for good, and a rename keeps it.
@@ -276,7 +279,65 @@ fn create(_: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
     f.atime = t;
     f.mtime = t;
     f.ctime = t;
+    changedIn(path, t);
     return nodeOf(f);
+}
+
+/// A name was made, removed or changed at `path`: its directory's
+/// contents changed then (`t`), as Linux's tmpfs says. The lock held.
+fn changedIn(path: []const u8, t: i64) void {
+    const times = fs.parentTimes(path) orelse return;
+    times.mtime = t;
+    times.ctime = t;
+}
+
+/// The directory, FIFO or link just made at `path` is of now, and its
+/// directory changed. The lock held.
+fn made(path: []const u8) void {
+    const t = now();
+    if (fs.timesAt(path)) |times| times.* = .{ .atime = t, .mtime = t, .ctime = t };
+    changedIn(path, t);
+}
+
+/// `vfs.Fs.meta_of`: what `stat` says of a directory, a FIFO or a link
+/// besides its type; a file's is its node's (`meta`).
+fn metaOf(_: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
+    const held = lock.acquire();
+    defer lock.release(held);
+    const info = fs.info(path) orelse return false;
+    const times = fs.timesAt(path) orelse return false; // a file
+    const owner: [2]u32 = if (path.len == 1) .{ 0, 0 } else fs.ownerOf(path) orelse .{ 0, 0 };
+    out.* = .{
+        .atime = times.atime,
+        .mtime = times.mtime,
+        .ctime = times.ctime,
+        .nlink = if (info.kind == .directory) 2 else 1,
+        .mode = if (path.len == 1) 0o1777 else fs.modeOf(path) orelse 0,
+        .uid = owner[0],
+        .gid = owner[1],
+    };
+    return true;
+}
+
+/// `vfs.Fs.set_times`: of what `at` names itself, a directory and a link
+/// too (`utimensat`, `touch -d`, what `rsync -a` and `tar` do to every
+/// directory they make).
+fn setTimesAt(_: *anyopaque, at: *const vfs.Name, atime: ?i64, mtime: ?i64) vfs.ChangeError!void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    const path = try pathOf(at);
+    defer done(path);
+    const t = now();
+    if (fs.fileAt(path)) |f| {
+        if (atime) |a| f.atime = a;
+        if (mtime) |m| f.mtime = m;
+        f.ctime = t;
+        return;
+    }
+    const times = fs.timesAt(path) orelse return error.NotFound;
+    if (atime) |a| times.atime = a;
+    if (mtime) |m| times.mtime = m;
+    times.ctime = t;
 }
 
 fn readLink(_: *anyopaque, path: []const u8, buf: []u8) ?usize {
@@ -293,7 +354,8 @@ fn symlink(_: *anyopaque, at: *const vfs.Name, target: []const u8) vfs.ChangeErr
     defer lock.release(held);
     const path = try pathOf(at);
     defer done(path);
-    return fs.symlink(path, target) catch |e| toVfs(e);
+    fs.symlink(path, target) catch |e| return toVfs(e);
+    made(path);
 }
 
 fn link(_: *anyopaque, old_at: *const vfs.Name, new_at: *const vfs.Name) vfs.ChangeError!void {
@@ -304,7 +366,9 @@ fn link(_: *anyopaque, old_at: *const vfs.Name, new_at: *const vfs.Name) vfs.Cha
     const new = try pathOf(new_at);
     defer done(new);
     const f = fs.link(old, new) catch |e| return toVfs(e);
-    f.ctime = now();
+    const t = now();
+    f.ctime = t;
+    changedIn(new, t);
 }
 
 fn meta(node: *const vfs.Node) vfs.Meta {
@@ -334,7 +398,8 @@ fn mkfifo(_: *anyopaque, at: *const vfs.Name, id: u64) vfs.ChangeError!void {
     defer lock.release(held);
     const path = try pathOf(at);
     defer done(path);
-    return fs.mkfifo(path, id) catch |e| toVfs(e);
+    fs.mkfifo(path, id) catch |e| return toVfs(e);
+    made(path);
 }
 
 fn mkdir(_: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
@@ -342,7 +407,8 @@ fn mkdir(_: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     defer lock.release(held);
     const path = try pathOf(at);
     defer done(path);
-    return fs.mkdir(path) catch |e| toVfs(e);
+    fs.mkdir(path) catch |e| return toVfs(e);
+    made(path);
 }
 
 fn unlink(_: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
@@ -350,8 +416,10 @@ fn unlink(_: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     defer lock.release(held);
     const path = try pathOf(at);
     defer done(path);
-    if (fs.fileAt(path)) |f| f.ctime = now(); // one name fewer
-    return fs.unlink(path) catch |e| toVfs(e);
+    const t = now();
+    if (fs.fileAt(path)) |f| f.ctime = t; // one name fewer
+    fs.unlink(path) catch |e| return toVfs(e);
+    changedIn(path, t);
 }
 
 fn rmdir(_: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
@@ -359,7 +427,8 @@ fn rmdir(_: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     defer lock.release(held);
     const path = try pathOf(at);
     defer done(path);
-    return fs.rmdir(path) catch |e| toVfs(e);
+    fs.rmdir(path) catch |e| return toVfs(e);
+    changedIn(path, now());
 }
 
 fn rename(_: *anyopaque, old_at: *const vfs.Name, new_at: *const vfs.Name) vfs.ChangeError!void {
@@ -369,8 +438,12 @@ fn rename(_: *anyopaque, old_at: *const vfs.Name, new_at: *const vfs.Name) vfs.C
     defer done(old);
     const new = try pathOf(new_at);
     defer done(new);
-    return fs.rename(old, new) catch |e| toVfs(e);
+    fs.rename(old, new) catch |e| return toVfs(e);
+    const t = now();
+    changedIn(old, t);
+    changedIn(new, t);
 }
+
 fn read(node: *const vfs.Node, offset: u64, buf: []u8) usize {
     const held = lock.acquire();
     defer lock.release(held);

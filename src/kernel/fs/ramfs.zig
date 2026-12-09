@@ -65,8 +65,29 @@ pub fn RamFs(comptime Blocks: type) type {
         /// Blocks all files hold together, and how many they may.
         blocks_used: usize = 0,
         blocks_max: usize,
+        /// The root directory's times (it has no entry).
+        root_times: Times = .{},
 
         const Self = @This();
+
+        /// Last access, change of contents and change of anything, in
+        /// nanoseconds since 1970.
+        pub const Times = struct { atime: i64 = 0, mtime: i64 = 0, ctime: i64 = 0 };
+
+        /// The times of the directory, FIFO or link at `path`, to read
+        /// and to set; null if nothing is there, or a file (`fileAt` has
+        /// its own).
+        pub fn timesAt(self: *Self, path: []const u8) ?*Times {
+            if (path.len == 1) return &self.root_times;
+            const e = &self.entries.items[self.find(path) orelse return null];
+            return if (e.file == null) &e.times else null;
+        }
+
+        /// The times of the directory `path` is in.
+        pub fn parentTimes(self: *Self, path: []const u8) ?*Times {
+            if (path.len == 1) return null;
+            return self.timesAt(parentOf(path));
+        }
 
         /// Most a file can hold: what its block table can describe before
         /// the table itself becomes unreasonable (1 GiB).
@@ -117,6 +138,9 @@ pub fn RamFs(comptime Blocks: type) type {
             mode: u16 = 0o755,
             uid: u32 = 0,
             gid: u32 = 0,
+            /// The times of a directory, FIFO or link (a file keeps its
+            /// own), for the owner, who sets them.
+            times: Times = .{},
 
             fn isDir(e: Entry) bool {
                 return e.file == null and e.fifo == 0 and e.link == null;

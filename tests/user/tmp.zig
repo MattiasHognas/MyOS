@@ -384,6 +384,26 @@ pub fn main() noreturn {
         expect(lib.syscall6(Sys.utimensat, CWD, @intFromPtr("/etc/motd"), 0, 0, 0, 0) == lib.err(.ROFS), 142);
         expect(stat("/etc/motd").?.mtime.sec > 1_700_000_000, 143); // the image's: when the system started
         expect(call1(Sys.unlink, "timed") == 0, 144);
+        // A directory has times too: of now when it is made, set as a
+        // file's are (what `rsync -a` and `tar` do to every directory
+        // they make), and its contents' change when a name in it does.
+        expect(lib.syscall(Sys.mkdir, @intFromPtr("timed-dir"), 0o755, 0) == 0, 145);
+        const d0 = stat("timed-dir").?;
+        expect(d0.mtime.sec > 1_700_000_000 and d0.atime.sec > 1_700_000_000 and d0.nlink == 2, 146);
+        expect(lib.syscall6(Sys.utimensat, CWD, @intFromPtr("timed-dir"), @intFromPtr(&times), 0, 0, 0) == 0, 147);
+        const d1 = stat("timed-dir").?;
+        expect(d1.atime.sec == 1000 and d1.atime.nsec == 5 and d1.mtime.sec == 2000 and d1.mtime.nsec == 7 and d1.mode & 0o7777 == 0o755, 148);
+        put("timed-dir/inside", "x");
+        expect(stat("timed-dir").?.mtime.sec > 1_700_000_000, 149);
+        expect(lib.syscall6(Sys.utimensat, CWD, @intFromPtr("timed-dir"), @intFromPtr(&times), abi.AT_SYMLINK_NOFOLLOW, 0, 0) == 0, 231);
+        expect(call1(Sys.unlink, "timed-dir/inside") == 0 and stat("timed-dir").?.mtime.sec > 1_700_000_000, 232);
+        // A link's own, not what it leads to.
+        expect(lib.syscall(Sys.symlink, @intFromPtr("timed-dir"), @intFromPtr("timed-link"), 0) == 0, 233);
+        expect(lib.syscall6(Sys.utimensat, CWD, @intFromPtr("timed-link"), @intFromPtr(&times), abi.AT_SYMLINK_NOFOLLOW, 0, 0) == 0, 234);
+        var lt: abi.Stat = undefined;
+        expect(lib.syscall6(Sys.newfstatat, CWD, @intFromPtr("timed-link"), @intFromPtr(&lt), abi.AT_SYMLINK_NOFOLLOW, 0, 0) == 0, 235);
+        expect(lt.mode & S.IFMT == S.IFLNK and lt.mtime.sec == 2000 and stat("timed-dir").?.mtime.sec > 1_700_000_000, 236);
+        expect(call1(Sys.unlink, "timed-link") == 0 and call1(Sys.rmdir, "timed-dir") == 0, 237);
     }
 
     // --- fallocate, posix_fadvise, sendfile, copy_file_range.
