@@ -493,8 +493,14 @@ and the timer handler and check, at every syscall and every timer
 interrupt, that interrupts are masked or enabled as they should be, that
 the frame sits where it should on the thread's kernel stack, and that the GS
 base and address space belong to the running process. Tests that depend on
-the timer hitting a particular place (inside a syscall, say) repeat until
-the probes have seen it, so they do not depend on the machine's speed.
+the timer hitting a particular place (inside a syscall, say) run until the
+probes have seen it, counted in ticks, not in time: `/test/preempt` asks
+the probes how many ticks they saw where (a test-only call) and reads
+until three came inside a syscall, then computes until three came in
+ring 3. A run of a fixed length is no good under KVM: it is over in a
+millisecond, and a CPU's timer is one-shot, set a tick ahead when the CPU
+leaves idle to run it, so most runs take no tick at all (2026-12-09: 894
+runs, 23 ticks, 4.7 s; on a busy host fewer than the 3 wanted in 10 s).
 
 To add one: create `tests/user/<name>.zig` (import the runtime with
 `@import("lib")`, export `_start`), add `<name>` to the list in `build.zig`,

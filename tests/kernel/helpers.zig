@@ -1508,6 +1508,9 @@ const RFLAGS_DF: u64 = 1 << 10;
 const SYS_VIA_IRET = abi.Sys.PRIVATE_BASE + 0x100;
 const SYS_BAD_FLAGS = abi.Sys.PRIVATE_BASE + 0x101;
 const SYS_BAD_STATE = abi.Sys.PRIVATE_BASE + 0x102;
+/// The ticks the probes saw so far, inside syscalls (low 32 bits) and in
+/// ring 3 (high): what `/test/preempt` runs until (`tests/user/preempt.zig`).
+const SYS_PROBE_TICKS = abi.Sys.PRIVATE_BASE + 0x103;
 
 /// What `SYS_BAD_STATE` does to the saved state.
 pub const BadState = enum {
@@ -1600,6 +1603,13 @@ fn syscallProbe(f: *arch_syscall.Frame) void {
         SYS_BAD_FLAGS => {
             f.rax = 0x1234;
             f.rflags = (f.rflags & ~RFLAGS_IF) | 0x3000 | 0x4000; // IOPL 3, NT, interrupts off
+        },
+        SYS_PROBE_TICKS => {
+            const syscall_ticks: u64 = @atomicLoad(usize, &probes.syscall_ticks, .monotonic);
+            const user_ticks: u64 = @atomicLoad(usize, &probes.user_ticks, .monotonic);
+            const in_syscalls: u64 = @min(syscall_ticks, 0xFFFF_FFFF);
+            const in_user: u64 = @min(user_ticks, 0xFFFF_FFFF);
+            f.rax = in_syscalls | in_user << 32;
         },
         SYS_BAD_STATE => switch (bad_state) {
             .noncanonical_rip => f.rip = 0x0000_8000_0000_0000,

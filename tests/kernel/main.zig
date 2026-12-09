@@ -1338,18 +1338,15 @@ fn kernelEntryInvariants() TestError!void {
     // which would otherwise take no tick (`timer.no_tick_when_alone`).
     @atomicStore(bool, &root.kernel.timer.no_tick_when_alone, false, .seq_cst);
     defer @atomicStore(bool, &root.kernel.timer.no_tick_when_alone, true, .seq_cst);
-    // Until the timer has hit both places often enough. How many runs that
-    // takes depends on how fast the machine is: under QEMU's emulation a
-    // run spans several ticks, on a real CPU (KVM) it is over in a
-    // fraction of one, so the bound is time, not a number of runs.
-    const give_up = helpers.nanos() + 10 * std.time.ns_per_s;
-    while (helpers.nanos() < give_up) {
-        try check(helpers.runPair("/test/preempt"));
-        if (helpers.probes.syscall_ticks >= 3 and helpers.probes.user_ticks >= 3) break;
-    }
+    // The programs run until the timer has hit both places three times,
+    // counted in ticks (they ask the probes: `tests/user/preempt.zig`), so
+    // a busy host makes the run longer, never too short; each gives up
+    // (exit status 8 or 9) only after 30 s of its clock without them.
+    const ran = helpers.runPairExpect("/test/preempt", 0);
     const seen = helpers.probes;
     if (seen.violation != 0) report("kernel entry invariant", seen.violation);
     try check(seen.violation == 0);
+    try check(ran);
     try check(seen.syscalls > 0);
     if (seen.syscall_ticks < 3) report("timer interrupts inside syscalls:", seen.syscall_ticks);
     try check(seen.syscall_ticks >= 3 and seen.user_ticks >= 3);
