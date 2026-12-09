@@ -17,7 +17,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - A file is an object, not its path (FS-52, FS-80), with Debian's first tree made beside it (PROG-9)
-- `dpkg` and `apt` on that tree (PROG-1, FS-70)
+- `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt, and taken away again (PROG-19, PROG-20)
 - MyOS installed onto a disk (PROG-12)
 - The ISO: MyOS alone (PROG-10)
@@ -686,42 +686,6 @@ Next free id: FS-97
   `..` walked needs a directory's parent in the cache of names. When a
   program depends on Linux's `..`, or paths with many links are measured
   slow.
-- [ ] **FS-70 Debian's tree at work within the stack's limit in Debug**:
-  with the seed's tree on myfs under the overlay and `apt` at work
-  (PROG-1, 2026-12-08), four paths come to the 12 KiB the suites allow
-  or past it in the Debug build, each with a tree block of myfs read
-  cold at its end (`Tree.load`, `Volume.storeRead`, `readBlock`,
-  `block.Device.read`, `blockfs.Cached.devRead`, `pagecache.read`,
-  `readPlain`, `getPage`, `readRun`, `claimRead`, `allocEntry`: the
-  frames FS-31 names). (1) 13.0 KiB, over the limit: a mount that
-  frees what was removed while open at the last shutdown
-  (`sysdisk.use`, `myfsfs.attach`, `blockfs.openInto`, `myfsfs.open`,
-  `Volume.open`, `openInner`, `reclaimOrphans`, `releaseOrphan`,
-  `releaseInner`, `removeInode`, `dropBlocksFrom`, `deleteItem`,
-  `Tree.delete`, `mergeUp`, `loadSibling`, `Tree.load`), on the boot
-  thread; the `apt` scenario's third boot fails its stack check for it
-  (the C library was installed again under running programs, and the
-  machine ended without an unmount). (2) 11.9 KiB: a file made
-  (`sysOpenAt`, `openNamed`, `openCreated`, `vfs.createWalked`,
-  `createOnce`, `overlay.create`, `subtree.create`, `myfsfs.create`,
-  `Volume.create`, `addNew`, `putInode`, `Tree.put`, `walkDirty`,
-  `Tree.load`). (3) 11.6 KiB: a script's interpreter looked up
-  (`sysExecve`, `process.execve`, `readProgramAt`, `programOf`,
-  `readScript`, `readWhole`, `lookupFollowing`, `vfs.walk`,
-  `overlay.what`, `overlay.find`, `subtree.what`, `myfsfs.what`,
-  `inodeOf`, `Volume.statInto`, `getInode`, `Tree.get`, `findGE`,
-  `leafFor`, `Tree.load`). (4) 12.6 KiB, over the limit, with the
-  session's larger install (`openssh-server` and `git`), in the second
-  boot: a file renamed over another whose blocks are freed
-  (`sysRename`, `renameTry`, `vfs.renameWalked`, `renameOnce`,
-  `overlay.rename`, `renameTop`, `subtree.rename`, `myfsfs.rename`,
-  `Volume.rename`, `renameFlags`, `renameInner`, `dropReplaced`,
-  `dropLink`, `removeInode`, `dropBlocksFrom`, `deleteItem`,
-  `Tree.delete`, `mergeUp`, `loadSibling`, `Tree.load`). The limit
-  stays where it is: until this is done the `apt` scenario fails its
-  stack check in Debug in its second and third boots, and says so.
-  - *Needs* FS-31's findings. *Done when*: the `apt` scenario's three
-    boots pass their stack check in Debug, with a kilobyte to spare.
 - [ ] **FS-71 `sync_file_range` on the range, and write-back started**:
   the call is there for dpkg, which asks for write-back to start on
   each file it unpacks (`SYNC_FILE_RANGE_WRITE`) and later waits
@@ -1419,8 +1383,6 @@ Next free id: PROG-32
     that CI runs it and the scenario joins the others.
   - `apt upgrade` of `libc6` to a newer version (the snapshot has one
     version: the session installs the same one again).
-  - The scenario's second and third boots within the stack's limit in Debug
-    (FS-70).
   - `tools/add-glibc`'s list goes when the tree replaces it, and the
     cases that use it (.NET, `script`, tmux) run on the seed's C
     library.
@@ -1439,7 +1401,7 @@ Next free id: PROG-32
     toolchain, `fakeroot` and `sudo` on MyOS and follows no release, and
     against a tree for each of several sources). The base is the tree
     on the state volume, so another can take its place later.
-  - *Needs* PROG-9, FS-70. *Done when*: in QEMU, against a
+  - *Needs* PROG-9. *Done when*: in QEMU, against a
     pinned snapshot of the archive served by the host, `apt update`,
     `apt install` of a list of packages (curl first; then ones with
     install scripts, with many files and with a service), `apt remove`
