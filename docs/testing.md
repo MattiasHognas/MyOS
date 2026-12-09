@@ -553,7 +553,10 @@ of them or in none.
   ends in `failed command: ...test --listen=-`, so stderr now means a test
   failed and printed its diagnostics. Only the summary and the exit
   status say whether it failed: `Build Summary: 3/3 steps succeeded`,
-  `test-host success`, status 0.
+  `test-host success`, status 0. So a test must say nothing when it
+  passes or skips: one that did (`erofs_z_test.zig` on a host without
+  erofs-utils, until 2026-12-09) made every first run after a change look
+  failed, with no test named, and every rerun pass, being cached.
 - **A passing run is cached.** If nothing changed, `zig build test-host`
   does not run the tests again and prints no stderr. A rerun after a
   real failure does run them again. A rerun after a pass does not, so it

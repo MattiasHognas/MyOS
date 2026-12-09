@@ -446,10 +446,9 @@ test "Linux's mkfs.erofs -zlz4 and -zlz4hc: every file reads back as its source"
     var images: usize = 0;
     for (cases, 0..) |argv, i| {
         _ = tmp.dir.deleteFile(io, "z.img") catch {};
-        const ok = (try ran(tmp.dir, argv, i < 2)) orelse {
-            std.debug.print("erofs_z_test: no mkfs.erofs on this host: Linux's compressed images not read\n", .{});
-            return error.SkipZigTest;
-        };
+        // No mkfs.erofs on this host: skipped, quietly (a passing run
+        // writes nothing to stderr: `docs/testing.md`).
+        const ok = (try ran(tmp.dir, argv, i < 2)) orelse return error.SkipZigTest;
         if (!ok) {
             // The first two are what every mkfs.erofs with LZ4 does.
             if (i < 2) return error.ToolFailed;
@@ -464,11 +463,9 @@ test "Linux's mkfs.erofs -zlz4 and -zlz4hc: every file reads back as its source"
         // them whole.
         if (i >= 2) {
             _ = tmp.dir.deleteTree(io, "chk") catch {};
+            // (Not taken: not read, and nothing said, as for a pass.)
             const taken = (ran(tmp.dir, &.{ "fsck.erofs", "--extract=chk", "z.img" }, false) catch false) orelse false;
-            if (!taken) {
-                std.debug.print("erofs_z_test: {s} {s}: this host's fsck.erofs does not take its mkfs.erofs's image: not read\n", .{ argv[1], argv[2] });
-                continue;
-            }
+            if (!taken) continue;
         }
         images += 1;
         const bytes = try tmp.dir.readFileAlloc(io, "z.img", gpa, .unlimited);
@@ -531,10 +528,7 @@ test "Linux's fsck.erofs accepts what mkerofs compresses and extracts it as it w
             // smaller than a page; 1.9.4 takes the same images.
             if (e == error.ToolCrashed and o.block_size != 4096) continue;
             return e;
-        }) orelse {
-            std.debug.print("erofs_z_test: no fsck.erofs on this host: mkerofs's compressed images not checked by it\n", .{});
-            return error.SkipZigTest;
-        };
+        }) orelse return error.SkipZigTest; // no fsck.erofs on this host: skipped, quietly
         if (!ok) {
             std.debug.print("options: {any}\n", .{o});
             return error.ToolFailed;
