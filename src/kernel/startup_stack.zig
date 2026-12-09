@@ -59,8 +59,7 @@ pub const Args = struct {
 };
 
 pub const Error = error{
-    /// The block does not fit in the memory given, or there are more
-    /// strings than `abi.ARG_COUNT_MAX`.
+    /// The block does not fit in the memory given.
     TooBig,
 };
 
@@ -77,8 +76,7 @@ fn vectorWords(a: Args) usize {
 }
 
 /// Bytes `build` needs for `a`, exactly.
-pub fn size(a: Args) Error!usize {
-    if (a.argv.len + a.envp.len > abi.ARG_COUNT_MAX) return error.TooBig;
+pub fn size(a: Args) usize {
     var strings: usize = a.execfn.len + 1 + platform.len + 1 + a.random.len;
     for (a.argv) |s| strings += s.len + 1;
     for (a.envp) |s| strings += s.len + 1;
@@ -94,7 +92,7 @@ pub fn size(a: Args) Error!usize {
 /// with. Bytes of `mem` below that are left as they are.
 pub fn build(mem: []u8, top: u64, a: Args) Error!u64 {
     std.debug.assert(top % 16 == 0);
-    const need = try size(a);
+    const need = size(a);
     if (need > mem.len) return error.TooBig;
     const base = top - mem.len; // the address of mem[0]
     var at: usize = mem.len; // strings are written downwards from the top

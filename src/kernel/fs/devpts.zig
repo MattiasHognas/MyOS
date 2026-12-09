@@ -42,6 +42,8 @@ pub fn get() vfs.Fs {
         .mode_of = modeOf,
         .owner_of = ownerOf,
         .meta_of = metaOf,
+        .set_owner = setOwner,
+        .set_mode = setMode,
         .statfs = statfs,
         .create = create,
         .mkdir = refused,
@@ -62,13 +64,13 @@ pub fn changed(index: u32) void {
 }
 
 /// The terminal `path` names ("/<n>"), if it is listed.
-fn terminalAt(path: []const u8) ?struct { index: u32, uid: u32, gid: u32 } {
+fn terminalAt(path: []const u8) ?struct { index: u32, uid: u32, gid: u32, mode: u16 } {
     if (path.len < 2) return null;
     const n = std.fmt.parseInt(u32, path[1..], 10) catch return null;
     // (Its name is its number as `next` gives it: no "07".)
     if (path[1] == '0' and path.len > 2) return null;
     const owner = kpty.find(n) orelse return null;
-    return .{ .index = n, .uid = owner.uid, .gid = owner.gid };
+    return .{ .index = n, .uid = owner.uid, .gid = owner.gid, .mode = owner.mode };
 }
 
 fn wordOf(index: u32) u64 {
@@ -109,8 +111,24 @@ fn next(_: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.DirEn
 
 fn modeOf(_: *anyopaque, path: []const u8) ?u16 {
     if (path.len == 1) return 0o755;
-    _ = terminalAt(path) orelse return null;
-    return 0o620;
+    const t = terminalAt(path) orelse return null;
+    return t.mode;
+}
+
+/// `chown` of a terminal's node: its owner and group are the terminal's
+/// (what `sudo` and a login do to the terminal they made for someone, as
+/// Linux's devpts lets them). The directory's own cannot change.
+fn setOwner(_: *anyopaque, at: *const vfs.Name, uid: ?u32, gid: ?u32) vfs.ChangeError!void {
+    if (at.path.len == 1) return error.NotPermitted;
+    const t = terminalAt(at.path) orelse return error.NotFound;
+    if (!kpty.setOwner(t.index, uid, gid)) return error.NotFound;
+}
+
+/// `chmod` of a terminal's node (`mesg n`).
+fn setMode(_: *anyopaque, at: *const vfs.Name, mode: u16) vfs.ChangeError!void {
+    if (at.path.len == 1) return error.NotPermitted;
+    const t = terminalAt(at.path) orelse return error.NotFound;
+    if (!kpty.setMode(t.index, mode)) return error.NotFound;
 }
 
 fn ownerOf(_: *anyopaque, path: []const u8) ?[2]u32 {
@@ -125,7 +143,7 @@ fn metaOf(_: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
         return true;
     }
     const t = terminalAt(path) orelse return false;
-    out.* = .{ .atime = 0, .mtime = 0, .ctime = 0, .nlink = 1, .mode = 0o620, .uid = t.uid, .gid = t.gid, .ino = t.index + 3 };
+    out.* = .{ .atime = 0, .mtime = 0, .ctime = 0, .nlink = 1, .mode = t.mode, .uid = t.uid, .gid = t.gid, .ino = t.index + 3 };
     return true;
 }
 

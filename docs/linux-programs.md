@@ -186,6 +186,7 @@ for the time. MyOS has one now (glibc and Go use it for the clock).
 | An app on .NET's generic host (`dotnet-realapp`) | Runs: configuration that reloads, file watching, a child process, a named mutex |
 | ASP.NET Core minimal API on Kestrel (`dotnet-webapi`) | Answers the host's requests through QEMU's port forwarding |
 | A .NET program that saves as .NET programs do (`dotnet-persist-static`) | Runs in the `persist` scenario; its promises hold in every crash state of its writes ([persistence](persistence.md)) |
+| Debian's packages, installed with `apt` on the Debian `userland install debian` leaves | Run, tried by hand (2026-12-09; 99 packages, 93 MB, installed in 69 s with KVM): `git` (a clone over HTTPS), `gcc` and `make`, `python3`, `perl`, `sqlite3`, `curl` and `wget` over TLS, `openssh-client`, `tmux`, `vim-tiny`, `nano`, `less`, `rsync`, `htop` and `top`, `jq`, `zip`, `xz`, `gnupg`, `man-db`, `locales`, `tzdata`, `adduser` with `su` and `sudo`. Not: Debian's `ping` and `getcap` (capabilities, VIEW-17), `strace` (`ptrace`, PROG-18), `pstree` (prints `?`, PROG-35) |
 
 ## What this meant for the order of work
 

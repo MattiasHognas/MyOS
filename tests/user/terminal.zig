@@ -80,6 +80,21 @@ pub fn main() noreturn {
     expect(lib.tcgetattr(file, &t) == lib.err(.NOTTY), 5);
     _ = lib.close(file);
     expect(lib.syscall(Sys.ioctl, 0, 0x1234, 0) == lib.err(.INVAL), 6);
+    // It has a name, the one `/proc/self/fd/0` gives, and is what that
+    // name is: the same device, inode and number, which is how glibc's
+    // `ttyname` (and so `tty`, and every program that asks where it is
+    // run) takes the two for one. The console is Linux's 5, 1.
+    {
+        var name: [64]u8 = undefined;
+        const n = lib.syscall(Sys.readlink, @intFromPtr("/proc/self/fd/0"), @intFromPtr(&name), name.len);
+        expect(!lib.isError(n) and std.mem.eql(u8, name[0..n], "/dev/console"), 30);
+        var mine: abi.Stat = undefined;
+        var named: abi.Stat = undefined;
+        expect(lib.syscall(Sys.fstat, 0, @intFromPtr(&mine), 0) == 0, 31);
+        expect(lib.syscall(Sys.stat, @intFromPtr("/dev/console"), @intFromPtr(&named), 0) == 0, 32);
+        expect(mine.mode & abi.S.IFMT == abi.S.IFCHR and mine.rdev == 0x501, 33);
+        expect(mine.ino == named.ino and mine.dev == named.dev and mine.rdev == named.rdev and mine.mode == named.mode, 34);
+    }
     expect(lib.syscall(Sys.ioctl, 0, abi.TIOC.TCGETS, 8) == lib.err(.FAULT), 7);
 
     // Nothing typed yet: poll says so, a read waits (the kernel test sees

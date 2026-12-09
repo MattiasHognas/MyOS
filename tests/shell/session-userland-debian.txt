@@ -5,8 +5,13 @@
 # installed and nothing half done; the sources name the list's archive;
 # one more package (the scenario's tiny `alpha`, fetched from the host at
 # the port put in for @PORT@ with MyOS's own curl, which Debian's tree
-# does not hide) is installed by apt and runs; and `userland` says there
-# is nothing to install here.
+# does not hide) is installed by apt and runs; the machine's own name is
+# in /etc/hosts; apt fetches from the host itself, the scenario's archive
+# of delta and epsilon (`make_apt_archive`) named in a list of its own:
+# an update, delta 1.0 by name with epsilon it depends on (whose script
+# makes an alternative), the upgrade to 2.0, the removal, and epsilon
+# gone with its configuration file as no longer needed; and `userland`
+# says there is nothing to install here.
 readlink /bin/sh
 dpkg --audit; echo audit=$?
 echo installed-packages $(dpkg -l | grep -c '^ii') of $(dpkg -l | grep -c '^[a-z][a-zA-Z] ')
@@ -17,6 +22,20 @@ curl -f http://10.0.2.2:@PORT@/file/alpha_1.0_amd64.deb >/tmp/alpha_1.0_amd64.de
 apt-get install -y -qq /tmp/alpha_1.0_amd64.deb >/tmp/alpha.log 2>&1; echo install=$?
 alpha-tool
 dpkg -s alpha | grep '^Status'
+getent hosts myos
+echo 'deb [trusted=yes] http://10.0.2.2:@PORT@/file ./' >/tmp/host.list
+echo 'Dir::Etc::sourcelist "/tmp/host.list"; Dir::Etc::sourceparts "-";' >/tmp/apt.conf
+export APT_CONFIG=/tmp/apt.conf
+apt-get -qq update; echo update=$?
+apt-get -qq install -y delta=1.0 >/tmp/delta.log 2>&1; echo byname=$?
+delta-tool; scenario-word; echo auto: $(apt-mark showauto)
+apt-get -qq upgrade -y >/tmp/upgrade.log 2>&1; echo upgrade=$?
+delta-tool; dpkg -s delta epsilon | grep '^Version'
+apt-get -qq remove -y delta >/tmp/remove.log 2>&1; echo remove=$?
+apt-get -qq autoremove -y --purge >/tmp/purge.log 2>&1; echo purge=$?
+ls /etc/epsilon.conf /usr/bin/scenario-word /usr/bin/delta-tool
+echo known=$(dpkg-query -W delta epsilon 2>/dev/null | grep -c .)
+unset APT_CONFIG
 userland install debian; echo userland=$?
 echo written-under-debian > /root/from-debian
 echo the-trees > /etc/debian-own-file

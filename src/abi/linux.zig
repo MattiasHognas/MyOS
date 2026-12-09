@@ -349,6 +349,8 @@ pub const Sys = struct {
     pub const set_tid_address = 218;
     /// `clock_gettime(clock, timespec) -> 0`.
     pub const clock_gettime = 228;
+    /// `clock_getres(clock, timespec) -> 0`.
+    pub const clock_getres = 229;
     /// `clock_nanosleep(clock, flags, request, remaining) -> 0`.
     pub const clock_nanosleep = 230;
     /// `exit_group(status)`: terminate the calling process, all threads.
@@ -702,11 +704,14 @@ pub const AT = struct {
     pub const IGNORE = 1;
 };
 
-/// Most bytes the arguments, environment and auxiliary vector of a new
-/// program may take on its stack together.
-pub const ARG_MAX = 8192;
-/// Most arguments and environment strings together.
-pub const ARG_COUNT_MAX = 256;
+/// Most bytes the arguments and the environment of a new program may
+/// take together: each string with its NUL, and the pointer to it. Linux
+/// allows a quarter of the stack limit, which is this for its default of
+/// 8 MiB (`bprm_stack_limits`).
+pub const ARG_MAX = 2 * 1024 * 1024;
+/// Most bytes of one argument or environment string, its NUL included:
+/// Linux's `MAX_ARG_STRLEN`, 32 pages.
+pub const ARG_STRLEN_MAX = 131072;
 
 /// `mmap` and `mprotect` permissions.
 pub const PROT = struct {
@@ -1201,6 +1206,9 @@ pub const HWCAP2 = struct {
 pub const WNOHANG = 1;
 pub const WUNTRACED = 2;
 pub const WCONTINUED = 8;
+/// `__WALL`: children of every kind, those made by `clone` with another
+/// signal than `SIGCHLD` too (`sudo` and `strace` wait so).
+pub const WALL = 0x4000_0000;
 /// `waitid`'s options: what to report (`WSTOPPED` is `WUNTRACED`), and
 /// to leave the child to be waited for again.
 pub const WSTOPPED = 2;

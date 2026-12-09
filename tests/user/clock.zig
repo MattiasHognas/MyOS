@@ -75,6 +75,13 @@ pub fn main() noreturn {
     expect(dr + 2_000_000 > dm and dm + 2_000_000 > dr, 8);
     var tv: [2]i64 = undefined;
     expect(lib.syscall(Sys.gettimeofday, @intFromPtr(&tv), 0, 0) == 0 and @as(u64, @intCast(tv[0])) >= r0 / 1_000_000_000, 9);
+    // How fine the clocks are (`clock_getres`; `wget` asks at its start):
+    // a nanosecond, and a null pointer only asks whether the clock is.
+    for ([_]u64{ abi.CLOCK.REALTIME, M, abi.CLOCK.MONOTONIC_COARSE, abi.CLOCK.BOOTTIME }) |c| {
+        var res: abi.TimeSpec = .{ .sec = 7, .nsec = 7 };
+        expect(lib.syscall(Sys.clock_getres, c, @intFromPtr(&res), 0) == 0 and res.sec == 0 and res.nsec == 1, 40);
+        expect(lib.syscall(Sys.clock_getres, c, 0, 0) == 0, 41);
+    }
     lib.print("MYOS_REALTIME {d}\n", .{r0 / 1_000_000_000});
     lib.exit(0);
 }

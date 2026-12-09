@@ -223,6 +223,16 @@ pub fn main() noreturn {
     expect(a.mode & abi.S.IFMT == abi.S.IFCHR and a.rdev == b.rdev and a.ino == b.ino and a.dev == b.dev, 27);
     expect(a.rdev >> 8 == 136 + n / 256 and a.rdev & 0xFF == n % 256, 28);
     expect(stat("/dev/ptmx", &a) == 0 and a.mode & abi.S.IFMT == abi.S.IFCHR, 29);
+    // The node is given to another user and group and other permission
+    // bits (`sudo` gives the terminal it makes to the group `tty`; a
+    // login gives it to who logs in; `mesg n`): both say so after.
+    expect(stat(ptsPath(n), &a) == 0 and a.mode & 0o7777 == 0o620, 37);
+    expect(lib.syscall(Sys.chown, @intFromPtr(ptsPath(n)), 0, 5) == 0, 38);
+    expect(lib.syscall(Sys.chmod, @intFromPtr(ptsPath(n)), 0o600, 0) == 0, 39);
+    expect(stat(ptsPath(n), &a) == 0 and fstat(s, &b) == 0, 40);
+    expect(a.uid == 0 and a.gid == 5 and a.mode & 0o7777 == 0o600 and b.gid == 5 and b.mode == a.mode and a.ino == b.ino, 45);
+    expect(lib.syscall(Sys.chown, @intFromPtr("/dev/pts"), 0, 5) == lib.err(.PERM), 46);
+    expect(lib.syscall(Sys.chown, @intFromPtr("/dev/pts/4096"), 0, 5) == lib.err(.NOENT), 47);
 
     // /dev/pts lists it.
     const dir = openFlags("/dev/pts", abi.O.RDONLY | abi.O.DIRECTORY);

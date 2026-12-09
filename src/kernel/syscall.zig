@@ -1096,11 +1096,16 @@ fn vfsError(e: vfs.Error) u64 {
 
 /// The strings of an argument or environment list copied from user
 /// space: the strings themselves in one block, and a slice for each.
+/// Both grow as the list is read: most lists are a few hundred bytes, and
+/// one may be megabytes (`abi.ARG_MAX`).
 const StringList = struct {
-    storage: []u8,
-    /// Room for the most strings allowed; the first `len` are set.
-    slots: [][]const u8,
+    storage: []u8 = &.{},
+    /// The first `len` are set, and point into `storage`.
+    slots: [][]const u8 = &.{},
     len: usize = 0,
+
+    const STORAGE_FIRST = 1024;
+    const SLOTS_FIRST = 16;
 
     fn items(self: StringList) []const []const u8 {
         return self.slots[0..self.len];
@@ -1110,36 +1115,62 @@ const StringList = struct {
         heap.allocator.free(self.slots);
         heap.allocator.free(self.storage);
     }
+
+    /// Room for one more string's slice; false without memory.
+    fn growSlots(self: *StringList) bool {
+        if (self.len < self.slots.len) return true;
+        self.slots = heap.allocator.realloc(self.slots, @max(2 * self.slots.len, SLOTS_FIRST)) catch return false;
+        return true;
+    }
+
+    /// `storage` made `size` bytes, the strings in it kept; false without
+    /// memory. The block may move: the slices are set to where it is now.
+    fn growStorage(self: *StringList, size: usize) bool {
+        const before = @intFromPtr(self.storage.ptr);
+        self.storage = heap.allocator.realloc(self.storage, size) catch return false;
+        for (self.slots[0..self.len]) |*s| s.* = self.storage[@intFromPtr(s.ptr) - before ..][0..s.len];
+        return true;
+    }
 };
 
 /// Copy the NULL-terminated array of NUL-terminated strings at the user
 /// address `ptr` (as `execve` takes them). A null `ptr` is an empty list.
-/// `budget` is how many bytes and how many strings are still allowed; both
-/// are reduced by what was used. Errors are syscall results: `EFAULT`,
-/// `E2BIG` (too many strings, or too long together), `ENOMEM`.
-fn copyStringList(ptr: u64, bytes_left: *usize, count_left: *usize) union(enum) { list: StringList, fail: u64 } {
-    const storage = heap.allocator.alloc(u8, bytes_left.*) catch return .{ .fail = err(.NOMEM) };
-    const items = heap.allocator.alloc([]const u8, count_left.*) catch {
-        heap.allocator.free(storage);
-        return .{ .fail = err(.NOMEM) };
-    };
-    const list: StringList = .{ .storage = storage, .slots = items };
+/// `bytes_left` is how many bytes are still allowed, as Linux counts them
+/// (each string with its NUL, and the pointer to it); it is reduced by
+/// what was used. Errors are syscall results: `EFAULT`, `E2BIG` (one
+/// string longer than `abi.ARG_STRLEN_MAX`, or too long together),
+/// `ENOMEM`.
+fn copyStringList(ptr: u64, bytes_left: *usize) union(enum) { list: StringList, fail: u64 } {
+    var list: StringList = .{};
     var used: usize = 0;
-    var n: usize = 0;
-    while (ptr != 0) : (n += 1) {
+    while (ptr != 0) {
         var word: [8]u8 = undefined;
         const fail: ?u64 = blk: {
-            const at = std.math.add(u64, ptr, n * 8) catch break :blk err(.FAULT);
+            const at = std.math.add(u64, ptr, list.len * 8) catch break :blk err(.FAULT);
             uaccess.copyFromUser(&word, at) catch break :blk err(.FAULT);
             const string = std.mem.readInt(u64, &word, .little);
             if (string == 0) break :blk null;
-            if (n == items.len) break :blk err(.@"2BIG");
-            const len = uaccess.copyStringFromUser(storage[used..], string) catch |e| break :blk switch (e) {
-                error.Fault => err(.FAULT),
-                error.TooLong => err(.@"2BIG"),
+            if (bytes_left.* <= 8) break :blk err(.@"2BIG");
+            // The most this string may be, its NUL included.
+            const most = @min(abi.ARG_STRLEN_MAX, bytes_left.* - 8);
+            if (!list.growSlots()) break :blk err(.NOMEM);
+            const len = while (true) {
+                const room = list.storage[used..];
+                const into = room[0..@min(room.len, most)];
+                if (uaccess.copyStringFromUser(into, string)) |l| break l else |e| switch (e) {
+                    error.Fault => break :blk err(.FAULT),
+                    error.TooLong => {
+                        if (into.len == most) break :blk err(.@"2BIG");
+                        // (More room than before: `room.len` is under `most`.)
+                        const size = @min(@max(2 * list.storage.len, StringList.STORAGE_FIRST), used + most);
+                        if (!list.growStorage(size)) break :blk err(.NOMEM);
+                    },
+                }
             };
-            items[n] = storage[used..][0..len];
+            list.slots[list.len] = list.storage[used..][0..len];
+            list.len += 1;
             used += len + 1;
+            bytes_left.* -= len + 1 + 8;
             continue;
         };
         if (fail) |e| {
@@ -1148,9 +1179,7 @@ fn copyStringList(ptr: u64, bytes_left: *usize, count_left: *usize) union(enum) 
         }
         break;
     }
-    bytes_left.* -= used;
-    count_left.* -= n;
-    return .{ .list = .{ .storage = storage, .slots = items, .len = n } };
+    return .{ .list = list };
 }
 
 /// `execve` and `execveat` (with `dirfd` and `flags` 0 or `AT_FDCWD`):
@@ -1199,12 +1228,11 @@ const ExecArgs = struct {
     /// error (then nothing is held).
     noinline fn copy(exec: *ExecArgs, given: *const Path, argv: u64, envp: u64) u64 {
         var bytes_left: usize = abi.ARG_MAX;
-        var count_left: usize = abi.ARG_COUNT_MAX;
-        exec.args = switch (copyStringList(argv, &bytes_left, &count_left)) {
+        exec.args = switch (copyStringList(argv, &bytes_left)) {
             .list => |l| l,
             .fail => |e| return e,
         };
-        exec.env = switch (copyStringList(envp, &bytes_left, &count_left)) {
+        exec.env = switch (copyStringList(envp, &bytes_left)) {
             .list => |l| l,
             .fail => |e| {
                 exec.args.deinit();
@@ -3394,9 +3422,9 @@ fn ptmxStat() abi.Stat {
 /// `/dev/pts` says (`fs/devpts.zig`; glibc's `ttyname` compares the two):
 /// major 136, its number as the minor, as on Linux; its maker's, mode
 /// 0620; devpts's device and inode number.
-fn ptsStat(index: u32, uid: u32, gid: u32) abi.Stat {
+fn ptsStat(index: u32, uid: u32, gid: u32, mode: u16) abi.Stat {
     var st: abi.Stat = .{};
-    st.mode = abi.S.IFCHR | 0o620;
+    st.mode = abi.S.IFCHR | @as(u32, mode);
     st.rdev = devices.makedev(devices.PTS_MAJOR, index);
     st.dev = devpts.DEV;
     st.ino = index + 3; // devpts's numbering: 1 is the root, 2 ptmx
@@ -4510,8 +4538,10 @@ fn statOpen(of: *OpenFile, st: *abi.Stat) ?u64 {
     }
     switch (of.kind) {
         .console => {
-            st.mode = abi.S.IFCHR | 0o620;
-            st.rdev = 0x8800; // a pseudo-terminal's device number
+            // What `stat` says of `/dev/console`, the name
+            // `/proc/<pid>/fd` gives it: glibc's `ttyname` takes the two
+            // for one by their device, inode and number.
+            statNodeInto("/dev/console", .{ .type = .char, .rdev = devices.standardOf(.console).rdev() }, st);
             st.blksize = 1024;
         },
         .pipe_read, .pipe_write, .pipe_both => {
@@ -4525,7 +4555,7 @@ fn statOpen(of: *OpenFile, st: *abi.Stat) ?u64 {
         .eventfd, .epoll, .signalfd, .inotify => st.mode = 0o600,
         .socket => st.mode = abi.S.IFSOCK | 0o777,
         .pty_master => st.* = ptmxStat(),
-        .pty_slave => st.* = ptsStat(of.pty.index, of.pty.uid, of.pty.gid),
+        .pty_slave => st.* = ptsStat(of.pty.index, of.pty.uid, of.pty.gid, of.pty.mode),
         .file => if (devnode.of(&of.node)) |d| {
             st.* = blockStat(d);
         } else {
@@ -7525,6 +7555,16 @@ fn sysClockGetTime(clock: u64, ptr: u64) u64 {
     return if (toUser(ptr, timeSpec(ns))) 0 else err(.FAULT);
 }
 
+/// `clock_getres`: how fine a clock is, into the `timespec` at `ptr`
+/// (null: only whether there is such a clock). Every clock here is read
+/// from the one source, the coarse ones too: 1 ns, as Linux says of its
+/// high-resolution clocks.
+fn sysClockGetRes(clock: u64, ptr: u64) u64 {
+    _ = clockNanos(clock) orelse return err(.INVAL);
+    if (ptr == 0) return 0;
+    return if (toUser(ptr, abi.TimeSpec{ .sec = 0, .nsec = 1 })) 0 else err(.FAULT);
+}
+
 /// `time`: seconds of the real-time clock, also stored at `tloc` if that
 /// is not null.
 fn sysTime(tloc: u64) u64 {
@@ -7811,7 +7851,8 @@ fn newProcess(f: *const arch.Frame, args: proc.CloneArgs, exit_signal: u32) u64 
 /// child that stopped or went on as well. `ECHILD` if no child
 /// matches, `EINTR`, `EINVAL`, `EFAULT`.
 fn sysWait4(pid_arg: u64, status_ptr: u64, options: u64, rusage_ptr: u64) u64 {
-    if (options & ~@as(u64, abi.WNOHANG | abi.WUNTRACED | abi.WCONTINUED) != 0) return err(.INVAL);
+    // (`__WALL` asks for children of every kind: there is one kind here.)
+    if (options & ~@as(u64, abi.WNOHANG | abi.WUNTRACED | abi.WCONTINUED | abi.WALL) != 0) return err(.INVAL);
     if (thread.current().process == null) return err(.CHILD);
     const pid: i64 = @as(i32, @truncate(@as(i64, @bitCast(pid_arg))));
     return switch (proc.waitChild(pid, .{
@@ -7851,7 +7892,7 @@ fn rusageOf(cycles: u64, slices: u64, pages: u64) abi.RUsage {
 /// for again). `EINVAL` for other flags or `P_PIDFD` (MyOS has no pidfds:
 /// a task in `docs/todo.md`).
 fn sysWaitid(idtype: u64, id: u64, info_ptr: u64, options: u64, rusage_ptr: u64) u64 {
-    const known = abi.WNOHANG | abi.WSTOPPED | abi.WEXITED | abi.WCONTINUED | abi.WNOWAIT;
+    const known = abi.WNOHANG | abi.WSTOPPED | abi.WEXITED | abi.WCONTINUED | abi.WNOWAIT | abi.WALL;
     if (options & ~@as(u64, known) != 0) return err(.INVAL);
     if (options & (abi.WEXITED | abi.WSTOPPED | abi.WCONTINUED) == 0) return err(.INVAL);
     if (thread.current().process == null) return err(.CHILD);
@@ -8768,6 +8809,7 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.setitimer => sysSetitimer(f.rdi, f.rsi, f.rdx),
         Sys.clock_nanosleep => sysClockNanosleep(f),
         Sys.clock_gettime => sysClockGetTime(f.rdi, f.rsi),
+        Sys.clock_getres => sysClockGetRes(f.rdi, f.rsi),
         Sys.gettimeofday => sysGetTimeOfDay(f.rdi),
         Sys.getpid => sysGetpid(),
         Sys.clone => sysClone(f),

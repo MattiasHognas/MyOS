@@ -312,6 +312,15 @@ pub fn main() noreturn {
         _ = lib.syscall(Sys.kill, spinner, 9, 0);
         expect(lib.syscall6(Sys.waitid, 1, spinner, @intFromPtr(&info), W_EXITED, 0, 0) == 0, 91);
         expect(field(&info, 8) == 2 and field(&info, 24) == 9, 92); // CLD_KILLED by SIGKILL
+        // `__WALL` (children of every kind, as `sudo` waits for its
+        // command): the same children here, by both calls.
+        const all1 = lib.syscall(Sys.fork, 0, 0, 0);
+        if (all1 == 0) lib.exit(6);
+        expect(wait4(@intCast(all1), &status, abi.WALL | abi.WUNTRACED) == all1 and status == 6 << 8, 240);
+        const all2 = lib.syscall(Sys.fork, 0, 0, 0);
+        if (all2 == 0) lib.exit(7);
+        expect(lib.syscall6(Sys.waitid, 1, all2, @intFromPtr(&info), W_EXITED | abi.WALL, 0, 0) == 0 and field(&info, 24) == 7, 241);
+        expect(wait4(-1, &status, 0x8000_0000) == lib.err(.INVAL), 242); // `__WCLONE`: no such children
     }
 
     // --- getrusage: CPU time and memory, its own and its children's.

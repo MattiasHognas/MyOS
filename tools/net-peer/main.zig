@@ -363,7 +363,9 @@ fn spawn(comptime f: anytype, args: anytype) void {
 /// snapshot archive answers (for the "userland" scenario's
 /// `userland install debian`): `GET /file/<name>` is the file with its
 /// `Content-Length`; `GET /pool/<name>` is a `302 FOUND` to
-/// `/file/<name>`; anything else is a 404. One connection at a time,
+/// `/file/<name>`; anything else is a 404. `/file/./<name>` is
+/// `/file/<name>`: what `apt` asks of an archive whose files are all in
+/// one directory (`deb http://host/file ./`). One connection at a time,
 /// closed after its answer. Logs "serve: <status> <path> <bytes>".
 fn serve(dir_path: [*:0]const u8, server: i32) u8 {
     const dir: i32 = @intCast(ok(linux.open(dir_path, .{ .DIRECTORY = true, .CLOEXEC = true }, 0)) orelse return 3);
@@ -382,7 +384,8 @@ fn serve(dir_path: [*:0]const u8, server: i32) u8 {
         _ = words.next(); // GET
         const path = words.next() orelse continue;
         var head: [512]u8 = undefined;
-        const name = if (std.mem.startsWith(u8, path, "/pool/")) path["/pool/".len..] else if (std.mem.startsWith(u8, path, "/file/")) path["/file/".len..] else "";
+        var name = if (std.mem.startsWith(u8, path, "/pool/")) path["/pool/".len..] else if (std.mem.startsWith(u8, path, "/file/")) path["/file/".len..] else "";
+        if (path[1] == 'f' and std.mem.startsWith(u8, name, "./")) name = name[2..];
         if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null or name[0] == '.') {
             const text = "HTTP/1.1 404 NOT FOUND\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
             _ = writeAll(conn, text);

@@ -1227,6 +1227,13 @@ Linux) or the view's (said in one place).
   `CAP_NET_RAW`, `CAP_SYS_ADMIN`, `CAP_SYS_BOOT`, `CAP_SYS_CHROOT`).
   Capabilities kept with a file (`security.capability`, which Debian's
   `ping` has) wait for extended attributes on myfs: a task then.
+  - Seen to stop programs on the installed Debian (PROG-1, 2026-12-09):
+    Debian's `ping` (`cap_get_proc: Function not implemented`, from
+    `capget`; MyOS's own `ping` is the one that works there), `getcap`,
+    and `setpriv --keep-groups ...` as `man-db`'s index is made
+    (`PR_SET_KEEPCAPS`, `EINVAL`; the package is installed all the
+    same). Not answered with sets that decide nothing: a program told
+    it dropped a capability would still have what it gave.
   - Decided 2026-12-08: planned, with VIEW-9. Programs that start as
     user 0 drop what they do not need and look at what they have
     (`apt`'s methods, `dbus-daemon`, `sudo`), and `no_new_privs` is
@@ -1354,7 +1361,7 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-35
+Next free id: PROG-36
 
 *Planned*
 
@@ -1399,11 +1406,37 @@ Next free id: PROG-35
   which brings `systemd` and `dbus`, and `git`: systemd's tools make
   their users through the links of `/proc/self/fd`), `libc6` installed
   again under the running programs, a removal, `dpkg --audit`, and all
-  of it there after a restart. Left:
-  - The same against a pinned snapshot served by the host (the
-    packages the session installs, kept and pinned as the seed is, and
-    served by `tools/net-peer --serve` as `userland`'s archive is), so
-    that CI runs it and the scenario joins the others.
+  of it there after a restart. Used by hand as a person would on the
+  Debian `userland install debian` leaves (2026-12-09: 99 packages,
+  among them `git`, `gcc`, `python3`, `tmux`, `sudo`, `rsync`, `man-db`,
+  with `apt`'s update, install, remove, purge, autoremove, upgrade and
+  download and `dpkg`'s queries), it asked for and got: a program loaded
+  under a memory limit raised to unlimited, arguments of Linux's sizes,
+  times on the directories of `/tmp`, `/proc/uptime`, `loadavg` and
+  `version`, `clock_getres`, the console's name to `fstat`, another
+  owner for a pseudo-terminal's node, `__WALL` and the machine's name
+  in `/etc/hosts` ([syscalls](syscalls.md)). In CI the scenario
+  `userland` has `apt` itself fetch from the host: an archive of three
+  tiny packages with its `Release` and `Packages`, from which `apt-get`
+  updates, installs by name with a dependency and a script, upgrades,
+  removes and purges ([testing](testing.md)). Left:
+  - The same against a pinned snapshot of Debian's own packages served
+    by the host (the packages the session installs, kept and pinned as
+    the seed is, and served by `tools/net-peer --serve` as `userland`'s
+    archive is), so that CI runs the scenario `apt` and it joins the
+    others. It changes CI, so it waits for a yes (asked 2026-12-09).
+    What it is: a second private artifact beside the seed, made by the
+    Seed workflow, pinned by checksum, fetched by
+    `scripts/fetch-seed.sh` and cached by CI's setup job: the `.deb`
+    files of what the session installs (`curl`, `ca-certificates`,
+    `man-db`, `python3-minimal`, `openssh-client`, `vim-tiny` and what
+    they need: about 70 files, 30 MiB) with the snapshot's own
+    `InRelease` and `Packages.xz` (10 MiB); with the seed's own 69
+    `.deb` files too (29 MiB more), `tools/seed-debs` goes (PROG-19).
+    What it costs, estimated and to be measured: `apt update` against
+    the whole index and some 70 packages installed under the emulator,
+    3 to 5 minutes more in each of the two release runs of `userland`
+    (2 minutes today); a Debug build without KVM leaves it out as now.
   - `apt upgrade` of `libc6` to a newer version (the snapshot has one
     version: the session installs the same one again).
   - The tests' own C library (`scripts/fetch-sysroot.sh`, its list in
@@ -1448,6 +1481,17 @@ Next free id: PROG-35
   netlink audit socket (`EPROTONOSUPPORT`, `useradd` goes on).
   `invoke-rc.d` finds no runlevel, which is right while no service is
   started. When a program is seen to do less for one of them.
+- [ ] **PROG-35 What the installed Debian's programs ask for and go
+  without**: seen when it was used by hand (PROG-1, 2026-12-09), none
+  of it fatal. `pstree` prints `?` for the whole tree: it starts at
+  process 1, and the first process here has another number (16; the
+  kernel's threads take the first). `sudo`: `prctl(PR_SET_DUMPABLE)`
+  (`EINVAL`) and `fcntl` with `F_SETLK` and `F_SETLKW` on the console
+  (`EINVAL`; its record locks are for files). `strace` needs `ptrace`
+  (PROG-18). Permissions are not enforced, so `sudo` and `su` change
+  who a process is and nothing is refused to anyone (VIEW-9).
+  - *Done when*: `pstree -p` draws the tree from process 1, and `sudo`
+    makes neither call in vain.
 - [ ] **PROG-19 Debian installed from MyOS's prompt, what is left**:
   `userland install debian` (`app/bin/userland.zig`) brings Debian's
   smallest tree (the seed's packages, `tools/seed/packages.txt`) from
@@ -1466,7 +1510,11 @@ Next free id: PROG-35
     more package `apt` installs is a file the host serves. With PROG-1's
     pinned snapshot served by the host (the packages kept beside the
     seed and pinned as it is), the scenario fetches the image's own
-    list from it, and `tools/seed-debs` goes.
+    list from it, and `tools/seed-debs` goes: that is the artifact with
+    the seed's own `.deb` files in it (29 MiB more than without), which
+    waits for a yes with PROG-1's (asked 2026-12-09). Since 2026-12-09
+    `apt` does fetch from the host in CI, an archive of tiny packages
+    the scenario makes.
   - A cut (Ctrl+C) ends `dpkg`'s process group and waits until it is
     empty. A process a package's script started that left the group
     (`setsid`) is not found: nothing of the 69 packages does that with
@@ -1480,9 +1528,11 @@ Next free id: PROG-35
     myfs volume (two opens, and from a `chroot`); through the overlay
     only the `userland` scenario asks (the second install refused).
   - What `debootstrap` also leaves and this does not: `/etc/fstab` and
-    `/etc/hostname` (the kernel stands in for `/etc/resolv.conf`), a
-    time zone (`/etc/localtime`; `tzdata` is not among the packages).
-    When a program is seen to want one.
+    a time zone (`/etc/localtime`; `tzdata` is not among the packages;
+    the kernel stands in for `/etc/resolv.conf`, and the image's
+    `/etc/hostname` and `/etc/hosts`, which name the machine since
+    2026-12-09, show through the tree). When a program is seen to want
+    one.
   - The packages stay in the tree's `var/cache/apt/archives` (29 MiB)
     once they are installed, for `apt clean` to remove: decide whether
     the command removes them when the link is made.
@@ -1510,6 +1560,13 @@ Next free id: PROG-35
     `tools/seed-debs`, named with `--archive` and `--list`), the run
     needs the seed in that job and takes the three boots with `dpkg`
     under the emulator, minutes where the job takes seconds now.
+  - It changes CI, so it waits for a yes (asked 2026-12-09). What it
+    is: in the job `Release ISO` (`scripts/test-release.sh`), the seed
+    restored from the cache (one more step) and three more boots of the
+    release kernel under the emulator: Debian installed with `dpkg` (70
+    to 100 s in ReleaseSafe), the boot into it, `apt install`. Estimated
+    and to be measured: 2.5 to 3.5 minutes added to a job that takes
+    under a minute; no new job, and its limit of 20 minutes stays.
   - *Done when*: one case boots a release's ISO with an empty disk and
     the network, installs MyOS onto the disk, restarts without the
     ISO, installs Debian from the prompt, restarts into it, installs a
@@ -1768,7 +1825,7 @@ Next free id: HW-14
 
 ## Testing, CI and observability
 
-Next free id: TEST-10
+Next free id: TEST-11
 
 *When needed*
 
@@ -1801,6 +1858,15 @@ Next free id: TEST-10
   added takes from every case's room. The fixtures on the test disk, or
   the image as an EROFS volume read from the ISO, so that the machine's
   memory is what the cases need.
+- [ ] **TEST-10 Cases that count free pages, with the heap's growth in the count**:
+  the heap is kept ahead of need by a thread of its own, so its growth
+  can fall inside any case. "VMM unmap flushes a global kernel mapping
+  from the TLB" compares the free pages before and after and runs again
+  when only that count is off (2026-12-09); and "PMM concurrent
+  alloc/free under preemption" fails when the suite is run with its
+  first cases alone (`MYOS_TEST_CASES`), though it passes in the whole
+  suite. Such a case waits for the heap to have its stock, or takes the
+  heap's pages out of what it counts, and each passes alone.
 - [ ] **TEST-6 CPU and memory usage statistics, scheduler tracing and kernel
   profiling** beyond `/proc/syscalls`, `/proc/lockstat`, `schedstat` and
   the `-Dbench` profiler.

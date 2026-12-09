@@ -85,6 +85,13 @@ pub const File = enum {
     cgroup,
     schedstat,
     meminfo,
+    /// `/proc/uptime`, `/proc/loadavg` and `/proc/version`: how long the
+    /// machine has run (`uptime`, `top`, `pstree`, `w`), how busy it is
+    /// (no average is kept: zeroes, with the processes counted and the
+    /// newest process ID), and what kernel it says it is.
+    uptime,
+    loadavg,
+    version,
     syscalls,
     lockstat,
     profile,
@@ -137,7 +144,7 @@ pub fn find(name: []const u8, per_process: bool) ?File {
     const table = if (per_process)
         &[_]struct { []const u8, File }{ .{ "maps", .maps }, .{ "stat", .stat }, .{ "cmdline", .cmdline }, .{ "comm", .comm }, .{ "mountinfo", .mountinfo }, .{ "cgroup", .cgroup }, .{ "schedstat", .schedstat }, .{ "status", .status }, .{ "statm", .statm }, .{ "mounts", .mounts } }
     else
-        &[_]struct { []const u8, File }{ .{ "stat", .system_stat }, .{ "meminfo", .meminfo }, .{ "cpuinfo", .cpuinfo }, .{ "syscalls", .syscalls }, .{ "lockstat", .lockstat }, .{ "profile", .profile }, .{ "mounts", .mounts } };
+        &[_]struct { []const u8, File }{ .{ "stat", .system_stat }, .{ "meminfo", .meminfo }, .{ "uptime", .uptime }, .{ "loadavg", .loadavg }, .{ "version", .version }, .{ "cpuinfo", .cpuinfo }, .{ "syscalls", .syscalls }, .{ "lockstat", .lockstat }, .{ "profile", .profile }, .{ "mounts", .mounts } };
     for (table) |entry| {
         if (std.mem.eql(u8, name, entry[0])) return entry[1];
     }
@@ -586,6 +593,16 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
         },
         .mounts => return mountsText(false),
         .system_stat => return statText(),
+        .uptime => {
+            // Seconds since boot, and seconds the CPUs idled (not kept: 0).
+            const cs = clock.nanos() / 10_000_000;
+            return std.fmt.allocPrint(heap.allocator, "{d}.{d:0>2} 0.00\n", .{ cs / 100, cs % 100 });
+        },
+        .loadavg => {
+            const counts = proc.counts();
+            return std.fmt.allocPrint(heap.allocator, "0.00 0.00 0.00 1/{d} {d}\n", .{ counts.alive, counts.newest });
+        },
+        .version => return heap.allocator.dupe(u8, "Linux version 6.1.0-myos (myos@myos) MyOS\n"),
         .sys_ostype => return heap.allocator.dupe(u8, "Linux\n"),
         .sys_osrelease => return heap.allocator.dupe(u8, "6.1.0-myos\n"),
         .sys_version => return heap.allocator.dupe(u8, "MyOS\n"),
