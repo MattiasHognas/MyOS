@@ -1859,9 +1859,73 @@ Next free id: HW-14
 
 ## Testing, CI and observability
 
-Next free id: TEST-14
+Next free id: TEST-15
 
 *When needed*
+
+- [ ] **TEST-14 Cases that can fail without a bug**: read 2026-12-09, each
+  checks a time bound, a count others move too, or memory in a state it
+  does not set up. Make each count only what it is about (its own
+  objects, as the EROFS case counts its volume's pages asked; the
+  pools' pages with the free ones: `helpers.pagesBesidePools`), wait
+  for a condition, not a time, or give a bound the wait really has.
+  Most likely first on a loaded runner:
+  - *Times.* "APIC timer ...": each `sleepTicks(3)` at most 4.5 ticks
+    (one 15 ms stall of the host fails it). "a woken thread preempts a
+    busy CPU": the worst sleeper at most 1 tick late. "clocks: TSC,
+    kvmclock or HPET ...": `tests/user/clock.zig`, a 30 ms sleep under
+    55 ms, the worst of 20 sleeps of 500 µs under 8 ms. "CPUs (all
+    online ...)": a 10-tick sleep at most 13 ticks and 150 ms. "no
+    idling while a thread is ready ...": the 200 ms hog done within
+    20 ms more, and no switch on CPU 0 meanwhile (the page cache's
+    worker wakes every 5 s). "kernel timers ..." and "wait queues
+    ...": sleeps and timeouts within 3 ticks of their due. "a new first
+    timer interrupts CPU 0 only if ...": CPU 0 sets its timer within a
+    tick. "a thread alone on a CPU takes no ticks ...": any other
+    thread put on CPU 1 meanwhile brings ticks. "flock waiters are
+    woken ..." and "poll waiters are woken ...": `sleepTicks(3)` taken
+    as long enough for a thread on another CPU to block or run.
+    "interval timers ...": `tests/user/itimer.zig`, `getitimer` right
+    after `setitimer(50 ms)` at least 40 ms. "myfs: the committer ..."
+    and "FAT32 written: the committer ...": the commit's timer runs
+    from before the mount, `waited < 10` assumes mount and write in 10
+    ticks. The NVMe cases with lost completions ("a lost completion
+    times out ...", "a command that never starts ...", "requests nobody
+    waits for ..."): aborts and resets counted exactly with 50-100 ms
+    timeouts, which a slow re-sent command can pass again. "on every
+    CPU at once: removed kernel mappings leave every TLB": bounded by
+    100 000 yields, not time. "a CPU that polls and finds work is sent
+    no interrupt": 50 wake interrupts of slack. "a mutex held across an
+    I/O is handed ... in microseconds": median at most 100 µs (KVM).
+    The DHCP case with short times, the link down and up case, the
+    flood case, and "UDP longer than a frame" (one datagram through the
+    host, not sent again). "page cache: on the NVMe disk, neighbours
+    ..." and "... write-back by the timer ...": how fast a thread of
+    the cache keeps up with the case.
+  - *Counts others move.* "locking model ...": `timer.pending()` (as
+    TEST-1). "kernel heap usage statistics": the heap's global allocs,
+    frees and bytes in use exact while threads run on other CPUs. The
+    TCP cases (SYN cookies, the hash of their ends, every CPU at once):
+    the heap's bytes exact beside TCP's and the receive thread. "guarded
+    kernel stacks ...", "memory exhaustion fails cleanly ...", "process
+    exit status outlives the process ...", "per-process limits ..."
+    (`chargedPages`), "recursive spawning until memory runs out":
+    free pages or stacks exact, not alone. The first PMM, VMM, ELF and
+    user-copy cases: raw `pmm.free_pages` before and after (short
+    windows; the heap's keeper or a reaped stack moves it). "kernel
+    thread keeps the loaded address space": raw free pages around a
+    process, whose return to user mode may grow the heap. "TCP follows
+    its next hop ...": ARP requests counted exactly. "user faults kill
+    only the process": `iretReturns` exactly +1. "page cache: on the
+    NVMe disk, sync ends with a flush": the cache's global reads
+    unchanged. Every case with one `expectFootprint` after the network
+    has run (the sockets cases, SO_REUSEPORT, the Go server, netgrant,
+    netlink, sockopts, linger, timeouts, messages, UDP, unix): a heap
+    user of the background moves the heap's bytes.
+  - *Memory in a state.* "myfs: a file that is read has its pages in
+    the cache ...": the cache's global `file_pages` exactly +41 and
+    its reads unchanged, failing if clean pages are dropped or another
+    object is read meanwhile.
 
 - [ ] **TEST-13 TCP TIME-WAIT that hung in CI**: twice in two runs of
   one build (2026-12-09, CI, "QEMU tests (ReleaseSafe)", the whole
