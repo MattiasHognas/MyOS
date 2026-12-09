@@ -701,6 +701,11 @@ Next free id: FS-104
   leaves one turn a lookup (`erofsfs.nodeOf`, reading the inode). Readers
   of an image need no lock against each other beyond the caches they
   share (`erofsfs.zig`).
+  - 2026-12-10 (FS-55): a lookup one copy does got 15% faster (a name
+    asked of its directory by handle, the directory's inode kept), and
+    with 4 copies 4–5% slower (2104–2169 → 2214–2277 ns): the four take
+    turns at the mutex more often
+    ([development](development.md#storage-against-linux)).
 - [ ] **FS-36 EROFS: fragments** (`-Efragments`, `-Eall-fragments`): the
   tails of compressed files, or whole files, kept in one packed inode
   the superblock names. Refused today (`error.Unsupported`, `EIO` to a

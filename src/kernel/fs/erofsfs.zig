@@ -86,6 +86,13 @@ const Volume = struct {
     dir_path: [DIR_PATH_MAX]u8,
     dir_len: usize,
     dir_inode: erofs.Inode,
+    /// The directory a name was asked of last by its handle (`whatIn`),
+    /// with its inode (0: none): a walk asks the names of one directory
+    /// one after another, and reading its inode again for each held the
+    /// volume's lock longer. With the volume's lock. (The image never
+    /// changes: what is kept stays right.)
+    in_handle: u64,
+    in_inode: erofs.Inode,
     /// Paths looked up before, and what they named (`findLocked`).
     names: blockfs.Names(erofs.Inode),
 };
@@ -144,6 +151,7 @@ fn open(dev: *const blk.Device, name: []const u8, _: bool) MountError!*blockfs.M
     v.object_count = 0;
     v.object_hand = 0;
     v.dir_len = 0;
+    v.in_handle = 0;
     v.names.init();
     errdefer v.names.deinit();
     v.vol.open(.{ .ctx = &v.dev, .block_size = dev.block_size, .blocks = dev.blocks, .read = blockfs.diskRead }) catch |e| {
@@ -458,13 +466,16 @@ fn whatIn(ctx: *anyopaque, dir: u64, name: []const u8, out: *vfs.What, target: [
     whatInLocked(v, dir, name, out, target);
 }
 
-/// `whatIn` with the volume locked, in a frame of its own (two inodes).
+/// `whatIn` with the volume locked, in a frame of its own (an inode).
 noinline fn whatInLocked(v: *Volume, dir: u64, name: []const u8, out: *vfs.What, target: []u8) void {
     out.* = .{};
-    var d: erofs.Inode = undefined;
-    v.vol.inode(dir - 1, &d) catch return;
+    if (v.in_handle != dir) {
+        v.in_handle = 0;
+        v.vol.inode(dir - 1, &v.in_inode) catch return;
+        v.in_handle = dir;
+    }
     var ino: erofs.Inode = undefined;
-    v.vol.find(&d, name, &ino) catch |e| {
+    v.vol.find(&v.in_inode, name, &ino) catch |e| {
         if (e == error.NotFound or e == error.NotDirectory) out.kind = .none;
         return;
     };

@@ -308,7 +308,7 @@ after the tables are the history, oldest first within each part.
 | `fsync_append` (2026-12-09, c2719cf and FS-7) | 1.05 | 0.59 | – |
 
 EROFS on both: `erofs_lookup` 3.2 and 8.7 (FS-15), `erofs_seq_read_cold`
-2.6 and 2.5 (FS-17, FS-39), `erofs_tree_walk` 7.5 (2.5 since FS-58, 2026-12-09). FAT32
+2.6 and 2.5 (FS-17, FS-39), `erofs_tree_walk` 7.5 (2.1 since FS-58 and FS-55, 2026-12-10). FAT32
 on both, with four copies: `vfat_lookup` 11.8, `vfat_stat` 15.0,
 `vfat_rand_read_cold` 4.8 (FS-26, FS-27); with one it is at or ahead of
 Linux's but for `vfat_lookup` (2.6), `vfat_stat` (1.9) and `vfat_unlink`
@@ -614,6 +614,26 @@ out of a slot of one): 360, 383, 432; 595, 470, 641; 443, and again
 346, 375, 453; 583, 450, 514; 426. Linux in the run of 6be6e89: 205,
 210, 235; 240, 209, 207; 260. `native_stat` and `native_tree_walk` are
 within twice Linux's; `native_lookup` is not (FS-103).
+
+FS-58 and FS-55 together against main (2bfdacd), three runs of each in
+turn on an idle machine, every `native_`, `erofs_`, `overlay_` and
+`vfat_` benchmark, the median of three, ns, main → the change, with 1,
+2 and 4 copies where measured: `native_stat` 419, 440, 505 → 370, 383,
+459; `native_lookup` 609, 477, 496 → 491, 423, 435; `native_tree_walk`
+615 → 410 (cold 8138 → 7577); `native_unlink` 2399 → 2077;
+`native_create` 3899 → 3657; `erofs_tree_walk` 522 → 427 (cold 1658 →
+1065); `overlay_tree_walk` 605 → 485; `overlay_stat` 451, 464, 531 →
+383, 403, 465; `overlay_lookup` 1052, 773 → 985, 678; `vfat_stat` 549
+→ 492; `vfat_lookup` 927 → 860; `vfat_tree_walk` 873 → 799. The rest
+within the runs' spread but for these, slower: `erofs_lookup` and
+`overlay_lookup` with 4 copies, measured again on their own after
+EROFS kept the directory a name was last asked of (three runs each,
+main → the change): `erofs_lookup` 963–971, 711–743, 2104–2169 →
+818–832, 654–705, 2214–2277; `overlay_lookup` 1011–1017, 721–823,
+2124–2164 → 946–953, 654–659, 2164–2187 (one copy faster, four take
+turns at EROFS's mutex more often: FS-15); and `vfat_stat` with 4
+copies (6658 → 6745, 1.3%) and `native_rand_write_cold` (21059 →
+21836, 3.7%), which take no path that changed.
 
 The heap is kept ahead of need (FS-91, 2026-12-09: a look at one flag
 on the way back to user mode and after an interrupt's handler; an
