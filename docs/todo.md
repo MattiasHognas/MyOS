@@ -1880,6 +1880,28 @@ Next free id: TEST-14
   it waits in, the timers by whose they are, and TCP's connections by
   state with the loopback queues (`hangReport` in `src/main.zig`). The
   next hang says where to look.
+  Looked at since (2026-12-09), and not the cause: every wait the case
+  and the stack make on its way (`tcpWait`, `io.Waiter.wait`,
+  `sleepTicks`) has a timer and a deadline of the clock, and every loop
+  in them looks at the clock first; spinlocks spin with interrupts off
+  (a spin there would have kept the watchdog's timer out) and panic when
+  stuck; the timer queue counts exactly (so "1 pending" is true); a new
+  SYN of the same two ends always starts above the old connection's
+  numbers (the clock part of the ISN differs by the time between them,
+  which wraps only after 137 s; timestamps are milliseconds). Not
+  reproduced here: 150 runs of the case alone with QEMU stopped and
+  continued at random (SIGSTOP, up to 3 s), 60 in a row on one core
+  shared with a busy loop (4.4 s each), the whole suite with stops. In
+  the test kernel nothing else keeps a timer (my own hang of another
+  case showed the waiting thread's alone), so the one pending was the
+  case's thread's own wait or TCP's timer. "9082 timer interrupts" by
+  tick 20904 is about what 90 s at 100 a second would give (a CPU idle
+  or running one thread alone takes about one a second): if a normal run
+  has far fewer by the case's start, two threads were ready all through
+  the hang, or a timer came at every tick (the loop below prints the
+  count at each round, to compare). A run that loops the case in CI is the next step (branch
+  `tcp-hang-repro`: the case 60 times in the whole suite, a connection
+  over 300 ms says where its time went).
 
 - [ ] **TEST-12 `held directories` that counted something wrong**: once
   (2026-12-09, CI, "QEMU uefi tests_smp (Debug)", the whole suite, TCG,
