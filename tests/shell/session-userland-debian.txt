@@ -18,6 +18,17 @@ apt-get install -y -qq /tmp/alpha_1.0_amd64.deb >/tmp/alpha.log 2>&1; echo insta
 alpha-tool
 dpkg -s alpha | grep '^Status'
 userland install debian; echo userland=$?
+echo written-under-debian > /root/from-debian
+echo the-trees > /etc/debian-own-file
+userland remove debian
+#until Delete it? [y/N]
+\x6e
+\x0d
+echo declined=$?
+ls /var/lib/myos/userland.remove
+userland remove debian --yes; echo marked=$?
+ls /var/lib/myos/userland.remove
+userland remove debian --yes; echo marked-again=$?
 dpkg --audit; echo audit-after=$?
 sync
 exit

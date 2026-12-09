@@ -1576,7 +1576,11 @@ $ reboot
   **Two at once.** `userland install` holds apt's own lock on the
   tree's cache (`var/cache/apt/archives/lock`, a record lock) from its
   start to its end. A second one in the same tree says that another
-  works there and ends with status 1, having done nothing.
+  works there and ends with status 1, having done nothing; so does a
+  `userland remove` beside it, which takes the same lock
+  ([below](#debian-taken-away-again)). An install is also refused
+  while a removal is not finished (`debian.removing` is there, or the
+  tree has the mark of one asked for under Debian).
 
   Under Debian itself (its `dpkg` at `/usr/bin/dpkg`) it says that
   Debian is the userland already, and does nothing: the volume's own
@@ -1616,12 +1620,17 @@ $ reboot
   `debian` (two
   boots: the install from `snapshot.debian.org`, then Debian with
   `apt-get update` and one package installed, after which 325 MiB are
-  used) takes 88 s; `userland`'s four boots, where the two runs that are cut
-  off and the one that goes on are all paid for, take 59 s with KVM
+  used) takes 88 s; `userland`'s first four boots, where the two runs that are cut
+  off and the one that goes on are all paid for, took 59 s with KVM
   in Debug, and under the emulator 1 min 56 s in ReleaseSafe and
   1 min 51 s in ReleaseFast (about 3 min with QEMU held to one of the
-  host's CPUs). The first two of them, with three
-  tiny packages on the test disk, take 7 s.
+  host's CPUs), before the removal was in them. The first two of them, with three
+  tiny packages on the test disk, take 7 s. With the removal
+  ([below](#debian-taken-away-again)) the scenario takes 1 min 59 s
+  under the emulator in ReleaseSafe: its fifth boot, which removes
+  Debian and installs the three tiny packages, is 5 s of that. With
+  KVM, where that boot installs all of Debian again and a sixth goes
+  into it, it takes 1 min 30 s in Debug.
 - **The seed's packages as `.deb` files** (`tools/seed-debs`, for the
   scenario `userland` only): CI does not reach Debian's archive, and
   the seed is an installed tree with no `.deb` in it. `seed-debs SEED
@@ -1638,6 +1647,86 @@ $ reboot
   translations: 2,647 names) is missing, and a configuration file a
   script changed is there as changed. The 69 are 27.7 MiB, made in
   0.9 s. Nothing of it is kept or published.
+
+### Debian taken away again
+
+`userland remove debian` (`app/bin/userland.zig`, `remove`) takes the
+link away and deletes the tree, and the volume has its room back. What
+is not the tree's stays: `/root` and `/home`, which are the volume's own
+and only mounted over the tree's, and all that MyOS's own root has on
+the volume. It says what it deletes and what stays, and asks (`y` or
+`yes` does it, anything else does nothing and ends with status 1);
+`--yes` asks nothing, for a script.
+
+```
+$ userland remove debian
+userland: this deletes Debian's tree, /var/lib/myos/userlands/debian, with everything in it: Debian's programs and packages, and all that was written under Debian outside /root and /home (its /etc, /var, /usr, /opt, /srv). /var/lib/myos/userland, which names it the userland, is removed, and MyOS starts with its own prompt. What stays: /root and /home, which are the volume's own, and MyOS's own files.
+Delete it? [y/N] y
+userland: Debian's tree is deleted: 2311 files and links, 397 directories, in 2.471 s
+userland: the volume has 1046432 KiB free, 110536 KiB more than before
+userland: Debian is removed. /root, /home and MyOS's own files are as they were; `userland install debian` brings Debian in again.
+```
+
+- **Where it is done**: always from MyOS's own root, where the tree is
+  a directory nothing runs from ([decisions](decisions.md) has why).
+  - At MyOS's prompt (no userland laid over the root, or an install
+    that has not been restarted into): at once, in the steps below.
+  - Under Debian (the tree is the root): for the next boot. After the
+    question it writes the mark `/var/lib/myos/userland.remove`, which
+    is a file of the tree, and says so; nothing else changes, and `rm
+    /var/lib/myos/userland.remove` before the restart keeps Debian.
+    At the next boot the kernel finds the mark in the tree the link
+    names and lays the volume's root over the image instead (`info(boot):
+    the userland debian is marked to be removed ...`), and `init` runs
+    `userland remove --pending` before the first shell, which does the
+    steps below without a question. The prompt that follows is MyOS's
+    own. Where the kernel's command line names the userland
+    (`userland=`), the command refuses: the tree would be made again,
+    empty, at the next boot.
+- **The steps**, in an order that leaves something whole whatever
+  cuts it off:
+  1. The tree's lock, the one an install holds
+     (`var/cache/apt/archives/lock`): a removal beside an install, an
+     `apt` in the tree or another removal says that another works
+     there and ends with status 1, and so does an install beside a
+     removal. Then the question. Then what an install that was killed
+     left mounted in the tree (`proc`, `sys`, `dev`, `dev/pts`) is
+     taken away; if one of them is in use, it stops with nothing
+     deleted.
+  2. The link `/var/lib/myos/userland` removed, if it names the tree,
+     and synced: the next boot is MyOS's own from here on.
+  3. The tree renamed to `/var/lib/myos/userlands/debian.removing`.
+     There is no Debian tree from here on, so no boot and no install
+     can take a tree half deleted for one to go on with.
+  4. Everything in it deleted, by the directories' own descriptors:
+     a symbolic link is deleted and never followed, and a directory
+     of another device (something still mounted on it) is not gone
+     into, said, and stops it. The lock's file and its directories go
+     last, so the lock is held for as long as anything is left. Then
+     the directory itself, a sync, and the volume's free room with
+     how much of it came back (`statfs`, before and after).
+- **Cut off** (Ctrl+C, the power), it leaves one of these, and the
+  same command goes on from each; `init` does the last two at the next
+  boot by itself:
+
+  | It stops | What is left | The next run |
+  |---|---|---|
+  | before the link is removed | Debian as it was | asks again, does it all |
+  | after the link, before the rename | the tree whole, not the userland (as an install leaves it before its last step) | asks again, renames and deletes; `userland install debian` instead makes the link again |
+  | in the deleting | `debian.removing`, with what was not deleted yet | goes on deleting, without a question; an install is refused until it is done |
+  | under Debian, after the mark | Debian, marked | the next boot removes it; a boot cut off in that is one of the rows above, and the mark is in the tree, so the kernel keeps to MyOS's own root until the tree is gone |
+
+- **An install after it** begins a new tree: nothing is in a cache,
+  nothing was unpacked before. `userland install debian` also says the
+  volume's free room before it fetches.
+- **On MyOS**, measured 2026-12-09 in Debug with two CPUs on the 1 GiB
+  volume of the scenario `userland`: the tree of the seed's 69
+  packages with one more installed by `apt` (2,311 files and links,
+  397 directories, 108 MiB) is deleted in 2.5 s with KVM, and in 2.5 s
+  under the emulator in ReleaseSafe; the volume, which had
+  1,046,440 KiB free when it was empty, has 1,046,432 KiB free after
+  it (what is left are the directories the volume keeps and the three
+  small files of the test).
 
 ### Conventions
 

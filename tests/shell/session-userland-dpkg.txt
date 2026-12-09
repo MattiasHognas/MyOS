@@ -22,6 +22,8 @@
 # and the volume's link made; MyOS's own root still (no dpkg there,
 # nothing mounted in the tree); then once more, which has nothing to do.
 curl -f http://10.0.2.2:@PORT@/file/seed.list > /tmp/seed.list
+echo not-the-trees > /root/kept-file
+echo myos-own > /etc/myos-own-file
 userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/seed.list
 #until userland: dpkg --force-depends --skip-same-version --unpack
 #wait 1
@@ -43,6 +45,8 @@ userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/seed.list 
 #wait 3
 userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/seed.list
 echo beside-status $?
+userland remove debian --yes
+echo remove-beside-status $?
 fg
 echo dpkg-status $?
 cat /tmp/third.log

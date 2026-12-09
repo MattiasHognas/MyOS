@@ -29,7 +29,10 @@
 //! files whichever userland is laid over, or none. The rest of the
 //! volume's root (MyOS's own state when no userland is named) is not
 //! seen while one is. With none named, or a link of another shape, the
-//! volume's root is laid over the image, as it always was.
+//! volume's root is laid over the image, as it always was; and so with
+//! a link that names a tree marked to be removed (`REMOVE_MARK`, a file
+//! in the tree `userland remove` writes when it is asked under the
+//! userland itself): that boot is MyOS's own, and deletes the tree.
 //!
 //! A partition is named by its label in the partition table
 //! (`LABEL=root`) or as the block layer names it (`nvme0n1p2`,
@@ -184,10 +187,15 @@ noinline fn userlandOf(word: ?[]const u8) *const vfs.Fs {
             log.warn("{s}: its target is too long; the volume's root is laid over the image", .{USERLAND_LINK});
             return &state_fs;
         }
-        break :blk userlandOfLink(target[0..n]) orelse {
+        const linked = userlandOfLink(target[0..n]) orelse {
             log.warn("{s} -> {s}: not userlands/<name>; the volume's root is laid over the image", .{ USERLAND_LINK, target[0..n] });
             return &state_fs;
         };
+        if (markedForRemoval(linked)) {
+            log.info("the userland {s} is marked to be removed ({s} in its tree); the volume's root is laid over the image", .{ linked, REMOVE_MARK });
+            return &state_fs;
+        }
+        break :blk linked;
     };
     if (!isUserlandName(name)) {
         log.warn("userland={s}: not a name; the volume's root is laid over the image", .{name});
@@ -204,6 +212,27 @@ noinline fn userlandOf(word: ?[]const u8) *const vfs.Fs {
     }
     userland_laid = true;
     return &tree_fs;
+}
+
+/// The mark of a userland that is to be removed, by its path in the
+/// userland's tree: `userland remove` (`app/bin/userland.zig`) writes it
+/// there when it is asked under the userland itself, where the tree is
+/// the root and cannot be deleted. A tree the volume's link names that
+/// has it is not laid over the root, so that boot is MyOS's own, which
+/// deletes the tree (`init`). One the command line names is laid over
+/// whatever it holds.
+pub const REMOVE_MARK = "/var/lib/myos/userland.remove";
+
+var mark_path: [USERLANDS.len + 1 + NAME_MAX + REMOVE_MARK.len]u8 = undefined;
+
+/// Whether the tree of the userland `name` on the state volume has the
+/// mark, a file.
+noinline fn markedForRemoval(name: []const u8) bool {
+    if (!isUserlandName(name)) return false;
+    const path = std.fmt.bufPrint(&mark_path, USERLANDS ++ "/{s}" ++ REMOVE_MARK, .{name}) catch return false;
+    var w: vfs.What = .{};
+    vfs.whatIn(&state_fs, path, &w, &.{});
+    return w.kind == .file;
 }
 
 /// Every directory of `path` (absolute, plain) on the state volume, made

@@ -1,0 +1,29 @@
+# Typed in the "userland" scenario's fifth boot (scripts/test-qemu.sh),
+# on the disk the fourth left: Debian's tree was marked there to be
+# removed (`userland remove debian` under Debian), so the kernel laid
+# the volume's root over the image, not the tree, and `init` had the
+# tree removed before this shell, which is MyOS's own. The link and the
+# tree are gone and Debian with them (no dpkg, no /etc/apt, not the file
+# written to /etc under Debian); what is not the tree's is as it was:
+# the files in /root (one written at MyOS's prompt before the install,
+# one under Debian) and the one MyOS's own root has in /etc. A removal
+# now has nothing to remove; and an install begins anew, with the list
+# put in for @LIST@ (the three tiny packages, which are fetched and
+# unpacked and cannot be installed, there being no dpkg among them; or,
+# where the boots run with KVM, the seed's packages, all of it again).
+ls /var/lib/myos
+ls /var/lib/myos/userlands/debian
+ls /var/lib/myos/userlands/debian.removing
+ls /usr/bin/dpkg
+ls /etc/apt
+ls /etc/debian-own-file
+cat /root/kept-file
+cat /root/from-debian
+cat /etc/myos-own-file
+userland remove debian --yes
+echo nothing-status $?
+curl -f http://10.0.2.2:@PORT@/file/@LIST@ > /tmp/again.list
+userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/again.list
+echo anew-status $?
+ls -l /var/lib/myos
+exit 0

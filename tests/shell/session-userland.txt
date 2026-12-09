@@ -8,7 +8,15 @@
 # unpacks all three, and then fails as it must: these three are no
 # Debian, so the tree has no dpkg to install them with, what was done is
 # kept, and the tree is not made the userland (no link); then the same
-# again, which fetches nothing and does not unpack again. As
+# again, which fetches nothing and does not unpack again.
+#
+# Then `userland remove debian`, with a file in /root that is not the
+# tree's: the question answered with n (nothing done, the tree there),
+# then with y (the tree deleted, the volume's room back, the file in
+# /root as it was), then once more with --yes (nothing to remove); and
+# the install again, which fetches and unpacks all three anew. The
+# answers are typed a key at a time (`\x6e` is n, `\x79` y, `\x0d`
+# Enter): the question is no prompt of the shell's. As
 # tests/shell/session.txt.
 curl -f http://10.0.2.2:@PORT@/file/wrong.list > /tmp/wrong.list
 curl -f http://10.0.2.2:@PORT@/file/good.list > /tmp/good.list
@@ -27,5 +35,25 @@ cat /var/lib/myos/userlands/debian/var/lib/dpkg/arch
 ls /var/lib/myos/userlands/debian/var/lib/dpkg
 userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/good.list
 echo again-status $?
+echo not-the-trees > /root/kept-file
+userland remove debian
+#until Delete it? [y/N]
+\x6e
+\x0d
+echo declined-status $?
+cat /var/lib/myos/userlands/debian/var/lib/dpkg/arch
+userland remove debian
+#until Delete it? [y/N]
+\x79
+\x0d
+echo removed-status $?
+ls /var/lib/myos/userlands/debian
+ls /var/lib/myos/userlands/debian.removing
+cat /root/kept-file
+userland remove debian --yes
+echo gone-status $?
+userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/good.list
+echo anew-status $?
+cat /var/lib/myos/userlands/debian/usr/share/userland-test/gamma
 exit 0
 exit 0

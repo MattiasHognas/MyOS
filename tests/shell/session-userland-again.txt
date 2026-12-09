@@ -1,0 +1,13 @@
+# Typed in the "userland" scenario's sixth boot (scripts/test-qemu.sh),
+# which there is only where the boots run with KVM: Debian, installed
+# again in the fifth boot after it was removed, laid over the root by
+# the link that install made. The shell is Debian's, every package is
+# installed, and the file in /root from before the first install is
+# there.
+readlink /bin/sh
+dpkg --audit; echo audit=$?
+echo installed-packages $(dpkg -l | grep -c '^ii') of $(dpkg -l | grep -c '^[a-z][a-zA-Z] ')
+ls /var/lib/myos/userland.remove
+cat /root/kept-file
+sync
+exit
