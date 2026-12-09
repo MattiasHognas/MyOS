@@ -349,6 +349,8 @@ pub const Sys = struct {
     pub const set_tid_address = 218;
     /// `clock_gettime(clock, timespec) -> 0`.
     pub const clock_gettime = 228;
+    /// `clock_getres(clock, timespec) -> 0`.
+    pub const clock_getres = 229;
     /// `clock_nanosleep(clock, flags, request, remaining) -> 0`.
     pub const clock_nanosleep = 230;
     /// `exit_group(status)`: terminate the calling process, all threads.

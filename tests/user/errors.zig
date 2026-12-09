@@ -252,6 +252,9 @@ pub fn main() noreturn {
         // Time.
         row(Sys.clock_gettime, .{ 99, b }, .{ .e = .INVAL }),
         row(Sys.clock_gettime, .{ abi.CLOCK.MONOTONIC, KERNEL }, .{ .e = .FAULT }),
+        row(Sys.clock_getres, .{ 99, b }, .{ .e = .INVAL }),
+        row(Sys.clock_getres, .{ 99, 0 }, .{ .e = .INVAL }),
+        row(Sys.clock_getres, .{ abi.CLOCK.MONOTONIC, KERNEL }, .{ .e = .FAULT }),
         row(Sys.clock_nanosleep, .{ 99, 0, b, 0 }, .{ .e = .INVAL }),
         row(Sys.clock_nanosleep, .{ abi.CLOCK.MONOTONIC, 0, KERNEL, 0 }, .{ .e = .FAULT }),
         row(Sys.nanosleep, .{ KERNEL, 0 }, .{ .e = .FAULT }),

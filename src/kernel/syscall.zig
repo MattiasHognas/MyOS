@@ -7553,6 +7553,16 @@ fn sysClockGetTime(clock: u64, ptr: u64) u64 {
     return if (toUser(ptr, timeSpec(ns))) 0 else err(.FAULT);
 }
 
+/// `clock_getres`: how fine a clock is, into the `timespec` at `ptr`
+/// (null: only whether there is such a clock). Every clock here is read
+/// from the one source, the coarse ones too: 1 ns, as Linux says of its
+/// high-resolution clocks.
+fn sysClockGetRes(clock: u64, ptr: u64) u64 {
+    _ = clockNanos(clock) orelse return err(.INVAL);
+    if (ptr == 0) return 0;
+    return if (toUser(ptr, abi.TimeSpec{ .sec = 0, .nsec = 1 })) 0 else err(.FAULT);
+}
+
 /// `time`: seconds of the real-time clock, also stored at `tloc` if that
 /// is not null.
 fn sysTime(tloc: u64) u64 {
@@ -8796,6 +8806,7 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.setitimer => sysSetitimer(f.rdi, f.rsi, f.rdx),
         Sys.clock_nanosleep => sysClockNanosleep(f),
         Sys.clock_gettime => sysClockGetTime(f.rdi, f.rsi),
+        Sys.clock_getres => sysClockGetRes(f.rdi, f.rsi),
         Sys.gettimeofday => sysGetTimeOfDay(f.rdi),
         Sys.getpid => sysGetpid(),
         Sys.clone => sysClone(f),
