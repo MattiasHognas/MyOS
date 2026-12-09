@@ -380,7 +380,6 @@ pub fn crashOrphans() u32 {
     // and its disk is this case's memory. If it cannot be unmounted, the
     // disk stays (lost to the run, which has failed).
     if (left_mounted) {
-        kernel_root.kernel.fs.blockfs.drainLater();
         myfsfs.unmount("/mnt") catch return if (code != 0) code else 28;
     }
     closeDisk();
@@ -410,12 +409,7 @@ noinline fn crashOrphansOn() u32 {
     var code: u32 = 0;
     const cut = leaveOrphans(&code) orelse return code;
     defer heap.allocator.free(cut);
-    // The orderly way: closed, so freed. (A file opened and never read
-    // or written through, as these, is freed by its last close only if
-    // the releaser has let its pages' object go by then, which the
-    // unlink handed to it; else when it does: docs/todo.md, FS-97. So
-    // the releaser's work is done first.)
-    kernel_root.kernel.fs.blockfs.drainLater();
+    // The orderly way: closed, so freed, by the last close itself.
     _ = vfs.spaceAt("/mnt", &sp);
     if (sp.free + LEFT < free0) return 20;
     if (!leftUnmount()) return 21;
@@ -457,6 +451,105 @@ noinline fn leaveOrphans(code: *u32) ?[]u8 {
 fn leftFailed(code: *u32, check: u32) ?[]u8 {
     code.* = check;
     return null;
+}
+
+/// Files unlinked while open, closed in a row: enough of them that the
+/// volume has no room for `ROOM_FILL` while they are held.
+const CLOSED = 100;
+const CLOSED_BYTES = 12 * 4096;
+/// What is written once they are closed, in blocks: more than the
+/// volume has free while they are held.
+const ROOM_FILL = 1000;
+
+/// A file unlinked while open gives its room back at its last close, not
+/// some time after it: `statfs` shows the room when the close returns,
+/// and a write can use it. Whatever the descriptors did: only looked the
+/// file up (the file's pages are then the volume's alone, let go of at
+/// the unlink and on their way out through the releaser, which on one
+/// CPU has not run by the close), read through it before the unlink, or
+/// after it. Nothing here waits for the releaser between the closes and
+/// the count. For `onThread`: 0, or the check that failed (and 100 for
+/// each way of holding before the one that failed).
+pub fn roomAtClose() u32 {
+    const before = helpers.footprint();
+    if (!openDisk(8)) return 1;
+    defer closeDisk();
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return 2;
+    var r: u32 = 0;
+    for ([_]Held{ .looked_up, .read_before, .read_after }, 0..) |how, round| {
+        r = roomAtCloseOf(how);
+        if (r != 0) {
+            r += 100 * @as(u32, @intCast(round));
+            break;
+        }
+    }
+    myfsfs.unmount("/mnt") catch return if (r != 0) r else 98;
+    if (r != 0) return r;
+    return if (memoryBack(before)) 0 else 99;
+}
+
+/// What a descriptor of `roomAtClose` did with its file.
+const Held = enum { looked_up, read_before, read_after };
+
+noinline fn roomAtCloseOf(how: Held) u32 {
+    var sp: vfs.Space = undefined;
+    if (!vfs.spaceAt("/mnt", &sp)) return 3;
+    const free0 = sp.free;
+    @memset(big[0..CLOSED_BYTES], 0x6B);
+    var n: usize = 0;
+    var failed: u32 = 0;
+    for (0..CLOSED) |i| {
+        var name: [24]u8 = undefined;
+        const path = std.fmt.bufPrint(&name, "/mnt/held{d}", .{i}) catch unreachable;
+        if (!put(path, big[0..CLOSED_BYTES])) {
+            failed = 4;
+            break;
+        }
+        left_nodes[n] = vfs.lookup(path) orelse {
+            failed = 5;
+            break;
+        };
+        n += 1;
+    }
+    // In the volume, so that their room is blocks of it (not pages yet
+    // to be written back).
+    if (failed == 0) vfs.syncAt("/mnt") catch {
+        failed = 6;
+    };
+    var piece: [8]u8 = undefined;
+    if (failed == 0) for (left_nodes[0..n], 0..) |*node, i| {
+        var name: [24]u8 = undefined;
+        const path = std.fmt.bufPrint(&name, "/mnt/held{d}", .{i}) catch unreachable;
+        if (how == .read_before and vfs.read(node, 4096, &piece) != piece.len) failed = 7;
+        vfs.unlink(path) catch {
+            failed = 8;
+        };
+        if (how == .read_after and vfs.read(node, 4096, &piece) != piece.len) failed = 9;
+        if (failed != 0) break;
+    };
+    if (failed == 0) {
+        _ = vfs.spaceAt("/mnt", &sp);
+        if (sp.free >= ROOM_FILL or sp.free + CLOSED * (CLOSED_BYTES / 4096) > free0 + 32) failed = 10; // held
+    }
+    // The last closes, and at once:
+    for (left_nodes[0..n]) |*node| vfs.release(node);
+    if (failed != 0) return failed;
+    _ = vfs.spaceAt("/mnt", &sp);
+    if (sp.free + 32 < free0) return 11; // the room is back
+    // And a write can use it.
+    const fill = vfs.create("/mnt/fill") catch return 12;
+    var written: usize = 0;
+    while (written < ROOM_FILL * 4096) : (written += big.len) {
+        if ((vfs.write(&fill, written, &big) catch 0) != big.len) break;
+    }
+    const synced = vfs.sync(&fill, false);
+    vfs.release(&fill);
+    if (written < ROOM_FILL * 4096) return 13;
+    synced catch return 14;
+    vfs.unlink("/mnt/fill") catch return 15;
+    _ = vfs.spaceAt("/mnt", &sp);
+    if (sp.free + 32 < free0) return 16;
+    return 0;
 }
 
 /// The committer: a change is committed by itself, after `commit_ticks`

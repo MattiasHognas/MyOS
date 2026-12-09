@@ -171,9 +171,6 @@ pub const kernel = struct {
         /// myfs volumes mounted in the VFS (`myfsfs.zig`; myfs itself is
         /// the module `myfs`).
         pub const myfsfs = @import("kernel/fs/myfsfs.zig");
-        /// What the filesystems on a block device share (mounting, the
-        /// releaser of files' holds).
-        pub const blockfs = @import("kernel/fs/blockfs.zig");
     };
 };
 

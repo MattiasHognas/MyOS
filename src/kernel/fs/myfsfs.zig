@@ -1139,21 +1139,40 @@ fn isOpen(ctx: *anyopaque, ino: u64) bool {
     var it = fileChain(v, ino).*;
     while (it) |f| : (it = f.next) {
         if (f.ino != ino) continue;
-        // Pages kept of a file nobody has open or mapped do not keep the
-        // file: its last name gone, its blocks are freed at once, and the
-        // object with them (`markOrphan`).
-        if (f.object) |fo| if (onlyKept(fo)) continue;
+        // An object's hold on its file is an open of it only for a
+        // mapping: the file's last name and last descriptor gone, its
+        // blocks are freed at once, and the object is of no file from
+        // then on (`unchainObjects`).
+        if (f.object) |fo| if (!keepsFile(fo)) continue;
         return true;
     }
     return false;
 }
 
-/// Whether nobody but the volume holds `fo`: used by nobody just now (no
-/// open file reads through it, no call is in it), never mapped; kept for
-/// its pages by the volume, or on its way out (let go of by its last
-/// holder, the releaser not yet come for it).
-fn onlyKept(fo: *const filemap.FileObject) bool {
-    return !@atomicLoad(bool, &fo.mapped, .acquire) and fo.refs.load(.acquire) <= @intFromBool(@atomicLoad(bool, &fo.cached, .acquire));
+/// Whether the object `fo` keeps its file open by the hold it has on it
+/// (`tree` exclusive): only while a mapping uses it, which has no open
+/// file of its own to keep the inode by.
+///
+/// An object that was never mapped keeps nothing. A descriptor that
+/// reads and writes through it has its own `File`, which `isOpen` sees.
+/// The other holds are of nobody the file is open for: the volume's own
+/// (`cached`: pages kept), a commit's while it writes the pages back, and
+/// the last hold on its way through the releaser. The last two write
+/// only, and what they write to a file that is gone goes nowhere
+/// (`FileObject.gone`, set in the change that frees the inode).
+///
+/// One that was mapped keeps the file while anybody uses it
+/// (`filemap.users`: the regions of the mappings and the calls in it,
+/// such as a page fault filling a page, which read the file by the
+/// object's inode), the volume's hold aside. The hold the releaser has
+/// yet to give up is nobody's and not counted: the count and that mark
+/// are one word, read once, so a region that goes just now (on another
+/// CPU, under its address-space lock) is seen either still holding or
+/// gone, never as a user that is in truth the releaser's. `cached`
+/// changes under `tree` only.
+fn keepsFile(fo: *const filemap.FileObject) bool {
+    if (!@atomicLoad(bool, &fo.mapped, .acquire)) return false;
+    return filemap.users(fo) > @intFromBool(@atomicLoad(bool, &fo.cached, .acquire));
 }
 
 /// The objects of inode `ino` (in a change) are of no file any more (the
@@ -1207,8 +1226,14 @@ fn markOrphan(v: *Volume, ino: u64) void {
             if (f.ino == ino) f.orphan = true;
         }
     }
-    // Its pages are kept no longer: the object holds the file, and an
-    // orphan's blocks are freed with its last hold.
+    unkeep(v, ino);
+}
+
+/// The pages of the orphan `ino` are kept no longer (`tree` exclusive):
+/// whoever holds its object last hands it to the releaser, and the
+/// object's own hold on the file goes there (`release`), which frees the
+/// orphan if its last descriptor could not (a mapping outlived it).
+fn unkeep(v: *Volume, ino: u64) void {
     const g = objectGroup(v, ino);
     const held = g.acquire();
     defer g.release(held);
@@ -1918,12 +1943,13 @@ fn objectOf(v: *Volume, ino: u64) ?*filemap.FileObject {
     return null;
 }
 
-/// The object of the file inode `ino` of `v`, held once for the caller:
-/// the one there is, or a new one, which the volume keeps
+/// The object of the file the open file `of` is of, held once for the
+/// caller: the one there is, or a new one, which the volume keeps
 /// (`FileObject.cached`). `error.IsDirectory` for what is not a file.
 /// `tree` shared and `objects_lock` held (one is made at a time, so two
 /// are never made for one inode).
-noinline fn objectFor(v: *Volume, ino: u64) vfs.Error!*filemap.FileObject {
+noinline fn objectFor(v: *Volume, of: *const File) vfs.Error!*filemap.FileObject {
+    const ino = of.ino;
     if (objectOf(v, ino)) |fo| return fo;
     if (v.vol.isFailed()) return error.Io;
     var i: myfs.Inode = undefined;
@@ -1939,6 +1965,10 @@ noinline fn objectFor(v: *Volume, ino: u64) vfs.Error!*filemap.FileObject {
         return error.NoSpace;
     };
     fileOf(&own).hint = hint;
+    // An orphan's object holds an orphan: made after the unlink, and
+    // mapped, its hold may be the file's last, which frees it
+    // (`release`).
+    fileOf(&own).orphan = of.orphan;
     const fo = filemap.create(&object_fs, &own, ino, i.size) orelse {
         dropNew(v, fileOf(&own));
         return error.NoSpace;
@@ -1995,7 +2025,7 @@ fn letOneGo(v: *Volume) void {
         defer g.release(held);
         var it = v.objects[chain];
         while (it) |fo| : (it = fo.next) {
-            if (fo.cached and !fo.mapped and fo.refs.load(.acquire) == 1) {
+            if (fo.cached and !fo.mapped and filemap.holds(fo) == 1) {
                 uncache(fo);
                 return;
             }
@@ -2044,7 +2074,7 @@ fn mapObject(node: *const vfs.Node) vfs.Error!vfs.Node {
     defer readEnd(v);
     v.objects_lock.lock();
     defer v.objects_lock.unlock();
-    const fo = objectFor(v, f.ino) catch |e| return if (e == error.IsDirectory) error.Invalid else e;
+    const fo = objectFor(v, f) catch |e| return if (e == error.IsDirectory) error.Invalid else e;
     {
         const g = objectGroup(v, f.ino);
         const held = g.acquire();
@@ -2350,7 +2380,7 @@ fn objectThrough(v: *Volume, f: *File) vfs.Error!*filemap.FileObject {
     defer v.objects_lock.unlock();
     if (f.through) |fo| return fo;
     // (The hold `objectFor` gives is the open file's from here on.)
-    const fo = try objectFor(v, f.ino);
+    const fo = try objectFor(v, f);
     {
         const errors = errorsSeen(v, fo);
         const held = f.lock.acquire();
@@ -2639,26 +2669,12 @@ fn release(node: *const vfs.Node) void {
     {
         readBegin(v);
         defer readEnd(v);
-        // Its hold on the object it read and wrote through, before the
-        // volume looks whether the file is still open (`isOpen` takes an
-        // object that only the volume keeps for no holder). Kept by the
-        // volume again first if it was not (an unmount that found the
-        // volume busy has let its holds go): then this hold is never the
-        // object's last, which would go by the releaser, some time later,
-        // and an orphan's room would not be back when its last descriptor
-        // is closed.
-        if (f.through) |fo| {
-            {
-                const g = objectGroup(v, f.ino);
-                const held = g.acquire();
-                defer g.release(held);
-                if (!fo.cached) {
-                    filemap.get(fo);
-                    @atomicStore(bool, &fo.cached, true, .release);
-                }
-            }
-            filemap.put(fo);
-        }
+        // Its hold on the object it read and wrote through. If that is
+        // the object's last (an orphan's pages are not kept), it goes by
+        // the releaser, some time later; the orphan is freed below all
+        // the same: a hold that is the releaser's keeps no file
+        // (`keepsFile`).
+        if (f.through) |fo| filemap.put(fo);
         const g = fileGroup(v, f.ino);
         const held = g.acquire();
         defer g.release(held);
@@ -2677,7 +2693,14 @@ fn release(node: *const vfs.Node) void {
 noinline fn freeOrphan(v: *Volume, ino: u64) void {
     changeBegin(v);
     defer changeEnd(v);
-    if (isOpen(v, ino)) return;
+    if (isOpen(v, ino)) {
+        // Another descriptor has it, or a mapping. Its pages are not
+        // kept meanwhile (those of an object made since the unlink
+        // are): the last holder to go frees it, a mapping through the
+        // releaser.
+        unkeep(v, ino);
+        return;
+    }
     if (!(v.vol.isOrphan(ino) catch false)) return;
     setNow(v);
     if (v.vol.releaseOrphan(ino)) {

@@ -3868,6 +3868,14 @@ fn myfsCrashOrphans() TestError!void {
     try expectChecks("myfs orphans of a crash", myfs_cases.onThread(myfs_cases.crashOrphans));
 }
 
+/// A file unlinked while open gives its room back at its last close
+/// (`myfs_cases.roomAtClose`).
+fn myfsRoomAtClose() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("myfs room at the last close", myfs_cases.onThread(myfs_cases.roomAtClose));
+}
+
 /// A disk that fails: the error sticks, to every `fsync`, and the last
 /// commit is what mounts again.
 fn myfsFailing() TestError!void {
@@ -4954,6 +4962,7 @@ fn runCases() noreturn {
         .{ .name = "myfs: a file that is read has its pages in the cache: read once, not kept twice, written through, cut, removed", .func = myfsCachedReads },
         .{ .name = "myfs: the committer commits after its time and when much is waiting", .func = myfsCommitter },
         .{ .name = "myfs: files left open and nameless by a crash are freed by the next mount, read cold, on the committer's stack", .func = myfsCrashOrphans },
+        .{ .name = "myfs: files unlinked while open give their room back at the last close, to statfs and to a write, whether the descriptor only looked the file up or read it", .func = myfsRoomAtClose },
         .{ .name = "myfs: a failing disk: the error sticks to every fsync, and the last commit mounts again", .func = myfsFailing },
         .{ .name = "myfs: a write goes into the file's pages only: size and time before write-back, ENOSPC to the write that fills the volume, errors told at close", .func = myfsDelayed },
         .{ .name = "myfs: four threads on several CPUs, in directories of their own and one they share", .func = myfsParallel },
