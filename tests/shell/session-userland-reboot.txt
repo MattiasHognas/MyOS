@@ -1,7 +1,12 @@
 # Typed in the "userland" scenario's second boot (scripts/test-qemu.sh),
-# on the disk the first boot left: the tree `userland install debian`
-# unpacked is still there, through its link of merged /usr too.
-cat /var/lib/myos/userlands/debian/usr/share/userland-test/beta
-cat /var/lib/myos/userlands/debian/bin/alpha-tool
+# on the disk the first boot left, where the test kernel gave the tree
+# `userland install debian` unpacked the name a removal gives it before
+# it deletes (`debian.removing`: the kernel's scenario "userland_cut", a
+# removal the power cut off there): `init` had the removal finished
+# before this shell, so neither name is there, and the file in /root is.
+ls /var/lib/myos/userlands/debian
+ls /var/lib/myos/userlands/debian.removing
+ls /var/lib/myos
+cat /root/kept-file
 exit 0
 exit 0

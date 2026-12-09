@@ -4273,11 +4273,32 @@ fn missingFile() TestError!void {
 /// `/root` can be written, and the session puts variables in
 /// `/etc/environment` and `/root/.profile` for the second shell to have.
 fn scenarioShell() noreturn {
+    shellOnTestDisk(false);
+}
+
+/// Integration-test scenario "userland_cut": "shell" on the disk the
+/// "userland" scenario's first boot left, as after a removal of the
+/// userland's tree that the power cut off once the tree had its other
+/// name and before anything of it was deleted (`userland remove debian`,
+/// `app/bin/userland.zig`): the tree renamed to `debian.removing` here,
+/// before `init` starts, which has the removal finished before the
+/// shell.
+fn scenarioUserlandCut() noreturn {
+    shellOnTestDisk(true);
+}
+
+fn shellOnTestDisk(cut_removal: bool) noreturn {
     {
         const irq = helpers.enableInterrupts();
         defer helpers.restoreInterrupts(irq);
         if (!root.kernel.fs.sysdisk.use("state=LABEL=four").state)
             panicFmt("shell scenario: the test disk's state partition cannot be laid over the root", .{});
+        if (cut_removal) {
+            const tree = root.kernel.fs.sysdisk.USERLANDS ++ "/debian";
+            root.kernel.vfs.rename(tree, tree ++ ".removing") catch |e|
+                panicFmt("userland_cut scenario: {s}: {s}", .{ tree, @errorName(e) });
+            serial.puts("MYOS_USERLAND_CUT\n");
+        }
     }
     _ = helpers.setOthersParked(false);
     const init = process.spawnPath(root.init_path, .{ .argv = &.{ "init", "--restarts", "1" } }) catch |e|
@@ -4349,8 +4370,11 @@ fn addressFromDhcp(tries: usize, ms: u64) bool {
 /// without a seed, both with the network: the first as "seed_plain" but
 /// for the link, which `userland install debian` makes itself; the
 /// second with the same command line, where the link it made has the
-/// tree laid over the root. `init` starts the shell once, and its status
-/// ends the run.
+/// tree laid over the root. "userland_install" is also the boot after
+/// `userland remove debian` was asked under that Debian: the link names
+/// a tree marked to be removed, which is not laid over the root (the
+/// check below that no userland is), and `init` has it removed before
+/// the shell. `init` starts the shell once, and its status ends the run.
 const SeedBoot = enum { first, plain, linked, apt, install, installed };
 
 fn scenarioSeed(boot: SeedBoot) noreturn {
@@ -4773,6 +4797,7 @@ noinline fn pickScenario() void {
     if (std.mem.eql(u8, scenario, "sleep_with_lock")) scenarioSleepWithLock();
     if (std.mem.eql(u8, scenario, "shell")) scenarioShell();
     if (std.mem.eql(u8, scenario, "userland")) scenarioUserland();
+    if (std.mem.eql(u8, scenario, "userland_cut")) scenarioUserlandCut();
     if (std.mem.eql(u8, scenario, "seed")) scenarioSeed(.first);
     if (std.mem.eql(u8, scenario, "seed_plain")) scenarioSeed(.plain);
     if (std.mem.eql(u8, scenario, "seed_linked")) scenarioSeed(.linked);

@@ -111,6 +111,37 @@ A decision that is changed is changed here too, with the date and why.
     `chroot`, with `/proc`, `/sys`, `/dev` and `/dev/pts` mounted
     there while it does: four of the mount table's 24, given back at
     the end.
+  - A userland is removed from MyOS's own root, and asked for under
+    the userland it is done at the next boot (decided 2026-12-09,
+    with PROG-20): `userland remove debian` at MyOS's prompt takes
+    the link away and deletes the tree there and then. Under Debian
+    it writes a mark in the tree (`/var/lib/myos/userland.remove`),
+    the kernel does not lay a tree with that mark over the root, and
+    `init` has the tree removed before the first prompt of that boot,
+    which is MyOS's own. I chose this over a way to reach the
+    volume's root from under the tree (the volume mounted a second
+    time, or its `/var/lib/myos` mounted over the tree's as `/root`
+    and `/home` are) because that way does only half of it: the link
+    could be removed from under Debian, but the tree is the root
+    every running program has its files in, so it cannot be deleted
+    until a boot without it, and the removal would need the next
+    boot all the same, with something to remember it by. With the
+    mark there is one way a removal is done, and it is always done
+    where the tree is a directory nothing runs from; the tree stays
+    out of sight of what runs in it (a volume reached from inside
+    shows the tree within itself, to `find` and to a mistaken `rm`);
+    and until the restart nothing has changed, so deleting the mark
+    takes the request back. What it costs: the kernel reads one more
+    name on the volume at boot, and a file a program of user 0
+    writes in the tree has Debian deleted at the next boot (user 0
+    can delete it as it is). The mark counts only for the tree the
+    volume's link names: one the command line names (`userland=`) is
+    made again at every boot, so the command refuses there. The
+    order of a removal is the link first, then the tree under
+    another name (`debian.removing`), then its files: whatever cuts
+    it off, the next boot is never into a tree half deleted, an
+    install never goes on from one, and the same command (or `init`
+    at the next boot) finishes it.
 - **Version 0.2 once MyOS installs onto a disk and Debian's packages
   install and run** (decided 2026-12-08, the install onto a disk and
   from the prompt added the same day): the ISO (PROG-10) boots with an

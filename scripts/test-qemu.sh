@@ -86,21 +86,30 @@
 #          restart, with what was installed there (session-apt-reboot.txt).
 #          With KVM where /dev/kvm can be used. MYOS_APT_TIMEOUT is a
 #          boot's limit in seconds (1800). Skipped where there is no seed
-#   userland  `userland install debian` at MyOS's own prompt, against a
-#          copy of an archive the host serves (net-peer --serve). Two
-#          boots on the test disk with three tiny packages: a wrong
-#          checksum refused, the right list fetched and unpacked, and
-#          the step that needs Debian's dpkg failing as it must without
-#          one (session-userland.txt, session-userland-reboot.txt). With
-#          a seed, two more on an empty state volume of 1 GiB, with the
-#          seed's packages made into .deb files again (tools/seed-debs):
-#          the install cut off inside dpkg and gone on with, to the
-#          volume's link (session-userland-dpkg.txt); then the boot the
-#          link makes Debian's, with dpkg's database whole and one more
-#          package installed by apt (session-userland-debian.txt). With
-#          KVM for those two where /dev/kvm can be used
-#          (MYOS_USERLAND_CPU=max: the emulator; MYOS_USERLAND_TIMEOUT:
-#          a boot's limit in seconds, 600)
+#   userland  `userland install debian` and `userland remove debian` at
+#          MyOS's own prompt, against a copy of an archive the host
+#          serves (net-peer --serve). Two boots on the test disk with
+#          three tiny packages: a wrong checksum refused, the right list
+#          fetched and unpacked, and the step that needs Debian's dpkg
+#          failing as it must without one; the tree removed (asked: n,
+#          then y) and installed again (session-userland.txt); then a
+#          boot where the tree has the name of one whose removal was cut
+#          off, which init has finished (session-userland-reboot.txt).
+#          With a seed, three more on an empty state volume of 1 GiB,
+#          with the seed's packages made into .deb files again
+#          (tools/seed-debs): the install cut off inside dpkg and gone
+#          on with, to the volume's link (session-userland-dpkg.txt);
+#          then the boot the link makes Debian's, with dpkg's database
+#          whole and one more package installed by apt, where Debian is
+#          marked to be removed (session-userland-debian.txt); then the
+#          boot that removes it, MyOS's own again with the volume's room
+#          back, and installs anew (session-userland-removed.txt): the
+#          three tiny packages, or with KVM all of Debian and a sixth
+#          boot into it (session-userland-again.txt;
+#          MYOS_USERLAND_AGAIN=full or =tiny asks for either). With KVM
+#          for those where /dev/kvm can be used (MYOS_USERLAND_CPU=max:
+#          the emulator; MYOS_USERLAND_TIMEOUT: a boot's limit in
+#          seconds, 600)
 #   debian  Debian installed from the prompt as a person does it, from
 #          Debian's own archive: run only when named (CI does not run
 #          it). Two boots on one empty state volume, the image without
@@ -1018,12 +1027,12 @@ boot_scenario() {
             sed "s/@PORT@/$(tr -d '\n' <"$port_file")/g" tests/shell/session-userland.txt >"$out/userland/session.txt"
             boot userland max 2 userland "$out/userland/session.txt"
             echo "$status" >"$out/userland/first-status"
-            boot userland_reboot max 2 shell tests/shell/session-userland-reboot.txt "$out/userland/disk.img"
+            boot userland_reboot max 2 userland_cut tests/shell/session-userland-reboot.txt "$out/userland/disk.img"
             # With a seed: its packages, made into .deb files again
             # (`make_seed_archive`), on an empty state volume of 1 GiB as
             # the seed scenario's, the image without a seed: installed by
             # Debian's own dpkg in the tree; then a boot into it.
-            rm -rf "$out/userland/dpkg-status" "$out/userland_dpkg" "$out/userland_debian"
+            rm -rf "$out/userland/dpkg-status" "$out/userland/debian-status" "$out/userland/removed-status" "$out/userland/again" "$out/userland_dpkg" "$out/userland_debian" "$out/userland_removed" "$out/userland_again"
             if [[ -f "$served/seed.list" ]]; then
                 mem=1G
                 # (The limits are well under the 30 minutes CI gives a job: a
@@ -1045,6 +1054,29 @@ boot_scenario() {
                 echo "$status" >"$out/userland/dpkg-status"
                 sed "s/@PORT@/$(tr -d '\n' <"$port_file")/g" tests/shell/session-userland-debian.txt >"$out/userland/session-debian.txt"
                 boot userland_debian "$dpkg_cpu" 2 userland_installed "$out/userland/session-debian.txt" "$out/userland/state.img"
+                echo "$status" >"$out/userland/debian-status"
+                # The fifth: on the disk the fourth left, where Debian
+                # was marked to be removed: MyOS's own root, the tree
+                # deleted before the prompt, and an install anew. With
+                # KVM that install is the whole of Debian again, and a
+                # sixth boot goes into it; under the emulator, where it
+                # is minutes, it is the three tiny packages (which shows
+                # that a new tree is begun), and there is no sixth
+                # (MYOS_USERLAND_AGAIN=full or =tiny asks for either).
+                local again="${MYOS_USERLAND_AGAIN:-}"
+                if [[ -z "$again" ]]; then
+                    again=tiny
+                    [[ "$dpkg_cpu" == host ]] && again=full
+                fi
+                echo "$again" >"$out/userland/again"
+                local again_list=good.list
+                [[ "$again" == full ]] && again_list=seed.list
+                sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" -e "s/@LIST@/$again_list/g" tests/shell/session-userland-removed.txt >"$out/userland/session-removed.txt"
+                boot userland_removed "$dpkg_cpu" 2 userland_install "$out/userland/session-removed.txt" "$out/userland/state.img"
+                if [[ "$again" == full ]]; then
+                    echo "$status" >"$out/userland/removed-status"
+                    boot userland_again "$dpkg_cpu" 2 userland_installed tests/shell/session-userland-again.txt "$out/userland/state.img"
+                fi
             fi
             kill "$serve_pid" 2>/dev/null || true
             wait "$serve_pid" 2>/dev/null || true
@@ -1586,21 +1618,66 @@ run_scenario() {
             expect_line '^userland: 0 packages fetched \(0 KiB\) in [0-9.]+ s, 3 in the cache already$'
             expect_line '^userland: the tree was unpacked before \(it has var/lib/dpkg/status\), and is dpkg.s since: not unpacked again$'
             expect_line '^again-status 1$'
-            if (($(grep -c '^userland: unpacked 3 packages' "$log") != 1)); then fail "the tree was unpacked a second time"; fi
+            # `userland remove debian`: said what goes and what stays,
+            # and asked; "n" does nothing and the tree is there (its
+            # file read: the second "amd64"); "y" deletes it, with the
+            # room it took back on the volume, and the file in /root is
+            # as it was; then there is nothing to remove.
+            (($(grep -c "^userland: this deletes Debian's tree, /var/lib/myos/userlands/debian, with everything in it: .* What stays: /root and /home, which are the volume's own, and MyOS's own files\.$" "$log") == 2)) || fail "userland remove did not say twice what it deletes and what stays"
+            if grep -q '/var/lib/myos/userland, which names it the userland, is removed' "$log"; then fail "userland remove spoke of a link where there was none"; fi
+            expect_line '^Delete it\? \[y/N\] n$'
+            expect_line '^userland: nothing was done$'
+            expect_line '^declined-status 1$'
+            (($(grep -c '^amd64$' "$log") == 2)) || fail "the tree was not whole after the removal that was answered with n"
+            expect_line '^Delete it\? \[y/N\] y$'
+            # (3 packages and the lock in the cache, 6 files of theirs,
+            # dpkg's 3; the directories with merged /usr's links among
+            # the files.)
+            expect_line "^userland: Debian's tree is deleted: [0-9]+ files and links, [0-9]+ directories, in [0-9.]+ s$"
+            expect_line '^userland: the volume has [0-9]+ KiB free, [1-9][0-9]* KiB more than before$'
+            expect_line '^userland: Debian is removed\. /root, /home and MyOS.s own files are as they were; '
+            expect_line '^removed-status 0$'
+            expect_line "^ls: cannot access '/var/lib/myos/userlands/debian': No such file or directory$"
+            expect_line "^ls: cannot access '/var/lib/myos/userlands/debian.removing': No such file or directory$"
+            expect_line '^not-the-trees$'
+            expect_line '^userland: there is no Debian here \(/var/lib/myos/userlands/debian is not there\): nothing to remove$'
+            expect_line '^gone-status 0$'
+            # The install again: a new tree, all three fetched and
+            # unpacked (nothing was left in a cache, no tree "unpacked
+            # before").
+            expect_line '^userland: 3 packages fetched \([0-9]+ KiB\) in [0-9.]+ s, 0 in the cache already$'
+            expect_line '^anew-status 1$'
+            (($(grep -c '^gamma from the archive$' "$log") == 2)) || fail "the tree installed after the removal has no file of gamma's"
+            if (($(grep -c '^userland: unpacked 3 packages' "$log") != 2)); then fail "the tree was not unpacked twice: once, and once more after it was removed"; fi
+            if (($(grep -c '^userland: the tree was unpacked before ' "$log") != 1)); then fail "the install after the removal found a tree unpacked before"; fi
             if grep -q '^userland: .*: \(no connection\|nothing came\|the connection\)' "$log"; then fail "a fetch failed on the way: $(grep '^userland: ' "$log" | head -5 | tr '\n' ' ')"; fi
             # What the host served, each through the redirect: the three
             # packages, and gamma once more after it was refused; nothing
-            # in the third run.
-            local serve_log="$out/userland/serve.log"
-            (($(grep -c '^serve: 302 /pool/[a-z]*_1\.0_amd64\.deb ' "$serve_log" 2>/dev/null) == 4)) || fail "the host did not redirect four fetches of the three packages ($serve_log: $(grep -a '_1\.0_amd64' "$serve_log" 2>/dev/null | tr '\n' ';'))"
+            # in the third run; the three again after the removal, and a
+            # third time where the fifth boot installs them.
+            local serve_log="$out/userland/serve.log" tiny_installs=2 tiny_deleted
+            tiny_deleted=$(grep -m1 -o "[0-9]* files and links, [0-9]* directories" "$log")
+            [[ "$(cat "$out/userland/again" 2>/dev/null)" == tiny ]] && tiny_installs=3
+            (($(grep -c '^serve: 302 /pool/[a-z]*_1\.0_amd64\.deb ' "$serve_log" 2>/dev/null) == 1 + 3 * tiny_installs)) || fail "the host did not redirect $((1 + 3 * tiny_installs)) fetches of the three packages ($serve_log: $(grep -a '_1\.0_amd64' "$serve_log" 2>/dev/null | tr '\n' ';'))"
             # (alpha is served once more, without a redirect, where the
             # fourth boot fetches it for apt.)
-            (($(grep -c '^serve: 200 /file/\(beta\|gamma\)_1\.0_amd64\.deb ' "$serve_log" 2>/dev/null) == 3)) || fail "the host did not serve beta once and gamma twice ($serve_log)"
+            (($(grep -c '^serve: 200 /file/\(beta\|gamma\)_1\.0_amd64\.deb ' "$serve_log" 2>/dev/null) == 1 + 2 * tiny_installs)) || fail "the host did not serve beta $tiny_installs times and gamma once more ($serve_log)"
             grep -q '^serve: 200 /file/alpha_1\.0_amd64\.deb ' "$serve_log" 2>/dev/null || fail "the host did not serve alpha ($serve_log)"
-            # The second boot: the tree is still there.
+            # The second boot, where the test kernel gave the tree the
+            # name of one whose removal was cut off: it was there (the
+            # rename), `init` had the removal finished before the shell
+            # (every file of the tree counted: it was whole after the
+            # restart), and what is not the tree's is as it was.
             log="$out/userland_reboot/serial-clean.log"
-            expect_line '^beta from the archive$'
-            expect_line '^echo alpha$'
+            expect_line '^MYOS_USERLAND_CUT$'
+            expect_line '^userland: a removal of Debian.s tree was begun before and not finished \(/var/lib/myos/userlands/debian\.removing is there\): going on with it$'
+            expect_line "^userland: Debian's tree is deleted: $tiny_deleted, in [0-9.]+ s\$"
+            expect_line '^userland: the volume has [0-9]+ KiB free, [1-9][0-9]* KiB more than before$'
+            expect_line "^ls: cannot access '/var/lib/myos/userlands/debian': No such file or directory$"
+            expect_line "^ls: cannot access '/var/lib/myos/userlands/debian.removing': No such file or directory$"
+            expect_line '^userlands$'
+            expect_line '^not-the-trees$'
+            if grep -q '^init: .* remove --pending ended with status' "$log"; then fail "the removal init had finished failed: $(grep -a -m1 '^init: .* remove --pending' "$log")"; fi
             expect_line '^MYOS_SHELL_DONE status=0$'
             if ! fsck_myfs "$out/userland/disk.img" "$out/userland/fsck.txt"; then
                 fail "fsck-myfs found the state volume damaged: $(head -5 "$out/userland/fsck.txt" | tr '\n' ' ')"
@@ -1639,8 +1716,12 @@ run_scenario() {
             if grep -q 'subprocess was interrupted' "$log"; then fail "dpkg saw the Ctrl+C itself (a script of it was interrupted)"; fi
             expect_line "^ls: cannot access '/var/lib/myos/userlands/debian/usr/sbin/start-stop-daemon.REAL': No such file or directory$"
             # A second one beside one that runs: refused, nothing done.
-            expect_line '^userland: another `userland install` \(or an apt\) works in this tree now: '
+            # And a removal beside it: refused as well, nothing deleted
+            # (the install goes on to its end below).
+            (($(grep -c '^userland: another `userland` (or an apt) works in this tree now: ' "$log") == 2)) || fail "an install and a removal beside an install that runs were not both refused"
             expect_line '^beside-status 1$'
+            expect_line '^remove-beside-status 1$'
+            if grep -q "^userland: Debian's tree is deleted" "$log"; then fail "a removal beside an install that runs deleted the tree"; fi
             expect_line '^userlands$'
             if grep -q '^userland$' "$log"; then fail "the link was there after the run that was cut off"; fi
             expect_line "^userland: 0 packages fetched \(0 KiB\) in [0-9.]+ s, $seed_packages in the cache already$"
@@ -1674,9 +1755,100 @@ run_scenario() {
             expect_line '^Status: install ok installed$'
             expect_line '^userland: Debian is the userland here already '
             expect_line '^userland=1$'
+            # `userland remove debian` under Debian: asked, and with "n"
+            # nothing marked; with --yes the mark written in the tree,
+            # nothing else changed (dpkg's audit after it); once more,
+            # marked already.
+            expect_line '^userland: Debian is the userland that runs now, so it is removed at the next boot: '
+            expect_line '^Delete it\? \[y/N\] n$'
+            expect_line '^declined=1$'
+            (($(grep -c "^ls: cannot access '/var/lib/myos/userland.remove': No such file or directory$" "$log") == 1)) || fail "the tree was marked to be removed after the answer n"
+            expect_line '^userland: Debian is marked to be removed \(/var/lib/myos/userland\.remove\)\. Nothing has changed yet: '
+            expect_line '^marked=0$'
+            expect_line '^/var/lib/myos/userland\.remove$'
+            expect_line '^userland: Debian is marked to be removed already '
+            expect_line '^marked-again=0$'
             expect_line '^audit-after=0$'
             expect_line '^MYOS_SEED_DONE status=0 held=0$'
             expect_stack_held "in the boot into the installed Debian"
+            local userland_debian again
+            userland_debian=$(cat "$out/userland/debian-status" 2>/dev/null || echo none)
+            [[ "$userland_debian" == 1 ]] || fail "the boot into the installed Debian ended with QEMU exit status $userland_debian, expected 1"
+            again=$(cat "$out/userland/again" 2>/dev/null || echo none)
+            # The fifth: the marked tree not laid over the root, and
+            # removed before the prompt, which is MyOS's own; the link
+            # and the tree gone, Debian's files with them, the rest as
+            # it was; the volume's room back.
+            log="$out/userland_removed/serial-clean.log"
+            expect_line '^info\(boot\): the userland debian is marked to be removed \(/var/lib/myos/userland\.remove in its tree\); the volume.s root is laid over the image$'
+            expect_line "^info\(boot\): [a-z0-9]+: the system's state, over the whole tree$"
+            if grep -q 'the userland debian (/var/lib/myos/userlands/debian), over the whole tree' "$log"; then fail "a tree marked to be removed was laid over the root"; fi
+            expect_line "^userland: Debian's tree was marked to be removed before this boot "
+            expect_line "^userland: Debian's tree is deleted: [0-9]{4,} files and links, [0-9]{3,} directories, in [0-9.]+ s$"
+            expect_line '^userland: Debian is removed\. '
+            if grep -q '^init: .* remove --pending ended with status' "$log"; then fail "the removal at boot failed: $(grep -a -m1 '^init: .* remove --pending' "$log")"; fi
+            expect_line '^userlands$'
+            if grep -q '^userland$' "$log"; then fail "the link was there after the removal"; fi
+            expect_line "^ls: cannot access '/var/lib/myos/userlands/debian': No such file or directory$"
+            expect_line "^ls: cannot access '/var/lib/myos/userlands/debian.removing': No such file or directory$"
+            expect_line "^ls: cannot access '/usr/bin/dpkg': No such file or directory$"
+            expect_line "^ls: cannot access '/etc/apt': No such file or directory$"
+            expect_line "^ls: cannot access '/etc/debian-own-file': No such file or directory$"
+            expect_line '^not-the-trees$'
+            expect_line '^written-under-debian$'
+            expect_line '^myos-own$'
+            expect_line '^userland: there is no Debian here \(/var/lib/myos/userlands/debian is not there\): nothing to remove$'
+            expect_line '^nothing-status 0$'
+            # The room: what the empty volume had before the first
+            # install (the third boot said it), what the removal said
+            # it has now, and how much of that came back with it. The
+            # tree was 108 MiB; what the volume keeps is the files in
+            # /root and /etc and its own directories.
+            local free_empty free_now free_back
+            free_empty=$(sed -n 's/^userland: the volume has \([0-9]*\) KiB free$/\1/p' "$out/userland_dpkg/serial-clean.log" | head -1)
+            free_now=$(sed -n 's/^userland: the volume has \([0-9]*\) KiB free, [0-9]* KiB more than before$/\1/p' "$log" | head -1)
+            free_back=$(sed -n 's/^userland: the volume has [0-9]* KiB free, \([0-9]*\) KiB more than before$/\1/p' "$log" | head -1)
+            if [[ -z "$free_empty" || -z "$free_now" || -z "$free_back" ]]; then
+                fail "the volume's free room was not said before the first install and after the removal (empty: '$free_empty', now: '$free_now', back: '$free_back')"
+            else
+                ((free_back >= 64 * 1024)) || fail "the removal gave $free_back KiB back, less than 64 MiB of a tree of 108"
+                ((free_now + 1024 >= free_empty)) || fail "after the removal the volume has $free_now KiB free, more than 1 MiB less than the $free_empty KiB it had empty"
+            fi
+            if [[ "$again" == full ]]; then
+                # All of Debian again, as the first time; and the boot
+                # into it.
+                local userland_removed
+                userland_removed=$(cat "$out/userland/removed-status" 2>/dev/null || echo none)
+                [[ "$userland_removed" == 1 ]] || fail "the boot after the removal ended with QEMU exit status $userland_removed, expected 1"
+                expect_line "^userland: $seed_packages packages fetched \([0-9]+ KiB\) in [0-9.]+ s, 0 in the cache already$"
+                expect_line "^userland: unpacked $seed_packages packages: "
+                expect_userland_dpkg "$seed_packages"
+                expect_line "^userland: Debian is installed: $seed_packages packages, by its own dpkg, in /var/lib/myos/userlands/debian\. It is the userland from the next boot on "
+                expect_line '^anew-status 0$'
+                expect_line '^l +\+16 userland -> userlands/debian$'
+                expect_line '^MYOS_SEED_DONE status=0 held=0$'
+                expect_stack_held "in the boot after the removal"
+                log="$out/userland_again/serial-clean.log"
+                expect_line '^info\(boot\): [a-z0-9]+: the userland debian \(/var/lib/myos/userlands/debian\), over the whole tree$'
+                expect_line '^dash$'
+                expect_line '^audit=0$'
+                expect_line "^installed-packages $seed_packages of $seed_packages$"
+                expect_line "^ls: cannot access '/var/lib/myos/userland.remove': No such file or directory$"
+                expect_line '^not-the-trees$'
+                expect_line '^MYOS_SEED_DONE status=0 held=0$'
+                expect_stack_held "in the boot into Debian installed again"
+            else
+                # The three tiny packages: a new tree, begun from
+                # nothing (all three fetched, none in a cache, unpacked),
+                # which has no dpkg to install them with.
+                expect_line '^userland: 3 packages fetched \([0-9]+ KiB\) in [0-9.]+ s, 0 in the cache already$'
+                expect_line '^userland: unpacked 3 packages: 6 files '
+                expect_line '^userland: the tree has no usr/bin/dpkg to install its packages with'
+                expect_line '^anew-status 1$'
+                if grep -q ' userland -> ' "$log"; then fail "the tree of three packages was made the userland"; fi
+                expect_line '^MYOS_SEED_DONE status=0 held=0$'
+                expect_stack_held "in the boot after the removal"
+            fi
             if ! zig-out/bin/fsck-myfs --offset "$seed_myfs_offset" --length "$seed_myfs_length" "$out/userland/state.img" >"$out/userland/fsck-state.txt" 2>&1; then
                 fail "fsck-myfs found the state volume damaged after the install: $(head -5 "$out/userland/fsck-state.txt" | tr '\n' ' ')"
             fi

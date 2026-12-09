@@ -84,6 +84,50 @@
 //! when one failed (said why, and what is left), when another works in
 //! the tree and under Debian itself, 2 for wrong arguments, 128 and the
 //! signal's number when step 3 was cut off (130 for Ctrl+C).
+//!
+//! `userland remove debian` takes the tree away again: the volume's link
+//! removed, the tree deleted, the room it took back on the volume.
+//! Everything else on the volume stays: `/root` and `/home` are the
+//! volume's own, and so is what MyOS itself wrote. It says what it will
+//! delete and asks first (`--yes`: no question, for a script). Always
+//! done from MyOS's own root, where the tree is a directory nothing runs
+//! from (`remove`):
+//!
+//! 1. The tree's lock taken, as an install takes it (`lockTree`): a
+//!    removal beside an install, an apt in the tree or another removal
+//!    is refused. The question. What an install that was killed left
+//!    mounted in the tree is taken away.
+//! 2. The link removed, if it names the tree: from here on the next boot
+//!    is MyOS's own.
+//! 3. The tree renamed to `debian.removing` beside it: from here on
+//!    there is no Debian tree, and an install would begin a new one (it
+//!    is refused until the removal is done, so the room is there).
+//! 4. Everything in it deleted (never through a link, never into
+//!    something mounted there), the lock's file and its directories
+//!    last, then the directory itself; the volume's free room said, and
+//!    how much of it came back.
+//!
+//! Cut off (Ctrl+C, the power), it leaves one of three things, and the
+//! same command finishes each: the tree without its link (as an install
+//! leaves it before its last step: asked again, done from step 2), or
+//! `debian.removing` (not asked again: gone on from step 4), or nothing.
+//!
+//! Under Debian itself (the tree laid over the root: the volume's own
+//! root, with the link, is not seen, and a root cannot be deleted under
+//! what runs from it) the removal is for the next boot: the question,
+//! then the mark `/var/lib/myos/userland.remove` written in the tree
+//! (`markForRemoval`). The kernel does not lay a tree over the root that
+//! has it (`src/kernel/fs/sysdisk.zig`), so the next boot is MyOS's own,
+//! and `init` runs `userland remove --pending` before the first shell,
+//! which does the steps above without a question (it was asked), and
+//! also finishes a `debian.removing` a cut left. Until the restart
+//! nothing has changed, and deleting the mark keeps Debian. Not where
+//! the command line names the userland (`userland=`): it would be made
+//! again, empty, at every boot.
+//!
+//! Its exit status: 0 when the tree is gone (or was not there), or is
+//! marked; 1 when the answer was no, when another works in the tree, or
+//! something could not be deleted (said, and a second run goes on).
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -92,7 +136,9 @@ const untar = @import("untar");
 const deb = @import("deb");
 const http = @import("http_get");
 
-const USAGE = "usage: userland install debian [--archive URL] [--list FILE] [--root DIR]\n";
+const USAGE =
+    "usage: userland install debian [--archive URL] [--list FILE] [--root DIR]\n" ++
+    "       userland remove debian [--yes] [--root DIR]\n";
 const DEFAULT_ROOT = "/var/lib/myos/userlands/debian";
 const ARCHIVES = "var/cache/apt/archives";
 const PARTIAL = ARCHIVES ++ "/partial";
@@ -129,19 +175,29 @@ const Args = struct {
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     const argv = init.args.vector;
-    if (argv.len < 3 or !u.eql(u.span(argv[1]), "install")) return usage();
+    if (argv.len < 3) return usage();
+    const removing = u.eql(u.span(argv[1]), "remove");
+    if (!removing and !u.eql(u.span(argv[1]), "install")) return usage();
+    // What `init` asks before the first shell: finish what was begun.
+    if (removing and argv.len == 3 and u.eql(u.span(argv[2]), "--pending"))
+        return remove(.{ .tree = DEFAULT_ROOT, .pending = true });
     if (!u.eql(u.span(argv[2]), "debian")) {
         u.print(2, "userland: '{s}' is not a userland known here (there is debian)\n", .{u.span(argv[2])});
         return 2;
     }
     var args: Args = .{};
+    var yes = false;
     var i: usize = 3;
     while (i < argv.len) : (i += 1) {
         const a = u.span(argv[i]);
+        if (removing and u.eql(a, "--yes")) {
+            yes = true;
+            continue;
+        }
         if (i + 1 == argv.len) return usage();
-        if (u.eql(a, "--archive")) {
+        if (!removing and u.eql(a, "--archive")) {
             args.archive = u.span(argv[i + 1]);
-        } else if (u.eql(a, "--list")) {
+        } else if (!removing and u.eql(a, "--list")) {
             args.list = argv[i + 1];
         } else if (u.eql(a, "--root")) {
             args.root = argv[i + 1];
@@ -154,6 +210,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         } else return usage();
         i += 1;
     }
+    if (removing) return remove(.{ .tree = args.root, .yes = yes });
     return install(args);
 }
 
@@ -194,11 +251,22 @@ fn install(args: Args) u8 {
             u.print(2, "userland: Debian is the userland here already (its dpkg is at /usr/bin/dpkg): there is nothing to install. More of Debian comes with apt.\n", .{});
             return 1;
         }
+        // Marked under Debian to be removed, and not removed yet: the
+        // kernel does not lay it over the root as it is.
+        if (exists(DEFAULT_ROOT ++ MARK)) {
+            u.print(2, "userland: Debian's tree is marked to be removed ({s} is there), and MyOS starts without it. `userland remove debian` removes it; deleting that file keeps it, and it is the userland again from the next boot on. Nothing was done here.\n", .{DEFAULT_ROOT ++ MARK});
+            return 1;
+        }
         if (linked() and linux.errno(linux.faccessat(linux.AT.FDCWD, DEFAULT_ROOT ++ "/var/lib/dpkg/status", linux.F_OK, 0)) == .SUCCESS) {
             u.print(1, "userland: Debian is installed in {s}, and {s} names it: nothing to do. It is the userland from the next boot on (`reboot`).\n", .{ DEFAULT_ROOT, LINK });
             return 0;
         }
     }
+    // A removal that was cut off: its rest holds the room a new tree needs.
+    if (removingPath(args.root)) |rest| if (isDir(rest)) {
+        u.print(2, "userland: a removal of Debian's tree was begun and not finished ({s} is there). `userland remove debian` finishes it; then install. Nothing was done here.\n", .{u.span(rest)});
+        return 1;
+    };
 
     if (!makePath(linux.AT.FDCWD, u.span(args.root))) return 1;
     const root_rc = linux.open(args.root, .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
@@ -213,6 +281,7 @@ fn install(args: Args) u8 {
     if (!lockTree(root)) return 1;
 
     u.print(1, "userland: Debian's tree in {s}: {d} packages, {d} MiB, from {s}\n", .{ u.span(args.root), count, total >> 20, archive });
+    if (freeBytes(root)) |free| u.print(1, "userland: the volume has {d} KiB free\n", .{free >> 10});
     if (!fetchAll(root, list_text, archive, count)) return 1;
     if (linux.errno(linux.faccessat(root, DPKG_STATUS, linux.F_OK, linux.AT.SYMLINK_NOFOLLOW)) == .SUCCESS) {
         u.print(1, "userland: the tree was unpacked before (it has {s}), and is dpkg's since: not unpacked again\n", .{DPKG_STATUS});
@@ -666,7 +735,7 @@ fn lockTree(root: i32) bool {
     const locked = linux.fcntl(@intCast(rc), linux.F.SETLK, @intFromPtr(&whole));
     switch (linux.errno(locked)) {
         .SUCCESS => return true,
-        .AGAIN, .ACCES => u.print(2, "userland: another `userland install` (or an apt) works in this tree now: it holds {s}. Nothing was done here; run this again when that one has ended.\n", .{TREE_LOCK}),
+        .AGAIN, .ACCES => u.print(2, "userland: another `userland` (or an apt) works in this tree now: it holds {s}. Nothing was done here; run this again when that one has ended.\n", .{TREE_LOCK}),
         else => u.complain("userland: lock", TREE_LOCK, locked),
     }
     _ = linux.close(@intCast(rc));
@@ -1106,6 +1175,413 @@ fn makeLink() bool {
         return false;
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// `userland remove debian`.
+
+/// What the tree is renamed to before it is deleted (`.removing` after
+/// its name), and the mark of a removal asked for under Debian, as it is
+/// named there and as the kernel looks for it in the tree
+/// (`sysdisk.REMOVE_MARK`).
+const REMOVING = ".removing";
+const MARK = "/var/lib/myos/userland.remove";
+
+const Removal = struct {
+    tree: [*:0]const u8,
+    yes: bool = false,
+    /// `init`'s, before the first shell: only what was asked for before
+    /// (a marked tree, the rest of a removal), and no question.
+    pending: bool = false,
+};
+
+var removing_buf: [untar.PATH_MAX + 1]u8 = undefined;
+
+/// The name a tree at `tree` has while it is deleted.
+fn removingPath(tree: [*:0]const u8) ?[*:0]const u8 {
+    return (u.bufZ(&removing_buf, "{s}" ++ REMOVING, .{std.mem.trimEnd(u8, u.span(tree), "/")}) catch return null).ptr;
+}
+
+fn exists(path: [*:0]const u8) bool {
+    var st: u.Stat = .{};
+    return linux.errno(u.sys4(.newfstatat, u.AT_FDCWD, @intFromPtr(path), @intFromPtr(&st), linux.AT.SYMLINK_NOFOLLOW)) == .SUCCESS;
+}
+
+fn isDir(path: [*:0]const u8) bool {
+    var st: u.Stat = .{};
+    return linux.errno(u.sys4(.newfstatat, u.AT_FDCWD, @intFromPtr(path), @intFromPtr(&st), linux.AT.SYMLINK_NOFOLLOW)) == .SUCCESS and u.isDir(st.mode);
+}
+
+/// `struct statfs` of x86-64 Linux.
+const Statfs = extern struct {
+    type: i64 = 0,
+    bsize: i64 = 0,
+    blocks: i64 = 0,
+    bfree: i64 = 0,
+    bavail: i64 = 0,
+    files: i64 = 0,
+    ffree: i64 = 0,
+    fsid: [2]i32 = .{ 0, 0 },
+    namelen: i64 = 0,
+    frsize: i64 = 0,
+    flags: i64 = 0,
+    spare: [4]i64 = .{ 0, 0, 0, 0 },
+};
+
+/// The free room of the filesystem `fd` is on, in bytes; null if it
+/// does not say.
+fn freeBytes(fd: i32) ?u64 {
+    var s: Statfs = .{};
+    if (linux.errno(u.sys2(.fstatfs, @intCast(fd), @intFromPtr(&s))) != .SUCCESS) return null;
+    if (s.bsize <= 0 or s.bfree < 0) return null;
+    return @as(u64, @intCast(s.bfree)) * @as(u64, @intCast(s.bsize));
+}
+
+fn openDir(path: [*:0]const u8) ?i32 {
+    const rc = linux.open(path, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) {
+        u.complain("userland", u.span(path), rc);
+        return null;
+    }
+    return @intCast(rc);
+}
+
+fn remove(r: Removal) u8 {
+    const own_place = u.eql(u.span(r.tree), DEFAULT_ROOT);
+    const rest = removingPath(r.tree) orelse return 1;
+    const have_tree = isDir(r.tree);
+    const have_rest = isDir(rest);
+    // Under Debian: its tree is the root, and nothing of the volume's own
+    // root is seen. For the next boot.
+    if (own_place and !r.pending and !have_tree and !have_rest and exists("/usr/bin/dpkg")) return markForRemoval(r.yes);
+    const is_linked = own_place and linked();
+    if (r.pending and !have_rest and !(have_tree and is_linked and exists(DEFAULT_ROOT ++ MARK))) return 0;
+    if (!have_tree and !have_rest) {
+        // The link alone: it names nothing.
+        if (is_linked and linux.errno(linux.unlink(LINK)) == .SUCCESS) {
+            linux.sync();
+            u.print(1, "userland: {s} named a tree that is not there, and is removed\n", .{LINK});
+        }
+        u.print(1, "userland: there is no Debian here ({s} is not there): nothing to remove\n", .{u.span(r.tree)});
+        return 0;
+    }
+
+    const root = openDir(if (have_tree) r.tree else rest) orelse return 1;
+    defer _ = linux.close(root);
+    // One at work in a tree at a time, an install or a removal; held
+    // until this program ends.
+    if (!makePath(root, ARCHIVES) or !lockTree(root)) return 1;
+    if (have_tree) {
+        if (r.pending) {
+            u.print(1, "userland: Debian's tree was marked to be removed before this boot ({s}): removing it\n", .{DEFAULT_ROOT ++ MARK});
+        } else if (!r.yes) {
+            u.print(1, "userland: this deletes Debian's tree, {s}, with everything in it: Debian's programs and packages, and all that was written under Debian outside /root and /home (its /etc, /var, /usr, /opt, /srv).{s} What stays: /root and /home, which are the volume's own, and MyOS's own files.\n", .{ u.span(r.tree), if (is_linked) " " ++ LINK ++ ", which names it the userland, is removed, and MyOS starts with its own prompt." else "" });
+            if (!answeredYes()) {
+                u.print(1, "userland: nothing was done\n", .{});
+                return 1;
+            }
+        }
+        if (!unmountLeft(r.tree)) return 1;
+        if (is_linked) {
+            const rc = linux.unlink(LINK);
+            if (linux.errno(rc) != .SUCCESS) {
+                u.complain("userland", LINK, rc);
+                return 1;
+            }
+            // On the disk before anything of the tree goes: a boot from
+            // here on never has a tree half deleted as its root.
+            linux.sync();
+        }
+        // The rest of an older removal in the way of the new name.
+        if (have_rest) {
+            const old = openDir(rest) orelse return 1;
+            defer _ = linux.close(old);
+            if (!deleteTree(old) or !removeDir(rest)) return stopped(rest);
+        }
+        const rc = linux.rename(r.tree, rest);
+        if (linux.errno(rc) != .SUCCESS) {
+            u.complain("userland", u.span(r.tree), rc);
+            return 1;
+        }
+    } else {
+        u.print(1, "userland: a removal of Debian's tree was begun before and not finished ({s} is there): going on with it\n", .{u.span(rest)});
+    }
+
+    // The directory the tree is in: the volume's room is asked there,
+    // before and after.
+    const beside_rc = linux.openat(root, "..", .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+    const beside: ?i32 = if (linux.errno(beside_rc) == .SUCCESS) @intCast(beside_rc) else null;
+    defer if (beside) |fd| {
+        _ = linux.close(fd);
+    };
+    linux.sync();
+    const free_before = if (beside) |fd| freeBytes(fd) else null;
+    const started = u.nowNs();
+    if (!deleteTree(root) or !removeDir(rest)) return stopped(rest);
+    linux.sync();
+    const ms = (u.nowNs() - started) / std.time.ns_per_ms;
+    u.print(1, "userland: Debian's tree is deleted: {d} files and links, {d} directories, in {d}.{d:0>3} s\n", .{ deleted.files, deleted.directories, ms / 1000, ms % 1000 });
+    const free_after = if (beside) |fd| freeBytes(fd) else null;
+    if (free_before != null and free_after != null) {
+        const back = free_after.? -| free_before.?;
+        u.print(1, "userland: the volume has {d} KiB free, {d} KiB more than before\n", .{ free_after.? >> 10, back >> 10 });
+    }
+    if (own_place) u.print(1, "userland: Debian is removed. /root, /home and MyOS's own files are as they were; `userland install debian` brings Debian in again.\n", .{});
+    return 0;
+}
+
+fn stopped(rest: [*:0]const u8) u8 {
+    u.print(2, "userland: stopped there. What is left of the tree is in {s}, and is nobody's userland. Run `userland remove debian` again to delete the rest.\n", .{u.span(rest)});
+    return 1;
+}
+
+/// The answer to the question, read from the terminal: yes only for
+/// `y` or `yes`.
+fn answeredYes() bool {
+    u.print(1, "Delete it? [y/N] ", .{});
+    var line: [64]u8 = undefined;
+    var len: usize = 0;
+    while (len < line.len) {
+        const n = linux.read(0, line[len..].ptr, 1);
+        if (linux.errno(n) == .INTR) continue;
+        if (linux.errno(n) != .SUCCESS or n == 0 or line[len] == '\n') break;
+        len += 1;
+    }
+    const answer = std.mem.trim(u8, line[0..len], " \t\r");
+    return std.ascii.eqlIgnoreCase(answer, "y") or std.ascii.eqlIgnoreCase(answer, "yes");
+}
+
+/// What an install that was killed left mounted in the tree, taken
+/// away. False, said, if something there is still in use.
+fn unmountLeft(tree: [*:0]const u8) bool {
+    if (linux.geteuid() != 0) return true;
+    for (0..TREE_MOUNTS.len) |k| {
+        const m = TREE_MOUNTS[TREE_MOUNTS.len - 1 - k];
+        const z = u.bufZ(&path_buf, "{s}/{s}", .{ u.span(tree), m.dir }) catch return false;
+        const rc = linux.umount2(z.ptr, 0);
+        switch (linux.errno(rc)) {
+            .SUCCESS => u.print(1, "userland: {s} was still mounted (an install was killed there), and is taken away\n", .{z}),
+            // Nothing mounted there, or no such directory.
+            .INVAL, .NOENT, .NOTDIR => {},
+            else => {
+                u.complain("userland: umount", z, rc);
+                u.print(2, "userland: something is still at work in the tree (a dpkg an install left running?). Nothing was deleted; run this again when it has ended.\n", .{});
+                return false;
+            },
+        }
+    }
+    return true;
+}
+
+/// What was deleted, and the device the tree is on (a directory of
+/// another one has something mounted on it).
+var deleted: struct { files: u64 = 0, directories: u64 = 0 } = .{};
+var tree_dev: u64 = 0;
+/// The path, below the tree, of what is deleted now: for what is said.
+var del_path: [untar.PATH_MAX]u8 = undefined;
+var del_len: usize = 0;
+
+/// The lock's file, by its directories: deleted last, so that the lock
+/// is there for as long as anything of the tree is.
+const KEPT = [_][*:0]const u8{ "var", "cache", "apt", "archives", "lock" };
+/// The same, each by its path in the tree, the file first.
+const KEPT_PATHS = [_][*:0]const u8{ TREE_LOCK, ARCHIVES, "var/cache/apt", "var/cache", "var" };
+
+const DT_DIR = 4;
+
+/// Everything in the directory `root` is open on, which stays, empty.
+/// False, said, if something could not be deleted.
+fn deleteTree(root: i32) bool {
+    var st: u.Stat = .{};
+    const rc = u.sys2(.fstat, @intCast(root), @intFromPtr(&st));
+    if (linux.errno(rc) != .SUCCESS) {
+        u.complain("userland", "the tree", rc);
+        return false;
+    }
+    tree_dev = st.dev;
+    del_len = 0;
+    if (!deleteIn(root, 0)) return false;
+    // The lock's file and the directories it is in: all that is left.
+    for (KEPT_PATHS, 0..) |z, i| {
+        const gone = linux.unlinkat(root, z, if (i == 0) 0 else linux.AT.REMOVEDIR);
+        if (linux.errno(gone) != .SUCCESS and linux.errno(gone) != .NOENT) {
+            u.complain("userland: cannot delete", u.span(z), gone);
+            return false;
+        }
+        if (linux.errno(gone) == .SUCCESS) {
+            if (i == 0) deleted.files += 1 else deleted.directories += 1;
+        }
+    }
+    return true;
+}
+
+/// Everything in the directory `dir` is open on but, with `kept` given,
+/// the entry `KEPT[kept]`: of that directory everything but the next
+/// one, and so on down to the lock's file. Listed from its start again
+/// after each part of the listing: it changes as entries go.
+fn deleteIn(dir: i32, kept: ?usize) bool {
+    var buf: [4096]u8 align(8) = undefined;
+    var ok = true;
+    while (true) {
+        _ = linux.lseek(dir, 0, linux.SEEK.SET);
+        const n = linux.getdents64(dir, &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS) {
+            u.complain("userland: cannot list", del_path[0..del_len], n);
+            return false;
+        }
+        if (n == 0) break;
+        var gone = false;
+        var at: usize = 0;
+        while (at < n) {
+            const reclen = std.mem.readInt(u16, buf[at + 16 ..][0..2], .little);
+            const kind = buf[at + 18];
+            const name: [*:0]const u8 = @ptrCast(buf[at + 19 ..].ptr);
+            at += reclen;
+            const text = u.span(name);
+            if (u.eql(text, ".") or u.eql(text, "..")) continue;
+            if (kept) |k| if (u.eql(text, u.span(KEPT[k]))) continue;
+            if (deleteOne(dir, name, kind)) gone = true else ok = false;
+        }
+        // Only what cannot be deleted (said), or what is kept, is left.
+        if (!gone) break;
+    }
+    if (!ok) return false;
+    const k = kept orelse return true;
+    if (k + 1 == KEPT.len) return true;
+    const rc = linux.openat(dir, KEPT[k], .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    // Not there (deleted before, in a run that was cut off), or no
+    // directory: then nothing is kept in it.
+    if (linux.errno(rc) != .SUCCESS) return true;
+    defer _ = linux.close(@intCast(rc));
+    const from = pushName(u.span(KEPT[k]));
+    defer del_len = from;
+    return deleteIn(@intCast(rc), k + 1);
+}
+
+/// `name` put after the path of what is deleted; where it ended before.
+fn pushName(name: []const u8) usize {
+    const from = del_len;
+    if (del_len + 1 + name.len <= del_path.len) {
+        if (del_len != 0) {
+            del_path[del_len] = '/';
+            del_len += 1;
+        }
+        @memcpy(del_path[del_len..][0..name.len], name);
+        del_len += name.len;
+    }
+    return from;
+}
+
+/// The entry `name` of the directory `dir` is open on, with what is in
+/// it. A symbolic link is deleted, never followed; a directory with
+/// something mounted on it is not gone into, and said.
+fn deleteOne(dir: i32, name: [*:0]const u8, kind: u8) bool {
+    const from = pushName(u.span(name));
+    defer del_len = from;
+    if (kind != DT_DIR) {
+        const rc = linux.unlinkat(dir, name, 0);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                deleted.files += 1;
+                return true;
+            },
+            .NOENT => return true,
+            // A directory after all (a listing that names no types).
+            .ISDIR, .PERM => {},
+            else => {
+                u.complain("userland: cannot delete", del_path[0..del_len], rc);
+                return false;
+            },
+        }
+    }
+    const rc = linux.openat(dir, name, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) {
+        u.complain("userland: cannot delete", del_path[0..del_len], rc);
+        return false;
+    }
+    const fd: i32 = @intCast(rc);
+    var st: u.Stat = .{};
+    const stat_rc = u.sys2(.fstat, @intCast(fd), @intFromPtr(&st));
+    const mounted = linux.errno(stat_rc) == .SUCCESS and st.dev != tree_dev;
+    const emptied = !mounted and deleteIn(fd, null);
+    _ = linux.close(fd);
+    if (mounted) {
+        u.print(2, "userland: {s} in the tree has something mounted on it, and is left as it is: take that away (`umount`) and run this again\n", .{del_path[0..del_len]});
+        return false;
+    }
+    if (!emptied) return false;
+    const gone = linux.unlinkat(dir, name, linux.AT.REMOVEDIR);
+    if (linux.errno(gone) != .SUCCESS and linux.errno(gone) != .NOENT) {
+        u.complain("userland: cannot delete", del_path[0..del_len], gone);
+        return false;
+    }
+    deleted.directories += 1;
+    return true;
+}
+
+fn removeDir(path: [*:0]const u8) bool {
+    const rc = linux.rmdir(path);
+    if (linux.errno(rc) == .SUCCESS or linux.errno(rc) == .NOENT) return true;
+    u.complain("userland: cannot delete", u.span(path), rc);
+    return false;
+}
+
+/// Whether the kernel's command line names the userland (`userland=`,
+/// before `--`): then the link is not what decides.
+fn namedOnCommandLine() bool {
+    const fd = u.open("/proc/cmdline", u.O.RDONLY | u.O.CLOEXEC, 0);
+    if (u.isErr(fd)) return false;
+    defer u.close(fd);
+    var buf: [4096]u8 = undefined;
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = u.read(fd, buf[len..]);
+        if (u.isErr(n) or n == 0) break;
+        len += n;
+    }
+    var words = std.mem.tokenizeAny(u8, buf[0..len], " \n");
+    while (words.next()) |w| {
+        if (u.eql(w, "--")) break;
+        if (std.mem.startsWith(u8, w, "userland=")) return true;
+    }
+    return false;
+}
+
+/// Asked under Debian: the removal is for the next boot. The mark is
+/// written in the tree, which is the root here.
+fn markForRemoval(yes: bool) u8 {
+    if (namedOnCommandLine()) {
+        u.print(2, "userland: Debian is the userland here because the kernel's command line names it (userland=), not the volume's link: taken away, its tree would be made again, empty, at the next boot. Nothing was done.\n", .{});
+        return 1;
+    }
+    if (exists(MARK)) {
+        u.print(1, "userland: Debian is marked to be removed already ({s}): the next boot is MyOS's own, and deletes it. `rm {s}` before then keeps it.\n", .{ MARK, MARK });
+        return 0;
+    }
+    if (!yes) {
+        u.print(1, "userland: Debian is the userland that runs now, so it is removed at the next boot: MyOS starts with its own prompt and deletes Debian's tree before it, with everything in it: Debian's programs and packages, and all that was written under Debian outside /root and /home (its /etc, /var, /usr, /opt, /srv). What stays: /root and /home, which are the volume's own, and MyOS's own files.\n", .{});
+        if (!answeredYes()) {
+            u.print(1, "userland: nothing was done\n", .{});
+            return 1;
+        }
+    }
+    if (!makePath(linux.AT.FDCWD, std.fs.path.dirname(MARK).?)) return 1;
+    const rc = linux.open(MARK, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
+    if (linux.errno(rc) != .SUCCESS) {
+        u.complain("userland", MARK, rc);
+        return 1;
+    }
+    const written = u.writeAll(rc, "`userland remove debian` wrote this: MyOS starts without this tree at the next boot, and deletes it. Deleting this file before then keeps the tree.\n");
+    const synced = linux.fsync(@intCast(rc));
+    _ = linux.close(@intCast(rc));
+    if (!written or linux.errno(synced) != .SUCCESS) {
+        _ = linux.unlink(MARK);
+        u.print(2, "userland: {s} could not be written: nothing is marked, and Debian stays\n", .{MARK});
+        return 1;
+    }
+    linux.sync();
+    u.print(1, "userland: Debian is marked to be removed ({s}). Nothing has changed yet: the next boot is MyOS's own, and deletes Debian's tree before its prompt (`reboot` starts it). `rm {s}` before then keeps Debian.\n", .{ MARK, MARK });
+    return 0;
 }
 
 // ---------------------------------------------------------------------------

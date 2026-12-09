@@ -18,7 +18,7 @@ needed*.
 
 - A file is an object, not its path (FS-52)
 - `dpkg` and `apt` on that tree (PROG-1)
-- Debian installed from MyOS's prompt, and taken away again (PROG-19, PROG-20)
+- Debian installed from MyOS's prompt (PROG-19)
 - The ISO: MyOS alone (PROG-10)
 - **Version 0.2: MyOS installs onto a disk, Debian installs from its prompt, and Debian's packages install and run.** `VERSION` goes to `0.2` with the commit that finishes PROG-10.
 - What a Debian userland makes dear: a library's pages shared, installs as fast as on ext4, and names and listings as fast (IO-9, FS-7, FS-2, FS-54, FS-55, FS-56, FS-57, FS-58)
@@ -1352,7 +1352,7 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-33
+Next free id: PROG-34
 
 *Planned*
 
@@ -1492,21 +1492,6 @@ Next free id: PROG-33
   - *Done when*: CI's case installs from a served copy of the pinned
     packages themselves and `apt install` brings one more in from it,
     after a restart too.
-- [ ] **PROG-20 A userland taken away**: `userland remove debian` (or the
-  like) takes the named tree off the root and deletes it, and the next
-  prompt is MyOS's own again, with the state's other files (a home
-  directory, what is not the userland's) as they were. Says what it
-  will delete and asks before it does. With the layout the userland
-  trees have ([architecture](architecture.md#boot)):
-  the volume's link `/var/lib/myos/userland` removed, and
-  `/var/lib/myos/userlands/debian` deleted, both from MyOS's own
-  prompt, which sees the volume's root (under Debian the link is not
-  seen: so either from the next boot, or a way to reach the volume's
-  root from under the tree, to decide here); `/root` and `/home` are
-  the volume's and stay.
-  - *Needs* PROG-19. *Done when*: a QEMU case installs, removes,
-    comes to MyOS's prompt with the volume's free space back, and
-    installs again.
 - [ ] **PROG-10 The ISO: MyOS alone**: the image by itself as the ISO the
   release makes, nothing of Debian's on it. It boots to MyOS's prompt,
   from where MyOS is installed onto a disk (`myos-install`) and Debian is
@@ -1590,6 +1575,27 @@ Next free id: PROG-33
   here kept them; myfs does now). The pinned seed has none (it is made
   without `/dev`, and `seed` said `0 device nodes and FIFOs` of it,
   2026-12-09). When a package unpacked this way has one.
+- [ ] **PROG-33 What `userland remove` leaves open**
+  ([development](development.md#debian-taken-away-again)):
+  - A `dpkg` an install left running is not looked for. An install
+    ended with SIGKILL frees the tree's lock while its `dpkg` works on
+    (PROG-19, the cut that is not followed): a removal then takes the
+    mounts away if nothing has a file open in them, and deletes the
+    tree under that `dpkg`. To find it: the processes whose root is
+    the tree (`/proc/<pid>/root`), ended as an install ends its own.
+  - It does not say how much it will delete before it asks (the tree
+    would be walked twice), only how much room came back.
+  - A removal cut off in the deleting is tested from the state the cut
+    leaves, which the test kernel makes (`userland_cut`), and not by
+    cutting a running one: Ctrl+C during the 2 s it takes is a matter
+    of timing.
+  - All of Debian installed again after a removal, and booted, is
+    checked where the scenario `userland` runs with KVM, which is not
+    in CI (there the install after the removal is of three tiny
+    packages): in CI too once an install under the emulator takes
+    seconds, not minutes (FS-7).
+  - Only `debian` is known to it, as to `install` (PROG-21).
+  - When one of them is met.
 - [ ] **PROG-21 A second userland to install**: another distribution's
   smallest tree beside Debian's as something `install` knows (Arch's
   through `pacman`, Alpine's through `apk` on musl), each its own

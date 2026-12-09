@@ -137,6 +137,20 @@ kernel reads at the next boot: the tree is laid over the root from then
 on, and what runs now stays as it is
 ([decisions](decisions.md)). A tree whose packages `dpkg` has not all
 installed gets no link, and MyOS boots as before.
+
+`userland remove debian` takes it away again
+([development](development.md#debian-taken-away-again)), always from
+MyOS's own root, where the tree is a directory nothing runs from: the
+link removed, the tree renamed to `userlands/debian.removing` and
+deleted, the volume's room given back; `/root`, `/home` and the rest of
+the volume stay. Asked under Debian, where the tree is the root, it
+writes the mark `/var/lib/myos/userland.remove` in the tree. A tree the
+link names that has the mark is not laid over the root
+(`sysdisk.markedForRemoval`): that boot has the volume's root over the
+image, and `init`, wherever the volume's own root is seen and has
+userland trees, runs `userland remove --pending` before the first shell,
+which removes a marked tree and finishes a removal that was cut off
+([decisions](decisions.md)).
 The test kernel runs the test scenario QEMU asked for instead
 ([testing](testing.md)).
 
@@ -631,11 +645,13 @@ finds the layout it has.
 | `/usr/sbin` | The system's programs, as Debian puts them; in the image only `init`, a link to MyOS's |
 | `/usr/lib/myos/init` | MyOS's `init`, which the kernel starts by this path (no package of Debian's has it); `/sbin/init` and `/usr/bin/init` are links to it |
 | `/usr/lib/myos/seed` | MyOS's `seed`, which `init` runs to unpack Debian's first tree at the first boot ([boot](#boot)) |
-| `/usr/lib/myos/userland` | MyOS's `userland`, which brings Debian's tree from Debian's archive at the prompt (`userland install debian`); `/usr/bin/userland` is a link to it ([boot](#boot)) |
+| `/usr/lib/myos/userland` | MyOS's `userland`, which brings Debian's tree from Debian's archive at the prompt (`userland install debian`) and takes it away again (`userland remove debian`); `/usr/bin/userland` is a link to it ([boot](#boot)) |
 | `/usr/lib/myos/boot` | Limine's files that `myos-install` puts on a disk (`BOOTX64.EFI`, `limine-bios.sys`, `limine-bios-hdd.bin`) |
 | `/var/lib/myos/seeded` | In Debian's tree: written once the seed is unpacked and on the disk; a boot that finds it unpacks nothing |
 | `/var/lib/myos/userlands/<name>` | On the state volume, seen with no userland laid over the root: a userland's tree ([boot](#boot)) |
 | `/var/lib/myos/userland` | On the state volume, the same: a link to `userlands/<name>`, the userland laid over the root at boot |
+| `/var/lib/myos/userlands/<name>.removing` | On the state volume, the same: a tree that `userland remove` is deleting, or was when it was cut off (`init` finishes it at the next boot) |
+| `/var/lib/myos/userland.remove` | In a userland's tree: the mark `userland remove` writes when it is asked under the userland; the kernel does not lay a tree with it over the root, and that boot removes it |
 | `/usr/lib`, `/usr/lib/x86_64-linux-gnu` | Libraries; glibc's in the second, where Debian puts them, with its loader |
 | `/usr/lib64` | The loader's name programs ask for (`ld-linux-x86-64.so.2`), a link into `/usr/lib/x86_64-linux-gnu` |
 | `/bin`, `/sbin`, `/lib`, `/lib64` | Links to `usr/bin`, `usr/sbin`, `usr/lib` and `usr/lib64` |

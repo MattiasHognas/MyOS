@@ -15,6 +15,12 @@
 //! nothing is unpacked, whatever the kernel has, and the shell is MyOS's
 //! own (a release's image has neither).
 //!
+//! Where the volume's own root is seen and has userland trees
+//! (`/var/lib/myos/userlands`), it runs `userland remove --pending`
+//! (`/usr/lib/myos/userland`) before the first shell and waits for it: a
+//! removal asked for under the userland itself, which is for this boot,
+//! or one that was cut off, is done then (`finishRemoval`).
+//!
 //! The environment it starts the shell with is its own defaults with
 //! `/etc/environment` over them (`env_file.zig`), read again each time
 //! the shell is started: a variable put there counts from the next shell
@@ -120,13 +126,24 @@ const SEED = "/usr/lib/myos/seed";
 fn unpackSeed() void {
     var st: u.Stat = undefined;
     if (u.isErr(u.stat("/dev/seed", &st))) return;
+    const argv = [_:null]?[*:0]const u8{"seed"};
+    const raw = runFirst(SEED, &argv) orelse return;
+    if (raw != 0) u.print(2, "init: {s} ended with status {d}: Debian's tree is not whole\n", .{ SEED, statusOf(raw) });
+}
+
+/// The program `path` run with `argv` and waited for, before the shell.
+/// How it ended (0: well), as `wait4` says it; null if it could not be
+/// started (said).
+fn runFirst(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) ?u32 {
     const pid = u.sys0(.fork);
-    if (u.isErr(pid)) return u.print(2, "init: cannot start {s}: {s}\n", .{ SEED, u.message(u.errnoOf(pid)) });
+    if (u.isErr(pid)) {
+        u.print(2, "init: cannot start {s}: {s}\n", .{ u.span(path), u.message(u.errnoOf(pid)) });
+        return null;
+    }
     if (pid == 0) {
-        const argv = [_:null]?[*:0]const u8{"seed"};
         const envp = [_:null]?[*:0]const u8{};
-        const rc = u.sys3(.execve, @intFromPtr(SEED), @intFromPtr(&argv), @intFromPtr(&envp));
-        u.print(2, "init: {s}: {s}\n", .{ SEED, u.message(u.errnoOf(rc)) });
+        const rc = u.sys3(.execve, @intFromPtr(path), @intFromPtr(argv), @intFromPtr(&envp));
+        u.print(2, "init: {s}: {s}\n", .{ u.span(path), u.message(u.errnoOf(rc)) });
         _ = u.sys1(.exit_group, 127);
     }
     var raw: u32 = 0;
@@ -134,7 +151,29 @@ fn unpackSeed() void {
         const rc = u.sys4(.wait4, pid, @intFromPtr(&raw), 0, 0);
         if (!u.isErr(rc) or u.errnoOf(rc) != 4) break;
     }
-    if (raw != 0) u.print(2, "init: {s} ended with status {d}: Debian's tree is not whole\n", .{ SEED, if (raw & 0x7F != 0) raw & 0x7F else (raw >> 8) & 0xFF });
+    return raw;
+}
+
+fn statusOf(raw: u32) u32 {
+    return if (raw & 0x7F != 0) raw & 0x7F else (raw >> 8) & 0xFF;
+}
+
+const USERLAND = "/usr/lib/myos/userland";
+/// Where the userland trees are, as MyOS's own root sees the volume.
+const USERLANDS = "/var/lib/myos/userlands";
+
+/// A userland's removal that was asked for and is not done: one marked
+/// under the userland itself, which the kernel therefore did not lay
+/// over the root at this boot, or one that was cut off. MyOS's
+/// `userland remove --pending` does what there is (nothing, mostly, and
+/// then it says nothing), before the shell; waited for. Only where the
+/// volume's own root is seen and has userland trees.
+fn finishRemoval() void {
+    var st: u.Stat = undefined;
+    if (u.isErr(u.stat(USERLANDS, &st)) or !u.isDir(st.mode)) return;
+    const argv = [_:null]?[*:0]const u8{ "userland", "remove", "--pending" };
+    const raw = runFirst(USERLAND, &argv) orelse return;
+    if (raw != 0) u.print(2, "init: {s} remove --pending ended with status {d}: `userland remove debian` at the prompt goes on with it\n", .{ USERLAND, statusOf(raw) });
 }
 
 fn pause(seconds: u64) void {
@@ -157,6 +196,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         } else u.print(2, "init: {s}: not a word init knows; passed over\n", .{arg});
     }
     if (seed) unpackSeed();
+    finishRemoval();
     var shell = startShell();
     var quick_ends: u32 = 0;
     var started = now();
