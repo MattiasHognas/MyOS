@@ -126,10 +126,17 @@ against its SHA-256, keeps them in the tree's `var/cache/apt/archives`,
 and unpacks them into `/var/lib/myos/userlands/debian` as `debootstrap`'s
 first stage does: the links of merged `/usr` first, then each package's
 files (`app/deb.zig`, `app/untar.zig`), then `dpkg`'s empty database
-([development](development.md#debian-from-the-prompt)). It does not make
-the link `/var/lib/myos/userland`: a tree whose packages `dpkg` has not
-installed is not booted into (PROG-19 in [todo](todo.md) has what is
-left).
+([development](development.md#debian-from-the-prompt)). Then Debian's
+own `dpkg` installs and configures every package again inside the tree,
+as `debootstrap`'s second stage: `userland` mounts `/proc`, `/sys`,
+`/dev` and `/dev/pts` in the tree, enters it with `chroot` for each run
+of `dpkg`, and takes the mounts away at the end. It writes the tree's
+`apt` sources, and last makes the volume's link `/var/lib/myos/userland`
+-> `userlands/debian` (under another name, then renamed), which the
+kernel reads at the next boot: the tree is laid over the root from then
+on, and what runs now stays as it is
+([decisions](decisions.md)). A tree whose packages `dpkg` has not all
+installed gets no link, and MyOS boots as before.
 The test kernel runs the test scenario QEMU asked for instead
 ([testing](testing.md)).
 

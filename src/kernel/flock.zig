@@ -24,8 +24,9 @@ const heap = @import("heap.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
 const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
 
-/// The file a lock is on: its filesystem's operations and its node's
-/// data, which together tell one file from every other while it is open.
+/// The file a lock is on (`open_file.lockKey`): its mount's device
+/// number and its inode number, the same for every open of it; for a
+/// file of no mount, its filesystem's operations and its node's data.
 pub const Key = struct { a: usize, b: usize };
 
 const Lock = struct {

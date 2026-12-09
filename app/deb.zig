@@ -342,3 +342,54 @@ pub fn mergedName(name: []const u8, out: []u8) Merged {
     }
     return .{ .name = name };
 }
+
+// ---------------------------------------------------------------------------
+// What `dpkg` is given in the tree, as `debootstrap`'s second stage
+// (`second_stage_install` in its `scripts/debian-common`).
+
+/// The packages `dpkg --force-depends --install` is given first, one run
+/// each and in this order, before the rest is unpacked: what every other
+/// package's scripts stand on. Those of them a list has.
+pub const CORE = [_][]const u8{ "base-passwd", "base-files", "dpkg", "libc6", "perl-base", "mawk", "debconf" };
+
+/// The package of that name in a list (one that was read through before).
+pub fn find(list_text: []const u8, name: []const u8) ?Package {
+    var l = List.init(list_text);
+    while (l.next() catch return null) |p| {
+        if (std.mem.eql(u8, p.name, name)) return p;
+    }
+    return null;
+}
+
+/// `dpkg`'s own entry in an empty `var/lib/dpkg/status`, before it
+/// installs itself (`debootstrap`'s `x_feign_install`): the first
+/// packages' scripts ask which `dpkg` is there.
+pub fn feignedStatus(buf: []u8, version: []const u8) error{NoSpaceLeft}![]const u8 {
+    return std.fmt.bufPrint(buf, "Package: dpkg\nVersion: {s}\nMaintainer: unknown\nStatus: install ok installed\n\n", .{version});
+}
+
+/// Debian's suite the image's list is of.
+pub const SUITE = "trixie";
+
+/// The tree's `etc/apt/sources.list`: the archive the packages came from
+/// and were checked against, as it was at that moment; and, as comments,
+/// Debian's archive as it is now.
+pub fn sourcesList(buf: []u8, archive: []const u8) error{NoSpaceLeft}![]const u8 {
+    const a = std.mem.trimEnd(u8, archive, "/");
+    return std.fmt.bufPrint(buf,
+        \\# Written by `userland install debian`.
+        \\#
+        \\# Debian's archive as it was at the moment the packages installed here
+        \\# were taken from it: what each of them was checked against. Nothing in
+        \\# it changes, so what `apt` installs from it fits what is here.
+        \\deb {s} {s} main
+        \\
+        \\# Debian's archive as it is now, with what was corrected since. To
+        \\# follow it, take the `#` from these lines and put one before the line
+        \\# above; then `apt update` and `apt upgrade`.
+        \\# deb http://deb.debian.org/debian {s} main
+        \\# deb http://deb.debian.org/debian {s}-updates main
+        \\# deb http://deb.debian.org/debian-security {s}-security main
+        \\
+    , .{ a, SUITE, SUITE, SUITE, SUITE });
+}

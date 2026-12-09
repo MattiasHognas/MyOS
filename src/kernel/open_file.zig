@@ -114,6 +114,19 @@ pub const DeviceNode = struct {
 
 var next_serial: std.atomic.Value(u64) = .init(1);
 
+/// The file `of` is open on, as its locks know it (`flock`, record
+/// locks): the mount's device number and the file's inode number, which
+/// are the same for every open of it, by any name and from inside a
+/// `chroot`, as on Linux. Not the node's own data: a filesystem may
+/// give each open a node of its own (myfs does), and two opens of one
+/// file would then never be in each other's way. A file of no mount or
+/// without a number (a memory file) is known by its node, of which
+/// there is one.
+pub fn lockKey(of: *const OpenFile) flock.Key {
+    if (of.node.dev != 0 and of.node.ino != 0) return .{ .a = of.node.dev, .b = of.node.ino };
+    return .{ .a = @intFromPtr(of.node.ops), .b = of.node.ctx };
+}
+
 /// `of.serial`, given out now if `of` has none yet. What `epoll` keeps to
 /// know a watched open file again.
 pub fn id(of: *OpenFile) u64 {

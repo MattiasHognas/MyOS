@@ -1108,6 +1108,10 @@ Linux) or the view's (said in one place).
   package's maintainer scripts in the tree it installs into by `chroot`,
   which is there (views that move); what is left is to see it work, with
   what the scripts need of `/dev` and `/proc` in such a tree (mountable there since 2026-12-08: `mount -t proc`, `-t devtmpfs`).
+  Seen from the other side 2026-12-09: `userland install debian` enters
+  the tree with `chroot` itself, `/proc`, `/sys`, `/dev` and `/dev/pts`
+  mounted in it, and `dpkg` there runs every script of Debian's
+  smallest tree; `dpkg --root` from outside is what is not tried.
   - *Needs* PROG-1. *Done when*: `dpkg --root` installs a package with
     maintainer scripts into a tree of its own in QEMU, and the scripts
     ran inside it.
@@ -1422,63 +1426,54 @@ Next free id: PROG-33
   netlink audit socket (`EPROTONOSUPPORT`, `useradd` goes on).
   `invoke-rc.d` finds no runlevel, which is right while no service is
   started. When a program is seen to do less for one of them.
-- [ ] **PROG-19 Debian installed from MyOS's prompt**: `userland install
-  debian` (`app/bin/userland.zig`) brings Debian's smallest tree (the
-  seed's packages, `tools/seed/packages.txt`) from Debian's own archive and makes it the
-  userland. What it does now: it fetches each package of the list built
-  into the image (`app/userlands/debian.list`, made by
-  `tools/userland-list` from the archive's `Packages` index) from
-  `snapshot.debian.org` over HTTP, checks its size and SHA-256 (a
-  package that differs is refused, and nothing is unpacked), keeps it in
-  the tree's `var/cache/apt/archives`, and unpacks every one into
-  `/var/lib/myos/userlands/debian` as `debootstrap`'s first stage does:
-  the links of merged `/usr`, the packages' files, `dpkg`'s empty
-  database ([development](development.md#debian-from-the-prompt)). A
-  network that fails halfway leaves what was fetched, checked, and a
-  second run fetches the rest; nothing is ever under its final name
-  half-written. The QEMU scenario `userland` runs it on MyOS against
-  tiny packages the host serves ([testing](testing.md)). Left:
-  - **`dpkg` in the tree** (`installWithDpkg`, a stub that says what is
-    left): Debian's own `dpkg` installs every package from the cache
-    again and configures it, as `debootstrap`'s second stage, so the
-    database and every maintainer script are `dpkg`'s own work and
-    nothing is taken on trust from the unpacking: `dpkg` marked
-    installed in `var/lib/dpkg/status` (its `x_feign_install`), then
-    `base-passwd`, `base-files`, `dpkg` and `libc6` with `dpkg
-    --force-depends --install`, then the rest `--unpack`ed and all of
-    it `--configure --pending --force-configure-any --force-depends`,
-    with a `policy-rc.d` that starts no service; then the tree's apt
-    sources (the snapshot, or Debian's mirror, to decide), and last the
-    volume's link `/var/lib/myos/userland` -> `userlands/debian`, made
-    under another name and renamed, so the next boot lays the tree over
-    the root (`src/kernel/fs/sysdisk.zig`). Needs `dpkg` to run on MyOS
-    (PROG-1) and a way to run it in the tree.
-  - To decide here: whether the tree is also laid over the root at
-    once, while the prompt that asked is still running from the image
-    (the kernel lays it at boot only; the link makes it the next
-    boot's), and how `dpkg` runs in the tree before then (`chroot`
-    into it, with `/proc`, `/sys` and `/dev` mounted there, which needs
-    room in the mount table: FS-82;
-    the unpacking makes none of the three, as `seed` does not).
-  - Not tested on MyOS yet: a name looked up (the `userland` scenario
-    gives the host by its address, 10.0.2.2, so DNS is not asked), and
-    the real packages' sizes (its packages are 10 KiB each; on the host
-    the image's list, the pinned seed's 69 packages, 29 MiB, was
-    fetched from the archive and unpacked, 2026-12-09). The scenario
-    of *Done when* grows from `userland` once `dpkg` runs in the tree.
-  - Decided 2026-12-08 ([decisions](decisions.md)): from Debian's
-    archive, not from a release of mine (which would need TLS in the
-    image, and would make me the one who distributes Debian's
-    programs, with their sources owed beside them); one userland
-    laid over the root at a time for now, each in a tree of its own,
-    so a second beside it is VIEW-5's work and no change on the disk.
-  - *Needs* PROG-1 (`dpkg` runs).
-    *Done when*: a QEMU case boots the image with an empty state
-    volume and the network, a served copy of the pinned packages
-    standing in for the archive, runs `userland install debian`, and has
-    `dpkg -l` list every package as installed and `apt install` bring
-    one more in, after a restart too; a package with a wrong checksum
-    stops it with nothing laid over the root.
+- [ ] **PROG-19 Debian installed from MyOS's prompt, what is left**:
+  `userland install debian` (`app/bin/userland.zig`) brings Debian's
+  smallest tree (the seed's packages, `tools/seed/packages.txt`) from
+  Debian's own archive and makes it the userland of the next boot: the
+  packages fetched and checked, unpacked, installed and configured by
+  Debian's own `dpkg` in the tree, apt's sources written, the volume's
+  link made ([development](development.md#debian-from-the-prompt);
+  decided 2026-12-08 and 2026-12-09, [decisions](decisions.md)). The
+  QEMU scenario `userland` runs all of it in CI against the seed's
+  packages made into `.deb` files again, with a run cut off and gone on
+  with, and `debian`, run by hand, against Debian's archive itself
+  ([testing](testing.md)). Left:
+  - Debian's own `.deb` files in CI, byte for byte, and `apt install`
+    from an archive there: CI's packages are made again from the seed's
+    tree (`tools/seed-debs`: the seed holds no `.deb`), and the one
+    more package `apt` installs is a file the host serves. With PROG-1's
+    pinned snapshot served by the host (the packages kept beside the
+    seed and pinned as it is), the scenario fetches the image's own
+    list from it, and `tools/seed-debs` goes.
+  - A cut (Ctrl+C) ends `dpkg`'s process group and waits until it is
+    empty. A process a package's script started that left the group
+    (`setsid`) is not found: nothing of the 69 packages does that with
+    `policy-rc.d` in place. Following those too needs the kernel to
+    hand a dead parent's children to `userland`
+    (`PR_SET_CHILD_SUBREAPER`, which MyOS lacks) and a wait for every
+    one of them. Ctrl+Z stops `userland` only, and `dpkg` works on in
+    the background until `fg`.
+  - A ring-3 case for locks on a file opened through the overlay and
+    by its lower layer's name: `/test/flock` runs on tmpfs and on a
+    myfs volume (two opens, and from a `chroot`); through the overlay
+    only the `userland` scenario asks (the second install refused).
+  - What `debootstrap` also leaves and this does not: `/etc/fstab` and
+    `/etc/hostname` (the kernel stands in for `/etc/resolv.conf`), a
+    time zone (`/etc/localtime`; `tzdata` is not among the packages).
+    When a program is seen to want one.
+  - The packages stay in the tree's `var/cache/apt/archives` (29 MiB)
+    once they are installed, for `apt clean` to remove: decide whether
+    the command removes them when the link is made.
+  - What it says: `dpkg`'s own lines, some 700 of them, with the
+    warnings of the forced order (as `debootstrap` hides in a log).
+    A line for each package and the rest in a file of the tree, when
+    the prompt is used by more than me.
+  - On a machine without a state volume (the ISO run from memory,
+    PROG-10) the tree would be made in memory and lost: say so and
+    stop, there.
+  - *Done when*: CI's case installs from a served copy of the pinned
+    packages themselves and `apt install` brings one more in from it,
+    after a restart too.
 - [ ] **PROG-20 A userland taken away**: `userland remove debian` (or the
   like) takes the named tree off the root and deletes it, and the next
   prompt is MyOS's own again, with the state's other files (a home
@@ -1517,10 +1512,14 @@ Next free id: PROG-33
     `myos-<version>-add-glibc.tar.gz` and what the release notes and
     the docs say of it; a release build's second file `os-install.iso`
     goes then.
-    That change waits for PROG-19's `dpkg` step and a dynamically
+    That change waited for PROG-19's `dpkg` step and a dynamically
     linked program running on the installed Debian, which is where
-    the C library then comes from. Until then add-glibc stays as it
-    is and nothing new is built for it.
+    the C library then comes from: both are there since 2026-12-09
+    (`dash`, `dpkg` and `apt` on the tree `userland install debian`
+    made, in the scenarios `userland` and `debian`). What it waits
+    for now is the cases that use add-glibc's library (.NET,
+    `script`, tmux) run on that tree instead (PROG-1). Until then
+    add-glibc stays as it is and nothing new is built for it.
   - What is left after that is the rest of *Done when*: Debian from
     its prompt and `apt` on the installed disk, in one case on that
     very file, and saying that it runs from memory.

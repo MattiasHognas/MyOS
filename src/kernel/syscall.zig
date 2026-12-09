@@ -4486,7 +4486,7 @@ fn recordLock(p: *proc.Process, of: *OpenFile, arg: u64, get: bool, wait: bool, 
     const s: u64 = @intCast(start);
     const end: u64 = if (end_signed) |e| @intCast(e) else reclock.TO_END; // e > start >= 0
     const owner: reclock.Owner = if (ofd) .{ .open_file = open_file.id(of) } else .{ .process = p.pid };
-    const key: reclock.Key = .{ .a = @intFromPtr(of.node.ops), .b = of.node.ctx };
+    const key: reclock.Key = open_file.lockKey(of);
     const F_RDLCK = 0;
     const F_WRLCK = 1;
     const F_UNLCK = 2;
@@ -5065,7 +5065,7 @@ fn sysFlock(fd: u64, op: u64) u64 {
     defer putFile(of);
     const owner = open_file.id(of);
     const key: kflock.Key = if (of.kind == .file)
-        .{ .a = @intFromPtr(of.node.ops), .b = of.node.ctx }
+        open_file.lockKey(of)
     else
         .{ .a = 0, .b = owner };
     if (what == abi.LOCK.UN) {

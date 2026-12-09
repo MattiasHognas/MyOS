@@ -8,6 +8,7 @@ const std = @import("std");
 const deb = @import("deb");
 const untar = @import("untar");
 const list_gen = @import("userland_list");
+const seed_debs = @import("seed_debs");
 const linux = std.os.linux;
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
@@ -328,4 +329,154 @@ test "the list in the image: the pinned seed's packages, each at its version, in
     // to fetch.
     try expect(packages >= 60);
     try expect(bytes < 64 << 20);
+}
+
+test "what dpkg is given in the tree: the first packages, its own entry, apt's sources" {
+    // debootstrap's order, and every one of them in the image's list.
+    try expectEqualStrings("base-passwd", deb.CORE[0]);
+    try expectEqualStrings("base-files", deb.CORE[1]);
+    try expectEqualStrings("dpkg", deb.CORE[2]);
+    try expectEqualStrings("libc6", deb.CORE[3]);
+    const list = @embedFile("debian_list");
+    for (deb.CORE) |name| try expectEqualStrings(name, deb.find(list, name).?.name);
+    try expectEqual(@as(?deb.Package, null), deb.find(list, "dpk"));
+    try expectEqual(@as(?deb.Package, null), deb.find(list, "archive"));
+
+    var buf: [1024]u8 = undefined;
+    try expectEqualStrings(
+        "Package: dpkg\nVersion: 1.22.22\nMaintainer: unknown\nStatus: install ok installed\n\n",
+        try deb.feignedStatus(&buf, "1.22.22"),
+    );
+    try expectError(error.NoSpaceLeft, deb.feignedStatus(buf[0..16], "1.22.22"));
+
+    // The archive of the list first and alone in force, with or without
+    // its last slash; Debian's own as comments.
+    for ([_][]const u8{ "http://snapshot.debian.org/archive/debian/20261120T000000Z/", "http://snapshot.debian.org/archive/debian/20261120T000000Z" }) |archive| {
+        const text = try deb.sourcesList(&buf, archive);
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        var in_force: usize = 0;
+        var offered: usize = 0;
+        while (lines.next()) |line| {
+            if (std.mem.startsWith(u8, line, "deb ")) {
+                in_force += 1;
+                try expectEqualStrings("deb http://snapshot.debian.org/archive/debian/20261120T000000Z trixie main", line);
+            } else if (std.mem.startsWith(u8, line, "# deb http://deb.debian.org/")) {
+                offered += 1;
+            } else try expect(line.len == 0 or line[0] == '#');
+        }
+        try expectEqual(@as(usize, 1), in_force);
+        try expectEqual(@as(usize, 3), offered);
+        try expect(text[text.len - 1] == '\n');
+    }
+    try expectError(error.NoSpaceLeft, deb.sourcesList(buf[0..64], "http://a/"));
+}
+
+/// The names of a tar archive's members (`bytes`, decompressed into a
+/// file of `dir`), each followed by a newline.
+fn memberNames(dir: std.Io.Dir, c: deb.Compression, bytes: []const u8, out: *std.ArrayList(u8)) !void {
+    const fd: i32 = @intCast(linux.openat(dir.handle, "members.tar", .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600));
+    defer _ = linux.close(fd);
+    _ = try deb.decompress(c, bytes, fd, &copy_buf);
+    const reader = try gpa.create(untar.Reader);
+    defer gpa.destroy(reader);
+    reader.* = .{ .fd = fd };
+    while (try reader.next()) |m| {
+        try out.print(gpa, "{s}{s} {o}\n", .{ m.name, if (m.kind == .directory) "/" else "", m.mode });
+    }
+}
+
+test "the seed's packages made into .deb files again" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const dir = tmp.dir;
+    // A tree as a seed is one: installed, with dpkg's database. `p` has
+    // a script, a configuration file, a file below /bin by its list (the
+    // tree has it below /usr) and a manual page the tree was made
+    // without; `p-more` is another package whose name begins the same;
+    // `gone` was removed.
+    try dir.createDirPath(io, "src/usr/bin");
+    try dir.createDirPath(io, "src/usr/share/p");
+    try dir.createDirPath(io, "src/etc");
+    try dir.createDirPath(io, "src/var/lib/dpkg/info");
+    try dir.symLink(io, "usr/bin", "src/bin", .{});
+    try dir.writeFile(io, .{ .sub_path = "src/usr/bin/p", .data = "#!/bin/sh\necho p\n" });
+    try dir.writeFile(io, .{ .sub_path = "src/usr/share/p/data", .data = "data\n" });
+    try dir.writeFile(io, .{ .sub_path = "src/usr/share/p/more", .data = "more\n" });
+    try dir.writeFile(io, .{ .sub_path = "src/etc/p.conf", .data = "changed=yes\n" });
+    try dir.writeFile(io, .{ .sub_path = "src/etc/passwd", .data = "root:x:0:0::/root:/bin/sh\n" });
+    try dir.writeFile(io, .{ .sub_path = "src/var/lib/dpkg/status", .data = "Package: gone\nStatus: deinstall ok config-files\nArchitecture: all\nVersion: 3\n\n" ++
+        "Package: p\nStatus: install ok installed\nPriority: required\nArchitecture: amd64\nVersion: 1:2.0-1\n" ++
+        "Depends: libc6 (>= 2.38)\nConffiles:\n /etc/p.conf 0123456789abcdef0123456789abcdef\nDescription: a package\n of two lines\n\n" ++
+        "Package: p-more\nStatus: install ok installed\nArchitecture: all\nVersion: 2.0\nConfig-Version: 2.0\nDescription: more\n" });
+    try dir.writeFile(io, .{ .sub_path = "src/var/lib/dpkg/info/p:amd64.list", .data = "/.\n/usr\n/usr/bin\n/bin/p\n/usr/share\n/usr/share/p\n/usr/share/p/data\n/usr/share/man/man1/p.1.gz\n/etc\n/etc/p.conf\n" });
+    try dir.writeFile(io, .{ .sub_path = "src/var/lib/dpkg/info/p:amd64.postinst", .data = "#!/bin/sh\nexit 0\n" });
+    try dir.writeFile(io, .{ .sub_path = "src/var/lib/dpkg/info/p:amd64.conffiles", .data = "/etc/p.conf\n" });
+    try dir.writeFile(io, .{ .sub_path = "src/var/lib/dpkg/info/p-more.list", .data = "/.\n/usr\n/usr/share\n/usr/share/p\n/usr/share/p/more\n" });
+    try dir.writeFile(io, .{ .sub_path = "src/var/lib/dpkg/info/p-more.md5sums", .data = "0  usr/share/p/more\n" });
+    const s: i32 = @intCast(linux.openat(dir.handle, "src", .{ .DIRECTORY = true, .CLOEXEC = true }, 0));
+    _ = linux.fchmodat(s, "usr/bin/p", 0o755);
+    _ = linux.fchmodat(s, "var/lib/dpkg/info/p:amd64.postinst", 0o755);
+    _ = linux.fchmodat(s, "etc/p.conf", 0o600);
+    _ = linux.close(s);
+    if (!try run(dir, &.{ "tar", "--format=pax", "--numeric-owner", "-cf", "seed.tar", "-C", "src", "." })) return error.SkipZigTest;
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tar = try dir.readFileAlloc(io, "seed.tar", arena, .unlimited);
+    const seed = try seed_debs.readSeed(arena, tar);
+    try expect(seed.find("usr/bin/p") != null);
+    try expect(seed.find("") != null);
+    const packages = try seed_debs.packages(arena, try seed_debs.statusOf(&seed));
+    try expectEqual(@as(usize, 2), packages.len);
+    try expectEqualStrings("p", packages[0].name);
+    try expectEqualStrings("p_2.0-1_amd64.deb", try packages[0].fileName(arena));
+    try expectEqualStrings("p-more_2.0_all.deb", try packages[1].fileName(arena));
+    try expectEqualStrings(
+        "Package: p\nPriority: required\nArchitecture: amd64\nVersion: 1:2.0-1\nDepends: libc6 (>= 2.38)\nDescription: a package\n of two lines\n",
+        try seed_debs.control(arena, packages[0].paragraph),
+    );
+    try expectEqualStrings("Package: p-more\nArchitecture: all\nVersion: 2.0\nDescription: more\n", try seed_debs.control(arena, packages[1].paragraph));
+
+    // Each is a .deb `userland` reads, with the package's own files as
+    // the tree has them and nothing of another's.
+    var left_out: usize = 0;
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(gpa);
+    const p = try deb.openDeb(try seed_debs.makeDeb(arena, &seed, packages[0], &left_out));
+    try expectEqual(@as(usize, 1), left_out); // the manual page
+    try expectEqual(deb.Compression.gzip, p.data_compression);
+    try memberNames(dir, p.control_compression, p.control, &names);
+    // (the files of info/ in the order the tree's archive has them)
+    try expect(std.mem.startsWith(u8, names.items, "/ 755\ncontrol 644\n"));
+    try expect(std.mem.indexOf(u8, names.items, "\nconffiles 644\n") != null);
+    try expect(std.mem.indexOf(u8, names.items, "\npostinst 755\n") != null);
+    try expectEqual(@as(usize, 4), std.mem.count(u8, names.items, "\n"));
+    names.clearRetainingCapacity();
+    try memberNames(dir, p.data_compression, p.data, &names);
+    try expect(std.mem.indexOf(u8, names.items, "usr/bin/p 755\n") != null);
+    try expect(std.mem.indexOf(u8, names.items, "etc/p.conf 600\n") != null);
+    try expect(std.mem.indexOf(u8, names.items, "usr/share/p/data 644\n") != null);
+    try expect(std.mem.indexOf(u8, names.items, "usr/share/p/ ") != null);
+    try expect(std.mem.indexOf(u8, names.items, "more") == null);
+    try expect(std.mem.indexOf(u8, names.items, "passwd") == null);
+    try expect(std.mem.indexOf(u8, names.items, "dpkg") == null);
+    try expect(std.mem.indexOf(u8, names.items, "bin 7") == null); // the link of merged /usr
+
+    names.clearRetainingCapacity();
+    const more = try deb.openDeb(try seed_debs.makeDeb(arena, &seed, packages[1], &left_out));
+    try memberNames(dir, more.control_compression, more.control, &names);
+    try expectEqualStrings("/ 755\ncontrol 644\nmd5sums 644\n", names.items);
+    names.clearRetainingCapacity();
+    try memberNames(dir, more.data_compression, more.data, &names);
+    try expect(std.mem.indexOf(u8, names.items, "usr/share/p/more 644\n") != null);
+    try expect(std.mem.indexOf(u8, names.items, "data") == null);
+
+    // A tree without dpkg's database is no seed.
+    try dir.deleteFile(io, "src/var/lib/dpkg/status");
+    if (!try run(dir, &.{ "tar", "-cf", "plain.tar", "-C", "src", "." })) return error.SkipZigTest;
+    const plain = try seed_debs.readSeed(arena, try dir.readFileAlloc(io, "plain.tar", arena, .unlimited));
+    try expectError(error.NoStatus, seed_debs.statusOf(&plain));
+    try expectError(error.BadTar, seed_debs.readSeed(arena, tar[0 .. tar.len / 2 + 100]));
 }

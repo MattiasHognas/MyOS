@@ -3995,6 +3995,22 @@ fn myfsNvme() TestError!void {
     try marksIntact();
 }
 
+/// `/test/flock` on the myfs partition mounted at /mnt, where every open
+/// of a file has a node of its own: two opens of one file, by one name
+/// and from inside a chroot, are still one file to `flock` and to
+/// record locks; none left behind.
+fn myfsLockProgram() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try check(myfs_cases.onThread(myfs_cases.mountNvme) == 0);
+    const code = helpers.runProgramArgs("/test/flock", &.{ "/test/flock", "/mnt" }, &.{}) orelse 255;
+    try check(myfs_cases.onThread(myfs_cases.unmountMnt) == 0);
+    if (code != 0) report("/test/flock /mnt failed check", code);
+    try check(code == 0);
+    try check(root.kernel.flock.count() == 0);
+    try check(root.kernel.reclock.count() == 0);
+}
+
 /// `/test/tmp`, the body every writable filesystem runs, on the myfs
 /// partition mounted at /mnt: what `/tmp` does, a myfs volume does the
 /// same; the kernel's memory as it was after.
@@ -4327,17 +4343,22 @@ fn addressFromDhcp(tries: usize, ms: u64) bool {
 /// and does nothing. "apt" is the first boot's command line again, on a
 /// disk a first boot left (`seed` finds the tree unpacked), with the
 /// network asked for an address as the kernel does at boot, for
-/// Debian's `apt` to fetch with (the scenario `apt`). `init` starts the
-/// shell once, and its status ends
-/// the run.
-const SeedBoot = enum { first, plain, linked, apt };
+/// Debian's `apt` to fetch with (the scenario `apt`). "userland_install"
+/// and "userland_installed" are the two boots of a Debian installed from
+/// the prompt (the scenarios `userland` and `debian`), on the image
+/// without a seed, both with the network: the first as "seed_plain" but
+/// for the link, which `userland install debian` makes itself; the
+/// second with the same command line, where the link it made has the
+/// tree laid over the root. `init` starts the shell once, and its status
+/// ends the run.
+const SeedBoot = enum { first, plain, linked, apt, install, installed };
 
 fn scenarioSeed(boot: SeedBoot) noreturn {
     const seed = root.kernel.block.seed;
     const sysdisk = root.kernel.fs.sysdisk;
     const cmdline = switch (boot) {
         .first, .apt => root.commandLine(),
-        .plain => "state=LABEL=state",
+        .plain, .install, .installed => "state=LABEL=state",
         .linked => "state=LABEL=state -- seed",
     };
     {
@@ -4346,14 +4367,15 @@ fn scenarioSeed(boot: SeedBoot) noreturn {
         const used = sysdisk.use(cmdline);
         if (!used.state)
             panicFmt("seed scenario: the disk's state partition cannot be laid over the root ({s})", .{cmdline});
-        if (used.userland == (boot == .plain))
-            panicFmt("seed scenario: a userland {s} laid over the root ({s})", .{ if (boot == .plain) "was" else "was not", cmdline });
+        const none = boot == .plain or boot == .install;
+        if (used.userland == none)
+            panicFmt("seed scenario: a userland {s} laid over the root ({s})", .{ if (none) "was" else "was not", cmdline });
     }
     var line: [96]u8 = undefined;
     serial.puts(std.fmt.bufPrint(&line, "MYOS_SEED_HELD before={d}\n", .{@intFromBool(seed.held())}) catch unreachable);
     root.kernel.stack_probe.arm(); // `-Dstack-probe` only
     _ = helpers.setOthersParked(false);
-    if (boot == .apt) {
+    if (boot == .apt or boot == .install or boot == .installed) {
         // The network: apt fetches from the archive. What it came to is
         // said, and the host's checks say what is wrong without one.
         _ = addressFromDhcp(5, 4000);
@@ -4755,6 +4777,8 @@ noinline fn pickScenario() void {
     if (std.mem.eql(u8, scenario, "seed_plain")) scenarioSeed(.plain);
     if (std.mem.eql(u8, scenario, "seed_linked")) scenarioSeed(.linked);
     if (std.mem.eql(u8, scenario, "apt")) scenarioSeed(.apt);
+    if (std.mem.eql(u8, scenario, "userland_install")) scenarioSeed(.install);
+    if (std.mem.eql(u8, scenario, "userland_installed")) scenarioSeed(.installed);
     if (std.mem.eql(u8, scenario, "system")) scenarioSystem();
     if (std.mem.eql(u8, scenario, "reboot")) scenarioReboot();
     if (std.mem.eql(u8, scenario, "poweroff")) scenarioPowerOff();
@@ -4949,6 +4973,13 @@ fn usbInput() TestError!void {
 
 /// Run every test case, log the results and exit QEMU with 0 if all passed, 1 otherwise.
 fn runCases() noreturn {
+    // The heap fills what it keeps ahead of need when its thread first
+    // runs (`heap.startKeeper`), taking pages: the first cases count the
+    // free pages before and after, so that is let finish first.
+    {
+        var waited: u32 = 0;
+        while (root.kernel.heap.isShort() and waited < 200) : (waited += 1) root.kernel.timer.sleepTicks(1);
+    }
     serial.puts("MYOS_TEST_BEGIN\n");
     root.kernel.stack_probe.arm(); // `-Dstack-probe` only
 
@@ -5020,6 +5051,7 @@ fn runCases() noreturn {
         .{ .name = "myfs: the test disk's volume through NVMe, written, unmounted, read again", .func = myfsNvme },
         .{ .name = "myfs, FAT32: a file in pieces is read ahead by its extents or its chain, as far as the file goes", .func = myfsReadAhead },
         .{ .name = "myfs: /test/tmp, the body every writable filesystem runs, on the volume at /mnt (ring 3)", .func = myfsTmpProgram },
+        .{ .name = "myfs: flock and record locks know a file by two opens of it, from a chroot too (ring 3)", .func = myfsLockProgram },
         .{ .name = "file mappings: a mapped file larger than the page cache may be, its pages taken back out of the mapping (ring 3)", .func = mappedReclaim },
         .{ .name = "I/O stress: eight processes on every CPU writing, reading, renaming, mapping and removing files on /tmp, myfs and FAT32 (ring 3)", .func = ioStress },
         .{ .name = "myfs: mount(2), fsync, many files, deep paths, a sparse file, open files renamed over and removed, ENOSPC, read-only (ring 3)", .func = myfsProgram },

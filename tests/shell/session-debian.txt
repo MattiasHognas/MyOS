@@ -1,0 +1,22 @@
+# Typed in the "debian" scenario's second boot (scripts/test-qemu.sh), on
+# the disk `userland install debian` left, with nothing on the command
+# line but the state volume: the link it made has Debian's tree laid over
+# the root, and the shell is Debian's. dpkg finds every package installed
+# and nothing half done; apt fetches the lists from the archive the tree's
+# sources name (a name looked up by DNS), and installs one more package,
+# which runs; `userland` says there is nothing to install here.
+readlink /bin/sh
+df -m / | tail -1
+dpkg --audit; echo audit=$?
+echo installed-packages $(dpkg -l | grep -c '^ii') of $(dpkg -l | grep -c '^[a-z][a-zA-Z] ')
+grep '^deb' /etc/apt/sources.list
+getent hosts snapshot.debian.org >/tmp/dns.txt; echo dns=$? $(wc -l </tmp/dns.txt)
+apt-get update -qq; echo update=$?
+apt-get install -y -qq less >/tmp/install.log 2>&1; echo install=$?
+echo a line through the pager | less -FX
+userland install debian; echo userland=$?
+ls /usr/sbin/policy-rc.d /usr/sbin/start-stop-daemon.REAL
+dpkg --audit; echo audit-after=$?
+df -m / | tail -1
+sync
+exit

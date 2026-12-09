@@ -30,9 +30,13 @@ fn sleepMs(ms: u64) void {
 }
 
 pub fn main() noreturn {
-    // A file of its own in /tmp: two copies of this program run at once.
+    // A file of its own in /tmp (or the directory given: a filesystem
+    // whose every open has a node of its own must lock the same): two
+    // copies of this program run at once.
+    const args = lib.argv();
+    const dir: []const u8 = if (args.len > 1) std.mem.span(args[1]) else "/tmp";
     var name_buf: [48]u8 = undefined;
-    const name = std.fmt.bufPrintSentinel(&name_buf, "/tmp/flock-{d}", .{lib.syscall(Sys.getpid, 0, 0, 0)}, 0) catch unreachable;
+    const name = std.fmt.bufPrintSentinel(&name_buf, "{s}/flock-{d}", .{ dir, lib.syscall(Sys.getpid, 0, 0, 0) }, 0) catch unreachable;
     const a = lib.syscall(Sys.open, @intFromPtr(name.ptr), abi.O.RDWR | abi.O.CREAT, 0o644);
     const b = lib.open(name);
     expect(!lib.isError(a) and !lib.isError(b), 1);
@@ -148,6 +152,29 @@ pub fn main() noreturn {
         expect(op.lk(y, F_OFD_SETLK, WR, 0, 5) == lib.err(.AGAIN), 39);
         _ = lib.close(x); // its locks go with it
         expect(op.lk(y, F_OFD_SETLK, WR, 0, 5) == 0, 40);
+        // The same file by another name: opened anew by another process
+        // from inside a chroot to its directory (as dpkg, run in a tree,
+        // opens its database's lock). This process's lock and y's are
+        // in its way; flock's too.
+        expect(op.lk(f, F_SETLK, WR, 200, 1) == 0 and flock(a, LOCK.EX | LOCK.NB) == 0, 70);
+        const c5 = lib.syscall(Sys.fork, 0, 0, 0);
+        if (c5 == 0) {
+            var dir_buf: [48]u8 = undefined;
+            const dir_z = std.fmt.bufPrintSentinel(&dir_buf, "{s}", .{dir}, 0) catch unreachable;
+            if (lib.syscall(Sys.chroot, @intFromPtr(dir_z.ptr), 0, 0) != 0) lib.exit(71);
+            const inside = lib.syscall(Sys.open, @intFromPtr(name.ptr + dir.len), abi.O.RDWR, 0);
+            if (lib.isError(inside)) lib.exit(72);
+            if (op.lk(inside, F_SETLK, WR, 200, 1) != lib.err(.AGAIN)) lib.exit(73);
+            if (op.lk(inside, F_OFD_SETLK, WR, 200, 1) != lib.err(.AGAIN)) lib.exit(74);
+            if (op.lk(inside, F_OFD_SETLK, WR, 0, 5) != lib.err(.AGAIN)) lib.exit(75); // y's
+            if (op.get(inside, WR, 200, 1).pid != me) lib.exit(76);
+            if (flock(inside, LOCK.SH | LOCK.NB) != lib.err(.AGAIN)) lib.exit(77);
+            if (op.lk(inside, F_SETLK, WR, 300, 1) != 0) lib.exit(78); // free
+            lib.exit(0);
+        }
+        expect(lib.syscall6(Sys.wait4, c5, @intFromPtr(&status), 0, 0, 0, 0) == c5, 79);
+        if (status != 0) lib.exit(@as(u32, @bitCast(status)) >> 8); // the child's check
+        expect(op.lk(f, F_SETLK, UN, 200, 1) == 0 and flock(a, LOCK.UN) == 0, 80);
         // What is refused.
         expect(op.lk(f, F_SETLK, 9, 0, 1) == lib.err(.INVAL), 41);
         expect(op.lk(f, F_SETLK, WR, -5, 1) == lib.err(.INVAL), 42);

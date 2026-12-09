@@ -383,6 +383,18 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(userland_list);
 
+    // The seed's packages as `.deb` files again (`tools/seed-debs`): what
+    // the QEMU scenario `userland` serves in place of Debian's archive.
+    const seed_debs = b.addExecutable(.{
+        .name = "seed-debs",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/seed-debs/main.zig"),
+            .target = tool_target,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    b.installArtifact(seed_debs);
+
     // Writes a GPT onto a disk image (`tools/mkgpt`), with the kernel's
     // own GPT code. It makes the QEMU tests' NVMe disk, below.
     const mkgpt = b.addExecutable(.{
@@ -663,6 +675,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "deb", "app/deb.zig" },
         .{ "http_get", "app/http_get.zig" },
         .{ "userland_list", "tools/userland-list/list.zig" },
+        .{ "seed_debs", "tools/seed-debs/debs.zig" },
         .{ "util", "app/util.zig" },
         .{ "disk_layout", "app/disk_layout.zig" },
         .{ "vm_regions", "src/kernel/vm_regions.zig" },

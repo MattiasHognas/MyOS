@@ -1,0 +1,57 @@
+# Typed in the "userland" scenario's third boot (scripts/test-qemu.sh), at
+# MyOS's own prompt, an empty state volume of 1 GiB laid over the root:
+# `userland install debian` against the seed's packages, which the host
+# made into .deb files again and serves (`tools/seed-debs`, `net-peer
+# --serve` at the port put in for @PORT@).
+#
+# Cut off twice with Ctrl+C, each time a second into a run of dpkg
+# (waited for by what the command says, so on a machine of any speed):
+# first in the run that unpacks every package, then, in the run after
+# it, in the one that configures them, while the guards against
+# services are in place. After each, at the next prompt: the status
+# (130), `ps` (no dpkg, nothing dpkg started, no userland: all of it
+# ended before the prompt came back), /proc/mounts (nothing mounted in
+# the tree) and no link; after the second also no policy-rc.d.
+#
+# Then the run that does all of it, started in the background with what
+# it says in a file, and a second one beside it, which is refused (the
+# lock on the tree's cache). The first, brought to the foreground, goes
+# on from what is there (the cache checked, the tree not unpacked
+# again, dpkg passing over what it has installed): installed and
+# configured by Debian's own dpkg in the tree, apt's sources written,
+# and the volume's link made; MyOS's own root still (no dpkg there,
+# nothing mounted in the tree); then once more, which has nothing to do.
+curl -f http://10.0.2.2:@PORT@/file/seed.list > /tmp/seed.list
+userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/seed.list
+#until userland: dpkg --force-depends --skip-same-version --unpack
+#wait 1
+\x03
+echo cut-status $?
+ps
+cat /proc/mounts
+ls /var/lib/myos
+userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/seed.list
+#until userland: dpkg --configure --pending
+#wait 1
+\x03
+echo configure-cut-status $?
+ps
+cat /proc/mounts
+ls /var/lib/myos/userlands/debian/usr/sbin/policy-rc.d
+ls /var/lib/myos/userlands/debian/usr/sbin/start-stop-daemon.REAL
+userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/seed.list > /tmp/third.log 2>&1 &
+#wait 3
+userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/seed.list
+echo beside-status $?
+fg
+echo dpkg-status $?
+cat /tmp/third.log
+ls -l /var/lib/myos
+ls /usr/bin/dpkg
+ls /var/lib/myos/userlands/debian/usr/sbin/policy-rc.d
+ls /var/lib/myos/userlands/debian/proc
+cat /proc/mounts
+ps
+userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/seed.list
+echo again-status $?
+exit 0
