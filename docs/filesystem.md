@@ -787,10 +787,25 @@ operation a directory, each whole.
 **Listings.** The state's entries first, without whiteouts; then each
 lower layer's, without the names a layer above has (each asked of the
 layers above by name). The position (`telldir`) says which layer and
-where in it, so nothing is kept in memory and a position stays good. A
-lower layer's own position must fit in 56 bits: EROFS's (a byte offset)
+where in it, so a listing keeps nothing between calls and a position
+stays good. A lower layer's own position must fit in 56 bits: EROFS's (a byte offset)
 does, myfs's (62 bits) does not, so a myfs below the top is not yet a
-layer the system can have (a task under *When needed*).
+layer the system can have (a task under *When needed*). A
+`getdents64` call lists in batches (`Fs.list`): the directory is found
+over the layers once for all the entries that fit a batch, not once an
+entry, and each layer is listed as a batch too (a userland's tree joins
+its path once). The names a layer above has are asked of it only where
+the directory is merged over several layers.
+
+**Which layers apply under a directory** (`reach`: a walk from the root
+asking each layer about each directory on the way, for whiteouts, opaque
+directories and what is no directory) is kept for the 32 directories
+asked about lately (`Reached`, 4.75 KiB in the overlay, nothing taken or
+given back), for as long as nothing changes: a count of the overlay's
+changes, odd while one is under way, says whether what was kept is still
+good, and every change goes through the overlay. Where it says the state
+does not apply (a directory of the image alone), the state is not asked
+at all. Linux's overlayfs keeps the same with each directory's dentry.
 
 **`rename`.** A directory the image has, or has a part of, fails with
 `EXDEV`, as overlayfs's does by default (`mv` copies and removes), and

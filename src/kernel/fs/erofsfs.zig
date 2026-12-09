@@ -178,6 +178,7 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         .busy = blockfs.busy,
         .what = what,
         .node_of = nodeOf,
+        .file_meta = fileMeta,
         .link_of = linkOf,
         // A directory's place on the volume, which never changes.
         .dirs_last = true,
@@ -454,6 +455,20 @@ fn nodeOf(ctx: *anyopaque, handle: u64, _: []const u8) ?vfs.Node {
         return null;
     }
     return .{ .size = f.inode.size, .ctx = @intFromPtr(f), .ops = &ops, .ino = handle };
+}
+
+/// `vfs.Fs.file_meta`: what `stat` says of the file whose nid is
+/// `handle - 1`, as its node's `meta` says it, with no node made (no
+/// record of an open file taken from the heap and given back).
+fn fileMeta(ctx: *anyopaque, handle: u64, out: *vfs.FileMeta) bool {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    var ino: erofs.Inode = undefined;
+    v.vol.inode(handle - 1, &ino) catch return false;
+    if (ino.kind != .file) return false;
+    out.* = .{ .size = ino.size, .meta = metaFor(&ino) };
+    return true;
 }
 
 /// `vfs.Fs.link_of`: the target of the link whose nid is `handle - 1`.

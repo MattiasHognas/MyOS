@@ -518,6 +518,46 @@ the overlay are where they were. The overlay's own in that run:
 `overlay_tree_walk` 1746, 1772; `overlay_create` 6692, 6436;
 `overlay_unlink` 4499, 4201.
 
+A listing through the overlay (FS-54, 2026-12-09). The profile of
+`overlay_tree_walk` run alone has a dozen samples (a walk is some 7 ms,
+the tick 100 Hz), so for the profile only the walk was made 250 times
+a run in a local build of `bench.zig` (993 samples). It said a third
+of the time was the heap: the overlay's `next` took a buffer of
+`PATH_MAX` (above the heap's small blocks: the locked path) for each
+entry, and the userland's tree (`subtree.zig`) joins a path in a block
+of the heap for each call; and each entry found the directory over the
+layers again (`vfs.resolve`, the overlay's `find`: three questions of
+the state's tree and one of the image's). One change at a time, each
+measured in the same looped build, one copy, ns an entry: 1494 at
+first; the buffer only where a directory is merged over layers, 1328;
+a listing in batches (`Fs.list`: `getdents64` resolves once a batch,
+the overlay finds the directory once, the tree joins once), 995;
+EROFS's `file_meta` (a `stat` of a file of the image through the
+overlay made a node and the overlay's record of an open file, both
+from the heap, and gave them back), 687; a directory's `meta_of` asks
+the layers once where its topmost is the lowest, 659; which layers
+apply under a directory kept (`Reached`), and the state not asked
+where it does not apply, 580. What a directory found again on the
+call that ends a listing costs was tried and is too little to see
+(692, 687). The list of functions in `Fs` gives `list` the last place:
+put after `next` it moved `what`, `node_of` and `file_meta` by 8 bytes
+and `overlay_stat` was 463 against 446.
+
+Then the benchmark as it is, main at 1f4b5cc against the change, one
+after the other on an idle machine, the benchmark on eight cores of its
+own (`taskset`), one copy unless said, ns, main → the change:
+`overlay_tree_walk` 1743 → 588 (Linux's 291 in the run of 9573a26:
+2.0 times; `erofs_tree_walk` was 590); `overlay_lookup` 1555 → 1056,
+with 2 copies 1083 → 735, with 4 2123 → 2178; `overlay_stat` 436 →
+446; `overlay_create` 6478 → 6553; `overlay_unlink` 4141 → 4205; paths
+that do not go through the overlay: `native_stat` 424 → 429;
+`native_lookup` 667 → 652; `native_tree_walk` 640 → 599 (a batch is
+one `resolve`); `erofs_lookup` 1034 → 975; `erofs_tree_walk` 594 → 511
+(and its `file_meta`). The Debug suite's deepest stack is what it was,
+10360 bytes; what the overlay keeps costs 4.75 KiB in it, for as long
+as it is mounted, and a `getdents64` call 2 KiB from the heap (it took
+768 bytes, and the overlay 4 KiB an entry).
+
 The heap is kept ahead of need (FS-91, 2026-12-09: a look at one flag
 on the way back to user mode and after an interrupt's handler; an
 allocation that finds its magazine with a block does nothing new).

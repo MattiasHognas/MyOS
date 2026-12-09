@@ -203,7 +203,7 @@ Next free id: IO-18
 
 ## Storage and filesystems
 
-Next free id: FS-101
+Next free id: FS-102
 
 *Planned*
 
@@ -428,19 +428,23 @@ Next free id: FS-101
     when*: a QEMU case updates a running system, restarts into the new
     image, and after an update cut short or an image that does not boot
     comes up in the old one.
-- [ ] **FS-54 A large directory listed through the overlay**: each entry
-  of a lower layer is asked of the layers above by name, and each
-  `getdents64` call finds the directory over the layers again
-  (`fs/overlay.zig`). Measured on `/usr/bin` and
-  `/usr/lib/x86_64-linux-gnu` of Debian's tree, against the same tree
-  on overlayfs over EROFS and ext4 in the Linux guest (taken out of
-  the overlay's measurement, 2026-12-08). The benchmark has it since
-  2026-12-09: `overlay_tree_walk` (the image's tree of 16 by 16 by 16
-  listed and each name looked at through the overlay) is 1.69 µs an
-  entry against Linux's 0.28 µs, where `erofs_tree_walk` is 0.59 µs.
+- [ ] **FS-54 A large directory listed through the overlay, measured on
+  Debian's tree**: `overlay_tree_walk` is 588 ns an entry against
+  1743 ns (2026-12-09: a listing in batches, which layers apply under a
+  directory kept, EROFS's `file_meta`; [development](development.md#storage-against-linux)),
+  2.0 times Linux's 291. What is left is the measurement this task
+  was opened for: `ls -l` of `/usr/bin` and `/usr/lib/x86_64-linux-gnu`
+  of Debian's tree as a userland over the image, against the same tree
+  on overlayfs over EROFS and ext4 in the Linux guest (taken out of the
+  overlay's measurement, 2026-12-08), which the benchmark cannot do yet
+  (its overlay is the image's tree of 16 by 16 by 16 under an empty
+  top). There every directory is the top's, merged with the image's
+  where the image has one: an entry of the image's is asked of the top
+  by name (`hiddenAbove`), and a subdirectory's number found over the
+  layers (`numberEntry`).
   - *Done when*: `ls -l` of both, cached and from the
-    disk, is within twice Linux's, and so is `overlay_tree_walk`, with
-    the numbers in [development](development.md).
+    disk, is within twice Linux's, with the numbers in
+    [development](development.md).
 - [ ] **FS-55 A `stat` and a walk of a tree as fast as ext4's**: with one
   copy `native_stat` is 2.3 times Linux (530 ns against 228 ns; alone
   2.45, 2.27 and 1.96 times with 1, 2 and 4 copies), `native_tree_walk`
@@ -468,6 +472,10 @@ Next free id: FS-101
     and FS-58, which are candidates: this task's profile says which of
     them are done, and in what order, and one it does not bear out is
     taken out again.
+  - 2026-12-09 (FS-54): EROFS has a `file_meta` now (a `stat` of an
+    image's file made a node from the heap and gave it back), and
+    `getdents64` resolves its mount once a batch: `erofs_tree_walk` 594
+    → 511 ns, `native_tree_walk` 640 → 599.
 - [ ] **FS-56 A path copied once**: a path a program gives is copied
   into the first of three buffers of `PATH_MAX` (`syscall.zig`,
   `Path.fromFollowing`), made absolute and plain into the second
@@ -498,17 +506,36 @@ Next free id: FS-101
     test), every call that changes an attribute is seen by the next
     `stat` (a test for each), and `native_stat` and `erofs_lookup` are
     measured before and after with 1, 2 and 4 copies.
-- [ ] **FS-58 A listing in batches**: `getdents64` takes memory from the
-  heap at every call, asks for one entry at a time by the directory's
-  path (`nextEntry(of.path, ...)`), and copies each record to the
-  program by itself (`syscall.zig`, `sysGetdents64`). The directory's
-  object held (FS-52), the filesystem asked for as many entries as fit
-  a buffer the open directory keeps, and one copy out a call.
+- [ ] **FS-58 A listing in batches, from the filesystem down**: since
+  2026-12-09 (FS-54) `getdents64` asks for a batch (`vfs.Fs.list`):
+  the mount found once a batch, the records written into a block of
+  2 KiB and copied out once, the overlay and a userland's tree each
+  finding the directory once a batch. What is left: myfs and EROFS
+  have no `list` of their own, so `vfs.listIn` asks their `next` an
+  entry at a time, each finding the directory by its path again
+  (EROFS keeps the last one listed; myfs walks it) under the volume's
+  lock; and a call still takes its batch and the directory's text from
+  the heap. The directory's object held (FS-52), each filesystem's
+  `list` finding it once, and a buffer the open directory keeps.
   - Candidate of FS-55 (2026-12-08). *Needs* FS-52. *Done when*: a
     call takes nothing from the heap, a listing of 10 000 entries asks
-    the filesystem once a buffer, not once an entry, and
-    `native_tree_walk`, `erofs_tree_walk` and FS-54's listings are
-    measured before and after.
+    myfs and EROFS for the directory once a batch, not once an entry,
+    and `native_tree_walk`, `erofs_tree_walk` and `overlay_tree_walk`
+    are measured before and after.
+- [ ] **FS-101 `seekdir` to a listing's position**: `lseek` of a
+  directory takes only 0 (`syscall.zig`, `sysLseek`), so `seekdir` to a
+  position `telldir` or `getdents64`'s `d_off` gave fails with
+  `EINVAL`, where Linux goes on from there. Every filesystem's
+  position (myfs's, EROFS's, the overlay's with its layer, FAT32's,
+  the ones in memory) taken from a program as it is, so each must be
+  checked to refuse or end at one it never gave, not only to go on
+  from one it did.
+  - Found 2026-12-09 (FS-54's ring-3 case, which could not seek).
+    *Done when*: a ring-3 case lists a directory of each filesystem,
+    goes back to each record's `d_off` and gets the records after it,
+    and positions made up (past the end, between entries, the
+    overlay's with a layer it has not) end the listing or go on
+    without a fault.
 
 *When needed*
 
@@ -1842,9 +1869,56 @@ Next free id: HW-14
 
 ## Testing, CI and observability
 
-Next free id: TEST-12
+Next free id: TEST-14
 
 *When needed*
+
+- [ ] **TEST-13 TCP TIME-WAIT that hung in CI**: twice in two runs of
+  one build (2026-12-09, CI, "QEMU tests (ReleaseSafe)", the whole
+  suite, TCG, one CPU) the case "TCP TIME-WAIT: ended by a new SYN of
+  the same two ends, not an old one; a full table gives up the oldest"
+  did not end in 90 seconds, and the watchdog stopped the run. The case
+  is otherwise done in under a second (850 ms here, 1100 connections
+  over loopback, each wait of 5 seconds at most, a failure returned at
+  once). Here it did not hang in 9 runs of the whole suite with the
+  same source, nor in several of CI's own image (QEMU 11.1.4, and
+  11.1.3 built as CI builds it; on one core shared with a busy loop it
+  took 12.8 s and ended), nor in 40 runs of it alone. Only one timer was pending when it hung, so the
+  thread running the case was not in a wait with a time limit: it was
+  running, or waiting with none. The watchdog's report now shows where
+  the CPU was when the timer came, every kernel thread and the frames
+  it waits in, the timers by whose they are, and TCP's connections by
+  state with the loopback queues (`hangReport` in `src/main.zig`). The
+  next hang says where to look.
+
+- [ ] **TEST-12 `held directories` that counted something wrong**: once
+  (2026-12-09, CI, "QEMU uefi tests_smp (Debug)", the whole suite, TCG,
+  four CPUs) the case "held directories: renamed and removed under
+  readers on several CPUs" failed its check 7: one of its threads
+  (`tests/kernel/walk_cases.zig`: a walker that walks to `f` from the
+  held directory, a holder that walks to the directory and holds it, a
+  reader of its path) counted a wrong answer while `/tmp/helddirs/a`
+  was renamed back and forth. The job passed when run again; not
+  reproduced in 1540 runs of the case alone on that machine type (UEFI,
+  TCG, four CPUs; 1500 with four host cores kept busy), four of the
+  whole UEFI `tests_smp`, nor 3000 alone under KVM. The check now says
+  which thread saw what (check 7xx, the bits in `held_why`): a walk
+  that failed (1), a walk that found no file (2), a held object with
+  neither path (4) or another directory's place (8), a reader with a
+  wrong path (16). One window read in the code, for 2: a walker reads
+  the object's old text (`still` holds), the rename is made and the
+  text rewritten and the change ended (`endChange`) before the walker
+  enters the mount; the walk then starts at the object with the
+  change's count new, misses `f` in the cache (evicted: the whole suite
+  fills the cache; alone it never misses) and asks tmpfs by the old
+  text, which has nothing there, and keeps that as a missing name under
+  the directory's id (`Walk.keep`), which the next walks find. The
+  walker itself drops its answer (`steady` fails), but what was kept
+  stays. If that is it, a walk that asks a filesystem by a held
+  directory's text keeps nothing unless `dirs.still` holds after the
+  answer (FS-52). For 1: none read (the walker counts an error before
+  it looks at `steady`, but the walk's errors are of length and links
+  only).
 
 - [ ] **TEST-11 The `userland` scenario's apt that could not connect**:
   once (2026-12-09, Debug, KVM, two CPUs, the host under load) `apt-get

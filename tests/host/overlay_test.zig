@@ -885,6 +885,61 @@ const Stack = struct {
         return buf[0..n];
     }
 
+    /// `dir` listed by `next`, an entry at a time, as `Listed` writes it.
+    fn listedByNext(k: *Stack, dir: []const u8, out: *Listed) !void {
+        var cookie: u64 = 0;
+        var buf: [vfs.NAME_MAX]u8 = undefined;
+        while (k.fs.next.?(k.fs.ctx, dir, &cookie, &buf)) |e| try out.add(&e, cookie);
+    }
+
+    /// `dir` listed by `list` (`vfs.Fs.list`, through `vfs.listIn`), at
+    /// most `per` entries a call, each call from where the last stopped.
+    fn listedInBatches(k: *Stack, dir: []const u8, per: usize, out: *Listed) !void {
+        var cookie: u64 = 0;
+        var buf: [vfs.NAME_MAX]u8 = undefined;
+        var calls: usize = 0;
+        while (true) : (calls += 1) {
+            if (calls > 100_000) return error.TestUnexpectedResult; // it ends
+            out.left = per;
+            var l: vfs.List = .{ .ctx = out, .take = Listed.take, .name_buf = &buf };
+            vfs.listIn(&k.fs, dir, &cookie, &l);
+            if (out.failed) return error.OutOfMemory;
+            if (!l.full) break;
+            // Stopped for want of room: it took what it could.
+            try expect(out.left == 0);
+        }
+        // At the end, the end it stays.
+        var t: Listed = .{};
+        defer t.deinit();
+        var l: vfs.List = .{ .ctx = &t, .take = Listed.take, .name_buf = &buf };
+        vfs.listIn(&k.fs, dir, &cookie, &l);
+        try expect(!l.full and t.text.items.len == 0);
+    }
+
+    /// `dir` listed in batches of 1, 2, 3 and all is what `next` lists;
+    /// and from the position after each entry, `next` gives the one
+    /// after it (`getdents64`'s `d_off`, `seekdir`).
+    fn expectBatches(k: *Stack, dir: []const u8) !void {
+        var want: Listed = .{};
+        defer want.deinit();
+        try k.listedByNext(dir, &want);
+        for ([_]usize{ 1, 2, 3, 1 << 20 }) |per| {
+            var got: Listed = .{};
+            defer got.deinit();
+            try k.listedInBatches(dir, per, &got);
+            try expectEqualStrings(want.text.items, got.text.items);
+            if (per != 1 << 20) continue;
+            var buf: [vfs.NAME_MAX]u8 = undefined;
+            for (got.afters.items, 0..) |after, i| {
+                var cookie = after;
+                const e = k.fs.next.?(k.fs.ctx, dir, &cookie, &buf);
+                if (i + 1 == got.afters.items.len) {
+                    try expect(e == null);
+                } else try expectEqualStrings(got.nameAt(i + 1), e.?.name);
+            }
+        }
+    }
+
     /// The names in `dir`, sorted, joined with '|'.
     fn listing(k: *Stack, dir: []const u8, out: *std.ArrayList(u8)) !void {
         var names: std.ArrayList([]u8) = .empty;
@@ -895,12 +950,54 @@ const Stack = struct {
         var cookie: u64 = 0;
         var buf: [vfs.NAME_MAX]u8 = undefined;
         while (k.fs.next.?(k.fs.ctx, dir, &cookie, &buf)) |e| try names.append(gpa, try gpa.dupe(u8, e.name));
+        // Listed in batches (`vfs.Fs.list`), it is the same, in the same
+        // order, with the same numbers, however few a batch takes.
+        try k.expectBatches(dir);
         std.mem.sort([]u8, names.items, {}, lessThan);
         out.clearRetainingCapacity();
         for (names.items, 0..) |n, i| {
             if (i != 0) try out.append(gpa, '|');
             try out.appendSlice(gpa, n);
         }
+    }
+};
+
+/// A listing written down: each entry's name, kind, number and the
+/// position after it ("name:kind:ino:after|"), in order; as a
+/// `vfs.List`, taking `left` entries more at most.
+const Listed = struct {
+    text: std.ArrayList(u8) = .empty,
+    afters: std.ArrayList(u64) = .empty,
+    starts: std.ArrayList(usize) = .empty,
+    left: usize = std.math.maxInt(usize),
+    failed: bool = false,
+
+    fn add(t: *Listed, e: *const vfs.DirEntry, after: u64) !void {
+        try t.starts.append(gpa, t.text.items.len);
+        try t.text.print(gpa, "{s}:{s}:{d}:{d}|", .{ e.name, @tagName(e.kind), e.ino, after });
+        try t.afters.append(gpa, after);
+    }
+
+    fn take(ctx: *anyopaque, e: *const vfs.DirEntry, after: u64) bool {
+        const t: *Listed = @ptrCast(@alignCast(ctx));
+        if (t.left == 0) return false;
+        t.left -= 1;
+        t.add(e, after) catch {
+            t.failed = true;
+            return false;
+        };
+        return true;
+    }
+
+    fn nameAt(t: *const Listed, i: usize) []const u8 {
+        const rest = t.text.items[t.starts.items[i]..];
+        return rest[0..std.mem.indexOfScalar(u8, rest, ':').?];
+    }
+
+    fn deinit(t: *Listed) void {
+        t.text.deinit(gpa);
+        t.afters.deinit(gpa);
+        t.starts.deinit(gpa);
     }
 };
 
@@ -1090,6 +1187,41 @@ test "a listing's position stays good, the state's entries first" {
     // At the end, the end it stays.
     try expect(k.fs.next.?(k.fs.ctx, "/etc", &cookie, &buf) == null);
     try expect(cookie < (1 << 63));
+}
+
+test "which layers apply under a directory is kept until a change: the image's directory taken away and made again hides its names" {
+    const k = try Stack.make();
+    defer k.deinit();
+    // Asked twice: the second time from what was kept (the state has no
+    // `/usr`, so it is not asked).
+    for (0..2) |_| {
+        try expect(k.kind("/usr/lib/libc.so") == .file);
+        try expect(k.kind("/usr/lib/myos/init") == .file);
+        try expect(k.kind("/usr/share/doc/deep/file") == .file);
+    }
+    try expectListing(k, "/usr/lib", "libc.so|myos");
+    // `/usr/lib` taken away whole and made again: opaque, the state's
+    // alone, and nothing of the image's is under it any more.
+    try k.fs.unlink.?(k.fs.ctx, &vfs.Name.of("/usr/lib/libc.so"));
+    try k.fs.unlink.?(k.fs.ctx, &vfs.Name.of("/usr/lib/myos/init"));
+    try k.fs.rmdir.?(k.fs.ctx, &vfs.Name.of("/usr/lib/myos"));
+    try k.fs.rmdir.?(k.fs.ctx, &vfs.Name.of("/usr/lib"));
+    try k.fs.mkdir.?(k.fs.ctx, &vfs.Name.of("/usr/lib"));
+    try expect(k.kind("/usr/lib/libc.so") == .none);
+    try expect(k.kind("/usr/lib/myos") == .none);
+    try k.put("/usr/lib/new", "n");
+    try expect(k.kind("/usr/lib/new") == .file);
+    try expectListing(k, "/usr/lib", "new");
+    // And a directory of the image, never changed, as it was.
+    try expect(k.kind("/usr/share/doc/deep/file") == .file);
+    // `/usr/share/doc` taken away: what was kept under it is not used.
+    try k.fs.unlink.?(k.fs.ctx, &vfs.Name.of("/usr/share/doc/deep/file"));
+    try k.fs.rmdir.?(k.fs.ctx, &vfs.Name.of("/usr/share/doc/deep"));
+    try k.fs.rmdir.?(k.fs.ctx, &vfs.Name.of("/usr/share/doc"));
+    try expect(k.kind("/usr/share/doc/deep/file") == .none);
+    try expect(k.kind("/usr/share/doc/deep") == .none);
+    try expectListing(k, "/usr/share", "");
+    try expect(k.untouched());
 }
 
 test "three layers: a whiteout and an opaque directory of a middle one" {
@@ -2389,6 +2521,38 @@ test "a userland tree over the image: what is written goes into the tree on the 
     try u.fs.link.?(u.fs.ctx, &vfs.Name.of("/srv/hostname"), &vfs.Name.of("/srv/again"));
     try expect(kindIn(st, TREE ++ "/srv/again") == .file);
     try expect(kindIn(st, "/srv") == .none);
+    // Listed in batches, the tree's directory (`subtree.zig`'s `list`,
+    // its path joined once) and the overlay's over it: as `next` lists
+    // them, entry for entry.
+    for ([_]*const vfs.Fs{ &u.tree, &u.fs }) |fs| {
+        for ([_][]const u8{ "/", "/srv", "/etc" }) |dir| {
+            var want: std.ArrayList(u8) = .empty;
+            defer want.deinit(gpa);
+            var cookie: u64 = 0;
+            var buf: [vfs.NAME_MAX]u8 = undefined;
+            while (fs.next.?(fs.ctx, dir, &cookie, &buf)) |e| try want.print(gpa, "{s}:{d}:{d}|", .{ e.name, e.ino, cookie });
+            var got: Listed = .{};
+            defer got.deinit();
+            cookie = 0;
+            while (true) {
+                got.left = 1;
+                var l: vfs.List = .{ .ctx = &got, .take = Listed.take, .name_buf = &buf };
+                vfs.listIn(fs, dir, &cookie, &l);
+                if (!l.full) break;
+            }
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(gpa);
+            for (got.afters.items, 0..) |after, i| {
+                const rest = got.text.items[got.starts.items[i]..];
+                var parts = std.mem.splitScalar(u8, rest, ':');
+                const name = parts.next().?;
+                _ = parts.next();
+                try text.print(gpa, "{s}:{s}:{d}|", .{ name, parts.next().?, after });
+            }
+            if (fs == &u.fs) try expect(want.items.len != 0);
+            try expectEqualStrings(want.items, text.items);
+        }
+    }
     // The volume's own file is as it was.
     var buf: [32]u8 = undefined;
     const node = st.lookup(st.ctx, "/var/lib/myos/outside").?;
