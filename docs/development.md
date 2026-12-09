@@ -51,7 +51,7 @@ The console font is not in the repository. Put it in place once:
 
 ```bash
 scripts/fetch-font.sh
-scripts/fetch-sysroot.sh   # done by scripts/build.sh when needed: the C library for dynamically linked programs
+scripts/fetch-sysroot.sh   # done by scripts/build.sh, which fetches when the pinned list changed: the C library for dynamically linked programs
 ```
 
 `scripts/fetch-font.sh` copies kbd's `default8x16` font from
@@ -80,7 +80,7 @@ MYOS_INITRD_EXTRA=extra scripts/build.sh    # the program is /app/<name>
 libstdc++ packages (pinned by checksum) and unpacks the dynamic loader and
 the shared libraries to `sysroot/`, which is not in the repository.
 `scripts/build.sh` puts them into the image at the paths Linux programs
-expect (`/lib64/ld-linux-x86-64.so.2`, `/lib/x86_64-linux-gnu/`). `scripts/build.sh` runs it the first time; offline,
+expect (`/lib64/ld-linux-x86-64.so.2`, `/lib/x86_64-linux-gnu/`). `scripts/build.sh` runs it every time, and it fetches again only when the stamp in `sysroot/.complete` is not that of the pinned list (a `sysroot/` of an older list, copied from another checkout, is replaced); offline,
 everything still builds and statically linked programs run, dynamically
 linked ones do not start, and the kernel tests for them report that they
 were skipped. The pinned packages are in
