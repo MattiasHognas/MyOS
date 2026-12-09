@@ -21,6 +21,10 @@
 //! rights; `/dev/fd/<n>` is the same; `/proc/self/cwd` is the working
 //! directory and `/proc/self/root` the root.
 //!
+//! With three arguments, the second is a directory only a read-only
+//! layer of an overlay has and the third a file in it: held while it is
+//! copied to the writable layer, it is the same directory (`layered`).
+//!
 //! With an argument, the directory to work in (default `/tmp`). Its names
 //! are its process's, and are removed again. Exits with 0, or with the
 //! number of the first failing check.
@@ -260,6 +264,48 @@ fn waitFor(pid: u64) u64 {
     var status: i32 = 0;
     _ = lib.syscall6(Sys.wait4, pid, @intFromPtr(&status), 0, 0, 0, 0);
     return @intCast((status >> 8) & 0xff);
+}
+
+/// `dir` is a directory only a read-only layer of an overlay has, with
+/// the file `name` in it: held by a descriptor and as the working
+/// directory while something is made in it (which copies it to the
+/// writable layer), it is the same directory before and after: the
+/// names in it are found from both, the new one and the layer's, and
+/// its number is what it was. A directory made in it and renamed there
+/// is followed. What was made is removed again.
+fn layered(dir: [*:0]const u8, name: [*:0]const u8) void {
+    const fd = openDir(dir);
+    expect(!lib.isError(fd), 140);
+    expect(chdir(dir) == 0, 140);
+    const before = fstat(fd) orelse lib.exit(141);
+    expect(statAt(fd, name, 0) != null and stat(name) != null, 142);
+    expect(statAt(fd, "dirobj-new", 0) == null and stat("dirobj-new") == null, 143);
+    const made = openAt(fd, "dirobj-new", O.WRONLY | O.CREAT);
+    expect(!lib.isError(made), 144);
+    expect(lib.syscall(Sys.write, made, @intFromPtr("new"), 3) == 3, 144);
+    _ = lib.close(made);
+    expect(std.mem.eql(u8, contents(fd, "dirobj-new"), "new") and std.mem.eql(u8, contents(CWD, "dirobj-new"), "new"), 145);
+    expect(statAt(fd, name, 0) != null and stat(name) != null, 146);
+    const after = fstat(fd) orelse lib.exit(147);
+    expect(after.ino == before.ino and after.dev == before.dev, 147);
+    expect((stat(".") orelse lib.exit(147)).ino == before.ino, 147);
+    expect(std.mem.indexOf(u8, listing(fd), "dirobj-new ") != null, 148);
+    expect(std.mem.indexOf(u8, listing(fd), std.mem.span(name)) != null, 148);
+    // A directory made in it, held, and renamed there.
+    expect(mkdir("dirobj-sub") == 0, 149);
+    const sub = openAt(fd, "dirobj-sub", O.RDONLY | O.DIRECTORY);
+    expect(!lib.isError(sub), 149);
+    expect(rename("dirobj-sub", "dirobj-moved") == 0, 150);
+    const in_sub = openAt(sub, "f", O.WRONLY | O.CREAT);
+    expect(!lib.isError(in_sub), 151);
+    _ = lib.close(in_sub);
+    expect(statAt(fd, "dirobj-moved/f", 0) != null and stat("dirobj-sub") == null and statAt(sub, "f", 0) != null, 152);
+    expect(lib.syscall(Sys.unlinkat, sub, @intFromPtr("f"), 0) == 0 and statAt(sub, "f", 0) == null, 153);
+    _ = lib.close(sub);
+    expect(rmdir("dirobj-moved") == 0, 154);
+    expect(lib.syscall(Sys.unlinkat, fd, @intFromPtr("dirobj-new"), 0) == 0, 155);
+    expect(statAt(fd, "dirobj-new", 0) == null and stat("dirobj-new") == null and statAt(fd, name, 0) != null, 156);
+    _ = lib.close(fd);
 }
 
 pub fn main() noreturn {
@@ -519,6 +565,9 @@ pub fn main() noreturn {
     expect(umount(at(0, "/mp")) == 0, 136);
     _ = lib.close(under);
     expect(rmdir(at(0, "/mp")) == 0, 137);
+
+    // --- A directory a read-only layer has (the second argument).
+    if (args.len > 3) layered(args[2], args[3]);
 
     // --- Away again.
     expect(chdir("/") == 0, 120);

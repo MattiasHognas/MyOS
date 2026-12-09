@@ -701,17 +701,17 @@ pub const Fs = struct {
     /// for as long as the filesystem is mounted, wherever it is renamed
     /// to, its only one, and never another's after it (myfs's inode
     /// numbers, the filesystem in memory's entry numbers, EROFS's places
-    /// on a volume that does not change). The cache of names then keeps
+    /// on a volume that does not change, and of a filesystem laid over
+    /// such ones the handle of the topmost read-only layer that has the
+    /// directory, or the top's own: `fs/overlay.zig`). The cache of names then keeps
     /// the names in a directory under an id made of the mount's and that
     /// handle (`dirId`), the same one whenever the directory is looked up
     /// again, and a walk from a held directory starts at it (`From`),
     /// with no walk to it. False: a directory is known by where a walk
     /// from the root finds it, and one held is walked to by its path:
-    /// FAT32 (a directory's handle is a place on the disk, used again),
-    /// a filesystem laid over others (a merged directory has two handles
-    /// in its life: a lower layer's until something is made in it, the
-    /// top's from then on), and `/proc`, `/sys` and `/dev/pts`, of which
-    /// nothing is kept (`uncached`).
+    /// FAT32 (a directory's handle is a place on the disk, used again)
+    /// and `/proc`, `/sys` and `/dev/pts`, of which nothing is kept
+    /// (`uncached`).
     dirs_last: bool = false,
     /// The functions that change the filesystem; all null for one that
     /// cannot be changed. Each is given the name it changes as the

@@ -24,8 +24,11 @@
 # (the host's `mkfs.ext4`), 3 FAT32 (`tools/mkfat`), 4 EROFS
 # (`tools/mkerofs`, holding the files the read benchmarks read). MyOS
 # measures myfs, FAT32 and EROFS; Linux ext4, FAT32 and EROFS (its NVMe
-# driver, FAT and EROFS are modules of the host's kernel, which go into
-# its image). The disk is `cache=none,aio=native`: QEMU opens the file
+# driver, FAT, EROFS and overlayfs are modules of the host's kernel,
+# which go into its image); and each an overlay of a new directory of
+# its own filesystem over the EROFS volume (`overlay_*`: Linux mounts
+# overlayfs itself; MyOS's test kernel lays the overlay and runs the
+# benchmark a second time for it, `image_cases.benchOverlay`). The disk is `cache=none,aio=native`: QEMU opens the file
 # with O_DIRECT, so the host's page cache is not a second cache under
 # either guest (a "cold" read comes from the host's disk), and the
 # emulated disk says it has a volatile write cache, so a guest's Flush
@@ -168,10 +171,10 @@ fi
 haltpoll="$(dirname "$kernel")/kernel/drivers/cpuidle/cpuidle-haltpoll.ko.zst"
 [[ -r "$haltpoll" ]] && cp "$haltpoll" "$cpio_dir/" || echo "bench: no cpuidle-haltpoll module at $haltpoll: Linux will halt without polling" >&2
 # The storage benchmarks' modules of the host's kernel (ext4 is built
-# into it): the NVMe driver with what it needs, FAT and EROFS.
+# into it): the NVMe driver with what it needs, FAT, EROFS and overlayfs.
 mkdir -p "$cpio_dir/modules"
 for m in drivers/nvme/common/nvme-keyring drivers/nvme/common/nvme-auth drivers/nvme/host/nvme-core \
-    drivers/nvme/host/nvme fs/fat/fat fs/fat/vfat fs/erofs/erofs; do
+    drivers/nvme/host/nvme fs/fat/fat fs/fat/vfat fs/erofs/erofs fs/overlayfs/overlay; do
     f="$(dirname "$kernel")/kernel/$m.ko.zst"
     [[ -r "$f" ]] && cp "$f" "$cpio_dir/modules/" || echo "bench: no module at $f: Linux may not see the disk or that filesystem" >&2
 done

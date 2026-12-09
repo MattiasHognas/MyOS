@@ -467,6 +467,56 @@ each in turn on an idle machine, one copy, ns, main → the change:
 path). Nothing else moved by more than it moves between two rounds of
 one build.
 
+A walk from a held directory of the overlay starts at the object too
+(FS-52, 2026-12-09): the system's root is an overlay, so this is where
+every relative path of an installed system goes. Nothing of the walk
+changed; the overlay gives a directory one handle for as long as it is
+there (the topmost read-only layer's of it, copied up or not, else the
+top's own: [decisions](decisions.md)), which is all the walk from the
+object needed (over a layer with no such handles, the archive in
+memory, the overlay is as it was). An absolute path runs the code it
+ran. What it costs is
+in the overlay, where the cache of names has no answer: a directory of
+the top looked up, or changed in, has the layers below asked by its
+path (one look that ends at the first name they have not, for a
+directory the top alone has; a change in one known by the top's own
+handle asks nothing more than before).
+
+There was no benchmark through an overlay, so `tools/bench` has
+`overlay_create`, `overlay_stat`, `overlay_unlink`, `overlay_lookup`
+and `overlay_tree_walk` now ([below](#storage-against-linux)). For
+guidance only, on a machine with other work on it, one boot each
+(`run.sh --only overlay --myos-only`), one copy, ns, the same build
+with the overlay's handles said not to last → the change:
+`overlay_tree_walk` (the image's tree, three directories below the
+mount, each name looked at from its directory's descriptor) 1806 →
+1690 and 1690 again, and run alone (`--only overlay_tree_walk`) 1595
+→ 1492 (−6% both ways: the 100 to 116 ns an entry are what
+`native_tree_walk` and `erofs_tree_walk` gained, of a larger whole,
+most of it the listing: FS-54); `overlay_stat` (absolute paths) 438 →
+443, 441, 443; `overlay_lookup` 1454 → 1470, 1441, 1492 (its runs are
+1140 to 2180 apart in one boot); `overlay_create` 5984 → 6097 with the
+layers asked on every change, 6033 and 5974 once a change in a
+directory of the top alone asks nothing more; `overlay_unlink` 3644 →
+3683, 3666, 3643. Against Linux's overlayfs (ext4 over EROFS) in that run:
+`overlay_stat` 1.6 times, `overlay_lookup` 2.3, `overlay_create` 1.2
+(3.1 and 6.4 with 2 and 4 copies, as `native_create`), `overlay_unlink`
+1.2, `overlay_tree_walk` 6.1. The suite's deepest stack in a Debug
+build is what it is on main at 610b6f2, 10360 bytes (the lookup in
+EROFS read cold on the test's own thread; 16 more than the 10344
+written above, on main already).
+
+The whole set against main at 9573a26 (`tools/bench/results/9573a26.csv`,
+`5b65080.csv`), two rounds each in turn, the benchmark on eight cores
+of its own, one copy, ns, main → the change: `native_stat` 452, 437 →
+413, 416; `native_lookup` 604, 621 → 613, 621; `native_tree_walk` 628,
+656 → 638, 646; `erofs_lookup` 1052, 1062 → 1061, 1065;
+`erofs_tree_walk` 590, 606 → 669, 605: paths that do not go through
+the overlay are where they were. The overlay's own in that run:
+`overlay_stat` 439, 428; `overlay_lookup` 1556, 1573;
+`overlay_tree_walk` 1746, 1772; `overlay_create` 6692, 6436;
+`overlay_unlink` 4499, 4201.
+
 The heap is kept ahead of need (FS-91, 2026-12-09: a look at one flag
 on the way back to user mode and after an interrupt's handler; an
 allocation that finds its magazine with a block does nothing new).
@@ -583,7 +633,16 @@ host's memory, `cache=unsafe` would make Flush free, `writethrough` and
 and 4 CPUs. Linux's NVMe driver, FAT and EROFS are modules of the host's
 kernel (7.3), which `run.sh` puts into its initramfs; ext4 is built in.
 MyOS measures myfs, FAT32 and EROFS, Linux ext4, FAT32 and EROFS; myfs
-and ext4 are compared as `native_*`, a system's own filesystem.
+and ext4 are compared as `native_*`, a system's own filesystem. Last
+comes an overlay as an installed system's root is one (`overlay_*`,
+since 2026-12-09): a new, empty directory of the native volume laid
+over the EROFS volume. Linux mounts overlayfs for it (a module too);
+MyOS's `mount` makes no overlay, so the test kernel's "bench" scenario
+lays it (`image_cases.benchOverlay`, the top a directory of the myfs
+volume as a userland's tree is) and runs the program a second time for
+those benchmarks alone: `create`, `stat` and `unlink` on the upper
+layer through it, `lookup` and `tree_walk` in what the EROFS volume
+holds.
 
 **The benchmarks**, each a fixed amount of work per run (a warm-up and five
 runs, each after an untimed preparation; reads stop after 2 s of a run):

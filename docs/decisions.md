@@ -815,17 +815,45 @@ A decision that is changed is changed here too, with the date and why.
   a rename); the filesystems in memory (`/tmp`, `/dev`, the
   initramfs), the entry's number, the same; EROFS, the directory's
   place on the volume, which never changes; a subtree of one of these,
-  its own. The overlay falls back to the path: a merged directory is
-  known by its lower layer's handle until it is copied up and by the
-  top's after, so one directory has two handles in its life, and a
-  pair of the layers' handles would change at the copy-up too; it
-  needs merged directories as objects of its own, which is the
-  overlay's part of FS-52. FAT32 falls back too (a directory's handle
+  its own. The overlay fell back to the path then: a merged directory
+  was known by its lower layer's handle until it was copied up and by
+  the top's after, so one directory had two handles in its life (the
+  next point gives it one). FAT32 falls back too (a directory's handle
   is where it is on the disk, which another gets after it), and
   `/proc`, `/sys` and `/dev/pts`, of which nothing is kept. Chosen
   over a pinned entry of the cache for each held directory (Linux's
   way: it makes the cache hold what it may not drop, and a rename move
   entries) and over a table from handles to entries.
+- **An overlay's directory is known by the read-only layer's handle of
+  it, copied up or not** (2026-12-09; FS-52, after the above). The
+  overlay gave a directory the handle of the topmost layer that has
+  it, which changed when the directory was copied up, so a walk from a
+  held directory of the system's root went by the text. A handle that
+  lasts needs no objects of the overlay's own: a directory a read-only
+  layer has is known by the topmost such layer's handle of it, before
+  the top has a copy and after, and only a directory of the top alone
+  by the top's. It lasts because the read-only layers never change, a
+  directory one of them has a part of is never renamed (`EXDEV`, as
+  overlayfs's default), nor is a directory above it, and a directory
+  made where such a one was taken away is opaque: the top's alone, by
+  another handle, which is right, since it is another directory. A
+  directory of the top alone is renamed only to where no read-only
+  layer has a name, so it never comes to be merged. The layer's index
+  is above 38 bits of the layer's own handle, so that both fit the 40
+  bits the cache's id of a directory has (it was in the top byte). Over
+  a layer whose directories have no handle that lasts (the archive in
+  memory) nothing of this is done: a directory there is known by the
+  topmost layer's handle as before, and walked to by its path. What
+  it costs: when a directory of the top is looked up and not in the
+  cache, and when a change is made in one, the layers below are asked
+  by its path, once where none has it (the look fails at the first
+  name they have not: a userland's tree over the image), and with a
+  walk over the layers where one does, to know that nothing above
+  hides it. Chosen over a table of the overlay's merged directories
+  (memory for every directory looked up, kept in step with the cache
+  of names, which may drop anything) and over a mark on the top's
+  copy naming the directory it was copied from (a change of myfs's
+  format, for what the layers say when asked).
 - **A move of a directory is announced, and readers wait for it**
   (2026-12-09; FS-52). Between a filesystem's `rename` of a directory
   and the rewriting of the held paths, a path made from a held
