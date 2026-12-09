@@ -76,13 +76,17 @@ pub const COW: u64 = 1 << 10;
 /// it into the child as it is, writable or not, never copy-on-write.
 /// Another bit for software.
 pub const SHARED_MAP: u64 = 1 << 11;
-/// A page of a file in the page cache, mapped shared (`filemap.zig`; with
-/// `SHARED_MAP` too): writable only while the cache has it dirty. It is
-/// mapped read-only first; a write faults, which marks it dirty and makes
-/// the entry writable; writing it back takes the write permission away
-/// again first. So `protect` never makes such an entry writable, and
-/// `fork` does not copy it (the child faults it in, and the file's object
-/// knows it as one of its mappers). A bit the CPU leaves to software.
+/// A page of a file in the page cache (`filemap.zig`), each entry one of
+/// its owners. Mapped shared (with `SHARED_MAP` too): writable only while
+/// the cache has it dirty. It is mapped read-only first; a write faults,
+/// which marks it dirty and makes the entry writable; writing it back
+/// takes the write permission away again first. Mapped private (without
+/// `SHARED_MAP`): never writable; a write faults and gets a copy of its
+/// own (`copyFilePage`), as a page shared since a `fork` does. So
+/// `protect` never makes such an entry writable, and `fork` does not copy
+/// it (the child faults it in, and the file's object knows it as one of
+/// its mappers: Linux's `fork` leaves a file's pages to the child's faults
+/// too). A bit the CPU leaves to software.
 pub const FILE_MAP: u64 = 1 << 52;
 /// Page table entry flag: instruction fetches are not allowed (requires EFER.NXE).
 pub const NX: u64 = 1 << 63;
@@ -922,6 +926,28 @@ pub fn breakCow(root: u64, virt: u64) error{OutOfMemory}!bool {
     @atomicStore(u64, slot, 0, .release);
     flushEverywhere(root, virt & ~@as(u64, pmm.PAGE_SIZE - 1), 1);
     @atomicStore(u64, slot, page | (e & ~ADDR_MASK & ~COW) | WRITABLE, .release);
+    pmm.release(old);
+    return true;
+}
+
+/// Give the address space `root` a copy of its own of the file's page
+/// (`FILE_MAP`, a private mapping's: never writable) mapped at `virt`,
+/// writable, and let go of the cache's page. False if there is no such
+/// entry there. Out of memory if there is no page for the copy. The
+/// caller holds the address space's lock. As `breakCow`: the entry is
+/// taken out and flushed everywhere before the copy is put in. The cache's
+/// page may be written by `write` meanwhile: the copy is what it held at
+/// one moment, as on Linux.
+pub fn copyFilePage(root: u64, virt: u64) error{OutOfMemory}!bool {
+    const slot = leafEntryPtr(root, virt) orelse return false;
+    const e = slot.*;
+    if (e & PRESENT == 0 or e & FILE_MAP == 0 or e & SHARED_MAP != 0) return false;
+    const old = e & ADDR_MASK;
+    const page = pmm.alloc() orelse return error.OutOfMemory;
+    @memcpy(pmm.physToVirt(page)[0..pmm.PAGE_SIZE], pmm.physToVirt(old)[0..pmm.PAGE_SIZE]);
+    @atomicStore(u64, slot, 0, .release);
+    flushEverywhere(root, virt & ~@as(u64, pmm.PAGE_SIZE - 1), 1);
+    @atomicStore(u64, slot, page | (e & ~ADDR_MASK & ~FILE_MAP & ~COW & ~ACCESSED) | WRITABLE, .release);
     pmm.release(old);
     return true;
 }

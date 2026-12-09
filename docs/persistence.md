@@ -248,11 +248,23 @@ EROFS) is filled page by page as the program touches it, as on Linux: a
 page not touched costs nothing, and a page is read when it first is
 (the fault lets the address-space lock go while the disk is read, and
 looks again after: `user_memory.zig`, "A page of a file on a disk"). A
-page read is the program's own from then on; what the file says later is
-seen only in pages not touched yet (POSIX leaves that open). A page
-wholly past the file's end gives `SIGBUS`. **Not as on Linux:** a page
-read before the file was cut short stays readable after it (Linux takes
-clean private pages away too, as they are the cache's).
+page wholly past the file's end gives `SIGBUS`.
+
+Of a **myfs** file (and one of an overlay over myfs, as the installed
+Debian's tree is), a page read is the page cache's own page, mapped
+read-only, the same in every process that maps the file (a library's
+code is in memory once, however many programs use it; `execve` maps a
+program and its dynamic loader the same way): what `write` puts in the
+file later is seen there, as on Linux. The program's first write to
+the page gives it a copy of its own, which nothing changes after; the
+file and the other mappings stay as they were. A file cut short takes
+the pages past its new end out of the mapping, copies too: touching one
+gives `SIGBUS`, as on Linux. `fork` leaves the cache's pages to the
+child's own faults (Linux does the same with a file's pages not
+written). **Not as on Linux:** of a FAT32 or EROFS file, a page read is
+the program's own from then on (what the file says later is seen only in
+pages not touched yet; POSIX leaves that open), and it stays readable
+after the file is cut short (IO-18).
 
 A shared mapping (`MAP_SHARED`) of a **myfs** file maps the page cache's
 pages of that file (`src/kernel/filemap.zig`): one copy, which `read`,

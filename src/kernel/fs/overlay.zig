@@ -1727,6 +1727,7 @@ const follow_ops: vfs.Ops = .{
     .read = followRead,
     .read_checked = followReadChecked,
     .read_user = followReadUser,
+    .map_object = followMapObject,
     .truncate = followTruncate,
     .size = followSize,
     .on_disk = true,
@@ -1749,6 +1750,16 @@ const follow_bare_ops: vfs.Ops = blk: {
     ops.mode = followMode;
     break :blk ops;
 };
+
+/// `vfs.Ops.map_object`: the object of the file its reads go to now (a
+/// mapping made before a copy-up goes on mapping the lower file, as on
+/// Linux's overlayfs); `Invalid` where that layer has none (the
+/// initrd's files: mapped as their own then).
+fn followMapObject(node: *const vfs.Node) vfs.Error!vfs.Node {
+    const n = followOf(node).now();
+    const map = n.ops.map_object orelse return error.Invalid;
+    return map(n);
+}
 
 fn followRead(node: *const vfs.Node, offset: u64, buf: []u8) usize {
     return vfs.read(followOf(node).now(), offset, buf);

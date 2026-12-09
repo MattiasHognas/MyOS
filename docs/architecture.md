@@ -293,7 +293,11 @@ program or become page tables are zeroed first. Read: `src/kernel/pmm.zig`,
 allows them. Mapping never replaces a mapping, and either succeeds or
 changes nothing. A process's memory is a list of regions beside its page
 tables (what `mmap` made, with its permissions and file); pages come when
-they are touched, and `fork` shares them copy-on-write. Read:
+they are touched, and `fork` shares them copy-on-write. A file's pages
+mapped from a disk are the page cache's, in every process that maps
+them, shared or private (a private mapping's until it writes one, then
+a copy of its own), and `execve` maps a program and its loader from
+there too (`src/kernel/filemap.zig`, `elf.zig`). Read:
 `src/arch/x86_64/vmm.zig`, `src/kernel/vm_regions.zig`,
 `src/kernel/user_memory.zig`.
 
