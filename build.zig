@@ -646,6 +646,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "sysret", "src/arch/x86_64/sysret.zig" },
         .{ "fpu", "src/arch/x86_64/fpu.zig" },
         .{ "page_bitmap", "src/kernel/page_bitmap.zig" },
+        .{ "heap_ahead", "src/kernel/heap_ahead.zig" },
         .{ "raw_spinlock", "src/kernel/sync/raw_spinlock.zig" },
         .{ "lock_order", "src/kernel/sync/lock_order.zig" },
         .{ "random_core", "src/kernel/random_core.zig" },

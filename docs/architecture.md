@@ -273,7 +273,50 @@ they are touched, and `fork` shares them copy-on-write. Read:
 small blocks in size classes from slabs, with a stack of free blocks per
 CPU (as Bonwick's magazines), large ones from a first-fit list. Stacks in
 their own region with guard pages, so an overflow faults instead of
-corrupting memory. Read: `src/kernel/heap.zig`, `kstack.zig`.
+corrupting memory. Read: `src/kernel/heap.zig`, `heap_ahead.zig`,
+`kstack.zig`.
+
+The heap is kept ahead of need, because an allocation is made at the
+bottom of the deepest paths there are (a filesystem call reading a node
+cold) and a stack is 16 KiB: what state the heap is in must not decide
+how deep such a path goes.
+
+- *What is kept.* Four whole slabs (128 KiB), cut and aligned, beside
+  the free list, and 128 KiB free at the end of the heap, where the
+  first-fit search ends when nothing lower fits. A size class that has
+  run out takes a ready slab with nothing to search; a large block up to
+  that size is cut without growing. 256 KiB at most and the stack of one
+  thread, on any machine. Compared to Linux: its reserve for allocations
+  that cannot wait (`min_free_kbytes`) is the square root of sixteen
+  times the memory in KiB, 2.9 MiB on a machine of 512 MiB and 512 KiB
+  on one of 16 MiB.
+- *The marks.* Under two slabs, or under 64 KiB at the end, a flag is
+  set, in the slow path that took the slab or cut the block, under the
+  heap lock it holds anyway. An allocation served by the CPU's magazine
+  does nothing new.
+- *Who refills.* The way back to user mode from a system call and from a
+  page fault, on the thread's own stack, where it is shallowest (one
+  look at the flag when nothing is short); and a thread of the heap's
+  own for the kernel's threads, which never go back to user mode. An
+  allocation cannot wake that thread (it may be made under the
+  scheduler's lock, and its stack is the deep one), so an interrupt's
+  handler does, on the interrupt stack, when it finds the flag set. A
+  refill cuts slabs from the free list and grows the end, a step at a
+  time under the heap lock.
+- *When that was not enough* (a call that takes more than the stock, no
+  interrupt since): the allocation is served as it was before there was
+  a stock, by searching the free list and mapping pages, and succeeds or
+  fails as it did; but that part runs on the CPU's interrupt stack
+  (`context.callOnStack`). Interrupts are off under the heap's locks, so
+  nothing else comes onto that stack meanwhile; an allocation made from
+  an interrupt's handler is on it already and stays where it is, as does
+  one before the CPU has such a stack. When memory runs out the ready
+  slabs go back to the free list with what the CPUs keep.
+
+Measured in a Debug build (2026-12-09): an allocation that needs a new
+slab and grows the heap went 2064 bytes deeper on its caller's stack
+than one served by the magazine, and now goes 480 deeper, whether the
+slab was ready or not ([testing](testing.md#stack-frame-check)).
 
 **Threads and scheduling.** A ready queue per CPU, round robin with a
 50 ms time slice, under one scheduler lock; kernel code can be preempted.

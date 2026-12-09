@@ -2532,9 +2532,12 @@ fn kernelStacks() TestError!void {
 }
 
 /// How deep an allocation goes that has to grow the heap, against one
-/// that does not (`helpers.allocDepth`): `reportStackPeaks` adds the
-/// difference to the suite's peak, as the worst case of it. Nothing is
-/// checked where stack use is not measured.
+/// that does not (`helpers.allocDepth`), for a small block and for a
+/// large one: `reportStackPeaks` adds the larger difference to the
+/// suite's peak, as the worst case of it, and holds that against the
+/// limit too. The growth itself is on the CPU's interrupt stack
+/// (`heap.zig`, `growAway`), so what is left of the difference is the way
+/// to a new slab. Nothing is checked where stack use is not measured.
 fn allocGrowthDepth() TestError!void {
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
@@ -2543,9 +2546,28 @@ fn allocGrowthDepth() TestError!void {
     var growing = myfs_cases.onThread(helpers.allocDepthGrowing);
     // (Another CPU may have taken the growth asked for: once more.)
     if (growing == 0) growing = myfs_cases.onThread(helpers.allocDepthGrowing);
-    var buf: [96]u8 = undefined;
-    serial.puts(std.fmt.bufPrint(&buf, "MYOS_ALLOC_DEPTH ordinary={d} growing={d}\n", .{ plain, growing }) catch "");
+    const large = myfs_cases.onThread(helpers.allocDepthLarge);
+    var large_growing = myfs_cases.onThread(helpers.allocDepthLargeGrowing);
+    if (large_growing == 0) large_growing = myfs_cases.onThread(helpers.allocDepthLargeGrowing);
+    var buf: [128]u8 = undefined;
+    serial.puts(std.fmt.bufPrint(&buf, "MYOS_ALLOC_DEPTH ordinary={d} growing={d} large={d} large_growing={d}\n", .{ plain, growing, large, large_growing }) catch "");
     try check(plain != 0 and growing > plain and growing < helpers.STACK_WARN_BYTES);
+    try check(large != 0 and large_growing != 0 and large_growing < helpers.STACK_WARN_BYTES);
+}
+
+/// The heap kept ahead of need: its stock of slabs driven under the low
+/// mark and filled again by its thread and by the call the way back to
+/// user mode makes, with nothing grown under an allocation
+/// (`helpers.heapKeptAhead`).
+fn heapKeptAhead() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    const failed = helpers.heapKeptAhead();
+    if (failed != 0) {
+        var buf: [64]u8 = undefined;
+        serial.puts(std.fmt.bufPrint(&buf, "  kept-ahead check {d} failed\n", .{failed}) catch "");
+    }
+    try check(failed == 0);
 }
 
 /// The stack high-water mark measures what threads really use.
@@ -4751,10 +4773,17 @@ noinline fn runCase(func: *const fn () TestError!void, alone: bool) bool {
 }
 
 /// For `reportStackPeaks` (in a frame of its own).
-noinline fn sayPeakGrowing(peak: usize) void {
-    if (helpers.alloc_depth == 0 or helpers.alloc_depth_growing <= helpers.alloc_depth) return;
+/// True if it is past the warning level. Nothing is said, and nothing is
+/// too deep, in a run that did not measure the allocations (a run of
+/// some cases only).
+noinline fn sayPeakGrowing(peak: usize) bool {
+    const extra = helpers.allocDepthExtra();
+    if (extra == 0) return false;
     var line: [96]u8 = undefined;
-    serial.puts(std.fmt.bufPrint(&line, "MYOS_STACK_PEAK_GROWING bytes={d} of={d}\n", .{ peak + helpers.alloc_depth_growing - helpers.alloc_depth, helpers.STACK_SIZE }) catch unreachable);
+    serial.puts(std.fmt.bufPrint(&line, "MYOS_STACK_PEAK_GROWING bytes={d} of={d} limit={d}\n", .{ peak + extra, helpers.STACK_SIZE, helpers.STACK_WARN_BYTES }) catch unreachable);
+    const over = peak + extra > helpers.STACK_WARN_BYTES;
+    serial.puts(if (over) "[FAIL] kernel stack usage below the warning level had the deepest allocation grown the heap\n" else "[PASS] kernel stack usage below the warning level had the deepest allocation grown the heap\n");
+    return over;
 }
 
 /// Print the deepest use of any kernel stack and of any emergency stack in
@@ -4772,9 +4801,10 @@ noinline fn reportStackPeaks() usize {
     serial.puts(std.fmt.bufPrint(&peak_line, "MYOS_STACK_PEAK bytes={d} of={d} limit={d}\n", .{ peak, helpers.STACK_SIZE, helpers.STACK_WARN_BYTES }) catch unreachable);
     // What it would have been had the allocation at the deepest point
     // been one that grows the heap (`allocGrowthDepth`; not every deepest
-    // point is an allocation, so at most this). Said, not checked: the
-    // growth is to leave the caller's stack (docs/todo.md, FS-91).
-    sayPeakGrowing(peak);
+    // point is an allocation, so at most this). Held against the limit as
+    // the peak is: which of the two an allocation is depends on what ran
+    // before it, and must not decide whether a stack is deep enough.
+    if (sayPeakGrowing(peak)) too_deep += 1;
     // Why: the chain of calls where a stack was found deepest at an
     // allocation or a wait (a little above the peak itself, which is
     // somewhere below such a place).
@@ -5067,6 +5097,7 @@ fn runCases() noreturn {
         .{ .name = "guarded kernel stacks (alloc, guard page, free, reuse)", .func = kernelStacks },
         .{ .name = "kernel stack high-water mark", .func = stackUsage },
         .{ .name = "how deep an allocation that grows the heap goes", .func = allocGrowthDepth },
+        .{ .name = "the heap is kept ahead of need: its stock taken under the mark is filled again, by its thread and on the way back to user mode, with nothing grown under an allocation", .func = heapKeptAhead, .alone = true },
         .{ .name = "process lifecycle and cleanup", .func = processLifecycle },
         .{ .name = "random-number generator (seeding, balance, bounds)", .func = randomNumbers },
         .{ .name = "freed memory is poisoned, user pages are zeroed", .func = poisonAndZero },

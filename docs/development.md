@@ -384,6 +384,17 @@ through `names_core.Interface` at each pass, `Walked` 16 bytes larger).
 The profile (`--only`) was no help here: a timer tick at 100 Hz gives
 about a dozen samples in a benchmark this short.
 
+The heap is kept ahead of need (FS-91, 2026-12-09: a look at one flag
+on the way back to user mode and after an interrupt's handler; an
+allocation that finds its magazine with a block does nothing new).
+Measured as neither faster nor slower, 89573fa against main at
+eafe3fa, two runs of each in turn on an idle machine, one copy, ns
+(`89573fa.csv` holds the second), main → the change: `getppid` 31, 31
+→ 32, 32; `clock_gettime_syscall` 45 → 45; `pipe_pingpong` 432 → 429;
+`native_stat` 415, 419 → 417, 407; `native_create` 3910, 4003 → 3979,
+3969; `native_unlink` 2376, 2574 → 2405, 2393; `fork_wait` 9288, 9301
+→ 9496, 9492; `erofs_lookup` 1091, 1043 → 1279, 1051.
+
 The last close of a removed file frees it itself (FS-97, 2026-12-09:
 the hand-over of a page object's last hold marked in the count's own
 word). Measured as neither faster nor slower, 101ba31 against main at

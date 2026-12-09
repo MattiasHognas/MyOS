@@ -42,6 +42,7 @@ const root = @import("root");
 
 const assert = @import("../../kernel/debug/assert.zig");
 const dispatcher = @import("../../kernel/syscall.zig");
+const heap = @import("../../kernel/heap.zig");
 const process = @import("../../kernel/process.zig");
 const signal = @import("../../kernel/signal.zig");
 const thread = @import("../../kernel/thread.zig");
@@ -207,6 +208,11 @@ export fn syscall_handler_c(f: *Frame) callconv(.c) u64 {
 /// inlined, so that its stack frame is not under the system call's (a
 /// frame is made whole when a function is entered).
 noinline fn leave(f: *Frame, number: u64) u64 {
+    // What the call took of the heap's stock of slabs and of free memory
+    // is put back here, where the stack is at its shallowest, so that the
+    // next call finds it at the bottom of its deepest path (one look at a
+    // flag when nothing is short; `heap.keepAhead`).
+    if (heap.isShort()) heap.keepAhead();
     // A signal to deliver, or an interrupted call to make again: either
     // rewrites the registers, which `iretq` then restores whole. Looked
     // for only if there may be something (one look at the thread).

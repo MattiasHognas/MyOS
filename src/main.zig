@@ -585,6 +585,7 @@ noinline fn initRest() void {
     kernel.stats.initCpu(); // the boot CPU's counters (the others make theirs as they come up)
     kernel.profile.initCpu();
 
+    heap.startKeeper(); // the heap kept ahead of need from here on
     kernel.pagecache.init(); // before the disks: they may be read through it from now on
     initrd_image = findModule("initrd.tar") orelse @panic("no initrd.tar module");
     pci.scan();
