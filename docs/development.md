@@ -114,7 +114,7 @@ scripts/run-qemu.sh   # boots into the shell; try "ls /usr/bin", or "exit"
 | `zig build test` | Host tests, the model checks, the stack frame and syscall dispatch checks and QEMU scenarios. |
 | `zig build coverage` | Host tests under kcov; report in `zig-out/coverage/`. |
 | `scripts/fetch-seed.sh` | Fetch the seed (Debian's first tree, [below](#the-seed-debians-first-tree)) into `zig-out/seed/seed.tar` from the "Seed" workflow's artifact (with `gh`) and check it against `tools/seed/seed.sha256`; does nothing when it is there, or when none is pinned; says what to do when there is none to fetch. `scripts/build.sh --package-test` then also makes `zig-out/test/os-seed.iso`, which the QEMU scenario `seed` boots. |
-| `scripts/test-release.sh` | Build a release (`scripts/build.sh --release 0.0.0-test`), check its files (one ISO, the kernel with symbols, `SHA256SUMS`; nothing of Debian's on the ISO) and boot that ISO with the release kernel and an empty disk: the prompt from memory, `myos-install`, then the disk alone ([testing](testing.md#ci)). |
+| `scripts/test-release.sh` | Build a release (`scripts/build.sh --release 0.0.0-test`), check its files (one ISO, the kernel with symbols, `SHA256SUMS`; nothing of Debian's on the ISO) and boot that ISO with the release kernel and an empty disk: the prompt from memory, `myos-install`, then the disk alone; and with the seed (`scripts/fetch-seed.sh`), Debian installed from that prompt, the boot into it, and a package `apt` installs ([testing](testing.md#ci)). |
 | `tools/bench/run.sh [--cpus N] [--save]` | The benchmark (`tools/bench/bench.zig`) in a Linux guest (the host's kernel, with and without mitigations) and a MyOS guest under the same QEMU and KVM; prints the medians side by side. `--save` keeps them in `tools/bench/results/<commit>.csv`; every run is compared with the newest kept results for the same CPU count and names what is more than 10% worse, as MyOS / Linux (a commit that changes speed keeps its results, so the next one is compared with it). The results say what MyOS ran with (ReleaseSafe, UMIP, SMEP, SMAP, guard pages, user-copy checks, KASLR). It also measures storage on an NVMe disk both guests get alike ([below](#storage-against-linux)). Needs KVM. |
 
 Build options (they apply to the test commands too):
@@ -1426,7 +1426,9 @@ Nothing is tagged by hand.
 - **Locally**: `scripts/build.sh --release <version>` writes the same files to
   `zig-out/release/`. It rebuilds `zig-out/bin` in ReleaseSafe mode, so run
   `zig build` afterwards to get the Debug binaries back.
-  `scripts/test-release.sh` builds one and boots its ISO.
+  `scripts/test-release.sh` builds one, boots its ISO, installs MyOS
+  onto a disk and, with the seed, Debian onto that, to a package `apt`
+  installed ([testing](testing.md#ci)).
 - Pushes to other branches and pull requests run the tests but never release.
   Re-running the workflow on a commit that already has a version tag does
   nothing.

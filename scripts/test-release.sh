@@ -17,10 +17,28 @@
 # 3. The disk alone, without the ISO: the prompt again, the state laid
 #    over the image, a file written and read back, and no word of memory.
 #
-# The lines are typed into the shell over the serial line. Debian
-# installed from the prompt of the installed disk, and `apt` there, are
-# the QEMU scenarios `userland` (CI, from a served copy of the archive)
-# and `debian` (by hand, from Debian's own).
+# 4. The disk again, with the network: `userland install debian` at its
+#    prompt installs Debian with Debian's own dpkg, from the host (the
+#    seed's packages made into .deb files again and served, as the QEMU
+#    scenario `userland` has them: Debian's archive is not asked), and
+#    makes it the userland of the next boot.
+# 5. The disk once more: the shell is Debian's, dpkg has every package
+#    installed, the file from 3. is there, the dynamically linked program
+#    of 2. runs now, and `apt` installs a package by name from the host
+#    (a small one made here, with one it depends on), which runs.
+#
+# So one run takes the file a release publishes from an empty disk to a
+# program `apt` installed. 4. and 5. need the seed
+# (zig-out/seed/seed.tar, scripts/fetch-seed.sh; MYOS_SEED names
+# another): without one they are left out, saying so, which is a failure
+# with MYOS_SEED_REQUIRED=1. They take 1 min 43 s under the emulator on
+# a development machine (2026-12-09), nearly all of it dpkg in 4.;
+# MYOS_RELEASE_TIMEOUT is the limit of each of the two boots, and of a
+# line in them, in seconds (900).
+#
+# The lines are typed into the shell over the serial line. The same from
+# Debian's own archive is the QEMU scenario `debian`, run by hand; the
+# scenario `userland` has more cases of it, with the test kernel.
 #
 # Needs what scripts/build.sh needs, QEMU, and the dynamically linked
 # fixture (tests/fixtures/build.sh).
@@ -41,7 +59,8 @@ rm -rf "$out"
 # The release build leaves zig-out/bin built for release (the test
 # programs too); the ordinary build again afterwards, as the other
 # commands expect it.
-trap 'zig build >/dev/null 2>&1 || true' EXIT
+serve_pid="" # (the host's server of packages, where there is a seed)
+trap '[[ -z "$serve_pid" ]] || kill "$serve_pid" 2>/dev/null || true; zig build >/dev/null 2>&1 || true' EXIT
 mkdir -p "$out/extra/opt"
 cp "$program" "$out/extra/opt/hello"
 MYOS_INITRD_EXTRA="$out/extra" bash scripts/build.sh --release "$version" >"$out/build.log" 2>&1 || { cat "$out/build.log" >&2; exit 1; }
@@ -69,13 +88,14 @@ if tar -tf "$out/initrd.tar" | grep -v '^\./$' | grep -qv '^\./drivers/'; then f
 echo "release test: myos-$version.iso is $(stat -c %s "$iso") bytes"
 
 # Wait (up to $3 seconds) until the serial log $1 ends with the shell's
-# prompt ("$ ") and has grown past $2 bytes: the shell asks for a line,
-# and it is not the prompt the last line was typed at.
+# prompt ("$ ", or "# " of Debian's shell) and has grown past $2 bytes:
+# the shell asks for a line, and it is not the prompt the last line was
+# typed at.
 wait_for_prompt() {
     local raw="$1" typed_at="$2" tries=$(($3 * 20))
     while ((tries-- > 0)); do
         if (($(stat -c %s "$raw" 2>/dev/null || echo 0) > typed_at)) &&
-            [[ "$(tail -c 2 "$raw")" == '$ ' ]]; then
+            [[ "$(tail -c 2 "$raw")" == '$ ' || "$(tail -c 2 "$raw")" == '# ' ]]; then
             return 0
         fi
         sleep 0.05
@@ -87,6 +107,9 @@ wait_for_prompt() {
 # type the lines after $2 into the shell, each when it asks for one, and
 # log the serial line to $2. The last line typed is `poweroff`; QEMU is
 # ended after a while if the machine is not (the checks read the log).
+# The machine's memory is $run_mem, a line is waited for $line_wait
+# seconds, and the whole boot is ended after $run_limit.
+run_mem=256M run_limit=300 line_wait=120
 run() {
     local from="$1" log="$2" keys="$out/keys.fifo" pid typed_at line
     shift 2
@@ -98,8 +121,8 @@ run() {
     rm -f "$keys"
     mkfifo "$keys"
     : >"$log.raw"
-    timeout 300s qemu-system-x86_64 \
-        -machine q35 -cpu max -smp 2 -m 256M "${media[@]}" \
+    timeout "${run_limit}s" qemu-system-x86_64 \
+        -machine q35 -cpu max -smp 2 -m "$run_mem" "${media[@]}" \
         -drive file="$disk",if=none,id=target,format=raw \
         -device "nvme,serial=myos-target,drive=target${index[0]}" \
         -netdev user,id=net0,ipv6=off -device virtio-net-pci,netdev=net0 \
@@ -110,7 +133,7 @@ run() {
     for line in "$@" poweroff; do
         typed_at=$(stat -c %s "$log.raw")
         printf '%s\r' "$line" >&3
-        [[ "$line" == poweroff ]] || wait_for_prompt "$log.raw" "$typed_at" 120
+        [[ "$line" == poweroff ]] || wait_for_prompt "$log.raw" "$typed_at" "$line_wait"
     done
     local waited=0
     while kill -0 "$pid" 2>/dev/null && ((waited++ < 400)); do sleep 0.05; done
@@ -158,6 +181,91 @@ expect "$log" "MyOS $version"
 expect "$log" '^overlay / overlay '
 expect "$log" '^kept-on-the-disk$'
 if grep -q '^MyOS runs from memory' "$log"; then fail "the installed disk says it runs from memory ($log)"; fi
+
+# 4. and 5. Debian from the prompt of the installed disk, and `apt` in
+# it: with a seed, whose packages the host makes into .deb files again
+# and serves (scripts/test-archives.sh, as the QEMU scenario `userland`).
+seed="${MYOS_SEED:-zig-out/seed/seed.tar}"
+if [[ ! -f "$seed" ]]; then
+    if [[ "${MYOS_SEED_REQUIRED:-}" == 1 ]]; then
+        fail "there is no seed ($seed: scripts/fetch-seed.sh fetches it), so Debian was not installed on the disk"
+    else
+        echo "release test: no seed (scripts/fetch-seed.sh fetches it): Debian is not installed on the disk, and apt not run"
+    fi
+else
+    . scripts/test-archives.sh
+    served="$out/archive"
+    mkdir -p "$served"
+    if ! make_apt_archive "$served" || ! make_seed_archive "$served"; then
+        fail "the packages to serve could not be made ($(tail -1 "$served.seed-debs.log" 2>/dev/null))"
+    else
+        packages=$(grep -c '\.deb$' "$served/seed.list")
+        rm -f "$out/serve.port"
+        zig-out/bin/net-peer --serve "$served" "$out/serve.port" "$out/serve.log" &
+        serve_pid=$!
+        waited=0
+        while [[ ! -s "$out/serve.port" ]] && ((waited++ < 100)); do sleep 0.05; done
+        port="$(tr -d '\n' <"$out/serve.port")"
+        host="http://10.0.2.2:$port"
+        # dpkg's work is minutes under the emulator: a line may take that
+        # long, and Debian's tree wants the memory the scenario gives it.
+        run_mem=1G run_limit="${MYOS_RELEASE_TIMEOUT:-900}" line_wait="${MYOS_RELEASE_TIMEOUT:-900}"
+
+        # 4. The disk alone: Debian installed with its own dpkg.
+        log="$out/debian-install.log"
+        s=$(date +%s)
+        run none "$log" \
+            "curl -f $host/file/seed.list > /tmp/seed.list" \
+            "userland install debian --archive $host/ --list /tmp/seed.list" \
+            'echo install-status $?' \
+            'ls -l /var/lib/myos' \
+            'ls /usr/bin/dpkg'
+        echo "release test: Debian installed from the prompt in $(($(date +%s) - s)) s"
+        expect "$log" "MyOS $version"
+        expect "$log" "^userland: unpacked $packages packages: "
+        expect "$log" "^userland: Debian is installed: $packages packages, by its own dpkg, in /var/lib/myos/userlands/debian\. "
+        expect "$log" '^install-status 0$'
+        expect "$log" ' userland -> userlands/debian$'
+        expect "$log" "^ls: cannot access '/usr/bin/dpkg': " # MyOS's own until the restart
+
+        # 5. The disk again: Debian's shell, and a package `apt` brings
+        # by name from the host, with the one it depends on, and runs.
+        log="$out/debian.log"
+        s=$(date +%s)
+        run none "$log" \
+            'readlink /bin/sh' \
+            'dpkg --audit; echo audit=$?' \
+            "echo installed-packages \$(dpkg -l | grep -c '^ii')" \
+            'cat /root/mark' \
+            '/opt/hello from-debian' \
+            "echo 'deb [trusted=yes] $host/file ./' >/tmp/host.list" \
+            "echo 'Dir::Etc::sourcelist \"/tmp/host.list\"; Dir::Etc::sourceparts \"-\";' >/tmp/apt.conf" \
+            'APT_CONFIG=/tmp/apt.conf apt-get -qq update; echo update=$?' \
+            'APT_CONFIG=/tmp/apt.conf apt-get -qq install -y delta >/tmp/delta.log 2>&1; echo install=$?' \
+            'delta-tool; scenario-word' \
+            "dpkg -s delta epsilon | grep -c '^Status: install ok installed'" \
+            'dpkg --audit; echo audit-after=$?' \
+            'sync'
+        echo "release test: the boot into Debian, with apt, took $(($(date +%s) - s)) s"
+        kill "$serve_pid" 2>/dev/null || true
+        wait "$serve_pid" 2>/dev/null || true
+        expect "$log" "MyOS $version"
+        expect "$log" '^dash$'
+        expect "$log" '^audit=0$'
+        expect "$log" "^installed-packages $packages\$"
+        expect "$log" '^kept-on-the-disk$' # written before Debian was there
+        expect "$log" '^argv\[1\]=from-debian$' # the program the ISO could not start: the C library is Debian's
+        expect "$log" '^update=0$'
+        expect "$log" '^install=0$'
+        expect "$log" '^delta 2\.0$'
+        expect "$log" '^epsilon by its alternative$'
+        expect "$log" '^2$'
+        expect "$log" '^audit-after=0$'
+        for f in Release Packages delta_2.0_amd64.deb epsilon_1.0_amd64.deb; do
+            grep -Eq "^serve: 200 /file/(\./)?${f//./\\.} " "$out/serve.log" 2>/dev/null || fail "apt did not fetch $f from the host ($out/serve.log)"
+        done
+    fi
+fi
 
 ((failed == 0)) && echo "release test: passed"
 exit "$failed"

@@ -531,9 +531,11 @@ jobs:
   # The release test: a release built as the release job builds it, its
   # files checked (one ISO, MyOS alone) and that ISO booted with the
   # release kernel: to the prompt from memory, MyOS installed onto an
-  # empty disk, and the disk booted alone (scripts/test-release.sh). It
-  # builds its own image and takes nothing from the build jobs, so it
-  # runs beside them.
+  # empty disk, and the disk booted alone; then, on that disk, Debian
+  # installed from the prompt out of the seed's packages, which the host
+  # serves, the boot into it, and a package `apt` installs there
+  # (scripts/test-release.sh). It builds its own image and takes nothing
+  # from the build jobs, so it runs beside them.
   release-iso:
     name: Release ISO
     needs: tools
@@ -546,7 +548,11 @@ jobs:
       - name: Restore tools
         uses: ./.github/actions/tools
         with:
-          tools: qemu debs zig limine xorriso sysroot fixtures
+          tools: qemu debs zig limine xorriso sysroot fixtures seed
+
+      # (Restored above; this only checks it, or says there is none.)
+      - name: Fetch the seed
+        run: scripts/fetch-seed.sh
 
       - name: Check tool versions
         run: scripts/check-tools.sh qemu zig limine xorriso
@@ -562,6 +568,8 @@ jobs:
           key: zig-build-${{ runner.os }}-release-iso-${{ hashFiles('tools.versions', 'build.zig') }}
 
       - name: The release's ISO, booted and installed
+        env:
+          MYOS_SEED_REQUIRED: "1" # without a seed Debian is not installed: a failure here
         run: scripts/test-release.sh
 
       - name: Upload serial logs

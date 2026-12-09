@@ -813,10 +813,24 @@ Tools ──┬── Host tests
   is there (no `dpkg`, no C library: a dynamically linked program put
   in the image for the test cannot start); `userland install debian`
   refuses; `myos-install` installs onto the disk. Then the disk alone
-  is booted: the state is over the image and a file is kept. It builds
+  is booted: the state is over the image and a file is kept. Then, with
+  the seed (restored in this job too, a failure without it:
+  `MYOS_SEED_REQUIRED=1`), the same disk twice more, so that one run
+  takes the released file from an empty disk to a program `apt`
+  installed: `userland install debian` at its prompt, from the seed's
+  packages made into `.deb` files again and served by the host as the
+  scenario `userland` has them (`scripts/test-archives.sh`,
+  `tools/net-peer --serve`), installs all 69 with Debian's `dpkg` and
+  makes the link; and the boot into it, where the shell is `dash`,
+  `dpkg --audit` is clean, the file from before is there, the
+  dynamically linked program the ISO could not start runs, and `apt-get`
+  updates from the host and installs a small package by name with the
+  one it depends on, which runs. It builds
   its own image and takes nothing from the build jobs, so it runs
-  beside them. The two boots take about 3 seconds under the emulator on
-  a development machine (2026-12-09); the job's time is its release
+  beside them. The first two boots take about 3 seconds under the emulator on
+  a development machine and the two with Debian 1 min 43 s (94 s the
+  install, 8 s the boot into it with `apt`; 105, 106 and 108 s for the
+  whole test where it was 3 s, 2026-12-09); the rest of the job's time is its release
   build. Its logs are uploaded as `serial-logs-release-iso` on failure.
   (Until 2026-12-09 this job was `add-glibc`, the test of the tool that
   added a C library to a release image.)

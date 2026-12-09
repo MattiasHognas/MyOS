@@ -22,7 +22,6 @@ needed*.
 - A file is an object, not its path (FS-52)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
-- The released ISO to `apt`, in one run (PROG-34)
 - What a Debian userland makes dear: a library's pages shared, installs as fast as on ext4, and names and listings as fast (IO-9, FS-7, FS-2, FS-54, FS-55, FS-56, FS-57, FS-58)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-17, NET-19)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
@@ -1555,34 +1554,6 @@ Next free id: PROG-37
   - *Done when*: each point above is done or decided against. (CI's
     case has `apt install` bring packages in from a served copy of
     Debian's own after the restart, 2026-12-09.)
-- [ ] **PROG-34 The released ISO to `apt`, in one run**: one QEMU case
-  that takes a release's ISO as `scripts/build.sh --release` makes it,
-  with its release kernel, from an empty disk to a program `apt`
-  installed. It is shown in parts today: `scripts/test-release.sh`
-  boots that file, installs MyOS onto an empty disk and boots the disk
-  (CI's job `Release ISO`); the scenario `userland` installs Debian
-  from the prompt with Debian's `dpkg`, boots into it and installs a
-  package with `apt`, with the test kernel, the test image and a state
-  volume made on the host; the scenario `debian` does that from
-  Debian's own archive and is run by hand.
-  - The archive is the question: the release's `userland` fetches from
-    `snapshot.debian.org`, which CI's cases must not need. Served by
-    the host as the scenario `userland` does it (`tools/net-peer
-    --serve`, the seed's packages made into `.deb` files by
-    `tools/seed-debs`, named with `--archive` and `--list`), the run
-    needs the seed in that job and takes the three boots with `dpkg`
-    under the emulator, minutes where the job takes seconds now.
-  - It changes CI, so it waits for a yes (asked 2026-12-09). What it
-    is: in the job `Release ISO` (`scripts/test-release.sh`), the seed
-    restored from the cache (one more step) and three more boots of the
-    release kernel under the emulator: Debian installed with `dpkg` (70
-    to 100 s in ReleaseSafe), the boot into it, `apt install`. Estimated
-    and to be measured: 2.5 to 3.5 minutes added to a job that takes
-    under a minute; no new job, and its limit of 20 minutes stays.
-  - *Done when*: one case boots a release's ISO with an empty disk and
-    the network, installs MyOS onto the disk, restarts without the
-    ISO, installs Debian from the prompt, restarts into it, installs a
-    package with `apt` and runs it.
 - [ ] **PROG-11 The desktop ISO, and a session from it without installing**:
   a second seed with the compositor, a terminal, fonts, Mesa and the
   session's parts, booting into a window; it is also what CI's desktop

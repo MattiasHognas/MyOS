@@ -173,14 +173,18 @@ A decision that is changed is changed here too, with the date and why.
   desktop and the profiles. Reached 2026-12-09, with PROG-10: the
   release has one ISO, MyOS alone in the form MyOS is installed from
   (the image itself in memory as the root, no disk named), and
-  `VERSION` is `0.2`. CI shows the sentence in parts, not in one run on
-  the released file: the release's own ISO boots with its release
-  kernel, installs onto an empty disk and the disk boots
-  (`scripts/test-release.sh`); Debian from the prompt with Debian's
-  `dpkg`, the boot into it and `apt install` there are the scenario
-  `userland`, from a served copy of the pinned packages, and the
-  scenario `debian`, run by hand, does it from Debian's own archive.
-  One run from the released file to `apt` is a task (PROG-34).
+  `VERSION` is `0.2`. CI shows the sentence in one run on the released
+  file since 2026-12-09 (`scripts/test-release.sh`, the job `Release
+  ISO`): the release's own ISO boots with its release kernel and
+  installs onto an empty disk, the disk boots, `userland install
+  debian` installs Debian there with Debian's `dpkg`, the disk boots
+  into it, and `apt` installs a package that runs. The packages come
+  from the host, not from Debian's archive, which CI's cases must not
+  need: the seed's, made into `.deb` files again, and a small one made
+  for the test. The same from Debian's own archive is the scenario
+  `debian`, run by hand; the scenario `userland` does it with the test
+  kernel and more cases (a run cut off, a removal, `apt` against
+  Debian's own signed files).
 - **CI's `apt` installs from Debian's own files, kept beside the seed**
   (2026-12-09; `tools/archive/`,
   [development](development.md#the-archive-debians-own-packages-for-cis-apt)):
