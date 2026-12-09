@@ -5,10 +5,13 @@ Linux programs. The kernel is my own; the system-call interface is
 Linux's, so a stock .NET, Go, Rust or C binary built for `linux-x64`
 starts and runs without being recompiled.
 
-Version 0.1: an ASP.NET Core API serves requests over a TCP stack of
-MyOS's own and keeps its data on a copy-on-write filesystem of MyOS's
-own, on every CPU of the machine. Next: Debian's packages installed with
-`apt`, then a Wayland desktop.
+Version 0.2: the ISO is MyOS alone. It boots to MyOS's prompt and
+installs MyOS onto a disk; from there `userland install debian` brings
+Debian in from Debian's own archive, and Debian's unmodified `dpkg` and
+`apt` install the rest. Version 0.1 was an ASP.NET Core API serving
+requests over a TCP stack of MyOS's own and keeping its data on a
+copy-on-write filesystem of MyOS's own, on every CPU of the machine.
+Next: Linux's permissions enforced, then a Wayland desktop.
 
 ## What runs today
 
@@ -18,6 +21,7 @@ own, on every CPU of the machine. Next: Debian's packages installed with
 | .NET Native AOT | Static and dynamically linked |
 | Go | The runtime's threads and preemption, `net/http` serving pages |
 | Rust and C | Static (musl) and dynamically linked against Debian's glibc, unchanged |
+| Debian 13's userland | Installed from MyOS's prompt (`userland install debian`), by Debian's own `dpkg`; `apt install` from Debian's archive after that |
 | A shell and its tools | `sh` with pipelines and redirection, `ls`, `cat`, `ps`, `nc`, `ping`, `curl` and the rest, all in Zig |
 
 The full list, and what each asks of the kernel, is in
@@ -77,9 +81,8 @@ measured and where it is not a fair comparison is in
 
 ## Where it is going
 
-1. An ISO of MyOS alone that installs it onto a disk, and Debian
-   installed from its prompt: Debian's own `dpkg` and `apt`, unmodified,
-   bringing in the rest from Debian's archive.
+1. What a Debian userland makes dear: a library's pages shared between
+   programs, and installs as fast as on ext4.
 2. Linux's users, permissions and capabilities enforced as Linux has
    them, with MyOS's views as a boundary around them.
 3. A Wayland desktop: Debian's compositors first (sway, labwc), then a
@@ -91,6 +94,30 @@ things are as they are is in [decisions](docs/decisions.md).
 
 ## Try it
 
+A [release](https://github.com/MattiasHognas/MyOS/releases) is one
+ISO, `myos-<version>.iso`: MyOS alone, with nothing of Debian's on it.
+In QEMU, with an empty disk image and the network:
+
+```bash
+truncate -s 8G disk.img
+qemu-system-x86_64 -machine q35 -cpu max -m 1G -serial stdio \
+  -cdrom myos-<version>.iso -boot d \
+  -drive file=disk.img,if=none,id=d,format=raw -device nvme,serial=d1,drive=d \
+  -netdev user,id=n -device virtio-net-pci,netdev=n
+```
+
+1. It boots to MyOS's prompt, running from memory (it says so).
+   `myos-install` installs MyOS onto the disk, all of which is erased.
+2. Start again without `-cdrom myos-<version>.iso -boot d`: MyOS from
+   the disk, keeping what is written.
+3. `userland install debian` fetches Debian's smallest tree from
+   Debian's archive, checks every package and installs it with Debian's
+   own `dpkg`. `reboot`, and the prompt is Debian's.
+4. `apt install <package>` brings in the rest. `userland remove debian`
+   takes Debian away again.
+
+To build it:
+
 ```bash
 scripts/fetch-font.sh   # once: the console font
 scripts/build.sh        # the kernel, the programs and os.iso
@@ -100,8 +127,8 @@ zig build test          # host tests and the QEMU scenarios
 
 It needs Zig 0.17.1, Limine, xorriso and QEMU; versions, build options
 and the project layout are in [development](docs/development.md).
-`scripts/build.sh` fetches Debian's glibc the first time, for dynamically
-linked programs.
+`scripts/build.sh` fetches Debian's glibc the first time, for the
+dynamically linked programs of the tests; a release carries none.
 
 ## Documentation
 

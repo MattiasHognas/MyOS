@@ -6,7 +6,10 @@ it is, in [decisions](decisions.md). Version 0.1 (2026-12-01) finished the
 milestones up to then; the roadmap as it stood, with every finished task
 and its notes, is this file at the tag `v0.1.0`
 (`git show v0.1.0:docs/todo.md`), which is where the old milestone numbers
-(2.9, 11.4, 12.0, ...) in commits and code comments point.
+(2.9, 11.4, 12.0, ...) in commits and code comments point. Version 0.2
+(2026-12-09): the ISO is MyOS alone and installs it onto a disk, Debian
+installs from its prompt, and Debian's packages install and run; what
+of its tasks is left stands at the top of [Next](#next).
 
 ## Next
 
@@ -19,8 +22,7 @@ needed*.
 - A file is an object, not its path (FS-52)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
-- The ISO: MyOS alone (PROG-10)
-- **Version 0.2: MyOS installs onto a disk, Debian installs from its prompt, and Debian's packages install and run.** `VERSION` goes to `0.2` with the commit that finishes PROG-10.
+- The released ISO to `apt`, in one run (PROG-34)
 - What a Debian userland makes dear: a library's pages shared, installs as fast as on ext4, and names and listings as fast (IO-9, FS-7, FS-2, FS-54, FS-55, FS-56, FS-57, FS-58)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-17, NET-19)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
@@ -1352,7 +1354,7 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-34
+Next free id: PROG-35
 
 *Planned*
 
@@ -1404,9 +1406,11 @@ Next free id: PROG-34
     that CI runs it and the scenario joins the others.
   - `apt upgrade` of `libc6` to a newer version (the snapshot has one
     version: the session installs the same one again).
-  - `tools/add-glibc`'s list goes when the tree replaces it, and the
-    cases that use it (.NET, `script`, tmux) run on the seed's C
-    library.
+  - The tests' own C library (`scripts/fetch-sysroot.sh`, its list in
+    `tests/fixtures/sysroot/`; what is left of `tools/add-glibc`,
+    retired 2026-12-09) goes when the cases that use it (the kernel
+    suite's glibc, .NET and Rust programs, `script`, tmux) run on the
+    seed's C library.
   - Its first case is the real `curl` (decided 2026-12-07, in place of
     a task of its own that fetched it by hand): `apt install curl`,
     then tested against the host's server, over TLS too, with the CA
@@ -1486,57 +1490,35 @@ Next free id: PROG-34
     warnings of the forced order (as `debootstrap` hides in a log).
     A line for each package and the rest in a file of the tree, when
     the prompt is used by more than me.
-  - On a machine without a state volume (the ISO run from memory,
-    PROG-10) the tree would be made in memory and lost: say so and
-    stop, there.
   - *Done when*: CI's case installs from a served copy of the pinned
     packages themselves and `apt install` brings one more in from it,
     after a restart too.
-- [ ] **PROG-10 The ISO: MyOS alone**: the image by itself as the ISO the
-  release makes, nothing of Debian's on it. It boots to MyOS's prompt,
-  from where MyOS is installed onto a disk (`myos-install`) and Debian is
-  brought in (PROG-19), and the rest with `apt`.
-  - Decided 2026-12-08, in place of 2026-12-07's two ISOs that differ
-    in the seed alone ([decisions](decisions.md)).
-  - Where it stands: the form MyOS is installed from exists and is
-    tested as `os-install.iso`, which every build makes (a release
-    build too, beside the release ISO, unpublished) and the `install`
-    scenario boots: its root is the image itself, a boot module in
-    memory (`root=boot-image`), the initrd only the drivers, and no
-    `root=` or `state=` of a disk on its command line, so it never
-    takes a disk's partitions as its own. The release ISO is not that
-    form yet: it boots from its initrd, the whole tree in it, because
-    `tools/add-glibc` adds the C library to that initrd, and it cannot
-    install.
-  - The release ISO takes the install form, with no `root=` or
-    `state=` of a disk on its command line, in the change that retires
-    add-glibc: its script and `fetch.sh`, `packages.txt`, `test.sh`,
-    the CI job `add-glibc`, the release's
-    `myos-<version>-add-glibc.tar.gz` and what the release notes and
-    the docs say of it; a release build's second file `os-install.iso`
-    goes then.
-    That change waited for PROG-19's `dpkg` step and a dynamically
-    linked program running on the installed Debian, which is where
-    the C library then comes from: both are there since 2026-12-09
-    (`dash`, `dpkg` and `apt` on the tree `userland install debian`
-    made, in the scenarios `userland` and `debian`). What it waits
-    for now is the cases that use add-glibc's library (.NET,
-    `script`, tmux) run on that tree instead (PROG-1). Until then
-    add-glibc stays as it is and nothing new is built for it.
-  - What is left after that is the rest of *Done when*: Debian from
-    its prompt and `apt` on the installed disk, in one case on that
-    very file, and saying that it runs from memory.
-  - *Needs* PROG-19. *Done when*: CI builds it with each
-    release, a QEMU case boots that very file with an empty disk and
+- [ ] **PROG-34 The released ISO to `apt`, in one run**: one QEMU case
+  that takes a release's ISO as `scripts/build.sh --release` makes it,
+  with its release kernel, from an empty disk to a program `apt`
+  installed. It is shown in parts today: `scripts/test-release.sh`
+  boots that file, installs MyOS onto an empty disk and boots the disk
+  (CI's job `Release ISO`); the scenario `userland` installs Debian
+  from the prompt with Debian's `dpkg`, boots into it and installs a
+  package with `apt`, with the test kernel, the test image and a state
+  volume made on the host; the scenario `debian` does that from
+  Debian's own archive and is run by hand.
+  - The archive is the question: the release's `userland` fetches from
+    `snapshot.debian.org`, which CI's cases must not need. Served by
+    the host as the scenario `userland` does it (`tools/net-peer
+    --serve`, the seed's packages made into `.deb` files by
+    `tools/seed-debs`, named with `--archive` and `--list`), the run
+    needs the seed in that job and takes the three boots with `dpkg`
+    under the emulator, minutes where the job takes seconds now.
+  - *Done when*: one case boots a release's ISO with an empty disk and
     the network, installs MyOS onto the disk, restarts without the
-    ISO, installs Debian from the prompt, installs a package with
-    `apt` and runs it; its size is written down. Without a disk it
-    runs from memory and says so.
+    ISO, installs Debian from the prompt, restarts into it, installs a
+    package with `apt` and runs it.
 - [ ] **PROG-11 The desktop ISO, and a session from it without installing**:
   a second seed with the compositor, a terminal, fonts, Mesa and the
   session's parts, booting into a window; it is also what CI's desktop
   cases run on. (To look at again before it is begun, 2026-12-08: with
-  PROG-10 an ISO of MyOS alone, this is either the one ISO that does
+  the release's ISO MyOS alone (0.2), this is either the one ISO that does
   carry a userland, for a session without a network, or it goes and
   the desktop is `apt install` after PROG-19.) In a live session the seed is mounted read-only as an
   EROFS image compressed with LZ4 under the changes, which are kept in

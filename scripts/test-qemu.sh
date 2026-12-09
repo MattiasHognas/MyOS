@@ -119,8 +119,10 @@
 #          update`, a package installed and run (session-debian.txt).
 #          With KVM where /dev/kvm can be used. MYOS_DEBIAN_TIMEOUT is a
 #          boot's limit in seconds (3600)
-#   install  MyOS installed onto a disk: the ISO it is installed from
-#          (zig-out/test/os-install.iso: its root the image in memory)
+#   install  MyOS installed onto a disk: the ISO in the form a release has
+#          (zig-out/test/os-install.iso: its root the image in memory,
+#          no disk named on its command line; it says that it runs
+#          from memory, and `userland install debian` refuses there)
 #          booted with an empty disk and another on a second NVMe
 #          controller; `myos-install` onto the empty one
 #          (tests/shell/session-install.txt); then that disk alone,
@@ -1444,8 +1446,16 @@ run_scenario() {
             s=$(cat "$out/install/install.status" 2>/dev/null || echo none)
             [[ "$s" == 1 ]] || fail "the ISO's boot ended with QEMU exit status $s, expected 1"
             log="$out/install/serial-clean.log"
+            # (The command line of a release's ISO, whole: no partition of
+            # a disk, no state and no userland named.)
+            expect_line '^MYOS_SYSTEM_CMDLINE root=boot-image$'
             expect_line '^MYOS_SYSTEM_USED root=1 state=0$'
             expect_line '^info\(block\): boot-image: [0-9]+ KiB in memory, read-only$'
+            # It runs from memory and says so, before the prompt and to
+            # who asks for Debian there.
+            expect_line '^MyOS runs from memory: nothing written here is kept when the machine stops\. `myos-install` installs MyOS onto a disk\.$'
+            expect_line '^userland: MyOS runs from memory here \(no state volume is laid over the root\), so Debian.s tree could not be kept: nothing was done\.'
+            expect_line '^userland status 1$'
             expect_line 'a second NVMe controller .*: not used, the driver has one$'
             expect_line '^  nvme0n1  4 GiB  QEMU NVMe Ctrl$'
             expect_line 'myos-install: nvme9n1: no such disk$' # after the question
@@ -1480,6 +1490,7 @@ run_scenario() {
             expect_line '^MYOS_SYSTEM_USED root=1 state=1$'
             expect_line 'nvme0n1p5: the system.s state, over the whole tree$'
             expect_line '^Welcome to MyOS!$'
+            if grep -q '^MyOS runs from memory' "$log"; then fail "the installed disk's boot says it runs from memory"; fi
             expect_line '^installed-under-bios$'
             expect_line '^  nvme0n1  4 GiB  QEMU NVMe Ctrl  -- in use by the running system$'
             expect_line '^myos-install: nvme0n1: in use by the running system$'

@@ -83,18 +83,13 @@ the shared libraries to `sysroot/`, which is not in the repository.
 expect (`/lib64/ld-linux-x86-64.so.2`, `/lib/x86_64-linux-gnu/`). `scripts/build.sh` runs it the first time; offline,
 everything still builds and statically linked programs run, dynamically
 linked ones do not start, and the kernel tests for them report that they
-were skipped. Release images are built without them: they are other projects'
-binaries under the LGPL, and passing them on has terms of its own. A user
-adds them to a release image with the tool released beside it:
-
-```sh
-tar -xzf myos-<version>-add-glibc.tar.gz
-add-glibc/add-glibc.sh myos-<version>.iso       # writes myos-<version>-glibc.iso
-```
-
-It is `tools/add-glibc/` (the pinned packages are in its `packages.txt`,
-which `scripts/fetch-sysroot.sh` uses too); `tools/add-glibc/test.sh`
-checks it on a release image with a dynamically linked program in it.
+were skipped. The pinned packages are in
+`tests/fixtures/sysroot/packages.txt`. This fetch is for the tests
+alone: a release is built without the libraries and carries nothing of
+Debian's (they are other projects' binaries under the LGPL, and passing
+them on has terms of its own). On a released MyOS the C library comes
+with Debian: `userland install debian`, at the prompt of the installed
+system ([below](#installing-myos-onto-a-disk)).
 
 Then build and boot:
 
@@ -119,7 +114,7 @@ scripts/run-qemu.sh   # boots into the shell; try "ls /usr/bin", or "exit"
 | `zig build test` | Host tests, the model checks, the stack frame and syscall dispatch checks and QEMU scenarios. |
 | `zig build coverage` | Host tests under kcov; report in `zig-out/coverage/`. |
 | `scripts/fetch-seed.sh` | Fetch the seed (Debian's first tree, [below](#the-seed-debians-first-tree)) into `zig-out/seed/seed.tar` from the "Seed" workflow's artifact (with `gh`) and check it against `tools/seed/seed.sha256`; does nothing when it is there, or when none is pinned; says what to do when there is none to fetch. `scripts/build.sh --package-test` then also makes `zig-out/test/os-seed.iso`, which the QEMU scenario `seed` boots. |
-| `tools/add-glibc/test.sh` | Build a release image, add the C library to it with `tools/add-glibc/add-glibc.sh` and boot both: a dynamically linked program must run in the second only. |
+| `scripts/test-release.sh` | Build a release (`scripts/build.sh --release 0.0.0-test`), check its files (one ISO, the kernel with symbols, `SHA256SUMS`; nothing of Debian's on the ISO) and boot that ISO with the release kernel and an empty disk: the prompt from memory, `myos-install`, then the disk alone ([testing](testing.md#ci)). |
 | `tools/bench/run.sh [--cpus N] [--save]` | The benchmark (`tools/bench/bench.zig`) in a Linux guest (the host's kernel, with and without mitigations) and a MyOS guest under the same QEMU and KVM; prints the medians side by side. `--save` keeps them in `tools/bench/results/<commit>.csv`; every run is compared with the newest kept results for the same CPU count and names what is more than 10% worse, as MyOS / Linux (a commit that changes speed keeps its results, so the next one is compared with it). The results say what MyOS ran with (ReleaseSafe, UMIP, SMEP, SMAP, guard pages, user-copy checks, KASLR). It also measures storage on an NVMe disk both guests get alike ([below](#storage-against-linux)). Needs KVM. |
 
 Build options (they apply to the test commands too):
@@ -154,7 +149,7 @@ whatever is in `zig-out/bin`.
 | `disk.img` | The NVMe disk for `scripts/run-qemu.sh` (256 MiB, sparse): a partition `root` holding the system's image (EROFS, the same tree as the initrd; written again by every build) and a partition `state` holding what the machine wrote (myfs; made once and kept: delete `disk.img` to start afresh). The command line in `limine.conf` names both (`root=LABEL=root state=LABEL=state`): the image is the root, and the state's directories are `/var`, `/home`, `/root` and, over the image's, `/etc` (`src/kernel/fs/sysdisk.zig`). Without the disk, or with one that has no such partitions, the system runs from the initrd and keeps nothing. |
 | `zig-out/seed/seed.tar` | The seed, as `scripts/fetch-seed.sh` fetched and checked it |
 | `zig-out/test/` | Test ISO (`os.iso`; `os-seed.iso`, the same with the seed beside it, where there is a seed; `os-install.iso`, the form MyOS is installed from) and per-scenario serial logs (`<scenario>/serial.log`) |
-| `os-install.iso` | The ISO MyOS is installed from, its root the system's image in memory (`root=boot-image`), the initrd only the drivers ([architecture](architecture.md#the-iso-myos-is-installed-from-and-the-installed-disk)). A release build writes it into `zig-out/release/` beside the release ISO and does not publish it; the release ISO itself boots from its initrd and cannot install yet (PROG-10) |
+| `os-install.iso` | The ISO MyOS is installed from, its root the system's image in memory (`root=boot-image`), the initrd only the drivers ([architecture](architecture.md#the-iso-myos-is-installed-from-and-the-installed-disk)). It is the form of a release's one ISO, `myos-<version>.iso`, which a release build makes in its place; `os.iso` beside it boots from its initrd, names a disk's partitions and is never released |
 | `zig-out/docs/` | Generated API docs (serve over HTTP: `python3 -m http.server -d zig-out/docs`) |
 | `zig-out/coverage/` | kcov report |
 
@@ -199,8 +194,10 @@ or with Ctrl+A X on the serial line.
 `myos-install` puts MyOS onto a whole disk, so the machine starts
 without the ISO
 ([architecture](architecture.md#the-iso-myos-is-installed-from-and-the-installed-disk)).
-It is run from `os-install.iso`, which a build makes. A release ISO boots
-from its initrd and cannot install yet (PROG-10 in [todo](todo.md)).
+It is run from a release's ISO (`myos-<version>.iso`), or from
+`os-install.iso`, which a build makes in the same form. Started from
+either, MyOS runs from memory and says so before the first prompt:
+nothing written is kept until it is installed.
 Try it on an image file, never a disk of your own machine:
 
 ```bash
@@ -208,7 +205,8 @@ scripts/build.sh                      # makes os-install.iso
 truncate -s 8G target.img             # 3.3 GiB at least, sparse
 qemu-system-x86_64 -M q35 -m 1G -enable-kvm -cpu host -serial stdio \
   -cdrom os-install.iso -boot d \
-  -drive file=target.img,if=none,id=t,format=raw -device nvme,serial=t1,drive=t
+  -drive file=target.img,if=none,id=t,format=raw -device nvme,serial=t1,drive=t \
+  -netdev user,id=n -device virtio-net-pci,netdev=n
 ```
 
 At the prompt, `myos-install` lists the disks (size and model). It asks
@@ -221,8 +219,21 @@ running system. Then restart without the ISO, under UEFI or with
 
 ```bash
 qemu-system-x86_64 -M q35 -m 1G -enable-kvm -cpu host -serial stdio \
-  -drive file=target.img,if=none,id=t,format=raw -device nvme,serial=t1,drive=t,bootindex=1
+  -drive file=target.img,if=none,id=t,format=raw -device nvme,serial=t1,drive=t,bootindex=1 \
+  -netdev user,id=n -device virtio-net-pci,netdev=n
 ```
+
+From that prompt Debian is brought in: `userland install debian`
+fetches Debian's smallest tree (the packages of the list the image
+carries, each checked against its SHA-256) from Debian's archive and
+installs it with Debian's own `dpkg`, into a tree of its own on the
+state volume; after `reboot` that tree is laid over the root and the
+prompt is Debian's, where `apt install <package>` brings in the rest.
+`userland remove debian` takes it away again. On the ISO itself the
+command refuses: there is no state volume, and the tree would not be
+kept. (The image `scripts/build.sh` makes has the tests' C library in
+it, which a release's has not; Debian's own takes its place once the
+tree is laid over.)
 
 Only NVMe disks can be installed onto (HW-8 brings SATA and USB), and
 only the first NVMe controller is used (HW-12).
@@ -1199,7 +1210,7 @@ a binary of its own (`driver_load`), the system calls (`syscall`, `uaccess`), th
 | `tests/user/` | Ring 3 test programs, packaged as `/test/<name>` in the test initrd; their small runtime `lib.zig` (system calls, no standard library) and `linker.ld` |
 | `tests/support/` | QEMU exit device helper for the test kernel |
 | `tests/models/` | Models of the blocking protocols, checked in every order of their steps (see [testing](testing.md#model-checks)) |
-| `tools/` | Tools that are not part of the OS. `tools/modelcheck/` is the model checker; `tools/syscall-survey/` measures which system calls a Linux program needs (`docs/linux-programs.md`); `tools/add-glibc/` adds the C library to a release image; `tools/bench/` compares speed with Linux; `tools/mkgpt/` writes a GPT; `tools/mkfat/` and `tools/mkerofs/` make FAT32 and EROFS volumes; `tools/mkfs-myfs/` and `tools/fsck-myfs/` make and check [myfs](filesystem.md) volumes; `tools/crash-replay/` replays a recorded run at every crash point; `tools/net-peer/` is the host's end of the network tests (and, with `--serve`, the "userland" scenario's copy of an archive); `tools/seed/` makes the seed (CI only) and pins it; `tools/userland-list/` makes the list of packages `userland install debian` fetches; `tools/seed-debs/` makes the seed's packages into `.deb` files again, for the "userland" scenario to serve |
+| `tools/` | Tools that are not part of the OS. `tools/modelcheck/` is the model checker; `tools/syscall-survey/` measures which system calls a Linux program needs (`docs/linux-programs.md`); `tools/bench/` compares speed with Linux; `tools/mkgpt/` writes a GPT; `tools/mkfat/` and `tools/mkerofs/` make FAT32 and EROFS volumes; `tools/mkfs-myfs/` and `tools/fsck-myfs/` make and check [myfs](filesystem.md) volumes; `tools/crash-replay/` replays a recorded run at every crash point; `tools/net-peer/` is the host's end of the network tests (and, with `--serve`, the "userland" scenario's copy of an archive); `tools/seed/` makes the seed (CI only) and pins it; `tools/userland-list/` makes the list of packages `userland install debian` fetches; `tools/seed-debs/` makes the seed's packages into `.deb` files again, for the "userland" scenario to serve |
 | `scripts/` | Build, run, test, release, CI install scripts and the GDB setup |
 | `VERSION` | `<major>.<minor>` of the next release (see [releases](#releases)) |
 | `linker.ld`, `limine.conf` | Kernel link layout (a position-independent executable linked at 0xffffffff80000000) and boot menu, which turns on KASLR |
@@ -1332,17 +1343,30 @@ Nothing is tagged by hand.
   (for example from `0.1` to `0.2`) and push it to `main` like any other
   change. That push is released as `0.2.0`, and the patch number counts up
   from there. (`0.1` since 2026-12-01: the first in which stock .NET
-  programs run, serve over the network and keep their data.) Versions below 1.0 are published as pre-releases.
+  programs run, serve over the network and keep their data. `0.2` since
+  2026-12-09: the ISO is MyOS alone and installs it onto a disk, Debian
+  is installed from its prompt, and `apt` installs the rest.) Versions below 1.0 are published as pre-releases.
 - **Contents**: `myos-<version>.iso` (BIOS and UEFI, built with
   `-Doptimize=ReleaseSafe`), `myos-<version>-kernel.elf` (the same kernel
-  with symbols, for backtraces) and `SHA256SUMS`. The release notes list the
-  commits since the previous release.
+  with symbols, for backtraces) and `SHA256SUMS`, and no other file
+  (`scripts/build.sh` fails if the release's directory holds one). The
+  ISO is the one ISO there is: MyOS alone, in the form MyOS is
+  installed from
+  ([architecture](architecture.md#the-iso-myos-is-installed-from-and-the-installed-disk)),
+  24 MiB (25 292 800 bytes, 2026-12-09): the kernel 10.9 MiB, the
+  system's image 9.1 MiB, Limine and the drivers the rest. Nothing of
+  Debian's is published: not on the ISO (no C library, no package, no
+  seed), and not beside it. The seed is an artifact of the "Seed"
+  workflow that only CI's jobs fetch, and the tests' C library
+  (`sysroot/`) stays in CI's cache and its test images. The release
+  notes say how the ISO is used and list the commits since the previous
+  release.
 - **Version in the kernel**: `-Dversion=<v>` sets the name in the boot banner
   (`MyOS <v> booting`); ordinary builds say `dev`.
 - **Locally**: `scripts/build.sh --release <version>` writes the same files to
-  `zig-out/release/`, and `os-install.iso` beside them (the form MyOS is installed from,
-  built in release mode so that it stays working; not published). It rebuilds `zig-out/bin` in ReleaseSafe mode, so run
+  `zig-out/release/`. It rebuilds `zig-out/bin` in ReleaseSafe mode, so run
   `zig build` afterwards to get the Debug binaries back.
+  `scripts/test-release.sh` builds one and boots its ISO.
 - Pushes to other branches and pull requests run the tests but never release.
   Re-running the workflow on a commit that already has a version tag does
   nothing.
@@ -1370,7 +1394,7 @@ unpacks nothing, whatever the boot loader brought.
 
 - **Made** by `tools/seed/make.sh` with `mmdebstrap`, from the archive as
   `snapshot.debian.org` kept it at one moment (20261120T000000Z, as
-  `tools/add-glibc`'s packages), with the times in it clamped to that
+  the tests' C library, `scripts/fetch-sysroot.sh`), with the times in it clamped to that
   moment, without device nodes (MyOS's `/dev` is the kernel's), without
   `/etc/resolv.conf` and `/etc/hostname` (`mmdebstrap` copies them from
   the machine it runs on: the name server of where the seed was made

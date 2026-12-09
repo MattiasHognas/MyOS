@@ -21,6 +21,11 @@
 //! removal asked for under the userland itself, which is for this boot,
 //! or one that was cut off, is done then (`finishRemoval`).
 //!
+//! Where no state volume is laid over the root (MyOS started from its
+//! ISO, or from a disk whose state is not there), it says before the
+//! first shell that MyOS runs from memory and nothing written is kept,
+//! and how it is installed onto a disk.
+//!
 //! The environment it starts the shell with is its own defaults with
 //! `/etc/environment` over them (`env_file.zig`), read again each time
 //! the shell is started: a variable put there counts from the next shell
@@ -197,6 +202,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
     if (seed) unpackSeed();
     finishRemoval();
+    if (!u.rootKept()) u.print(1, "MyOS runs from memory: nothing written here is kept when the machine stops. `myos-install` installs MyOS onto a disk.\n", .{});
     var shell = startShell();
     var quick_ends: u32 = 0;
     var started = now();

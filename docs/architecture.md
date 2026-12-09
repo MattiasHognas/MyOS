@@ -15,7 +15,9 @@ It runs user programs in ring 3, each in its own address space, and they ask
 for services with Linux's system-call interface, so a program built for
 Linux needs no changes (stock .NET, Go, Rust and C programs run, an
 ASP.NET Core API answers over the network, and data is kept on a disk:
-version 0.1).
+version 0.1; MyOS installs onto a disk from its ISO, and Debian's
+userland is installed from its prompt, with `apt` for the rest: version
+0.2).
 
 The main objects:
 
@@ -156,8 +158,9 @@ The test kernel runs the test scenario QEMU asked for instead
 
 ### The ISO MyOS is installed from, and the installed disk
 
-`os-install.iso`, which every build makes beside its ISO, carries one copy
-of the system. Limine loads three things into memory: the kernel, an initrd
+A release's ISO (`myos-<version>.iso`, the one ISO a release has) and
+`os-install.iso`, which the other builds make in the same form beside
+their `os.iso`, carry one copy of the system and nothing of Debian's. Limine loads three things into memory: the kernel, an initrd
 that holds only the drivers (`/drivers/*.elf`, which the kernel loads
 before any disk is mounted), and the system's image itself
 (`system.erofs`, the EROFS image `tools/mkerofs` makes of the tree).
@@ -168,13 +171,14 @@ The kernel offers each as a read-only block device
 memory beside it. No `state=` and no disk is named, so nothing on a disk
 of the machine is mounted or written unless asked.
 
-A release ISO does not have this form yet: it boots from its initrd, the
-whole tree in it, and cannot install (`myos-install` finds no
-`/dev/boot-image` to copy). It takes this form when `tools/add-glibc`,
-which adds the C library to that initrd, is retired (PROG-10 in
-[todo](todo.md)). A release build writes `os-install.iso` beside the
-release ISO, so the form is built in release mode too; it is not
-published.
+So MyOS runs from memory there, and what is written is not kept: `init`
+says so before the first prompt, and `userland install debian` refuses
+(Debian's tree is made on a state volume, which is there once MyOS is
+installed). The other form, a build's `os.iso`, boots from its initrd
+with the whole tree in it and names a disk's partitions
+(`root=LABEL=root state=LABEL=state`): it is for development and the
+tests, cannot install (there is no `/dev/boot-image` to copy), and is
+never released.
 
 From its prompt, `myos-install` (`app/bin/myos-install.zig`, its layout
 in `app/disk_layout.zig`) installs MyOS onto a whole NVMe disk:
@@ -666,12 +670,12 @@ finds the layout it has.
 | `/boot` | The kernel and the boot loader, on the ISO; on an installed disk they are on the EFI system partition, which is not mounted |
 | `/test`, `/fixtures` | Test images only: MyOS's test programs, and programs built for Linux by `tests/fixtures/build.sh` |
 
-glibc is in development and test images (`scripts/fetch-sysroot.sh`), not
-in release images, so that it comes from Debian to whoever installs it.
-A release has the tool for that beside the image
-(`myos-<version>-add-glibc.tar.gz`, from `tools/add-glibc/`): run on the
-user's machine, it fetches the pinned packages and writes a new image with
-them. Installing it on a running MyOS is a task in the roadmap.
+glibc is in development and test images (`scripts/fetch-sysroot.sh`, a
+fetch for the tests alone), never in a release, which carries nothing of
+Debian's. On an installed MyOS the C library is Debian's own, in the
+tree `userland install debian` brings from Debian's archive and the
+kernel lays over the root ([boot](#boot)); until then programs built for
+Linux run if they are linked statically.
 
 ## What is tested, and how
 

@@ -26,7 +26,18 @@ A decision that is changed is changed here too, with the date and why.
 - **A program a distribution has is taken from the distribution, not
   written again** (2026-11-30): the real `curl` with its libraries rather
   than extending `app/bin/curl.zig`. Release images carry no C library
-  (2026-11-26); the user fetches Debian's with `tools/add-glibc`.
+  (2026-11-26). Changed 2026-12-09: the C library comes with Debian,
+  installed from the prompt (`userland install debian`, below), and the
+  tool that added Debian's to a release image on the user's machine
+  (`tools/add-glibc`, released beside the ISO as
+  `myos-<version>-add-glibc.tar.gz`) is gone. I had decided it goes
+  only once Debian installed from the prompt gives a working C library,
+  which it does since PROG-19 (dynamically linked `dash`, `dpkg` and
+  `apt` run on the tree it makes). The tests' images keep a C library
+  of their own (`scripts/fetch-sysroot.sh`: Debian's, pinned, fetched
+  for the tests alone and never published), since the kernel's suite
+  runs its glibc, .NET and Rust programs from the initrd, without a
+  userland.
 - **Linux's filesystem layout** (2026-11-26): the Filesystem Hierarchy
   Standard with a merged `/usr`, because programs have those paths
   written into them ([architecture](architecture.md)).
@@ -159,7 +170,17 @@ A decision that is changed is changed here too, with the date and why.
   [roadmap](todo.md#next): 0.3 with the install's speed, credentials
   enforced, a mount table for each view and the desktop's groundwork,
   ending at the stop before the first desktop; 0.4 with the first
-  desktop and the profiles.
+  desktop and the profiles. Reached 2026-12-09, with PROG-10: the
+  release has one ISO, MyOS alone in the form MyOS is installed from
+  (the image itself in memory as the root, no disk named), and
+  `VERSION` is `0.2`. CI shows the sentence in parts, not in one run on
+  the released file: the release's own ISO boots with its release
+  kernel, installs onto an empty disk and the disk boots
+  (`scripts/test-release.sh`); Debian from the prompt with Debian's
+  `dpkg`, the boot into it and `apt install` there are the scenario
+  `userland`, from a served copy of the pinned packages, and the
+  scenario `debian`, run by hand, does it from Debian's own archive.
+  One run from the released file to `apt` is a task (PROG-34).
 
 ## Kernel
 

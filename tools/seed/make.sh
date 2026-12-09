@@ -32,7 +32,8 @@
 set -euo pipefail
 dir="${1:?Usage: $0 <dir>}"
 
-# The archive's moment: the same one tools/add-glibc pins its packages at.
+# The archive's moment: the same one scripts/fetch-sysroot.sh takes the
+# test images' C library at.
 SNAPSHOT=20261120T000000Z
 SUITE=trixie
 ARCH=amd64
