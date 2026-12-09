@@ -3422,9 +3422,9 @@ fn ptmxStat() abi.Stat {
 /// `/dev/pts` says (`fs/devpts.zig`; glibc's `ttyname` compares the two):
 /// major 136, its number as the minor, as on Linux; its maker's, mode
 /// 0620; devpts's device and inode number.
-fn ptsStat(index: u32, uid: u32, gid: u32) abi.Stat {
+fn ptsStat(index: u32, uid: u32, gid: u32, mode: u16) abi.Stat {
     var st: abi.Stat = .{};
-    st.mode = abi.S.IFCHR | 0o620;
+    st.mode = abi.S.IFCHR | @as(u32, mode);
     st.rdev = devices.makedev(devices.PTS_MAJOR, index);
     st.dev = devpts.DEV;
     st.ino = index + 3; // devpts's numbering: 1 is the root, 2 ptmx
@@ -4555,7 +4555,7 @@ fn statOpen(of: *OpenFile, st: *abi.Stat) ?u64 {
         .eventfd, .epoll, .signalfd, .inotify => st.mode = 0o600,
         .socket => st.mode = abi.S.IFSOCK | 0o777,
         .pty_master => st.* = ptmxStat(),
-        .pty_slave => st.* = ptsStat(of.pty.index, of.pty.uid, of.pty.gid),
+        .pty_slave => st.* = ptsStat(of.pty.index, of.pty.uid, of.pty.gid, of.pty.mode),
         .file => if (devnode.of(&of.node)) |d| {
             st.* = blockStat(d);
         } else {

@@ -81,9 +81,11 @@ pub const Pty = struct {
     /// Locked against opening the slave until `unlockpt`.
     locked: bool = true,
     window: abi.WinSize = .{ .rows = 0, .cols = 0 },
-    /// Who made it: whose `/dev/pts/<n>` is (`stat`).
+    /// Who made it: whose `/dev/pts/<n>` is (`stat`), until `chown` gives
+    /// it to another; and its permission bits (`chmod`).
     uid: u32 = 0,
     gid: u32 = 0,
+    mode: u16 = 0o620,
     /// Open files on either end; it goes with the last.
     refs: std.atomic.Value(u32) = .init(1),
     /// The session it is the controlling terminal of (0: none), and its
@@ -229,13 +231,39 @@ pub fn addSlave(t: *Pty) error{ NotFound, Locked }!*Pty {
 }
 
 /// What `stat` says of `/dev/pts/<index>`, if it is there.
-pub fn find(index: u64) ?struct { uid: u32, gid: u32 } {
+pub fn find(index: u64) ?struct { uid: u32, gid: u32, mode: u16 } {
     if (index >= MAX) return null;
     const held = table_lock.acquire();
     defer table_lock.release(held);
     const t = table[@intCast(index)] orelse return null;
     if (!@atomicLoad(bool, &t.master_open, .monotonic)) return null;
-    return .{ .uid = t.uid, .gid = t.gid };
+    return .{ .uid = t.uid, .gid = t.gid, .mode = t.mode };
+}
+
+/// Give `/dev/pts/<index>` another owner or group (null: as it is), as
+/// `chown` of the node does (what `sudo` and a login do to the terminal
+/// they made for someone); false if it is not there.
+pub fn setOwner(index: u64, uid: ?u32, gid: ?u32) bool {
+    if (index >= MAX) return false;
+    const held = table_lock.acquire();
+    defer table_lock.release(held);
+    const t = table[@intCast(index)] orelse return false;
+    if (!@atomicLoad(bool, &t.master_open, .monotonic)) return false;
+    if (uid) |u| t.uid = u;
+    if (gid) |g| t.gid = g;
+    return true;
+}
+
+/// Give `/dev/pts/<index>` the permission bits `mode` (`chmod`; `mesg`);
+/// false if it is not there.
+pub fn setMode(index: u64, mode: u16) bool {
+    if (index >= MAX) return false;
+    const held = table_lock.acquire();
+    defer table_lock.release(held);
+    const t = table[@intCast(index)] orelse return false;
+    if (!@atomicLoad(bool, &t.master_open, .monotonic)) return false;
+    t.mode = mode & 0o7777;
+    return true;
 }
 
 /// The number of the first pseudo-terminal from `from` on that is listed
