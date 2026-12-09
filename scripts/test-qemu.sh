@@ -1060,8 +1060,9 @@ run_scenario() {
             expect_line '^\[PASS\] kernel stack usage below the warning level$'
             # And what it would have been had the allocation at the deepest
             # point been one that needs a new slab or grows the heap (the
-            # case that measures the two is in every whole run).
-            if [[ -z "$cases_filter" ]]; then
+            # case that measures the two is in every whole run, so not in
+            # `tests_fxsave`, a part of the suite).
+            if [[ "$scenario" != tests_fxsave && -z "$cases_filter" ]]; then
                 expect_line '^MYOS_ALLOC_DEPTH ordinary=[1-9][0-9]* growing=[1-9][0-9]* large=[1-9][0-9]* large_growing=[1-9][0-9]*$'
                 expect_line '^MYOS_STACK_PEAK_GROWING bytes=[1-9][0-9]* of=16384 limit=12288$'
                 expect_line '^\[PASS\] kernel stack usage below the warning level had the deepest allocation grown the heap$'
