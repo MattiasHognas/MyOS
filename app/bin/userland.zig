@@ -80,6 +80,12 @@
 //! `/usr/bin/dpkg`; the volume's own root, with the tree and the link, is
 //! not seen from there), it says so and does nothing.
 //!
+//! Run where no state volume is laid over the root (MyOS started from
+//! its ISO, which runs from memory), it says so and does nothing: the
+//! tree could not be kept there. MyOS is installed onto a disk first
+//! (`myos-install`), and Debian from the system that starts from it.
+//! (`--root DIR` names another place, and is not refused.)
+//!
 //! Exit status: 0 when every step there is was done (or was before), 1
 //! when one failed (said why, and what is left), when another works in
 //! the tree and under Debian itself, 2 for wrong arguments, 128 and the
@@ -245,6 +251,12 @@ fn install(args: Args) u8 {
 
     const own_place = u.eql(u.span(args.root), DEFAULT_ROOT);
     if (own_place) {
+        // From the ISO, or a disk whose state is not there: the tree's
+        // place is not on a volume, and nothing made there is kept.
+        if (!u.rootKept()) {
+            u.print(2, "userland: MyOS runs from memory here (no state volume is laid over the root), so Debian's tree could not be kept: nothing was done. Install MyOS onto a disk first (`myos-install`), start the machine from that disk, and run `userland install debian` there.\n", .{});
+            return 1;
+        }
         // Under Debian already: its tree is the root, and the volume's
         // own root, where the tree and the link are, is not seen.
         if (linux.errno(linux.faccessat(linux.AT.FDCWD, "/usr/bin/dpkg", linux.F_OK, 0)) == .SUCCESS) {

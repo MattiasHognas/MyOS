@@ -493,12 +493,14 @@ jobs:
           path: zig-out/test/*/serial*.log
           if-no-files-found: ignore
 
-  # The add-glibc test: a release image, the C library added to it as a
-  # user adds it, and a dynamically linked program run in both. It builds
-  # its own image and takes nothing from the build jobs, so it runs
-  # beside them.
-  add-glibc:
-    name: add-glibc
+  # The release test: a release built as the release job builds it, its
+  # files checked (one ISO, MyOS alone) and that ISO booted with the
+  # release kernel: to the prompt from memory, MyOS installed onto an
+  # empty disk, and the disk booted alone (scripts/test-release.sh). It
+  # builds its own image and takes nothing from the build jobs, so it
+  # runs beside them.
+  release-iso:
+    name: Release ISO
     needs: tools
     if: github.event_name != 'push'
     runs-on: ubuntu-24.04
@@ -522,17 +524,17 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .zig-cache
-          key: zig-build-${{ runner.os }}-add-glibc-${{ hashFiles('tools.versions', 'build.zig') }}
+          key: zig-build-${{ runner.os }}-release-iso-${{ hashFiles('tools.versions', 'build.zig') }}
 
-      - name: add-glibc on a release image
-        run: tools/add-glibc/test.sh
+      - name: The release's ISO, booted and installed
+        run: scripts/test-release.sh
 
       - name: Upload serial logs
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: serial-logs-add-glibc
-          path: zig-out/test/add-glibc/*.log
+          name: serial-logs-release-iso
+          path: zig-out/test/release/*.log
           if-no-files-found: ignore
 
   # Every scenario but the KVM one, booted through OVMF's UEFI firmware
@@ -611,8 +613,9 @@ jobs:
 
   # Every push to main (a merged pull request, whose checks were the
   # jobs above) becomes a GitHub release: tag
-  # v<major>.<minor>.<patch>, with the bootable ISO, the kernel ELF
-  # (symbols) and checksums attached. <major>.<minor> comes from the
+  # v<major>.<minor>.<patch>, with the ISO (MyOS alone, nothing of
+  # Debian's), the kernel ELF (symbols) and checksums attached, and
+  # no other file. <major>.<minor> comes from the
   # VERSION file, <patch> counts up automatically (scripts/next-version.sh).
   release:
     name: Release
@@ -708,20 +711,20 @@ jobs:
           prerelease=()
           if [[ "$VERSION" == 0.* ]]; then prerelease=(--prerelease); fi
           {
-            echo "Bootable image of MyOS $VERSION (x86-64, BIOS and UEFI), built from ${GITHUB_SHA::7} after all tests passed."
+            echo "MyOS $VERSION (x86-64, BIOS and UEFI), built from ${GITHUB_SHA::7} after all tests passed."
             echo
-            echo "Run it in QEMU:"
+            echo "\`myos-$VERSION.iso\` is MyOS alone. It boots to MyOS's prompt and runs from memory; \`myos-install\` there installs MyOS onto a disk (an NVMe disk, all of it erased). Started from that disk, \`userland install debian\` brings Debian in from Debian's own archive (it needs the network; every package is checked against a checksum the image carries), and after \`reboot\` the system is Debian's userland on MyOS, where \`apt\` installs the rest. Nothing of Debian's is on the ISO: until Debian is installed, programs built for Linux run if they are linked statically."
             echo
-            echo '```'
-            echo "qemu-system-x86_64 -machine q35 -cpu max -m 256M -serial stdio -cdrom myos-$VERSION.iso"
-            echo '```'
-            echo
-            echo "The image has no C library, so programs built for Linux run if they are linked statically. For dynamically linked ones (the ordinary output of gcc, cargo and dotnet publish), add Debian's glibc to the image on your machine; it is fetched from Debian and checked:"
+            echo "Try it in QEMU with an empty disk image:"
             echo
             echo '```'
-            echo "tar -xzf myos-$VERSION-add-glibc.tar.gz"
-            echo "add-glibc/add-glibc.sh myos-$VERSION.iso    # writes myos-$VERSION-glibc.iso"
+            echo "truncate -s 8G disk.img"
+            echo "qemu-system-x86_64 -machine q35 -cpu max -m 1G -serial stdio -cdrom myos-$VERSION.iso -boot d \\"
+            echo "  -drive file=disk.img,if=none,id=d,format=raw -device nvme,serial=d1,drive=d \\"
+            echo "  -netdev user,id=n -device virtio-net-pci,netdev=n"
             echo '```'
+            echo
+            echo "After \`myos-install\`, start it again without \`-cdrom myos-$VERSION.iso -boot d\` (and with \`-enable-kvm -cpu host\` where there is KVM: installing Debian is slow without)."
             echo
             echo "\`myos-$VERSION-kernel.elf\` is the kernel with symbols, for symbolizing backtraces. Verify downloads with \`sha256sum -c SHA256SUMS\`."
             echo

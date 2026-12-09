@@ -1,6 +1,6 @@
 # Debian 13's programs for the compatibility checks, pinned:
 # <file in Debian's pool> <sha256>. The C library they are linked against
-# is tools/add-glibc's (the same release).
+# is scripts/fetch-sysroot.sh's (the same release).
 # script(1), from util-linux
 pool/main/u/util-linux/bsdutils_2.41.5-0+deb13u1_amd64.deb d935a5102752a1108bdf1e815c89a84ac88d1949bf049a784178f946a09b14da
 # tmux and the libraries it names

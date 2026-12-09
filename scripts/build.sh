@@ -2,13 +2,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."  # run from the repository root
 
-# Normal build: compile and package os.iso/disk.img as before.
+# Normal build: compile and package os.iso/disk.img as before, and
+#   os-install.iso, the form a release's ISO has.
 # Test packaging: use prebuilt artifacts and keep all files under zig-out/test/.
 # Release: build an optimized kernel that reports <version> and write
-#   zig-out/release/myos-<version>.iso, myos-<version>-kernel.elf (with
-#   symbols, for symbolizing backtraces) and SHA256SUMS.
-#   Beside them os-install.iso, the form MyOS is installed from, which
-#   is not published.
+#   zig-out/release/myos-<version>.iso (MyOS alone, the one ISO: it boots
+#   to MyOS's prompt from memory and installs MyOS onto a disk),
+#   myos-<version>-kernel.elf (with symbols, for symbolizing backtraces)
+#   and SHA256SUMS. Nothing else is written there, and nothing of
+#   Debian's is in any of them.
 # What makes the ISO must be the pinned versions in CI; elsewhere a
 # difference is a warning (scripts/check-tools.sh).
 bash scripts/check-tools.sh zig limine xorriso
@@ -134,9 +136,10 @@ printf '127.0.0.1 localhost\n' > "$initrd/etc/hosts"
 # the loader and shared libraries of scripts/fetch-sysroot.sh, fetched the
 # first time (and checked against pinned checksums) so that a program
 # built with plain gcc or cargo runs without anything else to do. Without
-# a network the image is built without them, with a warning. Not in a
-# release image: passing them on has licence terms of its own (see that
-# script), which are to be settled first.
+# a network the image is built without them, with a warning. Never in a
+# release image: nothing of Debian's is published (passing them on has
+# licence terms of its own, see that script). On a released MyOS the C
+# library is Debian's own, brought by `userland install debian`.
 if [[ "$mode" != --release ]]; then
     if [[ ! -f sysroot/.complete ]]; then
         bash scripts/fetch-sysroot.sh >/dev/null || echo "warning: could not fetch the C library (scripts/fetch-sysroot.sh): dynamically linked programs will not start" >&2
@@ -249,7 +252,8 @@ make_iso() {
 }
 
 # The image a second way, the one MyOS is installed from
-# (`myos-install`): the system's image as an EROFS volume the boot loader
+# (`myos-install`), which is the form of a release's ISO: the system's
+# image as an EROFS volume the boot loader
 # puts in memory (system.erofs, the kernel's /dev/boot-image) and the
 # root mounted from it (`root=boot-image`), beside an archive of only
 # what the kernel reads before it mounts its root (its drivers). So the
@@ -272,14 +276,19 @@ make_install_iso() {
     iso_root="$saved"
     rm -rf "$root"
 }
-# The release's ISO is not this one yet: it boots from its initrd, the
-# whole tree in it, which tools/add-glibc adds the C library to. It
-# takes this form in the change that retires add-glibc (PROG-10). Until
-# then a release build writes this form beside it, as os-install.iso,
-# so that it is built in release mode too; that file is not published
-# (the release takes myos-* alone).
-make_iso "$out_dir/$iso_name"
-make_install_iso "$out_dir/os-install.iso"
+# A release has one ISO, and it is of that form: MyOS alone, which boots
+# to its prompt from memory, with no disk's partitions named, and
+# installs MyOS onto a disk. The other builds make both: os.iso, which
+# boots from its initrd with the whole tree in it and names a disk's
+# partitions (the developer's disk.img, the tests' disk), and
+# os-install.iso, the release's form, which the QEMU scenario `install`
+# boots.
+if [[ "$mode" == --release ]]; then
+    make_install_iso "$out_dir/$iso_name"
+else
+    make_iso "$out_dir/$iso_name"
+    make_install_iso "$out_dir/os-install.iso"
+fi
 
 # The test image a second time, with Debian's first tree beside it (the
 # seed: a module the boot loader puts in memory, as the initrd is;
@@ -308,11 +317,13 @@ fi
 
 if [[ "$mode" == --release ]]; then
     cp "$kernel" "$out_dir/myos-$version-kernel.elf"
-    # The tool a user adds the C library with (tools/add-glibc):
-    # myos-<version>-add-glibc.tar.gz, unpacking to add-glibc/.
-    tar -czf "$out_dir/myos-$version-add-glibc.tar.gz" -C tools add-glibc/add-glibc.sh add-glibc/fetch.sh add-glibc/packages.txt
-    rm -rf "$iso_root" "$initrd" # only the release files and os-install.iso stay in $out_dir
+    rm -rf "$iso_root" "$initrd" # only the release files stay in $out_dir
     (cd "$out_dir" && sha256sum myos-* >SHA256SUMS)
+    # What a release is: these three files and no other.
+    if [[ "$(cd "$out_dir" && LC_ALL=C ls | tr '\n' ' ')" != "SHA256SUMS myos-$version-kernel.elf myos-$version.iso " ]]; then
+        echo "build.sh: $out_dir holds something a release does not have: $(ls "$out_dir" | tr '\n' ' ')" >&2
+        exit 1
+    fi
     echo "release files in $out_dir:"
     ls -l "$out_dir"
 fi

@@ -103,7 +103,7 @@ runs:
       uses: actions/cache/restore@v6
       with:
         path: sysroot
-        key: sysroot-${{ hashFiles('scripts/fetch-sysroot.sh', 'tools/add-glibc/fetch.sh', 'tools/add-glibc/packages.txt') }}
+        key: sysroot-${{ hashFiles('scripts/fetch-sysroot.sh', 'tests/fixtures/sysroot/packages.txt') }}
         lookup-only: ${{ inputs.lookup-only }}
         fail-on-cache-miss: ${{ inputs.lookup-only != 'true' }}
 

@@ -429,3 +429,43 @@ pub fn stat(path: [*:0]const u8, st: *Stat) usize {
 pub fn isDir(mode: u32) bool {
     return mode & 0o170000 == 0o040000;
 }
+
+/// The kind of the filesystem at `/` in the text of `/proc/mounts`
+/// ("overlay", "erofs", ...): the third word of the last line whose
+/// second is `/` (a later mount covers an earlier one). Null if no line
+/// names the root.
+pub fn rootKind(mounts: []const u8) ?[]const u8 {
+    var kind: ?[]const u8 = null;
+    var lines = std.mem.tokenizeScalar(u8, mounts, '\n');
+    while (lines.next()) |line| {
+        var words = std.mem.tokenizeScalar(u8, line, ' ');
+        _ = words.next() orelse continue;
+        const at = words.next() orelse continue;
+        const k = words.next() orelse continue;
+        if (eql(at, "/")) kind = k;
+    }
+    return kind;
+}
+
+/// Whether what is written below `/` is kept: a state volume is laid
+/// over the root (the kernel's overlay, `src/kernel/fs/sysdisk.zig`).
+/// Without one MyOS runs from memory, as from its ISO: the root is the
+/// image alone, and nothing written outlasts the machine's run. True
+/// where `/proc/mounts` cannot be read (nothing is known, so nothing is
+/// refused).
+pub fn rootKept() bool {
+    const fd = open("/proc/mounts", O.RDONLY | O.CLOEXEC, 0);
+    if (isErr(fd)) return true;
+    defer close(fd);
+    // (The root is the table's first line; a table longer than this is
+    // cut in a line that is not it.)
+    var buf: [4096]u8 = undefined;
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = read(fd, buf[len..]);
+        if (isErr(n) or n == 0) break;
+        len += n;
+    }
+    const kind = rootKind(buf[0..len]) orelse return true;
+    return eql(kind, "overlay");
+}

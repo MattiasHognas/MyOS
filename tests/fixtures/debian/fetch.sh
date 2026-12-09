@@ -3,7 +3,7 @@
 # Debian 13: `script` (util-linux), tmux with the libraries it names and
 # the terminal descriptions, and a static busybox. The packages are pinned
 # by checksum (packages.txt beside this script), as the C library's are
-# (tools/add-glibc/fetch.sh), and are not part of the repository.
+# (scripts/fetch-sysroot.sh), and are not part of the repository.
 #
 # Usage: fetch.sh <dest>
 #

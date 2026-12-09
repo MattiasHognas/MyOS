@@ -23,6 +23,7 @@ test {
     std.testing.refAllDecls(@import("net_text_test.zig"));
     std.testing.refAllDecls(@import("dns_text_test.zig"));
     std.testing.refAllDecls(@import("env_file_test.zig"));
+    std.testing.refAllDecls(@import("util_test.zig"));
     std.testing.refAllDecls(@import("vm_regions_test.zig"));
     std.testing.refAllDecls(@import("tar_test.zig"));
     std.testing.refAllDecls(@import("untar_test.zig"));
