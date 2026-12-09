@@ -1825,7 +1825,7 @@ Next free id: HW-14
 
 ## Testing, CI and observability
 
-Next free id: TEST-10
+Next free id: TEST-11
 
 *When needed*
 
@@ -1858,6 +1858,15 @@ Next free id: TEST-10
   added takes from every case's room. The fixtures on the test disk, or
   the image as an EROFS volume read from the ISO, so that the machine's
   memory is what the cases need.
+- [ ] **TEST-10 Cases that count free pages, with the heap's growth in the count**:
+  the heap is kept ahead of need by a thread of its own, so its growth
+  can fall inside any case. "VMM unmap flushes a global kernel mapping
+  from the TLB" compares the free pages before and after and runs again
+  when only that count is off (2026-12-09); and "PMM concurrent
+  alloc/free under preemption" fails when the suite is run with its
+  first cases alone (`MYOS_TEST_CASES`), though it passes in the whole
+  suite. Such a case waits for the heap to have its stock, or takes the
+  heap's pages out of what it counts, and each passes alone.
 - [ ] **TEST-6 CPU and memory usage statistics, scheduler tracing and kernel
   profiling** beyond `/proc/syscalls`, `/proc/lockstat`, `schedstat` and
   the `-Dbench` profiler.
