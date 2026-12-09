@@ -95,7 +95,9 @@ over the guard page: the build checks that (see
 
 To see how close the stacks are to that, build with `-Dstack-usage` (the
 default in Debug builds). New stacks are then filled with a pattern, and when
-a thread exits the kernel looks for the lowest word that was overwritten. A
+a thread exits the kernel looks for the lowest word that was overwritten. The
+threads that never exit are measured when asked (`kstack.recordAll`, which
+the test run calls before it prints the peak). A
 thread that used more than 12 KiB of its stack gets a warning:
 
 ```

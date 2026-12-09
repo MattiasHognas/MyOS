@@ -17,7 +17,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - A file is an object, not its path (FS-52, FS-80), with Debian's first tree made beside it (PROG-9)
-- `dpkg` and `apt` on that tree (PROG-1, FS-70)
+- `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt, and taken away again (PROG-19, PROG-20)
 - MyOS installed onto a disk (PROG-12)
 - The ISO: MyOS alone (PROG-10)
@@ -203,7 +203,7 @@ Next free id: IO-18
 
 ## Storage and filesystems
 
-Next free id: FS-97
+Next free id: FS-98
 
 *Planned*
 
@@ -686,56 +686,6 @@ Next free id: FS-97
   `..` walked needs a directory's parent in the cache of names. When a
   program depends on Linux's `..`, or paths with many links are measured
   slow.
-- [ ] **FS-31 A path walk's frames in Debug.** The frames above a walk
-  were made small (2026-12-08, [testing](testing.md#stack-frame-check)):
-  the deepest path, `execve`'s lookup of its interpreter through the
-  overlay into myfs read cold, reaches 10.5 KiB of the 12 KiB the suite
-  allows. What is left, where the next kilobyte is if the peak comes
-  near the limit again: each system call that takes a path keeps the
-  `Path.Result` and a copy of the `Path` (which carries a `vfs.Walked`)
-  in its frame, 450 to 500 bytes (`sysExecve`, `sysStatfs`, `statPath`;
-  an out-pointer instead of the result, in the 28 callers); myfs's tree
-  passes `Key`s by value down a lookup (`findGE` 432, `leafFor` 464,
-  `load` 432 bytes); the page cache's `readPlain` (608) and `getPage`
-  (400) are under every read of a tree block; `vfs.walk` keeps its
-  `Walk`, `Moved` and `Walker` (648) and `vfs.whatAt`, the walk of the
-  calls that take a plain path, 496.
-- [ ] **FS-70 Debian's tree at work within the stack's limit in Debug**:
-  with the seed's tree on myfs under the overlay and `apt` at work
-  (PROG-1, 2026-12-08), four paths come to the 12 KiB the suites allow
-  or past it in the Debug build, each with a tree block of myfs read
-  cold at its end (`Tree.load`, `Volume.storeRead`, `readBlock`,
-  `block.Device.read`, `blockfs.Cached.devRead`, `pagecache.read`,
-  `readPlain`, `getPage`, `readRun`, `claimRead`, `allocEntry`: the
-  frames FS-31 names). (1) 13.0 KiB, over the limit: a mount that
-  frees what was removed while open at the last shutdown
-  (`sysdisk.use`, `myfsfs.attach`, `blockfs.openInto`, `myfsfs.open`,
-  `Volume.open`, `openInner`, `reclaimOrphans`, `releaseOrphan`,
-  `releaseInner`, `removeInode`, `dropBlocksFrom`, `deleteItem`,
-  `Tree.delete`, `mergeUp`, `loadSibling`, `Tree.load`), on the boot
-  thread; the `apt` scenario's third boot fails its stack check for it
-  (the C library was installed again under running programs, and the
-  machine ended without an unmount). (2) 11.9 KiB: a file made
-  (`sysOpenAt`, `openNamed`, `openCreated`, `vfs.createWalked`,
-  `createOnce`, `overlay.create`, `subtree.create`, `myfsfs.create`,
-  `Volume.create`, `addNew`, `putInode`, `Tree.put`, `walkDirty`,
-  `Tree.load`). (3) 11.6 KiB: a script's interpreter looked up
-  (`sysExecve`, `process.execve`, `readProgramAt`, `programOf`,
-  `readScript`, `readWhole`, `lookupFollowing`, `vfs.walk`,
-  `overlay.what`, `overlay.find`, `subtree.what`, `myfsfs.what`,
-  `inodeOf`, `Volume.statInto`, `getInode`, `Tree.get`, `findGE`,
-  `leafFor`, `Tree.load`). (4) 12.6 KiB, over the limit, with the
-  session's larger install (`openssh-server` and `git`), in the second
-  boot: a file renamed over another whose blocks are freed
-  (`sysRename`, `renameTry`, `vfs.renameWalked`, `renameOnce`,
-  `overlay.rename`, `renameTop`, `subtree.rename`, `myfsfs.rename`,
-  `Volume.rename`, `renameFlags`, `renameInner`, `dropReplaced`,
-  `dropLink`, `removeInode`, `dropBlocksFrom`, `deleteItem`,
-  `Tree.delete`, `mergeUp`, `loadSibling`, `Tree.load`). The limit
-  stays where it is: until this is done the `apt` scenario fails its
-  stack check in Debug in its second and third boots, and says so.
-  - *Needs* FS-31's findings. *Done when*: the `apt` scenario's three
-    boots pass their stack check in Debug, with a kilobyte to spare.
 - [ ] **FS-71 `sync_file_range` on the range, and write-back started**:
   the call is there for dpkg, which asks for write-back to start on
   each file it unpacks (`SYNC_FILE_RANGE_WRITE`) and later waits
@@ -751,6 +701,69 @@ Next free id: FS-97
   `security.capability` for a program given a capability instead of
   setuid (`ping` on Debian, with VIEW-9), `user.*` for a desktop's
   file manager.
+- [ ] **FS-90 A tree node not in memory is read from the top of the
+  call, not under it.** The deepest paths of the kernel stack all end the
+  same way: a call into myfs through the overlay finds a node of the
+  tree not in memory, and `Tree.load` reads it there, about 3 KiB below
+  itself in a Debug build whichever way the read ends (the page cache's
+  claim of the pages allocating; the wait for the device, into the
+  scheduler; the decoded node's allocations; read-ahead's page). The
+  frames above it were made small (2026-12-09,
+  [testing](testing.md#stack-frame-check)): the suite's deepest is
+  10.3 KiB of the 12 allowed, and cutting one of those tails alone gives
+  nothing, since the others are within 200 bytes of it. The design that
+  takes all of them, about 3 KiB off every such path: a lookup in the
+  tree that meets a node not in memory returns "not loaded" with the
+  node's place, the volume's operation unwinds to its top (it has
+  changed nothing yet: the walk down comes before any change, as
+  `walkDirty` does for `put`), reads and decodes the node there, and
+  starts again. The same for EROFS's inode and directory blocks under a
+  lookup. (The other way for the removal of a file's blocks under
+  `rename` and `unlink`, the file made an orphan under the call and
+  freed by the committer, was not taken: the space would be free only
+  after the committer's round, so `statfs` after an `unlink` and a write
+  that meets a full volume would both have to wait for it.) When the peak comes near the limit again, or the stack is to
+  be made smaller.
+- [ ] **FS-91 An allocation at the deepest point does not grow the heap
+  on the caller's stack.** `heap.alloc` that finds its CPU's magazine
+  with a block is 0.65 KiB deep in a Debug build; one that has to take a
+  new slab or grow the heap (map pages, at times a page table) is 2.1 to
+  2.7 KiB deep. Which of the two an allocation at the end of the deepest
+  path is depends on what ran before, so the suite's peak is at most
+  2064 bytes too low: the case "how deep an allocation that grows the
+  heap goes" measures both (`MYOS_ALLOC_DEPTH`), and the suite says what
+  the peak would have been (`MYOS_STACK_PEAK_GROWING`: 12408 bytes in
+  Debug, 6232 in ReleaseFast, of 16384) without failing on it. The fix:
+  the heap kept ahead of need (the magazines and the free list topped
+  up from a shallow place: on the way out of a system call, or a
+  worker's round), the growth under the caller left as what happens
+  when that was not enough; the allocation's own path the same as now
+  (a magazine hit takes no lock and looks at nothing new). Done when
+  `MYOS_STACK_PEAK_GROWING` is checked against the limit as the peak is.
+- [ ] **FS-97 A file unlinked while open and never read or written
+  through is freed at its last close.** The unlink lets the volume's
+  hold on the file's pages' object go (`markOrphan`, `uncache`); with no
+  other hold that is the object's last, which goes by the releaser, some
+  time later, and until then the object's own hold on the file makes it
+  open to `isOpen` (`onlyKept`: one hold, not kept), so the last close
+  frees nothing and the room is back when the releaser has come. A
+  descriptor that read or wrote keeps the object again in `release`,
+  for this reason; one that did not has no object to keep. On one CPU
+  the releaser is behind by as many files as were closed in a row (the
+  case of the orphans a crash leaves drains it first). An object on its
+  way out counted as kept only (a mark set where `filemap.put` hands
+  the last hold over, taken back by a `get`), so that the close frees
+  the file and `unchainObjects` takes the object out. When a program is
+  seen to meet a full volume after closing such files.
+- [ ] **FS-92 The frames of the system calls that take a path.** What is
+  left above a walk in a Debug build, where the next kilobyte is after
+  FS-90: each system call that takes a path keeps the `Path.Result` and
+  a copy of the `Path` (which carries a `vfs.Walked`) in its frame
+  (`sysExecve` 560, `sysOpenAt` and `openCreated` 512, `sysStatfs`,
+  `statPath`; an out-pointer instead of the result, in the 28 callers);
+  `openNamed` 816 and `createOnce` 640; `vfs.walk` keeps its `Walk`,
+  `Moved` and `Walker` (704) and `vfs.whatAt`, the walk of the calls
+  that take a plain path, 512. When the peak comes near the limit again.
 - [ ] **FS-32 An unmount that fails hides the mount for a moment.** `unmount`
   closes the slot before it looks whether the mount is held or busy, and
   opens it again if it is: a walk in between does not see the mount and
@@ -1344,7 +1357,7 @@ Next free id: PROG-32
     words, MyOS's prompt and nothing unpacked; the volume's link), which
     passed with a stand-in of 35 of its packages. Its boots hold the
     kernel stack to the suites' limit: 11.3 KiB of the 12 at most with
-    the stand-in (FS-31 has what is left to take). Left: the "Seed"
+    the stand-in (FS-90 has what is left to take). Left: the "Seed"
     workflow started by hand on `main` once this is there, its
     checksum and packages committed (`tools/seed/seed.sha256`,
     `tools/seed/packages.txt`) with `MYOS_SEED_REQUIRED=1` set in CI's
@@ -1385,8 +1398,6 @@ Next free id: PROG-32
     that CI runs it and the scenario joins the others.
   - `apt upgrade` of `libc6` to a newer version (the snapshot has one
     version: the session installs the same one again).
-  - The scenario's second and third boots within the stack's limit in Debug
-    (FS-70).
   - `tools/add-glibc`'s list goes when the tree replaces it, and the
     cases that use it (.NET, `script`, tmux) run on the seed's C
     library.
@@ -1405,7 +1416,7 @@ Next free id: PROG-32
     toolchain, `fakeroot` and `sudo` on MyOS and follows no release, and
     against a tree for each of several sources). The base is the tree
     on the state volume, so another can take its place later.
-  - *Needs* PROG-9, FS-70. *Done when*: in QEMU, against a
+  - *Needs* PROG-9. *Done when*: in QEMU, against a
     pinned snapshot of the archive served by the host, `apt update`,
     `apt install` of a list of packages (curl first; then ones with
     install scripts, with many files and with a service), `apt remove`

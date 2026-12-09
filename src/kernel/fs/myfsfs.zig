@@ -215,6 +215,10 @@ const Volume = struct {
     /// holds the files, which would make the volume busy). Under
     /// `list_lock`.
     unmounting: bool = false,
+    /// What a crash left on the orphan list is to be freed: asked for by
+    /// the mount, done by the committer (`freeLeftOrphans`), which clears
+    /// it under `wake_lock`.
+    orphans_left: std.atomic.Value(bool) = .init(false),
     /// Commits writing back before they commit (`commitWhole`); changed
     /// under `change`, atomically, and looked at without it too.
     gate: u32 = 0,
@@ -531,7 +535,7 @@ fn open(dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*b
         .read_only = read_only,
     };
     v.dev = v.cached.device(read_only);
-    v.vol = myfs.Volume.open(heap.allocator, &v.dev, .{ .read_only = read_only }) catch |e| {
+    v.vol = myfs.Volume.open(heap.allocator, &v.dev, .{ .read_only = read_only, .keep_orphans = true }) catch |e| {
         say(name, @errorName(e));
         return switch (e) {
             error.Io => error.Io,
@@ -556,7 +560,70 @@ fn open(dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*b
     v.names.init();
     v.icache.init();
     opened(v, name);
+    if (!read_only and anyOrphan(v)) orphansAtMount(v);
     return &v.common;
+}
+
+/// Whether `v`, just opened, has a file on its orphan list.
+noinline fn anyOrphan(v: *Volume) bool {
+    readBegin(v);
+    defer readEnd(v);
+    return (v.vol.nextOrphan(0) catch null) != null;
+}
+
+/// The files a crash left on `v`'s orphan list (open when their last
+/// name went) freed and that committed, before the mount is over, as
+/// `myfs.Volume.open` does by itself for the tools: by the committer, on
+/// its own stack, with this thread waiting. Freeing a file drops its
+/// blocks and merges the tree's nodes, reading those not in memory: too
+/// deep under a mount, which is deep itself (the boot thread's, of the
+/// system's state: over 13 KiB of a 16 KiB stack in a Debug build,
+/// measured 2026-12-08). Without a committer, here.
+noinline fn orphansAtMount(v: *Volume) void {
+    {
+        const held = wake_lock.acquire();
+        defer wake_lock.release(held);
+        if (committer_running) {
+            v.orphans_left.store(true, .release);
+            kicked = true;
+            pending = true;
+            _ = wake.wakeAll();
+            while (v.orphans_left.load(.acquire)) round_wait.wait(&wake_lock);
+            return;
+        }
+    }
+    freeLeftOrphans(v);
+}
+
+/// The orphans of `v` that no file holds freed, one change each, and
+/// that committed. One that cannot be freed is said and left (with the
+/// volume failed, if it failed in the middle of a change, as any change
+/// that does).
+fn freeLeftOrphans(v: *Volume) void {
+    var after: u64 = 0;
+    var freed: usize = 0;
+    while (freeNextOrphan(v, &after)) |did| freed += @intFromBool(did);
+    if (freed == 0) return;
+    log.info("{s}: {d} file(s) with no name, left open by a crash, freed", .{ v.common.dev.name, freed });
+    _ = commitWhole(v, true) catch {};
+}
+
+/// For `freeLeftOrphans`: the first orphan of `v` above `after.*` (moved
+/// to it) freed, unless a file holds it; whether it was, or null when
+/// there is none left (or it could not be).
+noinline fn freeNextOrphan(v: *Volume, after: *u64) ?bool {
+    changeBegin(v);
+    defer changeEnd(v);
+    const ino = (v.vol.nextOrphan(after.*) catch return null) orelse return null;
+    after.* = ino;
+    if (isOpen(v, ino)) return false;
+    setNow(v);
+    v.vol.releaseOrphan(ino) catch |e| {
+        log.warn("{s}: inode {d}, left with no name by a crash, not freed: {s}", .{ v.common.dev.name, ino, @errorName(e) });
+        return null;
+    };
+    noteChange(v);
+    return true;
 }
 
 /// Why `name` was not mounted. Not inlined, as `opened`: a log line's
@@ -806,6 +873,7 @@ fn committer() void {
             kicked = false;
             in_round = true;
         }
+        orphansAll();
         commitAll();
         const held = wake_lock.acquire();
         defer wake_lock.release(held);
@@ -857,6 +925,21 @@ fn noteData(v: *Volume) void {
     if (!pending or kick) {
         pending = true;
         _ = wake.wakeAll();
+    }
+}
+
+/// The committer's part of a mount: the orphans a crash left on a volume
+/// just mounted freed (`orphansAtMount`, which waits for the round).
+fn orphansAll() void {
+    list_lock.lock();
+    defer list_lock.unlock();
+    var it = volumes;
+    while (it) |v| : (it = v.next) {
+        if (!v.orphans_left.load(.acquire)) continue;
+        freeLeftOrphans(v);
+        const held = wake_lock.acquire();
+        defer wake_lock.release(held);
+        v.orphans_left.store(false, .release);
     }
 }
 

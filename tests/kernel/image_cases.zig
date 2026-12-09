@@ -79,6 +79,12 @@ const MOTD = "Welcome to MyOS!\n";
 var top_fs: vfs.Fs = undefined;
 var lower_fs: vfs.Fs = undefined;
 var case_fs: vfs.Fs = undefined;
+/// The volume's directory `TREE` as a filesystem (`fs/subtree.zig`), the
+/// overlay's top when `case_tree` says so: what a userland tree on the
+/// state volume is.
+var tree_fs: vfs.Fs = undefined;
+var case_tree: bool = false;
+const TREE = "/tree";
 var case_lock: Mutex = .{};
 var case_files_lock: Mutex = .{};
 
@@ -106,18 +112,24 @@ noinline fn overlayMounted() u32 {
 noinline fn caseMount() bool {
     top_fs = vfs.fsMountedAt("/media") orelse return false;
     lower_fs = vfs.rootFs() orelse return false;
-    if (!overlay.make(heap.allocator, &.{ &top_fs, &lower_fs }, .{ .changes = sysdisk.mutexLock(&case_lock), .files = sysdisk.mutexLock(&case_files_lock) }, &case_fs)) return false;
-    vfs.mount("/mnt", case_fs) catch {
+    if (case_tree) {
+        if (!vfs.isDirectory("/media" ++ TREE)) vfs.mkdir("/media" ++ TREE) catch return false;
+        if (!vfs.subtree.make(heap.allocator, &top_fs, TREE, &tree_fs)) return false;
+    }
+    const top = if (case_tree) &tree_fs else &top_fs;
+    if (overlay.make(heap.allocator, &.{ top, &lower_fs }, .{ .changes = sysdisk.mutexLock(&case_lock), .files = sysdisk.mutexLock(&case_files_lock) }, &case_fs)) {
+        if (vfs.mount("/mnt", case_fs)) return true else |_| {}
         overlay.destroy(case_fs);
-        return false;
-    };
-    return true;
+    }
+    if (case_tree) vfs.subtree.destroy(tree_fs);
+    return false;
 }
 
 noinline fn caseUnmount() bool {
     overlay.loosen(case_fs);
     _ = vfs.unmount("/mnt") catch return false;
     overlay.destroy(case_fs);
+    if (case_tree) vfs.subtree.destroy(tree_fs);
     return true;
 }
 
@@ -258,6 +270,17 @@ pub var cold_program: []const u8 = &.{};
 const COLD_DIR = "/mnt/cold/a/b/c";
 pub const COLD_INTERP = COLD_DIR ++ "/interp";
 const COLD_PROGRAM = COLD_DIR ++ "/program";
+/// A script whose interpreter is `COLD_INTERP`, and a file that is not
+/// there before a call makes it.
+const COLD_SCRIPT = COLD_DIR ++ "/script";
+const COLD_NEW = COLD_DIR ++ "/new";
+/// Two files of `LARGE` blocks with a hole between each two (an extent
+/// a block, so that freeing them empties leaves of the tree, which are
+/// merged with their neighbours, read for it): one is unlinked, the
+/// other has `COLD_OVER.new` renamed over it.
+const COLD_LARGE = COLD_DIR ++ "/large";
+const COLD_OVER = COLD_DIR ++ "/over";
+const LARGE = 250;
 /// The program again, where nothing of the volume is on the way to it:
 /// only the interpreter is looked up and read through the overlay.
 const TMP_PROGRAM = "/tmp/cold-program";
@@ -267,13 +290,28 @@ const TMP_PROGRAM = "/tmp/cold-program";
 const FILLERS = 200;
 
 /// The calls that go deepest into a filesystem (Linux's own, as
-/// programs make them): an `execve` of a program with an interpreter,
+/// programs make them): an `execve` of a program with an interpreter and
+/// of a `#!` script, an `openat` that makes a file,
 /// and `statx`, `statfs` and `openat`, through the overlay into a myfs
 /// volume whose tree and data are read from the disk, with nothing of it
 /// in a cache. The suite's check of the kernel stack's peak
 /// (`MYOS_STACK_PEAK`) is what fails if they go too deep. For `onThread`:
 /// 0, or the check that failed.
 pub fn coldCase() u32 {
+    case_tree = false;
+    return coldChecks();
+}
+
+/// The same with the overlay's top a directory of the volume
+/// (`fs/subtree.zig`), as a userland tree on the state volume is: one
+/// more filesystem between the overlay and myfs in every call.
+pub fn coldTreeCase() u32 {
+    case_tree = true;
+    defer case_tree = false;
+    return coldChecks();
+}
+
+noinline fn coldChecks() u32 {
     if (!myfs_cases.openDisk(8)) return 1;
     defer myfs_cases.closeDisk();
     defer vfs.unlink(TMP_PROGRAM) catch {};
@@ -281,6 +319,10 @@ pub fn coldCase() u32 {
     const calls = [_][2][]const u8{
         .{ "run", COLD_PROGRAM },
         .{ "run", TMP_PROGRAM },
+        .{ "run", COLD_SCRIPT },
+        .{ "create", COLD_NEW },
+        .{ "unlink", COLD_LARGE },
+        .{ "replace", COLD_OVER },
         .{ "statx", COLD_INTERP },
         .{ "statfs", COLD_INTERP },
         .{ "open", COLD_INTERP },
@@ -314,7 +356,8 @@ noinline fn coldMounted(f: *const fn () u32) ?u32 {
 /// asked about.
 noinline fn coldCall() u32 {
     const run = std.mem.eql(u8, cold_call[0], "run");
-    return coldRun(&.{ "/test/exec", cold_call[0], cold_call[1] }, if (run) 1 else 0);
+    const script = std.mem.eql(u8, cold_call[1], COLD_SCRIPT);
+    return coldRun(&.{ "/test/exec", cold_call[0], cold_call[1] }, if (!run) 0 else if (script) 2 else 1);
 }
 
 /// The interpreter (a copy of `/fixtures/musl-hello-static-pie`) and the
@@ -331,8 +374,20 @@ noinline fn coldFiles() u32 {
         if (!put(std.fmt.bufPrint(&name, COLD_DIR ++ "/f{d}", .{i}) catch unreachable, "")) return 16;
     }
     if (!put(COLD_INTERP, interp) or !put(COLD_PROGRAM, cold_program) or !put(TMP_PROGRAM, cold_program)) return 14;
-    for ([_][]const u8{ COLD_INTERP, COLD_PROGRAM, TMP_PROGRAM }) |path| vfs.setMode(path, 0o755) catch return 15;
+    if (!put(COLD_SCRIPT, "#!" ++ COLD_INTERP ++ "\n")) return 14;
+    if (!putLarge(COLD_LARGE) or !putLarge(COLD_OVER) or !put(COLD_OVER ++ ".new", "new")) return 17;
+    for ([_][]const u8{ COLD_INTERP, COLD_PROGRAM, COLD_SCRIPT, TMP_PROGRAM }) |path| vfs.setMode(path, 0o755) catch return 15;
     return 0;
+}
+
+/// A file at `path` of `LARGE` blocks, every other block of it a hole.
+noinline fn putLarge(path: []const u8) bool {
+    const node = vfs.create(path) catch return false;
+    defer vfs.release(&node);
+    for (0..LARGE) |i| {
+        if ((vfs.write(&node, i * 2 * 4096, "block") catch return false) != 5) return false;
+    }
+    return true;
 }
 
 /// `/test/exec` run with `argv`; 0 if it exits with `want`.

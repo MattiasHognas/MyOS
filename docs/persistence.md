@@ -138,7 +138,8 @@ after it, nothing in between. A commit cut short leaves the one before
 it (its superblock torn or missing is not valid, and nothing the one
 before uses was written over). There is nothing to replay and nothing to
 repair: mounting reads the two superblocks and takes the newer valid one,
-and frees the files a crash left on the orphan list (below).
+and frees the files a crash left on the orphan list (below; the
+committer does it, on its own stack, while the mount waits).
 
 So a file written and not synced may be missing after a crash, or be as
 it was at a commit the committer made meanwhile; it is never torn below

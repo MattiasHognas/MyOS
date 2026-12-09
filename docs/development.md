@@ -350,6 +350,68 @@ through `names_core.Interface` at each pass, `Walked` 16 bytes larger).
 The profile (`--only`) was no help here: a timer tick at 100 Hz gives
 about a dozen samples in a benchmark this short.
 
+FS-31 (2026-12-09) made the deepest paths of the kernel stack shallower
+in Debug ([testing](testing.md#stack-frame-check)) and changed the shape
+of functions on the hot paths; no function was taken out of line
+(`noinline`) for it. Measured as neither faster nor slower (6be6e89
+against its base 53b2cdd, one copy, on an idle machine, ns, before →
+after; `tools/bench/results/53b2cdd.csv` and `6be6e89.csv`):
+`native_stat` 557 → 560, `native_lookup` 774 → 732, `native_tree_walk`
+1538 → 1542, `native_create` 4064 → 4148, `native_unlink` 2615 → 2534,
+`erofs_lookup` 1176 → 1170, `erofs_tree_walk` 1486 → 1470,
+`native_rand_read` 270 → 289, `native_seq_read` 2350 → 2301. The cold
+reads of EROFS were 10% to 30% slower in two of five runs of that
+night, this change's among them and one of its base's code: the disk,
+not the code. The rename and the unlink of a file whose blocks are
+freed, changed after that (below), were not measured. What a release
+build does per call, as read from the code:
+
+- The page cache: `getPage` returns the entry alone (whether it was made
+  by this call is its state, read under the lock where it was returned
+  beside it: less). `readPlain` is the same loop with the page found
+  (`pinCached`), the page missing (`pinMissing`) and the copy
+  (`copyOut`) as functions a release build inlines: the same. `read` is
+  `ahead` and `readPlain`, as before in one body. `allocEntry` calls the
+  heap directly, not through `std.mem.Allocator`'s table: one indirect
+  call less on a miss.
+- `blockfs.Cached.devRead` computes the offset once and calls the cache
+  in one place; `block.Device.read` is inlined into it: the same or one
+  call less.
+- myfs's tree: `load` takes its upper bound and the child's key by
+  pointer, `walkDirty` and `findInto` the key by pointer, `findEntryInto`
+  and `Volume.lookup` their result in place: fewer copies of 24-byte
+  keys and of entries. `decodeLeaf` reserves the items once and copies
+  each value with one allocation, as `dupe` did: the same. `put` and
+  `delete` keep the path of steps in a block the tree owns (one
+  allocation more per tree opened, none per call: the same).
+- `Volume.create` builds the new inode in place and passes it by
+  pointer: two copies of an inode less.
+- `execve` of a script: the first block is parsed by `parseScript` into
+  a struct, the interpreter opened by `scriptProgram`: the same work.
+  `lookupFollowing` keeps its three path buffers and its state in one
+  heap block, where it had the buffers in one: the same allocation.
+- `vfs.lookupFile` asks the filesystem by the path in one place, with
+  what the walk's answer gives decided in `foundBy`: the same.
+- EROFS: an lcluster's index, the extent's head and the extent go
+  through out-pointers (`fullIndex`, `compactIndex`, `lcluster`,
+  `zHead`, `mapAt`): copies of 56- and 72-byte structs less per
+  extent mapped. `read` of a file that is not compressed is
+  `readStored`, inlined back.
+- The heap: `alloc`'s own path is untouched. The test's hook
+  (`grow_next`) is read in `takeChunk` only, which runs when the
+  magazine and the slab's list had nothing.
+- myfs's `rename` over a file and `unlink`: `dropLink` says whether the
+  file is to be removed and its caller does it (`removeReplaced` reads
+  the replaced file's inode once more, in memory by then: one lookup in
+  the tree more for a rename that removes a file, nothing for the
+  others); `renamePlan`, `cutExtent`, `mergeWhich` and `mergeTwo` are
+  the bodies of `renameFlags`, `dropBlocksFrom` and `mergeUp` as they
+  were, inlined back: the same. `renameTry` gets its two paths through
+  `pathInto`: the same.
+- A myfs mount with files on the orphan list waits for one round of the
+  committer in place of freeing them itself; a mount with none looks the
+  list up once, as before.
+
 Measured 2026-11-30 (commit 338eac8), and again 2026-12-01 (commit
 ea27d6a) after the files' pages in the page cache, the caches of paths,
 FAT32's runs and the read-ahead by file of that day; the table below has

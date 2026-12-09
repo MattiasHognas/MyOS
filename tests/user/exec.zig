@@ -114,7 +114,8 @@ fn child(args: []const [*:0]const u8) noreturn {
     // `exec run <path>` runs the program at `path` with no other
     // arguments (its exit status, or 80 if it could not be run); `exec
     // statx <path>`, `exec statfs <path>` and `exec open <path>` ask that
-    // of `path` (0, or 82 if it failed).
+    // of `path` (0, or 82 if it failed). `exec unlink <path>` removes the
+    // name, `exec replace <path>` renames `<path>.new` over it.
     if (args.len == 3) {
         const path = args[2];
         const cwd: u64 = @bitCast(@as(i64, abi.AT_FDCWD));
@@ -129,6 +130,24 @@ fn child(args: []const [*:0]const u8) noreturn {
         if (eql(mode, "statfs")) {
             var sf: abi.StatFs = undefined;
             lib.exit(if (lib.syscall(Sys.statfs, @intFromPtr(path), @intFromPtr(&sf), 0) == 0) 0 else 82);
+        }
+        if (eql(mode, "create")) {
+            const fd = lib.syscall6(Sys.openat, cwd, @intFromPtr(path), abi.O.WRONLY | abi.O.CREAT | abi.O.EXCL, 0o644, 0, 0);
+            if (fd > std.math.maxInt(i64)) lib.exit(82);
+            _ = lib.close(fd);
+            lib.exit(0);
+        }
+        if (eql(mode, "unlink")) {
+            lib.exit(if (lib.syscall(Sys.unlinkat, cwd, @intFromPtr(path), 0) == 0) 0 else 82);
+        }
+        if (eql(mode, "replace")) {
+            // `<path>.new` renamed over `path`.
+            var from: [128]u8 = undefined;
+            const p = std.mem.span(path);
+            if (p.len + 5 > from.len) lib.exit(83);
+            @memcpy(from[0..p.len], p);
+            @memcpy(from[p.len..][0..5], ".new\x00");
+            lib.exit(if (lib.syscall(Sys.rename, @intFromPtr(&from), @intFromPtr(path), 0) == 0) 0 else 82);
         }
         if (eql(mode, "open")) {
             const fd = lib.syscall6(Sys.openat, cwd, @intFromPtr(path), abi.O.RDONLY, 0, 0, 0);

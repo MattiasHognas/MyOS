@@ -1404,29 +1404,54 @@ fn sysRename(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: 
 
 fn renameTry(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u64, by_path: bool) u64 {
     if (flags != 0) return err(.INVAL);
-    var old = switch (Path.fromNoFollow(old_dirfd, old_ptr)) {
-        .path => |p| p,
-        .fail => |e| return e,
-    };
+    // (The paths through `pathInto`, the answer about the old name in
+    // `renamedKind` and the notes after in `renamed`: this frame is on
+    // the stack while the filesystem renames, which with a file replaced
+    // whose blocks are freed is the deepest a system call goes.)
+    var old: Path = undefined;
+    const old_failed = pathInto(old_dirfd, old_ptr, &old);
+    if (old_failed != 0) return old_failed;
     defer old.deinit();
-    var new = switch (Path.fromNoFollow(new_dirfd, new_ptr)) {
-        .path => |p| p,
-        .fail => |e| return e,
-    };
+    var new: Path = undefined;
+    const new_failed = pathInto(new_dirfd, new_ptr, &new);
+    if (new_failed != 0) return new_failed;
     defer new.deinit();
-    const is_dir = switch (namedTry(&old, by_path)) {
+    var is_dir = false;
+    const refused = renamedKind(&old, by_path, &is_dir);
+    if (refused != 0) return refused;
+    vfs.renameWalked(old.text, answerOf(&old, by_path), new.text, answerOf(&new, by_path)) catch |e| return changeError(e);
+    renamed(old.text, new.text, is_dir);
+    return 0;
+}
+
+/// `Path.fromNoFollow` into `out`: 0, or the error to return.
+fn pathInto(dirfd: u64, ptr: u64, out: *Path) u64 {
+    switch (Path.fromNoFollow(dirfd, ptr)) {
+        .path => |p| out.* = p,
+        .fail => |e| return e,
+    }
+    return 0;
+}
+
+/// For `renameTry`: whether what `old` names is a directory, into
+/// `is_dir`; 0, or the error if it is nothing or nothing to rename.
+fn renamedKind(old: *Path, by_path: bool, is_dir: *bool) u64 {
+    is_dir.* = switch (namedTry(old, by_path)) {
         .none => return missing(old.text),
         .directory => true,
         .file, .symlink, .fifo, .socket, .node => false,
         else => return err(.PERM),
     };
-    vfs.renameWalked(old.text, answerOf(&old, by_path), new.text, answerOf(&new, by_path)) catch |e| return changeError(e);
-    // The two halves of the move, one cookie for both.
-    const cookie = kinotify.newCookie();
-    kinotify.notify(old.text, kinotify.IN.MOVED_FROM, cookie, is_dir);
-    kinotify.notify(new.text, kinotify.IN.MOVED_TO, cookie, is_dir);
-    kinotify.moved(old.text, new.text); // the watches follow
     return 0;
+}
+
+/// For `renameTry`: the two halves of the move told to who watches, one
+/// cookie for both, and the watches follow.
+fn renamed(old: []const u8, new: []const u8, is_dir: bool) void {
+    const cookie = kinotify.newCookie();
+    kinotify.notify(old, kinotify.IN.MOVED_FROM, cookie, is_dir);
+    kinotify.notify(new, kinotify.IN.MOVED_TO, cookie, is_dir);
+    kinotify.moved(old, new);
 }
 
 /// `fchmod`: a file's or directory's permission bits, where they are kept

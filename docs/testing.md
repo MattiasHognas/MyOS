@@ -46,7 +46,7 @@ scenario. The scenario name reaches the kernel through QEMU's fw_cfg device
 | `shell` | The system as a user boots it, with two CPUs: the test disk's myfs partition laid over the whole tree as its state, `init` starts the shell, and the script types `tests/shell/session.txt` over the serial line, each line when the shell's prompt is there (it reads the serial log; a `#wait N` line in the session pauses, for a program to be running before it is sent a key): commands, pipelines mixing the Zig and C programs, redirection, `;`, `&&`, `||`, quotes and variables, errors, backspace, Ctrl+U, Ctrl+C on a running program, a shell that ends and is started again with the variables the first put in `/etc/environment` and `/root/.profile` (a wrong line in each said and passed over), Ctrl+D; then the machine booted again with the disk the first boot left, and a second session (`tests/shell/session-reboot.txt`) that finds the variables there | Exit code 1 in both boots (`init --restarts 1` ends after the second shell, with its status 0), and the output of every command in the logs |
 | `seed` | The first boot of a machine with Debian's first tree beside the image and an empty state volume ([development](development.md#the-seed-debians-first-tree)), with two CPUs and 1 GiB of memory (the seed is in it until it is unpacked): the image with the seed (`zig-out/test/os-seed.iso`, whose command line has `userland=debian -- seed`, which the test kernel uses as the kernel does) and a disk of its own of 1 GiB with one empty myfs partition `state`; the userland tree `/var/lib/myos/userlands/debian` is made on it and laid over the whole tree, with the volume's `/root` and `/home` mounted over the tree's; `init` is given `seed` and runs it, which unpacks the archive into the tree before the shell and gives its memory back, and the script types `tests/shell/session-seed.txt` in Debian's shell (`dash`, a login shell, prompt `# `): `readlink /bin/sh`, `dpkg --version`, `dash -c`, `stat` of a setuid program, the marker, `/proc/mounts`, a file put in `/root`. Then the machine booted again with that disk and without the command line's words (`seed_plain`, `tests/shell/session-seed-plain.txt`): MyOS's own prompt over the image, the tree seen at its place on the volume, the file in `/root` there too; at its end the kernel makes the volume's link `/var/lib/myos/userland` -> `userlands/debian`. Then a third time with `-- seed` alone (`seed_linked`, `tests/shell/session-seed-reboot.txt`): the linked tree laid over the root. Skipped, saying so, where there is no seed (`MYOS_SEED_REQUIRED=1` makes that a failure) | Exit code 1 in all three boots; the userland laid over the root said by the kernel in the first and third, the volume's root in the second; the unpacking said and summed up in the first, no `seed` at all in the second (the seed's memory still held, `held=1`), `nothing to do` in the third, the seed's memory given back in the first and third (`held=0`); the commands' output (`dash`, dpkg's version line, `dash-runs 42`, `-rwsr-xr-x root root`, the two mounts; in the second no `dpkg` at the root, `debian` in the userlands, dpkg and the marker in the tree; the file of `/root` in the second and third); the deepest kernel stack under the suites' warning level in each boot, and `fsck-myfs` clean on the disk they leave |
 | `userland` | `userland install debian` at MyOS's own prompt ([development](development.md#debian-from-the-prompt)), as `shell` boots (the test disk's state partition over the root, two CPUs, 384 MiB) with an address from QEMU's DHCP server first, against a copy of an archive the host serves: the script makes three tiny packages with the host's `ar`, `tar`, `xz`, `zstd` and `gzip` (one for each compression, each with a file below `/usr` and one below `/bin`) and two lists for them, and `net-peer --serve` answers `/pool/<name>` with a 302 to `/file/<name>`, as Debian's snapshot archive does. The session (`tests/shell/session-userland.txt`, its port put in) fetches the lists with `curl`, installs with the list whose last checksum is wrong, then with the right one, then again; a second boot (as `shell`, `tests/shell/session-userland-reboot.txt`) on the disk it left reads the tree. Skipped, saying so, where the host lacks one of those tools | Exit code 1 in both boots; the wrong list: two packages fetched, the third refused with both checksums said, exit 1, nothing unpacked (no `usr` in the tree), the two kept in the cache; the right one: only the third fetched, two from the cache, three unpacked, exit 0, each package's file there and the one below `/bin` through the merged-`/usr` link, `dpkg`'s files; the third run: nothing fetched; four redirects and four packages in the server's log; the tree there after the second boot, and `fsck-myfs` clean on the disk |
-| `apt` | Debian's own `dpkg` and `apt` at work on the seed's tree, with the network outside. Run only when named (`scripts/test-qemu.sh apt`, with a seed as for `seed`): it fetches from `snapshot.debian.org` and `deb.debian.org`, so it is not among the scenarios a run without arguments boots, and CI does not run it. Three boots on one state volume of 1 GiB, with two CPUs and 1 GiB of memory, on the host's CPU with KVM where `/dev/kvm` can be used (without it the work takes many times longer; `MYOS_APT_TIMEOUT` is a boot's limit in seconds, 1800, and `MYOS_PROMPT_TIMEOUT` how long a command may take, 900 here). The first unpacks the seed (`seed`, `tests/shell/session-apt-seed.txt`). The second is the test kernel's `apt`: as `seed`, with the network configured by DHCP before `init` (`MYOS_APT_NET`), and with what programs asked for and did not get said on the serial line when the host asks (`-fw_cfg name=opt/myos/trace,string=unknown`, `errors` or `unknown+errors` through `MYOS_QEMU_EXTRA`: how to find what a new program still needs). Its session (`tests/shell/session-apt.txt`): `dpkg --configure -a`, `dpkg --audit`, `apt-get update`, `apt-cache policy`, `apt-get install` of `less`, `tree`, `curl` and `adduser` (with what they need, some thirty packages, `ca-certificates`' scripts among them), each run (a pipeline into `less`, `tree`, `curl` over HTTP and over TLS, `addgroup`), `apt-get install` of `openssh-server` and `git` (a package with a service, which brings `systemd` and `dbus`, and one with many files), `apt-get install --reinstall libc6`, `dpkg -r tree`, `dpkg --audit`. The third (`tests/shell/session-apt-reboot.txt`) finds it all after a restart | Exit code 1 in all three boots; an address from DHCP; every step's exit status 0 as the shell printed it (`configure=0`, `update=0`, `install=0`, ...), the programs' output, HTTP status 200 twice, the group made, `tree` gone after its removal; in the third boot `less` installed and running, the group there, `dpkg --audit` clean; the deepest kernel stack under the suites' warning level in each boot (the second and third boots are over it in Debug and the scenario fails, saying so, until FS-70 is done), and `fsck-myfs` clean on the disk they leave |
+| `apt` | Debian's own `dpkg` and `apt` at work on the seed's tree, with the network outside. Run only when named (`scripts/test-qemu.sh apt`, with a seed as for `seed`): it fetches from `snapshot.debian.org` and `deb.debian.org`, so it is not among the scenarios a run without arguments boots, and CI does not run it. Three boots on one state volume of 1 GiB, with two CPUs and 1 GiB of memory, on the host's CPU with KVM where `/dev/kvm` can be used (without it the work takes many times longer; `MYOS_APT_TIMEOUT` is a boot's limit in seconds, 1800, and `MYOS_PROMPT_TIMEOUT` how long a command may take, 900 here). The first unpacks the seed (`seed`, `tests/shell/session-apt-seed.txt`). The second is the test kernel's `apt`: as `seed`, with the network configured by DHCP before `init` (`MYOS_APT_NET`), and with what programs asked for and did not get said on the serial line when the host asks (`-fw_cfg name=opt/myos/trace,string=unknown`, `errors` or `unknown+errors` through `MYOS_QEMU_EXTRA`: how to find what a new program still needs). Its session (`tests/shell/session-apt.txt`): `dpkg --configure -a`, `dpkg --audit`, `apt-get update`, `apt-cache policy`, `apt-get install` of `less`, `tree`, `curl` and `adduser` (with what they need, some thirty packages, `ca-certificates`' scripts among them), each run (a pipeline into `less`, `tree`, `curl` over HTTP and over TLS, `addgroup`), `apt-get install` of `openssh-server` and `git` (a package with a service, which brings `systemd` and `dbus`, and one with many files), `apt-get install --reinstall libc6`, `dpkg -r tree`, `dpkg --audit`. The third (`tests/shell/session-apt-reboot.txt`) finds it all after a restart | Exit code 1 in all three boots; an address from DHCP; every step's exit status 0 as the shell printed it (`configure=0`, `update=0`, `install=0`, ...), the programs' output, HTTP status 200 twice, the group made, `tree` gone after its removal; in the third boot `less` installed and running, the group there, `dpkg --audit` clean; the deepest kernel stack under the suites' warning level in each boot (11.1 KiB of the 12 in Debug, 2026-12-09), and `fsck-myfs` clean on the disk they leave |
 | `reboot` | The reboot command asks the kernel to restart, after every filesystem is synced and unmounted and the network's lease given back | QEMU ends itself on the reset request (it runs with `-no-reboot`, so a reset becomes a shutdown): status 0, after the kernel's `ending the machine` line |
 | `poweroff` | The poweroff command ends the machine through ACPI's S5, after the same sequence | QEMU ends itself on the power-off: status 0, after the kernel's `ending the machine` line |
 | `halt` | The HALT command stops the CPU after the same sequence (the scenario reaches it as the reboot command's syscall does; HALT has no command of its own) | Exit code 1 (`MYOS_HALT`, as the panic scenarios end), after the kernel's `ending the machine` line |
@@ -267,18 +267,69 @@ The frame check bounds one function; total stack depth is measured at run
 time. The test kernel records the high-water mark of every kernel stack
 (`-Dstack-usage`, see [debugging](debugging.md)) and the test scenarios
 fail if any thread used more than 12 of its 16 KiB (`MYOS_STACK_PEAK ...
-limit=12288`; the interrupt stacks the same). The deepest paths are calls
-into a filesystem on a disk through the overlay, read cold: the case
-"system image: execve of a program with an interpreter, statx, statfs and
-openat through the overlay into a myfs volume read cold" makes them (a
-myfs volume whose tree has two levels, mounted again with the page cache
-emptied before each call, `image_cases.coldCase`). In a Debug build it
-reaches 10.5 to 10.7 KiB (2026-12-08; before the frames below were made
-smaller, 14320 bytes, as a Debian tree on the state measured): the lookup
-of the interpreter's path, down through the overlay, myfs's tree and the
-page cache to the heap. With `-Dstack-probe` (frames a little larger)
-`execve` 11384, `statx` 11144, `statfs` and `openat` 10616 (15416, 12696,
-12184 and 12168 before). An interrupt that preempts a thread at its deepest adds
+limit=12288`; the interrupt stacks the same).
+
+The peak covers every kernel stack, not only those of threads that
+exited: before it is printed, `kstack.recordAll` looks at each stack in
+use (the page cache's syncer, myfs's committer, the boot thread and the
+others that never exit were not measured before 2026-12-09). The deepest
+paths are calls into a filesystem on a disk through the overlay, read
+cold. Two cases make them (a myfs volume whose tree has two levels,
+mounted again with the page cache emptied before each call):
+
+- "system image: execve of a program with an interpreter and of a
+  script, statx, statfs, openat and an openat that makes a file, through
+  the overlay into a myfs volume and into a directory of one, read cold"
+  (`image_cases.coldCase` with the volume as the overlay's top, and
+  `coldTreeCase` with a directory of it as the top, as a Debian tree
+  on the state has it). It also unlinks a file of 250 extents and
+  renames a file over another such: freeing their blocks empties leaves
+  of the tree and merges what is left with a neighbour, read for it.
+- "myfs: files left open and nameless by a crash are freed by the next
+  mount, read cold, on the committer's stack" (`myfs_cases.crashOrphans`:
+  240 files opened and unlinked, the power cut, the mount; freeing them
+  merges nodes of the tree, which reads their neighbours).
+
+In a Debug build the two reach 9960 bytes (2026-12-09; 11824 before, and
+on a Debian tree 11872 for the `openat` that makes a file, 11552 for the
+script, 12640 for a rename over a file whose blocks are freed and 13.0
+to 13.3 KiB for the orphans freed under `mount`), and the whole suite
+10344 (a lookup in EROFS read cold on the test's own thread); in
+ReleaseFast 5656 both. With `-Dstack-probe` (frames a little larger)
+`execve` 10248 to 10648 (by which way the read under it ends), `openat`
+10296, `rename` 10232, `statx` 10184, `unlinkat` 10072, `statfs` 9672
+(`execve` 12488, `openat` 12280, `rename` 12216, `statx` 11432, `statfs`
+10920 before), and the deepest kernel thread, the page cache's syncer
+writing a file's pages into myfs, 9656 (10168).
+What was done (2026-12-09), none of it a function taken out of line in a
+release build: results through out-pointers down myfs's tree, the volume
+and EROFS's map of a compressed file (`findInto`, `findEntryInto`,
+`newInodeInto`, `zHead`, `lcluster`, `mapAt`); keys by pointer
+(`walkDirty`, `load`'s bounds); what is done before or after the deep
+call in a function that has returned by then or starts after it
+(`Tree.put` and `putIn`, the page cache's `pinFound`, `makePage`,
+`copyOut` and `aheadWindow`, `process.readScript` and `parseScript`,
+`vfs.foundBy`, EROFS's `readStored`, `mergeWhich` and `mergeTwo` around
+the read of a neighbour in `Tree.mergeUp`, `cutExtent` in
+`dropBlocksFrom`, `renameTry`'s `pathInto`); a file that a rename
+replaces or an unlink takes the last name of is removed from the top of
+the volume's call, after the names changed, not from under them
+(`dropLink` says so, `renameFlags` and `unlinkInner` do it); the tree's path of steps and
+`lookupFollowing`'s names on the heap; one read of the page cache per
+block read (`blockfs.Cached.devRead`); and the orphans freed by the
+committer on its own stack while the mount waits
+([filesystem](filesystem.md#the-orphan-list)).
+
+How deep an allocation goes depends on the heap's state: the case "how
+deep an allocation that grows the heap goes" measures one served by the
+CPU's magazine and one that grows the heap (`MYOS_ALLOC_DEPTH
+ordinary=1552 growing=3616` in Debug, 264 and 840 in ReleaseFast,
+counted from the test's frame), and `MYOS_STACK_PEAK_GROWING` is the
+peak with the difference added: what it would have been had the
+allocation at the deepest point grown the heap (12408 in Debug). It is
+printed and not checked ([todo](todo.md), FS-91).
+
+An interrupt that preempts a thread at its deepest adds
 about a kilobyte on the thread's stack. Where the depth of a path comes
 from: build the test kernel with `-Dstack-probe`
 ([debugging](debugging.md)), which lists the deepest path of each system

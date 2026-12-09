@@ -2003,32 +2003,50 @@ fn lookupFile(path: []const u8, meta: ?*FileMeta, walked: ?*const Walked) FileFo
     var answered = false;
     const at = heldFor(path, walked, &a, &answered) orelse return .none;
     defer at.done();
-    if (names == null) return nodeFound(&at, at.fs().lookup(at.fs().ctx, at.rest));
-    if (!answered) whatAt(&at, &.{}, &a);
+    // (One place asks the filesystem by the path, and what the answer
+    // gives is looked at in `foundBy`: this frame is on the stack under
+    // the walk and under the filesystem's lookup, and each way out of it
+    // was a node, an optional of one and a `FileFound` in it.)
+    var found: FileFound = .none;
+    if (names != null) {
+        if (!answered) whatAt(&at, &.{}, &a);
+        if (foundBy(&at, &a, meta, &found)) return found;
+    }
+    nodeFound(&at, at.fs().lookup(at.fs().ctx, at.rest), &found);
+    return found;
+}
+
+/// For `lookupFile`: what the answer `a` gives without asking the
+/// filesystem by the path, into `found`: nothing there, the file's
+/// metadata (into `meta`) or its node by its handle. False if the
+/// filesystem is to be asked.
+fn foundBy(at: *const At, a: *const Answer, meta: ?*FileMeta, found: *FileFound) bool {
     switch (a.w.kind) {
         .file => {},
-        .unknown => return nodeFound(&at, at.fs().lookup(at.fs().ctx, at.rest)),
-        else => return .none,
+        .unknown => return false,
+        else => return true, // (`found` is `.none`)
     }
-    if (a.w.handle != 0 and a.seen != null) {
-        if (meta) |out| if (at.fs().file_meta) |f| {
-            // (As `nodeByHandle`: the handle may be another file's after
-            // a change.)
-            if (f(at.fs().ctx, a.w.handle, out) and at.slot.changing.load(.acquire) == 0 and at.slot.gen.load(.acquire) == a.seen.?) {
-                out.meta.dev = at.dev();
-                return .meta;
-            }
-        };
-        if (at.fs().node_of != null) if (nodeByHandle(&at, &a)) |node| return .{ .node = node };
-    }
-    return nodeFound(&at, at.fs().lookup(at.fs().ctx, at.rest));
+    if (a.w.handle == 0 or a.seen == null) return false;
+    if (meta) |out| if (at.fs().file_meta) |f| {
+        // (As `nodeByHandle`: the handle may be another file's after
+        // a change.)
+        if (f(at.fs().ctx, a.w.handle, out) and at.slot.changing.load(.acquire) == 0 and at.slot.gen.load(.acquire) == a.seen.?) {
+            out.meta.dev = at.dev();
+            found.* = .meta;
+            return true;
+        }
+    };
+    if (at.fs().node_of == null) return false;
+    const node = nodeByHandle(at, a) orelse return false;
+    found.* = .{ .node = node };
+    return true;
 }
 
 /// A node the mount of `at` gave, with the mount's device number.
-fn nodeFound(at: *const At, n: ?Node) FileFound {
-    var node = n orelse return .none;
+fn nodeFound(at: *const At, n: ?Node, found: *FileFound) void {
+    var node = n orelse return;
     node.dev = at.dev();
-    return .{ .node = node };
+    found.* = .{ .node = node };
 }
 
 /// The node of the file `a` found, by its handle; null if it is not a file

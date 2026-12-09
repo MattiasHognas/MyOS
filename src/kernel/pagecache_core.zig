@@ -1160,54 +1160,80 @@ pub fn Cache(comptime Env: type) type {
 
         /// The page `index` of `o`, pinned, with the lock held. A page not
         /// in the cache is read from the object (the lock released
-        /// meanwhile) unless `whole`: then it is handed out `fresh`, still
-        /// `filling`, for the caller to fill and `finishFill`. An object
+        /// meanwhile) unless `whole`: then it is handed out fresh, still
+        /// `filling` (`isFresh`: no page that was in the cache is), for the
+        /// caller to fill and `finishFill`. (The entry alone is the answer,
+        /// not a struct with a flag beside it: this is under every read of
+        /// a filesystem's block, and its callers keep the answer in their
+        /// frames.) An object
         /// read in runs has the missing pages from `index` read with it,
         /// as far as `want` pages (what the caller goes on to read).
-        fn getPage(c: *Self, held: Held, o: *Object, index: u64, whole: bool, want: u64) Error!struct { e: *Entry, fresh: bool } {
+        fn getPage(c: *Self, held: Held, o: *Object, index: u64, whole: bool, want: u64) Error!*Entry {
+            // (Each of the three ways in a function of its own, none of
+            // them `noinline`: a build that inlines nothing keeps only
+            // this loop in the frame a run is read under, deep below a
+            // filesystem's call; a release build makes one function of
+            // them, as it was written before.)
             while (true) {
-                if (c.find(o, index)) |e| {
-                    if (e.state == .filling) {
-                        c.env.wait();
-                        continue;
-                    }
-                    c.touch(e);
-                    _ = @atomicRmw(u32, &e.pins, .Add, 1, .seq_cst);
-                    return .{ .e = e, .fresh = false };
-                }
+                if (c.find(o, index)) |e| return c.pinFound(e) orelse continue;
                 if (!whole and o.backing.ops.read_pages != null) {
-                    const e = try c.readRun(held, o, index, want) orelse continue;
-                    return .{ .e = e, .fresh = false };
+                    return try c.readRun(held, o, index, want) orelse continue;
                 }
-                try c.makeRoom(held, o);
-                if (c.find(o, index) != null) continue; // made meanwhile
-                const page = c.env.allocPage() orelse {
-                    if (c.evictOne()) continue;
-                    return error.OutOfMemory;
-                };
-                const e = c.env.allocEntry() orelse {
-                    c.env.freePage(page);
-                    return error.OutOfMemory;
-                };
-                e.* = .{ .object = o, .index = index, .page = page, .state = .filling, .pins = 1 };
-                c.link(e);
-                if (whole) return .{ .e = e, .fresh = true };
-                c.env.unlock(held);
-                const r = o.backing.ops.read_page(o.backing.ctx, index, c.env.bytes(page));
-                _ = c.env.lock();
-                if (r) |_| {
-                    c.counts.reads += 1;
-                    c.setState(e, .clean);
-                    c.env.wake();
-                    return .{ .e = e, .fresh = false };
-                } else |err| {
-                    @atomicStore(u32, &e.pins, 0, .seq_cst);
-                    c.unlink(e);
-                    c.free(e);
-                    c.env.wake();
-                    return err;
-                }
+                return try c.makePage(held, o, index, whole) orelse continue;
             }
+        }
+
+        /// For `getPage`: `e`, which the cache has, pinned; null after a
+        /// wait for one that is being read in (the caller looks again).
+        fn pinFound(c: *Self, e: *Entry) ?*Entry {
+            if (e.state == .filling) {
+                c.env.wait();
+                return null;
+            }
+            c.touch(e);
+            _ = @atomicRmw(u32, &e.pins, .Add, 1, .seq_cst);
+            return e;
+        }
+
+        /// For `getPage`: a page made for `index` of `o`, which the cache
+        /// has not, pinned: handed out `filling` if `whole`, else read
+        /// from the object, a page at a time. Null if the caller is to
+        /// look again (room was made, and the lock let go meanwhile).
+        fn makePage(c: *Self, held: Held, o: *Object, index: u64, whole: bool) Error!?*Entry {
+            try c.makeRoom(held, o);
+            if (c.find(o, index) != null) return null; // made meanwhile
+            const page = c.env.allocPage() orelse {
+                if (c.evictOne()) return null;
+                return error.OutOfMemory;
+            };
+            const e = c.env.allocEntry() orelse {
+                c.env.freePage(page);
+                return error.OutOfMemory;
+            };
+            e.* = .{ .object = o, .index = index, .page = page, .state = .filling, .pins = 1 };
+            c.link(e);
+            if (whole) return e;
+            c.env.unlock(held);
+            const r = o.backing.ops.read_page(o.backing.ctx, index, c.env.bytes(page));
+            _ = c.env.lock();
+            if (r) |_| {
+                c.counts.reads += 1;
+                c.setState(e, .clean);
+                c.env.wake();
+                return e;
+            } else |err| {
+                @atomicStore(u32, &e.pins, 0, .seq_cst);
+                c.unlink(e);
+                c.free(e);
+                c.env.wake();
+                return err;
+            }
+        }
+
+        /// Whether `e`, which `getPage` just gave (the lock still held), is
+        /// a page it made for a caller that fills it whole.
+        inline fn isFresh(e: *const Entry) bool {
+            return e.state == .filling;
         }
 
         // ---- Write-back ----
@@ -1572,7 +1598,7 @@ pub fn Cache(comptime Env: type) type {
         /// Read ahead the pages of window `w` of `o` that the cache does not
         /// have, as requests nobody waits for; as many as there are free
         /// requests and room for without waiting.
-        fn readAhead(c: *Self, held: Held, o: *Object, w: Readahead.Window) void {
+        fn readAhead(c: *Self, held: Held, o: *Object, w: *const Readahead.Window) void {
             var i = w.first;
             const end = w.first + w.n;
             while (i < end) {
@@ -1729,10 +1755,18 @@ pub fn Cache(comptime Env: type) type {
         /// Read the bytes of `o` from `offset` into `buf`, as far as the
         /// object goes; returns how many. An error after some bytes were
         /// read returns those.
-        pub fn read(c: *Self, o: *Object, offset: u64, buf: []u8) Error!usize {
+        pub inline fn read(c: *Self, o: *Object, offset: u64, buf: []u8) Error!usize {
             // (First, and not under the read itself: both go deep.)
-            if (o.readahead != null and buf.len != 0) c.lookAhead(o, offset, buf.len);
+            c.ahead(o, offset, buf.len);
             return c.readPlain(o, offset, buf);
+        }
+
+        /// The first half of `read`: a read of `len` bytes of `o` from
+        /// `offset` is told to its read-ahead table, if it has one, and
+        /// the window that opens is read ahead. For a caller that then
+        /// reads with `readPlain` itself.
+        pub inline fn ahead(c: *Self, o: *Object, offset: u64, len: usize) void {
+            if (o.readahead != null and len != 0) c.lookAhead(o, offset, len);
         }
 
         /// `read` that is not looked at for a sequence, and reads nothing
@@ -1748,32 +1782,30 @@ pub fn Cache(comptime Env: type) type {
             const size = o.size();
             if (offset >= size) return 0;
             const n: usize = @intCast(@min(buf.len, size - offset));
-            if (n == 0) return 0;
-            const end_page = pagesIn(offset + n);
             var done: usize = 0;
             while (done < n) {
-                const pos = offset + done;
-                const at: usize = @intCast(pos % PAGE_SIZE);
-                const len = @min(PAGE_SIZE - at, n - done);
+                const index = (offset + done) / PAGE_SIZE;
                 // A page the cache has: found and pinned under its chain's
-                // lock alone, not the cache's (`pinCached`).
-                if (c.pinCached(o, pos / PAGE_SIZE)) |e| {
-                    @memcpy(buf[done..][0..len], c.env.bytes(e.page)[at..][0..len]);
-                    c.unpinCached(e);
-                    done += len;
-                    continue;
-                }
-                const held = c.env.lock();
-                const got = c.getPage(held, o, pos / PAGE_SIZE, false, end_page - pos / PAGE_SIZE) catch |e| {
-                    c.env.unlock(held);
-                    return if (done != 0) done else e;
+                // lock alone, not the cache's (`pinCached`). One it has
+                // not is read below this frame, which holds the loop's
+                // own and no more (`copyOut` has the copy's).
+                const e = c.pinCached(o, index) orelse c.pinMissing(o, index, pagesIn(offset + n) - index) catch |err| {
+                    return if (done != 0) done else err;
                 };
-                c.env.unlock(held);
-                @memcpy(buf[done..][0..len], c.env.bytes(got.e.page)[at..][0..len]);
-                c.unpinCached(got.e);
-                done += len;
+                done += c.copyOut(e, offset + done, buf[done..n]);
             }
             return n;
+        }
+
+        /// For `readPlain`: the bytes of `e`'s page from the object's byte
+        /// `pos` on into `buf`, as far as the page and `buf` go, and `e`
+        /// let go; how many.
+        fn copyOut(c: *Self, e: *Entry, pos: u64, buf: []u8) usize {
+            const at: usize = @intCast(pos % PAGE_SIZE);
+            const len = @min(PAGE_SIZE - at, buf.len);
+            @memcpy(buf[0..len], c.env.bytes(e.page)[at..][0..len]);
+            c.unpinCached(e);
+            return len;
         }
 
         /// `read` of `len` bytes into user memory at `addr`, copied
@@ -1857,8 +1889,7 @@ pub fn Cache(comptime Env: type) type {
         noinline fn pinMissing(c: *Self, o: *Object, index: u64, want: u64) Error!*Entry {
             const held = c.env.lock();
             defer c.env.unlock(held);
-            const got = try c.getPage(held, o, index, false, want);
-            return got.e;
+            return c.getPage(held, o, index, false, want);
         }
 
         /// Have the pages `first .. first + n` of `o` read, as far as the
@@ -1870,7 +1901,7 @@ pub fn Cache(comptime Env: type) type {
             if (first >= end or n == 0 or o.backing.ops.read_pages == null) return;
             const held = c.env.lock();
             defer c.env.unlock(held);
-            c.readAhead(held, o, .{ .first = first, .n = @min(n, end - first) });
+            c.readAhead(held, o, &.{ .first = first, .n = @min(n, end - first) });
         }
 
         /// A read of `len` bytes of `o` from `offset`, which has a read-ahead
@@ -1891,23 +1922,16 @@ pub fn Cache(comptime Env: type) type {
         /// lookups under it each window, weighed on every cached read,
         /// and on four threads reading at once, measured 2026-12-02.)
         noinline fn lookAhead(c: *Self, o: *Object, offset: u64, len: usize) void {
-            const size = o.size();
-            if (offset >= size) return;
-            const first = offset / PAGE_SIZE;
-            const last = pagesIn(offset + @min(len, size - offset));
-            const w = w: {
-                const ra = o.readahead.?;
-                const h = c.lockAhead(ra);
-                defer c.unlockAhead(ra, h);
-                break :w ra.access(first, last - first, pagesIn(size), MAX_READ_RUN) orelse return;
-            };
-            if (c.has(o, w.first) and c.has(o, w.first + w.n - 1)) return;
+            // (The window in a function of its own: what it is worked out
+            // from is not in this frame, under which pages are taken.)
+            var w: Readahead.Window = undefined;
+            if (!c.aheadWindow(o, offset, len, &w)) return;
             var from: u64 = 0;
             var to: u64 = 0;
             {
                 const held = c.env.lock();
                 defer c.env.unlock(held);
-                if (o.backing.ops.ahead == null) return c.readAhead(held, o, w);
+                if (o.backing.ops.ahead == null) return c.readAhead(held, o, &w);
                 // Of the window, from the first page the cache does not
                 // have to the last: what it has needs nothing made ready.
                 from = w.first;
@@ -1916,6 +1940,22 @@ pub fn Cache(comptime Env: type) type {
                 while (to > from and c.find(o, to - 1) != null) to -= 1;
             }
             if (to > from) o.backing.ops.ahead.?(o.backing.ctx, from, to - from);
+        }
+
+        /// For `lookAhead`: the window the read opens, into `w`; false if
+        /// it opens none, or the cache has its first and last pages.
+        fn aheadWindow(c: *Self, o: *Object, offset: u64, len: usize, w: *Readahead.Window) bool {
+            const size = o.size();
+            if (offset >= size) return false;
+            const first = offset / PAGE_SIZE;
+            const last = pagesIn(offset + @min(len, size - offset));
+            {
+                const ra = o.readahead.?;
+                const h = c.lockAhead(ra);
+                defer c.unlockAhead(ra, h);
+                w.* = ra.access(first, last - first, pagesIn(size), MAX_READ_RUN) orelse return false;
+            }
+            return !(c.has(o, w.first) and c.has(o, w.first + w.n - 1));
         }
 
         /// `read` of bytes within one page of `o`, only if that page is in
@@ -1955,13 +1995,14 @@ pub fn Cache(comptime Env: type) type {
                     c.env.unlock(held);
                     return if (done != 0) done else e;
                 };
+                const fresh = isFresh(got);
                 c.env.unlock(held);
-                const bytes = c.env.bytes(got.e.page);
-                if (got.fresh) @memset(bytes[len..], 0);
+                const bytes = c.env.bytes(got.page);
+                if (fresh) @memset(bytes[len..], 0);
                 @memcpy(bytes[at..][0..len], data[done..][0..len]);
                 const again = c.env.lock();
-                c.written(got.e, whole);
-                c.unpin(got.e);
+                c.written(got, whole);
+                c.unpin(got);
                 if (c.dirtyNow() > c.backgroundLimit()) c.env.kick();
                 c.env.unlock(again);
                 done += len;
@@ -2036,7 +2077,7 @@ pub fn Cache(comptime Env: type) type {
                     c.env.wait();
                     continue;
                 };
-                c.unpin(got.e);
+                c.unpin(got);
                 return;
             }
         }
@@ -2122,15 +2163,16 @@ pub fn Cache(comptime Env: type) type {
                         return e;
                     };
                 };
+                const fresh = isFresh(got);
                 c.env.unlock(held);
-                @memcpy(c.env.bytes(got.e.page)[at..][0..len], data[done..][0..len]);
-                if (got.fresh) {
+                @memcpy(c.env.bytes(got.page)[at..][0..len], data[done..][0..len]);
+                if (fresh) {
                     const again = c.env.lock();
-                    c.setState(got.e, .clean);
+                    c.setState(got, .clean);
                     c.env.wake();
                     c.env.unlock(again);
                 }
-                out.entries[out.n] = got.e;
+                out.entries[out.n] = got;
                 out.n += 1;
                 done += len;
             }

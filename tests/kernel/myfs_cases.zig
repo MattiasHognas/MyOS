@@ -357,6 +357,108 @@ fn orphan() u32 {
     return 0;
 }
 
+/// Files held open with no name when the power goes, enough that
+/// freeing them empties leaves of the tree and merges what is left.
+const LEFT = 240;
+var left_nodes: [LEFT]vfs.Node = undefined;
+const LEFT_BYTES = 2 * 4096;
+
+/// What a crash leaves on the orphan list is freed by the next mount: a
+/// volume with `LEFT` files open and unlinked, committed so, its disk
+/// kept as it is then (the power cut), and mounted from that with
+/// nothing of it in a cache. The mount has the committer free them
+/// (`myfsfs.orphansAtMount`) and waits: the room is back when it
+/// returns. Freeing goes deep (blocks dropped, nodes merged and read
+/// cold); the suite's check of the kernel stack's peak covers the
+/// committer's stack too. For `onThread`: 0, or the check that failed.
+pub fn crashOrphans() u32 {
+    if (!openDisk(8)) return 1;
+    left_mounted = false;
+    const code = crashOrphansOn();
+    // Whatever failed, nothing of the volume is left behind: a volume
+    // still mounted has pages to write and a committer's round to come,
+    // and its disk is this case's memory. If it cannot be unmounted, the
+    // disk stays (lost to the run, which has failed).
+    if (left_mounted) {
+        kernel_root.kernel.fs.blockfs.drainLater();
+        myfsfs.unmount("/mnt") catch return if (code != 0) code else 28;
+    }
+    closeDisk();
+    return code;
+}
+
+/// Whether `crashOrphansOn` has its volume mounted at /mnt.
+var left_mounted = false;
+
+fn leftMount() bool {
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return false;
+    left_mounted = true;
+    return true;
+}
+
+fn leftUnmount() bool {
+    myfsfs.unmount("/mnt") catch return false;
+    left_mounted = false;
+    return true;
+}
+
+noinline fn crashOrphansOn() u32 {
+    if (!leftMount()) return 2;
+    var sp: vfs.Space = undefined;
+    if (!vfs.spaceAt("/mnt", &sp)) return 3;
+    const free0 = sp.free;
+    var code: u32 = 0;
+    const cut = leaveOrphans(&code) orelse return code;
+    defer heap.allocator.free(cut);
+    // The orderly way: closed, so freed. (A file opened and never read
+    // or written through, as these, is freed by its last close only if
+    // the releaser has let its pages' object go by then, which the
+    // unlink handed to it; else when it does: docs/todo.md, FS-97. So
+    // the releaser's work is done first.)
+    kernel_root.kernel.fs.blockfs.drainLater();
+    _ = vfs.spaceAt("/mnt", &sp);
+    if (sp.free + LEFT < free0) return 20;
+    if (!leftUnmount()) return 21;
+    // The power cut: the disk as the commit with the orphans left it.
+    @memcpy(disk.bytes, cut);
+    _ = pagecache.dropAll();
+    if (!leftMount()) return 22;
+    const ok = vfs.spaceAt("/mnt", &sp);
+    const free1 = sp.free;
+    if (!leftUnmount()) return 23;
+    if (!ok or free1 + 32 < free0) return 24; // their room is back
+    // And nothing is left of them for the next mount.
+    _ = pagecache.dropAll();
+    if (!leftMount()) return 25;
+    _ = vfs.spaceAt("/mnt", &sp);
+    if (!leftUnmount()) return 26;
+    if (sp.free + 32 < free0) return 27;
+    return 0;
+}
+
+/// For `crashOrphans`: the files made, opened and unlinked on `/mnt`,
+/// that committed, and the disk's bytes then (the caller's to free);
+/// the files closed again. Null, and the check that failed in `code`.
+noinline fn leaveOrphans(code: *u32) ?[]u8 {
+    var n: usize = 0;
+    defer for (left_nodes[0..n]) |*node| vfs.release(node);
+    for (0..LEFT) |i| {
+        var name: [24]u8 = undefined;
+        const path = std.fmt.bufPrint(&name, "/mnt/left{d}", .{i}) catch unreachable;
+        if (!put(path, big[0..LEFT_BYTES])) return leftFailed(code, 10);
+        left_nodes[n] = vfs.lookup(path) orelse return leftFailed(code, 11);
+        n += 1;
+        vfs.unlink(path) catch return leftFailed(code, 12);
+    }
+    vfs.syncAt("/mnt") catch return leftFailed(code, 13);
+    return heap.allocator.dupe(u8, disk.bytes) catch leftFailed(code, 14);
+}
+
+fn leftFailed(code: *u32, check: u32) ?[]u8 {
+    code.* = check;
+    return null;
+}
+
 /// The committer: a change is committed by itself, after `commit_ticks`
 /// (shortened for the test), and at once when much is waiting
 /// (`much_blocks`, lowered).
