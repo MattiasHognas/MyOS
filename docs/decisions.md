@@ -81,6 +81,36 @@ A decision that is changed is changed here too, with the date and why.
     over the tree at the volume's top (seen as a directory at `/` with
     no userland). `init` unpacks the seed only when the command line
     asks (`-- seed`).
+  - Where its `apt` fetches from (decided 2026-12-09, with PROG-19):
+    the tree's `etc/apt/sources.list` names the pinned snapshot the
+    packages came from, and Debian's current archive
+    (`deb.debian.org`, with its updates and security suites) stands
+    in it as comments. The snapshot is what every installed package
+    was checked against, so what `apt` installs next fits what is
+    there, the same today and in a year, and a test that installs a
+    package gets the same one each time. What it costs: nothing in a
+    snapshot is ever corrected, so I do not get security updates
+    until I take the `#` from those lines, which is why they are
+    there to see, with what to do written above them. Chosen over
+    Debian's current archive first (the first `apt install` would
+    pull in newer versions of what was just checked and installed,
+    and what the tests install would change under them) and over both
+    in force (`apt` takes the newer of the two, which is the same
+    thing).
+  - The tree is the userland from the next boot, not at once (decided
+    2026-12-09, with PROG-19): `userland install debian` ends by
+    making the volume's link, says that Debian starts with the next
+    boot, and leaves what runs as it is. The kernel lays a tree over
+    the root in one place, at boot, before any process has a file
+    open; to do it under a running shell would change what every
+    open file, working directory and running program's path means
+    while they are in use, and would need the userland's files
+    reachable under two roots for a time. That is the work of a view
+    with its own mount table (VIEW-5), not of an installer, and a
+    restart costs seconds. Until then `dpkg` runs in the tree by
+    `chroot`, with `/proc`, `/sys`, `/dev` and `/dev/pts` mounted
+    there while it does: four of the mount table's 24, given back at
+    the end.
 - **Version 0.2 once MyOS installs onto a disk and Debian's packages
   install and run** (decided 2026-12-08, the install onto a disk and
   from the prompt added the same day): the ISO (PROG-10) boots with an

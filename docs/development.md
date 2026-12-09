@@ -1141,7 +1141,7 @@ a binary of its own (`driver_load`), the system calls (`syscall`, `uaccess`), th
 | `tests/user/` | Ring 3 test programs, packaged as `/test/<name>` in the test initrd; their small runtime `lib.zig` (system calls, no standard library) and `linker.ld` |
 | `tests/support/` | QEMU exit device helper for the test kernel |
 | `tests/models/` | Models of the blocking protocols, checked in every order of their steps (see [testing](testing.md#model-checks)) |
-| `tools/` | Tools that are not part of the OS. `tools/modelcheck/` is the model checker; `tools/syscall-survey/` measures which system calls a Linux program needs (`docs/linux-programs.md`); `tools/add-glibc/` adds the C library to a release image; `tools/bench/` compares speed with Linux; `tools/mkgpt/` writes a GPT; `tools/mkfat/` and `tools/mkerofs/` make FAT32 and EROFS volumes; `tools/mkfs-myfs/` and `tools/fsck-myfs/` make and check [myfs](filesystem.md) volumes; `tools/crash-replay/` replays a recorded run at every crash point; `tools/net-peer/` is the host's end of the network tests (and, with `--serve`, the "userland" scenario's copy of an archive); `tools/seed/` makes the seed (CI only) and pins it; `tools/userland-list/` makes the list of packages `userland install debian` fetches |
+| `tools/` | Tools that are not part of the OS. `tools/modelcheck/` is the model checker; `tools/syscall-survey/` measures which system calls a Linux program needs (`docs/linux-programs.md`); `tools/add-glibc/` adds the C library to a release image; `tools/bench/` compares speed with Linux; `tools/mkgpt/` writes a GPT; `tools/mkfat/` and `tools/mkerofs/` make FAT32 and EROFS volumes; `tools/mkfs-myfs/` and `tools/fsck-myfs/` make and check [myfs](filesystem.md) volumes; `tools/crash-replay/` replays a recorded run at every crash point; `tools/net-peer/` is the host's end of the network tests (and, with `--serve`, the "userland" scenario's copy of an archive); `tools/seed/` makes the seed (CI only) and pins it; `tools/userland-list/` makes the list of packages `userland install debian` fetches; `tools/seed-debs/` makes the seed's packages into `.deb` files again, for the "userland" scenario to serve |
 | `scripts/` | Build, run, test, release, CI install scripts and the GDB setup |
 | `VERSION` | `<major>.<minor>` of the next release (see [releases](#releases)) |
 | `linker.ld`, `limine.conf` | Kernel link layout (a position-independent executable linked at 0xffffffff80000000) and boot menu, which turns on KASLR |
@@ -1377,9 +1377,18 @@ fetches the packages of a list built into the image, at the snapshot
 the seed is pinned to, from `snapshot.debian.org` over plain HTTP, and
 checks each against the SHA-256 the list has; it unpacks them into the
 userland tree `/var/lib/myos/userlands/debian` as `debootstrap`'s first
-stage does. Debian's own `dpkg` installing them in the tree, and the
-link that makes the tree the userland, are not built yet (PROG-19 in
-[todo](todo.md)): until then the tree is not booted into.
+stage does; Debian's own `dpkg` then installs and configures every one
+of them inside the tree, as `debootstrap`'s second stage; it writes the
+tree's `apt` sources, and makes the volume's link that names the tree
+the userland. The next boot is Debian's
+([decisions](decisions.md) has why not at once, and why those sources).
+
+```
+$ userland install debian
+...
+userland: Debian is installed: 69 packages, by its own dpkg, in /var/lib/myos/userlands/debian. It is the userland from the next boot on (/var/lib/myos/userland -> userlands/debian): what runs now, this prompt too, stays MyOS's own until then. `reboot` starts it.
+$ reboot
+```
 
 - **The list**, `app/userlands/debian.list`: comment lines, one
   `archive <URL>` line, then a line for each package, in the order they
@@ -1432,7 +1441,64 @@ link that makes the tree the userland, are not built yet (PROG-19 in
   below those six are given below `usr/` instead, as `dpkg` would reach
   them through the links), then `dpkg`'s empty database
   (`var/lib/dpkg/status`, `available`, `arch`, `info/`), what
-  `debootstrap`'s first stage leaves for its second.
+  `debootstrap`'s first stage leaves for its second. Once: a tree that
+  has `var/lib/dpkg/status` was unpacked whole and is `dpkg`'s from then
+  on, and is not unpacked again (that would undo what its scripts did).
+- **Installed**, by Debian's own `dpkg` in the tree, so that its
+  database and every maintainer script are `dpkg`'s own work and nothing
+  is taken on trust from the unpacking. `userland` mounts `proc` at the
+  tree's `/proc`, `sysfs` at `/sys`, `devtmpfs` at `/dev` and `devpts`
+  at `/dev/pts` (four of the mount table's 24, taken away again at the
+  end, also when a step fails), and runs each program as a child that
+  enters the tree with `chroot`, its input `/dev/null`, with Debian's
+  `PATH`, `DEBIAN_FRONTEND=noninteractive` and
+  `DEBCONF_NONINTERACTIVE_SEEN=true`. In `debootstrap`'s order
+  (`second_stage_install`):
+  1. `ldconfig`.
+  2. `dpkg` written into its own empty database as installed, with an
+     empty list of files (`x_feign_install`): the first packages' scripts
+     ask which `dpkg` is there. It says so itself in warnings (an entry
+     without a description or architecture) until it has installed
+     itself.
+  3. `dpkg --force-depends --install`, one run each: `base-passwd`,
+     `base-files`, `dpkg`, `libc6`, `perl-base`, `mawk`, `debconf`
+     (`deb.CORE`), with `usr/bin/awk` a link to `mawk` until `mawk`'s
+     own script names it.
+  4. `dpkg --force-depends --skip-same-version --unpack` with every
+     package of the list, by its path in the cache (those of step 3
+     are passed over).
+  5. `usr/sbin/policy-rc.d` that answers 101 (no service is started),
+     and `usr/sbin/start-stop-daemon` set aside for one that does
+     nothing; then `dpkg --configure --pending --force-configure-any
+     --force-depends`; then both as they were.
+
+  It needs user 0 (`chroot`, `mount`); without, it is left out and said
+  (a tree made on the host with `--root`).
+- **`apt`'s sources**: `etc/apt/sources.list` in the tree, naming the
+  list's archive (the snapshot) as `trixie main`, with Debian's current
+  archive, its updates and its security suite as comments below it and
+  what to do to follow them. One that is there is kept.
+- **The link**, last: `/var/lib/myos/userland` -> `userlands/debian` on
+  the volume, made as `userland.new` and renamed, so it is never there
+  half-made; the kernel reads it at the next boot
+  (`src/kernel/fs/sysdisk.zig`). Only for the tree at its own place, not
+  with `--root`.
+- **What a failure leaves, and a second run.** Each step leaves
+  something the next run takes up, and the link is made only when all
+  of them are done, so until then MyOS boots as it did:
+
+  | It stops in | What is left | The next run |
+  |---|---|---|
+  | the fetch (the network, a wrong package) | the packages fetched and checked, in the cache; nothing unpacked | checks those, fetches the rest |
+  | the unpacking | a tree without `var/lib/dpkg/status` | unpacks all of it again, over what is there |
+  | a run of `dpkg` (a script that fails, Ctrl+C, the power) | the tree, with what `dpkg` installed in its database; perhaps the four mounts, `policy-rc.d` and the `start-stop-daemon` that does nothing | takes the mounts as they are, installs the first seven again, lets `dpkg` pass over what is installed and configure what is not, puts the two files back |
+  | the sources, the link | Debian installed, not yet the userland | does those two |
+  | nothing | the link | says there is nothing to do |
+
+  Under Debian itself (its `dpkg` at `/usr/bin/dpkg`) it says that
+  Debian is the userland already, and does nothing: the volume's own
+  root, with the tree and the link, is not seen from there. The
+  packages stay in the cache (29 MiB) for `apt clean` to remove.
 - **Trying it** on the host (the program is a static Linux program):
 
   ```bash
@@ -1450,10 +1516,44 @@ link that makes the tree the userland, are not built yet (PROG-19 in
   of six packages (2026-12-08) the tree was the one GNU tar makes of
   the same packages with `--keep-directory-symlink` over the same
   links, but for `/dev`, `/proc` and `/sys` (not made, as `seed` does
-  not) and the times of directories. On MyOS, the QEMU scenario
-  `userland` runs it against
-  three tiny packages the host serves (`net-peer --serve`,
-  [testing](testing.md)): both boots in 7 s here, with 512 MiB.
+  not) and the times of directories. Without user 0 the step with
+  `dpkg` is left out there.
+- **On MyOS** ([testing](testing.md)), measured 2026-12-09 in Debug
+  with two CPUs and 1 GiB of memory, on an empty state volume of
+  1 GiB:
+
+  | | fetched | unpacked | `dpkg` | the volume after |
+  |---|---|---|---|---|
+  | Debian's archive, KVM (`debian`) | 69 packages, 28.9 MiB, 3.9 s | 3,101 files, 103 MiB, 11.9 s | 26.9 s | 147 MiB used |
+  | the seed's packages from the host, KVM (`userland`) | 69, 27.7 MiB, 0.6 s | 1,731 files, 66 MiB, 4.3 s | 18.6 s | 108 MiB |
+  | the same under the emulator | 3.2 s | 47.6 s | 196 s | 108 MiB |
+
+  The three steps together are 43 s for Debian's own packages with KVM
+  here (not measured against `debootstrap` on Linux). The scenario
+  `debian` (two
+  boots: the install from `snapshot.debian.org`, then Debian with
+  `apt-get update` and one package installed, after which 325 MiB are
+  used) takes 88 s; `userland`'s four boots take 50 s with KVM and
+  5 min 32 s under the emulator, where the run that is cut off and the
+  one that goes on are both paid for (in ReleaseFast with KVM: 23 s,
+  `dpkg` in 5.4 s). The first two of them, with three
+  tiny packages on the test disk, take 7 s.
+- **The seed's packages as `.deb` files** (`tools/seed-debs`, for the
+  scenario `userland` only): CI does not reach Debian's archive, and
+  the seed is an installed tree with no `.deb` in it. `seed-debs SEED
+  OUTDIR` makes each installed package of the seed's `dpkg` database
+  into a `.deb` again: `control` from its paragraph of
+  `var/lib/dpkg/status` (without `Status`, `Conffiles` and
+  `Config-Version`), the rest of `control.tar` from its files of
+  `var/lib/dpkg/info/` (Debian's own `preinst`, `postinst`, `prerm`,
+  `postrm`, `conffiles`, `md5sums`, `triggers`, ...), and `data.tar`
+  from the seed's own members that its `.list` names, headers and all;
+  both gzip'ed. With them it writes `seed.list`, the list `userland
+  install debian --list` takes. They are not Debian's files byte for
+  byte: what the seed was made without (manuals, documentation,
+  translations: 2,647 names) is missing, and a configuration file a
+  script changed is there as changed. The 69 are 27.7 MiB, made in
+  0.9 s. Nothing of it is kept or published.
 
 ### Conventions
 
