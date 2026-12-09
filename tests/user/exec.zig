@@ -110,6 +110,31 @@ fn child(args: []const [*:0]const u8) noreturn {
         lib.exit(44);
     }
     if (eql(mode, "threads")) lib.exit(45);
+    if (eql(mode, "big")) {
+        // argv: exec big <BIG_STRING bytes of the alphabet> and "arg"
+        // BIG_ARGS times; the environment "E=v" BIG_ENV times.
+        if (args.len != 3 + BIG_ARGS) lib.exit(90);
+        const s = std.mem.span(args[2]);
+        if (s.len != BIG_STRING) lib.exit(91);
+        for (s, 0..) |c, i| if (c != 'a' + @as(u8, @intCast(i % 26))) lib.exit(92);
+        for (args[3..]) |a| if (!eql(a, "arg")) lib.exit(93);
+        const env = lib.environ();
+        if (env.len != BIG_ENV) lib.exit(94);
+        for (env) |e| if (!eql(e, "E=v")) lib.exit(95);
+        // Its own arguments as /proc gives them: the first page of them.
+        var line: [8192]u8 = undefined;
+        const fd = lib.open("/proc/self/cmdline");
+        if (lib.isError(fd)) lib.exit(96);
+        const got = lib.syscall(Sys.read, fd, @intFromPtr(&line), line.len);
+        if (got != 4096 or !std.mem.startsWith(u8, &line, "exec\x00big\x00abcdef")) lib.exit(97);
+        lib.exit(46);
+    }
+    if (eql(mode, "long")) {
+        // argv: exec long, then strings of the longest one string may be.
+        if (args.len < 3) lib.exit(98);
+        for (args[2..]) |a| if (std.mem.span(a).len != abi.ARG_STRLEN_MAX - 1) lib.exit(99);
+        lib.exit(@intCast(args.len - 2));
+    }
     // For the kernel's tests of how deep a call into a filesystem goes:
     // `exec run <path>` runs the program at `path` with no other
     // arguments (its exit status, or 80 if it could not be run); `exec
@@ -276,7 +301,61 @@ pub fn main() noreturn {
     }
     expect(wait4(upid, &status) == upid and exitCode(status) == 43, 13);
 
+    // --- Arguments and an environment of Linux's sizes: thousands of
+    // strings, and one of 100 KiB (a package's script that gives a
+    // program every file of a directory; `xargs`).
+    for (&big_string, 0..) |*c, i| c.* = 'a' + @as(u8, @intCast(i % 26));
+    big_string[BIG_STRING] = 0;
+    big_argv[0] = "exec";
+    big_argv[1] = "big";
+    big_argv[2] = @ptrCast(&big_string);
+    for (big_argv[3..][0..BIG_ARGS]) |*a| a.* = "arg";
+    big_argv[3 + BIG_ARGS] = null;
+    for (big_envp[0..BIG_ENV]) |*e| e.* = "E=v";
+    big_envp[BIG_ENV] = null;
+    const bpid = lib.syscall(Sys.fork, 0, 0, 0);
+    if (bpid == 0) {
+        const r = execve("/test/exec", &big_argv, &big_envp);
+        lib.exit(@intCast(100 + (~r +% 1) % 100));
+    }
+    expect(wait4(bpid, &status) == bpid, 14);
+    expect(exitCode(status) == 46, 15);
+
+    // One string may be 32 pages with its NUL (`MAX_ARG_STRLEN`), and
+    // all of them with their pointers 2 MiB: 15 of the longest are under
+    // that, 16 are over, and one byte more in a string is too long.
+    @memset(big_string[0 .. abi.ARG_STRLEN_MAX - 1], 'z');
+    big_string[abi.ARG_STRLEN_MAX - 1] = 0;
+    big_argv[1] = "long";
+    for (big_argv[2..][0..16]) |*a| a.* = @ptrCast(&big_string);
+    big_argv[2 + 15] = null;
+    const lpid15 = lib.syscall(Sys.fork, 0, 0, 0);
+    if (lpid15 == 0) {
+        const r = execve("/test/exec", &big_argv, &.{null});
+        lib.exit(@intCast(100 + (~r +% 1) % 100));
+    }
+    expect(wait4(lpid15, &status) == lpid15, 16);
+    expect(exitCode(status) == 15, 17);
+    big_argv[2 + 15] = @ptrCast(&big_string);
+    big_argv[2 + 16] = null;
+    expect(execve("/test/exec", &big_argv, &.{null}) == lib.err(.@"2BIG"), 18);
+    // (The same strings as the environment: counted together.)
+    big_argv[2 + 8] = null;
+    expect(execve("/test/exec", &big_argv, big_argv[2..]) == lib.err(.@"2BIG"), 19);
+    big_string[abi.ARG_STRLEN_MAX - 1] = 'z';
+    big_string[abi.ARG_STRLEN_MAX] = 0;
+    big_argv[3] = null;
+    expect(execve("/test/exec", &big_argv, &.{null}) == lib.err(.@"2BIG"), 20);
+    expect(execve("/test/exec", &.{ "exec", "plain", null }, big_argv[2..]) == lib.err(.@"2BIG"), 21);
+
     _ = lib.close(@intCast(pfd[0]));
     _ = lib.close(@intCast(pfd[1]));
     lib.exit(0);
 }
+
+const BIG_STRING = 100_000;
+const BIG_ARGS = 3000;
+const BIG_ENV = 500;
+var big_string: [abi.ARG_STRLEN_MAX + 1]u8 = undefined;
+var big_argv: [3 + BIG_ARGS + 1]?[*:0]const u8 = undefined;
+var big_envp: [BIG_ENV + 1]?[*:0]const u8 = undefined;

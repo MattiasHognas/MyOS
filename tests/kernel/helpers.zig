@@ -326,22 +326,17 @@ pub fn runProgramLimitedArgs(path: []const u8, argv: []const []const u8, limits:
     return waitUntilGone(p);
 }
 
-/// True if starting a program with more argument bytes, or more
-/// arguments, than fit on its stack is refused as such.
+/// True if starting a program with more argument bytes than its stack
+/// is given for them is refused as such.
 pub fn argumentsTooLong() bool {
-    const long = heap.allocator.alloc(u8, abi.ARG_MAX) catch return false;
+    const long = heap.allocator.alloc(u8, process.START_MAX) catch return false;
     defer heap.allocator.free(long);
     @memset(long, 'x');
-    const many = heap.allocator.alloc([]const u8, abi.ARG_COUNT_MAX + 1) catch return false;
-    defer heap.allocator.free(many);
-    @memset(many, "y");
-    for ([_][]const []const u8{ &.{ "p", long }, many }) |argv| {
-        if (process.spawnPath("/test/hello", .{ .argv = argv })) |p| {
-            _ = waitUntilGone(p);
-            return false;
-        } else |e| {
-            if (e != error.ArgumentsTooLong) return false;
-        }
+    if (process.spawnPath("/test/hello", .{ .argv = &.{ "p", long } })) |p| {
+        _ = waitUntilGone(p);
+        return false;
+    } else |e| {
+        if (e != error.ArgumentsTooLong) return false;
     }
     return true;
 }

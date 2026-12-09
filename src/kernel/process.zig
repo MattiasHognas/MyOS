@@ -121,6 +121,12 @@ pub const STACK_RANDOM_PAGES: u64 = 1 << 22;
 /// offset within its page either.
 const STACK_RANDOM_OFFSET: u64 = 2048;
 const STACK_PAGES = 4; // 16 KiB
+/// Most a new program's startup data may take of its stack: the
+/// arguments and environment as `execve` allows them (`abi.ARG_MAX`:
+/// Linux's quarter of the stack), and room for what comes with them (the
+/// auxiliary vector, the program's path, the words a script's first line
+/// adds).
+pub const START_MAX: usize = abi.ARG_MAX + 64 * 1024;
 /// Address space below the top of the stack kept for the user stack: 8 MiB, Linux's
 /// default stack limit. Only `STACK_PAGES` of it are mapped; a program image
 /// may not be loaded into any of it.
@@ -631,20 +637,35 @@ pub fn pidAfter(prev: u64) ?u64 {
 }
 
 /// The arguments as `/proc/<pid>/cmdline` gives them: each followed by a
-/// NUL, on the heap.
+/// NUL, on the heap. The first `CMDLINE_MAX` bytes of them: the kernel
+/// keeps this copy for as long as the process lives and for each of its
+/// children, and arguments may be megabytes (`abi.ARG_MAX`). (Linux reads
+/// them from the process's own memory, all of them; it gave the first
+/// page only until 4.2.)
 fn joinArgs(argv: []const []const u8, name: []const u8) error{OutOfMemory}![]u8 {
     const list: []const []const u8 = if (argv.len != 0) argv else &.{name};
     var len: usize = 0;
-    for (list) |a| len += a.len + 1;
+    for (list) |a| {
+        len += a.len + 1;
+        if (len >= CMDLINE_MAX) break;
+    }
+    len = @min(len, CMDLINE_MAX);
     const out = try heap.allocator.alloc(u8, len);
     var at: usize = 0;
     for (list) |a| {
-        @memcpy(out[at..][0..a.len], a);
-        out[at + a.len] = 0;
-        at += a.len + 1;
+        if (at == len) break;
+        const n = @min(a.len, len - at);
+        @memcpy(out[at..][0..n], a[0..n]);
+        at += n;
+        if (at == len) break; // cut off inside an argument: no NUL of its own
+        out[at] = 0;
+        at += 1;
     }
     return out;
 }
+
+/// Most bytes of a process's arguments kept for `/proc/<pid>/cmdline`.
+pub const CMDLINE_MAX = pmm.PAGE_SIZE;
 
 /// Send `sig` to the process with ID `pid` (`kill`); 0 checks only. False
 /// if there is no such process, or it has ended (as a zombie it gets
@@ -2474,9 +2495,11 @@ pub fn teardown(p: *Process) void {
 /// environment and the auxiliary vector, laid out as on Linux
 /// (`startup_stack.zig`), ending at `data_top`. `interp_base` is where
 /// the interpreter was loaded, 0 without one. Returns the stack pointer
-/// the program starts with. Not inlined, for the reason given at
-/// `loadInterpreter`.
+/// the program starts with. What does not fit the stack's first pages
+/// gets pages of its own in `root`, counted in `extra_pages`. Not
+/// inlined, for the reason given at `loadInterpreter`.
 noinline fn writeStartupData(
+    root: u64,
     name: []const u8,
     options: *const SpawnOptions,
     loaded: *const elf.Loaded,
@@ -2487,6 +2510,7 @@ noinline fn writeStartupData(
     stack_pages: *const [STACK_PAGES]u64,
     stack_top: u64,
     data_top: u64,
+    extra_pages: *u64,
 ) !u64 {
     var random_bytes: [16]u8 = undefined;
     random.bytes(&random_bytes);
@@ -2507,12 +2531,12 @@ noinline fn writeStartupData(
         .clktck = timer.HZ,
         .sysinfo_ehdr = vdso_base,
     };
-    const start_size = startup_stack.size(start_args) catch return error.ArgumentsTooLong;
-    if (start_size > abi.ARG_MAX) return error.ArgumentsTooLong;
+    const start_size = startup_stack.size(start_args);
+    if (start_size > START_MAX) return error.ArgumentsTooLong;
     const start_block = try heap.allocator.alloc(u8, start_size);
     defer heap.allocator.free(start_block);
     const entry_rsp = startup_stack.build(start_block, data_top, start_args) catch unreachable; // it has the size asked for
-    copyToStack(stack_pages, stack_top, entry_rsp, start_block);
+    try copyToStack(root, stack_pages, stack_top, entry_rsp, start_block, extra_pages);
     return entry_rsp;
 }
 
@@ -3111,11 +3135,12 @@ noinline fn buildImage(name: []const u8, image: []const u8, options: *const Spaw
         interp_pages = interp.pages;
     }
 
-    const entry_rsp = try writeStartupData(name, options, loaded, interp_base, vdso_base, uid, gid, &stack_pages, stack_top, data_top);
+    var start_pages: u64 = 0; // of the stack, beyond its first ones
+    const entry_rsp = try writeStartupData(root, name, options, loaded, interp_base, vdso_base, uid, gid, &stack_pages, stack_top, data_top, &start_pages);
 
     // Everything the program takes, now that its page tables exist (the
     // thread's kernel stack comes on top).
-    const pages = loaded.pages + interp_pages + STACK_PAGES + vmm.userTablePages(root);
+    const pages = loaded.pages + interp_pages + STACK_PAGES + start_pages + vmm.userTablePages(root);
     if (pages + kstack.STACK_PAGES > limits.max_pages) return error.TooLarge;
     out.root = root;
     out.entry = first_entry;
@@ -3292,18 +3317,35 @@ noinline fn newDescriptors(cwd_path: []const u8) error{OutOfMemory}!struct { fil
     return .{ .files = files, .cloexec = cloexec, .cwd = cwd };
 }
 
-/// Copy `data` to the address `addr` of a new process's stack, whose pages
-/// are `pages` (physical addresses, highest page first) below `stack_top`.
-/// The address space is not loaded, so the pages are written through the
-/// kernel's own mapping of them.
-fn copyToStack(pages: *const [STACK_PAGES]u64, stack_top: u64, addr: u64, data: []const u8) void {
+/// Copy `data` to the address `addr` of a new process's stack, whose first
+/// pages are `pages` (physical addresses, highest page first) below
+/// `stack_top`. The address space is not loaded, so the pages are written
+/// through the kernel's own mapping of them. What lies below those first
+/// pages (arguments and an environment of more than a few KiB) gets a
+/// page mapped in `root` as it is reached, each counted in `extra`; on an
+/// error the caller destroys the address space, and those pages with it.
+fn copyToStack(root: u64, pages: *const [STACK_PAGES]u64, stack_top: u64, addr: u64, data: []const u8, extra: *u64) !void {
     var done: usize = 0;
+    // The page being written below the first ones: its index and address.
+    var below: struct { page: u64, phys: u64 } = .{ .page = 0, .phys = 0 };
     while (done < data.len) {
         const at = addr + done;
         const page = (stack_top - 1 - at) / pmm.PAGE_SIZE;
         const offset: usize = @intCast(at % pmm.PAGE_SIZE);
         const n = @min(data.len - done, pmm.PAGE_SIZE - offset);
-        @memcpy(pmm.physToVirt(pages[page])[offset..][0..n], data[done..][0..n]);
+        const phys = if (page < STACK_PAGES) pages[page] else blk: {
+            if (below.phys == 0 or below.page != page) {
+                const new = pmm.allocZeroed() orelse return error.OutOfMemory;
+                vmm.map(root, stack_top - (page + 1) * pmm.PAGE_SIZE, new, vmm.USER | vmm.WRITABLE | vmm.NX, false) catch |e| {
+                    pmm.free(new); // not mapped, so destroying the address space would not free it
+                    return e;
+                };
+                extra.* += 1;
+                below = .{ .page = page, .phys = new };
+            }
+            break :blk below.phys;
+        };
+        @memcpy(pmm.physToVirt(phys)[offset..][0..n], data[done..][0..n]);
         done += n;
     }
 }

@@ -1096,11 +1096,16 @@ fn vfsError(e: vfs.Error) u64 {
 
 /// The strings of an argument or environment list copied from user
 /// space: the strings themselves in one block, and a slice for each.
+/// Both grow as the list is read: most lists are a few hundred bytes, and
+/// one may be megabytes (`abi.ARG_MAX`).
 const StringList = struct {
-    storage: []u8,
-    /// Room for the most strings allowed; the first `len` are set.
-    slots: [][]const u8,
+    storage: []u8 = &.{},
+    /// The first `len` are set, and point into `storage`.
+    slots: [][]const u8 = &.{},
     len: usize = 0,
+
+    const STORAGE_FIRST = 1024;
+    const SLOTS_FIRST = 16;
 
     fn items(self: StringList) []const []const u8 {
         return self.slots[0..self.len];
@@ -1110,36 +1115,62 @@ const StringList = struct {
         heap.allocator.free(self.slots);
         heap.allocator.free(self.storage);
     }
+
+    /// Room for one more string's slice; false without memory.
+    fn growSlots(self: *StringList) bool {
+        if (self.len < self.slots.len) return true;
+        self.slots = heap.allocator.realloc(self.slots, @max(2 * self.slots.len, SLOTS_FIRST)) catch return false;
+        return true;
+    }
+
+    /// `storage` made `size` bytes, the strings in it kept; false without
+    /// memory. The block may move: the slices are set to where it is now.
+    fn growStorage(self: *StringList, size: usize) bool {
+        const before = @intFromPtr(self.storage.ptr);
+        self.storage = heap.allocator.realloc(self.storage, size) catch return false;
+        for (self.slots[0..self.len]) |*s| s.* = self.storage[@intFromPtr(s.ptr) - before ..][0..s.len];
+        return true;
+    }
 };
 
 /// Copy the NULL-terminated array of NUL-terminated strings at the user
 /// address `ptr` (as `execve` takes them). A null `ptr` is an empty list.
-/// `budget` is how many bytes and how many strings are still allowed; both
-/// are reduced by what was used. Errors are syscall results: `EFAULT`,
-/// `E2BIG` (too many strings, or too long together), `ENOMEM`.
-fn copyStringList(ptr: u64, bytes_left: *usize, count_left: *usize) union(enum) { list: StringList, fail: u64 } {
-    const storage = heap.allocator.alloc(u8, bytes_left.*) catch return .{ .fail = err(.NOMEM) };
-    const items = heap.allocator.alloc([]const u8, count_left.*) catch {
-        heap.allocator.free(storage);
-        return .{ .fail = err(.NOMEM) };
-    };
-    const list: StringList = .{ .storage = storage, .slots = items };
+/// `bytes_left` is how many bytes are still allowed, as Linux counts them
+/// (each string with its NUL, and the pointer to it); it is reduced by
+/// what was used. Errors are syscall results: `EFAULT`, `E2BIG` (one
+/// string longer than `abi.ARG_STRLEN_MAX`, or too long together),
+/// `ENOMEM`.
+fn copyStringList(ptr: u64, bytes_left: *usize) union(enum) { list: StringList, fail: u64 } {
+    var list: StringList = .{};
     var used: usize = 0;
-    var n: usize = 0;
-    while (ptr != 0) : (n += 1) {
+    while (ptr != 0) {
         var word: [8]u8 = undefined;
         const fail: ?u64 = blk: {
-            const at = std.math.add(u64, ptr, n * 8) catch break :blk err(.FAULT);
+            const at = std.math.add(u64, ptr, list.len * 8) catch break :blk err(.FAULT);
             uaccess.copyFromUser(&word, at) catch break :blk err(.FAULT);
             const string = std.mem.readInt(u64, &word, .little);
             if (string == 0) break :blk null;
-            if (n == items.len) break :blk err(.@"2BIG");
-            const len = uaccess.copyStringFromUser(storage[used..], string) catch |e| break :blk switch (e) {
-                error.Fault => err(.FAULT),
-                error.TooLong => err(.@"2BIG"),
+            if (bytes_left.* <= 8) break :blk err(.@"2BIG");
+            // The most this string may be, its NUL included.
+            const most = @min(abi.ARG_STRLEN_MAX, bytes_left.* - 8);
+            if (!list.growSlots()) break :blk err(.NOMEM);
+            const len = while (true) {
+                const room = list.storage[used..];
+                const into = room[0..@min(room.len, most)];
+                if (uaccess.copyStringFromUser(into, string)) |l| break l else |e| switch (e) {
+                    error.Fault => break :blk err(.FAULT),
+                    error.TooLong => {
+                        if (into.len == most) break :blk err(.@"2BIG");
+                        // (More room than before: `room.len` is under `most`.)
+                        const size = @min(@max(2 * list.storage.len, StringList.STORAGE_FIRST), used + most);
+                        if (!list.growStorage(size)) break :blk err(.NOMEM);
+                    },
+                }
             };
-            items[n] = storage[used..][0..len];
+            list.slots[list.len] = list.storage[used..][0..len];
+            list.len += 1;
             used += len + 1;
+            bytes_left.* -= len + 1 + 8;
             continue;
         };
         if (fail) |e| {
@@ -1148,9 +1179,7 @@ fn copyStringList(ptr: u64, bytes_left: *usize, count_left: *usize) union(enum) 
         }
         break;
     }
-    bytes_left.* -= used;
-    count_left.* -= n;
-    return .{ .list = .{ .storage = storage, .slots = items, .len = n } };
+    return .{ .list = list };
 }
 
 /// `execve` and `execveat` (with `dirfd` and `flags` 0 or `AT_FDCWD`):
@@ -1199,12 +1228,11 @@ const ExecArgs = struct {
     /// error (then nothing is held).
     noinline fn copy(exec: *ExecArgs, given: *const Path, argv: u64, envp: u64) u64 {
         var bytes_left: usize = abi.ARG_MAX;
-        var count_left: usize = abi.ARG_COUNT_MAX;
-        exec.args = switch (copyStringList(argv, &bytes_left, &count_left)) {
+        exec.args = switch (copyStringList(argv, &bytes_left)) {
             .list => |l| l,
             .fail => |e| return e,
         };
-        exec.env = switch (copyStringList(envp, &bytes_left, &count_left)) {
+        exec.env = switch (copyStringList(envp, &bytes_left)) {
             .list => |l| l,
             .fail => |e| {
                 exec.args.deinit();

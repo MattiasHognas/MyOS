@@ -163,7 +163,7 @@ test "what does not fit is refused, and exactly the size asked for is enough" {
     const long: [300]u8 = @splat('a');
     const argv = [_][]const u8{ "prog", &long };
     const args = sample(&argv, &.{"E=1"});
-    const need = try startup_stack.size(args);
+    const need = startup_stack.size(args);
     var mem: [2048]u8 = undefined;
     try expect(need < mem.len and need % 16 == 0);
     _ = try startup_stack.build(mem[0..need], TOP, args);
@@ -171,12 +171,28 @@ test "what does not fit is refused, and exactly the size asked for is enough" {
     try std.testing.expectError(error.TooBig, startup_stack.build(mem[0..0], TOP, args));
 }
 
-test "too many strings are refused" {
-    var mem: [64 * 1024]u8 = undefined;
-    const many: [abi.ARG_COUNT_MAX + 1][]const u8 = @splat("x");
-    try std.testing.expectError(error.TooBig, startup_stack.build(&mem, TOP, sample(&many, &.{})));
-    try std.testing.expectError(error.TooBig, startup_stack.build(&mem, TOP, sample(many[0..200], many[0..57])));
-    _ = try startup_stack.build(&mem, TOP, sample(many[0..abi.ARG_COUNT_MAX], &.{}));
+test "thousands of strings are laid out as a few are" {
+    // (What `find ... -exec ... +` and a package's script give a program:
+    // no number of strings is too many, only their size together.)
+    const mem = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(mem);
+    const many: [5000][]const u8 = @splat("an argument");
+    const env: [3000][]const u8 = @splat("NAME=value");
+    const args = sample(&many, &env);
+    const need = startup_stack.size(args);
+    try expect(need <= mem.len);
+    const rsp = try startup_stack.build(mem, TOP, args);
+    try expectEqual(TOP - need, rsp);
+    const v = View{ .mem = mem, .top = TOP };
+    try expectEqual(many.len, v.word(rsp));
+    for ([_]usize{ 0, 1, 2500, 4999 }) |i| try expectEqualStrings("an argument", v.string(v.word(rsp + 8 + 8 * i)));
+    try expectEqual(0, v.word(rsp + 8 + 8 * many.len));
+    const env_at = rsp + 8 + 8 * (many.len + 1);
+    for ([_]usize{ 0, 1500, 2999 }) |i| try expectEqualStrings("NAME=value", v.string(v.word(env_at + 8 * i)));
+    try expectEqual(0, v.word(env_at + 8 * env.len));
+    // The first argument has the lowest address, as on Linux.
+    try expect(v.word(rsp + 8) < v.word(rsp + 16));
+    try std.testing.expectError(error.TooBig, startup_stack.build(mem[0 .. need - 1], TOP, args));
 }
 
 test "nothing below the stack pointer is written" {

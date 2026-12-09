@@ -391,9 +391,17 @@ Every other number returns `ENOSYS`.
   three quarters of the machine's for a process nothing else started),
   1024 descriptors, and 1024 processes alive below it. A process reads and
   lowers them with `prlimit64`, `getrlimit` and `setrlimit`.
-- **Arguments and environment** of a new program may take 8 KiB on its
-  stack together, the auxiliary vector included, and be 256 strings (on
-  Linux: a quarter of the stack limit, 2 MiB by default).
+- **Arguments and environment** of a new program may take 2 MiB
+  together, each string counted with its NUL and the pointer to it, and
+  one string 128 KiB (32 pages) with its NUL; more is `E2BIG`. These
+  are Linux's numbers for its default stack limit of 8 MiB (a quarter
+  of it, and `MAX_ARG_STRLEN`); here they do not follow `RLIMIT_STACK`.
+  There is no limit on how many strings. (8 KiB and 256 strings until
+  2026-12-09: `python3.13-minimal`'s install script gives `python3` 288
+  file names at once, and `apt install` of it failed.) The pages they
+  take on the new stack are the process's, counted against its memory
+  limit. `/proc/<pid>/cmdline` gives the first 4 KiB of the arguments
+  (Linux: all of them).
 - **Memory is given on first touch.** `mmap` and `brk` reserve address
   space; a page exists once it is read or written. A reservation of any
   size succeeds and costs nothing (there is no overcommit limit), and a

@@ -702,11 +702,14 @@ pub const AT = struct {
     pub const IGNORE = 1;
 };
 
-/// Most bytes the arguments, environment and auxiliary vector of a new
-/// program may take on its stack together.
-pub const ARG_MAX = 8192;
-/// Most arguments and environment strings together.
-pub const ARG_COUNT_MAX = 256;
+/// Most bytes the arguments and the environment of a new program may
+/// take together: each string with its NUL, and the pointer to it. Linux
+/// allows a quarter of the stack limit, which is this for its default of
+/// 8 MiB (`bprm_stack_limits`).
+pub const ARG_MAX = 2 * 1024 * 1024;
+/// Most bytes of one argument or environment string, its NUL included:
+/// Linux's `MAX_ARG_STRLEN`, 32 pages.
+pub const ARG_STRLEN_MAX = 131072;
 
 /// `mmap` and `mprotect` permissions.
 pub const PROT = struct {
