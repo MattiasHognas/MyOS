@@ -1629,10 +1629,11 @@ Next free id: PROG-36
     cutting a running one: Ctrl+C during the 2 s it takes is a matter
     of timing.
   - All of Debian installed again after a removal, and booted, is
-    checked where the scenario `userland` runs with KVM, which is not
-    in CI (there the install after the removal is of three tiny
-    packages): in CI too once an install under the emulator takes
-    seconds, not minutes (FS-7).
+    checked where the scenario `userland` runs with KVM, which in CI
+    is the Debug run alone (in the release runs, under the emulator,
+    the install after the removal is of three tiny packages): there
+    too once an install under the emulator takes seconds, not minutes
+    (FS-7).
   - Only `debian` is known to it, as to `install` (PROG-21).
   - When one of them is met.
 - [ ] **PROG-21 A second userland to install**: another distribution's
