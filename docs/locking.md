@@ -38,7 +38,14 @@ protocols have also been model-checked (see
   of a directory or an `rmdir`, with no other lock held and none taken
   under it but the heap's; while a path is rewritten, interrupts are
   off and a count is odd, which readers of a path spin on and take no
-  lock for (a seqlock: `dirs.seq`).
+  lock for (a seqlock: `dirs.seq`). A mutex before both (`names.zig`,
+  `moves_lock`) is held by a `rename` of what may be a directory and
+  by an `rmdir` from before the filesystem is asked until the paths are
+  rewritten (`dirs.moveBegin`): it is taken first, before a
+  filesystem's own locks and before `dirs_lock`, never under them; a
+  walk of a relative path that was turned back four times takes it
+  around its walk, and a reader that finds a move in progress takes
+  and releases it to wait, holding nothing else.
   A `write` to a file on a disk copies into the file's pages with no
   volume's mutex held (myfs keeps room for it with no lock), and its
   pages' write-back takes the volume's lock (myfs: a change, `filemap.Fs.write`): so a writer
