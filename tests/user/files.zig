@@ -153,13 +153,13 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.fcntl, etc, 3, 0) == abi.O.RDONLY | abi.O.DIRECTORY, 112);
     {
         // `motd`, the one user there is to programs (`passwd`, `group`,
-        // `nsswitch.conf`) and `hosts`, in whatever order the image has
+        // `nsswitch.conf`), `hosts` and `hostname`, in whatever order the image has
         // them.
         const etc_list = listing(etc);
         var names: usize = 0;
         var it = std.mem.tokenizeScalar(u8, etc_list, ' ');
         while (it.next()) |_| names += 1;
-        expect(std.mem.startsWith(u8, etc_list, ". .. ") and names == 7 and std.mem.indexOf(u8, etc_list, "motd") != null and std.mem.indexOf(u8, etc_list, "hosts") != null and
+        expect(std.mem.startsWith(u8, etc_list, ". .. ") and names == 8 and std.mem.indexOf(u8, etc_list, "motd") != null and std.mem.indexOf(u8, etc_list, "hosts") != null and
             std.mem.indexOf(u8, etc_list, "passwd") != null and std.mem.indexOf(u8, etc_list, "nsswitch.conf") != null, 113);
     }
     expect(std.mem.eql(u8, listing(etc), ""), 114); // at the end it stays at the end
@@ -189,7 +189,7 @@ pub fn main() noreturn {
         const got = lib.syscall(Sys.getdents64, etc, bufp, 40); // one record: `nsswitch.conf`'s is 40 bytes
         if (got == 0 or lib.isError(got)) break;
     }
-    expect(rest_left == 4, 121);
+    expect(rest_left == 5, 121);
     // The resolver's configuration is there to be read though the image
     // has no such file: the kernel makes it from what the network was told.
     {

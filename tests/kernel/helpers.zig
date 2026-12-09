@@ -6203,7 +6203,23 @@ pub fn globalMappings() u32 {
 /// unmapping it and mapping another page there shows the new page, also
 /// after loading another address space in between (which keeps global
 /// entries). Returns 0, or the number of the first failing check.
+///
+/// Its last check counts free pages, and the kernel's heap may grow by
+/// some while this runs (it did, by 24 pages, once the directories of
+/// /tmp kept times and the heap was fuller at this point: the check then
+/// failed in every run of the whole suite). So a count that is off is
+/// taken again in a second and a third run: pages this lost would be
+/// lost each time.
 pub fn kernelTlbFlush() u32 {
+    var result: u32 = 0;
+    for (0..3) |_| {
+        result = kernelTlbFlushOnce();
+        if (result != 13) break;
+    }
+    return result;
+}
+
+fn kernelTlbFlushOnce() u32 {
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
     const start = pmm.free_pages;
@@ -6238,7 +6254,8 @@ pub fn kernelTlbFlush() u32 {
     pmm.free(p1);
     pmm.free(p2);
     if (failed != 0) return failed;
-    return if (pmm.free_pages == start and kernelLeaf(SPARE_KERNEL_PAGE) == 0) 0 else 13;
+    if (kernelLeaf(SPARE_KERNEL_PAGE) != 0) return 14;
+    return if (pmm.free_pages == start) 0 else 13;
 }
 
 /// Check which address space a kernel thread runs on. This thread (a kernel
