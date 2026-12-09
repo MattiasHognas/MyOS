@@ -303,6 +303,9 @@ pub const CountFs = struct {
     handles: [64]?*Ram.File = @splat(null),
     /// A handle's file gone (its name unlinked): never given again.
     gone: [64]bool = @splat(false),
+    /// Directories have handles that last (`vfs.Fs.dirs_last`): set
+    /// before `fs`.
+    lasting: bool = false,
 
     fn of(ctx: *anyopaque) *CountFs {
         return @ptrCast(@alignCast(ctx));
@@ -336,7 +339,8 @@ pub const CountFs = struct {
         const info = self.ram.info(path) orelse return;
         switch (info.kind) {
             .file => out.* = .{ .kind = .file, .handle = self.handleOf(self.ram.fileAt(path).?) },
-            .directory => out.kind = .directory,
+            // (Its entry's number, which a rename keeps: `lasting`.)
+            .directory => out.* = .{ .kind = .directory, .handle = if (self.lasting) self.ram.handleAt(path) else 0 },
             .fifo => out.* = .{ .kind = .fifo, .fifo = self.ram.fifoAt(path).? },
             .symlink => {
                 const t = self.ram.readlink(path).?;
@@ -472,6 +476,7 @@ pub const CountFs = struct {
             .link = link,
             .what = if (with_what) what else null,
             .node_of = if (with_what) nodeOfHandle else null,
+            .dirs_last = self.lasting,
         };
     }
 

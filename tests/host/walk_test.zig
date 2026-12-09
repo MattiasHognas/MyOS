@@ -40,7 +40,7 @@ var out_buf: [256]u8 = undefined;
 var scratch_buf: [256]u8 = undefined;
 
 fn walkOf(path: []const u8, follow_last: bool, walked: ?*vfs.Walked) ![]const u8 {
-    return vfs.walk(&out_buf, &scratch_buf, path, follow_last, null, walked, false);
+    return vfs.walk(&out_buf, &scratch_buf, path, follow_last, null, walked, false, null);
 }
 
 test "path walk: one look in the cache a name, and nothing walked again by what follows" {
@@ -256,18 +256,18 @@ test "path walk: a view is asked of every part, the parts a link leads to includ
     const view: vfs.Allowed = .{ .ctx = &u, .allows = View.allows };
     var w: vfs.Walked = undefined;
     for (0..2) |_| {
-        try expectError(error.NotFound, vfs.walk(&out_buf, &scratch_buf, "/open/way/secret", true, view, &w, false));
-        try expectError(error.NotFound, vfs.walk(&out_buf, &scratch_buf, "/hidden", true, view, &w, false));
-        try expectError(error.NotFound, vfs.walk(&out_buf, &scratch_buf, "/open/out", true, view, &w, false));
+        try expectError(error.NotFound, vfs.walk(&out_buf, &scratch_buf, "/open/way/secret", true, view, &w, false, null));
+        try expectError(error.NotFound, vfs.walk(&out_buf, &scratch_buf, "/hidden", true, view, &w, false, null));
+        try expectError(error.NotFound, vfs.walk(&out_buf, &scratch_buf, "/open/out", true, view, &w, false, null));
         // Nothing is told of what was refused.
         try expectEqual(@as(u64, 0), w.instance);
-        try expectEqualStrings("/mnt/shown/file", try vfs.walk(&out_buf, &scratch_buf, "/open/in", true, view, &w, false));
+        try expectEqualStrings("/mnt/shown/file", try vfs.walk(&out_buf, &scratch_buf, "/open/in", true, view, &w, false, null));
         try expect(w.kind == .file);
-        try expectEqualStrings("/open/out", try vfs.walk(&out_buf, &scratch_buf, "/open/out", false, view, &w, false));
+        try expectEqualStrings("/open/out", try vfs.walk(&out_buf, &scratch_buf, "/open/out", false, view, &w, false, null));
         try expect(w.kind == .symlink);
         // Each part once: two of the path, three of the link's.
         View.asked = 0;
-        _ = try vfs.walk(&out_buf, &scratch_buf, "/open/in", true, view, &w, false);
+        _ = try vfs.walk(&out_buf, &scratch_buf, "/open/in", true, view, &w, false, null);
         try expectEqual(@as(usize, 2 + 3), View.asked);
     }
 }
@@ -586,7 +586,7 @@ test "mounts: a filesystem is never called once it is unmounted, under walks fro
             var scratch: [64]u8 = undefined;
             var w: vfs.Walked = undefined;
             while (!stop.load(.acquire)) {
-                const text = vfs.walk(&out, &scratch, "/mnt/d/f", true, null, &w, false) catch {
+                const text = vfs.walk(&out, &scratch, "/mnt/d/f", true, null, &w, false, null) catch {
                     _ = bad.fetchAdd(1, .monotonic);
                     continue;
                 };
@@ -696,7 +696,7 @@ const moves_paths = [_]struct { []const u8, bool }{
 fn walkCame(path: []const u8, follow_last: bool, allowed: ?vfs.Allowed) Came {
     var c: Came = .{};
     var w: vfs.Walked = undefined;
-    const text = vfs.walk(&out_buf, &scratch_buf, path, follow_last, allowed, &w, false) catch |e| {
+    const text = vfs.walk(&out_buf, &scratch_buf, path, follow_last, allowed, &w, false, null) catch |e| {
         c.failed = e;
         return c;
     };
@@ -764,7 +764,7 @@ test "path walk in a view that moves: as the same tree mounted at the root" {
     // followed.
     const through = [_]vfs.viewmoves.Move{.{ .shown = "/", .real = "/j/d/dotdot" }};
     const linked: vfs.Allowed = .{ .ctx = &u, .allows = View.allows, .moves = &through };
-    try expectError(error.NotFound, vfs.walk(&out_buf, &scratch_buf, "/etc", true, linked, null, false));
+    try expectError(error.NotFound, vfs.walk(&out_buf, &scratch_buf, "/etc", true, linked, null, false, null));
     // A move elsewhere, over the root: a path goes by the longest.
     const over = [_]vfs.viewmoves.Move{ .{ .shown = "/", .real = "/j" }, .{ .shown = "/host", .real = "/" } };
     const both: vfs.Allowed = .{ .ctx = &u, .allows = struct {
@@ -772,8 +772,8 @@ test "path walk in a view that moves: as the same tree mounted at the root" {
             return true;
         }
     }.f, .moves = &over };
-    try expectEqualStrings("/outside", try vfs.walk(&out_buf, &scratch_buf, "/host/outside", true, both, null, false));
-    try expectEqualStrings("/j/etc/motd", try vfs.walk(&out_buf, &scratch_buf, "/host/j/abs", true, both, null, false));
+    try expectEqualStrings("/outside", try vfs.walk(&out_buf, &scratch_buf, "/host/outside", true, both, null, false, null));
+    try expectEqualStrings("/j/etc/motd", try vfs.walk(&out_buf, &scratch_buf, "/host/j/abs", true, both, null, false, null));
 }
 
 fn exists(path: []const u8) bool {
@@ -1014,7 +1014,7 @@ test "a change by a walk's answer: changes of other directories of the mount do 
                 // directory, each by its walk's answer, as `open` with
                 // `O_CREAT` and `unlink` do.
                 const path = std.fmt.bufPrint(&name, "/t{d}/f{d}", .{ id, n % 8 }) catch unreachable;
-                const made = vfs.walk(&out, &scratch, path, false, null, &w, false) catch {
+                const made = vfs.walk(&out, &scratch, path, false, null, &w, false, null) catch {
                     _ = bad.fetchAdd(1, .monotonic);
                     continue;
                 };
@@ -1023,7 +1023,7 @@ test "a change by a walk's answer: changes of other directories of the mount do 
                     _ = bad.fetchAdd(1, .monotonic);
                     continue;
                 };
-                const gone = vfs.walk(&out, &scratch, path, false, null, &w, false) catch {
+                const gone = vfs.walk(&out, &scratch, path, false, null, &w, false, null) catch {
                     _ = bad.fetchAdd(1, .monotonic);
                     continue;
                 };

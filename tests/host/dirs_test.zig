@@ -244,3 +244,259 @@ test "held directories: read from several threads while others rename" {
     try expect(reads.load(.monotonic) > 0);
     try expectAt(d, short ++ "/leaf", false);
 }
+
+test "held directories: held only if nothing changed in its mount since the walk" {
+    start();
+    defer done();
+    var gen: std.atomic.Value(u64) = .init(4);
+    var changing: std.atomic.Value(u32) = .init(0);
+    const place: dirs.Place = .{ .slot = 1, .instance = 7, .id = 9, .handle = 3 };
+
+    const d = try dirs.holdAt("/a/b", place, false, &.{ .gen = &gen, .changing = &changing, .seen = 4 });
+    try expectEqual(@as(u64, 9), d.place.id);
+    try expectEqual(@as(u64, 3), d.place.handle);
+    dirs.release(d);
+    // A change began since the walk, or is in progress: not held, and
+    // nothing is left on the list.
+    gen.store(5, .seq_cst);
+    try std.testing.expectError(error.Stale, dirs.holdAt("/a/b", place, false, &.{ .gen = &gen, .changing = &changing, .seen = 4 }));
+    changing.store(1, .seq_cst);
+    try std.testing.expectError(error.Stale, dirs.holdAt("/a/b", place, false, &.{ .gen = &gen, .changing = &changing, .seen = 5 }));
+    try expectEqual(@as(usize, 0), dirs.count());
+    // With nothing to look at it is held.
+    dirs.release(try dirs.holdAt("/a/b", place, false, null));
+}
+
+test "held directories: a move in progress is seen by who reads a path" {
+    start();
+    defer done();
+    const d = dirs.hold("/a").?;
+    defer dirs.release(d);
+
+    const s = dirs.seen();
+    try expect(dirs.steady(s) and !dirs.isMoving());
+    dirs.moveBegin();
+    // The filesystem may have renamed already: the text is whole
+    // (`still`), but not to be asked by (`steady`).
+    try expect(dirs.isMoving() and dirs.still(s) and !dirs.steady(s));
+    dirs.moved("/a", "/b");
+    dirs.moveEnd();
+    try expect(!dirs.isMoving() and !dirs.steady(s));
+    try expect(dirs.steady(dirs.seen()));
+    // A move that was refused changed nothing: what was read is good.
+    const t = dirs.seen();
+    dirs.moveBegin();
+    dirs.moveEnd();
+    try expect(dirs.steady(t));
+    dirs.awaitMoves();
+}
+
+test "held directories: what stat said of one is kept when it is removed" {
+    start();
+    defer done();
+    const Fill = struct {
+        var calls: usize = 0;
+        fn fill(path: []const u8, out: *[dirs.LAST]u8) bool {
+            calls += 1;
+            @memset(out, @intCast(path.len));
+            return true;
+        }
+        fn none(_: []const u8, _: *[dirs.LAST]u8) bool {
+            return false;
+        }
+    };
+    const a = dirs.hold("/dir/a").?;
+    defer dirs.release(a);
+    const again = dirs.hold("/dir/a").?;
+    defer dirs.release(again);
+    const other = dirs.hold("/dir/b").?;
+    defer dirs.release(other);
+    const folded = try dirs.holdAt("/DIR/Name", .{}, true, null);
+    defer dirs.release(folded);
+
+    var out: [dirs.LAST]u8 = undefined;
+    try expect(!dirs.lastOf(a, &out));
+    // Nobody holds it: the filesystem is not asked.
+    dirs.noteLast("/dir/c", false, Fill.fill);
+    try expectEqual(@as(usize, 0), Fill.calls);
+    // Asked once for every object of it; others are left alone.
+    dirs.noteLast("/dir/a", false, Fill.fill);
+    dirs.removed("/dir/a");
+    try expectEqual(@as(usize, 1), Fill.calls);
+    try expect(dirs.lastOf(a, &out) and out[0] == 6 and out[dirs.LAST - 1] == 6);
+    try expect(dirs.lastOf(again, &out) and out[0] == 6);
+    try expect(!dirs.lastOf(other, &out));
+    // One that could not be asked has none.
+    dirs.noteLast("/dir/b", false, Fill.none);
+    dirs.removed("/dir/b");
+    try expect(!dirs.lastOf(other, &out));
+    try expectAt(other, "/dir/b", true);
+    // In a filesystem that finds names in either case, by any spelling;
+    // only there.
+    dirs.noteLast("/dir/name", false, Fill.fill);
+    try expect(!dirs.lastOf(folded, &out));
+    dirs.noteLast("/dir/name", true, Fill.fill);
+    dirs.removedAs("/dir/name", true);
+    try expect(dirs.lastOf(folded, &out));
+    try expectAt(folded, "/DIR/Name", true);
+    // And a rename there moves it by any spelling.
+    const up = try dirs.holdAt("/Top/In", .{}, true, null);
+    defer dirs.release(up);
+    dirs.movedAs("/top", "/t", true);
+    try expectAt(up, "/t/In", false);
+}
+
+/// The path of a directory `depth` deep below `/deep`, into `buf`.
+fn deepPath(buf: []u8, depth: usize) []const u8 {
+    var len: usize = 0;
+    @memcpy(buf[0..5], "/deep");
+    len = 5;
+    for (0..depth) |i| len += (std.fmt.bufPrint(buf[len..], "/d{d}", .{i}) catch unreachable).len;
+    return buf[0..len];
+}
+
+var walk_out: [1024]u8 = undefined;
+var walk_scratch: [2048]u8 = undefined;
+
+/// `rest` walked from the held directory `d`, which is at `base` now.
+fn walkFrom(d: *const dirs.Dir, base: []const u8, rest: []const u8, w: *vfs.Walked) ![]const u8 {
+    var buf: [1024]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ if (base.len == 1) "" else base, rest });
+    const from: vfs.From = .of(d, base.len);
+    return vfs.walk(&walk_out, &walk_scratch, path, true, null, w, false, &from);
+}
+
+test "held directories: a walk from one 30 deep asks the filesystem what one from the root does" {
+    var u: fixtures.Using = undefined;
+    try u.start();
+    defer u.done();
+    start();
+    defer done();
+    var root = fixtures.CountFs.init();
+    defer root.deinit();
+    root.lasting = true;
+    vfs.mountRoot(root.fs(true));
+    var buf: [512]u8 = undefined;
+    try vfs.mkdir("/deep");
+    for (1..31) |depth| try vfs.mkdir(deepPath(&buf, depth));
+    const deep_path = deepPath(&buf, 30);
+    var file_buf: [512]u8 = undefined;
+    _ = try vfs.create(try std.fmt.bufPrint(&file_buf, "{s}/f", .{deep_path}));
+    _ = try vfs.create("/f");
+
+    const top = try vfs.holdDir("/", null, true);
+    defer dirs.release(top);
+    const deep = try vfs.holdDir(deep_path, null, true);
+    defer dirs.release(deep);
+    try expect(deep.place.id != 0 and deep.place.handle != 0);
+    try expectEqual(@as(usize, 2), vfs.heldIn("/"));
+
+    var w: vfs.Walked = undefined;
+    // With no name kept: one question for the one name, from either.
+    u.cache.clear();
+    var asked = root.whats;
+    try expectEqualStrings("/f", try walkFrom(top, "/", "f", &w));
+    const from_root = root.whats - asked;
+    try expect(w.kind == .file);
+    asked = root.whats;
+    _ = try walkFrom(deep, deep_path, "f", &w);
+    try expect(w.kind == .file);
+    try expectEqual(from_root, root.whats - asked);
+    try expectEqual(@as(usize, 1), from_root);
+    // The same path from the root, with no name kept, asks for each.
+    u.cache.clear();
+    asked = root.whats;
+    _ = try vfs.walk(&walk_out, &walk_scratch, file_buf[0 .. deep_path.len + 2], true, null, &w, false, null);
+    try expect(root.whats - asked >= 31);
+    // With the names kept, neither asks.
+    _ = try walkFrom(deep, deep_path, "f", &w);
+    _ = try walkFrom(top, "/", "f", &w);
+    asked = root.whats;
+    _ = try walkFrom(deep, deep_path, "f", &w);
+    _ = try walkFrom(top, "/", "f", &w);
+    try expectEqual(asked, root.whats);
+    // A name that is not there, and one below a file.
+    _ = try walkFrom(deep, deep_path, "none/x", &w);
+    try expect(w.kind == .none);
+    _ = try walkFrom(deep, deep_path, "f/x", &w);
+    try expect(w.kind == .none);
+}
+
+test "held directories: the names in one stay found by it when one above is renamed" {
+    var u: fixtures.Using = undefined;
+    try u.start();
+    defer u.done();
+    start();
+    defer done();
+    var root = fixtures.CountFs.init();
+    defer root.deinit();
+    root.lasting = true;
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/a");
+    try vfs.mkdir("/a/b");
+    _ = try vfs.create("/a/b/f");
+
+    const b = try vfs.holdDir("/a/b", null, true);
+    defer dirs.release(b);
+    var w: vfs.Walked = undefined;
+    // Found from it with no name kept above it; then removed and made
+    // again: each change is seen by the next walk from it.
+    u.cache.clear();
+    try expectEqualStrings("/a/b/f", try walkFrom(b, "/a/b", "f", &w));
+    try expect(w.kind == .file);
+    // (A last name that is not there is walked to, and is nothing.)
+    _ = try walkFrom(b, "/a/b", "g", &w);
+    try expect(w.kind == .none);
+    try vfs.unlink("/a/b/f");
+    _ = try vfs.create("/a/b/g");
+    _ = try walkFrom(b, "/a/b", "f", &w);
+    try expect(w.kind == .none);
+    try expectEqualStrings("/a/b/g", try walkFrom(b, "/a/b", "g", &w));
+    try expect(w.kind == .file);
+
+    // The directory above renamed: the object has the new path, and the
+    // walk from it finds its names there.
+    try vfs.rename("/a", "/moved");
+    try expectAt(b, "/moved/b", false);
+    try expectEqualStrings("/moved/b/g", try walkFrom(b, "/moved/b", "g", &w));
+    try expect(w.kind == .file);
+    _ = try walkFrom(b, "/moved/b", "f", &w);
+    try expect(w.kind == .none);
+    // And what the path from the root says is the same.
+    try expect(vfs.isDirectory("/moved/b") and !vfs.isDirectory("/a/b"));
+    _ = try vfs.create("/moved/b/h");
+    try expectEqualStrings("/moved/b/h", try walkFrom(b, "/moved/b", "h", &w));
+    try expect(w.kind == .file);
+}
+
+test "held directories: a mount with one held is not unmounted" {
+    var u: fixtures.Using = undefined;
+    try u.start();
+    defer u.done();
+    start();
+    defer done();
+    var root = fixtures.CountFs.init();
+    defer root.deinit();
+    var other = fixtures.CountFs.init();
+    defer other.deinit();
+    other.lasting = true;
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/mnt");
+    try other.ram.mkdir("/sub");
+    try vfs.mount("/mnt", other.fs(true));
+
+    const sub = try vfs.holdDir("/mnt/sub", null, true);
+    const top = try vfs.holdDir("/mnt", null, true);
+    try expectEqual(@as(usize, 2), vfs.heldIn("/mnt"));
+    try expectEqual(@as(usize, 0), vfs.heldIn("/"));
+    try std.testing.expectError(error.Busy, vfs.unmount("/mnt"));
+    dirs.release(sub);
+    try std.testing.expectError(error.Busy, vfs.unmount("/mnt"));
+    // One more holder of the same object is the same hold.
+    dirs.release(dirs.retain(top));
+    try expectEqual(@as(usize, 1), vfs.heldIn("/mnt"));
+    dirs.release(top);
+    try expectEqual(@as(usize, 0), vfs.heldIn("/mnt"));
+    _ = try vfs.unmount("/mnt");
+    try expect(vfs.isDirectory("/mnt") and !vfs.isDirectory("/mnt/sub"));
+}

@@ -179,6 +179,8 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         .what = what,
         .node_of = nodeOf,
         .link_of = linkOf,
+        // A directory's place on the volume, which never changes.
+        .dirs_last = true,
     };
 }
 

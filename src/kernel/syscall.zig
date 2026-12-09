@@ -133,9 +133,28 @@ const Path = struct {
     /// nothing again. What it was when the path was made: for the first
     /// look at the path, not after the call has changed a name.
     walked: vfs.Walked = .{},
+    /// The path began at a held directory (the working directory, a
+    /// descriptor's), whose path was read at the count `seen`
+    /// (`vfs.dirs`): `movedSince`.
+    relative: bool = false,
+    seen: u64 = 0,
+    /// The path is that of a held directory that was removed, itself
+    /// (`.` there), for a caller that acts on the object
+    /// (`fromObjects`; `walked.object` is set): held here.
+    object: ?*vfs.Dir = null,
 
     fn deinit(self: *Path) void {
+        if (self.object) |d| vfs.dirs.release(d);
         putPathBuffer(self.storage);
+    }
+
+    /// Whether a directory was renamed or removed, or is being, since
+    /// the path was made from a held directory: what a call after the
+    /// walk asked a filesystem by the path's text may have been asked by
+    /// a path that directory no longer has, and the call that failed so
+    /// is made again from its walk.
+    fn movedSince(self: *const Path) bool {
+        return self.relative and !vfs.dirs.steady(self.seen);
     }
 
     const Result = union(enum) { path: Path, fail: u64 };
@@ -159,30 +178,24 @@ const Path = struct {
         return fromFollowing(dirfd, ptr, false);
     }
 
-    const Plain = union(enum) {
-        plain: struct {
-            text: []const u8,
-            directory_wanted: bool,
-            relative_to_dir: bool,
-            shown: bool,
-            /// The path started from a held directory (the working
-            /// directory, a descriptor's), whose path was read at the
-            /// count `seen` (`vfs.dirs.seen`).
-            relative: bool = false,
-            seen: u64 = 0,
-        },
-        fail: u64,
-    };
-
     /// `raw`, a relative path, made absolute and plain in `out` from the
     /// held directory `d`, as it is now: its path is read with nothing
     /// held and nothing written, and what was made of it used only if no
     /// directory was renamed or removed meanwhile (`vfs.dirs`), else
-    /// made again. `shown`: as `plainFromUser`. A path that stays in a
-    /// directory that was removed names nothing (`error.NotFound`, as
-    /// Linux's `ENOENT` there); one that leaves it by `..` is taken from
-    /// where it was.
-    fn fromHeld(d: *const vfs.Dir, v: ?*const kview.View, raw: []const u8, out: []u8, base_buf: []u8, shown: *bool, seen: *u64) vfs.Error![]const u8 {
+    /// made again. Into `w`: the count the directory was read at
+    /// (`seen`), whether the path is a shown one (`shown`: as
+    /// `plainFromUser`), and where the walk starts (`from`): at the
+    /// directory, if the path stays in it and the directory has a place
+    /// to start at, with none of the names above it looked at; else at
+    /// the root.
+    ///
+    /// A path that stays in a directory that was removed names nothing
+    /// (`error.NotFound`, as Linux's `ENOENT` there), but the directory
+    /// itself (`.`) for a caller that acts on the object (`w.objects`):
+    /// it is handed over held (`w.object`), as Linux's `stat(".")` and
+    /// `openat(fd, ".")` there are of the directory that is no more. One
+    /// that leaves it by `..` is taken from where it was.
+    fn fromHeld(d: *vfs.Dir, v: ?*const kview.View, raw: []const u8, out: []u8, base_buf: []u8, w: *Walking) vfs.Error![]const u8 {
         const moving = kview.isMoving(v);
         while (true) {
             const s = vfs.dirs.seen();
@@ -193,19 +206,37 @@ const Path = struct {
                 break :blk text;
             } else text;
             const result = vfs.normalize(out, base, raw);
-            const inside = if (result) |plain| kview.within(plain, base) else |_| false;
+            var inside = false;
+            var itself = false;
+            var starts = false;
+            if (result) |plain| {
+                inside = kview.within(plain, base);
+                itself = inside and plain.len == base.len;
+                // (In a view that moves, the walk makes the shown path
+                // the path it is: it starts at the directory only if
+                // that is done by the move the directory is shown by.)
+                starts = inside and (!is_shown or kview.viewmoves.sameMove(v.?.moves, text, plain));
+            } else |_| {}
             const gone = vfs.dirs.isGone(d);
+            const start: vfs.From = .of(d, text.len);
             if (!vfs.dirs.still(s)) continue;
-            shown.* = is_shown;
-            seen.* = s;
-            if (gone and inside) return error.NotFound;
+            w.relative = true;
+            w.shown = is_shown;
+            w.seen = s;
+            w.from = start;
+            if (!starts or gone) w.from.id = 0;
+            if (gone and inside) {
+                if (!(w.objects and itself)) return error.NotFound;
+                w.object = vfs.dirs.retain(d);
+            }
             return result;
         }
     }
 
     /// The first half of `fromFollowing`: the path at the user address
-    /// `ptr` copied into `raw_buf` and made absolute and plain in `out`,
-    /// against the working directory or the directory `dirfd`. Its own
+    /// `ptr` copied into `raw_buf` and made absolute and plain in `out`
+    /// (`w.plain`), against the working directory or the directory
+    /// `w.dirfd`; 0, the system call's error, or `AGAIN`. Its own
     /// function, not inlined: its temporaries stay out of the frame that
     /// is on the stack while links are followed (through a filesystem on
     /// a disk, the deepest the kernel's stack goes).
@@ -213,48 +244,48 @@ const Path = struct {
     /// In a view that moves (`view.zig`) the path is made plain as it is
     /// shown, so that `..` stays at the view's root: against the working
     /// directory or the directory as the view shows it, in `base_buf`
-    /// (`shown`: the walk then makes it the path it is). A base the view
-    /// does not show (one from before the view, which an open directory
-    /// is a capability to) is taken as the path it is: what the path
-    /// comes to is then held to the view's paths alone, as in a view that
-    /// does not move.
-    noinline fn plainFromUser(p: *proc.Process, v: ?*const kview.View, dirfd: u64, ptr: u64, raw_buf: []u8, out: []u8, base_buf: []u8) Plain {
-        const len = uaccess.copyStringFromUser(raw_buf, ptr) catch |e| return .{ .fail = switch (e) {
+    /// (`w.shown`: the walk then makes it the path it is). A base the
+    /// view does not show (one from before the view, which an open
+    /// directory is a capability to) is taken as the path it is: what the
+    /// path comes to is then held to the view's paths alone, as in a view
+    /// that does not move.
+    ///
+    /// `AGAIN`: the path is relative, and a directory is being renamed or
+    /// removed (`vfs.dirs.isMoving`): the base's path may be behind its
+    /// filesystem, and the caller waits for the move and comes again.
+    noinline fn plainFromUser(p: *proc.Process, v: ?*const kview.View, w: *Walking, ptr: u64, raw_buf: []u8, out: []u8, base_buf: []u8) u64 {
+        const len = uaccess.copyStringFromUser(raw_buf, ptr) catch |e| return switch (e) {
             error.Fault => err(.FAULT),
             error.TooLong => err(.NAMETOOLONG),
-        } };
+        };
         const raw = raw_buf[0..len];
-        if (len == 0) return .{ .fail = err(.NOENT) };
-        var shown = kview.isMoving(v);
-        var seen: u64 = 0;
+        if (len == 0) return err(.NOENT);
+        w.shown = kview.isMoving(v);
+        w.directory_wanted = raw[len - 1] == '/';
         // The base is a held directory, read as it is now (`fromHeld`):
         // the working directory is the process's while its lock is held,
         // a descriptor's while this call holds the open file.
         const result = if (raw[0] == '/')
             vfs.normalize(out, "/", raw)
-        else if (dirfd == CWD) with_cwd: {
-            const held = p.files_lock.acquire();
-            defer p.files_lock.release(held);
-            break :with_cwd fromHeld(p.cwd.?, v, raw, out, base_buf, &shown, &seen);
-        } else with_dir: {
-            const of = getFile(dirfd) orelse return .{ .fail = err(.BADF) };
-            if (lacks(dirfd, "lookup")) {
+        else held: {
+            if (vfs.dirs.isMoving()) return AGAIN;
+            if (w.dirfd == CWD) {
+                const held = p.files_lock.acquire();
+                defer p.files_lock.release(held);
+                break :held fromHeld(p.cwd.?, v, raw, out, base_buf, w);
+            }
+            w.relative_to_dir = true;
+            const of = getFile(w.dirfd) orelse return err(.BADF);
+            if (lacks(w.dirfd, "lookup")) {
                 putFile(of);
-                return .{ .fail = err(.PERM) };
+                return err(.PERM);
             }
             defer putFile(of);
-            if (of.kind != .directory) return .{ .fail = err(.NOTDIR) };
-            break :with_dir fromHeld(of.dir.?, v, raw, out, base_buf, &shown, &seen);
+            if (of.kind != .directory) return err(.NOTDIR);
+            break :held fromHeld(of.dir.?, v, raw, out, base_buf, w);
         };
-        const plain = result catch |e| return .{ .fail = vfsError(e) };
-        return .{ .plain = .{
-            .text = plain,
-            .directory_wanted = raw[len - 1] == '/',
-            .relative_to_dir = raw[0] != '/' and dirfd != CWD,
-            .shown = shown,
-            .relative = raw[0] != '/',
-            .seen = seen,
-        } };
+        w.plain = result catch |e| return vfsError(e);
+        return 0;
     }
 
     /// (Its frame, and `Walking.walk`'s, are on the stack under the walk,
@@ -268,9 +299,11 @@ const Path = struct {
 
     /// `fromFollowing` for a caller that acts on the object where the
     /// path ends at a link that leads to one and the link is followed
-    /// (`/proc/self/fd/<n>`, `/proc/self/cwd`: `objectOf`): the walk
-    /// stops at that link (`Path.walked.object`), and the caller has to
-    /// look. Other callers follow such a link by its text, as any.
+    /// (`/proc/self/fd/<n>`, `/proc/self/cwd`: `objectOf`), or is that of
+    /// a held directory that was removed (`.` in it): the walk stops
+    /// there (`Path.walked.object`), and the caller has to look. Other
+    /// callers follow such a link by its text, as any, and find nothing
+    /// in a removed directory.
     inline fn fromObjects(dirfd_arg: u64, ptr: u64, follow_last: bool) Result {
         return fromWalk(dirfd_arg, ptr, follow_last, true);
     }
@@ -278,28 +311,80 @@ const Path = struct {
     fn fromWalk(dirfd_arg: u64, ptr: u64, follow_last: bool, objects: bool) Result {
         const p = thread.current().process orelse return .{ .fail = err(.NOSYS) };
         const storage = getPathBuffer() orelse return .{ .fail = err(.NOMEM) };
-        var w: Walking = undefined;
-        var fail: u64 = 0;
-        // A path from a held directory is walked by the path that
-        // directory had when the walk began: if a directory was renamed
-        // or removed meanwhile (which may have been that one, or one
-        // above it), what the walk found, or did not find, is of the old
-        // path, and the path is made and walked again (a few times: a
-        // program that renames directories without end starves nobody).
-        var tries: u8 = 0;
-        while (true) : (tries += 1) {
-            w = .{ .storage = storage, .dirfd = fdArg(dirfd_arg), .follow = follow_last, .objects = objects };
-            fail = w.prepare(p, ptr);
-            if (fail == 0) fail = w.walk();
-            if (fail == 0) fail = w.finish();
-            w.reach.deinit();
-            if (!w.relative or tries == 8 or vfs.dirs.still(w.seen)) break;
-        }
+        var w: Walking = .{ .storage = storage, .dirfd = fdArg(dirfd_arg), .follow = follow_last, .objects = objects };
+        // (The steps are part of this function in a release build, as
+        // they were when nothing else made them: `again` makes them too,
+        // and a function made in two places is not inlined by itself.)
+        var fail = @call(hot_call, Walking.prepare, .{ &w, p, ptr });
+        if (fail == 0) fail = @call(hot_call, Walking.walk, .{&w});
+        if (fail == 0) fail = @call(hot_call, Walking.finish, .{&w});
+        w.reach.deinit();
+        // A path from a held directory, with a directory renamed or
+        // removed beside its walk: made and walked again (`again`). A
+        // path from the root reads nothing of a held directory.
+        if (fail == AGAIN or w.relative and !vfs.dirs.steady(w.seen)) fail = again(&w, p, ptr, follow_last);
         if (fail != 0) {
+            if (w.object) |d| vfs.dirs.release(d);
             putPathBuffer(storage);
             return .{ .fail = fail };
         }
-        return .{ .path = .{ .storage = storage, .text = w.text, .plain_name = w.plain_name, .named = w.named, .directory_wanted = w.directory_wanted, .walked = w.walked } };
+        return .{ .path = .{ .storage = storage, .text = w.text, .plain_name = w.plain_name, .named = w.named, .directory_wanted = w.directory_wanted, .walked = w.walked, .relative = w.relative, .seen = w.seen, .object = w.object } };
+    }
+
+    /// `fromObjects`, the path made in `out` and the system call's error
+    /// returned (0: none; `out` is not to be used after another). For
+    /// `stat`, whose frame is on the stack under a filesystem read cold
+    /// (the deepest the test suite goes): a `Result` taken apart there
+    /// is the path twice in that frame. The same steps as `fromWalk`.
+    fn fromObjectsInto(out: *Path, dirfd_arg: u64, ptr: u64, follow_last: bool) u64 {
+        const p = thread.current().process orelse return err(.NOSYS);
+        const storage = getPathBuffer() orelse return err(.NOMEM);
+        var w: Walking = .{ .storage = storage, .dirfd = fdArg(dirfd_arg), .follow = follow_last, .objects = true };
+        var fail = @call(hot_call, Walking.prepare, .{ &w, p, ptr });
+        if (fail == 0) fail = @call(hot_call, Walking.walk, .{&w});
+        if (fail == 0) fail = @call(hot_call, Walking.finish, .{&w});
+        w.reach.deinit();
+        if (fail == AGAIN or w.relative and !vfs.dirs.steady(w.seen)) fail = again(&w, p, ptr, follow_last);
+        if (fail != 0) {
+            if (w.object) |d| vfs.dirs.release(d);
+            putPathBuffer(storage);
+            return fail;
+        }
+        out.* = .{ .storage = storage, .text = w.text, .plain_name = w.plain_name, .named = w.named, .directory_wanted = w.directory_wanted, .walked = w.walked, .relative = w.relative, .seen = w.seen, .object = w.object };
+        return 0;
+    }
+
+    /// How often a path from a held directory is walked again because a
+    /// directory was renamed or removed beside its walk, before it is
+    /// walked with no such change beside it (`vfs.dirs.movesLock`).
+    const AGAIN_TRIES = 4;
+
+    /// `fromWalk`'s walk made again: a path from a held directory is
+    /// walked by the path that directory had when the walk began, and a
+    /// directory was renamed or removed meanwhile (which may have been
+    /// that one, or one above it), so what the walk found, or did not
+    /// find, may be of the old path. The move is waited for, and the
+    /// path made and walked again; after `AGAIN_TRIES` times with the
+    /// moves held off, so a program that renames directories without end
+    /// starves nobody and no walk ever goes by a path its filesystem has
+    /// left.
+    noinline fn again(w: *Walking, p: *proc.Process, ptr: u64, follow_last: bool) u64 {
+        var tries: u8 = 0;
+        var locked = false;
+        defer if (locked) vfs.dirs.movesUnlock();
+        while (true) : (tries += 1) {
+            if (w.object) |d| vfs.dirs.release(d);
+            if (tries < AGAIN_TRIES) {
+                vfs.dirs.awaitMoves();
+            } else if (!locked) {
+                vfs.dirs.movesLock();
+                locked = true;
+            }
+            w.* = .{ .storage = w.storage, .dirfd = w.dirfd, .follow = follow_last, .objects = w.objects };
+            const fail = w.all(p, ptr);
+            if (fail == AGAIN) continue;
+            if (!w.relative or locked or vfs.dirs.steady(w.seen)) return fail;
+        }
     }
 
     /// `fromFollowing`'s walk of a path, in the steps it is made in.
@@ -312,6 +397,10 @@ const Path = struct {
         follow: bool,
         plain: []const u8 = &.{},
         directory_wanted: bool = false,
+        /// The path is relative to a directory's descriptor.
+        relative_to_dir: bool = false,
+        /// The path is a shown one, of a view that moves.
+        shown: bool = false,
         /// Within the process's view, everywhere on the way
         /// (`view.zig`); relative to an open directory, anywhere beneath
         /// it as well.
@@ -321,12 +410,18 @@ const Path = struct {
         plain_name: []const u8 = &.{},
         named: []const u8 = &.{},
         walked: vfs.Walked = .{},
-        /// As `Plain`'s: the path began at a held directory, read at the
-        /// count `seen`.
+        /// The path began at a held directory (the working directory, a
+        /// descriptor's), whose path was read at the count `seen`
+        /// (`vfs.dirs.seen`), and whose place the walk starts at
+        /// (`from`; its `id` 0: at the root).
         relative: bool = false,
         seen: u64 = 0,
+        from: vfs.From = .{ .slot = 0, .instance = 0, .id = 0, .handle = 0, .len = 0 },
         /// The walk stops at a link that leads to an object (`vfs.walk`).
         objects: bool = false,
+        /// The path is that of a held directory that was removed, itself,
+        /// for a caller that acts on the object (`fromHeld`): held.
+        object: ?*vfs.Dir = null,
 
         fn rawBuf(w: *const Walking) []u8 {
             return w.storage[0..abi.PATH_MAX];
@@ -338,30 +433,34 @@ const Path = struct {
             return w.storage[2 * abi.PATH_MAX ..][0 .. abi.PATH_MAX - 1];
         }
 
+        /// The steps, one after another; 0, the system call's error, or
+        /// `AGAIN`.
+        fn all(w: *Walking, p: *proc.Process, ptr: u64) u64 {
+            var fail = w.prepare(p, ptr);
+            if (fail == 0) fail = w.walk();
+            if (fail == 0) fail = w.finish();
+            w.reach.deinit();
+            return fail;
+        }
+
         /// The path at the user address `ptr` made plain, and what may be
-        /// reached set up; 0, or the system call's error.
+        /// reached set up; 0, the system call's error, or `AGAIN`.
         fn prepare(w: *Walking, p: *proc.Process, ptr: u64) u64 {
             const out = w.storage[abi.PATH_MAX..][0 .. abi.PATH_MAX - 1];
             const v = @atomicLoad(?*kview.View, &p.view, .acquire);
-            const given = switch (plainFromUser(p, v, w.dirfd, ptr, w.rawBuf(), out, w.followedBuf())) {
-                .plain => |g| g,
-                .fail => |e| return e,
-            };
-            w.plain = given.text;
-            w.relative = given.relative;
-            w.seen = given.seen;
-            if (given.shown or !kview.isMoving(v)) w.named = given.text;
-            w.directory_wanted = given.directory_wanted;
+            const failed = plainFromUser(p, v, w, ptr, w.rawBuf(), out, w.followedBuf());
+            if (failed != 0) return failed;
+            if (w.shown or !kview.isMoving(v)) w.named = w.plain;
             // A shown path is made the path it is by the walk, which asks
             // the view of that.
             w.reach = .{
                 .view = v,
                 // (Only a view asks what is beneath: without one, all is
                 // reached.)
-                .beneath = if (given.relative_to_dir and v != null) dirTextOf(w.dirfd) else null,
-                .shown = given.shown,
+                .beneath = if (w.relative_to_dir and v != null) dirTextOf(w.dirfd) else null,
+                .shown = w.shown,
             };
-            if (!given.shown and !w.reach.allows(w.plain)) return err(.NOENT);
+            if (!w.shown and !w.reach.allows(w.plain)) return err(.NOENT);
             w.allowed = w.reach.check();
             w.follow = w.follow or w.directory_wanted;
             return 0;
@@ -370,19 +469,44 @@ const Path = struct {
         /// The one walk of the path this call makes: its links followed,
         /// and what it names found on the way. What the program gave is
         /// no longer needed: its buffer is space to work in. From a frame
-        /// that holds nothing else.
+        /// that holds nothing else. (A removed directory itself is not
+        /// walked to: its path names nothing, or another.)
         fn walk(w: *Walking) u64 {
-            w.text = vfs.walk(w.followedBuf(), w.rawBuf(), w.plain, w.follow, w.allowed, &w.walked, w.objects) catch |e| return walkErrno(e);
+            if (w.object != null) {
+                w.text = w.plain;
+                w.walked = .{ .object = true };
+                return 0;
+            }
+            w.text = vfs.walk(w.followedBuf(), w.rawBuf(), w.plain, w.follow, w.allowed, &w.walked, w.objects, if (w.from.id != 0) &w.from else null) catch |e| return walkErrno(e);
             return 0;
         }
 
         fn finish(w: *Walking) u64 {
-            if (!w.reach.allows(w.text)) return err(.NOENT);
+            if (w.object == null and !w.reach.allows(w.text)) return err(.NOENT);
             w.plain_name = if (std.mem.lastIndexOfScalar(u8, w.plain, '/')) |i| w.plain[i + 1 ..] else w.plain;
             return 0;
         }
     };
 };
+
+/// How a function on the way of every path is called where it is also
+/// called from a place that is seldom gone through (a walk made again):
+/// made part of its caller in a release build, which would leave it a
+/// function of its own for having two callers; in a Debug build a call,
+/// which keeps frames apart (the stack is measured there).
+const hot_call: std.builtin.CallModifier = if (small_frames) .auto else .always_inline;
+
+/// A Debug build, whose frames hold every temporary and are what the
+/// stack is measured by: `stat` and `open` have their path made through
+/// a pointer there (`Path.fromObjectsInto`: a `Result` taken apart is
+/// the path twice in a frame that is under a filesystem). A release
+/// build keeps its values in registers and has small frames either way.
+const small_frames = @import("builtin").mode == .debug;
+
+/// What a step of a system call says when it is to be made again from
+/// its walk (a directory was renamed or removed beside it): no error
+/// number of Linux's, and no result.
+const AGAIN: u64 = @bitCast(@as(i64, -4097));
 
 /// The system call's error for what a walk of a path said.
 noinline fn walkErrno(e: (vfs.Error || error{Loop})) u64 {
@@ -677,7 +801,7 @@ fn sysPivotRoot(new_ptr: u64, old_ptr: u64) u64 {
         break :blk !now.gone and std.mem.eql(u8, now.text, root_was);
     };
     const r = changeMoves(p, .{ .pivot = .{ .new = new.text, .old = old.text } }, false);
-    if (r == 0 and was_there) return setCwd(new.text);
+    if (r == 0 and was_there) setCwdTo(vfs.holdDirAt(new.text) orelse return err(.NOMEM));
     return r;
 }
 
@@ -755,17 +879,23 @@ fn unmountMoved(p: *proc.Process, target_ptr: u64, flags: u64) ?u64 {
     if (!kview.isMoving(v)) return null;
     const storage = getPathBuffer() orelse return err(.NOMEM);
     defer putPathBuffer(storage);
-    const plain = switch (Path.plainFromUser(p, v, CWD, target_ptr, storage[0..abi.PATH_MAX], storage[abi.PATH_MAX..][0 .. abi.PATH_MAX - 1], storage[2 * abi.PATH_MAX ..][0 .. abi.PATH_MAX - 1])) {
-        .plain => |g| g,
-        .fail => |e| return e,
-    };
+    // (The path as it is shown, with no walk: what the working directory
+    // is called now is enough, also beside a rename.)
+    var plain: Path.Walking = .{ .storage = storage, .dirfd = CWD, .follow = false };
+    defer if (plain.object) |d| vfs.dirs.release(d);
+    var failed: u64 = AGAIN;
+    while (failed == AGAIN) {
+        vfs.dirs.awaitMoves();
+        failed = Path.plainFromUser(p, v, &plain, target_ptr, storage[0..abi.PATH_MAX], storage[abi.PATH_MAX..][0 .. abi.PATH_MAX - 1], storage[2 * abi.PATH_MAX ..][0 .. abi.PATH_MAX - 1]);
+    }
+    if (failed != 0) return failed;
     if (!plain.shown) return null;
     for (v.?.moves) |m| {
-        if (std.mem.eql(u8, m.shown, plain.text)) break;
+        if (std.mem.eql(u8, m.shown, plain.plain)) break;
     } else return null;
     if (mayNotMove(p)) |e| return e;
     if (flags & ~@as(u64, abi.UMOUNT.NOFOLLOW | abi.UMOUNT.DETACH) != 0) return err(.INVAL);
-    return changeMoves(p, .{ .without = .{ .at = plain.text, .detach = flags & abi.UMOUNT.DETACH != 0 } }, false);
+    return changeMoves(p, .{ .without = .{ .at = plain.plain, .detach = flags & abi.UMOUNT.DETACH != 0 } }, false);
 }
 
 /// `myos_net(rules, count)` (MyOS's own): narrow what of the network the
@@ -908,6 +1038,8 @@ const DirText = struct {
     text: []const u8,
     /// The directory was removed: `text` is where it was.
     gone: bool,
+    /// The count it was read at (`vfs.dirs.steady`).
+    seen: u64 = 0,
 
     /// Null without memory.
     fn of(d: *const vfs.Dir) ?DirText {
@@ -915,7 +1047,7 @@ const DirText = struct {
             // (As long as it is now: longer by the time it is copied,
             // and it is asked again.)
             const storage = heap.allocator.alloc(u8, @max(vfs.dirs.textOf(d).len, 1)) catch return null;
-            if (vfs.dirs.copy(d, storage)) |c| return .{ .storage = storage, .text = c.text, .gone = c.gone };
+            if (vfs.dirs.copy(d, storage)) |c| return .{ .storage = storage, .text = c.text, .gone = c.gone, .seen = c.seen };
             heap.allocator.free(storage);
         }
     }
@@ -2282,16 +2414,51 @@ fn isOpen(fd: u64) bool {
 /// names something else. `ENOENT`, `EMFILE`, `ENOMEM`, and what `Path.from`
 /// says.
 fn sysOpenAt(dirfd: u64, ptr: u64, flags: u64, mode: u64) u64 {
+    const r = @call(hot_call, openAtOnce, .{ dirfd, ptr, flags, mode, false });
+    return if (r == AGAIN) openAtAgain(dirfd, ptr, flags, mode) else r;
+}
+
+/// `sysOpenAt`, once: its result, or `AGAIN` if it is to be made again
+/// from its walk, since a directory was renamed or removed beside it: a
+/// directory to be opened may have another path by now (`openDirectory`),
+/// and a path from a held directory that named nothing after its walk
+/// may have been asked about by a path that directory no longer has
+/// (`Path.movedSince`). With `sure`, with no such change beside it
+/// (`vfs.dirs.movesLock`), and never `AGAIN`; the moves are let go on as
+/// soon as it is known that no directory is opened (opening a FIFO
+/// waits).
+fn openAtOnce(dirfd: u64, ptr: u64, flags: u64, mode: u64, comptime sure: bool) u64 {
+    var locked = sure;
+    if (sure) vfs.dirs.movesLock();
+    defer if (locked) vfs.dirs.movesUnlock();
     // O_NOFOLLOW: a link as the last part is refused (ELOOP) instead of
     // followed.
-    var given = switch (Path.fromObjects(dirfd, ptr, flags & abi.O.NOFOLLOW == 0)) {
-        .path => |p| p,
+    // (As `statPath`: the frame is under a filesystem that makes a file.)
+    var given: Path = undefined;
+    if (small_frames) {
+        const failed = Path.fromObjectsInto(&given, dirfd, ptr, flags & abi.O.NOFOLLOW == 0);
+        if (failed != 0) return failed;
+    } else switch (Path.fromObjects(dirfd, ptr, flags & abi.O.NOFOLLOW == 0)) {
+        .path => |p| given = p,
         .fail => |e| return e,
-    };
+    }
     defer given.deinit();
-    // A link to an object (`/proc/self/fd/<n>`): the object is opened.
+    // A link to an object (`/proc/self/fd/<n>`), or a removed directory
+    // itself: the object is opened.
     if (given.walked.object) return openObject(&given, flags);
-    return openNamed(&given, flags, mode);
+    const r = openNamed(&given, flags, mode, &locked);
+    if (!sure and (r == err(.NOENT) or r == err(.NOTDIR)) and given.movedSince()) return AGAIN;
+    return r;
+}
+
+noinline fn openAtAgain(dirfd: u64, ptr: u64, flags: u64, mode: u64) u64 {
+    var tries: u8 = 0;
+    while (tries < Path.AGAIN_TRIES) : (tries += 1) {
+        vfs.dirs.awaitMoves();
+        const r = openAtOnce(dirfd, ptr, flags, mode, false);
+        if (r != AGAIN) return r;
+    }
+    return openAtOnce(dirfd, ptr, flags, mode, true);
 }
 
 /// What a link that leads to an object led to (`vfs.What.magic`,
@@ -2315,6 +2482,8 @@ const Object = union(enum) {
 /// closed since).
 fn objectOf(given: *const Path) ?Object {
     const p = thread.current().process orelse return null;
+    // A removed directory itself (`Path.fromHeld`).
+    if (given.object) |d| return .{ .dir = vfs.dirs.retain(d) };
     switch (proc_fs.linkedOf(given.walked.handle) orelse return null) {
         .fd => |fd| return .{ .file = .{ .of = getFile(fd) orelse return null, .fd = fd } },
         .cwd => return .{ .dir = cwdHeld(p) },
@@ -2436,10 +2605,19 @@ noinline fn reopen(of: *OpenFile, fd: u64, flags: u64, opened: *OpenFile) ?u64 {
 /// into `opened`: what each needs is in its own frame, not in this one,
 /// which is on the stack under all of them (they go deep: a file on a
 /// disk, a text of `/proc` formatted).
-noinline fn openNamed(given: *const Path, flags: u64, mode: u64) u64 {
+///
+/// `locked`: the caller keeps directories from being renamed or removed
+/// (`openAtOnce`'s `sure`), which only the opening of a directory needs:
+/// let go here for anything else.
+noinline fn openNamed(given: *const Path, flags: u64, mode: u64, locked: *bool) u64 {
     const path = given.text;
     const p = thread.current().process orelse return err(.BADF);
     var what = namedWalked(given);
+    const sure = locked.*;
+    if (sure and what != .directory) {
+        vfs.dirs.movesUnlock();
+        locked.* = false;
+    }
     // The resolver's configuration the kernel stands in with where the
     // filesystem has none (`named`) gives way to a real one: `O_CREAT`
     // makes the file, as if nothing were there.
@@ -2452,7 +2630,7 @@ noinline fn openNamed(given: *const Path, flags: u64, mode: u64) u64 {
     const failed: ?u64 = switch (what) {
         .symlink => err(.LOOP),
         .none => openCreated(p, path, &given.walked, flags, mode, directory_wanted, &opened),
-        .directory => openDirectory(path, access, &opened),
+        .directory => openDirectory(path, &given.walked, access, sure, &opened),
         .node => |n| if (directory_wanted) err(.NOTDIR) else openNode(path, n, flags, &opened),
         // A socket's name is not opened: it is connected to (Linux's error).
         .socket => err(.NXIO),
@@ -2487,12 +2665,26 @@ noinline fn openCreated(p: *proc.Process, path: []const u8, walked: *const vfs.W
     return null;
 }
 
-/// `openNamed` of a directory: for reading only.
-noinline fn openDirectory(path: []const u8, access: u64, opened: *OpenFile) ?u64 {
+/// `openNamed` of a directory: for reading only. The open file holds
+/// the directory as an object, made by what the walk found (`walked`):
+/// `AGAIN` if a name was changed in its mount since that walk (the
+/// directory may have been renamed, and `path` be another's), unless the
+/// caller keeps directories where they are (`sure`).
+noinline fn openDirectory(path: []const u8, walked: *const vfs.Walked, access: u64, sure: bool, opened: *OpenFile) ?u64 {
     if (access != abi.O.RDONLY) return err(.ISDIR);
     opened.kind = .directory;
-    opened.dir = vfs.dirs.hold(path) orelse return err(.NOMEM);
+    opened.dir = vfs.holdDir(path, walked, sure) catch |e| return heldError(e);
     return null;
+}
+
+/// What a system call says when a directory could not be held
+/// (`vfs.holdDir`).
+fn heldError(e: vfs.HoldError) u64 {
+    return switch (e) {
+        error.Stale => AGAIN,
+        error.OutOfMemory => err(.NOMEM),
+        error.NotFound => err(.NOENT),
+    };
 }
 
 /// `openNamed` of a device node at `path`: the device of its number,
@@ -3681,17 +3873,44 @@ fn statAt(dirfd: u64, path_ptr: u64, flags: u64, out: *abi.Stat) ?u64 {
         const first = fromUser(u8, path_ptr) orelse return err(.FAULT);
         if (first == 0) return statFd(dirfd, out);
     }
-    return statPath(dirfd, path_ptr, flags, out);
+    // (Made again here, not in a frame between: a `stat` through a link
+    // into a filesystem on a disk is the deepest the kernel's stack goes.)
+    const r = @call(hot_call, statPath, .{ dirfd, path_ptr, flags, out, false });
+    if (r == AGAIN) return statPathAgain(dirfd, path_ptr, flags, out);
+    return r;
 }
 
-fn statPath(dirfd: u64, path_ptr: u64, flags: u64, out: *abi.Stat) ?u64 {
-    var given = switch (Path.fromObjects(dirfd, path_ptr, flags & abi.AT_SYMLINK_NOFOLLOW == 0)) {
-        .path => |p| p,
+/// `stat` of the path at `path_ptr`, once; `AGAIN` if it is to be made
+/// again from its walk: a path from a held directory named nothing after
+/// its walk, and a directory was renamed or removed beside the call, so
+/// the filesystem may have been asked by a path that directory no longer
+/// has (`Path.movedSince`). With `sure`, with no such change beside it.
+fn statPath(dirfd: u64, path_ptr: u64, flags: u64, out: *abi.Stat, comptime sure: bool) ?u64 {
+    if (sure) vfs.dirs.movesLock();
+    defer if (sure) vfs.dirs.movesUnlock();
+    var given: Path = undefined;
+    if (small_frames) {
+        const failed = Path.fromObjectsInto(&given, dirfd, path_ptr, flags & abi.AT_SYMLINK_NOFOLLOW == 0);
+        if (failed != 0) return failed;
+    } else switch (Path.fromObjects(dirfd, path_ptr, flags & abi.AT_SYMLINK_NOFOLLOW == 0)) {
+        .path => |p| given = p,
         .fail => |e| return e,
-    };
+    }
     defer given.deinit();
     if (given.walked.object) return statObject(&given, out);
-    return statNamed(&given, flags, out);
+    const r = statNamed(&given, flags, out);
+    if (r) |e| if (!sure and (e == err(.NOENT) or e == err(.NOTDIR)) and given.movedSince()) return AGAIN;
+    return r;
+}
+
+noinline fn statPathAgain(dirfd: u64, path_ptr: u64, flags: u64, out: *abi.Stat) ?u64 {
+    var tries: u8 = 0;
+    while (tries < Path.AGAIN_TRIES) : (tries += 1) {
+        vfs.dirs.awaitMoves();
+        const r = statPath(dirfd, path_ptr, flags, out, false);
+        if (r != AGAIN) return r;
+    }
+    return statPath(dirfd, path_ptr, flags, out, true);
 }
 
 /// `statPath` of a path that ends at a link to an object, followed
@@ -3927,7 +4146,7 @@ fn sysReadlink(dirfd: u64, path_ptr: u64, buf: u64, size: u64) u64 {
     defer given.deinit();
     const path = given.text;
     if (size == 0) return err(.INVAL);
-    var target_buf: [512]u8 = undefined; // most targets; longer ones on the heap
+    var target_buf: [384]u8 = undefined; // most targets; longer ones on the heap
     var heap_buf: ?[]u8 = null;
     defer if (heap_buf) |h| heap.allocator.free(h);
     const target = switch (namedWalked(&given)) {
@@ -3989,16 +4208,31 @@ fn sysGetcwd(buf: u64, size: u64) u64 {
 /// paths start from. `ENOENT`, `ENOTDIR`; `EBADF` for a descriptor that is
 /// not open; `ENOMEM`.
 fn sysChdir(path_ptr: u64) u64 {
+    var tries: u8 = 0;
+    while (tries < Path.AGAIN_TRIES) : (tries += 1) {
+        const r = chdirOnce(path_ptr, false);
+        if (r != AGAIN) return r;
+        vfs.dirs.awaitMoves();
+    }
+    return chdirOnce(path_ptr, true);
+}
+
+/// `sysChdir`, once; `AGAIN` as `openAtOnce`, and `sure` as its.
+fn chdirOnce(path_ptr: u64, sure: bool) u64 {
+    if (sure) vfs.dirs.movesLock();
+    defer if (sure) vfs.dirs.movesUnlock();
     var given = switch (Path.from(CWD, path_ptr)) {
         .path => |p| p,
         .fail => |e| return e,
     };
     defer given.deinit();
-    return switch (namedWalked(&given)) {
+    const r = switch (namedWalked(&given)) {
         .none => missing(given.text),
-        .directory => setCwd(given.text),
+        .directory => setCwd(given.text, &given.walked, sure),
         else => err(.NOTDIR),
     };
+    if (!sure and (r == err(.NOENT) or r == err(.NOTDIR)) and given.movedSince()) return AGAIN;
+    return r;
 }
 
 fn sysFchdir(fd: u64) u64 {
@@ -4013,8 +4247,8 @@ fn sysFchdir(fd: u64) u64 {
 
 /// The directory at `path` (walked: absolute, no links) is the calling
 /// process's working directory from now on.
-fn setCwd(path: []const u8) u64 {
-    setCwdTo(vfs.dirs.hold(path) orelse return err(.NOMEM));
+fn setCwd(path: []const u8, walked: ?*const vfs.Walked, sure: bool) u64 {
+    setCwdTo(vfs.holdDir(path, walked, sure) catch |e| return heldError(e));
     return 0;
 }
 
@@ -4307,19 +4541,58 @@ fn statOpen(of: *OpenFile, st: *abi.Stat) ?u64 {
 /// now. One that was removed is a directory with no name left (no links,
 /// as Linux's), on the device and with the number its last path gives:
 /// its filesystem is not asked by a path that may be another's by now.
+///
+/// Its filesystem is asked by the path it has now, with no rename of a
+/// directory and no `rmdir` beside the asking: one in progress is waited
+/// for, and one that began meanwhile has it asked again (`vfs.dirs`).
 noinline fn statHeldDir(d: *const vfs.Dir, st: *abi.Stat) ?u64 {
-    const now = DirText.of(d) orelse return err(.NOMEM);
-    defer now.deinit();
-    if (!now.gone) {
+    var tries: u8 = 0;
+    var locked = false;
+    defer if (locked) vfs.dirs.movesUnlock();
+    while (true) : (tries += 1) {
+        if (tries < Path.AGAIN_TRIES) {
+            vfs.dirs.awaitMoves();
+        } else if (!locked) {
+            vfs.dirs.movesLock();
+            locked = true;
+        }
+        const now = DirText.of(d) orelse return err(.NOMEM);
+        defer now.deinit();
+        if (now.gone) {
+            statGoneDir(d, now.text, st);
+            return null;
+        }
         st.* = directoryStat(now.text);
-        return null;
+        if (locked or vfs.dirs.steady(now.seen)) return null;
     }
+}
+
+/// `statHeldDir` of a directory that was removed: what `stat` said of it
+/// just before (kept by whoever removed it, `lastStat`), with no link
+/// left, as Linux's. One nobody noted (removed by the kernel itself) is
+/// a directory with no links, on the device and with the number its
+/// last path gives.
+fn statGoneDir(d: *const vfs.Dir, was_at: []const u8, st: *abi.Stat) void {
+    if (vfs.dirs.lastOf(d, @ptrCast(st))) return;
     st.* = .{};
     st.nlink = 0;
     st.mode = abi.S.IFDIR | 0o755;
-    st.dev = vfs.devAt(now.text);
-    st.ino = pathIno(now.text, "");
-    return null;
+    st.dev = vfs.devAt(was_at);
+    st.ino = pathIno(was_at, "");
+}
+
+comptime {
+    std.debug.assert(@sizeOf(abi.Stat) == vfs.dirs.LAST and @alignOf(abi.Stat) <= 8);
+}
+
+/// What `stat` says of the directory at `path`, as it is kept for
+/// whoever holds that directory once it is removed (`vfs.last_stat`,
+/// `vfs.dirs.Dir.last`): with no link left.
+fn lastStat(path: []const u8, out: *[vfs.dirs.LAST]u8) bool {
+    const st: *abi.Stat = @ptrCast(@alignCast(out));
+    st.* = directoryStat(path);
+    st.nlink = 0;
+    return true;
 }
 
 /// `statx`: `newfstatat` in Linux's newer structure, which the Zig
@@ -8752,5 +9025,6 @@ pub fn badReturn(f: *const arch.Frame) noreturn {
 /// Enable the `syscall` instruction, which the arch layer routes to
 /// `dispatch`. Called once during boot.
 pub fn init() void {
+    vfs.last_stat = lastStat;
     arch.init();
 }

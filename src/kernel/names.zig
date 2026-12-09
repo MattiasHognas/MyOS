@@ -104,6 +104,14 @@ comptime {
 /// (`dirs.zig`): a mutex, since memory is taken under it.
 var dirs_lock: Mutex = .{};
 
+/// What a rename of a directory and an `rmdir` are announced under, from
+/// before the filesystem is asked until the held directories know
+/// (`dirs.moveBegin`): a mutex, held while the filesystem works, and
+/// slept on by a path walk from a held directory that meets a move.
+/// Taken first of all: before a filesystem's locks, and before
+/// `dirs_lock`.
+var moves_lock: Mutex = .{};
+
 fn lockDirs(ctx: *anyopaque) void {
     const m: *Mutex = @ptrCast(@alignCast(ctx));
     m.lock();
@@ -121,7 +129,7 @@ fn unlockDirs(ctx: *anyopaque) void {
 /// filesystems, as without a cache.
 pub fn init() void {
     vfs.useStripes(cpuNumber);
-    vfs.dirs.use(.{ .gpa = heap.allocator, .ctx = &dirs_lock, .lock = lockDirs, .unlock = unlockDirs, .quiet = cpu.saveAndDisableInterrupts, .wake = cpu.restoreInterrupts });
+    vfs.dirs.use(.{ .gpa = heap.allocator, .ctx = &dirs_lock, .lock = lockDirs, .unlock = unlockDirs, .quiet = cpu.saveAndDisableInterrupts, .wake = cpu.restoreInterrupts, .moves_ctx = &moves_lock, .moves_lock = lockDirs, .moves_unlock = unlockDirs });
     const total = pmm.totalPages();
     low_free = pagecache.defaultLimits().low_free;
     const limit = total * pmm.PAGE_SIZE / BYTES_PER_ENTRY;

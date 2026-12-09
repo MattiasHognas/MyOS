@@ -182,3 +182,18 @@ test "what a view that moves reaches is what the old one did of what it shows" {
     try expectEqualStrings("/srv/c/www", out[0]);
     try expectEqualStrings("/usr", out[1]);
 }
+
+test "a walk may start at a held directory only by the move that shows it" {
+    // The directory is shown by the root's move, and so is the path.
+    try expect(m.sameMove(&jail, "/srv/c/home", "/home/user/file"));
+    try expect(m.sameMove(&jail, "/srv/c", "/etc"));
+    // The path is shown by another move: it is another place.
+    try expect(!m.sameMove(&jail, "/srv/c/home", "/usr/bin"));
+    try expect(!m.sameMove(&jail, "/srv/c/home", "/data/x"));
+    // A directory in a place another move shows.
+    try expect(m.sameMove(&jail, "/mnt/vol/a", "/data/a/b"));
+    try expect(!m.sameMove(&jail, "/mnt/vol/a", "/a/b"));
+    // A directory no move shows is started at by none.
+    try expect(!m.sameMove(&jail, "/elsewhere/d", "/d/x"));
+    try expect(!m.sameMove(&.{}, "/a", "/a/b"));
+}

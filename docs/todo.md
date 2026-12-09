@@ -210,9 +210,10 @@ Next free id: FS-101
   file or directory was known by its path. The calls that change a name
   act on the walk's answer now, and an open directory and a working
   directory are objects that follow a `rename` and know a removal
-  (`dirs.zig`); but a filesystem is still asked by a path in the calls
-  that only read, and the path of a held directory is a text the VFS
-  rewrites, which the walk starts from at the root. To do: the walk
+  (`dirs.zig`), which a walk from them starts at where the filesystem's
+  handle of a directory lasts; but a filesystem is still asked by a path
+  in the calls that only read, and the path of a held directory is a
+  text the VFS rewrites, which those calls go by. To do: the walk
   hands out what it came to as an object (the mount and the
   filesystem's handle, as the cache of names keeps them); every call
   acts on that; a walk from an open directory or the working directory
@@ -236,29 +237,46 @@ Next free id: FS-101
     change of its name ([decisions](decisions.md)); and an open
     directory and a working directory are objects of the VFS's
     (`vfs.Dir`), told of every `rename` and `rmdir`, whose present path
-    the calls through them go by
-    ([architecture](architecture.md#subsystems)). Left:
-    - A walk from a held directory starts at its object: the
-      filesystem's handle of the directory beside the text (myfs keeps
-      a directory's parent in the inode; the cache of names needs it),
-      the walk begun there and not at the root, and `..` from it by the
-      parent. Today the text is read (with no lock) and walked from the
-      root, so a relative path costs more the deeper its directory is,
-      and a lookup that reads the text between a filesystem's `rename`
-      and the VFS's rewriting of it misses once (`ENOENT`; a walk that
-      a rename ran beside is made again, `syscall.Path.fromWalk`); and
-      the object of a directory just opened or changed to is made from
-      the path its walk came to, so a rename of a directory above it
-      between the walk and that leaves it with the path it had. With
-      it: `stat(".")`, `openat(fd, ".")` and a listing in a removed
-      directory answer as Linux's (empty, the directory's own
-      metadata) where they are `ENOENT` now and `fstat` of one is made
-      up (a directory, mode 755, no links); a directory seen through
-      two mounts (a userland's tree and the volume it is on) follows a
-      rename made through the other; FAT32's names are compared as it
-      compares them (a rename through a name written in another case
-      is not seen by a held directory below it); `umount` is refused
-      (`EBUSY`) while a directory of the mount is held.
+    the calls through them go by; and a walk from one starts at the
+    object (its mount and the filesystem's handle of it: myfs, the
+    filesystems in memory, EROFS), a move of a directory is waited for
+    by whoever reads a held directory's path, an object is made only of
+    the directory its walk found, a removed directory answers
+    `stat(".")`, `fstat` and `openat(fd, ".")` as Linux's, and `umount`
+    of a filesystem with a held directory is `EBUSY`
+    ([architecture](architecture.md#subsystems),
+    [decisions](decisions.md)). Left:
+    - What a walk from a held directory still goes by its text for:
+      the overlay (a merged directory has its lower layer's handle
+      until it is copied up and its top's after, so its handle does not
+      last; it needs merged directories as objects of its own, as the
+      last point below does), FAT32 (a directory's handle is a place on
+      the disk, used again), `/proc`, `/sys` and `/dev/pts` (nothing is
+      kept of them): there a relative path costs more the deeper its
+      directory is. And in every filesystem: the text is still the
+      walk's output (views are asked about each path, mount points are
+      found by it, and the calls after the walk ask by it), so it is
+      copied for every relative path; `..` from a held directory is
+      taken from the text, not from the directory's parent (FS-29); a
+      walk from the object looks a name up by the path so far where
+      the cache of names does not have it (the next point: a lookup by
+      the directory's handle and the name).
+    - A call after the walk asks the filesystem by the path the walk
+      came to: if a directory above is renamed between the walk and
+      that, `stat` and `open` are made again from their walk
+      (`syscall.statPath`, `openAtOnce`), the other calls through a
+      held directory are not (`ENOENT` once, where Linux acts on what
+      the walk found). It goes with the next point.
+    - A listing of a removed directory is `ENOENT` (Linux: empty), and
+      the other calls on its descriptor (`fchmod`, `fchown`, `fsync`,
+      `utimensat`) go by the path it has now, and are `ENOENT` once it
+      is removed (Linux acts on the directory that is no more).
+    - A directory seen through two mounts (a userland's tree and the
+      volume it is on) follows a rename made through the other: the
+      held directories are told by the path the rename was given.
+    - The text of a held directory made only when asked for (`getcwd`,
+      `/proc`), from the parents, once nothing else goes by it: today
+      it is kept, and rewritten by each rename of a directory.
     - The calls that only read are still asked by the path inside the
       mount: `Fs.what` and `lookup` (a walk asks them a name at a time
       by the whole path so far), `next`, `meta_of`, `mode_of`,

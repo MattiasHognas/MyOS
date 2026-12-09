@@ -2276,7 +2276,7 @@ const Following = struct {
     /// The walk, from a frame that holds nothing else (what it calls goes
     /// deep); false if it found nothing.
     noinline fn walk(at: *Following) bool {
-        at.followed = vfs.walk(at.storage[abi.PATH_MAX..][0..abi.PATH_MAX], at.storage[2 * abi.PATH_MAX ..], at.plain, true, at.allowed, &at.walked, false) catch return false;
+        at.followed = vfs.walk(at.storage[abi.PATH_MAX..][0..abi.PATH_MAX], at.storage[2 * abi.PATH_MAX ..], at.plain, true, at.allowed, &at.walked, false, null) catch return false;
         return true;
     }
 
@@ -3284,7 +3284,7 @@ noinline fn newDescriptors(cwd_path: []const u8) error{OutOfMemory}!struct { fil
     errdefer heap.allocator.free(files);
     const cloexec = try heap.allocator.alloc(Fd, FILES_INITIAL);
     errdefer heap.allocator.free(cloexec);
-    const cwd = vfs.dirs.hold(cwd_path) orelse return error.OutOfMemory;
+    const cwd = vfs.holdDirAt(cwd_path) orelse return error.OutOfMemory;
     @memset(cloexec, .{});
     @memset(files, null);
     @memset(files[0..3], console);

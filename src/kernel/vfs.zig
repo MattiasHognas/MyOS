@@ -204,6 +204,40 @@ const Slot = struct {
     changing: std.atomic.Value(u32) = .init(0),
 };
 
+/// For each slot, the directories of its mount that are held (`holdDir`:
+/// an open one, a working directory): it is not unmounted while there is
+/// one (`unmount`, `error.Busy`), as on Linux. Written when a directory
+/// is opened or let go of, read by `unmount`. Not a field of `Slot`,
+/// whose fields the compiler lays out by their alignment: a field there
+/// with a line of its own was put between `gen` and what follows it, so
+/// every walk read a line more of the slot (`native_stat` 12 ns slower,
+/// 2026-12-09), and without one it shares a line with `changing`, which
+/// every walk reads.
+const Held = struct { n: std.atomic.Value(u32) align(64) = .init(0) };
+var held_dirs: [MAX_MOUNTS]Held = @splat(.{});
+
+fn heldOf(s: *const Slot) *std.atomic.Value(u32) {
+    return &held_dirs[slotIndex(s)].n;
+}
+
+/// The cache's id of the names in the directory with the handle `handle`
+/// in the mount in `s`, whose id is `instance`, for a filesystem whose
+/// directory handles last (`Fs.dirs_last`): made of the two, so it is the
+/// same whenever the directory is looked up, and is known without a
+/// look. Apart from the cache's own ids (which count from 1) and the
+/// mounts' (the top bit). 0: no such id (the handle does not last, or
+/// one of the two does not fit: 2^22 mounts since boot, handles below
+/// 2^40), and the directory's entry gets an id of the cache's.
+fn dirId(s: *const Slot, instance: u64, handle: u64) u64 {
+    if (!s.mount.fs.dirs_last or handle == 0 or handle >> DIR_ID_HANDLE_BITS != 0) return 0;
+    const n = instance & ~@as(u64, 1 << 63);
+    if (n >> DIR_ID_MOUNT_BITS != 0) return 0;
+    return 1 << 62 | n << DIR_ID_HANDLE_BITS | handle;
+}
+
+const DIR_ID_HANDLE_BITS = 40;
+const DIR_ID_MOUNT_BITS = 22;
+
 /// The ids of mounts, apart from the cache's own (which count from 1).
 var next_instance: std.atomic.Value(u64) = .init(1 << 63);
 
@@ -663,6 +697,22 @@ pub const Fs = struct {
     /// itself (FAT32, whose handles are places on the disk that are used
     /// again).
     root: u64 = 0,
+    /// A directory's handle (`What.handle`) lasts: it is that directory's
+    /// for as long as the filesystem is mounted, wherever it is renamed
+    /// to, its only one, and never another's after it (myfs's inode
+    /// numbers, the filesystem in memory's entry numbers, EROFS's places
+    /// on a volume that does not change). The cache of names then keeps
+    /// the names in a directory under an id made of the mount's and that
+    /// handle (`dirId`), the same one whenever the directory is looked up
+    /// again, and a walk from a held directory starts at it (`From`),
+    /// with no walk to it. False: a directory is known by where a walk
+    /// from the root finds it, and one held is walked to by its path:
+    /// FAT32 (a directory's handle is a place on the disk, used again),
+    /// a filesystem laid over others (a merged directory has two handles
+    /// in its life: a lower layer's until something is made in it, the
+    /// top's from then on), and `/proc`, `/sys` and `/dev/pts`, of which
+    /// nothing is kept (`uncached`).
+    dirs_last: bool = false,
     /// The functions that change the filesystem; all null for one that
     /// cannot be changed. Each is given the name it changes as the
     /// directory it is in and the name there (`Name`), and says
@@ -1482,6 +1532,7 @@ fn fill(s: *Slot, path: []const u8, fs: Fs) void {
     @memcpy(s.head[0..n], path[0..n]);
     s.len.store(@intCast(path.len), .release);
     s.mount = .{ .path = path, .fs = fs };
+    heldOf(s).store(0, .release);
     s.instance.store(newInstance(), .release);
     s.state.store(LIVE, .seq_cst);
 }
@@ -1529,7 +1580,10 @@ pub fn unmount(path: []const u8) UnmountError!Fs {
     // Closed first, the holds looked for after (`pin`): no call is inside
     // the filesystem, and none can start.
     if (s.state.cmpxchgStrong(LIVE, FILLING, .seq_cst, .seq_cst) != null) return error.Busy;
-    if (pinned(s)) {
+    // A directory of it held (an open one, a working directory): counted
+    // with the mount held, so one being opened now is seen by one of the
+    // two looks.
+    if (pinned(s) or heldOf(s).load(.seq_cst) != 0) {
         s.state.store(LIVE, .seq_cst);
         return error.Busy;
     }
@@ -1550,6 +1604,7 @@ pub fn unmount(path: []const u8) UnmountError!Fs {
 /// Remove every mount: for tests.
 pub fn unmountAll() void {
     slots = @splat(.{});
+    held_dirs = @splat(.{});
     points = .{};
     pins = @splat(.{});
 }
@@ -1730,6 +1785,25 @@ const Walk = struct {
         if (rootMount()) |p| st.enter(p.slot, p.stripe, 0);
     }
 
+    /// Where a walk of a path at or below a held directory starts: at
+    /// that directory (`from`), in its mount, with no name above it
+    /// looked at. False if its mount is no longer that one, or it has no
+    /// place to start at (the walk begins at the root then, `begin`).
+    noinline fn beginFrom(st: *Walk, from: *const From) bool {
+        if (from.id == 0 or from.instance == 0) return false;
+        const p = pinAs(&slots[from.slot], from.instance) orelse return false;
+        st.leave();
+        st.last_parent = 0;
+        st.last_dir = 0;
+        st.dropped = droppedNow() orelse 0;
+        const mount_path = p.mount().path;
+        st.enter(p.slot, p.stripe, if (mount_path.len == 1) 0 else mount_path.len);
+        // Not the mount's own directory: the one held.
+        st.parent = from.id;
+        st.w.handle = from.handle;
+        return true;
+    }
+
     /// Out of the mount the walk is in: its hold let go.
     fn leave(st: *Walk) void {
         if (st.slot) |s| unpin(s, st.stripe);
@@ -1856,7 +1930,11 @@ const Walk = struct {
         const nc = names.?;
         const w = &st.w;
         const whole = w.kind == .symlink and target.len != 0 and w.target_len <= target.len;
-        const found: names_core.Found = .{ .kind = w.kind, .handle = w.handle, .fifo = w.fifo, .lower = w.lower, .target = if (whole) target[0..w.target_len] else null };
+        // A directory with a handle that lasts is kept under an id made
+        // of it: the names in it are found again whenever it is looked
+        // up, and from a held directory (`dirId`).
+        const id = if (w.kind == .directory) dirId(s, s.instance.load(.monotonic), w.handle) else 0;
+        const found: names_core.Found = .{ .kind = w.kind, .handle = w.handle, .fifo = w.fifo, .lower = w.lower, .target = if (whole) target[0..w.target_len] else null, .id = id };
         return nc.insert(nc.ctx, st.parent, name, s.mount.fs.fold_case, &found, &s.gen, st.seen.?);
     }
 
@@ -2268,11 +2346,31 @@ fn forget(at: *const At, rest: []const u8) void {
         const end = std.mem.indexOfScalarPos(u8, rest, start, '/') orelse rest.len;
         const name = rest[start..end];
         if (end == rest.len) return nc.remove(nc.ctx, parent, name, at.fs().fold_case);
-        const info = nc.find(nc.ctx, parent, name, at.fs().fold_case, &.{}) orelse return;
-        if (info.kind != .directory) return;
-        parent = info.id;
+        if (nc.find(nc.ctx, parent, name, at.fs().fold_case, &.{})) |info| {
+            if (info.kind != .directory) return;
+            parent = info.id;
+        } else {
+            // A directory on the way that is not kept: the names below
+            // it are still found if its id is made of its handle (by a
+            // walk that looks it up again, and from one held), so its
+            // filesystem is asked for it. Else nothing finds them.
+            parent = idAsked(at, rest[0..end]);
+            if (parent == 0) return;
+        }
         start = end + 1;
     }
+}
+
+/// For `forget`: the id the names in the directory `dir` (a path in the
+/// filesystem of `at`) are kept under, where it is made of the
+/// directory's handle (`dirId`), asked of the filesystem; 0 if it is not
+/// (or `dir` is no directory).
+noinline fn idAsked(at: *const At, dir: []const u8) u64 {
+    if (!at.fs().dirs_last) return 0;
+    var w: What = .{};
+    whatIn(at.fs(), dir, &w, &.{});
+    if (w.kind != .directory) return 0;
+    return dirId(at.slot, at.slot.instance.load(.monotonic), w.handle);
 }
 
 /// Let go of a node from `lookup` or `create`.
@@ -2452,6 +2550,11 @@ fn rmdirOnce(path: []const u8, walked: ?*const Walked) ChangeError!void {
         .file => error.NotDirectory,
         else => error.NotFound,
     };
+    // Announced before the filesystem is asked, until the held
+    // directories know (`dirs.zig`): nobody asks a filesystem by the
+    // path of one meanwhile.
+    dirs.moveBegin();
+    defer dirs.moveEnd();
     const gen = beginChange(&at);
     var n: Name = undefined;
     namedStill(&at, w, gen, &n) catch |e| {
@@ -2459,11 +2562,20 @@ fn rmdirOnce(path: []const u8, walked: ?*const Walked) ChangeError!void {
         return e;
     };
     defer endChangeOf(&at, w, gen);
+    const fold = at.fs().fold_case;
+    // What `stat` says of it now is kept by whoever holds it.
+    if (last_stat) |note| dirs.noteLast(path, fold, note);
     f(at.fs().ctx, &n) catch |e| return refused(e);
     // A descriptor of it, and a working directory there, are of a
-    // directory that is no more (`dirs.zig`).
-    dirs.removed(path);
+    // directory that is no more.
+    dirs.removedAs(path, fold);
 }
+
+/// What `stat` says of the directory at a path, in the form its holders
+/// keep it in (`dirs.Dir.last`): asked just before a held directory is
+/// removed. Set by the system call layer, whose record it is; null: not
+/// kept.
+pub var last_stat: ?*const fn (path: []const u8, out: *[dirs.LAST]u8) bool = null;
 
 /// Give what is at `old` the name `new`, within one filesystem.
 pub fn rename(old: []const u8, new: []const u8) Error!void {
@@ -2492,6 +2604,12 @@ fn renameOnce(old: []const u8, old_walked: ?*const Walked, new: []const u8, new_
         else => error.NotFound,
     };
     const two = to.slot != from.slot;
+    // What may be a directory: its move is announced before the
+    // filesystem is asked, until the directories held at it and below it
+    // know (`dirs.zig`). Nothing is held at or below a file.
+    const dir = ow == null or ow.?.kind == .directory or ow.?.kind == .unknown;
+    if (dir) dirs.moveBegin();
+    defer if (dir) dirs.moveEnd();
     const gen = beginChange(&from);
     const gen_to = if (two) beginChange(&to) else gen;
     var pair: [2]Name = undefined;
@@ -2502,10 +2620,13 @@ fn renameOnce(old: []const u8, old_walked: ?*const Walked, new: []const u8, new_
     };
     defer endChangeOf(&from, ow, gen);
     defer if (two) endChangeOf(&to, nw, gen_to) else forgetOf(&to, nw, gen_to);
+    const fold = from.fs().fold_case;
+    // (An empty directory at `new` goes: what `stat` says of it is kept
+    // by whoever holds it.)
+    if (dir) if (last_stat) |note| dirs.noteLast(new, fold, note);
     f(from.fs().ctx, &pair[0], &pair[1]) catch |e| return refused(e);
-    // The directories held at `old` and below it are at `new` from now
-    // on (`dirs.zig`); nothing is held at or below a file.
-    if (ow == null or ow.?.kind == .directory or ow.?.kind == .unknown) dirs.moved(old, new);
+    // The directories held at `old` and below it are at `new` from now.
+    if (dir) dirs.movedAs(old, new, fold);
 }
 
 /// What `path` names, as a change by the walk `w` checks it before it
@@ -2732,7 +2853,7 @@ pub const Allowed = struct {
 /// `followLinks`, asking `allowed` (if given) about every part of the path
 /// before it looks at it, the parts a link leads to included.
 pub fn followLinksChecked(out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allowed: ?Allowed) (Error || error{Loop})![]const u8 {
-    return walk(out, scratch, path, follow_last, allowed, null, false);
+    return walk(out, scratch, path, follow_last, allowed, null, false, null);
 }
 
 /// What a walk found the path it came to to be (`walk`), for the calls
@@ -2783,6 +2904,121 @@ pub const Walked = struct {
     object: bool = false,
 };
 
+/// Where a walk of a path at or below a held directory starts (`walk`'s
+/// `from`): the directory's place (`dirs.Place`), and how many bytes of
+/// the path walked are the directory's own path.
+pub const From = struct {
+    slot: u8,
+    instance: u64,
+    /// What the cache of names keeps the names in the directory under;
+    /// 0: nothing to start from.
+    id: u64,
+    /// The filesystem's handle of the directory.
+    handle: u64,
+    len: usize,
+
+    /// A walk from the held directory `d`, whose path is the first `len`
+    /// bytes of the path walked. (Its place never changes: read with
+    /// nothing held but the object.)
+    pub fn of(d: *const Dir, len: usize) From {
+        const p = &d.place;
+        return .{ .slot = p.slot, .instance = p.instance, .id = p.id, .handle = p.handle, .len = len };
+    }
+};
+
+pub const HoldError = dirs.HoldError || error{NotFound};
+
+/// The object of the directory at `path` (walked: absolute, no links),
+/// held once (`dirs.release`), with its place in its filesystem: its
+/// mount, which is not unmounted while it is held, and, where the
+/// filesystem's handle of a directory lasts (`Fs.dirs_last`), what a
+/// walk from it starts at. By what the walk of `path` found (`walked`;
+/// null: asked here, by the path).
+///
+/// `error.Stale` if a change of a name began in the mount since that
+/// walk, or is in progress: the directory may have been renamed, and
+/// `path` be another's by now, so the caller walks again and holds what
+/// it finds then. With `sure`, held without that look: for a caller that
+/// walked with no move of a directory beside it (`dirs.movesLock`).
+/// `error.NotFound` if no mount has the path.
+pub fn holdDir(path: []const u8, walked: ?*const Walked, sure: bool) HoldError!*Dir {
+    dirs.on_last = dirLeft;
+    var a: Answer = undefined;
+    var answered = false;
+    const at = heldFor(path, walked, &a, &answered) orelse return error.NotFound;
+    defer at.done();
+    if (!answered) whatAt(&at, &.{}, &a);
+    const s = at.slot;
+    // Its filesystem cannot rename: a path in it is one directory's for
+    // as long as it is mounted.
+    // (And the mount's own directory is renamed by nobody.)
+    const fixed = s.mount.fs.rename == null or at.rest.len == 1;
+    var seen = a.seen;
+    if (seen == null and !sure and !fixed) {
+        // The walk could not say when it looked (no cache of names, or a
+        // change was in progress): the path is asked about again, with
+        // the count noted first.
+        const g = s.gen.load(.seq_cst);
+        if (s.changing.load(.seq_cst) != 0) return error.Stale;
+        var now: Answer = undefined;
+        whatAt(&at, &.{}, &now);
+        if (now.w.kind != a.w.kind or now.w.handle != a.w.handle) return error.Stale;
+        seen = g;
+    }
+    const instance = s.instance.load(.monotonic);
+    var place: dirs.Place = .{ .slot = @intCast(slotIndex(s)), .instance = instance };
+    if (at.rest.len == 1) {
+        // The mount's own directory: its names are kept under its id.
+        place.id = instance;
+        place.handle = s.mount.fs.root;
+    } else if (a.w.kind == .directory) {
+        place.id = dirId(s, instance, a.w.handle);
+        place.handle = a.w.handle;
+    }
+    const check: dirs.Check = .{ .gen = &s.gen, .changing = &s.changing, .seen = seen orelse 0 };
+    // Counted before it is on the list, with the mount held: `unmount`
+    // sees the hold or the count.
+    _ = heldOf(s).fetchAdd(1, .seq_cst);
+    return dirs.holdAt(path, place, s.mount.fs.fold_case, if (sure or fixed) null else &check) catch |e| {
+        _ = heldOf(s).fetchSub(1, .seq_cst);
+        return e;
+    };
+}
+
+/// `holdDir` for a caller with no walk of its own to make again (the
+/// kernel's: a new process's working directory): by the path, asked
+/// again while it is `Stale`, and at last with no move of a directory
+/// beside it. Null without memory, or if no mount has the path.
+pub fn holdDirAt(path: []const u8) ?*Dir {
+    var tries: u8 = 0;
+    while (tries < 4) : (tries += 1) {
+        return holdDir(path, null, false) catch |e| switch (e) {
+            error.Stale => continue,
+            else => return null,
+        };
+    }
+    dirs.movesLock();
+    defer dirs.movesUnlock();
+    return holdDir(path, null, true) catch null;
+}
+
+/// A held directory at `place` is let go of by its last holder
+/// (`dirs.on_last`): one less held in its mount, if that is still the
+/// mount in the slot (it is, but for a root replaced at boot and tests
+/// that empty the table).
+fn dirLeft(place: *const dirs.Place) void {
+    const s = &slots[place.slot];
+    if (s.instance.load(.acquire) != place.instance) return;
+    _ = heldOf(s).fetchSub(1, .seq_cst);
+}
+
+/// How many directories of the mount `path` is in are held: for tests.
+pub fn heldIn(path: []const u8) usize {
+    const at = resolve(path) orelse return 0;
+    defer at.done();
+    return heldOf(at.slot).load(.seq_cst);
+}
+
 /// `followLinksChecked`, and what the path it comes to names, in
 /// `walked` (if given): the one walk of a path a system call makes.
 ///
@@ -2809,12 +3045,21 @@ pub const Walked = struct {
 /// (`What.magic`) where the path ends at such a link and the link is to
 /// be followed: the walk stops at it (`Walked.object`). Without, such a
 /// link is followed by its text, as any.
-pub fn walk(out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allowed: ?Allowed, walked: ?*Walked, objects: bool) (Error || error{Loop})![]const u8 {
+///
+/// `from`: the path is at or below a held directory, whose own path is
+/// its first `from.len` bytes (of the path it is, in a view that moves):
+/// the walk starts at that directory, with none of the names above it
+/// looked at, so it costs the same however deep the directory is. A link
+/// followed starts the walk again at the root, as ever. Without a place
+/// to start at (`From.id` 0, or its mount gone) the walk is from the
+/// root, by the text.
+pub fn walk(out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allowed: ?Allowed, walked: ?*Walked, objects: bool, from: ?*const From) (Error || error{Loop})![]const u8 {
     var st: Walk = .{};
     defer st.leave();
     var moved: viewmoves.Moved = .{};
     var wk: Walker = undefined;
     try wk.begin(&st, &moved, out, scratch, path, follow_last, allowed, walked, objects);
+    wk.from = from;
     while (try wk.next()) wk.found = st.stepIn(wk.rest, wk.name, wk.target, wk.whole);
     return wk.done();
 }
@@ -2852,6 +3097,24 @@ const Walker = struct {
     /// As `walk`'s `objects`, and `Walked.object`.
     objects: bool = false,
     at_object: bool = false,
+    /// As `walk`'s `from`, until the first pass has begun.
+    from: ?*const From = null,
+
+    /// The first pass of the walk of `path` begun at the held directory
+    /// `f` (`walk`'s `from`): the walk `st` stands in it, past its path;
+    /// where the next name starts then. 0 if it cannot be (the pass
+    /// begins at the root). A view is asked about the directory's own
+    /// path here: it is asked about each path the walk reaches, and says
+    /// the same of every path above one it allows. (Not given the
+    /// walker: a pointer to it handed out would keep all of it in
+    /// memory, for every walk.)
+    noinline fn startAt(st: *Walk, f: *const From, path: []const u8, allowed: ?Allowed) usize {
+        const len = f.len;
+        if (len == 0 or len > path.len or (len != path.len and len != 1 and path[len] != '/')) return 0;
+        if (allowed) |a| if (!a.allows(a.ctx, path[0..len])) return 0;
+        if (!st.beginFrom(f)) return 0;
+        return if (len == 1) 1 else len + 1;
+    }
 
     /// A walk of `path` set up (`walk`'s arguments, and where it keeps
     /// where it stands, `st`, and where its pass went by, `moved`), the
@@ -2897,8 +3160,13 @@ const Walker = struct {
             if (wk.fresh) {
                 wk.fresh = false;
                 if (wk.moves().len != 0) wk.len = try moveIn(wk.moves(), wk.out, wk.len, wk.moved);
-                wk.st.begin(wk.out[0..wk.len]);
                 wk.end = 1;
+                // At the root; the first pass of a path from a held
+                // directory, at that directory.
+                const from = wk.from;
+                wk.from = null;
+                const at = if (from) |f| startAt(wk.st, f, wk.out[0..wk.len], wk.allowed) else 0;
+                if (at != 0) wk.end = at else wk.st.begin(wk.out[0..wk.len]);
             }
             if (wk.end >= wk.len) return false;
             // The next part ends at the next slash or at the end.

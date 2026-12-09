@@ -441,8 +441,27 @@ and ` (deleted)` after its path in `/proc/self/fd` and
 writes nothing: one count for all held directories is odd while paths
 are rewritten and moves with every such change; the base is used only
 if the count stood still while it was read, and a walk the count moved
-under is made again. The filesystem is still asked by the path made
-from the object ([todo](todo.md), FS-52). The links `/proc/self/fd/<n>`
+under is made again. A walk from a held directory starts at the
+object, not at the root: the object keeps its mount and the
+filesystem's handle of the directory (`dirs.Place`), and the cache of
+names keeps the names in a directory under a number made of those two
+(`vfs.dirId`), so the first name of a relative path is looked up in
+the directory itself and none of the names above it is looked at: it
+costs the same however deep the directory is. That is so where a
+directory's handle lasts (`Fs.dirs_last`: myfs, the filesystems in
+memory, EROFS); the overlay, FAT32 and `/proc` are walked from the
+root by the text. A `rename` of a directory and an `rmdir` are
+announced before the filesystem is asked and until the paths are
+rewritten (`dirs.moveBegin`): whoever reads a held directory's path to
+ask a filesystem by it waits for that, and asks again if one began
+meanwhile, so no lookup goes by a path its filesystem has left; and
+the object of a directory just opened or changed to is made only if no
+name changed in its mount since the walk that found it (`vfs.holdDir`).
+A removed directory keeps what `stat` said of it last (`Dir.last`):
+`fstat`, `stat(".")` and `openat(fd, ".")` are the directory itself,
+with no link left. A mount with a held directory is not unmounted
+(`EBUSY`). The calls after the walk still ask the filesystem by the
+path the walk came to ([todo](todo.md), FS-52). The links `/proc/self/fd/<n>`
 and `/proc/self/cwd` lead to an object (Linux's "magic links"): a walk
 that asks for objects stops at one as its last name (`vfs.walk`,
 `Walked.object`), and `open`, `stat` and `access` act on the open

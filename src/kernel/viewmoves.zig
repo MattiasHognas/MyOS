@@ -145,6 +145,22 @@ pub fn toShown(moves: []const Move, real: []const u8, out: []u8) ?[]const u8 {
     return out[0 .. s + rest.len];
 }
 
+/// Whether the shown path `shown`, which is at or below the directory
+/// `real_base` as `toShown` shows it, goes by the move that shows that
+/// directory: then the path it is (`inPlace`) is at or below `real_base`,
+/// whose bytes are its first. (A path below it that another move shows,
+/// a place moved into the directory, is elsewhere.)
+pub fn sameMove(moves: []const Move, real_base: []const u8, shown: []const u8) bool {
+    var best: ?usize = null;
+    for (moves, 0..) |m, i| {
+        if (!within(real_base, m.real)) continue;
+        if (best) |b| if (m.real.len < moves[b].real.len) continue;
+        best = i;
+    }
+    const b = best orelse return false;
+    return find(moves, shown) == b;
+}
+
 /// A list of moves being made: the moves in `list`, the bytes of shown
 /// paths that are joined from two in `bytes` (the rest are the old
 /// moves' and the caller's, which the view copies).

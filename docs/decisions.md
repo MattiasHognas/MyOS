@@ -749,6 +749,48 @@ A decision that is changed is changed here too, with the date and why.
   lookups on different CPUs still share no written memory. What it
   leaves open is in FS-52: the moment between the filesystem's change
   and the rewriting.
+- **A walk from a held directory starts at the filesystem's handle,
+  where that lasts** (2026-12-09; FS-52). The object keeps its mount
+  and the handle its filesystem gave for the directory, and the cache
+  of names keeps the names in a directory under a number made of the
+  two (bit 62, the mount's id in 22 bits, the handle in 40), not under
+  a number of the entry's own: so the names in a held directory are
+  found with no entry for the directory itself or for anything above
+  it, they stay found when a directory above is renamed, and the walk
+  needs no table from objects to entries and no hold on an entry (the
+  cache still holds nothing and may drop anything). What a handle is,
+  by filesystem: myfs, the inode's number (never given again, kept by
+  a rename); the filesystems in memory (`/tmp`, `/dev`, the
+  initramfs), the entry's number, the same; EROFS, the directory's
+  place on the volume, which never changes; a subtree of one of these,
+  its own. The overlay falls back to the path: a merged directory is
+  known by its lower layer's handle until it is copied up and by the
+  top's after, so one directory has two handles in its life, and a
+  pair of the layers' handles would change at the copy-up too; it
+  needs merged directories as objects of its own, which is the
+  overlay's part of FS-52. FAT32 falls back too (a directory's handle
+  is where it is on the disk, which another gets after it), and
+  `/proc`, `/sys` and `/dev/pts`, of which nothing is kept. Chosen
+  over a pinned entry of the cache for each held directory (Linux's
+  way: it makes the cache hold what it may not drop, and a rename move
+  entries) and over a table from handles to entries.
+- **A move of a directory is announced, and readers wait for it**
+  (2026-12-09; FS-52). Between a filesystem's `rename` of a directory
+  and the rewriting of the held paths, a path made from a held
+  directory was one its filesystem had left. Now `rename` (of what may
+  be a directory) and `rmdir` take a mutex and set a flag before the
+  filesystem is asked, and clear it after the rewriting; a relative
+  path that finds the flag set waits on the mutex, and a walk that
+  ended with the flag set or the count moved is made again (four
+  times, then under the mutex itself, so a program that renames
+  without end starves nobody). An absolute path reads nothing of this,
+  and a relative one reads two words more and writes nothing. The
+  object of a directory is made under the list's lock only if the
+  mount's count of changes is what the walk saw (`error.Stale`: the
+  call walks again), so it is never made from a path the directory had
+  before a rename. Chosen over a reader-writer lock around every walk
+  (a store on every lookup, on memory every CPU shares) and over
+  locking renames out of walks altogether.
 - **Devices are nodes, opened by their number** (2026-12-08; FS-53).
   `/dev` was the text of paths compared in the system calls, so a tree
   shown as `/` by `chroot` had no devices, and `mknod` made none. Now

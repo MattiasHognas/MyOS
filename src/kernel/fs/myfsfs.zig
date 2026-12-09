@@ -699,6 +699,8 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         .busy = blockfs.busy,
         .statfs = statfs,
         .what = what,
+        // An inode's number is never given again, and a rename keeps it.
+        .dirs_last = true,
         .node_of = nodeOf,
         .file_meta = fileMeta,
         .link_of = linkOf,
