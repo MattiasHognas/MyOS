@@ -151,7 +151,7 @@ out="zig-out/test"
 # sets them for each: the seed scenario has an image and more memory of
 # its own).
 iso="$out/os.iso"
-mem=384M
+mem=512M
 
 # The seed scenario's disk (1 GiB): one partition "state", blocks 2048
 # to 2095103 of 512 bytes, an empty myfs volume.
@@ -450,10 +450,12 @@ type_session() {
 }
 
 # The QEMU of `boot`, with its variables.
-# (384 MiB: the test image with its fixtures leaves about 87 MiB free of
+# (384 MiB first: the test image with its fixtures leaves about 87 MiB free of
 # 256, and the largest program of the tests, the ASP.NET Core API,
 # brought that down to 9 or 10: one job in CI ran out. The kernel test
-# of that program prints how low it got.)
+# of that program prints how low it got. 512 MiB since 2026-12-09: the
+# image had grown to 208 MiB, which left 108 free of 384 at boot and 2
+# or 3 at the lowest, and the SMP suite under UEFI ran out.)
 # (The network is IPv4 only: MyOS has no IPv6 yet, and QEMU's would send
 # router advertisements nobody asked for into tests that time things.)
 run_qemu() {
@@ -826,7 +828,7 @@ boot_scenario() {
     usb_qmp_port=""
     nic_device=("-device" "virtio-net-pci,netdev=net0")
     iso="$out/os.iso"
-    mem=384M
+    mem=512M
     case "$1" in
         # The image with the seed beside it, a disk of its own with an
         # empty state volume (1 GiB: Debian's tree does not fit the test

@@ -1412,7 +1412,7 @@ link that makes the tree the userland, are not built yet (PROG-19 in
   `/proc` and `/sys` (not made, as `seed` does not) and the times of
   directories. On MyOS, the QEMU scenario `userland` runs it against
   three tiny packages the host serves (`net-peer --serve`,
-  [testing](testing.md)): both boots in 7 s here, with 384 MiB.
+  [testing](testing.md)): both boots in 7 s here, with 512 MiB.
 
 ### Conventions
 

@@ -1819,7 +1819,7 @@ Next free id: HW-14
 
 ## Testing, CI and observability
 
-Next free id: TEST-9
+Next free id: TEST-10
 
 *When needed*
 
@@ -1845,6 +1845,13 @@ Next free id: TEST-9
 - [ ] **TEST-5 The ASP.NET Core case run twice and its memory compared**, as the
   other server cases are, once the .NET runtime starts faster under
   emulation or the watchdog is per case.
+- [ ] **TEST-9 The test image not held whole in memory**: the test
+  kernel's image, with its fixtures (the .NET programs most of it), is
+  208 MiB that the boot loader puts in memory, so the test machine has
+  512 MiB (384 until 2026-12-09, 256 before that) and each fixture
+  added takes from every case's room. The fixtures on the test disk, or
+  the image as an EROFS volume read from the ISO, so that the machine's
+  memory is what the cases need.
 - [ ] **TEST-6 CPU and memory usage statistics, scheduler tracing and kernel
   profiling** beyond `/proc/syscalls`, `/proc/lockstat`, `schedstat` and
   the `-Dbench` profiler.
