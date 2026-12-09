@@ -245,6 +245,56 @@ make_userland_archive() {
     rm -rf "$w"
 }
 
+# An archive as `apt` reads one, beside them in $1, for the scenario's
+# boot into the installed Debian: delta (1.0 and 2.0; it depends on
+# epsilon) and epsilon (a configuration file, and a script that makes an
+# alternative), with the `Packages` that lists them and the `Release`
+# that has its checksum, all in one directory (`deb http://host/file ./`).
+# `apt-get` there updates from it, installs by name, upgrades, removes
+# and purges, through its own http method. False if a tool is missing.
+make_apt_archive() {
+    local a="$1" w="$1.apt-work" spec name version depends p file
+    rm -rf "$w"
+    mkdir -p "$w"
+    a="$(cd "$a" && pwd)" w="$(cd "$w" && pwd)"
+    : >"$a/Packages"
+    for spec in delta:1.0:epsilon delta:2.0:epsilon epsilon:1.0:; do
+        IFS=: read -r name version depends <<<"$spec"
+        p="$w/$name-$version"
+        mkdir -p "$p/root/usr/share/userland-test" "$p/root/usr/bin" "$p/control"
+        printf '#!/bin/sh\necho %s %s\n' "$name" "$version" >"$p/root/usr/bin/$name-tool"
+        chmod 755 "$p/root/usr/bin/$name-tool"
+        {
+            printf 'Package: %s\nVersion: %s\nArchitecture: amd64\nMaintainer: nobody <nobody@localhost>\n' "$name" "$version"
+            [[ -n "$depends" ]] && printf 'Depends: %s\n' "$depends"
+            printf 'Description: a package of the userland scenario, for apt\n'
+        } >"$p/control/control"
+        if [[ "$name" == epsilon ]]; then
+            mkdir -p "$p/root/etc"
+            echo 'word=kept' >"$p/root/etc/epsilon.conf"
+            echo /etc/epsilon.conf >"$p/control/conffiles"
+            printf '#!/bin/sh\necho epsilon by its alternative\n' >"$p/root/usr/share/userland-test/epsilon-word"
+            chmod 755 "$p/root/usr/share/userland-test/epsilon-word"
+            printf '#!/bin/sh\nset -e\nupdate-alternatives --quiet --install /usr/bin/scenario-word scenario-word /usr/share/userland-test/epsilon-word 10\n' >"$p/control/postinst"
+            printf '#!/bin/sh\nset -e\n[ "$1" = remove ] && update-alternatives --quiet --remove scenario-word /usr/share/userland-test/epsilon-word\nexit 0\n' >"$p/control/prerm"
+            chmod 755 "$p/control/postinst" "$p/control/prerm"
+        fi
+        echo 2.0 >"$p/debian-binary"
+        tar --format=gnu --numeric-owner --owner=0 --group=0 -cf "$p/data.tar" -C "$p/root" . || return 1
+        tar --format=gnu --numeric-owner --owner=0 --group=0 -cf "$p/control.tar" -C "$p/control" . || return 1
+        xz -6 "$p/data.tar" || return 1
+        file="${name}_${version}_amd64.deb"
+        (cd "$p" && ar rc "$a/$file" debian-binary control.tar data.tar.xz) || return 1
+        {
+            cat "$p/control/control"
+            printf 'Filename: ./%s\nSize: %s\nSHA256: %s\n\n' "$file" "$(stat -c %s "$a/$file")" "$(sha256sum "$a/$file" | cut -d' ' -f1)"
+        } >>"$a/Packages"
+    done
+    printf 'Origin: the userland scenario\nSuite: scenario\nDate: %s\nSHA256:\n %s %s Packages\n' \
+        "$(LC_ALL=C date -Ru)" "$(sha256sum "$a/Packages" | cut -d' ' -f1)" "$(stat -c %s "$a/Packages")" >"$a/Release"
+    rm -rf "$w"
+}
+
 # The seed's packages beside them in $1, for the scenario's boots that
 # install with Debian's own dpkg: the seed holds no .deb (it is a tree,
 # installed), so `tools/seed-debs` makes each package again from the
@@ -1157,7 +1207,7 @@ run_scenario() {
         fi
         return
     fi
-    if [[ "$scenario" == userland ]] && ! make_userland_archive "$out/userland/archive"; then
+    if [[ "$scenario" == userland ]] && ! { make_userland_archive "$out/userland/archive" && make_apt_archive "$out/userland/archive"; }; then
         skip "the host lacks ar, tar, xz, zstd or gzip to make the packages with"
         return
     fi
@@ -1764,6 +1814,33 @@ run_scenario() {
             expect_line '^install=0$'
             expect_line '^alpha$'
             expect_line '^Status: install ok installed$'
+            # The machine's own name, as `sudo` and others look it up.
+            expect_line '^127\.0\.1\.1 +myos$'
+            # apt against the host's archive, through its own http
+            # method: the index fetched and checked against Release,
+            # delta 1.0 by name with epsilon it depends on (marked as
+            # brought in for another; its script made the alternative),
+            # the upgrade to 2.0, the removal, and epsilon purged as no
+            # longer needed, its configuration file with it.
+            expect_line '^update=0$'
+            expect_line '^byname=0$'
+            expect_line '^delta 1\.0$'
+            expect_line '^epsilon by its alternative$'
+            expect_line '^auto: epsilon$'
+            expect_line '^upgrade=0$'
+            expect_line '^delta 2\.0$'
+            expect_line '^Version: 2\.0$'
+            expect_line '^Version: 1\.0$'
+            expect_line '^remove=0$'
+            expect_line '^purge=0$'
+            expect_line "^ls: cannot access '/etc/epsilon.conf': No such file or directory$"
+            expect_line "^ls: cannot access '/usr/bin/scenario-word': No such file or directory$"
+            expect_line "^ls: cannot access '/usr/bin/delta-tool': No such file or directory$"
+            expect_line '^known=0$'
+            local f
+            for f in Release Packages delta_1.0_amd64.deb delta_2.0_amd64.deb epsilon_1.0_amd64.deb; do
+                grep -Eq "^serve: 200 /file/(\./)?${f//./\\.} " "$serve_log" 2>/dev/null || fail "apt did not fetch $f from the host ($serve_log)"
+            done
             expect_line '^userland: Debian is the userland here already '
             expect_line '^userland=1$'
             # `userland remove debian` under Debian: asked, and with "n"

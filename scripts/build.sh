@@ -131,7 +131,10 @@ printf 'root:x:0:\n' > "$initrd/etc/group"
 # /etc/resolv.conf, which the kernel makes from what the network was told
 # (DHCP); glibc reads the order here.
 printf 'passwd: files\ngroup: files\nhosts: files dns\n' > "$initrd/etc/nsswitch.conf"
-printf '127.0.0.1 localhost\n' > "$initrd/etc/hosts"
+# The machine's own name (`uname`'s) as Debian's installer writes it:
+# `sudo` and others look their host up and complain without it.
+printf '127.0.0.1 localhost\n127.0.1.1 myos\n' > "$initrd/etc/hosts"
+printf 'myos\n' > "$initrd/etc/hostname"
 # The C library dynamically linked Linux programs expect on the system:
 # the loader and shared libraries of scripts/fetch-sysroot.sh, fetched the
 # first time (and checked against pinned checksums) so that a program
