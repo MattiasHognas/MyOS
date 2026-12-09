@@ -381,11 +381,12 @@ jobs:
         run: zig build docs
 
       # (With the image that has the seed beside it, for the scenario
-      # `seed`, where there is one.)
+      # `seed`, and the seed itself, which the scenario `userland` makes
+      # its packages from, where there is one.)
       - name: Pack the build
         run: |
           seed_iso=()
-          [[ -f zig-out/test/os-seed.iso ]] && seed_iso=(zig-out/test/os-seed.iso)
+          [[ -f zig-out/test/os-seed.iso ]] && seed_iso=(zig-out/test/os-seed.iso zig-out/seed/seed.tar)
           tar -c --zstd --sparse -f "$RUNNER_TEMP/build.tar.zst" \
             zig-out/bin zig-out/disk zig-out/test/os.iso zig-out/test/os-install.iso "${seed_iso[@]}" zig-out/test/initrd src/assets/font.psf
           ls -l "$RUNNER_TEMP/build.tar.zst"
