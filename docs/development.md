@@ -506,6 +506,17 @@ build is what it is on main at 610b6f2, 10360 bytes (the lookup in
 EROFS read cold on the test's own thread; 16 more than the 10344
 written above, on main already).
 
+The whole set against main at 9573a26 (`tools/bench/results/9573a26.csv`,
+`5b65080.csv`), two rounds each in turn, the benchmark on eight cores
+of its own, one copy, ns, main → the change: `native_stat` 452, 437 →
+413, 416; `native_lookup` 604, 621 → 613, 621; `native_tree_walk` 628,
+656 → 638, 646; `erofs_lookup` 1052, 1062 → 1061, 1065;
+`erofs_tree_walk` 590, 606 → 669, 605: paths that do not go through
+the overlay are where they were. The overlay's own in that run:
+`overlay_stat` 439, 428; `overlay_lookup` 1556, 1573;
+`overlay_tree_walk` 1746, 1772; `overlay_create` 6692, 6436;
+`overlay_unlink` 4499, 4201.
+
 The heap is kept ahead of need (FS-91, 2026-12-09: a look at one flag
 on the way back to user mode and after an interrupt's handler; an
 allocation that finds its magazine with a block does nothing new).
