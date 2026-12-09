@@ -7175,11 +7175,14 @@ fn connectAndClose(l: *kernel_root.kernel.net.stack.Listener, port: u16, local_p
     stack.tcpWrite(server, "answer", 5000) catch {
         ok = false;
     };
+    // (Read while the connection is still ours: once closed its slot may
+    // go to another connection, a TIME-WAIT given up for a new one.)
+    const received = server.c.rcv_nxt;
     stack.tcpClose(server); // first: TIME-WAIT is the server's
     ok = ok and (stack.tcpRead(client, &buf, 5000) catch 0) == 6;
     ok = ok and (stack.tcpRead(client, &buf, 5000) catch 1) == 0;
     stack.tcpClose(client);
-    return if (ok) server.c.rcv_nxt else null;
+    return if (ok) received else null;
 }
 
 /// Connections made and closed: a new SYN of the same two ends ends a
