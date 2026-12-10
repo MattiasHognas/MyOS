@@ -551,6 +551,45 @@ A decision that is changed is changed here too, with the date and why.
   file); and a string is copied from a program in pieces that grow
   (128 bytes first) and never cross a page, not a page's rest at once.
   Measured: [development](development.md#storage-against-linux).
+- **A file made is in the cache of names at once** (2026-12-10, FS-103):
+  `create` on a filesystem whose files' handles are their inode numbers
+  (`Fs.ino_handles`: myfs, and a subtree of it) puts the new name in the
+  cache as the file its node is, in place of the negative entry the
+  walk left, as Linux's `d_instantiate` does; the first `stat` of it
+  asks the filesystem nothing. Only where nothing else can have changed
+  the name: the walk found the directory in the cache, no change of a
+  name began in the mount between the walk and the `create`, and none
+  since (the cache's `insert` checks the change count under its lock);
+  else the entry goes, as for every change. Other changes (`mkdir`,
+  `symlink`, `link`, `rename`) still only remove: a `stat` right after
+  them asks the filesystem once.
+- **The cache of names' hash is keyed with a secret of the boot**
+  (2026-12-10, FS-103): the hash (eight bytes of the name at a time,
+  each mixed in by a multiply of 128 bits) starts from a random key
+  drawn when the cache is made. It was FNV-1a with nothing secret in it
+  before: a program that chose its names could put them all into one
+  chain, and every walk past that chain would go through all of them.
+  Linux salts its dentry hash the same way (the parent as the salt, a
+  random seed for the table).
+- **myfs's cache of inodes: slots from memory, an inode's slot by its
+  number** (2026-12-10, FS-103): one slot of 120 bytes (an inode's
+  104 bytes on the disk, its number and a sequence count) for every 16
+  pages of memory, rounded up to a power of two, from 1024 to 65536, for
+  each mounted volume: 16384 slots (1.875 MiB) with 1 GiB, 65536
+  (7.5 MiB, the most) with 64 GiB; just past a power of two up to twice
+  the share (3.75 MiB with 1.1 GiB). An inode's slot is its number
+  modulo the slots' count: myfs gives numbers in order and never again,
+  so files made together have slots of their own. Against Linux, for the
+  same memory: its inode hash table is an 8-byte bucket for every 16 KiB
+  (512 KiB with 1 GiB, 32 MiB with 64 GiB), and on top every inode it
+  keeps cached, about 1.1 KiB each on ext4 (evicted under pressure): a
+  directory of 10 000 files costs it some 11.5 MiB where it costs here
+  the fixed 1.875 MiB, so here is less for the same files; at 1 GiB the
+  fixed share is above Linux's bare table, equal to the table and some
+  1250 inodes cached. Rounded down, as before, 1 GiB had 8192 slots,
+  fewer than a directory of 10 000, and a multiplicative hash had them
+  push one another out at random; a cap at Linux's bare table (4369
+  slots with 1 GiB) would do the same.
 - **myfs's whiteouts and opaque directories are its own format, not
   overlayfs's** (2026-12-07): myfs has no extended attributes, so a
   whiteout is a directory entry of the type `DT_WHT` with inode 0 (as
