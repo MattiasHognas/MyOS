@@ -1798,7 +1798,7 @@ Next free id: PROG-39
 
 ## Hardware and platform
 
-Next free id: HW-14
+Next free id: HW-15
 
 *Planned* (the first boot on a real machine; decided 2026-12-01)
 
@@ -1857,6 +1857,25 @@ Next free id: HW-14
   - *Done when*: the storage cases pass on QEMU's AHCI disk and on its
     USB stick as they do on NVMe, MyOS installs onto the one from the
     other, and a disk pulled out while in use gives `EIO`, not a hang.
+
+- [ ] **HW-14 MyOS installed beside another system**: `myos-install`
+  takes a whole NVMe disk, erases it and lays out its own five
+  partitions with Limine of its own. A machine that already has Linux
+  with GRUB or Limine has to give MyOS a disk of its own. Instead:
+  `myos-install` into free space or partitions the person names on a
+  disk in use (the image's two places and the state, nothing else of
+  the disk written), MyOS's kernel and drivers put on the existing EFI
+  system partition beside what is there, and an entry added to the
+  boot loader that is there: a `/MyOS` entry in Limine's
+  `limine.conf`, or for GRUB a chainload of Limine's EFI program with
+  MyOS's entry (GRUB cannot start a kernel of Limine's protocol
+  itself). Nothing of the other system changed but that entry.
+  - Decided 2026-12-10: planned (it was "a whole disk only").
+  - *Needs* HW-2. *Done when*: on a QEMU disk with a Debian install on
+    GRUB, and on one with Limine, MyOS is installed into free space,
+    both systems start from the boot loader's menu, and every byte of
+    the other system's partitions is as it was; `myos-install` refuses
+    space that is in use.
 
 *When needed*
 
