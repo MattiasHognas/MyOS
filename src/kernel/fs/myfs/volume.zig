@@ -1559,9 +1559,14 @@ pub const Volume = struct {
     /// The extent of `ino` that holds file block `fb`, if any. It starts
     /// at most `MAX_EXTENT - 1` blocks before, so few are looked at.
     noinline fn findExtent(v: *Volume, ino: u64, fb: u64, out: *Located) Error!bool {
+        // (`findInto`, not `findGE`: the answer not carried back through
+        // an optional and an error union, each a copy in a Debug frame;
+        // this lies under a page fault's read of a file's page, and above
+        // the device's pages read for the tree.)
         var key = extentKey(ino, fb - @min(fb, format.MAX_EXTENT - 1));
+        var f: tree_mod.Found = undefined;
         while (true) {
-            const f = (try v.tree.findGE(key)) orelse return false;
+            if (!try v.tree.findInto(&key, &f)) return false;
             if (f.key.ino != ino or f.key.kind != @backingInt(Kind.extent) or f.key.off > fb) return false;
             try Extent.decode(f.value, f.key.off, v.sb.layout.dataStart(), v.sb.layout.blocks, &out.ext);
             if (f.key.off + out.ext.count > fb) {

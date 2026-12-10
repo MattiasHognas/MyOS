@@ -280,13 +280,22 @@ cold. Two cases make them (a myfs volume whose tree has two levels,
 mounted again with the page cache emptied before each call):
 
 - "system image: execve of a program with an interpreter and of a
-  script, statx, statfs, openat and an openat that makes a file, through
-  the overlay into a myfs volume and into a directory of one, read cold"
-  (`image_cases.coldCase` with the volume as the overlay's top, and
-  `coldTreeCase` with a directory of it as the top, as a Debian tree
-  on the state has it). It also unlinks a file of 250 extents and
+  script, statx, statfs, openat, an openat that makes a file and a
+  faccessat of a path in a page of a file mapped private, faulted in,
+  through the overlay into a myfs volume and into a directory of one,
+  read cold" (`image_cases.coldCase` with the volume as the overlay's
+  top, and `coldTreeCase` with a directory of it as the top, as a Debian
+  tree on the state has it). It also unlinks a file of 250 extents and
   renames a file over another such: freeing their blocks empties leaves
   of the tree and merges what is left with a neighbour, read for it.
+  The `faccessat` (`/test/exec mapped`) takes its path from the last
+  page of another file of 250 extents, mapped private: the page faults
+  in while the path is copied, and is read into the page cache through
+  myfs, whose extent for it is in a leaf of the tree no lookup read, so
+  the leaf is read through the device's pages in the cache below the
+  file's: the path a library's page took under Debian's `apt-get`,
+  12312 bytes in CI's Debug run (2026-12-10), before the frames on it
+  were made smaller (below).
 - "myfs: files left open and nameless by a crash are freed by the next
   mount, read cold, on the committer's stack" (`myfs_cases.crashOrphans`:
   240 files opened and unlinked, the power cut, the mount; freeing them
@@ -321,6 +330,21 @@ the volume's call, after the names changed, not from under them
 block read (`blockfs.Cached.devRead`); and the orphans freed by the
 committer on its own stack while the mount waits
 ([filesystem](filesystem.md#the-orphan-list)).
+
+The page fault in a mapping of a file's object (2026-12-10: since
+private mappings and `execve` map the cache's pages, every library's
+page takes it) reached 12280 bytes in the `faccessat` above, 11616 at
+its deepest allocation (Debug, the case alone): the page fault on top of
+a path's copy from user memory, the file's page read through the page
+cache into myfs, and the extent tree's leaf read through the cache
+again. Now 10728 and 10064, the deepest path of the whole suite (10712
+in a whole run under KVM). What was done: the object's fill in a frame
+of its own (`user_memory.fillObject`, 64 bytes, not under
+`fillFromDisk`'s 752); the page cache's `fill` has the page made by
+`getPage` as a page to be filled whole and reads it itself
+(`readMade`), so `getPage` and `makePage` (656 bytes) are not under the
+filesystem's read; `findExtent` by `findInto`; myfs's `objectRead` and
+`blockOfFile` one frame (`objectReadPart` the rest).
 
 How deep an allocation goes depends on the heap's state, which depends
 on what ran before: the case "how deep an allocation that grows the heap

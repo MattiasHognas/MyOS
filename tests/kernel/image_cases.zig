@@ -19,9 +19,14 @@ const Mutex = kernel_root.kernel.sync.mutex.Mutex;
 /// The file at `path`, made if it is not there, holding `text` from its
 /// start.
 fn put(path: []const u8, text: []const u8) bool {
+    return putAt(path, 0, text);
+}
+
+/// The file at `path`, made if it is not there, holding `text` at `at`.
+fn putAt(path: []const u8, at: u64, text: []const u8) bool {
     const node = vfs.lookup(path) orelse (vfs.create(path) catch return false);
     defer vfs.release(&node);
-    return (vfs.write(&node, 0, text) catch return false) == text.len;
+    return (vfs.write(&node, at, text) catch return false) == text.len;
 }
 
 /// Whether the file at `path` begins with `text` and is as long.
@@ -503,6 +508,15 @@ const COLD_NEW = COLD_DIR ++ "/new";
 /// other has `COLD_OVER.new` renamed over it.
 const COLD_LARGE = COLD_DIR ++ "/large";
 const COLD_OVER = COLD_DIR ++ "/over";
+/// A file as `COLD_LARGE`, whose last block (after a hole) starts with
+/// `COLD_INTERP`: `/test/exec mapped` maps it and asks `faccessat` of that
+/// path from the mapping. The page is faulted in during the copy of the
+/// path, deep in the call, and its extent is in a leaf of the tree no
+/// lookup on the way to the file has read: read from the disk under the
+/// fault, through the page cache, below the file's own page being read
+/// into the cache (the deepest path a library's page took under Debian's
+/// `apt-get`).
+const COLD_MAPPED = COLD_DIR ++ "/mapped";
 const LARGE = 250;
 /// The program again, where nothing of the volume is on the way to it:
 /// only the interpreter is looked up and read through the overlay.
@@ -515,7 +529,9 @@ const FILLERS = 200;
 /// The calls that go deepest into a filesystem (Linux's own, as
 /// programs make them): an `execve` of a program with an interpreter and
 /// of a `#!` script, an `openat` that makes a file,
-/// and `statx`, `statfs` and `openat`, through the overlay into a myfs
+/// `statx`, `statfs` and `openat`, and a `faccessat` whose path is in a
+/// page of a file mapped private that faults in while it is copied
+/// (`COLD_MAPPED`), through the overlay into a myfs
 /// volume whose tree and data are read from the disk, with nothing of it
 /// in a cache. The suite's check of the kernel stack's peak
 /// (`MYOS_STACK_PEAK`) is what fails if they go too deep. For `onThread`:
@@ -549,6 +565,7 @@ noinline fn coldChecks() u32 {
         .{ "statx", COLD_INTERP },
         .{ "statfs", COLD_INTERP },
         .{ "open", COLD_INTERP },
+        .{ "mapped", COLD_MAPPED },
     };
     for (calls, 0..) |call, i| {
         cold_call = call;
@@ -599,6 +616,7 @@ noinline fn coldFiles() u32 {
     if (!put(COLD_INTERP, interp) or !put(COLD_PROGRAM, cold_program) or !put(TMP_PROGRAM, cold_program)) return 14;
     if (!put(COLD_SCRIPT, "#!" ++ COLD_INTERP ++ "\n")) return 14;
     if (!putLarge(COLD_LARGE) or !putLarge(COLD_OVER) or !put(COLD_OVER ++ ".new", "new")) return 17;
+    if (!putLarge(COLD_MAPPED) or !putAt(COLD_MAPPED, 2 * LARGE * 4096, COLD_INTERP ++ "\x00")) return 18;
     for ([_][]const u8{ COLD_INTERP, COLD_PROGRAM, COLD_SCRIPT, TMP_PROGRAM }) |path| vfs.setMode(path, 0o755) catch return 15;
     return 0;
 }

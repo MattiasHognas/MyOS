@@ -2136,29 +2136,37 @@ fn objectAhead(fo: *filemap.FileObject, first: u64, n: u64) void {
 /// `filemap.Fs.read`: a page of the file, zeroes past its end. Under
 /// `tree` shared: pages of files are filled in parallel, each reader
 /// waiting for its own read from the disk only.
+///
+/// A page is a block of the volume: the one block, by the short way
+/// (`readBlockOfFile`), with the extent it found the last block in
+/// (`File.hint`) if no other filler of the file has it now, else with a
+/// hint of its own, from the heap; what of it is past the file's end is
+/// zeroes. (In one frame, the rest in `objectReadPart`: this lies under
+/// a page fault deep in a copy to or from user memory, and the extent
+/// tree's nodes are read through the device's pages in the cache below
+/// it.)
 fn objectRead(fo: *filemap.FileObject, offset: u64, buf: []u8) filemap.IoError!void {
+    const file_size = fo.size.load(.acquire);
+    if (buf.len != myfs.BLOCK or offset % myfs.BLOCK != 0 or offset >= file_size) return objectReadPart(fo, offset, buf, file_size);
     const f = fileOf(&fo.file);
     const v = f.vol;
-    readBegin(v);
-    defer readEnd(v);
-    // A page is a block of the volume: the one block, by the short way
-    // (`readBlockOfFile`: this lies under a `read`, a page fault or an
-    // `execve`, and above the device's own reading), and what of it is
-    // past the file's end is zeroes.
-    const file_size = fo.size.load(.acquire);
-    if (buf.len != myfs.BLOCK or offset % myfs.BLOCK != 0 or offset >= file_size) {
-        const n = if (offset >= file_size) 0 else v.vol.read(f.ino, offset, buf) catch |e| {
-            _ = toVfs(v, e) catch {};
-            return error.Io;
-        };
-        @memset(buf[n..], 0);
-        return;
-    }
+    const fb = offset / myfs.BLOCK;
     // (A block the file's own read-ahead had made ready: its read says
     // nothing to the device's look for sequences, which would read on
     // past the file's piece.)
-    const quiet = offset / myfs.BLOCK < fo.ahead_end.load(.acquire);
-    const block = blockOfFile(v, f, offset / myfs.BLOCK, buf[0..myfs.BLOCK], quiet) catch |e| {
+    const quiet = fb < fo.ahead_end.load(.acquire);
+    var own: ?*myfs.volume.ExtentHint = null;
+    defer if (own) |h| heap.allocator.destroy(h);
+    const hint = hint: {
+        if (f.hint) |h| if (!f.hint_busy.swap(true, .acquire)) break :hint h;
+        own = heap.allocator.create(myfs.volume.ExtentHint) catch return error.Io;
+        own.?.* = .{};
+        break :hint own.?;
+    };
+    defer if (own == null) f.hint_busy.store(false, .release);
+    readBegin(v);
+    defer readEnd(v);
+    const b = v.vol.readBlockOfFile(f.ino, fb, buf[0..myfs.BLOCK], hint, quiet) catch |e| {
         _ = toVfs(v, e) catch {};
         return error.Io;
     };
@@ -2167,21 +2175,21 @@ fn objectRead(fo: *filemap.FileObject, offset: u64, buf: []u8) filemap.IoError!v
     // need not stay in the cache as the device's page too. Read ahead on
     // the device, the next blocks are there for the next pages, and go
     // the same way.
-    if (block) |b| _ = pagecache.forget(v.cached.obj, b, 1);
+    if (b) |at| _ = pagecache.forget(v.cached.obj, at, 1);
 }
 
-/// File block `fb` of the object's file `f` into `buf`, with the extent
-/// it found the last block in (`File.hint`) if no other filler of the
-/// file has it now; else with a hint of its own, from the heap.
-noinline fn blockOfFile(v: *Volume, f: *File, fb: u64, buf: *[myfs.BLOCK]u8, quiet: bool) myfs.Error!?u64 {
-    if (f.hint) |h| if (!f.hint_busy.swap(true, .acquire)) {
-        defer f.hint_busy.store(false, .release);
-        return v.vol.readBlockOfFile(f.ino, fb, buf, h, quiet);
+/// `objectRead` of what is not one whole block of the file: by the volume's
+/// `read`, zeroes past the file's end.
+noinline fn objectReadPart(fo: *filemap.FileObject, offset: u64, buf: []u8, file_size: u64) filemap.IoError!void {
+    const f = fileOf(&fo.file);
+    const v = f.vol;
+    readBegin(v);
+    defer readEnd(v);
+    const n = if (offset >= file_size) 0 else v.vol.read(f.ino, offset, buf) catch |e| {
+        _ = toVfs(v, e) catch {};
+        return error.Io;
     };
-    const own = heap.allocator.create(myfs.volume.ExtentHint) catch return error.OutOfMemory;
-    defer heap.allocator.destroy(own);
-    own.* = .{};
-    return v.vol.readBlockOfFile(f.ino, fb, buf, own, quiet);
+    @memset(buf[n..], 0);
 }
 
 /// `filemap.Fs.write`: a page written back into the volume, as far as the

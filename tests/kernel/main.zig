@@ -5116,7 +5116,7 @@ fn runCases() noreturn {
         .{ .name = "EROFS: two processes reading 4 KiB blocks at once ask the disk for one read a block (ring 3)", .func = erofsReaders },
         .{ .name = "myfs: a volume on a disk in memory mounted at /mnt, used through the VFS, an orphan, unmounted and mounted read-only", .func = myfsMemory },
         .{ .name = "system image: a directory laid over a read-only one, partitions by label, the command line's words", .func = systemImage },
-        .{ .name = "system image: execve of a program with an interpreter and of a script, statx, statfs, openat and an openat that makes a file, through the overlay into a myfs volume and into a directory of one, read cold (ring 3)", .func = systemImageCold },
+        .{ .name = "system image: execve of a program with an interpreter and of a script, statx, statfs, openat, an openat that makes a file and a faccessat of a path in a page of a file mapped private, faulted in, through the overlay into a myfs volume and into a directory of one, read cold (ring 3)", .func = systemImageCold },
         .{ .name = "myfs: a file that is read has its pages in the cache: read once, not kept twice, written through, cut, removed", .func = myfsCachedReads },
         .{ .name = "myfs: the committer commits after its time and when much is waiting", .func = myfsCommitter },
         .{ .name = "myfs: files left open and nameless by a crash are freed by the next mount, read cold, on the committer's stack", .func = myfsCrashOrphans },

@@ -140,7 +140,9 @@ fn child(args: []const [*:0]const u8) noreturn {
     // arguments (its exit status, or 80 if it could not be run); `exec
     // statx <path>`, `exec statfs <path>` and `exec open <path>` ask that
     // of `path` (0, or 82 if it failed). `exec unlink <path>` removes the
-    // name, `exec replace <path>` renames `<path>.new` over it.
+    // name, `exec replace <path>` renames `<path>.new` over it. `exec
+    // mapped <path>` maps the file and asks `faccessat` of the path its
+    // last block holds, from the mapping (0, or 82 and on if it failed).
     if (args.len == 3) {
         const path = args[2];
         const cwd: u64 = @bitCast(@as(i64, abi.AT_FDCWD));
@@ -179,6 +181,21 @@ fn child(args: []const [*:0]const u8) noreturn {
             if (fd > std.math.maxInt(i64)) lib.exit(82);
             _ = lib.close(fd);
             lib.exit(0);
+        }
+        if (eql(mode, "mapped")) {
+            // `path` mapped private, and `faccessat` of the path its last
+            // block starts with, read from the mapping: the page is
+            // faulted in while the call copies the string in (a dynamic
+            // loader's `access` of a name in a library's read-only data).
+            const fd = lib.open(path);
+            if (lib.isError(fd)) lib.exit(82);
+            const size = lib.syscall(Sys.lseek, fd, 0, abi.SEEK.END);
+            if (lib.isError(size) or size == 0) lib.exit(83);
+            const map = lib.syscall6(Sys.mmap, 0, size, abi.PROT.READ, abi.MAP.PRIVATE, fd, 0);
+            if (lib.isError(map)) lib.exit(84);
+            _ = lib.close(fd);
+            const name = map + ((size - 1) & ~@as(u64, 4095));
+            lib.exit(if (lib.syscall6(Sys.faccessat, cwd, name, 0, 0, 0, 0) == 0) 0 else 85);
         }
     }
     lib.exit(99);

@@ -301,7 +301,24 @@ pub fn handleFault(p: *Process, addr: u64, access: Access) FaultError!void {
     // memory that faults, where the kernel's stack is deepest.)
     var read: DiskRead = undefined;
     if (!try faultLocked(p, addr, access, &fresh, &read)) return;
+    if (read.object != null) return fillObject(&read);
     return fillFromDisk(p, addr, access, &read, &fresh);
+}
+
+/// Step 2 of "A page of a file on a disk" for a file's object
+/// (`filemap.zig`): its page read into the cache, the object's hold for
+/// the read given up; the instruction then runs again and finds it there.
+/// (A function of its own, with nothing in its frame: the read under it
+/// goes through the page cache to the filesystem, and through the
+/// filesystem's tree to the device's pages in the cache again, on top of
+/// a copy to or from user memory deep in a system call. `fillFromDisk`'s
+/// frame, 752 bytes in a Debug build, was under it.)
+noinline fn fillObject(want: *const DiskRead) FaultError!void {
+    const fo = want.object.?;
+    cpu.restoreInterrupts(1 << 9);
+    defer _ = cpu.saveAndDisableInterrupts();
+    defer filemap.put(fo);
+    return filemap.fill(fo, want.offset);
 }
 
 /// A page of a file on a disk that a fault has to read (step 1 of "A page
@@ -317,16 +334,10 @@ const DiskRead = struct {
     object: ?*filemap.FileObject = null,
 };
 
-/// Steps 2 and 3 of "A page of a file on a disk" (`handleFault`).
-fn fillFromDisk(p: *Process, addr: u64, access: Access, want: *const DiskRead, fresh: *?u64) FaultError!void {
+/// Steps 2 and 3 of "A page of a file on a disk" (`handleFault`), for a
+/// file without an object (that is `fillObject`).
+noinline fn fillFromDisk(p: *Process, addr: u64, access: Access, want: *const DiskRead, fresh: *?u64) FaultError!void {
     const page = addr & ~@as(u64, PAGE - 1);
-    if (want.object) |fo| {
-        cpu.restoreInterrupts(1 << 9);
-        const got = filemap.fill(fo, want.offset);
-        filemap.put(fo);
-        _ = cpu.saveAndDisableInterrupts();
-        return got;
-    }
     var node = want.node;
     // The program's thread waits for the disk here as it would in a read:
     // interrupts on, no lock held (the fault came with interrupts on).
