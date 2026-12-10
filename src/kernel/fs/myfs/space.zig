@@ -55,6 +55,11 @@ pub const Space = struct {
     free_now: u64,
     /// Where the next search for a free block starts.
     cursor: u64,
+    /// The bitmap blocks of a commit on its way to the medium, as it
+    /// wrote them (`pin`, `landed`).
+    flight: std.ArrayList(Pinned) = .empty,
+
+    pub const Pinned = struct { index: u32, bits: *[BLOCK]u8 };
 
     /// `s` made, its memory allocated (in place: a `Space` copied in and out
     /// of frames is large for a kernel stack).
@@ -91,6 +96,8 @@ pub const Space = struct {
 
     /// Free the maps.
     pub fn deinit(s: *Space) void {
+        s.unpinCopies();
+        s.flight.deinit(s.gpa);
         s.gpa.free(s.working);
         s.gpa.free(s.durable);
         s.gpa.free(s.changed);
@@ -239,14 +246,81 @@ pub const Space = struct {
 
     /// The commit of `s.generation` is on the medium, in copy `r`: what
     /// the tree uses now is what the medium's newest commit uses, and the
-    /// blocks it freed can be handed out.
+    /// blocks it freed can be handed out. (Nothing changed since its map
+    /// was written: else `pin` and `landed`.)
     pub fn committed(s: *Space, r: u1) void {
+        std.debug.assert(s.flight.items.len == 0);
         for (s.changed, 0..) |g, j| {
             if (g == s.generation) @memcpy(s.durable[j * BLOCK ..][0..BLOCK], s.working[j * BLOCK ..][0..BLOCK]);
         }
         s.region_gen[r] = s.generation;
         s.generation += 1;
         s.free_now = s.layout.blocks - s.used;
+    }
+
+    /// The map of the commit of `s.generation` is written, and the commit
+    /// goes on to the medium while the next one's changes come in: the
+    /// blocks this commit uses are kept from being handed out (added to
+    /// `durable`, which so holds the last commit's and this one's) until
+    /// it is there (`landed`), and changes from now on are the next
+    /// generation's. A block this commit uses and a later change frees
+    /// is the next commit's to give back, as any freed block is. The
+    /// bitmap blocks this commit changed are copied, for `landed`.
+    /// `error.OutOfMemory` changes nothing: the caller lets no change in
+    /// until the commit is there, and ends it with `committed`.
+    pub fn pin(s: *Space) error{OutOfMemory}!void {
+        std.debug.assert(s.flight.items.len == 0);
+        var n: usize = 0;
+        for (s.changed) |g| n += @intFromBool(g == s.generation);
+        try s.flight.ensureTotalCapacity(s.gpa, n);
+        errdefer s.unpinCopies();
+        for (s.changed, 0..) |g, j| {
+            if (g != s.generation) continue;
+            const copy = try s.gpa.create([BLOCK]u8);
+            @memcpy(copy, s.working[j * BLOCK ..][0..BLOCK]);
+            s.flight.appendAssumeCapacity(.{ .index = @intCast(j), .bits = copy });
+        }
+        // A block free in both maps is free in `working`: `free_now` is
+        // what it was.
+        for (s.flight.items) |f| {
+            const at = @as(usize, f.index) * BLOCK;
+            for (s.durable[at..][0..BLOCK], f.bits) |*d, w| d.* |= w;
+        }
+        s.generation += 1;
+    }
+
+    /// The copies `pin` made let go of (a commit that failed).
+    pub fn unpinCopies(s: *Space) void {
+        for (s.flight.items) |f| s.gpa.destroy(f.bits);
+        s.flight.clearRetainingCapacity();
+    }
+
+    /// The commit `pin` kept the blocks of is on the medium, in copy `r`:
+    /// `durable` is its map now, and the blocks it freed (and the last
+    /// commit used) can be handed out.
+    pub fn landed(s: *Space, r: u1) void {
+        for (s.flight.items) |f| {
+            const at = @as(usize, f.index) * BLOCK;
+            const d = s.durable[at..][0..BLOCK];
+            const w = s.working[at..][0..BLOCK];
+            // Free in both now, less free in both before (bits past the
+            // last block are clear in all three: they count in neither).
+            var gained: u64 = 0;
+            var lost: u64 = 0;
+            for (d, w, f.bits) |*db, wb, nb| {
+                gained += @popCount(~(wb | nb));
+                lost += @popCount(~(wb | db.*));
+                db.* = nb;
+            }
+            s.free_now = s.free_now + gained - lost;
+        }
+        s.unpinCopies();
+        s.region_gen[r] = s.generation - 1;
+    }
+
+    /// Whether a commit's blocks are kept (`pin`) and not yet `landed`.
+    pub fn pinned(s: *const Space) bool {
+        return s.flight.items.len != 0;
     }
 };
 

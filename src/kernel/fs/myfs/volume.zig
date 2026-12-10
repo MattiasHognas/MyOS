@@ -30,11 +30,16 @@
 //! `error.Failed`, and opening it again gives the last commit. So a
 //! failure never reaches the medium, and an error from a commit sticks.
 //!
+//! A commit may also be made in two halves with changes let in between
+//! (`commitBegin`, `commitFlush`, `commitEnd`): once the tree and the map
+//! are written, the changes after are the next transaction's, and only
+//! the flush and the superblock are left of this one.
+//!
 //! Nothing here locks: the caller lets one thread in at a time, or, once
 //! it said so (`shareReaders`), any number of calls that only read at
 //! once, and a commit beside them, but never a change beside anything
-//! (`docs/filesystem.md`, "Locking in the kernel"). Times are `now`, which
-//! the caller sets.
+//! but `commitFlush` (`docs/filesystem.md`, "Locking in the kernel").
+//! Times are `now`, which the caller sets.
 
 const std = @import("std");
 const block = @import("block");
@@ -258,6 +263,14 @@ pub const Volume = struct {
     written: u64 = 0,
     /// The inodes changed since the last commit (`changedSince`).
     touched: Touched = .{},
+    /// A commit is between `commitBegin` and `commitEnd`; changes are let
+    /// in meanwhile (`flight_open`); the inodes it has (`flight_touched`,
+    /// what `touched` was at its begin); the superblock it writes.
+    flying: bool = false,
+    flight_open: bool = false,
+    flight_touched: Touched = .{},
+    flight_sb: format.Superblock = undefined,
+    sb_buf: *[BLOCK]u8,
     buf: *[BLOCK]u8,
     buf2: *[BLOCK]u8,
     /// The extent `readFileBlock` found last, for a caller that gives
@@ -335,10 +348,12 @@ pub const Volume = struct {
         v.dev.write(b * v.per_block, v.per_block, buf) catch return error.Io;
     }
 
-    fn allocBuffers(gpa: std.mem.Allocator) error{OutOfMemory}![2]*[BLOCK]u8 {
+    fn allocBuffers(gpa: std.mem.Allocator) error{OutOfMemory}![3]*[BLOCK]u8 {
         const a = try gpa.create([BLOCK]u8);
         errdefer gpa.destroy(a);
-        return .{ a, try gpa.create([BLOCK]u8) };
+        const b = try gpa.create([BLOCK]u8);
+        errdefer gpa.destroy(b);
+        return .{ a, b, try gpa.create([BLOCK]u8) };
     }
 
     /// Make a new volume on `dev`: an empty root directory, committed as
@@ -383,6 +398,7 @@ pub const Volume = struct {
             .now = opts.time,
             .buf = bufs[0],
             .buf2 = bufs[1],
+            .sb_buf = bufs[2],
         };
         try v.space.initEmpty(gpa, layout);
         errdefer v.space.deinit();
@@ -481,6 +497,11 @@ pub const Volume = struct {
         v.quiet_dev = null;
         v.buf = bufs[0];
         v.buf2 = bufs[1];
+        v.sb_buf = bufs[2];
+        v.flying = false;
+        v.flight_open = false;
+        v.touched = .{};
+        v.flight_touched = .{};
         try v.openInner(gpa, opts.keep_orphans);
         return v;
     }
@@ -519,6 +540,7 @@ pub const Volume = struct {
         v.space.deinit();
         gpa.destroy(v.buf);
         gpa.destroy(v.buf2);
+        gpa.destroy(v.sb_buf);
         gpa.destroy(v);
     }
 
@@ -540,7 +562,7 @@ pub const Volume = struct {
     /// of an inode that did not change (`Touched`), never false of one
     /// that did.
     pub fn changedSince(v: *const Volume, ino: u64) bool {
-        return v.failed or v.touched.has(ino);
+        return v.failed or v.touched.has(ino) or (v.flying and v.flight_open and v.flight_touched.has(ino));
     }
 
     /// Whether an operation or a commit failed after it began changing
@@ -585,22 +607,47 @@ pub const Volume = struct {
     /// changed. A failure leaves the medium at the last commit and the
     /// volume `Failed`.
     pub fn commit(v: *Volume) Error!void {
+        if (!try v.commitBegin(false)) return;
+        const flushed = v.commitFlush();
+        v.commitEnd();
+        return flushed;
+    }
+
+    /// The first half of a commit (steps 1 and 2, see the top of the
+    /// file), with no other call in but readers: the dirty tree nodes and
+    /// the free-space map written, and the superblock made. False if
+    /// nothing changed (nothing to commit); else `commitFlush` and
+    /// `commitEnd` are to follow, and nothing else commits until they
+    /// have.
+    ///
+    /// With `let_in`, changes may be made between this and `commitEnd`
+    /// (while `commitFlush` waits for the device): they are the next
+    /// transaction's. The nodes written stay in memory, clean, and a
+    /// change copies them again, as any after a commit; the blocks this
+    /// commit uses are not handed out until it is on the medium
+    /// (`Space.pin`); the inodes it has stay changed (`changedSince`)
+    /// until then, and those changed after it are the next commit's.
+    /// Without it (or without the memory to keep the map's blocks),
+    /// nothing may change until `commitEnd`; `lettingIn` says which.
+    pub fn commitBegin(v: *Volume, let_in: bool) Error!bool {
+        std.debug.assert(!v.flying);
         if (v.failed) return error.Failed;
         if (v.read_only) return error.ReadOnly;
-        if (!v.changed) return;
-        v.commitInner() catch |e| {
+        if (!v.changed) return false;
+        v.commitWrite(let_in) catch |e| {
             @atomicStore(bool, &v.failed, true, .release);
             return e;
         };
+        return true;
     }
 
-    fn commitInner(v: *Volume) Error!void {
+    fn commitWrite(v: *Volume, let_in: bool) Error!void {
         const gen = v.sb.generation + 1;
         const slot: u1 = @intCast(gen % 2);
         try v.tree.writeDirty(gen);
         const csums = try v.space.writeRegion(slot, v.io(), v.buf);
-        v.dev.flush() catch return error.Io;
-        var sb = v.sb;
+        const sb = &v.flight_sb;
+        sb.* = v.sb;
         sb.generation = gen;
         sb.slot = slot;
         sb.root = v.tree.root.ptr;
@@ -609,14 +656,65 @@ pub const Volume = struct {
         sb.inodes = v.inodes;
         sb.used_blocks = v.space.used;
         @memcpy(sb.index_csums[0..csums.len], csums);
-        sb.encode(v.buf);
+        sb.encode(v.sb_buf);
+        // The tree in memory is what this commit wrote: a node of it read
+        // again from the device (after `trim`) has its generation.
+        v.tree.committed(gen);
+        v.flying = true;
+        v.flight_open = let_in and if (v.space.pin()) true else |_| false;
+        if (!v.flight_open) return;
+        // The next transaction begins.
+        v.flight_touched = v.touched;
+        v.touched = .{};
+        v.changed = false;
+        v.written = 0;
+    }
+
+    /// Whether changes may be made now, between `commitBegin` and
+    /// `commitEnd` (see `commitBegin`).
+    pub fn lettingIn(v: *const Volume) bool {
+        return v.flying and v.flight_open;
+    }
+
+    /// The second half of a commit begun (steps 3 to 5): the flush, and
+    /// the superblock written. Touches nothing of the volume's but its
+    /// device, the superblock `commitBegin` made, and `failed`: a change
+    /// may be made meanwhile if `lettingIn`. A failure leaves the medium
+    /// at the last commit and the volume `Failed`.
+    pub fn commitFlush(v: *Volume) Error!void {
+        std.debug.assert(v.flying);
+        v.flushSuperblock() catch |e| {
+            @atomicStore(bool, &v.failed, true, .release);
+            return e;
+        };
+    }
+
+    fn flushSuperblock(v: *Volume) Error!void {
+        v.dev.flush() catch return error.Io;
         // Steps 4 and 5 in one where the device can: the superblock
         // written with Force Unit Access, on the medium when the write
         // returns (`Device.writeFua`; else a write and a flush, as
-        // before). It is the only write after the flush above, so it is
-        // all that the second flush had to put on the medium.
-        v.dev.writeFua(format.SB_BLOCK[slot] * v.per_block, v.per_block, v.buf) catch return error.Io;
-        // Field by field: readers may be reading the rest meanwhile.
+        // before). It is the only write of this commit after the flush
+        // above (a change let in meanwhile writes only blocks no commit
+        // uses), so it is all that the second flush had to put on the
+        // medium.
+        v.dev.writeFua(format.SB_BLOCK[v.flight_sb.slot] * v.per_block, v.per_block, v.sb_buf) catch return error.Io;
+    }
+
+    /// The commit begun is over (with no other call in but readers):
+    /// if `commitFlush` got it to the medium, it is the volume's last
+    /// commit now; if not, the volume has failed, and this only ends it.
+    pub fn commitEnd(v: *Volume) void {
+        std.debug.assert(v.flying);
+        v.flying = false;
+        if (v.isFailed()) {
+            if (v.flight_open) v.space.unpinCopies();
+            return;
+        }
+        const sb = &v.flight_sb;
+        // Field by field: readers may be reading the rest meanwhile, and
+        // a change let in may have set a feature (it is in `v.sb` for the
+        // next commit, not in this one's).
         v.sb.generation = sb.generation;
         v.sb.slot = sb.slot;
         v.sb.root = sb.root;
@@ -625,8 +723,12 @@ pub const Volume = struct {
         v.sb.inodes = sb.inodes;
         v.sb.used_blocks = sb.used_blocks;
         v.sb.index_csums = sb.index_csums;
-        v.space.committed(slot);
-        v.tree.committed(gen);
+        if (v.flight_open) {
+            v.space.landed(sb.slot);
+            v.flight_touched = .{};
+            return;
+        }
+        v.space.committed(sb.slot);
         v.changed = false;
         v.written = 0;
         v.touched = .{};
