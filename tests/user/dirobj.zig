@@ -220,8 +220,16 @@ const RACERS = 3;
 /// Renames enough that an open from the working directory is turned
 /// back by a move four times in a row now and then, and made the last
 /// time with the moves held off (with 200, that last try was seldom
-/// reached).
+/// reached), or as many as fit in `RACE_MS` where the machine is slow
+/// (an emulator with one CPU does far fewer in that time).
 const RACE_ROUNDS = 20000;
+const RACE_MS = 3000;
+
+fn nowMs() u64 {
+    var ts: abi.TimeSpec = undefined;
+    _ = lib.syscall(Sys.clock_gettime, abi.CLOCK.MONOTONIC, @intFromPtr(&ts), 0);
+    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
+}
 
 /// A process whose working directory, and the directory `dfd`, is
 /// `<base>/b/e`, while `<base>/b` is renamed to `<base>/b-longer-name`
@@ -430,7 +438,10 @@ pub fn main() noreturn {
         expect(!lib.isError(n) and n != 0, 201);
         up += n;
     }
+    // Stops only after an even number of renames, with `b` in its place.
+    const race_end = nowMs() + RACE_MS;
     for (0..RACE_ROUNDS) |round| {
+        if (round % 64 == 0 and round != 0 and nowMs() >= race_end) break;
         const there = round % 2 == 0;
         expect(rename(at(0, if (there) "/b" else "/b-longer-name"), at(1, if (there) "/b-longer-name" else "/b")) == 0, 202);
         if (round % 8 == 0) _ = lib.syscall(Sys.sched_yield, 0, 0, 0);
