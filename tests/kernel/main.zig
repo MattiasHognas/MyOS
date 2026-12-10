@@ -4045,6 +4045,13 @@ fn myfsReadersAndChanges() TestError!void {
     try expectChecks("myfs readers and changes", myfs_cases.onThread(myfs_cases.readersAndChanges));
 }
 
+/// A file made is in the cache of names at once (`myfs_cases.madeKept`).
+fn myfsMadeKept() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("myfs file made kept", myfs_cases.onThread(myfs_cases.madeKept));
+}
+
 /// A file in pieces on the disk is read ahead by its extents, or by its
 /// chain on FAT32 (`myfs_cases.readAheadByFile`, `readAheadByFileFat`).
 fn myfsReadAhead() TestError!void {
@@ -5176,6 +5183,7 @@ fn runCases() noreturn {
         .{ .name = "myfs: a write goes into the file's pages only: size and time before write-back, ENOSPC to the write that fills the volume, errors told at close", .func = myfsDelayed },
         .{ .name = "myfs: four threads on several CPUs, in directories of their own and one they share", .func = myfsParallel },
         .{ .name = "myfs: readers and changes at once on several CPUs: stat, lookups and reads beside creates, removes, directories renamed both ways and commits", .func = myfsReadersAndChanges },
+        .{ .name = "myfs: a file made by a walk is in the cache of names at once, and its stat while written says the size; every change after is seen", .func = myfsMadeKept },
         .{ .name = "myfs: the test disk's volume through NVMe, written, unmounted, read again", .func = myfsNvme },
         .{ .name = "myfs, FAT32: a file in pieces is read ahead by its extents or its chain, as far as the file goes", .func = myfsReadAhead },
         .{ .name = "myfs: /test/tmp, the body every writable filesystem runs, on the volume at /mnt (ring 3)", .func = myfsTmpProgram },
