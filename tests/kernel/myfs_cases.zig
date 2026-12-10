@@ -1227,15 +1227,29 @@ noinline fn churn(round: usize, from: []const u8, to: []const u8) ?u32 {
 /// and not yet written back (its object in a chain) says the size
 /// written; every change of the name after is seen; the kernel's memory
 /// as before.
+///
+/// Twice, the memory measured around the second: the first myfs mount of
+/// a boot starts the threads kept after it (myfs's committer, `blockfs`'s
+/// releaser of mappings' holds), and the heap's caches grow to what a
+/// round takes; run alone, the first round left them as two stacks and
+/// some 1.5 KiB of the heap more, none of them the case's.
 pub fn madeKept() u32 {
+    const warm = madeKeptRound();
+    if (warm != 0) return warm;
     const before = helpers.footprint();
+    const r = madeKeptRound();
+    if (r != 0) return r;
+    return if (memoryBack(before)) 0 else 99;
+}
+
+/// A round of `madeKept`: a disk, mounted, the checks, unmounted.
+fn madeKeptRound() u32 {
     if (!openDisk(8)) return 1;
     defer closeDisk();
     myfsfs.mountDevice(&dev, "/mnt", false) catch return 2;
     const r = madeKeptMounted();
     myfsfs.unmount("/mnt") catch {};
-    if (r != 0) return r;
-    return if (memoryBack(before)) 0 else 99;
+    return r;
 }
 
 var walk_out: [256]u8 = undefined;
