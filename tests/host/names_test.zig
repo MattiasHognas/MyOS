@@ -45,7 +45,16 @@ pub const HostEnv = struct {
     pub fn memoryLow() bool {
         return low;
     }
+    /// A new key for each cache made, as each boot has one.
+    pub var seeds: u64 = SEED;
+    pub fn seed() u64 {
+        seeds +%= 0x9E37_79B9_7F4A_7C15;
+        return seeds;
+    }
 };
+
+/// The key the hash tests use.
+const SEED: u64 = 0x5eed_0f_b007;
 
 pub const Cache = names.Cache(HostEnv);
 
@@ -134,27 +143,55 @@ test "names: the hash folds case only when asked, at every length, and spreads n
         .{ "LONGER-THAN-16-BYTES.Z", "longer-than-16-bytes.z" }, .{ "@[`{", "@[`{" },
     };
     for (pairs) |p| {
-        try expectEqual(names.hashOf(9, p[0], true), names.hashOf(9, p[1], true));
-        if (!std.mem.eql(u8, p[0], p[1])) try expect(names.hashOf(9, p[0], false) != names.hashOf(9, p[1], false));
+        try expectEqual(names.hashOf(SEED, 9, p[0], true), names.hashOf(SEED, 9, p[1], true));
+        if (!std.mem.eql(u8, p[0], p[1])) try expect(names.hashOf(SEED, 9, p[0], false) != names.hashOf(SEED, 9, p[1], false));
     }
     // (`@`, `[`, `` ` `` and `{` are next to the letters: not folded.)
-    try expect(names.hashOf(9, "@", true) != names.hashOf(9, "`", true));
-    try expect(names.hashOf(9, "[", true) != names.hashOf(9, "{", true));
+    try expect(names.hashOf(SEED, 9, "@", true) != names.hashOf(SEED, 9, "`", true));
+    try expect(names.hashOf(SEED, 9, "[", true) != names.hashOf(SEED, 9, "{", true));
     // The parent counts, and the length (a name of NULs is not the empty
     // one).
-    try expect(names.hashOf(9, "f", false) != names.hashOf(10, "f", false));
-    try expect(names.hashOf(9, "", false) != names.hashOf(9, "\x00", false));
+    try expect(names.hashOf(SEED, 9, "f", false) != names.hashOf(SEED, 10, "f", false));
+    try expect(names.hashOf(SEED, 9, "", false) != names.hashOf(SEED, 9, "\x00", false));
     // 10 000 names of a directory, as a benchmark makes them, over 8192
     // chains: no chain much longer than a random spread gives.
     var load: [8192]u8 = @splat(0);
     var buf: [16]u8 = undefined;
     for (0..10_000) |i| {
         const n = try std.fmt.bufPrint(&buf, "B{d:0>7}", .{i});
-        load[names.hashOf(1 << 62 | 5, n, false) & (load.len - 1)] += 1;
+        load[names.hashOf(SEED, 1 << 62 | 5, n, false) & (load.len - 1)] += 1;
     }
     var most: u8 = 0;
     for (load) |l| most = @max(most, l);
     try expect(most <= 8);
+}
+
+test "names: the hash is keyed: names that share a chain under one key are apart under another, and each cache has its own key" {
+    // Pairs of names that go to one chain of 1024 under one key: under
+    // another, about one in 1024 of them still does.
+    var buf: [16]u8 = undefined;
+    var other: [16]u8 = undefined;
+    var pairs: usize = 0;
+    var still_together: usize = 0;
+    for (0..2000) |i| {
+        const a = try std.fmt.bufPrint(&buf, "n{d}", .{i});
+        const ha = names.hashOf(SEED, 9, a, false) & 1023;
+        for (i + 1..2000) |j| {
+            const b = try std.fmt.bufPrint(&other, "n{d}", .{j});
+            if (names.hashOf(SEED, 9, b, false) & 1023 != ha) continue;
+            pairs += 1;
+            if (names.hashOf(SEED ^ 1, 9, a, false) & 1023 == names.hashOf(SEED ^ 1, 9, b, false) & 1023) still_together += 1;
+        }
+    }
+    try expect(pairs > 1000);
+    try expect(still_together * 100 < pairs);
+    var c1: Cache = undefined;
+    try c1.init(64);
+    defer c1.deinit();
+    var c2: Cache = undefined;
+    try c2.init(64);
+    defer c2.deinit();
+    try expect(c1.seed != 0 and c2.seed != 0 and c1.seed != c2.seed);
 }
 
 test "names: an insert after a change began is not kept" {
