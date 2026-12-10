@@ -8239,14 +8239,16 @@ fn echoTag(from: *kernel_root.kernel.net.stack.Conn, to: *kernel_root.kernel.net
 
 fn hashChainCases(listener: *kernel_root.kernel.net.stack.Listener, port: u16, loopback: u32) u32 {
     const stack = kernel_root.kernel.net.stack;
-    // Local ports whose clients' ends all fall in one bucket.
+    // Local ports whose clients' ends all fall in one bucket: below the
+    // range listeners' ports are chosen from, so never the listener's own
+    // (a connection from it would open onto itself; see `timeWaitCases`).
     var ports: [CHAIN]u16 = undefined;
     const server: kernel_root.kernel.net.packet.tcp.Endpoint = .{ .addr = loopback, .port = port };
-    ports[0] = 40_000;
+    ports[0] = 20_000;
     const want = stack.tcpBucket(.{ .addr = loopback, .port = ports[0] }, server);
     var found: usize = 1;
-    var p: u16 = 40_001;
-    while (found < CHAIN and p < 65_000) : (p += 1) {
+    var p: u16 = 20_001;
+    while (found < CHAIN and p < kernel_root.kernel.net.packet.tcp.PORT_FIRST) : (p += 1) {
         if (stack.tcpBucket(.{ .addr = loopback, .port = p }, server) == want) {
             ports[found] = p;
             found += 1;
@@ -8299,7 +8301,13 @@ fn timeWaitCases(listener: *kernel_root.kernel.net.stack.Listener, port: u16) u3
     const recycled = stack.tcp_stats.time_wait_recycled;
 
     // The same two ends twice: the second SYN ends the first's TIME-WAIT.
-    const local_port: u16 = 40_123;
+    // From a port below the range listeners' ports are chosen from
+    // (`tcpFreePort`), so never the listener's own: from that one the
+    // connection would take its own SYN and open onto itself, and nothing
+    // would come to accept (CI 2026-12-10: 40123, then in the range, came
+    // up as the listener's port once).
+    const local_port: u16 = 30_123;
+    comptime std.debug.assert(local_port < kernel_root.kernel.net.packet.tcp.PORT_FIRST);
     _ = connectAndClose(listener, port, local_port) orelse return 10;
     if (stack.tcpCount() != 1) return 11; // the server's side, in TIME-WAIT
     const start = clock.nanos();
