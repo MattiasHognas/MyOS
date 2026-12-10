@@ -61,6 +61,14 @@ pub const Ops = struct {
     /// called: the caller makes it the waiting way. Null: a driver whose
     /// every call waits.
     start_pages: ?*const fn (ctx: *anyopaque, lba: u64, count: u32, pages: []const *const Page, write: bool, e: *Ending) Error!void = null,
+    /// `write`, and on the medium when it returns: Force Unit Access
+    /// (NVMe's FUA bit; Linux's `REQ_FUA`). Only this write: what was
+    /// written before it and not flushed may still be in the device's
+    /// cache. Null: `Device.writeFua` writes and then flushes.
+    write_fua: ?*const fn (ctx: *anyopaque, lba: u64, count: u32, data: []const u8) Error!void = null,
+    /// The same for a write of pages (`write_pages`). Null:
+    /// `Device.writePagesFua` writes them and then flushes.
+    write_pages_fua: ?*const fn (ctx: *anyopaque, lba: u64, count: u32, pages: []const *const Page) Error!void = null,
 };
 
 /// The smallest block size a device may have (a disk sector).
@@ -218,6 +226,33 @@ pub const Device = struct {
             try op(d.ctx, lba + done, k, p[0 .. @as(usize, k) * d.block_size]);
             done += k;
         }
+    }
+
+    /// Whether the driver writes with Force Unit Access itself
+    /// (`Ops.write_fua`, `write_pages_fua`): one request where `writeFua`
+    /// would otherwise be a write and a flush.
+    pub fn hasFua(d: *const Device) bool {
+        return d.ops.write_fua != null and d.ops.write_pages_fua != null;
+    }
+
+    /// `write`, on the medium when it returns (`Ops.write_fua`); where the
+    /// driver has no such write, a write and then a flush (which puts
+    /// everything written before on the medium too).
+    pub fn writeFua(d: *const Device, lba: u64, count: u32, data: []const u8) Error!void {
+        if (d.ops.write == null) return error.ReadOnly;
+        try d.check(lba, count, data.len);
+        if (d.ops.write_fua) |op| return op(d.ctx, lba, count, data);
+        try d.ops.write.?(d.ctx, lba, count, data);
+        return d.flush();
+    }
+
+    /// `writePages`, on the medium when it returns, as `writeFua`.
+    pub fn writePagesFua(d: *const Device, lba: u64, count: u32, pages: []const *const Page) Error!void {
+        if (d.ops.write == null) return error.ReadOnly;
+        try d.checkPages(lba, count, pages.len);
+        if (d.ops.write_pages_fua) |op| return op(d.ctx, lba, count, pages);
+        try d.writePages(lba, count, pages);
+        return d.flush();
     }
 };
 

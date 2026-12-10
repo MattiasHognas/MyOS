@@ -214,6 +214,10 @@ pub const Backing = struct {
         /// request. Null for an object read in runs only if it cannot be
         /// written.
         write_pages: ?*const fn (ctx: *anyopaque, first: u64, pages: []const *const Page) IoError!void = null,
+        /// `write_pages`, and on the medium when it returns: Force Unit
+        /// Access, this request alone (`Cache.syncDurable`). Null: the
+        /// object's writes are made on the medium by a flush only.
+        write_pages_fua: ?*const fn (ctx: *anyopaque, first: u64, pages: []const *const Page) IoError!void = null,
     };
 };
 
@@ -274,6 +278,10 @@ pub const Run = struct {
     /// It failed once started that way: made the waiting way now, which
     /// tries its pages one at a time.
     waiting_way: bool = false,
+    /// A write with Force Unit Access (`Backing.Ops.write_pages_fua`): its
+    /// pages are on the medium once it is done, and need no flush. Made
+    /// the waiting way.
+    fua: bool = false,
 
     /// What a request does: read pages, write them, or flush the device.
     pub const Kind = enum(u8) { read, write, flush };
@@ -1288,16 +1296,17 @@ pub fn Cache(comptime Env: type) type {
             const r = write_page(o.backing.ctx, e.index, c.env.bytes(e.page));
             _ = c.env.lock();
             c.counts.writebacks += 1;
-            c.wroteBack(e, if (r) |_| true else |_| false);
+            c.wroteBack(e, if (r) |_| true else |_| false, false);
             c.env.wake();
         }
 
-        /// The write-back of `e` is over: it went well (`ok`) or not.
-        fn wroteBack(c: *Self, e: *Entry, ok: bool) void {
+        /// The write-back of `e` is over: it went well (`ok`) or not;
+        /// `fua`: with Force Unit Access, on the medium already.
+        fn wroteBack(c: *Self, e: *Entry, ok: bool, fua: bool) void {
             std.debug.assert(e.state == .writeback);
             const o = e.object;
             if (ok) {
-                o.needs_flush = true;
+                if (!fua) o.needs_flush = true;
                 if (e.redirtied) {
                     c.leave(e, .writeback);
                     e.state = .dirty;
@@ -1425,7 +1434,7 @@ pub fn Cache(comptime Env: type) type {
             for (runs, 0..) |run, i| {
                 const pages = scratch[i * MAX_RUN ..][0..run.n];
                 const b = run.object.backing;
-                if (!run.waiting_way) if (b.ops.start) |start| {
+                if (!run.waiting_way and !run.fua) if (b.ops.start) |start| {
                     run.ending = .{ .done = runEnded };
                     run.owner = c;
                     // Counted first: once started, it may be over (and the
@@ -1496,11 +1505,13 @@ pub fn Cache(comptime Env: type) type {
         /// are failed.
         fn writePages(run: *Run, pages: []const *Page) Mask {
             const b = run.object.backing;
-            if (b.ops.write_pages.?(b.ctx, run.first, pages)) |_| return all(run.n) else |err| run.result = err;
+            const many = if (run.fua) b.ops.write_pages_fua.? else b.ops.write_pages.?;
+            if (many(b.ctx, run.first, pages)) |_| return all(run.n) else |err| run.result = err;
             if (run.n == 1) return 0;
             var ok: Mask = 0;
             for (pages, 0..) |p, i| {
-                if (b.ops.write_page.?(b.ctx, run.first + i, p)) |_| ok |= @as(Mask, 1) << @intCast(i) else |_| {}
+                const r = if (run.fua) many(b.ctx, run.first + i, pages[i..][0..1]) else b.ops.write_page.?(b.ctx, run.first + i, p);
+                if (r) |_| ok |= @as(Mask, 1) << @intCast(i) else |_| {}
             }
             return ok;
         }
@@ -1526,7 +1537,7 @@ pub fn Cache(comptime Env: type) type {
                 .write => for (0..run.n) |i| {
                     const e = c.find(o, run.first + i).?;
                     c.counts.writebacks += 1;
-                    c.wroteBack(e, ok & (@as(Mask, 1) << @intCast(i)) != 0);
+                    c.wroteBack(e, ok & (@as(Mask, 1) << @intCast(i)) != 0, run.fua);
                 },
                 .flush => c.flushed(run),
             }
@@ -1669,6 +1680,12 @@ pub fn Cache(comptime Env: type) type {
         /// of its requests to end or one to come free: the caller looks
         /// again). An object written a page at a time is written here.
         fn batchWrite(c: *Self, held: Held, b: *Batch, e: *Entry) usize {
+            return c.batchWriteFua(held, b, e, false);
+        }
+
+        /// `batchWrite`, with Force Unit Access if `fua` and the object
+        /// has it (`Backing.Ops.write_pages_fua`).
+        fn batchWriteFua(c: *Self, held: Held, b: *Batch, e: *Entry, fua: bool) usize {
             if (e.object.backing.ops.write_pages == null) {
                 c.writeSingle(held, e);
                 return 1;
@@ -1683,6 +1700,7 @@ pub fn Cache(comptime Env: type) type {
                 return 0;
             };
             c.claimWrite(run, e);
+            run.fua = fua and e.object.backing.ops.write_pages_fua != null;
             run.batch_next = b.list;
             b.list = run;
             b.out += 1;
@@ -2324,6 +2342,21 @@ pub fn Cache(comptime Env: type) type {
         /// `BATCH_IN_FLIGHT` in flight at once, all of them ended before
         /// the flush (which is a request too, done by the I/O threads).
         pub fn sync(c: *Self, o: *Object) Error!void {
+            return c.syncWith(o, false);
+        }
+
+        /// `sync`, its writes made with Force Unit Access where the object
+        /// has it (`Backing.Ops.write_pages_fua`), so that they need no
+        /// flush: the flush is sent only if a page of `o` was written back
+        /// without it since the last (by the write-back thread, or by
+        /// another `sync`). For a few pages written after a flush that
+        /// must not be on the medium before it (a filesystem's commit
+        /// block): one request where `sync` would make two.
+        pub fn syncDurable(c: *Self, o: *Object) Error!void {
+            return c.syncWith(o, true);
+        }
+
+        fn syncWith(c: *Self, o: *Object, fua: bool) Error!void {
             const held = c.env.lock();
             defer c.env.unlock(held);
             const start = c.seq;
@@ -2334,7 +2367,7 @@ pub fn Cache(comptime Env: type) type {
                     if (e.seq <= start) break e;
                 } else null;
                 if (due) |e| {
-                    _ = c.batchWrite(held, &b, e);
+                    _ = c.batchWriteFua(held, &b, e, fua);
                     continue;
                 }
                 c.reap(&b);
@@ -2569,10 +2602,14 @@ pub fn DeviceBacking(comptime Device: type) type {
         /// The device's pages as a backing: read-only if the device cannot be
         /// written.
         pub fn backing(d: *DeviceBackingT) Backing {
-            return .{ .ctx = d, .ops = if (d.dev.ops.write != null) &ops else &read_only_ops };
+            return .{ .ctx = d, .ops = if (d.dev.ops.write == null) &read_only_ops else if (d.dev.hasFua()) &fua_ops else &ops };
         }
 
         const ops: Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .flush = flush, .size = size, .read_pages = readPages, .write_pages = writePages, .start = startPages };
+        /// A device that writes with Force Unit Access itself
+        /// (`Device.hasFua`): its pages can be made durable without a
+        /// flush (`Cache.syncDurable`).
+        const fua_ops: Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .flush = flush, .size = size, .read_pages = readPages, .write_pages = writePages, .start = startPages, .write_pages_fua = writePagesFua };
         const read_only_ops: Backing.Ops = .{ .read_page = readPage, .flush = flush, .size = size, .read_pages = readPages, .start = startPages };
 
         /// A request of whole pages, all of them on the device, started
@@ -2617,6 +2654,13 @@ pub fn DeviceBacking(comptime Device: type) type {
             const s = d.spanPages(index, pages.len);
             if (s.count == 0 or d.pagesOf(s.count) != pages.len) return error.OutOfRange;
             return d.dev.writePages(s.lba, s.count, pages);
+        }
+
+        fn writePagesFua(ctx: *anyopaque, index: u64, pages: []const *const Page) IoError!void {
+            const d: *DeviceBackingT = @ptrCast(@alignCast(ctx));
+            const s = d.spanPages(index, pages.len);
+            if (s.count == 0 or d.pagesOf(s.count) != pages.len) return error.OutOfRange;
+            return d.dev.writePagesFua(s.lba, s.count, pages);
         }
 
         /// The blocks of page `index` that are on the device: the first, and

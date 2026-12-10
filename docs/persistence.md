@@ -98,7 +98,9 @@ the whole volume: every file's pages written and not yet in the volume
 written back into it, the new tree and free-space map written into the cache,
 the cache's pages of the volume written back and the disk flushed
 (NVMe's Flush command when the controller has a volatile write cache),
-then the superblock written and flushed. When it returns 0, **everything
+then the superblock written with Force Unit Access (NVMe's FUA bit: the
+write completes only once it is on the medium), which is where the
+second flush was; a disk without it gets a write and a flush. When it returns 0, **everything
 done to the volume before it** is on the medium: the file's data and
 size, its name, and every other file's changes too. (myfs has no log to
 commit one file's changes in: `docs/filesystem.md`, "`fsync`".)
@@ -154,7 +156,9 @@ short at every point a crash could cut them (every subset of the writes
 between two flushes, for up to 12; every prefix, with one write missing
 or not, for more; and, by the requests the record marks, every subset
 of whole requests (for up to 12) and every request torn from its other
-end, with the rest of the stretch there or not), and checks each state. For the myfs volume
+end, with the rest of the stretch there or not; a write with Force Unit
+Access is marked in the record, and from its end only it is durable,
+the writes before it that no flush followed still there or not), and checks each state. For the myfs volume
 (`crash-replay --myfs`) the check of each state is `fsck-myfs`'s, the
 volume opened, and the promises of the ring-3 program that wrote it
 (`tests/kernel/myfs_persist.zig`): a file `fsync`ed is there whole once

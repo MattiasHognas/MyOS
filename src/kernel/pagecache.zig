@@ -494,6 +494,13 @@ pub fn sync(o: *Object) Error!void {
     return cache.sync(o);
 }
 
+/// `sync`, its writes with Force Unit Access where the device has it, and
+/// a flush only for what was written back without it
+/// (`pagecache_core.Cache.syncDurable`).
+pub fn syncDurable(o: *Object) Error!void {
+    return cache.syncDurable(o);
+}
+
 /// Make `o` `size` bytes in the cache (`pagecache_core.Cache.truncate`).
 pub fn truncate(o: *Object, size: u64) void {
     cache.truncate(o, size);

@@ -50,6 +50,11 @@ const Run = struct {
         try r.events.append(std.testing.allocator, .flush);
     }
 
+    /// The request just written was written with Force Unit Access.
+    fn durable(r: *Run) !void {
+        try r.events.append(std.testing.allocator, .durable);
+    }
+
     /// Generation `gen` of the record written to `slot`.
     fn putRecord(r: *Run, gen: u64, slot: usize) !void {
         var rec: [record.RECORD]u8 = undefined;
@@ -197,6 +202,64 @@ test "a long epoch's requests: torn from the end, and done out of order" {
         try expectEqual(4, res.request_subsets);
         try expectEqual(2 * (2 + 15), res.torn_requests);
     }
+}
+
+test "a write with Force Unit Access is read after its request, and nowhere else" {
+    var hex: [2 * replay.BLOCK]u8 = undefined;
+    const block: [replay.BLOCK]u8 = @splat(3);
+    _ = std.fmt.bufPrint(&hex, "{x}", .{&block}) catch unreachable;
+    const a = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(a);
+    try text.appendSlice(a, "MYOS_REC BEGIN\nMYOS_REC R 1\nMYOS_REC W 4 ");
+    try text.appendSlice(a, &hex);
+    try text.appendSlice(a, "\nMYOS_REC D\nMYOS_REC END\n");
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const events = try replay.parse(arena.allocator(), text.items);
+    try expectEqual(2, events.len);
+    try expect(events[1] == .durable);
+    // Not after a flush, nor first, nor inside a request.
+    try std.testing.expectError(error.BadLine, replay.parse(arena.allocator(), "MYOS_REC BEGIN\nMYOS_REC D\n"));
+    try std.testing.expectError(error.BadLine, replay.parse(arena.allocator(), "MYOS_REC BEGIN\nMYOS_REC F\nMYOS_REC D\n"));
+    try std.testing.expectError(error.BadLine, replay.parse(arena.allocator(), "MYOS_REC BEGIN\nMYOS_REC R 2\nMYOS_REC D\n"));
+}
+
+/// The states `checkFua` saw, by where block 50 was.
+var fua_seen: [4]usize = @splat(0);
+
+/// Counts the states by what block 50 (the write with Force Unit Access)
+/// is in the durable image and in the state: [durable 0, state 0],
+/// [durable 0, state 9], [durable 9, state 0], [durable 9, state 9].
+fn checkFua(_: *anyopaque, state: []const u8, durable: []const u8) bool {
+    const d: usize = @intFromBool(durable[50 * replay.BLOCK] == 9);
+    const s: usize = @intFromBool(state[50 * replay.BLOCK] == 9);
+    fua_seen[2 * d + s] += 1;
+    // Once durable, it is in every state.
+    return d == 0 or s == 1;
+}
+
+test "a write with Force Unit Access is durable once done, and the writes before it not flushed stay in question" {
+    var r: Run = .{};
+    defer r.deinit();
+    const x: [replay.BLOCK]u8 = @splat(1);
+    const w: [replay.BLOCK]u8 = @splat(9);
+    try r.write(10, &x); // not flushed
+    try r.write(50, &w);
+    try r.durable();
+    try r.write(11, &x);
+    fua_seen = @splat(0);
+    const image = try std.testing.allocator.alloc(u8, BLOCKS * replay.BLOCK);
+    defer std.testing.allocator.free(image);
+    @memset(image, 0);
+    var dummy: u8 = 0;
+    const res = try replay.explore(std.testing.allocator, image, r.events.items, &dummy, checkFua);
+    // Up to its end: block 10 and it, there or not (4). After: it is
+    // there, and blocks 10 and 11 there or not (4).
+    try expectEqual(2, res.epochs);
+    try expectEqual(8, res.states);
+    try expectEqual(0, res.failures);
+    try expectEqual([4]usize{ 2, 2, 0, 4 }, fua_seen);
 }
 
 test "every subset of a short epoch is tried" {

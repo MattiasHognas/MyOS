@@ -52,6 +52,9 @@ pub const Disk = struct {
     on_flush: ?*Crash = null,
     writes: usize = 0,
     flushes: usize = 0,
+    /// It writes with Force Unit Access (`Ops.write_fua`): such writes.
+    fua: bool = false,
+    fua_writes: usize = 0,
     /// Requests the block layer refused (outside the device): the volume
     /// must never make one.
     refused: usize = 0,
@@ -80,10 +83,28 @@ pub const Disk = struct {
     }
 
     pub fn device(d: *Disk) block.Device {
-        return .{ .name = "disk", .block_size = d.sector, .blocks = d.bytes.len / d.sector, .ctx = d, .ops = &ops };
+        return .{ .name = "disk", .block_size = d.sector, .blocks = d.bytes.len / d.sector, .ctx = d, .ops = if (d.fua) &fua_ops else &ops };
     }
 
     const ops: block.Ops = .{ .read = read, .write = write, .flush = flush };
+    const fua_ops: block.Ops = .{ .read = read, .write = write, .flush = flush, .write_fua = writeFua };
+
+    /// A write with Force Unit Access: until it returns, a crash finds it
+    /// there or not (or torn), with any of the writes since the last
+    /// flush; once it has, it is there, and the others still in question.
+    fn writeFua(ctx: *anyopaque, lba: u64, count: u32, data: []const u8) block.Error!void {
+        const d: *Disk = @ptrCast(@alignCast(ctx));
+        try write(ctx, lba, count, data);
+        d.fua_writes += 1;
+        if (!d.recording) {
+            @memcpy(d.base[@intCast(lba * d.sector)..][0..data.len], data);
+            return;
+        }
+        if (d.on_flush) |c| c.atFlush(d);
+        const w = d.pending.pop().?;
+        defer gpa.free(w.data);
+        @memcpy(d.base[@intCast(w.lba * d.sector)..][0..w.data.len], w.data);
+    }
 
     fn read(ctx: *anyopaque, lba: u64, count: u32, buf: []u8) block.Error!void {
         const d: *Disk = @ptrCast(@alignCast(ctx));
@@ -1150,8 +1171,14 @@ fn randomRun(seed: u64, size: usize, sector: u32, ops: usize, crash: bool) !void
 /// `randomRun`; returns how many of each of the layer's operations
 /// succeeded (`Run.done`).
 fn randomRunWith(seed: u64, size: usize, sector: u32, ops: usize, crash: bool, layers: bool) ![5]usize {
+    return randomRunOn(seed, size, sector, ops, crash, layers, false);
+}
+
+/// `randomRunWith`, on a disk that writes with Force Unit Access if `fua`.
+fn randomRunOn(seed: u64, size: usize, sector: u32, ops: usize, crash: bool, layers: bool, fua: bool) ![5]usize {
     const d = try Disk.init(size, sector);
     defer d.deinit();
+    d.fua = fua;
     var r: Run = .{
         .rng = .init(seed),
         .v = try makeOn(d),
@@ -1303,6 +1330,33 @@ test "myfs: random operations on a small volume, often full (seed 99, 600 operat
 
 test "myfs: every crash state of every commit is the last commit or the new one (seeds 11 to 13, 120 operations each)" {
     for (11..14) |seed| try randomRun(seed, 1 << 20, 512, 120, true);
+}
+
+test "myfs: on a disk with Force Unit Access, a commit is one flush and the superblock written with it, and every crash state is still the last commit or the new one (seeds 41 to 43, 120 operations each)" {
+    for (41..44) |seed| _ = try randomRunOn(seed, 1 << 20, 512, 120, true, seed == 43, true);
+    // One commit counted: its tree, a flush, its superblock with Force
+    // Unit Access, and no second flush.
+    const d = try Disk.init(1 << 20, 512);
+    defer d.deinit();
+    d.fua = true;
+    const v = try makeOn(d);
+    defer v.close();
+    _ = try v.mkdir(ROOT, "a", 0o755, 0, 0);
+    const flushes = d.flushes;
+    const fua = d.fua_writes;
+    try v.commit();
+    try expectEqual(flushes + 1, d.flushes);
+    try expectEqual(fua + 1, d.fua_writes);
+    // Without it: two flushes, as before.
+    const p = try Disk.init(1 << 20, 512);
+    defer p.deinit();
+    const w = try makeOn(p);
+    defer w.close();
+    _ = try w.mkdir(ROOT, "a", 0o755, 0, 0);
+    const before = p.flushes;
+    try w.commit();
+    try expectEqual(before + 2, p.flushes);
+    try expectEqual(0, p.fua_writes);
 }
 
 test "myfs: whiteouts, opaque directories and files with no name among random operations match the model, across commits and reopens (seeds 31 to 34, 400 operations each)" {

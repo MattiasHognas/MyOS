@@ -299,7 +299,7 @@ pub const Cached = struct {
     /// parallel read such blocks through `quietDevice` instead.
     quiet: bool = false,
 
-    const dev_ops: blk.Ops = .{ .read = devRead, .write = devWrite, .flush = devFlush };
+    const dev_ops: blk.Ops = .{ .read = devRead, .write = devWrite, .flush = devFlush, .write_fua = devWriteFua };
     const read_only_ops: blk.Ops = .{ .read = devRead, .flush = devFlush };
     const quiet_ops: blk.Ops = .{ .read = devReadQuiet, .flush = devFlush };
 
@@ -347,6 +347,21 @@ pub const Cached = struct {
         const c = of(ctx);
         const n = pagecache.write(c.obj, lba * c.inner.block_size, data) catch return error.Io;
         if (n != data.len) return error.Io;
+    }
+
+    /// Into the cache's pages, and on the medium when it returns: the
+    /// cache's `syncDurable`, whose writes have Force Unit Access where
+    /// the disk has it, and which flushes only for pages written back
+    /// without it since the last flush. A filesystem's commit block,
+    /// written after a flush of what it points to: one request where a
+    /// write and a `flush` would be two, and two waits for the disk's
+    /// cache. Anything else written and not yet written back goes with
+    /// it (none, in a commit: a filesystem's writer is alone then).
+    fn devWriteFua(ctx: *anyopaque, lba: u64, _: u32, data: []const u8) blk.Error!void {
+        const c = of(ctx);
+        const n = pagecache.write(c.obj, lba * c.inner.block_size, data) catch return error.Io;
+        if (n != data.len) return error.Io;
+        pagecache.syncDurable(c.obj) catch return error.Io;
     }
 
     /// Everything written before is on the medium: the cache's `sync`,

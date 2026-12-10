@@ -305,7 +305,7 @@ after the tables are the history, oldest first within each part.
 | `rand_write` | 0.97 | 1.4 | – |
 | `create` | 1.5 | 12.7 | FS-2 |
 | `unlink` | 1.05 | 4.0 | FS-2 |
-| `fsync_append` | 1.65 | 0.86 | FS-7 |
+| `fsync_append` (2026-12-09, c2719cf and FS-7) | 1.05 | 0.59 | – |
 
 EROFS on both: `erofs_lookup` 3.2 and 8.7 (FS-15), `erofs_seq_read_cold`
 2.6 and 2.5 (FS-17, FS-39), `erofs_tree_walk` 7.5 (FS-55). FAT32
@@ -1088,6 +1088,56 @@ walk from the peer's counter in place of a random port):
   µs before, 7.8–8.0 after). `http_aspnet` 8458–8873 / 10942–12082 /
   13844–14290 before, 8096–8480 / 11434–11986 / 13496–14217 after.
 
+**After myfs's superblock written with Force Unit Access** (2026-12-09,
+FS-7; on c2719cf, against the same tree before it; `--only native` and
+`--only overlay`, three runs each side, the first of the native ones
+with Linux; medians of the three, ns a call). Where the time was: in
+QEMU's trace of the NVMe commands (`-trace pci_nvme_io_cmd`), an `fsync`
+on myfs was write, write, flush, write, flush, and the flushes (the host's
+`fdatasync` of the image) were most of it; ext4's is its data and journal
+written, one flush, and its commit block written with FUA. myfs's
+superblock is now written with FUA in place of its second flush
+(`docs/filesystem.md`, "Committing and recovering").
+- `native_fsync_append` 1150/1169/1202 µs → 725/744/789 µs with 1/2/4
+  copies (spread 1135–1161 → 721–732 with 1); Linux's 699/1268/1340 in
+  the same run: 1.05, 0.59 and 0.59 times (1.72, 0.95, 0.90 before).
+- Nothing else is changed beyond its runs' spread: `native_create`
+  4016/29987/48495 → 3939/28853/49281, `native_unlink` 2399/5204/12866 →
+  2412/5238/12903, `native_seq_write` 61884/71055/155548 →
+  52612/69670/152838, `native_rand_write` 5145/14645/32463 →
+  5036/14217/32190, `native_rand_write_cold` 21756 → 20950, the reads
+  from the disk within 1%, the cached ones within their spread
+  (`native_seq_read` 1361/1576/1893 → 1483/1687/1540, ranges
+  1284–1425/1538–1592/1542–1981 → 1337–1548/1469–1705/1493–1969);
+  `overlay_create` 6213/18178/42077 → 6184/17619/40511, `overlay_unlink`
+  3754/7584/17282 → 3784/7394/17459, `overlay_lookup` 1505/1099/2109 →
+  1496/1101/2113, `overlay_tree_walk` 1716 → 1737. `native_stat`
+  408/428/500 → 435/446/516, `native_lookup` with one copy 597 → 643 and
+  `overlay_stat` 439/455/520 → 455/467/531 were slower in these runs, by
+  more than their spread, on a path that touches nothing of this; run
+  again alone on both trees one after the other (`--only stat`, `--only
+  lookup`, twice each): `native_stat` 424/422/472 and 420/421/469 before,
+  429/447/485 and 436/441/483 after, `overlay_stat` 446/446/491 and
+  439/448/496 → 456/470/502 and 452/460/505, `native_lookup` 620/468/478
+  and 606/468/545 → 618/484/505 and 633/485/492, `overlay_lookup` and
+  `native_lookup_cold` as before. So 1 to 6% on a `stat`, which runs none
+  of the code changed: where the kernel's code lies, not what it does.
+- The install (the userland scenario's `userland install debian`, its
+  session cut to one plain install, a ReleaseSafe test kernel, two boots
+  that install a side, the image on the host's btrfs): dpkg's part 6.95
+  and 7.01 s → 5.11–5.52 s, the unpacking 0.74 s as before. The same 69
+  packages installed by the same `userland` program over ext4 on Linux
+  7.3.8, in the same QEMU (q35, KVM, 2 CPUs, NVMe with QEMU's default
+  cache, the image on the same btrfs): unpacked in 0.31 s, dpkg 2.50–2.54
+  s. So 2.0 to 2.2 times Linux's (2.8 before). Of myfs's 5.8 s between
+  the first and the last flush of the install, 2.1 s are flushes less than
+  1 ms apart (dpkg's `fsync`s one after another, 0.8 ms each), 2.7 s gaps
+  of 5 ms and more (Linux's: 0.8 s; the image on tmpfs there): processes
+  started and run (1812 `execve`s at 0.22 ms; of 138 `vfork`s one was
+  timed, 11 ms, which is its child's `execve`), not `fsync`; `rename`
+  0.37 ms, `link` 0.23, `unlink` 0.15, `rmdir` 0.11 on average in the
+  run (`/proc/syscalls`, which times one call in 64), a task (FS-102).
+
 **What is left** (every gap above 1.5 times is a task in the roadmap;
 the profiles are in `storage-ea27d6a-profile.txt`):
 - **A cached read took the page cache's one lock twice a page** (done
@@ -1142,9 +1192,10 @@ the profiles are in `storage-ea27d6a-profile.txt`):
   side is a task of the I/O core). `native_create`'s profile is 63%
   idle. Its tail is smaller: 10.2–10.7 µs on average against a 99th
   percentile of 9.9–10.0 µs (97 µs and 22 µs before).
-- **`fsync`** (`native_fsync_append` 1.7 times, 1.5 with 4 copies;
-  `vfat_fsync_append` 1.75, 1.4–1.5 with 4): not profiled again; on
-  2026-11-30 the time was the disk's.
+- **`fsync`** (done 2026-12-09 for myfs: its superblock written with
+  FUA, above; `native_fsync_append` 1.05 times ext4's, 0.6 with 2 and 4
+  copies) (`vfat_fsync_append` 1.75, 1.4–1.5 with 4): on 2026-11-30 the
+  time was the disk's.
 - **EROFS from the disk in sequence** (`erofs_seq_read_cold` 4.1–4.3
   times, 63 µs against 15 µs, where myfs is 1.33): EROFS has no
   read-ahead by file (`filemap.Fs.ahead`, which myfs and FAT32 have),

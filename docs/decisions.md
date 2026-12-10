@@ -645,6 +645,23 @@ A decision that is changed is changed here too, with the date and why.
   up, by its slot in the mount table), a volume on a disk too, where
   Linux gives the disk's number: one rule for every filesystem, and
   `/proc/mounts` names the disk.
+- **myfs's superblock written with Force Unit Access, not a log for
+  `fsync`** (2026-12-09, FS-7). A commit was tree, flush, superblock,
+  flush: two waits for the disk's cache an `fsync`, where ext4 has one
+  and a commit block written with FUA. Now the superblock is written
+  with FUA where the device has it (NVMe always can), which is the
+  second flush's whole work, since nothing else is written after the
+  first: `native_fsync_append` 1.14 → 0.72 ms, with ext4's 0.67-0.74.
+  Nothing on the disk changed, so nothing is to be read differently,
+  and a disk without FUA keeps the flush. Not done instead: a log of
+  `fsync`s (btrfs's log tree, ZFS's intent log), which would make a
+  commit of one file smaller but is a second recovery path, and would
+  have to keep the order of a `rename` after the writes before it that
+  whole commits keep for free; group commit, since with 2 and 4 threads
+  myfs's `fsync` was already ahead of ext4's (0.95, 0.90 times), its
+  commits taking turns at the volume's lock join what came in meanwhile.
+  The block layer says what a FUA write promises (this write, nothing
+  before it), and the crash replay checks it so (a `D` in the record).
 
 ## Network
 

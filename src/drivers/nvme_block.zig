@@ -1,5 +1,6 @@
 //! The NVMe disk as a block device (`kernel/block/device.zig`): a thin
-//! adapter over `nvme.read`, `nvme.write` and `nvme.flush`.
+//! adapter over `nvme.read`, `nvme.write` (with Force Unit Access too:
+//! `nvme.writeFua`) and `nvme.flush`.
 //!
 //! The driver moves at most `nvme.max_blocks` blocks per command (the
 //! controller's MDTS), so the adapter cuts a larger request into commands
@@ -14,7 +15,7 @@ const std = @import("std");
 const nvme = @import("nvme.zig");
 const blk = @import("../kernel/block/device.zig");
 
-const ops: blk.Ops = .{ .read = read, .write = write, .flush = flush, .read_pages = readPages, .write_pages = writePages, .start_pages = startPages };
+const ops: blk.Ops = .{ .read = read, .write = write, .flush = flush, .read_pages = readPages, .write_pages = writePages, .start_pages = startPages, .write_fua = writeFua, .write_pages_fua = writePagesFua };
 
 /// There is one disk, and its state is the driver's: the device's context
 /// points here only because it must point somewhere.
@@ -52,11 +53,21 @@ fn read(_: *anyopaque, lba: u64, count: u32, buf: []u8) blk.Error!void {
 }
 
 fn write(_: *anyopaque, lba: u64, count: u32, data: []const u8) blk.Error!void {
+    return writeWith(nvme.write, lba, count, data);
+}
+
+/// With Force Unit Access (`nvme.writeFua`): each command on the medium
+/// when it ends, so the whole when the last has.
+fn writeFua(_: *anyopaque, lba: u64, count: u32, data: []const u8) blk.Error!void {
+    return writeWith(nvme.writeFua, lba, count, data);
+}
+
+fn writeWith(comptime f: fn (u64, u32, []const u8) nvme.Error!void, lba: u64, count: u32, data: []const u8) blk.Error!void {
     var done: u32 = 0;
     while (done < count) {
         const n = @min(count - done, nvme.max_blocks);
         const at = @as(usize, done) * nvme.sector_size;
-        nvme.write(lba + done, n, data[at..][0 .. @as(usize, n) * nvme.sector_size]) catch |e| return toBlockError(e);
+        f(lba + done, n, data[at..][0 .. @as(usize, n) * nvme.sector_size]) catch |e| return toBlockError(e);
         done += n;
     }
 }
@@ -81,13 +92,21 @@ fn readPages(_: *anyopaque, lba: u64, count: u32, pages: []const *blk.Page) blk.
 }
 
 fn writePages(_: *anyopaque, lba: u64, count: u32, pages: []const *const blk.Page) blk.Error!void {
+    return writePagesWith(nvme.writePages, lba, count, pages);
+}
+
+fn writePagesFua(_: *anyopaque, lba: u64, count: u32, pages: []const *const blk.Page) blk.Error!void {
+    return writePagesWith(nvme.writePagesFua, lba, count, pages);
+}
+
+fn writePagesWith(comptime f: fn (u64, u32, []const *const blk.Page) nvme.Error!void, lba: u64, count: u32, pages: []const *const blk.Page) blk.Error!void {
     const piece = pagePiece();
     var done: u32 = 0;
     while (done < count) {
         const n = @min(count - done, piece);
         const first: usize = @intCast(@as(u64, done) * nvme.sector_size / blk.PAGE);
         const k: usize = @intCast(std.math.divCeil(u64, @as(u64, n) * nvme.sector_size, blk.PAGE) catch unreachable);
-        nvme.writePages(lba + done, n, pages[first..][0..k]) catch |e| return toBlockError(e);
+        f(lba + done, n, pages[first..][0..k]) catch |e| return toBlockError(e);
         done += n;
     }
 }

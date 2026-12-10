@@ -1435,11 +1435,32 @@ const RunDisk = struct {
     events: u64 = 0,
     last_write: u64 = 0,
     last_flush: u64 = 0,
+    /// It writes with Force Unit Access (`Device.hasFua`): such writes, and
+    /// the last of them.
+    fua: bool = false,
+    fua_requests: usize = 0,
+    last_fua: u64 = 0,
 
     const ops: block.device.Ops = .{ .read = read, .write = write, .flush = flush, .read_pages = readPages, .write_pages = writePages };
+    const fua_ops: block.device.Ops = .{ .read = read, .write = write, .flush = flush, .read_pages = readPages, .write_pages = writePages, .write_fua = writeFua, .write_pages_fua = writePagesFua };
 
     fn device(d: *RunDisk) block.Device {
-        return .{ .name = "runs", .block_size = 512, .blocks = d.bytes.len / 512, .ctx = d, .ops = &ops };
+        return .{ .name = "runs", .block_size = 512, .blocks = d.bytes.len / 512, .ctx = d, .ops = if (d.fua) &fua_ops else &ops };
+    }
+
+    fn writeFua(ctx: *anyopaque, lba: u64, count: u32, data: []const u8) block.Error!void {
+        const d = of(ctx);
+        try write(ctx, lba, count, data);
+        d.fua_requests += 1;
+        d.last_fua = d.events;
+    }
+
+    fn writePagesFua(ctx: *anyopaque, lba: u64, count: u32, pages: []const *const block.device.Page) block.Error!void {
+        const d = of(ctx);
+        try writePages(ctx, lba, count, pages);
+        d.write_requests -= 1; // counted as one with Force Unit Access
+        d.fua_requests += 1;
+        d.last_fua = d.events;
     }
 
     fn of(ctx: *anyopaque) *RunDisk {
@@ -1575,6 +1596,60 @@ test "sync writes neighbours as one request, at most MAX_RUN pages, then flushes
     try s.c.sync(&s.o);
     try expectEqual(2, s.disk.write_requests);
     try expectEqual(@as(usize, 0), s.c.counts.dirty);
+}
+
+test "a durable sync writes with Force Unit Access and flushes only for what was written back without it" {
+    for ([_]bool{ false, true }) |threads| {
+        var s: RunSetup = undefined;
+        try s.init(64, 64, threads);
+        defer s.deinit();
+        s.disk.fua = true;
+        s.dev = s.disk.device();
+        try expect(s.dev.hasFua());
+        s.o.backing = s.db.backing();
+        var page: [PAGE]u8 = undefined;
+        pattern(&page, 6);
+        // A commit's body, then its last block: a flush, then one write
+        // with Force Unit Access and no flush after it.
+        for (4..8) |p| _ = try s.c.write(&s.o, p * PAGE, &page);
+        try s.c.sync(&s.o);
+        try expectEqual(1, s.disk.flushes);
+        try expectEqual(0, s.disk.fua_requests);
+        pattern(&page, 7);
+        _ = try s.c.write(&s.o, 1 * PAGE, &page);
+        try s.c.syncDurable(&s.o);
+        try expectEqual(1, s.disk.flushes);
+        try expectEqual(1, s.disk.fua_requests);
+        try expect(s.disk.last_fua > s.disk.last_flush);
+        try expectEqualSlices(u8, &page, s.disk.bytes[PAGE..][0..PAGE]);
+        try expectEqual(pc.State.clean, s.c.stateOf(&s.o, 1).?);
+        // Nothing dirty: nothing written, nothing flushed.
+        try s.c.syncDurable(&s.o);
+        try expectEqual(1, s.disk.flushes);
+        try expectEqual(1, s.disk.fua_requests);
+        // A page written back without it (the write-back thread's pass)
+        // is not on the medium: the durable sync flushes for it.
+        s.c.limits.expire_ticks = 10;
+        _ = try s.c.write(&s.o, 20 * PAGE, &page);
+        s.c.env.now_ticks += 100;
+        try expectEqual(1, s.c.writebackPass());
+        try s.c.syncDurable(&s.o);
+        try expectEqual(2, s.disk.flushes);
+        try expectEqual(1, s.disk.fua_requests);
+        try expect(s.c.consistent());
+    }
+    // A disk without it: the same call writes and flushes.
+    var s: RunSetup = undefined;
+    try s.init(16, 16, false);
+    defer s.deinit();
+    try expect(!s.dev.hasFua());
+    var page: [PAGE]u8 = undefined;
+    pattern(&page, 8);
+    _ = try s.c.write(&s.o, 0, &page);
+    try s.c.syncDurable(&s.o);
+    try expectEqual(1, s.disk.write_requests);
+    try expectEqual(1, s.disk.flushes);
+    try expect(s.disk.last_flush > s.disk.last_write);
 }
 
 test "a request that fails is written again a page at a time: only the bad page fails" {
