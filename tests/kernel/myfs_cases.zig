@@ -665,6 +665,12 @@ noinline fn roomAtCloseOf(how: Held) u32 {
 /// (shortened for the test), and at once when much is waiting
 /// (`much_blocks`, lowered).
 pub fn committer() u32 {
+    // Mounted once first, so that the threads the first mount of all
+    // starts (the committer's) are not counted as this case's, run alone.
+    if (!openDisk(8)) return 1;
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return 2;
+    myfsfs.unmount("/mnt") catch return 2;
+    closeDisk();
     const before = helpers.footprint();
     if (!openDisk(8)) return 1;
     defer closeDisk();
@@ -674,9 +680,14 @@ pub fn committer() u32 {
         myfsfs.commit_ticks = ticks;
         myfsfs.much_blocks = much;
     }
-    myfsfs.setCommitTicks(20); // 20 ticks, from now
-    timer.sleepTicks(1);
     myfsfs.mountDevice(&dev, "/mnt", false) catch return 2;
+    // 20 ticks from the next change, which is this case's own write: a
+    // round of the committer run and waited for first (the mount's
+    // changes, and a wait begun with the time there was before). The
+    // commit's timer ran from before the mount, and "not before 10 ticks
+    // after the write" then assumed the mount and the write took less
+    // than 10 ticks.
+    myfsfs.quietCommitter(20);
     const r = committerMounted();
     myfsfs.unmount("/mnt") catch {};
     if (r != 0) return r;
@@ -869,13 +880,16 @@ fn fsyncsOfDpkg() u32 {
 fn committerMounted() u32 {
     const c0 = myfsfs.commitsOf("/mnt") orelse return 3;
     const flushes = disk.flushes.load(.monotonic);
+    const t0 = timer.now();
     if (!put("/mnt/a", "by the timer")) return 4;
     var waited: usize = 0;
     while ((myfsfs.commitsOf("/mnt") orelse return 5).commits == c0.commits) : (waited += 1) {
         if (waited > 300) return 6;
         timer.sleepTicks(1);
     }
-    if (waited < 10) return 7; // not before its time
+    // Not before its time: 20 ticks from the write's change, by the
+    // clock. (The loop's count of sleeps is not time.)
+    if (timer.now() - t0 < 20) return 7;
     if (disk.flushes.load(.monotonic) < flushes + 2) return 8; // tree, flush, superblock, flush
     // Much waiting: at once, long before the timer.
     myfsfs.commit_ticks = 100 * timer.HZ;

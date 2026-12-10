@@ -763,7 +763,13 @@ fn pollForWork(c: *percpu.PerCpu) bool {
         std.atomic.spinLoopHint();
     }
     @atomicStore(bool, &c.polling, false, .seq_cst);
-    return workMayBeThere(c, me);
+    const found = workMayBeThere(c, me);
+    // Found in the last look: its waker may have seen it no longer
+    // polling, and sent an interrupt it then does not halt for (counted
+    // for the tests: a virtual CPU the host holds up while it polls runs
+    // out of its time at once).
+    if (found) c.late_finds += 1;
+    return found;
 }
 
 fn workMayBeThere(c: *percpu.PerCpu, me: *Thread) bool {

@@ -1400,7 +1400,7 @@ test "the link back: what waits to be sent again goes now, with the backoff and 
     // The link back: the timer is due now, not at `due`. What goes is the
     // first unacknowledged segment, counted as one more try, the backoff
     // doubled as by any timeout.
-    a.linkUp(n.now);
+    try expect(a.linkUp(n.now));
     try expectEqual(n.now, a.nextDeadline().?);
     try expectEqual(@as(usize, 1), try dataSent(&n, &sent));
     try expect(sent[0][0] == una);
@@ -1415,7 +1415,7 @@ test "the link back: what waits to be sent again goes now, with the backoff and 
     var m: Net = .{ .a = &idle, .b = &idle_b };
     try handshake(&m, 1, 2);
     const before = idle.nextDeadline();
-    idle.linkUp(m.now);
+    try expect(!idle.linkUp(m.now));
     try expectEqual(before, idle.nextDeadline());
 }
 

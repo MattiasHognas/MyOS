@@ -44,35 +44,49 @@ pub fn main() noreturn {
     }
     expect(moved, 2);
 
-    // Sleeps: as long as asked at least; at most a tick (10 ms) and a
-    // little more over for whole ticks, a few ms for short ones (the
-    // emulator is slow, and other programs run meanwhile).
+    // Sleeps: as long as asked, every one; and not rounded up: at most a
+    // tick (10 ms) and a little more over for whole ticks, a few ms for
+    // short ones (the emulator is slow, and other programs run
+    // meanwhile). Rounding up is the kernel's and makes every sleep
+    // longer; a virtual CPU the host holds up makes one now and then
+    // longer by any amount. So the bound is on the shortest of five, and
+    // on the median of the short ones, not on each.
     for ([_]u64{ 30_000_000, 15_000_000 }) |ask| {
-        const t0 = now(M);
-        sleepNs(ask);
-        const took = now(M) - t0;
-        expect(took >= ask, 3);
-        expect(took < ask + 25_000_000, 4);
+        var shortest: u64 = std.math.maxInt(u64);
+        for (0..5) |_| {
+            const t0 = now(M);
+            sleepNs(ask);
+            const took = now(M) - t0;
+            expect(took >= ask, 3);
+            shortest = @min(shortest, took);
+        }
+        expect(shortest < ask + 25_000_000, 4);
     }
-    var worst_short: u64 = 0;
-    for (0..20) |_| {
+    var shorts: [21]u64 = undefined;
+    for (&shorts) |*s| {
         const t0 = now(M);
         sleepNs(500_000);
         const took = now(M) - t0;
         expect(took >= 500_000, 5);
-        worst_short = @max(worst_short, took);
+        s.* = took;
     }
-    expect(worst_short < 8_000_000, 6); // not rounded up to a tick or two
+    std.mem.sort(u64, &shorts, {}, std.sort.asc(u64));
+    expect(shorts[shorts.len / 2] < 8_000_000, 6); // not rounded up to a tick or two
 
     // The wall clock: a date after the code was written, and moving with
     // the monotonic one.
+    // (Each reading of it between two of the monotonic clock: how far
+    // apart the two clocks' readings can be is known, however long the
+    // host held this CPU up between them.)
+    const m0a = now(M);
     const r0 = now(abi.CLOCK.REALTIME);
+    const m0b = now(M);
     expect(r0 / 1_000_000_000 > 1_767_225_600, 7); // after 2026-01-01
-    const m0 = now(M);
     sleepNs(20_000_000);
+    const m1a = now(M);
     const dr = now(abi.CLOCK.REALTIME) - r0;
-    const dm = now(M) - m0;
-    expect(dr + 2_000_000 > dm and dm + 2_000_000 > dr, 8);
+    const m1b = now(M);
+    expect(dr + 2_000_000 > m1a - m0b and m1b - m0a + 2_000_000 > dr, 8);
     var tv: [2]i64 = undefined;
     expect(lib.syscall(Sys.gettimeofday, @intFromPtr(&tv), 0, 0) == 0 and @as(u64, @intCast(tv[0])) >= r0 / 1_000_000_000, 9);
     // How fine the clocks are (`clock_getres`; `wget` asks at its start):
