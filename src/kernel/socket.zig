@@ -385,6 +385,7 @@ fn errno(e: stack.TcpError) E {
         error.NoDevice, error.NoRoute => .NETUNREACH,
         error.OutOfMemory, error.TooMany => .NOMEM,
         error.PortTaken => .ADDRINUSE,
+        error.NoPorts => .ADDRNOTAVAIL,
         error.Refused => .CONNREFUSED,
         error.Reset => .CONNRESET,
         error.TimedOut => .TIMEDOUT,

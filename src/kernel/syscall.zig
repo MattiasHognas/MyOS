@@ -218,7 +218,7 @@ const Path = struct {
                 starts = inside and (!is_shown or kview.viewmoves.sameMove(v.?.moves, text, plain));
             } else |_| {}
             const gone = vfs.dirs.isGone(d);
-            const start: vfs.From = .of(d, text.len);
+            const start: vfs.From = .of(d, text.len, s);
             if (!vfs.dirs.still(s)) continue;
             w.relative = true;
             w.shown = is_shown;
@@ -416,7 +416,7 @@ const Path = struct {
         /// (`from`; its `id` 0: at the root).
         relative: bool = false,
         seen: u64 = 0,
-        from: vfs.From = .{ .slot = 0, .instance = 0, .id = 0, .handle = 0, .len = 0 },
+        from: vfs.From = .{ .slot = 0, .instance = 0, .id = 0, .handle = 0, .len = 0, .seen = 0 },
         /// The walk stops at a link that leads to an object (`vfs.walk`).
         objects: bool = false,
         /// The path is that of a held directory that was removed, itself,

@@ -1605,6 +1605,31 @@ test "I/O threads: a page being read is nobody's until it is whole" {
     try s.c.sync(&s.o);
 }
 
+test "I/O threads: read-ahead is counted as asked of its object when it starts and as read when it ends; a read of what is cached asks nothing" {
+    var s: RunSetup = undefined;
+    try s.init(64, 64, true);
+    defer s.deinit();
+    var buf: [PAGE]u8 = undefined;
+    try s.readTwo(10);
+    try expect(s.c.env.queued != 0);
+    // The window is asked for, not read yet.
+    const asked = s.o.asked;
+    try expectEqual(2 + s.c.counts.readahead_pages, asked);
+    try expect(s.c.counts.reads < asked);
+    // It ends later, with nobody reading: read now, nothing more asked.
+    s.c.env.drain();
+    try expectEqual(asked, s.c.counts.reads);
+    try expectEqual(asked, s.o.asked);
+    // What is cached, read again: nothing asked, nothing read.
+    _ = try s.c.read(&s.o, 10 * PAGE, &buf);
+    _ = try s.c.read(&s.o, 11 * PAGE, &buf);
+    try expectEqual(asked, s.o.asked);
+    // A page it has not: asked for once.
+    _ = try s.c.readPlain(&s.o, 40 * PAGE, &buf);
+    try expectEqual(asked + 1, s.o.asked);
+    s.c.env.drain();
+}
+
 test "I/O threads: read-ahead that fails is dropped; the reader reads again and sees its own error" {
     var s: RunSetup = undefined;
     try s.init(64, 64, true);

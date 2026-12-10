@@ -1830,7 +1830,22 @@ const Walk = struct {
     /// Where a walk of a path at or below a held directory starts: at
     /// that directory (`from`), in its mount, with no name above it
     /// looked at. False if its mount is no longer that one, or it has no
-    /// place to start at (the walk begins at the root then, `begin`).
+    /// place to start at, or a directory was renamed or removed since its
+    /// path was read (the walk begins at the root then, `begin`).
+    ///
+    /// (That last look comes after `enter` noted the mount's change
+    /// count. The path walked is the text read then, and what the walk
+    /// does not find in the cache it asks the filesystem by that text,
+    /// keeping the answer under the directory's id, which a rename does
+    /// not change, if no change of a name began in the mount since
+    /// `enter`. A rename that ended before `enter` is not seen by that
+    /// count, and the text may be the path the directory had before it:
+    /// what is there now, or nothing, would be kept as the directory's
+    /// own name. Such a rename moved `dirs`' count before it ended
+    /// (`dirs.moved` comes before `endChange`), and one that had not
+    /// ended by `enter` is seen by the mount's count. From the root,
+    /// every name of the text is looked up by the name before it: what
+    /// is kept is right for the text, whatever it is.)
     noinline fn beginFrom(st: *Walk, from: *const From) bool {
         if (from.id == 0 or from.instance == 0) return false;
         const p = pinAs(&slots[from.slot], from.instance) orelse return false;
@@ -1840,6 +1855,10 @@ const Walk = struct {
         st.dropped = droppedNow() orelse 0;
         const mount_path = p.mount().path;
         st.enter(p.slot, p.stripe, if (mount_path.len == 1) 0 else mount_path.len);
+        if (!dirs.still(from.seen)) {
+            st.leave();
+            return false;
+        }
         // Not the mount's own directory: the one held.
         st.parent = from.id;
         st.w.handle = from.handle;
@@ -2984,13 +3003,17 @@ pub const From = struct {
     /// The filesystem's handle of the directory.
     handle: u64,
     len: usize,
+    /// The count of `dirs` the directory's path was read at
+    /// (`dirs.seen`): the walk starts at the directory only if no
+    /// directory was renamed or removed since (`Walk.beginFrom`).
+    seen: u64,
 
-    /// A walk from the held directory `d`, whose path is the first `len`
-    /// bytes of the path walked. (Its place never changes: read with
-    /// nothing held but the object.)
-    pub fn of(d: *const Dir, len: usize) From {
+    /// A walk from the held directory `d`, whose path, read at the count
+    /// `seen`, is the first `len` bytes of the path walked. (Its place
+    /// never changes: read with nothing held but the object.)
+    pub fn of(d: *const Dir, len: usize, seen: u64) From {
         const p = &d.place;
-        return .{ .slot = p.slot, .instance = p.instance, .id = p.id, .handle = p.handle, .len = len };
+        return .{ .slot = p.slot, .instance = p.instance, .id = p.id, .handle = p.handle, .len = len, .seen = seen };
     }
 };
 

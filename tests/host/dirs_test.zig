@@ -360,9 +360,15 @@ var walk_scratch: [2048]u8 = undefined;
 
 /// `rest` walked from the held directory `d`, which is at `base` now.
 fn walkFrom(d: *const dirs.Dir, base: []const u8, rest: []const u8, w: *vfs.Walked) ![]const u8 {
+    return walkRead(d, base, dirs.seen(), rest, w);
+}
+
+/// `walkFrom` by the path `base` of `d` as it was read at the count `seen`
+/// (`dirs.seen`): a reader that read it before a rename.
+fn walkRead(d: *const dirs.Dir, base: []const u8, seen: u64, rest: []const u8, w: *vfs.Walked) ![]const u8 {
     var buf: [1024]u8 = undefined;
     const path = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ if (base.len == 1) "" else base, rest });
-    const from: vfs.From = .of(d, base.len);
+    const from: vfs.From = .of(d, base.len, seen);
     return vfs.walk(&walk_out, &walk_scratch, path, true, null, w, false, &from);
 }
 
@@ -467,6 +473,65 @@ test "held directories: the names in one stay found by it when one above is rena
     _ = try vfs.create("/moved/b/h");
     try expectEqualStrings("/moved/b/h", try walkFrom(b, "/moved/b", "h", &w));
     try expect(w.kind == .file);
+}
+
+test "held directories: a walk by a path read before a rename keeps nothing of that path as the directory's names" {
+    var u: fixtures.Using = undefined;
+    try u.start();
+    defer u.done();
+    start();
+    defer done();
+    var root = fixtures.CountFs.init();
+    defer root.deinit();
+    root.lasting = true;
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/a");
+    try vfs.mkdir("/a/b");
+    _ = try vfs.create("/a/b/f");
+    const b = try vfs.holdDir("/a/b", null, true);
+    defer dirs.release(b);
+    var w: vfs.Walked = undefined;
+
+    // A reader reads the object's path (`still` holds); the directory
+    // above is renamed, the change over, before its walk starts; the
+    // cache does not have the name (evicted), so the filesystem is asked
+    // by the old path, where there is nothing now. The reader's own
+    // answer is dropped (`dirs.steady` fails), but nothing of it is kept
+    // as a name of the directory: a walk from it finds the file.
+    var s = dirs.seen();
+    try vfs.rename("/a", "/moved");
+    u.cache.clear();
+    _ = try walkRead(b, "/a/b", s, "f", &w);
+    try expect(!dirs.steady(s));
+    try expect(w.kind == .none);
+    _ = try walkFrom(b, "/moved/b", "f", &w);
+    try expect(w.kind == .file);
+
+    // The mirror: another tree made where it was, with a name the
+    // directory does not have. What the old path names is not kept as
+    // the directory's.
+    s = dirs.seen();
+    try vfs.rename("/moved", "/a");
+    try vfs.mkdir("/moved");
+    try vfs.mkdir("/moved/b");
+    _ = try vfs.create("/moved/b/g");
+    u.cache.clear();
+    _ = try walkRead(b, "/moved/b", s, "g", &w);
+    try expect(w.kind == .file);
+    _ = try walkFrom(b, "/a/b", "g", &w);
+    try expect(w.kind == .none);
+    try expect(vfs.kindOf("/moved/b/g").kind == .file and vfs.kindOf("/a/b/g").kind == .none);
+
+    // With no rename since the path was read, the walk starts at the
+    // object and keeps what it found: asked once, then from the cache.
+    u.cache.clear();
+    s = dirs.seen();
+    _ = try walkRead(b, "/a/b", s, "f", &w);
+    try expect(w.kind == .file);
+    const asked = root.whats;
+    _ = try walkRead(b, "/a/b", s, "f", &w);
+    try expect(w.kind == .file);
+    try expectEqual(asked, root.whats);
 }
 
 test "held directories: a mount with one held is not unmounted" {

@@ -363,7 +363,7 @@ fn heldWalker() void {
         @memcpy(buf[0..len], text[0..len]);
         if (!vfs.dirs.still(s)) continue;
         @memcpy(buf[len..][0..2], "/f");
-        const from: vfs.From = .of(d, len);
+        const from: vfs.From = .of(d, len, s);
         _ = vfs.walk(buf[128..256], buf[256..], buf[0 .. len + 2], true, null, &w, false, &from) catch {
             heldBad(1);
             continue;
@@ -462,11 +462,11 @@ fn heldDeepWalks(buf: []u8, len: usize) u32 {
     // kept as one entry.
     const cache = namesCount();
     @memcpy(buf[len..][0..5], "/none");
-    const from_deep: vfs.From = .of(deep, len);
+    const from_deep: vfs.From = .of(deep, len, vfs.dirs.seen());
     _ = vfs.walk(buf[256..512], buf[512..], buf[0 .. len + 5], true, null, &w, false, &from_deep) catch return 5;
     if (w.kind != .none) return 5;
     const after_deep = namesCount();
-    const from_top: vfs.From = .of(top, HELD.len);
+    const from_top: vfs.From = .of(top, HELD.len, vfs.dirs.seen());
     _ = vfs.walk(buf[256..512], buf[512..], HELD ++ "/none", true, null, &w, false, &from_top) catch return 6;
     if (w.kind != .none) return 6;
     const after_top = namesCount();

@@ -160,6 +160,18 @@ pub fn stats() Stats {
     };
 }
 
+/// The free pages with those the heap has grown by and the page tables
+/// the kernel has made for its own memory (`vmm.kernelTablePages`), read
+/// under the heap's lock: a growth (`grow`, which takes its pages and
+/// tables under it) is in all of them or in none, so the sum stays as it
+/// is while the heap grows on another CPU (its keeper's thread does,
+/// whenever it runs short). For tests that count the kernel's memory.
+pub fn freeWithHeapPages() usize {
+    const held = lock.acquire();
+    defer lock.release(held);
+    return @atomicLoad(usize, &pmm.free_pages, .monotonic) + counters.bytes_mapped / pmm.PAGE_SIZE + vmm.kernelTablePages();
+}
+
 /// Count an allocation of `n` bytes, and update the peak.
 fn addInUse(n: usize) void {
     _ = @atomicRmw(usize, &counters.allocs, .Add, 1, .monotonic);

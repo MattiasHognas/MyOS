@@ -68,7 +68,10 @@ Limine loads the kernel and the initrd, answers the requests declared in
    cache, PCI and the disks (NVMe), the network (the stack, virtio-net,
    DHCP), the timer and system calls;
 6. the other CPUs, one at a time, each set up like the boot CPU and
-   checked against it (`src/arch/x86_64/smp.zig`);
+   checked against it (`src/arch/x86_64/smp.zig`); a CPU that has not
+   entered the kernel within 10 s (Linux's wait) is left out and halts
+   if it enters later, and one that has entered is waited for until it
+   is up (`ap_start.zig`);
 7. the initrd as the root filesystem, and `/tmp`.
 
 The normal kernel then puts the system's image and state from the disk in
@@ -465,7 +468,16 @@ filesystem's handle of the directory (`dirs.Place`), and the cache of
 names keeps the names in a directory under a number made of those two
 (`vfs.dirId`), so the first name of a relative path is looked up in
 the directory itself and none of the names above it is looked at: it
-costs the same however deep the directory is. That is so where a
+costs the same however deep the directory is. A name it does not find
+in the cache it asks the filesystem for by the text, and keeps the
+answer under the directory's number, which a rename does not change: so
+it starts at the object only if the count still stands where it stood
+when the text was read, looked at once the walk has noted its mount's
+change count (`Walk.beginFrom`); a rename that ended between the two
+would otherwise have the directory's names taken from the path it had
+before. With the count moved it walks from the root by the
+text, whose answers are kept by the names they were found under, and
+is made again. That is so where a
 directory's handle lasts (`Fs.dirs_last`: myfs, the filesystems in
 memory, EROFS, and an overlay of such layers); FAT32 and `/proc` are
 walked from the root by the text. An overlay's directory has one
@@ -620,7 +632,8 @@ own with its interrupt off while there is work, as Linux's NAPI), ARP,
 IPv4 with fragments, ICMP, UDP, DHCP (the lease kept, renewed, and asked
 for again while nobody answers), and a TCP of MyOS's own: SACK with
 RACK and D-SACK, PRR, delayed acknowledgments and Nagle, SYN cookies,
-keepalive, a lock per connection, loopback taken in on the sending CPU.
+keepalive, a lock per connection, loopback taken in on the sending CPU,
+local ports chosen as Linux chooses them (RFC 6056, a walk per peer).
 Sockets: TCP, UDP, ICMP echo, Unix domain (with descriptors passed) and
 route netlink. A process reaches the network only within its grant
 (`myos_net`). Read: `src/kernel/net/stack.zig`, `net/tcp.zig` (the

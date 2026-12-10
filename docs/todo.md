@@ -878,7 +878,7 @@ Next free id: FS-102
 
 ## Networking
 
-Next free id: NET-22
+Next free id: NET-23
 
 *Planned*
 
@@ -908,24 +908,14 @@ Next free id: NET-22
 
 *When needed*
 
-- [ ] **NET-21 The local port of `connect` chosen as Linux chooses it**:
-  `tcpOpen` (`src/kernel/net/stack.zig`) takes a random port of
-  49152-65535 for each connection, so the next connection to the same
-  peer may take the port of the one that just ended. Linux (RFC 6056's
-  fourth algorithm, `__inet_hash_connect`) starts from a keyed hash of
-  the two addresses and the peer's port and moves on from the last port
-  it gave, so ports to one peer come round again only after the whole
-  range. A port taken again matters where the peer still keeps the old
-  connection in TIME-WAIT: QEMU's user networking takes a SYN whose
-  number is within its window of the old connection's for an error and
-  answers it with a reset (`tcp_input.c`, "a SYN in the window"), which
-  `connect` reports as refused; MyOS's initial sequence numbers move on
-  by one every 64 ns, so that is a SYN of the same two ends less than
-  about 4 ms after the old one's. Seen in 28 runs of the
-  `userland` scenario's apt part (2026-12-09): a port taken again 32 and
-  42 ms later, twice, and answered well; one of the things TEST-11 may find to
-  be its cause. Ports as Linux gives them, from its range
-  (`ip_local_port_range`, 32768-60999).
+- [ ] **NET-22 `ip_local_port_range` set, and UDP's error when no port is
+  left**: the range (32768-60999, `tcp.PORT_FIRST`/`PORT_LAST`) is fixed
+  and `/proc/sys/net/ipv4/ip_local_port_range` read only; Linux lets user
+  0 write it (and `ip_local_reserved_ports`, `IP_LOCAL_PORT_RANGE` per
+  socket). A UDP socket that finds no free port says `ENOMEM`; Linux
+  says `EADDRINUSE` to `bind` and `EAGAIN` to a send or `connect` that
+  chose one. *Done when*: a program that writes the range gets ports
+  from it, and the two errors are Linux's (a ring-3 case).
 
 - [ ] **NET-2 Segments found without the stack's lock**: `tcp_connect` still
   waits for it (5 million times in a run, 6.8 s), as every segment finds
@@ -1869,9 +1859,73 @@ Next free id: HW-14
 
 ## Testing, CI and observability
 
-Next free id: TEST-14
+Next free id: TEST-15
 
 *When needed*
+
+- [ ] **TEST-14 Cases that can fail without a bug**: read 2026-12-09, each
+  checks a time bound, a count others move too, or memory in a state it
+  does not set up. Make each count only what it is about (its own
+  objects, as the EROFS case counts its volume's pages asked; the
+  pools' pages with the free ones: `helpers.pagesBesidePools`), wait
+  for a condition, not a time, or give a bound the wait really has.
+  Most likely first on a loaded runner:
+  - *Times.* "APIC timer ...": each `sleepTicks(3)` at most 4.5 ticks
+    (one 15 ms stall of the host fails it). "a woken thread preempts a
+    busy CPU": the worst sleeper at most 1 tick late. "clocks: TSC,
+    kvmclock or HPET ...": `tests/user/clock.zig`, a 30 ms sleep under
+    55 ms, the worst of 20 sleeps of 500 µs under 8 ms. "CPUs (all
+    online ...)": a 10-tick sleep at most 13 ticks and 150 ms. "no
+    idling while a thread is ready ...": the 200 ms hog done within
+    20 ms more, and no switch on CPU 0 meanwhile (the page cache's
+    worker wakes every 5 s). "kernel timers ..." and "wait queues
+    ...": sleeps and timeouts within 3 ticks of their due. "a new first
+    timer interrupts CPU 0 only if ...": CPU 0 sets its timer within a
+    tick. "a thread alone on a CPU takes no ticks ...": any other
+    thread put on CPU 1 meanwhile brings ticks. "flock waiters are
+    woken ..." and "poll waiters are woken ...": `sleepTicks(3)` taken
+    as long enough for a thread on another CPU to block or run.
+    "interval timers ...": `tests/user/itimer.zig`, `getitimer` right
+    after `setitimer(50 ms)` at least 40 ms. "myfs: the committer ..."
+    and "FAT32 written: the committer ...": the commit's timer runs
+    from before the mount, `waited < 10` assumes mount and write in 10
+    ticks. The NVMe cases with lost completions ("a lost completion
+    times out ...", "a command that never starts ...", "requests nobody
+    waits for ..."): aborts and resets counted exactly with 50-100 ms
+    timeouts, which a slow re-sent command can pass again. "on every
+    CPU at once: removed kernel mappings leave every TLB": bounded by
+    100 000 yields, not time. "a CPU that polls and finds work is sent
+    no interrupt": 50 wake interrupts of slack. "a mutex held across an
+    I/O is handed ... in microseconds": median at most 100 µs (KVM).
+    The DHCP case with short times, the link down and up case, the
+    flood case, and "UDP longer than a frame" (one datagram through the
+    host, not sent again). "page cache: on the NVMe disk, neighbours
+    ..." and "... write-back by the timer ...": how fast a thread of
+    the cache keeps up with the case.
+  - *Counts others move.* "locking model ...": `timer.pending()` (as
+    TEST-1). "kernel heap usage statistics": the heap's global allocs,
+    frees and bytes in use exact while threads run on other CPUs. The
+    TCP cases (SYN cookies, the hash of their ends, every CPU at once):
+    the heap's bytes exact beside TCP's and the receive thread. "guarded
+    kernel stacks ...", "memory exhaustion fails cleanly ...", "process
+    exit status outlives the process ...", "per-process limits ..."
+    (`chargedPages`), "recursive spawning until memory runs out":
+    free pages or stacks exact, not alone. The first PMM, VMM, ELF and
+    user-copy cases: raw `pmm.free_pages` before and after (short
+    windows; the heap's keeper or a reaped stack moves it). "kernel
+    thread keeps the loaded address space": raw free pages around a
+    process, whose return to user mode may grow the heap. "TCP follows
+    its next hop ...": ARP requests counted exactly. "user faults kill
+    only the process": `iretReturns` exactly +1. "page cache: on the
+    NVMe disk, sync ends with a flush": the cache's global reads
+    unchanged. Every case with one `expectFootprint` after the network
+    has run (the sockets cases, SO_REUSEPORT, the Go server, netgrant,
+    netlink, sockopts, linger, timeouts, messages, UDP, unix): a heap
+    user of the background moves the heap's bytes.
+  - *Memory in a state.* "myfs: a file that is read has its pages in
+    the cache ...": the cache's global `file_pages` exactly +41 and
+    its reads unchanged, failing if clean pages are dropped or another
+    object is read meanwhile.
 
 - [ ] **TEST-13 TCP TIME-WAIT that hung in CI**: twice in two runs of
   one build (2026-12-09, CI, "QEMU tests (ReleaseSafe)", the whole
@@ -1890,35 +1944,28 @@ Next free id: TEST-14
   it waits in, the timers by whose they are, and TCP's connections by
   state with the loopback queues (`hangReport` in `src/main.zig`). The
   next hang says where to look.
-
-- [ ] **TEST-12 `held directories` that counted something wrong**: once
-  (2026-12-09, CI, "QEMU uefi tests_smp (Debug)", the whole suite, TCG,
-  four CPUs) the case "held directories: renamed and removed under
-  readers on several CPUs" failed its check 7: one of its threads
-  (`tests/kernel/walk_cases.zig`: a walker that walks to `f` from the
-  held directory, a holder that walks to the directory and holds it, a
-  reader of its path) counted a wrong answer while `/tmp/helddirs/a`
-  was renamed back and forth. The job passed when run again; not
-  reproduced in 1540 runs of the case alone on that machine type (UEFI,
-  TCG, four CPUs; 1500 with four host cores kept busy), four of the
-  whole UEFI `tests_smp`, nor 3000 alone under KVM. The check now says
-  which thread saw what (check 7xx, the bits in `held_why`): a walk
-  that failed (1), a walk that found no file (2), a held object with
-  neither path (4) or another directory's place (8), a reader with a
-  wrong path (16). One window read in the code, for 2: a walker reads
-  the object's old text (`still` holds), the rename is made and the
-  text rewritten and the change ended (`endChange`) before the walker
-  enters the mount; the walk then starts at the object with the
-  change's count new, misses `f` in the cache (evicted: the whole suite
-  fills the cache; alone it never misses) and asks tmpfs by the old
-  text, which has nothing there, and keeps that as a missing name under
-  the directory's id (`Walk.keep`), which the next walks find. The
-  walker itself drops its answer (`steady` fails), but what was kept
-  stays. If that is it, a walk that asks a filesystem by a held
-  directory's text keeps nothing unless `dirs.still` holds after the
-  answer (FS-52). For 1: none read (the walker counts an error before
-  it looks at `steady`, but the walk's errors are of length and links
-  only).
+  Looked at since (2026-12-09), and not the cause: every wait the case
+  and the stack make on its way (`tcpWait`, `io.Waiter.wait`,
+  `sleepTicks`) has a timer and a deadline of the clock, and every loop
+  in them looks at the clock first; spinlocks spin with interrupts off
+  (a spin there would have kept the watchdog's timer out) and panic when
+  stuck; the timer queue counts exactly (so "1 pending" is true); a new
+  SYN of the same two ends always starts above the old connection's
+  numbers (the clock part of the ISN differs by the time between them,
+  which wraps only after 137 s; timestamps are milliseconds). Not
+  reproduced here: 150 runs of the case alone with QEMU stopped and
+  continued at random (SIGSTOP, up to 3 s), 60 in a row on one core
+  shared with a busy loop (4.4 s each), the whole suite with stops. In
+  the test kernel nothing else keeps a timer (my own hang of another
+  case showed the waiting thread's alone), so the one pending was the
+  case's thread's own wait or TCP's timer. "9082 timer interrupts" by
+  tick 20904 is about what 90 s at 100 a second would give (a CPU idle
+  or running one thread alone takes about one a second): if a normal run
+  has far fewer by the case's start, two threads were ready all through
+  the hang, or a timer came at every tick (the loop below prints the
+  count at each round, to compare). A run that loops the case in CI is the next step (branch
+  `tcp-hang-repro`: the case 60 times in the whole suite, a connection
+  over 300 ms says where its time went).
 
 - [ ] **TEST-11 The `userland` scenario's apt that could not connect**:
   once (2026-12-09, Debug, KVM, two CPUs, the host under load) `apt-get
@@ -1943,8 +1990,12 @@ Next free id: TEST-14
   fetch (`Debug::pkgAcquire::Worker`), each boot's part of the server's
   log (`served.log`, with a line for a connection that brought no
   request or whose answer could not be sent), and the Debian boot's
-  frames (`net.pcap`) when that boot fails. Then find the cause there
-  (a port taken again into QEMU's TIME-WAIT, NET-21, is one candidate).
+  frames (`net.pcap`) when that boot fails. Then find the cause there.
+  One candidate is closed (2026-12-09, NET-21): a local port taken again
+  to the same peer within its TIME-WAIT, which QEMU's user networking
+  may answer with a reset; `connect` now walks the range per peer as
+  Linux does, so a port comes back to the same peer only after the whole
+  range. If it fails again, that is not why.
 
 - [ ] **TEST-1 Kernel cases that count every timer of the kernel**: `kernelStress`
   (check 7) and `timerChecks` (checks 1, 7, 13, 15, 17) compare
@@ -1975,15 +2026,6 @@ Next free id: TEST-14
   added takes from every case's room. The fixtures on the test disk, or
   the image as an EROFS volume read from the ISO, so that the machine's
   memory is what the cases need.
-- [ ] **TEST-10 Cases that count free pages, with the heap's growth in the count**:
-  the heap is kept ahead of need by a thread of its own, so its growth
-  can fall inside any case. "VMM unmap flushes a global kernel mapping
-  from the TLB" compares the free pages before and after and runs again
-  when only that count is off (2026-12-09); and "PMM concurrent
-  alloc/free under preemption" fails when the suite is run with its
-  first cases alone (`MYOS_TEST_CASES`), though it passes in the whole
-  suite. Such a case waits for the heap to have its stock, or takes the
-  heap's pages out of what it counts, and each passes alone.
 - [ ] **TEST-6 CPU and memory usage statistics, scheduler tracing and kernel
   profiling** beyond `/proc/syscalls`, `/proc/lockstat`, `schedstat` and
   the `-Dbench` profiler.

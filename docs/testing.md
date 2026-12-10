@@ -493,8 +493,14 @@ and the timer handler and check, at every syscall and every timer
 interrupt, that interrupts are masked or enabled as they should be, that
 the frame sits where it should on the thread's kernel stack, and that the GS
 base and address space belong to the running process. Tests that depend on
-the timer hitting a particular place (inside a syscall, say) repeat until
-the probes have seen it, so they do not depend on the machine's speed.
+the timer hitting a particular place (inside a syscall, say) run until the
+probes have seen it, counted in ticks, not in time: `/test/preempt` asks
+the probes how many ticks they saw where (a test-only call) and reads
+until three came inside a syscall, then computes until three came in
+ring 3. A run of a fixed length is no good under KVM: it is over in a
+millisecond, and a CPU's timer is one-shot, set a tick ahead when the CPU
+leaves idle to run it, so most runs take no tick at all (2026-12-09: 894
+runs, 23 ticks, 4.7 s; on a busy host fewer than the 3 wanted in 10 s).
 
 To add one: create `tests/user/<name>.zig` (import the runtime with
 `@import("lib")`, export `_start`), add `<name>` to the list in `build.zig`,
@@ -523,7 +529,12 @@ and show that no other thread gets in.
 Compare `helpers.footprint()` before and after to check that nothing was
 lost. It counts free pages together with the pages the heap holds, because
 the heap keeps memory it has grown by; free pages alone go down the first
-time something large is allocated.
+time something large is allocated, and whenever the heap's keeper thread
+grows it on another CPU, which it may do inside any case. A case that
+counts pages itself (with interrupts off, say) counts
+`heap.freeWithHeapPages()`: the free pages, the heap's and the kernel's
+page tables, read together under the heap's lock, so a growth is in all
+of them or in none.
 
 ## Adding host tests
 
@@ -542,7 +553,10 @@ time something large is allocated.
   ends in `failed command: ...test --listen=-`, so stderr now means a test
   failed and printed its diagnostics. Only the summary and the exit
   status say whether it failed: `Build Summary: 3/3 steps succeeded`,
-  `test-host success`, status 0.
+  `test-host success`, status 0. So a test must say nothing when it
+  passes or skips: one that did (`erofs_z_test.zig` on a host without
+  erofs-utils, until 2026-12-09) made every first run after a change look
+  failed, with no test named, and every rerun pass, being cached.
 - **A passing run is cached.** If nothing changed, `zig build test-host`
   does not run the tests again and prints no stderr. A rerun after a
   real failure does run them again. A rerun after a pass does not, so it

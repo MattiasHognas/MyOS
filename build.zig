@@ -664,6 +664,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "random_core", "src/kernel/random_core.zig" },
         .{ "meltdown_rule", "src/arch/x86_64/meltdown_rule.zig" },
         .{ "tsc_sync", "src/kernel/tsc_sync.zig" },
+        .{ "ap_start", "src/arch/x86_64/ap_start.zig" },
         .{ "timer_queue", "src/kernel/sync/timer_queue.zig" },
         .{ "io_core", "src/kernel/io_core.zig" },
         .{ "startup_stack", "src/kernel/startup_stack.zig" },

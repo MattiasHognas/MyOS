@@ -1419,18 +1419,43 @@ fn pmmStressWorker() void {
 
 /// Run two preemptible kernel threads that allocate and free pages at the
 /// same time. Returns true if no page was ever handed out twice and the free
-/// count is back where it started.
+/// count is back where it started: counted with the pages the heap and the
+/// kernel stacks kept for the next thread hold (`pagesBesidePools`). The
+/// free pages alone were 8 fewer after a first run (the suite's first cases
+/// alone, 2026-12-09): the workers' two stacks, kept for reuse
+/// (`kstack.free`), which the whole suite had filled with others' before.
 pub fn pmmConcurrentStress() bool {
     settle(); // nothing from an earlier test still being freed
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
-    const before = pmm.free_pages;
+    const before = pagesBesidePools();
+    const reaped = thread.reapedCount();
     pmm_stress_done = 0;
     pmm_stress_errors = 0;
     _ = thread.spawn(pmmStressWorker, null) catch return false;
     _ = thread.spawn(pmmStressWorker, null) catch return false;
     waitForDone(&pmm_stress_done, 2, &done_queue);
-    return pmm_stress_errors == 0 and pmm.free_pages == before and pmm.consistent();
+    // Both workers freed, their stacks back (or kept), before the count.
+    var tries: usize = 0;
+    const deadline = timer.now() + 10 * timer.HZ;
+    while (thread.reapedCount() < reaped + 2) : (tries += 1) {
+        if (tries >= 100_000 and timer.now() >= deadline) break;
+        answerOtherCpus();
+        thread.yield();
+    }
+    settle();
+    const after = pagesBesidePools();
+    if (after != before) kernel_root.print("  pages free with the heap's and kept stacks': {d} -> {d}\n", .{ before, after });
+    return pmm_stress_errors == 0 and after == before and pmm.consistent();
+}
+
+/// The free pages with those the kernel keeps in pools of its own, which
+/// grow on demand and are not given back: the heap's, its and the
+/// kernel's page tables (`heap.freeWithHeapPages`, exact while the heap
+/// grows on another CPU) and the kernel stacks kept for the next thread.
+/// What `footprint` counts as pages.
+fn pagesBesidePools() usize {
+    return heap.freeWithHeapPages() + kstack.cachedPages();
 }
 
 /// For the `smap` and `smep` scenarios: switch to a new address space with
@@ -1508,6 +1533,9 @@ const RFLAGS_DF: u64 = 1 << 10;
 const SYS_VIA_IRET = abi.Sys.PRIVATE_BASE + 0x100;
 const SYS_BAD_FLAGS = abi.Sys.PRIVATE_BASE + 0x101;
 const SYS_BAD_STATE = abi.Sys.PRIVATE_BASE + 0x102;
+/// The ticks the probes saw so far, inside syscalls (low 32 bits) and in
+/// ring 3 (high): what `/test/preempt` runs until (`tests/user/preempt.zig`).
+const SYS_PROBE_TICKS = abi.Sys.PRIVATE_BASE + 0x103;
 
 /// What `SYS_BAD_STATE` does to the saved state.
 pub const BadState = enum {
@@ -1600,6 +1628,13 @@ fn syscallProbe(f: *arch_syscall.Frame) void {
         SYS_BAD_FLAGS => {
             f.rax = 0x1234;
             f.rflags = (f.rflags & ~RFLAGS_IF) | 0x3000 | 0x4000; // IOPL 3, NT, interrupts off
+        },
+        SYS_PROBE_TICKS => {
+            const syscall_ticks: u64 = @atomicLoad(usize, &probes.syscall_ticks, .monotonic);
+            const user_ticks: u64 = @atomicLoad(usize, &probes.user_ticks, .monotonic);
+            const in_syscalls: u64 = @min(syscall_ticks, 0xFFFF_FFFF);
+            const in_user: u64 = @min(user_ticks, 0xFFFF_FFFF);
+            f.rax = in_syscalls | in_user << 32;
         },
         SYS_BAD_STATE => switch (bad_state) {
             .noncanonical_rip => f.rip = 0x0000_8000_0000_0000,
@@ -2002,7 +2037,9 @@ fn footprintNow() Footprint {
         // Free pages, plus what the heap holds and the page tables the
         // kernel has added to map its own memory: the heap grows on demand
         // and keeps what it got, tables included, so neither is a leak.
-        .pages = pmm.free_pages + h.bytes_mapped / pmm.PAGE_SIZE + vmm.kernelTablePages() + kstack.cachedPages(),
+        // (Read together under the heap's lock: its keeper may be growing
+        // it on another CPU.)
+        .pages = pagesBesidePools(),
         .heap_bytes = h.bytes_in_use,
         .stacks = kstack.inUse(),
     };
@@ -6227,25 +6264,15 @@ pub fn globalMappings() u32 {
 /// after loading another address space in between (which keeps global
 /// entries). Returns 0, or the number of the first failing check.
 ///
-/// Its last check counts free pages, and the kernel's heap may grow by
-/// some while this runs (it did, by 24 pages, once the directories of
-/// /tmp kept times and the heap was fuller at this point: the check then
-/// failed in every run of the whole suite). So a count that is off is
-/// taken again in a second and a third run: pages this lost would be
-/// lost each time.
+/// Its last check counts pages, with those of the kernel's own pools
+/// (`pagesBesidePools`): the heap's keeper may grow it on another CPU
+/// while this runs (it did, by 24 pages, once the directories of /tmp
+/// kept times and the heap was fuller at this point: free pages alone
+/// then failed the check in every run of the whole suite).
 pub fn kernelTlbFlush() u32 {
-    var result: u32 = 0;
-    for (0..3) |_| {
-        result = kernelTlbFlushOnce();
-        if (result != 13) break;
-    }
-    return result;
-}
-
-fn kernelTlbFlushOnce() u32 {
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
-    const start = pmm.free_pages;
+    const start = pagesBesidePools();
     const p1 = pmm.alloc() orelse return 1;
     const p2 = pmm.alloc() orelse return 2;
     const root = vmm.createAddressSpace() catch return 3;
@@ -6278,7 +6305,9 @@ fn kernelTlbFlushOnce() u32 {
     pmm.free(p2);
     if (failed != 0) return failed;
     if (kernelLeaf(SPARE_KERNEL_PAGE) != 0) return 14;
-    return if (pmm.free_pages == start) 0 else 13;
+    const end = pagesBesidePools();
+    if (end != start) kernel_root.print("  pages free with the kernel's pools': {d} -> {d}\n", .{ start, end });
+    return if (end == start) 0 else 13;
 }
 
 /// Check which address space a kernel thread runs on. This thread (a kernel
@@ -7175,11 +7204,14 @@ fn connectAndClose(l: *kernel_root.kernel.net.stack.Listener, port: u16, local_p
     stack.tcpWrite(server, "answer", 5000) catch {
         ok = false;
     };
+    // (Read while the connection is still ours: once closed its slot may
+    // go to another connection, a TIME-WAIT given up for a new one.)
+    const received = server.c.rcv_nxt;
     stack.tcpClose(server); // first: TIME-WAIT is the server's
     ok = ok and (stack.tcpRead(client, &buf, 5000) catch 0) == 6;
     ok = ok and (stack.tcpRead(client, &buf, 5000) catch 1) == 0;
     stack.tcpClose(client);
-    return if (ok) server.c.rcv_nxt else null;
+    return if (ok) received else null;
 }
 
 /// Connections made and closed: a new SYN of the same two ends ends a
@@ -7198,6 +7230,47 @@ pub fn tcpTimeWait() u32 {
     if (result != 0) return result;
     if (stack.tcpCount() != 0) return 3;
     if (heap.stats().bytes_in_use != memory) return 4;
+    return 0;
+}
+
+/// A connection to the port of a listener that has just closed, from a
+/// port chosen for it: refused, never connected to itself. Shown first:
+/// a connection from that very port (asked for) takes its own SYN and is
+/// open at once, as on Linux (`/test/sockets` check 83 got that, CI
+/// 2026-12-09, from a port chosen for it). Then 2000 connections from
+/// ports chosen for them to listeners' ports chosen for them: none from
+/// the listener's port, each refused (`tcp.ephemeralPort`).
+pub fn tcpNoSelfConnect() u32 {
+    const stack = kernel_root.kernel.net.stack;
+    const loopback = kernel_root.kernel.net.packet.ip(127, 0, 0, 1);
+    if (!networkTcpSettled()) return 1;
+    // From the port to itself: open.
+    {
+        const port = stack.tcpFreePort();
+        const cn = stack.tcpOpen(loopback, port, port) catch return 2;
+        defer stack.tcpRelease(cn, .reset);
+        stack.tcpAwaitOpen(cn, 5000) catch return 3;
+        const ends = stack.tcpEnds(cn);
+        if (ends.local.port != ends.remote.port) return 4;
+    }
+    if (!networkTcpSettled()) return 5;
+    for (0..2000) |_| {
+        const port = stack.tcpFreePort();
+        const l = stack.tcpListen(port, 0) catch return 6;
+        stack.tcpUnlisten(l);
+        const cn = stack.tcpOpen(loopback, port, 0) catch return 7;
+        defer stack.tcpClose(cn);
+        const ends = stack.tcpEnds(cn);
+        if (ends.local.port == port) {
+            kernel_root.print("  a connection to port {d} was made from that port\n", .{port});
+            return 8;
+        }
+        // (Each half of the range its own: a listener's odd, a
+        // connection's even, while there are free ones.)
+        if (port % 2 != 1 or ends.local.port % 2 != 0) return 12;
+        if (stack.tcpAwaitOpen(cn, 5000)) |_| return 9 else |e| if (e != error.Refused) return 10;
+    }
+    if (!networkTcpSettled()) return 11;
     return 0;
 }
 
@@ -7619,11 +7692,11 @@ fn hashChainCases(listener: *kernel_root.kernel.net.stack.Listener, port: u16, l
         alive[i] = true;
         if (stack.tcpEnds(servers[i]).remote.port != ports[i]) return 14;
     }
-    // The same ends again: taken.
+    // The same ends again: no port for them.
     if (stack.tcpOpen(loopback, port, ports[1])) |cn| {
         stack.tcpClose(cn);
         return 15;
-    } else |e| if (e != error.PortTaken) return 16;
+    } else |e| if (e != error.NoPorts) return 16; // (`EADDRNOTAVAIL`, as Linux)
     // Each gets what its own peer sent; then the one in the middle of
     // the chain goes, both its ends, and the others still find theirs.
     for (0..CHAIN) |i| if (!echoTag(clients[i], servers[i], @as(u64, ports[i]) << 8)) return 20;

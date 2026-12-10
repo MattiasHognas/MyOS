@@ -270,7 +270,25 @@ A decision that is changed is changed here too, with the date and why.
   the HPET the clock. Under a hypervisor it is not moved: out of step at
   all, and kvmclock (or the HPET) is the clock. The check before it
   compared one reading each way and let a TSC microseconds ahead through.
-  No watch after bring-up yet (a task).
+  No watch after bring-up yet (a task). The new CPU waits for its run to
+  be taken up, not for the boot CPU to be reading (2026-12-10): a virtual
+  CPU stopped by its host for longer than the boot CPU's 2 ms only ever
+  sees the run's end, and waited for the other step forever; such a run
+  met nothing and is made again, and four of them leave the TSC for
+  kvmclock (or the HPET), saying that it could not be checked.
+- **A CPU gets 10 s to enter the kernel, and is either taken in or halts**
+  (2026-12-10, `smp.zig`, `ap_start.zig`): 10 s is Linux's wait for a
+  CPU's first sign of life (`cpuhp_bp_sync_alive`). It was 1 s, and in
+  CI's nested virtual machines a CPU missed it (the TSC check above);
+  it then came up anyway during the next CPU's start, counted as that
+  one, both taking the same number. Now the CPU's first act is a claim,
+  and the boot CPU's giving up the same compare-and-swap on the same
+  word: one of them wins. A CPU given up on halts there, on the
+  bootloader's stack, before it touches anything shared; one that
+  claimed in time is waited for until it is up, and the kernel stops if
+  it is not within another 10 s (it runs kernel code half set up).
+  Reproduced with all four virtual CPUs on one host core: four boots of
+  four lost a CPU before, none after.
 - **An idle CPU polls for up to 50 µs before it halts**, as Linux's guest
   halt polling; a waker skips the interrupt to a CPU that polls. A spare
   idle CPU is told of a woken thread too (2026-11-30: kept deliberately).
@@ -645,6 +663,25 @@ A decision that is changed is changed here too, with the date and why.
   (`tcp_fin_timeout`); a datagram to a neighbour that does not answer ARP
   is reported sent and lost; a socket keeps the name a failed `connect`
   chose.
+- **Local ports as Linux chooses them, with a smaller table** (2026-12-09;
+  NET-21). A port chosen at random for each `connect` came back to the
+  same peer within a second now and then (32 and 42 ms apart, seen in
+  the `userland` scenario's apt), while the peer could still hold the old
+  four ends in TIME-WAIT: QEMU's user networking answers a SYN within the
+  old connection's window with a reset. Now Linux's way (RFC 6056's
+  fourth algorithm, `__inet_hash_connect`): Linux's range, 32768-60999,
+  a keyed hash of our address and the peer's address and port picking a
+  start and a counter, the walk on from the last port by 2 to 16, even
+  ports for `connect` and odd ones first for `bind` and `listen`, and four
+  ends that still have a connection passed over. Compared to Linux the
+  counters are 16384 of two bytes (32 KiB) instead of 65536 of four (256
+  KiB): two peers that share a counter see each other's connections move
+  it, which tells an observer of both only that they share one, and the
+  random part of each step keeps how many from it; a quarter as many
+  counters makes such pairs four times as likely, for an eighth of the
+  memory. A TIME-WAIT of our own is never taken over by `connect` (Linux
+  does so on loopback, `tcp_tw_reuse`, with timestamps a second old): the
+  walk reaches it again only after the whole range.
 
 ## After 0.1.0
 
@@ -860,7 +897,14 @@ A decision that is changed is changed here too, with the date and why.
   `/proc`, `/sys` and `/dev/pts`, of which nothing is kept. Chosen
   over a pinned entry of the cache for each held directory (Linux's
   way: it makes the cache hold what it may not drop, and a rename move
-  entries) and over a table from handles to entries.
+  entries) and over a table from handles to entries. What such a walk
+  asks a filesystem by the text and keeps under the directory's number
+  is right only if the text is the directory's path: the walk starts at
+  the object only if no directory was renamed or removed since the
+  text was read, looked at once it has noted its mount's change count
+  (2026-12-09, after a walker on another CPU kept "no such file" in a
+  held directory, asked by the path the directory had before a rename
+  that ended between the two).
 - **An overlay's directory is known by the read-only layer's handle of
   it, copied up or not** (2026-12-09; FS-52, after the above). The
   overlay gave a directory the handle of the topmost layer that has

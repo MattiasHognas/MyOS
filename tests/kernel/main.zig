@@ -322,6 +322,12 @@ fn tcpConcurrency() TestError!void {
     try expectChecks("TCP from every CPU", helpers.tcpConcurrency());
 }
 
+/// A connection to a port nobody listens on any more, from a port chosen
+/// for it: refused, not connected to itself.
+fn tcpNoSelfConnect() TestError!void {
+    try expectChecks("TCP self-connect", helpers.tcpNoSelfConnect());
+}
+
 /// The connection table's hash: connections that share a bucket.
 fn tcpHashChains() TestError!void {
     try expectChecks("TCP hash chains", helpers.tcpHashChains());
@@ -1332,18 +1338,15 @@ fn kernelEntryInvariants() TestError!void {
     // which would otherwise take no tick (`timer.no_tick_when_alone`).
     @atomicStore(bool, &root.kernel.timer.no_tick_when_alone, false, .seq_cst);
     defer @atomicStore(bool, &root.kernel.timer.no_tick_when_alone, true, .seq_cst);
-    // Until the timer has hit both places often enough. How many runs that
-    // takes depends on how fast the machine is: under QEMU's emulation a
-    // run spans several ticks, on a real CPU (KVM) it is over in a
-    // fraction of one, so the bound is time, not a number of runs.
-    const give_up = helpers.nanos() + 10 * std.time.ns_per_s;
-    while (helpers.nanos() < give_up) {
-        try check(helpers.runPair("/test/preempt"));
-        if (helpers.probes.syscall_ticks >= 3 and helpers.probes.user_ticks >= 3) break;
-    }
+    // The programs run until the timer has hit both places three times,
+    // counted in ticks (they ask the probes: `tests/user/preempt.zig`), so
+    // a busy host makes the run longer, never too short; each gives up
+    // (exit status 8 or 9) only after 30 s of its clock without them.
+    const ran = helpers.runPairExpect("/test/preempt", 0);
     const seen = helpers.probes;
     if (seen.violation != 0) report("kernel entry invariant", seen.violation);
     try check(seen.violation == 0);
+    try check(ran);
     try check(seen.syscalls > 0);
     if (seen.syscall_ticks < 3) report("timer interrupts inside syscalls:", seen.syscall_ticks);
     try check(seen.syscall_ticks >= 3 and seen.user_ticks >= 3);
@@ -3573,16 +3576,28 @@ fn erofsVolume() TestError!void {
     }
     // Read through the cache (`erofsfs.zig`): the file's pages are the
     // cache's now, as the file's own, and reading it again, and listing
-    // its directory again, reads nothing from the disk.
+    // its directory again, asks the volume for nothing. Counted as the
+    // volume's pages asked to be read (`erofsfs.pagesAsked`), not as the
+    // cache's reads (`stats().reads`): those count a read when it ends,
+    // of any object, and the first read above leaves the device's
+    // read-ahead past the file's end in flight (32 pages, nobody waits
+    // for them), which a busy host lets end inside this window. Only
+    // pages evicted under pressure meanwhile would have the volume asked
+    // again.
     {
         const cache = root.kernel.pagecache;
+        const node = vfs.lookup("/mnt/data/pattern.bin") orelse return error.Failed;
+        defer vfs.release(&node);
         const before = cache.stats();
+        const asked = erofsfs.pagesAsked(&node);
         try checkAt(@src(), before.file_pages >= fat_buf.len / 4096);
         const data = helpers.vfsContents("/mnt/data/pattern.bin", &fat_buf, 3000) orelse return error.Failed;
         try checkAt(@src(), data.len == fat_buf.len and data[70_000] == patternByte(70_000));
         _ = helpers.vfsListing("/mnt/data", &fat_names);
         _ = helpers.vfsListing("/mnt/data", &fat_names);
-        try checkAt(@src(), cache.stats().reads == before.reads);
+        const now = erofsfs.pagesAsked(&node);
+        if (now != asked) report("pages asked of the volume again:", now - asked);
+        try checkAt(@src(), now == asked or cache.stats().evictions != before.evictions);
     }
     // The program (a megabyte, in a debug build): its start and its end.
     const hello = vfs.lookup("/mnt/bin/hello") orelse return error.Failed;
@@ -5262,6 +5277,7 @@ fn runCases() noreturn {
         .{ .name = "TCP with the host: 300 KiB out and back, a refusal, a connection from the host answered", .func = networkTcp },
         .{ .name = "TCP SYN cookies: a flood past the half-open limit keeps nothing; a connection opens through a cookie", .func = tcpSynCookies },
         .{ .name = "TCP TIME-WAIT: ended by a new SYN of the same two ends, not an old one; a full table gives up the oldest", .func = tcpTimeWait },
+        .{ .name = "TCP to a listener's port just closed, from a port chosen for it: refused, never connected to itself (from that port asked for: to itself)", .func = tcpNoSelfConnect },
         .{ .name = "TCP connections found by a hash of their ends: five in one bucket each get their own, also with one gone from the middle", .func = tcpHashChains },
         .{ .name = "listeners that share a port: which one a connection goes to (a key and ends that are always the same)", .func = tcpSharedPortPick },
         .{ .name = "TCP and UDP from every CPU at once: connections made, used, reset and closed while others carry data; cookies, a timeout, a listener closed with a queue, keepalive, TIME-WAIT; datagrams to sockets coming and going", .func = tcpConcurrency },
