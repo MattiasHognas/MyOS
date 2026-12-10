@@ -217,7 +217,11 @@ fn umount(target: [*:0]const u8) u64 {
 }
 
 const RACERS = 3;
-const RACE_ROUNDS = 200;
+/// Renames enough that an open from the working directory is turned
+/// back by a move four times in a row now and then, and made the last
+/// time with the moves held off (with 200, that last try was seldom
+/// reached).
+const RACE_ROUNDS = 20000;
 
 /// A process whose working directory, and the directory `dfd`, is
 /// `<base>/b/e`, while `<base>/b` is renamed to `<base>/b-longer-name`
