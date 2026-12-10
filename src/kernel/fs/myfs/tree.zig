@@ -267,7 +267,6 @@ pub const Tree = struct {
         t.trim_at = t.keep;
     }
 
-    // -----------------------------------------------------------------
     // Reading nodes
 
     /// `n` was walked through now (`trim`'s clock). With readers in
@@ -535,7 +534,6 @@ pub const Tree = struct {
         return if (f.key.eql(key)) f.value else null;
     }
 
-    // -----------------------------------------------------------------
     // Changing the tree
 
     fn makeDirty(t: *Tree, n: *Node) Error!void {
@@ -768,7 +766,6 @@ pub const Tree = struct {
         return t.load(&ch[i], p.level - 1, hi, false);
     }
 
-    // -----------------------------------------------------------------
     // Writing
 
     /// Write every dirty node, children first, to blocks from the store,

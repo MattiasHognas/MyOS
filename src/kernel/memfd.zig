@@ -129,7 +129,7 @@ pub fn name(o: *const Object) []const u8 {
     return o.name[0..o.name_len];
 }
 
-// --- The node a descriptor on the object has.
+// The node a descriptor on the object has.
 
 pub const ops = vfs.Ops{
     .read = nodeRead,
@@ -260,7 +260,7 @@ fn pageAtLocked(o: *Object, index: usize) ?u64 {
     return o.pages.items[index];
 }
 
-// --- Mappings.
+// Mappings.
 
 pub const FaultError = error{
     /// Past the end of the object (Linux: `SIGBUS`).
@@ -308,7 +308,7 @@ pub fn holdRegion(o: *Object, take: bool, may_write: bool) void {
     }
 }
 
-// --- Seals.
+// Seals.
 
 pub const SealError = error{ NotPermitted, Busy, Invalid };
 

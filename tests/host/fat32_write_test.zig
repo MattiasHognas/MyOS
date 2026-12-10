@@ -220,7 +220,6 @@ fn pattern(buf: []u8, seed: u64) void {
     for (buf, 0..) |*b, i| b.* = @truncate((i +% seed) *% 0x9E37_79B1 >> 13);
 }
 
-// ---------------------------------------------------------------------
 // A checker of the whole volume: what `fsck.fat` would complain of that
 // the write order must prevent.
 
@@ -313,8 +312,6 @@ fn checkVolume(bytes: []u8) CheckError!Report {
     c.r.used = used;
     return c.r;
 }
-
-// ---------------------------------------------------------------------
 
 test "format: an empty volume, cleanly unmounted, that opens and counts its free clusters" {
     const t = try T.make(SIZE, 512, 0);
@@ -635,7 +632,6 @@ test "4096-byte sectors and clusters of 4 KiB and 32 KiB" {
     }
 }
 
-// ---------------------------------------------------------------------
 // A random workload against a model.
 
 const Model = struct {
@@ -715,7 +711,6 @@ test "random changes with a fixed seed against a model: the same after every reo
     }
 }
 
-// ---------------------------------------------------------------------
 // Every crash state of a change.
 
 /// What a crash state must show for one path: one of these contents
@@ -933,7 +928,6 @@ test "crash states: files removed, their clusters taken by files written after" 
     try expect(r.states > 1);
 }
 
-// ---------------------------------------------------------------------
 // Linux's tools on what this writes, and this on what they write.
 
 fn run(dir: std.Io.Dir, argv: []const []const u8) !?std.process.RunResult {
@@ -1062,7 +1056,6 @@ test "where a chain goes: one piece for a file written in one go, pieces for one
     try expect(t.v.walked - walked <= 1);
 }
 
-// ---------------------------------------------------------------------
 // Large directories: their names indexed; and removed files' clusters
 // freed after the next barrier.
 

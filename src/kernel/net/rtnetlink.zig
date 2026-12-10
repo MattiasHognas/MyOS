@@ -31,7 +31,7 @@
 
 const std = @import("std");
 
-// --- Numbers, as Linux has them.
+// Numbers, as Linux has them.
 
 pub const AF_UNSPEC = 0;
 pub const AF_INET = 2;
@@ -154,7 +154,7 @@ pub const GOODSIZE = 3776;
 pub const LOOPBACK_INDEX = 1;
 pub const CARD_INDEX = 2;
 
-// --- The picture of the network the answers are made from.
+// The picture of the network the answers are made from.
 
 /// The network card as the answers show it (`eth0`).
 pub const Card = struct {
@@ -192,7 +192,7 @@ pub fn prefixOf(netmask: u32) u8 {
 const LOOPBACK_ADDR: u32 = 0x7F00_0001;
 const LOOPBACK_NET: u32 = 0x7F00_0000;
 
-// --- Reading what was sent.
+// Reading what was sent.
 
 /// A netlink message's header (`struct nlmsghdr`).
 pub const Header = struct {
@@ -314,7 +314,7 @@ fn parse(body: []const u8, fixed: usize) error{Invalid}!Parsed {
     return .{ .attrs = body[start..] };
 }
 
-// --- What a message asks for.
+// What a message asks for.
 
 /// What a dump lists: the interfaces, the addresses or the routes.
 pub const DumpKind = enum { link, addr, route };
@@ -484,7 +484,7 @@ fn classifyChange(m: Message, family: u8) Request {
     }
 }
 
-// --- Changes.
+// Changes.
 
 fn isSpecial(a: u32) bool {
     return a == 0 or a >> 24 == 127 or a >> 28 >= 0xE or a == 0xFFFF_FFFF;
@@ -618,7 +618,7 @@ pub fn touched(c: Change, cfg: Config) Touched {
     };
 }
 
-// --- Writing answers.
+// Writing answers.
 
 /// Messages written into a buffer; `full` once one did not fit (what
 /// was written of it is not counted).
@@ -1035,7 +1035,7 @@ pub fn findLink(cfg: Config, index: u32, name: []const u8) ?Link {
     return null;
 }
 
-// --- The same through `ioctl` (`struct ifreq`), as the C libraries'
+// The same through `ioctl` (`struct ifreq`), as the C libraries'
 // `if_nametoindex` and `if_indextoname` ask, and .NET with them.
 
 pub const SIOCGIFNAME = 0x8910;

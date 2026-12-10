@@ -1200,7 +1200,6 @@ fn transferPages(op: Op, lba: u64, count: u32, pages: []const *const [cmd.PAGE]u
     _ = try execute(.io, rw(op, lba, count, prps.prp1, prps.prp2));
 }
 
-// ---------------------------------------------------------------------
 // A request started, and ended by its interrupt
 
 /// What the driver keeps of a command `startPages` started, in the
@@ -1555,7 +1554,7 @@ fn bounced(op: Op, lba: u64, count: u32, addr: usize, len: usize) Error!void {
     }
 }
 
-// ------------------------------------------------- test kernel: faults
+// test kernel: faults
 
 /// What the test kernel does to a completion it aims at.
 pub const Fault = enum {

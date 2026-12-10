@@ -150,7 +150,7 @@ fn stops(ends: Ends) bool {
     };
 }
 
-// ---- Waits for readiness ----
+// Waits for readiness
 //
 // An object whose calls wait for it to change (a socket, the terminal, an
 // inotify instance) ends all of its requests at each change (`endAll`),

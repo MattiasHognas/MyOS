@@ -183,7 +183,6 @@ pub const Runner = struct {
         return self.now_us / 1000;
     }
 
-    // -----------------------------------------------------------------
     // The script
 
     /// Play `text`. On `error.ScriptFailed`, `failure` says why.
@@ -338,7 +337,6 @@ pub const Runner = struct {
         try self.pumpAll();
     }
 
-    // -----------------------------------------------------------------
     // Time and the core's timers
 
     /// Run the connections' timers up to `t` (microseconds).
@@ -420,7 +418,6 @@ pub const Runner = struct {
         }
     }
 
-    // -----------------------------------------------------------------
     // Segments sent
 
     fn unexpected(self: *Runner) Error {
@@ -495,7 +492,6 @@ pub const Runner = struct {
         return out[0..w.end];
     }
 
-    // -----------------------------------------------------------------
     // Segments that come
 
     fn inject(self: *Runner, body: []const u8) Error!void {
@@ -594,7 +590,6 @@ pub const Runner = struct {
         if (s.keepalive) cn.c.setKeepalive(self.nowMs(), true);
     }
 
-    // -----------------------------------------------------------------
     // The script's segments
 
     fn parseSegment(self: *Runner, body_in: []const u8) Error!ScriptSegment {
@@ -686,7 +681,6 @@ pub const Runner = struct {
         return o;
     }
 
-    // -----------------------------------------------------------------
     // Calls
 
     const Result = struct { value: i64, errno: ?[]const u8 = null };
@@ -966,7 +960,6 @@ pub const Runner = struct {
         return .{ .value = 0 };
     }
 
-    // -----------------------------------------------------------------
     // Assertions on the connection's state
 
     fn asserts(self: *Runner, body: []const u8) Error!void {

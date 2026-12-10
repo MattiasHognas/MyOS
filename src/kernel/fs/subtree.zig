@@ -204,7 +204,6 @@ fn inside(s: *Subtree, at: *const vfs.Name, out: *vfs.Name) vfs.ChangeError![]u8
     return p;
 }
 
-// ---------------------------------------------------------------------
 // Each call: the path joined, the inner call, the path given back.
 
 fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {

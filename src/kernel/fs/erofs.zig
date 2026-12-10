@@ -919,7 +919,6 @@ pub const Volume = struct {
         return @intCast(ino.size);
     }
 
-    // -----------------------------------------------------------------
     // Compressed files
 
     /// The bytes `out` wants of the compressed file `ino`, from `offset`

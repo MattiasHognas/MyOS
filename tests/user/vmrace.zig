@@ -163,7 +163,7 @@ fn mapAt(addr: u64, len: u64) u64 {
     return lib.mmap(addr, len, RW, abi.MAP.FIXED);
 }
 
-// --- The worker threads.
+// The worker threads.
 
 const STACK_SIZE = 64 * 1024;
 const ThreadFn = *const fn (usize) callconv(.c) u32;
@@ -227,7 +227,7 @@ fn more(round: usize, until: u64) bool {
 
 const PART_NS = 150 * std.time.ns_per_ms;
 
-// --- Same range: faults racing `munmap` and `mmap` of it.
+// Same range: faults racing `munmap` and `mmap` of it.
 
 const SAME_PAGES = 512 + 32; // more than a 2 MiB page, and not aligned to one
 var same_area: u64 = 0;
@@ -293,7 +293,7 @@ fn sameRange() void {
     expect(lib.munmap(reservation, SAME_PAGES * PAGE + 2 * HUGE) == 0, 27);
 }
 
-// --- Churn: mappings made and unmapped by every thread, at addresses the
+// Churn: mappings made and unmapped by every thread, at addresses the
 // kernel chooses, so that one is given addresses another has just let go.
 
 const CHURN_PAGES = 4;
@@ -344,7 +344,7 @@ fn churnPart() void {
     stopAll();
 }
 
-// --- Neighbours: the ranges on both sides of one being written to
+// Neighbours: the ranges on both sides of one being written to
 // change, and share its page tables.
 
 const SIDE_PAGES = 64;
@@ -418,7 +418,7 @@ fn neighbours() void {
     expect(lib.munmap(reservation, total * PAGE + 2 * HUGE) == 0, 63);
 }
 
-// --- Protect: no write lands once `mprotect` has made the range read-only.
+// Protect: no write lands once `mprotect` has made the range read-only.
 
 const PROTECT_PAGES = 16;
 var protected: u64 = 0;
@@ -477,7 +477,7 @@ fn protectPart() void {
     expect(lib.munmap(protected, PROTECT_PAGES * PAGE) == 0, 74);
 }
 
-// --- Together: every thread unmaps the same range at once; then some map
+// Together: every thread unmaps the same range at once; then some map
 // it again at its address while the others unmap it.
 
 const TOGETHER_PAGES = 16;

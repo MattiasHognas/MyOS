@@ -36,7 +36,6 @@ const ROOT = myfs.ROOT_INO;
 const BS = fmt.BLOCK;
 const Problem = myfs.check.Problem;
 
-// ---------------------------------------------------------------------------
 // Looking inside an image
 
 fn blockOf(d: *Disk, b: u64) *[BS]u8 {
@@ -171,7 +170,6 @@ fn walkError(v: *Volume) ?anyerror {
     return null;
 }
 
-// ---------------------------------------------------------------------------
 // Superblocks
 
 test "myfs: a valid image checks clean and opens at its newest commit" {
@@ -343,7 +341,6 @@ test "myfs: the newest superblock's other pointers damaged: refused, not guessed
     }
 }
 
-// ---------------------------------------------------------------------------
 // The free-space map
 
 test "myfs: a damaged free-space map is refused and named" {
@@ -400,7 +397,6 @@ test "myfs: a damaged free-space map is refused and named" {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Tree nodes
 
 test "myfs: a tree node damaged: its parent's checksum finds it, and so do operations" {
@@ -500,7 +496,6 @@ test "myfs: a pointer's checksum damaged: the child is refused" {
     try expectEqual(@as(?anyerror, error.Corrupt), walkError(v));
 }
 
-// ---------------------------------------------------------------------------
 // Items
 
 /// Damage an item's value at `at` by `x`, make the checksums right, and
@@ -600,7 +595,6 @@ test "myfs: an extent damaged, field by field, and its data" {
     }
 }
 
-// ---------------------------------------------------------------------------
 // The mutation loop
 
 // Seed 7, 300 rounds: in each, up to 8 random bytes of blocks the volume
@@ -660,7 +654,6 @@ test "myfs: random damage never crashes, hangs or reaches outside the device (se
     try expect(clean < 300);
 }
 
-// ---------------------------------------------------------------------------
 // Limits
 
 test "myfs: a full volume gives NoSpace, stays whole, and can be emptied" {
@@ -875,7 +868,6 @@ test "myfs: sparse files, up to the largest size" {
     try t.expectClean(d);
 }
 
-// ---------------------------------------------------------------------------
 // Devices
 
 const FailingDisk = struct {
@@ -961,7 +953,6 @@ test "myfs: device block sizes, read-only devices, and devices too small" {
     try expectError(error.ReadOnly, v.create(ROOT, "x", .{}));
 }
 
-// ---------------------------------------------------------------------------
 // mkfs-myfs
 
 test "mkfs-myfs: the command line" {
@@ -1012,7 +1003,6 @@ test "mkfs-myfs: the same command line and files make the same bytes; fsck reads
     try expectEqual(0o100644, i.mode);
 }
 
-// ---------------------------------------------------------------------------
 // The orphan list
 
 /// Which inodes the test says are open (`Volume.KeepOpen`).
@@ -1132,7 +1122,6 @@ test "myfs: an orphan list that is wrong is found" {
     try expectProblem(d, .orphan_bad);
 }
 
-// ---------------------------------------------------------------------------
 // Whiteouts and opaque directories
 
 test "myfs: whiteouts and opaque directories: a volume with them checks clean, and each kind of damage to them is found" {

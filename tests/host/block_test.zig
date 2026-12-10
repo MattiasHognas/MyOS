@@ -391,7 +391,7 @@ fn rep(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
     }
 }
 
-// ---- A request started, and ended by the driver later (`start_pages`)
+// A request started, and ended by the driver later (`start_pages`)
 
 var started_lba: u64 = 0;
 var started_count: u32 = 0;

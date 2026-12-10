@@ -218,7 +218,7 @@ pub fn main() noreturn {
     expect(info.procs >= 1 and info.totalswap == 0, 107);
     expect(lib.syscall(Sys.sysinfo, 8, 0, 0) == lib.err(.FAULT), 108);
 
-    // --- The vDSO's clock, as glibc and Go call it, against the system call.
+    // The vDSO's clock, as glibc and Go call it, against the system call.
     const vdso_clock = vdsoSymbol(vdso_base, "__vdso_clock_gettime") orelse lib.exit(162);
     const clock_fn: *const fn (i32, *abi.TimeSpec) callconv(.c) i32 = @ptrFromInt(vdso_clock);
     for ([_]i32{ abi.CLOCK.MONOTONIC, abi.CLOCK.REALTIME, abi.CLOCK.BOOTTIME, abi.CLOCK.MONOTONIC_COARSE }) |clk| {

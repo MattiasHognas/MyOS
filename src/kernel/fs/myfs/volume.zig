@@ -294,7 +294,6 @@ pub const Volume = struct {
     /// device's look for sequences does not see. Null: `dev`.
     quiet_dev: ?block.Device = null,
 
-    // -----------------------------------------------------------------
     // Making, opening, closing
 
     fn perBlock(dev: *const block.Device) OpenError!u32 {
@@ -603,7 +602,6 @@ pub const Volume = struct {
         };
     }
 
-    // -----------------------------------------------------------------
     // Commit
 
     /// Make everything done since the last commit the volume's state on
@@ -738,7 +736,6 @@ pub const Volume = struct {
         v.touched = .{};
     }
 
-    // -----------------------------------------------------------------
     // Guards
 
     fn readable(v: *Volume) Error!void {
@@ -785,7 +782,6 @@ pub const Volume = struct {
         return e;
     }
 
-    // -----------------------------------------------------------------
     // Items
 
     fn inodeKey(ino: u64) Key {
@@ -942,7 +938,6 @@ pub const Volume = struct {
         v.changed = true;
     }
 
-    // -----------------------------------------------------------------
     // Looking up and listing
 
     /// Inode `ino`; `error.NotFound` if there is none.
@@ -1049,7 +1044,6 @@ pub const Volume = struct {
         return .{ .dir = dir, .name = name };
     }
 
-    // -----------------------------------------------------------------
     // Making
 
     /// What a new inode is made with.
@@ -1219,7 +1213,6 @@ pub const Volume = struct {
         try v.putInode(dir, d);
     }
 
-    // -----------------------------------------------------------------
     // Removing
 
     /// Blocks removing the last name of a file can cost beyond its inode:
@@ -1367,7 +1360,6 @@ pub const Volume = struct {
         try v.putInode(dir, d);
     }
 
-    // -----------------------------------------------------------------
     // For a layer laid over others: whiteouts, opaque directories
     // (`mkdirOpaque`), and files made with no name and linked later. Each
     // call is one operation, so whole or not there after a crash
@@ -1717,7 +1709,6 @@ pub const Volume = struct {
         try v.putInode(dir, &d);
     }
 
-    // -----------------------------------------------------------------
     // Metadata
 
     /// Change inode `ino`'s mode, owner, group or times: those `a` gives.
@@ -1746,7 +1737,6 @@ pub const Volume = struct {
         v.putInode(ino, &i) catch |e| return v.fail(e);
     }
 
-    // -----------------------------------------------------------------
     // Data
 
     fn extentKey(ino: u64, fblock: u64) Key {

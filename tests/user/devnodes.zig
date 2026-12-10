@@ -100,7 +100,7 @@ fn own(slot: usize, dir: []const u8, what: []const u8) [*:0]const u8 {
 }
 
 pub fn main() noreturn {
-    // --- The standard nodes, as Linux's devtmpfs makes them.
+    // The standard nodes, as Linux's devtmpfs makes them.
     expect(isChar("/dev/null", 1, 3, 0o666) and isChar("/dev/zero", 1, 5, 0o666) and isChar("/dev/full", 1, 7, 0o666), 1);
     expect(isChar("/dev/random", 1, 8, 0o666) and isChar("/dev/urandom", 1, 9, 0o666), 2);
     expect(isChar("/dev/tty", 5, 0, 0o666) and isChar("/dev/console", 5, 1, 0o600) and isChar("/dev/ptmx", 5, 2, 0o666), 3);
@@ -117,7 +117,7 @@ pub fn main() noreturn {
     expect(write(full, "x") == lib.err(.NOSPC), 8);
     _ = lib.close(full);
 
-    // --- `/dev/null`'s number, made in `/tmp`: `/dev/null` there.
+    // `/dev/null`'s number, made in `/tmp`: `/dev/null` there.
     const tmp_null = own(0, "/tmp", "null");
     expect(mknod(tmp_null, S.IFCHR | 0o600, makedev(1, 3)) == 0, 10);
     expect(mknod(tmp_null, S.IFCHR | 0o600, makedev(1, 3)) == lib.err(.EXIST), 10);
@@ -140,7 +140,7 @@ pub fn main() noreturn {
     _ = lib.close(fd);
     expect(lib.syscall(Sys.unlink, @intFromPtr(link), 0, 0) == 0 and lib.syscall(Sys.unlink, @intFromPtr(renamed), 0, 0) == 0, 18);
 
-    // --- A number no device has: the node is made, its open fails.
+    // A number no device has: the node is made, its open fails.
     const none = own(0, "/tmp", "none");
     expect(mknod(none, S.IFCHR | 0o600, makedev(42, 7)) == 0, 20);
     expect(open(none, O.RDONLY) == lib.err(.NXIO), 21);
@@ -148,7 +148,7 @@ pub fn main() noreturn {
     expect(mknod(none, S.IFBLK | 0o600, makedev(259, 250)) == 0 and open(none, O.RDONLY) == lib.err(.NXIO), 23);
     expect(lib.syscall(Sys.unlink, @intFromPtr(none), 0, 0) == 0, 24);
 
-    // --- In `/dev`: a node made, its mode and owner changed, renamed,
+    // In `/dev`: a node made, its mode and owner changed, renamed,
     // removed and made again, as on Linux's devtmpfs.
     const in_dev = own(0, "/dev", "zero");
     expect(mknod(in_dev, S.IFCHR | 0o666, makedev(1, 5)) == 0, 30);
@@ -171,10 +171,10 @@ pub fn main() noreturn {
     const dir = own(2, "/dev", "dir");
     expect(lib.syscall(Sys.mkdir, @intFromPtr(dir), 0o755, 0) == 0 and lib.syscall(Sys.rmdir, @intFromPtr(dir), 0, 0) == 0, 39);
 
-    // --- Where no node can be made: in `/dev/pts`.
+    // Where no node can be made: in `/dev/pts`.
     expect(mknod("/dev/pts/devnodes", S.IFCHR | 0o600, makedev(1, 3)) == lib.err(.PERM), 40);
 
-    // --- `/dev` mounted again, in `/tmp`: the same nodes.
+    // `/dev` mounted again, in `/tmp`: the same nodes.
     const again = own(3, "/tmp", "dev");
     expect(lib.syscall(Sys.mkdir, @intFromPtr(again), 0o755, 0) == 0, 50);
     expect(lib.syscall6(Sys.mount, @intFromPtr("devtmpfs"), @intFromPtr(again), @intFromPtr("devtmpfs"), 0, 0, 0) == 0, 51);
@@ -192,7 +192,7 @@ pub fn main() noreturn {
     expect(stat(seen_there) != null and lib.syscall(Sys.unlink, @intFromPtr(seen_there), 0, 0) == 0 and stat(seen) == null, 55);
     expect(lib.syscall(Sys.umount2, @intFromPtr(again), 0, 0) == 0 and lib.syscall(Sys.rmdir, @intFromPtr(again), 0, 0) == 0, 56);
 
-    // --- A disk opened for writing by a node of its own, made outside
+    // A disk opened for writing by a node of its own, made outside
     // `/dev`: refused (`EBUSY`) while a partition of it is mounted, as
     // through `/dev`'s; allowed once it is not. Nothing is written.
     const disk = stat("/dev/nvme0n1") orelse lib.exit(70);
@@ -227,7 +227,7 @@ pub fn main() noreturn {
     expect(gstatus == 0, 80); // another user: `EACCES`
     expect(lib.syscall(Sys.unlink, @intFromPtr(disk_node), 0, 0) == 0 and lib.syscall(Sys.unlink, @intFromPtr(part_node), 0, 0) == 0, 81);
 
-    // --- Another user may make a FIFO, not a device's node.
+    // Another user may make a FIFO, not a device's node.
     const child = lib.syscall(Sys.fork, 0, 0, 0);
     if (child == 0) {
         if (lib.syscall(Sys.setuid, 1000, 0, 0) != 0) lib.exit(61);

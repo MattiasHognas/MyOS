@@ -163,7 +163,7 @@ pub fn main() noreturn {
     lib.exit(0);
 }
 
-// --- capget as libcap asks it, and /proc.
+// capget as libcap asks it, and /proc.
 
 fn asked() noreturn {
     // The version probe: an unknown version with no data is 0, and the
@@ -196,7 +196,7 @@ fn asked() noreturn {
     lib.exit(0);
 }
 
-// --- capset, and what a capability not effective takes away.
+// capset, and what a capability not effective takes away.
 
 fn bindPort(port: u16) u64 {
     const fd = lib.syscall(Sys.socket, abi.AF.INET, abi.SOCK.STREAM, 0);
@@ -237,7 +237,7 @@ fn capsetRules() noreturn {
     lib.exit(0);
 }
 
-// --- PR_SET_KEEPCAPS.
+// PR_SET_KEEPCAPS.
 
 fn keepcaps() noreturn {
     expect(prctl(PR.GET_KEEPCAPS, 0, 0, 0, 0) == 0, 50);
@@ -262,7 +262,7 @@ fn afterKeepcaps() noreturn {
     lib.exit(0);
 }
 
-// --- The bounding set.
+// The bounding set.
 
 fn bounding() noreturn {
     expect(prctl(PR.CAPBSET_READ, CAP_NET_RAW, 0, 0, 0) == 1 and prctl(PR.CAPBSET_READ, 41, 0, 0, 0) == EINVAL, 70);
@@ -282,7 +282,7 @@ fn afterBound() noreturn {
     lib.exit(0);
 }
 
-// --- The ambient set.
+// The ambient set.
 
 fn ambient() noreturn {
     const A = PR.CAP_AMBIENT;
@@ -318,7 +318,7 @@ fn afterAmbient() noreturn {
     lib.exit(0);
 }
 
-// --- PR_SET_NO_NEW_PRIVS.
+// PR_SET_NO_NEW_PRIVS.
 
 fn noNewPrivs() noreturn {
     expect(prctl(PR.GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 0, 100);
@@ -342,7 +342,7 @@ fn afterNoNewPrivs() noreturn {
     lib.exit(0);
 }
 
-// --- The secure bits.
+// The secure bits.
 
 fn securebits() noreturn {
     expect(prctl(PR.GET_SECUREBITS, 0, 0, 0, 0) == 0, 110);
@@ -358,7 +358,7 @@ fn securebits() noreturn {
     lib.exit(0);
 }
 
-// --- The files' capabilities follow the filesystem user.
+// The files' capabilities follow the filesystem user.
 
 fn filesystemCaps() noreturn {
     expect(lib.syscall(Sys.setfsuid, 1000, 0, 0) == 0, 120);

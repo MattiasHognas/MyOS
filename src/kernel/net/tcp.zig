@@ -1199,7 +1199,6 @@ pub const Connection = struct {
         return .{ .rx = .{ .buf = rx }, .tx = .{ .buf = tx } };
     }
 
-    // -----------------------------------------------------------------
     // What the program does
 
     /// Open to `remote` from `local`, starting at sequence number `iss`
@@ -1444,7 +1443,6 @@ pub const Connection = struct {
         self.xmit.reset(self.snd_una);
     }
 
-    // -----------------------------------------------------------------
     // What comes from the wire
 
     /// The window segments are taken in: the room in `rx`, never less
@@ -2136,7 +2134,6 @@ pub const Connection = struct {
         self.undo_retrans += 1;
     }
 
-    // -----------------------------------------------------------------
     // Loss recovery with SACK: RFC 6675's scoreboard (`sacked`, what the
     // peer holds above `snd_una`; `pipe`, what is taken to be on the
     // wire; `nextSeg`, what goes again next), with what is lost found by
@@ -2700,7 +2697,6 @@ pub const Connection = struct {
         self.stopRecoveryTimers();
     }
 
-    // -----------------------------------------------------------------
     // What goes to the wire
 
     /// When `transmit` must be asked again though nothing came and the

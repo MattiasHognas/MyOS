@@ -65,7 +65,6 @@ const RUN_NS: u64 = 150 * std.time.ns_per_ms;
 const MAX_COPIES = 8;
 const PAGE = 4096;
 
-// ---------------------------------------------------------------------------
 // Output and time.
 
 var out_buf: [256]u8 = undefined;
@@ -101,7 +100,6 @@ fn exit(code: u8) noreturn {
     linux.exit_group(code);
 }
 
-// ---------------------------------------------------------------------------
 // Running a benchmark.
 
 /// An operation, done `n` times per call; returns false on failure.
@@ -209,7 +207,6 @@ fn copyMain(op: Op, result: *f64) void {
     httpClose(); // a thread that asked a server has a connection of its own
 }
 
-// ---------------------------------------------------------------------------
 // The operations.
 
 /// The cheapest system call there is.
@@ -393,8 +390,6 @@ fn opForkWait(n: u64) bool {
     return true;
 }
 
-// ---------------------------------------------------------------------------
-
 /// The CPUs this process may run on.
 fn cpuCount() usize {
     var mask: [128]u8 = @splat(0);
@@ -506,7 +501,6 @@ pub fn main(init: std.process.Init.Minimal) void {
     exit(0);
 }
 
-// ---------------------------------------------------------------------------
 // The web servers.
 
 const HTTP_PORT = 8080;
@@ -665,7 +659,6 @@ fn runHttp(cpus: usize) void {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Connections made and closed.
 
 const CONNECT_PORT = 8090;
@@ -742,7 +735,6 @@ fn runConnections(cpus: usize) void {
     while (copies <= @min(cpus, MAX_COPIES)) : (copies *= 2) benchCopies("tcp_connect", opConnect, copies);
 }
 
-// ---------------------------------------------------------------------------
 // Receiving from the host, through the network card.
 
 /// The port of the host's end of the network (`tools/net-peer`), reached
@@ -822,7 +814,6 @@ fn runDotnet() void {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Storage.
 //
 // The NVMe disk `run.sh` gives both guests (`/dev/nvme0n1`, a raw file of
@@ -1072,7 +1063,7 @@ fn seedFor(copy: usize) u64 {
     return (fs_seed ^ ((copy + 1) *% 0xBF58_476D_1CE4_E5B9)) | 1;
 }
 
-// --- Sequential.
+// Sequential.
 
 fn prepSeqWrite(_: usize) bool {
     var buf: [128]u8 = undefined;
@@ -1131,7 +1122,7 @@ fn opSeqRead(copy: usize, copies: usize) ?u64 {
     return calls;
 }
 
-// --- Random, 4 KiB at a time.
+// Random, 4 KiB at a time.
 
 fn prepRandFiles(copies: usize) bool {
     var buf: [128]u8 = undefined;
@@ -1201,7 +1192,7 @@ fn opRandWriteCold(copy: usize, _: usize) ?u64 {
     return randWrite(copy, RAND_COLD_OPS);
 }
 
-// --- The database's shape: small appends, each made durable.
+// The database's shape: small appends, each made durable.
 
 fn prepAppend(copies: usize) bool {
     var buf: [128]u8 = undefined;
@@ -1228,7 +1219,7 @@ fn opAppend(copy: usize, _: usize) ?u64 {
     return APPEND_OPS;
 }
 
-// --- Many small files in one directory (one per copy).
+// Many small files in one directory (one per copy).
 
 /// The copy's directory emptied of what `opCreate` makes, and there.
 fn emptyCreateDir(copy: usize) bool {
@@ -1296,7 +1287,7 @@ fn opUnlink(copy: usize, _: usize) ?u64 {
     return CREATE_N;
 }
 
-// --- A large directory.
+// A large directory.
 
 fn prepBig(_: usize) bool {
     var buf: [128]u8 = undefined;
@@ -1338,7 +1329,7 @@ fn opLookupCold(copy: usize, _: usize) ?u64 {
     return lookup(copy, LOOKUP_COLD_OPS);
 }
 
-// --- A tree walked.
+// A tree walked.
 
 fn prepTree(_: usize) bool {
     var buf: [128]u8 = undefined;
@@ -1500,7 +1491,7 @@ fn storageSet(cpus: usize) void {
     fsBench("tree_walk", 1, prepTree, opWalk);
 }
 
-// --- An overlay: a writable filesystem laid over a read-only one.
+// An overlay: a writable filesystem laid over a read-only one.
 
 /// What `overlay_*` measures: the EROFS volume's tree with a directory of
 /// the system's own filesystem laid over it, empty at first, as an

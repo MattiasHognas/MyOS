@@ -161,7 +161,7 @@ check cpio "a.txt" sh -c 'echo a.txt | cpio -o -H newc 2>/dev/null | cpio -t 2>/
 # one file to `tar`, `cp -a` and `du`; a mount point is a device of its
 # own (what `mountpoint` and `find -xdev` go by).
 check tar-hard "2" sh -c 'tar -cf ../h.tar a.txt hard && mkdir x3 && tar -xf ../h.tar -C x3 && stat -c %h x3/a.txt'
-# (`cp -a` says it cannot set a directory's times: FS-34's.)
+# (`cp -a` says it cannot set a directory's times.)
 check cp-a-hard "2 same" sh -c 'mkdir h1 && cp a.txt h1/ && ln h1/a.txt h1/b.txt && { cp -a h1 h2 2>/dev/null; true; } && [ "$(stat -c %i h2/a.txt)" = "$(stat -c %i h2/b.txt)" ] && echo "$(stat -c %h h2/a.txt) same"'
 check du-hard "8" sh -c 'mkdir h3 && dd if=/dev/zero of=h3/f bs=4096 count=2 2>/dev/null && ln h3/f h3/g && du -k -s h3 | cut -f1'
 check mount-dev "other

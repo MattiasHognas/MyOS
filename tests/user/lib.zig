@@ -134,7 +134,7 @@ pub fn run(path: [*:0]const u8) u64 {
     return runArgs(path, null, null);
 }
 
-// --- Startup ---------------------------------------------------------------
+// Startup
 //
 // A program starts the way a Linux program does: the stack pointer is on a
 // 16-byte boundary and points at `argc`, followed by the argument pointers,

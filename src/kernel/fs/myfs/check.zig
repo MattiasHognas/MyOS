@@ -243,7 +243,6 @@ const Checker = struct {
         space.setBit(c.seen, b);
     }
 
-    // -------------------------------------------------------------
     // The free-space map
 
     fn checkMap(c: *Checker) void {
@@ -299,7 +298,6 @@ const Checker = struct {
         }
     }
 
-    // -------------------------------------------------------------
     // The tree
 
     /// Check the node `ptr` points to, which must have level `level` and
@@ -378,7 +376,6 @@ const Checker = struct {
         return true;
     }
 
-    // -------------------------------------------------------------
     // Items, in key order: an inode's own item, then its entries, then
     // its extents.
 
@@ -535,7 +532,6 @@ const Checker = struct {
         c.cur_info = null;
     }
 
-    // -------------------------------------------------------------
     // Across inodes
 
     fn crossCheck(c: *Checker) void {

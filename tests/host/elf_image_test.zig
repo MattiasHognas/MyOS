@@ -443,7 +443,7 @@ test "elf image: coverage-guided fuzz" {
     try std.testing.fuzz({}, fuzzOne, .{});
 }
 
-// ---- findSection ----
+// findSection
 
 var sect_image: [1024]u8 = undefined;
 

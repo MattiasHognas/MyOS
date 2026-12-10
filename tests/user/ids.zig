@@ -105,7 +105,7 @@ pub fn main() noreturn {
     path_buf[text.len] = 0;
     const path: [*:0]const u8 = @ptrCast(&path_buf);
 
-    // --- A server dropping root: groups first, then the group, the user.
+    // A server dropping root: groups first, then the group, the user.
     const child = lib.syscall(Sys.fork, 0, 0, 0);
     if (child == 0) {
         const groups = [_]u32{ 10, 20 };
@@ -150,7 +150,7 @@ pub fn main() noreturn {
     }
     expect(wait(child) == 0, 30);
 
-    // --- Dropped for a while, with root kept as the saved user: back.
+    // Dropped for a while, with root kept as the saved user: back.
     const second = lib.syscall(Sys.fork, 0, 0, 0);
     if (second == 0) {
         expect(lib.syscall(Sys.setresuid, NONE, 1000, 0) == 0, 40);
@@ -167,7 +167,7 @@ pub fn main() noreturn {
     }
     expect(wait(second) == 0, 47);
 
-    // --- User 0 kept only as the saved user: `execve` makes the saved
+    // User 0 kept only as the saved user: `execve` makes the saved
     // user the effective one, as Linux does, so the program it runs has
     // no way back; AT_SECURE 0 (Linux looks at the effective ones).
     const third = lib.syscall(Sys.fork, 0, 0, 0);

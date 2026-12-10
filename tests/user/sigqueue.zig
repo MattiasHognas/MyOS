@@ -109,7 +109,7 @@ pub fn main() noreturn {
     const me = lib.syscall(Sys.getpid, 0, 0, 0);
     var info: SigInfo = .{};
 
-    // --- Three of one real-time signal, each with its value, and two of a
+    // Three of one real-time signal, each with its value, and two of a
     // standard one: rt_sigtimedwait takes the three in order, the two once.
     block(bit(RT1) | bit(SIGUSR1));
     expect(queue(me, RT1, SI_QUEUE, 1) == 0 and queue(me, RT1, SI_QUEUE, 2) == 0 and queue(me, RT1, SI_QUEUE, 3) == 0, 1);
@@ -125,7 +125,7 @@ pub fn main() noreturn {
     expect(timedWait(bit(SIGUSR1), &info, 0) == lib.err(.AGAIN), 8); // the second was the same one
     expect(lib.syscall(Sys.rt_sigpending, @intFromPtr(&pending), abi.SIGSET_SIZE, 0) == 0 and pending & (bit(RT1) | bit(SIGUSR1)) == 0, 9);
 
-    // --- A timeout ends the wait.
+    // A timeout ends the wait.
     const before = nowMs();
     expect(timedWait(bit(RT1), &info, 30) == lib.err(.AGAIN) and nowMs() - before >= 25, 10);
     // Bad arguments.
@@ -136,7 +136,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.rt_sigqueueinfo, me, 99, @intFromPtr(&info)) == lib.err(.INVAL), 13);
     expect(queue(99999, RT1, SI_QUEUE, 0) == lib.err(.SRCH), 14);
 
-    // --- A handler gets each one, in order, with its value.
+    // A handler gets each one, in order, with its value.
     const act = abi.SigAction{ .handler = @intFromPtr(&onRt), .flags = SA_SIGINFO | SA_RESTORER, .restorer = @intFromPtr(&sq_restorer), .mask = 0 };
     expect(lib.syscall6(Sys.rt_sigaction, RT2, @intFromPtr(&act), 0, abi.SIGSET_SIZE, 0, 0) == 0, 20);
     block(bit(RT2));
@@ -147,7 +147,7 @@ pub fn main() noreturn {
     unblock(bit(RT2));
     expect(seen_count == 3 and seen[0] == 9 and seen[1] == 7 and seen[2] == 8, 24); // the thread's own first
 
-    // --- Another process: a value reaches it; pretending to be the
+    // Another process: a value reaches it; pretending to be the
     // kernel (si_code 0 or more) does not.
     const child = lib.syscall(Sys.fork, 0, 0, 0);
     if (child == 0) {
@@ -164,7 +164,7 @@ pub fn main() noreturn {
     var status: i32 = 0;
     expect(wait4(child, &status) == child and status == 42 << 8, 32);
 
-    // --- A signalfd.
+    // A signalfd.
     block(bit(RT4) | bit(SIGUSR2));
     const mask: u64 = bit(RT4) | bit(SIGUSR2);
     const sfd = lib.syscall6(Sys.signalfd4, @bitCast(@as(i64, -1)), @intFromPtr(&mask), abi.SIGSET_SIZE, abi.SFD.NONBLOCK, 0, 0);
@@ -209,7 +209,7 @@ pub fn main() noreturn {
     expect(wait4(sender, &status) == sender and status == 0, 62);
     for ([_]u64{ sfd, wfd, ep }) |fd| _ = lib.close(fd);
 
-    // --- The queue has a limit: RLIMIT_SIGPENDING, lowered in a child.
+    // The queue has a limit: RLIMIT_SIGPENDING, lowered in a child.
     const limited = lib.syscall(Sys.fork, 0, 0, 0);
     if (limited == 0) {
         const lim: abi.RLimit = .{ .cur = 4, .max = 4 };

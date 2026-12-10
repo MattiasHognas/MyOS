@@ -17,11 +17,12 @@
 //!
 //! What is freed when:
 //!
-//! | When | What |
-//! | --- | --- |
-//! | `exit` | open files; the address space (all the process's memory); its place in the process tree; then its exit status becomes available and waiters wake |
-//! | its thread is reaped | the kernel stack, the thread |
-//! | the last reference is released | the `Process` structure and its name |
+//! - At `exit`: open files; the address space (all the process's
+//!   memory); its place in the process tree; then its exit status
+//!   becomes available and waiters wake.
+//! - When its thread is reaped: the kernel stack, the thread.
+//! - When the last reference is released: the `Process` structure and
+//!   its name.
 //!
 //! The memory goes before the waiters are woken, so whoever waited for a
 //! process can use what it had: a parent that runs one child after another
@@ -3127,7 +3128,7 @@ noinline fn replaceProgram(p: *Process, img: *const Image, name: []const u8, exe
 /// own credentials. The view's lists are narrowed only by the process
 /// itself, `setViewIds`, which another of its threads can still do
 /// between this and `execWith` ending them: the program then holds an
-/// ID the view leaves out. Open, VIEW-24.)
+/// ID the view leaves out. Not closed yet.)
 fn execCred(p: *Process, me: *thread.Thread, file: cred_mod.File) cred_mod.Exec {
     const groups: []const u32 = if (me.groups) |g| g.ids else &.{};
     const after = cred_mod.exec(&me.cred, groups, file);

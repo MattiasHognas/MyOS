@@ -386,7 +386,6 @@ fn fetchList(url: []const u8) ?[]const u8 {
     return list_buf[0..sink.have];
 }
 
-// ---------------------------------------------------------------------------
 // Step 1: fetch.
 
 fn fetchAll(root: i32, list_text: []const u8, archive: []const u8, count: usize) bool {
@@ -599,7 +598,6 @@ fn describe(e: http.Error) []const u8 {
     };
 }
 
-// ---------------------------------------------------------------------------
 // Step 2: unpack.
 
 fn unpackAll(root: i32, list_text: []const u8, count: usize) bool {
@@ -754,7 +752,6 @@ fn dpkgDatabase(root: i32) bool {
     return true;
 }
 
-// ---------------------------------------------------------------------------
 // Step 3: install, by `dpkg`.
 
 const Installed = union(enum) {
@@ -1161,7 +1158,6 @@ fn writeFile(root: i32, path: [*:0]const u8, content: []const u8, mode: linux.mo
     return true;
 }
 
-// ---------------------------------------------------------------------------
 // Step 4: where `apt` fetches from.
 
 const SOURCES = "etc/apt/sources.list";
@@ -1194,7 +1190,6 @@ fn aptSources(root: i32, archive: []const u8) bool {
     return true;
 }
 
-// ---------------------------------------------------------------------------
 // Step 5: the userland of the next boot.
 
 const LINK = "/var/lib/myos/userland";
@@ -1224,7 +1219,6 @@ fn makeLink() bool {
     return true;
 }
 
-// ---------------------------------------------------------------------------
 // `userland remove debian`.
 
 /// What the tree is renamed to before it is deleted (`.removing` after
@@ -1630,8 +1624,6 @@ fn markForRemoval(yes: bool) u8 {
     u.print(1, "userland: Debian is marked to be removed ({s}). Nothing has changed yet: the next boot is MyOS's own, and deletes Debian's tree before its prompt (`reboot` starts it). `rm {s}` before then keeps Debian.\n", .{ MARK, MARK });
     return 0;
 }
-
-// ---------------------------------------------------------------------------
 
 /// Every directory of `path` (below `dir`) made if missing.
 fn makePath(dir: i32, path: []const u8) bool {

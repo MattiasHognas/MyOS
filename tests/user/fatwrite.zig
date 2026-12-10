@@ -138,7 +138,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.chdir, @intFromPtr(dir_z), 0, 0) == 0, 11);
     expect(std.mem.eql(u8, listing("."), ""), 12);
 
-    // --- A file with a long name: made, written, read back in any case.
+    // A file with a long name: made, written, read back in any case.
     const fd = open("A Note with a Long Name.txt", O.RDWR | O.CREAT | O.EXCL);
     expect(!lib.isError(fd), 20);
     expect(open("a note with a long name.TXT", O.WRONLY | O.CREAT | O.EXCL) == lib.err(.EXIST), 21);
@@ -163,7 +163,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.fsync, fd, 0, 0) == 0 and lib.syscall(Sys.fdatasync, fd, 0, 0) == 0 and lib.syscall(Sys.syncfs, fd, 0, 0) == 0, 34);
     _ = lib.close(fd);
 
-    // --- 300 KiB in pieces that do not match the clusters, read back;
+    // 300 KiB in pieces that do not match the clusters, read back;
     // the room it takes is in statfs, and comes back.
     const big = open("big.bin", O.RDWR | O.CREAT);
     var piece: [1000]u8 = undefined;
@@ -195,7 +195,7 @@ pub fn main() noreturn {
     expect(umount("/mnt") == lib.err(.BUSY), 49);
     _ = lib.close(held);
 
-    // --- Directories.
+    // Directories.
     expect(call1(Sys.mkdir, "Sub Directory") == 0 and call1(Sys.mkdir, "sub directory/deeper") == 0, 50);
     put("Sub Directory/deeper/b", "B");
     expect(std.mem.eql(u8, contents("SUB DIRECTORY/./deeper/../deeper/B"), "B"), 51);
@@ -207,7 +207,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.unlinkat, sub, @intFromPtr("c"), 0) == 0, 55);
     _ = lib.close(sub);
 
-    // --- Renaming: a new name, over a file, a directory moved.
+    // Renaming: a new name, over a file, a directory moved.
     expect(rename("A Note with a Long Name.txt", "note.txt") == 0 and std.mem.eql(u8, contents("NOTE.TXT"), "Jello\x00\x00\x00"), 60);
     put("other", "old contents");
     expect(rename("note.txt", "other") == 0 and std.mem.eql(u8, contents("other"), "Jello\x00\x00\x00") and stat("note.txt") == null, 61);
@@ -217,7 +217,7 @@ pub fn main() noreturn {
     expect(rename("other", "/etc/other") == lib.err(.XDEV), 65);
     expect(std.mem.eql(u8, listing("."), "other moved"), 66);
 
-    // --- What FAT cannot hold: EPERM, as Linux's vfat says.
+    // What FAT cannot hold: EPERM, as Linux's vfat says.
     expect(lib.syscall(Sys.link, @intFromPtr("other"), @intFromPtr("hard"), 0) == lib.err(.PERM), 70);
     expect(lib.syscall(Sys.symlink, @intFromPtr("other"), @intFromPtr("soft"), 0) == lib.err(.PERM), 71);
     expect(lib.syscall6(Sys.mknodat, CWD, @intFromPtr("fifo"), S.IFIFO | 0o600, 0, 0, 0) == lib.err(.PERM), 72);
@@ -237,7 +237,7 @@ pub fn main() noreturn {
     expect(stat("timed").?.mtime.sec > 1_700_000_000, 81); // the wall clock
     expect(call1(Sys.unlink, "timed") == 0, 82);
 
-    // --- A program copied here runs from here (FAT files are 0755).
+    // A program copied here runs from here (FAT files are 0755).
     const src = open("/test/hello", O.RDONLY);
     const dst = open("hello", O.WRONLY | O.CREAT);
     while (true) {
@@ -251,7 +251,7 @@ pub fn main() noreturn {
     expect(stat("hello").?.size == stat("/test/hello").?.size, 92);
     expect(lib.run("hello") == 0, 93);
 
-    // --- And away with all of it: the room is back.
+    // And away with all of it: the room is back.
     expect(call1(Sys.unlink, "hello") == 0 and call1(Sys.unlink, "other") == 0, 100);
     expect(call1(Sys.unlink, "moved/deeper/b") == 0 and call1(Sys.rmdir, "moved/deeper") == 0 and call1(Sys.rmdir, "moved") == 0, 101);
     expect(lib.syscall(Sys.chdir, @intFromPtr("/"), 0, 0) == 0 and call1(Sys.rmdir, dir_z) == 0 and stat(dir_z) == null, 102);
@@ -259,7 +259,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.sync, 0, 0, 0) == 0, 104);
     expect(umount("/mnt") == 0, 105);
 
-    // --- Read-only: every change refused; what was there is there.
+    // Read-only: every change refused; what was there is there.
     expect(mount("/dev/nvme0n1p2", "/mnt", "vfat", abi.MS.RDONLY) == 0, 110);
     expect(open("/mnt/new.txt", O.WRONLY | O.CREAT) == lib.err(.ROFS) and open("/mnt/README.TXT", O.RDWR) == lib.err(.ROFS), 111);
     expect(call1(Sys.mkdir, "/mnt/dir") == lib.err(.ROFS) and call1(Sys.unlink, "/mnt/README.TXT") == lib.err(.ROFS), 112);

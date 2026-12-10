@@ -123,7 +123,7 @@ pub fn main() noreturn {
     var root2_buf: [64]u8 = undefined;
     const root: [*:0]const u8 = @ptrCast((std.fmt.bufPrint(&root_buf, "{s}\x00", .{root_text}) catch lib.exit(251)).ptr);
     const root2: [*:0]const u8 = @ptrCast((std.fmt.bufPrint(&root2_buf, "{s}2\x00", .{root_text}) catch lib.exit(251)).ptr);
-    // --- /tmp is there, a directory, and can be written; the rest cannot.
+    // /tmp is there, a directory, and can be written; the rest cannot.
     expect(stat(root).?.mode & S.IFMT == S.IFDIR, 1);
     expect(lib.syscall(Sys.access, @intFromPtr(root), abi.ACCESS.W_OK, 0) == 0, 2);
     expect(open("/etc/new", O.WRONLY | O.CREAT) == lib.err(.ROFS), 3);
@@ -142,7 +142,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.chdir, @intFromPtr(dir_z), 0, 0) == 0, 12);
     expect(std.mem.eql(u8, listing("."), ""), 13);
 
-    // --- A file: made, written, read back.
+    // A file: made, written, read back.
     expect(open("note", O.RDONLY) == lib.err(.NOENT), 20);
     const fd = open("note", O.WRONLY | O.CREAT | O.EXCL);
     expect(!lib.isError(fd), 21);
@@ -220,7 +220,7 @@ pub fn main() noreturn {
     _ = lib.close(vfd);
     expect(call1(Sys.unlink, "vec") == 0, 64);
 
-    // --- A megabyte, in pieces that do not match the blocks it is kept in.
+    // A megabyte, in pieces that do not match the blocks it is kept in.
     const big = open("big", O.RDWR | O.CREAT);
     var piece: [1000]u8 = undefined;
     var total: usize = 0;
@@ -240,7 +240,7 @@ pub fn main() noreturn {
     expect(lib.read(big, &piece) == 0, 54);
     _ = lib.close(big);
 
-    // --- A removed file lives on for whoever has it open.
+    // A removed file lives on for whoever has it open.
     const held = open("big", O.RDONLY);
     expect(call1(Sys.unlink, "big") == 0 and call1(Sys.unlink, "big") == lib.err(.NOENT), 60);
     expect(stat("big") == null and std.mem.eql(u8, listing("."), "note"), 61);
@@ -248,7 +248,7 @@ pub fn main() noreturn {
     expect(piece[0] == @as(u8, @truncate((1 << 19) *% 31 >> 3)), 63);
     _ = lib.close(held);
 
-    // --- Directories.
+    // Directories.
     expect(call1(Sys.mkdir, "sub") == 0 and call1(Sys.mkdir, "sub/deeper") == 0, 70);
     expect(call1(Sys.mkdir, "no/such/place") == lib.err(.NOENT) and call1(Sys.mkdir, "note/inside") == lib.err(.NOTDIR), 71);
     put("sub/a", "A");
@@ -267,7 +267,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.unlinkat, sub, @intFromPtr("c"), 0) == 0 and lib.syscall(Sys.unlinkat, sub, @intFromPtr("a"), 8) == lib.err(.INVAL), 80);
     _ = lib.close(sub);
 
-    // --- Renaming.
+    // Renaming.
     expect(rename("note", "letter") == 0 and stat("note") == null and std.mem.eql(u8, contents("letter"), "new"), 85);
     put("other", "old contents");
     expect(rename("letter", "other") == 0 and std.mem.eql(u8, contents("other"), "new"), 86); // replaced
@@ -295,7 +295,7 @@ pub fn main() noreturn {
     _ = lib.close(nothing);
     expect(call1(Sys.unlink, "nothing") == 0, 99);
 
-    // --- A program copied here runs from here.
+    // A program copied here runs from here.
     const src = open("/test/hello", O.RDONLY);
     const dst = open("hello", O.WRONLY | O.CREAT);
     while (true) {
@@ -336,7 +336,7 @@ pub fn main() noreturn {
     put("hello", "not a program any more");
     expect(lib.run("hello") == lib.err(.NOEXEC), 104);
 
-    // --- Links: symbolic ones, followed; hard ones, the same file twice.
+    // Links: symbolic ones, followed; hard ones, the same file twice.
     put("target", "linked");
     expect(lib.syscall(Sys.symlink, @intFromPtr("target"), @intFromPtr("soft"), 0) == 0, 120);
     expect(std.mem.eql(u8, contents("soft"), "linked"), 121); // followed
@@ -361,7 +361,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.link, @intFromPtr("/etc/motd"), @intFromPtr("motd"), 0) == lib.err(.XDEV), 133);
     expect(call1(Sys.unlink, "soft") == 0 and call1(Sys.unlink, "dangling") == 0 and call1(Sys.unlink, "hard") == 0, 134);
 
-    // --- Times: set by writing, by utimensat and futimens.
+    // Times: set by writing, by utimensat and futimens.
     {
         put("timed", "x");
         const t0 = stat("timed").?;
@@ -406,7 +406,7 @@ pub fn main() noreturn {
         expect(call1(Sys.unlink, "timed-link") == 0 and call1(Sys.rmdir, "timed-dir") == 0, 237);
     }
 
-    // --- fallocate, posix_fadvise, sendfile, copy_file_range.
+    // fallocate, posix_fadvise, sendfile, copy_file_range.
     {
         put("src", "0123456789");
         const sfd = open("src", O.RDWR);
@@ -437,7 +437,7 @@ pub fn main() noreturn {
         expect(call1(Sys.unlink, "src") == 0 and call1(Sys.unlink, "dst") == 0, 162);
     }
 
-    // --- fchmodat2: fchmodat with flags (the C library's `fchmodat` with
+    // fchmodat2: fchmodat with flags (the C library's `fchmodat` with
     // `AT_SYMLINK_NOFOLLOW` is this call).
     {
         const cwd: u64 = @bitCast(@as(i64, abi.AT_FDCWD));
@@ -459,7 +459,7 @@ pub fn main() noreturn {
         expect(call1(Sys.unlink, "moded") == 0 and call1(Sys.unlink, "moded-link") == 0, 193);
     }
 
-    // --- Names asked again after each change (the kernel keeps what it
+    // Names asked again after each change (the kernel keeps what it
     // was told of each name, missing ones too: every change is seen).
     {
         expect(stat("cache") == null and stat("cache/x") == null, 200); // missing, kept so
@@ -487,7 +487,7 @@ pub fn main() noreturn {
         expect(lib.syscall(Sys.stat, @intFromPtr("hello/x"), @intFromPtr(&st), 0) == lib.err(.NOTDIR), 215);
     }
 
-    // --- Names changed below a directory that was renamed (a change is
+    // Names changed below a directory that was renamed (a change is
     // made in the directory its name is in, not by a path kept from
     // before): each under the new path only, and a tree made at the old
     // path is another.
@@ -507,7 +507,7 @@ pub fn main() noreturn {
         expect(call1(Sys.unlink, "up2/in/f") == 0 and call1(Sys.rmdir, "up2/in") == 0 and call1(Sys.rmdir, "up2") == 0, 230);
     }
 
-    // --- And away with all of it.
+    // And away with all of it.
     expect(call1(Sys.unlink, "hello") == 0 and call1(Sys.unlink, "moved/a") == 0, 110);
     expect(call1(Sys.unlink, "moved/deeper/b") == 0 and call1(Sys.unlink, "moved/deeper/other") == 0, 111);
     expect(call1(Sys.rmdir, "moved/deeper") == 0 and call1(Sys.rmdir, "moved") == 0, 112);

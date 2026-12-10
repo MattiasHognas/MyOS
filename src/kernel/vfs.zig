@@ -1560,7 +1560,7 @@ pub fn prepareWrite(path: []const u8, walked: ?*const Walked, keep_data: bool) E
     // By the path, with nothing expected there: whatever the path names
     // now is copied, if it is a lower layer's, and the caller then asks
     // for its node by the path (the data's way, which goes by the object
-    // with the calls through a descriptor: FS-52).
+    // with the calls through a descriptor).
     const n: Name = .of(at.rest);
     return f(at.fs().ctx, &n, keep_data) catch |e| switch (e) {
         error.Stale => error.NotFound,
@@ -2565,8 +2565,8 @@ fn stillFoundBy(at: *const At, w: ?*const Walked, gen: u64) bool {
 /// the filesystem (by `rest`) if not. Only a change of that name makes it
 /// false: changes of other names in the mount do not.
 ///
-/// What it does not see, while the filesystem is given `rest` (FS-52's
-/// second step gives it the directory): a directory above the name
+/// What it does not see, while the filesystem is given `rest` (until the
+/// filesystem is given the directory): a directory above the name
 /// renamed between the walk and the filesystem's own walk of `rest` (the
 /// name's entry moved with it, and says the same), and a change of the
 /// name already in progress when the caller's began (its entry is

@@ -116,7 +116,7 @@ pub fn main() noreturn {
     const nfds = @max(rd, wr) + 1;
     var byte: [8]u8 = undefined;
 
-    // --- select: nothing to read, room to write; the sets say which.
+    // select: nothing to read, room to write; the sets say which.
     {
         var r = setOf(&.{rd});
         var tv: abi.TimeVal = .{ .sec = 0, .usec = 0 };
@@ -141,7 +141,7 @@ pub fn main() noreturn {
         expect(lib.read(rd, byte[0..2]) == 2, 9);
     }
 
-    // --- Its refusals.
+    // Its refusals.
     {
         var tv: abi.TimeVal = .{ .sec = 0, .usec = 0 };
         var r = setOf(&.{ rd, 500 });
@@ -161,7 +161,7 @@ pub fn main() noreturn {
         expect(lib.syscall6(Sys.select, 4096, ptr(&big), 0, 0, ptr(&tv), 0) == 0, 17);
     }
 
-    // --- A wait that times out, and one that another process ends: what
+    // A wait that times out, and one that another process ends: what
     // was left of the time is written back.
     {
         var r = setOf(&.{rd});
@@ -178,7 +178,7 @@ pub fn main() noreturn {
         reap(child, 25);
     }
 
-    // --- Descriptors past the first 64 (the sets are longer than a word).
+    // Descriptors past the first 64 (the sets are longer than a word).
     {
         expect(lib.syscall(Sys.dup2, rd, 200, 0) == 200 and lib.syscall(Sys.dup2, wr, 333, 0) == 333, 30);
         var r = setOf(&.{ rd, 200 });
@@ -200,7 +200,7 @@ pub fn main() noreturn {
         _ = lib.close(333);
     }
 
-    // --- pselect6: its time is a timespec, written back; its sixth
+    // pselect6: its time is a timespec, written back; its sixth
     // argument points at a mask's address and size.
     const act = abi.SigAction{ .handler = ptr(&onUsr1), .flags = SA_RESTORER, .restorer = ptr(&select_restorer), .mask = 0 };
     expect(lib.syscall6(Sys.rt_sigaction, SIGUSR1, ptr(&act), 0, abi.SIGSET_SIZE, 0, 0) == 0, 40);
@@ -252,7 +252,7 @@ pub fn main() noreturn {
         expect(pselect(nfds, &r, null, null, ptr(&sig)) == lib.err(.FAULT), 57);
     }
 
-    // --- ppoll: poll with a timespec and a mask.
+    // ppoll: poll with a timespec and a mask.
     {
         var fds = [2]abi.PollFd{
             .{ .fd = @intCast(rd), .events = POLL.IN, .revents = 0 },
@@ -288,7 +288,7 @@ pub fn main() noreturn {
         expect(lib.syscall6(Sys.ppoll, ptr(&fds), 5000, 0, 0, 0, 0) == lib.err(.INVAL), 75);
     }
 
-    // --- The writing end closed: the reader is ready, for the end of the
+    // The writing end closed: the reader is ready, for the end of the
     // file (select's read set takes a hang-up as that).
     {
         _ = lib.close(wr);

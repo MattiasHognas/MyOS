@@ -371,7 +371,6 @@ pub fn kvmclockNanos() ?u64 {
     return if (kvm) kvmNanos() else null;
 }
 
-// ---------------------------------------------------------------------------
 // The TSCs of the CPUs, in step (`tsc_sync.zig` makes what of the readings)
 
 /// How long the boot CPU and a CPU coming up read their TSCs in turn

@@ -108,7 +108,7 @@ fn cpuAgrees(a: *volatile Area) bool {
 pub fn main() noreturn {
     const me = lib.syscall(Sys.getpid, 0, 0, 0);
 
-    // --- Registering: the CPU goes in at once and stays current.
+    // Registering: the CPU goes in at once and stays current.
     expect(rseq(@intFromPtr(&area) + 4, 32, 0, SIG) == lib.err(.INVAL), 1); // not aligned
     expect(rseq(@intFromPtr(&area), 16, 0, SIG) == lib.err(.INVAL), 2); // too short
     expect(rseq(@intFromPtr(&area), 32, 2, SIG) == lib.err(.INVAL), 3); // unknown flag
@@ -120,7 +120,7 @@ pub fn main() noreturn {
     expect(rseq(@intFromPtr(&other), 32, 0, SIG) == lib.err(.INVAL), 8); // another one
     expect(rseq(@intFromPtr(&area), 32, FLAG_UNREGISTER, SIG + 1) == lib.err(.PERM), 9); // wrong signature
 
-    // --- A forked child keeps the registration, in its copy of the area.
+    // A forked child keeps the registration, in its copy of the area.
     // A value no CPU has goes into the copy; the child's first time on a
     // CPU writes the real one.
     @as(*volatile u32, &area.cpu_id).* = 0xFFFF_FFF0;
@@ -130,7 +130,7 @@ pub fn main() noreturn {
     var status: i32 = 0;
     expect(lib.syscall6(Sys.wait4, child, @intFromPtr(&status), 0, 0, 0, 0) == child and status == 0, 10);
 
-    // --- A signal inside the critical section: the thread leaves it at
+    // A signal inside the critical section: the thread leaves it at
     // its abort address. A child sends the signal; if the section were
     // not aborted it would spin for ever, so the child ends it after a
     // while and the check fails instead of hanging.
@@ -159,7 +159,7 @@ pub fn main() noreturn {
     _ = lib.syscall(Sys.kill, @intCast(sender), SIGKILL, 0);
     _ = lib.syscall6(Sys.wait4, sender, @intFromPtr(&status), 0, 0, 0, 0);
 
-    // --- Taken back: the area says so, and can be registered again.
+    // Taken back: the area says so, and can be registered again.
     expect(rseq(@intFromPtr(&area), 32, FLAG_UNREGISTER, SIG) == 0, 15);
     expect(area.cpu_id == 0xFFFF_FFFF, 16);
     expect(rseq(@intFromPtr(&area), 32, FLAG_UNREGISTER, SIG) == lib.err(.INVAL), 17); // nothing registered

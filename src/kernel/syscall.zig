@@ -2424,7 +2424,7 @@ fn sysPrctl(option: u64, arg: u64, arg3: u64, arg4: u64, arg5: u64) u64 {
             return 0;
         },
         // The parent-death signal: none, as `PR_SET_PDEATHSIG` is not
-        // offered yet (PROG-38); `setpriv --dump` asks.
+        // offered yet; `setpriv --dump` asks.
         PR.GET_PDEATHSIG => return if (toUser(arg, @as(i32, 0))) 0 else err(.FAULT),
         PR.CAPBSET_READ => {
             if (!kcred.validCap(arg)) return err(.INVAL);
@@ -5621,7 +5621,6 @@ fn sysFlock(fd: u64, op: u64) u64 {
     return 0;
 }
 
-// ---------------------------------------------------------------------------
 // Signals taken without a handler, and with a value.
 
 /// `rt_sigqueueinfo` (`tid` null) and `rt_tgsigqueueinfo`: send `sig` to
@@ -5881,7 +5880,6 @@ fn inotifyRead(of: *OpenFile, ptr: u64, count: u64) u64 {
     };
 }
 
-// ---------------------------------------------------------------------------
 // Sockets (`socket.zig`): the calls, with what they copy to and from the
 // program.
 
@@ -5965,7 +5963,7 @@ fn sockaddrToUser(name: ksocket.Name, ptr: u64, len_ptr: u64) bool {
     return toUser(len_ptr, @as(u32, @sizeOf(abi.SockaddrIn)));
 }
 
-// --- The Unix domain: its addresses are paths and names, not numbers.
+// The Unix domain: its addresses are paths and names, not numbers.
 
 fn unixKind(kind: u64) ?kunix.Kind {
     return switch (kind & abi.SOCK.TYPE_MASK) {
@@ -6122,7 +6120,7 @@ fn unixRecvFrom(of: *OpenFile, u: *kunix.Unix, ptr: u64, count: u64, flags: u64,
     return if (flags & abi.MSG.TRUNC != 0) full else n;
 }
 
-// --- Netlink (`netlink.zig`): route netlink, whose peer is the kernel.
+// Netlink (`netlink.zig`): route netlink, whose peer is the kernel.
 // Its addresses are `struct sockaddr_nl` (a port and groups); every
 // message is a datagram, answered at once.
 
@@ -6490,7 +6488,7 @@ fn sysConnect(fd: u64, addr: u64, len: u64) u64 {
 /// make a segment of every piece).
 const SOCKET_PIECE = 16 * 1024;
 
-// --- `SO_RCVTIMEO` and `SO_SNDTIMEO`.
+// `SO_RCVTIMEO` and `SO_SNDTIMEO`.
 //
 // A call on a socket that waits (a blocking descriptor, without
 // `MSG_DONTWAIT`) and has a timeout is made of what there is already: the

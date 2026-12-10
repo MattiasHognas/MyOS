@@ -237,7 +237,7 @@ comptime {
 /// of 128 bits folded to 64 (as wyhash does), and folded to 32 bits at
 /// the end: a multiply for the parent and one for every eight bytes of
 /// the name, where FNV-1a took one for every byte, one after another (16
-/// for a name of eight: FS-103). Keyed with `seed`, a secret of the boot
+/// for a name of eight). Keyed with `seed`, a secret of the boot
 /// (`Cache.seed`): what chain a name goes to is not known to a program,
 /// which cannot make names that all go to one (FNV-1a was keyed with
 /// nothing). (The standard library's hashes take kilobytes of stack

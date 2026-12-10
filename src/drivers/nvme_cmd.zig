@@ -91,7 +91,7 @@ pub const io = struct {
     pub const fua: u32 = 1 << 30;
 };
 
-// ---------------------------------------------------------------- status
+// status
 
 /// What a command's status (the 15 bits above the phase tag) means for
 /// the request that sent it.
@@ -150,7 +150,7 @@ pub fn decide(status: u16, retries: u8) Disposition {
     return .retry;
 }
 
-// ---------------------------------------------------------- I/O queues
+// I/O queues
 
 /// The most I/O queue pairs the driver makes: one per CPU up to this many;
 /// a machine with more CPUs shares them (`queueForCpu`). Linux makes one
@@ -224,7 +224,7 @@ pub fn outcome(status: u16) Outcome {
     };
 }
 
-// ------------------------------------------------------- controller state
+// controller state
 
 /// What CSTS says about the controller.
 pub const Health = enum { ready, not_ready, fatal, gone };
@@ -255,7 +255,7 @@ pub fn doorbellOffset(qid: u16, completion: bool, dstrd: u4) usize {
     return 0x1000 + (2 * @as(usize, qid) + @intFromBool(completion)) * stride;
 }
 
-// --------------------------------------------------------------- identify
+// identify
 
 /// What the driver uses of Identify Controller.
 pub const Controller = struct {
@@ -360,7 +360,7 @@ pub fn maxBlocks(max_transfer: u32, block_size: u32) u32 {
     return @max(max_transfer / block_size, 1);
 }
 
-// -------------------------------------------------------------------- PRP
+// PRP
 
 /// A command's data pointer.
 pub const Prps = struct {
@@ -421,7 +421,7 @@ pub fn buildPrps(virt: u64, len: u64, pages: anytype, list: []u64, list_phys: u6
     return .{ .prp1 = first, .prp2 = list_phys, .list_entries = n - 1 };
 }
 
-// ----------------------------------------------------------------- queues
+// queues
 
 /// The driver's end of a submission queue of `size` entries: where the
 /// next command goes. The controller is told the new tail through the

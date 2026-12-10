@@ -49,7 +49,7 @@ fn wait(pid: u64) i32 {
 }
 
 pub fn main() noreturn {
-    // --- Making one.
+    // Making one.
     expect(create("x", 0x100) == lib.err(.INVAL), 1); // unknown flag
     expect(create("x", abi.MFD.HUGETLB) == lib.err(.INVAL), 2);
     var long: [300:0]u8 = @splat('a');
@@ -59,7 +59,7 @@ pub fn main() noreturn {
     expect(!lib.isError(fd), 5);
     expect(fcntl(fd, 1, 0) == 1, 6); // FD_CLOEXEC
 
-    // --- A file: written, read back, sized.
+    // A file: written, read back, sized.
     expect(lib.syscall(Sys.write, fd, @intFromPtr("hello"), 5) == 5, 7);
     var buf: [16]u8 = undefined;
     expect(lib.syscall6(Sys.pread64, fd, @intFromPtr(&buf), 5, 0, 0, 0) == 5 and std.mem.eql(u8, buf[0..5], "hello"), 8);
@@ -68,7 +68,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.ftruncate, fd, 2 * PAGE, 0) == 0, 10);
     expect(lib.syscall6(Sys.pread64, fd, @intFromPtr(&buf), 16, 2 * PAGE - 8, 0, 0) == 8 and buf[0] == 0, 11);
 
-    // --- Two shared mappings: written in one, seen in the other; code
+    // Two shared mappings: written in one, seen in the other; code
     // written through the writable one runs through the executable one.
     const rw = mmap(0, 2 * PAGE, PROT_READ | PROT_WRITE, SHARED, @bitCast(fd), 0);
     expect(!lib.isError(rw), 12);
@@ -96,7 +96,7 @@ pub fn main() noreturn {
     }
     expect(wait(writer) & 0x7F == 11, 19); // SIGSEGV
 
-    // --- A private mapping: its writes are its own.
+    // A private mapping: its writes are its own.
     const priv = mmap(0, PAGE, PROT_READ | PROT_WRITE, PRIVATE, @bitCast(fd), 0);
     expect(!lib.isError(priv), 20);
     const pp: [*]volatile u8 = @ptrFromInt(priv);
@@ -104,7 +104,7 @@ pub fn main() noreturn {
     pp[0] = 'P';
     expect(w[0] == 'J', 22);
 
-    // --- fork: the child shares the shared mappings, anonymous ones too.
+    // fork: the child shares the shared mappings, anonymous ones too.
     const anon = mmap(0, PAGE, PROT_READ | PROT_WRITE, SHARED | ANON, -1, 0);
     expect(!lib.isError(anon), 23);
     const a: *volatile u64 = @ptrFromInt(anon);
@@ -122,7 +122,7 @@ pub fn main() noreturn {
     expect(w[2] == 'C' and x[2] == 'C', 26);
     expect(pp[0] == 'P', 27);
 
-    // --- /proc/self/maps shows the shared mappings with the name.
+    // /proc/self/maps shows the shared mappings with the name.
     {
         const maps = lib.syscall(Sys.open, @intFromPtr("/proc/self/maps"), 0, 0);
         expect(!lib.isError(maps), 28);
@@ -139,7 +139,7 @@ pub fn main() noreturn {
         expect(std.mem.indexOf(u8, text[0..n], "/memfd:jit (deleted)") != null, 31);
     }
 
-    // --- Seals.
+    // Seals.
     expect(fcntl(fd, abi.F_GET_SEALS, 0) == 0, 32);
     expect(fcntl(fd, abi.F_ADD_SEALS, abi.F_SEAL.SHRINK) == 0, 33);
     expect(lib.syscall(Sys.ftruncate, fd, PAGE, 0) == lib.err(.PERM), 34);
@@ -167,7 +167,7 @@ pub fn main() noreturn {
     expect(fcntl(plain, abi.F_ADD_SEALS, abi.F_SEAL.WRITE) == lib.err(.PERM), 49);
     expect(fcntl(0, abi.F_GET_SEALS, 0) == lib.err(.INVAL), 50); // not a memory file
 
-    // --- The mapping outlives the descriptor.
+    // The mapping outlives the descriptor.
     _ = lib.syscall(Sys.close, fd, 0, 0);
     expect(@as(*volatile u8, @ptrFromInt(ro)).* == 'J' and @as([*]volatile u8, @ptrFromInt(ro))[2] == 'C', 51);
     expect(lib.syscall(Sys.munmap, ro, PAGE, 0) == 0, 52);

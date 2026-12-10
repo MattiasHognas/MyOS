@@ -148,7 +148,7 @@ fn closeAll(fds: []const u64) void {
 }
 
 pub fn main() noreturn {
-    // --- One port, several listeners: only if all of them ask.
+    // One port, several listeners: only if all of them ask.
     const plain = listener(0, false);
     expect(!lib.isError(plain), 10);
     const plain_port = portOf(plain, Sys.getsockname) orelse 0;
@@ -165,7 +165,7 @@ pub fn main() noreturn {
     }
     expect(lib.isError(listener(port, false)), 14); // one that does not ask may not join
 
-    // --- Connections spread over them, by their ends: each accepted once.
+    // Connections spread over them, by their ends: each accepted once.
     var clients: [CONNECTIONS]u64 = undefined;
     connectMany(port, &clients);
     var taken: [LISTENERS]usize = @splat(0);
@@ -179,7 +179,7 @@ pub fn main() noreturn {
     // a port: which one a connection goes to".)
     closeAll(&clients);
 
-    // --- A listener that closes with connections waiting: they go to
+    // A listener that closes with connections waiting: they go to
     // the others, none is lost, and new ones go to those left.
     connectMany(port, &clients);
     expect(poll(group[0], POLL.IN, 0) & POLL.IN != 0, 22); // (some are waiting for it)

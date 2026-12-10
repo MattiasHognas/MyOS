@@ -214,7 +214,7 @@ pub fn main() noreturn {
     lib.exit(0);
 }
 
-// --- A program of another user.
+// A program of another user.
 
 fn otherUser() noreturn {
     becomeUser();
@@ -245,7 +245,7 @@ fn asOther() noreturn {
     lib.exit(0);
 }
 
-// --- Set-user-ID root.
+// Set-user-ID root.
 
 fn rootUser() noreturn {
     becomeUser();
@@ -286,7 +286,7 @@ fn signalledBy1000() u64 {
     return r;
 }
 
-// --- Where the bits count for nothing.
+// Where the bits count for nothing.
 
 fn asCaller() noreturn {
     expect(eql(ids(Sys.getresuid), .{ 1000, 1000, 1000 }), 31);
@@ -379,7 +379,7 @@ fn viewLeavesOut() noreturn {
     execAs(p(&names.other), "as-caller", 71);
 }
 
-// --- What clears the bits.
+// What clears the bits.
 
 fn clearing() noreturn {
     const f = p(&names.written);

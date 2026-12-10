@@ -90,7 +90,7 @@ pub fn main() noreturn {
     // Its lock went with its open file.
     expect(flock(a, LOCK.EX | LOCK.NB) == 0, 25);
 
-    // --- Record locks (fcntl): byte ranges, per process or per open file.
+    // Record locks (fcntl): byte ranges, per process or per open file.
     {
         const F_GETLK = 5;
         const F_SETLK = 6;

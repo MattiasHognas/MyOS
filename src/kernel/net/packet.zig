@@ -54,7 +54,6 @@ fn put32(b: []u8, at: usize, v: u32) void {
     std.mem.writeInt(u32, b[at..][0..4], v, .big);
 }
 
-// ---------------------------------------------------------------------------
 // The Internet checksum (RFC 1071): the ones' complement of the ones'
 // complement sum of 16-bit words.
 
@@ -85,7 +84,6 @@ pub fn pseudoSum(src: Ip, dst: Ip, proto: u8, len: u16) u32 {
     return fold(@as(u64, src >> 16) + (src & 0xFFFF) + (dst >> 16) + (dst & 0xFFFF) + proto + len);
 }
 
-// ---------------------------------------------------------------------------
 // Ethernet
 
 /// An Ethernet frame's header, and its payload (within the frame).
@@ -115,7 +113,6 @@ pub fn writeEthernet(buf: []u8, dst: Mac, src: Mac, ethertype: u16) void {
     put16(buf, 12, ethertype);
 }
 
-// ---------------------------------------------------------------------------
 // ARP (RFC 826), Ethernet and IPv4 only
 
 pub const ARP_LEN = 28;
@@ -197,7 +194,6 @@ pub const ArpCache = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
 // IPv4 (RFC 791). Options are skipped. A fragment is read like a whole
 // datagram, with where its payload goes (`frag_offset`) and whether more
 // follow: the stack puts fragments back together (`reassembly.zig`)
@@ -335,7 +331,6 @@ pub fn writeIpv4(buf: []u8, src: Ip, dst: Ip, proto: u8, id: u16, payload_len: u
     put16(buf, 10, checksum(buf[0..IP_HEADER], 0));
 }
 
-// ---------------------------------------------------------------------------
 // ICMP (RFC 792): echo
 
 pub const ICMP_ECHO_REPLY: u8 = 0;
@@ -371,7 +366,6 @@ pub fn writeIcmpEcho(buf: []u8, kind: u8, id: u16, seq: u16, data: []const u8) u
     return len;
 }
 
-// ---------------------------------------------------------------------------
 // UDP (RFC 768)
 
 /// A UDP datagram's ports and data (within the packet).
@@ -421,7 +415,6 @@ pub fn writeUdpHeader(hdr: *[UDP_HEADER]u8, src: Ip, dst: Ip, src_port: u16, dst
     put16(hdr, 6, c);
 }
 
-// ---------------------------------------------------------------------------
 // ICMP errors (RFC 792, RFC 1122 3.2.2): "destination unreachable", and
 // when one may be sent at all.
 

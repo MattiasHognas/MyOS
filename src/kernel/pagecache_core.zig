@@ -221,7 +221,7 @@ pub const Backing = struct {
     };
 };
 
-// ---- Requests of many pages, and read-ahead ----
+// Requests of many pages, and read-ahead
 
 /// The most pages one request writes: 512 KiB, an NVMe controller's usual
 /// largest transfer (Linux's `max_sectors_kb` is held to the same).
@@ -710,7 +710,7 @@ pub fn Cache(comptime Env: type) type {
             c.* = .{ .env = env, .buckets = buckets, .limits = limits };
         }
 
-        // ---- The index ----
+        // The index
         //
         // The hash chains have locks of their own (`Env.lockIndex`, one per
         // group of chains), so that a read of cached pages finds and pins
@@ -888,7 +888,7 @@ pub fn Cache(comptime Env: type) type {
             _ = c.pin_waiters.fetchSub(1, .seq_cst);
         }
 
-        // ---- States and what is counted for them ----
+        // States and what is counted for them
 
         fn enter(c: *Self, e: *Entry, s: State) void {
             if ((s == .filling or s == .writeback) and !e.object.by_writers) c.not_by_writers_busy += 1;
@@ -987,7 +987,7 @@ pub fn Cache(comptime Env: type) type {
             if (@atomicRmw(u32, &e.pins, .Sub, 1, .seq_cst) == 1) c.env.wake();
         }
 
-        // ---- Thresholds ----
+        // Thresholds
 
         /// Pages written and not yet on their way back or there: what the
         /// thresholds limit. Failed pages are not counted: no write-back
@@ -1012,7 +1012,7 @@ pub fn Cache(comptime Env: type) type {
             return c.limits.hard_pages orelse c.dirtyable() * c.limits.hard_percent / 100;
         }
 
-        // ---- Making room ----
+        // Making room
 
         /// Drop the least recently used clean page nobody holds. False if
         /// there is none. One read since it was last looked at
@@ -1260,7 +1260,7 @@ pub fn Cache(comptime Env: type) type {
             return e.state == .filling;
         }
 
-        // ---- Write-back ----
+        // Write-back
 
         /// Write `e` (dirty) back, the lock released meanwhile; it is clean
         /// after, or dirty again if it was written meanwhile, or failed.
@@ -1323,7 +1323,7 @@ pub fn Cache(comptime Env: type) type {
             e.redirtied = false;
         }
 
-        // ---- Requests of many pages (`Run`) ----
+        // Requests of many pages (`Run`)
 
         /// A free request, or null.
         fn takeRun(c: *Self) ?*Run {
@@ -1785,7 +1785,7 @@ pub fn Cache(comptime Env: type) type {
             if (c.dirtyNow() > c.backgroundLimit()) c.env.kick();
         }
 
-        // ---- What the cache's users call ----
+        // What the cache's users call
 
         /// Read the bytes of `o` from `offset` into `buf`, as far as the
         /// object goes; returns how many. An error after some bytes were
@@ -2045,7 +2045,7 @@ pub fn Cache(comptime Env: type) type {
             return data.len;
         }
 
-        // ---- A file's pages mapped by programs (`filemap.zig`) ----
+        // A file's pages mapped by programs (`filemap.zig`)
 
         pub const MapError = error{ PastEnd, OutOfMemory };
 
@@ -2518,7 +2518,7 @@ pub fn Cache(comptime Env: type) type {
             return if (c.find(o, index)) |e| e.state else null;
         }
 
-        // ---- Checking ----
+        // Checking
 
         /// Walk every structure and compare it with the counts: every page
         /// in its bucket once, in its object's list, in the list its state

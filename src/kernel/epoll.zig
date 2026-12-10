@@ -40,7 +40,6 @@ const SpinLock = @import("sync/spinlock.zig").SpinLock;
 const io = @import("io.zig");
 const readiness = @import("readiness.zig");
 
-// ---------------------------------------------------------------------------
 // eventfd
 
 /// An `eventfd`: a counter, and who waits on it.
@@ -171,7 +170,6 @@ pub fn eventVersion(e: *EventFd) struct { in: u64, out: u64 } {
     return .{ .in = e.in_version, .out = e.out_version };
 }
 
-// ---------------------------------------------------------------------------
 // epoll
 
 /// One descriptor an instance watches. Its hook stays on the watched

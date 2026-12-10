@@ -902,7 +902,6 @@ test "a window that opens with little left to send: sent at once, not at the pro
     try expect(n.now - resumed < 500);
 }
 
-// ---------------------------------------------------------------------
 // Segments out of order kept, and SACK
 
 fn seqBefore(x: u32, y: u32) bool {
@@ -1589,7 +1588,6 @@ test "a SACK block over the FIN: the data is skipped, the FIN still sent again" 
     try expect(s.seq == una +% 1000 and s.payload.len == 0 and s.flags.fin);
 }
 
-// ---------------------------------------------------------------------
 // Loss recovery by the SACK scoreboard (RFC 6675)
 
 /// `a`, open to `b` over `n` with SACK (or not), with `count` segments of
@@ -2113,7 +2111,6 @@ test "a timeout in recovery: everything not held is lost, held data is not sent 
     try expectEqual(c.snd_max, c.recover);
 }
 
-// ---------------------------------------------------------------------
 // D-SACK (RFC 2883), and a FIN that comes out of order
 
 test "D-SACK: a segment that came twice is told first, once (RFC 2883, 4.1.1 to 4.1.3, and a part twice)" {
@@ -2459,7 +2456,6 @@ test "a FIN beyond a gap is kept, taken when the gap is filled; nothing after it
     try checkRanges(&b);
 }
 
-// ---------------------------------------------------------------------
 // Delayed acknowledgments, and Nagle's rule
 
 /// The bytes `from..to` of the stream, as `give` does, with PSH set.
@@ -2962,7 +2958,6 @@ test "a megabyte one way: about half as many acknowledgments as segments of data
     try expect(delayed * 10 >= now * 4 and delayed * 10 <= now * 6);
 }
 
-// ---------------------------------------------------------------------
 // SYN cookies
 
 const cookie = tcp.cookie;
@@ -3253,7 +3248,7 @@ test "a connection its program let go of does not wait for the peer's end for ev
     try expectEqual(@as(usize, 4), e.recv(&buf));
 }
 
-// ---- Local ports chosen for `connect`, `bind` and `listen` (NET-21) ----
+// Local ports chosen for `connect`, `bind` and `listen`
 
 /// A set of ports, for `taken`: those refused.
 const PortSet = struct {

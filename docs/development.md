@@ -2415,6 +2415,10 @@ this is the cost of the new paths where they are not taken.
 - **Doc comments**: `//!` at the top of every file, `///` on declarations. They
   become the generated docs; check them with `zig build docs`. Plain `//` is for
   implementation notes (and is required above `comptime` blocks).
+  A comment says what the code does and why; it never names a task of
+  the roadmap (those are for [the roadmap](todo.md), the documents and
+  commits) and has no lines or frames of dashes: a heading is a plain
+  comment line.
 - **Formatting**: run `zig fmt src app tests build.zig`; `zig fmt --check` on the
   same paths should report nothing.
 - **Logging**: use `std.log.scoped(.subsystem)` for diagnostics; `root.print` only

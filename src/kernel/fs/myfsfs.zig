@@ -283,7 +283,6 @@ const File = struct {
     next: ?*File = null,
 };
 
-// ---------------------------------------------------------------------
 // The inode cache
 
 /// Inodes the volume read or wrote, kept for calls that take no lock of
@@ -293,7 +292,7 @@ const File = struct {
 /// gives numbers out in order and never again, so files made together (a
 /// directory's, a package's) have slots of their own, as many as there
 /// are slots (a multiplicative hash spread them as if at random, and a
-/// quarter of a directory of 10 000 pushed one another out: FS-103).
+/// quarter of a directory of 10 000 pushed one another out).
 /// With a count that is odd while the slot is written (Linux's seqlock):
 /// a reader copies the slot and takes the copy if the count was even and
 /// did not move.
@@ -317,7 +316,7 @@ const Icache = struct {
 
     /// Slots for one inode for every 16 pages of memory, rounded up to a
     /// power of two (a slot is 120 bytes: 0.2% to 0.4% of memory; down,
-    /// 1 GiB had 8192 slots, fewer than a directory of 10 000 files: FS-103),
+    /// 1 GiB had 8192 slots, fewer than a directory of 10 000 files),
     /// from 1024 to 65536. (Linux keeps every inode in use, some 1 KiB
     /// each on ext4.)
     fn init(c: *Icache) void {
@@ -401,7 +400,6 @@ fn inodeAny(v: *Volume, ino: u64, out: *myfs.Inode) myfs.Error!void {
     return inodeOf(v, ino, out);
 }
 
-// ---------------------------------------------------------------------
 // Taking the locks
 
 /// A call that only reads the volume begins: `tree` shared.
@@ -527,7 +525,6 @@ pub fn makeVolume(dev: *const blk.Device) error{ Io, OutOfMemory, Unrecognized }
     v.close();
 }
 
-// ---------------------------------------------------------------------
 // Mounting
 
 /// The checksum of myfs's blocks by the CPU's `crc32` instruction, where
@@ -857,7 +854,6 @@ pub fn dropTreeOf(path: []const u8) bool {
     return false;
 }
 
-// ---------------------------------------------------------------------
 // Committing
 
 /// The committer's volumes, and the lock that keeps them while it goes
@@ -1146,7 +1142,6 @@ fn commitLocked(v: *Volume, let_in: bool) vfs.Error!void {
 /// made in it is the next commit's).
 pub var flight_hook: ?*const fn () void = null;
 
-// ---------------------------------------------------------------------
 // Helpers
 
 /// myfs's time now: the wall clock. With a volume, the time it stamps.
@@ -1394,7 +1389,6 @@ fn metaFor(ino: u64, i: *const myfs.Inode) vfs.Meta {
     };
 }
 
-// ---------------------------------------------------------------------
 // The filesystem's functions (`vfs.Fs`): those that look take `tree`
 // shared, those that change take a change
 
@@ -1748,7 +1742,6 @@ fn symlink(ctx: *anyopaque, at: *const vfs.Name, target: []const u8) vfs.ChangeE
     noteChange(v);
 }
 
-// ---------------------------------------------------------------------
 // For a filesystem laid over others (`vfs.Fs.whiteout` and the rest): the
 // writable layer's operations, each one of myfs's, so whole or not there
 // after a crash. No caller in the VFS: an overlay's.
@@ -2055,7 +2048,6 @@ fn statfs(ctx: *anyopaque, out: *vfs.Space) void {
     };
 }
 
-// ---------------------------------------------------------------------
 // The nodes' functions (`vfs.Ops`)
 
 const ops: vfs.Ops = .{
@@ -2094,7 +2086,6 @@ const ro_ops: vfs.Ops = .{
     .on_disk = true,
 };
 
-// ---------------------------------------------------------------------
 // Files' pages in the page cache (`filemap.zig`)
 //
 // A file read, written or mapped shared has an object of its own in the

@@ -355,7 +355,7 @@ pub fn main() noreturn {
     expect(mkdir(at(0, "/a")) == 0 and mkdir(at(0, "/a/d")) == 0 and mkdir(at(0, "/a/d/sub")) == 0, 2);
     writeFile(at(0, "/a/d/f"), "data");
 
-    // --- A descriptor and a working directory in a directory renamed.
+    // A descriptor and a working directory in a directory renamed.
     const dfd = openDir(at(0, "/a/d"));
     expect(!lib.isError(dfd), 3);
     expect(chdir(at(0, "/a/d")) == 0, 3);
@@ -380,7 +380,7 @@ pub fn main() noreturn {
     expect(stat(at(0, "/a/e/made")) != null, 22);
     expect(lib.syscall(Sys.unlinkat, dfd, @intFromPtr("made"), 0) == 0 and stat(at(0, "/a/e/made")) == null, 23);
 
-    // --- The directory above it renamed; a child made before sees it too.
+    // The directory above it renamed; a child made before sees it too.
     var gate: [2]i32 = undefined;
     expect(lib.syscall(Sys.pipe, @intFromPtr(&gate), 0, 0) == 0, 30);
     const child = lib.syscall(Sys.fork, 0, 0, 0);
@@ -408,7 +408,7 @@ pub fn main() noreturn {
     expect(chdir("/") == 0 and lib.syscall(Sys.fchdir, dfd, 0, 0) == 0, 38);
     expect(std.mem.eql(u8, getcwd(), text(0, "/b/e")), 38);
 
-    // --- Others look names up from it while the directory above is
+    // Others look names up from it while the directory above is
     // renamed back and forth: nothing is missed.
     writeFile(at(0, "/b/e/sub/inner"), "in");
     var ready: [2]i32 = undefined;
@@ -441,7 +441,7 @@ pub fn main() noreturn {
     expect(unlink(at(0, "/stop")) == 0 and unlink(at(0, "/b/e/sub/inner")) == 0, 203);
     expect(std.mem.eql(u8, getcwd(), text(0, "/b/e")) and std.mem.eql(u8, listing(dfd), "f sub "), 204);
 
-    // --- `..` after a move to another directory: where it is now.
+    // `..` after a move to another directory: where it is now.
     expect(mkdir(at(0, "/other")) == 0, 40);
     expect(rename(at(0, "/b/e"), at(1, "/other/e")) == 0, 41);
     expect(std.mem.eql(u8, getcwd(), text(0, "/other/e")), 42);
@@ -451,7 +451,7 @@ pub fn main() noreturn {
     expect(chdir("..") == 0 and std.mem.eql(u8, getcwd(), text(0, "/other")), 46);
     expect(chdir("e") == 0, 46);
 
-    // --- A removed working directory.
+    // A removed working directory.
     expect(mkdir(at(0, "/gone")) == 0 and chdir(at(0, "/gone")) == 0, 50);
     const gfd = openDir(".");
     expect(!lib.isError(gfd), 50);
@@ -494,7 +494,7 @@ pub fn main() noreturn {
     expect(chdir(at(0, "")) == 0 and rmdir(at(0, "/gone")) == 0, 63);
     _ = lib.close(gfd);
 
-    // --- A directory renamed onto an empty one: that one is no more.
+    // A directory renamed onto an empty one: that one is no more.
     expect(mkdir(at(0, "/t1")) == 0 and mkdir(at(0, "/t2")) == 0, 70);
     const t1 = openDir(at(0, "/t1"));
     const t2 = openDir(at(0, "/t2"));
@@ -507,7 +507,7 @@ pub fn main() noreturn {
     _ = lib.close(t2);
     expect(rmdir(at(0, "/t2")) == 0, 74);
 
-    // --- `/proc/self/fd/<n>` of a pipe: the pipe itself, either end.
+    // `/proc/self/fd/<n>` of a pipe: the pipe itself, either end.
     var fds: [2]i32 = undefined;
     expect(lib.syscall(Sys.pipe, @intFromPtr(&fds), 0, 0) == 0, 80);
     const r: u64 = @intCast(fds[0]);
@@ -534,7 +534,7 @@ pub fn main() noreturn {
     _ = lib.close(r);
     expect(openAt(CWD, fdPath(0, "/proc/self/fd", r, ""), O.RDONLY) == lib.err(.NOENT), 89); // closed: gone
 
-    // --- Of a file removed since: the file, with an offset of its own.
+    // Of a file removed since: the file, with an offset of its own.
     const kept = openAt(CWD, at(0, "/u"), O.RDWR | O.CREAT);
     expect(!lib.isError(kept), 90);
     expect(lib.syscall(Sys.write, kept, @intFromPtr("keep"), 4) == 4, 90);
@@ -553,7 +553,7 @@ pub fn main() noreturn {
     _ = lib.close(kept_again);
     _ = lib.close(kept);
 
-    // --- Of a file opened for reading, renamed since (no path is kept).
+    // Of a file opened for reading, renamed since (no path is kept).
     writeFile(at(0, "/r1"), "read");
     const ro = openAt(CWD, at(0, "/r1"), O.RDONLY);
     expect(!lib.isError(ro), 100);
@@ -566,7 +566,7 @@ pub fn main() noreturn {
     _ = lib.close(ro);
     expect(unlink(at(0, "/r2")) == 0, 104);
 
-    // --- Of a directory, and the working directory's link.
+    // Of a directory, and the working directory's link.
     const dir_again = openAt(CWD, fdPath(0, "/proc/self/fd", dfd, ""), O.RDONLY | O.DIRECTORY);
     expect(!lib.isError(dir_again), 110);
     expect(std.mem.eql(u8, listing(dir_again), "f sub "), 110);
@@ -587,7 +587,7 @@ pub fn main() noreturn {
     expect(!lib.isError(out), 119);
     _ = lib.close(out);
 
-    // --- A filesystem with a directory of it open, or worked in, is not
+    // A filesystem with a directory of it open, or worked in, is not
     // unmounted; one of the filesystem it is mounted on holds nothing.
     expect(mkdir(at(0, "/mp")) == 0, 130);
     const under = openDir(at(0, "/mp"));
@@ -603,10 +603,10 @@ pub fn main() noreturn {
     _ = lib.close(under);
     expect(rmdir(at(0, "/mp")) == 0, 137);
 
-    // --- A directory a read-only layer has (the second argument).
+    // A directory a read-only layer has (the second argument).
     if (args.len > 3) layered(args[2], args[3]);
 
-    // --- Away again.
+    // Away again.
     expect(chdir("/") == 0, 120);
     _ = lib.close(dfd);
     expect(unlink(at(0, "/other/e/f")) == 0 and rmdir(at(0, "/other/e/sub")) == 0 and rmdir(at(0, "/other/e")) == 0, 121);

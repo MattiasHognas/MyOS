@@ -383,7 +383,6 @@ test "random damage to compressed files never crashes, hangs or reads off the de
     }
 }
 
-// ---------------------------------------------------------------------
 // Linux's tools, where the host has them
 
 /// Run a command in `dir`; null if the program is not there.

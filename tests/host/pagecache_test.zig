@@ -835,7 +835,7 @@ test "a block device as an object: its pages are its blocks, the last one partly
     try expect(!pc.DeviceBacking(block.Device).fits(&big));
 }
 
-// ---- Random sequences against a model ----
+// Random sequences against a model
 
 const OBJECTS = 3;
 
@@ -1103,7 +1103,7 @@ test "readCached reads only what is in memory, and never the object" {
     try expectEqual(0, c.env.pages);
 }
 
-// ---- A file's pages mapped by programs (`filemap.zig`)
+// A file's pages mapped by programs (`filemap.zig`)
 
 test "a mapped page: shared with the mapping, never dropped while mapped, dirty when written" {
     var c = newCache(.{ .max_pages = 8 });
@@ -1357,7 +1357,7 @@ test "pinUnwritten looks through the object's pages when the range is wider than
     try expect(c.consistent());
 }
 
-// ---- Read-ahead (`Readahead`) ----
+// Read-ahead (`Readahead`)
 
 test "read-ahead: a sequence opens windows that grow to the most, ahead of the reader" {
     var ra: pc.Readahead = .{};
@@ -1417,7 +1417,7 @@ test "read-ahead: files read at once on one device are streams of their own" {
     try expect(windows[0] >= 3 and windows[1] >= 3);
 }
 
-// ---- Requests of many pages (`Run`) ----
+// Requests of many pages (`Run`)
 
 /// A disk in memory read and written in requests of pages, which counts
 /// them and fails on command: a block device as the cache sees one.
@@ -1810,7 +1810,7 @@ test "I/O threads: a write-back pass writes requests together and waits for them
     try expectEqual(0, s.c.runsInUse());
 }
 
-// ---- Mapped pages taken back when the cache is full (`unmapOne`)
+// Mapped pages taken back when the cache is full (`unmapOne`)
 
 var unmap_cache: ?*Cache = null;
 var unmap_object: ?*pc.Object = null;
@@ -1965,7 +1965,7 @@ test "a cache full of files' dirty pages: a device's object goes past the bound,
     try expectEqual(0, c.env.pages);
 }
 
-// ---- A file read ahead by its own pages (`Backing.Ops.ahead`, `prefetch`, `readPlain`)
+// A file read ahead by its own pages (`Backing.Ops.ahead`, `prefetch`, `readPlain`)
 
 var ahead_cache: ?*Cache = null;
 var ahead_dev: ?*pc.Object = null;
@@ -2041,7 +2041,7 @@ test "a file read in sequence has its pages' blocks read ahead where they are, a
     try expectEqual(0, c.env.pages);
 }
 
-// ---- Several requests started by one thread (`performMany`), ended later
+// Several requests started by one thread (`performMany`), ended later
 
 var many_scratch: [Cache.MANY * pc.MAX_RUN]*pc.Page = undefined;
 /// The requests started and not ended yet, as a driver keeps them: the

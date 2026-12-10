@@ -316,7 +316,7 @@ pub fn allowsIds(v: ?*const View, h: viewids.Held) bool {
 
 /// Whether a process with view `v` may give a file the owner `uid` and
 /// the group `gid` (null: the one it has stays): only IDs the view
-/// lists, as it may take only those (VIEW-7).
+/// lists, as it may take only those.
 pub fn allowsOwner(v: ?*const View, uid: ?u32, gid: ?u32) bool {
     const view = v orelse return true;
     if (uid) |u| if (!view.ids.users.has(u)) return false;
