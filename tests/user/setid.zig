@@ -344,9 +344,12 @@ fn nosuidMount() noreturn {
     const shown = std.mem.indexOf(u8, mounts[0..n], line) != null;
     const under = runAs(p(&names.mnt_file), "as-caller");
     const over = runAs(p(&names.dev), "as-other");
-    _ = lib.syscall(Sys.umount2, @intFromPtr(p(&names.mnt)), 0, 0);
+    // Taken away, even while another copy of this test reads the table of
+    // mounts (which holds every mount for that moment).
+    const unmounted = lib.syscall(Sys.umount2, @intFromPtr(p(&names.mnt)), 0, 0);
     _ = lib.syscall(Sys.rmdir, @intFromPtr(p(&names.mnt)), 0, 0);
     _ = lib.syscall(Sys.unlink, @intFromPtr(p(&names.dev)), 0, 0);
+    expect(unmounted == 0, 53);
     expect(shown, 58);
     expect(under == 0, if (under < 200) under else 59);
     expect(over == 0, if (over < 200) over else 60);

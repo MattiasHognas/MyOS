@@ -1763,6 +1763,11 @@ pub const UnmountError = error{
     Busy,
 };
 
+/// How long `unmount` waits for the calls inside a mount to end, in
+/// spins: well past a walk's or a reading of the table of mounts, short
+/// enough that a mount truly in use is `Busy` at once to a person.
+const UNMOUNT_SPINS = 1 << 20;
+
 /// Remove the mount at `path` (normalized), and return its filesystem for
 /// the caller to take apart: nothing reaches it through the table any
 /// more. Calls to `mount` and `unmount` must not be made at once (the
@@ -1782,9 +1787,17 @@ pub fn unmount(path: []const u8) UnmountError!Fs {
     // Closed first, the holds looked for after (`pin`): no call is inside
     // the filesystem, and none can start.
     if (s.state.cmpxchgStrong(LIVE, FILLING, .seq_cst, .seq_cst) != null) return error.Busy;
+    // A call inside it now (a walk through it, another process reading
+    // the table of mounts, which holds every mount: `eachMount`) ends
+    // soon, and none can start: waited for, a moment at most, so that a
+    // mount no one uses is not `Busy` because the table was being read.
+    // (Linux's `umount` waits for those readers, `namespace_sem`.)
+    var spins: u32 = 0;
+    while (pinned(s) and spins < UNMOUNT_SPINS) : (spins += 1) std.atomic.spinLoopHint();
     // A directory of it held (an open one, a working directory): counted
     // with the mount held, so one being opened now is seen by one of the
-    // two looks.
+    // two looks; after the calls above, so one that was being opened is
+    // counted by now.
     if (pinned(s) or heldOf(s).load(.seq_cst) != 0) {
         s.state.store(LIVE, .seq_cst);
         return error.Busy;
