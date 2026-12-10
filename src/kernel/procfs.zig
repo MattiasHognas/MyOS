@@ -517,13 +517,13 @@ noinline fn statusText(p: *proc.Process, tid: ?u64) error{OutOfMemory}!?[]u8 {
         },
         p.pid,                                      tid orelse p.pid,
         info.ppid,
-        cred.uid[0],     cred.uid[1],      cred.uid[2],                                          cred.uid[3], // the filesystem's last
-        cred.gid[0],     cred.gid[1],      cred.gid[2],                                          cred.gid[3],
-        p.files.len,     groups_text,      vm_text,
-        u.max_pages * 4, p.pages * 4,      p.pages * 4,                                          p.pages * 4,
-        info.threads,    p.signals_queued, p.other_limits[@import("abi").RLIMIT.SIGPENDING].cur, p.signal_pending.load(.monotonic),
-        sets.ignored,    sets.caught,      caps_text,                                            mask,
-        cpu_list,        u.slices,
+        cred.uid[0],      cred.uid[1],                                          cred.uid[2],                       cred.uid[3], // the filesystem's last
+        cred.gid[0],      cred.gid[1],                                          cred.gid[2],                       cred.gid[3],
+        p.files.len,      groups_text,                                          vm_text,                           u.max_pages * 4,
+        p.pages * 4,      p.pages * 4,                                          p.pages * 4,                       info.threads,
+        p.signals_queued, p.other_limits[@import("abi").RLIMIT.SIGPENDING].cur, p.signal_pending.load(.monotonic), sets.ignored,
+        sets.caught,      caps_text,                                            mask,                              cpu_list,
+        u.slices,
     });
 }
 
