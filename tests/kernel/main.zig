@@ -5326,7 +5326,7 @@ fn runCases() noreturn {
         .{ .name = "who is at the other end of a Unix-domain socket: SO_PEERCRED and SO_PEERGROUPS both ways, SO_PASSCRED, SCM_CREDENTIALS said and refused, streams cut where the sender changes (ring 3)", .func = peerCredentials },
         .{ .name = "capabilities as Linux's: capget and capset, KEEPCAPS, the bounding and ambient sets, no_new_privs, the secure bits, privileges by capability (ring 3)", .func = capabilities },
         .{ .name = "set-user-ID and set-group-ID programs as Linux's: the IDs, capabilities and AT_SECURE they give, nothing under no_new_privs, nosuid, a script or a view, the bits cleared by a write, a truncation and chown (ring 3)", .func = setidPrograms },
-        .{ .name = "identities bound to views: no other user or group taken, not even by user 0, across threads, fork and execve; only narrowed (ring 3)", .func = viewIdentities },
+        .{ .name = "identities bound to views: no other user or group taken or given a file by chown, not even by user 0, across threads, fork and execve; only narrowed (ring 3)", .func = viewIdentities },
         .{ .name = "rseq and getcpu: the CPU in the area, a critical section aborted, kept by fork (ring 3)", .func = restartableSequences },
         .{ .name = "memfd_create and shared mappings: two views of one file, the JIT's W^X, fork, seals (ring 3)", .func = memoryFiles },
         .{ .name = "FIFOs: mknod in /tmp, each end waiting for the other, ENXIO, EINTR (ring 3)", .func = namedPipes },

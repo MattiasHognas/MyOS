@@ -6,8 +6,9 @@
 //! in its child, in a child that narrows its view's paths, and in the
 //! program run again by `execve`; the IDs it is allowed it can take. The
 //! lists are only narrowed, and never leave out an ID the process holds.
-//! A server's launcher's case last: down to its one user and group, then
-//! bound to them. The parent is not touched. Exits with 0, or with the
+//! It cannot give a file to a user or group the view leaves out either
+//! (`chown`, VIEW-7). A server's launcher's case last: down to its one
+//! user and group, then bound to them. The parent is not touched. Exits with 0, or with the
 //! number of the first failing check.
 
 const std = @import("std");
@@ -155,6 +156,10 @@ fn bound() noreturn {
     expect(bindIds(&.{}, &.{0}) == lib.err(.INVAL), 24);
     const many: [17]u32 = @splat(0);
     expect(bindIds(&many, &.{0}) == lib.err(.INVAL), 25);
+    // Nor may it give a file to a user or group the view does not list,
+    // though it has CAP_CHOWN; to one it lists, and to the one the file
+    // has, it may.
+    chownChecks();
     // Another thread is bound too.
     expect(onThread(takeOnThread) == EPERM, 26);
     // A child is, and one that narrows its view's paths keeps the lists.
@@ -179,6 +184,28 @@ fn bound() noreturn {
     expect(bindIds(&.{1000}, &.{1000}) == 0, 30);
     expect(lib.syscall(Sys.setuid, 1000, 0, 0) == 0 and lib.syscall(Sys.setuid, 0, 0, 0) == EPERM, 31);
     lib.exit(0);
+}
+
+/// `chown` in a view bound to users and groups 0 and 1000 (VIEW-7).
+fn chownChecks() void {
+    var buf: [64]u8 = undefined;
+    const s = std.fmt.bufPrint(buf[0..63], "/tmp/viewids-{d}", .{lib.syscall(Sys.getpid, 0, 0, 0)}) catch lib.exit(80);
+    buf[s.len] = 0;
+    const path: [*:0]const u8 = @ptrCast(&buf);
+    const fd = lib.syscall(Sys.open, @intFromPtr(path), abi.O.WRONLY | abi.O.CREAT, 0o644);
+    expect(!lib.isError(fd), 80);
+    _ = lib.close(fd);
+    defer _ = lib.syscall(Sys.unlink, @intFromPtr(path), 0, 0);
+    const chown = struct {
+        fn f(p: [*:0]const u8, u: u64, g: u64) u64 {
+            return lib.syscall(Sys.chown, @intFromPtr(p), u, g);
+        }
+    }.f;
+    expect(chown(path, 2000, NONE) == EPERM and chown(path, NONE, 2000) == EPERM, 81);
+    expect(chown(path, 1000, 1000) == 0, 82);
+    expect(chown(path, 1000, NONE) == 0 and chown(path, 0, 0) == 0, 83);
+    var st: abi.Stat = undefined;
+    expect(lib.syscall(Sys.stat, @intFromPtr(path), @intFromPtr(&st), 0) == 0 and st.uid == 0 and st.gid == 0, 84);
 }
 
 /// `/test/viewids exec-check`: run through `execve` by the bound child,

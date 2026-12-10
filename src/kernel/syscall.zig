@@ -1898,11 +1898,17 @@ fn sysFchown(fd: u64, uid: u64, gid: u64) u64 {
 /// What a `chown` of something owned by `now` (user, group) to `uid` and
 /// `gid` (`-1`: as it is) sets, or null if the caller may not: Linux's
 /// rule (`cred.chown`), by the calling thread's filesystem user and its
-/// groups.
+/// groups; and a user or group other than the one it has only where the
+/// caller's view lists it (`view.allowsOwner`): a process bound to its
+/// users cannot make files that look like another's, `CAP_CHOWN` or not.
 fn ownerChange(now: [2]u32, uid: u64, gid: u64) ?[2]?u32 {
     const me = thread.current();
     const groups: []const u32 = if (me.groups) |g| g.ids else &.{};
-    return kcred.chown(&me.cred, groups, now, @truncate(uid), @truncate(gid)) catch null;
+    const change = kcred.chown(&me.cred, groups, now, @truncate(uid), @truncate(gid)) catch return null;
+    const new_uid: ?u32 = if (change[0]) |u| (if (u != now[0]) u else null) else null;
+    const new_gid: ?u32 = if (change[1]) |g| (if (g != now[1]) g else null) else null;
+    if (!proc.viewAllowsOwner(new_uid, new_gid)) return null;
+    return change;
 }
 
 /// Give what `path` (just made) the calling thread's filesystem user and

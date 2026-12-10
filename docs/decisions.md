@@ -1387,3 +1387,18 @@ A decision that is changed is changed here too, with the date and why.
     `/dev`, a view, scripts, and what clears the bits. Left as tasks:
     `sudo` in the scenario, which needs it in the archive (VIEW-20);
     LTP's cases for the bits (VIEW-23).
+- **A view's list of users and groups stays, and `chown` asks it too**
+  (2026-12-10; VIEW-7). With Linux's credentials and capabilities
+  enforced, Linux's rule says who may give a file to whom: only a
+  thread with `CAP_CHOWN` may give it to another user, an owner only to
+  a group it is in (`cred.chown`). The list a view keeps
+  (`viewids.zig`, `myos_ids`) still refuses what a profile needs
+  refused: a server bound to its users that is user 0 inside its view
+  would take any identity and give files to anyone by Linux's rule
+  alone. So it stays, and asks `chown` as it asks the `set*id` calls
+  and a set-user-ID program's `execve`: a user or group the view does
+  not list is `EPERM`, `CAP_CHOWN` or not (the one the file has is
+  not asked). A bound server cannot make files that look like another
+  user's. Tested from ring 3 (`/test/viewids`). Chosen over dropping
+  the list for Linux's rule alone, which leaves user 0 in a view free
+  to.

@@ -23,7 +23,7 @@ needed*.
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-106, FS-54, FS-56, FS-57)
-- Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-22, VIEW-23, NET-25)
+- Linux's credentials, whole and enforced (VIEW-9, VIEW-22, VIEW-23, NET-25)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
 - The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17, PROG-5)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
@@ -1193,18 +1193,6 @@ Linux) or the view's (said in one place).
   rule stays until the profiles, which settle it.
   - *Needs* VIEW-1. *Done when*: the rule chosen is written in
     [decisions](decisions.md) and the network cases test it both ways.
-- [ ] **VIEW-7 `chown` to a user or group a view does not list**: allowed today
-  (giving a file away takes no identity, and permissions are not
-  enforced). Decided 2026-12-07 with VIEW-9: `EPERM` once permissions
-  are enforced, so a bound server cannot make files that look like
-  another user's.
-  - Decided 2026-12-08: whether a view's list of users and groups
-    (`viewids.zig`) stays at all is decided with VIEW-9: Linux's own
-    rule then says who may take which identity and give a file to
-    whom, and the list is kept only if it refuses something a profile
-    needs refused.
-  - *Needs* VIEW-9. *Done when*: a case shows the `EPERM`, or the list
-    is gone and Linux's rule is what the case shows.
 - [ ] **VIEW-8 Who may install**: `apt` and `dpkg` change the whole
   system and the person at the desktop is not user 0.
   - Decided 2026-12-07: the system's tree is kept from a person's

@@ -2542,6 +2542,15 @@ fn heldIds(c: *const Cred, groups: ?*cred_mod.Groups) viewids.Held {
     return .{ .uid = c.uid, .gid = c.gid, .groups = if (groups) |g| g.ids else &.{} };
 }
 
+/// Whether the calling process's view lets it give a file the owner
+/// `uid` and group `gid` (null: unchanged; `view.allowsOwner`).
+pub fn viewAllowsOwner(uid: ?u32, gid: ?u32) bool {
+    const p = thread.current().process orelse return true;
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    return kview.allowsOwner(p.view, uid, gid);
+}
+
 /// Narrow the users and groups `p`'s view allows to `users` and `groups`
 /// (`view.narrowIds`): `error.Wider` if that would allow an ID it does
 /// not now, `error.Held` if one of `p`'s threads holds one they leave
