@@ -128,6 +128,9 @@ const log = std.log.scoped(.myfs);
 /// `statfs`'s `f_type` for myfs: "myfs" in ASCII.
 pub const MAGIC: i64 = 0x6d79_6673;
 
+/// The inodes changed since a commit, as myfs keeps them (for tests).
+pub const Touched = myfs.volume.Touched;
+
 /// A special file's word (a FIFO's, a socket's name's, a device node's).
 const devices = @import("../devices.zig");
 const Special = devices.Special;
@@ -2823,13 +2826,29 @@ fn flush(node: *const vfs.Node) vfs.Error!void {
     return newError(fileOf(node));
 }
 
+/// Whether the last commit on the medium has file `ino` as it is now:
+/// no page of it written and not yet in the volume, and nothing of it
+/// changed in the volume since (`myfs.Volume.changedSince`). Pages count
+/// as unwritten until their write-back has changed the volume, which it
+/// does in a change: so a page written back after the first look is
+/// seen by the second.
+fn inLastCommit(v: *Volume, ino: u64) bool {
+    if (v.read_only or unwrittenOf(v, ino) != 0) return false;
+    v.change.lock();
+    defer v.change.unlock();
+    return !v.vol.changedSince(ino);
+}
+
 /// `fsync` and `fdatasync`: a commit of the whole volume (myfs has no
 /// log to put one file's changes in: `docs/filesystem.md`), with what
-/// was written to every file before it, written into the volume first.
+/// was written to every file before it, written into the volume first;
+/// none if the last commit has the file as it is (`inLastCommit`: dpkg
+/// syncs each file it unpacked, one after another, and the first
+/// commit has them all).
 fn syncNode(node: *const vfs.Node, _: bool) vfs.Error!void {
     const f = fileOf(node);
     const v = f.vol;
-    const committed = commitWhole(v, false);
+    const committed = if (inLastCommit(v, f.ino)) true else commitWhole(v, false);
     // This file's write-back failed since it last looked: its error (and
     // again from the cache's sticky error at every later one, below).
     const told = newError(f);

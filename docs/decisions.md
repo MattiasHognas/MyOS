@@ -704,6 +704,67 @@ A decision that is changed is changed here too, with the date and why.
   commits taking turns at the volume's lock join what came in meanwhile.
   The block layer says what a FUA write promises (this write, nothing
   before it), and the crash replay checks it so (a `D` in the record).
+- **An `fsync` of a file the last commit has as it is commits nothing**
+  (2026-12-10, FS-102). dpkg unpacks a package's files as `.dpkg-new`
+  (each started on its way to the disk with `sync_file_range`), then,
+  file by file, `fsync`s one and renames it into place
+  (`tar_deferred_extract` in dpkg's `src/main/archives.c`); nothing else
+  of the volume is synced after, the directories neither. On myfs every
+  one of those `fsync`s was a commit: the rename before it had changed
+  the volume. Of the install's 3342 `fsync`s, 3045 committed; now about
+  1400 do, the rest are dpkg's database (`status`, `updates/`) and
+  maintainer scripts, each a file just written.
+  - What an `fsync` promises, as Linux's `fsync(2)` says: the file's
+    data and its metadata (size, times, mode, links) on the medium when
+    it returns; the directory entry is the directory's `fsync`'s. ext4
+    does more in practice: its `fsync` commits the running journal
+    transaction if the file's inode was changed in it (a file just made
+    has its name in that transaction), and if not only flushes the disk.
+    dpkg relies on that much: a `.dpkg-new` file whole on the disk
+    before the rename, and the rename never on the disk before the data
+    (which myfs keeps for any rename: "What `rename` promises" in
+    [persistence](persistence.md)).
+  - myfs keeps which inodes changed since the last commit: a bit for
+    each, at a hash of its number, of 4096 (512 bytes a volume, fixed,
+    `myfs.volume.Touched`). It is set by every change of the tree that
+    touches the inode, before the change: its item (`putInode`,
+    `deleteInode`, which every change of its size, times, mode, owner or
+    link count writes, and a rename stamps the inode renamed), its data's
+    extents (`putExtent` and their removal), its names if a directory,
+    its place on the orphan list; those are all the tree's writes
+    (`Tree.put` and `Tree.delete` are called from these only). It is
+    emptied only when a commit has gone through to the medium, under the
+    volume's `change` lock, which every change holds. An `fsync` commits
+    nothing if, first, no page of the file is written and not yet in the
+    volume (`Object.unwritten`: a page counts until its write-back,
+    itself a change, has set the inode's bit), then, under `change`, the
+    inode's bit is not set and the volume has not failed. A bit shared
+    with another inode, or set by a change that changed nothing, is one
+    more commit, never one fewer: the set says "maybe changed" or
+    "certainly not". There is nothing volume-wide to miss: the space map
+    and the superblock's counts are no file's, and what a file needs of
+    them (its blocks not given away) was in the commit that has the file.
+  - So a file not in the last commit, written or changed since, is
+    committed as before, with everything else (a commit is whole), and
+    a file renamed is committed when it is synced after (its inode was
+    stamped). What is no longer promised is the side effect: an `fsync`
+    of an unchanged file no longer commits other files' changes, as on
+    ext4. A directory's `fsync`, `syncfs` and `sync` commit always.
+  - Tested: on the host, every kind of change sets the bit and a commit
+    clears it (`tests/host/myfs_test.zig`); in the kernel, dpkg's order
+    commits once and then not, a rename, a write and a time set of the
+    file commit again (`myfs_cases.fsyncsOfDpkg`); and in the persist
+    scenario's crash replay, steps whose promises are checked in every
+    crash state (`plan.checkSkips`): a sync after an unrelated rename,
+    which commits nothing; a file written after that rename; a file
+    whose inode was committed and whose data was then written again; a
+    sync after `ftruncate`; and two files whose numbers share a bit,
+    the second written, the first synced: a commit, with the second in
+    it.
+  - Not done instead: a log for `fsync` (above); a set with no
+    collisions (a hash set of inode numbers), which grows with the
+    changes between two commits, where a fixed size is bounded and its
+    collisions cost only commits.
 
 ## Network
 

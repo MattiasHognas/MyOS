@@ -1282,6 +1282,65 @@ test "myfs: of a tree larger than is kept in memory, the nodes used lately stay:
     try expect(v.tree.loads - before <= strangers * 4);
 }
 
+test "myfs: an inode changed since the last commit is said to be, by every change of it; one that is not, after a commit, is not" {
+    // What an `fsync` that commits nothing relies on (`changedSince`).
+    const d = try Disk.init(4 << 20, 512);
+    defer d.deinit();
+    const v = try makeOn(d);
+    defer v.close();
+    const dir = try v.mkdir(ROOT, "d", 0o755, 0, 0);
+    const a = try v.create(dir, "a", .{});
+    const b = try v.create(dir, "b", .{});
+    _ = try v.write(a, 0, "data of a");
+    _ = try v.write(b, 0, "data of b");
+    try expect(v.changedSince(a) and v.changedSince(b) and v.changedSince(dir));
+    try v.commit();
+    try expect(!v.changedSince(a) and !v.changedSince(b) and !v.changedSince(dir) and !v.changedSince(ROOT));
+    // A rename changes the inode renamed and the directory, not `b`.
+    try v.rename(dir, "a", dir, "a2");
+    try expect(v.changedSince(a) and v.changedSince(dir));
+    try expect(!v.changedSince(b) or myfs.volume.Touched.sameBit(a, b) or myfs.volume.Touched.sameBit(dir, b));
+    try v.commit();
+    // Each kind of change of `b`: its data, its size, its attributes,
+    // a name more, a name less.
+    const changes = [_]*const fn (*Volume, u64, u64) anyerror!void{
+        struct {
+            fn f(w: *Volume, _: u64, i: u64) anyerror!void {
+                _ = try w.write(i, 4, "!");
+            }
+        }.f,
+        struct {
+            fn f(w: *Volume, _: u64, i: u64) anyerror!void {
+                try w.truncate(i, 2);
+            }
+        }.f,
+        struct {
+            fn f(w: *Volume, _: u64, i: u64) anyerror!void {
+                try w.setAttr(i, .{ .mode = 0o600 });
+            }
+        }.f,
+        struct {
+            fn f(w: *Volume, p: u64, i: u64) anyerror!void {
+                try w.link(i, p, "b-too");
+            }
+        }.f,
+        struct {
+            fn f(w: *Volume, p: u64, _: u64) anyerror!void {
+                try w.unlink(p, "b-too");
+            }
+        }.f,
+    };
+    for (changes) |change| {
+        try expect(!v.changedSince(b));
+        try change(v, dir, b);
+        try expect(v.changedSince(b));
+        try v.commit();
+    }
+    // Its last name gone, it is changed (freed).
+    try v.unlink(dir, "b");
+    try expect(v.changedSince(b));
+}
+
 test "myfs: an inode number is never given again: not one freed by rmdir or unlink, not after a commit and a reopen" {
     // What `vfs.Fs.root` promises of a handle (myfsfs's are inode
     // numbers): for as long as the volume is mounted it names the same

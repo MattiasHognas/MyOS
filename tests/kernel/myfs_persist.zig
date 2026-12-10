@@ -77,9 +77,11 @@ pub const Marks = struct {
     net_log: u64 = 0,
     /// The last step of the layer's operations synced (0: none).
     layers: u64 = 0,
+    /// The last step of the syncs that commit nothing (0: none).
+    skips: u64 = 0,
 
     /// All of them: what the second boot knows.
-    pub const all: Marks = .{ .synced = true, .deep = true, .state = STATE_SYNCED, .gone = true, .mapped = true, .layers = LAYER_STEPS };
+    pub const all: Marks = .{ .synced = true, .deep = true, .state = STATE_SYNCED, .gone = true, .mapped = true, .layers = LAYER_STEPS, .skips = SKIP_STEPS };
 
     /// Take the mark named `name` (`MYOS_MYFS_REC S <name>`); false for
     /// one that is not.
@@ -98,6 +100,9 @@ pub const Marks = struct {
             m.net_state = std.fmt.parseInt(u64, name["nstate".len..], 10) catch return false;
         } else if (std.mem.startsWith(u8, name, "nlog")) {
             m.net_log = std.fmt.parseInt(u64, name["nlog".len..], 10) catch return false;
+        } else if (std.mem.startsWith(u8, name, "skip")) {
+            m.skips = std.fmt.parseInt(u64, name["skip".len..], 10) catch return false;
+            if (m.skips == 0 or m.skips > SKIP_STEPS) return false;
         } else if (std.mem.startsWith(u8, name, "layer")) {
             m.layers = std.fmt.parseInt(u64, name["layer".len..], 10) catch return false;
             if (m.layers == 0 or m.layers > LAYER_STEPS) return false;
@@ -312,4 +317,60 @@ pub fn layerIs(reader: anytype, step: u64, buf: []u8) bool {
         if (data.len != want.len or !isPrefix(.{ .path = path, .seed = want.seed, .len = want.len }, data)) return false;
     }
     return true;
+}
+
+// ---------------------------------------------------------------------
+// `fsync`s that commit nothing (`tests/kernel/myfs_cases.zig`'s
+// `persistSkips`, FS-102)
+//
+// An `fsync` of a file the last commit has as it is commits nothing
+// (`myfs.Volume.changedSince`). In `SKIP_DIR`, the kernel: (1) writes
+// `a` and `b`, and syncs `a` (a commit, with `b`); (2) renames another
+// file, then syncs `b`, which commits nothing (the rename is not
+// `b`'s); (3) writes `c` after that rename and syncs it (a commit);
+// (4) writes `a` again, a second version over the first, and syncs it
+// (a commit: its inode was in the last commit, its data is new); (5)
+// cuts `b` short with `ftruncate` and syncs it (a commit); (6) writes
+// `p` and syncs it, then makes `q`, whose inode number has the same bit
+// as `p`'s among the inodes changed (`myfs.volume.Touched`), writes it,
+// and syncs `p`: `p` is as the last commit has it, but its bit is set,
+// so that `fsync` commits, and `q` is in that commit. After each sync
+// it prints the mark `skip<n>`.
+//
+// The promises, from a step's mark on: `a` is one whole version, the
+// second from step 4; `b` is whole, or from step 5 its first
+// `SKIP_B_CUT` bytes only (from step 2 to 4 either: the cut is not yet
+// promised); `c` is whole from step 3, `p` and `q` from step 6.
+
+pub const SKIP_DIR = "/s";
+pub const SKIP_STEPS = 6;
+pub const skip_a1: File = .{ .path = "/s/a", .seed = 40, .len = 4000 };
+pub const skip_a2: File = .{ .path = "/s/a", .seed = 43, .len = 4000 };
+pub const skip_b: File = .{ .path = "/s/b", .seed = 41, .len = 5000 };
+pub const SKIP_B_CUT = 1000;
+pub const skip_c: File = .{ .path = "/s/c", .seed = 42, .len = 3000 };
+pub const skip_p: File = .{ .path = "/s/p", .seed = 44, .len = 2000 };
+pub const skip_q: File = .{ .path = "/s/q", .seed = 45, .len = 2500 };
+/// The file renamed in step 2, and its new name.
+pub const SKIP_OTHER = "/s/u0";
+pub const SKIP_OTHER_TO = "/s/u1";
+
+/// Check the promises above, on a volume read through `reader` (as
+/// `check` wants it). Returns 0, or the number of the promise broken
+/// (from 40).
+pub fn checkSkips(reader: anytype, marks: Marks, buf: []u8) u32 {
+    const step = marks.skips;
+    if (step == 0) return 0;
+    const a = reader.contents(skip_a1.path, buf) orelse return 40;
+    const a2 = a.len == skip_a2.len and isPrefix(skip_a2, a);
+    if (!a2 and (step >= 4 or a.len != skip_a1.len or !isPrefix(skip_a1, a))) return 41;
+    if (step >= 2) {
+        const b = reader.contents(skip_b.path, buf) orelse return 42;
+        if (!isPrefix(skip_b, b)) return 43;
+        if (b.len != SKIP_B_CUT and (step >= 5 or b.len != skip_b.len)) return 44;
+    }
+    if (step >= 3 and !whole(reader, skip_c, buf)) return 45;
+    if (step >= 6 and !whole(reader, skip_p, buf)) return 46;
+    if (step >= 6 and !whole(reader, skip_q, buf)) return 47;
+    return 0;
 }

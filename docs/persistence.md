@@ -105,6 +105,16 @@ done to the volume before it** is on the medium: the file's data and
 size, its name, and every other file's changes too. (myfs has no log to
 commit one file's changes in: `docs/filesystem.md`, "`fsync`".)
 
+But an `fsync` of a file that the last commit has as it is (nothing
+written to it, nothing of it changed since: myfs keeps which inodes
+changed) commits nothing, as ext4's commits nothing then either: the
+file is on the medium already, and other files' changes since are not
+its to commit. A file renamed is changed (its inode is stamped), so an
+`fsync` of it after the `rename` commits the rename. A directory's
+`fsync`, `syncfs` and `sync` always commit
+([decisions](decisions.md), "An `fsync` of a file the last commit has
+as it is commits nothing").
+
 On a file kept in memory (the system image, `/tmp`) `fsync` has nothing
 to put anywhere and returns 0.
 
