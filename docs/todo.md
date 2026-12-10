@@ -22,7 +22,7 @@ needed*.
 - A file is an object, not its path (FS-52)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
-- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-104, FS-2, FS-54, FS-56, FS-57)
+- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-2, FS-54, FS-56, FS-57)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-17, NET-19)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
 - The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17, PROG-5)
@@ -211,7 +211,7 @@ Next free id: IO-20
 
 ## Storage and filesystems
 
-Next free id: FS-105
+Next free id: FS-106
 
 *Planned*
 
@@ -404,27 +404,24 @@ Next free id: FS-105
     `native_create` and `native_unlink` are within twice Linux's with
     1, 2 and 4 copies, and the install of Debian measured in
     `docs/development.md` (FS-102) is too.
-- [ ] **FS-104 A change through the overlay without a walk of the layers
-  from the root**: `rename` in the install of Debian (FS-102,
-  [development](development.md)) took 356 k TSC cycles a call (about 80
-  µs), myfs's own part of it 18 k: 250 k are the overlay's two looks at
-  the old and the new name (`renameFrom`, `roomForRename`), each a
-  `find` that asks which layers apply at the name's directory (`reach`)
-  by walking every layer from the root, since what `reach` keeps of a
-  directory (`Memo.reached`) is good only while the overlay's count of
-  changes stays where it was, and every change moves it. `link` (208 k),
-  `unlink` (150 k) and `rmdir` (88 k, 6788 calls) are the same ground;
-  together some 0.5 s of the install's 4 (2.9 of its 8.1 CPU-seconds
-  were not idle). Keep what `reach` found across changes that cannot
-  change it (a file made, renamed or removed changes which layers apply
-  at no directory; a directory made, removed or renamed, a whiteout or
-  an opaque directory changes those at it and below), and measure the
-  install before and after.
-  - Found 2026-12-10 (FS-102). *Needs* nothing. *Done when*: `rename`,
+- [ ] **FS-105 A change through the overlay asks its top layer by
+  handle, not by path**: after FS-104, `rename` in the install of
+  Debian takes some 53 k TSC cycles a call, `link` 68-95 k, `unlink`
+  46 k ([development](development.md)), against 22 k and 14 k for
+  `overlay_create`'s and `overlay_unlink`'s loops (2.4, 3-4 and 3.3
+  times; the aim is 2). Counted in a build for it, the overlay's own
+  part is mostly its top layer's `what` (some 5 k cycles each: the
+  userland's tree, `subtree.zig`, joins the path and myfs walks it from
+  its root) and `vfs.nameIn` for the name the top is given (3 k, the
+  same walk again), several of each a change; the rest is myfs's own
+  change in directories of thousands of names (FS-2's). Ask the top by
+  the handle of the directory the caller found (`vfs.Name.dir`, which
+  is the top's own where the top alone has the directory) and a name in
+  it, and hand that on to the top's change.
+  - Found 2026-12-10 (FS-104). *Needs* nothing. *Done when*: `rename`,
     `link` and `unlink` in the install take at most twice what
-    `native_create`'s and `native_unlink`'s loops do through the overlay
-    (`overlay_create`, `overlay_unlink`), measured before and after.
-
+    `overlay_create`'s and `overlay_unlink`'s loops do, measured before
+    and after.
 - [ ] **FS-3 A and B partitions for the system image**: boot from the one
   marked active; an update writes the other with `tools/mkerofs`'s image
   (checked: the superblock checksum and a digest of the whole image) and

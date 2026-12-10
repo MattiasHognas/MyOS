@@ -293,6 +293,122 @@ noinline fn overlayNumbers() ?u32 {
 }
 
 // ---------------------------------------------------------------------
+// What the overlay keeps of its layers, under changes on another CPU
+
+/// A directory of the lower layer with few names, taken away and made
+/// again (opaque) at the start: none of its names is seen after.
+const KEPT_DIR = "/usr/lib/myos/boot";
+const KEPT_GONE = KEPT_DIR ++ "/BOOTX64.EFI";
+/// A file of the lower layer in a directory never changed: always seen.
+const KEPT_STAYS = "/usr/bin/false";
+const KEPT_ROUNDS = 400;
+const KEPT_ASKERS = 3;
+
+var kept_stop: std.atomic.Value(bool) = .init(false);
+var kept_done: std.atomic.Value(u32) = .init(0);
+var kept_wrong: std.atomic.Value(u32) = .init(0);
+var kept_asked: std.atomic.Value(u32) = .init(0);
+
+/// Asks the overlay itself (not the VFS's cache of names) about names
+/// under the directories this case changes, and one it never does, until
+/// told to stop.
+fn keptAsker() void {
+    defer _ = kept_done.fetchAdd(1, .release);
+    const thread = kernel_root.kernel.thread;
+    var w: vfs.What = undefined;
+    var round: usize = 0;
+    while (!kept_stop.load(.acquire)) : (round += 1) {
+        case_fs.what.?(case_fs.ctx, KEPT_GONE, &w, &.{});
+        if (w.kind != .none) _ = kept_wrong.fetchAdd(1, .monotonic);
+        case_fs.what.?(case_fs.ctx, KEPT_STAYS, &w, &.{});
+        if (w.kind != .file) _ = kept_wrong.fetchAdd(1, .monotonic);
+        case_fs.what.?(case_fs.ctx, KEPT_DIR ++ "/t/f", &w, &.{});
+        if (w.kind != .none and w.kind != .file) _ = kept_wrong.fetchAdd(1, .monotonic);
+        _ = kept_asked.fetchAdd(1, .monotonic);
+        if (round % 64 == 0) thread.yield();
+    }
+}
+
+/// Which layers apply under a directory, kept by the overlay (`reach`)
+/// and kept across changes of files, while other CPUs ask it about the
+/// names under directories this one makes, takes away (a whiteout left)
+/// and makes again (opaque), and renames: the lower layer's names under
+/// the directory taken away are never seen again, and those of one never
+/// changed always are. For `onThread`: 0, or the check that failed.
+pub fn keptUnderChanges() u32 {
+    if (!myfs_cases.openDisk(8)) return 1;
+    defer myfs_cases.closeDisk();
+    myfs_cases.myfsfs.mountDevice(&myfs_cases.dev, "/media", false) catch return 2;
+    const failed = if (caseMount()) blk: {
+        const code = keptMounted();
+        break :blk if (!caseUnmount()) 60 else code;
+    } else 3;
+    myfs_cases.myfsfs.unmount("/media") catch return 62;
+    return failed;
+}
+
+noinline fn keptMounted() u32 {
+    const thread = kernel_root.kernel.thread;
+    const timer = kernel_root.kernel.timer;
+    inline for (.{ "BOOTX64.EFI", "limine-bios.sys", "limine-bios-hdd.bin" }) |f| vfs.unlink("/mnt" ++ KEPT_DIR ++ "/" ++ f) catch return 10;
+    vfs.rmdir("/mnt" ++ KEPT_DIR) catch return 11;
+    vfs.mkdir("/mnt" ++ KEPT_DIR) catch return 12;
+    if (!gone("/mnt" ++ KEPT_GONE)) return 13;
+    kept_stop.store(false, .monotonic);
+    kept_done.store(0, .monotonic);
+    kept_wrong.store(0, .monotonic);
+    kept_asked.store(0, .monotonic);
+    var started: u32 = 0;
+    while (started < KEPT_ASKERS) : (started += 1) {
+        _ = thread.spawn(keptAsker, null) catch break;
+    }
+    const result = keptRounds();
+    kept_stop.store(true, .release);
+    var waited: usize = 0;
+    while (kept_done.load(.acquire) < started) : (waited += 1) {
+        if (waited > 60 * timer.HZ) return 4;
+        timer.sleepTicks(1);
+    }
+    helpers.quiesce();
+    if (result != 0) return result;
+    if (started != KEPT_ASKERS) return 5;
+    if (kept_wrong.load(.acquire) != 0) return 6;
+    if (kept_asked.load(.acquire) == 0) return 7;
+    // And what the overlay keeps now is what a walk of its layers finds.
+    if (!overlay.keptAgrees(case_fs)) return 8;
+    if (!gone("/mnt" ++ KEPT_GONE) or helpers.fileSize("/mnt" ++ KEPT_STAYS) == null) return 9;
+    return 0;
+}
+
+/// The changes: in the directory made again, a directory of the top's
+/// made, a file made in it, the directory renamed, the file renamed,
+/// linked and taken away, the directory taken away; and the directory
+/// itself taken away (a whiteout, the lower layer's under it) and made
+/// again (opaque) every few rounds. 0, or the check that failed.
+noinline fn keptRounds() u32 {
+    const thread = kernel_root.kernel.thread;
+    const d = "/mnt" ++ KEPT_DIR;
+    var round: usize = 0;
+    while (round < KEPT_ROUNDS) : (round += 1) {
+        vfs.mkdir(d ++ "/s") catch return 20;
+        if (!put(d ++ "/s/f", "f")) return 21;
+        vfs.rename(d ++ "/s", d ++ "/t") catch return 22;
+        vfs.rename(d ++ "/t/f", d ++ "/t/g") catch return 23;
+        vfs.link(d ++ "/t/g", d ++ "/t/f") catch return 24;
+        vfs.unlink(d ++ "/t/g") catch return 25;
+        if (!holds(d ++ "/t/f", "f")) return 26;
+        vfs.unlink(d ++ "/t/f") catch return 27;
+        vfs.rmdir(d ++ "/t") catch return 28;
+        if (round % 4 == 0) {
+            vfs.rmdir(d) catch return 29;
+            vfs.mkdir(d) catch return 30;
+        }
+        if (round % 16 == 0) thread.yield();
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------
 // Directories of an overlay held: a walk starts at the object
 
 /// Where the case's overlay of the myfs volume (at /media) over the test

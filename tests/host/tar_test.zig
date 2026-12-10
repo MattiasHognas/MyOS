@@ -304,3 +304,185 @@ test "tar: symbolic links, and where they show" {
     var off2: usize = 0;
     try expect(tar.nextInDirectory(archive, "usr/lib64", &off2, &name_buf).?.link);
 }
+
+// ---------------------------------------------------------------------
+// The index of an archive's names (`tar.Index`): what a walk of the
+// headers says, kept
+
+/// Every path the members of `archive` name, and each directory above.
+fn pathsOf(a: std.mem.Allocator, archive: []const u8, out: *std.ArrayList([]const u8)) !void {
+    var off: usize = 0;
+    var buf: [tar.MAX_NAME]u8 = undefined;
+    while (tar.next(archive, &off)) |e| {
+        const full = tar.fullName(e, &buf) orelse continue;
+        for (0..full.len + 1) |i| {
+            if (i < full.len and full[i] != '/') continue;
+            try out.append(a, try a.dupe(u8, full[0..i]));
+        }
+    }
+}
+
+/// The listing of `dir` by `next`, one name after another, from the
+/// headers and from the index, the same; and from each position the rest.
+fn expectSameListing(archive: []const u8, x: *const tar.Index, dir: []const u8, buf_len: usize) !void {
+    var buf_a: [256]u8 = undefined;
+    var buf_b: [256]u8 = undefined;
+    var off: usize = 0;
+    var cookie: u64 = 0;
+    var n: usize = 0;
+    while (true) : (n += 1) {
+        const a = tar.nextInDirectory(archive, dir, &off, buf_a[0..buf_len]);
+        const saved = cookie;
+        const b = x.nextIn(dir, &cookie, buf_b[0..buf_len]);
+        if (a == null or b == null) {
+            try expect(a == null and b == null);
+            // And stays at the end.
+            try expect(x.nextIn(dir, &cookie, buf_b[0..buf_len]) == null);
+            break;
+        }
+        try testing.expectEqualStrings(a.?.name, b.?.name);
+        try expectEqual(a.?.directory, b.?.directory);
+        try expectEqual(a.?.link, b.?.link);
+        try expectEqual(a.?.ino, b.?.ino);
+        // From the position before it, the same name again.
+        var again = saved;
+        try testing.expectEqualStrings(a.?.name, x.nextIn(dir, &again, buf_b[0..buf_len]).?.name);
+        try expect(n <= archive.len / 512 + 1);
+    }
+}
+
+/// The index of `archive` (built with `seed`) answers every path its
+/// members name, the directories above them and some that are not there
+/// as a walk of the headers does.
+fn expectIndexAgrees(archive: []const u8, seed: u64) !void {
+    var x = try tar.Index.build(testing.allocator, archive, seed);
+    defer x.deinit(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var paths: std.ArrayList([]const u8) = .empty;
+    try pathsOf(a, archive, &paths);
+    for ([_][]const u8{ "", "nothing", "et", "etc/motd/x", "bin/hel", "usr/bin/sh/", "lib/x86_64/libc.so" }) |p| try paths.append(a, p);
+    for (paths.items) |p| {
+        const want = tar.normalize(p);
+        const sf = tar.scanFile(archive, want);
+        const xf = x.file(want);
+        try expectEqual(sf == null, xf == null);
+        if (sf) |f| try expectEqual(f.data.ptr, xf.?.data.ptr);
+        try expectEqual(tar.scanIsDir(archive, want), x.isDir(want));
+        const sl = tar.linkTarget(archive, want);
+        const xl = x.linkTarget(want);
+        try expectEqual(sl == null, xl == null);
+        if (sl) |l| try testing.expectEqualStrings(l, xl.?);
+        try expectSameListing(archive, &x, want, 256);
+        try expectSameListing(archive, &x, want, 3); // longer names left out
+    }
+}
+
+test "tar: the index says what a walk of the headers says, of names there and not, links and listings" {
+    const archives = [_][]const Member{
+        &.{
+            .{ .name = "./", .typ = '5' },
+            .{ .name = "./etc/", .typ = '5' },
+            .{ .name = "./etc/motd", .data = "hi" },
+            .{ .name = "./bin/", .typ = '5' },
+            .{ .name = "./bin/sh" },
+            .{ .name = "./bin/hello" },
+            .{ .name = "./lib/x86_64/libc.so" },
+            .{ .name = "libm.so", .prefix = "lib/x86_64" },
+            .{ .name = "./empty/", .typ = '5' },
+            .{ .name = "./top" },
+        },
+        &.{
+            .{ .name = "./usr/bin/sh", .data = "x" },
+            .{ .name = "./bin", .typ = '2', .link = "usr/bin" },
+            .{ .name = "./usr/lib64/ld.so", .typ = '2', .link = "../lib/x86_64-linux-gnu/ld.so" },
+            .{ .name = "./usr/lib/x86_64-linux-gnu/ld.so", .data = "elf" },
+        },
+        // Names twice (the first word stands), a file with something
+        // below it, a hard link and a device (no files), old archives
+        // without "ustar" (the prefix not counted), a name in two parts.
+        &.{
+            .{ .name = "a", .data = "first" },
+            .{ .name = "a", .data = "second" },
+            .{ .name = "f" },
+            .{ .name = "f/inside" },
+            .{ .name = "h", .typ = '1', .link = "a" },
+            .{ .name = "dev/null", .typ = '3' },
+            .{ .name = "old", .prefix = "ignored", .ustar = false },
+            .{ .name = "x", .typ = '2', .link = "a" },
+            .{ .name = "x", .data = "file after link" },
+            .{ .name = "long/name/of/several/parts", .prefix = "p/q" },
+            .{ .name = "a//b" },
+        },
+    };
+    for (archives) |members| {
+        try expectIndexAgrees(build(members), 0);
+        try expectIndexAgrees(build(members), 0x9e3779b97f4a7c15);
+    }
+}
+
+test "tar: the index of damaged archives says what a walk of their headers says" {
+    var prng: std.Random.DefaultPrng = .init(0x696e6465782d667a);
+    const random = prng.random();
+    var copy: [16 * 512]u8 = undefined;
+    for (0..1500) |round| {
+        const good = build(&.{
+            .{ .name = "./etc/", .typ = '5' },
+            .{ .name = "./etc/motd", .data = "Welcome\n" },
+            .{ .name = "hello", .prefix = "bin" },
+            .{ .name = "./bin/sh", .typ = '2', .link = "hello" },
+            .{ .name = "./lib/a/b/c", .data = &@as([700]u8, @splat('z')) },
+        });
+        @memcpy(copy[0..good.len], good);
+        var image = copy[0..good.len];
+        for (0..random.uintLessThan(usize, 12) + 1) |_| {
+            const header = random.uintLessThan(usize, image.len / 512) * 512;
+            const at = switch (random.uintLessThan(u8, 5)) {
+                0 => random.uintLessThan(usize, image.len),
+                1 => header + 124 + random.uintLessThan(usize, 12),
+                2 => header + random.uintLessThan(usize, 100),
+                3 => header + 156, // the type
+                else => header + 345 + random.uintLessThan(usize, 155),
+            };
+            if (at < image.len) image[at] = if (random.boolean()) '/' else random.int(u8);
+        }
+        if (round % 3 == 0) image = image[0..random.uintLessThan(usize, image.len + 1)];
+        try expectIndexAgrees(image, random.int(u64));
+    }
+}
+
+test "tar: an index of many names: found, not found, and what it costs" {
+    const count = 3000;
+    const buf = try testing.allocator.alloc(u8, (count + 2) * 512);
+    defer testing.allocator.free(buf);
+    @memset(buf, 0);
+    var off: usize = 0;
+    for (0..count) |i| {
+        const h = buf[off..][0..512];
+        _ = std.fmt.bufPrint(h[0..100], "usr/share/d{d}/file-{d}", .{ i % 40, i }) catch unreachable;
+        _ = std.fmt.bufPrint(h[124..136], "{o:0>11}", .{0}) catch unreachable;
+        h[156] = '0';
+        @memcpy(h[257..262], "ustar");
+        off += 512;
+    }
+    const archive = buf[0 .. off + 1024];
+    var x = try tar.Index.build(testing.allocator, archive, 12345);
+    defer x.deinit(testing.allocator);
+    // The files, their 40 directories, "usr" and "usr/share".
+    try expectEqual(count + 40 + 2, x.names.len);
+    var name: [64]u8 = undefined;
+    for (0..count) |i| {
+        try expect(x.file(std.fmt.bufPrint(&name, "usr/share/d{d}/file-{d}", .{ i % 40, i }) catch unreachable) != null);
+        try expect(x.file(std.fmt.bufPrint(&name, "usr/share/d{d}/file-{d}", .{ (i + 1) % 40, i }) catch unreachable) == null);
+    }
+    try expect(x.isDir("usr/share/d7") and !x.isDir("usr/share/d40"));
+    var cookie: u64 = 0;
+    var n: usize = 0;
+    while (x.nextIn("usr/share/d3", &cookie, &name)) |_| n += 1;
+    try expectEqual(count / 40, n);
+    // At most 32 bytes a name, and a table of at most 16 bytes a name
+    // (half full at least, a power of two).
+    try expect(@sizeOf(tar.Index.Name) <= 32);
+    try expect(x.slots.len * 4 <= 16 * x.names.len);
+}

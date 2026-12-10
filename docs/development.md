@@ -1272,10 +1272,13 @@ is not invariant, so these are TSC cycles, about 4.3 a nanosecond here:
   file it was for was in the commit before.
 - `rename` took 356 k cycles a call (2641 calls), of which myfs's own
   part 18 k; the overlay's 270 k, nearly all in its two looks at the
-  names (`renameFrom` 142 k, `roomForRename` 107 k), which walk the
-  layers from the root each time: what they keep of a directory
-  (`reach`) is thrown away by every change. `rmdir` (6788 calls) 88 k,
-  `link` (1694) 208 k, `unlink` (2425) 150 k.
+  names (`renameFrom` 142 k, `roomForRename` 107 k). I put that down to
+  their walk of the layers from the root (`reach`, whose memo every
+  change threw away); counted (FS-104, below), the walks were a small
+  part, and the time was the lower layer's answers: in this scenario
+  the root is the initrd's archive, which tarfs searched header by
+  header for every name (some 100 k cycles a question). `rmdir` (6788
+  calls) 88 k, `link` (1694) 208 k, `unlink` (2425) 150 k.
 - After the change, the two CPUs were idle 22.2 G cycles (5.2 s) of the
   run's 2 × 4.07 s: most of the time one process runs while the other
   CPU waits, or both wait for the disk (about 1400 commits of some 3.7 M
@@ -1291,8 +1294,55 @@ nothing. dpkg's part of the install: 5.09, 5.22, 5.19 s → 4.07, 4.01,
 4.02 s; Linux's 2.50–2.54 s (2026-12-09, the same tree, QEMU and host):
 2.0–2.1 times before, 1.58–1.63 times now. The `fsync`s that commit: 3045
 → about 1400 (dpkg's database, `status` and `updates/`, and the files
-the maintainer scripts write, each just written). What is left is in
+the maintainer scripts write, each just written). What was left went to
 FS-104.
+
+**An install of Debian: what the overlay keeps of its layers, kept, and
+the initrd indexed** (2026-12-10, FS-104; the install measured as
+above, a ReleaseSafe test kernel with every call timed for the run, in
+a build not kept; main at 1c5305c against the change, three boots a
+side; `/proc/syscalls` read before the install and after, TSC cycles,
+4.3 a nanosecond). Where the time was, counted in a build for it (a
+count and the cycles at points in the overlay, read with
+`/proc/syscalls`):
+- With what `reach` keeps kept across changes of files (`Memo.dirs`,
+  [decisions](decisions.md)), 89% of its questions were answered from
+  it, and its walks of the layers took 66 M cycles in the whole
+  install. Yet `rename` went only from 301 k to 266-273 k cycles a
+  call: 36 k questions to the lower layer took 3.6 G cycles, 100 k
+  each. The lower layer here is the initrd's archive (tarfs), which
+  was searched header by header for every question, three times for a
+  name it does not have (`vfs.whatIn` asks its `readlink`, `lookup`
+  and `is_dir`), in 211 MiB of archive.
+- With the archive indexed (`tar.Index`: 500 names, 19 KiB), a
+  question to it is some 670 cycles. What was left of the overlay's
+  part was its top layer's `what` (125 k calls, 5 k cycles each: the
+  userland's tree joins the path and myfs walks it from its root),
+  asked of the same directory up to three times a change; now once.
+
+Cycles a call, main → the change, the three boots each: `rename` 290 k,
+293 k, 291 k → 53 k, 53 k, 52 k; `link` 200 k, 200 k, 204 k → 95 k,
+79 k, 68 k; `unlink` 136 k, 143 k, 136 k → 46 k, 46 k, 46 k; `rmdir`
+84 k, 85 k, 84 k → 20 k, 19 k, 19 k; and beyond the overlay's changes,
+the questions to the initrd under every path: `openat` 72 k, 75 k, 74 k
+→ 25 k, 22 k, 23 k; `newfstatat` 28 k, 29 k, 29 k → 11 k, 11 k, 11 k.
+dpkg's part of the install: 3.85, 3.88, 3.96 s → 3.28, 3.20, 3.20 s;
+Linux's 2.50–2.54 s: 1.52–1.58 times before, 1.26–1.31 times now.
+
+The benchmark's overlay (`--only overlay --myos-only`, main and the
+change in turn, three runs each, the benchmark on eight cores of its
+own; ns, the runs' medians, 1/2/4 copies): `overlay_create`
+6374/6225/6258 → 5150/5159/5187 with 1, 17496/17747/17659 →
+16053/15946/16028 with 2, 39822/40102/40007 → 36852/36598/36845 with 4
+(the directory is asked once, `roomFor`); `overlay_unlink`
+3736/3710/3702 → 3293/3287/3290 with 1, with 2 and 4 within their
+spread (7392–7449 → 7330–7417, 17093–17813 → 17234–17956);
+`overlay_stat` 368–371 → 352–364; `overlay_lookup` 937–1014 →
+933–942; `overlay_tree_walk` 472–474 → 467–469. So in the install
+`rename` is 2.4 times a create's loop (22 k cycles), `link` 3.1–4.3
+times, `unlink` 3.3 times an unlink's (14 k): the task's aim of twice
+is not reached, and what is left is in FS-105 (the top layer asked by
+path, and myfs's own changes in large directories).
 
 **What is left** (every gap above 1.5 times is a task in the roadmap;
 the profiles are in `storage-ea27d6a-profile.txt`):

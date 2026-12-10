@@ -75,8 +75,10 @@
 //! at a time, the directory found over the layers once a batch.
 //!
 //! **What is kept** (`Memo`): which layers apply under the directories
-//! asked about lately (`reach`, `Reached`), good while the count of
-//! changes (odd while one is under way) stands where it was.
+//! asked about lately (`reach`, `Reached`), good until a directory at or
+//! above one is made, taken away or renamed on the top (`Memo.dirs`, odd
+//! while such a step is under way); a file made, renamed or taken away
+//! changes no directory's.
 //!
 //! **Inode numbers** (`inoIn`), as Linux's overlayfs's with `xino`: the
 //! top layer's as they are, a lower layer's with the layer's index in
@@ -165,14 +167,23 @@ pub const Overlay = struct {
 
 /// What the overlay keeps of what its layers said, written by readers
 /// that hold no lock: which layers apply under a directory (`Reached`),
-/// good while `changes` is what it was when it was found.
+/// good while no directory at it or above it changed on the top.
 const Memo = struct {
-    /// Counted up as a change of the overlay's begins and as it ends
-    /// (`lockChanges`): odd while one is under way, when nothing kept is
-    /// used and nothing is kept. Every change of the layers goes through
-    /// the overlay (the lower ones never change, and the top is the
-    /// overlay's alone, as the VFS's cache of names of it assumes too).
-    changes: std.atomic.Value(u64) = .init(0),
+    /// Counted up as a step that changes which layers apply somewhere
+    /// begins and as it ends (`dirBegins`, `dirEnds`): odd while one is
+    /// under way, when nothing kept is used and nothing is kept. Only a
+    /// directory made (opaque or not, over a whiteout or not, a copy-up
+    /// too), taken away (a whiteout left or not) or renamed on the top
+    /// changes which layers apply, and only at it and below: a name that
+    /// is no directory, made, renamed or taken away, has none under it
+    /// before or after (`reachWalk`: a file, a whiteout or nothing there
+    /// lets no layer apply under it). At a step's end what was kept at
+    /// or below its directory is dropped, and the rest is good at the
+    /// new count (`Reached.after`). Every change of the layers goes
+    /// through the overlay (the lower ones never change, and the top is
+    /// the overlay's alone, as the VFS's cache of names of it assumes
+    /// too).
+    dirs: std.atomic.Value(u64) = .init(0),
     reached: Reached = .{},
 };
 
@@ -250,6 +261,40 @@ const Reached = struct {
         s.key.store(@as(u64, dir.len) << 8 | applies, .release);
         for (0..(dir.len + 7) / 8) |k| s.words[k].store(wordOf(dir, k), .release);
         s.seq.store(seq + 2, .release);
+    }
+
+    /// The directory a slot keeps, into `buf`.
+    fn dirIn(s: *const Slot, len: usize, buf: *[REACHED_WORDS * 8]u8) []const u8 {
+        for (0..(len + 7) / 8) |k| std.mem.writeInt(u64, buf[k * 8 ..][0..8], s.words[k].load(.acquire), .little);
+        return buf[0..len];
+    }
+
+    /// A step that changed the top at `a` (and `b`) ended, the count moved
+    /// from `was` (before it) to `now`: what was kept at `was` at or below
+    /// them is dropped, the rest is good at `now`. Under the change lock,
+    /// so no other step does this meanwhile. A slot a reader is writing
+    /// is passed over: it writes the count it read, which is `was` or
+    /// older if its walk may have seen the step (never used now), or
+    /// `now` if it began after. A walk that saw the step and was kept
+    /// before this is at `was`, and either dropped here (at or below the
+    /// step's directory) or did not depend on it (the step changed
+    /// nothing at the directories above it or at it).
+    fn after(r: *Reached, was: u64, now: u64, a: []const u8, b: ?[]const u8) void {
+        var buf: [REACHED_WORDS * 8]u8 = undefined;
+        for (&r.slots) |*s| {
+            const seq = s.seq.load(.monotonic);
+            if (seq & 1 != 0) continue;
+            if (s.gen.load(.monotonic) != was) continue;
+            if (s.seq.cmpxchgStrong(seq, seq + 1, .acquire, .monotonic) != null) continue;
+            // (Written between the two looks: kept as it is now.)
+            if (s.gen.load(.monotonic) == was) {
+                const key = s.key.load(.monotonic);
+                const dir = dirIn(s, key >> 8, &buf);
+                const under = within(dir, a) or if (b) |p| within(dir, p) else false;
+                if (under) s.key.store(0, .release) else s.gen.store(now, .release);
+            }
+            s.seq.store(seq + 2, .release);
+        }
     }
 };
 
@@ -450,7 +495,7 @@ noinline fn gather(o: *const Overlay, path: []const u8, target: []u8, whole: boo
 noinline fn reach(o: *const Overlay, path: []const u8) u8 {
     const dir = dirOf(path) orelse return reachWalk(o, path);
     const m = memoOf(o);
-    const gen = m.changes.load(.acquire);
+    const gen = m.dirs.load(.acquire);
     if (gen & 1 == 0) if (m.reached.get(dir, gen)) |applies| return applies;
     const applies = reachWalk(o, path);
     if (gen & 1 == 0 and applies != 0xff) m.reached.put(dir, gen, applies);
@@ -461,9 +506,39 @@ noinline fn reach(o: *const Overlay, path: []const u8) u8 {
 fn reachKept(o: *const Overlay, path: []const u8) ?u8 {
     const dir = dirOf(path) orelse return null;
     const m = memoOf(o);
-    const gen = m.changes.load(.acquire);
+    const gen = m.dirs.load(.acquire);
     if (gen & 1 != 0) return null;
     return m.reached.get(dir, gen);
+}
+
+/// For tests, with no change under way: whether every directory `reach`
+/// keeps good now has what a walk of the layers finds there.
+pub fn keptAgrees(fs: vfs.Fs) bool {
+    const o = of(fs.ctx);
+    const m = memoOf(o);
+    const gen = m.dirs.load(.acquire);
+    var buf: [REACHED_WORDS * 8 + 2]u8 = undefined;
+    for (&m.reached.slots) |*s| {
+        const key = s.key.load(.acquire);
+        const len: usize = @intCast(key >> 8);
+        if (s.gen.load(.acquire) != gen or len == 0) continue;
+        _ = Reached.dirIn(s, len, buf[0 .. REACHED_WORDS * 8]);
+        buf[len] = '/';
+        buf[len + 1] = 'x';
+        if (reachWalk(o, buf[0 .. len + 2]) != @as(u8, @truncate(key))) return false;
+    }
+    return true;
+}
+
+/// For tests: how many directories `reach` keeps good now.
+pub fn keptNow(fs: vfs.Fs) usize {
+    const m = memoOf(of(fs.ctx));
+    const gen = m.dirs.load(.acquire);
+    var n: usize = 0;
+    for (&m.reached.slots) |*s| {
+        if (s.gen.load(.acquire) == gen and s.key.load(.acquire) >> 8 != 0) n += 1;
+    }
+    return n;
 }
 
 /// The directory `path` is in, but for the root (where every layer
@@ -958,17 +1033,32 @@ fn topFs(o: *const Overlay) *const vfs.Fs {
     return o.layers[0];
 }
 
-/// A change begins: its turn taken, and what is kept of the layers not
-/// used from now until it ends (`Memo.changes`, odd).
+/// A change begins: its turn taken. What is kept of the layers stays good
+/// through it, but for the steps that change a directory (`dirBegins`).
 fn lockChanges(o: *const Overlay) void {
     if (o.lock) |l| l.lock(l.ctx);
-    _ = memoOf(o).changes.fetchAdd(1, .acq_rel);
 }
 
-/// The change ends: nothing kept before it is used again.
 fn unlockChanges(o: *const Overlay) void {
-    _ = memoOf(o).changes.fetchAdd(1, .acq_rel);
     if (o.lock) |l| l.unlock(l.ctx);
+}
+
+/// A step of a change that makes, takes away or renames a directory on
+/// the top begins (under the change lock, one at a time): what is kept of
+/// the layers is not used, and nothing is kept, until it ends
+/// (`Memo.dirs`, odd). The count before it, for `dirEnds`.
+fn dirBegins(o: *const Overlay) u64 {
+    const was = memoOf(o).dirs.fetchAdd(1, .acq_rel);
+    std.debug.assert(was & 1 == 0); // (one at a time, none inside another)
+    return was;
+}
+
+/// The step `dirBegins` began ends, whether it was made or not: what was
+/// kept at or below `a` (and `b`) is dropped, the rest kept.
+fn dirEnds(o: *const Overlay, was: u64, a: []const u8, b: ?[]const u8) void {
+    const m = memoOf(o);
+    _ = m.dirs.fetchAdd(1, .acq_rel);
+    m.reached.after(was, was + 2, a, b);
 }
 
 // A change is given the name it is of as the directory and the name in it
@@ -1020,9 +1110,28 @@ noinline fn sameDir(o: *const Overlay, at: *const vfs.Name) vfs.ChangeError!void
     if (dir.len == 1) return if (at.dir == topFs(o).root) {} else error.Stale;
     var f: Found = undefined;
     find(o, dir, &.{}, false, &f);
-    if (f.w.kind == .unknown) return error.Io;
-    if (f.top == null or f.w.kind != .directory) return error.Stale;
-    if (!isHandle(o, dir, &f, at.dir)) return error.Stale;
+    return sameDirAs(o, at, &f);
+}
+
+/// `sameDir` with what the layers have at the directory found already
+/// (`d`, by `find`): for a change that looks at the directory itself too.
+fn sameDirAs(o: *const Overlay, at: *const vfs.Name, d: *const Found) vfs.ChangeError!void {
+    if (at.dir == 0) return;
+    const dir = parentOf(at.path);
+    if (dir.len == 1) return if (at.dir == topFs(o).root) {} else error.Stale;
+    if (d.w.kind == .unknown) return error.Io;
+    if (d.top == null or d.w.kind != .directory) return error.Stale;
+    if (!isHandle(o, dir, d, at.dir)) return error.Stale;
+}
+
+/// Where something new is to be made in the directory `d` says (`find`
+/// of it, without `whole`): it is one, and on the top, copied up if only
+/// a lower layer has it (`topDir`, not asked again if the top has it).
+fn roomIn(o: *const Overlay, dir: []const u8, d: *const Found) vfs.ChangeError!void {
+    if (d.w.kind == .unknown) return error.Io;
+    const t = d.top orelse return error.NotFound;
+    if (d.w.kind != .directory) return error.NotDirectory;
+    if (t != 0) return topDir(o, dir);
 }
 
 /// What the caller found (`at`) is what the layers have (`f`, the name's):
@@ -1083,6 +1192,8 @@ noinline fn copyDir(o: *const Overlay, path: []const u8) vfs.ChangeError!void {
     const t = f.top orelse return error.NotFound;
     if (f.w.kind != .directory) return error.NotDirectory;
     const c = copyOf(o, t, path, true);
+    const was = dirBegins(o);
+    defer dirEnds(o, was, path, null);
     return makeDir(o, path, &c);
 }
 
@@ -1186,20 +1297,22 @@ fn copyData(o: *const Overlay, from: *const vfs.Node, to: *const vfs.Node) vfs.C
 
 /// Before something new is made at `at`: its directory is the one the
 /// caller found, nothing is there, and the directory is a directory, on
-/// the top too.
+/// the top too. The directory is asked of the layers once.
 noinline fn roomFor(o: *const Overlay, at: *const vfs.Name) vfs.ChangeError!void {
-    const path = at.path;
-    try sameDir(o, at);
+    const dir = parentOf(at.path);
+    var d: Found = undefined;
+    find(o, dir, &.{}, false, &d);
+    try sameDirAs(o, at, &d);
+    try nothingAt(o, at.path);
+    return roomIn(o, dir, &d);
+}
+
+/// Nothing is at `path` over the layers (`error.Exists`).
+noinline fn nothingAt(o: *const Overlay, path: []const u8) vfs.ChangeError!void {
     var f: Found = undefined;
     find(o, path, &.{}, false, &f);
     if (f.w.kind == .unknown) return error.Io;
     if (f.top != null) return error.Exists;
-    const dir = parentOf(path);
-    find(o, dir, &.{}, false, &f);
-    if (f.w.kind == .unknown) return error.Io;
-    if (f.top == null) return error.NotFound;
-    if (f.w.kind != .directory) return error.NotDirectory;
-    return topDir(o, dir);
 }
 
 fn create(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
@@ -1218,6 +1331,8 @@ fn mkdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     lockChanges(o);
     defer unlockChanges(o);
     try roomFor(o, at);
+    const was = dirBegins(o);
+    defer dirEnds(o, was, at.path, null);
     return mkdirTop(o, at.path);
 }
 
@@ -1335,6 +1450,11 @@ fn rmdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const t = f.top orelse return error.NotFound;
     if (f.w.kind != .directory) return error.NotDirectory;
     if (!try emptyDir(o, path, &f)) return error.NotEmpty;
+    // (Its directory on the top before the step: a copy-up is a step of
+    // its own, `copyDir`.)
+    if (t != 0) try topDir(o, parentOf(path));
+    const was = dirBegins(o);
+    defer dirEnds(o, was, path, null);
     if (t != 0) return takeAway(o, path, t, f.under, 0);
     return rmdirTop(o, path, f.under != 0, topWas(&f));
 }
@@ -1380,6 +1500,9 @@ fn rename(ctx: *anyopaque, old_at: *const vfs.Name, new_at: *const vfs.Name) vfs
             return copyFile(o, t, old, true, new);
         } else try copyFile(o, t, old, true, null);
     }
+    if (!from.dir) return renameTop(o, old, from.was, new, from.leave);
+    const was = dirBegins(o);
+    defer dirEnds(o, was, old, new);
     return renameTop(o, old, from.was, new, from.leave);
 }
 
@@ -1442,13 +1565,25 @@ fn nothingOnTop(o: *const Overlay, path: []const u8) bool {
 /// For `rename`: what is at `new` is what the caller found there (its
 /// directory, if it found nothing), may be replaced by what is at the old
 /// name (a directory if `moving_dir`), and the directory of `new` is on
-/// the top.
+/// the top. The directory is asked of the layers once.
 noinline fn roomForRename(o: *const Overlay, new_at: *const vfs.Name, moving_dir: bool) vfs.ChangeError!void {
+    const dir = parentOf(new_at.path);
+    var d: Found = undefined;
+    find(o, dir, &.{}, false, &d);
+    try replaceable(o, new_at, moving_dir, &d);
+    return roomIn(o, dir, &d);
+}
+
+/// For `roomForRename`: what is at `new` (in the directory `d` says) is
+/// what the caller found there and may be replaced.
+noinline fn replaceable(o: *const Overlay, new_at: *const vfs.Name, moving_dir: bool, d: *const Found) vfs.ChangeError!void {
     const new = new_at.path;
     var f: Found = undefined;
     find(o, new, &.{}, true, &f);
     if (f.w.kind == .unknown) return error.Io;
-    try asFound(o, new_at, &f);
+    if (new_at.was != 0) {
+        if (!isWas(o, new_at, &f)) return error.Stale;
+    } else try sameDirAs(o, new_at, d);
     if (f.top) |t| {
         if (f.w.kind == .directory and !moving_dir) return error.IsDirectory;
         if (f.w.kind != .directory and moving_dir) return error.NotDirectory;
@@ -1456,12 +1591,6 @@ noinline fn roomForRename(o: *const Overlay, new_at: *const vfs.Name, moving_dir
         if (moving_dir and (t != 0 or f.merged != 0)) return error.CrossDevice;
     }
     if (moving_dir and (f.under != 0 or coversLower(o, new))) return error.CrossDevice;
-    const dir = parentOf(new);
-    find(o, dir, &.{}, false, &f);
-    if (f.w.kind == .unknown) return error.Io;
-    if (f.top == null) return error.NotFound;
-    if (f.w.kind != .directory) return error.NotDirectory;
-    return topDir(o, dir);
 }
 
 /// Whether the top has a whiteout at `path`: a name a lower layer had,

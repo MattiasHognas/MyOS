@@ -4,14 +4,19 @@
 # made into .deb files again and serves (`tools/seed-debs`, `net-peer
 # --serve` at the port put in for @PORT@).
 #
-# Cut off twice with Ctrl+C, each time a second into a run of dpkg
-# (waited for by what the command says, so on a machine of any speed):
-# first in the run that unpacks every package, then, in the run after
-# it, in the one that configures them, while the guards against
-# services are in place. After each, at the next prompt: the status
-# (130), `ps` (no dpkg, nothing dpkg started, no userland: all of it
-# ended before the prompt came back), /proc/mounts (nothing mounted in
-# the tree) and no link; after the second also no policy-rc.d.
+# Cut off twice with Ctrl+C, each in a run of dpkg: first in the run
+# that unpacks every package, then, in the run after it, in the one that
+# configures them, while the guards against services are in place. Each
+# is held at a known point, so the cut lands inside it on a machine of
+# any speed: a hook of dpkg's in the tree (`pre-invoke`, put there
+# before the first run and taken away after the second) says so on the
+# console the first time dpkg begins to unpack, and to configure
+# (`DPKG_HOOK_ACTION`), and waits (two minutes at most, ended by the
+# cut), and the cut comes once it has said so. After each, at
+# the next prompt: the status (130), `ps` (no dpkg, nothing dpkg
+# started, no userland: all of it ended before the prompt came back),
+# /proc/mounts (nothing mounted in the tree) and no link; after the
+# second also no policy-rc.d.
 #
 # Then the run that does all of it, started in the background with what
 # it says in a file, and a second one beside it, which is refused (the
@@ -31,23 +36,24 @@
 curl -f http://10.0.2.2:@PORT@/file/seed.list > /tmp/seed.list
 echo not-the-trees > /root/kept-file
 echo myos-own > /etc/myos-own-file
+mkdir -p /var/lib/myos/userlands/debian/etc/dpkg/dpkg.cfg.d /var/lib/myos/userlands/debian/tmp
+echo 'pre-invoke=a="$DPKG_HOOK_ACTION"; if { [ "$a" = unpack ] || [ "$a" = configure ]; } && [ ! -e /tmp/session-cut-$a ]; then : > /tmp/session-cut-$a; echo dpkg-held-in-$a > /dev/console; n=0; while [ $n -lt 1200 ]; do sleep 0.1; n=$((n+1)); done; fi' > /var/lib/myos/userlands/debian/etc/dpkg/dpkg.cfg.d/zz-session-cut
 userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/seed.list
-#until userland: dpkg --force-depends --skip-same-version --unpack
-#wait 1
+#until dpkg-held-in-unpack
 \x03
 echo cut-status $?
 ps
 cat /proc/mounts
 ls /var/lib/myos
 userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/seed.list
-#until userland: dpkg --configure --pending
-#wait 1
+#until dpkg-held-in-configure
 \x03
 echo configure-cut-status $?
 ps
 cat /proc/mounts
 ls /var/lib/myos/userlands/debian/usr/sbin/policy-rc.d
 ls /var/lib/myos/userlands/debian/usr/sbin/start-stop-daemon.REAL
+rm /var/lib/myos/userlands/debian/etc/dpkg/dpkg.cfg.d/zz-session-cut /var/lib/myos/userlands/debian/tmp/session-cut-unpack /var/lib/myos/userlands/debian/tmp/session-cut-configure
 echo 'pre-invoke=if [ ! -e /tmp/session-held ]; then : > /tmp/session-held; echo dpkg-holds-the-tree > /dev/console; fi; n=0; while [ ! -e /tmp/session-go ] && [ $n -lt 1200 ]; do sleep 0.1; n=$((n+1)); done' > /var/lib/myos/userlands/debian/etc/dpkg/dpkg.cfg.d/zz-session-hold
 userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/seed.list > /tmp/third.log 2>&1 &
 #until dpkg-holds-the-tree
