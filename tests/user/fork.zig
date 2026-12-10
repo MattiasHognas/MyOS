@@ -382,6 +382,16 @@ pub fn main() noreturn {
         var r: lib.abi.RLimit = undefined;
         // Inherited.
         if (lib.syscall(Sys.getrlimit, RLIMIT_DATA, @intFromPtr(&r), 0) != 0 or r.cur != mine.cur) lib.exit(70);
+        // Without CAP_SYS_RESOURCE (user 0 has it, and raises a ceiling
+        // with it), as any other user is: out of the effective set.
+        var h: lib.abi.CapHeader = .{ .version = lib.abi.CAP_VERSION.V3, .pid = 0 };
+        const all: u64 = (1 << 41) - 1;
+        const eff = all & ~(@as(u64, 1) << 24);
+        const d = [2]lib.abi.CapData{
+            .{ .effective = @truncate(eff), .permitted = @truncate(all), .inheritable = 0 },
+            .{ .effective = @truncate(eff >> 32), .permitted = @truncate(all >> 32), .inheritable = 0 },
+        };
+        if (lib.syscall(Sys.capset, @intFromPtr(&h), @intFromPtr(&d), 0) != 0) lib.exit(86);
         // Descriptors: lowered, then up to the ceiling, never above it.
         var nofile: lib.abi.RLimit = .{ .cur = 8, .max = 32 };
         if (lib.syscall(Sys.setrlimit, RLIMIT_NOFILE, @intFromPtr(&nofile), 0) != 0) lib.exit(71);

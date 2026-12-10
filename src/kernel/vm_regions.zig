@@ -112,6 +112,10 @@ pub const Region = struct {
     /// Left out of a child made by `fork` (`MADV_DONTFORK`; Linux's
     /// `VM_DONTCOPY`). Kept through `mprotect`, as there.
     dont_fork: bool = false,
+    /// Locked in memory (`mlock`, `MAP_LOCKED`; Linux's `VM_LOCKED`),
+    /// counted against `RLIMIT_MEMLOCK`. Kept through `mprotect`; not
+    /// given to a child made by `fork`, as there.
+    locked: bool = false,
 
     /// The file offset of the page at `addr`, which is in this region.
     /// Whether the region has a file offset: a file's or an object's.
@@ -131,7 +135,7 @@ pub const Region = struct {
 
     fn mergeable(a: Region, b: Region) bool {
         // Only anonymous memory: the others are known by their extent.
-        return a.end == b.start and a.kind == .anon and b.kind == .anon and a.prot.eql(b.prot) and a.dont_fork == b.dont_fork;
+        return a.end == b.start and a.kind == .anon and b.kind == .anon and a.prot.eql(b.prot) and a.dont_fork == b.dont_fork and a.locked == b.locked;
     }
 };
 
@@ -364,6 +368,17 @@ pub const Regions = struct {
     /// (`MADV_DONTFORK`, `MADV_DOFORK`). All of it must be in regions
     /// (`error.NotMapped` otherwise, and nothing changes).
     pub fn setDontFork(self: *Regions, gpa: std.mem.Allocator, start: u64, len: u64, on: bool) Error!void {
+        return self.setFlag("dont_fork", gpa, start, len, on);
+    }
+
+    /// Mark `[start, start + len)` as locked in memory, or not (`mlock`,
+    /// `munlock`). All of it must be in regions (`error.NotMapped`
+    /// otherwise, and nothing changes).
+    pub fn setLocked(self: *Regions, gpa: std.mem.Allocator, start: u64, len: u64, on: bool) Error!void {
+        return self.setFlag("locked", gpa, start, len, on);
+    }
+
+    fn setFlag(self: *Regions, comptime field: []const u8, gpa: std.mem.Allocator, start: u64, len: u64, on: bool) Error!void {
         const end = try checkRange(start, len);
         if (!self.isCovered(start, len)) return error.NotMapped;
         try self.splitAt(gpa, start);
@@ -371,9 +386,32 @@ pub const Regions = struct {
         var i = self.lowerBound(start);
         const first = i;
         while (i < self.list.items.len and self.list.items[i].start < end) : (i += 1) {
-            self.list.items[i].dont_fork = on;
+            @field(self.list.items[i], field) = on;
         }
         self.mergeAround(first -| 1, i);
+    }
+
+    /// Bytes of `[start, end)` in locked regions; of `0, maxInt` the
+    /// whole space's (Linux's `locked_vm`, in bytes).
+    pub fn lockedIn(self: *const Regions, start: u64, end: u64) u64 {
+        var covered: u64 = 0;
+        var i = self.lowerBound(start);
+        while (i < self.list.items.len and self.list.items[i].start < end) : (i += 1) {
+            const r = self.list.items[i];
+            if (r.locked) covered += @min(r.end, end) - @max(r.start, start);
+        }
+        return covered;
+    }
+
+    /// Unlock every region: a child's copy of its parent's list (locks
+    /// are not inherited by `fork`).
+    pub fn unlockAll(self: *Regions) void {
+        var any = false;
+        for (self.list.items) |*r| {
+            any = any or r.locked;
+            r.locked = false;
+        }
+        if (any) self.mergeAround(0, self.list.items.len);
     }
 
     /// How much of `[start, end)` is in regions left out of `fork`.

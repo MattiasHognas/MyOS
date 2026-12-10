@@ -167,6 +167,37 @@ test "dontFork: marked by range, kept through protect, never merged with unmarke
     try expectError(error.NotMapped, r.setDontFork(gpa, 30 * P, P, true));
 }
 
+test "locked: marked by range, counted once, kept through protect, cleared for a child" {
+    var r: Regions = .{};
+    defer r.deinit(gpa);
+    try r.add(gpa, 10 * P, 6 * P, Prot.rw, .anon);
+    try r.add(gpa, 20 * P, 2 * P, ro, .image);
+    try r.setLocked(gpa, 12 * P, 2 * P, true);
+    try expectRegions(&r, &.{ .{ 10, 12 }, .{ 12, 14 }, .{ 14, 16 }, .{ 20, 22 } });
+    try expectEqual(2 * P, r.lockedIn(0, std.math.maxInt(u64)));
+    try expectEqual(P, r.lockedIn(13 * P, 20 * P));
+    // Locked again, with more: what was locked counts once.
+    try r.setLocked(gpa, 11 * P, 4 * P, true);
+    try expectEqual(4 * P, r.lockedIn(0, std.math.maxInt(u64)));
+    try r.setLocked(gpa, 20 * P, 2 * P, true);
+    try expectEqual(6 * P, r.lockedIn(0, std.math.maxInt(u64)));
+    // mprotect leaves it as it is; a hole is refused, and nothing changes.
+    try r.protect(gpa, 12 * P, P, ro);
+    try expectEqual(6 * P, r.lockedIn(0, std.math.maxInt(u64)));
+    try expectError(error.NotMapped, r.setLocked(gpa, 14 * P, 4 * P, true));
+    try expectEqual(6 * P, r.lockedIn(0, std.math.maxInt(u64)));
+    // munlock of part; unmapping a locked part takes its count with it.
+    try r.setLocked(gpa, 14 * P, P, false);
+    try expectEqual(5 * P, r.lockedIn(0, std.math.maxInt(u64)));
+    try r.remove(gpa, 20 * P, 2 * P);
+    try expectEqual(3 * P, r.lockedIn(0, std.math.maxInt(u64)));
+    // A child's copy has nothing locked, and alike neighbours are one again.
+    try r.protect(gpa, 12 * P, P, Prot.rw);
+    r.unlockAll();
+    try expectEqual(@as(u64, 0), r.lockedIn(0, std.math.maxInt(u64)));
+    try expectRegions(&r, &.{.{ 10, 16 }});
+}
+
 test "dropDontFork leaves the other regions" {
     var r: Regions = .{};
     defer r.deinit(gpa);

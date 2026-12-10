@@ -623,3 +623,67 @@ pub fn chown(c: *const Cred, groups: []const u32, owner: [2]u32, uid: u32, gid: 
     if (g) |id| if (!mine or (id != owner[1] and !inGroup(c, groups, id))) return error.NotPermitted;
     return .{ u, g };
 }
+
+/// `RLIM_INFINITY`: no limit.
+pub const NO_LIMIT: u64 = ~@as(u64, 0);
+
+/// Whether a thread with `c` may change a resource limit whose hard limit
+/// is `hard_now` to one with the hard limit `hard_new` (Linux's
+/// `do_prlimit`): lowering it, or keeping it, anyone may; raising it
+/// needs `CAP_SYS_RESOURCE`. (The soft limit within the new hard one,
+/// and a resource's own ceiling such as `nr_open`, are the caller's to
+/// check, for anyone.)
+pub fn mayRaiseLimit(c: *const Cred, hard_now: u64, hard_new: u64) bool {
+    return hard_new <= hard_now or capable(c, .sys_resource);
+}
+
+/// Whether a thread with `c` may change the nice value or scheduling of
+/// a process whose credentials are `target` (Linux's `set_one_prio_perm`
+/// and `check_same_owner`): its effective user is the target's real or
+/// effective one, or it has `CAP_SYS_NICE`.
+pub fn mayReschedule(c: *const Cred, target: *const Cred) bool {
+    const me = c.uid[EFFECTIVE];
+    return me == target.uid[REAL] or me == target.uid[EFFECTIVE] or capable(c, .sys_nice);
+}
+
+/// Whether a thread with `c` may set the nice value `nice` (-20..19) on
+/// a process whose nice value is `now` (Linux's `can_nice`): raising it
+/// or keeping it anyone may; lowering it is allowed down to what
+/// `RLIMIT_NICE`'s soft limit `limit` allows (a limit of `20 - nice`, so
+/// 0, Linux's default, allows nothing lower), or to anything with
+/// `CAP_SYS_NICE`.
+pub fn mayNice(c: *const Cred, limit: u64, now: i32, nice: i32) bool {
+    if (nice >= now) return true;
+    const wanted: u64 = @intCast(20 - nice); // 1..40
+    return limit >= wanted or capable(c, .sys_nice);
+}
+
+/// Whether a thread with `c` may give a thread a real-time policy
+/// (`SCHED_FIFO`, `SCHED_RR`) with the priority `priority` (1..99)
+/// (Linux's `user_check_sched_setscheduler`): with `CAP_SYS_NICE` any;
+/// otherwise a thread with another policy now (`same_policy` false) only
+/// if the target's `RLIMIT_RTPRIO` soft limit `limit` is not 0 (Linux's
+/// default is 0), and a priority above the one it has (`now`) only up to
+/// `limit`.
+pub fn mayRealtime(c: *const Cred, limit: u64, same_policy: bool, now: u32, priority: u32) bool {
+    if (capable(c, .sys_nice)) return true;
+    if (!same_policy and limit == 0) return false;
+    return priority <= now or priority <= limit;
+}
+
+/// Why `mlock` is refused: `NotPermitted` (`EPERM`) for a caller that may
+/// lock nothing at all, `OverLimit` (`ENOMEM`) for more than its limit.
+pub const LockError = error{ NotPermitted, OverLimit };
+
+/// Whether a thread with `c` may lock `adding` more bytes of its memory
+/// where `locked` are locked already, under `RLIMIT_MEMLOCK`'s soft
+/// limit `limit` (Linux's `can_do_mlock` and `do_mlock`, in pages): a
+/// limit of 0 allows nothing (`NotPermitted`), past the limit is
+/// `OverLimit`; `CAP_IPC_LOCK` has no limit.
+pub fn mayLock(c: *const Cred, limit: u64, locked: u64, adding: u64) LockError!void {
+    if (capable(c, .ipc_lock)) return;
+    if (limit == 0) return error.NotPermitted;
+    if (limit == NO_LIMIT) return;
+    const page = 4096;
+    if ((locked + adding) / page > limit / page) return error.OverLimit;
+}

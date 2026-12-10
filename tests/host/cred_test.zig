@@ -1033,3 +1033,122 @@ test "a chown and its clearing of the set-ID bits are one change: an execve at a
         }
     }
 }
+
+// Privileges Linux asks by capability beyond the identity calls: models
+// written from getrlimit(2), getpriority(2), sched(7) and mlock(2), over
+// every state of the IDs above with the capability in the effective set
+// or not.
+
+/// The credentials of `uid` with `cap` alone in the effective set, or none.
+fn withCap(uid: c.Ids, cap: c.Cap, has: bool) c.Cred {
+    var x = who(uid, .{ 0, 0, 0, 0 });
+    x.effective = if (has) c.bit(cap) else 0;
+    return x;
+}
+
+const LIMITS = [_]u64{ 0, 1, 4096, 8 << 20, c.NO_LIMIT };
+
+test "a hard limit is raised only with CAP_SYS_RESOURCE (getrlimit(2), exhaustive)" {
+    for (allStates()) |ids| for ([_]bool{ false, true }) |has| for (LIMITS) |now| for (LIMITS) |new| {
+        const x = withCap(ids, .sys_resource, has);
+        // "A privileged process ... may make arbitrary changes to either
+        // limit value"; an unprivileged one may lower its hard limit, "an
+        // irreversible change".
+        const model = has or new <= now;
+        try expectEqual(model, c.mayRaiseLimit(&x, now, new));
+    };
+    // User 0 has it, unless it gave it up; another user has none.
+    try expect(c.mayRaiseLimit(&.{}, 1, c.NO_LIMIT));
+    try expect(!c.mayRaiseLimit(&user(1000, 100), 1, c.NO_LIMIT));
+}
+
+/// sched(7): "the caller's effective user ID must match the real or
+/// effective user ID of the target" unless it has `CAP_SYS_NICE`. (The
+/// words of getpriority(2) say the target's effective user against the
+/// caller's real or effective one; Linux's code, `set_one_prio_perm`, is
+/// sched(7)'s, and is followed.)
+fn modelReschedule(s: c.Ids, t: c.Ids, has: bool) bool {
+    return has or s[E] == t[R] or s[E] == t[E];
+}
+
+test "who may change whose nice value and scheduling (sched(7), exhaustive)" {
+    for (allStates()) |s| for (allStates()) |t| for ([_]bool{ false, true }) |has| {
+        const caller = withCap(s, .sys_nice, has);
+        const target = who(t, .{ 0, 0, 0, 0 });
+        try expectEqual(modelReschedule(s, t, has), c.mayReschedule(&caller, &target));
+    };
+    // The target's saved and filesystem users, and the caller's real one,
+    // count for nothing.
+    const u = user(1000, 100);
+    try expect(!c.mayReschedule(&u, &who(.{ 0, 0, 1000, 1000 }, .{ 0, 0, 0, 0 })));
+    try expect(!c.mayReschedule(&withCap(.{ 1000, 0, 0, 0 }, .sys_nice, false), &who(.{ 1000, 1000, 1000, 1000 }, .{ 0, 0, 0, 0 })));
+    try expect(c.mayReschedule(&u, &who(.{ 0, 1000, 0, 0 }, .{ 0, 0, 0, 0 })));
+}
+
+test "a lower nice value within RLIMIT_NICE or with CAP_SYS_NICE (getrlimit(2), exhaustive)" {
+    const limits = [_]u64{ 0, 1, 19, 20, 21, 30, 40, 41, c.NO_LIMIT };
+    for ([_]bool{ false, true }) |has| for (limits) |limit| {
+        var now: i32 = -20;
+        while (now <= 19) : (now += 1) {
+            var nice: i32 = -20;
+            while (nice <= 19) : (nice += 1) {
+                const x = withCap(.{ 1000, 1000, 1000, 1000 }, .sys_nice, has);
+                // RLIMIT_NICE: "a ceiling to which the process's nice value
+                // can be raised ... 20 - rlim_cur"; raising the value (a
+                // lower priority) is never refused.
+                const floor: i64 = 20 - @as(i64, @intCast(@min(limit, 1000)));
+                const model = has or nice >= now or nice >= floor;
+                try expectEqual(model, c.mayNice(&x, limit, now, nice));
+            }
+        }
+    };
+    // Linux's default limit is 0: a user goes up and never back.
+    const u = user(1000, 100);
+    try expect(c.mayNice(&u, 0, 0, 5));
+    try expect(!c.mayNice(&u, 0, 5, 0));
+    try expect(c.mayNice(&.{}, 0, 5, -20));
+}
+
+test "real-time scheduling within RLIMIT_RTPRIO or with CAP_SYS_NICE (sched(7), exhaustive)" {
+    const limits = [_]u64{ 0, 1, 50, 99, c.NO_LIMIT };
+    for ([_]bool{ false, true }) |has| for (limits) |limit| for ([_]bool{ false, true }) |same_policy| {
+        var now: u32 = 0;
+        while (now <= 99) : (now += 1) {
+            var prio: u32 = 1;
+            while (prio <= 99) : (prio += 1) {
+                const x = withCap(.{ 1000, 1000, 1000, 1000 }, .sys_nice, has);
+                // sched(7): with a limit of 0 an unprivileged thread may
+                // not take a real-time policy; otherwise a priority above
+                // its own only up to the limit.
+                const model = has or ((same_policy or limit != 0) and (prio <= now or prio <= limit));
+                try expectEqual(model, c.mayRealtime(&x, limit, same_policy, now, prio));
+            }
+        }
+    };
+    try expect(!c.mayRealtime(&user(1000, 100), 0, false, 0, 1));
+    try expect(c.mayRealtime(&.{}, 0, false, 0, 99));
+}
+
+/// mlock(2): `EPERM` when "the caller is not privileged (CAP_IPC_LOCK)
+/// and its RLIMIT_MEMLOCK soft resource limit is 0"; `ENOMEM` when it
+/// "tried to lock more memory than the limit permitted" (counted in
+/// pages), never for a privileged one.
+fn modelLock(has: bool, limit: u64, locked: u64, adding: u64) c.LockError!void {
+    if (has) return;
+    if (limit == 0) return error.NotPermitted;
+    if (limit == c.NO_LIMIT) return;
+    if ((locked + adding) / 4096 > limit / 4096) return error.OverLimit;
+}
+
+test "mlock within RLIMIT_MEMLOCK or with CAP_IPC_LOCK (mlock(2), exhaustive)" {
+    const sizes = [_]u64{ 0, 4096, 8192, 8 << 20, (8 << 20) + 4096 };
+    for ([_]bool{ false, true }) |has| for (LIMITS) |limit| for (sizes) |locked| for (sizes) |adding| {
+        const x = withCap(.{ 1000, 1000, 1000, 1000 }, .ipc_lock, has);
+        try expectEqual(modelLock(has, limit, locked, adding), c.mayLock(&x, limit, locked, adding));
+    };
+    // Linux's default 8 MiB: 2048 pages, and not one more.
+    const u = user(1000, 100);
+    try c.mayLock(&u, 8 << 20, 0, 8 << 20);
+    try std.testing.expectError(error.OverLimit, c.mayLock(&u, 8 << 20, 4096, 8 << 20));
+    try c.mayLock(&.{}, 0, 1 << 40, 1 << 40);
+}

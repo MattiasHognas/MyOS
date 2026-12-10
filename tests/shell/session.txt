@@ -55,16 +55,20 @@ echo after-background
 /test/noecho
 echo typed-after-noecho
 # The network programs, over the loopback address: nc both ways, and nc
-# asking with HTTP for an answer written by hand and served by nc.
+# asking with HTTP for an answer written by hand and served by nc. `fg`
+# waits for the server to end, so that it has written what it was sent
+# (the client can end first, on the server's close).
 echo served-over-tcp > /tmp/served
 nc -l 7070 < /tmp/served > /tmp/got &
 #wait 1
 echo sent-by-the-client | nc 127.0.0.1 7070
+fg
 cat /tmp/got
 echo 'HTTP/1.0 200 OK' > /tmp/answer; echo 'Content-Type: text/plain' >> /tmp/answer; echo >> /tmp/answer; echo page-over-http >> /tmp/answer
 nc -l 7071 < /tmp/answer > /tmp/asked &
 #wait 1
 echo 'GET /some/page HTTP/1.0' | nc 127.0.0.1 7071
+fg
 head -n 1 /tmp/asked
 nc 127.0.0.1 7072 < /dev/null
 echo refused-status $?
