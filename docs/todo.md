@@ -1428,7 +1428,7 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-40
+Next free id: PROG-41
 
 *Planned*
 
@@ -1630,6 +1630,16 @@ Next free id: PROG-40
 
 *When needed*
 
+- [ ] **PROG-40 `/dev/tty` without a controlling terminal is `ENXIO`**:
+  MyOS opens the console for it, where Linux's `tty_open` fails with
+  `ENXIO` for a process that has no controlling terminal. Debian's
+  `sudo` under util-linux `su -c` (which starts a new session) opened
+  `/dev/tty`, got the console and read `EIO` from it instead of being
+  told there is no terminal (`userland` scenario, 2026-12-10).
+  - *Done when*: opening `/dev/tty` with no controlling terminal is
+    `ENXIO`, opening it with one gives that terminal (a ring-3 check in
+    `/test/pty` for both), and `sudo -S` under `su -c` reads its password
+    from its input as on Linux.
 - [ ] **PROG-39 More than 1024 descriptors**: a process's table holds
   `MAX_FILES` (1024, Linux's default soft limit) at the most, and
   `RLIMIT_NOFILE` cannot be raised past it by anyone. Linux lets a
