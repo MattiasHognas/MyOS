@@ -7,8 +7,13 @@
 //! call reaches an ID it did not hold; why they are each thread's (a
 //! call made again on its own result, as glibc's and musl's calls on
 //! every thread would make it on one shared set, is not the same); and
-//! who may signal whom, `chown`'s rule, the capabilities, the groups and
-//! `execve`'s change.
+//! who may signal whom, `chown`'s rule, the groups and `execve`'s change.
+//! The capabilities against models written from capabilities(7),
+//! capset(2) and prctl(2): what the `set*id` calls and `execve` do to the
+//! five sets over every state of them on a few capabilities (with the
+//! secure bits and `no_new_privs`), `capset`, `PR_CAP_AMBIENT`,
+//! `PR_SET_SECUREBITS`, `PR_SET_KEEPCAPS` and `PR_CAPBSET_DROP`; and what
+//! Debian's `ping` and `setpriv` do with them, step by step.
 
 const std = @import("std");
 const c = @import("cred");
@@ -238,22 +243,507 @@ test "a table of cases, written out" {
     for (cases) |k| try expect(same(run(k), k.want));
 }
 
-test "the capabilities follow the effective and filesystem users" {
+// --- Capabilities: capabilities(7), capset(2), prctl(2).
+
+const ALL = c.ALL_CAPS;
+const SB = c.SECURE;
+
+/// The credentials Linux leaves a thread of user 0 that took the users
+/// `uid` (by `setresuid`, then `setfsuid`), with the groups `gid`.
+fn who(uid: c.Ids, gid: c.Ids) c.Cred {
+    const root: c.Cred = .{};
+    var x = c.withUids(&root, .{ uid[R], uid[E], uid[S], uid[E] });
+    x = c.withFsuid(&x, uid[F]);
+    x.gid = gid;
+    return x;
+}
+
+/// A user's credentials: all four IDs `u`, all four groups `g`.
+fn user(u: u32, g: u32) c.Cred {
+    return who(.{ u, u, u, u }, .{ g, g, g, g });
+}
+
+/// The low bits of `n` spread over the capabilities of `caps`.
+fn spread(n: usize, caps: []const c.Cap) c.Caps {
+    var out: c.Caps = 0;
+    for (caps, 0..) |cap, k| {
+        if ((n >> @intCast(k)) & 1 != 0) out |= c.bit(cap);
+    }
+    return out;
+}
+
+/// Every state of the five sets a thread can have over `caps`: the
+/// effective set within the permitted one, the ambient within the
+/// permitted and the inheritable ones (capabilities(7), "Ambient"), and
+/// the bounding set whole or, with `bounding`, with some of `caps` out.
+fn capStates(a: std.mem.Allocator, caps: []const c.Cap, bounding: bool) !std.ArrayList(c.Cred) {
+    var out: std.ArrayList(c.Cred) = .empty;
+    errdefer out.deinit(a);
+    const n = @as(usize, 1) << @intCast(caps.len);
+    for (0..n) |p| for (0..n) |e| for (0..n) |i| for (0..n) |amb| for (0..(if (bounding) n else 1)) |b| {
+        if (e & ~p != 0 or amb & ~(p & i) != 0) continue;
+        try out.append(a, .{
+            .permitted = spread(p, caps),
+            .effective = spread(e, caps),
+            .inheritable = spread(i, caps),
+            .ambient = spread(amb, caps),
+            .bounding = ALL & ~spread(b, caps),
+        });
+    };
+    return out;
+}
+
+/// The files' capabilities, as capabilities(7) names them under "Effect
+/// of user ID changes on capabilities".
+fn fileCaps() c.Caps {
+    var out: c.Caps = 0;
+    for ([_]c.Cap{ .chown, .dac_override, .dac_read_search, .fowner, .fsetid, .linux_immutable, .mac_override, .mknod }) |cap| out |= c.bit(cap);
+    return out;
+}
+
+/// capabilities(7), "Effect of user ID changes on capabilities", for a
+/// `set*id` call on `old`, the privilege `CAP_SETUID` in its effective
+/// set (setuid(2)):
+/// 1. "If one or more of the real, effective, or saved set user IDs was
+///    previously 0, and as a result of the UID changes all of these IDs
+///    have a nonzero value, then all capabilities are cleared from the
+///    permitted, effective, and ambient capability sets." Not the
+///    permitted set with SECBIT_KEEP_CAPS ("allows a thread that has one
+///    or more 0 UIDs to retain capabilities in its permitted set"; Linux
+///    keeps the effective one too then, `cap_emulate_setxuid`).
+/// 2. "If the effective user ID is changed from 0 to nonzero, then all
+///    capabilities are cleared from the effective set."
+/// 3. "If the effective user ID is changed from nonzero to 0, then the
+///    permitted set is copied to the effective set."
+/// 4. "If the filesystem user ID is changed from 0 to nonzero (see
+///    setfsuid(2)), then the following capabilities are cleared from the
+///    effective set: [the files']. If the filesystem UID is changed from
+///    nonzero to 0, then any of these capabilities that are enabled in
+///    the permitted set are enabled in the effective set." By
+///    `setfsuid`: the filesystem ID the other calls set with the
+///    effective one changes nothing more (`cap_task_fix_setuid`).
+/// SECBIT_NO_SETUID_FIXUP "stops the kernel from adjusting the process's
+/// permitted, effective, and ambient capability sets". Null for a call
+/// refused.
+fn modelSetid(old: c.Cred, call: Call) ?c.Cred {
+    const priv = old.effective & c.bit(.setuid) != 0;
+    const ids = switch (call) {
+        .set => |id| modelSet(old.uid, priv, id),
+        .re => |a| modelRe(old.uid, priv, a[0], a[1]),
+        .res => |a| modelRes(old.uid, priv, a),
+        .fs => |id| @as(Result, modelFs(old.uid, priv, id)),
+    } catch return null;
+    var new = old;
+    new.uid = ids;
+    if (old.securebits & SB.NO_SETUID_FIXUP != 0) return new;
+    const o = old.uid;
+    if (call == .fs) {
+        if (o[F] == 0 and ids[F] != 0) new.effective &= ~fileCaps();
+        if (o[F] != 0 and ids[F] == 0) new.effective |= new.permitted & fileCaps();
+        return new;
+    }
+    if ((o[R] == 0 or o[E] == 0 or o[S] == 0) and ids[R] != 0 and ids[E] != 0 and ids[S] != 0) {
+        if (old.securebits & SB.KEEP_CAPS == 0) {
+            new.permitted = 0;
+            new.effective = 0;
+        }
+        new.ambient = 0;
+    }
+    if (o[E] == 0 and ids[E] != 0) new.effective = 0;
+    if (o[E] != 0 and ids[E] == 0) new.effective = new.permitted;
+    return new;
+}
+
+/// What the kernel does for the call (`syscall.zig`'s `sysSetid` and
+/// `sysSetfs`): the IDs by `set`, `setRe`, `setRes` or `setFs` under
+/// `CAP_SETUID`, the capabilities by `withUids` or `withFsuid`.
+fn kernelSetid(old: c.Cred, call: Call) ?c.Cred {
+    const priv = c.capable(&old, .setuid);
+    switch (call) {
+        .fs => |id| {
+            const ids = c.setFs(old.uid, priv, id);
+            return if (ids[F] == old.uid[F]) old else c.withFsuid(&old, ids[F]);
+        },
+        else => {
+            const ids = run(.{ .old = old.uid, .call = call, .priv = priv, .want = old.uid }) catch return null;
+            return c.withUids(&old, ids);
+        },
+    }
+}
+
+fn sameCred(a: ?c.Cred, b: ?c.Cred) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return std.meta.eql(a.?, b.?);
+}
+
+test "every set*id call changes the capabilities as capabilities(7) says (exhaustive)" {
+    const a = std.testing.allocator;
+    // CAP_SETUID decides the calls; CAP_CHOWN is one of the files'.
+    var caps = try capStates(a, &.{ .setuid, .chown }, false);
+    defer caps.deinit(a);
+    try expectEqual(64, caps.items.len);
+    const states = allStates();
+    var cases: usize = 0;
+    for (states) |ids| for (caps.items) |sets| for ([_]u32{ 0, SB.KEEP_CAPS, SB.NO_SETUID_FIXUP, SB.KEEP_CAPS | SB.NO_SETUID_FIXUP }) |bits| {
+        var old = sets;
+        old.uid = ids;
+        old.securebits = bits;
+        for (ARGS) |x| {
+            for ([_]Call{ .{ .set = x }, .{ .fs = x } }) |call| {
+                try expect(sameCred(kernelSetid(old, call), modelSetid(old, call)));
+                cases += 1;
+            }
+            for (ARGS) |y| {
+                try expect(sameCred(kernelSetid(old, .{ .re = .{ x, y } }), modelSetid(old, .{ .re = .{ x, y } })));
+                cases += 1;
+                for (ARGS) |z| {
+                    try expect(sameCred(kernelSetid(old, .{ .res = .{ x, y, z } }), modelSetid(old, .{ .res = .{ x, y, z } })));
+                    cases += 1;
+                }
+            }
+        }
+    };
+    try expectEqual(81 * 64 * 4 * (8 + 16 + 64), cases);
+}
+
+test "the capabilities through set*id calls, written out" {
     const root: c.Cred = .{};
     try expect(c.capable(&root, .setuid) and c.capable(&root, .chown) and c.capable(&root, .kill));
-    // Filesystem user not 0: the files' capabilities are gone, the others stay.
-    const fs_dropped: c.Cred = .{ .uid = .{ 0, 0, 0, 1000 } };
+    // A server dropping user 0 for good loses every capability.
+    const dropped = c.withUids(&root, .{ 1000, 1000, 1000, 1000 });
+    try expectEqual(@as(c.Caps, 0), dropped.permitted | dropped.effective);
+    for (std.enums.values(c.Cap)) |cap| try expect(!c.capable(&dropped, cap));
+    // With PR_SET_KEEPCAPS it keeps the permitted set, not the effective,
+    try expect(c.setKeepcaps(&root, 2) == error.Invalid);
+    const keep = try c.setKeepcaps(&root, 1);
+    const kept = c.withUids(&keep, .{ 1000, 1000, 1000, 1000 });
+    try expect(kept.permitted == ALL and kept.effective == 0);
+    // and makes what it needs effective again by capset.
+    const again = try c.capset(&kept, c.bit(.net_raw), kept.permitted, 0);
+    try expect(c.capable(&again, .net_raw) and !c.capable(&again, .setuid));
+    // A saved user 0 keeps the permitted set; the effective one comes
+    // back with the effective user.
+    const away = c.withUids(&root, .{ 1000, 1000, 0, 1000 });
+    try expect(away.permitted == ALL and away.effective == 0);
+    try expectEqual(ALL, c.withUids(&away, .{ 1000, 0, 0, 0 }).effective);
+    // setfsuid: the files' capabilities only.
+    const fs_dropped = c.withFsuid(&root, 1000);
     try expect(c.capable(&fs_dropped, .setuid) and c.capable(&fs_dropped, .kill));
-    try expect(!c.capable(&fs_dropped, .chown) and !c.capable(&fs_dropped, .dac_override) and !c.capable(&fs_dropped, .fowner));
-    // Effective user not 0, filesystem 0 (setfsuid(0) with a saved 0):
-    // the files' capabilities only.
-    const fs_root: c.Cred = .{ .uid = .{ 1000, 1000, 0, 0 } };
+    try expect(!c.capable(&fs_dropped, .chown) and !c.capable(&fs_dropped, .dac_override) and !c.capable(&fs_dropped, .fowner) and !c.capable(&fs_dropped, .mknod));
+    const fs_root = who(.{ 1000, 1000, 0, 0 }, .{ 0, 0, 0, 0 });
     try expect(c.capable(&fs_root, .chown) and !c.capable(&fs_root, .setuid) and !c.capable(&fs_root, .kill));
-    const user: c.Cred = .{ .uid = .{ 1000, 1000, 1000, 1000 } };
-    for (std.enums.values(c.Cap)) |cap| try expect(!c.capable(&user, cap));
+    // The filesystem user set back by setresuid gives nothing back (only
+    // setfsuid does), as on Linux.
+    const reset = c.withUids(&fs_dropped, .{ 0, 0, 0, 0 });
+    try expect(reset.uid[F] == 0 and !c.capable(&reset, .chown));
     // A group of 0 gives nothing.
-    const group_root: c.Cred = .{ .uid = .{ 1, 1, 1, 1 }, .gid = .{ 0, 0, 0, 0 } };
+    const group_root = who(.{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 });
     try expect(!c.capable(&group_root, .setgid) and !c.capable(&group_root, .chown));
+    // The ambient set goes with the last user 0, KEEP_CAPS or not.
+    var amb = keep;
+    amb.inheritable = c.bit(.net_raw);
+    amb.ambient = c.bit(.net_raw);
+    try expectEqual(@as(c.Caps, 0), c.withUids(&amb, .{ 1, 1, 1, 1 }).ambient);
+    // SECBIT_NO_SETUID_FIXUP: nothing changes.
+    var fixed = root;
+    fixed.securebits = SB.NO_SETUID_FIXUP;
+    const unfixed = c.withUids(&fixed, .{ 1, 1, 1, 1 });
+    try expect(unfixed.effective == ALL and unfixed.permitted == ALL);
+    try expectEqual(ALL, c.withFsuid(&fixed, 1).effective);
+}
+
+/// capabilities(7), "Transformation of capabilities during execve()",
+/// for a file with no capabilities and no set-user-ID or set-group-ID
+/// bit (not "privileged": F(permitted), F(inheritable) and F(effective)
+/// empty), with "Capabilities and execution of programs by root": "If
+/// the real or effective user ID of the process is 0 (root), then the
+/// file inheritable and permitted sets are ignored; instead they are
+/// notionally considered to be all ones"; "If the effective user ID of
+/// the process is 0 (root) or the file effective bit is in fact enabled,
+/// then the file effective bit is notionally defined to be one"; neither
+/// with SECBIT_NOROOT:
+///     P'(ambient)     = P(ambient)
+///     P'(permitted)   = (P(inheritable) & F(inheritable)) |
+///                       (F(permitted) & P(bounding)) | P'(ambient)
+///     P'(effective)   = F(effective) ? P'(permitted) : P'(ambient)
+///     P'(inheritable) = P(inheritable); P'(bounding) = P(bounding)
+/// With no_new_privs (prctl(2): "execve(2) promises not to grant
+/// privileges to do anything that could not have been done without the
+/// execve(2) call") the permitted set stays within the old one, and when
+/// it would have grown the effective user and group are the real ones
+/// (Linux's `cap_bprm_creds_from_file`). The saved and filesystem IDs
+/// become the effective ones (execve(2)); SECBIT_KEEP_CAPS "is always
+/// cleared on an execve(2)". Secure (getauxval(3), AT_SECURE) when the
+/// real and effective user or group differ, or when a real user other
+/// than 0 runs it with the file effective bit notionally one (Linux's
+/// "!__is_real(root_uid, new) && effective": with no_new_privs the
+/// effective user may be the real one by then). (The caller is in its
+/// effective group here: see the case written out below.)
+fn modelExec(old: c.Cred) c.Exec {
+    var new = old;
+    const by_root = old.securebits & SB.NOROOT == 0 and (old.uid[R] == 0 or old.uid[E] == 0);
+    const f_all: c.Caps = if (by_root) ALL else 0;
+    const f_effective = old.securebits & SB.NOROOT == 0 and old.uid[E] == 0;
+    new.permitted = (old.inheritable & f_all) | (f_all & old.bounding) | old.ambient;
+    if (old.no_new_privs and new.permitted & ~old.permitted != 0) {
+        new.permitted &= old.permitted;
+        new.uid[E] = old.uid[R];
+        new.gid[E] = old.gid[R];
+    }
+    new.effective = if (f_effective) new.permitted else old.ambient;
+    new.uid[S] = new.uid[E];
+    new.uid[F] = new.uid[E];
+    new.gid[S] = new.gid[E];
+    new.gid[F] = new.gid[E];
+    new.securebits &= ~SB.KEEP_CAPS;
+    const secure = new.uid[E] != new.uid[R] or new.gid[E] != new.gid[R] or (new.uid[R] != 0 and f_effective);
+    return .{ .cred = new, .secure = secure };
+}
+
+test "execve changes the capabilities as capabilities(7) says (exhaustive)" {
+    const a = std.testing.allocator;
+    var caps = try capStates(a, &.{ .net_raw, .chown }, true);
+    defer caps.deinit(a);
+    const states = allStates();
+    const groups = [_]u32{ 0, 1, 2 };
+    var cases: usize = 0;
+    for (states) |ids| for ([_]c.Ids{ .{ 0, 0, 0, 0 }, .{ 1, 2, 2, 0 } }) |gids| for (caps.items) |sets| {
+        for ([_]u32{ 0, SB.NOROOT, SB.KEEP_CAPS }) |bits| for ([_]bool{ false, true }) |nnp| {
+            var old = sets;
+            old.uid = ids;
+            old.gid = gids;
+            old.securebits = bits;
+            old.no_new_privs = nnp;
+            const got = c.exec(&old, &groups);
+            const want = modelExec(old);
+            try expect(std.meta.eql(got.cred, want.cred));
+            try expectEqual(want.secure, got.secure);
+            cases += 1;
+        };
+    };
+    try expectEqual(81 * 2 * caps.items.len * 6, cases);
+}
+
+test "execve, written out: user 0's programs, a user's, ambient, no_new_privs, the group" {
+    const root: c.Cred = .{};
+    // User 0's program has the bounding set, effective.
+    const bounded = try c.dropBound(&root, @backingInt(c.Cap.net_raw));
+    const r = c.exec(&bounded, &.{});
+    try expect(r.cred.permitted == ALL & ~c.bit(.net_raw) and r.cred.effective == r.cred.permitted and !r.secure);
+    // A user's has nothing,
+    const u = c.exec(&user(1000, 100), &.{});
+    try expect(u.cred.permitted == 0 and u.cred.effective == 0 and !u.secure);
+    // but its ambient set: `setpriv --reuid=1000 --inh-caps +net_raw
+    // --ambient-caps +net_raw`, as setpriv makes it.
+    var s = try c.setKeepcaps(&root, 1);
+    s = c.withUids(&s, .{ 1000, 1000, 1000, 1000 });
+    s = try c.capset(&s, s.permitted, s.permitted, c.bit(.net_raw));
+    s = (try c.changeAmbient(&s, c.AMBIENT.RAISE, @backingInt(c.Cap.net_raw), 0)).cred;
+    s.gid = .{ 100, 100, 100, 100 };
+    const amb = c.exec(&s, &.{});
+    try expect(amb.cred.permitted == c.bit(.net_raw) and amb.cred.effective == c.bit(.net_raw) and amb.cred.ambient == c.bit(.net_raw));
+    try expect(amb.cred.securebits & SB.KEEP_CAPS == 0 and !amb.secure);
+    // A program of real user 0 with another effective one: permitted,
+    // not effective; secure.
+    const half = c.exec(&who(.{ 0, 1000, 0, 1000 }, .{ 0, 0, 0, 0 }), &.{});
+    try expect(half.cred.permitted == ALL and half.cred.effective == 0 and half.secure);
+    // SECBIT_NOROOT: user 0's program gets nothing for being user 0.
+    var noroot = root;
+    noroot.securebits = SB.NOROOT;
+    try expectEqual(@as(c.Caps, 0), c.exec(&noroot, &.{}).cred.permitted);
+    // no_new_privs: user 0 that gave a capability up does not get it back.
+    var nnp = try c.capset(&root, ALL & ~c.bit(.sys_admin), ALL & ~c.bit(.sys_admin), 0);
+    try expect(c.capable(&c.exec(&nnp, &.{}).cred, .sys_admin));
+    // A permitted set that grows makes the process not dumpable.
+    try expect(c.identityChanged(&nnp, &c.exec(&nnp, &.{}).cred));
+    try expect(!c.identityChanged(&root, &c.exec(&root, &.{}).cred));
+    nnp.no_new_privs = true;
+    try expect(!c.capable(&c.exec(&nnp, &.{}).cred, .sys_admin));
+    try expect(c.exec(&nnp, &.{}).cred.no_new_privs);
+    // An effective group the caller is not in (its filesystem group
+    // another, none supplementary) counts as an ID changed: the ambient
+    // set is cleared and the program started secure (Linux's
+    // `in_group_p`); one in a supplementary group is not.
+    var g = s;
+    g.gid = .{ 100, 100, 100, 7 };
+    const odd = c.exec(&g, &.{});
+    try expect(odd.cred.ambient == 0 and odd.cred.permitted == 0 and odd.secure);
+    const in_group = c.exec(&g, &.{100});
+    try expect(in_group.cred.ambient == c.bit(.net_raw) and !in_group.secure);
+}
+
+/// capset(2) and capabilities(7), "Programmatically adjusting capability
+/// sets": "1. If the caller does not have the CAP_SETPCAP capability,
+/// the new inheritable set must be a subset of the combination of the
+/// existing inheritable and permitted sets. 2. ... The new inheritable
+/// set must be a subset of the combination of the existing inheritable
+/// set and the capability bounding set. 3. The new permitted set must be
+/// a subset of the existing permitted set ... 4. The new effective set
+/// must be a subset of the new permitted set." EPERM otherwise. And
+/// "Ambient": "no capability can ever be ambient if it is not both
+/// permitted and inheritable"; one lowered in either "is also lowered".
+fn modelCapset(old: c.Cred, e: c.Caps, p: c.Caps, i: c.Caps) ?c.Cred {
+    const setpcap = old.effective & c.bit(.setpcap) != 0;
+    if (!setpcap and i & ~(old.inheritable | old.permitted) != 0) return null;
+    if (i & ~(old.inheritable | old.bounding) != 0) return null;
+    if (p & ~old.permitted != 0) return null;
+    if (e & ~p != 0) return null;
+    var new = old;
+    new.effective = e;
+    new.permitted = p;
+    new.inheritable = i;
+    new.ambient = old.ambient & p & i;
+    return new;
+}
+
+test "capset is capset(2)'s rules (exhaustive over three capabilities)" {
+    const a = std.testing.allocator;
+    const three = [_]c.Cap{ .setpcap, .net_raw, .chown };
+    var caps = try capStates(a, &three, true);
+    defer caps.deinit(a);
+    var cases: usize = 0;
+    for (caps.items) |old| for (0..8) |e| for (0..8) |p| for (0..8) |i| {
+        const new_e = spread(e, &three);
+        const new_p = spread(p, &three);
+        const new_i = spread(i, &three);
+        const got: ?c.Cred = c.capset(&old, new_e, new_p, new_i) catch |err| blk: {
+            try expect(err == error.NotPermitted);
+            break :blk null;
+        };
+        try expect(sameCred(got, modelCapset(old, new_e, new_p, new_i)));
+        cases += 1;
+    };
+    try expectEqual(caps.items.len * 512, cases);
+    // Capabilities above the last one are dropped, not refused.
+    const root: c.Cred = .{};
+    try expectEqual(ALL, (try c.capset(&root, ~@as(c.Caps, 0), ~@as(c.Caps, 0), 0)).permitted);
+}
+
+/// prctl(2), PR_CAP_AMBIENT: "PR_CAP_AMBIENT_RAISE: The capability
+/// specified in arg3 is added to the ambient set. The specified
+/// capability must already be present in both the permitted and the
+/// inheritable sets of the process. This operation is not permitted if
+/// the SECBIT_NO_CAP_AMBIENT_RAISE securebit is set." "LOWER: ... removed
+/// from the ambient set." "IS_SET: The call returns 1 if the capability
+/// in arg3 is in the ambient set and 0 if it is not." "CLEAR_ALL: All
+/// capabilities will be removed from the ambient set. This operation
+/// requires setting arg3 to zero." "In all of the above operations, arg4
+/// and arg5 must be specified as 0." EINVAL for an unused argument not 0,
+/// another arg2, or an arg3 that is no capability; EPERM for a raise not
+/// allowed.
+fn modelAmbient(old: c.Cred, op: u64, cap: u64, rest: u64) c.Error!c.AmbientResult {
+    var new = old;
+    if (op == 4) {
+        if (cap != 0 or rest != 0) return error.Invalid;
+        new.ambient = 0;
+        return .{ .cred = new };
+    }
+    if (op < 1 or op > 3 or cap > 40 or rest != 0) return error.Invalid;
+    const b = @as(c.Caps, 1) << @intCast(cap);
+    if (op == 1) return .{ .is_set = old.ambient & b != 0 };
+    if (op == 2) {
+        if (old.permitted & b == 0 or old.inheritable & b == 0 or old.securebits & SB.NO_CAP_AMBIENT_RAISE != 0) return error.NotPermitted;
+        new.ambient |= b;
+    } else new.ambient &= ~b;
+    return .{ .cred = new };
+}
+
+test "PR_CAP_AMBIENT is prctl(2)'s (exhaustive over states and arguments)" {
+    const a = std.testing.allocator;
+    const two = [_]c.Cap{ .net_raw, .chown };
+    var caps = try capStates(a, &two, false);
+    defer caps.deinit(a);
+    for (caps.items) |sets| for ([_]u32{ 0, SB.NO_CAP_AMBIENT_RAISE }) |bits| {
+        var old = sets;
+        old.securebits = bits;
+        for ([_]u64{ 0, 1, 2, 3, 4, 5 }) |op| for ([_]u64{ 0, 13, 40, 41, 64, 1 << 40 }) |cap| for ([_]u64{ 0, 1 }) |rest| {
+            const got = c.changeAmbient(&old, op, cap, rest);
+            if (modelAmbient(old, op, cap, rest)) |want| {
+                const g = try got;
+                try expect(std.meta.eql(g, want));
+                // The invariant holds after every change.
+                switch (g) {
+                    .cred => |n| try expect(n.ambient & ~(n.permitted & n.inheritable) == 0),
+                    .is_set => {},
+                }
+            } else |e| try expect(got == e);
+        };
+    };
+}
+
+/// capabilities(7), "The securebits flags": "Each of the above 'base'
+/// flags has a companion 'locked' flag. Setting any of the 'locked'
+/// flags is irreversible, and has the effect of preventing further
+/// changes to the corresponding 'base' flag." "The CAP_SETPCAP
+/// capability is required to modify the flags." Bits Linux does not
+/// know are refused too (EPERM, `cap_task_prctl`).
+fn modelSecurebits(old: u32, setpcap: bool, new: u64) bool {
+    if (!setpcap or new > 0xFF) return false;
+    var base: u6 = 0;
+    while (base < 8) : (base += 2) {
+        const flag = @as(u64, 1) << base;
+        const lock = flag << 1;
+        if (old & lock != 0 and (new & lock == 0 or new & flag != old & flag)) return false;
+    }
+    return true;
+}
+
+test "PR_SET_SECUREBITS and PR_SET_KEEPCAPS (exhaustive)" {
+    const root: c.Cred = .{};
+    for (0..256) |old_bits| for ([_]c.Cred{ root, user(1, 1) }) |base| {
+        var old = base;
+        old.securebits = @intCast(old_bits);
+        for (0..512) |new| {
+            const ok = modelSecurebits(old.securebits, c.capable(&old, .setpcap), new);
+            if (c.setSecurebits(&old, new)) |n| {
+                try expect(ok and n.securebits == new);
+            } else |e| try expect(!ok and e == error.NotPermitted);
+        }
+        // prctl(2), PR_SET_KEEPCAPS: 0 or 1 (EINVAL otherwise), EPERM
+        // with SECBIT_KEEP_CAPS_LOCKED; no privilege needed.
+        for ([_]u64{ 0, 1, 2 }) |v| {
+            const got = c.setKeepcaps(&old, v);
+            if (v > 1) {
+                try expect(got == error.Invalid);
+            } else if (old.securebits & SB.KEEP_CAPS_LOCKED != 0) {
+                try expect(got == error.NotPermitted);
+            } else {
+                const n = try got;
+                try expectEqual(v == 1, n.securebits & SB.KEEP_CAPS != 0);
+                try expectEqual(old.securebits & ~SB.KEEP_CAPS, n.securebits & ~SB.KEEP_CAPS);
+            }
+        }
+    };
+}
+
+test "PR_CAPBSET_DROP: CAP_SETPCAP first, then a capability's number" {
+    const root: c.Cred = .{};
+    for (0..70) |n| {
+        if (c.dropBound(&root, n)) |new| {
+            try expect(n <= 40 and new.bounding == ALL & ~(@as(c.Caps, 1) << @intCast(n)));
+            // The other sets stay; a program of user 0 has it no more.
+            try expect(new.permitted == ALL and !c.capable(&c.exec(&new, &.{}).cred, @fromBackingInt(@intCast(n))));
+        } else |e| try expect(n > 40 and e == error.Invalid);
+        try expect(c.dropBound(&user(1, 1), n) == error.NotPermitted);
+    }
+    // Without CAP_SETPCAP, though user 0.
+    const no_setpcap = try c.capset(&root, ALL & ~c.bit(.setpcap), ALL, 0);
+    try expect(c.dropBound(&no_setpcap, 13) == error.NotPermitted);
+}
+
+test "Debian's ping drops what it does not need, as iputils' limit_capabilities does" {
+    // Run by user 0: CAP_NET_RAW and CAP_NET_ADMIN kept permitted, none
+    // effective; PR_SET_KEEPCAPS 1; setuid(getuid()); PR_SET_KEEPCAPS 0.
+    const root: c.Cred = .{};
+    const keep = c.bit(.net_raw) | c.bit(.net_admin);
+    var p = try c.capset(&root, 0, keep, 0);
+    p = try c.setKeepcaps(&p, 1);
+    p = c.withUids(&p, try c.set(p.uid, c.capable(&p, .setuid), p.uid[R]));
+    p = try c.setKeepcaps(&p, 0);
+    try expect(p.permitted == keep and p.effective == 0);
+    // Raised for the socket, as its enable_capability_raw does.
+    p = try c.capset(&p, c.bit(.net_raw), p.permitted, p.inheritable);
+    try expect(c.capable(&p, .net_raw) and !c.capable(&p, .net_bind_service));
 }
 
 /// kill(2): "For a process to have permission to send a signal, it must
@@ -271,47 +761,47 @@ fn modelSignal(s: c.Ids, t: c.Ids) bool {
 test "who may signal whom is kill(2)'s rule (exhaustive)" {
     const states = allStates();
     for (states) |s| for (states) |t| {
-        const sender: c.Cred = .{ .uid = s };
-        const target: c.Cred = .{ .uid = t };
+        const sender = who(s, .{ 0, 0, 0, 0 });
+        const target = who(t, .{ 0, 0, 0, 0 });
         try expectEqual(modelSignal(s, t), c.maySignal(&sender, &target));
     };
     // A set-user-ID program its caller started (real user the caller's)
     // stays the caller's to stop; a target's effective and filesystem
     // users do not count.
-    const user: c.Cred = .{ .uid = .{ 1000, 1000, 1000, 1000 } };
-    try expect(c.maySignal(&user, &.{ .uid = .{ 1000, 0, 0, 0 } }));
-    try expect(!c.maySignal(&user, &.{ .uid = .{ 0, 1000, 0, 1000 } }));
-    try expect(!c.maySignal(&user, &.{ .uid = .{ 0, 0, 0, 1000 } }));
+    const u = user(1000, 0);
+    try expect(c.maySignal(&u, &who(.{ 1000, 0, 0, 0 }, .{ 0, 0, 0, 0 })));
+    try expect(!c.maySignal(&u, &who(.{ 0, 1000, 0, 1000 }, .{ 0, 0, 0, 0 })));
+    try expect(!c.maySignal(&u, &who(.{ 0, 0, 0, 1000 }, .{ 0, 0, 0, 0 })));
     // The sender's saved and filesystem users do not count either.
-    try expect(!c.maySignal(&.{ .uid = .{ 1000, 1000, 0, 0 } }, &.{ .uid = .{ 0, 0, 0, 0 } }));
+    try expect(!c.maySignal(&who(.{ 1000, 1000, 0, 0 }, .{ 0, 0, 0, 0 }), &who(.{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 })));
     // Its real one does: a set-user-ID program may signal its caller's.
-    try expect(c.maySignal(&.{ .uid = .{ 1000, 0, 0, 0 } }, &user));
+    try expect(c.maySignal(&who(.{ 1000, 0, 0, 0 }, .{ 0, 0, 0, 0 }), &u));
 }
 
 test "chown: the owner within its groups, CAP_CHOWN anything" {
-    const user: c.Cred = .{ .uid = .{ 1000, 1000, 1000, 1000 }, .gid = .{ 100, 100, 100, 100 } };
+    const u = user(1000, 100);
     const groups = [_]u32{ 10, 20 };
     const own: [2]u32 = .{ 1000, 100 };
     // Nothing asked: nothing to refuse, owner or not.
-    try expectEqual([2]?u32{ null, null }, try c.chown(&user, &groups, .{ 0, 0 }, N, N));
+    try expectEqual([2]?u32{ null, null }, try c.chown(&u, &groups, .{ 0, 0 }, N, N));
     // The owner keeps the user and moves the group to one of its own.
-    try expectEqual([2]?u32{ 1000, 20 }, try c.chown(&user, &groups, own, 1000, 20));
-    try expectEqual([2]?u32{ null, 100 }, try c.chown(&user, &groups, own, N, 100));
-    try expect(c.chown(&user, &groups, own, N, 30) == error.NotPermitted);
-    try expect(c.chown(&user, &groups, own, 0, N) == error.NotPermitted);
+    try expectEqual([2]?u32{ 1000, 20 }, try c.chown(&u, &groups, own, 1000, 20));
+    try expectEqual([2]?u32{ null, 100 }, try c.chown(&u, &groups, own, N, 100));
+    try expect(c.chown(&u, &groups, own, N, 30) == error.NotPermitted);
+    try expect(c.chown(&u, &groups, own, 0, N) == error.NotPermitted);
     // Not the owner: not even the user it has already.
-    try expect(c.chown(&user, &groups, .{ 0, 100 }, 0, N) == error.NotPermitted);
-    try expect(c.chown(&user, &groups, .{ 0, 100 }, N, 100) == error.NotPermitted);
+    try expect(c.chown(&u, &groups, .{ 0, 100 }, 0, N) == error.NotPermitted);
+    try expect(c.chown(&u, &groups, .{ 0, 100 }, N, 100) == error.NotPermitted);
     // The group it is in now, though not a supplementary one.
-    try expectEqual([2]?u32{ null, 7 }, try c.chown(&user, &groups, .{ 1000, 7 }, N, 7));
+    try expectEqual([2]?u32{ null, 7 }, try c.chown(&u, &groups, .{ 1000, 7 }, N, 7));
     // The filesystem IDs decide, not the effective ones.
-    const fs_other: c.Cred = .{ .uid = .{ 1000, 1000, 1000, 2000 }, .gid = .{ 100, 100, 100, 200 } };
+    const fs_other = who(.{ 1000, 1000, 1000, 2000 }, .{ 100, 100, 100, 200 });
     try expect(c.chown(&fs_other, &.{}, own, N, 100) == error.NotPermitted);
     try expectEqual([2]?u32{ null, 200 }, try c.chown(&fs_other, &.{}, .{ 2000, 1 }, N, 200));
     // User 0 gives anything away, unless its filesystem user is not 0.
     const root: c.Cred = .{};
     try expectEqual([2]?u32{ 5, 6 }, try c.chown(&root, &.{}, own, 5, 6));
-    try expect(c.chown(&.{ .uid = .{ 0, 0, 0, 1000 } }, &.{}, .{ 1, 1 }, 5, N) == error.NotPermitted);
+    try expect(c.chown(&who(.{ 0, 0, 0, 1000 }, .{ 0, 0, 0, 0 }), &.{}, .{ 1, 1 }, 5, N) == error.NotPermitted);
 }
 
 test "groups: sorted, at most NGROUPS_MAX, no -1, found" {
@@ -330,8 +820,8 @@ test "groups: sorted, at most NGROUPS_MAX, no -1, found" {
     try expect(c.check(too_many) == error.Invalid);
     try c.check(too_many[0..c.NGROUPS_MAX]);
     try expect(!c.inList(&.{}, 0));
-    const user: c.Cred = .{ .gid = .{ 1, 2, 3, 4 } };
-    try expect(c.inGroup(&user, &.{ 8, 9 }, 4) and c.inGroup(&user, &.{ 8, 9 }, 9) and !c.inGroup(&user, &.{ 8, 9 }, 2));
+    const member: c.Cred = .{ .gid = .{ 1, 2, 3, 4 } };
+    try expect(c.inGroup(&member, &.{ 8, 9 }, 4) and c.inGroup(&member, &.{ 8, 9 }, 9) and !c.inGroup(&member, &.{ 8, 9 }, 2));
 }
 
 test "execve: saved and filesystem IDs become the effective ones; secure and dumpable" {

@@ -147,10 +147,10 @@ pub fn build(b: *std.Build) void {
     http_get.addImport("net_text", net_text);
     util.addImport("dns_text", dns_text);
     inline for (.{
-        "sh", "init",  "echo", "cat",   "ls",    "pwd", "mkdir", "rmdir",
-        "rm", "clear", "true", "false", "sleep", "env", "kill",  "ps",
-        "wc", "head",  "nc",   "curl",  "ping",
-        "reboot", "poweroff", "seed", "userland",
+        "sh",       "init",  "echo", "cat",   "ls",    "pwd",    "mkdir",    "rmdir",
+        "rm",       "clear", "true", "false", "sleep", "env",    "kill",     "ps",
+        "wc",       "head",  "nc",   "curl",  "ping",  "reboot", "poweroff", "seed",
+        "userland",
     }) |name| {
         const exe = b.addExecutable(.{
             .name = "bin-" ++ name,
@@ -252,7 +252,8 @@ pub fn build(b: *std.Build) void {
         "linger",     "vmrace",      "abstract",     "viewids",        "filemap",
         "netlink",    "iostress",    "mapreclaim",   "noecho",         "pty",
         "compat_abi", "itimer",      "moves",        "inodes",         "devnodes",
-        "procmount",  "dirobj",      "creds",        "peercreds",      "select",
+        "procmount",  "dirobj",      "creds",        "peercreds",      "caps",
+        "select",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);

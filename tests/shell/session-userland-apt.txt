@@ -8,7 +8,8 @@
 # must refuse by the signature; then the update from the real one, the
 # packages installed by name with what they need (not what they only
 # recommend), and each run: Debian's curl against the host, python3, ssh,
-# vi changing a file, man, the certificates; and dpkg finds nothing half
+# vi changing a file, man (with its index made through `setpriv`), the
+# certificates; and dpkg finds nothing half
 # done. If the install fails, what its http method said of the first
 # fetches that failed is printed (`Debug::pkgAcquire::Worker`): apt
 # tries an address that failed once never again in that run, so its
@@ -30,6 +31,7 @@ python3 -c 'print("python says", 6 * 7, open("/etc/debian_version").read().strip
 ssh -V 2>&1 | cut -d_ -f1
 echo one line > /tmp/vi.txt; vi -es -c 's/one/another/' -c 'wq' /tmp/vi.txt; cat /tmp/vi.txt
 man --version | cut -d' ' -f1
+echo setpriv-failed=$(grep -c 'setpriv' /tmp/debian-install.log); ls /var/cache/man/index.db
 echo certificates $(grep -c 'BEGIN CERTIFICATE' /etc/ssl/certs/ca-certificates.crt)
 #tls
 dpkg --audit; echo debian-audit=$?

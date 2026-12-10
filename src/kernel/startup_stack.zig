@@ -43,6 +43,9 @@ pub const Args = struct {
     uid: [3]u32,
     /// The process's groups, laid out as `uid` is.
     gid: [3]u32,
+    /// Started secure for what `execve` did to its capabilities, whatever
+    /// its IDs say (`cred.exec`).
+    secure_caps: bool = false,
     /// Where the program's interpreter (the dynamic loader) was put; 0
     /// without one (`AT_BASE`).
     base: u64 = 0,
@@ -132,8 +135,10 @@ pub fn build(mem: []u8, top: u64, a: Args) Error!u64 {
     // As Linux's `bprm->secureexec` for a program without capabilities
     // of its own: started secure when its effective user is not its real
     // one, or its effective group not its real one (`cred.secureExec`;
-    // the saved ones are the effective ones by now).
-    const secure = a.uid[1] != a.uid[0] or a.gid[1] != a.gid[0];
+    // the saved ones are the effective ones by now), or when `execve`
+    // gave it capabilities a user other than 0 has not in its ambient
+    // set (`secure_caps`, `cred.exec`).
+    const secure = a.secure_caps or a.uid[1] != a.uid[0] or a.gid[1] != a.gid[0];
     const aux = [AUX_PAIRS][2]u64{
         .{ AT.HWCAP, a.hwcap },
         .{ AT.HWCAP2, a.hwcap2 },

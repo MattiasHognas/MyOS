@@ -330,11 +330,14 @@ pub const Sys = struct {
     pub const setresgid = 119;
     pub const setfsuid = 122;
     pub const setfsgid = 123;
+    /// `capget(header, data)` and `capset`: a thread's capability sets
+    /// (`CapHeader`, `CapData`).
+    pub const capget = 125;
+    pub const capset = 126;
     /// `mlock(addr, length) -> 0` and `munlock`: memory is never paged out.
     pub const mlock = 149;
     pub const munlock = 150;
-    /// `prctl(option, ...)`: `PR_SET_NAME`, `PR_GET_NAME`, `PR_GET_DUMPABLE`
-    /// and `PR_SET_DUMPABLE`; others `EINVAL`.
+    /// `prctl(option, ...)`: the options of `PR`; others `EINVAL`.
     pub const prctl = 157;
     /// `arch_prctl(code, addr)`: get or set the thread's FS or GS base (`ARCH`).
     pub const arch_prctl = 158;
@@ -655,6 +658,50 @@ pub fn exitStatus(code: u64) u64 {
 pub const STDIN = 0;
 pub const STDOUT = 1;
 pub const STDERR = 2;
+
+/// `prctl` options MyOS offers.
+pub const PR = struct {
+    pub const GET_PDEATHSIG = 2;
+    pub const GET_DUMPABLE = 3;
+    pub const SET_DUMPABLE = 4;
+    pub const GET_KEEPCAPS = 7;
+    pub const SET_KEEPCAPS = 8;
+    pub const SET_NAME = 15;
+    pub const GET_NAME = 16;
+    pub const CAPBSET_READ = 23;
+    pub const CAPBSET_DROP = 24;
+    pub const GET_SECUREBITS = 27;
+    pub const SET_SECUREBITS = 28;
+    pub const SET_NO_NEW_PRIVS = 38;
+    pub const GET_NO_NEW_PRIVS = 39;
+    pub const CAP_AMBIENT = 47;
+    /// `PR_CAP_AMBIENT`'s operations.
+    pub const CAP_AMBIENT_IS_SET = 1;
+    pub const CAP_AMBIENT_RAISE = 2;
+    pub const CAP_AMBIENT_LOWER = 3;
+    pub const CAP_AMBIENT_CLEAR_ALL = 4;
+};
+
+/// `capget` and `capset`'s header: `struct __user_cap_header_struct`.
+pub const CapHeader = extern struct {
+    version: u32,
+    pid: i32,
+};
+
+/// One 32-bit part of each set: `struct __user_cap_data_struct`. Version 1
+/// has one (capabilities 0 to 31), versions 2 and 3 two.
+pub const CapData = extern struct {
+    effective: u32 = 0,
+    permitted: u32 = 0,
+    inheritable: u32 = 0,
+};
+
+/// The header's versions (`_LINUX_CAPABILITY_VERSION_1` to `_3`).
+pub const CAP_VERSION = struct {
+    pub const V1: u32 = 0x19980330;
+    pub const V2: u32 = 0x20071026;
+    pub const V3: u32 = 0x20080522;
+};
 
 /// `arch_prctl` codes.
 pub const ARCH = struct {
