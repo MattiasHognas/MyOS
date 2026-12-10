@@ -3115,8 +3115,9 @@ noinline fn replaceProgram(p: *Process, img: *const Image, name: []const u8, exe
 /// as its caller then, as under a `nosuid` mount, for a process never
 /// holds an ID its view leaves out. (Only the calling thread changes its
 /// own credentials. The view's lists are narrowed only by the process
-/// itself, `setViewIds`, which another of its threads could do between
-/// this and `commitExecCred`: what it narrows to is then its own doing.)
+/// itself, `setViewIds`, which another of its threads can still do
+/// between this and `execWith` ending them: the program then holds an
+/// ID the view leaves out. Open, VIEW-24.)
 fn execCred(p: *Process, me: *thread.Thread, file: cred_mod.File) cred_mod.Exec {
     const groups: []const u32 = if (me.groups) |g| g.ids else &.{};
     const after = cred_mod.exec(&me.cred, groups, file);

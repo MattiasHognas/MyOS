@@ -1207,7 +1207,7 @@ fn makeDir(o: *const Overlay, path: []const u8, c: *const vfs.CopyOf) vfs.Change
     const mk = top.mkdir orelse return error.ReadOnly;
     try mk(top.ctx, &n);
     if (top.set_mode) |f| try f(top.ctx, &n, c.mode);
-    if (top.set_owner) |f| try f(top.ctx, &n, c.uid, c.gid);
+    if (top.set_owner) |f| try f(top.ctx, &n, c.uid, c.gid, false);
 }
 
 /// The symbolic link at `path`, which lower layer `i` has, copied to the
@@ -1227,7 +1227,7 @@ noinline fn copyLink(o: *const Overlay, i: usize, path: []const u8) vfs.ChangeEr
     if (top.symlink_as) |f| return f(top.ctx, &at, buf[0..n], &c);
     const mk = top.symlink orelse return error.ReadOnly;
     try mk(top.ctx, &at, buf[0..n]);
-    if (top.set_owner) |f| try f(top.ctx, &at, c.uid, c.gid);
+    if (top.set_owner) |f| try f(top.ctx, &at, c.uid, c.gid, false);
 }
 
 /// How much of a file is copied at a time: through the heap, not the
@@ -1612,7 +1612,7 @@ fn setMode(ctx: *anyopaque, at: *const vfs.Name, mode: u16) vfs.ChangeError!void
     return f(top.ctx, &n, mode);
 }
 
-fn setOwner(ctx: *anyopaque, at: *const vfs.Name, uid: ?u32, gid: ?u32) vfs.ChangeError!void {
+fn setOwner(ctx: *anyopaque, at: *const vfs.Name, uid: ?u32, gid: ?u32, clear_setid: bool) vfs.ChangeError!void {
     const o = of(ctx);
     lockChanges(o);
     defer unlockChanges(o);
@@ -1620,7 +1620,7 @@ fn setOwner(ctx: *anyopaque, at: *const vfs.Name, uid: ?u32, gid: ?u32) vfs.Chan
     try onTop(o, at, &n);
     const top = topFs(o);
     const f = top.set_owner orelse return error.ReadOnly;
-    return f(top.ctx, &n, uid, gid);
+    return f(top.ctx, &n, uid, gid, clear_setid);
 }
 
 /// `vfs.Fs.set_times`: a link's and a directory's too, copied up first.
@@ -1934,10 +1934,10 @@ fn followSetMode(node: *const vfs.Node, mode: u16) vfs.Error!void {
     return vfs.setNodeMode(&f.upper, mode);
 }
 
-fn followSetOwner(node: *const vfs.Node, uid: ?u32, gid: ?u32) vfs.Error!void {
+fn followSetOwner(node: *const vfs.Node, uid: ?u32, gid: ?u32, clear_setid: bool) vfs.Error!void {
     const f = followOf(node);
     try upFor(f);
-    return vfs.setNodeOwner(&f.upper, uid, gid);
+    return vfs.setNodeOwner(&f.upper, uid, gid, clear_setid);
 }
 
 fn followRetain(node: *const vfs.Node) void {

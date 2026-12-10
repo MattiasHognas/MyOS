@@ -118,10 +118,10 @@ fn modeOf(_: *anyopaque, path: []const u8) ?u16 {
 /// `chown` of a terminal's node: its owner and group are the terminal's
 /// (what `sudo` and a login do to the terminal they made for someone, as
 /// Linux's devpts lets them). The directory's own cannot change.
-fn setOwner(_: *anyopaque, at: *const vfs.Name, uid: ?u32, gid: ?u32) vfs.ChangeError!void {
+fn setOwner(_: *anyopaque, at: *const vfs.Name, uid: ?u32, gid: ?u32, clear_setid: bool) vfs.ChangeError!void {
     if (at.path.len == 1) return error.NotPermitted;
     const t = terminalAt(at.path) orelse return error.NotFound;
-    if (!kpty.setOwner(t.index, uid, gid)) return error.NotFound;
+    if (!kpty.setOwner(t.index, uid, gid, clear_setid)) return error.NotFound;
 }
 
 /// `chmod` of a terminal's node (`mesg n`).

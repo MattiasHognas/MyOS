@@ -845,7 +845,7 @@ fn link(_: *anyopaque, _: *const vfs.Name, _: *const vfs.Name) vfs.ChangeError!v
     return error.NotPermitted;
 }
 
-fn setOwner(_: *anyopaque, _: *const vfs.Name, uid: ?u32, gid: ?u32) vfs.ChangeError!void {
+fn setOwner(_: *anyopaque, _: *const vfs.Name, uid: ?u32, gid: ?u32, _: bool) vfs.ChangeError!void {
     return if ((uid orelse 0) == 0 and (gid orelse 0) == 0) {} else error.NotPermitted;
 }
 
@@ -1549,7 +1549,7 @@ fn setNodeMode(node: *const vfs.Node, mode: u16) vfs.Error!void {
     noteChange(v);
 }
 
-fn setNodeOwner(_: *const vfs.Node, uid: ?u32, gid: ?u32) vfs.Error!void {
+fn setNodeOwner(_: *const vfs.Node, uid: ?u32, gid: ?u32, _: bool) vfs.Error!void {
     return if ((uid orelse 0) == 0 and (gid orelse 0) == 0) {} else error.NotPermitted;
 }
 

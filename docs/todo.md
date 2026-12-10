@@ -23,7 +23,7 @@ needed*.
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-106, FS-54, FS-56, FS-57)
-- Linux's credentials, whole and enforced (VIEW-9, VIEW-22, VIEW-23, NET-25)
+- Linux's credentials, whole and enforced (VIEW-9, VIEW-22, VIEW-23, VIEW-24, NET-25)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
 - The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17, PROG-5)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
@@ -1063,7 +1063,7 @@ Next free id: MEM-9
 
 ## Views, rights and profiles
 
-Next free id: VIEW-24
+Next free id: VIEW-25
 
 Two layers, kept apart (decided 2026-12-08,
 [decisions](decisions.md#after-010)). What Linux's programs can see of
@@ -1270,6 +1270,27 @@ Linux) or the view's (said in one place).
   (`/test/setid`); LTP's own cases of them have not been run on MyOS.
   - *Done when*: LTP's cases for these bits that fit (of `execve`,
     `chown`, `fchown`, `write`, `truncate` and `open`) pass.
+- [ ] **VIEW-24 A view narrowed while `execve` takes a set-ID
+  program's IDs**: `execve` asks the view whether the IDs a set-user-ID
+  or set-group-ID program would give are among those it lists
+  (`process.execCred`, under the process's `files_lock`) and runs the
+  program without them if not. The view can still narrow after that
+  answer: from `execCred`'s check until `execWith` has ended the
+  process's other threads (the program is read and its image built
+  meanwhile), another thread of the same process can call `myos_ids`
+  (`setViewIds`), which checks the IDs its threads hold, not those an
+  `execve` is about to take. The program then starts with an ID the
+  view no longer lists. Only the process itself narrows its view, so
+  what it narrows to is its own doing, but the view's promise (no
+  thread holds an ID it leaves out) is broken for that program.
+  - *Done when*: `setViewIds` and `execve` agree: either the IDs an
+    `execve` is taking count as held from `execCred` until
+    `commitExecCred` (and a narrowing that leaves them out is
+    `error.Held`), or `commitExecCred` asks the view again under the
+    same lock and falls back to the IDs without the file's; with a
+    ring-3 case where one thread narrows while another runs a
+    set-user-ID program, many times, and the program never holds an ID
+    the view leaves out.
 - [ ] **VIEW-21 Capabilities kept with a file**: `execve` of a file
   with `security.capability` (versions 2 and 3, the latter's root ID)
   gives its permitted, inheritable and effective sets by

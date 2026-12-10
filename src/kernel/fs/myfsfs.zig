@@ -1957,11 +1957,11 @@ fn setMode(ctx: *anyopaque, at: *const vfs.Name, mode: u16) vfs.ChangeError!void
     _ = try changeAt(v, at, .{ .mode = mode });
 }
 
-fn setOwner(ctx: *anyopaque, at: *const vfs.Name, uid: ?u32, gid: ?u32) vfs.ChangeError!void {
+fn setOwner(ctx: *anyopaque, at: *const vfs.Name, uid: ?u32, gid: ?u32, clear_setid: bool) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
-    _ = try changeAt(v, at, .{ .uid = uid, .gid = gid });
+    _ = try changeAt(v, at, .{ .uid = uid, .gid = gid, .clear_setid = clear_setid });
 }
 
 /// `vfs.Fs.set_times`: of what the name is, a link not followed (a
@@ -2781,8 +2781,8 @@ fn setNodeMode(node: *const vfs.Node, mode: u16) vfs.Error!void {
     return changeNode(node, .{ .mode = mode });
 }
 
-fn setNodeOwner(node: *const vfs.Node, uid: ?u32, gid: ?u32) vfs.Error!void {
-    return changeNode(node, .{ .uid = uid, .gid = gid });
+fn setNodeOwner(node: *const vfs.Node, uid: ?u32, gid: ?u32, clear_setid: bool) vfs.Error!void {
+    return changeNode(node, .{ .uid = uid, .gid = gid, .clear_setid = clear_setid });
 }
 
 fn retain(node: *const vfs.Node) void {

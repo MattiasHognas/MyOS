@@ -17,7 +17,8 @@
 //! - A write, a truncation and a `chown` clear the bits as Linux's
 //!   `file_remove_privs` and `chown_common` do: not for a writer with
 //!   `CAP_FSETID`, the set-group-ID bit only with the group's execute
-//!   bit, a directory's not by `chown`.
+//!   bit, a directory's not by `chown`; a FIFO's and a device node's by
+//!   `chown` as a file's.
 //!
 //! Exits with 0, or with the number of the first failing check.
 
@@ -133,6 +134,8 @@ var names: struct {
     written: [64:0]u8 = @splat(0),
     dir: [64:0]u8 = @splat(0),
     made: [64:0]u8 = @splat(0),
+    fifo: [64:0]u8 = @splat(0),
+    node: [64:0]u8 = @splat(0),
 } = .{};
 
 fn name(buf: []u8, comptime fmt: []const u8, args: anytype) [*:0]const u8 {
@@ -192,6 +195,8 @@ pub fn main() noreturn {
     _ = name(&names.written, "/tmp/setid-{d}-written", .{pid});
     _ = name(&names.dir, "/tmp/setid-{d}-dir", .{pid});
     _ = name(&names.made, "/tmp/setid-{d}-made", .{pid});
+    _ = name(&names.fifo, "/tmp/setid-{d}-fifo", .{pid});
+    _ = name(&names.node, "/tmp/setid-{d}-node", .{pid});
     copy(self, p(&names.other), 4321, 4322, 0o6755, 1);
     copy(self, p(&names.root), 0, 0, 0o4755, 5);
     expect(modeOf(p(&names.other)) == 0o6755 and statOf(p(&names.other)).?.uid == 4321, 9);
@@ -202,7 +207,7 @@ pub fn main() noreturn {
     run(nosuidMount);
     run(viewLeavesOut);
     run(clearing);
-    for ([_][*:0]const u8{ p(&names.other), p(&names.root), p(&names.script), p(&names.via), p(&names.written), p(&names.made) }) |path| {
+    for ([_][*:0]const u8{ p(&names.other), p(&names.root), p(&names.script), p(&names.via), p(&names.written), p(&names.made), p(&names.fifo), p(&names.node) }) |path| {
         _ = lib.syscall(Sys.unlink, @intFromPtr(path), 0, 0);
     }
     _ = lib.syscall(Sys.rmdir, @intFromPtr(p(&names.dir)), 0, 0);
@@ -412,6 +417,15 @@ fn clearing() noreturn {
     const d = p(&names.dir);
     expect(lib.syscall(Sys.mkdir, @intFromPtr(d), 0o755, 0) == 0 and chmod(d, 0o2775) == 0, 115);
     expect(chown(d, 4321, 4322) == 0 and modeOf(d) == 0o2775, 116);
+    // A FIFO's and a device node's, as a file's (what is not a directory).
+    for ([_]struct { at: [*:0]const u8, kind: u64, dev: u64 }{
+        .{ .at = p(&names.fifo), .kind = abi.S.IFIFO, .dev = 0 },
+        .{ .at = p(&names.node), .kind = abi.S.IFCHR, .dev = 0x103 },
+    }, 0..) |s, i| {
+        expect(lib.syscall(Sys.mknod, @intFromPtr(s.at), s.kind | 0o600, s.dev) == 0, 130 + i);
+        expect(chmod(s.at, 0o6670) == 0 and modeOf(s.at) == 0o6670, 132 + i);
+        expect(chown(s.at, 4321, 4322) == 0 and modeOf(s.at) == 0o0670, 134 + i);
+    }
     lib.exit(0);
 }
 

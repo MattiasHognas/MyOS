@@ -17,6 +17,8 @@
 
 const std = @import("std");
 const c = @import("cred");
+const ramfs = @import("ramfs");
+const vfs = @import("vfs");
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 
@@ -976,4 +978,58 @@ test "execve: saved and filesystem IDs become the effective ones; secure and dum
     try expect(c.identityChanged(&.{}, &.{ .uid = .{ 0, 0, 0, 1 } }));
     try expect(c.identityChanged(&.{}, &.{ .gid = .{ 0, 1, 1, 1 } }));
     try expect(!c.identityChanged(&.{}, &.{ .uid = .{ 1, 0, 1, 0 } }));
+}
+
+/// Blocks for a filesystem in memory, from the testing allocator.
+const Blocks = struct {
+    pub fn alloc() ?*[ramfs.BLOCK]u8 {
+        return std.testing.allocator.create([ramfs.BLOCK]u8) catch null;
+    }
+
+    pub fn free(block: *[ramfs.BLOCK]u8) void {
+        std.testing.allocator.destroy(block);
+    }
+};
+
+/// The effective user and group an `execve` by user 2000 (group 200) of
+/// a file of `mode` owned by `owner` runs as.
+fn execAs(mode: u32, owner: [2]u32) [2]u32 {
+    const r = c.exec(&user(2000, 200), &.{}, .{ .mode = mode, .uid = owner[0], .gid = owner[1] });
+    return .{ r.cred.uid[E], r.cred.gid[E] };
+}
+
+test "a chown and its clearing of the set-ID bits are one change: an execve at any moment of it runs as the old owner or as the caller, never as the new owner (every mode; a file, a FIFO, a device node; a directory keeps them)" {
+    var fs: ramfs.RamFs(Blocks) = .{ .gpa = std.testing.allocator, .blocks_max = 64 };
+    defer fs.deinit();
+    try fs.mkdir("/d");
+    fs.release(try fs.create("/d/file"));
+    // (A FIFO and a device node are alike here: a name with a word.)
+    try fs.mkfifo("/d/fifo", 7);
+    try fs.mkfifo("/d/node", 8);
+    const NEW = [2]u32{ 1000, 100 };
+    for ([_][]const u8{ "/d/file", "/d/fifo", "/d/node", "/d" }) |path| {
+        const dir = std.mem.eql(u8, path, "/d");
+        var mode: u16 = 0;
+        while (mode < 0o10000) : (mode += 1) {
+            try fs.setOwner(path, 0, 0, false);
+            try fs.setMode(path, mode);
+            try expectEqual(vfs.withoutSetid(mode), ramfs.withoutSetid(mode));
+            try expectEqual(@as(u32, vfs.withoutSetid(mode)), mode & ~c.privsRemovedByChown(mode));
+            // The state the change starts from: the old owner's, bits
+            // and all.
+            const before = execAs(fs.modeOf(path).?, fs.ownerOf(path).?);
+            try expect(before[0] != NEW[0] and before[1] != NEW[1]);
+            try fs.setOwner(path, NEW[0], NEW[1], !dir);
+            // And the one it ends in: the new owner, without the bits.
+            const owner = fs.ownerOf(path).?;
+            const now = fs.modeOf(path).?;
+            try expect(owner[0] == NEW[0] and owner[1] == NEW[1]);
+            try expectEqual(if (dir) mode else vfs.withoutSetid(mode), now);
+            if (!dir) try expect(std.mem.eql(u32, &execAs(now, owner), &.{ 2000, 200 }));
+            // The state an owner changed first and the bits after would
+            // have gone through, which no step leaves: the new owner with
+            // the bits runs as the new owner.
+            if (!dir and mode & 0o4000 != 0) try expectEqual(NEW[0], execAs(mode, NEW)[0]);
+        }
+    }
 }

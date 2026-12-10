@@ -731,8 +731,10 @@ pub const Ops = struct {
     set_times: ?*const fn (node: *const Node, atime: ?i64, mtime: ?i64) Error!void = null,
     /// Set its permission bits (`fchmod`).
     set_mode: ?*const fn (node: *const Node, mode: u16) Error!void = null,
-    /// Give it an owner and group (`fchown`; null: unchanged).
-    set_owner: ?*const fn (node: *const Node, uid: ?u32, gid: ?u32) Error!void = null,
+    /// Give it an owner and group (`fchown`; null: unchanged), and with
+    /// `clear_setid` clear its set-ID bits in the same change
+    /// (`withoutSetid`, for what is not a directory).
+    set_owner: ?*const fn (node: *const Node, uid: ?u32, gid: ?u32, clear_setid: bool) Error!void = null,
     /// A file that can go away while someone uses it is counted: every
     /// node `Fs.lookup` or `Fs.create` hands out holds the file until it
     /// is given to `release`; `retain` makes a second holder of one. Null
@@ -899,7 +901,10 @@ pub const Fs = struct {
     /// into `out`, for a filesystem that keeps it for directories too (an
     /// image on a disk); false if there is nothing there. Null: not kept.
     meta_of: ?*const fn (ctx: *anyopaque, path: []const u8, out: *Meta) bool = null,
-    set_owner: ?*const fn (ctx: *anyopaque, at: *const Name, uid: ?u32, gid: ?u32) ChangeError!void = null,
+    /// With `clear_setid`, the set-ID bits of what is not a directory
+    /// are cleared in the same change as the owner (`withoutSetid`):
+    /// never a moment with the new owner and the bits.
+    set_owner: ?*const fn (ctx: *anyopaque, at: *const Name, uid: ?u32, gid: ?u32, clear_setid: bool) ChangeError!void = null,
     link: ?*const fn (ctx: *anyopaque, old: *const Name, new: *const Name) ChangeError!void = null,
     /// Whether something of the filesystem is in use (a file of it open),
     /// so that it cannot be unmounted. Null: it never is.
@@ -1404,27 +1409,39 @@ pub fn ownerOfWalked(path: []const u8, walked: ?*const Walked) ?[2]u32 {
 /// Give what `path` names an owner and group. `error.ReadOnly` where they
 /// are not kept.
 pub fn setOwner(path: []const u8, uid: ?u32, gid: ?u32) Error!void {
-    return byPath(setOwnerWalked(path, null, uid, gid));
+    return byPath(setOwnerWalked(path, null, uid, gid, false));
 }
 
 /// `setOwner` of what the walk of `path` found (`walked`), as
-/// `setModeWalked`.
-pub fn setOwnerWalked(path: []const u8, walked: ?*const Walked, uid: ?u32, gid: ?u32) ChangeError!void {
-    return settle(setOwnerOnce, .{ path, walked, uid, gid }, walked == null);
+/// `setModeWalked`; with `clear_setid` as `chown` makes it (`Fs.set_owner`).
+pub fn setOwnerWalked(path: []const u8, walked: ?*const Walked, uid: ?u32, gid: ?u32, clear_setid: bool) ChangeError!void {
+    return settle(setOwnerOnce, .{ path, walked, uid, gid, clear_setid }, walked == null);
 }
 
-fn setOwnerOnce(path: []const u8, walked: ?*const Walked, uid: ?u32, gid: ?u32) ChangeError!void {
+fn setOwnerOnce(path: []const u8, walked: ?*const Walked, uid: ?u32, gid: ?u32, clear_setid: bool) ChangeError!void {
     var c: OfObject = undefined;
     try c.begin(path, walked);
     defer c.end();
     const f = c.at.fs().set_owner orelse return error.ReadOnly;
-    return f(c.at.fs().ctx, &c.name, uid, gid) catch |e| refused(e);
+    return f(c.at.fs().ctx, &c.name, uid, gid, clear_setid) catch |e| refused(e);
 }
 
 /// The same through a file's node (`fchown`).
-pub fn setNodeOwner(node: *const Node, uid: ?u32, gid: ?u32) Error!void {
+pub fn setNodeOwner(node: *const Node, uid: ?u32, gid: ?u32, clear_setid: bool) Error!void {
     const f = node.ops.set_owner orelse return error.ReadOnly;
-    return f(node, uid, gid);
+    return f(node, uid, gid, clear_setid);
+}
+
+/// `mode` (permission bits) without what a `chown` clears (Linux's
+/// `chown_common` and `notify_change`): the set-user-ID bit, and the
+/// set-group-ID bit where the group's execute bit is set (without it,
+/// the bit marks mandatory locking and stays). For what is not a
+/// directory: each filesystem applies it in the same change as the new
+/// owner (`Fs.set_owner`).
+pub fn withoutSetid(mode: u16) u16 {
+    var kill: u16 = mode & 0o4000;
+    if (mode & 0o2010 == 0o2010) kill |= 0o2000;
+    return mode & ~kill;
 }
 
 /// Set a file's permission bits through its node (`fchmod`).

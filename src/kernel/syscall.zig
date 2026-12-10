@@ -1831,9 +1831,12 @@ fn chmodTry(dirfd: u64, path_ptr: u64, mode: u64, no_follow: bool, by_path: bool
 /// As on Linux: an effective user 0 may give any; another may give its
 /// own file to a group it is in, and nothing else (`EPERM`). Links are
 /// followed but by `lchown` and `AT_SYMLINK_NOFOLLOW`. Of what is not a
-/// directory, the set-user-ID bit and the set-group-ID bit (where the
-/// group may run it) are cleared, whoever makes the call
-/// (`cred.privsRemovedByChown`, Linux's `chown_common`).
+/// directory (a file, a device node, a FIFO, a socket), the set-user-ID
+/// bit and the set-group-ID bit (where the group may run it) are cleared,
+/// whoever makes the call (`vfs.withoutSetid`, Linux's `chown_common`),
+/// in the same change as the owner (`vfs.Fs.set_owner`, as Linux's
+/// `notify_change` with `ATTR_UID` and `ATTR_KILL_SUID` together): an
+/// `execve` never finds the new owner with the bits still set.
 fn sysChown(dirfd: u64, path_ptr: u64, uid: u64, gid: u64, flags: u64, follow: bool) u64 {
     if (flags & ~@as(u64, abi.AT_SYMLINK_NOFOLLOW | abi.AT_EMPTY_PATH) != 0) return err(.INVAL);
     if (flags & abi.AT_EMPTY_PATH != 0) {
@@ -1858,11 +1861,7 @@ fn chownTry(dirfd: u64, path_ptr: u64, uid: u64, gid: u64, no_follow: bool, by_p
     if (!vfs.isWritableWalked(given.text, w)) return err(.ROFS);
     const now = vfs.ownerOfWalked(given.text, w) orelse return err(.ROFS);
     const change = ownerChange(now, uid, gid) orelse return err(.PERM);
-    vfs.setOwnerWalked(given.text, w, change[0], change[1]) catch |e| return changeError(e);
-    if (what == .file) if (fileMetaAt(given.text, w)) |m| {
-        const kill = kcred.privsRemovedByChown(m.mode);
-        if (kill != 0) vfs.setModeWalked(given.text, w, @intCast(m.mode & ~kill)) catch |e| return changeError(e);
-    };
+    vfs.setOwnerWalked(given.text, w, change[0], change[1], what != .directory) catch |e| return changeError(e);
     kinotify.notify(given.text, kinotify.IN.ATTRIB, 0, what == .directory);
     return 0;
 }
@@ -1876,9 +1875,7 @@ fn sysFchown(fd: u64, uid: u64, gid: u64) u64 {
             if (of.generated != null or of.node.ops.set_owner == null) return err(.ROFS);
             const m = vfs.metaOf(&of.node) orelse return err(.ROFS);
             const change = ownerChange(.{ m.uid, m.gid }, uid, gid) orelse return err(.PERM);
-            vfs.setNodeOwner(&of.node, change[0], change[1]) catch |e| return vfsError(e);
-            const kill = kcred.privsRemovedByChown(m.mode);
-            if (kill != 0) vfs.setNodeMode(&of.node, @intCast(m.mode & ~kill)) catch |e| return vfsError(e);
+            vfs.setNodeOwner(&of.node, change[0], change[1], true) catch |e| return vfsError(e);
             return 0;
         },
         .directory => {

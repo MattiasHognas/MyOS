@@ -345,12 +345,12 @@ fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
     return s.inner.meta_of.?(s.inner.ctx, p, out);
 }
 
-fn setOwner(ctx: *anyopaque, at: *const vfs.Name, uid: ?u32, gid: ?u32) vfs.ChangeError!void {
+fn setOwner(ctx: *anyopaque, at: *const vfs.Name, uid: ?u32, gid: ?u32, clear_setid: bool) vfs.ChangeError!void {
     const s = of(ctx);
     var in: vfs.Name = undefined;
     const p = try inside(s, at, &in);
     defer drop(s, p);
-    return s.inner.set_owner.?(s.inner.ctx, &in, uid, gid);
+    return s.inner.set_owner.?(s.inner.ctx, &in, uid, gid, clear_setid);
 }
 
 fn link(ctx: *anyopaque, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeError!void {

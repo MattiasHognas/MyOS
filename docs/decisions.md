@@ -1372,9 +1372,18 @@ A decision that is changed is changed here too, with the date and why.
     set-user-ID bit and its set-group-ID bit (with the group's execute
     bit) first, unless the thread has `CAP_FSETID` (Linux's
     `file_remove_privs` and `should_remove_suid`); `chown` of what is
-    not a directory clears them whoever makes it (`chown_common`). The
-    owner writing its own file clears them too: Linux asks only for
-    `CAP_FSETID`.
+    not a directory (a file, a device node, a FIFO, a socket) clears
+    them whoever makes it (`chown_common`). The owner writing its own
+    file clears them too: Linux asks only for `CAP_FSETID`.
+  - `chown` gives the new owner and clears the bits in one change of the
+    filesystem (`vfs.Fs.set_owner` and `vfs.Ops.set_owner` take
+    `clear_setid`; myfs in one `setAttr`, `/tmp` and `/dev` under their
+    lock, an overlay on its copy-up's top), as Linux's `notify_change`
+    with `ATTR_UID` and `ATTR_KILL_SUID` together. Owner first and bits
+    after would leave a moment in which the file is the new owner's
+    with the bits still set, and an `execve` then runs as the new
+    owner. A copy-up keeps the image's owner and bits, which were
+    already together.
   - Not there, so nothing to keep from it: `ptrace` (PROG-18, whose
     rule for a set-user-ID program comes with it), and filesystem state
     shared between processes (Linux's `LSM_UNSAFE_SHARE`: a `clone`
@@ -1386,7 +1395,8 @@ A decision that is changed is changed here too, with the date and why.
     of user 0 run by user 1000, `no_new_privs`, a `nosuid` mount of
     `/dev`, a view, scripts, and what clears the bits. Left as tasks:
     `sudo` in the scenario, which needs it in the archive (VIEW-20);
-    LTP's cases for the bits (VIEW-23).
+    LTP's cases for the bits (VIEW-23); a view narrowed by another
+    thread while `execve` takes the program's IDs (VIEW-24).
 - **A view's list of users and groups stays, and `chown` asks it too**
   (2026-12-10; VIEW-7). With Linux's credentials and capabilities
   enforced, Linux's rule says who may give a file to whom: only a

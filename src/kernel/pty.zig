@@ -242,8 +242,9 @@ pub fn find(index: u64) ?struct { uid: u32, gid: u32, mode: u16 } {
 
 /// Give `/dev/pts/<index>` another owner or group (null: as it is), as
 /// `chown` of the node does (what `sudo` and a login do to the terminal
-/// they made for someone); false if it is not there.
-pub fn setOwner(index: u64, uid: ?u32, gid: ?u32) bool {
+/// they made for someone); false if it is not there. With `clear_setid`,
+/// the set-ID bits go in the same change (`vfs.withoutSetid`).
+pub fn setOwner(index: u64, uid: ?u32, gid: ?u32, clear_setid: bool) bool {
     if (index >= MAX) return false;
     const held = table_lock.acquire();
     defer table_lock.release(held);
@@ -251,6 +252,11 @@ pub fn setOwner(index: u64, uid: ?u32, gid: ?u32) bool {
     if (!@atomicLoad(bool, &t.master_open, .monotonic)) return false;
     if (uid) |u| t.uid = u;
     if (gid) |g| t.gid = g;
+    if (clear_setid) {
+        var kill: u16 = t.mode & 0o4000;
+        if (t.mode & 0o2010 == 0o2010) kill |= 0o2000;
+        t.mode &= ~kill;
+    }
     return true;
 }
 

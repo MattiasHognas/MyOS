@@ -479,8 +479,8 @@ const State = struct {
         return nodeAttr(node, .{ .mode = mode });
     }
 
-    fn setNodeOwner(node: *const vfs.Node, uid: ?u32, gid: ?u32) vfs.Error!void {
-        return nodeAttr(node, .{ .uid = uid, .gid = gid });
+    fn setNodeOwner(node: *const vfs.Node, uid: ?u32, gid: ?u32, clear_setid: bool) vfs.Error!void {
+        return nodeAttr(node, .{ .uid = uid, .gid = gid, .clear_setid = clear_setid });
     }
 
     fn retain(node: *const vfs.Node) void {
@@ -684,8 +684,8 @@ const State = struct {
         return of(ctx).attr(path, .{ .mode = mode });
     }
 
-    fn setOwner(ctx: *anyopaque, path: *const vfs.Name, uid: ?u32, gid: ?u32) vfs.ChangeError!void {
-        return of(ctx).attr(path, .{ .uid = uid, .gid = gid });
+    fn setOwner(ctx: *anyopaque, path: *const vfs.Name, uid: ?u32, gid: ?u32, clear_setid: bool) vfs.ChangeError!void {
+        return of(ctx).attr(path, .{ .uid = uid, .gid = gid, .clear_setid = clear_setid });
     }
 
     fn whiteout(ctx: *anyopaque, path: *const vfs.Name) vfs.ChangeError!void {
@@ -1251,12 +1251,12 @@ test "directories: copied up with the image's metadata, removed and made again, 
     try expectListing(k, "/g", "");
     // A directory of the image given a mode and an owner: copied up.
     try ov.set_mode.?(ov.ctx, &vfs.Name.of("/usr/bin"), 0o700);
-    try ov.set_owner.?(ov.ctx, &vfs.Name.of("/usr/bin"), 7, null);
+    try ov.set_owner.?(ov.ctx, &vfs.Name.of("/usr/bin"), 7, null, false);
     try expectEqual(@as(u16, 0o700), ov.mode_of.?(ov.ctx, "/usr/bin").?);
     try expectEqual([2]u32{ 7, 0 }, ov.owner_of.?(ov.ctx, "/usr/bin").?);
     try expectListing(k, "/usr/bin", "busybox|ls|sh");
     // A link of the image given an owner: copied up.
-    try ov.set_owner.?(ov.ctx, &vfs.Name.of("/bin"), 5, 6);
+    try ov.set_owner.?(ov.ctx, &vfs.Name.of("/bin"), 5, 6, false);
     try expectEqual([2]u32{ 5, 6 }, ov.owner_of.?(ov.ctx, "/bin").?);
     try expectEqualStrings("usr/bin", k.linkTarget("/bin", &buf).?);
     try k.reopen();
@@ -2052,7 +2052,7 @@ test "a file of the image copied up: its data, mode, owner and times, written, t
     try expectEqualStrings("root", k.contents("/etc/passwd", &buf).?);
     // Linked to: copied, and both names the copy.
     try ov.link.?(ov.ctx, &vfs.Name.of("/usr/bin/ls"), &vfs.Name.of("/usr/bin/ls2"));
-    try ov.set_owner.?(ov.ctx, &vfs.Name.of("/usr/bin/ls2"), 9, 9);
+    try ov.set_owner.?(ov.ctx, &vfs.Name.of("/usr/bin/ls2"), 9, 9, true);
     try expectEqual([2]u32{ 9, 9 }, ov.owner_of.?(ov.ctx, "/usr/bin/ls").?);
     try expectEqualStrings("ls program", k.contents("/usr/bin/ls2", &buf).?);
     // Renamed where the state has nothing: copied and renamed in one (a
@@ -2092,6 +2092,32 @@ test "a file of the image copied up: its data, mode, owner and times, written, t
     try expect(k.untouched());
 }
 
+test "a chown of a set-user-ID program of the image: the copy-up keeps the image's owner and bits, and the new owner comes with the bits cleared in one change of the state, by path and by node" {
+    var tree: [image_tree.len + 2]mkerofs.Node = undefined;
+    @memcpy(tree[0..image_tree.len], &image_tree);
+    tree[image_tree.len] = .{ .name = "su", .data = "su program", .mode = 0o6755, .uid = 0, .gid = 0 };
+    tree[image_tree.len + 1] = .{ .name = "passwd", .data = "passwd program", .mode = 0o4755, .uid = 0, .gid = 0 };
+    const k = try Stack.makeWith(&tree);
+    defer k.deinit();
+    const ov = &k.fs;
+    var m: vfs.Meta = undefined;
+    // By path (`chown`).
+    try ov.set_owner.?(ov.ctx, &vfs.Name.of("/su"), 1000, 100, true);
+    try expect(k.state.fs.meta_of.?(k.state.fs.ctx, "/su", &m));
+    try expect(m.uid == 1000 and m.gid == 100 and m.mode == 0o755);
+    // By node (`fchown`), the copy-up first.
+    const node = ov.lookup(ov.ctx, "/passwd").?;
+    defer vfs.release(&node);
+    try vfs.setNodeOwner(&node, 1000, null, true);
+    try expect(k.state.fs.meta_of.?(k.state.fs.ctx, "/passwd", &m));
+    try expect(m.uid == 1000 and m.gid == 0 and m.mode == 0o755);
+    // Without the clearing (a copy-up's own owner): the bits stay.
+    try ov.set_mode.?(ov.ctx, &vfs.Name.of("/su"), 0o4755);
+    try ov.set_owner.?(ov.ctx, &vfs.Name.of("/su"), 0, 0, false);
+    try expect(k.state.fs.meta_of.?(k.state.fs.ctx, "/su", &m));
+    try expect(m.uid == 0 and m.mode == 0o4755);
+}
+
 test "a file of the image open before its copy-up reads what was written after; a mapping stays on the image's" {
     const k = try Stack.make();
     defer k.deinit();
@@ -2121,7 +2147,7 @@ test "a file of the image open before its copy-up reads what was written after; 
     const passwd = ov.lookup(ov.ctx, "/etc/passwd").?;
     defer vfs.release(&passwd);
     try vfs.setNodeMode(&passwd, 0o600);
-    try vfs.setNodeOwner(&passwd, 4, 5);
+    try vfs.setNodeOwner(&passwd, 4, 5, true);
     try vfs.setTimes(&passwd, 7, 7);
     try expectEqual(@as(u16, 0o600), ov.mode_of.?(ov.ctx, "/etc/passwd").?);
     try expectEqual([2]u32{ 4, 5 }, ov.owner_of.?(ov.ctx, "/etc/passwd").?);
@@ -2836,7 +2862,7 @@ fn step(k: *Stack, m: *Model, r: std.Random, one: []const u8, other: []const u8,
         9 => {
             const uid = r.uintLessThan(u32, 3);
             const gid = r.uintLessThan(u32, 3);
-            try agreeAs(op, m.setOwner(one, uid, gid), ov.set_owner.?(ov.ctx, &vfs.Name.of(one), uid, gid));
+            try agreeAs(op, m.setOwner(one, uid, gid), ov.set_owner.?(ov.ctx, &vfs.Name.of(one), uid, gid, false));
         },
         10 => {
             const n = m.get(one) orelse return;
