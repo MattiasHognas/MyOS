@@ -784,6 +784,47 @@ pub fn writeBackNode(node: *const vfs.Node) void {
     filemap.writeBack(fo) catch {};
 }
 
+/// What `objectPagesOf` tells.
+pub const ObjectPages = struct {
+    /// The pages the cache holds of it now (`pagecache.pagesOf`).
+    pages: usize,
+    /// Its pages asked of the volume, ever (`pagecache.askedOf`).
+    asked: u64,
+};
+
+/// For tests: the pages of the page-cache object of the file `node` (a
+/// file of a myfs volume), or null if the file has none now. What a test
+/// that reads a file counts, rather than the cache's counts of every
+/// object.
+pub fn objectPagesOf(node: *const vfs.Node) ?ObjectPages {
+    const f = fileOf(node);
+    const fo = blk: {
+        f.vol.tree.lockShared();
+        defer f.vol.tree.unlockShared();
+        break :blk objectOf(f.vol, f.ino) orelse return null;
+    };
+    defer filemap.put(fo);
+    return .{ .pages = pagecache.pagesOf(&fo.obj), .asked = pagecache.askedOf(&fo.obj) };
+}
+
+/// For tests: how many page-cache objects of its files the volume
+/// mounted at `path` has (null: none is mounted there). Each is let go
+/// of, its pages with it, when its file is removed and nobody holds it.
+pub fn objectCountOf(path: []const u8) ?usize {
+    list_lock.lock();
+    defer list_lock.unlock();
+    var it = volumes;
+    while (it) |v| : (it = v.next) if (std.mem.eql(u8, v.common.path, path)) return v.object_count.load(.acquire);
+    return null;
+}
+
+/// For tests: the page-cache object of the device the volume of `node`
+/// is on (its tree, maps and the blocks read through it), for as long as
+/// the volume is mounted.
+pub fn deviceObjectOfNode(node: *const vfs.Node) *pagecache.Object {
+    return fileOf(node).vol.cached.obj;
+}
+
 /// The generation of the volume's newest commit and how many commits this
 /// mount made, of the volume mounted at `path`: for tests.
 pub fn commitsOf(path: []const u8) ?struct { generation: u64, commits: u64 } {
@@ -846,6 +887,17 @@ pub fn setCommitTicks(ticks: u64) void {
     defer wake_lock.release(held);
     _ = wake.wakeAll();
 }
+
+/// For tests that count commits: `commit_ticks` set as
+/// `setCommitTicks`, and a round of the committer run and waited for, so
+/// that no commit of a wait that began with the time there was before
+/// comes after this returns: the committer commits again only
+/// `commit_ticks` after the next change.
+pub fn quietCommitter(ticks: u64) void {
+    setCommitTicks(ticks);
+    awaitRound();
+}
+
 /// Blocks waiting for a commit (dirty tree nodes and data written) that
 /// make the committer commit at once: 8 MiB, so that a writer does not
 /// build a transaction the volume or memory has no room for.

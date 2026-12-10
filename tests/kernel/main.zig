@@ -42,21 +42,30 @@ fn check(ok: bool) TestError!void {
     if (!ok) return error.Failed;
 }
 
-/// Allocating a page returns an aligned, non-zero, usable page and decrements the free count.
+/// Allocating a page returns an aligned, non-zero, usable page, taken from
+/// the allocator. Counted as the pages this CPU took (`pmm.takenHere`),
+/// with interrupts off: the free count is every CPU's, and the heap's
+/// keeper or a thread being freed on another CPU moves it meanwhile.
 fn pageAccounting() TestError!void {
-    const before = pmm.free_pages;
+    const irq = helpers.interruptsOff();
+    defer helpers.interruptsBack(irq);
+    const before = pmm.takenHere();
     const page = pmm.alloc() orelse
         return error.OutOfMemory;
-    defer pmm.free(page);
 
     try check(page != 0 and page % 4096 == 0);
-    try check(pmm.free_pages + 1 == before);
+    try check(pmm.takenHere() == before +% 1 and pmm.isAllocated(page));
     try check(helpers.pageRw(page));
+    pmm.free(page);
+    try check(pmm.takenHere() == before and !pmm.isAllocated(page));
 }
 
-/// Consecutive allocations return distinct pages and are all accounted for.
+/// Consecutive allocations return distinct pages and are all accounted for
+/// (as `pageAccounting` counts them).
 fn multiplePages() TestError!void {
-    const before = pmm.free_pages;
+    const irq = helpers.interruptsOff();
+    defer helpers.interruptsBack(irq);
+    const before = pmm.takenHere();
 
     var pages: [8]u64 = undefined;
     var used: usize = 0;
@@ -80,7 +89,7 @@ fn multiplePages() TestError!void {
         used += 1;
     }
 
-    try check(pmm.free_pages + pages.len == before);
+    try check(pmm.takenHere() == before +% pages.len);
 }
 
 /// Frees of addresses that are not allocated pages are refused and change nothing.
@@ -221,15 +230,20 @@ fn recursionUntilOutOfMemory() TestError!void {
     const before = helpers.footprint();
     // Leave 4 MiB, so the chain is dozens of processes rather than thousands.
     if (helpers.drainMemory(1024) != 1024) return error.Failed;
+    // Counted with what the heap and the kept stacks hold (`pagesBeside`):
+    // the heap's keeper grows the heap from these pages while the chain
+    // runs, and the chain's last stacks are kept for the next threads.
+    const drained = helpers.pagesBeside();
     const code = helpers.runProgram("/test/recurse");
     helpers.quiesce(); // the chain's last threads
-    const low_water = pmm.free_pages;
+    const low_water = helpers.pagesBeside();
     helpers.releaseDrained();
     const status = code orelse return error.Failed;
     // 200 + depth: stopped by ENOMEM, at least a few processes deep.
     if (status < 203 or status > 290) report("/test/recurse exit status", status);
     try check(status >= 203 and status <= 290);
-    try check(low_water == 1024); // every process of the chain is gone again
+    if (low_water != drained) report("pages not back after the chain:", drained -% low_water);
+    try check(low_water == drained); // every process of the chain is gone again
     const after = helpers.footprint();
     if (!after.eql(before)) report("pages lost:", before.pages -% after.pages);
     try check(after.eql(before));
@@ -1069,7 +1083,9 @@ fn buildElf(spec: ElfSpec) []const u8 {
 
 /// A valid image loads: entry point, contents, zeroed .bss, and no leaked pages.
 fn elfLoadValid() TestError!void {
-    const before = pmm.free_pages;
+    const irq = helpers.interruptsOff(); // (as `pageAccounting` counts pages)
+    defer helpers.interruptsBack(irq);
+    const before = pmm.takenHere();
     var out: [32]u8 = undefined;
 
     const p = helpers.elfProbe(buildElf(.{}), 0x40_0000, &out) orelse return error.Failed;
@@ -1088,14 +1104,16 @@ fn elfLoadValid() TestError!void {
     const top = helpers.elfProbe(buildElf(.{ .vaddr = high, .entry = high }), high + 0x1000, &out) orelse return error.Failed;
     try check(top.pte & PTE_PRESENT != 0);
 
-    try check(pmm.free_pages == before);
+    try check(pmm.takenHere() == before);
 }
 
 /// A segment that does not start on a page boundary: its data lands at the
 /// right offset in the page, everything around it is zero, and only the
 /// pages it touches are mapped.
 fn elfLoadUnaligned() TestError!void {
-    const before = pmm.free_pages;
+    const irq = helpers.interruptsOff(); // (as `pageAccounting` counts pages)
+    defer helpers.interruptsBack(irq);
+    const before = pmm.takenHere();
     var out: [32]u8 = undefined;
 
     // 8 bytes of data at 0x400004. The file has 0xAA in the four bytes before
@@ -1125,7 +1143,7 @@ fn elfLoadUnaligned() TestError!void {
     _ = helpers.elfProbe(image, 0x40_1000, &out) orelse return error.Failed;
     try check(std.mem.allEqual(u8, out[0..8], 0xDD) and std.mem.allEqual(u8, out[8..32], 0));
 
-    try check(pmm.free_pages == before);
+    try check(pmm.takenHere() == before);
 }
 
 /// Segment flags become page permissions: user, writable only if W, NX unless X.
@@ -1183,7 +1201,9 @@ fn elfLoadHelloPermissions() TestError!void {
 /// host tests check each rule and its error; this checks the loader as a
 /// whole refuses them.
 fn elfRejectMalformed() TestError!void {
-    const before = pmm.free_pages;
+    const irq = helpers.interruptsOff(); // (as `pageAccounting` counts pages)
+    defer helpers.interruptsBack(irq);
+    const before = pmm.takenHere();
     var out: [8]u8 = undefined;
     const limit = helpers.image_limits.max_addr;
     const bad = [_]ElfSpec{
@@ -1223,7 +1243,7 @@ fn elfRejectMalformed() TestError!void {
         .{ .memsz = helpers.image_limits.max_bytes + 1 }, // one byte over the memory limit
     };
     for (bad) |spec| try check(helpers.elfProbe(buildElf(spec), 0x40_0000, &out) == null);
-    try check(pmm.free_pages == before);
+    try check(pmm.takenHere() == before);
 }
 
 /// A program that cannot be loaded leaves nothing behind in `process.spawn`:
@@ -1371,13 +1391,15 @@ fn kernelEntryInvariants() TestError!void {
 fn syscallReturnStates() TestError!void {
     // Without the probe the test numbers are unknown syscalls.
     try check(helpers.runProgram("/test/bad_return") == 90);
-    const iret_before = helpers.iretReturns();
+    var irets: usize = 0; // the programs' own returns through iretq (`runProgramIrets`)
     var via_iret: usize = 0;
     const memory = helpers.footprint();
     defer helpers.removeProbes();
     inline for (.{ .noncanonical_rip, .kernel_rip, .kernel_cs, .kernel_ss }) |state| {
         helpers.installProbes(state);
-        const code = helpers.runProgram("/test/bad_return") orelse return error.Failed;
+        const ran = helpers.runProgramIrets("/test/bad_return") orelse return error.Failed;
+        const code = ran.code;
+        irets += ran.irets;
         if (code != 255) report("/test/bad_return (" ++ @tagName(state) ++ ") exit status", code);
         try check(code == 255);
         try check(helpers.probes.violation == 0);
@@ -1386,7 +1408,7 @@ fn syscallReturnStates() TestError!void {
     helpers.removeProbes();
     // Exactly the returns with RF set went through iretq; all others (the
     // one with privileged flags included) used sysretq.
-    try check(via_iret == 16 and helpers.iretReturns() - iret_before == via_iret);
+    try check(via_iret == 16 and irets == via_iret);
     try expectProgram("/test/hello"); // the kernel is fine
     try expectFootprint(memory);
 }
@@ -2570,10 +2592,11 @@ fn userFaults() TestError!void {
     try check(helpers.runProgram("/test/div_zero") == 255);
     try check(helpers.runProgram("/test/invalid_opcode") == 255);
     // Single-stepping into a syscall: the trap arrives in ring 3, after the
-    // syscall has returned through iretq, never in the kernel.
-    const iret_before = helpers.iretReturns();
-    try check(helpers.runProgram("/test/single_step") == 255);
-    try check(helpers.iretReturns() == iret_before + 1);
+    // syscall has returned through iretq, never in the kernel. (Its own
+    // returns counted: every process's are moved by others' too.)
+    const stepped = helpers.runProgramIrets("/test/single_step") orelse return error.Failed;
+    try check(stepped.code == 255);
+    try check(stepped.irets == 1);
     try check(helpers.runProgram("/test/hello") == 0);
     try expectFootprint(memory);
 }
@@ -5345,15 +5368,24 @@ fn runCases() noreturn {
         // Alone: each CPU's page cache has a critical section of its own,
         // so two threads exclude each other only when they share a CPU.
         .{ .name = "PMM critical sections exclude other threads", .func = pmmLock, .alone = true },
-        .{ .name = "memory exhaustion fails cleanly (page tables, stacks, heap, processes)", .func = memoryExhaustion },
+        // Alone: takes every free page of the machine, and counts the free
+        // ones exactly: a page another CPU frees or takes meanwhile is one
+        // the case did not give or take (its heap's keeper, a thread freed).
+        .{ .name = "memory exhaustion fails cleanly (page tables, stacks, heap, processes)", .func = memoryExhaustion, .alone = true },
         // Alone: makes page allocation fail for the whole machine, and counts on which allocation is which.
         .{ .name = "process, kernel stack and heap growth fail cleanly at every allocation", .func = spawnAllocationFailures, .alone = true },
-        .{ .name = "per-process limits (memory, open files, descendants)", .func = processLimits },
-        .{ .name = "recursive spawning until memory runs out (ring 3)", .func = recursionUntilOutOfMemory },
+        // Alone: counts the pages a process takes from the allocator before
+        // it runs (`chargedPages`), which another CPU would run it in.
+        .{ .name = "per-process limits (memory, open files, descendants)", .func = processLimits, .alone = true },
+        // Alone: drains the machine's memory to 1024 free pages and counts
+        // them (a page another CPU takes or frees meanwhile is not the chain's).
+        .{ .name = "recursive spawning until memory runs out (ring 3)", .func = recursionUntilOutOfMemory, .alone = true },
         .{ .name = "user/kernel isolation (ring 3 faults)", .func = userIsolation },
         .{ .name = "user faults kill only the process (ring 3 exceptions)", .func = userFaults },
         .{ .name = "double-fault, NMI, debug and machine-check emergency stacks", .func = emergencyStacks },
-        .{ .name = "guarded kernel stacks (alloc, guard page, free, reuse)", .func = kernelStacks },
+        // Alone: checks which slot and which kept stack come next, which a
+        // thread made or freed on another CPU meanwhile would take.
+        .{ .name = "guarded kernel stacks (alloc, guard page, free, reuse)", .func = kernelStacks, .alone = true },
         .{ .name = "kernel stack high-water mark", .func = stackUsage },
         .{ .name = "how deep an allocation that grows the heap goes", .func = allocGrowthDepth },
         .{ .name = "the heap is kept ahead of need: its stock taken under the mark is filled again, by its thread and on the way back to user mode, with nothing grown under an allocation", .func = heapKeptAhead, .alone = true },

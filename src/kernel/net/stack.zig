@@ -233,7 +233,7 @@ pub fn receive(dev: *const netdev.Device, frame: []const u8) void {
         break :blk receiveLocked(dev, frame, &whole);
     };
     if (segment) |s| tcpIn(s.p, s.from);
-    if (whole) |w| heap.allocator.free(w);
+    if (whole) |w| giveBytes(w);
 }
 
 /// A TCP segment that came from the card, to be taken in.
@@ -271,7 +271,7 @@ fn receiveLocked(dev: *const netdev.Device, frame: []const u8, whole: *?[]u8) ?A
                 packet.PROTO_TCP => {
                     if (!ours) return dropped();
                     if (piece.isFragment()) {
-                        const copy = heap.allocator.dupe(u8, p.payload) catch return dropped();
+                        const copy = dupeBytes(p.payload) orelse return dropped();
                         whole.* = copy;
                         p.payload = copy;
                     }
@@ -387,13 +387,13 @@ fn loopSend(datagram: []const u8) void {
 fn loopSendUdp(src: Ip, dst: Ip, src_port: u16, dst_port: u16, data: []const u8) void {
     const q = myNetCpu() orelse return drop();
     const len = packet.IP_HEADER + packet.UDP_HEADER + data.len;
-    const buf = heap.allocator.alloc(u8, len) catch return drop();
+    const buf = takeBytes(len) orelse return drop();
     const udp_len = packet.writeUdp(buf[packet.IP_HEADER..], src, dst, src_port, dst_port, data);
     packet.writeIpv4(buf, src, dst, packet.PROTO_UDP, nextId(), udp_len);
     q.lock.take();
     defer q.lock.drop();
     if (q.count == LOOP_SLOTS or q.big_bytes + len > LOOP_BIG_BYTES) {
-        heap.allocator.free(buf);
+        giveBytes(buf);
         return drop();
     }
     const slot = (q.head + q.count) % LOOP_SLOTS;
@@ -459,7 +459,7 @@ fn drainQueue(q: *NetCpu, most: usize) bool {
         if (q.big[slot]) |b| {
             q.big_bytes -= b.len;
             q.big[slot] = null;
-            heap.allocator.free(b);
+            giveBytes(b);
         }
         q.head = (q.head + 1) % LOOP_SLOTS;
         q.count -= 1;
@@ -707,7 +707,7 @@ fn udpPortUsed(port: u16) bool {
 
 /// A new endpoint, not bound yet.
 pub fn udpOpen() UdpError!*Udp {
-    const queue = heap.allocator.alloc(u8, UDP_QUEUE) catch return error.OutOfMemory;
+    const queue = takeBytes(UDP_QUEUE) orelse return error.OutOfMemory;
     const held = lock.acquire();
     defer unlock(held);
     for (&udp_socks) |*sock| {
@@ -715,7 +715,7 @@ pub fn udpOpen() UdpError!*Udp {
         sock.* = .{ .used = true, .queue = queue };
         return sock;
     }
-    heap.allocator.free(queue);
+    giveBytes(queue);
     return error.NoPorts;
 }
 
@@ -731,7 +731,7 @@ pub fn echoOpen() UdpError!*Udp {
         const queue = u.queue;
         u.* = .{};
         // (Freed with the lock held: as `allocConn` allocates.)
-        heap.allocator.free(queue);
+        giveBytes(queue);
         return e;
     };
     return u;
@@ -771,7 +771,7 @@ pub fn udpClose(u: *Udp) void {
         u.* = .{};
         break :blk q;
     };
-    heap.allocator.free(queue);
+    giveBytes(queue);
 }
 
 /// Bind `u` to `port` (0: one nobody has) at `addr` (0: any). With the
@@ -1663,11 +1663,45 @@ const BUFFER = 64 * 1024;
 /// the test kernel, where that is wanted.)
 fn allocBuffer() error{OutOfMemory}![]u8 {
     const p = heap.allocator.rawAlloc(BUFFER, .@"16", @returnAddress()) orelse return error.OutOfMemory;
+    _ = held_bytes.fetchAdd(BUFFER, .monotonic);
     return p[0..BUFFER];
 }
 
 fn freeBuffer(buf: []u8) void {
-    if (buf.len != 0) heap.allocator.rawFree(buf, .@"16", @returnAddress());
+    if (buf.len == 0) return;
+    _ = held_bytes.fetchSub(buf.len, .monotonic);
+    heap.allocator.rawFree(buf, .@"16", @returnAddress());
+}
+
+/// Bytes of the heap the stack holds for what it carries: connections'
+/// buffers, UDP endpoints' queues, datagrams on their way through the
+/// loopback queues, pieces put together; not each CPU's own (`NetCpu`),
+/// kept for good. What a test counts, rather than the heap's bytes in
+/// use, which every other user of the heap moves meanwhile.
+var held_bytes: std.atomic.Value(usize) = .init(0);
+
+pub fn heldBytes() usize {
+    return held_bytes.load(.monotonic);
+}
+
+/// `len` bytes from the heap, counted as the stack's; null without memory.
+fn takeBytes(len: usize) ?[]u8 {
+    const b = heap.allocator.alloc(u8, len) catch return null;
+    _ = held_bytes.fetchAdd(len, .monotonic);
+    return b;
+}
+
+/// A copy of `data` from the heap, counted as the stack's.
+fn dupeBytes(data: []const u8) ?[]u8 {
+    const b = takeBytes(data.len) orelse return null;
+    @memcpy(b, data);
+    return b;
+}
+
+/// Give back what `takeBytes` gave.
+fn giveBytes(b: []u8) void {
+    _ = held_bytes.fetchSub(b.len, .monotonic);
+    heap.allocator.free(b);
 }
 /// (A closed connection keeps its slot through TIME-WAIT, a minute: a
 /// server that opens and closes many needs many; when they are all
@@ -1710,6 +1744,10 @@ pub const Conn = struct {
     mac: ?packet.Mac = null,
     /// When ARP was last asked about `hop` for it (milliseconds; 0: never).
     arp_asked: u64 = 0,
+    /// How many times ARP was asked about its hop for it: what a test
+    /// counts, rather than the stack's requests for every connection and
+    /// ping (`stats.arp_asked`).
+    arp_asks: u32 = 0,
     /// Told when anything about it may have changed (data, room, its
     /// end): the socket on it wakes who waits for that. Called with the
     /// connection's lock held.
@@ -2265,6 +2303,7 @@ fn route(cn: *Conn, now: u64) union(enum) { loopback, card: packet.Mac, nowhere 
             if (cn.arp_asked == 0 or now -| cn.arp_asked >= 1000) {
                 cn.arp_asked = @max(now, 1);
                 arpRequest(dev, cn.hop);
+                cn.arp_asks +%= 1;
             }
         }
     }

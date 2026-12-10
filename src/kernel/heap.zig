@@ -160,17 +160,68 @@ pub const Stats = struct {
 var counters: Stats = .{};
 
 /// Return a snapshot of the heap usage counters. (Each counter is read
-/// atomically; together they are exact while nothing allocates.)
+/// atomically; together they are exact while nothing allocates. The peak
+/// is at least the bytes in use read: an allocation on another CPU adds
+/// its bytes before it raises the peak.)
 pub fn stats() Stats {
     const held = lock.acquire();
     defer lock.release(held);
+    const in_use = @atomicLoad(usize, &counters.bytes_in_use, .monotonic);
     return .{
         .allocs = @atomicLoad(usize, &counters.allocs, .monotonic),
         .frees = @atomicLoad(usize, &counters.frees, .monotonic),
-        .bytes_in_use = @atomicLoad(usize, &counters.bytes_in_use, .monotonic),
-        .peak_bytes = @atomicLoad(usize, &counters.peak_bytes, .monotonic),
+        .bytes_in_use = in_use,
+        .peak_bytes = @max(in_use, @atomicLoad(usize, &counters.peak_bytes, .monotonic)),
         .bytes_mapped = counters.bytes_mapped,
     };
+}
+
+/// What the allocations and frees made on one CPU changed the counters
+/// by, since boot (each wrapping: a CPU may free what another took).
+pub const Here = struct {
+    allocs: usize = 0,
+    frees: usize = 0,
+    bytes: usize = 0,
+    /// Pages the heap took growing on this CPU, its page tables included:
+    /// the heap's, not a leak, for a test that counts `pmm.takenHere`.
+    pages: usize = 0,
+};
+
+/// `Here` by CPU number, kept in the test kernel only: each written by
+/// its own CPU with interrupts off.
+var here_on: [if (build_options.is_test) percpu.MAX_CPUS else 0]Here = @splat(.{});
+
+/// Count an allocation (`allocs` 1) or a free (`frees` 1) of `bytes`
+/// (negative: given back) on this CPU, in the test kernel.
+fn noteHere(allocs: usize, frees: usize, bytes: isize) void {
+    if (comptime !build_options.is_test) return;
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    const me = percpu.currentIfReady() orelse return;
+    const h = &here_on[me.id];
+    h.allocs +%= allocs;
+    h.frees +%= frees;
+    h.bytes +%= @bitCast(bytes);
+}
+
+/// Count `pages` the heap's growth took on this CPU (`Here.pages`).
+/// Interrupts are off (`grow`).
+fn noteGrownHere(pages: usize) void {
+    const me = percpu.currentIfReady() orelse return;
+    here_on[me.id].pages +%= pages;
+}
+
+/// What this CPU's allocations and frees have changed the counters by
+/// (test kernel only; zeroes otherwise). For a test that runs with
+/// interrupts off and does not block: its change is the test's own
+/// allocations and frees, whatever other CPUs do meanwhile, which
+/// `stats` counts too.
+pub fn statsHere() Here {
+    if (comptime !build_options.is_test) return .{};
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    const me = percpu.currentIfReady() orelse return .{};
+    return here_on[me.id];
 }
 
 /// The free pages with those the heap has grown by and the page tables
@@ -190,10 +241,12 @@ fn addInUse(n: usize) void {
     _ = @atomicRmw(usize, &counters.allocs, .Add, 1, .monotonic);
     const now = @atomicRmw(usize, &counters.bytes_in_use, .Add, n, .monotonic) + n;
     _ = @atomicRmw(usize, &counters.peak_bytes, .Max, now, .monotonic);
+    noteHere(1, 0, @intCast(n));
 }
 
-/// Count a free of `n` bytes.
+/// Count `n` bytes given back (a free, or a shrink in place).
 fn subInUse(n: usize) void {
+    noteHere(0, 0, -@as(isize, @intCast(n)));
     const old = @atomicRmw(usize, &counters.bytes_in_use, .Sub, n, .monotonic);
     assert.check(.heap, n <= old, "freeing {d} bytes but only {d} in use", .{ n, old });
 }
@@ -342,6 +395,8 @@ fn grow(min_bytes: usize) bool {
     const want = std.mem.alignForward(usize, @max(min_bytes, GROW_MIN), pmm.PAGE_SIZE);
     if (heap_end + want > HEAP_START + HEAP_MAX) return false;
 
+    const taken = if (comptime build_options.is_test) pmm.takenHere() else 0;
+    defer if (comptime build_options.is_test) noteGrownHere(pmm.takenHere() -% taken);
     var got: usize = 0;
     while (got < want) : (got += pmm.PAGE_SIZE) {
         const phys = pmm.alloc() orelse break;
@@ -884,6 +939,7 @@ fn free(_: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
         insertFree(a, n, .freed);
     }
     _ = @atomicRmw(usize, &counters.frees, .Add, 1, .monotonic);
+    noteHere(0, 1, 0);
     subInUse(blockSize(n));
     if (build_options.alloc_debug) log.debug("free {d} bytes at 0x{x}", .{ memory.len, a });
 }

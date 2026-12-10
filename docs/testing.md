@@ -608,6 +608,37 @@ counts pages itself (with interrupts off, say) counts
 page tables, read together under the heap's lock, so a growth is in all
 of them or in none.
 
+A case counts what it owns, not what every CPU does: `pmm.free_pages`
+and `heap.stats()` are the whole machine's, and the heap's keeper, a
+thread being freed, TCP's thread or the page cache's move them on
+another CPU between two readings (beside two threads allocating and
+freeing on other CPUs, `pmm.free_pages` around one page allocated was
+off 872 times in 2000, and `heap.stats().bytes_in_use` around one block
+1175 times; `pmm.takenHere` and `heap.statsHere` never, 2026-12-10). So:
+
+- A case that allocates and frees itself, with interrupts off and
+  without blocking, counts on its own CPU, where nothing else runs then:
+  `pmm.takenHere()` (pages this CPU took less those it freed),
+  `helpers.pagesTakenHere()` (the same less what the heap grew by here,
+  which is its pool), `helpers.freeHere()` inside helpers.zig (free pages
+  as this CPU moves them), and `heap.statsHere()` (this CPU's
+  allocations, frees and bytes; test kernel only).
+- A case about one object counts that object's: a page-cache object's
+  pages and pages asked (`pagecache.pagesOf`, `pagecache.askedOf`,
+  `erofsfs.pagesAsked`, `myfsfs.objectPagesOf`), a TCP connection's ARP
+  requests (`arp_asks`), a process's returns through `iretq`
+  (`helpers.runProgramIrets`), the network stack's heap bytes
+  (`stack.heldBytes()`).
+- A case that checks what a shared allocator hands out next (which
+  kernel stack slot), takes all of memory, or counts pages a new process
+  takes before it runs, is `.alone`: the other CPUs run no thread then.
+
+`pmm.consistent()` reads the caches and the bitmap one after the other;
+in the test kernel it holds every other CPU's allocations and frees back
+while it reads, so it is exact whatever they do. (A reading beside two
+threads allocating and freeing on other CPUs found them apart 20 times
+in 20 before, 2026-12-10.)
+
 ## Adding host tests
 
 1. Keep the code under test free of kernel imports (only `std`).

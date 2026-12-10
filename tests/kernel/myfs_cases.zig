@@ -346,32 +346,52 @@ noinline fn cachedMake() bool {
     return put("/mnt/big", big[0..CACHED_SIZE]);
 }
 
+/// The pages of the file object of `node` (a file of a myfs volume) and
+/// of its volume's device, in the cache, and how many of each were asked
+/// of their backing (`pagecache.askedOf`): the case's own objects,
+/// whatever other objects the cache fills or drops meanwhile (its
+/// counts in `pagecache.stats` are every object's).
+const OwnPages = struct { file: usize, file_asked: u64, device: usize, device_asked: u64 };
+
+fn ownPages(node: *const vfs.Node) ?OwnPages {
+    const dev_obj = myfsfs.deviceObjectOfNode(node);
+    var own: OwnPages = .{ .file = 0, .file_asked = 0, .device = pagecache.pagesOf(dev_obj), .device_asked = pagecache.askedOf(dev_obj) };
+    if (myfsfs.objectPagesOf(node)) |o| {
+        own.file = o.pages;
+        own.file_asked = o.asked;
+    }
+    return own;
+}
+
 noinline fn cachedFirstReads() u32 {
     const SIZE = CACHED_SIZE;
-    const s0 = pagecache.stats();
+    const node = vfs.lookup("/mnt/big") orelse return 6;
+    defer vfs.release(&node);
+    const s0 = ownPages(&node) orelse return 6;
     // The first read, 3000 bytes a call: every page of the file filled
     // once, and the file's pages are what stays (41 of them); the
     // volume's data blocks do not stay as the device's pages as well
     // (some of its tree and maps do).
     if (readWhole("/mnt/big", &big_back, 3000) != SIZE) return 6;
     if (!std.mem.eql(u8, big_back[0..SIZE], big[0..SIZE])) return 7;
-    const s1 = pagecache.stats();
-    if (s1.file_pages - s0.file_pages != CACHED_PAGES + 1) return 8;
-    if (s1.reads == s0.reads) return 9;
-    if (s1.pages - s0.pages >= 2 * CACHED_PAGES) return 10;
+    const s1 = ownPages(&node) orelse return 8;
+    if (s0.file != 0 or s1.file != CACHED_PAGES + 1) return 8;
+    if (s1.file_asked == s0.file_asked) return 9;
+    if (s1.device -| s0.device >= 2 * CACHED_PAGES) return 10;
 
     // Again, other sizes: nothing is read from the volume or the disk.
     @memset(&big_back, 0);
     if (readWhole("/mnt/big", &big_back, 64 * 1024) != SIZE) return 11;
     if (!std.mem.eql(u8, big_back[0..SIZE], big[0..SIZE])) return 12;
-    if (pagecache.stats().reads != s1.reads) return 13;
+    const s2 = ownPages(&node) orelse return 13;
+    if (s2.file_asked != s1.file_asked or s2.device_asked != s1.device_asked) return 13;
 
     // A write shows in the next read, and reaches the volume (looked at
     // after the remount).
     {
-        const node = vfs.lookup("/mnt/big") orelse return 14;
-        defer vfs.release(&node);
-        if ((vfs.write(&node, 3 * 4096 + 7, "written over") catch return 15) != 12) return 15;
+        const opened = vfs.lookup("/mnt/big") orelse return 14;
+        defer vfs.release(&opened);
+        if ((vfs.write(&opened, 3 * 4096 + 7, "written over") catch return 15) != 12) return 15;
     }
     @memcpy(big[3 * 4096 + 7 ..][0..12], "written over");
     if (readWhole("/mnt/big", &big_back, 4096) != SIZE) return 16;
@@ -397,14 +417,21 @@ noinline fn cachedAfterRemount() u32 {
     if (!std.mem.eql(u8, big_back[0 .. 5 * 4096 + 10], big[0 .. 5 * 4096 + 10])) return 27;
     for (big_back[5 * 4096 + 10 .. 7 * 4096]) |b| if (b != 0) return 28;
 
-    // Removed: its pages go with it.
-    const with = pagecache.stats().file_pages;
+    // Removed: its object goes, its pages with it (counted as the
+    // volume's objects: the cache's count of files' pages is every
+    // file's).
+    const with = blk: {
+        const node = vfs.lookup("/mnt/big") orelse return 31;
+        defer vfs.release(&node);
+        const own = ownPages(&node) orelse return 31;
+        if (own.file < 7) return 31;
+        break :blk myfsfs.objectCountOf("/mnt") orelse return 31;
+    };
     vfs.unlink("/mnt/big") catch return 29;
     if (vfs.lookup("/mnt/big") != null) return 30;
     // (Let go of by the releaser thread, a moment later.)
-    if (with < 7) return 31;
     var tries: usize = 0;
-    while (pagecache.stats().file_pages + 7 > with) : (tries += 1) {
+    while ((myfsfs.objectCountOf("/mnt") orelse return 32) + 1 > with) : (tries += 1) {
         if (tries == 200) return 32;
         timer.sleepTicks(1);
     }
@@ -1613,7 +1640,18 @@ fn persistLayers() u32 {
 /// of one file and its mark. 0, or 240 and the step that failed (250
 /// and it: its `fsync` committed when it should not have, or did not
 /// when it should have).
+///
+/// No commit by the committer's timer in the middle: a commit of it
+/// between a change and the `fsync` that follows has the change, and
+/// that `fsync` then rightly commits nothing. Step 7's window is wide: a
+/// round of the committer that begins while step 7's commit flushes
+/// waits for it, and then commits what was let in (`f` changed again),
+/// before step 7 counts its commits (`commitsOf` waits for the round);
+/// step 8 then has nothing to commit.
 fn persistSkips() u32 {
+    const ticks = myfsfs.commit_ticks;
+    defer myfsfs.commit_ticks = ticks;
+    myfsfs.quietCommitter(100 * timer.HZ);
     // 1: `a` and `b` written, and the file renamed in step 2; `a`
     // synced: a commit, `b` in it.
     vfs.mkdir("/mnt" ++ plan.SKIP_DIR) catch return 241;

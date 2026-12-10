@@ -184,10 +184,18 @@ pub fn spawnFailsCleanly(image: []const u8) bool {
         _ = process.wait(p);
         return false;
     } else |_| {}
-    const pages = pmm.free_pages;
-    const in_use = heap.stats().bytes_in_use;
-    const p = process.spawn("bad", image, .{}) catch
-        return pmm.free_pages == pages and heap.stats().bytes_in_use == in_use;
+    // Counted on this CPU, with interrupts off (`pagesTakenHere`,
+    // `heap.statsHere`): other CPUs allocate and free meanwhile.
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    const pages = pagesTakenHere();
+    const in_use = heap.statsHere().bytes;
+    const p = process.spawn("bad", image, .{}) catch {
+        const taken = pagesTakenHere() -% pages;
+        const bytes = heap.statsHere().bytes -% in_use;
+        if (taken != 0 or bytes != 0) kernel_root.print("  failed spawn kept {d} pages, {d} heap bytes\n", .{ @as(isize, @bitCast(taken)), @as(isize, @bitCast(bytes)) });
+        return taken == 0 and bytes == 0;
+    };
     _ = process.wait(p); // it started; the test fails
     return false;
 }
@@ -365,6 +373,12 @@ pub fn traceAllSyscalls(on: bool) void {
 /// that ran it has left that stack, which on another CPU is a moment
 /// later. Tests that compare memory before and after wait for that too.
 pub fn waitUntilGone(p: *process.Process) u64 {
+    return waitGone(p, null);
+}
+
+/// `waitUntilGone`, telling in `irets` how many of the process's system
+/// calls returned through `iretq` (`Process.iret_returns`).
+fn waitGone(p: *process.Process, irets: ?*usize) u64 {
     process.retain(p); // to look at it after `wait` has given up one reference
     const code = process.wait(p);
     // Each of its threads holds one reference until it is freed; then ours
@@ -379,8 +393,24 @@ pub fn waitUntilGone(p: *process.Process) u64 {
         answerOtherCpus();
         thread.yield();
     }
+    if (irets) |n| n.* = @atomicLoad(usize, &p.iret_returns, .monotonic);
     process.release(p);
     return code;
+}
+
+/// What `runProgramIrets` found: the exit status, and how many of the
+/// program's own system calls returned through `iretq`.
+pub const IretRun = struct { code: u64, irets: usize };
+
+/// Run the program at `path` and wait for it (`runProgram`), counting its
+/// system calls that returned through `iretq`: its own, not every
+/// process's since boot (`arch_syscall.iret_returns`), which another process's signal
+/// delivery or `execve` moves too. Null if it could not be started.
+pub fn runProgramIrets(path: []const u8) ?IretRun {
+    const p = process.spawnPath(path, .{ .randomize = randomize_layout }) catch return null;
+    var irets: usize = 0;
+    const code = waitGone(p, &irets);
+    return .{ .code = code, .irets = irets };
 }
 
 /// Try to start the program at `path` with `limits` and return the error
@@ -749,7 +779,9 @@ pub noinline fn captureBacktrace(out: []u64) usize {
 /// Neighbouring pages are unmapped, then destroy the address space and check
 /// That no physical pages leaked.
 pub fn vmmMapTranslate() bool {
-    const before = pmm.free_pages;
+    const flags = cpu.saveAndDisableInterrupts(); // (`freeHere`)
+    defer cpu.restoreInterrupts(flags);
+    const before = freeHere();
     const root = vmm.createAddressSpace() catch return false;
     const virt: u64 = 0x40_0000;
     const phys = pmm.alloc() orelse {
@@ -763,37 +795,44 @@ pub fn vmmMapTranslate() bool {
         vmm.translate(root, virt - pmm.PAGE_SIZE) == null and
         vmm.translate(root, 0x7FFF_0000_0000) == null;
     vmm.destroyAddressSpace(root); // frees the mapped page and its tables too
-    return ok and pmm.free_pages == before;
+    return ok and freeHere() == before;
 }
 
-/// Check that the heap usage counters track an allocation,
-/// A shrink and a free, and return to their starting value.
+/// Check that the heap usage counters track an allocation, a shrink and a
+/// free, and return to their starting value. Counted as this CPU's
+/// change of them (`heap.statsHere`), with interrupts off: the counters
+/// themselves are every CPU's, and a thread on another CPU (TCP's, the
+/// page cache's) allocates and frees between two readings.
 pub fn heapStats() bool {
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
     // A small block: counted at its size class, resized in place only
     // within it.
     const small = heap.allocator.alloc(u8, 100) catch return false;
-    const t1 = heap.stats();
+    const t1 = heap.statsHere();
     const same_class = heap.allocator.resize(small, 120);
     const other_class = heap.allocator.resize(small.ptr[0..120], 20);
-    const t2 = heap.stats();
+    const t2 = heap.statsHere();
     heap.allocator.free(small.ptr[0..120]);
-    if (!same_class or other_class or t2.bytes_in_use != t1.bytes_in_use) return false;
+    if (!same_class or other_class or t2.bytes != t1.bytes) return false;
 
     // A large one: counted as rounded, shrunk in place.
-    const s0 = heap.stats();
+    const s0 = heap.statsHere();
     const mem = heap.allocator.alloc(u8, 10000) catch return false;
-    const s1 = heap.stats();
+    const s1 = heap.statsHere();
+    const g1 = heap.stats();
     const shrunk = heap.allocator.resize(mem, 5000);
-    const s2 = heap.stats();
+    const s2 = heap.statsHere();
     heap.allocator.free(mem[0..5000]);
-    const s3 = heap.stats();
-    return s1.allocs == s0.allocs + 1 and
-        s1.bytes_in_use == s0.bytes_in_use + 10000 and // a multiple of 16 already
-        s1.peak_bytes >= s1.bytes_in_use and
-        shrunk and s2.bytes_in_use == s0.bytes_in_use + 5008 and // 5000 rounded up to 16
-        s3.frees == s0.frees + 1 and
-        s3.bytes_in_use == s0.bytes_in_use and
-        s3.bytes_mapped >= s3.bytes_in_use;
+    const s3 = heap.statsHere();
+    const g3 = heap.stats();
+    return s1.allocs == s0.allocs +% 1 and
+        s1.bytes == s0.bytes +% 10000 and // a multiple of 16 already
+        g1.peak_bytes >= g1.bytes_in_use and
+        shrunk and s2.bytes == s0.bytes +% 5008 and // 5000 rounded up to 16
+        s3.frees == s0.frees +% 1 and s3.allocs == s1.allocs and
+        s3.bytes == s0.bytes and
+        g3.bytes_mapped >= g3.bytes_in_use;
 }
 
 /// Address of the user page mapped by `enterUserPageSpace`.
@@ -830,7 +869,7 @@ fn writeFaults(addr: u64, len: usize) bool {
 pub fn userCopyChecks() u32 {
     const flags = cpu.saveAndDisableInterrupts(); // no thread switch while the root is swapped
     defer cpu.restoreInterrupts(flags);
-    const pages_before = pmm.free_pages;
+    const pages_before = freeHere();
     const root = vmm.createAddressSpace() catch return 99;
     const rw = vmm.USER | vmm.WRITABLE | vmm.NX;
     const p0 = mapUserPage(root, 0x40_0000, rw);
@@ -841,7 +880,7 @@ pub fn userCopyChecks() u32 {
     vmm.loadRoot(vmm.kernel_root);
     vmm.destroyAddressSpace(root);
     if (failed != 0) return failed;
-    return if (pmm.free_pages == pages_before) 0 else 100;
+    return if (freeHere() == pages_before) 0 else 100;
 }
 
 /// The checks of `userCopyChecks`, run with its address space loaded.
@@ -1080,14 +1119,17 @@ fn kernelMapped(addr: u64) bool {
 /// it; two stacks never touch; freeing unmaps the pages, returns them to the
 /// PMM and releases the slot for reuse; and the current thread (the boot
 /// thread included) runs on such a stack. Returns 0, or the number of the
-/// first failing check.
+/// first failing check. Alone (the other CPUs parked) and with interrupts
+/// off: which slot and which kept stack a thread made meanwhile would
+/// take is what is checked, and pages are counted as this CPU takes
+/// them (`freeHere`).
 pub fn kernelStacks() u32 {
-    kstack.trim(); // stacks kept for reuse would come first, already mapped
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
+    kstack.trim(); // stacks kept for reuse would come first, already mapped
 
     // The page tables of the first slots exist by now, so pages balance exactly.
-    const pages = pmm.free_pages;
+    const pages = freeHere();
     const in_use = kstack.inUse();
 
     const a = kstack.alloc() orelse return 1;
@@ -1097,7 +1139,7 @@ pub fn kernelStacks() u32 {
     if (a.len != kstack.STACK_SIZE or a_low % pmm.PAGE_SIZE != 0) return 3;
     if (!kstack.owns(a) or !kstack.owns(b)) return 4;
     if (kstack.inUse() != in_use + 2) return 5;
-    if (pmm.free_pages != pages - 2 * kstack.STACK_PAGES) return 6;
+    if (freeHere() != pages - 2 * kstack.STACK_PAGES) return 6;
 
     // Guard pages: unmapped below each stack, and recognized as guards.
     if (kernelMapped(a_low - 1) or kernelMapped(b_low - 1)) return 7;
@@ -1128,19 +1170,19 @@ pub fn kernelStacks() u32 {
     if (kstack.inUse() != in_use + 1 or kstack.cachedPages() != kstack.STACK_PAGES) return 16;
     if (!kernelMapped(a_low) or kernelMapped(a_low - 1)) return 16; // its guard still unmapped
     const kept = kstack.alloc() orelse return 16;
-    if (@intFromPtr(kept.ptr) != a_low or kstack.cachedPages() != 0 or pmm.free_pages != pages - 2 * kstack.STACK_PAGES) return 16;
+    if (@intFromPtr(kept.ptr) != a_low or kstack.cachedPages() != 0 or freeHere() != pages - 2 * kstack.STACK_PAGES) return 16;
     kstack.free(kept);
     // Given back for good (`trim`): unmapped, pages and slot free.
     kstack.trim();
     if (kernelMapped(a_low) or kernelMapped(a_low + a.len - 1)) return 16;
-    if (kstack.inUse() != in_use + 1 or pmm.free_pages != pages - kstack.STACK_PAGES) return 17;
+    if (kstack.inUse() != in_use + 1 or freeHere() != pages - kstack.STACK_PAGES) return 17;
     const again = kstack.alloc() orelse return 18;
     if (@intFromPtr(again.ptr) != a_low) return 19; // the slot is reused
     again[0] = 1; // and its new pages are reachable (no stale TLB entry)
     kstack.free(again);
     kstack.free(b);
     kstack.trim();
-    if (kstack.inUse() != in_use or pmm.free_pages != pages) return 20;
+    if (kstack.inUse() != in_use or freeHere() != pages) return 20;
 
     // This thread runs on a kernel stack from the allocator.
     const mine = thread.current().stack orelse return 21;
@@ -1560,6 +1602,31 @@ fn pagesBesidePools() usize {
     return heap.freeWithHeapPages() + kstack.cachedPages();
 }
 
+/// `pagesBesidePools`, for the cases: the free pages with those the
+/// heap, its tables and the kept kernel stacks hold.
+pub fn pagesBeside() usize {
+    return pagesBesidePools();
+}
+
+/// The pages this CPU has taken and not given back (`pmm.takenHere`),
+/// less those the heap took growing here (its pool, as
+/// `pagesBesidePools` counts it): for a case that runs with interrupts
+/// off and does not block, the pages it took itself, whatever the other
+/// CPUs allocate and free meanwhile. Wraps.
+pub fn pagesTakenHere() usize {
+    return pmm.takenHere() -% heap.statsHere().pages;
+}
+
+/// The free pages as this CPU's own allocations and frees move them: a
+/// number of no meaning of its own (2^40) less the pages this CPU has
+/// taken (`pmm.takenHere`). For a case that runs with interrupts off,
+/// alone on its CPU, and compares free pages before and after something
+/// it does: `pmm.free_pages` is every CPU's, and the heap's keeper, a
+/// thread freed or TCP's thread move it on another CPU meanwhile.
+fn freeHere() usize {
+    return (1 << 40) -% pmm.takenHere();
+}
+
 /// For the `smap` and `smep` scenarios: switch to a new address space with
 /// one user-accessible, writable, executable page at `USER_PAGE` that holds a
 /// single `ret` instruction. Interrupts stay off so the scheduler keeps this
@@ -1921,11 +1988,6 @@ pub fn extendedStateSetup(want_xsave: bool) u32 {
     return 0;
 }
 
-/// The syscalls that returned through `iretq` since boot.
-pub fn iretReturns() usize {
-    return arch_syscall.iret_returns;
-}
-
 // What `debugProbe` saw.
 var debug_probe_runs: usize = 0;
 var debug_probe_gs: u64 = 0;
@@ -2019,7 +2081,9 @@ pub fn debugTrapEntry() u32 {
 /// allocated page, and that a refusal changes nothing. Returns 0, or the
 /// number of the first failing check.
 pub fn pmmRejectsBadFrees() u32 {
-    const before = pmm.free_pages;
+    const flags = cpu.saveAndDisableInterrupts(); // (`freeHere`)
+    defer cpu.restoreInterrupts(flags);
+    const before = freeHere();
     const page = pmm.alloc() orelse return 1;
 
     // Not the start of a page.
@@ -2037,20 +2101,20 @@ pub fn pmmRejectsBadFrees() u32 {
     if (pmm.tryFree(0xA_0000) != error.NotManaged) return 9;
     if (pmm.isAllocated(0) or pmm.isAllocated(0xA_0000)) return 10;
     // All of that left the page allocated and the count alone.
-    if (!pmm.isAllocated(page) or pmm.free_pages != before - 1) return 11;
+    if (!pmm.isAllocated(page) or freeHere() != before - 1) return 11;
 
     // The real free works once...
     pmm.tryFree(page) catch return 12;
-    if (pmm.isAllocated(page) or pmm.free_pages != before) return 13;
+    if (pmm.isAllocated(page) or freeHere() != before) return 13;
     // ...and only once.
     if (pmm.tryFree(page) != error.NotAllocated) return 14;
-    if (pmm.free_pages != before) return 15;
+    if (freeHere() != before) return 15;
     // A page that was never handed out is not allocated either: the next
     // allocation returns the lowest free page at or after the hint, so the
     // page just freed comes back, and it is usable.
     const again = pmm.alloc() orelse return 16;
     pmm.free(again);
-    if (pmm.free_pages != before or !pmm.consistent()) return 17;
+    if (freeHere() != before or !pmm.consistent()) return 17;
     return 0;
 }
 
@@ -2210,34 +2274,34 @@ const USER_RW = vmm.USER | vmm.WRITABLE | vmm.NX;
 pub fn vmmMapConflicts() u32 {
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
-    const start = pmm.free_pages;
+    const start = freeHere();
     const root = vmm.createAddressSpace() catch return 1;
     const p1 = pmm.alloc() orelse return 2;
     const p2 = pmm.alloc() orelse return 3;
 
     vmm.map(root, VM_A, p1, USER_RW, false) catch return 4;
     const pte = vmm.leafEntry(root, VM_A) orelse return 5;
-    const mapped = pmm.free_pages;
+    const mapped = freeHere();
     // A second mapping of the same address, with other flags or not.
     if (vmm.map(root, VM_A, p2, USER_RW, false) != error.AlreadyMapped) return 6;
     if (vmm.map(root, VM_A, p2, vmm.USER, false) != error.AlreadyMapped) return 7;
     if (vmm.map(root, VM_A, p1, USER_RW, false) != error.AlreadyMapped) return 8;
     if (vmm.leafEntry(root, VM_A) != pte or vmm.translate(root, VM_A) != p1) return 9;
-    if (pmm.free_pages != mapped) return 10;
+    if (freeHere() != mapped) return 10;
     // A 2 MiB page where a table of 4 KiB pages already is.
     if (vmm.map(root, VM_A, 0x20_0000, USER_RW, true) != error.AlreadyMapped) return 11;
-    if (vmm.translate(root, VM_A) != p1 or pmm.free_pages != mapped) return 12;
+    if (vmm.translate(root, VM_A) != p1 or freeHere() != mapped) return 12;
     // A 4 KiB page inside a 2 MiB page: the direct map of physical memory.
     const hhdm_page = @intFromPtr(pmm.physToVirt(0x20_0000));
     const hhdm_before = vmm.leafEntry(vmm.kernel_root, hhdm_page);
     if (vmm.map(vmm.kernel_root, hhdm_page, p2, vmm.WRITABLE | vmm.NX, false) != error.AlreadyMapped) return 13;
-    if (vmm.leafEntry(vmm.kernel_root, hhdm_page) != hhdm_before or pmm.free_pages != mapped) return 14;
+    if (vmm.leafEntry(vmm.kernel_root, hhdm_page) != hhdm_before or freeHere() != mapped) return 14;
     // The neighbouring page is free to map.
     vmm.map(root, VM_A + pmm.PAGE_SIZE, p2, USER_RW, false) catch return 15;
     if (vmm.translate(root, VM_A + pmm.PAGE_SIZE) != p2 or vmm.translate(root, VM_A) != p1) return 16;
 
     vmm.destroyAddressSpace(root); // frees p1 and p2 with the tables
-    return if (pmm.free_pages == start and pmm.consistent()) 0 else 17;
+    return if (freeHere() == start and pmm.consistent()) 0 else 17;
 }
 
 /// Check `unmap`: the translation goes away, the page comes back to the
@@ -2247,48 +2311,48 @@ pub fn vmmMapConflicts() u32 {
 pub fn vmmUnmap() u32 {
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
-    const start = pmm.free_pages;
+    const start = freeHere();
     const root = vmm.createAddressSpace() catch return 1;
     const p1 = pmm.alloc() orelse return 2;
     const p2 = pmm.alloc() orelse return 3;
-    const empty = pmm.free_pages; // an address space with nothing mapped
+    const empty = freeHere(); // an address space with nothing mapped
 
     // One page: three tables appear, and all three go again.
     if (vmm.unmap(root, VM_A) != null) return 4; // nothing there yet
     vmm.map(root, VM_A, p1, USER_RW, false) catch return 5;
-    if (pmm.free_pages != empty - 3) return 6; // PDPT, PD, PT
+    if (freeHere() != empty - 3) return 6; // PDPT, PD, PT
     if (vmm.unmap(root, VM_A) != p1) return 7;
     if (vmm.translate(root, VM_A) != null or vmm.leafEntry(root, VM_A) != null) return 8;
-    if (pmm.free_pages != empty) return 9;
+    if (freeHere() != empty) return 9;
     if (vmm.unmap(root, VM_A) != null) return 10; // a second unmap finds nothing
     if (!pmm.isAllocated(p1)) return 11; // the page itself is the caller's to free
 
     // Two pages in one page table: the table stays until both are gone.
     vmm.map(root, VM_A, p1, USER_RW, false) catch return 12;
     vmm.map(root, VM_A + pmm.PAGE_SIZE, p2, USER_RW, false) catch return 13;
-    if (pmm.free_pages != empty - 3) return 14;
-    if (vmm.unmap(root, VM_A) != p1 or pmm.free_pages != empty - 3) return 15;
+    if (freeHere() != empty - 3) return 14;
+    if (vmm.unmap(root, VM_A) != p1 or freeHere() != empty - 3) return 15;
     if (vmm.translate(root, VM_A + pmm.PAGE_SIZE) != p2) return 16;
-    if (vmm.unmap(root, VM_A + pmm.PAGE_SIZE) != p2 or pmm.free_pages != empty) return 17;
+    if (vmm.unmap(root, VM_A + pmm.PAGE_SIZE) != p2 or freeHere() != empty) return 17;
 
     // Two page tables under one page directory: only the empty one goes.
     vmm.map(root, VM_A, p1, USER_RW, false) catch return 18;
     vmm.map(root, VM_B, p2, USER_RW, false) catch return 19;
-    if (pmm.free_pages != empty - 4) return 20; // PDPT, PD, two PTs
-    if (vmm.unmap(root, VM_A) != p1 or pmm.free_pages != empty - 3) return 21;
+    if (freeHere() != empty - 4) return 20; // PDPT, PD, two PTs
+    if (vmm.unmap(root, VM_A) != p1 or freeHere() != empty - 3) return 21;
     if (vmm.translate(root, VM_B) != p2) return 22;
-    if (vmm.unmap(root, VM_B) != p2 or pmm.free_pages != empty) return 23;
+    if (vmm.unmap(root, VM_B) != p2 or freeHere() != empty) return 23;
 
     // Kernel addresses: the table the PML4 points at is shared by every
     // address space and must stay; the ones below it go.
-    const kernel_free = pmm.free_pages;
+    const kernel_free = freeHere();
     vmm.map(vmm.kernel_root, VM_KERNEL, p1, vmm.WRITABLE | vmm.NX, false) catch return 24;
-    if (pmm.free_pages != kernel_free - 2) return 25; // PD and PT only
+    if (freeHere() != kernel_free - 2) return 25; // PD and PT only
     if (vmm.translate(root, VM_KERNEL) != p1) return 26; // visible in every address space
-    if (vmm.unmap(vmm.kernel_root, VM_KERNEL) != p1 or pmm.free_pages != kernel_free) return 27;
+    if (vmm.unmap(vmm.kernel_root, VM_KERNEL) != p1 or freeHere() != kernel_free) return 27;
     if (vmm.translate(root, VM_KERNEL) != null) return 28;
     vmm.map(vmm.kernel_root, VM_KERNEL, p1, vmm.WRITABLE | vmm.NX, false) catch return 29; // still usable
-    if (vmm.unmap(vmm.kernel_root, VM_KERNEL) != p1 or pmm.free_pages != kernel_free) return 30;
+    if (vmm.unmap(vmm.kernel_root, VM_KERNEL) != p1 or freeHere() != kernel_free) return 30;
 
     // Many rounds leave nothing behind.
     for (0..2000) |round| {
@@ -2297,14 +2361,14 @@ pub fn vmmUnmap() u32 {
         vmm.map(root, VM_FAR, p2, USER_RW, false) catch return 32;
         if (vmm.unmap(root, a) != p1 or vmm.unmap(root, VM_FAR) != p2) return 33;
     }
-    if (pmm.free_pages != empty) return 34;
+    if (freeHere() != empty) return 34;
 
     // Tearing down an address space frees pages and tables in every part of it.
     vmm.map(root, VM_A, p1, USER_RW, false) catch return 35;
     vmm.map(root, VM_FAR, p2, USER_RW, false) catch return 36;
-    if (pmm.free_pages != empty - 6) return 37;
+    if (freeHere() != empty - 6) return 37;
     vmm.destroyAddressSpace(root);
-    return if (pmm.free_pages == start and pmm.consistent()) 0 else 38;
+    return if (freeHere() == start and pmm.consistent()) 0 else 38;
 }
 
 /// The first byte at user address `addr`, read through the page tables
@@ -2322,7 +2386,7 @@ fn userByte(addr: u64) ?u8 {
 pub fn vmmTlbFlush() u32 {
     const flags = cpu.saveAndDisableInterrupts(); // no thread switch while the root is swapped
     defer cpu.restoreInterrupts(flags);
-    const start = pmm.free_pages;
+    const start = freeHere();
     const root = vmm.createAddressSpace() catch return 1;
     const p1 = pmm.alloc() orelse return 2;
     const p2 = pmm.alloc() orelse return 3;
@@ -2354,7 +2418,7 @@ pub fn vmmTlbFlush() u32 {
     pmm.free(p2);
     vmm.destroyAddressSpace(root);
     if (failed != 0) return failed;
-    return if (pmm.free_pages == start) 0 else 14;
+    return if (freeHere() == start) 0 else 14;
 }
 
 /// Entry for the thread `memoryExhaustion` must not be able to start.
@@ -3594,12 +3658,15 @@ pub fn networkNextHop() u32 {
     // known before used meanwhile.
     for (0..32) |i| injectArp(dev, packet.ARP_REPLY, ip(10, 0, 2, 100 + @as(u8, @intCast(i))), .{ 0x02, 0x4d, 0x59, 1, 0, @intCast(i) }, us, dev.mac);
     if (stack.knows(peer)) return 10;
-    const asked = stack.stats.arp_asked;
+    // (Its own requests, `Conn.arp_asks`: the stack's count is every
+    // connection's and ping's, and the gateway's entry asked for by
+    // anyone moves it.)
+    const asked = cn.arp_asks;
     if ((stack.tcpSend(cn, "one") catch return 11) != 3) return 11;
-    if (stack.stats.arp_asked != asked + 1) return 12;
+    if (cn.arp_asks != asked + 1) return 12;
     if (!sendsTo(cn, card[1])) return 13;
     stack.tcpInject(peer, us, .{ .src_port = 7, .dst_port = cn.c.local.port, .seq = 1001, .ack = cn.c.snd_max, .flags = .{ .ack = true }, .window = 65535 });
-    if (stack.stats.arp_asked != asked + 1) return 14;
+    if (cn.arp_asks != asked + 1) return 14;
     // The answer, with a third card: the next segment goes there.
     injectArp(dev, packet.ARP_REPLY, peer, card[2], us, dev.mac);
     if ((stack.tcpSend(cn, "two") catch return 15) != 3) return 15;
@@ -3621,10 +3688,10 @@ pub fn networkNextHop() u32 {
 
     // Nothing gets through (nobody answers for 10.0.2.77): after two
     // timeouts in a row ARP is asked about the hop again.
-    const asked_again = stack.stats.arp_asked;
+    const asked_again = cn.arp_asks;
     const later = clock.nanos() + 5 * std.time.ns_per_s;
-    while (stack.stats.arp_asked == asked_again and clock.nanos() < later) timer.sleepTicks(1);
-    if (stack.stats.arp_asked == asked_again) return 21;
+    while (cn.arp_asks == asked_again and clock.nanos() < later) timer.sleepTicks(1);
+    if (cn.arp_asks == asked_again) return 21;
     if (cn.c.retries < 2) return 22;
 
     // A reset from the peer ends it (and `tcpClose` frees it).
@@ -6206,7 +6273,10 @@ pub fn processWaiting() u32 {
         return 6;
     }
     if (zombie.heap_bytes <= before.heap_bytes) return 7;
-    if (thread.spawnedCount() - thread.reapedCount() != threads_alive) return 8; // its thread was reaped
+    // Its thread was freed: it held a reference until then (the count of
+    // every thread is moved by a kernel thread started meanwhile, an I/O
+    // thread of the page cache).
+    if (early.thread_count != 0 or @atomicLoad(u32, &early.refs, .monotonic) != 1) return 8;
     if (early.refs != 1 or early.parent != null) return 9;
     if (process.wait(early) != 13) return 10; // returns at once
     if (process.liveCount() != live or !footprint().eql(before)) return 11;
@@ -6346,6 +6416,19 @@ pub fn enableInterrupts() u64 {
 /// Put the interrupt state back as `enableInterrupts` found it.
 pub fn restoreInterrupts(flags: u64) void {
     if (flags & RFLAGS_IF == 0) asm volatile ("cli");
+}
+
+/// Turn interrupts off and return the flags they were in, for
+/// `interruptsBack`: a case that counts what it allocates on its CPU
+/// (`pmm.takenHere`, `heap.statsHere`) runs so, and nothing else runs on
+/// the CPU meanwhile.
+pub fn interruptsOff() u64 {
+    return cpu.saveAndDisableInterrupts();
+}
+
+/// Put the interrupt state back as `interruptsOff` found it.
+pub fn interruptsBack(flags: u64) void {
+    cpu.restoreInterrupts(flags);
 }
 
 // ---------------------------------------------------------------------------
@@ -6903,7 +6986,8 @@ pub fn kernelTlbFlush() u32 {
 /// failing check.
 pub fn kernelThreadAddressSpace() u32 {
     if (cpu.readCr3() & ~@as(u64, 0xFFF) != vmm.loadedRoot()) return 1;
-    const pages = pmm.free_pages;
+    settle(); // (`pagesBesidePools`: nothing of an earlier case still on its way out)
+    const pages = pagesBesidePools();
     const loads = vmm.rootLoads();
     const switches = thread.switchCount();
     // `/test/fpu` gives up the CPU with `sched_yield` 300 times and is preempted
@@ -6929,7 +7013,11 @@ pub fn kernelThreadAddressSpace() u32 {
     if (loaded != 2) return 6; // into the process once, and away from it at teardown
     // The dead process's address space is gone and no longer loaded.
     if (vmm.loadedRoot() != vmm.kernel_root or cpu.readCr3() & ~@as(u64, 0xFFF) != vmm.kernel_root) return 7;
-    return if (pmm.free_pages == pages) 0 else 8;
+    // Its pages are back: counted with what the heap and the kept stacks
+    // hold, since its way back to user mode may grow the heap (`keepAhead`)
+    // and its kernel stack is kept for the next thread.
+    settle();
+    return if (pagesBesidePools() == pages) 0 else 8;
 }
 
 extern const __text_start: u8;
@@ -7685,7 +7773,8 @@ var cookie_buf: [4096]u8 = undefined;
 /// the wire) answers more SYNs with cookies and keeps nothing for them; a
 /// connection over loopback then opens through a cookie, with its window
 /// scale and SACK (carried by the timestamp), and carries data. When it
-/// is all over, the table and the heap are as before. 0, or the first
+/// is all over, the table and the stack's heap (`stack.heldBytes`: the
+/// heap's bytes in use are every user's) are as before. 0, or the first
 /// failing check.
 pub fn tcpSynCookies() u32 {
     const stack = kernel_root.kernel.net.stack;
@@ -7694,7 +7783,7 @@ pub fn tcpSynCookies() u32 {
     stack.tcp_config.fin_timeout = 2000; // (and a peer that never ends its side)
     defer stack.tcp_config = .{};
     if (!networkTcpSettled()) return 1;
-    const memory = heap.stats().bytes_in_use;
+    const memory = stack.heldBytes();
     const count = stack.tcpCount();
     const nobody = ip(192, 0, 2, 1); // (TEST-NET-1)
     const loopback = ip(127, 0, 0, 1);
@@ -7721,9 +7810,9 @@ pub fn tcpSynCookies() u32 {
     if (stack.tcpCount() != count + limit) return 3;
     if (stack.tcp_stats.cookies_sent - sent != flood - limit) return 4;
     // As many again: nothing more is kept.
-    const flooded = heap.stats().bytes_in_use;
+    const flooded = stack.heldBytes();
     for (flood..2 * flood) |i| stack.tcpInject(nobody, loopback, .{ .src_port = @intCast(1000 + i), .dst_port = port, .seq = 5, .flags = .{ .syn = true }, .window = 65535, .mss = 1460 });
-    if (stack.tcpCount() != count + limit or heap.stats().bytes_in_use != flooded) return 5;
+    if (stack.tcpCount() != count + limit or stack.heldBytes() != flooded) return 5;
     if (stack.tcp_stats.cookies_sent - sent != 2 * flood - limit) return 6;
     // An ACK with a cookie that is no cookie: answered with a reset, nothing kept.
     stack.tcpInject(nobody, loopback, .{ .src_port = 999, .dst_port = port, .seq = 1, .ack = 0x1234_5678, .flags = .{ .ack = true }, .window = 65535 });
@@ -7757,7 +7846,7 @@ pub fn tcpSynCookies() u32 {
     // The half-open ones go with the listener.
     stack.tcpUnlisten(listener);
     if (!networkTcpSettled()) return 30;
-    if (stack.tcpCount() != count or heap.stats().bytes_in_use != memory) return 31;
+    if (stack.tcpCount() != count or stack.heldBytes() != memory) return 31;
     return 0;
 }
 
@@ -7859,12 +7948,13 @@ pub fn tcpNoSelfConnect() u32 {
 
 /// The connection table's hash: connections whose ends fall in one
 /// bucket each find their own segments, also when one of them in the
-/// middle of the bucket's chain is gone.
+/// middle of the bucket's chain is gone. Then the stack's memory
+/// (`stack.heldBytes`) is as it was.
 pub fn tcpHashChains() u32 {
     const stack = kernel_root.kernel.net.stack;
     const loopback = kernel_root.kernel.net.packet.ip(127, 0, 0, 1);
     if (!networkTcpSettled()) return 1;
-    const memory = heap.stats().bytes_in_use;
+    const memory = stack.heldBytes();
     const port = stack.tcpFreePort();
     const listener = stack.tcpListen(port, 0) catch return 2;
     const result = hashChainCases(listener, port, loopback);
@@ -7872,7 +7962,7 @@ pub fn tcpHashChains() u32 {
     stack.tcpEndTimeWaits();
     if (result != 0) return result;
     if (!networkTcpSettled()) return 3;
-    if (heap.stats().bytes_in_use != memory) return 4;
+    if (stack.heldBytes() != memory) return 4;
     return 0;
 }
 
@@ -8167,14 +8257,15 @@ fn stressUdpSender() void {
 /// open and a server accepts; a connection that times out, a listener
 /// closed with connections queued, keepalive probes, TIME-WAIT running
 /// out; UDP sockets made and closed while datagrams come for them. Then
-/// nothing is left and the memory is as it was.
+/// nothing is left and the stack's memory (`stack.heldBytes`: the heap's
+/// bytes in use are every user's) is as it was.
 pub fn tcpConcurrency() u32 {
     const stack = kernel_root.kernel.net.stack;
     const ip = kernel_root.kernel.net.packet.ip;
     if (!networkTcpSettled()) return 1;
     // Warm: what the stack makes once (a CPU's loopback queue) is not
     // counted against the case.
-    const memory = heap.stats().bytes_in_use;
+    const memory = stack.heldBytes();
     const config = stack.tcp_config;
     const half_open = stack.tcp_half_open_limit;
     stack.tcp_config.time_wait = 100;
@@ -8208,7 +8299,7 @@ pub fn tcpConcurrency() u32 {
     if (failed != 0) return failed;
     if (stack.tcp_stats.cookies_taken == cookies) return 4;
     if (!networkTcpSettled()) return 5;
-    if (heap.stats().bytes_in_use != memory) return 6;
+    if (stack.heldBytes() != memory) return 6;
     return 0;
 }
 
@@ -8771,10 +8862,13 @@ pub fn pageCacheNvme() u32 {
         @memset(buf, 0);
         d.read(first * 8, pages * 8, buf) catch return 9;
         if (!isDiskPattern(buf, first * 8, 8)) return 10;
-        const reads = pagecache.stats().reads;
+        // Its own pages asked of the disk (`pagecache.askedOf`): the cache's
+        // count of reads is every object's, which the page cache's threads
+        // and a filesystem's committer move meanwhile.
+        const asked = pagecache.askedOf(o);
         @memset(buf, 0);
         _ = pagecache.read(o, first * CACHE_PAGE, buf) catch return 11;
-        if (!isDiskPattern(buf, first * 8, 8) or pagecache.stats().reads != reads) return 12;
+        if (!isDiskPattern(buf, first * 8, 8) or pagecache.askedOf(o) != asked) return 12;
         // Put back.
         _ = pagecache.write(o, first * CACHE_PAGE, saved) catch return 13;
         pagecache.sync(o) catch return 14;
