@@ -518,6 +518,14 @@ on (`helpers.enableInterrupts`), which tests of preemption, sleeping and
 interrupt state do. A helper that starts a process and wants its result
 calls `process.wait`; one that does not calls `process.release`.
 
+A TCP case over loopback that gives its client a local port of its own
+takes one below `tcp.PORT_FIRST` (32768): listeners get their ports
+from 32768-60999 (`tcpFreePort`), and a client whose local port is the
+listener's own takes its own SYN and opens onto itself, as on Linux,
+with nothing for the listener to accept. The TIME-WAIT case gave its
+client 40123 and failed so in CI (2026-12-10) when that came up as its
+listener's port, about once in 14 000 runs.
+
 ## User-mode test programs
 
 Programs in `tests/user/` run in ring 3 and test the kernel from the outside
