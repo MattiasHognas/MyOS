@@ -886,7 +886,7 @@ Next free id: FS-102
 
 ## Networking
 
-Next free id: NET-23
+Next free id: NET-24
 
 *Planned*
 
@@ -915,6 +915,18 @@ Next free id: NET-23
     before and after.
 
 *When needed*
+
+- [ ] **NET-23 A TCP connection's buffers as data comes**: every
+  connection takes two buffers of 64 KiB from the heap when it is
+  opened (`BUFFER` in `src/kernel/net/stack.zig`) and gives them back
+  when it closes, whether it carries one byte or a megabyte: 1100
+  short connections move 275 MiB through the heap. Linux takes memory
+  for a socket's queues as segments come (`sk_buff`s), and its buffer
+  sizes are limits, not what is taken. Buffers that start small and
+  grow with what is queued, or come as segments do, would cut that.
+  - *Done when*: a connection that carries a few bytes takes a few KiB
+    or less (counted in a case), and the HTTP benchmarks are measured
+    before and after.
 
 - [ ] **NET-22 `ip_local_port_range` set, and UDP's error when no port is
   left**: the range (32768-60999, `tcp.PORT_FIRST`/`PORT_LAST`) is fixed
@@ -1934,46 +1946,6 @@ Next free id: TEST-15
     the cache ...": the cache's global `file_pages` exactly +41 and
     its reads unchanged, failing if clean pages are dropped or another
     object is read meanwhile.
-
-- [ ] **TEST-13 TCP TIME-WAIT that hung in CI**: twice in two runs of
-  one build (2026-12-09, CI, "QEMU tests (ReleaseSafe)", the whole
-  suite, TCG, one CPU) the case "TCP TIME-WAIT: ended by a new SYN of
-  the same two ends, not an old one; a full table gives up the oldest"
-  did not end in 90 seconds, and the watchdog stopped the run. The case
-  is otherwise done in under a second (850 ms here, 1100 connections
-  over loopback, each wait of 5 seconds at most, a failure returned at
-  once). Here it did not hang in 9 runs of the whole suite with the
-  same source, nor in several of CI's own image (QEMU 11.1.4, and
-  11.1.3 built as CI builds it; on one core shared with a busy loop it
-  took 12.8 s and ended), nor in 40 runs of it alone. Only one timer was pending when it hung, so the
-  thread running the case was not in a wait with a time limit: it was
-  running, or waiting with none. The watchdog's report now shows where
-  the CPU was when the timer came, every kernel thread and the frames
-  it waits in, the timers by whose they are, and TCP's connections by
-  state with the loopback queues (`hangReport` in `src/main.zig`). The
-  next hang says where to look.
-  Looked at since (2026-12-09), and not the cause: every wait the case
-  and the stack make on its way (`tcpWait`, `io.Waiter.wait`,
-  `sleepTicks`) has a timer and a deadline of the clock, and every loop
-  in them looks at the clock first; spinlocks spin with interrupts off
-  (a spin there would have kept the watchdog's timer out) and panic when
-  stuck; the timer queue counts exactly (so "1 pending" is true); a new
-  SYN of the same two ends always starts above the old connection's
-  numbers (the clock part of the ISN differs by the time between them,
-  which wraps only after 137 s; timestamps are milliseconds). Not
-  reproduced here: 150 runs of the case alone with QEMU stopped and
-  continued at random (SIGSTOP, up to 3 s), 60 in a row on one core
-  shared with a busy loop (4.4 s each), the whole suite with stops. In
-  the test kernel nothing else keeps a timer (my own hang of another
-  case showed the waiting thread's alone), so the one pending was the
-  case's thread's own wait or TCP's timer. "9082 timer interrupts" by
-  tick 20904 is about what 90 s at 100 a second would give (a CPU idle
-  or running one thread alone takes about one a second): if a normal run
-  has far fewer by the case's start, two threads were ready all through
-  the hang, or a timer came at every tick (the loop below prints the
-  count at each round, to compare). A run that loops the case in CI is the next step (branch
-  `tcp-hang-repro`: the case 60 times in the whole suite, a connection
-  over 300 ms says where its time went).
 
 - [ ] **TEST-11 The `userland` scenario's apt that could not connect**:
   once (2026-12-09, Debug, KVM, two CPUs, the host under load) `apt-get

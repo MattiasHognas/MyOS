@@ -1654,6 +1654,21 @@ pub const TcpError = error{
 };
 
 const BUFFER = 64 * 1024;
+
+/// A connection's buffer, `BUFFER` bytes, taken from the heap as it is:
+/// not filled with `undefined`'s bytes on the way in and out, as
+/// `Allocator.alloc` and `free` do in a safe build. (Two such fills of
+/// 64 KiB, each way and each buffer, were most of what opening and
+/// closing a connection cost there; the heap poisons what is freed in
+/// the test kernel, where that is wanted.)
+fn allocBuffer() error{OutOfMemory}![]u8 {
+    const p = heap.allocator.rawAlloc(BUFFER, .@"16", @returnAddress()) orelse return error.OutOfMemory;
+    return p[0..BUFFER];
+}
+
+fn freeBuffer(buf: []u8) void {
+    if (buf.len != 0) heap.allocator.rawFree(buf, .@"16", @returnAddress());
+}
 /// (A closed connection keeps its slot through TIME-WAIT, a minute: a
 /// server that opens and closes many needs many; when they are all
 /// taken, the oldest TIME-WAIT nobody holds gives its slot up.)
@@ -2105,12 +2120,12 @@ fn allocConn() TcpError!*Conn {
     };
     const cn = &conns[i];
     conns_top = @max(conns_top, i + 1);
-    const rx = heap.allocator.alloc(u8, BUFFER) catch {
+    const rx = allocBuffer() catch {
         giveSlotBack(i);
         return error.OutOfMemory;
     };
-    const tx = heap.allocator.alloc(u8, BUFFER) catch {
-        heap.allocator.free(rx);
+    const tx = allocBuffer() catch {
+        freeBuffer(rx);
         giveSlotBack(i);
         return error.OutOfMemory;
     };
@@ -2161,8 +2176,8 @@ fn markDead(cn: *Conn) void {
 /// The slot of `cn`, dead and with no references, is free. With the
 /// stack's lock held.
 fn freeConn(cn: *Conn) void {
-    heap.allocator.free(cn.c.rx.buf);
-    heap.allocator.free(cn.c.tx.buf);
+    freeBuffer(cn.c.rx.buf);
+    freeBuffer(cn.c.tx.buf);
     cn.* = .{};
     giveSlotBack((@intFromPtr(cn) - @intFromPtr(&conns[0])) / @sizeOf(Conn));
 }
@@ -2290,8 +2305,8 @@ fn tcpPump(cn: *Conn) void {
     // when TIME-WAIT is over.
     const into_tw = cn.c.state == .time_wait and cn.orphan and cn.c.rx.buf.len != 0;
     if (into_tw) {
-        heap.allocator.free(cn.c.rx.buf);
-        heap.allocator.free(cn.c.tx.buf);
+        freeBuffer(cn.c.rx.buf);
+        freeBuffer(cn.c.tx.buf);
         cn.c.rx = .{ .buf = &.{} };
         cn.c.tx = .{ .buf = &.{} };
     }

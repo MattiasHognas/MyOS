@@ -205,6 +205,18 @@ A decision that is changed is changed here too, with the date and why.
 
 ## Kernel
 
+- **Freed heap memory is poisoned whole only up to two pages**
+  (2026-12-10; TEST-13). A larger block is poisoned at its two ends
+  (256 bytes each) and not checked when it is handed out again, as
+  Linux poisons what its slab caches serve (up to 8 KiB) and not the
+  larger blocks of its page allocator. So a free and an allocation
+  cost the same whatever the size, and the test kernel's time is not
+  all spent in `memset`. Chosen over poisoning everything, which cost
+  a TCP connection 256 KiB filled and read and made a test case run
+  as fast as one loop the emulator can run slowly (`docs/testing.md`).
+  Small blocks, where most use-after-free bugs are, are still
+  poisoned all through.
+
 - **Kernel stacks are 16 KiB, as Linux's**: not larger, and smaller
   is not a goal. A deep path is made shallower instead (a frame of the
   kernel's own may not exceed 2048 bytes, `scripts/check-frames.sh`; the

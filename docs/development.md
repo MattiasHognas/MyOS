@@ -126,7 +126,7 @@ Build options (they apply to the test commands too):
 | `-Dassertions` | `true`, `false` | `true` |
 | `-Dalloc-debug` | `true`, `false` (log every heap allocation) | `false` |
 | `-Dstack-usage` | `true`, `false` (measure kernel stack high-water marks) | `true` for Debug, else `false` |
-| `-Dpoison` | `true`, `false` (fill freed heap memory and pages with a pattern, and check it when heap memory is reused) | `true` for Debug, else `false` |
+| `-Dpoison` | `true`, `false` (fill freed heap memory and pages with a pattern, and check it when heap memory is reused; a heap block over 8 KiB only at its ends, `docs/testing.md`) | `true` for Debug, else `false` |
 | `-Dallow-meltdown` | `true`, `false` (boot on CPUs where user programs can read kernel memory, instead of refusing) | `false` |
 | `-Dstack-probe` | `true`, `false` (the test kernel measures the deepest path of each call: [debugging](debugging.md)) | `false` |
 | `-Dbench` | `true`, `false` (the test kernel built as a release kernel is, without poisoning and stack measuring, and with the sampling profiler, `/proc/profile`: what `tools/bench` runs) | `false` |

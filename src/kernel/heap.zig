@@ -111,8 +111,21 @@ const Cache = struct {
 /// Each CPU's, by CPU number, made on its first use.
 var caches: [percpu.MAX_CPUS]?*Cache = @splat(null);
 
-/// Header of a free chunk, stored inside the free memory itself.
-const Chunk = struct { size: usize, next: ?*Chunk };
+/// Header of a free chunk, stored inside the free memory itself. With
+/// poisoning on, the lowest bit of `size` (sizes are multiples of 16) is
+/// `RAW`: the chunk is not poison all through. Read the size with `bytes`.
+const Chunk = struct {
+    size: usize,
+    next: ?*Chunk,
+
+    fn bytes(c: *const Chunk) usize {
+        return c.size & ~RAW;
+    }
+
+    fn isRaw(c: *const Chunk) bool {
+        return c.size & RAW != 0;
+    }
+};
 
 const vtable = std.mem.Allocator.VTable{
     .alloc = alloc,
@@ -196,8 +209,41 @@ pub const poison = build_options.poison;
 /// The byte free heap memory is filled with.
 pub const POISON: u8 = 0xDD;
 
+/// A freed block up to this size is poisoned all through, and checked
+/// all through when it is handed out again: Linux's limit for what its
+/// slab caches serve (and SLUB poisons), two pages. A larger one is
+/// poisoned only for `POISON_EDGE` bytes at each end, and the chunk it
+/// goes into is `RAW`: what is cut from that chunk is not checked. So a
+/// free costs at most a fixed amount, whatever the block's size, and so
+/// does an allocation (a 64 KiB buffer of a TCP connection had 64 KiB
+/// written at its free and read at its next allocation).
+pub const POISON_ALL_MAX: usize = 2 * pmm.PAGE_SIZE;
+/// The bytes poisoned at each end of a larger freed block.
+pub const POISON_EDGE: usize = 256;
+/// `Chunk.size`'s bit for a chunk that is not poison all through.
+const RAW: usize = if (poison) 1 else 0;
+
+/// What `insertFree` does with the bytes of the range it is given.
+const Fill = enum {
+    /// Poison them, all of them up to `POISON_ALL_MAX` bytes, the ends
+    /// of a larger range (which makes its chunk raw).
+    freed,
+    /// Poison them all, whatever the size: memory new to the heap, and
+    /// whole slabs.
+    all,
+    /// They are poison already: what was cut from a chunk that was.
+    poisoned,
+    /// They are not known to be poison: what was cut from a raw chunk.
+    raw,
+};
+
+/// With poisoning on, the bytes poisoned and checked since boot: what
+/// poisoning costs, for the tests that keep it bounded.
+pub var poison_bytes: usize = 0;
+
 /// Fill `len` bytes at `addr` with the poison byte.
 fn poisonRange(addr: usize, len: usize) void {
+    _ = @atomicRmw(usize, &poison_bytes, .Add, len, .monotonic);
     @memset(@as([*]u8, @ptrFromInt(addr))[0..len], POISON);
 }
 
@@ -205,11 +251,26 @@ fn poisonRange(addr: usize, len: usize) void {
 /// still hold the poison byte after their `Chunk` header. If not, something
 /// wrote to the memory after it was freed: panic, naming the first byte.
 fn checkPoison(addr: usize, size: usize) void {
-    if (!poison or size <= @sizeOf(Chunk)) return;
+    checkPoisonIn(addr, size, @sizeOf(Chunk), size);
+}
+
+/// `checkPoison` of the bytes `from` to `to` of the block of `size` at `addr`.
+fn checkPoisonIn(addr: usize, size: usize, from: usize, to: usize) void {
+    if (!poison or to <= from) return;
+    _ = @atomicRmw(usize, &poison_bytes, .Add, to - from, .monotonic);
     const bytes = @as([*]const u8, @ptrFromInt(addr))[0..size];
-    for (bytes[@sizeOf(Chunk)..], @sizeOf(Chunk)..) |b, i| {
+    for (bytes[from..to], from..) |b, i| {
         if (b != POISON) panicFmt("heap: freed memory at 0x{x} was written to (0x{x} at offset {d} of a {d}-byte block)", .{ addr + i, b, i, size });
     }
+}
+
+/// `checkPoison` of a large block about to be handed out from a chunk
+/// that is poison all through: all of it up to `POISON_ALL_MAX` bytes,
+/// `POISON_EDGE` bytes at each end of a larger one.
+fn checkTaken(addr: usize, size: usize) void {
+    if (size <= POISON_ALL_MAX) return checkPoison(addr, size);
+    checkPoisonIn(addr, size, @sizeOf(Chunk), POISON_EDGE);
+    checkPoisonIn(addr, size, size - POISON_EDGE, size);
 }
 
 /// Return `size` bytes at `addr` to the free list, keeping it sorted by
@@ -217,9 +278,10 @@ fn checkPoison(addr: usize, size: usize) void {
 /// any free chunk. Callers must have interrupts disabled.
 ///
 /// With poisoning on, everything in a free chunk after its header holds the
-/// poison byte: the range is filled here, and so are the headers that
-/// disappear when chunks merge.
-fn insertFree(addr: usize, size: usize) void {
+/// poison byte, unless the chunk is raw: `fill` says how the range comes
+/// to (see `Fill`), and the headers that disappear when chunks merge are
+/// filled here. A chunk merged with a raw one is raw.
+fn insertFree(addr: usize, size: usize, fill: Fill) void {
     var prev: ?*Chunk = null;
     var cur = free_list;
     while (cur) |c| : (cur = c.next) {
@@ -228,20 +290,31 @@ fn insertFree(addr: usize, size: usize) void {
     }
     if (assert.enabled) checkFreeRange(addr, size, prev, cur);
 
-    if (poison) poisonRange(addr, size);
+    var raw = false;
+    if (poison) switch (fill) {
+        .all => poisonRange(addr, size),
+        .freed => if (size <= POISON_ALL_MAX) poisonRange(addr, size) else {
+            poisonRange(addr, POISON_EDGE);
+            poisonRange(addr + size - POISON_EDGE, POISON_EDGE);
+            raw = true;
+        },
+        .poisoned => {},
+        .raw => raw = true,
+    };
     const new: *Chunk = @ptrFromInt(addr);
-    new.* = .{ .size = size, .next = cur };
+    new.* = .{ .size = size | (if (raw) RAW else 0), .next = cur };
 
     if (cur) |c| { // merge with the following chunk
         if (addr + size == @intFromPtr(c)) {
-            new.size += c.size;
+            new.size += c.bytes();
+            new.size |= c.size & RAW;
             new.next = c.next;
             if (poison) poisonRange(@intFromPtr(c), @sizeOf(Chunk)); // its header is inside the chunk now
         }
     }
     if (prev) |p| { // merge with the preceding chunk
-        if (@intFromPtr(p) + p.size == addr) {
-            p.size += new.size;
+        if (@intFromPtr(p) + p.bytes() == addr) {
+            p.size = (p.size + new.bytes()) | (new.size & RAW);
             p.next = new.next;
             if (poison) poisonRange(addr, @sizeOf(Chunk));
         } else p.next = new;
@@ -256,7 +329,7 @@ noinline fn checkFreeRange(addr: usize, size: usize, prev: ?*Chunk, cur: ?*Chunk
     assert.check(.heap, addr % MIN == 0 and size % MIN == 0 and size >= MIN, "bad free range 0x{x}+{d}", .{ addr, size });
     assert.check(.heap, addr >= HEAP_START and addr + size <= heap_end, "free range 0x{x}+{d} outside the heap", .{ addr, size });
     if (cur) |c| assert.check(.heap, addr + size <= @intFromPtr(c), "free range 0x{x}+{d} overlaps a free chunk (double free?)", .{ addr, size });
-    if (prev) |p| assert.check(.heap, @intFromPtr(p) + p.size <= addr, "free range 0x{x}+{d} overlaps a free chunk (double free?)", .{ addr, size });
+    if (prev) |p| assert.check(.heap, @intFromPtr(p) + p.bytes() <= addr, "free range 0x{x}+{d} overlaps a free chunk (double free?)", .{ addr, size });
 }
 
 /// The least the heap grows by at a time.
@@ -281,7 +354,7 @@ fn grow(min_bytes: usize) bool {
     if (keeping) grown_ahead += 1 else grown_under += 1;
     heap_end += got;
     counters.bytes_mapped += got;
-    insertFree(heap_end - got, got);
+    insertFree(heap_end - got, got, .all);
     return got >= min_bytes;
 }
 
@@ -310,15 +383,19 @@ fn takeChunk(n: usize, alignment: usize) ?usize {
         }) {
             const at = @intFromPtr(c);
             const start = std.mem.alignForward(usize, at, alignment);
-            if (start + n > at + c.size) continue;
-            checkPoison(start, n); // the part about to be handed out
-            const end = at + c.size;
+            if (start + n > at + c.bytes()) continue;
+            const raw = c.isRaw();
+            if (!raw) checkTaken(start, n); // the part about to be handed out
+            const end = at + c.bytes();
             const next = c.next;
             // Take the chunk off the list, and give the parts around the
-            // block back (always multiples of 16).
+            // block back (always multiples of 16): poison still if they
+            // were, not filled again (the rest of the chunk can be most
+            // of the heap).
+            const rest: Fill = if (raw) .raw else .poisoned;
             if (prev) |p| p.next = next else free_list = next;
-            if (start > at) insertFree(at, start - at);
-            if (end > start + n) insertFree(start + n, end - start - n);
+            if (start > at) insertFree(at, start - at, rest);
+            if (end > start + n) insertFree(start + n, end - start - n, rest);
             // Cut from the end of the heap, and little is left of it.
             if (end == heap_end and end - start - n < ahead.TAIL_LOW) noteShort();
             return start;
@@ -431,7 +508,7 @@ fn pushSpare(at: usize) void {
 fn tailFree() usize {
     var last = free_list orelse return 0;
     while (last.next) |n| last = n;
-    return if (@intFromPtr(last) + last.size == heap_end) last.size else 0;
+    return if (@intFromPtr(last) + last.bytes() == heap_end) last.bytes() else 0;
 }
 
 /// Fill what is kept ahead of need up to its levels again: slabs cut for
@@ -685,7 +762,7 @@ fn release(blocks: []const usize) void {
         if (slab.free_count == 1) linkSlab(slab);
         if (slab.free_count == slab.total and partial_count[slab.class] > 1) {
             unlinkSlab(slab);
-            insertFree(@intFromPtr(slab), SLAB_SIZE);
+            insertFree(@intFromPtr(slab), SLAB_SIZE, .all);
         }
     }
 }
@@ -708,7 +785,7 @@ fn reclaim() void {
     // fit where they are.
     const held = lock.acquire();
     defer lock.release(held);
-    while (popSpare()) |at| insertFree(at, SLAB_SIZE);
+    while (popSpare()) |at| insertFree(at, SLAB_SIZE, .poisoned);
     noteShort();
 }
 
@@ -782,7 +859,7 @@ fn resize(_: *anyopaque, memory: []u8, _: std.mem.Alignment, new_len: usize, _: 
     if (new < old) {
         const held = lock.acquire();
         defer lock.release(held);
-        insertFree(@intFromPtr(memory.ptr) + new, old - new);
+        insertFree(@intFromPtr(memory.ptr) + new, old - new, .freed);
         subInUse(old - new);
     }
     return true;
@@ -804,7 +881,7 @@ fn free(_: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
     } else {
         const held = lock.acquire();
         defer lock.release(held);
-        insertFree(a, n);
+        insertFree(a, n, .freed);
     }
     _ = @atomicRmw(usize, &counters.frees, .Add, 1, .monotonic);
     subInUse(blockSize(n));
