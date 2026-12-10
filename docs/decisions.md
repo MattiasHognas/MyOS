@@ -39,6 +39,20 @@ A decision that is changed is changed here too, with the date and why.
   for the tests alone and never published), since the kernel's suite
   runs its glibc, .NET and Rust programs from the initrd, without a
   userland.
+- **Debian is a way to the desktop, not part of MyOS, and it comes off
+  whole** (2026-12-10). Debian's packages are how MyOS gets to a desktop
+  quickly: a Debian compositor first, and the programs inside it, while
+  MyOS's own compositor (DESK-20 to DESK-22) comes later. It is likely
+  temporary. Two rules follow, for every task:
+  - Nothing of MyOS's own depends on Debian: no kernel interface, boot
+    step, tool or program of MyOS's reads Debian's files or needs a
+    Debian program to work. A kernel interface is made for the program
+    that asks for it, as Linux has it, never for Debian's copy of it.
+  - `userland remove debian` takes all of it away, and MyOS starts and
+    works without it, as it did before Debian was installed: its own
+    prompt, its own programs, and (once there) its own desktop. What
+    Debian brings to the desktop (a compositor, a terminal, fonts)
+    goes with it.
 - **Linux's filesystem layout** (2026-11-26): the Filesystem Hierarchy
   Standard with a merged `/usr`, because programs have those paths
   written into them ([architecture](architecture.md)).
