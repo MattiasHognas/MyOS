@@ -1960,8 +1960,10 @@ Next free id: TEST-16
     kernel stacks ...", "memory exhaustion fails cleanly ...", "process
     exit status outlives the process ...", "per-process limits ..."
     (`chargedPages`), "recursive spawning until memory runs out":
-    free pages or stacks exact, not alone. The first PMM, VMM, ELF and
-    user-copy cases: raw `pmm.free_pages` before and after (short
+    free pages or stacks exact, not alone. The first PMM, ELF and
+    user-copy cases and the VMM ones after "address-space
+    create/destroy" (which asks its own page since 2026-12-10, after it
+    failed in CI): raw `pmm.free_pages` before and after (short
     windows; the heap's keeper or a reaped stack moves it). "kernel
     thread keeps the loaded address space": raw free pages around a
     process, whose return to user mode may grow the heap. "TCP follows
