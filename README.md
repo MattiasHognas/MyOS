@@ -13,6 +13,10 @@ requests over a TCP stack of MyOS's own and keeping its data on a
 copy-on-write filesystem of MyOS's own, on every CPU of the machine.
 Next: Linux's permissions enforced, then a Wayland desktop.
 
+**[Using MyOS](docs/using.md)** describes how to install and run MyOS:
+in an emulator or on a real machine, and Debian brought in from its
+prompt.
+
 ## What runs today
 
 | Program | |
@@ -94,27 +98,8 @@ things are as they are is in [decisions](docs/decisions.md).
 
 ## Try it
 
-A [release](https://github.com/MattiasHognas/MyOS/releases) is one
-ISO, `myos-<version>.iso`: MyOS alone, with nothing of Debian's on it.
-In QEMU, with an empty disk image and the network:
-
-```bash
-truncate -s 8G disk.img
-qemu-system-x86_64 -machine q35 -cpu max -m 1G -serial stdio \
-  -cdrom myos-<version>.iso -boot d \
-  -drive file=disk.img,if=none,id=d,format=raw -device nvme,serial=d1,drive=d \
-  -netdev user,id=n -device virtio-net-pci,netdev=n
-```
-
-1. It boots to MyOS's prompt, running from memory (it says so).
-   `myos-install` installs MyOS onto the disk, all of which is erased.
-2. Start again without `-cdrom myos-<version>.iso -boot d`: MyOS from
-   the disk, keeping what is written.
-3. `userland install debian` fetches Debian's smallest tree from
-   Debian's archive, checks every package and installs it with Debian's
-   own `dpkg`. `reboot`, and the prompt is Debian's.
-4. `apt install <package>` brings in the rest. `userland remove debian`
-   takes Debian away again.
+How to install and run a release, in an emulator or on a real machine,
+and bring Debian in, is in [Using MyOS](docs/using.md).
 
 To build it:
 
@@ -131,6 +116,9 @@ and the project layout are in [development](docs/development.md).
 dynamically linked programs of the tests; a release carries none.
 
 ## Documentation
+
+Using it:
+- [Using MyOS](docs/using.md): installing and running MyOS, in an emulator or on a real machine, and Debian brought in
 
 How it works:
 - [Architecture](docs/architecture.md): the map of the kernel, and where each part is explained
