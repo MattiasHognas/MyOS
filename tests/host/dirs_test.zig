@@ -291,6 +291,54 @@ test "held directories: a move in progress is seen by who reads a path" {
     dirs.awaitMoves();
 }
 
+/// A whole move of `/a` to `/b`, begun and ended.
+fn wholeMove() void {
+    dirs.moveBegin();
+    dirs.moved("/a", "/b");
+    dirs.moveEnd();
+}
+
+test "held directories: a whole move while a reader looks whether all was steady is seen" {
+    start();
+    defer done();
+    const d = dirs.hold("/a").?;
+    defer dirs.release(d);
+
+    // A reader read `/a` at `s` and asked its filesystem by it after the
+    // move's change; the move ends between the two looks `steady` makes.
+    // Its count was read before the texts were rewritten if it came
+    // first, and the flag after the move was over: all seemed steady,
+    // and the reader went by a path the directory no longer had.
+    const s = dirs.seen();
+    try expect(!dirs.steadyAround(s, wholeMove));
+    try expectAt(d, "/b", false);
+    try expect(dirs.steady(dirs.seen()));
+
+    // A move that begins between the two looks, with the flag seen down:
+    // its filesystem changes after the flag went up, so after what the
+    // reader asked, which was asked by the path the directory had then.
+    // Steady, as long as the texts are as they were.
+    const t = dirs.seen();
+    try expect(dirs.steadyAround(t, beginMove));
+    dirs.moveEnd();
+    // Once the texts are rewritten too (the filesystem changed
+    // meanwhile), the count says so, the move not over yet.
+    try expect(!dirs.steadyAround(t, beginAndRewrite));
+    try expect(dirs.isMoving());
+    dirs.moveEnd();
+    try expectAt(d, "/c", false);
+    try expect(!dirs.steady(t) and dirs.steady(dirs.seen()));
+}
+
+fn beginMove() void {
+    dirs.moveBegin();
+}
+
+fn beginAndRewrite() void {
+    dirs.moveBegin();
+    dirs.moved("/b", "/c");
+}
+
 test "held directories: what stat said of one is kept when it is removed" {
     start();
     defer done();

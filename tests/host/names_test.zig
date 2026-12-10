@@ -249,6 +249,34 @@ test "names: bounded, those not used lately go first" {
     try expectEqual(@as(usize, 2000), kept);
 }
 
+test "names: an insert into a full group takes another entry, never the one it puts in" {
+    var c: Cache = undefined;
+    // Two entries a group, and a chain a group: the hand goes down the
+    // one chain, newest first, and an entry put in is at its head.
+    try c.init(names.GROUPS * 2);
+    defer c.deinit();
+    try expectEqual(@as(usize, names.GROUPS), c.chains.len);
+    var name_buf: [16]u8 = undefined;
+    for (0..names.GROUPS) |t| {
+        const fresh = try std.fmt.bufPrint(&name_buf, "fresh{d}", .{t});
+        const chain = names.hashOf(c.seed, 9, fresh, false) & (c.chains.len - 1);
+        // The group full of names nobody looks up.
+        var orphans: usize = 0;
+        var i: usize = 0;
+        while (orphans < 2) : (i += 1) {
+            var buf: [24]u8 = undefined;
+            const n = try std.fmt.bufPrint(&buf, "o{d}-{d}", .{ t, i });
+            if (names.hashOf(c.seed, 5, n, false) & (c.chains.len - 1) != chain) continue;
+            _ = c.insert(5, n, false, &.{ .kind = .file }, &still, 7).?;
+            orphans += 1;
+        }
+        // The name just asked for and kept is not what goes for it.
+        _ = c.insert(9, fresh, false, &.{ .kind = .file }, &still, 7).?;
+        try expect(c.find(9, fresh, false, &.{}) != null and c.count() == 2);
+        c.clear();
+    }
+}
+
 test "names: memory short, entries go; shrink halves; clear empties" {
     var c: Cache = undefined;
     try c.init(1 << 16);

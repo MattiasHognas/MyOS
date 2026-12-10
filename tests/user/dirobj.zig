@@ -26,8 +26,8 @@
 //! copied to the writable layer, it is the same directory (`layered`).
 //!
 //! With an argument, the directory to work in (default `/tmp`). Its names
-//! are its process's, and are removed again. Exits with 0, or with the
-//! number of the first failing check.
+//! are its process's, and are removed again, after a failed check too
+//! (`fail`). Exits with 0, or with the number of the first failing check.
 
 const std = @import("std");
 
@@ -44,10 +44,67 @@ const S = abi.S;
 const CWD: u64 = @bitCast(@as(i64, abi.AT_FDCWD));
 
 fn expect(ok: bool, check: u64) void {
-    if (!ok) {
-        lib.print("dirobj: check {d} failed\n", .{check});
-        lib.exit(check);
+    if (!ok) fail(check);
+}
+
+/// The process this program started as (`main`'s), the one that cleans up.
+var main_pid: u64 = 0;
+
+/// The racers running (`racer`), 0 for none: stopped by a failed check.
+var racing: [RACERS]u64 = @splat(0);
+
+/// A failed check: said, and the process exits with its number. In the
+/// program's own process, what it made is taken away first (the racers
+/// stopped, the filesystem mounted under its directory unmounted, the
+/// directory removed with all in it), so that a run that fails leaves
+/// nothing behind for what runs after it.
+fn fail(check: u64) noreturn {
+    lib.print("dirobj: check {d} failed\n", .{check});
+    if (main_pid != 0 and lib.syscall(Sys.getpid, 0, 0, 0) == main_pid) cleanUp();
+    lib.exit(check);
+}
+
+/// What `fail` takes away; each step as far as it goes.
+fn cleanUp() void {
+    for (&racing) |*r| if (r.* != 0) {
+        _ = lib.syscall(Sys.kill, r.*, 9, 0); // SIGKILL
+        _ = waitFor(r.*);
+        r.* = 0;
+    };
+    _ = chdir("/");
+    _ = umount(at(7, "/mp"));
+    removeTree(CWD, at(7, ""), 0);
+}
+
+/// `name` from `dirfd` removed, and all in it if it is a directory,
+/// `depth` directories below the program's own.
+fn removeTree(dirfd: u64, name: [*:0]const u8, depth: usize) void {
+    if (lib.syscall(Sys.unlinkat, dirfd, @intFromPtr(name), 0) == 0 or depth > 8) return;
+    const fd = openAt(dirfd, name, O.RDONLY | O.DIRECTORY);
+    if (lib.isError(fd)) return;
+    defer _ = lib.close(fd);
+    var buf: [1024]u8 align(8) = undefined;
+    // Listed again from the start after each batch: what was listed is
+    // gone by then (a few times at most: what cannot be removed stays).
+    for (0..16) |_| {
+        _ = lib.syscall(Sys.lseek, fd, 0, 0);
+        const n = lib.syscall(Sys.getdents64, fd, @intFromPtr(&buf), buf.len);
+        if (lib.isError(n) or n == 0) break;
+        var removed = false;
+        var pos: usize = 0;
+        while (pos < n) {
+            const reclen = std.mem.readInt(u16, buf[pos + 16 ..][0..2], .little);
+            const entry: [*:0]const u8 = @ptrCast(buf[pos + 19 ..].ptr);
+            const entry_name = std.mem.span(entry);
+            if (!std.mem.eql(u8, entry_name, ".") and !std.mem.eql(u8, entry_name, "..")) {
+                removeTree(fd, entry, depth + 1);
+                removed = true;
+            }
+            pos += reclen;
+        }
+        if (!removed) break;
     }
+    _ = lib.syscall(Sys.unlinkat, dirfd, @intFromPtr(name), abi.AT_REMOVEDIR);
 }
 
 var names: [8][200:0]u8 = undefined;
@@ -323,7 +380,7 @@ fn layered(dir: [*:0]const u8, name: [*:0]const u8) void {
     const fd = openDir(dir);
     expect(!lib.isError(fd), 140);
     expect(chdir(dir) == 0, 140);
-    const before = fstat(fd) orelse lib.exit(141);
+    const before = fstat(fd) orelse fail(141);
     expect(statAt(fd, name, 0) != null and stat(name) != null, 142);
     expect(statAt(fd, "dirobj-new", 0) == null and stat("dirobj-new") == null, 143);
     const made = openAt(fd, "dirobj-new", O.WRONLY | O.CREAT);
@@ -332,9 +389,9 @@ fn layered(dir: [*:0]const u8, name: [*:0]const u8) void {
     _ = lib.close(made);
     expect(std.mem.eql(u8, contents(fd, "dirobj-new"), "new") and std.mem.eql(u8, contents(CWD, "dirobj-new"), "new"), 145);
     expect(statAt(fd, name, 0) != null and stat(name) != null, 146);
-    const after = fstat(fd) orelse lib.exit(147);
+    const after = fstat(fd) orelse fail(147);
     expect(after.ino == before.ino and after.dev == before.dev, 147);
-    expect((stat(".") orelse lib.exit(147)).ino == before.ino, 147);
+    expect((stat(".") orelse fail(147)).ino == before.ino, 147);
     expect(std.mem.indexOf(u8, listing(fd), "dirobj-new ") != null, 148);
     expect(std.mem.indexOf(u8, listing(fd), std.mem.span(name)) != null, 148);
     // Its listing, over both layers now, the same record for record
@@ -364,6 +421,7 @@ pub fn main() noreturn {
     base = std.fmt.bufPrint(&base_buf, "{s}/dirobj-{d}", .{ where, pid }) catch unreachable;
 
     expect(mkdir(at(0, "")) == 0, 2);
+    main_pid = pid; // (what is in the directory is this run's from now)
     expect(mkdir(at(0, "/a")) == 0 and mkdir(at(0, "/a/d")) == 0 and mkdir(at(0, "/a/d/sub")) == 0, 2);
     writeFile(at(0, "/a/d/f"), "data");
 
@@ -377,14 +435,14 @@ pub fn main() noreturn {
     expect(std.mem.eql(u8, getcwd(), text(0, "/a/e")), 11);
     expect(std.mem.eql(u8, contents(dfd, "f"), "data"), 12); // `openat` from the descriptor
     expect(std.mem.eql(u8, contents(CWD, "f"), "data"), 13); // and from the working directory
-    expect((statAt(dfd, "f", 0) orelse lib.exit(14)).size == 4, 14);
-    expect((stat("sub") orelse lib.exit(15)).mode & S.IFMT == S.IFDIR, 15);
+    expect((statAt(dfd, "f", 0) orelse fail(14)).size == 4, 14);
+    expect((stat("sub") orelse fail(15)).mode & S.IFMT == S.IFDIR, 15);
     expect(std.mem.eql(u8, listing(dfd), "f sub "), 16);
     expect(std.mem.eql(u8, readlink(fdPath(0, "/proc/self/fd", dfd, "")), text(0, "/a/e")), 17);
     expect(std.mem.eql(u8, readlink("/proc/self/cwd"), text(0, "/a/e")), 18);
     expect(stat(at(0, "/a/d")) == null and statErr(at(0, "/a/d/f")) == lib.err(.NOENT), 19);
-    expect((fstat(dfd) orelse lib.exit(20)).mode & S.IFMT == S.IFDIR, 20);
-    expect((fstat(dfd) orelse lib.exit(20)).ino == (stat(at(0, "/a/e")) orelse lib.exit(20)).ino, 20);
+    expect((fstat(dfd) orelse fail(20)).mode & S.IFMT == S.IFDIR, 20);
+    expect((fstat(dfd) orelse fail(20)).ino == (stat(at(0, "/a/e")) orelse fail(20)).ino, 20);
     // What is made through them is made in the directory where it is now.
     const made = openAt(dfd, "made", O.WRONLY | O.CREAT);
     expect(!lib.isError(made), 22);
@@ -425,11 +483,11 @@ pub fn main() noreturn {
     writeFile(at(0, "/b/e/sub/inner"), "in");
     var ready: [2]i32 = undefined;
     expect(lib.syscall(Sys.pipe, @intFromPtr(&ready), 0, 0) == 0, 200);
-    var racers: [RACERS]u64 = undefined;
-    for (&racers) |*r| {
-        r.* = lib.syscall(Sys.fork, 0, 0, 0);
-        if (r.* == 0) racer(dfd, @intCast(ready[1]));
-        expect(!lib.isError(r.*), 200);
+    for (&racing) |*r| {
+        const forked = lib.syscall(Sys.fork, 0, 0, 0);
+        if (forked == 0) racer(dfd, @intCast(ready[1]));
+        expect(!lib.isError(forked), 200);
+        r.* = forked;
     }
     var up: usize = 0;
     while (up < RACERS) {
@@ -447,8 +505,9 @@ pub fn main() noreturn {
         if (round % 8 == 0) _ = lib.syscall(Sys.sched_yield, 0, 0, 0);
     }
     writeFile(at(0, "/stop"), "");
-    for (racers) |r| {
-        const code = waitFor(r);
+    for (&racing) |*r| {
+        const code = waitFor(r.*);
+        r.* = 0;
         expect(code == 0, 210 + code);
     }
     _ = lib.close(@intCast(ready[0]));
@@ -460,8 +519,8 @@ pub fn main() noreturn {
     expect(mkdir(at(0, "/other")) == 0, 40);
     expect(rename(at(0, "/b/e"), at(1, "/other/e")) == 0, 41);
     expect(std.mem.eql(u8, getcwd(), text(0, "/other/e")), 42);
-    expect((stat("..") orelse lib.exit(43)).ino == (stat(at(0, "/other")) orelse lib.exit(43)).ino, 43);
-    expect((statAt(dfd, "..", 0) orelse lib.exit(44)).ino == (stat(at(0, "/other")) orelse lib.exit(44)).ino, 44);
+    expect((stat("..") orelse fail(43)).ino == (stat(at(0, "/other")) orelse fail(43)).ino, 43);
+    expect((statAt(dfd, "..", 0) orelse fail(44)).ino == (stat(at(0, "/other")) orelse fail(44)).ino, 44);
     expect(stat("../e/f") != null and statAt(dfd, "../../b/e", 0) == null, 45);
     expect(chdir("..") == 0 and std.mem.eql(u8, getcwd(), text(0, "/other")), 46);
     expect(chdir("e") == 0, 46);
@@ -470,7 +529,7 @@ pub fn main() noreturn {
     expect(mkdir(at(0, "/gone")) == 0 and chdir(at(0, "/gone")) == 0, 50);
     const gfd = openDir(".");
     expect(!lib.isError(gfd), 50);
-    const was = stat(".") orelse lib.exit(50);
+    const was = stat(".") orelse fail(50);
     expect(was.nlink != 0, 50);
     expect(rmdir(at(0, "/gone")) == 0, 51);
     expect(getcwd().len == 0 and cwd_err == lib.err(.NOENT), 52);
@@ -479,19 +538,19 @@ pub fn main() noreturn {
     expect(openAt(gfd, "x", O.WRONLY | O.CREAT) == lib.err(.NOENT), 55);
     expect(std.mem.eql(u8, listing(gfd), "<E>") and list_err == lib.err(.NOENT), 56);
     expect(std.mem.endsWith(u8, readlink("/proc/self/cwd"), "/gone (deleted)"), 57);
-    expect((fstat(gfd) orelse lib.exit(58)).mode & S.IFMT == S.IFDIR and (fstat(gfd) orelse lib.exit(58)).nlink == 0, 58);
+    expect((fstat(gfd) orelse fail(58)).mode & S.IFMT == S.IFDIR and (fstat(gfd) orelse fail(58)).nlink == 0, 58);
     // The directory itself, by ".", by the descriptor and from it: what
     // it was, with no link left, as on Linux.
-    const here = stat(".") orelse lib.exit(64);
+    const here = stat(".") orelse fail(64);
     expect(here.mode == was.mode and here.nlink == 0 and here.ino == was.ino and here.dev == was.dev, 64);
-    const by_fd = fstat(gfd) orelse lib.exit(65);
+    const by_fd = fstat(gfd) orelse fail(65);
     expect(by_fd.ino == was.ino and by_fd.dev == was.dev and by_fd.mode == was.mode, 65);
-    expect((statAt(gfd, ".", 0) orelse lib.exit(66)).nlink == 0 and statAt(gfd, ".", 0).?.ino == was.ino, 66);
+    expect((statAt(gfd, ".", 0) orelse fail(66)).nlink == 0 and statAt(gfd, ".", 0).?.ino == was.ino, 66);
     expect(lib.syscall(Sys.access, @intFromPtr("."), 0, 0) == 0, 67);
     const dot = openAt(CWD, ".", O.RDONLY | O.DIRECTORY);
     const dot_fd = openAt(gfd, ".", O.RDONLY);
     expect(!lib.isError(dot) and !lib.isError(dot_fd), 68);
-    expect((fstat(dot) orelse lib.exit(69)).nlink == 0 and fstat(dot).?.ino == was.ino and (fstat(dot_fd) orelse lib.exit(69)).ino == was.ino, 69);
+    expect((fstat(dot) orelse fail(69)).nlink == 0 and fstat(dot).?.ino == was.ino and (fstat(dot_fd) orelse fail(69)).ino == was.ino, 69);
     expect(std.mem.eql(u8, listing(dot), "<E>") and list_err == lib.err(.NOENT), 69);
     expect(std.mem.endsWith(u8, readlink(fdPath(0, "/proc/self/fd", dot, "")), "/gone (deleted)"), 69);
     expect(openAt(CWD, ".", O.WRONLY) == lib.err(.ISDIR) and openAt(dot, "x", O.WRONLY | O.CREAT) == lib.err(.NOENT), 69);
@@ -502,7 +561,7 @@ pub fn main() noreturn {
     expect(mkdir(at(0, "/gone")) == 0, 59);
     expect(openAt(gfd, "x", O.WRONLY | O.CREAT) == lib.err(.NOENT) and stat(at(0, "/gone/x")) == null, 59);
     expect(getcwd().len == 0 and std.mem.eql(u8, listing(gfd), "<E>"), 60);
-    expect((stat(".") orelse lib.exit(60)).nlink == 0 and (stat(at(0, "/gone")) orelse lib.exit(60)).nlink != 0, 60);
+    expect((stat(".") orelse fail(60)).nlink == 0 and (stat(at(0, "/gone")) orelse fail(60)).nlink != 0, 60);
     // `..` leaves it; `fchdir` goes back to it, as on Linux.
     expect(chdir("..") == 0 and std.mem.eql(u8, getcwd(), base), 61);
     expect(lib.syscall(Sys.fchdir, gfd, 0, 0) == 0 and getcwd().len == 0, 62);
@@ -516,7 +575,7 @@ pub fn main() noreturn {
     expect(!lib.isError(t1) and !lib.isError(t2), 70);
     expect(rename(at(0, "/t1"), at(1, "/t2")) == 0, 71);
     expect(std.mem.eql(u8, listing(t2), "<E>") and list_err == lib.err(.NOENT), 72);
-    expect((fstat(t2) orelse lib.exit(72)).nlink == 0 and (fstat(t1) orelse lib.exit(72)).nlink != 0, 72);
+    expect((fstat(t2) orelse fail(72)).nlink == 0 and (fstat(t1) orelse fail(72)).nlink != 0, 72);
     expect(std.mem.eql(u8, listing(t1), "") and std.mem.eql(u8, readlink(fdPath(0, "/proc/self/fd", t1, "")), text(0, "/t2")), 73);
     _ = lib.close(t1);
     _ = lib.close(t2);
@@ -529,8 +588,8 @@ pub fn main() noreturn {
     const w: u64 = @intCast(fds[1]);
     expect(lib.syscall(Sys.write, w, @intFromPtr("x"), 1) == 1, 80);
     expect(std.mem.startsWith(u8, readlink(fdPath(0, "/proc/self/fd", r, "")), "pipe:["), 81);
-    expect((statAt(CWD, fdPath(0, "/proc/self/fd", r, ""), abi.AT_SYMLINK_NOFOLLOW) orelse lib.exit(82)).mode & S.IFMT == S.IFLNK, 82);
-    expect((stat(fdPath(0, "/proc/self/fd", r, "")) orelse lib.exit(83)).mode & S.IFMT == S.IFIFO, 83);
+    expect((statAt(CWD, fdPath(0, "/proc/self/fd", r, ""), abi.AT_SYMLINK_NOFOLLOW) orelse fail(82)).mode & S.IFMT == S.IFLNK, 82);
+    expect((stat(fdPath(0, "/proc/self/fd", r, "")) orelse fail(83)).mode & S.IFMT == S.IFIFO, 83);
     expect(lib.syscall(Sys.access, @intFromPtr(fdPath(0, "/proc/self/fd", r, "")), 4, 0) == 0, 84);
     const again = openAt(CWD, fdPath(0, "/proc/self/fd", r, ""), O.RDONLY);
     expect(!lib.isError(again), 85);
@@ -558,7 +617,7 @@ pub fn main() noreturn {
     expect(!lib.isError(kept_again), 92);
     expect(std.mem.eql(u8, readSome(kept_again), "keep"), 92);
     expect(readSome(kept).len == 0, 93); // (the first stands at its end still)
-    expect((stat(fdPath(0, "/proc/self/fd", kept, "")) orelse lib.exit(94)).size == 4, 94);
+    expect((stat(fdPath(0, "/proc/self/fd", kept, "")) orelse fail(94)).size == 4, 94);
     // Opened for writing so, what is written is the same file's.
     const kept_write = openAt(CWD, fdPath(0, "/proc/self/fd", kept, ""), O.WRONLY | O.APPEND);
     expect(!lib.isError(kept_write), 95);
@@ -593,11 +652,11 @@ pub fn main() noreturn {
     const cwd_fd = openDir("/proc/self/cwd");
     expect(!lib.isError(cwd_fd), 115);
     expect(std.mem.eql(u8, listing(cwd_fd), "f sub ") and std.mem.eql(u8, contents(CWD, "/proc/self/cwd/f"), "data"), 115);
-    expect((stat("/proc/self/cwd") orelse lib.exit(116)).ino == (fstat(dfd) orelse lib.exit(116)).ino, 116);
+    expect((stat("/proc/self/cwd") orelse fail(116)).ino == (fstat(dfd) orelse fail(116)).ino, 116);
     _ = lib.close(cwd_fd);
-    expect(std.mem.eql(u8, readlink("/proc/self/root"), "/") and (stat("/proc/self/root") orelse lib.exit(117)).ino == (stat("/") orelse lib.exit(117)).ino, 117);
+    expect(std.mem.eql(u8, readlink("/proc/self/root"), "/") and (stat("/proc/self/root") orelse fail(117)).ino == (stat("/") orelse fail(117)).ino, 117);
     // The standard streams by their names in `/dev`: what they are open on.
-    expect((stat("/dev/stdout") orelse lib.exit(118)).mode & S.IFMT == (fstat(1) orelse lib.exit(118)).mode & S.IFMT, 118);
+    expect((stat("/dev/stdout") orelse fail(118)).mode & S.IFMT == (fstat(1) orelse fail(118)).mode & S.IFMT, 118);
     const out = openAt(CWD, "/dev/stdout", O.WRONLY);
     expect(!lib.isError(out), 119);
     _ = lib.close(out);
