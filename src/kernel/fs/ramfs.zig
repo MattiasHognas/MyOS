@@ -47,6 +47,14 @@ pub const Kind = enum { file, directory, fifo, symlink };
 /// What a path names: the kind, and for a file its size.
 pub const Info = struct { kind: Kind, size: u64 };
 
+/// `mode` without the set-user-ID bit and, where the group may run it,
+/// the set-group-ID bit (`vfs.withoutSetid`; this file stands alone).
+pub fn withoutSetid(mode: u16) u16 {
+    var kill: u16 = mode & 0o4000;
+    if (mode & 0o2010 == 0o2010) kill |= 0o2000;
+    return mode & ~kill;
+}
+
 /// A filesystem in memory: a list of entries by path, files' data in
 /// blocks that `Blocks` hands out.
 pub fn RamFs(comptime Blocks: type) type {
@@ -354,16 +362,21 @@ pub fn RamFs(comptime Blocks: type) type {
         }
 
         /// Give what `path` names the owner `uid` and group `gid` (null:
-        /// unchanged), `chown`. A symbolic link's own (`lchown`) too.
-        pub fn setOwner(self: *Self, path: []const u8, uid: ?u32, gid: ?u32) Error!void {
+        /// unchanged), `chown`. A symbolic link's own (`lchown`) too. With
+        /// `clear_setid`, the set-user-ID bit and the set-group-ID bit
+        /// (with the group's execute bit) of what is not a directory are
+        /// cleared in the same change, as `chown` does on Linux.
+        pub fn setOwner(self: *Self, path: []const u8, uid: ?u32, gid: ?u32, clear_setid: bool) Error!void {
             if (path.len == 1) return error.Invalid;
             const e = &self.entries.items[self.find(path) orelse return error.NotFound];
             if (e.file) |f| {
                 if (uid) |u| f.uid = u;
                 if (gid) |g| f.gid = g;
+                if (clear_setid) f.mode = withoutSetid(f.mode);
             } else {
                 if (uid) |u| e.uid = u;
                 if (gid) |g| e.gid = g;
+                if (clear_setid and e.fifo != 0) e.mode = withoutSetid(e.mode);
             }
         }
 

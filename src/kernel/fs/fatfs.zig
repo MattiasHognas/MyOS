@@ -163,6 +163,11 @@ pub fn mount(device: []const u8, path: []const u8, read_only: bool) MountError!v
     return blockfs.mount(device, path, read_only, open, fsOf);
 }
 
+/// `mount` with the mount's `flags` (`mount`'s `MS_NOSUID`).
+pub fn mountWith(device: []const u8, path: []const u8, read_only: bool, flags: vfs.MountFlags) MountError!void {
+    return blockfs.mountWith(device, path, read_only, flags, open, fsOf);
+}
+
 /// `mount` of a device that need not be in the registry (a test's), which
 /// stays where it is while it is mounted.
 pub fn mountDevice(dev: *const blk.Device, path: []const u8, read_only: bool) MountError!void {
@@ -840,7 +845,7 @@ fn link(_: *anyopaque, _: *const vfs.Name, _: *const vfs.Name) vfs.ChangeError!v
     return error.NotPermitted;
 }
 
-fn setOwner(_: *anyopaque, _: *const vfs.Name, uid: ?u32, gid: ?u32) vfs.ChangeError!void {
+fn setOwner(_: *anyopaque, _: *const vfs.Name, uid: ?u32, gid: ?u32, _: bool) vfs.ChangeError!void {
     return if ((uid orelse 0) == 0 and (gid orelse 0) == 0) {} else error.NotPermitted;
 }
 
@@ -1544,7 +1549,7 @@ fn setNodeMode(node: *const vfs.Node, mode: u16) vfs.Error!void {
     noteChange(v);
 }
 
-fn setNodeOwner(_: *const vfs.Node, uid: ?u32, gid: ?u32) vfs.Error!void {
+fn setNodeOwner(_: *const vfs.Node, uid: ?u32, gid: ?u32, _: bool) vfs.Error!void {
     return if ((uid orelse 0) == 0 and (gid orelse 0) == 0) {} else error.NotPermitted;
 }
 

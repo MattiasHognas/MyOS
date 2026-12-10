@@ -164,6 +164,10 @@ pub const Attr = struct {
     gid: ?u32 = null,
     atime: ?Time = null,
     mtime: ?Time = null,
+    /// `chown`'s clearing, in the same change as `uid` and `gid`: the
+    /// set-user-ID bit, and the set-group-ID bit with the group's execute
+    /// bit, of what is not a directory (Linux's `chown_common`).
+    clear_setid: bool = false,
 };
 
 /// Who tells the volume which files are open: a file whose last name goes
@@ -1725,6 +1729,11 @@ pub const Volume = struct {
         if (a.mode) |m| i.mode = (i.mode & format.S_IFMT) | (m & format.PERM_MASK);
         if (a.uid) |u| i.uid = u;
         if (a.gid) |g| i.gid = g;
+        if (a.clear_setid and i.mode & format.S_IFMT != format.S_IFDIR) {
+            var kill: u32 = i.mode & 0o4000;
+            if (i.mode & 0o2010 == 0o2010) kill |= 0o2000;
+            i.mode &= ~kill;
+        }
         if (a.atime) |t| {
             if (t.nsec >= std.time.ns_per_s) return error.Invalid;
             i.atime = t;

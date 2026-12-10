@@ -1389,6 +1389,7 @@ fn sysPipe(fds_ptr: u64, flags: u64) u64 {
 /// each other: the end is looked at and written to in two steps.
 fn fileWrite(of: *OpenFile, ptr: u64, len: u64, at: ?u64) u64 {
     if (!user_range.valid(ptr, len)) return err(.FAULT);
+    if (len != 0) if (removePrivs(&of.node)) |e| return e;
     var offset = at orelse blk: {
         if (of.append) break :blk vfs.sizeOf(&of.node);
         break :blk open_file.getOffset(of);
@@ -1420,6 +1421,38 @@ fn fileWrite(of: *OpenFile, ptr: u64, len: u64, at: ?u64) u64 {
     return if (done == 0) failure orelse 0 else done;
 }
 
+/// Before a write to or truncation of the regular file of `node` by the
+/// calling thread: its set-user-ID bit, and its set-group-ID bit where
+/// the group may run it, cleared unless the thread has `CAP_FSETID`
+/// (Linux's `file_remove_privs`, `cred.privsRemovedByWrite`). Null, or
+/// the error the change met (the write is not made then, as on Linux).
+fn removePrivs(node: *const vfs.Node) ?u64 {
+    const mode = vfs.modeOfNode(node) orelse return null;
+    const kill = kcred.privsRemovedByWrite(&thread.current().cred, mode);
+    if (kill == 0) return null;
+    vfs.setNodeMode(node, @intCast(mode & ~kill)) catch |e| return vfsError(e);
+    return null;
+}
+
+/// `removePrivs` of the file at `path` (as walked, `walked`), for a
+/// truncation by path.
+fn removePrivsAt(path: []const u8, walked: ?*const vfs.Walked) ?u64 {
+    const m = fileMetaAt(path, walked) orelse return null;
+    const kill = kcred.privsRemovedByWrite(&thread.current().cred, m.mode);
+    if (kill == 0) return null;
+    vfs.setModeWalked(path, walked, @intCast(m.mode & ~kill)) catch |e| return changeError(e);
+    return null;
+}
+
+/// The mode, owner and times of the file at `path` (as walked, `walked`),
+/// by its node (a filesystem in memory says a file's by its node alone);
+/// null where they are not kept.
+fn fileMetaAt(path: []const u8, walked: ?*const vfs.Walked) ?vfs.Meta {
+    const node = (if (walked) |w| vfs.lookupWalked(path, w) else vfs.lookup(path)) orelse return null;
+    defer vfs.release(&node);
+    return vfs.metaOf(&node);
+}
+
 /// `pwrite64`: `write` to a file at `offset`, leaving the descriptor's
 /// own offset alone. `ESPIPE` for what has no offsets, `EBADF` if it is
 /// not open for writing.
@@ -1441,6 +1474,7 @@ fn sysFtruncate(fd: u64, length: u64) u64 {
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
     if (of.kind != .file or !of.writable or length > std.math.maxInt(i64)) return err(.INVAL);
+    if (removePrivs(&of.node)) |e| return e;
     vfs.truncate(&of.node, length) catch |e| return vfsError(e);
     if (of.path.len != 0) kinotify.notify(of.path, kinotify.IN.MODIFY, 0, false);
     return 0;
@@ -1604,6 +1638,7 @@ fn truncateTry(path_ptr: u64, length: u64, by_path: bool) u64 {
         else => return err(.INVAL),
     }
     // (A file of the image: copied to the state first.)
+    if (removePrivsAt(given.text, answerOf(&given, by_path))) |e| return e;
     vfs.truncateWalked(given.text, answerOf(&given, by_path), length) catch |e| return changeError(e);
     kinotify.notify(given.text, kinotify.IN.MODIFY, 0, false);
     return 0;
@@ -1795,7 +1830,13 @@ fn chmodTry(dirfd: u64, path_ptr: u64, mode: u64, no_follow: bool, by_path: bool
 /// is), kept where its filesystem keeps them (`/tmp`; `EROFS` elsewhere).
 /// As on Linux: an effective user 0 may give any; another may give its
 /// own file to a group it is in, and nothing else (`EPERM`). Links are
-/// followed but by `lchown` and `AT_SYMLINK_NOFOLLOW`.
+/// followed but by `lchown` and `AT_SYMLINK_NOFOLLOW`. Of what is not a
+/// directory (a file, a device node, a FIFO, a socket), the set-user-ID
+/// bit and the set-group-ID bit (where the group may run it) are cleared,
+/// whoever makes the call (`vfs.withoutSetid`, Linux's `chown_common`),
+/// in the same change as the owner (`vfs.Fs.set_owner`, as Linux's
+/// `notify_change` with `ATTR_UID` and `ATTR_KILL_SUID` together): an
+/// `execve` never finds the new owner with the bits still set.
 fn sysChown(dirfd: u64, path_ptr: u64, uid: u64, gid: u64, flags: u64, follow: bool) u64 {
     if (flags & ~@as(u64, abi.AT_SYMLINK_NOFOLLOW | abi.AT_EMPTY_PATH) != 0) return err(.INVAL);
     if (flags & abi.AT_EMPTY_PATH != 0) {
@@ -1820,7 +1861,7 @@ fn chownTry(dirfd: u64, path_ptr: u64, uid: u64, gid: u64, no_follow: bool, by_p
     if (!vfs.isWritableWalked(given.text, w)) return err(.ROFS);
     const now = vfs.ownerOfWalked(given.text, w) orelse return err(.ROFS);
     const change = ownerChange(now, uid, gid) orelse return err(.PERM);
-    vfs.setOwnerWalked(given.text, w, change[0], change[1]) catch |e| return changeError(e);
+    vfs.setOwnerWalked(given.text, w, change[0], change[1], what != .directory) catch |e| return changeError(e);
     kinotify.notify(given.text, kinotify.IN.ATTRIB, 0, what == .directory);
     return 0;
 }
@@ -1834,7 +1875,7 @@ fn sysFchown(fd: u64, uid: u64, gid: u64) u64 {
             if (of.generated != null or of.node.ops.set_owner == null) return err(.ROFS);
             const m = vfs.metaOf(&of.node) orelse return err(.ROFS);
             const change = ownerChange(.{ m.uid, m.gid }, uid, gid) orelse return err(.PERM);
-            vfs.setNodeOwner(&of.node, change[0], change[1]) catch |e| return vfsError(e);
+            vfs.setNodeOwner(&of.node, change[0], change[1], true) catch |e| return vfsError(e);
             return 0;
         },
         .directory => {
@@ -1854,11 +1895,17 @@ fn sysFchown(fd: u64, uid: u64, gid: u64) u64 {
 /// What a `chown` of something owned by `now` (user, group) to `uid` and
 /// `gid` (`-1`: as it is) sets, or null if the caller may not: Linux's
 /// rule (`cred.chown`), by the calling thread's filesystem user and its
-/// groups.
+/// groups; and a user or group other than the one it has only where the
+/// caller's view lists it (`view.allowsOwner`): a process bound to its
+/// users cannot make files that look like another's, `CAP_CHOWN` or not.
 fn ownerChange(now: [2]u32, uid: u64, gid: u64) ?[2]?u32 {
     const me = thread.current();
     const groups: []const u32 = if (me.groups) |g| g.ids else &.{};
-    return kcred.chown(&me.cred, groups, now, @truncate(uid), @truncate(gid)) catch null;
+    const change = kcred.chown(&me.cred, groups, now, @truncate(uid), @truncate(gid)) catch return null;
+    const new_uid: ?u32 = if (change[0]) |u| (if (u != now[0]) u else null) else null;
+    const new_gid: ?u32 = if (change[1]) |g| (if (g != now[1]) g else null) else null;
+    if (!proc.viewAllowsOwner(new_uid, new_gid)) return null;
+    return change;
 }
 
 /// Give what `path` (just made) the calling thread's filesystem user and
@@ -2664,6 +2711,10 @@ noinline fn reopen(of: *OpenFile, fd: u64, flags: u64, opened: *OpenFile) ?u64 {
             opened.writable = writes;
             opened.append = flags & abi.O.APPEND != 0;
             if (flags & abi.O.TRUNC != 0 and writes) {
+                if (removePrivs(&opened.node)) |e| {
+                    vfs.release(&opened.node);
+                    return e;
+                }
                 vfs.truncate(&opened.node, 0) catch |e| {
                     vfs.release(&opened.node);
                     return vfsError(e);
@@ -2985,6 +3036,10 @@ noinline fn openFile(path: []const u8, walked: ?*const vfs.Walked, flags: u64, o
     opened.writable = access != abi.O.RDONLY;
     opened.append = flags & abi.O.APPEND != 0;
     if (flags & abi.O.TRUNC != 0 and opened.writable) {
+        if (removePrivs(&opened.node)) |e| {
+            vfs.release(&opened.node);
+            return e;
+        }
         vfs.truncate(&opened.node, 0) catch |e| {
             vfs.release(&opened.node);
             return vfsError(e);
@@ -3592,6 +3647,7 @@ fn sysFallocate(fd: u64, mode: u64, offset: u64, len: u64) u64 {
     if (len == 0 or offset > std.math.maxInt(i64) or len > std.math.maxInt(i64)) return err(.INVAL);
     if (mode & ~@as(u64, KEEP_SIZE) != 0) return err(.OPNOTSUPP);
     const end = std.math.add(u64, offset, len) catch return err(.FBIG);
+    if (removePrivs(&of.node)) |e| return e;
     if (mode & KEEP_SIZE != 0) return 0;
     if (end > vfs.sizeOf(&of.node)) vfs.truncate(&of.node, end) catch |e| return vfsError(e);
     return 0;
@@ -3696,6 +3752,7 @@ fn writeKernel(of: *OpenFile, data: []const u8, at: ?u64) u64 {
     switch (of.kind) {
         .file => {
             if (!of.writable) return err(.BADF);
+            if (data.len != 0) if (removePrivs(&of.node)) |e| return e;
             const offset = at orelse if (of.append) vfs.sizeOf(&of.node) else open_file.getOffset(of);
             const n = vfs.write(&of.node, offset, data) catch |e| return vfsError(e);
             if (at == null) open_file.setOffset(of, offset + n);
@@ -3814,6 +3871,7 @@ fn sysCopyFileRange(in_fd: u64, off_in_ptr: u64, out_fd: u64, off_out_ptr: u64, 
     var off_out: u64 = if (off_out_ptr != 0) fromUser(u64, off_out_ptr) orelse return err(.FAULT) else open_file.getOffset(out);
     const total = @min(len, abi.MAX_RW_COUNT);
     if (in.node.ctx == out.node.ctx and in.node.ops == out.node.ops and off_in < off_out + total and off_out < off_in + total) return err(.INVAL);
+    if (total != 0) if (removePrivs(&out.node)) |e| return e;
     var chunk: [CHUNK]u8 = undefined;
     var done: u64 = 0;
     while (done < total) {
@@ -8736,7 +8794,9 @@ fn sysSetgroups(size_arg: u64, list: u64) u64 {
 /// (`fs/proc.zig`), `/sys` and `/sys/fs/cgroup` (`fs/sysfs.zig`) there
 /// too, their source not looked at. Another type is `ENODEV`;
 /// `MS_RDONLY` is needed for EROFS (`EROFS` without it: it cannot be
-/// written), and a flag beyond those that ask for no more than that is
+/// written); `MS_NOSUID` is kept with the mount (the set-user-ID and
+/// set-group-ID bits of its files count for nothing at `execve`, and
+/// `/proc/mounts` says `nosuid`), and a flag beyond those that ask for no more than that is
 /// `EINVAL` (no remount, bind or move); `data` (the options) is not
 /// looked at. Only for user 0 seeing the whole filesystem (`EPERM`; Linux
 /// needs `CAP_SYS_ADMIN`): mounts are seen by every process, so one in a
@@ -8778,8 +8838,11 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
         .none => return missing(target.text),
         else => return err(.NOTDIR),
     }
-    if (device) |d| return mountAs(kind, d.name, target.text, read_only);
-    devtmpfs.mountAt(target.text, kernelFs(kind)) catch |e| return switch (e) {
+    // `MS_NOSUID` is kept with the mount (`vfs.nosuidAt`); the other
+    // flags taken change nothing.
+    const mount_flags: vfs.MountFlags = .{ .nosuid = bits & abi.MS.NOSUID != 0 };
+    if (device) |d| return mountAs(kind, d.name, target.text, read_only, mount_flags);
+    devtmpfs.mountAt(target.text, kernelFs(kind), mount_flags) catch |e| return switch (e) {
         error.OutOfMemory => err(.NOMEM),
         error.TooManyMounts => err(.NOSPC),
         error.Busy => err(.BUSY),
@@ -8823,11 +8886,11 @@ noinline fn mountSource(source_ptr: u64, out: *?*const blk_device.Device) ?u64 {
 /// The rest of `mount`: the filesystem's own. Not inlined: the volume is
 /// read below it, deep on the kernel stack, and `sysMount`'s frame holds
 /// the path and the names.
-noinline fn mountAs(kind: MountType, device: []const u8, target: []const u8, read_only: bool) u64 {
+noinline fn mountAs(kind: MountType, device: []const u8, target: []const u8, read_only: bool, flags: vfs.MountFlags) u64 {
     const mounted = switch (kind) {
-        .vfat => fatfs.mount(device, target, read_only),
-        .erofs => erofsfs.mount(device, target),
-        .myfs => myfsfs.mount(device, target, read_only),
+        .vfat => fatfs.mountWith(device, target, read_only, flags),
+        .erofs => erofsfs.mountWith(device, target, flags),
+        .myfs => myfsfs.mountWith(device, target, read_only, flags),
         .devtmpfs, .devpts, .proc, .sysfs, .cgroup2 => unreachable, // (`devtmpfs.mountAt`)
     };
     mounted catch |e| return switch (e) {

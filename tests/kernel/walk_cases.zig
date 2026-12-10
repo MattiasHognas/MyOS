@@ -695,7 +695,7 @@ pub fn fullTable() u32 {
     // what it took.
     const devtmpfs = kernel_root.kernel.fs.devtmpfs;
     if (vfs.mount(Station.BASE ++ "-over", Station.fs(0))) |_| return 4 else |e| if (e != error.TooManyMounts) return 4;
-    if (devtmpfs.mountAt(Station.BASE ++ "-over", devtmpfs.get())) |_| return 5 else |e| if (e != error.TooManyMounts) return 5;
+    if (devtmpfs.mountAt(Station.BASE ++ "-over", devtmpfs.get(), .{})) |_| return 5 else |e| if (e != error.TooManyMounts) return 5;
     if (vfs.isMountPoint(Station.BASE ++ "-over")) return 5;
 
     const walked = fullTableWalked(n);

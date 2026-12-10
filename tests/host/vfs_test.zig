@@ -589,6 +589,45 @@ test "VFS: a device number for each mount, on what it hands out, and the mounts 
     try std.testing.expectEqualStrings("1<0 / tarfs 32 ro;3<1 /tmp tmpfs 34 ro;2<3 /tmp/deep none 33 ro;", lines.text.items);
 }
 
+/// For the test below: a reader of the table of mounts that stays in it
+/// a moment, holding every mount (`eachMount`).
+const SlowReader = struct {
+    inside: std.atomic.Value(bool) = .init(false),
+
+    fn add(r: *SlowReader, _: *const vfs.MountLine) error{OutOfMemory}!void {
+        if (r.inside.load(.acquire)) return;
+        r.inside.store(true, .release);
+        // (A tenth of what `unmount` waits, `UNMOUNT_SPINS`.)
+        for (0..1 << 17) |_| std.atomic.spinLoopHint();
+    }
+
+    fn run(r: *SlowReader) void {
+        vfs.eachMount(r, add) catch {};
+    }
+};
+
+test "VFS: an unmount while another thread reads the table of mounts waits for the reading, and is not Busy; one from a call inside the mount is" {
+    vfs.unmountAll();
+    defer vfs.unmountAll();
+    var root: ListFs = .{ .files = &.{"/mnt/under"} };
+    var usb: BusyFs = .{ .list = .{ .files = &.{"/README"} }, .at = "/mnt" };
+    vfs.mountRoot(root.fs());
+    try vfs.mount("/mnt", usb.fs());
+    var reader: SlowReader = .{};
+    const t = try std.Thread.spawn(.{}, SlowReader.run, .{&reader});
+    while (!reader.inside.load(.acquire)) std.atomic.spinLoopHint();
+    // The reader holds /mnt now, for a moment: waited for.
+    const got = try vfs.unmount("/mnt");
+    t.join();
+    try std.testing.expectEqual(@as(*anyopaque, &usb), got.ctx);
+    try std.testing.expect(exists("/mnt/under"));
+    // A call that stays inside (the unmount made from its own lookup)
+    // is never waited out.
+    try vfs.mount("/mnt", usb.fs());
+    try std.testing.expect(exists("/mnt/README"));
+    try std.testing.expectError(error.Busy, usb.inside.?);
+}
+
 test "VFS: mount points with one key in the table's index are told apart, in a table filled to its last slot" {
     vfs.unmountAll();
     defer vfs.unmountAll();

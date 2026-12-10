@@ -23,7 +23,7 @@ needed*.
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-106, FS-54, FS-56, FS-57)
-- Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-22, NET-25)
+- Linux's credentials, whole and enforced (VIEW-9, VIEW-22, VIEW-23, VIEW-24, NET-25)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
 - The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17, PROG-5)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
@@ -1063,7 +1063,7 @@ Next free id: MEM-9
 
 ## Views, rights and profiles
 
-Next free id: VIEW-23
+Next free id: VIEW-25
 
 Two layers, kept apart (decided 2026-12-08,
 [decisions](decisions.md#after-010)). What Linux's programs can see of
@@ -1133,7 +1133,8 @@ Linux) or the view's (said in one place).
   namespace is a process's on Linux: each entry a filesystem (or a
   directory of one, for a bind), the place it is shown, and its flags
   (`MS_RDONLY`, `MS_NOSUID`, `MS_NODEV`, `MS_NOEXEC`, looked at by the
-  walk, `execve` and `open`); as many entries as memory allows; the
+  walk, `execve` and `open`; `MS_NOSUID` is kept with each mount of the
+  machine's table already, `vfs.MountFlags`, since VIEW-16); as many entries as memory allows; the
   filesystem in memory, `/proc` and `/dev` mounted into it by
   `mount`; `mount` and `umount2` on the caller's table;
   `/proc/self/mountinfo` and `/proc/mounts` saying it. A view made from
@@ -1192,18 +1193,6 @@ Linux) or the view's (said in one place).
   rule stays until the profiles, which settle it.
   - *Needs* VIEW-1. *Done when*: the rule chosen is written in
     [decisions](decisions.md) and the network cases test it both ways.
-- [ ] **VIEW-7 `chown` to a user or group a view does not list**: allowed today
-  (giving a file away takes no identity, and permissions are not
-  enforced). Decided 2026-12-07 with VIEW-9: `EPERM` once permissions
-  are enforced, so a bound server cannot make files that look like
-  another user's.
-  - Decided 2026-12-08: whether a view's list of users and groups
-    (`viewids.zig`) stays at all is decided with VIEW-9: Linux's own
-    rule then says who may take which identity and give a file to
-    whom, and the list is kept only if it refuses something a profile
-    needs refused.
-  - *Needs* VIEW-9. *Done when*: a case shows the `EPERM`, or the list
-    is gone and Linux's rule is what the case shows.
 - [ ] **VIEW-8 Who may install**: `apt` and `dpkg` change the whole
   system and the person at the desktop is not user 0.
   - Decided 2026-12-07: the system's tree is kept from a person's
@@ -1218,7 +1207,7 @@ Linux) or the view's (said in one place).
     command and what it starts, and nothing of another person's), and
     how the person is asked where the view, not the password, is what
     stands in the way.
-  - *Needs* VIEW-1, VIEW-9, VIEW-16, PROG-1. *Done when*: a person who
+  - *Needs* VIEW-1, VIEW-9, PROG-1. *Done when*: a person who
     is not user 0 cannot run `apt install` as they are, can with
     Debian's `sudo`, and a program they run cannot do so without them.
 - [ ] **VIEW-9 Permissions enforced between processes**: a file's owner,
@@ -1264,35 +1253,44 @@ Linux) or the view's (said in one place).
        (`mem`, `environ`, `maps`, `fd`) by it and `dumpable`.
     5. FAT32's owner and modes from the mount's `uid=`, `gid=` and
        `umask=`, as Linux's `vfat`.
-- [ ] **VIEW-16 Set-user-ID and set-group-ID programs**: `execve` of a
-  file with the bit takes the file's owner or group as the effective
-  and saved one, as Linux: not under a mount with `MS_NOSUID` (VIEW-5),
-  not with `no_new_privs` (`cred.exec`), not for a script; `AT_SECURE` in
-  the auxiliary vector, so the C library drops `LD_PRELOAD` and its
-  like; the bits cleared by a write and by `chown` as Linux clears
-  them; a process that changed identity not signalled or read through
-  `/proc` by who it was.
-  - Decided 2026-12-08: built (it was "MyOS has no setuid programs").
-    Debian's `sudo`, `su`, `pkexec`, D-Bus's launch helper and
-    `unix_chkpwd`, which screen lockers ask for the password, are such
-    programs, and a tree `apt` keeps cannot have them replaced. The
-    view of the process is not widened by it: user 0 inside a view is
-    user 0 of that view.
-  - *Needs* VIEW-9. *Done when*: Debian's `su` and `sudo` change
-    identity for a person who may and refuse one who may not, a
-    set-user-ID program under a `nosuid` mount runs as its caller, and
-    LTP's cases for these bits that fit pass.
-- [ ] **VIEW-20 `su` and `sudo` back to user 0 in the `userland`
-  scenario**: the scenario's boot into the installed Debian has user 0
-  become `nobody` through Debian's `su` (session-userland-debian.txt),
-  and checks that `nobody` cannot get user 0 back with `setpriv` or
-  `su`. What it does not do yet: `sudo` is not in the packages the
-  scenario installs (tools/archive/names.txt), and no one goes back to
-  user 0 the way a person does, through a set-user-ID `su` or `sudo`
-  with a password or a `sudoers` line.
-  - *Needs* VIEW-16. *Done when*: the scenario installs `sudo`, makes a
-    user who may use it and one who may not, and shows the first get
-    user 0 through `sudo` and `su` and the second refused by both.
+- [ ] **VIEW-20 `sudo` in the `userland` scenario**: the scenario's
+  boot into the installed Debian shows Debian's set-user-ID `su` (VIEW-16,
+  session-userland-apt.txt): a user who is not user 0 becomes user 0
+  and another user with their passwords and is refused with a wrong
+  one. What it does not do yet: `sudo` is not in the packages the
+  scenario installs (tools/archive/names.txt), so no one gets user 0
+  through a `sudoers` line.
+  - *Done when*: the scenario installs `sudo` (a change of the archive),
+    makes a user who may use it and one who may not, and shows the
+    first get user 0 through `sudo` and the second refused.
+- [ ] **VIEW-23 LTP's cases for the set-user-ID and set-group-ID bits**:
+  VIEW-16 built them as Linux's (`execve`, `MS_NOSUID`, the bits cleared
+  by a write, a truncation and `chown`) and tests them against a model
+  written from execve(2), capabilities(7) and inode(7) and from ring 3
+  (`/test/setid`); LTP's own cases of them have not been run on MyOS.
+  - *Done when*: LTP's cases for these bits that fit (of `execve`,
+    `chown`, `fchown`, `write`, `truncate` and `open`) pass.
+- [ ] **VIEW-24 A view narrowed while `execve` takes a set-ID
+  program's IDs**: `execve` asks the view whether the IDs a set-user-ID
+  or set-group-ID program would give are among those it lists
+  (`process.execCred`, under the process's `files_lock`) and runs the
+  program without them if not. The view can still narrow after that
+  answer: from `execCred`'s check until `execWith` has ended the
+  process's other threads (the program is read and its image built
+  meanwhile), another thread of the same process can call `myos_ids`
+  (`setViewIds`), which checks the IDs its threads hold, not those an
+  `execve` is about to take. The program then starts with an ID the
+  view no longer lists. Only the process itself narrows its view, so
+  what it narrows to is its own doing, but the view's promise (no
+  thread holds an ID it leaves out) is broken for that program.
+  - *Done when*: `setViewIds` and `execve` agree: either the IDs an
+    `execve` is taking count as held from `execCred` until
+    `commitExecCred` (and a narrowing that leaves them out is
+    `error.Held`), or `commitExecCred` asks the view again under the
+    same lock and falls back to the IDs without the file's; with a
+    ring-3 case where one thread narrows while another runs a
+    set-user-ID program, many times, and the program never holds an ID
+    the view leaves out.
 - [ ] **VIEW-21 Capabilities kept with a file**: `execve` of a file
   with `security.capability` (versions 2 and 3, the latter's root ID)
   gives its permitted, inheritable and effective sets by
@@ -1322,10 +1320,13 @@ Linux) or the view's (said in one place).
   (`CAP_SYS_TIME`), `sethostname` (`CAP_SYS_ADMIN`), `mlock` beyond its
   limit (`CAP_IPC_LOCK`), raw sockets (`CAP_NET_RAW`, when there are any:
   `ping` uses an ICMP datagram socket, which any process may have, as
-  Linux allows with `ping_group_range` open). Also `execve` by a process
-  that shares its filesystem state with another (`CLONE_FS` outside its
-  thread group, Linux's `LSM_UNSAFE_SHARE`), which Linux keeps from
-  gaining capabilities and MyOS does not yet.
+  Linux allows with `ping_group_range` open).
+  - Decided 2026-12-10 (VIEW-16): `execve` by a process that shares its
+    filesystem state with another (`CLONE_FS` outside its thread group,
+    Linux's `LSM_UNSAFE_SHARE`) cannot happen: such a `clone` gives the
+    child a copy of the working directory, root and mask, as `CLONE_VM`
+    gives a copy of the memory. When it is shared for real, the rule
+    comes with it.
   - *Done when*: LTP's capability cases (`capget`, `capset`, `prctl`'s
     and the `cap_bounds` and `filecaps` ones that fit) pass, and each
     call above refuses a caller without its capability as Linux.
@@ -1762,7 +1763,10 @@ Next free id: PROG-39
   process may trace is VIEW-9's and the view's), stops at system calls
   and signals, registers and memory read and written, the options that
   follow `fork` and `clone`. When a program must be looked at on MyOS
-  itself and the kernel's own log is not enough.
+  itself and the kernel's own log is not enough. A traced process's
+  `execve` of a set-user-ID or set-group-ID program (VIEW-16) gains
+  nothing unless the tracer has `CAP_SYS_PTRACE`, as Linux's
+  `LSM_UNSAFE_PTRACE` and `ptracer_capable` (`cred.exec`'s `nosuid`).
 - [ ] **PROG-36 A dump of a .NET process**: `createdump` (what
   `dotnet-dump collect` and a crash with `DOTNET_DbgEnableMiniDump=1`
   start) ends with `open(/proc/<pid>/mem) FAILED No such file or

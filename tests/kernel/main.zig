@@ -1553,6 +1553,20 @@ fn capabilities() TestError!void {
     try expectFootprint(memory);
 }
 
+/// Set-user-ID and set-group-ID programs from ring 3 (`cred.exec`): the
+/// IDs and capabilities they give, where they give nothing (`no_new_privs`,
+/// a `nosuid` mount, a script, a view), and what clears the bits; two
+/// copies at once; nothing left behind.
+fn setidPrograms() TestError!void {
+    _ = helpers.runProgram("/test/setid"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/setid") orelse return error.Failed;
+    if (code != 0) report("/test/setid failed check", code);
+    try check(code == 0);
+    try check(helpers.runPair("/test/setid"));
+    try expectFootprint(memory);
+}
+
 /// Identities bound to views from ring 3, two copies at once; nothing
 /// left behind.
 fn viewIdentities() TestError!void {
@@ -5311,7 +5325,8 @@ fn runCases() noreturn {
         .{ .name = "credentials as Linux's: every way back to user 0 refused, filesystem IDs, each thread's own, who may signal whom, 65536 groups (ring 3)", .func = credentials },
         .{ .name = "who is at the other end of a Unix-domain socket: SO_PEERCRED and SO_PEERGROUPS both ways, SO_PASSCRED, SCM_CREDENTIALS said and refused, streams cut where the sender changes (ring 3)", .func = peerCredentials },
         .{ .name = "capabilities as Linux's: capget and capset, KEEPCAPS, the bounding and ambient sets, no_new_privs, the secure bits, privileges by capability (ring 3)", .func = capabilities },
-        .{ .name = "identities bound to views: no other user or group taken, not even by user 0, across threads, fork and execve; only narrowed (ring 3)", .func = viewIdentities },
+        .{ .name = "set-user-ID and set-group-ID programs as Linux's: the IDs, capabilities and AT_SECURE they give, nothing under no_new_privs, nosuid, a script or a view, the bits cleared by a write, a truncation and chown (ring 3)", .func = setidPrograms },
+        .{ .name = "identities bound to views: no other user or group taken or given a file by chown, not even by user 0, across threads, fork and execve; only narrowed (ring 3)", .func = viewIdentities },
         .{ .name = "rseq and getcpu: the CPU in the area, a critical section aborted, kept by fork (ring 3)", .func = restartableSequences },
         .{ .name = "memfd_create and shared mappings: two views of one file, the JIT's W^X, fork, seals (ring 3)", .func = memoryFiles },
         .{ .name = "FIFOs: mknod in /tmp, each end waiting for the other, ENXIO, EINTR (ring 3)", .func = namedPipes },

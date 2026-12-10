@@ -64,12 +64,13 @@ const ops = vfs.Ops{
     .set_owner = setNodeOwner,
 };
 
-fn setNodeOwner(node: *const vfs.Node, uid: ?u32, gid: ?u32) vfs.Error!void {
+fn setNodeOwner(node: *const vfs.Node, uid: ?u32, gid: ?u32, clear_setid: bool) vfs.Error!void {
     const held = lock.acquire();
     defer lock.release(held);
     const f = fileOf(node);
     if (uid) |u| f.uid = u;
     if (gid) |g| f.gid = g;
+    if (clear_setid) f.mode = ramfs.withoutSetid(f.mode);
     f.ctime = now();
 }
 
@@ -80,12 +81,12 @@ fn ownerOf(_: *anyopaque, path: []const u8) ?[2]u32 {
     return fs.ownerOf(path);
 }
 
-fn setOwner(_: *anyopaque, at: *const vfs.Name, uid: ?u32, gid: ?u32) vfs.ChangeError!void {
+fn setOwner(_: *anyopaque, at: *const vfs.Name, uid: ?u32, gid: ?u32, clear_setid: bool) vfs.ChangeError!void {
     const held = lock.acquire();
     defer lock.release(held);
     const path = try pathOf(at);
     defer done(path);
-    fs.setOwner(path, uid, gid) catch |e| return toVfs(e);
+    fs.setOwner(path, uid, gid, clear_setid) catch |e| return toVfs(e);
     if (fs.fileAt(path)) |f| f.ctime = now();
 }
 

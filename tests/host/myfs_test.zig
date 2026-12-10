@@ -579,6 +579,10 @@ const Model = struct {
         if (a.mode) |x| n.mode = x & 0o7777;
         if (a.uid) |x| n.uid = x;
         if (a.gid) |x| n.gid = x;
+        if (a.clear_setid and n.type != .directory) {
+            if (n.mode & 0o2010 == 0o2010) n.mode &= ~@as(u32, 0o2000);
+            n.mode &= ~@as(u32, 0o4000);
+        }
         if (a.atime) |x| n.atime = x;
         if (a.mtime) |x| n.mtime = x;
         n.ctime = now;
@@ -917,6 +921,7 @@ const Run = struct {
                     1 => {
                         a.uid = rand.uintLessThan(u32, 5000);
                         a.gid = rand.uintLessThan(u32, 5000);
+                        a.clear_setid = rand.boolean();
                     },
                     else => {
                         a.atime = .{ .sec = rand.intRangeLessThan(i64, -1 << 40, 1 << 40), .nsec = rand.uintLessThan(u32, 1_000_000_000) };
@@ -1973,4 +1978,42 @@ test "myfs: readers in parallel with each other, with changes and with commits: 
     const again = try openOn(d);
     defer again.close();
     try expect((try again.lookup(kept, "k01499")) != null);
+}
+
+test "myfs: a chown's new owner and the set-ID bits it clears are one change of the inode (every mode; a file, a FIFO, a device node, a socket; a directory keeps them)" {
+    const d = try Disk.init(4 << 20, 512);
+    defer d.deinit();
+    const v = try makeOn(d);
+    defer v.close();
+    const dir = try v.mkdir(ROOT, "d", 0o755, 0, 0);
+    const inos = [_]u64{
+        try v.create(dir, "file", .{}),
+        try v.create(dir, "fifo", .{ .type = .fifo }),
+        try v.create(dir, "tty", .{ .type = .char_device, .rdev = 0x0405 }),
+        try v.create(dir, "sock", .{ .type = .socket }),
+        dir,
+    };
+    for (inos) |ino| {
+        const kind = (try v.stat(ino)).mode & fmt.S_IFMT;
+        var mode: u32 = 0;
+        while (mode < 0o10000) : (mode += 1) {
+            try v.setAttr(ino, .{ .mode = mode, .uid = 0, .gid = 0 });
+            try v.setAttr(ino, .{ .uid = 1000, .gid = 100, .clear_setid = true });
+            const i = try v.stat(ino);
+            try expect(i.uid == 1000 and i.gid == 100);
+            var kept = mode;
+            if (ino != dir) {
+                kept &= ~@as(u32, 0o4000);
+                if (mode & 0o2010 == 0o2010) kept &= ~@as(u32, 0o2000);
+            }
+            try expectEqual(kept, i.mode & 0o7777);
+            // The type stays.
+            try expectEqual(kind, i.mode & fmt.S_IFMT);
+        }
+    }
+    // Without `clear_setid` (a copy-up's owner, `lchown` of what keeps
+    // them), they stay.
+    try v.setAttr(inos[0], .{ .mode = 0o6755 });
+    try v.setAttr(inos[0], .{ .uid = 5, .gid = 5 });
+    try expectEqual(@as(u32, 0o6755), (try v.stat(inos[0])).mode & 0o7777);
 }

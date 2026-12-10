@@ -1904,6 +1904,21 @@ run_scenario() {
                 expect_line '^/var/cache/man/index\.db$'
                 expect_line '^certificates [1-9][0-9]+$'
                 expect_line '^debian-audit=0$'
+                # Debian's set-user-ID `su`: alice (not user 0) to user 0
+                # and to bob with their passwords, refused with a wrong
+                # one; user 0 to alice and back with root's password.
+                expect_line '^useradd=0$'
+                expect_line '^chpasswd=0$'
+                expect_line '^su-mode -rwsr-xr-x root$'
+                expect_line '^(Password: )?su-root 0 0 0$' # (su's prompt, on stderr)
+                expect_line '^su-root=0$'
+                expect_line '^su-wrong=1$'
+                if grep -Eq '^(Password: )?su-wrong [0-9]' "$log"; then fail "su took a wrong password"; fi
+                expect_line '^(Password: )?su-bob-is-bob$'
+                expect_line '^su-bob=0$'
+                expect_line '^alice alice$'
+                expect_line '^(Password: )?back 0 0$'
+                expect_line '^su-and-back=0$'
                 grep -q '^serve: 200 /file/debian-changed/dists/trixie/InRelease ' "$serve_log" 2>/dev/null || fail "apt did not fetch the changed InRelease from the host ($serve_log)"
                 grep -q '^serve: 200 /file/debian/dists/trixie/InRelease ' "$serve_log" 2>/dev/null || fail "apt did not fetch Debian's InRelease from the host ($serve_log)"
                 grep -Eq '^serve: 200 /file/debian/dists/trixie/main/binary-amd64/by-hash/SHA256/[0-9a-f]{64} ' "$serve_log" 2>/dev/null || fail "apt did not fetch Debian's index by its checksum from the host ($serve_log)"

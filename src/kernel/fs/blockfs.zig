@@ -85,19 +85,28 @@ var volumes: [vfs.MAX_MOUNTS]?*Mounted = @splat(null);
 /// with the filesystem `fsOf` makes of it; `read_only` unless the
 /// filesystem can be written and is asked to be.
 pub fn mount(device: []const u8, path: []const u8, read_only: bool, open: Open, fsOf: *const fn (m: *Mounted) vfs.Fs) MountError!void {
+    return mountWith(device, path, read_only, .{}, open, fsOf);
+}
+
+/// `mount` with the mount's `flags` (`vfs.MountFlags`).
+pub fn mountWith(device: []const u8, path: []const u8, read_only: bool, flags: vfs.MountFlags, open: Open, fsOf: *const fn (m: *Mounted) vfs.Fs) MountError!void {
     const dev = registry.find(device) orelse return error.NoDevice;
-    return mountDevice(dev, device, path, read_only, open, fsOf);
+    return mountDeviceWith(dev, device, path, read_only, flags, open, fsOf);
 }
 
 /// `mount` of a device that need not be in the registry (a test's, or
 /// one recorded): it must stay where it is while it is mounted.
 pub fn mountDevice(dev: *const blk.Device, device: []const u8, path: []const u8, read_only: bool, open: Open, fsOf: *const fn (m: *Mounted) vfs.Fs) MountError!void {
+    return mountDeviceWith(dev, device, path, read_only, .{}, open, fsOf);
+}
+
+fn mountDeviceWith(dev: *const blk.Device, device: []const u8, path: []const u8, read_only: bool, flags: vfs.MountFlags, open: Open, fsOf: *const fn (m: *Mounted) vfs.Fs) MountError!void {
     startReleaser();
     table_lock.lock();
     defer table_lock.unlock();
     if (vfs.isMountPoint(path)) return error.Busy;
     const o = try openInto(dev, device, path, read_only, open);
-    install(o.slot, o.m, fsOf, device, read_only) catch |e| {
+    install(o.slot, o.m, fsOf, device, read_only, flags) catch |e| {
         undo(o.m);
         return e;
     };
@@ -170,8 +179,8 @@ noinline fn undo(m: *Mounted) void {
 /// The volume `m`, opened, put in the VFS and the table. Not inlined: its
 /// `vfs.Fs` and its log line would be in `mountDevice`'s frame, under
 /// which the volume is read (deep, on a kernel stack).
-noinline fn install(slot: *?*Mounted, m: *Mounted, fsOf: *const fn (m: *Mounted) vfs.Fs, device: []const u8, read_only: bool) MountError!void {
-    try vfs.mount(m.path, onDevice(m, fsOf));
+noinline fn install(slot: *?*Mounted, m: *Mounted, fsOf: *const fn (m: *Mounted) vfs.Fs, device: []const u8, read_only: bool, flags: vfs.MountFlags) MountError!void {
+    try vfs.mountWith(m.path, onDevice(m, fsOf), flags);
     slot.* = m;
     log.info("{s}: mounted {s} at {s}", .{ device, if (read_only) "read-only" else "read-write", m.path });
 }

@@ -184,9 +184,15 @@ fn memoryMounted() u32 {
         const t = vfs.metaOf(&b) orelse return 25;
         if (t.atime != 1_000_000_007 or t.mtime != 2_000_000_009) return 26;
         vfs.setNodeMode(&a, 0o4750) catch return 27;
-        vfs.setNodeOwner(&a, 1000, 50) catch return 28;
+        vfs.setNodeOwner(&a, 1000, 50, false) catch return 28;
         const u = vfs.metaOf(&b) orelse return 29;
         if (u.mode != 0o4750 or u.uid != 1000 or u.gid != 50) return 30;
+        // As `fchown` makes it: the bit goes in the same change.
+        vfs.setNodeOwner(&a, 1001, null, true) catch return 28;
+        const k = vfs.metaOf(&b) orelse return 29;
+        if (k.mode != 0o750 or k.uid != 1001 or k.gid != 50) return 30;
+        vfs.setNodeMode(&a, 0o4750) catch return 27;
+        vfs.setNodeOwner(&a, 1000, null, false) catch return 28;
     }
     var dm: vfs.Meta = undefined;
     if (!vfs.metaAt("/mnt/d", &dm) or dm.nlink != 2 or dm.mode != 0o755 or dm.ino == 0) return 31;
