@@ -730,11 +730,25 @@ test "mounts: a filesystem is never called once it is unmounted, under walks fro
     var unmounted: usize = 0;
     var busy: usize = 0;
     var round: usize = 0;
+    // (Bounded well below the 2^22 mounts after which a mount's
+    // directories get no lasting ids, `vfs.dirId`: the count is the
+    // process's, and later tests count on it.)
     while (round < 2000 or unmounted < 200 or found.load(.monotonic) < 200) : (round += 1) {
-        if (round > 5_000_000) break;
+        if (round > 200_000) break;
         flicker.mounted.store(true, .seq_cst);
+        const seen = found.load(.monotonic);
         try vfs.mount("/mnt", flicker.fs());
         if (round % 8 == 0) std.Thread.yield() catch {};
+        // Mostly, a walker finds its file before it goes: `unmount` waits
+        // for the calls inside and lets none start, so without this the
+        // walkers might never find it mounted. Every eighth round it goes
+        // at once, under whatever walks are in it.
+        if (round % 8 != 1) {
+            var waited: usize = 0;
+            while (found.load(.monotonic) == seen and waited < 1 << 20) : (waited += 1) {
+                if (waited % 1024 == 1023) std.Thread.yield() catch {};
+            }
+        }
         while (true) {
             if (vfs.unmount("/mnt")) |_| break else |e| {
                 try expectEqual(error.Busy, e);
