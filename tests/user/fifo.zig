@@ -72,7 +72,7 @@ pub fn main() noreturn {
     path_buf[name.len] = 0;
     const path: [*:0]const u8 = @ptrCast(&path_buf);
 
-    // --- Making one.
+    // Making one.
     expect(mknod(path, S_IFIFO | 0o644) == 0, 1);
     expect(mknod(path, S_IFIFO | 0o644) == lib.err(.EXIST), 2);
     expect(mknod("/etc/fifo", S_IFIFO | 0o644) == lib.err(.ROFS), 3);
@@ -88,7 +88,7 @@ pub fn main() noreturn {
     var st: abi.Stat = .{};
     expect(lib.syscall6(Sys.newfstatat, AT_FDCWD, @intFromPtr(path), @intFromPtr(&st), 0, 0, 0) == 0, 5);
     expect(st.mode & 0o170000 == S_IFIFO, 6);
-    // --- Reading and writing at once: both ends, without waiting; what it
+    // Reading and writing at once: both ends, without waiting; what it
     // writes it reads back; and it is the other end a waiting opener needs.
     {
         const both = open(path, O_RDWR);
@@ -107,7 +107,7 @@ pub fn main() noreturn {
         _ = lib.close(both);
     }
 
-    // --- Without waiting: a writer alone is refused, a reader alone is not.
+    // Without waiting: a writer alone is refused, a reader alone is not.
     expect(open(path, O_WRONLY | O_NONBLOCK) == lib.err(.NXIO), 8);
     const r = open(path, O_RDONLY | O_NONBLOCK);
     expect(!lib.isError(r), 9);
@@ -122,7 +122,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.read, r, @intFromPtr(&buf), buf.len) == 0, 15); // the writers gone: the end
     _ = lib.syscall(Sys.close, r, 0, 0);
 
-    // --- A writer waits for a reader: the child opens first.
+    // A writer waits for a reader: the child opens first.
     const writer = lib.syscall(Sys.fork, 0, 0, 0);
     if (writer == 0) {
         const fd = open(path, O_WRONLY);
@@ -143,7 +143,7 @@ pub fn main() noreturn {
     expect(wait(writer) == 0, 18);
     _ = lib.syscall(Sys.close, r2, 0, 0);
 
-    // --- A reader waits for a writer: the parent opens first.
+    // A reader waits for a writer: the parent opens first.
     const late = lib.syscall(Sys.fork, 0, 0, 0);
     if (late == 0) {
         sleepMs(20);
@@ -164,7 +164,7 @@ pub fn main() noreturn {
     expect(wait(late) == 0, 21);
     _ = lib.syscall(Sys.close, r3, 0, 0);
 
-    // --- A signal ends a wait for the other end.
+    // A signal ends a wait for the other end.
     const act = abi.SigAction{ .handler = @intFromPtr(&onSignal), .flags = SA_RESTORER, .restorer = @intFromPtr(&fifo_restorer), .mask = 0 };
     expect(lib.syscall6(Sys.rt_sigaction, SIGUSR1, @intFromPtr(&act), 0, abi.SIGSET_SIZE, 0, 0) == 0, 22);
     const poker = lib.syscall(Sys.fork, 0, 0, 0);
@@ -179,7 +179,7 @@ pub fn main() noreturn {
     // Nobody waits or holds an end now: a writer alone is refused again.
     expect(open(path, O_WRONLY | O_NONBLOCK) == lib.err(.NXIO), 25);
 
-    // --- A process killed while it waits to open leaves nothing behind
+    // A process killed while it waits to open leaves nothing behind
     // (the .NET runtime's debugger thread waits so for a debugger, until
     // the program ends). Last: nothing after it would tidy up for it.
     const sleeper = lib.syscall(Sys.fork, 0, 0, 0);
@@ -191,7 +191,7 @@ pub fn main() noreturn {
     _ = lib.syscall(Sys.kill, sleeper, 9, 0);
     expect(wait(sleeper) & 0x7F == 9, 28);
 
-    // --- Gone with its name.
+    // Gone with its name.
     expect(lib.syscall(Sys.unlink, @intFromPtr(path), 0, 0) == 0, 26);
     expect(open(path, O_RDONLY | O_NONBLOCK) == lib.err(.NOENT), 27);
     lib.exit(0);

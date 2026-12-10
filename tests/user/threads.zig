@@ -178,7 +178,7 @@ fn readFs(index: usize) u64 {
     };
 }
 
-// --- Counting under a lock made of a futex.
+// Counting under a lock made of a futex.
 
 var word_lock: std.atomic.Value(u32) = .init(0); // 0 free, 1 held, 2 held and wanted
 var counter: u64 = 0;
@@ -217,7 +217,7 @@ fn counting(index: usize) callconv(.c) u32 {
     return if (readFs(0) == tid and readFs(1) == index + 1000) @intCast(index) else 99;
 }
 
-// --- Sleepers for the wake and requeue checks.
+// Sleepers for the wake and requeue checks.
 
 var gate_a: std.atomic.Value(u32) = .init(0);
 var gate_b: std.atomic.Value(u32) = .init(0);
@@ -235,7 +235,7 @@ fn settle() void {
     sleepMs(30);
 }
 
-// --- The modes that end the process.
+// The modes that end the process.
 
 var never: std.atomic.Value(u32) = .init(0);
 
@@ -334,10 +334,10 @@ pub fn main() noreturn {
         _ = lib.syscall(Sys.exit_group, 98, 0, 0);
     }
 
-    // --- The process and its first thread have the same ID.
+    // The process and its first thread have the same ID.
     expect(main_pid == lib.gettid() and main_pid != 0, 1);
 
-    // --- Four threads, one counter, a lock made of a futex.
+    // Four threads, one counter, a lock made of a futex.
     for (&handles, 0..) |*h, i| {
         const tid = start(h, counting, i);
         expect(!lib.isError(tid) and tid != main_pid, 2);
@@ -351,7 +351,7 @@ pub fn main() noreturn {
         for (handles[0..i]) |other| expect(other.tls[0] != h.tls[0], 7);
     }
 
-    // --- A futex wait only sleeps if the word is what the caller saw.
+    // A futex wait only sleeps if the word is what the caller saw.
     expect(futex(&gate_a, FUTEX.WAIT, 1, null) == lib.err(.AGAIN), 10);
     // With a time limit it comes back when the time is up, not before.
     const limit: abi.TimeSpec = .{ .sec = 0, .nsec = 30_000_000 };
@@ -376,7 +376,7 @@ pub fn main() noreturn {
     expect(lib.syscall6(Sys.futex, @intFromPtr(&gate_a), 77, 1, 0, 0, 0) == lib.err(.NOSYS), 18);
     expect(lib.syscall6(Sys.futex, @intFromPtr(&gate_a), FUTEX.WAIT_BITSET, 0, 0, 0, 0) == lib.err(.INVAL), 19); // empty bit set
 
-    // --- Three sleepers: a wake of two wakes two.
+    // Three sleepers: a wake of two wakes two.
     woken.store(0, .release);
     for (handles[0..3]) |*h| expect(!lib.isError(start(h, sleeper, 0)), 20);
     settle();
@@ -386,7 +386,7 @@ pub fn main() noreturn {
     expect(futex(&gate_a, FUTEX.WAKE, 2, null) == 1, 23); // the one that was left
     for (handles[0..3]) |*h| join(h);
 
-    // --- Moving sleepers to another word: they wake when that one is woken.
+    // Moving sleepers to another word: they wake when that one is woken.
     woken.store(0, .release);
     for (handles[0..3]) |*h| expect(!lib.isError(start(h, sleeper, 0)), 24);
     settle();
@@ -400,13 +400,13 @@ pub fn main() noreturn {
     for (handles[0..3]) |*h| join(h);
     expect(woken.load(.acquire) == 3, 30);
 
-    // --- What clone refuses for threads (processes: `/test/fork`).
+    // What clone refuses for threads (processes: `/test/fork`).
     expect(clone_raw(0x400 | 0x11, 0, 0, 0, 0) == lib.err(.INVAL), 40); // a process sharing the descriptor table
     expect(clone_raw(CLONE_VM | CLONE_SIGHAND, 0, 0, 0, 0) == lib.err(.INVAL), 41); // not in this thread group
     expect(clone_raw(THREAD_FLAGS | CLONE_SETTLS, 0, 0, 0, 0xFFFF_8000_0000_0000) == lib.err(.PERM), 42);
     expect(clone_raw(THREAD_FLAGS | CLONE_PARENT_SETTID, 0, 8, 0, 0) == lib.err(.FAULT), 43); // nowhere to write the ID
 
-    // --- Page faults on several CPUs at once in one address space: four
+    // Page faults on several CPUs at once in one address space: four
     // threads go through the same untouched memory, so that the same page
     // is asked for by more than one of them at the same moment. Each must
     // find zeroes or what another has written, never anything else, and
@@ -427,7 +427,7 @@ pub fn main() noreturn {
     }
     expect(lib.munmap(fault_area, FAULT_PAGES * 4096) == 0, 135);
 
-    // --- The storm: faults side by side with MADV_DONTNEED and fork.
+    // The storm: faults side by side with MADV_DONTNEED and fork.
     storm_area = lib.mmap(0, STORM_PAGES * 4096 + 4096, abi.PROT.READ | abi.PROT.WRITE, 0);
     expect(!lib.isError(storm_area), 160);
     storm_area += 4096; // off a 2 MiB boundary: some 2 MiB pages only partly in a range given back
@@ -463,7 +463,7 @@ pub fn main() noreturn {
     }
     expect(lib.munmap(storm_area - 4096, STORM_PAGES * 4096 + 4096) == 0, 165);
 
-    // --- Threads that end while the process ends: each announces its end
+    // Threads that end while the process ends: each announces its end
     // (the kernel writes where `CLONE_CHILD_CLEARTID` said, in the
     // process's memory) at the moment the first thread ends the process
     // and its memory goes. In a child each time, which ends at once.
@@ -479,7 +479,7 @@ pub fn main() noreturn {
         expect(lib.syscall6(Sys.wait4, child, @intFromPtr(&status), 0, 0, 0, 0) == child and status == 0, 166);
     }
 
-    // --- clone3: the same thread, asked for with a structure.
+    // clone3: the same thread, asked for with a structure.
     const all_flags = THREAD_FLAGS | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
     const tid3 = start3(&handles[0], marks, 77, @sizeOf(abi.CloneArgs), all_flags);
     expect(!lib.isError(tid3) and tid3 != 0, 140);
@@ -511,7 +511,7 @@ pub fn main() noreturn {
     ca.known.stack_size = 8192;
     expect(lib.syscall(Sys.clone3, cap, @sizeOf(abi.CloneArgs), 0) == lib.err(.INVAL), 156);
 
-    // --- Time, and the number of CPUs.
+    // Time, and the number of CPUs.
     const before = nowNs();
     sleepMs(20);
     expect(nowNs() - before >= 20_000_000, 50);

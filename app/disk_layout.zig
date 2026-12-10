@@ -15,7 +15,7 @@
 //!                          configuration, the kernel and the archive of
 //!                          drivers it is started with
 //!   3 root-a     1 GiB     the system's image (EROFS), the one booted
-//!   4 root-b     1 GiB     the other image's place (FS-3's updates), empty
+//!   4 root-b     1 GiB     the other image's place (for updates), empty
 //!   5 state      the rest, at least 1 GiB: the machine's own files (myfs)
 //!
 //! The partitions are found by these names, their labels in the table:

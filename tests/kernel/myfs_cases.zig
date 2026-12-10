@@ -723,7 +723,7 @@ fn fuaCommitMounted() u32 {
     return fsyncsOfDpkg();
 }
 
-/// A commit lets changes in once it has written the tree (FS-2): a
+/// A commit lets changes in once it has written the tree: a
 /// change made while it flushes, from its own thread (`flight_hook`,
 /// which would wait forever if the commit held `change`), is the next
 /// commit's. While it is made the commit is not yet over (its count has
@@ -825,7 +825,7 @@ fn commitLetsInMounted() u32 {
     return 0;
 }
 
-/// dpkg's way (FS-102): files written, then each synced and renamed, one
+/// dpkg's way: files written, then each synced and renamed, one
 /// after another. The first `fsync` commits them all; the others find
 /// their file in that commit and commit nothing, though the volume has
 /// changed since (the renames); a file changed since (renamed, written,
@@ -1070,7 +1070,6 @@ fn failingMounted() u32 {
     return 0;
 }
 
-// ---------------------------------------------------------------------
 // Threads
 
 const WORKERS = 4;
@@ -1223,7 +1222,6 @@ fn nvmeMounted() u32 {
     return 0;
 }
 
-// ---------------------------------------------------------------------
 // Readers and changes at once (`docs/filesystem.md`, "Locking in the
 // kernel")
 
@@ -1465,7 +1463,6 @@ noinline fn madeKeptMounted() u32 {
     return 0;
 }
 
-// ---------------------------------------------------------------------
 // On a thread of their own
 
 var thread_fn: *const fn () u32 = undefined;
@@ -1506,7 +1503,6 @@ pub fn unmountMnt() u32 {
     return 0;
 }
 
-// ---------------------------------------------------------------------
 // The "persist" scenario's myfs part
 
 const serial = kernel_root.drivers.serial;
@@ -1567,7 +1563,6 @@ pub fn persistRead() void {
     if (net) |n| serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_NET_READ {d}\n", .{n}) catch unreachable);
 }
 
-// ---------------------------------------------------------------------
 // A layer's operations on the persist volume (`myfs_persist.zig`'s
 // `LAYER_DIR`): the calls an overlay makes of its writable layer
 // (`vfs.Fs.whiteout` and the rest), made of the filesystem itself, as an
@@ -1812,7 +1807,6 @@ fn layersRead() u32 {
     return if (broken == 0) 0 else 100 + broken;
 }
 
-// ---------------------------------------------------------------------
 // A file in pieces, read ahead by its extents (`myfsfs.objectAhead`) or
 // by its chain (`fatfs.objectAhead`)
 

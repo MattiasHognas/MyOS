@@ -36,7 +36,6 @@ const gpa = std.testing.allocator;
 const Disk = myfs_test.Disk;
 const Volume = myfs.Volume;
 
-// ---------------------------------------------------------------------------
 // The image: an EROFS volume in memory, as a `vfs.Fs`
 
 const Image = struct {
@@ -220,7 +219,6 @@ const Image = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
 // The state: a myfs volume, as a `vfs.Fs` with the calls for a layer
 
 const State = struct {
@@ -779,7 +777,6 @@ const State = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
 // The two layers and the overlay over them
 
 /// The image every case starts from: something of every kind, at several
@@ -1120,7 +1117,6 @@ fn expectListing(k: *Stack, dir: []const u8, want: []const u8) !void {
     try expectEqualStrings(want, out.items);
 }
 
-// ---------------------------------------------------------------------------
 // Cases
 
 test "the image's names are there, merged with the state's" {
@@ -2413,7 +2409,6 @@ test "inode numbers: none twice over the layers, a listing's as stat's, a direct
     try expect(k.untouched());
 }
 
-// ---------------------------------------------------------------------------
 // Against a model of one plain tree
 
 const MKind = enum { file, dir, link };
@@ -2942,7 +2937,6 @@ test "random operations agree with a model of one tree, across reopens (seeds 1 
     try expect(tally.kept > 1200);
 }
 
-// ---------------------------------------------------------------------------
 // A directory of the state as the top layer (`fs/subtree.zig`), as a
 // userland tree is laid over the image (`sysdisk.zig`)
 

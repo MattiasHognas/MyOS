@@ -142,7 +142,6 @@ pub fn walks() u32 {
     return 0;
 }
 
-// ---------------------------------------------------------------------
 // A filesystem mounted and unmounted under walks
 
 /// A filesystem with the directory `/d` and the file `/d/f`, that knows
@@ -295,7 +294,6 @@ pub fn mountsUnderWalks() u32 {
     return 0;
 }
 
-// ---------------------------------------------------------------------
 // Held directories
 
 const HELD = "/tmp/helddirs";
@@ -567,7 +565,6 @@ pub fn heldDirs() u32 {
     return 0;
 }
 
-// ---------------------------------------------------------------------
 // The mount table full
 
 /// A filesystem of the full table: the directory `/sub` and the file

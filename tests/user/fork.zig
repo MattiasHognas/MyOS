@@ -42,7 +42,7 @@ pub fn main() noreturn {
     var status: i32 = 0;
     expect(wait4(-1, &status, 0) == lib.err(.CHILD), 1); // no children yet
 
-    // --- fork: a copy of the memory; the parent's stays as it was.
+    // fork: a copy of the memory; the parent's stays as it was.
     var pfd: [2]i32 = undefined;
     expect(lib.syscall(Sys.pipe2, @intFromPtr(&pfd), 0, 0) == 0, 2);
     shared = 42;
@@ -63,7 +63,7 @@ pub fn main() noreturn {
     expect(shared == 42, 6); // what the child wrote was its own
     expect(wait4(@intCast(child), &status, 0) == lib.err(.CHILD), 7); // collected once
 
-    // --- One open file, one offset: what the child reads, the parent does
+    // One open file, one offset: what the child reads, the parent does
     // not read again.
     const motd = lib.open("/etc/motd");
     expect(!lib.isError(motd), 22);
@@ -78,7 +78,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.lseek, motd, 0, 1) == 7, 25);
     _ = lib.close(motd);
 
-    // --- WNOHANG, and "any child".
+    // WNOHANG, and "any child".
     const slow = lib.syscall(Sys.fork, 0, 0, 0);
     if (slow == 0) {
         _ = lib.read(@intCast(pfd[0]), &buf); // until the parent writes
@@ -88,7 +88,7 @@ pub fn main() noreturn {
     _ = lib.syscall(Sys.write, @intCast(pfd[1]), @intFromPtr("go"), 1);
     expect(wait4(-1, &status, 0) == slow and exited(status) == 5, 9);
 
-    // --- A child a signal ends; one the kernel kills for a fault.
+    // A child a signal ends; one the kernel kills for a fault.
     const victim = lib.syscall(Sys.fork, 0, 0, 0);
     if (victim == 0) {
         _ = lib.read(@intCast(pfd[0]), &buf); // waits for ever
@@ -103,7 +103,7 @@ pub fn main() noreturn {
     }
     expect(wait4(@intCast(crash), &status, 0) == crash and signaled(status) == 11, 12); // SIGSEGV
 
-    // --- vfork: the parent goes on only once the child is gone.
+    // vfork: the parent goes on only once the child is gone.
     shared = 0;
     const vchild = lib.syscall(Sys.vfork, 0, 0, 0);
     if (vchild == 0) {
@@ -115,7 +115,7 @@ pub fn main() noreturn {
     // Ended already: collected without waiting.
     expect(wait4(@intCast(vchild), &status, abi.WNOHANG) == vchild and exited(status) == 9, 13);
 
-    // --- clone without CLONE_THREAD, on a stack of its own, with a signal
+    // clone without CLONE_THREAD, on a stack of its own, with a signal
     // of choice on exit (ignored by default: SIGCHLD and SIGURG are).
     const top = @intFromPtr(&stack) + stack.len;
     // (In assembly: the child starts on the empty stack, so it must not
@@ -140,12 +140,12 @@ pub fn main() noreturn {
     expect(!lib.isError(cloned), 14);
     expect(wait4(@intCast(cloned), &status, 0) == cloned and exited(status) == 4, 15);
 
-    // --- What is refused.
+    // What is refused.
     expect(lib.syscall6(Sys.clone, 0x400, 0, 0, 0, 0, 0) == lib.err(.INVAL), 16); // CLONE_FILES: not between processes
     expect(wait4(-1, &status, 0x100) == lib.err(.INVAL), 17);
     expect(lib.syscall6(Sys.wait4, @bitCast(@as(i64, -1)), 8, 0, 0, 0, 0) == lib.err(.CHILD), 18); // no child: before any write
 
-    // --- Many children at once, collected in any order.
+    // Many children at once, collected in any order.
     var pids: [6]u64 = undefined;
     for (&pids, 0..) |*pid, i| {
         pid.* = lib.syscall(Sys.fork, 0, 0, 0);
@@ -162,7 +162,7 @@ pub fn main() noreturn {
     expect(seen == 0x3F, 20);
     expect(wait4(-1, &status, 0) == lib.err(.CHILD), 21);
 
-    // --- An orphan: a child that ends before its own child goes to this
+    // An orphan: a child that ends before its own child goes to this
     // process (there is no init in the kernel's tests), which collects it.
     var opfd: [2]i32 = undefined;
     expect(lib.syscall(Sys.pipe2, @intFromPtr(&opfd), 0, 0) == 0, 26);
@@ -184,7 +184,7 @@ pub fn main() noreturn {
     _ = lib.close(@intCast(opfd[0]));
     expect(wait4(-1, &status, 0) != lib.err(.CHILD) and exited(status) == 60, 28); // the orphan, collected here
 
-    // --- Process groups and sessions. Started by the kernel, this program
+    // Process groups and sessions. Started by the kernel, this program
     // leads a session and a group of its own.
     expect(lib.syscall(Sys.getpgrp, 0, 0, 0) == me and lib.syscall(Sys.getpgid, 0, 0, 0) == me, 30);
     expect(lib.syscall(Sys.getsid, 0, 0, 0) == me, 31);
@@ -218,7 +218,7 @@ pub fn main() noreturn {
     var fg: i32 = 0;
     expect(lib.syscall(Sys.ioctl, 0, 0x540F, @intFromPtr(&fg)) == 0 and fg == @as(i32, @intCast(me)), 44); // TIOCGPGRP
 
-    // --- Copy-on-write: after a fork both share the pages until one of
+    // Copy-on-write: after a fork both share the pages until one of
     // them writes, and a write is never seen by the other.
     {
         const PAGE = 4096;
@@ -282,7 +282,7 @@ pub fn main() noreturn {
         expect(settid.tid == 0, 83);
     }
 
-    // --- waitid: what wait4 says, in a siginfo; WNOWAIT leaves it there.
+    // waitid: what wait4 says, in a siginfo; WNOWAIT leaves it there.
     {
         var info: [128]u8 = undefined;
         const W_EXITED = 4;
@@ -323,7 +323,7 @@ pub fn main() noreturn {
         expect(wait4(-1, &status, 0x8000_0000) == lib.err(.INVAL), 242); // `__WCLONE`: no such children
     }
 
-    // --- getrusage: CPU time and memory, its own and its children's.
+    // getrusage: CPU time and memory, its own and its children's.
     {
         var ru: abi.RUsage = .{};
         // Until the process has run for `n` ms more by the kernel's own
@@ -360,7 +360,7 @@ pub fn main() noreturn {
         expect(ru.utime.sec * 1_000_000 + ru.utime.usec >= before_children + 20_000, 99);
     }
 
-    // --- Nice values: kept and told, not used by the scheduler.
+    // Nice values: kept and told, not used by the scheduler.
     expect(lib.syscall(Sys.getpriority, 0, 0, 0) == 20, 100); // nice 0, in the call's form
     expect(lib.syscall(Sys.setpriority, 0, 0, 5) == 0 and lib.syscall(Sys.getpriority, 0, 0, 0) == 15, 101);
     expect(lib.syscall(Sys.setpriority, 0, 0, 100) == 0 and lib.syscall(Sys.getpriority, 0, me, 0) == 1, 102); // clamped to 19
@@ -368,7 +368,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.getpriority, 2, 0, 0) == lib.err(.INVAL), 104); // PRIO_USER
     _ = lib.syscall(Sys.setpriority, 0, 0, 0);
 
-    // --- Limits (prlimit64, getrlimit, setrlimit), in a child so that
+    // Limits (prlimit64, getrlimit, setrlimit), in a child so that
     // this process keeps its own; the child's are inherited.
     const RLIMIT_DATA = 2;
     const RLIMIT_CORE = 4;

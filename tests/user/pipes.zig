@@ -151,14 +151,14 @@ pub fn main() noreturn {
     }
     var buf: [64]u8 = undefined;
 
-    // --- The standard streams are descriptors like any other: the console.
+    // The standard streams are descriptors like any other: the console.
     expect(fstatMode(0) == abi.S.IFCHR and fstatMode(1) == abi.S.IFCHR and fstatMode(2) == abi.S.IFCHR, 1);
     expect(lib.syscall(Sys.fcntl, 1, F_GETFL, 0) == O.RDWR, 2);
     // Nothing typed: a read that will not wait says so.
     expect(lib.syscall(Sys.fcntl, 0, F_SETFL, O.NONBLOCK) == 0 and lib.read(0, &buf) == lib.err(.AGAIN), 3);
     expect(lib.syscall(Sys.fcntl, 0, F_SETFL, 0) == 0, 4);
 
-    // --- dup gives the lowest free descriptor for the same open file.
+    // dup gives the lowest free descriptor for the same open file.
     const file = lib.open("/etc/motd");
     expect(file == 3, 10);
     const twin = lib.syscall(Sys.dup, file, 0, 0);
@@ -171,7 +171,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.dup, 99, 0, 0) == lib.err(.BADF), 17);
     expect(lib.syscall(Sys.dup, file, 0, 0) == lib.err(.BADF), 18); // closed
 
-    // --- dup2 and dup3 choose the number and close what was there.
+    // dup2 and dup3 choose the number and close what was there.
     expect(lib.syscall(Sys.dup2, twin, 9, 0) == 9, 20);
     expect(lib.syscall(Sys.dup2, twin, twin, 0) == twin, 21); // the same: nothing happens
     expect(lib.syscall(Sys.dup3, twin, twin, 0) == lib.err(.INVAL), 22);
@@ -186,7 +186,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.fcntl, twin, F_DUPFD, 16) == lib.err(.INVAL), 30);
     for ([_]u64{ other, twin, 9, 12, 13 }) |n| expect(lib.close(n) == 0, 31);
 
-    // --- A closed standard descriptor is free again, and the lowest.
+    // A closed standard descriptor is free again, and the lowest.
     const saved = lib.syscall(Sys.dup, 0, 0, 0);
     expect(saved == 3, 35);
     expect(lib.close(0) == 0, 36);
@@ -195,7 +195,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.dup2, saved, 0, 0) == 0, 39); // and back
     expect(lib.close(saved) == 0 and fstatMode(0) == abi.S.IFCHR, 40);
 
-    // --- A pipe: what goes in one end comes out of the other, in order.
+    // A pipe: what goes in one end comes out of the other, in order.
     const p = pipe(0);
     expect(p[0] == 3 and p[1] == 4, 50);
     expect(fstatMode(fd(p[0])) == abi.S.IFIFO and fstatMode(fd(p[1])) == abi.S.IFIFO, 51);
@@ -214,7 +214,7 @@ pub fn main() noreturn {
     expect(writeAll(fd(p[1]), "") == 0 and lib.read(fd(p[0]), buf[0..0]) == 0, 63);
     expect(lib.syscall(Sys.lseek, fd(p[0]), 0, 0) == lib.err(.SPIPE), 64);
 
-    // --- Non-blocking: an empty pipe and a full one say so instead of waiting.
+    // Non-blocking: an empty pipe and a full one say so instead of waiting.
     expect(lib.syscall(Sys.fcntl, fd(p[0]), F_SETFL, O.NONBLOCK) == 0, 70);
     expect(lib.syscall(Sys.fcntl, fd(p[0]), F_GETFL, 0) == O.RDONLY | O.NONBLOCK, 71);
     expect(lib.read(fd(p[0]), &buf) == lib.err(.AGAIN), 72);
@@ -234,7 +234,7 @@ pub fn main() noreturn {
     }
     expect(std.mem.eql(u8, got[0 .. PIPE_SIZE - 10], big[0 .. PIPE_SIZE - 10]) and std.mem.eql(u8, got[PIPE_SIZE - 10 .. PIPE_SIZE], big[0..10]), 81);
 
-    // --- The other end closed: end of file for a reader, EPIPE for a writer.
+    // The other end closed: end of file for a reader, EPIPE for a writer.
     expect(writeAll(fd(p[1]), "last") == 4, 85);
     expect(lib.close(fd(p[1])) == 0, 86);
     expect(poll(p[0], POLL.IN, 0) == POLL.IN | POLL.HUP, 87);
@@ -253,7 +253,7 @@ pub fn main() noreturn {
     expect(writeAll(fd(q[1]), "nobody") == lib.err(.PIPE), 95);
     expect(lib.close(fd(q[1])) == 0, 96);
 
-    // --- A writer with more than the pipe holds waits for the reader; a
+    // A writer with more than the pipe holds waits for the reader; a
     // reader waits for the writer; closing the writing end ends it.
     const r = pipe(0);
     writer_fd = fd(r[1]);
@@ -271,7 +271,7 @@ pub fn main() noreturn {
     expect(std.mem.eql(u8, &got, &big), 102);
     expect(lib.close(fd(r[0])) == 0, 103);
 
-    // --- What is refused, and nothing stays open after a failure.
+    // What is refused, and nothing stays open after a failure.
     expect(lib.syscall(Sys.pipe2, 8, 0, 0) == lib.err(.FAULT), 110);
     expect(lib.syscall(Sys.pipe2, @intFromPtr(&buf), 1, 0) == lib.err(.INVAL), 111);
     expect(lib.syscall(Sys.pipe, 0xFFFF_8000_0000_0000, 0, 0) == lib.err(.FAULT), 112);

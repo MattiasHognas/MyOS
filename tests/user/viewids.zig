@@ -7,7 +7,7 @@
 //! program run again by `execve`; the IDs it is allowed it can take. The
 //! lists are only narrowed, and never leave out an ID the process holds.
 //! It cannot give a file to a user or group the view leaves out either
-//! (`chown`, VIEW-7). A server's launcher's case last: down to its one
+//! (`chown`). A server's launcher's case last: down to its one
 //! user and group, then bound to them. The parent is not touched. Exits with 0, or with the
 //! number of the first failing check.
 
@@ -186,7 +186,7 @@ fn bound() noreturn {
     lib.exit(0);
 }
 
-/// `chown` in a view bound to users and groups 0 and 1000 (VIEW-7).
+/// `chown` in a view bound to users and groups 0 and 1000.
 fn chownChecks() void {
     var buf: [64]u8 = undefined;
     const s = std.fmt.bufPrint(buf[0..63], "/tmp/viewids-{d}", .{lib.syscall(Sys.getpid, 0, 0, 0)}) catch lib.exit(80);

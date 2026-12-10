@@ -130,7 +130,6 @@ pub fn writeAll(fd: usize, bytes: []const u8) bool {
     return true;
 }
 
-// ---------------------------------------------------------------------------
 // The network: TCP over IPv4.
 
 /// `struct sockaddr_in`.
@@ -226,7 +225,6 @@ pub fn recvFromIp4(fd: usize, buf: []u8, from: *[4]u8) usize {
     return n;
 }
 
-// ---------------------------------------------------------------------------
 // Names: what the C libraries' resolvers do, in small. An address as it
 // is; else `/etc/hosts`; else the name server of `/etc/resolv.conf`,
 // asked over UDP.

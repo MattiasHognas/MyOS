@@ -195,7 +195,6 @@ pub fn check(comptime Model: type, gpa: std.mem.Allocator, max_states: usize) Er
     };
 }
 
-// ---------------------------------------------------------------------------
 // Tests of the checker itself, on models small enough to work out by hand.
 
 const testing = std.testing;

@@ -27,7 +27,7 @@
 //! Before 2026-12-10 every `unlock` handed the mutex to the longest waiter:
 //! with several threads at a mutex held for 1.5 µs a time (myfs's
 //! `change`), each waited 7.4 µs, most of it for the next owner to be
-//! woken while the mutex was idle (`docs/development.md`, FS-2).
+//! woken while the mutex was idle (`docs/development.md`).
 //!
 //! Not recursive: locking a mutex the caller already holds is a bug and
 //! panics, as does unlocking one it does not hold.

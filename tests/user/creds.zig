@@ -118,7 +118,7 @@ pub fn main() noreturn {
     lib.exit(0);
 }
 
-// --- Dropped for good, and every way back refused.
+// Dropped for good, and every way back refused.
 
 fn dropForGood() noreturn {
     const groups = [_]u32{10};
@@ -171,7 +171,7 @@ fn afterExec() noreturn {
     lib.exit(0);
 }
 
-// --- The filesystem user and group.
+// The filesystem user and group.
 
 var path_buf: [40]u8 = undefined;
 
@@ -216,7 +216,7 @@ fn filesystemIds() noreturn {
     lib.exit(0);
 }
 
-// --- Each thread's own.
+// Each thread's own.
 
 const CLONE_VM = 0x100;
 const CLONE_FS = 0x200;
@@ -313,7 +313,7 @@ fn eachThread() noreturn {
     lib.exit(0);
 }
 
-// --- Who may signal whom.
+// Who may signal whom.
 
 /// `siginfo_t` as a signal with a value carries it.
 const SigInfo = extern struct {
@@ -380,7 +380,7 @@ fn signals() noreturn {
     lib.exit(0);
 }
 
-// --- Supplementary groups.
+// Supplementary groups.
 
 const MAX_GROUPS = 65536;
 

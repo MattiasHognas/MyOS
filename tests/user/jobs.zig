@@ -133,7 +133,7 @@ pub fn main() noreturn {
     var status: i32 = 0;
     expect(sigaction(SIGCHLD, @intFromPtr(&onChld), 0) == 0, 1);
 
-    // --- SIGSTOP and SIGCONT: a child that keeps writing stops writing.
+    // SIGSTOP and SIGCONT: a child that keeps writing stops writing.
     var pfd: [2]i32 = undefined;
     expect(lib.syscall(Sys.pipe2, @intFromPtr(&pfd), abi.O.NONBLOCK, 0) == 0, 2);
     const rd: u64 = @intCast(pfd[0]);
@@ -167,7 +167,7 @@ pub fn main() noreturn {
     expect(chld_count.load(.monotonic) > chld_mid, 12);
     if (status == 0xffff) expect(wait4(a, &status, 0) == a and status == SIGTERM, 13);
 
-    // --- SIGKILL ends a stopped process.
+    // SIGKILL ends a stopped process.
     const b = lib.syscall(Sys.fork, 0, 0, 0);
     if (b == 0) ticker(wr);
     kill(b, SIGSTOP);
@@ -176,7 +176,7 @@ pub fn main() noreturn {
     expect(wait4(b, &status, 0) == b and status == SIGKILL, 21);
     _ = drain(rd);
 
-    // --- SIGTSTP stops a process that does not handle it; one that stops
+    // SIGTSTP stops a process that does not handle it; one that stops
     // itself is continued, and ends as it likes.
     // (In a group of its own, whose parent is in another group of the
     // session: not orphaned. This process's own group is, since nothing
@@ -191,7 +191,7 @@ pub fn main() noreturn {
     kill(c, SIGCONT);
     expect(wait4(c, &status, 0) == c and status == 5 << 8, 31);
 
-    // --- A handler for SIGTSTP runs instead.
+    // A handler for SIGTSTP runs instead.
     const d = lib.syscall(Sys.fork, 0, 0, 0);
     if (d == 0) {
         if (sigaction(SIGTSTP, @intFromPtr(&onTstp), 0) != 0) lib.exit(1);
@@ -200,7 +200,7 @@ pub fn main() noreturn {
     }
     expect(wait4(d, &status, abi.WUNTRACED) == d and status == 0, 32);
 
-    // --- SIGCONT throws away a pending stop signal: a child that blocks
+    // SIGCONT throws away a pending stop signal: a child that blocks
     // SIGTSTP finds none pending after SIGCONT.
     // (Two pipes: one for "ready", one for "go".)
     var gfd: [2]i32 = undefined;
@@ -225,7 +225,7 @@ pub fn main() noreturn {
     expect(wait4(e, &status, 0) == e and status == 0, 42);
     for ([_]i32{ gfd[0], gfd[1], rfd[0], rfd[1] }) |fd| _ = lib.close(@intCast(fd));
 
-    // --- SA_NOCLDSTOP: no SIGCHLD for a stop.
+    // SA_NOCLDSTOP: no SIGCHLD for a stop.
     expect(sigaction(SIGCHLD, @intFromPtr(&onChld), SA_NOCLDSTOP) == 0, 50);
     const f = lib.syscall(Sys.fork, 0, 0, 0);
     if (f == 0) ticker(wr);
@@ -237,7 +237,7 @@ pub fn main() noreturn {
     expect(wait4(f, &status, 0) == f and status == SIGKILL, 53);
     _ = drain(rd);
 
-    // --- An orphaned group: this process's own (nothing in the session
+    // An orphaned group: this process's own (nothing in the session
     // started it). SIGTSTP is thrown away there; SIGSTOP is not.
     const k = lib.syscall(Sys.fork, 0, 0, 0);
     if (k == 0) {
@@ -270,7 +270,7 @@ pub fn main() noreturn {
     expect(wait4(grandchild, &status, 0) == grandchild and status == 1, 59); // SIGHUP
     for (nfd) |fd| _ = lib.close(@intCast(fd));
 
-    // --- The terminal: this process's group has it, so a child in a group
+    // The terminal: this process's group has it, so a child in a group
     // of its own is in the background.
     const my_group: i32 = @intCast(lib.syscall(Sys.getpgid, 0, 0, 0));
     expect(lib.syscall(Sys.ioctl, 0, TIOCSPGRP, @intFromPtr(&my_group)) == 0, 60);
@@ -314,7 +314,7 @@ pub fn main() noreturn {
     }
     expect(wait4(j, &status, 0) == j and status == 0, 66);
 
-    // --- A group lasts until its last process is waited for: the first
+    // A group lasts until its last process is waited for: the first
     // program of a pipeline may have ended when the shell puts the second
     // in its group and gives that group the terminal (`echo x | less`).
     {
@@ -348,7 +348,7 @@ pub fn main() noreturn {
         expect(wait4(late, &status, 0) == late and status == 0, 80);
     }
 
-    // --- SIGWINCH: a new window size is told to the foreground (this
+    // SIGWINCH: a new window size is told to the foreground (this
     // group, as no shell has set one), the same size again is not.
     {
         const SIGWINCH = 28;
@@ -364,7 +364,7 @@ pub fn main() noreturn {
         expect(sigaction(SIGWINCH, 0, 0) == 0, 76);
     }
 
-    // --- A SIGCONT handler after a stop: it runs, and sets the terminal.
+    // A SIGCONT handler after a stop: it runs, and sets the terminal.
     {
         const cont_child = lib.syscall(Sys.fork, 0, 0, 0);
         if (cont_child == 0) {

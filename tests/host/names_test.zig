@@ -340,7 +340,6 @@ test "names: lookups on several threads while others put in and take out" {
     try expect(c.count() <= 256 + names.GROUPS);
 }
 
-// ---------------------------------------------------------------------
 // The VFS walking through the cache (`vfs.zig`, `whatAt`)
 
 const vfs = @import("vfs");

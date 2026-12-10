@@ -284,7 +284,6 @@ pub fn init() void {
     }
 }
 
-// ---------------------------------------------------------------------
 // Syncs on a stack of their own
 
 /// Threads that sync objects for others (`syncAway`).

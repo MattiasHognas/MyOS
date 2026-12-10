@@ -102,7 +102,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.inotify_add_watch, in, @intFromPtr("/etc/motd"), 0xFFF | IN_ONLYDIR) == lib.err(.NOTDIR), 8);
     expect(lib.syscall(Sys.inotify_add_watch, in, @intFromPtr(dir), 0) == lib.err(.INVAL), 9); // no event
 
-    // --- A file made, written, closed.
+    // A file made, written, closed.
     const fd = lib.syscall(Sys.open, @intFromPtr(file), abi.O.WRONLY | abi.O.CREAT, 0o644);
     expect(!lib.isError(fd), 10);
     // poll: readable now.
@@ -115,14 +115,14 @@ pub fn main() noreturn {
     expect(has(got, w, IN_MODIFY, "f") != null, 13);
     expect(has(got, w, IN_CLOSE_WRITE, "f") != null, 14);
 
-    // --- A watch on the file itself, and new times.
+    // A watch on the file itself, and new times.
     const fwd: i32 = @intCast(lib.syscall(Sys.inotify_add_watch, in, @intFromPtr(file), IN_ATTRIB | IN_DELETE_SELF | IN_MODIFY));
     expect(fwd > 0 and fwd != w, 15);
     expect(lib.syscall6(Sys.utimensat, @bitCast(@as(i64, abi.AT_FDCWD)), @intFromPtr(file), 0, 0, 0, 0) == 0, 16);
     got = drain(in);
     expect(has(got, w, IN_ATTRIB, "f") != null and has(got, fwd, IN_ATTRIB, "") != null, 17);
 
-    // --- Renamed: two halves, one cookie.
+    // Renamed: two halves, one cookie.
     expect(lib.syscall(Sys.rename, @intFromPtr(file), @intFromPtr(moved), 0) == 0, 18);
     got = drain(in);
     const from = has(got, w, IN_MOVED_FROM, "f") orelse lib.exit(19);
@@ -138,7 +138,7 @@ pub fn main() noreturn {
         expect(has(got, fwd, IN_MODIFY, "") != null, 35);
     }
 
-    // --- Removed, and a directory made and removed in it.
+    // Removed, and a directory made and removed in it.
     expect(lib.syscall(Sys.mkdir, @intFromPtr(file), 0o755, 0) == 0, 23); // "f" again, as a directory
     expect(path1(Sys.rmdir, file) == 0, 24);
     expect(path1(Sys.unlink, moved) == 0, 25);
@@ -148,7 +148,7 @@ pub fn main() noreturn {
     // Its watch heard it go, under its new name.
     expect(has(got, fwd, IN_DELETE_SELF, "") != null and has(got, fwd, IN_IGNORED, "") != null, 36);
 
-    // --- A watched directory renamed: its watch, and the watch on a file
+    // A watched directory renamed: its watch, and the watch on a file
     // in it, follow; a watched file that a rename replaces is gone.
     {
         var a_buf: [48]u8 = undefined;
@@ -186,14 +186,14 @@ pub fn main() noreturn {
         expect(has(got, aw, IN_DELETE_SELF, "") != null and has(got, aw, IN_IGNORED, "") != null, 45);
     }
 
-    // --- rm_watch: IN_IGNORED; a buffer too small for one record.
+    // rm_watch: IN_IGNORED; a buffer too small for one record.
     expect(lib.syscall(Sys.inotify_rm_watch, in, @intCast(w), 0) == 0, 28);
     expect(lib.syscall(Sys.inotify_rm_watch, in, @intCast(w), 0) == lib.err(.INVAL), 29);
     expect(lib.syscall(Sys.read, in, @intFromPtr(&buf), 8) == lib.err(.INVAL), 30);
     got = drain(in);
     expect(got.len == 1 and got[0].wd == w and got[0].mask == IN_IGNORED, 31);
 
-    // --- A read that waits: a child makes the change.
+    // A read that waits: a child makes the change.
     const blocking = lib.syscall(Sys.inotify_init1, 0, 0, 0);
     const bw: i32 = @intCast(lib.syscall(Sys.inotify_add_watch, blocking, @intFromPtr(dir), IN_CREATE));
     const child = lib.syscall(Sys.fork, 0, 0, 0);

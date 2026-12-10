@@ -826,7 +826,6 @@ test "the same tree makes the same bytes; what mkerofs refuses" {
     try expectError(error.BadValue, mkerofs.make(gpa, &sample, .{ .label = "a label too long" ++ "!" }));
 }
 
-// ------------------------------------------------------------------
 // Other tools, where the host has them.
 
 /// Run a command in `dir`; null if the program is not there.

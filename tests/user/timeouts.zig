@@ -83,7 +83,7 @@ var big: [200 * 1024]u8 = @splat('t');
 pub fn main() noreturn {
     var buf: [64]u8 = undefined;
 
-    // --- Set, read back, and what is refused.
+    // Set, read back, and what is refused.
     const udp = lib.syscall(Sys.socket, AF.INET, SOCK.DGRAM, 0);
     const any = sockaddr(0);
     expect(lib.syscall(Sys.bind, udp, @intFromPtr(&any), @sizeOf(abi.SockaddrIn)) == 0, 1);
@@ -101,7 +101,7 @@ pub fn main() noreturn {
     expect(lib.syscall6(Sys.setsockopt, udp, abi.SOL.SOCKET, SO.RCVTIMEO, @intFromPtr(&tiny), 16, 0) == 0 and getTime(udp, SO.RCVTIMEO) == 1, 9);
     expect(setTime(udp, SO.RCVTIMEO, 150) == 0, 10);
 
-    // --- UDP: nothing comes; then something is there already.
+    // UDP: nothing comes; then something is there already.
     var started = nowMs();
     expect(gaveUp(recv(udp, &buf, 0), started, 150), 11);
     started = nowMs();
@@ -140,7 +140,7 @@ pub fn main() noreturn {
     _ = lib.syscall6(Sys.wait4, sender, @intFromPtr(&status), 0, 0, 0, 0);
     expect(status == 0 and lib.close(udp) == 0, 23);
 
-    // --- TCP: `accept` with nobody connecting; a connection has its
+    // TCP: `accept` with nobody connecting; a connection has its
     // listener's times; a receive with nothing to receive.
     const listener = lib.syscall(Sys.socket, AF.INET, SOCK.STREAM, 0);
     expect(lib.syscall(Sys.bind, listener, @intFromPtr(&any), @sizeOf(abi.SockaddrIn)) == 0 and lib.syscall(Sys.listen, listener, 4, 0) == 0, 30);
@@ -166,7 +166,7 @@ pub fn main() noreturn {
     expect(recv(s, &buf, 0) == 0 and nowMs() - started < 2000, 40);
     expect(lib.close(s) == 0 and lib.close(listener) == 0, 41);
 
-    // --- The Unix domain: a receive; and a send into a buffer nobody
+    // The Unix domain: a receive; and a send into a buffer nobody
     // empties goes as far as there is room, then gives up with that.
     var fds: [2]i32 = undefined;
     expect(lib.syscall6(Sys.socketpair, AF.UNIX, SOCK.STREAM, 0, @intFromPtr(&fds), 0, 0) == 0, 50);
@@ -201,7 +201,7 @@ pub fn main() noreturn {
     expect(status == 0, 58);
     expect(lib.close(a) == 0 and lib.close(b) == 0, 59);
 
-    // --- `connect` waits `SO_SNDTIMEO` at the most. TCP: to an address
+    // `connect` waits `SO_SNDTIMEO` at the most. TCP: to an address
     // whose segments are lost on the way (the kernel's test sets
     // 127.0.0.9 so), it gives up with `EINPROGRESS` and goes on, as on
     // Linux; the receive timeout has nothing to do with it.

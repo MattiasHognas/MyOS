@@ -173,7 +173,6 @@ pub fn main() noreturn {
     lib.exit(0);
 }
 
-// ---------------------------------------------------------------------------
 // EPOLLEXCLUSIVE
 
 fn sockaddr(port: u16) abi.SockaddrIn {
@@ -321,7 +320,6 @@ fn exclusive(on_linux: bool) void {
     _ = lib.close(listener);
 }
 
-// ---------------------------------------------------------------------------
 // The wait lists
 
 /// Wait on `fd` for ever: with `poll` (`how` 0) or an epoll instance (1);

@@ -1269,7 +1269,6 @@ test "FAT times to Unix time, and back" {
     try expectEqual(@as(u16, (0 << 9) | (1 << 5) | 1), fat32.toFatTime(0).date); // before 1980: its start
 }
 
-// ------------------------------------------------------------------
 // Linux's own tools, where the host has them.
 
 /// Run a command in `dir`; null if the program is not there.

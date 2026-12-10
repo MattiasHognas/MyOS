@@ -158,14 +158,14 @@ pub fn main() noreturn {
     const me: i32 = @intCast(lib.syscall(Sys.getpid, 0, 0, 0));
     var buf: [64]u8 = undefined;
 
-    // --- What is refused.
+    // What is refused.
     expect(lib.syscall(Sys.socket, AF.UNIX, 5, 0) == lib.err(.PROTONOSUPPORT), 1); // SOCK_SEQPACKET: not yet
     expect(lib.syscall(Sys.socket, AF.UNIX, SOCK.STREAM, 6) == lib.err(.PROTONOSUPPORT), 2);
     var fds: [2]i32 = undefined;
     expect(lib.syscall6(Sys.socketpair, AF.INET, SOCK.STREAM, 0, @intFromPtr(&fds), 0, 0) == lib.err(.OPNOTSUPP), 3);
     expect(lib.syscall6(Sys.socketpair, AF.UNIX, SOCK.STREAM, 0, 8, 0, 0) == lib.err(.FAULT), 4);
 
-    // --- A pair: bytes both ways.
+    // A pair: bytes both ways.
     expect(pair(SOCK.STREAM | SOCK.CLOEXEC, &fds) == 0, 10);
     const a: u64 = @intCast(fds[0]);
     const b: u64 = @intCast(fds[1]);
@@ -204,7 +204,7 @@ pub fn main() noreturn {
     expect(lib.read(@intCast(fds[1]), &buf) == 10 and lib.read(@intCast(fds[1]), &buf) == 0, 36);
     expect(lib.close(@intCast(fds[1])) == 0, 37);
 
-    // --- A listener at a path.
+    // A listener at a path.
     const path = "/tmp/unix-test.sock";
     _ = lib.syscall(Sys.unlink, @intFromPtr(path), 0, 0);
     const listener = socket(SOCK.STREAM);
@@ -231,7 +231,7 @@ pub fn main() noreturn {
     expect(connect(second, "/etc/motd") == lib.err(.CONNREFUSED), 56);
     expect(lib.close(second) == 0, 57);
 
-    // --- A child connects and sends 200 KiB; it gets the count back.
+    // A child connects and sends 200 KiB; it gets the count back.
     const child = lib.syscall(Sys.fork, 0, 0, 0);
     expect(!lib.isError(child), 60);
     if (child == 0) {
@@ -272,7 +272,7 @@ pub fn main() noreturn {
     expect(writeAll(conn, &count) and lib.close(conn) == 0, 68);
     expect(wait(child) == 0, 69);
 
-    // --- The queue of connections fills; one accepted makes room.
+    // The queue of connections fills; one accepted makes room.
     var waiting: [20]u64 = undefined;
     var made: usize = 0;
     while (made < waiting.len) : (made += 1) {
@@ -296,7 +296,7 @@ pub fn main() noreturn {
     expect(lib.close(first) == 0 and lib.close(late) == 0, 77);
     expect(lib.syscall(Sys.unlink, @intFromPtr(path), 0, 0) == 0 and fileKind(path) == 0, 78);
 
-    // --- An abstract name: no file, gone with its socket.
+    // An abstract name: no file, gone with its socket.
     const abstract = "\x00myos-unix-test";
     const al = socket(SOCK.STREAM);
     expect(bind(al, abstract) == 0 and lib.syscall(Sys.listen, al, 4, 0) == 0, 80);
@@ -313,7 +313,7 @@ pub fn main() noreturn {
     expect(connect(gone, abstract) == lib.err(.CONNREFUSED), 87);
     expect(lib.close(gone) == 0, 88);
 
-    // --- Datagrams.
+    // Datagrams.
     const dpath = "/tmp/unix-test.dgram";
     const spath = "/tmp/unix-test.sender";
     _ = lib.syscall(Sys.unlink, @intFromPtr(dpath), 0, 0);
@@ -350,7 +350,7 @@ pub fn main() noreturn {
     expect(lib.close(s) == 0, 110);
     expect(lib.syscall(Sys.unlink, @intFromPtr(dpath), 0, 0) == 0 and lib.syscall(Sys.unlink, @intFromPtr(spath), 0, 0) == 0, 111);
 
-    // --- epoll: edge-triggered, with the peer's shutdown.
+    // epoll: edge-triggered, with the peer's shutdown.
     expect(pair(SOCK.STREAM | SOCK.NONBLOCK, &fds) == 0, 120);
     const ep = lib.syscall(Sys.epoll_create1, 0, 0, 0);
     var ev: abi.EpollEvent = .{ .events = EPOLL.IN | EPOLL.RDHUP | EPOLL.ET, .data = 9 };
@@ -376,7 +376,7 @@ pub fn main() noreturn {
     expect(wait(waker) == 0, 132);
     expect(lib.close(@intCast(fds[0])) == 0 and lib.close(@intCast(fds[1])) == 0 and lib.close(ep) == 0, 133);
 
-    // --- A path given without its NUL, its length ending where the path
+    // A path given without its NUL, its length ending where the path
     // does, as D-Bus binds and connects (Linux's `unix_mkname_bsd` ends
     // it there): what follows in the structure is not part of it.
     {

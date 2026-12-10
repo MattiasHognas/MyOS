@@ -65,7 +65,7 @@ fn reap(pid: u64) void {
     if (code != 0) lib.exit(code);
 }
 
-// --- Sockets.
+// Sockets.
 
 const Addr = extern struct { family: u16 = AF.UNIX, path: [108]u8 = @splat(0) };
 
@@ -150,7 +150,7 @@ fn groupsAre(fd: u64, want: []const u32) bool {
     return len == 4 * want.len and std.mem.eql(u32, got[0..want.len], want);
 }
 
-// --- Messages with who sent them.
+// Messages with who sent them.
 
 const Creds = extern struct { head: abi.CmsgHdr, cred: Ucred, _pad: u32 = 0 };
 const CredsAndFd = extern struct { creds: Creds, head: abi.CmsgHdr, fd: i32, _pad: i32 = 0 };
@@ -188,7 +188,7 @@ fn gotAs(g: Got, n: u64, pid: u32, uid: u32, gid: u32) bool {
     return g.n == n and is(c, pid, uid, gid);
 }
 
-// --- The parts.
+// The parts.
 
 /// `SO_PEERCRED` and `SO_PEERGROUPS` of pairs and of nobody.
 fn pairs(me: u32) void {

@@ -192,7 +192,6 @@ pub fn makeVolume(dev: *const blk.Device, zeroed: bool) error{ Io, OutOfMemory, 
     fat32.format(disk, .{ .volume_id = @truncate(@as(u64, @bitCast(clock.wallNanos()))), .zeroed = zeroed }, scratch) catch |e| return if (e == error.Io) error.Io else error.Unrecognized;
 }
 
-// ---------------------------------------------------------------------
 // Mounting
 
 fn open(dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*blockfs.Mounted {
@@ -339,7 +338,6 @@ fn volumeOf(ctx: *anyopaque) *Volume {
     return @fieldParentPtr("common", blockfs.mountedOf(ctx));
 }
 
-// ---------------------------------------------------------------------
 // Committing
 
 var list_lock: Mutex = .{};
@@ -479,7 +477,6 @@ fn commitAllLocked(v: *Volume) vfs.Error!void {
     if (first_error) |e| return e;
 }
 
-// ---------------------------------------------------------------------
 // Helpers
 
 fn setNow(v: *Volume) void {
@@ -597,7 +594,6 @@ fn attributesFor(attributes: u8, mode: u16) vfs.Error!u8 {
     return attributes | fat32.ATTR.READ_ONLY;
 }
 
-// ---------------------------------------------------------------------
 // The filesystem's functions (`vfs.Fs`): each with the volume locked
 
 fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
@@ -905,7 +901,6 @@ fn statfs(ctx: *anyopaque, out: *vfs.Space) void {
     };
 }
 
-// ---------------------------------------------------------------------
 // The nodes' functions (`vfs.Ops`)
 
 const ops: vfs.Ops = .{
@@ -1234,7 +1229,6 @@ fn truncate(node: *const vfs.Node, new_size: u64) vfs.Error!void {
     return cut;
 }
 
-// ---------------------------------------------------------------------
 // Files' pages in the cache
 
 /// The cache object of the file `f` (`v` locked), held once for the

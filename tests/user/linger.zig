@@ -119,7 +119,7 @@ fn waitFor(pid: u64) i32 {
 }
 
 pub fn main() noreturn {
-    // --- Set and read back.
+    // Set and read back.
     const kinds = [_]u64{
         lib.syscall(Sys.socket, AF.INET, SOCK.STREAM, 0),
         lib.syscall(Sys.socket, AF.INET, SOCK.DGRAM, 0),
@@ -149,7 +149,7 @@ pub fn main() noreturn {
         expect(lib.close(fd) == 0, 15);
     }
 
-    // --- No time: `close` resets.
+    // No time: `close` resets.
     {
         const l = listener();
         const c = connectTo(l);
@@ -168,7 +168,7 @@ pub fn main() noreturn {
         expect(lib.close(s) == 0 and lib.close(l) == 0, 26);
     }
 
-    // --- A time, and a reader that starts late: `close` waits for it to
+    // A time, and a reader that starts late: `close` waits for it to
     // take everything. (The descriptor does not wait: Linux lingers all
     // the same.)
     {
@@ -198,7 +198,7 @@ pub fn main() noreturn {
         expect(lib.close(@intCast(counted[0])) == 0 and lib.close(@intCast(counted[1])) == 0 and lib.close(l) == 0, 37);
     }
 
-    // --- The time is up first (a second: what `l_linger` counts in):
+    // The time is up first (a second: what `l_linger` counts in):
     // `close` returns then, and the connection goes on, in order.
     {
         const l = listener();
@@ -231,7 +231,7 @@ pub fn main() noreturn {
         expect(lib.close(l) == 0, 48);
     }
 
-    // --- A process that ends does not linger: its connection is closed
+    // A process that ends does not linger: its connection is closed
     // in order behind it.
     {
         const l = listener();

@@ -180,13 +180,13 @@ pub fn main() noreturn {
     const args = lib.argv();
     if (args.len > 1) hostEcho(std.fmt.parseInt(u16, std.mem.span(args[1]), 10) catch lib.exit(99));
 
-    // --- What is refused.
+    // What is refused.
     expect(lib.syscall(Sys.socket, AF.INET6, SOCK.STREAM, 0) == lib.err(.AFNOSUPPORT), 1);
     expect(lib.syscall(Sys.socket, AF.INET, 5, 0) == lib.err(.PROTONOSUPPORT), 2);
     expect(lib.syscall(Sys.listen, 1, 5, 0) == lib.err(.NOTSOCK), 3); // the terminal
     expect(lib.syscall(Sys.listen, 99, 5, 0) == lib.err(.BADF), 4);
 
-    // --- A listener on a port the kernel chooses.
+    // A listener on a port the kernel chooses.
     const listener = socket(SOCK.CLOEXEC);
     expect(!lib.isError(listener), 10);
     expect(setOption(listener, abi.SOL.SOCKET, abi.SO.REUSEADDR, 1) == 0 and option(listener, abi.SOL.SOCKET, abi.SO.REUSEADDR) == 1, 11);
@@ -214,7 +214,7 @@ pub fn main() noreturn {
     expect(option(listener, abi.IPPROTO.TCP, abi.TCP.NODELAY) == 0, 26);
     expect(setOption(listener, abi.IPPROTO.TCP, abi.TCP.NODELAY, 1) == 0 and option(listener, abi.IPPROTO.TCP, abi.TCP.NODELAY) == 1, 27);
 
-    // --- A client in a child; the connection, accepted.
+    // A client in a child; the connection, accepted.
     const child = lib.syscall(Sys.fork, 0, 0, 0);
     expect(!lib.isError(child), 30);
     if (child == 0) client(port);
@@ -234,7 +234,7 @@ pub fn main() noreturn {
     expect(setOption(conn, abi.IPPROTO.TCP, abi.TCP.QUICKACK, 0) == 0 and option(conn, abi.IPPROTO.TCP, abi.TCP.QUICKACK) == 0, 39);
     expect(setOption(conn, abi.IPPROTO.TCP, abi.TCP.QUICKACK, 1) == 0 and option(conn, abi.IPPROTO.TCP, abi.TCP.QUICKACK) == 1, 47);
 
-    // --- The megabyte, read as it comes and checked; then the end.
+    // The megabyte, read as it comes and checked; then the end.
     var got: usize = 0;
     while (true) {
         const n = recv(conn, &big, 0);
@@ -252,7 +252,7 @@ pub fn main() noreturn {
     expect(lib.close(conn) == 0, 45);
     expect(wait(child) == 0, 46);
 
-    // --- `sendfile` to a connection: a file's bytes sent by the kernel,
+    // `sendfile` to a connection: a file's bytes sent by the kernel,
     // as web servers send what they serve. A file of the image, 40 000
     // bytes of it from an offset given (which moves; the file's stays),
     // then some from the file's own offset; read at the other end and
@@ -302,7 +302,7 @@ pub fn main() noreturn {
         expect(lib.close(file) == 0 and lib.close(out) == 0, 187);
     }
 
-    // --- Without waiting: a connection in progress, then made.
+    // Without waiting: a connection in progress, then made.
     const c = socket(SOCK.NONBLOCK);
     expect(recv(c, &buf, 0) == lib.err(.NOTCONN), 50);
     expect(lib.syscall(Sys.getpeername, c, @intFromPtr(&peer), @intFromPtr(&peer_len)) == lib.err(.NOTCONN), 51);
@@ -315,7 +315,7 @@ pub fn main() noreturn {
     const s = lib.syscall6(Sys.accept4, listener, 0, 0, SOCK.NONBLOCK, 0, 0);
     expect(!lib.isError(s), 57);
 
-    // --- epoll on both ends: readable when data comes, edge-triggered;
+    // epoll on both ends: readable when data comes, edge-triggered;
     // the peer's close as EPOLLRDHUP.
     const ep = lib.syscall(Sys.epoll_create1, 0, 0, 0);
     var ev: abi.EpollEvent = .{ .events = EPOLL.IN | EPOLL.RDHUP | EPOLL.ET, .data = 7 };
@@ -344,7 +344,7 @@ pub fn main() noreturn {
     expect(recv(c, &buf, 0) == 0, 77);
     expect(lib.close(c) == 0, 78);
 
-    // --- Nobody listening: refused, at once or by SO_ERROR.
+    // Nobody listening: refused, at once or by SO_ERROR.
     expect(lib.close(listener) == 0, 80);
     const refused = socket(0);
     expect(connect(refused, LOOPBACK, port) == lib.err(.CONNREFUSED), 81);
@@ -367,7 +367,7 @@ pub fn main() noreturn {
     }
     expect(lib.close(late) == 0, 87);
 
-    // --- A peer that goes away with data unread: a reset, then EPIPE.
+    // A peer that goes away with data unread: a reset, then EPIPE.
     const l2 = socket(0);
     expect(bind(l2, .{ 0, 0, 0, 0 }, 0) == 0 and lib.syscall(Sys.listen, l2, 4, 0) == 0, 90);
     const port2 = portOf(l2, Sys.getsockname) orelse 0;

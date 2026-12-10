@@ -37,7 +37,6 @@ const gpa = std.testing.allocator;
 const ROOT = myfs.ROOT_INO;
 const BS = fmt.BLOCK;
 
-// ---------------------------------------------------------------------------
 // Disks
 
 /// A disk in memory that can record what is written to it and run a
@@ -173,7 +172,6 @@ pub fn expectClean(d: *Disk) !void {
     }
 }
 
-// ---------------------------------------------------------------------------
 // What a volume holds, as one number: every name, type, mode, owner, link
 // count, size, time and byte, walked from the root in a fixed order.
 
@@ -230,7 +228,6 @@ fn digestDir(v: *Volume, dir: u64, h: *std.hash.Wyhash, depth: usize, budget: *u
     }
 }
 
-// ---------------------------------------------------------------------------
 // The model: a tree of nodes in memory with POSIX's rules, and the same
 // times as the volume stamps.
 
@@ -680,7 +677,6 @@ fn compareDir(v: *Volume, m: *Model, id: usize, ino: u64, ids: *std.AutoHashMapU
     try expectEqual(n.entries.count(), listed);
 }
 
-// ---------------------------------------------------------------------------
 // Random operations on both
 
 const Run = struct {
@@ -1065,7 +1061,6 @@ const Run = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
 // The crash property
 
 /// What a crash at a flush must find, and what was found.
@@ -1800,7 +1795,6 @@ test "myfs: where a file's blocks lie: one piece for a file written in one go, a
     try expectEqual(whole, (try v.pieceOf(c, 0, 150)).?);
 }
 
-// ---------------------------------------------------------------------------
 // Readers in parallel (`Volume.shared_readers`: the kernel's locking,
 // `docs/filesystem.md`, "Locking in the kernel")
 

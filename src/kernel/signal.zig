@@ -218,7 +218,6 @@ fn ignored(p: *Process, sig: u32) bool {
     return action.handler == SIG_IGN or (action.handler == SIG_DFL and defaultAction(sig) == .ignore);
 }
 
-// ---------------------------------------------------------------------------
 // Sending
 
 /// The first real-time signal (`SIGRTMIN` as the kernel numbers them; C
@@ -458,7 +457,6 @@ pub fn takeInto(t: *Thread, p: *Process, allowed: u64, out: *Taken) bool {
     return false;
 }
 
-// ---------------------------------------------------------------------------
 // Faults
 
 /// A fault in user mode, which a program may handle: queue its signal for
@@ -496,7 +494,6 @@ pub fn fault(vector: u64, error_code: u64, cr2: u64, rip: u64, past_end: bool) b
     return true;
 }
 
-// ---------------------------------------------------------------------------
 // Delivery
 
 /// The registers a thread returns to user mode with, whichever way it
@@ -857,7 +854,6 @@ fn copyXsaveMarks(fpstate: u64, area_size: usize) !void {
     try uaccess.copyToUser(fpstate + area_size, &sf.XSAVE_END);
 }
 
-// ---------------------------------------------------------------------------
 // Calls
 
 /// `rt_sigreturn`: put back what the frame at the calling thread's stack

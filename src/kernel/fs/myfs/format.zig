@@ -43,7 +43,6 @@ pub var crc_fn: *const fn (bytes: []const u8) u32 = crcByTable;
 /// What a damaged volume gives.
 pub const Corrupt = error{Corrupt};
 
-// ---------------------------------------------------------------------------
 // Keys
 
 /// What an item in the tree is. The number is part of the key, so items of
@@ -116,7 +115,6 @@ pub const Key = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
 // Superblock
 
 pub const MAGIC = "MyOS-fs\x00".*;
@@ -374,7 +372,6 @@ pub const Superblock = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
 // The free-space map's index blocks. A bitmap block is bits alone: bit
 // `i % 8` of byte `i / 8` of bitmap block `n` is block `n * BITS_PER_BITMAP + i`,
 // set when the block is used. Its checksum is in its index block.
@@ -409,7 +406,6 @@ pub fn checkIndexHeader(in: *const [BLOCK]u8, region: u1, number: u32, count: u3
     for (in[INDEX_HEADER + 4 * @as(usize, count) ..]) |b| if (b != 0) return error.Corrupt;
 }
 
-// ---------------------------------------------------------------------------
 // Tree nodes
 
 pub const NODE_MAGIC: u32 = 0x444e_594d; // "MYND"
@@ -467,7 +463,6 @@ pub const NodeHeader = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
 // Items
 
 /// The root directory's inode number. 0 is never an inode.
@@ -865,8 +860,6 @@ pub const Extent = struct {
         for (0..count) |i| out.csums[i] = get(u32, in, HEADER + 4 * i);
     }
 };
-
-// ---------------------------------------------------------------------------
 
 /// Write `v` little-endian at offset `at` of `b`.
 pub fn put(comptime T: type, b: []u8, at: usize, v: T) void {

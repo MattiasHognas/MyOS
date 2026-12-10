@@ -94,7 +94,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     return if (r.failures == 0 and writes != 0) 0 else 1;
 }
 
-// ---------------------------------------------------------------------
 // A myfs volume's record (`--myfs`)
 
 /// What the check of a myfs crash state keeps: the marks seen so far, and

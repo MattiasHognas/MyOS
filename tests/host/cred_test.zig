@@ -44,7 +44,7 @@ fn allStates() [81]c.Ids {
     return out;
 }
 
-// --- The model, from the man pages' words.
+// The model, from the man pages' words.
 
 const Result = c.Error!c.Ids;
 
@@ -245,7 +245,7 @@ test "a table of cases, written out" {
     for (cases) |k| try expect(same(run(k), k.want));
 }
 
-// --- Capabilities: capabilities(7), capset(2), prctl(2).
+// Capabilities: capabilities(7), capset(2), prctl(2).
 
 const ALL = c.ALL_CAPS;
 const SB = c.SECURE;

@@ -632,7 +632,6 @@ pub fn patternByte(offset: u64) u8 {
     return @truncate((x >> 24) ^ (offset >> 9));
 }
 
-// ------------------------------------------------------------------
 // The command line.
 
 pub const usage =

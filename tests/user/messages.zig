@@ -346,7 +346,7 @@ fn passing() void {
     var buf: [32]u8 = undefined;
     var into = [_]IoVec{piece(&buf)};
 
-    // --- A stream: two descriptors with one message; they are the
+    // A stream: two descriptors with one message; they are the
     // receiver's own, and work when the sender's are closed.
     const s = pair(SOCK.STREAM);
     const p = pipe();
@@ -366,7 +366,7 @@ fn passing() void {
     expect(lib.close(w) == 0 and atEnd(p[0]), 109); // that was the last writer
     expect(lib.close(r) == 0, 110);
 
-    // --- Two messages, each with its own: a read ends where the next
+    // Two messages, each with its own: a read ends where the next
     // message with descriptors begins.
     const q = pipe();
     expect(sendFds(s[0], "ab", 1, .{@intCast(q[0])}) == 2 and sendFds(s[0], "cd", 1, .{@intCast(q[1])}) == 2, 111);
@@ -385,7 +385,7 @@ fn passing() void {
     expect(lib.syscall(Sys.write, second, @intFromPtr("!"), 1) == 1 and lib.read(first, &buf) == 1 and buf[0] == '!', 116);
     expect(lib.close(first) == 0 and lib.close(second) == 0 and lib.close(q[0]) == 0 and lib.close(q[1]) == 0, 117);
 
-    // --- Descriptors nobody takes are let go of: read without a control
+    // Descriptors nobody takes are let go of: read without a control
     // buffer, with one too small, and left behind when the socket closes.
     for (0..3) |how| {
         const t = pipe();
@@ -432,7 +432,7 @@ fn passing() void {
         expect(lib.close(@intCast(got.fds[0])) == 0 and atEnd(t[0]) and lib.close(t[0]) == 0, 139);
     }
 
-    // --- What is refused; the descriptors stay the sender's.
+    // What is refused; the descriptors stay the sender's.
     {
         const t = pipe();
         expect(sendFds(s[0], "", 1, .{@intCast(t[1])}) == lib.err(.INVAL), 140); // a stream needs a byte to carry them
@@ -456,7 +456,7 @@ fn passing() void {
     }
     expect(lib.close(s[0]) == 0 and lib.close(s[1]) == 0, 149);
 
-    // --- Datagrams: each carries its own; an empty one can too.
+    // Datagrams: each carries its own; an empty one can too.
     {
         const d = pair(SOCK.DGRAM);
         const t = pipe();
@@ -476,7 +476,7 @@ fn passing() void {
         expect(lib.close(d[0]) == 0 and lib.close(d[1]) == 0, 156);
     }
 
-    // --- A socket passed over a socket, to another process: the child
+    // A socket passed over a socket, to another process: the child
     // answers on what it was handed.
     {
         const link = pair(SOCK.STREAM);
@@ -509,7 +509,7 @@ fn passing() void {
 /// a TCP stream's bytes are taken and not stored.
 fn truncation() void {
     var small: [4]u8 = undefined;
-    // --- UDP.
+    // UDP.
     {
         const a = udpSocket();
         const b = udpSocket();
@@ -535,7 +535,7 @@ fn truncation() void {
         expect(recvmsg(b, &in, abi.MSG.TRUNC) == 15 and in.flags == 0, 176);
         expect(lib.close(a) == 0 and lib.close(b) == 0, 177);
     }
-    // --- The Unix domain, datagrams.
+    // The Unix domain, datagrams.
     {
         var fds: [2]i32 = undefined;
         expect(lib.syscall6(Sys.socketpair, AF.UNIX, SOCK.DGRAM, 0, @intFromPtr(&fds), 0, 0) == 0, 180);
@@ -549,7 +549,7 @@ fn truncation() void {
         expect(lib.syscall6(Sys.recvfrom, b, @intFromPtr(&small), small.len, 0, 0, 0) == 4, 184);
         expect(lib.close(a) == 0 and lib.close(b) == 0, 185);
     }
-    // --- TCP: taken, not stored (the buffer is not even looked at).
+    // TCP: taken, not stored (the buffer is not even looked at).
     {
         const listener = lib.syscall(Sys.socket, AF.INET, SOCK.STREAM, 0);
         const any = sockaddr(0);

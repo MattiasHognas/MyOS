@@ -1113,7 +1113,6 @@ pub const Volume = struct {
         return error.NotFound;
     }
 
-    // -----------------------------------------------------------------
     // Indexes of large directories' names
 
     fn indexOf(v: *Volume, dir: u32) ?*Index {
@@ -1296,7 +1295,6 @@ pub const Volume = struct {
         if (out.kind == .directory and !v.validCluster(out.first_cluster)) return error.Damaged;
     }
 
-    // -----------------------------------------------------------------
     // Writing (the rules are at the top of the file)
 
     /// Begin changing the volume: the clean-unmount bit cleared, and that
@@ -2330,7 +2328,6 @@ fn put(comptime T: type, b: []u8, at: usize, v: T) void {
 
 const zero_sector: [MAX_SECTOR]u8 = @splat(0);
 
-// ---------------------------------------------------------------------
 // What writing needs besides the volume
 
 /// A file being written: what its entry says, kept in memory while it

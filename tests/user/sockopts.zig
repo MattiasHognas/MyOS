@@ -81,7 +81,7 @@ fn opened(fd: u64, ms: u64) bool {
 }
 
 pub fn main() noreturn {
-    // --- The keepalive times.
+    // The keepalive times.
     const l = listener(4);
     expect(option(l, abi.IPPROTO.TCP, TCP.KEEPIDLE) == 7200 and option(l, abi.IPPROTO.TCP, TCP.KEEPINTVL) == 75 and option(l, abi.IPPROTO.TCP, TCP.KEEPCNT) == 9, 1);
     expect(setOption(l, abi.IPPROTO.TCP, TCP.KEEPIDLE, 60) == 0 and setOption(l, abi.IPPROTO.TCP, TCP.KEEPINTVL, 10) == 0 and setOption(l, abi.IPPROTO.TCP, TCP.KEEPCNT, 3) == 0, 2);
@@ -109,7 +109,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.write, c, @intFromPtr("alive"), 5) == 5 and lib.read(s, &buf) == 5, 16);
     expect(lib.close(c) == 0 and lib.close(s) == 0 and lib.close(l) == 0, 17);
 
-    // --- The backlog: two wait to be accepted, a third does not get in.
+    // The backlog: two wait to be accepted, a third does not get in.
     const small = listener(2);
     const small_port = portOf(small);
     const first = connecting(small_port);
@@ -133,7 +133,7 @@ pub fn main() noreturn {
     expect(lib.close(first) == 0 and lib.close(second) == 0 and lib.close(third) == 0 and lib.close(a1) == 0, 28);
     expect(lib.close(small) == 0, 29);
 
-    // --- Local ports (as Linux's `__inet_hash_connect`): the range
+    // Local ports (as Linux's `__inet_hash_connect`): the range
     // `ip_local_port_range` tells; connections to one peer take even
     // ports, each on from the last, none twice; a port bound to that
     // already has a connection to the peer is `EADDRNOTAVAIL`.

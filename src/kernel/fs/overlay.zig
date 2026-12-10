@@ -396,7 +396,6 @@ inline fn whatIn(o: *const Overlay, i: usize, path: []const u8, out: *vfs.What, 
     vfs.whatIn(o.layers[i], path, out, target);
 }
 
-// ---------------------------------------------------------------------
 // A path walked over the layers
 
 /// What the layers have at a path (`find`).
@@ -585,7 +584,6 @@ noinline fn reachWalk(o: *const Overlay, path: []const u8) u8 {
     return applies;
 }
 
-// ---------------------------------------------------------------------
 // Looking
 
 fn handleOf(layer: usize, inner: u64) u64 {
@@ -1025,7 +1023,6 @@ noinline fn emptyDir(o: *const Overlay, dir: []const u8, f: *const Found) vfs.Er
     return true;
 }
 
-// ---------------------------------------------------------------------
 // Changing: on the top layer
 
 /// The top layer, which changes go to.
@@ -1672,7 +1669,6 @@ noinline fn copied(o: *Overlay, at: *const vfs.Name, keep_data: bool) vfs.Change
     return 0;
 }
 
-// ---------------------------------------------------------------------
 // Open files of lower layers, which follow their copy
 
 /// A file of a lower layer, open: what every node `lookup` and `nodeOf`
@@ -1960,7 +1956,6 @@ fn followNow(node: *const vfs.Node) vfs.Node {
     return vfs.nodeNow(followOf(node).now());
 }
 
-// ---------------------------------------------------------------------
 // The top's own
 
 /// `vfs.Fs.busy`: mounted for good, or not. The layers are not asked: a

@@ -251,7 +251,7 @@ fn touchBus() void {
     _ = @as(*const volatile u8, @ptrFromInt(bus_at)).*;
 }
 
-// --- Threads.
+// Threads.
 
 const WORKERS = 3;
 const STACK_SIZE = 64 * 1024;
@@ -300,7 +300,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.mkdir, @intFromPtr(dir_z), 0o755, 0) == 0, 2);
     expect(lib.syscall(Sys.chdir, @intFromPtr(dir_z), 0, 0) == 0, 3);
 
-    // --- lazy: 2 MiB mapped, three pages touched, then all of them.
+    // lazy: 2 MiB mapped, three pages touched, then all of them.
     {
         const pages = 512;
         const fd = patterned("lazy", pages);
@@ -325,7 +325,7 @@ pub fn main() noreturn {
         expect(lib.close(fd) == 0 and unlink("lazy") == 0, 19);
     }
 
-    // --- huge: a terabyte, touched at three places.
+    // huge: a terabyte, touched at three places.
     {
         const fd = open("huge", O.RDWR | O.CREAT);
         expect(!lib.isError(fd) and lib.syscall(Sys.ftruncate, fd, 1 << 40, 0) == 0, 20);
@@ -339,7 +339,7 @@ pub fn main() noreturn {
         expect(lib.munmap(m, 1 << 40) == 0 and lib.close(fd) == 0 and unlink("huge") == 0, 25);
     }
 
-    // --- code: run from a mapping of a file on the volume.
+    // code: run from a mapping of a file on the volume.
     {
         const fd = open("code", O.RDWR | O.CREAT | O.TRUNC);
         const code = [_]u8{ 0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3 }; // mov eax, 42; ret
@@ -351,7 +351,7 @@ pub fn main() noreturn {
         expect(lib.munmap(m, 3 * PAGE) == 0 and lib.close(fd) == 0 and unlink("code") == 0, 33);
     }
 
-    // --- copies: the kernel's copies fault on pages not read yet.
+    // copies: the kernel's copies fault on pages not read yet.
     {
         const a = patterned("a", 4);
         const b = open("b", O.RDWR | O.CREAT | O.TRUNC);
@@ -376,7 +376,7 @@ pub fn main() noreturn {
         expect(lib.close(a) == 0 and lib.close(b) == 0 and unlink("a") == 0 and unlink("b") == 0, 50);
     }
 
-    // --- sigbus: past the end, and past an end cut short under it.
+    // sigbus: past the end, and past an end cut short under it.
     {
         const fd = patterned("short", 4);
         const m = mmap(0, 5 * PAGE, R, PRIVATE, fd, 0);
@@ -393,7 +393,7 @@ pub fn main() noreturn {
         expect(lib.munmap(m, 5 * PAGE) == 0 and lib.close(fd) == 0 and unlink("short") == 0, 62);
     }
 
-    // --- threads: four at once on the same pages.
+    // threads: four at once on the same pages.
     {
         const fd = patterned("marked", MARKED_PAGES);
         shared_map = mmap(0, MARKED_PAGES * PAGE, RW, PRIVATE, fd, 0);
@@ -631,7 +631,7 @@ fn sharedMarker(who: usize) callconv(.c) u32 {
 
 /// Shared mappings of a myfs file (`filemap.zig`).
 fn sharedParts(dir: []const u8) void {
-    // --- One copy: the mapping's writes are `read`'s, `write`'s are the
+    // One copy: the mapping's writes are `read`'s, `write`'s are the
     // mapping's.
     {
         const fd = patterned("shared", 8);
@@ -701,7 +701,7 @@ fn sharedParts(dir: []const u8) void {
         expect(unlink("shared") == 0, 119);
     }
 
-    // --- Cut short under the mapping: pages past the new end, touched
+    // Cut short under the mapping: pages past the new end, touched
     // before, are gone (`SIGBUS`); the last one's tail reads as zeroes;
     // grown again, zeroes.
     {
@@ -722,7 +722,7 @@ fn sharedParts(dir: []const u8) void {
         _ = lib.syscall6(Sys.rt_sigaction, SIGBUS, @intFromPtr(&dfl), 0, abi.SIGSET_SIZE, 0, 0);
     }
 
-    // --- Four threads write the same shared pages while the main thread
+    // Four threads write the same shared pages while the main thread
     // writes them back over and over: no write is lost.
     {
         const fd = patterned("together", SHARED_PAGES);
@@ -764,7 +764,7 @@ fn sharedParts(dir: []const u8) void {
     }
 }
 
-// --- Private mappings: the cache's pages until written.
+// Private mappings: the cache's pages until written.
 
 /// `MemFree` of `/proc/meminfo`, in pages.
 fn freePages() u64 {
@@ -783,7 +783,7 @@ const ONCE_PAGES = 256;
 const ONCE_CHILDREN = 8;
 
 fn privateParts() void {
-    // --- seen: what `write` puts in the file is seen through a private
+    // seen: what `write` puts in the file is seen through a private
     // mapping on a page it has read (the cache's page), not on one it has
     // written (its own copy), as on Linux.
     {
@@ -801,7 +801,7 @@ fn privateParts() void {
         expect(lib.munmap(m, 4 * PAGE) == 0 and lib.close(fd) == 0 and unlink("seen") == 0, 157);
     }
 
-    // --- own: a write leaves the file, another mapping and the other
+    // own: a write leaves the file, another mapping and the other
     // process as they were; a child made by `fork` has the parent's
     // copies and the file's pages, and its own write is its own.
     {
@@ -831,7 +831,7 @@ fn privateParts() void {
         expect(lib.munmap(a, 4 * PAGE) == 0 and lib.munmap(b, 4 * PAGE) == 0 and lib.close(fd) == 0 and unlink("own") == 0, 167);
     }
 
-    // --- cut: pages past a cut are taken out of a private mapping,
+    // cut: pages past a cut are taken out of a private mapping,
     // read ones and written ones alike (Linux: `SIGBUS` for both).
     {
         const act = abi.SigAction{ .handler = @intFromPtr(&onBus), .flags = SA_SIGINFO | SA_RESTORER, .restorer = @intFromPtr(&fm_restorer), .mask = 0 };
@@ -849,7 +849,7 @@ fn privateParts() void {
         _ = lib.syscall6(Sys.rt_sigaction, SIGBUS, @intFromPtr(&dfl), 0, abi.SIGSET_SIZE, 0, 0);
     }
 
-    // --- once: eight processes, each mapping the same 1 MiB of a file
+    // once: eight processes, each mapping the same 1 MiB of a file
     // private and reading it, take its pages once, not eight times.
     {
         const fd = patterned("once", ONCE_PAGES);
@@ -896,7 +896,7 @@ fn privateParts() void {
     }
 }
 
-// --- A program run from a file on the volume: its segments mapped from
+// A program run from a file on the volume: its segments mapped from
 // the cache's pages (`elf.loadAt`), its data and `.bss` as they are to be.
 
 var exec_data: u64 = 0x1234_5678_9ABC_DEF0;

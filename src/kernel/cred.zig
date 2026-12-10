@@ -20,7 +20,7 @@
 //! `security/commoncap.c`'s rule. User 0 starts with every capability;
 //! a program a process of user 0 runs gets the bounding set again
 //! (`exec`), and one of another user gets only its ambient set. Files
-//! carry no capabilities yet (`security.capability`: VIEW-21); their
+//! carry no capabilities yet (`security.capability`); their
 //! set-user-ID and set-group-ID bits give the program their owner and
 //! group (`exec`, Linux's `bprm_fill_uid`), and a write or a `chown`
 //! clears them (`privsRemovedByWrite`, `privsRemovedByChown`).
@@ -436,7 +436,7 @@ pub const File = struct {
 
 /// The credentials a program `execve` starts runs under, `old` the
 /// caller's with its sorted supplementary `groups`, run from `file` (a
-/// file without capabilities of its own, VIEW-21). First Linux's
+/// file without capabilities of its own). First Linux's
 /// `bprm_fill_uid`: a set-user-ID file's owner becomes the effective
 /// user and a set-group-ID file's group the effective group (only with
 /// the group's execute bit), not under `nosuid` and not with

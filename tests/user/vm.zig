@@ -149,7 +149,7 @@ pub fn main() noreturn {
         lib.exit(98); // it survived what should have killed it
     }
 
-    // --- brk: the heap grows and shrinks, and what comes back is zeroed.
+    // brk: the heap grows and shrinks, and what comes back is zeroed.
     const heap0 = lib.brk(0);
     expect(heap0 != 0 and !lib.isError(heap0), 1);
     expect(lib.brk(heap0 + 100_000) == heap0 + 100_000, 2);
@@ -162,7 +162,7 @@ pub fn main() noreturn {
     expect(lib.brk(heap0 - 1) == heap0 + 100_000, 8); // below the start: refused, unchanged
     expect(lib.brk(heap0) == heap0, 9);
 
-    // --- A fault that says the page was there, for a page that has gone
+    // A fault that says the page was there, for a page that has gone
     // meanwhile (another thread gave it back between the fault and the
     // kernel's look at it): not an error, the access is tried again. The
     // test kernel has a call that hands the kernel such a fault
@@ -186,7 +186,7 @@ pub fn main() noreturn {
     bytes(late, 1)[0] = 9;
     expect(lib.munmap(late, 4 * PAGE) == 0, 148);
 
-    // --- A reservation far larger than memory costs nothing; committing
+    // A reservation far larger than memory costs nothing; committing
     // a piece of it gives memory, and only that piece.
     const big = lib.mmap(0, 4 * GIB, PROT.NONE, MAP.NORESERVE);
     expect(!lib.isError(big) and big % PAGE == 0, 10);
@@ -201,7 +201,7 @@ pub fn main() noreturn {
     expect(bytes(window, MIB)[12345] == @as(u8, @truncate(12345 * 7)), 16);
     expect(lib.munmap(big, 4 * GIB) == 0, 17);
 
-    // --- A mapping reads as zeroes before anything is written to it.
+    // A mapping reads as zeroes before anything is written to it.
     const a = lib.mmap(0, 16 * PAGE, RW, 0);
     expect(!lib.isError(a), 20);
     expect(allZero(a, 16 * PAGE), 21);
@@ -225,13 +225,13 @@ pub fn main() noreturn {
     expect(lib.mmap(hint, PAGE, RW, 0) == hint, 30);
     expect(lib.munmap(hint, PAGE) == 0 and lib.munmap(b, PAGE) == 0 and lib.munmap(c, PAGE) == 0, 31);
 
-    // --- madvise gives pages back; they return as zeroes.
+    // madvise gives pages back; they return as zeroes.
     expect(bytes(a + 2 * PAGE, 1)[0] == 0x5A, 32);
     expect(lib.syscall(Sys.madvise, a + 2 * PAGE, PAGE, abi.MADV.DONTNEED) == 0, 33);
     expect(allZero(a + 2 * PAGE, PAGE) and bytes(a + 3 * PAGE, 1)[0] == 0x5A, 34);
     expect(lib.syscall(Sys.madvise, a, PAGE, 14) == 0, 35); // advice the kernel ignores
 
-    // --- The kernel can write to memory nothing has touched yet: a read
+    // The kernel can write to memory nothing has touched yet: a read
     // into a fresh mapping, across a page boundary.
     const fresh = lib.mmap(0, 4 * PAGE, RW, 0);
     const fd = lib.open("/etc/motd");
@@ -251,14 +251,14 @@ pub fn main() noreturn {
     expect(lib.read(fd2, @as([*]u8, @ptrFromInt(fresh + 3 * PAGE))[0..8]) == lib.err(.FAULT), 43);
     _ = lib.close(fd2);
 
-    // --- Memory can be made executable.
+    // Memory can be made executable.
     const code = lib.mmap(0, PAGE, RW, 0);
     bytes(code, 6)[0..6].* = .{ 0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3 }; // mov $42, %eax; ret
     expect(lib.mprotect(code, PAGE, PROT.READ | PROT.EXEC) == 0, 44);
     const f: *const fn () callconv(.c) u32 = @ptrFromInt(code);
     expect(f() == 42, 45);
 
-    // --- What is refused.
+    // What is refused.
     expect(lib.mmap(0, 0, RW, 0) == lib.err(.INVAL), 50);
     expect(lib.syscall6(Sys.mmap, 0, PAGE, RW, MAP.PRIVATE, 99, 0) == lib.err(.BADF), 51); // a file that is not open
     expect(lib.syscall6(Sys.mmap, 0, PAGE, RW, MAP.ANONYMOUS, 0, 0) == lib.err(.INVAL), 52); // neither private nor shared
@@ -274,7 +274,7 @@ pub fn main() noreturn {
     expect(lib.mprotect(a + 15 * PAGE, 2 * PAGE, RW) == lib.err(.NOMEM) or lib.mprotect(a + 15 * PAGE, 2 * PAGE, RW) == 0, 62);
     expect(lib.syscall(Sys.madvise, hint, PAGE, abi.MADV.DONTNEED) == lib.err(.NOMEM), 63);
 
-    // --- A file mapped privately: its bytes, read when a page is first
+    // A file mapped privately: its bytes, read when a page is first
     // touched; zeroes after its end; changes that stay the program's own.
     const motd = "Welcome to MyOS!\n";
     const small = lib.open("/etc/motd");
@@ -323,7 +323,7 @@ pub fn main() noreturn {
     _ = lib.close(elf);
     _ = lib.close(again);
 
-    // --- mremap: a mapping shrinks and grows where it is.
+    // mremap: a mapping shrinks and grows where it is.
     const m = lib.mmap(0, 8 * PAGE, RW, 0);
     bytes(m, 1)[0] = 0x5A;
     bytes(m + 3 * PAGE, 1)[0] = 0x5B;
@@ -345,7 +345,7 @@ pub fn main() noreturn {
     expect(lib.syscall6(Sys.mremap, m, PAGE, 2 * PAGE, abi.MREMAP.FIXED, 0, 0) == lib.err(.INVAL), 78);
     expect(lib.syscall6(Sys.mremap, m + PAGE, PAGE, 2 * PAGE, abi.MREMAP.FIXED | abi.MREMAP.MAYMOVE, m, 0) == lib.err(.INVAL), 110); // onto itself
 
-    // --- mremap that moves: the pages go, with what is in them.
+    // mremap that moves: the pages go, with what is in them.
     bytes(m + 5 * PAGE, 1)[0] = 0x5C;
     const moved = lib.syscall6(Sys.mremap, m, 6 * PAGE, 9 * PAGE, abi.MREMAP.MAYMOVE, 0, 0);
     expect(!lib.isError(moved) and moved != m, 111);
@@ -362,7 +362,7 @@ pub fn main() noreturn {
     expect(lib.munmap(moved, 9 * PAGE) == 0 and lib.munmap(fixed_to, PAGE) == 0, 118);
     expect(lib.munmap(m + 6 * PAGE, PAGE) == 0, 79);
 
-    // --- The stack grows as it is used.
+    // The stack grows as it is used.
     expect(recurse(512) < 512 * 256, 80); // half a megabyte
 
     dontFork();

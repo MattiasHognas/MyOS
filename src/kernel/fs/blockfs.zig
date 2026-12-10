@@ -282,7 +282,6 @@ pub fn diskFlush(ctx: *const anyopaque) error{Io}!void {
     dev.flush() catch return error.Io;
 }
 
-// ---------------------------------------------------------------------
 // A partition through the page cache
 
 /// A partition's cached pages as a block device for a filesystem (myfs,
@@ -382,7 +381,6 @@ pub const Cached = struct {
     }
 };
 
-// ---------------------------------------------------------------------
 // Paths looked up before
 
 /// A volume's cache of paths looked up: what each named when it was last
@@ -510,7 +508,6 @@ pub fn Names(comptime V: type) type {
     };
 }
 
-// ---------------------------------------------------------------------
 // Holds given up where nothing may sleep
 
 /// A mapping's hold on a file of a volume (`vfs.Ops.hold_map`), given up

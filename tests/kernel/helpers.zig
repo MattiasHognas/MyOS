@@ -1640,7 +1640,6 @@ pub fn enterUserPageSpace() bool {
     return true;
 }
 
-// ---------------------------------------------------------------------------
 // Syscall and context-switch correctness
 
 // State shared by `runPair` and its two runner threads.
@@ -2074,7 +2073,6 @@ pub fn debugTrapEntry() u32 {
     return 0;
 }
 
-// ---------------------------------------------------------------------------
 // Memory-management correctness
 
 /// Check that the physical allocator refuses every free that is not of an
@@ -2710,7 +2708,6 @@ pub fn chargedPages(path: []const u8) ?u64 {
     return charged;
 }
 
-// ---------------------------------------------------------------------------
 // Synchronization and timers
 
 /// True if interrupts are enabled.
@@ -5489,7 +5486,6 @@ pub fn keyboardReaders() u32 {
     return 0;
 }
 
-// ---------------------------------------------------------------------------
 // The locking model on one CPU
 
 const spinlock = kernel_root.kernel.sync.spinlock;
@@ -5619,7 +5615,6 @@ pub fn sleepHoldingSpinlock() void {
     lock.release(held);
 }
 
-// ---------------------------------------------------------------------------
 // Per-CPU state and the other CPUs
 
 const smp = kernel_root.arch.x86_64.smp;
@@ -5789,7 +5784,6 @@ pub fn cpuChecks(want: usize) u32 {
     return 0;
 }
 
-// ---------------------------------------------------------------------------
 // Several CPUs at once. These tests run with every CPU taking
 // threads, so everything they share is atomic or under a lock.
 
@@ -6211,7 +6205,6 @@ pub fn startChatter() ?usize {
     return n;
 }
 
-// ---------------------------------------------------------------------------
 // Process and scheduler lifecycle
 
 /// Sleep until `p` has exited and its thread has been freed, so that the
@@ -6431,7 +6424,6 @@ pub fn interruptsBack(flags: u64) void {
     cpu.restoreInterrupts(flags);
 }
 
-// ---------------------------------------------------------------------------
 // Further hardening
 
 var random_buf: [64 * 1024]u8 = undefined;
@@ -6797,7 +6789,6 @@ pub noinline fn writeAfterFree() void {
     heap.allocator.free(again);
 }
 
-// ---------------------------------------------------------------------------
 // Review follow-ups (docs/research.md, "Code review"): idling, global mappings, address spaces of kernel
 // threads, and what in the kernel is writable.
 
@@ -7116,7 +7107,6 @@ pub fn syscallHandlerReplaceable() bool {
     return arch_syscall.replaceable;
 }
 
-// ---------------------------------------------------------------------------
 // Wake-up latency
 
 var lat_stop: Atomic(bool) = .init(false);
@@ -7376,7 +7366,6 @@ pub fn processCount() usize {
     return process.liveCount();
 }
 
-// ---------------------------------------------------------------------------
 // Clocks
 
 /// The latest reading any worker published: the time shifted left by 8,
@@ -7520,7 +7509,7 @@ pub fn clockChecks() u32 {
     return 0;
 }
 
-// ---------------------------------------------------------------- NVMe
+// NVMe
 
 /// The NVMe driver, for the cases that look at it directly.
 pub const nvme_driver = nvme;
@@ -7625,7 +7614,7 @@ pub fn nvmeParallel(first: u64) u32 {
     return if (untilFootprint(before)) 0 else 6;
 }
 
-// ------------------------------------------------- NVMe: recovery, queues
+// NVMe: recovery, queues
 
 /// Workers of `nvmeResetUnderLoad` and `nvmePerCpu`: how many there are,
 /// how many have finished, and the errors they met.
@@ -8427,7 +8416,7 @@ fn timeWaitCases(listener: *kernel_root.kernel.net.stack.Listener, port: u16) u3
     return 0;
 }
 
-// ---- A record of block writes, for `tools/crash-replay` ----
+// A record of block writes, for `tools/crash-replay`
 
 /// One request's lines at a time: the page cache's I/O threads record
 /// writes at once. A mutex, not a spinlock: a request's lines take a
@@ -8455,7 +8444,7 @@ pub fn printRecord(tag: []const u8, event: kernel_root.kernel.block.recorder.Eve
     }
 }
 
-// ---- The page cache (`src/kernel/pagecache.zig`) ----
+// The page cache (`src/kernel/pagecache.zig`)
 
 const pagecache = kernel_root.kernel.pagecache;
 pub const page_cache = pagecache;
@@ -9042,7 +9031,7 @@ pub fn socketsWhileTcpPoked(rounds: usize) u64 {
     return 0;
 }
 
-// ---- The completion core (`io.zig`) ----
+// The completion core (`io.zig`)
 
 const io = kernel_root.kernel.io;
 const kpipe = kernel_root.kernel.pipe;

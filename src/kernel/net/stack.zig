@@ -290,7 +290,6 @@ fn dropped() ?Arrived {
     return null;
 }
 
-// ---------------------------------------------------------------------------
 // Loopback: what this machine sends to itself (127.0.0.0/8, or its own
 // address) never reaches a card. The datagram waits in a small queue of
 // the CPU that sent it and is taken in as if it had come from the wire:
@@ -612,7 +611,6 @@ fn udpRefused(u: packet.Unreachable) void {
     }
 }
 
-// ---------------------------------------------------------------------------
 // UDP for sockets: an endpoint with a port and a queue of the datagrams
 // that came for it, each with where it came from. A full queue drops what
 // comes, as UDP may.
@@ -1009,7 +1007,6 @@ fn udpSendFromLocked(chosen: Ip, dst: Ip, src_port: u16, dst_port: u16, data: []
     }
 }
 
-// ---------------------------------------------------------------------------
 // DHCP: asking for the address
 
 const dhcp = packet.dhcp;
@@ -1608,7 +1605,6 @@ pub fn describe(buf: []u8) []const u8 {
     }) catch "?";
 }
 
-// ---------------------------------------------------------------------------
 // TCP: the connections, on top of the protocol in `tcp.zig`
 //
 // A connection is a slot in a table: the protocol's state, its two

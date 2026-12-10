@@ -304,7 +304,7 @@ fn noop(_: i32, _: *SigInfo, _: *UContext) callconv(.c) void {
     noop_count += 1;
 }
 
-// --- Threads, for signals that interrupt a wait.
+// Threads, for signals that interrupt a wait.
 
 comptime {
     asm (
@@ -397,7 +397,7 @@ pub fn main() noreturn {
     const pid: u32 = @intCast(lib.syscall(Sys.getpid, 0, 0, 0));
     main_tid = lib.gettid();
 
-    // --- A handler: called with what it needs, back where it was.
+    // A handler: called with what it needs, back where it was.
     catchSig(SIGUSR1, record, 0);
     expect(kill(SIGUSR1) == 0, 1);
     expect(got_count == 1 and got_sig == SIGUSR1, 2);
@@ -475,7 +475,7 @@ pub fn main() noreturn {
     _ = lib.syscall6(Sys.wait4, doomed, @intFromPtr(&doomed_status), 0, 0, 0, 0);
     expect(doomed_status & 0x7f == SIGSEGV, 208);
 
-    // --- Blocked: it waits, is pending, and comes when unblocked.
+    // Blocked: it waits, is pending, and comes when unblocked.
     got_count = 0;
     _ = procmask(abi.SIG.BLOCK, bitOf(SIGUSR1));
     expect(kill(SIGUSR1) == 0 and got_count == 0, 11);
@@ -486,7 +486,7 @@ pub fn main() noreturn {
     expect(got_count == 1, 13); // delivered on the way back from that call, once
     expect(lib.syscall(Sys.rt_sigpending, @intFromPtr(&pend), abi.SIGSET_SIZE, 0) == 0 and pend == 0, 14);
 
-    // --- One handler sends another signal: handled inside it.
+    // One handler sends another signal: handled inside it.
     catchSig(SIGUSR1, onUsr1SendUsr2, 0);
     catchSig(SIGUSR2, onUsr2, 0);
     got_sig = 0;
@@ -501,14 +501,14 @@ pub fn main() noreturn {
     _ = kill(SIGUSR1);
     expect(got_mask & bitOf(SIGUSR2) != 0, 17);
 
-    // --- Ignored, and the default that ignores: nothing happens.
+    // Ignored, and the default that ignores: nothing happens.
     expect(sigaction(SIGUSR2, 1, SA_RESTORER, 0) == 0, 20); // SIG_IGN
     expect(kill(SIGUSR2) == 0 and kill(SIGCHLD) == 0, 21);
     expect(sigaction(SIGKILL, @intFromPtr(&noop), SA_RESTORER, 0) == lib.err(.INVAL), 22);
     expect(lib.syscall(Sys.kill, pid, 65, 0) == lib.err(.INVAL) and lib.syscall(Sys.kill, pid + 1000, 0, 0) == lib.err(.SRCH), 23);
     expect(lib.syscall(Sys.tgkill, pid, 999_999, SIGUSR1) == lib.err(.SRCH), 24);
 
-    // --- Faults become signals for a handler, which goes on elsewhere.
+    // Faults become signals for a handler, which goes on elsewhere.
     catchSig(SIGSEGV, recover, 0);
     resume_at = @intFromPtr(&segv_resume);
     got_count = 0;
@@ -533,7 +533,7 @@ pub fn main() noreturn {
     expect(got_sig == SIGTRAP and got_trapno == 3, 34);
     expect(got_count == 5, 35);
 
-    // --- On the alternate stack.
+    // On the alternate stack.
     const alt_size = 64 * 1024;
     const alt = lib.mmap(0, alt_size, abi.PROT.READ | abi.PROT.WRITE, 0);
     const ss = abi.SigStack{ .sp = alt, .flags = 0, .size = alt_size };
@@ -546,7 +546,7 @@ pub fn main() noreturn {
     _ = kill(SIGUSR1);
     expect(got_stack < alt or got_stack >= alt + alt_size, 43);
 
-    // --- A signal ends a wait: EINTR, or with SA_RESTART the wait goes on.
+    // A signal ends a wait: EINTR, or with SA_RESTART the wait goes on.
     expect(lib.syscall(Sys.pipe2, @intFromPtr(&pipe_fds), 0, 0) == 0, 50);
     var buf: [4]u8 = undefined;
     catchSig(SIGUSR1, noop, 0);
@@ -569,7 +569,7 @@ pub fn main() noreturn {
     expect(noop_count == 3, 56); // and the handler ran
     expect(left.sec >= 3 and left.sec < 5, 57); // and what was left of it was said
 
-    // --- rt_sigsuspend: wait with another mask until one is handled.
+    // rt_sigsuspend: wait with another mask until one is handled.
     _ = procmask(abi.SIG.BLOCK, bitOf(SIGUSR1));
     start(interrupter, 0);
     const empty: u64 = 0;

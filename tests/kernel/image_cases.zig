@@ -76,7 +76,6 @@ fn linksTo(path: []const u8, target: []const u8) bool {
 
 const MOTD = "Welcome to MyOS!\n";
 
-// ---------------------------------------------------------------------
 // An overlay in the suite
 
 /// What the case's overlay is made of, and its lock: for as long as it
@@ -292,7 +291,6 @@ noinline fn overlayNumbers() ?u32 {
     return null;
 }
 
-// ---------------------------------------------------------------------
 // What the overlay keeps of its layers, under changes on another CPU
 
 /// A directory of the lower layer with few names, taken away and made
@@ -408,7 +406,6 @@ noinline fn keptRounds() u32 {
     return 0;
 }
 
-// ---------------------------------------------------------------------
 // Directories of an overlay held: a walk starts at the object
 
 /// Where the case's overlay of the myfs volume (at /media) over the test
@@ -621,7 +618,6 @@ noinline fn heldOwn(buf: []u8) ?u32 {
     return null;
 }
 
-// ---------------------------------------------------------------------
 // Deep paths: a program and its interpreter on the state, read cold
 
 /// A program whose interpreter (`PT_INTERP`) is `COLD_INTERP`, made by the
@@ -786,7 +782,6 @@ pub fn labels() u32 {
     return 0;
 }
 
-// ---------------------------------------------------------------------
 // The "image" scenario
 
 const LINE = "root=LABEL=three state=LABEL=four";

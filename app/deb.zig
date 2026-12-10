@@ -14,7 +14,6 @@
 const std = @import("std");
 const linux = std.os.linux;
 
-// ---------------------------------------------------------------------------
 // The list: what is fetched, from where, and its checksum.
 //
 //     # comments, and empty lines
@@ -147,7 +146,6 @@ pub const Check = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
 // The `ar` archive.
 
 pub const ArError = error{
@@ -191,7 +189,6 @@ pub const Ar = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
 // The members of a `.deb`.
 
 pub const Compression = enum { none, xz, zstd, gzip };
@@ -317,7 +314,6 @@ fn writeAll(fd: i32, bytes: []const u8) DecompressError!void {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Merged `/usr`.
 
 /// The directories of the root that are links into `/usr` in a Debian
@@ -343,7 +339,6 @@ pub fn mergedName(name: []const u8, out: []u8) Merged {
     return .{ .name = name };
 }
 
-// ---------------------------------------------------------------------------
 // What `dpkg` is given in the tree, as `debootstrap`'s second stage
 // (`second_stage_install` in its `scripts/debian-common`).
 

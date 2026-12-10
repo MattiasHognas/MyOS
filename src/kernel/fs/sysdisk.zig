@@ -135,7 +135,6 @@ noinline fn layOver(top: *const vfs.Fs) bool {
     return true;
 }
 
-// ---------------------------------------------------------------------
 // The userland laid over the root
 
 /// Where the userland trees are on the state volume, and the link that

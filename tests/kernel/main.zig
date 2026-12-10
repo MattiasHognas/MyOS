@@ -991,7 +991,6 @@ fn fwCfgScenario() TestError!void {
     try check(fw_cfg.readFile("opt/myos/does-not-exist", &buf) == null);
 }
 
-// ---------------------------------------------------------------------------
 // ELF loading
 
 /// Scratch buffer for ELF images built by the tests (kept off the stack).
@@ -1278,7 +1277,6 @@ fn elfSpawnRollback() TestError!void {
     try check(helpers.elfLoadError(buildElf(.{})) == null);
 }
 
-// ---------------------------------------------------------------------------
 // User mode: syscalls, isolation, process lifecycle
 
 /// Syscall buffer and descriptor validation, checked from ring 3.
@@ -2712,7 +2710,6 @@ fn wakeBeforeBlock() TestError!void {
     try check(helpers.wakeBeforeBlock());
 }
 
-// ---------------------------------------------------------------------------
 // tarfs with malformed archives
 
 /// Scratch buffer for tar archives built by the tests.

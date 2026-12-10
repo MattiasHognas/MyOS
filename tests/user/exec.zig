@@ -208,12 +208,12 @@ pub fn main() noreturn {
     if (args.len > 1) child(args);
 
     var status: i32 = 0;
-    // --- A failed execve leaves this program running.
+    // A failed execve leaves this program running.
     expect(execve("/does/not/exist", &.{ "x", null }, &.{null}) == lib.err(.NOENT), 1);
     expect(execve("/etc/motd", &.{ "x", null }, &.{null}) == lib.err(.ACCES), 2); // 0644, as on Linux
     expect(lib.syscall(Sys.execve, @intFromPtr("/test/exec"), 8, 0) == lib.err(.FAULT), 3);
 
-    // --- fork, then execve with arguments, environment, descriptors,
+    // fork, then execve with arguments, environment, descriptors,
     // signal actions.
     var pfd: [2]i32 = undefined;
     expect(lib.syscall(Sys.pipe2, @intFromPtr(&pfd), 0, 0) == 0, 4);
@@ -232,7 +232,7 @@ pub fn main() noreturn {
     expect(wait4(pid, &status) == pid, 6);
     expect(exitCode(status) == 42, 7);
 
-    // --- vfork and execve: the parent goes on once the child runs its
+    // vfork and execve: the parent goes on once the child runs its
     // new program.
     const vpid = lib.syscall(Sys.vfork, 0, 0, 0);
     if (vpid == 0) {
@@ -241,7 +241,7 @@ pub fn main() noreturn {
     }
     expect(wait4(vpid, &status) == vpid and exitCode(status) == 43, 8);
 
-    // --- A script: `#!` names the interpreter. (A name of its own: two of
+    // A script: `#!` names the interpreter. (A name of its own: two of
     // these programs may run at once.)
     var script_name: [48]u8 = undefined;
     const prefix = "/tmp/exec-script-";
@@ -280,7 +280,7 @@ pub fn main() noreturn {
     _ = lib.syscall(Sys.unlink, @intFromPtr(link_path), 0, 0);
     _ = lib.syscall(Sys.unlink, @intFromPtr(script_path), 0, 0);
 
-    // --- execve from a process with another thread: that one ends.
+    // execve from a process with another thread: that one ends.
     const tpid = lib.syscall(Sys.fork, 0, 0, 0);
     if (tpid == 0) {
         const flags = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000; // a thread
@@ -307,7 +307,7 @@ pub fn main() noreturn {
     }
     expect(wait4(tpid, &status) == tpid and exitCode(status) == 45, 12);
 
-    // --- A memory limit raised to "unlimited" (as `sudo` raises it before
+    // A memory limit raised to "unlimited" (as `sudo` raises it before
     // it runs a command): the next program is loaded all the same.
     const upid = lib.syscall(Sys.fork, 0, 0, 0);
     if (upid == 0) {
@@ -318,7 +318,7 @@ pub fn main() noreturn {
     }
     expect(wait4(upid, &status) == upid and exitCode(status) == 43, 13);
 
-    // --- Arguments and an environment of Linux's sizes: thousands of
+    // Arguments and an environment of Linux's sizes: thousands of
     // strings, and one of 100 KiB (a package's script that gives a
     // program every file of a directory; `xargs`).
     for (&big_string, 0..) |*c, i| c.* = 'a' + @as(u8, @intCast(i % 26));

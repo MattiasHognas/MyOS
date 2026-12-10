@@ -162,7 +162,7 @@ pub fn main() noreturn {
     var buf: [256]u8 = undefined;
     const pid = lib.syscall(Sys.getpid, 0, 0, 0);
 
-    // --- Mounted at boot, each its own filesystem, as Linux's.
+    // Mounted at boot, each its own filesystem, as Linux's.
     expect(std.mem.startsWith(u8, mountLine("/proc"), "proc /proc proc rw"), 1);
     expect(std.mem.startsWith(u8, mountLine("/sys"), "sysfs /sys sysfs ro"), 2);
     expect(std.mem.startsWith(u8, mountLine("/sys/fs/cgroup"), "cgroup2 /sys/fs/cgroup cgroup2 ro"), 3);
@@ -185,7 +185,7 @@ pub fn main() noreturn {
     // Three files of one text, three files.
     expect((stat("/sys/devices/system/cpu/online") orelse lib.exit(10)).ino != (stat("/sys/devices/system/cpu/possible") orelse lib.exit(10)).ino, 10);
 
-    // --- `/proc/self`: a link to the caller's directory, by its ID.
+    // `/proc/self`: a link to the caller's directory, by its ID.
     const self_link = lstat("/proc/self") orelse lib.exit(20);
     expect(self_link.mode & S.IFMT == S.IFLNK and self_link.dev == 20, 20);
     var id_buf: [24]u8 = undefined;
@@ -201,7 +201,7 @@ pub fn main() noreturn {
     // Nothing can be made in it.
     expect(lib.isError(mkdir("/proc/procmount")) and stat("/proc/procmount") == null, 24);
 
-    // --- What is listed.
+    // What is listed.
     const root_list = listing("/proc");
     expect(has(root_list, "selfl") and has(root_list, "meminfof") and has(root_list, "sysd") and has(root_list, "netd"), 30);
     var pid_entry: [32]u8 = undefined;
@@ -244,7 +244,7 @@ pub fn main() noreturn {
     expect(magic("/sys/block/nvme0n1/size") == SYSFS_MAGIC and (stat("/sys/block/nvme0n1") orelse lib.exit(65)).mode & S.IFMT == S.IFDIR, 65);
     expect(stat("/sys/block/nvme0n1p1") == null and stat("/sys/block/none") == null and stat("/sys/block/nvme0n1/model") == null and stat("/sys/block/nvme0n1/device/size") == null, 66);
 
-    // --- Mounted again, in `/tmp`: the same filesystems.
+    // Mounted again, in `/tmp`: the same filesystems.
     const top = own(0, "");
     expect(mkdir(top) == 0, 40);
     const again_proc = own(1, "/proc");
@@ -266,7 +266,7 @@ pub fn main() noreturn {
     expect(umount(again_sys) == 0 and umount(again_proc) == 0, 47);
     expect(stat(maps_again.ptr) == null, 48);
 
-    // --- A tree entered with `chroot`, with what a Debian tree's `dpkg`
+    // A tree entered with `chroot`, with what a Debian tree's `dpkg`
     // wants mounted in it (`/proc`, `/sys`, `/dev`, `/dev/pts`) while the
     // boot's own mounts are there: four more than the boot's in the table.
     const dev_in = own(4, "/dev");
@@ -308,7 +308,7 @@ pub fn main() noreturn {
     expect(std.mem.count(u8, slurp("/proc/mounts"), "\n") == boot_mounts, 59);
     expect(rmdir(dev_in) == 0 and rmdir(again_proc) == 0 and rmdir(again_sys) == 0 and rmdir(top) == 0, 54);
 
-    // --- `/proc/self/exe` from a view that hides the program's path:
+    // `/proc/self/exe` from a view that hides the program's path:
     // opened, `stat`ed and run as the program itself.
     const viewer = lib.syscall(Sys.fork, 0, 0, 0);
     if (viewer == 0) {

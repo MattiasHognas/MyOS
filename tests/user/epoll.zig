@@ -104,7 +104,7 @@ fn adder(_: usize) callconv(.c) u32 {
 }
 
 pub fn main() noreturn {
-    // --- eventfd: a counter.
+    // eventfd: a counter.
     const efd = lib.syscall(Sys.eventfd2, 3, abi.EFD.NONBLOCK, 0);
     expect(!lib.isError(efd), 1);
     expect(read8(efd) == 3, 2); // all of it
@@ -116,7 +116,7 @@ pub fn main() noreturn {
     expect(read8(sem) == 1 and read8(sem) == 1 and read8(sem) == null, 7); // one at a time
     expect(lib.syscall(Sys.eventfd2, 0, 0x40, 0) == lib.err(.INVAL), 8);
 
-    // --- epoll over an eventfd and a pipe.
+    // epoll over an eventfd and a pipe.
     const ep = lib.syscall(Sys.epoll_create1, EPOLL.CLOEXEC, 0, 0);
     expect(!lib.isError(ep), 10);
     var pfd: [2]i32 = undefined;

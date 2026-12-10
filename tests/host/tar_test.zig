@@ -305,7 +305,6 @@ test "tar: symbolic links, and where they show" {
     try expect(tar.nextInDirectory(archive, "usr/lib64", &off2, &name_buf).?.link);
 }
 
-// ---------------------------------------------------------------------
 // The index of an archive's names (`tar.Index`): what a walk of the
 // headers says, kept
 

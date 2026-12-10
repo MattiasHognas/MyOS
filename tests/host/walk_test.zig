@@ -386,7 +386,6 @@ test "path walk: a view is asked of every part, the parts a link leads to includ
     }
 }
 
-// ---------------------------------------------------------------------
 // The same answers as following links a part at a time
 
 /// What `vfs.followLinksChecked` did before a path was walked once:
@@ -533,7 +532,6 @@ test "path walk: the same paths, errors and answers as following links a part at
     }
 }
 
-// ---------------------------------------------------------------------
 // The mount table
 
 /// A filesystem with one file, `/x`, that says which it is.
@@ -1251,7 +1249,6 @@ test "a change by a walk's answer: changes of other directories of the mount do 
     };
 }
 
-// ---------------------------------------------------------------------
 // A filesystem that goes by directories (`vfs.Fs.root` not 0): a change
 // is given the directory's handle and the last name (`vfs.Name`)
 

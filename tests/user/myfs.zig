@@ -147,7 +147,7 @@ pub fn main() noreturn {
     expect(call1(Sys.mkdir, pathf("{s}", .{dir})) == 0, 10);
     expect(lib.syscall(Sys.chdir, @intFromPtr(pathf("{s}", .{dir})), 0, 0) == 0, 11);
 
-    // --- On the medium when they return.
+    // On the medium when they return.
     {
         put("synced", "kept");
         const fd = open("synced", O.RDWR);
@@ -172,7 +172,7 @@ pub fn main() noreturn {
         expect(call1(Sys.unlink, "synced") == 0 and call1(Sys.unlink, "ranged") == 0, 23);
     }
 
-    // --- Many files in one directory: listed once each, with their inode
+    // Many files in one directory: listed once each, with their inode
     // numbers, and removed.
     {
         expect(call1(Sys.mkdir, "many") == 0, 30);
@@ -187,7 +187,7 @@ pub fn main() noreturn {
         expect(call1(Sys.rmdir, "many") == 0, 35);
     }
 
-    // --- 40 directories deep, a file at the bottom.
+    // 40 directories deep, a file at the bottom.
     {
         var len: usize = 0;
         var deep: [200]u8 = undefined;
@@ -209,7 +209,7 @@ pub fn main() noreturn {
         }
     }
 
-    // --- A sparse file of a gigabyte: holes are zeroes, and take no room.
+    // A sparse file of a gigabyte: holes are zeroes, and take no room.
     {
         const free = statfs("/mnt").bfree;
         const fd = open("sparse", O.RDWR | O.CREAT);
@@ -225,7 +225,7 @@ pub fn main() noreturn {
         expect(call1(Sys.unlink, "sparse") == 0, 55);
     }
 
-    // --- Renamed over while open: the open file is the old one, until it
+    // Renamed over while open: the open file is the old one, until it
     // is closed; removed while open: the same.
     {
         put("x", "old contents");
@@ -309,7 +309,7 @@ pub fn main() noreturn {
         expect(call1(Sys.unlink, "x") == 0, 70);
     }
 
-    // --- Filled to ENOSPC: what was written is there, the volume still
+    // Filled to ENOSPC: what was written is there, the volume still
     // works, and the room comes back.
     {
         const free = statfs("/mnt").bfree;
@@ -333,7 +333,7 @@ pub fn main() noreturn {
         expect(std.mem.eql(u8, contents("after"), "fine") and call1(Sys.unlink, "after") == 0, 86);
     }
 
-    // --- A private mapping of a terabyte (a file of a terabyte with
+    // A private mapping of a terabyte (a file of a terabyte with
     // nothing in it costs nothing to make) costs nothing either: its pages
     // are read as they are touched (`/test/filemap` checks more).
     {
@@ -347,7 +347,7 @@ pub fn main() noreturn {
         expect(lib.close(fd) == 0 and call1(Sys.unlink, "huge") == 0, 102);
     }
 
-    // --- Away with it, unmounted, mounted read-only.
+    // Away with it, unmounted, mounted read-only.
     expect(lib.syscall(Sys.chdir, @intFromPtr("/"), 0, 0) == 0, 90);
     expect(call1(Sys.rmdir, pathf("{s}", .{dir})) == 0, 91);
     expect(umount("/mnt") == 0, 92);

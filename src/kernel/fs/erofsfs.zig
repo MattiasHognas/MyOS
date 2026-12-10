@@ -249,7 +249,6 @@ fn holdMap(node: *const vfs.Node, take: bool, _: bool) void {
     if (take) Files.retain(node) else blockfs.releaseLater(&Files.of(node).later, node.*);
 }
 
-// ---------------------------------------------------------------------
 // Files' pages in the cache
 
 fn chainOf(v: *Volume, nid: u64) *?*filemap.FileObject {

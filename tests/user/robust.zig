@@ -48,7 +48,7 @@ fn mmap(addr: u64, len: u64, flags: u64, fd: i64) u64 {
 }
 
 pub fn main() noreturn {
-    // --- Shared anonymous memory: a waiter in the child, woken from here.
+    // Shared anonymous memory: a waiter in the child, woken from here.
     const shared = mmap(0, 4096, 0x01 | 0x20, -1); // MAP_SHARED | MAP_ANONYMOUS
     expect(!lib.isError(shared), 1);
     const word: *u32 = @ptrFromInt(shared);
@@ -82,7 +82,7 @@ pub fn main() noreturn {
     expect(futex(word, FUTEX_WAKE, 1, null) == 0, 3); // nobody on the shared one
     expect(wait(private) == 0, 4);
 
-    // --- A memory file mapped at another address in the child: the same futex.
+    // A memory file mapped at another address in the child: the same futex.
     const fd = lib.syscall(Sys.memfd_create, @intFromPtr("futex"), 0, 0);
     expect(!lib.isError(fd) and lib.syscall(Sys.ftruncate, fd, 8192, 0) == 0, 5);
     const here = mmap(0, 8192, 0x01, @intCast(fd));
@@ -108,7 +108,7 @@ pub fn main() noreturn {
     }
     expect(wait(other) == 0, 7);
 
-    // --- A file of /tmp, mapped shared by two processes that open it
+    // A file of /tmp, mapped shared by two processes that open it
     // each (how .NET keeps a named mutex): one memory, one futex.
     {
         var path_buf: [40]u8 = undefined;
@@ -157,7 +157,7 @@ pub fn main() noreturn {
         expect(lib.syscall(Sys.unlink, @intFromPtr(path), 0, 0) == 0, 28);
     }
 
-    // --- A robust mutex whose owner dies: marked, and its waiter woken.
+    // A robust mutex whose owner dies: marked, and its waiter woken.
     // In shared memory: the list head and an entry, and two futex words
     // 64 bytes after their entries.
     const base: [*]u8 = @ptrFromInt(shared);

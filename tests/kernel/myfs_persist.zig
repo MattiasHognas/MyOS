@@ -148,7 +148,6 @@ pub fn check(reader: anytype, marks: Marks, buf: []u8) u32 {
     return checkNet(reader, marks, buf);
 }
 
-// ---------------------------------------------------------------------
 // The .NET program (`tests/fixtures/src/dotnet-persist/Program.cs`)
 //
 // In `NET_DIR` on the volume, as .NET programs save: `settings.json`
@@ -228,7 +227,6 @@ fn whole(reader: anytype, f: File, buf: []u8) bool {
     return data.len == f.len and isPrefix(f, data);
 }
 
-// ---------------------------------------------------------------------
 // A layer's operations (`tests/kernel/myfs_cases.zig`'s `persistLayers`)
 //
 // After the programs, the kernel does in `LAYER_DIR` what an overlay
@@ -319,9 +317,8 @@ pub fn layerIs(reader: anytype, step: u64, buf: []u8) bool {
     return true;
 }
 
-// ---------------------------------------------------------------------
 // `fsync`s that commit nothing (`tests/kernel/myfs_cases.zig`'s
-// `persistSkips`, FS-102)
+// `persistSkips`)
 //
 // An `fsync` of a file the last commit has as it is commits nothing
 // (`myfs.Volume.changedSince`). In `SKIP_DIR`, the kernel: (1) writes

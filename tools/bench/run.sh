@@ -67,7 +67,7 @@ memory=1G
 out=zig-out/bench
 mkdir -p "$out"
 
-# --- Build: the programs, MyOS's kernel and its test image.
+# Build: the programs, MyOS's kernel and its test image.
 # The release build replaces zig-out/bin (the test programs and the test
 # kernel too); the ordinary build again when this ends, as the other
 # commands (scripts/test-qemu.sh) expect it.
@@ -95,7 +95,7 @@ else
 fi
 MYOS_INITRD_EXTRA="$extra" bash scripts/build.sh --package-test >/dev/null
 
-# --- The storage disk (see the top): made once here, copied for each boot.
+# The storage disk (see the top): made once here, copied for each boot.
 # Partitions in blocks of 512 bytes: three of 768 MiB from 1 MiB, then
 # 448 MiB for EROFS.
 part_blocks=1572864
@@ -142,7 +142,7 @@ fresh_disk() { # a fresh copy of the storage disk for one boot
     cp --reflink=auto --sparse=always "$template" "$disk"
 }
 
-# --- Linux: the host's kernel, the benchmark as /init.
+# Linux: the host's kernel, the benchmark as /init.
 kernel="${BENCH_LINUX_KERNEL:-/usr/lib/modules/$(uname -r)/vmlinuz}"
 [[ -r "$kernel" ]] || { echo "bench: cannot read a Linux kernel at $kernel (set BENCH_LINUX_KERNEL)" >&2; exit 1; }
 cpio_dir="$out/linux-initramfs"
@@ -246,7 +246,7 @@ for f in linux linux-nomit myos; do
     grep '^bench,' "$out/$f.log" | grep -v '^bench,kernel\|^bench,note' >"$out/$f.csv"
 done
 
-# --- Side by side: the median ns per operation, and MyOS against Linux.
+# Side by side: the median ns per operation, and MyOS against Linux.
 commit=$(git rev-parse --short HEAD)
 {
     echo "# $(date -u +%Y-%m-%dT%H:%MZ) commit $commit, $cpus CPUs under KVM ($(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ *//'))"
@@ -270,7 +270,7 @@ grep '^counters,/proc/lockstat,' "$out/myos.log" | cut -d, -f3- >"$out/myos-lock
 grep '^counters,/proc/syscalls,' "$out/myos.log" | cut -d, -f3- >"$out/myos-syscalls.txt" || true
 grep '^counters,/proc/profile,' "$out/myos.log" | cut -d, -f3- >"$out/myos-profile.txt" || true
 echo "bench: MyOS's lock contention in $out/myos-lockstat.txt, system calls in $out/myos-syscalls.txt, where its time went in $out/myos-profile.txt" >&2
-# --- Against the last results kept (tools/bench/results, newest first by
+# Against the last results kept (tools/bench/results, newest first by
 # the date in their first line), as MyOS / Linux, which takes the host's
 # own drift out: a benchmark more than 10% worse than there is a
 # regression to look at. The runs vary by some 10% on a busy host, so it

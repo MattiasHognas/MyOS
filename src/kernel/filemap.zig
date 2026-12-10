@@ -414,7 +414,6 @@ pub fn writeBack(fo: *FileObject) vfs.Error!void {
     pagecache.syncAway(&fo.obj) catch return error.Io;
 }
 
-// ---------------------------------------------------------------------
 // The object as the cache sees it
 
 const backing_ops: core.Backing.Ops = .{ .read_page = readPage, .write_page = writePage, .write_pages = writePages, .size = backingSize, .unmap = unmapPage, .ahead = aheadPages };
@@ -466,7 +465,6 @@ fn backingSize(ctx: *anyopaque) u64 {
     return objectOf(ctx).size.load(.acquire);
 }
 
-// ---------------------------------------------------------------------
 // Mappers
 
 /// `p` maps `fo` (`mmap`, and `fork` for a child before it runs).
@@ -547,7 +545,6 @@ pub fn shrink(fo: *FileObject, size: u64) void {
     for (fo.mappers.items) |p| user_memory.zapFilePages(p, @intFromPtr(fo), from);
 }
 
-// ---------------------------------------------------------------------
 // For the page fault (`user_memory.handleFault`)
 
 /// The page at `offset` of `fo` for a page-table entry, one more owner of

@@ -68,14 +68,14 @@ fn alignedMap(len: u64) u64 {
 }
 
 pub fn main() noreturn {
-    // --- Touching 2 MiB-aligned anonymous memory gives 2 MiB pages.
+    // Touching 2 MiB-aligned anonymous memory gives 2 MiB pages.
     const before = hugeKb();
     const base = alignedMap(4 * MIB2);
     fill(base, 4 * MIB2);
     expect(hugeKb() >= before + 4 * 2048, 2);
     expect(same(base, 0, 4 * MIB2), 3);
 
-    // --- Unmapping one small page of the first: the rest stays.
+    // Unmapping one small page of the first: the rest stays.
     expect(lib.syscall(Sys.munmap, base + 5 * PAGE, PAGE, 0) == 0, 10);
     expect(same(base, 0, 5 * PAGE) and same(base, 6 * PAGE, 4 * MIB2), 11);
     // The unmapped page is gone: a child that touches it is killed.
@@ -87,7 +87,7 @@ pub fn main() noreturn {
     var status: i32 = 0;
     expect(lib.syscall6(Sys.wait4, toucher, @intFromPtr(&status), 0, 0, 0, 0) == toucher and status & 0x7f == 11, 12); // SIGSEGV
 
-    // --- Protecting part of the second: read-only there, writable around it.
+    // Protecting part of the second: read-only there, writable around it.
     const second = base + MIB2;
     expect(lib.syscall(Sys.mprotect, second + 16 * PAGE, 4 * PAGE, abi.PROT.READ) == 0, 20);
     expect(same(base, MIB2, 2 * MIB2), 21);
@@ -99,18 +99,18 @@ pub fn main() noreturn {
     }
     expect(lib.syscall6(Sys.wait4, writer, @intFromPtr(&status), 0, 0, 0, 0) == writer and status & 0x7f == 11, 22);
 
-    // --- Giving part of the third back: zeroes there, the rest as it was.
+    // Giving part of the third back: zeroes there, the rest as it was.
     const third = base + 2 * MIB2;
     expect(lib.syscall(Sys.madvise, third + 100 * PAGE, 3 * PAGE, abi.MADV.DONTNEED) == 0, 30);
     expect(@as(*volatile u8, @ptrFromInt(third + 100 * PAGE + 7)).* == 0, 31);
     expect(same(base, 2 * MIB2, 2 * MIB2 + 100 * PAGE) and same(base, 2 * MIB2 + 103 * PAGE, 3 * MIB2), 32);
 
-    // --- A child made by fork sees the same memory (the fourth, whole).
+    // A child made by fork sees the same memory (the fourth, whole).
     const reader = lib.syscall(Sys.fork, 0, 0, 0);
     if (reader == 0) lib.exit(if (same(base, 3 * MIB2, 4 * MIB2)) 0 else 1);
     expect(lib.syscall6(Sys.wait4, reader, @intFromPtr(&status), 0, 0, 0, 0) == reader and status == 0, 40);
 
-    // --- Moving the fourth elsewhere (mremap): its contents go with it.
+    // Moving the fourth elsewhere (mremap): its contents go with it.
     const MREMAP_MAYMOVE = 1;
     const moved = lib.syscall6(Sys.mremap, base + 3 * MIB2, MIB2, 2 * MIB2, MREMAP_MAYMOVE, 0, 0);
     expect(!lib.isError(moved), 50);
@@ -121,7 +121,7 @@ pub fn main() noreturn {
     }
     expect(ok, 51);
 
-    // --- Unmapped whole, the 2 MiB pages go back.
+    // Unmapped whole, the 2 MiB pages go back.
     expect(lib.syscall(Sys.munmap, base, 3 * MIB2, 0) == 0 and lib.syscall(Sys.munmap, moved, 2 * MIB2, 0) == 0, 60);
     lib.exit(0);
 }

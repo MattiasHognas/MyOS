@@ -50,7 +50,6 @@ const TIOCSPGRP = 0x5410;
 const TCGETS = 0x5401;
 const TCSETS = 0x5402;
 
-// ---------------------------------------------------------------------------
 // Variables: the environment, which `export` and `unset` change.
 
 var env_store: [16384]u8 = undefined;
@@ -91,7 +90,6 @@ fn setVar(entry: []const u8) bool {
     return true;
 }
 
-// ---------------------------------------------------------------------------
 // Words and operators (`sh_words.zig`, tested on the host).
 
 const words_mod = @import("sh_words");
@@ -104,7 +102,6 @@ fn tokenize(line: []const u8) words_mod.Error![]const Token {
     return words.split(line, .{ .status = last_status, .lookup = getVar });
 }
 
-// ---------------------------------------------------------------------------
 // Commands.
 
 const Command = struct {
@@ -191,7 +188,6 @@ fn parsePipeline(toks: []const Token, cmds: []Command) ?usize {
     return n + 1;
 }
 
-// ---------------------------------------------------------------------------
 // Running.
 
 var interactive = false;
@@ -267,7 +263,6 @@ fn statusOf(raw: u32, name: []const u8) u8 {
     return @intCast(128 + sig);
 }
 
-// ---------------------------------------------------------------------------
 // Jobs: pipelines stopped with Ctrl+Z, and those sent on with `bg`.
 
 const MAX_JOBS = 8;

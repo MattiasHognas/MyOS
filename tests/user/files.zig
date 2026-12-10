@@ -116,7 +116,7 @@ pub fn main() noreturn {
     var buf: [256]u8 = undefined;
     const bufp = @intFromPtr(&buf);
 
-    // --- Directories exist because files are in them.
+    // Directories exist because files are in them.
     expect(kind("/") == S.IFDIR and kind("/etc") == S.IFDIR and kind("/etc/") == S.IFDIR and kind("/test") == S.IFDIR, 1);
     expect(kind("/etc/motd") == S.IFREG and kind("/et") == 0 and kind("/etc/mot") == 0 and kind("/etc/motd/x") == 0, 2);
     expect(lib.syscall(Sys.access, @intFromPtr("/etc"), abi.ACCESS.R_OK | abi.ACCESS.X_OK, 0) == 0, 3);
@@ -147,7 +147,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.stat, @intFromPtr("/nothing"), @intFromPtr(&st), 0) == lib.err(.NOENT), 10);
     expect(lib.syscall(Sys.stat, @intFromPtr("/etc/motd"), 8, 0) == lib.err(.FAULT), 11);
 
-    // --- A directory descriptor: listed, and a place for paths to start.
+    // A directory descriptor: listed, and a place for paths to start.
     expect(lib.syscall(Sys.fstat, etc, @intFromPtr(&st), 0) == 0 and st.mode & S.IFMT == S.IFDIR, 110);
     expect(lib.read(etc, &buf) == lib.err(.ISDIR) and lib.syscall(Sys.write, etc, bufp, 1) == lib.err(.BADF), 111);
     expect(lib.syscall(Sys.fcntl, etc, 3, 0) == abi.O.RDONLY | abi.O.DIRECTORY, 112);
@@ -261,7 +261,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.stat, @intFromPtr("/etc/motd/"), @intFromPtr(&st), 0) == lib.err(.NOTDIR), 139);
     expect(lib.syscall(Sys.stat, @intFromPtr("/etc//./"), @intFromPtr(&st), 0) == 0 and st.mode & S.IFMT == S.IFDIR, 140);
 
-    // --- The working directory: where relative paths start.
+    // The working directory: where relative paths start.
     expect(lib.syscall(Sys.getcwd, bufp, buf.len, 0) == 2 and buf[0] == '/' and buf[1] == 0, 150);
     const from_root = lib.open("etc/motd"); // relative to "/"
     expect(!lib.isError(from_root) and lib.close(from_root) == 0, 151);
@@ -288,7 +288,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.chdir, @intFromPtr("/"), 0, 0) == 0, 167);
     _ = lib.close(etc);
 
-    // --- Long paths: up to 4095 bytes, each part up to 255.
+    // Long paths: up to 4095 bytes, each part up to 255.
     @memset(&long_path, 'a');
     var at: usize = 0;
     while (at <= 4000) : (at += 200) long_path[at] = '/'; // parts of 199 bytes, and a last one of 94
@@ -305,7 +305,7 @@ pub fn main() noreturn {
     long_path[257] = 0; // and of 256
     expect(lib.syscall(Sys.stat, @intFromPtr(&long_path), @intFromPtr(&st), 0) == lib.err(.NAMETOOLONG), 174);
 
-    // --- Symbolic links: the layout is Linux's, with /usr merged.
+    // Symbolic links: the layout is Linux's, with /usr merged.
     expect(lib.syscall(Sys.readlink, @intFromPtr("/bin"), bufp, buf.len) == 7 and std.mem.eql(u8, buf[0..7], "usr/bin"), 180);
     expect(lib.syscall(Sys.lstat, @intFromPtr("/bin"), @intFromPtr(&st), 0) == 0 and st.mode & S.IFMT == S.IFLNK and st.size == 7, 181);
     expect(kind("/bin") == S.IFDIR and kind("/sbin") == S.IFDIR and kind("/lib") == S.IFDIR and kind("/lib64") == S.IFDIR, 182); // followed
@@ -344,7 +344,7 @@ pub fn main() noreturn {
     // The standard directories are there, empty.
     for ([_][*:0]const u8{ "/home", "/root", "/opt", "/var", "/mnt", "/media", "/run", "/usr/lib", "/usr/lib64" }) |d| expect(kind(d) == S.IFDIR, 196);
 
-    // --- /proc/self/exe: how a program finds its own file.
+    // /proc/self/exe: how a program finds its own file.
     const pid = lib.syscall(Sys.getpid, 0, 0, 0);
     const n = lib.syscall(Sys.readlink, @intFromPtr("/proc/self/exe"), bufp, buf.len);
     expect(n == "/test/files".len and std.mem.eql(u8, buf[0..n], "/test/files"), 20);
@@ -368,7 +368,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.fstat, exe, @intFromPtr(&st), 0) == 0 and st.size == statOf("/test/files").?.size, 32);
     _ = lib.close(exe);
 
-    // --- /proc/self/maps: one line a mapping, lowest first, and the
+    // /proc/self/maps: one line a mapping, lowest first, and the
     // stack's line holds the address of a local variable.
     var local: u64 = 0;
     const here = @intFromPtr(&local);
@@ -408,7 +408,7 @@ pub fn main() noreturn {
     _ = lib.close(mfd);
     expect(kind("/proc/self/maps") == S.IFREG and kind("/proc/self/nothing") == 0 and kind("/proc/maps") == 0, 52);
 
-    // --- /proc/self/stat starts with the process's number and name;
+    // /proc/self/stat starts with the process's number and name;
     // /proc/meminfo says how much memory there is.
     const stat_line = slurp("/proc/self/stat");
     const expected = std.fmt.bufPrint(&path_buf, "{d} (files) R ", .{pid}) catch unreachable;
@@ -504,7 +504,7 @@ pub fn main() noreturn {
     expect(std.mem.eql(u8, listing(sys_dir), ". .. devices block fs"), 18);
     _ = lib.close(sys_dir);
 
-    // --- /dev/null and /dev/urandom.
+    // /dev/null and /dev/urandom.
     const null_fd = openFlags("/dev/null", abi.O.RDWR);
     expect(!lib.isError(null_fd), 60);
     expect(lib.read(null_fd, &buf) == 0, 61);
@@ -523,7 +523,7 @@ pub fn main() noreturn {
     _ = lib.close(null_fd);
     _ = lib.close(rnd);
 
-    // --- The filesystem cannot be changed, and says so after looking.
+    // The filesystem cannot be changed, and says so after looking.
     expect(lib.syscall(Sys.unlink, @intFromPtr("/etc/motd"), 0, 0) == lib.err(.ROFS), 70);
     expect(lib.syscall(Sys.unlink, @intFromPtr("/tmp/nothing"), 0, 0) == lib.err(.NOENT), 71);
     expect(lib.syscall(Sys.unlinkat, CWD, @intFromPtr("/etc/motd"), 0) == lib.err(.ROFS), 72);
@@ -536,7 +536,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.socket, 10, 1, 0) == lib.err(.AFNOSUPPORT), 77);
     expect(lib.syscall(Sys.memfd_create, @intFromPtr("x"), 0x100, 0) == lib.err(.INVAL), 78); // offered (`/test/memfd`); not with an unknown flag
 
-    // --- The descriptor table grows: to a descriptor far up, and back.
+    // The descriptor table grows: to a descriptor far up, and back.
     expect(lib.syscall(Sys.dup2, motd, 700, 0) == 700, 80);
     expect(lib.read(700, buf[0..7]) == 7 and std.mem.eql(u8, buf[0..7], "Welcome"), 81);
     expect(lib.syscall(Sys.fcntl, motd, 0, 1000) == 1000, 82); // F_DUPFD from 1000
@@ -553,7 +553,7 @@ pub fn main() noreturn {
     for (fds) |f| expect(lib.close(f) == 0, 88);
     _ = lib.close(motd);
 
-    // --- Scheduling: one policy, one priority, any CPU.
+    // Scheduling: one policy, one priority, any CPU.
     const tid = lib.gettid();
     expect(lib.syscall(Sys.sched_getscheduler, 0, 0, 0) == abi.SCHED.OTHER and lib.syscall(Sys.sched_getscheduler, tid, 0, 0) == abi.SCHED.OTHER, 90);
     expect(lib.syscall(Sys.sched_getscheduler, 0x7FFF_FFF0, 0, 0) == lib.err(.SRCH), 91);
@@ -666,7 +666,7 @@ pub fn main() noreturn {
     _ = lib.syscall(Sys.unlink, @intFromPtr(&tname), 0, 0);
     _ = lib.close(motd2);
 
-    // --- /proc/self/status, statm, mounts; threads in task/, with names.
+    // /proc/self/status, statm, mounts; threads in task/, with names.
     {
         const self_pid = lib.syscall(Sys.getpid, 0, 0, 0);
         const my_tid = lib.syscall(Sys.gettid, 0, 0, 0);
