@@ -1943,6 +1943,32 @@ run_scenario() {
                 expect_line '^alice alice$'
                 expect_line '^(Password: )?back 0 0$'
                 expect_line '^su-and-back=0$'
+                # Debian's set-user-ID `sudo`: alice, whom a sudoers line
+                # lets, gets user 0 on a pseudo-terminal with the
+                # password typed (sudo's prompt there, the echo off) and
+                # with it on her input, and is refused with a wrong one;
+                # bob, whom none lets, is refused.
+                expect_line '^sudo-mode -rwsr-xr-x root$'
+                expect_line '^visudo=0$'
+                expect_line '^\[sudo\] password for alice: $'
+                expect_line '^sudo-root 0 0 0$'
+                expect_line '^sudo-tty=0$'
+                expect_line '^sudo-stdin-root 0 0$'
+                expect_line '^sudo-stdin=0$'
+                expect_line '^sudo-wrong=1$'
+                if grep -q '^sudo-wrong-root' "$log"; then fail "sudo took a wrong password"; fi
+                expect_line '^bob is not in the sudoers file\.$'
+                expect_line '^sudo-bob=1$'
+                if grep -q '^sudo-bob-root' "$log"; then fail "sudo let bob, whom no sudoers line names"; fi
+                # D-Bus's own tests: its bus asked who a connection is
+                # (SO_PEERCRED, SO_PEERGROUPS), and every case of the two
+                # passing (or skipped by the test itself).
+                expect_line '^dbus-daemon-test=0$'
+                expect_line '^ok [0-9]+ /creds$'
+                expect_line '^ok [0-9]+ /processid$'
+                expect_line '^dbus-daemon ok [1-9][0-9]* not-ok 0$'
+                expect_line '^dbus-uid-test=0$'
+                expect_line '^dbus-uid ok [1-9][0-9]* not-ok 0$'
                 grep -q '^serve: 200 /file/debian-changed/dists/trixie/InRelease ' "$serve_log" 2>/dev/null || fail "apt did not fetch the changed InRelease from the host ($serve_log)"
                 grep -q '^serve: 200 /file/debian/dists/trixie/InRelease ' "$serve_log" 2>/dev/null || fail "apt did not fetch Debian's InRelease from the host ($serve_log)"
                 grep -Eq '^serve: 200 /file/debian/dists/trixie/main/binary-amd64/by-hash/SHA256/[0-9a-f]{64} ' "$serve_log" 2>/dev/null || fail "apt did not fetch Debian's index by its checksum from the host ($serve_log)"

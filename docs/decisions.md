@@ -1415,8 +1415,8 @@ A decision that is changed is changed here too, with the date and why.
     file's bits, owner, group and `nosuid` (`tests/host/cred_test.zig`),
     and from ring 3 (`/test/setid`): a program of another user and one
     of user 0 run by user 1000, `no_new_privs`, a `nosuid` mount of
-    `/dev`, a view, scripts, and what clears the bits. Left as tasks:
-    `sudo` in the scenario, which needs it in the archive (VIEW-20);
+    `/dev`, a view, scripts, and what clears the bits. Left as tasks (`sudo`
+    in the scenario, VIEW-20, is done: below):
     LTP's cases for the bits (VIEW-23); a view narrowed by another
     thread while `execve` takes the program's IDs (VIEW-24).
 - **A view's list of users and groups stays, and `chown` asks it too**
@@ -1434,3 +1434,30 @@ A decision that is changed is changed here too, with the date and why.
   user's. Tested from ring 3 (`/test/viewids`). Chosen over dropping
   the list for Linux's rule alone, which leaves user 0 in a view free
   to.
+- **`sudo` and D-Bus's own tests, as shipped** (2026-12-10; VIEW-20,
+  NET-25). The `userland` scenario runs Debian's `sudo` and D-Bus's
+  installed tests from the archive, and what they found missing was
+  made as Linux has it rather than worked around in the scenario.
+  - A path in a `sockaddr_un` ends at its NUL or where the address's
+    length ends (Linux's `unix_mkname_bsd`). MyOS refused one without
+    a NUL with `EINVAL`, and read the path again from the program's
+    memory as a string; D-Bus gives its paths so, and its bus could not
+    start. The path is now taken from the address as copied, never
+    read twice (`Path.fromGiven`).
+  - `/proc/<pid>/stat`'s `tty_nr` and `tpgid` are the controlling
+    pseudo-terminal's device number and foreground group (0 and -1
+    were always said). `sudo` finds its terminal by `tty_nr`
+    (`get_process_ttyname`), for its log, its timestamp and the
+    pseudo-terminal it runs the command on (`use_pty`). The console
+    stays nobody's controlling terminal there, as `/dev/console` is never one on Linux; the scenario runs
+    `sudo` on a pseudo-terminal `script` makes, as a person's terminal
+    is one.
+  - `sudo` needed nothing else: PAM's `pam_unix` with its set-group-ID
+    `unix_chkpwd`, the audit socket refused (`EPROTONOSUPPORT`, which
+    it takes as no audit), `setresuid` and `setgroups`, and its own
+    pseudo-terminal for the command (`use_pty`, Debian's default).
+    D-Bus's `test-dbus-daemon` passes whole (36 cases, three skipped
+    by the test itself) and `test-uid-permissions` too. Left as tasks:
+    a descriptor limit past 1024, which `dbus-daemon` asks and two of
+    its cases skip without (PROG-39); pidfds, which GLib tries first
+    (PROG-5, NET-24).

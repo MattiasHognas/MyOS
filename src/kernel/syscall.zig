@@ -180,6 +180,14 @@ const Path = struct {
         return fromFollowing(dirfd, ptr, false);
     }
 
+    /// `from` (`fromNoFollow` without `follow_last`) of a path the kernel
+    /// has copied already: the path of a `sockaddr_un`, which ends where
+    /// its length does if it has no NUL before (Linux's
+    /// `unix_mkname_bsd`), so is not a string to read at the address.
+    fn fromGiven(dirfd: u64, text: []const u8, follow_last: bool) Result {
+        return fromWalk(dirfd, 0, follow_last, false, text);
+    }
+
     /// `raw`, a relative path, made absolute and plain in `out` from the
     /// held directory `d`, as it is now: its path is read with nothing
     /// held and nothing written, and what was made of it used only if no
@@ -256,7 +264,11 @@ const Path = struct {
     /// removed (`vfs.dirs.isMoving`): the base's path may be behind its
     /// filesystem, and the caller waits for the move and comes again.
     noinline fn plainFromUser(p: *proc.Process, v: ?*const kview.View, w: *Walking, ptr: u64, raw_buf: []u8, out: []u8, base_buf: []u8) u64 {
-        const len = uaccess.copyStringFromUser(raw_buf, ptr) catch |e| return switch (e) {
+        const len = if (w.given) |g| given: {
+            if (g.len >= raw_buf.len) return err(.NAMETOOLONG);
+            @memcpy(raw_buf[0..g.len], g);
+            break :given g.len;
+        } else uaccess.copyStringFromUser(raw_buf, ptr) catch |e| return switch (e) {
             error.Fault => err(.FAULT),
             error.TooLong => err(.NAMETOOLONG),
         };
@@ -294,7 +306,7 @@ const Path = struct {
     /// their own in a Debug build, which inlines nothing; a release build
     /// inlines them, `Walk.stepIn`.)
     inline fn fromFollowing(dirfd_arg: u64, ptr: u64, follow_last: bool) Result {
-        return fromWalk(dirfd_arg, ptr, follow_last, false);
+        return fromWalk(dirfd_arg, ptr, follow_last, false, null);
     }
 
     /// `fromFollowing` for a caller that acts on the object where the
@@ -305,13 +317,13 @@ const Path = struct {
     /// callers follow such a link by its text, as any, and find nothing
     /// in a removed directory.
     inline fn fromObjects(dirfd_arg: u64, ptr: u64, follow_last: bool) Result {
-        return fromWalk(dirfd_arg, ptr, follow_last, true);
+        return fromWalk(dirfd_arg, ptr, follow_last, true, null);
     }
 
-    fn fromWalk(dirfd_arg: u64, ptr: u64, follow_last: bool, objects: bool) Result {
+    fn fromWalk(dirfd_arg: u64, ptr: u64, follow_last: bool, objects: bool, given: ?[]const u8) Result {
         const p = thread.current().process orelse return .{ .fail = err(.NOSYS) };
         const storage = getPathBuffer() orelse return .{ .fail = err(.NOMEM) };
-        var w: Walking = .{ .storage = storage, .dirfd = fdArg(dirfd_arg), .follow = follow_last, .objects = objects };
+        var w: Walking = .{ .storage = storage, .dirfd = fdArg(dirfd_arg), .follow = follow_last, .objects = objects, .given = given };
         // (The steps are part of this function in a release build, as
         // they were when nothing else made them: `again` makes them too,
         // and a function made in two places is not inlined by itself.)
@@ -380,7 +392,7 @@ const Path = struct {
                 vfs.dirs.movesLock();
                 locked = true;
             }
-            w.* = .{ .storage = w.storage, .dirfd = w.dirfd, .follow = follow_last, .objects = w.objects };
+            w.* = .{ .storage = w.storage, .dirfd = w.dirfd, .follow = follow_last, .objects = w.objects, .given = w.given };
             const fail = w.all(p, ptr);
             if (fail == AGAIN) continue;
             if (!w.relative or locked or vfs.dirs.steady(w.seen)) return fail;
@@ -422,6 +434,10 @@ const Path = struct {
         /// The path is that of a held directory that was removed, itself,
         /// for a caller that acts on the object (`fromHeld`): held.
         object: ?*vfs.Dir = null,
+        /// The path as the kernel has it already, instead of a string at
+        /// the user address (`fromGiven`): a `sockaddr_un`'s, which need
+        /// not end in a NUL.
+        given: ?[]const u8 = null,
 
         fn rawBuf(w: *const Walking) []u8 {
             return w.storage[0..abi.PATH_MAX];
@@ -5961,8 +5977,9 @@ fn unixKind(kind: u64) ?kunix.Kind {
 
 /// `struct sockaddr_un` at `addr`, `len` bytes of it: no name at all, an
 /// abstract name (its first byte is 0; every byte of it counts), or a
-/// path (up to its NUL). `EINVAL` for a length that is none, or a path
-/// that does not end within it; `EAFNOSUPPORT`; `EFAULT`.
+/// path (up to its NUL, or the end of the length where it has none, as
+/// Linux's `unix_mkname_bsd` reads it: D-Bus binds and connects so).
+/// `EINVAL` for a length that is none; `EAFNOSUPPORT`; `EFAULT`.
 const UnixAddress = union(enum) { unnamed, abstract: kunix.Name, path: kunix.Name, err: u64 };
 
 fn unixAddress(addr: u64, len: u64) UnixAddress {
@@ -5973,7 +5990,7 @@ fn unixAddress(addr: u64, len: u64) UnixAddress {
     const name = raw[2..@intCast(len)];
     if (name.len == 0) return .unnamed;
     if (name[0] == 0) return .{ .abstract = kunix.Name.of(name) };
-    const end = std.mem.indexOfScalar(u8, name, 0) orelse return .{ .err = err(.INVAL) };
+    const end = std.mem.indexOfScalar(u8, name, 0) orelse name.len;
     return .{ .path = kunix.Name.of(name[0..end]) };
 }
 
@@ -6021,7 +6038,7 @@ fn unixBind(u: *kunix.Unix, addr: u64, len: u64) u64 {
             return 0;
         },
         .path => |name| {
-            var given = switch (Path.fromNoFollow(CWD, addr + 2)) {
+            var given = switch (Path.fromGiven(CWD, name.slice(), false)) {
                 .path => |p| p,
                 .fail => |e| return e,
             };
@@ -6057,8 +6074,8 @@ fn unixTarget(addr: u64, len: u64) union(enum) { target: kunix.Target, err: u64 
         .err => |e| return .{ .err = e },
         .unnamed => return .{ .err = err(.INVAL) },
         .abstract => |name| return .{ .target = .{ .abstract = .{ .name = name, .from = viewNow() } } },
-        .path => {
-            var given = switch (Path.from(CWD, addr + 2)) {
+        .path => |name| {
+            var given = switch (Path.fromGiven(CWD, name.slice(), true)) {
                 .path => |p| p,
                 .fail => |e| return .{ .err = e },
             };

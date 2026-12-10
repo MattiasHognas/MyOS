@@ -3,7 +3,8 @@
 //! them use them: typing on the master and reading on the slave, the
 //! echo and the newline the master gets back, the slave locked until
 //! unlocked, `stat` of `/dev/pts/<n>` agreeing with `fstat` of the slave,
-//! `TIOCGPTPEER`, a session's controlling terminal and `/dev/tty`, Ctrl+C
+//! `TIOCGPTPEER`, a session's controlling terminal and `/dev/tty` (and
+//! `/proc/self/stat`'s `tty_nr` and `tpgid` for it), Ctrl+C
 //! to its foreground group, the hang-up when the master is closed, `EIO`
 //! for the master once the slaves are closed, and a shell driven through
 //! one. Exits with 0, or with the number of the first failing check.
@@ -105,6 +106,29 @@ fn readUntil(m: u64, want: []const u8) bool {
     return false;
 }
 
+/// `/proc/self/stat`'s `tty_nr` and `tpgid` (its seventh and eighth
+/// fields); null if it cannot be read.
+fn statTty() ?struct { nr: i64, tpgid: i64 } {
+    const fd = lib.open("/proc/self/stat");
+    if (lib.isError(fd)) return null;
+    defer _ = lib.close(fd);
+    var buf: [512]u8 = undefined;
+    const got = lib.read(fd, &buf);
+    if (lib.isError(got)) return null;
+    const text = buf[0..got];
+    // After the name in parentheses: state ppid pgrp session tty_nr tpgid.
+    const close_paren = std.mem.lastIndexOfScalar(u8, text, ')') orelse return null;
+    var it = std.mem.tokenizeScalar(u8, text[close_paren + 1 ..], ' ');
+    var field: usize = 3;
+    var nr: i64 = 0;
+    while (it.next()) |word| : (field += 1) {
+        const value = std.fmt.parseInt(i64, word, 10) catch 0;
+        if (field == 7) nr = value;
+        if (field == 8) return .{ .nr = nr, .tpgid = value };
+    }
+    return null;
+}
+
 /// The child's half of the controlling-terminal checks: a session of its
 /// own, the slave as its controlling terminal, `/dev/tty` that slave.
 /// Writes "R" when ready and then waits for a line, for Ctrl+C to end it.
@@ -112,8 +136,16 @@ fn controllingChild(n: u32, master: u64) noreturn {
     _ = lib.close(master); // (the parent's; a copy here would keep the master open)
     const me = lib.syscall(Sys.getpid, 0, 0, 0);
     if (lib.isError(lib.syscall(Sys.setsid, 0, 0, 0))) exitNow(101);
+    // A new session has no terminal: `tty_nr` 0, `tpgid` -1.
+    const none = statTty() orelse exitNow(109);
+    if (none.nr != 0 or none.tpgid != -1) exitNow(109);
     const s = openFlags(ptsPath(n), abi.O.RDWR); // no O_NOCTTY: it becomes the controlling terminal
     if (lib.isError(s)) exitNow(102);
+    // Now the slave's device number (major 136, Linux's encoding) and
+    // this process's group in the foreground, as `sudo` and `ps` read them.
+    const mine = statTty() orelse exitNow(110);
+    const dev: i64 = (n & 0xff) | (136 << 8) | ((n & ~@as(u32, 0xff)) << 12);
+    if (mine.nr != dev or mine.tpgid != @as(i64, @intCast(me))) exitNow(110);
     var g: i32 = 0;
     if (ioctl(s, abi.TIOC.TIOCGPGRP, @intFromPtr(&g)) != 0 or g != me) exitNow(103);
     var sid: i32 = 0;

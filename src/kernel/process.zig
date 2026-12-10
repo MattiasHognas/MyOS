@@ -495,8 +495,12 @@ fn unregisterLocked(p: *Process) void {
     }
 }
 
-/// What `/proc/<pid>/stat` says of `p`.
-pub fn describe(p: *Process) struct { state: u8, ppid: u64, pgid: u64, sid: u64, threads: u32 } {
+/// What `/proc/<pid>/stat` says of `p`. Its controlling terminal (`tty`:
+/// the pseudo-terminal's number, null for none) and that terminal's
+/// foreground group (0 for none) are its `tty_nr` and `tpgid`. The
+/// console is nobody's controlling terminal there, as on Linux, where
+/// `/dev/console` never becomes one.
+pub fn describe(p: *Process) struct { state: u8, ppid: u64, pgid: u64, sid: u64, threads: u32, tty: ?u32, tpgid: u64 } {
     const held = tree_lock.acquire();
     defer tree_lock.release(held);
     // R: a thread of it runs or is ready to; S: all of them wait; Z:
@@ -514,6 +518,8 @@ pub fn describe(p: *Process) struct { state: u8, ppid: u64, pgid: u64, sid: u64,
         .pgid = p.pgid,
         .sid = p.sid,
         .threads = p.thread_count,
+        .tty = if (p.ctty) |c| c.index else null,
+        .tpgid = if (p.ctty) |c| c.foreground else 0,
     };
 }
 

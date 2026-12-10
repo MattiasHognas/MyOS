@@ -68,6 +68,7 @@ const clock = @import("clock.zig");
 const cpu = @import("../arch/x86_64/cpu.zig");
 const percpu = @import("../arch/x86_64/percpu.zig");
 const vfs = @import("vfs.zig");
+const devices = @import("devices.zig");
 const block_registry = @import("block/registry.zig");
 const Partition = @import("block/partition.zig").Partition;
 
@@ -424,8 +425,8 @@ pub fn generateThread(file: File, p: *proc.Process, tid: u64) error{OutOfMemory}
         .task_status => try statusText(p, tid),
         .task_stat => blk: {
             const info = proc.describe(p);
-            break :blk try std.fmt.allocPrint(heap.allocator, "{d} ({s}) {c} {d} {d} {d} 0 -1 0 0 0 0 0 0 0 0 0 20 0 {d} 0 {d} 0 {d}\n", .{
-                tid, name, info.state, info.ppid, info.pgid, info.sid, info.threads, p.start_ticks, p.pages,
+            break :blk try std.fmt.allocPrint(heap.allocator, "{d} ({s}) {c} {d} {d} {d} {d} {d} 0 0 0 0 0 0 0 0 0 20 0 {d} 0 {d} 0 {d}\n", .{
+                tid, name, info.state, info.ppid, info.pgid, info.sid, ttyNr(info.tty), tpgid(info.tpgid), info.threads, p.start_ticks, p.pages,
             });
         },
         else => try generate(file, p),
@@ -577,6 +578,19 @@ pub fn generateArg(file: File, p: *proc.Process, arg: u8) error{OutOfMemory}![]u
     };
 }
 
+/// `/proc/<pid>/stat`'s `tty_nr`: the controlling terminal's device number
+/// (a pseudo-terminal's, `/dev/pts/<n>`), 0 for none. `sudo` finds its
+/// terminal by it (`get_process_ttyname`), as `ps` does.
+fn ttyNr(index: ?u32) u32 {
+    return if (index) |n| devices.makedev(devices.PTS_MAJOR, n) else 0;
+}
+
+/// `/proc/<pid>/stat`'s `tpgid`: the controlling terminal's foreground
+/// group, -1 for none.
+fn tpgid(group: u64) i64 {
+    return if (group == 0) -1 else @intCast(group);
+}
+
 /// `generateArg` of the short texts.
 noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
     switch (file) {
@@ -588,13 +602,15 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
             const info = proc.describe(p);
             // (The name is its first thread's: what `prctl(PR_SET_NAME)` set.)
             var name_buf: [16]u8 = undefined;
-            return std.fmt.allocPrint(heap.allocator, "{d} ({s}) {c} {d} {d} {d} 0 -1 0 0 0 0 0 0 0 0 0 20 0 {d} 0 {d} 0 {d}\n", .{
+            return std.fmt.allocPrint(heap.allocator, "{d} ({s}) {c} {d} {d} {d} {d} {d} 0 0 0 0 0 0 0 0 0 20 0 {d} 0 {d} 0 {d}\n", .{
                 p.pid,
                 threadComm(p, p.pid, &name_buf),
                 info.state,
                 info.ppid,
                 info.pgid,
                 info.sid,
+                ttyNr(info.tty),
+                tpgid(info.tpgid),
                 info.threads,
                 p.start_ticks,
                 p.pages,

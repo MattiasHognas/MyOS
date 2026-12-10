@@ -15,7 +15,17 @@
 # `passwd`, which the install brought): alice, not user 0, becomes user 0
 # with its password and bob with bob's, and is refused with a wrong one;
 # user 0 becomes alice without one and alice goes back to user 0 with
-# it. If the install fails, what its http method said of the first
+# it. Then Debian's `sudo`: alice may (a line in /etc/sudoers.d, checked
+# by `visudo`), bob may not. alice gets user 0 on a terminal of her own
+# (a pseudo-terminal `script` makes: sudo finds it by /proc/self/stat's
+# `tty_nr`, asks on it with the echo off, the password typed a key at a
+# time as it is no prompt of the shell's), and with the password on
+# its input (`-S`); is refused with a wrong one; bob is refused as not
+# in the sudoers file. Then D-Bus's own tests from `dbus-tests`:
+# `test-dbus-daemon` (a bus of its own, asked who its connections are:
+# `/creds` and `/processid`, by SO_PEERCRED and SO_PEERGROUPS) and
+# `test-uid-permissions` (what the bus lets each user do), every case
+# passing or skipped by the test itself. If the install fails, what its http method said of the first
 # fetches that failed is printed (`Debug::pkgAcquire::Worker`): apt
 # tries an address that failed once never again in that run, so its
 # own errors after the first say only "Unable to connect".
@@ -47,4 +57,27 @@ echo root-word | setpriv --reuid=alice --regid=alice --init-groups su -c 'echo s
 echo not-the-word | setpriv --reuid=alice --regid=alice --init-groups su -c 'echo su-wrong $(id -u)' root 2>/dev/null; echo su-wrong=$?
 echo bob-word | setpriv --reuid=alice --regid=alice --init-groups su -c '[ $(id -u) = $(id -u bob) ] && [ $(id -ru) = $(id -u bob) ] && echo su-bob-is-bob' bob; echo su-bob=$?
 su -s /bin/sh -c 'echo alice $(id -un); echo root-word | su -c "echo back \$(id -u) \$(id -ru)" root' alice; echo su-and-back=$?
+echo sudo-mode $(stat -c %A /usr/bin/sudo) $(stat -c %U /usr/bin/sudo)
+echo 'alice ALL=(ALL:ALL) ALL' >/etc/sudoers.d/alice; chmod 0440 /etc/sudoers.d/alice; visudo -c -q; echo visudo=$?
+script -qec "setpriv --reuid=alice --regid=alice --init-groups sudo sh -c 'echo sudo-root \$(id -u) \$(id -ru) \$(id -g)'; echo sudo-tty=\$?" /dev/null
+#until password for alice:
+\x61
+\x6c
+\x69
+\x63
+\x65
+\x2d
+\x77
+\x6f
+\x72
+\x64
+\x0d
+#until sudo-tty=
+echo alice-word | setpriv --reuid=alice --regid=alice --init-groups sudo -k -S -p '' sh -c 'echo sudo-stdin-root $(id -u) $(id -ru)'; echo sudo-stdin=$?
+echo not-the-word | setpriv --reuid=alice --regid=alice --init-groups sudo -k -S -p '' sh -c 'echo sudo-wrong-root' 2>/dev/null; echo sudo-wrong=$?
+echo bob-word | setpriv --reuid=bob --regid=bob --init-groups sudo -k -S -p '' sh -c 'echo sudo-bob-root'; echo sudo-bob=$?
+D=/usr/lib/dbus-1.0/installed-tests/dbus; DBUS_TEST_EXEC=$D DBUS_TEST_DATA=$D/data $D/test-dbus-daemon --tap >/tmp/dbus-daemon.tap 2>&1; echo dbus-daemon-test=$?
+grep -E '^ok [0-9]+ /(creds|processid)$' /tmp/dbus-daemon.tap; echo dbus-daemon ok $(grep -c '^ok ' /tmp/dbus-daemon.tap) not-ok $(grep -c '^not ok' /tmp/dbus-daemon.tap); grep -E '^(not ok|Bail out)' /tmp/dbus-daemon.tap
+D=/usr/lib/dbus-1.0/installed-tests/dbus; DBUS_TEST_EXEC=$D DBUS_TEST_DATA=$D/data $D/test-uid-permissions --tap >/tmp/dbus-uid.tap 2>&1; echo dbus-uid-test=$?
+echo dbus-uid ok $(grep -c '^ok ' /tmp/dbus-uid.tap) not-ok $(grep -c '^not ok' /tmp/dbus-uid.tap); grep -E '^(not ok|Bail out)' /tmp/dbus-uid.tap
 unset APT_CONFIG
