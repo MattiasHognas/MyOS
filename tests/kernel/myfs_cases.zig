@@ -1640,7 +1640,18 @@ fn persistLayers() u32 {
 /// of one file and its mark. 0, or 240 and the step that failed (250
 /// and it: its `fsync` committed when it should not have, or did not
 /// when it should have).
+///
+/// No commit by the committer's timer in the middle: a commit of it
+/// between a change and the `fsync` that follows has the change, and
+/// that `fsync` then rightly commits nothing. Step 7's window is wide: a
+/// round of the committer that begins while step 7's commit flushes
+/// waits for it, and then commits what was let in (`f` changed again),
+/// before step 7 counts its commits (`commitsOf` waits for the round);
+/// step 8 then has nothing to commit.
 fn persistSkips() u32 {
+    const ticks = myfsfs.commit_ticks;
+    defer myfsfs.commit_ticks = ticks;
+    myfsfs.quietCommitter(100 * timer.HZ);
     // 1: `a` and `b` written, and the file renamed in step 2; `a`
     // synced: a commit, `b` in it.
     vfs.mkdir("/mnt" ++ plan.SKIP_DIR) catch return 241;

@@ -852,7 +852,14 @@ A decision that is changed is changed here too, with the date and why.
     whose inode was committed and whose data was then written again; a
     sync after `ftruncate`; and two files whose numbers share a bit,
     the second written, the first synced: a commit, with the second in
-    it.
+    it. Those steps count commits, so the committer's timer is held off
+    while they run (`myfsfs.quietCommitter`): a commit by the timer
+    between a change and its `fsync` has the change, and that `fsync`
+    then rightly commits nothing. Step 7's window for that was wide (a
+    round of the committer that began while step 7's commit flushed
+    waited for it and then committed what was let in), and step 8 failed
+    on it now and then in CI (2026-12-10); the crash replay found every
+    state consistent, as the timer's commit had `f`'s second version.
   - Not done instead: a log for `fsync` (above); a set with no
     collisions (a hash set of inode numbers), which grows with the
     changes between two commits, where a fixed size is bounded and its

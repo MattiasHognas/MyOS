@@ -887,6 +887,17 @@ pub fn setCommitTicks(ticks: u64) void {
     defer wake_lock.release(held);
     _ = wake.wakeAll();
 }
+
+/// For tests that count commits: `commit_ticks` set as
+/// `setCommitTicks`, and a round of the committer run and waited for, so
+/// that no commit of a wait that began with the time there was before
+/// comes after this returns: the committer commits again only
+/// `commit_ticks` after the next change.
+pub fn quietCommitter(ticks: u64) void {
+    setCommitTicks(ticks);
+    awaitRound();
+}
+
 /// Blocks waiting for a commit (dirty tree nodes and data written) that
 /// make the committer commit at once: 8 MiB, so that a writer does not
 /// build a transaction the volume or memory has no room for.

@@ -340,7 +340,9 @@ pub fn layerIs(reader: anytype, step: u64, buf: []u8) bool {
 // makes and writes `g`, both into the volume, and renames the file of
 // step 2 once more: those are the next commit's; (8) syncs `f` again,
 // which commits (it changed after the commit that had it began). After
-// each sync it prints the mark `skip<n>`.
+// each sync it prints the mark `skip<n>`. The committer's timer is held
+// off throughout (`myfsfs.quietCommitter`): a commit of its own between
+// a step's change and its sync would leave that sync nothing to commit.
 //
 // The promises, from a step's mark on: `a` is one whole version, the
 // second from step 4; `b` is whole, or from step 5 its first
