@@ -179,7 +179,7 @@ test "readBytes: any range, through one block of scratch at the edges" {
     var scratch: [512]u8 = undefined;
     var buf: [3000]u8 = undefined;
     const cases = [_][2]usize{
-        .{ 0, 1 },     .{ 0, 512 },    .{ 0, 513 },   .{ 511, 1 },  .{ 511, 2 },  .{ 100, 300 },
+        .{ 0, 1 },     .{ 0, 512 },    .{ 0, 513 },    .{ 511, 1 },  .{ 511, 2 },          .{ 100, 300 },
         .{ 100, 412 }, .{ 100, 2000 }, .{ 512, 1536 }, .{ 1, 3000 }, .{ 64 * 512 - 1, 1 }, .{ 64 * 512 - 3000, 3000 },
     };
     for (cases) |c| {

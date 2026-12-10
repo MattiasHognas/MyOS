@@ -361,7 +361,7 @@ pub fn main() noreturn {
     if (begun == lib.err(.INPROGRESS)) {
         const revents = poll(late, POLL.OUT, 5000);
         expect(revents & POLL.ERR != 0, 84);
-        expect(option(late, abi.SOL.SOCKET, abi.SO.ERROR) == @intFromEnum(abi.E.CONNREFUSED), 85);
+        expect(option(late, abi.SOL.SOCKET, abi.SO.ERROR) == @backingInt(abi.E.CONNREFUSED), 85);
         expect(option(late, abi.SOL.SOCKET, abi.SO.ERROR) == 0, 86); // told once
         expect(nameIsLoopback(late), 89);
     }
@@ -546,7 +546,7 @@ fn refusedDatagrams() void {
     expect(send(c, "anyone?", 0) == lib.err(.CONNREFUSED), 143);
     expect(option(c, abi.SOL.SOCKET, abi.SO.ERROR) == 0, 144);
     expect(send(c, "anyone?", 0) == 7, 145);
-    expect(option(c, abi.SOL.SOCKET, abi.SO.ERROR) == @intFromEnum(abi.E.CONNREFUSED), 146);
+    expect(option(c, abi.SOL.SOCKET, abi.SO.ERROR) == @backingInt(abi.E.CONNREFUSED), 146);
     expect(option(c, abi.SOL.SOCKET, abi.SO.ERROR) == 0, 146);
     // Not connected: nobody is told (it could not say which peer it was).
     const u = datagramSocket(SOCK.NONBLOCK);

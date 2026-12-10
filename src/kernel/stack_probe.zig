@@ -169,12 +169,12 @@ noinline fn newPathHere(case: ?[]const u8) void {
 
 fn keyNow() usize {
     const percpu = root.arch.x86_64.percpu;
-    if (percpu.current().on_irq_stack) return @intFromEnum(Key.interrupt_stack);
+    if (percpu.current().on_irq_stack) return @backingInt(Key.interrupt_stack);
     const t = root.kernel.thread.current();
-    if (t.process == null) return @intFromEnum(if (@as(*const anyopaque, t) == runner) Key.test_case else Key.kernel_thread);
+    if (t.process == null) return @backingInt(if (@as(*const anyopaque, t) == runner) Key.test_case else Key.kernel_thread);
     const n = t.syscall_now;
-    if (n == root.kernel.thread.NO_SYSCALL) return @intFromEnum(Key.from_user);
-    return if (n < SYSCALLS) n else @intFromEnum(Key.other_syscall);
+    if (n == root.kernel.thread.NO_SYSCALL) return @backingInt(Key.from_user);
+    return if (n < SYSCALLS) n else @backingInt(Key.other_syscall);
 }
 
 export fn stack_probe_hit(depth: u64, pc: u64, rbp: u64) callconv(.c) void {
@@ -220,7 +220,7 @@ pub fn report(count: usize) void {
         const r = &records[k];
         const name: []const u8 = if (k < SYSCALLS)
             root.kernel.stats.syscallName(k) orelse "?"
-        else switch (@as(Key, @enumFromInt(k))) {
+        else switch (@as(Key, @fromBackingInt(@intCast(k)))) {
             .other_syscall => "(a call of MyOS's own)",
             .from_user => "(a fault or interrupt from a program)",
             .test_case => r.case,

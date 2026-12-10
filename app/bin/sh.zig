@@ -422,7 +422,7 @@ fn jobBuiltin(which: []const u8, c: *Command) u8 {
         giveTerminal(j.pgid);
         if (j.has_tty) setTty(&j.tty);
         j.stopped = false;
-        _ = u.sys2(.kill, -%j.pgid, @intFromEnum(linux.SIG.CONT));
+        _ = u.sys2(.kill, -%j.pgid, @backingInt(linux.SIG.CONT));
         return waitForeground(j);
     }
     // bg
@@ -431,7 +431,7 @@ fn jobBuiltin(which: []const u8, c: *Command) u8 {
         return 0;
     }
     j.stopped = false;
-    _ = u.sys2(.kill, -%j.pgid, @intFromEnum(linux.SIG.CONT));
+    _ = u.sys2(.kill, -%j.pgid, @backingInt(linux.SIG.CONT));
     u.print(1, "[{d}]+ {s} &\n", .{ jobNumber(j), j.name() });
     return 0;
 }

@@ -242,7 +242,7 @@ fn nodeTruncate(n: *const vfs.Node, size: u64) vfs.Error!void {
     if (size % PAGE != 0 and size < o.size) {
         const index: usize = @intCast(size / PAGE);
         if (index < o.pages.items.len and o.pages.items[index] != 0) {
-            @memset(pmm.physToVirt(o.pages.items[index])[size % PAGE ..PAGE], 0);
+            @memset(pmm.physToVirt(o.pages.items[index])[size % PAGE .. PAGE], 0);
         }
     }
     o.size = size;

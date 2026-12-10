@@ -82,7 +82,7 @@ pub fn writeDiscover(buf: []u8, xid: u32, mac: Mac) usize {
     var at: usize = HEADER;
     buf[at] = OPT_KIND;
     buf[at + 1] = 1;
-    buf[at + 2] = @intFromEnum(Kind.discover);
+    buf[at + 2] = @backingInt(Kind.discover);
     at = writeParameters(buf, at + 3);
     buf[at] = OPT_END;
     return @max(at + 1, MIN_LEN);
@@ -94,7 +94,7 @@ pub fn writeRequest(buf: []u8, xid: u32, mac: Mac, address: Ip, server: Ip) usiz
     var at: usize = HEADER;
     buf[at] = OPT_KIND;
     buf[at + 1] = 1;
-    buf[at + 2] = @intFromEnum(Kind.request);
+    buf[at + 2] = @backingInt(Kind.request);
     at += 3;
     buf[at] = OPT_REQUESTED;
     buf[at + 1] = 4;
@@ -126,7 +126,7 @@ pub fn writeRenew(buf: []u8, xid: u32, mac: Mac, address: Ip) usize {
     var at: usize = HEADER;
     buf[at] = OPT_KIND;
     buf[at + 1] = 1;
-    buf[at + 2] = @intFromEnum(Kind.request);
+    buf[at + 2] = @backingInt(Kind.request);
     at = writeParameters(buf, at + 3);
     buf[at] = OPT_END;
     return @max(at + 1, MIN_LEN);
@@ -139,7 +139,7 @@ pub fn writeRelease(buf: []u8, xid: u32, mac: Mac, address: Ip, server: Ip) usiz
     var at: usize = HEADER;
     buf[at] = OPT_KIND;
     buf[at + 1] = 1;
-    buf[at + 2] = @intFromEnum(Kind.release);
+    buf[at + 2] = @backingInt(Kind.release);
     at += 3;
     buf[at] = OPT_SERVER;
     buf[at + 1] = 4;
@@ -241,7 +241,7 @@ pub fn parseReply(p: []const u8, xid: u32, mac: Mac) ?Reply {
     if (get32(p, 4) != xid) return null;
     if (!std.mem.eql(u8, p[28..34], &mac)) return null;
     if (!std.mem.eql(u8, p[236..240], &COOKIE)) return null;
-    var r: Reply = .{ .kind = @enumFromInt(0), .address = get32(p, 16) };
+    var r: Reply = .{ .kind = @fromBackingInt(@intCast(0)), .address = get32(p, 16) };
     var seen_kind = false;
     var at: usize = HEADER;
     while (at < p.len) {
@@ -257,7 +257,7 @@ pub fn parseReply(p: []const u8, xid: u32, mac: Mac) ?Reply {
         if (value + len > p.len) return null;
         switch (code) {
             OPT_KIND => if (len == 1) {
-                r.kind = @enumFromInt(p[value]);
+                r.kind = @fromBackingInt(@intCast(p[value]));
                 seen_kind = true;
             } else return null,
             OPT_MASK => if (len == 4) {

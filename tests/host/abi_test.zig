@@ -130,26 +130,26 @@ test "struct layouts are Linux's x86-64 ones" {
     try expectLayout(abi.PollFd, 8, .{ .{ "fd", 0 }, .{ "events", 4 }, .{ "revents", 6 } });
     try expectLayout(abi.TimeSpec, 16, .{ .{ "sec", 0 }, .{ "nsec", 8 } });
     try expectLayout(abi.Stat, 144, .{
-        .{ "dev", 0 },    .{ "ino", 8 },      .{ "nlink", 16 },  .{ "mode", 24 },
-        .{ "uid", 28 },   .{ "gid", 32 },     .{ "rdev", 40 },   .{ "size", 48 },
+        .{ "dev", 0 },      .{ "ino", 8 },     .{ "nlink", 16 }, .{ "mode", 24 },
+        .{ "uid", 28 },     .{ "gid", 32 },    .{ "rdev", 40 },  .{ "size", 48 },
         .{ "blksize", 56 }, .{ "blocks", 64 }, .{ "atime", 72 }, .{ "mtime", 88 },
         .{ "ctime", 104 },
     });
     try expectLayout(abi.UtsName, 390, .{ .{ "sysname", 0 }, .{ "nodename", 65 }, .{ "release", 130 }, .{ "version", 195 }, .{ "machine", 260 }, .{ "domainname", 325 } });
     try expectLayout(abi.RLimit, 16, .{ .{ "cur", 0 }, .{ "max", 8 } });
     try expectLayout(abi.SysInfo, 112, .{
-        .{ "uptime", 0 },     .{ "loads", 8 },     .{ "totalram", 32 }, .{ "freeram", 40 },
+        .{ "uptime", 0 },     .{ "loads", 8 },      .{ "totalram", 32 },  .{ "freeram", 40 },
         .{ "sharedram", 48 }, .{ "bufferram", 56 }, .{ "totalswap", 64 }, .{ "freeswap", 72 },
-        .{ "procs", 80 },     .{ "totalhigh", 88 }, .{ "freehigh", 96 }, .{ "mem_unit", 104 },
+        .{ "procs", 80 },     .{ "totalhigh", 88 }, .{ "freehigh", 96 },  .{ "mem_unit", 104 },
     });
     try expectLayout(abi.StatFs, 120, .{
-        .{ "type", 0 },   .{ "bsize", 8 }, .{ "blocks", 16 },  .{ "bfree", 24 },  .{ "bavail", 32 },
+        .{ "type", 0 },   .{ "bsize", 8 },  .{ "blocks", 16 }, .{ "bfree", 24 },   .{ "bavail", 32 },
         .{ "files", 40 }, .{ "ffree", 48 }, .{ "fsid", 56 },   .{ "namelen", 64 }, .{ "frsize", 72 },
         .{ "flags", 80 }, .{ "spare", 88 },
     });
     // `clone_args` as first published (CLONE_ARGS_SIZE_VER0).
     try expectLayout(abi.CloneArgs, 64, .{
-        .{ "flags", 0 },       .{ "pidfd", 8 }, .{ "child_tid", 16 },  .{ "parent_tid", 24 },
+        .{ "flags", 0 },        .{ "pidfd", 8 },  .{ "child_tid", 16 },  .{ "parent_tid", 24 },
         .{ "exit_signal", 32 }, .{ "stack", 40 }, .{ "stack_size", 48 }, .{ "tls", 56 },
     });
     // The kernel's `struct termios` of TCGETS (the C library's is larger).
@@ -158,17 +158,17 @@ test "struct layouts are Linux's x86-64 ones" {
     // Packed on x86-64 (`__EPOLL_PACKED`).
     try expectLayout(abi.EpollEvent, 12, .{ .{ "events", 0 }, .{ "data", 4 } });
     try expectLayout(abi.SignalfdSiginfo, 128, .{
-        .{ "signo", 0 }, .{ "errno", 4 },   .{ "code", 8 },     .{ "pid", 12 },   .{ "uid", 16 },
-        .{ "fd", 20 },   .{ "tid", 24 },    .{ "band", 28 },    .{ "overrun", 32 }, .{ "trapno", 36 },
-        .{ "status", 40 }, .{ "int", 44 },  .{ "ptr", 48 },     .{ "utime", 56 }, .{ "stime", 64 },
-        .{ "addr", 72 }, .{ "addr_lsb", 80 }, .{ "syscall", 84 }, .{ "call_addr", 88 }, .{ "arch", 96 },
+        .{ "signo", 0 },   .{ "errno", 4 },     .{ "code", 8 },     .{ "pid", 12 },       .{ "uid", 16 },
+        .{ "fd", 20 },     .{ "tid", 24 },      .{ "band", 28 },    .{ "overrun", 32 },   .{ "trapno", 36 },
+        .{ "status", 40 }, .{ "int", 44 },      .{ "ptr", 48 },     .{ "utime", 56 },     .{ "stime", 64 },
+        .{ "addr", 72 },   .{ "addr_lsb", 80 }, .{ "syscall", 84 }, .{ "call_addr", 88 }, .{ "arch", 96 },
     });
     try expectLayout(abi.StatxTimestamp, 16, .{ .{ "sec", 0 }, .{ "nsec", 8 } });
     try expectLayout(abi.Statx, 256, .{
-        .{ "mask", 0 },        .{ "blksize", 4 },    .{ "attributes", 8 },       .{ "nlink", 16 },
-        .{ "uid", 20 },        .{ "gid", 24 },       .{ "mode", 28 },            .{ "ino", 32 },
-        .{ "size", 40 },       .{ "blocks", 48 },    .{ "attributes_mask", 56 }, .{ "atime", 64 },
-        .{ "btime", 80 },      .{ "ctime", 96 },     .{ "mtime", 112 },          .{ "rdev_major", 128 },
+        .{ "mask", 0 },         .{ "blksize", 4 },     .{ "attributes", 8 },       .{ "nlink", 16 },
+        .{ "uid", 20 },         .{ "gid", 24 },        .{ "mode", 28 },            .{ "ino", 32 },
+        .{ "size", 40 },        .{ "blocks", 48 },     .{ "attributes_mask", 56 }, .{ "atime", 64 },
+        .{ "btime", 80 },       .{ "ctime", 96 },      .{ "mtime", 112 },          .{ "rdev_major", 128 },
         .{ "rdev_minor", 132 }, .{ "dev_major", 136 }, .{ "dev_minor", 140 },
     });
 }

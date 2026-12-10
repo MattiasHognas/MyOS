@@ -322,19 +322,19 @@ pub fn main() noreturn {
     // that is not there; the request repeated after the error.
     expect(ask(fd, RTM_GETADDR, 0, 9, &.{ abi.AF.INET, 0, 0, 0, 0, 0, 0, 0 }) == 24, 33);
     n = recv(fd, &buf, 0);
-    expect(n == 16 + 4 + 24 and -std.mem.readInt(i32, buf[16..20], .little) == @intFromEnum(abi.E.OPNOTSUPP), 34);
+    expect(n == 16 + 4 + 24 and -std.mem.readInt(i32, buf[16..20], .little) == @backingInt(abi.E.OPNOTSUPP), 34);
     expect(std.mem.readInt(u16, buf[24..26], .little) == RTM_GETADDR and std.mem.readInt(u32, buf[28..32], .little) == 9, 35);
-    expect(ask(fd, 200, 0, 10, &.{0}) == 17 and answerError(fd, 10, port) == @intFromEnum(abi.E.OPNOTSUPP), 36);
+    expect(ask(fd, 200, 0, 10, &.{0}) == 17 and answerError(fd, 10, port) == @backingInt(abi.E.OPNOTSUPP), 36);
     var nobody: [16]u8 = @splat(0);
     nobody[4] = 9;
-    expect(ask(fd, RTM_GETLINK, 0, 11, &nobody) == 32 and answerError(fd, 11, port) == @intFromEnum(abi.E.NODEV), 37);
+    expect(ask(fd, RTM_GETLINK, 0, 11, &nobody) == 32 and answerError(fd, 11, port) == @backingInt(abi.E.NODEV), 37);
     // Malformed: a short body; an attribute longer than its message; no
     // answer at all for a message whose length is past what was sent.
-    expect(change(fd, RTM_NEWADDR, F_CREATE, &.{ abi.AF.INET, 24, 0 }, port) == @intFromEnum(abi.E.INVAL), 38);
+    expect(change(fd, RTM_NEWADDR, F_CREATE, &.{ abi.AF.INET, 24, 0 }, port) == @backingInt(abi.E.INVAL), 38);
     var bad: [16]u8 = undefined;
     _ = addrBody(&bad, 2, HERE, 24);
     bad[8] = 60;
-    expect(change(fd, RTM_NEWADDR, F_CREATE, &bad, port) == @intFromEnum(abi.E.INVAL), 39);
+    expect(change(fd, RTM_NEWADDR, F_CREATE, &bad, port) == @backingInt(abi.E.INVAL), 39);
     var cut: [20]u8 = @splat(0);
     std.mem.writeInt(u32, cut[0..4], 64, .little);
     std.mem.writeInt(u16, cut[4..6], RTM_GETLINK, .little);
@@ -401,19 +401,19 @@ pub fn main() noreturn {
     expect(lib.syscall6(Sys.setsockopt, mon_addr, abi.SOL.NETLINK, abi.NETLINK.ADD_MEMBERSHIP, @intFromPtr(&group), 4, 0) == 0, 111);
     expect(recv(mon, &buf, 0) == lib.err(.AGAIN) and recv(mon_addr, &buf, 0) == lib.err(.AGAIN), 112);
 
-    expect(change(fd, RTM_DELROUTE, 0, defaultRouteBody(&body, ip(10, 0, 2, 3)), port) == @intFromEnum(abi.E.SRCH), 56);
+    expect(change(fd, RTM_DELROUTE, 0, defaultRouteBody(&body, ip(10, 0, 2, 3)), port) == @backingInt(abi.E.SRCH), 56);
     expect(recv(mon, &buf, 0) == lib.err(.AGAIN), 113); // refused: nothing changed
     expect(change(fd, RTM_DELROUTE, 0, defaultRouteBody(&body, 0), port) == 0, 57);
     expect(told(mon, RTM_DELROUTE, &[_]u8{ 8, 0, RTA_GATEWAY, 0, 10, 0, 2, 2 }), 114);
     expect(recv(mon, &buf, 0) == lib.err(.AGAIN) and recv(mon_addr, &buf, 0) == lib.err(.AGAIN), 115); // once; not an address
     expect(!reaches(AWAY) and sourceFor(GATEWAY) == HERE, 58);
-    expect(change(fd, RTM_DELROUTE, 0, defaultRouteBody(&body, 0), port) == @intFromEnum(abi.E.SRCH), 59);
-    expect(change(fd, RTM_NEWROUTE, F_CREATE | F_EXCL, defaultRouteBody(&body, ip(10, 0, 3, 1)), port) == @intFromEnum(abi.E.NETUNREACH), 60);
+    expect(change(fd, RTM_DELROUTE, 0, defaultRouteBody(&body, 0), port) == @backingInt(abi.E.SRCH), 59);
+    expect(change(fd, RTM_NEWROUTE, F_CREATE | F_EXCL, defaultRouteBody(&body, ip(10, 0, 3, 1)), port) == @backingInt(abi.E.NETUNREACH), 60);
     expect(change(fd, RTM_NEWROUTE, F_CREATE | F_EXCL, defaultRouteBody(&body, GATEWAY), port) == 0, 61);
     expect(told(mon, RTM_NEWROUTE, &[_]u8{ 8, 0, RTA_GATEWAY, 0, 10, 0, 2, 2 }), 116);
     expect(reaches(AWAY), 62);
-    expect(change(fd, RTM_NEWROUTE, F_CREATE | F_EXCL, defaultRouteBody(&body, GATEWAY), port) == @intFromEnum(abi.E.EXIST), 63);
-    expect(change(fd, RTM_NEWADDR, F_CREATE | F_EXCL, addrBody(&body, 2, ip(10, 0, 2, 77), 24), port) == @intFromEnum(abi.E.BUSY), 64);
+    expect(change(fd, RTM_NEWROUTE, F_CREATE | F_EXCL, defaultRouteBody(&body, GATEWAY), port) == @backingInt(abi.E.EXIST), 63);
+    expect(change(fd, RTM_NEWADDR, F_CREATE | F_EXCL, addrBody(&body, 2, ip(10, 0, 2, 77), 24), port) == @backingInt(abi.E.BUSY), 64);
     expect(recv(mon, &buf, 0) == lib.err(.AGAIN), 117);
     expect(change(fd, RTM_NEWADDR, F_CREATE | F_REPLACE, addrBody(&body, 2, ip(10, 0, 2, 77), 24), port) == 0, 65);
     // The old address gone and the new one come, to both; then the routes
@@ -432,7 +432,7 @@ pub fn main() noreturn {
     expect(ask(fd, RTM_GETADDR, F_DUMP, 13, &.{abi.AF.INET}) == 17, 67);
     s = readDump(fd, RTM_NEWADDR, 13, port, 8, 4, 2, IFA_LOCAL);
     expect(s.count == 2 and std.mem.readInt(u32, s.found[0..4], .big) == ip(10, 0, 2, 77), 68);
-    expect(change(fd, RTM_DELADDR, 0, addrBody(&body, 2, HERE, 24), port) == @intFromEnum(abi.E.ADDRNOTAVAIL), 69);
+    expect(change(fd, RTM_DELADDR, 0, addrBody(&body, 2, HERE, 24), port) == @backingInt(abi.E.ADDRNOTAVAIL), 69);
     expect(change(fd, RTM_DELADDR, 0, addrBody(&body, 2, ip(10, 0, 2, 77), 24), port) == 0, 70);
     // The address gone, and its routes with it, the default one too.
     expect(told(mon, RTM_DELADDR, &[_]u8{ 8, 0, IFA_LOCAL, 0, 10, 0, 2, 77 }), 125);
@@ -444,12 +444,12 @@ pub fn main() noreturn {
     expect(ask(fd, RTM_GETADDR, F_DUMP, 14, &.{abi.AF.INET}) == 17, 72);
     s = readDump(fd, RTM_NEWADDR, 14, port, 8, 4, 2, IFA_LOCAL);
     expect(s.done and s.count == 1, 73);
-    expect(change(fd, RTM_DELADDR, 0, addrBody(&body, 1, ip(127, 0, 0, 1), 8), port) == @intFromEnum(abi.E.OPNOTSUPP), 74);
+    expect(change(fd, RTM_DELADDR, 0, addrBody(&body, 1, ip(127, 0, 0, 1), 8), port) == @backingInt(abi.E.OPNOTSUPP), 74);
     expect(change(fd, RTM_NEWADDR, F_CREATE | F_EXCL, addrBody(&body, 2, HERE, 24), port) == 0, 75);
     expect(change(fd, RTM_NEWROUTE, F_CREATE | F_EXCL, defaultRouteBody(&body, GATEWAY), port) == 0, 76);
     expect(reaches(AWAY) and sourceFor(GATEWAY) == HERE, 77);
     // Changing a link: not here.
-    expect(change(fd, RTM_NEWLINK, 0, &@as([16]u8, @splat(0)), port) == @intFromEnum(abi.E.OPNOTSUPP), 78);
+    expect(change(fd, RTM_NEWLINK, 0, &@as([16]u8, @splat(0)), port) == @backingInt(abi.E.OPNOTSUPP), 78);
     // A batch: an acknowledgement and a dump, answered in order.
     var batch: [64]u8 = @splat(0);
     std.mem.writeInt(u32, batch[0..4], 36, .little);
@@ -480,11 +480,11 @@ pub fn main() noreturn {
         };
         expect(ask(mine, RTM_GETLINK, F_DUMP, 30, &.{0}) == 17, 83);
         expect(readDump(mine, RTM_NEWLINK, 30, mine_port, 16, 4, 1, IFLA_IFNAME).count == 2, 84);
-        expect(change(mine, RTM_DELROUTE, 0, defaultRouteBody(&body, 0), mine_port) == @intFromEnum(abi.E.PERM), 85);
-        expect(change(fd, RTM_DELROUTE, 0, defaultRouteBody(&body, 0), port) == @intFromEnum(abi.E.PERM), 86);
-        expect(change(mine, RTM_NEWLINK, 0, &@as([16]u8, @splat(0)), mine_port) == @intFromEnum(abi.E.PERM), 87);
+        expect(change(mine, RTM_DELROUTE, 0, defaultRouteBody(&body, 0), mine_port) == @backingInt(abi.E.PERM), 85);
+        expect(change(fd, RTM_DELROUTE, 0, defaultRouteBody(&body, 0), port) == @backingInt(abi.E.PERM), 86);
+        expect(change(mine, RTM_NEWLINK, 0, &@as([16]u8, @splat(0)), mine_port) == @backingInt(abi.E.PERM), 87);
         expect(lib.syscall(Sys.setresuid, NONE, 0, NONE) == 0, 88);
-        expect(change(mine, RTM_DELROUTE, 0, defaultRouteBody(&body, 0), mine_port) == @intFromEnum(abi.E.PERM), 89);
+        expect(change(mine, RTM_DELROUTE, 0, defaultRouteBody(&body, 0), mine_port) == @backingInt(abi.E.PERM), 89);
         lib.exit(0);
     }
     expect(wait(child) == 0, 90);
@@ -492,8 +492,8 @@ pub fn main() noreturn {
     if (confined == 0) {
         const anything = Rule{ .actions = Rule.CONNECT | Rule.BIND, .addr = .{ 0, 0, 0, 0 }, .prefix = 0, .port_min = 0, .port_max = 65535 };
         expect(grant(&.{anything}) == 0, 91);
-        expect(change(fd, RTM_DELROUTE, 0, defaultRouteBody(&body, 0), port) == @intFromEnum(abi.E.ACCES), 92);
-        expect(change(fd, RTM_NEWADDR, F_CREATE | F_REPLACE, addrBody(&body, 2, HERE, 24), port) == @intFromEnum(abi.E.ACCES), 93);
+        expect(change(fd, RTM_DELROUTE, 0, defaultRouteBody(&body, 0), port) == @backingInt(abi.E.ACCES), 92);
+        expect(change(fd, RTM_NEWADDR, F_CREATE | F_REPLACE, addrBody(&body, 2, HERE, 24), port) == @backingInt(abi.E.ACCES), 93);
         lib.exit(0);
     }
     expect(wait(confined) == 0, 94);
@@ -503,9 +503,9 @@ pub fn main() noreturn {
         expect(grant(&.{subnet}) == 0, 95);
         // Its own address again: allowed (and EEXIST); the default route
         // (all addresses): not.
-        expect(change(fd, RTM_NEWADDR, F_CREATE | F_EXCL, addrBody(&body, 2, HERE, 24), port) == @intFromEnum(abi.E.EXIST), 96);
-        expect(change(fd, RTM_NEWADDR, F_CREATE | F_EXCL, addrBody(&body, 2, ip(192, 168, 0, 1), 24), port) == @intFromEnum(abi.E.ACCES), 97);
-        expect(change(fd, RTM_DELROUTE, 0, defaultRouteBody(&body, 0), port) == @intFromEnum(abi.E.ACCES), 98);
+        expect(change(fd, RTM_NEWADDR, F_CREATE | F_EXCL, addrBody(&body, 2, HERE, 24), port) == @backingInt(abi.E.EXIST), 96);
+        expect(change(fd, RTM_NEWADDR, F_CREATE | F_EXCL, addrBody(&body, 2, ip(192, 168, 0, 1), 24), port) == @backingInt(abi.E.ACCES), 97);
+        expect(change(fd, RTM_DELROUTE, 0, defaultRouteBody(&body, 0), port) == @backingInt(abi.E.ACCES), 98);
         lib.exit(0);
     }
     expect(wait(lan) == 0, 99);

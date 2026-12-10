@@ -42,7 +42,7 @@ const implemented = [_]u64{
     Sys.rt_sigprocmask, Sys.sigaltstack,     Sys.mmap,    Sys.brk,       Sys.futex,       Sys.clock_gettime,
     Sys.fstat,          Sys.lseek,           Sys.pread64, Sys.openat,    Sys.fcntl,       Sys.getpid,
     Sys.kill,           Sys.tgkill,          Sys.uname,   Sys.prlimit64, Sys.getrandom,   Sys.sched_getaffinity,
-    Sys.gettimeofday, Sys.getitimer,
+    Sys.gettimeofday,   Sys.getitimer,
 };
 /// Paths a call may be given. Never this program or the shell: one would
 /// recurse, the other waits for the keyboard.

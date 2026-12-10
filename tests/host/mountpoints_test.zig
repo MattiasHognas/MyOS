@@ -118,21 +118,21 @@ test "mount points: mounts with one key share its bit, which stays until the las
 
 /// What a Debian install has mounted: the boot's mounts and the tree's.
 const debian_mounts = [_][]const u8{
-    "/",                    "/tmp",                "/dev",                "/dev/pts",                "/proc",
-    "/sys",                 "/sys/fs/cgroup",      "/root",               "/home",                   "/var/lib/debian/proc",
-    "/var/lib/debian/sys",  "/var/lib/debian/dev", "/var/lib/debian/dev/pts",
+    "/",                   "/tmp",                "/dev",                    "/dev/pts", "/proc",
+    "/sys",                "/sys/fs/cgroup",      "/root",                   "/home",    "/var/lib/debian/proc",
+    "/var/lib/debian/sys", "/var/lib/debian/dev", "/var/lib/debian/dev/pts",
 };
 
 /// Paths walks go through that are no mount points.
 const other_paths = [_][]const u8{
-    "/usr",           "/bin",                "/lib",                  "/lib64",               "/etc",              "/var",            "/run",          "/opt",
-    "/srv",           "/mnt",                "/boot",                 "/sbin",                "/test",             "/usr/bin",        "/usr/lib",      "/usr/share",
-    "/usr/sbin",      "/usr/local",          "/usr/include",          "/usr/lib/x86_64-linux-gnu", "/etc/passwd",   "/etc/group",      "/etc/hosts",    "/etc/resolv.conf",
-    "/etc/ld.so.cache", "/var/lib",          "/var/lib/dpkg",         "/var/lib/dpkg/status", "/var/lib/dpkg/info", "/var/cache",     "/var/log",      "/var/tmp",
-    "/var/lib/debian", "/var/lib/debian/usr", "/var/lib/debian/etc",  "/var/lib/debian/bin",  "/var/lib/debian/var", "/dev/null",     "/dev/zero",     "/dev/tty",
-    "/dev/urandom",   "/dev/pts/0",          "/proc/self",            "/proc/self/maps",      "/proc/meminfo",     "/proc/1",         "/sys/fs",       "/sys/devices",
-    "/sys/devices/system", "/sys/devices/system/cpu", "/home/user",   "/home/user/.bashrc",   "/root/.profile",    "/tmp/a",          "/tmp/x/y/z",    "/bin/sh",
-    "/usr/bin/dpkg",  "/usr/bin/apt",        "/usr/lib/x86_64-linux-gnu/libc.so.6", "/lib64/ld-linux-x86-64.so.2", "/usr/share/zoneinfo", "/usr/share/doc", "/usr/lib/locale", "/etc/apt/sources.list",
+    "/usr",                "/bin",                    "/lib",                                "/lib64",                      "/etc",                "/var",           "/run",            "/opt",
+    "/srv",                "/mnt",                    "/boot",                               "/sbin",                       "/test",               "/usr/bin",       "/usr/lib",        "/usr/share",
+    "/usr/sbin",           "/usr/local",              "/usr/include",                        "/usr/lib/x86_64-linux-gnu",   "/etc/passwd",         "/etc/group",     "/etc/hosts",      "/etc/resolv.conf",
+    "/etc/ld.so.cache",    "/var/lib",                "/var/lib/dpkg",                       "/var/lib/dpkg/status",        "/var/lib/dpkg/info",  "/var/cache",     "/var/log",        "/var/tmp",
+    "/var/lib/debian",     "/var/lib/debian/usr",     "/var/lib/debian/etc",                 "/var/lib/debian/bin",         "/var/lib/debian/var", "/dev/null",      "/dev/zero",       "/dev/tty",
+    "/dev/urandom",        "/dev/pts/0",              "/proc/self",                          "/proc/self/maps",             "/proc/meminfo",       "/proc/1",        "/sys/fs",         "/sys/devices",
+    "/sys/devices/system", "/sys/devices/system/cpu", "/home/user",                          "/home/user/.bashrc",          "/root/.profile",      "/tmp/a",         "/tmp/x/y/z",      "/bin/sh",
+    "/usr/bin/dpkg",       "/usr/bin/apt",            "/usr/lib/x86_64-linux-gnu/libc.so.6", "/lib64/ld-linux-x86-64.so.2", "/usr/share/zoneinfo", "/usr/share/doc", "/usr/lib/locale", "/etc/apt/sources.list",
 };
 
 test "mount points: with a Debian tree's mounts, the names of a walk that are none read no slot" {
