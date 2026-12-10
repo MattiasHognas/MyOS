@@ -100,15 +100,22 @@ pub fn arm(mode: enum { running, idle }) void {
     {
         const held = lock.acquire();
         defer lock.release(held);
+        // What it is set for: the first deadline, if that comes within
+        // `most`. One that has passed already is set for at once, and
+        // said to be set for that deadline all the same: what the kernel
+        // set the timer for is its own, how much later the interrupt
+        // comes the host's (`PerCpu.timer_came_for`).
+        var set_for = t + most;
         if (queue.first()) |first| {
             const due = first.deadline * NS_PER_TICK;
+            if (due <= t + most) set_for = due;
             ns = if (due <= t) 1_000 else @min(due - t, most);
         }
         // Said with the lock still held: whoever adds a timer holds it
         // too, so it either was in the queue for this to see, or finds
         // what this CPU's timer is being set for (`addLocked`, which
         // interrupts CPU 0 only if that is too late).
-        @atomicStore(u64, &c.timer_deadline, t + ns, .seq_cst);
+        @atomicStore(u64, &c.timer_deadline, set_for, .seq_cst);
     }
     apic.timerOneShot(ns);
 }
@@ -149,7 +156,7 @@ fn addLocked(timer: *Timer, deadline: u64) void {
         if (due < me.timer_deadline) {
             const t = clock.nanos();
             const ns = if (due <= t) 1_000 else due - t;
-            me.timer_deadline = t + ns;
+            me.timer_deadline = due; // (as `arm`: one due already, for its deadline)
             apic.timerOneShot(ns);
         }
     }
@@ -288,6 +295,8 @@ pub var fired_late_ns: u64 = 0;
 /// first. Called from the timer interrupt, before the scheduler's tick, so
 /// a thread a timer wakes can be chosen right away.
 pub fn tick() void {
+    // What this interrupt was set for, before a callback sets it anew.
+    if (percpu.currentIfReady()) |c| c.timer_came_for = c.timer_deadline;
     var held = lock.acquire();
     ticks = now();
     while (queue.popExpired(ticks)) |timer| {
