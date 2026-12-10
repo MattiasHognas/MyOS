@@ -1,4 +1,4 @@
-//! Kernel-side helpers for the in-kernel tests.
+//! Kernel-sde helpers for the in-kernel tests.
 //!
 //! These reach into the running kernel through `@import("root")`, so they use
 //! the kernel's own module instances (and their global state) rather than
@@ -122,21 +122,21 @@ pub fn heapRoundtrip() bool {
     return true;
 }
 
-/// Create and destroy an address space and return true if
-/// Exactly one page was used and all pages were given back.
+/// Create and destroy an address space and return true if it was one page,
+/// its root table, with nothing in its user half, and that page
+/// was given back. The page itself is asked, not the count of free pages:
+/// other CPUs allocate and free meanwhile. With interrupts off the freed
+/// page stays in this CPU's cache, where no other CPU takes it before it
+/// is asked.
 pub fn addressSpaceRoundtrip() bool {
-    const before = pmm.free_pages;
-    const address_space =
-        vmm.createAddressSpace() catch return false;
-
-    if (pmm.free_pages + 1 != before) {
-        vmm.destroyAddressSpace(address_space);
-        return false;
-    }
-
-    vmm.destroyAddressSpace(address_space);
-
-    return pmm.free_pages == before;
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    const root = vmm.createAddressSpace() catch return false;
+    const entries: [*]const u64 = @ptrCast(@alignCast(pmm.physToVirt(root)));
+    var ok = pmm.isAllocated(root);
+    for (0..256) |i| ok = ok and entries[i] == 0;
+    vmm.destroyAddressSpace(root);
+    return ok and !pmm.isAllocated(root);
 }
 
 /// Load the ELF `image` into a fresh address space, then report

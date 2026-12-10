@@ -664,6 +664,47 @@ fn fuaCommitMounted() u32 {
     const flushes = disk.flushes.load(.monotonic);
     vfs.sync(&node, false) catch return 10;
     if (disk.flushes.load(.monotonic) != flushes) return 11;
+    return fsyncsOfDpkg();
+}
+
+/// dpkg's way (FS-102): files written, then each synced and renamed, one
+/// after another. The first `fsync` commits them all; the others find
+/// their file in that commit and commit nothing, though the volume has
+/// changed since (the renames); a file changed since (renamed, written,
+/// its time set) is committed again.
+fn fsyncsOfDpkg() u32 {
+    const fresh = [_][]const u8{ "/mnt/d0.new", "/mnt/d1.new", "/mnt/d2.new" };
+    const done = [_][]const u8{ "/mnt/d0", "/mnt/d1", "/mnt/d2" };
+    for (fresh) |n| if (!put(n, "unpacked")) return 20;
+    for (fresh, done, 0..) |n, d, i| {
+        const node = vfs.lookup(n) orelse return 21;
+        defer vfs.release(&node);
+        const flushes = disk.flushes.load(.monotonic);
+        vfs.sync(&node, false) catch return 22;
+        const made = disk.flushes.load(.monotonic) - flushes;
+        if (made != @intFromBool(i == 0)) return 23;
+        vfs.rename(n, d) catch return 24;
+    }
+    // Renamed since the last commit: committed.
+    const renamed = vfs.lookup("/mnt/d2") orelse return 25;
+    defer vfs.release(&renamed);
+    var flushes = disk.flushes.load(.monotonic);
+    vfs.sync(&renamed, false) catch return 26;
+    if (disk.flushes.load(.monotonic) != flushes + 1) return 27;
+    // In that commit: nothing; written to (in its pages only), or its
+    // time set: committed.
+    flushes = disk.flushes.load(.monotonic);
+    vfs.sync(&renamed, false) catch return 28;
+    if (disk.flushes.load(.monotonic) != flushes) return 29;
+    if ((vfs.write(&renamed, 8, "+") catch return 30) != 1) return 30;
+    vfs.sync(&renamed, false) catch return 31;
+    if (disk.flushes.load(.monotonic) != flushes + 1) return 32;
+    vfs.setTimes(&renamed, null, 1_000_000_000) catch return 33;
+    vfs.sync(&renamed, false) catch return 34;
+    if (disk.flushes.load(.monotonic) != flushes + 2) return 35;
+    var buf: [16]u8 = undefined;
+    const n = vfs.read(&renamed, 0, &buf);
+    if (!std.mem.eql(u8, buf[0..n], "unpacked+")) return 36;
     return 0;
 }
 
@@ -1260,9 +1301,10 @@ pub fn persistWrite() void {
     // And a layer's operations, as an overlay does them (in the same
     // record: each one whole or not there in every crash state).
     const layers = persistLayers();
+    const skips = if (layers == 0) persistSkips() else layers;
     serial.puts("MYOS_MYFS_REC END\n");
     var line: [64]u8 = undefined;
-    serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_WROTE {d}\n", .{if (code == 0) layers else code}) catch unreachable);
+    serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_WROTE {d}\n", .{if (code == 0) skips else code}) catch unreachable);
     if (net) |n| serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_NET_WROTE {d}\n", .{n}) catch unreachable);
 }
 
@@ -1274,9 +1316,10 @@ pub fn persistRead() void {
     const code = helpers.runProgramArgs("/test/myfs_persist", &.{ "/test/myfs_persist", "read" }, &.{}) orelse 255;
     const net: ?u64 = if (helpers.haveFixtures(&.{"dotnet-persist-static"})) helpers.runProgramArgs(NET_PROGRAM, &.{ "dotnet-persist", "read", "/mnt/n" }, &.{}) orelse 255 else null;
     const layers = layersRead();
+    const skips = if (layers == 0) skipsRead() else layers;
     myfsfs.unmount("/mnt") catch return serial.puts("MYOS_MYFS_PERSIST_READ nounmount\n");
     var line: [64]u8 = undefined;
-    serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_READ {d}\n", .{if (code == 0) layers else code}) catch unreachable);
+    serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_READ {d}\n", .{if (code == 0) skips else code}) catch unreachable);
     if (net) |n| serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_PERSIST_NET_READ {d}\n", .{n}) catch unreachable);
 }
 
@@ -1347,6 +1390,90 @@ fn persistLayers() u32 {
     link_unnamed(fs.ctx, &node, &at, &to) catch return 207;
     if (!layerMark(7)) return 227;
     return 0;
+}
+
+/// The steps of `plan.checkSkips` on `/mnt`, each ended by an `fsync`
+/// of one file and its mark. 0, or 240 and the step that failed (250
+/// and it: its `fsync` committed when it should not have, or did not
+/// when it should have).
+fn persistSkips() u32 {
+    // 1: `a` and `b` written, and the file renamed in step 2; `a`
+    // synced: a commit, `b` in it.
+    vfs.mkdir("/mnt" ++ plan.SKIP_DIR) catch return 241;
+    const other = vfs.create("/mnt" ++ plan.SKIP_OTHER) catch return 241;
+    vfs.release(&other);
+    const a = skipFile(plan.skip_a1) orelse return 241;
+    defer vfs.release(&a);
+    const b = skipFile(plan.skip_b) orelse return 241;
+    defer vfs.release(&b);
+    if (skipSync(&a, 1) != .committed) return 251;
+    // 2: another file renamed; `b`, in the last commit, synced: nothing
+    // committed.
+    vfs.rename("/mnt" ++ plan.SKIP_OTHER, "/mnt" ++ plan.SKIP_OTHER_TO) catch return 242;
+    if (skipSync(&b, 2) != .skipped) return 252;
+    // 3: `c` written after that rename, and synced.
+    const c = skipFile(plan.skip_c) orelse return 243;
+    defer vfs.release(&c);
+    if (skipSync(&c, 3) != .committed) return 253;
+    // 4: `a` written again, the second version over the first.
+    plan.fill(plan.skip_a2, &layer_buf);
+    if ((vfs.write(&a, 0, layer_buf[0..plan.skip_a2.len]) catch return 244) != plan.skip_a2.len) return 244;
+    if (skipSync(&a, 4) != .committed) return 254;
+    // 5: `b` cut short.
+    vfs.truncate(&b, plan.SKIP_B_CUT) catch return 245;
+    if (skipSync(&b, 5) != .committed) return 255;
+    // 6: `p` written and synced; then `q`, with `p`'s bit, made and
+    // written (inode numbers are given in order and never again: those
+    // between are made and taken away), and `p` synced: a commit.
+    const p = skipFile(plan.skip_p) orelse return 246;
+    defer vfs.release(&p);
+    if (vfs.sync(&p, false)) |_| {} else |_| return 246;
+    const p_ino = (vfs.metaOf(&p) orelse return 246).ino;
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        if (tries > 2 * myfsfs.Touched.BITS) return 246;
+        const t = vfs.create("/mnt/s/t") catch return 246;
+        const t_ino = (vfs.metaOf(&t) orelse return 246).ino;
+        vfs.release(&t);
+        vfs.unlink("/mnt/s/t") catch return 246;
+        if (myfsfs.Touched.sameBit(p_ino, t_ino + 1)) break;
+    }
+    const q = skipFile(plan.skip_q) orelse return 246;
+    defer vfs.release(&q);
+    if (!myfsfs.Touched.sameBit(p_ino, (vfs.metaOf(&q) orelse return 246).ino)) return 246;
+    if (skipSync(&p, 6) != .committed) return 256;
+    return 0;
+}
+
+/// The file `f` made under `/mnt` and written whole; held.
+fn skipFile(f: plan.File) ?vfs.Node {
+    var path: [32]u8 = undefined;
+    const node = vfs.create(std.fmt.bufPrint(&path, "/mnt{s}", .{f.path}) catch return null) catch return null;
+    plan.fill(f, &layer_buf);
+    if ((vfs.write(&node, 0, layer_buf[0..f.len]) catch 0) != f.len) {
+        vfs.release(&node);
+        return null;
+    }
+    return node;
+}
+
+/// `fsync` of `node`, then the mark of step `step`: whether it
+/// committed.
+fn skipSync(node: *const vfs.Node, step: u64) enum { committed, skipped, failed } {
+    const before = (myfsfs.commitsOf("/mnt") orelse return .failed).commits;
+    vfs.sync(node, false) catch return .failed;
+    const after = (myfsfs.commitsOf("/mnt") orelse return .failed).commits;
+    var line: [48]u8 = undefined;
+    serial.puts(std.fmt.bufPrint(&line, "MYOS_MYFS_REC S skip{d}\n", .{step}) catch unreachable);
+    return if (after != before) .committed else .skipped;
+}
+
+/// The second boot: what the syncs promised. 0, or 100 and the promise
+/// broken (`plan.checkSkips`), or 230 without the volume.
+fn skipsRead() u32 {
+    const fs = vfs.fsMountedAt("/mnt") orelse return 230;
+    const broken = plan.checkSkips(LayerReader{ .fs = fs }, .{ .skips = plan.SKIP_STEPS }, &layer_check_buf);
+    return if (broken == 0) 0 else 100 + broken;
 }
 
 /// Sync `/mnt`, then say the mark of step `step`.

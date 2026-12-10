@@ -1200,6 +1200,44 @@ superblock is now written with FUA in place of its second flush
   0.37 ms, `link` 0.23, `unlink` 0.15, `rmdir` 0.11 on average in the
   run (`/proc/syscalls`, which times one call in 64), a task (FS-102).
 
+**An install of Debian: an `fsync` that the last commit has commits
+nothing** (2026-12-10, FS-102; the install measured as above, a
+ReleaseSafe test kernel, three boots a side, the side before being the
+same tree with the new test of `fsync` turned off). Where the time was,
+with every call timed for the run (one in 1 in place of one in 64, and
+a time taken at points inside `rename`, the overlay and myfs, and over
+the idle loop, in a kernel built for it and not kept; `/proc/syscalls`
+read before dpkg's first run and after its last). The TSC of the guest
+is not invariant, so these are TSC cycles, about 4.3 a nanosecond here:
+- dpkg's 3342 `fsync`s took 11.0 G cycles, 3.3 M each; 3045 of them
+  were a commit. dpkg unpacks a package's files as `.dpkg-new`, then
+  for each in turn `fsync`s it and renames it into place; the rename
+  changed the volume, so every next `fsync` committed again, though the
+  file it was for was in the commit before.
+- `rename` took 356 k cycles a call (2641 calls), of which myfs's own
+  part 18 k; the overlay's 270 k, nearly all in its two looks at the
+  names (`renameFrom` 142 k, `roomForRename` 107 k), which walk the
+  layers from the root each time: what they keep of a directory
+  (`reach`) is thrown away by every change. `rmdir` (6788 calls) 88 k,
+  `link` (1694) 208 k, `unlink` (2425) 150 k.
+- After the change, the two CPUs were idle 22.2 G cycles (5.2 s) of the
+  run's 2 × 4.07 s: most of the time one process runs while the other
+  CPU waits, or both wait for the disk (about 1400 commits of some 3.7 M
+  cycles, 0.87 ms, each: ext4's `fsync` is 0.7–0.8 ms).
+- `/proc/profile` had 48 samples of the 5 seconds: the tick is one
+  timer, 10 ms on, set again each time a CPU leaves its idle loop, so a load
+  that idles every few milliseconds is seldom sampled (TEST-15).
+
+The change (`myfs.Volume.changedSince`, [decisions](decisions.md)): myfs
+keeps a bit for every inode changed since the last commit, and an
+`fsync` of a file with no page waiting and its bit not set commits
+nothing. dpkg's part of the install: 5.09, 5.22, 5.19 s → 4.07, 4.01,
+4.02 s; Linux's 2.50–2.54 s (2026-12-09, the same tree, QEMU and host):
+2.0–2.1 times before, 1.58–1.63 times now. The `fsync`s that commit: 3045
+→ about 1400 (dpkg's database, `status` and `updates/`, and the files
+the maintainer scripts write, each just written). What is left is in
+FS-104.
+
 **What is left** (every gap above 1.5 times is a task in the roadmap;
 the profiles are in `storage-ea27d6a-profile.txt`):
 - **A cached read took the page cache's one lock twice a page** (done

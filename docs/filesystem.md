@@ -441,6 +441,14 @@ medium before the writes before it, which whole commits keep for free, and
 it is a second recovery path to get right. Version 1 has none; an
 incompatible feature can add one (below).
 
+An `fsync` of a file the last commit has as it is commits nothing: the
+volume keeps a bit for each inode changed since the last commit, at a
+hash of its number (`Volume.changedSince`, 4096 bits; a bit two inodes
+share costs a commit, never misses one), and the kernel looks for pages
+of the file not yet written back. dpkg syncs every file it unpacks, one
+after another with a rename between, and the first commit has them all
+([decisions](decisions.md), FS-102).
+
 ## Locking in the kernel
 
 myfs's own code (`fs/myfs/`) takes no lock: its caller decides who is in

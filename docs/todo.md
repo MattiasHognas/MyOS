@@ -22,7 +22,7 @@ needed*.
 - A file is an object, not its path (FS-52)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
-- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-102, FS-2, FS-54, FS-103, FS-56, FS-57)
+- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-104, FS-2, FS-54, FS-103, FS-56, FS-57)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-17, NET-19)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
 - The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17, PROG-5)
@@ -211,7 +211,7 @@ Next free id: IO-20
 
 ## Storage and filesystems
 
-Next free id: FS-104
+Next free id: FS-105
 
 *Planned*
 
@@ -402,35 +402,28 @@ Next free id: FS-104
     `dpkg` unpacking a package is this, many small files made at once.
   - *Needs* PROG-1 (an install to measure). *Done when*:
     `native_create` and `native_unlink` are within twice Linux's with
-    1, 2 and 4 copies, and the install measured for FS-102 is too.
-- [ ] **FS-102 An install of Debian within twice Linux's time**: the 69
-  packages of `userland install debian` take dpkg 5.1–5.5 s on myfs
-  (ReleaseSafe, the userland scenario's install alone) and 2.50–2.54 s
-  on Linux 7.3.8 over ext4 in the same QEMU, the same `userland`
-  program installing them (2.0 to 2.2 times; 2.8 before FS-7's
-  superblock with FUA made an `fsync` as fast as ext4's: 2026-12-09,
-  `docs/development.md`). What is left is not the `fsync`s: of the 5.8 s,
-  2.1 s are dpkg's `fsync`s one after another (0.8 ms each, ext4's
-  about the same), and 2.7 s are gaps of 5 ms and more between flushes
-  (0.8 s on Linux), in processes started and run (1812 `execve`s, 0.22
-  ms each on average over 28 timed; 138 `vfork`s, dash's, of which
-  `/proc/syscalls` timed one, 11 ms: a `vfork` returns when the child
-  has run its `execve`, so that is one child's `execve` and not an
-  average; possibly the same ground as `execve` reading the whole file
-  to check it, IO-19) and in changes (`rename` 0.37 ms, `link` 0.23,
-  `unlink` 0.15, `rmdir` 0.11 on average, against a few µs in
-  `native_create`'s and `native_unlink`'s loops). First where the
-  install's `execve`s and `rename`s spend that (a profile of the run:
-  `/proc/profile` had too few samples of it, `/proc/syscalls` times one
-  call in 64), then what it says.
-  - The measuring: `scripts/test-qemu.sh userland` with the dpkg
-    session cut to the install, and the same tree on Linux: an ext4
-    image made with the cached `.deb` files, an initramfs with the
-    `userland` program and a static init that mounts it and runs the
-    install. Both images on the same host filesystem (on tmpfs Linux's
-    takes 1.6 s, not 2.5: its flushes are the host's too).
-  - *Needs* nothing. *Done when*: that install takes at most twice
-    Linux's time, measured as above.
+    1, 2 and 4 copies, and the install of Debian measured in
+    `docs/development.md` (FS-102) is too.
+- [ ] **FS-104 A change through the overlay without a walk of the layers
+  from the root**: `rename` in the install of Debian (FS-102,
+  [development](development.md)) took 356 k TSC cycles a call (about 80
+  µs), myfs's own part of it 18 k: 250 k are the overlay's two looks at
+  the old and the new name (`renameFrom`, `roomForRename`), each a
+  `find` that asks which layers apply at the name's directory (`reach`)
+  by walking every layer from the root, since what `reach` keeps of a
+  directory (`Memo.reached`) is good only while the overlay's count of
+  changes stays where it was, and every change moves it. `link` (208 k),
+  `unlink` (150 k) and `rmdir` (88 k, 6788 calls) are the same ground;
+  together some 0.5 s of the install's 4 (2.9 of its 8.1 CPU-seconds
+  were not idle). Keep what `reach` found across changes that cannot
+  change it (a file made, renamed or removed changes which layers apply
+  at no directory; a directory made, removed or renamed, a whiteout or
+  an opaque directory changes those at it and below), and measure the
+  install before and after.
+  - Found 2026-12-10 (FS-102). *Needs* nothing. *Done when*: `rename`,
+    `link` and `unlink` in the install take at most twice what
+    `native_create`'s and `native_unlink`'s loops do through the overlay
+    (`overlay_create`, `overlay_unlink`), measured before and after.
 
 - [ ] **FS-3 A and B partitions for the system image**: boot from the one
   marked active; an update writes the other with `tools/mkerofs`'s image
@@ -1906,9 +1899,19 @@ Next free id: HW-14
 
 ## Testing, CI and observability
 
-Next free id: TEST-15
+Next free id: TEST-16
 
 *When needed*
+
+- [ ] **TEST-15 A profile of a load that waits often**: `/proc/profile`
+  samples at the tick, which is one timer 10 ms on, set again each time
+  a CPU leaves its idle loop (`timer.arm(.running)`), so a load whose
+  CPUs idle every few milliseconds is hardly sampled: 48 samples of the
+  5 seconds of dpkg's install (FS-102, 2026-12-10), where every call was
+  then timed by hand. Sample on a timer of its own (the HPET or the
+  APIC's, at Linux's `perf` default of 4000 a second), or keep the tick's
+  phase across idle, in kernels built with `-Dbench`; measure that a
+  run of the install has thousands of samples.
 
 - [ ] **TEST-14 Cases that can fail without a bug**: read 2026-12-09, each
   checks a time bound, a count others move too, or memory in a state it
@@ -1957,8 +1960,10 @@ Next free id: TEST-15
     kernel stacks ...", "memory exhaustion fails cleanly ...", "process
     exit status outlives the process ...", "per-process limits ..."
     (`chargedPages`), "recursive spawning until memory runs out":
-    free pages or stacks exact, not alone. The first PMM, VMM, ELF and
-    user-copy cases: raw `pmm.free_pages` before and after (short
+    free pages or stacks exact, not alone. The first PMM, ELF and
+    user-copy cases and the VMM ones after "address-space
+    create/destroy" (which asks its own page since 2026-12-10, after it
+    failed in CI): raw `pmm.free_pages` before and after (short
     windows; the heap's keeper or a reaped stack moves it). "kernel
     thread keeps the loaded address space": raw free pages around a
     process, whose return to user mode may grow the heap. "TCP follows

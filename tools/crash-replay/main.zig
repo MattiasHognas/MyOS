@@ -162,6 +162,7 @@ fn checkMyfs(ctx: *anyopaque, state: []const u8, _: []const u8) bool {
     defer v.close();
     var broken = plan.check(VolumeReader{ .v = v }, c.marks, &c.buf);
     if (broken == 0) broken = plan.checkLayers(VolumeReader{ .v = v }, c.marks, &c.buf);
+    if (broken == 0) broken = plan.checkSkips(VolumeReader{ .v = v }, c.marks, &c.buf);
 
     if (broken != 0 and !c.said) {
         say("first refused: promise {d} of tests/kernel/myfs_persist.zig broken", .{broken});

@@ -190,6 +190,34 @@ pub const ExtentHint = struct {
     changes: u64 = 0,
 };
 
+/// The inodes changed since the last commit, as bits of a hash of their
+/// numbers: a fixed 512 bytes however much changes, so an inode whose
+/// bit another set is taken for changed too (one more commit than
+/// needed, never one less). Emptied by a commit.
+pub const Touched = struct {
+    pub const BITS = 4096;
+    words: [BITS / 64]u64 = @splat(0),
+
+    fn bitOf(ino: u64) u12 {
+        return @truncate((ino *% 0x9E37_79B9_7F4A_7C15) >> 52);
+    }
+
+    pub fn add(t: *Touched, ino: u64) void {
+        const b = bitOf(ino);
+        t.words[b / 64] |= @as(u64, 1) << @intCast(b % 64);
+    }
+
+    pub fn has(t: *const Touched, ino: u64) bool {
+        const b = bitOf(ino);
+        return t.words[b / 64] & (@as(u64, 1) << @intCast(b % 64)) != 0;
+    }
+
+    /// Whether `a` and `b` share a bit (for tests).
+    pub fn sameBit(a: u64, b: u64) bool {
+        return bitOf(a) == bitOf(b);
+    }
+};
+
 /// Who is told of every inode written (`inode`: the new one) or removed
 /// (`inode` null), as the change is made, by its caller's thread.
 pub const InodeHook = struct {
@@ -228,6 +256,8 @@ pub const Volume = struct {
     keep_open: ?KeepOpen = null,
     /// Data blocks written since the last commit.
     written: u64 = 0,
+    /// The inodes changed since the last commit (`changedSince`).
+    touched: Touched = .{},
     buf: *[BLOCK]u8,
     buf2: *[BLOCK]u8,
     /// The extent `readFileBlock` found last, for a caller that gives
@@ -502,6 +532,17 @@ pub const Volume = struct {
         return v.changed;
     }
 
+    /// Whether inode `ino` may have changed since the last commit: its
+    /// item, its data's extents, its names in it if a directory, or its
+    /// place on the orphan list. False means that the last commit on the
+    /// medium has the inode as it is now, so an `fsync` of it has nothing
+    /// to commit (what changed of other inodes is theirs). May say true
+    /// of an inode that did not change (`Touched`), never false of one
+    /// that did.
+    pub fn changedSince(v: *const Volume, ino: u64) bool {
+        return v.failed or v.touched.has(ino);
+    }
+
     /// Whether an operation or a commit failed after it began changing
     /// the transaction: everything is refused (`error.Failed`) until the
     /// volume is opened again.
@@ -588,6 +629,7 @@ pub const Volume = struct {
         v.tree.committed(gen);
         v.changed = false;
         v.written = 0;
+        v.touched = .{};
     }
 
     // -----------------------------------------------------------------
@@ -656,6 +698,7 @@ pub const Volume = struct {
     noinline fn putInode(v: *Volume, ino: u64, i: *const Inode) Error!void {
         var b: [Inode.SIZE]u8 = undefined;
         i.encode(&b);
+        v.touched.add(ino);
         try v.tree.put(inodeKey(ino), &b);
         v.changed = true;
         if (v.inode_hook) |h| h.changed(h.ctx, ino, i);
@@ -763,6 +806,7 @@ pub const Volume = struct {
         var b: [format.Dirent.HEADER + format.NAME_MAX]u8 = undefined;
         const d: format.Dirent = .{ .ino = ino, .type = t, .name = name };
         d.encode(&b);
+        v.touched.add(dir);
         try v.tree.put(.{ .ino = dir, .kind = @backingInt(Kind.dirent), .off = pos }, b[0..format.Dirent.size(name.len)]);
         v.changed = true;
     }
@@ -774,6 +818,7 @@ pub const Volume = struct {
         const d: format.Dirent = .{ .ino = 0, .type = format.Dirent.WHITEOUT_TYPE, .name = name, .whiteout = true };
         d.encode(&b);
         v.sb.incompat |= format.INCOMPAT_WHITEOUTS;
+        v.touched.add(dir);
         try v.tree.put(.{ .ino = dir, .kind = @backingInt(Kind.dirent), .off = pos }, b[0..format.Dirent.size(name.len)]);
         v.changed = true;
     }
@@ -785,6 +830,8 @@ pub const Volume = struct {
     }
 
     noinline fn deleteItem(v: *Volume, key: Key) Error!void {
+        v.touched.add(key.ino);
+        if (key.kind == @backingInt(Kind.orphan)) v.touched.add(key.off);
         if (!try v.tree.delete(key)) return error.Corrupt;
         v.changed = true;
     }
@@ -1120,6 +1167,7 @@ pub const Volume = struct {
                 i.ctime = v.now;
                 try v.putInode(ino, i);
                 v.sb.ro_compat |= format.RO_COMPAT_ORPHANS;
+                v.touched.add(ino);
                 try v.tree.put(orphanKey(ino), &.{});
                 return false;
             }
@@ -1343,6 +1391,7 @@ pub const Volume = struct {
         v.inodes += 1;
         try v.putInode(ino, i);
         v.sb.ro_compat |= format.RO_COMPAT_ORPHANS;
+        v.touched.add(ino);
         try v.tree.put(orphanKey(ino), &.{});
     }
 
@@ -1619,6 +1668,7 @@ pub const Volume = struct {
     noinline fn putExtent(v: *Volume, ino: u64, fstart: u64, e: *const Extent) Error!void {
         var b: [Extent.HEADER + 4 * format.MAX_EXTENT]u8 = undefined;
         e.encode(&b);
+        v.touched.add(ino);
         try v.tree.put(extentKey(ino, fstart), b[0..Extent.size(e.count)]);
         v.changed = true;
     }
