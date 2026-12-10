@@ -2039,7 +2039,9 @@ Next free id: TEST-17
   fetch (`Debug::pkgAcquire::Worker`), each boot's part of the server's
   log (`served.log`, with a line for a connection that brought no
   request or whose answer could not be sent), and the Debian boot's
-  frames (`net.pcap`) when that boot fails. Then find the cause there.
+  frames (`net.pcap`) when that boot fails; a failed CI job uploads
+  them as `userland-net-<mode>` (the pcap cut to the frames' headers).
+  Then find the cause there.
   One candidate is closed (2026-12-09, NET-21): a local port taken again
   to the same peer within its TIME-WAIT, which QEMU's user networking
   may answer with a reset; `connect` now walks the range per peer as

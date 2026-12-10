@@ -1941,9 +1941,11 @@ holds it.
   anywhere.
 - **Fetched** by `scripts/fetch-seed.sh archive` into
   `zig-out/archive/archive.tar`, as the seed is: by CI's setup job into a
-  cache of its own (keyed on the checksum), which the two QEMU jobs that
-  boot into the installed Debian restore (`others` of the release
-  builds). Once one is pinned, its absence there is a failure
+  cache of its own (keyed on the checksum), which one QEMU job
+  restores: `others` of ReleaseSafe, the build a release is made with
+  (the Debug and ReleaseFast `others` boot into the installed Debian
+  too, and leave `apt` against the archive out: `MYOS_USERLAND_APT=0`).
+  Once one is pinned, its absence there is a failure
   (`MYOS_SEED_REQUIRED=1`), and what to do is what the seed's absence
   asks for: start "Seed" by hand on `main`. `MYOS_ARCHIVE=<tar>` names
   another, and `tools/archive/make.sh zig-out/archive` makes the real
@@ -2308,6 +2310,12 @@ under Debian's own libc6 (2.41-12+deb13u4), libstdc++6 and libgcc-s1.
   end: nor does it on Linux.
 - **The time**, Debug kernel: ten starts of the hello take 1.03 s here
   and 1.02 to 1.04 s in the test image.
+- **In CI**: the scenario `userland` runs `dotnet-hello-app` in its boot
+  into the installed Debian, in every mode's `others` job: the fixture
+  CI already builds and caches (the setup job's `tests/fixtures/bin`,
+  in the test image at `/fixtures`, which Debian's tree does not hide),
+  under Debian's own libc6, whose package `dpkg -S` names as the owner
+  of the dynamic loader. Nothing is fetched for it.
 
 Against Linux, the same files on both: MyOS ReleaseSafe (the test
 kernel built with `-Dbench`, as `tools/bench/run.sh` builds it) booted

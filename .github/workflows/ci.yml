@@ -438,12 +438,14 @@ jobs:
 
       # (The scenarios need only QEMU and the host's packages; and the
       # scenario `userland`, where it boots into the Debian it installed,
-      # which is in "others" of the release builds, the archive `apt`
-      # installs from there.)
+      # the archive `apt` installs from there: in "others" of ReleaseSafe
+      # alone, the build a release is made with. The other "others" boot
+      # into that Debian too, without `apt` against the archive:
+      # MYOS_USERLAND_APT=0 below.)
       - name: Restore tools
         uses: ./.github/actions/tools
         with:
-          tools: qemu debs ${{ matrix.part == 'others' && 'archive' || '' }}
+          tools: qemu debs ${{ (matrix.part == 'others' && matrix.optimize == 'ReleaseSafe') && 'archive' || '' }}
 
       - name: Check tool versions
         run: scripts/check-tools.sh qemu
@@ -497,6 +499,14 @@ jobs:
           # whatever the runner's /dev/kvm is; the Debug run (empty: the
           # script chooses) with KVM where the step above enabled it.
           MYOS_USERLAND_CPU: ${{ matrix.optimize != 'Debug' && 'max' || '' }}
+          # `apt` against the archive of Debian's own packages in the
+          # ReleaseSafe run alone ("0" leaves it out elsewhere, saying so,
+          # and is no failure).
+          MYOS_USERLAND_APT: ${{ matrix.optimize == 'ReleaseSafe' && '1' || '0' }}
+          # The pcap of the boot into Debian keeps each frame's headers
+          # alone (Ethernet, IP, TCP: 54 bytes), so the logs uploaded
+          # below hold nothing of Debian's packages.
+          MYOS_USERLAND_PCAP_MAXLEN: "54"
         run: |
           if [[ "$PART" == others ]]; then
             # (hpet_off in Debug is the UEFI job's: the same kernel on
@@ -527,6 +537,23 @@ jobs:
           name: serial-logs-${{ matrix.optimize }}-${{ matrix.part }}
           path: zig-out/test/*/serial*.log
           if-no-files-found: ignore
+
+      # What the host served in each boot of the scenario `userland`
+      # (served.log, and the whole server's serve.log) and the pcap of
+      # the boot into Debian (kept by scripts/test-qemu.sh only when a
+      # check of that boot failed; headers alone, as above). Logs only:
+      # nothing of the tree, the seed or the archive.
+      - name: Upload the userland scenario's network logs
+        if: failure() && matrix.part == 'others'
+        uses: actions/upload-artifact@v7
+        with:
+          name: userland-net-${{ matrix.optimize }}
+          path: |
+            zig-out/test/userland*/served.log
+            zig-out/test/userland/serve.log
+            zig-out/test/userland_debian/net.pcap
+          if-no-files-found: ignore
+          retention-days: 7
 
   # The release test: a release built as the release job builds it, its
   # files checked (one ISO, MyOS alone) and that ISO booted with the
@@ -653,6 +680,19 @@ jobs:
           name: serial-logs-Debug-uefi-${{ matrix.part }}
           path: zig-out/test/*/serial*.log
           if-no-files-found: ignore
+
+      # As in the BIOS jobs (under UEFI `userland` has its first two
+      # boots alone, so there is no pcap).
+      - name: Upload the userland scenario's network logs
+        if: failure() && matrix.part == 'others'
+        uses: actions/upload-artifact@v7
+        with:
+          name: userland-net-Debug-uefi
+          path: |
+            zig-out/test/userland*/served.log
+            zig-out/test/userland/serve.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   # Every push to main (a merged pull request, whose checks were the
   # jobs above) becomes a GitHub release: tag

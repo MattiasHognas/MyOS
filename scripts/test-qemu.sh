@@ -107,7 +107,10 @@
 #          apt also updates from Debian's own signed index there and
 #          installs curl, python3 and others by name, which run:
 #          session-userland-apt.txt, and over TLS where the host has
-#          openssl: session-userland-tls.txt); then the
+#          openssl: session-userland-tls.txt; MYOS_USERLAND_APT=0
+#          leaves that out, saying so; MYOS_USERLAND_PCAP_MAXLEN cuts
+#          each frame of that boot's pcap to its first bytes), and a
+#          .NET program runs under Debian's own C library; then the
 #          boot that removes it, MyOS's own again with the volume's room
 #          back, and installs anew (session-userland-removed.txt): the
 #          three tiny packages, or with KVM all of Debian and a sixth
@@ -1085,9 +1088,15 @@ boot_scenario() {
                 # The network of this boot as QEMU's card saw it (a pcap of
                 # every frame, `filter-dump`), for what went wrong with a
                 # fetch: kept only when a check of this boot fails.
-                local args_before=("${scenario_args[@]}")
+                # MYOS_USERLAND_PCAP_MAXLEN keeps only the first bytes of
+                # each frame (QEMU's `maxlen`): CI keeps 54, the
+                # Ethernet, IP and TCP headers without the payload, so
+                # that the capture it uploads holds no part of Debian's
+                # packages.
+                local args_before=("${scenario_args[@]}") pcap_maxlen=""
+                [[ -n "${MYOS_USERLAND_PCAP_MAXLEN:-}" ]] && pcap_maxlen=",maxlen=$MYOS_USERLAND_PCAP_MAXLEN"
                 mkdir -p "$out/userland_debian"
-                scenario_args+=(-object "filter-dump,id=userland-net,netdev=net0,file=$out/userland_debian/net.pcap")
+                scenario_args+=(-object "filter-dump,id=userland-net,netdev=net0,file=$out/userland_debian/net.pcap$pcap_maxlen")
                 timeout_s="$debian_timeout" boot_served userland_debian "$dpkg_cpu" 2 userland_installed "$out/userland/session-debian.txt" "$out/userland/state.img"
                 scenario_args=("${args_before[@]}")
                 if [[ -n "$tls_pid" ]]; then
@@ -1226,7 +1235,11 @@ run_scenario() {
     # with MYOS_SEED_REQUIRED=1 that is a failure, as the seed's absence
     # is, once an archive is pinned (tools/archive/archive.sha256 says
     # "none" until the "Seed" workflow has made the first).
-    if [[ "$scenario" == userland && -f "$out/userland/archive/seed.list" ]] && ! make_debian_archive "$out/userland/archive"; then
+    # MYOS_USERLAND_APT=0 leaves that part out on purpose, saying so, and
+    # is no failure: CI runs it in one build's job alone (ReleaseSafe).
+    if [[ "$scenario" == userland && -f "$out/userland/archive/seed.list" && "${MYOS_USERLAND_APT:-1}" == 0 ]]; then
+        echo "note: MYOS_USERLAND_APT=0: what the userland scenario's apt installs from the archive of Debian's own packages is left out (CI runs it in the ReleaseSafe build's job)"
+    elif [[ "$scenario" == userland && -f "$out/userland/archive/seed.list" ]] && ! make_debian_archive "$out/userland/archive"; then
         local pinned
         pinned="$(grep -v '^#' tools/archive/archive.sha256 | awk 'NF{print $1; exit}')"
         if [[ "${MYOS_SEED_REQUIRED:-}" == 1 && -n "$pinned" && "$pinned" != none ]]; then
@@ -1824,6 +1837,16 @@ run_scenario() {
             expect_line '^Status: install ok installed$'
             # The machine's own name, as `sudo` and others look it up.
             expect_line '^127\.0\.1\.1 +myos$'
+            # The tests' self-contained .NET program, as `dotnet publish -r
+            # linux-x64 --self-contained` leaves it, under Debian's own C
+            # library (libc6's dynamic loader): exit status 2 for its two
+            # arguments.
+            if [[ -e zig-out/test/initrd/fixtures/dotnet-hello-app/hello ]]; then
+                expect_line '^dotnet-status=2$'
+                expect_line '^hello from dotnet: 2 args$'
+                expect_line '^GREETING=hi dotnet on debian$'
+                expect_line '^libc6:amd64: /usr/lib/x86_64-linux-gnu/ld-linux-x86-64\.so\.2$'
+            fi
             # Debian's `su` from user 0 to `nobody` (PAM, `initgroups`, the
             # `set*id` calls), and `nobody` not getting user 0 back.
             expect_line '^su-ids 65534 65534 65534 65534$'
