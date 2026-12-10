@@ -207,6 +207,10 @@ fn memoryMounted() u32 {
     // Paths looked up before follow what changes (`myfsfs.resolveCached`).
     const followed = helpers.namesFollowChanges();
     if (followed != 0) return 200 + followed;
+    const made_as = createdAs("/mnt/made-as");
+    if (made_as != 0) return 400 + made_as;
+    const made_after = createdAs("/tmp/myfs-made-as"); // tmpfs: made, then given them
+    if (made_after != 0) return 410 + made_after;
     vfs.unlink("/mnt/l") catch return 46;
     // Unmounted: committed. Mounted again read-only: all there, nothing
     // can be changed.
@@ -223,6 +227,25 @@ fn memoryMounted() u32 {
     const f = vfs.lookup("/mnt/d/g") orelse return 54;
     defer vfs.release(&f);
     if (vfs.write(&f, 0, "x") != error.ReadOnly) return 55;
+    return 0;
+}
+
+/// `vfs.createAs` gives a new file its mode and owner, as `open` with
+/// `O_CREAT` does: in the same change where the filesystem makes it so
+/// (myfs), else after; never to a file that is there. 0, else what failed.
+fn createdAs(path: []const u8) u32 {
+    const as: vfs.Made = .{ .mode = 0o640, .uid = 1234, .gid = 567 };
+    const node = vfs.createAs(path, null, as) catch return 1;
+    vfs.release(&node);
+    if (vfs.modeOf(path) != 0o640) return 2;
+    const owner = vfs.ownerOf(path) orelse return 3;
+    if (owner[0] != 1234 or owner[1] != 567) return 4;
+    if (vfs.createAs(path, null, .{ .mode = 0o600, .uid = 1, .gid = 1 })) |again| {
+        vfs.release(&again);
+        return 5;
+    } else |e| if (e != error.Exists) return 5;
+    if (vfs.modeOf(path) != 0o640) return 6; // what is there is left as it is
+    vfs.unlink(path) catch return 7;
     return 0;
 }
 

@@ -520,7 +520,7 @@ pub const Gathered = struct {
         const r = g.buf[g.used..][0..size];
         std.mem.writeInt(u64, r[0..8], after, .little);
         std.mem.writeInt(u64, r[8..16], e.ino, .little);
-        r[16] = @intFromEnum(e.kind);
+        r[16] = @backingInt(e.kind);
         r[17] = @intCast(e.name.len);
         @memcpy(r[HEADER..], e.name);
         g.used += size;
@@ -536,7 +536,7 @@ pub const Gathered = struct {
             const len = r[17];
             const e: DirEntry = .{
                 .name = r[HEADER..][0..len],
-                .kind = @enumFromInt(r[16]),
+                .kind = @fromBackingInt(@intCast(r[16])),
                 .ino = std.mem.readInt(u64, r[8..16], .little),
             };
             const after = std.mem.readInt(u64, r[0..8], .little);
@@ -852,6 +852,10 @@ pub const Fs = struct {
     /// changes in turn with. `create` makes an empty file and returns its
     /// node (to be released, like one from `lookup`).
     create: ?*const fn (ctx: *anyopaque, at: *const Name) ChangeError!Node = null,
+    /// `create` of a file with its mode and owner (`Made`), in the same
+    /// change, as Linux makes an inode: setting them after would be one
+    /// or two changes more. Null: `createAs` makes the file, then sets them.
+    create_as: ?*const fn (ctx: *anyopaque, at: *const Name, as: *const Made) ChangeError!Node = null,
     /// A file's handle (`What.handle`) is its inode number (`Node.ino`):
     /// the name `create` made is kept in the cache of names at once, as
     /// the file its node is (Linux's `d_instantiate`), and the first walk
@@ -2644,13 +2648,41 @@ pub fn create(path: []const u8) Error!Node {
 
 /// `create` where the walk of `path` found nothing, as `symlinkWalked`.
 pub fn createWalked(path: []const u8, walked: ?*const Walked) Error!Node {
-    return settle(createOnce, .{ path, walked }, true) catch |e| switch (e) {
+    var as_given = false;
+    return settle(createOnce, .{ path, walked, null, &as_given }, true) catch |e| switch (e) {
         error.Stale => unreachable,
         else => |other| other,
     };
 }
 
-fn createOnce(path: []const u8, walked: ?*const Walked) ChangeError!Node {
+/// The mode and owner a new file is made with (`createAs`).
+pub const Made = struct {
+    /// Permission bits, the creator's umask taken off.
+    mode: u16,
+    uid: u32,
+    gid: u32,
+};
+
+/// `createWalked` of a file made with mode and owner `as`: in one change
+/// where the filesystem can (`create_as`); else made, then given them
+/// (an owner of 0:0 is what every filesystem here gives a new file).
+/// Never applied to a file that was there already (`error.Exists`).
+pub fn createAs(path: []const u8, walked: ?*const Walked, as: Made) Error!Node {
+    var as_given = false;
+    var node = settle(createOnce, .{ path, walked, &as, &as_given }, true) catch |e| switch (e) {
+        error.Stale => unreachable,
+        else => |other| return other,
+    };
+    if (as_given) return node;
+    setNodeMode(&node, as.mode) catch {};
+    if (as.uid != 0 or as.gid != 0) setOwner(path, as.uid, as.gid) catch {};
+    return node;
+}
+
+/// One try of `createWalked` or `createAs`: with `as`, and the
+/// filesystem's `create_as`, the file is made with them
+/// (`as_given.*` true).
+fn createOnce(path: []const u8, walked: ?*const Walked, as: ?*const Made, as_given: *bool) ChangeError!Node {
     var w = walked;
     const at = atFor(path, &w) orelse return error.NotFound;
     defer at.done();
@@ -2661,7 +2693,9 @@ fn createOnce(path: []const u8, walked: ?*const Walked) ChangeError!Node {
     defer endChangeMade(&at, w, gen, made);
     var n: Name = undefined;
     try namedNew(&at, w, gen, &n);
-    var node = try f(at.fs().ctx, &n);
+    const with = if (as != null) at.fs().create_as else null;
+    var node = if (with) |g| try g(at.fs().ctx, &n, as.?) else try f(at.fs().ctx, &n);
+    as_given.* = with != null;
     node.dev = at.dev();
     if (at.fs().ino_handles and node.ino != 0) made = node.ino;
     return node;

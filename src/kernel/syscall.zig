@@ -2698,10 +2698,14 @@ noinline fn openCreated(p: *proc.Process, path: []const u8, walked: *const vfs.W
     if (flags & abi.O.CREAT == 0) return missing(path);
     if (directory_wanted) return err(.ISDIR); // Linux's answer to creating "name/"
     const access = flags & abi.O.ACCMODE;
-    opened.node = vfs.createWalked(path, walked) catch |e| switch (e) {
+    var made = true;
+    opened.node = vfs.createAs(path, walked, madeAs(p, mode)) catch |e| switch (e) {
         // Another thread made it between the look and now.
+        // Another thread made it between the look and now: opened as it
+        // is, its mode and owner the other's (as on Linux).
         error.Exists => if (flags & abi.O.EXCL != 0) return err(.EXIST) else blk: {
             if (access != abi.O.RDONLY) vfs.prepareWrite(path, null, flags & abi.O.TRUNC == 0) catch |e2| return vfsError(e2);
+            made = false;
             break :blk vfs.lookup(path) orelse return err(.NOENT);
         },
         else => return vfsError(e),
@@ -2709,10 +2713,15 @@ noinline fn openCreated(p: *proc.Process, path: []const u8, walked: *const vfs.W
     opened.readable = access != abi.O.WRONLY;
     opened.writable = access != abi.O.RDONLY;
     opened.append = flags & abi.O.APPEND != 0;
-    vfs.setNodeMode(&opened.node, createMode(p, mode)) catch {};
-    ownCreated(path);
-    kinotify.notify(path, kinotify.IN.CREATE, 0, false);
+    if (made) kinotify.notify(path, kinotify.IN.CREATE, 0, false);
     return null;
+}
+
+/// The mode and owner a file `p` makes gets: `mode` less the umask, and
+/// the filesystem IDs of the calling thread.
+fn madeAs(p: *proc.Process, mode: u64) vfs.Made {
+    const cred = credNow();
+    return .{ .mode = createMode(p, mode), .uid = cred.uid[proc.Cred.FS], .gid = cred.gid[proc.Cred.FS] };
 }
 
 /// `openNamed` of a directory: for reading only. The open file holds
@@ -4115,9 +4124,10 @@ fn sysMknod(dirfd: u64, path_ptr: u64, mode: u64, dev: u64) u64 {
     const special: Special = switch (mode & S_IFMT) {
         // A regular file, as `open` with `O_CREAT | O_EXCL` makes one.
         0, 0o100000 => {
-            const node = vfs.createWalked(given.text, &given.walked) catch |e| return vfsError(e);
-            if (thread.current().process) |p| vfs.setNodeMode(&node, createMode(p, mode)) catch {};
-            ownCreated(given.text);
+            const node = if (thread.current().process) |p|
+                vfs.createAs(given.text, &given.walked, madeAs(p, mode)) catch |e| return vfsError(e)
+            else
+                vfs.createWalked(given.text, &given.walked) catch |e| return vfsError(e);
             vfs.release(&node);
             kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
             return 0;

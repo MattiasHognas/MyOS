@@ -43,7 +43,7 @@ const forwarded = [_][]const u8{
     "rmdir_whiteout", "mkdir_opaque", "create_unnamed", "link_unnamed", "mkdir_as",
     "symlink_as",     "copy_up",      "set_times",      "root",         "link_of",
     "dev",            "uncached",     "generated",      "dirs_last",    "list",
-    "what_in",        "ino_handles",
+    "what_in",        "ino_handles",  "create_as",
 };
 
 // Every field of `vfs.Fs` is in `forwarded`: one added to it fails the
@@ -102,6 +102,7 @@ pub fn make(gpa: std.mem.Allocator, inner: *const vfs.Fs, dir: []const u8, out: 
     if (i.next != null or i.list != null) out.list = list;
     if (i.readlink != null) out.readlink = readLink;
     if (i.create != null) out.create = create;
+    if (i.create_as != null) out.create_as = createAs;
     if (i.mkdir != null) out.mkdir = mkdir;
     if (i.unlink != null) out.unlink = unlink;
     if (i.rmdir != null) out.rmdir = rmdir;
@@ -248,6 +249,14 @@ fn create(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
     const p = try inside(s, at, &in);
     defer drop(s, p);
     return s.inner.create.?(s.inner.ctx, &in);
+}
+
+fn createAs(ctx: *anyopaque, at: *const vfs.Name, as: *const vfs.Made) vfs.ChangeError!vfs.Node {
+    const s = of(ctx);
+    var in: vfs.Name = undefined;
+    const p = try inside(s, at, &in);
+    defer drop(s, p);
+    return s.inner.create_as.?(s.inner.ctx, &in, as);
 }
 
 fn mkdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {

@@ -733,6 +733,7 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
     };
     if (!v.read_only) {
         fs.create = create;
+        fs.create_as = createAs;
         fs.mkdir = mkdir;
         fs.unlink = unlink;
         fs.rmdir = rmdir;
@@ -1599,11 +1600,20 @@ fn linkOf(ctx: *anyopaque, ino: u64, buf: []u8) ?usize {
 }
 
 fn create(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
-    const v = volumeOf(ctx);
+    return createWith(volumeOf(ctx), at, .{});
+}
+
+/// `create` with the mode and owner the file is to have: one change, not
+/// the three of making it and setting them after (`vfs.createAs`).
+fn createAs(ctx: *anyopaque, at: *const vfs.Name, as: *const vfs.Made) vfs.ChangeError!vfs.Node {
+    return createWith(volumeOf(ctx), at, .{ .mode = as.mode, .uid = as.uid, .gid = as.gid });
+}
+
+fn createWith(v: *Volume, at: *const vfs.Name, new: myfs.Volume.New) vfs.ChangeError!vfs.Node {
     changeBegin(v);
     defer changeEnd(v);
     setNow(v);
-    const ino = v.vol.create(at.dir, at.name, .{}) catch |e| return toVfs(v, e);
+    const ino = v.vol.create(at.dir, at.name, new) catch |e| return toVfs(v, e);
     noteChange(v);
     return nodeFor(v, ino, 0) orelse error.NoSpace;
 }
